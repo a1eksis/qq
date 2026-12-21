@@ -151,6 +151,7 @@ emit_sp_materialize(g *XGen, lid, dst uint) uses alloc:
 
 /// Loads `(ptr -> rp, len -> rl)` of string/slice expression `eid` without spilling to temp when local/SROA/literal.
 load_str_pair(g *XGen, eid, rp, rl uint) uses alloc mem:
+ if x64_opt3.try_load_str_pair_fast(g, eid, rp, rl): return
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ok_l, ls = _str_lit_of(sm, eid)
  if ok_l { ro = intern_ro(g, ls); x64_rt_linux.lea_ro(&g.a, rp, ro); g.a.mov_ri64(rl, ls.len); return }
  if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && sm.tys[ei.ty].kind != K_ARRAY:
@@ -295,29 +296,7 @@ is_split_once_1(sm *Sema, eid uint) (uint, uint):
 
 // Scans (R10=ptr, R11=len) for byte `ch` using 8B baseline SWAR + bsf + byte tail.
 // On hit: RAX = idx, R10 = ptr, R11 = len. On miss: jumps via (jm1, jm2) with R10 = ptr, R11 = len intact.
-_emit_find_byte_swar(g *XGen, ch uint) (uint, uint) uses alloc:
- g.a.mov_ri64(RAX, 0); g.a.cmp_i(R11, 8); j_tail = g.a.jcc_rel32(CC_B)
- g.a.lea(RDX, R11, -8)
- h8 = x64_opt2.find_hc(g, 0x0101010101010101); if h8 != 0: g.a.mov_rr(R8, h8) else: g.a.mov_ri64(R8, 0x0101010101010101)
- if ch != 0 { pv = ch * 0x0101010101010101; h9 = x64_opt2.find_hc(g, pv); if h9 != 0: g.a.mov_rr(R9, h9) else: g.a.mov_ri64(R9, pv) }
- lp = g.a.pos()
- g.a.load_idx(RCX, R10, RAX, 0, 0, 8)
- if ch != 0: g.a.xor_(RCX, R9)
- g.a.mov_rr(R11, RCX); g.a.sub(R11, R8); g.a.not_(RCX); g.a.and_(R11, RCX)
- g.a.mov_rr(RCX, R8); g.a.shl_i(RCX, 7); g.a.and_(R11, RCX)
- j_hs = g.a.jcc_rel32(CC_NE)
- g.a.add_i(RAX, 8); g.a.cmp(RAX, RDX); g.a.jcc_pos(CC_BE, lp)
- g.a.lea(R11, RDX, 8)
- g.a.patch_here(j_tail)
- g.a.cmp(RAX, R11); jm1 = g.a.jcc_rel32(CC_AE)
- bl = g.a.pos()
- g.a.load_idx(RCX, R10, RAX, 0, 0, 1); g.a.cmp_i(RCX, ch as int); j_hb = g.a.jcc_rel32(CC_E)
- g.a.add_i(RAX, 1); g.a.cmp(RAX, R11); g.a.jcc_pos(CC_B, bl)
- jm2 = g.a.jmp_rel32()
- g.a.patch_here(j_hs)
- g.a.bsf(RCX, R11); g.a.lea(R11, RDX, 8); g.a.shr_i(RCX, 3); g.a.add(RAX, RCX)
- g.a.patch_here(j_hb)
- (jm1, jm2)
+_emit_find_byte_swar(g *XGen, ch uint) (uint, uint) uses alloc: x64_vec.emit_find_byte_sse2(g, ch, NO)
 
 _store_str_loc(g *XGen, lid, rp, rl uint) uses alloc { off = g.loc_off[lid]; st64_fp(g, rp, off); st64_fp(g, rl, off - 8) }
 

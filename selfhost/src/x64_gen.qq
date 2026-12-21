@@ -106,8 +106,9 @@ emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out use
  _emit_reach_fns(&g, entry, is_test)
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  main_pos = _emit_main(&g, entry, is_test)
- rt = emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, &g.ro)
+ rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, &g.ro)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
+ x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rt.rt_pos)
  start_off = emit_start(&g.a, main_pos, rt.argc_off)
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, g.a.pos(), g.ro.len, 0)
  ok = _patch_all(&g, &rt.rt_pos, 0, lay.text_va, lay.ro_va, lay.bss_va, 0, 0, 0)
@@ -123,8 +124,9 @@ emit_windows_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out u
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
  main_pos = _emit_main(&g, entry, is_test)
  use imps = vec.new<str>(); use bc = vec.new<str>(); use ws = vec.new<str>()
- rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, g.need_chkstk, &imps, &bc, &ws, &g.ro)
+ rt = x64_rt_win.emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, g.need_chkstk, &imps, &bc, &ws, &g.ro)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
+ x64_vec.emit_fast_rt(&g.a, g.rt_used, true, &rt.rt_pos)
  ent_off = x64_rt_win.emit_entry(&g.a, &imps, &ws, main_pos, rt.argc_off)
  dlls = pe.Dlls{k32=&imps bc=&bc ws=&ws}
  lay = pe.compute_layout(g.a.pos(), g.ro.len, 0, rt.data_sz, &dlls) !_:
@@ -159,9 +161,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  if (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
  use rpos = vec.with_cap<uint>(RT_COUNT)
  for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
- if (g.rt_used & (1 << RT_MEMMOVE)) != 0: rpos[RT_MEMMOVE] = emit_memmove(&g.a)
- if (g.rt_used & (1 << RT_MEMZERO)) != 0: rpos[RT_MEMZERO] = emit_memzero(&g.a)
- if (g.rt_used & (1 << RT_STR_EQ)) != 0: rpos[RT_STR_EQ] = emit_str_eq(&g.a, false)
+ x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rpos)
  if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false)
  x64_crc.emit_crc32_thunks(&g.a, &g.ro, g.rt_used, &rpos)
  g.a.align_nop(16)
@@ -241,6 +241,7 @@ trap_if(g *XGen, cc, code uint) uses alloc:
 // All aggregate destinations are already in R10. Never shuffle arguments through pinned locals.
 emit_copy(g *XGen, src, n uint) uses alloc:
  if n == 0: return
+ if n >= 16 && (n <= 32 || (n <= 64 && (g.loops.len > 0 || g.is_lf))) && src != RBP { x64_vec.emit_copy_sse2(&g.a, src, n); return }
  if n <= 32:
   s = src
   if s == RCX { g.a.mov_rr(R11, s); s = R11 }
@@ -254,6 +255,7 @@ emit_copy(g *XGen, src, n uint) uses alloc:
 
 emit_zero(g *XGen, n uint) uses alloc:
  if n == 0: return
+ if n >= 16 && n <= 64 { x64_vec.emit_zero_sse2(&g.a, n); return }
  if n <= 32:
   g.a.mov_ri64(R11, 0); o = 0
   while o + 8 <= n { g.a.store(R10, o as int, R11, 8); o += 8 }

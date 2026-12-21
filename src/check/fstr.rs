@@ -85,7 +85,6 @@ impl<'a> Checker<'a> {
         (fid, slot): (FnId, usize), recv: Option<ExprId>, arg: ExprId) -> bool {
         let f = &self.fns[fid.0 as usize];
         let scalar = self.independent_result(f);
-        if scalar && f.recv.is_none() && !f.fallible && !self.types.is_opt(f.ret) { return false; }
         if self.may_keep_view(sum, fid, slot) {
             let span = arena.get_expr(arg).1;
             if scalar {
@@ -105,12 +104,21 @@ impl<'a> Checker<'a> {
         true
     }
 
-    // A synchronous builtin with no nested calls returns only a byte count.
+    // These browser imports decode the bytes into JS strings before returning.
     pub(super) fn sync_write(&self, arena: &Arena, body: &[StmtId]) -> bool {
         let [s] = body else { return false };
-        matches!(*arena.get_stmt(*s).0, Stmt::Expr(e)
-            if matches!(self.expr_res.get(&e), Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::WriteFd))))
-                && Self::simple_call(arena, e))
+        let Stmt::Expr(e) = *arena.get_stmt(*s).0 else { return false };
+        if !Self::simple_call(arena, e) { return false; }
+        match self.expr_res.get(&e) {
+            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::WriteFd))) => true,
+            Some(ExprRes::ExternFn(id)) => {
+                let x = &self.externs[id.0 as usize];
+                x.is_private && x.ret == self.types.void && x.reqs.is_empty() && x.ens.is_empty()
+                    && super::safety_util::std_short_name(self.mod_meta(), x.module) == Some("web")
+                    && matches!(x.link_name.as_str(), "web_set_text" | "web_set_attr" | "web_set_style" | "web_fill_text")
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
@@ -176,21 +184,34 @@ impl<'a> Checker<'a> {
             && matches!(self.mod_name_list[si.module].as_str(), "str" | "std_str" | "std/str")
     }
 
+    fn fstr_constructor(&mut self, ctx: &FnCtx, sid: StructId, span: Span) -> Option<(FnId, TyId)> {
+        let smi = self.types.structs[sid.0 as usize].module;
+        if let Some(&fid) = self.fn_map[smi].get("buf_with_cap") {
+            let ty = self.types.intern(Ty::Struct(sid));
+            let sig = &self.fns[fid.0 as usize];
+            if !ctx.report || (sig.params.len() == 1 && sig.params[0].1 == self.types.u64_
+                && !sig.fallible && sig.errs.is_empty() && sig.ret == ty)
+            {
+                self.record_call(ctx, fid);
+                return Some((fid, ty));
+            }
+        }
+        if ctx.report {
+            self.diags.error("E108", span, "f-string requires a non-generic, infallible 'str.buf_with_cap(uint) Buf'");
+        }
+        None
+    }
+
     pub(super) fn check_fstr(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, parts: &[FPart], span: Span) -> TyId {
         let Some(&smi) = self.mod_names.get("std/str").or_else(|| self.mod_names.get("str")).or_else(|| self.mod_names.get("std_str")) else {
             if ctx.report { self.diags.error("E108", span, "f-string requires 'std/str' module"); }
-            return self.types.error;
-        };
-        let Some(&buf_new) = self.fn_map[smi].get("buf_with_cap") else {
-            if ctx.report { self.diags.error("E108", span, "f-string requires 'str.buf_with_cap'"); }
             return self.types.error;
         };
         let Some(&buf_sid) = self.struct_map[smi].get("Buf") else {
             if ctx.report { self.diags.error("E108", span, "f-string requires 'str.Buf'"); }
             return self.types.error;
         };
-        let buf_ty = self.types.intern(Ty::Struct(buf_sid));
-        self.record_call(ctx, buf_new);
+        let Some((buf_new, buf_ty)) = self.fstr_constructor(ctx, buf_sid, span) else { return self.types.error };
         ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
         let (pfns, _) = self.check_fstr_parts(arena, ctx, buf_sid, buf_new, parts, span);
         let close_fn = if self.is_str_buf(buf_sid) && parts.iter().any(|p| matches!(p, FPart::Expr(x, _) if may_exit(arena, *x))) {
@@ -220,21 +241,15 @@ impl<'a> Checker<'a> {
         }
         let arg_id = call.args[0].value;
         let (Expr::FStr(parts), fspan) = call.arena.get_expr(arg_id) else { return None };
-        let smi = self.types.structs[sid.0 as usize].module;
-        let Some(&buf_new) = self.fn_map[smi].get("buf_with_cap") else {
-            if ctx.report { self.diags.error("E108", fspan, "f-string requires 'str.buf_with_cap'"); }
-            return Some(self.types.void);
-        };
+        let Some((buf_new, _)) = self.fstr_constructor(ctx, sid, fspan) else { return Some(self.types.void) };
         self.record_call(ctx, push_fn);
         ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
         let (pfns, need_alias_check) = self.check_fstr_parts(call.arena, ctx, sid, buf_new, parts, fspan);
-        let push_buf = self.lookup_method(sid, "push_buf", &[], call.span, false).unwrap_or(buf_new);
-        let close_fn = self.lookup_method(sid, "close", &[], call.span, false).unwrap_or(buf_new);
-        if need_alias_check {
-            self.record_call(ctx, buf_new);
-            self.record_call(ctx, push_buf);
-            self.record_call(ctx, close_fn);
-        }
+        let (push_buf, close_fn) = if need_alias_check {
+            let Some(push) = self.fstr_method(ctx, sid, "push_buf", 1, fspan) else { return Some(self.types.void) };
+            let Some(close) = self.fstr_method(ctx, sid, "close", 0, fspan) else { return Some(self.types.void) };
+            (push, close)
+        } else { (buf_new, buf_new) };
         self.expr_ty[arg_id.0 as usize] = self.types.void;
         if ctx.report {
             self.expr_res.insert(call.id, ExprRes::PushFStr {
@@ -256,12 +271,42 @@ impl<'a> Checker<'a> {
             (0x20000, Some(sp)) => format!("invalid f-string format spec ':{sp}'"),
             (0x20000, None) => "invalid format specifier in f-string".into(),
             (_, Some(sp)) => {
-                let want = if code == u32::from(b'c') { "integer/byte" } else { "integer" };
+                let want = if code & 0x40000 != 0 { "float" } else if code == u32::from(b'c') { "integer/byte" } else { "integer" };
                 format!("format ':{sp}' requires {want} type, got '{}'", self.types.display(ty))
             }
             (_, None) => format!("numeric format specifier requires integer type, got '{}'", self.types.display(ty)),
         };
         self.diags.error("E116", expr, msg);
+    }
+
+    // Generated calls supply no type arguments, result slot or error handler.
+    fn fstr_method(&mut self, ctx: &mut FnCtx, sid: StructId, name: &str, argc: usize, span: Span) -> Option<FnId> {
+        if let Some(&f) = self.method_map[sid.0 as usize].get(name) {
+            let sig = &self.fns[f.0 as usize];
+            let first = match name {
+                "push" => self.types.str_,
+                "push_buf" => {
+                    let inner = self.types.intern(Ty::Struct(sid));
+                    self.types.intern(Ty::Ptr { is_const: true, inner })
+                }
+                "push_bool" => self.types.bool_,
+                "push_byte" => self.types.u8_,
+                "push_i64" | "push_int_fmt" | "_push_int_space" => self.types.i64_,
+                "push_f64" | "push_fixed" => self.types.f64_,
+                _ => self.types.u64_,
+            };
+            if sig.params.len() == argc && !sig.fallible && sig.errs.is_empty() && sig.ret == self.types.void
+                && (argc == 0 || sig.params[0].1 == first)
+                && (argc < 2 || sig.params[1].1 == self.types.u64_)
+            {
+                self.record_call(ctx, f);
+                return Some(f);
+            }
+        }
+        if ctx.report {
+            self.diags.error("E108", span, format!("f-string requires a non-generic, infallible 'str.Buf.{name}' with matching argument types and no result (arity {argc})"));
+        }
+        None
     }
 
     fn check_fstr_parts(
@@ -284,17 +329,25 @@ impl<'a> Checker<'a> {
                     if et == self.types.error {
                         None
                     } else if *spec != 0 {
-                        if *spec == 0x20000 || !self.types.is_int(et) {
+                        let fixed = *spec & 0x40000 != 0;
+                        if fixed && self.types.is_float(et) {
+                            Some("push_fixed")
+                        } else if fixed || *spec == 0x20000 || !self.types.is_int(et) {
                             if ctx.report { self.bad_fstr_spec(span, esp, *spec, et); }
                             None
                         } else if *spec == u32::from(b'x') {
                             Some("push_hex")
                         } else if *spec == u32::from(b'c') {
                             Some("push_byte")
-                        } else if ((*spec >> 8) & 0xff) == 0 && matches!(self.types.get(et), Ty::Int { signed: true, .. }) {
-                            Some("push_int_fmt")
                         } else {
-                            Some("push_uint_fmt")
+                            let signed = matches!(self.types.get(et), Ty::Int { signed: true, .. });
+                            Some(match ((*spec >> 8) & 0xff, signed) {
+                                (0, true) => "push_int_fmt",
+                                (4, _) => "_push_octal",
+                                (5, true) => "_push_int_space",
+                                (5, false) => "_push_uint_space",
+                                _ => "push_uint_fmt",
+                            })
                         }
                     } else {
                         match *self.types.get(et) {
@@ -317,9 +370,9 @@ impl<'a> Checker<'a> {
                     }
                 }
             };
-            let fid = mname.and_then(|m| self.lookup_method(buf_sid, m, &[], span, false)).unwrap_or(fallback);
-            if mname.is_some() { self.record_call(ctx, fid); }
-            pfns.push(fid);
+            let argc = if matches!(p, FPart::Expr(_, code) if code & 0x10000 != 0) { 2 } else { 1 };
+            let fid = mname.and_then(|m| self.fstr_method(ctx, buf_sid, m, argc, span));
+            pfns.push(fid.unwrap_or(fallback));
         }
         (pfns, need_alias_check)
     }

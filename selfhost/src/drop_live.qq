@@ -94,8 +94,10 @@ _mc_expr(mc *MustCtx, eid uint) uses alloc:
  if rk == RK_BUILTIN:
   if is_div_bi(ctx, cei.r1, ed, eival) { mc.div = true; return }
   if (cei.r1 == BI_FREE || (cei.r1 == BI_DROP_VAL && cei.r2 != NO)) && eival == 1: mc.cur |= _mc_dir(mc, ctx.cargs[ed].val)
- elif rk == RK_METHOD || rk == RK_FN:
-  fid = cei.r1; m = mc.sum.must_closes_arg[fid]
+ elif rk in RK_METHOD,RK_FN,RK_LOCAL:
+  fid=if rk==RK_LOCAL: closure.exact_callee(sm,ea,eival) else: cei.r1
+  if fid==NO: return
+  m = mc.sum.must_closes_arg[fid]
   if rk == RK_METHOD && eival == 0 && ce.kind == EK_FIELD && ce.s == "close": m |= 1
   if m == 0: return
   if rk == RK_METHOD && (m & 1) != 0: mc.cur |= if cei.r2 == 1: 1 else: _mc_dir(mc, ce.a)
@@ -195,6 +197,8 @@ struct LiveCtx:
  fid, nloc, arg_eid, br_key, proof_uses uint; br_kind byte; active, in_ambig bool
  elig, exit_live, need_flag, has_rep Vec<byte>
  fields Vec<drop_field.FieldSlot>
+ guard_ptrs Vec<safety_pointee.GuardPtr>
+ string_records Vec<safety_cursor.StringRecord>
  loc_info Vec<LocDrop>; pend_vid, unp_sid Vec<uint>; acts Vec<RawAct>; reps Vec<RawRep>; unps Vec<UnpDrop>; pends Vec<PendDrop>
  rep_idx, act_seen, unp_seen, pend_seen, pointees map.U64Map
 
@@ -211,6 +215,8 @@ live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  if lc.unp_seen.len > 0: lc.unp_seen.clear()
  if lc.pend_seen.len > 0: lc.pend_seen.clear()
  if lc.pointees.len > 0: lc.pointees.clear()
+ lc.guard_ptrs.clear()
+ lc.string_records.clear()
 
 union_live(dst *State, src *State) bool:
  ch = false; n = dst.live.len
@@ -261,13 +267,14 @@ end_late(sc *SCtx, eid, pm, cm uint, st *State) uses alloc mem:
  for i in pm..lc.pend_vid.len { v = lc.pend_vid[i]; if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, AK_EXPR, eid, v, ACT_DISARM) }
  lc.pend_vid.len = pm; sc.cleanups.len = cm
 
-note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool = false) uses alloc mem:
+note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool=false, scope uint=0, store bool=false) uses alloc mem:
  lc = &sc.dl
  if lc.fid == NO || lc.pend_seen.has(eid): return
  ex = sc.sm.ctx.exprs[eid]; ty = sc.sm.einfo[eid].ty
  if ty == NO || ty == T_ERR: return
  lc.pend_seen.set(eid, 1); lc.active = true
- lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col in_trust=in_trust is_discard=is_discard is_index=is_index})
+ lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col
+  in_trust=in_trust is_discard=is_discard is_index=is_index scope=scope as word store=store})
 
 note_no_skip(sc *SCtx, eid uint) uses alloc mem:
  lc = &sc.dl
@@ -343,7 +350,7 @@ _check_whole(sc *SCtx, st *State, v uint) uses alloc mem io:
 
 note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
  if sc.dl.pointees.len>0: _=sc.dl.pointees.remove(lid)
- if sc.splits.named.len>0: sc.splits.forget(lid)
+ safety_split.forget_views(sc,lid)
  if lid >= sc.dl.nloc || sc.dl.elig[lid] == 0 || lid >= st.live.len: return
  if st.first.len>0:
   i=drop_field.find_first(st,lid)
@@ -441,7 +448,7 @@ _push_grouped_acts(d *Drops, is_stmt bool, lc *LiveCtx, kind byte) uses alloc me
   pk = (s0 << 32) | (d.flag_acts.len - s0)
   if is_stmt: d.stmt_act_map.set(key, pk) else: d.expr_act_map.set(key, pk)
 
-commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
+commit_fn(lc *LiveCtx, sm *Sema, fid uint, frame *uint) uses alloc mem:
  nf = sm.fns.len
  while sm.drops.fn_has_drop.len < nf { sm.drops.fn_has_drop.push(0); sm.drops.fn_loc_s.push(0); sm.drops.fn_loc_n.push(0); sm.drops.fn_flag_s.push(0); sm.drops.fn_flag_n.push(0); sm.drops.fn_cf_s.push(0); sm.drops.fn_cf_n.push(0) }
  if !lc.active: return
@@ -475,4 +482,6 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint) uses alloc mem:
   s0 = d.unp_drops.len
   for j in i..lc.unps.len { if lc.unp_sid[j] == sid: d.unp_drops.push(lc.unps[j]) }
   d.unp_map.set(sid, (s0 << 32) | (d.unp_drops.len - s0))
- for i..lc.pends.len: d.pend_drops.push(lc.pends[i])
+ for p in lc.pends:
+  if p.scope!=0: *frame=safety_util.sat_add_sz(*frame,sm.ty_size(p.ty))
+  d.pend_drops.push(p)

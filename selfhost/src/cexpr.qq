@@ -4,6 +4,7 @@ import ast.*; import chk.*; import tys.*
 // A peer guides arithmetic, but cannot force a generic call to narrow.
 MODE_PEER=32
 MODE_CAUGHT=64 // A '?' on this value would skip an enclosing handler.
+MODE_WRITE=128 // An address is taken or a local is directly modified.
 _peer(mode uint) uint: if (mode&(consts.MODE_CMP|MODE_PEER))!=0: MODE_PEER else: 0
 
 check_expr(fc *FnCtx, id uint, exp uint) uint uses alloc mem io:
@@ -22,7 +23,9 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  if k == EK_IDENT:
   idx = fc.lookup(ctx.exprs[id].s)
   if idx != NO:
-   sv = fc.scopes[idx]; fc.sm.einfo[id].rk = RK_LOCAL; fc.sm.einfo[id].r1 = sv.lid; fc.sm.einfo[id].ty = sv.ty
+   sv = if mode==MODE_WRITE: closure.written_or_aliased(fc,idx) else: fc.scopes[idx]
+   fc.sm.einfo[id].rk = RK_LOCAL; fc.sm.einfo[id].r1 = sv.lid; fc.sm.einfo[id].ty = sv.ty
+   if (mode&1)!=0 && fc.sm.tys[sv.ty].kind==K_FNPTR: closure.note_callee(fc,id,sv.fn_init)
    if fc.sm.tys[sv.ty].kind == K_ARRAY && sv.is_const: fc.sm.einfo[id].is_const_arr = true
    return sv.ty
  as_cal = (mode & 1) != 0; allow_err = (mode & 6) != 0
@@ -48,7 +51,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if is_if: _=ccall.check_iface_box(fc, ex.b, it, ty, ex.file, ex.line, ex.col)
   elif safety_chk.cast_needs_mem(fc, ex.b, it, ty): fc.eff |= EFF_MEM
  elif k == EK_ADDROF:
-  it = check_expr(fc, ex.a, NO); ic = safety_util.is_const_lval(fc, ex.a)
+  it = check_expr_m(fc, ex.a, NO, MODE_WRITE); ic = safety_util.is_const_lval(fc, ex.a)
   if !ic: safety_chk.check_std_field_write(fc, ex.a)
   if safety_chk.is_packed_unaligned_field(fc.sm, ex.a): fc.eff |= EFF_MEM
   ty = if infer.contains_void(fc.sm,it): infer.value_error(fc,id) else: fc.sm.mk_ptr(ic,it)
@@ -387,7 +390,9 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
 _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:
  st = if ex.a != NO: mono.resolve_ty(fc.sm, fc.module, ex.a, fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report) else: ein
  if st == NO || fc.sm.tys[st].kind != K_STRUCT:
+  before = fc.sm.ctx.errs
   for i..ex.c: _=check_expr(fc, fc.sm.ctx.lfields[ex.b + i].val, T_ERR)
+  if fc.report && ex.a == NO && ein == NO && before == fc.sm.ctx.errs && suggest.if_block_error(fc.sm,id,ex): return T_ERR
   if fc.report && st != T_ERR: err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "struct literal requires a struct type")
   return T_ERR
  sid = fc.sm.tys[st].a

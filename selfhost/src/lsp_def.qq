@@ -1,0 +1,141 @@
+/// Definition targets for a checked editor snapshot. All offsets are source bytes.
+import ast.*
+import tys.*
+
+struct Location: file,start,end uint
+
+_loc(ctx const *Ctx,fi uint,name str) ?Location:
+ if name.len==0: return none
+ start=suggest.name_start(ctx,Expr{file=fi s=name}) else return none
+ Location{fi start start+name.len}
+
+_enclosing(ctx const *Ctx,m Mod,line,col uint) uint:
+ di=NO
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.line>line || (d.line==line && d.col>col): break
+  di=m.decl_s+i
+ di
+
+_decl(ctx const *Ctx,mi uint,nm str,pk uint) ?Location:
+ if mi>=ctx.mods.len: return none
+ m=ctx.mods[mi]
+ found=NO
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.name!=nm || d.kind==DK_TEST: continue
+  if d.kind==DK_FN && ctx.fndecls[d.a].recv.len>0: continue
+  if pk==imports.PK_CONST && d.kind!=DK_CONST: continue
+  if (pk in imports.PK_TYPE,imports.PK_GTYPE) && !(d.kind in DK_STRUCT,DK_ENUM,DK_IFACE): continue
+  if found!=NO: return none
+  found=m.decl_s+i
+ if found==NO: return none
+ _loc(ctx,m.file,ctx.decls[found].name)
+
+// The checker folds constants to values. Recover the declaring module using
+// its own lookup order, with ambiguity reporting disabled for editor requests.
+_named(sm *Sema,root uint,qual,nm str,pk uint) ?Location:
+ mi=root
+ if qual.len>0: mi=sm.lookup_mod(root,qual)
+ elif !imports.has_sym(sm,root,nm,pk):
+  mi=imports.resolve_imported(sm,root,nm,pk,0,0,0,false)
+  if mi==NO && (pk in imports.PK_TYPE,imports.PK_GTYPE): mi=imports.resolve_prelude(sm,root,nm,pk)
+ if mi!=root && pool.is_priv(nm): return none
+ _decl(sm.ctx,mi,nm,pk)
+
+// Type parameters shadow ordinary names, including prelude types.
+_type_param(ctx const *Ctx,m Mod,nm str) ?Location:
+ scope=sym.ref_scope(ctx)
+ ln,col=scope.name_pos(Expr{file=m.file s=nm})
+ di=_enclosing(ctx,m,ln,col)
+ if di==NO: return none
+ d=ctx.decls[di]
+ if d.kind==DK_FN:
+  f=ctx.fndecls[d.a]
+  for i..f.tp_n:
+   if ctx.strs[f.tp_s+i]==nm: return _loc(ctx,m.file,ctx.strs[f.tp_s+i])
+  for i..f.rtp_n:
+   if ctx.strs[f.rtp_s+i]==nm: return _loc(ctx,m.file,ctx.strs[f.rtp_s+i])
+ elif d.kind in DK_STRUCT,DK_ENUM:
+  for i..d.b:
+   if ctx.strs[d.a+i]==nm: return _loc(ctx,m.file,ctx.strs[d.a+i])
+ none
+
+_expr(sm *Sema,root,key uint) ?Location:
+ ctx=sm.ctx
+ ei=sm.einfo[key]
+ k=ei.rk
+ id=ei.r1
+ if k in RK_LOCAL,RK_CAPTURE:
+  start=lsp_complete.local_start(sm,root,key) else return none
+  return Location{ctx.mods[root].file start start+ctx.exprs[key].s.len}
+ if k in RK_FN,RK_FNVAL,RK_METHOD:
+  f=sm.fns[id]
+  if f.decl==0: return none
+  return _loc(ctx,f.file,ctx.fndecls[(f.decl as uint)-1].name)
+ if k in RK_FIELD,RK_SELF_FIELD,RK_WITH_FIELD:
+  si=sm.structs[if k==RK_WITH_FIELD: ei.r4 else: id]
+  return _loc(ctx,ctx.mods[si.module].file,sm.sfields[si.f_s+ei.r2].name)
+ if k==RK_IFACE_CALL:
+  it=sm.ifaces[id]
+  return _loc(ctx,it.file,sm.imethods[it.im_s+ei.r2].name)
+ if k==RK_ENUM_VAL:
+  en=sm.enums[id]
+  return _loc(ctx,ctx.mods[en.module].file,sm.evars[en.v_s+ei.r2].name)
+ if k==RK_GLOBAL: return _loc(ctx,sm.globals[id].file,sm.globals[id].name)
+ if k==RK_EXTERN: return _loc(ctx,ctx.mods[sm.externs[id].module].file,sm.externs[id].name)
+ if k==RK_CONST_ARR: return _loc(ctx,ctx.mods[sm.const_arrs[id].module].file,sm.const_arrs[id].name)
+ if k in RK_CONST,RK_CONST_STR:
+  ex=ctx.exprs[key]
+  if ex.kind==EK_IDENT: return _named(sm,root,"",ex.s,imports.PK_CONST)
+  if ex.kind==EK_FIELD && ctx.exprs[ex.a].kind==EK_IDENT && sm.einfo[ex.a].rk==RK_NONE:
+   return _named(sm,root,ctx.exprs[ex.a].s,ex.s,imports.PK_CONST)
+ none
+
+resolve(sm *Sema,root,off uint) ?Location uses alloc mem io:
+ ctx=sm.ctx
+ if root>=ctx.mods.len: return none
+ m=ctx.mods[root]
+ src=ctx.files[m.file].src
+ if off>=src.len || !str.is_alnum(src[off]): return none
+ at=off
+ while at>0 && str.is_alnum(src[at-1]): at--
+ word_src=src[at..]
+ // Match source slices, never spellings in unrelated scopes, strings or comments.
+ hit=Location{file=NO}
+ for i..ctx.exprs.len:
+  ex=&ctx.exprs[i]
+  if ex.file!=m.file || ex.s.ptr!=word_src.ptr || !(ex.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT): continue
+  if i>=sm.einfo.len || sm.einfo[i].rk==RK_NONE:
+   // An unfinished call can leave the module loaded but the field unchecked.
+   if ex.kind==EK_FIELD && sm.mod_map.len==0 && !pool.is_priv(ex.s):
+    target=lsp_complete.qualifier(sm,root,ex.a)
+    if target!=NO: return _decl(ctx,target,ex.s,imports.PK_ANY)
+   continue
+  loc=_expr(sm,root,i) else return none
+  // A generic source token may have more than one checked instantiation.
+  if hit.file!=NO && (hit.file!=loc.file || hit.start!=loc.start): return none
+  hit=loc
+ if hit.file!=NO: return hit
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.kind!=DK_TEST && d.name.ptr==word_src.ptr: return _loc(ctx,m.file,d.name)
+ // Typed declarations and use bindings store their names on the statement.
+ for st in ctx.stmts:
+  if st.file==m.file && (st.kind in SK_DECL,SK_USE) && st.s.ptr==word_src.ptr:
+   return _loc(ctx,m.file,st.s)
+ for i..m.imp_n:
+  imp=ctx.imports[m.imp_s+i]
+  for j..imp.item_n:
+   nm=ctx.imp_items[imp.item_s+j].name
+   if nm.ptr==word_src.ptr && !pool.is_priv(nm):
+    return _decl(ctx,imports.resolve_imp_mod(sm,imp),nm,imports.PK_ANY)
+ for i..ctx.tys.len:
+  t=ctx.tys[i]
+  if t.kind==TE_NAMED && t.s.ptr==word_src.ptr:
+   if tp=_type_param(ctx,m,t.s): return tp
+   if scalar_by_name(t.s)!=NO: return none
+   return _named(sm,root,"",t.s,imports.PK_TYPE)
+  if (t.kind in TE_QUAL,TE_GENERIC) && t.s2.ptr==word_src.ptr:
+   return _named(sm,root,t.s,t.s2,if t.kind==TE_GENERIC: imports.PK_GTYPE else: imports.PK_TYPE)
+ none

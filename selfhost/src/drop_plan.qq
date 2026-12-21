@@ -13,7 +13,8 @@ struct LocDrop: ty, cfid, flag_lid, fi, ln, col, field_s, field_n uint, kind byt
 struct FlagAct: flag_lid uint, val byte
 struct RepAct: fid, lid, cfid, flag_lid, target, off uint, kind byte, in_trust bool
 struct UnpDrop: fid, idx, ty, cfid, fi, ln, col uint
-struct PendDrop: fid, eid, ty, fi, ln, col uint, in_trust, is_discard, is_index bool
+// scope is a one-based dereference ExprId or, for a store, the enclosing StmtId.
+struct PendDrop: fid, eid, ty, fi, ln, col uint, in_trust, is_discard, is_index, store bool, scope word
 
 rep_member(sm const *Sema, target uint) SField:
  ei=sm.einfo[target]; sid=if ei.rk==RK_WITH_FIELD: ei.r4 else: ei.r1
@@ -303,6 +304,31 @@ _push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
 
 _e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
  _push_e(sm, Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
+
+// Lower only for emission. A hidden use spans exactly the load or the entire store,
+// inside any lazy operand. Existing block cleanup handles exits from the RHS.
+materialize_views(sm *Sema) uses alloc mem:
+ for i..sm.drops.pend_drops.len:
+  p = sm.drops.pend_drops[i]
+  if p.scope == 0: continue
+  cf = pending_cf(sm, p.eid); if cf == NO: continue
+  _=sm.drops.pend_map.remove(p.eid)
+  site = (p.scope as uint) - 1
+  id = if p.store: sm.ctx.stmts[site].a else: site
+  cal = sm.ctx.exprs[sm.ctx.exprs[id].a].a
+  lid = sm.fns[p.fid].nlocals; sm.fns[p.fid].nlocals++
+  local = _e_loc(sm, lid, p.ty, ""); sm.ctx.exprs[cal].a = local
+  init = _push_s(sm, Stmt{kind=SK_USE a=p.eid}, StmtInfo{var_id=lid var2_id=NO var_ty=p.ty extra=cf})
+  yes = _push_e(sm, Expr{kind=EK_BOOL flag=true}, ExprInfo{ty=T_BOOL iface_impl=NO})
+  block = sm.ctx.ifs.len; sm.ctx.ifs.push(IfData{cond=yes th_s=sm.ctx.ids.len th_n=2})
+  sm.if_var.push(NO); sm.if_ty.push(T_VOID); sm.ctx.ids.push(init)
+  if p.store:
+   inner = _push_s(sm, sm.ctx.stmts[site], sm.sinfo[site]); sm.ctx.ids.push(inner)
+   sm.ctx.stmts[site] = Stmt{kind=SK_IF a=block file=p.fi line=p.ln col=p.col}
+  else:
+   read = _push_e(sm, sm.ctx.exprs[id], sm.einfo[id])
+   inner = _push_s(sm, Stmt{kind=SK_EXPR a=read}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+   sm.ctx.ids.push(inner); sm.ctx.exprs[id] = Expr{kind=EK_IF a=block file=p.fi line=p.ln col=p.col}
 
 _e_int(sm *Sema, v, ty uint) uint uses alloc:
  _push_e(sm, Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})

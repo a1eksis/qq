@@ -18,15 +18,19 @@ struct Archive:
  entries vec.Vec<Entry>
  _names, _data str.Buf
 
+/// Counts files and directories in central-directory order.
 Archive.len() uint: entries.len
+/// Borrows entry `i`'s name, with the final slash removed for directories.
 Archive.entry_name(i uint) str:
  e=entries.get(i)
  _names.as_str()[e.name_off..e.name_off+e.name_len]
 
+/// Borrows the uncompressed bytes of entry `i` until the archive closes.
 Archive.entry_data(i uint) str:
  e=entries.get(i)
  _data.as_str()[e.off..e.off+e.size]
 
+/// Releases the entries, names and uncompressed data, invalidating borrowed views.
 Archive.close() uses alloc { entries.close(); _names.close(); _data.close() }
 
 _safe_name(name str) bool:
@@ -156,6 +160,7 @@ parse_str(s str,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses
   a.entries[r.index]=e
  a
 
+/// Parses ZIP32 bytes into an owned archive, limiting entry count and total uncompressed bytes.
 parse(data const []byte,max_entries,max_total uint) Archive!badzip|unsafe|limit|crc uses alloc:
  parse_str(data,max_entries,max_total)?
 
@@ -164,6 +169,7 @@ struct Writer:
  local, central bytes.Writer
  count uint
 
+/// Creates an in-memory ZIP32 writer that preserves insertion order.
 writer_new() Writer: Writer{local=bytes.writer() central=bytes.writer()}
 
 _zip_fields(dst *bytes.Writer,deflate bool,crc,size,raw,n uint) uses alloc:
@@ -219,6 +225,7 @@ Writer.finish() str.Buf uses alloc:
  _zip_reset(&local); _zip_reset(&central); count=0
  out
 
+/// Discards unfinished ZIP data and resets the entry count.
 Writer.close() uses alloc { local.close(); central.close(); count=0 }
 
 test "zip writer keeps rejected entries out and normalizes directory names":

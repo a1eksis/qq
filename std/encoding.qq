@@ -86,6 +86,7 @@ _unhex(s str,dst *str.Buf) bool uses alloc:
 hex_decode_into(s str,dst *str.Buf)!bad_hex uses alloc:
  _unhex(s,dst) else bad_hex
 
+/// Decodes pairs of hex digits into a new buffer, rejecting odd lengths or invalid digits.
 hex_decode(s str) str.Buf!bad_hex uses alloc:
  b=str.buf_new()
  hex_decode_into(s,&b)?
@@ -210,34 +211,48 @@ _decode(s str,mode Base64) str.Buf!bad_base64 uses alloc:
 
 /// Standard Base64 with padding.
 b64_encode(s str) str.Buf uses alloc: _encode(s,Base64.Standard)
+/// Appends padded standard Base64 to `dst`.
 b64_encode_into(s str,dst *str.Buf) uses alloc: _encode_into(s,dst,Base64.Standard)
+/// Decodes padded standard Base64 into a new buffer, rejecting noncanonical input.
 b64_decode(s str) str.Buf!bad_base64 uses alloc: _decode(s,Base64.Standard)?
+/// Appends bytes decoded from padded standard Base64, leaving `dst` unchanged on error.
 b64_decode_into(s str,dst *str.Buf)!bad_base64 uses alloc: _decode_into(s,dst,Base64.Standard)?
 
 /// Standard Base64 without padding.
 b64_raw_encode(s str) str.Buf uses alloc: _encode(s,Base64.Raw)
+/// Appends unpadded standard Base64 to `dst`.
 b64_raw_encode_into(s str,dst *str.Buf) uses alloc: _encode_into(s,dst,Base64.Raw)
+/// Decodes unpadded standard Base64 into a new buffer, rejecting noncanonical input.
 b64_raw_decode(s str) str.Buf!bad_base64 uses alloc: _decode(s,Base64.Raw)?
+/// Appends bytes decoded from unpadded standard Base64, leaving `dst` unchanged on error.
 b64_raw_decode_into(s str,dst *str.Buf)!bad_base64 uses alloc: _decode_into(s,dst,Base64.Raw)?
 
 /// URL-safe Base64 without padding.
 b64url_encode(s str) str.Buf uses alloc: _encode(s,Base64.Url)
+/// Appends unpadded URL-safe Base64 to `dst`.
 b64url_encode_into(s str,dst *str.Buf) uses alloc: _encode_into(s,dst,Base64.Url)
+/// Decodes unpadded URL-safe Base64 into a new buffer, rejecting noncanonical input.
 b64url_decode(s str) str.Buf!bad_base64 uses alloc: _decode(s,Base64.Url)?
+/// Appends bytes decoded from unpadded URL-safe Base64, leaving `dst` unchanged on error.
 b64url_decode_into(s str,dst *str.Buf)!bad_base64 uses alloc: _decode_into(s,dst,Base64.Url)?
 
 /// URL-safe Base64 with padding.
 b64url_pad_encode(s str) str.Buf uses alloc: _encode(s,Base64.UrlPad)
+/// Appends padded URL-safe Base64 to `dst`.
 b64url_pad_encode_into(s str,dst *str.Buf) uses alloc: _encode_into(s,dst,Base64.UrlPad)
+/// Decodes padded URL-safe Base64 into a new buffer, rejecting noncanonical input.
 b64url_pad_decode(s str) str.Buf!bad_base64 uses alloc: _decode(s,Base64.UrlPad)?
+/// Appends bytes decoded from padded URL-safe Base64, leaving `dst` unchanged on error.
 b64url_pad_decode_into(s str,dst *str.Buf)!bad_base64 uses alloc: _decode_into(s,dst,Base64.UrlPad)?
 
 /// Encodes successive binary chunks. Finish once per stream to append the final
 /// one or two bytes with the selected padding, then reuse the encoder.
 struct B64Enc: mode Base64, _tail byte[3], _n uint
 
+/// Creates a streaming encoder. The default uses the standard alphabet and padding.
 b64_encoder(mode Base64=Base64.Standard) B64Enc: B64Enc{mode=mode}
 
+/// Appends complete encoded groups, retaining up to two input bytes for the next call.
 B64Enc.write(s str,dst *str.Buf) uses alloc:
  i=0
  if _n>0:
@@ -250,6 +265,7 @@ B64Enc.write(s str,dst *str.Buf) uses alloc:
  _n=s.len-end
  for j.._n: _tail[j]=s[end+j]
 
+/// Encodes any pending bytes with the selected padding and resets the encoder.
 B64Enc.finish(dst *str.Buf) uses alloc:
  if _n>0:
   _encode_into(_tail[.._n] as str,dst,mode)
@@ -259,12 +275,14 @@ B64Enc.finish(dst *str.Buf) uses alloc:
 /// On error the current write is rolled back. Previous writes remain committed.
 struct B64Dec: mode Base64, _tail byte[4], _n uint, _sealed bool
 
+/// Creates a streaming decoder. Call `finish` after the final chunk.
 b64_decoder(mode Base64=Base64.Standard) B64Dec: B64Dec{mode=mode}
 
 _group(s str,dst *str.Buf,mode Base64,last bool)!bad_base64 uses alloc:
  last||s[s.len-1]!='=' else bad_base64
  _decode_into(s,dst,mode)?
 
+/// Appends decoded groups and saves any partial group. Errors roll back this write.
 B64Dec.write(s str,dst *str.Buf)!bad_base64 uses alloc:
  if s.len==0: return
  !_sealed else bad_base64
@@ -289,6 +307,7 @@ B64Dec.finish(dst *str.Buf)!bad_base64 uses alloc:
 /// Incremental hex decoder. For encoding, each hex_encode_into call is independent.
 struct HexDec: _high ?byte
 
+/// Appends decoded byte pairs and saves a trailing hex digit across chunks. Errors roll back this write.
 HexDec.write(s str,dst *str.Buf)!bad_hex uses alloc:
  if s.len==0: return
  i=if _high==none: 0 else: 1
@@ -306,6 +325,7 @@ HexDec.write(s str,dst *str.Buf)!bad_hex uses alloc:
  if !_unhex(s[i..end],dst) { dst.truncate(mark); fail bad_hex }
  _high=next
 
+/// Returns `bad_hex` if a final digit still needs its partner.
 HexDec.finish()!bad_hex:
  _high==none else bad_hex
 

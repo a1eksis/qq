@@ -263,6 +263,7 @@ impl Checker<'_> {
             let ft = elems.get(i).copied().unwrap_or(self.types.error);
             let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm));
             if let Some(&(_, prev, kind)) = binding {
+                if ctx.report { self.fn_values.retire(kind); }
                 if ctx.report && matches!(kind, BindingKind::Loop | BindingKind::Receiver) && ft != self.types.error && elems.len() == names.len() {
                     self.diags.error("E116", span, format!("cannot assign to immutable binding '{nm}'"));
                 }

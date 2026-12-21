@@ -8,6 +8,7 @@ import std/metal
 import std/os
 import std/str
 import std/ui
+import std/unicode
 import std/vec
 
 const _MAX_DIM uint = 16384
@@ -44,6 +45,7 @@ struct Window:
  _px vec.Vec<byte>
  _clip str.Buf
  _app, _nswin, _layer, _bl_dev, _bl_queue, _bl_pipe, _bl_tex, _bl_rpd uint
+ _thread os.ThreadBound
 
 struct _CGPoint: x, y f64
 struct _CGSize: w, h f64
@@ -266,18 +268,31 @@ open(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
 /// Deterministically releases all AppKit, QuartzCore, Metal, and CPU resources.
 Window.close() uses alloc io { _release_native(); _metal.close(); _metal_ok = false; _fb.close(); _px.close(); _clip.close(); _closed = true }
 
+/// Returns the content width in logical points.
 Window.width() f32: w as f32
+/// Returns the content height in logical points.
 Window.height() f32: h as f32
+/// Returns the content width in backing pixels.
 Window.pixel_width() uint: ((w as f32) * _scale) as uint
+/// Returns the content height in backing pixels.
 Window.pixel_height() uint: ((h as f32) * _scale) as uint
+/// Returns the number of backing pixels per logical point.
 Window.scale() f32: _scale
+/// Reports whether the window runs offscreen with synthetic input.
 Window.is_headless() bool: _headless
+/// Reports whether the Metal renderer is active for draw lists.
 Window.uses_gpu() bool: _metal_ok
+/// Counts frames presented by `present` and `present_rgba`.
 Window.frame_count() uint: _frames
+/// Returns the CRC-32 of the last presented RGBA8 pixels.
 Window.last_frame_crc() word: _last_crc
+/// Copies the current frame's input snapshot for `Ui.begin_frame`.
 Window.input() ui.Input: _inp
+/// Borrows the current events until the next `running()` call.
 Window.events() const *Events: &_ev
+/// Marks the window closed so `running()` returns false.
 Window.request_close() { _closed = true; _ev.closed = true }
+/// Returns an owned buffer containing the Metal device name or `cpu-sdf`.
 Window.device_name() str.Buf uses alloc io { if _metal_ok: return _metal.device_name(); b = str.buf_new(); b.push("cpu-sdf"); b }
 
 /// Updates the native window title (no-op in headless mode).
@@ -286,12 +301,19 @@ Window.set_title(title str) uses alloc io:
  tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
  trust { pool = metal.pool_push(); _ = metal.msg1(_nswin, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint)); metal.pool_pop(pool) }
 
+/// Queues the pointer position and left-button state for the next headless frame.
 Window.inject_pointer(mx, my f32, down bool) { _pend.mx = mx; _pend.my = my; _pend.down = down; _has_ptr = true; if down && !_last_inj_down { _pend.pressed = true }; if !down && _last_inj_down { _pend.released = true }; _last_inj_down = down }
+/// Queues a left-button press and release in one headless frame.
 Window.inject_click(mx, my f32) { inject_pointer(mx, my, true); inject_pointer(mx, my, false) }
+/// Queues pointer coordinates and right-button state for the next headless frame.
 Window.inject_right_pointer(mx, my f32, down bool) { _pend.mx = mx; _pend.my = my; _pend.right_down = down; _has_rptr = true; if down && !_last_inj_rdown { _pend.right_pressed = true }; if !down && _last_inj_rdown { _pend.right_released = true }; _last_inj_rdown = down }
+/// Accumulates horizontal and vertical scroll deltas for the next headless frame.
 Window.inject_scroll(dx, dy f32) { _pend.scroll_dx += dx; _pend.scroll_dy += dy }
+/// Sets the pending key press or release and modifiers for a headless frame.
 Window.inject_key(key word, down bool, mods word = 0) { _pend.mods = mods; if down: _pend.key_down = key else: _pend.key_up = key }
+/// Queue text for the next headless frame. Only complete UTF-8 characters fit in its 64 bytes.
 Window.inject_text(s str) { for i..s.len { if _pend.text_len >= 64 { break }; _pend.text[_pend.text_len] = s[i]; _pend.text_len++ } }
+/// Queues a headless resize if each dimension is between 1 and 16,384 points.
 Window.inject_resize(nw, nh uint) { if nw > 0 && nh > 0 && nw <= _MAX_DIM && nh <= _MAX_DIM { _has_resize = true; _pend_w = nw; _pend_h = nh } }
 
 Window._pump_native() uses io:
@@ -354,6 +376,11 @@ Window.running() bool uses io:
   if _has_resize { w = _pend_w; h = _pend_h; _ev.resized = true }
   _pend = Events{}; _has_ptr = false; _has_rptr = false; _has_resize = false
  else: _pump_native()
+ // Both event sources can fill the buffer partway through a UTF-8 character.
+ if _ev.text_len > 0 && !str.is_utf8(_ev.text_str()):
+  text = _ev.text_str(); end = 0
+  while end < text.len: _ = unicode.next(text, &end) !badutf8: break
+  _ev.text_len = end
  _inp = ui.input_new(mx = _ev.mx, my = _ev.my, down = _ev.down, pressed = _ev.pressed, released = _ev.released, key = _ev.key_down)
  !_closed
 
@@ -437,4 +464,9 @@ test "window headless lifecycle, synthetic events, clipboard, resize, and GPU/CP
  gp = win.readback_rgba(); cp = cpu_win.readback_rgba()
  assert(gp.len == cp.len && gp[0] == cp[0] && gp[1] == cp[1] && gp[2] == cp[2])
  win.present_rgba(cp); assert(win.last_frame_crc() == cpu_win.last_frame_crc())
+ prefix = str.repeat("x", 63)
+ win.inject_text(prefix.as_str()); win.inject_text("é")
+ assert(win.running() && win.events().text_str() == prefix.as_str())
+ win.inject_text(prefix.as_str()[..60]); win.inject_text("🦘")
+ assert(win.running() && win.events().text_len == 64 && str.ends_with(win.events().text_str(), "🦘"))
  win.request_close(); assert(!win.running())

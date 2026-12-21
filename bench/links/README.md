@@ -1,15 +1,15 @@
 # Extract links and form fields
 
-Run these commands from the repository root with Python 3.9 or later, Rust, Go and QQ. The benchmark uses `bin/qq` on Apple Silicon macOS and `target/release/qqc` with Clang on other Unix hosts. Set `QQ_BIN` to use another compiler.
+Run these commands from the repository root with Python 3.9 or later, Rust, Go and qq. The benchmark uses `bin/qq` on Apple Silicon macOS and `target/release/qqc` with Clang on other Unix hosts. Set `QQ_BIN` to use another compiler.
 
 ```sh
 python3 bench/links.py
 python3 bench/links.py --runs 7 --live
 ```
 
-The QQ app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. It requires curl for public HTTPS fetches. The loopback measurement uses `std/http` directly.
+The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. It requires curl for public HTTPS fetches. The loopback measurement uses `std/http` directly.
 
-The first command stays on your machine. It builds the [QQ](links.qq), [Rust](links.rs) and [Go](links.go) examples in a temporary directory and runs them alongside [Python](links.py). All four must match [the expected JSON](fixture.json) for [the sample page](fixture.html). The optional `--live` check downloads `https://example.com/` once with curl and sends the same HTML through all four loopback servers. A page with no links or controls gives two empty arrays.
+The first command stays on your machine. It builds the [qq](links.qq), [Rust](links.rs) and [Go](links.go) examples in a temporary directory and runs them alongside [Python](links.py). All four must match [the expected JSON](fixture.json) for [the sample page](fixture.html). The optional `--live` check downloads `https://example.com/` once with curl and sends the same HTML through all four loopback servers. A page with no links or controls gives two empty arrays.
 
 ## Check individual GETs
 
@@ -33,7 +33,7 @@ Each app accepts `[--loopback] [FILE|HTTPS_URL [COUNT]]`. With no arguments it d
 - `links` includes every `a` or `area` with an `href`, in source order. Each entry has the original URL in `href`, the remaining attributes in `attrs` and the trimmed link text in `text`. Relative URLs and duplicates are preserved.
 - `fields` includes `input`, `select`, `textarea` and `button` elements with their tag, attributes and trimmed text. An input's value is in `attrs.value`. A select's text includes all its options. Boolean attributes have an empty string value.
 
-Use static UTF-8 HTML. The samples skip comments and scripts, never execute JavaScript and never follow extracted links. QQ, Rust and Go scan a limited subset of HTML. Python uses `html.parser`. Malformed HTML and unusual character references can give different results. Keep in mind that field attributes can contain private data.
+Use static UTF-8 HTML. The samples skip comments and scripts, never execute JavaScript and never follow extracted links. qq, Rust and Go scan a limited subset of HTML. Python uses `html.parser`. Malformed HTML and unusual character references can give different results. Keep in mind that field attributes can contain private data.
 
 ## Read the timings
 
@@ -43,4 +43,19 @@ Each measured batch runs inside one process. The runner rotates language order, 
 - **HTTP + parse + JSON** adds a sequential HTTP/1.1 GET to a server in the same process on an OS-assigned `127.0.0.1` port. Each request opens a fresh TCP connection. The range spans the fastest and slowest batch averages. Requests/s is the reciprocal of the median time.
 - **File CLI** includes process startup, reading the sample, extraction, JSON output and exit. **HTTP peak RSS** comes from a separate one-request invocation.
 
-The results describe these programs and libraries on your machine. QQ uses `std/http`, Go uses `net/http`, Python uses `http.server` and `http.client`, and Rust implements only the fixed loopback exchange over `std::net`. Build time and public network latency are separate from the table.
+The results describe these programs and libraries on your machine. qq uses `std/http`, Go uses `net/http`, Python uses `http.server` and `http.client`, and Rust implements only the fixed loopback exchange over `std::net`. Build time and public network latency are separate from the table.
+
+## Results
+
+On macOS arm64, `python3 bench/links.py --runs 7` checked five links and five fields against [the expected JSON](fixture.json). Each batch used the same 995-byte page for 3,000 in-memory extractions or 50 loopback requests. The runner discarded one warmup batch and took the median of the next seven.
+
+| Program | Parse + JSON | HTTP + parse + JSON | File CLI | HTTP peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| [qq 0.8.7](links.qq) | 1.33 µs | 114.34 µs | 2.99 ms | 1.88 MiB |
+| [Rust 1.100.1](links.rs) | 3.81 µs | 136.62 µs | 2.66 ms | 2.14 MiB |
+| [Go 1.27.4](links.go) | 7.12 µs | 184.24 µs | 4.69 ms | 12.62 MiB |
+| [Python 3.9.6](links.py) | 117.62 µs | 365.45 µs | 35.29 ms | 16.12 MiB |
+
+The [runner](../links.py) used `qq build -t aarch64 --release -O3`, `rustc --edition=2021 -O` and `go build`. qq uses [std/html](../../std/html.qq). The Rust program includes its own scanner. Python uses `html.parser`. The timings compare these implementations on this input. Rust had the shortest file CLI time.
+
+The [README](../../README.md) counts each whole source file with `o200k_base` from `js-tiktoken` 1.0.21, including comments, tests and the final newline. The qq program is 1,217 tokens with its two inline tests and 1,034 without them. These counts exclude library code and the tokens spent prompting, checking and fixing a program.

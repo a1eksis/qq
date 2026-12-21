@@ -119,6 +119,10 @@ _INDEX = """import std/vec
 struct Index: hashes,slots vec.Vec<uint>
 """
 
+_CHAIN = _REPORT.replace(": text.push(s)", """: _mark(s=s r=self)
+_mark(r *Report,s str) uses alloc: r._sep(s)
+Report._sep(s str) uses alloc { text.push(s); text.push_byte(' ') }""").replace('"7,21"', '"7, 21"')
+
 CASES += [
     Case("iteration_replace_views", "temporal", "run", "pass", """import std/str
 import std/vec
@@ -181,6 +185,18 @@ f() uses alloc:
  _=parts[0][0]""", "err:E130"),
     Case("iteration_forward", "temporal", "run", "pass", _REPORT,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_forward_calls", "temporal", "run", "pass",
+         _REPORT.replace(": text.push(s)", " { text.push(s); self.text.push_byte(' ') }")
+                .replace(": write(n=n+1 out=&r.text)", " { write(n=n+1 out=&r.text); r.text.push_byte('%') }")
+                .replace('"7,21"', '"7%, 21%"'),
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("forward_mixed", _REPORT.replace(": text.push(s)", " { text.push(s); lines.reserve(1) }"), "err:E130"),
+    _check("forward_calls_mem", _REPORT.replace(": text.push(s)", " { text.push(s); text.push_byte(9) }")
+           .replace("uses alloc", "uses alloc mem"), "err:E130"),
+    Case("iteration_forward_chain", "temporal", "run", "pass", _CHAIN,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("forward_chain_mixed", _CHAIN.replace("text.push_byte(' ')", "lines.reserve(1)"), "err:E130"),
+    _check("forward_chain_mem", _CHAIN.replace("uses alloc", "uses alloc mem"), "err:E130"),
     _check("forward_self", _REPORT.replace("text.push(s)", "lines.push(Row{1 1})"), "err:E130"),
     _check("forward_named", _REPORT.replace("write(n=n+1 out=&r.text)", "r.lines.push(Row{n n})"), "err:E130"),
     _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") +

@@ -450,7 +450,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_csv<T>(&mut self, close: &TokKind, mut f: impl FnMut(&mut Self) -> Option<T>) -> Vec<T> {
         let mut out = Vec::new();
-        while !self.at(close) && !self.at(&TokKind::Eof) {
+        while !self.at(close) && !self.at_stmt_end() {
             let before = self.pos;
             if let Some(v) = f(self) { out.push(v); }
             self.eat(&TokKind::Comma);

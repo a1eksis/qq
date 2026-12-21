@@ -1,0 +1,179 @@
+/// RISC-V 32-bit (`RV32IM`) codegen optimizations: immediate ALU/shifts/const-mul/div,
+/// direct compare-and-branch on pinned registers, base+offset addressing, and direct-to-reg assigns.
+
+import ast.*; import tys.*; import rv_common.*; import rv32_asm.*; import rv_reg.*
+
+_lhs_reg32(g *RGen, eid uint) uint uses alloc mem:
+ pr = pinned_read(g, eid); if pr != 0: return pr
+ rv32_expr.emit_val(g, eid, 0); A0
+
+_swap_cmp(op uint) uint: if op == BO_LT: BO_GT elif op == BO_LE: BO_GE elif op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
+
+_cmp_br_f3(op uint, sg, on_true bool) (uint, bool):
+ sw = op == BO_GT || op == BO_LE
+ f3 = if op == BO_EQ: BR_EQ elif op == BO_NE: BR_NE elif op == BO_LT || op == BO_GT: (if sg: BR_LT else: BR_LTU) else: (if sg: BR_GE else: BR_GEU)
+ (if on_true: f3 else: f3 ^ 1, sw)
+
+emit_int32_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
+ t = g.sm.tys[ty]; sg = t.kind == K_INT && t.flag
+ if is_cmp(op):
+  if op == BO_EQ { g.a.sub(rd, lr, rr); g.a.seqz(rd, rd) }
+  elif op == BO_NE { g.a.sub(rd, lr, rr); g.a.snez(rd, rd) }
+  elif op == BO_LT { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr) }
+  elif op == BO_LE { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr); g.a.xori(rd, rd, 1) }
+  elif op == BO_GT { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr) }
+  else { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr); g.a.xori(rd, rd, 1) }
+  return
+ if op == BO_ADD: g.a.add(rd, lr, rr)
+ elif op == BO_SUB: g.a.sub(rd, lr, rr)
+ elif op == BO_MUL: g.a.mul(rd, lr, rr)
+ elif op == BO_AND: g.a.and_(rd, lr, rr)
+ elif op == BO_OR: g.a.or_(rd, lr, rr)
+ elif op == BO_XOR: g.a.xor_(rd, lr, rr)
+ elif op == BO_SHL: g.a.sll(rd, lr, rr)
+ elif op == BO_SHR { if sg: g.a.sra(rd, lr, rr) else: g.a.srl(rd, lr, rr) }
+ elif op == BO_DIV || op == BO_REM:
+  trap_if(g, BR_EQ, rr, ZERO, 0x10)
+  if sg { if op == BO_DIV: g.a.div(rd, lr, rr) else: g.a.rem(rd, lr, rr) }
+  else { if op == BO_DIV: g.a.divu(rd, lr, rr) else: g.a.remu(rd, lr, rr) }
+ norm_reg(g, rd, ty)
+
+emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
+ sv = ((v32 as word) as i32) as int; f12 = fits12(sv); sg = g.sm.is_signed(cty)
+ if op == BO_ADD && f12 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, sv); norm_reg(g, rd, cty); return }
+ if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, 0 - sv); norm_reg(g, rd, cty); return }
+ if op == BO_AND && f12 { g.a.andi(rd, lr, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, rd, cty); return }
+ if op == BO_OR && f12 { if sv == 0: g.a.mv(rd, lr) else: g.a.ori(rd, lr, sv); norm_reg(g, rd, cty); return }
+ if op == BO_XOR && f12 { if sv == 0: g.a.mv(rd, lr) else: g.a.xori(rd, lr, sv); norm_reg(g, rd, cty); return }
+ if op == BO_SHL { sh = v32 & 31; if sh == 0: g.a.mv(rd, lr) else: g.a.slli(rd, lr, sh); norm_reg(g, rd, cty); return }
+ if op == BO_SHR { sh = v32 & 31; if sh == 0: g.a.mv(rd, lr) elif sg: g.a.srai(rd, lr, sh) else: g.a.srli(rd, lr, sh); if sg: norm_reg(g, rd, cty); return }
+ if op == BO_MUL:
+  if v32 == 0 { g.a.li(rd, 0); return }
+  if v32 == 1 { g.a.mv(rd, lr); norm_reg(g, rd, cty); return }
+  if (v32 & (v32 - 1)) == 0 { g.a.slli(rd, lr, ctz(v32)); norm_reg(g, rd, cty); return }
+ if (op == BO_DIV || op == BO_REM) && v32 != 0:
+  if !sg && (v32 & (v32 - 1)) == 0:
+   if op == BO_DIV { sh = ctz(v32); if sh == 0: g.a.mv(rd, lr) else: g.a.srli(rd, lr, sh) }
+   else { mask = v32 - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T0, mask); g.a.and_(rd, lr, T0) } }
+   norm_reg(g, rd, cty); return
+  g.a.li(T0, v32)
+  if sg { if op == BO_DIV: g.a.div(rd, lr, T0) else: g.a.rem(rd, lr, T0) }
+  else { if op == BO_DIV: g.a.divu(rd, lr, T0) else: g.a.remu(rd, lr, T0) }
+  norm_reg(g, rd, cty); return
+ if op == BO_EQ && v32 == 0 { g.a.seqz(rd, lr); return }
+ if op == BO_NE && v32 == 0 { g.a.snez(rd, lr); return }
+ if (op == BO_LT || op == BO_GE) && (if sg: f12 else: v32 <= 2047):
+  if sg: g.a.slti(rd, lr, sv) else: g.a.sltiu(rd, lr, sv)
+  if op == BO_GE: g.a.xori(rd, rd, 1)
+  return
+ g.a.li(T0, v32); emit_int32_rr(g, op, cty, rd, lr, T0)
+
+is_cf32(sm *Sema, id uint) bool:
+ if id == NO: return true
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_STR: return true
+ if k == EK_UNARY: return is_cf32(sm, ex.b)
+ if k == EK_CAST: return is_scalar(sm, sm.einfo[id].ty) && is_cf32(sm, ex.b)
+ if k in EK_ADDROF,EK_DEREF,EK_FIELD: return is_scalar(sm, sm.einfo[id].ty) && is_cf32(sm, ex.a)
+ if k == EK_INDEX: return !ex.flag && is_scalar(sm, sm.einfo[id].ty) && is_cf32(sm, ex.a) && is_cf32(sm, ex.b)
+ if k == EK_BINARY:
+  if (ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty): return false
+  if is_i64(sm, sm.einfo[id].ty) && (ex.a in BO_DIV,BO_REM,BO_SHL,BO_SHR): return false
+  return is_cf32(sm, ex.b) && is_cf32(sm, ex.c)
+ false
+
+try_bin_opt32(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
+ if is_i64(g.sm, cty) || g.sm.is_float(cty): return false
+ is_sh = op == BO_SHL || op == BO_SHR
+ rc = bk_util.const_u64(g.sm, rhs)
+ if rc.ok:
+  lr = pinned_read(g, lhs)
+  if lr == 0 { rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); lr = A0 }
+  emit_bin32_imm_r(g, op, cty, rd, lr, rc.v & 0xffffffff); return true
+ lc = bk_util.const_u64(g.sm, lhs)
+ if lc.ok && ((op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR) || is_cmp(op)):
+  rr = pinned_read(g, rhs)
+  if rr == 0 { rv32_expr.emit_coerce(g, rhs, cty, 0); rr = A0 }
+  sop = if is_cmp(op): _swap_cmp(op) else: op
+  emit_bin32_imm_r(g, sop, cty, rd, rr, lc.v & 0xffffffff); return true
+ rr = pinned_read(g, rhs); lr = pinned_read(g, lhs)
+ if rr != 0 && lr != 0 { emit_int32_rr(g, op, cty, rd, lr, rr); return true }
+ if rr != 0 && !has_blk_expr(g.sm, lhs) && (is_callee_saved(rr) || is_cf32(g.sm, lhs)):
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); emit_int32_rr(g, op, cty, rd, A0, rr); return true
+ if can_simple(g, rhs, g.sm.einfo[rhs].ty):
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _ = try_emit_simple(g, rhs, T0); emit_int32_rr(g, op, cty, rd, A0, T0); return true
+ if lr != 0 && !has_blk_expr(g.sm, rhs) && (is_callee_saved(lr) || is_cf32(g.sm, rhs)):
+  rv32_expr.emit_coerce(g, rhs, if is_sh: NO else: cty, 0); emit_int32_rr(g, op, cty, rd, lr, A0); return true
+ false
+
+_emit_br32_pair(g *RGen, op uint, sg, on_true bool, lr, rr uint) uint uses alloc:
+ f3, sw = _cmp_br_f3(op, sg, on_true)
+ g.a.b_fwd(f3, if sw: rr else: lr, if sw: lr else: rr)
+
+emit_br_list32(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
+ sm = g.sm; ct = sm.einfo[cond].ty
+ if sm.is_opt(ct):
+  rv32_expr.emit_val(g, cond, 0); g.a.load_sz(A0, A0, sm.ty_size(sm.unwrap_opt(ct)) as int, 1, false)
+  brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO)); return
+ ex = sm.ctx.exprs[cond]; k = ex.kind
+ if k == EK_BOOL { if ex.flag == on_true: brs.push(g.a.j_fwd()); return }
+ if k == EK_UNARY && ex.a == UO_NOT { emit_br_list32(g, ex.b, !on_true, brs); return }
+ if k == EK_BINARY && (ex.a == BO_LAND || ex.a == BO_LOR):
+  if (ex.a == BO_LAND) != on_true { emit_br_list32(g, ex.b, on_true, brs); emit_br_list32(g, ex.c, on_true, brs); return }
+  use sk = vec.with_cap<uint>(4); emit_br_list32(g, ex.b, !on_true, &sk); emit_br_list32(g, ex.c, on_true, brs)
+  for j in sk: g.a.patch_j_here(j)
+  return
+ if k == EK_BINARY && is_cmp(ex.a):
+  lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+  if sm.is_opt(lt) { emit_br_list32(g, numeric.opt_arg(sm, ex.b, ex.c), on_true == (ex.a == BO_NE), brs); return }
+  if !(sm.is_str_like(lt) && sm.is_str_like(rt)):
+   ut = sm.unify(lt, rt)
+   if is_i64(sm, ut):
+    rc = bk_util.const_u64(sm, ex.c)
+    if rc.ok && (ex.a == BO_EQ || ex.a == BO_NE):
+     rv32_expr.emit_coerce(g, ex.b, ut, 0)
+     if rc.v == 0 { g.a.or_(A0, A0, A1) }
+     else { li64(&g.a, T0, T1, rc.v); g.a.xor_(T2, A0, T0); g.a.xor_(T3, A1, T1); g.a.or_(A0, T2, T3) }
+     brs.push(g.a.b_fwd(if (ex.a == BO_NE) == on_true: BR_NE else: BR_EQ, A0, ZERO)); return
+   elif !sm.is_float(ut):
+    sg = sm.is_signed(ut); rc = bk_util.const_u64(sm, ex.c)
+    if rc.ok:
+     v = rc.v & 0xffffffff
+     if v == 0 && (ex.a == BO_EQ || ex.a == BO_NE):
+      le = sm.ctx.exprs[ex.b]
+      if le.kind == EK_BINARY && le.a == BO_AND:
+       mc = bk_util.const_u64(sm, le.c)
+       if mc.ok && fits12(((mc.v & 0xffffffff) as word as i32) as int):
+        xr = _lhs_reg32(g, le.b); g.a.andi(T0, xr, ((mc.v & 0xffffffff) as word as i32) as int)
+        brs.push(g.a.b_fwd(if (ex.a == BO_NE) == on_true: BR_NE else: BR_EQ, T0, ZERO)); return
+     lr = _lhs_reg32(g, ex.b)
+     if v == 0: brs.push(_emit_br32_pair(g, ex.a, sg, on_true, lr, ZERO))
+     else { g.a.li(T0, v); brs.push(_emit_br32_pair(g, ex.a, sg, on_true, lr, T0)) }
+     return
+    lc = bk_util.const_u64(sm, ex.b)
+    if lc.ok:
+     v = lc.v & 0xffffffff; rr = _lhs_reg32(g, ex.c); sop = _swap_cmp(ex.a)
+     if v == 0: brs.push(_emit_br32_pair(g, sop, sg, on_true, rr, ZERO))
+     else { g.a.li(T0, v); brs.push(_emit_br32_pair(g, sop, sg, on_true, rr, T0)) }
+     return
+    rr = pinned_read(g, ex.c); lr = pinned_read(g, ex.b)
+    if rr != 0 && lr != 0 { brs.push(_emit_br32_pair(g, ex.a, sg, on_true, lr, rr)); return }
+    if rr != 0 && !has_blk_expr(sm, ex.b) && (is_callee_saved(rr) || is_cf32(sm, ex.b)):
+     rv32_expr.emit_val(g, ex.b, 0); brs.push(_emit_br32_pair(g, ex.a, sg, on_true, A0, rr)); return
+    if can_simple(g, ex.c, rt):
+     rv32_expr.emit_val(g, ex.b, 0); _ = try_emit_simple(g, ex.c, T0); brs.push(_emit_br32_pair(g, ex.a, sg, on_true, A0, T0)); return
+ pr = pinned_read(g, cond)
+ if pr != 0: brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, pr, ZERO))
+ else { rv32_expr.emit_val(g, cond, 0); if is_i64(sm, ct) { g.a.or_(A0, A0, A1) }; brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO)) }
+
+try_emit_to32(g *RGen, eid, rd, tt uint) bool uses alloc mem:
+ sm = g.sm
+ if sm.einfo[eid].ty != tt || is_i64(sm, tt) || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ if can_simple(g, eid, tt): return try_emit_simple(g, eid, rd)
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && !(ex.a in BO_LAND,BO_LOR):
+  lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+  if !sm.is_opt(lt) && !(sm.is_str_like(lt) && sm.is_str_like(rt)):
+   cty = if is_cmp(ex.a): sm.unify(lt, rt) else: tt
+   if try_bin_opt32(g, ex.a, ex.b, ex.c, cty, rd): return true
+ false

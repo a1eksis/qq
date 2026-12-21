@@ -1,0 +1,134 @@
+/// Build with `qq build -t web -o graph examples/flamegraph/main.qq` and serve graph/ over HTTP.
+import std/web
+import profile
+
+const SAMPLE=r"compile;frontend;parse;tokens;identifier 156
+compile;frontend;parse;tokens;number 84
+compile;frontend;parse;expression 100
+compile;frontend;check;resolve 112
+compile;frontend;check;borrow 108
+compile;frontend;check 40
+compile;backend;optimize;inline 140
+compile;backend;optimize;fold 80
+compile;backend;emit;code 125
+compile;backend;emit;link 55"
+
+const CSS=r"
+:root{color-scheme:light;--page:#f3f7f4;--panel:#fff;--ink:#112f28;--sub:#4b675d;--edge:#d8e4dc;--accent:#12654d;--gap:26px}
+@media(prefers-color-scheme:dark){
+ :root{color-scheme:dark;--page:#0e1917;--panel:#15231f;--ink:#e9f7ee;--sub:#a9c2b7;--edge:#30443b;--accent:#8ae9c3}
+}
+body{background:var(--page);color:var(--ink)}
+main{max-width:990px;margin:auto;padding:40px 24px}
+header,label{font-size:14px;font-weight:600;color:var(--accent)}
+header,form div{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(32px,5vw,48px);line-height:1.1;letter-spacing:-.05em;margin:12px 0}
+p,small{color:var(--sub);margin:0}
+section,textarea{border:1px solid var(--edge);border-radius:16px;background:var(--panel)}
+section{padding:var(--gap);margin:24px 0}
+#graph{position:relative;padding-top:var(--height);background:linear-gradient(90deg,var(--edge) 1px,transparent 1px) 0 0/25% var(--height) repeat-x}
+#graph>span{position:absolute;top:calc(var(--height) - var(--row));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;border:1px solid var(--panel);border-radius:6px;color:#092f24;font:600 13px/36px ui-monospace,monospace;cursor:crosshair}
+#graph>output,#hint{padding-top:14px;font-size:14px;overflow-wrap:anywhere}
+#graph>output{max-height:calc(14px + 4.5em);overflow:hidden}
+#graph>output,#graph:has(span:is(:focus,:hover)) #hint{display:none}
+#graph>span:focus+output,#graph>span:hover+output{display:block}
+#graph:has(span:hover)>span:focus:not(:hover)+output{display:none}
+#graph>span:hover,#graph:not(:has(span:hover))>span:focus{outline:2px solid #082f24;outline-offset:-2px;z-index:1}
+#status{font-variant-numeric:tabular-nums}
+button{background:var(--panel);color:var(--accent);font:inherit;font-size:13px;font-weight:600;border-color:var(--edge);padding:6px 12px;border-radius:8px}
+button:hover{background:var(--edge);border-color:var(--edge)}
+textarea{width:100%;display:block;margin:10px 0;resize:vertical;padding:16px var(--gap);font:14px/1.5 ui-monospace,monospace;color:var(--ink)}
+textarea:focus,button:focus-visible{outline:2px solid var(--accent)}
+@media(max-width:550px){
+ :root{--gap:14px}
+ main{padding:22px 12px}
+ header{gap:3px;font-size:13px}
+ #graph>span{font-size:11px}
+ #graph>output,#hint{font-size:13px}
+ textarea{font-size:16px}
+}
+"
+
+_height(depth uint) uint: depth*38
+
+// Reuse one pair of elements per frame, even as the input shrinks and grows.
+_draw(graph web.El,i uint,f profile.Frame,total uint):
+ key=f"bar{i}"
+ tip=f"tip{i}"
+ bar=web.by_id(key.as_str())
+ detail=web.by_id(tip.as_str())
+ if !bar.valid():
+  bar=web.node(graph,"span",key.as_str())
+  web.set_attr(bar,"tabindex","0")
+  web.set_attr(bar,"role","img")
+  detail=web.node(graph,"output",tip.as_str())
+  web.set_attr(detail,"aria-hidden","true")
+ x=(f.left as f64)*100.0/(total as f64)
+ width=(f.samples as f64)*100.0/(total as f64)
+ hue=155-i%5*9
+ light=58+(f.depth%6)*5
+ web.set_attr(bar,"style",f"left:{x:.5}%;width:{width:.5}%;--row:{_height(f.depth)}px;background:hsl({hue} 60% {light}%)")
+ web.set_text(bar,f.name)
+ label=f"{width:.1}% · total {f.samples} · self {f.own} · {f.name}"
+ web.set_attr(bar,"aria-label",label.as_str())
+ web.set_text(detail,label.as_str())
+
+_hide(from uint):
+ for i in from..web.slot_get(0) as uint:
+  key=f"bar{i}"
+  bar=web.by_id(key.as_str())
+  web.set_style(bar,"display","none")
+  web.set_text(bar,"")
+  web.set_attr(bar,"aria-label","")
+  tip=f"tip{i}"
+  web.set_text(web.by_id(tip.as_str()),"")
+ web.slot_set(0,from as int)
+
+_clear() web.El:
+ _hide(1)
+ web.set_text(web.by_id("status"),"")
+ web.set_style(web.by_id("graph"),"--height","0px")
+ web.by_id("hint")
+
+_render(text str):
+ row=0
+ p=profile.parse(text,&row) catch {
+  large: return web.set_text(_clear(),f"Use at most {profile.MAX_BYTES/1024} KiB of folded stacks.")
+  syntax: return web.set_text(_clear(),f"Line {row} needs a stack and a positive count, like main;read 42.")
+  overflow: return web.set_text(_clear(),f"Line {row} exceeds the 64-bit sample limit.")
+  deep: return web.set_text(_clear(),f"Line {row} exceeds {profile.MAX_DEPTH} levels.")
+  wide: return web.set_text(_clear(),f"Line {row} exceeds {profile.MAX_FRAMES} frames.")
+ }
+ if p.depth==0: return web.set_text(_clear(),"Paste folded stacks below to see a profile.")
+ graph=web.by_id("graph")
+ total=p.frames[0].samples
+ web.set_text(web.by_id("status"),f"Samples {total} · Frames {p.frames.len-1} · Depth {p.depth}")
+ web.set_text(web.by_id("hint"),"Hover or focus a frame to inspect its samples.")
+ web.set_style(graph,"--height",f"{_height(p.depth)}px")
+ for i in 1..p.frames.len: _draw(graph,i,p.frames[i],total)
+ _hide(p.frames.len)
+
+_restore(): _render(SAMPLE)
+
+main() uses io alloc:
+ _=web.node(web.body(),"style",label=CSS)
+ page=web.node(web.body(),"main")
+ head=web.node(page,"header")
+ _=web.node(head,"strong",label="qq / WebAssembly")
+ status=web.node(head,"span","status")
+ web.set_attr(status,"role","status")
+ _=web.node(page,"h1",label="Flame graph")
+ _=web.node(page,"p",label="Read from the bottom up. Wider frames appear in more samples.")
+ graph=web.node(web.node(page,"section"),"div","graph")
+ web.set_attr(web.node(graph,"p","hint"),"role","status")
+ form=web.node(page,"form")
+ row=web.node(form,"div")
+ web.set_attr(web.node(row,"label",label="Folded stacks"),"for","stacks")
+ web.set_attr(web.button(row,"restore","Restore sample",_restore),"type","reset")
+ input=web.node(form,"textarea","stacks",SAMPLE)
+ web.set_attr(input,"rows","10")
+ web.set_attr(input,"wrap","off")
+ web.set_attr(input,"spellcheck","false")
+ web.on_text(input,_render)
+ _=web.node(form,"small",label="Synthetic compiler profile. Edit a count or paste your own stacks. Everything runs in this tab.")
+ _restore()

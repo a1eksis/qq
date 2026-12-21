@@ -145,12 +145,20 @@ pub struct Diag {
     pub msg: String,
     pub hint: Option<String>,
     pub mutation: Option<Span>,
+    pub binding: Option<Span>,
     pub fix: Option<Fix>,
 }
 
 #[derive(Default, Clone)]
 pub struct DiagBag {
     pub items: Vec<Diag>,
+}
+
+impl Diag {
+    pub fn related(&self) -> impl Iterator<Item = (&'static str, Span)> {
+        [("mutation", self.mutation), ("binding", self.binding)].into_iter()
+            .filter_map(|(kind, site)| site.map(|s| (kind, s)))
+    }
 }
 
 impl DiagBag {
@@ -162,6 +170,7 @@ impl DiagBag {
             msg: msg.into(),
             hint,
             mutation: None,
+            binding: None,
             fix,
         });
     }
@@ -211,9 +220,11 @@ impl DiagBag {
                 let carets = "^".repeat(width.min(max_w));
                 out.push_str(&format!("{line:>gw$} | {text}\n{} | {pad}{carets}\n", " ".repeat(gw)));
             }
-            if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
+            for (kind, site) in d.related() {
+                let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_col(site.start);
-                out.push_str(&format!("{}:{line}:{col}: note: borrow invalidated here\n", file.name));
+                let note = if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
+                out.push_str(&format!("{}:{line}:{col}: note: {note}\n", file.name));
             }
             if let Some(ref fx) = d.fix {
                 let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", fx.old) };
@@ -259,9 +270,10 @@ impl DiagBag {
                 json_esc(fname),
                 json_esc(&d.msg),
             );
-            if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
+            for (kind, site) in d.related() {
+                let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_byte_col(site.start);
-                let _ = write!(out, ",\"mutation\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name));
+                let _ = write!(out, ",\"{kind}\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}", json_esc(&file.name));
             }
             if let Some(ref h) = d.hint {
                 let _ = write!(out, ",\"suggest\":{{\"p\":[{},{}],\"s\":\"{}\"}}", d.span.start, d.span.end, json_esc(h));

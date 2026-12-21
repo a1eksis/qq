@@ -14,13 +14,13 @@ struct Plan: keep,changed bool, edges Vec<Edges>, names Vec<str>, keys Pool
 new(keep bool) Plan: Plan{=keep keys=pool_new()}
 Plan.close() uses alloc { edges.close(); names.close(); keys.close() }
 
-Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted bool) bool:
+Plan.matches(ctx const *Ctx,i uint,path,name,src str,trusted,sdk_fallback bool) bool:
  f=ctx.files[i]; m=ctx.mods[i]
- f.path==path && m.name==name && m.is_std==trusted && f.src==src
+ f.path==path && m.name==name && m.is_std==trusted && m.sdk_fallback==sdk_fallback && f.src==src
 
 // Reparse a changed suffix for fresh node IDs. Reuse only the source-derived
 // names of byte-identical modules seen in the same order.
-struct Saved: path,name str, trusted bool, first,n,prelude uint
+struct Saved: path,name str, trusted,sdk_fallback bool, first,n,prelude uint
 struct Tail: rows Vec<Saved>, names Vec<str>, copy Pool, end uint
 
 Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
@@ -30,7 +30,7 @@ Tail.save(plan const *Plan,ctx *Ctx,start uint) uses alloc:
   i=plan.edges.len-1-j; m=ctx.mods[i]; e=plan.edges[i]; f=ctx.files[i]
   at=names.len
   for k..e.n: names.push(copy.dup(plan.names[e.first+k]))
-  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,at,e.n,e.prelude})
+  rows.push(Saved{copy.dup(f.path),copy.dup(m.name),m.is_std,m.sdk_fallback,at,e.n,e.prelude})
   // The path belongs to the parser pool. The independently owned bytes survive rewind.
   ctx.files[i].path=""
 
@@ -64,7 +64,7 @@ Plan.rewind(ctx *Ctx,n uint,keep_src bool=false) uses alloc mem:
  with ctx
  mods.truncate(n)
  for f in Counts.fields: f.ptr(ctx).truncate(f.get(p.counts))
- diags.clear(); warnings.clear(); fix_index.clear(); errs=0; silent=false
+ diags.clear(); warnings.clear(); fix_index.clear(); errs=0; silent=false; sdk_hint=false
  if n==0: edited.rewind(PoolMark{})
  sp.rewind(p.strings); keys.rewind(p.keys)
 
@@ -138,6 +138,7 @@ Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch,ref
    _=prs.parse_module_with(ctx,name,i,&toks,psc)
    if ctx.errs>0 { rewind(ctx,0); return false }
   ctx.mods[i].is_std=p.trusted
+  ctx.mods[i].sdk_fallback=p.sdk_fallback
   refs.clear(); refs.extend_slice(tail.names[p.first..p.first+p.n])
   record(ctx,p.prelude,refs)
  if ctx.imports.len!=targets.len { rewind(ctx,0); return false }

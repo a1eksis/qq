@@ -1,0 +1,150 @@
+/// Signature help uses parser argument boundaries and the hover resolver.
+import ast.*
+import tys.*
+
+// Select the innermost call whose argument list contains the cursor.
+_call(ctx const *Ctx,m Mod,off uint) ?uint:
+ src=ctx.files[m.file].src
+ if off>src.len: return none
+ best=NO;start=0
+ for i..ctx.exprs.len:
+  e=&ctx.exprs[i]
+  if e.file!=m.file||e.kind!=EK_CALL||(e.end!=0&&off>=e.end)||e.a>=ctx.exprs.len: continue
+  cal=&ctx.exprs[e.a]
+  if !(cal.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT)||cal.s.len==0: continue
+  pos=suggest.name_start(ctx,*cal) else continue
+  if pos>=off||pos<start||cal.s.len>=off-pos: continue
+  open=pos+cal.s.len
+  if e.c>0&&src[open]=='<':
+   while open<off&&!(src[open]=='('&&str.ends_with(str.trim_right(src[pos..open]),">")): open++
+  if open>=off||src[open]!='(': continue
+  if e.end==0:
+   if ctx.errs==0: continue
+   // An unfinished call can absorb the next top-level declaration during recovery.
+   if nl=str.last_index_of_byte(src[open..off],'\n'):
+    if open+nl+1<off&&str.is_alpha(src[open+nl+1]): continue
+  start=pos;best=i
+ if best==NO: return none
+ best
+
+// The checker appends defaults, but the parser's order is the user's order.
+_active(sm *Sema,id,off,ps,n uint) uint:
+ call=sm.ctx.exprs[id];i=0
+ while i<call.ival:
+  a=sm.ctx.cargs[call.d+i]
+  if a.is_def||a.next==0||off<a.next: break
+  i++
+ if id<sm.einfo.len:
+  ei=sm.einfo[id]
+  if ei.ord_s!=0&&i<ei.ord_n&&i<call.ival: return sm.arg_slot(ei.ord_s,ei.ord_n,i)
+ if ps==NO: return i
+ // The parser can see names before an incomplete call has a checked order.
+ if i<call.ival:
+  a=sm.ctx.cargs[call.d+i]
+  if a.has_name:
+   for j..n: if sm.ctx.params[ps+j].name==a.name: return j
+   return i
+ if i>0&&sm.ctx.cargs[call.d+i-1].has_name:
+  for j..n:
+   used=false
+   for k..i:
+    a=sm.ctx.cargs[call.d+k]
+    if (if a.has_name: a.name==sm.ctx.params[ps+j].name else: k==j) {used=true;break}
+   if !used: return j
+ i
+
+_parameter(out *Buf,i uint,s str):
+ if i>0: out.push_byte(',')
+ out.push("{\"label\":");sigs.push_jstr(out,s);out.push_byte('}')
+
+// Interface calls, enum constructors and callable values have no function declaration.
+_callable(sm *Sema,cal Expr,ci ExprInfo,label,params *Buf) ?uint:
+ start=0;n=0;ret=T_VOID;effects=0
+ if ci.rk==RK_IFACE_CALL:
+  it=sm.ifaces[ci.r1]
+  method=sm.imethods[it.im_s+ci.r2]
+  label.push(it.name);label.push_byte('.')
+  start=method.par_s;n=method.par_n;ret=method.ret;effects=method.eff
+ elif ci.rk==RK_ENUM_VAL:
+  en=sm.enums[ci.r1]
+  v=sm.evars[en.v_s+ci.r2]
+  label.push(en.name);label.push_byte('.')
+  start=v.f_s;n=v.f_n
+ else:
+  if ci.ty>=sm.tys.len: return none
+  t=sm.tys[ci.ty]
+  if !(t.kind in K_FNPTR,K_CLOSURE): return none
+  start=t.a;n=t.b;ret=clos_ret(t);effects=clos_eff(t)
+ // Type display strings are transient, even for a long-lived editor snapshot.
+ mark=sm.ctx.sp.mark()
+ defer sm.ctx.sp.rewind(mark)
+ label.push(cal.s);label.push_byte('(')
+ for i..n:
+  if i>0: label.push(", ")
+  at=label.len
+  if ci.rk==RK_IFACE_CALL:
+   f=sm.fparams[start+i]
+   label.push(f.name);label.push_byte(' ');label.push(sm.fmt_ty(f.ty))
+  elif ci.rk==RK_ENUM_VAL:
+   f=sm.vfields[start+i]
+   if !str.starts_with(f.name,"_") {label.push(f.name);label.push_byte(' ')}
+   label.push(sm.fmt_ty(f.ty))
+  else: label.push(sm.fmt_ty(sm.tids[start+i]))
+  _parameter(params,i,label.as_str()[at..])
+ label.push_byte(')')
+ if ret!=T_VOID {label.push_byte(' ');label.push(sm.fmt_ty(ret))}
+ if (effects&EFF_ENF)!=0 {label.push(" uses ");sigs.push_eff(label,effects,' ')}
+ n
+
+_signature(sm *Sema,root,off uint,out *Buf) bool:
+ ctx=sm.ctx
+ if root>=ctx.mods.len: return false
+ m=ctx.mods[root]
+ id=_call(ctx,m,off) else return false
+ call=ctx.exprs[id];cal=ctx.exprs[call.a]
+ pos=suggest.name_start(ctx,cal) else return false
+ label=Buf{};params=Buf{};note=Buf{}
+ n=0;ps=NO
+ ci=if call.a<sm.einfo.len: sm.einfo[call.a] else: ExprInfo{}
+ bid=lsp_builtins.resolve(sm,root,call.a)
+ if bid!=0:
+  info=lsp_builtins.info(bid,cal.s)
+  info.label(bid,&label)
+  note.push(info.summary)
+  rest=info.params
+  while rest.len>0:
+   stop=str.index_of_byte(rest,',') ??rest.len
+   _parameter(&params,n,rest[..stop]);n++
+   if stop==rest.len: break
+   rest=str.trim_left(rest[stop+1..])
+ elif ci.rk in RK_NONE,RK_FN,RK_METHOD,RK_EXTERN,RK_FNVAL:
+  di=lsp_hover.target(sm,root,pos,cal.s)
+  if di==NO: return false
+  d=ctx.decls[di]
+  if !(d.kind in DK_FN,DK_EXTERN): return false
+  ps=d.a;n=d.b
+  if d.kind==DK_FN {fd=ctx.fndecls[d.a];ps=fd.par_s;n=fd.par_n}
+  lsp_hover.fmt_decl(ctx,d,&label)
+  for i..n:
+   note.clear()
+   sigs.fmt_ast_params_ex(ctx,ps+i,1,true,true,true,", ","void",&note)
+   _parameter(&params,i,note.as_str()[1..note.len-1])
+  note.clear()
+  text=ctx.files[d.file].src
+  li=sigs.build_lines(text)
+  _=doc.emit_doc_above(text,&li,d.line,&note)
+ else:
+  n=_callable(sm,cal,ci,&label,&params) else return false
+ out.push("{\"signatures\":[{\"label\":");sigs.push_jstr(out,label.as_str())
+ if note.len>0:
+  out.push(",\"documentation\":");json.push_str(out,str.trim_right(note.as_str()))
+ out.push(",\"parameters\":[");out.push(params.as_str());out.push("]}]")
+ index=_active(sm,id,off,ps,n)
+ if index<n&&index>0: out.push(f",\"activeParameter\":{index}")
+ out.push_byte('}')
+ true
+
+help(sm *Sema,root,off uint) Buf uses alloc mem io:
+ out=Buf{}
+ if !_signature(sm,root,off,&out): out.push("null")
+ out

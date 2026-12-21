@@ -294,12 +294,13 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
  if gn == gm && mn == mm: return
  hit = NO
  if check_pairs && gn > gm:
+  chain=NO
   for i in gm..gn:
    a = sc.al_grps[i]
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
     if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid):
-     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp) { hit=a.rk; break }
+     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
    for i in am..an:
@@ -410,17 +411,22 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   mutable = dynamic || sc.sum.mut_self[r1] != 0
   if dynamic || r2 == 0:
    rv = ctx.exprs[ea].a
+   begin=sc.al_grps.len
    push_recv_borrows(sc, g, rv, mutable, st, false)
+   if mutable && !dynamic: safety_pointer.read_payloads(sc,st,rv,begin)
    if ctx.exprs[rv].kind != EK_IDENT: safety_mut.expr(sc, g, rv, st)
    _push_arena_own(sc, g, rv, st)
   elif sc.self_vid != NO: sc.al_grps.push(PlaceBorrow{grp=g rk=sc.self_vid pid=0 is_mut=mutable})
   g++
+ known=(rk in RK_FN,RK_METHOD) || (rk==RK_LOCAL && closure.exact_callee(sm,ea,eival)!=NO)
  for ai..eival:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
   pi = safety_util.arg_to_param(sm, id, ai)
   exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
+  begin=sc.al_grps.len
   push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
+  if exclusive && known: safety_pointer.read_payloads(sc,st,av,begin)
   if ak != EK_IDENT: safety_mut.expr(sc, g, av, st)
   _push_arena_own(sc, g, av, st)
   g++

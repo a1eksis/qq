@@ -260,7 +260,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
    lt = g.sm.einfo[ex.b].ty; rt = g.sm.einfo[ex.c].ty
    if g.sm.is_opt(lt) { emit_cond_i32(g, numeric.opt_arg(g.sm, ex.b, ex.c), neg != (op == BO_EQ)); return }
    if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(lt) && g.sm.is_str_like(rt):
-    wasm_expr.push_str_pair(g, ex.b); wasm_expr.push_str_pair(g, ex.c); call(&g.b, g.str_eq_fn)
+    wasm_tco.emit_str_eq_i32(g, ex.b, ex.c)
     if (op == BO_NE) != neg: wasm_enc.op(&g.b, I32_EQZ)
     return
    cty = g.sm.unify(lt, rt)
@@ -289,7 +289,7 @@ emit_cond_i32(g *WGen, eid uint, neg bool) uses alloc mem:
   ao = wasm_expr.emit_val_i32_off(g, eid); mem_op(&g.b, I32_LD8_U, 0, ao + isz)
   if neg: wasm_enc.op(&g.b, I32_EQZ)
  elif _try_ld_u8_i32(g, eid) { if neg: wasm_enc.op(&g.b, I32_EQZ) elif ct != T_BOOL { wasm_enc.op(&g.b, I32_EQZ); wasm_enc.op(&g.b, I32_EQZ) } }
- else { wasm_expr.emit_val(g, eid, NO); wasm_enc.op(&g.b, I64_EQZ); if !neg: wasm_enc.op(&g.b, I32_EQZ) }
+ else { wasm_expr.emit_val(g, eid, NO); if ct == T_BOOL && !neg { wasm_enc.op(&g.b, I32_WRAP) } else { wasm_enc.op(&g.b, I64_EQZ); if !neg: wasm_enc.op(&g.b, I32_EQZ) } }
 
 _try_ld_u8_i32(g *WGen, eid uint) bool:
  ei = g.sm.einfo[eid]; t = g.sm.tys[ei.ty]
@@ -327,7 +327,7 @@ try_emit_if_scalar(g *WGen, if_id, ty uint) bool uses alloc mem:
  ts = g.sm.ctx.stmts[g.sm.ctx.ids[d.th_s]]; es = g.sm.ctx.stmts[g.sm.ctx.ids[d.eb_s]]
  if ts.kind != SK_EXPR || es.kind != SK_EXPR: return false
  m = g.tcur; mw = g.wcur
- if is_pure_cheap(g, ts.a) && is_pure_cheap(g, es.a):
+ if wasm_tco.is_pure_select_arm(g, ts.a, 0) && wasm_tco.is_pure_select_arm(g, es.a, 0):
   wasm_expr.emit_coerce(g, ts.a, ty, NO); wasm_expr.emit_coerce(g, es.a, ty, NO)
   emit_cond_i32(g, d.cond, false); wasm_enc.op(&g.b, SELECT)
   reset_tmp(g, m); g.wcur = mw; return true

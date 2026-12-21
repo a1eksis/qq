@@ -40,16 +40,13 @@ struct Input:
  mx, my f32
  down, pressed, released bool
  key word
-
 /// Constructs a per-frame `Input` snapshot with optional pointer and key fields.
 input_new(mx f32 = 0, my f32 = 0, down bool = false, pressed bool = false, released bool = false, key word = 0) Input:
  Input{=mx =my =down =pressed =released =key}
-
 /// Color palette and layout metrics for `Ui`.
 struct Theme:
  bg, panel, border, btn, btn_hot, btn_act, accent, text, muted word
  pad, gap, radius, row_h, font_scale f32
-
 /// Default high-contrast dark theme.
 theme_dark() Theme:
  Theme{
@@ -76,18 +73,24 @@ struct Ui:
  theme Theme
  w, h, last_x, last_y, last_w, last_h f32
  scratch str.Buf
-
 /// When rebuilding a UI between events, pass the previous frame's active control to continue a drag.
 new(rect_cap uint = 256, active word = 0) Ui uses alloc:
  Ui{dl = gfx.draw_list_new(rect_cap), arena = mem.arena_new(4096), theme = theme_dark(), scratch = str.buf_with_cap(128), =active}
-
+/// Releases the draw list, frame arena and formatting buffer.
 Ui.close() uses alloc { dl.close(); arena.close(); scratch.close() }
+/// Copies `s` until the next frame, borrowing the original if the arena is full.
 Ui.frame_str(s str) str uses alloc: arena.dup(s) ?? s
+/// Returns the last widget's x, y, width and height.
 Ui.last_rect() (f32, f32, f32, f32): (last_x, last_y, last_w, last_h)
+/// Borrows the frame's queued primitives for rendering.
 Ui.draw_list() const *gfx.DrawList: &dl
+/// Counts draw primitives, including glyphs and shadows.
 Ui.rect_count() uint: dl.len()
+/// Number of draw primitives that fit before the list grows.
 Ui.rect_cap() uint: dl.cap()
+/// Bytes used in the frame arena since `begin_frame`.
 Ui.arena_used() uint: arena.used
+/// Bytes reserved for formatting widget values.
 Ui.scratch_cap() uint: scratch.cap
 
 Ui._push_id(s str):
@@ -133,7 +136,7 @@ Ui._advance_parent(ow, oh f32):
   f.cy += oh + f.gap
   if ow > f.max_cross: f.max_cross = ow
  f.count++
-
+/// Resets temporary storage and starts layout with the new input and viewport.
 Ui.begin_frame(inp Input, fw, fh f32) uses alloc:
  if !(fw > 0): fw = 0
  if !(fh > 0): fh = 0
@@ -147,7 +150,7 @@ Ui.begin_frame(inp Input, fw, fh f32) uses alloc:
  if !(ih > 0): ih = 0
  frames[0] = LayoutFrame{x=p y=p w=iw h=ih cx=p cy=p gap=theme.gap pad=p}
  sp = 1
-
+/// Ends layout and releases the active control if the pointer is up.
 Ui.end_frame() { if !input.down: active = 0; sp = 0 }
 
 // Flatten groups deeper than the stack without popping a live parent.
@@ -175,12 +178,15 @@ Ui._end_box():
   ow = (if c.w > 0: c.w else: c.max_cross) + c.pad * 2
   oh = ih + c.pad * 2
  _advance_parent(ow, oh)
-
+/// Stacks children vertically with inner padding and a gap between items.
 Ui.begin_col(gap, pad f32): _begin_box(gap, pad, false)
+/// Advances the parent layout by the column's measured size.
 Ui.end_col(): _end_box()
+/// Places children horizontally with inner padding and a gap between items.
 Ui.begin_row(gap, pad f32): _begin_box(gap, pad, true)
+/// Advances the parent layout by the row's measured size.
 Ui.end_row(): _end_box()
-
+/// Starts a vertical panel, hiding the heading when `title` is empty.
 Ui.begin_panel(title str) uses alloc:
  if sp == 0: return
  if sp >= 32 { skipped++; return }
@@ -206,7 +212,7 @@ Ui.begin_panel(title str) uses alloc:
  nx = px + pad; ny = py + head_h
  frames[sp] = LayoutFrame{x=nx y=ny w=iw cx=nx cy=ny gap=theme.gap =pad panel_y=py =bg_idx is_panel=true}
  sp++
-
+/// Fits the panel background and shadow to its contents.
 Ui.end_panel():
  if skipped > 0 { skipped--; return }
  if sp <= 1: return
@@ -219,7 +225,7 @@ Ui.end_panel():
   if c.bg_idx > 0: dl.set_height(c.bg_idx - 1, ph)
  _pop_id()
  _advance_parent(pw, ph)
-
+/// Draws a single line of text in the current layout.
 Ui.label(s str) uses alloc:
  sc = theme.font_scale
  rh = 7 * sc + 4
@@ -244,7 +250,7 @@ _draw_pair(dl *gfx.DrawList, t const *Theme, k, v str, x, right, y f32) uses all
 
 _draw_num(dl *gfx.DrawList, t const *Theme, k str, b const *str.Buf, x, right, y f32) uses alloc:
  _draw_pair(dl,t,k,b.as_str(),x,right,y)
-
+/// Right-aligns the value if it fits and trims the key to the remaining width.
 Ui.label_kv(k, v str) uses alloc:
  rx, ry, rw, rh = _alloc(0, theme.row_h)
  ty = _round_px(ry + (rh - 7 * theme.font_scale) * 0.5)
@@ -258,7 +264,7 @@ Ui._click_box(id word, x, y, rw, rh f32) (bool, bool):
  clicked = active == id && input.released && hov
  if active == id && !input.down: active = 0
  (hov, clicked)
-
+/// Returns true when a press starts and ends inside this button.
 Ui.button(s str) bool uses alloc:
  sc = theme.font_scale
  id = _widget_id(s, 1)
@@ -274,7 +280,7 @@ Ui.button(s str) bool uses alloc:
  ty = _round_px(ry + (rh - 7 * sc) * 0.5)
  dl.text(tx, ty, s, theme.text, sc)
  clicked
-
+/// Toggles `*v` on click and returns true when toggled.
 Ui.checkbox(s str, v *bool) bool uses alloc:
  sc = theme.font_scale
  id = _widget_id(s, 2)
@@ -291,7 +297,7 @@ Ui.checkbox(s str, v *bool) bool uses alloc:
  ty = _round_px(ry + (rh - 7 * sc) * 0.5)
  dl.text(bx + box + 6, ty, s, theme.text, sc)
  clicked
-
+/// Updates `*v` while dragging between `lo` and `hi` and reports changes.
 Ui.slider_f64(s str, v *f64, lo, hi f64) bool uses alloc:
  sc = theme.font_scale
  id = _widget_id(s, 3)
@@ -319,7 +325,7 @@ Ui.slider_f64(s str, v *f64, lo, hi f64) bool uses alloc:
  scratch.clear(); _push_f2(&scratch, *v)
  _draw_num(&dl,&theme,s,&scratch,rx+2,tx-theme.pad,ly)
  changed
-
+/// Reports changes before rounding the dragged value back to f32.
 Ui.slider_f32(s str, v *f32, lo, hi f32) bool uses alloc:
  val = (*v) as f64
  ch = slider_f64(s, &val, lo as f64, hi as f64)
@@ -360,10 +366,10 @@ Ui._stepper<T>(s str, v *T, lo, hi, step T, tag word) bool uses alloc:
   else: scratch.push_u64(*v)
   _draw_centered_buf(&dl, &scratch, x, width, y, theme.text, theme.font_scale)
  *v!=old
-
+/// Moves by a positive step toward either bound and reports changes.
 Ui.stepper_int(s str, v *int, lo, hi, step int) bool uses alloc:
  _stepper<int>(s, v, lo, hi, step, 4)
-
+/// Steps toward either bound without unsigned wraparound and reports changes.
 Ui.stepper_uint(s str, v *uint, lo, hi, step uint) bool uses alloc:
  _stepper<uint>(s, v, lo, hi, step, 6)
 

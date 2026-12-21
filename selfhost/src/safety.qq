@@ -47,7 +47,7 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownershi
    if !skip_s: check_chan_send(&sc, pty, f_fi, f_ln, f_col)
   if !skip_s: check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
   _=safety_block(&sc, f_bs, f_bn, &st, if f_ret == tys.T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
-  if !verify: drop_live.commit_fn(&sc.dl, sm, fi)
+  if !verify: drop_live.commit_fn(&sc.dl, sm, fi, &fe)
   if fe > safety_util.MAX_TY_BYTES:
    msg = trust { pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") }
    err_code(sm.ctx, "E117", f_fi, f_ln, f_col, msg)
@@ -217,8 +217,8 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
    view=array_view(sm,sbt,vt)
    if rhs_e: pa = is_param_alias_expr(sc, st, sb)
    if st.borrows.len > 0: safety_field.move_views(sc, st, sb, vid, vt)
-   safety_index.check_const_value(sc, sb, vt); esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
-   drop_field.bind_addr(sc,vid,sb)
+   safety_index.check_stored_value(sc, sb, vt, ctx.stmts[sid].s == "_"); esc = safety_expr.safety_expr(sc, sb, st, drop_live.DEST_MOVE)
+   drop_field.bind_addr(sc,st,vid,sb)
    esc = safety_projection.stored_escape(sm, sb, vt, esc)
   elif !sc.in_trust && !sc.fn_has_mem && vt < sm.ty_flags.len && (sm.ty_flags[vt] & 4) != 0:
    msg = f"uninitialized variable '{ctx.stmts[sid].s}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(vt)}'"
@@ -237,7 +237,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   safety_index.check_const_value(sc, sa, vt); esc = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_MOVE)
   if !sc.skip_send: check_chan_send(sc, vt, fi, ln, col)
   state_bind_expr(sc, st, vid, esc, pa, sa)
-  drop_field.bind_addr(sc,vid,sa)
+  drop_field.bind_addr(sc,st,vid,sa)
   safety_index.note_const_view(sc, vid, vt); bind_globals(sc, vid, sa, st)
   if vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_RAII; sc.has_rd = true }
   if ex_ != NO: safety_defer.register_raii(sc, sid, vid, sa, fi, ln, col, st)
@@ -303,10 +303,10 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
 // Implicit array views borrow their source just like an explicit a[..].
 array_view(sm *tys.Sema,src,dst uint) bool:
  src!=NO && sm.tys[src].kind==tys.K_ARRAY && dst!=NO && sm.is_slice_like(sm.unwrap_opts(dst))
-
 _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; sa = s0.a; sb = s0.b; sc_ = s0.c; fi = s0.file; ln = s0.line; col = s0.col
  im=sc.idx_own.len; tek=ctx.exprs[sa].kind; vk=ctx.exprs[sc_].kind
+ if tek==EK_DEREF && sb==AO_SET: drop_projection.plan_deref(sc,sa,sid)
  indirect=if tek==EK_IDENT: NO else: safety_util.indirect_target(sm,sa)
  if indirect==EK_INDEX: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
  // Pure reads need no reservation. An owning name can move even without a call.
@@ -318,7 +318,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_set: drop_live.DEST_MOVE else: drop_live.DEST_READ
  use moved=vec.new<BEdge>()
  if rhs_e && !is_disc && st.borrows.len>0: safety_field.assign_views(sc,st,sc_,sa,sm.sinfo[sid].is_new,&moved)
- if is_set && !is_disc { safety_index.check_const_value(sc, sc_, sm.einfo[sa].ty) }
+ if is_set && !is_disc: safety_index.check_stored_value(sc, sc_, sm.einfo[sa].ty)
  vesc = if vk<=EK_NONE: false elif sb==AO_QQ && indirect==EK_INDEX: safety_expr.lazy_expr(sc,sc_,st,drop_live.DEST_MOVE) else: safety_expr.safety_expr(sc,sc_,st,dest)
  sc.idx_own.len = im
  if is_disc: return
@@ -327,7 +327,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  if is_set && is_loc:
   view=array_view(sm,sct,tt); vid = sm.einfo[sa].r1
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)
-  if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe); drop_field.bind_addr(sc,vid,sc_) }
+  if sm.sinfo[sid].is_new { note_local(sc,vid,tt,fe); drop_field.bind_addr(sc,st,vid,sc_) }
   else:
    if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0:
     emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
@@ -376,8 +376,8 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
 
 _bind_if(sc *SCtx, dst *State, src *State, cond, vid, vty uint, bk byte, bkey uint, ce, cpa bool) uses alloc mem io:
  safety_loop.mark_born(sc, vid); cown = expr_owners(sc, cond, src)
- take = patterns.take_cond(sc,dst,cond,vid,sc.sum.is_owning_ty(sc.sm,vty),bk,bkey,&cown)
- state_bind(dst, vid, ce, cpa, cown); safety_index.note_const_view(sc, vid, vty)
+ take = patterns.bind_cond(sc,dst,cond,vid,sc.sum.is_owning_ty(sc.sm,vty),ce,cpa,bk,bkey,&cown)
+ safety_index.note_const_view(sc, vid, vty)
  if take:
   cx = &sc.sm.ctx.exprs[cond]
   drop_live.reg_elig(sc, dst, vid, vty, cx.file, cx.line, cx.col, false, false)
@@ -404,7 +404,7 @@ safety_if(sc *SCtx, id uint, st *State, dest byte, fe *uint) bool uses alloc mem
     return false
   sth = safety_defer.state_take_clone(sc, st); bcm = sc.cleanups.len
   if has_b: _bind_if(sc, &sth, st, cond, sm.if_var[id], sm.if_ty[id], drop_live.AK_IF, id, ce, cpa)
-  _=safety_block(sc, th_s, th_n, &sth, drop_live.DEST_STMT, fe, bcm)
+  _=safety_cursor.arm(sc, th_s, th_n, &sth, drop_live.DEST_STMT, fe, bcm)
   sc.match_own.len = payloads
   if !sth.diverged: _=state_union_chg(st, &sth, source_first=true)
   safety_defer.state_put(sc, sth); if is_ret && sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
@@ -422,11 +422,11 @@ safety_if(sc *SCtx, id uint, st *State, dest byte, fe *uint) bool uses alloc mem
   sth = safety_defer.state_take_clone(sc, st); bcm = sc.cleanups.len
   if has_b: _bind_if(sc, &sth, st, cond, sm.if_var[id], sm.if_ty[id], drop_live.AK_IF, id, ce, cpa)
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
-  if safety_block(sc, th_s, th_n, &sth, dest, fe, bcm): esc = true
+  if safety_cursor.arm(sc, th_s, th_n, &sth, dest, fe, bcm): esc = true
   sc.match_own.len = payloads
   if need_rs && !sth.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
-  if safety_block(sc, eb_s, eb_n, st, dest, fe): esc = true
+  if safety_cursor.arm(sc, eb_s, eb_n, st, dest, fe): esc = true
   if need_rs && !st.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
   if is_ret { safety_defer.rsnap_move_into(&sc.ret_snap, &rsnap) }
   if !sth.diverged { if !st.diverged { _=state_union_chg(st, &sth, source_first=true) } else { state_reset_copy(st, &sth) } }
@@ -436,7 +436,7 @@ safety_if(sc *SCtx, id uint, st *State, dest byte, fe *uint) bool uses alloc mem
  sth = safety_defer.state_take_clone(sc, st); bcm = sc.cleanups.len
  if has_b: _bind_if(sc, &sth, st, cond, sm.if_var[id], sm.if_ty[id], drop_live.AK_IF, id, ce, cpa)
  if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
- if safety_block(sc, th_s, th_n, &sth, bd, fe, bcm) && has_else: esc = true
+ if safety_cursor.arm(sc, th_s, th_n, &sth, bd, fe, bcm) && has_else: esc = true
  sc.match_own.len = payloads
  if is_ret && has_else && !sth.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
  safety_defer.state_merge_pool(sc, &acc, &has_acc, sth)
@@ -448,13 +448,13 @@ safety_if(sc *SCtx, id uint, st *State, dest byte, fe *uint) bool uses alloc mem
   se = safety_defer.state_take_clone(sc, st); ecm = sc.cleanups.len
   if e_hb: _bind_if(sc, &se, st, ec, sm.elif_var[eid], sm.elif_ty[eid], drop_live.AK_ELIF, eid, ece, epa)
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
-  if safety_block(sc, e_bs, e_bn, &se, bd, fe, ecm) && has_else: esc = true
+  if safety_cursor.arm(sc, e_bs, e_bn, &se, bd, fe, ecm) && has_else: esc = true
   sc.match_own.len = payloads
   if is_ret && has_else && !se.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
   safety_defer.state_merge_pool(sc, &acc, &has_acc, se)
  if has_else:
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
-  if safety_block(sc, eb_s, eb_n, st, dest, fe): esc = true
+  if safety_cursor.arm(sc, eb_s, eb_n, st, dest, fe): esc = true
   if is_ret && !st.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
  if is_ret: safety_defer.rsnap_move_into(&sc.ret_snap, &rsnap)
  if !st.diverged: state_edge_union(&acc, &has_acc, st)
@@ -487,7 +487,7 @@ safety_match(sc *SCtx, scrut, a_s, a_n uint, st *State, dest byte, fe *uint) boo
   // If no payload moved into a binding, the arm owns the whole temporary.
   if !binds_own && sd==drop_live.DEST_MOVE: drop_live.note_unpack_ignore(sc,&sa,scrut,drop_plan.MATCH_UNP_TAG|(a_s+i),NO,sty,a_fi,a_ln,a_col)
   if sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
-  if safety_block(sc, ab_s, ab_n, &sa, dest, fe, acm): esc = true
+  if safety_cursor.arm(sc, ab_s, ab_n, &sa, dest, fe, acm): esc = true
   if is_ret && !sa.diverged && sc.ret_snap.has: safety_defer.rsnap_merge(&rsnap, &sc.ret_snap)
   sc.match_own.len = mark; safety_defer.state_merge_pool(sc, &acc, &has_acc, sa)
  if is_ret: safety_defer.rsnap_move_into(&sc.ret_snap, &rsnap)

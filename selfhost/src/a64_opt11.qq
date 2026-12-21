@@ -443,7 +443,7 @@ try_neon_f64_pair(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses allo
  if p.ilid != NO: _emit_store_i(g, &p, 10, 0)
  st_loc(g, 9, p.jlid, T_U64); _emit_nan_stubs(g, ns.ptr, nn); g.a.patch_cc_here(j_sk0, CC_LS); g.a.patch_cc_here(j_sk2, CC_HS)
  if j_sk3 != NO: g.a.patch_cc_here(j_sk3, CC_LO)
-/// Inline 1..7-digit ASCII fast path for `std/str.parse_u64`/`parse_i64` (zero-call on short ints; 8+ digits use stdlib SWAR-8).
+/// Inline 1..16-digit ASCII fast path for `std/str.parse_u64`/`parse_i64` (1..7 byte loop + 8..16 parallel SWAR-8).
 try_inline_parse_int(g *AGen, ex Expr, ei tys.ExprInfo, fid uint) bool uses alloc mem:
  sm = g.sm; f = sm.fns[fid]; if f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return false
  mn = sm.ctx.mods[f.module].name; if mn != "str" && mn != "std_str" && mn != "std/str": return false
@@ -454,17 +454,21 @@ try_inline_parse_int(g *AGen, ex Expr, ei tys.ExprInfo, fid uint) bool uses allo
   if is_sp_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); ld_loc(g, 15, g.sp_len[lid], T_U64) }
   else { dir_off = g.loc_off[lid]; if dir_off <= 504 && (dir_off & 7) == 0 { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, 29, dir_off as int) } else { fp_addr(g, 14, dir_off); g.a.ldp_off(14, 15, 14, 0) } }
  else { a64_expr.emit_coerce(g, a0, T_STR, 0); g.a.ldp_off(14, 15, 0, 0) }
- j_z = g.a.reserve(); g.a.cmp_imm(15, 7); j_hi = g.a.reserve()
+ j_z = g.a.reserve(); g.a.cmp_imm(15, 8); j_ge8 = g.a.reserve()
  g.a.ldr_uoff(1, 14, 1, 0); g.a.sub_imm(1, 1, 0x30); g.a.cmp_imm(1, 9); j_nd0 = g.a.reserve()
  g.a.mov_reg(0, 1); g.a.cmp_imm(15, 1); j_ok1 = g.a.reserve(); g.a.movz(16, 1, 0); g.a.movz(17, 10, 0); lp = g.a.pos()
  g.a.ldr_reg(1, 14, 16, 1); g.a.sub_imm(1, 1, 0x30); g.a.cmp_imm(1, 9); j_nd1 = g.a.reserve()
  g.a.madd(0, 0, 17, 1); g.a.add_imm(16, 16, 1); g.a.cmp(16, 15); g.a.b_cc(CC_LO, (lp as int) - (g.a.pos() as int))
- g.a.patch_cc_here(j_ok1, CC_EQ); g.a.movz(1, 0, 0); j_d1 = g.a.reserve(); g.a.patch_cc_here(j_nd0, CC_HI); g.a.patch_cc_here(j_nd1, CC_HI)
- g.a.cmp_imm(1, 0x2f); j_us = g.a.reserve(); j_ng = NO; if is_sg { g.a.add_imm(16, 1, 3); j_ng = g.a.reserve() }
- g.a.patch_cbz_here(j_z, 15); g.a.mov_imm64(1, pool.fnv1a_32("badint")); j_d2 = g.a.reserve()
- g.a.patch_cc_here(j_hi, CC_HI); g.a.patch_cc_here(j_us, CC_EQ); if j_ng != NO { g.a.patch_cbz_here(j_ng, 16) }
- ts = alloc_tmp(g, 16, 8); fp_addr(g, 0, ts); g.a.stp_off(14, 15, 0, 0)
- ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, fid, 0, false); g.a.patch_b_here(j_d1); g.a.patch_b_here(j_d2); true
+ g.a.patch_cc_here(j_ok1, CC_EQ); g.a.movz(1, 0, 0); j_d1 = g.a.reserve(); g.a.patch_cc_here(j_ge8, CC_HS)
+ g.a.cmp_imm(15, 16); j_hi = g.a.reserve(); g.a.ldr_uoff(0, 14, 8, 0); g.a.subs_imm(16, 15, 8); g.a.ldr_reg_u(1, 14, 16, 8)
+ e30 = encode_logical_imm(0x3030303030303030); g.a.log_imm(0xd2000000, 0, 0, e30); g.a.log_imm(0xd2000000, 1, 1, e30); g.a.sub_lsl(17, 31, 16, 3); g.a.lslv(0, 0, 17); g.a.csel(0, 31, 0, CC_EQ)
+ g.a.mov_imm64(17, 0x0606060606060606); g.a.add(9, 0, 17); g.a.add(10, 1, 17); g.a.orr(9, 9, 0); g.a.orr(10, 10, 1); g.a.orr(9, 9, 10); g.a.tst_imm(9, encode_logical_imm(0xf0f0f0f0f0f0f0f0)); j_sbad = g.a.reserve()
+ g.a.movz(17, 2561, 0); g.a.mul(0, 0, 17); g.a.mul(1, 1, 17); g.a.lsr_imm(0, 0, 8); g.a.lsr_imm(1, 1, 8); e0f = encode_logical_imm(0x00ff00ff00ff00ff); g.a.log_imm(0x92000000, 0, 0, e0f); g.a.log_imm(0x92000000, 1, 1, e0f)
+ g.a.movz(17, 1, 0); g.a.movk(17, 100, 1); g.a.mul(0, 0, 17); g.a.mul(1, 1, 17); g.a.lsr_imm(0, 0, 16); g.a.lsr_imm(1, 1, 16); ef2 = encode_logical_imm(0x0000ffff0000ffff); g.a.log_imm(0x92000000, 0, 0, ef2); g.a.log_imm(0x92000000, 1, 1, ef2)
+ g.a.movz(17, 1, 0); g.a.movk(17, 10000, 2); g.a.mul(0, 0, 17); g.a.mul(1, 1, 17); g.a.lsr_imm(0, 0, 32); g.a.lsr_imm(1, 1, 32); g.a.movz(17, 0xe100, 0); g.a.movk(17, 0x05f5, 1); g.a.madd(0, 0, 17, 1); g.a.movz(1, 0, 0); j_d3 = g.a.reserve()
+ g.a.patch_cc_here(j_nd0, CC_HI); g.a.patch_cc_here(j_nd1, CC_HI); g.a.cmp_imm(1, 0x2f); j_us = g.a.reserve(); j_ng = NO; if is_sg { g.a.add_imm(16, 1, 3); j_ng = g.a.reserve() }
+ g.a.patch_cbz_here(j_z, 15); g.a.mov_imm64(1, pool.fnv1a_32("badint")); j_d2 = g.a.reserve(); g.a.patch_cc_here(j_hi, CC_HI); g.a.patch_cc_here(j_sbad, CC_NE); g.a.patch_cc_here(j_us, CC_EQ); if j_ng != NO { g.a.patch_cbz_here(j_ng, 16) }
+ ts = alloc_tmp(g, 16, 8); fp_addr(g, 0, ts); g.a.stp_off(14, 15, 0, 0); ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, fid, 0, false); g.a.patch_b_here(j_d1); g.a.patch_b_here(j_d2); g.a.patch_b_here(j_d3); true
 _eu_lid(sm *tys.Sema, eid, lid uint) bool:
  if eid == NO { return false }; ex = sm.ctx.exprs[eid]; k = ex.kind
  if k <= EK_STR || k == EK_NONE || k == EK_DOTIDENT { return false }; if k == EK_IDENT { return sm.einfo[eid].rk == RK_LOCAL && sm.einfo[eid].r1 == lid }

@@ -1,93 +1,8 @@
-/// Post-emit WASM32 bytecode optimizer & fast iterative identical-function deduplicator.
-import wasm_enc.*
+/// Post-emit WASM32 bytecode optimizer driver: per-function Phase 2 passes,
+/// whole-module optimization (`wasm_modopt`), and iterative identical-function folding (ICF).
+import wasm_enc.*; import wasm_peep.*; import wasm_modopt.*; import wasm_outline.*
 
-_DEL byte = 0xfe
-struct WInsn: op byte, a, b uint
-
-_r_uleb(p const *byte, pos *uint, end uint) uint:
- v = 0; sh = 0
- trust:
-  while *pos < end { bt = p[*pos] as uint; *pos += 1; v |= (bt & 0x7f) << sh; if (bt & 0x80) == 0 { return v }; sh += 7 }
- v
-
-_r_sleb(p const *byte, pos *uint, end uint) int:
- v = 0 as int; sh = 0
- trust:
-  while *pos < end:
-   bt = p[*pos] as uint; *pos += 1; v |= ((bt & 0x7f) as int) << (sh as int); sh += 7
-   if (bt & 0x80) == 0 { if sh < 64 && (bt & 0x40) != 0 { v |= -1 << (sh as int) }; return v }
- v
-
-_sleb_len(v int) uint:
- x = v; ln = 0
- while true:
-  bt = (x as uint) & 0x7f; x >>= 7; ln++
-  if (x == 0 && (bt & 0x40) == 0) || (x == -1 && (bt & 0x40) != 0): return ln
-
-_buf_copy(out *Buf, p const *byte, s, e uint) uses alloc mem:
- if e <= s: return
- ln = e - s; if out.len + ln > out.cap: out.reserve(ln)
- trust { memcpy((out.ptr as uint + out.len) as *byte, (p as uint + s) as const *byte, ln); out.len += ln }
-
-_skip_str(p const *byte, pos *uint, end uint) { ln = _r_uleb(p, pos, end); *pos += ln }
-_is_pure_push(op uint) bool: op == LGET || op == GGET || op == I32_CONST || op == I64_CONST
-_is_ctrl(op uint) bool: op == BLOCK || op == LOOP || op == IF || op == ELSE || op == END || op == BR || op == BR_IF || op == BR_TABLE || op == RET || op == UNREACHABLE
-_is_load_op(op uint) bool: op >= 0x28 && op <= 0x35
-
-_inv_icmp(op uint) uint:
- if op == 0x46: 0x47 elif op == 0x47: 0x46 elif op == 0x48: 0x4e elif op == 0x4e: 0x48 elif op == 0x49: 0x4f elif op == 0x4f: 0x49
- elif op == 0x4a: 0x4c elif op == 0x4c: 0x4a elif op == 0x4b: 0x4d elif op == 0x4d: 0x4b
- elif op == 0x51: 0x52 elif op == 0x52: 0x51 elif op == 0x53: 0x59 elif op == 0x59: 0x53 elif op == 0x54: 0x5a elif op == 0x5a: 0x54
- elif op == 0x55: 0x57 elif op == 0x57: 0x55 elif op == 0x56: 0x58 elif op == 0x58: 0x56 else: 0
-
-_decode_body(p const *byte, s, e uint, ins *Vec<WInsn>, bt *Vec<uint>) bool uses alloc:
- pos = s; ins.clear(); bt.clear()
- while pos < e:
-  op = trust { p[pos] as uint }; pos++
-  if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4):
-   ins.push(WInsn{op=op as byte a=0 b=0})
-  elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW:
-   if pos >= e: return false
-   a = trust { p[pos] as uint }; pos++; ins.push(WInsn{op=op as byte a=a b=0})
-  elif op == BR || op == BR_IF || op == CALL || (op >= LGET && op <= GSET):
-   a = _r_uleb(p, &pos, e); ins.push(WInsn{op=op as byte a=a b=0})
-  elif op == BR_TABLE:
-   cnt = _r_uleb(p, &pos, e); bs = bt.len
-   for _i..(cnt + 1): bt.push(_r_uleb(p, &pos, e))
-   ins.push(WInsn{op=op as byte a=bs b=cnt})
-  elif op == CALL_IND:
-   a = _r_uleb(p, &pos, e); if pos >= e: return false
-   b = trust { p[pos] as uint }; pos++; ins.push(WInsn{op=op as byte a=a b=b})
-  elif op >= 0x28 && op <= 0x3e:
-   al = _r_uleb(p, &pos, e); off = _r_uleb(p, &pos, e); ins.push(WInsn{op=op as byte a=al b=off})
-  elif op == I32_CONST || op == I64_CONST { ins.push(WInsn{op=op as byte a=_r_sleb(p, &pos, e) as uint b=0}) }
-  elif op == 0x43 { if pos + 4 > e: return false; v = 0; trust { for k..4: v |= (p[pos + k] as uint) << (k * 8) }; pos += 4; ins.push(WInsn{op=op as byte a=v b=0}) }
-  elif op == 0x44 { if pos + 8 > e: return false; v = 0; trust { for k..8: v |= (p[pos + k] as uint) << (k * 8) }; pos += 8; ins.push(WInsn{op=op as byte a=v b=0}) }
-  elif op == 0xfc { sub = _r_uleb(p, &pos, e); if sub == 0x0a { if pos + 2 > e: return false; pos += 2 } elif sub == 0x0b { if pos + 1 > e: return false; pos += 1 } elif sub > 0x07: return false; ins.push(WInsn{op=0xfc a=sub b=0}) }
-  else: return false
- pos == e
-
-_encode_insns(out *Buf, ins *Vec<WInsn>, bt *Vec<uint>) uses alloc:
- ip = ins.ptr; btp = bt.ptr; n = ins.len
- for i..n:
-  w = trust { ip[i] }; op = w.op as uint
-  if op == (_DEL as uint): continue
-  if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4): out.push_byte(w.op)
-  elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW { out.push_byte(w.op); out.push_byte(w.a as byte) }
-  elif op == BR || op == BR_IF || op == CALL || (op >= LGET && op <= GSET) { out.push_byte(w.op); uleb(out, w.a) }
-  elif op == BR_TABLE { out.push_byte(w.op); uleb(out, w.b); for k..(w.b + 1): uleb(out, trust { btp[w.a + k] }) }
-  elif op == CALL_IND { out.push_byte(w.op); uleb(out, w.a); out.push_byte(w.b as byte) }
-  elif op >= 0x28 && op <= 0x3e { out.push_byte(w.op); uleb(out, w.a); uleb(out, w.b) }
-  elif op == I32_CONST { out.push_byte(w.op); sleb(out, (w.a as i32) as int) }
-  elif op == I64_CONST { out.push_byte(w.op); sleb(out, w.a as int) }
-  elif op == 0x43 { out.push_byte(w.op); f32(out, w.a) }
-  elif op == 0x44 { out.push_byte(w.op); f64(out, w.a) }
-  elif op == 0xfc { out.push_byte(0xfc); uleb(out, w.a); if w.a == 0x0a { out.push_byte(0); out.push_byte(0) } elif w.a == 0x0b { out.push_byte(0) } }
-
-_compact_insns(ins *Vec<WInsn>):
- w = 0; ip = ins.ptr; n = ins.len
- trust { for r..n { if ip[r].op != _DEL { if w != r { ip[w] = ip[r] }; w++ } } }
- ins.len = w
+_skip_str(p const *byte, pos *uint, end uint) { ln = r_uleb(p, pos, end); *pos += ln }
 
 _pass_unreach(ins *Vec<WInsn>) bool:
  ch = false; n = ins.len; i = 0; ip = ins.ptr
@@ -101,85 +16,13 @@ _pass_unreach(ins *Vec<WInsn>) bool:
      if d == 0 && (oj == ELSE || oj == END): break
      if oj == BLOCK || oj == LOOP || oj == IF: d++
      elif oj == END && d > 0: d--
-     ip[j].op = _DEL; ch = true; j++
+     ip[j].op = DEL; ch = true; j++
     i = j; continue
    i++
- if ch: _compact_insns(ins)
+ if ch: compact_insns(ins)
  ch
 
-_swap_if_else(ip []WInsn, if_i uint, tmp *Vec<WInsn>) bool uses alloc:
- d = 1; el = 0; en = 0; k = if_i + 1
- while k < ip.len && d > 0:
-  ok = ip[k].op as uint
-  if ok == BLOCK || ok == LOOP || ok == IF: d++
-  elif ok == ELSE && d == 1: el = k
-  elif ok == END { d--; if d == 0: en = k }
-  k++
- if el == 0 || en == 0: return false
- tmp.clear(); tmp.extend_slice(ip[el+1..en]); tmp.push(ip[el]); tmp.extend_slice(ip[if_i+1..el])
- for q..tmp.len: ip[if_i+1+q] = tmp[q]
- true
-
-_pass_peep(ins *Vec<WInsn>, tmp *Vec<WInsn>, stk *Vec<byte>) bool uses alloc:
- ip = ins[..]; n = ip.len; ch = false; i = 0; stk.clear()
- while i < n:
-  op = ip[i].op as uint
-  if op == 0x01 { ip[i].op = _DEL; ch = true; i++; continue }
-  if op == BLOCK || op == LOOP || op == IF { stk.push(op as byte); i++; continue }
-  if op == END { if stk.len > 0: stk.len--; i++; continue }
-  if op == RET && i + 1 == n - 1 && ip[i + 1].op == (END as byte) { ip[i].op = _DEL; ch = true; i++; continue }
-  if op == BR && ip[i].a == 0 && i + 1 < n && ip[i + 1].op == (END as byte) && stk.len > 0 && stk[stk.len - 1] != (LOOP as byte):
-   ip[i].op = _DEL; ch = true; i++; continue
-  if i + 1 < n:
-   op2 = ip[i + 1].op as uint
-   if op == I64_CONST && ip[i].a == 0 && op2 == I64_EQ { ip[i].op = I64_EQZ as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I64_CONST && ip[i].a == 0 && op2 == I64_NE { ip[i].op = I64_EQZ as byte; ip[i + 1].op = I32_EQZ as byte; ch = true; i += 2; continue }
-   if op == I32_CONST && (ip[i].a as i32) == 0 && op2 == I32_EQ { ip[i].op = I32_EQZ as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I32_CONST && (ip[i].a as i32) == 0 && op2 == I32_NE { ip[i].op = I32_EQZ as byte; ip[i + 1].op = I32_EQZ as byte; ch = true; i += 2; continue }
-   if op == I64_CONST && op2 == I32_WRAP { ip[i].op = I32_CONST as byte; ip[i].a = ((ip[i].a as i32) as int) as uint; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I32_CONST && op2 == I64_ZEXT32 { ip[i].op = I64_CONST as byte; ip[i].a = ip[i].a & 0xffffffff; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I32_CONST && op2 == I64_SEXT32 { ip[i].op = I64_CONST as byte; ip[i].a = ((ip[i].a as i32) as int) as uint; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if (op == I64_ZEXT32 || op == I64_SEXT32) && op2 == I32_WRAP { ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if (op == I64_ZEXT32 || op == I64_SEXT32) && op2 == I64_EQZ { ip[i].op = I32_EQZ as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if (op == I64_LD || op == I64_LD32_U || op == I64_LD32_S) && ip[i].a <= 2 && op2 == I32_WRAP { ip[i].op = I32_LD as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I64_LD8_U && op2 == I32_WRAP { ip[i].op = I32_LD8_U as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == I64_LD8_U && op2 == I64_EQZ:
-    if i + 3 < n && ip[i + 2].op == (I32_EQZ as byte) && (ip[i + 3].op == (IF as byte) || ip[i + 3].op == (BR_IF as byte)):
-     ip[i].op = I32_LD8_U as byte; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue
-    ip[i].op = I32_LD8_U as byte; ip[i + 1].op = I32_EQZ as byte; ch = true; i += 2; continue
-   if op == I64_EQZ && op2 == I32_EQZ && i + 2 < n && ip[i + 2].op == (I32_EQZ as byte):
-    ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue
-   if op == I32_EQZ && op2 == I32_EQZ && i + 2 < n && (ip[i + 2].op == (IF as byte) || ip[i + 2].op == (BR_IF as byte) || ip[i + 2].op == (SELECT as byte)):
-    ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue
-   ic = _inv_icmp(op)
-   if ic != 0 && op2 == I32_EQZ { ip[i].op = ic as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if ic != 0 && op2 == I64_ZEXT32 && i + 2 < n && ip[i + 2].op == (I64_EQZ as byte):
-    ip[i].op = ic as byte; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue
-   if op == I32_EQZ && op2 == IF && _swap_if_else(ip, i + 1, tmp) { ip[i].op = _DEL; ch = true; i++; continue }
-   if op == I32_CONST && (ip[i].a as i32) == 0 && (op2 == I32_ADD || op2 == I32_SUB || op2 == I32_OR || op2 == 0x73 || op2 == I32_SHL || op2 == I32_SHR_U):
-    ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue
-   if op == I64_CONST && ip[i].a == 0 && (op2 == I64_ADD || op2 == I64_SUB || op2 == I64_OR || op2 == I64_XOR || op2 == I64_SHL || op2 == I64_SHR_S || op2 == I64_SHR_U):
-    ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue
-   if op == I32_CONST && op2 == I32_CONST && i + 2 < n:
-    op3 = ip[i + 2].op as uint; a32 = (ip[i].a as i32) as int; b32 = (ip[i + 1].a as i32) as int
-    if op3 == I32_ADD { ip[i].a = (((a32 + b32) as i32) as int) as uint; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-    if op3 == I32_SUB { ip[i].a = (((a32 - b32) as i32) as int) as uint; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-    if op3 == I32_MUL { ip[i].a = (((a32 * b32) as i32) as int) as uint; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-   if op == I64_CONST && op2 == I64_CONST && i + 2 < n:
-    op3 = ip[i + 2].op as uint; a64 = ip[i].a; b64 = ip[i + 1].a
-    if op3 == I64_ADD { ip[i].a = a64 + b64; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-    if op3 == I64_SUB { ip[i].a = a64 - b64; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-    if op3 == I64_MUL { ip[i].a = a64 * b64; ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ch = true; i += 3; continue }
-   if op == LGET && op2 == LSET && ip[i].a == ip[i + 1].a { ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == LSET && op2 == LGET && ip[i].a == ip[i + 1].a { ip[i].op = LTEE as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if op == LTEE && op2 == DROP { ip[i].op = LSET as byte; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-   if _is_pure_push(op) && op2 == DROP { ip[i].op = _DEL; ip[i + 1].op = _DEL; ch = true; i += 2; continue }
-  i++
- if ch: _compact_insns(ins)
- ch
-
-_reset_map(ids *Vec<uint>, n uint) uses alloc:
- ids.clear(); ids.grow_fill(n, ast.NO)
+_reset_map(ids *Vec<uint>, n uint) uses alloc { ids.clear(); ids.grow_fill(n, ast.NO) }
 
 _pass_dead_locs(ins *Vec<WInsn>, nloc uint, rcnt, ldef, act *Vec<uint>) bool uses alloc:
  rcnt.reset_zeros(nloc); _reset_map(ldef, nloc); act.clear()
@@ -187,23 +30,23 @@ _pass_dead_locs(ins *Vec<WInsn>, nloc uint, rcnt, ldef, act *Vec<uint>) bool use
  for i..n { if trust { ip[i].op } == (LGET as byte) { a = trust { ip[i].a }; if a < nloc: rcnt[a] += 1 } }
  for i..n:
   op = trust { ip[i].op as uint }; loc = trust { ip[i].a }
-  if op == LTEE && loc < nloc && rcnt[loc] == 0 { trust { ip[i].op = _DEL }; ch = true; continue }
+  if op == LTEE && loc < nloc && rcnt[loc] == 0 { trust { ip[i].op = DEL }; ch = true; continue }
   if op == LSET && loc < nloc && rcnt[loc] == 0:
    trust:
-    if i > 0 && ip[i - 1].op != _DEL && _is_pure_push(ip[i - 1].op as uint) { ip[i - 1].op = _DEL; ip[i].op = _DEL }
+    if i > 0 && ip[i - 1].op != DEL && is_pure_push(ip[i - 1].op as uint) { ip[i - 1].op = DEL; ip[i].op = DEL }
     else: ip[i].op = DROP as byte
    ch = true; continue
-  if _is_ctrl(op) { for k..act.len { ldef[act[k]] = ast.NO }; act.clear(); continue }
+  if is_ctrl(op) { for k..act.len { ldef[act[k]] = ast.NO }; act.clear(); continue }
   if op == LGET && loc < nloc { ldef[loc] = ast.NO; continue }
   if (op == LSET || op == LTEE) && loc < nloc:
    prev = ldef[loc]
    if prev != ast.NO:
     trust:
-     if ip[prev].op == (LTEE as byte) { ip[prev].op = _DEL; ch = true }
-     elif ip[prev].op == (LSET as byte) && prev > 0 && ip[prev - 1].op != _DEL && _is_pure_push(ip[prev - 1].op as uint) { ip[prev - 1].op = _DEL; ip[prev].op = _DEL; ch = true }
+     if ip[prev].op == (LTEE as byte) { ip[prev].op = DEL; ch = true }
+     elif ip[prev].op == (LSET as byte) && prev > 0 && ip[prev - 1].op != DEL && is_pure_push(ip[prev - 1].op as uint) { ip[prev - 1].op = DEL; ip[prev].op = DEL; ch = true }
    else: act.push(loc)
    ldef[loc] = i
- if ch: _compact_insns(ins)
+ if ch: compact_insns(ins)
  ch
 
 _kill_csrc(csrc, act *Vec<uint>, y uint):
@@ -216,7 +59,7 @@ _pass_cprop(ins *Vec<WInsn>, nloc uint, csrc, act *Vec<uint>) bool uses alloc:
  ip = ins.ptr; n = ins.len; ch = false; i = 0
  while i < n:
   op = trust { ip[i].op as uint }
-  if _is_ctrl(op) { for k..act.len { csrc[act[k]] = ast.NO }; act.clear(); i++; continue }
+  if is_ctrl(op) { for k..act.len { csrc[act[k]] = ast.NO }; act.clear(); i++; continue }
   if op == LGET:
    x = trust { ip[i].a }
    if x < nloc && csrc[x] != ast.NO { x = csrc[x]; trust { ip[i].a = x }; ch = true }
@@ -228,7 +71,7 @@ _pass_cprop(ins *Vec<WInsn>, nloc uint, csrc, act *Vec<uint>) bool uses alloc:
   i++
  ch
 
-_pass_fp_opt(ins *Vec<WInsn>, lvt *Vec<byte>, keys, cnts, hloc *Vec<uint>, tmp *Vec<WInsn>) bool uses alloc:
+_pass_fp_fold(ins *Vec<WInsn>) bool:
  n = ins.len; ip = ins.ptr; fp = ast.NO; pro = 0; fsz = 0
  trust:
   if n >= 6 && ip[0].op == (GGET as byte) && ip[0].a == GLOB_SP && ip[1].op == (LTEE as byte) && ip[2].op == (I32_CONST as byte) && ip[3].op == (I32_SUB as byte) && ip[4].op == (LTEE as byte) && ip[5].op == (GSET as byte) && ip[5].a == GLOB_SP:
@@ -244,37 +87,11 @@ _pass_fp_opt(ins *Vec<WInsn>, lvt *Vec<byte>, keys, cnts, hloc *Vec<uint>, tmp *
     k = ip[i + 1].a as int
     if k >= 0 && (k as uint) < fsz:
      op3 = ip[i + 3].op as uint
-     if _is_load_op(op3) && ip[i + 3].b + (k as uint) < 0x40000000 { ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ip[i + 3].b += k as uint; ch = true; i += 4; continue }
-     if i + 4 < n && _is_pure_push(op3) { op4 = ip[i + 4].op as uint; if op4 >= 0x36 && op4 <= 0x3e && ip[i + 4].b + (k as uint) < 0x40000000 { ip[i + 1].op = _DEL; ip[i + 2].op = _DEL; ip[i + 4].b += k as uint; ch = true; i += 5; continue } }
+     if is_load_op(op3) && ip[i + 3].b + (k as uint) < 0x40000000 { ip[i + 1].op = DEL; ip[i + 2].op = DEL; ip[i + 3].b += k as uint; ch = true; i += 4; continue }
+     if i + 4 < n && is_pure_push(op3) { op4 = ip[i + 4].op as uint; if op4 >= 0x36 && op4 <= 0x3e && ip[i + 4].b + (k as uint) < 0x40000000 { ip[i + 1].op = DEL; ip[i + 2].op = DEL; ip[i + 4].b += k as uint; ch = true; i += 5; continue } }
    i++
- if ch: _compact_insns(ins)
- if lvt.len >= 120: return ch
- n = ins.len; ip = ins.ptr; keys.clear(); cnts.clear(); hloc.clear(); i = pro
- while i + 2 < n:
-  if trust { ip[i].op == (LGET as byte) && ip[i].a == fp && ip[i + 1].op == (I32_CONST as byte) && ip[i + 2].op == (I32_ADD as byte) }:
-   k = trust { ip[i + 1].a & 0xffffffff }
-   z = if i + 3 < n && trust { ip[i + 3].op } == (I64_ZEXT32 as byte): 1 else: 0
-   tag = (k << 1) | z; found = ast.NO
-   for j..keys.len { if keys[j] == tag { found = j; break } }
-   if found != ast.NO: cnts[found] += 1
-   elif keys.len < 128 { keys.push(tag); cnts.push(1); hloc.push(ast.NO) }
-   i += 3 + z; continue
-  i++
- budget = 126 - lvt.len; if budget > 24 { budget = 24 }; nh = 0
- for _step..budget:
-  bi = ast.NO; bc = 2; for j..keys.len { if hloc[j] == ast.NO && cnts[j] > bc { bc = cnts[j]; bi = j } }
-  if bi == ast.NO { break }; hloc[bi] = lvt.len; lvt.push(if (keys[bi] & 1) == 0: I32 as byte else: I64 as byte); nh++
- if nh == 0: return ch
- tmp.clear(); tmp.extend_slice(ins[..pro])
- for j..keys.len { if hloc[j] != ast.NO { kv = ((keys[j] >> 1) as i32) as int; tmp.push(WInsn{op=LGET as byte a=fp b=0}); tmp.push(WInsn{op=I32_CONST as byte a=kv as uint b=0}); tmp.push(WInsn{op=I32_ADD as byte a=0 b=0}); if (keys[j] & 1) == 1 { tmp.push(WInsn{op=I64_ZEXT32 as byte a=0 b=0}) }; tmp.push(WInsn{op=LSET as byte a=hloc[j] b=0}) } }
- i = pro
- while i < n:
-  if i + 2 < n && trust { ip[i].op == (LGET as byte) && ip[i].a == fp && ip[i + 1].op == (I32_CONST as byte) && ip[i + 2].op == (I32_ADD as byte) }:
-   k = trust { ip[i + 1].a & 0xffffffff }; z = if i + 3 < n && trust { ip[i + 3].op } == (I64_ZEXT32 as byte): 1 else: 0
-   tag = (k << 1) | z; hl = ast.NO; for j..keys.len { if keys[j] == tag { hl = hloc[j]; break } }
-   if hl != ast.NO { tmp.push(WInsn{op=LGET as byte a=hl b=0}); i += 3 + z; continue }
-  tmp.push(trust { ip[i] }); i++
- ins.clear(); ins.extend_slice(tmp[..]); true
+ if ch: compact_insns(ins)
+ ch
 
 _pass_hoist_c(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, keys, cnts, hloc, rcnt, kp *Vec<uint>, tmp *Vec<WInsn>) bool uses alloc:
  if lvt.len >= 122: return false
@@ -282,7 +99,7 @@ _pass_hoist_c(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, keys, cnts, hloc, rcnt, 
  while i < n:
   op = trust { ip[i].op as uint }; a = trust { ip[i].a }
   if (op == LSET || op == LTEE) && a < np { rcnt[a] = ast.NO; i++; continue }
-  if op == LGET && a < np && rcnt[a] != ast.NO:
+  if op == LGET && a < np && rcnt[a] != ast.NO && lvt[a] == (I64 as byte):
    if i + 2 < n && trust { ip[i + 1].op } == (I64_CONST as byte) && trust { ip[i + 2].op } == (I64_ADD as byte):
     kv = trust { ip[i + 1].a }; found = ast.NO; for j..keys.len { if kp[j] == a && keys[j] == kv { found = j; break } }
     if found != ast.NO { cnts[found] += 1 } elif keys.len < 96 { keys.push(kv); cnts.push(1); hloc.push(ast.NO); kp.push(a) }
@@ -300,7 +117,7 @@ _pass_hoist_c(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, keys, cnts, hloc, rcnt, 
   for j..keys.len:
    pj = kp[j]; c = cnts[j]
    if hloc[j] != ast.NO || c < 3 || (pj != ast.NO && rcnt[pj] == ast.NO): continue
-   sl = _sleb_len(keys[j] as int)
+   sl = sleb_len(keys[j] as int)
    save = if pj == ast.NO: (if c * (sl - 1) > sl + 5: c * (sl - 1) - sl - 5 else: 0) else: (if c * (sl + 2) > sl + 6: c * (sl + 2) - sl - 6 else: 0)
    if save > bs { bs = save; bi = j }
   if bi == ast.NO { break }; hloc[bi] = lvt.len; lvt.push(I64 as byte); if kp[bi] == ast.NO { nh_c++ } else { nh_p++ }
@@ -327,36 +144,29 @@ _pass_hoist_c(ins *Vec<WInsn>, np uint, lvt *Vec<byte>, keys, cnts, hloc, rcnt, 
   tmp.push(trust { ip[i] }); i++
  ins.clear(); ins.extend_slice(tmp[..]); true
 
-_opt_one_body(p const *byte, s, e, np uint, out *Buf, ins, tmp *Vec<WInsn>, bt, rcnt, ldef, keys, cnts, hloc, lmap *Vec<uint>, stk, lvt *Vec<byte>) uses alloc mem:
- pos = s; ng = _r_uleb(p, &pos, e)
- lvt.reset_zeros(np)
+_opt_one_body(p const *byte, s, e, np uint, ptypes const *Vec<byte>, pt_s uint, out *Buf, ins, tmp *Vec<WInsn>, bt, rcnt, ldef, keys, cnts, hloc, lmap *Vec<uint>, stk, lvt, flg *Vec<byte>) uses alloc mem:
+ pos = s; ng = r_uleb(p, &pos, e)
+ lvt.clear(); for k..np { lvt.push(if pt_s + k < ptypes.len: ptypes[pt_s + k] else: I64 as byte) }
  can_compact = true
  for _g..ng:
-  c = _r_uleb(p, &pos, e); if pos >= e { _buf_copy(out, p, s, e); return }
+  c = r_uleb(p, &pos, e); if pos >= e { buf_copy(out, p, s, e); return }
   vt = trust { p[pos] }; pos++
-  if vt != (I32 as byte) && vt != (I64 as byte): can_compact = false
+  if vt != (I32 as byte) && vt != (I64 as byte) && vt != (F32 as byte) && vt != (F64 as byte): can_compact = false
   for _k..c: lvt.push(vt)
- if !can_compact || !_decode_body(p, pos, e, ins, bt) { _buf_copy(out, p, s, e); return }
+ if !can_compact || !decode_body(p, pos, e, ins, bt) { buf_copy(out, p, s, e); return }
  _= _pass_unreach(ins)
- _= _pass_peep(ins, tmp, stk)
+ if pass_peep(ins, tmp, stk) { _= _pass_unreach(ins); _= pass_peep(ins, tmp, stk) }
+ _= pass_zero_init(ins, np, lvt.len, flg, stk)
+ c0 = pass_global_cprop(ins, np, lvt.len, rcnt, ldef, lmap)
  c1 = _pass_cprop(ins, lvt.len, rcnt, ldef)
  c2 = _pass_dead_locs(ins, lvt.len, rcnt, ldef, lmap)
- if c1 || c2 { if _pass_peep(ins, tmp, stk) { _= _pass_dead_locs(ins, lvt.len, rcnt, ldef, lmap) } }
- if _pass_fp_opt(ins, lvt, keys, cnts, hloc, tmp) { _= _pass_peep(ins, tmp, stk) }
+ if c0 || c1 || c2 { if pass_peep(ins, tmp, stk) { _= _pass_dead_locs(ins, lvt.len, rcnt, ldef, lmap) } }
+ if pass_spec_locals(ins, np, lvt, flg) { _= pass_peep(ins, tmp, stk); _= _pass_dead_locs(ins, lvt.len, rcnt, ldef, lmap) }
+ if _pass_fp_fold(ins) { _= pass_peep(ins, tmp, stk) }
+ if pass_base_hoist(ins, np, lvt, rcnt, ldef, keys, cnts, hloc, lmap, tmp) { _= pass_peep(ins, tmp, stk) }
  _= _pass_hoist_c(ins, np, lvt, keys, cnts, hloc, rcnt, ldef, tmp)
- nloc = lvt.len; rcnt.reset_zeros(nloc); _reset_map(lmap, nloc)
- ip = ins.ptr; u32 = 0; u64 = 0
- for i..ins.len { op = trust { ip[i].op as uint }; if (op == LGET || op == LSET || op == LTEE) { a = trust { ip[i].a }; if a < nloc: rcnt[a] = 1 } }
- for i..np { lmap[i] = i }
- cur = np
- for i in np..nloc { if lvt[i] == (I32 as byte) && rcnt[i] != 0 { lmap[i] = cur; cur++; u32++ } }
- for i in np..nloc { if lvt[i] == (I64 as byte) && rcnt[i] != 0 { lmap[i] = cur; cur++; u64++ } }
- for i..ins.len { op = trust { ip[i].op as uint }; if (op == LGET || op == LSET || op == LTEE) { a = trust { ip[i].a }; if a < nloc { trust { ip[i].a = lmap[a] } } } }
- ngr = (if u32 > 0: 1 else: 0) + (if u64 > 0: 1 else: 0)
- uleb(out, ngr)
- if u32 > 0 { uleb(out, u32); out.push_byte(I32 as byte) }
- if u64 > 0 { uleb(out, u64); out.push_byte(I64 as byte) }
- _encode_insns(out, ins, bt)
+ compact_locals_4(ins, np, lvt, rcnt, lmap, keys, out)
+ encode_insns(out, ins, bt)
 
 _wfn_hash(p const *byte, s, e, tid uint) uint:
  h = ((0xcbf29ce484222325 ^ tid) * 0x9e3779b97f4a7c15) ^ (e - s)
@@ -368,67 +178,16 @@ _wfn_eq(p const *byte, s1, e1, s2, e2, t1, t2 uint) bool:
  trust { for k..(e1 - s1) { if p[s1 + k] != p[s2 + k]: return false } }
  true
 
-_rewrite_calls(p const *byte, s, e uint, remap *Vec<uint>, out *Buf) uses alloc mem:
- pos = s; ng = _r_uleb(p, &pos, e)
- for _g..ng { _= _r_uleb(p, &pos, e); pos++ }
- rp = remap.ptr; rn = remap.len; run_s = s
- while pos < e:
-  op = trust { p[pos] as uint }; pos++
-  if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4): continue
-  elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW { pos++ }
-  elif op == CALL:
-   a0 = pos; a = _r_uleb(p, &pos, e)
-   if a < rn { na = trust { rp[a] }; if na != a { _buf_copy(out, p, run_s, a0); uleb(out, na); run_s = pos } }
-  elif op == BR || op == BR_IF || (op >= LGET && op <= GSET) { _= _r_uleb(p, &pos, e) }
-  elif op == BR_TABLE { cnt = _r_uleb(p, &pos, e); for _i..(cnt + 1): _= _r_uleb(p, &pos, e) }
-  elif op == CALL_IND { _= _r_uleb(p, &pos, e); pos++ }
-  elif op >= 0x28 && op <= 0x3e { _= _r_uleb(p, &pos, e); _= _r_uleb(p, &pos, e) }
-  elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (p[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
-  elif op == 0x43 { pos += 4 }
-  elif op == 0x44 { pos += 8 }
-  elif op == 0xfc { sub = _r_uleb(p, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
-  else { _buf_copy(out, p, run_s, e); return }
- _buf_copy(out, p, run_s, e)
-
-opt_code_section(out *Buf, code_sec *Buf) uses alloc mem:
- op = out.ptr as const *byte; olen = out.len; pos = 8
- use type_np = vec.new<uint>(); use fn_tid = vec.new<uint>(); use elem_fns = vec.new<uint>()
- n_imp = 0; fs_e = 0
- while pos < olen:
-  sid = trust { op[pos] as uint }; pos++
-  slen = _r_uleb(op, &pos, olen); ps = pos; pe = pos + slen
-  if sid == SEC_TYPE { q = ps; nt = _r_uleb(op, &q, pe); for _t..nt { q++; np = _r_uleb(op, &q, pe); q += np; nr = _r_uleb(op, &q, pe); q += nr; type_np.push(np) } }
-  elif sid == SEC_IMPORT:
-   q = ps; ni = _r_uleb(op, &q, pe)
-   for _i..ni { _skip_str(op, &q, pe); _skip_str(op, &q, pe); k = trust { op[q] as uint }; q++; if k == 0 { _= _r_uleb(op, &q, pe); n_imp++ } else { n_imp = ast.NO; break } }
-  elif sid == SEC_FUNC { fs_e = pe; q = ps; nf = _r_uleb(op, &q, pe); for _f..nf: fn_tid.push(_r_uleb(op, &q, pe)) }
-  elif sid == SEC_ELEM:
-   q = ps; if _r_uleb(op, &q, pe) == 1:
-    _= _r_uleb(op, &q, pe); while q < pe && trust { op[q] } != (END as byte) { q++ }; if q < pe { q++ }
-    ne = _r_uleb(op, &q, pe); for _j..ne: elem_fns.push(_r_uleb(op, &q, pe))
-  pos = pe
- cp = code_sec.ptr as const *byte; clen = code_sec.len; cpos = 0; nfn = _r_uleb(cp, &cpos, clen)
- if n_imp == ast.NO || nfn != fn_tid.len || fs_e == 0 { out.push_byte(SEC_CODE as byte); uleb(out, clen); out.push(code_sec.as_str()); return }
- use bbuf = str.buf_with_cap(clen); use bs = vec.with_cap<uint>(nfn); use be = vec.with_cap<uint>(nfn)
- use ins = vec.with_cap<WInsn>(256); use tmp = vec.with_cap<WInsn>(256); use bt = vec.with_cap<uint>(32)
- use rcnt = vec.with_cap<uint>(64); use ldef = vec.with_cap<uint>(64); use keys = vec.with_cap<uint>(64)
- use cnts = vec.with_cap<uint>(64); use hloc = vec.with_cap<uint>(64); use lmap = vec.with_cap<uint>(64); use stk = vec.with_cap<byte>(32); use lvt = vec.with_cap<byte>(64)
- for f..nfn:
-  blen = _r_uleb(cp, &cpos, clen); s0 = bbuf.len; tid = fn_tid[f]; np = if tid < type_np.len: type_np[tid] else: 0
-  _opt_one_body(cp, cpos, cpos + blen, np, &bbuf, &ins, &tmp, &bt, &rcnt, &ldef, &keys, &cnts, &hloc, &lmap, &stk, &lvt)
-  bs.push(s0); be.push(bbuf.len); cpos += blen
- use pinned = vec.zeros<byte>(nfn)
- for j..elem_fns.len { fi = elem_fns[j]; if fi >= n_imp && fi - n_imp < nfn: pinned[fi - n_imp] = 1 }
- use remap = vec.with_cap<uint>(n_imp + nfn); for i..(n_imp + nfn): remap.push(i)
- cur_n = nfn; any_dedup = false
- // Reuse the call rewrite buffer to assemble the final code section.
- use cs = str.buf_with_cap(bbuf.len + cur_n * 3 + 8)
- use canon = vec.with_cap<uint>(nfn)
- hcap = 64; while hcap < nfn * 3: hcap <<= 1
+_run_icf(m *ModIR) uses alloc mem:
+ cur_n = m.fn_tid.len; ni = m.n_imp
+ use pinned = vec.zeros<byte>(cur_n)
+ for j..m.elem_fns.len { fi = m.remap[m.elem_fns[j]]; if fi >= ni && fi - ni < cur_n: pinned[fi - ni] = 1 }
+ use cs = str.buf_with_cap(m.bbuf.len + 64); use canon = vec.with_cap<uint>(cur_n)
+ hcap = 64; while hcap < cur_n * 3: hcap <<= 1
  hmask = hcap - 1; use ht = vec.with_cap<uint>(hcap); use hth = vec.zeros<uint>(hcap)
  for _round..5:
   ht.reset_zeros(hcap)
-  bp = bbuf.ptr as const *byte; htp = ht.ptr; hthp = hth.ptr; bsp = bs.ptr; bep = be.ptr; ctp = fn_tid.ptr; pp = pinned.ptr
+  bp = m.bbuf.ptr as const *byte; htp = ht.ptr; hthp = hth.ptr; bsp = m.bs.ptr; bep = m.be.ptr; ctp = m.fn_tid.ptr; pp = pinned.ptr
   canon.clear(); for f..cur_n { canon.push(f) }; merged = 0
   for pass..2:
    for f..cur_n:
@@ -439,47 +198,129 @@ opt_code_section(out *Buf, code_sec *Buf) uses alloc mem:
      while htp[sl] != 0 { pv = htp[sl] - 1; if hthp[sl] == h && _wfn_eq(bp, bsp[pv], bep[pv], bsp[f], bep[f], ctp[pv], ctp[f]) { hit = pv; break }; sl = (sl + 1) & hmask }
      if hit != ast.NO { if !is_pin { canon.ptr[f] = hit; merged++ } } else { htp[sl] = f + 1; hthp[sl] = h }
   if merged == 0: break
-  any_dedup = true; next = n_imp
-  use rrm = vec.with_cap<uint>(n_imp + cur_n)
-  for i..n_imp: rrm.push(i)
+  m.changed = true; next = ni
+  use rrm = vec.with_cap<uint>(ni + cur_n)
+  for i..ni: rrm.push(i)
   for f..cur_n { if canon[f] == f { rrm.push(next); next++ } else { rrm.push(0) } }
-  for f..cur_n { if canon[f] != f: rrm[n_imp+f] = rrm[n_imp+canon[f]] }
-  for i..(n_imp + nfn): remap[i] = rrm[remap[i]]
+  for f..cur_n { if canon[f] != f: rrm[ni + f] = rrm[ni + canon[f]] }
+  for i..m.remap.len { v = m.remap[i]; if v < rrm.len: m.remap[i] = rrm[v] }
   cs.clear(); n_live = 0
   for f..cur_n:
    if canon[f] == f:
-    s0 = cs.len; _rewrite_calls(bp, bs[f], be[f], &rrm, &cs)
-    // Survivors keep their order, so n_live <= f and later rows remain intact.
-    bs[n_live] = s0; be[n_live] = cs.len; pinned[n_live] = pinned[f]; fn_tid[n_live] = fn_tid[f]
-    n_live++
-  bbuf.clear(); bbuf.push(cs.as_str())
-  bs.truncate(n_live); be.truncate(n_live); pinned.truncate(n_live); fn_tid.truncate(n_live)
+    s0 = cs.len; rewrite_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &rrm, &cs)
+    m.bs[n_live] = s0; m.be[n_live] = cs.len; pinned[n_live] = pinned[f]; m.fn_tid[n_live] = m.fn_tid[f]; n_live++
+  m.bbuf.clear(); m.bbuf.push(cs.as_str())
+  m.bs.truncate(n_live); m.be.truncate(n_live); pinned.truncate(n_live); m.fn_tid.truncate(n_live)
   cur_n = n_live
- if any_dedup:
-  use no = str.buf_with_cap(olen + 64); use tmp_s = str.buf_with_cap(256); p = 8; no.push(out.as_str()[0..8])
+
+opt_code_section(out *Buf, code_sec *Buf) uses alloc mem:
+ op = out.ptr as const *byte; olen = out.len; pos = 8
+ m = ModIR{
+  imp_tids=vec.new<uint>() type_ps=vec.new<uint>() type_np=vec.new<uint>() type_rs=vec.new<uint>() type_nr=vec.new<uint>()
+  fn_tid=vec.new<uint>() bs=vec.new<uint>() be=vec.new<uint>() exp_fns=vec.new<uint>() elem_fns=vec.new<uint>()
+  remap=vec.new<uint>() new_g_val=vec.new<uint>() ptypes=vec.new<byte>() rtypes=vec.new<byte>() new_g_vt=vec.new<byte>() glob_vt=vec.new<byte>()
+  bbuf=str.buf_with_cap(code_sec.len)
+ }
+ fs_e = 0
+ while pos < olen:
+  sid = trust { op[pos] as uint }; pos++
+  slen = r_uleb(op, &pos, olen); ps = pos; pe = pos + slen
+  if sid == SEC_TYPE:
+   q = ps; nt = r_uleb(op, &q, pe)
+   for _t..nt:
+    q++; np = r_uleb(op, &q, pe); m.type_ps.push(m.ptypes.len); m.type_np.push(np)
+    for _k..np { m.ptypes.push(trust { op[q] }); q++ }
+    nr = r_uleb(op, &q, pe); m.type_rs.push(m.rtypes.len); m.type_nr.push(nr)
+    for _k..nr { m.rtypes.push(trust { op[q] }); q++ }
+  elif sid == SEC_IMPORT:
+   q = ps; ni = r_uleb(op, &q, pe)
+   for _i..ni:
+    _skip_str(op, &q, pe); _skip_str(op, &q, pe); k = trust { op[q] as uint }; q++
+    if k == 0 { m.imp_tids.push(r_uleb(op, &q, pe)); m.n_imp++ } else { m.n_imp = ast.NO; break }
+  elif sid == SEC_FUNC { fs_e = pe; q = ps; nf = r_uleb(op, &q, pe); for _f..nf: m.fn_tid.push(r_uleb(op, &q, pe)) }
+  elif sid == SEC_GLOBAL:
+   q = ps; m.n_globs = r_uleb(op, &q, pe)
+   for _g..m.n_globs:
+    if q + 2 <= pe:
+     m.glob_vt.push(trust { op[q] }); q += 2
+     while q < pe:
+      gop = trust { op[q] as uint }; q++
+      if gop == END: break
+      elif gop == I32_CONST || gop == I64_CONST { _= r_sleb(op, &q, pe) }
+      elif gop == 0x43 { q += 4 }
+      elif gop == 0x44 { q += 8 }
+      elif gop == GGET { _= r_uleb(op, &q, pe) }
+      else: break
+  elif sid == SEC_EXPORT:
+   q = ps; nx = r_uleb(op, &q, pe)
+   for _e..nx { _skip_str(op, &q, pe); ek = trust { op[q] as uint }; q++; idx = r_uleb(op, &q, pe); if ek == 0: m.exp_fns.push(idx) }
+  elif sid == SEC_ELEM:
+   q = ps; if r_uleb(op, &q, pe) == 1:
+    _= r_uleb(op, &q, pe); while q < pe && trust { op[q] } != (END as byte) { q++ }; if q < pe { q++ }
+    ne = r_uleb(op, &q, pe); for _j..ne: m.elem_fns.push(r_uleb(op, &q, pe))
+  pos = pe
+ cp = code_sec.ptr as const *byte; clen = code_sec.len; cpos = 0; nfn = r_uleb(cp, &cpos, clen)
+ if m.n_imp == ast.NO || nfn != m.fn_tid.len || fs_e == 0 { drop_val(&m); out.push_byte(SEC_CODE as byte); uleb(out, clen); out.push(code_sec.as_str()); return }
+ for i..(m.n_imp + nfn): m.remap.push(i)
+ use ins = vec.with_cap<WInsn>(256); use tmp = vec.with_cap<WInsn>(256); use bt = vec.with_cap<uint>(32)
+ use rcnt = vec.with_cap<uint>(64); use ldef = vec.with_cap<uint>(64); use keys = vec.with_cap<uint>(64)
+ use cnts = vec.with_cap<uint>(64); use hloc = vec.with_cap<uint>(64); use lmap = vec.with_cap<uint>(64); use stk = vec.with_cap<byte>(32); use lvt = vec.with_cap<byte>(64); use flg = vec.with_cap<byte>(64)
+ for f..nfn:
+  blen = r_uleb(cp, &cpos, clen); s0 = m.bbuf.len; tid = m.fn_tid[f]; np = if tid < m.type_np.len: m.type_np[tid] else: 0; pts = if tid < m.type_ps.len: m.type_ps[tid] else: 0
+  _opt_one_body(cp, cpos, cpos + blen, np, &m.ptypes, pts, &m.bbuf, &ins, &tmp, &bt, &rcnt, &ldef, &keys, &cnts, &hloc, &lmap, &stk, &lvt, &flg)
+  m.bs.push(s0); m.be.push(m.bbuf.len); cpos += blen
+ _= prune_dead_fns(&m)
+ _run_icf(&m)
+ _= narrow_i64_params(&m)
+ _= narrow_i64_rets(&m)
+ if outline_module(&m): _= prune_dead_fns(&m)
+ _= pass_global_consts(&m)
+ _run_icf(&m)
+ _= reorder_by_calls(&m)
+ _= compact_types(&m)
+ cur_n = m.fn_tid.len
+ if m.changed || m.types_ch || m.globs_ch:
+  use no = str.buf_with_cap(olen + 256); use tmp_s = str.buf_with_cap(512); p = 8; no.push(out.as_str()[0..8])
   while p < olen:
-   ss = p; sid = trust { op[p] as uint }; p++; slen = _r_uleb(op, &p, olen); ps = p; pe = p + slen
-   if sid == SEC_FUNC { tmp_s.len = 0; uleb(&tmp_s, cur_n); for f..cur_n: uleb(&tmp_s, fn_tid[f]); no.push_byte(SEC_FUNC as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str()) }
+   ss = p; sid = trust { op[p] as uint }; p++; slen = r_uleb(op, &p, olen); ps = p; pe = p + slen
+   if sid == SEC_TYPE && m.types_ch:
+    tmp_s.len = 0; nt = m.type_np.len; uleb(&tmp_s, nt)
+    for t..nt:
+     tmp_s.push_byte(0x60); np = m.type_np[t]; tps = m.type_ps[t]; uleb(&tmp_s, np)
+     for k..np: tmp_s.push_byte(m.ptypes[tps + k])
+     nr = m.type_nr[t]; trs = m.type_rs[t]; uleb(&tmp_s, nr)
+     for k..nr: tmp_s.push_byte(m.rtypes[trs + k])
+    no.push_byte(SEC_TYPE as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str())
+   elif sid == SEC_FUNC { tmp_s.len = 0; uleb(&tmp_s, cur_n); for f..cur_n: uleb(&tmp_s, m.fn_tid[f]); no.push_byte(SEC_FUNC as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str()) }
+   elif sid == SEC_GLOBAL && m.globs_ch:
+    tmp_s.len = 0; q = ps; ng = r_uleb(op, &q, pe); uleb(&tmp_s, ng + m.new_g_val.len); buf_copy(&tmp_s, op, q, pe)
+    for k..m.new_g_val.len:
+     vt = m.new_g_vt[k]; tmp_s.push_byte(vt); tmp_s.push_byte(0)
+     if vt == (I64 as byte): i64c(&tmp_s, m.new_g_val[k]) else: i32c(&tmp_s, (m.new_g_val[k] as i32) as int)
+     tmp_s.push_byte(END as byte)
+    no.push_byte(SEC_GLOBAL as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str())
    elif sid == SEC_EXPORT:
-    tmp_s.len = 0; q = ps; nx = _r_uleb(op, &q, pe); uleb(&tmp_s, nx)
+    tmp_s.len = 0; q = ps; nx = r_uleb(op, &q, pe); uleb(&tmp_s, nx)
     for _e..nx:
-     nl = _r_uleb(op, &q, pe); uleb(&tmp_s, nl); _buf_copy(&tmp_s, op, q, q + nl); q += nl
-     ek = trust { op[q] as uint }; q++; idx = _r_uleb(op, &q, pe)
-     tmp_s.push_byte(ek as byte); uleb(&tmp_s, if ek == 0 && idx < remap.len: remap[idx] else: idx)
+     nl = r_uleb(op, &q, pe); uleb(&tmp_s, nl); buf_copy(&tmp_s, op, q, q + nl); q += nl
+     ek = trust { op[q] as uint }; q++; idx = r_uleb(op, &q, pe)
+     tmp_s.push_byte(ek as byte); uleb(&tmp_s, if ek == 0 && idx < m.remap.len: m.remap[idx] else: idx)
     no.push_byte(SEC_EXPORT as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str())
    elif sid == SEC_ELEM:
-    tmp_s.len = 0; q = ps; nseg = _r_uleb(op, &q, pe); uleb(&tmp_s, nseg)
+    tmp_s.len = 0; q = ps; nseg = r_uleb(op, &q, pe); uleb(&tmp_s, nseg)
     if nseg == 1:
-     uleb(&tmp_s, _r_uleb(op, &q, pe))
+     uleb(&tmp_s, r_uleb(op, &q, pe))
      while q < pe && trust { op[q] } != (END as byte) { tmp_s.push_byte(trust { op[q] }); q++ }
      if q < pe { tmp_s.push_byte(END as byte); q++ }
-     ne = _r_uleb(op, &q, pe); uleb(&tmp_s, ne)
-     for _j..ne { fi = _r_uleb(op, &q, pe); uleb(&tmp_s, if fi < remap.len: remap[fi] else: fi) }
+     ne = r_uleb(op, &q, pe); uleb(&tmp_s, ne)
+     for _j..ne { fi = r_uleb(op, &q, pe); uleb(&tmp_s, if fi < m.remap.len: m.remap[fi] else: fi) }
      no.push_byte(SEC_ELEM as byte); uleb(&no, tmp_s.len); no.push(tmp_s.as_str())
     else: no.push(out.as_str()[ss..pe])
    else: no.push(out.as_str()[ss..pe])
    p = pe
   out.len = 0; out.push(no.as_str())
- cs.clear(); uleb(&cs, cur_n)
- for f..cur_n { s0 = bs[f]; e0 = be[f]; uleb(&cs, e0 - s0); if e0 > s0: cs.push(bbuf.as_str()[s0..e0]) }
+ use cs = str.buf_with_cap(m.bbuf.len + cur_n * 3 + 8)
+ uleb(&cs, cur_n)
+ for f..cur_n { s0 = m.bs[f]; e0 = m.be[f]; uleb(&cs, e0 - s0); if e0 > s0: cs.push(m.bbuf.as_str()[s0..e0]) }
  out.push_byte(SEC_CODE as byte); uleb(out, cs.len); out.push(cs.as_str())
+ drop_val(&m)

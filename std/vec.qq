@@ -6,8 +6,10 @@ const _IMAX=0x7fff_ffff_ffff_ffff
 struct Vec<T>: ptr *T, len,cap uint
 
 _oom() uses alloc { p=trust { alloc(_UMAX) }; assert((p as uint)==0x10) }
+/// Create an empty vector without allocating storage.
 new<T>() Vec<T>: trust { Vec<T>{ptr=0 as *T} }
 
+/// Create an empty vector with room for `cap` elements. Zero-sized elements need no allocation.
 with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap==0: return new<T>()
  if T.size==0: return trust { Vec<T>{ptr=0 as *T =cap} }
@@ -50,12 +52,14 @@ Vec<T>._grow(need uint) uses alloc:
  if nc>(_IMAX/T.size) { if need>(_IMAX/T.size): _oom(); nc=need }
  ptr=trust { realloc(ptr as *byte,nc*T.size) as *T }; cap=nc
 
+/// Reserve room for `extra` more elements without changing `len`. Growth can move storage.
 Vec<T>.reserve(extra uint) uses alloc:
  if extra>_UMAX-len: _oom()
  need=len+extra; if need>cap: _grow(need)
 
 Vec<T>._grow_one() uses alloc { if len==_UMAX: _oom(); _grow(len+1) }
 
+/// Append `val`, transferring any ownership to the vector and growing it if needed.
 Vec<T>.push(val T) uses alloc:
  n=len; if n==cap: _grow_one()
  trust { *(ptr+n*T.size)=val }; len=n+1
@@ -63,14 +67,17 @@ Vec<T>.push(val T) uses alloc:
 /// Take ownership of the last element, or return `none` if empty.
 /// Views in the element still depend on their original storage.
 Vec<T>.pop() ?T { if len==0: return none; len--; trust { load(ptr+len*T.size) } }
+/// For non-owning `T`, copy the last element or return `none` if empty. Use `at` for owners.
 Vec<T>.last() ?T { if len==0: return none; trust { *(ptr+(len-1)*T.size) } }
 /// Borrow element `i` for reading, or return `none` if out of bounds.
 /// Finish reading before mutating the vector. For optional owners, `if x=*p` borrows the payload.
 Vec<T>.at(i uint) ?const *T: if i<len: &self[i] else: none
+/// Copy non-owning element `i`, asserting `i<len`. Use `at(i)` to borrow an owner.
 Vec<T>.get(i uint) T { assert(i<len); trust { *(ptr+i*T.size) } }
 Vec<T>._elem_ptr(i uint,z *uint) *T: trust { (if T.size==0: z as *T else: ptr)+i*T.size }
 Vec<T>._drop_at(i uint) { z uint=0; drop_val(_elem_ptr(i,&z)) }
 
+/// Replace element `i` with `val`, dropping the old owner first. Requires `i<len`.
 Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); trust { *(ptr+i*T.size)=val } }
 
 /// Take ownership of element `i` and fill its slot with the last element. Requires `i<len`.
@@ -79,20 +86,25 @@ Vec<T>.swap_remove(i uint) T:
  assert(i<len); len--
  trust { pi=ptr+i*T.size; val=load(pi); if i<len: *pi=load(ptr+len*T.size); val }
 
+/// Reverse the elements in place without allocating or dropping any of them.
 Vec<T>.reverse():
  if len<=1||T.size==0: return
  trust:
   l=ptr; r=ptr+(len-1)*T.size
   for i..(len>>1) { t=load(l); *l=load(r); *r=t; l=l+T.size; r=r-T.size }
 
+/// Return `true` when the vector contains no elements.
 Vec<T>.is_empty() bool: len==0
 
+/// Drop elements from index `n` onward and keep capacity. Do nothing if `n>=len`.
 Vec<T>.truncate(n uint):
  if n>=len: return
  if T.has_close: for i in n..len: _drop_at(i)
  len=n
 
+/// Drop all elements and retain capacity for reuse.
 Vec<T>.clear(): truncate(0)
+/// Borrow all elements as a mutable slice. Finish using it before mutating the vector.
 Vec<T>.as_slice() []T: self[..]
 
 /// Appends `s` (non-owning `T`; self-alias safe across reallocation).
@@ -115,18 +127,22 @@ Vec<T>.extend_from_within(start,end uint) uses alloc:
  // extend_slice rebases its source before copying if reserve moved the buffer.
  trust { extend_slice(self[start..end]) }
 
+/// Drop remaining elements, free storage and reset length and capacity to zero.
 Vec<T>.close() uses alloc:
  if T.has_close: for i..len: _drop_at(i)
  trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
  len=0; cap=0
 
+/// Borrow elements in order and return the first index matching `pred`, or `none`.
 Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
  z uint=0
  for i..len: if pred(_elem_ptr(i,&z) as const *T): return i
  none
 
+/// Stop at the first match for `pred`. An empty vector returns `false`.
 Vec<T>.any(pred Fn(const *T) bool) bool: find_by(pred)!=none
 
+/// Stop at the first element that fails `pred`. An empty vector returns `true`.
 Vec<T>.all(pred Fn(const *T) bool) bool:
  z uint=0
  for i..len: if !pred(_elem_ptr(i,&z) as const *T): return false

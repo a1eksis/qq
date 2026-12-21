@@ -1,6 +1,7 @@
 /// Bump `Arena` and byte `cmp`.
 
 const _UMAX=0xffff_ffff_ffff_ffff
+/// Round `x` up to the power-of-two alignment `a`. Unsigned overflow wraps.
 align(x,a): align_up(x,a)
 
 /// Lexicographical compare of `n` bytes (-1, 0, 1).
@@ -19,8 +20,10 @@ cmp(a const *byte,b const *byte,n) int uses mem:
 
 struct Arena: base *byte, cap,used uint
 
+/// Create an empty arena with a fixed capacity of `cap` bytes. Zero capacity allocates nothing.
 arena_new(cap) Arena uses alloc: Arena{=cap base=trust { if cap>0: alloc(cap) else: 0 as *byte }}
 
+/// Reserve `size` bytes at power-of-two alignment `align`. Return null on invalid alignment or insufficient space.
 Arena.push(size,align) *byte uses mem:
  b=base as uint
  if b==0||align==0||(align&(align-1))!=0||used>_UMAX-b: return 0 as *byte
@@ -30,13 +33,16 @@ Arena.push(size,align) *byte uses mem:
  if size>cap||new_used>cap-size: return 0 as *byte
  used=new_used+size; off_addr as *byte
 
+/// Copy `s` into the arena and borrow it until reset or close. Return `none` if it does not fit.
 Arena.dup(s str) ?str uses alloc:
  if s.len==0: return ""
  b=base as uint
  if b==0||used>_UMAX-b||s.len>cap||used>cap-s.len: return none
  trust arena { off=used; memcpy((b+off) as *byte,s.ptr,s.len); used=off+s.len; base[off..used] as str }
 
+/// Invalidate all arena allocations and reuse the storage from the beginning.
 Arena.reset(): used=0
+/// Free the arena storage and invalidate all pointers and views into it.
 Arena.close() uses alloc { if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 } }
 
 test "arena bump, align, overflow, reset, dup, and cmp":

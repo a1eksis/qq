@@ -7436,7 +7436,7 @@ main() uses alloc io:
         mode = rng.choice(["own", "borrow", "arena"])
         if mode == "own":
             code = "struct Leaf: tag uint\nLeaf.close() uses io: print_u(tag)\nrun(x Leaf, ok bool) Leaf!bad uses io:\n if !ok: fail bad\n x\n"
-            expect = {"ok": True, "name": "main.run", "params": ["x", "ok"], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": []}
+            expect = {"ok": True, "name": "main.run", "params": ["x", "ok"], "return_owning": True, "return_from": [], "arena_from": [], "may_mutate": [], "takes_ownership": ["x"]}
         elif mode == "borrow":
             code = "run(s str, ok bool) str!bad:\n if !ok: fail bad\n s\n"
             expect = {"ok": True, "name": "main.run", "params": ["s", "ok"], "return_owning": False, "return_from": ["s"], "arena_from": [], "may_mutate": []}

@@ -1,4 +1,4 @@
-// Scope-aware suggestions are offered for review, never applied by --fix.
+// Scope-aware spelling suggestions are offered for review, never applied by --fix.
 use super::collect::Checker;
 use super::fx::FnCtx;
 use super::*;
@@ -57,6 +57,31 @@ impl<'a> Choice<'a> {
 }
 
 impl Checker<'_> {
+    // Only repair a lone void call in a statement if. A leading with(x) would become a scope.
+    pub(super) fn if_block_error(&mut self, arena: &Arena, id: ExprId, fields: &[LitField]) -> bool {
+        let [LitField { name: None, value, .. }] = fields else { return false };
+        if self.expr_ty[value.0 as usize] != self.types.void { return false; }
+        let (Expr::Call { callee, .. }, call) = arena.get_expr(*value) else { return false };
+        let (Expr::Ident(name), ident) = arena.get_expr(*callee) else { return false };
+        if name == "with" { return false; }
+        let span = arena.get_expr(id).1;
+        let Some(f) = self.sm.files.get(span.file.0 as usize) else { return false };
+        let open = span.start as usize;
+        let Some(head) = f.src.get(..open) else { return false };
+        let Some(prefix) = head.trim_end_matches([' ', '\t']).strip_suffix(':') else { return false };
+        if f.src.get(open..ident.start as usize).map(str::trim_end) != Some("{")
+            || f.src.get(call.end as usize..span.end as usize).map(str::trim_start) != Some("}") { return false; }
+        if !arena.stmts.iter().any(|(s, _)| matches!(s,
+            Stmt::If { then_body, elifs, else_body, .. } if elifs.is_empty() && else_body.is_empty()
+            && then_body.len() == 1 && matches!(arena.get_stmt(then_body[0]).0, Stmt::Expr(x) if *x == id)
+        )) { return false; }
+        let at = prefix.len();
+        let sep = if at + 1 < open || prefix.ends_with([' ', '\t']) { "" } else { " " };
+        self.diags.error_fix("E017", Span::new(span.file, at, at + 1), "remove `:` before `{ ... }` for a statement block",
+            crate::span::Fix { line: 0, at, old: ":".into(), new: sep.into() });
+        true
+    }
+
     pub(super) fn suggest_name(&mut self, ctx: &FnCtx, span: Span, name: &str, module: Option<usize>, call: bool) {
         let mut choice = Choice::new(name);
         let mi = module.unwrap_or(ctx.module);

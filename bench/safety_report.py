@@ -137,16 +137,38 @@ def check(qq, seed, cwd):
     d = report("f(flag bool):\n x=1\n y=2\n p=if flag: &x else: &y\n if flag:\n  x=3\n else:\n  y=4\n x=5\n _=*p\n", 1)
     assert d["errors"][0]["msg"] == "use of 'p' invalidated by mutation of 'x'", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 6, "col": 3}, d
+    assert d["errors"][0]["binding"] == {"file": "main.qq", "line": 4, "col": 2}
+    # A typed shadow declares a different local. A reassignment keeps the first declaration.
+    for ty, line in ((" *uint", 5), ("", 4)):
+        main.write_text(f"f():\n x=1\n y=2\n p=&x\n p{ty}=&y\n y=3\n _=*p\n")
+        for exe in filter(None, (qq, seed)):
+            err, = run("check", "--json", exe=exe, code=1)["errors"]
+            assert err["code"] == "E130" and err["line"] == 7, err
+            assert err["binding"] == {"file": "main.qq", "line": line, "col": 2}, err
+            assert err["mutation"] == {"file": "main.qq", "line": 6, "col": 2}, err
+    # A deferred close can invalidate a returned local. A condition introduces
+    # its view in the loop header. Neither location is the final read.
+    for src, line in (
+        ("import std/vec\nbad(v *vec.Vec<uint>) []uint uses alloc:\n s=v.as_slice()\n defer: v.close()\n return s\n", 3),
+        ("check(b bytes) uint uses alloc:\n if b.len==0: return 0\n opt ?str=b as str\n"
+         " while opt as t:\n  b[0]='X'\n  return t.len\n 0\n", 4),
+    ):
+        main.write_text(src)
+        for exe in filter(None, (qq, seed)):
+            err, = run("check", "--json", exe=exe, code=1)["errors"]
+            assert err["code"] == "E130" and err["binding"] == {"file": "main.qq", "line": line, "col": 2}, err
     # Repeated writes keep the first site. Building the deferred container is still valid.
     for src, line, col in ((ARENA_VIEW, 6, 2), (PARAM_VIEW, 9, 3)):
         err, = report(src, 1)["errors"]
         expected = {"file": "main.qq", "line": line, "col": col}
         assert err["code"] == "E130" and err["mutation"] == expected, err
+        if src == PARAM_VIEW:
+            assert "binding" not in err, err
         if seed:
             seed_err, = run("check", "--json", exe=seed, code=1)["errors"]
             assert seed_err["code"] == "E130" and seed_err["mutation"] == expected, seed_err
     err, = report("bad(raw str.Buf) str uses alloc: raw.as_str()\n", 1)["errors"]
-    assert err["code"] == "E130" and "mutation" not in err, err
+    assert err["code"] == "E130" and "mutation" not in err and "binding" not in err, err
     # A moved buffer's view follows its new owner. Implicit cleanup has no write location.
     main.write_text('f() uses alloc:\n x=str.buf_new()\n y=str.buf_new()\n text=x.as_str()\n'
                     ' y=x\n x=str.buf_new()\n y.push("next")\n _=text.len\n' + main.read_text())
@@ -154,10 +176,11 @@ def check(qq, seed, cwd):
         for flags in ((), ("--fix", "--dry-run")):
             out, notes = run("check", *flags, exe=exe, code=1)
             assert not out and notes.count(b"error[E130]") == 2, (out, notes)
-            assert notes.count(b"note:") == 1 and b"main.qq:7:2: note: borrow invalidated here" in notes
+            assert notes.count(b"note:") == 2 and b"main.qq:7:2: note: borrow invalidated here" in notes, notes
+            assert b"main.qq:4:2: note: view declared here" in notes
         compact, stderr = run("check", "--compact", exe=exe, code=1)
         assert not stderr and compact.count(b"(mutation at ") == 1, compact
-        assert b"8:4 E130 use of 'text' invalidated by mutation of 'y' (mutation at 7:2)" in compact
+        assert b"8:4 E130 use of 'text' invalidated by mutation of 'y' (mutation at 7:2) (binding at 4:2)" in compact
     report("f(\n", 1)
     main.unlink()
     assert run("safety", "--json", code=1)["errors"][0]["code"] == "E001"
@@ -183,6 +206,7 @@ def check(qq, seed, cwd):
         dep.write_text('value() uint: 1\nf() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n')
         err, = same(query, "safety", "c")["errors"]
         assert err["mutation"] == {"file": "helper.qq", "line": 5, "col": 2}, err
+        assert err["binding"] == {"file": "helper.qq", "line": 4, "col": 2}, err
         dep.write_text("value(\n")
         assert not same(query, "safety", "c")["ok"]
         dep.write_text("value() uint: 1\n")

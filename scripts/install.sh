@@ -11,6 +11,7 @@
 #   <prefix>/llms.txt         LLM project overview
 #   <prefix>/STABILITY.md     Stability & compatibility contract
 #   <prefix>/SPEC.md          Language specification
+#   <prefix>/LICENSE          Project license
 #   <prefix>/skills/qq/SKILL.md  Agent skill reference
 #
 # Never modifies user dotfiles unless `--modify-path` is explicitly passed.
@@ -216,6 +217,7 @@ do_check() {
     "$PREFIX/llms.txt" \
     "$PREFIX/STABILITY.md" \
     "$PREFIX/SPEC.md" \
+    "$PREFIX/LICENSE" \
     "$PREFIX/skills/qq/SKILL.md"
   do
     if [ ! -e "$req" ]; then
@@ -243,6 +245,12 @@ do_check() {
   fi
 }
 
+# Older installations did not own a prefix-level LICENSE.
+owns_license() {
+  [ -f "$PREFIX/.qq-installed" ] && grep -qx 'license=LICENSE' "$PREFIX/.qq-installed" &&
+    [ -f "$PREFIX/LICENSE" ] && [ ! -L "$PREFIX/LICENSE" ] && cmp -s "$REPO_ROOT/LICENSE" "$PREFIX/LICENSE"
+}
+
 do_uninstall() {
   check_safe_prefix
   if [ ! -e "$PREFIX" ]; then
@@ -256,6 +264,9 @@ do_uninstall() {
     die "$PREFIX does not look like a qq installation (missing .qq-installed and libexec/qq)"
   fi
 
+  if owns_license; then
+    rm -f "$PREFIX/LICENSE"
+  fi
   rm -f \
     "$PREFIX/bin/qq" \
     "$PREFIX/bin/qq-a64" \
@@ -297,6 +308,10 @@ do_install() {
 
   [ -x "$REPO_ROOT/bin/qq" ] || die "missing executable $REPO_ROOT/bin/qq"
   [ -d "$REPO_ROOT/std" ] || die "missing std/ directory at $REPO_ROOT/std"
+  [ -f "$REPO_ROOT/LICENSE" ] || die "missing required file: $REPO_ROOT/LICENSE"
+  if [ -e "$PREFIX/LICENSE" ] || [ -L "$PREFIX/LICENSE" ]; then
+    owns_license || die "refusing to overwrite $PREFIX/LICENSE"
+  fi
 
   mkdir -p "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/std" "$PREFIX/skills/qq"
 
@@ -322,7 +337,7 @@ do_install() {
   )
 
   # Install docs & agent skill
-  for doc in ai.txt llms.txt STABILITY.md SPEC.md; do
+  for doc in ai.txt llms.txt STABILITY.md SPEC.md LICENSE; do
     [ -f "$REPO_ROOT/$doc" ] || die "missing required file: $REPO_ROOT/$doc"
     cp "$REPO_ROOT/$doc" "$PREFIX/$doc"
   done
@@ -333,6 +348,7 @@ do_install() {
   {
     printf 'version=%s\n' "$ver"
     printf 'prefix=%s\n' "$PREFIX"
+    printf 'license=LICENSE\n'
   } > "$PREFIX/.qq-installed"
 
   if [ "$MODIFY_PATH" -eq 1 ]; then
@@ -345,7 +361,7 @@ do_install() {
     say "  a64    : $PREFIX/bin/qq-a64 (wrapper -> $PREFIX/libexec/qq-a64)"
   fi
   say "  std    : $PREFIX/std ($(find "$PREFIX/std" -type f -name '*.qq' | wc -l | tr -d ' ') modules)"
-  say "  docs   : ai.txt, llms.txt, STABILITY.md, SPEC.md, skills/qq/SKILL.md"
+  say "  docs   : ai.txt, llms.txt, STABILITY.md, SPEC.md, LICENSE, skills/qq/SKILL.md"
 
   if [ "$MODIFY_PATH" -eq 0 ]; then
     case ":${PATH:-}:" in

@@ -309,20 +309,24 @@ check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
  _analyze(sm, limit, true, &unused)
 
 /// One record per checked function. An unknown callee makes the whole chain unknown.
-estimates(sm *Sema) Vec<Cost> uses alloc mem io:
- rows = vec.with_cap<Cost>(sm.fns.len)
- _analyze(sm, 0, false, &rows)
- rows
+estimates(sm *Sema, rows *Vec<Cost>) uses alloc mem io:
+ rows.reserve(sm.fns.len)
+ _analyze(sm, 0, false, rows)
 
 _analyze(sm *Sema, limit uint, diagnose bool, rows *Vec<Cost>) uses alloc mem io:
  nf = sm.fns.len
  use cpool = vec.new<uint>(); use cs = vec.with_cap<uint>(nf); use cn = vec.with_cap<uint>(nf)
  use ind = vec.with_cap<uint>(nf); use frames = vec.with_cap<uint>(nf)
  use seen = vec.zeros<byte>(nf); use addr = vec.new<byte>()
+ pending = 0
  for fi..nf:
   f = sm.fns[fi]; addr.len = 0
   for _k..f.par_n: addr.push(0)
   sc = SlScan{cur=16 ret_ty=f.ret c_s=cpool.len c_n=0 ind_ex=NO addr=&addr seen=&seen}
+  // Hidden uses are materialized only after source diagnostics.
+  while pending<sm.drops.pend_drops.len && sm.drops.pend_drops[pending].fid==fi:
+   p=sm.drops.pend_drops[pending]; pending++
+   if p.scope!=0: _add_slot(sm,&sc.cur,p.ty)
   for r..f.req_n: _scan_expr(sm, sm.ctx.ids[f.req_s + r], &sc, &cpool)
   _scan_stmts(sm, f.body_s, f.body_n, &sc, &cpool)
   for e..f.ens_n: _scan_expr(sm, sm.ctx.ids[f.ens_s + e], &sc, &cpool)

@@ -11,7 +11,7 @@ fn path(arena: &Arena, mut id: ExprId) -> bool {
 }
 
 impl Checker<'_> {
-    // Only use the immediately preceding literal when nothing can rebind its fields.
+    // Neither the use nor its arguments may rebind a field before it is read.
     pub(in super::super) fn immediate_record_use(&self, arena: &Arena, next: StmtId) -> bool {
         match arena.get_stmt(next).0 {
             Stmt::Assign { target, value, .. } => path(arena, *target) && path(arena, *value),
@@ -36,7 +36,7 @@ impl Checker<'_> {
         }
     }
 
-    fn pointer_argument(&self, arena: &Arena, lit: ExprId, slot: usize) -> Option<ExprId> {
+    fn pointer_argument(&self, arena: &Arena, lit: ExprId, slot: usize, setter: bool) -> Option<ExprId> {
         let Expr::StructLit { fields, .. } = arena.get_expr(lit).0 else { return None };
         let ty = self.expr_ty[lit.0 as usize];
         if ty == NO_TY { return None; }
@@ -44,24 +44,27 @@ impl Checker<'_> {
         let expected = &self.types.structs[sid.0 as usize].fields.get(slot)?.name;
         let mut arg = None;
         for (i, f) in fields.iter().enumerate() {
-            if !atom(arena, f.value) { return None; }
-            if f.name.as_ref().map_or(i == slot, |n| n == expected) { arg = Some(f.value); }
+            let addr = setter && matches!(arena.get_expr(f.value).0, Expr::AddrOf(v) if self.is_local_expr(*v));
+            if !addr && !path(arena, f.value) { return None; }
+            if f.name.as_ref().map_or(i == slot, |n| n == expected) && (addr || self.is_local_expr(f.value)) {
+                arg = Some(f.value);
+            }
         }
         let a = arg?;
-        (matches!(self.expr_res.get(&a), Some(ExprRes::Local(_))) && self.is_ty(a, |t| matches!(t, Ty::Ptr { .. }))).then_some(a)
+        self.is_ty(a, |t| matches!(t, Ty::Ptr { .. })).then_some(a)
     }
 
     pub(in super::super) fn projected_pointer(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> Option<ExprId> {
         let Expr::Field { base, .. } = arena.get_expr(id).0 else { return None };
         let Some(&ExprRes::FieldAccess(_, slot)) = self.expr_res.get(&id) else { return None };
         if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return None; }
-        self.pointer_argument(arena, self.record_literal(arena, *base, fl)?, slot)
+        self.pointer_argument(arena, self.record_literal(arena, *base, fl)?, slot, false)
     }
 
     fn indirect_arg(&self, arena: &Arena, lit: ExprId, id: ExprId) -> Option<ExprId> {
         let Expr::Field { base, .. } = arena.get_expr(id).0 else { return None };
         if !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { return None; }
-        self.pointer_argument(arena, lit, self.direct_self_slot(arena, *base)?)
+        self.pointer_argument(arena, lit, self.direct_self_slot(arena, *base)?, true)
     }
 
     // Keep a single write through self.a separate from a possible self.b source.
@@ -77,5 +80,213 @@ impl Checker<'_> {
         let dst = self.indirect_arg(arena, lit, *target)?;
         if n == 0 { return Some((dst, Some(self.indirect_arg(arena, lit, *value)?))); }
         (matches!(self.expr_res.get(value), Some(ExprRes::Local(name)) if name == &sig.params[0].0) && sig.params[0].1 == ty).then_some((dst, None))
+    }
+
+    pub(in super::super) fn is_writable_field(&self, ty: TyId) -> bool {
+        ty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), ty, &mut Vec::new())
+            && self.can_receive_escape(ty)
+    }
+
+    pub(in super::super) fn is_wrapper_target(&self, ty: TyId) -> bool {
+        ty != NO_TY && !matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. }) && self.is_writable_field(ty)
+    }
+
+    pub(in super::super) fn is_wrapper_recv(&self, id: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        self.is_wrapper_target(ty) && self.vec_buf_elem(ty).is_none()
+    }
+
+    pub(super) fn inherited_owner(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, root: VarId) -> bool {
+        let tail = |body: &[StmtId]| {
+            let Some(&s) = body.last() else { return false };
+            let Stmt::Expr(e) = arena.get_stmt(s).0 else { return false };
+            sc.tail_owners.get(e).is_some_and(|((bs, _), via)| !bs.contains(&root) || via.contains(&root))
+        };
+        match arena.get_expr(id).0 {
+            Expr::AddrOf(v) => self.local_root_vid(arena, *v, sc).is_some_and(|r| r != root),
+            Expr::Cast { inner: v, .. } | Expr::Try(v) => self.inherited_owner(arena, *v, sc, st, root),
+            Expr::Slice { base, .. } => if self.is_ty(*base, |t| matches!(t, Ty::Slice { .. })) {
+                self.inherited_owner(arena, *base, sc, st, root)
+            } else {
+                self.local_root_vid(arena, *base, sc).is_some_and(|r| r != root)
+            },
+            Expr::StructLit { fields, .. } => fields.iter().all(|f| !self.is_writable_field(self.expr_ty[f.value.0 as usize])
+                || self.inherited_owner(arena, f.value, sc, st, root)),
+            Expr::ArrayLit(es) => es.iter().all(|&e| !self.is_writable_field(self.expr_ty[e.0 as usize])
+                || self.inherited_owner(arena, e, sc, st, root)),
+            Expr::Call { args, .. } if matches!(self.expr_res.get(&id), Some(ExprRes::EnumConstruct(..))) =>
+                args.iter().all(|a| !self.is_writable_field(self.expr_ty[a.value.0 as usize])
+                    || self.inherited_owner(arena, a.value, sc, st, root)),
+            Expr::Ident(n) if self.is_local_expr(id) => sc.lookup(n).is_some_and(|v| {
+                st.inherited.contains(&(v, root)) || !st.borrows.get(&v).is_some_and(|bs| bs.contains(&root))
+            }),
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                tail(then_body) && tail(else_body) && elifs.iter().all(|(_, _, b)| tail(b))
+            }
+            Expr::MatchExpr { arms, .. } => arms.iter().all(|a| tail(&a.body)),
+            _ => false,
+        }
+    }
+
+    pub(in super::super) fn mark_inherited(&self, arena: &Arena, v: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
+        let Some(owners) = st.borrows.get(&v) else { return };
+        if owners.is_empty() { return; }
+        for &root in owners {
+            if self.inherited_owner(arena, val, sc, st, root) { st.inherited.insert((v, root)); }
+        }
+    }
+
+    fn push_target(out: &mut Vec<VarId>, v: VarId) {
+        if v & (SLICE_PARAM | ROW_TABLE) == 0 && !out.contains(&v) { out.push(v); }
+    }
+
+    fn push_direct_borrows(st: &State, v: VarId, out: &mut Vec<VarId>) {
+        if let Some(bs) = st.borrows.get(&v) {
+            for &o in bs {
+                if o != v && !st.inherited.contains(&(v, o)) { Self::push_target(out, o); }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_wrapper_targets(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, through: &mut Vec<VarId>, roots: &mut Vec<VarId>) {
+        let tail = |body: &[StmtId], through: &mut Vec<VarId>, roots: &mut Vec<VarId>| {
+            if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
+                self.collect_wrapper_targets(arena, *e, sum, sc, st, through, roots);
+            }
+        };
+        match arena.get_expr(id).0 {
+            Expr::AddrOf(p) => if let Some(v) = self.local_root_vid(arena, *p, sc) {
+                Self::push_target(through, v);
+                if self.is_writable_field(self.expr_ty[p.0 as usize]) { Self::push_direct_borrows(st, v, through); }
+            } else {
+                self.collect_wrapper_targets(arena, *p, sum, sc, st, through, roots);
+            },
+            Expr::Cast { inner: p, .. } | Expr::Try(p) => self.collect_wrapper_targets(arena, *p, sum, sc, st, through, roots),
+            Expr::StructLit { fields, .. } => for f in fields {
+                if self.is_writable_field(self.expr_ty[f.value.0 as usize]) {
+                    self.collect_wrapper_targets(arena, f.value, sum, sc, st, through, roots);
+                }
+            },
+            Expr::ArrayLit(es) => for &e in es {
+                if self.is_writable_field(self.expr_ty[e.0 as usize]) {
+                    self.collect_wrapper_targets(arena, e, sum, sc, st, through, roots);
+                }
+            },
+            Expr::Call { args, .. } if matches!(self.expr_res.get(&id), Some(ExprRes::EnumConstruct(..))) => for a in args {
+                if self.is_writable_field(self.expr_ty[a.value.0 as usize]) {
+                    self.collect_wrapper_targets(arena, a.value, sum, sc, st, through, roots);
+                }
+            },
+            Expr::Slice { base, .. } => {
+                let b = Self::store_base(arena, *base);
+                if let Some(v) = self.local_root_vid(arena, b, sc) {
+                    if self.is_ty(b, |t| matches!(t, Ty::Slice { .. })) {
+                        Self::push_direct_borrows(st, v, through);
+                        Self::push_target(roots, v);
+                    } else { Self::push_target(through, v); }
+                } else { self.collect_wrapper_targets(arena, b, sum, sc, st, through, roots); }
+            }
+            Expr::IfExpr { then_body, elifs, else_body, .. } => {
+                tail(then_body, through, roots); tail(else_body, through, roots);
+                for (_, _, b) in elifs { tail(b, through, roots); }
+            }
+            Expr::MatchExpr { arms, .. } => for a in arms { tail(&a.body, through, roots); },
+            Expr::Coalesce { lhs, rhs } => {
+                self.collect_wrapper_targets(arena, *lhs, sum, sc, st, through, roots);
+                self.collect_wrapper_targets(arena, *rhs, sum, sc, st, through, roots);
+            }
+            Expr::Trust { body, .. } => tail(body, through, roots),
+            Expr::Catch { inner, arms, .. } => {
+                self.collect_wrapper_targets(arena, *inner, sum, sc, st, through, roots);
+                for a in arms { tail(&a.body, through, roots); }
+            }
+            _ => if let Some(r) = self.local_root_vid(arena, id, sc) {
+                Self::push_direct_borrows(st, r, through);
+                Self::push_target(roots, r);
+            } else {
+                let (tgts, _) = self.indirect_store_targets(arena, id, sum, sc, st);
+                if !tgts.is_empty() {
+                    for v in tgts { Self::push_target(through, v); Self::push_direct_borrows(st, v, through); }
+                } else {
+                    for v in self.expr_owners(arena, id, sum, sc, st).0 { Self::push_target(through, v); }
+                }
+            },
+        }
+    }
+
+    fn add_owners_other(st: &mut State, v: VarId, own: &OwnerPair) {
+        let has_b = own.0.iter().any(|&o| o != v);
+        let has_a = own.1.iter().any(|&o| o != v);
+        if !has_b && !has_a { return; }
+        st.independent.remove(&v);
+        if has_b {
+            if !st.inherited.is_empty() { for &o in &own.0 { if o != v { st.inherited.remove(&(v, o)); } } }
+            if !st.fields.is_empty() { for &o in &own.0 { if o != v { st.fields.remove(&(v, o)); } } }
+            let entry = st.borrows.entry(v).or_default();
+            for &o in &own.0 { if o != v { entry.insert(o); } }
+        }
+        if has_a {
+            let entry = st.arena_borrows.entry(v).or_default();
+            for &o in &own.1 { if o != v { entry.insert(o); } }
+        }
+    }
+
+    pub(in super::super) fn retain_wrapper(&self, arena: &Arena, target: ExprId, own: &OwnerPair, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        if own.0.is_empty() && own.1.is_empty() { return; }
+        let (mut through, mut roots) = (Vec::new(), Vec::new());
+        self.collect_wrapper_targets(arena, target, sum, sc, st, &mut through, &mut roots);
+        for &v in &through { Self::add_owners_other(st, v, own); }
+        for &r in &roots {
+            Self::add_owners_other(st, r, own);
+            for &o in &own.0 {
+                if o != r && !through.contains(&o) { st.inherited.insert((r, o)); }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn taint_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        for (ai, a) in args.iter().enumerate() {
+            let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+            let Some(&(_, pt, _)) = self.fns[func.0 as usize].params.get(pi) else { continue };
+            let direct = matches!(self.types.get(pt), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })
+                && can_store_escape(&self.types, self.mod_meta(), pt, &mut Vec::new());
+            if direct {
+                let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
+                let pl = if matches!(self.types.get(pt), Ty::Slice { .. }) { Self::store_base(arena, pl) } else { pl };
+                let pvid = self.local_root_vid(arena, pl, sc);
+                let through = self.store_pointees(arena, a.value, pvid, st);
+                let wrap_pl = pvid.is_none() && self.is_wrapper_target(self.expr_ty[pl.0 as usize]);
+                if let Some((rv, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
+                    if rv_esc { self.taint_escape_arg(arena, pl, span, sum, sc, st); }
+                    self.retain_through(arena, id, (pl, pvid, &through), rv, &arg_owns[args.len()], sum, sc, st);
+                    if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[args.len()], sum, sc, st); }
+                }
+                for (j, &e) in arg_escs.iter().enumerate() {
+                    let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
+                    if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
+                        if e && !(self.view_setter(arena, func, pi, pj)
+                            && self.view_store(arena, sum, st, sc, a.value, args[j].value)) {
+                            self.taint_escape_arg(arena, pl, span, sum, sc, st);
+                        }
+                        self.retain_through(arena, id, (pl, pvid, &through), args[j].value, &arg_owns[j], sum, sc, st);
+                        if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[j], sum, sc, st); }
+                    }
+                }
+            } else if self.is_wrapper_target(pt) {
+                if let Some((_, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
+                    if rv_esc { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+                    self.retain_wrapper(arena, a.value, &arg_owns[args.len()], sum, sc, st);
+                }
+                for (j, &e) in arg_escs.iter().enumerate() {
+                    let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
+                    if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
+                        if e { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+                        self.retain_wrapper(arena, a.value, &arg_owns[j], sum, sc, st);
+                    }
+                }
+            }
+        }
     }
 }

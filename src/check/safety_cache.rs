@@ -16,6 +16,7 @@ pub(super) struct FlowCache {
 #[derive(Clone, Copy)]
 pub(super) struct FlowInputs<'a> {
     borrows: &'a [u64],
+    pub owning: &'a [bool],
     reads: &'a RefCell<Vec<u32>>,
 }
 
@@ -24,13 +25,13 @@ impl FlowCache {
         Self { clock: 0, changed: vec![0; n + 1], checked: vec![0; n], reads: vec![RefCell::default(); n] }
     }
 
-    pub(super) fn begin<'a>(&'a mut self, i: usize, borrows: &'a [u64], first: bool) -> Option<FlowInputs<'a>> {
+    pub(super) fn begin<'a>(&'a mut self, i: usize, borrows: &'a [u64], owning: &'a [bool], first: bool) -> Option<FlowInputs<'a>> {
         let reads = &mut self.reads[i];
         if !first && reads.get_mut().iter().all(|&f| self.changed[f as usize] <= self.checked[i]) { return None; }
         // Snapshot before evaluating a recursive call so a change to itself invalidates the body.
         self.checked[i] = self.clock;
         reads.get_mut().clear();
-        Some(FlowInputs { borrows, reads })
+        Some(FlowInputs { borrows, owning, reads })
     }
 
     pub(super) fn changed(&mut self, i: usize) {
@@ -65,20 +66,28 @@ impl FlowInputs<'_> {
 }
 
 impl Checker<'_> {
-    // Removing T transfers its storage. Send currently excludes borrowed views.
-    fn moves_vec_element(&self, s: &FnSig) -> bool {
+    // A removed element owns its storage. A cloned handle owns a separate
+    // reference. In both cases Send excludes borrowed payloads.
+    fn std_owned_result(&self, s: &FnSig) -> bool {
         let Some(sid) = s.recv else { return false };
-        if !matches!(s.name.as_str(), "pop" | "swap_remove") || s.ret == NO_TY { return false; }
+        if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone") || s.ret == NO_TY { return false; }
         let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
-        if *module != s.module || name != "Vec" || std_short_name(self.mod_meta(), *module) != Some("vec") { return false; }
         let [elem] = args.as_slice() else { return false };
+        if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
+        if s.name == "clone" {
+            return matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot")
+                && std_short_name(self.mod_meta(), *module) == Some("par")
+                && s.params.is_empty() && !s.fallible && s.errs.is_empty()
+                && self.types.get(s.ret) == &Ty::Struct(sid)
+                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+        }
+        if name != "Vec" || std_short_name(self.mod_meta(), *module) != Some("vec") { return false; }
         let result = match (s.name.as_str(), s.params.len(), self.types.get(s.ret)) {
             ("pop", 0, Ty::Opt(inner)) => *inner,
             ("swap_remove", 1, _) => s.ret,
             _ => return false,
         };
-        result == *elem && result != NO_TY && result != self.types.error
-            && is_send_ty(&self.types, self.mod_meta(), result, &mut Vec::new())
+        result == *elem && is_send_ty(&self.types, self.mod_meta(), result, &mut Vec::new())
     }
 
     pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
@@ -89,7 +98,7 @@ impl Checker<'_> {
         let mut seen = Vec::new();
         let esc_ret: Vec<bool> = self.fns.iter().map(|s| {
             seen.clear();
-            is_escape_ty(&self.types, s.ret, &mut seen) && !self.moves_vec_element(s)
+            is_escape_ty(&self.types, s.ret, &mut seen) && !self.std_owned_result(s)
         }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
@@ -102,7 +111,7 @@ impl Checker<'_> {
             let mut ch = false;
             for (fid, _, _, _, body) in &self.fn_bodies {
                 let fi = fid.0 as usize;
-                let Some(rb) = cache.begin(fi, &ret_b, pass == 0) else { continue };
+                let Some(rb) = cache.begin(fi, &ret_b, &owning, pass == 0) else { continue };
                 let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
                 let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
                 // The scratch matrix always has 64 rows. Most final summaries need none.
@@ -121,7 +130,7 @@ impl Checker<'_> {
             if !ch { conv_f = true; break; }
         }
         let closure_cap_flows = if conv_f {
-            self.compute_closure_cap_flows(arena, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
+            self.compute_closure_cap_flows(arena, &owning, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
         } else { FxMap::default() };
         if !conv_f {
             for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }

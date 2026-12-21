@@ -15,6 +15,7 @@ mod stmt;
 pub use fmt::sanitize_name;
 pub use lower::{lower, lower_opts, try_lower_opts};
 pub use opt::{eval_bin, eval_un, optimize};
+pub(crate) use opt::optimize_live;
 
 use crate::check::FnSig;
 use crate::types::{ExternId, FnId, TypeArena};

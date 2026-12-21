@@ -1,0 +1,102 @@
+/// Framed JSON-RPC messages for the language server over standard I/O.
+import ast.*
+
+_MAX_BODY = 16777216
+_MAX_HDR = 65536
+_IO_RETRIES = 8
+
+struct Reader: buf Buf, pos uint
+
+Reader.close() uses alloc: buf.close()
+
+Reader.compact():
+ if pos == 0: return
+ if pos >= buf.len { buf.clear(); pos = 0; return }
+ rem = buf.len - pos
+ for k..rem: buf[k] = buf[pos + k]
+ buf.truncate(rem); pos = 0
+
+Reader.fill(hint uint) bool uses io alloc mem:
+ if pos > 0 && (pos >= buf.len || pos >= 4096): compact()
+ want = if hint < 4096: 4096 elif hint > 65536: 65536 else: hint
+ buf.reserve(want)
+ tries = 0
+ while true:
+  r = read_fd(0, (buf.ptr as uint + buf.len) as *byte, want)
+  if r > 0 { buf.len += r as uint; return true }
+  if r == 0: return false
+  if r == -4 || (r == -1 && tries < _IO_RETRIES) { tries++; continue }
+  return false
+ false
+
+Reader.read_msg(out *Buf) bool uses io alloc mem:
+ out.clear()
+ clen = 0; has_len = false
+ while true:
+  avail = buf.len - pos
+  if avail >= 4:
+   if rel = str.find(buf.as_str()[pos..], "\r\n\r\n"):
+    if rel > _MAX_HDR: return false
+    clen = _parse_hdr_len(buf.as_str()[pos..pos + rel]) else return false
+    has_len = true
+    pos += rel + 4
+    break
+  if avail > _MAX_HDR || !fill(4096): return false
+ if !has_len || clen > _MAX_BODY: return false
+ while buf.len - pos < clen:
+  if !fill(clen - (buf.len - pos)): return false
+ out.push(buf.as_str()[pos..pos + clen])
+ pos += clen
+ if pos == buf.len:
+  pos = 0; buf.clear()
+  if buf.cap > 1048576: buf.close()
+ true
+
+_parse_clen(s str) ?uint:
+ if s.len == 0: return none
+ v = 0
+ for c in s:
+  if !str.is_digit(c): return none
+  v = v * 10 + (c - '0') as uint
+  if v > _MAX_BODY: return none
+ v
+
+_parse_hdr_len(hdr str) ?uint:
+ found = false; val = 0; i = 0
+ while i < hdr.len:
+  ls = i
+  while i < hdr.len && hdr[i] != '\n': i++
+  le = if i > ls && hdr[i - 1] == '\r': i - 1 else: i
+  if i < hdr.len: i++
+  line = hdr[ls..le]
+  if col = str.index_of_byte(line, ':'):
+   if str.eq_ignore_ascii(str.trim(line[..col]), "content-length"):
+    if found: return none
+    val = _parse_clen(str.trim(line[col + 1..])) else return none
+    found = true
+ if found: return val
+ none
+
+_send_msg(body str) uses io alloc:
+ hb=str.buf_with_cap(32+(if body.len<=4096: body.len else: 0))
+ hb.push(f"Content-Length: {body.len}\r\n\r\n")
+ if body.len<=4096 { hb.push(body); _=io.write_all_fd(1,hb.as_str()) }
+ elif io.write_all_fd(1,hb.as_str()): _=io.write_all_fd(1,body)
+
+send_res(id_raw str, res str) uses io alloc:
+ sb = str.buf_with_cap(id_raw.len + res.len + 36)
+ sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{res}}}")
+ _send_msg(sb.as_str())
+
+send_err(id_raw str, code int, msg str) uses io alloc:
+ sb = str.buf_with_cap(id_raw.len + msg.len + 64)
+ sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":"); json.push_str(&sb, msg); sb.push("}}")
+ _send_msg(sb.as_str())
+
+publish(uri str,v int,diagnostics str) uses alloc io:
+ sb=str.buf_with_cap(uri.len+diagnostics.len+128)
+ sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+ json.push_str(&sb,uri)
+ if v!=NO: sb.push(f",\"version\":{v}")
+ sb.push(f",\"diagnostics\":{diagnostics}}}}}")
+ _send_msg(sb.as_str())

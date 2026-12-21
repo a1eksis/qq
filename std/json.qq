@@ -8,6 +8,7 @@ const _I64_MAX_U = 0x7fff_ffff_ffff_ffff; const _I64_MIN_MAG = 0x8000_0000_0000_
 
 /// Cursor over a UTF-8 JSON input slice.
 struct Parser: src str, pos, depth uint
+/// Creates a cursor borrowing the input at byte offset zero.
 parser(s str) Parser: Parser{src=s}
 const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
 _u32_le(p const *byte,o uint) uint: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
@@ -55,7 +56,7 @@ _scan_str(ptr const *byte,n,p uint,wide bool) uint: // Once a run needs UTF-8 va
 _ws_slow(ptr const *byte,n,p uint) uint:
  while p<n { b=ptr[p]; if b in ' ','\n','\r','\t': p++ else: break }
  p
-
+/// Advances past spaces, tabs, carriage returns and line feeds.
 Parser.skip_ws():
  p=pos; n=src.len
  if p<n&&src[p]<=0x20:
@@ -237,17 +238,15 @@ Parser._parse_integer(signed bool) ?uint:
   v=v*10+d; p++
  if signed&&v>(if neg: _I64_MIN_MAG else: _I64_MAX_U): return none
  pos=p; if neg: 0-v else: v
-
 /// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
 Parser.parse_u64() ?uint: _parse_integer(false)
-
 /// Parses a strict RFC 8259 signed integer into `int` (restores `pos` on error).
 Parser.parse_i64() ?int: _parse_integer(true)? as int
-
 /// Parses a strict RFC 8259 decimal float into `f64` (restores `pos` on error/overflow).
 Parser.parse_f64() ?f64 { saved=pos; skip_ws(); jx.read_f64(src,&pos) else { pos=saved; return none } }
-
+/// Reads `true` or `false` after whitespace. A mismatch restores the cursor and returns `none`.
 Parser.parse_bool() ?bool { saved=pos; skip_ws(); if _match_lit("true") { return true }; if _match_lit("false") { return false }; pos=saved; none }
+/// Consumes `null` after whitespace. A mismatch restores the cursor and returns false.
 Parser.parse_null() bool { saved=pos; skip_ws(); if _match_lit("null") { return true }; pos=saved; false }
 
 /// Strict RFC 8259 full-document validator (valid UTF-8, single root value, depth <= 128).
@@ -368,7 +367,6 @@ arr_len(json str) ?uint:
   cnt++; p.skip_ws(); if p.pos>=json.len: return none
   if json[p.pos]==']' { p.pos++; p.skip_ws(); return if p.pos==json.len: cnt else: none }
   if json[p.pos]!=',' { return none }; p.pos++
-
 /// Returns the exact zero-copy raw JSON slice of element `idx` in a top-level JSON array.
 arr_get(json str,idx uint) ?str:
  p=parser(json); p.skip_ws(); if p.pos>=json.len||json[p.pos]!='[': return none
@@ -387,7 +385,7 @@ arr_get(json str,idx uint) ?str:
 /// Preserves negative zero. NaN and infinities return false without changing b.
 push_f64(b *str.Buf,v f64) bool uses alloc: jx.write_f64(b,v)
 _push_kv_key(b *str.Buf,first bool,k str) uses alloc { if !first { b.push_byte(',') }; push_str(b,k); b.push_byte(':') }
-
+/// Appends a JSON object member with a string value, inserting a comma unless `first` is true.
 push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
  kn=k.len; vn=v.len
  if (kn|vn)<0x1000_0000:
@@ -411,8 +409,11 @@ push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
   if k_esc { _push_str_esc(b,k,ki,o); b.push_byte(':'); push_str(b,v) } else: _push_str_esc(b,v,vi,o)
   return
  _push_kv_key(b,first,k); push_str(b,v)
+/// Appends a JSON object member with an unsigned integer value, inserting a comma unless `first` is true.
 push_kv_u64(b *str.Buf,first bool,k str,v uint) uses alloc { _push_kv_key(b,first,k); b.push_u64(v) }
+/// Appends a JSON object member with a signed integer value, inserting a comma unless `first` is true.
 push_kv_i64(b *str.Buf,first bool,k str,v int) uses alloc { _push_kv_key(b,first,k); b.push_i64(v) }
+/// Appends a JSON object member with a boolean value, inserting a comma unless `first` is true.
 push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push_bool(v) }
 
 /// Validates and pretty-prints `json` with `indent` spaces per nesting level (capped at 16).

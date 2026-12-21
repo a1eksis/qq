@@ -19,7 +19,7 @@ pub(in super::super) fn cap_bit(ci: usize) -> u64 { 1u64 << ci.min(62) }
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn compute_closure_cap_flows(
-        &self, arena: &Arena, ret_b: &[u64], ret_a: &[u64], st_m: &[Box<[u64]>], st_ma: &[Box<[u64]>],
+        &self, arena: &Arena, owning: &[bool], ret_b: &[u64], ret_a: &[u64], st_m: &[Box<[u64]>], st_ma: &[Box<[u64]>],
         st_g: &[u64], cl_a: &[u64], cl_p: &[u64], mp_a: &[u64], am_a: &[u64], backing: &[u64],
         is_ar: &[bool], has_ar: &[bool], fg_map: &FxMap<TyId, u64>,
     ) -> FxMap<FnId, ClosureCapFlow> {
@@ -30,7 +30,7 @@ impl Checker<'_> {
             let Some(caps) = self.fn_captures.get(fid) else { continue };
             if caps.is_empty() { continue; }
             let cn = caps.len();
-            let rb = cache.begin(0, ret_b, true).unwrap();
+            let rb = cache.begin(0, ret_b, owning, true).unwrap();
             let mut env = FxMap::default();
             let mut direct = FxMap::default();
             let pm = if cn < 63 { !(1u64 << 63) } else { u64::MAX };
@@ -65,7 +65,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn safety_lambda(&mut self, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+    pub(in super::super) fn safety_lambda(&mut self, arena: &Arena, id: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id).cloned() else { return false };
         for (ci, (cn, outer, is_s)) in captures.iter().enumerate() {
             if !is_s && outer.is_none() && let Some(v) = sc.lookup(cn) {
@@ -76,7 +76,7 @@ impl Checker<'_> {
                 else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures moved owning value '{cn}'")); }
                 else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
                     let on = sc.name_of(own).to_string();
-                    self.emit_e130(sc, id.0, span, format!("use of '{cn}' invalidated by mutation of '{on}'"), mutation);
+                    self.emit_e130(sc, id.0, span, format!("use of '{cn}' invalidated by mutation of '{on}'"), mutation, Some((arena, v)));
                 }
             }
         }

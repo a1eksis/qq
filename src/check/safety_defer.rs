@@ -121,6 +121,32 @@ impl Checker<'_> {
         sc.lookup(n)
     }
 
+    // Only the exact method receiver can preserve a guard. SDK Buf.push
+    // copies its input, even when lowered as direct interpolation.
+    pub(super) fn guard_update(&self, sc: &SCtx, sum: &SafetySummaries, id: ExprId, key: u32) -> bool {
+        if sc.in_trust || sc.defer_base != 0 { return false; }
+        let fid = match self.expr_res.get(&ExprId(key ^ (1 << 30))) {
+            Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. })
+                if *recv == id => *func,
+            _ => return false,
+        };
+        if sum.closes_slot(fid, 0) || sum.stores_to_global(fid, 0) { return false; }
+        if sum.scalar_receiver(fid) { return true; }
+        let f = &self.fns[fid.0 as usize];
+        f.name == "push" && f.recv.is_some_and(|s| self.is_str_buf(s)) && f.ret == self.types.void
+            && f.params.len() == 1 && f.params[0].1 == self.types.str_ && !sum.stores_into(fid, 0, 1)
+    }
+
+    // A named pointer may write the protected value while the guard remains
+    // borrowed. Keep the edge itself so closing the guard invalidates the pointer.
+    pub(super) fn write_guard(sc: &mut SCtx, st: &State, pointer: VarId) -> Option<VarId> {
+        if sc.in_trust || sc.defer_base != 0 { return None; }
+        let &(_, guard) = sc.auto.guard_views.iter().find(|&&(p, _)| p == pointer)?;
+        if !st.borrows.get(&pointer)?.contains(&guard) { return None; }
+        sc.auto.proof_uses += 1;
+        Some(guard)
+    }
+
     fn run_cleanup_item(&mut self, arena: &Arena, item: &Cleanup, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         match item {
             Cleanup::Pending(id, trusted) => {
@@ -264,7 +290,13 @@ impl Checker<'_> {
             })
                 && !sc.seen_e122.contains(&(span.file.0, span.start)) {
                 let on = sc.name_of(own).to_string();
-                self.emit_e130(sc, eid.0 | (1 << 28), *span, format!("value is invalidated by 'defer'/'use' cleanup of '{on}'"), mutation);
+                let view = match vids.as_slice() {
+                    [v] if matches!(arena.get_expr(*eid).0, Expr::Ident(_) | Expr::Field { .. })
+                        && st.invalidated.get(v).is_some_and(|p| p.0 == own)
+                        && self.local_root_vid(arena, *eid, sc) == Some(*v) => Some((arena, *v)),
+                    _ => None,
+                };
+                self.emit_e130(sc, eid.0 | (1 << 28), *span, format!("value is invalidated by 'defer'/'use' cleanup of '{on}'"), mutation, view);
             }
         }
     }
@@ -401,7 +433,7 @@ impl Checker<'_> {
             if !whole && let Some(&(owner, mutation)) = st.invalidated.get(&vid)
                 && self.local_root_vid(arena, target, sc).is_none() {
                 let msg = format!("cleanup of '{nm}{path}' invalidated by mutation of '{}'", sc.name_of(owner));
-                self.emit_e130(sc, call_id.0, span, msg, mutation);
+                self.emit_e130(sc, call_id.0, span, msg, mutation, Some((arena, vid)));
                 return;
             }
             // Closing a stored alias consumes the pointee, never its table or wrapper.

@@ -1,7 +1,35 @@
-"""Call operands evaluate once in source order before dispatch."""
+"""Call and slice operands evaluate once in source order."""
 from . import ALL_RT_INTERP_PROFILES, Case
 
 CASES = [
+    Case(
+        "slice_evaluation_order", "spatial", "run", "pass",
+        """source(t *uint, stop uint=0) str!done:
+ *t=(*t)*10+1
+ stop!=1 else done
+ "abcd"
+edge(t *uint,k,stop uint) uint!done:
+ *t=(*t)*10+k
+ stop!=k else done
+ k
+cut(t *uint, stop uint) str!done:
+ (source(t,stop)?)[(edge(t,2,stop)?)..edge(t,3,stop)?]
+main()!done:
+ t=0
+ assert(cut(&t,0)?=="c" && t==123)
+ for k in 1..4:
+  t=0
+  _=cut(&t,k) !done {
+   assert(t==[1,12,123][k-1])
+   continue
+  }
+  assert(false)
+ t=0
+ assert((source(&t)?)[(edge(&t,2,0)?)..]=="cd" && t==12)
+ t=0
+ assert((source(&t)?)[..edge(&t,3,0)?]=="abc" && t==13)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "call_explicit_receiver", "temporal", "run", "pass",
         """import std/vec

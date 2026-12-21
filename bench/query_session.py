@@ -26,7 +26,7 @@ def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
         def request(line, fresh=False):
             if fresh:
                 rows = line.startswith(("impact ", "refs ", "find "))
-                structured = line in ("c", "safety", "cost") or line.startswith("ownership ") or rows
+                structured = line in ("c", "safety", "cost") or line.startswith(("ownership ", "cost ")) or rows
                 args = [*line.split(), "--json"] if structured else line.split()
                 roots = () if line.startswith("find ") else entries
                 one = subprocess.run([qq, *args, *roots], cwd=cwd, env=env, capture_output=True, timeout=15)
@@ -482,8 +482,41 @@ Box<X>.other<U>(x U) U: x
     dep.unlink()
 
 
+def check_cost(qq, cwd):
+    main, helper = cwd / "main.qq", cwd / "helper.qq"
+    main.write_text("import helper as h\npeek() uint: h.Box{7}.peek()\nid<T>(x T) T: x\n"
+                    "unused<T>(x T) T: x\nmain() { assert(id(true)); assert(id(peek())==7) }\n")
+    with session(qq, cwd, main.name) as query:
+        for expr in ("n", "pad byte[64]; n + (pad[0] as uint)", "oops()", "n/2"):
+            helper.write_text(f"struct Box: n uint\nBox.peek() uint {{ {expr} }}\n")
+            cmd = "cost --fn helper.Box.peek"
+            result = same(query, cmd, "cost", cmd)
+            if expr == "oops()":
+                assert result["errors"]
+                continue
+            assert result["ok"], result
+            row, = result["functions"]
+            assert row["name"] == "helper.Box.peek"
+            assert row["inferred_effects"] == (["div"] if expr == "n/2" else [])
+            if expr == "n":
+                frame = row["frame_est_bytes"]
+            elif expr.startswith("pad"):
+                assert row["frame_est_bytes"] > frame
+            costs = query("cost")["functions"]
+            assert row not in costs
+            ids = [r for r in costs if r["name"].startswith("main.id<")]
+            assert len(ids) == 2 and same(query, "cost --fn id")["functions"] == ids
+            assert same(query, "cost --fn unused")["functions"] == []
+            assert "ambiguous" in same(query, "cost --fn peek")["err"]
+            assert same(query, "cost --fn missing")["query"] == "missing"
+        for bad in ("cost --fn", "cost --fn peek extra", "cost peek"):
+            assert not query(bad)["ok"], bad
+    helper.unlink()
+
+
 def check(qq, cwd):
     check_sigs(qq, cwd)
+    check_cost(qq, cwd)
     main = cwd / "main.qq"
     dep = cwd / "helper.qq"
     mf = cwd / "qq.toml"
@@ -547,6 +580,11 @@ def check(qq, cwd):
         assert same(query, "ownership owned")["may_store"] == [
             {"into": "dst", "from": ["pool"], "arena_from": ["pool"]}]
         assert "may_store" not in same(query, "ownership copy")
+        main.write_text(leaf + "Leaf.take(a Leaf,view const *Leaf,b ?Leaf) Leaf uses io: a\n")
+        assert same(query, "ownership Leaf.take")["takes_ownership"] == ["a", "b"]
+        main.write_text(leaf + "struct Wrap<T>: value T\n"
+                        "take(a Wrap<Leaf>,b Wrap<uint>,p *Leaf,view []Leaf) uses io: _=b.value\n")
+        assert same(query, "ownership take")["takes_ownership"] == ["a"]
         for kind in ("str", "bytes", "*uint", "const []byte"):
             main.write_text(
                 f"struct Cell: v {kind}\n"
@@ -558,6 +596,13 @@ def check(qq, cwd):
             assert transfer["may_mutate"] == ["b"]
             assert transfer["may_store"] == [{"into": "b", "from": ["a"]}]
             assert same(query, "ownership pick")["return_from"] == ["a"]
+        for body in ("Writer{c s dst=&out}.copy()", "w=Writer{c s dst=&out}\n w.copy()",
+                     "p=&out\n w=Writer{dst=p src=s other=c}\n w.copy()"):
+            main.write_text("struct Cell: text str\nstruct Writer: other,src,dst *Cell\n"
+                            "Writer.copy(): dst.text=src.text\n"
+                            f"view(c,s *Cell) Cell:\n out=Cell{{}}\n {body}\n out\n")
+            view = same(query, "ownership view")
+            assert view["return_from"] == ["s"] and not view["may_mutate"] and "may_store" not in view
         main.write_text(header + "missing()\n")
         assert same(query, "ownership View.pick")["errors"]
         args = ",".join(f"s{i}" for i in range(63))
@@ -565,6 +610,8 @@ def check(qq, cwd):
         assert same(query, "ownership wide")["return_from"] == ["s62"]
         main.write_text(f"struct View: src str\nwide({args.rsplit(',', 1)[0]} str,dst *View): dst.src=s61\n")
         assert same(query, "ownership wide")["may_store"] == [{"into": "dst", "from": ["s61"]}]
+        main.write_text(leaf + f"wide({args.rsplit(',', 1)[0]} str,last Leaf) Leaf: last\n")
+        assert same(query, "ownership wide")["takes_ownership"] == ["last"]
         main.write_text(f"wide({args},s63 str) str: s63\n")
         assert "at most 63" in same(query, "ownership wide")["err"]
     # Switch between materialized defaults and the source call, including an invalid revision.
@@ -617,6 +664,16 @@ def check(qq, cwd):
         result = subprocess.check_output([qq, "map", "--json", main.name], cwd=cwd,
                                          env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=10)
         assert "leaf" in json.loads(result)["mods"][0]["e"]
+        # Only the imported callback body changes. The caller and signature stay fixed.
+        main.write_text("import std/str\nimport helper\nrun(p *str.Buf) uint uses alloc:\n"
+                        " cb=helper.touch\n cb(p)\n p.len\n")
+        for closes in (False, True, False):
+            body = "p.close()" if closes else 'p.push("x")'
+            dep.write_text(f"import std/str\ntouch(p *str.Buf) uses alloc: {body}\n")
+            result = same(query, "c")
+            assert result["ok"] == (not closes), result
+            if closes:
+                assert [(d["code"], d["line"]) for d in result["errors"]] == [("E123", 6)]
     leaf_path.unlink()
     dep.unlink()
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
@@ -716,7 +773,7 @@ def timings(qq, cwd, n):
     entry = cwd / ENTRY
     dep = entry.with_name("pstmt.qq")
     original, source = entry.read_bytes(), dep.read_bytes()
-    changed = original.replace(b't == "wasm"', b't == "wasi"', 1)
+    changed = original.replace(b'"wasm"', b'"wasi"', 1)
     late = source.replace(b"_parse_body(p, 0", b"_parse_body(p, 1", 1)
     assert changed != original and late != source
     edits = {"edit": (entry, original, changed, "c"),
@@ -724,7 +781,7 @@ def timings(qq, cwd, n):
              "edit dep": (dep, source, late, "c"),
              "edit dep x": (dep, source, late, "x pstmt.parse_block -b 2048")}
     with session(qq, cwd, ENTRY) as query:
-        for cmd in ("c", "safety", "cost", "ownership str.Buf.as_str", "find parse decimal", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
+        for cmd in ("c", "safety", "cost", "cost --fn str.Buf.as_str", "ownership str.Buf.as_str", "find parse decimal", "impact str.Buf.push --count", "refs str.Buf.push --count", "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384", *edits):
             line = edits[cmd][3] if cmd in edits else cmd
             assert same(query, line)["ok"]
             live, cold = [], []

@@ -147,6 +147,7 @@ def main() -> int:
             required_files.extend([PREFIX / "bin" / "qq-a64", PREFIX / "libexec" / "qq-a64"])
         for rf in required_files:
             assert rf.exists(), f"missing installed file: {rf}"
+        assert (PREFIX / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
         assert os.access(PREFIX / "bin" / "qq", os.X_OK), "bin/qq not executable"
         assert os.access(PREFIX / "libexec" / "qq", os.X_OK), "libexec/qq not executable"
         # Ensure no .DS_Store leaked into installed std/
@@ -270,6 +271,13 @@ def main() -> int:
         checks_passed += 1
 
         # 10) Verify plain install + plain --uninstall + idempotent second --uninstall + safety guards
+        PREFIX.mkdir()
+        license_file = PREFIX / "LICENSE"
+        # Even an identical license can belong to an unrelated project.
+        shutil.copyfile(ROOT / "LICENSE", license_file)
+        run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX)], cwd=ROOT, env=base_env(), expect_rc=1)
+        assert license_file.read_bytes() == (ROOT / "LICENSE").read_bytes() and not (PREFIX / "bin").exists()
+        license_file.unlink()
         run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX)], cwd=ROOT, env=base_env())
         assert PREFIX.exists()
         run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--uninstall"], cwd=ROOT, env=base_env())

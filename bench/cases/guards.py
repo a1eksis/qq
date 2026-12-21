@@ -3,6 +3,12 @@ from . import Case, ALL_RT_INTERP_PROFILES, NAT_O3_PROFILES
 deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
+    # LF at byte 255 refills the lexer. Losing the dedent silently skips n+=2.
+    Case(
+        "lexer_refill_dedent", "cap", "run", "pass",
+        "main():\n n=1\n if false:\n  n=2 //".ljust(254, "-") + "\n n+=2\n assert(n==3)\n",
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "while_short_circuit_order", "arith", "run", "pass",
         """tick(p *uint) bool { *p+=1; true }

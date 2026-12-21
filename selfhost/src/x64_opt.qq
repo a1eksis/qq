@@ -139,6 +139,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  if op == BO_OR && x64_cmov.try_or_load(g, lhs, rhs, cty): return true
  ve, rk, is32 = bk_util.match_rot(g.sm, op, lhs, rhs, cty)
  if ve != NO { lr = _lhs_reg(g, ve); g.a.mov_rr(RAX, lr); if is32: g.a.ror32_i(RAX, rk) else: g.a.ror_i(RAX, rk); return true }
+ if x64_opt3.try_lea_bin(g, op, lhs, rhs, cty, RAX): return true
  rc = const_u64(g.sm, rhs)
  if rc.ok:
   if op == BO_SHL || op == BO_SHR { lr = _lhs_reg(g, lhs); g.a.mov_rr(RAX, lr); if op == BO_SHL: g.a.shl_i(RAX, rc.v) elif sg: g.a.sar_i(RAX, rc.v) else: g.a.shr_i(RAX, rc.v); norm_reg(g, RAX, cty); return true }
@@ -173,6 +174,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
   g.a.mov_rr(RCX, RAX); g.a.mov_rr(RAX, lr); x64_expr.emit_bin_op(g, op, cty); return true
  if can_simple(g.sm, lhs, g.sm.einfo[lhs].ty) && is_call_free(g.sm, lhs) && is_call_free(g.sm, rhs):
   if op == BO_ADD || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR { x64_expr.emit_val(g, rhs, 0); _= try_emit_simple(g, lhs, RCX); _emit_alu_rr(g, op, RAX, RCX); norm_reg(g, RAX, cty); return true }
+  if op == BO_SUB || op == BO_SHL || op == BO_SHR { x64_expr.emit_val(g, rhs, 0); g.a.mov_rr(RCX, RAX); _= try_emit_simple(g, lhs, RAX); x64_expr.emit_bin_op(g, op, cty); return true }
   if is_cmp(op) { x64_expr.emit_val(g, rhs, 0); _= try_emit_simple(g, lhs, RCX); g.a.cmp(RCX, RAX); g.a.setcc(int_cc(op, sg), RAX); g.a.movzx8(RAX, RAX); return true }
  if _try_rhs_rcx(g, op, lhs, rhs, cty): return true
  _try_cmp_rhs(g, op, lhs, rhs, cty)
@@ -297,7 +299,11 @@ parse_idx(g *XGen, eid uint) IdxSpec:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; if ex.kind != EK_INDEX || ex.flag || !is_scalar(g.sm, ei.ty): return IdxSpec{}
  esz = g.sm.ty_size(ei.ty); sc = _scale_of(esz); if sc == 9: return IdxSpec{}
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
- if bty.kind == K_PTR && !is_vb { br = pinned_read(g, ex.a); if br == 0: return IdxSpec{}; return _fill_idx(g, br, false, 0, ex.b, sc, esz) }
+ if bty.kind == K_PTR && !is_vb:
+  br = pinned_read(g, ex.a); if br != 0: return _fill_idx(g, br, false, 0, ex.b, sc, esz)
+  aex = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
+  if aex.kind == EK_IDENT && aei.rk == RK_LOCAL: return _fill_seq(g, 1, 0, g.loc_off[aei.r1], ex.b, sc, esz, false)
+  return IdxSpec{}
  chk = !g.unchecked && !is_elid(g, eid)
  if bty.kind == K_PTR && is_vb { br = pinned_read(g, ex.a); if br == 0: return IdxSpec{}; return _fill_seq(g, 2, br, 0, ex.b, sc, esz, chk) }
  aex = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
@@ -337,6 +343,7 @@ ld_seq_ptr(g *XGen, sp IdxSpec) uint uses alloc:
  R11
 
 emit_idx_reg(g *XGen, idx_e, dst uint) uses alloc mem:
+ if can_simple(g.sm, idx_e, g.sm.einfo[idx_e].ty) { _= try_emit_simple(g, idx_e, dst); return }
  ie = g.sm.ctx.exprs[idx_e]
  if ie.kind == EK_BINARY && ie.a == BO_ADD { ar = pinned_read(g, ie.b); br = pinned_read(g, ie.c); if ar != 0 && br != 0 { g.a.lea_idx(dst, ar, br, 0, 0); return } }
  x64_expr.emit_val(g, idx_e, 0); if dst != RAX: g.a.mov_rr(dst, RAX)
@@ -358,7 +365,7 @@ try_idx_load(g *XGen, eid, rd uint) bool uses alloc mem:
 
 try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
  if x64_fp.try_fp_idx_store(g, st, tt): return true
- if !is_scalar(g.sm, tt) || !is_call_free(g.sm, st.c): return false
+ if !is_scalar(g.sm, tt) || (!is_call_free(g.sm, st.c) && !(st.b == AO_SET && g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.can_emit_cmov(g.sm, g.sm.ctx.exprs[st.c].a, tt))): return false
  sp = parse_idx(g, st.a); if !sp.ok: return false
  idx_e = g.sm.ctx.exprs[st.a].b
  if sp.seq != 0:
@@ -378,9 +385,14 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
     emit_seq_chk(g, sp, ir); pb = ld_seq_ptr(g, sp)
     if ir == NO: g.a.store(pb, sp.disp * (sp.esz as int), rr, sp.esz) else: g.a.store_idx(pb, ir, sp.sc, bd, rr, sp.esz)
     return true
-   if sp.ir == RAX: return false
-   emit_seq_chk(g, sp, sp.ir); if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, RAX) } else { x64_expr.emit_coerce(g, st.c, tt, 0) }; pb = ld_seq_ptr(g, sp)
-   if sp.ir == NO: g.a.store(pb, sp.disp * (sp.esz as int), RAX, sp.esz) else: g.a.store_idx(pb, sp.ir, sp.sc, bd, RAX, sp.esz)
+   ie = g.sm.ctx.exprs[idx_e]
+   is_pp = ie.kind == EK_BINARY && ie.a == BO_ADD && pinned_read(g, ie.b) != 0 && pinned_read(g, ie.c) != 0
+   if sp.ir == RAX && (!is_pp || sp.chk): return false
+   if sp.ir != RAX: emit_seq_chk(g, sp, sp.ir)
+   if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, RAX) } else { x64_expr.emit_coerce(g, st.c, tt, 0) }
+   ir = sp.ir; if ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+   pb = ld_seq_ptr(g, sp)
+   if ir == NO: g.a.store(pb, sp.disp * (sp.esz as int), RAX, sp.esz) else: g.a.store_idx(pb, ir, sp.sc, bd, RAX, sp.esz)
    return true
   if sp.ir != RAX && (st.b == AO_ADD || st.b == AO_SUB || st.b == AO_MUL || st.b == AO_AND || st.b == AO_OR || st.b == AO_XOR):
    emit_seq_chk(g, sp, sp.ir); x64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_rr(RCX, RAX); pb = ld_seq_ptr(g, sp)
@@ -445,7 +457,7 @@ try_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
    c = const_u64(g.sm, st.c); if c.ok && !g.sm.is_float(tt) { g.a.mov_ri64(r, _norm_const(c.v, g.sm.tys[tt])); return true }
    if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, r); return true }
    rr = pinned_read(g, st.c); if rr != 0 && g.sm.einfo[st.c].ty == tt { g.a.mov_rr(r, rr); return true }
-   if g.sm.einfo[st.c].ty == tt && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (try_idx_load(g, st.c, r) || (g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.try_emit_cmov(g, g.sm.ctx.exprs[st.c].a, tt, r))): return true
+   if g.sm.einfo[st.c].ty == tt && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (try_idx_load(g, st.c, r) || x64_opt3.try_emit_bin_to_reg(g, st.c, tt, r) || (g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.try_emit_cmov(g, g.sm.ctx.exprs[st.c].a, tt, r))): return true
   if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, RAX); st_loc(g, RAX, lid, tt); return true }
   x64_expr.emit_coerce(g, st.c, tt, 0); st_loc(g, RAX, lid, tt); return true
  if st.b == AO_MAX || st.b == AO_MIN:

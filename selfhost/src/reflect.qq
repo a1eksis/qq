@@ -5,19 +5,9 @@ import ast.*; import pool.*; import tys.*
 CT_NONE = 0; CT_BOOL = 1; CT_INT = 2; CT_STR = 3
 struct CtVal: kind uint, b bool, u uint, s str, rf bool
 
-struct FieldBind:
- var, idx_var, fname str
- has_idx bool
- fty, foff, fidx, scope_len uint
+struct FieldBind: var, idx_var, fname str, has_idx bool, fty, foff, fidx, scope_len uint
 
-struct ExpCtx:
- fc *chk.FnCtx
- mi, sub_s, sub_n uint
- scope Vec<str>
- fenv Vec<FieldBind>
- has_brk_flag bool
- brk_flag str
- gen_id uint
+struct ExpCtx: fc *chk.FnCtx, mi, sub_s, sub_n uint, scope Vec<str>, fenv Vec<FieldBind>, has_brk_flag bool, brk_flag str, gen_id uint
 
 ExpCtx.close() uses alloc { scope.close(); fenv.close() }
 
@@ -59,10 +49,16 @@ parse_rf_ty(s str) uint:
  v
 
 is_ty_prop(prop str) bool:
- prop in "name","kind","field_count","variant_count","is_signed","is_pointer","is_int","is_float"
+ n = prop.len; if n < 4 || n > 13: return false
+ trust:
+  p = prop.ptr; c0 = p[0]; cl = p[n - 1]
+  match n { 4: (c0 == 'k' && cl == 'd' && p[1] == 'i' && p[2] == 'n') || (c0 == 'n' && cl == 'e' && p[1] == 'a' && p[2] == 'm'), 6: c0 == 'i' && cl == 't' && prop == "is_int", 8: c0 == 'i' && cl == 't' && prop == "is_float", 9: c0 == 'i' && cl == 'd' && prop == "is_signed", 10: c0 == 'i' && cl == 'r' && prop == "is_pointer", 11: c0 == 'f' && cl == 't' && prop == "field_count", 13: c0 == 'v' && cl == 't' && prop == "variant_count", _: false }
 
 is_any_ty_prop(prop str) bool:
- prop in "size","align","has_close" || is_ty_prop(prop)
+ n = prop.len; if n < 4 || n > 13: return false
+ trust:
+  p = prop.ptr; c0 = p[0]; cl = p[n - 1]
+  match n { 4: (c0 == 'k' && cl == 'd' && p[1] == 'i' && p[2] == 'n') || (c0 == 'n' && cl == 'e' && p[1] == 'a' && p[2] == 'm') || (c0 == 's' && cl == 'e' && p[1] == 'i' && p[2] == 'z'), 5: c0 == 'a' && cl == 'n' && p[1] == 'l' && p[2] == 'i' && p[3] == 'g', 6: c0 == 'i' && cl == 't' && prop == "is_int", 8: c0 == 'i' && cl == 't' && prop == "is_float", 9: (c0 == 'h' && cl == 'e' && prop == "has_close") || (c0 == 'i' && cl == 'd' && prop == "is_signed"), 10: c0 == 'i' && cl == 'r' && prop == "is_pointer", 11: c0 == 'f' && cl == 't' && prop == "field_count", 13: c0 == 'v' && cl == 't' && prop == "variant_count", _: false }
 
 ty_kind_str(sm *Sema, ty uint) str:
  if ty == NO || ty == T_ERR || ty >= sm.tys.len: return "error"
@@ -79,15 +75,15 @@ _eval_ty_prop_sm(sm *Sema, ty uint, prop str) consts.CVal uses alloc mem:
  t = sm.tys[ty]
  if t.kind == K_ENUM && sm.var_idx(t.a, prop) != NO: return consts.CVal{}
  if prop == "size": return consts.CVal{ok=true ty=T_U64 val=sm.ty_size(ty)}
- if prop == "align": return consts.CVal{ok=true ty=T_U64 val=sm.ty_align(ty)}
- if prop == "name": return consts.CVal{ok=true ty=T_STR val=NO ftxt=sm.fmt_ty(ty)}
- if prop == "kind": return consts.CVal{ok=true ty=T_STR val=NO ftxt=ty_kind_str(sm, ty)}
- if prop == "field_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_STRUCT: sm.structs[t.a].f_n else: 0}
- if prop == "variant_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_ENUM: sm.enums[t.a].v_n else: 0}
- if prop == "is_signed": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT && t.flag: 1 else: 0}
- if prop == "is_pointer": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_PTR: 1 else: 0}
- if prop == "is_int": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT: 1 else: 0}
- if prop == "is_float": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_FLOAT: 1 else: 0}
+ elif prop == "align": return consts.CVal{ok=true ty=T_U64 val=sm.ty_align(ty)}
+ elif prop == "name": return consts.CVal{ok=true ty=T_STR val=NO ftxt=sm.fmt_ty(ty)}
+ elif prop == "kind": return consts.CVal{ok=true ty=T_STR val=NO ftxt=ty_kind_str(sm, ty)}
+ elif prop == "field_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_STRUCT: sm.structs[t.a].f_n else: 0}
+ elif prop == "variant_count": return consts.CVal{ok=true ty=T_U64 val=if t.kind == K_ENUM: sm.enums[t.a].v_n else: 0}
+ elif prop == "is_signed": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT && t.flag: 1 else: 0}
+ elif prop == "is_pointer": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_PTR: 1 else: 0}
+ elif prop == "is_int": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_INT: 1 else: 0}
+ elif prop == "is_float": return consts.CVal{ok=true ty=T_BOOL val=if t.kind == K_FLOAT: 1 else: 0}
  consts.CVal{}
 
 eval_ty_prop_const(sm *Sema, ty uint, prop str) consts.CVal uses alloc mem: _eval_ty_prop_sm(sm, ty, prop)
@@ -103,91 +99,168 @@ eval_ty_prop(fc *chk.FnCtx, ty uint, prop str) consts.CVal uses alloc mem io:
 
 // --- Fast zero-regression pre-scan (avoids cloning functions without actual reflection) ---
 
-_base_maybe_ty(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
- if id == NO: return false
- ex = sm.ctx.exprs[id]
- if ex.kind == EK_IDENT:
-  if parse_rf_ty(ex.s) != NO || (sn > 0 && mono.subst_lookup(sm, ss, sn, ex.s) != NO) || scalar_by_name(ex.s) != NO: return true
-  ut = imports.resolve_unqual_ty(sm, mi, ex.s, 0, 0, 0, false)
-  return ut != NO && ut != T_ERR
- if ex.kind == EK_FIELD:
-  if ex.s == "type": return true
-  be = sm.ctx.exprs[ex.a]
-  if be.kind == EK_IDENT { tmi = sm.lookup_mod(mi, be.s); if tmi != NO && sm.lookup_user_ty(tmi, ex.s) != NO: return true }
-  return false
- ex.kind == EK_GENERIC_REF
+struct _RfScan: ep, sp, ip, ifp, elp, arp, cap_, crp, lfp, en, mi, ss, sn, lm, lb uint
 
-_expr_has_rf_prop(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
- if id == NO: return false
- ex = sm.ctx.exprs[id]; k = ex.kind
+_base_rf_bits(lm, lb uint, ep const *Expr, en, id uint) byte:
+ if id >= en: return 0
+ k = trust { ep[id].kind }
+ if k == EK_IDENT:
+  nm = trust { ep[id].s }; n = nm.len; if n == 0: return 0
+  c0 = trust { nm.ptr[0] }
+  if 'a' <= c0 <= 'z':
+   bit = 1 << ((c0 - 'a') as uint)
+   if n >= 2 && n <= 5 && (0x7401a2 & bit) != 0 && scalar_by_name(nm) != NO: return 1
+   if (lm & bit) != 0 { h = ((n * 31) ^ (c0 as uint) ^ (trust { nm.ptr[n - 1] } as uint)) & 63; if (lb & (1 << h)) != 0: return 1 }
+   return 2
+  return 1
  if k == EK_FIELD:
-  if is_any_ty_prop(ex.s) && _base_maybe_ty(sm, mi, ss, sn, ex.a): return true
-  return ex.s == "len" && _expr_has_rf_prop(sm, mi, ss, sn, ex.a)
- if k == EK_UNARY: return ex.a == UO_NOT && _expr_has_rf_prop(sm, mi, ss, sn, ex.b)
- k == EK_BINARY && (_expr_has_rf_prop(sm, mi, ss, sn, ex.b) || _expr_has_rf_prop(sm, mi, ss, sn, ex.c))
+  nm = trust { ep[id].s }; n = nm.len
+  if n == 4 && trust { nm.ptr[0] == 't' && nm.ptr[1] == 'y' && nm.ptr[2] == 'p' && nm.ptr[3] == 'e' }: return 1
+  if n == 0: return 0
+  a = trust { ep[id].a }
+  if a < en && trust { ep[a].kind } == EK_IDENT:
+   c0 = trust { nm.ptr[0] }
+   if 'a' <= c0 <= 'z':
+    bit = 1 << ((c0 - 'a') as uint); if (lm & bit) == 0: return 0
+    h = ((n * 31) ^ (c0 as uint) ^ (trust { nm.ptr[n - 1] } as uint)) & 63
+    if (lb & (1 << h)) == 0: return 0
+   return 1
+  return 0
+ if k == EK_GENERIC_REF: 1 else: 0
 
-_if_needs_rf(sm *Sema, mi, ss, sn, if_id uint) bool uses alloc mem io:
- d = sm.ctx.ifs[if_id]
- if (!d.has_bind && _expr_has_rf_prop(sm, mi, ss, sn, d.cond)) || _expr_needs_rf(sm, mi, ss, sn, d.cond) || stmts_need_reflect(sm, mi, ss, sn, d.th_s, d.th_n): return true
- for i..d.el_n:
-  el = sm.ctx.elifs[d.el_s + i]
-  if (!el.has_bind && _expr_has_rf_prop(sm, mi, ss, sn, el.cond)) || _expr_needs_rf(sm, mi, ss, sn, el.cond) || stmts_need_reflect(sm, mi, ss, sn, el.b_s, el.b_n): return true
- stmts_need_reflect(sm, mi, ss, sn, d.eb_s, d.eb_n)
+_sync_rf_files(sm *Sema) uses alloc mem:
+ sm.sync_ty_lo()
+ lm = sm.ty_lo_mask; lb = sm.ty_lo_bloom; ctx = sm.ctx; en = ctx.exprs.len; nf = ctx.files.len
+ if sm.rf_file_flags.len < nf: sm.rf_file_flags.grow_zeros(nf)
+ if lm != sm.rf_lo_m || lb != sm.rf_lo_b { sm.rf_lo_m = lm; sm.rf_lo_b = lb; sm.rf_scan_ex = 0 }
+ st = sm.rf_scan_ex; if st >= en: return
+ sm.rf_scan_ex = en
+ ep = ctx.exprs.ptr; fp = sm.rf_file_flags.ptr
+ p = (ep as uint) + st * Expr.size; pe = (ep as uint) + en * Expr.size
+ while p < pe:
+  if trust { (p as const *Expr).kind } == EK_FIELD:
+   nm = trust { (p as const *Expr).s }; nl = nm.len
+   if nl >= 4 && nl <= 13:
+    c0 = trust { nm.ptr[0] }
+    if c0 >= 'a' && c0 <= 'v' && (0x2425a1 & (1 << ((c0 - 'a') as uint))) != 0:
+     if (nl == 6 && c0 == 'f' && trust { nm.ptr[5] == 's' && nm.ptr[1] == 'i' && nm.ptr[2] == 'e' && nm.ptr[3] == 'l' && nm.ptr[4] == 'd' }) || is_any_ty_prop(nm):
+      fi = trust { (p as const *Expr).file }
+      if fi < nf && trust { fp[fi] } != 3:
+       b = _base_rf_bits(lm, lb, ep, en, trust { (p as const *Expr).a })
+       if b != 0: trust { fp[fi] |= b }
+  p += Expr.size
 
-_match_needs_rf(sm *Sema, mi, ss, sn, scrut, a_s, a_n uint) bool uses alloc mem io:
- if _expr_has_rf_prop(sm, mi, ss, sn, scrut) || _expr_needs_rf(sm, mi, ss, sn, scrut): return true
- for i..a_n { ar = sm.ctx.arms[a_s + i]; if stmts_need_reflect(sm, mi, ss, sn, ar.b_s, ar.b_n): return true }
+_base_maybe_ty(sm *Sema, q const *_RfScan, id uint) bool uses alloc mem io:
+ if id >= q.en: return false
+ ep = trust { q.ep as const *Expr }; k = trust { ep[id].kind }
+ if k == EK_IDENT:
+  nm = trust { ep[id].s }; n = nm.len; if n == 0: return false
+  c0 = trust { nm.ptr[0] }
+  if c0 == '_' && n > 5 && parse_rf_ty(nm) != NO: return true
+  if q.sn > 0 && mono.subst_lookup(sm, q.ss, q.sn, nm) != NO: return true
+  if 'a' <= c0 <= 'z':
+   bit = 1 << ((c0 - 'a') as uint)
+   if n >= 2 && n <= 5 && (0x7401a2 & bit) != 0 && scalar_by_name(nm) != NO: return true
+   if (q.lm & bit) == 0: return false
+   h = ((n * 31) ^ (c0 as uint) ^ (trust { nm.ptr[n - 1] } as uint)) & 63
+   if (q.lb & (1 << h)) == 0: return false
+  ut = imports.resolve_unqual_ty(sm, q.mi, nm, 0, 0, 0, false)
+  return ut != NO && ut != T_ERR
+ if k == EK_FIELD:
+  nm = trust { ep[id].s }; n = nm.len
+  if n == 4 && trust { nm.ptr[0] == 't' && nm.ptr[1] == 'y' && nm.ptr[2] == 'p' && nm.ptr[3] == 'e' }: return true
+  if n == 0: return false
+  c0 = trust { nm.ptr[0] }
+  if 'a' <= c0 <= 'z':
+   bit = 1 << ((c0 - 'a') as uint); if (q.lm & bit) == 0: return false
+   h = ((n * 31) ^ (c0 as uint) ^ (trust { nm.ptr[n - 1] } as uint)) & 63
+   if (q.lb & (1 << h)) == 0: return false
+  a = trust { ep[id].a }
+  if a < q.en && trust { ep[a].kind } == EK_IDENT { tmi = sm.lookup_mod(q.mi, trust { ep[a].s }); if tmi != NO && sm.lookup_user_ty(tmi, nm) != NO: return true }
+  return false
+ k == EK_GENERIC_REF
+
+_cond_needs_rf(sm *Sema, q const *_RfScan, id uint) bool uses alloc mem io:
+ ep = trust { q.ep as const *Expr }; en = q.en; cur = id
+ while cur < en:
+  k = trust { ep[cur].kind }; if k <= EK_DOTIDENT: return false
+  if k == EK_FIELD:
+   nm = trust { ep[cur].s }; a = trust { ep[cur].a }
+   if nm.len >= 4 && nm.len <= 13 && is_any_ty_prop(nm) && _base_maybe_ty(sm, q, a): return true
+   if nm.len == 3 && trust { nm.ptr[0] == 'l' && nm.ptr[1] == 'e' && nm.ptr[2] == 'n' } { cur = a; continue }
+   return _expr_needs_rf(sm, q, a)
+  if k == EK_UNARY { b = trust { ep[cur].b }; if trust { ep[cur].a } == UO_NOT { cur = b; continue }; return _expr_needs_rf(sm, q, b) }
+  if k == EK_BINARY { b = trust { ep[cur].b }; c = trust { ep[cur].c }; if b < en && trust { ep[b].kind } > EK_DOTIDENT && _cond_needs_rf(sm, q, b) { return true }; cur = c; continue }
+  return _expr_needs_rf(sm, q, cur)
  false
 
-_expr_needs_rf(sm *Sema, mi, ss, sn, id uint) bool uses alloc mem io:
- if id == NO: return false
- ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
- if k <= EK_DOTIDENT: return false
- if k == EK_IF: return _if_needs_rf(sm, mi, ss, sn, ex.a)
- if k == EK_MATCH: return _match_needs_rf(sm, mi, ss, sn, ex.a, ex.b, ex.c)
- if k == EK_TRUST: return stmts_need_reflect(sm, mi, ss, sn, ex.a, ex.b)
- if k == EK_LAMBDA: return stmts_need_reflect(sm, mi, ss, sn, ex.c, ex.d)
- if k == EK_CATCH:
-  if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true
-  for i..ex.c { ca = ctx.carms[ex.b + i]; if stmts_need_reflect(sm, mi, ss, sn, ca.b_s, ca.b_n): return true }
-  return false
- if k in EK_UNARY, EK_CAST: return _expr_needs_rf(sm, mi, ss, sn, ex.b)
- if k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY, EK_GENERIC_REF: return _expr_needs_rf(sm, mi, ss, sn, ex.a)
- if k == EK_BINARY: return _expr_needs_rf(sm, mi, ss, sn, ex.b) || _expr_needs_rf(sm, mi, ss, sn, ex.c)
- if k in EK_INDEX, EK_COALESCE: return _expr_needs_rf(sm, mi, ss, sn, ex.a) || _expr_needs_rf(sm, mi, ss, sn, ex.b)
- if k == EK_SLICE: return _expr_needs_rf(sm, mi, ss, sn, ex.a) || _expr_needs_rf(sm, mi, ss, sn, ex.b) || _expr_needs_rf(sm, mi, ss, sn, ex.c)
- if k == EK_CALL:
-  if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true
-  for i..ex.ival { if _expr_needs_rf(sm, mi, ss, sn, ctx.cargs[ex.d + i].val): return true }
-  return false
- if k in EK_CHAINED, EK_ARRAY { for i..ex.b { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.a + i]): return true }; return false }
- if k == EK_IN { if _expr_needs_rf(sm, mi, ss, sn, ex.a): return true; for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.b + i]): return true }; return false }
- if k == EK_STRUCT { for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.lfields[ex.b + i].val): return true }; return false }
- if k == EK_FSTR { for i..ex.c { if _expr_needs_rf(sm, mi, ss, sn, ctx.ids[ex.a + i]): return true }; return false }
+_if_needs_rf(sm *Sema, q const *_RfScan, if_id uint) bool uses alloc mem io:
+ d = trust { &(q.ifp as const *IfData)[if_id] }
+ if (if d.has_bind: _expr_needs_rf(sm, q, d.cond) else: _cond_needs_rf(sm, q, d.cond)) || _stmts_rf(sm, q, d.th_s, d.th_n): return true
+ elp = trust { q.elp as const *Elif }
+ for i..d.el_n { el = trust { &elp[d.el_s + i] }; if (if el.has_bind: _expr_needs_rf(sm, q, el.cond) else: _cond_needs_rf(sm, q, el.cond)) || _stmts_rf(sm, q, el.b_s, el.b_n): return true }
+ _stmts_rf(sm, q, d.eb_s, d.eb_n)
+
+_match_needs_rf(sm *Sema, q const *_RfScan, scrut, a_s, a_n uint) bool uses alloc mem io:
+ if _cond_needs_rf(sm, q, scrut): return true
+ arp = trust { q.arp as const *MatchArm }
+ for i..a_n { ar = trust { &arp[a_s + i] }; if _stmts_rf(sm, q, ar.b_s, ar.b_n): return true }
+ false
+
+_expr_needs_rf(sm *Sema, q const *_RfScan, id uint) bool uses alloc mem io:
+ ep = trust { q.ep as const *Expr }; en = q.en; cur = id
+ while cur < en:
+  k = trust { ep[cur].kind }; if k <= EK_DOTIDENT: return false
+  match k:
+   EK_FIELD | EK_ADDROF | EK_DEREF | EK_TRY | EK_GENERIC_REF: cur = trust { ep[cur].a }
+   EK_UNARY | EK_CAST: cur = trust { ep[cur].b }
+   EK_BINARY { b = trust { ep[cur].b }; c = trust { ep[cur].c }; while b < en && trust { ep[b].kind } == EK_FIELD { b = trust { ep[b].a } }; if b < en && trust { ep[b].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, b) { return true }; cur = c }
+   EK_INDEX | EK_COALESCE { a = trust { ep[cur].a }; b = trust { ep[cur].b }; while a < en && trust { ep[a].kind } == EK_FIELD { a = trust { ep[a].a } }; if a < en && trust { ep[a].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, a) { return true }; cur = b }
+   EK_CALL { a = trust { ep[cur].a }; d = trust { ep[cur].d }; iv = trust { ep[cur].ival }; cap_ = trust { q.cap_ as const *CallArg }; for i..iv { v = trust { cap_[d + i].val }; while v < en && trust { ep[v].kind } == EK_FIELD { v = trust { ep[v].a } }; if v < en && trust { ep[v].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, v) { return true } }; cur = a }
+   EK_IF: return _if_needs_rf(sm, q, trust { ep[cur].a })
+   EK_MATCH: return _match_needs_rf(sm, q, trust { ep[cur].a }, trust { ep[cur].b }, trust { ep[cur].c })
+   EK_TRUST: return _stmts_rf(sm, q, trust { ep[cur].a }, trust { ep[cur].b })
+   EK_LAMBDA: return _stmts_rf(sm, q, trust { ep[cur].c }, trust { ep[cur].d })
+   EK_CATCH { if _expr_needs_rf(sm, q, trust { ep[cur].a }) { return true }; b = trust { ep[cur].b }; c = trust { ep[cur].c }; crp = trust { q.crp as const *CatchArm }; for i..c { ca = trust { &crp[b + i] }; if _stmts_rf(sm, q, ca.b_s, ca.b_n) { return true } }; return false }
+   EK_SLICE { if _expr_needs_rf(sm, q, trust { ep[cur].a }) || _expr_needs_rf(sm, q, trust { ep[cur].b }) { return true }; cur = trust { ep[cur].c } }
+   EK_CHAINED | EK_ARRAY { a = trust { ep[cur].a }; b = trust { ep[cur].b }; ip = trust { q.ip as const *uint }; for i..b { if _expr_needs_rf(sm, q, trust { ip[a + i] }) { return true } }; return false }
+   EK_IN { a = trust { ep[cur].a }; b = trust { ep[cur].b }; c = trust { ep[cur].c }; ip = trust { q.ip as const *uint }; for i..c { if _expr_needs_rf(sm, q, trust { ip[b + i] }) { return true } }; cur = a }
+   EK_STRUCT { b = trust { ep[cur].b }; c = trust { ep[cur].c }; lfp = trust { q.lfp as const *LitField }; for i..c { if _expr_needs_rf(sm, q, trust { lfp[b + i].val }) { return true } }; return false }
+   EK_FSTR { a = trust { ep[cur].a }; c = trust { ep[cur].c }; ip = trust { q.ip as const *uint }; for i..c { if _expr_needs_rf(sm, q, trust { ip[a + i] }) { return true } }; return false }
+   _: return false
+ false
+
+_stmts_rf(sm *Sema, q const *_RfScan, s, n uint) bool uses alloc mem io:
+ sp = trust { q.sp as const *Stmt }; ip = trust { q.ip as const *uint }; ep = trust { q.ep as const *Expr }; en = q.en
+ for i..n:
+  sid = trust { ip[s + i] }; sk = trust { sp[sid].kind }
+  match sk:
+   SK_ASSIGN { a = trust { sp[sid].a }; c = trust { sp[sid].c }; while a < en && trust { ep[a].kind } == EK_FIELD { a = trust { ep[a].a } }; if a < en && trust { ep[a].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, a) { return true }; while c < en && trust { ep[c].kind } == EK_FIELD { c = trust { ep[c].a } }; if c < en && trust { ep[c].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, c) { return true } }
+   SK_DECL { b = trust { sp[sid].b }; while b < en && trust { ep[b].kind } == EK_FIELD { b = trust { ep[b].a } }; if b < en && trust { ep[b].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, b) { return true } }
+   SK_EXPR | SK_RETURN | SK_INCDEC | SK_WITH | SK_USE { a = trust { sp[sid].a }; while a < en && trust { ep[a].kind } == EK_FIELD { a = trust { ep[a].a } }; if a < en && trust { ep[a].kind } > EK_DOTIDENT && _expr_needs_rf(sm, q, a) { return true } }
+   SK_IF: if _if_needs_rf(sm, q, trust { sp[sid].a }): return true
+   SK_MATCH: if _match_needs_rf(sm, q, trust { sp[sid].a }, trust { sp[sid].b }, trust { sp[sid].c }): return true
+   SK_WHILE: if _expr_needs_rf(sm, q, trust { sp[sid].a }) || _stmts_rf(sm, q, trust { sp[sid].b }, trust { sp[sid].c }): return true
+   SK_FOR_RANGE { if _expr_needs_rf(sm, q, trust { sp[sid].a }) || _expr_needs_rf(sm, q, trust { sp[sid].b }) { return true }; fl = trust { sp[sid].filter } as uint; if fl < en && _expr_needs_rf(sm, q, fl) { return true }; if _stmts_rf(sm, q, trust { sp[sid].c }, trust { sp[sid].d }) { return true } }
+   SK_FOR_ITER { a = trust { sp[sid].a }; if a < en && trust { ep[a].kind } == EK_FIELD && trust { ep[a].s }.len == 6 && trust { ep[a].s } == "fields" && _base_maybe_ty(sm, q, trust { ep[a].a }) { return true }; if _expr_needs_rf(sm, q, a) || _expr_needs_rf(sm, q, trust { sp[sid].b }) || _stmts_rf(sm, q, trust { sp[sid].c }, trust { sp[sid].d }) { return true } }
+   SK_GUARD: if _expr_needs_rf(sm, q, trust { sp[sid].a }) || (trust { sp[sid].b } == GK_RETURN && _expr_needs_rf(sm, q, trust { sp[sid].c })): return true
+   SK_DEFER | SK_TRUST: if _stmts_rf(sm, q, trust { sp[sid].a }, trust { sp[sid].b }): return true
+   SK_UNPACK: if _expr_needs_rf(sm, q, trust { sp[sid].c }): return true
+   _: _ = 0
  false
 
 stmts_need_reflect(sm *Sema, mi, ss, sn, s, n uint) bool uses alloc mem io:
+ if n == 0: return false
+ _sync_rf_files(sm)
  ctx = sm.ctx
- for i..n:
-  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
-  if k == SK_FOR_ITER:
-   iex = ctx.exprs[st.a]
-   if iex.kind == EK_FIELD && iex.s == "fields" && _base_maybe_ty(sm, mi, ss, sn, iex.a): return true
-   if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b) || stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true
-  elif k == SK_IF { if _if_needs_rf(sm, mi, ss, sn, st.a): return true }
-  elif k == SK_MATCH { if _match_needs_rf(sm, mi, ss, sn, st.a, st.b, st.c): return true }
-  elif k == SK_WHILE { if _expr_needs_rf(sm, mi, ss, sn, st.a) || stmts_need_reflect(sm, mi, ss, sn, st.b, st.c): return true }
-  elif k == SK_FOR_RANGE:
-   if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b): return true
-   if st.filter != NO && _expr_needs_rf(sm, mi, ss, sn, st.filter): return true
-   if stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true
-  elif k in SK_DEFER, SK_TRUST { if stmts_need_reflect(sm, mi, ss, sn, st.a, st.b): return true }
-  elif k == SK_ASSIGN { if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.c): return true }
-  elif k == SK_DECL { if _expr_needs_rf(sm, mi, ss, sn, st.b): return true }
-  elif k in SK_EXPR, SK_WITH, SK_USE, SK_INCDEC, SK_RETURN { if _expr_needs_rf(sm, mi, ss, sn, st.a): return true }
-  elif k == SK_UNPACK { if _expr_needs_rf(sm, mi, ss, sn, st.c): return true }
-  elif k == SK_GUARD { if _expr_needs_rf(sm, mi, ss, sn, st.a) || (st.b == GK_RETURN && _expr_needs_rf(sm, mi, ss, sn, st.c)): return true }
- false
+ if mi < ctx.mods.len:
+  fi = ctx.mods[mi].file
+  if fi < sm.rf_file_flags.len:
+   fl = trust { sm.rf_file_flags.ptr[fi] }
+   if sn == 0 { if (fl & 1) == 0: return false }
+   elif fl == 0: return false
+ q = _RfScan{ep=ctx.exprs.ptr as uint sp=ctx.stmts.ptr as uint ip=ctx.ids.ptr as uint ifp=ctx.ifs.ptr as uint elp=ctx.elifs.ptr as uint arp=ctx.arms.ptr as uint cap_=ctx.cargs.ptr as uint crp=ctx.carms.ptr as uint lfp=ctx.lfields.ptr as uint en=ctx.exprs.len mi=mi ss=ss sn=sn lm=sm.ty_lo_mask lb=sm.ty_lo_bloom}
+ _stmts_rf(sm, &q, s, n)
 
 // --- Loop depth-0 break/continue detector (walks ALL expressions except lambdas) ---
 
@@ -234,11 +307,8 @@ depth0_ctrl(ctx *Ctx, s, n uint) (bool, bool):
    hb, hc = depth0_ctrl(ctx, d.eb_s, d.eb_n); brk = brk || hb; cont = cont || hc
   elif k == SK_MATCH { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc; for j..st.c { ar = ctx.arms[st.b + j]; hb, hc = depth0_ctrl(ctx, ar.b_s, ar.b_n); brk = brk || hb; cont = cont || hc } }
   elif k in SK_FOR_RANGE, SK_FOR_ITER:
-   // Both bounds and any filter still target the enclosing reflected loop.
    for part in [st.a, st.b, if k == SK_FOR_RANGE: st.filter as uint else: NO]:
-    hb, hc = _expr_d0_ctrl(ctx, part)
-    brk = brk || hb
-    cont = cont || hc
+    hb, hc = _expr_d0_ctrl(ctx, part); brk = brk || hb; cont = cont || hc
   elif k == SK_TRUST { hb, hc = depth0_ctrl(ctx, st.a, st.b); brk = brk || hb; cont = cont || hc }
   elif k == SK_ASSIGN { b1, c1 = _expr_d0_ctrl(ctx, st.a); b2, c2 = _expr_d0_ctrl(ctx, st.c); brk = brk || b1 || b2; cont = cont || c1 || c2 }
   elif k == SK_DECL { hb, hc = _expr_d0_ctrl(ctx, st.b); brk = brk || hb; cont = cont || hc }
@@ -383,9 +453,8 @@ rf_match_pat(sm *Sema, mi uint, cv CtVal, pid uint) uint uses alloc mem io:
  if k == PK_CHAR: return if cv.kind == CT_INT: (if cv.u == pt.ival: 1 else: 0) else: 2
  if k == PK_RANGE:
   if cv.kind != CT_INT: return 2
-  lo_ok = (pt.neg && pt.ival != 0) || cv.u >= pt.ival
-  hi_ok = !(pt.neg2 && pt.ival2 != 0) && (if pt.incl: cv.u <= pt.ival2 else: cv.u < pt.ival2)
-  return if lo_ok && hi_ok: 1 else: 0
+  lo,span,mode=pt.range_bounds(false)
+  return if mode==2 || (mode==1 && cv.u-lo<=span): 1 else: 0
  if k == PK_VAR && !pt.dot && pt.b_n == 0:
   cid = NO; kb byte[128]
   if dot = str.index_of_byte(pt.s, '.'):

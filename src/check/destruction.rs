@@ -269,16 +269,23 @@ impl Checker<'_> {
     }
 
     // Resolve the initializer in its original scope, before a declaration can shadow it.
-    pub(super) fn def_local(&self, arena: &Arena, key: (u32, u32), name: &str, init: Option<ExprId>, sum: &SafetySummaries, sc: &mut SCtx) -> VarId {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn def_local(&self, arena: &Arena, key: (u32, u32), name: &str, init: Option<ExprId>,
+                            sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> VarId {
         let root = match init.map(|e| arena.get_expr(e).0) {
             Some(Expr::AddrOf(place)) if sum.is_owning_expr(&self.types, &self.expr_ty, *place) => self.projected_root(arena, *place, sc),
             Some(Expr::AddrOf(place)) => self.descriptor_local(*place, sc),
             _ => None,
         };
         let range = init.and_then(|e| self.slice_bounds(arena, sc, e, true));
+        let guard = init.filter(|&e| matches!(arena.get_expr(e).0, Expr::Call { .. }))
+            .and_then(|e| self.guard_receiver(sc, e));
+        let strings = init.is_some_and(|e| self.string_record_init(arena, sum, sc, st, e));
         let v = sc.def_var(key, name);
+        if strings { sc.auto.string_records.insert(v, v); }
         if let Some(r) = range { sc.splits.bind(v, r); }
         if let Some(root) = root { sc.auto.pointees.insert(v, root); }
+        if let Some(g) = guard && !sc.auto.guard_views.contains(&(v, g)) { sc.auto.guard_views.push((v, g)); }
         v
     }
 

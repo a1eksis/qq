@@ -547,6 +547,9 @@ TOwner.close() uses mem: _drop_trace = _drop_trace * 31 + id + 1
 
 struct SRet: v uint[{sret_n}]
 struct SPair: a, b uint
+struct IBoxClob: v uint
+iface IClobAcc: mix(a, b, c, d, e uint) uint
+IBoxClob.mix(a, b, c, d, e uint) uint: v + a + b * 10 + c * 100 + d * 1000 + e * 10000
 
 struct MCtx:
  base uint
@@ -686,6 +689,30 @@ _call_trust_r8(a, b, c uint) uint:
  for i..4: s += _leaf_trust_r8(a + i, b + i, c + i)
  s
 
+// 12. Direct AArch64 X2..X7 leaf/in_sib/cold_sid/iface/align_up clobber regressions
+_clob_slow(x, a, b, c, d, e uint) uint uses io:
+ s = a + b * 10 + c * 100 + d * 1000 + e * 10000 + x * 100000
+ if s == 999999999: print_u(s)
+ s
+_clob_sib_fb(x, a, b, c, d, e uint) uint uses io:
+ tmp = MCtx{{base=a sub=b salt=c}}
+ if x == 0: return tmp.base + tmp.sub + tmp.salt
+ _clob_slow(x, e, d, c, b, a)
+MCtx.cold_h(a, b, c, d, e uint) uint uses io:
+ r = base + a + b * 10 + c * 100 + d * 1000 + e * 10000
+ if r == 999999999: print_u(r)
+ r
+MCtx.cold_self(a, b, c, d, e uint) uint uses io:
+ s = a + b + c + d + e + base
+ if s == 777777: return self.cold_h(e, d, c, b, a)
+ s + sub + salt
+_clob_iface(bx IClobAcc, flag, a, b, c, d, e uint) uint:
+ if flag == 1: return bx.mix(e, d, c, b, a)
+ a + b + c + d + e
+_clob_align(a, b, c, d, e, f, g uint) uint:
+ x = a + b + c; y = d + e + f; z = g ^ x; w = align_up(z + 3, 16)
+ a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + x + y + z + w
+
 main() uses io mem:
  print_u(_direct_tco(40, {s_init}, -17, -99, 7, 123))
  root_v = {s_init + 77}
@@ -716,6 +743,8 @@ main() uses io mem:
  print_u(fa1 ^ (fa2 * 13))
  sp_t = SPair{{a=11, b=23}}
  print_u(_call_leaf_pair(&sp_t) ^ _call_nonleaf_pair(&sp_t) ^ _sw_hc(5) ^ _call_trust_r8(1, 2, 3))
+ ibx = IBoxClob{{v=6}}
+ print_u(_clob_sib_fb(9, 1, 2, 3, 4, 5) ^ ctx.cold_self(777700, 10, 20, 30, 0) ^ _clob_iface(&ibx, 1, 1, 2, 3, 4, 5) ^ _clob_align(11, 22, 33, 44, 55, 66, 77))
 '''
 
 
@@ -1514,11 +1543,29 @@ _tuple_rebind(s str, x f64) uint:
  s, x = ("xy", 3.5 as f32)
  s.len * 10 + (x * 2.0) as uint
 
+// Direct-backend StoreCombine stack-aliasing regressions (bug1_store_combine)
+_sc_be32_self(v0 word) word uses mem:
+ v word = v0; p = (&v) as *byte
+ p[0] = (v >> 24) as byte; p[1] = (v >> 16) as byte
+ p[2] = (v >> 8) as byte; p[3] = v as byte
+ v
+_sc_be64_self(v0 uint) uint uses mem:
+ v uint = v0; p = (&v) as *byte
+ p[0] = (v >> 56) as byte; p[1] = (v >> 48) as byte; p[2] = (v >> 40) as byte; p[3] = (v >> 32) as byte
+ p[4] = (v >> 24) as byte; p[5] = (v >> 16) as byte; p[6] = (v >> 8) as byte; p[7] = v as byte
+ v
+_sc_alias_off() uint uses mem:
+ off uint = 0; p = (&off) as *byte; v uint = 0x55000001
+ p[off] = v as byte; p[off + 1] = (v >> 8) as byte
+ p[off + 2] = (v >> 16) as byte; p[off + 3] = (v >> 24) as byte
+ off
+
 main() uses io mem:
  print_u(_tuple_rebind("older", 1.0))
  print_u(_test_wide_sret_and_iface({s_init}))
  print_u(_fp_tree_and_edges({s_init}))
  print_u(_x64_fp_regs(6))
+ print_u((_sc_be32_self(0x11223344 as word) as uint) ^ _sc_be64_self(0x0102030405060708) ^ _sc_alias_off())
  for n in [11, 12]: print_u((_billed(n, 0.25, _rate) * 4.0) as uint)
 '''
 

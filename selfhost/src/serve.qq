@@ -28,6 +28,7 @@ struct Session:
  plan query_cache.Plan
  graph impact.Graph
  flows ownership.Flows
+ costs Vec<safety_stack.Cost>
  watch Watch
  vpool VerifyPool
  std_index find.Index
@@ -194,20 +195,21 @@ _files_same(loaded const *Vec<File>,scratch bytes,start uint=0) bool uses io:
  true
 
 Session._clear_caches() uses alloc:
- check_out.clear(); safety_out.clear(); cost_out.clear(); sig.clear()
+ check_out.clear(); safety_out.clear(); cost_out.clear(); costs.clear(); sig.clear()
  x_map.clear(); x_vals.clear(); x_pool.rewind(pool.PoolMark{})
 
 Session.close() uses alloc mem sync:
  vpool.close()
  watch.close(); drop_val(&std_index)
  plan.close()
- drop_val(&graph); drop_val(&flows)
+ drop_val(&graph); drop_val(&flows); costs.close()
  drop_val(&sm)
  check_out.close(); safety_out.close(); cost_out.close(); sig.close(); x_buf.close()
  x_map.close(); x_vals.close(); x_pool.close()
 
 // Keep the large tables allocated across revisions. Every index restarts at zero.
-_clear_checker(sm *tys.Sema) uses alloc mem:
+clear_checker(sm *tys.Sema) uses alloc mem:
+ sm.fn_sources.clear(); sm.fn_targets.clear()
  sm.ty_flags.clear(); sm.mod_has_enum.clear(); sm.fn_mdepth.clear(); sm.st_mdepth.clear(); sm.en_mdepth.clear(); sm.mono_rep.clear(); sm.lam_map.clear(); sm.seen_e114.clear(); sm.tup_map.clear()
  sm.drops.by_ty.clear(); sm.drops.call_fn.clear(); sm.drops.h_fids.clear(); sm.drops.h_tys.clear(); sm.drops.h_cs.clear(); sm.drops.h_cn.clear(); sm.drops.h_cp.clear(); sm.drops.h_map.clear()
  sm.drops.fn_has_drop.clear(); sm.drops.fn_loc_s.clear(); sm.drops.fn_loc_n.clear(); sm.drops.fn_flag_s.clear(); sm.drops.fn_flag_n.clear(); sm.drops.fn_cf_s.clear(); sm.drops.fn_cf_n.clear(); sm.drops.fn_cfs.clear()
@@ -258,7 +260,7 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  if typed:
   graph.clear(); flows.clear()
   ctx.original_calls.clear()
-  _clear_checker(&sm)
+  clear_checker(&sm)
   plan.rewind(ctx,plan.edges.len)
   typed=false
  if edited && plan.reparse(ctx) { _clear_caches(); return true }
@@ -303,7 +305,7 @@ Session.check(op str,files *Vec<str>) str uses alloc mem io:
  if op=="c" && check_out.len>0: return check_out.as_str()
  ctx=sm.ctx; _begin_typed()
  if op=="safety": _=safety_report.report(&sm,true,&safety_out)
- elif op=="cost": _=cost.report(&sm,files,true,&cost_out)
+ elif op=="cost": _=cost.report(&sm,files,&costs,true,&cost_out)
  else: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out,false)
  _swap_defaults(ctx,true)
  dst=if op=="safety": &safety_out elif op=="cost": &cost_out else: &check_out
@@ -330,9 +332,12 @@ _text(out *Buf,s str) uses alloc:
 
 // The project graph omits unimported std modules. Check the sorted file set too.
 Session._search_std(paths,terms const *Vec<str>,sp *pool.Pool,out *Buf) bool uses io alloc mem sync:
- if std_index.files.len!=paths.len: return false
- for i..paths.len:
-  if std_index.files[i].path!=paths[i]: return false
+ // file_same verifies each cached path is still regular. Check only extras here.
+ n=0
+ for p in *paths:
+  if n<std_index.files.len && p==std_index.files[n].path: n++
+  elif fs.is_file(p): return false
+ if n!=std_index.files.len: return false
  par=vpool.start(&std_index.files)
  scratch byte[_VERIFY_BYTES]
  if !par && !_files_same(&std_index.files,scratch[..]): return false
@@ -368,6 +373,8 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  named=op in "x","refs","impact","ownership"
  name=if named: _word(line,&pos) else: ""
  opt=_word(line,&pos)
+ if op=="cost" && opt=="--fn":
+  named=true; name=_word(line,&pos); opt=_word(line,&pos)
  cap=0; bad=false; tests=false; count=false
  if op=="x" && opt in "-b","--bytes":
   cap=str.parse_u64(_word(line,&pos)) !_ { 0 }
@@ -380,7 +387,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    opt=_word(line,&pos)
  elif opt.len>0: bad=true
  if bad || (!named && !(op in "c","s","safety","cost")) || (named && (name.len==0 || name[0]=='-')):
-  _error(out,"expected c | safety | cost | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name | find TERMS...")
+  _error(out,"expected c | safety | cost [--fn Name] | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name | find TERMS...")
   return false
  msg=resolve_inputs(sp,files)
  if msg.len>0 { _error(out,msg); return false }
@@ -389,7 +396,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
   return false
- if op in "c","safety","cost":
+ if !named && (op in "c","safety","cost"):
   out.push(check(op,files))
   return true
  elif op=="s":
@@ -407,7 +414,11 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  if idx=x_map.get(xk_s):
   out.push(x_vals[idx])
   return true
- if op=="impact":
+ if op=="cost":
+  _begin_typed()
+  _=cost.report(&sm,files,&costs,true,out,name)
+  _swap_defaults(ctx,true)
+ elif op=="impact":
   _begin_typed()
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
   else:

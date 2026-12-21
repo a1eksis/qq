@@ -4,7 +4,13 @@ import tys.*
 
 fstr_est(ctx *ast.Ctx, fex ast.Expr) uint:
  est = 0
- for i..fex.c { if ctx.ids[fex.a + i] == ast.NO { est += ctx.strs[fex.b + i].len } else { est += 8 } }
+ for i..fex.c:
+  s=ctx.strs[fex.b+i]
+  if ctx.ids[fex.a+i]==ast.NO { est+=s.len; continue }
+  // Match the seed's minimum reservation for explicit numeric widths.
+  width=8
+  if s.len>=2: width max=fstr.parse_fspec(s)&255
+  est+=width
  if est < 16: 16 else: est
 
 // A nested return can overwrite the return binding before running cleanups.
@@ -82,7 +88,7 @@ emit_a64(g *a64_gen.AGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
    if g.sm.is_ptr(pt) || a64_gen.is_scalar(g.sm, pt): a64_gen.ld64_fp(g, 1, slots[i])
    else: a64_gen.fp_addr(g, 1, slots[i])
    code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
-   if (code & 0x10000) != 0: g.a.mov_imm64(2, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+   if (code & 0x10000) != 0: g.a.mov_imm64(2, fstr.fspec_arg(code))
   a64_gen.ld64_fp(g, 0, tgt_s); bi = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi, pfid, 0, false)
  if need_alias:
   a64_gen.ld64_fp(g, 5, al_s); j_end = g.a.reserve()
@@ -157,7 +163,7 @@ emit_x64(g *x64_gen.XGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
    if g.sm.is_ptr(pt) || x64_gen.is_scalar(g.sm, pt): x64_gen.ld64_fp(g, r1, slots[i])
    else: x64_gen.fp_addr(g, r1, slots[i])
    code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
-   if (code & 0x10000) != 0: g.a.mov_ri64(r2, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+   if (code & 0x10000) != 0: g.a.mov_ri64(r2, fstr.fspec_arg(code))
   x64_gen.ld64_fp(g, r0, tgt_s); p1 = g.a.call_rel32(); g.a.add_fix(x64_asm.FX_FN, p1, pfid)
  if need_alias:
   x64_gen.ld64_fp(g, x64_asm.RAX, al_s); g.a.test_(x64_asm.RAX, x64_asm.RAX); j_end = g.a.jcc_rel32(x64_asm.CC_E)
@@ -241,7 +247,7 @@ emit_wasm(g *wasm_gen.WGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
    if g.sm.is_ptr(pt) || wasm_gen.is_scalar(g.sm, pt): wasm_gen.ld_fp(g, slots[i])
    else: wasm_gen.fp_addr(g, slots[i])
    code = fstr.parse_fspec(g.sm.ctx.strs[fex.b + i])
-   if (code & 0x10000) != 0: wasm_enc.i64c(&g.b, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
+   if (code & 0x10000) != 0: wasm_enc.i64c(&g.b, fstr.fspec_arg(code))
   wasm_gen.call_fn(g, pfid)
  if need_alias:
   wasm_gen.ld_fp(g, al_s); wasm_enc.op(&g.b, wasm_enc.I32_WRAP); wasm_gen.begin_if(g, wasm_enc.VOID)
@@ -312,7 +318,7 @@ _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
    if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    interp_rt.wr_u64(vm, st, rp); interp_rt.wr_u64(vm, st + 8, ls.len); av = st
   ab2 = vm.astack.len; vm.astack.push(av); argc = 1
-  if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code, vm.sm.is_signed(vm.sm.einfo[pe].ty))); argc = 2 } }
+  if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code)); argc = 2 } }
   interp.call_fn(vm, pfid, target, ab2, argc, 0); vm.astack.len = ab2; vm.sp = msp
   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
  if aliased:

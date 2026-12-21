@@ -1,16 +1,51 @@
-# qq v0.8.7
+# qq v0.8.8
 
-> Statically typed systems language for coding agents. Start with one guide, then query the compiler.
+> qq is an experimental systems programming language for coding agents. The goal is to spend less time and fewer tokens getting to tested code. [Source](https://github.com/a1eksis/qq) · [Apache-2.0](LICENSE)
 
-- [ai.txt](ai.txt) — syntax, types, common errors, tested program, std index
-- [SKILL.md](skills/qq/SKILL.md) — CLI, fixes, effects, borrowing, cleanup
-- [std/](std/) — `qq find Reader.take --json`, `qq x Reader.take -b 512 std/bytes` (UTF-8 bytes), `qq ownership Reader.take --json std/bytes` (returns a view of `self.src`)
-- [SPEC.md](SPEC.md) — language rules, targets, builtins, safety limits
-- [STABILITY.md](STABILITY.md) — JSON schemas, diagnostic codes, exit statuses, `qq serve`
+## Would qq fit this project?
+
+Try qq for a parser, a CLI, a native library with a C interface or a WebAssembly component. The compiler checks ownership, borrowing and effects. There’s no garbage collector or lifetime syntax. You can ask the compiler which inputs a result borrows, which callers a change affects and which tests exercise a function.
+
+Check [target and library support](SPEC.md#compilers--targets) for the actual deployment first. The language is still changing. Pin the compiler and `std/` together. If the project needs a particular SDK, an existing package or a stable ABI, verify that requirement before choosing qq.
+
+## Try a small parser
+
+Save this as `frame.qq`. It reads a two-byte big-endian length and borrows the payload. An incomplete frame returns `short`.
+
+```qq
+payload(packet str) str!short:
+ r=bytes.reader(packet)
+ n=r.u16_be()?
+ r.take(n)?
+
+test "read a length-prefixed payload":
+ assert(payload("\x00\x02ok")?=="ok")
+```
+
+With the self-hosted compiler, run `qq t frame.qq` and `qq ownership payload --json frame.qq`. Expect one passing test and `"return_from":["packet"]`. Try adding a test for a truncated packet. [The full example](examples/frames.qq) handles chunks arriving across a ring buffer boundary.
+
+## One comparison
+
+Four programs extracted five links and five form fields from the same 995-byte HTML page. All produced [matching JSON](bench/links/fixture.json). Median in-memory parse and JSON time on macOS arm64, then whole-file `o200k_base` tokens, including qq’s two tests.
+
+- [qq](bench/links/links.qq) — 1.33 µs, 1,217 tokens
+- [Rust](bench/links/links.rs) — 3.81 µs, 2,662 tokens
+- [Go](bench/links/links.go) — 7.12 µs, 2,013 tokens
+- [Python](bench/links/links.py) — 117.62 µs, 1,036 tokens
+
+The programs use different parsers. Rust started and processed a single file fastest. [Method, versions and results](bench/links/README.md#results) include HTTP and memory measurements. Source counts exclude prompts, tool output and retries.
+
+For a decision, try one representative task in qq and the current language against the same acceptance tests. Include setup, failed attempts and repairs. Report what worked, what blocked you and whether a larger trial is worth it.
+
+## Write qq
+
+- [Cheatsheet](ai.txt) — one working program, language rules, standard library and commands
+- [Agent skill](skills/qq/SKILL.md) — edit and verify a project with the compiler
+- [Specification](SPEC.md) and [stability](STABILITY.md) — targets, safety limits, diagnostic codes and JSON contracts
+- [Standard library](std/) — `qq find "borrowed substring"` and `qq std bytes`
 
 ## Source checkout
 
-- [README](README.md) — goals and first run. [Contributing](CONTRIBUTING.md) — bootstrap, tests, runnable examples
-- [Attempt scoring](bench/README.md#source-cost-per-verified-solution) — first-pass success and repair tokens. [Authoring friction](bench/agent_cost/friction.md) — failures and workarounds
-- [Shared tasks](bench/README.md#shared-tasks) — source size and runtime. [Historical measurements](bench/agent_cost/RESULTS.md) — v0.7.4
-- [Links benchmark](bench/links/README.md) — HTML extraction, JSON output, HTTP
+- [First run](README.md) and [build guide](CONTRIBUTING.md)
+- [Shared tasks](bench/README.md#shared-tasks), [attempt scoring](bench/README.md#source-cost-per-verified-solution) and [historical results](bench/agent_cost/RESULTS.md)
+- [Mistakes and fixes](bench/agent_cost/friction.md)

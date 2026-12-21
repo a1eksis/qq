@@ -1,7 +1,7 @@
-/// RFC 4180 streaming CSV parser, owned zero-copy `Row`/`Table`, and writer.
-/// Zero `trust`, zero `uses mem`. Unquoted and unescaped quoted fields borrow
-/// directly from `src` with zero heap allocation; doubled `""` quotes unescape
-/// into a reusable `str.Buf`.
+/// RFC 4180 streaming CSV parser and writer with reusable `Row` and indexed `Table`.
+/// Zero `trust`, zero `uses mem`. Unquoted and unescaped quoted fields borrow `src` without copying.
+/// Doubled `""` quotes unescape into a reusable `str.Buf`.
+/// Rows and tables own their offsets and decoded bytes. Keep `src` alive while reading either.
 
 import std/str
 import std/vec
@@ -32,43 +32,53 @@ reader(src str,delim byte = ',') Reader: Reader{=src delim}
 /// Single field returned by `Reader.next_field`. `end_row` is true on the last field of a row.
 struct Field: val str, end_row bool
 
-/// Reusable single-row buffer for `Reader.next_row` (zero per-row heap allocation).
+/// Reusable buffer for `Reader.next_row`. Allocates only when cell or scratch storage grows.
 struct Row:
  src str
  scratch str.Buf
  cells vec.Vec<_Cell>
 
+/// Creates an empty row whose cell and text buffers can be reused by `next_row`.
 row_new() Row: Row{scratch=str.buf_new() cells=vec.new<_Cell>()}
+/// Counts fields in the current row, including empty fields.
 Row.len() uint: cells.len
+/// Borrows field `i` until the row is reused or closed. A missing field returns `none`.
 Row.at(i uint) ?str: if i<cells.len: _cell_at(src,&scratch,cells[i]) else: none
+/// Borrows field `i` until the row is reused or closed. Requires `i < len()`.
 Row.get(i uint) str { assert(i<cells.len); _cell_at(src,&scratch,cells[i]) }
+/// Releases stored offsets and decoded text, leaving the source with its caller.
 Row.close() uses alloc { scratch.close(); cells.close(); src="" }
 
-/// Owned parsed CSV table (borrows `src` for unescaped cells; single `pool` for `""` cells).
+/// Indexed CSV table. Unescaped cells borrow `src`. Decoded cells share one owned buffer.
 struct Table:
  src str
  pool str.Buf
  cells vec.Vec<_Cell>
  row_starts vec.Vec<uint>
 
+/// Counts parsed rows, including a header if present.
 Table.rows() uint: if row_starts.len>0: row_starts.len-1 else: 0
 
+/// Counts fields in row `r`, returning zero for a missing row.
 Table.row_len(r uint) uint:
  if r>=rows(): return 0
  row_starts[r+1]-row_starts[r]
 
+/// Borrows the cell at zero-based row `r` and column `c`, or returns `none` if either is absent.
 Table.at(r,c uint) ?str:
  if r>=rows(): return none
  base=row_starts[r]
  if c>=row_starts[r+1]-base: return none
  _cell_at(src,&pool,cells[base+c])
 
+/// Borrows a cell by zero-based row and column. Both indices must exist.
 Table.get(r,c uint) str:
  assert(r<rows())
  base=row_starts[r]
  assert(c<row_starts[r+1]-base)
  _cell_at(src,&pool,cells[base+c])
 
+/// Releases cell offsets and decoded text. The input remains caller-owned.
 Table.close() uses alloc { pool.close(); cells.close(); row_starts.close(); src="" }
 
 _bad_delim(d byte) bool: d in '"','\n','\r'
@@ -135,7 +145,8 @@ Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
    pos+=if c=='\n': 1 else: 2
    break
 
-/// Reads the next RFC 4180 record into `out` (reusing `out`'s allocations).
+/// Reads the next RFC 4180 record into `out`. Unescaped fields borrow `src`.
+/// Finish using the previous row before reusing `out`.
 /// Returns `false` at EOF; fails `badquote` on malformed quotes or invalid delimiter.
 Reader.next_row(out *Row) bool!badquote uses alloc:
  out.cells.clear(); out.scratch.clear(); out.src=src
@@ -159,27 +170,27 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
   more=_end_quoted(src,&pos,d) !badquote { pos=n; trailing=false; fail badquote }
   trailing=more!=0
   return Field{val=_cell_at(src,scratch,cell) end_row=more==0}
- st=pos
- while pos<n:
-  c=src[pos]
+ st=pos; i=st
+ while i<n:
+  c=src[i]
   if c==d||c=='\n': break
-  if c=='\r'&&pos+1<n&&src[pos+1]=='\n': break
   if c=='"' { pos=n; trailing=false; fail badquote }
-  pos++
- val=src[st..pos]
- if pos==n { trailing=false; return Field{=val end_row=true} }
- c=src[pos]
- if c==d { pos++; trailing=true; return Field{=val end_row=false} }
- pos+=if c=='\n': 1 else: 2
+  i++
+ val=src[st..i]
+ if i<n:
+  pos=i+1
+  if src[i]==d { trailing=true; return Field{=val end_row=false} }
+  if i>st&&src[i-1]=='\r': val=src[st..i-1]
+ else: pos=n
  trailing=false
  Field{=val end_row=true}
 
-/// Streams every row of `src` to `f` reusing a single `Row` buffer (zero per-row heap alloc).
+/// Streams each row of `src` to `f`, reusing one `Row` and growing its buffers only as needed.
 each_row(src str,f Fn(const *Row) void,delim byte = ',')!badquote uses alloc:
  r=reader(src,delim); row=row_new()
  while r.next_row(&row)?: f(&row as const *Row)
 
-/// Parses all RFC 4180 records in `src` into an owned zero-copy `Table`.
+/// Parses all RFC 4180 records into a `Table` that borrows unescaped fields from `src`.
 parse_all(src str,delim byte = ',') Table!badquote uses alloc:
  !_bad_delim(delim) else badquote
  n=src.len; r=reader(src,delim); pool=str.buf_new()
@@ -193,25 +204,37 @@ parse_all(src str,delim byte = ',') Table!badquote uses alloc:
   row_starts.push(cells.len)
  Table{=src pool cells row_starts}
 
+const _ONES=0x0101_0101_0101_0101
+// Subtraction may also flag the next byte. The first hit is exact in little endian.
+_hit(x uint) uint: (x-_ONES)&(~x)
+
 /// Appends one RFC 4180 field to `out`. Quotes the field if `val` contains `delim`, `"`, `\n`, or `\r`.
 write_field(out *str.Buf,val str,delim byte = ',') uses alloc:
- // Short plain fields need one pass. On long fields the bulk scan also finds the first quote to double.
- if val.len<64:
+ q=0
+ if val.len<8:
   needs=false
   for c in val:
    if c==delim||c in '"','\n','\r' { needs=true; break }
   if !needs { out.push(val); return }
- q=str.index_of_byte(val,'"')??val.len
- if val.len>=64&&q==val.len&&str.index_of_byte(val,delim)==none&&str.index_of_byte(val,'\n')==none&&str.index_of_byte(val,'\r')==none:
-  out.push(val); return
+ else:
+  // Overlap the first two blocks so the last ends at val.len.
+  d=(delim as uint)*_ONES; step=(val.len-1)%8+1
+  while q<val.len:
+   b=val[q..q+8]
+   x=b[0]|((b[1] as uint)<<8)|((b[2] as uint)<<16)|((b[3] as uint)<<24)|((b[4] as uint)<<32)|((b[5] as uint)<<40)|((b[6] as uint)<<48)|((b[7] as uint)<<56)
+   m=(_hit(x^d)|_hit(x^(_ONES*'"'))|_hit(x^(_ONES*'\r'))|_hit(x^(_ONES*'\n')))&(_ONES<<7)
+   if m!=0 { q+=ctz(m)>>3; break }
+   q+=step; step=8
+  if q==val.len { out.push(val); return }
  out.push_byte('"')
  i=0
  while q<val.len:
-  if q>i: out.push(val[i..q])
-  out.push("\"\""); i=q+1
-  if i==val.len: break
-  off=str.index_of_byte(val[i..],'"') else break
-  q=i+off
+  if val[q]!='"':
+   off=str.index_of_byte(val[q+1..],'"') else break
+   q+=1+off
+  if q==i: out.push_byte('"') else: out.push(val[i..q+1])
+  out.push_byte('"')
+  q++; i=q
  if i<val.len: out.push(val[i..])
  out.push_byte('"')
 
@@ -273,9 +296,9 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
   elif fcnt==5: assert(fld.val==""&&fld.end_row)
   fcnt++; if fld.end_row: rcnt++
  assert(fcnt==6&&rcnt==3)
- rf2=reader("p,"); f2=0
- while rf2.next_field(&sc)? as fld { if f2==1: assert(fld.val==""&&fld.end_row); f2++ }
- assert(f2==2)
+ rf2=reader("p,\r\nq,"); f2=0
+ while rf2.next_field(&sc)? as fld { if f2 in 1,3: assert(fld.val==""&&fld.end_row); f2++ }
+ assert(f2==4)
  // Streaming each_row + custom TSV & semicolon delimiters.
  tsv="id\tname\tnote\n1\t\"a\tb\"\t\"say \"\"hi\"\"\"\n2\tplain\t\n"
  rc=0; cells=0
@@ -325,6 +348,11 @@ test "csv 10000-row stress":
  assert(n==10000&&qcnt==200)
  t=parse_all(buf.as_str())?
  assert(t.rows()==10000&&t.get(0,2)=="note, \"0\""&&t.get(9999,0)=="9999"&&t.get(9999,2)=="active")
+
+test "csv writer appends and doubles adjacent quotes across blocks":
+ out=str.buf_with_cap(3); out.push("id;")
+ write_row(&out,["1234567\"\"abcdefgh","é1234\"#","x;y"],';')
+ assert(out.as_str()=="id;\"1234567\"\"\"\"abcdefgh\";\"é1234\"\"#\";\"x;y\"\n")
 
 test "csv writer distinguishes one empty field from a blank record":
  out=str.buf_new()

@@ -179,7 +179,7 @@ struct Decl:
 struct Mod:
  name str
  file, imp_s, imp_n, decl_s, decl_n uint
- is_std bool
+ is_std,sdk_fallback bool
 
 struct TyExpr:
  kind, a, b, c uint
@@ -205,6 +205,25 @@ struct Pat:
  neg2, incl, dot, is_bool bool
  b_s, b_n uint
 
+// Bias signed endpoints into unsigned order before clipping to the scrutinee domain.
+// Returns (low bits, inclusive span, mode). Mode 0 is empty, 1 tests x-low <= span, 2 is full.
+Pat.range_bounds(signed bool) (uint,uint,uint):
+ bias=if signed: 1<<63 else: 0
+ limit=~bias
+ if (!neg && ival>limit) || (neg2 && ival2>bias): return (0,0,0)
+ lo=if !neg: bias+ival elif ival>bias: 0 else: bias-ival
+ hi=~0
+ // An exclusive upper bound above the domain still includes its last value.
+ if neg2 || ival2<=limit:
+  hi=if neg2: bias-ival2 else: bias+ival2
+  if !incl:
+   if hi==0: return (0,0,0)
+   hi--
+ if lo>hi: return (0,0,0)
+ span=hi-lo
+ if span==~0: return (0,0,2)
+ (lo^bias,span,1)
+
 struct MatchArm:
  p_s, p_n, b_s, b_n, line, col uint
 
@@ -215,6 +234,7 @@ struct CatchArm:
 struct CallArg:
  name str
  has_name, is_def bool
+ next word // Byte where the next argument starts, including space after a comma. Zero if absent.
  val uint
 
 struct LitField:
@@ -255,7 +275,7 @@ struct Diag:
  fix_kind, fix_at uint // original source byte offset
  fix_arg str
  suggest_end uint // nonzero only for a proposed name, never automatic
- mutation SourceLoc // line zero when no invalidation site is known
+ mutation,binding SourceLoc // line zero when the site is unknown
 
 struct DefaultCall: id,start,n uint
 
@@ -289,7 +309,7 @@ struct Ctx:
  fix_index map.U64Map
  original_calls Vec<DefaultCall>
  parsed_exprs,errs uint
- silent, quiet bool
+ silent, quiet, sdk_hint bool
  editor_single_file bool
 
 ctx_new() Ctx uses alloc:
@@ -338,12 +358,23 @@ print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
  if d.file < ctx.files.len: io.eprint(ctx.files[d.file].path) else: io.eprint("<input>")
  if d.code.len > 0: io.eprintln(f":{d.line}:{d.col}: error[{d.code}]: {d.msg}")
  else: io.eprintln(f":{d.line}:{d.col}: error: {d.msg}")
- m=d.mutation
- if m.line!=0 && m.file<ctx.files.len:
+ for i,m in [d.mutation,d.binding]:
+  if m.line==0 || m.file>=ctx.files.len: continue
+  note=if i==0: "borrow invalidated here" else: "view declared here"
   io.eprint(ctx.files[m.file].path)
-  io.eprintln(f":{m.line}:{m.col}: note: borrow invalidated here")
+  io.eprintln(f":{m.line}:{m.col}: note: {note}")
 
-err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0, mutation ?SourceLoc=none) uses alloc mem io:
+// A missing prelude can precede thousands of errors in the SDK itself.
+_fallback_error(ctx const *Ctx,d Diag) bool:
+ if d.file<ctx.mods.len && ctx.mods[d.file].sdk_fallback: return d.code!="E001"
+ if d.code!="E102": return false
+ if d.msg=="unknown generic type 'Vec'":
+  for m in ctx.mods: if m.sdk_fallback && m.name in "vec","std_vec": return true
+ elif d.msg=="unknown type 'Buf'":
+  for m in ctx.mods: if m.sdk_fallback && m.name in "str","std_str": return true
+ false
+
+err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0, mutation ?SourceLoc=none, binding ?SourceLoc=none) uses alloc mem io:
  ctx.errs++
  if ctx.silent: return
  if code.len > 0 && (fix_kind != FX_NONE || code == "E020"):
@@ -355,7 +386,10 @@ err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint,
   for i in first..ctx.diags.len:
    e = &ctx.diags[i]
    if e.fix_kind == fix_kind && e.file == fi && e.fix_at == fix_at && e.code == code && e.fix_arg == fix_arg && (fix_kind != FX_NONE || (e.line == ln && e.col == col)): return
- d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end mutation=mutation ?? SourceLoc{}}
+ d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end mutation=mutation ?? SourceLoc{} binding=binding ?? SourceLoc{}}
+ if !ctx.sdk_hint && _fallback_error(ctx,d):
+  d.msg=pool.join2(&ctx.sp,msg," (SDK fallback in use. Set QQ_STD to the std directory of a trusted matching qq SDK.)")
+  ctx.sdk_hint=true
  ctx.diags.push(d)
  if !ctx.quiet: print_diag(ctx, d)
 

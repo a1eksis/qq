@@ -63,6 +63,54 @@ fn check_json_reports_load_failures_and_separates_timings() {
 }
 
 #[test]
+#[cfg(unix)]
+fn init_quotes_the_manifest_name() {
+    let dir = TempDir::new("init_name");
+    let name = "山 \"#\"\\n\t\n\x1f\x7f";
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0).args(["init", name]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let text = std::fs::read_to_string(dir.0.join(name).join("qq.toml")).unwrap();
+    assert!(text.starts_with("name = \"山 \\\"#\\\"\\\\n\\t\\n\\u001f\\u007f\"\n"), "{text}");
+}
+
+#[test]
+fn quoted_manifest_paths_select_entry_and_imports() {
+    let dir = TempDir::new("quoted_paths");
+    dir.write("app#1/start.qq", "import leaf\nmain() uint: leaf.get()\n");
+    dir.write("code#1=app/leaf.qq", "get() uint: 7\n");
+    for header in [
+        r#""src_dir" = 'code#1=app' # source
+"entry" = "app#1/start.qq""#,
+        r#""s\u0072c" = "code\U000000231=app"
+entry = 'app#1/start.qq' # entry"#,
+    ] {
+        dir.write("qq.toml", &format!("{header}\n[deps]\nsrc = 'ignored'\n"));
+        let r = Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0).arg("check").output().unwrap();
+        assert!(r.status.success(), "{header}: {}", String::from_utf8_lossy(&r.stderr));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn manifest_paths_do_not_follow_links() {
+    let dir = TempDir::new("linked_paths");
+    let main = dir.write("app/main.qq", "main() uint: 7\n");
+    std::os::unix::fs::symlink("app", dir.0.join("src")).unwrap();
+    for (header, valid) in [
+        ("entry = 'app/main.qq'\nsrc = 'app'", true),
+        ("entry = 'app/main.qq'", false),
+        ("src = 'app'", false),
+        ("entry = 'app/main.qq'\nsrc = 'src'", false),
+        ("entry = 'src/main.qq'\nsrc = 'app'", false),
+        ("entry = 'app/main.qq'\nsrc = 'app'\nstd = 'src'", false),
+    ] {
+        dir.write("qq.toml", header);
+        assert_eq!(check_dir_json(&dir, &main, CheckOpts::default()).0, valid, "{header}");
+    }
+}
+
+#[test]
 fn nested_relative_input_uses_project_manifest() {
     let project = TempDir::new("relative_manifest");
     project.write("qq.toml", "src = \"lib\"\nentry = \"tests/nested/example.qq\"\n");

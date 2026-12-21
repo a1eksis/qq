@@ -1,43 +1,85 @@
 use super::*;
 
 impl Checker<'_> {
-    // A single forwarding call can name one buffer through its receiver or
-    // any argument. Keep this proof local to the active loop reservation.
-    pub(in super::super) fn iter_forward(&self, a: &Arena, id: Option<ExprId>, key: u32) -> Option<usize> {
+    // A forwarding helper may issue several calls, all through the same
+    // parameter and buffer field. Only narrow an active loop reservation.
+    pub(in super::super) fn iter_forward(&self, a: &Arena, mut id: Option<ExprId>, key: u32) -> Option<usize> {
         if id.is_some_and(|p| !self.is_local_expr(p)) { return None; }
-        let call = ExprId(key ^ (1 << 30));
-        let fid = match *self.expr_res.get(&call)? {
+        let mut call = ExprId(key ^ (1 << 30));
+        let mut fid = match *self.expr_res.get(&call)? {
             ExprRes::MethodCall { func, recv } if Some(recv) == id => func,
             ExprRes::Fn(f) if self.fns[f.0 as usize].recv.is_some() == id.is_none() => f,
             _ => return None,
         };
-        let f = &self.fns[fid.0 as usize];
-        if f.ret != self.types.void || f.has_trust || f.has_arena_trust { return None; }
-        let Stmt::Expr(body) = *self.single_body(a, fid)? else { return None };
-        let Expr::Call { args, .. } = a.get_expr(body).0 else { return None };
-        let mut field = match *self.expr_res.get(&body)? {
-            ExprRes::MethodCall { recv, .. } => Some(recv),
-            ExprRes::Fn(g) if self.fns[g.0 as usize].recv.is_none() => None,
+        // A wrapper has just one successor. Doubling checkpoints catch short cycles early.
+        let mut checkpoint = None;
+        'chain: for step in 1..=self.fns.len() {
+            if checkpoint == Some(fid) { return None; }
+            if step.is_power_of_two() { checkpoint = Some(fid); }
+            let f = &self.fns[fid.0 as usize];
+            if f.ret != self.types.void || f.has_trust || f.has_arena_trust { return None; }
+            let (actual, _, req, ens, body) = self.fn_bodies.get(fid.0 as usize)?;
+            if *actual != fid || !req.is_empty() || !ens.is_empty() { return None; }
+            let checked = (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 == 0;
+            if !checked && (step > 1 || body.len() > 1) { return None; }
+            let mut root = f.recv.map(|_| "self");
+            for (name, ty, _) in &f.params {
+                if self.iter_scalar(*ty) { continue; }
+                if root.is_some() || *ty == NO_TY || !matches!(self.types.get(*ty), Ty::Ptr { .. }) { return None; }
+                let arg = self.actual(a, call, fid, name)?;
+                if arg != id? && !matches!(a.get_expr(arg).0, Expr::AddrOf(v) if Some(*v) == id) { return None; }
+                root = Some(name.as_str());
+            }
+            let root = root?;
+            let mut slot = None;
+            for &sid in body {
+                let Stmt::Expr(inner) = *a.get_stmt(sid).0 else { return None };
+                if body.len() > 1 && self.expr_ty[inner.0 as usize] != self.types.void { return None; }
+                let (g, target) = self.iter_operand(a, inner)?;
+                let callee = &self.fns[g.0 as usize];
+                if checked && body.len() == 1 && callee.is_private && target.map_or(
+                    f.recv.is_some() && callee.recv.is_some(),
+                    |v| matches!(self.expr_res.get(&v), Some(ExprRes::Local(n)) if n == root),
+                ) {
+                    (call, fid, id) = (inner, g, target);
+                    continue 'chain;
+                }
+                let mut field = target?;
+                if callee.recv.is_none() {
+                    let Expr::AddrOf(v) = *a.get_expr(field).0 else { return None };
+                    field = v;
+                }
+                if !self.numeric_storage(field, true) { return None; }
+                let next = if f.recv.is_some() { self.direct_self_slot(a, field)? } else {
+                    let Expr::Field { base, .. } = *a.get_expr(field).0 else { return None };
+                    if !matches!(self.expr_res.get(&base), Some(ExprRes::Local(n)) if n == root) { return None; }
+                    let ExprRes::FieldAccess(_, s) = *self.expr_res.get(&field)? else { return None };
+                    s
+                };
+                if slot.replace(next).is_some_and(|prev| prev != next) { return None; }
+            }
+            return slot;
+        }
+        None
+    }
+
+    fn iter_scalar(&self, ty: TyId) -> bool {
+        ty != NO_TY && matches!(self.types.get(ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str)
+    }
+
+    fn iter_operand(&self, a: &Arena, call: ExprId) -> Option<(FnId, Option<ExprId>)> {
+        let Expr::Call { args, .. } = a.get_expr(call).0 else { return None };
+        let (fid, mut target) = match *self.expr_res.get(&call)? {
+            ExprRes::MethodCall { recv, func } => (func, Some(recv)),
+            ExprRes::Fn(g) => (g, None),
             _ => return None,
         };
-        let scalar = |ty| ty != NO_TY && matches!(self.types.get(ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str);
         for arg in args {
-            if let Expr::AddrOf(inner) = *a.get_expr(arg.value).0 && field.is_none() {
-                field = Some(inner);
-            } else if super::super::fstr::may_exit(a, arg.value) || !scalar(self.expr_ty[arg.value.0 as usize]) { return None; }
+            if target.is_none() && self.fns[fid.0 as usize].recv.is_none() && self.is_ty(arg.value, |t| matches!(t, Ty::Ptr { .. })) {
+                target = Some(arg.value);
+            } else if super::super::fstr::may_exit(a, arg.value) || !self.iter_scalar(self.expr_ty[arg.value.0 as usize]) { return None; }
         }
-        let field = field?;
-        if !self.numeric_storage(field, true) { return None; }
-        if f.recv.is_some() {
-            if !f.params.iter().all(|p| scalar(p.1)) { return None; }
-            return self.direct_self_slot(a, field);
-        }
-        let Expr::Field { base, .. } = *a.get_expr(field).0 else { return None };
-        let ExprRes::FieldAccess(_, slot) = *self.expr_res.get(&field)? else { return None };
-        let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
-        if !self.is_ty(base, |ty| matches!(ty, Ty::Ptr { .. })) || !f.params.iter().all(|p| &p.0 == name || scalar(p.1)) { return None; }
-        let arg = self.actual(a, call, fid, name)?;
-        (arg == id? || matches!(a.get_expr(arg).0, Expr::AddrOf(v) if Some(*v) == id)).then_some(slot)
+        Some((fid, target))
     }
 
     // Reserve the container for the loop, then bind the element like an indexed read.
@@ -89,13 +131,15 @@ impl Checker<'_> {
             };
             for (k, v) in lp.vars.into_iter().enumerate() {
                 if let Some(vn) = v {
-                    let (vid, owners) = if let Some(c) = lp.cond {
-                        self.bind_condition(arena, c, vn, sum, sc, &mut ls)
+                    let (esc, alias) = (k == 0 && v0e, k == 0 && v0pa);
+                    let vid = if let Some(c) = lp.cond {
+                        self.bind_condition(arena, c, (vn, esc, alias), sum, sc, &mut ls)
                     } else {
                         let v = sc.def_var((6 + k as u32, lp.sid.0), vn);
-                        (v, if k == 0 { lp.v0_owners.clone() } else { Default::default() })
+                        let owners = if k == 0 { lp.v0_owners.clone() } else { Default::default() };
+                        ls.bind(v, esc, alias, owners);
+                        v
                     };
-                    ls.bind(vid, k == 0 && v0e, k == 0 && v0pa, owners);
                     if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { self.note_const_view(vid, ty, &mut ls); }
                 }
             }

@@ -243,23 +243,23 @@ impl Checker<'_> {
         if sc.seen_e123.insert(id.0) { self.diags.error("E123", span, msg); }
     }
 
-    pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String, mutation: Option<Span>) {
-        if sc.seen_e130.insert(key) {
-            self.diags.error("E130", span, msg);
-            self.diags.items.last_mut().unwrap().mutation = mutation;
-        }
-    }
-
     pub(super) fn emit_e132(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String) {
         if sc.seen_e132.insert(key) { self.diags.error("E132", span, msg); }
     }
 
+    pub(super) fn emit_e133(&mut self, span: Span, kind: &str, name: &str, ty: TyId) {
+        let ty = self.types.display(ty);
+        self.diags.error("E133", span, format!(
+            "uninitialized {kind} '{name}' contains non-null pointer, interface, or fn pointer '{ty}'"));
+    }
+
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
-        self.invalidate_field(sc, st, (owner, None), skip, key, span, None, false, None);
+        self.invalidate_field(sc, st, (owner, None), skip.map(|v| (v, None)), key, span, None, false, None);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot, skip: Option<VarId>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
+    pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot,
+        writer: Option<(VarId, Option<VarId>)>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
         let via = arg.map(|a| a.0);
         if let Some(&(_, readonly)) = sc.match_owners.iter().find(|(v, _)| *v == owner) {
             if readonly && self.seen_e114.contains(&(key & !(1 << 30))) { return; }
@@ -273,16 +273,18 @@ impl Checker<'_> {
             self.emit_e132(sc, key, span, format!("cannot mutate '{on}' while computing an index or pointer offset"));
         }
         if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
+        sc.auto.string_records.remove(&owner);
         if st.borrows.is_empty() { return; }
-        let sp = owner & SLICE_PARAM != 0;
+        let (sp, raw) = (owner & SLICE_PARAM != 0, owner & !(SLICE_PARAM | ROW_TABLE));
         if sp && via.is_some_and(|t| self.copied_pointer(t)) { return; }
-        let raw = owner & !(SLICE_PARAM | ROW_TABLE);
+        let mut chain = None;
         st.independent.remove(&owner);
         for (&s, owners) in &st.borrows {
-            if s == owner || s == raw || skip == Some(s) || !owners.contains(&owner) || (sp && !st.reads_const_view(s, owner)) { continue; }
-            if let Some(a) = skip {
+            if s == owner || s == raw || !owners.contains(&owner) || (sp && !st.reads_const_view(s, owner)) { continue; }
+            if let Some((a, guard)) = writer {
+                if s == a || guard == Some(s) { continue; }
                 let ctx = arg.map(|(_, arena, sum)| (arena, sum, &*st));
-                if st.separate_storage(a, s, true) || self.separate_slices(sc, a, s, key, ctx) { continue; }
+                if st.separate_storage(a, s, true) || self.separate_slices(sc, a, s, key, ctx, &mut chain) { continue; }
             }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
             record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
@@ -300,11 +302,11 @@ impl Checker<'_> {
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, target: ExprId, key: u32, span: Span) {
-        self.invalidate_via(arena, sum, sc, st, (target, None), key, span);
+        self.invalidate_via(arena, sum, sc, st, (target, None, false), key, span);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg): (ExprId, Option<TyId>), key: u32, span: Span) {
+    pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg, views): (ExprId, Option<TyId>, bool), key: u32, span: Span) {
         let assignment = key == target.0 | (1 << 30);
         let expr = arena.get_expr(target).0;
         let indexed = if assignment && let Expr::Index { base, .. } = *expr { Some(base) } else { None };
@@ -312,7 +314,7 @@ impl Checker<'_> {
             if let Some(base) = indexed && !sc.iter_owners.is_empty() && !st.pointers.is_empty() {
                 self.check_iter_alias(arena, base, sc, st, key, span);
             }
-            self.retire_split(sc, target);
+            self.retire_views(sc, target);
             if !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
         } else if matches!(expr, Expr::Field { .. }) || self.pointer_alias(target, sc, st) {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
@@ -347,12 +349,12 @@ impl Checker<'_> {
             if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
                 let vid = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn));
-                if let Some(v) = vid { self.invalidate_vid_deep(sc, st, (v, None), (derefed, None, None), key, span); }
+                if let Some(v) = vid { self.invalidate_vid_deep(sc, st, (v, None), (derefed, None, None, false), None, key, span); }
                 return;
             }
             if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
-                if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, (v, None), (derefed || via_idx, None, None), key, span); }
+                if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, (v, None), (derefed || via_idx, None, None, false), None, key, span); }
                 return;
             }
             let mut write_item = |id: ExprId| {
@@ -375,7 +377,11 @@ impl Checker<'_> {
                             && self.vec_buf_elem(et).is_none() {
                             st.invalidate_param_views(Some(v), None);
                         }
-                        self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), advance), key, span);
+                        let direct = assignment && matches!(*expr, Expr::Deref(p) if p == target);
+                        let guard = if direct || !sc.auto.guard_views.is_empty() && self.guard_update(sc, sum, target, key) {
+                            Self::write_guard(sc, st, v)
+                        } else { None };
+                        self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), advance, views), guard, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
                     return;
@@ -395,7 +401,7 @@ impl Checker<'_> {
                 Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
-                    let guard = if assignment { self.guard_receiver(sc, target) } else { self.offset_local(arena, sc, target, via) };
+                    let guard = if assignment || self.guard_update(sc, sum, target, key) { self.guard_receiver(sc, target) } else { self.offset_local(arena, sc, target, via) };
                     for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_owner(sc, st, o, guard, key, span); }
                     return;
                 }
@@ -403,10 +409,13 @@ impl Checker<'_> {
         }
     }
 
-    fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, (v, index): IndexRoot, (expand_borrows, via, field): (bool, Option<WriteArg<'_>>, Option<usize>), key: u32, span: Span) {
+    #[allow(clippy::too_many_arguments)]
+    fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, (v, index): IndexRoot,
+        (expand_borrows, via, field, views): (bool, Option<WriteArg<'_>>, Option<usize>, bool), guard: Option<VarId>, key: u32, span: Span) {
         if expand_borrows || st.param_alias.contains(&v) || st.retained.contains(&v) { st.invalidate_param_views(Some(v), Some(span)); }
-        if expand_borrows && let Some(bs) = st.borrows.get(&v).cloned() {
-            for o in bs { self.invalidate_field(sc, st, (o, None), Some(v), key, span, None, false, via); }
+        if expand_borrows && let Some(mut bs) = st.borrows.get(&v).cloned() {
+            if views { bs.retain(|&o| !st.inherited.contains(&(v, o))); }
+            for o in bs { self.invalidate_field(sc, st, (o, None), Some((v, guard)), key, span, None, false, via); }
         }
         self.invalidate_field(sc, st, (v, index), None, key, span, field, false, None);
     }
@@ -486,15 +495,6 @@ impl Checker<'_> {
             if !init[k] && has_nonnull_default(&self.types, self.mod_meta(), fty, &mut Vec::new()) {
                 self.diags.error("E133", span, format!("struct literal '{sname}' omits non-null field '{fnm}'"));
             }
-        }
-    }
-
-    pub(super) fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, mut id: ExprId) {
-        if !self.warn_leaks { return; }
-        while let Expr::Try(x) | Expr::Cast { inner: x, .. } = arena.get_expr(id).0 { id = *x; }
-        if sum.is_owning_expr(&self.types, &self.expr_ty, id) && self.produces_owner(arena, id)
-            && sc.seen_e131.insert(id) {
-            self.diags.warn("E131", arena.get_expr(id).1, "projecting from a temporary owner may leak, bind it for automatic cleanup");
         }
     }
 }

@@ -14,11 +14,17 @@ struct Atomic: v uint
 atomic(v uint) Atomic: Atomic{=v}
 Atomic.load() uint uses sync: _aload(&v)
 Atomic.store(x uint) uses sync: trust { atomic_store(&v,x) }
+/// Atomically adds `x` and returns the previous value.
 Atomic.add(x uint) uint uses sync: _aadd(&v,x)
+/// Atomically subtracts `x` and returns the previous value.
 Atomic.sub(x uint) uint uses sync: _asub(&v,x)
+/// Atomically replaces the value with `x` and returns the previous value.
 Atomic.xchg(x uint) uint uses sync: trust { atomic_xchg(&v,x) }
+/// Atomically compares against `exp` and stores `des` on equality. Always returns the old value.
 Atomic.cas(exp,des uint) uint uses sync: trust { atomic_cas(&v,exp,des) }
+/// Atomically increments the counter and returns its previous value.
 Atomic.inc() uint uses sync: add(1)
+/// Atomically decrements the counter and returns its previous value.
 Atomic.dec() uint uses sync: sub(1)
 
 struct SpinLock: state Atomic
@@ -29,9 +35,11 @@ SpinLock.unlock() uses sync: state.store(0)
 
 struct Once: state Atomic
 once() Once: Once{state=atomic(0)}
+/// Returns true to one initializer. Other callers spin until `finish()` and return false.
 Once.begin() bool uses sync:
  while true { s=state.load(); if s==2: return false; if s==0&&state.cas(0,1)==0: return true }
  false
+/// Marks initialization complete. Call this after `begin()` returns true.
 Once.finish() uses sync: state.store(2)
 
 struct Cancel: v Atomic
@@ -46,12 +54,14 @@ MutexGuard.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as
 mutex() Mutex uses alloc sync: Mutex{h=trust { mutex_new() }}
 Mutex.lock() uses sync { assert(h!=0); trust { mutex_lock(h) } }
 Mutex.unlock() uses sync { assert(h!=0); trust { mutex_unlock(h) } }
+/// Locks the mutex and returns a guard that unlocks it on scope exit.
 Mutex.guard() MutexGuard uses sync { lock(); MutexGuard{mu=self} }
 Mutex._live() bool uses sync: _aload(&h)!=0
 Mutex.close() uses alloc sync { trust { mh=atomic_xchg(&h,0); if mh!=0: mutex_free(mh) } }
 
 struct Cond: h uint
 cond() Cond uses alloc sync: Cond{h=trust { cond_new() }}
+/// Releases the held mutex while waiting, then reacquires it. Recheck the condition on return.
 Cond.wait(m *Mutex) uses sync { assert(h!=0&&m.h!=0); trust { cond_wait(h,m.h) } }
 Cond.signal() uses sync { assert(h!=0); trust { cond_signal(h) } }
 Cond.broadcast() uses sync { assert(h!=0); trust { cond_broadcast(h) } }
@@ -63,6 +73,7 @@ struct RwWriteGuard: rw *RwLock
 RwReadGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.runlock(); rw=0 as *RwLock } } }
 RwWriteGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.wunlock(); rw=0 as *RwLock } } }
 rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond()}
+/// Acquires a read lock after active and waiting writers have cleared.
 RwLock.rlock() uses sync { mu.lock(); if writing||writers_wait>0 { readers_wait++; while writing||writers_wait>0: cv.wait(&mu); readers_wait-- }; readers++; mu.unlock() }
 RwLock.runlock() uses sync { mu.lock(); if readers>0 { readers--; if readers==0&&writers_wait>0: cv.broadcast() }; mu.unlock() }
 RwLock.wlock() uses sync { mu.lock(); writers_wait++; while writing||readers>0: cv.wait(&mu); writers_wait--; writing=true; mu.unlock() }
@@ -77,6 +88,7 @@ SemGuard.close() uses sync { trust { if (sem as uint)!=0 { sem.release(); sem=0 
 semaphore(n uint) Semaphore uses alloc sync: Semaphore{mu=mutex() cv=cond() permits=n}
 Semaphore.acquire() uses sync { mu.lock(); if permits==0 { waiters++; while permits==0: cv.wait(&mu); waiters-- }; permits--; mu.unlock() }
 Semaphore.try_acquire() bool uses sync { mu.lock(); if permits==0 { mu.unlock(); return false }; permits--; mu.unlock(); true }
+/// Returns one permit, saturating at the maximum `uint`, and signals a waiter if present.
 Semaphore.release() uses sync { mu.lock(); if permits<_NO_MASK: permits++; if waiters>0: cv.signal(); mu.unlock() }
 Semaphore.available() uint uses sync { mu.lock(); n=permits; mu.unlock(); n }
 Semaphore.guard() SemGuard uses sync { acquire(); SemGuard{sem=self} }
@@ -84,12 +96,15 @@ Semaphore.close() uses alloc sync { cv.close(); mu.close() }
 
 struct WaitGroup: mu Mutex, cv Cond, count,waiters uint
 waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond()}
+/// Adds `n` to the outstanding count and traps on overflow.
 WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(_NO_MASK-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
 WaitGroup.done() uses sync { mu.lock(); if count>0 { count--; if count==0&&waiters>0: cv.broadcast() }; mu.unlock() }
 WaitGroup.wait() uses sync { mu.lock(); if count>0 { waiters++; while count>0: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
+/// Releases the synchronization objects. Call `wait()` first if work is outstanding.
 WaitGroup.close() uses alloc sync { if !mu._live(): return; mu.lock(); while count==0&&waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
 
 struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint
+/// Creates a reusable barrier for `n` participants. Zero counts as one.
 barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n)}
 Barrier.wait() uses sync { if n<=1: return; mu.lock(); g=gen; count++; if count>=n { count=0; gen++; cv.broadcast() } else { waiters++; while gen==g: cv.wait(&mu); waiters--; if waiters==0: cv.broadcast() }; mu.unlock() }
 Barrier.close() uses alloc sync { if !mu._live(): return; mu.lock(); while waiters>0: cv.wait(&mu); mu.unlock(); cv.close(); mu.close() }
@@ -97,7 +112,9 @@ Barrier.close() uses alloc sync { if !mu._live(): return; mu.lock(); while waite
 struct Thread: h uint
 /// Low-level thread entry point with a raw integer argument. Prefer `par.go` or `par.go_void`.
 spawn(f fn(uint),arg uint) Thread!thread uses mem sync { h=thread_spawn(f,arg); h!=0 else thread; Thread{=h} }
+/// Takes the handle and waits for the thread. Returns zero if the handle was already taken.
 Thread.join() int uses sync { trust { th=atomic_xchg(&h,0); if th==0: 0 else: thread_join(th) } }
+/// Joins the thread and discards the status. Scope exit calls this automatically.
 Thread.close() uses sync: _=join()
 
 struct _CSlot<T>: seq Atomic, val T
@@ -119,6 +136,7 @@ struct Chan<T>:
 
 _oom() uses alloc { p=trust { alloc(_NO_MASK) }; assert((p as uint)==0x10) }
 
+/// Creates a bounded channel for multiple senders and receivers. Zero capacity gives one slot.
 chan<T>(cap uint) Chan<T> uses alloc sync panic:
  c=if cap==0: 1 else: cap
  if c>((~_CLOSED_BIT)/_CSlot<T>.size): _oom()
@@ -126,11 +144,13 @@ chan<T>(cap uint) Chan<T> uses alloc sync panic:
  mk=if (c&(c-1))==0: c-1 else: _NO_MASK
  Chan<T>{slots=sl cap=c mask=mk mu=mutex() not_empty=cond() not_full=cond()}
 
+/// Estimates the number of queued values, capped at channel capacity.
 Chan<T>.len_approx() uint uses sync:
  t=tail.load()&(~_CLOSED_BIT); h=head.load()
  d=if t>=h: t-h else: 0
  if d>cap: cap else: d
 
+/// Reports whether sends have stopped. Queued values may still be available.
 Chan<T>.is_closed() bool uses sync: (tail.load()&_CLOSED_BIT)!=0
 Chan<T>._wake_r() uses sync { mu.lock(); not_empty.broadcast(); mu.unlock() }
 Chan<T>._wake_s() uses sync { mu.lock(); not_full.broadcast(); mu.unlock() }
@@ -212,9 +232,13 @@ Chan<T>._recv(blk bool) ?T uses sync:
    else: pos=head.load()
  none
 
+/// Consumes `val` without waiting for space. A full or closed channel drops it and returns false.
 Chan<T>.try_send(val T) bool uses sync: _send(val,false)
+/// Waits for space and consumes `val`. If the channel closes first, drops it and returns false.
 Chan<T>.send(val T) bool uses sync: _send(val,true)
+/// Takes the next value without waiting. Returns `none` if no value is ready.
 Chan<T>.try_recv() ?T uses sync: _recv(false)
+/// Waits for a value and transfers it to the caller. Returns `none` once closed and drained.
 Chan<T>.recv() ?T uses sync: _recv(true)
 
 Chan<T>._mark_closed() uses sync:
@@ -223,8 +247,10 @@ Chan<T>._mark_closed() uses sync:
   if (t&_CLOSED_BIT)!=0: break
   if tail.cas(t,t|_CLOSED_BIT)==t: break
 
+/// Stops sends and wakes waiters. Receivers can still drain queued values.
 Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock() }
 
+/// Drops unread values and frees storage. Call after other channel users finish.
 Chan<T>.close() uses alloc sync:
  if !mu._live(): return
  _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast()
@@ -285,6 +311,7 @@ _dec_active(p *PoolState) uses sync:
   if (cur&_CLOSED_BIT)!=0 { p.pmu.lock(); if (p.active.sub(1)&(~_CLOSED_BIT))==1: p.pcv.broadcast(); p.pmu.unlock(); return }
   if p.active.cas(cur,cur-1)==cur: return
 
+/// Sets `wait_set` to 1, then waits for `flag.load() == want`. Wake waiters with `wake_all()`.
 Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
  p=state; p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1)
  while flag.load()!=want: p.pcv.wait(&p.pmu)
@@ -297,9 +324,12 @@ PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  ok=jobs._send(Job{=f arg},blk)
  if !ok&&pending.sub(1)==1: _wake_waiters(self)
  _dec_active(self); ok
+/// Queues `f(arg)`, waiting for space. Returns false if the pool is closing.
 Pool.submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,true)
+/// Queues `f(arg)` without waiting for space. Returns false on a full queue or closing pool.
 Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,false)
 
+/// Waits for all pending jobs. A worker waiting on its own pool would wait for itself.
 Pool.wait() uses sync:
  p=state; if p.pending.load()==0: return
  p.pmu.lock(); _=p.waiters.inc()
@@ -307,6 +337,7 @@ Pool.wait() uses sync:
  _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
  p.pmu.unlock()
 
+/// Stops submissions, waits for jobs and waiters, joins the workers and frees the pool.
 Pool.close() uses alloc sync:
  if state as uint==0: return
  state._close()

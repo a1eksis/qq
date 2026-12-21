@@ -27,13 +27,18 @@ _check(sm *tys.Sema,n uint,fixed bool) uses alloc mem io:
  marks=verify.compute_elidable_live(sm.ctx,sm,&live,false,false)
  f=sm.fns[0]
  tail=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
- // Emit only the OR expression. Use frame offset zero and check function 7.
- g=wasm_gen.WGen{sm=sm b=str.buf_new() loc_off=vec.zeros<uint>(f.nlocals) elid=marks chk_idx_fn=7}
- wasm_expr.emit_val(&g,tail.a,ast.NO)
- code=g.b.as_str()
- if fixed:
-  wide=if n==4: "\x35\x00\x00" else: "\x29\x00\x00" // i64.load32_u or i64.load
-  assert(str.ends_with(code,wide)&&!str.contains(code,"\x10\x07"))
- else:
-  assert(str.count(code,"\x10\x07")==n&&str.count(code,"\x31\x00")==n) // call 7, i64.load8_u
+ // Small modules check at each access. Larger modules call a checked load.
+ g=wasm_gen.WGen{sm=sm b=str.buf_new() loc_off=vec.zeros<uint>(f.nlocals) elid=marks chk_idx_fn=7 chk_seq_ld8u_fn=9}
+ for compact in [false,true]:
+  g.chk_seq_ptr_fn=if compact: 8 else: ast.NO
+  g.b.clear()
+  wasm_expr.emit_val(&g,tail.a,ast.NO)
+  code=g.b.as_str()
+  inline=str.count(code,"\x10\x07")
+  helper=str.count(code,"\x10\x09")
+  if fixed:
+   wide=if n==4: "\x35\x00\x00" else: "\x29\x00\x00" // i64.load32_u or i64.load
+   assert(str.ends_with(code,wide)&&inline==0&&helper==0)
+  elif compact: assert(helper==n&&inline==0)
+  else: assert(inline==n&&helper==0&&str.count(code,"\x31\x00")==n) // i64.load8_u
  drop_val(&g)

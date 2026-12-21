@@ -1,0 +1,95 @@
+/// Resolve local names and declaration sites only when reporting diagnostics.
+import ast.*; import safety_state.*; import tys.*
+
+_bind(sc *SCtx,id uint,name str,site ?SourceLoc=none):
+ if id<sc.lid_name.len && sc.lid_name[id].name.len==0:
+  sc.lid_name[id]=LocalName{name,site ?? SourceLoc{}}
+
+_if(sc *SCtx,id uint,site ?SourceLoc=none):
+ sm=sc.sm; ctx=sm.ctx; d=ctx.ifs[id]
+ _expr(sc,d.cond)
+ if d.has_bind: _bind(sc,sm.if_var[id],d.bind,site)
+ _block(sc,d.th_s,d.th_n)
+ for i..d.el_n:
+  eid=d.el_s+i; el=ctx.elifs[eid]
+  _expr(sc,el.cond)
+  if el.has_bind: _bind(sc,sm.elif_var[eid],el.bind)
+  _block(sc,el.b_s,el.b_n)
+ _block(sc,d.eb_s,d.eb_n)
+
+_match(sc *SCtx,value,start,n uint):
+ sm=sc.sm; ctx=sm.ctx
+ _expr(sc,value)
+ for i..n:
+  arm=ctx.arms[start+i]
+  for j..arm.p_n:
+   pat=ctx.pats[arm.p_s+j]; info=sm.pinfo[arm.p_s+j]
+   for k..info.b_n:
+    if k<pat.b_n: _bind(sc,sm.pbinds[info.b_s+k].var_id,ctx.strs[pat.b_s+k])
+  _block(sc,arm.b_s,arm.b_n)
+
+_items(sc *SCtx,start,n uint):
+ for i..n: _expr(sc,sc.sm.ctx.ids[start+i])
+
+_expr(sc *SCtx,id uint):
+ if id==NO: return
+ ctx=sc.sm.ctx; ex=ctx.exprs[id]; k=ex.kind
+ if k==EK_IF: _if(sc,ex.a)
+ elif k==EK_MATCH: _match(sc,ex.a,ex.b,ex.c)
+ elif k==EK_TRUST: _block(sc,ex.a,ex.b)
+ elif k==EK_CATCH:
+  _expr(sc,ex.a)
+  for i..ex.c:
+   arm=ctx.carms[ex.b+i]
+   _block(sc,arm.b_s,arm.b_n)
+ elif k==EK_CALL:
+  _expr(sc,ex.a)
+  for i..ex.ival: _expr(sc,ctx.cargs[ex.d+i].val)
+ elif k in EK_ARRAY,EK_CHAINED: _items(sc,ex.a,ex.b)
+ elif k==EK_FSTR: _items(sc,ex.a,ex.c)
+ elif k==EK_IN { _expr(sc,ex.a); _items(sc,ex.b,ex.c) }
+ elif k==EK_STRUCT:
+  for i..ex.c: _expr(sc,ctx.lfields[ex.b+i].val)
+ elif k==EK_BINARY { _expr(sc,ex.b); _expr(sc,ex.c) }
+ elif k in EK_UNARY,EK_CAST: _expr(sc,ex.b)
+ elif k in EK_ADDROF,EK_DEREF,EK_FIELD,EK_TRY: _expr(sc,ex.a)
+ elif k in EK_INDEX,EK_COALESCE { _expr(sc,ex.a); _expr(sc,ex.b) }
+ elif k==EK_SLICE { _expr(sc,ex.a); _expr(sc,ex.b); _expr(sc,ex.c) }
+
+_block(sc *SCtx,start,n uint):
+ sm=sc.sm; ctx=sm.ctx
+ for i..n:
+  sid=ctx.ids[start+i]; st=ctx.stmts[sid]; k=st.kind; si=sm.sinfo[sid]
+  site=SourceLoc{st.file st.line st.col}
+  if k in SK_DECL,SK_USE:
+   _bind(sc,si.var_id,st.s,site)
+   _expr(sc,if k==SK_USE: st.a else: st.b)
+  elif k==SK_UNPACK:
+   if si.var_id!=NO:
+    for j..si.extra: _bind(sc,sm.tids[si.var_id+j],ctx.strs[st.a+j])
+   _expr(sc,st.c)
+  elif k==SK_ASSIGN:
+   t=ctx.exprs[st.a]
+   if si.is_new && t.kind==EK_IDENT: _bind(sc,si.var_id,t.s,SourceLoc{t.file t.line t.col})
+   _expr(sc,st.a); _expr(sc,st.c)
+  elif k==SK_WHILE:
+   _expr(sc,st.a)
+   if st.flag: _bind(sc,si.var_id,st.s,site)
+   _items(sc,st.e,st.f)
+   _block(sc,st.b,st.c)
+  elif k in SK_FOR_RANGE,SK_FOR_ITER:
+   _expr(sc,st.a); _expr(sc,st.b)
+   _bind(sc,si.var_id,st.s,site)
+   if k==SK_FOR_ITER && st.flag: _bind(sc,si.var2_id,st.s2,site)
+   if k==SK_FOR_RANGE: _expr(sc,st.filter)
+   _items(sc,st.e,st.f)
+   _block(sc,st.c,st.d)
+  elif k==SK_IF: _if(sc,st.a,site)
+  elif k==SK_MATCH: _match(sc,st.a,st.b,st.c)
+  elif k in SK_DEFER,SK_TRUST: _block(sc,st.a,st.b)
+  elif k in SK_EXPR,SK_RETURN,SK_WITH,SK_INCDEC: _expr(sc,st.a)
+  elif k==SK_GUARD:
+   _expr(sc,st.a)
+   if st.b==GK_RETURN: _expr(sc,st.c)
+
+build(sc *SCtx,f FnInfo): _block(sc,f.body_s,f.body_n)

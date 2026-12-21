@@ -4,6 +4,34 @@ from . import ALL_RT_INTERP_PROFILES, Case
 from .slices import _ARRAY, _WRITE, _check
 
 _THREE = "three(x,y,z bytes): x[0]=y[0]+z[0]\n"
+_FOUR = """paint(w,x,y,z bytes):
+ if w.len>0: w[0]=1
+ if x.len>0: x[0]=2
+ if y.len>0: y[0]=3
+ if z.len>0: z[0]=4
+"""
+_FOUR_INLINE = _FOUR + """split(a bytes,i,j,k uint):
+ paint(y=a[j..k],w=a[..i],z=a[k..],x=a[i..j])
+"""
+_FIVE_LIVE = _FOUR + """five(v,w,x,y,z bytes) { v[0]=1; w[0]=2; x[0]=3; y[0]=4; z[0]=5 }
+run(i,j,k,m uint):
+ a byte[5]
+ p=a[..i]; q=a[i..j]; r=a[j..k]; t=a[k..m]; u=a[m..]
+ five(u,r,p,t,q)
+ """
+_METHOD_CHAIN = """struct Counter: n uint
+Counter.paint(w,x,y,z bytes):
+ n++
+ if w.len>0: w[0]=1
+ if x.len>0: x[0]=2
+ if y.len>0: y[0]=3
+ if z.len>0: z[0]=4
+"""
+_METHOD_CUT = _METHOD_CHAIN + """split(a bytes,i,j,k uint):
+ c=Counter{}
+ c.paint(w=a[j..k],z=a[..i],x=a[k..],y=a[i..j])
+ assert(c.n==1)
+"""
 _METHOD = """struct Counter: n uint
 Counter.mix(dst []uint,src const []uint,k uint=1) { n++; dst[0]+=src[0]+n+k }
 run(a []uint,m uint):
@@ -87,10 +115,13 @@ run(a []uint,m uint):
  paint(l,r)
  paint(y=l,x=r)
  paint(a[..m],a[m..])
+ assert(l[0]==23 && r[0]==17)
+ paint(k=m,x=l,y=r)
+ paint(r,l,1,2)
 main():
  a=[1,2,3,4]
  run(a,2)
- assert(a[0]==23 && a[2]==17)
+ assert(a[0]==27 && a[2]==20)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     _check("pair_default_overlap", """paint(x,y bytes,k byte=10): x[0]=y[0]+k
@@ -98,13 +129,15 @@ run(a bytes,m uint): paint(a[..m],a[..m])"""),
     Case(
         "slice_method_pair", "temporal", "run", "pass",
         _METHOD + """c.mix(a[..m],a[m..])
+ c.mix(a[..m],a[m..],1)
  l=a[..m]; r=a[m..]
  c.mix(src=l,dst=r)
- assert(c.n==2 && l[0]==6 && r[0]==12)
+ c.mix(src=r,k=m,dst=l)
+ assert(c.n==4 && l[0]==37 && r[0]==19)
 main():
  a=[1,2,3,4]
  run(a,2)
- assert(a[0]==6 && a[2]==12)
+ assert(a[0]==37 && a[2]==19)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -121,7 +154,10 @@ main():
  assert(c.n==3 && a[0]==12 && a[1]==23)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    _check("method_explicit_third", _METHOD + "c.mix(a[..m],a[m..],1)"),
+    _check("method_scalar_overlap", _METHOD + "c.mix(k=m,src=a[..m],dst=a[..m])"),
+    _check("method_scalar_pivot", _METHOD + "l=a[..m]; m--; c.mix(l,a[m..],1)"),
+    _check("method_scalar_call", "next(p *uint) uint { *p+=1; *p }\n" + _METHOD
+           + "c.mix(dst=a[..m],k=next(&m),src=a[m..])"),
     _check("method_loop_rebind", _METHOD + "l=a[..m]; r=a[m..]; for i..2 { c.mix(l,r); r=l }"),
     _check("method_pointer", _METHOD + "p=&c; p.mix(a[..m],a[m..])"),
     _check("method_owner", _METHOD.replace("Counter.mix", "Counter.close(): _=n\nCounter.mix")
@@ -210,7 +246,15 @@ run(s bytes,m uint): write(s[..next(&m)],s[m..])"""),
     _check("dynamic_three", """three(x,y bytes,n uint): x[0]=y[n]
 run(m uint):
  a byte[4]
- three(a[..m],a[m..],0)"""),
+ three(a[..m],a[m..],0)""", "pass"),
+    _check("dynamic_scalar_options", """struct Options: gain uint
+blend(x,y []uint,k uint,add bool): if add: x[0]+=y[0]*k
+run(a []uint,m uint,opt Options):
+ l=a[..m]; r=a[m..]
+ blend(add=true,x=l,k=opt.gain,y=r)""", "pass"),
+    _check("dynamic_scalar_call", """scale() uint: 2
+blend(x,y []uint,k uint): x[0]+=y[0]*k
+run(a []uint,m uint): blend(a[..m],a[m..],scale())"""),
     _check("dynamic_retained", "keep(x,y bytes) bytes: x\n" + _ARRAY + "_=keep(a[..m],a[m..])"),
     _check("dynamic_record", """struct Row: v uint
 pair(x,y []Row): x[0]=y[0]
@@ -351,4 +395,85 @@ Sink.run(a bytes,i,j uint): take(a[..i],a[i..j],a[j..])"""),
     _check("three_record", """struct Row: v uint
 fill(x,y,z []Row): x[0]=y[0]
 run(a []Row,i,j uint): fill(a[..i],a[i..j],a[j..])"""),
+    Case(
+        "slice_four_order", "temporal", "run", "pass",
+        _FOUR_INLINE + """main():
+ a byte[4]
+ split(a,0,2,2)
+ assert(a[0]==2 && a[2]==4)
+ split(a,1,1,4)
+ assert(a[0]==1 && a[1]==3)
+ i=1; j=2; k=3
+ p=a[..i]; q=a[i..j]; r=a[j..k]; s=a[k..]
+ paint(x=r,z=p,w=s,y=q)
+ assert(p[0]==4 && q[0]==3 && r[0]==2 && s[0]==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "slice_four_reversed", "spatial", "run", "trap:0x05",
+        _FOUR_INLINE + """main():
+ a byte[4]
+ split(a,1,3,2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        _check("four_" + name, _FOUR + "run(a bytes,i,j,k uint):\n " + body)
+        for name, body in (
+            ("overlap", "paint(a[..i],a[i..k],a[j..k],a[k..])"),
+            ("detached", "paint(a[..i],a[i..j],a[k..k],a[k..])"),
+            ("other_base", "b=a[1..]; paint(a[..i],a[i..j],b[j..k],a[k..])"),
+            ("changed_bound", "q=a[i..j]; j--; paint(a[..i],q,a[j..k],a[k..])"),
+        )
+    ],
+    Case(
+        "slice_five_reuse_prefix", "temporal", "run", "pass",
+        _FIVE_LIVE + """assert(p[0]==3 && q[0]==5 && r[0]==2 && t[0]==4 && u[0]==1)
+ paint(t,p,r,q)
+ assert(p[0]==2 && q[0]==4 && r[0]==3 && t[0]==1)
+main(): run(1,2,3,4)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("five_missing_middle", _FIVE_LIVE + "paint(t,p,u,q)"),
+    _check("five_omitted_tail", _FIVE_LIVE + "paint(t,p,r,q)\n _=u.len", "err:E130"),
+    _check("five_inline_bridge", _FIVE_LIVE + "paint(t,p,r,a[i..j])\n _=t.len", "err:E130"),
+    _check("four_branch_rebind", _FOUR + """run(a bytes,i,j,k uint,change bool):
+ p=a[..j]
+ if change: p=a[..i]
+ paint(p,a[i..j],a[j..k],a[k..])"""),
+    Case(
+        "slice_method_chain", "temporal", "run", "pass",
+        _METHOD_CUT + """main():
+ a byte[4]
+ split(a,1,1,4)
+ assert(a[0]==4 && a[1]==1)
+ i=1; j=2; k=3
+ p=a[..i]; q=a[i..j]; r=a[j..k]; s=a[k..]
+ c=Counter{}
+ c.paint(z=p,x=q,w=s,y=r)
+ assert(p[0]==4 && q[0]==2 && r[0]==3 && s[0]==1 && c.n==1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "slice_method_chain_reversed", "spatial", "run", "trap:0x05",
+        _METHOD_CUT + """main():
+ a byte[4]
+ split(a,1,3,2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    *[
+        _check("method_chain_" + name, _METHOD_CUT.replace(old, new))
+        for name, old, new in (
+            ("overlap", "a[..i]", "a[..j]"),
+            ("default", "z bytes)", "z bytes,off uint=0)"),
+            ("trust", " n++", " trust { n++ }"),
+            ("receiver", "n uint", "n uint, data bytes"),
+            ("pointer", " c.paint(", " p=&c; p.paint("),
+        )
+    ],
+    _check("method_chain_mixed", _METHOD_CHAIN + """run(i,j,k uint):
+ a byte[4]
+ p=a[..i]; q=a[i..j]; s=a[k..]
+ c=Counter{}
+ c.paint(p,q,a[j..k],s)
+ _=p.len""", "err:E130"),
 ]

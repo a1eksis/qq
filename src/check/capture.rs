@@ -126,6 +126,7 @@ impl Checker<'_> {
             if sig.fallible || !sig.errs.is_empty() {
                 self.diags.error("E116", span, "cannot convert fallible lambda to closure");
             }
+            for &(_, _, _, kind) in &caps { self.fn_values.retire(kind); }
             let cap_info = caps.into_iter().map(|(n, _, oc, k)| (n.into_string(), oc, k == BindingKind::Receiver)).collect();
             self.expr_res.insert(id, ExprRes::Closure { thunk: fid, captures: cap_info });
         }

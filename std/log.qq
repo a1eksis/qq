@@ -15,11 +15,15 @@ mut _min_lvl = DEBUG
 
 /// Sets/gets the global minimum log level (`DEBUG`..`OFF`).
 set_level(lvl uint) uses mem { _min_lvl=lvl }
+/// Return the global minimum log level, initially DEBUG.
 get_level() uint uses mem: _min_lvl
+/// Check whether the level meets the global minimum and is below OFF.
 enabled(lvl uint) bool uses mem: lvl<OFF&&lvl>=_min_lvl
 
+/// Return the lowercase level name, or "off" for OFF and unknown values.
 level_name(lvl uint) str: match lvl { DEBUG: "debug", INFO: "info", WARN: "warn", ERR: "err", _: "off" }
 
+/// Parse a level ignoring ASCII case, including "warning" and "error", or return none.
 parse_level(s str) ?uint:
  if str.eq_ignore_ascii(s,"debug"): return DEBUG
  if str.eq_ignore_ascii(s,"info"): return INFO
@@ -40,25 +44,37 @@ event(lvl,msg str) Event uses alloc io:
  b.push(",\"msg\":"); json.push_str(&b,msg)
  Event{buf=b}
 
+/// Append a string field, escaping the key and value as JSON.
 Event.ks(k,v str) uses alloc { if buf.len==0: return; _key(&buf,k); json.push_str(&buf,v) }
+/// Append an unsigned integer field as a JSON number.
 Event.ku(k str,v uint) uses alloc { if buf.len==0: return; _key(&buf,k); buf.push_u64(v) }
+/// Append a boolean field as JSON true or false.
 Event.kb(k str,v bool) uses alloc { if buf.len==0: return; _key(&buf,k); buf.push_bool(v) }
+/// Append a signed integer field as a JSON number.
 Event.ki(k str,v int) uses alloc { if buf.len==0: return; _key(&buf,k); buf.push_i64(v) }
+/// Append a number field, writing JSON null for NaN or infinity.
 Event.kf(k str,v f64) uses alloc:
  if buf.len==0: return
  _key(&buf,k)
  if !json.push_f64(&buf,v): buf.push("null")
 
+/// Discard the event and release its buffer without emitting it.
 Event.close() uses alloc: buf.close()
 
+/// Write one JSON line to fd and release the buffer even if the write fails.
 Event.emit_fd(fd int) uses alloc io:
  if buf.len>0&&fd>=0 { buf.push("}\n"); _=io.write_all_fd(fd,buf.as_str()) }
  buf.close()
 
+/// Write the event to stderr as one JSON line and release its buffer.
 Event.emit() uses alloc io: emit_fd(2)
+/// Log a debug message to stderr if DEBUG is enabled.
 debug(msg str) uses alloc io mem { if enabled(DEBUG) { e=event("debug",msg); e.emit() } }
+/// Log an informational message to stderr if INFO is enabled.
 info(msg str) uses alloc io mem { if enabled(INFO) { e=event("info",msg); e.emit() } }
+/// Log a warning to stderr if WARN is enabled.
 warn(msg str) uses alloc io mem { if enabled(WARN) { e=event("warn",msg); e.emit() } }
+/// Log an error to stderr if ERR is enabled.
 err(msg str) uses alloc io mem { if enabled(ERR) { e=event("err",msg); e.emit() } }
 
 test "log NDJSON escaping, non-finite floats, and level filtering":

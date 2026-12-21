@@ -288,6 +288,24 @@ shared_views(sc *SCtx,ty uint) bool uses alloc:
  if ty==NO || !(sm.tys[ty].kind in K_STRUCT,K_ENUM,K_OPT,K_ARRAY): return false
  !sc.sum.is_owning_ty(sm,ty) && safety_util.is_escape_ty0(sm,ty) && !safety_util.contains_mut_ptr0(sm,ty)
 
+// A call through a named pointer to a flat view record can change its
+// descriptors, but its inherited string storage remains read-only.
+view_slot(sc *SCtx,id uint) bool uses alloc:
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.rk!=RK_LOCAL || ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return false
+ inner=sm.tys[ei.ty].a
+ inner!=NO && sm.tys[inner].kind==K_STRUCT && safety_field.copied_row(sm,inner) && shared_views(sc,inner)
+
+// Keep the address and its possible destinations exclusive. Their old
+// string data is still borrowed, so another writer must still conflict.
+read_payloads(sc *SCtx,st *State,id,begin uint) uses alloc:
+ if st.borrows.len==0 || !view_slot(sc,id): return
+ v=sc.sm.einfo[id].r1
+ for e in st.borrows:
+  if e.src!=v || !e.inherited || e.own==v: continue
+  for i in begin..sc.al_grps.len:
+   if sc.al_grps[i].rk==e.own: sc.al_grps[i].is_mut=false
+
 // A copied immutable descriptor stores its backing view, never the address
 // of the record or an inline array. Keep the may-store edge for callers.
 view_setter(sm *Sema,fid,dst,src uint) bool:
@@ -386,11 +404,14 @@ mutate_wrapper(sc *SCtx,st *State,id,fid,pi,key,fi,ln,col uint) uses alloc mem i
  use input=vec.new<PtrPath>()
  _=_inputs(sc,st,id,NO,0,&input)
  slot=_forwarded_slot(sm,fid,pi)
+ // A helper closing through a plain wrapper still needs that argument live.
+ // close_aliases invalidates it after checking the pointee.
+ skip=if ei.rk==RK_LOCAL && sc.sum.closes_slot(fid,pi+1) && !sc.sum.is_owning_ty(sm,ei.ty): ei.r1 else: NO
  for i..input.len:
   e=input[i]
   if slot==NO || slot==e.off:
-   invalidate_owner(sc,st,e.base,NO,key,fi,ln,col)
-   if st.arena.len>0: invalidate_arena_owner(st,e.base,fi,ln,col)
+   invalidate_owner(sc,st,e.base,skip,key,fi,ln,col)
+   if st.arena.len>0: invalidate_arena_owner(st,e.base,fi,ln,col,skip)
 
 // A stored pointer parameter can lack local borrow edges.
 retain_vec_param(sc *SCtx,st *State,dst,v,src uint) uses alloc:

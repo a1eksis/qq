@@ -61,7 +61,12 @@ fn foreign_fields() {
 fn close_and_alias() {
     let dir = TempDir::with_std();
     dir.rejects("wr", "import std/vec\nstruct W: v *vec.Vec<uint>\ndrop_w(w W) uses alloc: w.v.close()\nf() uint uses alloc:\n v = vec.new<uint>()\n drop_w(W{v=&v})\n v.len\n", "E123");
-    dir.rejects("fp", "import std/vec\nnoop(v *vec.Vec<uint>): _ = v.len\nf() uint uses alloc:\n v = vec.new<uint>()\n fp = noop\n fp(&v)\n v.len\n", "E123");
+    dir.accepts("fp", "import std/vec\nnoop(v *vec.Vec<uint>): _ = v.len\nf() uint uses alloc:\n v = vec.new<uint>()\n fp = noop\n fp(&v)\n v.len\n");
+    dir.rejects(
+        "unknown_fp",
+        "import std/vec\nf(fp fn(*vec.Vec<uint>)) uint uses alloc:\n v=vec.new<uint>()\n fp(&v)\n v.len\n",
+        "E123",
+    );
     dir.rejects("df", "import std/vec\nstruct H: v vec.Vec<uint>\nf() uses alloc:\n h = H{v=vec.new<uint>()}\n defer h.v.close()\n h.v.close()\n", "E123");
 
     dir.rejects("rc", "struct S: x uint\nS.add(o *S): x += o.x\nf(c bool):\n a = S{x=1}\n b = S{x=2}\n (if c { &a } else { &b }).add(&a)\n", "E132");
@@ -245,6 +250,7 @@ fn invalidation_location() {
     assert!(json.contains(r#""code":"E130","file":"test.qq","line":10,"col":5"#), "{json}");
     assert!(json.contains("use of 'p' invalidated by mutation of 'x'"), "{json}");
     assert!(json.contains(r#""mutation":{"file":"test.qq","line":6,"col":3}"#), "{json}");
+    assert!(json.contains(r#""binding":{"file":"test.qq","line":4,"col":2}"#), "{json}");
 }
 
 #[test]

@@ -23,11 +23,12 @@ struct DirList: raw str, names vec.Vec<str>
 
 /// Sorts names in byte order. Borrow entries after sorting.
 DirList.sort_names(): names.sort_by(|a,b| str.cmp(*a,*b))
-
+/// Releases the directory listing and invalidates all borrowed names.
 DirList.close() uses alloc { _free_raw(raw); raw=""; names.close() }
 
 /// Line views borrow the buffer owned by the list.
 struct Lines: raw str, items vec.Vec<str>
+/// Releases the file contents and the list of borrowed lines.
 Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
 
 _has_nul(s str) bool: str.index_of_byte(s,0)!=none
@@ -82,19 +83,20 @@ File.size() uint!io uses io:
 /// Closes the file descriptor if open (safe to call multiple times).
 File.close() uses io:
  if fd>=0 { _=close_fd(fd as uint); fd=-1 }
-
 /// Returns file kind without following symlinks (`PK_*` constants).
 path_kind(path str) int uses io: if !_ok_path(path): PK_MISSING else: sys_path_kind(path)
+/// Tests for a regular file without following the final symlink.
 is_file(path str) bool uses io: path_kind(path)==PK_FILE
+/// Tests for a directory without following the final symlink.
 is_dir(path str) bool uses io: path_kind(path)==PK_DIR
+/// Tests whether the final path component is a symbolic link.
 is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
 
 /// Returns the byte length of `path`.
 size(path str) uint!io uses io:
  f=_open_mode(path,0,0) !open: fail io
  f.size()?
-
-/// Reads a file or pipe into reusable storage. Replaces the contents, leaving it empty on error.
+/// Reads a file or pipe into a reusable buffer. Replaces the contents, leaving it empty on error.
 read_into(path str,out *str.Buf)!open|read uses io alloc:
  out.clear()
  f=open(path)?
@@ -169,12 +171,17 @@ _write_file(path,data str,flags uint)!open|write uses io:
 write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?
 /// Appends `data` to `path`, creating it if absent.
 append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
-
+/// Checks whether the path exists. Empty paths and paths containing NUL return false.
 exists(path str) bool uses io: _ok_path(path)&&file_exists(path)
+/// Removes a file or returns `io` if removal fails.
 remove(path str)!io uses io: _ok_path(path)&&remove_file(path)==0 else io
+/// Creates one directory level. Use `mkdir_all` for missing parents.
 make_dir(path str)!io uses io { p=_trim_slash(path); if !_ok_path(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
+/// Requests execute permission for a path, returning `io` on failure.
 make_exec(path str)!io uses io: _ok_path(path)&&chmod_exec(path)==0 else io
+/// Renames `old` to `new` using the host filesystem's replacement rules.
 rename(old str,new str)!io uses io: _ok_path(old)&&_ok_path(new)&&sys_rename(old,new)==0 else io
+/// Removes an empty directory or returns `io` on failure.
 remove_dir(path str)!io uses io: _ok_path(path)&&sys_rmdir(path)==0 else io
 
 /// Resolves canonical absolute path (caller frees `s.ptr as *byte`).

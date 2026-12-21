@@ -85,7 +85,8 @@ impl Checker<'_> {
     }
 
     fn check_ident_call(&mut self, ctx: &mut FnCtx, name: &str, call: &CallSite<'_>) -> TyId {
-        if let Some(lt) = ctx.lookup(name) {
+        if let Some(&(_, lt, kind)) = ctx.local(name) {
+            self.fn_values.note_call(ctx, call.callee, kind);
             if ctx.report { self.expr_res.insert(call.callee, ExprRes::Local(name.to_string())); }
             self.expr_ty[call.callee.0 as usize] = lt;
             return self.check_fn_ptr_call(ctx, lt, call);

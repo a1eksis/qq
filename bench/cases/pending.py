@@ -15,6 +15,7 @@ _STORAGE_FIELDS = """import std/vec
 import std/str
 make(n uint) Vec<uint> uses alloc { v=vec.with_cap<uint>(3); v.push(n); v }
 build() Buf uses alloc { b=str.buf_new(); b.push("ok"); b.push_byte('!'); return b }
+label(i uint) Buf uses alloc { b=str.buf_new(); b.push("prefix-"); b.push_u64(i); b }
 idx(ok bool) uint!bad { ok else bad; 0 }
 send(v Vec<uint>,n uint) uses alloc: assert(v[0]==n)
 probe(ok bool)!bad uses alloc: send(make(1),make(8).len+idx(ok)?)
@@ -31,6 +32,9 @@ main() uses alloc mem:
  assert((read(3) !bad: 0)==3&&closes==1)
  assert(Reply{number(),Payload{build(),vec.new<uint>()}}.code==2&&closes==2)
  assert(make(7).cap==3&&build().len==3&&str.buf_with_cap(5).cap==5)
+ hits=0
+ for i in 0..12 if label(i).len>8: hits++
+ assert(hits==2)
  named=make(4)
  assert(named.len==1&&named.cap==3)
  named.push(9)
@@ -468,6 +472,10 @@ Maker.read() uint uses alloc: Reply{1,build()}.code
 copy(p *Buf) Buf: trust { load(p) }
 read(p *Buf) uint: copy(p).len
 """, check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("m3b_pending_storage_forward", "temporal", "check", "warn:E131", """import std/str
+append(b Buf) Buf uses alloc { b.push_u64(1); b }
+read(b Buf) uint uses alloc: append(b).len
+""", check_flags=("--warn-leaks",), selfhost_strict=True),
     Case("m3b_pending_storage_early_copy", "temporal", "check", "warn:E131", """import std/vec
 make(src *Vec<uint>,ok bool) Vec<uint> uses alloc:
  v=vec.new<uint>()
@@ -496,10 +504,10 @@ main() uses mem panic:
  assert(named.item!=none && closes==6)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("format_argument_order", "temporal", "run", "pass", """mut log=0
-record(n uint) uint uses mem { log=log*10+n; n }
-pair(a,b str) bool uses mem { _=record(4); a=="a2"&&b=="b1" }
+record(n uint) uint: trust { log=log*10+n; n }
+pair(a,b str) bool { _=record(4); a=="a2"&&b=="b1" }
 gate(ok bool) uint!bad uses mem { _=record(6); ok else bad; 5 }
-show(s str,n uint) uint uses mem { _=record(7); assert(s=="x5"&&n==5); s.len }
+show(s str,n uint) uint { _=record(7); assert(s=="x5"&&n==5); s.len }
 trial(ok bool)!bad uses mem alloc: assert(show(f"x{record(5)}",gate(ok)?)==2)
 main() uses io mem alloc:
  assert(pair(b=f"b{record(1)}",a=f"a{record(2)}"))
@@ -509,10 +517,10 @@ main() uses io mem alloc:
  puts(f"{log}")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("format_argument_nested", "temporal", "run", "pass", """mut log=0
-record(n uint) uint uses mem { log=log*10+n; n }
-inner(s str) f64 uses mem { assert(s=="y2"); _=record(3); 3.5 }
+record(n uint) uint: trust { log=log*10+n; n }
+inner(s str) f64 { assert(s=="y2"); _=record(3); 3.5 }
 gate(ok bool) uint!bad uses mem { _=record(4); ok else bad; 5 }
-outer(s str,x f64,n uint) uses mem { assert(s=="x1"&&x==3.5&&n==5); _=record(6) }
+outer(s str,x f64,n uint) { assert(s=="x1"&&x==3.5&&n==5); _=record(6) }
 trial(ok bool)!bad uses mem alloc:
  outer(f"x{record(1)}",inner(f"y{record(2)}"),gate(ok)?)
 main() uses mem alloc:
@@ -523,8 +531,21 @@ main() uses mem alloc:
     Case("format_argument_arity", "temporal", "check", "err:E111", """main() uses io alloc: puts(f"{1}", 2)
 """, must_not_contain_re=r"\bE116\b", selfhost_strict=True),
     Case("format_argument_web", "temporal", "check", "pass", """import std/web
-label(h uint) uses io alloc: web.set_text(web.by_id("v"),f"{h}%")
+label(h uint) uses io alloc:
+ e=web.by_id("v")
+ web.set_text(e,f"{h}%")
+ web.set_attr(e,f"data-{h}",f"{h}")
+ web.set_style(e,"height",f"{h}px")
+ web.fill_text(web.canvas_ctx(e,64,64),f"{h}",0.0,0.0,0)
 """, check_flags=("--warn-leaks",), selfhost_strict=True),
+    Case("format_argument_external", "temporal", "check", "err:E122", """extern "web_set_text" _show(id,p,n word) uses io
+show(s str) uses io: trust { _show(1,(s.ptr as uint) as word,s.len as word) }
+main() uses io alloc: show(f"value {1}")
+""", selfhost_strict=True),
+    Case("format_argument_forwarded", "temporal", "check", "err:E122", """count(s str) uint uses mem: s.len
+measure(s str) uint uses mem: count(s)
+main() uses mem alloc: _=measure(f"value {1}")
+""", selfhost_strict=True),
     Case("format_argument_retained", "temporal", "check", "err:E122", """mut saved=""
 save(s str) uses mem: saved=s
 relay(s str) uses mem: save(s)

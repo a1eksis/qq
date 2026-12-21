@@ -167,12 +167,41 @@ return_flow(fc *FnCtx, ty uint, value uint=NO) uses alloc:
     slot.deny|=(EFF_ENF & (~clos_eff(sm.tys[sm.unwrap_opts(f.ret)]))) as byte
   p=node.next
 
-define_local(fc *FnCtx, name str, ty,value uint) uint uses alloc:
+define_local(fc *FnCtx, name str, ty,value uint, declared bool=false) uint uses alloc:
  lid=fc.define(name,ty)
- if fc.sm.tys[ty].kind==K_CLOSURE:
+ sm=fc.sm
+ if !declared && sm.tys[ty].kind==K_CLOSURE:
   src=_origin(fc,value)
   fc.scopes[fc.scopes.len-1].origin=src.all
+ elif sm.tys[ty].kind==K_FNPTR && value!=NO && fc.report && !fc.in_probe:
+  e=&sm.einfo[value]
+  if e.rk==RK_FNVAL && e.ty==ty && sm.ctx.exprs[value].kind!=EK_LAMBDA:
+   fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
+   sm.fn_targets.set(value,e.r1)
  lid
+
+// A write, address or capture disqualifies the whole binding, including
+// calls already checked before a loop backedge. The next check starts fresh.
+written_or_aliased(fc *FnCtx, idx uint) ScopeVar:
+ sv=fc.scopes[idx]
+ if sv.fn_init!=0 && fc.report && !fc.in_probe: _=fc.sm.fn_targets.remove((sv.fn_init as uint)-1)
+ sv
+
+note_callee(fc *FnCtx, id uint, init word) uses alloc:
+ if !fc.report || fc.in_probe: return
+ if init!=0 && !fc.in_trust && !fc.in_defer && (fc.decl_eff&EFF_MEM)==0:
+  fc.sm.fn_sources.set(id,(init as uint)-1)
+ else: _=fc.sm.fn_sources.remove(id)
+
+// The raw callee stays RK_LOCAL. Only ownership summaries consume this proof.
+exact_callee(sm const *Sema, id,n uint) uint:
+ if sm.fn_sources.len==0 || n>63 || sm.einfo[id].rk!=RK_LOCAL: return NO
+ init=sm.fn_sources.get(id) else return NO
+ fid=sm.fn_targets.get(init) else return NO
+ ty=sm.einfo[id].ty; e=&sm.einfo[init]; f=&sm.fns[fid]
+ if ty==NO || sm.tys[ty].kind!=K_FNPTR || e.rk!=RK_FNVAL || e.r1!=fid || e.ty!=ty: return NO
+ if f.recv!=NO || f.fallible || f.err_n!=0 || f.par_n!=n: return NO
+ fid
 
 check_use(fc *FnCtx, id,fr,to uint, target uint=NO,via word=0,bound uint=NO,returned uint=NO) uses alloc:
  sm=fc.sm

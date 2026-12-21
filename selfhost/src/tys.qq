@@ -24,18 +24,15 @@ BI_TCP_LISTEN = 59; BI_TCP_PORT = 60; BI_TCP_ACCEPT = 61; BI_TCP_CONN = 62; BI_F
 BI_CRC32_U8 = 65; BI_CRC32_U32 = 66; BI_CRC32_U64 = 67; BI_POPCNT = 68; BI_CLZ = 69
 BI_CTZ = 70; BI_BSWAP32 = 71; BI_BSWAP64 = 72; BI_SYS_RANDOM = 73; BI_ASM_U32 = 74; BI_SHA256_BLOCK = 75; BI_DROP_VAL = 76; BI_UMULH = 77; BI_UNIX_MS = 78; BI_COUNT = 79
 
+const _SCALAR_SZ byte[15] = [0, 0, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 16, 16]
+const _SCALAR_AL byte[15] = [1, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 8, 8]
+
 struct Ty: kind, a, b, c uint, flag bool
 struct SField: name str, ty, off uint
-struct SInfo:
- module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint
- name, orig_name str
- is_mono, is_packed bool
+struct SInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, f_s, f_n, size, align uint, name, orig_name str, is_mono, is_packed bool
 struct VField: name str, ty, off uint
 struct VInfo: name str, f_s, f_n uint
-struct EInfo:
- module, orig_mod, orig_s, orig_n, decl_idx, sub_s, v_s, v_n, size, align uint
- name, orig_name str
- is_mono, is_tagged bool
+struct EInfo: module, orig_mod, orig_s, orig_n, decl_idx, sub_s, v_s, v_n, size, align uint, name, orig_name str, is_mono, is_tagged bool
 struct FnParam: name str, ty, def_e uint, use_fields, has_def bool, origin word
 struct CapItem: name str, ty, outer_lid, outer_cap uint, is_self, is_const bool, origin word
 struct Subst: name str, ty uint
@@ -49,14 +46,8 @@ struct FnInfo:
  decl word // one-based FnDecl index, zero for synthetic functions
  exp_e_s, exp_e_n, err_s, err_n, decl_eff, inf_eff, drop_eff uint
  sub_s, sub_n, req_s, req_n, ens_s, ens_n, body_s, body_n, nlocals, ret_lid, cap_s, cap_n, frame_masks uint
-struct GlobInfo:
- module, ty, val, file, line, col uint
- name str
- ty_inf, is_priv bool
-struct ExtInfo:
- module, par_s, par_n, ast_par_s, ret, eff, req_s, req_n, ens_s, ens_n uint
- name, link str
- is_priv bool
+struct GlobInfo: module, ty, val, file, line, col uint, name str, ty_inf, is_priv bool
+struct ExtInfo: module, par_s, par_n, ast_par_s, ret, eff, req_s, req_n, ens_s, ens_n uint, name, link str, is_priv bool
 struct ImInfo: name str, par_s, par_n, ret, eff uint
 struct IfaceInfo: name str, module, im_s, im_n, file, line, col uint
 struct IfaceImpl: iid, sid, fids_s, fids_n uint
@@ -76,7 +67,7 @@ struct Sema:
  enums Vec<EInfo>; evars Vec<VInfo>; vfields Vec<VField>
  ifaces Vec<IfaceInfo>; imethods Vec<ImInfo>; iimpls Vec<IfaceImpl>; iimpl_map map.U64Map
  fns Vec<FnInfo>; fparams Vec<FnParam>; substs Vec<Subst>; caps Vec<CapItem>
- origins Vec<closure.Origin>; closure_tails Vec<closure.Arm>
+ origins Vec<closure.Origin>; closure_tails Vec<closure.Arm>; fn_sources, fn_targets map.U64Map
  globals Vec<GlobInfo>; externs Vec<ExtInfo>; consts Vec<ConstInfo>
  const_arrs Vec<ConstArrInfo>; const_bytes Vec<byte>; const_arr_map map.StrMap
  imp_nodes Vec<ImpNode>; sel_head map.StrMap; glob_head Vec<uint>; has_imp, mod_has_enum Vec<byte>
@@ -90,13 +81,14 @@ struct Sema:
  if_var, if_ty, elif_var, elif_ty Vec<uint>
  main_fn, mono_depth, gfn_bloom uint; mono_limit_hit bool; poly_mname1 str
  fn_mdepth, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114 map.U64Map; tup_map map.StrMap; drops drop_plan.Drops
+ fhash_meta Vec<uint>; fhash_tab Vec<word>; fhash_sfn, ty_lo_mask, ty_lo_bloom, ty_lo_s, ty_lo_e, ty_lo_i uint; rf_file_flags Vec<byte>; rf_scan_ex, rf_lo_m, rf_lo_b uint
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
   ctx tcache=map.str_new() ucache=map.u64_new() iimpl_map=map.u64_new() const_arr_map=map.str_new() sel_head=map.str_new()
   mod_map=map.str_new() alias_map=map.str_new() struct_map=map.str_new() enum_map=map.str_new() iface_map=map.str_new()
   fn_map=map.str_new() method_map=map.str_new() glob_map=map.str_new() ext_map=map.str_new()
-  const_map=map.str_new() ealias_map=map.str_new()
+  const_map=map.str_new() ealias_map=map.str_new() fn_sources=map.u64_new() fn_targets=map.u64_new()
   gstruct_map=map.str_new() genum_map=map.str_new() gfn_map=map.str_new() gmethod_map=map.str_new() gfn_names=map.str_new() poly_mnames=map.str_new()
   mono_s=map.str_new() mono_e=map.str_new() mono_f=map.str_new() mono_m=map.str_new() main_fn=NO poly_mname1=""
   fn_mdepth=map.u64_new() st_mdepth=map.u64_new() en_mdepth=map.u64_new() mono_rep=map.u64_new() lam_map=map.u64_new() seen_e114=map.u64_new() tup_map=map.str_new() drops=drop_plan.drops_new()
@@ -109,45 +101,36 @@ seed_types(sm *Sema) uses alloc mem:
  _=sm.intern("u8", Ty{kind=K_INT a=8}); _=sm.intern("u16", Ty{kind=K_INT a=16}); _=sm.intern("u32", Ty{kind=K_INT a=32}); _=sm.intern("u64", Ty{kind=K_INT a=64})
  _=sm.intern("i8", Ty{kind=K_INT a=8 flag=true}); _=sm.intern("i16", Ty{kind=K_INT a=16 flag=true}); _=sm.intern("i32", Ty{kind=K_INT a=32 flag=true}); _=sm.intern("i64", Ty{kind=K_INT a=64 flag=true})
  _=sm.intern("f32", Ty{kind=K_FLOAT a=32}); _=sm.intern("f64", Ty{kind=K_FLOAT a=64}); _=sm.intern("str", Ty{kind=K_STR}); _=sm.intern("bytes", Ty{kind=K_BYTES})
+ sm.fhash_meta.clear(); sm.fhash_tab.clear(); sm.fhash_sfn=0; sm.ty_lo_mask=0; sm.ty_lo_bloom=0; sm.ty_lo_s=0; sm.ty_lo_e=0; sm.ty_lo_i=0; sm.rf_file_flags.clear(); sm.rf_scan_ex=0; sm.rf_lo_m=0; sm.rf_lo_b=0
  for i..64: sm.tids.push(i)
 
 Sema.intern(key str, t Ty) uint uses alloc mem:
  if id = tcache.get(key): return id
- id = tys.len
- tys.push(t)
- tcache.set(key, id)
- id
+ id = tys.len; tys.push(t); tcache.set(key, id); id
 
-Sema._intern_u(key uint, t Ty) uint:
+Sema._intern_u(key, kind, a, b uint, flag bool) uint:
  if id = ucache.get(key): return id
- id = tys.len
- tys.push(t)
- ucache.set(key, id)
- id
+ id = tys.len; tys.push(Ty{=kind a b flag}); ucache.set(key, id); id
 
-Sema.mk_ptr(ic bool, inn uint) uint uses alloc mem: _intern_u(((if ic: 2 else: 1) << 32) | inn, Ty{kind=K_PTR a=inn flag=ic})
-Sema.mk_slice(inn uint, ic bool) uint uses alloc mem: _intern_u(((if ic: 8 else: 3) << 32) | inn, Ty{kind=K_SLICE a=inn flag=ic})
+Sema.mk_ptr(ic bool, inn uint) uint uses alloc mem: _intern_u(((if ic: 2 else: 1) << 32) | inn, K_PTR, inn, 0, ic)
+Sema.mk_slice(inn uint, ic bool) uint uses alloc mem: _intern_u(((if ic: 8 else: 3) << 32) | inn, K_SLICE, inn, 0, ic)
 Sema.mk_array(inn uint, ln uint) uint uses alloc mem:
- t = Ty{kind=K_ARRAY a=inn b=ln}
  // Unary keys keep the high bit clear. Keep the full length on error paths.
- if ln < 1<<31 && inn <= NO: return _intern_u((1<<63) | (ln<<32) | inn, t)
+ if ln < 1<<31 && inn <= NO: return _intern_u((1<<63) | (ln<<32) | inn, K_ARRAY, inn, ln, false)
  sb = f"ar:{inn}:{ln}"
- intern(ctx.sp.take(&sb), t)
-Sema.mk_opt(inn uint) uint uses alloc mem: _intern_u((4 << 32) | inn, Ty{kind=K_OPT a=inn})
+ intern(ctx.sp.take(&sb), Ty{kind=K_ARRAY a=inn b=ln})
+Sema.mk_opt(inn uint) uint uses alloc mem: _intern_u((4 << 32) | inn, K_OPT, inn, 0, false)
 Sema.mk_struct(sid uint) uint uses alloc mem:
  if vec_elem.len <= sid: vec_elem.grow_fill(sid + 1, NO - 1)
- _intern_u((5 << 32) | sid, Ty{kind=K_STRUCT a=sid})
-Sema.mk_enum(eid uint) uint uses alloc mem: _intern_u((6 << 32) | eid, Ty{kind=K_ENUM a=eid})
-Sema.mk_iface(iid uint) uint uses alloc mem: _intern_u((7 << 32) | iid, Ty{kind=K_IFACE a=iid})
+ _intern_u((5 << 32) | sid, K_STRUCT, sid, 0, false)
+Sema.mk_enum(eid uint) uint uses alloc mem: _intern_u((6 << 32) | eid, K_ENUM, eid, 0, false)
+Sema.mk_iface(iid uint) uint uses alloc mem: _intern_u((7 << 32) | iid, K_IFACE, iid, 0, false)
 
 Sema.intern_iface_impl(iid uint, sid uint, fids *Vec<uint>) uint uses alloc mem:
  k = (iid << 32) | sid
  if idx = iimpl_map.get(k): return idx
- fs = push_tids(fids)
- idx = iimpls.len
- iimpls.push(IfaceImpl{=iid sid fids_s=fs fids_n=fids.len})
- iimpl_map.set(k, idx)
- idx
+ fs = push_tids(fids); idx = iimpls.len
+ iimpls.push(IfaceImpl{=iid sid fids_s=fs fids_n=fids.len}); iimpl_map.set(k, idx); idx
 
 clos_ret(t Ty) uint: t.c & 0xffffffff
 clos_eff(t Ty) uint: t.c >> 32
@@ -177,26 +160,44 @@ Sema.unpack_ty(si StmtInfo, i uint) uint:
  if si.flag: return tids[si.var_id + si.extra + ((si.extra - 1) >> 6) + i]
  sfields[structs[tys[si.var_ty].a].f_s + i].ty
 
-Sema.push_tids(tmp *Vec<uint>) uint uses alloc:
- st = tids.len
- for i..tmp.len: tids.push(tmp[i])
- st
+Sema.push_tids(tmp *Vec<uint>) uint uses alloc { st = tids.len; for i..tmp.len: tids.push(tmp[i]); st }
 
-Sema.push_strs(tmp Vec<str>) uint uses alloc:
- t = tmp; st = strs.len
- for i..t.len: strs.push(t[i])
- t.close(); st
+Sema.push_strs(tmp Vec<str>) uint uses alloc { t = tmp; st = strs.len; for i..t.len: strs.push(t[i]); t.close(); st }
+
+Sema._sync_fhash() uses alloc:
+ ns = structs.len
+ if fhash_sfn == sfields.len && fhash_meta.len == ns: return
+ if fhash_meta.len < ns: fhash_meta.grow_zeros(ns)
+ for sid..ns:
+  fn_ = structs[sid].f_n
+  if fn_ < 16 || (fhash_meta[sid] >> 40) == fn_: continue
+  fs = structs[sid].f_s; cap = 32; while cap < fn_ * 2: cap <<= 1
+  off = fhash_tab.len; mask = cap - 1; fhash_tab.grow_zeros(off + cap)
+  for i..fn_:
+   nm = sfields[fs + i].name; n = nm.len; h = 0
+   if n > 0:
+    trust { p = nm.ptr; h = (p[0] as uint) | ((p[n >> 1] as uint) << 8) | ((p[n - 1] as uint) << 16) | ((p[n >> 2] as uint) << 24) | (n << 32); if n >= 5: h ^= ((p[1] as uint) << 40) | ((p[n - 2] as uint) << 48) }
+    h = (h * 0x9e3779b97f4a7c15) >> 32
+   slot = h & mask
+   while fhash_tab[off + slot] != 0: slot = (slot + 1) & mask
+   fhash_tab[off + slot] = (i + 1) as word
+  fhash_meta[sid] = off | (mask << 24) | (fn_ << 40)
+ fhash_sfn = sfields.len
+
+Sema.sync_ty_lo():
+ if structs.len == ty_lo_s && enums.len == ty_lo_e && ifaces.len == ty_lo_i: return
+ for i in ty_lo_s..structs.len { nm = structs[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
+ for i in ty_lo_e..enums.len { nm = enums[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
+ for i in ty_lo_i..ifaces.len { nm = ifaces[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
+ ty_lo_s = structs.len; ty_lo_e = enums.len; ty_lo_i = ifaces.len
 
 Sema.sync_tables() uses alloc:
  if einfo.len < ctx.exprs.len: einfo.grow_fill(ctx.exprs.len, ExprInfo{ty=T_VOID iface_impl=NO})
  if sinfo.len < ctx.stmts.len: sinfo.grow_fill(ctx.stmts.len, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
- if if_var.len < ctx.ifs.len:
-  if_var.grow_fill(ctx.ifs.len, NO)
-  if_ty.grow_fill(ctx.ifs.len, T_VOID)
- if elif_var.len < ctx.elifs.len:
-  elif_var.grow_fill(ctx.elifs.len, NO)
-  elif_ty.grow_fill(ctx.elifs.len, T_VOID)
+ if if_var.len < ctx.ifs.len { if_var.grow_fill(ctx.ifs.len, NO); if_ty.grow_fill(ctx.ifs.len, T_VOID) }
+ if elif_var.len < ctx.elifs.len { elif_var.grow_fill(ctx.elifs.len, NO); elif_ty.grow_fill(ctx.elifs.len, T_VOID) }
  if pinfo.len < ctx.pats.len: pinfo.grow_fill(ctx.pats.len, PatInfo{vid=NO})
+ _sync_fhash()
 
 Sema.is_int(id uint) bool: tys[id].kind == K_INT
 Sema.is_float(id uint) bool: tys[id].kind == K_FLOAT
@@ -207,40 +208,28 @@ Sema.is_const_ptr(id uint) bool: tys[id].kind == K_PTR && tys[id].flag
 Sema.is_const_slice(id uint) bool: id < tys.len && tys[id].kind == K_SLICE && tys[id].flag
 Sema.is_mut_slice(id uint) bool: id == T_BYTES || (tys[id].kind == K_SLICE && !tys[id].flag)
 Sema.is_iface(id uint) bool: tys[id].kind == K_IFACE
-Sema.is_str_like(id uint) bool { t = tys[id]; t.kind == K_STR || t.kind == K_BYTES || (t.kind == K_SLICE && t.a == T_U8) }
+Sema.is_str_like(id uint) bool { t = &tys[id]; t.kind == K_STR || t.kind == K_BYTES || (t.kind == K_SLICE && t.a == T_U8) }
 Sema.is_slice_like(id uint) bool: tys[id].kind in K_STR,K_BYTES,K_SLICE
 Sema.same_view(fr,to uint) bool: is_slice_like(fr) && is_slice_like(to) && elem_ty(fr)==elem_ty(to)
 Sema.unwrap_opt(id uint) uint: if tys[id].kind == K_OPT: tys[id].a else: id
 Sema.unwrap_opts(id uint) uint { c = id; while tys[c].kind == K_OPT { c = tys[c].a }; c }
 
-Sema.elem_ty(id uint) uint:
- t = tys[id]
- if t.kind == K_STR || t.kind == K_BYTES: return T_U8
- if t.kind == K_SLICE || t.kind == K_ARRAY || t.kind == K_PTR: return t.a
- NO
+Sema.elem_ty(id uint) uint { t = &tys[id]; if t.kind == K_STR || t.kind == K_BYTES: T_U8 elif t.kind in K_SLICE, K_ARRAY, K_PTR: t.a else: NO }
 
-Sema.struct_of(id uint) uint:
- t = tys[id]
- if t.kind == K_STRUCT: return t.a
- if t.kind == K_PTR && tys[t.a].kind == K_STRUCT: return tys[t.a].a
- NO
+Sema.struct_of(id uint) uint { t = &tys[id]; if t.kind == K_STRUCT: t.a elif t.kind == K_PTR && tys[t.a].kind == K_STRUCT: tys[t.a].a else: NO }
 
-Sema.enum_of(id uint) uint:
- t = tys[id]
- if t.kind == K_ENUM: return t.a
- if t.kind == K_PTR && tys[t.a].kind == K_ENUM: return tys[t.a].a
- NO
+Sema.enum_of(id uint) uint { t = &tys[id]; if t.kind == K_ENUM: t.a elif t.kind == K_PTR && tys[t.a].kind == K_ENUM: tys[t.a].a else: NO }
 
 Sema.recv_ty(r uint) uint uses alloc mem: if r >= RECV_ENUM: mk_enum(r - RECV_ENUM) else: mk_struct(r)
 Sema.recv_name(r uint) str: if r >= RECV_ENUM: enums[r - RECV_ENUM].name else: structs[r].name
 Sema.recv_is_mono(r uint) bool: if r >= RECV_ENUM: enums[r - RECV_ENUM].is_mono else: structs[r].is_mono
 
 Sema._calc_vb(sid uint) uint:
- si = structs[sid]
+ si = &structs[sid]
  if si.f_n < 2 || si.module >= ctx.mods.len: return NO
- f0 = sfields[si.f_s]; f1 = sfields[si.f_s + 1]
+ f0 = &sfields[si.f_s]; f1 = &sfields[si.f_s + 1]
  if f0.name != "ptr" || f1.name != "len" || f0.off != 0 || f1.off != 8: return NO
- pt = tys[f0.ty]
+ pt = &tys[f0.ty]
  if pt.kind != K_PTR || !ctx.mods[si.module].is_std: return NO
  mn = ctx.mods[si.module].name
  if (mn == "vec" || mn == "std_vec" || mn == "std/vec") && si.is_mono && si.orig_name == "Vec": return pt.a
@@ -249,125 +238,123 @@ Sema._calc_vb(sid uint) uint:
 
 Sema.vec_buf_elem(bt uint) uint:
  if bt == T_ERR || bt == NO: return NO
- t = tys[bt]
- inn = if t.kind == K_PTR: tys[t.a] else: t
+ inn = &tys[bt]
+ if inn.kind == K_PTR: inn = &tys[inn.a]
  if inn.kind != K_STRUCT: return NO
  sid = inn.a
  if sid < vec_elem.len { c = vec_elem[sid]; if c != NO - 1: return c }
  r = _calc_vb(sid)
  if sid < vec_elem.len:
-  si = structs[sid]
+  si = &structs[sid]
   if si.f_n == 1: vec_elem[sid] = NO
   elif si.f_n >= 2 { ft0 = sfields[si.f_s].ty; if ft0 != T_ERR && !(tys[ft0].kind == K_PTR && tys[ft0].a == T_ERR): vec_elem[sid] = r }
  r
 
 Sema.ty_size(id uint) uint:
- t = tys[id]
- match t.kind:
-  K_ERR | K_VOID: 0
-  K_BOOL: 1
-  K_INT | K_FLOAT: t.a / 8
-  K_PTR | K_FNPTR: 8
-  K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 16
-  K_ENUM: enums[t.a].size
-  K_STRUCT: structs[t.a].size
-  K_ARRAY: safety_util.sat_mul_sz(ty_size(t.a), t.b)
-  K_OPT:
-   ial = ty_align(t.a)
-   al = if ial > 8: ial else: 8
-   sz = pool.align_u(ty_size(t.a) + 1, al)
-   if sz < 16: 16 else: sz
+ if id <= T_BYTES: return _SCALAR_SZ[id] as uint
+ t = &tys[id]
+ match t.kind {
+  K_ERR | K_VOID: 0, K_BOOL: 1, K_INT | K_FLOAT: t.a >> 3, K_PTR | K_FNPTR: 8,
+  K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 16, K_ENUM: enums[t.a].size, K_STRUCT: structs[t.a].size,
+  K_ARRAY: safety_util.sat_mul_sz(ty_size(t.a), t.b),
+  K_OPT: { ial = ty_align(t.a); al = if ial > 8: ial else: 8; sz = pool.align_u(ty_size(t.a) + 1, al); if sz < 16: 16 else: sz },
   _: 0
+ }
 
 Sema.ty_align(id uint) uint:
- t = tys[id]
- match t.kind:
-  K_INT | K_FLOAT: t.a / 8
-  K_PTR | K_FNPTR | K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 8
-  K_ENUM: enums[t.a].align
-  K_STRUCT: structs[t.a].align
-  K_ARRAY: ty_align(t.a)
-  K_OPT:
-   ial = ty_align(t.a)
-   if ial > 8: ial else: 8
-  _: 1
+ if id <= T_BYTES: return _SCALAR_AL[id] as uint
+ t = &tys[id]
+ match t.kind {
+  K_INT | K_FLOAT: t.a >> 3, K_PTR | K_FNPTR | K_STR | K_BYTES | K_SLICE | K_IFACE | K_CLOSURE: 8,
+  K_ENUM: enums[t.a].align, K_STRUCT: structs[t.a].align, K_ARRAY: ty_align(t.a),
+  K_OPT: { ial = ty_align(t.a); if ial > 8: ial else: 8 }, _: 1
+ }
 
 Sema.can_widen(fr uint, to uint) bool:
  if fr == to || fr == T_ERR || to == T_ERR: return true
- a = tys[fr]; b = tys[to]
- if a.kind == K_INT && b.kind == K_INT:
+ a = &tys[fr]; b = &tys[to]; ak = a.kind; bk = b.kind
+ if ak == K_INT && bk == K_INT:
   if a.flag == b.flag: return a.a <= b.a
   return !a.flag && b.flag && a.a < b.a
- if a.kind == K_FLOAT && b.kind == K_FLOAT: return a.a == 32 && b.a == 64
- if (a.kind in K_PTR,K_SLICE) && a.kind == b.kind && b.flag: return a.a == b.a
- if a.kind == K_ARRAY && b.kind == K_SLICE: return a.a == b.a
- if (a.kind in K_ARRAY,K_SLICE) && a.a == T_U8 && (b.kind == K_STR || (b.kind == K_BYTES && !a.flag)): return true
- if a.kind == K_BYTES && b.kind == K_STR: return true
- if b.kind == K_SLICE && b.a == T_U8 && (a.kind == K_BYTES || (a.kind == K_STR && b.flag)): return true
- if a.kind == K_FNPTR && b.kind == K_FNPTR: return closure.fnptr_fits(self, a, b)
- if a.kind == K_CLOSURE && b.kind == K_CLOSURE:
-  if a.b != b.b || clos_ret(a) != clos_ret(b) || ((clos_eff(a) & (~clos_eff(b))) & EFF_ENF) != 0: return false
+ if ak == K_FLOAT && bk == K_FLOAT: return a.a == 32 && b.a == 64
+ if (ak in K_PTR,K_SLICE) && ak == bk && b.flag: return a.a == b.a
+ if ak == K_ARRAY && bk == K_SLICE: return a.a == b.a
+ if (ak in K_ARRAY,K_SLICE) && a.a == T_U8 && (bk == K_STR || (bk == K_BYTES && !a.flag)): return true
+ if ak == K_BYTES && bk == K_STR: return true
+ if bk == K_SLICE && b.a == T_U8 && (ak == K_BYTES || (ak == K_STR && b.flag)): return true
+ if ak == K_FNPTR && bk == K_FNPTR: return closure.fnptr_fits(self, *a, *b)
+ if ak == K_CLOSURE && bk == K_CLOSURE:
+  if a.b != b.b || clos_ret(*a) != clos_ret(*b) || ((clos_eff(*a) & (~clos_eff(*b))) & EFF_ENF) != 0: return false
   for i..a.b { if tids[a.a + i] != tids[b.a + i]: return false }
   return true
- b.kind == K_OPT && can_widen(fr, b.a)
+ bk == K_OPT && can_widen(fr, b.a)
 
-Sema.unify(a uint, b uint) uint:
- if a == T_VOID || a == T_ERR: return b
- if b == T_VOID || b == T_ERR: return a
- if can_widen(a, b): return b
- a
+Sema.unify(a uint, b uint) uint { if a == T_VOID || a == T_ERR: return b; if b == T_VOID || b == T_ERR: return a; if can_widen(a, b): b else: a }
 
 Sema.lookup_mod(from_m uint, nm str) uint uses alloc mem:
  if alias_map.len > 0 { kb byte[128]; if mi = alias_map.get(pool.key_mi_buf(kb, from_m, nm, &ctx.sp)) { return mi } }
- if mi = mod_map.get(nm): return mi
- NO
+ mod_map.get(nm) ?? NO
 
 Sema.lookup_user_ty(mi uint, nm str) uint uses alloc mem:
  kb byte[128]; k = pool.key_mi_buf(kb, mi, nm, &ctx.sp)
- if sid = struct_map.get(k): return mk_struct(sid)
- if eid = enum_map.get(k): return mk_enum(eid)
- if iid = iface_map.get(k): return mk_iface(iid)
+ if struct_map.len > 0 { if sid = struct_map.get(k): return mk_struct(sid) }
+ if enum_map.len > 0 { if eid = enum_map.get(k): return mk_enum(eid) }
+ if iface_map.len > 0 { if iid = iface_map.get(k): return mk_iface(iid) }
  NO
 
-Sema.add_gfn_name(nm str) uses alloc mem:
- if nm.len == 0: return
- h = ((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63
- gfn_bloom |= 1 << h
- gfn_names.set(nm, 1)
+Sema.add_gfn_name(nm str) uses alloc mem { if nm.len == 0: return; gfn_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63); gfn_names.set(nm, 1) }
+Sema.add_poly_mname(nm str) uses alloc mem { if poly_mnames.len == 0: poly_mname1 = nm; poly_mnames.set(nm, 1) }
 
-Sema.add_poly_mname(nm str) uses alloc mem:
- if poly_mnames.len == 0: poly_mname1 = nm
- poly_mnames.set(nm, 1)
+Sema.may_be_gfn(nm str) bool uses mem { n = nm.len; if gfn_bloom == 0 || n == 0: return false; (gfn_bloom & (1 << (((n * 31) ^ (nm[0] as uint) ^ (nm[n - 1] as uint)) & 63))) != 0 && gfn_names.has(nm) }
+Sema.may_be_poly_m(nm str) bool uses mem { if poly_mnames.len == 0: return false; if poly_mnames.len == 1: return nm == poly_mname1; poly_mnames.has(nm) }
 
-Sema.may_be_gfn(nm str) bool uses mem:
- n = nm.len
- if gfn_bloom == 0 || n == 0: return false
- h = ((n * 31) ^ (nm[0] as uint) ^ (nm[n - 1] as uint)) & 63
- (gfn_bloom & (1 << h)) != 0 && gfn_names.has(nm)
-
-Sema.may_be_poly_m(nm str) bool uses mem:
- if poly_mnames.len == 0: return false
- if poly_mnames.len == 1: return nm == poly_mname1
- poly_mnames.has(nm)
+Sema._field_idx_h(fs, meta uint, p const *byte, nlen uint) uint:
+ off = meta & 0xffffff; mask = (meta >> 24) & 0xffff
+ trust:
+  b0 = p[0]; bl = p[nlen - 1]
+  h = (b0 as uint) | ((p[nlen >> 1] as uint) << 8) | ((bl as uint) << 16) | ((p[nlen >> 2] as uint) << 24) | (nlen << 32)
+  if nlen >= 5: h ^= ((p[1] as uint) << 40) | ((p[nlen - 2] as uint) << 48)
+  slot = ((h * 0x9e3779b97f4a7c15) >> 32) & mask
+  tp = &fhash_tab.ptr[off]; sfp = &sfields.ptr[fs]
+  while true:
+   e = tp[slot] as uint; if e == 0: return NO
+   fi = e - 1; sn = sfp[fi].name
+   if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl:
+    if nlen <= 2: return fi
+    k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k]: k++
+    if k + 1 >= nlen: return fi
+   slot = (slot + 1) & mask
+ NO
 
 Sema.field_idx(sid uint, nm str) uint:
- fs = structs[sid].f_s; fn_ = structs[sid].f_n; nlen = nm.len
- b0 = if nlen > 0: nm[0] else: 0
- for i..fn_:
-  sn = sfields[fs + i].name
-  if sn.len == nlen && (nlen == 0 || (sn[0] == b0 && (nlen == 1 || sn == nm))): return i
+ si = &structs[sid]; fs = si.f_s; fn_ = si.f_n; nlen = nm.len
+ if fn_ == 0 || fs + fn_ > sfields.len: return NO
+ if nlen == 0 { for i..fn_ { if sfields[fs + i].name.len == 0: return i }; return NO }
+ if fn_ >= 16 && sid < fhash_meta.len:
+  meta = trust { fhash_meta.ptr[sid] }
+  if (meta >> 40) == fn_: return trust { _field_idx_h(fs, meta, nm.ptr, nlen) }
+ trust:
+  p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; sfp = &sfields.ptr[fs]
+  for i..fn_:
+   sn = sfp[i].name
+   if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl:
+    if nlen <= 2: return i
+    k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k]: k++
+    if k + 1 >= nlen: return i
  NO
 
 Sema.var_idx(eid uint, nm str) uint:
- ei = enums[eid]
- for i..ei.v_n:
-  if evars[ei.v_s + i].name == nm: return i
+ ei = &enums[eid]; vs = ei.v_s; vn = ei.v_n; nlen = nm.len
+ if vn == 0 || vs + vn > evars.len: return NO
+ if nlen == 0 { for i..vn { if evars[vs + i].name.len == 0: return i }; return NO }
+ trust { p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; vp = &evars.ptr[vs]; for i..vn { sn = vp[i].name; if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl { if nlen <= 2 { return i }; k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k] { k++ }; if k + 1 >= nlen { return i } } } }
  NO
 
 Sema.imethod_idx(iid uint, nm str) uint:
- inf = ifaces[iid]
- for i..inf.im_n:
-  if imethods[inf.im_s + i].name == nm: return i
+ inf = &ifaces[iid]; ms = inf.im_s; mn = inf.im_n; nlen = nm.len
+ if mn == 0 || ms + mn > imethods.len: return NO
+ if nlen == 0 { for i..mn { if imethods[ms + i].name.len == 0: return i }; return NO }
+ trust { p = nm.ptr; b0 = p[0]; bl = p[nlen - 1]; mp = &imethods.ptr[ms]; for i..mn { sn = mp[i].name; if sn.len == nlen && sn.ptr[0] == b0 && sn.ptr[nlen - 1] == bl { if nlen <= 2 { return i }; k = 1; sp = sn.ptr; while k + 1 < nlen && sp[k] == p[k] { k++ }; if k + 1 >= nlen { return i } } } }
  NO
 
 Sema._inst_name(name str,start,n uint) str:
@@ -388,7 +375,7 @@ _prefix(t Ty) str: if t.kind == K_SLICE && t.flag: "const []" elif t.kind == K_S
 Sema.prefix_array(id uint) bool:
  if tys[id].kind != K_ARRAY: return false
  while tys[id].kind == K_ARRAY: id = tys[id].a
- t = tys[id]; (t.kind in K_VOID, K_PTR, K_SLICE, K_OPT, K_FNPTR, K_CLOSURE) || (t.kind == K_STRUCT && str.starts_with(structs[t.a].name, "__tup$"))
+ t = &tys[id]; (t.kind in K_VOID, K_PTR, K_SLICE, K_OPT, K_FNPTR, K_CLOSURE) || (t.kind == K_STRUCT && str.starts_with(structs[t.a].name, "__tup$"))
 
 Sema.fmt_ty(id uint) str uses alloc mem:
  if id <= T_BYTES: return _scalar_text(id)
@@ -456,25 +443,9 @@ eff_bit(nm str) uint:
 builtin_id(nm str) uint:
  n = nm.len; if n < 3 || n > 15: return 0
  match nm[0]:
-  'a':
-   if n == 3 && nm == "arg": BI_ARG
-   elif n == 5 && nm == "alloc": BI_ALLOC
-   elif n == 6 && nm == "assert": BI_ASSERT
-   elif n == 7: (if nm == "alignof": BI_ALIGNOF elif nm == "asm_u32": BI_ASM_U32 else: 0)
-   elif n == 8: (if nm == "align_up": BI_ALIGN_UP elif nm == "args_len": BI_ARGS_LEN else: 0)
-   elif n == 10: (if nm == "atomic_add": BI_AT_ADD elif nm == "atomic_cas": BI_AT_CAS elif nm == "atomic_sub": BI_AT_SUB else: 0)
-   elif n == 11: (if nm == "atomic_load": BI_AT_LOAD elif nm == "atomic_xchg": BI_AT_XCHG else: 0)
-   elif n == 12 && nm == "atomic_store": BI_AT_STORE
-   else: 0
+  'a': if n == 3 && nm == "arg": BI_ARG elif n == 5 && nm == "alloc": BI_ALLOC elif n == 6 && nm == "assert": BI_ASSERT elif n == 7: (if nm == "alignof": BI_ALIGNOF elif nm == "asm_u32": BI_ASM_U32 else: 0) elif n == 8: (if nm == "align_up": BI_ALIGN_UP elif nm == "args_len": BI_ARGS_LEN else: 0) elif n == 10: (if nm == "atomic_add": BI_AT_ADD elif nm == "atomic_cas": BI_AT_CAS elif nm == "atomic_sub": BI_AT_SUB else: 0) elif n == 11: (if nm == "atomic_load": BI_AT_LOAD elif nm == "atomic_xchg": BI_AT_XCHG else: 0) elif n == 12 && nm == "atomic_store": BI_AT_STORE else: 0
   'b': if n == 7: (if nm == "bswap32": BI_BSWAP32 elif nm == "bswap64": BI_BSWAP64 else: 0) else: 0
-  'c':
-   if n == 3: (if nm == "clz": BI_CLZ elif nm == "ctz": BI_CTZ else: 0)
-   elif n == 8: (if nm == "clock_ns": BI_CLOCK_NS elif nm == "close_fd": BI_CLOSE_FD elif nm == "cond_new": BI_CV_NEW elif nm == "crc32_u8": BI_CRC32_U8 else: 0)
-   elif n == 9: (if nm == "cond_free": BI_CV_FREE elif nm == "cond_wait": BI_CV_WAIT elif nm == "cpu_count": BI_CPU_COUNT elif nm == "crc32_u32": BI_CRC32_U32 elif nm == "crc32_u64": BI_CRC32_U64 else: 0)
-   elif n == 10 && nm == "chmod_exec": BI_CHMOD_EXEC
-   elif n == 11 && nm == "cond_signal": BI_CV_SIG
-   elif n == 14 && nm == "cond_broadcast": BI_CV_BCAST
-   else: 0
+  'c': if n == 3: (if nm == "clz": BI_CLZ elif nm == "ctz": BI_CTZ else: 0) elif n == 8: (if nm == "clock_ns": BI_CLOCK_NS elif nm == "close_fd": BI_CLOSE_FD elif nm == "cond_new": BI_CV_NEW elif nm == "crc32_u8": BI_CRC32_U8 else: 0) elif n == 9: (if nm == "cond_free": BI_CV_FREE elif nm == "cond_wait": BI_CV_WAIT elif nm == "cpu_count": BI_CPU_COUNT elif nm == "crc32_u32": BI_CRC32_U32 elif nm == "crc32_u64": BI_CRC32_U64 else: 0) elif n == 10 && nm == "chmod_exec": BI_CHMOD_EXEC elif n == 11 && nm == "cond_signal": BI_CV_SIG elif n == 14 && nm == "cond_broadcast": BI_CV_BCAST else: 0
   'd': if n == 8 && nm == "drop_val": BI_DROP_VAL else: 0
   'e': if n == 4 && nm == "exit": BI_EXIT elif n == 5 && nm == "eputs": BI_EPUTS else: 0
   'f': if n == 4 && nm == "free": BI_FREE elif n == 9 && nm == "file_size": BI_FILE_SIZE elif n == 11 && nm == "file_exists": BI_FILE_EXISTS elif n == 15 && nm == "fd_set_nonblock": BI_FD_NB else: 0
@@ -484,16 +455,7 @@ builtin_id(nm str) uint:
   'o': if n == 7 && nm == "open_fd": BI_OPEN_FD else: 0
   'p': if n == 4 && nm == "puts": BI_PUTS elif n == 6 && nm == "popcnt": BI_POPCNT elif n == 7: (if nm == "print_u": BI_PRINT_U elif nm == "print_i": BI_PRINT_I elif nm == "print_f": BI_PRINT_F else: 0) elif n == 8 && nm == "poll_fds": BI_POLL else: 0
   'r': if n == 7: (if nm == "realloc": BI_REALLOC elif nm == "read_fd": BI_READ_FD else: 0) elif n == 8 && nm == "run_proc": BI_RUN_PROC elif n == 11 && nm == "remove_file": BI_REMOVE_FILE else: 0
-  's':
-   if n == 5 && nm == "store": BI_STORE
-   elif n == 6 && nm == "sizeof": BI_SIZEOF
-   elif n == 8 && nm == "sleep_ns": BI_SLEEP_NS
-   elif n == 9 && nm == "sys_rmdir": BI_REMOVE_DIR
-   elif n == 10: (if nm == "sys_getpid": BI_GETPID elif nm == "sys_random": BI_SYS_RANDOM elif nm == "sys_rename": BI_RENAME else: 0)
-   elif n == 11 && nm == "sys_unix_ms": BI_UNIX_MS
-   elif n == 12: (if nm == "sha256_block": BI_SHA256_BLOCK elif nm == "sys_read_dir": BI_READ_DIR elif nm == "sys_realpath": BI_REALPATH else: 0)
-   elif n == 13 && nm == "sys_path_kind": BI_PATH_KIND
-   else: 0
+  's': if n == 5 && nm == "store": BI_STORE elif n == 6 && nm == "sizeof": BI_SIZEOF elif n == 8 && nm == "sleep_ns": BI_SLEEP_NS elif n == 9 && nm == "sys_rmdir": BI_REMOVE_DIR elif n == 10: (if nm == "sys_getpid": BI_GETPID elif nm == "sys_random": BI_SYS_RANDOM elif nm == "sys_rename": BI_RENAME else: 0) elif n == 11 && nm == "sys_unix_ms": BI_UNIX_MS elif n == 12: (if nm == "sha256_block": BI_SHA256_BLOCK elif nm == "sys_read_dir": BI_READ_DIR elif nm == "sys_realpath": BI_REALPATH else: 0) elif n == 13 && nm == "sys_path_kind": BI_PATH_KIND else: 0
   't': if n == 4 && nm == "trap": BI_TRAP elif n == 10: (if nm == "tcp_accept": BI_TCP_ACCEPT elif nm == "tcp_listen": BI_TCP_LISTEN else: 0) elif n == 11: (if nm == "tcp_connect": BI_TCP_CONN elif nm == "thread_join": BI_TH_JOIN else: 0) elif n == 12 && nm == "thread_spawn": BI_TH_SPAWN elif n == 14 && nm == "tcp_local_port": BI_TCP_PORT else: 0
   'u': if n == 5 && nm == "umulh": BI_UMULH else: 0
   'w': if n == 8 && nm == "write_fd": BI_WRITE_FD else: 0

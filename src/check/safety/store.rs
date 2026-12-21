@@ -50,42 +50,14 @@ impl Checker<'_> {
     // Snapshot both kinds of edges together, before arm-local names go out of scope.
     pub(super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sc: &mut SCtx, st: &State) {
         let mut via = FxSet::default();
-        if owners.0.len() > 1 && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_))) {
+        if !owners.0.is_empty() && (self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)))
+            || self.is_wrapper_target(self.expr_ty[id.0 as usize]))
+        {
             for &r in &owners.0 {
                 if self.inherited_owner(arena, id, sc, st, r) { via.insert(r); }
             }
         }
         sc.tail_owners.insert(id, (owners, via));
-    }
-
-    fn inherited_owner(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, root: VarId) -> bool {
-        let tail = |body: &[StmtId]| {
-            let Some(&s) = body.last() else { return false };
-            let Stmt::Expr(e) = arena.get_stmt(s).0 else { return false };
-            sc.tail_owners.get(e).is_some_and(|((bs, _), via)| !bs.contains(&root) || via.contains(&root))
-        };
-        match arena.get_expr(id).0 {
-            Expr::AddrOf(v) => matches!(self.expr_res.get(v), Some(ExprRes::Local(n))
-                if sc.lookup(n).is_some_and(|r| r != root)),
-            Expr::Ident(n) if self.is_local_expr(id) => sc.lookup(n).is_some_and(|v| {
-                st.inherited.contains(&(v, root)) || !st.borrows.get(&v).is_some_and(|bs| bs.contains(&root))
-            }),
-            Expr::IfExpr { then_body, elifs, else_body, .. } => {
-                tail(then_body) && tail(else_body) && elifs.iter().all(|(_, _, b)| tail(b))
-            }
-            Expr::MatchExpr { arms, .. } => arms.iter().all(|a| tail(&a.body)),
-            _ => false,
-        }
-    }
-
-    pub(in super::super) fn mark_inherited(&self, arena: &Arena, v: VarId, val: ExprId, sc: &SCtx, st: &mut State) {
-        let Some(owners) = st.borrows.get(&v) else { return };
-        if owners.len() < 2 { return; }
-        for &root in owners {
-            if self.inherited_owner(arena, val, sc, st, root) {
-                st.inherited.insert((v, root));
-            }
-        }
     }
 }
 
@@ -203,6 +175,24 @@ impl Checker<'_> {
         }
     }
 
+    // Replacing a string in a flat record cannot mutate its backing buffer.
+    // Check the original argument, before peeling an address or a projection.
+    pub(in super::super) fn writes_view_record(&self, sum: &SafetySummaries, st: &State, arg: ExprId) -> bool {
+        !st.inherited.is_empty() && self.is_local_expr(arg)
+            && self.is_ty(arg, |t| matches!(t, Ty::Ptr { inner, is_const: false }
+                if *inner != NO_TY && matches!(self.types.get(*inner), Ty::Struct(_))
+                && self.copied_row(*inner) && self.shared_views(sum, *inner)))
+    }
+
+    // A named pointer may select either whole record at a join. A field's borrow
+    // set also includes unrelated views in its container, so never use it here.
+    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, st: &State) -> Vec<VarId> {
+        let Some(v) = root else { return Vec::new() };
+        let ptr = peel_casts(arena, actual);
+        if !self.is_local_expr(ptr) || !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { return Vec::new(); }
+        st.pointer_targets(v).filter_map(|(owner, whole)| whole.then_some(owner)).collect()
+    }
+
     // Apply the union of all possible targets' store rows. Only direct pointees of a
     // receiver or mutable argument are written, never their inherited dependencies.
     #[allow(clippy::too_many_arguments)]
@@ -222,7 +212,16 @@ impl Checker<'_> {
             if d != 0 {
                 let Some(ty) = self.call_param_type(callee, self.expr_res.get(&id), d - 1) else { continue };
                 if !matches!(self.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })
-                    || !can_store_escape(&self.types, self.mod_meta(), ty, &mut Vec::new()) { continue; }
+                    || !can_store_escape(&self.types, self.mod_meta(), ty, &mut Vec::new())
+                {
+                    if self.is_wrapper_target(ty) {
+                        for (si, own) in owners.iter().enumerate() {
+                            let (s, _) = slot(si);
+                            if d != s && (s >= limit || row & (1 << s) != 0) { self.retain_wrapper(arena, target, own, sum, sc, st); }
+                        }
+                    }
+                    continue;
+                }
             }
             let base = Self::store_base(arena, peel_casts(arena, target));
             let place = if let Expr::AddrOf(p) = *arena.get_expr(base).0 { p } else { base };
@@ -234,12 +233,17 @@ impl Checker<'_> {
             for (si, own) in owners.iter().enumerate() {
                 let (s, src) = slot(si);
                 if d == s || s < limit && row & (1 << s) == 0 { continue; }
-                for &v in &through { st.add_owners(v, own); }
-                self.retain_arg(arena, id, place, root, src, own, sum, sc, st);
-                if !through.is_empty() && let Some(r) = root {
-                    for &v in &own.0 { if !through.contains(&v) { st.inherited.insert((r, v)); } }
-                }
+                self.retain_through(arena, id, (place, root, &through), src, own, sum, sc, st);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn retain_through(&mut self, arena: &Arena, id: ExprId, (place, root, through): (ExprId, Option<VarId>, &[VarId]), src: ExprId, own: &OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        for &v in through { st.add_owners(v, own); }
+        self.retain_arg(arena, id, place, root, src, own, sum, sc, st);
+        if !through.is_empty() && let Some(r) = root {
+            for &v in &own.0 { if !through.contains(&v) { st.inherited.insert((r, v)); } }
         }
     }
 

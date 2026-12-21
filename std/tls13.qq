@@ -28,8 +28,11 @@ _hex_to_bytes(hx str,out []byte):
  for i..out.len { k=i*2; if k+1>=hx.len { return }; h=hx[k]; l=hx[k+1]; out[i]=((((if h>='a': h-'a'+10 else: h-'0') as uint)<<4)|((if l>='a': l-'a'+10 else: l-'0') as uint)) as byte }
 /// Handshake message transcript accumulator (RFC 8446 §4.4.1; auto-destroyed by M3b).
 struct Transcript: buf str.Buf
+/// Starts an empty handshake transcript.
 transcript_new() Transcript: Transcript{buf=str.buf_new()}
+/// Appends a copy of the handshake message bytes to the transcript.
 Transcript.update(msg str) uses alloc: buf.push(msg)
+/// Writes the transcript's SHA-256 digest into an exactly 32-byte buffer.
 Transcript.hash(out []byte)!badlen uses alloc { if out.len!=HASH_BYTES { fail badlen }; hx=crypto.sha256_hex_buf(buf.as_str()); _hex_to_bytes(hx.as_str(),out) }
 /// RFC 5869 §2.2 HKDF-Extract(salt, IKM) -> 32-byte PRK (empty `salt` uses 32 zero bytes).
 hkdf_extract(salt,ikm str,out []byte)!badlen uses alloc { if out.len!=HASH_BYTES { fail badlen }; prk=crypto.hmac_sha256_str(salt,ikm); if prk.len<HASH_BYTES { fail badlen }; for i..HASH_BYTES: out[i]=prk[i] }
@@ -97,8 +100,9 @@ KeySchedule.derive_master(tr_sf str)!badlen uses alloc:
  for i..32 { der[i]=0 }; ms=master_secret
  derive_secret(ms[..] as str,"c ap traffic",tr_sf,client_app_secret[..])?
  derive_secret(ms[..] as str,"s ap traffic",tr_sf,server_app_secret[..])?
-
+/// Derives the exporter secret from the transcript hash through the server Finished.
 KeySchedule.exporter_master(tr_sf str,out []byte)!badlen uses alloc { ms=master_secret; derive_secret(ms[..] as str,"exp master",tr_sf,out)? }
+/// Derives the resumption secret from the transcript hash through the client Finished.
 KeySchedule.resumption_master(tr_cf str,out []byte)!badlen uses alloc { ms=master_secret; derive_secret(ms[..] as str,"res master",tr_cf,out)? }
 
 /// RFC 8446 §5.2/§5.3 per-direction ChaCha20-Poly1305 encrypted record state (`seq` overflows at `2^64-1`).
@@ -131,11 +135,12 @@ _encrypt_rec_str(st *TrafficState,ctype byte,plaintext str,pad_zeros uint,out_re
  ot=out_record[5+inner_len..total]; if ot.len<TAG_BYTES: fail badlen
  for i..TAG_BYTES: ot[i]=tag[i]
  st.seq+=1; total
-
+/// Writes a record with up to 255 padding bytes and returns the total bytes written.
 encrypt_record_padded(st *TrafficState,ctype byte,plaintext []byte,pad_zeros uint,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext as str,pad_zeros,out_record)?
 
 /// RFC 8446 §5.2 ChaCha20-Poly1305 TLS 1.3 record encryption (`out_record.len >= plaintext.len + 22`).
 encrypt_record(st *TrafficState,ctype byte,plaintext []byte,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext as str,0,out_record)?
+/// Encrypts a borrowed string into `out_record`, returning the number of bytes written.
 encrypt_record_str(st *TrafficState,ctype byte,plaintext str,out_record []byte) uint!badlen|seqovf: _encrypt_rec_str(st,ctype,plaintext,0,out_record)?
 
 /// RFC 8446 §5.2–§5.4 ChaCha20-Poly1305 TLS 1.3 record decryption (read-only `record str`, zero alloc).
@@ -327,7 +332,7 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
 /// TLS 1.3 server handshake engine (`X25519MLKEM768` or `X25519` + `TLS_CHACHA20_POLY1305_SHA256`).
 struct ServerHand:
  group half; state byte; tr Transcript; ks KeySchedule; hs_r, hs_w, app_r, app_w TrafficState
-
+/// Creates a server handshake ready to accept a ClientHello.
 server_new() ServerHand: ServerHand{tr=transcript_new()}
 
 /// Processes `ClientHello`, runs key exchange (`X25519MLKEM768` preferred, else `X25519`),

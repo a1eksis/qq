@@ -355,7 +355,7 @@ impl Parser<'_> {
 
     // Outside match, records allow {} and ';'. ':=' can bind in if, and
     // '>>=' can close nested type arguments before a shorthand field.
-    // After the first bare name, both tokens are assignments.
+    // After a bare name at a statement boundary, both tokens are assignments.
     fn at_brace_block(&self, match_arm: bool) -> bool {
         if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
         let mut i = 2;
@@ -367,10 +367,17 @@ impl Parser<'_> {
                 TokKind::Use if self.peek(i + 2).kind == TokKind::Eq => return true,
                 _ => {}
             }
-        } else if matches!(self.peek(i).kind, TokKind::Ident(_))
-            && matches!(self.peek(i + 1).kind, TokKind::ColonEq | TokKind::ShrEq) { return true; }
-        let stmt_only = |i| matches!(self.peek(i).kind, TokKind::Return | TokKind::Break | TokKind::Continue
-            | TokKind::Fail | TokKind::Defer | TokKind::While | TokKind::For);
+        }
+        let stmt_only = |i| match self.peek(i).kind {
+            TokKind::Ident(_) if matches!(self.peek(i + 1).kind, TokKind::ColonEq | TokKind::ShrEq) => {
+                let mut prev = i - 1;
+                while matches!(self.peek(prev).kind, TokKind::Newline | TokKind::Doc(_)) { prev -= 1; }
+                !matches!(self.peek(prev).kind, TokKind::If | TokKind::Elif | TokKind::While | TokKind::Lt | TokKind::Comma)
+            }
+            TokKind::Return | TokKind::Break | TokKind::Continue | TokKind::Fail
+            | TokKind::Defer | TokKind::While | TokKind::For => true,
+            _ => false,
+        };
         if stmt_only(i) || (match_arm && self.peek(i).kind == TokKind::RBrace) { return true; }
         let mut depth = 0u32;
         loop {

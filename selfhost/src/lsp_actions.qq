@@ -10,17 +10,25 @@ supports_related(params str) bool:
 push_range(sb *Buf,row,col,end uint) uses alloc:
  sb.push(f"{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{end}}}}}")
 
-push_mutation(sb *Buf,uri,text str,li const *sigs.LineIdx,m SourceLoc) uses alloc mem:
- if m.file!=0 || m.line==0 || m.line>li.nlines || m.col==0: return
- site=Diag{line=m.line col=m.col}
+push_borrow(sb *Buf,uri,text str,li const *sigs.LineIdx,d const *Diag) uses alloc mem:
+ wrote=false
  cols=lsp.Columns{}
- row,col,end=lsp.diag_range(text,li,&site,&cols)
- if col==end: return
- sb.push(",\"relatedInformation\":[{\"location\":{\"uri\":")
- json.push_str(sb,uri)
- sb.push(",\"range\":")
- push_range(sb,row,col,end)
- sb.push("},\"message\":\"Borrow invalidated here\"}]")
+ for i,m in [d.mutation,d.binding]:
+  if m.file!=0 || m.line==0 || m.line>li.nlines || m.col==0: continue
+  site=Diag{line=m.line col=m.col}
+  row,col,end=lsp.diag_range(text,li,&site,&cols)
+  if col==end: continue
+  if wrote: sb.push_byte(',')
+  else: sb.push(",\"relatedInformation\":[")
+  sb.push("{\"location\":{\"uri\":")
+  json.push_str(sb,uri)
+  sb.push(",\"range\":")
+  push_range(sb,row,col,end)
+  sb.push("},\"message\":")
+  json.push_str(sb,if i==0: "Borrow invalidated here" else: "View declared here")
+  sb.push_byte('}')
+  wrote=true
+ if wrote: sb.push_byte(']')
 
 supported(params str) bool:
  caps=json.obj_get(params,"capabilities") else return false

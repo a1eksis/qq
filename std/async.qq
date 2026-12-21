@@ -13,15 +13,21 @@ struct Step: state uint, fd int, events,wake_ns uint
 
 Step._valid_io() bool: fd>=0&&(events&_IO_MASK)!=0
 
+/// Yield to the runtime and request another poll on the next turn.
 ready() Step: Step{state=READY fd=-1}
+/// Finish the task so the runtime stops polling it.
 done() Step: Step{state=DONE fd=-1}
+/// Request a poll when fd is readable. A negative descriptor ends the task.
 wait_read(fd int) Step: Step{=fd state=PENDING_IO events=net.POLL_IN}
+/// Request a poll when fd is writable. A negative descriptor ends the task.
 wait_write(fd int) Step: Step{=fd state=PENDING_IO events=net.POLL_OUT}
+/// Request a poll after ns nanoseconds, saturating the deadline on overflow.
 wait_ns(ns uint) Step uses io { now=clock_ns(); Step{state=PENDING_TIMER fd=-1 wake_ns=(if ns>_UMAX-now: _UMAX else: now+ns)} }
 
 /// Authenticated loopback wakeup handle.
 struct Waker: rx,tx net.TcpStream
 
+/// Open an authenticated loopback socket pair. Return `!net` if setup fails.
 waker() Waker!net uses io net:
  nonce byte[16]
  rand.fill_random(nonce[..]) !rand: fail net
@@ -42,13 +48,16 @@ waker() Waker!net uses io net:
    if diff==0 { tx.set_nonblock(true)?; return Waker{=tx rx=c} }
  fail net
 
+/// Borrow the receiving descriptor for `wait_read()` until this waker closes.
 Waker.fd() int: rx.fd
 
+/// Try to signal the reader. Return false for a closed descriptor and ignore write errors.
 Waker.wake() bool uses io sync:
  if tx.fd<0: return false
  _=tx.write_some("w") !net: 0
  true
 
+/// Read and discard queued signals until the socket stops returning data.
 Waker.drain() uses io sync:
  if rx.fd<0: return
  buf byte[256]
@@ -56,21 +65,26 @@ Waker.drain() uses io sync:
   n=rx.read_into(buf[..]) !net: break
   if n==0: break
 
+/// Close both sockets of the wakeup pair.
 Waker.close() uses io { rx.close(); tx.close() }
 
 struct Task: poll fn(uint) Step, arg uint, step Step, pslot,gen uint
 struct Runtime: tasks vec.Vec<Task>, poller net.Poller
 
+/// Create an empty cooperative runtime with its own I/O poller.
 runtime() Runtime uses alloc: Runtime{poller=net.poller()}
 
+/// Schedule `poll(arg)` and return its task ID. Finished task IDs can be reused.
 Runtime.spawn(poll fn(uint) Step,arg uint) uint uses alloc:
  for i..tasks.len:
   t=tasks[i]
   if t.step.state==DONE { tasks[i]=Task{=poll arg step=ready() gen=t.gen+1}; return i }
  id=tasks.len; tasks.push(Task{=poll arg step=ready()}); id
 
+/// Stop polling the task currently at tid. Ignore finished or out-of-range IDs.
 Runtime.cancel(tid uint) { if tid<tasks.len&&tasks[tid].step.state!=DONE: tasks[tid].step=done() }
 
+/// Count runnable tasks and tasks waiting for I/O or a timer.
 Runtime.active_count() uint { n=0; for t in tasks { if t.step.state!=DONE: n++ }; n }
 
 /// Polls each runnable task once per turn, checking I/O even if a peer keeps yielding ready().
@@ -114,6 +128,7 @@ Runtime.run()!net uses alloc io net sync:
   elif timeout<0: break
   elif timeout>0: sleep_ns(min_wake-now)
 
+/// Discard the task list and close the poller without running pending tasks.
 Runtime.close() uses alloc { tasks.close(); poller.close() }
 
 struct WakeCtx: w *Waker, flag *sync.Atomic, hits uint

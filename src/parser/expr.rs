@@ -277,9 +277,9 @@ impl Parser<'_> {
     fn parse_named_list(&mut self, close: &TokKind, mut shorthand: bool) -> Vec<LitField> {
         let (is_struct, mut out) = (*close == TokKind::RBrace, Vec::new());
         self.with_delim(true, false, |p| {
-            while !p.at(close) && !p.at(&TokKind::Eof) {
+            loop {
                 p.skip_nl_and_docs();
-                if p.at(close) || p.at(&TokKind::Eof) { break; }
+                if p.at(close) || p.at_stmt_end() { break; }
                 let (before, eq_sp) = (p.pos, p.cur().span);
                 let item_sh = is_struct && !(shorthand && out.is_empty()) && p.eat(&TokKind::Eq);
                 if item_sh && (p.at(close) || matches!(p.cur().kind, TokKind::Eof | TokKind::Comma | TokKind::Newline | TokKind::Semi)) {

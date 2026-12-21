@@ -1,0 +1,340 @@
+/// Prefix completions at a source byte offset in the current editor snapshot.
+import ast.*
+import tys.*
+
+struct Cursor:
+ sm *Sema
+ root,key uint
+ prefix,probe str
+ shadow,exact bool
+ binding uint
+ out *Buf
+ seen map.StrMap
+
+Cursor._add(name str,kind uint,bid uint=0) uses alloc mem:
+ if name.len==0 || name=="_" || name[0]=='$': return
+ if probe.len>0:
+  if name==probe && !shadow:
+   shadow=true
+   if exact: binding=suggest.name_start(sm.ctx,Expr{file=sm.ctx.mods[root].file s=name}) ?? NO
+  return
+ if !str.starts_with(name,prefix) || seen.has(name): return
+ seen.set(name,1)
+ if out.len>1: out.push_byte(',')
+ out.push("{\"label\":")
+ json.push_str(out,name)
+ out.push(",\"kind\":")
+ out.push_u64(kind)
+ if bid!=0:
+  info=lsp_builtins.info(bid)
+  label=Buf{}
+  info.label(bid,&label)
+  out.push(",\"detail\":");json.push_str(out,label.as_str())
+  out.push(",\"documentation\":");json.push_str(out,info.summary)
+ out.push_byte('}')
+
+// LSP CompletionItemKind values. Never offer methods as free functions.
+_kind(k uint) uint:
+ match k:
+  DK_FN | DK_EXTERN: 3
+  DK_GLOBAL: 6
+  DK_CONST: 21
+  DK_STRUCT: 22
+  DK_ENUM: 13
+  DK_IFACE: 8
+  DK_ERRALIAS: 25
+  _: 0
+
+Cursor._decls(mi uint,recv str="",via uint=NO) uses alloc mem io:
+ ctx=sm.ctx
+ if mi>=ctx.mods.len: return
+ m=ctx.mods[mi]
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if !str.starts_with(d.name,prefix) || (mi!=root && pool.is_priv(d.name)): continue
+  k=_kind(d.kind)
+  if k==0: continue
+  if d.kind==DK_FN:
+   if ctx.fndecls[d.a].recv!=recv: continue
+   if recv.len>0: k=2
+  elif recv.len>0: continue
+  if via!=NO:
+   if !sym.exposes(ctx,ctx.imports[via],d.name): continue
+   if imports.resolve_imported(sm,root,d.name,imports.PK_ANY,0,0,0,false)!=mi: continue
+  _add(d.name,k)
+
+Cursor._members(ty uint) uses alloc mem io:
+ if ty>=sm.tys.len || ty==T_ERR: return
+ sid=sm.struct_of(ty)
+ if sid!=NO:
+  s=sm.structs[sid]
+  for i..s.f_n:
+   nm=sm.sfields[s.f_s+i].name
+   if s.module==root || !pool.is_priv(nm): _add(nm,5)
+  recv=sm.structs[sid]
+  _decls(recv.module,if recv.is_mono: recv.orig_name else: recv.name)
+ elif sm.is_slice_like(ty) || sm.tys[ty].kind==K_ARRAY:
+  _add("len",5)
+  _add("ptr",5)
+ elif sm.tys[ty].kind==K_IFACE:
+  it=sm.ifaces[sm.tys[ty].a]
+  for i..it.im_n:
+   nm=sm.imethods[it.im_s+i].name
+   if it.module==root || !pool.is_priv(nm): _add(nm,2)
+ else:
+  eid=sm.enum_of(ty)
+  if eid!=NO:
+   en=sm.enums[eid]
+   _decls(en.module,if en.is_mono: en.orig_name else: en.name)
+
+// Visit only bindings on the AST path to the exact identifier. Walk outwards
+// so inner bindings win. A declaration does not bind its own initializer.
+Cursor._block(start,n,depth uint) bool uses alloc mem:
+ ctx=sm.ctx
+ if depth>256 || start>ctx.ids.len || n>ctx.ids.len-start: return false
+ for i..n:
+  if !_stmt(ctx.ids[start+i],depth+1): continue
+  j=i
+  while j>0:
+   j--
+   sid=ctx.ids[start+j]
+   if sid>=ctx.stmts.len: return false
+   st=ctx.stmts[sid]
+   if st.kind in SK_DECL,SK_USE: _add(st.s,6)
+   elif st.kind==SK_ASSIGN && st.a<ctx.exprs.len:
+    e=ctx.exprs[st.a]
+    fresh=sid<sm.sinfo.len && sm.sinfo[sid].is_new
+    if e.kind==EK_IDENT && (fresh || (probe.len>0 && !exact)): _add(e.s,6)
+   elif st.kind==SK_UNPACK:
+    // One tuple assignment can both update an outer name and introduce a local.
+    for k..st.b:
+     if exact:
+      if sid>=sm.sinfo.len: break
+      si=sm.sinfo[sid]
+      if !si.is_new || si.extra!=st.b || !sm.unpack_new(si,k): continue
+     _add(ctx.strs[st.a+k],6)
+  return true
+ false
+
+Cursor._stmt(sid,d uint) bool uses alloc mem:
+ ctx=sm.ctx
+ if sid>=ctx.stmts.len: return false
+ st=ctx.stmts[sid]
+ k=st.kind
+ if k==SK_DECL: return _expr(st.b,d)
+ if k in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: return _expr(st.a,d)
+ if k in SK_UNPACK,SK_ASSIGN:
+  if k==SK_ASSIGN && st.b==AO_SET && st.a==key && probe.len>0:
+   if !exact: shadow=true
+   elif sid<sm.sinfo.len && sm.sinfo[sid].is_new: _add(ctx.exprs[key].s,6)
+  return _expr(st.c,d) || (k==SK_ASSIGN && _expr(st.a,d))
+ if k==SK_GUARD: return _expr(st.a,d) || (st.b==GK_RETURN && _expr(st.c,d))
+ if k==SK_IF: return _branch(st.a,d)
+ if k==SK_MATCH: return _arms(st.a,st.b,st.c,d)
+ if k in SK_DEFER,SK_TRUST: return _block(st.a,st.b,d)
+ if k in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
+  if _expr(st.a,d) || (k==SK_FOR_RANGE && _expr(st.b,d)): return true
+  found=if k==SK_WHILE: _block(st.b,st.c,d) else: _block(st.c,st.d,d)
+  if !found && k!=SK_WHILE: found=_expr(if k==SK_FOR_ITER: st.b else: st.filter,d)
+  for i..st.f:
+   if !found: found=_expr(ctx.ids[st.e+i],d)
+  if found:
+   _add(st.s,6)
+   if k==SK_FOR_ITER && st.flag: _add(st.s2,6)
+   return true
+ false
+
+Cursor._branch(id,d uint) bool uses alloc mem:
+ ctx=sm.ctx
+ if id>=ctx.ifs.len: return false
+ f=ctx.ifs[id]
+ if _expr(f.cond,d): return true
+ if _block(f.th_s,f.th_n,d):
+  if f.has_bind: _add(f.bind,6)
+  return true
+ for i..f.el_n:
+  e=ctx.elifs[f.el_s+i]
+  if _expr(e.cond,d): return true
+  if _block(e.b_s,e.b_n,d):
+   if e.has_bind: _add(e.bind,6)
+   return true
+ _block(f.eb_s,f.eb_n,d)
+
+Cursor._arms(id,start,n,d uint) bool uses alloc mem:
+ ctx=sm.ctx
+ if _expr(id,d): return true
+ for i..n:
+  a=ctx.arms[start+i]
+  if !_block(a.b_s,a.b_n,d): continue
+  if a.p_n>0:
+   p=ctx.pats[a.p_s]
+   for j..p.b_n: _add(ctx.strs[p.b_s+j],6)
+  return true
+ false
+
+Cursor._expr(id,depth uint) bool uses alloc mem:
+ ctx=sm.ctx
+ if id>=ctx.exprs.len || depth>256: return false
+ if id==key: return true
+ e=ctx.exprs[id]
+ d=depth+1
+ k=e.kind
+ if k==EK_IF: return _branch(e.a,d)
+ if k==EK_MATCH: return _arms(e.a,e.b,e.c,d)
+ if k==EK_TRUST: return _block(e.a,e.b,d)
+ if k==EK_LAMBDA:
+  if !_block(e.c,e.d,d): return false
+  for i..e.b: _add(ctx.lam_params[e.a+i].name,6)
+  return true
+ if k==EK_CATCH:
+  if _expr(e.a,d): return true
+  for i..e.c:
+   a=ctx.carms[e.b+i]
+   if _block(a.b_s,a.b_n,d): return true
+ elif k==EK_CALL:
+  if _expr(e.a,d): return true
+  for i..e.ival:
+   if _expr(ctx.cargs[e.d+i].val,d): return true
+ elif k in EK_ARRAY,EK_CHAINED,EK_FSTR,EK_IN:
+  if k==EK_IN && _expr(e.a,d): return true
+  s=if k==EK_IN: e.b else: e.a
+  n=if k in EK_FSTR,EK_IN: e.c else: e.b
+  for i..n:
+   if _expr(ctx.ids[s+i],d): return true
+ elif k==EK_STRUCT:
+  for i..e.c:
+   if _expr(ctx.lfields[e.b+i].val,d): return true
+ elif k==EK_BINARY: return _expr(e.b,d) || _expr(e.c,d)
+ elif k in EK_UNARY,EK_CAST: return _expr(e.b,d)
+ elif k in EK_ADDROF,EK_DEREF,EK_FIELD,EK_TRY,EK_GENERIC_REF: return _expr(e.a,d)
+ elif k in EK_INDEX,EK_COALESCE,EK_SLICE: return _expr(e.a,d) || _expr(e.b,d) || (k==EK_SLICE && _expr(e.c,d))
+ false
+
+Cursor._locals(m Mod) bool uses alloc mem:
+ ctx=sm.ctx
+ if key>=ctx.exprs.len: return false
+ at=ctx.exprs[key]
+ for i..m.decl_n:
+  dl=ctx.decls[m.decl_s+i]
+  if dl.line>at.line: break
+  if i+1<m.decl_n && ctx.decls[m.decl_s+i+1].line<at.line: continue
+  if dl.kind==DK_TEST && _block(dl.a,dl.b,0): return true
+  if dl.kind!=DK_FN: continue
+  f=ctx.fndecls[dl.a]
+  if !_block(f.body_s,f.body_n,0): continue
+  for j..f.par_n: _add(ctx.params[f.par_s+j].name,6)
+  for j..f.tp_n: _add(ctx.strs[f.tp_s+j],25)
+  if f.recv.len>0: _add("self",6)
+  return true
+ false
+
+// The checker selected a local or capture. Keep the first declaration on
+// the path out of the reference, ignoring assignments to existing bindings.
+local_start(sm *Sema,root,key uint) ?uint uses alloc mem:
+ m=sm.ctx.mods[root]
+ sink=str.buf_new()
+ c=Cursor{=sm root key exact=true binding=NO out=&sink seen=map.str_new()}
+ c.probe=c.sm.ctx.exprs[key].s
+ if !c._locals(m) || c.binding==NO: return none
+ c.binding
+
+// Hover may fall back to a module declaration only with a known local scope.
+// An unresolved assignment could be a new binding even before checking.
+shadowed(sm *Sema,root,key uint,name str) bool uses alloc mem:
+ if root>=sm.ctx.mods.len || key>=sm.ctx.exprs.len || name.len==0: return true
+ m=sm.ctx.mods[root]
+ if sm.ctx.exprs[key].file!=m.file: return true
+ sink=str.buf_new()
+ c=Cursor{=sm root key probe=name out=&sink seen=map.str_new()}
+ !c._locals(m) || c.shadow
+
+// A parse error may leave loaded modules available before registration.
+_loaded(sm const *Sema,name str) uint:
+ if sm.mod_map.len!=0: return NO
+ target=NO
+ for i..sm.ctx.mods.len:
+  if sm.ctx.mods[i].name!=name: continue
+  if target!=NO: return NO
+  target=i
+ target
+
+// A partial module path can still identify an import before registration.
+qualifier(sm *Sema,root,key uint) uint uses alloc mem:
+ ctx=sm.ctx
+ if key>=ctx.exprs.len || root>=ctx.mods.len: return NO
+ m=ctx.mods[root]
+ base=ctx.exprs[key]
+ if base.kind!=EK_IDENT: return NO
+ target=NO
+ for i..m.imp_n:
+  imp=ctx.imports[m.imp_s+i]
+  if import_alias(imp)!=base.s: continue
+  mi=imports.resolve_imp_mod(sm,imp)
+  if mi==NO: mi=_loaded(sm,imp.path)
+  if mi>=ctx.mods.len || (target!=NO && target!=mi): return NO
+  target=mi
+ // A sibling module can be referenced without an explicit import.
+ if target==NO:
+  target=sm.lookup_mod(root,base.s)
+  if target==NO: target=_loaded(sm,base.s)
+ if target==NO: return NO
+ if shadowed(sm,root,key,base.s): return NO
+ for i..m.decl_n:
+  dl=ctx.decls[m.decl_s+i]
+  if (dl.kind in DK_GLOBAL,DK_CONST,DK_ENUM) && dl.name==base.s: return NO
+ target
+
+// A partially typed member can be a keyword (math.in) or empty (math.).
+// Resolve the receiver token even when the checker could not finish the call.
+Cursor._qual() uses alloc mem io:
+ if key<sm.einfo.len:
+  info=sm.einfo[key]
+  if info.rk!=RK_NONE || (info.ty>T_VOID && info.ty<sm.tys.len):
+   _members(info.ty)
+   return
+ target=qualifier(sm,root,key)
+ if target!=NO: _decls(target)
+
+Cursor._fill(off uint) uses alloc mem io:
+ ctx=sm.ctx
+ m=ctx.mods[root]
+ src=ctx.files[m.file].src
+ if off>src.len: return
+ at=off
+ while at>0 && str.is_alnum(src[at-1]): at--
+ prefix=src[at..off]
+ dot=at>0 && src[at-1]=='.'
+ b=at
+ if dot:
+  b--
+  while b>0 && str.is_alnum(src[b-1]): b--
+ for i..ctx.exprs.len:
+  e=&ctx.exprs[i]
+  if e.file!=m.file: continue
+  if dot && e.kind==EK_FIELD && e.s.len>0 && e.s.ptr==src[at..].ptr:
+   key=e.a
+   break
+  if e.kind==EK_IDENT && e.s.len>0 && e.s.ptr==src[b..].ptr:
+   key=i
+   break
+ if key>=ctx.exprs.len: return
+ if dot { _qual(); return }
+ _=_locals(m)
+ _decls(root)
+ for i..m.imp_n:
+  imp=ctx.imports[m.imp_s+i]
+  mi=imports.resolve_imp_mod(sm,imp)
+  if mi>=ctx.mods.len: continue
+  _add(import_alias(imp),9)
+  if imp.kind!=IK_NONE: _decls(mi,"",m.imp_s+i)
+ if prefix.len>0:
+  for bid in 1..BI_COUNT: _add(lsp_builtins.info(bid).name,3,bid)
+
+comp(sm *Sema,root,off uint) Buf uses alloc mem io:
+ out=str.buf_new()
+ out.push_byte('[')
+ if root<sm.ctx.mods.len:
+  c=Cursor{=sm root key=NO out=&out seen=map.str_new()}
+  c._fill(off)
+ out.push_byte(']')
+ out

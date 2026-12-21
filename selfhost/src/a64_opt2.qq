@@ -232,12 +232,12 @@ emit_in_val(g *AGen, ex Expr) uses alloc mem { hb = g.brs.len; if try_br_in(g, e
 
 // --- Direct-branch & dense jump-table scalar/tagged-enum `match` emission ---
 arm_is_wild(sm *tys.Sema, ar MatchArm, sg bool) bool uses mem:
- for j..ar.p_n { pt = sm.ctx.pats[ar.p_s + j]; if pt.kind == PK_WILD: return true; if pt.kind == PK_RANGE { _, _, md = fstr.pat_range_bounds(pt, sg); if md == 2: return true } }
+ for j..ar.p_n { pt = sm.ctx.pats[ar.p_s + j]; if pt.kind == PK_WILD: return true; if pt.kind == PK_RANGE { _, _, md = pt.range_bounds(sg); if md == 2: return true } }
  false
 emit_pat_br(g *AGen, sr, sty, pid uint, on_hit bool) uses alloc mem:
  sm = g.sm; pt = sm.ctx.pats[pid]; k = pt.kind
  if k == PK_WILD { if on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }
- if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sm.is_signed(sty)); if md != 1 { if (md == 2) == on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; cr = if lo_u != 0 { g.a.add_sub_const(16, sr, lo_u, 17, true); 16 } else: sr; if sp_u <= 0xfff: g.a.cmp_imm(cr, sp_u) else { hr = a64_reg.load_imm64(g, 17, sp_u); g.a.cmp(cr, hr) }; g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_LS else: CC_HI) << 5)); return }
+ if k == PK_RANGE { lo_u, sp_u, md = pt.range_bounds(sm.is_signed(sty)); if md != 1 { if (md == 2) == on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; cr = if lo_u != 0 { g.a.add_sub_const(16, sr, lo_u, 17, true); 16 } else: sr; if sp_u <= 0xfff: g.a.cmp_imm(cr, sp_u) else { hr = a64_reg.load_imm64(g, 17, sp_u); g.a.cmp(cr, hr) }; g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_LS else: CC_HI) << 5)); return }
  want = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if !pi.is_const && pi.vid == NO { if !on_hit: g.brs.push((g.a.reserve() << 10) | (18 << 5)); return }; pi.vid }
  if want == 0: g.brs.push((g.a.reserve() << 10) | ((if on_hit: 16 else: 17) << 5) | sr)
  else { if want <= 0xfff: g.a.cmp_imm(sr, want) else { hr = a64_reg.load_imm64(g, 17, want); g.a.cmp(sr, hr) }; g.brs.push((g.a.reserve() << 10) | ((if on_hit: CC_EQ else: CC_NE) << 5)) }
@@ -248,7 +248,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
   ar = sm.ctx.arms[a_s + i]; if arm_is_wild(sm, ar, sg) { def_arm = i; lim = i; break }; if ar.p_n == 0 { continue }; narms++
   for j..ar.p_n:
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind; lo = 0; hi = 0
-   if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 0: continue; if md != 1 || sp_u > 127: return false; lo = lo_u; hi = lo_u + sp_u }
+   if k == PK_RANGE { lo_u, sp_u, md = pt.range_bounds(sg); if md == 0: continue; if md != 1 || sp_u > 127: return false; lo = lo_u; hi = lo_u + sp_u }
    elif k == PK_INT || k == PK_CHAR || k == PK_VAR { lo = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else { pi = sm.pinfo[pid]; if (!pi.is_const && pi.vid == NO) || (is_tag && pi.is_const): return false; pi.vid }; hi = lo }
    else: return false
    if !has_v { mn = lo; mx = hi; has_v = true } else { if _jlt(lo, mn, sg): mn = lo; if _jlt(mx, hi, sg): mx = hi }
@@ -258,7 +258,7 @@ try_emit_match_jtab(g *AGen, sr, sslot, sty, a_s, a_n, rslot, rty uint, is_tag b
   ar = sm.ctx.arms[a_s + i]
   for j..ar.p_n:
    pid = ar.p_s + j; pt = sm.ctx.pats[pid]; k = pt.kind
-   if k == PK_RANGE { lo_u, sp_u, md = fstr.pat_range_bounds(pt, sg); if md == 1 { for q..(sp_u + 1) { ix = (lo_u - mn) + q; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } } } }
+   if k == PK_RANGE { lo_u, sp_u, md = pt.range_bounds(sg); if md == 1 { for q..(sp_u + 1) { ix = (lo_u - mn) + q; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } } } }
    else { v = if k == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) elif k == PK_CHAR: pt.ival else: sm.pinfo[pid].vid; ix = v - mn; if tbl[ix] == 255 { tbl[ix] = i as byte; used[i] = 1; ncov++ } }
  if ncov * 3 < span + 1: return false
  ir = if mn == 0: sr else { if (0 - mn) <= 0xfff: g.a.add_imm(16, sr, 0 - mn) else: g.a.add_sub_const(16, sr, mn, 17, true); 16 }

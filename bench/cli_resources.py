@@ -9,8 +9,10 @@ import tempfile
 from pathlib import Path
 
 if __package__:
+    from .cases.composition import _RECORD_STORE
     from .query_session import session
 else:
+    from cases.composition import _RECORD_STORE
     from query_session import session
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,6 +138,10 @@ test "π\\x00\\t\\xff": assert(true)
     assert "π\0\tÿ" in unit
     assert "dep.leaf" not in unit and {"unit.id<str>", "unit.id<uint>", "generic"} <= unit.keys()
     leaf = rows("unit.qq", "dep.qq")["dep.leaf"]
+    assert rows("--fn", "dep.leaf", "unit.qq") == {"dep.leaf": leaf}
+    assert rows("--fn", "id", "unit.qq") == {k: v for k, v in unit.items() if k.startswith("unit.id<")}
+    for args in (("--fn",), ("--fn", ""), ("--fn", "id", "--fn", "id")):
+        assert not json.loads(run("cost", "--json", "unit.qq", *args, cwd=tmp, code=2))["ok"]
     limit = unit["unit.main"]["stack_est_bytes"]
     assert limit == unit["unit.main"]["frame_est_bytes"] + leaf["frame_est_bytes"]
     run("check", "--stack-limit", str(limit), "unit.qq", cwd=tmp)
@@ -192,6 +198,15 @@ def check(qq, tmp):
         for text in (large, src + "\n", "main(): return\n", src, "main(\n", large, src):
             entry.write_text(text)
             assert query("c")["ok"] == (text != "main(\n")
+        # A scalar copy preserves the setter destination. Rebinding a pointer invalidates it.
+        precise = _RECORD_STORE.replace(" p.set(s)", " n=s.len\n k=n\n _=k\n p.set(s)")
+        rebound = precise.replace(" n=s.len", " p.first=b\n n=s.len")
+        for text, targets in ((precise, ["a"]), (rebound, ["a", "b"]), (precise, ["a"])):
+            entry.write_text(text)
+            fresh = query("ownership store", fresh=True)
+            assert fresh["may_store"] == [{"into": dst, "from": ["s"]} for dst in targets], fresh
+            assert query("ownership store") == query("ownership store") == fresh
+        entry.write_text(src)
     check_cost(run, tmp)
     files = ("client.qq", "lib.qq", "rev.qq")
     assert run("fmt", *files, cwd=tmp) == "".join(run("fmt", f, cwd=tmp) for f in files)
@@ -204,7 +219,7 @@ def check(qq, tmp):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\nfind Buf.push\nsafety\ncost\ns\nfind parse decimal\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
+    run("serve", hello, stdin="c\nfind Buf.push\nsafety\ncost --fn main\ncost\ncost --fn missing\ns\nfind parse decimal\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):

@@ -1,6 +1,8 @@
 /// Static resource estimates for checked source functions and tests in requested files.
 import tys.*
 
+const USAGE="usage: qq cost [--fn Name] [--json] [files...]"
+
 _types(sm *Sema, start, n uint, out *Buf):
  if n == 0: return
  out.push_byte('<')
@@ -34,21 +36,30 @@ _json(f const *FnInfo, c const *safety_stack.Cost, path, name str, out *Buf):
  out.push(if c.indirect: ",\"has_indirect_call\":true" else: ",\"has_indirect_call\":false")
  out.push(if f.calls_extern: ",\"calls_extern\":true}" else: ",\"calls_extern\":false}")
 
-report(sm *Sema, files *Vec<str>, json bool, out *Buf) bool uses io alloc mem:
+report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out *Buf, query str="") bool uses io alloc mem:
  ctx = sm.ctx
  if ctx.errs > 0:
   if json: autofix.check_json(ctx,true,0,"","",out,false)
   return false
- use roots = source_path.roots(&ctx.sp,files)
- use costs = safety_stack.estimates(sm)
+ decl = 0
+ if query.len > 0:
+  target,msg = impact.resolve_fn(ctx,query)
+  if msg.len > 0:
+   if json: cli_aux.query_error_json(query,msg,out)
+   else: _=cli_aux.query_error(query,msg,false)
+   return false
+  decl = target
+ use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
+ if costs.len == 0: safety_stack.estimates(sm, costs)
  use label = str.buf_new()
  if json: out.push("{\"ok\":true,\"functions\":[")
  first = true
  for i..sm.fns.len:
+  if decl != 0 && (sm.fns[i].decl as uint) != decl: continue
   f = sm.fns[i]
   if f.decl == 0 && !f.is_test && drop_plan.is_helper(sm, i): continue
   path = ctx.files[f.file].path
-  if !roots.has(path): continue
+  if decl == 0 && !roots.has(path): continue
   label.clear(); _name(sm, &f, &label)
   c = &costs[i]
   if json:

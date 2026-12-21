@@ -10,10 +10,10 @@ struct WGen:
  b, ro Buf
  ro_map, sdesc_map map.StrMap
  glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ext_imp, ext_list, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln Vec<uint>
- glob_base, glob_sz, rt_used, imp_trap, fn_base, last_err_fn, chk_idx_fn, chk_u32_fn, copy16_fn, mcpy_fn, mzero_fn, alloc_fn, realloc_fn, free_fn, str_eq_fn, crc32_fn, bswap64_fn, sha256_fn, sha2_k_off, umulh_fn, init_fn, sdesc_base, zero_ro, zero_ro_sz uint
+ glob_base, glob_sz, rt_used, imp_trap, fn_base, last_err_fn, chk_idx_fn, chk_u32_fn, chk_seq_ptr_fn, chk_seq_p8_fn, chk_seq_p1_fn, chk_seq_ld64_fn, chk_seq_ld8u_fn, chk_seq_copy_fn, trap5_fn, copy16_fn, zero16_fn, mcpy_fn, mzero_fn, alloc_fn, realloc_fn, free_fn, str_eq_fn, str_eq_lit_fn, str_eq_s_fn, crc32_fn, crc32_t_off, bswap64_fn, sha256_fn, sha2_k_off, umulh_fn, init_fn, sdesc_base, sdesc_pack, zero_ro, zero_ro_sz uint
  has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, is_web, has_gpu, self_nopin, has_call, cur_has_ret bool
  err str
- cur_fn, sret_loc, self_off, self_wloc, self_i32, self_rd, scan_d, tcur, tmax, tpin, fp_loc, psp_loc, ti0, t0, t1, depth, n_prom, n_pi32, wbase, wcur, wmax, last_ret_pos, last_fp_s, last_fp_e, last_zext_e, last_lset_pos, last_lset_e, last_lset_loc uint
+ cur_fn, sret_loc, self_off, self_wloc, self_i32, self_rd, scan_d, tcur, tmax, tpin, fp_loc, psp_loc, ti0, t0, t1, depth, n_prom, n_pi32, wbase, wcur, wmax, last_ret_pos, last_fp_s, last_fp_e, last_zext_e, last_lset_pos, last_lset_e, last_lset_loc, tco_kind, tco_d, tco_acc uint
  loc_off, loc_ty, loc_wloc, loc_i32, loc_nopin, loc_used, loc_wr, loc_rd, ret_s, ret_e, ret_d Vec<uint>
  clean Vec<Cleanup>
  loops Vec<LoopCtx>
@@ -55,6 +55,7 @@ emit_copy_n(g *WGen, n uint) uses alloc:
 emit_zero_n(g *WGen, n uint) uses alloc:
  if n == 0 { op(&g.b, DROP) }
  elif n == 1 || n == 2 || n == 4 || n == 8 { i64c(&g.b, 0); mem_op(&g.b, if n == 1: I64_ST8 elif n == 2: I64_ST16 elif n == 4: I64_ST32 else: I64_ST, 0, 0) }
+ elif n == 16 && g.zero16_fn != NO: call(&g.b, g.zero16_fn)
  elif g.mzero_fn != NO { i32c_u(&g.b, n); call(&g.b, g.mzero_fn) }
  else { i32c(&g.b, 0); i32c_u(&g.b, n); mem_fill(&g.b) }
 emit_zero_fp(g *WGen, off, n uint) uses alloc:
@@ -105,8 +106,8 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_slot=_slots(sm.fns.len) ca_off=_slots(sm.const_arrs.len)
   reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=_slots(sm.fns.len)
   rt_imp=_slots(RT_COUNT) ext_imp=_slots(sm.externs.len) ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=_slots(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
-  imp_trap=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO copy16_fn=NO mcpy_fn=NO mzero_fn=NO
-  alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
+  imp_trap=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO chk_seq_ptr_fn=NO chk_seq_p8_fn=NO chk_seq_p1_fn=NO chk_seq_ld64_fn=NO chk_seq_ld8u_fn=NO chk_seq_copy_fn=NO trap5_fn=NO copy16_fn=NO zero16_fn=NO mcpy_fn=NO mzero_fn=NO
+  alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO str_eq_lit_fn=NO str_eq_s_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
   release=release unchecked=unchecked is_web=is_web
   err="" cur_fn=NO sret_loc=NO self_wloc=NO self_i32=NO last_fp_s=NO last_fp_e=NO last_zext_e=NO last_lset_pos=NO last_lset_e=NO last_lset_loc=NO
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_wloc=vec.new<uint>() loc_i32=vec.new<uint>() loc_nopin=vec.new<uint>() loc_used=vec.new<uint>() loc_wr=vec.new<uint>() loc_rd=vec.new<uint>()
@@ -140,20 +141,15 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  if g.need_realloc || is_web { g.need_alloc = true; g.need_free = true }
  if g.need_alloc || g.need_u32: g.has_trap = true
  if (!g.unchecked && g.has_idx) || g.has_div { fl = vec.with_cap<bool>(sm.fns.len); for fi..sm.fns.len { fl.push(g.fn_slot[fi] != NO) }; g.elid = verify.compute_elidable_live(sm.ctx, sm, &fl, g.unchecked || !g.has_idx, !g.release); fl.close() }
- if g.has_sha2:
-  while (g.ro.len & 3) != 0: g.ro.push_byte(0)
-  g.sha2_k_off = RODATA_BASE + g.ro.len
-  for i..64: wasm_enc.f32(&g.ro, a64_sha2.k_word(i))
- if g.zero_ro_sz > 0:
-  while (g.ro.len & 7) != 0: g.ro.push_byte(0)
-  g.zero_ro = RODATA_BASE + g.ro.len
-  for _i..g.zero_ro_sz: g.ro.push_byte(0)
- if g.sdesc_ro.len > 0:
-  while (g.ro.len & 7) != 0: g.ro.push_byte(0)
-  g.sdesc_base = RODATA_BASE + g.ro.len
-  for i..g.sdesc_ro.len { wasm_enc.f64(&g.ro, g.sdesc_ro[i]); wasm_enc.f64(&g.ro, g.sdesc_ln[i]) }
+ if g.has_sha2 { while (g.ro.len & 3) != 0 { g.ro.push_byte(0) }; g.sha2_k_off = RODATA_BASE + g.ro.len; for i..64: wasm_enc.f32(&g.ro, a64_sha2.k_word(i)) }
+ if g.has_crc32 { while (g.ro.len & 3) != 0 { g.ro.push_byte(0) }; g.crc32_t_off = RODATA_BASE + g.ro.len; for i..256 { c = i; for _b..8 { c = (c >> 1) ^ (if (c & 1) != 0: 0xedb88320 else: 0) }; wasm_enc.f32(&g.ro, c) } }
+ if g.zero_ro_sz > 0 { while (g.ro.len & 7) != 0 { g.ro.push_byte(0) }; g.zero_ro = RODATA_BASE + g.ro.len; for _i..g.zero_ro_sz: g.ro.push_byte(0) }
+ if g.sdesc_ro.len >= 16 { g.sdesc_pack = RODATA_BASE + g.ro.len; for i..g.sdesc_ro.len { uleb(&g.ro, g.sdesc_ro[i] - RODATA_BASE); uleb(&g.ro, g.sdesc_ln[i]) }; g.has_init = true }
+ elif g.sdesc_ro.len > 0 { while (g.ro.len & 7) != 0 { g.ro.push_byte(0) }; g.sdesc_base = RODATA_BASE + g.ro.len; for i..g.sdesc_ro.len { wasm_enc.f64(&g.ro, g.sdesc_ro[i]); wasm_enc.f64(&g.ro, g.sdesc_ln[i]) } }
  wasm_iface.emit_vtables(&g)
- g.glob_base = pool.align_u(RODATA_BASE + (if g.ro.len > 1: g.ro.len else: 0), 16)
+ ro_end = RODATA_BASE + (if g.ro.len > 1: g.ro.len else: 0)
+ if g.sdesc_pack != 0 { g.sdesc_base = pool.align_u(ro_end, 8); g.glob_base = pool.align_u(g.sdesc_base + g.sdesc_ro.len * 16, 16) }
+ else: g.glob_base = pool.align_u(ro_end, 16)
  init_sp = pool.align_u(g.glob_base + g.glob_sz, 4096) + STACK_SIZE
  heap_base = pool.align_u(init_sp + 16, PAGE_SIZE)
  init_pages = heap_base / PAGE_SIZE + (if g.need_alloc: 4 else: 0)
@@ -165,13 +161,14 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  wasm_web.emit_ext_imports(sm, &g.ext_list, &g.ext_imp, &st, &imp_tid)
  h0 = imp_tid.len
  g.last_err_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 8))
- if g.has_trap && g.has_idx { g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12)) }
+ if g.has_trap && g.has_idx { g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12)); if g.reach.len >= 8 { g.chk_seq_ptr_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 15)); g.chk_seq_p8_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_p1_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_ld64_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_ld8u_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_copy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 18)) } }
+ if g.has_trap && g.reach.len >= 8 { g.trap5_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 10)) }
  if g.has_trap && (g.need_alloc || g.need_u32) { g.chk_u32_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 14)) }
- if g.reach.len >= 8 { g.copy16_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)); g.mcpy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 13)); g.mzero_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)) }
+ if g.reach.len >= 8 { g.copy16_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)); g.zero16_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 10)); g.mcpy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 13)); g.mzero_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)) }
  if g.need_alloc { g.alloc_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 5)) }
  if g.need_free { g.free_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 10)) }
  if g.need_realloc { g.realloc_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 7)) }
- if g.has_str_eq { g.str_eq_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 4)) }
+ if g.has_str_eq { g.str_eq_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 4)); if g.reach.len >= 8 { g.str_eq_lit_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 3)); g.str_eq_s_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 7)) } }
  if g.has_crc32 { g.crc32_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 11)) }
  if g.has_bswap { g.bswap64_fn = h0 + fn_tids.len; fn_tids.push(sig_i64(&st, 1, true)) }
  if g.has_sha2 { g.sha256_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)) }
@@ -226,14 +223,15 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
   section(&out, SEC_ELEM, &sec); sec.len = 0
  uleb(&sec, fn_tids.len)
  emit_last_err(&sec)
- if g.chk_idx_fn != NO: emit_chk_idx_fn(&sec, g.imp_trap)
+ if g.chk_idx_fn != NO { emit_chk_idx_fn(&sec, g.imp_trap); if g.chk_seq_ptr_fn != NO { emit_chk_seq_ptr(&sec, g.imp_trap); emit_chk_seq_p8(&sec, g.imp_trap); emit_chk_seq_p1(&sec, g.imp_trap); emit_chk_seq_ld64(&sec, g.imp_trap); emit_chk_seq_ld8u(&sec, g.imp_trap); emit_chk_seq_copy(&sec, g.imp_trap) } }
+ if g.trap5_fn != NO: emit_trap5_if(&sec, g.imp_trap)
  if g.chk_u32_fn != NO: emit_chk_u32(&sec, g.imp_trap)
- if g.copy16_fn != NO { emit_copy16(&sec); emit_mcpy(&sec); emit_mzero(&sec) }
+ if g.copy16_fn != NO { emit_copy16(&sec); emit_zero16(&sec); emit_mcpy(&sec); emit_mzero(&sec) }
  if g.need_alloc: emit_alloc(&sec, g.imp_trap, g.need_free)
  if g.need_free: emit_free(&sec)
  if g.need_realloc: emit_realloc(&sec, g.alloc_fn, g.free_fn)
- if g.has_str_eq: emit_str_eq(&sec)
- if g.has_crc32: wasm_isa.emit_crc32(&sec)
+ if g.has_str_eq { emit_str_eq(&sec); if g.str_eq_lit_fn != NO { emit_str_eq_lit(&sec, g.str_eq_fn); emit_str_eq_s(&sec, g.str_eq_fn) } }
+ if g.has_crc32: wasm_isa.emit_crc32(&sec, g.crc32_t_off)
  if g.has_bswap: wasm_isa.emit_bswap64(&sec)
  if g.has_sha2: wasm_isa.emit_sha256_block(&sec, g.sha2_k_off)
  if g.has_umulh: wasm_isa.emit_umulh(&sec)
@@ -420,7 +418,7 @@ _reset_fn(g *WGen, fid, nslots uint):
  g.ret_s.clear(); g.ret_e.clear(); g.ret_d.clear(); g.clean.clear(); g.loops.clear()
  g.b.len = 0; g.depth = 0; g.tcur = 0; g.tmax = 0; g.tpin = 0; g.self_off = 0; g.self_wloc = NO; g.self_i32 = NO; g.self_rd = 0; g.scan_d = 0; g.self_nopin = false; g.has_call = false; g.cur_has_ret = false
  g.n_prom = 0; g.n_pi32 = 0; g.wcur = 0; g.wmax = 0; g.last_ret_pos = 0
- g.last_fp_s = NO; g.last_fp_e = NO; g.last_zext_e = NO; g.last_lset_pos = NO; g.last_lset_e = NO; g.last_lset_loc = NO
+ g.last_fp_s = NO; g.last_fp_e = NO; g.last_zext_e = NO; g.last_lset_pos = NO; g.last_lset_e = NO; g.last_lset_loc = NO; g.tco_kind = 0; g.tco_d = 0; g.tco_acc = NO
  g.fp_loc = nslots; g.psp_loc = nslots + 1; g.ti0 = nslots + 2; g.t0 = nslots + 3; g.t1 = nslots + 4; g.wbase = nslots + 5
 
 _emit_fn(g *WGen, fid uint, sec, body *Buf):
@@ -433,6 +431,7 @@ _emit_fn(g *WGen, fid uint, sec, body *Buf):
 _emit_init(g *WGen, sec, body *Buf):
  _reset_fn(g, NO, 0); g.sret_loc = NO
  wasm_reg.plan_init(g); pin_tmp(g)
+ if g.sdesc_pack != 0 { mw = g.wcur; u0 = wasm_reg.alloc_i64(g); u1 = wasm_reg.alloc_i64(g); u2 = wasm_reg.alloc_i64(g); u3 = wasm_reg.alloc_i64(g); u4 = wasm_reg.alloc_i64(g); emit_unpack_sdesc(&g.b, g.sdesc_pack, g.sdesc_base, g.sdesc_ro.len, u0, u1, u2, u3, u4); g.wcur = mw }
  for gi..g.sm.globals.len:
   gl = g.sm.globals[gi]; if gl.val == NO: continue
   m = g.tcur; mw = g.wcur; i32c_u(&g.b, g.glob_base + g.glob_off[gi])
@@ -473,7 +472,7 @@ _emit_test_run(g *WGen, tests *Vec<uint>, sec *Buf):
  lget(&b, 0); i32c(&b, 0); op(&b, I32_LT_S); op(&b, IF); op(&b, I32); i32c(&b, 0); op(&b, ELSE); i32c(&b, 3); op(&b, END); op(&b, END)
  put_body(sec, &b); b.close()
 set_drop_flag(g *WGen, fl, val uint) uses alloc { if fl < g.loc_wloc.len && g.loc_wloc[fl] != NO { i64c(&g.b, val); lset(&g.b, g.loc_wloc[fl]) } else { lget(&g.b, g.fp_loc); i64c(&g.b, val); mem_op(&g.b, I64_ST8, 0, g.loc_off[fl]) } }
-begin_flag_if(g *WGen, fl uint) uses alloc { if fl < g.loc_wloc.len && g.loc_wloc[fl] != NO { lget(&g.b, g.loc_wloc[fl]); op(&g.b, I64_EQZ); op(&g.b, I32_EQZ) } else { lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, g.loc_off[fl]) }; begin_if(g, VOID) }
+begin_flag_if(g *WGen, fl uint) uses alloc { if fl < g.loc_wloc.len && g.loc_wloc[fl] != NO { lget(&g.b, g.loc_wloc[fl]); op(&g.b, I32_WRAP) } else { lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, g.loc_off[fl]) }; begin_if(g, VOID) }
 emit_acts(g *WGen, s, n uint) uses alloc { for i..n { ac = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, ac.flag_lid, ac.val as uint) } }
 emit_expr_acts(g *WGen, eid uint) uses alloc { s, n = drop_plan.expr_acts(g.sm, eid); emit_acts(g, s, n) }
 emit_stmt_acts(g *WGen, sid uint) uses alloc { s, n = drop_plan.stmt_acts(g.sm, sid); emit_acts(g, s, n) }

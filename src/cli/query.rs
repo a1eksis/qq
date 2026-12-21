@@ -168,9 +168,10 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
         let sf = sm.get(d.span.file);
         let (l, c) = sf.line_byte_col(d.span.start);
         let _ = write!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
-        if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
+        for (kind, site) in d.related() {
+            let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
             let (line, col) = file.line_byte_col(site.start);
-            out.push_str(" (mutation at ");
+            let _ = write!(out, " ({kind} at ");
             if site.file != d.span.file { let _ = write!(out, "{}:", file.name); }
             let _ = write!(out, "{line}:{col})");
         }

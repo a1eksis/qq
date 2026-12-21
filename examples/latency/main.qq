@@ -1,0 +1,80 @@
+/// Try `qq run examples/latency/main.qq` or append `-- requests.jsonl /search` to filter a file.
+/// Use `-- --demo /checkout` to filter the built-in data instead.
+import std/bufio
+import std/fs
+import std/serde
+import std/str
+import report: WINDOW
+
+const USAGE = "usage: latency [FILE | --demo] [ENDPOINT]"
+
+_sample() str.Buf uses alloc:
+ times=[8,21,7,16,67,4,12,44,19,97,9,28,10,27,231,3,16,14,11,1230,2,8,19,26,641]
+ data=str.buf_new()
+ e=report.Event{endpoint=str.buf_new() ms=none}
+ for i,ms in times:
+  e.endpoint.clear()
+  e.endpoint.push(if i%5==4: "/checkout" else: "/search")
+  e.ms=ms
+  serde.to_json(&e,&data)
+  data.push_byte('\n')
+ data
+
+_report() report.Report!open|read uses io alloc:
+ recent uint[WINDOW]
+ endpoint=if args_len()==3: arg(2) else: ""
+ if args_len()>1 && arg(1)!="--demo":
+  input=bufio.reader_file(fs.open(arg(1))?)
+  return report.summarize(&input,recent,endpoint)?
+ data=_sample()
+ input=bufio.reader_str(data.as_str())
+ report.summarize(&input,recent,endpoint)?
+
+main() int uses io alloc:
+ if args_len()==2 && arg(1)=="--help" { puts(USAGE); return 0 }
+ if args_len()>3 { eputs(USAGE); return 2 }
+ r=_report() !open {
+  eputs("latency: cannot open input")
+  return 1
+ } !read {
+  eputs("latency: cannot read input")
+  return 1
+ }
+ chart=r.chart()
+ puts(chart.as_str())
+ 0
+
+test "nearest ranks and the slow tail":
+ data=_sample()
+ recent uint[25]
+ all=bufio.reader_str(data.as_str())
+ r=report.summarize(&all,recent)?
+ assert(r.n==25 && r.invalid==0 && r.p50==16 && r.p95==641 && r.slowest==1230)
+ assert(r.bins[0]==7 && r.bins[1]==9 && r.bins[7]==1)
+ search=bufio.reader_str(data.as_str())
+ f=report.summarize(&search,recent,"/search")?
+ assert(f.matched==20 && f.filtered==5 && f.p50==12 && f.p95==28 && f.slowest==44)
+
+test "only matching records advance the window":
+ data=_sample()
+ recent uint[2]
+ input=bufio.reader_str(data.as_str())
+ r=report.summarize(&input,recent,"/checkout")?
+ assert(r.n==2 && r.matched==5 && r.filtered==20 && r.p50==641 && r.p95==1230)
+
+test "an absent field cannot inherit the previous value":
+ input=bufio.reader_str("{\"endpoint\":\"/a\",\"ms\":1}\n{\"ms\":2}\n{\"endpoint\":\"/a\"}\n")
+ recent uint[2]
+ r=report.summarize(&input,recent,"/b")?
+ assert(r.filtered==1 && r.invalid==2 && r.n==0)
+ out=r.chart()
+ assert(out.as_str()=="matched=0 filtered=1 invalid=2\nNo matching samples")
+
+test "skip invalid values and oversized lines, then decode the unterminated final record":
+ data=str.repeat("x",report.LINE_BYTES)
+ data.push("\n{\"endpoint\":\"/a\",\"ms\":-1}\r\n{\"endpoint\":\"/a\",\"ms\":0.5}\n")
+ data.push("{\"endpoint\":\"/a\"}\n{\"endpoint\":\"\\/a\",\"ms\":0}")
+ recent uint[3]
+ input=bufio.reader_str(data.as_str())
+ r=report.summarize(&input,recent,"/a")?
+ assert(r.n==1 && r.invalid==4 && r.bins[0]==1 && r.p95==0)

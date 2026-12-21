@@ -162,7 +162,8 @@ def operand(item):
             "!": f"if ok: Item{{6}} else: {name}"}[op]
 
 
-PRELUDE = """mut trace=0
+PRELUDE = """import std/str
+mut trace=0
 mut count=0
 struct Item: n uint
 mark(n uint) uses mem { trace=trace*10+n; count++ }
@@ -240,7 +241,42 @@ field(ok bool)!stop uses mem { defer mark(6); n=peek(&Item{2}.n,later(ok)?); mar
 whole(ok bool)!stop uses mem { defer mark(6); n=read_item(&Item{2},later(ok)?); mark(n) }
 named(ok bool)!stop uses mem { v=Item{2}; defer mark(6); n=peek(&v.n,later(ok)?); mark(n) }
 reordered(ok bool)!stop uses mem { defer mark(6); n=weighted(bias=later(ok)?,p=&Item{1}); mark(n) }
+
+Item.dest() *uint uses mem { mark(6); &n }
+struct Piece: data str.Buf, done Item
+Piece.view() str: data.as_str()
+piece(s str,n uint) Piece uses alloc: Piece{str.repeat(s,n),Item{n}}
+joined(a,b str,d uint) uint { assert(a=="a"&&b=="bb"&&d==5); a.len+b.len+1 }
+width(s str) uint { assert(s=="abb5"); s.len }
+store_call(ok bool)!stop uses alloc mem:
+ defer mark(5)
+ *Item{3}.dest()=joined(piece("a",1).view(),piece("b",2).view(),later(ok)?)
+ mark(7)
+store_parts(ok bool)!stop uses alloc mem:
+ defer mark(5)
+ *Item{3}.dest()=width(f"{piece("a",1).view()}{piece("b",2).view()}{later(ok)?}")
+ mark(7)
 """
+
+
+def composed_events(parts, ok):
+    # The destination outlives both views. A formatter copies each part
+    # immediately, whereas argument borrows last until dispatch or unwind.
+    value, events, pending = 3, [6], []
+    fields = ("a", "bb")
+    for owner in range(1, len(fields) + 1):
+        (events if parts else pending).append(owner)
+    events.append(9)  # later() runs after both operands.
+    events.extend(reversed(pending))
+    if ok:
+        value = len("".join(fields) + str(5))
+    events.append(value)  # Closing the destination observes the committed value.
+    if ok:
+        events.append(7)
+    events.append(5)  # defer
+    if not ok:
+        events.append(8)  # caller's catch
+    return "".join(map(str, events))
 
 
 def borrowed_calls():
@@ -256,10 +292,13 @@ def borrowed_calls():
     # Bias runs first. Failure skips owner 1, success uses the omitted scale.
     yield "reordered(true) !stop: mark(8)", "9176"
     yield "reordered(false) !stop: mark(8)", "968"
+    for name, parts in (("store_call", False), ("store_parts", True)):
+        for ok in (False, True):
+            yield f"{name}({str(ok).lower()}) !stop: mark(8)", composed_events(parts, ok)
 
 
 def program():
-    definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses mem io:"], []
+    definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses alloc mem io:"], []
     for i, trial in enumerate(dict.fromkeys(trials())):
         name = f"trial{i}"
         definitions.append(trial.body(name))
@@ -301,7 +340,7 @@ def compare(result, rows):
 
 
 def main():
-    from cases import ownership_slots, ownership_steps
+    from cases import ownership_slots, ownership_steps, parallel
     import ownership_replacement
 
     targets = {t.name: t for t in tb.TARGETS}
@@ -322,6 +361,9 @@ def main():
         ("replacement", ownership_replacement.program),
         ("steps", ownership_steps.program),
         ("slots", ownership_slots.program),
+        ("deque", ownership_slots.deque_program),
+        ("channel", ownership_slots.channel_program),
+        ("handles", parallel.program),
     )
     failures = 0
     with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
@@ -331,6 +373,9 @@ def main():
             assert rows and all(0 < len(s) <= 19 and s.isdecimal() for _, s in rows)
             src.write_text(source, encoding="utf-8")
             for name in names:
+                if suite in ("channel", "handles") and targets[name].backend in ("aarch64-linux", "riscv64-linux"):
+                    print(f"SKIP {suite} {name} (no mutex runtime)")
+                    continue
                 result = run(args.qq.resolve(), args.qqc.resolve(), targets[name], src)
                 error = compare(result, rows)
                 if error:

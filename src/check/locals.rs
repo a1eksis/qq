@@ -1,10 +1,60 @@
 // Only wide scopes need a lookup index. Keep the ordered bindings for shadowing
 // and suggestions. A bucket links its entries newest first using slot numbers.
-use super::fx::{BindingKind, FnCtx, FxHasher, ScopeBinding};
-use crate::types::TyId;
+use super::collect::Checker;
+use super::fx::{BindingKind, FnCtx, FxHasher, FxMap, FxSet, ScopeBinding};
+use super::ExprRes;
+use crate::ast::{Arena, Expr, ExprId};
+use crate::types::{FnId, Ty, TyId};
 use std::hash::Hasher;
 
 const LINEAR_LIMIT: usize = 16;
+
+// Keep call expressions indirect. A write or alias anywhere invalidates the
+// whole binding, including calls preceding a write on a loop back edge.
+#[derive(Default)]
+pub(super) struct FnValues {
+    calls: FxMap<ExprId, ExprId>,
+    retired: FxSet<ExprId>,
+}
+
+impl FnValues {
+    pub fn note_call(&mut self, ctx: &FnCtx, callee: ExprId, kind: BindingKind) {
+        if let BindingKind::FnValue(init) = kind
+            && ctx.report && !ctx.in_trust && !ctx.in_defer && !ctx.declares_mem
+        {
+            self.calls.insert(callee, init);
+        }
+    }
+
+    pub fn retire(&mut self, kind: BindingKind) {
+        if let BindingKind::FnValue(init) = kind { self.retired.insert(init); }
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn fn_value_kind(&self, arena: &Arena, ctx: &FnCtx, value: Option<ExprId>, ty: TyId) -> BindingKind {
+        if ctx.report && let Some(init) = value
+            && self.expr_ty[init.0 as usize] == ty && self.is_ty(init, |t| matches!(t, Ty::FnPtr { .. }))
+            && matches!(self.expr_res.get(&init), Some(ExprRes::FnVal(_)))
+            && !matches!(arena.get_expr(init).0, Expr::Lambda { .. })
+        { BindingKind::FnValue(init) } else { BindingKind::Local }
+    }
+
+    pub(super) fn retire_local_fn(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) {
+        if ctx.report && self.is_ty(id, |t| matches!(t, Ty::FnPtr { .. }))
+            && let Expr::Ident(name) = arena.get_expr(id).0 && let Some(binding) = ctx.local(name)
+        { self.fn_values.retire(binding.2); }
+    }
+
+    pub(super) fn known_fn(&self, callee: ExprId, nargs: usize) -> Option<FnId> {
+        let init = self.fn_values.calls.get(&callee)?;
+        if self.fn_values.retired.contains(init) || nargs >= 64 { return None; }
+        let &ExprRes::FnVal(f) = self.expr_res.get(init)? else { return None };
+        let sig = &self.fns[f.0 as usize];
+        (sig.recv.is_none() && sig.recv_enum.is_none() && !sig.fallible && sig.errs.is_empty()
+            && sig.params.len() == nargs).then_some(f)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Locals {

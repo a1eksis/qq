@@ -139,6 +139,34 @@ size(a,b const *Row) uint uses alloc:
             ("write", "if x=r.item:", 'x.push("!")', "err:E114"),
         )
     ],
+    # An integer-backed owner borrows the optional slot. An ordinary integer is copied.
+    *[
+        Case("transfer_handle_" + name, "temporal", "check", "err:E130" if root else "pass",
+             """struct Handle: id uint
+Handle.close(): id=0
+Handle.read() uint: id
+struct Row: item ?Handle, tag ?uint, count uint
+Row.bump(): count++
+main():
+ opt ?Handle=Handle{1}
+ p const *?Handle=&opt
+ row=Row{Handle{2},3,0}
+ r const *Row=&row
+ """ + header + ":\n  " + body + "\n",
+             must_contain=(f"use of 'x' invalidated by mutation of '{root}'",) if root else (), selfhost_strict=True)
+        for name, header, body, root in (
+            ("clear", "if x=*p", "opt=none; _=x.read()", "opt"),
+            ("field", "if x=r.item", "row.item=none; _=x.id", "row"),
+            ("replace", "while x=*p", "opt=Handle{4}; _=x.id; break", "opt"),
+            ("row", "while r.item as x", "row=Row{Handle{4},5,0}; _=x.id; break", "row"),
+            ("sibling", "if x=r.item", "row.count++; _=x.id", ""),
+            ("sibling_loop", "while x=r.item", "row.bump(); _=x.id; break", ""),
+            ("sibling_clear", "if x=r.item", "row.count++; row.item=none; _=x.id", "row"),
+            ("before", "if x=r.item", "n=x.id; row.item=none; _=n", ""),
+            ("separate", "while x=*p", "row.item=none; _=x.id; break", ""),
+            ("scalar", "if n=r.tag", "row.tag=none; _=n", ""),
+        )
+    ],
     _check("optional_taken", """take(a ?Leaf) uses mem:
  if x=a: record(x.n)
  if y=a: record(y.n)

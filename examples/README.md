@@ -1,0 +1,62 @@
+# Examples
+
+Run these from the repository root with the [self-hosted compiler](../CONTRIBUTING.md#build-and-test). The first three projects include sample data.
+
+## Where did the time go?
+
+[Latency](latency/main.qq) reads one JSON request per line. The [report](latency/report.qq) keeps the last 4,096 matching requests in a ring and sorts them once at the end. Try switching `/search` to `/checkout`.
+
+```sh
+qq run examples/latency/main.qq -- --demo /search
+qq test examples/latency/main.qq
+```
+
+For the smallest version, [pass a few numbers](multi/main.qq) to a [sibling module](multi/math.qq) and get p50 and p95 back.
+
+## Draw a flame graph in the browser
+
+[The parser](flamegraph/profile.qq) combines stacks with a common prefix. [The page](flamegraph/main.qq) turns sample counts into widths. Paste your own folded stacks or change a count in the sample. Hover over a frame or focus it with Tab to see its total and self samples.
+
+```sh
+qq test examples/flamegraph/profile.qq
+mkdir -p target
+qq build -t web -o target/graph examples/flamegraph/main.qq
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/graph
+```
+
+Open [localhost:8000](http://127.0.0.1:8000/). The graph runs in your tab.
+
+## Audit a site offline
+
+[The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks the inputs and decodes DNS records. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.
+
+```sh
+qq run examples/site_audit/main.qq -- --format json
+qq test examples/site_audit/main.qq examples/site_audit/audit.qq examples/site_audit/report.qq
+```
+
+## Pick a smaller problem
+
+| Task | Start here |
+| --- | --- |
+| Compare two text files | [Line diff](diff.qq) trims common ends and finds a shortest edit script. Run without arguments for a demo. With two paths, exit codes are 0 for equal, 1 for different and 2 for an error. |
+| Process a stream | [Frames](frames.qq) handles split headers in a ring buffer. [Logging](logging.qq) recovers after bad JSON lines. |
+| Keep a running balance | [Ledger](ledger.qq) posts double-entry transactions with decimal amounts. [Key-value store](kv_demo.qq) compacts and reopens a write-ahead log. |
+| Move work between threads | [Channels](channels.qq) counts bytes and newlines in parallel and prints results in argument order. |
+| Work with network data | [Upload](upload.qq) streams multipart fields into gzip. [TCP echo](tcp_echo.qq) has loopback and cooperative scheduling tests. |
+| Use reflection | [Serialization](serde_demo.qq) encodes one record as JSON and binary. [Settings](ui_demo.qq) builds controls from its fields. |
+| Draw a UI | Try a [browser counter](web_counter.qq), [WebGPU with Canvas2D fallback](web_ui.qq), a [desktop window](window_ui.qq) or [Metal on Apple Silicon](metal_ui.qq). |
+| Check an invariant | [Sparkline](contracts.qq) bounds the output width with a precondition, postcondition and loop invariant. |
+| Call qq from C | [Geometry](dylib_math.qq) passes points by value. The [build guide](../CONTRIBUTING.md#try-the-examples) includes the C caller. |
+
+## Build for a different machine
+
+Compile [hello](hello.qq) for Linux on RISC-V, then [read its ELF header](elf_header.qq) on your machine.
+
+```sh
+mkdir -p target
+qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq
+qq run examples/elf_header.qq -- target/hello-rv64
+```
+
+The freestanding kernels for [ARM64](kernel_a64.qq), [RV32](kernel_rv32.qq) and [RV64](kernel_rv64.qq) write directly to a UART. Each file gives its build command. See [targets and limitations](../SPEC.md#compilers--targets) and the [cross-platform CI jobs](../.github/workflows/ci.yml).

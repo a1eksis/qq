@@ -6,9 +6,7 @@ struct Manifest: found bool, err,root, entry, src_dir, std_dir str
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 
 struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, lists Vec<fs.DirList>, canons Vec<str>, dp Pool }
-
 struct PkgInfo: name str, src_dir str, src_canon str, lock_idx uint
-
 struct PkgState:
  root str
  probed,has_lock,loaded bool
@@ -23,15 +21,14 @@ struct ImpRes: st uint, item QMod
 struct Binding: slot uint, path str
 struct AccRes: st uint, canon str
 struct ScopeCfg: dirs,roots const *Vec<str>, win bool
-struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap
+struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap, opened *load_overlay.Index
 Scope.close() uses alloc: err.close()
 
 _empty_qm() QMod: QMod{pkg_idx=NO}
 _res_none() ImpRes: ImpRes{st=_ST_NONE item=_empty_qm()}
 _res_err() ImpRes: ImpRes{st=_ST_ERR item=_empty_qm()}
 
-Scope.reject(a,b str,c str="") uses alloc:
- err.push(f"{a}{b}{c}")
+Scope.reject(a,b str,c str="") uses alloc: err.push(f"{a}{b}{c}")
 
 load_error(ctx *Ctx,msg str) bool uses alloc mem io:
  err_code(ctx,"E001",NO,1,1,ctx.sp.dup(msg))
@@ -49,9 +46,7 @@ _join_qq(sp *Pool, dir str, stem str) str uses alloc mem:
  p[..n] as str
 
 _push_dir(dirs *Vec<str>, d str) uses alloc:
- if d.len == 0: return
- for x in *dirs { if x == d { return } }
- dirs.push(d)
+ if d.len>0 && !_has_dir(dirs,d): dirs.push(d)
 
 _has_dir(dirs const *Vec<str>, d str) bool:
  for x in *dirs { if x == d { return true } }
@@ -245,12 +240,13 @@ _pkg_get(ps *PkgState, name str, check_unlocked bool) uint uses io alloc mem:
 
 _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str) AccRes uses io alloc mem:
  k = fs.path_kind(cand)
- if k == fs.PK_MISSING: return AccRes{st=_ST_NONE}
- if k != fs.PK_FILE:
+ if k == fs.PK_MISSING:
+  if single_root.len>0 || !sc.opened.accept(cand): return AccRes{st=_ST_NONE}
+ elif k != fs.PK_FILE:
   if k == fs.PK_LINK: sc.reject("qqc: symlinked module rejected: ", cand)
   else: sc.reject("qqc: module is not a regular file: ", cand)
   return AccRes{st=_ST_ERR}
- pc = if dcan.len > 0 && stem.len > 0: _join_qq(sp, dcan, stem) else: pkg_cache.canon(sp, cand)
+ pc = if k==fs.PK_MISSING: load_overlay.missing_path(sp,cand,cfg.win) elif dcan.len>0 && stem.len>0: _join_qq(sp,dcan,stem) else: pkg_cache.canon(sp,cand)
  if pc.len == 0 { sc.reject("qqc: cannot resolve ", cand); return AccRes{st=_ST_ERR} }
  ok = false
  if single_root.len > 0: ok = path_within(pc, single_root)
@@ -268,9 +264,10 @@ _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, la
  else:
   pstem = if str.ends_with(rel, ".qq"): rel[..rel.len - 3] else: rel
   dv = _dc_has_qq(sc.dc, base, pstem)
-  if dv == 0: return _res_none()
-  if dv >= 2: dcan = sc.dc.canons[dv - 2]
+  if dv == 0 && (!sc.opened.active || in_std || pi!=NO): return _res_none()
   cand = _join_qq(sp, base, pstem)
+  if dv >= 2: dcan = sc.dc.canons[dv - 2]
+  elif dv==0 && !sc.opened.accept(cand): return _res_none()
  if sc.seen.has(cand): return ImpRes{st=_ST_OK item=QMod{canon=cand pkg_idx=NO}}
  ar = _accept_file(sp, cand, single_root, cfg, sc, label, dcan, pstem)
  if ar.st == _ST_ERR: return _res_err()
@@ -368,18 +365,21 @@ _check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer
   active=true
  if active: peer_refs.prune(ra,m,first)
 
-// --- Main BFS loader ---
-
 struct Edit: path,before,after Buf
 Edit.close() uses alloc { path.close(); before.close(); after.close() }
 load_files(ctx *Ctx, files *Vec<str>) bool uses alloc mem io: load_edits(ctx,files,[])
-
 load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit) bool uses alloc mem io:
  plan=query_cache.new(false)
  load_plan(ctx,files,edits,&plan)
 
 /// Replay the same path, package and trust checks. Reuse only identical module inputs.
-load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bool uses alloc mem io:
+load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bool uses alloc mem io: _load(ctx,files,edits,plan,[],none)
+
+editor(ctx *Ctx,files *Vec<str>,docs const []load_overlay.Source,peers ?*Vec<str> = none) bool uses alloc mem io:
+ plan=query_cache.new(false)
+ _load(ctx,files,[],&plan,docs,peers)
+
+_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
  win = source_path.windows(files)
@@ -403,7 +403,8 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}
  cfg = ScopeCfg{dirs=&dirs roots=&user_roots =win}
- sc = Scope{dc=&dc ps=&ps seen=&seen_p}
+ opened=load_overlay.index(docs,peers!=none)
+ sc = Scope{dc=&dc ps=&ps seen=&seen_p opened=&opened}
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
   np0 = source_path.input(&lsp,f,win)
@@ -432,16 +433,13 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
    mnm=base; suffix=count
    while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
-  src = fs.read_all(np) !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
-  for ei..edits.len { edit=&edits[ei]
-   if edit.path.as_str()!=np: continue
-   // The context owns and frees each source, including proposed revisions.
-   data=edit.after.as_str(); p=realloc(src.ptr as *byte,data.len+1)
-   memcpy(p,data.ptr,data.len); p[data.len]=0; src=p[..data.len] as str; break }
+  slot=if docs.len>0 && (count==0 || (!cur.in_std && cur.pkg_idx==NO)): opened.names.get(logical) ?? NO else: NO
+  src=load_overlay.read(np,edits,docs,slot) !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
   mid=count; count++
-  trusted=tstd_c.len>0 && canon.len>0 && path_within(canon,tstd_c)
+  trusted=path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))
+  fallback=cur.in_std && tstd.len==0
   replay=mid<plan.edges.len
-  if replay && !plan.matches(ctx,mid,np,mnm,src,trusted):
+  if replay && !plan.matches(ctx,mid,np,mnm,src,trusted,fallback):
    // The queue only refers to roots and the verified prefix. Parse this read in place.
    tail.save(plan,ctx,mid)
    plan.rewind(ctx,mid,tail.end!=0); replay=false
@@ -459,7 +457,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
    else: ctx.files.push(file)
    lex.Lexer{=ctx file=mid out=&toks indents=&ind}.scan()
    mid = prs.parse_module_with(ctx, mnm_c, mid, &toks, &psc)
-   ctx.mods[mid].is_std = trusted
+   ctx.mods[mid].is_std=trusted; ctx.mods[mid].sdk_fallback=fallback
   m = ctx.mods[mid]
   for ii..m.imp_n:
    ir = _resolve_imp(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, ctx.imports[m.imp_s + ii].path)
@@ -477,7 +475,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
   fast_miss = cur.pkg_root.len == 0 && !cur.in_std && _has_dir(cfg.dirs, cdir)
   if scan:
    refs.clear()
-   ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep}
+   ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep&&!opened.active}
    query_cache.collect(&ra,m,pe,first.stmts,first.pats)
    if ctx.errs==0: _check_fields(cfg,&sc,&ra,m,first)
   if !replay && plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
@@ -496,4 +494,5 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
   for b in bindings:
    target=sc.seen.get(b.path) ?? NO
    if ctx.imports[b.slot].target!=target { ctx.imports[b.slot].target=target; plan.changed=true }
+ if out=peers: opened.publish(&ctx.sp,out)
  ok && ctx.errs == 0

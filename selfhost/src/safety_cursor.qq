@@ -82,10 +82,15 @@ view(sc *SCtx,id,own uint) bool uses alloc:
  base=sm.einfo[sm.ctx.exprs[ex.a].a]
  base.rk==RK_LOCAL && base.r1==own && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT && return_field(sm,ci.r1)!=NO
 
+_clean_view(st *State,v uint) bool:
+ if v>=st.flags.len || (st.flags[v]&(FL_ALIAS|FL_RD|FL_STORED))!=0: return false
+ for b in st.arena: if b.src==v: return false
+ for b in st.glob_alias: if b.src==v: return false
+ true
+
 _input_record(sc *SCtx,st *State,recv,v uint,tagged bool) bool:
  sm=sc.sm; sum=sc.sum
- if v>=st.flags.len: return false
- if (st.flags[v]&(FL_ALIAS|FL_RD|FL_STORED|FL_PAL))!=FL_PAL: return false
+ if !_clean_view(st,v) || (st.flags[v]&FL_PAL)==0: return false
  e=sm.einfo[recv]
  if e.rk!=RK_LOCAL || e.ty==NO || sm.tys[e.ty].kind!=K_STRUCT || sum.is_owning_expr(sm,recv): return false
  found=false
@@ -93,10 +98,7 @@ _input_record(sc *SCtx,st *State,recv,v uint,tagged bool) bool:
   if b.src==v:
    if (b.own&(SLICE_PARAM|ROW_TABLE))!=SLICE_PARAM: return false
    found=true
- if tagged && !found: return false
- for b in st.arena: if b.src==v: return false
- for b in st.glob_alias: if b.src==v: return false
- true
+ !tagged || found
 
 // A str parameter need not have an explicit slice owner. Require the
 // enclosing function to forward immutable input storage to this output.
@@ -113,9 +115,157 @@ view_store(sc *SCtx,st *State,dst,src uint) bool:
   if (row&(2<<j))!=0 && !safety_pointer.immutable_view(sm,sm.fparams[start+j].ty): return false
  true
 
-// A local cursor may pass through one caller-owned slice. Keep its owner edges.
+// Only immutable string descriptors can be copied out of these records.
+// A flat row may also have scalar fields, and shared views may have arrays.
+_strings(sc *SCtx,ty uint) bool:
+ sm=sc.sm
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT || sc.sum.is_owning_ty(sm,ty): return false
+ if sc.sum.has_ar[sm.tys[ty].a]!=0: return false
+ si=sm.structs[sm.tys[ty].a]
+ for i..si.f_n: if sm.sfields[si.f_s+i].ty!=T_STR: return false
+ si.f_n!=0
+
+_string_literal(sm *Sema,id uint) bool:
+ sm.ctx.exprs[id].kind==EK_STR || sm.einfo[id].rk==RK_CONST_STR
+
+_input_string(sc *SCtx,st *State,id uint) bool:
+ sm=sc.sm; e=sm.einfo[id]
+ if e.ty!=T_STR: return false
+ if _string_literal(sm,id): return true
+ e.rk==RK_LOCAL && e.r1<sc.is_param.len && sc.is_param[e.r1]==2 && _clean_record(st,e.r1,e.r1)
+
+_returns_strings(sc *SCtx,fid,slot uint) bool:
+ sm=sc.sm; sum=sc.sum; f=sm.fns[fid]; bit=1<<slot
+ if f.ret==NO || f.has_trust || f.has_arena_trust || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return false
+ if sum.ret_b[fid]!=bit || sum.ret_a[fid]!=0: return false
+ if sum.mutates_slot(fid,slot) || sum.closes_slot(fid,slot) || sum.stores_to_global(fid,slot): return false
+ if sum.arena_mutates_slot(fid,slot) || (sum.backing_mut[fid]&bit)!=0: return false
+ ty=sm.unwrap_opts(f.ret)
+ ty==T_STR || _strings(sc,ty)
+
+// A borrow mask combines alternatives. Check that the constructor copies
+// its only input and literals, optionally through one scanner call.
+_factory_input(sc *SCtx,id uint,scan bool) uint:
+ sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind!=EK_CALL || e.ival!=1: return NO
+ ci=sm.einfo[e.a]
+ if ci.rk!=RK_FN || !_returns_strings(sc,ci.r1,1): return NO
+ f=sm.fns[ci.r1]
+ if f.recv!=NO || f.par_n!=1 || sm.fparams[f.par_s].ty!=T_STR: return NO
+ arg=ctx.cargs[e.d].val; ret=safety_util.getter_result(sm,ci.r1)
+ if ret!=NO:
+  ex=ctx.exprs[ret]; ty=sm.unwrap_opts(f.ret)
+  if ex.kind!=EK_STRUCT || ty==T_STR || ex.c!=sm.structs[sm.tys[ty].a].f_n: return NO
+  for i..ex.c:
+   v=ctx.lfields[ex.b+i].val; info=sm.einfo[v]
+   if !_string_literal(sm,v) && !(info.rk==RK_LOCAL && info.r1==0): return NO
+  return arg
+ // Between construction and the method call allow scalar bindings such
+ // as pos=0. No alternate return or mutation of the scanner can intervene.
+ if !scan || f.req_n!=0 || f.ens_n!=0 || f.body_n<2: return NO
+ last=ctx.stmts[ctx.ids[f.body_s+f.body_n-1]]
+ if !(last.kind in SK_RETURN,SK_EXPR) || last.a==NO: return NO
+ call=ctx.exprs[last.a]; if call.kind!=EK_CALL: return NO
+ method=sm.einfo[call.a]
+ if method.rk!=RK_METHOD || method.r2!=0 || !_returns_strings(sc,method.r1,0): return NO
+ for i..call.ival: if fstr.expr_may_exit(ctx,ctx.cargs[call.d+i].val): return NO
+ init=safety_util.local_init(sm,ctx.ids[f.body_s],ctx.exprs[call.a].a)
+ if init==NO: return NO
+ input=_factory_input(sc,init,false)
+ if input==NO || sm.einfo[input].rk!=RK_LOCAL || sm.einfo[input].r1!=0: return NO
+ for i in 1..f.body_n-1:
+  s=ctx.stmts[ctx.ids[f.body_s+i]]
+  if s.kind!=SK_DECL && !(s.kind==SK_ASSIGN && s.b==AO_SET && sm.einfo[s.a].rk==RK_LOCAL): return NO
+  v=if s.kind==SK_DECL: s.b else: s.c
+  if v==NO || !_number(sm,v) || fstr.expr_may_exit(ctx,v): return NO
+ arg
+
+// A root names its own binding. A row obtained by if/while names that root.
+struct StringRecord: vid,root uint
+
+// A returning arm cannot change a surviving sibling. Inside a loop an
+// earlier break or continue could still carry writes out of the arm.
+arm(sc *SCtx,s,n uint,st *State,dest byte,fe *uint,cm uint=NO) bool uses alloc mem io:
+ if sc.dl.string_records.len==0 || sc.loops.len>0 || n==0 || !(sc.sm.ctx.stmts[sc.sm.ctx.ids[s+n-1]].kind in SK_RETURN,SK_FAIL):
+  return safety.safety_block(sc,s,n,st,dest,fe,cm)
+ use saved=vec.with_cap<StringRecord>(sc.dl.string_records.len)
+ saved.extend_slice(sc.dl.string_records[..])
+ escaped=safety.safety_block(sc,s,n,st,dest,fe,cm)
+ if st.diverged:
+  sc.dl.string_records.clear()
+  sc.dl.string_records.extend_slice(saved[..])
+ escaped
+
+forget_record(sc *SCtx,v uint):
+ rows=&sc.dl.string_records; i=rows.len
+ while i>0:
+  i--
+  if rows[i].vid==v || rows[i].root==v: _=rows.swap_remove(i)
+
+_record_root(sc *SCtx,v uint) uint:
+ for r in sc.dl.string_records: if r.vid==v: return r.root
+ NO
+
+// Capture only a fresh, direct constructor. An untracked local is not
+// evidence of static storage, even when its borrow set is empty.
+bind_record(sc *SCtx,st *State,v,id uint) uses alloc:
+ sm=sc.sm; ty=sm.einfo[id].ty
+ if sc.in_trust || sc.fn_has_mem || sc.defer_base!=0 || !_strings(sc,ty): return
+ e=sm.ctx.exprs[id]
+ // The parser lowers "x = opt else return" to a synthetic success binding.
+ if e.kind==EK_IF:
+  d=sm.ctx.ifs[e.a]
+  if !d.has_bind || d.bind!="$v" || d.el_n!=0 || d.th_n!=1: return
+  s=sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+  if s.kind!=SK_EXPR || sm.einfo[s.a].rk!=RK_LOCAL || sm.einfo[s.a].r1!=sm.if_var[e.a]: return
+  if !safety_util.block_exits(sm,d.eb_s,d.eb_n): return
+  id=d.cond; e=sm.ctx.exprs[id]
+ if e.kind==EK_STRUCT:
+  if e.c!=sm.structs[sm.tys[ty].a].f_n: return
+  for i..e.c: if !_input_string(sc,st,sm.ctx.lfields[e.b+i].val): return
+ elif e.kind==EK_CALL:
+  arg=_factory_input(sc,id,true)
+  if arg==NO || !_input_string(sc,st,arg): return
+ else: return
+ forget_record(sc,v)
+ sc.dl.string_records.push(StringRecord{v v})
+
+bind_record_result(sc *SCtx,v,cond uint) uses alloc:
+ if sc.in_trust || sc.fn_has_mem || sc.defer_base!=0 || sc.dl.string_records.len==0: return
+ forget_record(sc,v)
+ sm=sc.sm; e=sm.ctx.exprs[cond]
+ if e.kind!=EK_CALL: return
+ ci=sm.einfo[e.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || !_returns_strings(sc,ci.r1,0): return
+ if !_strings(sc,sm.unwrap_opts(sm.fns[ci.r1].ret)): return
+ parent=sm.einfo[sm.ctx.exprs[e.a].a]
+ if parent.rk!=RK_LOCAL || _record_root(sc,parent.r1)!=parent.r1: return
+ sc.dl.string_records.push(StringRecord{v parent.r1})
+
+_clean_record(st *State,v,root uint) bool:
+ if !_clean_view(st,v) || (v<st.inv_own.len && st.inv_own[v].own!=NO): return false
+ if v<st.live.len && st.live[v]!=0: return false
+ found=false
+ for b in st.borrows:
+  if b.src!=v: continue
+  if b.own!=root || v==root || found: return false
+  found=true
+ v==root || found
+
+_string_view(sc *SCtx,st *State,recv,fid,v uint) bool:
+ if sc.in_trust || sc.fn_has_mem || sc.defer_base!=0 || sc.dl.string_records.len==0: return false
+ e=sc.sm.einfo[recv]
+ if e.rk!=RK_LOCAL || e.r1!=v: return false
+ root=_record_root(sc,v)
+ if root==NO || !_returns_strings(sc,fid,0) || !_clean_record(st,v,root): return false
+ if root!=v && (_record_root(sc,root)!=root || !_clean_record(st,root,root)): return false
+ sc.dl.proof_uses++
+ true
+
+// Keep every owner edge. A local cursor may also forward one caller-owned slice.
 input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
  sm=sc.sm
+ if _string_view(sc,st,recv,fid,v): return true
  if sc.sum.ret_b[fid]!=1 || sc.sum.ret_a[fid]!=0 || !_input_record(sc,st,recv,v,true): return false
  si=sm.structs[sm.tys[sm.einfo[recv].ty].a]; view=false
  for i..si.f_n:

@@ -194,10 +194,14 @@ impl<'a> Proof<'a, '_> {
         self.names.truncate(mark);
     }
 
-    fn call(&mut self, id: ExprId, args: &[CallArg]) {
+    fn call(&mut self, id: ExprId, callee: ExprId, args: &[CallArg]) {
         let (f, recv) = match self.c.expr_res.get(&id) {
             Some(ExprRes::MethodCall { recv, func }) => (*func, Some(*recv)),
             Some(ExprRes::Fn(f)) => (*f, None),
+            None | Some(ExprRes::Local(_)) => {
+                let Some(f) = self.c.known_fn(callee, args.len()) else { return };
+                (f, None)
+            }
             Some(ExprRes::Builtin(Builtin::DropVal(Some(_)))) => {
                 if let Some(a) = args.first() { self.closed |= self.root(a.value); }
                 return;
@@ -243,7 +247,7 @@ impl<'a> Proof<'a, '_> {
             Expr::Call { callee, args, .. } => {
                 self.expr(*callee);
                 for a in args { self.expr(a.value); }
-                self.call(id, args);
+                self.call(id, *callee, args);
             }
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => self.choices(cond_bind.as_deref(), *cond, then_body, elifs, else_body),
             Expr::MatchExpr { scrut, arms } => self.arms(*scrut, arms),

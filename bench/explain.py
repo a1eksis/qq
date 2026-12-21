@@ -75,7 +75,9 @@ def check(qq, qqc, wd):
         src.write_text(body + ' b.push("x")\n _=s.len\n')
         err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
         assert err["code"] == "E130" and err["mutation"]["line"] == 4, err
-        assert "mutation" in answers[err["code"]]["action"]
+        assert err["binding"]["line"] == 3, err
+        for field in ("mutation", "binding"):
+            assert field in answers[err["code"]]["action"]
         src.write_text(body + ' _=s.len\n b.push("x")\n')
         assert run("check", "--json", src.name, exe=exe)["ok"]
     print(f"{len(codes)} diagnostic explanations passed")

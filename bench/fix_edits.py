@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,6 +38,31 @@ def check(qq, stage0, wd):
         path.write_text("f(): _=1\n")
         assert report(q, 0, "--stack-limit", "+4096") == {"ok": True}
 
+    # Stage outside all executable-relative SDK roots, even when the checkout has std/.
+    dest = wd / "stage/usr/local/bin"
+    dest.mkdir(parents=True)
+    app = wd / "stage/project"
+    lib = app / "lib"
+    lib.mkdir(parents=True)
+    (app / "qq.toml").write_text('std = "lib"\n')
+    (lib / "vec.qq").write_text("struct Vec<T>: len T\n")
+    (lib / "other.qq").write_text("one() uint: unknown\ntwo() uint: unknown\n")
+    env = os.environ.copy()
+    env.pop("QQ_STD", None)
+    for q in filter(None, (qq, stage0)):
+        exe = shutil.copy2(q, dest)
+        for source, status, hints in (
+            ("main() uint: 1", 0, 0),
+            ("main() uint: missing", 1, 0),
+            ("import std/vec\nmain() uint: missing", 1, 0),
+            ("import std/other\nmain() uint: 1", 1, 1),
+            ("size(a Vec<uint>,b Vec<uint>) uint: a.len+b.len", 1, 1),
+        ):
+            (app / "main.qq").write_text(source + "\n")
+            for fmt in ("--json", "--compact"):
+                r = subprocess.run([exe, "check", fmt, "main.qq"], cwd=app, env=env, capture_output=True, timeout=15)
+                assert r.returncode == status and r.stdout.count(b"QQ_STD") == hints, r
+
     # A missing literal SDK root resolves only for a read-only check.
     sdk = wd / "sdk"
     sdk.mkdir()
@@ -57,6 +83,16 @@ def check(qq, stage0, wd):
                 assert result.returncode == 1 and json.loads(result.stdout)["errors"][0]["code"] == "E001", result
                 assert lib.read_bytes() == b"f(): print_u(1)\n"
 
+    # EOF closes indentation scopes. Those markers belong to the enclosing blocks.
+    for head, close in (("f(c=2,", ")"), ("f(c=2,\n", ")"), ("f(", ")"), ("(1,", ")"), ("[2,", "]"), ("{n=2,", "}")):
+        for prefix in ("main(): _=", "main():\n _=", "main():\n if true:\n  _="):
+            raw = (prefix + head).encode()
+            path.write_bytes(raw)
+            for q in filter(None, (qq, stage0)):
+                err, = report(q, 1)["errors"]
+                assert (err["code"], err["line"], err["col"]) == ("E010", raw.count(b"\n") + 1, len(raw.rpartition(b"\n")[2]) + 1), err
+                assert f"expected `{close}`" in err["msg"], err
+
     # Missing operands have the same syntax code inside and outside interpolation.
     for prefix, suffix in (("main(): _=1+", ""), ('main() uses alloc: use t=f"🙂 {1+', '}"')):
         path.write_text(prefix + suffix)
@@ -65,6 +101,22 @@ def check(qq, stage0, wd):
             err, = report(q, 1)["errors"]
             assert (err["code"], err["line"], err["col"]) == ("E010", 1, col), err
             assert run(q, 1, "--compact").startswith(f"p.qq:1:{col} E010 ".encode())
+
+    # Interpolation can cross lines. Only QQ whitespace is ignored at its edges.
+    for code, marked in (
+        ("E010", 'f(n uint) uses alloc:\r\n _=f"{{{\r\n n}}}π{n+   @:4d}"'),
+        ("E116", 'f(x f64,n uint) uses alloc:\r\n _=f"{{{\r\n x:.2f }}}"; _=f"π {@n:.2f}"'),
+        ("E006", 'f(x f64) uses alloc: _=f"{@\u00a0x:.2f}"'),
+        ("E006", 'f(n uint) uses alloc: _=f"{n:4d@\u00a0}"'),
+    ):
+        prefix, suffix = marked.split("@")
+        path.write_bytes((prefix + suffix + "\n").encode())
+        want = (code, prefix.count("\n") + 1, len(prefix.rsplit("\n", 1)[-1].encode()) + 1)
+        for q in filter(None, (qq, stage0)):
+            plain = report(q, 1)
+            assert report(q, 1, "--fix", "--dry-run") == plain
+            errors = plain["errors"]
+            assert want in [(e["code"], e["line"], e["col"]) for e in errors], errors
 
     # Generic expansion preserves field-name locations. Positional errors point at the value.
     prefix = 'build<T>(v T): _=Box<T>{label="π" value=v '
@@ -75,20 +127,34 @@ def check(qq, stage0, wd):
             err, = report(q, 1)["errors"]
             assert (err["code"], err["line"], err["col"]) == (code, 2, line.encode().index(b"@") + 1), err
 
-    # Both locations point into source bytes, including after non-ASCII text.
+    # All three locations use byte columns, including after non-ASCII text.
     mutate, read = ' _="é漢"; ', ' _="🔥"; _='
-    path.write_text('f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n'
+    declare = ' _="α"; '
+    path.write_text(f'f() uses alloc:\n b=str.buf_new()\n{declare}s=b.as_str()\n'
                     f'{mutate}b.push("x")\n{read}s.len\n')
     for q in filter(None, (qq, stage0)):
         err, = report(q, 1)["errors"]
         col = len(read.encode()) + 1
         assert (err["code"], err["line"], err["col"]) == ("E130", 5, col), err
         assert err["mutation"] == {"file": "p.qq", "line": 4, "col": len(mutate.encode()) + 1}
+        assert err["binding"] == {"file": "p.qq", "line": 3, "col": len(declare.encode()) + 1}
         compact = run(q, 1, "--compact")
         assert compact.startswith(f"p.qq:5:{col} E130 ".encode())
-        assert compact.rstrip().endswith(f" (mutation at 4:{len(mutate.encode()) + 1})".encode()), compact
+        assert compact.rstrip().endswith(f" (mutation at 4:{len(mutate.encode()) + 1}) (binding at 3:{len(declare.encode()) + 1})".encode()), compact
         if q == stage0:
             assert json.loads(run(q, 1, "--jsonl")) == err
+
+    # The same spelling names different locals in the two arms of an initializer.
+    arms = "if flag { p=&x; x=3; *p } else { p=&y; y=4; *p }"
+    for template in ("_=[@]", "_=Row{@}", "for i..(@): _=i", "a uint[5]; a[@]=0"):
+        line = " " + template.replace("@", arms)
+        path.write_text("struct Row: n uint\nf(flag bool):\n x=1\n y=2\n" + line + "\n")
+        for q in filter(None, (qq, stage0)):
+            errors = sorted(report(q, 1)["errors"], key=lambda e: e["col"])
+            assert [e["code"] for e in errors] == ["E130", "E130"], errors
+            for e, (name, store) in zip(errors, (("p=&x", "x=3"), ("p=&y", "y=4"))):
+                assert e["binding"] == {"file": "p.qq", "line": 5, "col": line.index(name) + 1}, e
+                assert e["mutation"] == {"file": "p.qq", "line": 5, "col": line.index(store) + 1}, e
 
     # A grouped handler may consume the colon or leave a format suffix. @ marks the offending byte.
     for code, marked in (("E002", "f() !a|b:@0x"), ("E010", "f() !a | b :7@x"), ("E116", "@f() !a|b:7:0x")):
@@ -150,10 +216,22 @@ def check(qq, stage0, wd):
 
     verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
     verify('FLAG=1\nmain() { x=1; if x==FLAG@{x++} }\n', " ", old=":")
+    verify('main() uses io { _="漢"; ready=true; if ready@ { print_u(1) }; if ready@{assert(ready)} }\n', "", " ", old=":")
     verify('main() { ready=true; x=8; if ready@ { x >>= 1 }; if ready@ { use:=x; assert(use==4) } }\n', old=":")
+    verify('main() { ready=true; x=8; if ready@ {\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
+           'else@ { assert(x>0); y:=x; assert(y==8) } }\r\n', old=":")
     verify('step(n uint) uint@ { v=n+1; return v }\r\n'
            'main() { _="漢🙂"; n=0; if n==0@ { n++ }; if n==1@ { n++; assert(step(n)==3) } }\r\n', old=":")
     for q in filter(None, (qq, stage0)):
+        # A split condition or type argument can resemble a second assignment.
+        for body in ("{req=if\n n:=x: n else: 0}", "{v=x as Box<Box<\n uint>>=n}"):
+            path.write_text("build(x ?uint) Config: " + body + "\n")
+            report_ = report(q, 1, "--fix", "--dry-run")
+            assert not report_.get("edits") and all(e["code"] != "E017" for e in report_["errors"])
+        for stmt in ("if true: { val() }", "if true: { x=assert(true) }", "if true: { with(true) }"):
+            path.write_text("val() uint: 3\nwith(b bool): assert(b)\nmain() { " + stmt + " }\n")
+            issue = report(q, 1, "--fix", "--dry-run")
+            assert not issue.get("edits") and [e["code"] for e in issue["errors"]] == ["E116"], issue
         # Syntax errors take precedence over a repairable missing effect in a different function.
         path.write_bytes(b'f(): print_u(1)\nmain(): _=1+')
         syntax = report(q, 1, "--fix", "--dry-run")
@@ -173,6 +251,9 @@ with(n uint) uint: n+1
 basic(with,n uint) Pair: {with n}
 mixed(use,n uint) Pair: {use b=n}
 calls() Pair: {with(4),6}
+struct One: a uint
+pick(ok bool) One: if ok: {with(4)} else: {with(2)}
+arm(n uint) One: match n { 0: {n}, _: {1} }
 scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
 """)
     for attempt in range(2):

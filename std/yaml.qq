@@ -1,0 +1,496 @@
+/// Pure-qq strict YAML 1.2 Core Schema config parser and serializer.
+/// Arena-indexed value tree (`Doc`) with zero `trust`, zero `uses mem`,
+/// bounded nesting depth, duplicate-key rejection, and alias-bomb protection.
+
+import std/json_ext as jx;import std/math;import std/str;import std/unicode;import std/vec
+
+const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096
+
+/// YAML 1.2 Core Schema value kind.
+enum Kind: null,bool_,int_,float_,str_,seq,map
+
+struct _Node: kind Kind,a,b,c uint
+struct _Entry: koff,klen,val,next uint
+struct _Anchor: off,len,node uint,done bool
+
+/// Arena-backed parsed YAML 1.2 document. All values are addressed by node ID.
+struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root uint
+
+/// Returns the root node ID of the document.
+Doc.root() uint: _root
+/// Returns the `Kind` of node `id` (or `Kind.null` if out of bounds).
+Doc.kind(id uint) Kind: if id < _nodes.len: _nodes[id].kind else: Kind.null
+/// Returns the borrowed string slice of a `Kind.str_` node.
+Doc.as_str(id uint) ?str:
+ if id>=_nodes.len||_nodes[id].kind!=Kind.str_: return none
+ n=_nodes[id];if n.b==0: "" else: _pool.as_str()[n.a..n.a+n.b]
+/// Returns the signed 64-bit integer value of a `Kind.int_` node.
+Doc.as_int(id uint) ?int: if id < _nodes.len&&_nodes[id].kind==Kind.int_: _nodes[id].a as int else: none
+/// Returns the float value of a `Kind.float_` node.
+Doc.as_f64(id uint) ?f64: if id < _nodes.len&&_nodes[id].kind==Kind.float_: math.f64_from_bits(_nodes[id].a) else: none
+/// Returns the boolean value of a `Kind.bool_` node.
+Doc.as_bool(id uint) ?bool: if id < _nodes.len&&_nodes[id].kind==Kind.bool_: _nodes[id].a!=0 else: none
+/// Returns the element count of a `Kind.seq` or entry count of a `Kind.map` (0 otherwise).
+Doc.len(id uint) uint: if id < _nodes.len&&(_nodes[id].kind==Kind.seq||_nodes[id].kind==Kind.map): _nodes[id].b else: 0
+
+/// Returns the child node ID at index `i` of a `Kind.seq` (or `Kind.map` entry order).
+Doc.at(id,i uint) ?uint:
+ if id>=_nodes.len: return none
+ n=_nodes[id]
+ if (n.kind!=Kind.seq&&n.kind!=Kind.map)||i>=n.b: return none
+ cur=n.a;k=0
+ while cur!=0 {e=_entries[cur - 1];if k==i: return e.val;cur=e.next;k++}
+ none
+
+/// Looks up `key` in a `Kind.map` node, returning its value node ID.
+Doc.get(id uint,key str) ?uint:
+ if id>=_nodes.len||_nodes[id].kind!=Kind.map: return none
+ ps=_pool.as_str();cur=_nodes[id].a
+ while cur!=0:
+  e=_entries[cur - 1]
+  if e.klen==key.len&&(e.klen==0||ps[e.koff..e.koff+e.klen]==key): return e.val
+  cur=e.next
+ none
+
+/// Dot-separated path lookup from root (e.g. `"server.http.port"` or `"services.0.name"`).
+Doc.get_path(path str) ?uint:
+ cur=_root;i=0
+ while i < path.len:
+  dot=str.index_of_byte(path[i..],'.') ??(path.len - i)
+  seg=path[i..i+dot];k=kind(cur)
+  if k==Kind.map: cur=get(cur,seg)?
+  elif k==Kind.seq {idx=str.parse_u64(seg) !badint: return none;cur=at(cur,idx)? }
+  else: return none
+  i+=dot+1
+ cur
+
+Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
+ if _nodes.len>=_MAX_NODES: fail bad_yaml
+ id=_nodes.len;_nodes.push(_Node{=kind a b});id
+Doc._intern(s str) (uint,uint) uses alloc {off=_pool.len;if s.len > 0 {_pool.push(s)};(off,s.len)}
+Doc._append(id,koff,klen,val uint,is_map bool)!bad_yaml uses alloc:
+ if is_map:
+  ps=_pool.as_str();key=if klen==0: "" else: ps[koff..koff+klen];cur=_nodes[id].a
+  while cur!=0:
+   e=_entries[cur - 1]
+   if e.klen==klen&&(klen==0||ps[e.koff..e.koff+e.klen]==key): fail bad_yaml
+   cur=e.next
+ eid=_entries.len+1;_entries.push(_Entry{=koff klen val})
+ tail=_nodes[id].c
+ if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
+ _nodes[id].c=eid;_nodes[id].b++
+
+struct _P: src str,pos,max_depth,expanded uint,ended bool,anchors Vec<_Anchor>
+
+_P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
+ if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
+ expanded++;n=d._nodes[src_id]
+ is_coll=n.kind==Kind.seq||n.kind==Kind.map
+ id=d._new_node(n.kind,if is_coll: 0 else: n.a,if n.kind==Kind.str_: n.b else: 0)?
+ if is_coll:
+  cur=n.a
+  while cur!=0:
+   e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
+   d._append(id,e.koff,e.klen,cv,n.kind==Kind.map)?;cur=e.next
+ id
+
+_P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
+_P._hws() {while pos < src.len&&(src[pos]==' '||src[pos]=='\t'): pos++}
+_P._eol(i uint) bool: i>=src.len||src[i]=='\n'||src[i]=='\r'
+_P._ws_eol(i uint) bool: _eol(i)||src[i]==' '||src[i]=='\t'
+_P._dash(i uint) bool: i < src.len&&src[i]=='-'&&_ws_eol(i+1)
+_P._eat_nl() {if pos < src.len&&src[pos]=='\r': pos++;if pos < src.len&&src[pos]=='\n': pos++}
+_P._skip_eol()!bad_yaml:
+ _hws();if pos < src.len&&src[pos]=='#': while pos < src.len&&!_eol(pos): pos++
+ if pos < src.len&&!_eol(pos): fail bad_yaml
+ _eat_nl()
+_P._skip_blanks()!bad_yaml:
+ s=src;n=s.len;if ended {pos=n;return}
+ while pos < n:
+  sp=0;while pos < n&&s[pos]==' ' {pos++;sp++}
+  if pos < n&&s[pos]=='\t':
+   while pos < n&&(s[pos]==' '||s[pos]=='\t'): pos++
+   if pos < n&&!_eol(pos)&&s[pos]!='#': fail bad_yaml
+  if pos>=n: return
+  if _eol(pos) {_eat_nl();continue}
+  if s[pos]=='#' {while pos < n&&!_eol(pos): pos++;_eat_nl();continue}
+  if sp==0&&n - pos>=3&&s[pos..pos+3]=="..."&&_ws_eol(pos+3):
+   pos+=3;_skip_eol()?;ended=true;pos=n;return
+  return
+
+_P._anchor_span() (uint,uint)!bad_yaml:
+ st=pos
+ while pos < src.len&&src[pos] > 0x20&&!(src[pos] in ',','[',']','{','}','&','*'): pos++
+ if pos==st: fail bad_yaml
+ (st,pos - st)
+_P._start_anchor(d *Doc,aidx ?uint) uint!bad_yaml uses alloc:
+ if aidx!=none: fail bad_yaml
+ pos++;st,ln=_anchor_span()?;off,nlen=d._intern(src[st..st+ln])
+ idx=anchors.len;anchors.push(_Anchor{=off len=nlen});idx
+_P._end_anchor(aidx ?uint,nid uint) {if idx=aidx {anchors[idx].node=nid;anchors[idx].done=true}}
+_P._resolve_alias(d *Doc,aidx ?uint,depth uint) uint!bad_yaml uses alloc:
+ if aidx!=none: fail bad_yaml
+ pos++;st,ln=_anchor_span()?;nm=src[st..st+ln];ps=d._pool.as_str();i=anchors.len
+ while i > 0:
+  i--;a=anchors[i]
+  if a.len==nm.len&&ps[a.off..a.off+a.len]==nm:
+   if !a.done: fail bad_yaml
+   return _clone(d,a.node,depth)?
+ fail bad_yaml
+
+_hex(c byte) ?uint:
+ if '0' <=c <='9': (c - '0') as uint
+ elif 'a' <=c <='f': (c - 'a'+10) as uint
+ elif 'A' <=c <='F': (c - 'A'+10) as uint
+ else: none
+
+_P._dq(d *Doc) (uint,uint)!bad_yaml uses alloc:
+ s=src;n=s.len;pos++;saved=d._pool.len
+ while pos < n:
+  c=s[pos]
+  if c=='"' {pos++;return (saved,d._pool.len - saved)}
+  if c=='\\':
+   pos++;if pos>=n: fail bad_yaml
+   e=s[pos];pos++
+   if e=='\r'||e=='\n' {if e=='\r'&&pos < n&&s[pos]=='\n': pos++;_hws()}
+   elif e in 'x','u','U':
+    cnt=if e=='x': 2 elif e=='u': 4 else: 8
+    if n - pos < cnt: fail bad_yaml
+    cp=0;for _..cnt {hv=_hex(s[pos]) else bad_yaml;cp=(cp <<4)|hv;pos++}
+    unicode.push(&d._pool,cp) !_: fail bad_yaml
+   else:
+    b=match e:
+     '"': '"','\\': '\\','/': '/','0': 0,'a': 7,'b': 8,'t': '\t',
+     'n': '\n','v': 11,'f': 12,'r': '\r','e': 27,' ': ' ',_: fail bad_yaml
+    d._pool.push_byte(b)
+  elif c=='\r'||c=='\n':
+   _eat_nl();nl=0
+   while pos < n {_hws();if pos < n&&_eol(pos) {_eat_nl();nl++} else: break}
+   if nl==0: d._pool.push_byte(' ') else: for _..nl: d._pool.push_byte('\n')
+  else {d._pool.push_byte(c);pos++}
+ fail bad_yaml
+
+_P._sq(d *Doc) (uint,uint)!bad_yaml uses alloc:
+ s=src;n=s.len;pos++;saved=d._pool.len
+ while pos < n:
+  c=s[pos]
+  if c=='\'':
+   if pos+1 < n&&s[pos+1]=='\'' {d._pool.push_byte('\'');pos+=2}
+   else {pos++;return (saved,d._pool.len - saved)}
+  elif c=='\r'||c=='\n' {_eat_nl();_hws();d._pool.push_byte(' ')}
+  else {d._pool.push_byte(c);pos++}
+ fail bad_yaml
+
+_parse_int(s str,base uint,signed bool) ?int:
+ if s.len==0: return none
+ neg=signed&&s[0]=='-';i=if signed&&(neg||s[0]=='+'): 1 else: 0
+ if i>=s.len: return none
+ lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
+ lq=lim/base;lr=lim%base;u=0
+ while i < s.len:
+  d=_hex(s[i])?;if d>=base||u > lq||(u==lq&&d > lr): return none
+  u=u * base+d;i++
+ (if neg: 0 - u else: u) as int
+
+_parse_f64(s str) ?f64:
+ if s in ".inf",".Inf",".INF","+.inf","+.Inf","+.INF": return math.inf()
+ if s in "-.inf","-.Inf","-.INF": return -math.inf()
+ if s in ".nan",".NaN",".NAN": return math.nan()
+ if s.len==0||s.len > 120: return none
+ neg=s[0]=='-';i=if neg||s[0]=='+': 1 else: 0
+ if i>=s.len: return none
+ tmp byte[128];k=0;has_de=false;idig=0;fdig=0
+ if neg {tmp[k]='-';k++}
+ if s[i]=='.' {tmp[k]='0';k++}
+ while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;idig++}
+ if i < s.len&&s[i]=='.':
+  has_de=true;tmp[k]='.';k++;i++
+  while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;fdig++}
+  if fdig==0 {tmp[k]='0';k++}
+ if (idig==0&&fdig==0): return none
+ if i < s.len&&(s[i]=='e'||s[i]=='E'):
+  has_de=true;tmp[k]=s[i];k++;i++
+  if i < s.len&&(s[i]=='+'||s[i]=='-') {tmp[k]=s[i];k++;i++}
+  ed=0;while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;ed++}
+  if ed==0: return none
+ if i!=s.len||!has_de: return none
+ jx.parse_f64_str(tmp[..k])
+
+_classify(d *Doc,s str) uint!bad_yaml uses alloc:
+ if s.len==0||s in "~","null","Null","NULL": return d._new_node(Kind.null)?
+ if s in "true","True","TRUE": return d._new_node(Kind.bool_,1)?
+ if s in "false","False","FALSE": return d._new_node(Kind.bool_,0)?
+ if s.len>=3&&s[0]=='0'&&s[1]=='x':
+  if iv=_parse_int(s[2..],16,false): return d._new_node(Kind.int_,iv as uint)?
+ if s.len>=3&&s[0]=='0'&&s[1]=='o':
+  if iv=_parse_int(s[2..],8,false): return d._new_node(Kind.int_,iv as uint)?
+ if iv=_parse_int(s,10,true): return d._new_node(Kind.int_,iv as uint)?
+ if fv=_parse_f64(s): return d._new_node(Kind.float_,math.f64_bits(fv))?
+ off,ln=d._intern(s);d._new_node(Kind.str_,off,ln)?
+
+_P._block_scalar(d *Doc,min_ind uint) uint!bad_yaml uses alloc:
+ s=src;n=s.len;folded=s[pos]=='>';pos++;chomp=0;exp=0
+ for _..2:
+  if pos>=n: break
+  c=s[pos]
+  if c=='-'&&chomp==0 {chomp=1;pos++}
+  elif c=='+'&&chomp==0 {chomp=2;pos++}
+  elif '1' <=c <='9'&&exp==0 {exp=(c - '0') as uint;pos++}
+  else: break
+ _skip_eol()?
+ cind=if exp > 0: (if min_ind > 0: min_ind - 1 else: 0)+exp else: 0;have=exp > 0
+ max_bsp=0;tnl=0;prev_more=false;has_c=false;saved=d._pool.len
+ while pos < n:
+  ls=pos;sp=0;while pos < n&&s[pos]==' ' {pos++;sp++}
+  if pos < n&&s[pos]=='\t'&&(!have||sp < cind):
+   t=pos;while t < n&&(s[t]==' '||s[t]=='\t'): t++
+   if t < n&&!_eol(t): fail bad_yaml
+   pos=t
+  if _eol(pos) {if !have&&sp > max_bsp: max_bsp=sp;_eat_nl();tnl++;continue}
+  if !have {if sp < min_ind {pos=ls;break};if sp < max_bsp: fail bad_yaml;cind=sp;have=true}
+  elif sp < cind {pos=ls;break}
+  if sp==0&&n - pos>=3&&s[pos..pos+3]=="..."&&_ws_eol(pos+3) {pos=ls;break}
+  es=ls+cind;ee=pos;while ee < n&&!_eol(ee): ee++
+  more=sp > cind
+  if !has_c {for _..tnl: d._pool.push_byte('\n')}
+  elif !folded||prev_more||more {for _..(1+tnl): d._pool.push_byte('\n')}
+  elif tnl==0 {d._pool.push_byte(' ')}
+  else {for _..tnl: d._pool.push_byte('\n')}
+  d._pool.push(s[es..ee]);has_c=true;prev_more=more;tnl=0;pos=ee;_eat_nl()
+ if chomp==0&&has_c {d._pool.push_byte('\n')}
+ elif chomp==2 {if has_c: d._pool.push_byte('\n');for _..tnl: d._pool.push_byte('\n')}
+ d._new_node(Kind.str_,saved,d._pool.len - saved)?
+
+_P._flow_ws():
+ s=src;n=s.len
+ while pos < n:
+  if s[pos] in ' ','\t','\r','\n': pos++
+  elif s[pos]=='#': while pos < n&&!_eol(pos): pos++
+  else: break
+
+_P._flow_key(d *Doc) (uint,uint)!bad_yaml uses alloc:
+ kc=src[pos]
+ if kc=='"': return _dq(d)?
+ if kc=='\'': return _sq(d)?
+ st=pos;while pos < src.len&&!(src[pos] in ':',',','}',']','[','{','\r','\n'): pos++
+ ks=str.trim_right(src[st..pos]);if ks.len==0: fail bad_yaml
+ d._intern(ks)
+
+_P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
+ if depth > max_depth: fail bad_yaml
+ _flow_ws();if pos>=src.len: fail bad_yaml
+ c=src[pos]
+ if c=='&' {idx=_start_anchor(d,aidx)?;return _flow(d,depth,idx)? }
+ if c=='*': return _resolve_alias(d,aidx,depth)?
+ if c=='['||c=='{':
+  is_map=c=='{';close=if is_map: '}' else: ']'
+  pos++;id=d._new_node(if is_map: Kind.map else: Kind.seq)?
+  if idx=aidx {anchors[idx].node=id}
+  while true:
+   _flow_ws();if pos>=src.len: fail bad_yaml
+   if src[pos]==close {pos++;break}
+   if is_map:
+    ko,kl=_flow_key(d)?;_flow_ws()
+    v=if pos < src.len&&src[pos]==':':
+     pos++;_flow_ws()
+     if pos < src.len&&(src[pos]==','||src[pos]=='}'): d._new_node(Kind.null)? else: _flow(d,depth+1)?
+    else: d._new_node(Kind.null)?
+    d._append(id,ko,kl,v,true)?
+   else {v=_flow(d,depth+1)?;d._append(id,0,0,v,false)? }
+   _flow_ws();if pos>=src.len: fail bad_yaml
+   if src[pos]==',' {pos++} elif src[pos]==close {pos++;break} else: fail bad_yaml
+  _end_anchor(aidx,id);return id
+ if c=='"' {o,l=_dq(d)?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
+ if c=='\'' {o,l=_sq(d)?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
+ if c in ']','}': fail bad_yaml
+ st=pos
+ while pos < src.len:
+  b=src[pos]
+  if b in ',',']','}','[','{','\r','\n': break
+  if b==':'&&(pos+1>=src.len||src[pos+1] in ' ','\t',',',']','}','\r','\n'): break
+  if b=='#'&&pos > st&&(src[pos - 1]==' '||src[pos - 1]=='\t'): break
+  pos++
+ if pos==st: fail bad_yaml
+ id=_classify(d,str.trim_right(src[st..pos]))?;_end_anchor(aidx,id);id
+
+_P._has_colon() bool:
+ s=src;n=s.len;i=pos;if i>=n: return false
+ if s[i]=='"'||s[i]=='\'':
+  q=s[i];i++
+  while i < n:
+   if s[i]==q {if q=='\''&&i+1 < n&&s[i+1]=='\'' {i+=2;continue};i++;break}
+   if q=='"'&&s[i]=='\\' {i++}
+   if i>=n||s[i]=='\n': return false
+   i++
+  while i < n&&(s[i]==' '||s[i]=='\t'): i++
+  return i < n&&s[i]==':'&&_ws_eol(i+1)
+ if s[i] in '[','{','|','>','&','*','#': return false
+ while i < n&&!_eol(i):
+  if s[i]==':'&&_ws_eol(i+1): return true
+  if s[i]=='#'&&i > pos&&(s[i - 1]==' '||s[i - 1]=='\t'): return false
+  i++
+ false
+
+_P._inline(d *Doc,pcol,depth,min_ind uint,aidx ?uint=none) uint!bad_yaml uses alloc:
+ if depth > max_depth: fail bad_yaml
+ _hws()
+ if _eol(pos)||src[pos]=='#':
+  _skip_eol()?;_skip_blanks()?
+  if pos < src.len {nc=_col();if nc > pcol||(nc==pcol&&_dash(pos)): return _block(d,nc,depth+1,aidx)? }
+  id=d._new_node(Kind.null)?;_end_anchor(aidx,id);return id
+ c=src[pos]
+ if c=='&' {idx=_start_anchor(d,aidx)?;return _inline(d,pcol,depth,min_ind,idx)? }
+ if c=='*' {id=_resolve_alias(d,aidx,depth)?;_skip_eol()?;return id}
+ if c=='|'||c=='>' {id=_block_scalar(d,min_ind)?;_end_anchor(aidx,id);return id}
+ if c=='['||c=='{' {id=_flow(d,depth,aidx)?;_skip_eol()?;return id}
+ if c=='"' {o,l=_dq(d)?;_skip_eol()?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
+ if c=='\'' {o,l=_sq(d)?;_skip_eol()?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
+ st=pos
+ while pos < src.len&&!_eol(pos):
+  if src[pos]=='#'&&pos > st&&(src[pos - 1]==' '||src[pos - 1]=='\t'): break
+  pos++
+ raw=str.trim_right(src[st..pos]);_skip_eol()?
+ id=_classify(d,raw)?;_end_anchor(aidx,id);id
+
+_P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
+ id=d._new_node(Kind.seq)?;if idx=aidx {anchors[idx].node=id}
+ while pos < src.len:
+  _skip_blanks()?;if pos>=src.len: break
+  c=_col();if c < col: break
+  if c > col: fail bad_yaml
+  if !_dash(pos): break
+  pos++;_hws()
+  item=if _eol(pos)||src[pos]=='#':
+   _skip_eol()?;_skip_blanks()?
+   if pos < src.len&&_col() > col: _block(d,_col(),depth+1)? else: d._new_node(Kind.null)?
+  elif _dash(pos): _block_seq(d,_col(),depth+1,none)?
+  elif _has_colon(): _block_map(d,_col(),depth+1,none)?
+  else: _inline(d,col,depth+1,col+1)?
+  d._append(id,0,0,item,false)?
+ _end_anchor(aidx,id);id
+
+_P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
+ id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
+ while pos < src.len:
+  _skip_blanks()?;if pos>=src.len: break
+  c=_col();if c < col: break
+  if c > col||!_has_colon(): fail bad_yaml
+  kc=src[pos]
+  ko,kl=if kc=='"': _dq(d)? elif kc=='\'': _sq(d)?
+  else {st=pos;while pos < src.len&&!(src[pos]==':'&&_ws_eol(pos+1)): pos++;d._intern(str.trim_right(src[st..pos]))}
+  _hws();if pos>=src.len||src[pos]!=':': fail bad_yaml
+  pos++;val=_inline(d,col,depth+1,col+1)?
+  d._append(id,ko,kl,val,true)?
+ _end_anchor(aidx,id);id
+
+_P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
+ if depth > max_depth: fail bad_yaml
+ if _dash(pos): return _block_seq(d,col,depth,aidx)?
+ if _has_colon(): return _block_map(d,col,depth,aidx)?
+ _inline(d,col,depth,0,aidx)?
+
+/// YAML 1.2 config parser: parses a strict YAML 1.2 Core Schema document into an arena-backed `Doc`.
+/// Rejects tabs in indentation, bad dedent, duplicate keys, cyclic/bomb aliases, and depth > `max_depth`.
+parse(src str,max_depth uint=64) Doc!bad_yaml uses alloc:
+ str.is_utf8(src) else bad_yaml
+ d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64)}
+ p=_P{=src max_depth anchors=vec.new<_Anchor>()}
+ p._skip_blanks()?
+ if p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
+  p.pos+=3;p._hws()
+  if p._eol(p.pos)||src[p.pos]=='#' {p._skip_eol()?;p._skip_blanks()? }
+ d._root=if p.pos>=src.len: d._new_node(Kind.null)? else: p._block(&d,p._col(),0)?
+ p._skip_blanks()?
+ if p.pos < src.len: fail bad_yaml
+ d
+
+_needs_quote(s str) bool:
+ if s.len==0||s[0]==' '||s[s.len - 1]==' ': return true
+ if s in "~","null","Null","NULL","true","True","TRUE","false","False","FALSE": return true
+ if _parse_int(s,10,true)!=none||_parse_f64(s)!=none: return true
+ if s.len>=3&&s[0]=='0'&&(s[1]=='x'||s[1]=='o'): return true
+ if s[0] in '-','[',']','{','}','#','&','*','!','|','>','\'','"','%','@','`','?',':': return true
+ for i,c in s:
+  if c < 0x20||c==0x7f||c=='\t': return true
+  if (c==':'&&(i+1==s.len||s[i+1]==' '))||(c=='#'&&i > 0&&s[i - 1]==' '): return true
+ false
+
+_write_str(out *Buf,s str) uses alloc:
+ if !_needs_quote(s) {out.push(s);return}
+ out.push_byte('"')
+ for c in s:
+  rep=match c {'"': "\\\"",'\\': "\\\\",'\n': "\\n",'\r': "\\r",'\t': "\\t",_: ""}
+  if rep.len > 0: out.push(rep)
+  elif c < 0x20||c==0x7f: out.push(f"\\x{c:02x}")
+  else: out.push_byte(c)
+ out.push_byte('"')
+
+Doc._write_node(id,ind uint,out *Buf) uses alloc:
+ if id>=_nodes.len {out.push("null");return}
+ n=_nodes[id]
+ match n.kind:
+  .null: out.push("null")
+  .bool_: out.push(if n.a!=0: "true" else: "false")
+  .int_: out.push_i64(n.a as int)
+  .float_:
+   fv=math.f64_from_bits(n.a)
+   if math.is_nan(fv): out.push(".nan")
+   elif math.is_inf(fv): out.push(if fv < 0.0: "-.inf" else: ".inf")
+   else:
+    st=out.len;_=jx.write_f64(out,fv);fs=out.as_str()[st..]
+    if !str.contains(fs,".")&&!str.contains(fs,"e")&&!str.contains(fs,"E"): out.push(".0")
+  .str_: _write_str(out,if n.b==0: "" else: _pool.as_str()[n.a..n.a+n.b])
+  .seq,.map:
+   is_map=n.kind==Kind.map
+   if n.b==0 {out.push(if is_map: "{}" else: "[]");return}
+   cur=n.a;first=true
+   while cur!=0:
+    e=_entries[cur - 1]
+    if !first {out.push_byte('\n');for _..ind: out.push_byte(' ')}
+    first=false
+    if is_map {_write_str(out,if e.klen==0: "" else: _pool.as_str()[e.koff..e.koff+e.klen]);out.push_byte(':')}
+    else: out.push("-")
+    ck=_nodes[e.val].kind
+    if (ck==Kind.seq||ck==Kind.map)&&_nodes[e.val].b > 0 {out.push_byte('\n');for _..(ind+2): out.push_byte(' ');_write_node(e.val,ind+2,out)}
+    else {out.push_byte(' ');_write_node(e.val,ind+2,out)}
+    cur=e.next
+
+/// Serializes `self` as valid YAML 1.2 into `out`.
+Doc.write_into(out *Buf) uses alloc: _write_node(_root,0,out)
+/// Serializes `self` into a newly allocated YAML 1.2 `Buf`.
+Doc.to_yaml() Buf uses alloc {out=str.buf_with_cap(128);write_into(&out);out}
+
+test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roundtrip":
+ b=Buf{}
+ b.push("---\n# Service config\nserver:\n  http:\n    host: \"127.0.0.1\"\n    port: 0x1f90\n    octal: 0o755\n")
+ b.push("    ratio: 1.5\n    inf_val: -.inf\n    nan_val: .nan\n    tls: true\n    country: NO\n    flag: off\n")
+ b.push("    empty: ~\nservices:\n  - name: web\n    tags: [alpha, 'it''s', \"a\\nb\\u0041\"]\n")
+ b.push("    meta: {k: 1, k2: false}\n  - name: db\n    port: 5432\nitems:\n- x\n- y\n")
+ b.push("lit: |-\n  line1\n  line2\nkeep: |+\n  hi\n\nfold: >\n  hello\n  world\n\n  para2\n")
+ b.push("defaults: &def\n  retries: 3\ncopy: *def\n...\n")
+ d=parse(b.as_str())?
+ assert((d.as_str(d.get_path("server.http.host") ??999) ??"")=="127.0.0.1")
+ assert((d.as_int(d.get_path("server.http.port") ??999) ??0)==8080&&(d.as_int(d.get_path("server.http.octal") ??999) ??0)==493)
+ assert((d.as_f64(d.get_path("server.http.ratio") ??999) ??0.0)==1.5)
+ assert(math.is_inf(d.as_f64(d.get_path("server.http.inf_val") ??999) ??0.0)&&math.is_nan(d.as_f64(d.get_path("server.http.nan_val") ??999) ??0.0))
+ assert((d.as_bool(d.get_path("server.http.tls") ??999) ??false)&&d.kind(d.get_path("server.http.empty") ??999)==Kind.null)
+ assert((d.as_str(d.get_path("server.http.country") ??999) ??"")=="NO"&&(d.as_str(d.get_path("server.http.flag") ??999) ??"")=="off")
+ assert((d.as_str(d.get_path("services.0.tags.1") ??999) ??"")=="it's"&&(d.as_str(d.get_path("services.0.tags.2") ??999) ??"")=="a\nbA")
+ assert((d.as_int(d.get_path("services.0.meta.k") ??999) ??0)==1&&(d.as_int(d.get_path("services.1.port") ??999) ??0)==5432)
+ assert((d.as_str(d.get_path("items.1") ??999) ??"")=="y"&&(d.as_str(d.get_path("lit") ??999) ??"")=="line1\nline2")
+ assert((d.as_str(d.get_path("keep") ??999) ??"")=="hi\n\n"&&(d.as_str(d.get_path("fold") ??999) ??"")=="hello world\npara2\n")
+ assert((d.as_int(d.get_path("copy.retries") ??999) ??0)==3)
+ dumped=d.to_yaml();d2=parse(dumped.as_str())?
+ assert((d2.as_int(d2.get_path("server.http.port") ??999) ??0)==8080&&(d2.as_str(d2.get_path("lit") ??999) ??"")=="line1\nline2")
+ assert((d2.as_str(d2.get_path("server.http.country") ??999) ??"")=="NO")
+
+test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs":
+ bomb="a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
+ bad_cases=[
+  "a:\n\tb: 1\n","a:\n  b: 1\n c: 2\n","a: 1\na: 2\n","{a: 1, a: 2}",
+  "[1, 2","{a: 1","[,]","\"unclosed","'unclosed","a: *unknown\n",
+  "a: &x [*x]\n","[[[[[1]]]]]",bomb
+ ]
+ for idx,s in bad_cases:
+  md=if idx==11: 3 else: 64
+  failed=false;_=parse(s,md) !bad_yaml {failed=true};assert(failed)

@@ -1,39 +1,57 @@
-# qq
+<img src=".github/qq-quokka.svg" alt="qq" width="128"><br><sub>It’s a quokka.</sub>
 
-qq is an experimental systems programming language for coding agents. The goal is to minimize the time and tokens it takes to go from a task to a correct, tested program.
+---
+
+qq is a systems programming language for coding agents. The goal is to get to tested code in less time, with fewer tokens.
+
+A one-liner gets expensive if your agent has to write it three times. When agents keep making the [same mistake](bench/agent_cost/friction.md), we look at what we can change in the language or the compiler.
+
+Give your agent [llms.txt](llms.txt) and ask it to try one real task from your project. See what it likes and where it gets stuck.
+
+## Pull links out of HTML
 
 ```qq
-square(x) uint: x*x
-
-test "square":
- assert(square(7)==49)
-
-main() uses io:
- print_u(square(7))
+main() uses io alloc:
+ page=html.parse("<a href='/docs'>read <b>the docs</b></a>")
+ pos=0
+ text=Buf{}
+ while page.next(&pos) as tag:
+  if !str.eq_ignore_ascii(tag.name,"a"): continue
+  href=tag.attr("href") else continue
+  label=page.text(&pos,tag.name,&text)
+  puts(f"{label} -> {href}")
 ```
 
-## Goals
+This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-- Keep common systems code compact and easy for an agent to edit.
-- Catch ownership, borrowing, and effect errors at compile time.
-- Give agents precise diagnostics, source edits, and just enough context to make a change.
-- Compile quickly and produce efficient programs across native and WebAssembly targets.
-- Keep the compiler self-hosting and its builds reproducible.
+The [full program](bench/links/links.qq) reads a file or URL, extracts links and form fields, and writes JSON. We ran four implementations on [the same page](bench/links/fixture.html) and checked that all four produced [the same result](bench/links/fixture.json).
 
-qq is written in qq. The bootstrap compiler uses Rust with no external crates.
+| Program | Lines | Source tokens | Parse + JSON |
+| --- | ---: | ---: | ---: |
+| [qq](bench/links/links.qq) | 111 | 1,217 | 1.33 µs |
+| [Rust](bench/links/links.rs) | 320 | 2,662 | 3.81 µs |
+| [Go](bench/links/links.go) | 279 | 2,013 | 7.12 µs |
+| [Python](bench/links/links.py) | 135 | 1,036 | 117.62 µs |
+
+We counted whole files with `o200k_base`, including qq’s two tests. Times are medians for one 995-byte page already in memory on Apple Silicon. Rust was fastest when we included startup and file I/O. [Results and reproduction steps](bench/links/README.md#results).
 
 ## Try it
 
-Use Cargo and a Rust toolchain that supports edition 2024. Run the hello example in the interpreter.
+From the repository root, use Rust 2024 and Cargo to run the tests and the full example. The bootstrap compiler has no external crates.
 
 ```sh
-cargo run --release --bin qqc -- run -t interp examples/hello.qq
+cargo run --bin qqc -- test -t interp bench/links/links.qq
+cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture.html
 ```
 
-The program prints `hello from qq`. For a worked example with inline tests, [reassemble a message from chunks and borrow its fields](examples/frames.qq). Run `cargo run --release --bin qqc -- test examples/frames.qq` to check your edits.
+For a first edit, ask your agent to add a test for a link with no `href` and run it. The [cheatsheet](ai.txt) fits in one file. The [qq skill](skills/qq/SKILL.md) shows how to use the compiler to check a change.
 
-For [JSON diagnostics](CONTRIBUTING.md#integrate-with-qq), run `cargo run --release --bin qqc -- check --json examples/frames.qq`. On Apple Silicon macOS, [bootstrap the self-hosted compiler](CONTRIBUTING.md#build-and-test) for direct machine code and persistent queries.
+For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site](examples/site_audit/main.qq) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 
-See the [language reference](SPEC.md), [agent guide](skills/qq/SKILL.md), and [build and test guide](CONTRIBUTING.md).
+The [compiler](selfhost/src/) is written in qq and builds itself. It [targets](SPEC.md#compilers--targets) macOS (Apple Silicon), Linux (x86-64, ARM64, RISC-V) and Windows (x86-64). You can also build for the browser with WebAssembly or run on bare metal.
 
-Licensed under the [WTFPL v2](LICENSE).
+qq is experimental. [See what’s stable](STABILITY.md#surface-classification-matrix) and pin the compiler and standard library to the same revision.
+
+[VS Code](editors/vscode/README.md) · [Language reference](SPEC.md) · [Build and test](CONTRIBUTING.md) · [Examples](examples/) · [Benchmarks](bench/README.md)
+
+Copyright 2026 The qq contributors. Licensed under the [Apache License, Version 2.0](LICENSE).

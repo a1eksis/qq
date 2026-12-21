@@ -1,0 +1,67 @@
+/// Allocation-free fixed formatting of IEEE-754 binary64 values.
+
+const _SCALE uint[_]=[1,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000]
+
+/// Return the IEEE-754 binary64 bit pattern of `v`.
+bits(v f64) uint: trust { x=v; load(&x as *uint) }
+
+// For |v| < 2^52, split m / 2^shift before scaling the fractional bits.
+// At most 53 + 30 bits are needed. Retain the exact halfway bit and parity.
+_split(m,shift,places uint) (uint,uint):
+ if shift>83: return (0,0)
+ whole=0
+ if shift<53 { whole=m>>shift; m&=(1<<shift)-1 }
+ scale=_SCALE[places]; sticky=false
+ if shift<=32: m*=scale
+ else:
+  lo=(m&0xffff_ffff)*scale
+  m=(m>>32)*scale+(lo>>32); shift-=32
+  sticky=(lo&0xffff_ffff)!=0
+ frac=m>>shift; half=1<<(shift-1)
+ odd=(if places==0: whole else: frac)&1
+ if (m&half)!=0&&(sticky||(m&(half-1))!=0||odd!=0):
+  frac++
+  if frac==scale: return (whole+1,0)
+ (whole,frac)
+
+_digits(out []byte,v,width uint) uint:
+ i=out.len
+ while v!=0||out.len-i<width { i--; out[i]='0'+(v%10) as byte; v/=10 }
+ i
+
+// Above u64, expand the exact integer in base 10^9. A 29-bit shift adds
+// at most one limb and 35 limbs cover all 309 possible decimal digits.
+_large(out []byte,m,shift uint) uint:
+ base=1_000_000_000; limbs uint[35]; n=2
+ limbs[0]=m%base; limbs[1]=m/base
+ while shift>0:
+  k=if shift<29: shift else: 29
+  c=0
+  for i..n:
+   x=(limbs[i]<<k)+c; limbs[i]=x%base; c=x/base
+  if c!=0 { limbs[n]=c; n++ }
+  shift-=k
+ pos=out.len
+ for i..n-1: pos=_digits(out[..pos],limbs[i],9)
+ _digits(out[..pos],limbs[n-1],1)
+
+/// Format a float as a fixed decimal without allocation, rounding ties to even.
+/// Finite results borrow the tail of `out`. Allow 320 bytes for sign, 309 integer digits, point and up to 9 fractional digits.
+/// Nonfinite values return the static strings "NaN", "inf" or "-inf".
+fixed(v f64,places uint,out []byte) str req places<=9&&out.len>=320:
+ b=bits(v); sign=b>>63; exp=(b>>52)&2047; m=b&0x000f_ffff_ffff_ffff
+ if exp==2047: return if m!=0: "NaN" elif sign!=0: "-inf" else: "inf"
+ if exp!=0: m|=1<<52
+ whole=m; frac=0
+ if exp<1075: whole,frac=_split(m,1075-exp,places)
+ elif exp<1087: whole<<=exp-1075
+ i=out.len
+ if places>0 { i=_digits(out,frac,places)-1; out[i]='.' }
+ i=if exp<1087: _digits(out[..i],whole,1) else: _large(out[..i],m,exp-1075)
+ if sign!=0 { i--; out[i]='-' }
+ out[i..] as str
+
+test "fixed writes to the tail of caller storage":
+ out byte[320]; out[315]='!'
+ s=fixed(0.125,2,out)
+ assert(s=="0.12"&&out[315]=='!'&&out[316..] as str==s)

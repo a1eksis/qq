@@ -42,6 +42,21 @@ tag(input str) str!short:
 forward(input str) str!short: tag(input)?
 """
 
+_HTML = """import std/html
+import std/str
+first_link(page str) ?str uses alloc:
+ doc=html.parse(page)
+ pos=0
+ while doc.next(&pos) as tag:
+  if str.eq_ignore_ascii(tag.name,"a"):
+   if href=tag.attr("href"): return href
+ none
+"""
+
+_ROW = """struct Row: key,value str
+Row.get() str: value
+"""
+
 _AFTER = """import std/bytes
 struct Packet: body bytes.Reader
 after(header,source const []byte) Packet:
@@ -91,6 +106,11 @@ main() uses alloc:
  input.clear()
 """
 
+
+_PACK = """struct Row: text str
+Row.get() str: text
+pack(s str) Row: Row{s}
+"""
 
 CASES = [
     _run("output_reuse", _CSV + """ next=csv.row_new()
@@ -173,6 +193,97 @@ tail(data str) str:
 main(): assert(tail("/qq")=="qq")
 """),
     _reject("string_growth", 'b=str.repeat("qq",1); a=forward(b.as_str()) !_: return\n b.reserve(4096); _=a.len', "b", _TEXT),
+    _run("html_input", _HTML + """first_tag(page str) ?html.Tag uses alloc:
+ doc=html.parse(page)
+ pos=0
+ doc.next(&pos)
+link(page str) ?str uses alloc:
+ tag=first_tag(page) else return none
+ tag.attr("href")
+main() uses alloc:
+ b=str.repeat("<!-- <a href='/old'> --><a href='/docs'>read me</a>",1)
+ assert((link(b.as_str()) ?? "")=="/docs")
+ href=first_link(b.as_str()) else { assert(false); return }
+ assert(href=="/docs")
+ b.push("!")
+"""),
+    _reject("html_growth", 'b=str.repeat("<a href=docs>",1); a=first_link(b.as_str()) else return\n b.push("!"); _=a.len',
+            "b", _HTML),
+    _reject("html_parent", 'p=html.parse("<a>"); pos=0\n if a=p.next(&pos):\n  p=html.parse("<b>")\n  _=a.name.len',
+            prefix="import std/html\n"),
+    Case("cursor_view_html_local", "temporal", "check", "err:E122", """import std/html
+bad() ?str uses alloc:
+ b=str.repeat("<a href=docs>",1)
+ doc=html.parse(b.as_str())
+ pos=0
+ while doc.next(&pos) as tag:
+  if href=tag.attr("href"): return href
+ none
+""", selfhost_strict=True),
+    _run("string_record", _ROW + """pick(s str) str:
+ r=Row{"k" s}
+ r.get()
+fixed() str:
+ r=Row{"k","abc"}
+ r.get()
+main(): assert(pick("qq")=="qq"&&fixed()=="abc")
+"""),
+    Case("cursor_view_string_mixed", "temporal", "check", "err:E122", _ROW + """bad(key str) str uses alloc:
+ b=str.repeat("abc",1)
+ r=Row{key b.as_str()}
+ r.get()
+""", selfhost_strict=True),
+    Case("cursor_view_string_branch", "temporal", "check", "err:E122", _ROW + """bad(s str,replace bool) str:
+ buf byte[2]
+ r=Row{"k" s}
+ if replace: r.value=buf[..] as str
+ r.get()
+""", selfhost_strict=True),
+    *[
+        Case("cursor_view_string_" + name, "temporal", "check", expected, _PACK + """read(s str,local bool) str:
+ buf byte[2]
+ r=pack(s)
+ """ + body + "\n r.get()\n", selfhost_strict=True)
+        for name, body, expected in (
+            ("exit_first", """if local:
+  r=Row{buf[..] as str}
+  return ""
+""", "pass"),
+            ("match_return", """match local:
+  true: { r=Row{buf[..] as str}; return "" }
+  _: _=s.len""", "pass"),
+            ("exit_bad_value", """if local:
+  r=Row{buf[..] as str}
+  return r.get()""", "err:E122"),
+            ("branch_survives", "if local: r=Row{buf[..] as str}", "err:E122"),
+            ("break_before_return", """for i..2:
+  if local:
+   r=Row{buf[..] as str}
+   if i==0: break
+   return ""
+""", "err:E122"),
+        )
+    ],
+    Case("cursor_view_string_parameter_local", "temporal", "check", "err:E122", _PACK + """read(s str,local bool) str:
+ buf byte[2]
+ if local: s=buf[..] as str
+ r=pack(s)
+ r.get()
+""", selfhost_strict=True),
+    Case("cursor_view_string_arena_reset", "temporal", "check", "err:E130", "import std/mem\n" + _PACK + """read(s str) uint uses alloc:
+ a=mem.arena_new(64)
+ s=a.dup(s) else return 0
+ r=pack(s)
+ a.reset()
+ r.get().len
+""", selfhost_strict=True),
+    Case("cursor_view_string_inline", "temporal", "check", "err:E122", """struct Cell: data byte[3]
+struct Entry: label str,cell Cell
+Entry.view() str: cell.data[..] as str
+bad(label str) str:
+ item=Entry{label Cell{}}
+ item.view()
+""", selfhost_strict=True),
     _run("string_header", _AFTER + """main() uses alloc:
  b=str.repeat("/",1)
  a=tag("/qq",b.as_str()) !_: { assert(false); return }

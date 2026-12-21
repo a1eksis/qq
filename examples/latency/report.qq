@@ -1,0 +1,70 @@
+/// Each JSON line needs a nonempty endpoint and unsigned whole milliseconds, e.g. {"endpoint":"/search","ms":42}.
+/// Lines over 64 KiB including the line ending count as invalid.
+/// Totals cover the whole stream. Percentiles and bars cover the last 4,096 matching requests.
+import std/bufio
+import std/serde
+import std/sort
+import std/str
+
+const WINDOW = 4096
+const LINE_BYTES = 65536
+const LOW uint[_] = [0,10,25,50,100,250,500,1000]
+
+struct Event: endpoint str.Buf, ms ?uint
+struct Report:
+ matched,filtered,invalid uint
+ n,p50,p95,slowest uint
+ bins uint[LOW.len]
+
+// from_json_into leaves absent fields untouched. Reset both and distinguish zero from missing.
+Event.decode(line str) ?uint uses alloc:
+ endpoint.clear()
+ ms=none
+ serde.from_json_into(line,self) !_: return none
+ if endpoint.len==0: return none
+ ms
+
+/// Reuse the caller's storage as a ring, then sort just the occupied prefix at EOF.
+summarize(input *bufio.Reader, recent []uint, endpoint str="") Report!read uses io alloc req 1<=recent.len<=WINDOW:
+ r=Report{}
+ line=str.buf_new()
+ e=Event{endpoint=str.buf_new() ms=none}
+ while true:
+  line.clear()
+  got=input.read_line_into(&line,LINE_BYTES) !toolong {
+   _=input.skip_until('\n')?
+   r.invalid++
+   continue
+  } !read: fail read
+  if !got: break
+  ms=e.decode(line.as_str()) else { r.invalid++; continue }
+  if endpoint!="" && e.endpoint.as_str()!=endpoint { r.filtered++; continue }
+  recent[r.matched%recent.len]=ms
+  r.matched++
+
+ r.n=if r.matched<recent.len: r.matched else: recent.len
+ if r.n==0: return r
+ sort.slice_u64(recent[..r.n])
+ // Nearest rank uses ceil(n*p/100)-1. No interpolation or floating point.
+ r.p50=recent[(r.n*50-1)/100]
+ r.p95=recent[(r.n*95-1)/100]
+ r.slowest=recent[r.n-1]
+ bucket=0
+ for ms in recent[..r.n]:
+  while bucket+1<LOW.len && ms>=LOW[bucket+1]: bucket++
+  r.bins[bucket]++
+ r
+
+Report.chart() str.Buf uses alloc:
+ out=str.buf_new()
+ out.push(f"matched={matched} filtered={filtered} invalid={invalid}")
+ if n==0 { out.push("\nNo matching samples"); return out }
+ out.push(f"\nlast={n} p50={p50}ms p95={p95}ms max={slowest}ms")
+ for i,count in bins:
+  out.push(f"\n{LOW[i]:4d}")
+  if i+1<LOW.len: out.push(f" - {LOW[i+1]-1:4d}") else: out.push("+      ")
+  out.push(f" ms {count:4d} |")
+  // Round up so even one slow request is visible.
+  width=(count*40+n-1)/n
+  for _..width: out.push_byte('#')
+ out

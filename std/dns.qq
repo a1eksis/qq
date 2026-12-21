@@ -1,0 +1,489 @@
+/// Pure-qq RFC 1035 / EDNS0 DNS wire packet encoder and hardened decoder.
+/// Zero `trust`, zero `uses mem`. Protects against compression pointer cycles,
+/// compression bombs, forged RR counts, truncated packets, and malformed names.
+
+import std/bytes
+import std/str
+import std/vec
+
+const TYPE_A uint=1
+const TYPE_NS uint=2
+const TYPE_CNAME uint=5
+const TYPE_SOA uint=6
+const TYPE_PTR uint=12
+const TYPE_MX uint=15
+const TYPE_TXT uint=16
+const TYPE_AAAA uint=28
+const TYPE_SRV uint=33
+const TYPE_OPT uint=41
+
+const CLASS_IN uint=1
+
+const RCODE_OK uint=0
+const RCODE_FORMERR uint=1
+const RCODE_SERVFAIL uint=2
+const RCODE_NXDOMAIN uint=3
+const RCODE_NOTIMP uint=4
+const RCODE_REFUSED uint=5
+
+const MAX_NAME_LEN uint=255
+const MAX_LABEL_LEN uint=63
+const MAX_JUMPS uint=64
+const MAX_RECORDS uint=2048
+
+/// 12-byte RFC 1035 DNS wire header.
+struct Header: id,flags,qdcount,ancount,nscount,arcount uint
+
+/// True if this DNS packet is a response (QR bit set).
+Header.is_response() bool: (flags & 0x8000)!=0
+
+/// Returns the 4-bit DNS opcode field.
+Header.opcode() uint: (flags>>11) & 0xf
+
+/// True if the Authoritative Answer (AA) flag is set.
+Header.is_authoritative() bool: (flags & 0x0400)!=0
+
+/// True if the Truncation (TC) flag is set.
+Header.is_truncated() bool: (flags & 0x0200)!=0
+
+/// True if Recursion Desired (RD) is set.
+Header.rd() bool: (flags & 0x0100)!=0
+
+/// True if Recursion Available (RA) is set.
+Header.ra() bool: (flags & 0x0080)!=0
+
+/// Returns the 4-bit response code (`RCODE_*`).
+Header.rcode() uint: flags & 0xf
+
+/// Decoded or outgoing DNS question entry.
+struct Question: name str.Buf,qtype,qclass uint
+/// Returns the borrowed domain name string of this DNS question.
+Question.name_str() str: name.as_str()
+
+/// Decoded or outgoing DNS resource record (RR).
+/// `rdata_off` stores the byte offset of `rdata` inside the source packet (0 if synthetic).
+struct Record: name str.Buf,rtype,rclass,ttl uint,rdata str.Buf,rdata_off uint
+/// Returns the borrowed owner domain name string of this resource record.
+Record.name_str() str: name.as_str()
+/// Returns the borrowed wire RDATA byte slice of this resource record.
+Record.rdata_bytes() const []byte: rdata.as_str()
+
+/// Complete RFC 1035 / EDNS0 DNS wire message.
+struct Message:
+ header Header
+ questions vec.Vec<Question>
+ answers vec.Vec<Record>
+ authorities vec.Vec<Record>
+ additionals vec.Vec<Record>
+
+/// Appends a question to `Message.questions`.
+Message.add_question(q Question) uses alloc: questions.push(q)
+/// Appends an answer RR to `Message.answers`.
+Message.add_answer(r Record) uses alloc: answers.push(r)
+/// Appends an authority RR to `Message.authorities`.
+Message.add_authority(r Record) uses alloc: authorities.push(r)
+/// Appends an additional RR (e.g. EDNS0 OPT) to `Message.additionals`.
+Message.add_additional(r Record) uses alloc: additionals.push(r)
+/// Sets the 16-bit header flags field (e.g. `0x8180` for a standard response).
+Message.set_flags(f uint): header.flags=f & 0xffff
+/// Borrows question `i` for reading, or `none` if out of bounds.
+Message.question(i uint) ?const *Question: if i < questions.len: &questions[i] else: none
+/// Borrows answer RR `i` for reading, or `none` if out of bounds.
+Message.answer(i uint) ?const *Record: if i < answers.len: &answers[i] else: none
+/// Borrows authority RR `i` for reading, or `none` if out of bounds.
+Message.authority(i uint) ?const *Record: if i < authorities.len: &authorities[i] else: none
+/// Borrows additional RR `i` for reading, or `none` if out of bounds.
+Message.additional(i uint) ?const *Record: if i < additionals.len: &additionals[i] else: none
+
+/// Decoded SRV record payload (RFC 2782).
+struct Srv: priority,weight,port uint,target str.Buf
+/// Returns the borrowed target hostname string of this SRV record.
+Srv.target_str() str: target.as_str()
+
+/// Constructs an EDNS0 OPT pseudo-record (RFC 6891) for `additionals`.
+opt_record(udp_size uint=4096,dnssec_ok bool=false) Record:
+ Record{name=Buf{} rtype=TYPE_OPT rclass=udp_size & 0xffff ttl=if dnssec_ok: 0x8000 else: 0 rdata=Buf{}}
+
+/// Constructs a `Question` from domain `name`, `qtype`, and `qclass` (default `CLASS_IN`).
+question(name str,qtype uint,qclass uint=CLASS_IN) Question uses alloc:
+ nb=Buf{};if name.len > 0: nb.push(name)
+ Question{name=nb =qtype qclass}
+
+/// Constructs a `Record` from domain `name`, type/class/TTL, and raw `rdata` bytes.
+record(name str,rtype,rclass,ttl uint,rdata const []byte) Record uses alloc:
+ nb=Buf{};if name.len > 0: nb.push(name)
+ rb=Buf{};if rdata.len > 0: rb.push(rdata)
+ Record{name=nb =rtype rclass ttl rdata=rb}
+
+_push_u16_be(out *Buf,v uint) uses alloc:
+ t byte[2]=[(v>>8) as byte,v as byte]
+ out.push(t)
+
+_push_u32_be(out *Buf,v uint) uses alloc:
+ t byte[4]=[(v>>24) as byte,(v>>16) as byte,(v>>8) as byte,v as byte]
+ out.push(t)
+
+/// Encodes a domain name into RFC 1035 wire label format inside `out`.
+/// Validates label lengths `1..=63`, total wire length `<= 255`, rejects empty
+/// interior labels (`a..b`), NUL/control/space/non-ASCII bytes, and handles trailing `.`.
+encode_name_into(name str,out *Buf)!bad_name uses alloc:
+ saved=out.len
+ s=name
+ if s.len==0||s==".":
+  out.push_byte(0)
+  return
+ if s[s.len - 1]=='.': s=s[..s.len - 1]
+ if s.len==0 {out.truncate(saved);fail bad_name}
+ i=0;wire=0
+ while i < s.len:
+  start=i
+  while i < s.len&&s[i]!='.':
+   c=s[i]
+   if c < 0x21||c>=0x7f {out.truncate(saved);fail bad_name}
+   i++
+  llen=i - start
+  if llen==0||llen > MAX_LABEL_LEN||wire+1+llen > MAX_NAME_LEN - 1:
+   out.truncate(saved);fail bad_name
+  out.push_byte(llen as byte)
+  out.push(s[start..i])
+  wire+=1+llen
+  if i < s.len:
+   i++
+   if i==s.len {out.truncate(saved);fail bad_name}
+ out.push_byte(0)
+
+/// Appends a single-question RFC 1035 DNS query wire packet into `out`.
+encode_query_into(id,qtype uint,name str,out *Buf,rd bool=true)!bad_name uses alloc:
+ if id > 0xffff||qtype > 0xffff: fail bad_name
+ saved=out.len
+ flags=if rd: 0x0100 else: 0
+ _push_u16_be(out,id)
+ _push_u16_be(out,flags)
+ _push_u16_be(out,1)
+ _push_u16_be(out,0)
+ _push_u16_be(out,0)
+ _push_u16_be(out,0)
+ encode_name_into(name,out) !bad_name {out.truncate(saved);fail bad_name}
+ _push_u16_be(out,qtype)
+ _push_u16_be(out,CLASS_IN)
+
+/// Encodes a single-question RFC 1035 DNS query wire packet.
+encode_query(id,qtype uint,name str,rd bool=true) Buf!bad_name uses alloc:
+ out=str.buf_with_cap(64)
+ encode_query_into(id,qtype,name,&out,rd)?
+ out
+
+_encode_rrs(rrs const *Vec<Record>,out *Buf)!bad_name uses alloc:
+ for i..rrs.len:
+  r=&(*rrs)[i]
+  if r.rtype > 0xffff||r.rclass > 0xffff||r.ttl > 0xffff_ffff||r.rdata.len > 0xffff:
+   fail bad_name
+  encode_name_into(r.name.as_str(),out)?
+  _push_u16_be(out,r.rtype)
+  _push_u16_be(out,r.rclass)
+  _push_u32_be(out,r.ttl)
+  _push_u16_be(out,r.rdata.len)
+  out.push(r.rdata.as_str())
+
+/// Appends a full RFC 1035 / EDNS0 wire DNS packet for `msg` into `out`.
+encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
+ qn=msg.questions.len;an=msg.answers.len;nn=msg.authorities.len;rn=msg.additionals.len
+ if msg.header.id > 0xffff||msg.header.flags > 0xffff||qn > 0xffff||an > 0xffff||nn > 0xffff||rn > 0xffff:
+  fail bad_name
+ saved=out.len
+ _push_u16_be(out,msg.header.id)
+ _push_u16_be(out,msg.header.flags)
+ _push_u16_be(out,qn)
+ _push_u16_be(out,an)
+ _push_u16_be(out,nn)
+ _push_u16_be(out,rn)
+ for i..qn:
+  q=&msg.questions[i]
+  if q.qtype > 0xffff||q.qclass > 0xffff {out.truncate(saved);fail bad_name}
+  encode_name_into(q.name.as_str(),out) !bad_name {out.truncate(saved);fail bad_name}
+  _push_u16_be(out,q.qtype)
+  _push_u16_be(out,q.qclass)
+ _encode_rrs(&msg.answers,out) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.authorities,out) !bad_name {out.truncate(saved);fail bad_name}
+ _encode_rrs(&msg.additionals,out) !bad_name {out.truncate(saved);fail bad_name}
+
+/// Encodes a full RFC 1035 / EDNS0 DNS wire message into a fresh `Buf`.
+encode_message(msg const *Message) Buf!bad_name uses alloc:
+ out=str.buf_with_cap(128)
+ encode_message_into(msg,&out)?
+ out
+
+/// Decodes an RFC 1035 wire domain name at `off` into `out`, returning the next wire offset.
+/// Enforces pointer cycle detection, max 64 jumps, max 255 wire bytes, and bounds checks.
+decode_name(pkt const []byte,off uint,out *Buf) uint!bad_dns uses alloc:
+ saved=out.len
+ if off>=pkt.len: fail bad_dns
+ cur=off;end_off=0;jumped=false;jumps=0;wire=0
+ seen uint[65]
+ seen[0]=off;nseen=1
+ while true:
+  if cur>=pkt.len {out.truncate(saved);fail bad_dns}
+  b=pkt[cur] as uint
+  tag=b & 0xc0
+  if tag==0xc0:
+   if cur+1>=pkt.len||jumps>=MAX_JUMPS {out.truncate(saved);fail bad_dns}
+   ptr=((b & 0x3f) <<8)|(pkt[cur+1] as uint)
+   if ptr>=pkt.len||ptr==cur {out.truncate(saved);fail bad_dns}
+   for k..nseen:
+    if seen[k]==ptr {out.truncate(saved);fail bad_dns}
+   if !jumped {end_off=cur+2;jumped=true}
+   seen[nseen]=ptr;nseen++;jumps++
+   cur=ptr
+   continue
+  if tag!=0 {out.truncate(saved);fail bad_dns}
+  if b==0:
+   wire++
+   if wire > MAX_NAME_LEN {out.truncate(saved);fail bad_dns}
+   if !jumped: end_off=cur+1
+   return end_off
+  if b > MAX_LABEL_LEN||cur+1+b > pkt.len||wire+1+b > MAX_NAME_LEN - 1:
+   out.truncate(saved);fail bad_dns
+  lbl=pkt[cur+1..cur+1+b]
+  for ch in lbl:
+   if ch==0 {out.truncate(saved);fail bad_dns}
+  if out.len > saved: out.push_byte('.')
+  out.push(lbl)
+  wire+=1+b
+  cur+=1+b
+ end_off
+
+_decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>)!bad_dns uses alloc:
+ for _..cnt:
+  name=Buf{}
+  p=decode_name(pkt,*off,&name)?
+  if p > pkt.len||pkt.len - p < 10: fail bad_dns
+  rtype=bytes.read_u16_be(pkt,p)
+  rclass=bytes.read_u16_be(pkt,p+2)
+  ttl=bytes.read_u32_be(pkt,p+4)
+  rdlen=bytes.read_u16_be(pkt,p+8)
+  p+=10
+  if rdlen > pkt.len - p: fail bad_dns
+  rdata=str.buf_with_cap(rdlen)
+  if rdlen > 0: rdata.push(pkt[p..p+rdlen])
+  out.push(Record{=name rtype rclass ttl rdata rdata_off=p})
+  *off=p+rdlen
+
+/// Hardened RFC 1035 / EDNS0 DNS wire packet decoder.
+/// Caps total records (`<= 2048`) and validates every name and `rdlength` against `pkt`.
+decode(pkt const []byte) Message!bad_dns uses alloc:
+ if pkt.len < 12: fail bad_dns
+ hdr=Header{
+  id=bytes.read_u16_be(pkt,0)
+  flags=bytes.read_u16_be(pkt,2)
+  qdcount=bytes.read_u16_be(pkt,4)
+  ancount=bytes.read_u16_be(pkt,6)
+  nscount=bytes.read_u16_be(pkt,8)
+  arcount=bytes.read_u16_be(pkt,10)
+ }
+ total=hdr.qdcount+hdr.ancount+hdr.nscount+hdr.arcount
+ if total > MAX_RECORDS: fail bad_dns
+ qcap=hdr.qdcount;qmax=pkt.len/5;if qcap > qmax: qcap=qmax
+ acap=hdr.ancount;amax=pkt.len/11;if acap > amax: acap=amax
+ ncap=hdr.nscount;if ncap > amax: ncap=amax
+ rcap=hdr.arcount;if rcap > amax: rcap=amax
+ questions=vec.with_cap<Question>(qcap)
+ answers=vec.with_cap<Record>(acap)
+ authorities=vec.with_cap<Record>(ncap)
+ additionals=vec.with_cap<Record>(rcap)
+ off=12
+ for _..hdr.qdcount:
+  qname=Buf{}
+  p=decode_name(pkt,off,&qname)?
+  if p > pkt.len||pkt.len - p < 4: fail bad_dns
+  qt=bytes.read_u16_be(pkt,p)
+  qc=bytes.read_u16_be(pkt,p+2)
+  questions.push(Question{name=qname qtype=qt qclass=qc})
+  off=p+4
+ _decode_rrs(pkt,&off,hdr.ancount,&answers)?
+ _decode_rrs(pkt,&off,hdr.nscount,&authorities)?
+ _decode_rrs(pkt,&off,hdr.arcount,&additionals)?
+ Message{header=hdr =questions answers authorities additionals}
+
+/// Formats a 4-byte DNS A record RDATA as dotted-quad IPv4 (`192.0.2.1`).
+format_ipv4(rdata const []byte) Buf!bad_dns uses alloc:
+ if rdata.len!=4: fail bad_dns
+ out=str.buf_with_cap(15)
+ out.push_u64(rdata[0] as uint);out.push_byte('.')
+ out.push_u64(rdata[1] as uint);out.push_byte('.')
+ out.push_u64(rdata[2] as uint);out.push_byte('.')
+ out.push_u64(rdata[3] as uint)
+ out
+
+_push_hex_u16(out *Buf,v uint) uses alloc:
+ hex="0123456789abcdef"
+ if v==0 {out.push_byte('0');return}
+ started=false
+ for sh in [12,8,4,0]:
+  nib=(v>>sh) & 0xf
+  if nib!=0||started {out.push_byte(hex[nib]);started=true}
+
+/// Formats a 16-byte DNS AAAA record RDATA using RFC 5952 canonical IPv6 compression.
+format_ipv6(rdata const []byte) Buf!bad_dns uses alloc:
+ if rdata.len!=16: fail bad_dns
+ g uint[8]
+ for i..8: g[i]=bytes.read_u16_be(rdata,i * 2)
+ best_s=0;best_n=0;cur_s=0;cur_n=0
+ for i..8:
+  if g[i]==0:
+   if cur_n==0: cur_s=i
+   cur_n++
+   if cur_n > best_n {best_s=cur_s;best_n=cur_n}
+  else: cur_n=0
+ if best_n < 2: best_n=0
+ out=str.buf_with_cap(39)
+ i=0
+ while i < 8:
+  if best_n > 0&&i==best_s:
+   out.push("::")
+   i+=best_n
+   continue
+  if i > 0&&!(best_n > 0&&i==best_s+best_n): out.push_byte(':')
+  _push_hex_u16(&out,g[i])
+  i++
+ out
+
+/// Decodes an RFC 1035 TXT record RDATA by concatenating its length-prefixed character strings.
+decode_txt(rdata const []byte) Buf!bad_dns uses alloc:
+ if rdata.len==0: fail bad_dns
+ out=str.buf_with_cap(rdata.len)
+ i=0
+ while i < rdata.len:
+  n=rdata[i] as uint
+  i++
+  if n > rdata.len - i: fail bad_dns
+  if n > 0: out.push(rdata[i..i+n])
+  i+=n
+ out
+
+/// Decodes a domain-name RDATA payload (CNAME, NS, PTR) with pointer decompression against `pkt`.
+decode_domain_rdata(pkt const []byte,rdata const []byte,rdata_off uint) Buf!bad_dns uses alloc:
+ if rdata.len==0||rdata_off > pkt.len||rdata.len > pkt.len - rdata_off: fail bad_dns
+ name=Buf{}
+ end=decode_name(pkt,rdata_off,&name)?
+ if end!=rdata_off+rdata.len: fail bad_dns
+ name
+
+/// Decodes an RFC 1035 MX record RDATA into `(preference, exchange_name)`.
+decode_mx(pkt const []byte,rdata const []byte,rdata_off uint) (uint,Buf)!bad_dns uses alloc:
+ if rdata.len < 3||rdata_off > pkt.len||rdata.len > pkt.len - rdata_off: fail bad_dns
+ pref=bytes.read_u16_be(rdata,0)
+ name=Buf{}
+ end=decode_name(pkt,rdata_off+2,&name)?
+ if end!=rdata_off+rdata.len: fail bad_dns
+ (pref,name)
+
+/// Decodes an RFC 2782 SRV record RDATA into `Srv{priority, weight, port, target}`.
+decode_srv(pkt const []byte,rdata const []byte,rdata_off uint) Srv!bad_dns uses alloc:
+ if rdata.len < 7||rdata_off > pkt.len||rdata.len > pkt.len - rdata_off: fail bad_dns
+ priority=bytes.read_u16_be(rdata,0)
+ weight=bytes.read_u16_be(rdata,2)
+ port=bytes.read_u16_be(rdata,4)
+ target=Buf{}
+ end=decode_name(pkt,rdata_off+6,&target)?
+ if end!=rdata_off+rdata.len: fail bad_dns
+ Srv{=priority weight port target}
+
+test "dns query and full message roundtrip with EDNS0":
+ q=encode_query(0x1234,TYPE_A,"www.example.com.")?
+ msg=decode(q.as_str())?
+ assert(msg.header.id==0x1234&&!msg.header.is_response()&&msg.header.rd()&&!msg.header.ra())
+ assert(msg.header.opcode()==0&&msg.header.rcode()==RCODE_OK&&!msg.header.is_truncated())
+ assert(msg.questions.len==1&&msg.questions[0].name.as_str()=="www.example.com")
+ assert(msg.questions[0].qtype==TYPE_A&&msg.questions[0].qclass==CLASS_IN)
+ rdata=Buf{};rdata.push("\x5d\xb8\xd8\x22")
+ aname=Buf{};aname.push("www.example.com")
+ msg.header.flags=0x8180
+ msg.answers.push(Record{name=aname rtype=TYPE_A rclass=CLASS_IN ttl=300 =rdata})
+ msg.additionals.push(opt_record(4096,true))
+ wire=encode_message(&msg)?
+ dec=decode(wire.as_str())?
+ assert(dec.header.is_response()&&dec.header.rd()&&dec.header.ra()&&dec.answers.len==1)
+ v4=format_ipv4(dec.answers[0].rdata.as_str())?
+ assert(dec.answers[0].ttl==300&&v4.as_str()=="93.184.216.34")
+ assert(dec.additionals.len==1&&dec.additionals[0].rtype==TYPE_OPT&&dec.additionals[0].rclass==4096)
+ reuse=Buf{}
+ encode_query_into(0x55aa,TYPE_AAAA,"api.example.com",&reuse,rd=false)?
+ rm=decode(reuse.as_str())?
+ assert(rm.header.id==0x55aa&&!rm.header.rd()&&rm.questions[0].qtype==TYPE_AAAA)
+
+test "dns multi-hop compression, MX, SRV, TXT, and CNAME decoding":
+ // Build a response with multi-hop compression pointers for answer, MX, and SRV.
+ w=bytes.writer()
+ w.u16_be(0xabcd);w.u16_be(0x8180);w.u16_be(1);w.u16_be(3);w.u16_be(0);w.u16_be(0)
+ // QNAME at off 12: 3www 7example 3com 0 (off 16 = example.com, off 24 = com)
+ w.str("\x03www\x07example\x03com\x00");w.u16_be(TYPE_MX);w.u16_be(CLASS_IN)
+ // Answer 1: MX with name ptr->12, rdata pref=10 + 4mail + ptr->16 (example.com)
+ w.u16_be(0xc00c);w.u16_be(TYPE_MX);w.u16_be(CLASS_IN);w.u32_be(600);w.u16_be(9)
+ w.u16_be(10);w.str("\x04mail");w.u16_be(0xc010)
+ // Answer 2: SRV with name ptr->12, rdata prio=5 wt=10 port=443 + 3api + ptr->16
+ w.u16_be(0xc00c);w.u16_be(TYPE_SRV);w.u16_be(CLASS_IN);w.u32_be(120);w.u16_be(12)
+ w.u16_be(5);w.u16_be(10);w.u16_be(443);w.str("\x03api");w.u16_be(0xc010)
+ // Answer 3: TXT with two character strings "v=spf1 " + "all"
+ w.u16_be(0xc00c);w.u16_be(TYPE_TXT);w.u16_be(CLASS_IN);w.u32_be(60);w.u16_be(12)
+ w.str("\x07v=spf1 \x03all")
+ pkt=w.as_str()
+ msg=decode(pkt)?
+ assert(msg.answers.len==3)
+ a0=&msg.answers[0]
+ mx_pref,mx_host=decode_mx(pkt,a0.rdata.as_str(),a0.rdata_off)?
+ assert(mx_pref==10&&mx_host.as_str()=="mail.example.com")
+ a1=&msg.answers[1]
+ srv=decode_srv(pkt,a1.rdata.as_str(),a1.rdata_off)?
+ assert(srv.priority==5&&srv.weight==10&&srv.port==443&&srv.target.as_str()=="api.example.com")
+ a2=&msg.answers[2]
+ txt=decode_txt(a2.rdata.as_str())?
+ assert(txt.as_str()=="v=spf1 all")
+ // CNAME/domain RDATA pointer decompression check
+ w2=bytes.writer()
+ w2.u16_be(0x0002);w2.u16_be(0x8180);w2.u16_be(1);w2.u16_be(1);w2.u16_be(0);w2.u16_be(0)
+ w2.str("\x03cdn\x07example\x03com\x00");w2.u16_be(TYPE_CNAME);w2.u16_be(CLASS_IN)
+ w2.u16_be(0xc00c);w2.u16_be(TYPE_CNAME);w2.u16_be(CLASS_IN);w2.u32_be(30);w2.u16_be(8)
+ w2.str("\x05alias");w2.u16_be(0xc010)
+ p2=w2.as_str();m2=decode(p2)?
+ c0=&m2.answers[0]
+ cn=decode_domain_rdata(p2,c0.rdata.as_str(),c0.rdata_off)?
+ assert(cn.as_str()=="alias.example.com")
+
+test "dns RFC 5952 IPv6 canonical formatting":
+ ip0=format_ipv6("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?;assert(ip0.as_str()=="::")
+ ip1=format_ipv6("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")?;assert(ip1.as_str()=="::1")
+ ip2=format_ipv6("\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")?;assert(ip2.as_str()=="2001:db8::1")
+ // Single zero group must NOT be compressed (RFC 5952 §4.2.2).
+ ip3=format_ipv6("\x20\x01\x0d\xb8\x00\x00\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01")?;assert(ip3.as_str()=="2001:db8:0:1:1:1:1:1")
+ // Equal-length zero runs: compress the FIRST run (RFC 5952 §4.2.3).
+ ip4=format_ipv6("\x20\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01")?;assert(ip4.as_str()=="2001:0:0:1::1")
+ ip5=format_ipv6("\x20\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x00\x03")?;assert(ip5.as_str()=="2001::1:0:0:2:3")
+
+test "dns hardened rejection of pointer cycles, bombs, truncation, and bad names":
+ // 1. Self-referential pointer loop (0xC0 0x0C at offset 12)
+ self_loop="\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01"
+ bad=false;_=decode(self_loop) !bad_dns {bad=true};assert(bad)
+ // 2. 2-node mutual compression cycle (12 -> 14 -> 12)
+ cyc2="\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0e\xc0\x0c\x00\x01\x00\x01"
+ bad=false;_=decode(cyc2) !bad_dns {bad=true};assert(bad)
+ // 3. Out-of-bounds pointer (0xC0 0xFF)
+ oob="\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\xff\x00\x01\x00\x01"
+ bad=false;_=decode(oob) !bad_dns {bad=true};assert(bad)
+ // 4. Reserved label bits 0x40 and 0x80
+ for rb in ["\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x40\x00\x00\x01\x00\x01","\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x80\x00\x00\x01\x00\x01"]:
+  bad=false;_=decode(rb) !bad_dns {bad=true};assert(bad)
+ // 5. Truncated header and forged ancount=65535
+ bad=false;_=decode("\x00\x01\x00\x00") !bad_dns {bad=true};assert(bad)
+ forged="\x00\x01\x81\x80\x00\x00\xff\xff\x00\x00\x00\x00"
+ bad=false;_=decode(forged) !bad_dns {bad=true};assert(bad)
+ // 6. Truncated RR rdata
+ trunc_rr="\x00\x01\x81\x80\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02"
+ bad=false;_=decode(trunc_rr) !bad_dns {bad=true};assert(bad)
+ // 7. Invalid names: interior empty label, >63B label, control byte, NUL
+ long64="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ for nm in ["a..b",".a.b","..",long64,"bad\x00name.com","bad\nname.com"]:
+  bad=false;_=encode_query(1,TYPE_A,nm) !bad_name {bad=true};assert(bad)
+ // Valid root domain encodes to single 0 label
+ rq=encode_query(7,TYPE_NS,".")?
+ rm=decode(rq.as_str())?
+ assert(rm.questions[0].name.as_str()=="")

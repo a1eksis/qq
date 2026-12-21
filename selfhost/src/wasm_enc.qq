@@ -95,6 +95,10 @@ sig_code(st *SigTab, c uint) uint uses alloc mem:
  elif c == 12 { b.push_byte(2); b.push_byte(i6); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
  elif c == 13 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }
  elif c == 14 { b.push_byte(1); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
+ elif c == 15 { b.push_byte(3); b.push_byte(i3); b.push_byte(i6); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
+ elif c == 16 { b.push_byte(2); b.push_byte(i3); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
+ elif c == 17 { b.push_byte(2); b.push_byte(i3); b.push_byte(i6); b.push_byte(1); b.push_byte(i6) }
+ elif c == 18 { b.push_byte(4); b.push_byte(i3); b.push_byte(i3); b.push_byte(i6); b.push_byte(i3); b.push_byte(0) }
  else { b.push_byte(3); b.push_byte(i6); b.push_byte(i6); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
  sig_intern(st, &b)
 
@@ -268,3 +272,68 @@ emit_str_eq(sec *Buf) uses alloc mem:
  op(&b, I32_NE); op(&b, IF); op(&b, VOID); i32c(&b, 0); op(&b, RET); op(&b, END)
  lget(&b, 4); i32c(&b, 1); op(&b, I32_ADD); lset(&b, 4); br(&b, 0)
  op(&b, END); op(&b, END); i32c(&b, 1); op(&b, END); put_body(sec, &b)
+
+emit_zero16(sec *Buf) uses alloc mem:
+ use b = str.buf_with_cap(24); b.push_byte(0)
+ lget(&b, 0); i64c(&b, 0); mem_op(&b, I64_ST, 0, 0)
+ lget(&b, 0); i64c(&b, 0); mem_op(&b, I64_ST, 0, 8); op(&b, END); put_body(sec, &b)
+
+emit_trap5_if(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(16); b.push_byte(0)
+ lget(&b, 0); op(&b, IF); op(&b, VOID); i32c(&b, 5); call(&b, trap_fn); op(&b, UNREACHABLE); op(&b, END); op(&b, END); put_body(sec, &b)
+
+_emit_seq_chk(b *Buf, seq_loc, idx_loc, trap_fn uint) uses alloc:
+ lget(b, idx_loc); lget(b, seq_loc); mem_op(b, I64_LD, 0, 8); op(b, I64_GE_U)
+ op(b, IF); op(b, VOID); i32c(b, 5); call(b, trap_fn); op(b, UNREACHABLE); op(b, END)
+
+emit_chk_seq_ptr(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(36); b.push_byte(0); _emit_seq_chk(&b, 0, 1, trap_fn)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_WRAP); lget(&b, 2); op(&b, I32_MUL); op(&b, I32_ADD); op(&b, END); put_body(sec, &b)
+
+emit_chk_seq_p8(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(36); b.push_byte(0); _emit_seq_chk(&b, 0, 1, trap_fn)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_WRAP); i32c(&b, 3); op(&b, I32_SHL); op(&b, I32_ADD); op(&b, END); put_body(sec, &b)
+
+emit_chk_seq_p1(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(32); b.push_byte(0); _emit_seq_chk(&b, 0, 1, trap_fn)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_WRAP); op(&b, I32_ADD); op(&b, END); put_body(sec, &b)
+
+emit_chk_seq_ld64(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(40); b.push_byte(0); _emit_seq_chk(&b, 0, 1, trap_fn)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_WRAP); i32c(&b, 3); op(&b, I32_SHL); op(&b, I32_ADD); mem_op(&b, I64_LD, 0, 0); op(&b, END); put_body(sec, &b)
+
+emit_chk_seq_ld8u(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(36); b.push_byte(0); _emit_seq_chk(&b, 0, 1, trap_fn)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); op(&b, I32_WRAP); op(&b, I32_ADD); mem_op(&b, I64_LD8_U, 0, 0); op(&b, END); put_body(sec, &b)
+
+emit_chk_seq_copy(sec *Buf, trap_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(44); b.push_byte(0); _emit_seq_chk(&b, 1, 2, trap_fn)
+ lget(&b, 0); lget(&b, 1); mem_op(&b, I32_LD, 0, 0); lget(&b, 2); op(&b, I32_WRAP); lget(&b, 3); op(&b, I32_MUL); op(&b, I32_ADD); lget(&b, 3); mem_copy(&b); op(&b, END); put_body(sec, &b)
+
+emit_str_eq_lit(sec *Buf, seq_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(24); b.push_byte(0)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 0); mem_op(&b, I32_LD, 0, 8); lget(&b, 1); lget(&b, 2); call(&b, seq_fn); op(&b, END); put_body(sec, &b)
+
+emit_str_eq_s(sec *Buf, seq_fn uint) uses alloc mem:
+ use b = str.buf_with_cap(28); b.push_byte(0)
+ lget(&b, 0); mem_op(&b, I32_LD, 0, 0); lget(&b, 0); mem_op(&b, I32_LD, 0, 8); lget(&b, 1); mem_op(&b, I32_LD, 0, 0); lget(&b, 1); mem_op(&b, I32_LD, 0, 8); call(&b, seq_fn); op(&b, END); put_body(sec, &b)
+
+_emit_uleb_dec(b *Buf, s, v, sh, bt uint) uses alloc:
+ i64c(b, 0); lset(b, v); i64c(b, 0); lset(b, sh)
+ op(b, LOOP); op(b, VOID)
+ lget(b, s); op(b, I32_WRAP); mem_op(b, I64_LD8_U, 0, 0); lset(b, bt)
+ lget(b, s); i64c(b, 1); op(b, I64_ADD); lset(b, s)
+ lget(b, v); lget(b, bt); i64c(b, 127); op(b, I64_AND); lget(b, sh); op(b, I64_SHL); op(b, I64_OR); lset(b, v)
+ lget(b, sh); i64c(b, 7); op(b, I64_ADD); lset(b, sh)
+ lget(b, bt); i64c(b, 128); op(b, I64_AND); op(b, I64_EQZ); op(b, I32_EQZ); br_if(b, 0); op(b, END)
+
+/// Unpacks `cnt` ULEB128 `(ro_off, len)` string descriptors from `pack_addr` to `base_addr`.
+emit_unpack_sdesc(b *Buf, pack_addr, base_addr, cnt, s, d, v, sh, bt uint) uses alloc:
+ i64c(b, pack_addr); lset(b, s); i64c(b, base_addr); lset(b, d)
+ op(b, LOOP); op(b, VOID)
+ _emit_uleb_dec(b, s, v, sh, bt)
+ lget(b, d); op(b, I32_WRAP); lget(b, v); i64c(b, RODATA_BASE); op(b, I64_ADD); mem_op(b, I64_ST, 0, 0)
+ _emit_uleb_dec(b, s, v, sh, bt)
+ lget(b, d); op(b, I32_WRAP); lget(b, v); mem_op(b, I64_ST, 0, 8)
+ lget(b, d); i64c(b, 16); op(b, I64_ADD); ltee(b, d)
+ i64c(b, base_addr + cnt * 16); op(b, I64_LT_U); br_if(b, 0); op(b, END)

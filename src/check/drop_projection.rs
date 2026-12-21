@@ -1,7 +1,75 @@
 //! Cleanup after reading or borrowing a freshly constructed owner.
-use super::{collect::Checker, fx::NO_TY, implicit::Temp, safety_state::{Dest, SCtx}, safety_sum::SafetySummaries, *};
+use super::{collect::Checker, fx::NO_TY, implicit::Temp, safety_state::{Dest, SCtx, State}, safety_sum::SafetySummaries, *};
+
+fn projection_source(arena: &Arena, mut id: ExprId) -> ExprId {
+    while let Expr::Try(inner) | Expr::Cast { inner, .. } = arena.get_expr(id).0 {
+        id = *inner;
+    }
+    id
+}
 
 impl Checker<'_> {
+    pub(super) fn temporary_owner(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> Option<ExprId> {
+        let owner = projection_source(arena, id);
+        (sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.produces_owner(arena, owner)).then_some(owner)
+    }
+
+    pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
+        if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
+            let owners = self.expr_owners(arena, id, sum, sc, st).0;
+            self.check_live_borrow(sc, st, id, arena.get_expr(id).1, owners.into_iter());
+        }
+    }
+
+    // Only stored views outlive the expression. Synchronous calls may borrow a pending owner.
+    pub(super) fn check_temporary_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
+        if sc.in_trust || sc.fn_has_mem || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)) {
+            return;
+        }
+        let mut view = projection_source(arena, id);
+        while let Expr::Slice { base, .. } = arena.get_expr(view).0 {
+            view = projection_source(arena, *base);
+        }
+        let base = match arena.get_expr(view).0 {
+            Expr::IfExpr { .. } | Expr::MatchExpr { .. } => {
+                self.projection_values(arena, &Stmt::Expr(view), &mut |this, tail| {
+                    this.check_temporary_view(arena, tail, sum, sc);
+                });
+                return;
+            }
+            Expr::Call { .. } => {
+                let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&view) else { return };
+                let fi = func.0 as usize;
+                if (sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 == 0 { return; }
+                recv
+            }
+            Expr::AddrOf(place) => {
+                let Expr::Index { base, .. } = *arena.get_expr(*place).0 else { return };
+                let ty = self.expr_ty[base.0 as usize];
+                if ty == NO_TY || self.vec_buf_elem(ty).is_none() { return; }
+                base
+            }
+            _ => return,
+        };
+        if self.temporary_owner(arena, base, sum).is_some() {
+            self.emit_e122(sc, arena.get_expr(id).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+        }
+    }
+
+    // Inline array results live in the caller's frame. Only a view borrows this
+    // storage. Arrays carrying references already have their own escape flow.
+    pub(super) fn array_call_storage(&self, arena: &Arena, mut id: ExprId) -> bool {
+        if !self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) { return false; }
+        loop {
+            match arena.get_expr(id).0 {
+                Expr::Call { .. } => return true,
+                Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) => id = *base,
+                Expr::Index { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => id = *base,
+                _ => return false,
+            }
+        }
+    }
+
     fn independent_scalar(&self, ty: TyId) -> bool {
         ty != NO_TY && matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
     }
@@ -75,7 +143,7 @@ impl Checker<'_> {
             let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&call) else { return false };
             let method = &self.fns[func.0 as usize];
             method.module == module && method.recv == Some(sid) && method.ret == self.types.void
-                && matches!(method.name.split('$').next(), Some("push" | "push_byte"))
+                && matches!(method.name.split('$').next(), Some("push" | "push_byte" | "push_u64"))
                 && matches!((self.expr_res.get(&recv), self.expr_res.get(&ret)),
                     (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b) && Self::simple_call(arena, call)
         })
@@ -130,6 +198,49 @@ impl Checker<'_> {
         result.is_some_and(|v| self.fresh_constructor(arena, v, inputs))
     }
 
+    // A temporary lock guard needs a named parent until the guard is released.
+    fn par_deref_owner(&self, recv: ExprId, getter: &FnSig, sid: StructId) -> bool {
+        let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
+        if args.len() != 1 || *module != getter.module || !super::lambda::is_par_mod(self.mod_meta(), *module) { return false; }
+        let ty = self.expr_ty[recv.0 as usize];
+        if name == "Shared" && getter.name == "as_ref" {
+            let Some(func) = self.free_call(recv) else { return false };
+            let f = &self.fns[func.0 as usize];
+            return f.module == *module && f.ret == ty && !f.fallible && f.name.split('$').next() == Some("shared");
+        }
+        let Some(&ExprRes::MethodCall { recv: parent, func }) = self.expr_res.get(&recv) else { return false };
+        let f = &self.fns[func.0 as usize];
+        let Some(lock) = f.recv else { return false };
+        name == "LockGuard" && getter.name == "as_mut" && f.module == *module && f.ret == ty
+            && f.name == "lock" && !f.fallible && f.params.is_empty() && self.is_local_expr(parent)
+            && matches!(&self.types.structs[lock.0 as usize].generic_origin,
+                Some((m, n, _)) if m == module && matches!(n.as_str(), "Locked" | "SharedLock"))
+    }
+
+    pub(super) fn plan_deref(&mut self, arena: &Arena, id: ExprId, sc: &SCtx, sum: &SafetySummaries) {
+        let Expr::Deref(ptr) = *arena.get_expr(id).0 else { return };
+        if sc.auto.caller.is_none() || !self.is_ty(id, |t| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. })) { return; }
+        let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&ptr) else { return };
+        let fi = func.0 as usize;
+        let getter = &self.fns[fi];
+        let Some(sid) = getter.recv else { return };
+        if getter.fallible || !getter.params.is_empty() || !self.is_ty(recv, |t| matches!(t, Ty::Struct(s) if *s == sid))
+            || !sum.is_owning_expr(&self.types, &self.expr_ty, recv)
+            || (sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 == 0
+            || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
+            || !self.receiver_stores_static(arena, sum, func, ptr) { return; }
+        match arena.get_expr(recv).0 {
+            Expr::StructLit { .. } => {}
+            Expr::Call { .. } if self.par_deref_owner(recv, getter, sid) => {
+                self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref);
+                return;
+            }
+            Expr::Call { .. } if self.free_call(recv).is_some_and(|f| !self.fns[f.0 as usize].fallible) => {}
+            _ => return,
+        }
+        if self.fresh_base(arena, recv, false) { self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref); }
+    }
+
     // A const pointer may borrow the fresh record or one scalar field through dispatch.
     pub(super) fn plan_arg_address(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, call: ExprId, pi: usize, place: ExprId) {
         if sc.auto.caller.is_none() { return; }
@@ -163,6 +274,12 @@ impl Checker<'_> {
                 if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
             }
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PrintStr | RuntimeFn::EprintStr))) => {}
+            Some(ExprRes::FStr { parts, .. }) => {
+                let push = &self.fns[parts[ai].0 as usize];
+                if push.name != "push" || !push.recv.is_some_and(|sid| self.is_str_buf(sid)) { return; }
+            }
+            // try_push_fstr checks the standard Buf and records the formatters on the outer call.
+            None if self.expr_ty[call.0 as usize] == self.types.void && matches!(arena.get_expr(call).0, Expr::FStr(_)) => {}
             _ => return,
         }
         self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Pending);
@@ -184,13 +301,20 @@ impl Checker<'_> {
         mask == 0
     }
 
-    // A fixed length observes the selected producer, never taking a named owner.
-    // Discarding the join could destroy a borrowed branch.
-    fn length_source(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, stmt: &Stmt) {
+    fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId) {
+        if !self.warn_leaks { return; }
+        if let Some(id) = self.temporary_owner(arena, id, sum)
+            && sc.seen_e131.insert(id) {
+            self.diags.warn("E131", arena.get_expr(id).1, "projecting from a temporary owner may leak, bind it for automatic cleanup");
+        }
+    }
+
+    // Follow only reachable result tails, never the condition or earlier statements.
+    fn projection_values(&mut self, arena: &Arena, stmt: &Stmt, visit: &mut impl FnMut(&mut Self, ExprId)) {
         let expr = if let Stmt::Expr(v) = stmt { Some(arena.get_expr(*v).0) } else { None };
         let mut tail = |body: &[StmtId]| {
             if let Some((&last, prefix)) = body.split_last() && !self.stmts_diverge(arena, prefix) {
-                self.length_source(arena, sc, sum, arena.get_stmt(last).0);
+                self.projection_values(arena, arena.get_stmt(last).0, visit);
             }
         };
         match (stmt, expr) {
@@ -202,15 +326,22 @@ impl Checker<'_> {
             }
             (Stmt::Match { arms, .. }, _) | (_, Some(Expr::MatchExpr { arms, .. })) =>
                 for a in arms { tail(&a.body); },
-            (Stmt::Expr(id), _) if sum.is_owning_expr(&self.types, &self.expr_ty, *id) => {
-                if self.fresh_result(arena, *id, false, Some(sum)) {
-                    self.drop_temp(arena, sc, *id, sc.in_trust, Temp::Discard);
-                } else {
-                    self.warn_projection(arena, sc, sum, *id);
-                }
-            }
+            (Stmt::Expr(id), _) => visit(self, *id),
             _ => {}
         }
+    }
+
+    // A fixed length observes the selected producer, never taking a named owner.
+    // Discarding the join could destroy a borrowed branch.
+    fn length_source(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, root: ExprId) {
+        self.projection_values(arena, &Stmt::Expr(root), &mut |this, id| {
+            if !sum.is_owning_expr(&this.types, &this.expr_ty, id) { return; }
+            if this.fresh_result(arena, id, false, Some(sum)) {
+                this.drop_temp(arena, sc, id, sc.in_trust, Temp::Discard);
+            } else {
+                this.warn_projection(arena, sc, sum, id);
+            }
+        });
     }
 
     pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) {
@@ -224,7 +355,7 @@ impl Checker<'_> {
                 root = parent;
             }
             if sum.is_owning_expr(&self.types, &self.expr_ty, root) {
-                self.length_source(arena, sc, sum, &Stmt::Expr(root));
+                self.length_source(arena, sc, sum, root);
             }
             return;
         }

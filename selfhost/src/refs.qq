@@ -1,4 +1,4 @@
-/// Agent-first CLI discovery commands: `qq std`, `qq refs`, `qq impact` and `qq context`.
+/// Agent-first CLI discovery commands: `qq refs`, `qq impact` and `qq context`.
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct RefHit: fi, line, col uint, encl str
 struct CalRef: qual, name str, recv ?str
@@ -335,46 +335,6 @@ load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx, json,ast_only bool=false) int use
   return check_failed(ctx,2)
  ok=if ast_only: parse_files_only(ctx,files) else: load.load_files(ctx,files)
  if ok: 0 else: check_failed(ctx)
-
-/// `qq std [mod] [--all] [--lines] [--json]`
-cmd_std(st, n uint) int uses io alloc mem:
- as_json = false; show_all = false; mod_arg = ""
- for i in st..n:
-  a = os.argv(i)
-  if a == "--json": as_json = true
-  elif a == "--all": show_all = true
-  elif a == "--lines": _ = 0
-  elif str.starts_with(a, "-"): return err_flag("std", a)
-  elif mod_arg.len == 0: mod_arg = a
-  else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 }
- sp = pool_new(); sdir = find_cli_std_dir(&sp)
- if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
- if mod_arg.len > 0:
-  sub = mod_arg
-  if str.starts_with(sub, "std/"): sub = sub[4..]
-  if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
-  if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
-  fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
-  if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
-  ctx = ctx_new(); defer close_ctx_srcs(&ctx)
-  fv = vec.with_cap<str>(1); fv.push(fp)
-  if !parse_files_only(&ctx, &fv): return 1
-  out=doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all})
-  io.print(out.as_str()); return 0
- terms=vec.new<str>()
- scan_std(&sp,sdir,as_json,&terms)
-
-scan_std(sp *Pool,sdir str,as_json bool,terms const *Vec<str>) int uses io alloc mem:
- paths=find.modules(sp,sdir) !_:
-  if terms.len>0: return query_error(sdir,"qq find: cannot list directory",as_json)
-  io.eprintln("qq std: cannot read std/"); return 1
- sb=str.buf_with_cap(paths.len*80+16)
- idx=find.new_index()
- name,err=idx.scan(&paths,terms,sp,&sb,as_json,false)
- if err.len>0: return query_error(name,err,as_json)
- if as_json: sb.push_byte('\n')
- io.print(sb.as_str())
- 0
 
 /// Parse symbol queries and share project loading and diagnostics.
 cmd_refs(st, n uint, cmd str) int uses io alloc mem:

@@ -138,21 +138,31 @@ bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut ui
  false
 
 // The present branch can borrow a const pointee or its optional field.
-take_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned bool,bk byte,key uint,owners *safety_state.OwnPair) bool uses alloc mem io:
+bind_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned,esc,pa bool,bk byte,key uint,owners *safety_state.OwnPair) bool uses alloc mem io:
  sm=sc.sm; e=sm.ctx.exprs[cond]
  if owned && (e.kind==EK_DEREF || e.kind==EK_FIELD) && sm.is_const_ptr(sm.einfo[e.a].ty):
-  // Match the roots of p=&row.item followed by if x=*p.
-  if sm.einfo[cond].rk==RK_FIELD && safety_util.is_escape_expr_ty(sm,cond):
+  // The payload borrows its slot even when it owns just an integer handle.
+  if owners.b.len==0 || e.kind==EK_FIELD:
    safety_borrow.collect_place_owners(sc,cond,st,&owners.b)
+  safety_state.state_bind_ref(st,vid,esc,pa,owners)
+  // A direct scalar write to this exact row cannot replace its optional field.
+  if e.kind==EK_FIELD && !safety_util.is_escape_expr_ty(sm,cond) && sm.einfo[e.a].rk==RK_LOCAL:
+   root=safety_pointee.close_pointee(sc,st,e.a)
+   if root!=NO:
+    for i..st.borrows.len:
+     b=&st.borrows[i]
+     if b.src==vid && b.own==root: b.field=safety_cursor.VIEW
   sc.match_own.push(safety_state.Payload{=vid readonly=true})
   return false
  safety_index.check_const_value(sc,cond,NO)
- if !owned: return false
- prev=sc.dl.br_kind; prev_key=sc.dl.br_key
- sc.dl.br_kind=bk; sc.dl.br_key=key
- safety.consume_place(sc,cond,st)
- sc.dl.br_kind=prev; sc.dl.br_key=prev_key
- true
+ if owned:
+  prev=sc.dl.br_kind; prev_key=sc.dl.br_key
+  sc.dl.br_kind=bk; sc.dl.br_key=key
+  safety.consume_place(sc,cond,st)
+  sc.dl.br_kind=prev; sc.dl.br_key=prev_key
+ safety_state.state_bind_ref(st,vid,esc,pa,owners)
+ if !owned && e.kind==EK_CALL: safety_cursor.bind_record_result(sc,vid,cond)
+ owned
 
 // Named places move only in a binding arm. A compound value must transfer
 // at its producer, while the chosen operand is still known.

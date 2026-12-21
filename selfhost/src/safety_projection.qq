@@ -1,12 +1,18 @@
 import ast.*; import safety_state.*; import tys.*
 
+// Views of inline array results borrow the caller's frame, even through a field.
+array_call_storage(sm *Sema, id uint) bool uses alloc:
+ ty=sm.einfo[id].ty
+ if ty==NO || sm.tys[ty].kind!=K_ARRAY || safety_util.is_escape_ty0(sm,ty): return false
+ root=bk_util.rval_root(sm,id)
+ root!=NO && sm.ctx.exprs[root].kind==EK_CALL
+
 // A copied pointer keeps its parameter origin.
 _path(sm *Sema,id uint) bool:
  while id!=NO && sm.ctx.exprs[id].kind==EK_FIELD: id=sm.ctx.exprs[id].a
  id!=NO && sm.ctx.exprs[id].kind<=EK_IDENT
 
-// Only the next statement, with no intervening operations or call arguments
-// that could rebind a field. All other paths retain the joined record mask.
+// Neither the use nor its arguments may rebind a field before it is read.
 immediate(sm *Sema,next uint) bool:
  ctx=sm.ctx; n=&ctx.stmts[next]
  if n.kind==SK_ASSIGN: return _path(sm,n.a) && _path(sm,n.c)
@@ -27,23 +33,24 @@ _literal(fl *safety_sum.FlowCtx,id uint) uint:
  if local!=sm.einfo[id].r1: return NO
  if s.kind==SK_DECL: s.b else: s.c
 
-_argument(sm *Sema,lit,idx uint) uint:
+_argument(sm *Sema,lit,idx uint,setter bool) uint:
  ctx=sm.ctx; e=&ctx.exprs[lit]; order=sm.einfo[lit].ord_s; arg=NO
  for i..e.c:
   val=ctx.lfields[e.b+i].val
-  if ctx.exprs[val].kind>EK_IDENT: return NO
+  addr=setter && ctx.exprs[val].kind==EK_ADDROF && sm.einfo[ctx.exprs[val].a].rk==RK_LOCAL
+  if !addr && !_path(sm,val): return NO
   slot=if order==0: i else: sm.tids[order+i]
-  if slot==idx: arg=val
+  if slot==idx && (addr || (sm.einfo[val].rk in RK_LOCAL,RK_SELF)): arg=val
  if arg==NO: return NO
  a=&sm.einfo[arg]
- if (a.rk in RK_LOCAL,RK_SELF) && a.ty!=NO && sm.is_ptr(a.ty): arg else: NO
+ if a.ty!=NO && sm.is_ptr(a.ty): arg else: NO
 
 pointer(fl *safety_sum.FlowCtx,id uint) uint:
  sm=fl.sm; ei=&sm.einfo[id]
  if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return NO
  lit=_literal(fl,sm.ctx.exprs[id].a)
  if lit==NO: return NO
- _argument(sm,lit,ei.r2)
+ _argument(sm,lit,ei.r2,false)
 
 // For a single write through self.a, keep the destination separate from a
 // possible self.b source. Neither expression can rebind either pointer.
@@ -52,7 +59,7 @@ _indirect(sm *Sema,lit,id uint) uint:
  p=sm.ctx.exprs[id].a; ei=&sm.einfo[p]
  if ei.ty==NO || !sm.is_ptr(ei.ty): return NO
  if !safety_cursor.self_field(sm,p): return NO
- _argument(sm,lit,ei.r2)
+ _argument(sm,lit,ei.r2,true)
 
 setter(fl *safety_sum.FlowCtx,recv,fid,n uint) (uint,uint):
  sm=fl.sm; f=&sm.fns[fid]; start=f.par_s
@@ -86,8 +93,8 @@ keep(sc *SCtx,lid uint) uses alloc:
 kept(sm *Sema,fid,lid uint) bool:
  s=sm.fns[fid].frame_masks
  if s==0: return false
- _, flags = drop_plan.fn_flags(sm, fid)
- if lid >= sm.fns[fid].nlocals - flags: return false
+ // Only original locals have bits. Drop flags and hidden uses are appended later.
+ if drop_plan.fn_has_drops(sm,fid) && lid>=drop_plan.fn_locs(sm,fid).1: return false
  (sm.tids[s-1+(lid>>6)] & (1<<(lid&63)))!=0
 
 place(sc *SCtx,id uint) uses alloc:

@@ -83,6 +83,7 @@ _load_lval(g *RGen, eid, ty, dst uint):
  if ei.rk == RK_LOCAL && is_scalar(g.sm, ty) { ld_loc(g, ei.r1, ty); return }
  if ei.rk == RK_SELF { ld_self(g, A0); return }
  if ei.rk == RK_CAPTURE && ei.r2 != 0 { ld_loc(g, 0, T_U64); g.a.load_sz(A0, A0, (ei.r1 * 8) as int, 8, false); return }
+ if rv64_mem.try_load_lval_to(g, eid, ty, A0): return
  emit_addr(g, eid)
  if is_scalar(g.sm, ty): ld_sc_addr(g, A0, A0, ty)
  elif dst != 0 { fp_addr(g, T0, dst); emit_copy(g, T0, A0, g.sm.ty_size(ty)); fp_addr(g, A0, dst) }
@@ -110,7 +111,7 @@ _emit_val(g *RGen, eid, dst uint):
    ev = g.loc_off[ei.r2]
    for ci..ei.r4:
     cp = g.sm.caps[ei.r3 + ci]
-    if cp.outer_cap != NO { ld_fp_sc(g, T0, g.loc_off[0], T_U64); g.a.load_sz(T0, T0, (cp.outer_cap * 8) as int, 8, false) }
+    if cp.outer_cap != NO { ld_loc_to(g, T0, 0, T_U64); g.a.load_sz(T0, T0, (cp.outer_cap * 8) as int, 8, false) }
     elif cp.is_self: ld_self(g, T0)
     else: fp_addr(g, T0, g.loc_off[cp.outer_lid])
     fp_addr(g, T1, ev); g.a.store_sz(T0, T1, (ci * 8) as int, 8)
@@ -254,6 +255,7 @@ _emit_bin(g *RGen, ex Expr, ty uint):
   if op == BO_NE: g.a.seqz(A0, A0)
   return
  cty = if is_cmp(op): g.sm.unify(lt, rt) else: ty
+ if rv64_opt.try_bin_opt(g, op, ex.b, ex.c, cty, A0): return
  ft = if lt != rt && g.sm.is_float(cty): cty else: NO
  emit_coerce(g, ex.b, ft, 0); ls = alloc_tmp(g, 8, 8); st_w_fp(g, A0, ls)
  emit_coerce(g, ex.c, ft, 0); g.a.mv(T0, A0); ld_w_fp(g, A0, ls); emit_bin_op(g, op, cty)

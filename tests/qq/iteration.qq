@@ -161,6 +161,31 @@ test "inclusive ranges and match range patterns":
  u = 255
  ur = match u { 0..=127 => 1, 128..255 => 2, 255..=255 => 3, _ => 4 }
  assert(ur == 3)
+ high=0x7fff_ffff_ffff_ffff as int
+ assert(match high { -9223372036854775809..9223372036854775808 => true, _ => false })
+ assert(match high { 9223372036854775807..9223372036854775807 => false, _ => true })
+ top=~0
+ assert(match top { -1..18446744073709551615 => false, 0..=18446744073709551615 => true, _ => false })
+
+test "integer formatting into Buf":
+ top=~0
+ dec byte[21]; dec[0]='!'
+ assert(str.fmt_u64(top,dec)=="18446744073709551615" && dec[0]=='!')
+ assert(str.digits10(0)==1 && str.digits10(9999)==4 && str.digits10(10000)==5 && str.digits10(top)==20)
+ b=str.buf_new()
+ b.push_u64(top); b.push_hex(0)
+ assert(b.as_str()=="184467440737095516150")
+ b.clear(); b.push("x="); b.push_u64(42); b.push(" y="); b.push_i64(-7); b.push(" h=0x"); b.push_hex(0x2f)
+ assert(b.as_str()=="x=42 y=-7 h=0x2f")
+ b.clear(); b.push_uint_fmt(7,2); b.push_uint_fmt(123,6); b.push_i64(-100); b.push_u64(999); b.push_u64(1000)
+ assert(b.as_str()=="07000123-1009991000")
+ b.clear(); b.push_uint_fmt(0x2a,(1<<8)|4); b.push_byte(','); b.push_uint_fmt(0xdead,(2<<8)|6)
+ b.push_byte(','); b.push_uint_fmt(5,(3<<8)|4); b.push_byte(','); b.push_int_fmt(-5,4)
+ assert(b.as_str()=="002a,00DEAD,0101,-005")
+ b.clear(); b.push_int_fmt(42,256)
+ assert(b.len==256 && str.ends_with(b.as_str(),"42"))
+ b.clear(); b.push(f"{7:o}|{8:04o}|{-5:4d}|{-5:04d}|{42:d}")
+ assert(b.as_str()=="7|0010|  -5|-005|42")
 
 test "extended f-string specs and stdlib closure combinators":
  v = 0x2a; h = 0xdead; b = 5; neg = -5; pos int = 7
@@ -169,6 +194,8 @@ test "extended f-string specs and stdlib closure combinators":
  flag = false
  x = 99
  assert(f"val={if flag: 1 else: x}" == "val=99")
+ assert(f"λ{{{x:03}}}:\x00{x}\nend" == "λ{099}:\x0099\nend")
+ assert(f"{f"[{x}]"} {x}" == "[99] 99")
  // Vec closure combinators + str streaming closures
  nums = vec.new<uint>()
  for i..=10: nums.push(10 - i)
@@ -181,9 +208,51 @@ test "extended f-string specs and stdlib closure combinators":
  parts = 0; chars = 0
  str.split_each("alpha:beta:gamma", ':', |s| { parts++; chars += s.len })
  assert(parts == 3 && chars == 14)
+ parts = 0; chars = 0
+ str.split_each("a,,bc", ',', |s| { parts++; chars += s.len })
+ assert(parts == 3 && chars == 3)
  lines = 0
  str.lines_each("a\r\nb\nc\n", |ln| { assert(ln.len == 1); lines++ })
  assert(lines == 3)
+ lines = 0; chars = 0
+ str.lines_each("hi\r\nworld\n", |ln| { lines++; chars += ln.len })
+ assert(lines == 2 && chars == 7)
+ lines = 0
+ str.lines_each("", |_| { lines++ })
+ assert(lines == 0)
+ str.lines_each("尾\r", |ln| { assert(ln == "尾\r"); lines++ })
+ assert(lines == 1)
+
+test "fixed f-strings round ties to even and retain decimal places":
+ x f32 = 1.375
+ assert(f"{x:.2} {0.125:.2f} {2.675:.2} {9.999:.2}" == "1.38 0.12 2.67 10.00")
+ above = math.f64_from_bits(math.f64_bits(0.125) + 1)
+ assert(f"{above:.2}" == "0.13")
+ assert(f"{-0.0:.2} {-0.5:.0} {1.5:.0f} {2.5:.0} {1e20:.1}" == "-0.00 -0 2 2 100000000000000000000.0")
+ sub = math.f64_from_bits(1); inf = math.f64_from_bits(0x7ff0000000000000)
+ b = str.buf_new()
+ b.push(f"{x:.2f} {sub:.9} {inf:.0} {-inf:.2} {inf-inf:.2}")
+ assert(b.as_str() == "1.38 0.000000000 inf -inf NaN")
+ b.clear(); b.push_fixed(math.f64_from_bits(0xffefffffffffffff), 9)
+ assert(b.len == 320 && str.starts_with(b.as_str(), "-1797693134862"))
+ assert(str.ends_with(b.as_str(), "124858368.000000000"))
+
+_downmix(left []f32, right const []f32, l_gain, r_gain f32):
+ assert(left.len == right.len)
+ for i..left.len: left[i] = left[i]*l_gain + right[i]*r_gain
+
+test "downmix stereo into one CSV buffer":
+ samples f32[8] = [1.0, -0.5, 0.0, 0.5, 0.5, 0.0, 0.5, -0.5]
+ mid = samples.len / 2
+ left = samples[..mid]
+ right = samples[mid..]
+ _downmix(left, right, l_gain=0.75, r_gain=0.25)
+ assert(right[0] == 0.5 && right[1] == 0.0 && right[2] == 0.5 && right[3] == -0.5)
+
+ out = str.buf_with_cap(64)
+ out.push("frame,mono")
+ for i, sample in left: out.push(f"\n{i:04d},{sample:.2f}")
+ assert(out.as_str() == "frame,mono\n0000,0.88\n0001,-0.38\n0002,0.12\n0003,0.25")
 
 _draft_size(p const *?str.Buf) uint:
  if text=*p: return text.len

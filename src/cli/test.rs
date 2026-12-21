@@ -2,19 +2,20 @@ use crate::backend::{self, c11};
 use crate::cli::loader::{CompileOpts, compile_mir, err_tag_name};
 use crate::cli::resolve_or_exit;
 use crate::interp;
-use crate::mir::{Inst, MirProgram};
+use crate::mir::{self, Inst, MirProgram};
 use crate::span::json_esc;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
 // Propagate runtime requirements once, including recursive calls and function values.
-fn native_mask(mir: &MirProgram, force: bool) -> Vec<bool> {
+fn native_mask(mir: &MirProgram, live: &[bool], force: bool) -> Vec<bool> {
     let mut native = vec![force; mir.fns.len()];
     if force { return native; }
     let mut callers = vec![Vec::new(); mir.fns.len()];
     let mut pending = Vec::new();
     for (i, f) in mir.fns.iter().enumerate() {
+        if !live[i] { continue; }
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             if let Some(c) = inst.referenced_fn().and_then(|j| callers.get_mut(j)) {
                 c.push(i);
@@ -48,7 +49,7 @@ fn test_failure(mir: &MirProgram, r: &interp::RunResult) -> Option<String> {
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut diff, mut release, mut unchecked, mut warn_leaks, mut json, mut fail_only, mut files) = (false, false, false, false, false, false, Vec::new());
     let mut target = None;
-    let mut filter: Option<String> = None;
+    let mut filter = "";
     let mut ai = 0;
     while ai < args.len() {
         match args[ai].as_str() {
@@ -62,9 +63,13 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             "--warn-leaks" => warn_leaks = true,
             "--json" => json = true,
             "--fail-only" => fail_only = true,
-            "-k" if ai + 1 < args.len() => {
+            "-k" | "--filter" => {
+                let Some(value) = args.get(ai + 1) else {
+                    eprintln!("qq test: missing value for {}", args[ai]);
+                    return 2;
+                };
+                filter = value.as_str();
                 ai += 1;
-                filter = Some(args[ai].clone());
             }
             s if s.starts_with('-') => {
                 eprintln!("qq test: unknown flag '{s}'");
@@ -84,7 +89,9 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     for file in &files {
         if files.len() > 1 && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
             && let Ok(path) = file.canonicalize() && !roots.insert(path) { continue; }
-        let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), CompileOpts { release, unchecked, opt: true, warn_leaks, ..Default::default() }, None) {
+        // Lower every root for diagnostics. Only optimize calls reachable from selected tests.
+        let opts = CompileOpts { release, unchecked, warn_leaks, opt: false, ..Default::default() };
+        let (checked, mut mir) = match compile_mir(std::slice::from_ref(file), opts, None) {
             Ok(x) => x,
             Err(_) => {
                 total += 1;
@@ -95,13 +102,17 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         };
         // Each compilation has one root, module 0. Its selected tests form the C dispatch table.
         mir.tests.retain(|(name, fid)| checked.fns[fid.0 as usize].module == 0
-            && filter.as_ref().is_none_or(|s| name.contains(s)));
+            && (filter.is_empty() || name.contains(filter)));
         drop(checked);
         if mir.tests.is_empty() {
             continue;
         }
         let entries: Vec<_> = mir.tests.iter().map(|(_, fid)| *fid).collect();
-        let native = native_mask(&mir, force_native);
+        // Include startup and function values, just as the test driver does.
+        let live = mir::reachable_fns(&mir, &entries);
+        mir::optimize_live(&mut mir, Some(&live));
+        if !unchecked { crate::verify::eliminate_live(&mut mir, Some(&live)); }
+        let native = native_mask(&mir, &live, force_native);
         let mut c_bin = None;
 
         if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {

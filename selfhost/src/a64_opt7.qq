@@ -2,7 +2,47 @@
 /// collapse (`csel`/`csneg`/`csinc`/`csinv`), `madd`/`msub` fusion, and producer retargeting.
 import a64_asm.*; import a64_opt9; import a64_opt12
 
-_dead7(wp *word, tp *uint, tot, idx, r uint, ret_x1 bool) bool: peep_reg_dead(wp, tp, tot, idx, r, ret_x1) || a64_opt9.gpr_dead9(wp, tp, tot, idx + 1, r, ret_x1)
+_dead7(wp *word, tp *uint, tot, idx, r uint, ret_x1 bool) bool: a64_opt9.gpr_dead9(wp, tp, tot, idx + 1, r, ret_x1)
+_p2_rw(w, r uint) uint:
+ if (w & 0x3f800000) == 0x39000000: return if ((w >> 5) & 31) == r: 2 elif (w & 31) != r: 0 elif (w & 0x00400000) != 0: 1 else: 2
+ if (w & 0x1f800000) == 0x11000000: return if ((w >> 5) & 31) == r: 2 elif (w & 31) == r: 1 else: 0
+ if (w & 0x1f000000) == 0x0a000000 || (w & 0x1f200000) == 0x0b000000: return if ((w >> 5) & 31) == r || ((w >> 16) & 31) == r: 2 elif (w & 31) == r: 1 else: 0
+ if (w & 0x1f800000) == 0x12800000: return if (w & 31) != r: 0 elif ((w >> 29) & 3) == 3: 2 else: 1
+ peep_rw_reg(w, r)
+_p2_dead(wp *word, tp *uint, tot, start, r, dep uint, ret_x1 bool) bool:
+ k = start; steps = 0; nw = (tot + 63) >> 6
+ trust:
+  while k < tot && steps < 40:
+   w = wp[k] as uint; if w == 0 { k++; continue }
+   if w == 0xd503201f { if (tp[k >> 6] & (1 << (k & 63))) != 0 { if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }; return (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && r >= 9 && r <= 17 }; k++; continue }
+   steps++; if w == 0xd65f03c0 { return r != 0 && (r != 1 || !ret_x1) && r < 19 }
+   if (w & 0x1c000000) == 0x14000000:
+    if (w & 0xfc000000) == 0x14000000 { if dep < 2 { t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot: return _p2_dead(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }; return false }
+    if (w & 0xfc000000) == 0x94000000 { return r >= 9 && r <= 17 }
+    if (w & 0xff000010) == 0x54000000 { if dep < 2 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _p2_dead(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _p2_dead(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }; return false }
+    if (w & 0x7e000000) == 0x34000000 { if (w & 31) == r { return false }; if dep < 2 { t = (k as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: return _p2_dead(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _p2_dead(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }; return false }
+    if (w & 0x7e000000) == 0x36000000 { if (w & 31) == r { return false }; if dep < 2 { t = (k as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50); if t >= 0 && (t as uint) < tot: return _p2_dead(wp, tp, tot, k + 1, r, dep + 1, ret_x1) && _p2_dead(wp, tp, tot, t as uint, r, dep + 1, ret_x1) }; return false }
+    if (w & 0xff9ffc1f) == 0xd61f0000 { return false }
+   rw = _p2_rw(w, r); if rw == 1 { return true }; if rw == 2 { return false }; k++
+ false
+_p2_pair(wp *word, tp *uint, tot, body, moff, i, w1 uint, ret_x1 bool) uint:
+ is_ld = (w1 & 0x00400000) != 0; b1 = (w1 >> 5) & 31; r1 = w1 & 31; q1 = (w1 >> 10) & 0xfff
+ trust:
+  j = i + 1; while j < tot && wp[j] == 0 { j++ }
+  if j >= tot || (tp[j >> 6] & (1 << (j & 63))) != 0: return 0
+  w2 = wp[j] as uint; match_op = if is_ld: 0xf9400000 else: 0xf9000000; pair_op = if is_ld: 0xa9400000 else: 0xa9000000
+  if (w2 & 0xffc00000) == match_op && ((w2 >> 5) & 31) == b1:
+   r2 = w2 & 31; q2 = (w2 >> 10) & 0xfff
+   if !is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1):
+    nq = if q2 == q1 + 1 && q1 <= 63: q1 elif q1 == q2 + 1 && q2 <= 63: q2 else: 64
+    if nq <= 63:
+     pa = if q2 == q1 + 1: r1 else: r2; pb = if q2 == q1 + 1: r2 else: r1; wp[i] = (pair_op | (nq << 15) | (pb << 10) | (b1 << 5) | pa) as word; wp[j] = 0
+     if i > body && b1 < 31 && (tp[i >> 6] & (1 << (i & 63))) == 0 { p = i - 1; while p > body && wp[p] == 0 && (tp[p >> 6] & (1 << (p & 63))) == 0 { p-- }; wa = wp[p] as uint; if (wa & 0xffc00000) == 0x91000000 && (wa & 31) == b1 { rb = (wa >> 5) & 31; imm12 = (wa >> 10) & 0xfff; if rb < 31 && (imm12 & 7) == 0 && (imm12 >> 3) + nq <= 63 && ((is_ld && (pa == b1 || pb == b1)) || ((is_ld || (pa != b1 && pb != b1)) && _p2_dead(wp, tp, tot, i + 1, b1, 0, ret_x1))) { wp[i] = (pair_op | (((imm12 >> 3) + nq) << 15) | (pb << 10) | (rb << 5) | pa) as word; _del7(wp, tp, tot, moff, p) } } }
+     return j + 1
+  elif b1 < 31 && ((w2 & 0xff800000) == 0xd2800000 || (w2 & 0xffe0ffe0) == 0xaa0003e0 || (w2 & 0x3f800000) == 0x11000000) && _p2_rw(w2, b1) == 0 && (r1 >= 31 || _p2_rw(w2, r1) == 0):
+   j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
+   if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 { w3 = wp[j2] as uint; if (w3 & 0xffc00000) == match_op && ((w3 >> 5) & 31) == b1 { r2 = w3 & 31; q2 = (w3 >> 10) & 0xfff; if (r2 >= 31 || _p2_rw(w2, r2) == 0) && (!is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1)) { if q2 == q1 + 1 && q1 <= 63 { wp[i] = (pair_op | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j2] = 0; return j }; if q1 == q2 + 1 && q2 <= 63 { wp[i] = (pair_op | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j2] = 0; return j } } } }
+ 0
 _del7(wp *word, tp *uint, tot, moff, idx uint):
  trust:
   wp[idx] = 0
@@ -30,29 +70,16 @@ peep_mark_multi(wp *word, tp *uint, tot, nw uint):
    elif (w & 0x7e000000) == 0x36000000 { t = (i as int) + (((((w >> 5) & 0x3fff) << 50) as int) >> 50); if t >= 0 && (t as uint) < tot: u = t as uint }
    if u < tot { while u < tot && wp[u] == 0: u++; if u < tot { idx = u >> 6; bit = 1 << (u & 63); if (tp[soff + idx] & bit) != 0: tp[moff + idx] |= bit else: tp[soff + idx] |= bit } }
 
-// Classifies simple 1-insn arm for `b.cc` diamond/triangle -> `csel`/`csneg`/`csinc`/`csinv`:
-// 1 = mov/zero, 2 = neg, 3 = add #1, 4 = mvn/movn #0, 5 = movz #1.
 _cval(w uint) (uint, uint, uint):
- rd = w & 31
- if rd >= 31: return (0, 31, 31)
- if (w & 0xffe0ffe0) == 0xaa0003e0: return (1, rd, (w >> 16) & 31)
- if (w & 0xffffffe0) == 0xd2800000: return (1, rd, 31)
- if (w & 0xffe0ffe0) == 0xcb0003e0: return (2, rd, (w >> 16) & 31)
+ rd = w & 31; if rd >= 31 { return (0, 31, 31) }
+ if (w & 0xffe0ffe0) == 0xaa0003e0 { return (1, rd, (w >> 16) & 31) }; if (w & 0xffffffe0) == 0xd2800000 { return (1, rd, 31) }; if (w & 0xffe0ffe0) == 0xcb0003e0 { return (2, rd, (w >> 16) & 31) }
  if (w & 0xfffffc00) == 0x91000400 { rs = (w >> 5) & 31; if rs < 31: return (3, rd, rs) }
- if (w & 0xffe0ffe0) == 0xaa2003e0: return (4, rd, (w >> 16) & 31)
- if (w & 0xffffffe0) == 0x92800000: return (4, rd, 31)
- if (w & 0xffffffe0) == 0xd2800020: return (5, rd, 31)
+ if (w & 0xffe0ffe0) == 0xaa2003e0 { return (4, rd, (w >> 16) & 31) }; if (w & 0xffffffe0) == 0x92800000 { return (4, rd, 31) }; if (w & 0xffffffe0) == 0xd2800020 { return (5, rd, 31) }
  (0, 31, 31)
-
-// Builds conditional select where `a` runs when `!cc` and `b` runs when `cc`.
 _mk_csel(ka, ra, kb, rb, rd, cc uint) uint:
- if ka == 1 && kb == 1: return 0x9a800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd
- if ka == 2 && kb == 1: return 0xda800400 | (ra << 16) | (cc << 12) | (rb << 5) | rd
- if ka == 1 && kb == 2: return 0xda800400 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd
- if (ka == 3 || ka == 5) && kb == 1: return 0x9a800400 | (ra << 16) | (cc << 12) | (rb << 5) | rd
- if ka == 1 && (kb == 3 || kb == 5): return 0x9a800400 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd
- if ka == 4 && kb == 1: return 0xda800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd
- if ka == 1 && kb == 4: return 0xda800000 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd
+ if ka == 1 && kb == 1 { return 0x9a800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 2 && kb == 1 { return 0xda800400 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 1 && kb == 2 { return 0xda800400 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd }
+ if (ka == 3 || ka == 5) && kb == 1 { return 0x9a800400 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 1 && (kb == 3 || kb == 5) { return 0x9a800400 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd }
+ if ka == 4 && kb == 1 { return 0xda800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 1 && kb == 4 { return 0xda800000 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd }
  0
 
 _try_madd(wp *word, tp *uint, tot, moff, i, j, rd, rn, rm uint, ret_x1 bool) bool:
@@ -72,11 +99,11 @@ _try_madd(wp *word, tp *uint, tot, moff, i, j, rd, rn, rm uint, ret_x1 bool) boo
 /// Pass 2: local structural peepholes, branchless select collapse, madd/msub, and producer retargeting.
 /// Returns bitmask: bit 0 = any edit, bit 1 = Rule 2e scaled-index fold fired (triggers post-Pass-2 CSE).
 peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
- res = 0; i = body; moff = nw * 4; n2e = 0
+ res = 0; i = body; moff = 0; n2e = 0
  trust:
   while i < tot:
    w1 = wp[i] as uint
-   if w1 == 0 { i++; continue }
+   if w1 == 0 || w1 == 0xd503201f { i++; continue }
    // 2a/2b/2b2. Branch peepholes + branchless diamond/triangle select collapse
    if (w1 & 0x1c000000) == 0x14000000:
     if (w1 & 0xfc000000) == 0x14000000:
@@ -103,7 +130,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
          if nd >= -lim && nd < lim:
           inv = if is_bc: w1 ^ 1 else: w1 ^ 0x01000000
           wp[i] = (if is_tb: (inv & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5) else: (inv & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word
-          wp[j] = 0; tp[nt >> 6] |= 1 << (nt & 63); tp[moff + (nt >> 6)] |= 1 << (nt & 63)
+          wp[j] = 0; tp[nt >> 6] |= 1 << (nt & 63); if moff != 0: tp[moff + (nt >> 6)] |= 1 << (nt & 63)
           res |= 5; i = j + 1; continue
       // 2b2. `b.cc` 1-insn triangle (`if !cc: rd = op`) and diamond (`if !cc: a else: b`) -> csel/csneg/csinc/csinv
       if is_bc && j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
@@ -117,7 +144,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
           if cs != 0 { wp[i] = cs as word; wp[j] = 0; res |= 5; i = j + 1; continue }
          elif !has_jtab && j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (((wp[j2] as uint) & 0xfc000000) == 0x14000000 || wp[j2] == 0xd65f03c0):
           j3 = j2 + 1; while j3 < tot && wp[j3] == 0 { j3++ }
-          if tu == j3 && j3 < tot && (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0:
+          if tu == j3 && j3 < tot && (if moff != 0: (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 else { peep_mark_multi(wp, tp, tot, nw); moff = nw * 4; (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 }):
            j4 = j3 + 1; while j4 < tot && wp[j4] == 0 { j4++ }
            is_ret_d = wp[j2] == 0xd65f03c0 && j4 < tot && wp[j4] == 0xd65f03c0
            ok_join = is_ret_d
@@ -133,40 +160,12 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
    hi = w1 >> 24
    if hi >= 0x8a && ((0x0e06 >> (hi & 15)) & 1) != 0:
     // 2c/2d. Adjacent (and 1-separated) 64-bit ldr+ldr -> ldp, str+str -> stp (+ fold preceding add!)
-    if hi == 0xf9 && ((w1 & 0xffc00000) == 0xf9400000 || (w1 & 0xffc00000) == 0xf9000000):
-     is_ld = (w1 & 0x00400000) != 0; b1 = (w1 >> 5) & 31; r1 = w1 & 31; q1 = (w1 >> 10) & 0xfff
-     j = i + 1; while j < tot && wp[j] == 0 { j++ }
-     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
-      w2 = wp[j] as uint; match_op = if is_ld: 0xf9400000 else: 0xf9000000; pair_op = if is_ld: 0xa9400000 else: 0xa9000000
-      if (w2 & 0xffc00000) == match_op && ((w2 >> 5) & 31) == b1:
-       r2 = w2 & 31; q2 = (w2 >> 10) & 0xfff
-       if !is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1):
-        nq = if q2 == q1 + 1 && q1 <= 63: q1 elif q1 == q2 + 1 && q2 <= 63: q2 else: 64
-        if nq <= 63:
-         pa = if q2 == q1 + 1: r1 else: r2; pb = if q2 == q1 + 1: r2 else: r1
-         wp[i] = (pair_op | (nq << 15) | (pb << 10) | (b1 << 5) | pa) as word; wp[j] = 0; res |= 1
-         if i > body && b1 < 31 && (tp[i >> 6] & (1 << (i & 63))) == 0:
-          p = i - 1; while p > body && wp[p] == 0 && (tp[p >> 6] & (1 << (p & 63))) == 0 { p-- }
-          wa = wp[p] as uint
-          if (wa & 0xffc00000) == 0x91000000 && (wa & 31) == b1:
-           rb = (wa >> 5) & 31; imm12 = (wa >> 10) & 0xfff
-           if rb < 31 && (imm12 & 7) == 0 && (imm12 >> 3) + nq <= 63 && ((is_ld && (pa == b1 || pb == b1)) || ((is_ld || (pa != b1 && pb != b1)) && peep_reg_dead(wp, tp, tot, i, b1, ret_x1))):
-            wp[i] = (pair_op | (((imm12 >> 3) + nq) << 15) | (pb << 10) | (rb << 5) | pa) as word; _del7(wp, tp, tot, moff, p)
-         i = j + 1; continue
-      elif b1 < 31 && ((w2 & 0xff800000) == 0xd2800000 || (w2 & 0xffe0ffe0) == 0xaa0003e0 || (w2 & 0x3f800000) == 0x11000000) && peep_rw_reg(w2, b1) == 0 && (r1 >= 31 || peep_rw_reg(w2, r1) == 0):
-       j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
-       if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0:
-        w3 = wp[j2] as uint
-        if (w3 & 0xffc00000) == match_op && ((w3 >> 5) & 31) == b1:
-         r2 = w3 & 31; q2 = (w3 >> 10) & 0xfff
-         if (r2 >= 31 || peep_rw_reg(w2, r2) == 0) && (!is_ld || (r1 < 31 && r2 < 31 && r1 != r2 && r1 != b1)):
-          if q2 == q1 + 1 && q1 <= 63 { wp[i] = (pair_op | (q1 << 15) | (r2 << 10) | (b1 << 5) | r1) as word; wp[j2] = 0; res |= 1; i = j; continue }
-          if q1 == q2 + 1 && q2 <= 63 { wp[i] = (pair_op | (q2 << 15) | (r1 << 10) | (b1 << 5) | r2) as word; wp[j2] = 0; res |= 1; i = j; continue }
+    if hi == 0xf9 && ((w1 & 0xffc00000) == 0xf9400000 || (w1 & 0xffc00000) == 0xf9000000) { np = _p2_pair(wp, tp, tot, body, moff, i, w1, ret_x1); if np != 0 { res |= 1; i = np; continue }; i++; continue }
     // 2e. `add rd, rn, rm, lsl #s; ... ldr/str rt, [rd, #0]` -> `ldr/str rt, [rn, rm, lsl #s]` (1..4 insn window, multi-use!)
     elif hi == 0x8b && (w1 & 0xffe00000) == 0x8b000000:
      rd = w1 & 31; rn = (w1 >> 5) & 31; rm = (w1 >> 16) & 31; sh = (w1 >> 10) & 63
      if rd < 31 && rn < 31 && rm < 31 && sh <= 3:
-      u_idx uint[4]; nu = 0; p = i + 1; stp = 0; ok_e = true; kld = false
+      u0 = 0; u1 = 0; u2 = 0; u3 = 0; nu = 0; p = i + 1; stp = 0; ok_e = true; kld = false
       while p < tot && stp < 4:
        if (tp[p >> 6] & (1 << (p & 63))) != 0 { break }
        w2 = wp[p] as uint; if w2 == 0 { p++; continue }
@@ -174,15 +173,16 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
        if (w2 & 0x3f800000) == 0x39000000 && ((w2 >> 5) & 31) == rd && ((w2 >> 10) & 0xfff) == 0:
         sz = w2 >> 30; is_ld = (w2 & 0x00400000) != 0; rt = w2 & 31
         if (sh != 0 && sh != sz) || (!is_ld && rt == rd) { ok_e = false; break }
-        u_idx[nu] = p; nu++; if is_ld && rt == rd { kld = true; break }; if is_ld && (rt == rn || rt == rm) { break }
+        if nu == 0 { u0 = p } elif nu == 1 { u1 = p } elif nu == 2 { u2 = p } else { u3 = p }; nu++; if is_ld && rt == rd { kld = true; break }; if is_ld && (rt == rn || rt == rm) { break }
        else:
         rwd = peep_rw_reg(w2, rd); if rwd == 2 { ok_e = false; break }; if rwd == 1 { kld = true; break }
         rwn = if rn != rd: peep_rw_reg(w2, rn) else: 0; rwm = if rm != rd: peep_rw_reg(w2, rm) else: 0
         if rwn == 1 || (rwn == 2 && ((w2 & 31) == rn || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rn))) || rwm == 1 || (rwm == 2 && ((w2 & 31) == rm || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rm))) { break }
        stp++; p++
-      if ok_e && nu > 0 && (kld || _dead7(wp, tp, tot, u_idx[nu - 1], rd, ret_x1)):
-       for q..nu { u = u_idx[q]; wu = wp[u] as uint; sz = wu >> 30; is_ld = (wu & 0x00400000) != 0; wp[u] = ((sz << 30) | (if is_ld: 0x38606800 else: 0x38206800) | (rm << 16) | ((if sh > 0: 1 else: 0) << 12) | (rn << 5) | (wu & 31)) as word }
+      if ok_e && nu > 0 && (kld || _dead7(wp, tp, tot, if nu == 1: u0 elif nu == 2: u1 elif nu == 3: u2 else: u3, rd, ret_x1)):
+       for q..nu { u = if q == 0: u0 elif q == 1: u1 elif q == 2: u2 else: u3; wu = wp[u] as uint; sz = wu >> 30; is_ld = (wu & 0x00400000) != 0; wp[u] = ((sz << 30) | (if is_ld: 0x38606800 else: 0x38206800) | (rm << 16) | ((if sh > 0: 1 else: 0) << 12) | (rn << 5) | (wu & 31)) as word }
        _del7(wp, tp, tot, moff, i); n2e += nu; res |= if n2e >= 2: 3 else: 1; i++; continue
+     i++; continue
     // 2e2. `mul rd, rn, rm; [1 indep insn;] add/sub rd2, ra, rd` -> `madd/msub rd2, rn, rm, ra`
     elif hi == 0x9b && (w1 & 0xffe0fc00) == 0x9b007c00:
      rd = w1 & 31; rn = (w1 >> 5) & 31; rm = (w1 >> 16) & 31
@@ -195,6 +195,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
         if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && _try_madd(wp, tp, tot, moff, i, j2, rd, rn, rm, ret_x1):
          res |= 1; i = j; continue
+     i++; continue
     // 2f. `movz/movn r, #imm12; [neg r,r;] add/sub/cmp rn, r -> add/sub/cmp/cmn #imm12`
     elif (hi == 0xd2 && (w1 & 0xffe00000) == 0xd2800000 && ((w1 >> 5) & 0xffff) <= 0xfff) || (hi == 0x92 && (w1 & 0xffe00000) == 0x92800000 && ((w1 >> 5) & 0xffff) < 0xfff):
      r = w1 & 31; is_n = hi == 0x92; imm = ((w1 >> 5) & 0xfff) + (if is_n: 1 else: 0)
@@ -226,17 +227,8 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
       j = i + 1; while j < tot && wp[j] == 0 { j++ }
       if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
        w2 = wp[j] as uint
-       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd):
-        nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd
-        if bt >= 0 && (bt as uint) < tot && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && peep_reg_dead(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)):
-         cc = ((w1 >> 12) & 15) ^ 1; if (w2 & 0x01000000) == 0 { cc ^= 1 }
-         wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 5; i = j + 1; continue
-       if (w1 & 0xfffffc00) == 0x92407c00:
-        rn = (w1 >> 5) & 31
-        if rn < 31 && (w2 & 0xffe0ffe0) == 0x2a0003e0 && ((w2 >> 16) & 31) == rd && ((w2 & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)):
-         wp[j] = (0x2a0003e0 | (rn << 16) | (w2 & 31)) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j; continue
-        if rn < 31 && (w2 & 31) == rd && (w2 >> 30) <= 2 && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && peep_reg_dead(wp, tp, tot, j, rd, ret_x1):
-         wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue
+       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd) { nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd; if bt >= 0 && (bt as uint) < tot && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && peep_reg_dead(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)) { cc = ((w1 >> 12) & 15) ^ 1; if (w2 & 0x01000000) == 0 { cc ^= 1 }; wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 5; i = j + 1; continue } }
+       if (w1 & 0xfffffc00) == 0x92407c00 { rn = (w1 >> 5) & 31; if rn < 31 && (w2 & 0xffe0ffe0) == 0x2a0003e0 && ((w2 >> 16) & 31) == rd && ((w2 & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)) { wp[j] = (0x2a0003e0 | (rn << 16) | (w2 & 31)) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j; continue }; if rn < 31 && (w2 & 31) == rd && (w2 >> 30) <= 2 && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) { wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue } }
        if (w2 & 0xfffffc1f) == 0xf100001f && ((w2 >> 5) & 31) == rd:
         k = j + 1; while k < tot && wp[k] == 0 { k++ }
         if k < tot && (tp[k >> 6] & (1 << (k & 63))) == 0:
@@ -268,6 +260,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         w2 = wp[j] as uint
         wp[j] = ((if (w2 & 1) != 0: 0xb5000000 else: 0xb4000000) | (w2 & 0x00ffffe0) | rn) as word; _del7(wp, tp, tot, moff, i)
         res |= 5; i = j + 1; continue
+     i++; continue
    // 2g4. Narrowing `uxtb`/`uxth`/`mov w` before equal-or-narrower store when `rd` is dead
    elif (hi == 0x53 && ((w1 & 0xfffffc00) == 0x53001c00 || (w1 & 0xfffffc00) == 0x53003c00)) || (hi == 0x2a && (w1 & 0xffe0ffe0) == 0x2a0003e0):
     rd = w1 & 31
@@ -296,17 +289,17 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
          else { wp[k] = ((wk & 0xffffffe0) | rd) as word; wp[i] = 0 }
          res |= 1
         break
-       if k == body || (tp[k >> 6] & (1 << (k & 63))) != 0 || (wk != 0xd503201f && ((wk & 0x1c000000) == 0x14000000 || peep_rw_reg(wk, r) != 0 || peep_rw_reg(wk, rd) != 0)): break
+       if k == body || (tp[k >> 6] & (1 << (k & 63))) != 0 || (wk != 0xd503201f && ((wk & 0x1c000000) == 0x14000000 || _p2_rw(wk, r) != 0 || _p2_rw(wk, rd) != 0)): break
        gap++; k--
-   elif (w1 & 0xffc00000) == 0xa9400000 && ((w1 >> 5) & 31) == 29 && (tp[i >> 6] & (1 << (i & 63))) == 0:
+   elif hi == 0xa9 && (w1 & 0xffc00000) == 0xa9400000 && ((w1 >> 5) & 31) == 29 && (tp[i >> 6] & (1 << (i & 63))) == 0:
     r1 = w1 & 31; r2 = (w1 >> 10) & 31
-    if r1 < 19 && r2 < 19 && r1 != r2 && peep_reg_dead(wp, tp, tot, i, r1, ret_x1) && peep_reg_dead(wp, tp, tot, i, r2, ret_x1) { wp[i] = 0; res |= 1 }
-   elif ((w1 & 0xff800000) == 0xd2800000 || (w1 & 0xff800000) == 0x92800000 || (w1 & 0xff8003e0) == 0xb20003e0 || (w1 & 0x7fe0ffe0) == 0x2a0003e0 || (w1 & 0x3f800000) == 0x11000000):
+    if r1 < 19 && r2 < 19 && r1 != r2 && _p2_dead(wp, tp, tot, i + 1, r1, 0, ret_x1) && _p2_dead(wp, tp, tot, i + 1, r2, 0, ret_x1) { wp[i] = 0; res |= 1 }
+   elif ((0x0606 >> (hi & 15)) & 1) != 0 && ((w1 & 0xff800000) == 0xd2800000 || (w1 & 0xff800000) == 0x92800000 || (w1 & 0xff8003e0) == 0xb20003e0 || (w1 & 0x7fe0ffe0) == 0x2a0003e0 || (w1 & 0x3f800000) == 0x11000000):
     r = w1 & 31
     if r < 31 && (tp[i >> 6] & (1 << (i & 63))) == 0:
      j = i + 1; while j < tot && wp[j] == 0 { j++ }
-     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 && peep_rw_reg(wp[j] as uint, r) == 1 { wp[i] = 0; res |= 1 }
-     elif r < 19 && peep_reg_dead(wp, tp, tot, i, r, ret_x1) { wp[i] = 0; res |= 1 }
+     if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { wj = wp[j] as uint; if wj != 0xd503201f && wj != 0xd65f03c0 && (wj & 0x1c000000) != 0x14000000 { rwj = _p2_rw(wj, r); if rwj == 1 { wp[i] = 0; res |= 1 } elif rwj == 0 && r < 19 && _p2_dead(wp, tp, tot, j + 1, r, 0, ret_x1) { wp[i] = 0; res |= 1 } } elif r < 19 && _p2_dead(wp, tp, tot, j, r, 0, ret_x1) { wp[i] = 0; res |= 1 } }
+     elif r < 19 && _p2_dead(wp, tp, tot, i + 1, r, 0, ret_x1) { wp[i] = 0; res |= 1 }
    i++
  res
 

@@ -20,15 +20,18 @@ struct Deque<T>:
 
 /// Creates an empty `Deque<T>` without allocating.
 deque_new<T>() Deque<T>: Deque<T>{_buf=vec.new()}
-
 /// Creates an empty `Deque<T>` pre-sized to at least `cap` slots.
 deque_with_cap<T>(cap uint) Deque<T> uses alloc:
  Deque<T>{_buf=vec.with_cap(_pow2_cap(cap))}
-
+/// Return the number of elements currently in the deque.
 Deque<T>.len() uint: _len
+/// Return `true` when the deque contains no elements.
 Deque<T>.is_empty() bool: _len == 0
+/// Return the ring capacity in elements, including space reserved before the first push.
 Deque<T>.cap() uint: if _buf.len > 0: _buf.len else: _buf.cap
+/// Remove all elements and keep the ring storage for reuse.
 Deque<T>.clear() { _head = 0; _len = 0 }
+/// Free the ring storage and reset the deque to empty.
 Deque<T>.close() uses alloc { _buf.close(); _head = 0; _len = 0 }
 
 Deque<T>._grow(fill T) uses alloc:
@@ -143,14 +146,21 @@ heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
 
 /// Convenience min/max heaps for `uint` and `int`.
 min_heap_u64() Heap<uint>: heap_new(_lt_u64)
+/// Create an empty unsigned integer heap that pops the largest value first.
 max_heap_u64() Heap<uint>: heap_new(_gt_u64)
+/// Create an empty signed integer heap that pops the smallest value first.
 min_heap_i64() Heap<int>: heap_new(_lt_i64)
+/// Create an empty signed integer heap that pops the largest value first.
 max_heap_i64() Heap<int>: heap_new(_gt_i64)
-
+/// Return the number of elements in the heap, counting duplicates.
 Heap<T>.len() uint: _data.len
+/// Return `true` when the heap contains no elements.
 Heap<T>.is_empty() bool: _data.len == 0
+/// Copy the highest-priority element without removing it, or return `none` if empty.
 Heap<T>.peek() ?T: if _data.len == 0: none else: _data[0]
+/// Remove all elements and keep the capacity and comparator for reuse.
 Heap<T>.clear(): _data.clear()
+/// Empty the heap and free its backing storage.
 Heap<T>.close() uses alloc: _data.close()
 
 /// Inserts `v` into the heap in O(log n).
@@ -177,21 +187,28 @@ struct StrSet:
  _hashes vec.Vec<uint>
  _slots vec.Vec<uint>
 
+/// Create an empty set without allocating. Keep borrowed key bytes alive and unchanged while stored.
 str_set() StrSet: StrSet{_keys=vec.new() _hashes=vec.new() _slots=vec.new()}
 
+/// Create an empty set with room for `cap` borrowed string keys.
 str_set_with_cap(cap uint) StrSet uses alloc:
  if cap == 0: return str_set()
  sc = _pow2_cap(cap + cap/3 + 1)
  StrSet{_keys=vec.with_cap(cap) _hashes=vec.with_cap(cap) _slots=vec.zeros(sc)}
 
+/// Return the number of distinct string keys.
 StrSet.len() uint: _keys.len
+/// Return `true` when the set contains no strings.
 StrSet.is_empty() bool: _keys.len == 0
+/// Borrow all keys until the next set mutation. Removal can change their order.
 StrSet.as_slice() const []str: _keys.as_slice()
 
+/// Forget all keys and retain the lookup table and key storage for reuse.
 StrSet.clear():
  _keys.clear(); _hashes.clear()
  for i.._slots.len: _slots[i] = 0
 
+/// Free the set's storage. The borrowed string bytes remain with their owners.
 StrSet.close() uses alloc { _keys.close(); _hashes.close(); _slots.close() }
 
 StrSet._rehash(nc uint) uses alloc:
@@ -288,14 +305,22 @@ struct U64Set:
  _idx map.U64Map
  _keys vec.Vec<uint>
 
+/// Create an empty set of unsigned integers without allocating.
 u64_set() U64Set: U64Set{_idx=map.u64_new() _keys=vec.new()}
+/// Create an empty set with room for `cap` distinct unsigned integers.
 u64_set_with_cap(cap uint) U64Set uses alloc: U64Set{_idx=map.u64_with_cap(cap) _keys=vec.with_cap(cap)}
 
+/// Return the number of distinct integer keys.
 U64Set.len() uint: _keys.len
+/// Return `true` when the set contains no keys.
 U64Set.is_empty() bool: _keys.len == 0
+/// Borrow all keys until the next set mutation. Removal can change their order.
 U64Set.as_slice() const []uint: _keys.as_slice()
+/// Return `true` if the set contains `k`.
 U64Set.has(k uint) bool: _idx.has(k)
+/// Remove all keys and retain storage for reuse.
 U64Set.clear() { _idx.clear(); _keys.clear() }
+/// Empty the set and free both the index and the key storage.
 U64Set.close() uses alloc { _idx.close(); _keys.close() }
 
 /// Inserts `k`; returns `true` if newly added, `false` if already present.
@@ -311,19 +336,23 @@ U64Set.remove(k uint) bool uses alloc:
  if i < _keys.len: _idx.set(_keys[i], i)
  true
 
+/// Add keys from either set to `out`, preserving its existing keys.
 U64Set.union_into(other const *U64Set, out *U64Set) uses alloc:
  for i.._keys.len: _ = out.add(_keys[i])
  for i..other._keys.len: _ = out.add(other._keys[i])
 
+/// Add keys common to both sets to `out`, preserving its existing keys.
 U64Set.intersect_into(other const *U64Set, out *U64Set) uses alloc:
  if _keys.len <= other._keys.len:
   for i.._keys.len { k = _keys[i]; if other.has(k): _ = out.add(k) }
  else:
   for i..other._keys.len { k = other._keys[i]; if has(k): _ = out.add(k) }
 
+/// Add keys in `self` absent from `other` to `out`, preserving its existing keys.
 U64Set.diff_into(other const *U64Set, out *U64Set) uses alloc:
  for i.._keys.len { k = _keys[i]; if !other.has(k): _ = out.add(k) }
 
+/// Return `true` if every key in this set is in `other`, including when the sets are equal.
 U64Set.is_subset(other const *U64Set) bool:
  if _keys.len > other._keys.len: return false
  for i.._keys.len: if !other.has(_keys[i]): return false
@@ -377,6 +406,37 @@ test "Deque pop_front distinguishes an inner none from exhaustion across wraparo
   else: assert((v ?? "!") == (if n == 1: "" else: "tail"))
   n++
  assert(n == 3 && d.pop_front() == none)
+
+test "Deque preserves optional values at both ends across growth and reuse":
+ d = deque_with_cap<?uint>(8)
+ d.push_front(none)
+ for i..7: d.push_back(i + 1)
+ d.push_back(none)
+ head = d.front() else trap()
+ tail = d.back() else trap()
+ assert(head == none && tail == none && d.len() == 9)
+ last = d.pop_back() else trap()
+ n = d.pop_back() else trap()
+ assert(last == none && (n ?? 0) == 7)
+ d.clear()
+ d.push_front(11)
+ only = d.pop_back() else trap()
+ assert((only ?? 0) == 11 && d.pop_back() == none)
+
+test "Deque moves out of a grown Vec and survives clearing its siblings":
+ queues = vec.with_cap<Deque<uint>>(1)
+ for i..2:
+  d = deque_new<uint>()
+  d.push_front(i + 10)
+  d.push_back(i + 20)
+  queues.push(d)
+ first = queues.swap_remove(0)
+ queues.clear()
+ assert((first.pop_back() ?? 0) == 20 && (first.pop_front() ?? 0) == 10)
+ first.push_back(30)
+ queues.push(first)
+ again = queues.pop() else trap()
+ assert(queues.is_empty() && (again.front() ?? 0) == 30 && again.len() == 1)
 
 test "Heap ordering, duplicates, Floyd heapify, and custom structs":
  h = min_heap_u64()

@@ -202,11 +202,13 @@ impl Checker<'_> {
             }
             Expr::MatchExpr { arms, .. } => arms.iter().fold(0, |a, ar| a | self.tail_direct_mask(arena, &ar.body, fl, wrap, d + 1)),
             Expr::Catch { inner, arms, .. } => arms.iter().fold(self.direct_mask_ext(arena, *inner, fl, wrap, d + 1), |a, ar| a | self.tail_direct_mask(arena, &ar.body, fl, wrap, d + 1)),
-            Expr::Call { args, .. } => match self.expr_res.get(&id) {
+            Expr::Call { callee, args, .. } => match self.expr_res.get(&id) {
                 Some(ExprRes::EnumConstruct(..)) if wrap => args.iter().fold(0, |a, x| a | self.direct_mask_ext(arena, x.value, fl, true, d + 1)),
                 Some(ExprRes::Builtin(Builtin::Cast(_) | Builtin::Load)) => args.first().map_or(0, |a| self.direct_mask_ext(arena, a.value, fl, wrap, d + 1)),
                 Some(ExprRes::Fn(func)) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, None, *func, args, fl, wrap, d + 1),
                 Some(ExprRes::MethodCall { recv, func }) if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.call_direct_mask(arena, id, Some(*recv), *func, args, fl, wrap, d + 1),
+                _ if wrap || self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) => self.known_fn(*callee, args.len())
+                    .map_or(0, |f| self.call_direct_mask(arena, id, None, f, args, fl, wrap, d + 1)),
                 _ => 0,
             },
             _ => 0,
@@ -418,7 +420,8 @@ impl Checker<'_> {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
-            if any_esc && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+            if (any_esc || (recv_esc || r_esc) && (pi >= 63 || stores.get(pi + 1).is_some_and(|r| r & 1 != 0)))
+                && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into interface method storing it in a global".into());
             }

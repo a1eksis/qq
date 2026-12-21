@@ -9,6 +9,31 @@ pub(super) struct BoundPlace {
 }
 
 impl Checker<'_> {
+    // Recover the declaration only on a diagnostic. Reassignment may change
+    // the borrow, but never the statement which introduced the local.
+    pub(super) fn view_site(&self, arena: &Arena, sc: &SCtx, v: VarId) -> Option<Span> {
+        let (&(kind, id), _) = sc.decl_vids.iter().find(|(_, local)| **local == v)?;
+        let site = match kind {
+            1..=3 | 6 | 7 => match arena.get_stmt(StmtId(id)) {
+                (Stmt::Assign { target, .. }, _) => arena.get_expr(*target).1,
+                (_, site) => site,
+            },
+            4 => {
+                // Conditional bindings are keyed by condition, not statement.
+                let mut sites = self.stmt_var_ty.keys().filter_map(|&sid| match arena.get_stmt(sid) {
+                    (Stmt::If { cond_bind: Some(_), cond, .. } | Stmt::While { bind: Some(_), cond, .. }, site)
+                        if cond.0 == id => Some(site),
+                    _ => None,
+                });
+                let site = sites.next()?;
+                if sites.any(|s| s != site) { return None; }
+                site
+            }
+            _ => return None,
+        };
+        (site.end > site.start).then_some(site)
+    }
+
     pub(super) fn local_root_vid(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> Option<VarId> {
         loop {
             match arena.get_expr(id).0 {

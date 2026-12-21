@@ -103,22 +103,27 @@ _emit_cmp_flags(g *XGen, ce Expr) uint uses alloc mem:
  if rr == 0 { _= try_emit_simple(g, ce.c, RCX); rr = RCX }
  g.a.cmp(lr, rr); cc
 
-/// Emits branchless `cmp/ucomis + cmovcc` for pure scalar `if c: a else: b` into `rd` (default `RAX`).
-try_emit_cmov(g *XGen, if_id, rty, rd uint) bool uses alloc mem:
- sm = g.sm
+/// Returns true if `if_id` can be emitted branchlessly via `try_emit_cmov`.
+can_emit_cmov(sm *Sema, if_id, rty uint) bool:
  if rty == T_VOID || !is_scalar(sm, rty): return false
  d = sm.ctx.ifs[if_id]
  if d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n != 1: return false
  ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; es = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
- if ts.kind != SK_EXPR || es.kind != SK_EXPR: return false
- if !_can_cmov_arm(sm, ts.a, rty) || !_can_cmov_arm(sm, es.a, rty): return false
+ if ts.kind != SK_EXPR || es.kind != SK_EXPR || !_can_cmov_arm(sm, ts.a, rty) || !_can_cmov_arm(sm, es.a, rty): return false
  ce = sm.ctx.exprs[d.cond]
- if ce.kind != EK_BINARY || !is_cmp(ce.a): return false
- if !_is_simple_cmp_op(sm, ce.b) || !_is_simple_cmp_op(sm, ce.c): return false
+ if ce.kind != EK_BINARY || !is_cmp(ce.a) || !_is_simple_cmp_op(sm, ce.b) || !_is_simple_cmp_op(sm, ce.c): return false
  lt = sm.einfo[ce.b].ty; rt = sm.einfo[ce.c].ty
  if sm.is_opt(lt) || sm.is_opt(rt) || sm.is_str_like(lt) || sm.is_str_like(rt): return false
  ut = sm.unify(lt, rt)
- if sm.tys[ut].kind == K_FLOAT && (lt != rt || ce.a == BO_EQ || ce.a == BO_NE): return false
+ !(sm.tys[ut].kind == K_FLOAT && (lt != rt || ce.a == BO_EQ || ce.a == BO_NE))
+
+/// Emits branchless `cmp/ucomis + cmovcc` for pure scalar `if c: a else: b` into `rd` (default `RAX`).
+try_emit_cmov(g *XGen, if_id, rty, rd uint) bool uses alloc mem:
+ sm = g.sm
+ if !can_emit_cmov(sm, if_id, rty): return false
+ d = sm.ctx.ifs[if_id]
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; es = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
+ ce = sm.ctx.exprs[d.cond]
  tr = _emit_cmov_arm(g, ts.a, R10)
  er = _emit_cmov_arm(g, es.a, R11)
  cc = _emit_cmp_flags(g, ce)

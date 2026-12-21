@@ -127,6 +127,48 @@ f2() uses mem: _ = e
         min_count=3,
         selfhost_strict=True,
     ),
+    Case("fstr_missing_constructor", "cap", "check", "err:E108",
+         'import std/str\nf(n uint) str.Buf uses alloc: f"{n:d}"\n',
+         extra_files=(("qq.toml", 'name = "tiny"\nstd = "std"\n'),
+                      ("std/str.qq", "struct Buf: len uint\n")),
+         src_rel="src/main.qq", clear_qq_std=True, selfhost_strict=True,
+         must_contain=("str.buf_with_cap(uint) Buf",)),
+    Case("fstr_constructor_contract", "cap", "check", "err:E108",
+         'import std/str\nf(x uint) str.Buf uses alloc: f"{x}"\n'
+         'g(b *str.Buf,x uint) uses alloc: b.push(f"{x}")\n',
+         extra_files=(("qq.toml", 'name = "tiny"\nstd = "std"\n'),
+                      ("std/str.qq", "struct Buf: len uint\nbuf_with_cap(n uint) Buf!bad: fail bad\n"
+                       "Buf.push(s str) uses alloc { len+=s.len }\n"
+                       "Buf.push_u64(n uint) uses alloc { len++ }\n")),
+         src_rel="src/main.qq", clear_qq_std=True, selfhost_strict=True, min_count=2,
+         must_contain=("str.buf_with_cap",)),
+    Case("fstr_helper_contract", "cap", "check", "err:E108",
+         'import std/str\nf(x uint) str.Buf uses alloc: f"{x}"\n'
+         'g(x f64) str.Buf uses alloc: f"{x:.2}"\n'
+         'h(x bool) str.Buf uses alloc: f"{x}"\n'
+         'i(x f64) str.Buf uses alloc: f"{x}"\n'
+         'j(x int) str.Buf uses alloc: f"{x:04}"\n',
+         extra_files=(("qq.toml", 'name = "tiny"\nstd = "std"\n'),
+                      ("std/str.qq", "struct Buf: len uint\nbuf_with_cap(n uint) Buf: Buf{}\n"
+                       "Buf.push(s str) uses alloc { len+=s.len }\n"
+                       "Buf.push_u64<T>(n T) uses alloc { len++ }\n"
+                       "Buf.push_fixed(x f64,places uint)!bad: fail bad\n"
+                       "Buf.push_bool(x bool) bool: x\n"
+                       "Buf.push_f64(x str) { len++ }\n"
+                       "Buf.push_int_fmt(x int,w bool) { len++ }\n")),
+         src_rel="src/main.qq", clear_qq_std=True, selfhost_strict=True, min_count=5,
+         must_contain=("str.Buf.push_u64", "str.Buf.push_fixed", "str.Buf.push_bool",
+                       "str.Buf.push_f64", "str.Buf.push_int_fmt")),
+    Case("fstr_missing_method", "cap", "check", "err:E108",
+         'import std/str\nf(x uint) str.Buf uses alloc: f"{x:04}"\n'
+         'g(x f64) str.Buf uses alloc: f"{x:.2}"\n'
+         'h(b *str.Buf) str.Buf uses alloc: f"{b}"\n',
+         extra_files=(("qq.toml", 'name = "tiny"\nstd = "std"\n'),
+                      ("std/str.qq", "struct Buf: len uint\nbuf_with_cap(n uint) Buf: Buf{}\n"
+                       "Buf.push(s str) uses alloc { len+=s.len }\n"
+                       "Buf.push_fixed(x f64) uses alloc { len++ }\n")),
+         src_rel="src/main.qq", clear_qq_std=True, selfhost_strict=True, min_count=3,
+         must_contain=("str.Buf.push_uint_fmt", "str.Buf.push_fixed", "str.Buf.push_buf")),
     Case(
         "a3_h1_toml_std_spoof_err", "cap", "check", "err:E116",
         """import std/vec
@@ -286,6 +328,10 @@ bad() uint:
 """,
         selfhost_strict=True,
     ),
+    Case("fstr_fixed_precision", "cap", "check", "err:E116",
+         'import std/str\nbad(b *str.Buf, x f64, n uint) uses alloc: b.push(f"{x:.10} {n:.2f}")\n',
+         must_contain=("invalid f-string format spec ':.10'", "format ':.2f' requires float type, got 'uint'"),
+         min_count=2, selfhost_strict=True),
     Case(
         "w54_fstr_bad_spec_e116_err", "cap", "check", "err:E116",
         """import std/str
@@ -311,6 +357,22 @@ f(s str) str.Buf uses alloc: f"{s:04X}"
          'import std/str\nbad(out *str.Buf, s str) uses alloc: out.push(f"{(s):0004X} {true:Q7}")\n',
          must_contain=("format ':0004X' requires integer type, got 'str'", "invalid f-string format spec ':Q7'"),
          min_count=2, selfhost_strict=True),
+    Case("fstr_integer_widths", "cap", "run", "pass", """import std/str
+main() uses alloc:
+ lo=0x8000_0000_0000_0000 as int
+ hi=~0
+ assert(f"{lo:22d}|{hi:21d}"=="  -9223372036854775808| 18446744073709551615")
+ assert(f"{lo:o}|{hi:o}"=="1000000000000000000000|1777777777777777777777")
+ wide=f"{1:64d}"
+ assert(wide.len==64 && str.ends_with(wide.as_str()," 1"))
+ b=str.buf_new()
+ b.push(f"{0:o}|{8:04o}|{-5:4d}|{-5:04d}|{42:d}|{123:1d}")
+ assert(b.as_str()=="0|0010|  -5|-005|42|123")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("fstr_integer_errors", "cap", "check", "err:E116",
+         'import std/str\nbad(x uint) uses alloc: _=f"{x:0d} {x:65d} {x:065o} {true:o}"\n',
+         must_contain=("':0d'", "':65d'", "':065o'", "format ':o' requires integer type"),
+         min_count=4, selfhost_strict=True),
     Case(
         "w100_no_defer_exits", "cap", "check", "err:E116",
         '''err() uint!bad: fail bad

@@ -27,6 +27,7 @@ class Client:
         self.proc = proc
         self.pending = bytearray()
         self.request = 0
+        self.published = {}
 
     def write(self, body):
         self.proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
@@ -38,7 +39,7 @@ class Client:
             msg["id"] = req
         self.write(json.dumps(msg, ensure_ascii=escaped, separators=(",", ":")).encode())
 
-    def receive(self):
+    def _message(self):
         def read():
             out = self.proc.stdout
             assert select.select([out], [], [], 10)[0], "LSP timeout"
@@ -59,6 +60,17 @@ class Client:
         assert result["jsonrpc"] == "2.0"
         return result
 
+    def receive(self, uri=None, version=None):
+        # An edit can republish diagnostics for other open documents too.
+        while True:
+            msg = self._message()
+            if msg.get("method") != "textDocument/publishDiagnostics":
+                return msg
+            data = msg["params"]
+            self.published[data["uri"]] = data
+            if data["uri"] == uri and data.get("version") == version:
+                return msg
+
     def call(self, method, params):
         self.request += 1
         self.send(method, params, self.request)
@@ -78,16 +90,34 @@ class Client:
         elif kind == "Save" and text:
             args["text"] = text
         self.send("textDocument/did" + kind, args, escaped=escaped)
-        msg = self.receive()
+        msg = self.receive(uri, v)
         assert msg["method"] == "textDocument/publishDiagnostics"
         data = msg["params"]
         assert data["uri"] == uri and data.get("version") == v, data
         return data["diagnostics"]
 
-    def hover(self, line, ch, uri=URI):
+    def at(self, method, line, ch, uri=URI):
         args = {"textDocument": {"uri": uri}, "position": {"line": line, "character": ch}}
-        hit = self.call("textDocument/hover", args)
+        return self.call("textDocument/" + method, args)
+
+    def hover(self, line, ch, uri=URI):
+        hit = self.at("hover", line, ch, uri)
         return hit["contents"]["value"] if hit else None
+
+    def definition(self, line, ch, uri=URI):
+        hit = self.at("definition", line, ch, uri)
+        if isinstance(hit, list) and hit:
+            hit, = hit
+        return hit
+
+    def labels(self, line, ch, uri=URI):
+        result = self.at("completion", line, ch, uri)
+        items = result["items"] if isinstance(result, dict) else result
+        return {item["label"] for item in items}
+
+    def check_errors(self, uri, version, *codes):
+        data = self.published[uri]
+        assert data["version"] == version and tuple(d["code"] for d in data["diagnostics"]) == codes, data
 
     def fmt(self, uri=URI):
         return self.call("textDocument/formatting", {"textDocument": {"uri": uri},
@@ -103,6 +133,9 @@ def check(c):
     assert len(errors) == 1 and errors[0]["code"] == "E108", errors
     assert errors[0]["range"] == span(3, bad, bad + len("missing_name")), errors
     assert c.edit("Change", src, 2, escaped=True) == c.edit("Save", v=2) == errors
+    assert c.definition(3, bad) in (None, [])
+    assert c.definition(3, col + 1) == {"uri": URI, "range": span(1, 0, 3)}
+    assert "foo" in c.labels(3, col + 2)
     for i in range(3):
         tip = c.hover(3, col + i)
         assert "foo() uint" in tip and "Returns one." in tip
@@ -138,7 +171,7 @@ def check(c):
     multi["contentChanges"].append({"extra": [1, {}], "text": expr})
     req = {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": multi}
     c.write(json.dumps(req, indent=2).replace('"text":', '"\\u0074ext":').encode())
-    assert c.receive()["params"] == {"uri": URI, "version": 6, "diagnostics": []}
+    assert c.receive(URI, 6)["params"] == {"uri": URI, "version": 6, "diagnostics": []}
     assert c.hover(3, 9) is None and "foo() uint" in c.hover(3, 14)
     assert not c.edit("Save", clean, 6)
     assert "foo() uint" in c.hover(3, 4)
@@ -164,6 +197,10 @@ def check(c):
 
     assert tip_at("use s") is None and tip_at("with s") is None and tip_at("use v") is None
     assert "use(x uint)" in tip_at("use(1)") and "S.with(x uint)" in tip_at("with(v)")
+    shadow = "pick(x uint) uint:\n if x==0:\n  x uint=7\n  return x\n x\nmain(): _=pick(0)\n"
+    assert not c.edit("Change", shadow, 12)
+    assert c.definition(3, 9) == {"uri": URI, "range": span(2, 2, 3)}
+    assert c.definition(4, 1) == {"uri": URI, "range": span(0, 5, 6)}
     other = "file:///tmp/other/qq%20editor.qq"
     assert not c.edit("Open", clean.replace("foo", "bar"), -2, other)
     assert not c.edit("Close")
@@ -189,20 +226,253 @@ def check(c):
     assert not c.edit("Close")
 
 
+def check_bindings(c):
+    src = ("pick(x uint) uint:\n if x==0:\n  x uint=x+1\n  x=x+1\n  return x\n"
+           " x,y=(x+1,x)\n inc=|x uint| x+1\n inc(y)+x\n"
+           "value() uint: 1\ninspect() uint:\n value uint=value()\n value\n"
+           "broken(): _=missing_name\n")
+    diag, = c.edit("Open", src, 1)
+    assert diag["code"] == "E108" and diag["range"]["start"]["line"] == 12, diag
+    for line, col, target in (
+        (2, 9, span(0, 5, 6)), (2, 2, span(2, 2, 3)), (4, 9, span(2, 2, 3)),
+        (6, 14, span(6, 6, 7)), (7, 5, span(5, 3, 4)), (7, 8, span(0, 5, 6)),
+        (10, 12, span(8, 0, 5)), (11, 1, span(10, 1, 6)),
+    ):
+        hit = c.definition(line, col)
+        assert hit == {"uri": URI, "range": target}, (line, col, hit)
+    assert "value() uint" not in (c.hover(11, 2) or "")
+    assert not c.edit("Close")
+
+
+def check_signatures(c):
+    line = ' puts(f"🦦 {add(calculate(c=2,a=3),4)}")'
+    src = ("/// Add two numbers.\nadd(a,b uint) uint: a+b\n"
+           "calculate(a uint,b uint=3,c uint=4) uint: a*b+c\nmain() uses io alloc:\n")
+    assert not c.edit("Open", src + line + "\n", 1)
+
+    def signature(token, active):
+        hit = c.at("signatureHelp", 4, units(line[:line.index(token)]))
+        assert hit and hit.get("activeParameter", 0) == active, hit
+        item, = hit["signatures"]
+        return item
+
+    named = signature("c=2", 2)
+    assert named == signature("a=3", 0) and named["label"].startswith("calculate("), named
+    assert [p["label"] for p in named["parameters"]] == ["a uint", "b uint = 3", "c uint = 4"], named
+    outer = signature("4)", 1)
+    assert outer["label"] == "add(a uint, b uint) uint" and outer["documentation"] == "Add two numbers.", outer
+    assert c.at("signatureHelp", 4, units(line)) is None
+
+    builtin = signature('f"', 0)
+    item, = [x for x in c.at("completion", 4, 3) if x["label"] == "puts"]
+    assert item["detail"] == builtin["label"] == "puts(s str) uses io", item
+    assert item["documentation"] == builtin["documentation"] and item["documentation"] in c.hover(4, 2), item
+
+    call = "main(): _=V.pt(2,3)"
+    assert not c.edit("Change", "enum V: pt(uint,uint)\n" + call, 2)
+    hit = c.at("signatureHelp", 1, call.index("3"))
+    assert hit and hit.get("activeParameter") == 1, hit
+    assert hit["signatures"][0]["label"] == "V.pt(uint, uint)", hit
+
+    line = " _=calculate(c=2,"
+    err, = c.edit("Change", src + line, 3)
+    assert err["code"] == "E010" and "expected `)`" in err["message"], err
+    assert signature("c=2", 2) == named
+    assert c.at("signatureHelp", 4, len(line)).get("activeParameter", 0) == 0
+
+    call = "main(): _=puts(3)"
+    assert not c.edit("Change", "/// Local.\nputs(x uint) uint: x\n" + call, 4)
+    assert "Local." in c.hover(2, call.index("puts"))
+    item, = [x for x in c.at("completion", 2, call.index("puts") + 2) if x["label"] == "puts"]
+    assert item.get("documentation") != builtin["documentation"], item
+    assert not c.edit("Close")
+
+
+def check_symbols(c, tree):
+    line = "struct Point: x,y uint"
+    assert not c.edit("Open", line + "\nadd(p Point) uint: p.x+p.y\n", 1)
+    params = {"textDocument": {"uri": URI}}
+    rows = c.call("textDocument/documentSymbol", params)
+    if tree:
+        point, fn = rows
+        assert point["range"] == span(0, 0, len(line)), point
+        rows = [point, *point["children"], fn]
+        ranges = [r["selectionRange"] for r in rows]
+    else:
+        assert [r.get("containerName") for r in rows] == [None, "Point", "Point", None], rows
+        assert all(r["location"]["uri"] == URI for r in rows), rows
+        ranges = [r["location"]["range"] for r in rows]
+    assert [(r["name"], r["kind"]) for r in rows] == [
+        ("Point", 23 if tree else 5), ("x", 8), ("y", 8), ("add", 12)
+    ], rows
+    assert ranges == [span(0, 7, 12), span(0, 14, 15), span(0, 16, 17), span(1, 0, 3)], rows
+    assert not c.edit("Close")
+    assert c.call("textDocument/documentSymbol", params) == []
+
+
+def _check_sibling(c, root, uri):
+    math = (root / "math.qq").as_uri()
+    assert not c.edit("Open", "/// Add one.\ninc(x uint) uint: x+1\ndec(x uint) uint: x-1\n", 1, math)
+    prefix = ' puts(f"🦦 {math.'
+    assert not c.edit("Open", 'main() uses io alloc:\n' + prefix + 'inc(41)}")\n', 1, uri)
+    assert c.definition(1, units(prefix) + 1, uri) == {"uri": math, "range": span(1, 0, 3)}
+    assert "Add one." in c.hover(1, units(prefix), uri)
+    assert c.labels(1, units(prefix) + 2, uri) & {"inc", "dec"} == {"inc"}
+    # A trailing dot and the keyword prefix "in" can both produce parse errors.
+    for v, (suffix, want) in enumerate((("", {"inc", "dec"}), ("in", {"inc"})), 2):
+        line = "main(): _=math." + suffix
+        c.edit("Change", line, v, uri)
+        labels = c.labels(0, units(line), uri)
+        assert labels & {"inc", "dec"} == want, labels
+    line = "main(): _=math.inc("
+    c.edit("Change", line, 4, uri)
+    item = c.at("signatureHelp", 0, len(line), uri)
+    assert item and item["signatures"][0]["label"] == "inc(x uint) uint", item
+    assert c.definition(0, line.index("inc"), uri) == {"uri": math, "range": span(1, 0, 3)}
+    assert "Add one." in c.hover(0, line.index("inc"), uri)
+    line = "probe(math uint): _=math.inc("
+    c.edit("Change", "import math\n" + line, 5, uri)
+    assert c.at("signatureHelp", 1, len(line), uri) is None
+    assert c.definition(1, line.index("inc"), uri) in (None, [])
+    assert not c.edit("Close", uri=uri)
+    assert not c.edit("Close", uri=math)
+
+
+def _check_sdk_shadow(c, root, uri):
+    local = (root / "math.qq").as_uri()
+    sdk = (ROOT / "std/math.qq").as_uri().replace("%2B", "+")
+    prefix = "total() uint: math."
+    assert not c.edit("Open", prefix + "min_u(2,3)\n", 8, uri)
+    for kind, text, version, target, codes in (
+        ("Open", 'min_u(a,b uint) str: "local"\n', 1, local, ("E116",)),
+        ("Close", "", None, sdk, ()),
+    ):
+        assert not c.edit(kind, text, version, local)
+        c.fmt(local)  # Check the automatic refresh before querying the importer.
+        c.check_errors(uri, 8, *codes)
+        hit = c.definition(0, units(prefix), uri)
+        assert hit and hit["uri"] == target, hit
+    assert not c.edit("Close", uri=uri)
+
+
+def _check_sdk_roots(c, root):
+    fake = "struct Vec<T>: ptr *T, len,cap uint\nread(v Vec<uint>) uint: v[0]\n"
+    for name in ("vec", "sync", "par"):
+        path = ROOT / "std" / (name + ".qq")
+        uri, saved = path.as_uri(), path.read_bytes().decode()
+        assert not c.edit("Open", saved, 1, uri)
+        if name == "vec":
+            # Unsaved bytes at a real SDK path get ordinary type checking.
+            c.edit("Change", fake, 2, uri)
+            c.check_errors(uri, 2, "E116")
+            assert not c.edit("Change", saved, 3, uri)
+        assert not c.edit("Close", uri=uri)
+
+    # A byte-for-byte match in a user's std directory is still a user module.
+    shadow = root / "std" / "vec.qq"
+    shadow.parent.mkdir(exist_ok=True)
+    shadow.write_text(fake, encoding="utf-8")
+    uri = shadow.as_uri()
+    c.edit("Open", fake, 1, uri)
+    c.check_errors(uri, 1, "E116")
+    assert not c.edit("Close", uri=uri)
+
+
+def _check_transitive(c, root, uri):
+    leaf = root / "leaf.qq"
+    good = "struct Item: amount uint\nmake() Item: Item{42}\n"
+    bad = 'struct Item: amount str\nmake() Item: Item{"42"}\n'
+    leaf.write_text(good, encoding="utf-8")
+    (root / "bridge.qq").write_text("import leaf\nget() leaf.Item: leaf.make()\n", encoding="utf-8")
+    assert not c.edit("Open", "import bridge\ntotal() uint: bridge.get().amount\n", 6, uri)
+    assert not c.edit("Open", good, 1, leaf.as_uri())
+    for kind, text, version, codes in (("Change", bad, 2, ("E116",)), ("Close", "", None, ())):
+        assert not c.edit(kind, text, version, leaf.as_uri())
+        c.fmt(leaf.as_uri())  # Drain pending diagnostics without asking to recheck main.
+        c.check_errors(uri, 6, *codes)
+    assert not c.edit("Close", uri=uri)
+
+
+def check_imports(c):
+    with tempfile.TemporaryDirectory(prefix="qq lsp +#100% ") as folder:
+        root = Path(folder)
+        helper = root / "helper.qq"
+        uri = (root / "main.qq").as_uri()
+        prefix = 'total() uint { _="🙂"; helper.'
+        src = "import helper\n" + prefix + "value() }\nmain(): _=total()\n"
+
+        def check_helper(line, label, result="uint", *errors, disk=False):
+            # The requests also drain diagnostics queued by the preceding edit.
+            hit = c.definition(1, units(prefix) + 1, uri)
+            target = helper.as_uri().replace("%2B", "+") if disk else helper.as_uri()
+            assert hit == {"uri": target, "range": span(line, 0, 5)}, hit
+            tip = c.hover(1, units(prefix) + 1, uri)
+            assert tip and f"value() {result}" in tip, tip
+            labels = c.labels(1, units(prefix) + 3, uri)
+            assert "value" in labels and labels & {"valDisk", "valOpen", "valEdit"} == {label}, labels
+            c.check_errors(uri, 1, *errors)
+
+        missing = c.edit("Open", src, 1, uri)
+        assert any(d["code"] == "E108" for d in missing), missing
+        # A missing helper.qq must not subscribe to the same name in another directory.
+        other = root / "unrelated" / helper.name
+        other.parent.mkdir()
+        snapshot = c.published[uri]
+        assert not c.edit("Open", "value() uint: 0\n", 1, other.as_uri())
+        assert not c.edit("Close", uri=other.as_uri())
+        c.fmt(other.as_uri())
+        assert c.published[uri] is snapshot, c.published[uri]
+        assert not c.edit("Open", "valOpen() uint: 3\nvalue() uint: 4\n", 1, helper.as_uri())
+        check_helper(1, "valOpen")
+        assert not c.edit("Change", 'valEdit() uint: 5\n\nvalue() str: "new"\n', 2, helper.as_uri())
+        c.send("textDocument/didChange", {"textDocument": {"uri": helper.as_uri(), "version": 1},
+                                          "contentChanges": [{"text": "gone() uint: 0\n"}]})
+        check_helper(2, "valEdit", "str", "E116")
+        helper.write_text("value() uint: 1\nvalDisk() uint: 2\n_hidden() uint: 3\n", encoding="utf-8")
+        assert not c.edit("Close", uri=helper.as_uri())
+        check_helper(0, "valDisk", disk=True)
+        line = "main(): _=helper."
+        c.edit("Change", "import helper\n" + line, 2, uri)
+        labels = c.labels(1, units(line), uri)
+        assert {"value", "valDisk"} <= labels and "_hidden" not in labels, labels
+        assert not c.edit("Close", uri=uri)
+        _check_sibling(c, root, uri)
+        _check_sdk_shadow(c, root, uri)
+        _check_transitive(c, root, uri)
+        _check_sdk_roots(c, root)
+
+
 def check_borrow(c, related):
-    head = "f(flag bool):\r\n x=1\r\n y=2\r\n p=if flag: &x else: &y\r\n if flag:\r\n"
+    def where(line, prefix, token):
+        return span(line, units(prefix), units(prefix + token))
+
+    def note(line, prefix, token, message):
+        location = {"uri": URI, "range": where(line, prefix, token)}
+        return {"location": location, "message": message}
+
+    head = "f(flag bool):\r\n x=1\r\n y=2\r\n"
     read = ' _="é🔥"; _=*'
-    # Equal byte lengths, different UTF-16 columns. Keep the first invalidating write.
-    for v, write in enumerate(('  _="🙂"; ', '  _="abcd"; '), 1):
-        src = head + write + "x=3\r\n else:\r\n  y=4\r\n x=5\r\n" + read + "p\r\n"
+    # Equal byte lengths, different UTF-16 columns in opposite directions.
+    for v, (a, b) in enumerate((("🙂", "abcd"), ("abcd", "🙂")), 1):
+        decl, write = f' _="{a}"; ', f'  _="{b}"; '
+        src = (head + decl + "held=if flag: &x else: &y\r\n if flag:\r\n"
+               + write + "x=3\r\n else:\r\n  y=4\r\n x=5\r\n" + read + "held\r\n")
         diag, = c.edit("Open" if v == 1 else "Change", src, v)
-        assert diag["code"] == "E130" and diag["range"] == span(9, units(read), units(read) + 1), diag
+        assert diag["code"] == "E130" and diag["range"] == where(9, read, "held"), diag
         if related:
-            location = {"uri": URI, "range": span(5, units(write), units(write) + 1)}
-            assert diag["relatedInformation"] == [{"location": location, "message": "Borrow invalidated here"}], diag
+            assert diag["relatedInformation"] == [
+                note(5, write, "x", "Borrow invalidated here"),
+                note(3, decl, "held", "View declared here"),
+            ], diag
         else:
             assert "relatedInformation" not in diag, diag
-    assert not c.edit("Change", "f(): _=1", 3)
+    other = "file:///tmp/other/qq%20editor.qq"
+    assert not c.edit("Open", "import std/str\nother() uint: 1\n", 1, other)
+    assert c.edit("Save", v=2) == [diag]
+    assert not c.edit("Close", uri=other)
+    diag, = c.edit("Change", "run(s []*uint): for p in s: s[0]=p\n", 3)
+    assert diag["code"] == "E130" and "relatedInformation" not in diag, diag
+    assert not c.edit("Change", "f(): _=1", 4)
     assert not c.edit("Close")
 
 
@@ -230,7 +500,7 @@ def check_fixes(c):
     assert not fixes(URI, 4, indexed, only=["source.fixAll"])
     assert not fixes(URI, 4, indexed, only=["quickfix", None])
 
-    other = "file:///tmp/other/qq%20editor.qq"
+    other = (ROOT / "bench" / "qq editor.qq").as_uri()
     shared = c.edit("Open", 'send()!busy { puts("retry"); fail closed }\n', 8, other)
     assert {d["code"] for d in shared} == {"E104", "E105"}, shared
     at = span(0, 11, 11)
@@ -238,8 +508,11 @@ def check_fixes(c):
     c.send("textDocument/didChange", {"textDocument": {"uri": URI, "version": 3},
                                       "contentChanges": [{"text": "main(): _=0"}]})
     assert fixes(URI, 4, indexed) == group
-    assert not c.edit("Change", "import std/os\n" + src, 5)
+    assert not c.edit("Change", "import std/os\n" + src.replace("word()[0]", "42"), 5)
     assert not fixes(URI, 5, indexed)
+    imported = c.edit("Change", "import std/os\r\n" + src, 9, other)
+    assert [d["code"] for d in imported] == ["E112"], imported
+    assert fixes(other, 9, imported) == [[("(", span(2, col, col)), ("?)", span(2, col + 6, col + 6))]]
 
     for version, (code, source, typo, name) in enumerate((
         ("E115", 'struct R: label str, count uint\r\nf() R: R{label="é中🙂" coutn=3}', "coutn", "count"),
@@ -251,6 +524,7 @@ def check_fixes(c):
         ("E017", 'main() { _="π🙂"; if true: { return } }\r\n', ":", ""),
         ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready: { x >>= 1 } }\r\n', ":", ""),
         ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready:{x >>= 1} }\r\n', ":", " "),
+        ("E017", 'main() { _="π🙂"; ready=true; x=8; if ready: {\r\n assert(x>0)\r\n x >>= 1\r\n} }\r\n', ":", ""),
     ), 6):
         errors = c.edit("Change", source, version)
         assert [d["code"] for d in errors] == [code], errors
@@ -299,15 +573,24 @@ def run(qq, n, client=None, quickfix=False):
             caps = init["capabilities"]
             assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
             c.send("initialized", {})
-            publish = (client or {}).get("textDocument", {}).get("publishDiagnostics", {})
-            check_borrow(c, publish.get("relatedInformation", False))
+            text = (client or {}).get("textDocument", {})
+            check_borrow(c, text.get("publishDiagnostics", {}).get("relatedInformation", False))
+            if client is None or "documentSymbol" in text:
+                assert caps["documentSymbolProvider"], caps
+                check_symbols(c, "documentSymbol" in text)
             if quickfix:
                 assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"], caps
                 check_fixes(c)
             else:
                 assert not caps.get("codeActionProvider"), caps
             if client is None:
+                assert caps["definitionProvider"] is True or isinstance(caps["definitionProvider"], dict), caps
+                assert isinstance(caps["completionProvider"], dict), caps
                 check(c)
+                check_imports(c)
+                check_bindings(c)
+                assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps
+                check_signatures(c)
                 print("LSP session checks passed", flush=True)
             if n:
                 benchmark(c, n)
@@ -338,6 +621,8 @@ if __name__ == "__main__":
     actions = {"textDocument": {"codeAction": {"codeActionLiteralSupport": literal}}}
     changes = {"workspace": {"workspaceEdit": {"documentChanges": True}}}
     run(qq, 0, actions)
-    run(qq, 0, {**changes, "textDocument": {"publishDiagnostics": {"relatedInformation": True}}})
+    symbols = {"hierarchicalDocumentSymbolSupport": True, "symbolKind": {"valueSet": list(range(1, 27))}}
+    run(qq, 0, {**changes, "textDocument": {"publishDiagnostics": {"relatedInformation": True},
+                                          "documentSymbol": symbols}})
     run(qq, 0, {**actions, **changes}, quickfix=True)
     run(qq, args.n if args.bench else 0)

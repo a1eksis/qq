@@ -22,11 +22,10 @@ _rt_err(msg str) LinuxRtOut: LinuxRtOut{ok=false err=msg rt=RtOut{argc_off=0 dat
 _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 
 _check_used(used uint) str:
- if _bit(used, RT_GETENV): return "aarch64-linux does not support getenv (no libc environ)"
  if _bit(used, RT_RUN_PROC): return "aarch64-linux does not support run_proc"
  supp = (1 << RT_ALLOC) | (1 << RT_REALLOC) | (1 << RT_FREE) | (1 << RT_WRITE_FD) | (1 << RT_READ_FD) | (1 << RT_EXIT)
  supp |= (1 << RT_CLOSE_FD) | (1 << RT_OPEN_FD) | (1 << RT_FILE_SIZE) | (1 << RT_FILE_EXISTS) | (1 << RT_REMOVE_FILE) | (1 << RT_MKDIR) | (1 << RT_CHMOD_EXEC)
- supp |= (1 << RT_ARGS_LEN) | (1 << RT_ARG) | (1 << RT_CLOCK_NS) | (1 << RT_UNIX_MS) | (1 << RT_PUTS) | (1 << RT_EPUTS) | (1 << RT_PRINT_U) | (1 << RT_PRINT_I) | (1 << RT_PRINT_F)
+ supp |= (1 << RT_ARGS_LEN) | (1 << RT_ARG) | (1 << RT_GETENV) | (1 << RT_CLOCK_NS) | (1 << RT_UNIX_MS) | (1 << RT_PUTS) | (1 << RT_EPUTS) | (1 << RT_PRINT_U) | (1 << RT_PRINT_I) | (1 << RT_PRINT_F)
  supp |= (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SYS_RANDOM) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_SW)
  if (used & ~supp) != 0: return "aarch64-linux does not support requested runtime operation"
  ""
@@ -75,7 +74,8 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if _bit(used, RT_ARGS_LEN):
   p = a.pos(); emit_glob_addr(a, 0, argc_off); a.ldr_uoff(0, 0, 8, 0); a.ret()
   rpos[RT_ARGS_LEN] = p
- if _bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
+ if _bit(used, RT_ARG): rpos[RT_ARG] = a64_linux_args.emit_arg(a, argc_off)
+ if _bit(used, RT_GETENV): rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
  if _bit(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
  if _bit(used, RT_UNIX_MS):
   rpos[RT_UNIX_MS] = a.pos()
@@ -227,19 +227,6 @@ _emit_file_size(a *Asm) uint:
  a.movz(10, 0x8000, 0); a.cmp(9, 10); a.ldr_uoff(9, 31, 8, _STAT_SIZE_OFF); a.movn(10, 0, 0); a.csel(0, 9, 10, CC_EQ); j_ok = a.reserve()
  a.patch_cc_here(j_err, CC_HS); a.movn(0, 0, 0)
  a.patch_b_here(j_ok); a.add_imm(31, 31, _STAT_SZ); a.ret()
- p
-
-/// `arg(idx)` -> `(X0=ptr, X1=len)` matching `a64_rt.RT_ARG` (`(0, 0)` when out of range).
-_emit_arg(a *Asm, argc_off uint) uint:
- p = a.pos()
- emit_glob_addr(a, 1, argc_off); a.ldp_off(2, 3, 1, 0)
- a.cmp(0, 2); j_oob = a.reserve()
- a.ldr_reg_lsl3(0, 3, 0); a.mov_reg(1, 0)
- lp = a.pos()
- a.ldr_uoff(2, 1, 1, 0); j_end = a.reserve()
- a.add_imm(1, 1, 1); a.b((lp as int) - (a.pos() as int))
- a.patch_cbz_here(j_end, 2); a.sub(1, 1, 0); a.ret()
- a.patch_cc_here(j_oob, CC_HS); a.movz(0, 0, 0); a.movz(1, 0, 0); a.ret()
  p
 
 _emit_clock_ns(a *Asm) uint:

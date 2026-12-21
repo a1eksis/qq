@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -47,35 +48,74 @@ fn safe_manifest_path(root: &Path, val: &str) -> Option<PathBuf> {
     let mut cur = root.to_path_buf();
     for c in Path::new(val).components() {
         cur.push(c);
-        if fs::symlink_metadata(&cur).is_ok() && !fs::canonicalize(&cur).ok()?.starts_with(&rc) {
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && (meta.is_symlink() || !fs::canonicalize(&cur).ok()?.starts_with(&rc))
+        {
             return None;
         }
     }
     Some(cur)
 }
 
-fn parse_manifest(root: &Path, text: &str) -> Result<Manifest, String> {
-    let mp = |val: &str| safe_manifest_path(root, val).ok_or_else(|| format!("unsafe or escaping path in {}/qq.toml: '{val}'", root.display()));
-    let mut entry = mp("src/main.qq")?;
-    let mut src_dir = mp("src")?;
-    let mut std_dir = None;
-
-    let mut in_root = true;
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') { in_root = false; continue; }
-        if !in_root { continue; }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let key = k.trim();
-        let val = v.trim().trim_matches('"').trim_matches('\'');
-        match key {
-            "entry" if !val.is_empty() => entry = mp(val)?,
-            "src" | "src_dir" if !val.is_empty() => src_dir = mp(val)?,
-            "std" if !val.is_empty() => std_dir = Some(mp(val)?),
-            _ => {}
+// Read only a root-level key or string value. '#' and '=' inside quotes are data.
+fn manifest_field(raw: &str, key: bool) -> Option<(Cow<'_, str>, &str)> {
+    let s = raw.trim_start();
+    let mut chars = s.chars();
+    let Some(q @ ('\'' | '"')) = chars.next() else {
+        let end = s.find(|c| c == '#' || (key && c == '=')).unwrap_or(s.len());
+        return Some((s[..end].trim_end().into(), &s[end..]));
+    };
+    let (plain, rest) = chars.as_str().split_once(q)?;
+    if q == '\'' || !plain.contains('\\') { return Some((plain.into(), rest)); }
+    let mut decoded = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some((decoded.into(), chars.as_str())),
+            '\\' => decoded.push(match chars.next()? {
+                'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => '\x08', 'f' => '\x0c',
+                c @ ('"' | '\\') => c,
+                c @ ('u' | 'U') => {
+                    let n = if c == 'u' { 4 } else { 8 };
+                    let cp = (0..n).try_fold(0, |x, _| Some((x << 4) | chars.next()?.to_digit(16)?))?;
+                    char::from_u32(cp).filter(|&x| x != '\0')?
+                }
+                _ => return None,
+            }),
+            _ => decoded.push(c),
         }
     }
-    Ok(Manifest { root: root.to_path_buf(), entry, src_dir, std_dir })
+    None
+}
+
+fn parse_manifest(root: &Path, text: &str) -> Result<Manifest, String> {
+    let mp = |val: &str| safe_manifest_path(root, val).ok_or_else(|| format!("unsafe or escaping path in {}/qq.toml: '{val}'", root.display()));
+    let mut entry = Cow::Borrowed("src/main.qq");
+    let mut src_dir = Cow::Borrowed("src");
+    let mut std_dir = Cow::Borrowed("");
+
+    let bad_string = || format!("invalid string in {}/qq.toml", root.display());
+    for raw in text.lines() {
+        if raw.trim_start().starts_with('[') { break; }
+        let (key, rest) = manifest_field(raw, true).ok_or_else(bad_string)?;
+        let Some(value) = rest.trim_start().strip_prefix('=') else { continue };
+        let path = match key.as_ref() {
+            "entry" => &mut entry,
+            "src" | "src_dir" => &mut src_dir,
+            "std" => &mut std_dir,
+            _ => continue,
+        };
+        let (val, trailing) = manifest_field(value, false).ok_or_else(bad_string)?;
+        let tail = trailing.trim_start();
+        if !tail.is_empty() && !tail.starts_with('#') { return Err(bad_string()); }
+        if !val.is_empty() { *path = val; }
+    }
+    // Check the paths the manifest selected, including any defaults still in use.
+    Ok(Manifest {
+        root: root.to_path_buf(),
+        entry: mp(&entry)?,
+        src_dir: mp(&src_dir)?,
+        std_dir: if std_dir.is_empty() { None } else { Some(mp(&std_dir)?) },
+    })
 }
 
 pub fn is_safe_rel_import(s: &str) -> bool {
@@ -157,8 +197,10 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         eprintln!("qqc init: {e}");
         return 1;
     }
+    // TOML basic strings also require DEL to be escaped.
     let toml = format!(
-        "name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n"
+        "name = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n",
+        crate::span::json_esc(&name).replace('\x7f', "\\u007f")
     );
     let main_qq = "message(s str) str: if s==\"\": \"hi\" else: s\n\nmain() uses io: puts(message(arg(1)))\n\ntest \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n";
     let toml_path = dir.join("qq.toml");

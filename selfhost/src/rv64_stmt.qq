@@ -7,18 +7,19 @@ emit_fn_body(g *RGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]
  for pi..f.par_n: push_imp(g, pi, true)
  if !g.release:
-  for i..f.req_n { m = g.tcur; j_ok = _emit_cond_br(g, g.sm.ctx.ids[f.req_s + i], true); call_trap(g, 2); g.a.patch_j_here(j_ok); reset_tmp(g, m) }
+  for i..f.req_n { m = g.tcur; use brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, g.sm.ctx.ids[f.req_s + i], true, &brs); call_trap(g, 2); for j in brs: g.a.patch_j_here(j); reset_tmp(g, m) }
  if f.ret != T_VOID && f.body_n > 0:
   for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
   if lst.kind in SK_EXPR,SK_IF,SK_MATCH,SK_TRUST:
    if is_scalar(g.sm, f.ret) && f.ret_lid == NO && g.clean.len == 0 && (g.release || f.ens_n == 0):
+    if lst.kind == SK_EXPR && rv64_tco.try_emit_tco(g, lst.a): return
     if lst.kind == SK_EXPR: rv64_expr.emit_coerce(g, lst.a, f.ret, 0)
     elif lst.kind == SK_IF: emit_if_val(g, lst.a, VAL_A0, f.ret)
     elif lst.kind == SK_TRUST: emit_block_val(g, lst.a, lst.b, VAL_A0, f.ret)
     else: emit_match_val(g, lst.a, lst.b, lst.c, VAL_A0, f.ret)
     if f.fallible: g.a.li(A1, 0)
-    emit_epilog(g); return
+    _emit_ret_epilog(g); return
    rs = if f.ret_lid != NO: g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
    sk = if lst.kind == SK_EXPR: drop_plan.ret_skip_lid(g.sm, fid, lst.a) else: NO
    emit_zero_fp(g, rs, g.sm.ty_size(f.ret))
@@ -30,28 +31,35 @@ emit_fn_body(g *RGen, fid uint) uses alloc mem:
   emit_stmt(g, lsid)
   if lst.kind != SK_RETURN && lst.kind != SK_FAIL: _emit_default_ret(g)
   return
- for i..f.body_n: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
+ if f.body_n > 0:
+  for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
+  lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
+  if lst.kind == SK_EXPR && g.clean.len == 0 && (g.release || f.ens_n == 0) && rv64_tco.try_emit_tco(g, lst.a): return
+  emit_stmt(g, lsid)
  if f.body_n == 0 || (g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]].kind != SK_RETURN && g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]].kind != SK_FAIL): _emit_default_ret(g)
 
+_emit_ret_epilog(g *RGen):
+ if g.tco_acc_reg != 0 { f = g.sm.fns[g.cur_fn]; g.a.add(A0, A0, g.tco_acc_reg); norm_reg(g, A0, f.ret) }
+ emit_epilog(g)
+
 _emit_truthy(g *RGen, ct uint) { if g.sm.is_opt(ct): g.a.load_sz(A0, A0, g.sm.ty_size(g.sm.unwrap_opt(ct)) as int, 1, false) }
-_emit_cond_br(g *RGen, eid uint, on_true bool) uint { ct = g.sm.einfo[eid].ty; rv64_expr.emit_val(g, eid, 0); _emit_truthy(g, ct); g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO) }
 
 _emit_ens(g *RGen):
  f = g.sm.fns[g.cur_fn]; if g.release || f.ens_n == 0: return
- for i..f.ens_n { m = g.tcur; j_ok = _emit_cond_br(g, g.sm.ctx.ids[f.ens_s + i], true); call_trap(g, 3); g.a.patch_j_here(j_ok); reset_tmp(g, m) }
+ for i..f.ens_n { m = g.tcur; use brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, g.sm.ctx.ids[f.ens_s + i], true, &brs); call_trap(g, 3); for j in brs: g.a.patch_j_here(j); reset_tmp(g, m) }
 
 _finish_ret_slot(g *RGen, rs uint, skip_lid uint = NO):
  f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
  if is_scalar(g.sm, f.ret): ld_fp_sc(g, A0, rs, f.ret)
  else { ld_sret(g, T0); fp_addr(g, T1, rs); emit_copy(g, T0, T1, g.sm.ty_size(f.ret)); ld_sret(g, A0) }
  if f.fallible: g.a.li(A1, 0)
- emit_epilog(g)
+ _emit_ret_epilog(g)
 
 _emit_default_ret(g *RGen):
  f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0)
  if f.ret != T_VOID { if is_scalar(g.sm, f.ret): g.a.li(A0, 0) else { ld_sret(g, T0); emit_zero(g, T0, g.sm.ty_size(f.ret)); ld_sret(g, A0) } }
  if f.fallible: g.a.li(A1, 0)
- emit_epilog(g)
+ _emit_ret_epilog(g)
 
 emit_default_ret(g *RGen) uses alloc mem: _emit_default_ret(g)
 
@@ -107,7 +115,8 @@ _emit_return(g *RGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && f.ret != T_VOID:
   if is_scalar(g.sm, f.ret) && f.ret_lid == NO && g.clean.len == 0 && (g.release || f.ens_n == 0):
-   rv64_expr.emit_coerce(g, eid, f.ret, 0); if f.fallible { g.a.li(A1, 0) }; emit_epilog(g); return
+   if rv64_tco.try_emit_tco(g, eid): return
+   rv64_expr.emit_coerce(g, eid, f.ret, 0); if f.fallible { g.a.li(A1, 0) }; _emit_ret_epilog(g); return
   rs = if f.ret_lid != NO: g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
   sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   rv64_expr.emit_coerce(g, eid, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs)
@@ -124,23 +133,27 @@ emit_stmt(g *RGen, sid uint) uses alloc mem:
  m = g.tcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
  if k == SK_EXPR: rv64_expr.emit_val(g, st.a, 0)
  elif k == SK_DECL:
-  lo = g.loc_off[si.var_id]; sc = is_scalar(g.sm, si.var_ty)
-  if st.b != NO { if sc { rv64_expr.emit_coerce(g, st.b, si.var_ty, 0); st_loc(g, si.var_id, si.var_ty) } else: rv64_expr.emit_coerce(g, st.b, si.var_ty, lo) }
-  elif sc { g.a.li(A0, 0); st_fp_sc(g, A0, lo, si.var_ty) }
+  lo = g.loc_off[si.var_id]; sc = is_scalar(g.sm, si.var_ty); pr = if si.var_id < g.loc_reg.len: g.loc_reg[si.var_id] else: 0
+  if st.b != NO:
+   if sc { if !(pr != 0 && rv64_opt.try_emit_to(g, st.b, pr, si.var_ty)) { rv64_expr.emit_coerce(g, st.b, si.var_ty, 0); st_loc(g, si.var_id, si.var_ty) } }
+   else: rv64_expr.emit_coerce(g, st.b, si.var_ty, lo)
+  elif sc: st_loc_from(g, ZERO, si.var_id, si.var_ty)
   else: emit_zero_fp(g, lo, g.sm.ty_size(si.var_ty))
   push_imp(g, si.var_id, st.b != NO)
  elif k == SK_ASSIGN { _emit_assign(g, sid, st, si); if si.is_new { push_imp(g, si.var_id, true) }; emit_stmt_acts(g, sid) }
  elif k == SK_INCDEC:
-  tt = g.sm.einfo[st.a].ty; rv64_expr.emit_addr(g, st.a); ld_sc_addr(g, T0, A0, tt)
-  g.a.addi(T0, T0, if st.flag: 1 else: -1); norm_reg(g, T0, tt); st_sc_addr(g, T0, A0, tt); emit_stmt_acts(g, sid)
+  tt = g.sm.einfo[st.a].ty; pr = rv_reg.pinned_of(g, st.a)
+  if pr != 0 { g.a.addi(pr, pr, if st.flag: 1 else: -1); norm_reg(g, pr, tt) }
+  else { rv64_expr.emit_addr(g, st.a); ld_sc_addr(g, T0, A0, tt); g.a.addi(T0, T0, if st.flag: 1 else: -1); norm_reg(g, T0, tt); st_sc_addr(g, T0, A0, tt) }
+  emit_stmt_acts(g, sid)
  elif k == SK_RETURN: _emit_return(g, st.a)
  elif k == SK_FAIL { g.a.li(A1, pool.fnv1a_32(st.s)); emit_fail_a1(g) }
  elif k == SK_GUARD:
-  j_ok = _emit_cond_br(g, st.a, true)
+  use ok_brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, st.a, true, &ok_brs)
   if st.b == GK_FAIL { g.a.li(A1, pool.fnv1a_32(st.s)); emit_fail_a1(g) }
   elif st.b == GK_RETURN: _emit_return(g, st.c)
   elif st.b == GK_BREAK || st.b == GK_CONT: _emit_brk_cnt(g, st.b == GK_BREAK)
-  g.a.patch_j_here(j_ok)
+  for j in ok_brs: g.a.patch_j_here(j)
  elif k == SK_BREAK || k == SK_CONT: _emit_brk_cnt(g, k == SK_BREAK)
  elif k == SK_IF: emit_if_val(g, st.a, 0, T_VOID)
  elif k == SK_WHILE: _emit_while(g, sid, st, si)
@@ -161,10 +174,27 @@ emit_stmt(g *RGen, sid uint) uses alloc mem:
 _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo):
  te = g.sm.ctx.exprs[st.a]
  if te.kind == EK_IDENT && te.s == "_" { rv64_expr.emit_val(g, st.c, 0); return }
+ if rv64_opt.try_assign_fast(g, sid, st, si): return
  if si.is_new { if is_scalar(g.sm, si.var_ty) { rv64_expr.emit_val(g, st.c, 0); st_loc(g, si.var_id, si.var_ty) } else: rv64_expr.emit_val(g, st.c, g.loc_off[si.var_id]); return }
- tt = g.sm.einfo[st.a].ty
+ tt = g.sm.einfo[st.a].ty; aei = g.sm.einfo[st.a]
  ra = if st.b == AO_SET: drop_plan.rep_act(g.sm, sid, 0) else: drop_plan.RepAct{lid=NO}
  if ra.lid != NO && ra.kind != drop_plan.REP_ADDR { rv64_call.emit_rep_assign(g, ra, st.c, tt); return }
+ if aei.rk == RK_LOCAL && is_scalar(g.sm, tt) && st.b != AO_QQ:
+  lid = aei.r1
+  if st.b == AO_SET { rv64_expr.emit_coerce(g, st.c, tt, 0); st_loc(g, lid, tt); return }
+  if st.b == AO_MAX || st.b == AO_MIN:
+   rv64_expr.emit_coerce(g, st.c, tt, 0); ld_loc_to(g, T0, lid, tt)
+   if g.sm.is_float(tt):
+    dbl = g.sm.tys[tt].a == 64; fmv_from_gpr(&g.a, dbl, FT0, A0); fmv_from_gpr(&g.a, dbl, FT1, T0)
+    if st.b == AO_MAX: flt(&g.a, dbl, T2, FT1, FT0) else: flt(&g.a, dbl, T2, FT0, FT1)
+   else:
+    sg = g.sm.is_signed(tt)
+    if st.b == AO_MAX { if sg: g.a.slt(T2, T0, A0) else: g.a.sltu(T2, T0, A0) }
+    else { if sg: g.a.slt(T2, A0, T0) else: g.a.sltu(T2, A0, T0) }
+   g.a.bcc(BR_EQ, T2, ZERO, 2); g.a.mv(T0, A0); st_loc_from(g, T0, lid, tt); return
+  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
+  rv64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mv(T0, A0)
+  ld_loc_to(g, A0, lid, tt); rv64_expr.emit_bin_op(g, bop, tt); st_loc(g, lid, tt); return
  rv64_expr.emit_addr(g, st.a); aslot = alloc_tmp(g, 8, 8); st_w_fp(g, A0, aslot)
  if st.b == AO_SET:
   if is_scalar(g.sm, tt) { rv64_expr.emit_coerce(g, st.c, tt, 0); ld_w_fp(g, T0, aslot); st_sc_addr(g, A0, T0, tt) }
@@ -196,14 +226,14 @@ _emit_assign(g *RGen, sid uint, st Stmt, si StmtInfo):
 
 _emit_invs(g *RGen, st Stmt):
  if g.release || st.f == 0: return
- for q..st.f { m = g.tcur; j_ok = _emit_cond_br(g, g.sm.ctx.ids[st.e + q], true); call_trap(g, 6); g.a.patch_j_here(j_ok); reset_tmp(g, m) }
+ for q..st.f { m = g.tcur; use brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, g.sm.ctx.ids[st.e + q], true, &brs); call_trap(g, 6); for j in brs: g.a.patch_j_here(j); reset_tmp(g, m) }
 
 _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
  top = g.a.pos(); mc = g.tcur
  if !st.flag:
-  _emit_invs(g, st); j_end = _emit_cond_br(g, st.a, false)
+  _emit_invs(g, st); use end_brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, st.a, false, &end_brs)
   reset_tmp(g, mc); push_loop(g); emit_block(g, st.b, st.c); patch_cont(g)
-  g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g); return
+  g.a.j_pos(top); for j in end_brs { g.a.patch_j_here(j) }; pop_loop(g); return
  ct = g.sm.einfo[st.a].ty; rv64_expr.emit_val(g, st.a, 0)
  cslot = alloc_tmp(g, 8, 8); st_w_fp(g, A0, cslot)
  _emit_truthy(g, ct); j_end = g.a.b_fwd(BR_EQ, A0, ZERO)
@@ -215,39 +245,66 @@ _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
 
 // Header transfers still target the enclosing loop. A rejected value skips both invariants.
 _emit_for_body(g *RGen, st Stmt, filter uint):
- skip = NO
- if filter != NO:
-  m = g.tcur
-  skip = _emit_cond_br(g, filter, false)
-  reset_tmp(g, m)
+ use skips = vec.with_cap<uint>(4)
+ if filter != NO { m = g.tcur; rv64_opt.emit_br_list(g, filter, false, &skips); reset_tmp(g, m) }
  push_loop(g); _emit_invs(g, st)
  emit_block(g, st.c, st.d); patch_cont(g)
  _emit_invs(g, st)
- if skip != NO: g.a.patch_j_here(skip)
+ for j in skips: g.a.patch_j_here(j)
 
 _emit_for_range(g *RGen, st Stmt, si StmtInfo):
- lid = si.var_id; ioff = g.loc_off[lid]
+ lid = si.var_id; ri = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
  rv64_expr.emit_coerce(g, st.a, T_U64, 0); st_loc(g, lid, T_U64)
- bslot = alloc_tmp(g, 8, 8); rv64_expr.emit_coerce(g, st.b, T_U64, 0); st_w_fp(g, A0, bslot)
+ cb = bk_util.const_u64(g.sm, st.b); rb = 0; bslot = 0
+ if !cb.ok:
+  bl = if g.sm.ctx.exprs[st.b].kind == EK_IDENT && g.sm.einfo[st.b].rk == RK_LOCAL: g.sm.einfo[st.b].r1 else: NO
+  if bl != NO && bl != lid && g.loc_reg[bl] != 0 && g.sm.einfo[st.b].ty == T_U64 && drop_plan.expr_acts(g.sm, st.b).1 == 0 && !rv64_opt_mut(g.sm, bl, st, g.release):
+   rb = g.loc_reg[bl]
+  else { bslot = alloc_tmp(g, 8, 8); rv64_expr.emit_coerce(g, st.b, T_U64, 0); st_w_fp(g, A0, bslot) }
  if st.flag:
-  ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_end = g.a.b_fwd(BR_LTU, T0, A0); body = g.a.pos()
+  ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+  br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
+  j_end = g.a.b_fwd(BR_LTU, br, ir); body = g.a.pos()
   _emit_for_body(g, st, st.filter)
-  ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_done = g.a.b_fwd(BR_GEU, A0, T0)
-  g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
+  ir2 = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+  br2 = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
+  j_done = g.a.b_fwd(BR_GEU, ir2, br2)
+  g.a.addi(ir2, ir2, 1); if ri == 0: st_loc_from(g, ir2, lid, T_U64)
+  g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
+ if st.filter == NO && (g.release || st.f == 0):
+  ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+  br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
+  j_end = g.a.b_fwd(BR_GEU, ir, br); push_loop(g); body = g.a.pos()
+  emit_block(g, st.c, st.d); patch_cont(g)
+  ir2 = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+  g.a.addi(ir2, ir2, 1); if ri == 0: st_loc_from(g, ir2, lid, T_U64)
+  br2 = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
+  g.a.b_pos(BR_LTU, ir2, br2, body); g.a.patch_j_here(j_end); pop_loop(g); return
  top = g.a.pos()
  if st.filter == NO { push_loop(g); _emit_invs(g, st) }
- ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_end = g.a.b_fwd(BR_GEU, A0, T0)
+ ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+ br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
+ j_end = g.a.b_fwd(BR_GEU, ir, br)
  if st.filter == NO { emit_block(g, st.c, st.d); patch_cont(g) }
  else: _emit_for_body(g, st, st.filter)
- ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
+ ir2 = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
+ g.a.addi(ir2, ir2, 1); if ri == 0: st_loc_from(g, ir2, lid, T_U64)
+ g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
+
+rv64_opt_mut(sm *Sema, lid uint, st Stmt, release bool) bool:
+ if !release && st.f > 0: return true
+ (st.filter != NO && rv_reg.has_blk_expr(sm, st.filter)) || rv_reg.loc_mutated_in_stmts(sm, lid, st.c, st.d)
 
 _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
  islot = if ity.kind == K_PTR: alloc_tmp(g, 16, 8) else: alloc_tmp_ty(g, it_ty)
  if ity.kind == K_PTR { rv64_expr.emit_val(g, st.a, 0); ld_fat_pair(&g.a, T0, T1, A0); st_w_fp(g, T0, islot); st_w_fp(g, T1, islot - 8) }
  else: rv64_expr.emit_val(g, st.a, islot)
- ioff = if st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 8, 8)
- g.a.li(A0, 0); st_w_fp(g, A0, ioff); esz = g.sm.ty_size(si.var_ty); top = g.a.pos(); ld_w_fp(g, A0, ioff)
+ iri = if st.flag && si.var2_id < g.loc_reg.len: g.loc_reg[si.var2_id] else: 0
+ ioff = if iri != 0: 0 elif st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 8, 8)
+ if iri != 0: g.a.li(iri, 0) else: st_w_fp(g, ZERO, ioff)
+ esz = g.sm.ty_size(si.var_ty); top = g.a.pos()
+ if iri != 0: g.a.mv(A0, iri) else: ld_w_fp(g, A0, ioff)
  if ity.kind == K_ARRAY: g.a.li(T0, ity.b) else: ld_w_fp(g, T0, islot - 8)
  j_end = g.a.b_fwd(BR_GEU, A0, T0)
  if ity.kind == K_ARRAY: fp_addr(g, T0, islot) else: ld_w_fp(g, T0, islot)
@@ -255,13 +312,15 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  if is_scalar(g.sm, si.var_ty) { ld_sc_addr(g, A0, A0, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
  else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
  _emit_for_body(g, st, st.b)
- ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
+ if iri != 0: g.a.addi(iri, iri, 1) else { ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff) }
+ g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
 _emit_if_arm(g *RGen, cond, bs, bn, rslot, rty, m uint, has_bind, more bool, br_k, br_id, bid, bty uint, ends *Vec<uint>):
  if !has_bind:
-  jn = _emit_cond_br(g, cond, false); reset_tmp(g, m); emit_block_val(g, bs, bn, rslot, rty)
+  use jns = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, cond, false, &jns); reset_tmp(g, m); emit_block_val(g, bs, bn, rslot, rty)
   if more: ends.push(g.a.j_fwd())
-  g.a.patch_j_here(jn); return
+  for j in jns: g.a.patch_j_here(j)
+  return
  ct = g.sm.einfo[cond].ty; rv64_expr.emit_val(g, cond, 0); cs = alloc_tmp(g, 8, 8); st_w_fp(g, A0, cs)
  _emit_truthy(g, ct); jn = g.a.b_fwd(BR_EQ, A0, ZERO)
  b0 = g.clean.len; ba = drop_plan.branch_act(g.sm, br_k, br_id); if ba != NO { set_drop_flag(g, ba, 0) }
@@ -312,7 +371,7 @@ _pat_branch(g *RGen, sslot, sty, pid uint, tagged, hit bool) uint:
  pt = g.sm.ctx.pats[pid]; k = pt.kind
  if k == PK_WILD: return if hit: g.a.j_fwd() else: NO
  if k == PK_RANGE:
-  lo_u, span_u, md = fstr.pat_range_bounds(pt, g.sm.is_signed(sty))
+  lo_u, span_u, md = pt.range_bounds(g.sm.is_signed(sty))
   if md != 1: return if (md == 2) == hit: g.a.j_fwd() else: NO
   ld_fp_sc(g, A0, sslot, sty); if lo_u != 0 { g.a.li(T0, lo_u); g.a.sub(A0, A0, T0) }
   g.a.li(T0, span_u); return g.a.b_fwd(if hit: BR_GEU else: BR_LTU, T0, A0)

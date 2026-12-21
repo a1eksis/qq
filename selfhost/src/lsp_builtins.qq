@@ -1,0 +1,122 @@
+/// Editor metadata for callable built-ins. Resolution and effects come from the checker.
+import ast.*
+import tys.*
+
+struct Info: name,params,ret,summary str
+
+info(bid uint,cast str="") Info:
+ match bid:
+  BI_SIZEOF: Info{"sizeof" "T or value" "uint" "Size of a type or value in bytes, including padding."}
+  BI_ALIGNOF: Info{"alignof" "T or value" "uint" "Required alignment in bytes."}
+  BI_CAST: Info{cast "value" cast "Convert to the named scalar type, like `value as T`."}
+  BI_LOAD: Info{"load" "ptr const *T" "T" "Read one value through a pointer."}
+  BI_STORE: Info{"store" "ptr *T, value T" "" "Write one value through a mutable pointer."}
+  BI_MEMZERO: Info{"memzero" "dst *T, n uint" "" "Clear n bytes starting at dst."}
+  BI_MEMCPY: Info{"memcpy" "dst *T, src const *U, n uint" "" "Copy n bytes between non-overlapping regions."}
+  BI_PUTS: Info{"puts" "s str" "" "Write a line to stdout, including the trailing newline."}
+  BI_EPUTS: Info{"eputs" "s str" "" "Write a line to stderr, including the trailing newline."}
+  BI_PRINT_U: Info{"print_u" "x uint" "" "Print an unsigned decimal integer and a newline."}
+  BI_PRINT_I: Info{"print_i" "x int" "" "Print a signed decimal integer and a newline."}
+  BI_PRINT_F: Info{"print_f" "x f64" "" "Print a floating-point value and a newline."}
+  BI_ALLOC: Info{"alloc" "n uint" "*byte" "Allocate n bytes. Release the result with free."}
+  BI_REALLOC: Info{"realloc" "ptr *T, n uint" "*byte" "Resize an allocation to n bytes. Use the returned pointer from now on."}
+  BI_FREE: Info{"free" "ptr *T" "" "Release an allocation and invalidate its views."}
+  BI_WRITE_FD: Info{"write_fd" "fd int, buf const *byte, n uint" "int" "Write up to n bytes. Returns the count or a negative error."}
+  BI_READ_FD: Info{"read_fd" "fd int, buf *byte, n uint" "int" "Read up to n bytes. Returns the count, zero at EOF or a negative error."}
+  BI_OPEN_FD: Info{"open_fd" "path str, flags uint, mode uint" "int" "Open a file and return its descriptor or a negative error."}
+  BI_CLOSE_FD: Info{"close_fd" "fd int" "int" "Close a file or socket descriptor. Returns zero on success."}
+  BI_FILE_SIZE: Info{"file_size" "fd int" "int" "File length in bytes, or a negative error. Leaves the offset unchanged."}
+  BI_FILE_EXISTS: Info{"file_exists" "path str" "bool" "Check whether the path exists."}
+  BI_REMOVE_FILE: Info{"remove_file" "path str" "int" "Remove a file. Returns zero on success."}
+  BI_MKDIR: Info{"mkdir" "path str" "int" "Create one directory. Use fs.mkdir_all to create parents."}
+  BI_CHMOD_EXEC: Info{"chmod_exec" "path str" "int" "Make a file executable. Returns zero on success."}
+  BI_ARGS_LEN: Info{"args_len" "" "uint" "Number of command-line arguments, including the program name."}
+  BI_ARG: Info{"arg" "i uint" "str" "Read argument i. Index zero names the program."}
+  BI_RUN_PROC: Info{"run_proc" "ptrs *uint, lens *uint, argc uint" "int" "Run a program with explicit arguments. Returns its exit status or -1."}
+  BI_GETENV: Info{"getenv" "name str" "?str" "Read an environment variable. An empty value is distinct from a missing name."}
+  BI_CLOCK_NS: Info{"clock_ns" "" "uint" "Monotonic nanoseconds for measuring elapsed time."}
+  BI_EXIT: Info{"exit" "code uint" "" "Terminate the process with this exit status."}
+  BI_ASSERT: Info{"assert" "cond bool" "" "Trap if the condition is false."}
+  BI_TRAP: Info{"trap" "" "" "Stop execution immediately with a trap."}
+  BI_ALIGN_UP: Info{"align_up" "x uint, alignment uint" "uint" "Round x up to a multiple of a power-of-two alignment."}
+  BI_PATH_KIND: Info{"sys_path_kind" "path str" "int" "Classify a path without following symlinks. See fs.PK_FILE and related constants."}
+  BI_READ_DIR: Info{"sys_read_dir" "path str" "?str" "Return allocated NUL-separated entry names. Prefer fs.list_dir for automatic cleanup."}
+  BI_RENAME: Info{"sys_rename" "from str, to str" "int" "Rename a path. Returns zero on success."}
+  BI_REMOVE_DIR: Info{"sys_rmdir" "path str" "int" "Remove an empty directory. Returns zero on success."}
+  BI_REALPATH: Info{"sys_realpath" "path str" "?str" "Resolve an existing path to an allocated absolute path."}
+  BI_GETPID: Info{"sys_getpid" "" "uint" "Current process ID."}
+  BI_AT_LOAD: Info{"atomic_load" "ptr *uint" "uint" "Read a 64-bit value with sequential consistency."}
+  BI_AT_STORE: Info{"atomic_store" "ptr *uint, value uint" "" "Store a 64-bit value with sequential consistency."}
+  BI_AT_ADD: Info{"atomic_add" "ptr *uint, delta uint" "uint" "Atomically add delta and return the previous value."}
+  BI_AT_SUB: Info{"atomic_sub" "ptr *uint, delta uint" "uint" "Atomically subtract delta and return the previous value."}
+  BI_AT_XCHG: Info{"atomic_xchg" "ptr *uint, value uint" "uint" "Atomically replace the value and return the previous one."}
+  BI_AT_CAS: Info{"atomic_cas" "ptr *uint, expected uint, desired uint" "uint" "Store desired only if the value equals expected. Returns the observed value."}
+  BI_TH_SPAWN: Info{"thread_spawn" "entry fn(uint), arg uint" "uint" "Start a thread running entry(arg). Join the returned handle with thread_join."}
+  BI_TH_JOIN: Info{"thread_join" "thread uint" "int" "Wait for a thread to finish and release its handle."}
+  BI_SLEEP_NS: Info{"sleep_ns" "ns uint" "" "Suspend the current thread for the requested nanoseconds."}
+  BI_CPU_COUNT: Info{"cpu_count" "" "uint" "Number of logical processors reported by the host."}
+  BI_MU_NEW: Info{"mutex_new" "" "uint" "Create a mutex handle. Release it with mutex_free."}
+  BI_MU_FREE: Info{"mutex_free" "mutex uint" "" "Destroy an unlocked mutex once no thread can use it."}
+  BI_MU_LOCK: Info{"mutex_lock" "mutex uint" "" "Wait for the mutex and acquire it."}
+  BI_MU_UNLOCK: Info{"mutex_unlock" "mutex uint" "" "Release a mutex held by the current thread."}
+  BI_CV_NEW: Info{"cond_new" "" "uint" "Create a condition variable. Release it with cond_free."}
+  BI_CV_FREE: Info{"cond_free" "cond uint" "" "Destroy a condition variable once all waiters have left."}
+  BI_CV_WAIT: Info{"cond_wait" "cond uint, mutex uint" "" "Release the mutex while waiting, then reacquire it. Recheck the predicate."}
+  BI_CV_SIG: Info{"cond_signal" "cond uint" "" "Wake one thread waiting on the condition."}
+  BI_CV_BCAST: Info{"cond_broadcast" "cond uint" "" "Wake all threads waiting on the condition."}
+  BI_TCP_LISTEN: Info{"tcp_listen" "host str, port uint" "int" "Listen for TCP connections. Port zero asks the OS to pick a port."}
+  BI_TCP_PORT: Info{"tcp_local_port" "fd int" "int" "Read the bound TCP port, or a negative error."}
+  BI_TCP_ACCEPT: Info{"tcp_accept" "fd int" "int" "Accept one connection and return its descriptor or a negative error."}
+  BI_TCP_CONN: Info{"tcp_connect" "host str, port uint, write_first bool = false, timeout_ms int = 0" "int" "Connect to a TCP peer. A positive timeout bounds the eager handshake after name resolution."}
+  BI_FD_NB: Info{"fd_set_nonblock" "fd int, enabled bool" "int" "Toggle nonblocking I/O. Returns zero on success."}
+  BI_POLL: Info{"poll_fds" "fds *int, events *uint, ready *uint, count uint, timeout_ms int" "int" "Fill ready with event masks. Returns the number ready, zero on timeout or a negative error."}
+  BI_CRC32_U8: Info{"crc32_u8" "crc word, value byte" "word" "Update an IEEE CRC-32 accumulator with one byte."}
+  BI_CRC32_U32: Info{"crc32_u32" "crc word, value word" "word" "Update an IEEE CRC-32 accumulator with four bytes, low byte first."}
+  BI_CRC32_U64: Info{"crc32_u64" "crc word, value uint" "word" "Update an IEEE CRC-32 accumulator with eight bytes, low byte first."}
+  BI_POPCNT: Info{"popcnt" "x uint" "uint" "Count the set bits in x."}
+  BI_CLZ: Info{"clz" "x uint" "uint" "Count leading zero bits. Returns 64 for zero."}
+  BI_CTZ: Info{"ctz" "x uint" "uint" "Count trailing zero bits. Returns 64 for zero."}
+  BI_BSWAP32: Info{"bswap32" "x word" "word" "Reverse the four bytes of a 32-bit word."}
+  BI_BSWAP64: Info{"bswap64" "x uint" "uint" "Reverse the eight bytes of a 64-bit integer."}
+  BI_SYS_RANDOM: Info{"sys_random" "buf *byte, n uint" "int" "Fill n bytes from the system random source. A negative result signals failure."}
+  BI_ASM_U32: Info{"asm_u32" "instruction word" "" "Emit one compile-time instruction word on a supported target."}
+  BI_SHA256_BLOCK: Info{"sha256_block" "state *word, block const *byte" "" "Update eight SHA-256 state words with one 64-byte block."}
+  BI_DROP_VAL: Info{"drop_val" "ptr *T" "" "Run cleanup for the pointed-to value before replacing it."}
+  BI_UMULH: Info{"umulh" "a uint, b uint" "uint" "High 64 bits of the unsigned 128-bit product."}
+  BI_UNIX_MS: Info{"sys_unix_ms" "" "int" "Wall-clock milliseconds since the Unix epoch, or -1 when unavailable."}
+  _: Info{}
+
+Info.label(bid uint,out *Buf) uses alloc:
+ out.push(name);out.push_byte('(');out.push(params);out.push_byte(')')
+ if ret.len>0 {out.push_byte(' ');out.push(ret)}
+ effects=pkg_audit.builtin_effects(bid)
+ if effects!=0 {out.push(" uses ");sigs.push_eff(out,effects,' ')}
+
+// Recovery has a parsed callee but may lack type information. Never steal a binding.
+resolve(sm *Sema,root,key uint) uint uses alloc mem:
+ if key<sm.einfo.len:
+  ci=sm.einfo[key]
+  if ci.rk==RK_BUILTIN: return ci.r1
+  if ci.rk!=RK_NONE: return 0
+ ctx=sm.ctx;cal=ctx.exprs[key]
+ if cal.kind!=EK_IDENT||ctx.errs==0: return 0
+ bid=builtin_id(cal.s)
+ if bid==0||lsp_complete.shadowed(sm,root,key,cal.s): return 0
+ m=ctx.mods[root]
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.name==cal.s&&d.kind!=DK_TEST: return 0
+ for i..m.imp_n:
+  if sym.exposes(ctx,ctx.imports[m.imp_s+i],cal.s): return 0
+ bid
+
+at(sm *Sema,root uint,word str) uint uses alloc mem:
+ if builtin_id(word)==0&&scalar_by_name(word)==NO: return 0
+ ctx=sm.ctx
+ if root>=ctx.mods.len: return 0
+ m=ctx.mods[root]
+ for i..ctx.exprs.len:
+  e=&ctx.exprs[i]
+  if e.file!=m.file||e.kind!=EK_CALL||e.a>=ctx.exprs.len: continue
+  if ctx.exprs[e.a].s.ptr==word.ptr: return resolve(sm,root,e.a)
+ 0

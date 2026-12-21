@@ -187,16 +187,16 @@ has_sink_bb_cand(wp *word, body, tot uint) bool:
  trust:
   for k in body..tot:
    w = wp[k] as uint; if w == 0: continue
+   if kc_m == 0 { hi = w >> 24; if hi != 0xb2 && (hi & 0x7f) != 0x1e: continue; if (w & 0xff8003e0) == 0xb20003e0 || (w & 0x7fbffc00) == 0x1e260000 { rd = w & 31; if rd < 29: kc_m = 1 << rd }; continue }
    if w == 0xd503201f || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xff9ffc1f) == 0xd61f0000 { kc_m = 0; continue }
    if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000:
     if (w & 0x7c000000) == 0x34000000 && (w & 31) < 29: kc_m &= ~(1 << (w & 31))
     if kc_m != 0: return true
     continue
    if (w & 0xff8003e0) == 0xb20003e0 || (w & 0x7fbffc00) == 0x1e260000 { rd = w & 31; if rd < 29: kc_m |= 1 << rd; continue }
-   if kc_m != 0:
-    if (w & 0xff800000) == 0xb2000000 && (w & 31) == ((w >> 5) & 31) && ((kc_m >> (w & 31)) & 1) != 0: continue
-    if (((kc_m >> (w & 31)) | (kc_m >> ((w >> 5) & 31)) | (kc_m >> ((w >> 16) & 31)) | (kc_m >> ((w >> 10) & 31))) & 1) != 0:
-     ud = cls9_gpr(w); if ud != 0xffffffff: kc_m &= ~((ud | (ud >> 32)) & 0x1fffffff)
+   if (w & 0xff800000) == 0xb2000000 && (w & 31) == ((w >> 5) & 31) && ((kc_m >> (w & 31)) & 1) != 0: continue
+   if (((kc_m >> (w & 31)) | (kc_m >> ((w >> 5) & 31)) | (kc_m >> ((w >> 16) & 31)) | (kc_m >> ((w >> 10) & 31))) & 1) != 0:
+    ud = cls9_gpr(w); if ud != 0xffffffff: kc_m &= ~((ud | (ud >> 32)) & 0x1fffffff)
  false
 
 /// Emits optimal `cset` / `csinc` / `csel xzr` / `csel` for pure scalar `if c: te else: ee` into `rd`.
@@ -252,7 +252,7 @@ peep_p2_extra(wp *word, tp *uint, tot, moff, i, w1 uint, ret_x1 bool) uint:
    k = (w1 >> 16) & 63; rn = (w1 >> 5) & 31; rd2 = w2 & 31
    if k > 0 && rn < 31 && rd2 < 31 && ((w2 >> 5) & 31) == rd:
     bw = if (w2 & 0xffff0000) == 0x92400000: ((w2 >> 10) & 63) + 1 elif (w2 & 0xfffffc00) == 0x53001c00: 8 elif (w2 & 0xfffffc00) == 0x53003c00: 16 else: 0
-    if bw > 0 && (rd2 == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1) || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
+    if bw > 0 && (rd2 == rd || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
      wp[j] = (if k + bw < 64: 0xd3400000 | (k << 16) | ((k + bw - 1) << 10) | (rn << 5) | rd2 else: (w1 & 0xffffffe0) | rd2) as word
      wp[i] = 0; if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[j >> 6] |= 1 << (j & 63); if moff != 0: tp[moff + (j >> 6)] |= 1 << (j & 63) }
      return j
@@ -260,14 +260,14 @@ peep_p2_extra(wp *word, tp *uint, tot, moff, i, w1 uint, ret_x1 bool) uint:
    rm = (w1 >> 16) & 31; rd2 = w2 & 31; rn2 = (w2 >> 5) & 31; rm2 = (w2 >> 16) & 31
    if rm < 31 && rd2 < 31 && ((w2 & 0x9fe0fc00) == 0x8a000000):
     base = if rm2 == rd && rn2 != rd: rn2 elif rn2 == rd && rm2 != rd: rm2 else: 31
-    if base < 31 && (rd2 == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1) || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
+    if base < 31 && (rd2 == rd || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
      wp[j] = ((w2 & 0xff000000) | 0x00200000 | (rm << 16) | (base << 5) | rd2) as word
      wp[i] = 0; if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[j >> 6] |= 1 << (j & 63); if moff != 0: tp[moff + (j >> 6)] |= 1 << (j & 63) }
      return j
   elif hi == 0xd2 && (w1 & 0xffffffe0) == 0xd2800000:
    if (w2 & 0x3fa0ec00) == 0x38206800 && ((w2 >> 16) & 31) == rd:
     rn2 = (w2 >> 5) & 31; rt = w2 & 31; is_ld = (w2 & 0x00400000) != 0
-    if rn2 < 31 && rn2 != rd && (is_ld || rt != rd) && ((is_ld && rt == rd) || peep_reg_dead(wp, tp, tot, j, rd, ret_x1) || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
+    if rn2 < 31 && rn2 != rd && (is_ld || rt != rd) && ((is_ld && rt == rd) || a64_opt9.gpr_dead9(wp, tp, tot, j + 1, rd, ret_x1)):
      wp[j] = ((w2 & 0xc0400000) | 0x39000000 | (rn2 << 5) | rt) as word
      wp[i] = 0; if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[j >> 6] |= 1 << (j & 63); if moff != 0: tp[moff + (j >> 6)] |= 1 << (j & 63) }
      return j
@@ -323,6 +323,7 @@ emit_combine_base(g *AGen, brk, br1, br2, bkind, bty, ilid, min_d, nl uint, any_
 try_emit_store_combine(g *AGen, s, i, n uint) uint uses alloc mem:
  if i + 3 >= n: return 0
  sm = g.sm; l0 = _parse_store_lane(sm, sm.ctx.ids[s + i]); if !l0.ok: return 0
+ if l0.bkind != K_ARRAY && (l0.brk == RK_SELF_FIELD || g.loc_nopin[l0.vlid] != 0 || (l0.ilid != NO && g.loc_nopin[l0.ilid] != 0) || (if l0.bkind == K_PTR: g.loc_nopin[l0.br1] != 0 else: (g.loc_nopin[l0.br1] & 2) != 0)): return 0
  nl_try = if i + 8 <= n && sm.tys[l0.vty].a == 64: 8 else: 4
  while nl_try >= 4:
   deltas uint[8]; lanes uint[8]; deltas[0] = l0.delta; lanes[0] = l0.lane; min_d = l0.delta

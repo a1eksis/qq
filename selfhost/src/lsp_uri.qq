@@ -1,0 +1,42 @@
+/// Convert local file URIs without resolving paths or touching the filesystem.
+import std/str; import std/url
+
+_local(path str,win bool) bool:
+ if !str.is_utf8(path) || str.contains(path,"\x00"): return false
+ if win: return source_path.volume(path)==2 && !str.contains(path,"\\")
+ str.starts_with(path,"/") && !str.starts_with(path,"//")
+
+/// Leave out empty for virtual documents, remote authorities or malformed URIs.
+decode(uri str,out *str.Buf,win bool=false) bool uses alloc:
+ out.clear()
+ if uri.len<6 || !str.eq_ignore_ascii(uri[..5],"file:"): return false
+ raw=uri[5..]
+ if str.starts_with(raw,"//"):
+  raw=raw[2..]
+  slash=str.index_of_byte(raw,'/') else return false
+  if slash!=0 && !str.eq_ignore_ascii(raw[..slash],"localhost"): return false
+  raw=raw[slash..]
+ if raw[0]!='/': return false
+ for c in raw: if c<=' ' || c==127 || c in '?','#','\\': return false
+ decoded=url.decode(raw) !badurl: return false
+ path=decoded.as_str()
+ if win: path=path[1..]
+ if !_local(path,win): return false
+ out.push(path)
+ true
+
+/// Encode a loader path. A literal plus is a path character, never a space.
+encode(path str,out *str.Buf,win bool=false) bool uses alloc:
+ out.clear()
+ if !_local(path,win): return false
+ out.push("file://")
+ i=0
+ if win { out.push_byte('/'); out.push(path[..2]); i=2 }
+ while i<path.len:
+  if path[i] in '/','+' { out.push_byte(path[i]); i++; continue }
+  j=i+1
+  while j<path.len && !(path[j] in '/','+'): j++
+  part=url.encode(path[i..j])
+  out.push_buf(&part)
+  i=j
+ true

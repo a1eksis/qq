@@ -54,3 +54,67 @@ _filter_marks(sm *tys.Sema) uses alloc mem io:
  for i..marks.len:
   ex=sm.ctx.exprs[i]
   assert(marks[i]==(ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV && ex.line==4))
+
+test "an early return leaves only the false path and a live elif joins its else":
+ src="f(n,d,x uint) uint:\n if d==0: return n/2\n elif d<1: return n/3\n if d==0: return n/4\n elif n>0 && d/n>1: d=x\n else: x=n/d\n x/d+x/n\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="branches.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"branches",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _branch_marks(&sm)
+
+_branch_marks(sm *tys.Sema) uses alloc mem io:
+ r=verify.run_verify(sm.ctx,sm,verify.VerOpts{counts_only=true})
+ assert(r.proved==3 && r.unknown==2 && r.disproved==0)
+ use live=vec.new<bool>()
+ use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ assert(marks.len==sm.ctx.exprs.len)
+ // Lines 3 and 4 are dead. Only the elif knows n>0 and only the else keeps d>0.
+ divs=0
+ for i..marks.len:
+  ex=sm.ctx.exprs[i]
+  div=ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV
+  if div: divs++
+  assert(marks[i]==(div && (ex.line in 2,5,6)))
+ assert(divs==7)
+
+test "a deferred field write keeps the direct sibling proof across the join":
+ src="struct Part: n uint\nstruct Meter: d,ticks uint, part Part\nMeter.score(ok bool) uint:\n if d==0 || part.n==0: return 0\n if ok:\n  defer { ticks++; _=10/d }\n  _=10/part.n\n _=10/d\n 10/part.n\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="fields.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"fields",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _field_defer_marks(&sm)
+
+_field_defer_marks(sm *tys.Sema) uses alloc mem io:
+ // The observer checks the defer in a fresh environment. At block exit
+ // the write keeps d, but nested part.n is conservatively forgotten.
+ r=verify.run_verify(sm.ctx,sm,verify.VerOpts{counts_only=true})
+ assert(r.proved==2 && r.unknown==2 && r.disproved==0)
+ use live=vec.new<bool>()
+ use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ assert(marks.len==sm.ctx.exprs.len)
+ for i..marks.len:
+  ex=sm.ctx.exprs[i]
+  assert(marks[i]==(ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV && (ex.line in 7,8)))
+
+test "an index with no surviving if or match arm retains both division checks":
+ src="entry(s []uint,z uint,b bool) uint:\n if z==0: return s[if b: 1/z else: 2/z]\n 0\n\nother(s []uint,z uint,b bool) uint:\n if z==0: return s[match b { true => 1/z, false => 2/z }]\n 0\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="joins.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"joins",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _exit_marks(&sm)
+
+_exit_marks(sm *tys.Sema) uses alloc mem io:
+ r=verify.run_verify(sm.ctx,sm,verify.VerOpts{counts_only=true})
+ assert(r.proved==0 && r.unknown==4 && r.disproved==0)
+ use live=vec.new<bool>()
+ use marks=verify.compute_elidable_live(sm.ctx,sm,&live,false,false)
+ assert(marks.len==0)

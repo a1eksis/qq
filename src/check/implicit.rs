@@ -41,7 +41,7 @@ pub(crate) struct Owner {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Temp { Pending, Discard }
+pub(crate) enum Temp { Pending, Deref, Discard }
 
 #[derive(Default)]
 pub(crate) struct Plans {
@@ -61,6 +61,8 @@ pub(super) struct Locals {
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
     pub pointees: FxMap<VarId, VarId>,
+    pub guard_views: Vec<(VarId, VarId)>,
+    pub string_records: FxMap<VarId, VarId>,
     pub proof_uses: usize,
     pub conditional: bool,
     pub arm: Option<Arm>,
@@ -207,19 +209,30 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> (VarId, OwnerPair) {
+    pub(super) fn bind_condition(
+        &mut self, arena: &Arena, id: ExprId, (name, esc, alias): (&str, bool, bool),
+        sum: &SafetySummaries, sc: &mut SCtx, st: &mut State,
+    ) -> VarId {
         let ty = self.expr_ty[id.0 as usize];
         // Resolve the source before shadowing it in "if x=x".
         let mut owners = self.expr_owners(arena, id, sum, sc, st);
         let var = sc.intern_vid((4, id.0), name);
+        self.bind_string_child(sum, sc, var, id);
         let payload = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
             .filter(|&inner| sum.is_owning_ty(&self.types, inner));
+        let mut view = None;
         if payload.is_some() && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
             && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
-            // Match the roots of p=&row.item followed by if x=*p.
-            if matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.is_escape_expr_ty(id) {
+            // The payload borrows its slot even when it owns just an integer handle.
+            let field = matches!(arena.get_expr(id).0, Expr::Field { .. });
+            if field || owners.0.is_empty() {
                 self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0);
             }
+            // A direct scalar write to this exact row cannot replace its optional field.
+            if field && !self.is_escape_expr_ty(id)
+                && let Some(ExprRes::Local(n)) = self.expr_res.get(&p) && let Some(v) = sc.lookup(n)
+                && let Some((root, _)) = self.close_pointee(sc, st, v, self.expr_ty[p.0 as usize])
+                && owners.0.contains(&root) { view = Some(root); }
             sc.match_owners.push((var, true));
         } else {
             self.check_const_value(arena, id, None, sum, sc);
@@ -229,7 +242,9 @@ impl Checker<'_> {
             }
         }
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
-        (var, owners)
+        st.bind(var, esc, alias, owners);
+        if let Some(root) = view { st.fields.insert((var, root), super::safety::cursor::VIEW); }
+        var
     }
 
     pub(super) fn arm_call(&mut self, arena: &Arena, place: ExprId, id: ExprId, sc: &SCtx, st: &mut State) {
@@ -268,7 +283,7 @@ impl Checker<'_> {
         if bits & LIVE != 0 {
             self.check_cleanup_borrow(arena, sc, st, v, ty, target, span, sum, false);
             if own.0.contains(&v) || own.1.contains(&v) {
-                self.emit_e130(sc, target.0, span, "replacement value borrows from the record being updated".into(), None);
+                self.emit_e130(sc, target.0, span, "replacement value borrows from the record being updated".into(), None, None);
             }
             if self.drops.implicit.owners[idx].method.is_none() {
                 let method = self.lookup_close_fn(ty, span, true);
@@ -297,7 +312,7 @@ impl Checker<'_> {
                              v: VarId, replace: Option<Binding>) {
         if replace.is_some() {
             sc.auto.pointees.remove(&v);
-            sc.splits.forget(v);
+            sc.forget_views(v);
         }
         let Some(bits) = st.live.remove(&v) else { return };
         let idx = sc.auto.ids[&v];
@@ -460,15 +475,8 @@ impl Checker<'_> {
             if matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner)) {
                 self.emit_e123(sc, id, span, msg);
             } else {
-                self.emit_e130(sc, id.0, span, msg, mutation);
+                self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, vid)));
             }
-        }
-    }
-
-    pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
-        if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
-            let owners = self.expr_owners(arena, id, sum, sc, st).0;
-            self.check_live_borrow(sc, st, id, arena.get_expr(id).1, owners.into_iter());
         }
     }
 

@@ -32,7 +32,6 @@ const FONT_5X7 uint[96] = [
 /// Packs RGBA8 color into a little-endian `word` matching Metal/WGSL/Canvas2D layout.
 rgba(r, g, b, a byte) word:
  (r as word) | ((g as word) << 8) | ((b as word) << 16) | ((a as word) << 24)
-
 /// Packs opaque RGB8 color (`a = 255`).
 rgb(r, g, b byte) word: rgba(r, g, b, 255)
 
@@ -60,22 +59,27 @@ struct DrawList:
  clip_sp, clip_over uint
  clip_xy, clip_wh word
 
+/// Starts an empty draw list with space for `cap` primitives.
 draw_list_new(cap uint = 256) DrawList uses alloc:
  DrawList{rects = vec.with_cap<SdfRect>(cap), clip_xy = 0, clip_wh = 0xffff_ffff}
-
+/// Resets the primitives and clip stack while keeping the allocation.
 DrawList.clear():
  rects.clear()
  clip_sp = 0
  clip_over = 0
  clip_xy = 0
  clip_wh = 0xffff_ffff
-
+/// Counts queued primitives, including individual glyphs and shadows.
 DrawList.len() uint: rects.len
+/// Number of primitives the list can hold before growing.
 DrawList.cap() uint: rects.cap
+/// Borrows the live primitives in draw order.
 DrawList.as_rects() []SdfRect: rects.as_slice()
+/// Updates a queued primitive's height if `idx` is in range.
 DrawList.set_height(idx uint, nh f32):
  s = rects.as_slice()
  if idx < s.len: s[idx].h = nh
+/// Releases the storage backing the primitive list.
 DrawList.close() uses alloc: rects.close()
 
 DrawList._sync_clip():
@@ -88,6 +92,7 @@ DrawList._sync_clip():
  clip_xy = _pack16(x0, y0)
  clip_wh = _pack16(cw, ch)
 
+/// Intersects the rectangle with the current clip, up to 16 levels deep.
 DrawList.push_clip(x, y, w, h f32):
  nx0 = x; ny0 = y
  nx1 = x + (if w > 0.0: w else: 0.0)
@@ -100,17 +105,18 @@ DrawList.push_clip(x, y, w, h f32):
   if ny1 > p.y1: ny1 = p.y1
  if clip_sp < 16 { clips[clip_sp] = _Clip{nx0, ny0, nx1, ny1}; clip_sp++; _sync_clip() }
  else: clip_over++
-
+/// Restores the previous clip or does nothing on an empty stack.
 DrawList.pop_clip():
  if clip_over > 0: clip_over--
  elif clip_sp > 0 { clip_sp--; _sync_clip() }
 
+/// Queues a filled rectangle under the current clip.
 DrawList.rect(x, y, w, h f32, fill word) uses alloc:
  rects.push(SdfRect{=x =y =w =h =fill =clip_xy =clip_wh flags=FLAG_RECT})
-
+/// Queues a rounded rectangle with an optional border.
 DrawList.rrect(x, y, w, h, radius f32, fill, border word, border_w f32 = 0.0) uses alloc:
  rects.push(SdfRect{=x =y =w =h =radius =border_w =fill =border =clip_xy =clip_wh flags=FLAG_RECT})
-
+/// Queues a soft shadow for a rounded rectangle.
 DrawList.shadow(x, y, w, h, radius, soft f32, color word) uses alloc:
  rects.push(SdfRect{=x =y =w =h =radius =soft fill=color =clip_xy =clip_wh flags=FLAG_SHADOW})
 
@@ -118,11 +124,12 @@ DrawList.shadow(x, y, w, h, radius, soft f32, color word) uses alloc:
 measure_text(s str, scale f32 = 1.0) f32:
  if s.len == 0: return 0.0
  ((s.len * 6 - 1) as f32) * scale
-
+/// Returns the scaled 5x7 ASCII width without trailing spacing.
 DrawList.measure_text(s str, scale f32 = 1.0) f32:
  if s.len == 0: return 0.0
  ((s.len * 6 - 1) as f32) * scale
 
+/// Queues 5x7 glyphs, advancing over spaces and replacing unsupported bytes with `?`.
 DrawList.text(x, y f32, s str, color word, scale f32 = 1.0) uses alloc:
  if s.len == 0 || !(scale > 0.0) || !(x == x && y == y): return
  adv = 6 * scale
@@ -194,11 +201,13 @@ struct Framebuffer:
  w, h uint
  px vec.Vec<byte>
 
+/// Allocates a zeroed RGBA8 buffer with each dimension limited to 16,384 pixels.
 fb_new(w, h uint) Framebuffer uses alloc:
  assert(w <= 16384 && h <= 16384)
  Framebuffer{=w =h px = vec.zeros<byte>(w * h * 4)}
-
+/// Borrows the writable pixels in row-major RGBA order.
 Framebuffer.as_bytes() []byte: px.as_slice()
+/// Releases the backing pixel buffer.
 Framebuffer.close() uses alloc: px.close()
 
 _fill_span(buf []byte, off, px_cnt uint, tile []byte):
@@ -220,6 +229,7 @@ _clear_buf(s []byte, color word):
  _make_tile(tile[..], (color & 0xff) as byte, ((color >> 8) & 0xff) as byte, ((color >> 16) & 0xff) as byte, ((color >> 24) & 0xff) as byte)
  _fill_span(s, 0, s.len >> 2, tile[..])
 
+/// Fills every pixel with the packed RGBA color.
 Framebuffer.clear(color word):
  _clear_buf(px.as_slice(), color)
 

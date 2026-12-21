@@ -1,0 +1,155 @@
+/// Document outline from the same declarations used by the checker.
+import ast.*
+
+struct Options: tree,extended bool
+
+options(params str) Options:
+ caps=json.obj_get(params,"capabilities") ??""
+ text=json.obj_get(caps,"textDocument") ??""
+ syms=json.obj_get(text,"documentSymbol") ??""
+ kinds=json.obj_get(syms,"symbolKind") ??""
+ Options{tree=(json.obj_get(syms,"hierarchicalDocumentSymbolSupport") ??"")=="true" extended=json.obj_get(kinds,"valueSet")!=none}
+
+// LSP SymbolKind. Older clients only know 1 (File) through 18 (Array).
+_kind(k uint,method,extended bool) uint:
+ match k:
+  DK_CONST: 14
+  DK_GLOBAL: 13
+  DK_STRUCT: if extended: 23 else: 5
+  DK_ENUM,DK_ERRALIAS: 10
+  DK_IFACE: 11
+  _: if method: 6 else: 12
+
+struct Member: name str,kind,line,col uint
+
+_member(c const *Ctx,d Decl,i uint,extended bool) Member:
+ if d.kind==DK_STRUCT:
+  f=c.fields[d.c+i]
+  return Member{f.name 8 f.line f.col}
+ if d.kind==DK_ENUM:
+  v=c.variants[d.c+i]
+  return Member{v.name (if extended: 22 else: 14) v.line v.col}
+ a=c.imethods[d.a+i]
+ Member{a.name 6 a.line a.col}
+
+struct Source: text str,lines sigs.LineIdx,names,spans lsp.Columns
+
+Source.offset(ln,col uint) uint:
+ if ln==0||ln>lines.nlines: return text.len
+ lines.offs[ln-1]+col-1
+
+Source.range(out *Buf,lo,hi uint,sel bool) uses alloc mem:
+ a=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,lo)-1
+ b=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,hi)-1
+ x=lines.offs[a];y=lines.offs[b]
+ cols=if sel: &names else: &spans
+ start=cols.at(text[x..],a,lo-x)
+ end=cols.at(text[y..],b,hi-y)
+ if a==b {lsp_actions.push_range(out,a,start,end);return}
+ out.push(f"{{\"start\":{{\"line\":{a},\"character\":{start}}},\"end\":{{\"line\":{b},\"character\":{end}}}}}")
+
+// Stop before the next declaration, even with several declarations on one line.
+Source.end(lo,limit uint) uint uses mem:
+ hi=str.trim_right(text[..limit]).len
+ while hi>lo:
+  row=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,hi-1)-1
+  at=lines.offs[row]
+  if at<=lo||!str.starts_with(str.trim_left(text[at..hi]),"//"): break
+  hi=str.trim_right(text[..at]).len
+ if hi>lo&&text[hi-1]==';': hi=str.trim_right(text[..hi-1]).len
+ hi
+
+// Parser names borrow their token. Escaped test strings and the keyword .type are exceptions.
+_select(text str,name str,lo,hi uint,test_name bool) (uint,uint):
+ p=(name.ptr as uint)-(text.ptr as uint)
+ if name.len>0&&p>=lo&&p<hi&&name.len<=hi-p: return (p,p+name.len)
+ if test_name:
+  if quote=str.index_of_byte(text[lo..hi],'"'):
+   start=lo+quote+1;i=start
+   while i<hi&&text[i]!='"':
+    if text[i]=='\\': i++
+    i++
+   if start<i&&i<hi: return (start,i)
+  if at=str.find(text[lo..hi],"test"): return (lo+at,lo+at+4)
+ elif name=="type":
+  header=text[lo..hi]
+  if par=str.index_of_byte(header,'('): header=header[..par]
+  if at=str.rfind(header,name): return (lo+at,lo+at+name.len)
+ (lo,lo)
+
+Source.symbol(out *Buf,uri,label,parent str,kind,lo,hi,p,q uint,tree bool) uses alloc mem:
+ out.push("{\"name\":");json.push_str(out,label)
+ out.push(f",\"kind\":{kind}")
+ if tree:
+  out.push(",\"range\":");range(out,lo,hi,false)
+  out.push(",\"selectionRange\":");range(out,p,q,true)
+ else:
+  if parent.len>0 {out.push(",\"containerName\":");json.push_str(out,parent)}
+  out.push(",\"location\":{\"uri\":");json.push_str(out,uri)
+  out.push(",\"range\":");range(out,p,q,true);out.push_byte('}')
+
+outline(c *Ctx,root uint,uri str,opts Options) Buf uses alloc mem:
+ out=Buf{}
+ if root>=c.mods.len {out.push("[]");return out}
+ m=c.mods[root];src=c.files[m.file].src
+ s=Source{text=src lines=sigs.build_lines(src)}
+ label=Buf{};imp=0
+ out.push_byte('[')
+ for i..m.decl_n:
+  d=c.decls[m.decl_s+i]
+  if d.name.len==0&&d.kind!=DK_TEST: continue
+  lo=s.offset(d.line,d.col);limit=src.len
+  if i+1<m.decl_n:
+   next=c.decls[m.decl_s+i+1]
+   limit=s.offset(next.line,next.col)
+  while imp<m.imp_n:
+   im=c.imports[m.imp_s+imp]
+   at=s.offset(im.line,im.col)
+   if at>lo {limit min=at;break}
+   imp++
+  if lo>=limit||limit>src.len: continue
+  hi=s.end(lo,limit)
+  if hi<=lo: continue
+  p,q=_select(src,d.name,lo,hi,d.kind==DK_TEST)
+  recv=if d.kind==DK_FN: c.fndecls[d.a].recv else: ""
+  label.clear()
+  if recv.len>0 {label.push(recv);label.push_byte('.')}
+  if d.kind==DK_TEST {label.push("test ");doc.push_str_lit(d.name,&label)}
+  else: label.push(d.name)
+  // Include immediately attached documentation in the enclosing range.
+  if opts.tree&&d.col==1:
+   ln=d.line
+   while ln>1&&str.starts_with(sigs.get_line(src,&s.lines,ln-1),"///"):
+    ln--
+    lo=s.lines.offs[ln-1]
+  if out.len>1: out.push_byte(',')
+  s.symbol(&out,uri,label.as_str(),"",_kind(d.kind,recv.len>0,opts.extended),lo,hi,p,q,opts.tree)
+  if opts.tree&&d.kind==DK_FN&&c.errs==0:
+   fd=c.fndecls[d.a];label.clear()
+   sigs.push_targs(c,fd.tp_s,fd.tp_n,&label)
+   sigs.fmt_ast_params(c,fd.par_s,fd.par_n,true,&label)
+   if fd.ret!=NO {label.push_byte(' ');sigs.fmt_te_to(c,fd.ret,&label)}
+   if fd.fallible: label.push_byte('!')
+   out.push(",\"detail\":");sigs.push_jstr(&out,label.as_str())
+  n=if d.kind in DK_STRUCT,DK_ENUM: d.d elif d.kind==DK_IFACE: d.b else: 0
+  if !opts.tree: out.push_byte('}')
+  opened=false
+  for j..n:
+   child=_member(c,d,j,opts.extended)
+   at=s.offset(child.line,child.col)
+   if child.name.len==0||at<lo||at>=hi: continue
+   a,b=_select(src,child.name,at,hi,false)
+   if a==b: continue
+   if opts.tree&&!opened: out.push(",\"children\":[")
+   else: out.push_byte(',')
+   opened=true
+   s.symbol(&out,uri,child.name,d.name,child.kind,a,b,a,b,opts.tree)
+   if opts.tree&&d.kind==DK_STRUCT&&c.errs==0:
+    label.clear();sigs.fmt_te_to(c,c.fields[d.c+j].ty,&label)
+    out.push(",\"detail\":");sigs.push_jstr(&out,label.as_str())
+   out.push_byte('}')
+  if opts.tree:
+   if opened: out.push_byte(']')
+   out.push_byte('}')
+ out.push_byte(']')
+ out

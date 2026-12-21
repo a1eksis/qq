@@ -1,0 +1,45 @@
+/// Argument and environment strings on the initial Linux AArch64 stack.
+
+import a64_asm.*; import a64_rt.*
+
+// A present empty value must keep its non-null pointer.
+_return_string(a *Asm) uses alloc:
+ a.mov_reg(1, 0)
+ lp = a.pos()
+ a.ldr_uoff(2, 1, 1, 0); j_end = a.reserve()
+ a.add_imm(1, 1, 1); a.b((lp as int) - (a.pos() as int))
+ a.patch_cbz_here(j_end, 2); a.sub(1, 1, 0); a.ret()
+
+_absent(a *Asm) uses alloc:
+ a.movz(0, 0, 0); a.movz(1, 0, 0); a.ret()
+
+emit_arg(a *Asm, argc_off uint) uint uses alloc:
+ p = a.pos()
+ emit_glob_addr(a, 1, argc_off); a.ldp_off(2, 3, 1, 0)
+ a.cmp(0, 2); j_oob = a.reserve()
+ a.ldr_reg_lsl3(0, 3, 0); _return_string(a)
+ a.patch_cc_here(j_oob, CC_HS); _absent(a)
+ p
+
+emit_getenv(a *Asm, argc_off uint) uint uses alloc:
+ p = a.pos()
+ empty = a.reserve()
+ // X0 and X1 hold the name. The environment starts one pointer past argv[argc].
+ emit_glob_addr(a, 16, argc_off); a.ldp_off(2, 3, 16, 0)
+ a.add_imm(2, 2, 1); a.add_lsl(3, 3, 2, 3)
+ next = a.pos()
+ a.ldr_uoff(4, 3, 8, 0); a.add_imm(3, 3, 8); miss = a.reserve()
+ a.movz(5, 0, 0)
+ key = a.pos()
+ a.ldr_reg_u(6, 4, 5, 1)
+ a.cmp_imm(6, '=' as uint); sep = a.reserve()
+ a.cbz(6, (next as int) - (a.pos() as int))
+ a.cmp(5, 1); a.b_cc(CC_HS, (next as int) - (a.pos() as int))
+ a.ldr_reg_u(7, 0, 5, 1)
+ a.cmp(6, 7); a.b_cc(CC_NE, (next as int) - (a.pos() as int))
+ a.add_imm(5, 5, 1); a.b((key as int) - (a.pos() as int))
+ a.patch_cc_here(sep, CC_EQ)
+ a.cmp(5, 1); a.b_cc(CC_NE, (next as int) - (a.pos() as int))
+ a.add(0, 4, 5); a.add_imm(0, 0, 1); _return_string(a)
+ a.patch_cbz_here(empty, 1); a.patch_cbz_here(miss, 4); _absent(a)
+ p

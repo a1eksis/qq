@@ -2,7 +2,10 @@
 
 import tys.*; import ast.*; import rv_common.*; import rv32_asm.*
 
-emit_epilog(g *RGen) uses alloc { g.epilog_n++; emit_call_fix(&g.a, FX_EPILOG, 0, true) }
+emit_epilog(g *RGen) uses alloc:
+ if g.frameless { g.a.ret(); return }
+ g.epilog_n++; if g.n_saved > g.max_saved { g.max_saved = g.n_saved }
+ p = g.a.reserve(); g.a.add_fix(FX_EPILOG, p, g.n_saved, 0, true)
 
 // --- Public entrypoint ---
 emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
@@ -14,15 +17,20 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
  ef = sm.fns[entry]
  sret_sz = if has_sret(sm, ef.ret): sm.ty_size(ef.ret) else: 0
  init_fix = _emit_raw_entry(&g.a, entry, sret_sz, need_init)
+ raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len
  for fid..sm.fns.len:
-  fp_cur = g.a.pos(); g.fn_pos[fid] = fp_cur
-  if r.fn_live[fid]: _emit_fn(&g, fid)
+  fp_cur = g.a.pos(); fxs = g.a.fixups.len; g.fn_pos[fid] = fp_cur; g.fn_fxs[fid] = fxs
+  if r.fn_live[fid] { _emit_fn(&g, fid); rv_peep.opt_fn(&g.a, fp_cur, fxs) }
+  ep_cur = g.a.pos(); fxe = g.a.fixups.len; g.fn_end[fid] = ep_cur; g.fn_fxe[fid] = fxe
   if g.err.len > 0 { em = g.err; return err_out(em) }
+ init_s = g.a.pos(); init_fxs = g.a.fixups.len
  if need_init:
-  g.init_pos = g.a.pos()
   _emit_init(&g, r.glob_live.as_slice())
   if g.err.len > 0 { em = g.err; return err_out(em) }
-  patch_call_at(&g.a, init_fix, g.init_pos, false)
+  rv_peep.opt_fn(&g.a, init_s, init_fxs)
+ init_e = g.a.pos(); init_fxe = g.a.fixups.len
+ g.init_pos = rv_peep.icf_compact(&g.a, &g.fn_pos, &g.fn_end, &g.fn_fxs, &g.fn_fxe, sm.fns.len, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe)
+ if need_init: patch_call_at(&g.a, init_fix, g.init_pos, false)
  err = ""
  out = _link_raw(&g, &err)
  if err.len > 0: return err_out(err)
@@ -46,11 +54,14 @@ _link_raw(g *RGen, err *str) Buf:
  rpos = vec.with_cap<uint>(RT_COUNT)
  for _..RT_COUNT: rpos.push(NO)
  rv32_call.emit_rt_thunks(a, g.rt_used, &rpos)
- epilog_pos = NO
+ ep_pos uint[12]
  if g.epilog_n > 0:
-  if a.fixups.len > 0 && a.fixups[a.fixups.len - 1].kind == FX_EPILOG && a.fixups[a.fixups.len - 1].idx + 1 == a.words.len:
+  cs_pool uint[11] = [S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11]
+  if a.fixups.len > 0 && a.fixups[a.fixups.len - 1].kind == FX_EPILOG && a.fixups[a.fixups.len - 1].idx + 1 == a.words.len && a.fixups[a.fixups.len - 1].a == g.max_saved:
    a.fixups.len--; a.words.len--
-  epilog_pos = a.pos()
+  k = g.max_saved
+  while k > 0 { ep_pos[k] = a.pos(); a.lw(cs_pool[k - 1], FP, 0 - (((2 + k) * 4) as int)); k-- }
+  ep_pos[0] = a.pos()
   a.lw(RA, FP, -4); a.mv(T6, FP); a.lw(FP, T6, -8); a.mv(SP, T6); a.ret()
  need_al8 = false
  for ca in g.sm.const_arrs { if ca.align > 4: need_al8 = true }
@@ -63,7 +74,7 @@ _link_raw(g *RGen, err *str) Buf:
   elif fx.kind == FX_RT:
    if fx.a >= rpos.len || rpos[fx.a] == NO { *err = "riscv32-raw missing runtime thunk"; return str.buf_new() }
    patch_call_at(a, fx.idx, rpos[fx.a], fx.tail)
-  elif fx.kind == FX_EPILOG: patch_call_at(a, fx.idx, epilog_pos, true)
+  elif fx.kind == FX_EPILOG: patch_call_at(a, fx.idx, ep_pos[fx.a], true)
   elif fx.kind == FX_RO: a.patch_auipc_addi(fx.idx, fx.b, pc, ro_off + fx.a)
   elif fx.kind == FX_GLOB: a.patch_auipc_addi(fx.idx, fx.b, pc, glob_off + fx.a)
   elif fx.kind == FX_FNADDR: a.patch_auipc_addi(fx.idx, fx.b, pc, g.fn_pos[fx.a] * 4)
@@ -75,19 +86,47 @@ _ld_arg(g *RGen, rd, sl uint) uint:
  if sl < 8: return A0 + sl
  g.a.load_sz(rd, FP, ((sl - 8) * 4) as int, 4, false); rd
 
-// --- Function & global init emission ---
-_emit_fn(g *RGen, fid uint):
- f = g.sm.fns[fid]
- hs = init_fn_locals(g, fid)
- wide = g.tmax > 1536; g.a.short_br = g.fn_nodes <= 160
- fp_p = begin_frame(g, wide)
- nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0)
- any_agg = false
+_emit_params_fast32(g *RGen, f FnInfo, hs bool):
+ dsts uint[16]; srcs uint[16]; nm = 0; sl = 0
+ // 1. Store stack-spilled / small-agg / i64 args from A0..A7 before shuffling regs
+ if hs { if g.sret_reg == 0 { st_sret(g, A0) } else { dsts[nm] = g.sret_reg; srcs[nm] = A0; nm++ }; sl++ }
+ if f.recv != NO:
+  if g.self_reg == 0 { st_self(g, A0 + sl) } else { dsts[nm] = g.self_reg; srcs[nm] = A0 + sl; nm++ }
+  sl++
  for i..f.par_n:
   pt = g.sm.fparams[f.par_s + i].ty
-  if !is_scalar(g.sm, pt) { if g.sm.ty_size(pt) > 24 { any_agg = true }; nslots++ }
-  elif is_i64(g.sm, pt): nslots += 2
-  else: nslots++
+  if !is_scalar(g.sm, pt):
+   if sl < 8 { fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, A0 + sl, g.sm.ty_size(pt)) }
+   sl++
+  elif is_i64(g.sm, pt):
+   if sl < 8 { r0 = A0 + sl; r1 = _ld_arg(g, T1, sl + 1); st64_fp(g, r0, r1, g.loc_off[i]) }
+   sl += 2
+  else:
+   if sl < 8:
+    pr = g.loc_reg[i]
+    if pr == 0: st_fp_sc(g, A0 + sl, g.loc_off[i], pt)
+    else { dsts[nm] = pr; srcs[nm] = A0 + sl; nm++ }
+   sl++
+ // 2. Cycle-free parallel moves into pinned regs
+ if nm > 0: rv_reg.emit_par_moves(&g.a, dsts[..], srcs[..], nm)
+ // 3. Load stack-passed args (sl >= 8) from [FP + (sl - 8) * 4]
+ sl = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0)
+ for i..f.par_n:
+  pt = g.sm.fparams[f.par_s + i].ty
+  if !is_scalar(g.sm, pt):
+   if sl >= 8 { r = _ld_arg(g, T0, sl); fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, r, g.sm.ty_size(pt)) }
+   sl++
+  elif is_i64(g.sm, pt):
+   if sl >= 8 { r0 = _ld_arg(g, T0, sl); r1 = _ld_arg(g, T1, sl + 1); st64_fp(g, r0, r1, g.loc_off[i]) }
+   sl += 2
+  else:
+   if sl >= 8 { r = _ld_arg(g, T0, sl); st_loc_from(g, r, i, pt) }
+   sl++
+
+_emit_fn_once32(g *RGen, fid uint, f FnInfo, hs, any_agg, wide, frameless bool, nslots uint):
+ g.frameless = frameless; g.used_fp = false
+ fp_p = if frameless: NO else: begin_frame(g, wide)
+ if !frameless && g.n_saved > 0: emit_save_sregs(g)
  if any_agg:
   raw = vec.with_cap<uint>(nslots); m_raw = g.tcur
   for k..nslots { ro = alloc_tmp(g, 4, 4); raw.push(ro); r = _ld_arg(g, T0, k); st_w_fp(g, r, ro) }
@@ -98,23 +137,37 @@ _emit_fn(g *RGen, fid uint):
    pt = g.sm.fparams[f.par_s + i].ty
    if !is_scalar(g.sm, pt) { ld_w_fp(g, T0, raw[sl]); sl++; fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, T0, g.sm.ty_size(pt)) }
    elif is_i64(g.sm, pt) { ld_w_fp(g, T0, raw[sl]); ld_w_fp(g, T1, raw[sl + 1]); sl += 2; st64_fp(g, T0, T1, g.loc_off[i]) }
-   else { ld_w_fp(g, T0, raw[sl]); sl++; st_fp_sc(g, T0, g.loc_off[i], pt) }
+   else { ld_w_fp(g, T0, raw[sl]); sl++; st_loc_from(g, T0, i, pt) }
   reset_tmp(g, m_raw)
- else:
-  sl = 0
-  if hs { r = _ld_arg(g, T0, sl); st_sret(g, r); sl++ }
-  if f.recv != NO { r = _ld_arg(g, T0, sl); st_self(g, r); sl++ }
-  for i..f.par_n:
-   pt = g.sm.fparams[f.par_s + i].ty
-   if !is_scalar(g.sm, pt) { r = _ld_arg(g, T0, sl); sl++; fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, r, g.sm.ty_size(pt)) }
-   elif is_i64(g.sm, pt) { r0 = _ld_arg(g, T0, sl); r1 = _ld_arg(g, T1, sl + 1); sl += 2; st64_fp(g, r0, r1, g.loc_off[i]) }
-   else { r = _ld_arg(g, T0, sl); st_fp_sc(g, r, g.loc_off[i], pt); sl++ }
+ else: _emit_params_fast32(g, f, hs)
  rv32_stmt.emit_fn_body(g, fid)
+ if !frameless: patch_frame(g, fp_p, wide)
+
+// --- Function & global init emission ---
+_emit_fn(g *RGen, fid uint):
+ f = g.sm.fns[fid]
+ hs = rv_reg.plan_fn(g, fid)
+ wide = g.tmax > 1536; g.a.short_br = g.fn_nodes <= 160
+ nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0)
+ any_agg = false; has_any_agg = false
+ for i..f.par_n:
+  pt = g.sm.fparams[f.par_s + i].ty
+  if !is_scalar(g.sm, pt) { has_any_agg = true; if g.sm.ty_size(pt) > 24 { any_agg = true }; nslots++ }
+  elif is_i64(g.sm, pt): nslots += 2
+  else: nslots++
+ base = (2 + g.n_saved) * 4; try_fl = g.is_leaf && g.n_saved == 0 && g.tmax == base && nslots <= 8 && !has_any_agg && (!hs || g.sret_reg != 0)
+ fn_s = g.a.pos(); fx_s = g.a.fixups.len; ep_s = g.epilog_n; t0 = g.tcur; m0 = g.tmax; p0 = g.tpin
+ _emit_fn_once32(g, fid, f, hs, any_agg, wide, try_fl, nslots)
+ if try_fl && g.used_fp:
+  g.a.words.len = fn_s; g.a.fixups.len = fx_s; g.a.overflow = false; g.epilog_n = ep_s
+  g.a.a0_off = 0; g.a.a0_sz = 0
+  g.clean.len = 0; g.loops.len = 0; g.brks.len = 0; g.cnts.len = 0
+  g.tcur = t0; g.tmax = m0; g.tpin = p0
+  _emit_fn_once32(g, fid, f, hs, any_agg, wide, false, nslots)
  g.a.short_br = false
- patch_frame(g, fp_p, wide)
 
 _emit_init(g *RGen, glive const []bool):
- has_gi = init_glob_locals(g, glive)
+ has_gi = rv_reg.plan_glob(g, glive)
  wide = g.tmax > 1536; g.a.short_br = g.fn_nodes <= 160
  fp_p = begin_frame(g, wide)
  emit_vtables(g)

@@ -18,10 +18,8 @@ preface() str: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 struct Setting: id half, val word
 struct Prio: sid word, excl bool, dep word, weight byte
-
 /// Ordered HTTP/2 connection & fingerprint configuration.
 struct H2Config: settings vec.Vec<Setting>, conn_window_update word, pseudo_order byte[4], hdr_prio ?Prio, priorities vec.Vec<Prio>, header_order str
-
 /// Returns an ergonomic HTTP/2 default config (`m,a,s,p` order, standard `SETTINGS`).
 default_config() H2Config uses alloc:
  ss=vec.with_cap<Setting>(4)
@@ -36,12 +34,19 @@ _set_po(dst []byte,order str)!badh2:
 
 /// Sets pseudo-header emission order; `order` must be a permutation of `"masp"`.
 H2Config.set_pseudo_order(order str)!badh2: _set_po(pseudo_order[..],order)?
+/// Removes all SETTINGS entries while keeping the allocated space.
 H2Config.clear_settings(): settings.clear()
+/// Appends an entry to the initial SETTINGS frame in wire order.
 H2Config.add_setting(id half,val word) uses alloc: settings.push(Setting{=id val})
+/// Uses the low 31 bits as the window increment, omitting WINDOW_UPDATE for zero.
 H2Config.set_window_update(inc word): conn_window_update=((inc as uint)&_MAX_WIN) as word
+/// Queues a PRIORITY frame with the raw weight byte for stream `sid`.
 H2Config.add_priority(sid,dep word,excl bool,weight byte) uses alloc: priorities.push(Prio{=sid excl dep weight})
+/// Includes the given dependency and weight in outgoing HEADERS frames.
 H2Config.set_hdr_priority(dep word,excl bool,weight byte): hdr_prio=Prio{=excl dep weight}
+/// Borrows a comma-separated list of regular header names to send first.
 H2Config.set_header_order(csv str): header_order=csv
+/// Releases the settings and priority lists.
 H2Config.close() uses alloc { settings.close(); priorities.close() }
 
 /// Returns the Akamai HTTP/2 fingerprint (`settings|winupd|priorities|pseudo_order`).
@@ -62,13 +67,17 @@ fingerprint(cfg *H2Config) str.Buf uses alloc:
 
 /// HTTP/2 request with owned header storage (preserves insertion order).
 struct H2Req: method, authority, scheme, path str, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, pseudo_order byte[4], header_order, body str
-
+/// Borrows the four pseudo-header values for a new request.
 request(method,authority,scheme,path str) H2Req: H2Req{=method authority scheme path}
+/// Copies a regular header into the request, preserving duplicates.
 H2Req.header(name,val str) uses alloc { no=hdr_buf.len; hdr_buf.push(name); vo=hdr_buf.len; hdr_buf.push(val); hdrs.push(hpack.Hdr{noff=no nlen=name.len voff=vo vlen=val.len}) }
 /// Overrides `H2Config.pseudo_order` for this request (`order` must be a permutation of `"masp"`).
 H2Req.set_pseudo_order(order str)!badh2: _set_po(pseudo_order[..],order)?
+/// Borrows a comma-separated header order, falling back to the config when empty.
 H2Req.set_header_order(csv str): header_order=csv
+/// Borrows the body bytes until the request is sent.
 H2Req.set_body(data str): body=data
+/// Releases the copied headers, leaving the caller's body untouched.
 H2Req.close() uses alloc { hdr_buf.close(); hdrs.close() }
 
 _is_sensitive(low str) bool: (low.len==6&&low=="cookie")||(low.len==13&&low=="authorization")||(low.len==19&&low=="proxy-authorization")
@@ -125,6 +134,7 @@ encode_req_headers(cfg *H2Config,r *H2Req) str.Buf uses alloc:
  _emit_ordered(&out,r,ord); out
 
 struct Frame: ftype, flags byte, sid word, payload str.Buf
+/// Releases the frame's payload buffer.
 Frame.close() uses alloc: payload.close()
 
 _pu16(b *str.Buf,v uint) uses alloc { b.push_byte(((v>>8)&0xff) as byte); b.push_byte((v&0xff) as byte) }
@@ -150,9 +160,9 @@ parse_frame(buf str,max_frame uint) ?(byte,byte,word,str,uint):
  if plen>lim||buf.len-9<plen: return none
  sid=((((buf[5] as uint)<<24)|((buf[6] as uint)<<16)|((buf[7] as uint)<<8)|(buf[8] as uint))&_MAX_WIN) as word
  (buf[3],buf[4],sid,buf[9..9+plen],9+plen)
-
+/// Writes one frame or fails with `badh2` if the length exceeds 24 bits.
 write_frame(c *net.TcpStream,ftype,flags byte,sid word,payload str)!net|badh2 uses alloc io { if payload.len>_MAX_FRAME_CAP: fail badh2; fb=str.buf_with_cap(9+payload.len); encode_frame(&fb,ftype,flags,sid,payload)?; _=c.write_str(fb.as_str())? }
-
+/// Reads one frame, rejecting payloads over `max_frame` before allocation.
 read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io:
  hdr byte[9]; c.read_exact(hdr[..])?
  hs=hdr[..]; plen=((hs[0] as uint)<<16)|((hs[1] as uint)<<8)|(hs[2] as uint)
@@ -167,12 +177,13 @@ read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io:
 
 /// HTTP/2 response owning header storage and response body.
 struct H2Resp: status uint, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, body str.Buf
+/// Borrows the first matching header value, ignoring case in the name.
 H2Resp.header(name str) ?str { ps=hdr_buf.as_str(); for h in hdrs { if h.nlen==name.len&&str.eq_ignore_ascii(ps[h.noff..h.noff+h.nlen],name): return ps[h.voff..h.voff+h.vlen] }; none }
+/// Releases the headers and body, invalidating borrowed views.
 H2Resp.close() uses alloc { hdr_buf.close(); hdrs.close(); body.close() }
 
 /// Plaintext HTTP/2 (`h2c`) client connection.
 struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win word, dt hpack.DynTable, dead bool
-
 /// Connects to `host:port` and sends preface, ordered `SETTINGS`, optional `WINDOW_UPDATE` and `PRIORITY`.
 connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net:
  if cfg.settings.len>2730: fail badh2
@@ -376,7 +387,7 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
  if has_cl&&r.method!="HEAD"&&resp.status!=304&&resp.body.len!=cl_val: fail badh2
  peer_conn_win=if conn_win>0: conn_win as word else: 0; dead=got_goaway
  resp
-
+/// Releases the HPACK table and closes the TCP stream.
 H2Conn.close() uses alloc io { dt.close(); c.close() }
 
 _h2_reject(ft,fl byte,sid word,pay str,pre_hdr bool) bool uses alloc io net:

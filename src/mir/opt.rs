@@ -53,12 +53,17 @@ pub fn eval_un(op: MUnOp, a: u64) -> u64 {
 }
 
 pub fn optimize(prog: &mut MirProgram) {
+    optimize_live(prog, None);
+}
+
+pub(crate) fn optimize_live(prog: &mut MirProgram, live: Option<&[bool]>) {
     if prog.fns.len() > 1 {
-        inline_all(prog);
+        inline_all(prog, live);
     }
     let (mut env, mut ls) = (BlockEnv::default(), LoopScratch::default());
     let (mut uses, mut defs, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-    for f in &mut prog.fns {
+    for (i, f) in prog.fns.iter_mut().enumerate() {
+        if live.is_some_and(|mask| !mask[i]) { continue; }
         for iter in 0..2 {
             let c1 = fold_fn(f, &mut env, &mut defs, &mut scratch);
             let c3 = dce_and_coalesce(f, &mut uses, &mut ls, iter == 0 || c1);
@@ -109,13 +114,15 @@ fn append_callee_blocks(caller: &mut MirFn, callee: &MirFn, base_loc: u32, base_
     }
 }
 
-fn inline_all(prog: &mut MirProgram) {
+fn inline_all(prog: &mut MirProgram, live: Option<&[bool]>) {
     let nfns = prog.fns.len();
     let mut blocked: Vec<bool> = prog.fns.iter().map(|f| !is_inline_candidate(f)).collect();
     for fid in prog.main_fn.into_iter().chain(prog.init_fn).chain(prog.tests.iter().map(|t| t.1)) {
         if let Some(s) = blocked.get_mut(fid.0 as usize) { *s = true; }
     }
-    let (mut active, mut next_active, mut work) = (vec![true; nfns], vec![false; nfns], Vec::new());
+    let mut active = live.map_or_else(|| vec![true; nfns], <[bool]>::to_vec);
+    let mut next_active = vec![false; nfns];
+    let mut work = Vec::new();
     for round in 0..2 {
         next_active.fill(false);
         let mut any = false;

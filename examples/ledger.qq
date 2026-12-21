@@ -31,15 +31,13 @@ _find_acct(chart const []str, name str) ?uint:
   if account == name: return i
  none
 
-_fmt_money(d decimal.Decimal) str.Buf uses alloc:
- b = str.buf_with_cap(32)
- if !d.write_fixed_into(&b, 2, decimal.Round.HalfEven):
+_push_money(b *str.Buf, d decimal.Decimal) uses alloc:
+ if !d.write_fixed_into(b, 2):
   // A large exact total may fit only at scale 0 or 1. Pad the display instead.
-  d.write_into(&b)
+  d.write_into(b)
   b.push(if d.scale == 0: ".00" else: "0")
- b
 
-_money_eq(d decimal.Decimal, want str) bool uses alloc { b = _fmt_money(d); b.as_str() == want }
+_money_eq(d decimal.Decimal, want str) bool uses alloc { b = str.buf_new(); _push_money(&b, d); b.as_str() == want }
 _uuid_eq(u uuid.Uuid, want str) bool uses alloc { b = u.to_str(); b.as_str() == want }
 
 /// Reuses a line buffer to parse pipe-delimited entries, validates exact
@@ -101,8 +99,9 @@ process_journal(journal str, chart const []str, fee_rate decimal.Decimal, audit_
  close_a = clk.next_at(1_714_000_000_000)?
  close_b = clk.next_at(1_714_000_000_000)?
  assert(close_a.version() == 7 && close_b.version() == 7 && close_a.cmp(close_b) < 0)
- cb = close_b.to_str()
- assert((uuid.parse(cb.as_str()) ?? uuid.nil()).eq(close_b))
+ line.clear()
+ close_b.write_into(&line)
+ assert((uuid.parse(line.as_str()) ?? uuid.nil()).eq(close_b))
  cash_bal = if out_bal.len > 0: out_bal[0] else: decimal.zero()
  LedgerSummary{
   =posted active_accts=active.len() audit_len=audit.len()
@@ -170,11 +169,11 @@ main() uses alloc io:
  rate = decimal.parse("0.025") else return
  bals = vec.new<decimal.Decimal>()
  sm = process_journal(SAMPLE_JOURNAL, chart, rate, 4, &bals) !_: { io.eprintln("ledger: processing failed"); return }
- vol = _fmt_money(sm.total_volume)
- cash = _fmt_money(sm.net_cash)
- fee = _fmt_money(sm.fee_provision)
- ftx = sm.first_tx.to_str()
- ltx = sm.last_tx.to_str()
- io.println(f"ledger posted={sm.posted} active_accounts={sm.active_accts} audit_window={sm.audit_len}")
- io.println(f"totals volume={vol.as_str()} net_cash={cash.as_str()} fee_half_even={fee.as_str()}")
- io.println(f"range {ftx.as_str()} .. {ltx.as_str()}")
+ b = str.buf_with_cap(256)
+ b.push(f"ledger posted={sm.posted} active_accounts={sm.active_accts} audit_window={sm.audit_len}\ntotals volume=")
+ _push_money(&b, sm.total_volume)
+ b.push(" net_cash="); _push_money(&b, sm.net_cash)
+ b.push(" fee_half_even="); _push_money(&b, sm.fee_provision)
+ b.push("\nrange "); sm.first_tx.write_into(&b)
+ b.push(" .. "); sm.last_tx.write_into(&b)
+ io.println(b.as_str())

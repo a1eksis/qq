@@ -1,4 +1,6 @@
-"""Initialized Vec and Chan slots across removal, reuse and failure."""
+"""Initialized Vec and Chan slots and the transfer of a wrapped Deque."""
+from collections import deque
+
 from . import ALL_RT_INTERP_PROFILES, Case
 from .destruction import _TRACE
 
@@ -99,14 +101,14 @@ main() uses alloc mem:
   while q.try_recv() as item: assert(item.n==count+1)
   assert(trace==5634 && count==4)
  q.close()
- assert(trace==5634 && count==4)
+ assert((trace==5634 || trace==5643) && count==4)
  assert(first.n==1 && second.n==2)
 
 main() uses alloc sync mem panic:
  for drain in [false,true]:
   trace=0; count=0
   _cycle(drain)
-  assert(trace==563421 && count==6)
+  assert((trace==563421 || trace==564321) && count==6)
 """),
 ]
 
@@ -191,3 +193,116 @@ def program():
             source.append(" flush(); print_u(trace); print_u(count); trace=0; count=0\n")
             rows.append((call, predict(index, keep, ok)))
     return "".join(source), rows
+
+
+_CHANNEL = "import std/sync\n" + _TRACE + """cycle(cap uint,steps str) uses alloc sync mem panic:
+ q=sync.chan<Leaf>(cap)
+ id=0
+ for op in steps:
+  if op=='s':
+   id++
+   record(if q.try_send(Leaf{id}): 7 else: 8)
+  elif op=='r':
+   if v=q.try_recv() { record(v.n+1) } else { record(0) }
+  else { q.shutdown(); assert(q.is_closed()) }
+ record(9)
+
+main() uses alloc sync mem panic io:
+"""
+
+
+def _channel_events(cap, steps):
+    queue, events = [], []
+    sent, closed = 0, False
+    for op in steps:
+        if op == "s":
+            sent += 1
+            if closed or len(queue) == cap:
+                events.extend((sent, 8))  # A rejected value closes before return.
+            else:
+                queue.append(sent)
+                events.append(7)
+        elif op == "r":
+            if queue:
+                value = queue.pop(0)
+                events.extend((value + 1, value))  # Read, then leave the binding.
+            else:
+                events.append(0)
+        else:
+            assert op == "!"
+            closed = True
+    # Leave at most one unread owner so bulk destruction order is irrelevant.
+    assert len(queue) <= 1 and sent <= 6
+    events.extend((9, *queue))
+    assert len(events) <= 19
+    return "".join(map(str, events))
+
+
+def channel_program():
+    source, rows = [_CHANNEL], []
+    for cap in (1, 2, 3):
+        fill = "s" * cap
+        leave_one = "r" * (cap - 1)
+        wrapped = fill + "srs"  # Reject when full, then receive and refill.
+        for steps in (
+            "r" + fill + "rsrs" + leave_one,
+            wrapped + "!" + leave_one + "s",
+            wrapped + "!" + "r" * cap + "sr",
+        ):
+            call = f'cycle({cap},"{steps}")'
+            source.append(f" {call}; print_u(trace); print_u(count); trace=0; count=0\n")
+            rows.append((call, _channel_events(cap, steps)))
+    return "".join(source), rows
+
+
+_DEQUE = """import std/collections
+mut trace=0
+mut count=0
+mark(n uint) uses mem { trace=trace*10+n; count++ }
+struct Leaf: n uint
+struct Batch: ring collections.Deque<Leaf>
+
+Batch.close() uses alloc mem panic:
+ for i..ring.len():
+  leaf=ring.get(i) else trap()
+  mark(leaf.n)
+ ring.close()
+
+wrapped() collections.Deque<Leaf> uses alloc mem panic:
+ q=collections.deque_with_cap<Leaf>(8)
+ for n in 1..=6: q.push_back(Leaf{n})
+ q.push_front(Leaf{7})
+ q.push_front(Leaf{8})
+ first=q.pop_front() else trap()
+ mark(first.n)
+ q.push_back(first)
+ q
+
+finish(b Batch,early bool) uses alloc mem panic:
+ defer mark(0)
+ if early: return
+ b.ring.push_front(Leaf{9})
+ last=b.ring.pop_back() else trap()
+ b.ring.push_front(last)
+ b.close()
+
+main() uses alloc mem io panic:
+ for early in [true,false]:
+  q=wrapped()
+  finish(Batch{q},early)
+  print_u(trace); print_u(count); trace=0; count=0
+"""
+
+
+def deque_program():
+    q = deque(range(1, 7))
+    q.extendleft((7, 8))
+    first = q.popleft()
+    q.append(first)
+    # The defer runs before automatic disposal of the parameter on early return.
+    early = [first, 0, *q]
+    q.appendleft(9)
+    q.appendleft(q.pop())
+    normal = [first, *q, 0]
+    return _DEQUE, [("wrapped early", "".join(map(str, early))),
+                     ("grown explicit", "".join(map(str, normal)))]

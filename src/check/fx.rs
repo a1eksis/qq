@@ -100,7 +100,7 @@ pub(super) enum ImplicitField { SelfField(StructId, usize), WithField(usize, Str
 
 // Keep loop bindings read-only across captures without qualifying copied values.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind { Local, Loop, Receiver, Closure(u32) }
+pub(super) enum BindingKind { Local, Loop, Receiver, Closure(u32), FnValue(ExprId) }
 pub(super) type ScopeBinding = (Box<str>, TyId, BindingKind);
 
 #[derive(Default)]
@@ -358,6 +358,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_mutation(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId, span: Span) {
+        self.retire_local_fn(arena, ctx, id);
         // Type checking and provenance analysis can reject the same write.
         if !ctx.report || !self.is_const_lvalue(arena, ctx, id) || !self.seen_e114.insert(id.0) { return; }
         match self.expr_res.get(&id) {

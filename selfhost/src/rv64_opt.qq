@@ -1,0 +1,375 @@
+/// RISC-V 64-bit (`RV64IMAFD`) codegen optimizations: LoadCombine, immediate ALU/shifts,
+/// const mul & magic-number div/rem, direct compare-and-branch, and direct-to-reg assignments.
+
+import ast.*; import tys.*; import rv_common.*; import rv64_asm.*; import rv_reg.*; import rv64_mem.*
+
+is_trap_free(sm *Sema, id uint) bool:
+ if id == NO: return true
+ if drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT: return true
+ if k == EK_IDENT { rk = sm.einfo[id].rk; return rk in RK_LOCAL,RK_SELF,RK_GLOBAL,RK_CONST || (rk == RK_ENUM_VAL && !sm.enums[sm.einfo[id].r1].is_tagged) }
+ if k == EK_UNARY || (k == EK_CAST && is_scalar(sm, sm.einfo[id].ty)): return is_trap_free(sm, ex.b)
+ k == EK_BINARY && ex.a != BO_DIV && ex.a != BO_REM && ex.a != BO_LAND && ex.a != BO_LOR && !sm.is_str_like(sm.einfo[ex.b].ty) && is_trap_free(sm, ex.b) && is_trap_free(sm, ex.c)
+
+swap_cmp(op uint) uint: if op == BO_LT: BO_GT elif op == BO_LE: BO_GE elif op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
+
+cmp_br_f3(op uint, sg, on_true bool) (uint, bool):
+ sw = op == BO_GT || op == BO_LE
+ f3 = if op == BO_EQ: BR_EQ elif op == BO_NE: BR_NE elif op == BO_LT || op == BO_GT: (if sg: BR_LT else: BR_LTU) else: (if sg: BR_GE else: BR_GEU)
+ (if on_true: f3 else: f3 ^ 1, sw)
+
+_lhs_reg(g *RGen, eid uint) uint uses alloc mem:
+ pr = pinned_read(g, eid); if pr != 0: return pr
+ rv64_expr.emit_val(g, eid, 0); A0
+
+// --- 1. RV64 LoadCombine (`u32_le`/`u64_le`/`u32_be`/`u64_be`) ---
+_emit_bswap64(a *Asm, rd, rs uint) uses alloc:
+ a.mv(T3, rs); a.li(T0, 0); a.li(T1, 8)
+ lp = a.pos(); a.slli(T0, T0, 8); a.andi(T2, T3, 0xff); a.or_(T0, T0, T2)
+ a.srli(T3, T3, 8); a.addi(T1, T1, -1); a.b_pos(BR_NE, T1, ZERO, lp); a.mv(rd, T0)
+
+try_or_load(g *RGen, lhs, rhs, cty, rd uint) bool uses alloc mem:
+ bl = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked)
+ if !bl.first.ok: return false
+ f = bl.first; br = T0
+ if f.brk == RK_SELF_FIELD:
+  sb = if g.self_reg != 0: g.self_reg else { ld_self(g, T0); T0 }
+  off = g.sm.sfields[g.sm.structs[f.br1].f_s + f.br2].off
+  g.a.load_sz(T0, sb, off as int, 8, false)
+ elif f.bkind == K_PTR:
+  pr = if f.br1 < g.loc_reg.len: g.loc_reg[f.br1] else: 0
+  if pr != 0: br = pr else: ld_loc_to(g, T0, f.br1, T_U64)
+ elif f.bkind == K_ARRAY: fp_addr(g, T0, g.loc_off[f.br1])
+ else: ld_w_fp(g, T0, g.loc_off[f.br1])
+ if f.ilid != NO:
+  ir = if f.ilid < g.loc_reg.len: g.loc_reg[f.ilid] else: 0
+  if ir != 0: g.a.add(T0, br, ir) else { ld_loc_to(g, T1, f.ilid, T_U64); g.a.add(T0, br, T1) }
+  br = T0
+ if bl.width == 4: g.a.load_sz(rd, br, f.delta as int, 4, false)
+ else: g.a.load_sz(rd, br, f.delta as int, 8, false)
+ if bl.big:
+  if bl.width == 4: emit_bswap32(&g.a, rd, rd) else: _emit_bswap64(&g.a, rd, rd)
+ true
+
+// --- 2. Integer ALU / shift / const-mul / magic-div ---
+emit_int_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
+ t = g.sm.tys[ty]; sg = t.kind == K_INT && t.flag
+ if is_cmp(op):
+  if op == BO_EQ { g.a.sub(rd, lr, rr); g.a.seqz(rd, rd) }
+  elif op == BO_NE { g.a.sub(rd, lr, rr); g.a.snez(rd, rd) }
+  elif op == BO_LT { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr) }
+  elif op == BO_LE { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr); g.a.xori(rd, rd, 1) }
+  elif op == BO_GT { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr) }
+  else { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr); g.a.xori(rd, rd, 1) }
+  return
+ if op == BO_ADD: g.a.add(rd, lr, rr)
+ elif op == BO_SUB: g.a.sub(rd, lr, rr)
+ elif op == BO_MUL: g.a.mul(rd, lr, rr)
+ elif op == BO_AND: g.a.and_(rd, lr, rr)
+ elif op == BO_OR: g.a.or_(rd, lr, rr)
+ elif op == BO_XOR: g.a.xor_(rd, lr, rr)
+ elif op == BO_SHL: g.a.sll(rd, lr, rr)
+ elif op == BO_SHR { if sg: g.a.sra(rd, lr, rr) else: g.a.srl(rd, lr, rr) }
+ elif op == BO_DIV || op == BO_REM:
+  trap_if(g, BR_EQ, rr, ZERO, 0x10)
+  if sg { if op == BO_DIV: g.a.div(rd, lr, rr) else: g.a.rem(rd, lr, rr) }
+  else { if op == BO_DIV: g.a.divu(rd, lr, rr) else: g.a.remu(rd, lr, rr) }
+ norm_reg(g, rd, ty)
+
+_emit_mul_const(g *RGen, eid, c, cty, rd uint) uses alloc mem:
+ if c == 0 { if !is_trap_free(g.sm, eid): rv64_expr.emit_val(g, eid, 0); g.a.li(rd, 0); return }
+ lr = _lhs_reg(g, eid)
+ if c == 1 { g.a.mv(rd, lr) }
+ elif c == 0xffffffffffffffff { g.a.neg(rd, lr) }
+ elif (c & (c - 1)) == 0 { g.a.slli(rd, lr, ctz(c)) }
+ elif c == 3 { g.a.slli(T0, lr, 1); g.a.add(rd, T0, lr) }
+ elif c == 5 { g.a.slli(T0, lr, 2); g.a.add(rd, T0, lr) }
+ elif c == 7 { g.a.slli(T0, lr, 3); g.a.sub(rd, T0, lr) }
+ elif c == 9 { g.a.slli(T0, lr, 3); g.a.add(rd, T0, lr) }
+ else { g.a.li(T0, c); g.a.mul(rd, lr, T0) }
+ norm_reg(g, rd, cty)
+
+_emit_mul_q(a *Asm, dst, q, d uint) uses alloc:
+ if d == 3 { a.slli(T2, q, 1); a.add(dst, T2, q) }
+ elif d == 5 { a.slli(T2, q, 2); a.add(dst, T2, q) }
+ elif d == 7 { a.slli(T2, q, 3); a.sub(dst, T2, q) }
+ elif d == 9 { a.slli(T2, q, 3); a.add(dst, T2, q) }
+ else { a.li(T2, d); a.mul(dst, q, T2) }
+
+_emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem:
+ if d == 1:
+  if is_rem { if !is_trap_free(g.sm, lhs): rv64_expr.emit_val(g, lhs, 0); g.a.li(rd, 0) }
+  else { lr = _lhs_reg(g, lhs); g.a.mv(rd, lr); norm_reg(g, rd, cty) }
+  return true
+ if (d & (d - 1)) == 0:
+  lr = _lhs_reg(g, lhs)
+  if is_rem { mask = d - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T0, mask); g.a.and_(rd, lr, T0) } }
+  else: g.a.srli(rd, lr, ctz(d))
+  norm_reg(g, rd, cty); return true
+ if g.sm.tys[cty].a != 64:
+  lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; norm_reg(g, rd, cty); return true
+ m = magic.magic_u64(d)
+ if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; return true }
+ lr = _lhs_reg(g, lhs); g.a.li(T1, m.magic); g.a.mulhu(T0, lr, T1)
+ if m.add { g.a.sub(T1, lr, T0); g.a.srli(T1, T1, 1); g.a.add(T0, T0, T1) }
+ if m.shift > 0: g.a.srli(T0, T0, m.shift)
+ if is_rem { _emit_mul_q(&g.a, T1, T0, d); g.a.sub(rd, lr, T1) } else: g.a.mv(rd, T0)
+ true
+
+_emit_sdiv_const(g *RGen, lhs, du, cty, rd uint, is_rem bool) bool uses alloc mem:
+ if g.sm.tys[cty].a != 64 || du == (1 << 63):
+  lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; norm_reg(g, rd, cty); return true
+ di = du as int
+ if di == 1:
+  if is_rem { if !is_trap_free(g.sm, lhs): rv64_expr.emit_val(g, lhs, 0); g.a.li(rd, 0) }
+  else { lr = _lhs_reg(g, lhs); g.a.mv(rd, lr) }
+  return true
+ if di == -1 { lr = _lhs_reg(g, lhs); if is_rem: g.a.li(rd, 0) else: g.a.neg(rd, lr); return true }
+ neg_d = di < 0; ad = if neg_d: 0 - du else: du
+ if (ad & (ad - 1)) == 0:
+  k = ctz(ad); lr = _lhs_reg(g, lhs)
+  g.a.srai(T0, lr, 63); g.a.srli(T0, T0, 64 - k); g.a.add(T0, lr, T0); g.a.srai(T0, T0, k)
+  if is_rem { g.a.slli(T1, T0, k); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
+  return true
+ m = magic.magic_i64(ad as int)
+ if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; return true }
+ lr = _lhs_reg(g, lhs); g.a.li(T1, m.magic as uint); g.a.mulh(T0, lr, T1)
+ if m.magic < 0: g.a.add(T0, T0, lr)
+ if m.shift > 0: g.a.srai(T0, T0, m.shift)
+ g.a.srli(T1, T0, 63); g.a.add(T0, T0, T1)
+ if is_rem { _emit_mul_q(&g.a, T1, T0, ad); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
+ true
+
+_emit_bin_imm(g *RGen, op, lhs, v, cty, rd uint) bool uses alloc mem:
+ ct = g.sm.tys[cty]; sg = ct.kind == K_INT && ct.flag; sv = v as int
+ if op == BO_SHL || op == BO_SHR:
+  lr = _lhs_reg(g, lhs); sh = v & 63
+  if sh == 0: g.a.mv(rd, lr) elif op == BO_SHL: g.a.slli(rd, lr, sh) elif sg: g.a.srai(rd, lr, sh) else: g.a.srli(rd, lr, sh)
+  norm_reg(g, rd, cty); return true
+ if op == BO_MUL { _emit_mul_const(g, lhs, v, cty, rd); return true }
+ if (op == BO_DIV || op == BO_REM) && ct.kind == K_INT && v != 0:
+  return if sg: _emit_sdiv_const(g, lhs, v, cty, rd, op == BO_REM) else: _emit_udiv_const(g, lhs, v, cty, rd, op == BO_REM)
+ if op == BO_ADD:
+  lr = _lhs_reg(g, lhs)
+  if v == 0: g.a.mv(rd, lr) elif fits12(sv): g.a.addi(rd, lr, sv) else { g.a.li(T0, v); g.a.add(rd, lr, T0) }
+  norm_reg(g, rd, cty); return true
+ if op == BO_SUB:
+  lr = _lhs_reg(g, lhs)
+  if v == 0: g.a.mv(rd, lr) elif sv >= -2047 && sv <= 2048: g.a.addi(rd, lr, 0 - sv) else { g.a.li(T0, v); g.a.sub(rd, lr, T0) }
+  norm_reg(g, rd, cty); return true
+ if op == BO_AND:
+  if v == 0 { if !is_trap_free(g.sm, lhs): rv64_expr.emit_val(g, lhs, 0); g.a.li(rd, 0); return true }
+  lr = _lhs_reg(g, lhs)
+  if fits12(sv): g.a.andi(rd, lr, sv) else { g.a.li(T0, v); g.a.and_(rd, lr, T0) }
+  norm_reg(g, rd, cty); return true
+ if op == BO_OR || op == BO_XOR:
+  lr = _lhs_reg(g, lhs)
+  if v == 0: g.a.mv(rd, lr) elif fits12(sv) { if op == BO_OR: g.a.ori(rd, lr, sv) else: g.a.xori(rd, lr, sv) } else { g.a.li(T0, v); if op == BO_OR: g.a.or_(rd, lr, T0) else: g.a.xor_(rd, lr, T0) }
+  norm_reg(g, rd, cty); return true
+ if is_cmp(op):
+  lr = _lhs_reg(g, lhs)
+  if op == BO_EQ && v == 0 { g.a.seqz(rd, lr); return true }
+  if op == BO_NE && v == 0 { g.a.snez(rd, lr); return true }
+  if (op == BO_EQ || op == BO_NE) && sv >= -2047 && sv <= 2048 { g.a.addi(T0, lr, 0 - sv); if op == BO_EQ: g.a.seqz(rd, T0) else: g.a.snez(rd, T0); return true }
+  if (op == BO_LT || op == BO_GE) && (if sg: fits12(sv) else: v <= 2047):
+   if sg: g.a.slti(rd, lr, sv) else: g.a.sltiu(rd, lr, sv)
+   if op == BO_GE: g.a.xori(rd, rd, 1)
+   return true
+  if (op == BO_LE || op == BO_GT) && (if sg: sv >= -2049 && sv <= 2046 else: v <= 2046):
+   if sg: g.a.slti(rd, lr, sv + 1) else: g.a.sltiu(rd, lr, sv + 1)
+   if op == BO_GT: g.a.xori(rd, rd, 1)
+   return true
+  g.a.li(T0, v); emit_int_rr(g, op, cty, rd, lr, T0); return true
+ false
+
+try_bin_opt(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
+ ct = g.sm.tys[cty]
+ if ct.kind == K_FLOAT:
+  if !can_fp_tree(g, lhs, cty, 0) || !can_fp_tree(g, rhs, cty, 1): return false
+  dbl = ct.a == 64; emit_fp_tree(g, lhs, cty, FT0); emit_fp_tree(g, rhs, cty, FT1)
+  if is_cmp(op):
+   if op == BO_EQ: feq(&g.a, dbl, rd, FT0, FT1)
+   elif op == BO_NE { feq(&g.a, dbl, rd, FT0, FT1); g.a.xori(rd, rd, 1) }
+   elif op == BO_LT: flt(&g.a, dbl, rd, FT0, FT1)
+   elif op == BO_LE: fle(&g.a, dbl, rd, FT0, FT1)
+   elif op == BO_GT: flt(&g.a, dbl, rd, FT1, FT0)
+   else: fle(&g.a, dbl, rd, FT1, FT0)
+   return true
+  if op == BO_ADD: fadd(&g.a, dbl, FT0, FT0, FT1)
+  elif op == BO_SUB: fsub(&g.a, dbl, FT0, FT0, FT1)
+  elif op == BO_MUL: fmul(&g.a, dbl, FT0, FT0, FT1)
+  elif op == BO_DIV: fdiv(&g.a, dbl, FT0, FT0, FT1)
+  fmv_to_gpr(&g.a, dbl, rd, FT0); return true
+ if op == BO_OR && try_or_load(g, lhs, rhs, cty, rd): return true
+ rc = const_u64(g.sm, rhs)
+ if rc.ok && _emit_bin_imm(g, op, lhs, rc.v, cty, rd): return true
+ lc = const_u64(g.sm, lhs)
+ if lc.ok && op == BO_SUB && lc.v == 0 { rr = _lhs_reg(g, rhs); g.a.neg(rd, rr); norm_reg(g, rd, cty); return true }
+ if lc.ok && ((op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR) || is_cmp(op)):
+  sop = if is_cmp(op): swap_cmp(op) else: op
+  if _emit_bin_imm(g, sop, rhs, lc.v, cty, rd): return true
+ rr = pinned_read(g, rhs); lr = pinned_read(g, lhs)
+ if rr != 0 && lr != 0 { emit_int_rr(g, op, cty, rd, lr, rr); return true }
+ if rr != 0 && !has_blk_expr(g.sm, lhs) && (is_callee_saved(rr) || is_call_free(g.sm, lhs)):
+  rv64_expr.emit_val(g, lhs, 0); emit_int_rr(g, op, cty, rd, A0, rr); return true
+ if can_simple(g, rhs, g.sm.einfo[rhs].ty):
+  rv64_expr.emit_val(g, lhs, 0); _ = try_emit_simple(g, rhs, T0); emit_int_rr(g, op, cty, rd, A0, T0); return true
+ if lr != 0 && !has_blk_expr(g.sm, rhs) && (is_callee_saved(lr) || is_call_free(g.sm, rhs)):
+  rv64_expr.emit_val(g, rhs, 0); emit_int_rr(g, op, cty, rd, lr, A0); return true
+ false
+
+// --- 3. Direct Compare-and-Branch (`beq`/`bne`/`blt`/`bge`/`bltu`/`bgeu`) ---
+_emit_br_single(g *RGen, op uint, sg, on_true bool, lr, rr uint) uint uses alloc:
+ f3, sw = cmp_br_f3(op, sg, on_true)
+ g.a.b_fwd(f3, if sw: rr else: lr, if sw: lr else: rr)
+
+_emit_br_cmp(g *RGen, op, lb, rc_id uint, on_true bool, brs *Vec<uint>) bool uses alloc mem:
+ sm = g.sm; lt = sm.einfo[lb].ty; rt = sm.einfo[rc_id].ty
+ if sm.is_opt(lt) { emit_br_list(g, numeric.opt_arg(sm, lb, rc_id), on_true == (op == BO_NE), brs); return true }
+ if sm.is_str_like(lt) && sm.is_str_like(rt): return false
+ ut = sm.unify(lt, rt); t = sm.tys[ut]
+ if t.kind == K_FLOAT:
+  dbl = t.a == 64
+  if can_fp_tree(g, lb, ut, 0) && can_fp_tree(g, rc_id, ut, 1):
+   emit_fp_tree(g, lb, ut, FT0); emit_fp_tree(g, rc_id, ut, FT1)
+  else:
+   rv64_expr.emit_coerce(g, lb, if lt != rt: ut else: NO, 0); ls = alloc_tmp(g, 8, 8); st_w_fp(g, A0, ls)
+   rv64_expr.emit_coerce(g, rc_id, if lt != rt: ut else: NO, 0); fmv_from_gpr(&g.a, dbl, FT1, A0); ld_w_fp(g, A0, ls); fmv_from_gpr(&g.a, dbl, FT0, A0)
+  neg = false
+  if op == BO_EQ: feq(&g.a, dbl, T0, FT0, FT1)
+  elif op == BO_NE { feq(&g.a, dbl, T0, FT0, FT1); neg = true }
+  elif op == BO_LT: flt(&g.a, dbl, T0, FT0, FT1)
+  elif op == BO_LE: fle(&g.a, dbl, T0, FT0, FT1)
+  elif op == BO_GT: flt(&g.a, dbl, T0, FT1, FT0)
+  else: fle(&g.a, dbl, T0, FT1, FT0)
+  brs.push(g.a.b_fwd(if on_true != neg: BR_NE else: BR_EQ, T0, ZERO)); return true
+ sg = t.kind == K_INT && t.flag; rc = const_u64(sm, rc_id)
+ if rc.ok:
+  if rc.v == 0 && (op == BO_EQ || op == BO_NE):
+   le = sm.ctx.exprs[lb]
+   if le.kind == EK_BINARY && le.a == BO_AND:
+    mc = const_u64(sm, le.c)
+    if mc.ok && fits12(mc.v as int):
+     xr = _lhs_reg(g, le.b); g.a.andi(T0, xr, mc.v as int)
+     brs.push(g.a.b_fwd(if (op == BO_NE) == on_true: BR_NE else: BR_EQ, T0, ZERO)); return true
+  lr = _lhs_reg(g, lb)
+  if rc.v == 0: brs.push(_emit_br_single(g, op, sg, on_true, lr, ZERO))
+  else { g.a.li(T0, rc.v); brs.push(_emit_br_single(g, op, sg, on_true, lr, T0)) }
+  return true
+ lc = const_u64(sm, lb)
+ if lc.ok:
+  rr = _lhs_reg(g, rc_id); sop = swap_cmp(op)
+  if lc.v == 0: brs.push(_emit_br_single(g, sop, sg, on_true, rr, ZERO))
+  else { g.a.li(T0, lc.v); brs.push(_emit_br_single(g, sop, sg, on_true, rr, T0)) }
+  return true
+ rr = pinned_read(g, rc_id); lr = pinned_read(g, lb)
+ if rr != 0 && lr != 0 { brs.push(_emit_br_single(g, op, sg, on_true, lr, rr)); return true }
+ if rr != 0 && !has_blk_expr(sm, lb) && (is_callee_saved(rr) || is_call_free(sm, lb)):
+  rv64_expr.emit_val(g, lb, 0); brs.push(_emit_br_single(g, op, sg, on_true, A0, rr)); return true
+ if can_simple(g, rc_id, rt):
+  rv64_expr.emit_val(g, lb, 0); _ = try_emit_simple(g, rc_id, T0); brs.push(_emit_br_single(g, op, sg, on_true, A0, T0)); return true
+ if lr != 0 && !has_blk_expr(sm, rc_id) && (is_callee_saved(lr) || is_call_free(sm, rc_id)):
+  rv64_expr.emit_val(g, rc_id, 0); brs.push(_emit_br_single(g, op, sg, on_true, lr, A0)); return true
+ false
+
+emit_br_list(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
+ sm = g.sm; ct = sm.einfo[cond].ty
+ if sm.is_opt(ct):
+  rv64_expr.emit_val(g, cond, 0); g.a.load_sz(A0, A0, sm.ty_size(sm.unwrap_opt(ct)) as int, 1, false)
+  brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO)); return
+ ex = sm.ctx.exprs[cond]; k = ex.kind
+ if k == EK_BOOL { if ex.flag == on_true: brs.push(g.a.j_fwd()); return }
+ if k == EK_UNARY && ex.a == UO_NOT { emit_br_list(g, ex.b, !on_true, brs); return }
+ if k == EK_BINARY && (ex.a == BO_LAND || ex.a == BO_LOR):
+  if (ex.a == BO_LAND) != on_true { emit_br_list(g, ex.b, on_true, brs); emit_br_list(g, ex.c, on_true, brs); return }
+  use sk = vec.with_cap<uint>(4); emit_br_list(g, ex.b, !on_true, &sk); emit_br_list(g, ex.c, on_true, brs)
+  for j in sk: g.a.patch_j_here(j)
+  return
+ if k == EK_BINARY && is_cmp(ex.a) && _emit_br_cmp(g, ex.a, ex.b, ex.c, on_true, brs): return
+ if k == EK_CHAINED && ex.d == 2 && !on_true:
+  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
+  if !sm.is_float(sm.einfo[v0].ty) && !sm.is_float(sm.einfo[v1].ty) && !sm.is_float(sm.einfo[v2].ty) && pinned_read(g, v1) != 0:
+   if _emit_br_cmp(g, sm.ctx.ids[ex.c], v0, v1, false, brs) && _emit_br_cmp(g, sm.ctx.ids[ex.c + 1], v1, v2, false, brs): return
+ pr = pinned_read(g, cond)
+ if pr != 0: brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, pr, ZERO))
+ else { rv64_expr.emit_val(g, cond, 0); brs.push(g.a.b_fwd(if on_true: BR_NE else: BR_EQ, A0, ZERO)) }
+
+// --- 4. Direct-to-Reg & Zero-Spill Assignments ---
+try_assign_fast(g *RGen, sid uint, st Stmt, si StmtInfo) bool uses alloc mem:
+ sm = g.sm; aei = sm.einfo[st.a]; tt = aei.ty
+ if si.is_new && is_scalar(sm, si.var_ty):
+  pr = if si.var_id < g.loc_reg.len: g.loc_reg[si.var_id] else: 0
+  if pr != 0 && try_emit_to(g, st.c, pr, si.var_ty): return true
+  return false
+ if aei.rk == RK_LOCAL && is_scalar(sm, tt) && st.b != AO_QQ:
+  if st.b == AO_SET && drop_plan.rep_act(sm, sid, 0).lid != NO: return false
+  lid = aei.r1; pr = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
+  if st.b == AO_SET { return pr != 0 && try_emit_to(g, st.c, pr, tt) }
+  if st.b == AO_MAX || st.b == AO_MIN: return false
+  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
+  if pr != 0 && sm.tys[tt].kind != K_FLOAT: return try_bin_opt(g, bop, st.a, st.c, tt, pr)
+  if pr != 0 && sm.tys[tt].kind == K_FLOAT && can_fp_tree(g, st.c, tt, 1):
+   dbl = sm.tys[tt].a == 64; fmv_from_gpr(&g.a, dbl, FT0, pr); emit_fp_tree(g, st.c, tt, FT1)
+   if bop == BO_ADD: fadd(&g.a, dbl, FT0, FT0, FT1) elif bop == BO_SUB: fsub(&g.a, dbl, FT0, FT0, FT1) elif bop == BO_MUL: fmul(&g.a, dbl, FT0, FT0, FT1) else: fdiv(&g.a, dbl, FT0, FT0, FT1)
+   fmv_to_gpr(&g.a, dbl, pr, FT0); return true
+  return false
+ if !is_scalar(sm, tt): return false
+ // Fast RK_SELF_FIELD store when self is pinned
+ if aei.rk == RK_SELF_FIELD && st.b == AO_SET && g.self_reg != 0 && (is_callee_saved(g.self_reg) || is_call_free(sm, st.c)) && drop_plan.rep_act(sm, sid, 0).lid == NO:
+  off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off as int
+  if sm.is_float(tt) && can_fp_tree(g, st.c, tt, 0) { emit_fp_tree(g, st.c, tt, FT0); fsd_sz(&g.a, sm.tys[tt].a == 64, FT0, g.self_reg, off); return true }
+  vr = pinned_read(g, st.c)
+  if vr != 0 && sm.einfo[st.c].ty == tt { g.a.store_sz(vr, g.self_reg, off, sm.ty_size(tt)); return true }
+  rv64_expr.emit_coerce(g, st.c, tt, 0); g.a.store_sz(A0, g.self_reg, off, sm.ty_size(tt)); return true
+ if st.b == AO_SET && drop_plan.rep_act(sm, sid, 0).lid == NO:
+  aex = sm.ctx.exprs[st.a]
+  if (aex.kind == EK_INDEX && !aex.flag) || (aex.kind == EK_FIELD && aei.rk == RK_FIELD):
+   if sm.is_float(tt) && is_pure_lval_addr(g, st.a) && can_fp_tree(g, st.c, tt, 0):
+    emit_fp_tree(g, st.c, tt, FT0)
+    br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+    fsd_sz(&g.a, sm.tys[tt].a == 64, FT0, br, off); return true
+   if is_simple_lval_addr(g, st.a) && !has_blk_expr(sm, st.c):
+    vr = pinned_read(g, st.c)
+    if vr != 0 && sm.einfo[st.c].ty == tt:
+     br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+     g.a.store_sz(vr, br, off, sm.ty_size(tt)); return true
+    vc = const_u64(sm, st.c)
+    if vc.ok:
+     br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+     if vc.v == 0: g.a.store_sz(ZERO, br, off, sm.ty_size(tt))
+     else { g.a.li(T1, bk_util.norm_const(vc.v, sm.tys[tt])); g.a.store_sz(T1, br, off, sm.ty_size(tt)) }
+     return true
+    if can_simple(g, st.c, tt):
+     br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+     if br == T0 || br == T1 || br == T5 { g.a.mv(T4, br); br = T4 }
+     _ = try_emit_simple(g, st.c, T1); g.a.store_sz(T1, br, off, sm.ty_size(tt)); return true
+ if sm.is_float(tt) && (st.b in AO_ADD,AO_SUB,AO_MUL,AO_DIV) && is_pure_lval_addr(g, st.a) && can_fp_tree(g, st.c, tt, 1):
+  dbl = sm.tys[tt].a == 64; aex = sm.ctx.exprs[st.a]
+  emit_fp_tree(g, st.c, tt, FT1)
+  br, off = if aex.kind == EK_FIELD: emit_field_base(g, st.a) else: emit_idx_base(g, st.a)
+  fld_sz(&g.a, dbl, FT0, br, off)
+  if st.b == AO_ADD: fadd(&g.a, dbl, FT0, FT0, FT1)
+  elif st.b == AO_SUB: fsub(&g.a, dbl, FT0, FT0, FT1)
+  elif st.b == AO_MUL: fmul(&g.a, dbl, FT0, FT0, FT1)
+  else: fdiv(&g.a, dbl, FT0, FT0, FT1)
+  fsd_sz(&g.a, dbl, FT0, br, off); return true
+ false
+
+try_emit_to(g *RGen, eid, rd, tt uint) bool uses alloc mem:
+ sm = g.sm
+ if sm.einfo[eid].ty != tt || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ if try_load_lval_to(g, eid, tt, rd): return true
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_UNARY && !sm.is_float(sm.einfo[ex.b].ty):
+  ir = pinned_read(g, ex.b)
+  if ir != 0:
+   if ex.a == UO_NOT { g.a.seqz(rd, ir); return true }
+   if ex.a == UO_BNOT { g.a.not_(rd, ir); norm_reg(g, rd, tt); return true }
+   g.a.neg(rd, ir); norm_reg(g, rd, tt); return true
+ if ex.kind == EK_BINARY && !(ex.a in BO_LAND,BO_LOR):
+  lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+  if !sm.is_opt(lt) && !(sm.is_str_like(lt) && sm.is_str_like(rt)):
+   cty = if is_cmp(ex.a): sm.unify(lt, rt) else: tt
+   if try_bin_opt(g, ex.a, ex.b, ex.c, cty, rd): return true
+ false

@@ -413,11 +413,61 @@ track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:
   sc.seen_owned[lid] = 1
   sc.owned.push(OwnedItem{lid=lid fi=fi ln=ln col=col})
 
+_projection_root(ctx const *Ctx, id uint, view bool=false) uint:
+ while id != NO:
+  ex = &ctx.exprs[id]
+  if ex.kind == EK_TRY || (view && ex.kind == EK_SLICE): id = ex.a
+  elif ex.kind == EK_CAST: id = ex.b
+  else: break
+ id
+
+_temporary_owner(sc *SCtx, eid uint) uint:
+ id = _projection_root(sc.sm.ctx, eid)
+ if sc.sum.is_owning_expr(sc.sm, id) && drop_live.produces_owner(sc.sm, id): return id
+ NO
+
+_view_tail(sc *SCtx, s, n uint) uses alloc mem io:
+ if n == 0 || safety_util.block_exits(sc.sm, s, n - 1): return
+ ctx = sc.sm.ctx; st = ctx.stmts[ctx.ids[s + n - 1]]
+ if st.kind == SK_EXPR: check_temp_view(sc, st.a)
+ elif st.kind == SK_IF: _view_if(sc, st.a)
+ elif st.kind == SK_MATCH: _view_match(sc, st.b, st.c)
+
+_view_if(sc *SCtx, id uint) uses alloc mem io:
+ ctx = sc.sm.ctx; d = ctx.ifs[id]
+ _view_tail(sc, d.th_s, d.th_n)
+ for i..d.el_n { el = ctx.elifs[d.el_s + i]; _view_tail(sc, el.b_s, el.b_n) }
+ _view_tail(sc, d.eb_s, d.eb_n)
+
+_view_match(sc *SCtx, s, n uint) uses alloc mem io:
+ for i..n { ar = sc.sm.ctx.arms[s + i]; _view_tail(sc, ar.b_s, ar.b_n) }
+
+// Only a stored view outlives the statement. Reading through it immediately is fine.
+check_temp_view(sc *SCtx, id uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || id == NO: return
+ sm = sc.sm; ty = sm.einfo[id].ty
+ if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
+ ctx = sm.ctx; ex = ctx.exprs[_projection_root(ctx, id, true)]; base = NO
+ if ex.kind == EK_IF { _view_if(sc, ex.a); return }
+ if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c); return }
+ if ex.kind == EK_CALL:
+  ce = sm.einfo[ex.a]
+  if ce.rk != RK_METHOD || ce.r2 != 0: return
+  if ((sc.sum.ret_b[ce.r1] | sc.sum.ret_a[ce.r1]) & 1) == 0: return
+  base = ctx.exprs[ex.a].a
+ elif ex.kind == EK_ADDROF:
+  place = ctx.exprs[ex.a]
+  if place.kind != EK_INDEX || sm.vec_buf_elem(sm.einfo[place.a].ty) == NO: return
+  base = place.a
+ else: return
+ if _temporary_owner(sc, base) != NO:
+  e = ctx.exprs[id]
+  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+
 warn_projection(sc *SCtx, eid uint) uses alloc mem io:
  if !sc.warn_leaks || eid == NO: return
- id = eid; ctx = sc.sm.ctx
- while true { ex = &ctx.exprs[id]; if ex.kind == EK_TRY { id = ex.a } elif ex.kind == EK_CAST { id = ex.b } else { break } }
- if sc.sum.is_owning_expr(sc.sm, id) && drop_live.produces_owner(sc.sm, id) && safety_util.set_has_add(&sc.seen_e131, (1 << 56) | id):
+ ctx = sc.sm.ctx; id = _temporary_owner(sc, eid)
+ if id != NO && safety_util.set_has_add(&sc.seen_e131, (1 << 56) | id):
   ex = ctx.exprs[id]; safety_util.emit_warn_e131(ctx, ex.file, ex.line, ex.col, "projecting from a temporary owner may leak, bind it for automatic cleanup")
 
 warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
@@ -430,64 +480,3 @@ warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
    if safety_util.set_has_add(&sc.seen_e131, k):
     msg = trust { pool.join3(&sc.sm.ctx.sp, "owning variable '", lname(sc, it.lid), "' may leak without calling '.close()'") }
     safety_util.emit_warn_e131(sc.sm.ctx, it.fi, it.ln, it.col, msg)
-
-_set_nm(sc *SCtx, lid uint, nm str):
- if lid != NO && lid < sc.lid_name.len && sc.lid_name[lid].len == 0: sc.lid_name[lid] = nm
-
-_names_e(sc *SCtx, id uint):
- if id == NO: return
- ctx = sc.sm.ctx; ex = ctx.exprs[id]; k = ex.kind
- if k == EK_IF:
-  d = ctx.ifs[ex.a]; _names_e(sc, d.cond)
-  if d.has_bind: _set_nm(sc, sc.sm.if_var[ex.a], d.bind)
-  _names_s(sc, d.th_s, d.th_n)
-  for i..d.el_n { eid = d.el_s + i; el = ctx.elifs[eid]; _names_e(sc, el.cond); if el.has_bind { _set_nm(sc, sc.sm.elif_var[eid], el.bind) }; _names_s(sc, el.b_s, el.b_n) }
-  _names_s(sc, d.eb_s, d.eb_n)
- elif k == EK_MATCH { _names_e(sc, ex.a); _names_arms(sc, ex.b, ex.c) }
- elif k == EK_TRUST: _names_s(sc, ex.a, ex.b)
- elif k == EK_CATCH { _names_e(sc, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _names_s(sc, ca.b_s, ca.b_n) } }
- elif k == EK_CALL { _names_e(sc, ex.a); for i..ex.ival { _names_e(sc, ctx.cargs[ex.d + i].val) } }
- elif k == EK_BINARY { _names_e(sc, ex.b); _names_e(sc, ex.c) }
- elif k == EK_UNARY || k == EK_CAST: _names_e(sc, ex.b)
- elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY: _names_e(sc, ex.a)
- elif k == EK_INDEX || k == EK_COALESCE { _names_e(sc, ex.a); _names_e(sc, ex.b) }
- elif k == EK_SLICE { _names_e(sc, ex.a); _names_e(sc, ex.b); _names_e(sc, ex.c) }
-
-_names_arms(sc *SCtx, a_s, a_n uint):
- sm = sc.sm; ctx = sm.ctx
- for i..a_n:
-  ar = ctx.arms[a_s + i]
-  for j..ar.p_n:
-   pt = ctx.pats[ar.p_s + j]; pi = sm.pinfo[ar.p_s + j]
-   for bi..pi.b_n { if bi < pt.b_n { _set_nm(sc, sm.pbinds[pi.b_s + bi].var_id, ctx.strs[pt.b_s + bi]) } }
-  _names_s(sc, ar.b_s, ar.b_n)
-
-_names_s(sc *SCtx, s, n uint):
- sm = sc.sm; ctx = sm.ctx
- for i..n:
-  sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind; si = sm.sinfo[sid]
-  if k == SK_DECL { _set_nm(sc, si.var_id, st.s); _names_e(sc, st.b) }
-  elif k == SK_USE { _set_nm(sc, si.var_id, st.s); _names_e(sc, st.a) }
-  elif k == SK_UNPACK { if si.var_id != NO { for j..si.extra { _set_nm(sc, sm.tids[si.var_id + j], ctx.strs[st.a + j]) } }; _names_e(sc, st.c) }
-  elif k == SK_ASSIGN:
-   te = ctx.exprs[st.a]
-   if te.kind == EK_IDENT && safety_util.is_local_expr(sm, st.a): _set_nm(sc, sm.einfo[st.a].r1, te.s)
-   _names_e(sc, st.c)
-  elif k == SK_WHILE { _names_e(sc, st.a); if st.flag { _set_nm(sc, si.var_id, st.s) }; _names_s(sc, st.b, st.c) }
-  elif k == SK_FOR_RANGE:
-   _set_nm(sc, si.var_id, st.s)
-   if st.filter != NO: _names_e(sc, st.filter)
-   _names_s(sc, st.c, st.d)
-  elif k == SK_FOR_ITER { _set_nm(sc, si.var_id, st.s); if st.flag { _set_nm(sc, si.var2_id, st.s2) }; _names_s(sc, st.c, st.d) }
-  elif k == SK_IF:
-   d = ctx.ifs[st.a]; _names_e(sc, d.cond)
-   if d.has_bind: _set_nm(sc, sm.if_var[st.a], d.bind)
-   _names_s(sc, d.th_s, d.th_n)
-   for j..d.el_n { eid = d.el_s + j; el = ctx.elifs[eid]; _names_e(sc, el.cond); if el.has_bind { _set_nm(sc, sm.elif_var[eid], el.bind) }; _names_s(sc, el.b_s, el.b_n) }
-   _names_s(sc, d.eb_s, d.eb_n)
-  elif k == SK_MATCH { _names_e(sc, st.a); _names_arms(sc, st.b, st.c) }
-  elif k == SK_DEFER || k == SK_TRUST: _names_s(sc, st.a, st.b)
-  elif k == SK_EXPR || k == SK_RETURN || k == SK_WITH || k == SK_INCDEC: _names_e(sc, st.a)
-  elif k == SK_GUARD { _names_e(sc, st.a); if st.b == GK_RETURN { _names_e(sc, st.c) } }
-
-build_lid_names(sc *SCtx, f FnInfo): _names_s(sc, f.body_s, f.body_n)

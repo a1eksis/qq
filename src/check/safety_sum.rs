@@ -77,6 +77,9 @@ impl Checker<'_> {
     fn binding_flow(&self, arena: &Arena, id: ExprId, ty: TyId, local: bool, fl: &mut FlowCtx<'_>) -> (u64, u64) {
         if self.array_view(id, ty) { return self.addr_flow(arena, id, fl, true); }
         let v = self.expr_flow(arena, id, fl);
+        // A copied implicit scalar, like a named field read, does not borrow its receiver.
+        if local && self.numeric_element(self.expr_ty[id.0 as usize], false)
+            && matches!(self.expr_res.get(&id), Some(ExprRes::WithField(..) | ExprRes::SelfField(..))) { return (0, 0); }
         if local || self.is_escape_expr_ty(id) { v } else { (0, 0) }
     }
 
@@ -84,7 +87,19 @@ impl Checker<'_> {
         let mut last = (0, 0);
         let mut record = None;
         for (i, &sid) in stmts.iter().enumerate() {
-            fl.record = record.take().filter(|_| self.immediate_record_use(arena, sid));
+            fl.record = record.filter(|_| self.immediate_record_use(arena, sid));
+            // Plain scalar bindings and discards cannot rebind pointers or run cleanup.
+            record = fl.record.filter(|_| {
+                let ty = match arena.get_stmt(sid).0 {
+                    Stmt::DeclVar { .. } => self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY),
+                    Stmt::Assign { target, op: AssignOp::Set, .. } if self.is_local_expr(*target) =>
+                        self.expr_ty[target.0 as usize],
+                    Stmt::Assign { target, op: AssignOp::Set, value }
+                        if matches!(arena.get_expr(*target).0, Expr::Ident(n) if n == "_") => self.expr_ty[value.0 as usize],
+                    _ => NO_TY,
+                };
+                self.numeric_element(ty, false)
+            });
             let is_t = tail && i + 1 == stmts.len();
             last = match arena.get_stmt(sid).0 {
                 Stmt::Expr(e) => {
@@ -360,14 +375,29 @@ impl Checker<'_> {
                     }
                     (0, 0)
                 }
-                _ => {
+                resolved => {
+                    if let Some(f) = self.known_fn(*callee, args.len()) {
+                        return self.call_flow(arena, id, None, f, args, fl);
+                    }
                     let cm = self.expr_flow(arena, *callee, fl);
                     let ct = self.expr_ty[callee.0 as usize];
                     let cm_u = if ct != NO_TY && matches!(self.types.get(ct), Ty::Closure { .. }) { cm.0 | cm.1 } else { 0 };
-                    let gm = if matches!(self.expr_res.get(&id), Some(ExprRes::ExternFn(_))) { Some(u64::MAX) }
+                    let external = matches!(resolved, Some(ExprRes::ExternFn(_)));
+                    let gm = if external { Some(u64::MAX) }
                         else if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { Some(fl.rb.global_mask(fl.fg, ct)) } else { None };
                     let (mut all, mut g) = (0u64, 0u64);
-                    for (ai, a) in args.iter().enumerate() { let am = self.expr_flow(arena, a.value, fl); let au = am.0 | am.1; if self.is_escape_expr_ty(a.value) { all |= au; if let Some(m) = gm && (ai >= 63 || m & (1u64 << (ai + 1)) != 0) { g |= au; } } }
+                    let indirect = gm.is_some() && !external;
+                    for (ai, a) in args.iter().enumerate() {
+                        let am = self.expr_flow(arena, a.value, fl);
+                        let au = am.0 | am.1;
+                        if !self.is_escape_expr_ty(a.value) { continue; }
+                        all |= au;
+                        if let Some(m) = gm && (ai >= 63 || m & (1u64 << (ai + 1)) != 0) { g |= au; }
+                        // An unknown callback can close a forwarded pointer to an owner.
+                        if indirect && au != 0 && self.flow_owner_ptr(a.value, fl) {
+                            self.flow_close_arg(arena, id, a.value, fl, false);
+                        }
+                    }
                     if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
                 }
             },
@@ -402,12 +432,16 @@ impl Checker<'_> {
         let (mut slots, mut dst_slots, mut spairs, mut sexprs, mut glob_dst) = ([0u64; 64], [0u64; 64], [(0u64, 0u64); 64], [None; 64], u64::from(recv.is_some_and(|r| self.is_global_flow(arena, r, fl))));
         let mut rd = recv.map_or(rm.0 | rm.1, |r| self.dst_slot_mask(arena, r, rm.0 | rm.1));
         (slots[0], dst_slots[0], spairs[0], sexprs[0]) = (rm.0 | rm.1, rd, rm, recv);
-        if let Some(r) = recv && rd != 0 && (!fl.sm[fi].is_empty() || !fl.sm_a[fi].is_empty())
+        let mut record = None;
+        if let Some(r) = recv && (!fl.sm[fi].is_empty() || !fl.sm_a[fi].is_empty())
             && (fl.record.is_some() || matches!(arena.get_expr(r).0, Expr::StructLit { .. }))
             && let Some((dst, src)) = self.setter_args(arena, r, func, args.len(), fl)
         {
             rd = self.place_mask(arena, dst, fl);
             dst_slots[0] = rd;
+            // A named record retains the write, and its pointer can refer to a local.
+            if self.is_local_expr(r) { record = Some(r); }
+            sexprs[0] = Some(dst);
             if let Some(s) = src { spairs[0] = self.expr_flow(arena, s, fl); }
         }
         let (mut out, mut out_a, mut hi_all) = (0u64, 0u64, 0u64);
@@ -444,9 +478,7 @@ impl Checker<'_> {
             }
             if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
             if fc & bit != 0 {
-                let wrap = fcp & bit != 0 || self.field_pointer(arena, a.value, fl);
-                let dm = self.direct_mask_ext(arena, a.value, fl, wrap, 0);
-                fl.close |= dm; if wrap { fl.close_p |= dm; }
+                self.flow_close_arg(arena, id, a.value, fl, fcp & bit != 0);
             }
         }
         for d in 0..fl.sm[fi].len().max(fl.sm_a[fi].len()) {
@@ -455,6 +487,7 @@ impl Checker<'_> {
             while r0 != 0 { let s = r0.trailing_zeros() as usize; r0 &= r0 - 1; expand_store(&mut fl.store, dst_slots[d], spairs[s].0); expand_store(&mut fl.store_a, dst_slots[d], spairs[s].1); if is_gd { fl.glob |= slots[s]; } sv = or_pair(sv, spairs[s]); }
             while ra != 0 { let s = ra.trailing_zeros() as usize; ra &= ra - 1; expand_store(&mut fl.store_a, dst_slots[d], slots[s]); if is_gd { fl.glob |= slots[s]; } sv.1 |= slots[s]; }
             if sv != (0, 0) && let Some(de) = sexprs[d] { self.propagate_call_store_flow(arena, de, sv, fl); }
+            if d == 0 && let Some(r) = record { self.propagate_call_store_flow(arena, r, sv, fl); }
         }
         if hi_all != 0 {
             let any_slot = slots.iter().fold(0u64, |x, &y| x | y) | hi_all;

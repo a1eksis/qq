@@ -25,8 +25,11 @@ max() Uuid: Uuid{hi=0xffff_ffff_ffff_ffff lo=0xffff_ffff_ffff_ffff}
 
 /// Standard RFC 9562 Appendix B namespace UUIDs for `v5`.
 ns_dns() Uuid: Uuid{hi=0x6ba7_b810_9dad_11d1 lo=0x80b4_00c0_4fd4_30c8}
+/// Returns the standard namespace UUID for URL names.
 ns_url() Uuid: Uuid{hi=0x6ba7_b811_9dad_11d1 lo=0x80b4_00c0_4fd4_30c8}
+/// Returns the standard namespace UUID for ISO object identifiers.
 ns_oid() Uuid: Uuid{hi=0x6ba7_b812_9dad_11d1 lo=0x80b4_00c0_4fd4_30c8}
+/// Returns the standard namespace UUID for X.500 distinguished names.
 ns_x500() Uuid: Uuid{hi=0x6ba7_b814_9dad_11d1 lo=0x80b4_00c0_4fd4_30c8}
 
 /// Decodes a `Uuid` from exactly 16 big-endian bytes, or `none` if `b.len != 16`.
@@ -70,6 +73,7 @@ v7() Uuid!badtime|rand|overflow uses io: v7_from_ms(time.unix_ms()?)?
 /// Stateful strictly-monotonic RFC 9562 §6.2 Method 1 UUIDv7 generator (zero global state).
 struct V7Clock: last_ms uint, seq half
 
+/// Creates an independent clock for generating monotonically increasing UUIDv7 values.
 v7_clock() V7Clock: V7Clock{}
 
 /// Generates the next strictly monotonic UUIDv7 at Unix millisecond timestamp `ms`.
@@ -168,26 +172,28 @@ parse(s str) ?Uuid:
  lo = (_hex8(c)? << 32) | _hex8(bytes.read_u64_be(cur, cur.len - 8))?
  Uuid{=hi lo}
 
-_write_hex16(out []byte, pos uint, v uint, count uint):
- for k..count:
-  sh = (count - 1 - k) << 2
-  out[pos + k] = _HEX[(v >> sh) & 15]
+_write_hex(out bytes, pos, v, count uint):
+ i = pos + count
+ while i > pos:
+  i--
+  out[i] = _HEX[v & 15]
+  v >>= 4
 
 /// Appends the 36-char lowercase canonical representation (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into `b`.
 Uuid.write_into(b *str.Buf) uses alloc:
  tmp byte[36]
- _write_hex16(tmp[..], 0, hi >> 32, 8); tmp[8] = '-'
- _write_hex16(tmp[..], 9, hi >> 16, 4); tmp[13] = '-'
- _write_hex16(tmp[..], 14, hi, 4); tmp[18] = '-'
- _write_hex16(tmp[..], 19, lo >> 48, 4); tmp[23] = '-'
- _write_hex16(tmp[..], 24, lo, 12)
+ _write_hex(tmp, 0, hi >> 32, 8); tmp[8] = '-'
+ _write_hex(tmp, 9, hi >> 16, 4); tmp[13] = '-'
+ _write_hex(tmp, 14, hi, 4); tmp[18] = '-'
+ _write_hex(tmp, 19, lo >> 48, 4); tmp[23] = '-'
+ _write_hex(tmp, 24, lo, 12)
  b.push(tmp[..] as str)
 
 /// Appends the 32-char lowercase compact hex representation into `b`.
 Uuid.write_compact_into(b *str.Buf) uses alloc:
  tmp byte[32]
- _write_hex16(tmp[..], 0, hi, 16)
- _write_hex16(tmp[..], 16, lo, 16)
+ _write_hex(tmp, 0, hi, 16)
+ _write_hex(tmp, 16, lo, 16)
  b.push(tmp[..] as str)
 
 /// Returns an owned 36-char canonical lowercase UUID string.
@@ -204,8 +210,11 @@ Uuid.variant() byte:
  elif (top & 0xe0) == 0xc0: VAR_MS
  else: VAR_FUTURE
 
+/// Tests whether every bit is zero.
 Uuid.is_nil() bool: hi == 0 && lo == 0
+/// Tests whether every bit is one.
 Uuid.is_max() bool: hi == 0xffff_ffff_ffff_ffff && lo == 0xffff_ffff_ffff_ffff
+/// Compares all 128 bits of two UUIDs.
 Uuid.eq(other Uuid) bool: hi == other.hi && lo == other.lo
 
 /// Lexicographic unsigned comparison (`-1`, `0`, `1`); matches chronological order for UUIDv7.
@@ -272,6 +281,12 @@ test "uuid RFC 9562 v4, v5, v7, V7Clock monotonicity, bytes, and formatting":
  // Compact formatting.
  cb = str.buf_new(); vec7.write_compact_into(&cb)
  assert(cb.as_str() == "017f22e279b07cc398c4dc0c0c07398f")
+
+test "uuid formatting appends both spellings and preserves leading zeros":
+ u = Uuid{0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210}
+ b = str.buf_new()
+ b.push("#"); u.write_into(&b); b.push("/"); u.write_compact_into(&b)
+ assert(b.as_str() == "#01234567-89ab-cdef-fedc-ba9876543210/0123456789abcdeffedcba9876543210")
 
 test "uuid multi-format parsing and malformed input rejection":
  want = Uuid{0x7473_8ff5_5367_5958, 0x9aee_98ff_fdcd_1876}

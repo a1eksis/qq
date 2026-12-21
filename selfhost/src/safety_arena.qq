@@ -68,6 +68,9 @@ direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
    return direct_mask_ext(fl, ctx.cargs[ex.d].val, wrap, d + 1)
   if rk == RK_FN && (wrap || sm.is_ptr(ei.ty)):
    return _call_dm(fl, id, NO, cei.r1, ex, wrap, d + 1)
+  if rk == RK_LOCAL && (wrap || sm.is_ptr(ei.ty)):
+   fid=closure.exact_callee(sm,ex.a,ex.ival)
+   if fid!=NO: return _call_dm(fl,id,NO,fid,ex,wrap,d+1)
   if rk == RK_METHOD && (wrap || sm.is_ptr(ei.ty)):
    rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
    return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
@@ -306,7 +309,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    safety.close_target(sc, id, av0, fi, ln, col, st, "close")
   elif aty != NO && contains_mut_ptr0(sm, aty):
    invalidate_target(sc, st, av, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, av, fi, ln, col)
-  if any_esc && aty != NO && safety_index.can_receive_escape(sm, aty):
+  if (any_esc || ((resc || r_esc) && sc.sum.indirect.contains(idx, pi + 1, 0))) && aty != NO && safety_index.can_receive_escape(sm, aty):
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if _ae_bit(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
@@ -380,6 +383,19 @@ is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
  if t == NO: return false
  tt = sm.tys[t]
  ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
+
+call_close_arg(fl *safety_sum.FlowCtx, call, arg uint, wrap bool):
+ sm=fl.sm; ex=&sm.ctx.exprs[arg]
+ // Closing &record.item affects the same owner as record.item.close().
+ if ex.kind==EK_ADDROF && sm.ctx.exprs[ex.a].kind==EK_FIELD:
+  field=ex.a; ty=sm.einfo[arg].ty
+  if fl.sum.is_mut_owner_ptr(sm,ty):
+   call_close_recv(fl,call,field,false,wrap)
+   return
+ wrap=wrap || safety_store.field_pointer(fl,arg)
+ dm=direct_mask_ext(fl,arg,wrap,0)
+ fl.close|=dm
+ if wrap: fl.close_p|=dm
 
 call_close_recv(fl *safety_sum.FlowCtx, call, recv uint, has_r, wrap bool):
  if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if wrap { fl.close_p |= b0 }; return }

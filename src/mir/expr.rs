@@ -125,7 +125,7 @@ impl Lowerer<'_> {
                 _ => {}
             }
         }
-        if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. }) {
+        if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_)) {
             val = self.finish_projection(base, val, ty, matches!(e, Expr::Field { .. }));
         }
         if !self.terminated { self.apply_owner_changes(id, val, err); }
@@ -352,11 +352,10 @@ impl Lowerer<'_> {
     fn lower_slice(&mut self, base: ExprId, start: Option<ExprId>, end: Option<ExprId>) -> Option<Val> {
         let bt = self.c.ty_of(base);
         let esz = self.c.types.layout(self.index_elem_ty(bt)).size;
-        let sv = match start { Some(s) => self.lower_scalar_ok(s)?, None => self.const_u64(0) };
-        let ev_opt = match end { Some(en) => Some(self.lower_scalar_ok(en)?), None => None };
         let (ptr, len) = self.lower_slice_parts(base, bt);
         if self.terminated { return None; }
-        let ev = ev_opt.unwrap_or(len);
+        let sv = match start { Some(s) => self.lower_scalar_ok(s)?, None => self.const_u64(0) };
+        let ev = match end { Some(en) => self.lower_scalar_ok(en)?, None => len };
         if !self.unchecked {
             let bad_ord = self.bin(MBinOp::GtU, sv, ev);
             self.emit_trap_if(bad_ord, TRAP_BOUNDS, true);

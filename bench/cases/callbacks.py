@@ -1,0 +1,134 @@
+"""Compile-only callback ownership checks. ownership_steps covers the drop traces."""
+from . import Case
+
+
+# Two local callbacks of identical type can have different close effects.
+_HEADER = """import std/str
+append(p *str.Buf) uses alloc: p.push("x")
+finish(p *str.Buf) uses alloc: p.close()
+discard(p *str.Buf) uses alloc:
+ cb=finish
+ cb(p)
+"""
+
+
+def _case(name, source, expected="pass", contains=()):
+    return Case("ownership_callback_" + name, "temporal", "check", expected,
+                _HEADER + source + "\n", selfhost_strict=True, must_contain=contains)
+
+
+def _closed(name, body):
+    source = f"""run(p *str.Buf,n uint) uint uses alloc:
+ {body}
+ p.len"""
+    return _case(name, source, "err:E123", ("use of closed/freed variable 'p'",))
+
+
+_SHADOW = """cb=finish
+ if n>0:
+  cb fn(*str.Buf)=append
+  cb(p)"""
+
+
+CASES = [
+    _case("repeat", """run(p *str.Buf) uses alloc:
+ cb=append
+ cb(p)
+ cb(p)"""),
+    _case("typed_shadow", "run(p *str.Buf,n uint) uses alloc:\n " + _SHADOW + "\n p.close()"),
+    _closed("shadow_exit", _SHADOW + "\n cb(p)"),
+    _case("read_then_close", """inspect(p *str.Buf): _=p.len
+run(p *str.Buf) uses alloc:
+ cb=inspect
+ cb(p)
+ p.close()"""),
+    _case("unknown_const", """run(p const *str.Buf,cb fn(const *str.Buf)) uint:
+ v=p.as_str()
+ cb(p)
+ v.len"""),
+    _case("unknown_mut", """run(p *str.Buf,cb fn(*str.Buf)) uint uses alloc:
+ cb(p)
+ p.len""", "err:E123", ("use of closed/freed variable 'p'",)),
+    _case("stale_view", """run() uint uses alloc:
+ b=str.repeat("x",1)
+ v=b.as_str()
+ cb=append
+ cb(&b)
+ v.len""", "err:E130", ("'v'",)),
+    # Each construct can retire a previously exact binding.
+    _closed("branch", "cb=append\n if n>0: cb=finish\n cb(p)"),
+    _closed("tuple", "cb=append\n _,cb=(n,finish)\n cb(p)"),
+    _closed("address", "cb=append\n slot=&cb\n *slot=finish\n cb(p)"),
+    _closed("capture", "cb=append\n change=|| { cb=finish }\n change()\n cb(p)"),
+    _closed("backedge", "cb=append\n for _..n:\n  cb(p)\n  cb=finish"),
+    _closed("defer", "cb=finish\n if n>0: defer cb(p)"),
+]
+
+
+# Read the caller's owner after forwarding through the helper. Check the
+# owner name too, so an unrelated cleanup diagnostic cannot satisfy E123.
+def _forward(name, helper, call, closes):
+    source = f"""{helper}
+run() uint uses alloc:
+ b=str.buf_new()
+ {call}
+ b.len"""
+    if closes:
+        return _case(name, source, "err:E123", ("use of closed/freed variable 'b'",))
+    return _case(name, source)
+
+
+for action in ("append", "finish"):
+    closes = action == "finish"
+    CASES.append(_forward("helper_" + action, f"""helper(p *str.Buf) uses alloc:
+ cb={action}
+ cb(p)""", "apply=helper\n apply(&b)", closes))
+    CASES.append(_forward("identity_" + action, f"""identity(p *str.Buf) *str.Buf: p
+helper(p *str.Buf) uses alloc:
+ cb=identity
+ q=cb(p)
+ {action}(q)""", "helper(&b)", closes))
+
+CASES.append(_forward("unknown_relay", """relay(action fn(*str.Buf),p *str.Buf) uses alloc:
+ cb=action
+ cb(p)""", "apply=relay\n apply(finish,&b)", True))
+
+for kind, ty, arg in (("field", "str.Buf", "&s.buf"), ("pointer", "*str.Buf", "s.buf")):
+    CASES.append(_case("relay_" + kind, f"""struct State: buf {ty}
+relay(s *State,action fn(*str.Buf)) uses alloc: action({arg})
+run(s *State) uint uses alloc:
+ relay(s,finish)
+ s.buf.len""", "err:E123"))
+
+# With no later read, only a definite close can disarm implicit cleanup.
+for kind, invoke in (("always", "cb(p)"), ("maybe", "if done: cb(p)")):
+    CASES.append(_case("cleanup_" + kind, f"""helper(p *str.Buf,done bool) uses alloc:
+ cb=finish
+ {invoke}
+run(done bool) uses alloc:
+ b=str.buf_new()
+ helper(&b,done)""", "pass" if kind == "always" else "err:E123",
+                       () if kind == "always" else ("only conditionally closed",)))
+
+# W only forwards a pointer. Watch actually reads it during destruction.
+_WRAP = """import std/vec
+struct W: p *vec.Vec<uint>
+kill(w W) uses alloc: w.p.close()
+struct Watch: p *vec.Vec<uint>
+Watch.close(): _=p.len
+f() uses alloc:
+ v=vec.new<uint>()
+ w=W{p=&v}
+ """
+_TWICE = "double-close of already-closed 'v'"
+CASES += [
+    Case("ownership_callback_wrap_double", "temporal", "check", "err:E123",
+         _WRAP + "kill(w)\n v.close()\n", must_contain=(_TWICE,), selfhost_strict=True),
+    Case("ownership_callback_wrap_prior", "temporal", "check", "err:E130",
+         _WRAP + "v.close()\n fp=kill\n fp(w)\n", allow_extra=("E123",),
+         must_contain=("use of 'w' invalidated by mutation of 'v'", "E123", _TWICE), selfhost_strict=True),
+    Case("ownership_callback_wrap_cleanup", "temporal", "check", "err:E130",
+         _WRAP + "g=Watch{&v}\n fp=kill\n fp(w)\n", allow_extra=("E123",),
+         must_contain=("cleanup of 'g' invalidated by mutation of 'v'", "E123", "only conditionally closed"),
+         must_not_contain_re=r"cleanup of 'w' invalidated", selfhost_strict=True),
+]

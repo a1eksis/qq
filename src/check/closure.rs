@@ -285,7 +285,7 @@ impl Checker<'_> {
 
     pub(super) fn binding_kind(&mut self, arena: &Arena, ctx: &FnCtx, value: ExprId, ty: TyId) -> BindingKind {
         match self.origins(arena, ctx, value, ty).all {
-            0 => BindingKind::Local,
+            0 => self.fn_value_kind(arena, ctx, Some(value), ty),
             src => BindingKind::Closure(src),
         }
     }

@@ -20,14 +20,21 @@ compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
    out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
  out
 
-// Removing T transfers its storage. Send currently excludes borrowed views.
-_moves_vec_element(sm *Sema,fi uint) bool uses alloc:
+// A removed element owns its storage. A cloned handle owns a separate
+// reference. In both cases Send excludes borrowed payloads.
+_std_owned_result(sm *Sema,fi uint) bool uses alloc:
  f=&sm.fns[fi]
- if f.recv>=sm.structs.len || !(f.name in "pop","swap_remove"): return false
+ if f.recv>=sm.structs.len || !(f.name in "pop","swap_remove","clone"): return false
  s=&sm.structs[f.recv]
- if s.module!=f.module || !s.is_mono || s.orig_name!="Vec" || s.orig_n!=1: return false
+ if s.module!=f.module || !s.is_mono || s.orig_n!=1: return false
  t=sm.tids[s.orig_s]
  if t==NO || t==T_ERR: return false
+ if f.name=="clone":
+  if !(s.orig_name in "Shared","SharedLock","OneShot"): return false
+  if f.par_n!=0 || f.fallible || f.err_n!=0 || f.ret>=sm.tys.len: return false
+  rt=sm.tys[f.ret]
+  return rt.kind==K_STRUCT && rt.a==f.recv && std_short_name(sm.ctx,s.module)=="par" && is_send_ty0(sm,t)
+ if s.orig_name!="Vec": return false
  if f.name=="pop":
   if f.par_n!=0 || !sm.is_opt(f.ret) || sm.unwrap_opt(f.ret)!=t: return false
  elif f.par_n!=1 || f.ret!=t: return false
@@ -39,7 +46,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool use
  use esc_ret = vec.with_cap<byte>(nf); use todo = vec.with_cap<byte>(nf); use ntodo = vec.with_cap<byte>(nf); use uses_fp = vec.zeros<byte>(nf)
  for fi..nf:
   todo.push(1); rt=sm.fns[fi].ret
-  esc_ret.push(if rt<sm.ty_flags.len && (sm.ty_flags[rt]&1)!=0 && !_moves_vec_element(sm,fi): 1 else: 0)
+  esc_ret.push(if rt<sm.ty_flags.len && (sm.ty_flags[rt]&1)!=0 && !_std_owned_result(sm,fi): 1 else: 0)
  use any_m = vec.zeros<uint>(nf)
  work = StoreScratch{}
  fl = FlowCtx{scratch=&work =sm sum=out any_m=&any_m has_temps=sm.drops.pend_map.len!=0 env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}

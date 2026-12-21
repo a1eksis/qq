@@ -38,6 +38,8 @@ qq c selfhost/src/main.qq
 qq d tests/qq/*.qq examples/*.qq examples/multi/main.qq std/*.qq
 ```
 
+For a staged compiler outside its installation tree, point `QQ_STD` at the matching trusted SDK. From this checkout, run `QQ_STD="$PWD/std" /tmp/stage1 check selfhost/src/main.qq`. A discovered project `std/` directory alone does not grant SDK privileges.
+
 ## Try the examples
 
 [Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Channels](examples/channels.qq) counts newlines and bytes in parallel and prints results in argument order. [Percentiles](examples/multi/main.qq) calls a sibling module to sort millisecond samples and report nearest-rank p50 and p95. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
@@ -46,6 +48,7 @@ qq d tests/qq/*.qq examples/*.qq examples/multi/main.qq std/*.qq
 qq run examples/frames.qq
 qq run examples/logging.qq
 qq run examples/channels.qq -- README.md examples/frames.qq
+qq test -k "typed worker" examples/channels.qq
 qq run examples/multi/main.qq -- 9 14 9 30 12
 qq run examples/contracts.qq
 qq verify --no-tests examples/contracts.qq
@@ -61,11 +64,15 @@ qq find "parse decimal without allocation"
 qq run examples/ledger.qq
 qq find "stream compressed file"
 qq run examples/upload.qq
+qq find "format float without allocation"
+qq test -k downmix tests/qq/iteration.qq
 ```
 
 In [Ledger](examples/ledger.qq), `str.split_once(s, sep str) ?(str, str)` returns two slices that borrow the line. `decimal.parse(s str) ?Decimal` reads the amount without allocating. The number survives `line.clear()`.
 
 [Upload](examples/upload.qq) feeds borrowed parts to `gzip_enc.encoder()` and returns an owned `str.Buf` once the whole form is valid. To stream to a file where partial output is acceptable, call `file.write_all(out.as_str())?` then `out.clear()` after each `enc.write(chunk, &out)` and after `enc.finish(&out)`.
+
+[Downmix](tests/qq/iteration.qq) mixes two adjacent channels in place and appends each result to one CSV buffer with `out.push(f"{sample:.2f}")`. For a single value without allocation, pass a 320-byte array to `str_float.fixed(sample,2,scratch)`. Finite results borrow the array.
 
 [Geometry](examples/dylib_math.qq) exports qq functions to C. Build the static library and include its generated header to pass points by value. This client prints `5`.
 

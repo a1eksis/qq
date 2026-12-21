@@ -30,6 +30,11 @@ SafetySum.is_owning_ty(sm *Sema, ty uint) bool:
 
 SafetySum.is_owning_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_owning_ty(sm, sm.einfo[id].ty)
 
+SafetySum.is_mut_owner_ptr(sm *Sema, ty uint) bool:
+ if ty==NO: return false
+ t=sm.tys[ty]
+ t.kind==K_PTR && !t.flag && is_owning_ty(sm,t.a)
+
 // Reference collection recurses, but completes before another store is visited.
 struct StoreScratch: targets, refs Vec<uint>
 
@@ -113,6 +118,10 @@ _match_flow(fl *FlowCtx, scrut, a_s, a_n uint, tail bool) uint uses alloc:
 _binding_flow(fl *FlowCtx,id,dst uint,local bool) uint uses alloc:
  sm=fl.sm; ty=sm.einfo[id].ty; view=safety.array_view(sm,ty,dst)
  v=expr_flow(fl,id,view,view,!view)
+ // A copied implicit scalar, like a named field read, does not borrow its receiver.
+ if local && T_BOOL<=ty<=T_F64 && (sm.einfo[id].rk in RK_WITH_FIELD,RK_SELF_FIELD):
+  fl.last_a=0
+  return 0
  if local || view || (ty<sm.ty_flags.len && (sm.ty_flags[ty]&1)!=0): return v
  fl.last_a=0
  0
@@ -123,6 +132,15 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
   it = i + 1 == n; is_t = tail && it; sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
   fl.record=if record!=0 && safety_projection.immediate(sm,sid): record else: 0
   record=0
+  // Plain scalar bindings and discards cannot rebind pointers or run cleanup.
+  if fl.record!=0:
+   ty=NO
+   if k==SK_DECL: ty=sm.sinfo[sid].var_ty
+   elif k==SK_ASSIGN && st.b==AO_SET:
+    dst=&ctx.exprs[st.a]
+    if sm.einfo[st.a].rk==RK_LOCAL: ty=sm.einfo[st.a].ty
+    elif dst.kind==EK_IDENT && dst.s=="_": ty=sm.einfo[st.c].ty
+   if T_BOOL<=ty<=T_F64: record=fl.record
   if k == SK_EXPR:
    sa = st.a
    if !it { if ctx.exprs[sa].kind > EK_DOTIDENT { expr_eff(fl, sa) }; lb = 0; la = 0; continue }
@@ -246,11 +264,14 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
  if rmu!=0 && (has_st || ((fmp|fam)&1)!=0) && (recv==NO || safety_store.external(sm,recv)): writable=1
  if has_st { slots[0].b=rmb; slots[0].a=rma; if recv!=NO: slots[0].expr=recv+1 }
  ob = 0; oa = 0; hi_all = 0; gdst = if has_st && recv != NO && safety_store.is_global_flow(fl, recv): 1 else: 0
- rd=rmu
- if has_st && recv!=NO && rmu!=0 && (fl.record!=0 || ctx.exprs[recv].kind==EK_STRUCT):
+ rd=rmu; record=NO
+ if has_st && recv!=NO && (fl.record!=0 || ctx.exprs[recv].kind==EK_STRUCT):
   dst,src=safety_projection.setter(fl,recv,fid,eival)
   if dst!=NO:
    rd=safety_store.place_mask(fl,dst)
+   // A named record retains the write, and its pointer can refer to a local.
+   if sm.einfo[recv].rk==RK_LOCAL: record=recv
+   slots[0].expr=dst+1
    if src!=NO:
     slots[0].b=expr_flow(fl,src)
     slots[0].a=fl.last_a
@@ -290,8 +311,8 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
     if (au & ~fl.backing_m)!=0 && (sum.backing_mut[fid]&bit)!=0 && safety_field.transfers_storage(sm,av): fl.backing_m|=au
     elif (au&fl.record_vec)!=0 && !safety_field.record_vector(sm,sm.einfo[av].ty): fl.backing_m|=au&fl.record_vec
    if (writable&bit)!=0 && amb != 0 && (fl.ar_m & amb) != amb && !fl.in_arena_trust && ((fam & bit) != 0 || (sum.has_any_ar && (fmp & bit) != 0 && in_ar_place(sm, &sum.is_ar, av))): fl.ar_m |= amb
-   if (fc & bit) != 0 { wr = (fcp & bit) != 0 || safety_store.field_pointer(fl, av); dm = safety_arena.direct_mask_ext(fl, av, wr, 0); fl.close |= dm; if wr: fl.close_p |= dm }
- if has_st: safety_store.propagate(fl,fid,slots,writable,gdst,hi_all,rd)
+   if (fc & bit) != 0: safety_arena.call_close_arg(fl,id,av,(fcp & bit)!=0)
+ if has_st: safety_store.propagate(fl,fid,slots,writable,gdst,hi_all,rd,record)
  fl.last_a = oa; ob
 
 _ignored_inputs(fl *FlowCtx,key,mb uint):
@@ -361,6 +382,9 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
   if k == EK_CALL:
    ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]; rk = cei.rk
    if rk == RK_FN: return _call_flow(fl, id, NO, cei.r1, ed, eival)
+   if rk == RK_LOCAL:
+    fid=closure.exact_callee(sm,ea,eival)
+    if fid!=NO: return _call_flow(fl,id,NO,fid,ed,eival)
    if rk == RK_METHOD: return _call_flow(fl, id, if cei.r2 == 1: NO else: ctx.exprs[ea].a, cei.r1, ed, eival)
    if rk == RK_BUILTIN:
     bid = cei.r1
@@ -397,6 +421,9 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
     amb = expr_flow(fl, av); au = amb | fl.last_a
     if rk == RK_IFACE_CALL || is_escape_expr_ty(sm, av):
      all |= au
+     // An unknown callback can close a forwarded pointer to an owner.
+     if au!=0 && !(rk in RK_IFACE_CALL,RK_EXTERN) && fl.sum.is_mut_owner_ptr(sm,sm.einfo[av].ty):
+      safety_arena.call_close_arg(fl,id,av,false)
      if cg && is_escape_expr_ty(sm, av) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0): g |= au
    fl.mut_p |= all | c_m; fl.glob |= g; if !fl.in_arena_trust { fl.ar_m |= all | c_m }; safety_store.expand(fl, all, all); fl.last_a = 0; return if is_escape_expr_ty(sm, id): all | c_m else: all
   if k == EK_BINARY:

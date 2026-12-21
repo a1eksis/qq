@@ -1,5 +1,5 @@
-/// Lexical search over public std declarations, with optional session reuse.
-import ast.*; import pool.*; import sigs.*
+/// Standard library listings and lexical search with optional session reuse.
+import ast.*; import cli_aux.*; import pool.*; import sigs.*
 
 const LIMIT=5
 struct Hit: score,line uint, mod,name,sig str
@@ -17,8 +17,7 @@ modules(sp *Pool,sdir str) Vec<str>!io uses alloc io mem:
  paths=vec.new<str>()
  for nm in dl.names:
   if nm.len<=3 || !str.ends_with(nm,".qq"): continue
-  fp=pkg_cache.join_raw(sp,sdir,nm)
-  if fs.is_file(fp): paths.push(fp)
+  paths.push(pkg_cache.join_raw(sp,sdir,nm))
  sort_strs(&paths)
  paths
 
@@ -95,8 +94,9 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
  search=terms.len!=0; hits=vec.new<Hit>(); cnt=0
  ctx=ctx_new(); plan=query_cache.new(false)
  if as_json && !search: sb.push_byte('[')
- for i..paths.len:
-  fp=paths[i]; stem=str.path_stem(fp); nm=fp[fp.len-stem.len-3..]
+ for fp in *paths:
+  if !fs.is_file(fp): continue
+  stem=str.path_stem(fp); nm=fp[fp.len-stem.len-3..]
   rok = true; src = fs.read_all(fp) !_ { rok = false; "" }
   if !rok:
    if search: return (nm,"qq find: cannot read module")
@@ -127,3 +127,43 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
  if search: render(&hits,as_json,sb)
  elif as_json: sb.push_byte(']')
  ("","")
+
+/// `qq std [mod] [--all] [--lines] [--json]`
+cmd_std(st, n uint) int uses io alloc mem:
+ as_json = false; show_all = false; mod_arg = ""
+ for i in st..n:
+  a = os.argv(i)
+  if a == "--json": as_json = true
+  elif a == "--all": show_all = true
+  elif a == "--lines": _ = 0
+  elif str.starts_with(a, "-"): return err_flag("std", a)
+  elif mod_arg.len == 0: mod_arg = a
+  else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 }
+ sp = pool_new(); sdir = find_cli_std_dir(&sp)
+ if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
+ if mod_arg.len > 0:
+  sub = mod_arg
+  if str.starts_with(sub, "std/"): sub = sub[4..]
+  if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
+  if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
+  fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
+  if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
+  ctx = ctx_new(); defer close_ctx_srcs(&ctx)
+  fv = vec.with_cap<str>(1); fv.push(fp)
+  if !parse_files_only(&ctx, &fv): return 1
+  out=doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all})
+  io.print(out.as_str()); return 0
+ terms=vec.new<str>()
+ scan_std(&sp,sdir,as_json,&terms)
+
+scan_std(sp *Pool,sdir str,as_json bool,terms const *Vec<str>) int uses io alloc mem:
+ paths=modules(sp,sdir) !_:
+  if terms.len>0: return query_error(sdir,"qq find: cannot list directory",as_json)
+  io.eprintln("qq std: cannot read std/"); return 1
+ sb=str.buf_with_cap(paths.len*80+16)
+ idx=new_index()
+ name,err=idx.scan(&paths,terms,sp,&sb,as_json,false)
+ if err.len>0: return query_error(name,err,as_json)
+ if as_json: sb.push_byte('\n')
+ io.print(sb.as_str())
+ 0

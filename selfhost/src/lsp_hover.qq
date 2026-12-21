@@ -1,0 +1,126 @@
+/// Markdown hover for the declaration selected in a checked editor snapshot.
+import ast.*
+
+_fmt_strs(ctx *Ctx, s uint, n uint, sep str, sb *Buf) uses alloc:
+ for i..n { if i > 0: sb.push(sep); sb.push(ctx.strs[s + i]) }
+
+fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc:
+ k = dl.kind
+ if k in DK_CONST, DK_GLOBAL:
+  pfx = if k == DK_CONST: "const" else: "mut"
+  sb.push(f"{pfx} {dl.name}")
+  if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
+ elif k == DK_ERRALIAS:
+  sb.push(f"type {dl.name}="); _fmt_strs(ctx, dl.a, dl.b, "|", sb)
+  for j..dl.d: sb.push(f"-{ctx.strs[dl.c + j]}")
+ elif k == DK_STRUCT:
+  if dl.flag: sb.push("packed ")
+  sb.push(f"struct {dl.name}"); sigs.push_targs(ctx, dl.a, dl.b, sb); sb.push(": ")
+  for i..dl.d:
+   if i > 0: sb.push(", ")
+   f = ctx.fields[dl.c + i]; sb.push(f"{f.name} "); sigs.fmt_te_to(ctx, f.ty, sb)
+ elif k == DK_IFACE: _=doc.fmt_ast_decl_to(ctx,dl,false,sb)
+ elif k == DK_ENUM:
+  sb.push(f"enum {dl.name}"); sigs.push_targs(ctx, dl.a, dl.b, sb); sb.push(": ")
+  for i..dl.d:
+   if i > 0: sb.push(", ")
+   sb.push(ctx.variants[dl.c + i].name)
+ elif k == DK_EXTERN:
+  sb.push(f"extern {dl.name}"); sigs.fmt_ast_params_ex(ctx, dl.a, dl.b, true, true, true, ", ", "void", sb)
+  if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
+ elif k == DK_FN:
+  fd = ctx.fndecls[dl.a]
+  if fd.fallible && !fd.has_err: sb.push_byte('!')
+  if fd.recv.len > 0 { sb.push(fd.recv); sigs.push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
+  sb.push(fd.name); sigs.push_targs(ctx, fd.tp_s, fd.tp_n, sb); sigs.fmt_ast_params_ex(ctx, fd.par_s, fd.par_n, true, true, true, ", ", "void", sb)
+  if fd.ret != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, fd.ret, sb) }
+  if fd.has_err:
+   sb.push_byte('!'); _fmt_strs(ctx, fd.ea_s, fd.ea_n, "|", sb)
+   for j..fd.es_n: sb.push(f"-{ctx.strs[fd.es_s + j]}")
+  if fd.eff_n > 0 { sb.push(" uses "); _fmt_strs(ctx, fd.eff_s, fd.eff_n, " ", sb) }
+
+_push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc:
+ first=ln
+ while first>1:
+  t=str.trim_left(sigs.get_line(text,li,first-1))
+  if !str.starts_with(t,"///") || str.starts_with(t,"////"): break
+  first--
+ if first==ln: return
+ sb.push_byte('\n')
+ for i in first..ln:
+  sb.push(f"\n{doc.strip_doc(sigs.get_line(text,li,i))}")
+
+// Partial documents can still have a complete AST for a local call or type.
+// Only use a unique declaration in this module, never a method by spelling.
+_fallback(sm *tys.Sema,root uint,word str) uint uses alloc mem:
+ ctx=sm.ctx
+ m=ctx.mods[root]
+ found=NO
+ receiver=false
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.kind==DK_FN && ctx.fndecls[d.a].recv.len>0:
+   if ctx.fndecls[d.a].recv.ptr==word.ptr: receiver=true
+   continue
+  if d.kind==DK_TEST || d.name!=word: continue
+  if found!=NO: return NO
+  found=m.decl_s+i
+ if found==NO: return NO
+ k=ctx.decls[found].kind
+ if k in DK_STRUCT,DK_ENUM,DK_IFACE:
+  if receiver: return found
+  for t in ctx.tys:
+   if t.kind==TE_NAMED && t.s.ptr==word.ptr: return found
+   if t.kind==TE_GENERIC && t.s.len==0 && t.s2.ptr==word.ptr: return found
+  return NO
+ if !(k in DK_FN,DK_EXTERN,DK_CONST,DK_GLOBAL): return NO
+ key=NO
+ for i..ctx.exprs.len:
+  e=&ctx.exprs[i]
+  if e.file!=m.file || e.kind!=EK_IDENT || e.s.ptr!=word.ptr: continue
+  if i<sm.einfo.len && sm.einfo[i].rk!=tys.RK_NONE: return NO
+  if key==NO: key=i
+ if key==NO: return NO
+ for st in ctx.stmts:
+  if st.kind==SK_ASSIGN && st.a==key: return NO
+ if lsp_complete.shadowed(sm,root,key,word): return NO
+ found
+
+target(sm *tys.Sema,root,off uint,word str) uint uses alloc mem io:
+ ctx=sm.ctx
+ if root>=ctx.mods.len || word.len==0: return NO
+ if loc=lsp_def.resolve(sm,root,off):
+  name=ctx.files[loc.file].src[loc.start..loc.end]
+  for i..ctx.decls.len:
+   d=&ctx.decls[i]
+   if d.file==loc.file && d.kind!=DK_TEST && d.name.ptr==name.ptr: return i
+  // A resolved local, field or type parameter must not inherit a global's docs.
+  return NO
+ src=ctx.files[ctx.mods[root].file].src
+ if off>=src.len || word.len>src.len-off: return NO
+ _fallback(sm,root,src[off..off+word.len])
+
+render(sm *tys.Sema,root,off uint,word str) Buf uses alloc mem io:
+ out=str.buf_new()
+ md=str.buf_new()
+ md.push("```qq\n")
+ bid=lsp_builtins.at(sm,root,word)
+ if bid!=0:
+  info=lsp_builtins.info(bid,word)
+  info.label(bid,&md)
+  md.push("\n```\n\n");md.push(info.summary)
+ else:
+  di=target(sm,root,off,word)
+  if di==NO {out.push("null");return out}
+  ctx=sm.ctx
+  d=ctx.decls[di]
+  fmt_decl(ctx,d,&md)
+  md.push("\n```")
+  text=ctx.files[d.file].src
+  li=sigs.build_lines(text)
+  _push_docs(text,&li,d.line,&md)
+ out.reserve(md.len+48)
+ out.push("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+ json.push_str(&out,md.as_str())
+ out.push("}}")
+ out

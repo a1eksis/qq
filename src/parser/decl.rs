@@ -186,7 +186,7 @@ impl Parser<'_> {
         let (name, vsp) = self.expect_ident("enum variant");
         let mut fields = Vec::new();
         if self.eat(&TokKind::LParen) {
-            while !matches!(self.cur().kind, TokKind::RParen | TokKind::Eof) {
+            while !self.at(&TokKind::RParen) && !self.at_stmt_end() {
                 let before = self.pos;
                 if self.starts_explicit_type()
                     && !(self.at_ident() && self.peek(1).kind == TokKind::Colon)
@@ -459,7 +459,7 @@ impl Parser<'_> {
         self.expect(&TokKind::LParen, "`(`");
         let mut out = Vec::new();
         let mut pending = Vec::new();
-        while !matches!(self.cur().kind, TokKind::RParen | TokKind::Eof) {
+        while !self.at(&TokKind::RParen) && !self.at_stmt_end() {
             // Preserve even untyped `use NAME`. Write `use: T` to name the parameter itself.
             let use_fields = self.at_use_param();
             if use_fields { self.bump(); }

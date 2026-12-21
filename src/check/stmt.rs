@@ -197,7 +197,7 @@ impl Checker<'_> {
                 } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
                 }
-                ctx.define(name, vt);
+                ctx.bind(name, vt, self.fn_value_kind(arena, ctx, *value, vt));
                 if ctx.report { self.stmt_var_ty.insert(sid, vt); }
             }
             Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, span),

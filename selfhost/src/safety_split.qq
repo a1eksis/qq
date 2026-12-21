@@ -45,19 +45,25 @@ Facts.clear() { named.clear(); addressed.clear() }
 _touches(x _Span,v uint) bool:
  x.root==v || (x.lo.local && x.lo.n==v) || (x.hi.local && x.hi.n==v)
 
-// The middle slice has passed its own lo <= hi check before the callee runs.
-_between(m,a,b _Span) bool:
- (_at_most(a.hi,m.lo) && _at_most(m.hi,b.lo)) || (_at_most(b.hi,m.lo) && _at_most(m.hi,a.lo))
-
-three_slices(sc *SCtx,first uint) bool:
- ctx=sc.sm.ctx
- x=_part(sc,ctx.cargs[first].val,true) else return false
- y=_part(sc,ctx.cargs[first+1].val,true) else return false
- z=_part(sc,ctx.cargs[first+2].val,true) else return false
- if x.root!=y.root || x.root!=z.root: return false
- for v in sc.splits.addressed:
-  if _touches(x,v) || _touches(y,v) || _touches(z,v): return false
- if !(_between(x,y,z) || _between(y,x,z) || _between(z,x,y)): return false
+// Each slice checks lo <= hi before the call. A path orders even distant slices.
+_slice_chain(sc *SCtx,first,n uint) bool:
+ if n<3 || n>=64: return false
+ spans _Span[64]
+ for i..n:
+  part=_part(sc,sc.sm.ctx.cargs[first+i].val,true) else return false
+  if i!=0 && spans[0].root!=part.root: return false
+  for v in sc.splits.addressed: if _touches(part,v): return false
+  spans[i]=part
+ before uint[64]
+ for i..n:
+  for j..n:
+   if _at_most(spans[i].hi,spans[j].lo): before[i]|=1<<j
+ for k..n:
+  for i..n:
+   if (before[i] & (1<<k))!=0: before[i]|=before[k]
+ for i..n:
+  for j..i:
+   if (before[i] & (1<<j))==0 && (before[j] & (1<<i))==0: return false
  sc.dl.proof_uses++
  true
 
@@ -68,10 +74,15 @@ Facts.forget(v uint):
   i--; e=named[i]
   if e.id==v || _touches(e.span,v): _=named.swap_remove(i)
 
+forget_views(sc *SCtx,v uint):
+ if sc.dl.guard_ptrs.len>0: safety_pointee.forget_guard(sc,v)
+ if sc.dl.string_records.len>0: safety_cursor.forget_record(sc,v)
+ if sc.splits.named.len>0: sc.splits.forget(v)
+
 address(sc *SCtx,v,ty uint) uses alloc:
  safety_projection.keep(sc,v)
  if sc.dl.pointees.len>0: _=sc.dl.pointees.remove(v)
- if sc.splits.named.len>0: sc.splits.forget(v)
+ forget_views(sc,v)
  if ty==NO || (ty!=T_U64 && !(sc.sm.tys[ty].kind in K_SLICE,K_BYTES)): return
  if !safety_util.has_u(&sc.splits.addressed,v): sc.splits.addressed.push(v)
 
@@ -105,25 +116,26 @@ _separate(x,y _Span) bool:
  // Bounds checks rule out reversed slices, so hi<=lo means empty.
  x.root==y.root && (_at_most(x.hi,y.lo) || _at_most(y.hi,x.lo) || _at_most(x.hi,x.lo) || _at_most(y.hi,y.lo))
 
-separate_named(sc *SCtx,st *State,a,b,key,via uint) bool uses alloc:
+separate_named(sc *SCtx,st *State,a,b,key,via uint,chain *uint) bool uses alloc:
  if a==NO || sc.splits.named.len<2: return false
  x=sc.splits.get(a) else return false
  y=sc.splits.get(b) else return false
  sc.dl.proof_uses++
  if _separate(x,y): return true
- // Only this call's live arguments can witness the middle range.
+ // Only live views passed together in this call can witness a chain.
  if via==NO || sc.in_trust || x.root!=y.root || sc.splits.named.len<3: return false
  sm=sc.sm; ctx=sm.ctx; id=key^(1<<30)
  if id>=ctx.exprs.len: return false
  call=ctx.exprs[id]
- if call.kind!=EK_CALL || call.ival!=3: return false
+ if call.kind!=EK_CALL || call.ival<3 || call.ival>=64: return false
+ offset=if sm.einfo[call.a].rk==RK_METHOD: 1 else: 0
  i=NO; j=NO
- for k..3:
+ for k..call.ival:
   ei=sm.einfo[ctx.cargs[call.d+k].val]
   if ei.rk!=RK_LOCAL || (ei.r1<st.inv_own.len && st.inv_own[ei.r1].own!=NO): return false
   if ei.r1==a: i=k
   if ei.r1==b: j=k
- i!=NO && j!=NO && sibling_args(sc,st,id,i,j)
+ i!=NO && j!=NO && sibling_args(sc,st,id,i+offset,j+offset,chain)
 
 // Direct arrays and owned buffers keep their field. Stored views may point across fields.
 struct _FieldArg: root,slot uint, view bool
@@ -151,8 +163,20 @@ _inline_arg(sc *SCtx,id uint,receiver bool=false) ?_FieldArg uses alloc:
  if base.rk!=RK_LOCAL: return none
  _FieldArg{base.r1 field.r2 view}
 
+// Evaluating other arguments cannot change the split point or either descriptor.
+_pair(sm *Sema,first,n,i,j uint) bool:
+ if i>=n || j>=n || i==j: return false
+ for k..n:
+  if k!=i && k!=j && !reserve.scalar_leaf(sm,sm.ctx.cargs[first+k].val): return false
+ true
+
+_ordered(sc *SCtx,first,n,params uint,chain *uint) bool:
+ if n<3 || n!=params: return false
+ if *chain==NO: *chain=if _slice_chain(sc,first,n): 1 else: 0
+ *chain!=0
+
 // Only relax the conflict between these operands, never the mutation checks.
-sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
+sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
  if ex.kind!=EK_CALL: return false
  fn_=sm.einfo[ex.a]; f=fn_.r1
@@ -162,13 +186,14 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  if fn_.rk==RK_METHOD:
   if !no_escape || fn_.r2!=0: return false
   recv=ctx.exprs[ex.a].a; n=ctx.explicit_args(&ex)
-  // Group zero is the receiver. The two operands stay in source order, even if named.
-  if i==1 && j==2 && n==2:
+  // Group zero is the receiver. Explicit operands stay in source order.
+  if i>0 && j>0:
    base=sm.einfo[recv]
    if base.rk!=RK_LOCAL || !safety_field.isolated_storage(sm,base.ty) || sc.sum.is_owning_ty(sm,base.ty): return false
    sig=&sm.fns[f]
    if sig.has_trust || sig.has_arena_trust || ((sig.decl_eff|sig.inf_eff)&EFF_MEM)!=0: return false
-   return disjoint(sc,ctx.cargs[ex.d].val,ctx.cargs[ex.d+1].val,true,true)
+   if !_pair(sm,ex.d,n,i-1,j-1): return _ordered(sc,ex.d,n,sm.fns[f].par_n,chain)
+   return disjoint(sc,ctx.cargs[ex.d+i-1].val,ctx.cargs[ex.d+j-1].val,true,true)
   if i!=0 || j!=1 || n!=1: return false
   a=_inline_arg(sc,recv,true) else return false
   b=_inline_arg(sc,ctx.cargs[ex.d].val) else return false
@@ -180,8 +205,8 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
    if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
  if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
   n=ctx.explicit_args(&ex)
-  if n==3 && sm.fns[f].par_n==3 && three_slices(sc,ex.d): return true
-  if disjoint(sc,lhs,rhs,n==2): return true
+  if _ordered(sc,ex.d,n,sm.fns[f].par_n,chain): return true
+  if disjoint(sc,lhs,rhs,_pair(sm,ex.d,n,i,j)): return true
  a=sm.einfo[lhs]; b=sm.einfo[rhs]
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
  // Distinct inline addresses need not imply distinct stored pointers.

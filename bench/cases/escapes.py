@@ -461,3 +461,127 @@ relay(v *uint) uses mem: take(v,{args[2:]}&saved)
 probe() uses mem {{ x=1; relay(&x) }}
 """, selfhost_strict=True,
     ))
+
+_WRAP_OUT = "struct Out: p **uint\nstore_it(o Out,x *uint): *(o.p)=x\n"
+_WRAP_TUP = "store_t(o (**uint,uint),x *uint): *(o.0)=x\n"
+_WRAP_BOX = """struct Box: n uint
+struct Out: p **uint
+Box.stash(out **uint): *out=&n
+Box.stash_w(o Out): *(o.p)=&n
+"""
+_WRAP_VIEW = """import std/str
+struct Slot: text str
+struct Out: p *Slot
+store_v(o Out,s str): o.p.text=s
+"""
+CASES.extend([
+    Case("wrapper_store_struct_direct", "temporal", "check", "err:E122",
+         _WRAP_OUT + "sneaky(out **uint) { x=3405691582; store_it(Out{p=out},&x) }\n", selfhost_strict=True),
+    Case("wrapper_store_struct_fnptr", "temporal", "check", "err:E122",
+         _WRAP_OUT + "sneaky(out **uint) { x=3405691582; fp=store_it; fp(Out{p=out},&x) }\n", selfhost_strict=True),
+    Case("wrapper_store_struct_local", "temporal", "check", "err:E122",
+         _WRAP_OUT + "sneaky(out **uint) { x=3405691582; o=Out{p=out}; store_it(o,&x) }\n", selfhost_strict=True),
+    Case("wrapper_store_tuple_lit", "temporal", "check", "err:E122",
+         _WRAP_TUP + "sneaky(out **uint) { x=1; store_t((out,1),&x) }\n", selfhost_strict=True),
+    Case("wrapper_store_tuple_local", "temporal", "check", "err:E122",
+         _WRAP_TUP + "sneaky(out **uint) { x=1; t=(out,1); store_t(t,&x) }\n", selfhost_strict=True),
+    Case("wrapper_store_recv_plain", "temporal", "check", "err:E122",
+         _WRAP_BOX + "sneaky(out **uint) { b=Box{42}; b.stash(out) }\n", selfhost_strict=True),
+    Case("wrapper_store_recv_wrapper", "temporal", "check", "err:E122",
+         _WRAP_BOX + "sneaky(out **uint) { b=Box{42}; b.stash_w(Out{p=out}) }\n", selfhost_strict=True),
+    Case("wrapper_store_recv_val_param", "temporal", "check", "err:E122",
+         _WRAP_BOX + "sneaky(b Box,out **uint): b.stash(out)\n", selfhost_strict=True),
+    Case("wrapper_store_recv_view_param_ok", "temporal", "check", "pass",
+         "struct View: s str\nView.stash(out *str): *out=s\nok_view(v View,out *str): v.stash(out)\n", selfhost_strict=True),
+    Case("wrapper_store_recv_ptr_param_ok", "temporal", "check", "pass",
+         _WRAP_BOX + "ok_stash(b *Box,out **uint): b.stash(out)\n", selfhost_strict=True),
+    Case("wrapper_store_recv_wrapper_param_ok", "temporal", "check", "pass",
+         _WRAP_BOX + "ok_stash_w(b *Box,out **uint): b.stash_w(Out{p=out})\n", selfhost_strict=True),
+    Case("wrapper_store_iface_recv_stash", "temporal", "check", "err:E122",
+         """struct Box: n uint
+iface Stasher: stash(out **uint)
+Box.stash(out **uint): *out=&n
+sneaky(out **uint):
+ b=Box{42}
+ s Stasher=&b
+ s.stash(out)
+""", selfhost_strict=True),
+    Case("wrapper_store_view_lit", "temporal", "check", "err:E130",
+         _WRAP_VIEW + """f() uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ store_v(Out{p=&slot},b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    Case("wrapper_store_view_local", "temporal", "check", "err:E130",
+         _WRAP_VIEW + """f() uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ o=Out{p=&slot}
+ store_v(o,b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    Case("wrapper_store_view_mixed", "temporal", "check", "err:E130",
+         """import std/str
+struct Slot: text str
+struct Mixed: buf *Buf, p *Slot
+store_m(m Mixed,s str): m.p.text=s
+f() uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ use aux=str.buf_new()
+ m=Mixed{buf=&aux,p=&slot}
+ store_m(m,b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    Case("wrapper_store_view_indirect_fnptr", "temporal", "check", "err:E130",
+         _WRAP_VIEW + """noop_v(o Out,s str): _=o.p.text.len+s.len
+f(flag bool) uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ cb fn(Out,str)=noop_v
+ if flag: cb=store_v
+ cb(Out{p=&slot},b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    Case("wrapper_store_view_method_recv", "temporal", "check", "err:E130",
+         _WRAP_VIEW + """Out.put(s str): p.text=s
+f() uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ o=Out{p=&slot}
+ o.put(b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True, must_contain=("invalidated by mutation of 'b'",)),
+    Case("wrapper_store_view_peek_ok", "temporal", "check", "pass",
+         """import std/str
+struct Slot: text str
+struct Out: p *Slot
+peek_v(o Out,s str): _=o.p.text.len+s.len
+f() uint uses alloc:
+ slot=Slot{"s"}
+ use b=str.buf_new(); b.push("one")
+ peek_v(Out{p=&slot},b.as_str())
+ b.push("two")
+ slot.text.len
+""", selfhost_strict=True),
+    Case("wrapper_store_view_label_ok", "temporal", "check", "pass",
+         """import std/str
+struct Slot: text str
+struct Out: p *Slot, label str
+store_v(o Out,s str): o.p.text=s
+f() uint uses alloc:
+ slot=Slot{"s"}
+ use b1=str.buf_new(); b1.push("lbl")
+ use b2=str.buf_new(); b2.push("one")
+ o=Out{p=&slot,label=b1.as_str()}
+ store_v(o,b2.as_str())
+ b2.push("two")
+ b1.as_str().len
+""", selfhost_strict=True),
+])

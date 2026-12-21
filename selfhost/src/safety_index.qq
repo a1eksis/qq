@@ -124,38 +124,6 @@ has_glob_alias(st *State, v uint) bool:
  for i..st.glob_alias.len { if st.glob_alias[i].src == v: return true }
  false
 
-// A dependency inherited through &record constrains its lifetime but isn't a store target.
-_inherited(sc *SCtx,st *State,id,root uint) bool:
- sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
- if ex.kind==EK_ADDROF:
-  ei=sm.einfo[ex.a]
-  return ei.rk==RK_LOCAL && ei.r1!=root
- if sm.einfo[id].rk==RK_LOCAL:
-  v=sm.einfo[id].r1
-  for e in st.borrows { if e.src==v && e.own==root: return e.inherited }
-  return true
- if ex.kind==EK_MATCH:
-  for i..ex.c:
-   a=ctx.arms[ex.b+i]
-   if !_tail(sc,st,a.b_s,a.b_n,root): return false
-  return true
- if ex.kind!=EK_IF: return false
- d=ctx.ifs[ex.a]
- if !_tail(sc,st,d.th_s,d.th_n,root) || !_tail(sc,st,d.eb_s,d.eb_n,root): return false
- for i..d.el_n:
-  el=ctx.elifs[d.el_s+i]
-  if !_tail(sc,st,el.b_s,el.b_n,root): return false
- true
-
-_tail(sc *SCtx,st *State,s,n,root uint) bool:
- if n==0: return false
- ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
- stmt.kind==SK_EXPR && _inherited(sc,st,stmt.a,root)
-
-mark_inherited(sc *SCtx,st *State,val,n uint):
- for i in st.borrows.len-n..st.borrows.len:
-  if _inherited(sc,st,val,st.borrows[i].own): st.borrows[i].inherited=true
-
 indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str uses alloc:
  sm = sc.sm; ctx = sm.ctx; use steps = vec.new<byte>(); cur = target
  while cur != NO && cur < ctx.exprs.len:
@@ -208,6 +176,43 @@ store_indirect_owners(sc *SCtx, st *State, target, dst uint, own *OwnPair) uses 
   if v == dst || safety_util.has_u(&own.b, v) || safety_util.has_u(&own.a, v): continue
   state_add_owners(st, v, own)
 
+// Snapshot the possible pointees before the call adds any retained views.
+store_targets(sc *SCtx,st *State,base,root,idx uint,through *Vec<uint>) uses alloc:
+ if root!=NO && sc.sm.ctx.exprs[base].kind==EK_ADDROF: return
+ for k..sc.c_obn[idx]:
+  v=sc.c_bp[sc.c_obs[idx]+k]
+  if v<st.flags.len && !safety_pointee.inherited(sc,st,base,v): through.push(v)
+
+retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) uses alloc mem io:
+ for k..through.len: safety_expr.add_flat_own(sc,st,through[k],idx)
+ safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
+
+// Only whole records addressed by a named pointer are possible destinations.
+// A pointer field can carry unrelated borrows from its enclosing record.
+retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint) uses alloc mem io:
+ sm=sc.sm; use through=vec.new<uint>()
+ if root!=NO && st.pointers.len>0 && (sc.c_obn[idx]>0 || sc.c_oan[idx]>0):
+  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
+  if ei.rk==RK_LOCAL && ei.ty!=NO && sm.is_ptr(ei.ty) && !sm.is_const_ptr(ei.ty):
+   for i..st.pointers.len:
+    p=st.pointers[i]
+    if p.src==root && p.own!=root && p.field==safety_pointer.PTR_ADDRESS && p.via.pid==0: through.push(p.own)
+ retain_store(sc,st,id,place,root,arg,idx,&through)
+ if through.len==0: return
+ for i..sc.c_obn[idx]:
+  owner=sc.c_bp[sc.c_obs[idx]+i]
+  if safety_util.has_u(&through,owner): continue
+  for k..st.borrows.len:
+   e=st.borrows[k]
+   if e.src==root && e.own==owner { st.borrows[k].inherited=true; break }
+
+// Retained views constrain the pointer's lifetime without becoming write targets.
+mark_retained(st *State,root uint,through *Vec<uint>):
+ if through.len==0 || root==NO: return
+ for k..st.borrows.len:
+  e=st.borrows[k]
+  if e.src==root && !safety_util.has_u(through,e.own): st.borrows[k].inherited=true
+
 // Apply matching targets' store rows. The receiver follows the explicit operands in the snapshot.
 indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
  sm=sc.sm; ctx=sm.ctx; call=ctx.exprs[id]; n=call.ival
@@ -220,27 +225,26 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
    ty=safety_alias.param_type(sm,call.a,dst-1)
    if ty==NO: continue
    t=sm.tys[ty]
-   if !((t.kind in K_SLICE,K_PTR) && !t.flag) || !safety_util.can_store_escape(sm,ty): continue
+   if !((t.kind in K_SLICE,K_PTR) && !t.flag) || !safety_util.can_store_escape(sm,ty):
+    if safety_pointee.is_wrapper_target(sm,ty):
+     target=ctx.cargs[call.d+i].val
+     for j..count:
+      src=if j==n: 0 else: safety_util.arg_to_param(sm,id,j)+1
+      if src!=dst && (src>=limit || dst>=limit || sc.sum.indirect.contains(idx,dst,src)):
+       safety_pointee.retain_wrapper(sc,st,target,om+j)
+    continue
   target=if i==n: recv else: ctx.cargs[call.d+i].val
   base=safety_alias.store_base(ctx,safety_util.peel_casts(ctx,target))
   place=if ctx.exprs[base].kind==EK_ADDROF: ctx.exprs[base].a else: base
   root=local_root_vid(sm,place)
   use through=vec.new<uint>()
-  if place==base || root==NO:
-   for k..sc.c_obn[om+i]:
-    v=sc.c_bp[sc.c_obs[om+i]+k]
-    if v<st.flags.len && !_inherited(sc,st,base,v): through.push(v)
+  store_targets(sc,st,base,root,om+i,&through)
   for j..count:
    src=if j==n: 0 else: safety_util.arg_to_param(sm,id,j)+1
    if src==dst || (src<limit && dst<limit && !sc.sum.indirect.contains(idx,dst,src)): continue
-   for v in through: safety_expr.add_flat_own(sc,st,v,om+j)
    arg=if j==n: recv else: ctx.cargs[call.d+j].val
-   safety_pointer.retain_arg(sc,st,id,place,root,arg,om+j)
-  // Retained views constrain the pointer's lifetime without becoming write targets.
-  if through.len>0 && root!=NO:
-   for k..st.borrows.len:
-    e=st.borrows[k]
-    if e.src==root && !safety_util.has_u(&through,e.own): st.borrows[k].inherited=true
+   retain_store(sc,st,id,place,root,arg,om+j,&through)
+  mark_retained(st,root,&through)
 
 taint_assign_escape(sc *SCtx, st *State, target, val uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; is_e = safety_util.is_escape_expr_ty(sm, target)
@@ -328,6 +332,10 @@ _const_tail(sc *SCtx,s,n uint) bool uses alloc mem:
  ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
  stmt.kind==SK_EXPR && const_rooted(sc,stmt.a)
 
+readonly_payload(sc const *SCtx,vid uint) bool:
+ for p in sc.match_own: if p.vid==vid: return p.readonly
+ false
+
 // Follow result paths only. A method may return a fresh value even on a const receiver.
 const_rooted(sc *SCtx,id uint) bool uses alloc mem:
  sm=sc.sm; ctx=sm.ctx
@@ -335,9 +343,7 @@ const_rooted(sc *SCtx,id uint) bool uses alloc mem:
   ei=sm.einfo[id]; t=ei.ty
   if ei.is_const_arr||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.is_const_slice(t)||sm.tys[t].kind==K_STR)): return true
   if ei.rk==RK_WITH_FIELD: return ei.r1<sc.with_has.len&&(sc.with_has[ei.r1]&2)!=0
-  if ei.rk==RK_LOCAL && sc.match_own.len>0:
-   for p in sc.match_own: if p.vid==ei.r1: return p.readonly
-   return false
+  if ei.rk==RK_LOCAL && sc.match_own.len>0: return readonly_payload(sc,ei.r1)
   ex=ctx.exprs[id]; k=ex.kind
   if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
   elif k==EK_CAST: id=ex.b
@@ -389,9 +395,13 @@ check_const_value(sc *SCtx, id, tty uint) uses alloc mem io:
   msg = if sm.tys[ty].kind==K_CLOSURE: "cannot use a closure from 'const' storage, use 'fn' for noncapturing callbacks" else: "cannot copy mutable pointer or slice out of 'const' target"
   _emit_const_copy(sc,id,msg)
 
-check_const_ret(sc *SCtx, id uint) uses alloc mem io:
+check_stored_value(sc *SCtx, id, tty uint, discard bool=false) uses alloc mem io:
+ check_const_value(sc, id, tty)
+ if !discard: safety_borrow.check_temp_view(sc, id)
+
+check_stored_ret(sc *SCtx, id uint) uses alloc mem io:
  rt = if sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
- check_const_value(sc, id, rt)
+ check_stored_value(sc, id, rt)
 
 check_const_match(sc *SCtx, scrut, bty uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || bty == NO || !safety_util.contains_mut_ptr0(sc.sm, bty): return

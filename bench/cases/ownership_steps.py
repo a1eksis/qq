@@ -11,12 +11,13 @@ def predict(steps):
     live = {"x": 1, "y": 2}
     events = []
     view = scalar = None
+    lengths = {}  # Buffer owners start with their ID as the byte length.
 
     def release(name):
         nonlocal view
         owner = live.get(name)
         if owner is not None:
-            events.append(owner)
+            events.append(lengths.get(owner, owner))
             if view and view[0] == owner:
                 view = None
             live[name] = None
@@ -43,6 +44,8 @@ def predict(steps):
             if op == "move":
                 release(args[1])
                 live[args[1]], live[name] = owner, None
+            elif op == "append":
+                lengths[owner] = lengths.get(owner, owner) + 2
             elif op == "view":
                 view = (owner, args[1])
             elif op == "copy":
@@ -129,14 +132,52 @@ def samples():
         yield name, "\n ".join(lines) + "\n", predict(steps)
 
 
+# Keep the checked callback code in ordinary alloc-only functions. Report
+# observable buffer lengths in destruction order, independent of dispatch.
+_CALLBACKS = """struct Totals: digits,n uint
+struct Text: buf str.Buf, out *Totals
+Text.close() uses alloc:
+ out.digits=out.digits*10+buf.len
+ out.n++
+ buf.close()
+append_text(p *Text) uses alloc: p.buf.push("xx")
+finish_text(p *Text) uses alloc: p.close()
+"""
+
+
+def callback_samples():
+    action = {"append": "append_text", "drop": "finish_text"}
+    for first in action:
+        for second in action:
+            trace = predict(((first, "x"), (second, "x")))
+            for mode in ("direct", "local"):
+                name = f"callback_{mode}_{first}_{second}"
+                lines = [f"{name}(out *Totals) uses alloc:",
+                         'x=Text{str.repeat("x",1),out}', 'y=Text{str.repeat("y",2),out}']
+                for op in dict.fromkeys((first, second)):
+                    if mode == "local":
+                        lines.append(f"cb_{op}={action[op]}")
+                for op in (first, second):
+                    target = action[op] if mode == "direct" else f"cb_{op}"
+                    lines.append(f"{target}(&x)")
+                lines.append("out.digits=out.digits*10+7; out.n++")
+                yield name, "\n ".join(lines) + "\n", trace
+
+
 def program():
-    defs = [_PRELUDE]
+    defs = ["import std/str\n", _PRELUDE, _CALLBACKS]
     calls = ["main() uses io alloc mem:"]
     rows = []
     for name, src, trace in samples():
         if trace.isdecimal():
             defs.append(src)
             calls.append(f" {name}()\n print_u(trace); print_u(count); trace=0; count=0")
+            rows.append((name, trace))
+    calls.append(" result=Totals{}")
+    for name, src, trace in callback_samples():
+        if trace.isdecimal():
+            defs.append(src)
+            calls.append(f" {name}(&result); print_u(result.digits); print_u(result.n); result=Totals{{}}")
             rows.append((name, trace))
     return "".join(defs) + "\n".join(calls) + "\n", rows
 
@@ -145,4 +186,10 @@ CASES = [
     Case("ownership_step_" + name, "temporal", "check", "pass" if trace.isdecimal() else trace,
          _PRELUDE + src, selfhost_strict=True)
     for name, src, trace in samples()
+]
+
+CASES += [
+    Case("ownership_step_" + name, "temporal", "check", "pass" if trace.isdecimal() else trace,
+         "import std/str\n" + _CALLBACKS + src, selfhost_strict=True)
+    for name, src, trace in callback_samples()
 ]

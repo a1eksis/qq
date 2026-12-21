@@ -154,6 +154,19 @@ main() uint uses mem:
  a ^ b
 '''
 
+ENV_LINUX_QQ = r'''
+import std/os
+
+main() uses io panic:
+ if _=os.env("QQ_PROB"): assert(false)
+ assert(os.env_or("QQ_PROB","missing")=="missing")
+ assert((os.env("QQ_PROBE_EMPTY") ?? "missing")=="")
+ assert(os.env_or("QQ_PROBE_EMPTY","missing")=="")
+ assert(os.env_or("QQ_PROBE","missing")=="a=b")
+ assert(os.argc()==2 && os.argv(1)=="QQ_PROBE=argv")
+ puts("ARM_ENV_OK")
+'''
+
 PAR_LINUX_QQ = r'''
 import std/par
 import std/sync
@@ -281,7 +294,10 @@ main() int uses io mem:
     assert status == 0 and not plan, (target, status, plan)
 
 
-def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *, fd_step: Callable | None = None) -> tuple[int, bytes, bytes]:
+def run_elf_arm64(
+    binary: Path, hwcap: int = 0, argv: list[bytes] | None = None, *,
+    env: tuple[bytes, ...] = (), fd_step: Callable | None = None,
+) -> tuple[int, bytes, bytes]:
     data = binary.read_bytes()
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise RuntimeError("not little-endian ELF64")
@@ -325,15 +341,16 @@ def run_elf_arm64(binary: Path, hwcap: int = 0, argv: list[bytes] | None = None,
     sp = stack_base + stack_size - 0x1000
 
     args_b = argv or [b"qq_emu"]
-    arg_ptrs: list[int] = []
+    argc = len(args_b)
+    ptrs: list[int] = []
     str_pos = sp + 0x400
-    for a in args_b:
+    for a in (*args_b, *env):
         mu.mem_write(str_pos, a + b"\x00")
-        arg_ptrs.append(str_pos)
+        ptrs.append(str_pos)
         str_pos += len(a) + 1
 
-    # Linux AArch64 initial stack: [argc, argv..., 0, envp=0, AT_HWCAP, hwcap, AT_NULL, 0]
-    words = [len(arg_ptrs), *arg_ptrs, 0, 0, 16, hwcap, 0, 0]
+    # Linux AArch64 initial stack: argc, argv, NULL, envp, NULL, AT_HWCAP, hwcap, AT_NULL, 0.
+    words = [argc, *ptrs[:argc], 0, *ptrs[argc:], 0, 16, hwcap, 0, 0]
     sp = align_down(sp, 16)
     for idx, w in enumerate(words):
         mu.mem_write(sp + idx * 8, struct.pack("<Q", w))
@@ -1241,6 +1258,12 @@ def main() -> int:
         b_ui_x64 = tmp / "ui_x64_linux"
         b_ui_a64 = tmp / "ui_a64_linux"
 
+        b_env_a64 = tmp / "env_a64_linux"
+        if HAS_UNICORN or VM_BIN.exists():
+            env_src = tmp / "env_linux.qq"
+            env_src.write_text(ENV_LINUX_QQ)
+            build_target(qq, "aarch64-linux", env_src, b_env_a64)
+
         # 1. x86_64-linux via self-contained Blink 1.1.0
         if BLINK_BIN.exists():
             t0 = time.perf_counter()
@@ -1270,6 +1293,10 @@ def main() -> int:
             build_target(qq, "aarch64-linux", trap_src, b_a64_trap)
             build_target(qq, "aarch64-linux", ui_demo, b_ui_a64)
             check_fd_retry(qq, "aarch64-linux", run_elf_arm64, tmp)
+            rc, out, err = run_elf_arm64(
+                b_env_a64, argv=[b"/mnt/env_a64_linux", b"QQ_PROBE=argv"], env=(b"QQ_PROBE_EMPTY=", b"QQ_PROBE=a=b"),
+            )
+            assert rc == 0 and b"ARM_ENV_OK" in out, f"aarch64-linux env failed: {rc} {out!r} {err!r}"
             for hwcap_name, hwcap in (("scalar", 0), ("crc+sha2", (1 << 7) | (1 << 6))):
                 rc, out, err = run_elf_arm64(b_a64_smoke, hwcap=hwcap)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"aarch64-linux ({hwcap_name}) failed: rc={rc} out={out!r} err={err!r}"
@@ -1396,12 +1423,15 @@ def main() -> int:
             build_target(qq, "x86_64-linux", par_src, b_par_x64)
             (tmp / "run.sh").write_text(
                 "#!/bin/sh\nset -e\n"
+                "unset QQ_PROB\n"
+                "QQ_PROBE_EMPTY= QQ_PROBE=a=b /mnt/env_a64_linux QQ_PROBE=argv\n"
                 "/mnt/ui_a64_linux\n"
                 "/rosetta/rosetta /mnt/ui_x64_linux\n"
                 "/rosetta/rosetta /mnt/par_x64_linux\n"
                 "echo VM_SMP_ALL_OK\n"
             )
             ec, out = run_linux_vm(tmp)
+            assert "ARM_ENV_OK" in out, f"Linux micro-VM env failed: {out!r}"
             assert ec == 0 and out.count(args.ui_crc) >= 2 and "VM_PAR_THREADS_OK" in out and "VM_SMP_ALL_OK" in out, (
                 f"Linux micro-VM failed: ec={ec} out={out!r}"
             )

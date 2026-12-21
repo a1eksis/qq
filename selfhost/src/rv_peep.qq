@@ -1,0 +1,332 @@
+/// Post-emit RISC-V (`RV64IMAFD` & `RV32IM`) function peephole optimizer,
+/// branch-over-jump shortener, FP-slot STLF, dead-code/copy-prop compactor, and safe ICF.
+
+import ast.*; import rv_common.*
+
+_DEAD = 0xffffffff as word
+
+_imm_i(w uint) int { v = w >> 20; if (v & 0x800) != 0: (v | 0xfffffffffffff000) as int else: v as int }
+_imm_s(w uint) int { v = ((w >> 25) << 5) | ((w >> 7) & 31); if (v & 0x800) != 0: (v | 0xfffffffffffff000) as int else: v as int }
+_imm_b(w uint) int { u = (((w >> 31) & 1) << 12) | (((w >> 7) & 1) << 11) | (((w >> 25) & 0x3f) << 5) | (((w >> 8) & 0xf) << 1); if (u & 0x1000) != 0: (u | 0xffffffffffffe000) as int else: u as int }
+_imm_j(w uint) int { u = (((w >> 31) & 1) << 20) | (((w >> 12) & 0xff) << 12) | (((w >> 20) & 1) << 11) | (((w >> 21) & 0x3ff) << 1); if (u & 0x100000) != 0: (u | 0xffffffffffe00000) as int else: u as int }
+
+_is_mv(w uint) bool: (w & 0x7f) == 0x13 && ((w >> 12) & 7) == 0 && _imm_i(w) == 0
+_is_j(w uint) bool: (w & 0x7f) == 0x6f && ((w >> 7) & 31) == 0
+_is_scratch(r uint) bool: r == A0 || (r >= T0 && r <= T5)
+_is_tmp(r uint) bool: (r >= T0 && r <= T2) || (r >= T3 && r <= T6)
+
+_gpr_rw(w uint) (uint, uint):
+ op = w & 0x7f; rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
+ if op == 0x37 || op == 0x17 || op == 0x6f: return (0, ((1 as uint) << rd) & ~1)
+ if op == 0x67 || op == 0x03 || op == 0x13 || op == 0x1b: return (((1 as uint) << rs1) & ~1, ((1 as uint) << rd) & ~1)
+ if op == 0x63 || op == 0x23: return ((((1 as uint) << rs1) | ((1 as uint) << rs2)) & ~1, 0)
+ if op == 0x33 || op == 0x3b || op == 0x2f: return ((((1 as uint) << rs1) | ((1 as uint) << rs2)) & ~1, ((1 as uint) << rd) & ~1)
+ if op == 0x07 || op == 0x27: return (((1 as uint) << rs1) & ~1, 0)
+ if op == 0x53:
+  f7 = w >> 25
+  if f7 == 0x50 || f7 == 0x51 || f7 == 0x60 || f7 == 0x61 || f7 == 0x70 || f7 == 0x71: return (0, ((1 as uint) << rd) & ~1)
+  if f7 == 0x68 || f7 == 0x69 || f7 == 0x78 || f7 == 0x79: return (((1 as uint) << rs1) & ~1, 0)
+  return (0, 0)
+ if op == 0x0f: return (0, 0)
+ (0xffffffff, 0xffffffff)
+
+_next_live(ws const *word, n, i uint) uint { k = i + 1; while k < n && ws[k] == _DEAD { k++ }; k }
+
+_reg_dead_after(ws const *word, is_tgt, is_fix const *byte, n, from, reg uint) bool:
+ bit = (1 as uint) << reg; k = from; steps = 0
+ while k < n && steps < 16:
+  if ws[k] == _DEAD { k++; continue }
+  if k != from && is_tgt[k] != 0: return false
+  w = ws[k] as uint; op = w & 0x7f
+  if w == (RET_W as uint): return _is_tmp(reg)
+  if is_fix[k] != 0 || op == 0x6f || op == 0x67 || op == 0x63 || op == 0x73: return false
+  rm, wm = _gpr_rw(w)
+  if (rm & bit) != 0: return false
+  if (wm & bit) != 0: return true
+  k++; steps++
+ false
+
+_is_fix_pair(fx Fixup, rv64 bool) bool:
+ (fx.kind in FX_RO,FX_GLOB,FX_FNADDR) || (rv64 && (fx.kind in FX_FN,FX_RT,FX_TRAP))
+
+_retarget(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) uses mem:
+ memzero(is_tgt, n + 1)
+ for i..n:
+  if ws[i] == _DEAD || is_fix[i] != 0: continue
+  op = (ws[i] as uint) & 0x7f
+  if op == 0x63 || op == 0x6f:
+   t = tgt[i]; while t < n && ws[t] == _DEAD { t++ }; tgt[i] = t
+   if t <= n: is_tgt[t] = 1
+
+_cfg_opt(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) bool uses mem:
+ chg = false
+ _retarget(ws, tgt, is_tgt, is_fix, n)
+ for i..n:
+  if ws[i] == _DEAD || is_fix[i] != 0: continue
+  w = ws[i] as uint; op = w & 0x7f
+  // 1. Kill NOP, self-mv, shift-by-0-to-self
+  if w == (NOP as uint) || (_is_mv(w) && ((w >> 7) & 31) == ((w >> 15) & 31)):
+   ws[i] = _DEAD; chg = true; continue
+  if op == 0x13 && (((w >> 12) & 7) == 1 || ((w >> 12) & 7) == 5) && ((w >> 20) & 63) == 0 && ((w >> 7) & 31) == ((w >> 15) & 31):
+   ws[i] = _DEAD; chg = true; continue
+  // 2. Unconditional jump: dead fallthrough, jump-to-ret, jump-threading
+  if _is_j(w):
+   t = tgt[i]; hops = 0
+   while t < n && is_fix[t] == 0 && _is_j(ws[t] as uint) && hops < 8:
+    nt = tgt[t]; while nt < n && ws[nt] == _DEAD { nt++ }
+    if nt == t: break
+    t = nt; hops++
+   if t != tgt[i] { tgt[i] = t; chg = true }
+   nl = _next_live(ws, n, i)
+   if t == nl { ws[i] = _DEAD; chg = true; continue }
+   if t < n && is_fix[t] == 0 && ws[t] == RET_W { ws[i] = RET_W; chg = true; continue }
+   continue
+  // 3. Conditional branch: fallthrough kill, branch-over-jump shortening, threading
+  if op == 0x63:
+   t = tgt[i]; nl = _next_live(ws, n, i)
+   if t == nl { ws[i] = _DEAD; chg = true; continue }
+   if nl < n && is_tgt[nl] == 0 && is_fix[nl] == 0 && _is_j(ws[nl] as uint) && t == _next_live(ws, n, nl):
+    tj = tgt[nl]; while tj < n && ws[tj] == _DEAD { tj++ }
+    diff = ((tj as int) - (i as int)) * 4
+    if diff >= -4096 && diff <= 4094:
+     f3 = ((w >> 12) & 7) ^ 1; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
+     ws[i] = enc_b(f3, rs1, rs2, 0) as word; tgt[i] = tj; ws[nl] = _DEAD; chg = true; continue
+   if t < n && is_fix[t] == 0 && _is_j(ws[t] as uint):
+    t2 = tgt[t]; while t2 < n && ws[t2] == _DEAD { t2++ }
+    diff = ((t2 as int) - (i as int)) * 4
+    if t2 != t && diff >= -4096 && diff <= 4094 { tgt[i] = t2; chg = true }
+ _retarget(ws, tgt, is_tgt, is_fix, n)
+ // 4. Kill unreachable code after unconditional jump / ret / ebreak (stopping at targets or fixups)
+ for i..n:
+  if ws[i] == _DEAD || is_fix[i] != 0: continue
+  w = ws[i] as uint
+  if _is_j(w) || w == (RET_W as uint) || w == (EBREAK_W as uint):
+   k = i + 1
+   while k < n && is_tgt[k] == 0 && is_fix[k] == 0:
+    if ws[k] != _DEAD { ws[k] = _DEAD; chg = true }
+    k++
+ chg
+
+_stlf_pass(ws *word, is_tgt, is_fix const *byte, n uint, rv64 bool) bool uses mem:
+ chg = false; sdisp int[8]; sreg uint[8]; smask = 0; sn = 0
+ wsz = if rv64: 8 else: 4; wf3 = if rv64: 3 else: 2
+ for i..n:
+  if is_tgt[i] != 0: smask = 0
+  if ws[i] == _DEAD: continue
+  if is_fix[i] != 0 { smask = 0; continue }
+  w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
+  if op == 0x6f || op == 0x67 || op == 0x63 || op == 0x73 || op == 0x2f { smask = 0; continue }
+  // Store
+  if op == 0x23 || op == 0x27:
+   if rs1 != FP { smask = 0; continue }
+   d = _imm_s(w); nb = if f3 == 0: 1 elif f3 == 1: 2 elif f3 == 2: 4 else: 8
+   hit = 8
+   if smask != 0:
+    for j..8:
+     b = (1 as uint) << j
+     if (smask & b) != 0 && sdisp[j] < d + nb && d < sdisp[j] + (wsz as int): smask &= ~b
+     if hit == 8 && (smask & b) == 0: hit = j
+   else: hit = 0
+   if op == 0x23 && f3 == wf3:
+    if hit == 8 { hit = sn & 7; sn++ }
+    sdisp[hit] = d; sreg[hit] = rs2; smask |= (1 as uint) << hit
+   continue
+  // Full-word FP load -> forward from cached reg!
+  if op == 0x03 && rs1 == FP && f3 == wf3 && smask != 0:
+   d = _imm_i(w); src = NO
+   for j..8 { if (smask & ((1 as uint) << j)) != 0 && sdisp[j] == d { src = sreg[j]; break } }
+   if src != NO:
+    if rd == src { ws[i] = _DEAD; chg = true; continue }
+    ws[i] = enc_i(0x13, rd, 0, src, 0) as word; chg = true
+    if rd == FP { smask = 0 }
+    else { for j..8 { if (smask & ((1 as uint) << j)) != 0 && sreg[j] == rd: smask &= ~((1 as uint) << j) } }
+    continue
+  _, wm = _gpr_rw(w)
+  if (wm & ((1 as uint) << FP)) != 0 { smask = 0; continue }
+  if wm != 0 && smask != 0:
+   for j..8 { if (smask & ((1 as uint) << j)) != 0 && sreg[j] != 0 && (wm & ((1 as uint) << sreg[j])) != 0: smask &= ~((1 as uint) << j) }
+ chg
+
+_local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 bool) bool uses mem:
+ chg = false
+ for i..n:
+  if ws[i] == _DEAD || is_fix[i] != 0: continue
+  w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
+  j = _next_live(ws, n, i); if j >= n || is_tgt[j] != 0 || is_fix[j] != 0: continue
+  wj = ws[j] as uint; opj = wj & 0x7f; rdj = (wj >> 7) & 31; f3j = (wj >> 12) & 7; rs1j = (wj >> 15) & 31; rs2j = (wj >> 20) & 31
+  // 1. Redundant norm_reg elimination after narrow loads or boolean ops
+  if op == 0x03 && rd != 0 && rd == rdj && rd == rs1j:
+   if f3 == 4 && opj == 0x13 && f3j == 7 && _imm_i(wj) == 0xff { ws[j] = _DEAD; chg = true; continue }
+   if rv64 && f3 == 2 && opj == 0x1b && f3j == 0 && _imm_i(wj) == 0 { ws[j] = _DEAD; chg = true; continue }
+   if rv64 && (f3 == 5 || f3 == 6) && opj == 0x13 && f3j == 1 && ((wj >> 20) & 63) == (if f3 == 5: 48 else: 32):
+    k = _next_live(ws, n, j)
+    if k < n && is_tgt[k] == 0 && is_fix[k] == 0:
+     wk = ws[k] as uint
+     if (wk & 0x7f) == 0x13 && ((wk >> 12) & 7) == 5 && ((wk >> 7) & 31) == rd && ((wk >> 15) & 31) == rd && ((wk >> 20) & 0xfff) == (if f3 == 5: 48 else: 32):
+      ws[j] = _DEAD; ws[k] = _DEAD; chg = true; continue
+  // 2. Redundant snez after 0/1 producers (sltiu/slt/sltu/slti)
+  if ((op == 0x13 && (f3 == 2 || f3 == 3)) || (op == 0x33 && (f3 == 2 || f3 == 3) && (w >> 25) == 0)) && rd != 0:
+   if opj == 0x33 && f3j == 3 && (wj >> 25) == 0 && rs1j == 0 && rs2j == rd && rdj == rd:
+    ws[j] = _DEAD; chg = true; continue
+  // 3. Producer -> mv dst, rd: rewrite producer's rd directly to dst!
+  if (op in 0x13,0x1b,0x33,0x3b,0x03,0x37) && rd != 0 && _is_scratch(rd) && _is_mv(wj) && rs1j == rd && rdj != 0:
+   if _reg_dead_after(ws, is_tgt, is_fix, n, _next_live(ws, n, j), rd):
+    ws[i] = ((w & ~(31 << 7)) | (rdj << 7)) as word; ws[j] = _DEAD; chg = true; continue
+  // 4. mv rd, rs -> next_op(..., rd): forward copy-prop when rd is dead after j (both paths if branch)!
+  if _is_mv(w) && rd != 0 && rd != rs1 && _is_scratch(rd) && (opj in 0x13,0x1b,0x33,0x3b,0x03,0x23,0x63):
+   has2 = opj in 0x33,0x3b,0x23,0x63
+   uses_rd = rs1j == rd || (has2 && rs2j == rd)
+   if uses_rd:
+    _, wmj = _gpr_rw(wj)
+    dead_ok = if opj == 0x63: _reg_dead_after(ws, is_tgt, is_fix, n, _next_live(ws, n, j), rd) && _reg_dead_after(ws, is_tgt, is_fix, n, tgt[j], rd) else: (wmj & ((1 as uint) << rd)) != 0 || _reg_dead_after(ws, is_tgt, is_fix, n, _next_live(ws, n, j), rd)
+    if dead_ok:
+     nw = wj
+     if rs1j == rd: nw = (nw & ~(31 << 15)) | (rs1 << 15)
+     if has2 && rs2j == rd: nw = (nw & ~(31 << 20)) | (rs1 << 20)
+     ws[j] = nw as word; ws[i] = _DEAD; chg = true; continue
+  // 5. addi tmp, base, c1 + ld/st(..., c2(tmp)) -> ld/st(..., (c1+c2)(base))
+  if op == 0x13 && f3 == 0 && rd != 0 && rd != rs1 && (rd == A0 || _is_tmp(rd)):
+   c1 = _imm_i(w)
+   if (opj == 0x03 || opj == 0x07) && rs1j == rd:
+    sum = c1 + _imm_i(wj)
+    if fits12(sum) && ((opj == 0x03 && rdj == rd) || _reg_dead_after(ws, is_tgt, is_fix, n, _next_live(ws, n, j), rd)):
+     ws[j] = enc_i(opj, rdj, f3j, rs1, sum) as word; ws[i] = _DEAD; chg = true; continue
+   if (opj == 0x23 || opj == 0x27) && rs1j == rd && (opj == 0x27 || rs2j != rd):
+    sum = c1 + _imm_s(wj)
+    if fits12(sum) && _reg_dead_after(ws, is_tgt, is_fix, n, _next_live(ws, n, j), rd):
+     ws[j] = enc_s(opj, f3j, rs1, rs2j, sum) as word; ws[i] = _DEAD; chg = true; continue
+ chg
+
+/// Optimizes and compacts emitted words `[start..a.words.len)` and fixups `[fx_start..a.fixups.len)`.
+opt_fn(a *Asm, start, fx_start uint) uses alloc mem:
+ n = a.words.len - start
+ if n <= 1: return
+ use is_fix = vec.zeros<byte>(n); use is_tgt = vec.zeros<byte>(n + 1); use tgt = vec.zeros<uint>(n)
+ trust:
+  wp = (a.words.ptr as uint + start * 4) as *word
+  fp = is_fix.ptr; tp = is_tgt.ptr; tgp = tgt.ptr
+  for fi in fx_start..a.fixups.len:
+   fx = a.fixups[fi]; ri = fx.idx - start
+   if ri < n: fp[ri] = 1
+   if _is_fix_pair(fx, a.rv64) && ri + 1 < n: fp[ri + 1] = 1
+  // Decode intra-function branch/jump targets; bail cleanly if anything jumps outside [0, n].
+  for i..n:
+   if fp[i] != 0: continue
+   w = wp[i] as uint; op = w & 0x7f
+   if op == 0x63 || op == 0x6f:
+    off = if op == 0x63: _imm_b(w) else: _imm_j(w)
+    if (off & 3) != 0: return
+    to = (i as int) + (off >> 2)
+    if to < 0 || to > (n as int): return
+    tgp[i] = to as uint
+  for _it..3:
+   c1 = _cfg_opt(wp, tgp, tp, fp, n)
+   c2 = _stlf_pass(wp, tp, fp, n, a.rv64)
+   c3 = _local_peep(wp, tgp, tp, fp, n, a.rv64)
+   if !(c1 || c2 || c3): break
+  _retarget(wp, tgp, tp, fp, n)
+  // Build compacted index map
+  use nidx = vec.zeros<uint>(n + 1); nip = nidx.ptr; cur = 0
+  for i..n { nip[i] = cur; if wp[i] != _DEAD: cur++ }
+  nip[n] = cur
+  if cur == n: return
+  // Re-encode intra-function branches/jumps and compact in-place
+  for i..n:
+   if wp[i] == _DEAD: continue
+   w = wp[i] as uint
+   if fp[i] == 0:
+    op = w & 0x7f
+    if op == 0x63:
+     off = ((nip[tgp[i]] as int) - (nip[i] as int)) * 4
+     w = enc_b((w >> 12) & 7, (w >> 15) & 31, (w >> 20) & 31, off)
+    elif op == 0x6f:
+     off = ((nip[tgp[i]] as int) - (nip[i] as int)) * 4
+     w = enc_j((w >> 7) & 31, off)
+   wp[nip[i]] = w as word
+  a.words.len = start + cur
+  for fi in fx_start..a.fixups.len { a.fixups[fi].idx = start + nip[a.fixups[fi].idx - start] }
+
+// --- Safe Identical Code Folding (ICF) for RV64 & RV32 ---
+_mix(h, v uint) uint: (h ^ v) * 0x9e3779b97f4a7c15
+
+_icf_hash(bh uint, fxp const *Fixup, canp const *uint, s0, fs, fe, fid, nf uint) uint:
+ h = bh
+ trust:
+  for fi in fs..fe:
+   fx = fxp[fi]; fa = fx.a
+   if fx.kind == FX_FN && fa < nf { c = canp[fa]; fa = if c == fid: 0xfffffffffffffffe else: c }
+   h = _mix(_mix(h, ((fx.idx - s0) << 16) ^ (fx.kind << 8) ^ (fx.b << 1) ^ (if fx.tail: 1 else: 0)), fa)
+ h ^ (h >> 33)
+
+_icf_eq(wp const *word, fxp const *Fixup, canp const *uint, f1, f2, s1, e1, s2, e2, fs1, fe1, fs2, fe2, nf uint) bool:
+ wl = e1 - s1; fn_ = fe1 - fs1
+ if e2 - s2 != wl || fe2 - fs2 != fn_: return false
+ trust:
+  for k..wl { if wp[s1 + k] != wp[s2 + k]: return false }
+  for i..fn_:
+   x1 = fxp[fs1 + i]; x2 = fxp[fs2 + i]
+   if x1.kind != x2.kind || x1.idx - s1 != x2.idx - s2 || x1.b != x2.b || x1.tail != x2.tail: return false
+   a1 = x1.a; a2 = x2.a
+   if x1.kind == FX_FN && a1 < nf { c1 = canp[a1]; a1 = if c1 == f1: 0xfffffffffffffffe else: c1 }
+   if x2.kind == FX_FN && a2 < nf { c2 = canp[a2]; a2 = if c2 == f2: 0xfffffffffffffffe else: c2 }
+   if a1 != a2: return false
+ true
+
+/// Safe deterministic ICF over emitted functions `[raw_hdr..init_s)` plus relocation of `init`.
+icf_compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe *Vec<uint>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint) uint uses alloc mem:
+ if nf < 2: return init_s
+ use canon = vec.zeros<uint>(nf); use pin = vec.zeros<byte>(nf); use bh = vec.zeros<uint>(nf)
+ n_live = 0
+ trust:
+  wp = a.words.ptr; fxp = a.fixups.ptr; fpp = fn_pos.ptr; fep = fn_end.ptr; fxsp = fn_fxs.ptr; fxep = fn_fxe.ptr
+  canp = canon.ptr; pinp = pin.ptr; bhp = bh.ptr
+  for fi..a.fixups.len { fx = fxp[fi]; if fx.kind == FX_FNADDR && fx.a < nf: pinp[fx.a] = 1 }
+  for fid..nf:
+   canp[fid] = fid; s0 = fpp[fid]; e0 = fep[fid]; if e0 <= s0: continue
+   n_live++; h = _mix(0xcbf29ce484222325, ((e0 - s0) << 24) ^ (fxep[fid] - fxsp[fid]))
+   for k in s0..e0: h = _mix(h, wp[k] as uint)
+   bhp[fid] = h
+  if n_live < 2: return init_s
+  hcap = 64; while hcap < n_live * 3: hcap <<= 1
+  hmask = hcap - 1; use ht = vec.with_cap<uint>(hcap); use hth = vec.zeros<uint>(hcap)
+  for _rd..8:
+   ht.reset_zeros(hcap); htp = ht.ptr; hthp = hth.ptr; merged = 0
+   for pass..2:
+    for fid..nf:
+     is_pin = pinp[fid] != 0
+     if (pass == 0) != is_pin || canp[fid] != fid: continue
+     s0 = fpp[fid]; e0 = fep[fid]; if e0 <= s0: continue
+     h = _icf_hash(bhp[fid], fxp, canp, s0, fxsp[fid], fxep[fid], fid, nf); sl = h & hmask; hit = NO
+     while htp[sl] != 0:
+      pv = htp[sl] - 1
+      if hthp[sl] == h && _icf_eq(wp, fxp, canp, pv, fid, fpp[pv], fep[pv], s0, e0, fxsp[pv], fxep[pv], fxsp[fid], fxep[fid], nf) { hit = pv; break }
+      sl = (sl + 1) & hmask
+     if hit != NO { if !is_pin { canp[fid] = hit; merged++ } } else { htp[sl] = fid + 1; hthp[sl] = h }
+   if merged == 0: break
+   for i..nf { c = canp[i]; while canp[c] != c { c = canp[c] }; canp[i] = c }
+  any_merged = false
+  for fid..nf { if fep[fid] > fpp[fid] && canp[fid] != fid { any_merged = true; break } }
+  if !any_merged: return init_s
+  use out_w = vec.with_cap<word>(a.words.len); use out_fx = vec.with_cap<Fixup>(a.fixups.len); use npos = vec.zeros<uint>(nf)
+  for k..raw_hdr: out_w.push(wp[k])
+  for fi..raw_fx { fx = fxp[fi]; if fx.kind == FX_FN && fx.a < nf { fx.a = canp[fx.a] }; out_fx.push(fx) }
+  for fid..nf:
+   s0 = fpp[fid]; e0 = fep[fid]; if e0 <= s0 || canp[fid] != fid: continue
+   np = out_w.len; npos.ptr[fid] = np
+   for k in s0..e0: out_w.push(wp[k])
+   for fi in fxsp[fid]..fxep[fid]:
+    fx = fxp[fi]; fx.idx = np + (fx.idx - s0)
+    if fx.kind == FX_FN && fx.a < nf: fx.a = canp[fx.a]
+    out_fx.push(fx)
+  new_init = out_w.len
+  for k in init_s..init_e: out_w.push(wp[k])
+  for fi in init_fxs..init_fxe:
+   fx = fxp[fi]; fx.idx = new_init + (fx.idx - init_s)
+   if fx.kind == FX_FN && fx.a < nf: fx.a = canp[fx.a]
+   out_fx.push(fx)
+  for fid..nf { if fep[fid] <= fpp[fid] { fpp[fid] = 0 } else { fpp[fid] = npos.ptr[canp[fid]] } }
+  for k..out_w.len: a.words.ptr[k] = out_w.ptr[k]
+  a.words.len = out_w.len
+  for fi..out_fx.len: a.fixups.ptr[fi] = out_fx.ptr[fi]
+  a.fixups.len = out_fx.len
+  new_init

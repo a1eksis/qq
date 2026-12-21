@@ -3,6 +3,58 @@ import ast.*; import tys.*; import safety_state.*; import safety_pointer.*
 
 _name(sc *SCtx,p Projection) str: if p.pid==0: "" else: sc.cp_strs[p.pid-1]
 
+// Only a fresh p=g.as_mut() can preserve g when writing through *p.
+struct GuardPtr: ptr, owner uint
+
+forget_guard(sc *SCtx, v uint):
+ pairs = &sc.dl.guard_ptrs; i = pairs.len
+ while i > 0:
+  i--
+  if pairs[i].ptr == v || pairs[i].owner == v: _=pairs.swap_remove(i)
+
+bind_guard(sc *SCtx, v, id uint) uses alloc:
+ if sc.in_trust || sc.defer_base != 0: return
+ owner = safety_defer.guard_receiver(sc.sm, id)
+ if owner == NO: return
+ forget_guard(sc, v)
+ sc.dl.guard_ptrs.push(GuardPtr{v owner})
+
+// Only the exact method receiver can preserve a guard. SDK Buf.push
+// copies its input, even when lowered as direct interpolation.
+_guard_update(sc *SCtx,id,key uint) bool:
+ sm=sc.sm; call=key^(1<<30)
+ if sc.in_trust || sc.defer_base!=0 || call>=sm.ctx.exprs.len: return false
+ e=sm.ctx.exprs[call]
+ if e.kind!=EK_CALL: return false
+ ci=sm.einfo[e.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || sm.ctx.exprs[e.a].a!=id: return false
+ fid=ci.r1
+ if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0): return false
+ if sc.sum.scalar_receiver(fid): return true
+ if !fstr.is_buf_push(sm,fid) || sc.sum.stores_into(fid,0,1): return false
+ f=sm.fns[fid]
+ f.ret==T_VOID && sm.fparams[f.par_s].ty==T_STR
+
+inline_writer(sc *SCtx,id,key,via uint,store bool) uint:
+ if store || _guard_update(sc,id,key): return safety_defer.guard_receiver(sc.sm,id)
+ safety_index.offset_local(sc.sm,id,via)
+
+// This fact only exempts the guard. The pointer and its siblings retain
+// their ordinary borrow edges, including invalidation by close or mutation.
+write_guard(sc *SCtx, st *State, target, cur, v, key uint) uint:
+ if sc.in_trust || sc.defer_base != 0: return NO
+ e = sc.sm.ctx.exprs[target]
+ direct=key==(target|(1<<30)) && e.kind==EK_DEREF && e.a==cur
+ if !direct && !_guard_update(sc,cur,key): return NO
+ for i..sc.dl.guard_ptrs.len:
+  pair = sc.dl.guard_ptrs[i]
+  if pair.ptr != v: continue
+  for b in st.borrows:
+   if b.src == v && b.own == pair.owner:
+    sc.dl.proof_uses++
+    return pair.owner
+ NO
+
 // A borrowed field can have an independent lexical cleanup in this scope.
 _live_borrow(sc *SCtx,st *State,v,cid,fi,ln,col uint) bool uses alloc mem io:
  if v>=st.live.len || (st.live[v]&drop_live.LV_LIVE)==0: return false
@@ -168,3 +220,207 @@ slot_inputs(sc *SCtx,st *State,id,off uint,out *Vec<PtrPath>) uses alloc:
    if e.src==p.base && e.field<PTR_ADDRESS && (p.off==e.field || p.off==ANY || e.field==ANY):
     key=if off>=PTR_ADDRESS: PTR_ADDRESS+e.via.off else: off
     out.push(PtrPath{e.own key e.via})
+
+is_writable_field(sm *Sema, ty uint) bool uses alloc:
+ ty!=NO && safety_arena.has_ext_mut_ptr0(sm,ty) && safety_index.can_receive_escape(sm,ty)
+
+is_wrapper_target(sm *Sema, ty uint) bool uses alloc:
+ ty!=NO && !(sm.tys[ty].kind in K_PTR,K_SLICE) && is_writable_field(sm,ty)
+
+is_wrapper_recv(sm *Sema, id uint) bool uses alloc:
+ ty=sm.einfo[id].ty
+ is_wrapper_target(sm,ty) && sm.vec_buf_elem(ty)==NO
+
+// A dependency inherited through &record or a wrapper constrains its lifetime without being a write target.
+inherited(sc *SCtx,st *State,id,root uint) bool uses alloc:
+ sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]; k=ex.kind
+ if k==EK_ADDROF:
+  r=local_root_vid(sm,ex.a)
+  return r!=NO && r!=root
+ if k==EK_CAST: return inherited(sc,st,ex.b,root)
+ if k==EK_TRY: return inherited(sc,st,ex.a,root)
+ if k==EK_SLICE:
+  bt=sm.einfo[ex.a].ty
+  if bt!=NO && sm.tys[bt].kind==K_SLICE: return inherited(sc,st,ex.a,root)
+  r=local_root_vid(sm,ex.a)
+  return r!=NO && r!=root
+ if k==EK_STRUCT:
+  eb=ex.b; ec=ex.c
+  for i..ec:
+   fv=ctx.lfields[eb+i].val
+   if is_writable_field(sm,sm.einfo[fv].ty) && !inherited(sc,st,fv,root): return false
+  return true
+ if k==EK_ARRAY:
+  ea=ex.a; eb=ex.b
+  for i..eb:
+   ev=ctx.ids[ea+i]
+   if is_writable_field(sm,sm.einfo[ev].ty) && !inherited(sc,st,ev,root): return false
+  return true
+ if k==EK_CALL && sm.einfo[ex.a].rk==RK_ENUM_VAL:
+  ed=ex.d; en=ex.ival
+  for i..en:
+   av=ctx.cargs[ed+i].val
+   if is_writable_field(sm,sm.einfo[av].ty) && !inherited(sc,st,av,root): return false
+  return true
+ if sm.einfo[id].rk==RK_LOCAL:
+  v=sm.einfo[id].r1
+  for e in st.borrows { if e.src==v && e.own==root: return e.inherited }
+  return true
+ if k==EK_MATCH:
+  eb=ex.b; ec=ex.c
+  for i..ec:
+   a=ctx.arms[eb+i]
+   if !_inh_tail(sc,st,a.b_s,a.b_n,root): return false
+  return true
+ if k!=EK_IF: return false
+ d=ctx.ifs[ex.a]
+ if !_inh_tail(sc,st,d.th_s,d.th_n,root) || !_inh_tail(sc,st,d.eb_s,d.eb_n,root): return false
+ for i..d.el_n:
+  el=ctx.elifs[d.el_s+i]
+  if !_inh_tail(sc,st,el.b_s,el.b_n,root): return false
+ true
+
+_inh_tail(sc *SCtx,st *State,s,n,root uint) bool uses alloc:
+ if n==0: return false
+ ctx=sc.sm.ctx; stmt=ctx.stmts[ctx.ids[s+n-1]]
+ stmt.kind==SK_EXPR && inherited(sc,st,stmt.a,root)
+
+mark_inherited(sc *SCtx,st *State,val,n uint) uses alloc:
+ for i in st.borrows.len-n..st.borrows.len:
+  if inherited(sc,st,val,st.borrows[i].own): st.borrows[i].inherited=true
+
+_push_tgt(st const *State, out *Vec<uint>, v uint) uses alloc:
+ if v<st.flags.len: safety_util.push_u_uniq(out,v)
+
+_push_direct_borrows(st const *State, v uint, out *Vec<uint>) uses alloc:
+ for e in st.borrows:
+  if e.src==v && !e.inherited && e.own!=v: _push_tgt(st,out,e.own)
+
+_wrap_tail(sc *SCtx,st *State,s,n uint,through,roots *Vec<uint>) uses alloc:
+ if n==0: return
+ stmt=sc.sm.ctx.stmts[sc.sm.ctx.ids[s+n-1]]
+ if stmt.kind==SK_EXPR: _collect_wrapper(sc,st,stmt.a,through,roots)
+
+_collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc:
+ if id==NO: return
+ sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]; k=ex.kind
+ if k==EK_ADDROF:
+  ea=ex.a; v=local_root_vid(sm,ea)
+  if v!=NO:
+   _push_tgt(st,through,v)
+   if is_writable_field(sm,sm.einfo[ea].ty): _push_direct_borrows(st,v,through)
+  else: _collect_wrapper(sc,st,ea,through,roots)
+  return
+ if k==EK_CAST { _collect_wrapper(sc,st,ex.b,through,roots); return }
+ if k==EK_TRY { _collect_wrapper(sc,st,ex.a,through,roots); return }
+ if k==EK_STRUCT:
+  eb=ex.b; ec=ex.c
+  for i..ec:
+   fv=ctx.lfields[eb+i].val
+   if is_writable_field(sm,sm.einfo[fv].ty): _collect_wrapper(sc,st,fv,through,roots)
+  return
+ if k==EK_ARRAY:
+  ea=ex.a; eb=ex.b
+  for i..eb:
+   ev=ctx.ids[ea+i]
+   if is_writable_field(sm,sm.einfo[ev].ty): _collect_wrapper(sc,st,ev,through,roots)
+  return
+ if k==EK_CALL && sm.einfo[ex.a].rk==RK_ENUM_VAL:
+  ed=ex.d; en=ex.ival
+  for i..en:
+   av=ctx.cargs[ed+i].val
+   if is_writable_field(sm,sm.einfo[av].ty): _collect_wrapper(sc,st,av,through,roots)
+  return
+ if k==EK_SLICE:
+  b=safety_alias.store_base(ctx,ex.a); v=local_root_vid(sm,b)
+  if v!=NO:
+   bt=sm.einfo[b].ty
+   if bt!=NO && sm.tys[bt].kind==K_SLICE { _push_direct_borrows(st,v,through); _push_tgt(st,roots,v) }
+   else: _push_tgt(st,through,v)
+  else: _collect_wrapper(sc,st,b,through,roots)
+  return
+ if k==EK_IF:
+  d=ctx.ifs[ex.a]
+  _wrap_tail(sc,st,d.th_s,d.th_n,through,roots); _wrap_tail(sc,st,d.eb_s,d.eb_n,through,roots)
+  for i..d.el_n { el=ctx.elifs[d.el_s+i]; _wrap_tail(sc,st,el.b_s,el.b_n,through,roots) }
+  return
+ if k==EK_MATCH:
+  eb=ex.b; ec=ex.c
+  for i..ec { a=ctx.arms[eb+i]; _wrap_tail(sc,st,a.b_s,a.b_n,through,roots) }
+  return
+ if k==EK_COALESCE { ea=ex.a; eb=ex.b; _collect_wrapper(sc,st,ea,through,roots); _collect_wrapper(sc,st,eb,through,roots); return }
+ if k==EK_TRUST { _wrap_tail(sc,st,ex.a,ex.b,through,roots); return }
+ if k==EK_CATCH:
+  ea=ex.a; eb=ex.b; ec=ex.c; _collect_wrapper(sc,st,ea,through,roots)
+  for i..ec { ca=ctx.carms[eb+i]; _wrap_tail(sc,st,ca.b_s,ca.b_n,through,roots) }
+  return
+ r=local_root_vid(sm,id)
+ if r!=NO { _push_direct_borrows(st,r,through); _push_tgt(st,roots,r); return }
+ use tgts=vec.new<uint>(); _=safety_index.indirect_store_targets(sc,st,id,&tgts)
+ if tgts.len>0:
+  for v in tgts { _push_tgt(st,through,v); _push_direct_borrows(st,v,through) }
+ else:
+  use ow=safety_borrow.expr_owners(sc,id,st)
+  for v in ow.b: _push_tgt(st,through,v)
+
+_add_flat_other(sc *SCtx, st *State, vid, oidx uint) uses alloc:
+ if vid>=st.flags.len: return
+ bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]; as_=sc.c_oas[oidx]; an=sc.c_oan[oidx]
+ for i..bn { o=sc.c_bp[bs+i]; if o!=vid: state_add_borrow(st,vid,o) }
+ for i..an { o=sc.c_ap[as_+i]; if o!=vid: state_add_arena(st,vid,o) }
+
+retain_wrapper(sc *SCtx, st *State, target, oidx uint) uses alloc:
+ if oidx>=sc.c_obn.len || (sc.c_obn[oidx]==0 && sc.c_oan[oidx]==0): return
+ use through=vec.new<uint>(); use roots=vec.new<uint>()
+ _collect_wrapper(sc,st,target,&through,&roots)
+ for v in through: _add_flat_other(sc,st,v,oidx)
+ bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]
+ for r in roots:
+  _add_flat_other(sc,st,r,oidx)
+  for i..bn:
+   o=sc.c_bp[bs+i]
+   if o==r || safety_util.has_u(&through,o): continue
+   for k..st.borrows.len:
+    e=st.borrows[k]
+    if e.src==r && e.own==o { st.borrows[k].inherited=true; break }
+
+retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint) uses alloc mem io:
+ if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx)
+ else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx)
+
+_ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
+_unwrap(ctx *Ctx, id uint) uint { ex = &ctx.exprs[id]; if ex.kind == EK_ADDROF: ex.a else: id }
+
+taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
+ sm = sc.sm; f_pn = sm.fns[fid].par_n
+ ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai)
+  if pi >= f_pn: continue
+  pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]; arg = ctx.cargs[ed + ai].val
+  if (pt.kind in K_SLICE,K_PTR) && !pt.flag && safety_util.can_store_escape(sm,pty):
+   pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: _unwrap(ctx,arg)
+   pvid = local_root_vid(sm, pl); wrap_pl = pvid == NO && is_wrapper_target(sm, sm.einfo[pl].ty)
+   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
+    if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
+    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival)
+    if wrap_pl: retain_wrapper(sc,st,pl,om+eival)
+   for j..eival:
+    if j == ai: continue
+    pj = safety_util.arg_to_param(sm, id, j)
+    if sc.sum.stores_into(fid, pi + 1, pj + 1):
+     if _ae_at(am,aes,j) && !(safety_pointer.view_setter(sm,fid,pi,pj) && safety_cursor.view_store(sc,st,arg,ctx.cargs[ed+j].val)):
+      safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
+     if om+j<sc.c_obn.len:
+      safety_index.retain_direct(sc,st,id,arg,pl,pvid,ctx.cargs[ed+j].val,om+j)
+      if wrap_pl: retain_wrapper(sc,st,pl,om+j)
+  elif is_wrapper_target(sm, pty):
+   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
+    if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
+    retain_wrapper(sc,st,arg,om+eival)
+   for j..eival:
+    if j == ai: continue
+    pj = safety_util.arg_to_param(sm, id, j)
+    if sc.sum.stores_into(fid, pi + 1, pj + 1):
+     if _ae_at(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
+     retain_wrapper(sc,st,arg,om+j)

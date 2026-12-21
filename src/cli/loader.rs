@@ -199,6 +199,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let mut d_lex = Duration::ZERO;
     let mut d_parse = Duration::ZERO;
     let mut d_scan = Duration::ZERO;
+    let mut fallback = Vec::new();
     while let Some((path, from)) = queue.pop_front() {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_std = std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
@@ -235,6 +236,14 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         };
 
         let fid = sm.add(path.display().to_string(), Some(path.clone()), src);
+        if in_sdk && trusted_dir.is_none() {
+            let missing = match mod_name.as_str() {
+                "vec" | "std_vec" => Some("unknown generic type 'Vec'"),
+                "str" | "std_str" => Some("unknown type 'Buf'"),
+                _ => None,
+            };
+            fallback.push((fid, missing));
+        }
         let tl = Instant::now();
         let toks = lexer::lex(fid, &sm.get(fid).src, &mut diags);
         d_lex += tl.elapsed();
@@ -295,6 +304,14 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let prog = Program { arena, modules };
     // A recovered syntax tree can produce spurious type errors and conflicting edits.
     let checked = (!diags.has_errors()).then(|| check::check_with_opts(prog, &sm, &mut diags, opts));
+    // A missing prelude can precede thousands of errors in the SDK itself.
+    if checked.is_some() && !fallback.is_empty()
+        && let Some(d) = diags.items.iter_mut().find(|d| d.level == crate::span::Level::Error
+            && fallback.iter().any(|&(file, missing)| d.span.file == file
+                || (d.code == "E102" && missing == Some(d.msg.as_str()))))
+    {
+        d.msg.push_str(" (SDK fallback in use. Set QQ_STD to the std directory of a trusted matching qq SDK.)");
+    }
     if let Some(t) = timings {
         t.lex = d_lex;
         t.parse = d_parse;
@@ -342,6 +359,7 @@ fn mod_shadows_prelude(m: &Module, sym: &str) -> bool {
 
 #[derive(Clone, Copy, Default)]
 pub struct CompileOpts {
+    pub executable: bool,
     pub release: bool,
     pub unchecked: bool,
     pub opt: bool,
@@ -360,6 +378,19 @@ pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut 
                 Err(e) => { eprintln!("qqc: {e}"); return Err(1); }
             };
             let dl = tl.elapsed();
+            if co.executable && let Some(entry) = mir.main_fn {
+                let f = &checked.fns[entry.0 as usize];
+                let mut errors = DiagBag::default();
+                if !f.params.is_empty() {
+                    errors.error("E111", f.span, "main() takes no parameters, read arguments with os.argv");
+                } else if f.ret != checked.types.void && !checked.types.is_int(f.ret) {
+                    errors.error("E116", f.span, "main() must return void or an integer, use _=expr to discard a result");
+                }
+                if errors.has_errors() {
+                    eprint!("{}", errors.render_human(&sm));
+                    return Err(1);
+                }
+            }
             let to = Instant::now();
             if co.opt { mir::optimize(&mut mir); }
             let do_ = to.elapsed();

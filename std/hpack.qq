@@ -65,6 +65,7 @@ _span(pool str,o,n uint) str { if n==0||o>pool.len||n>pool.len-o: "" else: pool[
 
 /// Returns the header name / value slice backed by `pool` (`out_buf.as_str()`).
 hdr_name(pool str,h Hdr) str: _span(pool,h.noff,h.nlen)
+/// Borrows the header value from `pool`, returning an empty string for an invalid span.
 hdr_val(pool str,h Hdr) str: _span(pool,h.voff,h.vlen)
 
 _vlen(i uint) uint: if i<=16: _ST_VAL[i] as uint else: 0
@@ -74,6 +75,7 @@ static_name(idx uint) str:
  if idx<1||idx>61: return ""
  _st_blob()[_ST_END[idx-1] as uint..(_ST_END[idx] as uint)-_vlen(idx)]
 
+/// Looks up a one-based static table value, returning an empty string for an invalid index.
 static_val(idx uint) str:
  if idx<2||idx>16: return ""
  hi=_ST_END[idx] as uint
@@ -196,10 +198,12 @@ DynTable._evict(target uint) uses alloc:
  if head==entries.len { entries.clear(); pool.clear(); head=0; size=0 }
  elif (head>64&&head>=entries.len-head)||pool.len>lim: _compact()
 
+/// Evicts entries to meet the byte limit, returning false if it exceeds `hard_max`.
 DynTable.set_max(m uint) bool uses alloc:
  if m>hard_max: return false
  max_size=m; _evict(m); true
 
+/// Copies a header into the table, clearing the table if the entry alone exceeds the limit.
 DynTable.add(name,val str) uses alloc:
  if name.len>_U64_MAX-32||val.len>_U64_MAX-32-name.len { _evict(0); return }
  es=name.len+val.len+32
@@ -209,6 +213,7 @@ DynTable.add(name,val str) uses alloc:
  entries.push(Hdr{noff=no nlen=name.len voff=vo vlen=val.len})
  size+=es
 
+/// Returns offsets into the current pool, counting from 1 for the newest entry.
 DynTable.get(di uint) ?Hdr:
  if head>entries.len: return none
  live=entries.len-head
@@ -217,6 +222,7 @@ DynTable.get(di uint) ?Hdr:
  if idx>=entries.len: return none
  entries[idx]
 
+/// Releases the entries and pool and resets both size limits to zero.
 DynTable.close() uses alloc { entries.close(); pool.close(); head=0; size=0; max_size=0; hard_max=0 }
 
 const _DEFAULT_MAX_BYTES = 65536

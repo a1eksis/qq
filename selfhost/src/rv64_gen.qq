@@ -2,7 +2,9 @@
 
 import tys.*; import ast.*; import rv_common.*; import rv64_asm.*; import rv64_rt.*
 
-emit_epilog(g *RGen) uses alloc { g.a.ld(RA, FP, -8); g.a.mv(T6, FP); g.a.ld(FP, T6, -16); g.a.mv(SP, T6); g.a.ret() }
+emit_epilog(g *RGen) uses alloc:
+ if g.frameless { g.a.ret(); return }
+ emit_rest_sregs(g); g.a.ld(RA, FP, -8); g.a.mv(T6, FP); g.a.ld(FP, T6, -16); g.a.mv(SP, T6); g.a.ret()
 
 // --- Public entrypoints ---
 emit_linux_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
@@ -41,24 +43,49 @@ _emit_reach_fns(g *RGen, entry uint, is_test bool):
  r = reach.compute(g.sm, entry, is_test)
  if !g.unchecked { verify.compute_elidable_into(g.sm.ctx, g.sm, &r.fn_live, false, !g.release, &g.elid) }
  _ = layout_module(g, &r)
+ raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len
  for fid..g.sm.fns.len:
-  fp_cur = g.a.pos(); g.fn_pos[fid] = fp_cur
-  if r.fn_live[fid]: _emit_fn(g, fid)
+  fp_cur = g.a.pos(); fxs = g.a.fixups.len; g.fn_pos[fid] = fp_cur; g.fn_fxs[fid] = fxs
+  if r.fn_live[fid] { _emit_fn(g, fid); rv_peep.opt_fn(&g.a, fp_cur, fxs) }
+  ep_cur = g.a.pos(); fxe = g.a.fixups.len; g.fn_end[fid] = ep_cur; g.fn_fxe[fid] = fxe
   if g.err.len > 0: return
- g.init_pos = g.a.pos()
+ init_s = g.a.pos(); init_fxs = g.a.fixups.len
  _emit_init(g, r.glob_live.as_slice())
+ rv_peep.opt_fn(&g.a, init_s, init_fxs)
+ init_e = g.a.pos(); init_fxe = g.a.fixups.len
+ g.init_pos = rv_peep.icf_compact(&g.a, &g.fn_pos, &g.fn_end, &g.fn_fxs, &g.fn_fxe, g.sm.fns.len, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe)
 
 _ld_arg(g *RGen, rd, sl uint) uint:
  if sl < 8: return A0 + sl
  g.a.load_sz(rd, FP, ((sl - 8) * 8) as int, 8, false); rd
 
-_emit_fn(g *RGen, fid uint):
- f = g.sm.fns[fid]
- hs = init_fn_locals(g, fid)
- fp_p = begin_frame(g, true)
+_emit_params_scalar(g *RGen, f FnInfo, hs bool):
+ dsts uint[16]; srcs uint[16]; nm = 0; sl = 0
+ // 1. Store stack-spilled reg args (sl < 8) before shuffling A0..A7
+ if hs { if g.sret_reg == 0 { st_sret(g, A0) } else { dsts[nm] = g.sret_reg; srcs[nm] = A0; nm++ }; sl++ }
+ if f.recv != NO:
+  if g.self_reg == 0 { st_self(g, A0 + sl) } else { dsts[nm] = g.self_reg; srcs[nm] = A0 + sl; nm++ }
+  sl++
+ for i..f.par_n:
+  pt = g.sm.fparams[f.par_s + i].ty
+  if sl < 8:
+   pr = g.loc_reg[i]
+   if pr == 0: st_fp_sc(g, A0 + sl, g.loc_off[i], pt)
+   else { dsts[nm] = pr; srcs[nm] = A0 + sl; nm++ }
+  sl++
+ // 2. Cycle-free parallel moves into pinned regs
+ if nm > 0: rv_reg.emit_par_moves(&g.a, dsts[..], srcs[..], nm)
+ // 3. Load stack-passed args (sl >= 8) from [FP + (sl - 8) * 8]
+ sl = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0)
+ for i..f.par_n:
+  if sl >= 8 { pt = g.sm.fparams[f.par_s + i].ty; g.a.load_sz(T0, FP, ((sl - 8) * 8) as int, 8, false); st_loc_from(g, T0, i, pt) }
+  sl++
+
+_emit_fn_once(g *RGen, fid uint, f FnInfo, hs, any_agg, frameless bool, tco_k uint):
+ g.frameless = frameless; g.used_fp = false
+ fp_p = if frameless: NO else: begin_frame(g, true)
+ if !frameless && g.n_saved > 0: emit_save_sregs(g)
  nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
- any_agg = false
- for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): any_agg = true }
  if any_agg:
   raw = vec.with_cap<uint>(nslots); m_raw = g.tcur
   for k..nslots { ro = alloc_tmp(g, 8, 8); raw.push(ro); r = _ld_arg(g, T0, k); st_w_fp(g, r, ro) }
@@ -67,19 +94,35 @@ _emit_fn(g *RGen, fid uint):
   if f.recv != NO { ld_w_fp(g, T0, raw[sl]); st_self(g, T0); sl++ }
   for i..f.par_n:
    pt = g.sm.fparams[f.par_s + i].ty; ld_w_fp(g, T0, raw[sl]); sl++
-   if is_scalar(g.sm, pt): st_fp_sc(g, T0, g.loc_off[i], pt)
+   if is_scalar(g.sm, pt): st_loc_from(g, T0, i, pt)
    else { fp_addr(g, T1, g.loc_off[i]); emit_copy(g, T1, T0, g.sm.ty_size(pt)) }
   reset_tmp(g, m_raw)
- else:
-  sl = 0
-  if hs { r = _ld_arg(g, T0, sl); st_sret(g, r); sl++ }
-  if f.recv != NO { r = _ld_arg(g, T0, sl); st_self(g, r); sl++ }
-  for i..f.par_n { pt = g.sm.fparams[f.par_s + i].ty; r = _ld_arg(g, T0, sl); st_fp_sc(g, r, g.loc_off[i], pt); sl++ }
+ else: _emit_params_scalar(g, f, hs)
+ if tco_k == 2: g.a.li(g.tco_acc_reg, 0)
+ g.tco_pos = if tco_k != 0: g.a.pos() else: NO
  rv64_stmt.emit_fn_body(g, fid)
- patch_frame(g, fp_p, true)
+ if !frameless: patch_frame(g, fp_p, true)
+
+_emit_fn(g *RGen, fid uint):
+ if rv64_tco.try_emit_shrinkwrap(g, fid): return
+ f = g.sm.fns[fid]
+ hs = rv_reg.plan_fn(g, fid)
+ tco_k = rv64_tco.setup_tco_acc(g, fid)
+ nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
+ any_agg = false
+ for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): any_agg = true }
+ base = (2 + g.n_saved) * 8; try_fl = g.is_leaf && g.n_saved == 0 && g.tmax == base && nslots <= 8 && !any_agg && (!hs || g.sret_reg != 0) && tco_k != 2
+ fn_s = g.a.pos(); fx_s = g.a.fixups.len; t0 = g.tcur; m0 = g.tmax; p0 = g.tpin
+ _emit_fn_once(g, fid, f, hs, any_agg, try_fl, tco_k)
+ if try_fl && g.used_fp:
+  g.a.words.len = fn_s; g.a.fixups.len = fx_s; g.a.overflow = false
+  g.clean.len = 0; g.loops.len = 0; g.brks.len = 0; g.cnts.len = 0
+  g.tcur = t0; g.tmax = m0; g.tpin = p0
+  _emit_fn_once(g, fid, f, hs, any_agg, false, tco_k)
+ g.tco_pos = NO; g.tco_acc_reg = 0
 
 _emit_init(g *RGen, glive const []bool):
- has_gi = init_glob_locals(g, glive)
+ has_gi = rv_reg.plan_glob(g, glive)
  fp_p = begin_frame(g, true)
  emit_vtables(g)
  if has_gi:

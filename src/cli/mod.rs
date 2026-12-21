@@ -160,7 +160,7 @@ fn print_usage() {
            qq find [--json] <terms...> (via bin/qq)\n  \
            qq std [module]\n  \
            qq audit [--json] [files...]\n  \
-           qq cost [--json] [files...]\n  \
+           qq cost [--fn Name] [--json] [files...]\n  \
            qq safety [--json] [files...]\n  \
            qq map [--json] [--summary] [--module m] [--no-verify] [--lines] [files...]\n  \
            qq verify [--json|--brief] [--no-tests] [--smt-dir dir] [files...]\n  \
@@ -169,7 +169,7 @@ fn print_usage() {
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
            qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
-           qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
+           qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"
     );
@@ -258,7 +258,10 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     let f = parse_build_flags(args, allow_out, cmd).map_err(|e| { eprintln!("{e}"); 2 })?;
     let files = resolve_or_exit(&f.files, &format!("qqc {cmd}"))?;
     let mut tm = Timings::default();
-    let co = CompileOpts { release: f.release, unchecked: f.unchecked, opt: f.mir_opt, warn_leaks: f.warn_leaks, freestanding: f.freestanding, stack_limit: f.stack_limit };
+    let co = CompileOpts {
+        executable: true, release: f.release, unchecked: f.unchecked, opt: f.mir_opt,
+        warn_leaks: f.warn_leaks, freestanding: f.freestanding, stack_limit: f.stack_limit,
+    };
     let (_, mir) = compile_mir(&files, co, (want_tm && (f.timings || f.json)).then_some(&mut tm))?;
     let entry = mir.main_fn.ok_or_else(|| { eprintln!("qqc {cmd}: no `main()` function found"); 1 })?;
     Ok((f, files, mir, entry, tm))

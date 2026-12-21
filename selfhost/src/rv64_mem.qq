@@ -1,0 +1,228 @@
+/// RISC-V 64-bit (`RV64IMAFD`) memory addressing (base+offset field/index loads)
+/// and zero-GPR-ping-pong FP expression trees (`FT0..FT7`, strictly no FMA contraction).
+
+import ast.*; import tys.*; import rv_common.*; import rv64_asm.*; import rv_reg.*
+
+is_call_free(sm *Sema, id uint) bool:
+ if id == NO: return true
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT,EK_STR: return true
+ if k == EK_UNARY: return is_call_free(sm, ex.b)
+ if k == EK_CAST: return is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.b)
+ if k in EK_ADDROF,EK_DEREF,EK_FIELD: return is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.a)
+ if k == EK_INDEX: return !ex.flag && is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.a) && is_call_free(sm, ex.b)
+ if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && is_call_free(sm, ex.b) && is_call_free(sm, ex.c)
+ if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || ci.r1 == BI_ALIGN_UP):
+   for i..ex.ival { if !is_call_free(sm, sm.ctx.cargs[ex.d + i].val): return false }
+   return true
+  return false
+ false
+
+const_u64(sm *Sema, eid uint) bk_util.OptU:
+ if eid == NO || eid >= sm.einfo.len: return bk_util.OptU{}
+ et = sm.einfo[eid].ty; t = sm.tys[et]; tk = t.kind
+ if tk != K_INT && tk != K_BOOL && !(tk == K_ENUM && !sm.enums[t.a].is_tagged): return bk_util.OptU{}
+ bc = bk_util.const_u64(sm, eid); if bc.ok: return bc
+ ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_UNARY && tk == K_INT:
+  c = const_u64(sm, ex.b)
+  if c.ok && ex.a == UO_NEG: return bk_util.OptU{ok=true v=bk_util.norm_const(0 - c.v, t)}
+  if c.ok && ex.a == UO_BNOT: return bk_util.OptU{ok=true v=bk_util.norm_const(~c.v, t)}
+ if k == EK_BINARY && tk == K_INT && (ex.a in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_SHL,BO_SHR):
+  ca = const_u64(sm, ex.b); cb = const_u64(sm, ex.c); op = ex.a
+  if ca.ok && cb.ok:
+   if op == BO_SHL || op == BO_SHR:
+    if cb.v < t.a: return bk_util.OptU{ok=true v=bk_util.norm_const(if op == BO_SHL: ca.v << cb.v elif t.flag: ((ca.v as int) >> cb.v) as uint else: ca.v >> cb.v, t)}
+   else: return bk_util.OptU{ok=true v=bk_util.norm_const(if op == BO_ADD: ca.v + cb.v elif op == BO_SUB: ca.v - cb.v elif op == BO_MUL: ca.v * cb.v elif op == BO_AND: ca.v & cb.v elif op == BO_OR: ca.v | cb.v else: ca.v ^ cb.v, t)}
+ if k == EK_CAST && (sm.tys[sm.einfo[ex.b].ty].kind in K_INT,K_BOOL):
+  c = const_u64(sm, ex.b); if c.ok: return bk_util.OptU{ok=true v=bk_util.norm_const(c.v, t)}
+ bk_util.OptU{}
+
+_emit_vf(g *RGen, eid, rd uint) uses alloc mem:
+ if can_simple(g, eid, g.sm.einfo[eid].ty) { _ = try_emit_simple(g, eid, rd) }
+ else { rv64_expr.emit_val(g, eid, 0); if rd != A0: g.a.mv(rd, A0) }
+
+// --- 1. Base+Offset Addressing for Fields & Indexed Loads/Stores ---
+emit_field_base(g *RGen, eid uint) (uint, int) uses alloc mem:
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; off = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].off
+ if ei.r3 == 0 && g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == RK_LOCAL:
+  g.used_fp = true; return (FP, 0 - ((g.loc_off[g.sm.einfo[ex.a].r1] - off) as int))
+ if ei.r3 != 0:
+  pr = pinned_read(g, ex.a); if pr != 0: return (pr, off as int)
+  if can_simple(g, ex.a, g.sm.einfo[ex.a].ty) { _ = try_emit_simple(g, ex.a, T0); return (T0, off as int) }
+ if ei.r3 == 0 && is_addr(g, ex.a): rv64_expr.emit_addr(g, ex.a) else: rv64_expr.emit_val(g, ex.a, 0)
+ (A0, off as int)
+
+emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; esz = sm.ty_size(ei.ty)
+ chk = !g.unchecked && (is_vb || bk_util.is_seq_kind(bty.kind)) && !is_elid(g, eid) && !(bty.kind == K_ARRAY && bk_util.idx_const_ok(sm, ex.b, bty.b))
+ // Fast path 1: K_PTR with pinned/simple base & constant or pinned/simple index
+ if bty.kind == K_PTR && !is_vb:
+  br = pinned_read(g, ex.a)
+  ic = const_u64(sm, ex.b)
+  if br != 0 && ic.ok:
+   boff = (ic.v as int) * (esz as int)
+   if fits12(boff): return (br, boff)
+  if br != 0 && !has_blk_expr(sm, ex.b):
+   ie = sm.ctx.exprs[ex.b]
+   if ie.kind == EK_BINARY && (ie.a == BO_ADD || ie.a == BO_SUB) && sm.einfo[ex.b].ty == T_U64 && sm.einfo[ie.b].ty == T_U64:
+    ir = pinned_read(g, ie.b); kc = const_u64(sm, ie.c)
+    if ir != 0 && kc.ok && kc.v <= 2048:
+     kv = if ie.a == BO_SUB: 0 - (kc.v as int) else: kc.v as int
+     boff = kv * (esz as int)
+     if fits12(boff):
+      if esz == 0: return (br, 0)
+      if esz == 1 { g.a.add(T0, br, ir); return (T0, boff) }
+      if (esz & (esz - 1)) == 0 { g.a.slli(T0, ir, ctz(esz)); g.a.add(T0, br, T0); return (T0, boff) }
+   ir = pinned_read(g, ex.b)
+   if ir != 0 { g.a.mv(T0, ir); emit_scale_add(&g.a, T0, br, esz); return (T0, 0) }
+   if is_callee_saved(br) || is_call_free(sm, ex.b):
+    _emit_vf(g, ex.b, T0); emit_scale_add(&g.a, T0, br, esz); return (T0, 0)
+ // Fast path 2: Const array lookup (zero stack spills)
+ if bty.kind == K_ARRAY && sm.einfo[ex.a].rk == RK_CONST_ARR && !has_blk_expr(sm, ex.b):
+  ir = pinned_read(g, ex.b)
+  if ir == 0 { _emit_vf(g, ex.b, T0); ir = T0 }
+  if chk { g.a.li(T1, bty.b); trap_if(g, BR_GEU, ir, T1, 5) }
+  emit_ro_addr(&g.a, T1, g.ca_off[sm.einfo[ex.a].r1])
+  if ir != T0: g.a.mv(T0, ir)
+  emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
+ // Fast path 3: Local K_ARRAY with const/pinned/simple index
+ if bty.kind == K_ARRAY && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL:
+  ao = g.loc_off[sm.einfo[ex.a].r1]; ic = const_u64(sm, ex.b)
+  if !chk && ic.ok && ic.v < 65536 { boff = (ic.v * esz) as int; if boff <= (ao as int) { g.used_fp = true; return (FP, 0 - ((ao as int) - boff)) } }
+  if !has_blk_expr(sm, ex.b):
+   _emit_vf(g, ex.b, T0)
+   if chk { g.a.li(T1, bty.b); trap_if(g, BR_GEU, T0, T1, 5) }
+   fp_addr(g, T1, ao); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
+ // Fast path 4: Local K_SLICE / K_STR / K_BYTES with pinned/simple index (zero stack spills)
+ if (bty.kind in K_SLICE,K_STR,K_BYTES) && !is_vb && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL && !has_blk_expr(sm, ex.b):
+  so = g.loc_off[sm.einfo[ex.a].r1]; ir = pinned_read(g, ex.b)
+  if ir != 0:
+   if chk { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5) }
+   ld_w_fp(g, T1, so); g.a.mv(T0, ir); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
+  if can_simple(g, ex.b, sm.einfo[ex.b].ty):
+   _ = try_emit_simple(g, ex.b, T0)
+   if chk { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, T0, T1, 5) }
+   ld_w_fp(g, T1, so); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
+ // Fallback
+ rv64_expr.emit_addr(g, eid); (A0, 0)
+
+try_load_lval_to(g *RGen, eid, ty, rd uint) bool uses alloc mem:
+ if !is_scalar(g.sm, ty): return false
+ ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
+ if can_simple(g, eid, ty): return try_emit_simple(g, eid, rd)
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(g.sm, ex.a) == NO:
+  br, off = emit_field_base(g, eid); sz = g.sm.ty_size(ty)
+  if sz == 0: g.a.li(rd, 0) else: g.a.load_sz(rd, br, off, sz, g.sm.is_signed(ty))
+  return true
+ if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(g.sm, ex.a) == NO:
+  br, off = emit_idx_base(g, eid); sz = g.sm.ty_size(ty)
+  if sz == 0: g.a.li(rd, 0) else: g.a.load_sz(rd, br, off, sz, g.sm.is_signed(ty))
+  return true
+ false
+
+is_pure_lval_addr(g *RGen, eid uint) bool:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO:
+  return is_call_free(sm, ex.a) && !has_blk_expr(sm, ex.a)
+ if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO:
+  bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
+  if bty.kind == K_PTR && sm.vec_buf_elem(bt) == NO: return is_call_free(sm, ex.a) && is_call_free(sm, ex.b) && !has_blk_expr(sm, ex.a) && !has_blk_expr(sm, ex.b)
+  if bty.kind == K_ARRAY && (g.unchecked || is_elid(g, eid) || bk_util.idx_const_ok(sm, ex.b, bty.b)):
+   return is_call_free(sm, ex.a) && is_call_free(sm, ex.b) && !has_blk_expr(sm, ex.a) && !has_blk_expr(sm, ex.b)
+ false
+
+is_simple_lval_addr(g *RGen, eid uint) bool:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO:
+  return is_call_free(sm, ex.a) && !has_blk_expr(sm, ex.a)
+ if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO:
+  return is_call_free(sm, ex.a) && is_call_free(sm, ex.b) && !has_blk_expr(sm, ex.a) && !has_blk_expr(sm, ex.b)
+ false
+
+// --- 2. Direct RV64FD FP expression trees (FT0..FT7, zero GPR ping-pong) ---
+_fp_const(sm *Sema, eid, tty uint) (bool, uint):
+ tdbl = sm.tys[tty].a == 64; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty
+ if ei.rk == RK_CONST && ei.r2 != 0 && sm.tys[et].kind == K_FLOAT:
+  if (sm.tys[et].a == 64) == tdbl: return (true, ei.r1)
+  if tdbl { w = ei.r1 as word; f = (trust { load(&w as *f32) }) as f64; return (true, trust { load(&f as *uint) }) }
+  f3 = (trust { load(&ei.r1 as *f64) }) as f32; return (true, trust { load(&f3 as *word) } as uint)
+ if ex.kind == EK_FLOAT && sm.tys[et].kind == K_FLOAT:
+  f = consts.parse_f64(ex.s)
+  if tdbl: return (true, trust { load(&f as *uint) })
+  f3 = f as f32; return (true, trust { load(&f3 as *word) } as uint)
+ if ex.kind == EK_UNARY && ex.a == UO_NEG && sm.tys[et].kind == K_FLOAT:
+  ok, b = _fp_const(sm, ex.b, tty)
+  if ok: return (true, b ^ (if tdbl: (1 << 63) else: (1 << 31)))
+ (false, 0)
+
+_no_fp_int(sm *Sema, id, d uint) bool:
+ if d > 8 || id == NO: return false
+ if sm.is_float(sm.einfo[id].ty) || drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k in EK_INT,EK_CHAR,EK_BOOL: return true
+ if k == EK_IDENT: return sm.einfo[id].rk != RK_CAPTURE
+ if k == EK_UNARY || k == EK_CAST: return _no_fp_int(sm, ex.b, d + 1)
+ if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && _no_fp_int(sm, ex.b, d + 1) && _no_fp_int(sm, ex.c, d + 1)
+ if k == EK_FIELD: return drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, d + 1)
+ if k == EK_INDEX: return !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, d + 1) && _no_fp_int(sm, ex.b, d + 1)
+ if k == EK_DEREF: return _no_fp_int(sm, ex.a, d + 1)
+ false
+
+can_fp_tree(g *RGen, eid, tty, depth uint) bool:
+ if depth >= 6 || eid == NO: return false
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty; tk = sm.tys[et].kind
+ if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ ok, _ = _fp_const(sm, eid, tty); if ok: return true
+ if tk == K_INT || tk == K_BOOL || tk == K_ENUM: return _no_fp_int(sm, eid, 0)
+ if tk != K_FLOAT: return false
+ if ex.kind == EK_IDENT && (ei.rk in RK_LOCAL,RK_SELF_FIELD): return true
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, 0): return true
+ if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, 0) && _no_fp_int(sm, ex.b, 0): return true
+ if ex.kind == EK_UNARY && ex.a == UO_NEG: return can_fp_tree(g, ex.b, et, depth)
+ if ex.kind == EK_CAST: return can_fp_tree(g, ex.b, et, depth)
+ if ex.kind == EK_BINARY && (ex.a in BO_ADD,BO_SUB,BO_MUL,BO_DIV): return can_fp_tree(g, ex.b, et, depth) && can_fp_tree(g, ex.c, et, depth + 1)
+ false
+
+fld_sz(a *Asm, dbl bool, fd, base uint, off int) uses alloc:
+ b = base; o = off
+ if !fits12(off) { a.add_imm(T6, base, off); b = T6; o = 0 }
+ if dbl: fld(a, fd, b, o) else: flw(a, fd, b, o)
+
+fsd_sz(a *Asm, dbl bool, fs, base uint, off int) uses alloc:
+ b = base; o = off
+ if !fits12(off) { a.add_imm(T6, base, off); b = T6; o = 0 }
+ if dbl: fsd(a, fs, b, o) else: fsw(a, fs, b, o)
+
+emit_fp_tree(g *RGen, eid, tty, fd uint) uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty; tk = sm.tys[et].kind
+ tdbl = sm.tys[tty].a == 64; edbl = sm.tys[et].a == 64
+ cok, cb = _fp_const(sm, eid, tty)
+ if cok { g.a.li(T0, cb); fmv_from_gpr(&g.a, tdbl, fd, T0); return }
+ if tk == K_INT || tk == K_BOOL || tk == K_ENUM:
+  _emit_vf(g, eid, A0)
+  if sm.tys[et].flag: fcvt_from_l(&g.a, tdbl, fd, A0) else: fcvt_from_lu(&g.a, tdbl, fd, A0)
+  return
+ if ex.kind == EK_IDENT && ei.rk == RK_LOCAL:
+  pr = if ei.r1 < g.loc_reg.len: g.loc_reg[ei.r1] else: 0
+  if pr != 0: fmv_from_gpr(&g.a, edbl, fd, pr) else { g.used_fp = true; fld_sz(&g.a, edbl, fd, FP, 0 - (g.loc_off[ei.r1] as int)) }
+ elif ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD:
+  off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+  br = if g.self_reg != 0: g.self_reg else { ld_self(g, T0); T0 }
+  fld_sz(&g.a, edbl, fd, br, off as int)
+ elif ex.kind == EK_FIELD && ei.rk == RK_FIELD:
+  br, off = emit_field_base(g, eid); fld_sz(&g.a, edbl, fd, br, off)
+ elif ex.kind == EK_INDEX && !ex.flag:
+  br, off = emit_idx_base(g, eid); fld_sz(&g.a, edbl, fd, br, off)
+ elif ex.kind == EK_UNARY && ex.a == UO_NEG { emit_fp_tree(g, ex.b, et, fd); fsgnj_n(&g.a, edbl, fd, fd) }
+ elif ex.kind == EK_CAST { emit_fp_tree(g, ex.b, et, fd) }
+ elif ex.kind == EK_BINARY:
+  emit_fp_tree(g, ex.b, et, fd); emit_fp_tree(g, ex.c, et, fd + 1)
+  if ex.a == BO_ADD: fadd(&g.a, edbl, fd, fd, fd + 1)
+  elif ex.a == BO_SUB: fsub(&g.a, edbl, fd, fd, fd + 1)
+  elif ex.a == BO_MUL: fmul(&g.a, edbl, fd, fd, fd + 1)
+  else: fdiv(&g.a, edbl, fd, fd, fd + 1)
+ if edbl != tdbl { if tdbl: fcvt_d_s(&g.a, fd, fd) else: fcvt_s_d(&g.a, fd, fd) }

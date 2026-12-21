@@ -1,0 +1,91 @@
+/// Source snapshots and dependency lists for open editor documents.
+import ast.*
+
+struct Document:
+ uri,path,text str
+ version int
+ deps Vec<str>
+ names pool.Pool
+
+_dup(s str) str uses alloc mem:
+ if s.len==0: return ""
+ p=alloc(s.len)
+ memcpy(p,s.ptr,s.len)
+ p[..s.len] as str
+
+_free(s str) uses alloc:
+ if s.len>0: free(s.ptr as *byte)
+
+document(uri,text str,version int,win bool) Document uses alloc mem:
+ path=str.buf_new()
+ sp=pool.pool_new()
+ name=if lsp_uri.decode(uri,&path,win): source_path.logical(&sp,path.as_str(),win) else: ""
+ Document{uri=_dup(uri) path=_dup(name) text=_dup(text) =version names=pool.pool_new()}
+
+Document.replace(src str) uses alloc mem:
+ _free(text)
+ text=_dup(src)
+
+Document.close() uses alloc mem:
+ _free(uri); _free(path); _free(text)
+ deps.close(); names.close()
+
+Document.depends(p str) bool:
+ if p.len==0: return false
+ for d in deps: if d==p: return true
+ false
+
+Document._record(ctx const *Ctx,peers const *Vec<str>) uses alloc:
+ deps.clear(); names.rewind(pool.PoolMark{})
+ for i in 1..ctx.files.len: deps.push(names.dup(ctx.files[i].path))
+ for path in *peers: deps.push(names.dup(path))
+
+// Virtual documents have no local directory for resolving imports.
+_virtual(ctx *Ctx,d const *Document) uses alloc mem io:
+ ctx.editor_single_file=true
+ ctx.files.push(File{path=d.uri src=d.text})
+ toks=lex.lex_vec(ctx,0,d.text)
+ if ctx.errs==0: _=prs.parse_module(ctx,"main",0,toks)
+
+load_open(ctx *Ctx,entries *Vec<Document>,li *sigs.LineIdx,i uint,win bool) uses alloc mem io:
+ sigs.build_lines_into(entries[i].text,li)
+ ctx.quiet=true
+ p=entries[i].path
+ if p.len==0 || fs.path_kind(source_path.parent(p,win))==fs.PK_MISSING:
+  _virtual(ctx,&entries[i])
+  return
+ files=vec.new<str>()
+ files.push(p)
+ sources=vec.new<load_overlay.Source>()
+ peers=vec.new<str>()
+ for j..entries.len:
+  d=&entries[j]
+  if j!=i && d.path.len>0: sources.push(load_overlay.Source{d.path d.text})
+ sources.push(load_overlay.Source{p entries[i].text})
+ _=load.editor(ctx,&files,sources.as_slice(),&peers)
+ entries[i]._record(ctx,&peers)
+
+definition(sm *tys.Sema,off uint,entries const *Vec<Document>,current uint,win bool) Buf uses alloc mem io:
+ loc=lsp_def.resolve(sm,0,off) else return str.buf_new()
+ ctx=sm.ctx
+ if loc.file>=ctx.files.len: return str.buf_new()
+ f=ctx.files[loc.file]
+ uri=str.buf_new()
+ if loc.file==0: uri.push(entries[current].uri)
+ else:
+  for i..entries.len:
+   if entries[i].path==f.path { uri.push(entries[i].uri); break }
+  if uri.len==0 && !lsp_uri.encode(f.path,&uri,win): return str.buf_new()
+ li=sigs.build_lines(f.src)
+ row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,loc.start)-1
+ off0=li.offs[row]
+ cols=lsp.Columns{}
+ a=cols.at(f.src[off0..],row,loc.start-off0)
+ b=cols.at(f.src[off0..],row,loc.end-off0)
+ out=str.buf_new()
+ out.push("{\"uri\":")
+ json.push_str(&out,uri.as_str())
+ out.push(",\"range\":")
+ lsp_actions.push_range(&out,row,a,b)
+ out.push_byte('}')
+ out

@@ -2,15 +2,25 @@
 
 import std/vec
 
+/// Add a field of this type to prevent transferring a handle between threads.
+/// The marker occupies no space. The creator still chooses the right thread.
+struct ThreadBound{}
+
 _has_nul(s str) bool:
  for c in s: if c==0: return true
  false
 
+/// Counts process arguments, including the program name when supplied.
 argc() uses io: args_len()
+/// Returns the process argument at zero-based index `i`.
 argv(i) str uses io: arg(i)
+/// Reads the monotonic clock in nanoseconds for measuring elapsed time.
 now_ns() uses io: clock_ns()
+/// Returns the environment value, including an empty string, or `none` for a missing name, empty name or embedded NUL.
 env(name str) ?str uses io: if name.len==0||_has_nul(name): none else: getenv(name)
+/// A present empty value stays empty. Only missing or invalid names use the fallback.
 env_or(name,def str) str uses io: env(name) ?? def
+/// Returns the current process ID.
 pid() uint uses io: sys_getpid()
 
 /// Returns all process arguments as an owned `Vec<str>`.
@@ -20,6 +30,7 @@ args_all() vec.Vec<str> uses io alloc:
  for i..n: v.push(arg(i))
  v
 
+/// Resolves the current directory or returns `io`. The caller frees `s.ptr as *byte` on success.
 cwd() str!io uses io alloc: sys_realpath(".") else io
 
 /// Prefer TMPDIR. On Windows also try TMP, TEMP, then USERPROFILE.
@@ -58,6 +69,9 @@ _exec(argv_s const []str,redirect bool) int uses io alloc:
   rc=if redirect: _run_proc_stderr(ptrs,lens,argv_s.len) else: run_proc(ptrs,lens,argv_s.len)
   free(ptrs); free(lens)
   rc
+
+test "thread marker adds no storage or alignment":
+ assert(ThreadBound.size==0&&ThreadBound.align==1)
 
 test "os clock, args, env NUL guard, and exec NUL guard":
  t1=now_ns(); t2=now_ns()

@@ -2,6 +2,33 @@
 
 import ast.*; import tys.*
 
+// Only repair a lone void call in a statement if. A leading with(x) would become a scope.
+if_block_error(sm *Sema,id uint,ex Expr) bool uses alloc mem io:
+ ctx=sm.ctx
+ if ex.c!=1: return false
+ field=ctx.lfields[ex.b]; call=ctx.exprs[field.val]
+ if field.has_name || call.kind!=EK_CALL || sm.einfo[field.val].ty!=T_VOID: return false
+ callee=ctx.exprs[call.a]
+ if callee.kind!=EK_IDENT || callee.s=="with" || callee.file!=ex.file: return false
+ start=name_start(ctx,callee) else return false
+ raw=ctx.files[ex.file].src; end=call.end as uint
+ if end==0 || end>raw.len || !str.starts_with(str.trim_left(raw[end..]),"}"): return false
+ head=str.trim_right(raw[..start])
+ if head.len==0 || head[head.len-1]!='{': return false
+ open=head.len-1; j=open
+ while j>0 && head[j-1] in ' ','\t': j--
+ if j==0 || head[j-1]!=':' || ex.col<=open-j+1: return false
+ for i..ctx.stmts.len:
+  if ctx.stmts[i].kind!=SK_IF: continue
+  d=ctx.ifs[ctx.stmts[i].a]
+  if d.th_n!=1 || d.el_n!=0 || d.eb_n!=0: continue
+  st=ctx.stmts[ctx.ids[d.th_s]]
+  if st.kind!=SK_EXPR || st.a!=id: continue
+  at=j-1; sep=if j<open || (at>0 && head[at-1] in ' ','\t'): "" else: " "
+  err_fix_at(ctx,"E017",ex.file,ex.line,ex.col-(open-at),"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,at,sep)
+  return true
+ false
+
 // One insertion, deletion, substitution or adjacent transposition.
 _near(a,b str) bool:
  n=a.len; m=b.len

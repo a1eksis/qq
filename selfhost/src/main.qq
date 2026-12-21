@@ -39,7 +39,7 @@ main() int uses io alloc mem sync net:
  if cmd in "sigs","s": return cmd_sigs(2,n,cmd=="s")
  if cmd == "sym": return cmd_sym(2, n)
  if cmd=="find": return cmd_find(2,n)
- if cmd == "std": return refs.cmd_std(2, n)
+ if cmd == "std": return find.cmd_std(2, n)
  if cmd in "refs","impact","ownership": return refs.cmd_refs(2, n, cmd)
  if cmd in "context","x": return refs.cmd_context(2,n,cmd=="x")
  if cmd=="safety": return safety_report.run(2,n)
@@ -54,17 +54,15 @@ main() int uses io alloc mem sync net:
  _usage()
  2
 
-_is_a64(t str) bool: t == "aarch64" || t == "arm64" || t == "macho" || t == "fast"
-_is_x64_lin(t str) bool: t == "x86_64-linux" || t == "x64-linux"
-_is_x64_win(t str) bool: t == "x86_64-windows" || t == "x64-windows" || t == "pe"
-_is_x64_raw(t str) bool: t == "x86_64-raw" || t == "x64-raw"
-_is_rv64_lin(t str) bool: t == "riscv64-linux" || t == "rv64-linux"
-_is_rv64_raw(t str) bool: t == "riscv64-raw" || t == "rv64-raw"
-_is_rv32_raw(t str) bool: t == "riscv32-raw" || t == "rv32-raw"
-_is_wasm(t str) bool: t == "wasm32" || t == "wasm"
-_is_web(t str) bool: t == "web" || t == "wasm-web"
-_is_clib(t str) bool: t == "dylib" || t == "so" || t == "dll" || t == "staticlib"
-_is_run_tgt(t str) bool: _is_a64(t) || t == "native" || _is_wasm(t) || _is_web(t) || t == "interp"
+_is_a64(t str) bool: t in "aarch64","arm64","macho","fast"
+_is_x64_win(t str) bool: t in "x86_64-windows","x64-windows","pe"
+_is_x64_raw(t str) bool: t in "x86_64-raw","x64-raw"
+_is_rv64_raw(t str) bool: t in "riscv64-raw","rv64-raw"
+_is_rv32_raw(t str) bool: t in "riscv32-raw","rv32-raw"
+_is_wasm(t str) bool: t in "wasm32","wasm"
+_is_web(t str) bool: t in "web","wasm-web"
+_is_clib(t str) bool: t in "dylib","so","dll","staticlib"
+_is_run_tgt(t str) bool: _is_a64(t) || (t in "native","interp") || _is_wasm(t) || _is_web(t)
 
 _def_out(sp *Pool, t, src str) str:
  if t == "c11": "a.c"
@@ -78,16 +76,14 @@ _def_out(sp *Pool, t, src str) str:
 Flags.close() uses alloc { files.close(); pargs.close() }
 
 _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
- fl = Flags{target=if _mac_host(): "aarch64" else: "native" opt="2" files=vec.new<str>() pargs=vec.new<str>()}
- opt_exp = false
+ fl = Flags{target=if _mac_host(): "aarch64" else: "native" files=vec.new<str>() pargs=vec.new<str>()}
  i = st
  while i < n:
   a = os.argv(i)
   if a == "--":
-   j = i + 1
-   while j < n { fl.pargs.push(os.argv(j)); j++ }
+   for j in i+1..n: fl.pargs.push(os.argv(j))
    break
-  elif a == "-t" || a == "--target":
+  elif a in "-t","--target":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.target = os.argv(i)
   elif allow_out && a == "-o":
@@ -112,14 +108,11 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
     io.eprintln("qq test: expected one symbol after --affected")
     fl.target="ERR"; return fl
    i++; fl.affected=os.argv(i)
-  elif is_test && a == "-k":
+  elif is_test && (a in "-k","--filter"):
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.filter = os.argv(i)
-  elif a == "--release":
-   fl.release = true
-   if !opt_exp: fl.opt = "3"
-  elif str.starts_with(a, "-O") && a.len >= 3:
-   fl.opt = a[2..]; opt_exp = true
+  elif a == "--release": fl.release = true
+  elif str.starts_with(a, "-O") && a.len >= 3: fl.opt = a[2..]
   elif a == "--unchecked": fl.unchecked = true
   elif a == "--freestanding": fl.freestanding = true
   elif !is_test && a == "--stack-limit":
@@ -136,6 +129,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif str.starts_with(a, "-") { _ = err_flag(sub, a); fl.target = "ERR"; return fl }
   else: fl.files.push(a)
   i++
+ if fl.opt.len == 0: fl.opt = if fl.release: "3" else: "2"
  fl
 
 _win_host() bool: if w = os.env("OS"): w == "Windows_NT" else: false
@@ -158,7 +152,7 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  if !valid_output(out, fs.path_kind(out)): return false
  is_mac = _mac_host()
  is_win = _win_host()
- is_sh = tgt == "dylib" || tgt == "so"
+ is_sh = tgt in "dylib","so"
  is_st = tgt == "staticlib"
  is_dll = tgt == "dll"
  td = pkg_cache.canon(sp, os.temp_dir())
@@ -167,8 +161,8 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  if stage_dir.len == 0 { io.eprintln("qq: failed to create link staging dir"); return false }
  tmp_c = join2(sp, stage_dir, "/qq.c"); tmp_o = join2(sp, stage_dir, "/qq.o")
  dll_base = c_hdr.path_base(out,is_win)
- dll_nm = if dll_base.len > 0 && dll_base != "." && dll_base != "..": dll_base else: "qq.dll"
- link_out = if is_st: join2(sp, stage_dir, "/qq.a") elif is_dll: join3(sp, stage_dir, "/", dll_nm) elif is_win: join2(sp, stage_dir, "/qq.exe") else: join2(sp, stage_dir, "/qq")
+ dll_nm = if dll_base in "",".","..": "qq.dll" else: dll_base
+ link_out = join3(sp, stage_dir, "/", if is_st: "qq.a" elif is_dll: dll_nm elif is_win: "qq.exe" else: "qq")
  if !write_file_out(tmp_c, c_src, false):
   fs.remove_all(stage_dir) !_: _ = 0
   return false
@@ -262,7 +256,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if tgt == "aarch64-raw":
   use r = a64_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.buf, false): 0 else: 1
- if _is_x64_lin(tgt):
+ if tgt in "x86_64-linux","x64-linux":
   use r = x64_gen.emit_linux_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 else: 1
  if _is_x64_win(tgt):
@@ -271,7 +265,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if _is_x64_raw(tgt):
   use r = x64_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
- if _is_rv64_lin(tgt):
+ if tgt in "riscv64-linux","rv64-linux":
   use r = rv64_gen.emit_linux_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, true): 0 else: 1
  if _is_rv64_raw(tgt):
@@ -283,10 +277,10 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  if _is_wasm(tgt) || _is_web(tgt):
   use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt))
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
- if tgt == "c11":
-  return if write_file_out(out, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), false): 0 else: 1
- if tgt == "native":
-  return if _compile_c(sp, cgen.emit_c_ex(sm, entry, release, is_test, unchecked), out, opt, "native"): 0 else: 1
+ if tgt in "c11","native":
+  c_src = cgen.emit_c_ex(sm, entry, release, is_test, unchecked)
+  ok = if tgt == "c11": write_file_out(out, c_src, false) else: _compile_c(sp, c_src, out, opt, tgt)
+  return if ok: 0 else: 1
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
 
@@ -320,7 +314,15 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
  sm=chk.check_ex(&ctx,fl.warn_leaks,fl.freestanding,fl.has_sl,fl.stack_limit)
  t2=os.now_ns()
  if ctx.errs>0: return 1
- if !_is_clib(fl.target) && sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
+ if !_is_clib(fl.target):
+  if sm.main_fn==ast.NO { io.eprint("qq "); io.eprint(cmd); io.eprintln(": no `main()` function found"); return 1 }
+  f=&sm.fns[sm.main_fn]
+  if f.par_n!=0:
+   ast.err_code(sm.ctx,"E111",f.file,f.line,f.col,"main() takes no parameters, read arguments with os.argv")
+  elif f.ret!=tys.T_VOID && !sm.is_int(f.ret):
+   ast.err_code(sm.ctx,"E116",f.file,f.line,f.col,"main() must return void or an integer, use _=expr to discard a result")
+  if sm.ctx.errs>0: return 1
+ drop_plan.materialize_views(&sm)
  if cmd=="run" && fl.target=="interp":
   use args=vec.with_cap<str>(fl.pargs.len+1)
   args.push(fl.files[0])
@@ -334,7 +336,10 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code))
   return 1
- rc=if cmd=="build"&&_is_web(fl.target): _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0])) elif cmd=="build"&&_is_clib(fl.target): _emit_clib(paths,&sm,fl,out) else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
+ rc=if cmd=="build" && _is_web(fl.target):
+  _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]))
+ elif cmd=="build" && _is_clib(fl.target): _emit_clib(paths,&sm,fl,out)
+ else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
  t3=os.now_ns()
  if fl.timings: print_timings(t1-t0,t2-t1,"emit",t3-t2,t3-t0)
  rc
@@ -437,6 +442,7 @@ _cmd_test(st,n uint,cmd str) int:
    if f.module == 0 && (depth.len==0 || depth[i]!=ast.NO) && (fl.filter.len == 0 || str.contains(f.name, fl.filter)): cases.push(i)
    else: sm.fns[i].is_test = false
   if cases.len==0: continue
+  drop_plan.materialize_views(&sm)
   use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""

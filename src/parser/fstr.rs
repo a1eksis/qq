@@ -4,6 +4,9 @@ use crate::span::Span;
 
 use super::Parser;
 
+// Match QQ's lexer and str.is_space at interpolation boundaries.
+const INTERP_WS: [char; 4] = [' ', '\t', '\r', '\n'];
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -22,24 +25,33 @@ fn ends_with_catch_arm(pre: &str) -> bool {
     let mut i = b.len();
     while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') { i -= 1; }
     if i == b.len() { return false; }
-    let before = pre[..i].trim_end();
-    before.strip_suffix('!').is_some_and(|r| !r.trim_end().is_empty()) || ends_with_kw(before, "catch")
+    let before = pre[..i].trim_end_matches(INTERP_WS);
+    before.strip_suffix('!').is_some_and(|r| !r.trim_end_matches(INTERP_WS).is_empty()) || ends_with_kw(before, "catch")
 }
 
 fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 
 fn parse_fmt_spec(sp: &str) -> u32 {
+    // Fixed precision uses the same extra-argument flag as integer widths.
+    if let [b'.', d] | [b'.', d, b'f'] = sp.as_bytes() && d.is_ascii_digit() {
+        return 0x50000 | u32::from(*d - b'0');
+    }
     match sp {
         "x" => u32::from(b'x'),
         "c" => u32::from(b'c'),
+        "d" => 0x10000,
         "X" => 0x10000 | (2 << 8),
         "b" => 0x10000 | (3 << 8),
+        "o" => 0x10000 | (4 << 8),
         _ => {
-            let Some(rest) = sp.strip_prefix('0') else { return 0x20000 };
-            let (digs, kind) = if let Some(d) = rest.strip_suffix('x') { (d, 1u32) }
-                else if let Some(d) = rest.strip_suffix('X') { (d, 2) }
-                else if let Some(d) = rest.strip_suffix('b') { (d, 3) }
-                else { (rest, 0) };
+            let zero = sp.starts_with('0');
+            let (digs, kind) = if let Some(d) = sp.strip_suffix('d') { (d, if zero { 0 } else { 5 }) }
+                else if !zero { return 0x20000; }
+                else if let Some(d) = sp.strip_suffix('x') { (d, 1u32) }
+                else if let Some(d) = sp.strip_suffix('X') { (d, 2) }
+                else if let Some(d) = sp.strip_suffix('b') { (d, 3) }
+                else if let Some(d) = sp.strip_suffix('o') { (d, 4) }
+                else { (sp, 0) };
             if digs.is_empty() || !digs.bytes().all(|b| b.is_ascii_digit()) { return 0x20000; }
             match digs.parse::<u32>() {
                 Ok(w) if (1..=64).contains(&w) => 0x10000 | (kind << 8) | w,
@@ -76,9 +88,9 @@ fn split_fmt_spec(s: &str) -> (&str, u32) {
         i += 1;
     }
     if !(has_match && colon_cnt >= 2) && let Some(colon) = last_colon {
-        let pre = s[..colon].trim();
+        let pre = s[..colon].trim_matches(INTERP_WS);
         let sp = &s[colon + 1..];
-        if !pre.is_empty() && !sp.is_empty() && sp.bytes().all(|c| c.is_ascii_alphanumeric())
+        if !pre.is_empty() && !sp.is_empty() && sp.strip_prefix('.').unwrap_or(sp).bytes().all(|c| c.is_ascii_alphanumeric())
             && !ends_with_kw(pre, "else") && !ends_with_catch_arm(pre)
         {
             return (&s[..colon], parse_fmt_spec(sp));
@@ -164,11 +176,11 @@ impl<'a> Parser<'a> {
                     }
                     if depth != 0 { self.diags.error("E010", start, "unterminated '{' in f-string"); break; }
                     let body = std::str::from_utf8(&raw[es..i]).unwrap_or("");
-                    let inner = body.trim_start();
+                    let inner = body.trim_start_matches(INTERP_WS);
                     let base = start.start as usize + 2 + es + (body.len() - inner.len());
                     i += 1; // skip '}'
                     if inner.is_empty() { self.diags.error("E018", start, "empty interpolation '{}' in f-string"); continue; }
-                    let inner = inner.trim_end();
+                    let inner = inner.trim_end_matches(INTERP_WS);
                     let (expr_src, spec) = split_fmt_spec(inner);
                     let toks = lex_at(start.file, expr_src, base, self.diags);
                     let mut sub = self.interpolation(&toks, start);

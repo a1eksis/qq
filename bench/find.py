@@ -101,6 +101,11 @@ test "hidden": assert(true)
     exact = run("find", "allocation-free decimal parsing", "--json", std=std)
     assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)
     for query, mod, name in (("stream compressed file", "gzip_enc", "encoder"),
+                             ("string view", "str", "Buf.as_str"),
+                             ("decimal to string", "decimal", "Decimal.to_str"),
+                             ("buffer append decimal", "decimal", "Decimal.write_into"),
+                             ("gzip streaming", "gzip_enc", "encoder"),
+                             ("format float without allocation", "str_float", "fixed"),
                              ("streaming compressed files", "gzip_enc", "encoder"),
                              ("parsing decimals without allocation", "decimal", "parse"),
                              ("vec borrow element", "vec", "Vec.at"),
@@ -143,6 +148,10 @@ test "hidden": assert(true)
         extra.rmdir()
         extra.write_text("slices() uint: 42\n")
         assert same(query, "find slices")["out"][0]["mod"] == "extra"
+        extra.unlink()
+        extra.symlink_to(path)
+        assert same(query, "find slices")["out"] == [rows[0]]
+        extra.unlink()
         extra.write_text("oops(\n")
         assert not same(query, "find pack")["ok"]
         extra.unlink()
@@ -182,6 +191,12 @@ test "hidden": assert(true)
         assert same(query, "find Buf.push")["out"] == real
         assert same(query, "find stream compressed file", "find borrowed substring",
                     "find parse decimal without allocation")["out"] == decimals
+        for terms, mod, name in (("format uint without allocation", "str", "fmt_u64"),
+                                 ("split lines", "str", "lines_each"),
+                                 ("csv read row borrow", "csv", "Reader.next_row"),
+                                 ("read file into buffer", "fs", "read_into")):
+            hits = same(query, "find " + terms)["out"]
+            assert hits and (hits[0]["mod"], hits[0]["name"]) == (mod, name), (terms, hits)
     marked = root / "a`b`c.qq"
     marked.write_text("answer() uint: 7\n")
     assert run("doc", "--no-deps", marked, std=std).splitlines()[0] == r"# a\`b\`c"

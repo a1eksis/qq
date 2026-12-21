@@ -4,8 +4,9 @@ from . import ALL_RT_INTERP_PROFILES, Case
 from .destruction import _TRACE
 
 
-def _check(name, src, expected="pass"):
-    return Case("projection_" + name, "temporal", "check", expected, src + "\n", selfhost_strict=True)
+def _check(name, src, expected="pass", **checks):
+    return Case("projection_" + name, "temporal", "check", expected, src + "\n",
+                selfhost_strict=True, **checks)
 
 
 _BUF = """import std/str
@@ -25,6 +26,16 @@ f(t *Pair) uint uses alloc:
  p=&s
  r=*p
  t."""
+
+
+_TEMP_VIEW = 'str.repeat("a",32).as_str()'
+_TEMP_VEC = """import std/vec
+mk() vec.Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ v.push(42)
+ v
+sample() uses alloc panic:
+ """
 
 
 _HOLDER = _TRACE + """struct Row: cells byte[2]
@@ -157,6 +168,24 @@ main() uses alloc mem:
  assert(trace==741 && count==10)
 """
 
+_FORMAT_VIEW = """import std/str
+""" + _TRACE + """struct Text: data str.Buf, done Leaf
+Text.view() str: data.as_str()
+make(ok bool,n uint) Text!bad uses alloc { ok else bad; Text{str.repeat("x",3),Leaf{n}} }
+gate(ok bool) uint!bad uses mem { record(2); ok else bad; 7 }
+render(first,last bool)!bad uses alloc mem:
+ b=f"{make(first,1)?.view()}:{gate(last)?}"
+ b.push(f"{make(true,3)?.view()}")
+ keep=make(true,4)?
+ b.push(f"/{keep.view()}")
+ assert(b.as_str()=="xxx:7xxx/xxx" && keep.view()=="xxx")
+main() uses alloc mem:
+ render(false,true) !bad: record(9)
+ render(true,false) !bad: record(8)
+ render(true,true) !bad: assert(false)
+ assert(trace==91281234 && count==8)
+"""
+
 _LABEL = """struct Label: text str
 Label.mark(key,v str) Label { text=key; Label{key} }
 f(x *Label) Label uses alloc: x.mark("tag",f"value={1}")
@@ -183,6 +212,14 @@ CASES = [
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_formatted_hit", "temporal", "run", "pass", _FORMATTED_HIT,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_format_view", "temporal", "run", "pass", _FORMAT_VIEW,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_format_view_warning", "temporal", "check", "pass", """import std/str
+sample() uses alloc:
+ b=f"{str.repeat("X",80).as_str()}"
+ b.push(f"{str.repeat("Y",80).as_str()}")
+ assert(b.len==160)
+""", check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
     _check("format_file", """import std/fs
 read(n uint) fs.File!open uses alloc io: fs.open(f"p{n}.qq")?
 load(n uint) str.Buf!open|read uses alloc io: fs.read_buf(f"p{n}.qq")?"""),
@@ -353,6 +390,30 @@ make() Row:
     _check("scalar_copy", "f() uint:\n x=1\n p=&x\n pp=&p\n **pp"),
     _check("pointer_argument", "f(p **uint) *uint: *p"),
     _check("str_argument", "f(p *str) str: *p"),
+    # A saved view needs backing storage through its last use, including every branch.
+    *[_check("temp_" + name, "import std/str\nsample(a,b bool) uint uses alloc:\n " + bind + "\n s.len",
+             "err:E122", must_contain=("bind the owner first",))
+      for name, bind in (
+          ("typed", f"s str={_TEMP_VIEW}"),
+          ("reassign", f's="old"\n s={_TEMP_VIEW}'),
+          ("reslice", f"s={_TEMP_VIEW}[..]"),
+          ("branch", f's=if a: {_TEMP_VIEW} else: "ok"'),
+          ("nested", 's=if a { match b { true: "ok", false: ' + _TEMP_VIEW + ' } } else: "ok"'),
+      )],
+    _check("temp_bound", """import std/str
+width(s str) uint: s.len
+sample() uint uses alloc:
+ b=str.repeat("a",32)
+ s=b.as_str()[..]
+ s.len+width(str.repeat("a",32).as_str())""",
+           check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b"),
+    _check("temp_static", """struct Tag: n uint
+Tag.close(): n=0
+Tag.title() str: "ready"
+sample() str: Tag{7}.title()"""),
+    _check("temp_index", _TEMP_VEC + "p=&mk()[0]\n assert(*p==42)", "err:E122",
+           must_contain=("bind the owner first",)),
+    _check("temp_index_bound", _TEMP_VEC + "v=mk()\n p=&v[0]\n assert(*p==42)\n assert(*(&mk()[0])==42)"),
     _check("before_growth", _BUF + "n=t.len\n b.push(\"d\")\n n"),
     _check("after_growth", _BUF + "b.push(\"d\")\n t.len", "err:E130"),
     _check("arena_reset", """import std/mem

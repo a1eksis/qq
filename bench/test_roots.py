@@ -27,7 +27,22 @@ def check(exe, cwd, cmd, args, expected, *, rust=False, details=None):
         raise AssertionError((command, details, cases))
 
 
+def check_entry(exe, cwd):
+    program = cwd/'entry.qq'
+    out = cwd/'out.c'
+    for text, error in [('main(n uint): n', 'E111'), ('struct Pair: x,y uint\nmain(): Pair{1,2}', 'E116')]:
+        program.write_text(text + '\ntest "separate": assert(true)\n')
+        subprocess.run([exe, 'test', '-t', 'interp', program.name], cwd=cwd, check=True, capture_output=True, timeout=5)
+        for args in (['run', '-t', 'interp'], ['build', '-t', 'c11', '-o', out]):
+            p = subprocess.run([exe, *args, program.name], cwd=cwd, text=True, capture_output=True, timeout=5)
+            assert p.returncode == 1 and error in p.stderr and not out.exists(), p
+    program.write_text('struct Pair: x,y uint\nmain(): _=Pair{1,2}\n')
+    subprocess.run([exe, 'run', '-t', 'interp', program.name], cwd=cwd, check=True, capture_output=True, timeout=5)
+
+
 def run(qq, qqc, cwd, wasm):
+    for exe in (qq, qqc):
+        check_entry(exe, cwd)
     (cwd/'other').mkdir()
     (cwd/'dep.qq').write_text('value() uint: 7\ntest "same": assert(false)\ntest "imported only": assert(false)\n')
     (cwd/'root.qq').write_text('import dep\ntest "same": assert(dep.value()==7)\ntest "same": assert(true)\n')
@@ -50,12 +65,16 @@ test "selected": assert(true)
     dispatch = [('dispatch.qq', 'selected', True)]
     for exe, rust, flags in ((qqc, True, []), (qq, False, ['-t', 'interp'])):
         error = '<compile>' if rust else '<check>'
-        check(exe, cwd, 'test', [*flags, '-k', 'selected', 'bad.qq'], [('bad.qq', error, False)], rust=rust)
+        for key in ('selected', 'no match'):
+            check(exe, cwd, 'test', [*flags, '-k', key, 'bad.qq'], [('bad.qq', error, False)], rust=rust)
         check(exe, cwd, 'test', [*flags, *paths], selected, rust=rust)
         check(exe, cwd, 'test', [*flags, 'empty.qq'], [], rust=rust)
         check(exe, cwd, 'test', [*flags, '-k', 'imported', 'root.qq'], [], rust=rust)
         check(exe, cwd, 'test', [*flags, *paths, 'dep.qq'], selected + imported, rust=rust)
-        check(exe, cwd, 'test', [*flags, '-k', 'selected', 'dispatch.qq'], dispatch, rust=rust)
+        for flag in ('-k', '--filter'):
+            check(exe, cwd, 'test', [*flags, flag, 'lect', 'dispatch.qq'], dispatch, rust=rust)
+            p = subprocess.run([exe, 'test', flag], cwd=cwd, capture_output=True, text=True, timeout=5)
+            assert p.returncode == 2 and not p.stdout and f'missing value for {flag}' in p.stderr, p
     for target in ['aarch64', 'native'] + (['wasm', 'web'] if wasm else []):
         check(qq, cwd, 'test', ['-t', target, '-k', 'selected', 'dispatch.qq'], dispatch)
         check(qq, cwd, 'test', ['-t', target, '--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)])

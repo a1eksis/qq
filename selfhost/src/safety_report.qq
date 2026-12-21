@@ -177,10 +177,15 @@ report(sm *Sema,json bool,out *Buf) bool uses alloc mem io:
 run(st,n uint,estimate bool=false) int uses io alloc mem:
  use sp=pool.pool_new()
  use files=vec.new<str>()
- json=false; msg=""
- for i in st..n:
-  a=os.argv(i)
+ json=false; msg=""; query=""; i=st
+ while i<n:
+  a=os.argv(i); i++
   if a=="--json": json=true
+  elif estimate && a=="--fn":
+   if query.len>0 || i==n || os.argv(i).len==0 || os.argv(i)[0]=='-':
+    msg=cost.USAGE
+    continue
+   query=os.argv(i); i++
   elif str.starts_with(a,"-"): msg=pool.join2(&sp,if estimate: "qq cost: unknown flag " else: "qq safety: unknown flag ",a)
   else: files.push(a)
  if msg.len==0: msg=resolve_inputs(&sp,&files)
@@ -193,7 +198,8 @@ run(st,n uint,estimate bool=false) int uses io alloc mem:
   return if msg.len>0: 2 else: 1
  sm=sema_new(&ctx)
  chk.check_into(&sm,!estimate,false,false,0)
- ok=if estimate: cost.report(&sm,&files,json,&out) else: _report(&sm,&files,json,&out)
+ use costs=vec.new<safety_stack.Cost>()
+ ok=if estimate: cost.report(&sm,&files,&costs,json,&out,query) else: _report(&sm,&files,json,&out)
  drop_val(&sm)
  io.print(out.as_str())
  if ok: 0 else: 1

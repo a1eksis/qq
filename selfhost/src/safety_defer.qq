@@ -187,7 +187,7 @@ guard_receiver(sm *Sema,call uint) uint:
  ex=sm.ctx.exprs[call]
  if ex.kind!=EK_CALL: return NO
  ce=sm.einfo[ex.a]
- if ce.rk!=RK_METHOD || sm.fns[ce.r1].name!="as_mut": return NO
+ if ce.rk!=RK_METHOD || ce.r2!=0 || sm.fns[ce.r1].name!="as_mut": return NO
  r=sm.einfo[sm.ctx.exprs[ex.a].a]
  if r.rk!=RK_LOCAL || r.ty==NO || sm.tys[r.ty].kind!=K_STRUCT: return NO
  si=sm.structs[sm.tys[r.ty].a]
@@ -230,7 +230,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  if !whole && local_root_vid(sm,target)==NO:
   nm=lname(sc,vid); on=lname(sc,inv.reported)
   msg=trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "cleanup of '", pool.join2(&sm.ctx.sp, nm, path), "' invalidated by mutation of '"), on, "'") }
-  emit_e130(sc,cid,fi,ln,col,msg,inv.mutation); return true
+  emit_e130(sc,cid,fi,ln,col,msg,inv.mutation,vid); return true
  if whole && drop_plan.drops_no_views(sm,ty): return false
  if is_send_ty0(sm,ty): return false
  // Freeing a Vec of views does not dereference the views.
@@ -245,7 +245,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  nm=lname(sc,vid); on=lname(sc,if closed: owner else: inv.reported)
  msg=trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "cleanup of '", nm, "' invalidated by mutation of '"), on, "'") }
  if closed: emit_e123(sc,cid,fi,ln,col,msg)
- else: emit_e130(sc,cid,fi,ln,col,msg,inv.mutation)
+ else: emit_e130(sc,cid,fi,ln,col,msg,inv.mutation,vid)
  false
 
 _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
@@ -377,7 +377,11 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
      if v < st.inv_own.len && st.inv_own[v].own != NO && (i >= 64 || ((pre_inv >> i) & 1) == 0) { inv = st.inv_own[v]; break }
    if inv.own != NO && !sc.seen_e122.has((snap.fi << 36) ^ (snap.ln << 12) ^ snap.col):
     on = lname(sc, inv.reported)
-    emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, trust { pool.join3(&sc.sm.ctx.sp, "value is invalidated by 'defer'/'use' cleanup of '", on, "'") }, inv.mutation)
+    view=NO
+    if snap.vids.len==1 && (sc.sm.ctx.exprs[snap.eid].kind in EK_IDENT,EK_FIELD):
+     v=snap.vids[0]
+     if v<st.inv_own.len && st.inv_own[v].own==inv.own && local_root_vid(sc.sm,snap.eid)==v: view=v
+    emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, trust { pool.join3(&sc.sm.ctx.sp, "value is invalidated by 'defer'/'use' cleanup of '", on, "'") }, inv.mutation,view)
 
 // A branch's result is live across its local cleanup even before it is bound.
 run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte) uses alloc mem io:

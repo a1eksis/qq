@@ -103,6 +103,62 @@ check_forward(dst,src *Slot):
 
 CASES = [
     _run("record_paths", _RECORD),
+    _run("record_local_writer", """struct Cell: text str
+struct Counter: n uint
+struct Writer: counter *Counter, src,dst *Cell
+Writer.copy(): dst.text=src.text
+view(c *Counter,s *Cell) Cell:
+ out=Cell{}
+ Writer{c s dst=&out}.copy()
+ out
+read(c *Counter,v Cell) uint:
+ c.n++
+ c.n+v.text.len
+main():
+ c=Counter{}
+ src=Cell{"ab"}
+ v=view(&c,&src)
+ assert(read(&c,v)==3)
+"""),
+    _run("record_sibling_path", """struct Slot: value str
+struct Pair: first,second *Slot
+struct Peer: slot *Slot, count uint
+route(a *Slot,b *Peer,s str):
+ with b
+ p=Pair{second=b.slot first=a}
+ a uint=count
+ k=s.len
+ _=k
+ p.first.value=s
+ assert(a==7)
+Peer.route(a *Slot,s str):
+ p=Pair{a slot}
+ a uint=count
+ p.first.value=s
+ assert(a==7)
+client(peer *Peer) uses alloc:
+ text=str.repeat("new",1)
+ local=Slot{}
+ route(&local,peer,text.as_str())
+ assert(local.value=="new")
+ peer.route(&local,text.as_str())
+ assert(local.value=="new")
+main() uses alloc:
+ other=Slot{"keep"}
+ peer=Peer{&other 7}
+ client(&peer)
+ assert(peer.slot.value=="keep")
+"""),
+    Case("compose_record_implicit_address", "cap", "check", "err:E122",
+         """struct Holder: n uint
+read(h *Holder) *uint:
+ with h
+ cp=&n
+ cp
+bad() *uint:
+ h=Holder{3}
+ read(&h)
+""", selfhost_strict=True),
     _run("record_paths_direct", _RECORD.replace("p.set(s)", "p.first.value=s")
          .replace("p.copy()", "p.first.value=p.second.value")),
     *[Case("compose_record_paths_" + label, "cap", "check", "err:E122",
@@ -113,6 +169,7 @@ CASES = [
 """, selfhost_strict=True)
       for label, body in [
           ("sibling", "p.second.value=s"),
+          ("rebind_scalars", "p.first=b\n n=s.len\n _=n\n p.first.value=s"),
           ("rebind", "p.first=b\n p.set(s)"),
           ("conditional", "if s!=\"\" { p.first=b }\n p.set(s)"),
       ]],

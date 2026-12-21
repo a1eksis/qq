@@ -24,7 +24,6 @@ const _MD5_K word[64] = [
  0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
 ]
 const _MD5_S word[16] = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21]
-
 /// Custom raw extension payload span backed by `TlsConfig.raw_buf`.
 struct RawExt: id half, off, len uint
 /// TLS `ClientHello` configuration (`sni` and `alpn` borrow caller strings).
@@ -49,22 +48,35 @@ default_config(sni str) TlsConfig uses alloc:
  ks half[1] = [29]; c.set_key_shares(ks[..])
  c.ec_formats.push(0); c.psk_modes.push(1); c.alpn.push("h2"); c.alpn.push("http/1.1"); c
 _set_h(v *vec.Vec<half>,s []half) uses alloc { v.clear(); v.extend_slice(s) }
+/// Copies the cipher suite IDs in ClientHello preference order.
 TlsConfig.set_ciphers(s []half) uses alloc: _set_h(&ciphers,s)
+/// Copies the ordered list of extension IDs for ClientHello encoding.
 TlsConfig.set_ext_order(s []half) uses alloc: _set_h(&ext_order,s)
+/// Replaces the advertised supported groups with a copy of `s`.
 TlsConfig.set_groups(s []half) uses alloc: _set_h(&groups,s)
+/// Copies the signature scheme IDs in preference order.
 TlsConfig.set_sig_algs(s []half) uses alloc: _set_h(&sig_algs,s)
+/// Copies the protocol versions for the `supported_versions` extension.
 TlsConfig.set_versions(s []half) uses alloc: _set_h(&versions,s)
+/// Copies the group IDs for the key shares supplied at encoding.
 TlsConfig.set_key_shares(s []half) uses alloc: _set_h(&key_share_groups,s)
+/// Copies the advertised certificate compression algorithm IDs.
 TlsConfig.set_cert_comp(s []half) uses alloc: _set_h(&cert_comp,s)
+/// Clears the protocol list while keeping its capacity.
 TlsConfig.clear_alpn(): alpn.clear()
+/// Appends a borrowed protocol name to the ALPN offer.
 TlsConfig.add_alpn(proto str) uses alloc: alpn.push(proto)
+/// Uses `seed` to replace GREASE placeholders when enabled.
 TlsConfig.set_grease(on bool,seed word) { grease=on; grease_seed=seed }
+/// Targets a ClientHello handshake size in bytes, excluding the record header.
 TlsConfig.set_padding(target uint): pad_to=target
+/// Copies a custom extension payload, replacing any previous value for the same ID.
 TlsConfig.add_raw_ext(id half,data str) uses alloc:
  off=raw_buf.len; raw_buf.push(data); r=RawExt{=id off len=data.len}
  found=raw_exts.len; for i,x in raw_exts { if x.id==id { found=i; break } }
  if found<raw_exts.len { raw_exts.set(found,r); return }
  raw_exts.push(r)
+/// Releases the configuration's owned lists and extension storage.
 TlsConfig.close() uses alloc:
  versions.close(); ciphers.close(); ext_order.close(); groups.close(); sig_algs.close()
  key_share_groups.close(); cert_comp.close(); ec_formats.close(); psk_modes.close()
@@ -73,7 +85,6 @@ TlsConfig.close() uses alloc:
 _pu16(b *str.Buf,v uint) uses alloc { b.push_byte(((v>>8)&0xff) as byte); b.push_byte((v&0xff) as byte) }
 _pu24(b *str.Buf,v uint) uses alloc { b.push_byte(((v>>16)&0xff) as byte); _pu16(b,v) }
 _ru16(s str,o uint) uint { if o+2>s.len { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
-
 _raw_ext(cfg *TlsConfig,id half) ?str:
  for r in cfg.raw_exts: if r.id==id: return if r.len==0: "" else: cfg.raw_buf.as_str()[r.off..r.off+r.len]
  none
@@ -82,7 +93,6 @@ _sni_ok(s str) bool:
  if s.len==0||s.len>255: return false
  for c in s { if c<=0x20||c>=0x7f: return false }
  true
-
 _emit_u8_ext(b *str.Buf,eid half,v *vec.Vec<byte>) bool uses alloc { if v.len==0 { return true }; if v.len>255 { return false }; _pu16(b,eid as uint); _pu16(b,1+v.len); b.push_byte(v.len as byte); for x in v: b.push_byte(x); true }
 _emit_u16_ext(b *str.Buf,eid half,v *vec.Vec<half>,pb uint,on bool,seed word,gs *uint) bool uses alloc:
  if v.len==0: return true
@@ -94,7 +104,6 @@ _emit_u16_ext(b *str.Buf,eid half,v *vec.Vec<half>,pb uint,on bool,seed word,gs 
  true
 
 _grp_klen(g half) uint: match g { 29: 32, 23: 65, 24: 97, 25: 133, 4588: 1216, _: 0 }
-
 _ks_wire_ok(ks []byte,grps *vec.Vec<half>) bool:
  s=ks as str; o=0; gi=0
  while o<s.len:
@@ -109,9 +118,7 @@ _ks_wire_ok(ks []byte,grps *vec.Vec<half>) bool:
    gi++
   o+=kl
  grps.len==0||gi==grps.len
-
 TlsConfig._g(v half,slot *uint) uint: _sub_g(v,grease,grease_seed,slot) as uint
-
 _patch_u16(b *str.Buf,off,v uint) { if b.len>=2&&off<=b.len-2 { s=(*b)[off..off+2]; if s.len==2 { s[0]=(v>>8)&255; s[1]=v&255 } } }
 
 _emit_ext(cfg *TlsConfig,eid half,key_shares bytes,gs *uint,out *str.Buf) bool uses alloc:
@@ -157,7 +164,6 @@ _emit_ext(cfg *TlsConfig,eid half,key_shares bytes,gs *uint,out *str.Buf) bool u
  if eid==EXT_RENEG { _pu16(out,eid as uint); _pu16(out,1); out.push_byte(0); return true }
  if eid==EXT_EMS||eid==EXT_TICKET { _pu16(out,eid as uint); _pu16(out,0) }
  true
-
 /// Encodes a TLS `ClientHello` record (5-byte record header + handshake + body).
 /// `key_shares`: empty, raw bytes matching `key_share_groups`, or wire `KeyShareEntry` list.
 encode_client_hello(cfg *TlsConfig,random32,session_id,key_shares bytes) str.Buf!badtls uses alloc:
@@ -207,14 +213,12 @@ _no_dup_h(v *vec.Vec<half>) bool uses alloc:
  chk=vec.with_cap<half>(n); for e in v { chk.push(e) }; _sort_h(&chk)
  for i in 1..chk.len: if chk[i]==chk[i-1]: return false
  true
-
 /// Parses a single TLS record header (`0x14..0x17`, ver `0x0301..0x0304`), returning `(type, ver, frag)`.
 parse_record(rec str) ?(byte,half,str):
  if rec.len<5: return none
  ct=rec[0]; ver=_ru16(rec,1) as half; rl=_ru16(rec,3); lim=if ct==0x17: 16640 else: 16384
  if ct<0x14||ct>0x17||ver<0x0301||ver>0x0304||rl>lim||(ct!=0x17&&rl==0)||rl!=rec.len-5: return none
  (ct,ver,rec[5..5+rl])
-
 /// Parses a TLS Alert record (`0x15`, 2-byte payload), returning `(level, description)`.
 parse_alert(rec str) ?(byte,byte):
  ct,_,frag=parse_record(rec)?
@@ -230,7 +234,6 @@ _unwrap_hs(rec str,htype byte) ?str:
 
 /// Parsed TLS 1.2/1.3 `ServerHello` summary (`is_hrr` set for RFC 8446 HelloRetryRequest).
 struct ServerHello: version, cipher, selected_ver, key_share_group half, session_id_len uint, is_hrr bool
-
 /// Parses a TLS `ServerHello` record (or bare `0x02` handshake), rejecting truncation/malformed extensions.
 parse_server_hello(rec str) ServerHello!badtls uses alloc:
  b=_unwrap_hs(rec,0x02) else badtls
@@ -251,7 +254,6 @@ parse_server_hello(rec str) ServerHello!badtls uses alloc:
    else { if ed.len<5: fail badtls; g=_ru16(ed,0) as half; kl=_ru16(ed,2); if kl==0||kl!=ed.len-4: fail badtls; sh.key_share_group=g }
  if !_no_dup_h(&seen): fail badtls
  sh
-
 /// Validates a TLS `Certificate` (`0x0b`) record/handshake (`tls13` selects RFC 8446 framing) and returns cert count.
 parse_cert_list(rec str,tls13 bool) uint!badtls:
  b=_unwrap_hs(rec,0x0b) else badtls
@@ -310,7 +312,6 @@ _parse_ch_inner(rec str,cfg *TlsConfig) bool uses alloc:
   elif eid==EXT_RENEG { if ed.len!=1||ed[0]!=0: cfg.add_raw_ext(eid,ed) }
   else: cfg.add_raw_ext(eid,ed)
  _no_dup_h(&cfg.ext_order)
-
 /// Parses a raw TLS record (or bare `0x01` Handshake message) into `TlsConfig` (borrows `rec`).
 parse_client_hello(rec str) TlsConfig!badtls uses alloc:
  cfg=_empty_cfg("")
@@ -326,7 +327,6 @@ _push_dec_list(b *str.Buf,v *vec.Vec<half>) uses alloc:
 
 _ext_active(cfg const *TlsConfig,eid half) bool:
  match eid { 0: cfg.sni.len>0, 10: cfg.groups.len>0, 11: cfg.ec_formats.len>0, 13: cfg.sig_algs.len>0, 16: cfg.alpn.len>0, 43: cfg.versions.len>0, 45: cfg.psk_modes.len>0, 27: cfg.cert_comp.len>0, _: true }
-
 /// Returns the JA3 fingerprint string (GREASE excluded).
 ja3_str(cfg *TlsConfig) str.Buf uses alloc:
  b=str.buf_with_cap(128); b.push_u64(cfg.client_ver as uint); b.push_byte(',')

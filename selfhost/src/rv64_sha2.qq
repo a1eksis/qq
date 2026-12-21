@@ -50,11 +50,20 @@ emit_sha256_block(a *Asm, ro *Buf) uint uses alloc:
  a.ld(S2, SP, 312); a.ld(S1, SP, 304); a.ld(FP, SP, 296); a.ld(RA, SP, 288); a.addi(SP, SP, 384); a.ret(); entry
 
 _copy_loop(a *Asm, bwd bool) uint:
- l8 = a.pos(); a.li(T3, 8); j1 = a.b_fwd(BR_LTU, T2, T3)
+ a.li(T3, 32); j32 = a.b_fwd(BR_LTU, T2, T3)
+ l32 = a.pos()
+ if bwd { a.addi(T1, T1, -32); a.addi(T0, T0, -32) }
+ a.ld(T4, T1, 0); a.ld(T5, T1, 8); a.sd(T4, T0, 0); a.sd(T5, T0, 8)
+ a.ld(T4, T1, 16); a.ld(T5, T1, 24); a.sd(T4, T0, 16); a.sd(T5, T0, 24)
+ if !bwd { a.addi(T1, T1, 32); a.addi(T0, T0, 32) }
+ a.addi(T2, T2, -32); a.b_pos(BR_GEU, T2, T3, l32); a.patch_j_here(j32)
+ a.li(T3, 8); j8 = a.b_fwd(BR_LTU, T2, T3)
+ l8 = a.pos()
  if bwd { a.addi(T1, T1, -8); a.addi(T0, T0, -8) }
  a.ld(T4, T1, 0); a.sd(T4, T0, 0)
  if !bwd { a.addi(T1, T1, 8); a.addi(T0, T0, 8) }
- a.addi(T2, T2, -8); a.j_pos(l8); a.patch_j_here(j1); jdone = a.b_fwd(BR_EQ, T2, ZERO)
+ a.addi(T2, T2, -8); a.b_pos(BR_GEU, T2, T3, l8); a.patch_j_here(j8)
+ jdone = a.b_fwd(BR_EQ, T2, ZERO)
  l1 = a.pos()
  if bwd { a.addi(T1, T1, -1); a.addi(T0, T0, -1) }
  a.lbu(T4, T1, 0); a.sb(T4, T0, 0)
@@ -70,20 +79,36 @@ emit_memmove(a *Asm) uint uses alloc:
 
 emit_memset(a *Asm) uint uses alloc:
  p = a.pos(); a.andi(T1, A1, 0xff); a.li(T3, 0x0101010101010101); a.mul(T1, T1, T3)
- a.mv(T0, A0); a.mv(T2, A2)
- l8 = a.pos(); a.li(T3, 8); j1 = a.b_fwd(BR_LTU, T2, T3)
- a.sd(T1, T0, 0); a.addi(T0, T0, 8); a.addi(T2, T2, -8); a.j_pos(l8)
- a.patch_j_here(j1); jdone = a.b_fwd(BR_EQ, T2, ZERO)
+ a.mv(T0, A0); a.mv(T2, A2); a.li(T3, 32); j32 = a.b_fwd(BR_LTU, T2, T3)
+ l32 = a.pos()
+ a.sd(T1, T0, 0); a.sd(T1, T0, 8); a.sd(T1, T0, 16); a.sd(T1, T0, 24)
+ a.addi(T0, T0, 32); a.addi(T2, T2, -32); a.b_pos(BR_GEU, T2, T3, l32); a.patch_j_here(j32)
+ a.li(T3, 8); j8 = a.b_fwd(BR_LTU, T2, T3)
+ l8 = a.pos(); a.sd(T1, T0, 0); a.addi(T0, T0, 8); a.addi(T2, T2, -8); a.b_pos(BR_GEU, T2, T3, l8); a.patch_j_here(j8)
+ jdone = a.b_fwd(BR_EQ, T2, ZERO)
  l1 = a.pos(); a.sb(T1, T0, 0); a.addi(T0, T0, 1); a.addi(T2, T2, -1); a.b_pos(BR_NE, T2, ZERO, l1)
  a.patch_j_here(jdone); a.ret(); p
 
 emit_str_eq(a *Asm) uint uses alloc:
  p = a.pos(); j_ne0 = a.b_fwd(BR_NE, A1, A3); j_eq0 = a.b_fwd(BR_EQ, A1, ZERO)
- l8 = a.pos(); a.li(T0, 8); j_l1 = a.b_fwd(BR_LTU, A1, T0)
- a.ld(T1, A0, 0); a.ld(T2, A2, 0); j_ne1 = a.b_fwd(BR_NE, T1, T2)
- a.addi(A0, A0, 8); a.addi(A2, A2, 8); a.addi(A1, A1, -8); a.j_pos(l8)
+ a.li(T0, 8); j_l1 = a.b_fwd(BR_LTU, A1, T0)
+ l8 = a.pos(); a.ld(T1, A0, 0); a.ld(T2, A2, 0); j_ne1 = a.b_fwd(BR_NE, T1, T2)
+ a.addi(A0, A0, 8); a.addi(A2, A2, 8); a.addi(A1, A1, -8); a.b_pos(BR_GEU, A1, T0, l8)
  a.patch_j_here(j_l1); j_eq1 = a.b_fwd(BR_EQ, A1, ZERO)
  l1 = a.pos(); a.lbu(T1, A0, 0); a.lbu(T2, A2, 0); j_ne2 = a.b_fwd(BR_NE, T1, T2)
  a.addi(A0, A0, 1); a.addi(A2, A2, 1); a.addi(A1, A1, -1); a.b_pos(BR_NE, A1, ZERO, l1)
  a.patch_j_here(j_eq0); a.patch_j_here(j_eq1); a.li(A0, 1); a.ret()
  a.patch_j_here(j_ne0); a.patch_j_here(j_ne1); a.patch_j_here(j_ne2); a.li(A0, 0); a.ret(); p
+
+/// Fast 4-bit nibble-table IEEE 802.3 CRC-32 (`0xedb88320`, 64B `.rodata`, `A2` = 8/32/64 bits).
+emit_crc32_rv64(a *Asm, ro *Buf) uint uses alloc:
+ while (ro.len & 3) != 0: ro.push_byte(0)
+ tbl = ro.len
+ for i..16:
+  c = i
+  for _..4: c = if (c & 1) != 0: (c >> 1) ^ 0xedb88320 else: c >> 1
+  put32(ro, c)
+ p = a.pos(); a.slli(A0, A0, 32); a.srli(A0, A0, 32); emit_ro_addr(a, T0, tbl)
+ lp = a.pos(); a.xor_(T1, A0, A1); a.andi(T1, T1, 15); a.slli(T1, T1, 2); a.add(T1, T0, T1)
+ a.load_sz(T1, T1, 0, 4, false); a.srli(A0, A0, 4); a.xor_(A0, A0, T1)
+ a.srli(A1, A1, 4); a.addi(A2, A2, -4); a.b_pos(BR_NE, A2, ZERO, lp); a.ret(); p

@@ -1,0 +1,27 @@
+const assert = require('node:assert/strict')
+const { setTimeout: delay } = require('node:timers/promises')
+const vscode = require('vscode')
+
+exports.run = async function () {
+  const doc = await vscode.workspace.openTextDocument({
+    language: 'qq',
+    content: '/// Add one.\ninc(x uint) uint: x + 1\nmain(): puts("hello")\n'
+  })
+  await vscode.window.showTextDocument(doc)
+  await vscode.extensions.getExtension('a1eksis.qq').activate()
+  const diagnostics = () => vscode.languages.getDiagnostics(doc.uri)
+  for (let i = 0; i < 100 && !diagnostics().length; ++i) await delay(50)
+  assert.equal(diagnostics()[0]?.code, 'E105')
+  const command = (name, ...args) => vscode.commands.executeCommand(name, doc.uri, ...args)
+  const fixes = await command('vscode.executeCodeActionProvider', diagnostics()[0].range, 'quickfix')
+  const fix = fixes.find(f => f.edit)
+  assert.ok(fix && await vscode.workspace.applyEdit(fix.edit))
+  for (let i = 0; i < 100 && diagnostics().length; ++i) await delay(50)
+  assert.deepEqual(diagnostics(), [])
+  assert.match(doc.getText(), /main\(\) uses io/)
+  const hovers = await command('vscode.executeHoverProvider', new vscode.Position(1, 1))
+  assert.ok(hovers.some(h => h.contents.some(c => c.value?.includes('Add one.'))))
+  await vscode.commands.executeCommand('editor.action.formatDocument')
+  assert.match(doc.getText(), /uint: x\+1/)
+  await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+}

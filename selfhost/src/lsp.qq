@@ -1,123 +1,36 @@
 /// JSON-RPC 2.0 Language Server Protocol (LSP) server in pure `qq`.
-/// Provides diagnostics, quick fixes, hover signatures, and full-document canonical formatting.
+/// Share the active checked source snapshot across editor requests.
 
 import ast.*
-_MAX_BODY = 16777216
-_MAX_HDR = 65536
-_IO_RETRIES = 8
 
-struct Reader: buf Buf, pos uint
-struct Document: uri,text str, version int
 struct Docs:
  idx map.StrMap
- entries Vec<Document>
+ entries Vec<lsp_workspace.Document>
  current uint
- ctx Ctx
+ sm tys.Sema
+ plan query_cache.Plan
  li sigs.LineIdx
  idents Vec<uint>
- parsed bool
- related_info bool
+ parsed,win,related_info bool
  reply Buf
 
-Reader.close() uses alloc: buf.close()
-
-Reader.compact():
- if pos == 0: return
- if pos >= buf.len { buf.clear(); pos = 0; return }
- rem = buf.len - pos
- for k..rem: buf[k] = buf[pos + k]
- buf.truncate(rem); pos = 0
-
-Reader.fill(hint uint) bool uses io alloc mem:
- if pos > 0 && (pos >= buf.len || pos >= 4096): compact()
- want = if hint < 4096: 4096 elif hint > 65536: 65536 else: hint
- buf.reserve(want)
- tries = 0
- while true:
-  r = read_fd(0, (buf.ptr as uint + buf.len) as *byte, want)
-  if r > 0 { buf.len += r as uint; return true }
-  if r == 0: return false
-  if r == -4 || (r == -1 && tries < _IO_RETRIES) { tries++; continue }
-  return false
- false
-
-Reader.read_msg(out *Buf) bool uses io alloc mem:
- out.clear()
- clen = 0; has_len = false
- while true:
-  avail = buf.len - pos
-  if avail >= 4:
-   if rel = str.find(buf.as_str()[pos..], "\r\n\r\n"):
-    if rel > _MAX_HDR: return false
-    clen = _parse_hdr_len(buf.as_str()[pos..pos + rel]) else return false
-    has_len = true
-    pos += rel + 4
-    break
-  if avail > _MAX_HDR || !fill(4096): return false
- if !has_len || clen > _MAX_BODY: return false
- while buf.len - pos < clen:
-  if !fill(clen - (buf.len - pos)): return false
- out.push(buf.as_str()[pos..pos + clen])
- pos += clen
- if pos == buf.len:
-  pos = 0; buf.clear()
-  if buf.cap > 1048576: buf.close()
- true
-
-_parse_clen(s str) ?uint:
- if s.len == 0: return none
- v = 0
- for c in s:
-  if !str.is_digit(c): return none
-  v = v * 10 + (c - '0') as uint
-  if v > _MAX_BODY: return none
- v
-
-_parse_hdr_len(hdr str) ?uint:
- found = false; val = 0; i = 0
- while i < hdr.len:
-  ls = i
-  while i < hdr.len && hdr[i] != '\n': i++
-  le = if i > ls && hdr[i - 1] == '\r': i - 1 else: i
-  if i < hdr.len: i++
-  line = hdr[ls..le]
-  if col = str.index_of_byte(line, ':'):
-   if str.eq_ignore_ascii(str.trim(line[..col]), "content-length"):
-    if found: return none
-    val = _parse_clen(str.trim(line[col + 1..])) else return none
-    found = true
- if found: return val
- none
-
-_send_msg(body str) uses io alloc:
- hb=str.buf_with_cap(32+(if body.len<=4096: body.len else: 0))
- hb.push(f"Content-Length: {body.len}\r\n\r\n")
- if body.len<=4096 { hb.push(body); _=io.write_all_fd(1,hb.as_str()) }
- elif io.write_all_fd(1,hb.as_str()): _=io.write_all_fd(1,body)
-
-_send_res(id_raw str, res str) uses io alloc:
- sb = str.buf_with_cap(id_raw.len + res.len + 36)
- sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{res}}}")
- _send_msg(sb.as_str())
-
-_send_err(id_raw str, code int, msg str) uses io alloc:
- sb = str.buf_with_cap(id_raw.len + msg.len + 64)
- sb.push(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":"); json.push_str(&sb, msg); sb.push("}}")
- _send_msg(sb.as_str())
-
-_dup(s str) str uses alloc mem:
- if s.len == 0: return ""
- p = alloc(s.len); memcpy(p, s.ptr, s.len); p[..s.len] as str
-
-_free_s(s str) uses alloc:
- if s.len > 0: free(s.ptr as *byte)
-
-// Keep one parsed document. Drop its borrowed views before replacing a source.
-_empty_ctx() Ctx: Ctx{sp=pool.pool_new() edited=pool.pool_new() fix_index=map.u64_new()}
-
-Docs._reset() uses alloc:
+// A virtual root borrows its text. The loader owns every other file.
+Docs._reset() uses alloc mem:
  if current==NO: return
- ctx.close(); ctx=_empty_ctx(); li.close(); idents.close(); reply.close(); current=NO
+ ctx=sm.ctx
+ serve.clear_checker(&sm)
+ if ctx.editor_single_file: ctx.files.clear()
+ ctx.editor_single_file=false
+ ctx.original_calls.clear()
+ plan.rewind(ctx,0)
+ current=NO
+ idents.clear(); reply.clear()
+
+Docs.close() uses alloc mem:
+ _reset()
+ drop_val(&sm)
+ plan.close(); li.close(); idents.close(); reply.close()
+ idx.close(); entries.close()
 
 // LSP versions are signed 32-bit integers. NO lies outside that range.
 _version(td str) ?int:
@@ -125,6 +38,17 @@ _version(td str) ?int:
  p=json.parser(raw); v=p.parse_i64()?
  if p.pos!=raw.len || v<-2147483648 || v>2147483647: return none
  v
+
+_index(idx *map.StrMap,entries const *Vec<lsp_workspace.Document>,i uint) uses alloc mem:
+ idx.set(entries[i].uri,i)
+
+Docs._refresh(skip uint,path str="") uses io alloc mem:
+ name=if skip==NO: path else: entries[skip].path
+ if name.len==0: return
+ todo=vec.new<uint>()
+ for i..entries.len:
+  if i!=skip && entries[i].depends(name): todo.push(i)
+ for i in todo: publish(i)
 
 Docs.set(uri str,raw *Buf,v int,opening bool) uses alloc mem io:
  // LSP also permits lone CR as a line ending. Keep CRLF intact.
@@ -135,30 +59,36 @@ Docs.set(uri str,raw *Buf,v int,opening bool) uses alloc mem io:
  if i=idx.get(uri):
   prev=entries[i].version
   if !opening && v!=NO && prev!=NO && v<=prev: return
-  if entries[i].text!=text:
-   if i==current: _reset()
-   _free_s(entries[i].text); entries[i].text=_dup(text)
+  changed=entries[i].text!=text
   entries[i].version=v
+  if changed || opening:
+   _reset()
+   if changed: entries[i].replace(text)
   publish(i)
+  if changed || opening: _refresh(i)
  elif opening:
-  nu=_dup(uri); slot=entries.len
-  entries.push(Document{nu _dup(text) v}); idx.set(nu,slot)
+  slot=entries.len
+  entries.push(lsp_workspace.document(uri,text,v,win))
+  _index(&idx,&entries,slot)
   publish(slot)
+  _refresh(slot)
 
-Docs.remove(uri str) uses alloc mem:
- if i=idx.get(uri):
-  if i==current: _reset()
-  _=idx.remove(uri)
-  old=entries.swap_remove(i)
-  _free_s(old.uri); _free_s(old.text)
-  if i<entries.len:
-   idx.set(entries[i].uri,i)
-   if current==entries.len: current=i
-
-Docs.close() uses alloc mem:
+Docs.save(i uint) uses alloc mem io:
  _reset()
- for d in entries { _free_s(d.uri); _free_s(d.text) }
- entries.close(); idx.close()
+ publish(i)
+ _refresh(i)
+
+Docs.remove(uri str) uses alloc mem io:
+ if i=idx.get(uri):
+  _reset()
+  _=idx.remove(uri)
+  removed=str.buf_new()
+  removed.push(entries[i].path)
+  _=entries.swap_remove(i)
+  if i<entries.len: _index(&idx,&entries,i)
+  lsp_wire.publish(uri,NO,"[]")
+  _refresh(NO,removed.as_str())
+ else: lsp_wire.publish(uri,NO,"[]")
 
 _get_str(obj str, key str, out *Buf) bool uses alloc:
  out.clear()
@@ -202,25 +132,6 @@ _change_text(arr str,out *Buf) bool uses alloc:
   if eat(&p,']'): return true
   if !eat(&p,','): return false
  false
-
-_uri_path(uri str, out *Buf) uses alloc:
- out.clear()
- s = if str.starts_with(uri, "file://"): uri[7..] else: uri
- i = 0
- while i < s.len:
-  if i + 2 < s.len && s[i] == '%' && s[i + 1] == '2' && s[i + 2] == '0' { out.push_byte(' '); i += 3 }
-  else { out.push_byte(s[i]); i++ }
-
-_parse_doc(ctx *Ctx,path,text str,idents *Vec<uint>) uint uses alloc mem io:
- ctx.quiet = true
- ctx.files.push(File{=path src=text})
- toks=lex.lex_vec(ctx,0,text)
- if ctx.errs>0: return NO
- for t in toks:
-  if t.kind==tok.TK_IDENT: idents.push(t.start)
- st = str.path_stem(path)
- stem = if st.len > 0: st else: "main"
- prs.parse_module(ctx, stem, 0, toks)
 
 begin_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
  if *cnt > 0: sb.push_byte(',')
@@ -269,15 +180,9 @@ diag_range(text str,li const *sigs.LineIdx,d const *Diag,cols *Columns) (uint,ui
  ch=cols.at(line,ln,at)
  (ln,ch,ch+tok_width(line,at))
 
-_publish(uri str,v int,diagnostics str) uses alloc io:
- sb=str.buf_with_cap(uri.len+diagnostics.len+128)
- sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
- json.push_str(&sb,uri)
- if v!=NO: sb.push(f",\"version\":{v}")
- sb.push(f",\"diagnostics\":{diagnostics}}}}}")
- _send_msg(sb.as_str())
-
-_diagnostics(text,uri str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses alloc mem:
+_diagnostics(entries const *Vec<lsp_workspace.Document>,i uint,related bool,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses alloc mem:
+ text=entries[i].text
+ uri=if related: entries[i].uri else: ""
  sb.reserve(2+ctx.diags.len*160)
  sb.push_byte('[')
  cnt=0; cols=Columns{}
@@ -287,7 +192,7 @@ _diagnostics(text,uri str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) 
   cd=if d.code.len>0: d.code elif fb_code.len>0: fb_code else: "E100"
   begin_diag(sb,&cnt,ln,ch,end,cd,d.msg)
   if uri.len>0 && cd=="E130" && d.file==0:
-   lsp_actions.push_mutation(sb,uri,text,li,d.mutation)
+   lsp_actions.push_borrow(sb,uri,text,li,&d)
   sb.push_byte('}')
  if cnt == 0 && ctx.diags.len == 0 && fb_code.len > 0:
   begin_diag(sb,&cnt,0,0,tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
@@ -296,29 +201,28 @@ _diagnostics(text,uri str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) 
 
 Docs._load(i uint) uses io alloc mem:
  if current==i: return
- ctx.close(); ctx=ctx_new()
- current=i; idents.clear(); reply.clear()
- sigs.build_lines_into(entries[i].text,&li)
- pb=str.buf_new()
- _uri_path(entries[i].uri,&pb)
- path=ctx.sp.take(&pb)
- parsed=_parse_doc(&ctx,path,entries[i].text,&idents)!=NO && ctx.errs==0
+ _reset()
+ current=i
+ lsp_workspace.load_open(sm.ctx,&entries,&li,i,win)
+ valid=sm.ctx.mods.len>0
+ for d in sm.ctx.diags:
+  if d.file==0 || d.file==NO: valid=false
+ parsed=valid
+ if parsed && sm.ctx.errs==0 && (!sm.ctx.editor_single_file || sm.ctx.mods[0].imp_n==0):
+  chk.check_into(&sm,false,false,false,0)
 
 Docs._ensure_diag() uses io alloc mem:
- if reply.len==0:
-  code=""; msg=""
-  if ctx.mods.len==0 { code="E001"; msg="lex error" }
-  elif !parsed { code="E010"; msg="parse error" }
-  elif ctx.mods[0].imp_n==0:
-   ctx.editor_single_file=true
-   _=chk.check(&ctx)
-   if ctx.errs>0 { code="E100"; msg="check error" }
-  uri=if related_info: entries[current].uri else: ""
-  _diagnostics(entries[current].text,uri,&ctx,&li,code,msg,&reply)
+ if reply.len!=0: return
+ ctx=sm.ctx
+ code=""; msg=""
+ if ctx.mods.len==0 { code="E001"; msg="lex error" }
+ elif !parsed { code="E010"; msg="parse error" }
+ elif ctx.errs>0 { code="E100"; msg="check error" }
+ _diagnostics(&entries,current,related_info,ctx,&li,code,msg,&reply)
 
 Docs.publish(i uint) uses io alloc mem:
  _load(i); _ensure_diag()
- _publish(entries[i].uri,entries[i].version,reply.as_str())
+ lsp_wire.publish(entries[i].uri,entries[i].version,reply.as_str())
 
 Docs._select(params str) bool uses alloc mem io:
  ub=str.buf_new()
@@ -327,29 +231,25 @@ Docs._select(params str) bool uses alloc mem io:
  _load(i); true
 
 Docs.actions(id_raw,params str,enabled bool) uses io alloc mem:
- if !enabled || !_select(params) || ctx.mods.len==0 || entries[current].version==NO || ctx.mods[0].imp_n>0:
-  _send_res(id_raw,"[]"); return
+ if !enabled || !_select(params) || sm.ctx.mods.len==0 || entries[current].version==NO:
+  lsp_wire.send_res(id_raw,"[]"); return
  _ensure_diag()
  sb=str.buf_new()
- lsp_actions.render(&sb,&ctx,&li,entries[current].uri,entries[current].version,params)
- _send_res(id_raw,sb.as_str())
+ lsp_actions.render(&sb,sm.ctx,&li,entries[current].uri,entries[current].version,params)
+ lsp_wire.send_res(id_raw,sb.as_str())
 
 Docs.format(id_raw,params str) uses io alloc mem:
- if !_select(params) || !parsed { _send_res(id_raw,"[]"); return }
+ if !_select(params) || !parsed { lsp_wire.send_res(id_raw,"[]"); return }
  text=entries[current].text
  fb = fmt.format_src(text, fmt.FM_CANON); formatted = fb.as_str()
  sb = str.buf_with_cap(formatted.len + 96)
  ln = li.offs.len - 1
  sb.push(f"[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{ln},\"character\":{_utf16(sigs.get_line(text,&li,ln+1))}}}}},\"newText\":")
  json.push_str(&sb, formatted); sb.push("}]")
- _send_res(id_raw, sb.as_str())
+ lsp_wire.send_res(id_raw, sb.as_str())
 
-_word_at(line str,col uint,off *uint) str:
- if col>=line.len: return ""
- i=0; units=0
- while i<line.len && (units<col || (line[i]&192)==128):
-  units+=_units(line[i]); i++
- if units!=col || i>=line.len || !str.is_alnum(line[i]): return ""
+_word_at(line str,i uint,off *uint) str:
+ if i>=line.len || !str.is_alnum(line[i]): return ""
  s = i
  while s > 0 && str.is_alnum(line[s - 1]): s--
  e = i + 1
@@ -357,57 +257,12 @@ _word_at(line str,col uint,off *uint) str:
  *off=s
  line[s..e]
 
-_fmt_strs(ctx *Ctx, s uint, n uint, sep str, sb *Buf) uses alloc:
- for i..n { if i > 0: sb.push(sep); sb.push(ctx.strs[s + i]) }
-
-_fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc:
- k = dl.kind
- if k in DK_CONST, DK_GLOBAL:
-  pfx = if k == DK_CONST: "const" else: "mut"
-  sb.push(f"{pfx} {dl.name}")
-  if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
- elif k == DK_ERRALIAS:
-  sb.push(f"type {dl.name}="); _fmt_strs(ctx, dl.a, dl.b, "|", sb)
-  for j..dl.d: sb.push(f"-{ctx.strs[dl.c + j]}")
- elif k == DK_STRUCT:
-  if dl.flag: sb.push("packed ")
-  sb.push(f"struct {dl.name}"); sigs.push_targs(ctx, dl.a, dl.b, sb); sb.push(": ")
-  for i..dl.d:
-   if i > 0: sb.push(", ")
-   f = ctx.fields[dl.c + i]; sb.push(f"{f.name} "); sigs.fmt_te_to(ctx, f.ty, sb)
- elif k == DK_IFACE: _=doc.fmt_ast_decl_to(ctx,dl,false,sb)
- elif k == DK_ENUM:
-  sb.push(f"enum {dl.name}"); sigs.push_targs(ctx, dl.a, dl.b, sb); sb.push(": ")
-  for i..dl.d:
-   if i > 0: sb.push(", ")
-   sb.push(ctx.variants[dl.c + i].name)
- elif k == DK_EXTERN:
-  sb.push(f"extern {dl.name}"); sigs.fmt_ast_params_ex(ctx, dl.a, dl.b, true, true, true, ", ", "void", sb)
-  if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
- elif k == DK_FN:
-  fd = ctx.fndecls[dl.a]
-  if fd.fallible && !fd.has_err: sb.push_byte('!')
-  if fd.recv.len > 0 { sb.push(fd.recv); sigs.push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
-  sb.push(fd.name); sigs.push_targs(ctx, fd.tp_s, fd.tp_n, sb); sigs.fmt_ast_params_ex(ctx, fd.par_s, fd.par_n, true, true, true, ", ", "void", sb)
-  if fd.ret != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, fd.ret, sb) }
-  if fd.has_err:
-   sb.push_byte('!'); _fmt_strs(ctx, fd.ea_s, fd.ea_n, "|", sb)
-   for j..fd.es_n: sb.push(f"-{ctx.strs[fd.es_s + j]}")
-  if fd.eff_n > 0 { sb.push(" uses "); _fmt_strs(ctx, fd.eff_s, fd.eff_n, " ", sb) }
-
-_push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc:
- first=ln
- while first>1:
-  t=str.trim_left(sigs.get_line(text,li,first-1))
-  if !str.starts_with(t,"///") || str.starts_with(t,"////"): break
-  first--
- if first==ln: return
- sb.push_byte('\n')
- for i in first..ln:
-  sb.push(f"\n{doc.strip_doc(sigs.get_line(text,li,i))}")
-
 // Limit hover matches to identifier tokens and interpolated expressions.
-Docs._identifier(ln,off uint,word str) bool:
+Docs._identifier(ln,off uint,word str) bool uses alloc mem io:
+ ctx=sm.ctx
+ if idents.len==0 && parsed:
+  toks=lex.lex_vec(ctx,0,ctx.files[0].src)
+  for t in toks: if t.kind==tok.TK_IDENT: idents.push(t.start)
  at=li.offs[ln]+off; lo=0; hi=idents.len
  while lo<hi:
   mid=(lo+hi)/2
@@ -420,7 +275,7 @@ Docs._identifier(ln,off uint,word str) bool:
     if st.file==0 && st.line==ln+1 && st.col==off+1 && (st.kind in SK_USE,SK_WITH): return false
    if word=="use" && lo+1<idents.len:
     // The parameter stores its name, immediately after the marker.
-    next=entries[current].text[idents[lo+1]..]
+    next=ctx.files[0].src[idents[lo+1]..]
     for p in ctx.params:
      if p.use_fields && p.name.ptr==next.ptr: return false
   return true
@@ -430,32 +285,51 @@ Docs._identifier(ln,off uint,word str) bool:
   if (ex.kind==EK_IDENT || ex.kind==EK_FIELD) && ex.s.ptr==word.ptr: return true
  false
 
-Docs.hover(id_raw,params str) uses io alloc mem:
- if !_select(params) || ctx.mods.len==0 { _send_res(id_raw,"null"); return }
+// Return the byte offset at a UTF-16 boundary, including the end of a line.
+_cursor(src str,col uint) uint:
+ i=0; units=0
+ while i<src.len && (units<col || (src[i]&192)==128):
+  units+=_units(src[i]); i++
+ if units==col: i else: NO
+
+Docs.navigate(id_raw,params,method str) uses io alloc mem:
+ complete=method=="textDocument/completion"
+ miss=if complete: "[]" else: "null"
+ if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,miss); return }
  po=json.obj_get(params,"position") ?? ""
- ln=get_u64(po,"line"); off=0
- word=if ln<li.offs.len: _word_at(sigs.get_line(entries[current].text,&li,ln+1),get_u64(po,"character"),&off) else: ""
- if word.len==0 || !_identifier(ln,off,word) { _send_res(id_raw,"null"); return }
- md = str.buf_new(); md.push("```qq\n"); hits = 0
- m=ctx.mods[0]; dl_line=0
- for di..m.decl_n:
-  if hits >= 4: break
-  dl = ctx.decls[m.decl_s + di]
-  if dl.kind == DK_TEST: continue
-  if dl.name == word || (dl.kind == DK_FN && ctx.fndecls[dl.a].recv == word):
-   if hits > 0: md.push_byte('\n')
-   if dl_line==0 && dl.name==word: dl_line=dl.line
-   _fmt_decl(&ctx, dl, &md); hits++
- if hits == 0 { _send_res(id_raw, "null"); return }
- md.push("\n```")
- _push_docs(entries[current].text,&li,dl_line,&md)
- sb = str.buf_with_cap(md.len + 48)
- sb.push("{\"contents\":{\"kind\":\"markdown\",\"value\":"); json.push_str(&sb, md.as_str()); sb.push("}}")
- _send_res(id_raw, sb.as_str())
+ ln=get_u64(po,"line")
+ if ln>=li.offs.len { lsp_wire.send_res(id_raw,miss); return }
+ text=sm.ctx.files[0].src
+ line=sigs.get_line(text,&li,ln+1)
+ col=_cursor(line,get_u64(po,"character"))
+ if col==NO { lsp_wire.send_res(id_raw,miss); return }
+ at=li.offs[ln]+col
+ if complete:
+  out=lsp_complete.comp(&sm,0,at)
+  lsp_wire.send_res(id_raw,out.as_str())
+ elif method=="textDocument/signatureHelp":
+  out=lsp_sig.help(&sm,0,at)
+  lsp_wire.send_res(id_raw,out.as_str())
+ elif method=="textDocument/definition":
+  out=lsp_workspace.definition(&sm,at,&entries,current,win)
+  lsp_wire.send_res(id_raw,if out.len==0: "null" else: out.as_str())
+ else:
+  start=col
+  word=_word_at(line,col,&start)
+  if word.len==0 || !_identifier(ln,start,word) { lsp_wire.send_res(id_raw,"null"); return }
+  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word)
+  lsp_wire.send_res(id_raw,out.as_str())
+
+Docs.symbols(id_raw,params str,opts lsp_symbols.Options) uses io alloc mem:
+ if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,"[]"); return }
+ out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts)
+ lsp_wire.send_res(id_raw,out.as_str())
 
 run_lsp() int uses io alloc mem:
- rd = Reader{buf=str.buf_new()}
- docs = Docs{idx=map.str_new() current=NO ctx=_empty_ctx()}
+ rd=lsp_wire.Reader{buf=str.buf_new()}
+ ctx=ctx_new()
+ docs=Docs{idx=map.str_new() current=NO win=source_path.on_windows() sm=tys.sema_new(&ctx) plan=query_cache.new(false)}
+ symbols=lsp_symbols.Options{}
  msg = str.buf_new(); meth = str.buf_new(); ub = str.buf_new(); tb = str.buf_new()
  shutdown = false; fixes=false; code int = 0
  while rd.read_msg(&msg):
@@ -476,23 +350,27 @@ run_lsp() int uses io alloc mem:
    if _get_uri(params,&ub):
     if i=docs.idx.get(ub.as_str()):
      if _get_str(params,"text",&tb): docs.set(ub.as_str(),&tb,docs.entries[i].version,true)
-     else: docs.publish(i)
+     else: docs.save(i)
   elif m == "textDocument/didClose":
-   if _get_uri(params,&ub) { docs.remove(ub.as_str()); _publish(ub.as_str(),NO,"[]") }
+   if _get_uri(params,&ub): docs.remove(ub.as_str())
   else:
    if m=="shutdown": shutdown=true
    if id_raw=json.obj_get(ms,"id"):
     if m=="initialize":
      tb.clear(); tb.push("{\"capabilities\":{\"textDocumentSync\":1,\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"documentFormattingProvider\":true")
+     tb.push(",\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentSymbolProvider\":true")
+     tb.push(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
+     symbols=lsp_symbols.options(params)
      docs.related_info=lsp_actions.supports_related(params)
      fixes=lsp_actions.supported(params)
      if fixes: tb.push(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
      tb.push("},\"serverInfo\":{\"name\":\"qqc-lsp\",\"version\":\"")
      tb.push(cli_aux.qq_version()); tb.push("\"}}")
-     _send_res(id_raw,tb.as_str())
-    elif m=="shutdown": _send_res(id_raw,"null")
+     lsp_wire.send_res(id_raw,tb.as_str())
+    elif m=="shutdown": lsp_wire.send_res(id_raw,"null")
     elif m=="textDocument/codeAction": docs.actions(id_raw,params,fixes)
     elif m=="textDocument/formatting": docs.format(id_raw,params)
-    elif m=="textDocument/hover": docs.hover(id_raw,params)
-    else: _send_err(id_raw,-32601,"method not found")
+    elif m in "textDocument/hover","textDocument/definition","textDocument/completion","textDocument/signatureHelp": docs.navigate(id_raw,params,m)
+    elif m=="textDocument/documentSymbol": docs.symbols(id_raw,params,symbols)
+    else: lsp_wire.send_err(id_raw,-32601,"method not found")
  code

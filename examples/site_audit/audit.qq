@@ -1,0 +1,481 @@
+/// Site & protocol auditing engine composing `std/yaml`, `std/xml`, `std/html`,
+/// `std/dns`, `std/url`, `std/sort`, and `std/collections` with zero `trust` and
+/// zero `uses mem`.
+
+import std/bytes
+import std/collections
+import std/dns
+import std/html
+import std/sort
+import std/str
+import std/url
+import std/vec
+import std/xml
+import std/yaml
+
+type AuditErr = bad_policy | bad_sitemap
+
+/// Severity level for an audit diagnostic.
+enum Severity: info, warn, error
+
+/// Subsystem category for an audit diagnostic.
+enum Category: html, sitemap, dns, perf
+
+/// Returns the lowercase label for a `Severity`.
+severity_str(s Severity) str:
+ match s { Severity.info: "info" Severity.warn: "warn" Severity.error: "error" }
+
+/// Returns the lowercase label for a `Category`.
+category_str(c Category) str:
+ match c { Category.html: "html" Category.sitemap: "sitemap" Category.dns: "dns" Category.perf: "perf" }
+
+/// Returns the canonical DNS RR type mnemonic for `rtype`.
+dns_type_name(rtype uint) str:
+ match rtype { 1: "A" 2: "NS" 5: "CNAME" 6: "SOA" 12: "PTR" 15: "MX" 16: "TXT" 28: "AAAA" 33: "SRV" 41: "OPT" _: "OTHER" }
+
+/// Parsed YAML audit policy defining site SLOs, HTML checks, and DNS bounds.
+struct Policy:
+ domain str.Buf
+ max_latency_ms, max_page_bytes, min_ttl, max_ttl uint
+ require_title, require_meta_desc, require_img_alt bool
+ required_dns, required_paths vec.Vec<str.Buf>
+
+/// Single `<url>` entry parsed from an XML sitemap.
+struct SitemapEntry:
+ loc, path str.Buf
+ priority_x10 uint
+
+/// Page fixture or disk input passed into `run_audit`.
+struct PageInput:
+ path, html str.Buf
+ latency_ms uint
+
+/// Per-page HTML, link, form, and latency audit result.
+struct PageAudit:
+ path, title str.Buf
+ has_meta_desc, in_sitemap, status_ok bool
+ bytes_len, latency_ms, link_count, broken_links, form_inputs, missing_alts, heading_count uint
+
+/// Decoded and policy-checked RFC 1035 DNS resource record.
+struct DnsRecordAudit:
+ name, value str.Buf
+ rtype, ttl uint
+ ttl_ok bool
+
+/// Individual diagnostic finding emitted during an audit.
+struct AuditFinding:
+ severity Severity
+ category Category
+ target, code, detail str.Buf
+
+/// Nearest-rank percentile summary (`min`, `p50`, `p95`, `max`) and arithmetic `mean`.
+struct MetricStats:
+ count, min, p50, p95, max uint
+ mean f64
+
+/// Complete multi-layer audit result ready for JSON, SVG, HTML, or text reporting.
+struct AuditSummary:
+ policy Policy
+ sitemap vec.Vec<SitemapEntry>
+ pages vec.Vec<PageAudit>
+ dns_records vec.Vec<DnsRecordAudit>
+ findings vec.Vec<AuditFinding>
+ latency, page_size MetricStats
+ error_count, warn_count, info_count, dns_queries_checked, dns_valid_responses uint
+
+_buf(s str) str.Buf uses alloc:
+ b = str.buf_with_cap(s.len)
+ if s.len > 0: b.push(s)
+ b
+
+/// Constructs an owned `PageInput` from path, raw HTML markup, and latency in milliseconds.
+page_input(path, markup str, latency_ms uint) PageInput uses alloc:
+ PageInput{path=_buf(path) html=_buf(markup) =latency_ms}
+
+_push_finding(out *vec.Vec<AuditFinding>, sev Severity, cat Category, target, code, detail str) uses alloc:
+ out.push(AuditFinding{severity=sev category=cat target=_buf(target) code=_buf(code) detail=_buf(detail)})
+
+_norm_path(raw str) str:
+ p = if raw.len == 0: "/" else: raw
+ if p.len > 1 && p[p.len - 1] == '/': p[..p.len - 1] else: p
+
+_read_u64_node(doc const *yaml.Doc, path str, def uint) uint!bad_policy:
+ nid = doc.get_path(path) else return def
+ v = doc.as_int(nid) else fail bad_policy
+ if v < 0: fail bad_policy
+ v as uint
+
+_read_bool_node(doc const *yaml.Doc, path str, def bool) bool!bad_policy:
+ nid = doc.get_path(path) else return def
+ doc.as_bool(nid) else fail bad_policy
+
+_read_str_seq(doc const *yaml.Doc, path str, out *vec.Vec<str.Buf>)!bad_policy uses alloc:
+ nid = doc.get_path(path) else return
+ if doc.kind(nid) != yaml.Kind.seq: fail bad_policy
+ for i..doc.len(nid):
+  cid = doc.at(nid, i) else fail bad_policy
+  s = doc.as_str(cid) else fail bad_policy
+  if s.len == 0: fail bad_policy
+  out.push(_buf(s))
+
+/// Parses a YAML 1.2 audit policy document via `std/yaml`.
+parse_policy(yaml_src str) Policy!bad_policy uses alloc:
+ doc = yaml.parse(yaml_src) !bad_yaml: fail bad_policy
+ dom_id = doc.get_path("site.domain") else fail bad_policy
+ domain = doc.as_str(dom_id) else fail bad_policy
+ if domain.len == 0: fail bad_policy
+ max_latency_ms = _read_u64_node(&doc, "limits.max_latency_ms", 250)?
+ max_page_bytes = _read_u64_node(&doc, "limits.max_page_bytes", 65536)?
+ min_ttl = _read_u64_node(&doc, "dns.min_ttl", 60)?
+ max_ttl = _read_u64_node(&doc, "dns.max_ttl", 3600)?
+ if max_latency_ms == 0 || max_page_bytes == 0 || min_ttl > max_ttl: fail bad_policy
+ require_title = _read_bool_node(&doc, "html.require_title", true)?
+ require_meta_desc = _read_bool_node(&doc, "html.require_meta_desc", true)?
+ require_img_alt = _read_bool_node(&doc, "html.require_img_alt", true)?
+ required_dns = vec.new<str.Buf>(); required_paths = vec.new<str.Buf>()
+ _read_str_seq(&doc, "dns.required_types", &required_dns)?
+ _read_str_seq(&doc, "sitemap.required_paths", &required_paths)?
+ Policy{domain=_buf(domain) =max_latency_ms max_page_bytes min_ttl max_ttl require_title require_meta_desc require_img_alt required_dns required_paths}
+
+_parse_priority_x10(raw str) uint:
+ s = str.trim(raw)
+ if s == "1" || s == "1.0" || s == "1.00": return 10
+ if s.len >= 3 && s[0] == '0' && s[1] == '.' && str.is_digit(s[2]): return (s[2] - '0') as uint
+ if s == "0": return 0
+ 5
+
+/// Parses an XML 1.0 sitemap (`<urlset><url><loc>...</loc><priority>...</priority></url></urlset>`) via `std/xml`.
+parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
+ sc = xml.scanner(xml_src)
+ entries = vec.new<SitemapEntry>()
+ loc_buf = str.buf_new()
+ prio_buf = str.buf_new()
+ saw_urlset = false; in_urlset = false; in_url = false; in_loc = false; in_prio = false
+ while true:
+  tok = sc.next() !bad_xml: fail bad_sitemap
+  if tok.kind == xml.TokKind.eof: break
+  if tok.kind == xml.TokKind.start:
+   if tok.name == "urlset" { saw_urlset = true; in_urlset = true }
+   elif in_urlset && tok.name == "url" { in_url = true; loc_buf.clear(); prio_buf.clear() }
+   elif in_url && tok.name == "loc": in_loc = true
+   elif in_url && tok.name == "priority": in_prio = true
+  elif tok.kind == xml.TokKind.text || tok.kind == xml.TokKind.cdata:
+   if in_loc:
+    if tok.kind == xml.TokKind.cdata: loc_buf.push(tok.raw)
+    else: xml.unescape_into(tok.raw, &loc_buf) !bad_xml: fail bad_sitemap
+   elif in_prio:
+    if tok.kind == xml.TokKind.cdata: prio_buf.push(tok.raw)
+    else: xml.unescape_into(tok.raw, &prio_buf) !bad_xml: fail bad_sitemap
+  elif tok.kind == xml.TokKind.end:
+   if tok.name == "loc": in_loc = false
+   elif tok.name == "priority": in_prio = false
+   elif tok.name == "url" && in_url:
+    in_url = false
+    raw_loc = str.trim(loc_buf.as_str())
+    if raw_loc.len == 0: fail bad_sitemap
+    parsed = url.parse(raw_loc) !badurl: fail bad_sitemap
+    entries.push(SitemapEntry{loc=_buf(raw_loc) path=_buf(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf.as_str())})
+   elif tok.name == "urlset": in_urlset = false
+ if !saw_urlset: fail bad_sitemap
+ entries
+
+/// Computes `min`, nearest-rank `p50`/`p95`, `max`, and arithmetic `mean` over `samples`.
+compute_stats(samples const []uint) MetricStats uses alloc:
+ n = samples.len
+ if n == 0: return MetricStats{}
+ tmp = vec.with_cap<uint>(n)
+ sum = 0
+ for x in samples { tmp.push(x); sum += x }
+ sort.slice_u64(tmp[..])
+ MetricStats{
+  count=n min=tmp[0] p50=tmp[(n - 1) / 2] p95=tmp[n - 1 - n / 20] max=tmp[n - 1]
+  mean=(sum as f64) / (n as f64)
+ }
+
+_extract_title(src str) str.Buf uses alloc:
+ page = html.parse(src)
+ scratch = str.buf_new()
+ i = 0; n = src.len
+ while i < n:
+  off = str.index_of_byte(src[i..], '<') else break
+  i += off + 1
+  if i >= n: break
+  if i + 2 < n && src[i] == '!' && src[i + 1] == '-' && src[i + 2] == '-':
+   end = str.find(src[i + 3..], "-->") else break
+   i += end + 6; continue
+  if n - i >= 6 && str.eq_ignore_ascii(src[i..i + 5], "title") && (src[i + 5] == '>' || str.is_space(src[i + 5])):
+   gt = str.index_of_byte(src[i + 5..], '>') else break
+   pos = i + 5 + gt + 1
+   return _buf(html.trim(html.decode(page.raw(&pos, "title"), &scratch)))
+ str.buf_new()
+
+_strip_query_frag(href str) str:
+ cut = href.len
+ if q = str.index_of_byte(href, '?'): cut min= q
+ if h = str.index_of_byte(href, '#'): cut min= h
+ _norm_path(href[..cut])
+
+_has_sitemap_path(sitemap const *vec.Vec<SitemapEntry>, target str) bool:
+ sl const []SitemapEntry = (*sitemap)[..]
+ for i..sl.len:
+  if sl[i].path.as_str() == target: return true
+ false
+
+_has_page_path(pages const []PageInput, target str) bool:
+ for i..pages.len:
+  if _norm_path(pages[i].path.as_str()) == target: return true
+ false
+
+_audit_html_page(policy const *Policy, inp const *PageInput, sitemap const *vec.Vec<SitemapEntry>, pages const []PageInput, in_sitemap bool, findings *vec.Vec<AuditFinding>) PageAudit uses alloc:
+ src = inp.html.as_str(); path = inp.path.as_str()
+ title = _extract_title(src)
+ page = html.parse(src)
+ pos = 0; low = str.buf_new(); dec = str.buf_new()
+ has_meta_desc = false
+ link_count = 0; broken_links = 0; form_inputs = 0; missing_alts = 0; heading_count = 0; h1_count = 0; errs = 0
+ while page.next(&pos) as tag:
+  tname = html.lower(tag.name, &low)
+  if tname == "meta":
+   if mname = tag.attr("name"):
+    if str.eq_ignore_ascii(html.trim(mname), "description"):
+     if content = tag.attr("content"):
+      if html.trim(html.decode(content, &dec)).len > 0: has_meta_desc = true
+  elif tname.len == 2 && tname[0] == 'h' && '1' <= tname[1] <= '6':
+   heading_count++; if tname[1] == '1': h1_count++
+  elif tname == "a":
+   link_count++
+   href_raw = if h = tag.attr("href"): html.trim(html.decode(h, &dec)) else: ""
+   if href_raw.len == 0 || href_raw == "#" || str.starts_with(href_raw, "javascript:"):
+    broken_links++; errs++
+    _push_finding(findings, Severity.error, Category.html, path, "broken_link", "anchor has empty or placeholder href")
+   elif str.starts_with(href_raw, "http://") || str.starts_with(href_raw, "https://"):
+    _ = url.parse(href_raw) !badurl:
+     broken_links++; errs++
+     msg = f"malformed external URL: {href_raw}"
+     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg.as_str())
+   elif str.starts_with(href_raw, "/") && !str.starts_with(href_raw, "//"):
+    target = _strip_query_frag(href_raw)
+    if !_has_sitemap_path(sitemap, target) && !_has_page_path(pages, target):
+     broken_links++; errs++
+     msg = f"unresolved internal link target: {target}"
+     _push_finding(findings, Severity.error, Category.html, path, "broken_link", msg.as_str())
+  elif tname == "img" && policy.require_img_alt:
+   alt_ok = false
+   if alt = tag.attr("alt"):
+    if html.trim(html.decode(alt, &dec)).len > 0: alt_ok = true
+   if !alt_ok { missing_alts++; _push_finding(findings, Severity.warn, Category.html, path, "missing_alt", "image is missing non-empty alt text") }
+  elif tname == "input" || tname == "textarea" || tname == "select":
+   form_inputs++
+   if tname == "input":
+    itype = if tp = tag.attr("type"): html.trim(tp) else: "text"
+    if !str.eq_ignore_ascii(itype, "submit") && !str.eq_ignore_ascii(itype, "button") && !str.eq_ignore_ascii(itype, "reset"):
+     has_nm = false
+     if nm = tag.attr("name"):
+      if html.trim(nm).len > 0: has_nm = true
+     if !has_nm: _push_finding(findings, Severity.warn, Category.html, path, "unnamed_input", "form input lacks a name attribute")
+ if policy.require_title && title.len == 0:
+  errs++; _push_finding(findings, Severity.error, Category.html, path, "missing_title", "page is missing a non-empty <title>")
+ if policy.require_meta_desc && !has_meta_desc:
+  _push_finding(findings, Severity.warn, Category.html, path, "missing_meta_desc", "page lacks a <meta name=\"description\"> tag")
+ if h1_count == 0: _push_finding(findings, Severity.warn, Category.html, path, "missing_h1", "page has no <h1> heading")
+ if inp.latency_ms > policy.max_latency_ms:
+  msg = f"latency {inp.latency_ms}ms exceeds policy limit {policy.max_latency_ms}ms"
+  _push_finding(findings, Severity.warn, Category.perf, path, "slow_page", msg.as_str())
+ if src.len > policy.max_page_bytes:
+  msg = f"payload {src.len}B exceeds policy limit {policy.max_page_bytes}B"
+  _push_finding(findings, Severity.warn, Category.perf, path, "oversized_page", msg.as_str())
+ if !in_sitemap:
+  _push_finding(findings, Severity.info, Category.sitemap, path, "unlisted_page", "audited page is not listed in XML sitemap")
+ PageAudit{
+  path=_buf(path) =title has_meta_desc in_sitemap status_ok=(errs == 0)
+  bytes_len=src.len latency_ms=inp.latency_ms
+  =link_count broken_links form_inputs missing_alts heading_count
+ }
+
+/// Encodes a realistic RFC 1035 DNS query-to-response packet containing A, AAAA, and EDNS0 OPT records.
+encode_address_response(id uint, domain, ipv4_raw, ipv6_raw str, ttl uint) str.Buf!bad_name|bad_dns uses alloc:
+ qwire = dns.encode_query(id, dns.TYPE_A, domain)?
+ msg = dns.decode(qwire.as_str())?
+ msg.set_flags(0x8180)
+ if ipv4_raw.len > 0: msg.add_answer(dns.record(domain, dns.TYPE_A, dns.CLASS_IN, ttl, ipv4_raw))
+ if ipv6_raw.len > 0: msg.add_answer(dns.record(domain, dns.TYPE_AAAA, dns.CLASS_IN, ttl, ipv6_raw))
+ msg.add_additional(dns.opt_record(4096, true))
+ dns.encode_message(&msg)?
+
+/// Encodes a compressed RFC 1035 wire DNS response with CNAME, MX, and TXT records using pointers.
+encode_compressed_zone_response(id uint, domain str, cname_ttl, mx_ttl, txt_ttl uint) str.Buf!bad_name uses alloc:
+ w = bytes.writer_with_cap(160)
+ w.u16_be(id); w.u16_be(0x8180); w.u16_be(1); w.u16_be(3); w.u16_be(0); w.u16_be(0)
+ // QNAME at off 12: "\x03www" (4B) + encoded domain at off 16 (ptr 0xc010).
+ w.str("\x03www")
+ dom_wire = str.buf_new()
+ dns.encode_name_into(domain, &dom_wire)?
+ w.str(dom_wire.as_str())
+ w.u16_be(dns.TYPE_CNAME); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(dns.TYPE_CNAME); w.u16_be(dns.CLASS_IN); w.u32_be(cname_ttl); w.u16_be(7)
+ w.str("\x04edge"); w.u16_be(0xc010)
+ w.u16_be(0xc010); w.u16_be(dns.TYPE_MX); w.u16_be(dns.CLASS_IN); w.u32_be(mx_ttl); w.u16_be(9)
+ w.u16_be(10); w.str("\x04mail"); w.u16_be(0xc010)
+ t1 = "v=spf1 include:_spf."; t2 = f"{domain} ~all"
+ w.u16_be(0xc010); w.u16_be(dns.TYPE_TXT); w.u16_be(dns.CLASS_IN); w.u32_be(txt_ttl)
+ w.u16_be(t1.len + t2.len + 2)
+ w.u8(t1.len as byte); w.str(t1)
+ w.u8(t2.len as byte); w.str(t2.as_str())
+ _buf(w.as_str())
+
+_format_rdata(pkt str, r const *dns.Record) str.Buf!bad_dns uses alloc:
+ if r.rtype == dns.TYPE_A: return dns.format_ipv4(r.rdata_bytes())?
+ if r.rtype == dns.TYPE_AAAA: return dns.format_ipv6(r.rdata_bytes())?
+ if r.rtype == dns.TYPE_CNAME || r.rtype == dns.TYPE_NS || r.rtype == dns.TYPE_PTR:
+  return dns.decode_domain_rdata(pkt, r.rdata_bytes(), r.rdata_off)?
+ if r.rtype == dns.TYPE_MX:
+  pref, host = dns.decode_mx(pkt, r.rdata_bytes(), r.rdata_off)?
+  return f"{pref} {host.as_str()}"
+ if r.rtype == dns.TYPE_TXT: return dns.decode_txt(r.rdata_bytes())?
+ if r.rtype == dns.TYPE_SRV:
+  srv = dns.decode_srv(pkt, r.rdata_bytes(), r.rdata_off)?
+  return f"{srv.priority} {srv.weight} {srv.port} {srv.target_str()}"
+ f"({r.rdata.len}B)"
+
+/// Decodes binary RFC 1035 DNS wire packets and checks rcode, answers, TTL bounds, and required types.
+audit_dns_packets(policy const *Policy, packets const []str, out_records *vec.Vec<DnsRecordAudit>, findings *vec.Vec<AuditFinding>) (uint, uint) uses alloc:
+ seen_types = collections.str_set()
+ checked = 0; valid = 0; dom = policy.domain.as_str()
+ for idx, pkt in packets:
+  checked++
+  tag = f"dns[{idx}]"
+  msg = dns.decode(pkt) !bad_dns:
+   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "malformed_dns", "failed RFC 1035 wire decode")
+   continue
+  hdr = msg.header
+  if !hdr.is_response():
+   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "dns_not_response", "packet QR bit is 0 (query, not response)")
+   continue
+  rc = hdr.rcode()
+  if rc != dns.RCODE_OK:
+   d = f"non-OK DNS rcode={rc}"
+   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "dns_rcode", d.as_str())
+   continue
+  if hdr.is_truncated():
+   _push_finding(findings, Severity.warn, Category.dns, tag.as_str(), "dns_truncated", "DNS response has TC truncation bit set")
+  if msg.answers.len == 0:
+   _push_finding(findings, Severity.error, Category.dns, tag.as_str(), "missing_dns_answers", "DNS response contains zero answer records")
+   continue
+  valid++
+  for i..msg.answers.len:
+   r = msg.answer(i) else continue
+   tname = dns_type_name(r.rtype)
+   val = _format_rdata(pkt, r) !bad_dns:
+    em = f"bad {tname} rdata payload"
+    _push_finding(findings, Severity.error, Category.dns, r.name_str(), "malformed_rdata", em.as_str())
+    continue
+   ttl_ok = policy.min_ttl <= r.ttl <= policy.max_ttl
+   if !ttl_ok:
+    tgt = f"{r.name_str()} ({tname})"
+    d = f"TTL {r.ttl}s outside policy range {policy.min_ttl}..{policy.max_ttl}s"
+    _push_finding(findings, Severity.warn, Category.dns, tgt.as_str(), "ttl_out_of_bounds", d.as_str())
+   _ = seen_types.add(tname)
+   out_records.push(DnsRecordAudit{name=_buf(r.name_str()) value=val rtype=r.rtype ttl=r.ttl =ttl_ok})
+ req_dns const []str.Buf = policy.required_dns[..]
+ for i..req_dns.len:
+  req_t = req_dns[i].as_str()
+  if !seen_types.has(req_t):
+   d = f"required DNS record type {req_t} absent from responses"
+   _push_finding(findings, Severity.error, Category.dns, dom, "missing_dns_type", d.as_str())
+ (checked, valid)
+
+/// Runs the full YAML policy, XML sitemap, HTML page, DNS wire, and latency/size audit pipeline.
+run_audit(policy_yaml, sitemap_xml str, pages const []PageInput, dns_packets const []str) AuditSummary!AuditErr uses alloc:
+ policy = parse_policy(policy_yaml)?
+ sitemap = parse_sitemap(sitemap_xml)?
+ findings = vec.new<AuditFinding>()
+ for i..policy.required_paths.len:
+  if rp_b = policy.required_paths.at(i):
+   rp = _norm_path(rp_b.as_str())
+   if !_has_sitemap_path(&sitemap, rp):
+    _push_finding(&findings, Severity.error, Category.sitemap, rp, "missing_sitemap_path", "policy-required path missing from XML sitemap")
+ for i..sitemap.len:
+  if sm_e = sitemap.at(i):
+   sp = sm_e.path.as_str()
+   if !_has_page_path(pages, sp):
+    _push_finding(&findings, Severity.warn, Category.sitemap, sp, "missing_page", "sitemap path has no audited HTML page")
+ page_audits = vec.with_cap<PageAudit>(pages.len)
+ latencies = vec.with_cap<uint>(pages.len)
+ sizes = vec.with_cap<uint>(pages.len)
+ for i..pages.len:
+  inp = &pages[i]
+  norm = _norm_path(inp.path.as_str())
+  pa = _audit_html_page(&policy, inp, &sitemap, pages, _has_sitemap_path(&sitemap, norm), &findings)
+  latencies.push(pa.latency_ms); sizes.push(pa.bytes_len); page_audits.push(pa)
+ dns_records = vec.new<DnsRecordAudit>()
+ checked, valid = audit_dns_packets(&policy, dns_packets, &dns_records, &findings)
+ latency = compute_stats(latencies[..])
+ page_size = compute_stats(sizes[..])
+ errs = 0; warns = 0; infos = 0
+ for i..findings.len:
+  if f = findings.at(i):
+   match f.severity:
+    Severity.error: errs++
+    Severity.warn: warns++
+    Severity.info: infos++
+ AuditSummary{
+  =policy sitemap pages=page_audits dns_records findings latency page_size
+  error_count=errs warn_count=warns info_count=infos
+  dns_queries_checked=checked dns_valid_responses=valid
+ }
+
+test "policy YAML parsing, validation, and rejection of invalid configs":
+ ok_yaml = "site:\n  domain: acme.example\nlimits:\n  max_latency_ms: 150\n  max_page_bytes: 4096\ndns:\n  min_ttl: 60\n  max_ttl: 1800\n  required_types: [A, MX]\nhtml:\n  require_title: true\n  require_meta_desc: false\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/docs\"]\n"
+ pol = parse_policy(ok_yaml)?
+ assert(pol.domain.as_str() == "acme.example" && pol.max_latency_ms == 150 && pol.max_page_bytes == 4096)
+ assert(pol.min_ttl == 60 && pol.max_ttl == 1800 && pol.require_title && !pol.require_meta_desc)
+ assert(pol.required_dns.len == 2 && pol.required_dns[0].as_str() == "A" && pol.required_paths.len == 2)
+ for bad in ["limits:\n  max_latency_ms: 100\n", "site:\n  domain: x\ndns:\n  min_ttl: 500\n  max_ttl: 100\n", "site:\n\tdomain: bad\n"]:
+  failed = false
+  _ = parse_policy(bad) !bad_policy: failed = true
+  assert(failed)
+
+test "XML sitemap parsing with entity unescaping and malformed input rejection":
+ sm = "<?xml version=\"1.0\"?><urlset><url><loc>https://acme.example/</loc><priority>1.0</priority></url><url><loc>https://acme.example/docs/?a=1&amp;b=2</loc><priority>0.8</priority></url></urlset>"
+ entries = parse_sitemap(sm)?
+ assert(entries.len == 2 && entries[0].path.as_str() == "/" && entries[0].priority_x10 == 10)
+ assert(entries[1].path.as_str() == "/docs" && entries[1].priority_x10 == 8 && str.contains(entries[1].loc.as_str(), "a=1&b=2"))
+ for bad in ["<wrong/>", "<urlset><url><loc></loc></url></urlset>", "<urlset><unclosed>"]:
+  failed = false
+  _ = parse_sitemap(bad) !bad_sitemap: failed = true
+  assert(failed)
+
+test "HTML auditing, sitemap cross-checking, and metric percentiles":
+ pol_yaml = "site:\n  domain: t.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 512\ndns:\n  min_ttl: 60\n  max_ttl: 600\n  required_types: []\nhtml:\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nsitemap:\n  required_paths: [\"/\", \"/missing\"]\n"
+ sm_xml = "<urlset><url><loc>https://t.example/</loc></url></urlset>"
+ pages = vec.new<PageInput>()
+ pages.push(page_input("/", "<html><head><title>Home &amp; Co</title><meta name=\"description\" content=\"Hi\"></head><body><h1>Hi</h1><a href=\"/extra\">Go</a><a href=\"/nope\">Bad</a><img src=\"x.png\"><form><input type=\"text\"></form></body></html>", 125))
+ pages.push(page_input("/extra", "<html><body><p>No title or h1</p></body></html>", 40))
+ empty_dns str[0] = []
+ s = run_audit(pol_yaml, sm_xml, pages[..], empty_dns[..])?
+ assert(s.pages.len == 2 && s.pages[0].title.as_str() == "Home & Co" && s.pages[0].has_meta_desc)
+ assert(s.pages[0].link_count == 2 && s.pages[0].broken_links == 1 && s.pages[0].missing_alts == 1 && s.pages[0].form_inputs == 1)
+ assert(!s.pages[0].status_ok && !s.pages[1].in_sitemap && s.error_count == 3 && s.warn_count >= 4 && s.info_count == 1)
+ assert(s.latency.min == 40 && s.latency.max == 125 && s.latency.p50 == 40 && s.latency.count == 2)
+ empty_u uint[0] = []
+ assert(compute_stats(empty_u[..]).count == 0)
+
+test "DNS wire packet decoding, TTL bounds, required types, and adversarial inputs":
+ pol_yaml = "site:\n  domain: acme.example\nlimits:\n  max_latency_ms: 200\n  max_page_bytes: 4096\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: [A, AAAA, MX, TXT]\nsitemap:\n  required_paths: []\n"
+ pol = parse_policy(pol_yaml)?
+ q = dns.encode_query(0x4242, dns.TYPE_A, "acme.example")?
+ p1 = encode_address_response(0x1001, "acme.example", "\x5d\xb8\xd8\x22", "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", 300)?
+ p2 = encode_compressed_zone_response(0x1002, "acme.example", 20, 600, 300)?
+ nxq = dns.encode_query(0x1003, dns.TYPE_A, "missing.acme.example")?
+ nx = dns.decode(nxq.as_str())?
+ nx.set_flags(0x8183)
+ p3 = dns.encode_message(&nx)?
+ pkts = [p1.as_str(), p2.as_str(), p3.as_str(), q.as_str(), "\x00\x01"]
+ recs = vec.new<DnsRecordAudit>()
+ fnds = vec.new<AuditFinding>()
+ checked, valid = audit_dns_packets(&pol, pkts, &recs, &fnds)
+ assert(checked == 5 && valid == 2 && recs.len == 5)
+ assert(recs[0].value.as_str() == "93.184.216.34" && recs[1].value.as_str() == "2001:db8::1")
+ assert(recs[2].value.as_str() == "edge.acme.example" && !recs[2].ttl_ok)
+ assert(recs[3].value.as_str() == "10 mail.acme.example" && recs[4].value.as_str() == "v=spf1 include:_spf.acme.example ~all")
+ assert(fnds.len == 4)

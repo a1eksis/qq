@@ -166,6 +166,46 @@ env_forget(e *Env, sl uint):
   env_assign(e, sl, v_top())
  elif !e.dead: e.vals[sl] = v_top()
 
+// Field slots are fixed for each function. MAX_LOC and MAX_FSLOTS both fit in one word.
+struct FieldMasks: roots, addressed, addr, mem, other uint
+
+field_masks(slots *Vec<FSlot>, addr uint) FieldMasks:
+ m = FieldMasks{addressed=addr}
+ for j..slots.len:
+  fs = &slots[j]
+  bit = 1 << j
+  if (fs.kind in FK_LOC_F, FK_LOC_FF) && fs.root < 64:
+   m.roots |= 1 << fs.root
+   if (addr & (1 << fs.root)) != 0:
+    fs.is_mem = true
+    m.addr |= bit
+  if fs.is_mem:
+   m.mem |= bit
+   if fs.kind != FK_SELF: m.other |= bit
+ m
+
+FieldMasks.forget(e *Env, slots *Vec<FSlot>, mask uint, keep_len bool):
+ bits = mask
+ while bits != 0:
+  i = ctz(bits)
+  if i >= e.nloc: break
+  env_forget(e, i)
+  if !keep_len: env_forget(e, e.nloc + i)
+  bits &= bits - 1
+ if (mask & roots) == 0: return
+ if mask == addressed && !keep_len { env_forget_fields(e, addr); return }
+ for j..slots.len:
+  fs = &slots[j]
+  if keep_len && fs.is_len && !fs.is_mem: continue
+  if (fs.kind in FK_LOC_F, FK_LOC_FF) && fs.root < 64 && (mask & (1 << fs.root)) != 0:
+   env_forget(e, e.nloc * 2 + j)
+
+env_forget_fields(e *Env, mask uint):
+ bits = mask
+ while bits != 0:
+  env_forget(e, e.nloc * 2 + ctz(bits))
+  bits &= bits - 1
+
 env_assign(e *Env, sl uint, val Val) { if sl < e.vals.len { env_kill_rels(e, sl); env_set(e, sl, val) } }
 
 _env_has_off(e *Env, o OffRel) uint { for x in e.offs { if x.a == o.a && x.k == o.k && x.b == o.b { return if x.no_wrap: 2 else: 1 } }; 0 }

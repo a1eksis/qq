@@ -1,7 +1,7 @@
 /// Semantic checker driver, lexical scope context, and statement checking.
 
 import ast.*; import safety_util.*; import tys.*
-struct ScopeVar: name str, ty, lid, depth uint, is_const bool, origin word
+struct ScopeVar: name str, ty, lid, depth uint, is_const bool, origin, fn_init word
 struct WithVar: lid, sid, depth uint, is_ptr bool
 struct CgEdge: caller, next uint
 struct EffEdge: callee, next uint, in_trust, drop bool
@@ -337,10 +337,10 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
   if vt == T_VOID && fc.report: err_code(ctx, "E116", st.file, st.line, st.col, "local cannot have type void")
   if st.b != NO: ccall.check_initializer(fc, st.b, vt, st.file, st.line, st.col)
   elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
-  vid = fc.define(st.s, vt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
+  vid = closure.define_local(fc, st.s, vt, st.b, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
  if k == SK_ASSIGN { _check_assign(fc, sid, st); return T_VOID }
  if k == SK_INCDEC:
-  tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
+  tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE); safety_chk.check_std_field_write(fc, st.a)
   if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
   if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
   return T_VOID
@@ -413,7 +413,7 @@ _check_assign(fc *FnCtx, sid uint, st Stmt):
   ci = if idx == NO && fc.cap_n > 0: closure.lookup_capture(fc, te.s) else: NO
   tt = NO
   if idx != NO:
-   sv = fc.scopes[idx]; tt = sv.ty
+   sv = closure.written_or_aliased(fc,idx); tt = sv.ty
    if fc.report && sv.is_const: safety_chk.report_const_write(fc, st, RK_LOCAL)
    fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = sv.lid
   elif fc.recv != NO && te.s == "self":

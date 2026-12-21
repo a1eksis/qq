@@ -1,0 +1,465 @@
+/// Multi-round parameterized exact-typed stack-closed WASM32 subsequence outliner.
+/// Extracts frequently repeated straight-line sequences (including up to 3 read-only
+/// canonicalized `local.get` operands) into typed helper functions.
+import wasm_enc.*; import wasm_peep.*; import wasm_modopt.*
+
+_uleb_len(v uint) uint:
+ x = v; n = 1
+ while x >= 128 { x >>= 7; n++ }
+ n
+
+_vt_code(vt byte) uint:
+ if vt == (I32 as byte): 1 elif vt == (I64 as byte): 2 elif vt == (F32 as byte): 3 elif vt == (F64 as byte): 4 else: 0
+
+_code_vt(c uint) byte:
+ if c == 1: I32 as byte elif c == 2: I64 as byte elif c == 3: F32 as byte else: F64 as byte
+
+_insn_bytes(w WInsn) uint:
+ op = w.op as uint
+ if op == LGET || op == GGET || op == GSET || op == CALL: return 1 + _uleb_len(w.a)
+ if op == I32_CONST: return 1 + sleb_len((w.a as i32) as int)
+ if op == I64_CONST: return 1 + sleb_len(w.a as int)
+ if op == 0x43: return 5
+ if op == 0x44: return 9
+ if op >= 0x28 && op <= 0x3e: return 1 + _uleb_len(w.a) + _uleb_len(w.b)
+ if op == 0xfc { if w.a == 0x0a: return 4 elif w.a == 0x0b: return 3 else: return 1 + _uleb_len(w.a) }
+ 1
+
+// Packs up to 6 input type codes (3b each) in *in_b/*ni and up to 1 output type code in *out_c/*no.
+_op_tsig(w WInsn, m *ModIR, lvt const *byte, nl uint, in_b, ni, out_c, no *uint) bool uses mem:
+ op = w.op as uint; a = w.a
+ *in_b = 0; *ni = 0; *out_c = 0; *no = 0
+ if op == LGET { if a >= nl: return false; c = _vt_code(trust { lvt[a] }); if c == 0: return false; *out_c = c; *no = 1; return true }
+ if op == GGET { if a >= m.glob_vt.len: return false; c = _vt_code(m.glob_vt[a]); if c == 0: return false; *out_c = c; *no = 1; return true }
+ if op == GSET { if a >= m.glob_vt.len: return false; c = _vt_code(m.glob_vt[a]); if c == 0: return false; *in_b = c; *ni = 1; return true }
+ if op == I32_CONST { *out_c = 1; *no = 1; return true }
+ if op == I64_CONST { *out_c = 2; *no = 1; return true }
+ if op == 0x43 { *out_c = 3; *no = 1; return true }
+ if op == 0x44 { *out_c = 4; *no = 1; return true }
+ if op == 0x28 || (op >= 0x2c && op <= 0x2f) { *in_b = 1; *ni = 1; *out_c = 1; *no = 1; return true }
+ if op == 0x29 || (op >= 0x30 && op <= 0x35) { *in_b = 1; *ni = 1; *out_c = 2; *no = 1; return true }
+ if op == 0x2a { *in_b = 1; *ni = 1; *out_c = 3; *no = 1; return true }
+ if op == 0x2b { *in_b = 1; *ni = 1; *out_c = 4; *no = 1; return true }
+ if op == 0x36 || op == 0x3a || op == 0x3b { *in_b = 1 | (1 << 3); *ni = 2; return true }
+ if op == 0x37 || (op >= 0x3c && op <= 0x3e) { *in_b = 1 | (2 << 3); *ni = 2; return true }
+ if op == 0x38 { *in_b = 1 | (3 << 3); *ni = 2; return true }
+ if op == 0x39 { *in_b = 1 | (4 << 3); *ni = 2; return true }
+ if op == 0x45 || (op >= 0x67 && op <= 0x69) { *in_b = 1; *ni = 1; *out_c = 1; *no = 1; return true }
+ if (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x78) { *in_b = 1 | (1 << 3); *ni = 2; *out_c = 1; *no = 1; return true }
+ if op == 0x50 { *in_b = 2; *ni = 1; *out_c = 1; *no = 1; return true }
+ if op >= 0x51 && op <= 0x5a { *in_b = 2 | (2 << 3); *ni = 2; *out_c = 1; *no = 1; return true }
+ if op >= 0x5b && op <= 0x60 { *in_b = 3 | (3 << 3); *ni = 2; *out_c = 1; *no = 1; return true }
+ if op >= 0x61 && op <= 0x66 { *in_b = 4 | (4 << 3); *ni = 2; *out_c = 1; *no = 1; return true }
+ if (op >= 0x79 && op <= 0x7b) || (op >= 0xc2 && op <= 0xc4) { *in_b = 2; *ni = 1; *out_c = 2; *no = 1; return true }
+ if op >= 0x7c && op <= 0x8a { *in_b = 2 | (2 << 3); *ni = 2; *out_c = 2; *no = 1; return true }
+ if op >= 0x8b && op <= 0x91 { *in_b = 3; *ni = 1; *out_c = 3; *no = 1; return true }
+ if op >= 0x92 && op <= 0x98 { *in_b = 3 | (3 << 3); *ni = 2; *out_c = 3; *no = 1; return true }
+ if op >= 0x99 && op <= 0x9f { *in_b = 4; *ni = 1; *out_c = 4; *no = 1; return true }
+ if op >= 0xa0 && op <= 0xa6 { *in_b = 4 | (4 << 3); *ni = 2; *out_c = 4; *no = 1; return true }
+ if op == 0xa7 { *in_b = 2; *ni = 1; *out_c = 1; *no = 1; return true }
+ if op == 0xa8 || op == 0xa9 || op == 0xbc { *in_b = 3; *ni = 1; *out_c = 1; *no = 1; return true }
+ if op == 0xaa || op == 0xab { *in_b = 4; *ni = 1; *out_c = 1; *no = 1; return true }
+ if op == 0xac || op == 0xad { *in_b = 1; *ni = 1; *out_c = 2; *no = 1; return true }
+ if op == 0xae || op == 0xaf { *in_b = 3; *ni = 1; *out_c = 2; *no = 1; return true }
+ if op == 0xb0 || op == 0xb1 || op == 0xbd { *in_b = 4; *ni = 1; *out_c = 2; *no = 1; return true }
+ if op == 0xb2 || op == 0xb3 || op == 0xbe { *in_b = 1; *ni = 1; *out_c = 3; *no = 1; return true }
+ if op == 0xb4 || op == 0xb5 { *in_b = 2; *ni = 1; *out_c = 3; *no = 1; return true }
+ if op == 0xb6 { *in_b = 4; *ni = 1; *out_c = 3; *no = 1; return true }
+ if op == 0xb7 || op == 0xb8 { *in_b = 1; *ni = 1; *out_c = 4; *no = 1; return true }
+ if op == 0xb9 || op == 0xba || op == 0xbf { *in_b = 2; *ni = 1; *out_c = 4; *no = 1; return true }
+ if op == 0xbb { *in_b = 3; *ni = 1; *out_c = 4; *no = 1; return true }
+ if op == 0xfc:
+  if a == 0x0a || a == 0x0b { *in_b = 1 | (1 << 3) | (1 << 6); *ni = 3; return true }
+  if a <= 7 { *in_b = if (a & 2) == 0: 3 else: 4; *ni = 1; *out_c = if a < 4: 1 else: 2; *no = 1; return true }
+  return false
+ if op == CALL:
+  tid = if a < m.n_imp: (if a < m.imp_tids.len: m.imp_tids[a] else: ast.NO) elif a - m.n_imp < m.fn_tid.len: m.fn_tid[a - m.n_imp] else: ast.NO
+  if tid == ast.NO || tid >= m.type_np.len: return false
+  np = m.type_np[tid]; nr = m.type_nr[tid]
+  if np > 6 || nr > 1: return false
+  ps = m.type_ps[tid]; ib = 0
+  for k..np { c = _vt_code(m.ptypes[ps + k]); if c == 0: return false; ib |= c << (k * 3) }
+  *in_b = ib; *ni = np
+  if nr == 1 { c = _vt_code(m.rtypes[m.type_rs[tid]]); if c == 0: return false; *out_c = c; *no = 1 }
+  return true
+ false
+
+struct Win:
+ in_b, nin, stk_b, nstk, lt_b, nl, l0, l1, l2, l3, blen, h1, h2 uint
+
+_win_reset(w *Win):
+ w.in_b = 0; w.nin = 0; w.stk_b = 0; w.nstk = 0; w.lt_b = 0; w.nl = 0
+ w.l0 = 0; w.l1 = 0; w.l2 = 0; w.l3 = 0; w.blen = 0; w.h1 = 0xcbf29ce484222325; w.h2 = 0x517cc1b727220a95
+
+_win_step(ws *Win, ins WInsn, m *ModIR, lvt const *byte, nloc uint) bool uses mem:
+ op = ins.op as uint
+ if op == DROP:
+  if ws.nstk == 0: return false
+  ws.nstk--; ws.stk_b &= (1 << (ws.nstk * 3)) - 1; ws.blen += 1
+  ws.h1 = ((ws.h1 ^ 0x1a) * 0x100000001b3) ^ (ws.h1 >> 27)
+  ws.h2 = ((ws.h2 ^ 0x1a01) * 0x9e3779b97f4a7c15) ^ (ws.h2 >> 31)
+  return true
+ if op == SELECT:
+  if ws.nstk < 3 || ((ws.stk_b >> ((ws.nstk - 1) * 3)) & 7) != 1: return false
+  if ((ws.stk_b >> ((ws.nstk - 3) * 3)) & 7) != ((ws.stk_b >> ((ws.nstk - 2) * 3)) & 7): return false
+  ws.nstk -= 2; ws.stk_b &= (1 << (ws.nstk * 3)) - 1; ws.blen += 1
+  ws.h1 = ((ws.h1 ^ 0x1b) * 0x100000001b3) ^ (ws.h1 >> 27)
+  ws.h2 = ((ws.h2 ^ 0x1b01) * 0x9e3779b97f4a7c15) ^ (ws.h2 >> 31)
+  return true
+ ib = 0; req = 0; oc = 0; no = 0
+ if !_op_tsig(ins, m, lvt, nloc, &ib, &req, &oc, &no): return false
+ if ws.nstk >= req:
+  sh = (ws.nstk - req) * 3; mask = (1 << (req * 3)) - 1
+  if ((ws.stk_b >> sh) & mask) != ib: return false
+  ws.nstk -= req; ws.stk_b &= (1 << (ws.nstk * 3)) - 1
+ else:
+  need = req - ws.nstk
+  if ws.nin + need > 6: return false
+  if ws.nstk > 0:
+   mask = (1 << (ws.nstk * 3)) - 1
+   if (ws.stk_b & mask) != ((ib >> (need * 3)) & mask): return false
+  pmask = (1 << (need * 3)) - 1
+  ws.in_b = (ws.in_b << (need * 3)) | (ib & pmask)
+  ws.nin += need; ws.stk_b = 0; ws.nstk = 0
+ if no == 1:
+  if ws.nstk >= 12: return false
+  ws.stk_b |= oc << (ws.nstk * 3); ws.nstk++
+ ca = ins.a; cb = ins.b
+ if op == LGET:
+  slot = ast.NO
+  if ws.nl > 0 && ws.l0 == ca: slot = 0
+  elif ws.nl > 1 && ws.l1 == ca: slot = 1
+  elif ws.nl > 2 && ws.l2 == ca: slot = 2
+  elif ws.nl > 3 && ws.l3 == ca: slot = 3
+  else:
+   if ws.nl >= 4 || ws.nin + ws.nl >= 7: return false
+   slot = ws.nl
+   if slot == 0: ws.l0 = ca elif slot == 1: ws.l1 = ca elif slot == 2: ws.l2 = ca else: ws.l3 = ca
+   ws.lt_b |= oc << (slot * 3); ws.nl++
+  ca = slot; cb = 0
+ if ws.nin + ws.nl > 7: return false
+ ws.blen += _insn_bytes(ins)
+ v1 = op ^ (ca << 8) ^ (ca >> 56) ^ (cb << 37)
+ v2 = (op * 1315423911) ^ (ca * 0x9e3779b97f4a7c15) ^ (cb * 0xbf58476d1ce4e5b9)
+ ws.h1 = ((ws.h1 ^ v1) * 0x100000001b3) ^ (ws.h1 >> 27)
+ ws.h2 = ((ws.h2 ^ v2) * 0x9e3779b97f4a7c15) ^ (ws.h2 >> 31)
+ true
+
+_win_sig(ws *Win) uint:
+ ws.in_b | (ws.nin << 18) | (ws.lt_b << 21) | (ws.nl << 33) | ((ws.stk_b & 7) << 36) | (ws.nstk << 39)
+
+_pat_match(ip const *WInsn, s uint, pat const *WInsn, ps, ln uint, l0, l1, l2, l3 uint) bool uses mem:
+ trust:
+  for k..ln:
+   w = ip[s + k]; p = pat[ps + k]
+   if w.op != p.op: return false
+   if w.op == (LGET as byte):
+    want = if p.a == 0: l0 elif p.a == 1: l1 elif p.a == 2: l2 else: l3
+    if w.a != want: return false
+   elif w.a != p.a || w.b != p.b: return false
+ true
+
+_emit_canon_pat(ip const *WInsn, s, ln uint, out *Vec<WInsn>) uses alloc mem:
+ nl = 0; l0 = 0; l1 = 0; l2 = 0; l3 = 0
+ for k..ln:
+  w = trust { ip[s + k] }
+  if w.op == (LGET as byte):
+   slot = 0
+   if nl > 0 && l0 == w.a: slot = 0
+   elif nl > 1 && l1 == w.a: slot = 1
+   elif nl > 2 && l2 == w.a: slot = 2
+   elif nl > 3 && l3 == w.a: slot = 3
+   else { slot = nl; if slot == 0: l0 = w.a elif slot == 1: l1 = w.a elif slot == 2: l2 = w.a else: l3 = w.a; nl++ }
+   out.push(WInsn{op=LGET as byte a=slot b=0})
+  else: out.push(w)
+
+/// Outlines repeated exact-typed instruction sequences into helper functions for large modules.
+outline_module(m *ModIR) bool uses alloc mem:
+ n_orig = m.fn_tid.len
+ if n_orig < 80 || m.bbuf.len < 16384: return false
+ big = n_orig >= 250 && m.bbuf.len >= 131072
+ cold_only = !big
+ max_rnd = if big: 16 else: 4
+ max_per_rnd = if big: 240 else: 48
+ min_net = if big: 10 else: 20
+ hcap = if big: 524288 else: 16384
+ hmask = hcap - 1
+
+ // Decode all original functions once into flat arrays.
+ use all_ins = vec.with_cap<WInsn>(m.bbuf.len / 2 + 1024)
+ use next_ins = vec.with_cap<WInsn>(m.bbuf.len / 2 + 1024)
+ use all_bt = vec.with_cap<uint>(1024); use all_lvt = vec.with_cap<byte>(n_orig * 16)
+ use fn_is = vec.with_cap<uint>(n_orig); use fn_ie = vec.with_cap<uint>(n_orig)
+ use fn_ls = vec.with_cap<uint>(n_orig); use fn_le = vec.with_cap<uint>(n_orig)
+ use fn_hs = vec.with_cap<uint>(n_orig); use fn_he = vec.with_cap<uint>(n_orig)
+ use fn_ok = vec.zeros<byte>(n_orig); use fn_dirty = vec.zeros<byte>(n_orig)
+ use tmp_ins = vec.with_cap<WInsn>(256); use tmp_bt = vec.with_cap<uint>(32)
+ bp = m.bbuf.ptr as const *byte
+ for f..n_orig:
+  s = m.bs[f]; e = m.be[f]; pos = s; ng = r_uleb(bp, &pos, e)
+  ls0 = all_lvt.len; tid = m.fn_tid[f]; np = m.type_np[tid]; ps = m.type_ps[tid]
+  for k..np: all_lvt.push(m.ptypes[ps + k])
+  ok = true
+  for _g..ng:
+   c = r_uleb(bp, &pos, e); if pos >= e { ok = false; break }
+   vt = trust { bp[pos] }; pos++
+   if _vt_code(vt) == 0 { ok = false; break }
+   for _k..c: all_lvt.push(vt)
+  fn_hs.push(s); fn_he.push(pos); fn_ls.push(ls0); fn_le.push(all_lvt.len)
+  is0 = all_ins.len
+  if ok && decode_body(bp, pos, e, &tmp_ins, &tmp_bt):
+   bt0 = all_bt.len; all_bt.extend_slice(tmp_bt[..])
+   if bt0 != 0 { for k..tmp_ins.len { if tmp_ins[k].op == (BR_TABLE as byte): tmp_ins[k].a += bt0 } }
+   all_ins.extend_slice(tmp_ins[..]); fn_ok[f] = 1
+  fn_is.push(is0); fn_ie.push(all_ins.len)
+
+ // Persistent cache-friendly hash table (6 uints/slot = 48B) & helper storage across rounds.
+ use ht = vec.zeros<uint>(hcap * 6)
+ use top_slot = vec.with_cap<uint>(max_per_rnd); use top_net = vec.with_cap<uint>(max_per_rnd)
+ use sel_h1 = vec.with_cap<uint>(max_per_rnd); use sel_h2 = vec.with_cap<uint>(max_per_rnd); use sel_sig = vec.with_cap<uint>(max_per_rnd)
+ use sel_ps = vec.with_cap<uint>(max_per_rnd); use sel_len = vec.with_cap<uint>(max_per_rnd)
+ use sel_fid = vec.with_cap<uint>(max_per_rnd); use sel_hcost = vec.with_cap<uint>(max_per_rnd); use sel_gain = vec.with_cap<uint>(max_per_rnd); use sel_nin = vec.with_cap<uint>(max_per_rnd)
+ use sel_ht = vec.with_cap<uint>(1024); use pair_ok = vec.zeros<byte>(2048)
+ use pat_ins = vec.with_cap<WInsn>(16384); use h_ps = vec.with_cap<uint>(1024); use h_len = vec.with_cap<uint>(1024); use h_nin = vec.with_cap<uint>(1024)
+ use npts = vec.with_cap<byte>(16); use nrts = vec.with_cap<byte>(4); use bstk = vec.with_cap<byte>(32)
+ any_all = false; ws = Win{in_b=0 nin=0 stk_b=0 nstk=0 lt_b=0 nl=0 l0=0 l1=0 l2=0 l3=0 blen=0 h1=0 h2=0}
+
+ for _rnd..max_rnd:
+  ht.reset_zeros(hcap * 6)
+  aip = all_ins.ptr as const *WInsn; lvp = all_lvt.ptr as const *byte; htp = ht.ptr
+  for f..n_orig:
+   if fn_ok[f] == 0: continue
+   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
+   flv = trust { (lvp as uint + ls) as const *byte }
+   bstk.clear(); ld = 0
+   for i in s0..e0:
+    if cold_only:
+     op0 = trust { aip[i].op as uint }
+     if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; continue }
+     if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; continue }
+     if ld > 0: continue
+    _win_reset(&ws)
+    lim = if i + 12 < e0: i + 12 else: e0
+    for j in i..lim:
+     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
+     ln = j - i + 1
+     if ln >= 2 && ws.nstk <= 1:
+      cs_c = 2 * ws.nl + 3
+      if ws.blen > cs_c:
+       sig = _win_sig(&ws); k1 = (ws.h1 ^ (sig * 0x9e3779b97f4a7c15)) | 1; k2 = ws.h2 ^ (sig * 0xbf58476d1ce4e5b9)
+       sl = k1 & hmask
+       trust:
+        for _p..12:
+         b6 = sl * 6; eh = htp[b6]
+         if eh == 0 { htp[b6] = k1; htp[b6 + 1] = k2; htp[b6 + 2] = sig; htp[b6 + 3] = 1; htp[b6 + 4] = i; htp[b6 + 5] = ln | (ws.blen << 8) | (ws.nl << 24) | (ws.nin << 28); break }
+         if eh == k1 && htp[b6 + 1] == k2 && htp[b6 + 2] == sig { htp[b6 + 3] += 1; break }
+         sl = (sl + 1) & hmask
+
+  // Select top non-trivial candidates by estimated net byte savings.
+  top_slot.clear(); top_net.clear()
+  for s..hcap:
+   b6 = s * 6
+   if trust { htp[b6] } == 0: continue
+   cnt = trust { htp[b6 + 3] }; if cnt < 2: continue
+   mt = trust { htp[b6 + 5] }; blen = (mt >> 8) & 0xffff; nl = (mt >> 24) & 15; nin = (mt >> 28) & 15
+   cs_c = 2 * nl + 3; hc = blen + 2 * nin + 6
+   gain = cnt * (blen - cs_c)
+   if gain <= hc + min_net: continue
+   net = gain - hc
+   if top_slot.len < max_per_rnd:
+    top_slot.push(s); top_net.push(net)
+    q = top_slot.len - 1
+    while q > 0 && top_net[q] > top_net[q - 1] { ts = top_slot[q]; top_slot[q] = top_slot[q - 1]; top_slot[q - 1] = ts; tn = top_net[q]; top_net[q] = top_net[q - 1]; top_net[q - 1] = tn; q-- }
+   elif net > top_net[top_slot.len - 1]:
+    q = top_slot.len - 1; top_slot[q] = s; top_net[q] = net
+    while q > 0 && top_net[q] > top_net[q - 1] { ts = top_slot[q]; top_slot[q] = top_slot[q - 1]; top_slot[q - 1] = ts; tn = top_net[q]; top_net[q] = top_net[q - 1]; top_net[q - 1] = tn; q-- }
+  if top_slot.len == 0: break
+
+  // Materialize candidates & run dry-run profit check before committing helpers.
+  sel_h1.clear(); sel_h2.clear(); sel_sig.clear(); sel_ps.clear(); sel_len.clear(); sel_fid.clear(); sel_hcost.clear(); sel_gain.clear(); sel_nin.clear()
+  sel_ht.clear(); sel_ht.grow_fill(1024, ast.NO); pair_ok.reset_zeros(2048); max_sl = 2
+  for k..top_slot.len:
+   b6 = top_slot[k] * 6; eh1 = trust { htp[b6] }; eh2 = trust { htp[b6 + 1] }; esig = trust { htp[b6 + 2] }; epos = trust { htp[b6 + 4] }; mt = trust { htp[b6 + 5] }
+   ln = mt & 0xff; blen = (mt >> 8) & 0xffff; nin = (mt >> 28) & 15
+   if ln > max_sl: max_sl = ln
+   ps0 = pat_ins.len; _emit_canon_pat(aip, epos, ln, &pat_ins)
+   p0 = pat_ins[ps0].op as uint; p1 = pat_ins[ps0 + 1].op as uint
+   pair_ok[((p0 * 31) ^ (p1 * 131)) & 2047] = 1
+   sel_h1.push(eh1); sel_h2.push(eh2); sel_sig.push(esig); sel_ps.push(ps0); sel_len.push(ln)
+   sel_fid.push(ast.NO); sel_hcost.push(blen + 2 * nin + 7); sel_gain.push(0); sel_nin.push(nin)
+   sl = eh1 & 1023
+   while sel_ht[sl] != ast.NO: sl = (sl + 1) & 1023
+   sel_ht[sl] = k
+
+  // Pass A (dry run): measure actual non-overlapping gain of each candidate.
+  pip = pat_ins.ptr as const *WInsn; pkp = pair_ok.ptr
+  for f..n_orig:
+   if fn_ok[f] == 0: continue
+   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
+   flv = trust { (lvp as uint + ls) as const *byte }
+   bstk.clear(); ld = 0; i = s0
+   while i < e0:
+    if cold_only:
+     op0 = trust { aip[i].op as uint }
+     if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; i++; continue }
+     if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; i++; continue }
+     if ld > 0 { i++; continue }
+    if i + 1 >= e0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { i++; continue }
+    _win_reset(&ws); lim = if i + max_sl < e0: i + max_sl else: e0; bk = ast.NO; bsv = 0; bln = 0
+    for j in i..lim:
+     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
+     ln = j - i + 1
+     if ln >= 2 && ws.nstk <= 1:
+      sig = _win_sig(&ws); k1 = (ws.h1 ^ (sig * 0x9e3779b97f4a7c15)) | 1; k2 = ws.h2 ^ (sig * 0xbf58476d1ce4e5b9); sl = k1 & 1023
+      while sel_ht[sl] != ast.NO:
+       k = sel_ht[sl]
+       if sel_h1[k] == k1 && sel_h2[k] == k2 && sel_sig[k] == sig && sel_len[k] == ln:
+        if _pat_match(aip, i, pip, sel_ps[k], ln, ws.l0, ws.l1, ws.l2, ws.l3):
+         cs_b = 3
+         if ws.nl > 0: cs_b += 1 + _uleb_len(ws.l0)
+         if ws.nl > 1: cs_b += 1 + _uleb_len(ws.l1)
+         if ws.nl > 2: cs_b += 1 + _uleb_len(ws.l2)
+         if ws.nl > 3: cs_b += 1 + _uleb_len(ws.l3)
+         if ws.blen > cs_b && ws.blen - cs_b > bsv { bsv = ws.blen - cs_b; bk = k; bln = ln }
+        break
+       sl = (sl + 1) & 1023
+    if bk != ast.NO { sel_gain[bk] += bsv; i += bln } else { i++ }
+
+  // Commit only genuinely profitable helpers into ModIR.
+  n_kept = 0
+  for k..top_slot.len:
+   if sel_gain[k] <= sel_hcost[k] + 4: continue
+   sig = sel_sig[k]; nin = sel_nin[k]; nl = (sig >> 33) & 7
+   npts.clear(); nrts.clear()
+   for q..nin: npts.push(_code_vt((sig >> (q * 3)) & 7))
+   for q..nl: npts.push(_code_vt((sig >> (21 + q * 3)) & 7))
+   if ((sig >> 39) & 1) != 0: nrts.push(_code_vt((sig >> 36) & 7))
+   tid = intern_type(m, npts[..], nrts[..])
+   fid_new = m.n_imp + m.fn_tid.len; m.fn_tid.push(tid)
+   h_ps.push(sel_ps[k]); h_len.push(sel_len[k]); h_nin.push(nin); sel_fid[k] = fid_new; n_kept++
+  if n_kept == 0: break
+
+  // Pass B: actual greedy non-overlapping replacement for committed profitable helpers.
+  next_ins.clear(); rnd_sv = 0
+  for f..n_orig:
+   ns0 = next_ins.len
+   if fn_ok[f] == 0 { fn_is[f] = ns0; fn_ie[f] = ns0; continue }
+   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
+   flv = trust { (lvp as uint + ls) as const *byte }
+   bstk.clear(); ld = 0; i = s0
+   while i < e0:
+    if cold_only:
+     op0 = trust { aip[i].op as uint }
+     if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; next_ins.push(trust { aip[i] }); i++; continue }
+     if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; next_ins.push(trust { aip[i] }); i++; continue }
+     if ld > 0 { next_ins.push(trust { aip[i] }); i++; continue }
+    if i + 1 >= e0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { next_ins.push(trust { aip[i] }); i++; continue }
+    _win_reset(&ws)
+    lim = if i + max_sl < e0: i + max_sl else: e0
+    bk = ast.NO; bsv = 0; bln = 0; bnl = 0; bl0 = 0; bl1 = 0; bl2 = 0; bl3 = 0
+    for j in i..lim:
+     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
+     ln = j - i + 1
+     if ln >= 2 && ws.nstk <= 1:
+      sig = _win_sig(&ws); k1 = (ws.h1 ^ (sig * 0x9e3779b97f4a7c15)) | 1; k2 = ws.h2 ^ (sig * 0xbf58476d1ce4e5b9)
+      sl = k1 & 1023
+      while sel_ht[sl] != ast.NO:
+       k = sel_ht[sl]
+       if sel_h1[k] == k1 && sel_h2[k] == k2 && sel_sig[k] == sig && sel_len[k] == ln:
+        if sel_fid[k] != ast.NO && _pat_match(aip, i, pip, sel_ps[k], ln, ws.l0, ws.l1, ws.l2, ws.l3):
+         cs_b = 3
+         if ws.nl > 0: cs_b += 1 + _uleb_len(ws.l0)
+         if ws.nl > 1: cs_b += 1 + _uleb_len(ws.l1)
+         if ws.nl > 2: cs_b += 1 + _uleb_len(ws.l2)
+         if ws.nl > 3: cs_b += 1 + _uleb_len(ws.l3)
+         if ws.blen > cs_b && ws.blen - cs_b > bsv:
+          bsv = ws.blen - cs_b; bk = k; bln = ln; bnl = ws.nl; bl0 = ws.l0; bl1 = ws.l1; bl2 = ws.l2; bl3 = ws.l3
+        break
+       sl = (sl + 1) & 1023
+    if bk != ast.NO:
+     if bnl > 0: next_ins.push(WInsn{op=LGET as byte a=bl0 b=0})
+     if bnl > 1: next_ins.push(WInsn{op=LGET as byte a=bl1 b=0})
+     if bnl > 2: next_ins.push(WInsn{op=LGET as byte a=bl2 b=0})
+     if bnl > 3: next_ins.push(WInsn{op=LGET as byte a=bl3 b=0})
+     next_ins.push(WInsn{op=CALL as byte a=sel_fid[bk] b=0})
+     fn_dirty[f] = 1; rnd_sv += bsv; i += bln
+    else { next_ins.push(trust { aip[i] }); i++ }
+   fn_is[f] = ns0; fn_ie[f] = next_ins.len
+  all_ins.clear(); all_ins.extend_slice(next_ins[..])
+  if rnd_sv > 0: any_all = true
+  if rnd_sv < (if big: 800 else: 150): break
+
+ if !any_all { m.fn_tid.truncate(n_orig); return false }
+ // Rebuild m.bbuf with modified original bodies + newly created helper bodies.
+ use nbuf = str.buf_with_cap(m.bbuf.len + 4096)
+ use nbs = vec.with_cap<uint>(m.fn_tid.len); use nbe = vec.with_cap<uint>(m.fn_tid.len)
+ use f_ins = vec.with_cap<WInsn>(256)
+ bp2 = m.bbuf.ptr as const *byte
+ for f..n_orig:
+  s0 = nbuf.len
+  if fn_dirty[f] == 0: buf_copy(&nbuf, bp2, m.bs[f], m.be[f])
+  else:
+   buf_copy(&nbuf, bp2, fn_hs[f], fn_he[f])
+   f_ins.clear(); f_ins.extend_slice(all_ins[fn_is[f]..fn_ie[f]])
+   encode_insns(&nbuf, &f_ins, &all_bt)
+  nbs.push(s0); nbe.push(nbuf.len)
+ for h..h_ps.len:
+  s0 = nbuf.len; nbuf.push_byte(0)
+  nin = h_nin[h]; ps0 = h_ps[h]; ln = h_len[h]
+  f_ins.clear()
+  for q..nin: f_ins.push(WInsn{op=LGET as byte a=q b=0})
+  for q..ln:
+   w = pat_ins[ps0 + q]
+   if w.op == (LGET as byte): w.a += nin
+   f_ins.push(w)
+  f_ins.push(WInsn{op=END as byte a=0 b=0})
+  encode_insns(&nbuf, &f_ins, &all_bt)
+  nbs.push(s0); nbe.push(nbuf.len)
+ m.bbuf.clear(); m.bbuf.push(nbuf.as_str())
+ m.bs.clear(); m.bs.extend_slice(nbs[..]); m.be.clear(); m.be.extend_slice(nbe[..]); m.changed = true; true
+
+/// Prunes unused appended function types (`>= pin_t`) and sorts hottest remaining types `< 128`.
+compact_types(m *ModIR) bool uses alloc mem:
+ nt = m.type_np.len; if !m.types_ch || nt <= 32: return false
+ pin_t = 0
+ for i..m.imp_tids.len { if m.imp_tids[i] + 1 > pin_t: pin_t = m.imp_tids[i] + 1 }
+ bp = m.bbuf.ptr as const *byte
+ for f..m.fn_tid.len:
+  pos = m.bs[f]; e = m.be[f]; ng = r_uleb(bp, &pos, e)
+  for _g..ng { _= r_uleb(bp, &pos, e); pos++ }
+  while pos < e:
+   op = trust { bp[pos] as uint }; pos++
+   if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4): continue
+   elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW { pos++ }
+   elif op == BR || op == BR_IF || op == CALL || (op >= LGET && op <= GSET) { _= r_uleb(bp, &pos, e) }
+   elif op == BR_TABLE { cnt = r_uleb(bp, &pos, e); for _i..(cnt + 1): _= r_uleb(bp, &pos, e) }
+   elif op == CALL_IND { ct = r_uleb(bp, &pos, e); if ct + 1 > pin_t { pin_t = ct + 1 }; pos++ }
+   elif op >= 0x28 && op <= 0x3e { _= r_uleb(bp, &pos, e); _= r_uleb(bp, &pos, e) }
+   elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (bp[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
+   elif op == 0x43 { pos += 4 }
+   elif op == 0x44 { pos += 8 }
+   elif op == 0xfc { sub = r_uleb(bp, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
+   else: break
+ if pin_t >= nt: return false
+ use tcnt = vec.zeros<uint>(nt)
+ for f..m.fn_tid.len { t = m.fn_tid[f]; if t < nt: tcnt[t] += 1 }
+ use tmap = vec.with_cap<uint>(nt); tmap.grow_fill(nt, ast.NO); use ord = vec.with_cap<uint>(nt)
+ for t..pin_t { tmap[t] = t; ord.push(t) }
+ use taken = vec.zeros<byte>(nt)
+ for _step..(nt - pin_t):
+  bt = ast.NO; bc = 0
+  for t in pin_t..nt { if taken[t] == 0 && tcnt[t] > bc { bc = tcnt[t]; bt = t } }
+  if bt == ast.NO: break
+  taken[bt] = 1; tmap[bt] = ord.len; ord.push(bt)
+ if ord.len == nt { same = true; for t..nt { if ord[t] != t { same = false; break } }; if same: return false }
+ use nps = vec.with_cap<uint>(ord.len); use nnp = vec.with_cap<uint>(ord.len); use nrs = vec.with_cap<uint>(ord.len); use nnr = vec.with_cap<uint>(ord.len)
+ use npt = vec.with_cap<byte>(m.ptypes.len); use nrt = vec.with_cap<byte>(m.rtypes.len)
+ for i..ord.len:
+  t = ord[i]; np = m.type_np[t]; ps = m.type_ps[t]; nr = m.type_nr[t]; rs = m.type_rs[t]
+  nps.push(npt.len); nnp.push(np); for k..np: npt.push(m.ptypes[ps + k])
+  nrs.push(nrt.len); nnr.push(nr); for k..nr: nrt.push(m.rtypes[rs + k])
+ m.type_ps.clear(); m.type_ps.extend_slice(nps[..]); m.type_np.clear(); m.type_np.extend_slice(nnp[..])
+ m.type_rs.clear(); m.type_rs.extend_slice(nrs[..]); m.type_nr.clear(); m.type_nr.extend_slice(nnr[..])
+ m.ptypes.clear(); m.ptypes.extend_slice(npt[..]); m.rtypes.clear(); m.rtypes.extend_slice(nrt[..])
+ for f..m.fn_tid.len { m.fn_tid[f] = tmap[m.fn_tid[f]] }
+ m.types_ch = true; m.changed = true; true

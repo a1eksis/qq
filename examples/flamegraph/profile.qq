@@ -1,0 +1,89 @@
+/// Folded stacks list callers first. Each line ends in a positive sample count.
+import std/str
+
+const MAX_BYTES=128*1024
+const MAX_FRAMES=512
+const SLOTS=2*MAX_FRAMES
+const MAX_DEPTH=32
+
+struct Frame:
+ name str
+ parent,depth uint
+ left,samples,own uint
+
+struct Profile: frames Vec<Frame>,depth uint
+
+// A frame is unique within its caller. Frame zero is the root, so an empty slot can hold zero.
+Profile._child(slots []half,parent uint,name str) uint!wide|deep:
+ slot=(str.hash(name)^parent)%slots.len
+ while slots[slot]!=0:
+  i=slots[slot] as uint
+  if frames[i].parent==parent&&frames[i].name==name: return i
+  slot=(slot+1)%slots.len
+ d=frames[parent].depth+1
+ d<=MAX_DEPTH else deep
+ frames.len<=MAX_FRAMES else wide
+ depth max=d
+ id=frames.len
+ frames.push(Frame{=name parent depth=d})
+ slots[slot]=id as half
+ id
+
+Profile._add(slots []half,line str)!syntax|overflow|wide|deep:
+ path,raw=str.rsplit_once(line," ") else syntax
+ for c in raw: if !str.is_digit(c): fail syntax
+ n=str.parse_u64(raw) !badint: fail syntax
+ n>0 else syntax
+ n<=~frames[0].samples else overflow
+ frames[0].samples+=n
+ parent=0
+ while true:
+  end=str.index_of_byte(path,';') ??path.len
+  name=str.trim(path[..end])
+  name.len>0 else syntax
+  parent=_child(slots,parent,name)?
+  frames[parent].samples+=n
+  if end==path.len: break
+  path=path[end+1..]
+
+/// Names borrow text. On error, row identifies the offending line or zero for oversized input.
+parse(text str,row *uint) Profile!large|syntax|overflow|wide|deep uses alloc:
+ *row=0
+ text.len<=MAX_BYTES else large
+ p=Profile{}
+ p.frames.push(Frame{name="all"})
+ slots half[SLOTS]
+ while text.len>0:
+  *row+=1
+  end=str.index_of_byte(text,'\n') ??text.len
+  line=str.trim(text[..end])
+  if line.len>0: p._add(slots,line)?
+  if end==text.len: break
+  text=text[end+1..]
+
+ // Parents precede children. Each child takes its width from its parent's remaining samples.
+ p.frames[0].own=p.frames[0].samples
+ for i in 1..p.frames.len:
+  f=p.frames[i]
+  parent=p.frames[f.parent]
+  p.frames[i].left=parent.left+(parent.samples-parent.own)
+  p.frames[i].own=f.samples
+  p.frames[f.parent].own-=f.samples
+ p
+
+test "merge scattered paths, preserve self samples and split repeated names by caller":
+ row=0
+ p=parse("app;read 2\r\nother;read 3\n\napp 5\napp;read 7",&row)?
+ assert(row==5&&p.depth==2&&p.frames.len==5)
+ assert(p.frames[0].samples==17&&p.frames[0].own==0)
+ assert(p.frames[1].samples==14&&p.frames[1].own==5)
+ assert(p.frames[2].name=="read"&&p.frames[2].samples==9)
+ assert(p.frames[4].name=="read"&&p.frames[4].left==14&&p.frames[4].samples==3)
+
+test "reject empty frames and totals that wrap":
+ row=0
+ _=parse("a 1\na;;b 2",&row) !syntax {
+  assert(row==2)
+  _=parse("a 18446744073709551615\nb 1",&row) !overflow: return
+ }
+ assert(false)

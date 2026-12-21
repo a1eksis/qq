@@ -5,15 +5,13 @@ mod loops;
 mod projection;
 mod store;
 
-use super::collect::Checker;
-use super::implicit::Binding;
+use super::{collect::Checker, implicit::Binding, stmt::IfParts};
 use super::fx::*;
 use super::safety_defer::{merge_ret_snap, new_sctx};
 use super::lambda::{is_par_mod, send_container_args};
 use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
-use super::stmt::IfParts;
 use super::*;
 
 struct LoopParts<'b> {
@@ -66,7 +64,7 @@ impl Checker<'_> {
             let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod));
             if init.is_none() {
                 if has_nonnull_default(&self.types, self.mod_meta(), gt, &mut Vec::new()) {
-                    self.diags.error("E133", gspan, format!("uninitialized global '{gname}' contains non-null pointer, interface, or fn pointer '{}'", self.types.display(gt)));
+                    self.emit_e133(gspan, "global", &gname, gt);
                 } else if self.ty_has_no_empty(gmod, gt, &mut Vec::new()) {
                     self.diags.error("E105", gspan, format!("uninitialized global '{gname}' contains resource handle '{}'", self.types.display(gt)));
                 }
@@ -231,21 +229,21 @@ impl Checker<'_> {
             Stmt::DeclVar { name, value, .. } => {
                 let vt = self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY);
                 if vt != NO_TY { *fe = fe.saturating_add(self.types.layout(vt).size.max(1)); }
-                let (mut esc, pa, own) = match value {
-                    Some(v) => {
-                        let pa = self.is_param_alias_expr(arena, *v, sum, sc, st);
-                        self.move_views(sc, st, *v, vt, (2, sid.0), name);
-                        self.check_const_value(arena, *v, Some(vt), sum, sc); let e = self.safety_expr(arena, *v, sum, sc, st, Dest::Move);
-                        let o = self.binding_owners(arena, *v, vt, sum, sc, st);
-                        (e, pa, o)
+                let (mut esc, pa, own) = if let Some(v) = value {
+                    let pa = self.is_param_alias_expr(arena, *v, sum, sc, st);
+                    self.move_views(sc, st, *v, vt, (2, sid.0), name);
+                    self.check_const_value(arena, *v, Some(vt), sum, sc);
+                    if name != "_" { self.check_temporary_view(arena, *v, sum, sc); }
+                    let e = self.safety_expr(arena, *v, sum, sc, st, Dest::Move);
+                    (e, pa, self.binding_owners(arena, *v, vt, sum, sc, st))
+                } else {
+                    if !sc.in_trust && !sc.fn_has_mem && vt != NO_TY && self.check_nonnull_ty(vt) {
+                        self.emit_e133(span, "variable", name, vt);
                     }
-                    None => {
-                        if !sc.in_trust && !sc.fn_has_mem && vt != NO_TY && has_nonnull_default(&self.types, self.mod_meta(), vt, &mut Vec::new()) { self.diags.error("E133", span, format!("uninitialized variable '{name}' contains non-null pointer, interface, or fn pointer '{}'", self.types.display(vt))); }
-                        (false, false, Default::default())
-                    }
+                    (false, false, Default::default())
                 };
                 if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc); }
-                let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc);
+                let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc, st);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
                 st.bind(vid, esc, pa, own); self.note_const_view(vid, vt, st);
@@ -257,7 +255,7 @@ impl Checker<'_> {
                 self.move_views(sc, st, *value, self.expr_ty[value.0 as usize], (3, sid.0), name);
                 self.check_const_value(arena, *value, self.stmt_var_ty.get(&sid).copied(), sum, sc); let esc = self.safety_expr(arena, *value, sum, sc, st, Dest::Move);
                 let own = self.expr_owners(arena, *value, sum, sc, st);
-                let vid = self.def_local(arena, (3, sid.0), name, Some(*value), sum, sc);
+                let vid = self.def_local(arena, (3, sid.0), name, Some(*value), sum, sc, st);
                 if let Some(&vt) = self.stmt_var_ty.get(&sid) { self.check_chan_send(vt, span, sc); }
                 st.bind(vid, esc, pa, own);
                 self.bind_checked_value(arena, vid, *value, sum, sc, st);
@@ -347,6 +345,7 @@ impl Checker<'_> {
         }
         let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
         let (te, tt) = (arena.get_expr(target).0, self.expr_ty[target.0 as usize]);
+        if op == AssignOp::Set && matches!(te, Expr::Deref(_)) { self.plan_deref(arena, target, sc, sum); }
         let mut incoming = Vec::new();
         if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) {
             match sc.lookup(name) {
@@ -356,7 +355,10 @@ impl Checker<'_> {
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
             else if op == AssignOp::Set { Dest::Move } else { Dest::Read };
-        if op == AssignOp::Set && dest != Dest::Discard { self.check_const_value(arena, value, Some(tt), sum, sc); }
+        if dest == Dest::Move {
+            self.check_const_value(arena, value, Some(tt), sum, sc);
+            self.check_temporary_view(arena, value, sum, sc);
+        }
         let mut val_esc = if indexed && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
             else { self.safety_expr(arena, value, sum, sc, st, dest) };
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
@@ -376,7 +378,7 @@ impl Checker<'_> {
                 }
                 None => {
                     if tt != NO_TY { *fe = fe.saturating_add(self.types.layout(tt).size.max(1)); }
-                    let v = self.def_local(arena, (1, sid.0), n, Some(value), sum, sc);
+                    let v = self.def_local(arena, (1, sid.0), n, Some(value), sum, sc, st);
                     self.track_local(sc, st, sum, Binding::Local(sid, 0), v, tt, span, true);
                     v
                 }
@@ -433,13 +435,12 @@ impl Checker<'_> {
             let mark = sc.match_owners.len();
             sc.scopes.push(FxMap::default());
             if let Some(name) = bind {
-                let (v, owners) = self.bind_condition(arena, cond, name, sum, sc, &mut arm);
-                arm.bind(v, escaped, alias, owners);
+                let v = self.bind_condition(arena, cond, (name, escaped, alias), sum, sc, &mut arm);
                 self.note_const_view(v, self.expr_ty[cond.0 as usize], &mut arm);
             }
             sc.ret_snap = None;
             let out = if has_else { dest } else { Dest::Statement };
-            esc |= self.safety_block(arena, body, sum, sc, &mut arm, out, fe) && has_else;
+            esc |= self.safety_arm(arena, body, sum, sc, &mut arm, out, fe) && has_else;
             if out == Dest::Return && !arm.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
             sc.scopes.pop();
             sc.match_owners.truncate(mark);
@@ -452,7 +453,7 @@ impl Checker<'_> {
         }
         if has_else {
             sc.ret_snap = None;
-            esc |= self.safety_block(arena, p.else_body, sum, sc, &mut cur, dest, fe);
+            esc |= self.safety_arm(arena, p.else_body, sum, sc, &mut cur, dest, fe);
             if dest == Dest::Return && !cur.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
         }
         if dest == Dest::Return { sc.ret_snap = rsnap; }
@@ -478,7 +479,7 @@ impl Checker<'_> {
             let mark = sc.match_owners.len();
             self.bind_pat(arena, (scrut, i), a, st_ty, sum, sc, &mut sa, se, spa, &sown, root);
             sc.ret_snap = None;
-            esc |= self.safety_block(arena, &a.body, sum, sc, &mut sa, dest, fe);
+            esc |= self.safety_arm(arena, &a.body, sum, sc, &mut sa, dest, fe);
             if dest == Dest::Return && !sa.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
             sc.match_owners.truncate(mark);
             sc.scopes.pop();

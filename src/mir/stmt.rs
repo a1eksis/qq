@@ -245,8 +245,8 @@ impl Lowerer<'_> {
                 }
             } else if self.late_address(target, false) {
                 if let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) && let Some(addr) = self.lvalue_ok(target) { self.store_after_drop(sid, addr, cv, tt); }
-            } else if let Some(addr) = self.lvalue_ok(target) && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) {
-                self.store_after_drop(sid, addr, cv, tt);
+            } else {
+                self.store_reserved(sid, target, value);
             }
             return;
         }
@@ -281,7 +281,7 @@ impl Lowerer<'_> {
         match self.c.program.arena.get_expr(id).0 {
             Expr::Index { .. } => false,
             Expr::Slice { .. } | Expr::Call { .. } => true,
-            Expr::Deref(p) => self.late_address(*p, true),
+            Expr::Deref(p) => !self.deref_receiver(*p) && self.late_address(*p, true),
             Expr::Field { base, .. } => self.late_address(*base, ptr || matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. })),
             Expr::Cast { inner, .. } => self.late_address(*inner, ptr),
             _ => ptr,

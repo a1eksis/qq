@@ -24,48 +24,63 @@ const _TWO_OVER_PI uint[20] = [
  0x3d0739f78a5292ea,0x6bfb5fb11f8d5d08,0x56033046fc7b6bab
 ]
 
+/// Returns the smaller unsigned integer.
 min_u(a,b uint) uint: if a<b: a else: b
+/// Returns the larger unsigned integer.
 max_u(a,b uint) uint: if a>b: a else: b
+/// Clamps `x` to the inclusive interval from `lo` to `hi`.
 clamp_u(x,lo,hi uint) uint: min_u(max_u(x,lo),hi)
+/// Clamps an unsigned value to both bounds, just like `clamp_u`.
 clamp_u64(x,lo,hi uint) uint: clamp_u(x,lo,hi)
+/// Returns the smaller signed integer.
 min_i(a,b int) int: if a<b: a else: b
+/// Returns the larger signed integer.
 max_i(a,b int) int: if a>b: a else: b
+/// Clamps `x` to the inclusive signed interval from `lo` to `hi`.
 clamp_i(x,lo,hi int) int: min_i(max_i(x,lo),hi)
+/// Clamps a signed value to both bounds, just like `clamp_i`.
 clamp_i64(x,lo,hi int) int: clamp_i(x,lo,hi)
 /// Unsigned magnitude of signed `x` (safe for `i64::MIN` without overflow).
 abs_i(x int) uint: if x<0: 0-(x as uint) else: x as uint
+/// Returns the unsigned magnitude, even for the minimum signed integer.
 abs_i64(x int) uint: abs_i(x)
-
 /// IEEE-754 bit reinterpretation helpers.
 f64_bits(x f64) uint { u=0; trust { memcpy(&u,&x,8) }; u }
+/// Reinterprets all 64 bits as an IEEE 754 double, preserving the bit pattern.
 f64_from_bits(u uint) f64 { x=0.0; trust { memcpy(&x,&u,8) }; x }
+/// Returns a quiet NaN.
 nan() f64: f64_from_bits(_QNAN)
+/// Returns positive infinity.
 inf() f64: f64_from_bits(_EXP)
-
+/// Tests whether `x` is a NaN, regardless of sign or payload.
 is_nan(x f64) bool { b=f64_bits(x); (b&_EXP)==_EXP&&(b&_MANT)!=0 }
+/// Tests for either positive or negative infinity.
 is_inf(x f64) bool: (f64_bits(x)&0x7fff_ffff_ffff_ffff)==_EXP
+/// Returns true for finite values, including subnormals and signed zero.
 is_finite(x f64) bool: (f64_bits(x)&_EXP)!=_EXP
-
 /// Clears the IEEE-754 sign bit (`abs_f(-0.0) == +0.0`).
 abs_f(x f64) f64: f64_from_bits(f64_bits(x)&0x7fff_ffff_ffff_ffff)
+/// Clears the sign bit, mapping negative zero to positive zero.
 abs(x f64) f64: abs_f(x)
+/// Combines the magnitude of `x` with the sign bit of `y`.
 copysign(x,y f64) f64: f64_from_bits((f64_bits(x)&0x7fff_ffff_ffff_ffff)|(f64_bits(y)&_SIGN))
-
 /// IEEE-754 `fmin`/`fmax` (returns non-NaN operand if one is NaN; orders `-0.0 < +0.0`).
 min_f(a,b f64) f64: if a>b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)|f64_bits(b)) else: a
+/// Returns the larger value, preferring positive zero and ignoring a single NaN.
 max_f(a,b f64) f64: if a<b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)&f64_bits(b)) else: a
+/// Clamps `x` to the inclusive bounds and preserves a NaN input.
 clamp_f(x,lo,hi f64) f64: if is_nan(x): x else: min_f(max_f(x,lo),hi)
-
 /// Bit-exact IEEE-754 rounding (`trunc`, `floor`, `ceil`, `round` half-away-from-zero).
 trunc(x f64) f64:
  b=f64_bits(x); e=(b>>52)&0x7ff
  if e>=1075: return x
  if e<1023: return f64_from_bits(b&_SIGN)
  f64_from_bits(b&(~((1<<(1075-e))-1)))
-
+/// Rounds down to an integer, preserving signed zero.
 floor(x f64) f64 { t=trunc(x); if t>x: t-1 else: t }
+/// Rounds up to an integer, preserving signed zero.
 ceil(x f64) f64 { t=trunc(x); if t<x: t+1 else: t }
-
+/// Rounds to the nearest integer, with ties away from zero.
 round(x f64) f64:
  b=f64_bits(x); e=(b>>52)&0x7ff
  if e>=1075: return x
@@ -73,7 +88,6 @@ round(x f64) f64:
  if e==1022: return copysign(1,x)
  half=1<<(1074-e)
  f64_from_bits((b+half)&(~((half<<1)-1)))
-
 /// Correctly-rounded IEEE-754 square root (0.5-ULP RNE; preserves `-0.0`, canonical qNaN, subnormals).
 sqrt(x f64) f64:
  b=f64_bits(x)
@@ -88,10 +102,8 @@ sqrt(x f64) f64:
  while true { hi=umulh(q,q); if hi>nhi||(hi==nhi&&q*q>nlo): q-=1 else: break }
  while true { p=q+1; hi=umulh(p,p); if hi<nhi||(hi==nhi&&p*p<=nlo): q=p else: break }
  f64_from_bits((((eb+971)>>1)<<52)|(((q+1)>>1)&_MANT))
-
 /// Correctly-rounded IEEE-754 single-precision square root (zero double-rounding: 2*24+2 <= 53).
 sqrt_f32(x f32) f32: sqrt(x as f64) as f32
-
 /// Natural exponential `e^(hi + lo)` with a small correction in `lo`.
 _exp2(hi,lo f64) f64:
  if hi!=hi: return hi
@@ -114,7 +126,6 @@ _exp2(hi,lo f64) f64:
  // Split the scale into two normal factors to round subnormals only once.
  if k==1024: return (y+y)*f64_from_bits(2046<<52)
  y*f64_from_bits(((k+2045) as uint)<<52)*f64_from_bits(1<<52)
-
 /// Natural exponential `e^x`.
 exp(x f64) f64:
  if x!=x: return x
@@ -178,7 +189,6 @@ _pow_finite(bx,uy uint,y f64) f64:
  p1=y*hi
  e1=((yh*hi-p1)+yl*hi)+y*low
  _exp2(p1,e1)
-
 /// Natural logarithm `ln(x)` (IEEE-754 edge cases + subnormals + `1e300`/`1e-300`).
 ln(x f64) f64:
  if x!=x: return x
@@ -200,7 +210,6 @@ ln(x f64) f64:
  hi+lo
 
 _is_odd_int(y f64) bool { ay=abs_f(y); trunc(ay)==ay&&ay<9007199254740992&&((ay as uint)&1)==1 }
-
 /// IEEE-754 `pow(x, y)` covering all special cases (NaN, `+-Inf`, `+-0.0`, negative bases).
 pow(x,y f64) f64:
  if y==0||x==1: return 1
@@ -278,7 +287,7 @@ _cos_k(r f64) f64:
  pe=((-1.0/87178291200*s2-1.0/3628800)*s2-1.0/720)*s2-0.5
  po=((1.0/20922789888000*s2+1.0/479001600)*s2+1.0/40320)*s2+1.0/24
  1+s*(pe+s*po)
-
+/// Returns the sine of an angle in radians, or NaN for a nonfinite input.
 sin(x f64) f64:
  if x-x!=0: return nan()
  if x==0: return x
@@ -292,7 +301,7 @@ sin(x f64) f64:
  else { q,r=_trig_red_big(x,ax) }
  v=if (q&1)==0: _sin_k(r) else: _cos_k(r)
  if q<2: v else: -v
-
+/// Returns the cosine of an angle in radians, or NaN for a nonfinite input.
 cos(x f64) f64:
  if x-x!=0: return nan()
  if x==0: return 1
@@ -306,7 +315,6 @@ cos(x f64) f64:
  else { q,r=_trig_red_big(x,ax) }
  v=if (q&1)==0: _cos_k(r) else: _sin_k(r)
  if ((q+1)&2)==0: v else: -v
-
 /// Tangent `tan(x)` with IEEE-754 edge cases (`±0.0`, `±Inf`/`NaN` -> `NaN`) and Payne-Hanek reduction.
 tan(x f64) f64:
  if x-x!=0: return nan()
@@ -317,7 +325,6 @@ tan(x f64) f64:
  b=(((t-990)*t+135135)*t-4729725)*t+34459425
  d=1-t*(a/b)
  if (q&1)==0: r/d else: -d/r
-
 /// Overflow- and underflow-safe Euclidean distance `sqrt(x^2 + y^2)` (IEEE-754: `hypot(±Inf, NaN) == +Inf`).
 hypot(x,y f64) f64:
  a=f64_bits(x)&~_SIGN; b=f64_bits(y)&~_SIGN
@@ -335,7 +342,7 @@ hypot(x,y f64) f64:
  if shift!=0: low|=top<<(64-shift)
  norm=h*sqrt(1+r*r)
  if (top>>shift)>target||((top>>shift)==target&&low>=p*q): inf() elif is_inf(norm): f64_from_bits(_EXP-1) else: norm
-
+/// Returns the principal arctangent in radians between `-π/2` and `π/2`.
 atan(x f64) f64:
  if x!=x||x==0: return x
  ax=abs_f(x)
@@ -350,7 +357,7 @@ atan(x f64) f64:
  if sh: res+=0.52359877559829887308
  if gt1: res=1.57079632679489661923-res
  copysign(res,x)
-
+/// Returns the angle of `(x, y)` in radians from `-π` to `π`, using both signs to select the quadrant.
 atan2(y,x f64) f64:
  if y!=y||x!=x: return nan()
  if y==0:
@@ -364,13 +371,13 @@ atan2(y,x f64) f64:
  if ax>1.7976931348623157e308: return copysign(if x>0: 0 else: PI,y)
  r=atan(ay/ax)
  copysign(if x>0: r else: PI-r,y)
-
 /// True iff `x` is a non-zero power of two.
 is_pow2(x uint) bool: x!=0&&(x&(x-1))==0
 /// Smallest power of two >= `x` (returns `1` for `0`, `0` if `x > 2^63`).
 next_pow2(x uint) uint { if x<=1: return 1; if x>0x8000_0000_0000_0000: return 0; v=x-1; v|=v>>1; v|=v>>2; v|=v>>4; v|=v>>8; v|=v>>16; v|=v>>32; v+1 }
 /// Rotate `x` left/right by `k & 63` bits (shift-safe for `k == 0` and `k >= 64`).
 rotl(x,k uint) uint: (x<<(k&63))|(x>>((0-k)&63))
+/// Rotates `x` right by `k % 64` bit positions.
 rotr(x,k uint) uint: (x>>(k&63))|(x<<((0-k)&63))
 /// Number of set bits in `x` (branchless SWAR parallel popcount).
 popcnt(x uint) uint:
@@ -379,6 +386,7 @@ popcnt(x uint) uint:
  (((v+(v>>4))&0x0f0f_0f0f_0f0f_0f0f)*0x0101_0101_0101_0101)>>56
 /// Count leading/trailing zero bits in `x` (`clz(0) == ctz(0) == 64`).
 clz(x uint) uint { v=x; v|=v>>1; v|=v>>2; v|=v>>4; v|=v>>8; v|=v>>16; v|=v>>32; 64-popcnt(v) }
+/// Counts trailing zero bits, returning 64 for zero.
 ctz(x uint) uint: popcnt((x&(0-x))-1)
 /// Floor base-2 logarithm of `x` (returns `0` for `x == 0`).
 ilog2(x uint) uint: if x==0: 0 else: 63-clz(x)
@@ -386,6 +394,7 @@ ilog2(x uint) uint: if x==0: 0 else: 63-clz(x)
 pow_u64(base,exp uint) uint { acc=1; b=base; e=exp; while e>0 { if (e&1)!=0: acc*=b; b*=b; e>>=1 }; acc }
 /// Greatest common divisor (Euclidean) and overflow-reduced LCM.
 gcd(a,b uint) uint { x=a; y=b; while y!=0 { t=x%y; x=y; y=t }; x }
+/// Returns the least common multiple, zero if either input is zero. The final product can wrap.
 lcm(a,b uint) uint { if a==0||b==0: return 0; g=gcd(a,b); if g==0: 0 else: (a/g)*b }
 
 test "math basics and bitwise":

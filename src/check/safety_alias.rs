@@ -35,12 +35,6 @@ pub(super) struct Range {
 }
 
 impl Range {
-    // On entry to the callee this slice has passed its own lo <= hi check.
-    fn between(self, a: Self, b: Self) -> bool {
-        (a.hi.at_most(self.lo) && self.hi.at_most(b.lo))
-            || (b.hi.at_most(self.lo) && self.hi.at_most(a.lo))
-    }
-
     fn separate(self, other: Self) -> bool {
         self.root == other.root && (self.lo == self.hi || other.lo == other.hi
             || self.hi.at_most(other.lo) || other.hi.at_most(self.lo))
@@ -55,6 +49,14 @@ impl Range {
 pub(super) struct Splits {
     named: Vec<(VarId, Range)>,
     addressed: Vec<VarId>,
+}
+
+impl SCtx {
+    pub(super) fn forget_views(&mut self, v: VarId) {
+        self.splits.forget(v);
+        self.auto.string_records.remove(&v);
+        self.auto.guard_views.retain(|&(p, g)| p != v && g != v);
+    }
 }
 
 impl Splits {
@@ -76,18 +78,24 @@ impl Splits {
 }
 
 impl Checker<'_> {
-    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>) -> bool {
+    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<bool>) -> bool {
         if sc.splits.named.len() < 2 { return false; }
         let (Some(x), Some(y)) = (sc.splits.get(a), sc.splits.get(b)) else { return false };
         sc.auto.proof_uses += 1;
         if x.separate(y) { return true; }
-        // Only this call's live arguments can witness the middle range.
+        // Only live views passed together in this call can witness a chain.
         let Some(ctx) = via else { return false };
         if sc.in_trust || x.root != y.root || sc.splits.named.len() < 3 { return false; }
         let call = ExprId(key ^ (1 << 30));
         let Some((Expr::Call { args, .. }, _)) = ctx.0.exprs.get(call.0 as usize) else { return false };
-        if args.len() != 3 { return false; }
-        let (mut i, mut j) = (3, 3);
+        let n = args.len();
+        if !(3..64).contains(&n) { return false; }
+        let offset = match self.expr_res.get(&call) {
+            Some(ExprRes::Fn(_)) => 0,
+            Some(ExprRes::MethodCall { .. }) => 1,
+            _ => return false,
+        };
+        let (mut i, mut j) = (n, n);
         for (k, arg) in args.iter().enumerate() {
             let Some(ExprRes::Local(n)) = self.expr_res.get(&arg.value) else { return false };
             let Some(v) = sc.lookup(n) else { return false };
@@ -95,7 +103,7 @@ impl Checker<'_> {
             if v == a { i = k; }
             if v == b { j = k; }
         }
-        i < 3 && j < 3 && self.sibling_args(ctx, sc, call, i, j)
+        i < n && j < n && self.sibling_args(ctx, sc, call, i + offset, j + offset, chain)
     }
 }
 
@@ -237,7 +245,7 @@ impl Checker<'_> {
             v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
         ) {
             let msg = format!("cannot mutate '{}' while iterating over it", sc.name_of(owner));
-            self.emit_e130(sc, key, span, msg, None);
+            self.emit_e130(sc, key, span, msg, None, None);
         }
     }
 
@@ -279,14 +287,15 @@ impl Checker<'_> {
     }
 
     // Compound assignment and increment change the local. Passing a slice by value does not.
-    pub(super) fn retire_split(&self, sc: &mut SCtx, target: ExprId) {
-        if !sc.splits.named.is_empty() && let Some(ExprRes::Local(n)) = self.expr_res.get(&target)
-            && let Some(v) = sc.lookup(n) { sc.splits.forget(v); }
+    pub(super) fn retire_views(&self, sc: &mut SCtx, target: ExprId) {
+        if sc.splits.named.is_empty() && sc.auto.guard_views.is_empty() && sc.auto.string_records.is_empty() { return; }
+        if let Some(ExprRes::Local(n)) = self.expr_res.get(&target)
+            && let Some(v) = sc.lookup(n) { sc.forget_views(v); }
     }
 
     pub(super) fn take_local_address(&self, sc: &mut SCtx, v: VarId, ty: TyId) {
         sc.auto.pointees.remove(&v);
-        sc.splits.forget(v);
+        sc.forget_views(v);
         if ty != NO_TY && matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes | Ty::Int { bits: 64, signed: false })
             && !sc.splits.addressed.contains(&v) { sc.splits.addressed.push(v); }
     }
@@ -330,14 +339,34 @@ impl Checker<'_> {
         self.slice_bounds(arena, sc, id, dynamic)
     }
 
-    // The checked middle slice proves the two outer slices disjoint in any argument order.
-    fn three_slices(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> bool {
-        let [a, b, c] = args else { return false };
-        let span = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, true);
-        let (Some(x), Some(y), Some(z)) = (span(a), span(b), span(c)) else { return false };
-        if x.root != y.root || x.root != z.root { return false; }
-        if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v) || z.touches(v)) { return false; }
-        if !(x.between(y, z) || y.between(x, z) || z.between(x, y)) { return false; }
+    // Each slice checks lo <= hi before the call. A path therefore proves the
+    // first slice ends before the last begins, regardless of argument order.
+    fn slice_chain(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> bool {
+        let n = args.len();
+        if !(3..64).contains(&n) { return false; }
+        let mut spans: Vec<Range> = Vec::with_capacity(n);
+        for arg in args {
+            let Some(r) = self.slice_arg(arena, sc, arg.value, true) else { return false };
+            if spans.first().is_some_and(|s| s.root != r.root) || sc.splits.addressed.iter().any(|&v| r.touches(v)) { return false; }
+            spans.push(r);
+        }
+        let mut before = [0u64; 64];
+        for (i, a) in spans.iter().enumerate() {
+            for (j, b) in spans.iter().enumerate() {
+                if a.hi.at_most(b.lo) { before[i] |= 1 << j; }
+            }
+        }
+        for k in 0..n {
+            let next = before[k];
+            for row in &mut before[..n] {
+                if *row & (1 << k) != 0 { *row |= next; }
+            }
+        }
+        for i in 0..n {
+            for j in 0..i {
+                if before[i] & (1 << j) == 0 && before[j] & (1 << i) == 0 { return false; }
+            }
+        }
         sc.auto.proof_uses += 1;
         true
     }
@@ -369,9 +398,19 @@ impl Checker<'_> {
         for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm)); }
     }
 
-    fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, receiver: bool, arena_slot: bool) -> Operand {
+    #[allow(clippy::too_many_arguments)]
+    fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, receiver: bool, arena_slot: bool, known: bool) -> Operand {
         let mut arg = Operand { arena_slot, ..Operand::default() };
-        if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
+        // A write through a view record needs exclusive access to the slots,
+        // while their existing string data still conflicts with another writer.
+        if known && mutable && self.writes_view_record(sum, st, id)
+            && let Some(v) = self.local_root_vid(arena, id, sc) && let Some(owners) = st.borrows.get(&v) {
+            self.push_keys(arena, id, true, sc, st, &mut arg.borrows);
+            for &o in owners {
+                let exclusive = o == v || !st.inherited.contains(&(v, o));
+                arg.borrows.push((format!("#{o}"), sc.name_of(o).into(), String::new(), exclusive));
+            }
+        } else if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
         else { self.push_arg_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
         arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {
@@ -387,7 +426,7 @@ impl Checker<'_> {
             if literal(ctx.0, e) { continue; }
             let ty = self.expr_ty[e.0 as usize];
             let mutable = ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new());
-            groups.push(self.alias_operand(ctx, sc, e, mutable, false, false));
+            groups.push(self.alias_operand(ctx, sc, e, mutable, false, false, false));
         }
         self.report_aliasing(id, &groups, None, sc, span);
     }
@@ -405,8 +444,10 @@ impl Checker<'_> {
         let n = args.len() + usize::from(recv.is_some() || implicit.is_some());
         if n < 2 || (n == 2 && args.iter().any(|a| literal(arena, a.value))) { return; }
         let mut groups = Vec::with_capacity(n);
+        let known = matches!(res, Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. }))
+            || matches!(res, None | Some(ExprRes::Local(_))) && self.known_fn(callee, args.len()).is_some();
         if let Some((r, rm, slot)) = recv {
-            groups.push(self.alias_operand(ctx, sc, r, rm, true, slot));
+            groups.push(self.alias_operand(ctx, sc, r, rm, true, slot, known));
         } else if let Some((place, arena_slot)) = implicit {
             groups.push(Operand { borrows: vec![place], arena_slot, ..Operand::default() });
         }
@@ -418,7 +459,7 @@ impl Checker<'_> {
             let aslot = matches!(res, Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if !sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value));
             // A callee may close a transferred owner while reading another argument.
             let exclusive = self.call_arg_is_mut(callee, res, pi) || sum.is_owning_expr(&self.types, &self.expr_ty, a.value);
-            let mut group = self.alias_operand(ctx, sc, a.value, exclusive, false, aslot);
+            let mut group = self.alias_operand(ctx, sc, a.value, exclusive, false, aslot, known);
             if self.call_array_view(a.value, callee, res, pi) {
                 self.push_keys(arena, a.value, exclusive, sc, st, &mut group.borrows);
             }
@@ -429,6 +470,7 @@ impl Checker<'_> {
 
     fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, sc: &mut SCtx, span: Span) {
         if groups.len() < 2 || !groups.iter().any(|g| !g.mutations.is_empty() || g.borrows.iter().any(|b| b.3)) { return; }
+        let mut chain = None;
         for (i, a) in groups.iter().enumerate() {
             if a.borrows.is_empty() && a.arenas.is_empty() && a.reads.is_empty() { continue; }
             for (j, b) in groups.iter().enumerate() {
@@ -436,7 +478,7 @@ impl Checker<'_> {
                 let mut hit = None;
                 if i < j {
                     hit = a.borrows.iter().find_map(|(r, name, p, m)| b.conflicts(r, p, *m).then_some(name));
-                    if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j)) { hit = None; }
+                    if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain)) { hit = None; }
                 }
                 if hit.is_none() && !b.arena_slot {
                     hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, false).then_some(name));

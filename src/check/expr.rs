@@ -108,7 +108,7 @@ impl Checker<'_> {
                 else if self.cast_needs_mem(arena, ctx, *inner, it, tt) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 tt
             }
-            Expr::StructLit { ty, fields } => self.check_struct_lit(arena, ctx, ty.as_ref(), fields, expected, span),
+            Expr::StructLit { ty, fields } => self.check_struct_lit(arena, ctx, ty.as_ref(), fields, expected, id),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
                 let p = IfParts { cond_bind, cond: *cond, then_body, elifs, else_body };
                 let r = self.check_if(arena, ctx, &p, expected, None);
@@ -186,6 +186,7 @@ impl Checker<'_> {
             }
             Expr::AddrOf(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
+                self.retire_local_fn(arena, ctx, *inner);
                 let is_c = self.is_const_lvalue(arena, ctx, *inner);
                 if !is_c { self.check_std_field_write(arena, ctx, *inner); }
                 if self.is_packed_unaligned_field(arena, *inner) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
@@ -381,7 +382,8 @@ impl Checker<'_> {
         self.failed_projection(ctx, bt)
     }
 
-    fn check_struct_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, ty: Option<&TypeExpr>, fields: &[LitField], expected: Option<TyId>, span: Span) -> TyId {
+    fn check_struct_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, ty: Option<&TypeExpr>, fields: &[LitField], expected: Option<TyId>, id: ExprId) -> TyId {
+        let span = arena.get_expr(id).1;
         if matches!(ty, Some(TypeExpr::Tuple(v)) if v.is_empty()) {
             return self.check_tuple_lit(arena, ctx, fields, expected, span);
         }
@@ -391,8 +393,12 @@ impl Checker<'_> {
         };
         let Ty::Struct(sid) = *self.types.get(st) else {
             // Keep checking field values without reporting a missing context at every nested literal.
+            let before = self.diags.items.len();
             for lf in fields { self.check_expr(arena, ctx, lf.value, Some(self.types.error)); }
             if ctx.report && (st != self.types.error || (ty.is_none() && expected.is_none())) {
+                if ty.is_none() && expected.is_none() && before == self.diags.items.len() && self.if_block_error(arena, id, fields) {
+                    return self.types.error;
+                }
                 self.diags.error("E116", span, "struct literal requires a struct type");
             }
             return self.types.error;

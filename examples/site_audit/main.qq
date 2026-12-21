@@ -1,0 +1,204 @@
+/// Multi-module Site & Protocol Auditor CLI (`examples/site_audit/`).
+/// Audits YAML policies, XML sitemaps, HTML pages, and binary RFC 1035 DNS wire
+/// responses, then renders summary, JSON, SVG, or HTML dashboard reports.
+/// Zero `trust`, zero `uses mem`.
+///
+/// Try:
+///   qq run examples/site_audit/main.qq
+///   qq run examples/site_audit/main.qq -- --format json
+///   qq run examples/site_audit/main.qq -- --format html --out /tmp/audit.html
+
+import std/fs
+import std/str
+import std/vec
+
+const DEFAULT_POLICY_YAML = "---\n# Site & protocol audit policy (YAML 1.2)\nsite:\n  domain: acme.example\nlimits:\n  max_latency_ms: 180\n  max_page_bytes: 8192\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: [A, AAAA, MX, TXT]\nhtml_defaults: &html_strict\n  require_title: true\n  require_meta_desc: true\n  require_img_alt: true\nhtml: *html_strict\nsitemap:\n  required_paths:\n    - /\n    - /docs\n    - /pricing\n    - /status\n"
+
+const DEFAULT_SITEMAP_XML = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://acme.example/</loc><priority>1.0</priority></url>\n  <url><loc>https://acme.example/docs?ref=nav&amp;v=2</loc><priority>0.9</priority></url>\n  <url><loc>https://acme.example/pricing</loc><priority>0.8</priority></url>\n  <url><loc>https://acme.example/status</loc><priority>0.7</priority></url>\n</urlset>\n"
+
+const _PAGE_HOME = "<!DOCTYPE html><html><head><title>Acme Cloud — Home</title><meta name=\"description\" content=\"Fast, audited web infrastructure.\"></head><body><h1>Acme Cloud</h1><nav><a href=\"/docs\">Docs</a> <a href=\"/pricing\">Pricing</a> <a href=\"/status\">Status</a></nav><img src=\"/hero.png\" alt=\"Acme cloud network diagram\"><form action=\"/search\"><input type=\"search\" name=\"q\"><input type=\"submit\" value=\"Go\"></form></body></html>"
+
+const _PAGE_DOCS = "<!DOCTYPE html><html><head><title>Acme Docs &amp; API Reference</title><meta name=\"description\" content=\"API guides and protocol specifications.\"></head><body><h1>Documentation</h1><h2>Quickstart</h2><p>Explore <a href=\"/\">Home</a>, <a href=\"/status\">Service Status</a>, or <a href=\"https://acme.example/docs?tab=api&amp;v=2\">API Reference</a>.</p><img src=\"/arch.png\" alt=\"Service architecture\"></body></html>"
+
+const _PAGE_PRICING = "<!DOCTYPE html><html><head><title>Acme Pricing</title></head><body><h1>Plans &amp; Pricing</h1><p>Compare tiers or check <a href=\"/docs\">Docs</a> and <a href=\"/legacy-plan\">Legacy Plan</a>.</p><img src=\"/tiers.png\"><form action=\"/signup\"><input type=\"email\"><input type=\"submit\" value=\"Start\"></form></body></html>"
+
+const _PAGE_STATUS = "<!DOCTYPE html><html><head><title>Acme Status</title><meta name=\"description\" content=\"Live uptime and latency status.\"></head><body><h1>All Systems Operational</h1><p><a href=\"/\">Home</a> | <a href=\"/docs\">Docs</a></p></body></html>"
+
+enum _Format: summary, json_, html_, svg_
+
+struct _CliOpts:
+ fmt _Format
+ show_help bool
+ out_path, policy_path, sitemap_path str
+ page_specs vec.Vec<str>
+
+/// Builds the 4 realistic embedded HTML page fixtures with deterministic latency samples.
+build_default_pages() vec.Vec<audit.PageInput> uses alloc:
+ ps = vec.with_cap<audit.PageInput>(4)
+ ps.push(audit.page_input("/", _PAGE_HOME, 48))
+ ps.push(audit.page_input("/docs", _PAGE_DOCS, 92))
+ ps.push(audit.page_input("/pricing", _PAGE_PRICING, 245))
+ ps.push(audit.page_input("/status", _PAGE_STATUS, 118))
+ ps
+
+/// Builds two RFC 1035 binary DNS wire responses (A/AAAA/OPT + compressed CNAME/MX/TXT).
+build_default_dns_packets() vec.Vec<str.Buf>!bad_name|bad_dns uses alloc:
+ pkts = vec.with_cap<str.Buf>(2)
+ pkts.push(audit.encode_address_response(0x2001, "acme.example", "\x5d\xb8\xd8\x22", "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10", 300)?)
+ pkts.push(audit.encode_compressed_zone_response(0x2002, "acme.example", 30, 600, 300)?)
+ pkts
+
+/// Runs the default embedded fixture audit end-to-end.
+run_default_audit() audit.AuditSummary!bad_policy|bad_sitemap|bad_name|bad_dns uses alloc:
+ pages = build_default_pages()
+ dns_bufs = build_default_dns_packets()?
+ dns_views = [dns_bufs[0].as_str(), dns_bufs[1].as_str()]
+ audit.run_audit(DEFAULT_POLICY_YAML, DEFAULT_SITEMAP_XML, pages[..], dns_views)?
+
+_parse_format(s str) ?_Format:
+ match s:
+  "summary": _Format.summary
+  "json": _Format.json_
+  "html": _Format.html_
+  "svg": _Format.svg_
+  _: none
+
+_parse_cli() _CliOpts!bad_cli uses io alloc:
+ opts = _CliOpts{fmt=_Format.summary page_specs=vec.new<str>()}
+ n = args_len()
+ i = 1
+ while i < n:
+  a = arg(i)
+  if a == "-h" || a == "--help" { opts.show_help = true; i++; continue }
+  if a == "--format":
+   if i + 1 >= n { eputs("site_audit: --format requires a value"); fail bad_cli }
+   opts.fmt = _parse_format(arg(i + 1)) else { eputs("site_audit: format must be summary|json|html|svg"); fail bad_cli }
+   i += 2; continue
+  if str.starts_with(a, "--format="):
+   opts.fmt = _parse_format(a[9..]) else { eputs("site_audit: format must be summary|json|html|svg"); fail bad_cli }
+   i++; continue
+  if a == "--out":
+   if i + 1 >= n { eputs("site_audit: --out requires a path"); fail bad_cli }
+   opts.out_path = arg(i + 1); i += 2; continue
+  if str.starts_with(a, "--out=") { opts.out_path = a[6..]; i++; continue }
+  if a == "--policy":
+   if i + 1 >= n { eputs("site_audit: --policy requires a YAML file"); fail bad_cli }
+   opts.policy_path = arg(i + 1); i += 2; continue
+  if str.starts_with(a, "--policy=") { opts.policy_path = a[9..]; i++; continue }
+  if a == "--sitemap":
+   if i + 1 >= n { eputs("site_audit: --sitemap requires an XML file"); fail bad_cli }
+   opts.sitemap_path = arg(i + 1); i += 2; continue
+  if str.starts_with(a, "--sitemap=") { opts.sitemap_path = a[10..]; i++; continue }
+  if a == "--page":
+   if i + 1 >= n { eputs("site_audit: --page requires a file or /path=file"); fail bad_cli }
+   opts.page_specs.push(arg(i + 1)); i += 2; continue
+  if str.starts_with(a, "--page=") { opts.page_specs.push(a[7..]); i++; continue }
+  eputs(f"site_audit: unknown argument: {a}")
+  fail bad_cli
+ opts
+
+_derive_page_path(file_path str) str.Buf uses alloc:
+ base = if pair = str.rsplit_once(file_path, "/"): pair.1 else: file_path
+ stem = str.strip_suffix(str.strip_suffix(base, ".html"), ".htm")
+ if stem == "index" || stem.len == 0:
+  b = str.buf_new(); b.push("/"); return b
+ f"/{stem}"
+
+_load_disk_pages(specs const []str) vec.Vec<audit.PageInput>!open|read uses io alloc:
+ pages = vec.with_cap<audit.PageInput>(specs.len)
+ for idx, spec in specs:
+  if pair = str.split_once(spec, "="):
+   url_path, disk_path = pair
+   raw = fs.read_buf(disk_path)?
+   pages.push(audit.page_input(url_path, raw.as_str(), 60 + idx * 15))
+  else:
+   raw = fs.read_buf(spec)?
+   derived = _derive_page_path(spec)
+   pages.push(audit.page_input(derived.as_str(), raw.as_str(), 60 + idx * 15))
+ pages
+
+_render_format(s const *audit.AuditSummary, fmt _Format) str.Buf!bad_tmpl uses alloc:
+ match fmt:
+  _Format.summary: report.render_summary(s)
+  _Format.json_: report.render_json(s)
+  _Format.html_: report.render_html_dashboard(s)?
+  _Format.svg_: report.render_svg_chart(s)
+
+_usage():
+ puts("usage: site_audit [--format summary|json|html|svg] [--out FILE] [--policy YAML] [--sitemap XML] [--page [/route=]HTML]...")
+
+main() int uses io alloc:
+ opts = _parse_cli() !bad_cli: return 2
+ if opts.show_help { _usage(); return 0 }
+ pol_buf = if opts.policy_path.len > 0:
+  fs.read_buf(opts.policy_path) !_: { eputs(f"site_audit: cannot read policy {opts.policy_path}"); return 1 }
+ else: str.buf_new()
+ sm_buf = if opts.sitemap_path.len > 0:
+  fs.read_buf(opts.sitemap_path) !_: { eputs(f"site_audit: cannot read sitemap {opts.sitemap_path}"); return 1 }
+ else: str.buf_new()
+ pol_src = if opts.policy_path.len > 0: pol_buf.as_str() else: DEFAULT_POLICY_YAML
+ sm_src = if opts.sitemap_path.len > 0: sm_buf.as_str() else: DEFAULT_SITEMAP_XML
+ pages = if opts.page_specs.len > 0:
+  _load_disk_pages(opts.page_specs[..]) !_: { eputs("site_audit: cannot read --page input"); return 1 }
+ else: build_default_pages()
+ dns_bufs = build_default_dns_packets() !_: { eputs("site_audit: DNS fixture encode failed"); return 1 }
+ dns_views = [dns_bufs[0].as_str(), dns_bufs[1].as_str()]
+ summary = audit.run_audit(pol_src, sm_src, pages[..], dns_views) !bad_policy: {
+  eputs("site_audit: invalid YAML policy"); return 1
+ } !bad_sitemap: {
+  eputs("site_audit: invalid XML sitemap"); return 1
+ }
+ rendered = _render_format(&summary, opts.fmt) !bad_tmpl: { eputs("site_audit: template render failed"); return 1 }
+ if opts.out_path.len > 0:
+  fs.write_all(opts.out_path, rendered.as_str()) !_: { eputs(f"site_audit: cannot write {opts.out_path}"); return 1 }
+  puts(f"site_audit wrote {rendered.len} bytes to {opts.out_path}")
+  return 0
+ puts(str.strip_suffix(rendered.as_str(), "\n"))
+ 0
+
+test "end-to-end embedded audit produces expected counts, stats, DNS records, and findings":
+ s = run_default_audit()?
+ assert(s.policy.domain.as_str() == "acme.example")
+ assert(s.sitemap.len == 4 && s.pages.len == 4 && s.dns_records.len == 5)
+ assert(s.dns_queries_checked == 2 && s.dns_valid_responses == 2)
+ assert(s.latency.min == 48 && s.latency.p50 == 92 && s.latency.p95 == 245 && s.latency.max == 245)
+ assert(s.pages[0].status_ok && s.pages[1].status_ok && !s.pages[2].status_ok && s.pages[3].status_ok)
+ slow_pages = 0
+ for i in 0..s.pages.len if s.pages[i].latency_ms > s.policy.max_latency_ms: slow_pages++
+ assert(slow_pages == 1 && s.error_count == 1 && s.warn_count == 5 && s.info_count == 0)
+
+test "end-to-end rendering across summary, JSON, SVG, and HTML formats":
+ s = run_default_audit()?
+ sum_out = _render_format(&s, _Format.summary)?
+ js_out = _render_format(&s, _Format.json_)?
+ svg_out = _render_format(&s, _Format.svg_)?
+ html_out = _render_format(&s, _Format.html_)?
+ assert(str.starts_with(sum_out.as_str(), "site_audit ok domain=acme.example pages=4 sitemap=4 dns=5 errors=1 warnings=5 info=0"))
+ assert(str.contains(js_out.as_str(), "\"domain\": \"acme.example\"") && str.contains(js_out.as_str(), "\"broken_link\""))
+ assert(str.starts_with(svg_out.as_str(), "<svg ") && str.contains(svg_out.as_str(), "/pricing"))
+ assert(str.contains(html_out.as_str(), "<!DOCTYPE html>") && str.contains(html_out.as_str(), "<svg ") && str.contains(html_out.as_str(), "Acme Docs &amp; API Reference"))
+
+test "disk loading for custom policy, sitemap, page, and report output file":
+ p_pol = fs.temp_file_path("qq_sa_pol_")?
+ defer: _ = fs.remove(p_pol.as_str())
+ p_sm = fs.temp_file_path("qq_sa_sm_")?
+ defer: _ = fs.remove(p_sm.as_str())
+ p_pg = fs.temp_file_path("qq_sa_pg_")?
+ defer: _ = fs.remove(p_pg.as_str())
+ p_out = fs.temp_file_path("qq_sa_out_")?
+ defer: _ = fs.remove(p_out.as_str())
+ fs.write_all(p_pol.as_str(), "site:\n  domain: disk.example\nlimits:\n  max_latency_ms: 100\n  max_page_bytes: 2048\ndns:\n  min_ttl: 60\n  max_ttl: 3600\n  required_types: []\nsitemap:\n  required_paths: [\"/\"]\n")?
+ fs.write_all(p_sm.as_str(), "<urlset><url><loc>https://disk.example/</loc></url></urlset>")?
+ fs.write_all(p_pg.as_str(), "<html><head><title>Disk Page</title><meta name=\"description\" content=\"ok\"></head><body><h1>OK</h1></body></html>")?
+ spec = f"/={p_pg.as_str()}"
+ specs = [spec.as_str()]
+ pages = _load_disk_pages(specs)?
+ pol_raw = fs.read_buf(p_pol.as_str())?
+ sm_raw = fs.read_buf(p_sm.as_str())?
+ empty_dns str[0] = []
+ s = audit.run_audit(pol_raw.as_str(), sm_raw.as_str(), pages[..], empty_dns[..])?
+ assert(s.policy.domain.as_str() == "disk.example" && s.error_count == 0 && s.warn_count == 0)
+ html_out = _render_format(&s, _Format.html_)?
+ fs.write_all(p_out.as_str(), html_out.as_str())?
+ read_back = fs.read_buf(p_out.as_str())?
+ assert(read_back.as_str() == html_out.as_str() && str.contains(read_back.as_str(), "PASS"))

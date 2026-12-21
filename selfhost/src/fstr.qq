@@ -3,12 +3,7 @@
 import ast.*; import tok.*; import tys.*
 
 const FORMAT_MISMATCH = "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())"
-
-_hex_val(b byte) int:
- if '0' <= b <= '9': return (b - '0') as int
- if 'a' <= b <= 'f': return (b - 'a' + 10) as int
- if 'A' <= b <= 'F': return (b - 'A' + 10) as int
- -1
+const _FMT_CTOR_ERROR = "f-string requires a non-generic, infallible 'str.buf_with_cap(uint) Buf'"
 
 _is_ascii_alnum(b byte) bool: ('0' <= b <= '9') || ('a' <= b <= 'z') || ('A' <= b <= 'Z')
 _is_id_ch(b byte) bool: _is_ascii_alnum(b) || b == '_'
@@ -32,24 +27,27 @@ _split_spec(s str) (str, str):
   i++
  if !(has_m && c_cnt >= 2) && last_c != NO && last_c + 1 < n:
   sp = s[last_c + 1..n]; ok = true
-  for k..sp.len { if !_is_ascii_alnum(sp[k]) { ok = false; break } }
+  for k..sp.len { if !_is_ascii_alnum(sp[k]) && !(k == 0 && sp[k] == '.') { ok = false; break } }
   if ok:
    pre = str.trim(s[..last_c])
    j = pre.len
    while j > 0 && _is_id_ch(pre[j - 1]): j--
    bef = str.trim_right(pre[..j])
    is_catch = j < pre.len && ((bef.len > 0 && bef[bef.len - 1] == '!' && str.trim_right(bef[..bef.len - 1]).len > 0) || _ends_kw(bef, "catch"))
-   if pre.len > 0 && !_ends_kw(pre, "else") && !is_catch: return (pre, sp)
+   if pre.len > 0 && !_ends_kw(pre, "else") && !is_catch: return (s[..last_c], sp)
  (s, "")
 
 parse_fspec(sp str) uint:
  if sp.len == 0: return 0
+ if sp[0] == '.' && (sp.len == 2 || sp.len == 3 && sp[2] == 'f') && '0' <= sp[1] <= '9': return 0x50000 | ((sp[1] - '0') as uint)
  if sp == "x": return 120
  if sp == "c": return 99
+ if sp == "d": return 0x10000
  if sp == "X": return 0x10000 | (2 << 8)
  if sp == "b": return 0x10000 | (3 << 8)
- if sp[0] == '0' && sp.len >= 2:
-  i = 1; w = 0
+ if sp == "o": return 0x10000 | (4 << 8)
+ if sp.len >= 2 && (sp[0] == '0' || sp[sp.len-1] == 'd'):
+  i = 0; w = 0
   while i < sp.len && '0' <= sp[i] <= '9':
    w = w * 10 + ((sp[i] - '0') as uint)
    if w > 64: return 0x20000
@@ -62,65 +60,30 @@ parse_fspec(sp str) uint:
    if ch == 'x': kind = 1
    elif ch == 'X': kind = 2
    elif ch == 'b': kind = 3
+   elif ch == 'o': kind = 4
+   elif ch == 'd': kind = if sp[0] == '0': 0 else: 5
    else: return 0x20000
   return 0x10000 | (kind << 8) | w
  0x20000
 
-fspec_arg(code uint, signed bool) uint: if ((code >> 8) & 255) == 0 && signed: code & 255 else: code & 0xffff
+fspec_arg(code uint) uint: code & 0xffff
 
-pat_range_bounds(pt Pat, signed bool) (uint, uint, uint):
- top = ~0
- if signed:
-  imin = 0x8000000000000000; imax = 0x7fffffffffffffff
-  if !pt.neg && pt.ival > imax: return (0, 0, 0)
-  lo_i = if pt.neg: (if pt.ival >= imin: imin as int else: (0 - pt.ival) as int) else: pt.ival as int
-  if pt.neg2 && pt.ival2 > imin: return (0, 0, 0)
-  hi_clamp = !pt.neg2 && pt.ival2 > imax
-  hi_i = if hi_clamp: imax as int elif pt.neg2: (0 - pt.ival2) as int else: pt.ival2 as int
-  if pt.incl || hi_clamp { if lo_i > hi_i: return (0, 0, 0) }
-  else { if lo_i >= hi_i: return (0, 0, 0); hi_i -= 1 }
-  lo_u = lo_i as uint; span = (hi_i as uint) - lo_u
-  return if span == top: (0, 0, 2) else: (lo_u, span, 1)
- if pt.neg2 && pt.ival2 != 0: return (0, 0, 0)
- lo_u = if pt.neg && pt.ival != 0: 0 else: pt.ival
- hi_u = pt.ival2
- if !pt.incl { if lo_u >= hi_u: return (0, 0, 0); hi_u -= 1 }
- elif lo_u > hi_u: return (0, 0, 0)
- span = hi_u - lo_u
- if span == top: (0, 0, 2) else: (lo_u, span, 1)
-
-_push_lit(ctx *Ctx, lit *str.Buf, pids *Vec<uint>, pstrs *Vec<str>) uses alloc mem:
- if lit.len == 0: return
- s = ctx.sp.dup(lit.as_str())
- pids.push(NO); pstrs.push(s)
- lit.clear()
+// Plain runs live in the source file. Only decoded escapes need pooled bytes.
+_push_lit(p *prs.Parser, lit *str.Buf, tail str) uses alloc mem:
+ s=tail
+ if lit.len>0:
+  lit.push(tail); s=p.ctx.sp.dup(lit.as_str()); lit.clear()
+ if s.len!=0 { p.sc.ids.push(NO); p.sc.strs.push(s) }
 
 parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
  ctx = p.ctx
- pids = vec.new<uint>(); pstrs = vec.new<str>()
- lit = str.buf_new()
+ im=p.sc.ids.len; sm=p.sc.strs.len
+ lit = str.buf_new(); start=0
  n = raw.len; i = 0; at=0; el=ln; ec=col+2
  while i < n:
   b = raw[i]
-  if b == '\\' && i + 1 < n:
-   i++; c = raw[i]
-   if c == 'n' { lit.push_byte('\n'); i++ }
-   elif c == 'r' { lit.push_byte('\r'); i++ }
-   elif c == 't' { lit.push_byte('\t'); i++ }
-   elif c == '0' { lit.push_byte(0); i++ }
-   elif c == '\\' { lit.push_byte('\\'); i++ }
-   elif c == '"' { lit.push_byte('"'); i++ }
-   elif c == '\'' { lit.push_byte('\''); i++ }
-   elif c == 'x' && i + 2 < n:
-    hi = _hex_val(raw[i + 1]); lo = _hex_val(raw[i + 2])
-    if hi >= 0 && lo >= 0 { lit.push_byte(((hi << 4) | lo) as byte); i += 3 }
-    else { err_code(ctx, "E003", p.file, ln, col, "invalid \\x escape in f-string"); lit.push_byte('x'); i++ }
-   else { err_code(ctx, "E003", p.file, ln, col, "unknown escape in f-string"); lit.push_byte(c); i++ }
-  elif b == '{' && i + 1 < n && raw[i + 1] == '{' { lit.push_byte('{'); i += 2 }
-  elif b == '}' && i + 1 < n && raw[i + 1] == '}' { lit.push_byte('}'); i += 2 }
-  elif b == '}' { err_code(ctx, "E010", p.file, ln, col, "unmatched '}' in f-string"); i++ }
-  elif b == '{':
-   _push_lit(ctx, &lit, &pids, &pstrs)
+  if b=='{' && (i+1==n || raw[i+1]!='{'):
+   _push_lit(p, &lit, raw[start..i]); start=n
    i++; es = i; d = 1; q = 0 as byte
    while i < n && d > 0:
     c = raw[i]
@@ -134,7 +97,7 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
     if d > 0: i++
    if d != 0 { err_code(ctx, "E010", p.file, ln, col, "unterminated '{' in f-string"); break }
    while es<i && str.is_space(raw[es]): es++
-   inner=str.trim_right(raw[es..i]); i++
+   inner=str.trim_right(raw[es..i]); i++; start=i
    if inner.len == 0 { err_code(ctx, "E018", p.file, ln, col, "empty interpolation '{}' in f-string"); continue }
    esrc, spec = _split_spec(inner)
    while at<es:
@@ -151,12 +114,28 @@ parse_fstr(p *prs.Parser, raw str, ln, col, base uint) uint uses alloc mem io:
    eid = pexpr.parse_expr(&sub)
    ck = sub.cur().kind
    if ck != TK_EOF && ck != TK_NL: err_code(ctx, "E010", p.file, ln, col, "unexpected trailing tokens in f-string interpolation")
-   pids.push(eid); pstrs.push(if sub.fmt_tail.len > 0: spec else: "")
-  else { lit.push_byte(b); i++ }
- _push_lit(ctx, &lit, &pids, &pstrs)
- ps = ctx.ids.len; for j..pids.len: ctx.ids.push(pids[j])
- ss = ctx.strs.len; for j..pstrs.len: ctx.strs.push(pstrs[j])
- ex = mk_e(EK_FSTR, p.file, ln, col); ex.a = ps; ex.b = ss; ex.c = pids.len
+   p.sc.ids.push(eid); p.sc.strs.push(if sub.fmt_tail.len > 0: spec else: "")
+   continue
+  if b!='{' && b!='}' && (b!='\\' || i+1==n) { i++; continue }
+  lit.push(raw[start..i])
+  if b == '\\':
+   i++; c=raw[i]
+   if v=lex.escape_at(raw,i):
+    lit.push_byte(v)
+    if c=='x': i+=2
+   else:
+    msg=if c=='x' && i+2<n: "invalid \\x escape in f-string" else: "unknown escape in f-string"
+    err_code(ctx,"E003",p.file,ln,col,msg)
+    lit.push_byte(c)
+   i++
+  elif b == '{' { lit.push_byte('{'); i += 2 }
+  elif i + 1 < n && raw[i + 1] == '}' { lit.push_byte('}'); i += 2 }
+  else { err_code(ctx, "E010", p.file, ln, col, "unmatched '}' in f-string"); i++ }
+  start=i
+ _push_lit(p, &lit, raw[start..])
+ ps=prs.commit<uint>(&ctx.ids,&p.sc.ids,im)
+ ss=prs.commit<str>(&ctx.strs,&p.sc.strs,sm)
+ ex = mk_e(EK_FSTR, p.file, ln, col); ex.a = ps.s; ex.b = ss.s; ex.c = ps.n
  add_e(ctx, ex)
 
 parse_tail(p *prs.Parser) prs.Span uses alloc mem io:
@@ -170,6 +149,31 @@ parse_tail(p *prs.Parser) prs.Span uses alloc mem io:
  if k != TK_EOF && k != TK_NL: err_code(p.ctx,"E010",p.file,sub.cur_line(),sub.cur_col(),"unexpected trailing tokens in f-string interpolation")
  body
 
+// Generated calls supply no type arguments, result slot or error handler.
+_fmt_method(fc *chk.FnCtx, id, sid uint, name str, argc uint, kb []byte) ?uint uses alloc mem io:
+ sm=fc.sm; ctx=sm.ctx
+ if f=sm.method_map.get(pool.key_mi_buf(kb,sid,name,&ctx.sp)):
+  first=T_U64
+  if name=="push": first=T_STR
+  elif name=="push_buf":
+   buf=sm.mk_struct(sid)
+   first=sm.mk_ptr(true,buf)
+  elif name=="push_bool": first=T_BOOL
+  elif name=="push_byte": first=T_U8
+  elif name=="push_i64" || name=="push_int_fmt" || name=="_push_int_space": first=T_I64
+  elif name=="push_f64" || name=="push_fixed": first=T_F64
+  sig=&sm.fns[f]
+  ok=sig.par_n==argc && !sig.fallible && sig.err_n==0 && sig.ret==T_VOID
+  if ok && argc>0: ok=sm.fparams[sig.par_s].ty==first
+  if ok && argc>1: ok=sm.fparams[sig.par_s+1].ty==T_U64
+  if ok:
+   fc.record_call(f)
+   return f
+ if fc.report:
+  ex=ctx.exprs[id]; msg=f"f-string requires a non-generic, infallible 'str.Buf.{name}' with matching argument types and no result (arity {argc})"
+  err_code(ctx,"E108",ex.file,ex.line,ex.col,ctx.sp.take(&msg))
+ none
+
 check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; kb byte[128]
  smi = sm.mod_map.get("std/str") ?? (sm.mod_map.get("str") ?? NO)
@@ -180,31 +184,44 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
  if bnew != NO && bsid != NO:
   bty = sm.mk_struct(bsid)
   fc.record_call(bnew)
+  sig = &sm.fns[bnew]
+  if sig.par_n != 1 || sm.fparams[sig.par_s].ty != T_U64 || sig.fallible || sig.err_n != 0 || sig.ret != bty:
+   if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, _FMT_CTOR_ERROR)
+   return T_ERR
  elif !ctx.editor_single_file:
-  if fc.report: err_code(ctx, "E108", ex.file, ex.line, ex.col, if smi==NO: "f-string requires 'std/str' module" else: "f-string requires 'str.Buf' and 'str.buf_with_cap'")
+  if fc.report:
+   msg=if smi==NO: "f-string requires 'std/str' module" elif bsid==NO: "f-string requires 'str.Buf'" else: _FMT_CTOR_ERROR
+   err_code(ctx,"E108",ex.file,ex.line,ex.col,msg)
   return T_ERR
  // Without the implicit module the editor can still check the interpolations.
  fc.eff |= EFF_ALLOC
- pfns = vec.with_cap<uint>(if bty==T_ERR: 0 else: ex.c + 1); guard = false
+ os=sm.tids.len; guard=false
+ if bty!=T_ERR: sm.tids.grow_zeros(os+ex.c)
  for j..ex.c:
-  pe = ctx.ids[ex.a + j]; sp = ctx.strs[ex.b + j]; mn = ""
+  pe = ctx.ids[ex.a + j]; sp = ctx.strs[ex.b + j]; mn = ""; argc=1
   if pe == NO: mn = "push"
   else:
    if !guard && _expr_may_mut(ctx, pe): guard = true
    et = cexpr.check_expr(fc, pe, NO); pex = ctx.exprs[pe]
    if et == T_ERR: mn = ""
    elif sp.len != 0:
-    code = parse_fspec(sp)
+    code = parse_fspec(sp); fixed = (code & 0x40000) != 0
+    if (code & 0x10000)!=0: argc=2
     if code == 0x20000:
      if fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "invalid f-string format spec ':", sp, "'"))
-    elif !sm.is_int(et):
+    elif fixed && sm.is_float(et): mn = "push_fixed"
+    elif fixed || !sm.is_int(et):
      if fc.report:
-      want = if code == 99: "integer/byte" else: "integer"
+      want = if fixed: "float" elif code == 99: "integer/byte" else: "integer"
       msg = f"format ':{sp}' requires {want} type, got '{sm.fmt_ty(et)}'"
       err_code(ctx, "E116", pex.file, pex.line, pex.col, ctx.sp.take(&msg))
     elif code == 120: mn = "push_hex"
     elif code == 99: mn = "push_byte"
-    else: mn = if ((code >> 8) & 255) == 0 && sm.is_signed(et): "push_int_fmt" else: "push_uint_fmt"
+    else:
+     k = (code >> 8) & 255; signed = sm.is_signed(et)
+     if k == 4: mn = "_push_octal"
+     elif k == 5: mn = if signed: "_push_int_space" else: "_push_uint_space"
+     else: mn = if k == 0 && signed: "push_int_fmt" else: "push_uint_fmt"
    else:
     t = sm.tys[et]; tk = t.kind
     if tk == K_STR || tk == K_BYTES || (tk == K_SLICE && t.a == T_U8): mn = "push"
@@ -215,23 +232,21 @@ check_fstr(fc *chk.FnCtx, id uint, ex Expr) uint uses alloc mem io:
     elif tk == K_PTR && sm.tys[t.a].kind == K_STRUCT && sm.tys[t.a].a == bsid: mn = "push_buf"
     elif fc.report: err_code(ctx, "E116", pex.file, pex.line, pex.col, pool.join3(&ctx.sp, "cannot format type '", sm.fmt_ty(et), "' in f-string"))
   if bty == T_ERR: continue
-  pfid = if mn.len > 0: (sm.method_map.get(pool.key_mi_buf(kb, bsid, mn, &ctx.sp)) ?? bnew) else: bnew
-  if mn.len > 0: fc.record_call(pfid)
-  pfns.push(pfid)
+  pfid=if mn.len==0: bnew else: _fmt_method(fc,id,bsid,mn,argc,kb) ?? bnew
+  sm.tids[os+j]=pfid
  if bty == T_ERR: return T_ERR
  // Keep close reachable on exits before ownership reaches the caller.
  cf = if guard && ctx.mods[smi].is_std: drop_plan.lookup_close_fn(fc, bty, ex.file, ex.line, ex.col) else: NO
- if cf != NO { fc.record_call(cf); pfns.push(cf) }
  sm.einfo[id].r2 = cf; sm.einfo[id].r3 = 0
- os = sm.push_tids(&pfns)
- sm.einfo[id].r1 = bnew; sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = pfns.len
+ sm.einfo[id].r1 = bnew; sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ex.c
+ if cf != NO { fc.record_call(cf); _add_calls(sm,id,cf,NO) }
  bty
 
 _add_calls(sm *Sema, id, f, extra uint):
  os = sm.einfo[id].ord_s; on = sm.einfo[id].ord_n
  if os + on != sm.tids.len:
   sm.einfo[id].ord_s = sm.tids.len
-  for i..on { x = sm.tids[os + i]; sm.tids.push(x) }
+  sm.tids.extend_from_within(os,os+on)
  sm.tids.push(f); sm.einfo[id].ord_n++
  if extra != NO { sm.tids.push(extra); sm.einfo[id].ord_n++ }
 
@@ -269,7 +284,6 @@ reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses allo
  sm = sc.sm; ctx = sm.ctx
  ret=sm.fns[fid].ret; fallible=sm.fns[fid].fallible
  scalar=independent_result(sm,ret,fallible)
- if scalar && sm.fns[fid].recv==NO && !fallible && !sm.is_opt(ret): return false
  if may_keep_view(sc, fid, slot):
   a = ctx.exprs[av]
   if scalar:
@@ -296,7 +310,13 @@ sync_write(sm *Sema, s, n uint) bool:
  ctx=sm.ctx; line=&ctx.stmts[ctx.ids[s]]
  if line.kind!=SK_EXPR || !safety_field.simple_call(sm,line.a): return false
  ci=&sm.einfo[ctx.exprs[line.a].a]
- ci.rk==RK_BUILTIN && ci.r1==BI_WRITE_FD
+ if ci.rk==RK_BUILTIN: return ci.r1==BI_WRITE_FD
+ if ci.rk!=RK_EXTERN: return false
+ // These browser imports decode the bytes into JS strings before returning.
+ x=&sm.externs[ci.r1]
+ if !x.is_priv || x.ret!=T_VOID || x.req_n!=0 || x.ens_n!=0: return false
+ if !(x.link in "web_set_text","web_set_attr","web_set_style","web_fill_text"): return false
+ safety_util.std_short_name(ctx,x.module)=="web"
 
 _reads_string(sm *Sema, fid uint) bool:
  f=&sm.fns[fid]
@@ -448,19 +468,17 @@ check_push_fstr(fc *chk.FnCtx, call_id uint, ex Expr, push_fid uint) uint uses a
  bsid = sm.fns[push_fid].recv; arg_eid = ctx.cargs[ex.d].val
  ft = cexpr.check_expr(fc, arg_eid, NO)
  if ft == T_ERR: return T_VOID
- fex = ctx.exprs[arg_eid]; need_alias = false; seen_ref = false; ref_mut = false
+ fex = ctx.exprs[arg_eid]; need_alias = false; ref_mut = false
  for j..fex.c:
   pe = ctx.ids[fex.a + j]
   if pe == NO: continue
-  if seen_ref && _expr_may_mut(ctx, pe): ref_mut = true
-  if alias_kind(sm, sm.einfo[pe].ty, bsid) != 0 { need_alias = true; seen_ref = true }
+  if need_alias && _expr_may_mut(ctx, pe): ref_mut = true
+  if alias_kind(sm, sm.einfo[pe].ty, bsid) != 0: need_alias = true
  pb_fid = NO; cl_fid = NO
  if need_alias:
-  pb_fid = sm.method_map.get(pool.key_mi_buf(kb, bsid, "push_buf", &ctx.sp)) ?? NO
-  cl_fid = sm.method_map.get(pool.key_mi_buf(kb, bsid, "close", &ctx.sp)) ?? NO
-  if pb_fid != NO && cl_fid != NO:
-   fc.record_call(pb_fid); fc.record_call(cl_fid)
-   _add_calls(sm, arg_eid, pb_fid, cl_fid)
+  pb_fid=_fmt_method(fc,arg_eid,bsid,"push_buf",1,kb) else return T_VOID
+  cl_fid=_fmt_method(fc,arg_eid,bsid,"close",0,kb) else return T_VOID
+  _add_calls(sm, arg_eid, pb_fid, cl_fid)
  sm.einfo[call_id].rk = RK_PUSH_FSTR; sm.einfo[call_id].r1 = arg_eid
  sm.einfo[call_id].r2 = pb_fid; sm.einfo[call_id].r3 = cl_fid
  sm.einfo[call_id].r4 = if ref_mut: 2 elif need_alias: 1 else: 0

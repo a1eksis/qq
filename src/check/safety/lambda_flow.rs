@@ -258,6 +258,25 @@ impl Checker<'_> {
         }
     }
 
+    pub(in super::super) fn flow_owner_ptr(&self, id: ExprId, fl: &FlowCtx<'_>) -> bool {
+        self.is_ty(id, |t| matches!(t, Ty::Ptr { inner, is_const: false }
+            if super::super::layout::value_node(&self.types, *inner, false).is_some_and(|i| fl.rb.owning[i])))
+    }
+
+    pub(in super::super) fn flow_close_arg(&self, arena: &Arena, call: ExprId, arg: ExprId, fl: &mut FlowCtx<'_>, wrap: bool) {
+        // Closing &state.buf affects the same receiver as state.buf.close().
+        if let Expr::AddrOf(field) = *arena.get_expr(arg).0
+            && matches!(arena.get_expr(field).0, Expr::Field { .. }) && self.flow_owner_ptr(arg, fl)
+        {
+            self.close_receiver(arena, call, field, fl, wrap);
+            return;
+        }
+        let wrap = wrap || self.field_pointer(arena, arg, fl);
+        let dm = self.direct_mask_ext(arena, arg, fl, wrap, 0);
+        fl.close |= dm;
+        if wrap { fl.close_p |= dm; }
+    }
+
     // A local slot can be rebound along just one branch, so a field source survives joins.
     pub(in super::super) fn field_pointer(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> bool {
         if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return false; }

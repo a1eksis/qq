@@ -10,7 +10,7 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
    m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.req_s + i], true)
    call_trap(g, 2); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
  if f.ret != tys.T_VOID && f.body_n > 0:
-  for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
+  _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]
   lst = g.sm.ctx.stmts[lsid]
   if lst.kind == SK_EXPR { _emit_return(g, lst.a); return }
@@ -29,7 +29,7 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
   if lst.kind != SK_RETURN && lst.kind != SK_FAIL: _emit_default_ret(g)
   return
  if f.body_n > 0:
-  for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
+  _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]
   if lst.kind == SK_EXPR && x64_tco.try_emit_tco(g, lst.a): return
   emit_stmt(g, lsid); if lst.kind != SK_RETURN && lst.kind != SK_FAIL { _emit_default_ret(g) }; return
@@ -78,15 +78,17 @@ emit_cleanups(g *XGen, base uint, skip_lid uint = NO) uses alloc mem:
    g.clean.len = i; emit_block(g, cl.s, cl.n); g.clean.len = i
    for k..tail.len: g.clean.push(tail[k])
 
+_emit_stmts(g *XGen, s, n uint) uses alloc mem:
+ i = 0; while i < n { w = x64_opt3.try_emit_store_combine(g, s, i, n); if w != 0 { i += w } else { emit_stmt(g, g.sm.ctx.ids[s + i]); i++ } }
+
 emit_block(g *XGen, s, n uint, bbase uint = NO) uses alloc mem:
  base = if bbase != NO: bbase else: g.clean.len
- for i..n: emit_stmt(g, g.sm.ctx.ids[s + i])
- emit_cleanups(g, base); g.clean.len = base
+ _emit_stmts(g, s, n); emit_cleanups(g, base); g.clean.len = base
 
 emit_block_val(g *XGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  base = if bbase != NO: bbase else: g.clean.len; sk = NO
  if n > 0:
-  for i..n - 1: emit_stmt(g, g.sm.ctx.ids[s + i])
+  _emit_stmts(g, s, n - 1)
   lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
   if rty != tys.T_VOID && rslot != 0:
    if lst.kind == SK_EXPR:
@@ -136,7 +138,7 @@ emit_stmt(g *XGen, sid uint) uses alloc mem:
   if st.b != NO:
    if sc:
     r = if si.var_id < g.loc_reg.len: g.loc_reg[si.var_id] else: 0
-    if r != 0 { c = x64_opt.const_u64(g.sm, st.b); if c.ok && !g.sm.is_float(si.var_ty) { g.a.mov_ri64(r, c.v); norm_reg(g, r, si.var_ty); reset_tmp(g, m); return } }
+    if r != 0 { c = x64_opt.const_u64(g.sm, st.b); if c.ok && !g.sm.is_float(si.var_ty) { g.a.mov_ri64(r, bk_util.norm_const(c.v, g.sm.tys[si.var_ty])); reset_tmp(g, m); return } }
     if !x64_fp.try_fp_init_local(g, si.var_id, st.b, si.var_ty) { x64_expr.emit_coerce(g, st.b, si.var_ty, 0); st_loc(g, RAX, si.var_id, si.var_ty) }
    else: x64_expr.emit_coerce(g, st.b, si.var_ty, lo)
   elif sc:
@@ -151,7 +153,7 @@ emit_stmt(g *XGen, sid uint) uses alloc mem:
    lid = g.sm.einfo[st.a].r1; r = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
    if r != 0 { if st.flag: g.a.add_i(r, 1) else: g.a.sub_i(r, 1); norm_reg(g, r, tt) }
    else { ld_fp_scalar(g, RAX, g.loc_off[lid], tt); if st.flag: g.a.add_i(RAX, 1) else: g.a.sub_i(RAX, 1); norm_reg(g, RAX, tt); st_fp_scalar(g, RAX, g.loc_off[lid], tt) }
-  else:
+  elif !x64_opt3.try_field_incdec(g, st, tt):
    x64_expr.emit_addr(g, st.a); ld_scalar(g, RCX, RAX, tt)
    if st.flag: g.a.add_i(RCX, 1) else: g.a.sub_i(RCX, 1)
    norm_reg(g, RCX, tt); st_scalar(g, RCX, RAX, tt)
@@ -209,9 +211,9 @@ _emit_assign(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
    if x64_fp.try_fp_init_local(g, si.var_id, st.c, si.var_ty): return
    r = if si.var_id < g.loc_reg.len: g.loc_reg[si.var_id] else: 0
    if r != 0:
-    c = x64_opt.const_u64(g.sm, st.c); if c.ok && !g.sm.is_float(si.var_ty) { g.a.mov_ri64(r, c.v); norm_reg(g, r, si.var_ty); return }
+    c = x64_opt.const_u64(g.sm, st.c); if c.ok && !g.sm.is_float(si.var_ty) { g.a.mov_ri64(r, bk_util.norm_const(c.v, g.sm.tys[si.var_ty])); return }
     rr = x64_reg.pinned_read(g, st.c); if rr != 0 && g.sm.einfo[st.c].ty == si.var_ty && !drop_plan.has_temp(g.sm, st.c) { g.a.mov_rr(r, rr); return }
-    if g.sm.einfo[st.c].ty == si.var_ty && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (x64_opt.try_idx_load(g, st.c, r) || (g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.try_emit_cmov(g, g.sm.ctx.exprs[st.c].a, si.var_ty, r))): return
+    if g.sm.einfo[st.c].ty == si.var_ty && drop_plan.expr_acts(g.sm, st.c).1 == 0 && !drop_plan.has_temp(g.sm, st.c) && (x64_opt.try_idx_load(g, st.c, r) || x64_opt3.try_emit_bin_to_reg(g, st.c, si.var_ty, r) || (g.sm.ctx.exprs[st.c].kind == EK_IF && x64_cmov.try_emit_cmov(g, g.sm.ctx.exprs[st.c].a, si.var_ty, r))): return
    x64_expr.emit_val(g, st.c, 0); st_loc(g, RAX, si.var_id, si.var_ty)
   else: x64_expr.emit_val(g, st.c, g.loc_off[si.var_id])
   return
@@ -282,7 +284,7 @@ _emit_invs(g *XGen, st Stmt):
 _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
  top = g.a.pos(); mc = g.tcur
  if !st.flag:
-  _emit_invs(g, st)
+  if g.release || st.f == 0 { x64_vec.try_strided_byte_fill(g, st); top = g.a.pos() } else: _emit_invs(g, st)
   if (g.release || st.f == 0) && x64_opt2.can_rot_while(g.sm, st.a):
    b0 = g.brs.len; x64_opt.emit_br_list(g, st.a, false); reset_tmp(g, mc)
    body = g.a.pos(); _push_loop(g); emit_block(g, st.b, st.c); _patch_cont(g)
@@ -330,10 +332,7 @@ _emit_for_range(g *XGen, st Stmt, si tys.StmtInfo):
   if ir != 0: g.a.add_i(ir, 1) else { g.a.add_i(RAX, 1); st64_fp(g, RAX, g.loc_off[lid]) }
   g.a.jmp_pos(body); g.a.patch_here(j_end); g.a.patch_here(j_done); _pop_loop(g); if pin_br != 0 { g.lp_bregs &= ~(1 << pin_br) }; return
  if st.filter != NO || g.release || st.f == 0:
-  if st.filter == NO:
-   x64_fp_vec.try_sse2_gemm(g, st, si, bmode, bval)
-   x64_fp_vec.try_sse2_axpy(g, st, si, bmode, bval)
-   x64_fp_vec.try_sse2_sum(g, st, si, bmode, bval)
+  if st.filter == NO { x64_fp_vec.try_sse2_gemm(g, st, si, bmode, bval); x64_fp_vec.try_sse2_axpy(g, st, si, bmode, bval); x64_fp_vec.try_sse2_sum(g, st, si, bmode, bval); _= x64_vec.try_sse2_count_byte(g, st, si, bmode, bval) || x64_vec.try_sse2_classify_bytes(g, st, si, bmode, bval) }
   _cmp_range_idx(g, lid, ir, bmode, bval); j_end = g.a.jcc_rel32(CC_AE); body = g.a.pos()
   _emit_for_body(g, st, st.filter)
   if ir != 0: g.a.add_i(ir, 1) else { ld64_fp(g, RAX, g.loc_off[lid]); g.a.add_i(RAX, 1); st64_fp(g, RAX, g.loc_off[lid]) }
@@ -476,7 +475,7 @@ _pat_branch(g *XGen, sslot, sty, pid uint, in_rax, hit bool) uint:
  pt = g.sm.ctx.pats[pid]; k = pt.kind
  if k == PK_WILD: return if hit: g.a.jmp_rel32() else: NO
  if k == PK_RANGE:
-  lo_u, span_u, md = fstr.pat_range_bounds(pt, g.sm.is_signed(sty))
+  lo_u, span_u, md = pt.range_bounds(g.sm.is_signed(sty))
   if md != 1: return if (md == 2) == hit: g.a.jmp_rel32() else: NO
   ld_fp_scalar(g, RAX, sslot, sty)
   if lo_u != 0 { if x64_opt.fits_i32(lo_u): g.a.sub_i(RAX, lo_u as int) else { g.a.mov_ri64(RCX, lo_u); g.a.sub(RAX, RCX) } }

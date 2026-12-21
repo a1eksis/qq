@@ -1,0 +1,106 @@
+/// A shortest line diff. Run without arguments for a demo or pass two text files.
+import std/bufio
+import std/fs
+import std/io
+import std/str
+import std/vec
+
+const MAX_BYTES=1_048_576
+const MAX_CELLS=1_048_576
+
+_read(path str) Buf!open|read|toolong:
+ input=bufio.reader_file(fs.open(path)?)
+ text=Buf{}
+ input.read_all_into(&text,MAX_BYTES)?
+ text
+
+// Keeping the delimiter makes a missing final newline a real edit.
+_lines(s str) Vec<str>:
+ lines=vec.new<str>()
+ pos=0
+ while pos<s.len:
+  end=if n=str.index_of_byte(s[pos..],'\n'): pos+n+1 else: s.len
+  lines.push(s[pos..end])
+  pos=end
+ lines
+
+_emit(out *Buf,prefix,line str):
+ out.push(prefix)
+ out.push(line)
+ if !str.ends_with(line,"\n"): out.push("\n\\ No newline at end of file\n")
+
+// Each cell counts the lines shared by the two remaining suffixes.
+_middle(a,b const []str,out *Buf)!large:
+ cols=b.len+1
+ a.len+1<=MAX_CELLS/cols else large
+ common=vec.zeros<word>((a.len+1)*cols)
+ i=a.len
+ while i>0:
+  i--
+  j=b.len
+  while j>0:
+   j--
+   k=i*cols+j
+   if a[i]==b[j]: common[k]=1+common[k+cols+1]
+   else:
+    common[k]=common[k+cols]
+    common[k] max=common[k+1]
+ j=0
+ while i<a.len||j<b.len:
+  k=i*cols+j
+  if i<a.len&&j<b.len&&a[i]==b[j]:
+   _emit(out,"  ",a[i]);i++;j++
+  elif j==b.len||(i<a.len&&common[k+cols]>=common[k+1]):
+   _emit(out,"- ",a[i]);i++
+  else:
+   _emit(out,"+ ",b[j]);j++
+
+/// Return a line-by-line edit script or an empty buffer for identical input.
+diff(before,after str) Buf!large uses alloc:
+ out=Buf{}
+ if before==after: return out
+ a=_lines(before)
+ b=_lines(after)
+ first=0;left=a.len;right=b.len
+ while first<left&&first<right&&a[first]==b[first]:
+  _emit(&out,"  ",a[first])
+  first++
+ while left>first&&right>first&&a[left-1]==b[right-1]:
+  left--;right--
+ _middle(a[first..left],b[first..right],&out)?
+ for i in left..a.len: _emit(&out,"  ",a[i])
+ out
+
+_run() int!open|read|toolong|large|write:
+ demo=args_len()==1
+ a=Buf{};b=Buf{}
+ if demo:
+  a.push("GET / 200\nGET /docs 404\nGET /api 200\n")
+  b.push("GET / 200\nGET /docs 200\nGET /api 200\nGET /health 200\n")
+ else:
+  a=_read(arg(1))?
+  b=_read(arg(2))?
+ edits=diff(a.as_str(),b.as_str())?
+ io.write_all_fd(1,edits.as_str()) else write
+ if demo||edits.len==0: 0 else: 1
+
+main() int uses io alloc:
+ if args_len()!=1&&args_len()!=3 {eputs("usage: diff [BEFORE AFTER]");return 2}
+ _run() catch {
+  toolong: {eputs("diff: input exceeds 1 MiB");return 2}
+  large: {eputs("diff: changed region exceeds the 4 MiB table limit");return 2}
+  write: {eputs("diff: cannot write output");return 2}
+  _: {eputs("diff: cannot read input");return 2}
+ }
+
+test "repeated lines keep the longest match":
+ d=diff("a\nb\na\nc\n","a\na\nd\nc\n")?
+ assert(d.as_str()=="  a\n- b\n  a\n+ d\n  c\n")
+ same=diff("x","x")?
+ assert(same.len==0)
+
+test "a final newline is significant":
+ d=diff("a","a\n")?
+ assert(d.as_str()=="- a\n\\ No newline at end of file\n+ a\n")
+ empty=diff("","\n")?
+ assert(empty.as_str()=="+ \n")

@@ -80,7 +80,10 @@ pub(super) fn is_send_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut
             if let Some((_, args)) = send_container_args(types, m, ty) {
                 return args.iter().all(|&et| is_send_ty(types, m, et, seen));
             }
-            types.structs[sid.0 as usize].fields.iter().all(|f| is_send_ty(types, m, f.ty, seen))
+            let s = &types.structs[sid.0 as usize];
+            // SDK module names can be disambiguated when a project also defines os.
+            if s.name == "ThreadBound" && m.is_std[s.module] { return false; }
+            s.fields.iter().all(|f| is_send_ty(types, m, f.ty, seen))
         }
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.iter().all(|v| v.fields.iter().all(|(_, ft, _)| is_send_ty(types, m, *ft, seen))),
         _ => true,

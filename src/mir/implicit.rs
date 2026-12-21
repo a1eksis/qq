@@ -7,7 +7,24 @@ use crate::mir::{Inst, Local, MBinOp, fn_is_fallible};
 use crate::types::{FnId, Ty, TyId};
 
 impl Lowerer<'_> {
+    pub(super) fn deref_receiver(&self, ptr: ExprId) -> bool {
+        matches!(self.c.expr_res.get(&ptr), Some(ExprRes::MethodCall { recv, .. })
+            if matches!(self.c.drops.implicit.temps.get(recv), Some((_, Temp::Deref))))
+    }
+
+    // The destination's temporary owner stays armed while the RHS can still fail.
+    pub(super) fn store_reserved(&mut self, sid: StmtId, target: ExprId, value: ExprId) {
+        let base = self.cleanups.len();
+        let (tt, vt) = (self.c.ty_of(target), self.c.ty_of(value));
+        if let Some(addr) = self.lvalue_ok(target)
+            && let Some(cv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)) {
+            self.store_after_drop(sid, addr, cv, tt);
+        }
+        if self.cleanups.len() > base { self.run_cleanups_from(base, true); }
+    }
+
     pub(super) fn finish_call(&mut self, id: ExprId, args: &[CallArg], base: usize) {
+        if self.deref_receiver(id) { return; }
         let c = self.c;
         let pending = |base: &ExprId| matches!(c.drops.implicit.temps.get(base), Some((_, Temp::Pending)));
         let receiver = |e| matches!(c.expr_res.get(&e), Some(ExprRes::MethodCall { recv, .. }) if pending(recv));

@@ -161,58 +161,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          clang --version
-          cat <<'EOF' > /tmp/tsan_probe.c
-          #include <pthread.h>
-          #include <stdlib.h>
-          #include <stdint.h>
-          static void *w(void *p) { *(uint64_t *)p = 1; return NULL; }
-          int main(void) {
-            uint64_t *p = calloc(1, sizeof(uint64_t));
-            pthread_t t;
-            pthread_create(&t, NULL, w, p);
-            *p = 2;
-            pthread_join(t, NULL);
-            int r = (int)(*p & 1);
-            free(p);
-            return r & 0;
-          }
-          EOF
-          probe_ok() {
-            local dev="$1"
-            local cc
-            cc="$(DEVELOPER_DIR="$dev" xcrun -f clang)"
-            "$cc" -O1 -g -fsanitize=thread -fno-sanitize-recover=all -pthread /tmp/tsan_probe.c -o /tmp/tsan_probe
-            set +e
-            TSAN_OPTIONS="halt_on_error=1:exitcode=66" /tmp/tsan_probe >/tmp/tsan_probe.out 2>/tmp/tsan_probe.err
-            local ec=$?
-            set -e
-            grep -q "ThreadSanitizer: data race" /tmp/tsan_probe.err && [ "$ec" -ne 0 ]
-          }
+          unset CC
           DEF_DEV="$(xcode-select -p)"
-          if probe_ok "$DEF_DEV"; then
+          if DEVELOPER_DIR="$DEF_DEV" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc --filter tsan_selftest_race; then
             echo "TSan positive control OK with default toolchain ($DEF_DEV)"
-            CC="$(DEVELOPER_DIR="$DEF_DEV" xcrun -f clang)" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
+            DEVELOPER_DIR="$DEF_DEV" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
           else
-            echo "Default toolchain ($DEF_DEV) missed C TSan positive control; checking newer installed Xcode toolchains..."
+            echo "Default toolchain ($DEF_DEV) missed TSan positive control; checking newer installed Xcode toolchains..."
             FOUND=""
             for app in /Applications/Xcode_26*.app /Applications/Xcode*.app; do
               [ -d "$app/Contents/Developer" ] || continue
               [ "$app/Contents/Developer" = "$DEF_DEV" ] && continue
-              if probe_ok "$app/Contents/Developer"; then
+              if DEVELOPER_DIR="$app/Contents/Developer" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc --filter tsan_selftest_race; then
                 FOUND="$app/Contents/Developer"
                 break
               fi
             done
             if [ -z "$FOUND" ]; then
-              echo "ERROR: No installed Xcode toolchain passed the C TSan positive control." >&2
-              cat /tmp/tsan_probe.err >&2 || true
+              echo "ERROR: No installed Xcode toolchain passed tsan_selftest_race." >&2
               exit 1
             fi
-            CC_FOUND="$(DEVELOPER_DIR="$FOUND" xcrun -f clang)"
-            echo "Using verified TSan toolchain: $FOUND ($CC_FOUND)"
-            "$CC_FOUND" --version
-            DEVELOPER_DIR="$FOUND" CC="$CC_FOUND" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
+            echo "Using verified TSan toolchain: $FOUND"
+            DEVELOPER_DIR="$FOUND" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
           fi
 
       - name: Randomized safety-property oracle (120 seeds)

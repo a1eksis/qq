@@ -33,7 +33,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 STD_DIR = ROOT / "std"
-CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
+CLANG_BIN = os.environ.get("CC") or shutil.which("clang") or "/usr/bin/clang"
 
 CLANG_TSAN_FLAGS = [
     "-std=c11",
@@ -75,34 +75,27 @@ class RunResult:
 CASES: List[TsanCase] = [
     TsanCase(
         name="tsan_selftest_race",
-        description="Intentional cross-thread data race probe (MUST trigger TSan)",
+        description="Intentional cross-thread heap data race probe (MUST trigger TSan)",
         expect_tsan_race=True,
         code="""import std/sync
 
-struct RaceCtx:
- bar *sync.Barrier
- buf *uint
-
-racer_write(raw uint) uses mem sync:
- c = raw as *RaceCtx
- c.bar.wait()
+racer_write(raw uint) uses mem:
+ cell = raw as *uint
  for r in 1..=2000:
-  for i..64:
-   c.buf[i] = r + i
+  *cell = r
 
 main() uses alloc io mem sync panic:
- bar = sync.barrier(2)
- buf uint[64]
- ctx = RaceCtx{bar=&bar buf=trust { buf.ptr }}
- t = trust { sync.spawn(racer_write, (&ctx) as uint) !_: trap() }
- bar.wait()
+ cell = trust { alloc(8) as *uint }
+ trust { *cell = 0 }
+ t = trust { sync.spawn(racer_write, cell as uint) !_: trap() }
  acc uint = 0
  for r in 1..=2000:
-  for i..64:
-   acc += buf[i]
-   buf[i] = r ^ i
+  acc += trust { *cell }
+  trust { *cell = r ^ 1 }
  _ = t.join()
- if acc == 0xffffffff_ffffffff: puts("NO")
+ final = trust { *cell }
+ trust { free(cell as *byte) }
+ if acc == 0xffffffff_ffffffff && final == 0xffffffff_ffffffff: puts("NO")
  puts("OK")
 """,
     ),
@@ -1179,7 +1172,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print("=== qq ThreadSanitizer (TSan) Concurrency & ABA Stress Gate ===", flush=True)
     print(f"Compilers    : {', '.join(f'{n}={p}' for n, p in compilers)}", flush=True)
-    print(f"Clang        : {CLANG_BIN} {' '.join(CLANG_TSAN_FLAGS)}", flush=True)
+    _, cv_out, _, _ = _run_cmd([CLANG_BIN, "--version"], timeout_s=10.0, cwd=str(ROOT), env=_base_env())
+    cv_line = (cv_out.splitlines()[0].strip() if cv_out.strip() else "unknown")
+    print(f"Clang        : {CLANG_BIN} ({cv_line}) {' '.join(CLANG_TSAN_FLAGS)}", flush=True)
     print(f"TSAN_OPTIONS : {TSAN_OPTIONS}", flush=True)
     print(f"Cases        : {len(selected)} ({', '.join(c.name for c in selected)})\n", flush=True)
 

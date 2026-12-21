@@ -100,15 +100,28 @@ random_hex(sp *Pool) str uses io alloc mem:
  crypto.sha256_hex(seed.ptr, 32, out.ptr)
  sp.dup(out[..32] as str)
 
-/// Atomically creates a unique empty subdirectory under `parent`; never removes a pre-existing directory.
+/// Restricts an existing directory before any sensitive contents are written beneath it.
+harden_private_dir(path str) bool uses io alloc:
+ if fs.path_kind(path) != fs.PK_DIR: return false
+ // Windows does not expose POSIX mode bits. On POSIX, a failed chmod is fail-closed.
+ rc = os.exec(["chmod", "0700", "--", path])
+ (rc == 0 || os.env_or("OS", "") == "Windows_NT") && fs.path_kind(path) == fs.PK_DIR
+
+/// Creates one previously missing directory and restricts it to the current user.
+make_private_dir(path str) bool uses io alloc:
+ if fs.path_kind(path) != fs.PK_MISSING: return false
+ ok = true
+ fs.make_dir(path) !_: ok = false
+ if ok && harden_private_dir(path): return true
+ _=fs.remove_dir(path)
+ false
+
+/// Atomically creates a unique private empty subdirectory under `parent`; never removes a pre-existing directory.
 make_unique_dir(sp *Pool, parent str, prefix str, err *str) str uses io alloc mem:
  if fs.path_kind(parent) != fs.PK_DIR { *err = join2(sp, "not_dir:", parent); return "" }
  for _..64:
   cand = join_raw(sp, parent, join3(sp, prefix, ".", random_hex(sp)))
-  if fs.path_kind(cand) != fs.PK_MISSING: continue
-  ok = true
-  fs.make_dir(cand) !_: ok = false
-  if !ok || fs.path_kind(cand) != fs.PK_DIR: continue
+  if !make_private_dir(cand): continue
   dl = fs.list_dir(cand) !_: continue
   if dl.names.len == 0: return cand
  *err = "tmp_dir_fail"
@@ -223,7 +236,7 @@ hash_dir(sp *Pool, root str, err *str) str uses io alloc mem:
 
 _copy_reg(src str, dst str) bool uses io:
  if fs.path_kind(src) != fs.PK_FILE || fs.path_kind(dst) != fs.PK_MISSING: return false
- fs.copy_file(src, dst) !_: return false
+ fs.copy_file_private(src, dst) !_: return false
  fs.path_kind(dst) == fs.PK_FILE
 
 /// Copies canonical package tree (`src` -> `dst`); rejects symlinks, non-regular entries, and overwrites.
@@ -256,10 +269,16 @@ check_cache_parents(sp *Pool, allow_missing bool, err *str) str uses io alloc me
  if rk == fs.PK_LINK || (rk != fs.PK_MISSING && rk != fs.PK_DIR):
   *err = join2(sp, "symlink:", r)
   return ""
+ if rk == fs.PK_DIR && !harden_private_dir(r):
+  *err = join2(sp, "cache_permissions:", r)
+  return ""
  base = join_raw(sp, r, "sha256")
  bk = fs.path_kind(base)
  if bk == fs.PK_LINK || (bk != fs.PK_MISSING && bk != fs.PK_DIR):
   *err = join2(sp, "symlink:", base)
+  return ""
+ if bk == fs.PK_DIR && !harden_private_dir(base):
+  *err = join2(sp, "cache_permissions:", base)
   return ""
  if !allow_missing && bk == fs.PK_MISSING:
   *err = "cache_missing"
@@ -276,18 +295,6 @@ verify_cached(sp *Pool, hash str, err *str) bool uses io alloc mem:
  if got != hash { *err = join2(sp, "sha_mismatch:", got[..12]); return false }
  true
 
-_mkdir_p(path str) bool uses io:
- if path.len == 0: return false
- if fs.path_kind(path) == fs.PK_DIR: return true
- ok = true
- fs.make_dir(path) !_: ok = false
- if ok: return true
- par = str.path_dir(path)
- if par == path || par.len == 0 || !_mkdir_p(par): return false
- ok2 = true
- fs.make_dir(path) !_: ok2 = false
- ok2 || fs.path_kind(path) == fs.PK_DIR
-
 /// Verifies `expected_sha` (if non-empty, must be valid 64-hex & match), then atomically stores in cache.
 store_dir(sp *Pool, src str, expected_sha str, err *str) str uses io alloc mem:
  if expected_sha.len > 0 && !is_valid_sha256(expected_sha) { *err = "bad_expected_sha"; return "" }
@@ -297,7 +304,15 @@ store_dir(sp *Pool, src str, expected_sha str, err *str) str uses io alloc mem:
  base = check_cache_parents(sp, true, err)
  if base.len == 0: return ""
  if fs.path_kind(base) == fs.PK_MISSING:
-  if !_mkdir_p(base) || !require_real_dir(sp, base, err):
+  r = cache_root(sp)
+  if fs.path_kind(r) == fs.PK_MISSING:
+   made = true
+   fs.mkdir_all(r) !_: made = false
+   if !made || !harden_private_dir(r):
+    *err = join2(sp, "mkdir_cache:", r); return ""
+  if !make_private_dir(base) && !harden_private_dir(base):
+   *err = join2(sp, "mkdir_cache:", base); return ""
+  if !require_real_dir(sp, base, err):
    if (*err).len == 0: *err = "mkdir_cache"
    return ""
  dest = join_raw(sp, base, hex)

@@ -266,9 +266,13 @@ _publish(tp,dst str,exec_bit bool)!io uses io:
   _=remove_file(tp); fail io
 
 /// Copies a regular file atomically via an `O_EXCL` sibling, refusing symlinks.
-copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
+copy_file(src str,dst str)!io uses io: _copy_file(src,dst,0o644,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
-copy_file_ex(src,dst str,exec_bit bool)!io uses io:
+copy_file_ex(src,dst str,exec_bit bool)!io uses io: _copy_file(src,dst,0o644,exec_bit)?
+/// Copies a regular file atomically through a private mode-0600 sibling.
+copy_file_private(src str,dst str)!io uses io: _copy_file(src,dst,0o600,false)?
+
+_copy_file(src,dst str,mode uint,exec_bit bool)!io uses io:
  if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
  if sys_path_kind(src)!=PK_FILE||!_can_replace(dst): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
@@ -285,7 +289,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  for i..8: tbuf[pos+i]=_HEX[(pid>>((7-i)*4))&15]
  tbuf[pos+8]='.'
  name=tbuf[..pos+9+32]
- dfd=_open_stage(name,0o644) !_: fail io
+ dfd=_open_stage(name,mode) !_: fail io
  tp=name as str
  buf byte[65536]
  ok=true
@@ -435,15 +439,18 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  mkdir_all(sub.as_str())?
  f1=f"{sub.as_str()}/y.txt"
  f2=f"{sub.as_str()}/x.txt"
+ f3=f"{sub.as_str()}/private.txt"
  write_all(f1.as_str(),"copy-me")?
  copy_file(f1.as_str(),f2.as_str())?
+ copy_file_private(f1.as_str(),f3.as_str())?
  // Self-copy (exact path and aliased path) preserves content without truncation.
  copy_file(f1.as_str(),f1.as_str())?
  f1a=f"{root}/a/./b/y.txt"
  copy_file(f1.as_str(),f1a.as_str())?
  bc1=read_buf(f1.as_str())?
  bc2=read_buf(f2.as_str())?
- assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me")
+ bc3=read_buf(f3.as_str())?
+ assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me"&&bc3.as_str()=="copy-me")
  // read_all on empty (0-size) file streams cleanly and returns freeable empty str.
  ef=f"{root}/empty.txt"
  write_all(ef.as_str(),"")?

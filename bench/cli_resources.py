@@ -275,6 +275,31 @@ def check(qq, tmp):
     index.write_text(version * 2)
     assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
 
+    # Existing locks keep registry dependency edges authoritative during cold restores.
+    locked = tmp / "locked"
+    locked.mkdir()
+    (locked / "qq.toml").write_text('name="locked"\n')
+    for value, name in enumerate(("alpha", "beta", "gamma"), 1):
+        dist = tmp / f"dist-{name}"
+        (dist / "src").mkdir(parents=True)
+        (dist / "qq.toml").write_text(f'name="{name}"\nversion="1.0"\n')
+        (dist / "src/lib.qq").write_text(f"value() uint: {value}\n")
+        edge = '\ndeps=["beta"]' if name == "alpha" else ""
+        (tmp / f"index/{name}.toml").write_text(
+            f'[[version]]\nnum="1.0"\nsource="dir:dist-{name}"{edge}\n')
+    locked_lock = locked / "qq.lock"
+    added = json.loads(run("add", "alpha@1.0", "--json", cwd=locked))["pkgs"]
+    assert added[0]["deps"] == ["beta"], added
+    pin = locked_lock.read_bytes()
+    shutil.rmtree(tmp / "cache")
+    restored = json.loads(run("sync", "--json", cwd=locked))
+    assert restored["fetched"] == 2 and locked_lock.read_bytes() == pin, restored
+    index.write_text(index.read_text().replace('["beta"]', '["gamma"]'))
+    shutil.rmtree(tmp / "cache")
+    drift = json.loads(run("sync", "--json", cwd=locked, code=1))
+    assert drift["err"] == "lock_deps_mismatch:alpha", drift
+    assert locked_lock.read_bytes() == pin
+
     # Exercise nested dependencies and mixed-size reads in hashing, auditing and signatures.
     run("init", "--lib", "beta", cwd=tmp)
     files = {"data.bin": b"\x00\xff", "empty": b"", "legacy.qq": b"old() uint: 0\n",

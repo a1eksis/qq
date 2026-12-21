@@ -59,7 +59,7 @@ impl Checker<'_> {
             let pt = self.fns[fi].params[pi].1;
             let sp = arena.get_expr(def_id).1;
             dctx.used_effects = Effects::EMPTY;
-            if !self.is_const_default_expr(arena, mi, def_id, pt, &dctx.type_subst) {
+            if !self.is_const_default_expr(arena, &dctx, def_id, pt) {
                 if report {
                     self.diags.error("E108", sp, "default parameter value must be a compile-time constant");
                 }
@@ -99,17 +99,23 @@ impl Checker<'_> {
         }
     }
 
-    fn is_const_default_expr(&self, arena: &Arena, mi: usize, id: ExprId, exp_ty: TyId, subst: &FxMap<String, TyId>) -> bool {
+    // A named constant array may supply its shape without being a by-value default.
+    fn const_shape_value(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        self.is_const_default_expr(arena, ctx, id, NO_TY) || self.is_const_array_expr(arena, ctx, id)
+    }
+
+    fn is_const_default_expr(&self, arena: &Arena, ctx: &FnCtx, id: ExprId, exp_ty: TyId) -> bool {
+        let mi = ctx.module;
         match arena.get_expr(id).0 {
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
             Expr::Unary { op: UnOp::Neg | UnOp::Not | UnOp::BitNot, inner } => {
-                self.is_const_default_expr(arena, mi, *inner, exp_ty, subst)
+                self.is_const_default_expr(arena, ctx, *inner, exp_ty)
             }
             Expr::Binary { lhs, rhs, .. } => {
-                self.is_const_default_expr(arena, mi, *lhs, NO_TY, subst)
-                    && self.is_const_default_expr(arena, mi, *rhs, NO_TY, subst)
+                self.is_const_default_expr(arena, ctx, *lhs, NO_TY)
+                    && self.is_const_default_expr(arena, ctx, *rhs, NO_TY)
             }
-            Expr::Cast { inner, .. } => self.is_const_default_expr(arena, mi, *inner, NO_TY, subst),
+            Expr::Cast { inner, .. } => self.is_const_default_expr(arena, ctx, *inner, NO_TY),
             Expr::Ident(n) => {
                 if self.consts[mi].contains_key(n)
                     || matches!(self.find_imported_mod_ro(mi, n, Self::has_const), Ok(Some(_)))
@@ -129,10 +135,11 @@ impl Checker<'_> {
                 self.resolve_dot_variant(mi, vname, exp_in)
                     .is_some_and(|(eid, vi)| self.types.enums[eid.0 as usize].variants[vi].fields.is_empty())
             }
-            Expr::Field { base, name } => self.is_const_default_field(arena, mi, *base, name, subst),
+            Expr::Field { base, name } => self.is_const_default_field(arena, ctx, *base, name),
             Expr::Call { callee, args, .. } if args.len() == 1 => {
                 matches!(arena.get_expr(*callee).0, Expr::Ident(n) if n == "sizeof" || n == "alignof")
-                    && self.is_const_type_node(arena, mi, args[0].value, subst)
+                    && (self.is_const_type_node(arena, mi, args[0].value, &ctx.type_subst)
+                        || self.const_shape_value(arena, ctx, args[0].value))
             }
             _ => false,
         }
@@ -171,11 +178,12 @@ impl Checker<'_> {
             .is_some_and(|vi| self.types.enums[eid.0 as usize].variants[vi].fields.is_empty())
     }
 
-    fn is_const_default_field(&self, arena: &Arena, mi: usize, base: ExprId, name: &str, subst: &FxMap<String, TyId>) -> bool {
-        if super::reflect::is_any_type_prop(name) && self.is_const_type_node(arena, mi, base, subst) {
+    fn is_const_default_field(&self, arena: &Arena, ctx: &FnCtx, base: ExprId, name: &str) -> bool {
+        let mi = ctx.module;
+        if super::reflect::is_any_type_prop(name) && self.is_const_type_node(arena, mi, base, &ctx.type_subst) {
             return true;
         }
-        if name == "len" && self.is_const_default_expr(arena, mi, base, NO_TY, subst) {
+        if matches!(name, "len" | "size" | "align") && self.const_shape_value(arena, ctx, base) {
             return true;
         }
         match arena.get_expr(base).0 {

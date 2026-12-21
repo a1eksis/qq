@@ -1,0 +1,352 @@
+/// Direct, additive-accumulator, shrink-wrapped `fib`-style, and sibling tail-call optimization for x86-64.
+/// Preserves SysV AMD64 (`!is_win`) and Microsoft x64 (`is_win`, 32B shadow space + 16B alignment) ABIs.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*
+
+_is_self_call(sm *Sema, eid, fid uint) bool:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_CALL: return false
+ ci = sm.einfo[ex.a]
+ ci.rk == RK_FN && ci.r1 == fid
+
+_tco_expr_kind(sm *Sema, eid, fid uint) uint:
+ if _is_self_call(sm, eid, fid): return 1
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(sm, ex.c, fid): return 2
+ 0
+
+_scan_tco(sm *Sema, s, n, fid uint) uint:
+ // Bitmask: bit 0 = direct tail call, bit 1 = additive tail call, bit 2 = has defer/use.
+ m = 0
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k == SK_USE || k == SK_DEFER: m |= 4
+  elif k == SK_TRUST: m |= _scan_tco(sm, st.a, st.b, fid)
+  elif k == SK_RETURN && st.a != NO: m |= _tco_expr_kind(sm, st.a, fid)
+  elif k == SK_GUARD && st.b == GK_RETURN && st.c != NO: m |= _tco_expr_kind(sm, st.c, fid)
+  elif k == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   m |= _scan_tco(sm, d.th_s, d.th_n, fid) | _scan_tco(sm, d.eb_s, d.eb_n, fid)
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; m |= _scan_tco(sm, el.b_s, el.b_n, fid) }
+  elif k == SK_WHILE: m |= _scan_tco(sm, st.b, st.c, fid)
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER: m |= _scan_tco(sm, st.c, st.d, fid)
+  elif k == SK_MATCH:
+   for j..st.c { ar = sm.ctx.arms[st.b + j]; m |= _scan_tco(sm, ar.b_s, ar.b_n, fid) }
+ m
+
+_params_ok(g *XGen, f FnInfo) bool:
+ for i..f.par_n: if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): return false
+ // Reject if any local/param is address-taken, aggregate, or in a defer (prevents frame aliasing).
+ for i..g.loc_nopin.len: if g.loc_nopin[i] != 0: return false
+ true
+
+/// Returns `0` (none), `1` (direct self-TCO), or `2` (additive-accumulator self-TCO).
+plan_tco(g *XGen, fid uint) uint:
+ f = g.sm.fns[fid]
+ n_arg = if g.is_win: 4 else: 6
+ if f.recv != NO || f.fallible || f.ret_lid != NO || f.par_n > n_arg: return 0
+ if !g.release && (f.req_n != 0 || f.ens_n != 0): return 0
+ if drop_plan.fn_has_drops(g.sm, fid): return 0
+ if f.ret != T_VOID && !is_scalar(g.sm, f.ret): return 0
+ if !_params_ok(g, f): return 0
+ m = _scan_tco(g.sm, f.body_s, f.body_n, fid)
+ if f.body_n > 0:
+  lst = g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]]
+  if lst.kind == SK_EXPR: m |= _tco_expr_kind(g.sm, lst.a, fid)
+ if (m & 4) != 0: return 0
+ if (m & 2) != 0 && f.ret != T_VOID && g.sm.tys[f.ret].kind == K_INT: return 2
+ if (m & 1) != 0: return 1
+ 0
+
+/// Reserves a free callee-saved register for `g.tco_acc_reg` if additive TCO is planned.
+setup_tco_acc(g *XGen, fid uint) uint:
+ k = plan_tco(g, fid)
+ if k != 2: return k
+ cs_pool uint[8] = [RBX, R12, R13, R14, R15, RDI, RSI, 0]
+ cs_n = if g.is_win: 7 else: 5
+ used = 0
+ for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
+ for i..g.hc_n { if g.hc_r[i] != 0: used |= 1 << (g.hc_r[i] as uint) }
+ if g.self_reg != 0: used |= 1 << g.self_reg
+ if g.sret_reg != 0: used |= 1 << g.sret_reg
+ for i..cs_n:
+  r = cs_pool[i]
+  if (used & (1 << r)) == 0:
+   g.tco_acc_reg = r
+   found = false
+   for j..g.n_saved { if g.saved_regs[j] == r { found = true; break } }
+   if !found { g.saved_regs[g.n_saved] = r; g.n_saved++ }
+   return 2
+ 0
+
+_store_call_args_loop(g *XGen, call_eid uint) uses alloc mem:
+ f = g.sm.fns[g.cur_fn]
+ ex = g.sm.ctx.exprs[call_eid]; ei = g.sm.einfo[call_eid]
+ if f.par_n == 0 { g.a.jmp_pos(g.tco_pos); return }
+ if f.par_n == 1:
+  pt = g.sm.fparams[f.par_s].ty
+  ai = if ei.ord_n > 0: g.sm.tids[ei.ord_s] else: NO
+  if ai < ex.ival: x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0)
+  else: g.a.mov_ri64(RAX, 0)
+  st_loc(g, RAX, 0, pt)
+  g.a.jmp_pos(g.tco_pos); return
+ use sls = vec.with_cap<uint>(f.par_n)
+ for _..f.par_n: sls.push(NO)
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+  pt = g.sm.fparams[f.par_s + pi].ty
+  x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0)
+  sl = alloc_tmp(g, 8, 8); st64_fp(g, RAX, sl); sls[pi] = sl
+ for pi..f.par_n:
+  pt = g.sm.fparams[f.par_s + pi].ty
+  if sls[pi] != NO: ld64_fp(g, RAX, sls[pi]) else: g.a.mov_ri64(RAX, 0)
+  st_loc(g, RAX, pi, pt)
+ g.a.jmp_pos(g.tco_pos)
+
+// --- Sibling tail-call optimization (`jmp target` after tearing down caller frame) ---
+_sib_no_stack_addr(sm *Sema, eid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
+ if k == EK_ADDROF:
+  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+  if ae.kind == EK_IDENT && (aei.rk == RK_LOCAL || aei.rk == RK_SELF || (aei.rk == RK_WITH_FIELD && aei.r3 == 0)): return false
+  if ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 == 0: return false
+  if ae.kind == EK_INDEX: return false
+  return _sib_no_stack_addr(sm, ex.a)
+ if k == EK_FIELD && ei.rk == RK_SLICE_PTR && ei.r1 != 0: return false
+ if k == EK_INDEX: return false
+ if k == EK_CAST || k == EK_UNARY: return _sib_no_stack_addr(sm, ex.b)
+ if k == EK_FIELD || k == EK_DEREF: return _sib_no_stack_addr(sm, ex.a)
+ true
+
+_simple_reg_mask(g *XGen, eid uint) uint:
+ sm = g.sm; cur = eid; ex = sm.ctx.exprs[cur]
+ while ex.kind == EK_CAST && x64_reg.is_noop_cast(sm, sm.einfo[ex.b].ty, sm.einfo[cur].ty) { cur = ex.b; ex = sm.ctx.exprs[cur] }
+ ei = sm.einfo[cur]; rk = ei.rk; k = ex.kind
+ if rk == RK_CONST { hr = x64_opt2.find_hc(g, ei.r1); return if hr != 0: 1 << hr else: 0 }
+ if k == EK_INT || k == EK_CHAR { v = if k == EK_CHAR: ex.ival & 0xff else: ex.ival; hr = x64_opt2.find_hc(g, v); return if hr != 0: 1 << hr else: 0 }
+ if k == EK_IDENT:
+  if rk == RK_LOCAL && ei.r1 < g.loc_reg.len && g.loc_reg[ei.r1] != 0: return 1 << g.loc_reg[ei.r1]
+  if (rk == RK_SELF || rk == RK_SELF_FIELD) && g.self_reg != 0: return 1 << g.self_reg
+  if rk == RK_WITH_FIELD && ei.r3 != 0 && ei.r1 < g.loc_reg.len && g.loc_reg[ei.r1] != 0: return 1 << g.loc_reg[ei.r1]
+  return 0
+ if k == EK_ADDROF:
+  ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+  if ae.kind == EK_IDENT && aei.rk == RK_SELF_FIELD && g.self_reg != 0: return 1 << g.self_reg
+  if ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 != 0 && sm.ctx.exprs[ae.a].kind == EK_IDENT && sm.einfo[ae.a].rk == RK_LOCAL:
+   lid = sm.einfo[ae.a].r1; return if lid < g.loc_reg.len && g.loc_reg[lid] != 0: 1 << g.loc_reg[lid] else: 0
+  return 0
+ if k == EK_FIELD && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL:
+  lid = sm.einfo[ex.a].r1
+  if (rk == RK_SLICE_PTR && ei.r1 == 0) || (rk == RK_SLICE_LEN && ei.r1 == NO):
+   if x64_sroa.is_sp_param(g, lid) { sl = if rk == RK_SLICE_PTR: g.sp_ptr[lid] else: g.sp_len[lid]; return if g.loc_reg[sl] != 0: 1 << g.loc_reg[sl] else: 0 }
+  if rk == RK_FIELD && ei.r3 != 0 && lid < g.loc_reg.len && g.loc_reg[lid] != 0: return 1 << g.loc_reg[lid]
+ 0
+
+_can_sib_tail(g *XGen, eid uint) bool uses mem:
+ sm = g.sm; f = sm.fns[g.cur_fn]
+ if (!g.release && f.ens_n != 0) || f.ret_lid != NO || g.n_xsaved > 0: return false
+ if f.ret != T_VOID && !is_scalar(sm, f.ret): return false
+ if drop_plan.fn_has_drops(sm, g.cur_fn): return false
+ cid = eid; ex = sm.ctx.exprs[eid]; is_try = false
+ if ex.kind == EK_TRY:
+  if sm.einfo[eid].rk == RK_OPT_TRY || !f.fallible: return false
+  if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+  cid = ex.a; is_try = true
+ if drop_plan.expr_acts(sm, cid).1 > 0 || drop_plan.has_temp(sm, cid): return false
+ ce = sm.ctx.exprs[cid]; if ce.kind != EK_CALL: return false
+ if fstr.has_view(sm, ce): return false
+ ci = sm.einfo[ce.a]
+ if ci.rk != RK_FN && ci.rk != RK_METHOD: return false
+ inl_ok, _ = x64_opt2.is_inlined_leaf_call(g, cid, 0)
+ if inl_ok: return false
+ cf = sm.fns[ci.r1]; is_m = ci.rk == RK_METHOD
+ if cf.fallible != f.fallible || cf.fallible != is_try || cf.ret != f.ret: return false
+ n_arg = if g.is_win: 4 else: 6
+ nslots = (if is_m: 1 else: 0) + cf.par_n
+ if nslots > n_arg: return false
+ if is_m && ci.r2 == 0:
+  base = sm.ctx.exprs[ce.a].a; bei = sm.einfo[base]
+  if !sm.is_ptr(bei.ty): return false
+  if !x64_reg.can_simple(sm, base, bei.ty) || !_sib_no_stack_addr(sm, base): return false
+ cei = sm.einfo[cid]
+ for pi..cf.par_n:
+  pt = sm.fparams[cf.par_s + pi].ty
+  if !is_scalar(sm, pt): return false
+  ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+  if ai < ce.ival:
+   av = sm.ctx.cargs[ce.d + ai].val
+   if !x64_reg.can_simple(sm, av, pt) || !_sib_no_stack_addr(sm, av): return false
+ true
+
+_emit_tail_teardown(g *XGen) uses alloc:
+ if g.frameless: return
+ if g.n_saved == 0 { g.a.leave_(); return }
+ g.a.lea(RSP, RBP, 0 - ((g.n_saved * 8) as int))
+ i = g.n_saved; while i > 0 { i--; g.a.pop(g.saved_regs[i]) }
+ g.a.pop(RBP)
+
+_emit_tail_jmp(g *XGen, cf_id uint) uses alloc:
+ // Emit raw jmp rel32 (NOT XI_JMP32) so x64_icf keeps arg setup live and relocates FX_FN cleanly.
+ g.a.u8(0xe9); p = g.a.rel32_slot()
+ g.a.add_fix(FX_FN, p, cf_id)
+
+try_emit_sib_tail(g *XGen, eid uint) bool uses alloc mem:
+ if g.clean.len != 0 || g.cur_fn == NO || g.tco_acc_reg != 0 || !_can_sib_tail(g, eid): return false
+ sm = g.sm; ex = sm.ctx.exprs[eid]; cid = if ex.kind == EK_TRY: ex.a else: eid
+ ce = sm.ctx.exprs[cid]; cei = sm.einfo[cid]; ci = sm.einfo[ce.a]; cf_id = ci.r1; cf = sm.fns[cf_id]
+ is_m = ci.rk == RK_METHOD; w = g.is_win
+ nslots = (if is_m: 1 else: 0) + cf.par_n
+ // Check whether any pinned arg/self reg conflicts with target arg regs.
+ dst_mask = 0
+ for s..nslots: dst_mask |= 1 << x64_rt_linux.arg_reg(w, s)
+ need_tmp = false
+ if is_m:
+  if ci.r2 != 0:
+   if g.self_reg != 0 && (dst_mask & (1 << g.self_reg)) != 0: need_tmp = true
+  else:
+   if (_simple_reg_mask(g, sm.ctx.exprs[ce.a].a) & dst_mask) != 0: need_tmp = true
+ for pi..cf.par_n:
+  ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+  if ai < ce.ival:
+   av = sm.ctx.cargs[ce.d + ai].val
+   if (_simple_reg_mask(g, av) & dst_mask) != 0: need_tmp = true
+ if !need_tmp:
+  if is_m:
+   a0 = x64_rt_linux.arg_reg(w, 0)
+   if ci.r2 != 0: ld_self(g, a0) else: _= x64_reg.try_emit_simple(g, sm.ctx.exprs[ce.a].a, a0)
+  ab = if is_m: 1 else: 0
+  for pi..cf.par_n:
+   ar = x64_rt_linux.arg_reg(w, ab + pi)
+   ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+   if ai < ce.ival: _= x64_reg.try_emit_simple(g, sm.ctx.cargs[ce.d + ai].val, ar)
+   else: g.a.mov_ri64(ar, 0)
+ else:
+  if g.frameless: return false
+  sl uint[6]
+  s = 0
+  if is_m:
+   sl[0] = alloc_tmp(g, 8, 8)
+   if ci.r2 != 0: ld_self(g, RAX) else: _= x64_reg.try_emit_simple(g, sm.ctx.exprs[ce.a].a, RAX)
+   st64_fp(g, RAX, sl[0]); s = 1
+  for pi..cf.par_n:
+   sl[s] = alloc_tmp(g, 8, 8)
+   ai = if pi < cei.ord_n: sm.tids[cei.ord_s + pi] else: NO
+   if ai < ce.ival: _= x64_reg.try_emit_simple(g, sm.ctx.cargs[ce.d + ai].val, RAX)
+   else: g.a.mov_ri64(RAX, 0)
+   st64_fp(g, RAX, sl[s]); s++
+  for k..nslots: ld64_fp(g, x64_rt_linux.arg_reg(w, k), sl[k])
+ _emit_tail_teardown(g)
+ _emit_tail_jmp(g, cf_id)
+ true
+
+/// Emits direct self-TCO, additive self-TCO, or sibling tail-call; returns `true` if handled.
+try_emit_tco(g *XGen, eid uint) bool uses alloc mem:
+ if g.clean.len != 0 || g.cur_fn == NO: return false
+ if !g.release && g.sm.fns[g.cur_fn].ens_n != 0: return false
+ if g.tco_pos != NO:
+  if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
+  ex = g.sm.ctx.exprs[eid]
+  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn):
+   x64_expr.emit_val(g, ex.b, 0)
+   g.a.add(g.tco_acc_reg, RAX)
+   _store_call_args_loop(g, ex.c)
+   return true
+ try_emit_sib_tail(g, eid)
+
+// --- Shrink-wrapped additive TCO for `f(n): if n <|<= K: return n|C; lhs + f(n - D)` ---
+_is_p0(sm *Sema, eid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == 0
+
+try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
+ sm = g.sm; f = sm.fns[fid]
+ if f.body_n != 2 || f.par_n != 1 || f.recv != NO || f.fallible || f.ret_lid != NO: return false
+ if !g.release && (f.req_n != 0 || f.ens_n != 0): return false
+ if drop_plan.fn_has_drops(sm, fid): return false
+ rt = sm.tys[f.ret]; p0t = sm.fparams[f.par_s].ty
+ if rt.kind != K_INT || rt.a != 64 || p0t != f.ret || f.nlocals != 1: return false
+ s0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; s1 = sm.ctx.stmts[sm.ctx.ids[f.body_s + 1]]
+ if s0.kind != SK_IF: return false
+ d = sm.ctx.ifs[s0.a]
+ if d.el_n != 0 || d.eb_n != 0 || d.has_bind || d.th_n != 1: return false
+ ce = sm.ctx.exprs[d.cond]
+ if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !_is_p0(sm, ce.b): return false
+ ic = x64_opt.const_u64(sm, ce.c)
+ if !ic.ok || !x64_opt.fits_i32(ic.v): return false
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+ if ts.kind != SK_RETURN || ts.a == NO: return false
+ ret_p0 = _is_p0(sm, ts.a); rc_opt = if ret_p0: bk_util.OptU{ok=true v=0} else: x64_opt.const_u64(sm, ts.a)
+ if !ret_p0 && !rc_opt.ok: return false
+ rc = rc_opt.v
+ tail_e = if s1.kind == SK_EXPR: s1.a elif s1.kind == SK_RETURN && s1.a != NO: s1.a else: NO
+ if tail_e == NO: return false
+ te = sm.ctx.exprs[tail_e]
+ if te.kind != EK_BINARY || te.a != BO_ADD || !_is_self_call(sm, te.c, fid): return false
+ cex = sm.ctx.exprs[te.c]; cei = sm.einfo[te.c]
+ ai = if cei.ord_n > 0: sm.tids[cei.ord_s] else: NO
+ if ai >= cex.ival: return false
+ x64_reg.plan_fn(g, fid)
+ if g.loc_ty.len != 1 || g.loc_nopin[0] != 0: return false
+ g.loc_off.clear(); g.loc_off.push(0)
+ g.loc_reg[0] = RBX; g.n_saved = 2; g.saved_regs[0] = RBX; g.saved_regs[1] = R12
+ g.hc_n = 0; g.n_xsaved = 0; g.uses_r89 = true
+ g.tcur = 16; g.tmax = 16; g.tpin = 16; g.sret_off = 0; g.self_off = 0
+ g.tco_pos = NO; g.tco_acc_reg = 0; g.frameless = false
+ a0_reg = x64_rt_linux.arg_reg(g.is_win, 0)
+ cc = x64_opt.int_cc(ce.a, rt.flag); inv_cc = cc ^ 1
+ // Frameless fast-path base case before prologue.
+ g.a.cmp_i(a0_reg, ic.v as int); j_slow = g.a.jcc_rel32(inv_cc)
+ if ret_p0: g.a.mov_rr(RAX, a0_reg) else: g.a.mov_ri64(RAX, rc)
+ g.a.ret_()
+ g.a.patch_here(j_slow)
+ slow_pos = g.a.pos()
+ lhs_self = _is_self_call(sm, te.b, fid) && sm.einfo[te.b].ord_n > 0 && sm.tids[sm.einfo[te.b].ord_s] < sm.ctx.exprs[te.b].ival
+ a0_e = sm.ctx.cargs[cex.d + ai].val; a0ex = sm.ctx.exprs[a0_e]
+ subc = if a0ex.kind == EK_BINARY && a0ex.a == BO_SUB && _is_p0(sm, a0ex.b): x64_opt.const_u64(sm, a0ex.c) else: bk_util.OptU{}
+ if lhs_self:
+  lex = sm.ctx.exprs[te.b]; lei = sm.einfo[te.b]; lai = sm.tids[lei.ord_s]
+  la0 = sm.ctx.cargs[lex.d + lai].val; la0e = sm.ctx.exprs[la0]
+  lsubc = if la0e.kind == EK_BINARY && la0e.a == BO_SUB && _is_p0(sm, la0e.b): x64_opt.const_u64(sm, la0e.c) else: bk_util.OptU{}
+  if lsubc.ok && x64_opt.fits_i32(lsubc.v) && lsubc.v != 0xffffffff80000000 && subc.ok && x64_opt.fits_i32(subc.v) && subc.v != 0xffffffff80000000:
+   // Pure register-only loop: emit compact frame directly (in_fn=false keeps slow_pos fixed).
+   g.a.push(RBP); g.a.mov_rr(RBP, RSP); g.a.push(RBX); g.a.push(R12)
+   if g.is_win: g.a.sub_i(RSP, 32)
+   g.a.mov_rr(RBX, a0_reg); g.a.mov_ri64(R12, 0)
+   body = g.a.pos()
+   g.a.lea(RAX, RBX, (0 - lsubc.v) as int)
+   g.a.cmp_i(RAX, ic.v as int)
+   if ret_p0:
+    j_bc = g.a.jcc_rel32(cc)
+    g.a.mov_rr(a0_reg, RAX); g.a.call_pos(slow_pos)
+    g.a.patch_here(j_bc)
+   else:
+    j_do = g.a.jcc_rel32(inv_cc)
+    g.a.mov_ri64(RAX, rc); j_dn = g.a.jmp_rel32()
+    g.a.patch_here(j_do); g.a.mov_rr(a0_reg, RAX); g.a.call_pos(slow_pos)
+    g.a.patch_here(j_dn)
+   g.a.add(R12, RAX)
+   g.a.sub_i(RBX, subc.v as int)
+   g.a.cmp_i(RBX, ic.v as int); g.a.jcc_pos(inv_cc, body)
+   if ret_p0: g.a.lea_idx(RAX, RBX, R12, 0, 0)
+   elif rc == 0: g.a.mov_rr(RAX, R12)
+   elif x64_opt.fits_i32(rc): g.a.lea(RAX, R12, rc as int)
+   else { g.a.mov_ri64(RAX, rc); g.a.add(RAX, R12) }
+   if g.is_win: g.a.add_i(RSP, 32)
+   g.a.pop(R12); g.a.pop(RBX); g.a.pop(RBP); g.a.ret_()
+   return true
+ // General slow path using standard frame (supports arbitrary lhs & step exprs).
+ fp_p = x64_gen.begin_frame_pub(g)
+ g.a.mov_rr(RBX, a0_reg); g.a.mov_ri64(R12, 0)
+ body = g.a.pos()
+ x64_expr.emit_coerce(g, te.b, f.ret, 0)
+ g.a.add(R12, RAX)
+ if subc.ok && x64_opt.fits_i32(subc.v) && subc.v != 0xffffffff80000000: g.a.sub_i(RBX, subc.v as int)
+ else { x64_expr.emit_coerce(g, a0_e, p0t, 0); g.a.mov_rr(RBX, RAX) }
+ g.a.cmp_i(RBX, ic.v as int); g.a.jcc_pos(inv_cc, body)
+ if ret_p0: g.a.lea_idx(RAX, RBX, R12, 0, 0)
+ elif rc == 0: g.a.mov_rr(RAX, R12)
+ elif x64_opt.fits_i32(rc): g.a.lea(RAX, R12, rc as int)
+ else { g.a.mov_ri64(RAX, rc); g.a.add(RAX, R12) }
+ emit_epilog(g)
+ x64_gen.finish_frame_pub(g, fp_p)
+ true

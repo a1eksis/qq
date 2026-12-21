@@ -128,11 +128,14 @@ Sema._intern_u(key uint, t Ty) uint:
 Sema.mk_ptr(ic bool, inn uint) uint uses alloc mem: _intern_u(((if ic: 2 else: 1) << 32) | inn, Ty{kind=K_PTR a=inn flag=ic})
 Sema.mk_slice(inn uint, ic bool) uint uses alloc mem: _intern_u(((if ic: 8 else: 3) << 32) | inn, Ty{kind=K_SLICE a=inn flag=ic})
 Sema.mk_array(inn uint, ln uint) uint uses alloc mem:
- sb = str.buf_new(); sb.push("ar:"); sb.push_u64(inn); sb.push_byte(':'); sb.push_u64(ln)
- intern(ctx.sp.take(&sb), Ty{kind=K_ARRAY a=inn b=ln})
+ t = Ty{kind=K_ARRAY a=inn b=ln}
+ // Unary keys keep the high bit clear. Keep the full length on error paths.
+ if ln < 1<<31 && inn <= NO: return _intern_u((1<<63) | (ln<<32) | inn, t)
+ sb = f"ar:{inn}:{ln}"
+ intern(ctx.sp.take(&sb), t)
 Sema.mk_opt(inn uint) uint uses alloc mem: _intern_u((4 << 32) | inn, Ty{kind=K_OPT a=inn})
 Sema.mk_struct(sid uint) uint uses alloc mem:
- while vec_elem.len <= sid: vec_elem.push(NO - 1)
+ if vec_elem.len <= sid: vec_elem.grow_fill(sid + 1, NO - 1)
  _intern_u((5 << 32) | sid, Ty{kind=K_STRUCT a=sid})
 Sema.mk_enum(eid uint) uint uses alloc mem: _intern_u((6 << 32) | eid, Ty{kind=K_ENUM a=eid})
 Sema.mk_iface(iid uint) uint uses alloc mem: _intern_u((7 << 32) | iid, Ty{kind=K_IFACE a=iid})
@@ -176,27 +179,15 @@ Sema.push_strs(tmp Vec<str>) uint uses alloc:
  t.close(); st
 
 Sema.sync_tables() uses alloc:
- if einfo.len < ctx.exprs.len:
-  o = einfo.len; n = ctx.exprs.len; einfo.reserve(n - o)
-  trust:
-   memzero((&einfo.ptr[o]) as *byte, (n - o) * ExprInfo.size)
-   for i in o..n { einfo.ptr[i].ty = T_VOID; einfo.ptr[i].iface_impl = NO }
-   einfo.len = n
- if sinfo.len < ctx.stmts.len:
-  o = sinfo.len; n = ctx.stmts.len; sinfo.reserve(n - o)
-  trust:
-   memzero((&sinfo.ptr[o]) as *byte, (n - o) * StmtInfo.size)
-   for i in o..n { sinfo.ptr[i].var_id = NO; sinfo.ptr[i].var2_id = NO; sinfo.ptr[i].var_ty = T_VOID; sinfo.ptr[i].extra = NO }
-   sinfo.len = n
+ if einfo.len < ctx.exprs.len: einfo.grow_fill(ctx.exprs.len, ExprInfo{ty=T_VOID iface_impl=NO})
+ if sinfo.len < ctx.stmts.len: sinfo.grow_fill(ctx.stmts.len, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
  if if_var.len < ctx.ifs.len:
-  o = if_var.len; n = ctx.ifs.len; if_var.reserve(n - o); if_ty.reserve(n - o)
-  trust { for i in o..n { if_var.ptr[i] = NO; if_ty.ptr[i] = T_VOID }; if_var.len = n; if_ty.len = n }
+  if_var.grow_fill(ctx.ifs.len, NO)
+  if_ty.grow_fill(ctx.ifs.len, T_VOID)
  if elif_var.len < ctx.elifs.len:
-  o = elif_var.len; n = ctx.elifs.len; elif_var.reserve(n - o); elif_ty.reserve(n - o)
-  trust { for i in o..n { elif_var.ptr[i] = NO; elif_ty.ptr[i] = T_VOID }; elif_var.len = n; elif_ty.len = n }
- if pinfo.len < ctx.pats.len:
-  o = pinfo.len; n = ctx.pats.len; pinfo.reserve(n - o)
-  trust { memzero((&pinfo.ptr[o]) as *byte, (n - o) * PatInfo.size); for i in o..n { pinfo.ptr[i].vid = NO }; pinfo.len = n }
+  elif_var.grow_fill(ctx.elifs.len, NO)
+  elif_ty.grow_fill(ctx.elifs.len, T_VOID)
+ if pinfo.len < ctx.pats.len: pinfo.grow_fill(ctx.pats.len, PatInfo{vid=NO})
 
 Sema.is_int(id uint) bool: tys[id].kind == K_INT
 Sema.is_float(id uint) bool: tys[id].kind == K_FLOAT

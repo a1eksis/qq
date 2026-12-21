@@ -11,20 +11,26 @@ index_slot(sc *SCtx,st *State,id uint,iter bool=false) (uint,uint):
  safety_field.slot(sc,st,id)
 
 reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
- use roots=vec.new<uint>(); safety_borrow.collect_place_owners(sc,id,st,&roots)
- if roots.len==1:
+ // Copy roots into the reservation stack before checking any nested operand.
+ o=sc.tmp_own; o.b.clear()
+ safety_borrow.collect_place_owners(sc,id,st,&o.b)
+ if o.b.len==1:
   root,field=index_slot(sc,st,base)
-  if root==roots[0] { sc.idx_own.push(IndexRoot{root field}); return }
- for v in roots: sc.idx_own.push(IndexRoot{v 0})
+  if root==o.b[0] { sc.idx_own.push(IndexRoot{root field}); return }
+ for v in o.b: sc.idx_own.push(IndexRoot{v 0})
 
 // A completed element store selects its container. Keep enclosing indices pinned.
-reserved_slot(sc *SCtx,st *State,id,key uint) uint:
+reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses alloc mem io:
  iter=sc.idx_own.len==sc.idx_base
- if iter && key==(id|(1<<30)):
+ if sc.iter_own.len>0 && key==(id|(1<<30)):
   ex=&sc.sm.ctx.exprs[id]
-  if ex.kind==EK_INDEX: id=ex.a
+  if ex.kind==EK_DEREF: via=sc.sm.einfo[ex.a].ty
+  elif ex.kind==EK_INDEX:
+   base=ex.a
+   if st.pointers.len>0: check_iter_alias(sc,st,base,key,fi,ln,col)
+   if iter: id=base
  _,field=index_slot(sc,st,id,iter)
- field
+ (field,via)
 
 index_conflict(sc *SCtx,v,field uint) bool:
  for i in sc.idx_base..sc.idx_own.len:
@@ -74,49 +80,6 @@ check_iter_alias(sc *SCtx,st *State,id,key,fi,ln,col uint) uses alloc mem io:
   whole=p.field==safety_pointer.PTR_ADDRESS && p.via.pid==0
   slot=if whole && safety_field.scalar_storage(sm,ei.ty): ei.r2+1 else: 0
   check_iter_write(sc,p.own,slot,NO,key,fi,ln,col)
-
-// A slice of an inline array stays in that field. Stored views can point across fields.
-struct _FieldArg: root,slot uint, view bool
-
-_inline_arg(sc *SCtx,id uint) ?_FieldArg uses alloc:
- sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
- if e.kind==EK_CAST && sm.einfo[id].ty==T_STR { id=e.b; e=ctx.exprs[id] }
- view=e.kind!=EK_ADDROF
- if e.kind in EK_SLICE,EK_ADDROF: id=e.a
- field=sm.einfo[id]; ty=field.ty
- if ty==NO || (view && sm.tys[ty].kind!=K_ARRAY): return none
- if sm.tys[ty].kind==K_STRUCT:
-  elem=sm.vec_buf_elem(ty)
-  if elem!=NO: ty=elem
- if ty==NO || safety_util.is_escape_ty0(sm,ty): return none
- if field.rk==RK_SELF_FIELD: return _FieldArg{sc.self_vid field.r2 view}
- if field.rk!=RK_FIELD: return none
- base=sm.einfo[ctx.exprs[id].a]
- if base.rk==RK_SELF: return _FieldArg{sc.self_vid field.r2 view}
- if base.rk!=RK_LOCAL: return none
- _FieldArg{base.r1 field.r2 view}
-
-// Only relax the conflict between these operands, never the mutation checks.
-sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
- sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
- if ex.kind!=EK_CALL || i>=ex.ival || j>=ex.ival: return false
- fn_=sm.einfo[ex.a]; f=fn_.r1
- if fn_.rk!=RK_FN || sm.fns[f].recv!=NO || sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
- lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
- no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
- if no_escape:
-  if a=_inline_arg(sc,lhs):
-   if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
- if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
-  // Only explicit arguments can change a bound. Defaults are appended constants.
-  n=ex.ival
-  while n>0 && ctx.cargs[ex.d+n-1].is_def: n--
-  if n==3 && sm.fns[f].par_n==3 && safety_split.three_slices(sc,ex.d): return true
-  if safety_split.disjoint(sc,lhs,rhs,n==2): return true
- a=sm.einfo[lhs]; b=sm.einfo[rhs]
- if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
- // Distinct inline addresses need not imply distinct stored pointers.
- safety_field.separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)
 
 _has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false

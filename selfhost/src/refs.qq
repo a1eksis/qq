@@ -326,13 +326,15 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
    if !seen.has(sb.as_str()) { s=wsp.dup(sb.as_str()); seen.set(s,1); out.push(s) }
  sort_strs(out)
 
-_load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx) int uses io alloc mem:
+load_cli(fsp *Pool, files *Vec<str>, ctx *Ctx, json,ast_only bool=false) int uses io alloc mem:
+ ctx.quiet=json
  msg = resolve_inputs(fsp, files)
  if msg.len > 0:
-  if ctx.quiet: _ = load.load_error(ctx, msg)
+  if json: _ = load.load_error(ctx, msg)
   else: io.eprintln(msg)
-  return 2
- if load.load_files(ctx, files): 0 else: 1
+  return check_failed(ctx,2)
+ ok=if ast_only: parse_files_only(ctx,files) else: load.load_files(ctx,files)
+ if ok: 0 else: check_failed(ctx)
 
 /// `qq std [mod] [--all] [--lines] [--json]`
 cmd_std(st, n uint) int uses io alloc mem:
@@ -394,14 +396,12 @@ cmd_refs(st, n uint, cmd str) int uses io alloc mem:
   return 2
  if query.len == 0 { io.eprintln(if transitive: "usage: qq impact <Name> [--tests] [--count] [--json] [files...]" else: "usage: qq refs <Name> [--count] [--json] [files...]"); return 2 }
  fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
- ctx.quiet = (transitive || own) && as_json
- lrc = _load_cli(&fsp, &files, &ctx)
+ lrc=load_cli(&fsp,&files,&ctx,as_json)
+ if lrc!=0: return lrc
  if transitive || own:
-  if lrc == 0: lrc = if own: ownership.run(&ctx,query,as_json) else: impact.run(&ctx,query,cnt_only,as_json,tests)
-  if as_json && ctx.errs > 0:
-   out = str.buf_new()
-   autofix.check_json(&ctx, true, 0, "", "", &out); io.print(out.as_str())
- elif lrc==0:
+  lrc = if own: ownership.run(&ctx,query,as_json) else: impact.run(&ctx,query,cnt_only,as_json,tests)
+  if as_json && ctx.errs > 0: return check_failed(&ctx,lrc)
+ else:
   sb=str.buf_new(); format_refs(&ctx,query,cnt_only,as_json,&sb)
   if cnt_only || as_json: sb.push_byte('\n')
   io.print(sb.as_str())
@@ -452,7 +452,7 @@ cmd_context(st,n uint,dense bool) int uses io alloc mem:
  if budget > 0 && as_json { io.eprintln("qq context: --bytes cannot be combined with --json"); return 2 }
  if query.len == 0 { io.eprintln("usage: qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]"); return 2 }
  fsp = pool_new(); ctx = ctx_new(); defer close_ctx_srcs(&ctx)
- lrc = _load_cli(&fsp, &files, &ctx)
+ lrc=load_cli(&fsp,&files,&ctx,as_json)
  if lrc != 0: return lrc
  sb=str.buf_new()
  if !format_context(&ctx,query,dense,as_json,if show_all: 0 else: limit,budget,&sb):

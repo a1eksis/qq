@@ -31,32 +31,17 @@ Deque<T>.cap() uint: if _buf.len > 0: _buf.len else: _buf.cap
 Deque<T>.clear() { _head = 0; _len = 0 }
 Deque<T>.close() uses alloc { _buf.close(); _head = 0; _len = 0 }
 
-Deque<T>._init(fill T) uses alloc:
- nc = if _buf.cap >= 8 && (_buf.cap & (_buf.cap - 1)) == 0: _buf.cap else: 8
- _buf.reserve(nc)
- for _..nc: _buf.push(fill)
- _head = 0
-
 Deque<T>._grow(fill T) uses alloc:
- old = _buf.len
- nc = old * 2
- if _head == 0:
-  _buf.reserve(old)
-  for _..old: _buf.push(fill)
-  return
- nb = vec.with_cap<T>(nc)
- sl = _buf.as_slice()
- nb.extend_slice(sl[_head..old])
- nb.extend_slice(sl[.._head])
- for _..old: nb.push(fill)
- _buf.close()
- _buf = nb
- _head = 0
+ if _buf.len == 0:
+  nc = if _buf.cap >= 8 && (_buf.cap & (_buf.cap - 1)) == 0: _buf.cap else: 8
+  _buf.grow_fill(nc, fill)
+ else:
+  // Duplicating a full ring makes its logical range contiguous at the same head.
+  _buf.extend_from_within(0, _buf.len)
 
 /// Appends `v` to the back of the deque in amortized O(1).
 Deque<T>.push_back(v T) uses alloc:
  assert(!T.has_close)
- if _buf.len == 0 { _init(v); _len = 1; return }
  if _len == _buf.len: _grow(v)
  mask = _buf.len - 1
  _buf.set((_head + _len) & mask, v)
@@ -65,7 +50,6 @@ Deque<T>.push_back(v T) uses alloc:
 /// Prepends `v` to the front of the deque in amortized O(1).
 Deque<T>.push_front(v T) uses alloc:
  assert(!T.has_close)
- if _buf.len == 0 { _init(v); _len = 1; return }
  if _len == _buf.len: _grow(v)
  mask = _buf.len - 1
  _head = (_head + mask) & mask
@@ -372,6 +356,17 @@ test "Deque ring wraparound, growth, indexing, str and struct types":
  assert((ds.pop_front() ?? "") == "first" && (ds.pop_back() ?? "") == "last" && (ds.pop_front() ?? "") == "mid" && ds.is_empty())
  dj = deque_new<_Job>(); dj.push_front(_Job{prio=2 tag="b"}); dj.push_front(_Job{prio=1 tag="a"})
  j0 = dj.pop_front() else trap(); assert(j0.prio == 1 && j0.tag == "a")
+
+test "Deque doubling at every possible head keeps the logical order":
+ for skip..8:
+  d = deque_with_cap<uint>(8)
+  for i..(8 + skip):
+   if i >= 8: _ = d.pop_front()
+   d.push_back(i)
+  d.push_front(91); d.push_back(92)
+  v = d.to_vec()
+  assert(d.cap() == 16 && v.len == 10 && v[0] == 91 && v[9] == 92)
+  for i..8: assert(v[i+1] == skip+i)
 
 test "Deque pop_front distinguishes an inner none from exhaustion across wraparound":
  d = deque_new<?str>()

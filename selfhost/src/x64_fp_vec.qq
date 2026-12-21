@@ -1,0 +1,310 @@
+/// Direct x86-64 exact IEEE-754 non-FMA baseline SSE2 128-bit FP loop kernels:
+/// 1) 4x-unrolled scalar-order `f64` sum reduction (`try_sse2_sum`)
+/// 2) 2x-vector (4 f64/iter) SSE2 `mulpd`+`addpd` AXPY prefix (`try_sse2_axpy`)
+/// 3) 4-way `k`-unroll-and-jam 8-wide SSE2 GEMM kernel (`try_sse2_gemm`)
+/// All kernels preserve exact sequential IEEE-754 non-FMA rounding, SysV & Win64 ABIs, and bounds/alias checks.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_fp.*
+
+struct F64Ref: ok bool, plid, blid uint
+struct U64Arg: ok, is_imm bool, val uint
+
+_is_lid(sm *Sema, eid, lid uint) bool { ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid }
+_not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
+
+_u64_arg(sm *Sema, eid uint) U64Arg:
+ c = x64_opt.const_u64(sm, eid); if c.ok: return U64Arg{ok=true is_imm=true val=c.v}
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.ty == T_U64: return U64Arg{ok=true is_imm=false val=ei.r1}
+ U64Arg{}
+
+_emit_u64(g *XGen, rd uint, a U64Arg) uses alloc { if a.is_imm: g.a.mov_ri64(rd, a.val) else: ld_loc(g, rd, a.val, T_U64) }
+_ld_end(g *XGen, rd, bmode, bval uint) uses alloc { if bmode == 1: g.a.mov_ri64(rd, bval) elif bmode == 2: g.a.mov_rr(rd, bval) else: ld64_fp(g, rd, bval) }
+
+_parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
+ ex = sm.ctx.exprs[eid]; if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
+ ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
+ if _is_lid(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
+ ie = sm.ctx.exprs[ex.b]
+ if ie.kind == EK_BINARY && ie.a == BO_ADD:
+  be = if _is_lid(sm, ie.c, ilid): ie.b elif _is_lid(sm, ie.b, ilid): ie.c else: NO
+  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
+   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
+ F64Ref{}
+
+_ld_f64_loc(g *XGen, xd, lid uint) uses alloc:
+ xr = xreg_of(g, lid); if xr != 0 { mov_xx(&g.a, xd, xr); return }
+ pr = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
+ if pr != 0 { g.a.mov_xr(true, xd, pr); return }
+ ld_s_mem(&g.a, true, xd, RBP, 0 - (g.loc_off[lid] as int))
+
+_st_f64_loc(g *XGen, lid, xs uint) uses alloc:
+ xr = xreg_of(g, lid); if xr != 0 { mov_xx(&g.a, xr, xs); return }
+ pr = if lid < g.loc_reg.len: g.loc_reg[lid] else: 0
+ if pr != 0 { g.a.mov_rx(true, pr, xs); return }
+ st_s_mem(&g.a, true, RBP, 0 - (g.loc_off[lid] as int), xs)
+
+_loc_unaliased(g *XGen, lid uint) bool: lid == NO || (lid < g.loc_nopin.len && g.loc_nopin[lid] == 0)
+
+// --- 1. 4x-unrolled exact IEEE-754 left-to-right `f64` sum reduction (uses xmm0..xmm3 only) ---
+try_sse2_sum(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
+ if !g.uses_r89 || st.d != 1 || (bmode == 2 && (bval == R8 || bval == R9)): return
+ sm = g.sm; ilid = si.var_id
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ ae = sm.ctx.exprs[bs.a]; aei = sm.einfo[bs.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.r1 == ilid || g.loc_nopin[aei.r1] != 0: return
+ sum_lid = aei.r1
+ ie = sm.ctx.exprs[bs.c]
+ if ie.kind != EK_INDEX || ie.flag || sm.einfo[bs.c].ty != T_F64: return
+ be = sm.ctx.exprs[ie.a]; bei = sm.einfo[ie.a]
+ if be.kind != EK_IDENT || bei.rk != RK_LOCAL || bei.r1 == ilid: return
+ arr_lid = bei.r1; bt = bei.ty; bty = sm.tys[bt]; vbe = sm.vec_buf_elem(bt)
+ ckind = 0; alen = 0
+ if bty.kind == K_PTR && vbe == NO: ckind = 0
+ elif bty.kind == K_SLICE: ckind = 1
+ elif bty.kind == K_ARRAY { ckind = 2; alen = bty.b }
+ elif vbe == T_F64: ckind = if bty.kind == K_PTR: 4 else: 3
+ else: return
+ blid = NO
+ if !_is_lid(sm, ie.b, ilid):
+  xe = sm.ctx.exprs[ie.b]; if xe.kind != EK_BINARY || xe.a != BO_ADD: return
+  bx = if _is_lid(sm, xe.c, ilid): xe.b elif _is_lid(sm, xe.b, ilid): xe.c else: NO
+  if bx == NO || sm.ctx.exprs[bx].kind != EK_IDENT || sm.einfo[bx].rk != RK_LOCAL || sm.einfo[bx].ty != T_U64 || sm.einfo[bx].r1 == ilid: return
+  blid = sm.einfo[bx].r1
+ need_chk = !g.unchecked && ckind != 0 && !is_elid(g, bs.c)
+ use sk = vec.with_cap<uint>(8)
+ // RAX = i_cur, RCX = i_end, RDX = n = i_end - i_cur, R8 = start_idx, R9 = end_idx, R10 = ptr
+ ld_loc(g, RAX, ilid, T_U64); _ld_end(g, RCX, bmode, bval)
+ g.a.mov_rr(RDX, RCX); g.a.sub(RDX, RAX); sk.push(g.a.jcc_rel32(CC_BE))
+ g.a.mov_ri64(R11, 0x1000000000000000); g.a.cmp(RDX, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ if blid != NO:
+  ld_loc(g, R8, blid, T_U64); g.a.mov_rr(R9, R8); g.a.add(R9, RCX); sk.push(g.a.jcc_rel32(CC_B))
+  g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_AE)); g.a.add(R8, RAX)
+ else { g.a.mov_rr(R8, RAX); g.a.mov_rr(R9, RCX) }
+ if ckind == 0: ld_loc(g, R10, arr_lid, bt)
+ elif ckind == 1:
+  if x64_sroa.is_sp_param(g, arr_lid):
+   ld_loc(g, R10, g.sp_ptr[arr_lid], T_U64)
+   if need_chk { ld_loc(g, R11, g.sp_len[arr_lid], T_U64); g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A)) }
+  else:
+   ld64_fp(g, R10, g.loc_off[arr_lid])
+   if need_chk { ld64_fp(g, R11, g.loc_off[arr_lid] - 8); g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A)) }
+ elif ckind == 2:
+  fp_addr(g, R10, g.loc_off[arr_lid])
+  if need_chk { g.a.mov_ri64(R11, alen); g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A)) }
+ elif ckind == 3:
+  ld64_fp(g, R10, g.loc_off[arr_lid])
+  if need_chk { ld64_fp(g, R11, g.loc_off[arr_lid] - 8); g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A)) }
+ else:
+  ld_loc(g, R11, arr_lid, bt); g.a.load(R10, R11, 0, 8)
+  if need_chk { g.a.load(R11, R11, 8, 8); g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A)) }
+ g.a.lea_idx(R10, R10, R8, 3, 0)
+ _ld_f64_loc(g, 0, sum_lid)
+ g.a.mov_rr(R8, RDX); g.a.shr_i(R8, 2); g.a.test_(R8, R8); j_tail = g.a.jcc_rel32(CC_E)
+ lp4 = g.a.pos()
+ ld_upd(&g.a, 1, R10, 0); ld_upd(&g.a, 2, R10, 16)
+ movhlps(&g.a, 3, 1); g.a.fp_bin(true, SSE_ADD, 0, 1); g.a.fp_bin(true, SSE_ADD, 0, 3)
+ movhlps(&g.a, 3, 2); g.a.fp_bin(true, SSE_ADD, 0, 2); g.a.fp_bin(true, SSE_ADD, 0, 3)
+ g.a.add_i(R10, 32); g.a.sub_i(R8, 1); g.a.jcc_pos(CC_NE, lp4)
+ g.a.patch_here(j_tail)
+ g.a.and_i(RDX, 3); j_dn = g.a.jcc_rel32(CC_E)
+ lp1 = g.a.pos()
+ ld_s_mem(&g.a, true, 1, R10, 0); g.a.fp_bin(true, SSE_ADD, 0, 1)
+ g.a.add_i(R10, 8); g.a.sub_i(RDX, 1); g.a.jcc_pos(CC_NE, lp1)
+ g.a.patch_here(j_dn)
+ _st_f64_loc(g, sum_lid, 0); st_loc(g, RCX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+
+// --- 2. 2x-vector (4 f64/iter) SSE2 `mulpd`+`addpd` AXPY prefix (uses xmm0..xmm3 only) ---
+try_sse2_axpy(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
+ if !g.uses_r89 || st.d != 1 || (bmode == 2 && (bval == R8 || bval == R9)): return
+ sm = g.sm; jlid = si.var_id
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
+ me = sm.ctx.exprs[bs.c]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
+ alid = NO; be = me.c
+ if sm.ctx.exprs[me.b].kind == EK_IDENT && sm.einfo[me.b].rk == RK_LOCAL && sm.einfo[me.b].r1 != jlid: alid = sm.einfo[me.b].r1
+ elif sm.ctx.exprs[me.c].kind == EK_IDENT && sm.einfo[me.c].rk == RK_LOCAL && sm.einfo[me.c].r1 != jlid { alid = sm.einfo[me.c].r1; be = me.b }
+ else: return
+ br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok: return
+ if !_loc_unaliased(g, alid) || !_loc_unaliased(g, cr.plid) || !_loc_unaliased(g, cr.blid) || !_loc_unaliased(g, br.plid) || !_loc_unaliased(g, br.blid): return
+ use sk = vec.with_cap<uint>(10)
+ // RAX = j_cur, RCX = j_end, RDX = n = j_end - j_cur, R8 = c_ptr, R9 = b_ptr
+ ld_loc(g, RAX, jlid, T_U64); _ld_end(g, RCX, bmode, bval)
+ g.a.mov_rr(RDX, RCX); g.a.sub(RDX, RAX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp_i(RDX, 2); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_ri64(R11, 0x1000000000000000); g.a.cmp(RDX, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ // c_ptr = cr.p + (cr.b + j_cur) * 8; b_ptr = br.p + (br.b + j_cur) * 8
+ if cr.blid != NO { ld_loc(g, R10, cr.blid, T_U64); g.a.add(R10, RAX); sk.push(g.a.jcc_rel32(CC_B)) } else: g.a.mov_rr(R10, RAX)
+ g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_AE)); g.a.shl_i(R10, 3)
+ ld_loc(g, R8, cr.plid, T_U64); g.a.add(R8, R10); sk.push(g.a.jcc_rel32(CC_B))
+ if br.blid != NO { ld_loc(g, R10, br.blid, T_U64); g.a.add(R10, RAX); sk.push(g.a.jcc_rel32(CC_B)) } else: g.a.mov_rr(R10, RAX)
+ g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_AE)); g.a.shl_i(R10, 3)
+ ld_loc(g, R9, br.plid, T_U64); g.a.add(R9, R10); sk.push(g.a.jcc_rel32(CC_B))
+ // n_bytes = n * 8; Disjoint([R8, R8+n_bytes), [R9, R9+n_bytes))
+ g.a.mov_rr(R10, RDX); g.a.shl_i(R10, 3)
+ g.a.mov_rr(R11, R8); g.a.add(R11, R10); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_rr(RCX, R9); g.a.add(RCX, R10); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp(R11, R9); j_ok = g.a.jcc_rel32(CC_BE)
+ g.a.cmp(RCX, R8); sk.push(g.a.jcc_rel32(CC_A))
+ g.a.patch_here(j_ok)
+ _ld_f64_loc(g, 0, alid); unpcklpd(&g.a, 0, 0)
+ // Advance j_cur by (n & ~1) -> store at end; loop 4-wide then 2-wide.
+ g.a.mov_rr(R10, RDX); g.a.and_i(R10, -2); g.a.add(RAX, R10)
+ g.a.mov_rr(RCX, RDX); g.a.shr_i(RCX, 2); g.a.test_(RCX, RCX); j_t2 = g.a.jcc_rel32(CC_E)
+ lp4 = g.a.pos()
+ ld_upd(&g.a, 1, R9, 0); ld_upd(&g.a, 2, R9, 16)
+ mulpd(&g.a, 1, 0); mulpd(&g.a, 2, 0)
+ ld_upd(&g.a, 3, R8, 0); addpd(&g.a, 3, 1); st_upd(&g.a, R8, 0, 3)
+ ld_upd(&g.a, 3, R8, 16); addpd(&g.a, 3, 2); st_upd(&g.a, R8, 16, 3)
+ g.a.add_i(R9, 32); g.a.add_i(R8, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp4)
+ g.a.patch_here(j_t2)
+ g.a.test32_i(RDX, 2); j_dn = g.a.jcc_rel32(CC_E)
+ ld_upd(&g.a, 1, R9, 0); mulpd(&g.a, 1, 0); ld_upd(&g.a, 3, R8, 0); addpd(&g.a, 3, 1); st_upd(&g.a, R8, 0, 3)
+ g.a.patch_here(j_dn)
+ st_loc(g, RAX, jlid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+
+// --- 3. 4-way `k`-unroll-and-jam 16-wide SSE2 GEMM kernel ---
+_emit_gemm_k16(g *XGen, br, am uint) uses alloc:
+ ld_upd(&g.a, 0, br, 0); ld_upd(&g.a, 1, br, 16); ld_upd(&g.a, 2, br, 32); ld_upd(&g.a, 3, br, 48)
+ mulpd(&g.a, 0, am); mulpd(&g.a, 1, am); mulpd(&g.a, 2, am); mulpd(&g.a, 3, am)
+ addpd(&g.a, 4, 0); addpd(&g.a, 5, 1); addpd(&g.a, 6, 2); addpd(&g.a, 7, 3)
+ ld_upd(&g.a, 0, br, 64); ld_upd(&g.a, 1, br, 80); ld_upd(&g.a, 2, br, 96); ld_upd(&g.a, 3, br, 112)
+ mulpd(&g.a, 0, am); mulpd(&g.a, 1, am); mulpd(&g.a, 2, am); mulpd(&g.a, 3, am)
+ addpd(&g.a, 8, 0); addpd(&g.a, 9, 1); addpd(&g.a, 10, 2); addpd(&g.a, 11, 3)
+ g.a.add_i(br, 128)
+
+_emit_gemm_k2(g *XGen, br, am uint) uses alloc:
+ ld_upd(&g.a, 0, br, 0); mulpd(&g.a, 0, am); addpd(&g.a, 4, 0); g.a.add_i(br, 16)
+
+_emit_gemm_k1(g *XGen, br, am uint) uses alloc:
+ ld_s_mem(&g.a, true, 0, br, 0); g.a.fp_bin(true, SSE_MUL, 0, am); g.a.fp_bin(true, SSE_ADD, 4, 0); g.a.add_i(br, 8)
+
+/// Matches `for k..khi { aik = a[arow+k]; brow = k*stride; for j..jhi: c[crow+j] += aik * b[brow+j] }`
+/// and emits a 4-way k-jammed 8-wide SSE2 prefix (saves/restores xmm4..xmm11 locally for full Win64 + loc_xreg safety).
+try_sse2_gemm(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
+ if !g.uses_r89 || st.d != 3 || (bmode == 2 && (bval == R8 || bval == R9)): return
+ sm = g.sm; klid = si.var_id
+ id0 = sm.ctx.ids[st.c]; id1 = sm.ctx.ids[st.c + 1]; id2 = sm.ctx.ids[st.c + 2]
+ s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]; s2 = sm.ctx.stmts[id2]
+ si0 = sm.sinfo[id0]; si1 = sm.sinfo[id1]; si2 = sm.sinfo[id2]
+ if s0.kind != SK_ASSIGN || !si0.is_new || s1.kind != SK_ASSIGN || !si1.is_new: return
+ if s2.kind != SK_FOR_RANGE || s2.flag || s2.f != 0 || s2.d != 1: return
+ sa = s0; sia = si0; sb = s1; sib = si1
+ if sia.var_ty != T_F64 { sa = s1; sia = si1; sb = s0; sib = si0 }
+ if sia.var_ty != T_F64 || sib.var_ty != T_U64: return
+ aik_lid = sia.var_id; brow_lid = sib.var_id; jlid = si2.var_id
+ if g.loc_nopin[aik_lid] != 0 || g.loc_nopin[brow_lid] != 0: return
+ if aik_lid == klid || brow_lid == klid || jlid == klid || aik_lid == brow_lid || aik_lid == jlid || brow_lid == jlid: return
+ ar = _parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return
+ bm = sm.ctx.exprs[sb.c]; if bm.kind != EK_BINARY || bm.a != BO_MUL || sm.einfo[sb.c].ty != T_U64: return
+ se = if _is_lid(sm, bm.b, klid): bm.c elif _is_lid(sm, bm.c, klid): bm.b else: NO
+ if se == NO: return
+ stride = _u64_arg(sm, se); if !stride.ok: return
+ jlo = _u64_arg(sm, s2.a); jhi = _u64_arg(sm, s2.b); if !jlo.ok || !jhi.ok: return
+ bs = sm.ctx.stmts[sm.ctx.ids[s2.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
+ cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
+ me = sm.ctx.exprs[bs.c]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
+ be = if _is_lid(sm, me.b, aik_lid): me.c elif _is_lid(sm, me.c, aik_lid): me.b else: NO
+ if be == NO: return
+ br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return
+ if !_not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return
+ if !_not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return
+ if (!stride.is_imm && !_not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !_not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !_not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return
+ if !_loc_unaliased(g, ar.plid) || !_loc_unaliased(g, ar.blid) || !_loc_unaliased(g, br.plid) || !_loc_unaliased(g, cr.plid) || !_loc_unaliased(g, cr.blid): return
+ if (!stride.is_imm && !_loc_unaliased(g, stride.val)) || (!jlo.is_imm && !_loc_unaliased(g, jlo.val)) || (!jhi.is_imm && !_loc_unaliased(g, jhi.val)): return
+ // Frame temps: slot (56B), xsv (192B for xmm4..15).
+ slot = alloc_tmp(g, 56, 8); xsv = alloc_tmp(g, 192, 16)
+ use sk = vec.with_cap<uint>(24)
+ // 1. nk = k_hi - k_cur >= 4, k_cnt = nk >> 2, k_new = k_cur + (k_cnt << 2).
+ _ld_end(g, R9, bmode, bval); ld_loc(g, R8, klid, T_U64)
+ g.a.mov_rr(R10, R9); g.a.sub(R10, R8); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp_i(R10, 4); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_ri64(R11, 0x1000000000000000); g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ g.a.shr_i(R10, 2); st64_fp(g, R10, slot - 40)
+ g.a.lea_idx(R9, R8, R10, 2, 0); st64_fp(g, R9, slot - 16)
+ // 2. nj = j_hi - j_lo >= 16.
+ _emit_u64(g, RCX, jlo); _emit_u64(g, RDX, jhi)
+ g.a.mov_rr(R10, RDX); g.a.sub(R10, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp_i(R10, 16); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ st64_fp(g, R10, slot - 8)
+ // 3. B range [b_row0, b_end) and stride_bytes with exact overflow checks (b_end = b + ((k_new-1)*stride + j_hi)*8).
+ _emit_u64(g, R10, stride); g.a.mov_ri64(R11, 0x0400000000000000); g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ g.a.mov_rr(RAX, R9); g.a.sub_i(RAX, 1); g.a.mul(R10); g.a.test_(RDX, RDX); sk.push(g.a.jcc_rel32(CC_NE))
+ _emit_u64(g, RDX, jhi); g.a.add(RAX, RDX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_ri64(R11, 0x1000000000000000); g.a.cmp(RAX, R11); sk.push(g.a.jcc_rel32(CC_AE))
+ g.a.mov_rr(RDX, RAX); g.a.shl_i(RDX, 3)
+ // b_row0 = b_ptr + (k_cur * stride + j_lo) * 8
+ g.a.mov_rr(RAX, R8); g.a.imul(RAX, R10); g.a.add(RAX, RCX); g.a.shl_i(RAX, 3)
+ ld_loc(g, R11, br.plid, T_U64)
+ g.a.add(RAX, R11); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.add(RDX, R11); sk.push(g.a.jcc_rel32(CC_B))
+ st64_fp(g, RAX, slot - 32); g.a.shl_i(R10, 3); st64_fp(g, R10, slot - 48)
+ // RAX = b_row0, RDX = b_end, RCX = j_lo, R8 = k_cur, R9 = k_new. Save b_end in R10.
+ g.a.mov_rr(R10, RDX)
+ // 4. C range [c_base, c_end) and Disjoint(C, B).
+ if cr.blid != NO { ld_loc(g, R11, cr.blid, T_U64); g.a.add(R11, RCX); sk.push(g.a.jcc_rel32(CC_B)) } else: g.a.mov_rr(R11, RCX)
+ ld64_fp(g, RCX, slot - 8); g.a.mov_rr(RDX, R11); g.a.add(RDX, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.mov_ri64(RCX, 0x1000000000000000); g.a.cmp(RDX, RCX); sk.push(g.a.jcc_rel32(CC_AE))
+ ld_loc(g, RCX, cr.plid, T_U64)
+ g.a.shl_i(R11, 3); g.a.add(R11, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.shl_i(RDX, 3); g.a.add(RDX, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ st64_fp(g, R11, slot)
+ g.a.cmp(RDX, RAX); j_cb = g.a.jcc_rel32(CC_BE)
+ g.a.cmp(R10, R11); sk.push(g.a.jcc_rel32(CC_A))
+ g.a.patch_here(j_cb)
+ // 5. A range [a_ptr, a_end) and Disjoint(C, A). (R11 = c_base, RDX = c_end, R8 = k_cur, R9 = k_new)
+ if ar.blid != NO { ld_loc(g, RCX, ar.blid, T_U64); g.a.add(R8, RCX); sk.push(g.a.jcc_rel32(CC_B)); g.a.add(R9, RCX); sk.push(g.a.jcc_rel32(CC_B)) }
+ g.a.mov_ri64(RCX, 0x1000000000000000); g.a.cmp(R9, RCX); sk.push(g.a.jcc_rel32(CC_AE))
+ ld_loc(g, RCX, ar.plid, T_U64)
+ g.a.shl_i(R8, 3); g.a.add(R8, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ g.a.shl_i(R9, 3); g.a.add(R9, RCX); sk.push(g.a.jcc_rel32(CC_B))
+ st64_fp(g, R8, slot - 24)
+ g.a.cmp(RDX, R8); j_ca = g.a.jcc_rel32(CC_BE)
+ g.a.cmp(R9, R11); sk.push(g.a.jcc_rel32(CC_A))
+ g.a.patch_here(j_ca)
+ // 6. Save xmm4..xmm15 locally, then run outer `k += 4` jammed 16-wide loop.
+ for xi..12: st_ups(&g.a, RBP, 0 - ((xsv - xi * 16) as int), 4 + xi)
+ lp_k = g.a.pos()
+ ld64_fp(g, R11, slot - 24)
+ ld_s_mem(&g.a, true, 12, R11, 0); unpcklpd(&g.a, 12, 12)
+ ld_s_mem(&g.a, true, 13, R11, 8); unpcklpd(&g.a, 13, 13)
+ ld_s_mem(&g.a, true, 14, R11, 16); unpcklpd(&g.a, 14, 14)
+ ld_s_mem(&g.a, true, 15, R11, 24); unpcklpd(&g.a, 15, 15)
+ g.a.add_i(R11, 32); st64_fp(g, R11, slot - 24)
+ ld64_fp(g, RAX, slot - 32); ld64_fp(g, R11, slot - 48)
+ g.a.lea_idx(RCX, RAX, R11, 0, 0); g.a.lea_idx(RDX, RCX, R11, 0, 0); g.a.lea_idx(R8, RDX, R11, 0, 0)
+ g.a.lea_idx(R11, R8, R11, 0, 0); st64_fp(g, R11, slot - 32)
+ ld64_fp(g, R9, slot); ld64_fp(g, R10, slot - 8); g.a.shr_i(R10, 4)
+ lp16 = g.a.pos()
+ ld_upd(&g.a, 4, R9, 0); ld_upd(&g.a, 5, R9, 16); ld_upd(&g.a, 6, R9, 32); ld_upd(&g.a, 7, R9, 48)
+ ld_upd(&g.a, 8, R9, 64); ld_upd(&g.a, 9, R9, 80); ld_upd(&g.a, 10, R9, 96); ld_upd(&g.a, 11, R9, 112)
+ _emit_gemm_k16(g, RAX, 12); _emit_gemm_k16(g, RCX, 13); _emit_gemm_k16(g, RDX, 14); _emit_gemm_k16(g, R8, 15)
+ st_upd(&g.a, R9, 0, 4); st_upd(&g.a, R9, 16, 5); st_upd(&g.a, R9, 32, 6); st_upd(&g.a, R9, 48, 7)
+ st_upd(&g.a, R9, 64, 8); st_upd(&g.a, R9, 80, 9); st_upd(&g.a, R9, 96, 10); st_upd(&g.a, R9, 112, 11)
+ g.a.add_i(R9, 128); g.a.sub_i(R10, 1); g.a.jcc_pos(CC_NE, lp16)
+ // j-tail (0..15): 2-wide loop then 0..1 scalar.
+ ld64_fp(g, R10, slot - 8); g.a.and_i(R10, 15); j_jd0 = g.a.jcc_rel32(CC_E)
+ g.a.mov_rr(R11, R10); g.a.shr_i(R11, 1); g.a.test_(R11, R11); j_jt1 = g.a.jcc_rel32(CC_E)
+ lp2 = g.a.pos()
+ ld_upd(&g.a, 4, R9, 0)
+ _emit_gemm_k2(g, RAX, 12); _emit_gemm_k2(g, RCX, 13); _emit_gemm_k2(g, RDX, 14); _emit_gemm_k2(g, R8, 15)
+ st_upd(&g.a, R9, 0, 4); g.a.add_i(R9, 16); g.a.sub_i(R11, 1); g.a.jcc_pos(CC_NE, lp2)
+ g.a.patch_here(j_jt1)
+ g.a.test32_i(R10, 1); j_jd1 = g.a.jcc_rel32(CC_E)
+ ld_s_mem(&g.a, true, 4, R9, 0)
+ _emit_gemm_k1(g, RAX, 12); _emit_gemm_k1(g, RCX, 13); _emit_gemm_k1(g, RDX, 14); _emit_gemm_k1(g, R8, 15)
+ st_s_mem(&g.a, true, R9, 0, 4)
+ g.a.patch_here(j_jd0); g.a.patch_here(j_jd1)
+ ld64_fp(g, R10, slot - 40); g.a.sub_i(R10, 1); st64_fp(g, R10, slot - 40); g.a.jcc_pos(CC_NE, lp_k)
+ for xi..12: ld_ups(&g.a, 4 + xi, RBP, 0 - ((xsv - xi * 16) as int))
+ ld64_fp(g, R8, slot - 16); st_loc(g, R8, klid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])

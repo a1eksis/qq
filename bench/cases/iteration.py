@@ -99,6 +99,65 @@ struct Index: hashes,slots vec.Vec<uint>
 """
 
 CASES += [
+    Case("iteration_replace_views", "temporal", "run", "pass", """import std/str
+import std/vec
+struct Entry: text str
+main() uses alloc:
+ b=str.buf_new()
+ b.push("ab")
+ s=b.as_str()
+ a str[2]
+ t=vec.new<str>()
+ t.push(s); t.push(s)
+ rows=vec.new<Entry>()
+ for i..2:
+  a[i]=s[i..i+1]
+  t[i]=s[0..i+1]
+  rows.push(Entry{s[i..]})
+ assert(s=="ab" && a[0]=="a" && a[1]=="b")
+ assert(t[0]=="a" && t[1]=="ab")
+ assert(rows[0].text=="ab" && rows[1].text=="b")
+ v=vec.zeros<uint>(2)
+ v[0]=7
+ values const []uint=v[..]
+ parts=[values,values]
+ copies=vec.new<const []uint>()
+ copies.push(values); copies.push(values)
+ assert(copies[1][0]==7)
+ for i..2: parts[i]=values[i..i+1]
+ assert(parts[0][0]==7 && parts[1][0]==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("replace_backing", """import std/str
+f() uses alloc:
+ b=str.buf_new()
+ b.push("ab")
+ s=b.as_str()
+ a str[2]
+ for i..2: a[i]=s[i..i+1]
+ b.clear()
+ _=a[0].len""", "err:E130"),
+    _check("replace_slot", """f():
+ a str[2]
+ a[0]="a"
+ p=&a[0]
+ a[0]="b"
+ _=*p""", "err:E130"),
+    _check("replace_mutable", """import std/vec
+f() uses alloc:
+ v=vec.zeros<uint>(2)
+ s=v[..]
+ parts=vec.new<[]uint>()
+ parts.push(s)
+ parts.push(s)""", "err:E132"),
+    _check("replace_stored", """import std/vec
+f() uses alloc:
+ v=vec.zeros<uint>(2)
+ s const []uint=v[..]
+ parts=vec.new<const []uint>()
+ parts.push(s)
+ parts.push(s)
+ v.push(1)
+ _=parts[0][0]""", "err:E130"),
     Case("iteration_sibling", "temporal", "run", "pass", _INDEX + """Index.rebuild():
  for i,h in hashes:
   original=self.hashes[i]

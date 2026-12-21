@@ -450,7 +450,7 @@ impl Checker<'_> {
             Expr::Index { base, idx, checked } => Expr::Index { base: self.clone_expr(a, base, mi, s), idx: self.clone_expr(a, idx, mi, s), checked },
             Expr::Slice { base, start, end } => Expr::Slice { base: self.clone_expr(a, base, mi, s), start: start.map(|x| self.clone_expr(a, x, mi, s)), end: end.map(|x| self.clone_expr(a, x, mi, s)) },
             Expr::Cast { ty, inner } => Expr::Cast { ty: self.subst_te(&ty, mi, s), inner: self.clone_expr(a, inner, mi, s) },
-            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.as_ref().map(|t| self.subst_te(t, mi, s)), fields: fields.into_iter().map(|f| LitField { name: f.name, value: self.clone_expr(a, f.value, mi, s) }).collect() },
+            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.as_ref().map(|t| self.subst_te(t, mi, s)), fields: fields.into_iter().map(|f| LitField { value: self.clone_expr(a, f.value, mi, s), ..f }).collect() },
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => Expr::IfExpr { cond_bind, cond: self.clone_expr(a, cond, mi, s), then_body: self.clone_stmts(a, &then_body, mi, s), elifs: self.clone_elifs(a, elifs, mi, s), else_body: self.clone_stmts(a, &else_body, mi, s) },
             Expr::MatchExpr { scrut, arms } => Expr::MatchExpr { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },

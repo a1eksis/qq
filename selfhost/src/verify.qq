@@ -26,20 +26,18 @@ _find_fs(v *Ver, nloc, id uint, is_len bool) uint:
 
 _env_pop(v *Ver, nloc uint) Env uses alloc:
  ns = nloc * 2 + v.fslots.len
- if v.epool.len > 0:
-  e = Env{}; last = v.epool.len - 1
-  trust { memcpy((&e) as *byte, (&v.epool[last]) as const *byte, Env.size); memzero((&v.epool[last]) as *byte, Env.size); v.epool.len = last }
+ if e = v.epool.pop():
   e.vals.clear(); e.rels.clear(); e.offs.clear()
   if e.vals.cap < ns { e.vals.reserve(ns) }
   e.nloc = nloc; e.bloom = 0; e.dead = false; e.over = false; e.br = false
   return e
  Env{=nloc vals=vec.with_cap<Val>(ns)}
-_env_new(v *Ver, nloc uint) Env uses alloc { e = _env_pop(v, nloc); ns = nloc * 2 + v.fslots.len; tv = v_top(); for _..ns { e.vals.push(tv) }; e }
+_env_new(v *Ver, nloc uint) Env uses alloc { e = _env_pop(v, nloc); e.vals.grow_fill(nloc * 2 + v.fslots.len, v_top()); e }
 _env_clone(v *Ver, e *Env) Env uses alloc:
  r = _env_pop(v, e.nloc)
- if e.vals.len > 0 { trust { memcpy(r.vals.ptr as *byte, e.vals.ptr as const *byte, e.vals.len * Val.size); r.vals.len = e.vals.len } }
- for x in e.rels { r.rels.push(x) }
- for o in e.offs { r.offs.push(o) }
+ r.vals.extend_slice(e.vals[..])
+ r.rels.extend_slice(e.rels[..])
+ r.offs.extend_slice(e.offs[..])
  r.bloom = e.bloom; r.dead = e.dead; r.over = e.over; r.br = e.br; r
 _env_put(v *Ver, e Env) uses alloc { if v.epool.len >= 32: return; v.epool.push(e) }
 _env_take(v *Ver, dst *Env, src Env) uses alloc { old = Env{}; trust { memcpy((&old) as *byte, dst as const *byte, Env.size); *dst = src }; _env_put(v, old) }
@@ -460,8 +458,7 @@ _verify_fn(v *Ver, fid uint, f FnInfo, fn_name str) uses alloc:
  _env_put(v, env)
 
 _ver_new(ctx *Ctx, sm *Sema, opts VerOpts, wobs, telid bool) Ver uses alloc:
- n = if telid: ctx.exprs.len else: 0; el = vec.with_cap<byte>(n)
- if n > 0: trust { memzero(el.ptr, n); el.len = n }
+ el = vec.zeros<byte>(if telid: ctx.exprs.len else: 0)
  pf = vec.zeros<byte>(sm.fns.len)
  Ver{=ctx sm opts want_obs=wobs track_elid=telid assume_req=true dst_lid=NO inv_ctx=InvCtx{iv=NO elem=NO} elid=el fn_pure=pf}
 
@@ -475,8 +472,9 @@ compute_elidable_into(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, div_only, assume_r
  v.div_only = div_only; v.assume_req = assume_req
  hl = fn_live.len >= sm.fns.len
  for fid..sm.fns.len { if hl && !fn_live[fid] { continue }; f = sm.fns[fid]; _verify_fn(&v, fid, f, f.name) }
- out.clear()
- if v.elid_trail.len > 0 { out.reserve(ctx.exprs.len); trust { memzero(out.ptr as *byte, ctx.exprs.len); out.len = ctx.exprs.len }; for eid in v.elid_trail { if v.elid[eid] == 1 { out[eid] = true } } }
+ if v.elid_trail.len == 0 { out.clear(); return }
+ out.reset_zeros(ctx.exprs.len)
+ for eid in v.elid_trail if v.elid[eid] == 1: out[eid] = true
 
 run_verify(ctx *Ctx, sm *Sema, opts VerOpts) VerRes uses alloc mem io:
  v = _ver_new(ctx, sm, opts, true, false)

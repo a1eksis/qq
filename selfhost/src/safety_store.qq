@@ -352,8 +352,8 @@ track_flow_bind(fl *safety_sum.FlowCtx, lid, val uint) uses alloc:
  if lid == NO || val == NO: return
  if field_pointer(fl,val): _mark(fl,lid,FIELD_PTR)
  if is_global_flow(fl, val): _mark(fl, lid, FROM_GLOBAL)
- use refs = vec.new<uint>(); collect_flow_refs(fl, val, &refs, 0)
- for r in refs: _add_pts(fl, lid, r)
+ work = fl.scratch; work.refs.clear(); collect_flow_refs(fl, val, &work.refs, 0)
+ for r in work.refs: _add_pts(fl, lid, r)
 
 // Each pointer or slice indirection follows one edge. Start with an empty output.
 _flow_store_targets(fl *safety_sum.FlowCtx, target uint, out *Vec<uint>) uses alloc:
@@ -407,25 +407,25 @@ assign_cap_flow(fl *safety_sum.FlowCtx, ci, val, evb, eva uint) uses alloc:
  track_flow_bind(fl, key, val)
 
 propagate_indirect_flow(fl *safety_sum.FlowCtx, target, val, vb, va uint) uses alloc:
- use tgts = vec.new<uint>(); _flow_store_targets(fl, target, &tgts)
- if tgts.len == 0: return
- use refs = vec.new<uint>(); collect_flow_refs(fl, val, &refs, 0)
+ work = fl.scratch; work.targets.clear(); _flow_store_targets(fl, target, &work.targets)
+ if work.targets.len == 0: return
+ work.refs.clear(); collect_flow_refs(fl, val, &work.refs, 0)
  is_g = is_global_flow(fl, val)
- for t in tgts:
+ for t in work.targets:
   _upd_target(fl, t, vb, va, is_g)
-  for r in refs: _add_pts(fl, t, r)
+  for r in work.refs: _add_pts(fl, t, r)
 
 propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses alloc:
  if vb == 0 && va == 0: return
- sm = fl.sm; dt = sm.einfo[dst_expr].ty; use tgts = vec.new<uint>()
- if dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES): collect_flow_refs(fl, dst_expr, &tgts, 0)
- else: _flow_place_locals(fl, dst_expr, &tgts)
- for t in tgts: _upd_target(fl, t, vb, va, false)
+ sm = fl.sm; dt = sm.einfo[dst_expr].ty; work = fl.scratch; work.targets.clear()
+ if dt != NO && (sm.tys[dt].kind in K_PTR, K_SLICE, K_BYTES): collect_flow_refs(fl, dst_expr, &work.targets, 0)
+ else: _flow_place_locals(fl, dst_expr, &work.targets)
+ for t in work.targets: _upd_target(fl, t, vb, va, false)
 
 lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
  sm = fl.sm; ei = &sm.einfo[id]; fid = ei.r1; cs = ei.r3; cn = ei.r4
  nl = if fid < sm.fns.len: sm.fns[fid].nlocals else: 0
- sub = safety_sum.FlowCtx{=sm sum=fl.sum any_m=fl.any_m has_temps=fl.has_temps in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
+ sub = safety_sum.FlowCtx{scratch=fl.scratch =sm sum=fl.sum any_m=fl.any_m has_temps=fl.has_temps in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
  sub.env_b.reset_zeros(nl); sub.env_a.reset_zeros(nl)
  sub.direct.reset_zeros(nl); sub.read_stamp.reset_zeros(nl + cn)
  sub.local_flags.reset_zeros(nl); sub.cap_wb.reset_zeros(cn); sub.cap_wa.reset_zeros(cn)
@@ -468,12 +468,13 @@ compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>)
  nf = sm.fns.len; any_c = false
  for fi..nf { if sm.fns[fi].cap_n > 0 { any_c = true; break } }
  if !any_c: return
- out.cap_flows.idx.reserve(nf); for _i..nf: out.cap_flows.idx.push(NO)
+ work = safety_sum.StoreScratch{}
+ out.cap_flows.idx.grow_fill(nf, NO)
  for fi..nf:
   f = &sm.fns[fi]; cn = f.cap_n
   if cn == 0: continue
   nl = f.nlocals; f_pn = f.par_n; f_bs = f.body_s; f_bn = f.body_n; pm = if cn < 63: ~(1 << 63) else: ~0
-  fl = safety_sum.FlowCtx{=sm sum=out any_m=any_m has_temps=sm.drops.pend_map.len!=0 in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
+  fl = safety_sum.FlowCtx{scratch=&work =sm sum=out any_m=any_m has_temps=sm.drops.pend_map.len!=0 in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
   fl.env_b.reset_zeros(nl); fl.env_a.reset_zeros(nl)
   fl.direct.reset_zeros(nl); fl.read_stamp.reset_zeros(nl + cn)
   fl.local_flags.reset_zeros(nl); fl.cap_wb.reset_zeros(cn); fl.cap_wa.reset_zeros(cn)

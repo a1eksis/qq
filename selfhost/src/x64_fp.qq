@@ -1,0 +1,331 @@
+/// Direct x86-64 Pass D: baseline SSE2 encoders, `.rodata` float pool, `xmm` local register pinning
+/// (honoring SysV caller-saved `xmm4..xmm15` and Win64 callee-saved `xmm6..xmm15`), direct XMM
+/// expression evaluation, and proven-non-negative `u64 -> f64/f32` conversion.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
+
+// --- 1. Baseline SSE2 encoders (100% SSE2, zero SSE3/SSE4/AVX; safe on Blink, Unicorn, Rosetta 2) ---
+_xrex(a *Asm, w bool, r, x, b uint) uses alloc:
+ v = (if w: 8 else: 0) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+ if v != 0: a.u8(0x40 | v)
+_xmodrm(a *Asm, m, r, rm uint) uses alloc: a.u8((m << 6) | ((r & 7) << 3) | (rm & 7))
+_xmem(a *Asm, reg, base uint, disp int) uses alloc:
+ if base == RBP: a.fn_raw_rbp = true
+ b3 = base & 7
+ if disp == 0 && b3 != 5 { _xmodrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
+ else { _xmodrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
+_xsib(a *Asm, reg, base, idx, sc uint, disp int) uses alloc:
+ if base == RBP || idx == RBP: a.fn_raw_rbp = true
+ sb = (sc << 6) | ((idx & 7) << 3) | (base & 7)
+ if disp == 0 && (base & 7) != 5 { _xmodrm(a, 0, reg, 4); a.u8(sb) }
+ elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, 4); a.u8(sb); a.u8(disp as uint) }
+ else { _xmodrm(a, 2, reg, 4); a.u8(sb); a.u32(disp as uint) }
+
+mov_xx(a *Asm, d, s uint) uses alloc { if d != s { _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x28); _xmodrm(a, 3, d, s) } }
+ld_fp_ro(a *Asm, dbl bool, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(0x10); _xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
+fp_bin_ro(a *Asm, dbl bool, op, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(op); _xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
+ld_s_mem(a *Asm, dbl bool, xd, base uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
+st_s_mem(a *Asm, dbl bool, base uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
+ld_s_idx(a *Asm, dbl bool, xd, base, idx, sc uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, idx, base); a.u8(0x0f); a.u8(0x10); _xsib(a, xd, base, idx, sc, disp) }
+st_s_idx(a *Asm, dbl bool, base, idx, sc uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xs, idx, base); a.u8(0x0f); a.u8(0x11); _xsib(a, xs, base, idx, sc, disp) }
+ld_ups(a *Asm, xd, base uint, disp int) uses alloc { _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
+st_ups(a *Asm, base uint, disp int, xs uint) uses alloc { _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
+ld_upd(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0x66); _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
+st_upd(a *Asm, base uint, disp int, xs uint) uses alloc { a.u8(0x66); _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
+unpcklpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x14); _xmodrm(a, 3, d, s) }
+movhlps(a *Asm, d, s uint) uses alloc { _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x12); _xmodrm(a, 3, d, s) }
+mulpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x59); _xmodrm(a, 3, d, s) }
+addpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x58); _xmodrm(a, 3, d, s) }
+
+emit_u64_to_fp_x(a *Asm, dbl bool, xd uint) uses alloc:
+ a.test_(RAX, RAX); jb = a.jcc_rel32(CC_S); a.cvtsi2s(dbl, xd, RAX); jd = a.jmp_rel32()
+ a.patch_here(jb); a.mov_rr(RCX, RAX); a.shr_i(RAX, 1); a.and_i(RCX, 1); a.or_(RAX, RCX)
+ a.cvtsi2s(dbl, xd, RAX); a.fp_bin(dbl, SSE_ADD, xd, xd); a.patch_here(jd)
+
+intern_ro_fp(g *XGen, bits, nb uint) uint uses alloc:
+ for i..g.ro_f_bits.len { if g.ro_f_bits[i] == bits && g.ro_f_nb[i] == (nb as byte): return g.ro_f_off[i] }
+ while (g.ro.len % nb) != 0: g.ro.push_byte(0)
+ off = g.ro.len
+ for k..nb: g.ro.push_byte(((bits >> (k * 8)) & 0xff) as byte)
+ g.ro_f_bits.push(bits); g.ro_f_off.push(off); g.ro_f_nb.push(nb as byte); off
+
+// --- 2. XMM register allocator & Win64 callee-saved xmm6..xmm15 prologue/epilogue ---
+xreg_of(g *XGen, lid uint) uint: if lid < g.loc_xreg.len: g.loc_xreg[lid] as uint else: 0
+
+_add_xsaved(g *XGen, xr uint):
+ for i..g.n_xsaved { if (g.xsaved_regs[i] as uint) == xr: return }
+ g.xsaved_regs[g.n_xsaved] = xr as byte; g.n_xsaved++
+
+_crosses_cpts(cpts *Vec<uint>, bs, be uint) bool:
+ n = cpts.len
+ if n == 0 || be < cpts[0] || bs > cpts[n - 1]: return false
+ lo = 0; hi = n
+ while lo < hi { m = (lo + hi) >> 1; if cpts[m] < bs: lo = m + 1 else: hi = m }
+ lo < n && cpts[lo] <= be
+
+/// Allocates `xmm4..xmm15` to hot `f64`/`f32` locals (`loc_xreg`).
+/// SysV: caller-saved `xmm4..xmm15` for non-call-crossing locals only (0 saves).
+/// Win64: caller-saved `xmm4..xmm5` (0 saves) + callee-saved `xmm6..xmm15` (128-bit `movups` save/restore).
+color_xmm(g *XGen, has_cl, is_lf bool) uses alloc:
+ n = g.loc_ty.len
+ g.loc_xreg.clear(); g.n_xsaved = 0; g.xsave_off = 0
+ for _..n: g.loc_xreg.push(0)
+ use cands = vec.with_cap<uint>(16); use pinned = vec.with_cap<uint>(16)
+ for i..n { if g.loc_nopin[i] == 0 && g.sm.is_float(g.loc_ty[i]) && g.sc_s[i] != NO && g.loc_wt[i] > 1: cands.push(i) }
+ if cands.len == 0: return
+ while true:
+  best = NO; bw = 1
+  for ci..cands.len { id = cands[ci]; if g.loc_xreg[id] == 0 && g.loc_wt[id] > bw { bw = g.loc_wt[id]; best = id } }
+  if best == NO: break
+  bs = g.sc_s[best]; be = g.sc_e[best]; used = 0
+  for pi..pinned.len { j = pinned[pi]; if !(g.sc_e[j] < bs || be < g.sc_s[j]) { used |= 1 << (g.loc_xreg[j] as uint) } }
+  no_call = is_lf || (!has_cl && !_crosses_cpts(&g.sc_cpts, bs, be))
+  got = 0
+  if !g.is_win:
+   if no_call { for xr in 4..16 { if (used & (1 << xr)) == 0 { got = xr; break } } }
+  else:
+   if no_call { for xr in 4..6 { if (used & (1 << xr)) == 0 { got = xr; break } } }
+   if got == 0 && (no_call || bw >= 8) { for xr in 6..16 { if (used & (1 << xr)) == 0 { got = xr; _add_xsaved(g, xr); break } } }
+  g.loc_xreg[best] = if got != 0: got as byte else: 255
+  if got != 0: pinned.push(best)
+ for i..n { if g.loc_xreg[i] == 255: g.loc_xreg[i] = 0 }
+
+emit_xmm_save(g *XGen) uses alloc:
+ if g.n_xsaved == 0: return
+ for i..g.n_xsaved: st_ups(&g.a, RBP, 0 - ((g.xsave_off - i * 16) as int), g.xsaved_regs[i] as uint)
+
+emit_xmm_restore(g *XGen) uses alloc:
+ if g.n_xsaved == 0: return
+ for i..g.n_xsaved: ld_ups(&g.a, g.xsaved_regs[i] as uint, RBP, 0 - ((g.xsave_off - i * 16) as int))
+
+/// Returns a free caller-saved XMM register (`xmm4..xmm15` SysV, `xmm4..xmm5` Win64) not used by caller's `loc_xreg`.
+alloc_inl_xreg(g *XGen, used_x *uint) uint:
+ lim = if g.is_win: 6 else: 16
+ for xr in 4..lim { if (*used_x & (1 << xr)) == 0 { *used_x |= 1 << xr; return xr } }
+ 0
+
+used_xmask(g *XGen) uint:
+ if g.inl_depth != 0: return 0xffff
+ u = 0
+ for i..g.loc_xreg.len { if g.loc_xreg[i] != 0: u |= 1 << (g.loc_xreg[i] as uint) }
+ u
+
+// --- 3. Proven-non-negative unsigned int (`< 2^63`) & float literal helpers ---
+is_u64_nonneg(sm *Sema, eid uint) bool:
+ ty = sm.einfo[eid].ty; t = sm.tys[ty]
+ if t.kind == K_BOOL || t.kind == K_ENUM: return true
+ if t.kind != K_INT: return false
+ if !t.flag && t.a < 64: return true
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ei.rk == RK_CONST: return (ei.r1 >> 63) == 0
+ if ex.kind == EK_INT: return (ex.ival >> 63) == 0
+ if ex.kind == EK_CAST: return is_u64_nonneg(sm, ex.b)
+ if ex.kind == EK_BINARY:
+  if ex.a == BO_AND { c1 = const_u64(sm, ex.c); if c1.ok && (c1.v >> 63) == 0: return true; c0 = const_u64(sm, ex.b); return c0.ok && (c0.v >> 63) == 0 }
+  if ex.a == BO_REM { c1 = const_u64(sm, ex.c); return c1.ok && c1.v > 0 && c1.v <= 0x8000000000000000 }
+  if ex.a == BO_DIV { c1 = const_u64(sm, ex.c); return c1.ok && c1.v >= 2 }
+  if ex.a == BO_SHR { c1 = const_u64(sm, ex.c); return c1.ok && c1.v >= 1 && c1.v < 64 }
+ false
+
+_fp_lit_bits(sm *Sema, eid uint, dbl bool) (bool, uint):
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ei.rk == RK_CONST && ei.r2 != 0: return (true, ei.r1)
+ if ex.kind == EK_FLOAT { f = consts.parse_f64(ex.s); if !dbl { f3 = f as f32; return (true, trust { load(&f3 as *word) as uint }) }; return (true, trust { load(&f as *uint) }) }
+ if ex.kind == EK_UNARY && ex.a == UO_NEG:
+  ok, b = _fp_lit_bits(sm, ex.b, dbl)
+  if ok: return (true, b ^ (if dbl: 1 << 63 else: 0x80000000))
+ (false, 0)
+
+_fp_sse_op(op uint) uint: if op == BO_ADD: SSE_ADD elif op == BO_SUB: SSE_SUB elif op == BO_MUL: SSE_MUL elif op == BO_DIV: SSE_DIV else: 0
+
+_is_int_only(sm *Sema, eid uint) bool:
+ if eid == NO || !is_call_free(sm, eid) || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ if sm.is_float(sm.einfo[eid].ty): return false
+ ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k in EK_INT,EK_CHAR,EK_BOOL,EK_IDENT: return true
+ if k == EK_UNARY || k == EK_CAST: return _is_int_only(sm, ex.b)
+ if k == EK_BINARY: return _is_int_only(sm, ex.b) && _is_int_only(sm, ex.c)
+ if k == EK_INDEX: return !ex.flag && _is_int_only(sm, ex.a) && _is_int_only(sm, ex.b)
+ if k == EK_FIELD || k == EK_DEREF: return _is_int_only(sm, ex.a)
+ false
+
+_is_xmm_pure(g *XGen, eid, xd uint) bool:
+ sm = g.sm; if xd > 3 || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ ty = sm.einfo[eid].ty; if !sm.is_float(ty): return false
+ dbl = sm.tys[ty].a == 64
+ ok_l, _ = _fp_lit_bits(sm, eid, dbl); if ok_l: return true
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
+ if k == EK_IDENT && (ei.rk == RK_LOCAL || (ei.rk == RK_SELF_FIELD && sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off <= 0x7fffffff)): return true
+ if k == EK_FIELD && ei.rk == RK_FIELD && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL && sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off <= 0x7fffffff: return true
+ if k == EK_INDEX { if ex.flag: return false; sp = x64_opt.parse_idx(g, eid); return sp.ok && (sp.ir != RAX || _is_int_only(sm, ex.b)) }
+ if k == EK_CAST:
+  ft = sm.einfo[ex.b].ty
+  if sm.is_float(ft): return _is_xmm_pure(g, ex.b, xd)
+  return (sm.tys[ft].kind in K_INT,K_BOOL,K_ENUM) && _is_int_only(sm, ex.b)
+ if k == EK_BINARY && _fp_sse_op(ex.a) != 0 && sm.einfo[ex.b].ty == ty && sm.einfo[ex.c].ty == ty:
+  return xd < 3 && _is_xmm_pure(g, ex.b, xd) && _is_xmm_pure(g, ex.c, xd + 1)
+ false
+
+_is_std_sqrt(sm *Sema, ex Expr, dbl bool) bool:
+ ci = sm.einfo[ex.a]; if ci.rk != RK_FN || ex.ival != 1: return false
+ f = sm.fns[ci.r1]
+ if f.recv != NO || f.par_n != 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return false
+ mn = sm.ctx.mods[f.module].name; pt = sm.fparams[f.par_s].ty
+ (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((dbl && pt == T_F64 && f.name == "sqrt") || (!dbl && pt == T_F32 && f.name == "sqrt_f32"))
+
+_emit_fp_idx_ld(g *XGen, eid, xd uint, dbl bool) bool uses alloc mem:
+ sp = x64_opt.parse_idx(g, eid); if !sp.ok: return false
+ if sp.seq != 0:
+  ir = sp.ir; if ir == RAX { x64_opt.emit_idx_reg(g, g.sm.ctx.exprs[eid].b, R10); ir = R10 }
+  x64_opt.emit_seq_chk(g, sp, ir); pb = x64_opt.ld_seq_ptr(g, sp)
+  if ir == NO { ld_s_mem(&g.a, dbl, xd, pb, sp.disp * (sp.esz as int)); return true }
+  bd = if sp.is_arr: sp.disp * (sp.esz as int) else: 0
+  ld_s_idx(&g.a, dbl, xd, pb, ir, sp.sc, bd); return true
+ if sp.ir == NO { ld_s_mem(&g.a, dbl, xd, sp.br, sp.disp); return true }
+ ir = sp.ir; if ir == RAX { x64_opt.emit_idx_reg(g, g.sm.ctx.exprs[eid].b, R10); ir = R10 }
+ ld_s_idx(&g.a, dbl, xd, sp.br, ir, sp.sc, sp.disp); true
+
+/// Emits `f64` (if `dbl`) or `f32` expression `eid` directly into `xmm[xd]` without GPR bounce.
+emit_fp_xmm(g *XGen, eid, xd uint, dbl bool) uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ty = ei.ty; nb = if dbl: 8 else: 4
+ if drop_plan.expr_acts(sm, eid).1 == 0 && !drop_plan.has_temp(sm, eid):
+  ok_l, bits = _fp_lit_bits(sm, eid, dbl)
+  if ok_l { if bits == 0: g.a.xorp(false, xd, xd) else { ro = intern_ro_fp(g, bits, nb); ld_fp_ro(&g.a, dbl, xd, ro) }; return }
+  if ex.kind == EK_IDENT:
+   if ei.rk == RK_LOCAL:
+    xr = xreg_of(g, ei.r1); if xr != 0 { mov_xx(&g.a, xd, xr); return }
+    pr = if ei.r1 < g.loc_reg.len: g.loc_reg[ei.r1] else: 0
+    if pr != 0 { g.a.mov_xr(dbl, xd, pr); return }
+    ld_s_mem(&g.a, dbl, xd, RBP, 0 - (g.loc_off[ei.r1] as int)); return
+   if ei.rk == RK_SELF_FIELD:
+    off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+    if off <= 0x7fffffff { br = if g.self_reg != 0: g.self_reg else: R10; if g.self_reg == 0: ld64_fp(g, R10, g.self_off); ld_s_mem(&g.a, dbl, xd, br, off as int); return }
+  if ex.kind == EK_FIELD && ei.rk == RK_FIELD && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL:
+   off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+   if off <= 0x7fffffff:
+    lid = sm.einfo[ex.a].r1
+    if ei.r3 == 0 { ld_s_mem(&g.a, dbl, xd, RBP, 0 - ((g.loc_off[lid] - off) as int)); return }
+    br = pinned_of(g, ex.a); if br == 0 { ld_loc(g, R10, lid, sm.einfo[ex.a].ty); br = R10 }
+    ld_s_mem(&g.a, dbl, xd, br, off as int); return
+  if ex.kind == EK_INDEX && !ex.flag && _emit_fp_idx_ld(g, eid, xd, dbl): return
+  if ex.kind == EK_CAST:
+   ft = sm.einfo[ex.b].ty; fty = sm.tys[ft]
+   if ft == ty { emit_fp_xmm(g, ex.b, xd, dbl); return }
+   if fty.kind == K_FLOAT { emit_fp_xmm(g, ex.b, xd, !dbl); if dbl: g.a.cvtss2sd(xd, xd) else: g.a.cvtsd2ss(xd, xd); return }
+   if fty.kind in K_INT,K_BOOL,K_ENUM:
+    sr = pinned_read(g, ex.b)
+    if fty.flag || is_u64_nonneg(sm, ex.b) { if sr == 0 { x64_expr.emit_val(g, ex.b, 0); sr = RAX }; g.a.cvtsi2s(dbl, xd, sr); return }
+    if sr != 0: g.a.mov_rr(RAX, sr) else: x64_expr.emit_val(g, ex.b, 0)
+    emit_u64_to_fp_x(&g.a, dbl, xd); return
+  if ex.kind == EK_BINARY:
+   op = _fp_sse_op(ex.a)
+   if op != 0 && sm.einfo[ex.b].ty == ty && sm.einfo[ex.c].ty == ty:
+    // Check if RHS can be fused directly as a register or `.rodata` memory operand.
+    re = sm.ctx.exprs[ex.c]; rei = sm.einfo[ex.c]
+    ok_rl, rbits = _fp_lit_bits(sm, ex.c, dbl)
+    if ok_rl && rbits != 0 { emit_fp_xmm(g, ex.b, xd, dbl); ro = intern_ro_fp(g, rbits, nb); fp_bin_ro(&g.a, dbl, op, xd, ro); return }
+    if re.kind == EK_IDENT && rei.rk == RK_LOCAL && xreg_of(g, rei.r1) != 0 && xreg_of(g, rei.r1) != xd { emit_fp_xmm(g, ex.b, xd, dbl); g.a.fp_bin(dbl, op, xd, xreg_of(g, rei.r1)); return }
+    if xd < 3 && _is_xmm_pure(g, ex.c, xd + 1) { emit_fp_xmm(g, ex.b, xd, dbl); emit_fp_xmm(g, ex.c, xd + 1, dbl); g.a.fp_bin(dbl, op, xd, xd + 1); return }
+    emit_fp_xmm(g, ex.b, 0, dbl); ts = alloc_tmp(g, 8, 8); st_s_mem(&g.a, dbl, RBP, 0 - (ts as int), 0)
+    emit_fp_xmm(g, ex.c, 0, dbl); mov_xx(&g.a, 1, 0); ld_s_mem(&g.a, dbl, 0, RBP, 0 - (ts as int))
+    g.a.fp_bin(dbl, op, 0, 1); mov_xx(&g.a, xd, 0); return
+  if ex.kind == EK_CALL:
+   if _is_std_sqrt(sm, ex, dbl):
+    emit_fp_xmm(g, sm.ctx.cargs[ex.d].val, xd, dbl); g.a.sqrts(dbl, xd, xd); g.a.ucomis(dbl, xd, xd)
+    j = g.a.jcc_rel32(CC_NP); ro = intern_ro_fp(g, if dbl: 0x7ff8000000000000 else: 0x7fc00000, nb); ld_fp_ro(&g.a, dbl, xd, ro); g.a.patch_here(j); return
+   if xd == 0 && x64_inl.try_inline_fp_call(g, eid, xd, dbl): return
+ x64_expr.emit_val(g, eid, 0); g.a.mov_xr(dbl, xd, RAX)
+
+// --- 4. Direct XMM local init/assign, indexed FP store, and float compare/branch ---
+try_fp_init_local(g *XGen, lid, rhs, tt uint) bool uses alloc mem:
+ if !g.sm.is_float(tt) || g.sm.einfo[rhs].ty != tt: return false
+ dbl = g.sm.tys[tt].a == 64; xr = xreg_of(g, lid)
+ if xr != 0:
+  rk = g.sm.ctx.exprs[rhs].kind
+  if rk == EK_BINARY || rk == EK_CALL || rk == EK_IF || rk == EK_MATCH { emit_fp_xmm(g, rhs, 0, dbl); mov_xx(&g.a, xr, 0); return true }
+  emit_fp_xmm(g, rhs, xr, dbl); return true
+ if lid < g.loc_reg.len && g.loc_reg[lid] != 0: return false
+ emit_fp_xmm(g, rhs, 0, dbl); st_s_mem(&g.a, dbl, RBP, 0 - (g.loc_off[lid] as int), 0); true
+
+try_fp_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
+ if !g.sm.is_float(tt) || g.sm.einfo[st.c].ty != tt: return false
+ te = g.sm.ctx.exprs[st.a]; ei = g.sm.einfo[st.a]
+ if te.kind != EK_IDENT || ei.rk != RK_LOCAL: return false
+ lid = ei.r1; dbl = g.sm.tys[tt].a == 64; nb = if dbl: 8 else: 4; xr = xreg_of(g, lid)
+ if st.b == AO_SET: return try_fp_init_local(g, lid, st.c, tt)
+ if st.b == AO_MAX || st.b == AO_MIN:
+  emit_fp_xmm(g, st.c, 0, dbl)
+  dx = if xr != 0: xr else: 1
+  if xr == 0 { if lid < g.loc_reg.len && g.loc_reg[lid] != 0: g.a.mov_xr(dbl, 1, g.loc_reg[lid]) else: ld_s_mem(&g.a, dbl, 1, RBP, 0 - (g.loc_off[lid] as int)) }
+  if st.b == AO_MAX: g.a.ucomis(dbl, 0, dx) else: g.a.ucomis(dbl, dx, 0)
+  j = g.a.jcc_rel32(CC_BE); mov_xx(&g.a, dx, 0); g.a.patch_here(j)
+  if xr == 0 { if lid < g.loc_reg.len && g.loc_reg[lid] != 0: g.a.mov_rx(dbl, g.loc_reg[lid], 1) else: st_s_mem(&g.a, dbl, RBP, 0 - (g.loc_off[lid] as int), 1) }
+  return true
+ bop = ao_to_bo(st.b); op = _fp_sse_op(bop); if op == 0: return false
+ if xr != 0:
+  re = g.sm.ctx.exprs[st.c]; rei = g.sm.einfo[st.c]
+  ok_rl, rbits = _fp_lit_bits(g.sm, st.c, dbl)
+  if ok_rl && rbits != 0 { ro = intern_ro_fp(g, rbits, nb); fp_bin_ro(&g.a, dbl, op, xr, ro); return true }
+  if re.kind == EK_IDENT && rei.rk == RK_LOCAL && xreg_of(g, rei.r1) != 0 { g.a.fp_bin(dbl, op, xr, xreg_of(g, rei.r1)); return true }
+  emit_fp_xmm(g, st.c, 0, dbl); g.a.fp_bin(dbl, op, xr, 0); return true
+ if lid < g.loc_reg.len && g.loc_reg[lid] != 0: return false
+ emit_fp_xmm(g, st.c, 0, dbl); mov_xx(&g.a, 1, 0); ld_s_mem(&g.a, dbl, 0, RBP, 0 - (g.loc_off[lid] as int))
+ g.a.fp_bin(dbl, op, 0, 1); st_s_mem(&g.a, dbl, RBP, 0 - (g.loc_off[lid] as int), 0); true
+
+try_fp_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
+ if !g.sm.is_float(tt) || g.sm.einfo[st.c].ty != tt || !is_call_free(g.sm, st.c): return false
+ sp = x64_opt.parse_idx(g, st.a); if !sp.ok: return false
+ dbl = g.sm.tys[tt].a == 64; idx_e = g.sm.ctx.exprs[st.a].b
+ if st.b != AO_SET && _fp_sse_op(ao_to_bo(st.b)) == 0: return false
+ ie = g.sm.ctx.exprs[idx_e]
+ is_pp = ie.kind == EK_BINARY && ie.a == BO_ADD && pinned_read(g, ie.b) != 0 && pinned_read(g, ie.c) != 0
+ if sp.ir == RAX && !is_pp && !_is_int_only(g.sm, idx_e): return false
+ if sp.seq != 0:
+  if sp.ir == RAX: return false
+  x64_opt.emit_seq_chk(g, sp, sp.ir)
+  emit_fp_xmm(g, st.c, 0, dbl); pb = x64_opt.ld_seq_ptr(g, sp); bd = if sp.is_arr: sp.disp * (sp.esz as int) else: 0
+  if st.b == AO_SET:
+   if sp.ir == NO: st_s_mem(&g.a, dbl, pb, sp.disp * (sp.esz as int), 0) else: st_s_idx(&g.a, dbl, pb, sp.ir, sp.sc, bd, 0)
+  else:
+   mov_xx(&g.a, 1, 0); op = _fp_sse_op(ao_to_bo(st.b))
+   if sp.ir == NO { off = sp.disp * (sp.esz as int); ld_s_mem(&g.a, dbl, 0, pb, off); g.a.fp_bin(dbl, op, 0, 1); st_s_mem(&g.a, dbl, pb, off, 0) }
+   else { ld_s_idx(&g.a, dbl, 0, pb, sp.ir, sp.sc, bd); g.a.fp_bin(dbl, op, 0, 1); st_s_idx(&g.a, dbl, pb, sp.ir, sp.sc, bd, 0) }
+  return true
+ emit_fp_xmm(g, st.c, 0, dbl)
+ ir = sp.ir
+ if ir == RAX { if is_pp { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0) } else { x64_opt.emit_idx_reg(g, idx_e, R10) }; ir = R10 }
+ if st.b == AO_SET:
+  if ir == NO: st_s_mem(&g.a, dbl, sp.br, sp.disp, 0) else: st_s_idx(&g.a, dbl, sp.br, ir, sp.sc, sp.disp, 0)
+ else:
+  mov_xx(&g.a, 1, 0); op = _fp_sse_op(ao_to_bo(st.b))
+  if ir == NO { ld_s_mem(&g.a, dbl, 0, sp.br, sp.disp); g.a.fp_bin(dbl, op, 0, 1); st_s_mem(&g.a, dbl, sp.br, sp.disp, 0) }
+  else { ld_s_idx(&g.a, dbl, 0, sp.br, ir, sp.sc, sp.disp); g.a.fp_bin(dbl, op, 0, 1); st_s_idx(&g.a, dbl, sp.br, ir, sp.sc, sp.disp, 0) }
+ true
+
+try_fp_br(g *XGen, op, lhs, rhs, ty uint, on_true bool) bool uses alloc mem:
+ if !g.sm.is_float(ty) || g.sm.einfo[lhs].ty != ty || g.sm.einfo[rhs].ty != ty || op == BO_EQ || op == BO_NE: return false
+ dbl = g.sm.tys[ty].a == 64
+ if _is_xmm_pure(g, rhs, 1) { emit_fp_xmm(g, lhs, 0, dbl); emit_fp_xmm(g, rhs, 1, dbl) }
+ else { emit_fp_xmm(g, lhs, 0, dbl); ts = alloc_tmp(g, 8, 8); st_s_mem(&g.a, dbl, RBP, 0 - (ts as int), 0); emit_fp_xmm(g, rhs, 0, dbl); mov_xx(&g.a, 1, 0); ld_s_mem(&g.a, dbl, 0, RBP, 0 - (ts as int)) }
+ if op == BO_LT || op == BO_LE: g.a.ucomis(dbl, 1, 0) else: g.a.ucomis(dbl, 0, 1)
+ g.brs.push(g.a.jcc_rel32(if op == BO_LT || op == BO_GT: (if on_true: CC_A else: CC_BE) else: (if on_true: CC_AE else: CC_B))); true
+
+try_fp_bin(g *XGen, op, lhs, rhs, ty uint) bool uses alloc mem:
+ if !g.sm.is_float(ty) || g.sm.einfo[lhs].ty != ty || g.sm.einfo[rhs].ty != ty: return false
+ dbl = g.sm.tys[ty].a == 64; sop = _fp_sse_op(op)
+ if sop != 0:
+  if _is_xmm_pure(g, rhs, 1) { emit_fp_xmm(g, lhs, 0, dbl); emit_fp_xmm(g, rhs, 1, dbl) }
+  else { emit_fp_xmm(g, lhs, 0, dbl); ts = alloc_tmp(g, 8, 8); st_s_mem(&g.a, dbl, RBP, 0 - (ts as int), 0); emit_fp_xmm(g, rhs, 0, dbl); mov_xx(&g.a, 1, 0); ld_s_mem(&g.a, dbl, 0, RBP, 0 - (ts as int)) }
+  g.a.fp_bin(dbl, sop, 0, 1); g.a.mov_rx(dbl, RAX, 0); return true
+ if is_cmp(op):
+  if _is_xmm_pure(g, rhs, 1) { emit_fp_xmm(g, lhs, 0, dbl); emit_fp_xmm(g, rhs, 1, dbl) }
+  else { emit_fp_xmm(g, lhs, 0, dbl); ts = alloc_tmp(g, 8, 8); st_s_mem(&g.a, dbl, RBP, 0 - (ts as int), 0); emit_fp_xmm(g, rhs, 0, dbl); mov_xx(&g.a, 1, 0); ld_s_mem(&g.a, dbl, 0, RBP, 0 - (ts as int)) }
+  if op == BO_EQ { g.a.ucomis(dbl, 0, 1); g.a.setcc(CC_NP, RAX); g.a.setcc(CC_E, RCX); g.a.and_(RAX, RCX) }
+  elif op == BO_NE { g.a.ucomis(dbl, 0, 1); g.a.setcc(CC_P, RAX); g.a.setcc(CC_NE, RCX); g.a.or_(RAX, RCX) }
+  elif op == BO_LT { g.a.ucomis(dbl, 1, 0); g.a.setcc(CC_A, RAX) }
+  elif op == BO_LE { g.a.ucomis(dbl, 1, 0); g.a.setcc(CC_AE, RAX) }
+  elif op == BO_GT { g.a.ucomis(dbl, 0, 1); g.a.setcc(CC_A, RAX) }
+  else { g.a.ucomis(dbl, 0, 1); g.a.setcc(CC_AE, RAX) }
+  g.a.movzx8(RAX, RAX); return true
+ false

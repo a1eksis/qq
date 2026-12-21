@@ -54,6 +54,27 @@ main(): _=0
 
 
 CASES = [
+    _run("match_record_and_block", """struct Entry: x uint
+pick(d uint) Entry: match d { 0: {x=7}, _: {x=1} }
+main():
+ x=0
+ match pick(0).x { 7: {x=pick(1).x;}, _: {} }
+ assert(x==1)
+"""),
+    Case("compose_match_record_no_context", "cap", "check", "err:E116",
+         """update(d uint):
+ x=1
+ match d { 0: {x=7} }
+ _=x
+bad() uint: {n={x=7}}
+""", min_count=2, must_contain=("struct literal",), selfhost_strict=True),
+    Case("compose_record_fields", "cap", "check", "err:E115",
+         """struct Box<T>: value T
+bad(raw uint):
+ _=Box<uint>{valu=1}
+ _=Box<uint>{=raw}
+ _=Box<uint>{1 2}
+""", min_count=3, must_contain=("Box<uint>", "no field 'valu'", "no field 'raw'", "too many fields"), selfhost_strict=True),
     _run("late_owners", _late_owners(40)),
     _run("late_returns", _late_returns(24)),
     Case("compose_late_depth", "cap", "check", "err:E020", _late_returns(64, " T"), selfhost_strict=True),

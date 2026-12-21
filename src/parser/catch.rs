@@ -46,6 +46,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_catch_arms(&mut self) -> Vec<CatchArm> {
         if self.eat(&TokKind::LBrace) {
+            self.brace_depth += 1;
             let (mut arms, pi) = (Vec::new(), self.in_inline_if());
             let outer = std::mem::take(&mut self.no_inline_catch);
             self.set_in_inline_if(false);
@@ -61,6 +62,7 @@ impl Parser<'_> {
             }
             self.set_in_inline_if(pi);
             self.no_inline_catch = outer;
+            self.brace_depth -= 1;
             self.expect(&TokKind::RBrace, "`}`");
             return arms;
         }

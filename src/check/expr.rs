@@ -399,9 +399,12 @@ impl Checker<'_> {
             None => self.unwrap_exp(expected).unwrap_or(self.types.error),
         };
         let Ty::Struct(sid) = *self.types.get(st) else {
-            for lf in fields { self.check_expr(arena, ctx, lf.value, None); }
-            if ctx.report && st != self.types.error { self.diags.error("E110", span, "struct literal used where non-struct expected"); }
-            return st;
+            // Keep checking field values without reporting a missing context at every nested literal.
+            for lf in fields { self.check_expr(arena, ctx, lf.value, Some(self.types.error)); }
+            if ctx.report && (st != self.types.error || (ty.is_none() && expected.is_none())) {
+                self.diags.error("E116", span, "struct literal requires a struct type");
+            }
+            return self.types.error;
         };
         let si = sid.0 as usize;
         if self.struct_lit_needs_mem(ctx.module, sid, fields) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
@@ -410,18 +413,16 @@ impl Checker<'_> {
             let fspan = arena.get_expr(lf.value).1;
             let info = &self.types.structs[si];
             let slot = match &lf.name { Some(n) => info.field_index(n), None => (i < info.fields.len()).then_some(i) };
+            let ft = slot.map_or(self.types.error, |k| info.fields[k].ty);
             if ctx.report {
                 if let Some(k) = slot {
-                    if used[k] { self.diags.error("E108", fspan, format!("duplicate struct field '{}'", info.fields[k].name)); }
+                    if used[k] { self.diags.error("E108", lf.key_span(span.file, fspan), format!("duplicate struct field '{}'", info.fields[k].name)); }
                     used[k] = true;
-                } else if let Some(name) = &lf.name {
-                    self.diags.error("E115", fspan, format!("struct '{}' has no field '{name}'", info.name));
                 } else {
-                    self.diags.error("E115", fspan, format!("too many fields in literal for struct '{}'", info.name));
+                    self.suggest_literal_field(ctx, lf.key_span(span.file, fspan), st, fields, i, fspan);
                 }
             }
-            let ft = slot.map(|k| info.fields[k].ty);
-            self.check_initializer(arena, ctx, lf.value, ft, fspan);
+            self.check_initializer(arena, ctx, lf.value, Some(ft), fspan);
         }
         st
     }

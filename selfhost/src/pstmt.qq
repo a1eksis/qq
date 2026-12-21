@@ -117,8 +117,7 @@ parse_stmt(p *Parser) uint uses alloc mem io:
  p.depth--; r
 
 _opt_ret_val(p *Parser) uint:
- if p.at_stmt_end() || (p.peek_kind(0) in TK_COMMA, TK_RPAREN, TK_RBRACK, TK_ELSE, TK_ELIF):
-  return NO
+ if p.at_stmt_end() || (p.peek_kind(0) in TK_COMMA, TK_RPAREN, TK_RBRACK, TK_ELSE, TK_ELIF): return NO
  parse_bound_value(p)
 
 _guard_else(p *Parser) bool:
@@ -225,13 +224,14 @@ parse_bound_value(p *Parser) uint uses alloc mem io:
 
 _assigned_value(p *Parser) uint uses alloc mem io:
  if !p.at(TK_NL): return parse_bound_value(p)
- nl = p.bump()
- if !p.eat(TK_INDENT):
+ nl = p.bump(); braced = p.brace_depth>0
+ missing = if braced: p.at_stmt_end() || (p.peek_kind(0) in TK_COMMA,TK_ELSE,TK_ELIF) else: !p.eat(TK_INDENT)
+ if missing:
   err_code(p.ctx, "E016", p.file, nl.line, nl.col, "expected indented expression after assignment")
   return add_e(p.ctx, mk_e(EK_INT, p.file, nl.line, nl.col))
- sf = p.enter_sub(false)
- v = parse_bound_value(p)
- p.leave_sub(sf); p.skip_nl()
+ sf = p.enter_sub(false); v = parse_bound_value(p); p.leave_sub(sf)
+ if braced: return v
+ p.skip_nl()
  if !p.eat(TK_DEDENT) && !p.at(TK_EOF):
   err_code(p.ctx, "E016", p.file, p.cur_line(), p.cur_col(), "expected only one indented expression")
   p.recover_indent()

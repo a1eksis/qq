@@ -192,6 +192,36 @@ main():
  assert(r.count==7 && r.left[0]==5)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case("slice_indexed_receiver", "temporal", "run", "pass", """import std/vec
+struct Cell: n byte
+Cell.fill(dst bytes,off uint=0) { dst[off]=n; n++ }
+struct Row: cells vec.Vec<Cell>, left,right vec.Vec<byte>
+copy(dst bytes, source const []byte): dst[0]=source[0]
+Row.flush():
+ cells[0].fill(left[..])
+ copy(right[..],left[..])
+main() uses alloc:
+ r=Row{cells=vec.new() left=vec.zeros(1) right=vec.zeros(1)}
+ r.cells.push(Cell{7})
+ r.flush()
+ (&r.cells[0]).fill(dst=r.left[..1])
+ assert(r.left[0]==8 && r.right[0]==7 && r.cells[0].n==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("indexed_same", """import std/vec
+struct Cell: n byte
+Cell.mix(dst []Cell): dst[0].n=n
+struct Row: cells vec.Vec<Cell>
+Row.go(): cells[0].mix(self.cells[..])"""),
+    _check("indexed_stored", """import std/vec
+struct Cell: p *byte
+Cell.fill(dst bytes): dst[0]=*p
+struct Row: cells vec.Vec<Cell>, buf vec.Vec<byte>
+Row.go(): cells[0].fill(buf[..])"""),
+    _check("indexed_retained", """import std/vec
+struct Cell: n byte
+Cell.view(dst bytes) bytes: dst
+struct Row: cells vec.Vec<Cell>, buf vec.Vec<byte>
+Row.go() bytes: cells[0].view(buf[..])"""),
     _check("inline_same", _WRITE + """struct Row: data byte[4]
 Row.go(): write(data[..],self.data[..])"""),
     _check("inline_stored", """struct Row: data byte[4], view bytes

@@ -32,6 +32,16 @@ def _initializers():
 
 
 CASES = [
+    _check("duplicate_names", "const N=1\nconst N=missing\nconst A byte[_]=[1]\nconst A byte[2]=[2]",
+           "err:E118", min_count=2, must_not_contain_re=r"\bE(?:108|116)\b"),
+    Case("const_method_namespace", "arith", "run", "pass", """struct Rec: n uint
+Rec.width() uint: n
+const width=3
+const data byte[width]=[4,5,6]
+main():
+ r=Rec{2}
+ assert(r.width()==2 && data.len==3 && data[r.width()]==6)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     *_bounds(),
     *_initializers(),
     _check("typed", "const K uint=1\nf() byte: K", "err:E116"),
@@ -102,6 +112,26 @@ signed<T>(x T=K,mark uint=0) T:x
         ("field", "struct S: x byte\nf() S: S{x=K}"),
         ("generic", "enum Tag<T>: Some(T), End\nf() Tag<byte>: Tag.Some(K)"),
     )],
+    Case(
+        "const_layout_defaults", "arith", "run", "pass",
+        """import layout.*
+const Header half=3
+value(n uint=sizeof(Header),a uint=Header.align):
+ assert(n==2 && a==2)
+other(n uint=FLAG.size,a uint=alignof(layout.FLAG),f uint=(1.5 as f32).align):
+ assert(n==1 && a==1 && f==4)
+table(WORDS byte,n uint=WORDS.len,s uint=sizeof(layout.WORDS),a uint=WORDS.align):
+ assert(n==3 && s==6 && a==2 && WORDS.size==1)
+main():
+ value()
+ other()
+ table(0)
+""", extra_files=(("layout.qq", "struct Header: n word\nconst FLAG=true\nconst WORDS half[3]=[1,2,3]\n"),),
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("layout_call", "get() uint: 3\nf(n uint=sizeof(get()),a uint=alignof(get())) uint: n+a",
+           "err:E108", min_count=2),
+    _check("layout_param", "f(x byte[3],n uint=sizeof(x)) uint: n", "err:E108"),
     Case(
         "const_contexts", "arith", "run", "pass",
         """const MAX=255

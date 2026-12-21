@@ -57,7 +57,8 @@ pub struct Parser<'a> {
     pub(super) in_inline_arm: bool,
     pub(super) stop_at_as: bool,
     pub(super) in_call_arg: bool,
-    pub(super) in_brace: bool,
+    pub(super) in_brace: bool, // permits semicolons, including in inline value arms
+    pub(super) brace_depth: u32,
     pub(super) pending_gt: bool,
     pub(super) type_arg_depth: usize,
     pub(super) depth: u32,
@@ -70,7 +71,7 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
     let mut p = Parser {
         format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
         no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_brace: false,
-        pending_gt: false, type_arg_depth: 0, depth: 0, arena, diags,
+        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, arena, diags,
     };
     let (mut imports, mut decls) = (Vec::new(), Vec::new());
     p.skip_nl();
@@ -170,10 +171,7 @@ impl Parser<'_> {
         self.arena.stmt(s, sp)
     }
 
-    pub(super) fn with_flags<T>(
-        &mut self,
-        in_call_arg: bool,
-        stop_at_as: bool,
+    pub(super) fn with_flags<T>(&mut self, in_call_arg: bool, stop_at_as: bool,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let (pc, pa) = (self.in_call_arg, self.stop_at_as);
@@ -291,6 +289,7 @@ impl Parser<'_> {
         let (mut items, prev_brace, prev_iif, prev_ve) = (Vec::new(), self.in_brace, self.in_inline_if(), self.val_end());
         let prev_catch = self.no_inline_catch;
         if self.eat(&TokKind::LBrace) {
+            self.brace_depth += 1;
             self.in_brace = true; self.no_inline_catch = false; self.set_in_inline_if(false); self.set_val_end(u8::from(opts.val_block));
             while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
                 self.skip_nl_and_docs();
@@ -299,6 +298,7 @@ impl Parser<'_> {
                 self.push_framed_item(opts, &mut items, &mut parse_item, false);
             }
             self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
+            self.brace_depth -= 1;
             self.expect(&TokKind::RBrace, "`}`");
             return items;
         }

@@ -70,7 +70,8 @@ _check_dup_iface(sm *Sema, dl Decl) uses alloc mem io:
   else: seen.set(im.name, 1)
   _check_dup_params(sm, dl.file, im.par_s, im.par_n)
 
-reg_shells(sm *Sema) uses alloc mem io:
+reg_shells(sm *Sema) Vec<bool> uses alloc mem io:
+ dup = vec.new<bool>()
  for _i..sm.ctx.mods.len: sm.mod_has_enum.push(0)
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
@@ -80,10 +81,12 @@ reg_shells(sm *Sema) uses alloc mem io:
    dl = sm.ctx.decls[idx]
    k = dl.kind
    if k == DK_TEST: continue
-   dk = _decl_key(sm, mi, dl)
-   if seen.has(dk) { _dup_decl_err(sm, dl); continue }
-   seen.set(dk, idx)
-   mk = key_mi(&sm.ctx.sp, mi, dl.name)
+   if seen.len == 0: seen.reserve(m.decl_n)
+   mk = _decl_key(sm, mi, dl)
+   if seen.has(mk):
+    dup.grow_zeros(idx + 1); dup[idx] = true
+    _dup_decl_err(sm, dl); continue
+   seen.set(mk, idx)
    if k == DK_STRUCT:
     _check_dup_fields(sm, dl.file, dl.c, dl.d)
     if dl.b == 0:
@@ -122,6 +125,7 @@ reg_shells(sm *Sema) uses alloc mem io:
     fd = sm.ctx.fndecls[dl.a]; _check_dup_params(sm, fd.file, fd.par_s, fd.par_n)
    elif k == DK_EXTERN:
     _check_dup_params(sm, dl.file, dl.a, dl.b)
+ dup
 
 resolve_aliases(sm *Sema) uses alloc mem io:
  na = sm.ealiases.len
@@ -235,22 +239,15 @@ step_mono_se(sm *Sema, min_s, min_e uint, rep bool) bool uses alloc mem io:
  sm.mono_depth = prev
  chg
 
-step_consts(sm *Sema, rep bool) bool uses alloc mem io:
- consts.step_consts(sm, rep)
-
-reg_vals_fns(sm *Sema) uses alloc mem io:
+reg_vals_fns(sm *Sema, dup const []bool) uses alloc mem io:
  kb byte[128]
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
-  use seen = map.str_new()
   for di..m.decl_n:
    idx = m.decl_s + di
+   if idx < dup.len && dup[idx]: continue
    dl = sm.ctx.decls[idx]
    k = dl.kind
-   if k != DK_TEST:
-    dk = _decl_key(sm, mi, dl)
-    if seen.has(dk): continue
-    seen.set(dk, idx)
    if k == DK_EXTERN:
     pv = vec.with_cap<uint>(dl.b)
     for j..dl.b:
@@ -353,7 +350,10 @@ _is_const_resolved(fc *chk.FnCtx, id uint) bool uses alloc mem io:
   return false
  if k == EK_UNARY || k == EK_CAST: return _is_const_resolved(fc, ex.b)
  if k == EK_BINARY: return _is_const_resolved(fc, ex.b) && _is_const_resolved(fc, ex.c)
- if k == EK_CALL: return ei.rk == RK_CONST && cexpr.resolve_type_node(fc, sm.ctx.cargs[ex.d].val) != NO
+ if k==EK_CALL && ei.rk==RK_CONST:
+  arg=sm.ctx.cargs[ex.d].val
+  if cexpr.resolve_type_node(fc,arg)!=NO || sm.einfo[arg].rk==RK_CONST_ARR: return true
+  return _is_const_ast(sm.ctx,arg) && _is_const_resolved(fc,arg)
  false
 
 _check_param_defaults(sm *Sema, fd FnDecl, is_gen bool) uses alloc mem io:

@@ -95,6 +95,7 @@ Lexer.emit_nl(st uint, en uint) uses alloc:
  push_raw(TK_NL, st, en, 0, "", false)
 
 Lexer.run() uses alloc mem io:
+ decoded = str.buf_new()
  s = src; sp = s.ptr; n = s.len; ccp = _CC.ptr; p1p = _P1.ptr; kwp = _KW_FL.ptr
  ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth
  ast_f = at_start; sws = saw_ws; lk = last_k; tind = top_ind
@@ -253,7 +254,7 @@ Lexer.run() uses alloc mem io:
     en = j + 1; ci = en; tk = TK_STR; tx = s[st + 1..j]
    else:
     i = st; line = ln; lstart = ls; saw_ws = sws; last_k = lk; out.len = ol
-    lex_str()
+    lex_str(j, &decoded)
     ci = i; sws = saw_ws; lk = last_k; ol = out.len; oc = out.cap
     continue
   elif ch == '\'':
@@ -395,16 +396,11 @@ Lexer.lex_raw_str() uses alloc mem io:
  push(TK_STR, st, j, 0, s[bst..ben])
  line=ln; lstart=ls
 
-Lexer.lex_str() uses alloc mem io:
- s = src; n = s.len; st = i; j = st + 1; bst = j
- while j < n && (_CC[s[j] as uint] & _CC_SQ) == 0: j++
- if j < n && s[j] == '"':
-  i = j + 1
-  push(TK_STR, st, j + 1, 0, s[bst..j])
-  return
- i = j
+// The fast scan stopped at the first escape, line break or EOF.
+Lexer.lex_str(j uint, sb *Buf) uses alloc mem io:
+ s = src; n = s.len; st = i; bst = st + 1; i = j
  if j < n && s[j] == '\\':
-  sb = str.buf_with_cap(j - bst + 16)
+  sb.clear()
   if j > bst: sb.push(s[bst..j])
   closed = false
   while i < n:
@@ -413,11 +409,11 @@ Lexer.lex_str() uses alloc mem io:
    elif c == '\n' || c == '\r' { err_at(st, "E003", "unescaped newline in string literal"); closed = true; break }
    elif c == '\\':
     i++
-    if at_eol() { err_at(st, "E003", "unterminated string literal"); closed = true; break }
+    if at_eol(): break
     sb.push_byte(lex_esc(st))
    else { sb.push_byte(c); i++ }
   if !closed: err_at(st, "E003", "unterminated string literal")
-  tx = ctx.sp.take(&sb)
+  tx = ctx.sp.dup(sb.as_str())
   push(TK_STR, st, i, 0, tx)
   return
  err_at(st, "E003", if j < n: "unescaped newline in string literal" else: "unterminated string literal")

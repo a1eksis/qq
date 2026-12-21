@@ -214,40 +214,38 @@ inst_enum(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi uint, ln uint, col u
  eid
 
 layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
- pk = sm.structs[sid].is_packed
+ cur = sm.structs[sid]
  off = 0
  mal = 1
- fv = vec.with_cap<SField>(fn_)
+ // Resolve every field but stage only the changed suffix.
+ same = cur.f_n == fn_
+ fv = vec.new<SField>()
  for i..fn_:
   f = sm.ctx.fields[fs_ + i]
   ft = resolve_ty(sm, mi, f.ty, ss, sn, fi, f.line, f.col, rep)
   fsz = sm.ty_size(ft)
   fal = sm.ty_align(ft)
-  if fal < 1: fal = 1
-  if pk: fal = 1
+  if cur.is_packed || fal < 1: fal = 1
   off = align_u(off, fal)
-  fv.push(SField{=name=f.name ty=ft off})
+  if same:
+   old = sm.sfields[cur.f_s + i]
+   same = old.ty == ft && old.off == off
+  if !same:
+   if fv.len == 0: fv = vec.with_cap<SField>(fn_ - i)
+   fv.push(SField{=name=f.name ty=ft off})
   off = safety_util.sat_add_sz(off, fsz)
   if fal > mal: mal = fal
- nsz = if pk: off else: align_u(off, mal)
+ nsz = align_u(off, mal)
  if safety_util.check_size_cap(sm, nsz, fi, if fn_ > 0: sm.ctx.fields[fs_].line else: 1, 1, rep): nsz = 0
- cur = sm.structs[sid]
- chg = cur.size != nsz || cur.align != mal || cur.f_n != fv.len
- if !chg:
-  for i..fv.len:
-   a = sm.sfields[cur.f_s + i]
-   b = fv[i]
-   if a.ty != b.ty || a.off != b.off:
-    chg = true
-    break
- if chg || (cur.f_n == 0 && fv.len > 0):
+ chg = !same || cur.size != nsz || cur.align != mal
+ if chg:
   nfs = sm.sfields.len
+  for i..fn_ - fv.len: sm.sfields.push(sm.sfields[cur.f_s + i])
   for i..fv.len: sm.sfields.push(fv[i])
   sm.structs[sid].f_s = nfs
-  sm.structs[sid].f_n = fv.len
+  sm.structs[sid].f_n = fn_
   sm.structs[sid].size = nsz
   sm.structs[sid].align = mal
- fv.close()
  chg
 
 layout_enum(sm *Sema, eid uint, mi uint, vs uint, vn uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
@@ -363,7 +361,8 @@ _parameter(sm *Sema, fd FnDecl, index uint, name str) word uses alloc:
 
 build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool) uint uses alloc mem io:
  fd = sm.ctx.fndecls[fdid]
- pv = vec.with_cap<FnParam>(fd.par_n)
+ // Parameter resolution can instantiate types but never appends function parameters.
+ ps = sm.fparams.len
  for i..fd.par_n:
   p = sm.ctx.params[fd.par_s + i]
   pt = resolve_ty(sm, mi, p.ty, ss, sn, fd.file, p.line, p.col, true)
@@ -373,11 +372,8 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
   if is_mono && sm.tys[pt].kind==K_CLOSURE && sm.ctx.tys[p.ty].kind==TE_NAMED:
    tp=sm.ctx.tys[p.ty].s
    for j..fd.tp_n { if sm.ctx.strs[fd.tp_s+j]==tp: origin=_parameter(sm,fd,i,tp) }
-  pv.push(FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO origin=origin})
- ps = sm.fparams.len
- for i..pv.len: sm.fparams.push(pv[i])
- pn = pv.len
- pv.close()
+  sm.fparams.push(FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO origin=origin})
+ assert(sm.fparams.len==ps+fd.par_n)
  rt = T_VOID
  rinf = true
  if fd.ret != NO:
@@ -399,7 +395,7 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
  fid = sm.fns.len
  sm.fns.push(FnInfo{=
   module=mi file=fd.file line=fd.line col=fd.col decl=(fdid+1) as word recv name=nm
-  par_s=ps par_n=pn ret=rt ret_inf=rinf fallible=fd.fallible || fd.has_err
+  par_s=ps par_n=fd.par_n ret=rt ret_inf=rinf fallible=fd.fallible || fd.has_err
   has_err_exp=fd.has_err exp_e_s=ees exp_e_n=een err_s=ees err_n=een
   decl_eff=deff is_priv=pool.is_priv(fd.name) is_mono
   sub_s=ss sub_n=sn req_s=rqs req_n=rqn ens_s=ens_ ens_n=enn

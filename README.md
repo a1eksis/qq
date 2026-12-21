@@ -32,7 +32,7 @@ cargo run --release --bin qqc -- run -t interp examples/hello.qq
 
 The program prints `hello from qq`. For a worked example with inline tests, [reassemble a message from chunks and borrow its fields](examples/frames.qq). Run `cargo run --release --bin qqc -- test examples/frames.qq` to check your edits.
 
-On Apple Silicon macOS, [bootstrap the self-hosted compiler](CONTRIBUTING.md#build-and-test) for direct machine code, persistent queries and [JSON diagnostics](CONTRIBUTING.md#integrate-with-qq).
+For [JSON diagnostics](CONTRIBUTING.md#integrate-with-qq), run `cargo run --release --bin qqc -- check --json examples/frames.qq`. On Apple Silicon macOS, [bootstrap the self-hosted compiler](CONTRIBUTING.md#build-and-test) for direct machine code and persistent queries.
 
 See the [language reference](SPEC.md), [agent guide](skills/qq/SKILL.md), and [build and test guide](CONTRIBUTING.md).
 

@@ -35,6 +35,14 @@ Vec<T>.reset_zeros(n uint) uses alloc: _zero_from(0,n)
 /// Extends to at least n elements with zeros. Preserves the prefix. Integers, floats and bool only.
 Vec<T>.grow_zeros(n uint) uses alloc: _zero_from(len,n)
 
+/// Extends to at least n elements with copies of val. Preserves the prefix. Non-owning T only.
+Vec<T>.grow_fill(n uint,val T) uses alloc:
+ if T.has_close { assert(false); return }
+ if n<=len: return
+ if n>cap: _grow(n)
+ if T.size>0: trust { for i in len..n: ptr[i]=val }
+ len=n
+
 Vec<T>._grow(need uint) uses alloc:
  nc=if cap<8: 8 elif cap>_IMAX: need else: cap*2
  if nc<need: nc=if need<=(1<<62): 1<<(64-clz(need-1)) else: need
@@ -79,7 +87,7 @@ Vec<T>.truncate(n uint):
  len=n
 
 Vec<T>.clear(): truncate(0)
-Vec<T>.as_slice() []T: trust { ptr[0..len] }
+Vec<T>.as_slice() []T: self[..]
 
 /// Appends `s` (non-owning `T`; self-alias safe across reallocation).
 Vec<T>.extend_slice(s const []T) uses alloc:
@@ -93,6 +101,13 @@ Vec<T>.extend_slice(s const []T) uses alloc:
   src=if aliased: ((ptr as uint)+off) as const *byte else: s.ptr as const *byte
   if T.size>0: memcpy((ptr+len*T.size) as *byte,src,n*T.size)
   len+=n
+
+/// Appends a copy of [start, end) from this vector. Non-owning T only.
+Vec<T>.extend_from_within(start,end uint) uses alloc:
+ if T.has_close || start>end || end>len { assert(false); return }
+ if start==end: return
+ // extend_slice rebases its source before copying if reserve moved the buffer.
+ trust { extend_slice(self[start..end]) }
 
 Vec<T>.close() uses alloc:
  if T.has_close: for i..len: _drop_at(i)
@@ -212,6 +227,15 @@ test "zero-filled numeric vectors":
  flags[0]=true; flags.grow_zeros(3); assert(flags[0] && !flags[2])
  flags.reset_zeros(1); assert(!flags[0])
 
+test "grow_fill preserves values across reuse and growth":
+ v=with_cap<uint>(4)
+ v.grow_fill(0,9); v.grow_fill(3,7); v[0]=5
+ v.grow_fill(2,0); assert(v.len==3&&v[2]==7)
+ v.grow_fill(17,11)
+ assert(v.len==17&&v[0]==5&&v[1]==7&&v[2]==7)
+ for i in 3..17: assert(v[i]==11)
+ z=new<_Zst>(); z.grow_fill(16,_Zst{}); assert(z.len==16)
+
 test "generic Vec<uint> and Vec<byte>":
  v=new<uint>(); assert(v.is_empty())
  if _=v.last(): assert(false)
@@ -224,10 +248,12 @@ test "generic Vec<uint> and Vec<byte>":
  assert(sl.len==5&&sl[0]==5&&sl[1]==4&&sl[2]==3&&sl[3]==2&&sl[4]==1)
  b=with_cap<byte>(4); b.push('o'); b.push('k'); b.set(1,'!'); b.reverse()
  assert(b.len==2&&b.get(0)=='!'&&b.get(1)=='o')
- vv=new<Vec<uint>>()
+ vv=new<Vec<uint>>(); assert(vv.as_slice().len==0)
  i0=new<uint>(); i0.push(42); i0.push(99); vv.push(i0)
  i1=new<uint>(); i1.push(7); vv.push(i1)
  assert(vv.len==2&&(&vv[0]).get(1)==99&&(&vv[1]).get(0)==7)
+ nested=vv.as_slice()
+ assert(nested.len==2&&nested[0][1]==99&&nested[1][0]==7)
  cv=new<uint>(); for i..40: cv.push((i*17+3)%40)
  tg=25; mv=10; dir=-1
  assert((cv.find_by(|p| *p==tg)??999)<40&&cv.any(|p| *p>30)&&cv.all(|p| *p<40)&&!cv.all(|p| *p<39))
@@ -283,6 +309,7 @@ struct _Zst:
 test "Vec ZST, extend_slice self-aliasing, and adversarial sort":
  zv=with_cap<_Zst>(4); zv.push(_Zst{}); zv.push(_Zst{}); zv.reserve(16)
  assert(zv.len==2&&zv.cap>=18)
+ assert(zv.as_slice().len==2)
  zv.reverse(); zv.sort_by(|_a,_b| 0); zv.retain(|_x| true)
  if _=zv.pop(): assert(zv.len==1) else: assert(false)
  chars=new<byte>(); chars.extend_slice("view")
@@ -302,3 +329,15 @@ test "Vec ZST, extend_slice self-aliasing, and adversarial sort":
  ns1.sort_by(|_a,_b| -1); ns2.sort_by(|_a,_b| 1)
  s1=0; s2=0; for i..96 { s1+=ns1[i]; s2+=ns2[i] }
  assert(s1==4656&&s2==4656)
+
+test "Vec extends empty, full and partial ranges across growth":
+ v=new<uint>()
+ v.extend_from_within(0,0)
+ assert(v.len==0&&v.cap==0)
+ for i..8: v.push(i)
+ v.extend_from_within(0,v.len)
+ v.extend_from_within(6,10)
+ v.extend_from_within(v.len,v.len)
+ assert(v.len==20)
+ for i..16: assert(v[i]==(i&7))
+ for i..4: assert(v[i+16]==((i+6)&7))

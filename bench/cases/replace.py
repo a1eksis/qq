@@ -263,7 +263,7 @@ f(key str) uint uses alloc: Label{""}.put(key,f"v={1}")
     _check('receiver_format_owner', """struct Label: n uint
 Label.size(s str) uint: s.len
 f(x *Label) uint uses alloc { b=f"value {1}"; x.size(b) }
-""", 'err:E116'),
+""", 'err:E116', must_not_contain_re=r'bind the buffer'),
     _run('receiver_format_fallible', _RECV + """Leaf.size(s str,d uint,ok bool) uint!bad { ok else bad; 4294967296+n+s.len+d }
 Leaf.keep(s str)!bad: s=="v1" else bad
 width(s str) uint!bad { s=="v1" else bad; s.len }
@@ -304,7 +304,7 @@ f() ?str uses alloc: echo(f"v{1}")
     _check('receiver_format_owned', """import std/str
 copy(s str) str.Buf!bad uses alloc { s.len>0 else bad; str.repeat(s,2) }
 f() str.Buf!bad uses alloc: copy(f"v{1}")?
-""", 'err:E116'),
+""", 'err:E116', must_contain=('bind the buffer as b and pass b.as_str()',)),
     _check('receiver_format_result', """struct Label: n uint
 Label.echo(v str) str: v
 f(x *Label) str uses alloc: x.echo(f"value {1}")

@@ -63,7 +63,7 @@ impl Checker<'_> {
         }
     }
 
-    fn collect_ptr_borrows(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
+    pub(super) fn collect_ptr_borrows(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => {
                 if let Some(v) = sc.lookup(n) && let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
@@ -325,19 +325,6 @@ impl Checker<'_> {
         let mut ks = Vec::new();
         self.collect_place_keys(arena, id, sc, st, &mut ks);
         for (rk, dn, p) in ks { out.push((rk, dn, p, is_mut)); }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_recv_borrows(&self, arena: &Arena, r: ExprId, rm: bool, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
-        let before = out.len();
-        self.push_keys(arena, r, rm, sc, st, out);
-        let mut bs = FxSet::default();
-        if !self.independent_receiver(arena, r, sc, st) { self.collect_ptr_borrows(arena, r, sc, st, &mut bs); }
-        if out.len() == before && bs.is_empty() { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
-        for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), rm)); }
-        let mut gs = FxSet::default();
-        self.expr_globals(arena, r, sc, st, &mut gs);
-        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm)); }
     }
 
     pub(super) fn call_param_type(&self, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> Option<TyId> {

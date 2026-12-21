@@ -252,7 +252,7 @@ impl Parser<'_> {
     fn parse_call_suffix(&mut self, callee: ExprId, type_args: Vec<TypeExpr>, start: Span) -> ExprId {
         self.bump();
         let args = self.parse_named_list(&TokKind::RParen, false).into_iter()
-            .map(|(name, value)| CallArg { name, value }).collect();
+            .map(|arg| CallArg { name: arg.name, value: arg.value }).collect();
         self.expect(&TokKind::RParen, "`)`");
         self.expr(Expr::Call { callee, type_args, args }, start)
     }
@@ -274,7 +274,7 @@ impl Parser<'_> {
         self.expr(kind, start)
     }
 
-    fn parse_named_list(&mut self, close: &TokKind, mut shorthand: bool) -> Vec<(Option<String>, ExprId)> {
+    fn parse_named_list(&mut self, close: &TokKind, mut shorthand: bool) -> Vec<LitField> {
         let (is_struct, mut out) = (*close == TokKind::RBrace, Vec::new());
         self.with_delim(true, false, |p| {
             while !p.at(close) && !p.at(&TokKind::Eof) {
@@ -288,6 +288,7 @@ impl Parser<'_> {
                     continue;
                 }
                 if item_sh { shorthand = true; }
+                let name_start = p.cur().span.start;
                 let tight_sh = is_struct && p.peek(1).kind == TokKind::Eq && p.peek(1).ws_before
                     && !p.peek(2).ws_before && matches!(p.peek(2).kind, TokKind::Ident(_));
                 let mut name = if item_sh || tight_sh { None } else {
@@ -305,7 +306,7 @@ impl Parser<'_> {
                     if let Expr::Ident(n) = expr && p.pos == start + 1 { name = Some(n.clone()); }
                     else { p.diags.error("E018", span, "expected a field name or name=value"); }
                 }
-                out.push((name, value));
+                out.push(LitField { name, name_start, value });
                 p.eat(&TokKind::Comma);
                 if p.pos == before { p.bump(); }
             }
@@ -366,9 +367,9 @@ impl Parser<'_> {
                 self.bump();
                 let first = self.with_delim(false, false, Self::parse_bound_value);
                 if self.eat(&TokKind::Comma) {
-                    let mut fields = vec![LitField { name: None, value: first }];
+                    let mut fields = vec![LitField { name: None, name_start: 0, value: first }];
                     let rest = self.with_delim(true, false, |p| p.parse_csv(&TokKind::RParen, |p| Some(p.parse_bound_value())));
-                    for value in rest { fields.push(LitField { name: None, value }); }
+                    for value in rest { fields.push(LitField { name: None, name_start: 0, value }); }
                     self.expect(&TokKind::RParen, "`)`");
                     return self.expr(Expr::StructLit { ty: Some(TypeExpr::Tuple(Vec::new())), fields }, start);
                 }
@@ -417,8 +418,7 @@ impl Parser<'_> {
         self.expect(&TokKind::LBrace, "`{`");
         self.skip_nl_and_docs();
         let shorthand = self.eat(&TokKind::Eq);
-        let fields = self.parse_named_list(&TokKind::RBrace, shorthand).into_iter()
-            .map(|(name, value)| LitField { name, value }).collect::<Vec<_>>();
+        let fields = self.parse_named_list(&TokKind::RBrace, shorthand);
         if shorthand && fields.is_empty() { self.diags.error("E018", start, "expected a field after '='"); }
         self.expect(&TokKind::RBrace, "`}`");
         self.expr(Expr::StructLit { ty, fields }, start)

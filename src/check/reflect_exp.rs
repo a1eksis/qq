@@ -407,7 +407,7 @@ impl Checker<'_> {
             Expr::Index { base, idx, checked } => Expr::Index { base: self.rf_expand_expr(arena, base, ec, lim), idx: self.rf_expand_expr(arena, idx, ec, lim), checked },
             Expr::Slice { base, start, end } => Expr::Slice { base: self.rf_expand_expr(arena, base, ec, lim), start: start.map(|x| self.rf_expand_expr(arena, x, ec, lim)), end: end.map(|x| self.rf_expand_expr(arena, x, ec, lim)) },
             Expr::Cast { ty, inner } => Expr::Cast { ty: self.rf_expand_te(&ty, ec), inner: self.rf_expand_expr(arena, inner, ec, lim) },
-            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.map(|t| self.rf_expand_te(&t, ec)), fields: fields.into_iter().map(|f| LitField { name: f.name, value: self.rf_expand_expr(arena, f.value, ec, lim) }).collect() },
+            Expr::StructLit { ty, fields } => Expr::StructLit { ty: ty.map(|t| self.rf_expand_te(&t, ec)), fields: fields.into_iter().map(|f| LitField { value: self.rf_expand_expr(arena, f.value, ec, lim), ..f }).collect() },
             Expr::Trust { is_arena, body } => Expr::Trust { is_arena, body: self.rf_expand_stmts(arena, &body, ec, lim) },
             Expr::Try(x) => Expr::Try(self.rf_expand_expr(arena, x, ec, lim)),
             Expr::Catch { inner, arms, propagate } => Expr::Catch { inner: self.rf_expand_expr(arena, inner, ec, lim), arms: arms.into_iter().map(|a| CatchArm { tags: a.tags, body: self.rf_expand_stmts(arena, &a.body, ec, lim) }).collect(), propagate },

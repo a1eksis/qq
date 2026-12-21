@@ -91,8 +91,17 @@ impl Checker<'_> {
             && self.is_ty(recv, |t| matches!(t, Ty::Struct(_))) && self.byte_return(a, func)
     }
 
-    fn immutable_view(&self, ty: TyId) -> bool {
+    pub(in super::super) fn immutable_view(&self, ty: TyId) -> bool {
         ty != NO_TY && matches!(self.types.get(ty), Ty::Str | Ty::Slice { is_const: true, .. })
+    }
+
+    // Replacing a view, including one wrapped in a value, cannot write its backing data.
+    pub(in super::super) fn shared_views(&self, sum: &SafetySummaries, ty: TyId) -> bool {
+        self.immutable_view(ty) || ty != NO_TY
+            && matches!(self.types.get(ty), Ty::Struct(_) | Ty::Enum(_) | Ty::Opt(_) | Ty::Array { .. })
+            && !sum.is_owning_ty(&self.types, ty)
+            && is_escape_ty(&self.types, ty, &mut Vec::new())
+            && !contains_mut_ptr(&self.types, ty, &mut Vec::new())
     }
 
     // Refine a may-store edge: copying an immutable descriptor through a const pointer

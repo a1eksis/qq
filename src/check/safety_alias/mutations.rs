@@ -28,7 +28,7 @@ impl MutationWalk<'_, '_> {
                 match res {
                     Some(ExprRes::MethodCall { recv, func }) => {
                         let is_arena = !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !ck.in_ar_place(arena, &sum.is_ar, *recv) && (sum.fn_ret_arena[func.0 as usize] & 1 != 0);
-                        if is_close || (sum.mutates_receiver(*func) && !is_arena) { ck.push_recv_borrows(arena, *recv, true, sum, sc, st, &mut self.out.mutations); }
+                        if is_close || (sum.mutates_receiver(*func) && !is_arena) { ck.push_recv_borrows((arena, sum, st), *recv, true, sc, &mut self.out.mutations); }
                         self.expr(*recv);
                     }
                     Some(ExprRes::Fn(f)) if sum.mutates_receiver(*f) => {
@@ -37,7 +37,7 @@ impl MutationWalk<'_, '_> {
                     }
                     Some(ExprRes::PushFStr { recv: None, .. }) => {}
                     Some(ExprRes::PushFStr { recv: Some(recv), .. } | ExprRes::IfaceCall { recv, .. }) => {
-                        ck.push_recv_borrows(arena, *recv, true, sum, sc, st, &mut self.out.mutations);
+                        ck.push_recv_borrows((arena, sum, st), *recv, true, sc, &mut self.out.mutations);
                         self.expr(*recv);
                     }
                     Some(ExprRes::Builtin(Builtin::DropVal(Some(_)) | Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc))) => {

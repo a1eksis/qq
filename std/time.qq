@@ -134,27 +134,19 @@ DateTime.to_unix_sec() int!badtime:
 
 /// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
 /// Rejects invalid calendar dates (incl. non-leap Feb 29), leap second 60, and offsets > `±23:59`.
+/// Validates the entire fraction and truncates after nine digits.
 parse_rfc3339(s str) DateTime!badtime:
  n=s.len
  if n<20: fail badtime
  sep=s[10]
  if sep!='T'&&sep!='t'&&sep!=' ': fail badtime
- w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
- w2=(s[11] as uint)|((s[12] as uint)<<8)|((s[13] as uint)<<16)|((s[14] as uint)<<24)|((s[15] as uint)<<32)|((s[16] as uint)<<40)|((s[17] as uint)<<48)|((s[18] as uint)<<56)
- x0=w0^0x2d30_302d_3030_3030
- x2=w2^0x3030_3a30_303a_3030
- d6=(s[8]-'0') as uint; d7=(s[9]-'0') as uint
- bad=(((x0|(x0+0x0606_0606_0606_0606))|(x2|(x2+0x0606_0606_0606_0606)))&0xf0f0_f0f0_f0f0_f0f0)|(x0&0xff00_00ff_0000_0000)|(x2&0x0000_ff00_00ff_0000)
- if bad!=0||d6>9||d7>9: fail badtime
- y4=x0&0x0f0f_0f0f; ya=((y4*2561)>>8)&0x00ff_00ff; yr=(((ya*6553601)>>16)&0xffff) as int
- mo=((x0>>40)&15)*10+((x0>>48)&15); dy=d6*10+d7
- hr=(x2&15)*10+((x2>>8)&15); mn=((x2>>24)&15)*10+((x2>>32)&15); sc=((x2>>48)&15)*10+((x2>>56)&15)
- if mo==0||mo>12||dy==0||hr>23||mn>59||sc>59: fail badtime
- maxd=if mo!=2: _MDAYS[mo] as uint elif (yr&3)==0&&(yr%100!=0||yr%400==0): 29 else: 28
- if dy>maxd: fail badtime
  i=19; ns=0
  if s[19]=='.':
   i=20; nd=0; acc=0
+  // Eight digits from offset 20 require at least 29 bytes with Z, 34 with ±HH:MM.
+  if n>=34||n>=29&&(s[n-1] in 'Z','z'):
+   acc=str.read_digits8(s,20) else badtime
+   i=28; nd=8
   while i<n:
    d=(s[i]-'0') as uint
    if d>9: break
@@ -162,6 +154,19 @@ parse_rfc3339(s str) DateTime!badtime:
    i++
   if nd==0||nd>9||i>=n: fail badtime
   ns=acc*_P10[nd]
+ w0=(s[0] as uint)|((s[1] as uint)<<8)|((s[2] as uint)<<16)|((s[3] as uint)<<24)|((s[4] as uint)<<32)|((s[5] as uint)<<40)|((s[6] as uint)<<48)|((s[7] as uint)<<56)
+ w2=(s[11] as uint)|((s[12] as uint)<<8)|((s[13] as uint)<<16)|((s[14] as uint)<<24)|((s[15] as uint)<<32)|((s[16] as uint)<<40)|((s[17] as uint)<<48)|((s[18] as uint)<<56)
+ x0=w0^0x2d30_302d_3030_3030
+ x2=w2^0x3030_3a30_303a_3030
+ d6=(s[8]-'0') as uint; d7=(s[9]-'0') as uint
+ bad=(((x0|(x0+0x0606_0606_0606_0606))|(x2|(x2+0x0606_0606_0606_0606)))&0xf0f0_f0f0_f0f0_f0f0)|(x0&0xff00_00ff_0000_0000)|(x2&0x0000_ff00_00ff_0000)
+ if bad!=0||d6>9||d7>9: fail badtime
+ // (x*0x0a01)>>8 combines adjacent digits as 10*tens+ones without a byte carry.
+ date=(x0*0x0a01)>>8; clock=(x2*0x0a01)>>8
+ yr=((((date&0x00ff_00ff)*0x0064_0001)>>16)&0xffff) as int
+ mo=(date>>40)&255; dy=d6*10+d7
+ hr=clock&255; mn=(clock>>24)&255; sc=clock>>48
+ if dy==0||dy>days_in_month(yr,mo)||hr>23||mn>59||sc>59: fail badtime
  off int = 0
  tz=s[i]
  if tz=='Z'||tz=='z':
@@ -179,6 +184,7 @@ parse_rfc3339(s str) DateTime!badtime:
 
 /// Formats `self` as RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
 /// For offsets with seconds, adjust the displayed second and offset to preserve the instant and local minute.
+/// Years outside 0000..9999 clamp to that range without adjusting the day. Check the year before round-tripping.
 DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
  tmp byte[40]
  yu=if year<0: 0 elif year>9999: 9999 else: year as uint
@@ -231,7 +237,7 @@ DateTime.fmt_rfc3339(b *str.Buf) uses alloc:
     tmp[p+4]=_DIG2[omi]; tmp[p+5]=_DIG2[omi+1]; p+=6
  if p<=40: b.push(tmp[..p] as str)
 
-/// Formats a signed Unix timestamp as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Formats a signed Unix timestamp as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), clamping the year to 0000..9999.
 fmt_unix_rfc3339(unix_sec int,b *str.Buf) uses alloc:
  dt=from_unix_sec(unix_sec); dt.fmt_rfc3339(b)
 
@@ -294,11 +300,17 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
  fmt_unix_rfc3339(0,&b); assert(b.as_str()=="1970-01-01T00:00:00Z"); b.clear()
  dt5=parse_rfc3339("2025-06-15T12:34:56.123456789999z")?
  assert(dt5.nsec==123456789)
+ // Eight digits before an offset, then a shorter fraction where the zone starts inside the same word.
+ full=parse_rfc3339("1989-09-29T19:58:57.00123004+05:45")?
+ short=parse_rfc3339("1989-09-29T19:58:57.009-03:30")?
+ assert(full.nsec==1_230_040&&full.to_unix_sec()?==623081637)
+ assert(short.nsec==9_000_000&&short.to_unix_sec()?==623114937)
  // Adversarial RFC 3339 rejections: non-leap Feb 29, month 0/13, day 0/32, hour 24, min 60, leap sec 60, bad tz/trailing/NUL.
  for bad in [
   "","2024-02-29T00:00:00","1900-02-29T00:00:00Z","2100-02-29T00:00:00Z","2023-02-29T00:00:00Z",
   "2024-00-01T00:00:00Z","2024-13-01T00:00:00Z","2024-01-00T00:00:00Z","2024-01-32T00:00:00Z","2024-04-31T00:00:00Z",
   "2024-01-01T24:00:00Z","2024-01-01T00:60:00Z","2024-01-01T23:59:60Z","2024-06-30T23:59:60Z",
+  "2024-01-01T00:00:00.00123x04+05:45","2024-01-01T00:00:00.123456789xZ",
   "2024-01-01T00:00:00.Z","2024-01-01T00:00:00.1xZ","2024-01-01T00:00:00+24:00","2024-01-01T00:00:00-24:00",
   "2024-01-01T00:00:00+00:60","2024-01-01T00:00:00+0100","2024-01-01T00:00:00Z ","2024-01-01X00:00:00Z","2024/01/01T00:00:00Z"
  ]: assert(_bad_rfc(bad))

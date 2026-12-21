@@ -1,5 +1,39 @@
-main() uses io:
- print_u(math.scale_add(5,3))
+// Summarize durations in milliseconds. Try qq run examples/multi/main.qq -- 9 14 9 30 12
+
+_report(ms []uint) uses io alloc:
+ // math resolves to the sibling math.qq without an import.
+ s=math.summarize(ms) else return
+ puts(f"n={ms.len} min={s.lo} p50={s.p50} p95={s.p95} max={s.hi}")
+
+main() int uses io alloc:
+ n=args_len()
+ if n<=1:
+  sample=[32,43,23,38,49,12,29,66,10,31,44,18,150,39,58,47,27,53,42,19]
+  _report(sample)
+  return 0
+ ms=vec.with_cap<uint>(n-1)
+ for i in 1..n:
+  v=str.parse_u64(arg(i)) !badint { eputs(f"expected unsigned milliseconds at argument {i}"); return 2 }
+  ms.push(v)
+ _report(ms[..])
+ 0
 
 test "zero-import cross-module call":
- assert(math.scale_add(5,3)==38)
+ ms=[9,14,9,30,12]
+ assert(math.summarize(ms[..0])==none)
+ s=math.summarize(ms) else trap()
+ assert(s.lo==9 && s.p50==12 && s.p95==30 && s.hi==30)
+
+test "nearest ranks with one outlier":
+ ms uint[21]
+ for i..20: ms[i]=20-i
+ ms[0]=~0
+ ms[20]=20
+ one=math.summarize(ms[..1]) else trap()
+ assert(one.lo==~0 && one.p50==~0 && one.p95==~0 && one.hi==~0)
+ a=math.summarize(ms[..19]) else trap()
+ b=math.summarize(ms[..20]) else trap()
+ c=math.summarize(ms) else trap()
+ assert(a.p95==~0)
+ assert(b.p50==10 && b.p95==19 && b.hi==~0)
+ assert(c.p50==11 && c.p95==20 && c.hi==~0)

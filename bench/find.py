@@ -56,8 +56,10 @@ test "hidden": assert(true)
         assert defaults["pick"] == [None, "2 + 3", r"'\xff'"], defaults
         assert defaults["offset"] == ["-(-3)"], defaults
         assert defaults["Box.pack"] == [None]
-    assert label in run("find", "a.Box.label", "--json")[0]["sig"]
+    sig = run("find", "a.Box.label", "--json")[0]["sig"]
+    assert label in sig
     doc = run("doc", "--no-deps", "a.qq").splitlines()
+    assert f"### `{sig}`" in doc, doc
     assert '### ```marker(s str = "`a` ``b``") str```' in doc and '### `Box.pack(x str) uint`' in doc, doc
     assert run("find", "hidden", "--json") == run("find", "pack", "absent", "--json") == []
     for args in ((), ("  ",), ("--all",)):
@@ -122,8 +124,22 @@ test "hidden": assert(true)
         extra.unlink()
         assert same(query, "find slices", "find pack")["out"] == rows
         entry.write_text("oops(\n")
-        assert not same(query, "c")["ok"]
+        bad = same(query, "c")
+        assert not bad["ok"] and same(query, "refs oops") == bad
         assert same(query, "find Box.pack")["out"] == rows
+    for cmd in ("sym", "context", "x"):
+        assert run(cmd, "oops", "--json", "app/main.qq", status=1) == bad
+    # Parse-only signatures survive an undeclared effect. Checked reports share one diagnostic.
+    entry.write_text("show(n=3): print_u(n)\n")
+    fn, = run("s", "--json", entry, std=std)["modules"][0]["fns"]
+    assert fn["params"][0]["default"] == "3"
+    for cmd in ("sym", "context", "x", "refs"):
+        run(cmd, "show", "--json", entry, std=std)
+    for cmd in (("sigs",), ("s", "--layout"), ("map",), ("m",), ("verify",), ("v", "--timings")):
+        err = run(*cmd, "--json", entry, std=std, status=1)
+        assert not err["ok"] and err["errors"][0]["code"] == "E105", err
+    for cmd in ("map", "verify"):
+        assert run(cmd, "--unknown", "--json", status=2)["errors"][0]["code"] == "E001"
     # Keep each requested file once, including SDK roots, and exclude imported helpers.
     (root / "support.qq").write_text("answer() uint: 7\n")
     entry.write_text("import support\nmain(): assert(support.answer()==7)\n")

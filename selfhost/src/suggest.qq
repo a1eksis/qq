@@ -77,6 +77,26 @@ typed(sm *Sema, code str, fi, ln, col uint, prefix str, ty uint, suffix str="") 
  msg = f"{prefix} '{sm.fmt_ty(ty)}'{suffix}"
  err_code(sm.ctx, code, fi, ln, col, sm.ctx.sp.take(&msg))
 
+literal_field(fc *chk.FnCtx, ty uint, ex const *Expr, index uint) uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; name = sm.fmt_ty(ty); f = ctx.lfields[ex.b + index]
+ if !f.has_name:
+  msg = f"too many fields in literal for struct '{name}'"
+  err_code(ctx, "E115", ex.file, f.line, f.col, ctx.sp.take(&msg))
+  return
+ c = Choice{want=f.name}; val = &ctx.exprs[f.val]
+ // Editing shorthand would also rename its value.
+ if val.line != f.line || val.col != f.col:
+  sid = sm.tys[ty].a
+  c = _fields(c, fc, sid, false)
+  if c.hit.len > 0 && !c.ambiguous:
+   slot = sm.field_idx(sid, c.hit)
+   for i..ex.c:
+    item = &ctx.lfields[ex.b + i]
+    if (if item.has_name: item.name == c.hit else: i == slot) { c.ambiguous = true; break }
+ key = Expr{file=ex.file line=f.line col=f.col s=f.name}
+ prefix = f"struct '{name}' has no field '"
+ _report(ctx, key, c, "E115", prefix.as_str())
+
 const_mismatch(sm *Sema, name str, cv consts.CVal, cty, fi, ln, col uint, bad_range bool=false) bool uses alloc mem io:
  sb = str.buf_new()
  if name.len == 0: sb.push("const array element") else: sb.push(f"constant '{name}'")

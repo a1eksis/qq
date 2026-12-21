@@ -49,6 +49,16 @@ def check(qq, qqc, wd):
     src = wd / "p.qq"
     body = "f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n"
     for exe in filter(None, (qq, qqc)):
+        for decl in ('extern "add" add(x uint,y uint=1+2,z=4) uint', 'iface Ops:\n step(x uint=1) uint'):
+            src.write_text(decl + "\n")
+            errors = run("check", "--json", src.name, status=1, exe=exe)["errors"]
+            positions = [(i, j) for i, line in enumerate(decl.splitlines(), 1) for j, ch in enumerate(line, 1) if ch == "="]
+            assert [(e["line"], e["col"]) for e in errors] == positions, errors
+            assert all(e["code"] == "E014" and "default" in e["msg"] for e in errors), errors
+        for decl in ("f(x=1,y uint): _=y", "f(x uint,y uint=x): _=y"):
+            src.write_text(decl + "\n")
+            err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
+            assert err["code"] == "E108" and "default" in answers["E108"]["action"], err
         src.write_text(body + ' b.push("x")\n _=s.len\n')
         err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]
         assert err["code"] == "E130" and err["mutation"]["line"] == 4, err

@@ -40,12 +40,13 @@ qq d tests/qq/*.qq examples/*.qq examples/multi/main.qq std/*.qq
 
 ## Try the examples
 
-[Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Channels](examples/channels.qq) counts newlines and bytes in parallel and prints results in argument order. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
+[Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Channels](examples/channels.qq) counts newlines and bytes in parallel and prints results in argument order. [Percentiles](examples/multi/main.qq) calls a sibling module to sort millisecond samples and report nearest-rank p50 and p95. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
 
 ```sh
 qq run examples/frames.qq
 qq run examples/logging.qq
 qq run examples/channels.qq -- README.md examples/frames.qq
+qq run examples/multi/main.qq -- 9 14 9 30 12
 qq run examples/contracts.qq
 qq verify --no-tests examples/contracts.qq
 qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq

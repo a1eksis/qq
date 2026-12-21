@@ -100,12 +100,17 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
   bs = vec.new<uint>()
   if !safety_field.independent_receiver(sc,st,r): safety_borrow.collect_ptr_borrows(sc, r, st, &bs)
   if cur_n == bef && bs.len == 0:
-   ow = safety_borrow.expr_owners(sc, r, st)
+   ow = safety_borrow.scratch_owners(sc, r, st)
    for i..ow.b.len: bs.push(ow.b[i])
-  for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=bs[i] pid=0 is_mut=rm})
+  // Mutating an owned vector of immutable views reads at most their backing data.
+  sm=sc.sm; ty=sm.einfo[r].ty
+  shared=false
+  if rm && bs.len>0 && safety_util.is_local_expr(sm,r) && ty!=NO && sm.tys[ty].kind==K_STRUCT:
+   elem=sm.vec_buf_elem(ty); shared=safety_pointer.shared_views(sc,elem)
+  for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=bs[i] pid=0 is_mut=rm && !shared})
   bs.close()
  elif cur_n == bef:
-  ow = safety_borrow.expr_owners(sc, r, st)
+  ow = safety_borrow.scratch_owners(sc, r, st)
   for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=rm})
  if sc.sm.globals.len > 0:
   if !(st.glob_alias.len == 0 && sc.sm.ctx.exprs[r].kind == EK_IDENT && sc.sm.einfo[r].rk != RK_GLOBAL):
@@ -159,7 +164,7 @@ store_aliases(sc *SCtx,st *State,dst,base uint) Vec<uint> uses alloc:
  sm=sc.sm; ty=sm.einfo[base].ty
  if ty==NO || sm.tys[ty].kind!=K_SLICE: return out
  f=&sm.fns[sc.fid]
- use origins=safety_borrow.expr_owners(sc,base,st)
+ origins=safety_borrow.scratch_owners(sc,base,st)
  for root in origins.b:
   if (root&SLICE_PARAM)==0: continue
   p=root&~(SLICE_PARAM|ROW_TABLE)
@@ -183,7 +188,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
    base=ctx.exprs[ea].a; b=&sm.einfo[base]
    if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
     via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
-    ow=safety_borrow.expr_owners(sc,base,st)
+    ow=safety_borrow.scratch_owners(sc,base,st)
     for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp o via em})
   return
  if k==EK_SLICE:
@@ -210,7 +215,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool) u
    for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=em}) } }
    for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) } }
   return
- ow = safety_borrow.expr_owners(sc, arg, st)
+ ow = safety_borrow.scratch_owners(sc, arg, st)
  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=em})
  if sc.sm.globals.len > 0:
   gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
@@ -229,7 +234,7 @@ _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
     for i..st.arena.len { if st.arena[i].src == v { sc.al_arena.push(PlaceKey{grp=grp rk=st.arena[i].own pid=0}) } }
   return
  if st.arena.len == 0 && k == EK_ADDROF && sm.ctx.exprs[sm.ctx.exprs[id].a].kind == EK_IDENT: return
- ow = safety_borrow.expr_owners(sc, id, st)
+ ow = safety_borrow.scratch_owners(sc, id, st)
  for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=ow.a[i] pid=0})
 
 // Keep indexed reads visible when deciding whether to skip an argument.
@@ -294,7 +299,7 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
     if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid):
-     if !safety_index.sibling_args(sc,st,id,a.grp,b.grp) { hit=a.rk; break }
+     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp) { hit=a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
    for i in am..an:

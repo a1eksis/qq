@@ -344,9 +344,13 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId, ty: TyId, want: TyId, param: Option<ClosureArg>) {
-        let span = arena.get_expr(value).1;
+        let (expr, span) = arena.get_expr(value);
         if ctx.report && self.contains_void(ty) {
             self.value_error(ctx, span);
+        } else if ctx.report && want == self.types.str_ && ty != want && matches!(expr, Expr::FStr(_))
+            && matches!(self.types.get(ty), Ty::Struct(s) if self.is_str_buf(*s))
+        {
+            self.diags.error("E116", span, "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())");
         } else {
             self.closure_use(arena, ctx, value, ty, Some(want), param);
             self.check_compat_expr(arena, ctx, value, ty, want, span);

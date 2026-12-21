@@ -431,11 +431,16 @@ impl Parser<'_> {
     }
 
     fn maybe_parse_default(&mut self, allow: bool, out: &mut [Param]) {
-        if allow && self.eat(&TokKind::Eq) {
-            let start = self.cur().span;
-            let def = self.with_flags(true, false, Self::parse_expr);
+        if !self.at(&TokKind::Eq) { return; }
+        let eq = self.bump().span;
+        // Consume even a forbidden default as one expression before the next parameter.
+        let start = self.cur().span;
+        let def = self.with_flags(true, false, Self::parse_expr);
+        if !allow {
+            self.diags.error("E014", eq, "default parameter values are not allowed here");
+        } else if let Some(p) = out.last_mut() {
             self.arena.exprs[def.0 as usize].1 = self.span_from(start);
-            if let Some(p) = out.last_mut() { p.default = Some(def); }
+            p.default = Some(def);
         }
     }
 
@@ -468,9 +473,9 @@ impl Parser<'_> {
                     let ty = self.parse_type_in(true);
                     drain_typed(&mut pending, ty, &mut out, mk_param);
                     self.maybe_parse_default(allow_defaults, &mut out);
-                } else if allow_defaults && self.at(&TokKind::Eq) {
+                } else if self.at(&TokKind::Eq) {
                     drain_typed(&mut pending, default_uint(), &mut out, mk_param);
-                    self.maybe_parse_default(true, &mut out);
+                    self.maybe_parse_default(allow_defaults, &mut out);
                 }
                 self.eat(&TokKind::Comma);
             } else {

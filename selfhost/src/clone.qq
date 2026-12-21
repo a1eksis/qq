@@ -1,34 +1,40 @@
 /// AST cloning for monomorphized functions (gives every instance unique ExprId/StmtId).
 
 import ast.*
-clone_stmts(ctx *Ctx, s uint, n uint) uint uses alloc:
- if n == 0: return 0
- tmp = vec.with_cap<uint>(n)
- for i..n: tmp.push(clone_stmt(ctx, ctx.ids[s + i]))
- push_ids(ctx, &tmp)
+// Claim the output range first. Child clones can grow ids without moving these indices.
+_clone_ids(ctx *Ctx,s,n uint,stmts bool) uint uses alloc:
+ if n==0: return 0
+ start=ctx.ids.len
+ ctx.ids.grow_zeros(start+n)
+ for i..n:
+  id=ctx.ids[s+i]
+  cloned=if stmts: clone_stmt(ctx,id) else: clone_opt_e(ctx,id)
+  ctx.ids[start+i]=cloned
+ start
 
-clone_exprs(ctx *Ctx, s uint, n uint) uint uses alloc:
- if n == 0: return 0
- tmp = vec.with_cap<uint>(n)
- for i..n: tmp.push(clone_expr(ctx, ctx.ids[s + i]))
- push_ids(ctx, &tmp)
+clone_stmts(ctx *Ctx,s,n uint) uint uses alloc: _clone_ids(ctx,s,n,true)
+clone_exprs(ctx *Ctx,s,n uint) uint uses alloc: _clone_ids(ctx,s,n,false)
 
 clone_opt_e(ctx *Ctx, id uint) uint uses alloc:
  if id == NO: NO else: clone_expr(ctx, id)
+
+// Clone a contiguous range of non-owning AST records before recursing into children.
+_copy<T>(items *Vec<T>,s,n uint) uint uses alloc:
+ start=items.len
+ items.reserve(n)
+ for i..n: items.push(items[s+i])
+ start
 
 clone_if(ctx *Ctx, id uint) uint uses alloc:
  d = ctx.ifs[id]
  nc = clone_expr(ctx, d.cond)
  nth = clone_stmts(ctx, d.th_s, d.th_n)
- els = vec.with_cap<Elif>(d.el_n)
+ nel_s=_copy(&ctx.elifs,d.el_s,d.el_n)
  for i..d.el_n:
-  el = ctx.elifs[d.el_s + i]
-  ec = clone_expr(ctx, el.cond)
-  eb = clone_stmts(ctx, el.b_s, el.b_n)
-  els.push(Elif{bind=el.bind has_bind=el.has_bind cond=ec b_s=eb b_n=el.b_n})
- nel_s = ctx.elifs.len
- ctx.elifs.extend_slice(els[..])
- els.close()
+  el=ctx.elifs[d.el_s+i]
+  el.cond=clone_expr(ctx,el.cond)
+  el.b_s=clone_stmts(ctx,el.b_s,el.b_n)
+  ctx.elifs[nel_s+i]=el
  neb = clone_stmts(ctx, d.eb_s, d.eb_n)
  nid = ctx.ifs.len
  ctx.ifs.push(IfData{bind=d.bind has_bind=d.has_bind cond=nc th_s=nth th_n=d.th_n el_s=nel_s el_n=d.el_n eb_s=neb eb_n=d.eb_n})
@@ -36,15 +42,12 @@ clone_if(ctx *Ctx, id uint) uint uses alloc:
 
 clone_arms(ctx *Ctx, s uint, n uint) uint uses alloc:
  if n == 0: return 0
- av = vec.with_cap<MatchArm>(n)
+ st=_copy(&ctx.arms,s,n)
  for i..n:
-  ar = ctx.arms[s + i]
-  nps = ctx.pats.len
-  for j..ar.p_n: ctx.pats.push(ctx.pats[ar.p_s + j])
-  nb = clone_stmts(ctx, ar.b_s, ar.b_n)
-  av.push(MatchArm{p_s=nps p_n=ar.p_n b_s=nb b_n=ar.b_n line=ar.line col=ar.col})
- st = ctx.arms.len
- ctx.arms.extend_slice(av[..])
+  ar=ctx.arms[s+i]
+  ar.p_s=_copy(&ctx.pats,ar.p_s,ar.p_n)
+  ar.b_s=clone_stmts(ctx,ar.b_s,ar.b_n)
+  ctx.arms[st+i]=ar
  st
 
 clone_stmt(ctx *Ctx, id uint) uint uses alloc:
@@ -118,23 +121,19 @@ clone_expr(ctx *Ctx, id uint) uint uses alloc:
   ne.c = clone_opt_e(ctx, ex.c)
  elif k == EK_CALL:
   ne.a = clone_expr(ctx, ex.a)
-  av = vec.with_cap<CallArg>(ex.ival)
+  ne.d=_copy(&ctx.cargs,ex.d,ex.ival)
   for i..ex.ival:
-   ca=ctx.cargs[ex.d+i]; ca.val=clone_expr(ctx,ca.val); av.push(ca)
-  ne.d = ctx.cargs.len
-  ctx.cargs.extend_slice(av[..])
+   val=clone_expr(ctx,ctx.cargs[ex.d+i].val)
+   ctx.cargs[ne.d+i].val=val
  elif k == EK_STRUCT:
-  fv = vec.with_cap<LitField>(ex.c)
+  ne.b=_copy(&ctx.lfields,ex.b,ex.c)
   for i..ex.c:
-   lf=ctx.lfields[ex.b+i]; lf.val=clone_expr(ctx,lf.val); fv.push(lf)
-  ne.b = ctx.lfields.len
-  ctx.lfields.extend_slice(fv[..])
+   val=clone_expr(ctx,ctx.lfields[ex.b+i].val)
+   ctx.lfields[ne.b+i].val=val
  elif k == EK_ARRAY:
   ne.a = clone_exprs(ctx, ex.a, ex.b)
  elif k == EK_FSTR:
-  nv = vec.with_cap<uint>(ex.c)
-  for i..ex.c { oe = ctx.ids[ex.a + i]; nv.push(if oe == NO: NO else: clone_expr(ctx, oe)) }
-  ne.a = push_ids(ctx, &nv)
+  ne.a = clone_exprs(ctx, ex.a, ex.c)
  elif k == EK_IF:
   ne.a = clone_if(ctx, ex.a)
  elif k == EK_MATCH:
@@ -148,11 +147,9 @@ clone_expr(ctx *Ctx, id uint) uint uses alloc:
   ne.c = clone_stmts(ctx, ex.c, ex.d)
  elif k == EK_CATCH:
   ne.a = clone_expr(ctx, ex.a)
-  cv = vec.with_cap<CatchArm>(ex.c)
+  ne.b=_copy(&ctx.carms,ex.b,ex.c)
   for i..ex.c:
-   ca = ctx.carms[ex.b + i]
-   ca.b_s = clone_stmts(ctx, ca.b_s, ca.b_n)
-   cv.push(ca)
-  ne.b = ctx.carms.len
-  ctx.carms.extend_slice(cv[..])
+   ca=ctx.carms[ex.b+i]
+   ca.b_s=clone_stmts(ctx,ca.b_s,ca.b_n)
+   ctx.carms[ne.b+i]=ca
  add_e(ctx, ne)

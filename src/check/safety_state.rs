@@ -295,32 +295,33 @@ impl Checker<'_> {
 
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut State, target: ExprId, key: u32, span: Span) {
+    pub(super) fn invalidate_target(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, target: ExprId, key: u32, span: Span) {
         self.invalidate_via(arena, sum, sc, st, (target, None), key, span);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg): (ExprId, Option<TyId>), key: u32, span: Span) {
         let assignment = key == target.0 | (1 << 30);
-        if assignment && !sc.iter_owners.is_empty() && !st.pointers.is_empty() && let Expr::Index { base, .. } = *arena.get_expr(target).0 {
-            self.check_iter_alias(arena, base, sc, st, key, span);
-        }
-        if assignment { self.retire_split(sc, target); }
-        if assignment && !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
-        if !assignment && (matches!(arena.get_expr(target).0, Expr::Field { .. }) || self.pointer_alias(target, sc, st)) {
+        let expr = arena.get_expr(target).0;
+        let indexed = if assignment && let Expr::Index { base, .. } = *expr { Some(base) } else { None };
+        if assignment {
+            if let Some(base) = indexed && !sc.iter_owners.is_empty() && !st.pointers.is_empty() {
+                self.check_iter_alias(arena, base, sc, st, key, span);
+            }
+            self.retire_split(sc, target);
+            if !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
+        } else if matches!(expr, Expr::Field { .. }) || self.pointer_alias(target, sc, st) {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
-        let index = if sc.index_roots.is_empty() && sc.iter_owners.is_empty() { None } else {
-            let base = match arena.get_expr(target).0 {
-                Expr::Index { base, .. } if assignment && sc.index_roots.is_empty() => *base,
-                _ => target,
-            };
-            self.index_slot(arena, base, sc, st, sc.index_roots.is_empty()).map(|s| s.1)
+        let iter = sc.index_roots.is_empty();
+        let index = if iter && sc.iter_owners.is_empty() { None } else {
+            let base = if iter { indexed.unwrap_or(target) } else { target };
+            self.index_slot(arena, base, sc, st, iter).map(|s| s.1)
         };
         if !st.fields.is_empty() || st.param_views != 0 {
-            let field = if assignment && matches!(arena.get_expr(target).0, Expr::Index { .. }) {
+            let field = if indexed.is_some() {
                 self.row_write(arena, target, sc, st).filter(|_| !sum.is_owning_ty(&self.types, self.expr_ty[target.0 as usize]))
             } else { self.inline_field(arena, target, sc, st) };
             if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
@@ -328,7 +329,7 @@ impl Checker<'_> {
         let advance = (!st.fields.is_empty() && self.cursor_write(arena, target, key, sum))
             .then_some(super::safety::cursor::ADVANCE);
         // Use the parameter type before peeling '&' to distinguish p from &rows[i].
-        let via = if assignment && !sc.iter_owners.is_empty() && let Expr::Deref(p) = *arena.get_expr(target).0 {
+        let via = if assignment && !sc.iter_owners.is_empty() && let Expr::Deref(p) = *expr {
             Some(self.expr_ty[p.0 as usize])
         } else { arg };
         let (mut derefed, mut via_idx) = (false, false);
@@ -349,6 +350,12 @@ impl Checker<'_> {
                 if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, (v, None), (derefed || via_idx, None, None), key, span); }
                 return;
             }
+            let mut write_item = |id: ExprId| {
+                let ty = self.expr_ty[id.0 as usize];
+                if ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new()) {
+                    self.invalidate_target(arena, sum, sc, st, id, key, span);
+                }
+            };
             match arena.get_expr(target).0 {
                 Expr::Ident(n) => {
                     if let Some(v) = sc.lookup(n) {
@@ -375,24 +382,12 @@ impl Checker<'_> {
                 }
                 Expr::Index { base, .. } => {
                     if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) { derefed = true; }
-                    via_idx = true;
+                    if !assignment || !self.shared_views(sum, self.expr_ty[target.0 as usize]) { via_idx = true; }
                     target = *base;
                 }
                 Expr::Cast { inner, .. } | Expr::AddrOf(inner) => target = *inner,
-                Expr::StructLit { fields, .. } => {
-                    for f in fields {
-                        let ft = self.expr_ty[f.value.0 as usize];
-                        if ft != NO_TY && contains_mut_ptr(&self.types, ft, &mut Vec::new()) { self.invalidate_target(arena, sum, sc, st, f.value, key, span); }
-                    }
-                    return;
-                }
-                Expr::ArrayLit(es) => {
-                    for &e in es {
-                        let et = self.expr_ty[e.0 as usize];
-                        if et != NO_TY && contains_mut_ptr(&self.types, et, &mut Vec::new()) { self.invalidate_target(arena, sum, sc, st, e, key, span); }
-                    }
-                    return;
-                }
+                Expr::StructLit { fields, .. } => return fields.iter().for_each(|f| write_item(f.value)),
+                Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
                     let guard = if assignment { self.guard_receiver(sc, target) } else { self.offset_local(arena, sc, target, via) };

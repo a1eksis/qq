@@ -1,21 +1,24 @@
 ---
 name: qq
-description: Write, inspect, verify, package, format, compile, and diff-test qq v0.8.4 code.
+description: Write, inspect, verify, package, format, compile, and diff-test qq v0.8.5 code.
 ---
-# qq v0.8.4
-Use the self-hosted `qq` with its matching `std/`. In a source checkout, follow `CONTRIBUTING.md` for the Rust seed and bootstrap. After installation, run `export PATH="$PWD/bin:$PATH"` in the repo root. Read `ai.txt` for syntax, `SPEC.md` for language rules or `qq explain E### [--json]` for a diagnostic.
+# qq v0.8.5
+Use self-hosted `qq` with matching `std/`. For bootstrap see `CONTRIBUTING.md`. After installation run `export PATH="$PWD/bin:$PATH"` at the repo root. See `ai.txt` for syntax, `SPEC.md` for rules and `qq explain E130 --json` for offline diagnostics.
 
 ## CLI & Agent Workflows
-- `qq help CMD` lists flags; presets accept the same flags/files as their expansions, including `--json`.
-- `qq c` (`check --compact`): add `--warn-leaks`, `--dead`, `--freestanding`, or `--stack-limit N`. `--fix` handles E104/E105, E112 calls and E116 named buffer equality (`--dry-run --json` previews UTF-8 byte edits `{p,s}`; `--atomic` rechecks in memory before writing; `errors[].suggest` is never auto-applied).
-- `qq t` (`test --fail-only`) and `qq d` (`test --diff --fail-only`) run tests in named roots or the manifest entry. Include imported files to test them too. `qq d` checks backend success, so assert expected values. See skips with `qq test -t interp --json`. Filter with `-k S` or `--affected Name` (one root). `--json` sends child logs to stderr.
-- `qq v` (`verify --brief`), `qq safety --json` (`trust`/`trust arena`, typed `mem` ops incl. generics, `E131` hints, `proved`/`disproved`/`unknown`/`assumed` counts), `qq cost --json` (effects, frame/stack bytes, direct alloc/realloc sites per fn).
-- `qq m` (`map --summary`), `qq s` (`sigs --no-deps --lines`, parse-only unless `--layout`), `qq x Name [-b N]` (`context --dense`, UTF-8 byte cap `N>=4`), `qq sym Name|T.m [--dense]`, `qq refs Name [--count]`, `qq impact Name [--tests] [--count] [--json]` (transitive static callers), `qq ownership T.m --json` (possible result sources and mutations), `qq find "terms" --json` (top 5 public std sigs by word prefixes), `qq std [mod]`.
-- `qq serve [files...]` reuses checked code. Send one UTF-8 query per line (≤4096 bytes before LF) for one JSON reply. EOF exits. See `qq help serve` for commands. `find parse decimal` searches the SDK even when the project fails to compile.
-- `qq fmt [--canon|--pretty|--dense] [--check|-w]`, `qq audit`, `qq doc`, `qq init <name>`, `qq lsp`, packages `qq get|add|rm|sync|tidy|list|pkg-verify|cache|info` (SHA-256 locks, `$QQ_CACHE` or `~/.qq/pkg`).
+- `qq help CMD` lists flags.
+- `qq c --json FILE` (`c` = `check --compact`) exits 0 on success, 1 on errors, 2 on misuse. Add `--warn-leaks`, `--dead`, `--freestanding` or `--stack-limit N`.
+- `--fix --dry-run --json` previews one pass in `edits[]` (`p` spans UTF-8 bytes, `s` replaces them). Errors still exit 1. `--fix --atomic` writes after a clean recheck. Plain `--fix` can write partial repairs (E104/E105/E112, E116 named buffer equality). Review `errors[].suggest` manually.
+- `qq t` (`test --fail-only`) and `qq d` (`test --diff --fail-only`) run tests in explicit files or the manifest entry. Include imports to test them. Assert values since `--diff` checks backend success. Filter by `-k S` or `--affected Name` (one root). `qq test -t interp --json` shows skips and sends child logs to stderr.
+- `qq v --json` (`verify --brief`) reports `unknown`. For `qq safety --json`, inspect `unresolved_obligations` and `assumed` even on success. `root_unsafe_blocks` and `root_uses_mem` exclude imports. `qq cost --json` reports inferred effects, frame/stack estimates and direct alloc/realloc sites.
+- `qq s --json` (`sigs --no-deps --lines --json`) lists root declarations and `params[].default` where supplied. `--pub` hides private helpers. `--layout` also hides them and type-checks.
+- `qq s`, `qq x Name [-b N|--json]` (dense context, N≥4 UTF-8 bytes), `qq sym Name|T.m [--dense]` and `qq refs Name [--count]` work with type errors. Use `qq m` for map counts, `qq impact Name [--tests] [--count] [--json]` for transitive callers and `qq ownership T.m --json` for possible sources and mutations.
+- `qq serve [files...]` reuses unchanged code. Send one UTF-8 line (≤4096 bytes before LF) per JSON reply. `s` returns signature text in `out`. See `qq help serve`. EOF exits.
+- `qq fmt [--canon|--pretty|--dense] FILE` prints source. `-w` writes changes. `--check` lists files needing changes and exits 1 if any differ.
+- `qq audit`, `qq doc`, `qq init <name>`, `qq lsp`, packages `qq get|add|rm|sync|tidy|list|pkg-verify|cache|info` (SHA-256 locks, `$QQ_CACHE` or `~/.qq/pkg`).
 - `qq build -t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|dylib|so|staticlib|dll|c11 [--emit-header[=path]] [--emit-def[=path]] [-O0..-O3] [--release] [--unchecked] [--freestanding] [--stack-limit N] [-o out]`. `native` uses clang, `aarch64` emits signed Mach-O and `web` emits browser WASM+JS. `dylib`/`so`/`staticlib`/`dll` emit C-ABI libraries with optional C11/C++11 headers and Windows `.def` files without `main()`. `qq run` and `qq test` accept `-t native|aarch64|wasm32|web|interp`. Node.js runs `wasm32` and `web`.
 
-## Syntax & Modern v0.8.4 Idioms
+## Syntax & Modern v0.8.5 Idioms
 - 1 file = 1 module; public by default (`_name` private); peer & std auto-resolve (`mod.sym`), optional `import p [as a]`, `import m.*`, `import m: A, B`. Prelude preloads `Vec`, `Buf`.
 - Types: `byte`(u8) `half`(u16) `word`(u32) `uint`(u64 default) `i8..i32` `int`(i64) `f32` `f64` `bool` `void` `str`(immut) `bytes`(mut) `[]T`(mut) `const []T`(read) `T[N]` `?T` `*T` `const *T` `(A,B)` `fn(A)R` `Fn(A)R` (stack closure `|x| x+1`), generics, tagged enums, structural `iface` (16B `{data,vtbl}`, `&x` coerces).
 - Decls & syntax: `x=e` (`x T=e` fresh), `mut g=0`, `const K T[N]=[...]`/`T[_]` (untyped int/str `const` narrows in range), col-0 methods `T.m(x):` (fields bare; E114 blocks rebinding `self`/`for` vars), grouped types apply left (`a, b *T`), trailing constant defaults `scale(x, k=3) uint: x*k`, `Pt{=y x}` shorthand, L-to-R named args `f(b=g() a=h())`, `Box.Data(x)` inference, nested `Box<Pair<uint,int>>`. Unbraced `: a; b` fails E017; use `{ a; b }` or indent; `=`/`:=` may precede one indented expr.
@@ -34,5 +37,5 @@ Use the self-hosted `qq` with its matching `std/`. In a source checkout, follow 
 
 ## Builtins and standard library
 - Pure builtins include `crc32_u8/u32/u64`, `popcnt`, `clz`, `ctz`, `bswap32/64` and `umulh`. Check effects before using `sys_random` (`io mem`, unavailable on `x86_64-raw`), `sha256_block` (`mem`) or `asm_u32` (`mmio`, constant word).
-- Query the installed library with `qq std --json`, `qq std bytes` or `qq find Reader.take --json`. Use the task index in `ai.txt` when you need a starting module. Check its operations with `qq safety --json std/bytes.qq`.
+- List modules with `qq std --json`, inspect `qq std bytes` or search with `qq find Reader.take --json` (up to five public declarations by word prefix). See the task index in `ai.txt` and check operations with `qq safety --json std/bytes.qq`.
 - For binary input, `r=bytes.reader(input)`, `tag=r.take(2)?`, `n=r.u16_be()?` and `body=r.take(n)?` keep both views live. Try `qq ownership Reader.take --json std/bytes` or see `examples/frames.qq` in the source checkout. For decimal output, `str.fmt_u64(v,out)` needs `str.digits10(v)` bytes.

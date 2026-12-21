@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.8.4"
+qq_version() str: "0.8.5"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -184,6 +184,10 @@ parse_stack_limit(sub,s str,out *uint) bool uses io:
  *out=n
  true
 
+check_failed(ctx *ast.Ctx,status int=1) int uses io alloc mem:
+ if ctx.quiet: autofix.render_check(ctx,false,true,true,0,0,false,"","")
+ status
+
 // Look for --json even after the first invalid flag.
 _check_usage(st,n uint,msg str) int uses io alloc mem:
  for i in st..n:
@@ -191,8 +195,7 @@ _check_usage(st,n uint,msg str) int uses io alloc mem:
    ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
    ctx.quiet=true
    _=load.load_error(&ctx,msg)
-   autofix.render_check(&ctx,false,true,true,0,0,false,"","")
-   return 2
+   return check_failed(&ctx,2)
  io.eprintln(msg)
  2
 
@@ -274,49 +277,43 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
  if has_err: 1 else: 0
 
+_print_sigs(out str,timings bool,t0,t1,t2 uint) int:
+ t3 = os.now_ns()
+ io.print(out)
+ if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
+ 0
+
 cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
- no_std = false; only_pub = false; layout = false; lines = no_deps; as_json = false; timings = false
- use files=vec.new<str>()
+ opts=sigs.SigsOpts{lines=no_deps}; timings=false
+ use fsp=pool_new(); use files=vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--no-deps": no_deps = true
-  elif a == "--no-std": no_std = true
-  elif a == "--pub": only_pub = true
-  elif a == "--layout": layout = true
-  elif a == "--lines": lines = true
-  elif a == "--json": as_json = true
+  elif a == "--no-std": opts.no_std = true
+  elif a == "--pub": opts.only_pub = true
+  elif a == "--layout": opts.layout = true
+  elif a == "--lines": opts.lines = true
+  elif a == "--json": opts.json = true
   elif a == "--timings": timings = true
-  elif str.starts_with(a, "-"): return err_flag("sigs", a)
+  elif str.starts_with(a, "-"): return _check_usage(st,n,join2(&fsp,"qq sigs: unknown flag ",a))
   else: files.push(a)
  t0 = os.now_ns()
- use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
- if !resolve_cli_files(&fsp, &files): return 2
- opts=sigs.SigsOpts{=no_std layout lines only_pub json=as_json}
- ast_only = no_deps && !layout
- lok = if ast_only: parse_files_only(&ctx, &files) else: load.load_files(&ctx, &files)
+ ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ ast_only = no_deps && !opts.layout
+ rc=refs.load_cli(&fsp,&files,&ctx,opts.json,ast_only)
+ if rc!=0: return rc
  t1 = os.now_ns()
- if !lok: return 1
- if ast_only:
-  out = doc.format_sigs_ast(&ctx, opts)
-  t3 = os.now_ns()
-  io.print(out)
-  if timings: print_timings(t1 - t0, 0, "emit", t3 - t1, t3 - t0)
-  return 0
+ if ast_only: return _print_sigs(doc.format_sigs_ast(&ctx,opts),timings,t0,t1,t1)
  sm = chk.check(&ctx)
  t2 = os.now_ns()
- if ctx.errs > 0: return 1
+ if ctx.errs>0: return check_failed(sm.ctx)
  if no_deps:
   opts.roots=1
   if files.len>1:
    // The loader visits distinct requested files before any dependencies.
    wanted=source_path.roots(&fsp,&files)
    while opts.roots<ctx.files.len && wanted.has(ctx.files[opts.roots].path): opts.roots++
- out = sigs.format_sigs_opts(&sm, opts)
- t3 = os.now_ns()
- io.print(out)
- if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)
-
- 0
+ _print_sigs(sigs.format_sigs_opts(&sm,opts),timings,t0,t1,t2)
 
 query_error_json(query,msg str,b *Buf) uses alloc:
  b.push("{\"ok\":false,\"err\":"); sigs.push_jstr(b,msg)
@@ -382,9 +379,8 @@ cmd_sym(st, n uint) int uses io alloc mem:
   else: files.push(a)
  if query.len == 0 { io.eprintln("usage: qq sym <Name> [--dense] [--json] [files...]"); return 2 }
  use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
- if !resolve_cli_files(&fsp, &files): return 2
- lok = load.load_files(&ctx, &files)
- if !lok: return 1
+ rc=refs.load_cli(&fsp,&files,&ctx,as_json)
+ if rc!=0: return rc
  use body = sym.find_sym(&ctx,query,dense,as_json)
  out = body.as_str()
  if out.len == 0: return query_error(query, "not found", as_json)
@@ -392,47 +388,45 @@ cmd_sym(st, n uint) int uses io alloc mem:
  0
 
 cmd_map(st,n uint,summary bool) int uses io alloc mem:
- no_edges = false; no_std = false; dead = false; lines = false; as_json = false; timings = false; only_m = ""
- use files=vec.new<str>()
+ opts=rmap.MapOpts{=summary}; dead=false; timings=false
+ use fsp=pool_new(); use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
-  if a == "--summary" || a == "-s": summary = true
-  elif a == "--no-edges": no_edges = true
-  elif a == "--no-std": no_std = true
+  if a == "--summary" || a == "-s": opts.summary = true
+  elif a == "--no-edges": opts.no_edges = true
+  elif a == "--no-std": opts.no_std = true
   elif a == "--dead": dead = true
   elif a == "--no-verify": _ = 0
-  elif a == "--lines": lines = true
-  elif a == "--json": as_json = true
+  elif a == "--lines": opts.lines = true
+  elif a == "--json": opts.json = true
   elif a == "--timings": timings = true
   elif a == "-m" || a == "--module":
-   if i + 1 >= n: return err_arg("map", a)
-   i++; only_m = os.argv(i)
-  elif str.starts_with(a, "-"): return err_flag("map", a)
+   if i + 1 >= n: return _check_usage(st,n,join2(&fsp,"qq map: missing value for ",a))
+   i++; opts.module = os.argv(i)
+  elif str.starts_with(a, "-"): return _check_usage(st,n,join2(&fsp,"qq map: unknown flag ",a))
   else: files.push(a)
   i++
  t0 = os.now_ns()
- use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
- if !resolve_cli_files(&fsp, &files): return 2
- lok = load.load_files(&ctx, &files)
+ ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ rc=refs.load_cli(&fsp,&files,&ctx,opts.json)
+ if rc!=0: return rc
  t1 = os.now_ns()
- if !lok: return 1
- opts = rmap.MapOpts{summary=summary module=only_m lines=lines json=as_json no_edges=no_edges no_std=no_std}
  out = ""
  ds = ""
  t2 = t1
- if summary && !as_json && !dead:
+ if opts.summary && !opts.json && !dead:
   out = rmap.format_map(&ctx, 0 as *tys.Sema, opts)
  else:
   sm = chk.check(&ctx)
   t2 = os.now_ns()
-  if ctx.errs > 0: return 1
+  if ctx.errs > 0: return check_failed(sm.ctx)
   if dead:
    use rr=reach.compute(&sm,sm.main_fn,false)
    ds = reach.format_dead(sm.ctx, &sm, &rr)
   out = rmap.format_map(sm.ctx, &sm, opts)
  t3 = os.now_ns()
- if as_json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':
+ if opts.json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':
   use sb=str.buf_with_cap(out.len+ds.len+16)
   sb.push(out[0..out.len - 2]); sb.push(",\"dead\":"); sigs.push_jstr(&sb, str.trim_right(ds)); sb.push("}\n")
   io.print(sb.as_str())
@@ -469,31 +463,30 @@ cmd_doc(st, n uint) int uses io alloc mem:
  0
 
 cmd_verify(st,n uint,brief bool) int uses io alloc mem:
- no_tests = false; as_json = false; timings = false; smt_dir = ""
- use files=vec.new<str>()
+ opts=verify.VerOpts{=brief}; timings=false
+ use fsp=pool_new(); use files=vec.new<str>()
  i = st
  while i < n:
   a = os.argv(i)
-  if a == "--brief" || a == "-b": brief = true
-  elif a == "--no-tests": no_tests = true
-  elif a == "--json": as_json = true
+  if a == "--brief" || a == "-b": opts.brief = true
+  elif a == "--no-tests": opts.no_tests = true
+  elif a == "--json": opts.json = true
   elif a == "--timings": timings = true
   elif a == "--smt-dir":
-   if i + 1 >= n: return err_arg("verify", a)
-   i++; smt_dir = os.argv(i)
-  elif str.starts_with(a, "-"): return err_flag("verify", a)
+   if i + 1 >= n: return _check_usage(st,n,"qq verify: missing value for --smt-dir")
+   i++; opts.smt_dir = os.argv(i)
+  elif str.starts_with(a, "-"): return _check_usage(st,n,join2(&fsp,"qq verify: unknown flag ",a))
   else: files.push(a)
   i++
  t0 = os.now_ns()
- use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
- if !resolve_cli_files(&fsp, &files): return 2
- lok = load.load_files(&ctx, &files)
+ ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ rc=refs.load_cli(&fsp,&files,&ctx,opts.json)
+ if rc!=0: return rc
  t1 = os.now_ns()
- if !lok: return 1
  sm = chk.check(&ctx)
  t2 = os.now_ns()
- if ctx.errs > 0: return 1
- res = verify.run_verify(sm.ctx, &sm, verify.VerOpts{brief=brief no_tests=no_tests json=as_json smt_dir=smt_dir})
+ if ctx.errs>0: return check_failed(sm.ctx)
+ res = verify.run_verify(sm.ctx,&sm,opts)
  t3 = os.now_ns()
  io.print(res.text)
  if timings: print_timings(t1 - t0, t2 - t1, "verify", t3 - t2, t3 - t0)

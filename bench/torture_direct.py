@@ -672,6 +672,20 @@ _fall_b(n uint, a uint, b uint, c uint) uint!bad|worse:
  if n == 2 && (b & 3) == 2: fail worse
  _fall_a(n - 1, c + 1, a ^ c, b + n)?
 
+// 11. x64 Phase 2 regressions: leaf sibling tail + ptr-field RDI clobber, shrinkwrap 64b const, trust-array R8 inliner
+_leaf_pair_sum(x, y uint) uint: x * 10 + y
+_call_leaf_pair(p *SPair) uint: _leaf_pair_sum(99, p.b)
+_call_nonleaf_pair(p *SPair) uint: _direct_tco(4, p.b, -3, 7, 2, p.a)
+_sw_hc(n uint) uint:
+ if n <= 1: return n
+ (n ^ 0x123456789abcdef0) + _sw_hc(n - 1)
+_g_r8_arr byte[16] = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61]
+_leaf_trust_r8(x, y, z uint) uint: trust {{ (_g_r8_arr[x] as uint) + y * 100 + z * 10000 }}
+_call_trust_r8(a, b, c uint) uint:
+ s = 0
+ for i..4: s += _leaf_trust_r8(a + i, b + i, c + i)
+ s
+
 main() uses io mem:
  print_u(_direct_tco(40, {s_init}, -17, -99, 7, 123))
  root_v = {s_init + 77}
@@ -700,6 +714,8 @@ main() uses io mem:
  fa1 = _fall_a(12, 2, 4, 6) !bad: 901 !worse: 902
  fa2 = _fall_a(12, 3, 5, 7) !bad: 901 !worse: 902
  print_u(fa1 ^ (fa2 * 13))
+ sp_t = SPair{{a=11, b=23}}
+ print_u(_call_leaf_pair(&sp_t) ^ _call_nonleaf_pair(&sp_t) ^ _sw_hc(5) ^ _call_trust_r8(1, 2, 3))
 '''
 
 
@@ -1093,6 +1109,20 @@ _fp_sum64(p const *f64, n uint) f64 uses mem:
 _axpy64(c *f64, b const *f64, n uint, a f64) uses mem:
  for j..n: c[j] += a * b[j]
 
+_axpy_alias_scalar() f64 uses mem:
+ buf f64[4] = [1.0, 2.0, 3.0, 4.0]
+ a = 2.0; p = &a; b = buf.ptr
+ trust:
+  for j..1: p[j] += a * b[j]
+ a
+
+_axpy_overlap() f64 uses mem:
+ c f64[6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+ a = 3.0; p = c.ptr
+ trust:
+  for j in 1..6: p[j] += a * p[j - 1]
+ c[5]
+
 _add_lane64(p *f64, i, n uint) uses mem:
  for j..n: p[j] += p[i]
 
@@ -1168,6 +1198,7 @@ _test_recognizers(seed uint) uint uses mem:
   _axpy64(&fa[0], &fb[0], 16, 1.0 + 7.450580596923828e-9)
   fsum = _fp_sum64(&fa[0], 16)
   acc ^= math.f64_bits(fa[0]) ^ math.f64_bits(fsum)
+ acc ^= math.f64_bits(_axpy_alias_scalar()) ^ math.f64_bits(_axpy_overlap())
  // i=1 must reload the doubled source. i=3 is disjoint and leaves one scalar tail.
  for i in [1, 3]:
   v f64[4] = [1.0, 2.0, 3.0, 4.0]
@@ -1466,9 +1497,23 @@ _billed(n uint, fee f64, quote fn(uint) WAdd) f64:
  cost = if n < 12: n else: quote(n).bias
  (cost as f64) + fee
 
+// x64 Phase 2 regressions: depth-2 inlined FP vs live xmm, fp binop index float-cast clobber, aliased struct assign
+_inl_fp2(x f64) f64: x * 1.5 + 0.25
+_inl_fp1(a uint) f64: _inl_fp2((a as f64) + 1.0)
+_x64_fp_regs(n uint) uint:
+ acc = 10.5; bias = 3.25
+ for i..n: acc += _inl_fp1(i) + bias
+ xs f64[4] = [10.0, 20.0, 30.0, 40.0]
+ v = acc + xs[(1.5 * 2.0) as uint]
+ s = S16{{x=17, y=42}}
+ p = &s
+ s = S16{{x=p.y, y=p.x}}
+ math.f64_bits(v) ^ (s.x * 100 + s.y)
+
 main() uses io mem:
  print_u(_test_wide_sret_and_iface({s_init}))
  print_u(_fp_tree_and_edges({s_init}))
+ print_u(_x64_fp_regs(6))
  for n in [11, 12]: print_u((_billed(n, 0.25, _rate) * 4.0) as uint)
 '''
 

@@ -1,5 +1,6 @@
 /// Generics, tagged enums, floats, globals and function pointers.
 
+import std/str
 
 CAP_CONST=4
 mut g_counter=10
@@ -32,6 +33,17 @@ apply_bin(f fn(uint,uint) uint,a,b):
 
 mul_pair(a,b):
  a*b
+
+// Table entries must survive even when identical direct callees are folded.
+_mul_pinned(a,b): a*b
+_mul_direct(a,b): a*b
+_mul_copy(a,b): a*b
+_mul_inc(a,b): _mul_direct(a,b)+1
+_mul_inc_copy(a,b): _mul_copy(a,b)+1
+
+test "duplicate bodies and indirect calls":
+ assert(apply_bin(mul_pair,6,7)==42 && apply_bin(_mul_pinned,7,8)==56)
+ assert(_mul_inc(3,4)==13 && _mul_inc_copy(4,5)==21)
 
 bump_global(d) uses mem:
  g_counter+=d
@@ -73,3 +85,23 @@ test "generics, fn ptrs, floats, globals, literals":
  for i,v in arr:
   sum+=i*(v as uint)
  assert(sum==200)
+
+_next(n uint) uint!empty { n>0 else empty; n+1 }
+
+_describe<T>(v T) str.Buf uses alloc:
+ b=Box<T>{val=identity<T>(v)}
+ n=_next(n=b.val as uint) !empty: return f"empty-{T.size}"
+ band=if n<3: 1 elif n<10: 2 else: 3
+ tag=match band:
+  1: "low"
+  2: "mid"
+  _: "high"
+ f"{tag}:{n}:{T.size}"
+
+test "generic calls keep named fields, branch bodies and formatted arguments per instance":
+ small=_describe<byte>(1)
+ medium=_describe<word>(4)
+ big=_describe<uint>(20)
+ zero=_describe<byte>(0)
+ assert(small.as_str()=="low:2:1" && medium.as_str()=="mid:5:4")
+ assert(big.as_str()=="high:21:8" && zero.as_str()=="empty-1")

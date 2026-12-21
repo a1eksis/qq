@@ -119,4 +119,57 @@ separate_named(sc *SCtx,st *State,a,b,key,via uint) bool uses alloc:
   if ei.rk!=RK_LOCAL || (ei.r1<st.inv_own.len && st.inv_own[ei.r1].own!=NO): return false
   if ei.r1==a: i=k
   if ei.r1==b: j=k
- i!=NO && j!=NO && safety_index.sibling_args(sc,st,id,i,j)
+ i!=NO && j!=NO && sibling_args(sc,st,id,i,j)
+
+// Direct arrays and owned buffers keep their field. Stored views may point across fields.
+struct _FieldArg: root,slot uint, view bool
+
+_inline_arg(sc *SCtx,id uint,receiver bool=false) ?_FieldArg uses alloc:
+ sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind==EK_CAST && sm.einfo[id].ty==T_STR { id=e.b; e=ctx.exprs[id] }
+ if receiver && e.kind==EK_ADDROF { id=e.a; e=ctx.exprs[id] }
+ if receiver && e.kind!=EK_INDEX: return none
+ view=e.kind!=EK_ADDROF
+ projected=receiver || e.kind in EK_SLICE,EK_ADDROF
+ if projected: id=e.a
+ field=sm.einfo[id]; ty=field.ty
+ if ty==NO: return none
+ if sm.tys[ty].kind==K_STRUCT && projected:
+  elem=sm.vec_buf_elem(ty)
+  if elem!=NO: ty=elem
+  elif view: return none
+ elif view && sm.tys[ty].kind!=K_ARRAY: return none
+ if ty==NO || safety_util.is_escape_ty0(sm,ty): return none
+ if field.rk==RK_SELF_FIELD: return _FieldArg{sc.self_vid field.r2 view}
+ if field.rk!=RK_FIELD: return none
+ base=sm.einfo[ctx.exprs[id].a]
+ if base.rk==RK_SELF: return _FieldArg{sc.self_vid field.r2 view}
+ if base.rk!=RK_LOCAL: return none
+ _FieldArg{base.r1 field.r2 view}
+
+// Only relax the conflict between these operands, never the mutation checks.
+sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
+ sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
+ if ex.kind!=EK_CALL: return false
+ fn_=sm.einfo[ex.a]; f=fn_.r1
+ if fn_.rk!=RK_FN && fn_.rk!=RK_METHOD: return false
+ if sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
+ no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
+ if fn_.rk==RK_METHOD:
+  if !no_escape || fn_.r2!=0 || i!=0 || j!=1 || ctx.explicit_args(&ex)!=1: return false
+  a=_inline_arg(sc,ctx.exprs[ex.a].a,true) else return false
+  b=_inline_arg(sc,ctx.cargs[ex.d].val) else return false
+  return b.view && a.root==b.root && a.slot!=b.slot
+ if sm.fns[f].recv!=NO || i>=ex.ival || j>=ex.ival: return false
+ lhs=ctx.cargs[ex.d+i].val; rhs=ctx.cargs[ex.d+j].val
+ if no_escape:
+  if a=_inline_arg(sc,lhs):
+   if b=_inline_arg(sc,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
+ if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
+  n=ctx.explicit_args(&ex)
+  if n==3 && sm.fns[f].par_n==3 && three_slices(sc,ex.d): return true
+  if disjoint(sc,lhs,rhs,n==2): return true
+ a=sm.einfo[lhs]; b=sm.einfo[rhs]
+ if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false
+ // Distinct inline addresses need not imply distinct stored pointers.
+ safety_field.separate_storage(st,a.r1,b.r1,false) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[a.ty].a) && !safety_arena.has_ext_mut_ptr0(sm,sm.tys[b.ty].a)

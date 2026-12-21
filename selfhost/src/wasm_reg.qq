@@ -31,7 +31,7 @@ is_nz_const(sm *Sema, eid, ty uint) bool:
  c = const_u64(sm, eid)
  c.ok && norm_const(c.v, sm.tys[ty]) != 0
 
-_ensure(g *WGen, lid uint) { while g.loc_ty.len <= lid { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0); g.loc_wr.push(0); g.loc_rd.push(0) } }
+_ensure(g *WGen, lid uint) { if g.loc_ty.len <= lid: grow_locals(g, lid + 1) }
 _rec(g *WGen, lid, ty uint) { if lid != NO { _ensure(g, lid); g.loc_ty[lid] = ty; g.loc_used[lid] = 1 } }
 _use(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_used[lid] = 1 } }
 _nopin(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_nopin[lid] = 1; g.loc_used[lid] = 1 } }
@@ -161,7 +161,7 @@ _can_prom(g *WGen, lid uint) bool: g.loc_nopin[lid] == 0 && is_scalar(g.sm, g.lo
 /// Scans function `fid`, assigns native WASM i64 locals and cached i32 pointer shadows, and emits param spills if needed.
 plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  f = g.sm.fns[fid]
- for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_nopin.push(0); g.loc_used.push(0); g.loc_wr.push(0); g.loc_rd.push(0) }
+ grow_locals(g, f.nlocals)
  for i..f.par_n: _rec(g, i, g.sm.fparams[f.par_s + i].ty)
  if f.ret_lid != NO { _rec(g, f.ret_lid, f.ret); _wr(g, f.ret_lid, 2) }
  for i..f.req_n: _scan_e(g, g.sm.ctx.ids[f.req_s + i])
@@ -170,7 +170,7 @@ plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  if drop_plan.fn_has_drops(g.sm, fid):
   fs, fn_ = drop_plan.fn_flags(g.sm, fid); for fi..fn_ { _rec(g, fs + fi, T_BOOL); _wr(g, fs + fi, 2) }
   _, ln = drop_plan.fn_locs(g.sm, fid); for dl..ln { if drop_plan.is_local_drop_active(g.sm, fid, dl): _nopin(g, dl) }
- for _i..g.loc_ty.len: g.loc_i32.push(NO)
+ g.loc_i32.grow_fill(g.loc_ty.len, NO)
  if f.recv != NO && !g.self_nopin && g.self_rd >= 5:
   g.self_i32 = g.ti0 + 1 + g.n_pi32; g.n_pi32++
   lget(&g.b, sl0); wasm_enc.op(&g.b, I32_WRAP); w_lset(g, g.self_i32)

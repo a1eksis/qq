@@ -23,41 +23,43 @@ rsnap_merge(dst *RetSnap, src *RetSnap) uses alloc:
  for i..src.vids.len: push_u_uniq(&dst.vids, src.vids[i])
  rsnap_clear(src)
 
-_collect_close_roots(sc *SCtx, target uint, st *State, out *Vec<uint>) uses alloc:
+// Consume these roots before collecting another expression.
+_close_roots(sc *SCtx, target uint, st *State) *Vec<uint> uses alloc:
+ tmp = sc.tmp_own; tmp.b.clear(); out = &tmp.b
  sm = sc.sm; ctx = sm.ctx; cur = target; d = 0
  while cur != NO && cur < ctx.exprs.len && d < 16:
   ex = ctx.exprs[cur]; k = ex.kind
   if k == EK_CAST { cur = ex.b; d++; continue }
   if k == EK_ADDROF || k == EK_DEREF || k == EK_TRY { cur = ex.a; d++; continue }
   break
- if cur == NO || cur >= ctx.exprs.len: return
+ if cur == NO || cur >= ctx.exprs.len: return out
  tt = sm.einfo[cur].ty; vp = safety_borrow.extract_var_path(sc, cur)
  if sm.einfo[cur].rk!=RK_LOCAL && safety_pointee.indirect_slot(sm,cur):
   safety_pointer.pointer_roots(sc,st,cur,out)
-  return
+  return out
  if vp.ok:
   if vp.path.len == 0:
    if tt != NO && sm.is_ptr(tt):
-    bef = out.len
     for i..st.borrows.len { if st.borrows[i].src == vp.vid: push_u_uniq(out, st.borrows[i].own) }
-    if out.len == bef: push_u_uniq(out, vp.vid)
+    if out.len == 0: push_u_uniq(out, vp.vid)
    else: push_u_uniq(out, vp.vid)
   elif tt != NO && sm.is_ptr(tt): safety_pointer.pointer_roots(sc, st, cur, out)
-  return
- ow = safety_borrow.expr_owners(sc, cur, st)
- for i..ow.b.len: push_u_uniq(out, ow.b[i])
+  return out
+ ow = safety_borrow.scratch_owners(sc, cur, st)
+ &ow.b
+
+_ambiguous(sc *SCtx, cid, fi, ln, col uint, st *State, roots *Vec<uint>) bool uses alloc mem io:
+ for i..roots.len:
+  v = roots[i]
+  if v < sc.dl.nloc && sc.dl.elig[v] != 0 && v < st.live.len && (st.live[v] & drop_live.LV_LIVE) != 0 && (st.flags[v] & FL_RD) == 0:
+   emit_e123(sc, cid, fi, ln, col, "ambiguous cleanup target, close each owner in its own branch")
+   return true
+ false
 
 check_multi_owner(sc *SCtx, cid, target, fi, ln, col uint, st *State) bool uses alloc mem io:
  if !sc.dl.active || sc.dl.in_ambig || target == NO: return false
- use roots = vec.new<uint>(); _collect_close_roots(sc, target, st, &roots)
- if roots.len <= 1: return false
- any_imp = false
- for i..roots.len:
-  v = roots[i]
-  if v < sc.dl.nloc && sc.dl.elig[v] != 0 && v < st.live.len && (st.live[v] & drop_live.LV_LIVE) != 0 && (st.flags[v] & FL_RD) == 0 { any_imp = true; break }
- if !any_imp: return false
- emit_e123(sc, cid, fi, ln, col, "ambiguous cleanup target, close each owner in its own branch")
- true
+ roots = _close_roots(sc, target, st)
+ roots.len > 1 && _ambiguous(sc, cid, fi, ln, col, st, roots)
 
 _snap_raii(sc *SCtx, target uint, st *State, out *Vec<CPath>) uses alloc mem:
  sm = sc.sm; ctx = sm.ctx; vp = safety_borrow.extract_var_path(sc, target)
@@ -169,11 +171,13 @@ register_defer(sc *SCtx, sid uint, st *State) uses alloc mem io:
    if pin!=none: _defer_vid(sc,st,vp.vid)
    pid = state_add_dpath(sc, st, vp.vid, vp.path, pin ?? 0)
    if pid != NO: sc.cl_paths.push(CPath{vid=vp.vid pid=pid})
- for i..mcls.len:
-  ce = mcls[i]
-  if check_multi_owner(sc, sid | (1 << 29), ce, s0.file, s0.line, s0.col, st): continue
-  use rts = vec.new<uint>(); _collect_close_roots(sc, ce, st, &rts)
-  if rts.len==1 && !safety_pointer.projected(sc,st,ce): drop_live.note_defer_disarm(sc,sid,rts[0],st)
+ for ce in mcls:
+  roots = _close_roots(sc, ce, st)
+  if roots.len == 1:
+   v = roots[0]
+   if !safety_pointer.projected(sc,st,ce): drop_live.note_defer_disarm(sc,sid,v,st)
+  elif roots.len > 1 && sc.dl.active && !sc.dl.in_ambig:
+   _ = _ambiguous(sc, sid | (1 << 29), s0.file, s0.line, s0.col, st, roots)
  vn = sc.cl_vids.len - vs; pn = sc.cl_paths.len - ps
  sc.cleanups.push(Cleanup{kind=CK_DEFER cid=0 bind_vid=NO fi=s0.file ln=s0.line col=s0.col sid=sid p_s=ps p_n=pn v_s=vs v_n=vn in_trust=sc.in_trust})
 

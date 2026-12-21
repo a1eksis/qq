@@ -3,7 +3,8 @@ import ast.*; import tys.*
 
 ESCAPE = 1 as byte; MUT = 2 as byte; NONNULL = 4 as byte
 OWN = 8 as byte; ARENA = 16 as byte; SEND = 32 as byte
-ALL = ESCAPE | MUT | NONNULL | OWN | ARENA | SEND
+EXTERNAL = 128 as byte
+ALL = ESCAPE | MUT | NONNULL | OWN | ARENA | SEND | EXTERNAL
 NO_DEFAULT = ALL & (~NONNULL) // The default value need not initialize this child.
 
 init(sm *Sema) bool uses alloc:
@@ -13,11 +14,10 @@ init(sm *Sema) bool uses alloc:
  for i..n:
   t = sm.tys[i]; k = t.kind; b byte = 0
   if k == K_PTR || k == K_SLICE || k == K_STR || k == K_BYTES || k == K_IFACE || k == K_CLOSURE: b |= ESCAPE
-  if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): b |= MUT
+  if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): b |= MUT | EXTERNAL
   if k == K_PTR || k == K_IFACE || k == K_FNPTR || k == K_CLOSURE: b |= NONNULL
   if lambda.is_send_container(sm, i) { b |= SEND; hc = true }
   if k == K_ARRAY: b |= 64
-  elif k == K_PTR: b |= 128
   sm.ty_flags.push(b)
  hc
 
@@ -41,7 +41,14 @@ propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
    s = sm.structs[t.a]
    if owning[t.a] != 0: sm.ty_flags[i] |= OWN
    if has_ar[t.a] != 0: sm.ty_flags[i] |= ARENA
-   mask = if sm.vec_buf_elem(i) == NO: ALL else: NO_DEFAULT
+   // Owned storage is private. Only its elements can refer to external mutable data.
+   vb=sm.vec_buf_elem(i)
+   mask=if vb==NO: ALL else: NO_DEFAULT
+   elem=if vb!=NO: vb else: safety_util.chan_elem_ty(sm,i)
+   if elem!=NO:
+    mask &= ~EXTERNAL
+    graph.add(elem,i,EXTERNAL)
+   elif (s.name=="StrMap" || s.name=="U64Map") && safety_util.is_map_mod(sm.ctx,s.module): mask &= ~EXTERNAL
    for j..s.f_n: graph.add(sm.sfields[s.f_s + j].ty, i, mask)
   elif k == K_ENUM:
    if sm.structs.len + t.a < owning.len && owning[sm.structs.len + t.a] != 0: sm.ty_flags[i] |= OWN

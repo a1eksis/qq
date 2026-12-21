@@ -4,16 +4,18 @@ import ast.*; import pool.*; import tys.*
 
 MATCH_EMPTY = 0xfffffffe
 MAX_RF_NODES = 16384
-struct _RfLim: left uint, hit bool
+struct _RfLim: left uint, hit bool, out Vec<uint>
+
+// Commit only this block's suffix, preserving its parent's pending IDs.
+_RfLim.commit(ctx *Ctx, base uint) prs.Span uses alloc: prs.commit<uint>(&ctx.ids, &out, base)
 
 _rf_tick(ec *reflect.ExpCtx, lim *_RfLim, fi, ln, col uint) bool uses alloc mem io:
  if lim.hit: return false
  if lim.left == 0 { lim.hit = true; _rf_err(ec, "E020", fi, ln, col, "compile-time reflection expansion limit exceeded"); return false }
  lim.left--; true
 
-struct IfBranch: bind str, has_bind bool, cond, b_s, b_n uint
-struct SimpIf: live Vec<IfBranch>, fb_s, fb_n uint
-SimpIf.close() uses alloc { live.close() }
+struct SimpIf: has_first bool, first Elif, more Vec<Elif>, fb_s, fb_n uint
+SimpIf.close() uses alloc { more.close() }
 
 _rf_err(ec *reflect.ExpCtx, code str, fi, ln, col uint, msg str) uses alloc mem io:
  fc = ec.fc; sm = fc.sm; os = sm.ctx.silent
@@ -53,7 +55,7 @@ maybe_expand_fn(fc *chk.FnCtx, fid uint) uses alloc mem io:
  for i..f.par_n: sc.push(sm.fparams[f.par_s + i].name)
  for i..f.cap_n: sc.push(sm.caps[f.cap_s + i].name)
  use ec = reflect.ExpCtx{fc=fc mi=f.module sub_s=f.sub_s sub_n=f.sub_n scope=sc fenv=vec.new<reflect.FieldBind>()}
- lim = _RfLim{left=MAX_RF_NODES}
+ use lim = _RfLim{left=MAX_RF_NODES}
  ns, nn = _expand_stmts(&ec, &lim, f.body_s, f.body_n)
  if lim.hit { ns = 0; nn = 0 }
  ec.fc.sm.fns[fid].body_s = ns; ec.fc.sm.fns[fid].body_n = nn
@@ -61,21 +63,23 @@ maybe_expand_fn(fc *chk.FnCtx, fid uint) uses alloc mem io:
 
 _expand_stmts(ec *reflect.ExpCtx, lim *_RfLim, s, n uint) (uint, uint) uses alloc mem io:
  if n == 0 || lim.hit: return (0, 0)
- mark = ec.scope.len
- use out = vec.with_cap<uint>(n)
+ mark = ec.scope.len; base = lim.out.len
  for i..n:
   if lim.hit: break
   sid = ec.fc.sm.ctx.ids[s + i]
-  if _expand_stmt(ec, lim, sid, &out): break
+  if _expand_stmt(ec, lim, sid): break
  ec.scope.truncate(mark)
- if out.len == 0: return (0, 0)
- (push_ids(ec.fc.sm.ctx, &out), out.len)
+ if lim.out.len == base: return (0, 0)
+ span = lim.commit(ec.fc.sm.ctx, base)
+ (span.s, span.n)
 
 _expand_exprs(ec *reflect.ExpCtx, lim *_RfLim, s, n uint) uint uses alloc mem io:
  if n == 0: return 0
- use tmp = vec.with_cap<uint>(n)
- for i..n: tmp.push(_expand_expr(ec, lim, ec.fc.sm.ctx.ids[s + i]))
- push_ids(ec.fc.sm.ctx, &tmp)
+ base = lim.out.len
+ for i..n:
+  id = _expand_expr(ec, lim, ec.fc.sm.ctx.ids[s + i])
+  lim.out.push(id)
+ lim.commit(ec.fc.sm.ctx, base).s
 
 _expand_bound_block(ec *reflect.ExpCtx, lim *_RfLim, has_b bool, bnd str, s, n uint) (uint, uint) uses alloc mem io:
  mark = ec.scope.len
@@ -94,37 +98,31 @@ _bind_pat(ec *reflect.ExpCtx, ar MatchArm) uses alloc:
 
 _simplify_if(ec *reflect.ExpCtx, if_id uint) SimpIf uses alloc mem io:
  d = ec.fc.sm.ctx.ifs[if_id]
- live = vec.new<IfBranch>(); fb_s = d.eb_s; fb_n = d.eb_n
- if !d.has_bind:
-  cv = reflect.rf_eval_ct(ec, d.cond)
-  if cv.kind == reflect.CT_BOOL && cv.rf:
-   if cv.b: return SimpIf{live=live fb_s=d.th_s fb_n=d.th_n}
-  else: live.push(IfBranch{bind=d.bind has_bind=d.has_bind cond=d.cond b_s=d.th_s b_n=d.th_n})
- else: live.push(IfBranch{bind=d.bind has_bind=d.has_bind cond=d.cond b_s=d.th_s b_n=d.th_n})
- for i..d.el_n:
-  el = ec.fc.sm.ctx.elifs[d.el_s + i]
+ si = SimpIf{fb_s=d.eb_s fb_n=d.eb_n}
+ for i..(d.el_n + 1):
+  el = if i == 0: Elif{bind=d.bind has_bind=d.has_bind cond=d.cond b_s=d.th_s b_n=d.th_n} else: ec.fc.sm.ctx.elifs[d.el_s + i - 1]
   if !el.has_bind:
    cv = reflect.rf_eval_ct(ec, el.cond)
    if cv.kind == reflect.CT_BOOL && cv.rf:
-    if cv.b: return SimpIf{live=live fb_s=el.b_s fb_n=el.b_n}
+    if cv.b { si.fb_s = el.b_s; si.fb_n = el.b_n; break }
     continue
-  live.push(IfBranch{bind=el.bind has_bind=el.has_bind cond=el.cond b_s=el.b_s b_n=el.b_n})
- SimpIf{live=live fb_s=fb_s fb_n=fb_n}
+  if si.has_first: si.more.push(el)
+  else { si.first = el; si.has_first = true }
+ si
 
 _build_if_data(ec *reflect.ExpCtx, lim *_RfLim, si_in SimpIf) uint uses alloc mem io:
  use si = si_in
- b0 = si.live[0]
+ b0 = si.first
  c0 = _expand_expr(ec, lim, b0.cond)
  th_s, th_n = _expand_bound_block(ec, lim, b0.has_bind, b0.bind, b0.b_s, b0.b_n)
- nel_s = 0; nel_n = if si.live.len > 1: si.live.len - 1 else: 0
+ nel_s = 0; nel_n = si.more.len
  if nel_n > 0:
-  use els = vec.with_cap<Elif>(nel_n)
-  for i in 1..si.live.len:
-   bi = si.live[i]; ci = _expand_expr(ec, lim, bi.cond)
+  for i..nel_n:
+   bi = si.more[i]; ci = _expand_expr(ec, lim, bi.cond)
    bs, bn = _expand_bound_block(ec, lim, bi.has_bind, bi.bind, bi.b_s, bi.b_n)
-   els.push(Elif{bind=bi.bind has_bind=bi.has_bind cond=ci b_s=bs b_n=bn})
+   si.more[i] = Elif{bind=bi.bind has_bind=bi.has_bind cond=ci b_s=bs b_n=bn}
   ctx = ec.fc.sm.ctx; nel_s = ctx.elifs.len
-  for i..els.len: ctx.elifs.push(els[i])
+  ctx.elifs.extend_slice(si.more[..])
  eb_s, eb_n = _expand_stmts(ec, lim, si.fb_s, si.fb_n)
  ctx = ec.fc.sm.ctx; nid = ctx.ifs.len
  ctx.ifs.push(IfData{bind=b0.bind has_bind=b0.has_bind cond=c0 th_s=th_s th_n=th_n el_s=nel_s el_n=nel_n eb_s=eb_s eb_n=eb_n})
@@ -158,7 +156,7 @@ _try_diverge_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) (bool, uint, uint) u
  ex = ec.fc.sm.ctx.exprs[id]
  if ex.kind == EK_IF:
   use si = _simplify_if(ec, ex.a)
-  if si.live.len == 0 && _block_diverges(ec.fc.sm.ctx, si.fb_s, si.fb_n):
+  if !si.has_first && _block_diverges(ec.fc.sm.ctx, si.fb_s, si.fb_n):
    es, en = _expand_stmts(ec, lim, si.fb_s, si.fb_n); return (true, es, en)
   return (false, 0, 0)
  if ex.kind == EK_MATCH:
@@ -182,7 +180,8 @@ _block_to_expr(ec *reflect.ExpCtx, lim *_RfLim, bs, bn, fi, ln, col uint) uint u
  as_ = ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=es b_n=en line=ln col=col})
  add_e(ctx, Expr{kind=EK_MATCH file=fi line=ln col=col a=z b=as_ c=1})
 
-_unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint, out *Vec<uint>) uses alloc mem io:
+_unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint) uses alloc mem io:
+ with lim
  sm = ec.fc.sm
  if sm.tys[tty].kind == K_STRUCT:
   sid0 = sm.tys[tty].a
@@ -202,12 +201,11 @@ _unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint, out *Vec<uint
   cf = add_e(ctx, Expr{kind=EK_BOOL file=st.file line=st.line col=st.col flag=false})
   wf = add_e(ctx, Expr{kind=EK_BOOL file=st.file line=st.line col=st.col flag=false})
   wh = add_s(ctx, Stmt{kind=SK_WHILE file=st.file line=st.line col=st.col a=wf e=invs2 f=st.f})
-  use tb = vec.with_cap<uint>(1); tb.push(wh)
-  tbs = push_ids(ctx, &tb)
+  tbs = ctx.ids.len; ctx.ids.push(wh)
   out.push(_mk_if1(ctx, cf, tbs, 1, st.file, st.line, st.col))
  shb = ec.has_brk_flag; sbn = ec.brk_flag
  ec.has_brk_flag = has_bn; ec.brk_flag = bn
- use iters = vec.new<uint>()
+ base = out.len
  for fi..fnames.len:
   if !_rf_tick(ec, lim, st.file, st.line, st.col): break
   ec.fenv.push(reflect.FieldBind{var=st.s idx_var=st.s2 has_idx=st.flag fname=fnames[fi] fty=ftys[fi] foff=foffs[fi] fidx=fi scope_len=ec.scope.len})
@@ -221,46 +219,45 @@ _unroll_fields(ec *reflect.ExpCtx, lim *_RfLim, st Stmt, tty uint, out *Vec<uint
    eb_s = 0; eb_n = 0
    if !skip { eb_s, eb_n = _expand_stmts(ec, lim, st.c, st.d) }
    if lim.hit { ec.fenv.truncate(ec.fenv.len - 1); break }
-   use wr = vec.new<uint>()
+   first = out.len
    if need_iter:
     cn = ec.fresh("__rfc$"); ctx = ec.fc.sm.ctx
     set_t = _set_bool(ctx, cn, true, st.file, st.line, st.col)
     set_f = _set_bool(ctx, cn, false, st.file, st.line, st.col)
-    use wb = vec.with_cap<uint>(eb_n + 1); wb.push(set_f)
-    if rt_flt != NO: wb.push(_mk_if1(ctx, rt_flt, eb_s, eb_n, st.file, st.line, st.col))
-    else { for j..eb_n: wb.push(ctx.ids[eb_s + j]) }
-    wbs = push_ids(ctx, &wb)
+    out.push(set_f)
+    if rt_flt != NO: out.push(_mk_if1(ctx, rt_flt, eb_s, eb_n, st.file, st.line, st.col))
+    else { for j..eb_n: out.push(ctx.ids[eb_s + j]) }
+    wb = lim.commit(ctx, first)
     cc = add_e(ctx, Expr{kind=EK_IDENT file=st.file line=st.line col=st.col s=cn})
-    wh = add_s(ctx, Stmt{kind=SK_WHILE file=st.file line=st.line col=st.col a=cc b=wbs c=wb.len e=invs_s f=st.f})
-    wr.push(set_t); wr.push(wh)
-   elif rt_flt != NO: wr.push(_mk_if1(ec.fc.sm.ctx, rt_flt, eb_s, eb_n, st.file, st.line, st.col))
-   else: wr.push(_wrap_scope(ec.fc.sm.ctx, eb_s, eb_n, st.file, st.line, st.col))
+    wh = add_s(ctx, Stmt{kind=SK_WHILE file=st.file line=st.line col=st.col a=cc b=wb.s c=wb.n e=invs_s f=st.f})
+    out.push(set_t); out.push(wh)
+   elif rt_flt != NO: out.push(_mk_if1(ec.fc.sm.ctx, rt_flt, eb_s, eb_n, st.file, st.line, st.col))
+   else: out.push(_wrap_scope(ec.fc.sm.ctx, eb_s, eb_n, st.file, st.line, st.col))
    if has_bn:
     ctx = ec.fc.sm.ctx
     bi = add_e(ctx, Expr{kind=EK_IDENT file=st.file line=st.line col=st.col s=bn})
     nc = add_e(ctx, Expr{kind=EK_UNARY file=st.file line=st.line col=st.col a=UO_NOT b=bi})
-    wrs = push_ids(ctx, &wr)
-    iters.push(_mk_if1(ctx, nc, wrs, wr.len, st.file, st.line, st.col))
-   else { for j..wr.len: iters.push(wr[j]) }
+    wr = lim.commit(ctx, first)
+    out.push(_mk_if1(ctx, nc, wr.s, wr.n, st.file, st.line, st.col))
   ec.fenv.truncate(ec.fenv.len - 1)
  ec.has_brk_flag = shb; ec.brk_flag = sbn
- if lim.hit: return
- if has_brk && !need_iter && iters.len > 0:
+ if lim.hit { out.truncate(base); return }
+ if has_brk && !need_iter && out.len > base:
   ctx = ec.fc.sm.ctx
-  iters.push(add_s(ctx, mk_s(SK_BREAK, st.file, st.line, st.col)))
+  out.push(add_s(ctx, mk_s(SK_BREAK, st.file, st.line, st.col)))
   tr = add_e(ctx, Expr{kind=EK_BOOL file=st.file line=st.line col=st.col flag=true})
-  ibs = push_ids(ctx, &iters)
-  out.push(add_s(ctx, Stmt{kind=SK_WHILE file=st.file line=st.line col=st.col a=tr b=ibs c=iters.len}))
- else { for j..iters.len: out.push(iters[j]) }
+  body = lim.commit(ctx, base)
+  out.push(add_s(ctx, Stmt{kind=SK_WHILE file=st.file line=st.line col=st.col a=tr b=body.s c=body.n}))
 
-_expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint, out *Vec<uint>) bool uses alloc mem io:
+_expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint) bool uses alloc mem io:
+ with lim
  st = ec.fc.sm.ctx.stmts[sid]; k = st.kind
  if !_rf_tick(ec, lim, st.file, st.line, st.col): return true
  if k == SK_FOR_ITER:
   iex = ec.fc.sm.ctx.exprs[st.a]
   if iex.kind == EK_FIELD && iex.s == "fields":
    tty = reflect.rf_eval_type(ec, iex.a)
-   if tty != NO { _unroll_fields(ec, lim, st, tty, out); return lim.hit }
+   if tty != NO { _unroll_fields(ec, lim, st, tty); return lim.hit }
   ns = st; ns.a = _expand_expr(ec, lim, st.a)
   mark = ec.scope.len
   if st.flag: ec.scope.push(st.s2)
@@ -273,7 +270,7 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint, out *Vec<uint>) bool use
   out.push(add_s(ec.fc.sm.ctx, ns)); return false
  if k == SK_IF:
   si = _simplify_if(ec, st.a)
-  if si.live.len == 0:
+  if !si.has_first:
    fb_s = si.fb_s; fb_n = si.fb_n; si.close()
    if fb_n > 0:
     es, en = _expand_stmts(ec, lim, fb_s, fb_n)
@@ -300,10 +297,9 @@ _expand_stmt(ec *reflect.ExpCtx, lim *_RfLim, sid uint, out *Vec<uint>) bool use
  if k == SK_GUARD && st.b == GK_BREAK && ec.has_brk_flag:
   c2 = _expand_expr(ec, lim, st.a); ctx = ec.fc.sm.ctx
   nc = add_e(ctx, Expr{kind=EK_UNARY file=st.file line=st.line col=st.col a=UO_NOT b=c2})
-  use tb = vec.with_cap<uint>(2)
-  tb.push(_set_bool(ctx, ec.brk_flag, true, st.file, st.line, st.col))
-  tb.push(add_s(ctx, mk_s(SK_BREAK, st.file, st.line, st.col)))
-  tbs = push_ids(ctx, &tb)
+  flag = _set_bool(ctx, ec.brk_flag, true, st.file, st.line, st.col)
+  br = add_s(ctx, mk_s(SK_BREAK, st.file, st.line, st.col))
+  tbs = ctx.ids.len; ctx.ids.push(flag); ctx.ids.push(br)
   out.push(_mk_if1(ctx, nc, tbs, 2, st.file, st.line, st.col)); return false
  if k == SK_ASSIGN:
   if st.b == AO_SET:
@@ -400,7 +396,7 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
   ne.d = nst; return add_e(ctx, ne)
  if k == EK_IF:
   si = _simplify_if(ec, ex.a)
-  if si.live.len == 0 { fb_s = si.fb_s; fb_n = si.fb_n; si.close(); return _block_to_expr(ec, lim, fb_s, fb_n, ex.file, ex.line, ex.col) }
+  if !si.has_first { fb_s = si.fb_s; fb_n = si.fb_n; si.close(); return _block_to_expr(ec, lim, fb_s, fb_n, ex.file, ex.line, ex.col) }
   ne = ex; ne.a = _build_if_data(ec, lim, si); return add_e(ec.fc.sm.ctx, ne)
  if k == EK_MATCH:
   cv = reflect.rf_eval_ct(ec, ex.a)

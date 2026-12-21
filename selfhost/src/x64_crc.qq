@@ -1,0 +1,63 @@
+/// Baseline x86-64 IEEE 802.3 CRC-32 (`0xedb88320`) table-driven thunks (SysV, Win64, Raw).
+/// Private ABI: inputs `RCX = crc (u32)`, `RDX = data (u8/u32/u64)`, output `RAX = new crc (u32)`.
+/// Clobbers ONLY `RAX, RCX, RDX, R10, R11` (preserves `RDI, RSI, R8, R9` and all callee-saved regs).
+
+import x64_asm.*
+
+_crc32_tab_off(ro *Buf, need4 bool) uint uses alloc:
+ while (ro.len & 15) != 0: ro.push_byte(0)
+ off = ro.len
+ t0 word[256]
+ for i..256:
+  c = i
+  for _..8 { c = if (c & 1) != 0: (c >> 1) ^ 0xedb88320 else: c >> 1 }
+  t0[i] = c as word
+  a64_asm.put32(ro, c)
+ if !need4: return off
+ prev word[256]
+ for i..256: prev[i] = t0[i]
+ for _k..3:
+  for i..256:
+   p = prev[i] as uint
+   v = (p >> 8) ^ (t0[p & 0xff] as uint)
+   prev[i] = v as word
+   a64_asm.put32(ro, v)
+ off
+
+_emit_slice4(a *Asm) uses alloc:
+ // Input: EAX = crc ^ word32, R11 = &T0. Output: ECX = updated crc32. Clobbers RAX, RCX, R10.
+ a.movzx8(R10, RAX)
+ a.load_idx(RCX, R11, R10, 2, 3072, 4)
+ a.shr32_i(RAX, 8); a.movzx8(R10, RAX)
+ a.load_idx(R10, R11, R10, 2, 2048, 4); a.xor32(RCX, R10)
+ a.shr32_i(RAX, 8); a.movzx8(R10, RAX)
+ a.load_idx(R10, R11, R10, 2, 1024, 4); a.xor32(RCX, R10)
+ a.shr32_i(RAX, 8)
+ a.load_idx(R10, R11, RAX, 2, 0, 4); a.xor32(RCX, R10)
+
+emit_crc32_thunks(a *Asm, ro *Buf, used uint, rpos *Vec<uint>) uses alloc mem:
+ u8 = (used & (1 << RT_CRC32_8)) != 0
+ u32 = (used & (1 << RT_CRC32_32)) != 0
+ u64 = (used & (1 << RT_CRC32_64)) != 0
+ if !u8 && !u32 && !u64: return
+ tab = _crc32_tab_off(ro, u32 || u64)
+ if u8:
+  rpos[RT_CRC32_8] = a.pos()
+  p = a.lea_rip(R11); a.add_fix(FX_RO, p, tab)
+  a.mov_rr32(RAX, RCX); a.xor32(RCX, RDX); a.movzx8(R10, RCX)
+  a.shr32_i(RAX, 8); a.load_idx(R10, R11, R10, 2, 0, 4)
+  a.xor32(RAX, R10); a.ret_()
+ if u32:
+  rpos[RT_CRC32_32] = a.pos()
+  p = a.lea_rip(R11); a.add_fix(FX_RO, p, tab)
+  a.mov_rr32(RAX, RCX); a.xor32(RAX, RDX)
+  _emit_slice4(a)
+  a.mov_rr32(RAX, RCX); a.ret_()
+ if u64:
+  rpos[RT_CRC32_64] = a.pos()
+  p = a.lea_rip(R11); a.add_fix(FX_RO, p, tab)
+  a.mov_rr32(RAX, RCX); a.xor32(RAX, RDX)
+  _emit_slice4(a)
+  a.shr_i(RDX, 32); a.mov_rr32(RAX, RCX); a.xor32(RAX, RDX)
+  _emit_slice4(a)
+  a.mov_rr32(RAX, RCX); a.ret_()

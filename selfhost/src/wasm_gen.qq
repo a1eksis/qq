@@ -94,14 +94,17 @@ intern_str_desc(g *WGen, s str) uint uses alloc mem:
 need_zero_ro(g *WGen, sz uint):
  if sz > g.zero_ro_sz && sz <= 32: g.zero_ro_sz = sz
 
+_slots(n uint) Vec<uint> uses alloc:
+ v = vec.with_cap<uint>(n); v.grow_fill(n, NO); v
+
 emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool = false) WasmOut uses alloc mem:
  if !is_test && (entry == NO || entry >= sm.fns.len):
   return WasmOut{ok=false err="wasm: missing entry function" data=str.buf_new()}
  g = WGen{
   sm=sm b=str.buf_with_cap(512) ro=str.buf_with_cap(256) ro_map=map.str_new() sdesc_map=map.str_new()
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_slot=vec.with_cap<uint>(sm.fns.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
-  reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=vec.with_cap<uint>(sm.fns.len)
-  rt_imp=vec.with_cap<uint>(RT_COUNT) ext_imp=vec.with_cap<uint>(sm.externs.len) ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=vec.with_cap<uint>(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_slot=_slots(sm.fns.len) ca_off=_slots(sm.const_arrs.len)
+  reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=_slots(sm.fns.len)
+  rt_imp=_slots(RT_COUNT) ext_imp=_slots(sm.externs.len) ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=_slots(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
   imp_trap=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO copy16_fn=NO mcpy_fn=NO mzero_fn=NO
   alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
   release=release unchecked=unchecked is_web=is_web
@@ -110,11 +113,6 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
   ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>()
  }
  g.ro.push_byte(0)
- for _i..sm.fns.len { g.fn_slot.push(NO); g.table_idx.push(NO) }
- for _i..sm.const_arrs.len: g.ca_off.push(NO)
- for _i..sm.iimpls.len: g.vtbl_off.push(NO)
- for _i..wasm_enc.RT_COUNT: g.rt_imp.push(NO)
- for _i..sm.externs.len: g.ext_imp.push(NO)
  // 1. Global layout
  goff = 0
  for gi..sm.globals.len:
@@ -411,6 +409,10 @@ _wrap_body(g *WGen, sec *Buf, restore_at_end bool):
    for i..g.ret_s.len { s = g.ret_s[i]; if s > p: fb.push(bs[p..s]); p = g.ret_e[i] }
    if p < bs.len: fb.push(bs[p..])
  op(&fb, END); put_body(sec, &fb)
+
+grow_locals(g *WGen, n uint) uses alloc:
+ g.loc_ty.grow_fill(n, T_U64); g.loc_nopin.grow_zeros(n); g.loc_used.grow_zeros(n)
+ g.loc_wr.grow_zeros(n); g.loc_rd.grow_zeros(n)
 
 _reset_fn(g *WGen, fid, nslots uint):
  g.cur_fn = fid; g.loc_ty.clear(); g.loc_off.clear(); g.loc_wloc.clear(); g.loc_i32.clear(); g.loc_nopin.clear(); g.loc_used.clear(); g.loc_wr.clear(); g.loc_rd.clear()

@@ -24,14 +24,19 @@ impl Parser<'_> {
         Some((op, value))
     }
 
-    /// After a line break the binding owns exactly one indented expression.
+    /// Braced blocks have newlines but no indentation tokens.
     pub(super) fn parse_assigned_value(&mut self) -> ExprId {
         if !self.eat(&TokKind::Newline) { return self.parse_bound_value(); }
-        if !self.eat(&TokKind::Indent) {
+        let braced = self.brace_depth > 0;
+        let missing = if braced {
+            self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::Else | TokKind::Elif)
+        } else { !self.eat(&TokKind::Indent) };
+        if missing {
             self.diags.error("E016", self.prev_span, "expected indented expression after assignment");
             return self.expr(Expr::Int(0), self.prev_span);
         }
         let value = self.with_delim(false, false, Self::parse_bound_value);
+        if braced { return value; }
         self.skip_nl();
         if !self.eat(&TokKind::Dedent) && !self.at(&TokKind::Eof) {
             self.diags.error("E016", self.cur().span, "expected only one indented expression");

@@ -42,34 +42,31 @@ Reader._avail() str:
 
 _read_buf(file *fs.File, buf *vec.Vec<byte>) uint!read uses io: file.read(buf.as_slice())?
 
-Reader._refill() uint!read uses io alloc:
- if _pos < _end: return _end - _pos
- if _file.len == 0 { _eof = true; return 0 }
- if _eof: return 0
+Reader._refill() uint!read uses io:
+ if _file.len == 0 || _eof: return 0
  _pos = 0; _end = 0
- n = _read_buf(&_file[0], &_buf)?
- if n == 0 { _eof = true; return 0 }
- _end = n
- n
+ _end = _read_buf(&_file[0], &_buf)?
+ _eof = _end == 0
+ _end
 
 /// Reads and consumes a single byte, or returns `none` on EOF.
-Reader.read_byte() ?byte!read uses io alloc:
+Reader.read_byte() ?byte!read uses io:
  if _pos == _end && _refill()? == 0: return none
  b = if _file.len > 0: _buf[_pos] else: _src[_pos]
  _pos++
  b
 
 /// Returns the next unread byte without consuming it, or `none` on EOF.
-Reader.peek_byte() ?byte!read uses io alloc:
+Reader.peek_byte() ?byte!read uses io:
  if _pos == _end && _refill()? == 0: return none
  if _file.len > 0: _buf[_pos] else: _src[_pos]
 
 /// Reads up to `dst.len` bytes into `dst`, returning bytes read (`0` on EOF).
-Reader.read(dst bytes) uint!read uses io alloc:
+Reader.read(dst bytes) uint!read uses io:
  if dst.len == 0: return 0
  if _pos == _end:
   if _file.len > 0 && !_eof && dst.len >= _buf.len:
-   n = (&_file[0]).read(dst)?
+   n = _file[0].read(dst)?
    if n == 0: _eof = true
    return n
   if _refill()? == 0: return 0
@@ -78,37 +75,45 @@ Reader.read(dst bytes) uint!read uses io alloc:
  _pos += take
  take
 
+Reader._refill_for(out *str.Buf, start uint) bool!read uses io:
+ (_refill() !read { out.truncate(start); fail read }) > 0
+
+Reader._append_rest(out *str.Buf, start, left uint) uint!toolong uses alloc:
+ n = _end - _pos
+ if n > left { out.truncate(start); fail toolong }
+ out.push(_avail()); _pos = _end
+ left - n
+
 /// Appends bytes up to and including `delim` (or EOF) into `out`.
 /// Returns `false` on clean EOF with 0 bytes; fails `toolong` without OOM if `max_bytes` is exceeded.
 /// On `toolong`, `out` is restored. Call `skip_until(delim)` to discard the rest of the record.
 Reader.read_until_into(delim byte, out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
- start = out.len; got = 0
- while true:
-  if _pos == _end:
-   n = _refill() !read { out.truncate(start); fail read }
-   if n == 0: return got > 0
+ start = out.len
+ while _pos < _end || _refill_for(out, start)?:
   chunk = _avail()
   if off = str.index_of_byte(chunk, delim):
-   take = off + 1
-   if take > max_bytes || got > max_bytes - take { out.truncate(start); fail toolong }
-   out.push(chunk[..take])
-   _pos += take
+   if off >= max_bytes { out.truncate(start); fail toolong }
+   out.push(chunk[..off + 1]); _pos += off + 1
    return true
-  if chunk.len > max_bytes || got > max_bytes - chunk.len { out.truncate(start); fail toolong }
-  out.push(chunk)
-  got += chunk.len
-  _pos = _end
- false
+  max_bytes = _append_rest(out, start, max_bytes)?
+ out.len > start
 
 /// Appends the next line into `out`, stripping trailing `\n` or `\r\n` (zero alloc when `out` is reused).
 /// Returns `false` on clean EOF; fails `toolong` if raw line bytes exceed `max_bytes`.
 Reader.read_line_into(out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
  start = out.len
- if !read_until_into('\n', out, max_bytes)?: return false
- if out.len > start && out[out.len - 1] == '\n':
-  out.truncate(out.len - 1)
-  if out.len > start && out[out.len - 1] == '\r': out.truncate(out.len - 1)
- true
+ while _pos < _end || _refill_for(out, start)?:
+  chunk = _avail()
+  if off = str.index_of_byte(chunk, '\n'):
+   if off >= max_bytes { out.truncate(start); fail toolong }
+   if off > 0:
+    end = if chunk[off - 1] == '\r': off - 1 else: off
+    out.push(chunk[..end])
+   elif out.len > start && out[out.len - 1] == '\r': out.truncate(out.len - 1)
+   _pos += off + 1
+   return true
+  max_bytes = _append_rest(out, start, max_bytes)?
+ out.len > start
 
 /// Reads the next line as an owned `str.Buf`, or returns `none` on EOF.
 Reader.read_line(max_bytes uint = 1048576) ?str.Buf!read|toolong uses io alloc:
@@ -120,9 +125,7 @@ Reader.read_line(max_bytes uint = 1048576) ?str.Buf!read|toolong uses io alloc:
 Reader.read_exact_into(n uint, out *str.Buf)!read|eof uses io alloc:
  start = out.len; rem = n
  while rem > 0:
-  if _pos == _end:
-   got = _refill() !read { out.truncate(start); fail read }
-   if got == 0 { out.truncate(start); fail eof }
+  if _pos == _end && !_refill_for(out, start)? { out.truncate(start); fail eof }
   chunk = _avail()
   take = if chunk.len < rem: chunk.len else: rem
   out.push(chunk[..take])
@@ -130,18 +133,12 @@ Reader.read_exact_into(n uint, out *str.Buf)!read|eof uses io alloc:
 
 /// Reads all remaining bytes into `out`, failing `toolong` if `max_bytes` is exceeded.
 Reader.read_all_into(out *str.Buf, max_bytes uint = 67108864)!read|toolong uses io alloc:
- start = out.len; got = 0
- while true:
-  if _pos == _end:
-   n = _refill() !read { out.truncate(start); fail read }
-   if n == 0: return
-  chunk = _avail()
-  if chunk.len > max_bytes || got > max_bytes - chunk.len { out.truncate(start); fail toolong }
-  out.push(chunk)
-  got += chunk.len; _pos = _end
+ start = out.len
+ while _pos < _end || _refill_for(out, start)?:
+  max_bytes = _append_rest(out, start, max_bytes)?
 
 /// Skips bytes up to and including `delim` (or EOF), returning total bytes skipped.
-Reader.skip_until(delim byte) uint!read uses io alloc:
+Reader.skip_until(delim byte) uint!read uses io:
  skipped = 0
  while true:
   if _pos == _end && _refill()? == 0: return skipped
@@ -172,7 +169,7 @@ Writer.flush()!write uses io:
  if _file.len == 0: return
  off = 0
  while off < _buf.len:
-  n = (&_file[0]).write(_buf.as_str()[off..]) !write {
+  n = _file[0].write(_buf.as_str()[off..]) !write {
    bytes.copy_within(_buf[..], 0, off, _buf.len - off)
    _buf.truncate(_buf.len - off)
    fail write
@@ -186,7 +183,7 @@ Writer.write_str(s str)!write uses io alloc:
  if _file.len == 0 { _buf.push(s); _written += s.len; return }
  if _buf.len <= _cap && s.len <= _cap - _buf.len { _buf.push(s); _written += s.len; return }
  flush()?
- if s.len >= _cap { (&_file[0]).write_all(s)?; _written += s.len; return }
+ if s.len >= _cap { _file[0].write_all(s)?; _written += s.len; return }
  _buf.push(s); _written += s.len
 
 /// Appends raw bytes `data` to the writer.
@@ -216,12 +213,14 @@ Writer.close() uses io alloc:
 test "bufio in-memory Reader and Writer edge cases":
  r0 = reader_str("")
  assert(r0.eof() && r0.buffered() == 0 && r0.peek_byte()? == none && r0.read_byte()? == none)
- lb = str.buf_new()
+ lb = str.buf_with_cap(3)
  assert(!r0.read_line_into(&lb)? && lb.len == 0)
  r = reader_str("one\r\ntwo\nthree\r\n\nlast")
  assert(!r.eof() && r.buffered() == 21 && (r.peek_byte()? ?? 0) == 'o')
- assert(r.read_line_into(&lb)? && lb.as_str() == "one")
- lb.clear(); assert(r.read_line_into(&lb)? && lb.as_str() == "two")
+ assert(r.read_line_into(&lb, 5)? && lb.as_str() == "one" && lb.cap == 3)
+ lb.clear(); assert(r.read_line_into(&lb, 4)? && lb.as_str() == "two" && lb.cap == 3)
+ prefix = reader_str("\n"); lb.clear(); lb.push("x\r")
+ assert(prefix.read_line_into(&lb, 1)? && lb.as_str() == "x\r")
  l3 = r.read_line()? else trap(); assert(l3.as_str() == "three")
  l4 = r.read_line()? else trap(); assert(l4.as_str() == "")
  l5 = r.read_line()? else trap(); assert(l5.as_str() == "last")
@@ -257,7 +256,7 @@ test "bufio in-memory Reader and Writer edge cases":
 
 test "bufio fs.File round-trip with tiny 3-byte refill, split CRLF, and zero-alloc reuse":
  td = fs.temp_dir_new("qq_bufio_test_")?
- pb = str.buf_new(); pb.push(td.as_str()); pb.push("/sample.txt"); p = pb.as_str()
+ pb = f"{td.as_str()}/sample.txt"; p = pb.as_str()
  if true:
   wf = writer_file(fs.create(p)?, 4)
   wf.write_str("ab\r\ncde\r\n")?
@@ -277,7 +276,7 @@ test "bufio fs.File round-trip with tiny 3-byte refill, split CRLF, and zero-all
   line.clear(); assert(!rf.read_line_into(&line)? && rf.eof())
   assert(line.cap == cap0)
  // Empty file & direct read().
- ep = str.buf_new(); ep.push(td.as_str()); ep.push("/empty.txt")
+ ep = f"{td.as_str()}/empty.txt"
  fs.write_all(ep.as_str(), "")?
  if true:
   re = reader_file(fs.open(ep.as_str())?, 4)

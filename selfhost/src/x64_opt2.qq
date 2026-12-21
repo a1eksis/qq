@@ -1,0 +1,208 @@
+/// Direct x86-64 Pass E:
+/// 1) Inlined leaf call recognition for register coloring (`is_inlined_leaf_call`)
+/// 2) Loop-invariant 64-bit constant hoisting (`rec_hc`, `scan_hc_bin`, `alloc_hc`, `emit_hc_init`, `find_hc`)
+/// 3) Call-free `for` loop bound register pinning (`alloc_loop_bound_reg`)
+/// 4) Simple `while` loop rotation predicate (`can_rot_while`)
+/// 5) Extended `XInsn` peepholes (`peep_ext`)
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
+
+// --- 1. Inlined leaf call check for `x64_reg._scan_e` ---
+expr_uses_r89(sm *Sema, id uint) bool:
+ if id == NO: return false
+ ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if !is_scalar(sm, ei.ty): return true
+ if k in EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT,EK_IDENT: return false
+ if k == EK_UNARY || k == EK_CAST: return expr_uses_r89(sm, ex.b)
+ if k == EK_BINARY: return expr_uses_r89(sm, ex.b) || expr_uses_r89(sm, ex.c)
+ if k == EK_FIELD || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY: return expr_uses_r89(sm, ex.a)
+ if k == EK_INDEX { bt = sm.einfo[ex.a].ty; if ex.flag || sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO || sm.ty_size(ei.ty) > 0x7fffffff: return true; return expr_uses_r89(sm, ex.a) || expr_uses_r89(sm, ex.b) }
+ if k == EK_CALL:
+  if expr_uses_r89(sm, ex.a): return true
+  for i..ex.ival { if expr_uses_r89(sm, sm.ctx.cargs[ex.d + i].val): return true }
+  return false
+ if k == EK_IN:
+  if expr_uses_r89(sm, ex.a): return true
+  for i..ex.c { if expr_uses_r89(sm, sm.ctx.ids[ex.b + i]): return true }
+  return false
+ if k == EK_CHAINED:
+  for i..(ex.d + 1) { if expr_uses_r89(sm, sm.ctx.ids[ex.a + i]): return true }
+  return false
+ if k == EK_TRUST:
+  for i..ex.b { st = sm.ctx.stmts[sm.ctx.ids[ex.a + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
+  return false
+ if k == EK_IF:
+  d = sm.ctx.ifs[ex.a]
+  if expr_uses_r89(sm, d.cond): return true
+  for i..d.th_n { st = sm.ctx.stmts[sm.ctx.ids[d.th_s + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
+  for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if expr_uses_r89(sm, el.cond): return true; for j..el.b_n { st = sm.ctx.stmts[sm.ctx.ids[el.b_s + j]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true } }
+  for i..d.eb_n { st = sm.ctx.stmts[sm.ctx.ids[d.eb_s + i]]; if st.kind != SK_EXPR || expr_uses_r89(sm, st.a): return true }
+  return false
+ true
+
+fn_uses_r89(sm *Sema, fid uint) bool:
+ f = sm.fns[fid]
+ for pi..f.par_n { if !is_scalar(sm, sm.fparams[f.par_s + pi].ty): return true }
+ for k..f.body_n:
+  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]
+  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+  if st.kind == SK_EXPR || (st.kind == SK_RETURN && st.a != NO) { if expr_uses_r89(sm, st.a): return true }
+  elif st.kind == SK_ASSIGN { if expr_uses_r89(sm, st.c): return true }
+  elif st.kind == SK_DECL && st.b != NO { if expr_uses_r89(sm, st.b): return true }
+  elif st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]; if expr_uses_r89(sm, d.cond): return true
+   for j..d.th_n { ts = sm.ctx.stmts[sm.ctx.ids[d.th_s + j]]; e = if ts.kind == SK_EXPR || ts.kind == SK_RETURN: ts.a else: NO; if e != NO && expr_uses_r89(sm, e): return true }
+   for j..d.eb_n { es = sm.ctx.stmts[sm.ctx.ids[d.eb_s + j]]; e = if es.kind == SK_EXPR || es.kind == SK_RETURN: es.a else: NO; if e != NO && expr_uses_r89(sm, e): return true }
+  else: return true
+ false
+
+_scan_hc_e(g *XGen, id uint):
+ if id == NO: return
+ sm = g.sm; ex = sm.ctx.exprs[id]; k = ex.kind
+ if k == EK_UNARY || k == EK_CAST { _scan_hc_e(g, ex.b); return }
+ if k == EK_BINARY { scan_hc_bin(g, ex.a, ex.b, ex.c, sm.einfo[id].ty); _scan_hc_e(g, ex.b); _scan_hc_e(g, ex.c); return }
+ if k == EK_CALL { ci = sm.einfo[ex.a]; if ci.rk == RK_BUILTIN && ci.r1 == BI_UMULH && ex.ival == 2 { for ui..2 { uc = const_u64(sm, sm.ctx.cargs[ex.d + ui].val); if uc.ok: rec_hc(g, uc.v) } }; for i..ex.ival: _scan_hc_e(g, sm.ctx.cargs[ex.d + i].val) }
+
+/// True if call `eid` is guaranteed to be emitted inline with ZERO real `call` instruction.
+/// Returns `(is_inlined, touches_r89)`.
+is_inlined_leaf_call(g *XGen, eid, depth uint) (bool, bool) uses mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ci = sm.einfo[ex.a]
+ if ei.rk == RK_PUSH_FSTR || (ci.rk != RK_FN && ci.rk != RK_METHOD): return (false, false)
+ fid = ci.r1; f = sm.fns[fid]
+ if ci.rk == RK_FN && ex.ival == 1 && f.recv == NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < sm.ctx.mods.len && sm.ctx.mods[f.module].is_std:
+  mn = sm.ctx.mods[f.module].name; pt = sm.fparams[f.par_s].ty
+  if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")): return (true, false)
+ if ex.ival != f.par_n || f.fallible || !is_scalar(sm, f.ret) || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0 || fstr.has_view(sm, ex): return (false, false)
+ is_m = ci.rk == RK_METHOD
+ if !x64_inl.can_inline_fn_at(g, fid, is_m, true, depth > 0): return (false, false)
+ for k..f.body_n:
+  st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]
+  if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+  if st.kind == SK_EXPR || (st.kind == SK_RETURN && st.a != NO) { if !is_call_free(sm, st.a): return (false, false) }
+  elif st.kind == SK_ASSIGN { if !is_call_free(sm, st.c): return (false, false) }
+  elif st.kind == SK_DECL && st.b != NO { if !is_call_free(sm, st.b): return (false, false) }
+  elif st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]; if !is_call_free(sm, d.cond): return (false, false)
+   for j..d.th_n { ts = sm.ctx.stmts[sm.ctx.ids[d.th_s + j]]; e = if ts.kind == SK_EXPR || ts.kind == SK_RETURN: ts.a else: NO; if e == NO || !is_call_free(sm, e): return (false, false) }
+   for j..d.eb_n { es = sm.ctx.stmts[sm.ctx.ids[d.eb_s + j]]; e = if es.kind == SK_EXPR || es.kind == SK_RETURN: es.a else: NO; if e == NO || !is_call_free(sm, e): return (false, false) }
+  else: return (false, false)
+ if depth > 0:
+  for k..f.body_n:
+   st = sm.ctx.stmts[sm.ctx.ids[f.body_s + k]]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+   if st.kind == SK_EXPR || (st.kind == SK_RETURN && st.a != NO): _scan_hc_e(g, st.a)
+   elif st.kind == SK_ASSIGN: _scan_hc_e(g, st.c)
+   elif st.kind == SK_DECL && st.b != NO: _scan_hc_e(g, st.b)
+ (true, fn_uses_r89(sm, fid))
+
+// --- 2. Loop-invariant 64-bit constant hoisting ---
+rec_hc(g *XGen, v uint):
+ if fits_i32(v): return
+ for i..g.hc_n { if g.hc_v[i] == v: return }
+ if g.hc_n < 4 { g.hc_v[g.hc_n] = v; g.hc_r[g.hc_n] = 0; g.hc_n++ }
+
+scan_hc_bin(g *XGen, op, lhs, rhs, ty uint):
+ if g.sm.is_float(ty) || g.sm.is_str_like(ty): return
+ if op in BO_MUL,BO_ADD,BO_SUB,BO_AND,BO_OR,BO_XOR:
+  rc = const_u64(g.sm, rhs); if rc.ok && !fits_i32(rc.v): rec_hc(g, rc.v)
+  if lhs != NO { lc = const_u64(g.sm, lhs); if lc.ok && !fits_i32(lc.v): rec_hc(g, lc.v) }
+  return
+ if (op == BO_DIV || op == BO_REM) && g.sm.tys[ty].kind == K_INT && g.sm.tys[ty].a == 64:
+  rc = const_u64(g.sm, rhs); if !rc.ok || rc.v <= 1: return
+  if g.sm.tys[ty].flag:
+   if rc.v == (1 << 63): return
+   di = rc.v as int; ad = if di < 0: 0 - rc.v else: rc.v
+   if ad > 1 && (ad & (ad - 1)) != 0 { m = magic.magic_i64(ad as int); if m.ok: rec_hc(g, m.magic as uint) }
+  elif (rc.v & (rc.v - 1)) != 0 { m = magic.magic_u64(rc.v); if m.ok: rec_hc(g, m.magic) }
+
+alloc_hc(g *XGen, is_lf, uses_r89 bool):
+ if g.hc_n == 0: return
+ used = 0
+ for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
+ if g.self_reg != 0: used |= 1 << g.self_reg
+ if g.sret_reg != 0: used |= 1 << g.sret_reg
+ cs_pool uint[8] = [RBX, R12, R13, R14, R15, RDI, RSI, 0]
+ cs_n = if g.is_win: 7 else: 5
+ lf_pool uint[4] = [0, 0, 0, 0]; lf_n = 0
+ if is_lf:
+  if !uses_r89 { lf_pool[0] = R8; lf_pool[1] = R9; lf_n = 2 }
+  if !g.is_win { lf_pool[lf_n] = RDI; lf_pool[lf_n + 1] = RSI; lf_n += 2 }
+ for i..g.hc_n:
+  got = 0
+  if is_lf:
+   for k..lf_n { r = lf_pool[k]; if (used & (1 << r)) == 0 { got = r; break } }
+  if got == 0:
+   for k..cs_n:
+    r = cs_pool[k]
+    if (used & (1 << r)) == 0:
+     got = r; fnd = false
+     for s..g.n_saved { if g.saved_regs[s] == r { fnd = true; break } }
+     if !fnd { g.saved_regs[g.n_saved] = r; g.n_saved++ }
+     break
+  if got != 0 { g.hc_r[i] = got as byte; used |= 1 << got }
+
+emit_hc_init(g *XGen) uses alloc:
+ for i..g.hc_n { if g.hc_r[i] != 0: g.a.mov_ri64(g.hc_r[i] as uint, g.hc_v[i]) }
+
+find_hc(g *XGen, v uint) uint:
+ for i..g.hc_n { if g.hc_v[i] == v && g.hc_r[i] != 0: return g.hc_r[i] as uint }
+ 0
+
+// --- 3. Call-free loop bound register pinning (`R8`/`R9` when `!g.uses_r89`) ---
+_stmts_cf_r89(sm *Sema, s, n uint) bool:
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k == SK_EXPR || k == SK_INCDEC { if !is_call_free(sm, st.a): return false }
+  elif k == SK_DECL { if st.b != NO && !is_call_free(sm, st.b): return false }
+  elif k == SK_ASSIGN { if (!sm.sinfo[sm.ctx.ids[s + i]].is_new && !is_call_free(sm, st.a)) || !is_call_free(sm, st.c): return false }
+  elif k == SK_RETURN { if st.a != NO && !is_call_free(sm, st.a): return false }
+  elif k == SK_GUARD { if !is_call_free(sm, st.a) || (st.b == GK_RETURN && st.c != NO && !is_call_free(sm, st.c)): return false }
+  elif k == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if d.has_bind || !is_call_free(sm, d.cond) || !_stmts_cf_r89(sm, d.th_s, d.th_n) || !_stmts_cf_r89(sm, d.eb_s, d.eb_n): return false
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !is_call_free(sm, el.cond) || !_stmts_cf_r89(sm, el.b_s, el.b_n): return false }
+  elif k == SK_WHILE { if st.flag || !is_call_free(sm, st.a) || !_stmts_cf_r89(sm, st.b, st.c): return false }
+  elif k == SK_FOR_RANGE { if !is_call_free(sm, st.a) || !is_call_free(sm, st.b) || !_stmts_cf_r89(sm, st.c, st.d): return false }
+  elif k == SK_TRUST { if !_stmts_cf_r89(sm, st.a, st.b): return false }
+  elif k == SK_BREAK || k == SK_CONT || k == SK_FAIL: _= 0
+  else: return false
+ true
+
+alloc_loop_bound_reg(g *XGen, st Stmt) uint:
+ if g.uses_r89 || (!g.release && st.f > 0) || !_stmts_cf_r89(g.sm, st.c, st.d): return 0
+ used = g.lp_bregs
+ for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
+ if g.self_reg != 0: used |= 1 << g.self_reg
+ if g.sret_reg != 0: used |= 1 << g.sret_reg
+ if g.tco_acc_reg != 0: used |= 1 << g.tco_acc_reg
+ for i..g.hc_n { if g.hc_r[i] != 0: used |= 1 << (g.hc_r[i] as uint) }
+ if (used & (1 << R8)) == 0: return R8
+ if (used & (1 << R9)) == 0: return R9
+ 0
+
+// --- 4. Simple `while` loop rotation predicate ---
+can_rot_while(sm *Sema, cond uint) bool:
+ ex = sm.ctx.exprs[cond]
+ if ex.kind != EK_BINARY || !is_cmp(ex.a): return false
+ lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+ if sm.is_opt(lt) || sm.is_str_like(lt) || sm.is_float(lt) || sm.is_float(rt): return false
+ is_call_free(sm, ex.b) && is_call_free(sm, ex.c) && can_simple(sm, ex.b, lt) && can_simple(sm, ex.c, rt)
+
+// --- 5. Extended post-emit `XInsn` peepholes (called from `x64_icf._opt_fn_impl`) ---
+peep_ext(ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
+ is_tgt = tu as const *byte; chg = false; fl = (1 as uint) << 16
+ for i..m:
+  x = ip[i]; k = x.kind; if k == XI_DEAD || k == XI_PROLOG || k == XI_RAW || k == XI_JTRAP: continue
+  n = i + 1; while n < m && is_tgt[n] == 0 && ip[n].kind == XI_DEAD: n++
+  if n >= m || is_tgt[n] != 0: continue
+  y = ip[n]; yk = y.kind; r1b = 1 << (x.r1 as uint)
+  // `and r, imm8` (0..255) followed by `movzx8 r, r` -> kill redundant movzx8.
+  if k == XI_ALU_RI && (x.sz as uint) == ALU_AND && x.aux >= 0 && x.aux <= 255 && yk == XI_MOVZX8 && y.r1 == x.r1 && y.r2 == x.r1:
+   ip[n].kind = XI_DEAD; ip[n].len = 0; ip[n].mod = 1; chg = true; continue
+  // `xor r1, r1` (`XI_MOV_RI` zero) followed by `mov r2, r1` (r1 dead, flags dead) -> `xor r2, r2`.
+  if k == XI_MOV_RI && x.sz == 1 && yk == XI_MOV_RR && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & (r1b | fl)) == 0:
+   nx = x; nx.r1 = y.r1; nl = xinsn_len(nx)
+   if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; ip[n].kind = XI_DEAD; ip[n].len = 0; ip[n].mod = 1; chg = true; continue }
+  // `movzx8 r, r` after `movzx8 r, s` -> kill second movzx8.
+  if k == XI_MOVZX8 && yk == XI_MOVZX8 && y.r1 == x.r1 && y.r2 == x.r1:
+   ip[n].kind = XI_DEAD; ip[n].len = 0; ip[n].mod = 1; chg = true; continue
+ chg

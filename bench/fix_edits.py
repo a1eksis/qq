@@ -66,6 +66,15 @@ def check(qq, stage0, wd):
             assert (err["code"], err["line"], err["col"]) == ("E010", 1, col), err
             assert run(q, 1, "--compact").startswith(f"p.qq:1:{col} E010 ".encode())
 
+    # Generic expansion preserves field-name locations. Positional errors point at the value.
+    prefix = 'build<T>(v T): _=Box<T>{label="π" value=v '
+    for code, marked in (("E115", "@extra=v"), ("E108", "@value=v"), ("E115", "=@v"), ("E115", "@7")):
+        line = prefix + marked + "}"
+        path.write_text("struct Box<T>: label str, value T\n" + line.replace("@", "") + "\nmain(): build(1)\n")
+        for q in filter(None, (qq, stage0)):
+            err, = report(q, 1)["errors"]
+            assert (err["code"], err["line"], err["col"]) == (code, 2, line.encode().index(b"@") + 1), err
+
     # Both locations point into source bytes, including after non-ASCII text.
     mutate, read = ' _="é漢"; ', ' _="🔥"; _='
     path.write_text('f() uses alloc:\n b=str.buf_new()\n s=b.as_str()\n'
@@ -201,6 +210,13 @@ def check(qq, stage0, wd):
         ("import peer\r\nf() uint: peer.recieve()", "E108", "recieve", "receive"),
         ("enum E: Ready, Done\nf() E: .Raedy", "E107", "Raedy", "Ready"),
         ("enum E: Ready, Done\nf() E: E.Raedy", "E107", "Raedy", "Ready"),
+        ("struct R: count uint\nf() R: R{coutn=3}", "E115", "coutn", "count"),
+        ("struct R<T>: count T\r\nf() R<uint>: {coutn:1}", "E115", "coutn", "count"),
+        ("struct R: cat,car uint\nf() R: R{cap=1}", "E115", "cap", None),
+        ("struct R: count uint\nf(coutn) R: R{=coutn}", "E115", "coutn", None),
+        ("struct R: count uint\nf() R: R{coutn=1 count=2}", "E115", "coutn", None),
+        ("struct R: count uint\nf() R: R{1 coutn=2}", "E115", "coutn", None),
+        ("struct R: n,mat uint\nf() R: R{n=1 max=2}", "E115", "max", "mat"),
         ("struct Rec: count uint\nf(t Rec) uint: t.coutn", "E109", "coutn", "count"),
         ("struct R: n uint\nR.index() uint: n\nf(t R) uint: t.indxe()", "E109", "indxe", "index"),
         ("f(s str) uint: s.lne", "E109", "lne", "len"),

@@ -341,6 +341,7 @@ main():
         """struct Holder: pair (Later,uint)
 struct Grid: rows Row<Later>[2]
 struct Row<T>: pair (T,uint), tail uint
+Row<T>.width(base uint=T.size) uint: base+tail
 enum Message: Pair((Wide,uint),uint), End
 struct Slim: pair (Tiny,byte), tail uint
 struct Later: value uint
@@ -352,6 +353,8 @@ main():
  a,b=h.pair
  assert(Holder.size==16 && a.value==3 && b==7)
  assert(Grid.size==48 && Message.size==40)
+ r=Row<Later>{tail=11 pair=(Later{5},7)}
+ assert(r.width()==19 && r.pair.0.value==5 && r.pair.1==7)
  msg=Message.Pair((Wide{a=5 b=11},13),17)
  assert(read(msg)==46)
  s=Slim{pair=(Tiny{val=23},29) tail=31}

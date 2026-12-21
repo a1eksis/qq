@@ -72,8 +72,8 @@ _u_mul_pow10(a _U128, k uint) ?_U128:
  cur
 
 _pow10_u128(k uint) _U128:
- if k <= 19: _U128{hi=0 lo=_P10[k]}
- else: _u_mul_u64(_U128{hi=0 lo=_P10[19]}, _P10[k - 19]) ?? _U128{}
+ if k <= 19: _U128{lo=_P10[k]}
+ else: _u_mul_u64(_U128{lo=_P10[19]}, _P10[k - 19]) ?? _U128{}
 
 _u_div_u32(a _U128, d uint) (_U128, uint):
  qh = a.hi / d; rh = a.hi % d
@@ -114,7 +114,7 @@ _div10_step(r, d _U128) (uint, _U128):
    dh_b = dh + b0; b1 = ((dh_b < dh) || (hi < dh_b)) as uint
    hi -= dh_b; top -= dt + b1
    dig |= 1 << b
- (dig, _U128{hi=hi lo=lo})
+ (dig, _U128{=hi lo})
 
 _round_mag(q _U128, neg, has_rem bool, cmp_half int, mode Round) ?_U128:
  inc = false
@@ -128,7 +128,7 @@ _round_mag(q _U128, neg, has_rem bool, cmp_half int, mode Round) ?_U128:
  if inc: _u_add(q, _U128{lo=1}) else: q
 
 _make(m _U128, scale byte, neg bool) Decimal:
- Decimal{hi=m.hi lo=m.lo scale=scale negative=(if _u_zero(m): false else: neg)}
+ Decimal{hi=m.hi lo=m.lo =scale negative=(if _u_zero(m): false else: neg)}
 
 _strip_zeros(m _U128, sc byte) (_U128, byte):
  cur = m; s = sc
@@ -144,31 +144,30 @@ zero() Decimal: Decimal{}
 
 /// Creates a `Decimal` from a signed 64-bit integer (handles `i64::MIN`).
 from_int(v int) Decimal:
- if v < 0: Decimal{hi=0 lo=0 - (v as uint) scale=0 negative=true}
- else: Decimal{hi=0 lo=v as uint scale=0 negative=false}
+ if v < 0: Decimal{lo=0 - (v as uint) negative=true}
+ else: Decimal{lo=v as uint}
 
 /// Creates a `Decimal` from an unsigned 64-bit integer.
-from_u64(v uint) Decimal: Decimal{hi=0 lo=v scale=0 negative=false}
+from_u64(v uint) Decimal: Decimal{lo=v}
 
 /// Creates a `Decimal` representing `mant * 10^(-scale)` (`scale` clamped to `MAX_SCALE`).
 from_scaled(mant int, scale byte) Decimal:
- sc = if scale > MAX_SCALE: MAX_SCALE else: scale
- if mant == 0: Decimal{scale=sc}
- elif mant < 0: Decimal{hi=0 lo=0 - (mant as uint) scale=sc negative=true}
- else: Decimal{hi=0 lo=mant as uint scale=sc negative=false}
+ scale min= MAX_SCALE
+ if mant < 0: Decimal{lo=0 - (mant as uint) =scale negative=true}
+ else: Decimal{lo=mant as uint =scale}
 
 Decimal.is_zero() bool: hi == 0 && lo == 0
 Decimal.is_neg() bool: negative && !is_zero()
-Decimal.neg() Decimal: Decimal{hi=hi lo=lo scale=scale negative=(if is_zero(): false else: !negative)}
-Decimal.abs() Decimal: Decimal{hi=hi lo=lo scale=scale negative=false}
+Decimal.neg() Decimal: Decimal{=hi lo scale negative=!is_zero() && !negative}
+Decimal.abs() Decimal: Decimal{=hi lo scale}
 
-/// Removes trailing fractional zeros; normalizes zero to scale `0` and positive sign.
+/// Removes trailing fractional zeros and normalizes zero to scale `0` and positive sign.
 Decimal.normalize() Decimal:
- m, s = _strip_zeros(_U128{hi=hi lo=lo}, scale)
+ m, s = _strip_zeros(_U128{=hi lo}, scale)
  _make(m, s, negative)
 
-/// Allocation-free decimal parsing with an optional sign, fraction and `e`/`E` exponent.
-/// Returns `none` for invalid input or values that cannot fit without rounding.
+/// Allocation-free decimal parsing with optional sign, fraction and `e`/`E` exponent (`+.5`, `1.`, `1.20e-3`).
+/// Preserves scale when possible. Returns `none` for invalid syntax, overflow or values requiring rounding.
 parse(s str) ?Decimal:
  n = s.len
  if n == 0: return none
@@ -183,8 +182,9 @@ parse(s str) ?Decimal:
    has_dig = true
    if seen_dot: frac++
    d = (c - '0') as uint
-   if _u_zero(mant) && d == 0 { i++; continue }
-   if d == 0: tz++
+   // Below this limit appending any digit fits in 64 bits. Defer zeros only beyond it.
+   if mant.hi == 0 && mant.lo < _UMAX / 10: mant.lo = mant.lo * 10 + d
+   elif d == 0: tz++
    else:
     if tz > 0 { mant = _u_mul_pow10(mant, tz as uint)?; tz = 0 }
     mant = _u_mul_u64(mant, 10)?
@@ -202,24 +202,24 @@ parse(s str) ?Decimal:
   if s[i] == '-' { eneg = true; i++ }
   elif s[i] == '+' { i++ }
   if i >= n: return none
-  ehas = false
   while i < n:
    c = s[i]
    if !('0' <= c <= '9'): return none
-   ehas = true
    // No exponent larger than the input length plus MAX_SCALE can cancel the significand's shift.
    if exp <= (n as int) + (MAX_SCALE as int): exp = exp * 10 + ((c - '0') as int)
    i++
-  if !ehas: return none
   if eneg: exp = -exp
+ want_sc = frac - exp
  if _u_zero(mant):
-  sc = frac - exp
-  out_sc = if sc <= 0 || exp > 38 || exp < -38: 0 as byte elif sc > (MAX_SCALE as int): MAX_SCALE else: sc as byte
+  out_sc = if want_sc <= 0 || exp > 38 || exp < -38: 0 as byte elif want_sc > (MAX_SCALE as int): MAX_SCALE else: want_sc as byte
   return Decimal{scale=out_sc}
- e = exp - frac + tz
+ if tz == 0 && 0 <= want_sc <= (MAX_SCALE as int): return _make(mant, want_sc as byte, neg)
+ // The 64-bit prefix may hold zeros that reduce the scale.
+ if mant.hi == 0 && want_sc > 0:
+  while mant.lo % 10 == 0 { mant.lo /= 10; tz++ }
+ e = tz - want_sc
  min_sc = if -e > 0: -e else: 0
  if min_sc > (MAX_SCALE as int): return none
- want_sc = frac - exp
  out_sc = if want_sc > min_sc: want_sc else: min_sc
  if out_sc > (MAX_SCALE as int): out_sc = MAX_SCALE as int
  mul_k = out_sc + e
@@ -235,7 +235,7 @@ Decimal.cmp(b Decimal) int:
  if az: return if b.negative: 1 else: -1
  if bz: return if negative: -1 else: 1
  if negative != b.negative: return if negative: -1 else: 1
- ma = _U128{hi=hi lo=lo}; mb = _U128{hi=b.hi lo=b.lo}; c int = 0
+ ma = _U128{=hi lo}; mb = _U128{hi=b.hi lo=b.lo}; c int = 0
  if scale == b.scale: c = _u_cmp(ma, mb)
  elif scale < b.scale:
   if sa = _u_mul_pow10(ma, (b.scale - scale) as uint): c = _u_cmp(sa, mb)
@@ -252,8 +252,8 @@ Decimal.eq(b Decimal) bool: cmp(b) == 0
 Decimal.rescale(target byte, mode Round = Round.HalfEven) ?Decimal:
  if target > MAX_SCALE || scale > MAX_SCALE: return none
  if is_zero(): return Decimal{scale=target}
- if target == scale: return _make(_U128{hi=hi lo=lo}, target, negative)
- m = _U128{hi=hi lo=lo}
+ if target == scale: return *self
+ m = _U128{=hi lo}
  if target > scale:
   sm = _u_mul_pow10(m, (target - scale) as uint)?
   return _make(sm, target, negative)
@@ -290,7 +290,7 @@ _diff(a, b _U128, sc byte, neg bool) Decimal:
 /// Exact addition returning `none` on 128-bit overflow or invalid scale.
 Decimal.add(b Decimal) ?Decimal:
  if scale > MAX_SCALE || b.scale > MAX_SCALE: return none
- ma = _U128{hi=hi lo=lo}; mb = _U128{hi=b.hi lo=b.lo}; sc = scale
+ ma = _U128{=hi lo}; mb = _U128{hi=b.hi lo=b.lo}; sc = scale
  if scale != b.scale:
   ma, mb, sc = _align_add(ma, scale, mb, b.scale) else {
    if negative == b.negative: return none
@@ -310,10 +310,10 @@ Decimal.add(b Decimal) ?Decimal:
 /// Exact subtraction returning `none` on 128-bit overflow.
 Decimal.sub(b Decimal) ?Decimal:
  if scale == b.scale && scale <= MAX_SCALE && negative == b.negative:
-  return _diff(_U128{hi=hi lo=lo}, _U128{hi=b.hi lo=b.lo}, scale, negative)
+  return _diff(_U128{=hi lo}, _U128{hi=b.hi lo=b.lo}, scale, negative)
  add(b.neg())
 
-/// Exact multiplication returning `none` on 128-bit overflow or scale > `MAX_SCALE`.
+/// Exact multiplication drops trailing fractional zeros when needed to fit. Returns `none` if the result still cannot fit.
 Decimal.mul(b Decimal) ?Decimal:
  ns = (scale as uint) + (b.scale as uint); rn = negative != b.negative
  // Two 64-bit magnitudes always fit a 128-bit product. A valid scale sum also validates both inputs.
@@ -322,7 +322,7 @@ Decimal.mul(b Decimal) ?Decimal:
  if scale > MAX_SCALE || b.scale > MAX_SCALE: return none
  if is_zero() || b.is_zero():
   return Decimal{scale=(if ns > (MAX_SCALE as uint): MAX_SCALE else: ns as byte)}
- ma = _U128{hi=hi lo=lo}; mb = _U128{hi=b.hi lo=b.lo}
+ ma = _U128{=hi lo}; mb = _U128{hi=b.hi lo=b.lo}
  sa = scale; sb = b.scale
  pm = _u_mul(ma, mb)
  if pm == none || ns > (MAX_SCALE as uint):
@@ -352,7 +352,7 @@ Decimal.div(b Decimal, target byte, mode Round = Round.HalfEven) ?Decimal:
  if b.is_zero() || target > MAX_SCALE || scale > MAX_SCALE || b.scale > MAX_SCALE: return none
  if is_zero(): return Decimal{scale=target}
  rn = negative != b.negative
- ma, sa = _strip_zeros(_U128{hi=hi lo=lo}, scale)
+ ma, sa = _strip_zeros(_U128{=hi lo}, scale)
  mb, sb = _strip_zeros(_U128{hi=b.hi lo=b.lo}, b.scale)
  shift = (target as int) + (sb as int) - (sa as int)
  q, r = _u_div(ma, mb)
@@ -380,32 +380,36 @@ Decimal.div(b Decimal, target byte, mode Round = Round.HalfEven) ?Decimal:
  rq = _round_mag(fq, rn, has_rem, ch, mode)?
  _make(rq, target, rn)
 
-/// Appends the exact decimal string into `b` (`-0` normalized to `0`).
+/// Appends plain decimal notation with exactly `scale` fractional digits. Zero has no sign (`-0.00` becomes `0.00`).
 Decimal.write_into(b *str.Buf) uses alloc:
  sc = scale as uint
- if is_zero():
-  if sc == 0 { b.push_byte('0'); return }
-  b.push("0."); for _..sc: b.push_byte('0')
+ if is_neg(): b.push_byte('-')
+ if hi == 0:
+  if sc == 0 { b.push_u64(lo); return }
+  // A power larger than uint puts every digit after the decimal point.
+  p = if sc < _P10.len: _P10[sc] else: 0
+  if p == 0 { b.push("0."); b.push_uint_fmt(lo, sc) }
+  else { b.push_u64(lo / p); b.push_byte('.'); b.push_uint_fmt(lo % p, sc) }
   return
- if negative: b.push_byte('-')
- dig byte[40]; pos = 40; cur = _U128{hi=hi lo=lo}
- while !_u_zero(cur):
+ dig byte[40]; pos = 40; cur = _U128{=hi lo}
+ while cur.hi != 0:
   q, rem = _u_div_u32(cur, 1_000_000_000)
-  cur = q; nz = !_u_zero(cur)
-  for k..9:
-   pos--; dig[pos] = ('0' as uint + (rem % 10)) as byte; rem /= 10
-   if !nz && rem == 0: break
+  cur = q
+  // Force nine digits with a leading 1, overwritten by the next block.
+  _ = str.fmt_u64(1_000_000_000 + rem, dig[..pos])
+  pos -= 9
+ pos -= str.fmt_u64(cur.lo, dig[..pos]).len
  nd = 40 - pos
  if sc == 0: b.push(dig[pos..40] as str)
  elif nd <= sc { b.push("0."); for _..(sc - nd): b.push_byte('0'); b.push(dig[pos..40] as str) }
  else { il = nd - sc; b.push(dig[pos..pos + il] as str); b.push_byte('.'); b.push(dig[pos + il..40] as str) }
 
-/// Formats `self` rounded to `places` decimal places into `b`; returns `false` on overflow.
+/// Appends the value rounded to `places` decimal places. Overflow or invalid scales return `false` and leave `b` unchanged.
 Decimal.write_fixed_into(b *str.Buf, places byte, mode Round = Round.HalfEven) bool uses alloc:
  r = rescale(places, mode) else return false
  r.write_into(b); true
 
-/// Returns an owned exact decimal string representation.
+/// Returns the same plain decimal as `write_into` in an owned buffer.
 Decimal.to_str() str.Buf uses alloc { b = str.buf_with_cap(44); write_into(&b); b }
 
 _deq(d Decimal, want str) bool uses alloc { s = d.to_str(); s.as_str() == want }
@@ -441,6 +445,9 @@ test "decimal exact arithmetic, parsing, rounding modes, and 128-bit range":
  e18 = parse("1000000000000000000") else trap()
  e36 = e18.mul(e18) else trap()
  assert(_deq(e36, "1000000000000000000000000000000000000"))
+ signed_zero = Decimal{negative=true scale=2}
+ clean = signed_zero.rescale(2) else trap()
+ assert(!clean.negative && _deq(clean, "0.00"))
  // Exact division (repeating decimal, exact half tie, large scale shift, div by zero -> none).
  one = from_int(1); thr = from_int(3)
  assert(_deq(one.div(thr, 6, Round.HalfEven) else trap(), "0.333333"))
@@ -450,15 +457,24 @@ test "decimal exact arithmetic, parsing, rounding modes, and 128-bit range":
  assert(_deq(e36.div(e18, 4, Round.HalfEven) else trap(), "1000000000000000000.0000"))
  assert(one.div(zero(), 2) == none)
  // Overflow & invalid parse rejection (never traps).
- huge = Decimal{hi=_UMAX lo=_UMAX scale=0 negative=false}
+ huge = Decimal{hi=_UMAX lo=_UMAX}
  assert(huge.add(one) == none && huge.mul(from_int(2)) == none && huge.rescale(1) == none)
  fb = str.buf_new(); assert(from_scaled(12345, 2).write_fixed_into(&fb, 1, Round.HalfEven) && fb.as_str() == "123.4")
+ assert(!huge.write_fixed_into(&fb, 1) && fb.as_str() == "123.4")
  for bad in ["", "+", "-", ".", "+.", "-.", "1.2.3", "1e", "1e+", "1e-", "1e1.2", " 1", "1 ", "1_000", "abc", "1e39", "1e-39"]:
   assert(parse(bad) == none)
  // A truncated exponent must not cancel the significand's trailing zeros.
  large = str.repeat("0", 1_000_001)
  large[0] = '1'; large.push("e-10000001")
  assert(parse(large.as_str()) == none)
+
+test "decimal word boundaries, padded blocks and exponent cancellation":
+ for text in ["1844674407370955161.0", "1844674407370955161.5", "1844674407370955161.6", "-0.00000000000000000001", "1000000000000000000000000001.000000001"]:
+  value = parse(text) else trap()
+  assert(_deq(value.rescale(value.scale) else trap(), text))
+ tiny = parse("10000000000000000000e-57") else trap()
+ assert(tiny.hi == 0 && tiny.lo == 1 && tiny.scale == MAX_SCALE)
+ assert(parse("10000000000000000000e-58") == none)
 
 test "decimal exact results despite intermediate overflow":
  max64 = Decimal{lo=_UMAX}

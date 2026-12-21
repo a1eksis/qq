@@ -37,6 +37,14 @@ main():
   elif d<45000: 2
   else: 3
  c
+braced(d uint) uint {
+ color uint = // Keep the branch chain in the assignment.
+  if d==0: return 7
+  elif d==1: 5
+  else: 3
+ color
+}
+missing() uint!miss: fail miss
 main():
  x uint =
   shade(58*58)
@@ -48,6 +56,10 @@ main():
   else: 0
  else: x=5
  assert(x==4)
+ assert(braced(0)==7 && braced(1)==5 && braced(2)==3)
+ _=missing() catch {miss: x=
+  9}
+ assert(x==9)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -58,7 +70,11 @@ main():
   1
   2
  c=3
-""", min_count=2, selfhost_strict=True,
+empty() {
+ x =
+ ; y =
+}
+""", min_count=4, selfhost_strict=True,
         must_contain=("expected indented expression", "expected only one indented expression"),
     ),
     Case(

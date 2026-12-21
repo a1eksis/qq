@@ -34,6 +34,7 @@ struct State:
 
 struct LoopEdges: cleanup_depth uint, brk, cont State, has_brk, has_cont, in_index bool
 
+struct CleanupMark: flags, paths uint
 struct SCtx:
  sm *Sema
  fc *chk.FnCtx
@@ -55,6 +56,7 @@ struct SCtx:
  iter_own Vec<safety_index.IterRoot>; match_own Vec<uint>; idx_own Vec<IndexRoot>
  cleanups Vec<Cleanup>
  cl_paths Vec<CPath>
+ saved_flags Vec<byte>; saved_paths Vec<CPath>
  cl_vids Vec<uint>
  ret_snap RetSnap
  owned Vec<OwnedItem>
@@ -82,28 +84,18 @@ state_new(nloc uint) State uses alloc:
  State{flags=vec.zeros<byte>(nloc) live=vec.zeros<byte>(nloc) cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
 
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
- dst.clear(); n = src.len
- if n == 0: return
- if dst.cap < n: dst.reserve(n)
+ assert(!T.has_close)
+ n = src.len
+ if dst.cap < n: dst.reserve(n - dst.len)
  trust { memcpy(dst.ptr as *byte, src.ptr as const *byte, n * T.size); dst.len = n }
 
-state_reset_copy(dst *State, src *State) uses alloc:
- n = src.flags.len
- if n == 0 { if dst.flags.len > 0: dst.flags.clear(); if dst.live.len > 0: dst.live.clear() }
- else:
-  if dst.flags.cap < n { dst.flags.clear(); dst.flags.reserve(n) }
-  trust { memcpy(dst.flags.ptr, src.flags.ptr, n); dst.flags.len = n }
-  if src.live.len > 0 { if dst.live.cap < src.live.len { dst.live.clear(); dst.live.reserve(src.live.len) }; trust { memcpy(dst.live.ptr, src.live.ptr, src.live.len); dst.live.len = src.live.len } } elif dst.live.len > 0: dst.live.clear()
- if src.first.len>0: _copy_pod<drop_field.First>(&dst.first,&src.first) elif dst.first.len>0: dst.first.clear()
- if src.cpaths.len > 0: _copy_pod<CPath>(&dst.cpaths, &src.cpaths) elif dst.cpaths.len > 0: dst.cpaths.clear()
- if src.dpaths.len > 0: _copy_pod<CPath>(&dst.dpaths, &src.dpaths) elif dst.dpaths.len > 0: dst.dpaths.clear()
- if src.borrows.len > 0: _copy_pod<BEdge>(&dst.borrows, &src.borrows) elif dst.borrows.len > 0: dst.borrows.clear()
- if src.pointers.len>0: _copy_pod<Pointer>(&dst.pointers,&src.pointers) elif dst.pointers.len>0: dst.pointers.clear()
- if src.independent.len>0: _copy_pod<Storage>(&dst.independent,&src.independent) elif dst.independent.len>0: dst.independent.clear()
- if src.arena.len > 0: _copy_pod<BEdge>(&dst.arena, &src.arena) elif dst.arena.len > 0: dst.arena.clear()
- if src.glob_alias.len > 0: _copy_pod<BEdge>(&dst.glob_alias, &src.glob_alias) elif dst.glob_alias.len > 0: dst.glob_alias.clear()
- if src.inv_own.len > 0: _copy_pod<Invalidation>(&dst.inv_own, &src.inv_own) elif dst.inv_own.len > 0: dst.inv_own.clear()
- dst.param_views=src.param_views; dst.param_roots=src.param_roots; dst.diverged = src.diverged
+state_reset_copy(dst, src *State) uses alloc:
+ for f in State.fields:
+  if f.type.kind == "struct":
+   a = f.ptr(dst); b = f.ptr(src)
+   if b.len > 0: _copy_pod(a, b)
+   elif a.len > 0: a.clear()
+  else: *f.ptr(dst) = *f.ptr(src)
 
 pop_loop(v *Vec<LoopEdges>) LoopEdges: v.swap_remove(v.len-1)
 
@@ -161,22 +153,7 @@ state_union_chg(dst *State, src *State, source_first bool=false) bool uses alloc
  if dst.cpaths.len>0 && drop_field.join_old(dst,src): ch=true
  for cp in src.cpaths { if drop_field.join_new(dst,cp): ch=true }
  if drop_live.union_live(dst, src): ch = true
- for i..src.pointers.len { if safety_pointer.add_pointer(dst,src.pointers[i]): ch=true }
- if src.borrows.len > 0:
-  for i..src.borrows.len:
-   e = src.borrows[i]
-   if merge_edge(&dst.borrows, e) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
- if src.arena.len > 0:
-  for i..src.arena.len:
-   e = src.arena[i]
-   if state_add_edge(&dst.arena, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
- if src.glob_alias.len > 0:
-  for i..src.glob_alias.len:
-   e = src.glob_alias[i]
-   if state_add_edge(&dst.glob_alias, e.src, e.own) { if e.src < n { dst.flags[e.src] = dst.flags[e.src] | FL_EDGED }; ch = true }
- for i..src.inv_own.len:
-  if src.inv_own[i].own != NO && state_set_inv(dst, i, src.inv_own[i], false, source_first): ch = true
- ch
+ safety_arena.join_refs(dst,src,source_first) || ch
 
 state_edge_union(dst *State, has *bool, src *State) uses alloc:
  if !*has { *has = true; state_reset_copy(dst, src) }
@@ -301,11 +278,20 @@ state_revive_path(sc *SCtx, st *State, vid uint, path str):
    if !(cp.vid == vid && path_covers(path, sc.cp_strs[cp.pid])) { st.cpaths[w] = cp; w++ }
   st.cpaths.truncate(w)
 
-save_rd(st *State) Vec<byte> uses alloc { r = vec.with_cap<byte>(st.flags.len); for i..st.flags.len { r.push(st.flags[i] & FL_RD) }; r }
-restore_rd(st *State, saved *Vec<byte>) { n = if st.flags.len < saved.len: st.flags.len else: saved.len; for i..n { st.flags[i] = (st.flags[i] & (~FL_RD)) | saved[i] } }
+// Nested blocks share storage. Only the cleanup bits of each flag are scoped.
+save_rd(sc *SCtx, st *State) CleanupMark uses alloc:
+ m = CleanupMark{flags=sc.saved_flags.len paths=sc.saved_paths.len}
+ sc.saved_flags.extend_slice(st.flags[..])
+ sc.saved_paths.extend_slice(st.dpaths[..])
+ m
+restore_rd(sc *SCtx, st *State, m CleanupMark) uses alloc:
+ n = st.flags.len; n min= sc.saved_flags.len - m.flags
+ for i..n: st.flags[i] = (st.flags[i] & ~FL_RD) | (sc.saved_flags[m.flags + i] & FL_RD)
+ st.dpaths.clear()
+ st.dpaths.extend_slice(sc.saved_paths[m.paths..])
+ sc.saved_flags.truncate(m.flags)
+ sc.saved_paths.truncate(m.paths)
 has_any_rd(st *State) bool { if st.dpaths.len > 0 { return true }; for i..st.flags.len { if (st.flags[i] & FL_RD) != 0 { return true } }; false }
-save_dp(st *State) Vec<CPath> uses alloc { r = vec.with_cap<CPath>(st.dpaths.len); for i..st.dpaths.len { r.push(st.dpaths[i]) }; r }
-restore_dp(st *State, saved *Vec<CPath>) uses alloc { st.dpaths.clear(); for i..saved.len { st.dpaths.push(saved[i]) } }
 
 saturate_state(sc *SCtx, st *State) uses alloc:
  st.independent.clear()
@@ -380,18 +366,15 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
  _invalidate_field(sc,st,v,NO,key,fi,ln,col,field,index=index)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=NO) uses alloc mem io:
- if key==(target|(1<<30)) && sc.splits.named.len>0 && sc.sm.einfo[target].rk==RK_LOCAL: sc.splits.forget(sc.sm.einfo[target].r1)
- if st.dpaths.len>0 && key==(target|(1<<30)): safety_defer.check_defer_write(sc,st,target,fi,ln,col)
- if sc.sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target):
+ sm=sc.sm; store=key==(target|(1<<30))
+ if store && sc.splits.named.len>0 && sm.einfo[target].rk==RK_LOCAL: sc.splits.forget(sm.einfo[target].r1)
+ if store && st.dpaths.len>0: safety_defer.check_defer_write(sc,st,target,fi,ln,col)
+ if !store && (sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target)):
   safety_pointee.affect_pointers(sc,st,target,key,fi,ln,col,"")
- if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
+ if st.arena.len>0 && safety_field.mutates_storage(sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
- sm = sc.sm; cur = target; derefed = false; via_idx = false
- if sc.iter_own.len>0 && key==(target|(1<<30)):
-  ex=&sm.ctx.exprs[target]
-  if ex.kind==EK_DEREF: via=sm.einfo[ex.a].ty
-  elif ex.kind==EK_INDEX && st.pointers.len>0: safety_index.check_iter_alias(sc,st,ex.a,key,fi,ln,col)
- index=if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: safety_index.reserved_slot(sc,st,target,key) else: 0
+ cur=target; derefed=false; via_idx=false; index=0
+ if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: index,via=safety_index.reserved_slot(sc,st,target,via,key,fi,ln,col)
  root,field=safety_field.write_slot(sc,st,target,key)
  if field!=0 { _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index); return }
  while cur != NO && cur < sm.ctx.exprs.len:
@@ -416,23 +399,30 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
   elif k == EK_INDEX:
    bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
    if bk == K_PTR || bk == K_SLICE || bk == K_BYTES: derefed = true
-   via_idx = true; cur = ex.a
+   cur = ex.a
+   if !store || !safety_pointer.shared_views(sc,ei.ty): via_idx=true
   elif k == EK_CAST: cur = ex.b
   elif k == EK_ADDROF: cur = ex.a
-  elif k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { fv = sm.ctx.lfields[eb + i].val; if contains_mut_ptr0(sm, sm.einfo[fv].ty) { invalidate_target(sc, st, fv, key, fi, ln, col) } }; return }
-  elif k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { ev = sm.ctx.ids[ea + i]; if contains_mut_ptr0(sm, sm.einfo[ev].ty) { invalidate_target(sc, st, ev, key, fi, ln, col) } }; return }
+  elif k in EK_STRUCT,EK_ARRAY:
+   start,n=if k==EK_STRUCT: (ex.b,ex.c) else: (ex.a,ex.b)
+   for i..n:
+    item=if k==EK_STRUCT: sm.ctx.lfields[start+i].val else: sm.ctx.ids[start+i]
+    if contains_mut_ptr0(sm,sm.einfo[item].ty): invalidate_target(sc,st,item,key,fi,ln,col)
+   return
   else:
-   guard=if key==(target|(1<<30)): safety_defer.guard_receiver(sm,cur) else: safety_index.offset_local(sm,cur,via)
+   guard=if store: safety_defer.guard_receiver(sm,cur) else: safety_index.offset_local(sm,cur,via)
    safety_field.invalidate_param_views(st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
    for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
    return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
  if st.arena.len == 0: return
- owns = vec.new<uint>(); safety_borrow.collect_place_owners(sc, target, st, &owns)
- ow = safety_borrow.expr_owners(sc, target, st)
- for i..ow.b.len: push_u_uniq(&owns, ow.b[i])
- for i..owns.len: invalidate_arena_owner(st, owns[i], fi, ln, col)
+ ow = safety_borrow.scratch_owners(sc, target, st)
+ // Use the spare arena list to keep place roots first in diagnostics.
+ roots = &ow.a; roots.clear()
+ safety_borrow.collect_place_owners(sc, target, st, roots)
+ for i..ow.b.len: push_u_uniq(roots, ow.b[i])
+ for i..roots.len: invalidate_arena_owner(st, roots[i], fi, ln, col)
 
 _tail_globals(sc *SCtx, s, n uint, st *State, out *Vec<uint>) uses alloc:
  if n == 0: return

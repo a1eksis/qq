@@ -1,4 +1,5 @@
 //! E132 checks across independent operands of a call, record or array.
+mod fields;
 mod mutations;
 
 use super::collect::Checker;
@@ -333,66 +334,6 @@ impl Checker<'_> {
         true
     }
 
-    // Keep the field of an inline array through slicing and conversion to str.
-    // A stored pointer or slice, even in a sibling field, can refer back to it.
-    fn inline_arg(&self, arena: &Arena, sc: &SCtx, mut id: ExprId) -> Option<(VarId, usize, bool)> {
-        if let Expr::Cast { inner, .. } = *arena.get_expr(id).0 && self.is_ty(id, |t| matches!(t, Ty::Str)) {
-            id = inner;
-        }
-        let (field, view) = match *arena.get_expr(id).0 {
-            Expr::Slice { base, .. } => (base, true),
-            Expr::AddrOf(place) => (place, false),
-            _ => (id, true), // Implicit array-to-slice conversion.
-        };
-        let ty = self.expr_ty[field.0 as usize];
-        if ty == NO_TY || view && !matches!(self.types.get(ty), Ty::Array { .. }) { return None; }
-        let elem = match self.vec_buf_elem(ty) {
-            Some((_, false, elem)) => elem,
-            _ => ty,
-        };
-        if elem == NO_TY || super::safety_util::is_escape_ty(&self.types, elem, &mut Vec::new()) { return None; }
-        match *self.expr_res.get(&field)? {
-            ExprRes::SelfField(_, slot) => Some((sc.self_vid?, slot, view)),
-            ExprRes::FieldAccess(_, slot) => {
-                let Expr::Field { base, .. } = *arena.get_expr(field).0 else { return None };
-                let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
-                Some((sc.lookup(name)?, slot, view))
-            }
-            _ => None,
-        }
-    }
-
-    // Only relax the conflict between these operands, never the mutation checks.
-    fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &mut SCtx, id: ExprId, i: usize, j: usize) -> bool {
-        let Some(ExprRes::Fn(fid)) = self.expr_res.get(&id) else { return false };
-        let sig = &self.fns[fid.0 as usize];
-        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
-        let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
-        let f = fid.0 as usize;
-        let no_escape = sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
-        let inline = |arg: &CallArg| self.inline_arg(arena, sc, arg.value);
-        if no_escape && let (Some((a, x, left_view)), Some((b, y, right_view))) = (args.get(i).and_then(inline), args.get(j).and_then(inline)) {
-            return (left_view || right_view) && a == b && x != y;
-        }
-        if no_escape && sig.params.len() == 3 && self.three_slices(arena, sc, args) { return true; }
-        let part = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, args.len() == 2);
-        if no_escape && let (Some(x), Some(y)) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
-            if !sc.splits.named.is_empty() { sc.auto.proof_uses += 1; }
-            return x.separate(y);
-        }
-        let field = |idx| {
-            let arg: &CallArg = args.get(idx)?;
-            let ty = self.expr_ty[arg.value.0 as usize];
-            if ty == NO_TY { return None; }
-            let Ty::Ptr {inner, ..} = *self.types.get(ty) else { return None };
-            // Distinct inline addresses need not imply distinct stored pointers.
-            if super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), inner, &mut Vec::new()) { return None; }
-            let ExprRes::Local(name) = self.expr_res.get(&arg.value)? else { return None };
-            sc.lookup(name)
-        };
-        matches!((field(i), field(j)), (Some(a), Some(b)) if st.separate_storage(a, b, false))
-    }
-
     // An unqualified method call is recorded as Fn with no receiver expression.
     // Keep its self borrow in the same group as an explicit method receiver.
     pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(PlaceBorrow, bool)> {
@@ -404,9 +345,25 @@ impl Checker<'_> {
         Some(((format!("#{vid}"), "self".into(), String::new(), sum.mutates_receiver(f)), arena_slot))
     }
 
+    fn push_recv_borrows(&self, (arena, sum, st): Inputs<'_>, r: ExprId, rm: bool, sc: &SCtx, out: &mut Vec<PlaceBorrow>) {
+        let before = out.len();
+        self.push_keys(arena, r, rm, sc, st, out);
+        let mut bs = FxSet::default();
+        if !self.independent_receiver(arena, r, sc, st) { self.collect_ptr_borrows(arena, r, sc, st, &mut bs); }
+        if out.len() == before && bs.is_empty() { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
+        // Mutating an owned vector of immutable views reads at most their backing data.
+        let ty = self.expr_ty[r.0 as usize];
+        let shared = rm && !bs.is_empty() && self.is_local_expr(r) && ty != NO_TY
+            && matches!(self.vec_buf_elem(ty), Some((_, false, elem)) if self.shared_views(sum, elem));
+        for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), rm && !shared)); }
+        let mut gs = FxSet::default();
+        self.expr_globals(arena, r, sc, st, &mut gs);
+        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm)); }
+    }
+
     fn alias_operand(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, receiver: bool, arena_slot: bool) -> Operand {
         let mut arg = Operand { arena_slot, ..Operand::default() };
-        if receiver { self.push_recv_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
+        if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
         else { self.push_arg_borrows(arena, id, mutable, sum, sc, st, &mut arg.borrows); }
         arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {

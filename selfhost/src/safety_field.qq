@@ -76,6 +76,9 @@ scalar_storage(sm *Sema,ty uint,rows bool=false) bool:
  if elem==NO || elem==T_ERR: return false
  (sm.tys[elem].kind in K_INT,K_BOOL,K_FLOAT) || (rows && _flat_record(sm,elem,false))
 
+_allocation_view(e BEdge,src,n uint) bool:
+ e.own==src && e.field!=0 && e.field!=safety_cursor.VIEW && !param_vec(e.field) && e.src<n
+
 // A move to a fresh local preserves the allocation. Leave all other borrows
 // attached to the source so consume_place invalidates them.
 move_views(sc *SCtx,st *State,id,dst,ty uint):
@@ -83,7 +86,36 @@ move_views(sc *SCtx,st *State,id,dst,ty uint):
  if ei.rk!=RK_LOCAL || ei.ty!=ty || dst>=st.flags.len: return
  for i..st.borrows.len:
   e=st.borrows[i]
-  if e.own==ei.r1 && e.field!=0 && e.field!=safety_cursor.VIEW && !param_vec(e.field) && e.src<st.flags.len: st.borrows[i].own=dst
+  if _allocation_view(e,ei.r1,st.flags.len): st.borrows[i].own=dst
+
+_move_local(sc *SCtx,st *State,v uint) bool:
+ v<sc.is_param.len && sc.is_param[v]==0 && v<st.live.len && st.live[v]!=0 && (st.flags[v]&FL_EDGED)==0
+
+_single_view(st *State,v,src uint) bool:
+ if v<st.inv_own.len && st.inv_own[v].own!=NO: return false
+ for e in st.borrows { if e.src==v && e.own!=src: return false }
+ for e in st.arena { if e.src==v: return false }
+ for e in st.glob_alias { if e.src==v: return false }
+ true
+
+// Hold only views of the incoming allocation across both invalidations.
+// Addresses into the old binding and views with multiple origins stay put.
+assign_views(sc *SCtx,st *State,id,target uint,fresh bool,moved *Vec<BEdge>) uses alloc:
+ sm=sc.sm; src=sm.einfo[id]; dst=sm.einfo[target]
+ if fresh { move_views(sc,st,id,dst.r1,dst.ty); return }
+ if src.rk!=RK_LOCAL || src.ty!=dst.ty || src.r1==dst.r1 || sm.ctx.exprs[id].kind!=EK_IDENT: return
+ if !_move_local(sc,st,src.r1) || !_move_local(sc,st,dst.r1): return
+ if st.live[src.r1]!=drop_live.LV_LIVE || !isolated_storage(sm,src.ty): return
+ w=0
+ for i..st.borrows.len:
+  e=st.borrows[i]
+  if _allocation_view(e,src.r1,st.flags.len) && _single_view(st,e.src,src.r1):
+   e.own=dst.r1
+   moved.push(e)
+  else:
+   if w!=i: st.borrows[w]=e
+   w++
+ st.borrows.truncate(w)
 
 borrow(sc *SCtx,st *State,val,own uint) uint uses alloc:
  sm=sc.sm; ex=sm.ctx.exprs[val]; id=NO

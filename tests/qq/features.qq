@@ -82,6 +82,22 @@ test "named arguments run once in source order":
  assert(_join(n _step(&n))==45)
  assert(n*10+_step(&n)==56)
 
+_masked_pair(x uint) uint: (x>>128)^(x<<0xffff_ffff_ffff_ffc0)
+
+_wide_pair(x word) word: (x>>(33 as uint))|(x<<(0xffff_ffff_ffff_ffff as uint))
+
+test "wrapping shift counts preserve the two original shifts":
+ assert(_masked_pair(0x1234)==0)
+ assert(_wide_pair(0xdead1234)==0)
+
+test "byte loads preserve lane order and index effects":
+ b byte[5]=[0,0x81,0xfe,0xba,0x76]
+ v=((b[4] as uint)<<24)|b[1]|((b[3] as uint)<<16)|((b[2] as uint)<<8)
+ assert(v==0x76bafe81)
+ n=0
+ w=b[_step(&n)]|((b[_step(&n)] as uint)<<8)|((b[_step(&n)] as uint)<<16)|((b[_step(&n)] as uint)<<24)
+ assert(n==4&&w==v)
+
 state_code(s State):
  match s:
   .empty: 0
@@ -329,3 +345,25 @@ test "recursive calls keep borrowed objects alive":
  assert(_previous_frame(&x, 2) == 1)
  assert(_previous_argument(&x, 2, 0) == 2)
  assert(!_reused_frame(&x, 2))
+
+test "a view follows a buffer into a reused local":
+ for i..2:
+  pending=str.repeat("ready",1)
+  ready=str.repeat("old",1)
+  message=pending.as_str()
+  if i==0: drop_val(&ready)
+  ready=pending
+  pending=str.repeat("next",1)
+  assert(message=="ready" && ready.as_str()==message && pending.as_str()=="next")
+
+_take_f32(s str.Buf, x f32) f32 uses alloc:
+ assert(s.as_str()=="job")
+ x
+
+test "format a widened f32 from a call that conditionally consumes a buffer":
+ for take in [true,false]:
+  input=str.repeat("job",1)
+  out=str.buf_new()
+  if take: out.push(f"{_take_f32(input,1.375)}")
+  else: out.push(input.as_str())
+  assert(out.as_str()==(if take: "1.375" else: "job"))

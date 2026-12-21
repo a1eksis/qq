@@ -86,6 +86,16 @@ _fresh_base(sm *Sema, base uint, storage bool, length bool=false) bool:
   return v != NO && _fresh_constructor(sm, v, if length && n==1: fid else: NO)
  false
 
+// Interpolation borrows the buffer until push_buf has copied it.
+plan_part(sc *SCtx, pe uint) uses alloc mem:
+ sm = sc.sm; ex = sm.ctx.exprs[pe]
+ base = if ex.kind == EK_ADDROF: ex.a else: pe
+ if !sc.sum.is_owning_expr(sm, base): return
+ if sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 != 0: return
+ storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
+ if _fresh_base(sm, base, storage):
+  note_temp(sc, base, sc.in_trust, false, true)
+
 _length_tail(sc *SCtx, s,n uint) uses alloc mem io:
  if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
  ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]

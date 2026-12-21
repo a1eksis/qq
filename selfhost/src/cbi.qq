@@ -335,6 +335,7 @@ emit_fstr(g *CGen, ex ast.Expr, ei ExprInfo) uses alloc mem:
  if ei.r2 != ast.NO: g.clean.push(Cleanup{is_use=true lid=ast.NO s=g.tmp cfid=ei.r2})
  tm = next_tmp(g); bts = cgen.cty(g, g.sm.fns[ei.r1].ret)
  w(g, bts); wb(g, ' '); w_tm(g, tm); w(g, "=qqf_"); wu(g, ei.r1); wb(g, '('); wu(g, est); w(g, "ULL);\n")
+ cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]
   m = g.eb.len
@@ -357,6 +358,7 @@ emit_fstr(g *CGen, ex ast.Expr, ei ExprInfo) uses alloc mem:
    code = fstr.parse_fspec(g.sm.ctx.strs[ex.b + i])
    if (code & 0x10000) != 0 { wb(g, ','); wu(g, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty))); w(g, "ULL") }
   w(g, ");\n")
+  if g.clean.len > cb { cbody.emit_cleanups(g, cb); g.clean.len = cb }
  if ei.r2 != ast.NO && ei.r3 == 0: g.clean.len--
  if ei.ty == T_STR { ew(g, "(qqt_str){"); ew_tm(g, tm); ew(g, ".qqm_ptr,"); ew_tm(g, tm); ew(g, ".qqm_len}") }
  else: ew_tm(g, tm)
@@ -369,8 +371,10 @@ _emit_push_fstr(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  else:
   base = g.sm.ctx.exprs[ex.a].a; bt = g.sm.einfo[base].ty; m = g.eb.len
   if g.sm.is_ptr(bt) { cval.emit_expr(g, base); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=("); w(g, bts); w(g, "*)("); eb_flush(g, m); w(g, ");\n") }
-  elif is_addr(g, base) { cval.emit_lval(g, base); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n") }
-  else { cval.emit_expr(g, base); rtm = next_tmp(g); w(g, bts); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, m); wb(g, ';'); w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&"); w_tm(g, rtm); w(g, ";\n") }
+  else:
+   // Mutate the same buffer that cleanup will close, even if push grows it.
+   cval.emit_base(g, base, g.sm.ctx.exprs[base].kind != ast.EK_FSTR)
+   w(g, bts); w(g, " *"); w_tm(g, rp_tm); w(g, "=&("); eb_flush(g, m); w(g, ");\n")
  if ei.r4 == 2:
   m = g.eb.len; emit_fstr(g, fex, fei); tb_n = g.eb.len - m
   w(g, "qqf_"); wu(g, ei.r2); wb(g, '('); w_tm(g, rp_tm); w(g, ",&"); eb_span_w(g, m, tb_n); w(g, ");qqf_"); wu(g, ei.r3); w(g, "(&"); eb_span_w(g, m, tb_n); w(g, ");\n")

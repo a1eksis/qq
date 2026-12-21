@@ -1,5 +1,26 @@
-/// Versioned, single-diagnostic edits for the active in-memory document.
+/// Diagnostic links and versioned edits for the active in-memory document.
 import ast.*
+
+supports_related(params str) bool:
+ caps=json.obj_get(params,"capabilities") else return false
+ doc=json.obj_get(caps,"textDocument") else return false
+ publish=json.obj_get(doc,"publishDiagnostics") else return false
+ (json.obj_get(publish,"relatedInformation") ?? "")=="true"
+
+push_range(sb *Buf,row,col,end uint) uses alloc:
+ sb.push(f"{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{end}}}}}")
+
+push_mutation(sb *Buf,uri,text str,li const *sigs.LineIdx,m SourceLoc) uses alloc mem:
+ if m.file!=0 || m.line==0 || m.line>li.nlines || m.col==0: return
+ site=Diag{line=m.line col=m.col}
+ cols=lsp.Columns{}
+ row,col,end=lsp.diag_range(text,li,&site,&cols)
+ if col==end: return
+ sb.push(",\"relatedInformation\":[{\"location\":{\"uri\":")
+ json.push_str(sb,uri)
+ sb.push(",\"range\":")
+ push_range(sb,row,col,end)
+ sb.push("},\"message\":\"Borrow invalidated here\"}]")
 
 supported(params str) bool:
  caps=json.obj_get(params,"capabilities") else return false
@@ -41,7 +62,9 @@ _title(sb *Buf,d const *Diag):
  sb.push(d.fix_arg)
 
 _edit(sb *Buf,row,col,end uint,text str):
- sb.push(f"{{\"range\":{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{end}}}}},\"newText\":")
+ sb.push("{\"range\":")
+ push_range(sb,row,col,end)
+ sb.push(",\"newText\":")
  json.push_str(sb,text); sb.push_byte('}')
 
 render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params str) uses alloc mem:
@@ -67,8 +90,8 @@ render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params 
   tmp.clear(); _title(&tmp,d)
   sb.push("{\"title\":"); json.push_str(sb,tmp.as_str())
   sb.push(",\"kind\":\"quickfix\",\"diagnostics\":[")
-  count=0; lsp.push_lsp_diag(sb,&count,ln,ch,end,d.code,d.msg)
-  sb.push("],\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":")
+  count=0; lsp.begin_diag(sb,&count,ln,ch,end,d.code,d.msg)
+  sb.push("}],\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":")
   json.push_str(sb,uri)
   sb.push(f",\"version\":{version}}},\"edits\":[")
   if d.suggest_end>0: _edit(sb,ln,ch,end,d.fix_arg)

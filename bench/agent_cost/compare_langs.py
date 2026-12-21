@@ -19,7 +19,7 @@ TASK_ARGS = {
     "06_cli_filter": ["WARN", "25000"],
 }
 
-# Standalone single-function `tot` calibration snippets (source-token-only for ilo; ilo compiler not installed).
+# Standalone single-function `tot` snippets for source-token calibration.
 TOT_CALIBRATION = [
     ("qq (inferred ret)", "tot(p,q,r f64){s=p*q;t=s*r;s+t}"),
     ("qq (explicit ret)", "tot(p,q,r f64) f64{s=p*q;t=s*r;s+t}"),
@@ -80,8 +80,8 @@ def timed_run(cmd, cwd=None, env=None, runs=5, warmup=1):
         text = r.stdout.decode("utf-8").strip()
         if out is None:
             out = text
-        else:
-            assert text == out, (cmd, out, text)
+        elif text != out:
+            raise ValueError(f"stdout changed across runs of {cmd!r} from {out!r} to {text!r}")
     return statistics.median(times_ms), out
 
 
@@ -134,11 +134,9 @@ def check_qq_task(qq_bin, src_path, env):
     if r_safe.returncode != 0:
         raise RuntimeError(f"qq safety failed on {src_path}:\n{r_safe.stdout}\n{r_safe.stderr}")
     safe = json.loads(r_safe.stdout)
-    assert safe.get("ok") is True, (src_path, safe)
-    assert safe.get("root_unsafe_blocks") == 0, (src_path, safe)
-    assert safe.get("root_uses_mem") == 0, (src_path, safe)
-    assert safe.get("ownership_errors") == 0, (src_path, safe)
-    assert safe.get("possible_leaks") == 0, (src_path, safe)
+    required_zero = ("root_unsafe_blocks", "root_uses_mem", "ownership_errors", "possible_leaks")
+    if safe.get("ok") is not True or any(safe.get(k) != 0 for k in required_zero):
+        raise ValueError(f"{src_path} failed the benchmark safety checks with {safe!r}")
     return safe
 
 
@@ -216,8 +214,8 @@ def run_suite(qq_bin, compile_runs, exec_runs, warmup):
                 nonlocal expected_out
                 if expected_out is None:
                     expected_out = out_text
-                else:
-                    assert out_text == expected_out, (t, key, expected_out, out_text)
+                elif out_text != expected_out:
+                    raise ValueError(f"{t} {key} printed {out_text!r}, expected {expected_out!r}")
                 st = src_stats[t][src_lang]
                 tk = toks[f"{t}:{src_lang}"] if toks else {"o200k": None, "cl100k": None}
                 row["langs"][key] = {
@@ -328,18 +326,18 @@ def render_markdown(report):
     m = report["meta"]
     lines = []
     ver = m["qq"].split()[-1] if m.get("qq") else "unknown"
-    lines.append(f"# Multi-Language Agent & Systems Benchmark Results (`qq v{ver}`)")
+    lines.append(f"# Shared-task source and runtime (`qq v{ver}`)")
     lines.append("")
-    lines.append(
-        f"Measured on `{m['platform']}` with `{m['qq']}`, `{m['clang']}`, `{m['rustc']}`, `{m['go']}`, `{m['python3']}`, and `{m['tokenizer']}` (`compile_runs={m['compile_runs']}`, `exec_runs={m['exec_runs']}`, `warmup={m['warmup']}`). Every `qq` task passes `qq d` (differential compiled vs interpreter test) and `qq safety --json` (`ok: true`, `root_unsafe_blocks: 0`, `root_uses_mem: 0`, `ownership_errors: 0`, `possible_leaks: 0`), and every language emits byte-identical stdout per task."
-    )
+    tools = ", ".join(f"`{m[k]}`" for k in ("qq", "clang", "rustc", "go", "python3") if m[k])
+    lines.append(f"Measured on `{m['platform']}` with {tools}. Tokenizer `{m['tokenizer']}`. Runs per task use `compile_runs={m['compile_runs']}`, `exec_runs={m['exec_runs']}`, `warmup={m['warmup']}`.")
     lines.append("")
-    lines.append("Notes on methodology: (1) Every `.qq` file includes an inline `test` block inside the file; Table 1 and Table 2 report BOTH full `.qq` tokens (including `test`) AND fair code-only `.qq` tokens (excluding top-level `test` blocks, matching C/Rust/Go/Python which omit tests). (2) `qq aarch64` (`qq build -t aarch64 --release`) keeps runtime bounds checks ON and invokes zero external compiler/linker/codesign tools; `qq native` compiles emitted C11 via `clang -O3`. (3) Go uses its default prebuilt stdlib cache (`GOCACHE`) while compiling user code cold to a fresh binary, matching prebuilt libc/`libstd` in C/Rust. (4) All languages use their idiomatic standard libraries (`std/str`, `std/json`, `std/bytes` in `qq`; `encoding/json` & `hash/crc32` in Go; `json` & `zlib.crc32` in Python; zero-dependency stdlib in Rust and C where no JSON/CRC32 stdlib module ships). (5) `ilo` is included ONLY as a source-token calibration on the verbatim `tot` function from `ilo-lang/ilo`'s README because the `ilo` compiler is not installed locally.")
+    lines.append("Tables 1 and 2 count both full `.qq` files and code excluding top-level `test` blocks. The benchmark builds qq with `-t aarch64 --release` and `-t native -O3 --release`. Each build writes a fresh binary. Compiler caches remain enabled where configured. The benchmark compares decoded stdout after trimming surrounding whitespace.")
     lines.append("")
 
     # Table 1: Aggregate source compactness
     langs_src = [("qq_a64", "`qq` (incl. `test`)"), ("python", "`Python 3`"), ("rust", "`Rust`"), ("go", "`Go`"), ("c", "`C`")]
-    lines.append("## 1. Source Token & Size Totals Across All 7 Tasks")
+    count = len(report["tasks"])
+    lines.append(f"## 1. Source Token & Size Totals Across {count} {'Task' if count == 1 else 'Tasks'}")
     lines.append("")
     lines.append("| Language | Total `o200k_base` | Total `cl100k_base` | Total Chars | Total LOC | `o200k` vs `qq` (code-only) |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
@@ -376,7 +374,7 @@ def render_markdown(report):
     # Table 2: Per-task o200k_base & cl100k_base tokens
     lines.append("## 2. Per-Task Token Counts (`o200k_base` / `cl100k_base`)")
     lines.append("")
-    lines.append("| Task | `qq` (code-only) | `qq` (incl. `test`) | `Python 3` | `Rust` | `Go` | `C` | Verified Output |")
+    lines.append("| Task | `qq` (code-only) | `qq` (incl. `test`) | `Python 3` | `Rust` | `Go` | `C` | Matched stdout |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for r in report["tasks"]:
         qc = r["qq_code"]
@@ -389,7 +387,7 @@ def render_markdown(report):
 
     # Table 3: Compile latency (ms)
     langs_cmp = [("qq_a64", "`qq aarch64`"), ("qq_native", "`qq native -O3`"), ("c", "`clang -O3`"), ("rust", "`rustc -O`"), ("go", "`go build`")]
-    lines.append("## 3. Cold Compile Latency (Median ms)")
+    lines.append("## 3. Compile Latency (Median ms)")
     lines.append("")
     lines.append("| Task | `qq aarch64` | `qq native -O3` | `clang -O3` | `rustc -O` | `go build` |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
@@ -427,7 +425,7 @@ def render_markdown(report):
     # Table 6: Single-function tot calibration including ilo (source-token-only)
     lines.append("## 6. Introductory `tot` Function Calibration (Source-Token-Only for `ilo`)")
     lines.append("")
-    lines.append("Single-function spelling calibration matching `ilo-lang/ilo`'s README `tot` example (`tot p:n q:n r:n>n;s=*p q;t=*s r;+s t`). No `ilo` compiler is installed locally, so `ilo` appears here strictly as a source-token comparison without compile/runtime execution.")
+    lines.append("The `ilo` spelling comes from the `ilo-lang/ilo` README. This calibration compares source text only.")
     lines.append("")
     lines.append("| Source | Characters | `o200k_base` | `cl100k_base` |")
     lines.append("| --- | ---: | ---: | ---: |")
@@ -445,24 +443,15 @@ def render_markdown(report):
         lines.append(f"| `{r['task']}` | PASS | `{str(sf['ok']).lower()}` | {sf['root_unsafe_blocks']} | {sf['root_uses_mem']} | {sf['unsafe_blocks']} | {sf['ownership_errors']} | {sf['possible_leaks']} | {sf['proved']} |")
     lines.append("")
 
-    # Section 8: Dynamically computed honest takeaways
-    lines.append("## 8. Honest Takeaways")
+    lines.append("## 8. qq Summary")
     lines.append("")
-    med_a64 = statistics.median(r["langs"]["qq_a64"]["compile_ms"] for r in report["tasks"])
-    med_c = statistics.median(r["langs"]["c"]["compile_ms"] for r in report["tasks"]) if all("c" in r["langs"] for r in report["tasks"]) else None
-    med_rs = statistics.median(r["langs"]["rust"]["compile_ms"] for r in report["tasks"]) if all("rust" in r["langs"] for r in report["tasks"]) else None
-    med_go = statistics.median(r["langs"]["go"]["compile_ms"] for r in report["tasks"]) if all("go" in r["langs"] for r in report["tasks"]) else None
-    a64_sz = statistics.median(r["langs"]["qq_a64"]["bin_bytes"] for r in report["tasks"])
-    rs_sz = statistics.median(r["langs"]["rust"]["bin_bytes"] for r in report["tasks"]) if all("rust" in r["langs"] for r in report["tasks"]) else None
-    go_sz = statistics.median(r["langs"]["go"]["bin_bytes"] for r in report["tasks"]) if all("go" in r["langs"] for r in report["tasks"]) else None
-    if med_c and med_rs and med_go:
-        lines.append(f"- **Compile turnaround:** Direct `qq aarch64` median compile time is `{med_a64:.1f} ms` — `{med_c / med_a64:.1f}x` faster than `clang -O3` (`{med_c:.1f} ms`), `{med_rs / med_a64:.1f}x` faster than `rustc -O` (`{med_rs:.1f} ms`), and `{med_go / med_a64:.1f}x` faster than `go build` (`{med_go:.1f} ms`), with zero external toolchain invocations.")
-    if rs_sz and go_sz:
-        lines.append(f"- **Artifact footprint:** Median `qq aarch64` signed Mach-O binary is `{int(a64_sz):,} B` — `{rs_sz / a64_sz:.1f}x` smaller than `rustc -O` (`{int(rs_sz):,} B`) and `{go_sz / a64_sz:.1f}x` smaller than `go build` (`{int(go_sz):,} B`).")
-    if qq_code_o and qq_o and "c" in totals and totals["c"]["o200k"]:
-        c_o, rs_o, go_o, py_o = totals["c"]["o200k"], totals["rust"]["o200k"], totals["go"]["o200k"], totals["python"]["o200k"]
-        lines.append(f"- **Source tokens (code-only & incl. `test`):** With `F08` fixed (`root_unsafe_blocks: 0`, `root_uses_mem: 0`) and idiomatic `std/str`, `std/json`, and `std/bytes.crc32`, `qq` code-only totals `{qq_code_o:,}` `o200k_base` tokens (`{qq_o:,}` including inline `test` blocks) — beating **Go** (`{go_o:,}`, `{(go_o - qq_code_o) / go_o * 100.0:.1f}%` fewer code-only tokens), **Rust** (`{rs_o:,}`, `{(rs_o - qq_code_o) / rs_o * 100.0:.1f}%` fewer), and **C** (`{c_o:,}`, `{(c_o - qq_code_o) / c_o * 100.0:.1f}%` fewer), coming within `{(qq_code_o - py_o) / py_o * 100.0:+.1f}%` of dynamically typed **Python 3** (`{py_o:,}`), and beating verbatim `ilo` on the `tot` calibration (`16`/`18` vs `20`).")
-    lines.append("- **Execution speed:** Both `qq aarch64` (bounds checks ON) and `qq native -O3` run at native systems speed across all 7 workloads — `10x`–`100x+` faster than Python 3 on compute/parsing tasks, beating `clang -O3`, `rustc -O`, and `go` on `05_crc32` via `bytes.crc32` (4-way hardware `crc32_u64`), and beating Go `encoding/json` by more than `5x` on `04_kv_json`.")
+    a64 = [r["langs"]["qq_a64"] for r in report["tasks"]]
+    compile_ms = statistics.median(d["compile_ms"] for d in a64)
+    size = statistics.median(d["bin_bytes"] for d in a64)
+    lines.append(f"Across tasks, `qq aarch64` median compile time was `{compile_ms:.1f} ms` and median binary size was `{size:,} B`.")
+    if qq_code_o is not None and qq_o is not None:
+        lines.append("")
+        lines.append(f"qq source totaled `{qq_code_o:,}` `o200k_base` tokens for code alone and `{qq_o:,}` including tests.")
     lines.append("")
     return "\n".join(lines)
 
@@ -477,6 +466,8 @@ def main():
     ap.add_argument("--markdown", action="store_true")
     ap.add_argument("--write-md", type=Path)
     args = ap.parse_args()
+    if min(args.compile_runs, args.runs) < 1 or args.warmup < 0:
+        ap.error("compile and execution runs must be positive and warmup must be nonnegative")
 
     report = run_suite(args.qq.resolve(), args.compile_runs, args.runs, args.warmup)
     if args.write_md:

@@ -87,10 +87,13 @@ _part(sc *SCtx,id uint,dynamic bool) ?_Span:
  if dynamic && ei.rk==RK_LOCAL: return sc.splits.get(ei.r1)
  _slice_bounds(sc.sm,id,dynamic)
 
-disjoint(sc *SCtx,lhs,rhs uint,pair bool) bool:
+disjoint(sc *SCtx,lhs,rhs uint,pair bool,method bool=false) bool:
  x=_part(sc,lhs,pair) else return false
  y=_part(sc,rhs,pair) else return false
- if sc.splits.named.len>0: sc.dl.proof_uses++
+ if method:
+  for v in sc.splits.addressed:
+   if _touches(x,v) || _touches(y,v): return false
+ if method || sc.splits.named.len>0: sc.dl.proof_uses++
  _separate(x,y)
 
 Facts.get(v uint) ?_Span:
@@ -157,8 +160,17 @@ sibling_args(sc *SCtx,st *State,id,i,j uint) bool uses alloc:
  if sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
  no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
  if fn_.rk==RK_METHOD:
-  if !no_escape || fn_.r2!=0 || i!=0 || j!=1 || ctx.explicit_args(&ex)!=1: return false
-  a=_inline_arg(sc,ctx.exprs[ex.a].a,true) else return false
+  if !no_escape || fn_.r2!=0: return false
+  recv=ctx.exprs[ex.a].a; n=ctx.explicit_args(&ex)
+  // Group zero is the receiver. The two operands stay in source order, even if named.
+  if i==1 && j==2 && n==2:
+   base=sm.einfo[recv]
+   if base.rk!=RK_LOCAL || !safety_field.isolated_storage(sm,base.ty) || sc.sum.is_owning_ty(sm,base.ty): return false
+   sig=&sm.fns[f]
+   if sig.has_trust || sig.has_arena_trust || ((sig.decl_eff|sig.inf_eff)&EFF_MEM)!=0: return false
+   return disjoint(sc,ctx.cargs[ex.d].val,ctx.cargs[ex.d+1].val,true,true)
+  if i!=0 || j!=1 || n!=1: return false
+  a=_inline_arg(sc,recv,true) else return false
   b=_inline_arg(sc,ctx.cargs[ex.d].val) else return false
   return b.view && a.root==b.root && a.slot!=b.slot
  if sm.fns[f].recv!=NO || i>=ex.ival || j>=ex.ival: return false

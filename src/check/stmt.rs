@@ -162,8 +162,8 @@ impl Checker<'_> {
     }
 
     // Check breaks during the normal walk, including guards and expressions.
-    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, invs: &[ExprId], body: &[StmtId]) -> bool {
-        for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
+    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, filter: Option<ExprId>, invs: &[ExprId], body: &[StmtId]) -> bool {
+        for &e in filter.iter().chain(invs) { self.check_cond(arena, ctx, e, None, None); }
         let outer = std::mem::take(&mut self.loop_break);
         ctx.loop_depth += 1;
         self.check_block(arena, ctx, body, None);
@@ -242,14 +242,14 @@ impl Checker<'_> {
                     ctx.define(bn, bt);
                     if ctx.report { self.stmt_var_ty.insert(sid, bt); }
                 }
-                let breaks = self.check_loop_body(arena, ctx, invs, body);
+                let breaks = self.check_loop_body(arena, ctx, None, invs, body);
                 if !breaks && matches!(arena.get_expr(*cond).0, Expr::Bool(true)) { self.forever_loops.insert(sid); }
             }
-            Stmt::ForRange { var, start, end, invs, body, .. } => {
+            Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
                 for bound in [*start, *end] { self.check_bound(arena, ctx, bound, "range bound"); }
                 ctx.push_scope(); ctx.bind(var, self.types.u64_, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
-                self.check_loop_body(arena, ctx, invs, body);
+                self.check_loop_body(arena, ctx, *filter, invs, body);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let before = self.diags.items.len();
@@ -263,8 +263,7 @@ impl Checker<'_> {
                 if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop); }
                 ctx.bind(var, et, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, et); }
-                if let Some(fl) = filter { self.check_cond(arena, ctx, *fl, None, None); }
-                self.check_loop_body(arena, ctx, invs, body);
+                self.check_loop_body(arena, ctx, *filter, invs, body);
             }
             Stmt::Match { scrut, arms } => return self.check_match(arena, ctx, *scrut, arms, tail_exp, false),
             Stmt::Trust { is_arena, body } => return self.check_trust_block(arena, ctx, *is_arena, body, tail_exp),
@@ -490,7 +489,8 @@ impl Checker<'_> {
             Stmt::If { cond, then_body, elifs, else_body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, then_body) || elifs.iter().any(|(_, c, b)| self.expr_mut_vb_len(arena, m, *c) || self.stmts_mutate_vec_buf_len(arena, m, b)) || self.stmts_mutate_vec_buf_len(arena, m, else_body),
             Stmt::Match { scrut, arms } => self.expr_mut_vb_len(arena, m, *scrut) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
             Stmt::While { cond, body, .. } | Stmt::ForIter { iter: cond, body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, body),
-            Stmt::ForRange { start, end, body, .. } => self.expr_mut_vb_len(arena, m, *start) || self.expr_mut_vb_len(arena, m, *end) || self.stmts_mutate_vec_buf_len(arena, m, body),
+            Stmt::ForRange { start, end, filter, body, .. } => [start, end].into_iter().chain(filter)
+                .any(|&e| self.expr_mut_vb_len(arena, m, e)) || self.stmts_mutate_vec_buf_len(arena, m, body),
             Stmt::Defer(b) => self.stmts_mutate_vec_buf_len(arena, m, b),
             Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } | Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) => self.expr_mut_vb_len(arena, m, *e),
             Stmt::Guard { cond, action } => self.expr_mut_vb_len(arena, m, *cond) || matches!(action, GuardAction::Return(Some(e)) if self.expr_mut_vb_len(arena, m, *e)),

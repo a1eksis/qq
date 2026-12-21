@@ -77,22 +77,25 @@ impl Checker<'_> {
         for iter in 0..16 {
             let mut ls = cur.clone();
             sc.scopes.push(FxMap::default());
-            let (v0e, v0pa, v0o) = match lp.cond {
+            let (v0e, v0pa) = match lp.cond {
                 Some(c) => {
                     let pa = self.is_param_alias_expr(arena, c, sum, sc, &ls);
                     let e = self.safety_expr(arena, c, sum, sc, &mut ls, cd);
                     // The false edge exits before binding the payload.
                     post = Some(ls.clone());
-                    let o = self.expr_owners(arena, c, sum, sc, &ls);
-                    (e, pa, o)
+                    (e, pa)
                 }
-                None => (lp.v0_esc, lp.v0_pa, lp.v0_owners.clone()),
+                None => (lp.v0_esc, lp.v0_pa),
             };
             for (k, v) in lp.vars.into_iter().enumerate() {
                 if let Some(vn) = v {
-                    let vid = if let Some(c) = lp.cond { self.bind_condition(arena, c, vn, sum, sc, &mut ls) }
-                        else { sc.def_var((6 + k as u32, lp.sid.0), vn) };
-                    ls.bind(vid, k == 0 && v0e, k == 0 && v0pa, if k == 0 { v0o.clone() } else { Default::default() });
+                    let (vid, owners) = if let Some(c) = lp.cond {
+                        self.bind_condition(arena, c, vn, sum, sc, &mut ls)
+                    } else {
+                        let v = sc.def_var((6 + k as u32, lp.sid.0), vn);
+                        (v, if k == 0 { lp.v0_owners.clone() } else { Default::default() })
+                    };
+                    ls.bind(vid, k == 0 && v0e, k == 0 && v0pa, owners);
                     if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { self.note_const_view(vid, ty, &mut ls); }
                 }
             }

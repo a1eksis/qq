@@ -288,28 +288,6 @@ impl Checker<'_> {
         }
     }
 
-    /// A plain move to a fresh binding preserves a Buf/Vec allocation. Re-root
-    /// its direct views before consume_place invalidates all remaining borrows.
-    pub(super) fn move_views(&self, sc: &mut SCtx, st: &mut State, value: ExprId, ty: TyId, key: (u32, u32), name: &str) {
-        if st.fields.is_empty() || self.expr_ty[value.0 as usize] != ty { return; }
-        let Some(ExprRes::Local(n)) = self.expr_res.get(&value) else { return };
-        let Some(src) = sc.lookup(n) else { return };
-        let mut transfers = Vec::new();
-        st.fields.retain(|&(v, owner), field| {
-            if owner != src || *field == cursor::VIEW || param_vec(*field) || v as usize >= sc.vid_name.len() { return true; }
-            transfers.push((v, *field));
-            false
-        });
-        if transfers.is_empty() { return; }
-        let dst = sc.intern_vid(key, name);
-        for (v, f) in transfers {
-            let Some(roots) = st.borrows.get_mut(&v) else { continue };
-            roots.remove(&src);
-            if roots.insert(dst) { st.fields.insert((v, dst), f); }
-            else if st.fields.get(&(v, dst)) != Some(&f) { st.fields.remove(&(v, dst)); }
-        }
-    }
-
     // Only by-value standard storage with no links to existing borrows.
     fn independent_storage(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> bool {
         let ty = self.expr_ty[id.0 as usize];

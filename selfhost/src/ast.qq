@@ -235,6 +235,7 @@ struct Stmt:
  kind, file, line, col, a, b, c, d, e, f uint
  s, s2 str
  flag bool
+ filter word // SK_FOR_RANGE condition or NO. SK_FOR_ITER keeps its condition in b.
 
 // Autofix kinds
 FX_NONE = 0
@@ -337,8 +338,12 @@ print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
  if d.file < ctx.files.len: io.eprint(ctx.files[d.file].path) else: io.eprint("<input>")
  if d.code.len > 0: io.eprintln(f":{d.line}:{d.col}: error[{d.code}]: {d.msg}")
  else: io.eprintln(f":{d.line}:{d.col}: error: {d.msg}")
+ m=d.mutation
+ if m.line!=0 && m.file<ctx.files.len:
+  io.eprint(ctx.files[m.file].path)
+  io.eprintln(f":{m.line}:{m.col}: note: borrow invalidated here")
 
-err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0) uses alloc mem io:
+err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint, fix_arg str, suggest_end uint=0, mutation ?SourceLoc=none) uses alloc mem io:
  ctx.errs++
  if ctx.silent: return
  if code.len > 0 && (fix_kind != FX_NONE || code == "E020"):
@@ -350,7 +355,7 @@ err_fix_at(ctx *Ctx, code str, fi, ln, col uint, msg str, fix_kind, fix_at uint,
   for i in first..ctx.diags.len:
    e = &ctx.diags[i]
    if e.fix_kind == fix_kind && e.file == fi && e.fix_at == fix_at && e.code == code && e.fix_arg == fix_arg && (fix_kind != FX_NONE || (e.line == ln && e.col == col)): return
- d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end}
+ d = Diag{=code file=fi line=ln col msg fix_kind fix_at fix_arg suggest_end mutation=mutation ?? SourceLoc{}}
  ctx.diags.push(d)
  if !ctx.quiet: print_diag(ctx, d)
 
@@ -384,7 +389,7 @@ mk_e(k, fi, ln, col uint) Expr:
  Expr{=kind=k file=fi line=ln col s=""}
 
 mk_s(k, fi, ln, col uint) Stmt:
- Stmt{=kind=k file=fi line=ln col s="" s2=""}
+ Stmt{=kind=k file=fi line=ln col s="" s2="" filter=NO}
 
 is_cmp(op uint) bool:
  BO_EQ <= op <= BO_GE

@@ -9,6 +9,7 @@ _mk_s(p *Parser, k, ln, col, a, b, c uint) uint uses alloc mem:
  if id == p.ctx.stmts.cap: p.ctx.stmts.reserve(1)
  sp = &p.ctx.stmts.ptr[id]
  sp.kind = k; sp.file = p.file; sp.line = ln; sp.col = col; sp.a = a; sp.b = b; sp.c = c; sp.d = 0; sp.e = 0; sp.f = 0; sp.s = ""; sp.s2 = ""; sp.flag = false
+ sp.filter = NO
  p.ctx.stmts.len = id + 1; id
 
 _mk_ss(p *Parser, k, ln, col, a, b uint, s str) uint uses alloc mem:
@@ -16,6 +17,7 @@ _mk_ss(p *Parser, k, ln, col, a, b uint, s str) uint uses alloc mem:
  if id == p.ctx.stmts.cap: p.ctx.stmts.reserve(1)
  sp = &p.ctx.stmts.ptr[id]
  sp.kind = k; sp.file = p.file; sp.line = ln; sp.col = col; sp.a = a; sp.b = b; sp.c = 0; sp.d = 0; sp.e = 0; sp.f = 0; sp.s = s; sp.s2 = ""; sp.flag = false
+ sp.filter = NO
  p.ctx.stmts.len = id + 1; id
 
 _mk_sf(p *Parser, k, ln, col, a, b uint, fl bool) uint uses alloc mem:
@@ -23,6 +25,7 @@ _mk_sf(p *Parser, k, ln, col, a, b uint, fl bool) uint uses alloc mem:
  if id == p.ctx.stmts.cap: p.ctx.stmts.reserve(1)
  sp = &p.ctx.stmts.ptr[id]
  sp.kind = k; sp.file = p.file; sp.line = ln; sp.col = col; sp.a = a; sp.b = b; sp.c = 0; sp.d = 0; sp.e = 0; sp.f = 0; sp.s = ""; sp.s2 = ""; sp.flag = fl
+ sp.filter = NO
  p.ctx.stmts.len = id + 1; id
 
 parse_block(p *Parser) Span uses alloc mem io: _parse_body(p, 0, false, false)
@@ -368,8 +371,14 @@ _parse_while(p *Parser, ln, col uint) uint:
  p.pos++; cb = _parse_cond(p); bd = _parse_loop_body(p)
  add_s(p.ctx, Stmt{kind=SK_WHILE file=p.file line=ln =col s=cb.bind flag=cb.has a=cb.cond b=bd.s c=bd.n e=bd.inv_s f=bd.inv_n})
 
-_mk_for_range(p *Parser, ln, col uint, vn str, st_e, en_e uint, is_inc bool, bd LoopBody) uint:
- add_s(p.ctx, Stmt{kind=SK_FOR_RANGE file=p.file line=ln =col s=vn a=st_e b=en_e c=bd.s d=bd.n e=bd.inv_s f=bd.inv_n flag=is_inc})
+_for_filter(p *Parser) uint: if p.eat(TK_IF): pexpr.parse_expr(p) else: NO
+
+_parse_for_range(p *Parser, ln, col uint, vn str, lo uint, is_inc bool) uint:
+ hi = pexpr.parse_expr(p)
+ flt = _for_filter(p)
+ bd = _parse_loop_body(p)
+ add_s(p.ctx, Stmt{kind=SK_FOR_RANGE file=p.file line=ln =col s=vn a=lo b=hi
+  c=bd.s d=bd.n e=bd.inv_s f=bd.inv_n flag=is_inc filter=flt as word})
 
 _parse_for(p *Parser, ln, col uint) uint:
  p.bump()
@@ -378,9 +387,7 @@ _parse_for(p *Parser, ln, col uint) uint:
  is_inc = p.eat(TK_DOTDOTEQ)
  if is_inc || p.eat(TK_DOTDOT):
   z = add_e(p.ctx, mk_e(EK_INT, p.file, fl, fc))
-  en = pexpr.parse_expr(p)
-  bd = _parse_loop_body(p)
-  return _mk_for_range(p, ln, col, first, z, en, is_inc, bd)
+  return _parse_for_range(p, ln, col, first, z, is_inc)
  has_i = false; iv = ""; vn = first
  if p.eat(TK_COMMA) { has_i = true; iv = first; vn = p.expect_id("loop variable") }
  _=p.expect(TK_IN, "`in`")
@@ -388,10 +395,8 @@ _parse_for(p *Parser, ln, col uint) uint:
  if !has_i:
   is_inc2 = p.eat(TK_DOTDOTEQ)
   if is_inc2 || p.eat(TK_DOTDOT):
-   en = pexpr.parse_expr(p)
-   bd = _parse_loop_body(p)
-   return _mk_for_range(p, ln, col, vn, it, en, is_inc2, bd)
- flt = if p.eat(TK_IF): pexpr.parse_expr(p) else: NO
+   return _parse_for_range(p, ln, col, vn, it, is_inc2)
+ flt = _for_filter(p)
  bd = _parse_loop_body(p)
  st = mk_s(SK_FOR_ITER, p.file, ln, col)
  st.s = vn; st.s2 = iv; st.flag = has_i; st.a = it; st.b = flt; st.c = bd.s; st.d = bd.n; st.e = bd.inv_s; st.f = bd.inv_n

@@ -4,6 +4,11 @@ from . import ALL_RT_INTERP_PROFILES, Case
 from .slices import _ARRAY, _WRITE, _check
 
 _THREE = "three(x,y,z bytes): x[0]=y[0]+z[0]\n"
+_METHOD = """struct Counter: n uint
+Counter.mix(dst []uint,src const []uint,k uint=1) { n++; dst[0]+=src[0]+n+k }
+run(a []uint,m uint):
+ c=Counter{}
+ """
 
 
 CASES = [
@@ -90,6 +95,51 @@ main():
     ),
     _check("pair_default_overlap", """paint(x,y bytes,k byte=10): x[0]=y[0]+k
 run(a bytes,m uint): paint(a[..m],a[..m])"""),
+    Case(
+        "slice_method_pair", "temporal", "run", "pass",
+        _METHOD + """c.mix(a[..m],a[m..])
+ l=a[..m]; r=a[m..]
+ c.mix(src=l,dst=r)
+ assert(c.n==2 && l[0]==6 && r[0]==12)
+main():
+ a=[1,2,3,4]
+ run(a,2)
+ assert(a[0]==6 && a[2]==12)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "slice_method_boundaries", "temporal", "run", "pass",
+        """struct Counter: n uint
+Counter.mark(left,right []uint):
+ n++
+ if left.len>0: left[left.len-1]+=n
+ if right.len>0: right[0]+=10*n
+main():
+ c=Counter{}
+ a=[0,0]
+ for m..=a.len: c.mark(a[..m],a[m..])
+ assert(c.n==3 && a[0]==12 && a[1]==23)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("method_explicit_third", _METHOD + "c.mix(a[..m],a[m..],1)"),
+    _check("method_loop_rebind", _METHOD + "l=a[..m]; r=a[m..]; for i..2 { c.mix(l,r); r=l }"),
+    _check("method_pointer", _METHOD + "p=&c; p.mix(a[..m],a[m..])"),
+    _check("method_owner", _METHOD.replace("Counter.mix", "Counter.close(): _=n\nCounter.mix")
+           + "c.mix(a[..m],a[m..])"),
+    _check("method_trust", _METHOD.replace("n++;", "trust { n++ };") + "c.mix(a[..m],a[m..])"),
+    _check("method_overlap", _METHOD + "c.mix(src=a[..m],dst=a[..m])"),
+    _check("method_pivot", _METHOD + "l=a[..m]; m--; c.mix(l,a[m..])"),
+    _check("method_address", _METHOD + "for i..2 { c.mix(a[..m],a[m..]); p=&m }"),
+    _check("method_receiver", """struct Holder: data bytes
+Holder.mix(x,y bytes): data[0]+=x[0]+y[0]
+run(a bytes,m uint):
+ h=Holder{a}
+ h.mix(a[..m],a[m..])"""),
+    _check("method_retained", """struct Counter: n uint
+Counter.keep(x,y bytes) bytes: x
+run(a bytes,m uint):
+ c=Counter{}
+ _=c.keep(a[..m],a[m..])"""),
     Case(
         "slice_named_pair", "temporal", "run", "pass",
         """write(x,y bytes):

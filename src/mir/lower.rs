@@ -434,7 +434,12 @@ fn collect_addr_taken(c: &Checked, stmts: &[StmtId], out: &mut HashSet<String>) 
             Stmt::Guard { cond, action } => { collect_expr_addr(c, *cond, out); if let GuardAction::Return(Some(e)) = action { collect_expr_addr(c, *e, out); } }
             Stmt::If { cond, then_body, elifs, else_body, .. } => collect_if_addr(c, *cond, then_body, elifs, else_body, out),
             Stmt::While { cond, invs, body, .. } => { collect_expr_addr(c, *cond, out); invs.iter().for_each(|&e| collect_expr_addr(c, e, out)); collect_addr_taken(c, body, out); }
-            Stmt::ForRange { start, end, invs, body, .. } => { collect_expr_addr(c, *start, out); collect_expr_addr(c, *end, out); invs.iter().for_each(|&e| collect_expr_addr(c, e, out)); collect_addr_taken(c, body, out); }
+            Stmt::ForRange { start, end, filter, invs, body, .. } => {
+                collect_expr_addr(c, *start, out);
+                collect_expr_addr(c, *end, out);
+                for &e in filter.iter().chain(invs) { collect_expr_addr(c, e, out); }
+                collect_addr_taken(c, body, out);
+            }
             Stmt::ForIter { iter, filter, invs, body, .. } => { collect_expr_addr(c, *iter, out); if let Some(f) = filter { collect_expr_addr(c, *f, out); } invs.iter().for_each(|&e| collect_expr_addr(c, e, out)); collect_addr_taken(c, body, out); }
             Stmt::Match { scrut, arms } => { collect_expr_addr(c, *scrut, out); arms.iter().for_each(|a| collect_addr_taken(c, &a.body, out)); }
             Stmt::Defer(b) | Stmt::Trust { body: b, .. } => collect_addr_taken(c, b, out),

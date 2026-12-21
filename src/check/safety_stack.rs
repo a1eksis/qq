@@ -251,12 +251,12 @@ impl Checker<'_> {
                     self.scan_stmts_stack(arena, body, out);
                     out.scopes.pop();
                 }
-                Stmt::ForRange { var, start, end, invs, body, .. } => {
+                Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
                     self.scan_expr_stack(arena, *start, out); self.scan_expr_stack(arena, *end, out);
                     out.scopes.push(FxSet::default());
                     if let Some(&vt) = self.stmt_var_ty.get(&sid) { self.add_stack_slot(&mut out.cur, vt); }
                     out.def(var);
-                    for &iv in invs { self.scan_expr_stack(arena, iv, out); }
+                    for &e in filter.iter().chain(invs) { self.scan_expr_stack(arena, e, out); }
                     self.scan_stmts_stack(arena, body, out);
                     out.scopes.pop();
                 }

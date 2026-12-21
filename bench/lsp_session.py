@@ -175,14 +175,34 @@ def check(c):
     assert not c.edit("Close", uri=other)
     assert not c.edit("Close")
 
+    loop = "main(): for i..=4 if even(i): _=i"
     for eol in ("\n", "\r\n", "\r"):
-        text = eol.join(["foo() uint: 1", "main(): _=foo()", ""])
+        text = eol.join(["even(i uint) bool: i%2==0", loop, ""])
         assert not c.edit("Open", text)
-        assert "foo() uint" in c.hover(1, 10)
-        assert c.fmt()[0]["range"]["end"] == {"line": 2, "character": 0}
+        assert "even(i uint) bool" in c.hover(1, loop.index("even"))
+        edit, = c.fmt()
+        assert edit["range"]["end"] == {"line": 2, "character": 0}
+        assert "if even(i)" in edit["newText"]
         assert not c.edit("Close")
     assert not c.edit("Open", "")
     assert c.fmt()[0]["range"] == span(0, 0, 0)
+    assert not c.edit("Close")
+
+
+def check_borrow(c, related):
+    head = "f(flag bool):\r\n x=1\r\n y=2\r\n p=if flag: &x else: &y\r\n if flag:\r\n"
+    read = ' _="é🔥"; _=*'
+    # Equal byte lengths, different UTF-16 columns. Keep the first invalidating write.
+    for v, write in enumerate(('  _="🙂"; ', '  _="abcd"; '), 1):
+        src = head + write + "x=3\r\n else:\r\n  y=4\r\n x=5\r\n" + read + "p\r\n"
+        diag, = c.edit("Open" if v == 1 else "Change", src, v)
+        assert diag["code"] == "E130" and diag["range"] == span(9, units(read), units(read) + 1), diag
+        if related:
+            location = {"uri": URI, "range": span(5, units(write), units(write) + 1)}
+            assert diag["relatedInformation"] == [{"location": location, "message": "Borrow invalidated here"}], diag
+        else:
+            assert "relatedInformation" not in diag, diag
+    assert not c.edit("Change", "f(): _=1", 3)
     assert not c.edit("Close")
 
 
@@ -279,6 +299,8 @@ def run(qq, n, client=None, quickfix=False):
             caps = init["capabilities"]
             assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
             c.send("initialized", {})
+            publish = (client or {}).get("textDocument", {}).get("publishDiagnostics", {})
+            check_borrow(c, publish.get("relatedInformation", False))
             if quickfix:
                 assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"], caps
                 check_fixes(c)
@@ -316,6 +338,6 @@ if __name__ == "__main__":
     actions = {"textDocument": {"codeAction": {"codeActionLiteralSupport": literal}}}
     changes = {"workspace": {"workspaceEdit": {"documentChanges": True}}}
     run(qq, 0, actions)
-    run(qq, 0, changes)
+    run(qq, 0, {**changes, "textDocument": {"publishDiagnostics": {"relatedInformation": True}}})
     run(qq, 0, {**actions, **changes}, quickfix=True)
     run(qq, args.n if args.bench else 0)

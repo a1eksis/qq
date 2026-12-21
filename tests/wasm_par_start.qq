@@ -1,0 +1,24 @@
+// wasm32 only. Its thread_spawn stub rejects every start.
+import std/par
+
+struct Job: drops par.SharedLock<uint>
+Job.close() uses alloc sync panic:
+ drops.set(drops.get()+1)
+ drops.close()
+
+_run(job Job) uses alloc sync panic: assert(false)
+_answer(job Job) uint uses alloc sync panic { assert(false); 0 }
+
+_rejected(drops par.SharedLock<uint>,reply bool) bool:
+ job=Job{drops.clone()}
+ if reply:
+  _=par.go(_answer,job) !thread: return drops.get()==1
+ else:
+  _=par.go_void(_run,job) !thread: return drops.get()==1
+ false
+
+main() uses alloc sync panic:
+ for i..2:
+  drops=par.shared_lock<uint>(0)
+  assert(_rejected(drops.clone(),i==1))
+  assert(drops.get()==1 && drops.strong_count()==1)

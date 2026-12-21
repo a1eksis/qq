@@ -47,9 +47,9 @@ class Case:
 
 
 def build_cases() -> list[Case]:
-    from . import composition, operands
+    from . import composition, operands, ownership_slots, ownership_steps
     from . import spatial, arithmetic, comparison, evaluation, constants, reflection, builtins, limits, types, effects
-    from . import modules, declarations, initialization, moves, defer, escapes
+    from . import modules, declarations, initialization, parallel, moves, defer, escapes
     from . import aliasing, slices, splits, invalidation, views, fields, guards, mutability, indirect
     from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor
     from . import closures, destruction, replacement, replace, implicit, pending, discard, wire
@@ -70,7 +70,10 @@ def build_cases() -> list[Case]:
         *modules.CASES,
         *declarations.CASES,
         *initialization.CASES,
+        *parallel.CASES,
         *moves.CASES,
+        *ownership_steps.CASES,
+        *ownership_slots.CASES,
         *defer.CASES,
         *escapes.CASES,
         *aliasing.CASES,

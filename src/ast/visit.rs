@@ -80,10 +80,11 @@ pub(crate) trait Visit<'a> {
                     self.block(body);
                     self.locals().truncate(mark);
                 }
-                Stmt::ForRange { var, start, end, invs, body, .. } => {
+                Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
                     self.expr(*start);
                     self.expr(*end);
                     self.bind(var);
+                    if let Some(e) = filter { self.expr(*e); }
                     self.list(invs);
                     self.block(body);
                     self.locals().truncate(mark);

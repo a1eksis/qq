@@ -21,8 +21,9 @@ impl Lowerer<'_> {
         if guarded && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) {
             self.cleanups.truncate(base + 1);
         }
-        if guarded || views { self.run_cleanups_from(base, true); }
-        else { self.cleanups.truncate(base); }
+        if guarded || views || matches!(c.expr_res.get(&id), Some(ExprRes::PushFStr { .. })) {
+            self.run_cleanups_from(base, true);
+        } else { self.cleanups.truncate(base); }
     }
 
     // An optional field still points into the owner. Its close method may clear it.

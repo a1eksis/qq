@@ -5,7 +5,7 @@ Run from the repository root with Python 3.9 or later. See the [build guide](../
 ## Checks
 
 ```sh
-python3 -m doctest bench/measure.py
+python3 -m doctest bench/measure.py bench/track.py
 python3 bench/query_session.py
 python3 bench/lsp_session.py
 python3 bench/cli_resources.py
@@ -22,7 +22,8 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
 - `safety_report.py` compares `qq safety --json` and the live `safety` request against `audit`, `check` and `verify`. Unknown and assumed obligations can remain after a successful check.
 - `cli_resources.py` builds a temporary C11 compiler with allocation counters and checks normal and error exits. Set `CC` to choose the compiler. It defaults to Clang.
-- `ownership_model.py` compares the exact order and count of cleanup events with an independent model of fallible operands, borrowed temporaries, tuple writes, discards and whole or partial replacement. It runs both interpreters, both C11 compilers, direct ARM64 and WebAssembly via Node.js. Use `--targets interp-s0,interp-sh` for a quick check on other hosts. The model covers these value transfers only. It makes no guarantees about aliases or concurrency.
+- `ownership_model.py` compares the exact order and count of cleanup events with an independent model of fallible operands, borrowed temporaries, tuple writes, discards and whole or partial replacement. It runs both interpreters, both C11 compilers, direct ARM64 and WebAssembly via Node.js. Use `--targets interp-s0,interp-sh` for a quick check on other hosts. For straight-line moves and read-only views of two vector fields, `cases/ownership_steps.py` also follows each owner across moves and checks invalidation at the next read. Run `python3 bench/safety_matrix.py --both --strict -j 1 -k ownership_` to compare the predicted acceptances and diagnostics. Only accepted sequences run in the trace harness.
+- `cases/ownership_slots.py` tracks the initialized elements of a vector through removal, growth, failed and successful replacement, retention, truncation and reuse. It compares the owners closed at each step without imposing an order within a bulk drop. The paired checks also exercise partially built records, failed vector construction and a nonblocking channel with wrapped slots. The model does not cover arbitrary aliases or concurrency.
 - Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js. Pass `--x64-runner .local/emu/bin/blink` to also run Linux x86-64 executables in debug and release modes.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` for arithmetic under emulation. Add `--runtime` if the runner supports file operations, inherited environment variables and launching child processes. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
@@ -46,6 +47,10 @@ node bench/agent_cost/score.cjs < .local/attempts.jsonl
 
 The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported. For each tokenizer, `total` includes initial and repair tokens from both successful and failed trials. `source_per_verified` is `total / verified` or `null` for zero successes. Report prompt, diagnostic, reasoning and billing data separately.
 
+## Shared tasks
+
+On Apple Silicon macOS, run `python3 bench/agent_cost/compare_langs.py --json` to compare the checked-in programs with the available toolchains. Omit `--json` for Markdown. Token counts require Node.js and `js-tiktoken` as above. The [historical v0.7.4 report](agent_cost/RESULTS.md) includes an `ilo` source-only comparison. Test the renderer offline with `python3 bench/agent_cost/test_compare_langs.py`.
+
 ## Performance
 
 ```sh
@@ -65,4 +70,4 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 
 Set `QQ_BIN` to select the compiler in `suite.py` and `suite_v3.py`. Their default Rust entry points delegate AArch64 and WebAssembly builds to `bin/qq`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
 
-Use `python3 bench/track.py record NAME --json-file FILE` with a JSON object of measured values. `python3 bench/track.py report` compares local snapshots in `.local/bench/history.jsonl`.
+For `python3 bench/track.py record NAME --json-file FILE`, extract the metrics you want into a flat JSON object of finite numbers. Skip unavailable values. `python3 bench/track.py report` compares local snapshots in `.local/bench/history.jsonl`. Higher values win for `first_pass_rate` and names ending in `_first_pass_rate`, `_mibs`, `_locs` or `_ops`. Lower values win for other metrics, including `source_per_verified`.

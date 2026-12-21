@@ -55,27 +55,26 @@ struct Lexer:
  indents *Vec<uint>
  at_start, saw_ws bool
 
-// SAFETY: caller owns toks and ind for the duration of _lex_raw; detached via uint addrs to avoid aliasing ctx/toks/ind in callers.
-_lex_raw(ctx *ast.Ctx, fi uint, src str, toks_a, ind_a, ln, col uint) uses alloc mem io:
- // A subexpression can start mid-line. Unsigned offsets wrap until its first LF.
- lx = trust { Lexer{=ctx file=fi =src line=ln lstart=1-col out=toks_a as *Vec<Tok> indents=ind_a as *Vec<uint> last_k=TK_EOF at_start=true} }
- lx.run()
+/// Scan a registered source file into caller-owned token and indent buffers.
+Lexer.scan() uses alloc mem io:
+ src=ctx.files[file].src
+ _scan(1,1)
 
-/// Lexes `src` into caller-owned `toks` and `ind` buffers, reusing their capacity.
-lex_into(ctx *ast.Ctx, fi uint, src str, toks *Vec<Tok>, ind *Vec<uint>, ln uint=1, col uint=1) uses alloc mem io:
- toks.truncate(0)
+Lexer._scan(ln,col uint) uses alloc mem io:
+ out.truncate(0)
  need = (src.len >> 1) + 16
- if toks.cap < need: toks.reserve(need)
- ind.truncate(0)
- if ind.cap < 8: ind.reserve(8)
- ind.push(0)
- ta = 0; ia = 0
- trust { ta = toks as uint; ia = ind as uint }
- _lex_raw(ctx, fi, src, ta, ia, ln, col)
+ if out.cap < need: out.reserve(need)
+ indents.truncate(0)
+ if indents.cap < 8: indents.reserve(8)
+ indents.push(0)
+ // A subexpression can start mid-line. Unsigned offsets wrap until its first LF.
+ line = ln; lstart = 1-col; at_start = true
+ _run()
 
 lex_vec(ctx *ast.Ctx, fi uint, src str, ln uint=1, col uint=1) Vec<Tok> uses alloc mem io:
  toks = vec.new<Tok>(); ind = vec.new<uint>()
- lex_into(ctx,fi,src,&toks,&ind,ln,col)
+ lx=Lexer{=ctx file=fi =src out=&toks indents=&ind}
+ lx._scan(ln,col)
  toks
 
 Lexer.err_at(st uint, code, msg str) uses io alloc mem:
@@ -94,7 +93,7 @@ Lexer.emit_nl(st uint, en uint) uses alloc:
  if last_k <= TK_DEDENT: return
  push_raw(TK_NL, st, en, 0, "", false)
 
-Lexer.run() uses alloc mem io:
+Lexer._run() uses alloc mem io:
  decoded = str.buf_new()
  s = src; sp = s.ptr; n = s.len; ccp = _CC.ptr; p1p = _P1.ptr; kwp = _KW_FL.ptr
  ci = i; ln = line; ls = lstart; pd = pdepth; bd = bdepth

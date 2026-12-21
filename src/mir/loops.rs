@@ -60,7 +60,11 @@ impl Lowerer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lower_for_range(&mut self, var: &str, hint: Option<TyId>, start: ExprId, end: ExprId, inclusive: bool, invs: &[ExprId], body: &[StmtId]) {
+    pub(super) fn lower_for_range(
+        &mut self, sid: StmtId, var: &str, start: ExprId, end: ExprId, inclusive: bool,
+        filter: Option<ExprId>, invs: &[ExprId], body: &[StmtId],
+    ) {
+        let hint = self.c.stmt_var_ty.get(&sid).copied();
         let var_ty = hint.filter(|&t| self.c.types.is_int(t)).unwrap_or(self.c.types.u64_);
         let (st, et) = (self.c.ty_of(start), self.c.ty_of(end));
         let Some(sv) = self.lower_expr_ok(start).and_then(|v| self.coerce_ok(v, st, var_ty)) else { return };
@@ -73,8 +77,10 @@ impl Lowerer<'_> {
         let signed = self.c.types.is_signed(var_ty);
         let cmp = match (inclusive, signed) { (false, true) => MBinOp::LtS, (false, false) => MBinOp::LtU, (true, true) => MBinOp::LeS, (true, false) => MBinOp::LeU };
         let (body_bb, step_bb, exit_bb) = (self.new_block(), self.new_block(), self.new_block());
-        // Exclusive ranges check the first and final condition, including empty ranges.
-        let guard = (!inclusive && !self.release && !invs.is_empty()).then(|| self.new_block());
+        // Unfiltered exclusive ranges check both endpoints, even when empty.
+        // A filter limits pre/post checks to accepted iterations, as for collections.
+        let per_item = inclusive || filter.is_some();
+        let guard = (!per_item && !self.release && !invs.is_empty()).then(|| self.new_block());
         let first = if let Some(head) = guard {
             self.jump(head);
             self.switch_to(head);
@@ -84,7 +90,7 @@ impl Lowerer<'_> {
         let enter = self.bin(cmp, first.as_scalar(), end_loc);
         self.branch(enter, body_bb, exit_bb);
 
-        self.lower_loop_body(body_bb, step_bb, exit_bb, if inclusive { invs } else { &[] }, None, body, |_| {});
+        self.lower_loop_body(body_bb, step_bb, exit_bb, if per_item { invs } else { &[] }, filter, body, |_| {});
 
         self.switch_to(step_bb);
         let cur_i = self.read_var(ivar).as_scalar();

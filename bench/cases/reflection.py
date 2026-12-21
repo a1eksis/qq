@@ -220,6 +220,36 @@ main() uses mem:
  probe(R{})
  assert(trace==112112313&&count==9)
 """),
+    _run("nested_headers", """struct Row: a,b,c,d uint
+
+width(k uint) ?uint:
+ if k==0: return none
+ 3
+
+gate(k uint, keep Fn() bool) ?bool:
+ if k==2: return none
+ keep()
+
+scan<T>() uint:
+ done=0; seen=0
+ for k,f in T.fields:
+  defer done++
+  for i..(width(k) else continue) if (gate(f.index, || i>0) else break):
+   seen=seen*10+i
+  seen=seen*10+9
+ assert(done==3)
+ seen
+
+collect<T>() uint:
+ seen=0
+ for k,f in T.fields:
+  for i in [0,1,2] if (gate(k, || i>0) else break): seen+=i
+ seen
+
+main():
+ assert(scan<Row>()==129)
+ assert(collect<Row>()==6)
+"""),
     _run("shadow", """struct R: a,b,c uint
 struct Info: name uint
 value() ?uint: 3
@@ -228,7 +258,7 @@ probe<T>(v T) uint:
  seen=0
  for i,f in T.fields:
   n=0
-  for i..2: n=n*10+i
+  for i..(i+2) if i<2: n=n*10+i
   for f in a: n=n*10+f.name
   if i=value(): n=n*10+i
   assert(n==1563&&i==f.index)

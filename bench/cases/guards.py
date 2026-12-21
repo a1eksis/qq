@@ -181,6 +181,18 @@ main():
   while (gate(i) else break): break
   s++
  assert(s==112)
+ n=0; s=0; done=0
+ for i..3:
+  n++
+  if n>3: break
+  defer done++
+  for j..=1 if (gate(j) else continue): s=s*10+i+1
+  s+=10
+ assert(n==3 && done==3 && s==123)
+ for i..3:
+  for j in 0..2 if (gate(j) else break): s++
+  s+=10
+ assert(s==124)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -193,8 +205,10 @@ main():
  for i..(count() else continue): _=i
  for c in (row() else continue): _=c
  for c in "ab" if (gate() else continue): _=c
+ for i..2 if (gate() else continue): _=i
+ for i in 1..=2 if (gate() else break): _=i
  while (gate() else continue): break
-""", min_count=5, selfhost_strict=True,
+""", min_count=7, selfhost_strict=True,
     ),
     Case(
         "method_receiver_write", "cap", "check", "err:E114",

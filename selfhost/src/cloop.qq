@@ -68,11 +68,17 @@ emit_while(g *CGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
  w(g, "}\n}\n")
  _leave(g, outer)
 
-_body(g *CGen, st Stmt, post bool):
+_body(g *CGen, st Stmt, filter uint, post bool) Targets:
+ if filter != NO:
+  m = g.eb.len
+  emit_expr(g, filter)
+  w(g, "if(!("); eb_flush(g, m); w(g, "))continue;\n")
+ outer = _enter(g)
  if post: _emit_invs(g, st)
  emit_block(g, st.c, st.d)
  _label(g, g.jumps.step)
  if post: _emit_invs(g, st)
+ outer
 
 emit_range(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  // The upper bound can mutate a local read by the lower bound.
@@ -82,19 +88,17 @@ emit_range(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  w_rvar(g, if st.flag: 2 else: 1, lo_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
  emit_coerce(g, st.b, tys.T_U64)
  w(g, "uint64_t "); w_tm(g, et); wb(g, '='); eb_flush(g, m)
- outer = _enter(g)
  if st.flag:
   nx_t = next_tmp(g); go_t = next_tmp(g)
   w(g, ";if("); w_tm(g, lo_t); w(g, "<="); w_tm(g, et); w(g, "){uint64_t "); w_tm(g, nx_t); wb(g, '='); w_tm(g, lo_t)
   w(g, ";bool "); w_tm(g, go_t); w(g, "=1;while("); w_tm(g, go_t); w(g, "){"); cframe.bind(g,iv,tys.T_U64); w_tm(g, nx_t)
   wb(g, ';'); w_tm(g, go_t); w(g, "=("); w_lv(g, iv); wb(g, '<'); w_tm(g, et); w(g, ");if("); w_tm(g, go_t); wb(g, ')'); w_tm(g, nx_t); wb(g, '='); w_lv(g, iv); w(g, "+1;\n")
-  _body(g, st, true)
-  w(g, "}}}\n")
  else:
-  if !g.release && st.f > 0:
+  if st.filter == NO && !g.release && st.f > 0:
    w(g, ";for(;;"); w_lv(g, iv); w(g, "++){\n"); _emit_invs(g, st); w(g, "if("); w_lv(g, iv); w(g, ">="); w_tm(g, et); w(g, ")break;\n")
   else { w(g, ";for(;"); w_lv(g, iv); wb(g, '<'); w_tm(g, et); wb(g, ';'); w_lv(g, iv); w(g, "++){\n") }
-  _body(g, st, false); w(g, "}}\n")
+ outer = _body(g, st, st.filter, st.flag || st.filter != NO)
+ w(g, if st.flag: "}}}\n" else: "}}\n")
  _leave(g, outer)
 
 emit_iter(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
@@ -117,8 +121,6 @@ emit_iter(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  cframe.bind(g,si.var_id,si.var_ty)
  if vbe != NO { w_tm(g, pt_v); wb(g, '[') } else { w_tm(g, it_t); w(g, if ity.kind == tys.K_ARRAY: ".d[" else: ".ptr[") }
  w_rvar(g, idx_rk, idx_id); w(g, "];\n")
- if st.b != NO { mf = g.eb.len; emit_expr(g, st.b); w(g, "if(!("); eb_flush(g, mf); w(g, "))continue;\n") }
- outer = _enter(g)
- _body(g, st, true)
+ outer = _body(g, st, st.b, true)
  w(g, "}}\n")
  _leave(g, outer)

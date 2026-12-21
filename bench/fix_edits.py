@@ -84,7 +84,9 @@ def check(qq, stage0, wd):
         col = len(read.encode()) + 1
         assert (err["code"], err["line"], err["col"]) == ("E130", 5, col), err
         assert err["mutation"] == {"file": "p.qq", "line": 4, "col": len(mutate.encode()) + 1}
-        assert run(q, 1, "--compact").startswith(f"p.qq:5:{col} E130 ".encode())
+        compact = run(q, 1, "--compact")
+        assert compact.startswith(f"p.qq:5:{col} E130 ".encode())
+        assert compact.rstrip().endswith(f" (mutation at 4:{len(mutate.encode()) + 1})".encode()), compact
         if q == stage0:
             assert json.loads(run(q, 1, "--jsonl")) == err
 

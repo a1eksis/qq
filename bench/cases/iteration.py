@@ -46,6 +46,9 @@ late(): [Row{7}]
     _check("filter_skip", _MOVE + 'for c in "ab" if accept(x): return', "err:E123"),
     _check("filter_break", _MOVE + 'for c in "ab" if accept(x): break', "err:E123"),
     _check("filter_alias", _VIEW + 'for c in "ab" if append(&b): return\n _=s.len', "err:E130"),
+    _check("range_filter_type", "f(): for i..4 if i: _=i", "err:E116"),
+    _check("range_filter_skip", _MOVE + "for i in 1..=2 if accept(x): return", "err:E123"),
+    _check("range_filter_alias", _VIEW + "for i..2 if append(&b): return\n _=s.len", "err:E130"),
     _check("skip_body", _MOVE + 'for c in "ab" if c==97: return\n _=x.n', "pass"),
     _check("while_reinit", _MOVE + "while accept(x): return\n x=Item{3}\n _=x.n", "pass"),
     Case("iteration_loop_constants", "arith", "run", "pass", """total(n,x,mode uint) uint:

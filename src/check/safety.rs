@@ -306,10 +306,11 @@ impl Checker<'_> {
             Stmt::While { bind, cond, invs, body } => {
                 self.safety_loop(arena, &LoopParts { sid, cond: Some(*cond), vars: [bind.as_deref(), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st, fe);
             }
-            Stmt::ForRange { var, start, end, invs, body, .. } => {
+            Stmt::ForRange { var, start, end, filter, invs, body, .. } => {
                 self.safety_expr(arena, *start, sum, sc, st, Dest::Read);
                 self.safety_expr(arena, *end, sum, sc, st, Dest::Read);
-                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), None], v0_esc: false, v0_pa: false, v0_owners: Default::default(), filter: None, invs, body }, sum, sc, st, fe);
+                self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), None], v0_esc: false,
+                    v0_pa: false, v0_owners: Default::default(), filter: *filter, invs, body }, sum, sc, st, fe);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let ipa = self.is_param_alias_expr(arena, *iter, sum, sc, st);
@@ -345,10 +346,14 @@ impl Checker<'_> {
             self.reserve_index(arena, target, base, sum, sc, st);
         }
         let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
-        if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) && sc.lookup(name).is_none() {
-            self.move_views(sc, st, value, self.expr_ty[target.0 as usize], (1, sid.0), name);
-        }
         let (te, tt) = (arena.get_expr(target).0, self.expr_ty[target.0 as usize]);
+        let mut incoming = Vec::new();
+        if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) {
+            match sc.lookup(name) {
+                Some(dst) => incoming = self.take_moved_views(sc, st, value, tt, Some(dst)),
+                None => self.move_views(sc, st, value, tt, (1, sid.0), name),
+            }
+        }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
             else if op == AssignOp::Set { Dest::Move } else { Dest::Read };
         if op == AssignOp::Set && dest != Dest::Discard { self.check_const_value(arena, value, Some(tt), sum, sc); }
@@ -377,6 +382,7 @@ impl Checker<'_> {
                 }
             };
             st.bind(vid, val_esc, pa, own); self.note_const_view(vid, tt, st);
+            if !incoming.is_empty() { st.attach_moved_views(vid, incoming); }
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
         }
@@ -427,8 +433,7 @@ impl Checker<'_> {
             let mark = sc.match_owners.len();
             sc.scopes.push(FxMap::default());
             if let Some(name) = bind {
-                let owners = self.expr_owners(arena, cond, sum, sc, cur);
-                let v = self.bind_condition(arena, cond, name, sum, sc, &mut arm);
+                let (v, owners) = self.bind_condition(arena, cond, name, sum, sc, &mut arm);
                 arm.bind(v, escaped, alias, owners);
                 self.note_const_view(v, self.expr_ty[cond.0 as usize], &mut arm);
             }

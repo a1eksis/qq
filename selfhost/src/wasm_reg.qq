@@ -49,7 +49,9 @@ _mark_addr(g *WGen, eid uint):
  elif ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0: _mark_addr(g, ex.a)
  elif ex.kind == EK_INDEX && !ex.flag && g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, ex.a)
 
-_scan_invs(g *WGen, st Stmt) { if !g.release { for q..st.f: _scan_e(g, g.sm.ctx.ids[st.e + q]) } }
+_scan_header(g *WGen, st Stmt, filter uint = NO):
+ if filter != NO: _scan_e(g, filter)
+ if !g.release: for q..st.f: _scan_e(g, g.sm.ctx.ids[st.e + q])
 
 _scan_s(g *WGen, s, n uint):
  for i..n:
@@ -77,9 +79,9 @@ _scan_s(g *WGen, s, n uint):
   elif k == SK_RETURN { if st.a != NO: _scan_e(g, st.a) }
   elif k == SK_GUARD { _scan_e(g, st.a); if st.b == GK_RETURN && st.c != NO: _scan_e(g, st.c) }
   elif k == SK_IF: _scan_if(g, st.a)
-  elif k == SK_WHILE { g.scan_d++; _scan_e(g, st.a); if st.flag { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2) }; _scan_invs(g, st); _scan_s(g, st.b, st.c); g.scan_d-- }
-  elif k == SK_FOR_RANGE { _scan_e(g, st.a); _scan_e(g, st.b); _rec(g, si.var_id, T_U64); _wr(g, si.var_id, 2); g.scan_d++; _scan_invs(g, st); _scan_s(g, st.c, st.d); g.scan_d-- }
-  elif k == SK_FOR_ITER { _scan_e(g, st.a); if st.flag { _rec(g, si.var2_id, T_U64); _wr(g, si.var2_id, 2) }; _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2); g.scan_d++; if st.b != NO { _scan_e(g, st.b) }; _scan_invs(g, st); _scan_s(g, st.c, st.d); g.scan_d-- }
+  elif k == SK_WHILE { g.scan_d++; _scan_e(g, st.a); if st.flag { _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2) }; _scan_header(g, st); _scan_s(g, st.b, st.c); g.scan_d-- }
+  elif k == SK_FOR_RANGE { _scan_e(g, st.a); _scan_e(g, st.b); _rec(g, si.var_id, T_U64); _wr(g, si.var_id, 2); g.scan_d++; _scan_header(g, st, st.filter); _scan_s(g, st.c, st.d); g.scan_d-- }
+  elif k == SK_FOR_ITER { _scan_e(g, st.a); if st.flag { _rec(g, si.var2_id, T_U64); _wr(g, si.var2_id, 2) }; _rec(g, si.var_id, si.var_ty); _wr(g, si.var_id, 2); g.scan_d++; _scan_header(g, st, st.b); _scan_s(g, st.c, st.d); g.scan_d-- }
   elif k == SK_MATCH: _scan_m(g, st.a, st.b, st.c)
   elif k == SK_DEFER || k == SK_TRUST: _scan_s(g, st.a, st.b)
 
@@ -117,7 +119,7 @@ _scan_e(g *WGen, id uint):
   if !ex.flag && bk == K_ARRAY { _mark_addr(g, ex.a) } elif bk == K_PTR && g.sm.vec_buf_elem(bt) == NO { _rd_ptr(g, ex.a) }
   _scan_e(g, ex.a); _scan_e(g, ex.b)
  elif k == EK_COALESCE { _scan_e(g, ex.a); _scan_e(g, ex.b) }
- elif k == EK_CHAINED { for i..ex.b: _scan_e(g, g.sm.ctx.ids[ex.a + i]) }
+ elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b: _scan_e(g, g.sm.ctx.ids[ex.a + i]) }
  elif k == EK_IN { _scan_e(g, ex.a); for i..ex.c: _scan_e(g, g.sm.ctx.ids[ex.b + i]) }
  elif k == EK_ADDROF { _mark_addr(g, ex.a); _scan_e(g, ex.a) }
  elif k == EK_DEREF || k == EK_TRY { if k == EK_DEREF { _rd_ptr(g, ex.a) }; _scan_e(g, ex.a) }
@@ -149,7 +151,6 @@ _scan_e(g *WGen, id uint):
    cp = g.sm.caps[ei.r3 + ci]
    if cp.outer_cap != NO: _use(g, 0)
    elif !cp.is_self && cp.outer_lid != NO: _nopin(g, cp.outer_lid)
- elif k == EK_ARRAY { for i..ex.b: _scan_e(g, g.sm.ctx.ids[ex.a + i]) }
  elif k == EK_IF: _scan_if(g, ex.a)
  elif k == EK_MATCH: _scan_m(g, ex.a, ex.b, ex.c)
  elif k == EK_TRUST: _scan_s(g, ex.a, ex.b)

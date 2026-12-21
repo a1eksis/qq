@@ -108,7 +108,12 @@ pub(super) fn stmts_trust_kind(arena: &Arena, stmts: &[StmtId]) -> (bool, bool) 
         Stmt::Trust { is_arena, body } => or_tb((true, *is_arena), stmts_trust_kind(arena, body)),
         Stmt::Defer(b) => stmts_trust_kind(arena, b),
         Stmt::While { cond, invs, body, .. } => invs.iter().fold(or_tb(expr_trust_kind(arena, *cond), stmts_trust_kind(arena, body)), |x, &e| or_tb(x, expr_trust_kind(arena, e))),
-        Stmt::ForRange { start, end, invs, body, .. } => invs.iter().fold(or_tb(or_tb(expr_trust_kind(arena, *start), expr_trust_kind(arena, *end)), stmts_trust_kind(arena, body)), |x, &e| or_tb(x, expr_trust_kind(arena, e))),
+        Stmt::ForRange { start, end, filter, invs, body, .. } => {
+            let bounds = or_tb(expr_trust_kind(arena, *start), expr_trust_kind(arena, *end));
+            filter.iter().chain(invs).fold(or_tb(bounds, stmts_trust_kind(arena, body)), |a, &e| {
+                or_tb(a, expr_trust_kind(arena, e))
+            })
+        }
         Stmt::ForIter { iter, filter, invs, body, .. } => filter.iter().chain(invs.iter()).fold(or_tb(expr_trust_kind(arena, *iter), stmts_trust_kind(arena, body)), |x, &e| or_tb(x, expr_trust_kind(arena, e))),
         Stmt::If { cond, then_body, elifs, else_body, .. } => {
             let mut r = or_tb(expr_trust_kind(arena, *cond), stmts_trust_kind(arena, then_body));

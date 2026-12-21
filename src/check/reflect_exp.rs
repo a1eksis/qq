@@ -160,8 +160,8 @@ impl Checker<'_> {
                 let mark = ec.scope.len();
                 if let Some(iv) = &idx_var { ec.scope.push(iv.clone()); }
                 ec.scope.push(var.clone());
-                let saved_brk = ec.brk_flag.take();
                 let f2 = filter.map(|e| self.rf_expand_expr(arena, e, ec, lim));
+                let saved_brk = ec.brk_flag.take();
                 let invs2 = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec, lim)).collect();
                 let b2 = self.rf_expand_stmts(arena, &body, ec, lim);
                 ec.brk_flag = saved_brk; ec.scope.truncate(mark);
@@ -265,15 +265,18 @@ impl Checker<'_> {
                 ec.brk_flag = saved_brk;
                 out.push(arena.stmt(Stmt::While { bind, cond: c2, invs: invs2, body: b2 }, span));
             }
-            Stmt::ForRange { var, start, end, inclusive, invs, body } => {
+            Stmt::ForRange { var, start, end, inclusive, filter, invs, body } => {
                 let s2 = self.rf_expand_expr(arena, start, ec, lim);
                 let e2 = self.rf_expand_expr(arena, end, ec, lim);
                 let mark = ec.scope.len(); ec.scope.push(var.clone());
+                let filter = filter.map(|e| self.rf_expand_expr(arena, e, ec, lim));
                 let saved_brk = ec.brk_flag.take();
                 let invs2 = invs.iter().map(|&e| self.rf_expand_expr(arena, e, ec, lim)).collect();
                 let b2 = self.rf_expand_stmts(arena, &body, ec, lim);
                 ec.brk_flag = saved_brk; ec.scope.truncate(mark);
-                out.push(arena.stmt(Stmt::ForRange { var, start: s2, end: e2, inclusive, invs: invs2, body: b2 }, span));
+                out.push(arena.stmt(Stmt::ForRange {
+                    var, start: s2, end: e2, inclusive, filter, invs: invs2, body: b2,
+                }, span));
             }
             Stmt::Defer(b) => { let saved = ec.brk_flag.take(); let b2 = self.rf_expand_stmts(arena, &b, ec, lim); ec.brk_flag = saved; out.push(arena.stmt(Stmt::Defer(b2), span)); }
             Stmt::Trust { is_arena, body } => { let b2 = self.rf_expand_stmts(arena, &body, ec, lim); out.push(arena.stmt(Stmt::Trust { is_arena, body: b2 }, span)); }

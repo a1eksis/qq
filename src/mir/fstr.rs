@@ -111,6 +111,7 @@ impl Lowerer<'_> {
         let cap = self.const_u64(estimate_fstr_cap(fparts));
         self.emit(Inst::Call { dst: None, err: None, func: buf_new, args: vec![sret, cap] });
         for (p, &pfid) in fparts.iter().zip(part_fns.iter()) {
+            let base = self.cleanups.len();
             let mut cargs = vec![sret];
             match p {
                 FPart::Lit(b) => {
@@ -126,6 +127,7 @@ impl Lowerer<'_> {
                 }
             }
             self.emit(Inst::Call { dst: None, err: None, func: pfid, args: cargs });
+            if self.cleanups.len() > base { self.run_cleanups_from(base, true); }
         }
         Some(Val::Addr(sret))
     }

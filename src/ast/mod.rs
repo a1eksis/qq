@@ -314,6 +314,7 @@ pub enum Stmt {
         start: ExprId,
         end: ExprId,
         inclusive: bool,
+        filter: Option<ExprId>,
         invs: Vec<ExprId>,
         body: Vec<StmtId>,
     },

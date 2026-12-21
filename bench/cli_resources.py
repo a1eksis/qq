@@ -259,7 +259,8 @@ def check(qq, tmp):
             digest.update(len(piece).to_bytes(8, "little"))
             digest.update(piece)
     run("add", "alpha=path:alpha", "--json", cwd=tmp)
-    run("pkg-verify", "--json", cwd=tmp)
+    verified = json.loads(run("pkg-verify", "--json", cwd=tmp))
+    assert verified["ok"] is True and type(verified["n"]) is int and verified["n"] == 1, verified
     (tmp / "consumer.qq").write_text("import alpha/a\nmain() uint: a.inc(2)\n")
     run("check", "consumer.qq", cwd=tmp)
     info = json.loads(run("info", "alpha", "--json", cwd=tmp))

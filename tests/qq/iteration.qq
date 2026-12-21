@@ -87,6 +87,24 @@ test "loop bounds and nested continue":
    s=s*10+i+j
  assert(visits==3 && s==13)
 
+_range_bound(n uint, trace *uint) uint { *trace=*trace*10+n; n }
+_keep_even(i uint, visits *uint) bool { *visits+=1; i%2==0 }
+
+test "range filters evaluate bounds once and visit every index":
+ trace=0; visits=0; done=0; s=0
+ for i in _range_bound(1,&trace).._range_bound(6,&trace) if _keep_even(i,&visits):
+  defer done++
+  if i==2: continue
+  s+=i
+ assert(trace==16 && visits==5 && done==2 && s==4)
+ // Rejecting the last inclusive index must still terminate without wrapping.
+ umax=0xffff_ffff_ffff_ffff
+ visits=0; kept=0
+ for i in (umax-2)..=umax if _keep_even(i,&visits):
+  kept++
+  if kept>1: break
+ assert(visits==3 && kept==1)
+
 _ready(attempts *uint) ?bool:
  *attempts+=1
  if *attempts==1: return none
@@ -166,3 +184,22 @@ test "extended f-string specs and stdlib closure combinators":
  lines = 0
  str.lines_each("a\r\nb\nc\n", |ln| { assert(ln.len == 1); lines++ })
  assert(lines == 3)
+
+_draft_size(p const *?str.Buf) uint:
+ if text=*p: return text.len
+ 0
+
+test "preview draft sizes before taking the last draft to edit":
+ drafts=vec.new<?str.Buf>()
+ drafts.push(none)
+ drafts.push(str.repeat("ha",2))
+ assert(drafts.at(2)==none)
+ empty=drafts.at(0) else trap()
+ assert(_draft_size(empty)==0)
+ last=drafts.at(1) else trap()
+ assert(_draft_size(last)==4)
+ draft=drafts.pop() else trap()
+ if text=draft:
+  text.push("!")
+  assert(text.as_str()=="haha!")
+ else: assert(false)

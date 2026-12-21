@@ -3,66 +3,11 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 // --- 1. 4B/8B consecutive LE/BE `BO_OR` byte-load fusion ---
-struct ByteLane: ok bool, brk, br1, br2, bkind, ilid, delta, lane, ieid uint
-
-_flat_or(sm *Sema, id uint, out *uint, cnt *uint) bool:
- ex = sm.ctx.exprs[id]
- if ex.kind == EK_BINARY && ex.a == BO_OR: return _flat_or(sm, ex.b, out, cnt) && _flat_or(sm, ex.c, out, cnt)
- if *cnt >= 8: return false
- out[*cnt] = id; *cnt += 1; true
-
-_parse_byte_lane(sm *Sema, id uint) ByteLane:
- cur = id; sh = 0; ex = sm.ctx.exprs[cur]
- if ex.kind == EK_BINARY && ex.a == BO_SHL:
-  c = const_u64(sm, ex.c); st = sm.tys[sm.einfo[cur].ty]
-  if !c.ok || (c.v & 7) != 0 || c.v >= 64 || st.kind != K_INT || st.a < c.v + 8: return ByteLane{}
-  sh = c.v; cur = ex.b
- for _step..3:
-  ce = sm.ctx.exprs[cur]; if ce.kind != EK_CAST: break
-  ct = sm.tys[sm.einfo[cur].ty]; if ct.kind != K_INT || ct.flag: return ByteLane{}
-  cur = ce.b
- ie = sm.ctx.exprs[cur]; iei = sm.einfo[cur]; et = sm.tys[iei.ty]
- if ie.kind != EK_INDEX || ie.flag || et.kind != K_INT || et.flag || et.a != 8: return ByteLane{}
- ae = sm.ctx.exprs[ie.a]; aei = sm.einfo[ie.a]
- if ae.kind != EK_IDENT || sm.vec_buf_elem(aei.ty) != NO: return ByteLane{}
- bkind = sm.tys[aei.ty].kind
- if aei.rk == RK_LOCAL { if !(bkind in K_PTR,K_ARRAY,K_SLICE,K_STR,K_BYTES): return ByteLane{} }
- elif aei.rk == RK_SELF_FIELD { if bkind != K_PTR: return ByteLane{} }
- else: return ByteLane{}
- ilid = NO; delta = 0; xe = sm.ctx.exprs[ie.b]; xei = sm.einfo[ie.b]
- if xe.kind == EK_IDENT && xei.rk == RK_LOCAL && sm.einfo[ie.b].ty == T_U64: ilid = xei.r1
- elif xe.kind == EK_BINARY && xe.a == BO_ADD:
-  le = sm.ctx.exprs[xe.b]; lei = sm.einfo[xe.b]; rc = const_u64(sm, xe.c)
-  if le.kind == EK_IDENT && lei.rk == RK_LOCAL && lei.ty == T_U64 && rc.ok { ilid = lei.r1; delta = rc.v }
-  else: return ByteLane{}
- else { dc = const_u64(sm, ie.b); if !dc.ok { return ByteLane{} }; delta = dc.v }
- ByteLane{ok=true brk=aei.rk br1=aei.r1 br2=aei.r2 bkind=bkind ilid=ilid delta=delta lane=sh >> 3 ieid=cur}
-
-_lane_needs_chk(g *XGen, l ByteLane) bool:
- if l.bkind == K_PTR || g.unchecked || is_elid(g, l.ieid): return false
- if l.bkind == K_ARRAY:
-  ie = g.sm.ctx.exprs[l.ieid]; bty = g.sm.tys[g.sm.einfo[ie.a].ty]
-  return !idx_const_ok(g.sm, ie.b, bty.b)
- true
-
 /// Fuses 4- or 8-byte consecutive LE/BE `BO_OR` byte-load trees into a single `mov eax/rax, [...]` (+ `bswap`).
 try_or_load(g *XGen, lhs, rhs, cty uint) bool uses alloc mem:
- ct = g.sm.tys[cty]
- if ct.kind != K_INT || ct.flag || (ct.a != 32 && ct.a != 64): return false
- leaves uint[8]; nl = 0
- if !_flat_or(g.sm, lhs, leaves.ptr, &nl) || !_flat_or(g.sm, rhs, leaves.ptr, &nl) || (nl != 4 && nl != 8) || (nl == 8 && ct.a != 64): return false
- l0 = _parse_byte_lane(g.sm, leaves[0])
- if !l0.ok || l0.lane >= nl || _lane_needs_chk(g, l0): return false
- deltas uint[8]; lanes uint[8]; deltas[0] = l0.delta; lanes[0] = l0.lane; min_d = l0.delta
- for i in 1..nl:
-  li = _parse_byte_lane(g.sm, leaves[i])
-  if !li.ok || li.lane >= nl || li.brk != l0.brk || li.br1 != l0.br1 || li.br2 != l0.br2 || li.ilid != l0.ilid || _lane_needs_chk(g, li): return false
-  deltas[i] = li.delta; lanes[i] = li.lane; if li.delta < min_d: min_d = li.delta
- mask = 0; is_le = true; is_be = true
- for i..nl:
-  rel = deltas[i] - min_d; if rel >= nl: return false
-  mask |= 1 << rel; if lanes[i] != rel { is_le = false }; if lanes[i] != nl - 1 - rel { is_be = false }
- if mask != ((1 << nl) - 1) || (!is_le && !is_be) || min_d > 0x7fffffff: return false
+ m = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked)
+ if m.width == 0: return false
+ l0 = m.first; min_d = l0.delta; nl = m.width
  br = R11
  if l0.brk == RK_SELF_FIELD:
   off = g.sm.sfields[g.sm.structs[l0.br1].f_s + l0.br2].off
@@ -81,7 +26,7 @@ try_or_load(g *XGen, lhs, rhs, cty uint) bool uses alloc mem:
   if ir == 0 { ld64_fp(g, R10, g.loc_off[l0.ilid]); ir = R10 }
   g.a.load_idx(RAX, br, ir, 0, min_d as int, nl)
  else: g.a.load(RAX, br, min_d as int, nl)
- if is_be { if nl == 4: g.a.bswap32(RAX) else: g.a.bswap64(RAX) }
+ if m.big { if nl == 4: g.a.bswap32(RAX) else: g.a.bswap64(RAX) }
  true
 
 // --- 2. Branchless `cmovcc` if-conversion for pure scalar `if c: a else: b` ---

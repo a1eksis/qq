@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check observable ownership order against a small independent value model.
 
-A trace records owner IDs, 6 (defer or continuation), 7 (committed), 8 (caught)
-and 9 (fallible operation). Close only logs the ID. The harness prints a count
-as well so even an extra close on zeroed storage cannot disappear.
+A trace records owner IDs and the order of observable events such as a
+read, catch or commit. Each suite defines its markers. Also compare event
+counts so an extra close on zeroed storage cannot disappear.
 """
 from __future__ import annotations
 
@@ -301,7 +301,8 @@ def compare(result, rows):
 
 
 def main():
-    from ownership_replacement import program as replacements
+    from cases import ownership_slots, ownership_steps
+    import ownership_replacement
 
     targets = {t.name: t for t in tb.TARGETS}
     targets["native-s0"] = tb.TargetCfg("native-s0", "native", ("-t", "native"))
@@ -316,9 +317,15 @@ def main():
         if name not in targets:
             parser.error(f"unknown target {name!r}")
 
+    suites = (
+        ("tuple", program),
+        ("replacement", ownership_replacement.program),
+        ("steps", ownership_steps.program),
+        ("slots", ownership_slots.program),
+    )
     failures = 0
     with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
-        for suite, generate in [("tuple", program), ("replacement", replacements)]:
+        for suite, generate in suites:
             src = Path(tmp) / f"{suite}.qq"
             source, rows = generate()
             assert rows and all(0 < len(s) <= 19 and s.isdecimal() for _, s in rows)

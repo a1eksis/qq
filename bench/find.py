@@ -90,6 +90,8 @@ test "hidden": assert(true)
     sigs = run("std", "str", std=std).splitlines()
     assert all(f"{r['sig']}:{r['line']}" in sigs for r in real)
     assert run("find", "vec.Vec.push", "--json", std=std)[0]["name"] == "Vec.push"
+    moved = run("find", "vec take ownership", "--json", std=std)
+    assert [r["name"] for r in moved[:2]] == ["Vec.pop", "Vec.swap_remove"], moved
     decimals = run("find", "parse decimal without allocation", "--json", std=std)
     assert decimals and (decimals[0]["mod"], decimals[0]["name"]) == ("decimal", "parse")
     assert {"parse_u64", "parse_i64"} <= {r["name"] for r in decimals if r["mod"] == "str"}
@@ -99,6 +101,13 @@ test "hidden": assert(true)
     exact = run("find", "allocation-free decimal parsing", "--json", std=std)
     assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)
     for query, mod, name in (("stream compressed file", "gzip_enc", "encoder"),
+                             ("streaming compressed files", "gzip_enc", "encoder"),
+                             ("parsing decimals without allocation", "decimal", "parse"),
+                             ("vec borrow element", "vec", "Vec.at"),
+                             ("spawn typed thread", "par", "go"),
+                             ("spawn thread no result", "par", "go_void"),
+                             ("shared read only value", "par", "shared"),
+                             ("shared mutation lock", "par", "shared_lock"),
                              ("allocation-free chunks", "iter", "chunks"),
                              ("borrowed windows", "iter", "windows"),
                              ("cookie order", "cookies", "Reader.next"),

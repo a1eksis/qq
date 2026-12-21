@@ -137,10 +137,13 @@ bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut ui
  sc.match_own.push(safety_state.Payload{pb.var_id false})
  false
 
-// The present branch either borrows through const *?T or takes ownership.
-take_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned bool,bk byte,key uint) bool uses alloc mem io:
+// The present branch can borrow a const pointee or its optional field.
+take_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned bool,bk byte,key uint,owners *safety_state.OwnPair) bool uses alloc mem io:
  sm=sc.sm; e=sm.ctx.exprs[cond]
- if owned && e.kind==EK_DEREF && sm.is_const_ptr(sm.einfo[e.a].ty):
+ if owned && (e.kind==EK_DEREF || e.kind==EK_FIELD) && sm.is_const_ptr(sm.einfo[e.a].ty):
+  // Match the roots of p=&row.item followed by if x=*p.
+  if sm.einfo[cond].rk==RK_FIELD && safety_util.is_escape_expr_ty(sm,cond):
+   safety_borrow.collect_place_owners(sc,cond,st,&owners.b)
   sc.match_own.push(safety_state.Payload{=vid readonly=true})
   return false
  safety_index.check_const_value(sc,cond,NO)

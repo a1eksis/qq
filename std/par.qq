@@ -25,6 +25,8 @@ struct Future<R>: th sync.Thread, box *byte, res_ptr *R
 
 _const_ref<C>(p *C) const *C: trust { (p as uint) as const *C }
 
+/// Spawn a thread with a typed Send argument and result. Join once for the result.
+/// Dropping the future joins the worker and discards its result.
 go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
  trust:
   jb=alloc(FnJob<A,R>.size) as *FnJob<A,R>; jb.f=f; jb.arg=arg; jb.slot.w=jb
@@ -39,6 +41,7 @@ Future<R>.close() uses alloc sync:
  _=th.join(); if (box as uint)==0: return
  drop_val(res_ptr); trust { free(box); box=0 as *byte; res_ptr=0 as *R }
 
+/// Spawn a thread with a typed Send argument and no result. The handle joins on scope exit.
 go_void<A>(f fn(A),arg A) sync.Thread!thread uses alloc sync:
  jb=_void_job(f,arg)
  trust { sync.spawn(_run_work,(&jb.slot) as uint) !thread { drop_val(&jb.arg); free(jb); fail thread } }
@@ -51,6 +54,7 @@ pool_submit<A>(p *sync.Pool,f fn(A),arg A) bool uses alloc sync:
 /// Structured thread scope joining all spawned threads on `.wait()` or scope exit.
 struct Scope: threads vec.Vec<sync.Thread>
 scope() Scope uses alloc: Scope{threads=vec.new<sync.Thread>()}
+/// Spawn a worker with a typed Send argument. Join the group with `wait()` or on scope exit.
 Scope.go<A>(f fn(A),arg A)!thread uses alloc sync { th=go_void(f,arg)?; threads.push(th) }
 Scope.wait() uses sync: threads.clear()
 Scope.close() uses alloc sync: threads.close()
@@ -73,8 +77,9 @@ Locked<T>.swap(v T) T uses sync { mu.lock(); old=_exchange(&val,v); mu.unlock();
 Locked<T>.close() uses alloc sync { if T.has_close: drop_val(&val); mu.close() }
 
 struct ArcBox<T>: rc sync.Atomic, val T
-/// Atomic ref-counted handle (`Arc<T>`).
+/// Atomic reference-counted handle (`Arc<T>`).
 struct Shared<T>: p *ArcBox<T>
+/// Share a value for read-only access. Clone the handle and read with `as_ref()`.
 shared<T>(v T) Shared<T> uses alloc sync: trust { b=alloc(ArcBox<T>.size) as *ArcBox<T>; b.rc=sync.atomic(1); b.val=v; Shared<T>{p=b} }
 Shared<T>.clone() Shared<T> uses sync panic { assert((p as uint)!=0); _=p.rc.inc(); Shared<T>{=p} }
 Shared<T>.as_ref() const *T uses panic { assert((p as uint)!=0); &p.val }
@@ -91,6 +96,7 @@ Shared<T>.close() uses alloc sync { if _last=take_last() {} }
 struct ArcLockBox<T>: rc sync.Atomic, mu sync.Mutex, val T
 /// Fused `Arc<Mutex<T>>` in one allocation.
 struct SharedLock<T>: p *ArcLockBox<T>
+/// Share a value for mutation under a lock. Keep the guard alive while using `as_mut()`.
 shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val=v; SharedLock<T>{p=b} }
 SharedLock<T>.clone() SharedLock<T> uses sync panic { assert((p as uint)!=0); _=p.rc.inc(); SharedLock<T>{=p} }
 SharedLock<T>.lock() LockGuard<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); LockGuard<T>{mu=&p.mu ptr=&p.val} }

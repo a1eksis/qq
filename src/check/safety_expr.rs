@@ -64,7 +64,16 @@ impl Checker<'_> {
             Expr::Call { callee, args, .. } => self.safety_call(arena, id, *callee, args, span, sum, sc, st)
                 || self.array_call_storage(arena, id),
             Expr::FStr(ps) => {
-                for p in ps { if let FPart::Expr(x, _) = p { self.safety_expr(arena, *x, sum, sc, st, Dest::Read); } }
+                for p in ps {
+                    let FPart::Expr(x, _) = p else { continue };
+                    self.safety_expr(arena, *x, sum, sc, st, Dest::Read);
+                    let base = match arena.get_expr(*x).0 { Expr::AddrOf(b) => *b, _ => *x };
+                    if sum.is_owning_expr(&self.types, &self.expr_ty, base)
+                        && !matches!(self.expr_res.get(&base), Some(ExprRes::FStr { pending: true, .. }))
+                        && self.fresh_base(arena, base, self.scalar_storage(base)) {
+                        self.drop_temp(arena, sc, base, sc.in_trust, super::implicit::Temp::Pending);
+                    }
+                }
                 self.expr_ty[id.0 as usize] == self.types.str_
             }
             Expr::ArrayLit(es) => {
@@ -244,6 +253,7 @@ impl Checker<'_> {
             Some(ExprRes::PushFStr { recv, push_fn, .. }) => {
                 if let Some(r) = *recv {
                     self.check_const_method_call(arena, id, r, *push_fn, span, sum, sc, false);
+                    self.plan_receiver(arena, sc, sum, *push_fn, r, id);
                     self.safety_expr(arena, r, sum, sc, st, Dest::Read);
                 }
                 for a in args { self.safety_expr(arena, a.value, sum, sc, st, Dest::Read); }

@@ -242,7 +242,8 @@ impl Checker<'_> {
             Stmt::If { cond_bind: None, cond, then_body, elifs, else_body } => read(*cond) && block(then_body)
                 && elifs.iter().all(|(n, c, b)| n.is_none() && read(*c) && block(b)) && block(else_body),
             Stmt::While { bind: None, cond, invs, body } => invs.is_empty() && read(*cond) && block(body),
-            Stmt::ForRange { start, end, invs, body, .. } => invs.is_empty() && read(*start) && read(*end) && block(body),
+            Stmt::ForRange { start, end, filter, invs, body, .. } =>
+                invs.is_empty() && read(*start) && read(*end) && filter.is_none_or(read) && block(body),
             Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Fail(_) => true,
             _ => false,
         })

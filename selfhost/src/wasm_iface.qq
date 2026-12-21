@@ -166,12 +166,12 @@ emit_slice(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
 
 emit_catch(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
  ii = g.sm.einfo[ex.a]
- if !ii.fallible { emit_or_val(g, ex.a, dst); return }
+ if !ii.fallible { wasm_expr.emit_val(g, ex.a, dst); return }
  rty = ii.ty; sc = is_scalar(g.sm, rty)
  vs = if rty == tys.T_VOID: NO elif sc: wasm_reg.WLOC_TAG | wasm_reg.alloc_i64(g) elif dst != NO: dst else: alloc_tmp_ty(g, rty)
  if vs != NO { if (vs & wasm_reg.WLOC_TAG) != 0 { i64c(&g.b, 0); lset(&g.b, vs & wasm_reg.WLOC_MASK) } else: emit_zero_fp(g, vs, g.sm.ty_size(rty)) }
  eloc = wasm_reg.alloc_i64(g)
- if rty == tys.T_VOID: emit_or_val(g, ex.a, NO) else: wasm_reg.emit_into_slot(g, ex.a, rty, vs)
+ if rty == tys.T_VOID: wasm_expr.emit_val(g, ex.a, NO) else: wasm_reg.emit_into_slot(g, ex.a, rty, vs)
  gget(&g.b, GLOB_ERR); wasm_enc.op(&g.b, I64_ZEXT32); lset(&g.b, eloc)
  begin_blk(g, VOID)
  gget(&g.b, GLOB_ERR); wasm_enc.op(&g.b, I32_EQZ); br_if(&g.b, 0)
@@ -202,7 +202,9 @@ has_cont(sm *Sema, s, n uint) bool:
   elif k == SK_TRUST || k == SK_DEFER { if has_cont(sm, st.a, st.b): return true }
   elif k == SK_GUARD { if _hc_e(sm, st.a) || (st.b == GK_RETURN && st.c != NO && _hc_e(sm, st.c)): return true }
   // Nested headers still target this loop. Only the body gets its own labels.
-  elif k == SK_FOR_RANGE || k == SK_FOR_ITER { if _hc_e(sm, st.a) || (st.b != NO && _hc_e(sm, st.b)): return true }
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER:
+   if _hc_e(sm, st.a) || (st.b != NO && _hc_e(sm, st.b)): return true
+   if k == SK_FOR_RANGE && st.filter != NO && _hc_e(sm, st.filter): return true
   elif k == SK_ASSIGN { if _hc_e(sm, st.a) || _hc_e(sm, st.c): return true }
   elif k in SK_EXPR, SK_INCDEC, SK_RETURN, SK_WITH, SK_USE, SK_WHILE { if st.a != NO && _hc_e(sm, st.a): return true }
   elif k == SK_DECL { if st.b != NO && _hc_e(sm, st.b): return true }
@@ -464,23 +466,3 @@ emit_or_match_binds(g *WGen, sslot, sty uint, ar MatchArm) uses alloc mem:
    bj = patterns.bind_index(g.sm, ar.p_s, ar.p_s + j, bi)
    if bj != NO && bj < vj.f_n: _bind_from(g, sslot, sslot + g.sm.vfields[vj.f_s + bj].off, pb)
   end_blk(g)
-
-_emit_push_fstr_r2(g *WGen, ex Expr, ei ExprInfo):
- ci = g.sm.einfo[ex.a]; arg_eid = ei.r1; fex = g.sm.ctx.exprs[arg_eid]; fei = g.sm.einfo[arg_eid]
- recv_s = alloc_tmp(g, 8, 8); lget(&g.b, g.fp_loc)
- if ci.r2 != 0: wasm_reg.ld_self(g)
- else { base = g.sm.ctx.exprs[ex.a].a; if g.sm.is_ptr(g.sm.einfo[base].ty): wasm_expr.emit_val(g, base, NO) else: wasm_expr.emit_addr(g, base) }
- mem_op(&g.b, I64_ST, 0, recv_s)
- tmp_s = alloc_tmp(g, 24, 8); wasm_stmt.emit_fstr(g, fex, fei, tmp_s); emit_drop_fp(g)
- ld_fp(g, recv_s); fp_addr(g, tmp_s); call_fn(g, ei.r2)
- fp_addr(g, tmp_s); call_fn(g, ei.r3)
-
-emit_stmt_expr(g *WGen, eid uint) uses alloc mem:
- ei = g.sm.einfo[eid]
- if ei.rk == RK_PUSH_FSTR && ei.r4 == 2 { _emit_push_fstr_r2(g, g.sm.ctx.exprs[eid], ei); return }
- fstr_push.wasm_stmt_expr(g, eid)
-
-emit_or_val(g *WGen, eid, dst uint) uses alloc mem:
- ei = g.sm.einfo[eid]
- if ei.rk == RK_PUSH_FSTR && ei.r4 == 2 { _emit_push_fstr_r2(g, g.sm.ctx.exprs[eid], ei); return }
- fstr_push.wasm_emit_or_val(g, eid, dst)

@@ -100,6 +100,11 @@ def check(qq, seed, cwd):
     assert not err and b"root_trust=0 root_mem=0" in out, (out, err)
     assert report("bad(): assert(false)\n", 1)["disproved"] == 1
     assert report("div(n uint) uint: 1/n\n")["unresolved_obligations"] == 1
+    # Only a completed slice with the same offset on both sides has a known width.
+    window = "at(s const []byte,i,j uint) byte:\n w=s[i..i+8]\n w[7]\n"
+    assert report(window)["proved"] == 1
+    assert report(window.replace("i+8", "j+8"))["unresolved_obligations"] == 1
+    assert report(window.replace(" w[7]", " w=s[i..j]\n w[7]"))["unresolved_obligations"] == 1
     assert report(OWNER)["possible_leaks"] == 0
     assert not run("c", "--warn-leaks", "--json").get("warnings")
     discarded = OWNER.replace("x=Handle", "_=Handle")
@@ -142,6 +147,17 @@ def check(qq, seed, cwd):
             assert seed_err["code"] == "E130" and seed_err["mutation"] == expected, seed_err
     err, = report("bad(raw str.Buf) str uses alloc: raw.as_str()\n", 1)["errors"]
     assert err["code"] == "E130" and "mutation" not in err, err
+    # A moved buffer's view follows its new owner. Implicit cleanup has no write location.
+    main.write_text('f() uses alloc:\n x=str.buf_new()\n y=str.buf_new()\n text=x.as_str()\n'
+                    ' y=x\n x=str.buf_new()\n y.push("next")\n _=text.len\n' + main.read_text())
+    for exe in filter(None, (qq, seed)):
+        for flags in ((), ("--fix", "--dry-run")):
+            out, notes = run("check", *flags, exe=exe, code=1)
+            assert not out and notes.count(b"error[E130]") == 2, (out, notes)
+            assert notes.count(b"note:") == 1 and b"main.qq:7:2: note: borrow invalidated here" in notes
+        compact, stderr = run("check", "--compact", exe=exe, code=1)
+        assert not stderr and compact.count(b"(mutation at ") == 1, compact
+        assert b"8:4 E130 use of 'text' invalidated by mutation of 'y' (mutation at 7:2)" in compact
     report("f(\n", 1)
     main.unlink()
     assert run("safety", "--json", code=1)["errors"][0]["code"] == "E001"

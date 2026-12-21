@@ -32,12 +32,14 @@ def check(qq, qqc, wd):
             assert run("explain", "--json", code, exe=qqc) == ans
         answers[code] = ans
 
+    assert "filter" in answers["E119"]["action"] and "outer loop" in answers["E119"]["action"]
     # Discovery must stay off even when the current directory looks like a project.
     (wd / "qq.toml").write_text('entry="absent.qq"\n')
     for exe in filter(None, (qq, qqc)):
-        ans = answers["E130"]
-        assert run("explain", "--json", "E130", exe=exe) == ans
-        assert run("explain", "E130", exe=exe) == f"E130 {ans['msg']}. {ans['action']}\n"
+        for code in ("E119", "E130"):
+            ans = answers[code]
+            assert run("explain", "--json", code, exe=exe) == ans
+            assert run("explain", code, exe=exe) == f"{code} {ans['msg']}. {ans['action']}\n"
         for args in ((), ("130",), ("E13",), ("E1300",), ("E13x",), ("E130", "E112"), ("--bad", "E130")):
             bad = run("explain", *args, "--json", status=2, exe=exe)
             assert not bad["ok"] and bad["errors"][0]["code"] == "E001", bad

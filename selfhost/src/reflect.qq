@@ -177,7 +177,10 @@ stmts_need_reflect(sm *Sema, mi, ss, sn, s, n uint) bool uses alloc mem io:
   elif k == SK_IF { if _if_needs_rf(sm, mi, ss, sn, st.a): return true }
   elif k == SK_MATCH { if _match_needs_rf(sm, mi, ss, sn, st.a, st.b, st.c): return true }
   elif k == SK_WHILE { if _expr_needs_rf(sm, mi, ss, sn, st.a) || stmts_need_reflect(sm, mi, ss, sn, st.b, st.c): return true }
-  elif k == SK_FOR_RANGE { if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b) || stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true }
+  elif k == SK_FOR_RANGE:
+   if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.b): return true
+   if st.filter != NO && _expr_needs_rf(sm, mi, ss, sn, st.filter): return true
+   if stmts_need_reflect(sm, mi, ss, sn, st.c, st.d): return true
   elif k in SK_DEFER, SK_TRUST { if stmts_need_reflect(sm, mi, ss, sn, st.a, st.b): return true }
   elif k == SK_ASSIGN { if _expr_needs_rf(sm, mi, ss, sn, st.a) || _expr_needs_rf(sm, mi, ss, sn, st.c): return true }
   elif k == SK_DECL { if _expr_needs_rf(sm, mi, ss, sn, st.b): return true }
@@ -230,10 +233,16 @@ depth0_ctrl(ctx *Ctx, s, n uint) (bool, bool):
    for j..d.el_n { el = ctx.elifs[d.el_s + j]; hb, hc = _expr_d0_ctrl(ctx, el.cond); brk = brk || hb; cont = cont || hc; hb, hc = depth0_ctrl(ctx, el.b_s, el.b_n); brk = brk || hb; cont = cont || hc }
    hb, hc = depth0_ctrl(ctx, d.eb_s, d.eb_n); brk = brk || hb; cont = cont || hc
   elif k == SK_MATCH { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc; for j..st.c { ar = ctx.arms[st.b + j]; hb, hc = depth0_ctrl(ctx, ar.b_s, ar.b_n); brk = brk || hb; cont = cont || hc } }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER:
+   // Both bounds and any filter still target the enclosing reflected loop.
+   for part in [st.a, st.b, if k == SK_FOR_RANGE: st.filter as uint else: NO]:
+    hb, hc = _expr_d0_ctrl(ctx, part)
+    brk = brk || hb
+    cont = cont || hc
   elif k == SK_TRUST { hb, hc = depth0_ctrl(ctx, st.a, st.b); brk = brk || hb; cont = cont || hc }
   elif k == SK_ASSIGN { b1, c1 = _expr_d0_ctrl(ctx, st.a); b2, c2 = _expr_d0_ctrl(ctx, st.c); brk = brk || b1 || b2; cont = cont || c1 || c2 }
   elif k == SK_DECL { hb, hc = _expr_d0_ctrl(ctx, st.b); brk = brk || hb; cont = cont || hc }
-  elif k in SK_RETURN, SK_EXPR, SK_WITH, SK_USE, SK_INCDEC { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc }
+  elif k in SK_WHILE, SK_RETURN, SK_EXPR, SK_WITH, SK_USE, SK_INCDEC { hb, hc = _expr_d0_ctrl(ctx, st.a); brk = brk || hb; cont = cont || hc }
   elif k == SK_UNPACK { hb, hc = _expr_d0_ctrl(ctx, st.c); brk = brk || hb; cont = cont || hc }
  (brk, cont)
 

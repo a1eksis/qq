@@ -86,16 +86,6 @@ _emit_sdiv_const(g *XGen, lhs, du, cty uint, is_rem bool) bool:
 _emit_alu_rr(g *XGen, op, dst, src uint) { if op == BO_ADD: g.a.add(dst, src) elif op == BO_SUB: g.a.sub(dst, src) elif op == BO_MUL: g.a.imul(dst, src) elif op == BO_AND: g.a.and_(dst, src) elif op == BO_OR: g.a.or_(dst, src) elif op == BO_XOR: g.a.xor_(dst, src) }
 _emit_alu_ri(g *XGen, op, dst uint, v int) { if op == BO_ADD: g.a.add_i(dst, v) elif op == BO_SUB: g.a.sub_i(dst, v) elif op == BO_AND: g.a.and_i(dst, v) elif op == BO_OR: g.a.or_i(dst, v) elif op == BO_XOR: g.a.xor_i(dst, v) }
 
-_match_rot(sm *Sema, op, lhs, rhs, cty uint) (uint, uint, bool):
- if op != BO_OR && op != BO_XOR: return (NO, 0, false)
- ct = sm.tys[cty]; if ct.kind != K_INT || ct.flag || (ct.a != 64 && ct.a != 32): return (NO, 0, false)
- le = sm.ctx.exprs[lhs]; re = sm.ctx.exprs[rhs]; if le.kind != EK_BINARY || re.kind != EK_BINARY: return (NO, 0, false)
- sr = if le.a == BO_SHR: le else: re; sl = if le.a == BO_SHR: re else: le; if sr.a != BO_SHR || sl.a != BO_SHL: return (NO, 0, false)
- cr = const_u64(sm, sr.c); cl = const_u64(sm, sl.c); if !cr.ok || !cl.ok || cr.v == 0 || cl.v == 0 || cr.v + cl.v != ct.a: return (NO, 0, false)
- e1 = sm.ctx.exprs[sr.b]; e2 = sm.ctx.exprs[sl.b]; i1 = sm.einfo[sr.b]; i2 = sm.einfo[sl.b]
- if e1.kind != EK_IDENT || e2.kind != EK_IDENT || i1.rk != RK_LOCAL || i2.rk != RK_LOCAL || i1.r1 != i2.r1: return (NO, 0, false)
- t1 = sm.tys[i1.ty]; t2 = sm.tys[i2.ty]; if t1.kind != K_INT || t1.flag || t1.a != ct.a || t2.kind != K_INT || t2.flag || t2.a != ct.a: return (NO, 0, false)
- (sr.b, cr.v, ct.a == 32)
 _peel_rcx(sm *Sema, eid uint) uint:
  cur = eid
  while sm.ctx.exprs[cur].kind == EK_CAST:
@@ -117,7 +107,7 @@ _try_rhs_rcx(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  re = sm.ctx.exprs[rhs]; rty = sm.einfo[rhs].ty; rt = sm.tys[rty]
  if re.kind == EK_UNARY && (re.a == UO_BNOT || re.a == UO_NEG) && rt.kind == K_INT && rt.a == 64 && _can_ld_rcx(g, re.b) { x64_expr.emit_val(g, lhs, 0); _emit_ld_rcx(g, re.b); if re.a == UO_BNOT: g.a.not_(RCX) else: g.a.neg(RCX); _emit_alu_rr(g, op, RAX, RCX); norm_reg(g, RAX, cty); return true }
  if re.kind == EK_BINARY:
-  ve, rk, is32 = _match_rot(sm, re.a, re.b, re.c, rty)
+  ve, rk, is32 = bk_util.match_rot(sm, re.a, re.b, re.c, rty)
   if ve != NO { x64_expr.emit_val(g, lhs, 0); ld_loc(g, RCX, sm.einfo[ve].r1, sm.einfo[ve].ty); if is32: g.a.ror32_i(RCX, rk) else: g.a.ror_i(RCX, rk); _emit_alu_rr(g, op, RAX, RCX); norm_reg(g, RAX, cty); return true }
   if (re.a == BO_SHL || re.a == BO_SHR) && rt.kind == K_INT && rt.a == 64:
    sc = const_u64(sm, re.c)
@@ -147,7 +137,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  if ct.kind == K_FLOAT: return x64_fp.try_fp_bin(g, op, lhs, rhs, cty)
  sg = ct.kind == K_INT && ct.flag
  if op == BO_OR && x64_cmov.try_or_load(g, lhs, rhs, cty): return true
- ve, rk, is32 = _match_rot(g.sm, op, lhs, rhs, cty)
+ ve, rk, is32 = bk_util.match_rot(g.sm, op, lhs, rhs, cty)
  if ve != NO { lr = _lhs_reg(g, ve); g.a.mov_rr(RAX, lr); if is32: g.a.ror32_i(RAX, rk) else: g.a.ror_i(RAX, rk); return true }
  rc = const_u64(g.sm, rhs)
  if rc.ok:

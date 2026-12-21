@@ -1,0 +1,56 @@
+import ast; import lex; import prs; import chk; import verify; import tys
+
+test "verifier keeps only proved checks marked when reusing the output":
+ src="f(s str,i,d uint,ok bool) uint req i < s.len && ok:\n x=s[i] as uint\n for j..d inv ok: x+=j%(d|1)\n return (x / (popcnt(d) | 1)) % d\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="sample.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"sample",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _marks(&sm)
+
+_marks(sm *tys.Sema) uses alloc:
+ idx=ast.NO; div=ast.NO; rem=ast.NO; loop_rem=ast.NO
+ for i..sm.ctx.exprs.len:
+  ex=&sm.ctx.exprs[i]
+  if ex.kind==ast.EK_INDEX: idx=i
+  elif ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV: div=i
+  elif ex.kind==ast.EK_BINARY && ex.a==ast.BO_REM:
+   if sm.ctx.exprs[ex.c].kind==ast.EK_IDENT: rem=i
+   else: loop_rem=i
+ assert(idx!=ast.NO && div!=ast.NO && rem!=ast.NO && loop_rem!=ast.NO)
+
+ use live=vec.new<bool>()
+ use marks=vec.new<bool>()
+ for pass..2:
+  assume=pass==0
+  verify.compute_elidable_into(sm.ctx,sm,&live,false,assume,&marks)
+  assert(marks.len==sm.ctx.exprs.len)
+  // An unproved invariant cancels even an otherwise provable remainder.
+  for i..marks.len:
+   expected=i==div || (assume && (i==idx || i==loop_rem))
+   assert(marks[i]==expected)
+ live.reset_zeros(sm.fns.len)
+ verify.compute_elidable_into(sm.ctx,sm,&live,false,true,&marks)
+ assert(marks.len==0)
+
+test "a range filter constrains the body and can mutate on a skipped iteration":
+ src="tick(d *uint) bool { *d=0; false }\nf(n uint) uint:\n s=0; d=1\n for i..n if i>0 inv i>0: s+=n/i\n for i..3 if false inv false: s+=i\n for i..n if tick(&d): s+=i\n s/d\n"
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="filter.qq" src=src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"filter",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ _filter_marks(&sm)
+
+_filter_marks(sm *tys.Sema) uses alloc mem io:
+ r=verify.run_verify(sm.ctx,sm,verify.VerOpts{counts_only=true})
+ assert(r.proved==2 && r.unknown==1 && r.disproved==0)
+ use live=vec.new<bool>()
+ use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ assert(marks.len==sm.ctx.exprs.len)
+ for i..marks.len:
+  ex=sm.ctx.exprs[i]
+  assert(marks[i]==(ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV && ex.line==4))

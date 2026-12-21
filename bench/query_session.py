@@ -303,6 +303,10 @@ render() uses alloc:
             entry.write_text(source)
             assert same(query, "c", "refs west.give --count")["out"] == hits
 
+        entry.write_text(fixed.replace("west.give()", r'"\xQ0"'))
+        err, = same(query, "c")["errors"]
+        assert (err["code"], err["line"], err["col"]) == ("E007", 6, 15), err
+
         # A new last declaration can hide a prelude name or introduce an implicit peer.
         shadow = "struct Vec<T>: len uint\n"
         load = "peek() uint: east.read()\n"
@@ -605,6 +609,14 @@ def check(qq, cwd):
         assert not same(query, "c", "impact leaf.left")["ok"]
         dep.write_text("value() uint: leaf.pick()\n")
         assert same(query, "x leaf.pick", "c", "impact leaf.left --count")["out"] == 3
+        # The only dependency on the peer is now the range filter.
+        main.write_text('test "filtered":\n for i in 1..=3 if i==leaf.pick(): assert(i==1)\n')
+        assert same(query, "refs leaf.pick --count")["out"] == 1
+        hit, = same(query, "impact leaf.pick --tests")["out"]
+        assert (hit["name"], hit["depth"]) == ("filtered", 1)
+        result = subprocess.check_output([qq, "map", "--json", main.name], cwd=cwd,
+                                         env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=10)
+        assert "leaf" in json.loads(result)["mods"][0]["e"]
     leaf_path.unlink()
     dep.unlink()
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"

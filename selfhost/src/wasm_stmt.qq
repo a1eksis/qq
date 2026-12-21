@@ -135,8 +135,8 @@ _emit_return(g *WGen, eid uint):
   _emit_default_ret(g)
 
 _emit_discard(g *WGen, eid uint):
- wasm_iface.emit_stmt_expr(g, eid)
- if g.sm.einfo[eid].rk == tys.RK_PUSH_FSTR: emit_expr_acts(g, eid)
+ wasm_expr.emit_val(g, eid, NO)
+ _emit_drop(g, eid)
 
 _emit_drop(g *WGen, eid uint) { ty = g.sm.einfo[eid].ty; if ty != tys.T_VOID && ty != tys.T_ERR: emit_drop_fp(g) }
 _emit_jump(g *WGen, is_brk bool) { lc = g.loops[g.loops.len - 1]; emit_cleanups(g, if is_brk: lc.cbase else: lc.cont_base); br(&g.b, g.depth - (if is_brk: lc.brk_d else: lc.cnt_d)) }
@@ -302,37 +302,36 @@ _emit_for_range(g *WGen, st Stmt, si tys.StmtInfo):
  if iprom { wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); w_lset(g, iw) }
  else { lget(&g.b, g.fp_loc); wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); mem_op(&g.b, I64_ST, 0, ioff) }
  if !bc.ok { wasm_expr.emit_coerce(g, st.b, tys.T_U64, NO); w_lset(g, eloc) }
- hc = wasm_iface.has_cont(g.sm, st.c, st.d)
- if st.flag:
-  begin_blk(g, VOID); bd = g.depth; _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
-  wasm_enc.op(&g.b, I64_GT_U); br_if(&g.b, 0)
-  begin_loop(g); _emit_invs(g, st)
-  if hc: begin_blk(g, VOID)
-  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
-  emit_block(g, st.c, st.d); g.loops.len--
-  if hc: end_blk(g)
-  _emit_invs(g, st); _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
-  wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
-  _inc_iv(g, iprom, iw, ioff); br(&g.b, 0); end_blk(g); end_blk(g); return
+ paired = st.flag || st.filter != NO
+ head_inv = !paired && !g.release && st.f > 0
  begin_blk(g, VOID); bd = g.depth
- if g.release || st.f == 0:
-  _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
-  wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 0)
-  begin_loop(g)
-  if hc: begin_blk(g, VOID)
-  cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
-  emit_block(g, st.c, st.d); g.loops.len--
-  if hc: end_blk(g)
-  if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, iw) }
-  else { _inc_iv(g, false, 0, ioff); ld_fp(g, ioff) }
-  _ld_bnd(g, bc, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0); end_blk(g); end_blk(g); return
- begin_loop(g); _emit_invs(g, st); _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
- wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
+ if head_inv { begin_loop(g); _emit_invs(g, st) }
+ _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
+ wasm_enc.op(&g.b, if st.flag: I64_GT_U else: I64_GE_U)
+ br_if(&g.b, if head_inv: 1 else: 0)
+ if !head_inv: begin_loop(g)
+ // A false filter skips both invariants. Only the body binds break and continue.
+ if st.filter != NO:
+  m = g.tcur; mw = g.wcur
+  wasm_reg.emit_cond_i32(g, st.filter, false); begin_if(g, VOID)
+  reset_tmp(g, m); g.wcur = mw
+ if paired: _emit_invs(g, st)
+ hc = wasm_iface.has_cont(g.sm, st.c, st.d)
  if hc: begin_blk(g, VOID)
- cd = g.depth; g.loops.push(LoopCtx{brk_d=bd cnt_d=cd cbase=g.clean.len cont_base=g.clean.len})
+ g.loops.push(LoopCtx{brk_d=bd cnt_d=g.depth cbase=g.clean.len cont_base=g.clean.len})
  emit_block(g, st.c, st.d); g.loops.len--
  if hc: end_blk(g)
- _inc_iv(g, iprom, iw, ioff); br(&g.b, 0); end_blk(g); end_blk(g)
+ if paired: _emit_invs(g, st)
+ if st.filter != NO: end_blk(g)
+ if st.flag:
+  _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
+  wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
+ if st.flag || head_inv { _inc_iv(g, iprom, iw, ioff); br(&g.b, 0) }
+ else:
+  if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, iw) }
+  else { _inc_iv(g, false, 0, ioff); ld_fp(g, ioff) }
+  _ld_bnd(g, bc, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0)
+ end_blk(g); end_blk(g)
 
 _emit_for_iter(g *WGen, st Stmt, si tys.StmtInfo):
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]; is_arr = ity.kind == tys.K_ARRAY
@@ -482,6 +481,7 @@ emit_fstr(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
  d = if dst != NO && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
  if guard: g.clean.push(Cleanup{is_use=true lid=NO s=d cfid=ei.r2})
  fp_addr(g, d); i64c(&g.b, est); call_fn(g, ei.r1)
+ cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]
   fp_addr(g, d)
@@ -494,6 +494,7 @@ emit_fstr(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
    else { at = alloc_tmp_ty(g, pt); wasm_expr.emit_coerce(g, pe, pt, at) }
    code = fstr.parse_fspec(g.sm.ctx.strs[ex.b + i]); if (code & 0x10000) != 0: i64c(&g.b, fstr.fspec_arg(code, g.sm.is_signed(g.sm.einfo[pe].ty)))
   call_fn(g, pfid)
+  if g.clean.len > cb { emit_cleanups(g, cb); g.clean.len = cb }
  if guard && ei.r3 == 0: g.clean.len--
  if dst != NO && d != dst { emit_copy_fp(g, dst, d, g.sm.ty_size(ei.ty)); d = dst }
  fp_addr(g, d)

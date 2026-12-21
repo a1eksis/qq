@@ -26,6 +26,8 @@ CASES = [
             ("defer", "for i..=0 inv n==0 { defer n=1; continue }"),
             ("guard", "for i..=0 inv n==0 { n++; n==0 else continue }"),
             ("iter", "a=[0,1]\n for x in a if x>0 inv n==0: n++"),
+            ("filter_pre", "for i in 1..=2 if i==2 inv n>0: n++"),
+            ("filter_post", "for i..2 if i==1 inv n==0 { defer n++; continue }"),
         ]
     ],
     Case(
@@ -35,6 +37,10 @@ CASES = [
  n=0
  for x in a if x>0 inv x>0 && n==0 { n++; break }
  assert(n==1)
+ for i..3 if i==1 inv i==1: n+=i
+ for i in 1..=2 if false inv false: n++
+ for i..0 if true inv false: n++
+ assert(n==2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -42,6 +48,7 @@ CASES = [
         """f(x uint) uint req x>0 ens ret>0: x
 main():
  for i..1 inv false: assert(f(i)==0)
+ for i..2 if i>0 inv false: assert(i==1)
 """, profiles=(("interp", ("-t", "interp", "--release")), ("nat-rel", ("-t", "native", "--release"))),
         selfhost_strict=True,
     ),

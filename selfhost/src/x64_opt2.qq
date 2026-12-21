@@ -148,9 +148,19 @@ find_hc(g *XGen, v uint) uint:
  0
 
 // --- 3. Call-free loop bound register pinning (`R8`/`R9` when `!g.uses_r89`) ---
-_stmts_cf_r89(sm *Sema, s, n uint) bool:
+// Use a snapshot of the upper bound when the filter could change it.
+can_reuse_bound(sm *Sema, st Stmt, lid uint) bool:
+ if st.filter != NO || sm.ctx.exprs[st.b].kind != EK_IDENT: return false
+ bound = sm.einfo[st.b]
+ if bound.rk != RK_LOCAL || bound.r1 == lid || bound.ty != T_U64: return false
+ !loc_mutated_in_stmts(sm, bound.r1, st.c, st.d)
+
+_stmts_cf_r89(g *XGen, s, n uint) bool:
+ sm = g.sm
  for i..n:
   st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  // A nested invariant can call a function that clobbers the saved bound.
+  if !g.release && st.f > 0 && (k in SK_WHILE, SK_FOR_RANGE): return false
   if k == SK_EXPR || k == SK_INCDEC { if !is_call_free(sm, st.a): return false }
   elif k == SK_DECL { if st.b != NO && !is_call_free(sm, st.b): return false }
   elif k == SK_ASSIGN { if (!sm.sinfo[sm.ctx.ids[s + i]].is_new && !is_call_free(sm, st.a)) || !is_call_free(sm, st.c): return false }
@@ -158,17 +168,19 @@ _stmts_cf_r89(sm *Sema, s, n uint) bool:
   elif k == SK_GUARD { if !is_call_free(sm, st.a) || (st.b == GK_RETURN && st.c != NO && !is_call_free(sm, st.c)): return false }
   elif k == SK_IF:
    d = sm.ctx.ifs[st.a]
-   if d.has_bind || !is_call_free(sm, d.cond) || !_stmts_cf_r89(sm, d.th_s, d.th_n) || !_stmts_cf_r89(sm, d.eb_s, d.eb_n): return false
-   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !is_call_free(sm, el.cond) || !_stmts_cf_r89(sm, el.b_s, el.b_n): return false }
-  elif k == SK_WHILE { if st.flag || !is_call_free(sm, st.a) || !_stmts_cf_r89(sm, st.b, st.c): return false }
-  elif k == SK_FOR_RANGE { if !is_call_free(sm, st.a) || !is_call_free(sm, st.b) || !_stmts_cf_r89(sm, st.c, st.d): return false }
-  elif k == SK_TRUST { if !_stmts_cf_r89(sm, st.a, st.b): return false }
+   if d.has_bind || !is_call_free(sm, d.cond) || !_stmts_cf_r89(g, d.th_s, d.th_n) || !_stmts_cf_r89(g, d.eb_s, d.eb_n): return false
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !is_call_free(sm, el.cond) || !_stmts_cf_r89(g, el.b_s, el.b_n): return false }
+  elif k == SK_WHILE { if st.flag || !is_call_free(sm, st.a) || !_stmts_cf_r89(g, st.b, st.c): return false }
+  elif k == SK_FOR_RANGE:
+   if !is_call_free(sm, st.a) || !is_call_free(sm, st.b) || !is_call_free(sm, st.filter): return false
+   if !_stmts_cf_r89(g, st.c, st.d): return false
+  elif k == SK_TRUST { if !_stmts_cf_r89(g, st.a, st.b): return false }
   elif k == SK_BREAK || k == SK_CONT || k == SK_FAIL: _= 0
   else: return false
  true
 
 alloc_loop_bound_reg(g *XGen, st Stmt) uint:
- if g.uses_r89 || (!g.release && st.f > 0) || !_stmts_cf_r89(g.sm, st.c, st.d): return 0
+ if st.filter != NO || g.uses_r89 || (!g.release && st.f > 0) || !_stmts_cf_r89(g, st.c, st.d): return 0
  used = g.lp_bregs
  for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
  if g.self_reg != 0: used |= 1 << g.self_reg

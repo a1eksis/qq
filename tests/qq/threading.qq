@@ -1,6 +1,31 @@
 /// Threads, atomics, channels, and parallel worker pool tests.
 
+import std/par
+import std/str
 import std/sync
+
+struct Scan: text str.Buf, target byte
+
+_count(job Scan) uint uses alloc:
+ hits=0
+ for b in job.text if b==job.target: hits++
+ hits
+
+_inc(total par.SharedLock<uint>) uses alloc sync panic:
+ g=total.lock()
+ g.set(g.get()+1)
+
+test "typed workers transfer an owner and join without raw arguments":
+ job=Scan{str.repeat("one\ntwo\n",3),'\n'}
+ worker=par.go(_count,job) !thread: trap()
+ assert(worker.join()==6)
+ total=par.shared_lock<uint>(0)
+ t=par.go_void(_inc,total.clone()) !thread: trap()
+ group=par.scope()
+ group.go(_inc,total.clone()) !thread: trap()
+ group.wait()
+ _=t.join()
+ assert(total.get()==2 && total.strong_count()==1)
 
 struct SumCtx:
  acc *sync.Atomic

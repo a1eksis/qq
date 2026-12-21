@@ -642,7 +642,34 @@ nested_else_loops() uint:
    acc = acc * 13 + v + 1
  acc
 
+// A nested invariant may use both argument registers holding an outer bound.
+valid_pair(a,b,c,d,e,f uint) bool: a+b+c+d+e+f>0
+
+invariant_calls(n uint) uint:
+ count=0
+ for i..(n+1):
+  for j..2 inv valid_pair(i,j,1,1,1,1):
+   if j==1: count++
+ for i..(n+1):
+  j=0
+  while j<2 inv valid_pair(i,j,1,1,1,1):
+   j++
+   if j==1: count++
+ count
+
+keep_odd(i uint, bound, digits *uint) bool:
+ *bound=2
+ *digits=*digits*10+i
+ i%2!=0
+
 main() uses io:
+ assert(invariant_calls(2)==6)
+ // Rejected candidates still run the predicate. The upper bound is a snapshot.
+ bound=6; digits=0; kept=0
+ for i in 1..bound if keep_odd(i,&bound,&digits) inv i%2!=0:
+  if i==3: continue
+  kept=kept*10+i
+ assert(bound==2 && digits==12345 && kept==15)
  puts("rec:")
  print_u(rec_a(200, 1))
  print_u(tail_sum(600, 0))

@@ -306,6 +306,12 @@ impl Parser<'_> {
         self.stmt(Stmt::While { bind, cond, invs, body }, start)
     }
 
+    fn parse_for_body(&mut self) -> (Option<ExprId>, Vec<ExprId>, Vec<StmtId>) {
+        let filter = self.eat(&TokKind::If).then(|| self.parse_expr());
+        let (invs, body) = self.parse_loop_body();
+        (filter, invs, body)
+    }
+
     fn parse_for(&mut self, start: Span) -> StmtId {
         self.bump();
         let (first, fsp) = self.expect_ident("loop variable");
@@ -313,8 +319,8 @@ impl Parser<'_> {
         if inc0 || self.eat(&TokKind::DotDot) {
             let zero = self.arena.expr(Expr::Int(0), fsp);
             let end = self.parse_expr();
-            let (invs, body) = self.parse_loop_body();
-            return self.stmt(Stmt::ForRange { var: first, start: zero, end, inclusive: inc0, invs, body }, start);
+            let (filter, invs, body) = self.parse_for_body();
+            return self.stmt(Stmt::ForRange { var: first, start: zero, end, inclusive: inc0, filter, invs, body }, start);
         }
         let (idx_var, var) = if self.eat(&TokKind::Comma) {
             (Some(first), self.expect_ident("loop variable").0)
@@ -327,12 +333,11 @@ impl Parser<'_> {
             let inc = self.eat(&TokKind::DotDotEq);
             if inc || self.eat(&TokKind::DotDot) {
                 let end = self.parse_expr();
-                let (invs, body) = self.parse_loop_body();
-                return self.stmt(Stmt::ForRange { var, start: iter, end, inclusive: inc, invs, body }, start);
+                let (filter, invs, body) = self.parse_for_body();
+                return self.stmt(Stmt::ForRange { var, start: iter, end, inclusive: inc, filter, invs, body }, start);
             }
         }
-        let filter = self.eat(&TokKind::If).then(|| self.parse_expr());
-        let (invs, body) = self.parse_loop_body();
+        let (filter, invs, body) = self.parse_for_body();
         self.stmt(Stmt::ForIter { idx_var, var, iter, filter, invs, body }, start)
     }
 

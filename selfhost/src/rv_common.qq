@@ -250,14 +250,14 @@ _scan_match(g *RGen, scrut, a_s, a_n uint):
  scan_e(g, scrut)
  for i..a_n { ar = g.sm.ctx.arms[a_s + i]; for j..ar.p_n { pi = g.sm.pinfo[ar.p_s + j]; for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; rec_loc(g, pb.var_id, pb.ty) } }; scan_stmts(g, ar.b_s, ar.b_n) }
 
+_scan_invs(g *RGen, st Stmt) { if !g.release { for q..st.f: scan_e(g, g.sm.ctx.ids[st.e + q]) } }
 scan_stmts(g *RGen, s, n uint) uses alloc:
  for i..n:
   g.fn_nodes++; sid = g.sm.ctx.ids[s + i]; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
   if k == SK_EXPR || k == SK_INCDEC: scan_e(g, st.a)
   elif k == SK_DECL { if st.b != NO { scan_e(g, st.b) }; rec_loc(g, si.var_id, si.var_ty) }
   elif k == SK_ASSIGN { if si.is_new { scan_e(g, st.c); rec_loc(g, si.var_id, si.var_ty) } else { scan_e(g, st.a); scan_e(g, st.c) } }
-  elif k == SK_WITH { if si.var_id != NO { rec_loc(g, si.var_id, si.var_ty) }; scan_e(g, st.a) }
-  elif k == SK_USE { rec_loc(g, si.var_id, si.var_ty); scan_e(g, st.a) }
+  elif k == SK_WITH || k == SK_USE { rec_loc(g, si.var_id, si.var_ty); scan_e(g, st.a) }
   elif k == SK_UNPACK:
    scan_e(g, st.c)
    if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
@@ -265,9 +265,9 @@ scan_stmts(g *RGen, s, n uint) uses alloc:
   elif k == SK_RETURN { if st.a != NO: scan_e(g, st.a) }
   elif k == SK_GUARD { scan_e(g, st.a); if st.b == GK_RETURN && st.c != NO: scan_e(g, st.c) }
   elif k == SK_IF: _scan_if(g, st.a)
-  elif k == SK_WHILE { scan_e(g, st.a); if st.flag { rec_loc(g, si.var_id, si.var_ty) }; if !g.release { for q..st.f: scan_e(g, g.sm.ctx.ids[st.e + q]) }; scan_stmts(g, st.b, st.c) }
-  elif k == SK_FOR_RANGE { scan_e(g, st.a); rec_loc(g, si.var_id, T_U64); scan_e(g, st.b); if !g.release { for q..st.f: scan_e(g, g.sm.ctx.ids[st.e + q]) }; scan_stmts(g, st.c, st.d) }
-  elif k == SK_FOR_ITER { scan_e(g, st.a); if st.flag { rec_loc(g, si.var2_id, T_U64) }; rec_loc(g, si.var_id, si.var_ty); if st.b != NO { scan_e(g, st.b) }; if !g.release { for q..st.f: scan_e(g, g.sm.ctx.ids[st.e + q]) }; scan_stmts(g, st.c, st.d) }
+  elif k == SK_WHILE { scan_e(g, st.a); if st.flag { rec_loc(g, si.var_id, si.var_ty) }; _scan_invs(g, st); scan_stmts(g, st.b, st.c) }
+  elif k == SK_FOR_RANGE { scan_e(g, st.a); rec_loc(g, si.var_id, T_U64); scan_e(g, st.b); if st.filter != NO { scan_e(g, st.filter) }; _scan_invs(g, st); scan_stmts(g, st.c, st.d) }
+  elif k == SK_FOR_ITER { scan_e(g, st.a); if st.flag { rec_loc(g, si.var2_id, T_U64) }; rec_loc(g, si.var_id, si.var_ty); if st.b != NO { scan_e(g, st.b) }; _scan_invs(g, st); scan_stmts(g, st.c, st.d) }
   elif k == SK_MATCH: _scan_match(g, st.a, st.b, st.c)
   elif k == SK_TRUST || k == SK_DEFER: scan_stmts(g, st.a, st.b)
 

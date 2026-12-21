@@ -123,8 +123,8 @@ impl Lowerer<'_> {
                 let b = bind.as_deref().map(|n| (n, c.stmt_var_ty.get(&sid).copied()));
                 self.lower_while(b, *cond, invs, body);
             }
-            Stmt::ForRange { var, start, end, inclusive, invs, body } => {
-                self.lower_for_range(var, c.stmt_var_ty.get(&sid).copied(), *start, *end, *inclusive, invs, body);
+            Stmt::ForRange { var, start, end, inclusive, filter, invs, body } => {
+                self.lower_for_range(sid, var, *start, *end, *inclusive, *filter, invs, body);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
                 let vars = (idx_var.as_deref(), var.as_str(), c.stmt_var_ty.get(&sid).copied());

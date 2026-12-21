@@ -1,4 +1,4 @@
-# qq v0.8.6 Agent Bootstrap
+# qq v0.8.7 Agent Bootstrap
 Static types. No GC or lifetime annotations. 1 file/module. Public unless _name. Peers/std auto-resolve. Vec, Buf preloaded.
 
 ## Syntax & Types
@@ -7,8 +7,8 @@ x=e or x T=e. Globals mut g=0, MAX=255, DATA="hi" (DATA.len), const K byte[_]=[1
 struct Pt: x,y int. packed struct H: a half. enum E: a b(int). iface W: write(s str) int uses io (structural, 16B {data,vtbl}, &x coerces). Box<Pair<uint,int>>. Column 0 methods like Pt.d2() int: x*x+y*y use bare fields, self *T.
 T.name T.kind T.field_count T.variant_count T.is_int T.is_float T.is_signed T.is_pointer T.size T.align T.has_close. for i,f in T.fields: f.name/offset/index/size/type/get(v)/ptr(v) + comptime if/match pruning.
 Pt{1,2}, Pt{=y x}, Resp{status=s =raw} (= starts shorthand). Named f(b=g() a=h()) left to right. 1_000 0xff 0b10 0o755 3.14 'a' "\x7f" r"raw" f"{x:04x} {y}". Integer :x :X :b :c (byte), zero pad :04 :04x :04X :08b (1..64). b.push(f"k={v}") in place. puts(f"{v}") and u.label(f"{n}") borrow for call.
-Indent 1 space after : or use { a; b }. = or := may precede one indented expression. if c: a elif d: b else: e, if x=opt:, while opt as x:. for i..n, _..n, i in a..b/a..=b, x in s, i,x in s if c. match x: true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), a|b (same binds), _: {}.
-if x=opt takes an owner. if x=*p borrows it for p const *?T. opt==none/opt!=none (outer tag), opt ?? v, opt? in ?R, x=opt else return v/break/continue/tag/trap()/{...}. x<=255 else big or cond else {...; return}. type E=a|b, E-b, !a|b or !f(), fail a. Handle ?, catch {a|b:0 _:1}, !a|b: 0, _=f().
+Indent 1 space after : or use { a; b }. = or := may precede one indented expression. if c: a elif d: b else: e, if x=opt:, while opt as x:. for i..n/i..=n, _..n, i in a..b/a..=b, x in s, i,x in s. Optional if c before inv. match x: true/false (exhaustive), -1, a..=b, chars, strs, .V/E.V(a,b), a|b (same binds), _: {}.
+For owning T, if x=opt takes the owner. if x=*p (p const *?T) and if x=r.item (r const *Row, item ?T) borrow read-only. Use if for an owning field. A guard (x=r.item else return 0) would move the payload and fails. opt==none/opt!=none (outer tag), opt ?? v, opt? in ?R, x=opt else return v/break/continue/tag/trap()/{...}. x<=255 else big or cond else {...; return}. type E=a|b, E-b, !a|b or !f(), fail a. Handle ?, catch {a|b:0 _:1}, !a|b: 0, _=f().
 Declare uses mem alloc io net mmio panic sync as needed. _show(s str): puts(s) infers io, public callers declare uses io. Tests allow all. trust masks mem. trust arena tracks views (alloc). Contracts req ens(ret) inv.
 Owners drop LIFO. send(mk(),read()?) unwinds pending args. Discarded mk() drops after use. T.close() (void, infallible) overrides field drops. x.buf=next()? drops old on success. For direct param p, prepare v then drop_val(p); *p=v.
 Wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i]->?T, s[a..b] s[a..=b], x max= y, min=, ??=. Untyped ints/const narrow in range, promote to f32/f64 if exact. Comparisons widen (x byte, x<256 OK, x+256 E116). f32->f64, float->bool nonzero (NaN true), bool/enum->float numeric.
@@ -16,7 +16,7 @@ Wrapping +-*, trapping /%, masked <<>>, lo<=x<=hi, x in 1,2, s?[i]->?T, s[a..b] 
 ## Top 10 Traps
 1. E017 on : a; b or : { return x }. Indent or use { a; b }. Keep : in f() R: {n=7} (record).
 2. E116 for mixed int/float or unproven narrowing. For x uint, b byte=x&255, b=x>>56 or b=x%256 fit. Use as to truncate.
-3. Read via const []T. E132? Split scalar arrays/slices at stable uint locals. Pass a[..m],a[m..] or a[..i],a[i..j],a[j..] inline or named to a non-retaining free fn. f(r.a[..],r.b[..]) works.
+3. Read via const []T. E132? Split scalar arrays/slices at stable uint locals. Pass a[..m],a[m..] or a[..i],a[i..j],a[j..] inline or named to a non-retaining free fn. Methods also accept two such slices as their only explicit arguments if the receiver is an independent, non-owning local record of scalars and the method retains no inputs and uses no mem or trust. f(r.a[..],r.b[..]) works.
 4. mem whitelist (E105/E116): *p safe; p+1 p[i] .ptr load/store int->*T/Enum str->bytes need mem/trust.
 5. Peers shadow std. In iter.qq use import std/iter as it for it.chunks(...). _name is private (E113).
 6. f(a,b *T) types both *T. f(a,b) defaults both uint. f(use: Pt) names use. f(use p Pt) and standalone with(p) expose fields. Call via r=with(p).
@@ -52,7 +52,7 @@ qq std --json lists modules, qq std bytes signatures. qq find borrowed substring
 - Data — bytes.reader/Writer (LE and BE), encoding (Base64/Base64URL/hex + streaming), json, json_ext, serde (reflected JSON and binary), toml, csv, kv (WAL).
 - Files and tools — fs.read_into, bufio, path, glob, cli, context, errors, io, log, os, time, testing, mem (Arena).
 - Networking — net, async, http.get_url, http_wire, cookies, multipart, h2, hpack, ws, tls_net (tls13, tls).
-- Concurrency — sync.pool_new(n)?, par.map(&p,...), p.wait().
+- Concurrency — f=par.go(worker,arg)?, x=f.join(). Use par.go_void for no result. Arguments and results must be Send. For a pool use p=sync.pool_new(n)?, par.map(&p,...) and p.wait().
 - Formats — gzip, gzip_enc, tar, zip, png.
 - Cryptography — crypto, aead, ed25519, x25519, pq, sha3, sha512.
 - Graphics — gfx, ui, window (macOS or QQ_WINDOW_HEADLESS=1), metal (Apple Silicon), web (-t web).

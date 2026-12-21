@@ -194,9 +194,12 @@ impl Checker<'_> {
                     });
                     (0, 0)
                 }
-                Stmt::ForRange { start, end, invs, body, .. } => {
+                Stmt::ForRange { start, end, filter, invs, body, .. } => {
                     let _ = self.expr_flow(arena, *start, fl); let _ = self.expr_flow(arena, *end, fl);
-                    self.loop_flow(fl, |f| { for &iv in invs { let _ = self.expr_flow(arena, iv, f); } let _ = self.stmts_flow(arena, body, f, false); });
+                    self.loop_flow(fl, |f| {
+                        for &e in filter.iter().chain(invs) { let _ = self.expr_flow(arena, e, f); }
+                        let _ = self.stmts_flow(arena, body, f, false);
+                    });
                     (0, 0)
                 }
                 Stmt::ForIter { var, iter, filter, invs, body, .. } => {

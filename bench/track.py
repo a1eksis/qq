@@ -60,6 +60,21 @@ def cmd_record(args):
     print(f"recorded {len(metrics)} metrics for round '{args.round}' ({row['git']}) -> {HIST}")
 
 
+def is_first_pass_rate(key):
+    return key == "first_pass_rate" or key.endswith("_first_pass_rate")
+
+
+def higher_is_better(key):
+    """Decide which direction improves both the best value and the delta.
+
+    >>> [higher_is_better(k) for k in ("first_pass_rate", "qq_first_pass_rate", "parse_ops")]
+    [True, True, True]
+    >>> [higher_is_better(k) for k in ("source_per_verified", "error_rate")]
+    [False, False]
+    """
+    return is_first_pass_rate(key) or key.endswith(("_mibs", "_locs", "_ops"))
+
+
 def cmd_report(args):
     rows = load_history()
     if not rows:
@@ -76,7 +91,7 @@ def cmd_report(args):
         first = vals[0][1]
         latest = vals[-1][1]
         prev = vals[-2][1] if len(vals) >= 2 else None
-        higher_better = k.endswith("_mibs") or k.endswith("_locs") or k.endswith("_ops")
+        higher_better = higher_is_better(k)
         best = max(v for _, v in vals) if higher_better else min(v for _, v in vals)
 
         def fmt_d(cur, ref):
@@ -90,6 +105,8 @@ def cmd_report(args):
         def fv(v):
             if v is None:
                 return "—"
+            if is_first_pass_rate(k):
+                return f"{v:.2%}"
             return f"{v:,.0f}" if abs(v) >= 1000 and v == int(v) else f"{v:,.2f}"
 
         print(f"| `{k}` | {fv(first)} | {fv(prev)} | {fv(latest)} | **{fv(best)}** | {fmt_d(latest, first)} | {fmt_d(latest, prev)} |")

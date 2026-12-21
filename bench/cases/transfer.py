@@ -69,6 +69,76 @@ main() uses mem:
  if x = *p: return x
  Leaf{0}
 """),
+    _run("optional_field_read", """struct Row: id uint, item ?Leaf
+
+pick(a,b const *Row) uint:
+ if x=a.item: return x.n
+ elif x=b.item: return x.n
+ 0
+
+peek(r const *Row) uint:
+ n=0
+ while r.item as x:
+  n=x.n
+  break
+ n
+
+via_ptr(r const *Row) uint:
+ p=&r.item
+ if x=*p: return x.n
+ 0
+
+read() uses mem:
+ a=Row{41,Leaf{3}}
+ b=Row{42,Leaf{5}}
+ empty=Row{43,none}
+ assert(pick(&a,&b)==3 && pick(&empty,&b)==5 && pick(&empty,&empty)==0)
+ assert(peek(&a)==3 && via_ptr(&a)==3)
+ assert(peek(&empty)==0 && via_ptr(&empty)==0 && count==0)
+
+main() uses mem:
+ read()
+ assert(trace==53 && count==2)
+"""),
+    _check("optional_field_move", """struct Row: item ?Leaf
+take(r const *Row) Leaf uses mem:
+ if x=r.item: return x
+ Leaf{0}
+"""),
+    _check("optional_field_extract", """struct Row: item ?Leaf
+read(r const *Row) uint uses mem:
+ x=r.item else return 0
+ x.n
+"""),
+    _check("optional_field_edit", """struct Row: item ?Leaf
+edit(r const *Row) uses mem:
+ if x=r.item: x.n++
+"""),
+    *[
+        _check("optional_field_" + name, f"""struct Row: item ?Leaf
+read(r {ty}) uses mem:
+ if x=r.item: record(x.n)
+""")
+        for name, ty in (("value", "Row"), ("mutable", "*Row"))
+    ],
+    *[
+        Case("transfer_optional_field_" + name, "temporal", "check", expected,
+             """import std/str
+struct Row: item ?str.Buf
+size(a,b const *Row) uint uses alloc:
+ r=a
+ """ + header + """
+  """ + body + """
+ 0
+""", selfhost_strict=True)
+        for name, header, body, expected in (
+            ("buffer", "if x=r.item:", "return x.len", "pass"),
+            ("rebind", "if x=r.item:", "r=b; return x.len", "err:E130"),
+            ("rebind_after_read", "if x=r.item:", "n=x.len; r=b; return n", "pass"),
+            ("loop_rebind", "while r.item as x:", "r=b; return x.len", "err:E130"),
+            ("write", "if x=r.item:", 'x.push("!")', "err:E114"),
+        )
+    ],
     _check("optional_taken", """take(a ?Leaf) uses mem:
  if x=a: record(x.n)
  if y=a: record(y.n)

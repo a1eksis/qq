@@ -104,7 +104,12 @@ impl MutationWalk<'_, '_> {
                 }
                 Stmt::If { cond, then_body, elifs, else_body, .. } => self.branches(*cond, then_body, elifs, else_body),
                 Stmt::While { cond, body, .. } => { self.expr(*cond); self.block(body); }
-                Stmt::ForRange { start, end, body, .. } => { self.expr(*start); self.expr(*end); self.block(body); }
+                Stmt::ForRange { start, end, filter, body, .. } => {
+                    self.expr(*start);
+                    self.expr(*end);
+                    if let Some(f) = filter { self.expr(*f); }
+                    self.block(body);
+                }
                 Stmt::ForIter { iter, filter, body, .. } => { self.expr(*iter); if let Some(f) = filter { self.expr(*f); } self.block(body); }
                 Stmt::Match { scrut, arms } => { self.expr(*scrut); for a in arms { self.block(&a.body); } }
                 Stmt::Defer(b) | Stmt::Trust { body: b, .. } => self.block(b),

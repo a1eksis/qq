@@ -211,6 +211,10 @@ impl DiagBag {
                 let carets = "^".repeat(width.min(max_w));
                 out.push_str(&format!("{line:>gw$} | {text}\n{} | {pad}{carets}\n", " ".repeat(gw)));
             }
+            if let Some(site) = d.mutation && let Some(file) = sm.files.get(site.file.0 as usize) {
+                let (line, col) = file.line_col(site.start);
+                out.push_str(&format!("{}:{line}:{col}: note: borrow invalidated here\n", file.name));
+            }
             if let Some(ref fx) = d.fix {
                 let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", fx.old) };
                 out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", if fx.line == 0 { line } else { fx.line }, fx.at, fx.new));

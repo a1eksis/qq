@@ -86,7 +86,8 @@ pub(super) fn stmts_need_reflect(arena: &Arena, stmts: &[StmtId], is_type: &impl
             || elifs.iter().any(|(_, c, b)| expr(*c) || block(b)) || block(else_body),
         Stmt::Match { scrut, arms } => expr(*scrut) || arms.iter().any(|a| block(&a.body)),
         Stmt::While { cond, body, .. } => expr(*cond) || block(body),
-        Stmt::ForRange { start, end, body, .. } => expr(*start) || expr(*end) || block(body),
+        Stmt::ForRange { start, end, filter, body, .. } =>
+            expr(*start) || expr(*end) || filter.is_some_and(expr) || block(body),
         Stmt::Defer(b) | Stmt::Trust { body: b, .. } => block(b),
         Stmt::Assign { target, value, .. } => expr(*target) || expr(*value),
         Stmt::DeclVar { value, .. } => value.is_some_and(expr),
@@ -150,6 +151,21 @@ pub(super) fn depth0_ctrl(arena: &Arena, stmts: &[StmtId]) -> (bool, bool) {
         match arena.get_stmt(sid).0 {
             Stmt::Break => brk = true,
             Stmt::Continue => cont = true,
+            // A nested loop takes control only once its body starts.
+            Stmt::ForRange { start, end, filter, .. } => {
+                for &e in [start, end].into_iter().chain(filter) {
+                    let (hb, hc) = expr_depth0_ctrl(arena, e);
+                    brk |= hb;
+                    cont |= hc;
+                }
+            }
+            Stmt::ForIter { iter, filter, .. } => {
+                for &e in std::iter::once(iter).chain(filter) {
+                    let (hb, hc) = expr_depth0_ctrl(arena, e);
+                    brk |= hb;
+                    cont |= hc;
+                }
+            }
             Stmt::Guard { cond, action } => {
                 let (hb, hc) = expr_depth0_ctrl(arena, *cond); brk |= hb; cont |= hc;
                 match action {
@@ -177,7 +193,9 @@ pub(super) fn depth0_ctrl(arena: &Arena, stmts: &[StmtId]) -> (bool, bool) {
                 let (b1, c1) = expr_depth0_ctrl(arena, *target); let (b2, c2) = expr_depth0_ctrl(arena, *value);
                 brk |= b1 | b2; cont |= c1 | c2;
             }
-            Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } | Stmt::IncDec { target: e, .. } => {
+            Stmt::While { cond: e, .. } | Stmt::DeclVar { value: Some(e), .. }
+            | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. }
+            | Stmt::Unpack { value: e, .. } | Stmt::IncDec { target: e, .. } => {
                 let (hb, hc) = expr_depth0_ctrl(arena, *e); brk |= hb; cont |= hc;
             }
             _ => {}

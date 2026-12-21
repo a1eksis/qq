@@ -166,8 +166,12 @@ _unbox_fval(g *WGen, dbl bool) uses alloc mem { if dbl: wasm_enc.op(&g.b, F64_RE
 _emit_fconst(g *WGen, bits uint, dbl bool) uses alloc { if dbl { wasm_enc.op(&g.b, _F64_C); f64(&g.b, bits) } else { wasm_enc.op(&g.b, _F32_C); f32(&g.b, bits) } }
 _emit_fval(g *WGen, eid uint, dbl bool) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; k = ex.kind; ft = g.sm.tys[ei.ty]
+ // Apply cleanup at the source width before promoting or demoting the result.
+ if ft.kind == tys.K_FLOAT && (ft.a == 64) != dbl:
+  _emit_fval(g, eid, !dbl)
+  wasm_enc.op(&g.b, if dbl: F64_PROMOTE else: F32_DEMOTE)
+  return
  if ft.kind != tys.K_FLOAT || drop_plan.temp_action(g.sm, eid) != drop_plan.TEMP_NO_SKIP || drop_plan.expr_acts(g.sm, eid).1 > 0 { emit_coerce(g, eid, if dbl: tys.T_F64 else: tys.T_F32, NO); _unbox_fval(g, dbl); return }
- if (ft.a == 64) != dbl { _emit_fval(g, eid, !dbl); wasm_enc.op(&g.b, if dbl: F64_PROMOTE else: F32_DEMOTE); return }
  if ei.rk == tys.RK_CONST { _emit_fconst(g, ei.r1, dbl); return }
  if k == EK_FLOAT { f = consts.parse_f64(ex.s); if dbl: _emit_fconst(g, load(&f as *uint), true) else { f3 = f as f32; _emit_fconst(g, load(&f3 as *word) as uint, false) }; return }
  if k == EK_UNARY && ex.a == UO_NEG { _emit_fval(g, ex.b, dbl); wasm_enc.op(&g.b, if dbl: F64_NEG else: F32_NEG); return }
@@ -341,16 +345,6 @@ emit_bin_op(g *WGen, op, ty uint) uses alloc:
   norm_i64(g, ty); return
  io = match op { BO_ADD: I64_ADD, BO_SUB: I64_SUB, BO_MUL: I64_MUL, BO_AND: I64_AND, BO_OR: I64_OR, BO_XOR: I64_XOR, BO_SHL: I64_SHL, _: if sg: I64_SHR_S else: I64_SHR_U }
  wasm_enc.op(&g.b, io); if op != BO_AND && op != BO_OR && op != BO_XOR && op != BO_SHR: norm_i64(g, ty)
-_match_rot(sm *tys.Sema, op, lhs, rhs, cty uint) (uint, uint, bool):
- if op != BO_OR && op != BO_XOR: return (NO, 0, false)
- ct = sm.tys[cty]; if ct.kind != tys.K_INT || ct.flag || (ct.a != 64 && ct.a != 32): return (NO, 0, false)
- le = sm.ctx.exprs[lhs]; re = sm.ctx.exprs[rhs]; if le.kind != EK_BINARY || re.kind != EK_BINARY: return (NO, 0, false)
- sr = if le.a == BO_SHR: le else: re; sl = if le.a == BO_SHR: re else: le; if sr.a != BO_SHR || sl.a != BO_SHL: return (NO, 0, false)
- cr = wasm_reg.const_u64(sm, sr.c); cl = wasm_reg.const_u64(sm, sl.c); if !cr.ok || !cl.ok || cr.v == 0 || cl.v == 0 || cr.v + cl.v != ct.a: return (NO, 0, false)
- e1 = sm.ctx.exprs[sr.b]; e2 = sm.ctx.exprs[sl.b]; i1 = sm.einfo[sr.b]; i2 = sm.einfo[sl.b]
- if e1.kind != EK_IDENT || e2.kind != EK_IDENT || i1.rk != tys.RK_LOCAL || i2.rk != tys.RK_LOCAL || i1.r1 != i2.r1: return (NO, 0, false)
- t1 = sm.tys[i1.ty]; t2 = sm.tys[i2.ty]; if t1.kind != tys.K_INT || t1.flag || t1.a != ct.a || t2.kind != tys.K_INT || t2.flag || t2.a != ct.a: return (NO, 0, false)
- (sr.b, cr.v, ct.a == 32)
 _emit_bin(g *WGen, eid uint, ex Expr, ty uint):
  op = ex.a
  if op == BO_LAND || op == BO_LOR:
@@ -365,7 +359,12 @@ _emit_bin(g *WGen, eid uint, ex Expr, ty uint):
   dbl = g.sm.tys[cty].a == 64; _emit_fval(g, ex.b, dbl); _emit_fval(g, ex.c, dbl)
   if is_cmp(op) { wasm_enc.op(&g.b, match op { BO_EQ: if dbl: F64_EQ else: F32_EQ, BO_NE: if dbl: F64_NE else: F32_NE, BO_LT: if dbl: F64_LT else: F32_LT, BO_LE: if dbl: F64_LE else: F32_LE, BO_GT: if dbl: F64_GT else: F32_GT, _: if dbl: F64_GE else: F32_GE }); emit_zext32(g); return }
   wasm_enc.op(&g.b, match op { BO_ADD: if dbl: F64_ADD else: F32_ADD, BO_SUB: if dbl: F64_SUB else: F32_SUB, BO_MUL: if dbl: F64_MUL else: F32_MUL, _: if dbl: F64_DIV else: F32_DIV }); _box_fval(g, dbl); return
- ve, rk, is32 = _match_rot(g.sm, op, ex.b, ex.c, cty)
+ if op == BO_OR:
+  m = bk_util.or_load(g.sm, ex.b, ex.c, cty, &g.elid, g.unchecked)
+  if m.width != 0 && !m.big:
+   off = emit_addr_i32_off(g, m.first.ieid)
+   mem_op(&g.b, if m.width == 4: I64_LD32_U else: I64_LD, 0, off); return
+ ve, rk, is32 = bk_util.match_rot(g.sm, op, ex.b, ex.c, cty)
  if ve != NO { emit_val(g, ve, NO); if is32 { emit_wrap(g); i32c_u(&g.b, rk); wasm_enc.op(&g.b, _I32_ROTR); emit_zext32(g) } else { i64c(&g.b, rk); wasm_enc.op(&g.b, _I64_ROTR) }; return }
  lc = wasm_reg.const_u64(g.sm, ex.b); rc = wasm_reg.const_u64(g.sm, ex.c)
  if lc.ok && rc.ok && !((op == BO_DIV || op == BO_REM) && rc.v == 0) { i64c(&g.b, consts.eval_int_op(g.sm, op, lc.v, rc.v, cty)); return }
@@ -390,6 +389,7 @@ push_str_pair(g *WGen, eid uint) uses alloc mem:
  ao = emit_val_i32_off(g, eid); ltee(&g.b, g.ti0); mem_op(&g.b, I32_LD, 0, ao); lget(&g.b, g.ti0); mem_op(&g.b, I32_LD, 0, ao + 8)
 _emit_call(g *WGen, eid uint, ex Expr, dst uint):
  ei = g.sm.einfo[eid]; ci = g.sm.einfo[ex.a]
+ if ei.rk == tys.RK_PUSH_FSTR { fstr_push.emit_wasm(g, ex, ei, ci); return }
  if ci.rk == tys.RK_FN || ci.rk == tys.RK_METHOD { _emit_fn_call(g, ex, ei, ci, dst); return }
  if ci.rk == tys.RK_IFACE_CALL { wasm_iface.emit_call(g, ex, ei, ci, dst); return }
  if ci.rk == tys.RK_EXTERN { wasm_web.emit_ext_call(g, ex, ei, ci.r1); return }

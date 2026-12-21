@@ -269,28 +269,43 @@ _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
  reset_tmp(g, mc); emit_block(g, st.b, st.c); patch_cont(g); _emit_invs(g, st)
  emit_cleanups(g, wb); g.clean.len = wb; g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
+// Header transfers still target the enclosing loop. A rejected value skips both invariants.
+_emit_for_body(g *RGen, st Stmt, filter uint):
+ skip = NO
+ if filter != NO:
+  m = g.tcur
+  skip = _emit_cond_br(g, filter, false)
+  reset_tmp(g, m)
+ push_loop(g); _emit_invs(g, st)
+ emit_block(g, st.c, st.d); patch_cont(g)
+ _emit_invs(g, st)
+ if skip != NO: g.a.patch_j_here(skip)
+
 _emit_for_range(g *RGen, st Stmt, si StmtInfo):
  lid = si.var_id; ioff = g.loc_off[lid]
  ca = bk_util.const_u64(g.sm, st.a); cb = bk_util.const_u64(g.sm, st.b)
- if ca.ok && cb.ok && (ca.v >> 32) == 0 && (cb.v >> 32) == 0 && (!st.flag || cb.v < 0xffffffff):
+ if st.filter == NO && ca.ok && cb.ok && (ca.v >> 32) == 0 && (cb.v >> 32) == 0 && (!st.flag || cb.v < 0xffffffff):
   if ca.v == 0 { st64_fp(g, ZERO, ZERO, ioff) } else { g.a.li(A0, ca.v); st64_fp(g, A0, ZERO, ioff) }
   lim = if st.flag: cb.v + 1 else: cb.v; push_loop(g); top = g.a.pos(); _emit_invs(g, st)
   ld_w_fp(g, A0, ioff); g.a.li(T0, lim); j_end = g.a.b_fwd(BR_GEU, A0, T0)
   emit_block(g, st.c, st.d); patch_cont(g)
   ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g); return
  rv32_expr.emit_coerce(g, st.a, T_U64, 0); st64_fp(g, A0, A1, ioff)
- bslot = alloc_tmp(g, 8, 8); rv32_expr.emit_coerce(g, st.b, T_U64, 0); st64_fp(g, A0, A1, bslot); push_loop(g)
+ bslot = alloc_tmp(g, 8, 8); rv32_expr.emit_coerce(g, st.b, T_U64, 0); st64_fp(g, A0, A1, bslot)
  if st.flag:
   ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GT, false)
   j_end = g.a.b_fwd(BR_NE, A0, ZERO); body = g.a.pos()
-  _emit_invs(g, st); emit_block(g, st.c, st.d); patch_cont(g); _emit_invs(g, st)
+  _emit_for_body(g, st, st.filter)
   ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GE, false)
   j_done = g.a.b_fwd(BR_NE, A0, ZERO)
   ld64_fp(g, A0, A1, ioff); g.a.addi(A0, A0, 1); g.a.seqz(T0, A0); g.a.add(A1, A1, T0); st64_fp(g, A0, A1, ioff)
   g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
- top = g.a.pos(); _emit_invs(g, st)
+ top = g.a.pos()
+ if st.filter == NO { push_loop(g); _emit_invs(g, st) }
  ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GE, false)
- j_end = g.a.b_fwd(BR_NE, A0, ZERO); emit_block(g, st.c, st.d); patch_cont(g)
+ j_end = g.a.b_fwd(BR_NE, A0, ZERO)
+ if st.filter == NO { emit_block(g, st.c, st.d); patch_cont(g) }
+ else: _emit_for_body(g, st, st.filter)
  ld64_fp(g, A0, A1, ioff); g.a.addi(A0, A0, 1); g.a.seqz(T0, A0); g.a.add(A1, A1, T0); st64_fp(g, A0, A1, ioff)
  g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
@@ -315,10 +330,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  emit_scale_add(&g.a, A0, T0, esz)
  if is_scalar(g.sm, si.var_ty) { ld_val_addr(g, A0, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
  else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
- j_filt = NO
- if st.b != NO { mf = g.tcur; j_filt = _emit_cond_br(g, st.b, false); reset_tmp(g, mf) }
- push_loop(g); _emit_invs(g, st); emit_block(g, st.c, st.d); patch_cont(g); _emit_invs(g, st)
- if j_filt != NO: g.a.patch_j_here(j_filt)
+ _emit_for_body(g, st, st.b)
  ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
 _emit_if_arm(g *RGen, cond, bs, bn, rslot, rty, m uint, has_bind, more bool, br_k, br_id, bid, bty uint, ends *Vec<uint>):

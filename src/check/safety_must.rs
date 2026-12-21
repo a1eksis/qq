@@ -174,9 +174,10 @@ impl<'a> Proof<'a, '_> {
                     self.block(body);
                     self.closed = before;
                 }
-                Stmt::ForRange { var, start, end, body, .. } => {
+                Stmt::ForRange { var, start, end, filter, body, .. } => {
                     self.expr(*start); self.expr(*end); self.bind(var, 0);
                     let before = self.closed;
+                    if let Some(e) = filter { self.expr(*e); }
                     self.block(body);
                     self.closed = before;
                 }

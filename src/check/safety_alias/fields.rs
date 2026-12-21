@@ -41,7 +41,7 @@ impl Checker<'_> {
         let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
         let (fid, recv) = match self.expr_res.get(&id) {
             Some(ExprRes::Fn(f)) => (*f, None),
-            Some(ExprRes::MethodCall { func, recv }) if i == 0 && j == 1 && args.len() == 1 => (*func, Some(*recv)),
+            Some(ExprRes::MethodCall { func, recv }) => (*func, Some(*recv)),
             _ => return false,
         };
         let sig = &self.fns[fid.0 as usize];
@@ -50,8 +50,21 @@ impl Checker<'_> {
         let no_escape = sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
         let inline = |arg: &CallArg| self.inline_arg(arena, sc, arg.value, false);
         if let Some(base) = recv {
-            return no_escape && matches!((self.inline_arg(arena, sc, base, true), inline(&args[0])),
-                (Some((a, x, _)), Some((b, y, true))) if a == b && x != y);
+            if !no_escape { return false; }
+            if i == 0 && j == 1 && args.len() == 1 {
+                return matches!((self.inline_arg(arena, sc, base, true), inline(&args[0])),
+                    (Some((a, x, _)), Some((b, y, true))) if a == b && x != y);
+            }
+            // Group zero is the receiver. The two operands stay in source order, even if named.
+            let [l, r] = args.as_slice() else { return false };
+            if (i, j) != (1, 2) || !self.is_local_expr(base) || !self.isolated_storage(self.expr_ty[base.0 as usize], &mut 32)
+                || sum.is_owning_expr(&self.types, &self.expr_ty, base) || sig.has_trust || sig.has_arena_trust
+                || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0 { return false; }
+            let Some(x) = self.slice_arg(arena, sc, l.value, true) else { return false };
+            let Some(y) = self.slice_arg(arena, sc, r.value, true) else { return false };
+            if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v)) { return false; }
+            sc.auto.proof_uses += 1;
+            return x.separate(y);
         }
         if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
         if no_escape && let (Some((a, x, left_view)), Some((b, y, right_view))) = (args.get(i).and_then(inline), args.get(j).and_then(inline)) {

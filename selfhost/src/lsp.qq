@@ -16,6 +16,7 @@ struct Docs:
  li sigs.LineIdx
  idents Vec<uint>
  parsed bool
+ related_info bool
  reply Buf
 
 Reader.close() uses alloc: buf.close()
@@ -221,12 +222,14 @@ _parse_doc(ctx *Ctx,path,text str,idents *Vec<uint>) uint uses alloc mem io:
  stem = if st.len > 0: st else: "main"
  prs.parse_module(ctx, stem, 0, toks)
 
-push_lsp_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
+begin_diag(sb *Buf, cnt *uint, ln, ch, ech uint, code str, msg str) uses alloc:
  if *cnt > 0: sb.push_byte(',')
  *cnt += 1
- sb.push(f"{{\"range\":{{\"start\":{{\"line\":{ln},\"character\":{ch}}},\"end\":{{\"line\":{ln},\"character\":{ech}}}}},\"severity\":1,\"code\":")
+ sb.push("{\"range\":")
+ lsp_actions.push_range(sb,ln,ch,ech)
+ sb.push(",\"severity\":1,\"code\":")
  json.push_str(sb, code)
- sb.push(",\"source\":\"qqc\",\"message\":"); json.push_str(sb, msg); sb.push_byte('}')
+ sb.push(",\"source\":\"qqc\",\"message\":"); json.push_str(sb, msg)
 
 // Compiler columns count UTF-8 bytes. LSP positions count UTF-16 code units.
 // JSON validation already excludes invalid UTF-8 and unpaired surrogates.
@@ -274,7 +277,7 @@ _publish(uri str,v int,diagnostics str) uses alloc io:
  sb.push(f",\"diagnostics\":{diagnostics}}}}}")
  _send_msg(sb.as_str())
 
-_diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses alloc:
+_diagnostics(text,uri str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses alloc mem:
  sb.reserve(2+ctx.diags.len*160)
  sb.push_byte('[')
  cnt=0; cols=Columns{}
@@ -282,9 +285,13 @@ _diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses
   if d.file!=0 && d.file!=NO: continue
   ln,ch,end=diag_range(text,li,&d,&cols)
   cd=if d.code.len>0: d.code elif fb_code.len>0: fb_code else: "E100"
-  push_lsp_diag(sb,&cnt,ln,ch,end,cd,d.msg)
+  begin_diag(sb,&cnt,ln,ch,end,cd,d.msg)
+  if uri.len>0 && cd=="E130" && d.file==0:
+   lsp_actions.push_mutation(sb,uri,text,li,d.mutation)
+  sb.push_byte('}')
  if cnt == 0 && ctx.diags.len == 0 && fb_code.len > 0:
-  push_lsp_diag(sb,&cnt,0,0,tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
+  begin_diag(sb,&cnt,0,0,tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
+  sb.push_byte('}')
  sb.push_byte(']')
 
 Docs._load(i uint) uses io alloc mem:
@@ -306,7 +313,8 @@ Docs._ensure_diag() uses io alloc mem:
    ctx.editor_single_file=true
    _=chk.check(&ctx)
    if ctx.errs>0 { code="E100"; msg="check error" }
-  _diagnostics(entries[current].text,&ctx,&li,code,msg,&reply)
+  uri=if related_info: entries[current].uri else: ""
+  _diagnostics(entries[current].text,uri,&ctx,&li,code,msg,&reply)
 
 Docs.publish(i uint) uses io alloc mem:
  _load(i); _ensure_diag()
@@ -476,6 +484,7 @@ run_lsp() int uses io alloc mem:
    if id_raw=json.obj_get(ms,"id"):
     if m=="initialize":
      tb.clear(); tb.push("{\"capabilities\":{\"textDocumentSync\":1,\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"documentFormattingProvider\":true")
+     docs.related_info=lsp_actions.supports_related(params)
      fixes=lsp_actions.supported(params)
      if fixes: tb.push(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
      tb.push("},\"serverInfo\":{\"name\":\"qqc-lsp\",\"version\":\"")

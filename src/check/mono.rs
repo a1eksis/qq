@@ -430,7 +430,11 @@ impl Checker<'_> {
             Stmt::Guard { cond, action } => Stmt::Guard { cond: self.clone_expr(a, cond, mi, s), action: match action { GuardAction::Return(v) => GuardAction::Return(v.map(|e| self.clone_expr(a, e, mi, s))), o => o } },
             Stmt::If { cond_bind, cond, then_body, elifs, else_body } => Stmt::If { cond_bind, cond: self.clone_expr(a, cond, mi, s), then_body: self.clone_stmts(a, &then_body, mi, s), elifs: self.clone_elifs(a, elifs, mi, s), else_body: self.clone_stmts(a, &else_body, mi, s) },
             Stmt::While { bind, cond, invs, body } => Stmt::While { bind, cond: self.clone_expr(a, cond, mi, s), invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
-            Stmt::ForRange { var, start, end, inclusive, invs, body } => Stmt::ForRange { var, start: self.clone_expr(a, start, mi, s), end: self.clone_expr(a, end, mi, s), inclusive, invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
+            Stmt::ForRange { var, start, end, inclusive, filter, invs, body } => Stmt::ForRange {
+                var, start: self.clone_expr(a, start, mi, s), end: self.clone_expr(a, end, mi, s), inclusive,
+                filter: filter.map(|f| self.clone_expr(a, f, mi, s)),
+                invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s),
+            },
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => Stmt::ForIter { idx_var, var, iter: self.clone_expr(a, iter, mi, s), filter: filter.map(|f| self.clone_expr(a, f, mi, s)), invs: self.clone_exprs(a, &invs, mi, s), body: self.clone_stmts(a, &body, mi, s) },
             Stmt::Match { scrut, arms } => Stmt::Match { scrut: self.clone_expr(a, scrut, mi, s), arms: self.clone_arms(a, &arms, mi, s) },
             Stmt::Defer(body) => Stmt::Defer(self.clone_stmts(a, &body, mi, s)),

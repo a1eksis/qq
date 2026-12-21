@@ -207,15 +207,19 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> VarId {
+    pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> (VarId, OwnerPair) {
         let ty = self.expr_ty[id.0 as usize];
         // Resolve the source before shadowing it in "if x=x".
+        let mut owners = self.expr_owners(arena, id, sum, sc, st);
         let var = sc.intern_vid((4, id.0), name);
         let payload = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
             .filter(|&inner| sum.is_owning_ty(&self.types, inner));
-        if payload.is_some() && let Expr::Deref(p) = *arena.get_expr(id).0
+        if payload.is_some() && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
             && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
-            // Like a borrowed enum payload, this copy never owns cleanup.
+            // Match the roots of p=&row.item followed by if x=*p.
+            if matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.is_escape_expr_ty(id) {
+                self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0);
+            }
             sc.match_owners.push((var, true));
         } else {
             self.check_const_value(arena, id, None, sum, sc);
@@ -225,7 +229,7 @@ impl Checker<'_> {
             }
         }
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
-        var
+        (var, owners)
     }
 
     pub(super) fn arm_call(&mut self, arena: &Arena, place: ExprId, id: ExprId, sc: &SCtx, st: &mut State) {

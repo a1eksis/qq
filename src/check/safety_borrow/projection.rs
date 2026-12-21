@@ -1,7 +1,69 @@
 use super::*;
-use super::super::safety_field::param_vec;
+use super::super::{implicit::LIVE, safety::cursor, safety_field::param_vec};
+
+impl State {
+    pub(in super::super) fn attach_moved_views(&mut self, dst: VarId, links: Vec<(VarId, usize)>) {
+        for (view, field) in links {
+            let Some(roots) = self.borrows.get_mut(&view) else { continue };
+            if roots.insert(dst) {
+                self.fields.insert((view, dst), field);
+            } else if self.fields.get(&(view, dst)) != Some(&field) {
+                self.fields.remove(&(view, dst));
+            }
+        }
+    }
+}
 
 impl Checker<'_> {
+    // A fresh binding can take the allocation's views immediately.
+    pub(in super::super) fn move_views(
+        &self, sc: &mut SCtx, st: &mut State, value: ExprId, ty: TyId, key: (u32, u32), name: &str,
+    ) {
+        let links = self.take_moved_views(sc, st, value, ty, None);
+        if !links.is_empty() { st.attach_moved_views(sc.intern_vid(key, name), links); }
+    }
+
+    fn can_rehome_views(&self, sc: &SCtx, st: &State, src: VarId, dst: VarId, ty: TyId) -> bool {
+        let local_owner = |v: VarId| {
+            !sc.params.contains_key(&v)
+                && !st.borrows.contains_key(&v)
+                && !st.arena_borrows.contains_key(&v)
+                && !st.glob_alias.contains_key(&v)
+        };
+        // Replacement handles vacant and conditionally live destinations too.
+        src != dst && st.live.get(&src) == Some(&LIVE) && st.live.contains_key(&dst)
+            && local_owner(src) && local_owner(dst) && self.isolated_storage(ty, &mut 32)
+    }
+
+    // On replacement, detach only single-root views until the old destination
+    // has been invalidated. All other borrows still observe both invalidations.
+    pub(in super::super) fn take_moved_views(
+        &self, sc: &SCtx, st: &mut State, value: ExprId, ty: TyId, replacing: Option<VarId>,
+    ) -> Vec<(VarId, usize)> {
+        let mut links = Vec::new();
+        if st.fields.is_empty() || self.expr_ty[value.0 as usize] != ty { return links; }
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&value) else { return links };
+        let Some(src) = sc.lookup(n) else { return links };
+        if let Some(dst) = replacing && !self.can_rehome_views(sc, st, src, dst, ty) {
+            return links;
+        }
+        st.fields.retain(|&(view, owner), field| {
+            if owner != src || *field == cursor::VIEW || param_vec(*field) || view as usize >= sc.vid_name.len() {
+                return true;
+            }
+            let Some(roots) = st.borrows.get_mut(&view) else { return false };
+            if replacing.is_some() {
+                if roots.len() != 1 || !roots.contains(&src) { return true; }
+                if st.invalidated.contains_key(&view) || st.arena_borrows.contains_key(&view)
+                    || st.glob_alias.contains_key(&view) { return true; }
+            }
+            roots.remove(&src);
+            links.push((view, *field));
+            false
+        });
+        links
+    }
+
     // Inline arrays copy their elements. A slice also borrows the storage itself.
     pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool) -> bool {
         if dst == NO_TY || (!escapes && !matches!(arena.get_expr(id).0, Expr::ArrayLit(_))) { return escapes; }

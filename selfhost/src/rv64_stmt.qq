@@ -213,18 +213,32 @@ _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
  reset_tmp(g, mc); emit_block(g, st.b, st.c); patch_cont(g); _emit_invs(g, st)
  emit_cleanups(g, wb); g.clean.len = wb; g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
+// Header transfers still target the enclosing loop. A rejected value skips both invariants.
+_emit_for_body(g *RGen, st Stmt, filter uint):
+ skip = NO
+ if filter != NO:
+  m = g.tcur
+  skip = _emit_cond_br(g, filter, false)
+  reset_tmp(g, m)
+ push_loop(g); _emit_invs(g, st)
+ emit_block(g, st.c, st.d); patch_cont(g)
+ _emit_invs(g, st)
+ if skip != NO: g.a.patch_j_here(skip)
+
 _emit_for_range(g *RGen, st Stmt, si StmtInfo):
  lid = si.var_id; ioff = g.loc_off[lid]
  rv64_expr.emit_coerce(g, st.a, T_U64, 0); st_loc(g, lid, T_U64)
- bslot = alloc_tmp(g, 8, 8); rv64_expr.emit_coerce(g, st.b, T_U64, 0); st_w_fp(g, A0, bslot); push_loop(g)
+ bslot = alloc_tmp(g, 8, 8); rv64_expr.emit_coerce(g, st.b, T_U64, 0); st_w_fp(g, A0, bslot)
  if st.flag:
   ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_end = g.a.b_fwd(BR_LTU, T0, A0); body = g.a.pos()
-  _emit_invs(g, st); emit_block(g, st.c, st.d); patch_cont(g); _emit_invs(g, st)
+  _emit_for_body(g, st, st.filter)
   ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_done = g.a.b_fwd(BR_GEU, A0, T0)
   g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
- top = g.a.pos(); _emit_invs(g, st)
+ top = g.a.pos()
+ if st.filter == NO { push_loop(g); _emit_invs(g, st) }
  ld_w_fp(g, A0, ioff); ld_w_fp(g, T0, bslot); j_end = g.a.b_fwd(BR_GEU, A0, T0)
- emit_block(g, st.c, st.d); patch_cont(g)
+ if st.filter == NO { emit_block(g, st.c, st.d); patch_cont(g) }
+ else: _emit_for_body(g, st, st.filter)
  ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
 _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
@@ -240,10 +254,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  emit_scale_add(&g.a, A0, T0, esz)
  if is_scalar(g.sm, si.var_ty) { ld_sc_addr(g, A0, A0, si.var_ty); st_loc(g, si.var_id, si.var_ty) }
  else { fp_addr(g, T0, g.loc_off[si.var_id]); emit_copy(g, T0, A0, esz) }
- j_filt = NO
- if st.b != NO { mf = g.tcur; j_filt = _emit_cond_br(g, st.b, false); reset_tmp(g, mf) }
- push_loop(g); _emit_invs(g, st); emit_block(g, st.c, st.d); patch_cont(g); _emit_invs(g, st)
- if j_filt != NO: g.a.patch_j_here(j_filt)
+ _emit_for_body(g, st, st.b)
  ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g)
 
 _emit_if_arm(g *RGen, cond, bs, bn, rslot, rty, m uint, has_bind, more bool, br_k, br_id, bid, bty uint, ends *Vec<uint>):

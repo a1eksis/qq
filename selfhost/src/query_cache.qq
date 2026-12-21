@@ -88,7 +88,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
  root=ctx_new()
  root.quiet=true
  root.files.push(File{=src})
- lex.lex_into(&root,0,src,&toks,&ind)
+ lex.Lexer{ctx=&root out=&toks indents=&ind}.scan()
  _=prs.parse_module_with(&root,"",0,&toks,&psc)
  if root.errs!=0: return false
  e=edges[0]
@@ -110,7 +110,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
  for f in Counts.fields: if f.ptr(&root).len!=f.get(e.end.counts): same=false
  if same:
   for f in Counts.fields: _overwrite(f.ptr(ctx),f.ptr(&root))
- elif !_reshape(ctx,&root,&toks,&ind,&psc,&refs): return false
+ elif !_reshape(ctx,&root,toks,ind,&psc,&refs): return false
  // Release the previous edit only after overwriting its last parsed views.
  ctx.edited.rewind(PoolMark{})
  ctx.edited.chunks.extend_slice(root.sp.chunks.as_slice())
@@ -119,7 +119,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
 
 // A changed table boundary renumbers later nodes. Parse the verified source
 // bytes in the same order, retaining only file identities and import edges.
-Plan._reshape(ctx,root *Ctx,toks *Vec<tok.Tok>,ind *Vec<uint>,psc *prs.Scratch,refs *Vec<str>) bool uses alloc mem io:
+Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch,refs *Vec<str>) bool uses alloc mem io:
  tail=Tail{copy=pool_new()}
  tail.save(self,ctx,0)
  if tail.end==0: return false
@@ -134,9 +134,8 @@ Plan._reshape(ctx,root *Ctx,toks *Vec<tok.Tok>,ind *Vec<uint>,psc *prs.Scratch,r
    for f in Counts.fields: f.ptr(ctx).extend_slice(f.ptr(root).as_slice())
    ctx.mods.push(Mod{=name imp_n=ctx.imports.len decl_n=ctx.decls.len})
   else:
-   src=ctx.files[i].src
-   lex.lex_into(ctx,i,src,toks,ind)
-   _=prs.parse_module_with(ctx,name,i,toks,psc)
+   lex.Lexer{=ctx file=i out=&toks indents=&ind}.scan()
+   _=prs.parse_module_with(ctx,name,i,&toks,psc)
    if ctx.errs>0 { rewind(ctx,0); return false }
   ctx.mods[i].is_std=p.trusted
   refs.clear(); refs.extend_slice(tail.names[p.first..p.first+p.n])

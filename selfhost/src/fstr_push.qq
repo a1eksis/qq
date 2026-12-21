@@ -166,30 +166,19 @@ emit_x64(g *x64_gen.XGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
   g.a.patch_here(j_end)
  slots.close(); akinds.close()
 
-wasm_stmt_expr(g *wasm_gen.WGen, eid uint) uses alloc mem:
- ei = g.sm.einfo[eid]
- if ei.rk == RK_PUSH_FSTR { ex = g.sm.ctx.exprs[eid]; emit_wasm(g, ex, ei, g.sm.einfo[ex.a]); return }
- wasm_expr.emit_val(g, eid, ast.NO)
- if ei.ty != T_VOID && ei.ty != T_ERR: wasm_enc.op(&g.b, wasm_enc.DROP)
-
-wasm_emit_or_val(g *wasm_gen.WGen, eid, dst uint) uses alloc mem:
- ei = g.sm.einfo[eid]
- if ei.rk == RK_PUSH_FSTR { ex = g.sm.ctx.exprs[eid]; emit_wasm(g, ex, ei, g.sm.einfo[ex.a]); return }
- wasm_expr.emit_val(g, eid, dst)
-
 emit_wasm(g *wasm_gen.WGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
  arg_eid = ei.r1; fex = g.sm.ctx.exprs[arg_eid]; fei = g.sm.einfo[arg_eid]
  bsid = g.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
  recv_s = wasm_gen.alloc_tmp(g, 8, 8)
  wasm_enc.lget(&g.b, g.fp_loc)
- if ci.r2 != 0: wasm_gen.ld_fp(g, g.self_off)
+ if ci.r2 != 0: wasm_reg.ld_self(g)
  else:
   base = g.sm.ctx.exprs[ex.a].a
   if g.sm.is_ptr(g.sm.einfo[base].ty): wasm_expr.emit_val(g, base, ast.NO) else: wasm_expr.emit_addr(g, base)
  wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, recv_s)
  if ei.r4 == 2:
   tmp_s = wasm_gen.alloc_tmp(g, 24, 8)
-  wasm_stmt.emit_fstr(g, fex, fei, tmp_s)
+  wasm_stmt.emit_fstr(g, fex, fei, tmp_s); wasm_gen.emit_drop_fp(g)
   wasm_gen.ld_fp(g, recv_s); wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r2)
   wasm_gen.fp_addr(g, tmp_s); wasm_gen.call_fn(g, ei.r3)
   return
@@ -265,20 +254,20 @@ eval_interp(vm *interp_rt.Vm, ex ast.Expr, ei, ci ExprInfo) uses alloc mem io sy
  msp = vm.sp; cb = vm.clean.len
  recv_ptr = if ci.r2 != 0: interp_rt.rd_u64(vm, vm.self_slot) else: (if vm.sm.is_ptr(vm.sm.einfo[vm.sm.ctx.exprs[ex.a].a].ty): interp_expr.eval_val(vm, vm.sm.ctx.exprs[ex.a].a, ast.NO) else: interp_expr.eval_addr(vm, vm.sm.ctx.exprs[ex.a].a))
  if vm.flow == interp_rt.FL_NONE: _push_interp(vm, ei, ci, recv_ptr)
- if vm.clean.len != cb: interp.finish_args(vm, cb)
+ _=interp.finish_projection(vm, cb, 0)
  vm.sp = msp
 
 _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
  arg_eid = ei.r1; fex = vm.sm.ctx.exprs[arg_eid]; fei = vm.sm.einfo[arg_eid]
- bsid = vm.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0; msp0 = vm.sp
+ bsid = vm.sm.fns[ci.r1].recv; need_alias = ei.r4 != 0
  if ei.r4 == 2:
   tmp_addr = interp_rt.sp_alloc(vm, 24, 8)
-  if vm.flow != interp_rt.FL_NONE { vm.sp = msp0; return }
+  if vm.flow != interp_rt.FL_NONE: return
   bty = vm.sm.mk_struct(bsid)
   interp_expr.eval_into(vm, arg_eid, bty, tmp_addr)
   if vm.flow == interp_rt.FL_NONE { ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3 }
   if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)
-  vm.sp = msp0; return
+  return
  vals = vec.with_cap<uint>(fex.c); akinds = vec.with_cap<uint>(fex.c)
  for i..fex.c:
   pe = vm.sm.ctx.ids[fex.a + i]
@@ -289,14 +278,14 @@ _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
   elif interp_rt.is_scalar(vm.sm, pt): av = interp_expr.eval_coerce(vm, pe, pt, ast.NO)
   else:
    at = interp_rt.sp_alloc(vm, vm.sm.ty_size(pt), vm.sm.ty_align(pt))
-   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    interp_expr.eval_into(vm, pe, pt, at); av = at
-  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
   vals.push(av); akinds.push(ak)
  aliased = false; target = recv_ptr; tmp_addr = 0
  if need_alias:
   rptr = interp_rt.rd_u64(vm, recv_ptr); rcap = interp_rt.rd_u64(vm, recv_ptr + 16)
-  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
   for i..fex.c:
    if akinds[i] == 1:
     tlen = interp_rt.rd_u64(vm, vals[i] + 8); tptr = interp_rt.rd_u64(vm, vals[i])
@@ -307,26 +296,26 @@ _push_interp(vm *interp_rt.Vm, ei, ci ExprInfo, recv_ptr uint):
     else:
      tlen = interp_rt.rd_u64(vm, tp + 8); tptr = interp_rt.rd_u64(vm, tp)
      if tlen != 0 && (tptr - rptr) < rcap: aliased = true
-  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
   if aliased:
    est = fstr_est(vm.sm.ctx, fex); tmp_addr = interp_rt.sp_alloc(vm, 24, 8)
-   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    ab = vm.astack.len; vm.astack.push(est); interp.call_fn(vm, fei.r1, 0, ab, 1, tmp_addr); vm.astack.len = ab
-   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    target = tmp_addr
  for i..fex.c:
   pfid = vm.sm.tids[fei.ord_s + i]; pe = vm.sm.ctx.ids[fex.a + i]; msp = vm.sp; av = vals[i]
   if pe == ast.NO:
    ls = vm.sm.ctx.strs[fex.b + i]; st = interp_rt.sp_alloc(vm, 16, 8)
-   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    rp = interp_rt.intern_ro(vm, ls)
-   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+   if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
    interp_rt.wr_u64(vm, st, rp); interp_rt.wr_u64(vm, st + 8, ls.len); av = st
   ab2 = vm.astack.len; vm.astack.push(av); argc = 1
   if pe != ast.NO { code = fstr.parse_fspec(vm.sm.ctx.strs[fex.b + i]); if (code & 0x10000) != 0 { vm.astack.push(fstr.fspec_arg(code, vm.sm.is_signed(vm.sm.einfo[pe].ty))); argc = 2 } }
   interp.call_fn(vm, pfid, target, ab2, argc, 0); vm.astack.len = ab2; vm.sp = msp
-  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); vm.sp = msp0; return }
+  if vm.flow != interp_rt.FL_NONE { vals.close(); akinds.close(); return }
  if aliased:
   ab3 = vm.astack.len; vm.astack.push(tmp_addr); interp.call_fn(vm, ei.r2, recv_ptr, ab3, 1, 0); vm.astack.len = ab3
   if vm.flow == interp_rt.FL_NONE: interp.call_fn(vm, ei.r3, tmp_addr, vm.astack.len, 0, 0)
- vals.close(); akinds.close(); vm.sp = msp0
+ vals.close(); akinds.close()

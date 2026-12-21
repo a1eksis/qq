@@ -179,16 +179,23 @@ mut live=0
 mut trace=0
 order() uint: trust { trace%100 }
 count() uint: trust { live }
-struct Buf: len,cap uint
+struct Buf: ptr *byte, len,cap uint
 buf_with_cap(n uint) Buf uses alloc { trust { live++; Buf{cap=n} } }
 Buf.push(s str) uses alloc: len+=s.len
 Buf.push_u64(n uint) uses alloc: len++
+Buf.push_buf(other const *Buf) uses alloc { assert(other.cap!=0); len+=other.len }
 Buf.close() uses alloc { assert(cap!=0); cap=0; trust { trace=(trace%100)*10+len; live-- } }
 Buf.consume(n uint) uint uses alloc { close(); n }
 "#;
     let main = r#"
 import std/str
 get(ok bool) uint!bad { ok else bad; 7 }
+compose(ok bool) uint!bad uses alloc:
+ use b=f"{f"x"}{get(ok)?}"
+ assert(str.count()==1)
+ b.push(f"{f"ab"}")
+ assert(str.count()==1)
+ b.len
 attempt(ok bool) uint!bad uses alloc:
  use b=f"x={get(ok)?}"
  b.len
@@ -235,6 +242,14 @@ main() uint uses alloc:
  if true:
   use owned=f"hi"
   assert((owner(&owned,none) ?? 0)==0 && owned.cap!=0 && str.count()==1)
+  f"a".push(f"{f"x"}{tiny(2)}")
+  assert(str.count()==1 && str.order()==23)
+  str.buf_with_cap(8).push(f"{f"xy"}")
+  assert(str.count()==1 && str.order()%10==2)
+  use copy=f"{owned}{&owned}"
+  assert(copy.len==4 && owned.cap!=0 && str.count()==2)
+ assert((compose(true) !_ { 0 })==4 && str.count()==0)
+ _=compose(false) !bad: assert(str.count()==0)
  assert((attempt(true) !_ { 0 })==3)
  _=attempt(false) !bad: assert(str.count()==0)
  if b=maybe(none): b.close()

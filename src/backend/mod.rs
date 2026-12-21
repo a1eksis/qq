@@ -2,7 +2,7 @@ pub mod c11;
 
 use crate::interp::RunResult;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,31 @@ impl Target {
             "interp" | "mir" => Some(Self::Interp),
             _ => None,
         }
+    }
+}
+
+/// Resolve build tools without letting Windows search the untrusted current directory.
+pub(crate) fn resolve_build_tool(program: &str) -> Result<PathBuf, String> {
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from(program))
+    }
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").ok_or("PATH is not set")?;
+        let cwd = std::env::current_dir()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?;
+        for dir in std::env::split_paths(&path) {
+            if !dir.is_absolute() { continue; }
+            let mut candidate = dir.join(program);
+            candidate.set_extension(std::env::consts::EXE_EXTENSION);
+            let Ok(candidate) = std::fs::canonicalize(candidate) else { continue; };
+            if candidate.is_file() && !candidate.starts_with(&cwd) { return Ok(candidate); }
+        }
+        Err(format!(
+            "trusted {program}.exe not found in an absolute PATH directory outside the current directory"
+        ))
     }
 }
 

@@ -129,6 +129,36 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
 _win_host() bool: if w = os.env("OS"): w == "Windows_NT" else: false
 _mac_host() bool: fs.is_dir("/System/Library/CoreServices")
 
+_win_path_within(p,root str) bool:
+ if root.len==0 || p.len<root.len || !str.eq_ignore_ascii(p[..root.len],root): return false
+ root[root.len-1]=='/' || p.len==root.len || p[root.len]=='/'
+
+// Resolve fixed build tools through the host-configured PATH without allowing
+// CreateProcessA to search the attacker-controlled build directory.
+_win_build_tool(sp *Pool,name str) str uses io alloc mem:
+ path=os.env_or("PATH","")
+ cwd=pkg_cache.canon(sp,".")
+ if path.len==0 || cwd.len==0: return ""
+ exe=join2(sp,name,".exe")
+ i=0
+ while i<=path.len:
+  st=i; quoted=false
+  while i<path.len:
+   if path[i]=='"': quoted=!quoted
+   elif path[i]==';' && !quoted: break
+   i++
+  if !quoted:
+   dir=str.trim(path[st..i])
+   if dir.len>=2 && dir[0]=='"' && dir[dir.len-1]=='"': dir=dir[1..dir.len-1]
+   if dir.len>0:
+    abs=source_path.logical(sp,dir,true)
+    if source_path.volume(abs)>0:
+     cand=pkg_cache.canon(sp,pkg_cache.join_raw(sp,abs,exe))
+     if cand.len>0 && fs.is_file(cand) && !_win_path_within(cand,cwd): return cand
+  if i==path.len: break
+  i++
+ ""
+
 _link_ready(p str) bool:
  if fs.is_file(p):
   n = fs.size(p) !io: 0
@@ -149,6 +179,10 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  is_sh = tgt in "dylib","so"
  is_st = tgt == "staticlib"
  is_dll = tgt == "dll"
+ cc = if is_win: _win_build_tool(sp,"clang") elif is_dll: "x86_64-w64-mingw32-gcc" else: "clang"
+ if cc.len == 0:
+  io.eprintln("qq build: trusted clang.exe not found in an absolute PATH directory outside the current directory")
+  return false
  td = pkg_cache.canon(sp, os.temp_dir())
  if td.len == 0 { io.eprintln("qq: cannot resolve temp dir"); return false }
  derr = ""; stage_dir = pkg_cache.make_unique_dir(sp, td, "qq_link", &derr)
@@ -162,7 +196,7 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
   return false
  oflag = join2(sp, "-O", opt)
  use av=vec.with_cap<str>(28)
- av.push(if is_dll && !is_win: "x86_64-w64-mingw32-gcc" else: "clang")
+ av.push(cc)
  av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
  if is_sh { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
  elif is_st:
@@ -190,9 +224,11 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
    ar_av str[6] = ["libtool", "-static", "-D", "-o", link_out, tmp_o]
    rc = os.exec(ar_av[..])
   else:
-   ar_d str[4] = ["ar", "rcsD", link_out, tmp_o]
-   rc = os.exec(ar_d[..])
-   if is_win && rc == -1 { ar_d[0] = "llvm-ar"; rc = os.exec(ar_d[..]) }
+   ar_d str[4] = [if is_win: _win_build_tool(sp,"ar") else: "ar", "rcsD", link_out, tmp_o]
+   rc = if ar_d[0].len>0: os.exec(ar_d[..]) else: -1
+   if is_win && rc == -1:
+    ar_d[0] = _win_build_tool(sp,"llvm-ar")
+    if ar_d[0].len>0: rc = os.exec(ar_d[..])
    if rc > 0 { ar_d[1] = "rcs"; rc = os.exec(ar_d[..]) }
    if is_win && rc == -1: io.eprintln("qq build: -t staticlib requires ar or llvm-ar")
  imp = if is_dll && is_win: c_hdr.replace_ext(sp, link_out, ".lib") else: ""

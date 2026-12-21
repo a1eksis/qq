@@ -495,6 +495,8 @@ fn link_c(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String> {
     let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
     args.extend(["-x", "c", "-", "-o", link_str]);
     #[cfg(target_os = "linux")] args.push("-lm");
-    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
+    let clang = crate::backend::resolve_build_tool("clang")?;
+    let clang = clang.to_str().ok_or_else(|| format!("non-UTF-8 compiler path: {}", clang.display()))?;
+    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin(clang, &args, c_src.as_bytes())?;
     if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
 }

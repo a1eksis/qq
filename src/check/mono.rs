@@ -3,6 +3,19 @@ use super::fx::*;
 use super::*;
 use crate::mir::sanitize_name;
 
+fn mentions(ty: &TypeExpr, name: &str) -> bool {
+    let has = |t| mentions(t, name);
+    match ty {
+        TypeExpr::Named(n) => n == name,
+        TypeExpr::Ptr { inner, .. } | TypeExpr::Slice { inner, .. }
+        | TypeExpr::Array { inner, .. } | TypeExpr::Opt(inner) => has(inner),
+        TypeExpr::Generic { args, .. } | TypeExpr::Tuple(args) => args.iter().any(has),
+        TypeExpr::FnPtr { params, ret } | TypeExpr::Closure { params, ret, .. } =>
+            params.iter().any(has) || ret.as_deref().is_some_and(has),
+        TypeExpr::Qual(..) | TypeExpr::Void => false,
+    }
+}
+
 impl Checker<'_> {
     pub(super) fn flush_pending_mono(&mut self, arena: &mut Arena) {
         if self.pending_mono.is_empty() { return; }
@@ -72,7 +85,19 @@ impl Checker<'_> {
 
     pub(super) fn build_fn_sig(&mut self, id: FnId, mi: usize, recv: Option<StructId>, name: String, f: &FnDecl, subst: Option<&FxMap<String, TyId>>) -> FnSig {
         let report = subst.is_none() || self.reported_gen_sigs.insert((mi, format!("f:{}", id.0)));
-        let params = f.params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(mi, &p.ty, p.span, subst, report), p.use_fields)).collect();
+        let params = f.params.iter().enumerate().map(|(i, p)| {
+            let ty = self.resolve_type_impl(mi, &p.ty, p.span, subst, report);
+            // Bare T slots carry their own effects unless a Box<T>-like slot fixes T.
+            if subst.is_some() && matches!(self.types.get(ty), Ty::Closure { .. })
+                && let TypeExpr::Named(n) = &p.ty && f.type_params.contains(n)
+                && !f.params.iter().any(|p| !matches!(p.ty, TypeExpr::Named(_)) && mentions(&p.ty, n))
+            {
+                let shared = f.params.iter().enumerate().any(|(j, q)| i != j && p.ty == q.ty);
+                let result = f.ret.as_ref().is_some_and(|r| mentions(r, n));
+                self.closure_bounds.parameter(id, i, shared, result);
+            }
+            (p.name.clone(), ty, p.use_fields)
+        }).collect();
         let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(mi, t, f.span, subst, report), false));
         self.record_header(id, mi, f);
         let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));

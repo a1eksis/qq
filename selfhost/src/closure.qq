@@ -1,4 +1,4 @@
-/// Scoped capturing closures (`Fn(A) R [uses ...]`): free-variable scan and thunk synthesis.
+/// Track closure origins and check effect bounds across calls, branches and returns.
 
 import ast.*; import chk.*; import tys.*
 
@@ -12,14 +12,6 @@ fnptr_fits(sm const *Sema, fr, to Ty) bool:
  for i..fr.b:
   if !fn_param_accepts(sm, sm.tids[fr.a + i], sm.tids[to.a + i]): return false
  true
-
-struct CapScan:
- ctx *Ctx
- fc *FnCtx
- sh_names Vec<str>
- sh_marks Vec<uint>
- out *Vec<CapItem>
-CapScan.close() uses alloc { sh_names.close(); sh_marks.close() }
 
 parse_eff_str(s str, ctx *Ctx, fi, ln, col uint, rep bool) uint uses alloc mem io:
  mask = 0; i = 0; n = s.len
@@ -35,188 +27,283 @@ lookup_capture(fc *FnCtx, nm str) uint:
   if fc.sm.caps[fc.cap_s + i].name == nm: return i
  NO
 
-_sh_has(cs *CapScan, nm str) bool:
- for i..cs.sh_names.len { if cs.sh_names[i] == nm: return true }
- false
+// Both sets use one-based links. A name carries only the first.
+struct Origin: fid,next,slot word, deny,called byte, shared,result bool
+struct Flow: src,via,caller word, trusted bool, mask byte
+struct Sources: all, literals word
+struct Arm: src Sources, ty word, infer_peers bool
+// A branch uses the saved arm as src so a recheck supersedes its earlier comparison.
+struct Rebind: src,dst,site word, allowed,actual byte
 
-_out_has(cs *CapScan, nm str) bool:
- for i..cs.out.len { if cs.out[i].name == nm: return true }
- false
+_link(sm *Sema, fid,next word,slot word=0,shared bool=false,result bool=false) word uses alloc:
+ sm.origins.push(Origin{=fid next slot shared result})
+ sm.origins.len as word
 
-_sh_push(cs *CapScan) uses alloc: cs.sh_marks.push(cs.sh_names.len)
-_sh_pop(cs *CapScan):
- if cs.sh_marks.len > 0 { m = cs.sh_marks[cs.sh_marks.len - 1]; cs.sh_marks.truncate(cs.sh_marks.len - 1); cs.sh_names.truncate(m) }
+parameter(sm *Sema, shared,result bool) word uses alloc:
+ _link(sm,0,0,(sm.origins.len+1) as word,shared,result)
 
-_sh_def(cs *CapScan, nm str) uses alloc:
- if nm.len > 0 && nm != "_": cs.sh_names.push(nm)
+bind_param(fc *FnCtx, origin word):
+ fc.sm.origins[(origin as uint)-1].fid=fc.fn_id as word
+ fc.scopes[fc.scopes.len-1].origin=origin
 
-_note_id(cs *CapScan, nm str) uses alloc:
- if nm.len == 0 || nm == "_" || _sh_has(cs, nm) || _out_has(cs, nm): return
- fc = cs.fc
- idx = fc.lookup(nm)
- if idx != NO:
-  sv = fc.scopes[idx]
-  cs.out.push(CapItem{name=nm ty=sv.ty outer_lid=sv.lid outer_cap=NO is_const=sv.is_const})
-  return
- if nm == "self" && fc.recv != NO:
-  rt = fc.sm.recv_ty(fc.recv)
-  cs.out.push(CapItem{name="self" ty=fc.sm.mk_ptr(false, rt) outer_lid=NO outer_cap=NO is_self=true is_const=true})
-  return
- oci = lookup_capture(fc, nm)
- if oci != NO:
-  oc = fc.sm.caps[fc.cap_s + oci]
-  cs.out.push(CapItem{name=nm ty=oc.ty outer_lid=oc.outer_lid outer_cap=oci is_self=oc.is_self is_const=oc.is_const})
+_merge(sm *Sema, head,tail word) word uses alloc:
+ if head==0: return tail
+ a=head; b=tail
+ while b!=0 && a!=b:
+  node=sm.origins[(b as uint)-1]
+  p=a
+  while p!=0:
+   prev=sm.origins[(p as uint)-1]
+   if prev.fid==node.fid && prev.slot==node.slot: break
+   p=prev.next
+  if p==0: a=_link(sm,node.fid,a,node.slot)
+  b=node.next
+ a
 
-_scan_pat(cs *CapScan, pid uint) uses alloc:
- pt = cs.ctx.pats[pid]
- if pt.kind == PK_VAR:
-  for j..pt.b_n: _sh_def(cs, cs.ctx.strs[pt.b_s + j])
+// Replace only the provisional hint on literals, never a named source's own bound.
+_bind(fc *FnCtx, src Sources, dst word, known uint) uses alloc:
+ if dst!=0:
+  p=src.literals
+  while p!=0:
+   node=fc.sm.origins[(p as uint)-1]
+   fc.sm.fns[node.fid as uint].closure_forbid=0
+   p=node.next
+ if src.all!=0 && src.all!=dst: fc.closure_pairs.push(Rebind{src.all,dst,0,known as byte,0})
 
-_new_name(cs *CapScan, nm str) bool:
- !_sh_has(cs,nm) && !(cs.fc.recv != NO && nm == "self") && cs.fc.lookup(nm) == NO && lookup_capture(cs.fc,nm) == NO
+_arm(fc *FnCtx, prev Arm, s,n uint) Arm uses alloc:
+ if n==0: return prev
+ sm=fc.sm; sid=sm.ctx.ids[s+n-1]; idx=sm.sinfo[sid].closure_arm
+ if idx==0: return prev
+ arm=sm.closure_tails[(idx as uint)-1]
+ if prev.ty==0: return arm
+ a=prev.ty as uint; b=arm.ty as uint
+ wider=sm.can_widen(a,b)
+ if !wider && !sm.can_widen(b,a): return Arm{}
+ // An outer hint also applies to literals inside nested branches.
+ literals=arm.src.literals
+ if prev.infer_peers && !arm.infer_peers && literals!=0:
+  if fc.report: _bind(fc,Sources{literals,literals},prev.src.all,clos_eff(sm.tys[a]))
+  if literals==arm.src.all: return prev
+ // A later arm with no hint belongs to a discarded statement.
+ if fc.report && !arm.infer_peers:
+  fc.closure_pairs.push(Rebind{idx,prev.src.all,(sid+1) as word,clos_eff(sm.tys[a]) as byte,clos_eff(sm.tys[b]) as byte})
+ all=_merge(sm,prev.src.all,arm.src.all)
+ fresh=_merge(sm,prev.src.literals,arm.src.literals)
+ Arm{Sources{all,fresh},if wider: arm.ty else: prev.ty,prev.infer_peers}
 
-_scan_stmts(cs *CapScan, s, n uint) uses alloc:
- ctx = cs.ctx
+_if(fc *FnCtx, i uint) Sources uses alloc:
+ d=fc.sm.ctx.ifs[i]
+ out=_arm(fc,Arm{},d.th_s,d.th_n)
+ for j..d.el_n:
+  el=fc.sm.ctx.elifs[d.el_s+j]; out=_arm(fc,out,el.b_s,el.b_n)
+ _arm(fc,out,d.eb_s,d.eb_n).src
+
+_match(fc *FnCtx, s,n uint) Sources uses alloc:
+ out=Arm{}
  for i..n:
-  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
-  if k == SK_EXPR || k == SK_WITH: _scan_e(cs, st.a)
-  elif k == SK_DECL { if st.b != NO: _scan_e(cs, st.b); _sh_def(cs, st.s) }
-  elif k == SK_USE { _scan_e(cs, st.a); _sh_def(cs, st.s) }
-  elif k == SK_ASSIGN:
-   _scan_e(cs, st.c); te = ctx.exprs[st.a]
-   if te.kind == EK_IDENT:
-    if te.s != "_":
-     if st.b == AO_SET && _new_name(cs, te.s): _sh_def(cs, te.s)
-     else: _note_id(cs, te.s)
-   else: _scan_e(cs, st.a)
-  elif k == SK_UNPACK:
-   _scan_e(cs, st.c)
-   for j..st.b:
-    nm = ctx.strs[st.a + j]
-    if nm != "_":
-     if _new_name(cs, nm): _sh_def(cs, nm)
-     else: _note_id(cs, nm)
-  elif k == SK_INCDEC: _scan_e(cs, st.a)
-  elif k == SK_RETURN { if st.a != NO: _scan_e(cs, st.a) }
-  elif k == SK_GUARD { _scan_e(cs, st.a); if st.b == GK_RETURN && st.c != NO: _scan_e(cs, st.c) }
-  elif k == SK_IF: _scan_if(cs, st.a)
-  elif k == SK_WHILE:
-   _scan_e(cs, st.a); _sh_push(cs); if st.flag { _sh_def(cs, st.s) }
-   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
-   _scan_stmts(cs, st.b, st.c); _sh_pop(cs)
-  elif k == SK_FOR_RANGE:
-   _scan_e(cs, st.a); _scan_e(cs, st.b); _sh_push(cs); _sh_def(cs, st.s)
-   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
-   _scan_stmts(cs, st.c, st.d); _sh_pop(cs)
-  elif k == SK_FOR_ITER:
-   _scan_e(cs, st.a); _sh_push(cs); if st.flag { _sh_def(cs, st.s2) }; _sh_def(cs, st.s)
-   if st.b != NO: _scan_e(cs, st.b)
-   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
-   _scan_stmts(cs, st.c, st.d); _sh_pop(cs)
-  elif k == SK_MATCH: _scan_match(cs, st.a, st.b, st.c)
-  elif k == SK_TRUST || k == SK_DEFER { _sh_push(cs); _scan_stmts(cs, st.a, st.b); _sh_pop(cs) }
+  arm=fc.sm.ctx.arms[s+i]; out=_arm(fc,out,arm.b_s,arm.b_n)
+ out.src
 
-_scan_if(cs *CapScan, id uint) uses alloc:
- d = cs.ctx.ifs[id]; _scan_e(cs, d.cond)
- _sh_push(cs); if d.has_bind { _sh_def(cs, d.bind) }; _scan_stmts(cs, d.th_s, d.th_n); _sh_pop(cs)
- for i..d.el_n:
-  el = cs.ctx.elifs[d.el_s + i]; _scan_e(cs, el.cond)
-  _sh_push(cs); if el.has_bind { _sh_def(cs, el.bind) }; _scan_stmts(cs, el.b_s, el.b_n); _sh_pop(cs)
- if d.eb_n > 0 { _sh_push(cs); _scan_stmts(cs, d.eb_s, d.eb_n); _sh_pop(cs) }
+// Check the peers even when the result is discarded or passed to an inferred T.
+save_value(fc *FnCtx, id,ty uint) uses alloc:
+ sm=fc.sm; ex=&sm.ctx.exprs[id]
+ if !(ex.kind in EK_IF,EK_MATCH): return
+ src=if ex.kind==EK_IF: _if(fc,ex.a) else: _match(fc,ex.b,ex.c)
+ sm.closure_tails.push(Arm{src,ty as word,false})
+ sm.einfo[id].closure_arm=sm.closure_tails.len as word
 
-_scan_match(cs *CapScan, scrut, a_s, a_n uint) uses alloc:
- _scan_e(cs, scrut)
- for i..a_n:
-  ar = cs.ctx.arms[a_s + i]; _sh_push(cs)
-  for j..ar.p_n: _scan_pat(cs, ar.p_s + j)
-  _scan_stmts(cs, ar.b_s, ar.b_n); _sh_pop(cs)
+// Do not turn a closure's own provisional signature into an effect bound.
+own_hint(sm *Sema, id,pt uint, via word) bool:
+ if sm.einfo[id].ty!=pt || sm.origins[(via as uint)-1].shared: return false
+ ex=&sm.ctx.exprs[id]; s=0; len=0
+ if ex.kind==EK_LAMBDA:
+  for i..ex.b: if sm.ctx.lam_params[ex.a+i].ty==NO: return false
+  return true
+ if ex.kind==EK_IF { d=&sm.ctx.ifs[ex.a]; s=d.th_s; len=d.th_n }
+ elif ex.kind==EK_MATCH && ex.c!=0 { arm=&sm.ctx.arms[ex.b]; s=arm.b_s; len=arm.b_n }
+ elif ex.kind==EK_TRUST { s=ex.a; len=ex.b }
+ if len==0: return false
+ st=&sm.ctx.stmts[sm.ctx.ids[s+len-1]]
+ st.kind==SK_EXPR && sm.einfo[st.a].ty==pt && sm.ctx.exprs[st.a].kind in EK_IDENT, EK_LAMBDA
 
-_scan_e(cs *CapScan, id uint) uses alloc:
- if id == NO: return
- ctx = cs.ctx; ex = ctx.exprs[id]; k = ex.kind
- if k == EK_IDENT: _note_id(cs, ex.s)
- elif k == EK_UNARY || k == EK_CAST: _scan_e(cs, ex.b)
- elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY || k == EK_GENERIC_REF: _scan_e(cs, ex.a)
- elif k == EK_BINARY { _scan_e(cs, ex.b); _scan_e(cs, ex.c) }
- elif k == EK_INDEX || k == EK_COALESCE { _scan_e(cs, ex.a); _scan_e(cs, ex.b) }
- elif k == EK_SLICE { _scan_e(cs, ex.a); if ex.b != NO { _scan_e(cs, ex.b) }; if ex.c != NO { _scan_e(cs, ex.c) } }
- elif k == EK_CALL { _scan_e(cs, ex.a); for i..ex.ival: _scan_e(cs, ctx.cargs[ex.d + i].val) }
- elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b: _scan_e(cs, ctx.ids[ex.a + i]) }
- elif k == EK_FSTR { for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _scan_e(cs, pe) } }
- elif k == EK_IN { _scan_e(cs, ex.a); for i..ex.c: _scan_e(cs, ctx.ids[ex.b + i]) }
- elif k == EK_STRUCT { for i..ex.c: _scan_e(cs, ctx.lfields[ex.b + i].val) }
- elif k == EK_IF: _scan_if(cs, ex.a)
- elif k == EK_MATCH: _scan_match(cs, ex.a, ex.b, ex.c)
- elif k == EK_CATCH { _scan_e(cs, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _sh_push(cs); _scan_stmts(cs, ca.b_s, ca.b_n); _sh_pop(cs) } }
- elif k == EK_TRUST { _sh_push(cs); _scan_stmts(cs, ex.a, ex.b); _sh_pop(cs) }
- elif k == EK_LAMBDA:
-  _sh_push(cs); for i..ex.b { _sh_def(cs, ctx.lam_params[ex.a + i].name) }
-  _scan_stmts(cs, ex.c, ex.d); _sh_pop(cs)
+_origin(fc *FnCtx, id uint) Sources uses alloc:
+ sm=fc.sm; e=sm.einfo[id]
+ if e.rk==RK_CLOSURE:
+  link=_link(sm,e.r1 as word,0)
+  return Sources{link,link}
+ if e.rk==RK_CAPTURE: return Sources{sm.caps[fc.cap_s+e.r1].origin,0}
+ if e.rk==RK_LOCAL:
+  i=fc.lookup(sm.ctx.exprs[id].s)
+  if i!=NO: return Sources{fc.scopes[i].origin,0}
+ if e.closure_arm!=0: return sm.closure_tails[(e.closure_arm as uint)-1].src
+ ex=&sm.ctx.exprs[id]
+ if ex.kind==EK_TRUST: return _arm(fc,Arm{},ex.a,ex.b).src
+ Sources{}
+
+// Save the arm result before its lexical scope closes.
+save_tail(fc *FnCtx, sid,ty uint, infer_peers bool) uses alloc:
+ sm=fc.sm; st=&sm.ctx.stmts[sid]
+ src=Sources{}
+ if st.kind==SK_EXPR: src=_origin(fc,st.a)
+ elif st.kind==SK_IF: src=_if(fc,st.a)
+ elif st.kind==SK_MATCH: src=_match(fc,st.b,st.c)
+ elif st.kind==SK_TRUST: src=_arm(fc,Arm{},st.a,st.b).src
+ sm.closure_tails.push(Arm{src,ty as word,infer_peers})
+ sm.sinfo[sid].closure_arm=sm.closure_tails.len as word
+
+// A returned formal flows to the caller unless an explicit result constrains it here.
+return_flow(fc *FnCtx, ty uint, value uint=NO) uses alloc:
+ sm=fc.sm
+ if sm.tys[ty].kind!=K_CLOSURE: return
+ f=sm.fns[fc.fn_id]
+ src=if value==NO: _arm(fc,Arm{},f.body_s,f.body_n).src else: _origin(fc,value)
+ p=src.all
+ while p!=0:
+  node=sm.origins[(p as uint)-1]
+  if node.slot!=0:
+   slot=&sm.origins[(node.slot as uint)-1]
+   if f.ret_inf { if slot.fid==fc.fn_id as word: slot.result=true }
+   elif fc.report && !slot.result && sm.can_widen(ty,f.ret):
+    slot.deny|=(EFF_ENF & (~clos_eff(sm.tys[sm.unwrap_opts(f.ret)]))) as byte
+  p=node.next
+
+define_local(fc *FnCtx, name str, ty,value uint) uint uses alloc:
+ lid=fc.define(name,ty)
+ if fc.sm.tys[ty].kind==K_CLOSURE:
+  src=_origin(fc,value)
+  fc.scopes[fc.scopes.len-1].origin=src.all
+ lid
+
+check_use(fc *FnCtx, id,fr,to uint, target uint=NO,via word=0,bound uint=NO,returned uint=NO) uses alloc:
+ sm=fc.sm
+ if to==NO || via!=0:
+  if via!=0 && !fc.report && returned==NO: return
+  src=_origin(fc,id)
+  if bound!=NO: _bind(fc,src,0,clos_eff(sm.tys[bound]))
+  if returned!=NO && sm.can_widen(fr,to):
+   idx=sm.einfo[returned].closure_arm
+   if idx==0:
+    sm.closure_tails.push(Arm{})
+    idx=sm.closure_tails.len as word
+    sm.einfo[returned].closure_arm=idx
+   k=(idx as uint)-1
+   all=_merge(sm,sm.closure_tails[k].src.all,src.all)
+   sm.closure_tails[k].src.all=all
+  p=src.all
+  while p!=0:
+   node=sm.origins[(p as uint)-1]
+   if node.slot==0 && via==0:
+    fc.record_call(node.fid as uint)
+    safety_util.apply_effects(fc,node.fid as uint,false)
+   if fc.report && fc.fn_id!=NO:
+    fc.forwards.push(Flow{p,via,fc.fn_id as word,fc.in_trust,0})
+   p=node.next
+  return
+ if !fc.report || !sm.can_widen(fr,to): return
+ dst=if target==NO: 0 as word else: _origin(fc,target).all
+ if dst==0 && sm.ctx.exprs[id].kind==EK_LAMBDA: return
+ t=sm.tys[sm.unwrap_opts(to)]
+ if t.kind==K_CLOSURE:
+  src=_origin(fc,id)
+  _bind(fc,src,dst,clos_eff(t))
+
+_effects(sm *Sema, head word, known byte) uint:
+ out=known as uint; p=head
+ while p!=0:
+  node=sm.origins[(p as uint)-1]
+  if node.slot==0: out|=sm.fns[node.fid as uint].inf_eff
+  p=node.next
+ out & EFF_ENF
+
+// Creating an adapter does not call it. Follow actual invocations through
+// aliases and private generic helpers, then add the corresponding call edges.
+_calls(fc *FnCtx) uses alloc:
+ sm=fc.sm; changed=true
+ while changed:
+  changed=false
+  for i..fc.forwards.len:
+   e=&fc.forwards[i]; node=sm.origins[(e.src as uint)-1]
+   mask=EFF_ENF
+   if e.via!=0:
+    via=sm.origins[(e.via as uint)-1]
+    mask=if sm.fns[via.fid as uint].is_priv: via.called as uint else: 0
+   if e.trusted: mask&=~EFF_MEM
+   e.mask=mask as byte
+   outer=&sm.fns[e.caller as uint]
+   if outer.cap_n!=0: mask&=outer.closure_called as uint
+   if node.slot==0:
+    f=&sm.fns[node.fid as uint]
+    if (mask & (~(f.closure_called as uint)))!=0:
+     f.closure_called|=mask as byte
+     changed=true
+   else:
+    slot=&sm.origins[(node.slot as uint)-1]
+    if (mask & (~(slot.called as uint)))!=0:
+     slot.called|=mask as byte
+     changed=true
+ for i..fc.forwards.len:
+  e=fc.forwards[i]
+  if e.via==0 || e.mask==0: continue
+  node=sm.origins[(e.src as uint)-1]
+  if node.slot==0:
+   call_graph.record_edge(fc,e.caller as uint,node.fid as uint,((e.mask as uint)&EFF_MEM)==0,false)
+   changed=true
+ if changed: call_graph.propagate_effects(fc)
+
+// Propagate restrictions to each argument, never between callers of the same specialization.
+_resolve_flows(fc *FnCtx):
+ sm=fc.sm; changed=true
+ while changed:
+  changed=false
+  for i..fc.forwards.len:
+   e=fc.forwards[i]; node=sm.origins[(e.src as uint)-1]
+   // Known effects are reported at their bound. Forward only symbolic effects.
+   outer=&sm.fns[e.caller as uint]
+   mask=e.mask & outer.closure_forbid & (~(outer.inf_eff as byte))
+   if e.via!=0: mask|=sm.origins[(e.via as uint)-1].deny
+   if node.slot==0:
+    f=&sm.fns[node.fid as uint]
+    if (mask & (~f.closure_forbid))!=0:
+     f.closure_forbid|=mask
+     changed=true
+   else:
+    slot=&sm.origins[(node.slot as uint)-1]
+    // Check after propagation. Explicit effects already have a repair on the owner.
+    owner=&sm.fns[node.fid as uint]
+    if !owner.is_priv: mask|=slot.called & (~((owner.decl_eff|safety_util.decl_required(owner)) as byte))
+    if (mask & (~slot.deny))!=0:
+     slot.deny|=mask
+     changed=true
+
+resolve_bounds(fc *FnCtx) uses alloc mem io:
+ sm=fc.sm
+ if fc.forwards.len!=0: _calls(fc)
+ for i..fc.closure_pairs.len:
+  b=fc.closure_pairs[i]
+  allowed=_effects(sm,b.dst,b.allowed)
+  if b.site!=0:
+   sid=(b.site as uint)-1
+   if sm.sinfo[sid].closure_arm!=b.src: continue
+   actual=_effects(sm,sm.closure_tails[(b.src as uint)-1].src.all,b.actual)
+   if (allowed & (~actual))!=0 && (actual & (~allowed))!=0:
+    st=&sm.ctx.stmts[sid]
+    err_code(sm.ctx,"E116",st.file,st.line,st.col,"incompatible branch types: closure effects differ")
+   continue
+  src=b.src
+  while src!=0:
+   node=sm.origins[(src as uint)-1]
+   mask=((~allowed)&EFF_ENF) as byte
+   if node.slot==0: sm.fns[node.fid as uint].closure_forbid|=mask
+   else: sm.origins[(node.slot as uint)-1].deny|=mask
+   src=node.next
+ if fc.forwards.len!=0: _resolve_flows(fc)
 
 // One diagnostic per source closure and effect set, even across instantiations.
-report_effects(ctx *Ctx, fi, ln, col, miss uint) uses alloc mem io:
+report_effects(ctx *Ctx, fp *FnInfo) uses alloc mem io:
+ miss=fp.inf_eff & (fp.closure_forbid as uint)
+ if miss==0: return
+ fi=fp.file; ln=fp.line; col=fp.col
  msg = pool.join2(&ctx.sp, "closure performs undeclared effect(s): ", safety_util.fmt_eff(&ctx.sp, miss))
  for d in ctx.diags:
   if d.file == fi && d.line == ln && d.col == col && d.msg == msg: return
  err_code(ctx, "E105", fi, ln, col, msg)
-
-find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
- out = vec.new<CapItem>()
- cs = CapScan{=ctx=fc.sm.ctx fc sh_names=vec.with_cap<str>(8) sh_marks=vec.with_cap<uint>(4) out=&out}
- for i..ex.b: _sh_def(&cs, fc.sm.ctx.lam_params[ex.a + i].name)
- _scan_stmts(&cs, ex.c, ex.d)
- cs.close()
- out
-
-check_closure_lambda(fc *FnCtx, id uint, ex Expr, ptys_in Vec<uint>, caps_in Vec<CapItem>, er uint, has_ee bool, ee uint) uint uses alloc mem io:
- sm = fc.sm; ptys = ptys_in; caps = caps_in
- cs_s = sm.caps.len; cn = caps.len
- // Wait for a forward call before fixing the type of a captured local.
- if fc.in_fp || !fc.report:
-  for i..cn:
-   if infer.contains_void(sm, caps[i].ty): return infer.value_error(fc, id)
- for i..cn: sm.caps.push(caps[i])
- caps.close()
- env_pty = sm.mk_ptr(false, T_U8)
- if fc.in_probe:
-  lctx = lambda.lam_fctx(sm, NO, fc.module, fc.sub_s, fc.sub_n, true)
-  lctx.cap_s = cs_s; lctx.cap_n = cn
-  _=lctx.define("__env", env_pty)
-  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
-  bt = check_block(&lctx, ex.c, ex.d, er)
-  rty = if er != NO: er elif lctx.has_inf: (if bt != T_VOID && bt != T_ERR: sm.unify(lctx.inf_ret, bt) else: lctx.inf_ret) else: bt
-  ef = if has_ee: ee else: lctx.eff
-  lctx.close()
-  if !fc.in_fp || er!=NO || !infer.contains_void(sm,rty):
-   ps = sm.push_tids(&ptys); pn = ptys.len; ptys.close()
-   return sm.mk_closure(ps, pn, rty, ef)
- fid = NO
- if ex_f = sm.lam_map.get(id):
-  fid = ex_f; f0 = sm.fns[fid]
-  for i..ex.b { if i + 1 < f0.par_n && sm.fparams[f0.par_s + i + 1].ty != ptys[i] { sm.fparams[f0.par_s + i + 1].ty = ptys[i] } }
-  sm.fns[fid].cap_s = cs_s; sm.fns[fid].cap_n = cn
- else:
-  fid = sm.fns.len; nm = pool.join_u(&sm.ctx.sp, "__clos_", fid); ps = sm.fparams.len
-  sm.fparams.push(FnParam{name="__env" ty=env_pty})
-  for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
-  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b + 1 ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO cap_s=cs_s cap_n=cn})
-  sm.lam_map.set(id, fid)
-  if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
-  lctx = lambda.lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO; lctx.cap_s = cs_s; lctx.cap_n = cn
-  _=lctx.define("__env", env_pty)
-  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
-  bt = check_block(&lctx, ex.c, ex.d, er)
-  rty = if er != NO: er elif lctx.has_inf: (if bt != T_VOID && bt != T_ERR: sm.unify(lctx.inf_ret, bt) else: lctx.inf_ret) else: bt
-  sm.fns[fid].ret = rty; sm.fns[fid].inf_eff = lctx.eff; lctx.close()
- fc.record_call(fid)
- f = sm.fns[fid]; feff = safety_util.fn_eff(f)
- if fc.report: sm.fns[fid].closure_forbid=if has_ee: ((~ee)&EFF_ENF) as byte else: 0
- if fc.report && (f.fallible || f.err_n > 0):
-  err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to closure")
- env_lid = NO; env_ty = NO
- if cn > 0 && !fc.in_probe { env_ty = sm.mk_array(T_U64, cn); env_lid = fc.define("__cenv", env_ty) }
- sm.einfo[id].rk = RK_CLOSURE; sm.einfo[id].r1 = fid; sm.einfo[id].r2 = env_lid
- sm.einfo[id].r3 = cs_s; sm.einfo[id].r4 = cn; sm.einfo[id].ord_s = env_ty
- ps2 = sm.push_tids(&ptys); pn2 = ptys.len; ptys.close()
- if infer.defer_callback(fc,fid): return T_VOID
- sm.mk_closure(ps2, pn2, f.ret, if has_ee: ee else: feff)

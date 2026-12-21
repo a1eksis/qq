@@ -14,6 +14,14 @@ pub(super) struct CallSite<'b> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct ClosureArg {
+    pub slot: usize,
+    shared: bool,
+    pub bound: Option<TyId>,
+    pub returned: Option<ExprId>,
+}
+
+#[derive(Clone, Copy)]
 enum ParamList { Fn(FnId), Extern(ExternId), Enum(EnumId, usize), Iface(IfaceId, usize) }
 
 impl Checker<'_> {
@@ -258,6 +266,7 @@ impl Checker<'_> {
 
     pub(super) fn finish_fn_call(&mut self, ctx: &mut FnCtx, fid: FnId, call: &CallSite<'_>) -> TyId {
         self.apply_call(ctx, fid, false);
+        if matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Closure { .. }) { self.closure_bounds.reset_value(call.id); }
         self.check_named_args(ctx, ParamList::Fn(fid), call);
         let s = &self.fns[fid.0 as usize];
         let ret = s.ret;
@@ -277,7 +286,11 @@ impl Checker<'_> {
     fn check_fn_ptr_call(&mut self, ctx: &mut FnCtx, callee_ty: TyId, call: &CallSite<'_>) -> TyId {
         let (n, ret, ceff) = match self.types.get(callee_ty) {
             Ty::FnPtr { params, ret } => (params.len(), *ret, Effects::EMPTY),
-            Ty::Closure { params, ret, effects } => (params.len(), *ret, *effects),
+            Ty::Closure { params, ret, effects } => {
+                let sig = (params.len(), *ret, *effects);
+                self.closure_use(call.arena, ctx, call.callee, callee_ty, None, None);
+                sig
+            }
             _ => {
                 if ctx.report && callee_ty != self.types.error {
                     self.diags.error("E110", call.span, format!("cannot call value of type '{}'", self.types.display(callee_ty)));
@@ -292,7 +305,7 @@ impl Checker<'_> {
         for (i, a) in call.args.iter().enumerate() {
             let exp = (i < n).then(|| match self.types.get(callee_ty) { Ty::FnPtr { params, .. } | Ty::Closure { params, .. } => params[i], _ => unreachable!() });
             let at = self.check_expr(call.arena, ctx, a.value, exp);
-            if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, call.arena.get_expr(a.value).1); }
+            if let Some(et) = exp { self.check_argument(call.arena, ctx, a.value, at, et, None); }
         }
         ret
     }
@@ -342,18 +355,48 @@ impl Checker<'_> {
         }
     }
 
+    // Propagate a direct return to its uses. Keep any aggregate bound local to this call.
+    fn closure_slot(&self, fid: FnId, index: usize, pt: TyId, call: &CallSite<'_>) -> Option<ClosureArg> {
+        let (slot, shared, result) = self.closure_bounds.slot(fid, index)?;
+        let ret = self.fns[fid.0 as usize].ret;
+        let bound = call.expected.filter(|&t| result && ret != pt && t != self.types.error && self.types.can_widen(ret, t))
+            .map(|t| if self.types.unwrap_opts(ret) == pt { self.types.unwrap_opts(t) } else { pt });
+        let returned = (ret == pt && result).then_some(call.id);
+        Some(ClosureArg { slot, shared, bound, returned })
+    }
+
+    // Do not turn a closure's own provisional signature into an effect bound.
+    fn own_hint(&self, arena: &Arena, id: ExprId, pt: TyId) -> bool {
+        if self.expr_ty[id.0 as usize] != pt { return false; }
+        let first = match arena.get_expr(id).0 {
+            Expr::Lambda { params, .. } => return params.iter().all(|p| p.ty.is_some()),
+            Expr::IfExpr { then_body, .. } | Expr::Trust { body: then_body, .. } => then_body.last(),
+            Expr::MatchExpr { arms, .. } => arms.first().and_then(|a| a.body.last()),
+            _ => None,
+        };
+        let Some(&s) = first else { return false };
+        let Stmt::Expr(head) = arena.get_stmt(s).0 else { return false };
+        self.expr_ty[head.0 as usize] == pt && matches!(arena.get_expr(*head).0, Expr::Ident(_) | Expr::Lambda { .. })
+    }
+
     fn check_named_args(&mut self, ctx: &mut FnCtx, pl: ParamList, call: &CallSite<'_>) {
         let want = self.param_len(pl);
         let mut views = None;
         let mut arg = |this: &mut Self, ctx: &mut FnCtx, id: ExprId, index: Option<usize>| {
             let exp = index.filter(|&i| i < want).map(|i| this.param_ty(pl, i));
-            let ty = this.check_expr(call.arena, ctx, id, exp);
+            let param = match (pl, index, exp) {
+                (ParamList::Fn(fid), Some(i), Some(pt)) if call.type_args.is_empty() && matches!(this.types.get(pt), Ty::Closure { .. }) =>
+                    this.closure_slot(fid, i, pt, call),
+                _ => None,
+            };
+            let hint = exp.filter(|&pt| !param.is_some_and(|p| !p.shared && this.own_hint(call.arena, id, pt)));
+            let ty = this.check_expr(call.arena, ctx, id, hint);
             let Some(pt) = exp else { return };
             if pt == this.types.str_ && ty != pt && let ParamList::Fn(fid) = pl
                 && matches!(call.arena.get_expr(id).0, Expr::FStr(_))
                 && *views.get_or_insert_with(|| this.accepts_format_views(fid))
                 && this.borrow_format(call.arena, ctx, id, ty) { return; }
-            this.check_argument(call.arena, ctx, id, ty, pt, call.arena.get_expr(id).1);
+            this.check_argument(call.arena, ctx, id, ty, pt, param);
         };
         if !call.args.iter().any(|a| a.name.is_some()) {
             if ctx.report && want != call.args.len() {

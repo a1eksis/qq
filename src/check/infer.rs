@@ -1,4 +1,4 @@
-use super::call::CallSite;
+use super::call::{CallSite, ClosureArg};
 use super::collect::Checker;
 use super::fx::{FnCtx, FxMap, FxSet, NO_TY};
 use super::*;
@@ -335,10 +335,20 @@ impl Checker<'_> {
         visit(&self.types, ty, &mut Vec::new())
     }
 
-    pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &FnCtx, value: ExprId, ty: TyId, want: TyId, span: Span) {
+    pub(super) fn check_initializer(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId, expected: Option<TyId>, span: Span) {
+        let ty = self.check_expr(arena, ctx, value, expected);
+        if let Some(to) = expected {
+            self.closure_use(arena, ctx, value, ty, Some(to), None);
+            self.check_compat_expr(arena, ctx, value, ty, to, span);
+        }
+    }
+
+    pub(super) fn check_argument(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId, ty: TyId, want: TyId, param: Option<ClosureArg>) {
+        let span = arena.get_expr(value).1;
         if ctx.report && self.contains_void(ty) {
             self.value_error(ctx, span);
         } else {
+            self.closure_use(arena, ctx, value, ty, Some(want), param);
             self.check_compat_expr(arena, ctx, value, ty, want, span);
         }
     }
@@ -352,12 +362,13 @@ impl Checker<'_> {
                 let expr = inp.arena.get_expr(a.value).0;
                 let lit = matches!(expr, Expr::Int(_) | Expr::Float(_) | Expr::None);
                 if lit && !literals { delayed = true; continue; }
-                let alias = context && matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Unary { op: UnOp::Neg, .. })
-                    && self.rank(inp.arena, ctx, a.value) != super::numeric::Rank::Fixed;
-                if literals && !lit && !alias { continue; }
+                let hintable = context && (matches!(self.types.get(at), Ty::Closure { .. })
+                    || matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Unary { op: UnOp::Neg, .. })
+                    && self.rank(inp.arena, ctx, a.value) != super::numeric::Rank::Fixed);
+                if literals && !lit && !hintable { continue; }
                 let pidx = a.name.as_ref().and_then(|an| inp.params.iter().position(|p| p.name == *an)).unwrap_or(i);
                 let Some(p) = inp.params.get(pidx) else { continue };
-                if context && (lit || alias) && self.infer_literal(inp, &p.ty, at, out, literals) {
+                if context && (lit || hintable) && self.infer_hint(inp, &p.ty, at, out, literals) {
                     delayed = true;
                 } else if lit == literals {
                     self.match_type_expr(inp.tparams, &p.ty, at, out);
@@ -368,8 +379,8 @@ impl Checker<'_> {
     }
 
     // Keep an already compatible default. Otherwise let typed arguments bind
-    // the slot before taking its destination as a hint for this literal.
-    fn infer_literal(&self, inp: &InferInput<'_>, pt: &TypeExpr, at: TyId, out: &mut FxMap<String, TyId>, apply: bool) -> bool {
+    // the slot before using the destination for a literal or closure.
+    fn infer_hint(&self, inp: &InferInput<'_>, pt: &TypeExpr, at: TyId, out: &mut FxMap<String, TyId>, apply: bool) -> bool {
         let Some((mut ret, mut exp)) = inp.ret_exp else { return false };
         let (pt, raw) = match (pt, self.types.get(at)) {
             (TypeExpr::Opt(p), Ty::Opt(t)) => (p.as_ref(), *t),
@@ -388,7 +399,9 @@ impl Checker<'_> {
             t
         };
         let inner = self.types.unwrap_opts(hint);
-        let fits = if self.types.is_opt(at) { !self.types.is_opt(raw) || self.types.is_opt(hint) }
+        let fits = if matches!(self.types.get(raw), Ty::Closure { .. }) {
+            matches!(ret, TypeExpr::Generic { .. }) && matches!(self.types.get(hint), Ty::Closure { .. }) && self.types.can_widen(raw, hint)
+        } else if self.types.is_opt(at) { !self.types.is_opt(raw) || self.types.is_opt(hint) }
             else { self.types.is_float(inner) || (self.types.is_int(inner) && self.types.is_int(raw)) };
         if !fits || hint == raw || hint == self.types.void || hint == self.types.error { return false; }
         if apply { out.insert(name.clone(), hint); }

@@ -9,7 +9,15 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
  place=sm.tys[ty].kind==tys.K_ARRAY || sm.vec_buf_elem(ty)!=NO
  own=expr_owners(sc,id,st)
  if place: collect_place_owners(sc,id,st,&own.b)
- if own.b.len>0: safety_index.reserve_iter(sc,&own.b,elem)
+ // A scalar Vec/Buf pins its field. The copied number borrows nothing.
+ if own.b.len==1:
+  root,field=safety_index.index_slot(sc,st,id,true)
+  if field!=0 && root==own.b[0]:
+   sc.iter_own.push(safety_index.IterRoot{root field NO})
+   own.b.clear(); own.a.clear(); return own
+ if own.b.len>0:
+  copy=if safety_index.copied_ptr(sm,elem): elem else: NO
+  for root in own.b: sc.iter_own.push(safety_index.IterRoot{root,0,if (root&SLICE_PARAM)!=0: copy else: NO})
  if safety_field.copied_row(sm,elem):
   if place:
    own.b.clear(); own.a.clear()
@@ -19,7 +27,7 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
 
 analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc bool, flt, is_, in_, bs, bn uint, st *State, fe *uint, w_sid uint=NO, w_ty uint=NO, w_fi uint=0, w_ln uint=0, w_col uint=0) uses alloc mem io:
  sc.lseq++; myl = sc.lseq; ploop = sc.cloop; sc.cloop = myl; mark_born(sc, v0); mark_born(sc, v1)
- post = if cond!=NO: safety_defer.state_take_new(sc,0) else: state_new(0)
+ post = if cond!=NO: safety_defer.state_take_new(sc) else: state_new(0)
  brk = state_new(0); has_brk = false; conv = false; sw = sc.warn_leaks
  // Revisit a loop that relied on a binding the back edge may change.
  proof=sc.dl.proof_uses

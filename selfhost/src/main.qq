@@ -72,13 +72,13 @@ _def_out(sp *Pool, t, src str) str:
  elif _is_web(t): "web_out"
  elif _is_clib(t): c_hdr.default_lib_out(sp, if _win_host(): c_hdr.path_base(src,true) else: src, t)
  elif t == "aarch64-raw" || _is_x64_raw(t) || _is_rv64_raw(t) || _is_rv32_raw(t): "a.bin"
- elif _is_x64_win(t): "a.exe"
+ elif _is_x64_win(t) || (t == "native" && _win_host()): "a.exe"
  else: "a.out"
 
 Flags.close() uses alloc { files.close(); pargs.close() }
 
 _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
- fl = Flags{target="aarch64" opt="2" files=vec.new<str>() pargs=vec.new<str>()}
+ fl = Flags{target=if _mac_host(): "aarch64" else: "native" opt="2" files=vec.new<str>() pargs=vec.new<str>()}
  opt_exp = false
  i = st
  while i < n:
@@ -139,6 +139,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
  fl
 
 _win_host() bool: if w = os.env("OS"): w == "Windows_NT" else: false
+_mac_host() bool: fs.is_dir("/System/Library/CoreServices")
 
 _link_ready(p str) bool:
  if fs.is_file(p):
@@ -155,7 +156,7 @@ _move_link(src,dst str) bool:
 
 _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  if !valid_output(out, fs.path_kind(out)): return false
- is_mac = fs.is_dir("/System/Library/CoreServices")
+ is_mac = _mac_host()
  is_win = _win_host()
  is_sh = tgt == "dylib" || tgt == "so"
  is_st = tgt == "staticlib"
@@ -167,7 +168,7 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  tmp_c = join2(sp, stage_dir, "/qq.c"); tmp_o = join2(sp, stage_dir, "/qq.o")
  dll_base = c_hdr.path_base(out,is_win)
  dll_nm = if dll_base.len > 0 && dll_base != "." && dll_base != "..": dll_base else: "qq.dll"
- link_out = if is_st: join2(sp, stage_dir, "/qq.a") elif is_dll: join3(sp, stage_dir, "/", dll_nm) else: join2(sp, stage_dir, "/qq")
+ link_out = if is_st: join2(sp, stage_dir, "/qq.a") elif is_dll: join3(sp, stage_dir, "/", dll_nm) elif is_win: join2(sp, stage_dir, "/qq.exe") else: join2(sp, stage_dir, "/qq")
  if !write_file_out(tmp_c, c_src, false):
   fs.remove_all(stage_dir) !_: _ = 0
   return false
@@ -227,7 +228,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
  def_p = if !is_dll: "" elif fl.def_out.len > 0: fl.def_out else: c_hdr.replace_ext(sp, out, ".def",win)
  if hdr_p.len > 0 && !valid_output(hdr_p, fs.path_kind(hdr_p)): return 1
  if def_p.len > 0 && !valid_output(def_p, fs.path_kind(def_p)): return 1
- fold = win || fs.is_dir("/System/Library/CoreServices")
+ fold = win || _mac_host()
  imp_p = if win && is_dll && !str.ends_with(out, ".c"): c_hdr.replace_ext(sp, out, ".lib",true) else: ""
  if imp_p.len > 0 && !valid_output(imp_p, fs.path_kind(imp_p)): return 1
  dests str[4] = [out, hdr_p, def_p, imp_p]
@@ -296,7 +297,7 @@ _emit_web_bundle(sp *Pool, sm *tys.Sema, entry uint, release, unchecked bool, ou
  k = fs.path_kind(d)
  if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
  elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }
- use js = wasm_web.web_js_runtime("app.wasm")
+ use js = wasm_web.web_js_runtime("app.wasm", r.has_gpu)
  use html = wasm_web.web_index_html(title)
  ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
  if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
@@ -355,7 +356,7 @@ _cmd_compile(cmd str,st,n uint) int:
  if fl.target=="interp": return _compile(&paths,&fl,cmd,"")
  web=_is_web(fl.target)
  wasm=_is_wasm(fl.target)||web
- art=tmp_path(&paths,"run",if wasm: ".wasm" else: "")
+ art=tmp_path(&paths,"run",if wasm: ".wasm" elif _win_host(): ".exe" else: "")
  defer: _=remove_file(art)
  rc=_compile(&paths,&fl,cmd,art)
  if rc!=0: return rc
@@ -398,17 +399,14 @@ _cmd_test(st,n uint,cmd str) int:
  web = _is_web(fl.target)
  wasm = _is_wasm(fl.target) || web
  use_interp = fl.target == "interp"
- diff_tgt = if fl.target == "native": "aarch64" else: "native"
+ diff_tgt = if fl.target == "native": (if _mac_host(): "aarch64" else: "") else: "native"
  total = 0; failed = 0; skips=0; jcnt = 0
  use jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
  use roots = map.str_new()
+ check_paths=source_path.may_repeat(&fl.files)
  for fi..fl.files.len:
   fpath = fl.files[fi]
-  if fl.files.len > 1 && fs.is_file(fpath):
-   key = pkg_cache.canon(&paths, fpath)
-   if key.len > 0:
-    if roots.has(key): continue
-    roots.set(key, 1)
+  if check_paths && fs.is_file(fpath) && source_path.duplicate(&paths,&roots,fpath): continue
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   one = vec.with_cap<str>(1); one.push(fpath)
   lok = load.load_files(&ctx, &one); one.close()
@@ -440,12 +438,12 @@ _cmd_test(st,n uint,cmd str) int:
    else: sm.fns[i].is_test = false
   if cases.len==0: continue
   use sp=pool_new()
-  bin = tmp_path(&sp, "tst", if wasm: ".wasm" else: "")
+  bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""
   bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == 0
   if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true, web); if js_p.len == 0: bok = false }
-  if bok && fl.diff:
-   dbin = tmp_path(&sp, "tdf", "")
+  if bok && fl.diff && diff_tgt.len > 0:
+   dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
    if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
@@ -465,7 +463,7 @@ _cmd_test(st,n uint,cmd str) int:
     else { skipped=true; ok=true }
    else: ok=_exec_test_idx(wasm,fl.as_json,bin,js_p,idx_s)==0
    if ok&&fl.diff:
-    ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
+    if diff_tgt.len>0: ok=_exec_test_idx(false,fl.as_json,dbin,"",idx_s)==0
     if ok&&!use_interp: ok=interp.test_fn(&sm,fid,fl.as_json,fl.release) ?? true
    if !ok { failed++; skipped=false }
    elif skipped: skips++

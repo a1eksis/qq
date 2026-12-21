@@ -43,7 +43,8 @@ pub(super) struct Checker<'a> {
     pub mono_fns: FxMap<MonoKey, FnId>,
     pub mono_methods: FxMap<MethodMonoKey, FnId>,
     pub mono_enum_methods: FxMap<(EnumId, String, Vec<TyId>), FnId>,
-    pub lambda_fns: FxMap<(ExprId, Vec<TyId>), (FnId, Effects)>,
+    pub lambda_fns: FxMap<super::closure::LambdaKey, (FnId, Effects)>,
+    pub closure_bounds: super::closure::ClosureBounds,
     pub fn_captures: FxMap<FnId, Vec<ScopeBinding>>,
     pub tuple_map: FxMap<Vec<TyId>, StructId>,
     pub fn_type_subst: FxMap<FnId, FxMap<String, TyId>>,
@@ -109,7 +110,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         generic_structs: vec_fx(nm), generic_enums: vec_fx(nm), generic_fns: vec_fx(nm),
         generic_methods: FxMap::default(), mono_structs: FxMap::default(), mono_enums: FxMap::default(),
         mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
-        header_ends: Vec::new(), excluded: FxMap::default(),
+        closure_bounds: Default::default(), header_ends: Vec::new(), excluded: FxMap::default(),
         pending_mono: Vec::new(), callers: Vec::new(), callbacks: Default::default(), eff_callees: Vec::new(), drop_only: FxMap::default(), dirty: Vec::new(),
         seen_e114: FxSet::default(), reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
@@ -120,7 +121,6 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
         const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
     };
-
     c.register_modules(&mut modules);
     c.register_shells(&modules);
     c.resolve_all_err_aliases(&modules);

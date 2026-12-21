@@ -2,33 +2,60 @@ use crate::backend::{self, c11};
 use crate::cli::loader::{CompileOpts, compile_mir, err_tag_name};
 use crate::cli::resolve_or_exit;
 use crate::interp;
-use crate::mir::{Inst, MirProgram, reachable_fns};
+use crate::mir::{Inst, MirProgram};
 use crate::span::json_esc;
-use crate::types::FnId;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-fn needs_native_runtime(mir: &MirProgram, entries: &[FnId]) -> bool {
-    let live = reachable_fns(mir, entries);
-    mir.fns.iter().enumerate().any(|(i, f)| {
-        live[i]
-            && f.blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .any(|inst| {
-                    matches!(inst, Inst::ExternCall { .. })
-                        || matches!(inst, Inst::Runtime { func, .. } if func.uses_threads_or_net())
-                })
-    })
+// Propagate runtime requirements once, including recursive calls and function values.
+fn native_mask(mir: &MirProgram, force: bool) -> Vec<bool> {
+    let mut native = vec![force; mir.fns.len()];
+    if force { return native; }
+    let mut callers = vec![Vec::new(); mir.fns.len()];
+    let mut pending = Vec::new();
+    for (i, f) in mir.fns.iter().enumerate() {
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Some(c) = inst.referenced_fn().and_then(|j| callers.get_mut(j)) {
+                c.push(i);
+            } else if matches!(inst, Inst::ExternCall { .. })
+                || matches!(inst, Inst::Runtime { func, .. } if func.uses_threads_or_net())
+            {
+                native[i] = true;
+                pending.push(i);
+                break;
+            }
+        }
+    }
+    while let Some(j) = pending.pop() {
+        for &i in &callers[j] {
+            if !native[i] { native[i] = true; pending.push(i); }
+        }
+    }
+    if mir.init_fn.is_some_and(|id| native[id.0 as usize]) { native.fill(true); }
+    native
+}
+
+fn test_failure(mir: &MirProgram, r: &interp::RunResult) -> Option<String> {
+    if r.trapped.is_some() || r.err_tag != 0 {
+        return Some(format!("trap={:?} err={}", r.trapped, err_tag_name(mir, r.err_tag)));
+    }
+    // Tests return void. An explicit exit sets the same low-byte status as qq run.
+    let status = r.value & 255;
+    (status != 0).then(|| format!("exit={status}"))
 }
 
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut diff, mut release, mut unchecked, mut warn_leaks, mut json, mut fail_only, mut files) = (false, false, false, false, false, false, Vec::new());
+    let mut target = None;
     let mut filter: Option<String> = None;
     let mut ai = 0;
     while ai < args.len() {
         match args[ai].as_str() {
+            "-t" | "--target" => match super::parse_target(args, &mut ai, "test") {
+                Ok(t) => target = Some(t),
+                Err(e) => { eprintln!("{e}"); return 2; }
+            },
             "--diff" => diff = true,
             "--release" => release = true,
             "--unchecked" => unchecked = true,
@@ -49,7 +76,9 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     }
     let files = match resolve_or_exit(&files, "qq test") { Ok(f) => f, Err(c) => return c };
 
-    let (mut total, mut failed) = (0usize, 0usize);
+    let interp_only = !diff && target == Some(backend::Target::Interp);
+    let force_native = !diff && target.is_some() && !interp_only;
+    let (mut total, mut failed, mut skipped) = (0usize, 0usize, 0usize);
 
     let mut roots = HashSet::new();
     for file in &files {
@@ -60,7 +89,7 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             Err(_) => {
                 total += 1;
                 failed += 1;
-                emit_res(stdout, json, &file.display().to_string(), "<compile>", false, "compile error");
+                emit_res(stdout, json, &file.display().to_string(), "<compile>", Some(false), "compile error");
                 continue;
             }
         };
@@ -72,10 +101,10 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
             continue;
         }
         let entries: Vec<_> = mir.tests.iter().map(|(_, fid)| *fid).collect();
-        let native_only = needs_native_runtime(&mir, &entries);
+        let native = native_mask(&mir, force_native);
         let mut c_bin = None;
 
-        if diff || native_only {
+        if diff || (!interp_only && entries.iter().any(|id| native[id.0 as usize])) {
             let c_src = c11::emit_test_driver_c(&mir, &entries);
             match c11::compile_temp(&c_src, "2", &std::env::temp_dir()) {
                 Ok(bin) => c_bin = Some(bin),
@@ -85,21 +114,29 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
         for (ti, (tname, fid)) in mir.tests.iter().enumerate() {
             total += 1;
+            let native_only = native[fid.0 as usize];
+            if native_only && interp_only {
+                skipped += 1;
+                if !fail_only { emit_res(stdout, json, &file.display().to_string(), tname, None, "requires native"); }
+                continue;
+            }
             let idx_s = ti.to_string();
             let (mut ok, mut notes) = (true, Vec::new());
 
             if native_only {
                 let res = c_bin.as_ref().map_or_else(|| Err(("native", "no native driver".into())), |b| backend::run_bin_reported(&b.path, &[&idx_s]).map_err(|e| ("c11", e)));
                 match res {
-                    Ok(r) if r.trapped.is_some() || r.err_tag != 0 => { ok = false; notes.push(format!("c11 failed: trap={:?} err={}", r.trapped, err_tag_name(&mir, r.err_tag))); }
-                    Ok(_) => notes.push(if diff { "1/1 match" } else { "ok (c11)" }.into()),
+                    Ok(r) => {
+                        if let Some(reason) = test_failure(&mir, &r) { ok = false; notes.push(format!("c11 failed: {reason}")); }
+                        else { notes.push(if diff { "1/1 match" } else { "ok (c11)" }.into()); }
+                    }
                     Err((tag, e)) => { ok = false; notes.push(format!("{tag} err: {e}")); }
                 }
             } else {
                 let r = interp::run_opts(&mir, *fid, &[], true);
-                if r.trapped.is_some() || r.err_tag != 0 {
+                if let Some(reason) = test_failure(&mir, &r) {
                     ok = false;
-                    notes.push(format!("interp failed: trap={:?} err={}", r.trapped, err_tag_name(&mir, r.err_tag)));
+                    notes.push(format!("interp failed: {reason}"));
                 }
                 if diff {
                     match c_bin.as_ref().map(|b| backend::run_bin_reported(&b.path, &[&idx_s])) {
@@ -116,27 +153,31 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
 
             if !ok { failed += 1; }
             if !ok || !fail_only {
-                emit_res(stdout, json, &file.display().to_string(), tname, ok, &notes.join("; "));
+                emit_res(stdout, json, &file.display().to_string(), tname, Some(ok), &notes.join("; "));
             }
         }
     }
 
+    let passed = total - failed - skipped;
     if json {
-        stdout.print(format_args!("{{\"summary\":true,\"total\":{total},\"passed\":{},\"failed\":{failed}}}\n", total - failed));
+        let extra = if skipped == 0 { String::new() } else { format!(",\"skipped\":{skipped}") };
+        stdout.print(format_args!("{{\"summary\":true,\"total\":{total},\"passed\":{passed},\"failed\":{failed}{extra}}}\n"));
     } else {
-        stdout.print(format_args!("\n{total} tests, {} passed, {failed} failed\n", total - failed));
+        let extra = if skipped == 0 { String::new() } else { format!(", {skipped} skipped") };
+        stdout.print(format_args!("\n{total} tests, {passed} passed, {failed} failed{extra}\n"));
     }
     i32::from(failed > 0)
 }
 
-fn emit_res(stdout: &mut super::Output, json: bool, file: &str, name: &str, ok: bool, detail: &str) {
+fn emit_res(stdout: &mut super::Output, json: bool, file: &str, name: &str, outcome: Option<bool>, detail: &str) {
     if json {
+        let extra = if outcome.is_none() { ",\"skipped\":true" } else { "" };
         stdout.print(format_args!(
-            "{{\"file\":\"{}\",\"test\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}\n",
-            json_esc(file), json_esc(name), ok, json_esc(detail)
+            "{{\"file\":\"{}\",\"test\":\"{}\",\"ok\":{},\"detail\":\"{}\"{extra}}}\n",
+            json_esc(file), json_esc(name), outcome.unwrap_or(true), json_esc(detail)
         ));
     } else {
-        let tag = if ok { "PASS" } else { "FAIL" };
+        let tag = match outcome { Some(true) => "PASS", Some(false) => "FAIL", None => "SKIP" };
         stdout.print(format_args!("  {tag}  {file} :: \"{name}\"  [{detail}]\n"));
     }
 }

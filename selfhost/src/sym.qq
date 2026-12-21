@@ -212,23 +212,194 @@ te_head(ctx const *Ctx, tid uint) str:
  ""
 
 /// Lightweight AST-only initializer type hint for method-reference filtering without `chk`.
-infer_init_ty(ctx const *Ctx, id uint) str:
- if id == NO || id >= ctx.exprs.len: return ""
- ex = &ctx.exprs[id]
- if ex.kind == EK_STRUCT && ex.a != NO: return te_head(ctx, ex.a)
- if ex.kind == EK_CAST: return te_head(ctx, ex.a)
+RefScope._guess(ex Expr,aliases const *map.StrMap) str uses mem:
  if ex.kind == EK_CALL && ex.a < ctx.exprs.len:
   ce = &ctx.exprs[ex.a]
   if ce.kind == EK_FIELD && ce.a < ctx.exprs.len && ctx.exprs[ce.a].kind == EK_IDENT:
    bm = ctx.exprs[ce.a].s
+   if aliases.has(bm) || _index(bm)!=NO: return ""
    if bm == "str" && (ce.s in "buf_new", "buf_with_cap"): return "Buf"
    if bm == "vec" && (ce.s in "new", "with_cap"): return "Vec"
    if bm == "map" && (ce.s in "str_new", "str_with_cap", "str_map"): return "StrMap"
    if bm == "map" && (ce.s in "u64_new", "u64_with_cap", "u64_map"): return "U64Map"
    if bm == "ast" && ce.s == "ctx_new": return "Ctx"
    if bm == "pool" && ce.s == "pool_new": return "Pool"
-  elif ce.kind == EK_IDENT && ce.s == "pool_new": return "Pool"
+  elif ce.kind == EK_IDENT && ce.s == "pool_new" && pool_visible && _index(ce.s)==NO && !funcs.has(ce.s): return "Pool"
  ""
+
+// Each hint points back to its previous binding so leaving a block restores
+// shadowed names without searching through unrelated locals.
+struct Hint: name, ty str, prev uint, guessed bool
+struct RefScope:
+ ctx const *Ctx, file uint, pool_visible bool
+ receiver, value str
+ defs Vec<Hint>
+ names, params, structs, funcs, members map.StrMap
+ fields, frame uint // First local slot and first slot in the current function.
+
+ref_scope(ctx const *Ctx) RefScope:
+ RefScope{=ctx names=map.str_new() params=map.str_new() structs=map.str_new() funcs=map.str_new() members=map.str_new()}
+
+RefScope.generic_fn(nm str,local bool=false) bool uses mem:
+ id=funcs.get(nm) ?? NO
+ id!=NO && ctx.fndecls[id].tp_n>0 && (!local || ctx.fndecls[id].file==file)
+
+// Match ccall. Only an imported generic yields to a receiver field on an
+// inferred call, or to a generic method on a call with explicit type arguments.
+RefScope.free_call(nm str,types uint) bool uses alloc mem:
+ if types==NO || !generic_fn(nm): return false
+ if receiver.len==0 || generic_fn(nm,true): return true
+ if types==0: return _index(nm)>=fields
+ key=str.buf_new(); key.push(receiver); key.push_byte('.'); key.push(nm)
+ !members.has(key.as_str())
+
+exposes(ctx const *Ctx,imp Import,name str) bool:
+ if imp.kind==IK_LIST:
+  for i..imp.item_n: if ctx.imp_items[imp.item_s+i].name==name: return true
+ imp.kind==IK_ALL
+
+// Keep a tuple hint only for an unambiguous, non-generic free function.
+// Bare generic calls can precede implicit methods, including across imports.
+RefScope.prepare(m Mod,query str,keys *pool.Pool) uses alloc mem:
+ structs.clear(); funcs.clear(); members.clear(); value=""; file=m.file; pool_visible=false
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if (d.kind in DK_CONST,DK_GLOBAL) && d.name==query: value=query
+  elif d.kind==DK_STRUCT: structs.set(d.name,m.decl_s+i)
+  elif d.kind==DK_ENUM:
+   for j..d.d: if ctx.variants[d.c+j].name==query: members.set(d.name,DK_ENUM)
+  elif d.kind==DK_FN:
+   f=ctx.fndecls[d.a]
+   if f.recv.len>0 && f.name==query: members.set(f.recv,DK_FN)
+   if f.recv.len>0 && f.tp_n>0 && (query.len==0 || f.name==query):
+    key=pool.join3(keys,f.recv,".",f.name); members.set(key,DK_FN)
+   if f.recv.len==0 && f.tp_n>0: funcs.set(f.name,d.a)
+   elif !generic_fn(f.name):
+    fid=if f.recv.len>0 || funcs.has(f.name): NO else: d.a
+    funcs.set(f.name,fid)
+ for ii..m.imp_n:
+  imp=ctx.imports[m.imp_s+ii]
+  if imp.kind==IK_NONE || imp.target>=ctx.mods.len: continue
+  dep=ctx.mods[imp.target]
+  if dep.name=="pool" && exposes(ctx,imp,"pool_new"): pool_visible=true
+  if query.len>0 && !exposes(ctx,imp,query): continue
+  for j..dep.decl_n:
+   d=ctx.decls[dep.decl_s+j]
+   if (d.kind in DK_CONST,DK_GLOBAL) && d.name==query: value=query
+   if d.kind!=DK_FN || (query.len>0 && d.name!=query): continue
+   f=ctx.fndecls[d.a]
+   if f.recv.len==0 && f.tp_n>0 && exposes(ctx,imp,f.name) && !generic_fn(f.name): funcs.set(f.name,d.a)
+
+RefScope.bind(nm str,head str="",guessed bool=false) uses alloc mem:
+ if nm.len==0 || nm=="_": return
+ prev=names.get(nm) ?? NO
+ names.set(nm,defs.len); defs.push(Hint{nm head prev guessed})
+
+RefScope.typed(nm str,tid uint) uses alloc mem:
+ head=te_head(ctx,tid)
+ if params.has(head) && tid<ctx.tys.len && ctx.tys[tid].kind!=TE_QUAL: head=""
+ bind(nm,head)
+
+RefScope.restore(mark uint) uses alloc mem:
+ while defs.len>mark:
+  i=defs.len-1; h=defs[i]; defs.truncate(i)
+  if h.prev==NO: _=names.remove(h.name)
+  else: names.set(h.name,h.prev)
+
+RefScope.clear() uses alloc mem:
+ restore(0); params.clear(); fields=0; frame=0; receiver=""
+
+RefScope._index(nm str,limit uint=NO) uint uses mem:
+ i=names.get(nm) ?? NO
+ // A tuple's entire RHS sees the scope before the unpack.
+ if i!=NO && i>=limit: i=defs[i].prev
+ // A closure captures named locals and explicit self, never implicit fields.
+ if receiver.len==0 && i<fields: NO else: i
+
+RefScope._params(s,n uint) uses alloc mem:
+ for i..n { nm=ctx.strs[s+i]; params.set(nm,1) }
+
+RefScope.seed(fd FnDecl) uses alloc mem:
+ clear(); receiver=fd.recv; _params(fd.tp_s,fd.tp_n)
+ if fd.recv.len>0:
+  if i=structs.get(fd.recv):
+   dl=ctx.decls[i]; _params(dl.a,dl.b)
+   for j..dl.d { f=ctx.fields[dl.c+j]; typed(f.name,f.ty) }
+  _params(fd.rtp_s,fd.rtp_n)
+  fields=defs.len; frame=fields
+  bind("self",fd.recv)
+ for i..fd.par_n { p=ctx.params[fd.par_s+i]; typed(p.name,p.ty) }
+
+RefScope.member(nm str,types uint) bool uses alloc mem:
+ if receiver.len==0 || free_call(nm,types): return false
+ idx=_index(nm)
+ if idx!=NO: return idx<fields
+ kind=members.get(receiver) ?? NO
+ kind==DK_ENUM || (types!=NO && kind==DK_FN)
+
+RefScope.hint(nm str,types uint=NO) ?str uses alloc mem:
+ i=_index(nm)
+ if i==NO || (i<fields && free_call(nm,types)): return none
+ defs[i].ty
+
+// Spelling-based guesses stay local to the original declaration or assignment.
+RefScope._bind_init(nm str,id uint,aliases const *map.StrMap,limit uint=NO) uses alloc mem:
+ head=""; guessed=false
+ if id<ctx.exprs.len:
+  ex=ctx.exprs[id]
+  if ex.kind==EK_IDENT:
+   i=_index(ex.s,limit)
+   if i!=NO && !defs[i].guessed: head=defs[i].ty
+  elif ex.kind in EK_STRUCT,EK_CAST { typed(nm,ex.a); return }
+  elif limit==NO && ex.kind==EK_CALL { head=_guess(ex,aliases); guessed=true }
+ bind(nm,head,guessed)
+
+RefScope._tuple_ret(ex Expr) uint uses mem:
+ if ex.kind!=EK_CALL || ex.a>=ctx.exprs.len: return NO
+ target=ctx.exprs[ex.a]
+ if target.kind!=EK_IDENT || _index(target.s)!=NO: return NO
+ id=funcs.get(target.s) ?? NO
+ if id==NO: return NO
+ f=ctx.fndecls[id]
+ if f.tp_n==0 && f.ret<ctx.tys.len && ctx.tys[f.ret].kind==TE_TUPLE: f.ret else: NO
+
+// Bare writes to a module value must keep counting as references.
+RefScope.bind_set(st Stmt,aliases const *map.StrMap) bool uses alloc mem:
+ if st.b!=AO_SET || st.a>=ctx.exprs.len: return false
+ lhs=ctx.exprs[st.a]
+ if lhs.kind!=EK_IDENT || lhs.s=="_" || lhs.s==value || _index(lhs.s)!=NO: return false
+ _bind_init(lhs.s,st.c,aliases)
+ true
+
+// For an explicit generic factory, inspect the named module only.
+RefScope._factory(ex Expr,mods,aliases const *map.StrMap) uint uses mem:
+ if ex.kind!=EK_CALL || ex.c==0 || ex.a>=ctx.exprs.len: return NO
+ ce=ctx.exprs[ex.a]
+ if ce.kind!=EK_FIELD || ce.a>=ctx.exprs.len: return NO
+ base=ctx.exprs[ce.a]
+ if base.kind!=EK_IDENT || _index(base.s)!=NO || aliases.has(base.s): return NO
+ mi=mods.get(base.s) else return NO
+ m=ctx.mods[mi]
+ for i..m.decl_n:
+  d=&ctx.decls[m.decl_s+i]; if d.kind!=DK_FN || d.name!=ce.s: continue
+  f=&ctx.fndecls[d.a]
+  if f.recv.len==0 && f.tp_n==ex.c && !f.fallible && f.ret<ctx.tys.len && ctx.tys[f.ret].kind==TE_GENERIC: return f.ret
+ NO
+
+RefScope.after(st Stmt,mods,aliases const *map.StrMap) uses alloc mem:
+ if st.kind==SK_DECL: typed(st.s,st.a)
+ elif st.kind==SK_USE && st.a<ctx.exprs.len:
+  tid=_factory(ctx.exprs[st.a],mods,aliases)
+  if tid!=NO: typed(st.s,tid)
+  else: _bind_init(st.s,st.a,aliases,defs.len)
+ elif st.kind==SK_UNPACK && st.c<ctx.exprs.len:
+  rhs=ctx.exprs[st.c]; ret=_tuple_ret(rhs); before=defs.len
+  for i..st.b:
+   nm=ctx.strs[st.a+i]; prev=_index(nm)
+   if nm=="_" || (prev!=NO && prev>=frame): continue
+   if rhs.kind==EK_STRUCT && rhs.flag && i<rhs.c: _bind_init(nm,ctx.lfields[rhs.b+i].val,aliases,before)
+   elif ret!=NO && i<ctx.tys[ret].b: typed(nm,ctx.ids[ctx.tys[ret].a+i])
+   else: bind(nm)
 
 /// Emits NDJSON output from `find_sym(..., true)` as a single JSON object or JSON array.
 push_sym_json_val(raw str, sb *Buf) uses alloc:

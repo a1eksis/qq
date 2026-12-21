@@ -54,10 +54,9 @@ pub fn resolve_input_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         return Ok(files.to_vec());
     }
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-    if let Some(m) = Manifest::discover(&cwd)?
-        && m.entry.is_file()
-    {
-        return Ok(vec![m.entry]);
+    if let Some(m) = Manifest::discover(&cwd)? {
+        if m.entry.is_file() { return Ok(vec![m.entry]); }
+        return Err(format!("missing project entry: {}", m.entry.display()));
     }
     Err("missing input file(s) and no qq.toml found".into())
 }
@@ -203,6 +202,10 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     while let Some((path, from)) = queue.pop_front() {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_std = std_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
+        // SDK modules search their own directory and SDK root, never application peers.
+        // The search path alone does not grant standard-library privileges.
+        let in_sdk = std_search_canon.as_ref().is_some_and(|sd| canon.starts_with(sd));
+        let dirs = if in_sdk { std_search_canon.as_slice() } else { &search_dirs };
         let mi = *seen_paths.entry(canon).or_insert(modules.len());
         if let Some((source, slot)) = from {
             modules[source].imports[slot].target = Some(mi);
@@ -248,7 +251,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
 
         // 1. Explicit `import path [as alias]` declarations.
         for (ii, imp) in m.imports.iter().enumerate() {
-            match resolve_import_path(&imp.path, cur_dir, &search_dirs, root_canon.as_deref(), std_search_canon.as_deref()) {
+            match resolve_import_path(&imp.path, cur_dir, dirs, root_canon.as_deref(), std_search_canon.as_deref(), in_sdk) {
                 Ok(Some(found)) => queue.push_back((found, Some((mi, ii)))),
                 Ok(None) => {
                     if let Some(ref mf) = manifest
@@ -277,7 +280,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
                 && let Ok(Some(p)) = safe_join_file(cur_dir, &rel)
                 && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
             { queue.push_back((p, None)); continue; }
-            for dir in &search_dirs {
+            for dir in dirs {
                 if has_qq(&mut dir_cache, dir, r)
                     && let Ok(Some(p)) = safe_join_file(dir, &rel)
                     && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
@@ -309,13 +312,15 @@ fn within_allowed(pc: &Path, root_canon: Option<&Path>, std_canon: Option<&Path>
     root_canon.is_none_or(|rc| pc.starts_with(rc))
 }
 
-fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_canon: Option<&Path>, std_canon: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_canon: Option<&Path>, std_canon: Option<&Path>, in_sdk: bool) -> Result<Option<PathBuf>, String> {
     if !is_safe_rel_import(imp) { return Err(format!("unsafe import path '{imp}'")); }
     let rel = if imp.ends_with(".qq") { imp.to_string() } else { format!("{imp}.qq") };
     let chk = |c: PathBuf| if within_allowed(&c, root_canon, std_canon) { Ok(Some(c)) } else { Err(format!("import escapes root: '{imp}'")) };
-    if let Some(c) = safe_join_file(cur_dir, &rel)? { return chk(c); }
-    for dir in search_dirs {
-        if let Some(cand) = safe_join_file(dir, &rel)? { return chk(cand); }
+    if !in_sdk || !imp.starts_with("std/") {
+        if let Some(c) = safe_join_file(cur_dir, &rel)? { return chk(c); }
+        for dir in search_dirs {
+            if let Some(cand) = safe_join_file(dir, &rel)? { return chk(cand); }
+        }
     }
     if let (Some(dir), Some(name)) = (std_canon, rel.strip_prefix("std/"))
         && let Some(found) = safe_join_file(dir, name)?

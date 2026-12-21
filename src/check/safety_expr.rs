@@ -418,7 +418,10 @@ impl Checker<'_> {
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
-                        if e { self.taint_escape_target(arena, pl, span, sum, sc, st); }
+                        if e && !(self.view_setter(arena, func, pi, pj)
+                            && self.view_store(arena, sum, st, sc, a.value, args[j].value)) {
+                            self.taint_escape_target(arena, pl, span, sum, sc, st);
+                        }
                         self.retain_arg(arena, id, pl, pvid, args[j].value, &arg_owns[j], sum, sc, st);
                     }
                 }

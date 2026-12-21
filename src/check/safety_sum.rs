@@ -71,6 +71,14 @@ impl Checker<'_> {
         self.track_flow_bind(arena, name, val, fl);
     }
 
+    // An implicit array view borrows the same place as value[..]. A fixed-array
+    // destination still copies the elements. Evaluate the source exactly once.
+    fn binding_flow(&self, arena: &Arena, id: ExprId, ty: TyId, local: bool, fl: &mut FlowCtx<'_>) -> (u64, u64) {
+        if self.array_view(id, ty) { return self.addr_flow(arena, id, fl, true); }
+        let v = self.expr_flow(arena, id, fl);
+        if local || self.is_escape_expr_ty(id) { v } else { (0, 0) }
+    }
+
     pub(super) fn stmts_flow(&self, arena: &Arena, stmts: &[StmtId], fl: &mut FlowCtx<'_>, tail: bool) -> (u64, u64) {
         let mut last = (0, 0);
         for (i, &sid) in stmts.iter().enumerate() {
@@ -82,7 +90,8 @@ impl Checker<'_> {
                     v
                 }
                 Stmt::DeclVar { name, value: Some(v), .. } => {
-                    let m = self.expr_flow(arena, *v, fl);
+                    let ty = self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY);
+                    let m = self.binding_flow(arena, *v, ty, true, fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), m.0);
                     add_env(&mut fl.env, name, m); self.track_flow_bind(arena, name, *v, fl);
                     let dm = self.direct_mask(arena, *v, fl); if dm != 0 { *fl.direct.entry(name.clone()).or_default() |= dm; }
@@ -118,17 +127,17 @@ impl Checker<'_> {
                     (0, 0)
                 }
                 Stmt::Assign { target, op, value } => {
-                    let v = self.expr_flow(arena, *value, fl);
+                    let dest = self.expr_res.get(target);
+                    let v = self.binding_flow(arena, *value, self.expr_ty[target.0 as usize], matches!(dest, Some(ExprRes::Local(_))), fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), v.0);
-                    if let Some(ExprRes::Local(n)) = self.expr_res.get(target) {
+                    if let Some(ExprRes::Local(n)) = dest {
                         self.track_flow_bind(arena, n, *value, fl);
                         if v != (0, 0) {
                             add_env(&mut fl.env, n, v);
                             let dm = self.direct_mask(arena, *value, fl); if dm != 0 { *fl.direct.entry(n.clone()).or_default() |= dm; }
                         }
-                    } else if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(target) {
-                        let (ci, ev) = (*ci, if self.is_escape_expr_ty(*value) { v } else { (0, 0) });
-                        self.assign_cap_flow(arena, ci, *value, ev, fl);
+                    } else if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = dest {
+                        self.assign_cap_flow(arena, *ci, *value, v, fl);
                     } else {
                         let _ = self.expr_flow(arena, *target, fl);
                         let dpm = self.write_mask(arena, *target, fl);
@@ -138,11 +147,10 @@ impl Checker<'_> {
                             let dm = self.direct_mask(arena, *inner, fl);
                             if dm.is_power_of_two() { fl.close &= !dm; }
                         }
-                        let ev = if self.is_escape_expr_ty(*value) { v } else { (0, 0) };
-                        self.propagate_indirect_flow(arena, *target, *value, ev, fl);
-                        if ev != (0, 0) {
-                            if self.is_global_flow(arena, *target, fl) { fl.glob |= ev.0 | ev.1; }
-                            expand_store(&mut fl.store, dpm, ev.0); expand_store(&mut fl.store_a, dpm, ev.1);
+                        self.propagate_indirect_flow(arena, *target, *value, v, fl);
+                        if v != (0, 0) {
+                            if self.is_global_flow(arena, *target, fl) { fl.glob |= v.0 | v.1; }
+                            expand_store(&mut fl.store, dpm, v.0); expand_store(&mut fl.store_a, dpm, v.1);
                         }
                     }
                     (0, 0)

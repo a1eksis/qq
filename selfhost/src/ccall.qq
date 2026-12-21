@@ -70,7 +70,7 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
    if pt != NO: _check_arg(fc,av,at,pt)
   if fc.report && ex.ival != cty.b:
    coll.arg_count(fc.sm.ctx, ex, if cty.kind == K_CLOSURE: "closure" else: "function pointer", cty.b)
-  if cty.kind == K_CLOSURE { fc.eff |= clos_eff(cty); return clos_ret(cty) }
+  if cty.kind == K_CLOSURE { closure.check_use(fc,ex.a,ct,NO); fc.eff |= clos_eff(cty); return clos_ret(cty) }
   return cty.c
  if fc.report&&ct!=T_ERR: suggest.typed(fc.sm,"E110",ex.file,ex.line,ex.col,"cannot call value of type",ct)
  _=check_args_err(fc,ex)
@@ -149,13 +149,20 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
   else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
  check_args_err(fc,ex)
 
-_check_arg(fc *chk.FnCtx, id, actual, expected uint):
+check_initializer(fc *chk.FnCtx, id, expected, fi, ln, col uint) uses alloc mem io:
+ actual = check_expr(fc, id, expected)
+ if expected == NO: return
+ if fc.sm.tys[actual].kind == K_CLOSURE: closure.check_use(fc, id, actual, expected)
+ _=check_iface_box(fc, id, actual, expected, fi, ln, col)
+
+_check_arg(fc *chk.FnCtx, id, actual, expected uint, via word=0,bound uint=NO,returned uint=NO):
  if fc.report && infer.contains_void(fc.sm,actual): _=infer.value_error(fc,id)
  else:
+  if fc.sm.tys[actual].kind==K_CLOSURE: closure.check_use(fc,id,actual,expected,NO,via,bound,returned)
   ex=&fc.sm.ctx.exprs[id]
   _=check_iface_box(fc,id,actual,expected,ex.file,ex.line,ex.col)
 
-_check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
+_check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str, exp uint=NO):
  sm = fc.sm; ci = sm.einfo[ex.a]; k = ci.rk
  allow_def = k == RK_FN || k == RK_METHOD
  os = 0; bad_arg = false; views ?bool = none
@@ -183,23 +190,32 @@ _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str):
   if allow_def && ca.is_def:
    coll.check_def_expr_in_callee(sm, ci.r1, ca.val, pt, fc.report)
   else:
-   vt = check_expr(fc, ca.val, pt)
+   via = if pt!=NO && allow_def && ex.c==0: sm.fparams[ps+pi].origin else: 0 as word
+   vt = check_expr(fc, ca.val, if via!=0 && closure.own_hint(sm,ca.val,pt,via): NO else: pt)
    if pt == T_STR && vt != T_STR && allow_def && sm.ctx.exprs[ca.val].kind == EK_FSTR:
     views ??= fstr.accepts_views(fc, ci.r1)
     if (views ?? false) && fstr.borrow_arg(fc, ca.val): continue
    if i + 1 < ex.ival && k != RK_ENUM_VAL: fstr.guard_arg(fc, ca.val, ex.d + i + 1, ex.d + ex.ival)
-   if pt != NO: _check_arg(fc,ca.val,vt,pt)
+   // Only this call's expected result can constrain a T in the return type.
+   bound=NO; returned=NO
+   if via!=0:
+    result=sm.origins[(via as uint)-1].result; ret=sm.fns[ci.r1].ret
+    if ret==pt && result: returned=id
+    elif result && exp!=NO && exp!=T_ERR && sm.can_widen(ret,exp):
+     bound=if sm.unwrap_opts(ret)==pt: sm.unwrap_opts(exp) else: pt
+   if pt != NO: _check_arg(fc,ca.val,vt,pt,via,bound,returned)
  if allow_def && ex.ival < n:
   coll.materialize_defaults(fc, id, ex, ci.r1, ps, n, &os, bad_arg)
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = n
 
-finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint) uint uses alloc mem io:
+finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint, exp uint=NO) uint uses alloc mem io:
  f = fc.sm.fns[fid]
+ if fc.sm.tys[f.ret].kind==K_CLOSURE: fc.sm.einfo[id].closure_arm=0
  safety_util.apply_effects(fc,fid,false)
  if fc.sm.einfo[ex.a].rk == RK_METHOD:
   if ex.ival != 0 && fc.sm.einfo[ex.a].r2 == 0: fstr.guard_arg(fc, fc.sm.ctx.exprs[ex.a].a, ex.d, ex.d + ex.ival)
   if fstr.can_fuse_push(fc.sm, fid, ex): return fstr.check_push_fstr(fc, id, ex, fid)
- _check_args(fc, id, ex, f.par_s, f.par_n, f.name)
+ _check_args(fc, id, ex, f.par_s, f.par_n, f.name, exp)
  f2 = fc.sm.fns[fid]
  if f2.fallible:
   fc.sm.einfo[id].fallible = true

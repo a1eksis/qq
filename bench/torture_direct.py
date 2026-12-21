@@ -164,15 +164,16 @@ def gen_joins(rng: random.Random, seed: int, cat_idx: int) -> str:
         w_args_call.append(f"((i * {pi + 3} + {k1}) ^ x)")
     w_sum_terms = " + ".join(f"p{pi} * {pi + 2}" for pi in range(wide_n - 3))
 
-    # Exercise wide void inliner with `RT_STR_EQ` / `EK_IN` str / >128B struct copy on 1/4 of joins seeds!
+    # Keep caller values live across a wide helper that may need a runtime call.
     vw_call_mode = cat_idx % 4
-    if vw_call_mode == 2:
+    if vw_call_mode in (0, 2):
+        test = f"s == {_qq_str(hay[:16])}" if vw_call_mode == 2 else f's in "bookkeeper", {_qq_str(hay)}'
         vw_extra_decl = f'''
 mut _vw_g = 7
 _wide_rt_streq(s str, a uint, b uint, c uint, d uint, e uint) uses mem:
  t1 = a * 3 + b
  t2 = c * 5 + d
- eq = if s == {_qq_str(hay[:16])}: 100 else: 200
+ eq = if {test}: 100 else: 200
  _vw_g = (_vw_g * 13) + eq + t1 + t2 + a + b + c + d + e
 
 _caller_vw_rt(s str, x uint, y uint, z uint) uint uses mem:
@@ -191,18 +192,36 @@ _wide_rt_big(dst *Big160, src const *Big160, a uint, b uint, c uint, d uint) use
  *dst = *src
  _vw_g = (_vw_g * 13) + t1 + t2 + a + b + c + d + dst.v[0] + dst.v[19]
 
+_copy_and_keep(dst *Big160, src const *Big160, a,b,c,d uint) uint uses mem:
+ for i..1: _wide_rt_big(dst,src,a,b,c,d)
+ a
+
 _caller_vw_rt(s str, x uint, y uint, z uint) uint uses mem:
  src = Big160{}; dst = Big160{}
  for k..20: src.v[k] = x + k * 3 + s.len
  for i..5:
-  _wide_rt_big(&dst, &src, x + i, y + i, z + i, x ^ y)
+  keep = _copy_and_keep(&dst, &src, x + i, y + i, z + i, x ^ y)
+  _vw_g ^= keep
  _vw_g ^ x ^ y ^ z
 '''
         vw_extra_call = " acc ^= _caller_vw_rt(hay, x & 0xff, y & 0xff, (x ^ y) & 0xff)"
     else:
-        vw_extra_decl = ""
-        vw_extra_call = ""
+        vw_extra_decl = '''
+struct Pending: data uint[16]
+_clear(dst *?Pending, a,b,c,d uint) uses mem:
+ *dst = none
 
+_clear_and_keep(dst *?Pending, a,b,c,d uint) uint uses mem:
+ for i..1: _clear(dst,a,b,c,d)
+ b
+'''
+        vw_extra_call = ''' pending ?Pending = Pending{}
+ acc ^= _clear_and_keep(&pending,x,y,seed,acc)
+ if _ = pending: acc++'''
+
+    # Each back edge can require one more pass in x64 register liveness.
+    depth = 12 + cat_idx % 4
+    nested = "while n>0 { " * depth + "n--; x=42" + " }" * depth
     return f'''import std/str
 
 struct JBox:
@@ -240,6 +259,11 @@ _cold_slow(x uint) uint:
  acc = x ^ 0x55aa
  for i..4: acc = acc * 17 + i + 3
  acc
+
+// A tail call builds its argument in x0 before reading the original x again.
+_guarded_tail(x, mode uint) uint:
+ if mode == 0: return _cold_slow((x * 3 + 1) ^ x)
+ _cold_slow(mode) + x
 
 _cold_if_inl(x uint, y uint) uint:
  if (x & 15) == 13: _cold_slow(x + y) else: (x ^ y) + {k1}
@@ -367,6 +391,16 @@ _wide_void({", ".join(w_params)}):
  else:
   *out += t
 {vw_extra_decl}
+// A narrowed branch result can leave a dead jump target before the field store.
+struct JTag: n byte
+_read_tag(t JTag) uint: t.n as uint
+_make_tag(on bool) uint: _read_tag(JTag{{n=(if on: 21 else: 42) as byte}})
+
+_deep_join(n int) int:
+ x=7 as int
+ {nested}
+ x
+
 _run_joins(seed uint) uint uses mem:
  acc = seed ^ {c64_a}
  x = seed * {k1} + 19
@@ -460,6 +494,9 @@ _run_joins(seed uint) uint uses mem:
  acc
 
 main() uses io mem:
+ print_u(_make_tag(true) * 100 + _make_tag(false))
+ print_i(_deep_join(1))
+ for mode in [0, 2]: print_u(_guarded_tail(7, mode))
  print_u(_run_joins({s_init}))
  print_u(_run_joins({s_init + 1337}))
 '''
@@ -856,6 +893,16 @@ def gen_loops(rng: random.Random, seed: int, cat_idx: int) -> str:
     s_init = rng.randint(10, 5000)
 
     return f'''import std/math
+import std/str
+
+// The second binding stays live in the loop invariant after the copy.
+_inv_parts(s str) uint:
+ dst = "init"
+ a,b = str.split_once(s,",") ?? (s,"")
+ dst = b
+ i = 0
+ while i < 1 inv b.len == dst.len: i++
+ a.len * 10 + dst.len
 
 mut _lp_drop_log = 1
 struct LRes: tag uint
@@ -1046,6 +1093,26 @@ _fp_sum64(p const *f64, n uint) f64 uses mem:
 _axpy64(c *f64, b const *f64, n uint, a f64) uses mem:
  for j..n: c[j] += a * b[j]
 
+_add_lane64(p *f64, i, n uint) uses mem:
+ for j..n: p[j] += p[i]
+
+struct _Body: x, y, vx, vy f64
+
+// Both loops read the high vector lane as a separate scalar.
+_update(p *_Body) uses mem:
+ for i..3:
+  for j in (i + 1)..3:
+   dx = p[i].x - p[j].x
+   dy = p[i].y - p[j].y
+   p[j].vx += dx * dy
+   p[j].vy += dy * dy
+ for i..3:
+  for j in (i + 1)..3:
+   dx = p[i].x - p[j].x
+   dy = p[i].y - p[j].y
+   p[j].vx += dx * dx + dy * dy
+   p[j].vy += p[i].y
+
 _test_recognizers(seed uint) uint uses mem:
  acc = _unroll4_mix({u4_n}, seed) ^ _unroll4_mix(0, seed) ^ _unroll4_mix(3, seed) ^ _unroll4_mix(4, seed)
  wbuf byte[160]
@@ -1101,9 +1168,24 @@ _test_recognizers(seed uint) uint uses mem:
   _axpy64(&fa[0], &fb[0], 16, 1.0 + 7.450580596923828e-9)
   fsum = _fp_sum64(&fa[0], 16)
   acc ^= math.f64_bits(fa[0]) ^ math.f64_bits(fsum)
+ // i=1 must reload the doubled source. i=3 is disjoint and leaves one scalar tail.
+ for i in [1, 3]:
+  v f64[4] = [1.0, 2.0, 3.0, 4.0]
+  _add_lane64(v.ptr, i, if i == 1: 4 else: 3)
+  for j..4: acc = acc * 31 + math.f64_bits(v[j])
+ bodies _Body[3] = [_Body{{x=7.0 y=8.0}}, _Body{{x=4.0 y=6.0}}, _Body{{x=2.0 y=3.0}}]
+ _update(bodies.ptr)
+ for b in bodies: acc = (acc * 31 + math.f64_bits(b.vx)) * 31 + math.f64_bits(b.vy)
  acc
 
 main() uses io mem:
+ print_u(_inv_parts("head,tail"))
+ digits byte[2] = ['4','2']
+ print_u(str.parse_u64(digits) !badint: 999)
+ print_i(str.parse_i64(digits) !badint: 999)
+ parts byte[3] = ['a',',','b']
+ left,right = str.split_once(parts,",") ?? ("","")
+ print_u(10 * left.len + right.len)
  print_u(_test_while_and({s_init}))
  r1 = _test_ranges_drops({s_init}) !boom: 77777
  r2 = _test_ranges_drops({s_init + 13}) !boom: 88888
@@ -1379,9 +1461,15 @@ _fp_tree_and_edges(seed uint) uint:
  acc ^= (id_f64(9007199254740992.0) as uint) ^ (id_f64(-9007199254740992.0) as int) as uint
  acc ^ b2u(ninf < -1e300) ^ (b2u(pinf > 1e300) << 1)
 
+_rate(n uint) WAdd: WAdd{{bias=n * 2 scale=(n as f64) * 1.5}}
+_billed(n uint, fee f64, quote fn(uint) WAdd) f64:
+ cost = if n < 12: n else: quote(n).bias
+ (cost as f64) + fee
+
 main() uses io mem:
  print_u(_test_wide_sret_and_iface({s_init}))
  print_u(_fp_tree_and_edges({s_init}))
+ for n in [11, 12]: print_u((_billed(n, 0.25, _rate) * 4.0) as uint)
 '''
 
 

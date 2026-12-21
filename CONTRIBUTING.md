@@ -40,16 +40,19 @@ qq d tests/qq/*.qq examples/*.qq examples/multi/main.qq std/*.qq
 
 ## Try the examples
 
-[Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
+[Frames](examples/frames.qq) shows a fixed-size queue, partial input and borrowed fields. [Logging](examples/logging.qq) reads a stream of JSON events and counts malformed records. [Channels](examples/channels.qq) counts newlines and bytes in parallel and prints results in argument order. [Contracts](examples/contracts.qq) renders a latency chart and lets the verifier check its array bounds. [ELF headers](examples/elf_header.qq) reads the entry point of a Linux binary without running it.
 
 ```sh
 qq run examples/frames.qq
 qq run examples/logging.qq
+qq run examples/channels.qq -- README.md examples/frames.qq
 qq run examples/contracts.qq
 qq verify --no-tests examples/contracts.qq
 qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq
 qq run examples/elf_header.qq -- target/hello-rv64
 ```
+
+[Web settings](examples/web_ui.qq) uses the same controls and draw list for WebGPU and Canvas2D. Run `qq run -t web examples/web_ui.qq` in the Node runner or set `QQ_WEB_GPU=0` to exercise the software renderer.
 
 Keep small syntax and compiler regressions in [tests/qq/](tests/qq/). Keep the inline tests for a worked example beside that program.
 

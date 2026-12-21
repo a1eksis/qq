@@ -56,12 +56,29 @@ test "selected": assert(true)
         check(exe, cwd, 'test', [*flags, '-k', 'imported', 'root.qq'], [], rust=rust)
         check(exe, cwd, 'test', [*flags, *paths, 'dep.qq'], selected + imported, rust=rust)
         check(exe, cwd, 'test', [*flags, '-k', 'selected', 'dispatch.qq'], dispatch, rust=rust)
-    for target in ['aarch64', 'native'] + (['wasm'] if wasm else []):
+    for target in ['aarch64', 'native'] + (['wasm', 'web'] if wasm else []):
         check(qq, cwd, 'test', ['-t', target, '-k', 'selected', 'dispatch.qq'], dispatch)
         check(qq, cwd, 'test', ['-t', target, '--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)])
     check(qqc, cwd, 'test', ['--diff', '-k', 'selected', 'dispatch.qq'], dispatch, rust=True, details='2/2 match')
     check(qqc, cwd, 'test', ['--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)], rust=True, details='2/2 match')
     check(qqc, cwd, 'test', ['-k', 'selected', 'native.qq'], [('native.qq', 'selected', True)], rust=True, details='steps')
+    for target, detail in (('native', 'ok (c11)'), ('interp', 'steps')):
+        check(qqc, cwd, 'test', ['-t', target, '-k', 'selected', 'dispatch.qq'], dispatch, rust=True, details=detail)
+        check(qqc, cwd, 'test', ['--target', target, '--diff', '-k', 'selected', 'filtered.qq'], [('filtered.qq', 'selected', True)], rust=True, details='2/2 match')
+    # One worker must not change how the other test is selected or executed.
+    def mixed(*args):
+        p = subprocess.run([qqc, 'test', '--json', *args, 'native.qq'], cwd=cwd, check=True, capture_output=True, text=True, timeout=45)
+        return list(map(json.loads, p.stdout.splitlines()))
+    worker, basic, summary = mixed('-t', 'interp')
+    assert worker.get('skipped') and worker['test'] == 'worker' and 'steps' in basic['detail'], (worker, basic)
+    assert summary == dict(summary=True, total=2, passed=1, failed=0, skipped=1), summary
+    assert mixed('-t', 'interp', '--fail-only') == [summary]
+    worker, basic, summary = mixed('--diff')
+    assert worker['detail'] == '1/1 match' and basic['detail'] == '2/2 match', (worker, basic)
+    assert summary == dict(summary=True, total=2, passed=2, failed=0), summary
+    for flags, why in ((['-t'], 'missing value'), (['--target', 'missing'], 'unknown target')):
+        p = subprocess.run([qqc, 'test', *flags], cwd=cwd, capture_output=True, text=True, timeout=5)
+        assert p.returncode == 2 and not p.stdout and why in p.stderr, p
     for cmd in ('t', 'd'):
         check(qq, cwd, cmd, ['-k', 'selected', 'dispatch.qq'], dispatch)
         check(qq, cwd, cmd, ['-k', 'same', 'root.qq', 'dep.qq'], selected[:2] + imported[:1])
@@ -76,7 +93,7 @@ if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument('--qq', type=Path, default=Path('bin/qq'))
     args.add_argument('--stage0', type=Path, default=Path('target/release/qqc'))
-    args.add_argument('--wasm', action='store_true', help='include the Node WebAssembly runner')
+    args.add_argument('--wasm', action='store_true', help='include the wasm32 and web runners under Node.js')
     opts = args.parse_args()
     os.environ['QQ_STD'] = str(Path(os.getenv('QQ_STD','std')).resolve())
     with tempfile.TemporaryDirectory(prefix='qq_test_roots_') as td:

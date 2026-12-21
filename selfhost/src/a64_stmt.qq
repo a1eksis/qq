@@ -4,7 +4,7 @@ import a64_expr.*; import a64_gen.*; import ast.*
 emit_fn_body_off(g *AGen, fid, skip uint) uses alloc mem:
  f = g.sm.fns[fid]; for pi..f.par_n { push_imp(g, pi, true) }; a64_chk.emit_asserts(g, f.req_s, f.req_n, 2)
  nb = skip >> 8; ng = skip & 0xff
- if nb > 0 && ng > 0 { _emit_stmts(g, f.body_s, nb); emit_fn_tail(g, fid, f.body_s + nb + ng, f.body_n - nb - ng); return }
+ if nb > 0 && ng > 0 { _emit_stmts(g, f.body_s, nb, 0, false); emit_fn_tail(g, fid, f.body_s + nb + ng, f.body_n - nb - ng); return }
  emit_fn_tail(g, fid, f.body_s + ng, f.body_n - ng)
 _emit_if_tail(g *AGen, fid, if_id uint) bool uses alloc mem:
  d = g.sm.ctx.ifs[if_id]; if d.has_bind: return false
@@ -17,7 +17,7 @@ _emit_if_tail(g *AGen, fid, if_id uint) bool uses alloc mem:
 _emit_void_tail(g *AGen, s, n uint) uses alloc mem:
  base = g.clean.len
  if n == 0 || base != 0 || g.sm.fns[g.cur_fn].ens_n != 0 { emit_block(g, s, n); emit_default_ret(g); return }
- _emit_stmts(g, s, n - 1); if g.bail_fp { g.clean.len = base; return }
+ _emit_stmts(g, s, n - 1, 1); if g.bail_fp { g.clean.len = base; return }
  lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
  if g.clean.len == 0:
   if lst.kind == SK_TRUST { _emit_void_tail(g, lst.a, lst.b); g.clean.len = base; return }
@@ -31,7 +31,7 @@ emit_fn_tail(g *AGen, fid, bs0, bn0 uint) uses alloc mem:
  if bn0 > 0:
   bs = bs0; bn = bn0
   while bn > 0 && !g.bail_fp:
-   _emit_stmts(g, bs, bn - 1)
+   _emit_stmts(g, bs, bn - 1, 1)
    lsid = g.sm.ctx.ids[bs + bn - 1]; lst = g.sm.ctx.stmts[lsid]
    if lst.kind == SK_TRUST && lst.b > 0 { bs = lst.a; bn = lst.b; continue }
    if lst.kind == SK_EXPR || lst.kind == SK_IF || lst.kind == SK_MATCH || lst.kind == SK_TRUST:
@@ -103,7 +103,7 @@ emit_cleanups(g *AGen, base uint, skip_lid uint = NO) uses alloc mem:
    g.clean.len = i; emit_block(g, cl.s, cl.n); g.clean.len = i
    for k..tail.len { g.clean.push(tail[k]) }; tail.close()
 
-_emit_stmts(g *AGen, s, n uint):
+_emit_stmts(g *AGen, s, n uint, tail_ex uint = 0, allow_uf bool = true):
  i = 0; no_dr = g.cur_fn == NO || !drop_plan.fn_has_drops(g.sm, g.cur_fn)
  while i < n && !g.bail_fp:
   if g.crc_stubs.len >= 2 { a64_crc.maybe_flush_crc(g) }; id0 = g.sm.ctx.ids[s + i]; adv = 0; k0 = g.sm.ctx.stmts[id0].kind
@@ -115,6 +115,7 @@ _emit_stmts(g *AGen, s, n uint):
     if i + 2 < n && g.sm.ctx.exprs[g.sm.ctx.stmts[id0].c].kind == EK_IF: adv = a64_peep.try_emit_cswap(g, s, i, n)
     if adv == 0: adv = a64_opt3.try_emit_pair_mem(g, s, i, n)
     if adv == 0: adv = a64_opt4.try_emit_pair_fld(g, s, i, n)
+   elif no_dr && allow_uf && k0 == SK_UNPACK { ov = a64_opt11.try_unpack_fuse_dst(g, s, i, n + tail_ex); if ov != NO && _try_fast_unpack(g, id0, g.sm.ctx.stmts[id0], g.sm.sinfo[id0], ov) { adv = 2 } }
    elif no_dr && k0 == SK_IF && i + 3 < n: adv = a64_opt2.try_emit_seq_if_jtab(g, s, i, n)
   if adv > 0 { i += adv } else { emit_stmt(g, id0); i++ }
 
@@ -124,7 +125,7 @@ emit_block_val(g *AGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  if rty == tys.T_VOID { emit_block(g, s, n, bbase); return }
  base = if bbase != NO: bbase else: g.clean.len; sk = NO
  if n > 0:
-  _emit_stmts(g, s, n - 1); lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
+  _emit_stmts(g, s, n - 1, 1); lsid = g.sm.ctx.ids[s + n - 1]; lst = g.sm.ctx.stmts[lsid]
   if rty != tys.T_VOID && rslot != 0:
    if lst.kind == SK_EXPR { sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, lst.a); m = g.tcur; _emit_store_to(g, lst.a, rty, rslot); reset_tmp(g, m) }
    elif lst.kind == SK_IF: emit_if_val(g, lst.a, rslot, rty)
@@ -186,7 +187,7 @@ _is_split_once_1(sm *tys.Sema, eid uint) (uint, uint):
  mn = sm.ctx.mods[f.module].name; if (mn != "str" && mn != "std_str" && mn != "std/str") || f.name != "split_once": return (NO, 0)
  ei = sm.einfo[eid]; a0 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 1: sm.tids[ei.ord_s] else: 0)].val
  a1 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 2: sm.tids[ei.ord_s + 1] else: 1)].val
- se = sm.ctx.exprs[a1]; if se.kind != EK_STR || se.s.len != 1 || drop_plan.has_temp(sm, a0): return (NO, 0)
+ se = sm.ctx.exprs[a1]; if se.kind != EK_STR || se.s.len != 1 || sm.tys[sm.einfo[a0].ty].kind == tys.K_ARRAY || drop_plan.has_temp(sm, a0): return (NO, 0)
  (a0, se.s[0] as uint)
 
 _load_str_pair(g *AGen, eid, rp, rl uint) uses alloc mem:
@@ -220,15 +221,15 @@ _emit_find_byte_swar(g *AGen, ch uint) (uint, uint) uses alloc:
  g.a.patch_cc_here(j_hs, a64_asm.CC_NE); g.a.rbit(1, 1); g.a.clz(1, 1); g.a.rrr_shift(0x8b000000, 0, 0, 1, 1, 3)
  g.a.patch_cc_here(j_hb, a64_asm.CC_EQ); (jm1, jm2)
 
-_try_fast_unpack(g *AGen, sid uint, st Stmt, si tys.StmtInfo) bool uses alloc mem:
+_try_fast_unpack(g *AGen, sid uint, st Stmt, si tys.StmtInfo, ul1_ov uint = NO) bool uses alloc mem:
  if g.esp != 0 || si.extra != 2 || drop_plan.unp_drops_of(g.sm, sid).1 != 0: return false
  sm = g.sm; sti = sm.structs[sm.tys[si.var_ty].a]
  if sm.sfields[sti.f_s].ty != tys.T_STR || sm.sfields[sti.f_s + 1].ty != tys.T_STR: return false
- ul0 = sm.tids[si.var_id]; ul1 = sm.tids[si.var_id + 1]
+ ul0 = sm.tids[si.var_id]; ul1 = if ul1_ov != NO: ul1_ov else: sm.tids[si.var_id + 1]
  is_d0 = (si.var2_id & 1) != 0; is_d1 = (si.var2_id & 2) != 0
- if (ul0 != NO && !is_d0 && drop_plan.rep_act(sm, sid, 0).lid != NO) || (ul1 != NO && !is_d1 && drop_plan.rep_act(sm, sid, 1).lid != NO): return false
+ if (ul0 != NO && !is_d0 && drop_plan.rep_act(sm, sid, 0).lid != NO) || (ul1_ov == NO && ul1 != NO && !is_d1 && drop_plan.rep_act(sm, sid, 1).lid != NO): return false
  rx = sm.ctx.exprs[st.c]
- if rx.kind == EK_IF:
+ if rx.kind == EK_IF && ul1_ov == NO:
   d = sm.ctx.ifs[rx.a]
   if !d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n == 0: return false
   ts0 = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if ts0.kind != SK_EXPR || sm.ctx.exprs[ts0.a].kind != EK_IDENT || sm.einfo[ts0.a].rk != tys.RK_LOCAL || sm.einfo[ts0.a].r1 != sm.if_var[rx.a]: return false
@@ -242,11 +243,15 @@ _try_fast_unpack(g *AGen, sid uint, st Stmt, si tys.StmtInfo) bool uses alloc me
   emit_block(g, d.eb_s, d.eb_n); g.a.patch_b_here(j_ok); return true
  if rx.kind == EK_COALESCE:
   src_e, ch = _is_split_once_1(sm, rx.a); if src_e == NO: return false
+  bx = sm.ctx.exprs[rx.b]; bi = sm.einfo[rx.b]
+  if ul1_ov != NO:
+   if bx.kind != EK_STRUCT || bx.c != 2 || (ul0 != NO && !is_d0) || !is_d1: return false
+   tv0 = NO; tv1 = NO; for fi..2 { oi = sm.tids[bi.ord_s + fi]; if oi == 0 { tv0 = sm.ctx.lfields[bx.b + fi].val } elif oi == 1 { tv1 = sm.ctx.lfields[bx.b + fi].val } }
+   if tv1 == NO || sm.ctx.exprs[tv1].kind != EK_STR || (tv0 != NO && tv0 != src_e && !(sm.ctx.exprs[tv0].kind == EK_IDENT && sm.ctx.exprs[src_e].kind == EK_IDENT && sm.einfo[tv0].rk == tys.RK_LOCAL && sm.einfo[src_e].rk == tys.RK_LOCAL && sm.einfo[tv0].r1 == sm.einfo[src_e].r1) && sm.ctx.exprs[tv0].kind != EK_STR): return false
   _load_str_pair(g, src_e, 14, 15); jm1, jm2 = _emit_find_byte_swar(g, ch)
   if ul0 != NO { _store_str_loc(g, ul0, 14, 0) }
   if ul1 != NO { g.a.add_imm(16, 0, 1); g.a.add(14, 14, 16); g.a.sub(15, 15, 16); _store_str_loc(g, ul1, 14, 15) }
   j_ok = g.a.reserve(); g.a.patch_cc_here(jm1, a64_asm.CC_HS); g.a.patch_b_here(jm2)
-  bx = sm.ctx.exprs[rx.b]; bi = sm.einfo[rx.b]
   if bx.kind == EK_STRUCT && bx.c == 2 && (ul0 == NO || is_d0) && (ul1 == NO || is_d1):
    v0 = NO; v1 = NO; for fi..2 { oi = sm.tids[bi.ord_s + fi]; if oi == 0 { v0 = sm.ctx.lfields[bx.b + fi].val } elif oi == 1 { v1 = sm.ctx.lfields[bx.b + fi].val } }
    if ul0 != NO && v0 != NO { if v0 == src_e || (sm.ctx.exprs[v0].kind == EK_IDENT && sm.ctx.exprs[src_e].kind == EK_IDENT && sm.einfo[v0].rk == tys.RK_LOCAL && sm.einfo[src_e].rk == tys.RK_LOCAL && sm.einfo[v0].r1 == sm.einfo[src_e].r1) { _store_str_loc(g, ul0, 14, 15) } else { emit_coerce(g, v0, tys.T_STR, g.loc_off[ul0]) } }
@@ -284,17 +289,12 @@ emit_stmt(g *AGen, sid uint) uses alloc mem:
  elif k == SK_RETURN { _emit_return(g, st.a) }
  elif k == SK_FAIL { g.a.mov_imm64(1, pool.fnv1a_32(st.s)); emit_fail_x1(g) }
  elif k == SK_GUARD { j_ok = g.brs.len; a64_opt2.emit_br_list(g, st.a, true); if st.b == GK_FAIL { g.a.mov_imm64(1, pool.fnv1a_32(st.s)); emit_fail_x1(g) } elif st.b == GK_RETURN { _emit_return(g, st.c) } elif st.b == GK_BREAK { _emit_jmp_loop(g, true) } elif st.b == GK_CONT { _emit_jmp_loop(g, false) }; a64_opt.patch_br_list_here(g, j_ok) }
- elif k == SK_BREAK: _emit_jmp_loop(g, true)
- elif k == SK_CONT: _emit_jmp_loop(g, false)
+ elif k == SK_BREAK { _emit_jmp_loop(g, true) }; elif k == SK_CONT { _emit_jmp_loop(g, false) }
  elif k == SK_IF { nd = g.cur_fn == NO || !drop_plan.fn_has_drops(g.sm, g.cur_fn); if !nd || (!a64_opt3.try_if_direct_jmp(g, st.a) && !a64_peep.try_emit_if_cinc(g, st.a)): emit_if_val(g, st.a, 0, tys.T_VOID) }
- elif k == SK_WHILE: _emit_while(g, sid, st, si)
- elif k == SK_FOR_RANGE: a64_for.emit_range(g, st, si)
- elif k == SK_FOR_ITER: a64_for.emit_iter(g, st, si)
- elif k == SK_TRUST: emit_block(g, st.a, st.b)
- elif k == SK_MATCH: emit_match_val(g, st.a, st.b, st.c, 0, tys.T_VOID)
- elif k == SK_DEFER { emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO}) }
- elif k == SK_WITH { if si.var_id != NO: _store_val_slot(g, st.a, si.var_id, si.var_ty) }
- elif k == SK_USE { _store_val_slot(g, st.a, si.var_id, si.var_ty); emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 lid=si.var_id cfid=si.extra}) }
+ elif k == SK_WHILE { _emit_while(g, sid, st, si) }; elif k == SK_FOR_RANGE { a64_for.emit_range(g, st, si) }
+ elif k == SK_FOR_ITER { a64_for.emit_iter(g, st, si) }; elif k == SK_TRUST { emit_block(g, st.a, st.b) }
+ elif k == SK_MATCH { emit_match_val(g, st.a, st.b, st.c, 0, tys.T_VOID) }; elif k == SK_DEFER { emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO}) }
+ elif k == SK_WITH { if si.var_id != NO: _store_val_slot(g, st.a, si.var_id, si.var_ty) }; elif k == SK_USE { _store_val_slot(g, st.a, si.var_id, si.var_ty); emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 lid=si.var_id cfid=si.extra}) }
  elif k == SK_UNPACK:
   if si.var_id == NO || si.var_ty == NO || g.sm.tys[si.var_ty].kind != tys.K_STRUCT { emit_val(g, st.c, 0) }
   elif !_try_fast_unpack(g, sid, st, si) && !a64_opt8.try_direct_unpack(g, sid, st, si):

@@ -2,7 +2,7 @@
 
 import pool.*
 
-qq_version() str: "0.8.3"
+qq_version() str: "0.8.4"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
 tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
@@ -31,7 +31,9 @@ print_timings(load_ns, chk_ns uint, lbl str, third_ns, tot_ns uint) uses io allo
 project_entry(sp *Pool) (str,str) uses io alloc mem:
  mf=load.discover_manifest(sp,".")
  if mf.err.len>0: return ("",mf.err)
- if mf.found && fs.exists(mf.entry): return (mf.entry,"")
+ if mf.found:
+  if fs.is_file(mf.entry): return (mf.entry,"")
+  return ("",join2(sp,"qq: missing project entry: ",mf.entry))
  ("","qq: no input file(s) and no qq.toml found")
 
 resolve_entry(sp *Pool) str uses io alloc mem:
@@ -73,12 +75,14 @@ resolve_cli_files(sp *Pool,files *Vec<str>) bool uses io alloc mem:
  true
 
 parse_files_only(ctx *ast.Ctx, files *Vec<str>) bool uses io alloc mem:
- win = source_path.windows(files)
+ win=source_path.windows(files); check_paths=source_path.may_repeat(files)
+ use seen=map.str_new()
  for i..files.len:
   np = source_path.input(&ctx.sp,files[i],win)
   k = fs.path_kind(np)
   if k==fs.PK_LINK: return load.load_error(ctx,join2(&ctx.sp,"qq: symlinked file rejected: ",np))
   if k!=fs.PK_FILE: return load.load_error(ctx,join2(&ctx.sp,"qq: cannot read ",np))
+  if check_paths && source_path.duplicate(&ctx.sp,&seen,np): continue
   src=fs.read_all(np) !_ { return load.load_error(ctx,join2(&ctx.sp,"qq: cannot read ",np)) }
   if !str.is_utf8(src) { pkg_cache.free_str(src); return load.load_error(ctx,join2(&ctx.sp,"qq: invalid UTF-8 source: ",np)) }
   fi = ctx.files.len
@@ -287,23 +291,27 @@ cmd_sigs(st,n uint,no_deps bool) int uses io alloc mem:
  t0 = os.now_ns()
  use fsp=pool_new(); ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
  if !resolve_cli_files(&fsp, &files): return 2
- if no_deps && !layout:
-  lok = parse_files_only(&ctx, &files)
-  t1 = os.now_ns()
-  if !lok: return 1
-  out = doc.format_sigs_ast(&ctx, sigs.SigsOpts{no_deps=true no_std=no_std layout=false lines=lines json=as_json only_pub=only_pub root_mod=""})
+ opts=sigs.SigsOpts{=no_std layout lines only_pub json=as_json}
+ ast_only = no_deps && !layout
+ lok = if ast_only: parse_files_only(&ctx, &files) else: load.load_files(&ctx, &files)
+ t1 = os.now_ns()
+ if !lok: return 1
+ if ast_only:
+  out = doc.format_sigs_ast(&ctx, opts)
   t3 = os.now_ns()
   io.print(out)
   if timings: print_timings(t1 - t0, 0, "emit", t3 - t1, t3 - t0)
   return 0
- lok = load.load_files(&ctx, &files)
- rmod = if lok && no_deps && files.len == 1: ctx.mods[0].name else: ""
- t1 = os.now_ns()
- if !lok: return 1
  sm = chk.check(&ctx)
  t2 = os.now_ns()
  if ctx.errs > 0: return 1
- out = sigs.format_sigs_opts(&sm, sigs.SigsOpts{no_deps=no_deps no_std=no_std layout=layout lines=lines json=as_json only_pub=only_pub root_mod=rmod})
+ if no_deps:
+  opts.roots=1
+  if files.len>1:
+   // The loader visits distinct requested files before any dependencies.
+   wanted=source_path.roots(&fsp,&files)
+   while opts.roots<ctx.files.len && wanted.has(ctx.files[opts.roots].path): opts.roots++
+ out = sigs.format_sigs_opts(&sm, opts)
  t3 = os.now_ns()
  io.print(out)
  if timings: print_timings(t1 - t0, t2 - t1, "emit", t3 - t2, t3 - t0)

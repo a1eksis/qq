@@ -21,14 +21,24 @@ def check(exe, wd):
 
     # Reverse creation order, plus private names, private receivers and test bodies.
     for name in ("z", "a"):
-        (wd / f"{name}.qq").write_text("""struct Box: size uint
+        (wd / f"{name}.qq").write_text(r"""struct Box: _pad byte, size uint
 Box.pack_more(x str) uint: x.len
 /// Encode chunks
 /// into a borrowed view.
 Box.pack(x str) uint: x.len
+Box.label(upper bool=false, n uint=0, s str="雪 \"item\"\n") str: s
+pick<T>(x T, n uint=2+3, sep byte='\xff') T: x
+offset(n int=-(-3)) int: n
+select<T>(cb Fn(T) T uses io, mem T, other T) T: mem
+marker(s str="`a` ``b``") str: s
 struct _Internal: n uint
 _Internal.hidden() uint: 0
 _hidden() uint: 0
+struct Pair<T>: _cache T, val T
+Pair<T>.read() T: val
+struct _Inner<T>: n T
+_Inner<T>.get() T: n
+tracked(cb Fn() uint uses div) uint: 0
 test "hidden": assert(true)
 """)
     rows = run("find", "Box.pack", "--json")
@@ -37,9 +47,33 @@ test "hidden": assert(true)
     assert rows[:2] == run("find", "--json", "cHUnk borrowed", "str")
     assert [rows[0]] == run("find", "a.BOX.pack", "view", "--json")
     assert rows[0]["line"] == 5 and rows[0]["sig"] == "Box.pack(x str) uint", rows[0]
+    label = r'"雪 \"item\"\n"'
+    for cmd in (("std", "a"), ("s", "a.qq"), ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
+        assert "select<T>(cb Fn(T) T uses io, mem T, other T) T" in run(*cmd)
+        fns = run(*cmd, "--json")["modules"][0]["fns"]
+        defaults = {f["name"]: [p.get("default") for p in f.get("params", ())] for f in fns}
+        assert defaults["Box.label"] == ["false", "0", label], defaults
+        assert defaults["pick"] == [None, "2 + 3", r"'\xff'"], defaults
+        assert defaults["offset"] == ["-(-3)"], defaults
+        assert defaults["Box.pack"] == [None]
+    assert label in run("find", "a.Box.label", "--json")[0]["sig"]
+    doc = run("doc", "--no-deps", "a.qq").splitlines()
+    assert '### ```marker(s str = "`a` ``b``") str```' in doc and '### `Box.pack(x str) uint`' in doc, doc
     assert run("find", "hidden", "--json") == run("find", "pack", "absent", "--json") == []
     for args in ((), ("  ",), ("--all",)):
         assert run("find", *args, "--json", status=2)["errors"][0]["code"] == "E001"
+
+    # --pub hides private fields and receivers without changing public offsets.
+    cmd = ("sigs", "--layout", "--no-deps", "a.qq")
+    assert "_pad" in run(*cmd)
+    text = run(*cmd, "--pub")
+    assert "tracked(cb Fn() uint uses div) uint" in text, text
+    assert "size@8" in text and "Box.pack(" in text and "Pair<T>.read" in text, text
+    assert not any(s in text for s in ("_pad", "_cache", "hidden", "_Inner")), text
+    mod = run(*cmd, "--pub", "--json")["modules"][0]
+    assert all(not f["name"].startswith("_") for f in mod["fns"]), mod
+    assert [[f["name"] for f in s["fields"]] for s in mod["structs"]] == [["size"], ["val"]], mod
+    assert mod["structs"][0]["fields"][0]["offset"] == 8
 
     std = ROOT / "std"
     real = run("find", "Buf.push", "--json", std=std)
@@ -51,6 +85,9 @@ test "hidden": assert(true)
     decimals = run("find", "parse decimal without allocation", "--json", std=std)
     assert {"parse_u64", "parse_i64"} <= {r["name"] for r in decimals if r["mod"] == "str"}
     assert any(r["name"] == "split_once" for r in run("find", "borrowed substring", "--json", std=std))
+    assert any("parse_u64(s str) uint!badint" in r["sig"] for r in decimals if r["mod"] == "str")
+    exact = run("find", "allocation-free decimal parsing", "--json", std=std)
+    assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)
     before = run("std", "--json")
     assert [r["name"] for r in before] == ["a", "z"]
     # Discover the whole SDK even when project roots are missing or broken.
@@ -64,6 +101,11 @@ test "hidden": assert(true)
         assert same(query, "find hidden", "c", "find chunk borrowed str", "impact main", "find Box.pack")["out"] == rows
         for line in ("find", "find --all", "find Box.pack --json"):
             assert query(line) == {"ok": False, "err": "expected find TERMS..."}
+        # Make the same-size edit run with parallel SDK verification on multicore hosts.
+        for i in range(30):
+            (wd / f"aux{i}.qq").write_text("/// [cold]\nvalue() uint: 1\n")
+        assert len(same(query, "find [CoLd")["out"]) == 5
+        assert same(query, "find {cold")["out"] == []
         path = wd / "a.qq"
         saved = path.stat()
         path.write_text(path.read_text().replace("chunks", "slices"))
@@ -82,6 +124,15 @@ test "hidden": assert(true)
         entry.write_text("oops(\n")
         assert not same(query, "c")["ok"]
         assert same(query, "find Box.pack")["out"] == rows
+    # Keep each requested file once, including SDK roots, and exclude imported helpers.
+    (root / "support.qq").write_text("answer() uint: 7\n")
+    entry.write_text("import support\nmain(): assert(support.answer()==7)\n")
+    paths = ("app/main.qq", "./app/main.qq", entry, std / "bufio.qq", std / "bytes.qq")
+    for flags in ((), ("--layout",)):
+        mods = run("sigs", *flags, "--no-deps", "--json", *paths, std=std)["modules"]
+        assert sorted(m["name"] for m in mods) == ["bufio", "bytes", "main"]
+    with session(exe, wd, *paths, std=std) as query:
+        assert same(query, "c", "s", "s")["out"] == run("s", paths[0], *paths[-2:], std=std)
     sdk = root / "std"
     sdk.symlink_to(wd, target_is_directory=True)
     with session(exe, wd, std=sdk) as query:
@@ -90,6 +141,9 @@ test "hidden": assert(true)
         sdk.symlink_to(std, target_is_directory=True)
         assert same(query, "find Buf.push")["out"] == real
         assert same(query, "find borrowed substring", "find parse decimal without allocation")["out"] == decimals
+    marked = root / "a`b`c.qq"
+    marked.write_text("answer() uint: 7\n")
+    assert run("doc", "--no-deps", marked, std=std).splitlines()[0] == r"# a\`b\`c"
 
 
 if __name__ == "__main__":

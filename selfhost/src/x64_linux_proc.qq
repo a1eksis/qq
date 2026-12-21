@@ -3,6 +3,7 @@ import x64_asm.*; import x64_rt_linux.*
 
 _SYS_READ=0; _SYS_WRITE=1; _SYS_CLOSE=3; _SYS_FORK=57
 _SYS_EXECVE=59; _SYS_WAIT4=61; _SYS_EXIT_GROUP=231; _SYS_PIPE2=293
+_SYS_DUP2=33; _SYS_FCNTL=72; _F_DUPFD_CLOEXEC=1030
 _O_CLOEXEC=1<<19
 
 // One allocation for argv, its null sentinel and the NUL-terminated arguments.
@@ -78,6 +79,7 @@ _retry(a *Asm,n uint):
 // when the command returns 127) from failure to load the executable.
 emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses alloc mem:
  p=prolog(a,3,R12,R13,R14,16)
+ a.store(RSP,8,RCX,1) // Child redirect flag. The parent reuses this slot for wait status.
  invalid=_argv(a,alloc_pos)
  a.mov_rr(RDI,RSP); a.mov_ri64(RSI,_O_CLOEXEC); sys(a,_SYS_PIPE2)
  a.test_(RAX,RAX); no_pipe=a.jcc_rel32(CC_NE)
@@ -98,7 +100,19 @@ emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses allo
  a.mov_rr(RAX,R13); finish=a.jmp_rel32()
  a.patch_here(invalid); a.mov_ri64(RAX,U64_MAX)
  a.patch_here(finish); epilog(a,3,R12,R13,R14)
- a.patch_here(child); _search(a,ro,argc_off,env_pos)
+ a.patch_here(child)
+ a.load(RAX,RSP,8,1); a.test_(RAX,RAX); plain=a.jcc_rel32(CC_E)
+ // Free the read end. If a standard fd was closed, the launch pipe may occupy it.
+ _close(a,0)
+ a.load(RDI,RSP,4,4); a.cmp_i(RDI,2); safe=a.jcc_rel32(CC_A)
+ a.mov_ri64(RSI,_F_DUPFD_CLOEXEC); a.mov_ri64(RDX,3); _retry(a,_SYS_FCNTL)
+ a.test_(RAX,RAX); move_err=a.jcc_rel32(CC_S)
+ a.mov_rr(R13,RAX); _close(a,4); a.store(RSP,4,R13,4)
+ a.patch_here(safe)
+ a.mov_ri64(RDI,2); a.mov_ri64(RSI,1); _retry(a,_SYS_DUP2)
+ a.test_(RAX,RAX); dup_err=a.jcc_rel32(CC_S)
+ a.patch_here(plain); _search(a,ro,argc_off,env_pos)
+ a.patch_here(move_err); a.patch_here(dup_err)
  a.load(RDI,RSP,4,4); a.mov_rr(RSI,RSP); a.mov_ri64(RDX,1); _retry(a,_SYS_WRITE)
  a.mov_ri64(RDI,127); sys(a,_SYS_EXIT_GROUP); a.ud2()
  p

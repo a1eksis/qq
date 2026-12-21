@@ -142,16 +142,16 @@ _mc_block(mc *MustCtx, s, n uint) uses alloc:
  _mc_pop(mc, dm0)
 
 compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos const *Vec<uint>) uses alloc mem:
- nf = sm.fns.len; safety_arena.zero_uvec(&sum.must_closes_arg, nf)
- use todo = vec.with_cap<byte>(nf); use ntodo = vec.zeros<byte>(nf)
+ nf = sm.fns.len; sum.must_closes_arg.reset_zeros(nf)
+ use todo = vec.with_cap<byte>(nf); use ntodo = vec.with_cap<byte>(nf)
  for fi..nf { todo.push(if sum.closes_arg[fi] != 0: 1 else: 0); if is_helper(sm, fi): sum.must_closes_arg[fi] = 1 }
  mc = MustCtx{=sm sum direct=vec.with_cap<uint>(64) d_stk=vec.new<uint>()}
  for _p..32:
-  ch = false; if nf > 0: trust { memzero(ntodo.ptr, nf) }
+  ch = false; ntodo.reset_zeros(nf)
   for step..ord.len:
    fi = ord[step]; if todo[fi] == 0 || is_helper(sm, fi): continue
    f = sm.fns[fi]; ic = if f.recv != NO && f.par_n == 0 && f.name == "close": 1 else: 0
-   safety_arena.zero_uvec(&mc.direct, f.nlocals); rb = sum.rebound[fi]
+   mc.direct.reset_zeros(f.nlocals); rb = sum.rebound[fi]
    for pi..f.par_n { if pi < f.nlocals && pi < 63 && ((rb >> pi) & 1) == 0: mc.direct[pi] = 1 << (pi + 1) }
    mc.d_stk.len = 0; mc.cur = ic; mc.exits = ~0; mc.dmask = 0; mc.lost = 0; mc.div = false
    _mc_block(&mc, f.body_s, f.body_n)
@@ -198,7 +198,7 @@ live_new() LiveCtx:
 
 live_reset(lc *LiveCtx, fid, nloc uint) uses alloc:
  lc.fid = fid; lc.nloc = nloc; lc.arg_eid = NO; lc.br_key = NO; lc.br_kind = 0; lc.active = false; lc.in_ambig = false
- safety_arena.zero_bvec(&lc.elig, nloc); safety_arena.zero_bvec(&lc.exit_live, nloc); safety_arena.zero_bvec(&lc.need_flag, nloc); safety_arena.zero_bvec(&lc.has_rep, nloc)
+ lc.elig.reset_zeros(nloc); lc.exit_live.reset_zeros(nloc); lc.need_flag.reset_zeros(nloc); lc.has_rep.reset_zeros(nloc)
  lc.loc_info.clear(); for _i..nloc: lc.loc_info.push(LocDrop{ty=NO cfid=NO flag_lid=NO})
  lc.fields.clear(); lc.pend_vid.clear(); lc.acts.clear(); lc.reps.clear(); lc.unps.clear(); lc.unp_sid.clear(); lc.pends.clear()
  if lc.rep_idx.len > 0: lc.rep_idx.clear()
@@ -382,7 +382,6 @@ check_ambig_close(sc *SCtx, cid, target, fi, ln, col uint, st *State) uses alloc
    return
  ow = safety_borrow.expr_owners(sc, target, st)
  for i..ow.b.len { o = ow.b[i]; if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0 { nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") }); break } }
- own_close(&ow)
 
 run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  v = it.bind_vid

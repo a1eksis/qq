@@ -21,6 +21,9 @@ _free_raw(raw str) uses alloc:
 /// Directory entries borrow the buffer owned by the list.
 struct DirList: raw str, names vec.Vec<str>
 
+/// Sorts names in byte order. Borrow entries after sorting.
+DirList.sort_names(): names.sort_by(|a,b| str.cmp(*a,*b))
+
 DirList.close() uses alloc { _free_raw(raw); raw=""; names.close() }
 
 /// Line views borrow the buffer owned by the list.
@@ -340,8 +343,7 @@ walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new(); stk=str.buf_new(); cur=str.buf_new()
  offs=vec.new<uint>(); deps=vec.new<uint>()
  offs.push(0); deps.push(0); stk.push(r)
- while offs.len>0:
-  off=offs.pop() ?? 0
+ while offs.pop() as off:
   dep=deps.pop() ?? 0
   cur.clear(); cur.push(stk.as_str()[off..])
   stk.truncate(off)
@@ -349,11 +351,10 @@ walk_dir(root str) DirList!io uses io alloc:
   if dep>0 { pool.push(cs); pool.push_byte(0) }
   if dep<128&&sys_path_kind(cs)==PK_DIR:
    dl=list_dir(cs)?
-   dl.names.sort_by(|a,b| str.cmp(*a,*b))
-   i=dl.names.len
-   while i>0:
-    i--; offs.push(stk.len); deps.push(dep+1)
-    _push_join(&stk,cs,dl.names[i])
+   dl.sort_names()
+   while dl.names.pop() as name:
+    offs.push(stk.len); deps.push(dep+1)
+    _push_join(&stk,cs,name)
  raw=_take_buf_str(pool)
  DirList{=raw names=_split_nul(raw)}
 

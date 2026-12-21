@@ -1,6 +1,6 @@
-/// Pure-qq RFC 1951 DEFLATE and RFC 1952 gzip encoder: 32 KiB sliding-window
-/// 4-byte hash-chain LZ77 with 8-byte wide match extension, lazy matching,
-/// direct length/distance/literal LUT bitwriter, and automatic stored-block fallback.
+/// Raw DEFLATE (RFC 1951) and one-shot or streaming gzip compression (RFC 1952).
+/// Pure-qq encoder with a 32 KiB sliding window, 4-byte hash-chain LZ77, 8-byte
+/// match extension, lazy matching, direct bitwriter tables and stored-block fallback.
 
 import std/bytes
 import std/str
@@ -303,15 +303,20 @@ deflate(data const []byte) str.Buf uses alloc { out=str.buf_new(); deflate_into(
 /// Encodes `s` into a raw RFC 1951 DEFLATE stream (caller calls `close()`).
 deflate_str(s str) str.Buf uses alloc { out=str.buf_new(); deflate_into(s,&out); out }
 
+_header(out *str.Buf) uses alloc:
+ hdr byte[10]=[0x1f,0x8b,8,0,0,0,0,0,0,0xff]
+ out.push(hdr[..] as str)
+
+_trailer(out *str.Buf,crc,n uint) uses alloc:
+ trl byte[8]
+ bytes.write_u32_le(trl[..],0,crc); bytes.write_u32_le(trl[..],4,n)
+ out.push(trl[..] as str)
+
 /// Encodes `s` into an RFC 1952 gzip stream using caller-supplied `crc`.
 compress_str_crc(s str,crc uint) str.Buf uses alloc:
  n=s.len; chunk=if n<_CHUNK: n else: _CHUNK
  out=str.buf_with_cap(chunk+(chunk>>3)+42)
- hdr byte[10]=[0x1f,0x8b,8,0,0,0,0,0,0,0xff]
- out.push(hdr[..] as str)
- deflate_into(s,&out)
- trl byte[8]=[crc as byte,(crc>>8) as byte,(crc>>16) as byte,(crc>>24) as byte,n as byte,(n>>8) as byte,(n>>16) as byte,(n>>24) as byte]
- out.push(trl[..] as str)
+ _header(&out); deflate_into(s,&out); _trailer(&out,crc,n)
  out
 
 /// Compresses `data` into an RFC 1952 gzip stream (caller calls `close()`).
@@ -319,6 +324,66 @@ compress(data const []byte) str.Buf uses alloc: compress_str_crc(data,bytes.crc3
 
 /// Compresses `s` into an RFC 1952 gzip stream (caller calls `close()`).
 compress_str(s str) str.Buf uses alloc: compress_str_crc(s,bytes.crc32(s) as uint)
+
+/// Incremental gzip compression into a single RFC 1952 member.
+struct Encoder:
+ _pending str.Buf
+ _bits, _nbits uint
+ _crc, _size word
+ _started bool
+
+/// Starts streaming gzip compression. With `use e=gzip_enc.encoder()`, call
+/// `e.write(chunk, &dst)` for each chunk and `e.finish(&dst)` once per member.
+encoder() Encoder: Encoder{}
+
+// Hold the last block until finish so only that block sets BFINAL.
+// After the first block, pending starts with the previous 32 KiB of history.
+Encoder._block(dst *str.Buf,last bool) uses alloc:
+ s=_pending.as_str(); start=if _started: _WSIZE else: 0; n=s.len-start
+ if !_started: _header(dst)
+ _crc=bytes.crc32(s[start..],_crc); _size+=n as word
+ if last&&!_started: deflate_into(s,dst)
+ else:
+  use head=vec.zeros<u32>(_HSIZE)
+  use prev=vec.zeros<u32>(_WSIZE)
+  wbuf byte[4096]
+  // Sample six keys per maximum-length match. Skip reseeding on short tails.
+  pos=0
+  while pos+4<=start&&n>=258:
+   h=((bytes.read_u32_le(s,pos)*2654435761)>>(32-_HBITS))&(_HSIZE-1)
+   prev[pos]=head[h]; head[h]=(pos+1) as u32
+   pos+=43
+  dst.reserve(n+(n>>3)+32)
+  bb,bn=_encode_chunk(s,start,s.len,last as uint,head.as_slice(),prev.as_slice(),_HSIZE-1,_WSIZE-1,wbuf[..],dst,_bits,_nbits)
+  _bits=bb; _nbits=bn
+  if last&&bn>0: dst.push_byte(bb as byte)
+ if last: _pending.clear()
+ else:
+  bytes.copy_within(_pending[..],0,_pending.len-_WSIZE,_WSIZE)
+  _pending.truncate(_WSIZE); _started=true
+
+/// Appends compressed bytes to dst. Drain and clear dst between calls if desired.
+/// Keeps 32 KiB of history plus up to 65,535 pending bytes. Empty writes do nothing.
+Encoder.write(s str,dst *str.Buf) uses alloc:
+ i=0
+ while i<s.len:
+  n=(if _started: _CHUNK+_WSIZE else: _CHUNK)-_pending.len
+  if n==0 { _block(dst,false); n=_CHUNK }
+  if n>s.len-i: n=s.len-i
+  if _pending.cap<_CHUNK+_WSIZE&&_pending.len+n>4096: _pending.reserve(_CHUNK+_WSIZE-_pending.len)
+  _pending.push(s[i..i+n]); i+=n
+
+Encoder._reset():
+ _bits=0; _nbits=0; _crc=0; _size=0; _started=false
+
+/// Appends the final block and trailer, then resets for reuse.
+Encoder.finish(dst *str.Buf) uses alloc:
+ _block(dst,true)
+ _trailer(dst,_crc as uint,_size as uint)
+ _reset()
+
+/// Discards unfinished input and frees the staging buffer.
+Encoder.close() uses alloc { _pending.close(); _reset() }
 
 test "deflate and gzip encoder basics":
  d0=deflate_str("")
@@ -333,3 +398,15 @@ test "deflate and gzip encoder basics":
  for i..2048 { x^=x<<13; x^=x>>7; x^=x<<17; rnd[i]=(x&0xff) as byte }
  dr=deflate(rnd[..])
  assert(dr.len==2048+5&&dr[0]==1&&dr[1]==0&&dr[2]==8&&dr[3]==0xff&&dr[4]==0xf7)
+
+test "incremental gzip drains a block before finish and resets":
+ e=encoder(); dst=str.buf_new(); dst.push("prefix")
+ e.write("",&dst); assert(dst.as_str()=="prefix")
+ raw=str.repeat("DATA",16384)
+ e.write(raw.as_str()[.._CHUNK],&dst); e.write(raw.as_str()[_CHUNK..],&dst)
+ assert(dst.len>16&&dst.as_str()[..6]=="prefix")
+ joined=str.buf_new(); joined.push(dst.as_str()[6..]); dst.clear()
+ e.finish(&dst); joined.push(dst.as_str())
+ want=compress_str(raw.as_str()); assert(joined.as_str()==want.as_str())
+ dst.clear(); e.finish(&dst)
+ empty=compress_str(""); assert(dst.as_str()==empty.as_str())

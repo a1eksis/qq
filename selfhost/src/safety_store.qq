@@ -400,9 +400,8 @@ _upd_target(fl *safety_sum.FlowCtx, t, vb, va uint, is_g bool) uses alloc:
    fl.cap_glob[ci] = 1
    if fl.loop_depth > 0 && t < fl.read_stamp.len && fl.read_stamp[t] > fl.max_chg_read: fl.max_chg_read = fl.read_stamp[t]
 
-assign_cap_flow(fl *safety_sum.FlowCtx, ci, val, vb, va uint) uses alloc:
- sm = fl.sm; vt = sm.einfo[val].ty; ev = vt < sm.ty_flags.len && (sm.ty_flags[vt] & 1) != 0
- evb = if ev: vb else: 0; eva = if ev: va else: 0; key = fl.env_b.len + ci
+assign_cap_flow(fl *safety_sum.FlowCtx, ci, val, evb, eva uint) uses alloc:
+ key = fl.env_b.len + ci
  _upd_target(fl, key, evb, eva, is_global_flow(fl, val))
  if (evb != 0 || eva != 0) && ci < fl.cap_dir.len { dm = safety_sum.direct_mask(fl, val); if dm != 0: fl.cap_dir[ci] |= dm }
  track_flow_bind(fl, key, val)
@@ -426,10 +425,10 @@ propagate_call_store_flow(fl *safety_sum.FlowCtx, dst_expr, vb, va uint) uses al
 lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
  sm = fl.sm; ei = &sm.einfo[id]; fid = ei.r1; cs = ei.r3; cn = ei.r4
  nl = if fid < sm.fns.len: sm.fns[fid].nlocals else: 0
- sub = safety_sum.FlowCtx{=sm sum=fl.sum any_m=fl.any_m in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
- safety_arena.zero_uvec(&sub.env_b, nl); safety_arena.zero_uvec(&sub.env_a, nl)
- safety_arena.zero_uvec(&sub.direct, nl); safety_arena.zero_uvec(&sub.read_stamp, nl + cn)
- safety_arena.zero_bvec(&sub.local_flags, nl); safety_arena.zero_uvec(&sub.cap_wb, cn); safety_arena.zero_uvec(&sub.cap_wa, cn)
+ sub = safety_sum.FlowCtx{=sm sum=fl.sum any_m=fl.any_m has_temps=fl.has_temps in_lambda=true has_dir=true all_params=fl.all_params mut_slots=fl.mut_slots record_vec=fl.record_vec has_alloc=fl.has_alloc in_arena_trust=fl.in_arena_trust}
+ sub.env_b.reset_zeros(nl); sub.env_a.reset_zeros(nl)
+ sub.direct.reset_zeros(nl); sub.read_stamp.reset_zeros(nl + cn)
+ sub.local_flags.reset_zeros(nl); sub.cap_wb.reset_zeros(cn); sub.cap_wa.reset_zeros(cn)
  for ci..cn:
   cp = sm.caps[cs + ci]
   if cp.outer_cap != NO:
@@ -474,10 +473,10 @@ compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>)
   f = &sm.fns[fi]; cn = f.cap_n
   if cn == 0: continue
   nl = f.nlocals; f_pn = f.par_n; f_bs = f.body_s; f_bn = f.body_n; pm = if cn < 63: ~(1 << 63) else: ~0
-  fl = safety_sum.FlowCtx{=sm sum=out any_m=any_m in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
-  safety_arena.zero_uvec(&fl.env_b, nl); safety_arena.zero_uvec(&fl.env_a, nl)
-  safety_arena.zero_uvec(&fl.direct, nl); safety_arena.zero_uvec(&fl.read_stamp, nl + cn)
-  safety_arena.zero_bvec(&fl.local_flags, nl); safety_arena.zero_uvec(&fl.cap_wb, cn); safety_arena.zero_uvec(&fl.cap_wa, cn)
+  fl = safety_sum.FlowCtx{=sm sum=out any_m=any_m has_temps=sm.drops.pend_map.len!=0 in_lambda=true has_dir=true mut_slots=~0 all_params=if cn >= 63: ~0 else: (1 << cn) - 1}
+  fl.env_b.reset_zeros(nl); fl.env_a.reset_zeros(nl)
+  fl.direct.reset_zeros(nl); fl.read_stamp.reset_zeros(nl + cn)
+  fl.local_flags.reset_zeros(nl); fl.cap_wb.reset_zeros(cn); fl.cap_wa.reset_zeros(cn)
   if cn < 63:
    for pi in 1..f_pn { if pi < nl { fl.env_b[pi] = 1 << 63; fl.direct[pi] = 1 << 63 } }
   for ci..cn { b = cap_bit(ci); fl.cap_b.push(b); fl.cap_a.push(0); fl.cap_dir.push(b); fl.cap_glob.push(0) }

@@ -32,6 +32,7 @@ struct Session:
  vpool VerifyPool
  std_index find.Index
  check_out,safety_out,cost_out,sig,x_buf Buf
+ sig_roots uint
  x_map map.StrMap
  x_vals Vec<str>
  x_pool pool.Pool
@@ -160,7 +161,12 @@ Watch.root_same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool) ?bool use
  for i..files.len:
   if files[i]!=req_files[i] && source_path.input(sp,files[i],win)!=req_files[i]: return none
  par=vp.start(&ctx.files,1)
- mf=load.discover_manifest(sp,source_path.directory(sp,files[0],win),win)
+ start=source_path.directory(sp,files[0],win)
+ // Reuse the cwd we verify below. Still check for newly created manifests.
+ if !project.found && start=="." && dirs.len>0 && dirs[0].path==".":
+  start=dirs[0].resolved
+  win=source_path.volume(start)!=0
+ mf=load.discover_manifest(sp,start,win)
  ok=mf.err.len==0 && mf.root==project.root && mf.src_dir==project.src_dir
  if ok && mf.found && fs.path_kind(pkg_cache.join_raw(sp,mf.root,"qq.lock"))!=fs.PK_MISSING: ok=false
  if ok && load.find_trusted_std_dir(sp)!=trusted: ok=false
@@ -227,12 +233,17 @@ _clear_checker(sm *tys.Sema) uses alloc mem:
 // A signatures-only query intentionally ignores transitive imports and their errors.
 Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  ctx=sm.ctx
- if files.len>ctx.files.len: return false
  scratch byte[_VERIFY_BYTES]
- win=source_path.windows(files)
- for i..files.len:
-  path=source_path.input(sp,files[i],win)
-  if path!=ctx.files[i].path || !file_same(path,ctx.files[i].src,scratch[..]): return false
+ win=source_path.windows(files); n=0
+ check_paths=source_path.may_repeat(files)
+ use seen=map.str_new()
+ for f in *files:
+  path=source_path.input(sp,f,win)
+  if check_paths && fs.is_file(path) && source_path.duplicate(sp,&seen,path): continue
+  if n>=ctx.files.len || path!=ctx.files[n].path || !file_same(path,ctx.files[n].src,scratch[..]): return false
+  n++
+ if sig.len!=0 && n!=sig_roots: return false
+ sig_roots=n
  true
 
 Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io sync:
@@ -255,7 +266,9 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool) bool uses alloc mem io
  if roots || plan.edges.len==0: plan.rewind(ctx,0)
  elif !valid: plan.rewind(ctx,plan.edges.len)
  ctx.quiet=true
- if roots: valid=parse_files_only(ctx,files)
+ if roots:
+  valid=parse_files_only(ctx,files)
+  sig_roots=ctx.files.len
  else:
   valid=load.load_plan(ctx,files,[],&plan)
   if valid && plan.edges.len==ctx.files.len:
@@ -316,14 +329,19 @@ _text(out *Buf,s str) uses alloc:
  out.push("}\n")
 
 // The project graph omits unimported std modules. Check the sorted file set too.
-Session._same_std(paths const *Vec<str>) bool uses io alloc mem sync:
+Session._search_std(paths,terms const *Vec<str>,sp *pool.Pool,out *Buf) bool uses io alloc mem sync:
  if std_index.files.len!=paths.len: return false
  for i..paths.len:
   if std_index.files[i].path!=paths[i]: return false
  par=vpool.start(&std_index.files)
  scratch byte[_VERIFY_BYTES]
- if par: return vpool.finish(true,scratch[..])
- _files_same(&std_index.files,scratch[..])
+ if !par && !_files_same(&std_index.files,scratch[..]): return false
+ // Workers only read files. Search the independent rows while they run.
+ mark=out.len
+ std_index.search(terms,sp,out)
+ if !par || vpool.finish(true,scratch[..]): return true
+ out.truncate(mark)
+ false
 
 Session._find(line str,pos *uint,sp *pool.Pool,out *Buf) uses alloc mem io sync:
  terms=vec.new<str>()
@@ -337,8 +355,7 @@ Session._find(line str,pos *uint,sp *pool.Pool,out *Buf) uses alloc mem io sync:
  if sdir.len==0 { query_error_json("std","qq find: set QQ_STD",out); return }
  paths=find.modules(sp,sdir) !_ { query_error_json(sdir,"qq find: cannot list directory",out); return }
  out.push("{\"ok\":true,\"out\":")
- if _same_std(&paths): std_index.search(&terms,sp,out)
- else:
+ if !_search_std(&paths,&terms,sp,out):
   std_index.clear()
   name,err=std_index.scan(&paths,&terms,sp,out,true,true)
   if err.len>0:
@@ -378,7 +395,7 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  elif op=="s":
   if sig.len==0:
    use s=str.buf_new()
-   _text(&s,doc.format_sigs_ast(ctx,sigs.SigsOpts{no_deps=true lines=true roots=files.len}))
+   _text(&s,doc.format_sigs_ast(ctx,sigs.SigsOpts{lines=true roots=sig_roots}))
    if str.is_utf8(s.as_str()): sig.push(s.as_str())
    else { _error(out,"invalid UTF-8 result"); return true }
   out.push(sig.as_str())

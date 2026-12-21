@@ -1,0 +1,77 @@
+/// Read a single HTTP request Cookie field value. All slices borrow the header.
+/// Names are case-sensitive. Values omit outer quotes and retain any percent encoding.
+
+import std/http_wire
+
+struct Pair: name,value str
+struct Reader: _header str, _pos uint
+struct _Step: pair Pair, next uint
+
+_ows(s str,i uint) uint { while i<s.len&&(s[i]==' '||s[i]=='\t'): i++; i }
+
+// RFC 6265 §4.1.1 cookie-octet. An equals sign is legal in the value.
+_octet(c byte) bool: 0x21<=c<=0x7e&&c!='"'&&c!=','&&c!=';'&&c!='\\'
+
+/// Allow spaces and tabs at the field edges and around semicolons.
+reader(header str) Reader: Reader{_header=header}
+
+/// Iterate in wire order with `while r.next()? as p:`. Consume each pair before
+/// advancing. Malformed input fails without advancing. Read to the end to validate the field.
+Reader.next() ?Pair!badcookie:
+ item=_read(_header,_pos)? else return none
+ _pos=item.next
+ item.pair
+
+// Borrow from the original field so lookup can keep a value while scanning.
+_read(s str,pos uint) ?_Step!badcookie:
+ if pos>0&&pos==s.len: return none
+ start=_ows(s,pos)
+ eq=http_wire.token(s,start,s.len) else badcookie
+ eq<s.len&&s[eq]=='=' else badcookie
+ lo=eq+1; quoted=lo<s.len&&s[lo]=='"'
+ if quoted: lo++
+ hi=lo
+ while hi<s.len&&_octet(s[hi]): hi++
+ i=hi
+ if quoted { i<s.len&&s[i]=='"' else badcookie; i++ }
+ i=_ows(s,i)
+ if i<s.len:
+  s[i]==';' else badcookie
+  i=_ows(s,i+1)
+  i<s.len else badcookie
+ _Step{Pair{s[start..eq] s[lo..hi]} i}
+
+/// Return none for an absent name. Malformed input takes precedence over a
+/// duplicate of the requested name. Other names may repeat.
+get(header,name str) ?str!badcookie|duplicate:
+ pos=0; found ?str=none; repeated=false
+ while _read(header,pos)? as item:
+  pos=item.next
+  if item.pair.name==name:
+   if found!=none: repeated=true
+   found=item.pair.value
+ if repeated: fail duplicate
+ found
+
+test "cookies preserve order, empty values, quotes and encoded bytes":
+ h=" \tA=a+b%20== \t; b=\"x=y\";\ta=\"\"; c= \t"
+ r=reader(h)
+ p=r.next()? else trap()
+ assert(p.name=="A"&&p.value=="a+b%20==")
+ q=r.next()? else trap()
+ assert(q.name=="b"&&q.value=="x=y")
+ while r.next()? as tail: assert(tail.value=="")
+ assert(r.next()?==none)
+ assert((get(h,"A")? ?? "")=="a+b%20==")
+ assert((get(h,"a")? ?? "!")==""&&(get(h,"c")? ?? "!")=="")
+ assert(get(h,"B")?==none)
+ assert((get("a=1; b=2; a=3","b")? ?? "")=="2")
+
+test "cookie lookup validates the whole field before returning":
+ duplicate_seen=false
+ _=get("a=; a=2","a") !duplicate { duplicate_seen=true }
+ assert(duplicate_seen)
+ for bad in [""," \t","=v","name","a =v","a= v","a=v;","a=v; \t","a=v;;b=1","a=1;b","a=;a=;b","a=\"x","a=\"x\"y","a=\"x y\"","a=x\\y","a=x,y","a=x\r\n","a=é"]:
+  rejected=false
+  _=get(bad,"a") !badcookie { rejected=true }
+  assert(rejected)

@@ -9,6 +9,24 @@ test "explicit field shorthand preserves positional literals":
  d=Point{=y x=x+1}; e=Point{=y}
  assert(d.x==8&&d.y==8&&e.x==0&&e.y==8)
 
+Point._unpack(x uint, colon bool) uint:
+ old=x
+ if colon:
+  x,y:=(y,x)
+  assert(y==old)
+ else:
+  x,y=(y,x)
+  assert(y==old)
+ x
+
+test "tuple = updates a parameter and shadows a field":
+ p=Point{1,2}
+ assert(p._unpack(3,false)==2 && p.x==1 && p.y==2)
+
+test "tuple := updates a parameter and shadows a field":
+ p=Point{4,5}
+ assert(p._unpack(6,true)==5 && p.x==4 && p.y==5)
+
 enum _Pair:
  empty
  pair(a uint,b byte)
@@ -210,6 +228,8 @@ _trust_guard(p *uint, ok bool) uint!bad:
  trust { load(p) > 0 } else { fail bad }
  trust { load(p) == 7 } && ok else bad
  trust { load(p) } + 1
+_arena_guard(p *uint, ok bool) uint uses alloc:
+ trust arena { _trust_guard(p, ok) catch {bad: 5} } catch {_: 9}
 
 test "else trap(), diverging assert(false), and trust expr/guard ergonomics":
  // Bare else trap() in bind, return, parens, guard, unpack, and use
@@ -236,6 +256,7 @@ test "else trap(), diverging assert(false), and trust expr/guard ergonomics":
  n = 7
  assert((_trust_guard(&n, true) !bad: 0) == 8)
  assert((_trust_guard(&n, false) !bad: 99) == 99)
+ assert(_arena_guard(&n, true) == 8 && _arena_guard(&n, false) == 5)
  n = 0
  assert((_trust_guard(&n, true) !bad: 88) == 88)
  trust { n = 13 }

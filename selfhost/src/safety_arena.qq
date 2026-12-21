@@ -130,7 +130,7 @@ init_fnptr_cache(sm *Sema) FnPtrCache uses alloc mem:
  for ti..sm.tys.len { tk = sm.tys[ti].kind; if tk == K_FNPTR || tk == K_CLOSURE: fp_tys.push(ti) }
  if fp_tys.len == 0: return FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
  nf = sm.fns.len
- if nf > 0 { in_fp.reserve(nf); trust { memzero(in_fp.ptr, nf); in_fp.len = nf } }
+ in_fp.reset_zeros(nf)
  en = sm.einfo.len
  trust:
   ep = sm.einfo.ptr; mp = in_fp.ptr
@@ -321,7 +321,6 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
   cvid = local_root_vid(sm, callee)
   for i..c_own.b.len { invalidate_owner(sc, st, c_own.b[i], cvid, key, fi, ln, col); if st.arena.len > 0: invalidate_arena_owner(st, c_own.b[i], fi, ln, col, cvid) }
   if st.arena.len > 0: for i..c_own.a.len { invalidate_arena_owner(st, c_own.a[i], fi, ln, col, cvid) }
-  own_close(&c_own)
  gm = sc.sum.fnptr_glob.get(ct) ?? top
  for ai..eival:
   av0 = ctx.cargs[ed + ai].val; aty = sm.einfo[av0].ty; ax = &ctx.exprs[av0]
@@ -381,10 +380,6 @@ is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
  tt = sm.tys[t]
  ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
 
-zero_bvec(v *Vec<byte>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr, n); v.len = n } }
-zero_uvec(v *Vec<uint>, n uint) uses alloc { v.clear(); if n == 0 { return }; if v.cap < n { v.reserve(n) }; trust { memzero(v.ptr as *byte, n * 8); v.len = n } }
-grow_uvec(v *Vec<uint>, n uint) uses alloc { if v.len >= n { return }; if v.cap < n { v.reserve(n) }; trust { memzero((v.ptr as uint + v.len * 8) as *byte, (n - v.len) * 8); v.len = n } }
-
 call_close_recv(fl *safety_sum.FlowCtx, call, recv uint, has_r, wrap bool):
  if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if wrap { fl.close_p |= b0 }; return }
  sm = fl.sm; op = &sm.einfo[sm.ctx.exprs[call].a]
@@ -406,7 +401,7 @@ wipe_div(sc *SCtx, st *State) uses alloc:
  hrd = sc.has_rd && has_any_rd(st)
  rd = if hrd: save_rd(st) else: vec.new<byte>()
  sdp = if hrd: save_dp(st) else: vec.new<CPath>()
- if st.flags.len > 0 { trust { memzero(st.flags.ptr, st.flags.len) } }
+ st.flags.reset_zeros(st.flags.len)
  st.first.clear(); st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
  if hrd { restore_rd(st, &rd); restore_dp(st, &sdp); rd.close(); sdp.close() }
 

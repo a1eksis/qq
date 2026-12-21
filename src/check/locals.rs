@@ -35,7 +35,7 @@ impl Locals {
         self.prev.push(std::mem::replace(&mut self.heads[slot], i));
     }
 
-    pub fn push(&mut self, (name, ty): (String, TyId)) { self.insert((name, ty, BindingKind::Local)); }
+    pub fn push(&mut self, (name, ty): (String, TyId)) { self.insert((name.into_boxed_str(), ty, BindingKind::Local)); }
 
     fn insert(&mut self, binding: ScopeBinding) {
         let n = self.entries.len();
@@ -85,13 +85,17 @@ impl FnCtx {
     pub fn local(&self, name: &str) -> Option<&ScopeBinding> {
         let s = &self.scopes;
         if s.heads.is_empty() {
-            return s.entries.iter().rev().find(|(n, ..)| n == name);
+            return s.entries.iter().rev().find(|(n, ..)| n.as_ref() == name);
         }
-        s.bucket_entries(name).find_map(|i| (s.entries[i].0 == name).then_some(&s.entries[i]))
+        s.bucket_entries(name).find_map(|i| (s.entries[i].0.as_ref() == name).then_some(&s.entries[i]))
     }
 
     #[inline]
     pub fn lookup(&self, name: &str) -> Option<TyId> { self.local(name).map(|b| b.1) }
+
+    pub fn binding(&self, name: &str) -> Option<&ScopeBinding> {
+        self.local(name).or_else(|| self.captures.iter().find(|b| b.0.as_ref() == name))
+    }
 
     pub fn define(&mut self, name: &str, ty: TyId) { self.bind(name, ty, BindingKind::Local); }
 
@@ -101,9 +105,9 @@ impl FnCtx {
         // Redefinition targets the first match in this block. Lookup sees
         // the newest entry, including parameters appended by the lambda checker.
         let slot = if s.heads.is_empty() {
-            s.entries[start..].iter().position(|(n, ..)| n == name).map(|i| i + start)
+            s.entries[start..].iter().position(|(n, ..)| n.as_ref() == name).map(|i| i + start)
         } else {
-            s.bucket_entries(name).take_while(|&i| i >= start).filter(|&i| s.entries[i].0 == name).last()
+            s.bucket_entries(name).take_while(|&i| i >= start).filter(|&i| s.entries[i].0.as_ref() == name).last()
         };
         if let Some(i) = slot { s.entries[i].1 = ty; s.entries[i].2 = kind; }
         else { s.insert((name.into(), ty, kind)); }

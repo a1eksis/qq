@@ -208,11 +208,11 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close: json.push_str(out, v.as_str())
  elif T.kind == "struct":
   out.push_byte('{')
-  for i, f in T.fields { if i > 0: out.push_byte(','); json.push_str(out, f.name); out.push_byte(':'); to_json<f.type>(f.ptr(v), out) }
+  for i, f in T.fields { if i > 0: out.push_byte(','); json.push_str(out, f.name); out.push_byte(':'); to_json(f.ptr(v), out) }
   out.push_byte('}')
  elif T.kind == "tuple":
   out.push_byte('[')
-  for i, f in T.fields { if i > 0: out.push_byte(','); to_json<f.type>(f.ptr(v), out) }
+  for i, f in T.fields { if i > 0: out.push_byte(','); to_json(f.ptr(v), out) }
   out.push_byte(']')
  elif T.kind == "array":
   out.push_byte('[')
@@ -228,11 +228,11 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
  else: out.push("null")
 
 /// Encodes `*v` as RFC 8259 JSON into a new owning `str.Buf`.
-to_json_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(128); to_json<T>(v, &out); out }
+to_json_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(128); to_json(v, &out); out }
 
 _from_json_opt<U>(src str, c *_JCur, dst *?U, strict bool) !SerdeErr uses alloc:
  if (_peek(src, c) else badjson) == 'n' { _parse_null(src, c)?; *dst = none; return }
- x U; _from_json_val<U>(src, c, &x, strict)?; *dst = x
+ x U; _from_json_val(src, c, &x, strict)?; *dst = x
 
 _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, c, dst)?
@@ -258,7 +258,7 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
     matched = false
     for i, f in T.fields:
      if key == f.name:
-      _from_json_val<f.type>(src, c, f.ptr(dst), strict)?
+      _from_json_val(src, c, f.ptr(dst), strict)?
       if i < 64: seen |= (1 << i)
       elif i < seen_big.len: seen_big[i] = 1
       matched = true; break
@@ -281,7 +281,7 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
   for i, f in T.fields:
    if i > 0 { sep = _peek(src, c) else badjson; if sep == ']': fail missing; if sep != ',': fail badjson; c.pos++ }
    elif (_peek(src, c) else badjson) == ']': fail missing
-   _from_json_val<f.type>(src, c, f.ptr(dst), strict)?
+   _from_json_val(src, c, f.ptr(dst), strict)?
   if (_peek(src, c) else badjson) != ']': fail badjson
   c.pos++; c.depth--
  elif T.kind == "array":
@@ -318,23 +318,23 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
 /// Strictly decodes RFC 8259 JSON into `T` (all struct fields required, max depth 64).
 from_json<T>(src str) T!SerdeErr uses alloc:
  c = _JCur{}; out T
- _from_json_val<T>(src, &c, &out, true)?
+ _from_json_val(src, &c, &out, true)?
  _skip_ws(src, &c); if c.pos != src.len: fail trailing
  out
 
 /// Decodes RFC 8259 JSON into existing `*dst`, updating only present struct fields.
 from_json_into<T>(src str, dst *T) !SerdeErr uses alloc:
  c = _JCur{}
- _from_json_val<T>(src, &c, dst, false)?
+ _from_json_val(src, &c, dst, false)?
  _skip_ws(src, &c); if c.pos != src.len: fail trailing
 
 /// Decodes RFC 8259 JSON into zero-initialized `T`, leaving omitted struct fields zeroed.
-from_json_partial<T>(src str) T!SerdeErr uses alloc { out T; from_json_into<T>(src, &out)?; out }
+from_json_partial<T>(src str) T!SerdeErr uses alloc { out T; from_json_into(src, &out)?; out }
 
 /// Appends deterministic compact little-endian binary encoding of `*v` to `out`.
 to_bin<T>(v const *T, out *str.Buf) uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close: _bin_put_str(out, v.as_str())
- elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: to_bin<f.type>(f.ptr(v), out)
+ elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: to_bin(f.ptr(v), out)
  elif T.kind == "array": for i..(*v).len: to_bin(&(*v)[i], out)
  elif T.kind == "opt":
   if !T.has_close { if x = *v { out.push_byte(1); to_bin(&x, out) } else: out.push_byte(0) }
@@ -351,17 +351,17 @@ to_bin<T>(v const *T, out *str.Buf) uses alloc:
   else: _bin_put_u64(out, math.f64_bits(*v as f64))
 
 /// Encodes `*v` in compact little-endian binary format into a new owning `str.Buf`.
-to_bin_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(if T.size > 64: T.size else: 64); to_bin<T>(v, &out); out }
+to_bin_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(if T.size > 64: T.size else: 64); to_bin(v, &out); out }
 
 _from_bin_opt<U>(data const []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
  tag = _bin_get_u8(data, pos)?
  if tag == 0 { *dst = none; return }
  if tag != 1: fail badbin
- x U; _from_bin_at<U>(data, pos, &x)?; *dst = x
+ x U; _from_bin_at(data, pos, &x)?; *dst = x
 
 _from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
- elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at<f.type>(data, pos, f.ptr(dst))?
+ elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at(data, pos, f.ptr(dst))?
  elif T.kind == "array": for i..(*dst).len: _from_bin_at(data, pos, &(*dst)[i])?
  elif T.kind == "opt":
   if !T.has_close: _from_bin_opt(data, pos, dst)? else: fail badtype
@@ -382,17 +382,17 @@ _from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
 /// Decodes compact binary wire data into `*dst`, rejecting truncation or trailing bytes.
 from_bin_into<T>(data const []byte, dst *T) !SerdeErr uses alloc:
  pos uint = 0
- _from_bin_at<T>(data, &pos, dst)?
+ _from_bin_at(data, &pos, dst)?
  if pos != data.len: fail trailing
 
 /// Decodes compact binary wire data into a new `T`.
-from_bin<T>(data const []byte) T!SerdeErr uses alloc { out T; from_bin_into<T>(data, &out)?; out }
+from_bin<T>(data const []byte) T!SerdeErr uses alloc { out T; from_bin_into(data, &out)?; out }
 
 /// Compile-time reflected structural equality over structs, `str.Buf`, tuples, arrays, optionals, and scalars.
 eq<T>(a, b const *T) bool:
  if T.kind == "struct" && T.name == "Buf" && T.has_close: a.as_str() == b.as_str()
  elif T.kind == "struct" || T.kind == "tuple":
-  for f in T.fields { if !eq<f.type>(f.ptr(a), f.ptr(b)): return false }
+  for f in T.fields { if !eq(f.ptr(a), f.ptr(b)): return false }
   true
  elif T.kind == "array":
   for i..(*a).len { if !eq(&(*a)[i], &(*b)[i]): return false }
@@ -434,11 +434,11 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  assert(bb[15..30] == mins[..])
  bdec = from_bin<_TRec>(bb.as_str())?
  assert(eq(&rec, &bdec) && bdec.sub.note.as_str() == "hi \"qq\"\nπ😀")
- sub_f32 = _f32_from_bits(1); fb32 = to_bin_buf<f32>(&sub_f32)
+ sub_f32 = _f32_from_bits(1); fb32 = to_bin_buf(&sub_f32)
  assert(_f32_to_bits(from_bin<f32>(fb32[..])?) == 1)
- nz = math.f64_from_bits(0x8000_0000_0000_0000); fb64 = to_bin_buf<f64>(&nz); jnz = to_json_buf<f64>(&nz)
+ nz = math.f64_from_bits(0x8000_0000_0000_0000); fb64 = to_bin_buf(&nz); jnz = to_json_buf(&nz)
  assert(math.f64_bits(from_bin<f64>(fb64[..])?) == 0x8000_0000_0000_0000 && math.f64_bits(from_json<f64>(jnz.as_str())?) == 0x8000_0000_0000_0000)
- nf = math.inf(); jnf = to_json_buf<f64>(&nf); bnf = to_bin_buf<f64>(&nf)
+ nf = math.inf(); jnf = to_json_buf(&nf); bnf = to_bin_buf(&nf)
  assert(jnf.as_str() == "null" && math.is_inf(from_bin<f64>(bnf[..])?))
  // Width bounds & adversarial JSON rejections (incl. duplicate keys & depth 64 vs 65).
  assert(_err_code<i8>("128") == 4 && _err_code<i8>("-129") == 4 && _err_code<i16>("32768") == 4 && _err_code<i32>("2147483648") == 4)

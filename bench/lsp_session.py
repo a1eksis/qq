@@ -176,6 +176,44 @@ def check(c):
     assert not c.edit("Close")
 
 
+def check_fixes(c):
+    def fixes(uri, version, diagnostics, **filters):
+        params = {"textDocument": {"uri": uri}, "range": diagnostics[0]["range"],
+                  "context": {"diagnostics": diagnostics, **filters}}
+        results = []
+        for action in c.call("textDocument/codeAction", params) or []:
+            assert action["kind"] == "quickfix" and action["title"], action
+            diagnostic, = action["diagnostics"]
+            assert diagnostic in diagnostics
+            change, = action["edit"]["documentChanges"]
+            assert change["textDocument"] == {"uri": uri, "version": version}, change
+            results.append(sorted((e["newText"], e["range"]) for e in change["edits"]))
+        return sorted(results)
+
+    prefix = 'main() { _="π🙂"; _='
+    src = 'word() str!empty: "ab"\r\n' + prefix + 'word()[0] }\r\n'
+    indexed = c.edit("Open", src, 4)
+    assert [d["code"] for d in indexed] == ["E112"], indexed
+    col = units(prefix)
+    group = [[("(", span(1, col, col)), ("?)", span(1, col + 6, col + 6))]]
+    assert fixes(URI, 4, indexed, only=["quickfix"]) == group
+    assert not fixes(URI, 4, indexed, only=["source.fixAll"])
+    assert not fixes(URI, 4, indexed, only=["quickfix", None])
+
+    other = "file:///tmp/other/qq%20editor.qq"
+    shared = c.edit("Open", 'send()!busy { puts("retry"); fail closed }\n', 8, other)
+    assert {d["code"] for d in shared} == {"E104", "E105"}, shared
+    at = span(0, 11, 11)
+    assert fixes(other, 8, shared) == [[(" uses io", at)], [("|closed", at)]]
+    c.send("textDocument/didChange", {"textDocument": {"uri": URI, "version": 3},
+                                      "contentChanges": [{"text": "main(): _=0"}]})
+    assert fixes(URI, 4, indexed) == group
+    assert not c.edit("Change", "import std/os\n" + src, 5)
+    assert not fixes(URI, 5, indexed)
+    assert not c.edit("Close", uri=other)
+    assert not c.edit("Close")
+
+
 def benchmark(c, n):
     src = "".join(f"f{i:04d}(x uint) uint: x+{i}\n" for i in range(800)) + "main(): _=f0001(1)\n"
     changed = src.replace("x+500", "x+900", 1)
@@ -194,13 +232,13 @@ def benchmark(c, n):
         print(json.dumps({"command": cmd, "requests": n, "median_ns": statistics.median(times)}))
 
 
-def run(qq, n):
+def run(qq, n, client=None, quickfix=False):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen([qq, "lsp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         try:
             c = Client(proc)
-            init = c.call("initialize", {"capabilities": {}})
+            init = c.call("initialize", {"capabilities": client or {}})
             version = init["serverInfo"]["version"]
             assert subprocess.check_output([qq, "--version"], text=True).strip() == f"qq {version}"
             for manifest in ("Cargo.toml", "selfhost/qq.toml"):
@@ -208,8 +246,14 @@ def run(qq, n):
             caps = init["capabilities"]
             assert caps["textDocumentSync"] == 1 and caps.get("positionEncoding", "utf-16") == "utf-16"
             c.send("initialized", {})
-            check(c)
-            print("LSP session checks passed", flush=True)
+            if quickfix:
+                assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"], caps
+                check_fixes(c)
+            else:
+                assert not caps.get("codeActionProvider"), caps
+            if client is None:
+                check(c)
+                print("LSP session checks passed", flush=True)
             if n:
                 benchmark(c, n)
             assert c.call("shutdown", None) is None
@@ -234,4 +278,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.n < 1:
         parser.error("choose at least one request")
-    run(args.qq.resolve(), args.n if args.bench else 0)
+    qq = args.qq.resolve()
+    literal = {"codeActionKind": {"valueSet": ["quickfix"]}}
+    actions = {"textDocument": {"codeAction": {"codeActionLiteralSupport": literal}}}
+    changes = {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+    run(qq, 0, actions)
+    run(qq, 0, changes)
+    run(qq, 0, {**actions, **changes}, quickfix=True)
+    run(qq, args.n if args.bench else 0)

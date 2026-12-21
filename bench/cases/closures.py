@@ -1,6 +1,261 @@
 from . import Case, ALL_RT_PROFILES, ALL_RT_INTERP_PROFILES
 
+_RECEIPT = """struct Receipt: n uint
+Receipt.close() uses io: print_u(n)
+"""
+_GENERIC = """struct Mark<T>: n uint
+mark<T>(x T) Mark<Mark<T>>: Mark<Mark<T>>{3}
+struct Box<T>: f T
+pack<T>(x T) Box<T>: Box<T>{x}
+"""
+_COUNTER = """mut seen=0
+struct Count: n uint
+Count.close() uses mem: seen+=n
+"""
+_IO_ERROR = ("closure performs undeclared effect(s): io",)
+
+def _io_limit(name, code, count=1):
+    return Case(name, "cap", "check", "err:E105", _RECEIPT + code,
+                must_contain=_IO_ERROR, min_count=count, selfhost_strict=True)
+
 CASES = [
+    Case(
+        "closure_alias_effect_once", "cap", "check", "err:E105",
+        _RECEIPT + """take(f Fn() uint) uint: f()
+main() uses io:
+ n=7
+ p=|| { r=Receipt{n}; n }
+ q=|| p()
+ r=|| q()
+ _=take(r)
+""", must_contain=_IO_ERROR, must_not_contain_re=r"(?s)error\[E105\].*error\[E105\]", selfhost_strict=True,
+    ),
+    _io_limit("closure_generic_invoke", """_call<T>(x T) uint: x()
+run<T>(x T) uint: _call(x)
+main() uses io:
+ n=7
+ f=|| { r=Receipt{n}; n }
+ _=run(f)
+"""),
+    Case(
+        "closure_generic_adapter_effect_once", "cap", "check", "err:E105",
+        _RECEIPT + """_call<T>(x T) uint: x()
+run<T>(x T) uint: _call(|| x())
+main() uses io:
+ n=7
+ _=run(|| { r=Receipt{n}; r.close(); n })
+""", must_contain=("function 'run",), must_not_contain_re=r"(?s)error\[E105\].*error\[E105\]", selfhost_strict=True,
+    ),
+    _io_limit("closure_generic_adapter", """pure_cb(f Fn() uint) uint: f()
+run<T>(x T) uint uses io:
+ a=|| x()
+ b=|| a()
+ pure_cb(b)
+main() uses io:
+ n=7
+ _=run(|| { r=Receipt{n}; n })
+"""),
+    _io_limit("closure_generic_slots", """take(f Fn() uint) uint: f()
+_run<A,B>(a A,b B) uint:
+ copy=b
+ take(copy)
+main() uses io:
+ n=7; m=5
+ p=|| { r=Receipt{n}; n }
+ q=|| m
+ _=_run(b=p,a=q)
+"""),
+    _io_limit("closure_generic_return", """id<T>(x T) T: x
+relay<T>(x T): id(x)
+pure<T>(x T) Fn() uint { return id(x) }
+take(f Fn() uint) uint: f()
+main() uses io:
+ a=7; b=3
+ p=|| { r=Receipt{a}; a }
+ x=relay(id(p))
+ _=take(x)
+ _=pure(|| { r=Receipt{b}; b })
+""", count=2),
+    Case(
+        "closure_generic_cleanup", "cap", "run", "pass",
+        _COUNTER + """id<T>(x T) T: x
+_skip<T>(x T) uint: 2
+_call<T>(x T) uint: x()
+_relay<T>(x T) uint: _call(x)
+quiet() uint:
+ n=7
+ p=|| { c=Count{n}; n }
+ _skip(|| p())+_skip(|| { c=Count{n}; n })+_relay(|| n)
+main() uses mem:
+ assert(quiet()==11 && seen==0)
+ n=5
+ p=|| { c=Count{n}; n }
+ assert(_relay(p)==5 && seen==5)
+ alias=id(id(p))
+ assert(seen==5 && alias()==5 && seen==10)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_join", """take(f Fn(uint) uint) uint: f(4)
+main() uses io:
+ a=7; b=3
+ loud=|x uint| { r=Receipt{a}; x }
+ quiet=|x uint| x+b
+ choice=if b==3: quiet else: loud
+ copy=choice
+ _=take(copy)
+"""),
+    Case(
+        "closure_alias_join_mismatch", "cap", "check", "err:E116",
+        _COUNTER + _RECEIPT + """main() uses io mem:
+ a=7; b=3
+ count=|x uint| { r=Count{a}; x }
+ loud=|x uint| { r=Receipt{b}; x }
+ choice=if a==7: count else: loud
+ _=choice
+ _=later()
+later(): 3
+""", must_contain=("incompatible branch types",), must_not_contain_re=r"(?s)error\[E116\].*error\[E116\]", selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_nested_hint", """main() uses io:
+ a=7; b=3
+ quiet=|x uint| x+b
+ loud=|x uint| { r=Receipt{a}; x }
+ choice=if b==3: quiet else: if a==7: loud else: |x uint| { r=Receipt{b}; x }
+ _=choice
+"""),
+    Case(
+        "closure_alias_join_ok", "cap", "run", "pass",
+        _COUNTER + """take(f Fn(uint) uint uses mem) uint uses mem: f(4)
+main() uses mem:
+ a=7; b=11; c=3
+ count=|x uint| { r=Count{a}; x }
+ quiet=|x uint| x+c
+ slot=if c==0: count else: if b==11: quiet else: |x uint| { r=Count{a}; x }
+ slot=match c { 3: |x uint| { r=Count{b}; x }; _: count }
+ copy=slot
+ wrap=|x uint| copy(x)
+ assert(take(wrap)==4 && seen==11 && quiet(4)==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_generic_anchor", _GENERIC + """sample<T>(box Box<T>, f T): _=f
+main() uses io:
+ a=7; b=11; c=3; d=2
+ box Box<Fn() uint>={|| c}
+ p=|| { r=Receipt{a}; a }
+ sample(box,p)
+ sample(box,|| { r=Receipt{b}; b })
+ m Mark<Mark<Fn() uint>>=mark(|| { r=Receipt{c}; c })
+ q=|| { r=Receipt{d}; d }
+ narrow Box<Fn() uint>=pack(q)
+""", count=4),
+    Case(
+        "closure_alias_generic_slots_ok", "cap", "check", "pass",
+        _RECEIPT + _GENERIC + """pair<T>(x T,y T) uint uses io: x()+y()
+both<U,V>(x U,y V) uint uses io: x()+y()
+nest<T>(x T) Box<Box<T>>: Box<Box<T>>{pack(x)}
+main() uses io:
+ a=7; b=11
+ p=|| { r=Receipt{a}; a }
+ q=|| { r=Receipt{b}; b }
+ wide Box<Fn() uint uses io>=pack(p)
+ wrapped Box<Box<Fn() uint uses io>>=nest(q)
+ _=pair(p,q)
+ _=mark(p)
+ m Mark<Mark<Fn() uint>>=mark(|| a+1)
+ _=both(|| a+3,|| { r=Receipt{b}; b })
+""", selfhost_strict=True,
+    ),
+    Case(
+        "closure_alias_unbound", "cap", "check", "err:E116",
+        _COUNTER + """struct Log: n uint
+Log.close() uses io: print_u(n)
+ignore<T>(v T): _=v
+main() void uses mem io:
+ a=7; b=11
+ p=|| { r=Count{a}; a }
+ q=|| { r=Log{b}; b }
+ _=if a==7: p else: q
+ ignore(match b { 11: q; _: p })
+""", must_contain=("incompatible branch types",), min_count=2, selfhost_strict=True,
+    ),
+    Case(
+        "closure_alias_join_discard_ok", "cap", "check", "pass",
+        _COUNTER + """struct Log: n uint
+Log.close() uses io: print_u(n)
+main() void uses mem io:
+ a=7; b=11
+ p=|| { r=Count{a}; a }
+ q=|| { r=Log{b}; b }
+ _=if a==7 { if b==11: p else: q } else { p }
+ if a==7: p else: q
+""", selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_block", """take(f Fn(uint) uint) uint: f(4)
+main() uses io:
+ a=7
+ loud=|x uint| { r=Receipt{a}; x }
+ choice=trust { copy=loud; copy }
+ _=take(choice)
+"""),
+    Case(
+        "closure_alias_block_ok", "cap", "check", "pass",
+        _RECEIPT + """main() uses io:
+ a=7; b=11
+ slot=|x uint| { r=Receipt{a}; x }
+ slot=trust { |x uint| { r=Receipt{b}; x } }
+ _=slot(4)
+""", selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_rebind", """take(f Fn(uint) uint) uint: f(4)
+main() uses io:
+ a=7; b=3
+ cb=|x uint| { r=Receipt{a}; x }
+ slot=|x uint| x+b
+ slot=cb
+ alias=slot
+ _=take(alias)
+"""),
+    Case(
+        "closure_alias_rebind_ok", "cap", "run", "pass",
+        _COUNTER + """take(f Fn(uint) uint uses mem) uint uses mem: f(4)
+main() uses mem:
+ a=7; b=3
+ cb=|x uint| { r=Count{a}; x }
+ slot=|x uint| { r=Count{b}; x }
+ slot=cb
+ alias=slot
+ assert(take(alias)==4 && seen==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _io_limit("closure_alias_cleanup", """take<T>(other T,f Fn(uint) uint) uint: f(4)
+main() uses io:
+ a=7; b=3
+ cb=|x uint| { r=Receipt{a}; x }
+ alias=cb
+ other=|x uint| x+b
+ _=take(other,alias)
+"""),
+    _io_limit("closure_alias_field", """struct Box<T>: value T
+main() uses io:
+ a=7
+ cb=|x uint| { r=Receipt{a}; x }
+ _=Box<Fn(uint) uint>{cb}
+"""),
+    Case(
+        "closure_alias_contexts", "cap", "run", "pass",
+        """mut seen=0
+struct Receipt: n uint
+Receipt.close() uses mem: seen+=n
+take<T>(other T,f Fn(uint) uint) uint: f(4)
+allow(f Fn(uint) uint uses mem) uint uses mem: f(4)
+main() uses mem:
+ a=7; b=3
+ cb=|x uint| { r=Receipt{a}; x }
+ alias=cb
+ other=|x uint| x+b
+ assert(take(alias,other)==7 && allow(alias)==4 && seen==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "call_const_capture", "temporal", "check", "err:E114",
         """struct W: cb Fn() void

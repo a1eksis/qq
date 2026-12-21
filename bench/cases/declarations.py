@@ -19,6 +19,11 @@ main():
  assert(pair(left[..],right[..])==6)
  assert(generic<uint>(left[..],right[..])==5)
  assert(one(left[..])==2)
+ join=|x,y []uint| {
+  size=|v []uint| v.len
+  size(x)*10+size(y)
+ }
+ assert(join(left[..],right[..])==23)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

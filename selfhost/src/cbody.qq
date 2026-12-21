@@ -107,15 +107,43 @@ _emit_discard(g *CGen, eid uint):
  m = g.eb.len; emit_expr(g, eid)
  if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
 
+_writes(g *CGen, s, n, ty uint) bool:
+ if n==0: return false
+ st=g.sm.ctx.stmts[g.sm.ctx.ids[s+n-1]]
+ st.kind==SK_EXPR && g.sm.einfo[st.a].ty==ty && !drop_plan.has_temp(g.sm, st.a)
+
+_if_writes(g *CGen, id, ty uint) bool:
+ d=g.sm.ctx.ifs[id]
+ for i..d.el_n:
+  el=g.sm.ctx.elifs[d.el_s+i]
+  if !_writes(g,el.b_s,el.b_n,ty): return false
+ _writes(g,d.th_s,d.th_n,ty) && _writes(g,d.eb_s,d.eb_n,ty)
+
+emit_branch(g *CGen, eid, rk, rid, ty uint) uses alloc mem:
+ e = g.sm.ctx.exprs[eid]
+ if rk != 0:
+  w(g, cty(g, ty)); wb(g, ' '); w_rvar(g, rk, rid)
+  // Keep the default on paths without a guaranteed result, including partial matches.
+  if rk != 1 || e.kind != EK_IF || !_if_writes(g, e.a, ty): w(g, "={0}")
+  w(g, ";\n")
+ if e.kind == EK_IF: emit_if_val(g, e.a, rk, rid, ty)
+ elif e.kind == EK_MATCH: emit_match_val(g, e.a, e.b, e.c, rk, rid, ty)
+ else: emit_block_val(g, e.a, e.b, rk, rid, ty)
+
+_emit_local(g *CGen, eid, lid, ty uint):
+ // Write branch results into a fresh destination before registering cleanup.
+ if eid == NO { w(g, cty(g, ty)); wb(g, ' '); w_lv(g, lid); w(g, "={0};\n") }
+ elif (g.sm.ctx.exprs[eid].kind in EK_IF, EK_MATCH, EK_TRUST) && g.sm.einfo[eid].ty == ty && g.sm.ty_size(ty) > 16 && !drop_plan.has_temp(g.sm, eid):
+  emit_branch(g, eid, 1, lid, ty)
+ else:
+  m = g.eb.len; emit_coerce(g, eid, ty)
+  w(g, cty(g, ty)); wb(g, ' '); w_lv(g, lid); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ push_imp(g, lid, eid != NO)
+
 emit_stmt(g *CGen, sid uint) uses alloc mem:
  st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
  if k == SK_EXPR { _emit_discard(g, st.a); return }
- if k == SK_DECL:
-  if st.b != NO:
-   m = g.eb.len; emit_coerce(g, st.b, si.var_ty)
-   w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  else { w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); w(g, "={0};\n") }
-  push_imp(g, si.var_id, st.b != NO); return
+ if k == SK_DECL { _emit_local(g, st.b, si.var_id, si.var_ty); return }
  if k == SK_ASSIGN { _emit_assign(g, sid, st, si); return }
  if k == SK_INCDEC:
   tt = g.sm.einfo[st.a].ty; t = g.sm.tys[tt]
@@ -200,10 +228,7 @@ _pin_lval_eb(g *CGen, eid, tt uint):
 _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
  if te.kind == EK_IDENT && te.s == "_" { _emit_discard(g, st.c); return }
- if si.is_new:
-  m = g.eb.len; emit_coerce(g, st.c, si.var_ty)
-  w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  push_imp(g, si.var_id, true); return
+ if si.is_new { _emit_local(g, st.c, si.var_id, si.var_ty); return }
  tt = g.sm.einfo[st.a].ty
  if g.sm.ty_size(tt) == 0:
   if !is_pure_expr(g, st.a) { m = g.eb.len; emit_expr(g, st.a); if g.eb.len > m { w(g, "(void)("); eb_flush(g, m); w(g, ");\n") } }

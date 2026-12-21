@@ -17,6 +17,12 @@ impl State {
     // A join must retain the incoming address on paths that never rebind the parameter.
     pub(super) fn seed_pointer_param(&mut self, v: VarId) { self.pointers.push((v, ADDRESS, v, None)); }
 
+    // Only a whole-object address preserves field numbers at the destination.
+    pub(super) fn pointer_targets(&self, v: VarId) -> impl Iterator<Item = (VarId, bool)> {
+        self.pointers.iter().filter_map(move |&(src, k, root, ref via)|
+            (src == v && k >= ADDRESS && root != v).then_some((root, k == ADDRESS && via.is_none())))
+    }
+
     fn store_pointers(&mut self, places: &[Place], size: usize, inputs: &[Place]) {
         // Only a definite write replaces the old facts. An alias may select either branch.
         if let Some(&(vid, off, _)) = places.first()
@@ -34,7 +40,7 @@ impl State {
 }
 
 impl Checker<'_> {
-    fn single_body<'a>(&self, arena: &'a Arena, f: FnId) -> Option<&'a Stmt> {
+    pub(super) fn single_body<'a>(&self, arena: &'a Arena, f: FnId) -> Option<&'a Stmt> {
         let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
         if *fid != f || !req.is_empty() || !ens.is_empty() || body.len() != 1 { return None; }
         Some(arena.get_stmt(body[0]).0)
@@ -336,7 +342,6 @@ impl Checker<'_> {
         }
         st.store_pointers(&[(vid, 0, None)], usize::MAX, &input);
     }
-
 
     // A setter with a single assignment writes the projected field in the caller.
     pub(super) fn apply_setter(&self, arena: &Arena, id: ExprId, f: FnId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {

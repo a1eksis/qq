@@ -165,7 +165,7 @@ fn print_usage() {
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
            qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
-           qq test [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
+           qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k substr] [files...]\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"
     );
@@ -194,6 +194,12 @@ fn parse_stack_limit(args: &[String], i: &mut usize, cmd: &str) -> Result<u64, S
     args[*i].parse::<u64>().map_err(|_| format!("qq {cmd}: invalid --stack-limit '{}' (expected unsigned bytes)", args[*i]))
 }
 
+fn parse_target(args: &[String], i: &mut usize, cmd: &str) -> Result<Target, String> {
+    let Some(name) = args.get(*i + 1) else { return Err(format!("qqc {cmd}: missing value for {}", args[*i])); };
+    *i += 1;
+    Target::parse(name).ok_or_else(|| format!("qqc {cmd}: unknown target '{name}'"))
+}
+
 fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<BuildFlags, String> {
     let mut f = BuildFlags {
         target: Target::Native, opt: "2".into(), opt_explicit: false, mir_opt: true,
@@ -207,14 +213,7 @@ fn parse_build_flags(args: &[String], allow_out: bool, cmd: &str) -> Result<Buil
                 f.prog_args = args[i + 1..].to_vec();
                 break;
             }
-            "--target" | "-t" => {
-                if i + 1 >= args.len() {
-                    return Err(format!("qqc {cmd}: missing value for {}", args[i]));
-                }
-                i += 1;
-                f.target = Target::parse(&args[i])
-                    .ok_or_else(|| format!("qqc {cmd}: unknown target '{}'", args[i]))?;
-            }
+            "--target" | "-t" => f.target = parse_target(args, &mut i, cmd)?,
             "-o" if allow_out => {
                 if i + 1 >= args.len() {
                     return Err(format!("qqc {cmd}: missing value for -o"));

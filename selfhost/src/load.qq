@@ -61,7 +61,7 @@ _has_dir(dirs const *Vec<str>, d str) bool:
 
 discover_manifest(sp *Pool, start str, win bool=false) Manifest uses alloc mem io:
  dir = sp.dup(start)
- for _..32:
+ while true:
   cand = join_raw(sp, dir, "qq.toml")
   k = fs.path_kind(cand)
   if k == fs.PK_LINK: return Manifest{err=join2(sp,"qqc: symlinked manifest rejected: ", cand)}
@@ -73,7 +73,11 @@ discover_manifest(sp *Pool, start str, win bool=false) Manifest uses alloc mem i
     free_str(text)
     if m.found || m.err.len>0: return m
    else: return Manifest{err=join2(sp,"qqc: cannot read ", cand)}
-  if dir in "/", ".": break
+  // Walk past the working directory only after checking relative names as written.
+  if dir in ".",".." || str.ends_with(dir,"/..") || (win && dir.len==3 && source_path.has_drive(dir) && dir[2]=='.'):
+   dir = pkg_cache.canon(sp, dir)
+   if dir.len == 0: break
+   win = source_path.volume(dir) != 0
   nd = source_path.parent(dir,win)
   if nd == dir: break
   dir = nd
@@ -134,8 +138,11 @@ find_trusted_std_dir(sp *Pool) str uses alloc mem io:
  if ep = os.env("QQ_STD"):
   // An explicit QQ_STD may name a linked install. Keep local discovery and manifest rules separate.
   kind = fs.path_kind(ep)
-  if kind == fs.PK_DIR: return source_path.standard_dir(sp,ep)
-  if kind == fs.PK_LINK:
+  if kind in fs.PK_DIR, fs.PK_LINK:
+   if kind == fs.PK_DIR:
+    // A trailing slash or /. can hide a final link until normalization.
+    path = source_path.standard_dir(sp,ep)
+    if path == ep || fs.is_dir(path): return path
    dir = pkg_cache.canon(sp, ep)
    if dir.len > 0 && fs.is_dir(dir): return dir
  if os.argc() > 0:
@@ -404,9 +411,7 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
   if ar.st!=_ST_OK:
    if ar.st==_ST_NONE: _=load_error(ctx,join2(&lsp,"qqc: cannot read ",np0))
    ok=false; break
-  c0=ar.canon
-  ist0 = c0.len > 0 && path_within(c0, sdir_c)
-  q.push(QMod{path=np0 canon=c0 pkg_root=if ist0: sdir else: "" pkg_canon=if ist0: sdir_c else: "" pkg_idx=NO in_std=ist0})
+  q.push(QMod{path=np0 canon=ar.canon pkg_idx=NO})
  qi = 0
  while qi < q.len && ok:
   cur = q[qi]; qi++; np = cur.path
@@ -414,6 +419,8 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
   canon = cur.canon
   if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
   sc.seen.set(np,count); sc.seen.set(canon,count)
+  // An SDK module reached through a project path still resolves its own dependencies in the SDK.
+  if !cur.in_std && cur.pkg_idx == NO: cur.in_std = path_within(canon, sdir_c)
   logical = if win: source_path.logical(&lsp,np,true) else: np
   cdir = source_path.parent(logical,win)
   mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(logical)

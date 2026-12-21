@@ -1,7 +1,7 @@
 /// Semantic checker driver, lexical scope context, and statement checking.
 
 import ast.*; import safety_util.*; import tys.*
-struct ScopeVar: name str, ty, lid, depth uint, is_const bool
+struct ScopeVar: name str, ty, lid, depth uint, is_const bool, origin word
 struct WithVar: lid, sid, depth uint, is_ptr bool
 struct CgEdge: caller, next uint
 struct EffEdge: callee, next uint, in_trust, drop bool
@@ -17,11 +17,12 @@ struct FnCtx:
  raised Vec<str>
  eff, decl_eff, drop_eff, loop_d uint
  sole_write bool
- report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, peer_tail, in_probe, warn_leaks bool
- ret_lid uint
+ report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
+ ret_lid, tail_mode uint // Peer inference and an enclosing handler follow the block result.
  cg_head, eff_head Vec<uint>
  cg_edges Vec<CgEdge>
  eff_edges Vec<EffEdge>
+ closure_pairs Vec<closure.Rebind>; forwards Vec<closure.Flow>
  edge_seen map.U64Map
 
 FnCtx.push_scope(): depth++
@@ -50,16 +51,16 @@ FnCtx.record_call(callee uint,drop bool=false) uses alloc:
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
- next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false; peer_tail = false
+ next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false; tail_mode = 0
  raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false
 
-FnCtx.close() uses alloc { scopes.close(); withs.close(); raised.close(); cg_head.close(); cg_edges.close(); eff_head.close(); eff_edges.close(); edge_seen.close() }
+
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
 
 check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*Vec<ownership.Flow> = none) uses alloc mem io:
- coll.reg_mods(sm); coll.reg_shells(sm); coll.resolve_aliases(sm)
+ sm.origins.clear(); sm.closure_tails.clear(); coll.reg_mods(sm); coll.reg_shells(sm); coll.resolve_aliases(sm)
  pending = layout.resolve(sm)
  _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
  _=coll.step_consts(sm, true); coll.reg_vals_fns(sm); imports.validate_imports(sm); sm.sync_tables()
@@ -90,10 +91,10 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
      if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
    drop_plan.materialize_bodies(fc.sm)
   // Automatic cleanup can add effects. Emit one complete repair per function.
+  closure.resolve_bounds(&fc)
   for fi2..fc.sm.fns.len: _report_miss_eff(fc.sm, fi2)
   if valid:
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
- saw_diag.close(); fc.close()
 
 resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
  sm = fc.sm; use cfs = vec.new<uint>()
@@ -248,13 +249,9 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  t
 _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  fp = &sm.fns[fid]
- if fp.is_priv:
-  miss = fp.inf_eff & (fp.closure_forbid as uint)
-  if miss != 0: closure.report_effects(sm.ctx, fp.file, fp.line, fp.col, miss)
-  return
+ if fp.is_priv { closure.report_effects(sm.ctx, fp); return }
  if fp.is_test: return
- ec = if fp.is_mono && fp.sub_n > 0: fp.inf_eff & (~fp.drop_eff) else: fp.inf_eff
- miss = (ec & (~fp.decl_eff)) & EFF_ENF
+ miss = (decl_required(fp) & (~fp.decl_eff)) & EFF_ENF
  if miss == 0: return
  f = *fp
  if drop_plan.is_helper(sm, fid): return
@@ -272,12 +269,14 @@ _check_fn(fc *FnCtx, fid uint) bool:
  f = sm.fns[fid]
  fc._reset(fid, f.module, f.recv, f.sub_s, f.sub_n, true); fc.decl_eff = f.decl_eff; fc.cap_s = f.cap_s; fc.cap_n = f.cap_n
  for i..f.par_n:
-  pr = sm.fparams[f.par_s + i]; lid = fc.define(pr.name, pr.ty)
+  pr = sm.fparams[f.par_s + i]; lid = fc.define(pr.name,pr.ty)
+  if pr.origin!=0: closure.bind_param(fc, pr.origin)
   if pr.use_fields { sid = sm.struct_of(pr.ty); if sid != NO: fc.withs.push(WithVar{=lid sid is_ptr=sm.is_ptr(pr.ty)}) }
  for i..f.req_n: _=check_cond(fc, sm.ctx.ids[f.req_s + i])
  before = sm.ctx.errs; fc.in_inf_ret_tail = f.ret_inf
  tail = check_block(fc, f.body_s, f.body_n, if f.ret_inf || f.ret == T_VOID: NO else: f.ret)
  fc.in_inf_ret_tail = false; chg = false
+ closure.return_flow(fc, tail)
  if f.ret_inf:
   if tail==T_VOID && !fc.value_return && infer.void_tail(sm.ctx,f.body_s,f.body_n): sm.fns[fid].settled_void=true
   if tail != T_VOID && tail != T_ERR: merge_inf_ret(fc, tail, f.body_s, f.body_n, f.file, f.line, f.col)
@@ -309,19 +308,20 @@ check_trust(fc *FnCtx, s, n, tail_exp uint, is_arena bool) uint uses alloc mem i
  fc.eff = pe | (fc.eff & (~EFF_MEM)); fc.in_trust = pt; res
 
 check_block(fc *FnCtx, s uint, n uint, tail_exp uint) uint uses alloc mem io:
- sw = fc.withs.len; si = fc.in_inf_ret_tail; sp = fc.peer_tail; last = T_VOID
+ sw = fc.withs.len; si = fc.in_inf_ret_tail; saved = fc.tail_mode; last = T_VOID
  for i..n:
   it = i + 1 == n; fc.in_inf_ret_tail = si && it
-  fc.peer_tail = it && (sp || tail_exp==NO)
+  fc.tail_mode = if !it: 0 elif tail_exp==NO: saved | cexpr.MODE_PEER else: saved
   last = check_stmt(fc, fc.sm.ctx.ids[s + i], if it: tail_exp else: NO)
- fc.in_inf_ret_tail = si; fc.peer_tail = sp; fc.withs.len = sw; last
+  if it && (si || tail_exp!=NO || fc.discard_tail) && fc.sm.tys[last].kind==K_CLOSURE: closure.save_tail(fc,fc.sm.ctx.ids[s+i],last,tail_exp==NO)
+ fc.in_inf_ret_tail = si; fc.tail_mode = saved; fc.withs.len = sw; last
 
 check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.stmts[sid].kind
+ if (fc.tail_mode & cexpr.MODE_CAUGHT)!=0 && !(k in SK_EXPR, SK_IF, SK_MATCH, SK_TRUST): fc.tail_mode &= ~cexpr.MODE_CAUGHT
  if k == SK_EXPR:
-  sa = ctx.stmts[sid].a
-  discard=fc.discard_tail || (tail_exp==NO && !fc.in_inf_ret_tail)
-  t=cexpr.check_expr_m(fc,sa,tail_exp,if discard: 8 elif fc.peer_tail: cexpr.MODE_PEER else: 0)
+  sa = ctx.stmts[sid].a; discard=fc.discard_tail || (tail_exp==NO && !fc.in_inf_ret_tail)
+  t=cexpr.check_expr_m(fc,sa,tail_exp,if discard: 8 | (fc.tail_mode & cexpr.MODE_CAUGHT) else: fc.tail_mode)
   // Coerce here only when the enclosing block needs the converted type to join arms.
   if tail_exp != NO && t != T_VOID && t != T_ERR && t != tail_exp:
    sm = fc.sm; tin = sm.unwrap_opts(tail_exp)
@@ -335,7 +335,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_DECL:
   vt = mono.resolve_ty(fc.sm, fc.module, st.a, fc.sub_s, fc.sub_n, st.file, st.line, st.col, fc.report)
   if vt == T_VOID && fc.report: err_code(ctx, "E116", st.file, st.line, st.col, "local cannot have type void")
-  if st.b != NO { et = cexpr.check_expr(fc, st.b, vt); _=ccall.check_iface_box(fc, st.b, et, vt, st.file, st.line, st.col) }
+  if st.b != NO: ccall.check_initializer(fc, st.b, vt, st.file, st.line, st.col)
   elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
   vid = fc.define(st.s, vt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = vt; return T_VOID
  if k == SK_ASSIGN { _check_assign(fc, sid, st); return T_VOID }
@@ -356,19 +356,16 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_WHILE:
   ct = check_cond(fc, st.a, st.s); fc.push_scope()
   if st.flag { bt = fc.sm.unwrap_opt(ct); vid = fc.define(st.s, bt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = bt }
-  hit = _check_loop(fc, st, st.b, st.c); cond = ctx.exprs[st.a]
-  fc.sm.sinfo[sid].flag = cond.kind == EK_BOOL && cond.flag && !hit; return T_VOID
- if k == SK_FOR_RANGE:
-  _=cexpr.check_expr(fc, st.a, T_U64); _=cexpr.check_expr(fc, st.b, T_U64); fc.push_scope()
-  vid = fc.define_c(st.s, T_U64, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = T_U64
-  _=_check_loop(fc, st, st.c, st.d); return T_VOID
- if k == SK_FOR_ITER:
-  it = cexpr.check_expr(fc, st.a, NO); et = fc.sm.vec_buf_elem(it); if et == NO: et = fc.sm.elem_ty(it)
-  if et == NO: et = T_U64
-  fc.push_scope()
-  if st.flag { v2 = fc.define_c(st.s2, T_U64, true); fc.sm.sinfo[sid].var2_id = v2 }
+  hit = _check_loop(fc, st, st.b, st.c); cond = ctx.exprs[st.a]; fc.sm.sinfo[sid].flag = cond.kind == EK_BOOL && cond.flag && !hit; return T_VOID
+ if k in SK_FOR_RANGE, SK_FOR_ITER:
+  et = T_U64
+  if k == SK_FOR_RANGE { numeric.check_bound(fc, st.a, "range bound"); numeric.check_bound(fc, st.b, "range bound") }
+  else:
+   before = ctx.errs; it = cexpr.check_expr(fc, st.a, NO); et = fc.sm.vec_buf_elem(it); if et == NO && !fc.sm.is_ptr(it): et = fc.sm.elem_ty(it)
+   if et == NO { if fc.report && it != T_ERR && ctx.errs == before { e = ctx.exprs[st.a]; suggest.typed(fc.sm, "E116", e.file, e.line, e.col, "cannot iterate over value of type", it) }; et = infer.projection(fc, it) }
+  fc.push_scope(); if k == SK_FOR_ITER && st.flag { v2 = fc.define_c(st.s2, T_U64, true); fc.sm.sinfo[sid].var2_id = v2 }
   vid = fc.define_c(st.s, et, true); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = et
-  if st.b != NO: _=check_cond(fc, st.b)
+  if k == SK_FOR_ITER && st.b != NO: _=check_cond(fc, st.b)
   _=_check_loop(fc, st, st.c, st.d); return T_VOID
  if k == SK_TRUST: return check_trust(fc, st.a, st.b, tail_exp, st.flag)
  if k == SK_MATCH: return check_match(fc, st.a, st.b, st.c, tail_exp, false)
@@ -399,6 +396,7 @@ _check_ret(fc *FnCtx, sid, eid uint):
  fc.value_return=true
  exp = if f.ret_inf: NO else: f.ret
  vt = cexpr.check_expr(fc, eid, exp); ex = fc.sm.ctx.exprs[eid]
+ closure.return_flow(fc, vt, eid)
  if exp != NO: _=ccall.check_iface_box(fc, eid, vt, exp, ex.file, ex.line, ex.col)
  if fc.report && f.ret_inf && vt == T_VOID && fc.empty_return == NO && !expr_exits(fc.sm, eid, false): fc.empty_return = sid
  if f.ret_inf && vt != T_ERR: merge_inf_ret_e(fc, vt, eid, ex.file, ex.line, ex.col)
@@ -449,18 +447,18 @@ _check_assign(fc *FnCtx, sid uint, st Stmt):
      return
     vt = cexpr.check_expr(fc, st.c, NO)
     if vt == T_VOID: vt = infer.value_error(fc, st.c)
-    lid = fc.define(te.s, vt)
+    lid = closure.define_local(fc, te.s, vt, st.c)
     fc.sm.einfo[st.a].ty = vt; fc.sm.einfo[st.a].rk = RK_LOCAL; fc.sm.einfo[st.a].r1 = lid
     fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = vt; fc.sm.sinfo[sid].is_new = true
     return
   fc.sm.einfo[st.a].ty = tt
   check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
-  safety_chk.check_assign_rhs(fc, tt, st.b, st.c, st.file, st.line, st.col)
+  safety_chk.check_assign_rhs(fc, tt, &st)
   return
  tt = cexpr.check_expr(fc, st.a, NO); safety_chk.check_std_field_write(fc, st.a)
  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
  if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
- safety_chk.check_assign_rhs(fc, tt, st.b, st.c, st.file, st.line, st.col)
+ safety_chk.check_assign_rhs(fc, tt, &st)
 
 check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
  d = fc.sm.ctx.ifs[id]; ct = check_cond(fc, d.cond, d.bind, tail_exp)

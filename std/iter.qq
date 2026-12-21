@@ -1,0 +1,58 @@
+/// Read-only chunks and sliding windows without allocation.
+/// After `import std/iter`, create `c=iter.chunks(data,3)` and loop with `while c.next() as part:`.
+
+/// Consume each view before advancing the cursor.
+struct Slices<T>: src const []T,pos,width uint,sliding bool
+
+/// Yield non-overlapping slices, including a short tail. Zero width yields none.
+chunks<T>(src const []T,width uint) Slices<T>: Slices<T>{=src width}
+
+/// Yield full sliding windows one item apart. Zero width yields none.
+windows<T>(src const []T,width uint) Slices<T>: Slices<T>{=src width sliding=true}
+
+/// Borrow the next slice. The cursor stays exhausted after returning none.
+Slices<T>.next() ?const []T:
+ if width==0||pos>=src.len: return none
+ left=src.len-pos
+ if sliding&&left<width: return none
+ n=if width<left: width else: left
+ lo=pos
+ hi=lo+n
+ pos=if sliding: lo+1 else: hi
+ // A named slice lets AArch64 write the optional result directly.
+ view=src[lo..hi]
+ view
+
+test "chunks keep a short final slice":
+ c=chunks("abcdefg",3)
+ sizes=0;offset=0
+ while c.next() as part:
+  assert(part=="abcdefg"[offset..offset+part.len])
+  offset+=part.len
+  sizes=10*sizes+part.len
+ assert(sizes==331&&c.next()==none)
+
+test "windows advance one item and omit incomplete tails":
+ a=[3,8,9,14]
+ w=windows(a,2)
+ total=0;count=0
+ while w.next() as pair:
+  count++
+  total+=pair[1]-pair[0]
+ assert(count==3&&total==11&&w.next()==none)
+
+test "empty, zero and oversized widths":
+ a=[1,2]
+ for width in [0,1,2,3,0xffff_ffff_ffff_ffff]:
+  c=chunks(a,width)
+  n=0;total=0
+  while c.next() as part {n++;total+=part.len}
+  assert(n==(if width==0: 0 elif width==1: 2 else: 1))
+  assert(total==(if width==0: 0 else: 2))
+  w=windows(a,width)
+  count=0
+  while w.next() as window {assert(window.len==width);count++}
+  assert(count==(if 0<width<=2: 3-width else: 0))
+ empty=chunks(a[..0],1)
+ no_windows=windows(a[..0],1)
+ assert(empty.next()==none&&no_windows.next()==none)

@@ -189,7 +189,7 @@ pub(super) struct SCtx {
     pub fn_has_mem: bool,
     pub skip_send: bool,
     pub loops: Vec<LoopEdges>,
-    pub iter_owners: Vec<(VarId, Option<TyId>)>,
+    pub iter_owners: Vec<(IndexRoot, Option<TyId>)>,
     pub match_owners: Vec<VarId>,
     pub index_roots: Vec<IndexRoot>,
     pub cleanups: Vec<Vec<super::safety_defer::Cleanup>>,
@@ -263,14 +263,12 @@ impl Checker<'_> {
     pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot, skip: Option<VarId>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
         let via = arg.map(|a| a.0);
         if sc.match_owners.contains(&owner) { self.emit_e123(sc, ExprId(key), span, "cannot move or mutate an owning payload through an enum pointer".into()); return; }
-        if sc.index_roots.iter().any(|&(v, slot)| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b)) {
+        let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b);
+        if sc.index_roots.iter().copied().any(conflict) {
             let on = sc.name_of(owner).to_string();
             self.emit_e132(sc, key, span, format!("cannot mutate '{on}' while computing an index or pointer offset"));
         }
-        if sc.iter_owners.iter().any(|&(root, copy)| root == owner && (via.is_none() || via != copy)) {
-            let on = sc.name_of(owner).to_string();
-            self.emit_e130(sc, key, span, format!("cannot mutate '{on}' while iterating over it"), None);
-        }
+        if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
         if st.borrows.is_empty() { return; }
         let sp = owner & SLICE_PARAM != 0;
         if sp && via.is_some_and(|t| self.copied_pointer(t)) { return; }
@@ -304,14 +302,23 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_via(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, (mut target, arg): (ExprId, Option<TyId>), key: u32, span: Span) {
         let assignment = key == target.0 | (1 << 30);
+        if assignment && !sc.iter_owners.is_empty() && !st.pointers.is_empty() && let Expr::Index { base, .. } = *arena.get_expr(target).0 {
+            self.check_iter_alias(arena, base, sc, st, key, span);
+        }
         if assignment { self.retire_split(sc, target); }
         if assignment && !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
         if !assignment && (matches!(arena.get_expr(target).0, Expr::Field { .. }) || self.pointer_alias(target, sc, st)) {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
-        // E132 pins direct storage. E130 also tracks indirect parameter views.
-        let index = if sc.index_roots.is_empty() { None } else { self.index_slot(arena, target, sc, st).map(|s| s.1) };
+        // A completed element store selects its container. Keep enclosing indices pinned.
+        let index = if sc.index_roots.is_empty() && sc.iter_owners.is_empty() { None } else {
+            let base = match arena.get_expr(target).0 {
+                Expr::Index { base, .. } if assignment && sc.index_roots.is_empty() => *base,
+                _ => target,
+            };
+            self.index_slot(arena, base, sc, st, sc.index_roots.is_empty()).map(|s| s.1)
+        };
         if !st.fields.is_empty() || st.param_views != 0 {
             let field = if assignment && matches!(arena.get_expr(target).0, Expr::Index { .. }) {
                 self.row_write(arena, target, sc, st).filter(|_| !sum.is_owning_ty(&self.types, self.expr_ty[target.0 as usize]))

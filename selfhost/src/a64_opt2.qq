@@ -5,7 +5,7 @@ import a64_gen.*; import a64_asm.*; import ast.*
 
 /// True if emitted code `sw..` / fixups `sf..` contains no call fixup or `bl`/`blr` branch.
 frameless_ok(a *Asm, sw, sf uint) bool:
- for i in sf..a.fixups.len { if a.fixups[i].kind <= FX_IMP && !a.fixups[i].tail: return false }
+ for i in sf..a.fixups.len { fx = a.fixups[i]; if fx.kind <= FX_IMP && !fx.tail && !(fx.kind == FX_RT && fx.a == 54): return false }
  for i in sw..a.words.len { w = a.words[i] as uint; if (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000: return false }
  true
 
@@ -424,7 +424,7 @@ _fp_retarget_ok(w, ds, db uint) bool:
 _fp_x_reused(wp *word, tp *uint, tot, idx, rn, db uint) bool:
  k = idx + 1; steps = 0
  trust:
-  while k < tot && steps < 48 { w = wp[k] as uint; if w == 0 { k++; continue }; if (tp[k >> 6] & (1 << (k & 63))) != 0 || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xffbffc1f) == 0xd61f0000: return false; if w == 0xd503201f { k++; continue }; if (w & 0x7fbffc00) == 0x1e270000 && ((w >> 5) & 31) == rn && (w >> 31) == db: return true; if peep_rw_reg(w, rn) != 0: return false; steps++; k++ }
+  while k < tot && steps < 120 { w = wp[k] as uint; if w == 0 { k++; continue }; if (tp[k >> 6] & (1 << (k & 63))) != 0 || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xff9ffc1f) == 0xd61f0000: return false; if w == 0xd503201f { k++; continue }; if (w & 0x7fbffc00) == 0x1e270000 && ((w >> 5) & 31) == rn && (w >> 31) == db: return true; if peep_rw_reg(w, rn) != 0: return false; steps++; k++ }
  false
 _fp_safe_virt(wp *word, tp *uint, tot, idx, dt, db uint) bool:
  k = idx + 1; steps = 0
@@ -453,10 +453,10 @@ peep_fp_opt(wp *word, tp *uint, tot, body, fp_bad uint, has_jtab, ret_x1 bool) b
   while i < tot:
    w = wp[i] as uint; if w == 0 { i++; continue }
    if sav_t != 0 && i == sav_t { gm = sav_gm; dm = sav_dm; avail_d = sav_av; for q..31 { g2d[q] = sg2d[q] }; for q..32 { d2d[q] = sd2d[q]; d2d_i[q] = NO }; sav_t = 0 }
-   elif (tp[i >> 6] & (1 << (i & 63))) != 0 || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xffbffc1f) == 0xd61f0000:
+   elif (tp[i >> 6] & (1 << (i & 63))) != 0 || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xff9ffc1f) == 0xd61f0000:
     if sav_t == 0 { for q..pf_n { if _fp_gpr_dead_d(wp, tp, tot, pf_idx[q] + 1, pf_reg[q] as uint, 0, ret_x1) { wp[pf_idx[q]] = 0; has_del = true } }; pf_n = 0 }
     gm = 0; dm = 0; avail_d = pool_d
-    if w == 0xd503201f || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xffbffc1f) == 0xd61f0000 { i++; continue }
+    if w == 0xd503201f || w == 0xd65f03c0 || (w & 0x7c000000) == 0x14000000 || (w & 0xff9ffc1f) == 0xd61f0000 { i++; continue }
    if w == 0xd503201f { i++; continue }
    if !has_jtab && (gm | dm) != 0 && (w & 0x1c000000) == 0x14000000:
     bt = _fp_cbr_tgt(w, i)
@@ -486,6 +486,7 @@ peep_fp_opt(wp *word, tp *uint, tot, body, fp_bad uint, has_jtab, ret_x1 bool) b
     i++; continue
    if (w & 0x7fbffc00) == 0x1e270000:
     db = w >> 31; dt = w & 31; rn = (w >> 5) & 31
+    if db != 0 && rn < 31 { j1 = i + 1; while j1 < tot && wp[j1] == 0 { j1++ }; if j1 < tot && (tp[j1 >> 6] & (1 << (j1 & 63))) == 0 && ((wp[j1] as uint) & 0xfffffc00) == 0x1e614000 && (((wp[j1] as uint) >> 5) & 31) == dt { db2 = (wp[j1] as uint) & 31; j2 = j1 + 1; while j2 < tot && wp[j2] == 0 { j2++ }; if j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && ((wp[j2] as uint) & 0xfffffc00) == 0x9e660000 && (((wp[j2] as uint) >> 5) & 31) == db2 { rd2 = (wp[j2] as uint) & 31; if rd2 < 31 && _fp_dead(wp, tp, tot, j2, db2) && (dt == db2 || _fp_dead(wp, tp, tot, j1, dt)) { wp[i] = (0xd2410000 | (rn << 5) | rd2) as word; wp[j1] = 0; wp[j2] = 0; has_del = true; gm &= ~(1 << rd2); i = j2 + 1; continue } } } }
     if rn < 31 && (gm & (1 << rn)) != 0 && ((g2d[rn] as uint) >> 5) == db { dk = (g2d[rn] as uint) & 31; if dt == dk { wp[i] = 0; has_del = true; i++; continue }; wp[i] = ((if db != 0: 0x1e604000 else: 0x1e204000) | (dk << 5) | dt) as word; gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, dt); d2d[dt] = ((db << 5) | dk) as byte; d2d_i[dt] = i; dm |= 1 << dt; i++; continue }
     if rn < 31 && dt < 8 && avail_d != 0 && _fp_x_reused(wp, tp, tot, i, rn, db) && _fp_safe_virt(wp, tp, tot, i, dt, db) { dk = ctz(avail_d); avail_d ^= 1 << dk; wp[i] = ((w & 0xffffffe0) | dk) as word; gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, dt); g2d[rn] = ((db << 5) | dk) as byte; gm |= 1 << rn; d2d[dt] = ((db << 5) | dk) as byte; d2d_i[dt] = NO; dm |= 1 << dt; i++; continue }
     gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, dt); if rn < 31 && (gm & (1 << rn)) == 0 { g2d[rn] = ((db << 5) | dt) as byte; gm |= 1 << rn }

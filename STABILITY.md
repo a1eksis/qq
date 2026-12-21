@@ -95,7 +95,8 @@ Look up one registered `E` code with three decimal digits. The compiler reads it
 - Envelope: `{"modules": [ModSig]}` where each `ModSig` has `"name": str`, optional `"file": str` (with `--lines`), and optional arrays `"consts"`, `"globals"`, `"enums"`, `"structs"`, and `"fns"`.
 - `"enums"` entries: `{"name": str, "variants": [str]}` plus optional `"tagged": true`, `"type_params": [str]`, `"payloads": [{"name": str, "fields": [{"name": str, "ty": str}]}]` (payload metadata is additive while `"variants"` stays a flat list of names), optional `"size": uint` / `"align": uint` (with `--layout`), and optional `"line": uint` (with `--lines`).
 - `"structs"` entries: `{"name": str}` plus optional `"packed": true`, `"type_params": [str]`, `"fields": [{"name": str, "ty": str, "offset"?: uint}]`, `"size": uint`, `"align": uint`, and `"line": uint`.
-- `"fns"` entries: `{"name": str}` (methods formatted as `"Recv.method"`) plus optional `"type_params": [str]`, `"params": [{"name": str, "ty": str, "use"?: true}]` (receiver type params listed before method type params), `"ret": str`, `"errs": [str]`, `"uses": [str]`, `"trust": true`, `"arena": true`, and `"line": uint`.
+- `"fns"` entries: `{"name": str}` (methods formatted as `"Recv.method"`) plus optional `"type_params": [str]`, `"params": [{"name": str, "ty": str, "use"?: true, "default"?: str}]` (receiver type params listed before method type params), `"ret": str`, `"errs": [str]`, `"uses": [str]`, `"trust": true`, `"arena": true`, and `"line": uint`.
+- A parameter includes `"default"` only when the declaration supplies a default argument. Its value is the expression formatted for display, such as `"2 + 3"` or `"false"`. Use key presence to detect a default. Spelling can differ from the source and complex expressions can be abbreviated.
 
 ### `qq map --json` / `qq m --json` (`Stable v0.7+`)
 

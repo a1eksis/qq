@@ -4,7 +4,6 @@ import ast.*; import safety_state.*; import safety_util.*; import tys.*
 
 rsnap_new() RetSnap: RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()}
 rsnap_clear(r *RetSnap) { r.has = false; r.field=0; r.own.b.clear(); r.own.a.clear(); r.vids.clear() }
-rsnap_close(r *RetSnap) uses alloc: r.close()
 
 rsnap_move_into(dst *RetSnap, src *RetSnap) uses alloc:
  dst.has = src.has; dst.fi = src.fi; dst.ln = src.ln; dst.col = src.col; dst.eid = src.eid; dst.field=src.field
@@ -47,7 +46,6 @@ _collect_close_roots(sc *SCtx, target uint, st *State, out *Vec<uint>) uses allo
   return
  ow = safety_borrow.expr_owners(sc, cur, st)
  for i..ow.b.len: push_u_uniq(out, ow.b[i])
- own_close(&ow)
 
 check_multi_owner(sc *SCtx, cid, target, fi, ln, col uint, st *State) bool uses alloc mem io:
  if !sc.dl.active || sc.dl.in_ambig || target == NO: return false
@@ -92,7 +90,6 @@ _snap_raii(sc *SCtx, target uint, st *State, out *Vec<CPath>) uses alloc mem:
  if k == EK_CALL || k == EK_IF || k == EK_MATCH || k == EK_TRUST || k == EK_CATCH:
   ow = safety_borrow.expr_owners(sc, target, st)
   for i..ow.b.len: out.push(CPath{vid=ow.b[i] pid=NO})
-  own_close(&ow)
 
 register_raii(sc *SCtx, sid, bvid, val, fi, ln, col uint, st *State) uses alloc mem io:
  ps = sc.cl_paths.len; use tmp = vec.new<CPath>()
@@ -294,7 +291,7 @@ function_exit(sc *SCtx,id uint,st *State,fe *uint) uses alloc mem io:
   sn=capture_ret_snap(sc,id,st)
   sc.idx_base=sc.idx_own.len
   run_cleanups_checking_ret(sc,0,&sn,st,fe)
-  sc.skip_ret_vid=skip; rsnap_close(&sn)
+  sc.skip_ret_vid=skip
  sc.idx_base=outer
 
 run_cleanups_to(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem io:
@@ -333,14 +330,14 @@ capture_ret_snap(sc *SCtx, id uint, st *State) RetSnap uses alloc:
  if id == NO || !is_escape_expr_ty(sc.sm, id): return rsnap_new()
  ow = safety_borrow.expr_owners(sc, id, st); vs = vec.new<uint>()
  _collect_ret_vids(sc, id, &vs, 0)
- if ow.b.len == 0 && ow.a.len == 0 && vs.len == 0 { own_close(&ow); vs.close(); return rsnap_new() }
+ if ow.b.len == 0 && ow.a.len == 0 && vs.len == 0: return rsnap_new()
  ex = sc.sm.ctx.exprs[id]
  field=if ow.b.len==1 && ow.a.len==0: safety_field.borrow(sc,st,id,ow.b[0]) else: 0
  RetSnap{has=true fi=ex.file ln=ex.line col=ex.col eid=id field=field own=ow vids=vs}
 
 set_ret_snap(sc *SCtx, id uint, st *State) uses alloc:
  tmp = capture_ret_snap(sc, id, st)
- rsnap_move_into(&sc.ret_snap, &tmp); rsnap_close(&tmp)
+ rsnap_move_into(&sc.ret_snap, &tmp)
 
 run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uint) uses alloc mem io:
  if from >= sc.cleanups.len: return
@@ -390,7 +387,6 @@ run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte
     snap.has=snap.own.b.len!=0 || snap.own.a.len!=0
     snap.fi=last.file; snap.ln=last.line; snap.col=last.col; snap.eid=sid | (1<<27)
    run_cleanups_checking_ret(sc,from,&snap,st,fe)
-   rsnap_close(&snap)
    return
  run_cleanups_to(sc,from,st,fe)
 
@@ -404,7 +400,6 @@ run_block_cleanups_ret(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem 
   for i..sc.ret_snap.vids.len: vs.push(sc.ret_snap.vids[i])
  sn = RetSnap{has=has fi=fi ln=ln col=col eid=eid field=sc.ret_snap.field own=OwnPair{b=ob a=oa} vids=vs}
  run_cleanups_checking_ret(sc, from, &sn, st, fe)
- rsnap_close(&sn)
 
 loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
  if sc.loops.len == 0: return
@@ -412,24 +407,21 @@ loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
  run_cleanups_to(sc, d, st, fe)
  loop_edge(sc, is_brk, st)
 
-pop_state(v *Vec<State>) State: v.swap_remove(v.len-1)
-
 state_reset_n(st *State, nloc uint) uses alloc:
- st.flags.clear(); st.live.clear()
- if nloc > 0:
-  if st.flags.cap < nloc: st.flags.reserve(nloc)
-  if st.live.cap < nloc: st.live.reserve(nloc)
-  trust { memzero(st.flags.ptr, nloc); st.flags.len = nloc; memzero(st.live.ptr, nloc); st.live.len = nloc }
+ st.flags.reset_zeros(nloc); st.live.reset_zeros(nloc)
  st.first.clear(); st.cpaths.clear(); st.dpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear()
  st.param_views=0; st.param_roots=0; st.diverged = false
 
-state_take_new(sc *SCtx, nloc uint) State uses alloc:
- if sc.spool.len > 0 { s = pop_state(&sc.spool); state_reset_n(&s, nloc); return s }
- state_new(nloc)
+state_take_new(sc *SCtx) State uses alloc:
+ if sc.spool.len==0: return State{}
+ s=sc.spool.swap_remove(sc.spool.len-1)
+ state_reset_n(&s,0)
+ s
 
 state_take_clone(sc *SCtx, src *State) State uses alloc:
- if sc.spool.len > 0 { s = pop_state(&sc.spool); state_reset_copy(&s, src); return s }
- s = state_new(0); state_reset_copy(&s, src); s
+ s=if sc.spool.len>0: sc.spool.swap_remove(sc.spool.len-1) else: State{}
+ state_reset_copy(&s,src)
+ s
 
 // Move into an empty slot and disarm the original owner.
 move_empty(dst,src *State):
@@ -463,13 +455,9 @@ state_merge_pool(sc *SCtx, acc *State, has_acc *bool, b State) uses alloc:
 
 reset_sctx(sc *SCtx, nloc, self_vid, fid uint, esc_ret, fn_has_mem, skip_send, warn_leaks bool) uses alloc:
  sc.nloc = nloc; sc.self_vid = self_vid; sc.fid = fid; sc.defer_base = 0; sc.skip_ret_vid = NO
- sc.is_param.clear(); sc.with_has.clear(); sc.with_roots.clear(); sc.with_aliases.clear(); sc.lid_name.clear(); sc.seen_owned.clear()
- if nloc > 0:
-  if sc.is_param.cap < nloc: sc.is_param.reserve(nloc)
-  trust { memzero(sc.is_param.ptr, nloc); sc.is_param.len = nloc }
-  if warn_leaks:
-   if sc.seen_owned.cap < nloc: sc.seen_owned.reserve(nloc)
-   trust { memzero(sc.seen_owned.ptr, nloc); sc.seen_owned.len = nloc }
+ sc.with_has.clear(); sc.with_roots.clear(); sc.with_aliases.clear(); sc.lid_name.clear()
+ sc.is_param.reset_zeros(nloc)
+ sc.seen_owned.reset_zeros(if warn_leaks: nloc else: 0)
  if sc.cp_strs.len > 0 { sc.cp_strs.clear(); sc.cp_map.clear() }
  sc.esc_ret = esc_ret; sc.in_trust = false; sc.fn_has_mem = fn_has_mem
  sc.skip_send = skip_send; sc.warn_leaks = warn_leaks; sc.names_built = false

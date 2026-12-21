@@ -91,18 +91,56 @@ impl Checker<'_> {
             && self.is_ty(recv, |t| matches!(t, Ty::Struct(_))) && self.byte_return(a, func)
     }
 
+    fn immutable_view(&self, ty: TyId) -> bool {
+        ty != NO_TY && matches!(self.types.get(ty), Ty::Str | Ty::Slice { is_const: true, .. })
+    }
+
+    // Refine a may-store edge: copying an immutable descriptor through a const pointer
+    // stores its backing view, never the address of the record or an inline array.
+    pub(in super::super) fn view_setter(&self, arena: &Arena, f: FnId, dst: usize, src: usize) -> bool {
+        let Some(Stmt::Assign { target, op: AssignOp::Set, value }) = self.single_body(arena, f) else { return false };
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() > 63 || sig.has_trust
+            || sig.has_arena_trust || sig.declared_effects.0 & Effects::MEM.0 != 0 { return false; }
+        let Expr::Deref(to) = arena.get_expr(*target).0 else { return false };
+        let Expr::Field { base, .. } = arena.get_expr(*value).0 else { return false };
+        let Some(&ExprRes::FieldAccess(sid, slot)) = self.expr_res.get(value) else { return false };
+        let ty = self.types.structs[sid.0 as usize].fields[slot].ty;
+        let param = |e, i: usize| matches!(self.expr_res.get(e), Some(ExprRes::Local(n)) if sig.params.get(i).is_some_and(|p| &p.0 == n));
+        param(to, dst) && param(base, src) && self.is_ty(*base, |t| matches!(t, Ty::Ptr { is_const: true, .. }))
+            && self.immutable_view(ty) && self.immutable_view(self.expr_ty[target.0 as usize])
+    }
+
+    fn input_record(&self, sum: &SafetySummaries, st: &State, recv: ExprId, v: VarId) -> bool {
+        st.param_alias.contains(&v) && !st.alias.contains(&v) && !st.raii.contains(&v) && !st.deferred.contains(&v)
+            && !st.retained.contains(&v) && !st.arena_borrows.contains_key(&v) && !st.glob_alias.contains_key(&v)
+            && self.is_local_expr(recv) && self.is_ty(recv, |t| matches!(t, Ty::Struct(_)))
+            && !sum.is_owning_expr(&self.types, &self.expr_ty, recv)
+            && st.borrows.get(&v).is_none_or(|os| os.iter().all(|o| o & (SLICE_PARAM | ROW_TABLE) == SLICE_PARAM))
+    }
+
+    // A str parameter need not have an explicit slice owner. Require the
+    // enclosing function to forward immutable input storage to this output.
+    pub(in super::super) fn view_store(&self, a: &Arena, sum: &SafetySummaries, st: &State, sc: &SCtx, dst: ExprId, src: ExprId) -> bool {
+        let Expr::AddrOf(base) = a.get_expr(src).0 else { return false };
+        let Some(ExprRes::Local(n)) = self.expr_res.get(base) else { return false };
+        let Some(v) = sc.lookup(n) else { return false };
+        if !self.input_record(sum, st, *base, v) { return false; }
+        let Some(root) = self.parameter_root(dst, sc, st) else { return false };
+        let Some(f) = sc.auto.caller else { return false };
+        let params = &self.fns[f.0 as usize].params;
+        if params.len() > 63 { return false; }
+        let Some(i) = (0..params.len()).find(|&j| sc.decl_vids.get(&(0, j as u32 + 1)) == Some(&root)) else { return false };
+        let Some(&row) = sum.fn_stores_arg[f.0 as usize].get(i + 1) else { return false };
+        row != 0 && row & 1 == 0 && params.iter().enumerate().all(|(j, p)| row & (2 << j) == 0 || self.immutable_view(p.1))
+    }
+
     // A local cursor may pass through one caller-owned slice. Keep its owner edges.
     pub(in super::super) fn input_view(&self, a: &Arena, sum: &SafetySummaries, st: &State, recv: ExprId, fid: FnId, v: VarId) -> bool {
         let i = fid.0 as usize;
-        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0 || !st.param_alias.contains(&v)
-            || st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v) || st.retained.contains(&v)
-            || st.arena_borrows.contains_key(&v) || st.glob_alias.contains_key(&v)
-            || !self.is_local_expr(recv) || sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return false; }
-        let Some(origins) = st.borrows.get(&v) else { return false };
-        if origins.is_empty() || origins.iter().any(|o| o & (SLICE_PARAM | ROW_TABLE) != SLICE_PARAM) { return false; }
-        let ty = self.expr_ty[recv.0 as usize];
-        if ty == NO_TY { return false; }
-        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0 || !self.input_record(sum, st, recv, v)
+            || st.borrows.get(&v).is_none_or(|os| os.is_empty()) { return false; }
+        let Ty::Struct(sid) = *self.types.get(self.expr_ty[recv.0 as usize]) else { return false };
         let mut view = false;
         for f in &self.types.structs[sid.0 as usize].fields {
             if f.ty == NO_TY { return false; }

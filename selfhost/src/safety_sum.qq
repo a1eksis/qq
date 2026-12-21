@@ -34,7 +34,7 @@ struct FlowCtx:
  sm *Sema; sum *SafetySum; any_m *Vec<uint>
  env_b, env_a, direct, read_stamp, pts_s, pts_d, cap_b, cap_a, cap_dir, cap_wb, cap_wa Vec<uint>
  local_flags, cap_glob Vec<byte>
- has_alloc, in_arena_trust, used_fp, any_a, has_dir, in_lambda bool
+ has_alloc, in_arena_trust, used_fp, any_a, has_dir, in_lambda, has_temps bool
  all_params, mut_slots, ret, ret_a, glob, close, close_p, ret_close, mut_p, ar_m, backing_m, last_a, stamp, loop_depth, max_chg_read, addr_caps uint
  rebound, record_vec, store_n, store_an uint; store, store_a uint[64]
 
@@ -105,6 +105,14 @@ _match_flow(fl *FlowCtx, scrut, a_s, a_n uint, tail bool) uint uses alloc:
   ab |= stmts_flow(fl, ar.b_s, ar.b_n, tail); aa |= fl.last_a; closed |= fl.close
  fl.close = closed; fl.last_a = aa; ab
 
+// An implicit array view borrows the same place as value[..]. Fixed arrays copy.
+_binding_flow(fl *FlowCtx,id,dst uint,local bool) uint uses alloc:
+ sm=fl.sm; ty=sm.einfo[id].ty; view=safety.array_view(sm,ty,dst)
+ v=expr_flow(fl,id,view,view,!view)
+ if local || view || (ty<sm.ty_flags.len && (sm.ty_flags[ty]&1)!=0): return v
+ fl.last_a=0
+ 0
+
 stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
  sm = fl.sm; ctx = sm.ctx; lb = 0; la = 0
  for i..n:
@@ -117,8 +125,8 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    lb = vb; la = va
   elif k == SK_ASSIGN:
    sa = st.a; sc_ = st.c; s_lit = ctx.exprs[sc_].kind <= EK_NONE
-   vb = if s_lit: 0 else: expr_flow(fl, sc_); va = if s_lit: 0 else: fl.last_a
-   rk = sm.einfo[sa].rk
+   rk=sm.einfo[sa].rk
+   vb=if s_lit: 0 else: _binding_flow(fl,sc_,sm.einfo[sa].ty,rk==RK_LOCAL); va=if s_lit: 0 else: fl.last_a
    if rk == RK_LOCAL:
     li = sm.einfo[sa].r1
     if li < 64: fl.rebound |= 1 << li
@@ -126,28 +134,23 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
     if vb != 0 || va != 0 { add_env(fl, li, vb, va); dm = direct_mask(fl, sc_); _add_dir(fl, li, dm) }
    elif rk == RK_CAPTURE && fl.in_lambda: safety_store.assign_cap_flow(fl, sm.einfo[sa].r1, sc_, vb, va)
    elif rk == RK_SELF_FIELD:
-    sct = sm.einfo[sc_].ty
-    if (vb != 0 || va != 0) && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0 { safety_store.expand(fl, 1, vb); safety_store.expand_a(fl, 1, va) }
+    if vb != 0 || va != 0 { safety_store.expand(fl, 1, vb); safety_store.expand_a(fl, 1, va) }
     fl.mut_p |= 1
     if fl.sum.has_any_ar && (fl.ar_m & 1) == 0 && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= 1
-   elif rk == RK_GLOBAL:
-    vu = vb | va; sct = sm.einfo[sc_].ty
-    if vu != 0 && sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0: fl.glob |= vu
+   elif rk == RK_GLOBAL: fl.glob |= vb | va
    else:
     lid = safety_store.inline_local(sm, sa)
     sak = ctx.exprs[sa].kind
     if !(sak <= EK_IDENT || (sak == EK_FIELD && ctx.exprs[ctx.exprs[sa].a].kind <= EK_IDENT)): expr_eff(fl, sa)
-    sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
-    evb = if sc_esc: vb else: 0; eva = if sc_esc: va else: 0
-    if !s_lit: safety_store.propagate_indirect_flow(fl, sa, sc_, evb, eva)
+    if !s_lit: safety_store.propagate_indirect_flow(fl, sa, sc_, vb, va)
     if lid != NO:
-     if evb != 0 || eva != 0: add_env(fl, lid, evb, eva)
+     if vb != 0 || va != 0: add_env(fl, lid, vb, va)
     else:
      pm = safety_store.place_mask(fl, sa); fl.mut_p |= pm
      if st.b == AO_SET && sak == EK_DEREF { dm = direct_mask(fl, ctx.exprs[sa].a); if dm != 0 && (dm & (dm - 1)) == 0: fl.close &= ~dm }
-     if evb != 0 || eva != 0:
-      if safety_store.is_global_flow(fl, sa): fl.glob |= evb | eva
-      safety_store.expand(fl, pm, evb); safety_store.expand_a(fl, pm, eva)
+     if vb != 0 || va != 0:
+      if safety_store.is_global_flow(fl, sa): fl.glob |= vb | va
+      safety_store.expand(fl, pm, vb); safety_store.expand_a(fl, pm, va)
      if pm != 0 && fl.sum.has_any_ar && (fl.ar_m & pm) != pm && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= pm
    lb = 0; la = 0
   elif k == SK_IF { lb = _if_flow(fl, st.a, is_t); la = fl.last_a }
@@ -161,7 +164,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
   elif k == SK_DECL || k == SK_USE:
    ve = if k == SK_DECL: st.b else: st.a
    if ve != NO && (k == SK_USE || ctx.exprs[ve].kind > EK_NONE):
-    mb = expr_flow(fl, ve); ma = fl.last_a; lid = sm.sinfo[sid].var_id
+    mb = _binding_flow(fl,ve,sm.sinfo[sid].var_ty,true); ma = fl.last_a; lid = sm.sinfo[sid].var_id
     dm = if mb != 0 || ma != 0: direct_mask(fl, ve) else: 0
     if lid != NO { add_env(fl, lid, mb, ma); _add_dir(fl, lid, dm); safety_store.track_flow_bind(fl, lid, ve) }
     if k == SK_USE: cleanup_input(fl,sm.sinfo[sid].extra,mb)
@@ -228,7 +231,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
  rmb = 0; rma = 0
  if recv == NO { if has_r: rmb = 1 }
  elif !has_st && (any_m & 1) == 0 { if ctx.exprs[recv].kind > EK_DOTIDENT: expr_eff(fl, recv) }
- else { rmb = _flow_value(fl,recv,true,((fm|fa)&1)!=0); rma = fl.last_a }
+ else { rmb = expr_flow(fl,recv,true,((fm|fa)&1)!=0,false); rma = fl.last_a }
  rmu = rmb | rma
  writable=0
  if rmu!=0 && (has_st || ((fmp|fam)&1)!=0) && (recv==NO || safety_store.external(sm,recv)): writable=1
@@ -284,7 +287,7 @@ cleanup_input(fl *FlowCtx,cf,mb uint):
  fl.ret_close|=mb; fl.close_p|=mb; fl.mut_p|=mb
 
 expr_eff(fl *FlowCtx, eid uint) uses alloc:
- if drop_plan.has_temp(fl.sm,eid) { _=expr_flow(fl,eid); return }
+ if fl.has_temps && drop_plan.has_temp(fl.sm,eid) { _=expr_flow(fl,eid); return }
  ctx = fl.sm.ctx; id = eid
  while id != NO:
   ex = &ctx.exprs[id]; k = ex.kind
@@ -302,15 +305,14 @@ expr_eff(fl *FlowCtx, eid uint) uses alloc:
   if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; if ctx.exprs[ea].kind > EK_DOTIDENT { expr_eff(fl, ea) }; for j..ec { ie = ctx.ids[eb + j]; if ctx.exprs[ie].kind > EK_DOTIDENT { expr_eff(fl, ie) } }; return }
   _=expr_flow(fl, id); return
 
-expr_flow(fl *FlowCtx,id uint) uint uses alloc:
- mb=_flow_value(fl,id,false,false)
- if mb!=0 && fl.sm.drops.pend_map.len>0:
-  cf=drop_plan.discard_cf(fl.sm,id)
-  if cf==NO: cf=drop_plan.pending_cf(fl.sm,id)
-  cleanup_input(fl,cf,mb)
- mb
 // Addressed elements and method receivers keep the indexed place's owner.
-_flow_value(fl *FlowCtx,eid uint,place bool,ad bool=false) uint uses alloc:
+expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) uint uses alloc:
+ if fl.has_temps && track:
+  a=drop_plan.temp_action(fl.sm,eid)
+  if a!=drop_plan.TEMP_NO_SKIP:
+   mb=expr_flow(fl,eid,place,ad,false)
+   cleanup_input(fl,a & ~(drop_plan.TEMP_DISCARD|drop_plan.TEMP_INDEX),mb)
+   return mb
  sm = fl.sm; ctx = sm.ctx; id = eid
  while id != NO:
   ex = &ctx.exprs[id]; k = ex.kind
@@ -364,7 +366,7 @@ _flow_value(fl *FlowCtx,eid uint,place bool,ad bool=false) uint uses alloc:
    all = 0; c_m = 0; g = 0; cg = true; top = ~0; gm = top
    if rk == RK_IFACE_CALL:
     ir1 = cei.r1; ir2 = cei.r2
-    rmb = _flow_value(fl, ctx.exprs[ea].a, true, is_escape_expr_ty(sm, id)); all = rmb | fl.last_a
+    rmb = expr_flow(fl, ctx.exprs[ea].a, true, is_escape_expr_ty(sm, id),false); all = rmb | fl.last_a
     cg = (sm.imethods[sm.ifaces[ir1].im_s + ir2].eff & EFF_MEM) != 0
     if cg: g = all
    else:
@@ -388,7 +390,7 @@ _flow_value(fl *FlowCtx,eid uint,place bool,ad bool=false) uint uses alloc:
    fl.last_a = 0; return 0
   if k == EK_ADDROF { place=true; ad=true; ea = ex.a; if fl.sum.has_any_ar && !fl.in_arena_trust && !sm.is_const_ptr(sm.einfo[id].ty) && in_ar_place(sm, &fl.sum.is_ar, ea) { fl.ar_m |= safety_store.place_mask(fl, ea) }; id = ea; continue }
   if k == EK_TRY:
-   v = _flow_value(fl, ex.a, place, ad)
+   v = expr_flow(fl, ex.a, place, ad,false)
    if drop_live.try_can_exit(sm, id, ex.a): fl.ret_close |= fl.close
    return v
   if k == EK_CAST { mb = expr_flow(fl, ex.b); ma = fl.last_a; if (mb | ma) != 0 && contains_mut_ptr0(sm, sm.einfo[id].ty) { fl.mut_slots |= mb | ma }; fl.last_a = ma; return mb }

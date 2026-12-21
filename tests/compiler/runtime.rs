@@ -3,6 +3,25 @@ use qq::backend::c11;
 use qq::interp;
 
 #[test]
+fn test_driver_checks_exit_status() {
+    let dir = TempDir::new("test_exit");
+    dir.write("exits.qq", r#"stop() uses io: exit(271)
+test "direct": exit(7)
+test "nested": stop()
+test "zero": exit(0)
+test "wrapped": exit(256)
+test "normal": _=77
+"#);
+    for args in [&["-t", "interp"][..], &["-t", "native"], &["--diff"]] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0)
+            .args(["test", "--json", "--fail-only"]).args(args).arg("exits.qq").output().unwrap();
+        let out = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {out}");
+        assert!(out.contains("exit=7") && out.contains("exit=15") && out.contains("\"passed\":3,\"failed\":2"), "{args:?}: {out}");
+    }
+}
+
+#[test]
 fn c_allocation_and_socket_calls() {
     // realloc no QQ_MALLOC, poll clamp & MSG_NOSIGNAL
     let (_, _, p_c) = compile_src("main() uses alloc mem io net:\n p = alloc(8)\n q = realloc(p, 16)\n _ = write_fd(1, q, 0)\n fd = 0 as int\n ev = 1\n re = 0\n _ = poll_fds(&fd, &ev, &re, 1, 5000000000 as int)\n free(q)\n").unwrap();

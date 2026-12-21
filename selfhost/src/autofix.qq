@@ -37,26 +37,30 @@ _stage(edits *Vec<load.Edit>,path,before,after str):
 struct Insert: at, kind, diag uint
 
 // Use original offsets so nested, grouped and multiline calls stay independent.
+collect_fix(ctx const *Ctx,fi uint,li const *sigs.LineIdx,i uint,marks *Vec<Insert>) bool uses alloc:
+ raw=ctx.files[fi].src
+ d=&ctx.diags[i]; p=d.fix_at; k=d.fix_kind
+ if d.file!=fi||k==FX_NONE||p==0||p>raw.len: return false
+ if k!=FX_ADD_TRY: marks.push(Insert{p k i})
+ elif raw[p-1]!=')': return false
+ elif p<raw.len&&raw[p]=='[':
+  // Keep ordinary indexing distinct from checked indexing.
+  if d.line==0||d.line>li.nlines||d.col==0: return false
+  start=li.offs[d.line-1]+d.col-1
+  if start>=p: return false
+  marks.push(Insert{start k i}); marks.push(Insert{p k i})
+ else: marks.push(Insert{p k i})
+ true
+
 _collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Insert>) uint:
- raw=ctx.files[fi].src; n=0
+ n=0
  for i..ctx.diags.len:
-  d=&ctx.diags[i]; p=d.fix_at; k=d.fix_kind
-  if d.file!=fi||k==FX_NONE||p==0||p>raw.len: continue
-  if k!=FX_ADD_TRY: marks.push(Insert{p k i})
-  elif raw[p-1]!=')': continue
-  elif p<raw.len&&raw[p]=='[':
-   // Keep ordinary indexing distinct from checked indexing.
-   if d.line==0||d.line>li.nlines||d.col==0: continue
-   start=li.offs[d.line-1]+d.col-1
-   if start>=p: continue
-   marks.push(Insert{start k i}); marks.push(Insert{p k i})
-  else: marks.push(Insert{p k i})
-  n++
+  if collect_fix(ctx,fi,li,i,marks): n++
  // Put error tags before a new uses clause at the same position.
  if marks.len>1: marks.sort_by(|a,b| if a.at==b.at: (b.kind as int)-(a.kind as int) else: (a.at as int)-(b.at as int))
  n
 
-_append(sb *Buf,ctx const *Ctx,v const []Insert):
+append_group(sb *Buf,ctx const *Ctx,v const []Insert) uses alloc:
  for i,mark in v:
   k=mark.kind; d=&ctx.diags[mark.diag]
   if k==FX_ADD_TRY:
@@ -80,7 +84,7 @@ _preview(sb *Buf,ctx const *Ctx,fp str,v const []Insert):
  while end>0:
   j=end-1; p=v[j].at
   while j>0&&v[j-1].at==p: j--
-  ins.clear(); _append(&ins,ctx,v[j..end])
+  ins.clear(); append_group(&ins,ctx,v[j..end])
   if sb.len>0: sb.push_byte(',')
   sb.push("{\"file\":"); sigs.push_jstr(sb,fp); sb.push(",\"p\":[")
   sb.push_u64(p); sb.push_byte(','); sb.push_u64(p)
@@ -127,7 +131,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
      if dry_run:
       while ln+1<li.nlines&&li.offs[ln+1]<=p: ln++
       if ob.len==0: pos=li.offs[ln]
-     ob.push(raw[pos..p]); _append(&ob,ctx,v[j..k]); pos=p; j=k
+     ob.push(raw[pos..p]); append_group(&ob,ctx,v[j..k]); pos=p; j=k
      if dry_run:
       end=li.offs[ln]+sigs.get_line(raw,&li,ln+1).len
       if j==v.len||v[j].at>end:

@@ -71,8 +71,9 @@ main() uint uses io alloc panic:
   for i..1 inv i<1: _=i
  if os.argc()==3 { a=[1,2]; return a[os.argc()] }
  assert(os.env_or("QQ_X64_TEST","")=="a=b c")
- if os.argc()==5:
+ if os.argc()==5 || os.argc()==6:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
+  if os.argc()==6 { puts("child out"); eputs("child err") }
   return 127
  assert(os.argc()==4 && cpu_count()>0)
  assert(os.temp_dir()==os.argv(1))
@@ -82,10 +83,12 @@ main() uint uses io alloc panic:
  use buf=fs.read_buf(path) !_: trap()
  trust { free(path.ptr as *byte) }
  assert(buf.as_str()=="qq")
- av str[5]=[os.argv(0),"one two","","a\"b\\c","tail \\"]
- print_i(os.exec(av[..]))
+ av str[6]=[os.argv(0),"one two","","a\"b\\c","tail \\","log"]
+ print_i(os.exec(av[..5]))
+ print_i(os.exec_stderr(av[..]))
  av[0]=os.argv(3)
- print_i(os.exec(av[..]))
+ print_i(os.exec(av[..5]))
+ print_i(os.exec_stderr(av[..]))
  0
 """
 
@@ -153,10 +156,11 @@ def check(args, target, directory):
     if target == "x64-windows":
         env.pop("TMPDIR")
         env["TMP"] = str(data)
-    output = subprocess.check_output(cmd, env=env, timeout=30)
+    run = subprocess.run(cmd, env=env, capture_output=True, check=True, timeout=30)
     # A child returning 127 and a process that never started are distinct cases.
-    if output.splitlines() != [b"127", b"-1"]:
-        raise AssertionError((target, output))
+    if (run.stdout.splitlines() != [b"127", b"127", b"-1", b"-1"] or
+            run.stderr.splitlines() != [b"child out", b"child err"]):
+        raise AssertionError((target, run.stdout, run.stderr))
     print(f"{target} arguments, environment, CPU, files and process launch passed")
 
 

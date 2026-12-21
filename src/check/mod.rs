@@ -1,5 +1,6 @@
 mod builtin;
 mod call;
+mod capture;
 mod closure;
 mod collect;
 mod consts;

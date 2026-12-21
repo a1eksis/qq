@@ -8,38 +8,27 @@ struct Mark:
  silent, pending_gt, pending_eq bool
  tdepth, depth uint
 
-struct PendItem: name str, flag bool, line, col uint
 struct Frame: kind, mode, bef, saved_ve uint, saved_brace, saved_iif, saved_no_icatch bool
 struct SubFlags: in_arg, stop_as, in_inline_if, no_icatch bool, val_end uint
 
+// Stage lists only where a nested parse can append to the same table.
 struct Scratch:
  ids, ids2, ids3 Vec<uint>
  strs, strs2 Vec<str>
  cargs Vec<CallArg>
- params Vec<Param>
- fields Vec<Field>
  lfields Vec<LitField>
- pend Vec<PendItem>
  elifs Vec<Elif>
  arms Vec<MatchArm>
  pats Vec<Pat>
  carms Vec<CatchArm>
- imps Vec<Import>
- dcls Vec<Decl>
- vars Vec<Variant>
- imeths Vec<IfaceMethod>
- iitems Vec<ImpItem>
- lps Vec<LamParam>
 
 scratch_new() Scratch: Scratch{}
 
-scratch_close(sc *Scratch) uses alloc: drop_val(sc)
 
 commit<T>(dst *Vec<T>, src *Vec<T>, m uint) Span uses alloc:
  s = dst.len; n = src.len - m
  if n > 0:
-  dst.reserve(n)
-  for i in m..src.len: dst.push(src[i])
+  dst.extend_slice(src[m..])
   src.truncate(m)
  Span{=s =n}
 
@@ -143,21 +132,19 @@ Parser.close_frame(fr Frame) uses alloc mem io:
  if fr.mode != 0 { in_inline_if = fr.saved_iif; val_end = fr.saved_ve }
 
 Parser._parse_mod(name str) uint uses alloc mem io:
- im = sc.imps.len; dm = sc.dcls.len
+ im = ctx.imports.len; dm = ctx.decls.len
  skip_nl()
  while !at(TK_EOF):
   bef = pos
   skip_nl_doc()
   if at(TK_EOF): break
-  if at(TK_IMPORT): sc.imps.push(pdecl.parse_import(self))
-  else { d = pdecl.parse_decl(self); if d.kind != 0: sc.dcls.push(d) }
+  if at(TK_IMPORT) { i = pdecl.parse_import(self); ctx.imports.push(i) }
+  else { d = pdecl.parse_decl(self); if d.kind != 0: ctx.decls.push(d) }
   skip_nl()
   if pos == bef && !at(TK_EOF) { bump(); recover_line() }
- if depth_hit: sc.dcls.truncate(dm)
- is_ = commit<Import>(&ctx.imports, &sc.imps, im)
- ds = commit<Decl>(&ctx.decls, &sc.dcls, dm)
+ if depth_hit: ctx.decls.truncate(dm)
  mid = ctx.mods.len
- ctx.mods.push(Mod{=name file imp_s=is_.s imp_n=is_.n decl_s=ds.s decl_n=ds.n})
+ ctx.mods.push(Mod{=name file imp_s=im imp_n=ctx.imports.len-im decl_s=dm decl_n=ctx.decls.len-dm})
  mid
 
 Parser.eof_tok() Tok:

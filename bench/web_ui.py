@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay web UI gestures in the compiler's Node runner and compare idle frames."""
+"""Replay the same gestures on Canvas2D and WebGPU in the Node runner."""
 
 import argparse
 import json
@@ -52,7 +52,34 @@ for (const [t, result] of [[-2, -1n], [0, 0n], [1700000000123, 1700000000123n], 
             subprocess.run(["node", "--input-type=module"], input=js, text=True, check=True, timeout=30)
 
 
-def check(qq: Path, release: bool) -> None:
+def check_boot(qq: Path) -> None:
+    # The browser entry point starts once, even if WebGPU is present but unavailable.
+    for app, gpu, marker in (("web_counter", False, "WEB_COUNTER_OK"), ("web_ui", True, "WEB_UI_OK crc1=")):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([qq, "build", "-t", "web", "--release", "-o", tmp, f"examples/{app}.qq"],
+                           cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=30)
+            js = (Path(tmp) / "qq_web.js").read_text()
+            assert ("web_gpu_present(" in js) == gpu
+            js += """
+import {readFileSync} from "node:fs";
+const wasm = readFileSync("app.wasm");
+const fetch = async () => ({arrayBuffer: async () => wasm});
+let probes = 0;
+const navigator = {gpu: {requestAdapter() { probes++; return Promise.resolve(null) }}};
+const ids = new Map();
+function element() {
+    return {style: {}, appendChild() {}, setAttribute(k, v) { if (k === "id") ids.set(v, this) },
+            addEventListener(k, f) { this[k] = f }, getContext(k) { if (k === "2d") return this },
+            putImageData() {}, clearRect() {}, fillRect() {}, fillText() {}};
+}
+await boot("app.wasm", {body: element(), createElement: element, getElementById: k => ids.get(k)});
+console.log("probes", probes);
+"""
+            p = subprocess.run(["node", "--input-type=module"], cwd=tmp, input=js, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0 and marker in p.stdout and p.stdout.endswith(f"probes {int(gpu)}\n"), (p.stdout, p.stderr)
+
+
+def check(qq: Path, release: bool, gpu: bool) -> None:
     # Each row ends with the pointer outside so hover colors cannot mask lost state.
     gestures = [
         ("gain", (280, 73)), ("offset", (297, 94)), ("channels", (297, 194)),
@@ -69,14 +96,21 @@ def check(qq: Path, release: bool) -> None:
                    f"pointer:#ui=up,{a},{b}", "pointer:#ui=move,0,0"]
         frames[key] = 3 + len(events)
     cmd = [qq, "run", "-t", "web", *(["--release"] if release else []), "examples/web_ui.qq"]
-    env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_WEB_TRACE="1", QQ_WEB_EVENTS=";".join(events))
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_WEB_TRACE="1", QQ_WEB_EVENTS=";".join(events),
+               QQ_WEB_GPU="1" if gpu else "0")
     p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert p.returncode == 0 and "WEB_UI_OK" in p.stdout, (p.stdout, p.stderr)
     trace, = [json.loads(line[10:]) for line in p.stderr.splitlines() if line.startswith("WEB_TRACE ")]
     canvas, = trace
     draws = canvas["draws"]
     assert canvas["id"] == "ui" and len(draws) == 4 + len(events)
-    assert all(d["op"] == "blit" and d["len"] == 320 * 240 * 4 for d in draws)
+    if gpu:
+        assert canvas["backend"] == "webgpu" and canvas["pipelines"] == 1 and canvas["submits"] == len(draws)
+        assert all(d["op"] == "gpu_draw" and d["verts"] == 4 and d["bytes"] == 64 * d["instances"] for d in draws)
+        assert draws[3]["instances"] == draws[0]["instances"] + 1
+    else:
+        assert all(d["op"] == "blit" and d["len"] == 320 * 240 * 4 for d in draws)
+    # WebGPU hashes the submitted rectangles. Canvas2D hashes pixels.
     crc = [d["crc"] for d in draws]
     assert crc[0] == crc[1] != crc[3]
     idle = {"start": crc[3], **{name: crc[i] for name, i in frames.items()}}
@@ -88,13 +122,16 @@ def check(qq: Path, release: bool) -> None:
         else:
             assert idle[key] != idle[prev], (key, idle)
         prev = key
-    print("release" if release else "dev", len(gestures), "gestures,", len(draws), "frames passed")
+    print("release" if release else "dev", "WebGPU" if gpu else "Canvas2D",
+          len(gestures), "gestures,", len(draws), "frames passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     args = parser.parse_args()
+    check_boot(args.qq.resolve())
     for mode in (False, True):
         check_input(args.qq.resolve(), mode)
-        check(args.qq.resolve(), mode)
+        for gpu in (False, True):
+            check(args.qq.resolve(), mode, gpu)

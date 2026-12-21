@@ -17,16 +17,15 @@ parse_import(p *Parser) Import uses alloc mem io:
   _=p.expect(TK_STAR, "`*`")
   return Import{target=NO path=ip kind=IK_ALL line=t.line col=t.col}
  if p.eat(TK_COLON):
-  im = p.sc.iitems.len
+  im = p.ctx.imp_items.len
   while true:
    if !p.at_id():
-    if p.sc.iitems.len == im: p.perr("expected symbol name after `:` in import")
+    if p.ctx.imp_items.len == im: p.perr("expected symbol name after `:` in import")
     break
    nl = p.cur_line(); nc = p.cur_col(); ns = p.bump_str()
-   p.sc.iitems.push(ImpItem{name=ns line=nl col=nc})
+   p.ctx.imp_items.push(ImpItem{name=ns line=nl col=nc})
    if !p.eat(TK_COMMA): break
-  sp = commit<ImpItem>(&p.ctx.imp_items, &p.sc.iitems, im)
-  return Import{target=NO path=ip kind=IK_LIST item_s=sp.s item_n=sp.n line=t.line col=t.col}
+  return Import{target=NO path=ip kind=IK_LIST item_s=im item_n=p.ctx.imp_items.len-im line=t.line col=t.col}
  al = if p.eat(TK_AS): p.expect_id("import alias") else: ""
  Import{target=NO path=ip alias=al kind=IK_NONE line=t.line col=t.col}
 
@@ -168,11 +167,10 @@ _parse_extern(p *Parser, ln, col uint) Decl:
 _parse_iface(p *Parser, ln, col uint) Decl:
  p.bump()
  nm = p.expect_id("interface name")
- mm = p.sc.imeths.len; fr = p.open_frame(0, "")
+ mm = p.ctx.imethods.len; fr = p.open_frame(0, "")
  while p.frame_next(&fr) { _parse_iface_method(p); p.frame_step(&fr) }
  p.close_frame(fr)
- im = commit<IfaceMethod>(&p.ctx.imethods, &p.sc.imeths, mm)
- Decl{kind=DK_IFACE file=p.file line=ln =col name=nm a=im.s b=im.n ty=NO val=NO}
+ Decl{kind=DK_IFACE file=p.file line=ln =col name=nm a=mm b=p.ctx.imethods.len-mm ty=NO val=NO}
 
 _parse_iface_method(p *Parser):
  ml = p.cur_line(); mc = p.cur_col()
@@ -189,59 +187,49 @@ _parse_iface_method(p *Parser):
   p.sc.strs.truncate(am); p.sc.strs2.truncate(sm)
  ef = _parse_effects(p)
  if pb || sb: err(p.ctx, p.file, ml, mc, "fallible methods are not allowed in `iface` declarations")
- p.sc.imeths.push(IfaceMethod{name=nm par_s=ps.s par_n=ps.n ret=rt eff_s=ef.s eff_n=ef.n line=ml col=mc})
+ p.ctx.imethods.push(IfaceMethod{name=nm par_s=ps.s par_n=ps.n ret=rt eff_s=ef.s eff_n=ef.n line=ml col=mc})
 
 _parse_struct(p *Parser, ln, col uint, is_packed bool) Decl:
  nm = p.expect_id("struct name")
  tps = _parse_tparams(p)
- fm = p.sc.fields.len; fr = p.open_frame(0, "")
+ fm = p.ctx.fields.len; fr = p.open_frame(0, "")
  while p.frame_next(&fr) { _parse_field_grp(p, false); p.frame_step(&fr) }
  p.close_frame(fr)
- fs_ = commit<Field>(&p.ctx.fields, &p.sc.fields, fm)
- Decl{kind=DK_STRUCT file=p.file line=ln =col name=nm a=tps.s b=tps.n c=fs_.s d=fs_.n ty=NO val=NO flag=is_packed}
+ Decl{kind=DK_STRUCT file=p.file line=ln =col name=nm a=tps.s b=tps.n c=fm d=p.ctx.fields.len-fm ty=NO val=NO flag=is_packed}
 
 _parse_enum(p *Parser, ln, col uint) Decl:
  p.bump()
  nm = p.expect_id("enum name")
  tps = _parse_tparams(p)
- vm = p.sc.vars.len; fr = p.open_frame(0, "")
+ vm = p.ctx.variants.len; fr = p.open_frame(0, "")
  while p.frame_next(&fr) { _parse_variant(p); p.frame_step(&fr) }
  p.close_frame(fr)
- vs = commit<Variant>(&p.ctx.variants, &p.sc.vars, vm)
- Decl{kind=DK_ENUM file=p.file line=ln =col name=nm a=tps.s b=tps.n c=vs.s d=vs.n ty=NO val=NO}
+ Decl{kind=DK_ENUM file=p.file line=ln =col name=nm a=tps.s b=tps.n c=vm d=p.ctx.variants.len-vm ty=NO val=NO}
 
 _parse_variant(p *Parser):
  vt = p.cur()
  if !p.at_id() { _=p.expect_id("enum variant"); return }
  vn = p.bump_str()
- fm = p.sc.fields.len
+ fm = p.ctx.fields.len
  if p.eat(TK_LPAREN):
   while !p.at(TK_RPAREN) && !p.at(TK_EOF):
    bef = p.pos
    if p.starts_ty() && !(p.at_id() && p.peek_kind(1) == TK_COLON):
     ft = p.cur()
     ty = p.parse_ty()
-    fnm = pool.join_u(&p.ctx.sp, "_", p.sc.fields.len - fm)
-    p.sc.fields.push(Field{=name=fnm ty line=ft.line col=ft.col})
+    fnm = pool.join_u(&p.ctx.sp, "_", p.ctx.fields.len - fm)
+    p.ctx.fields.push(Field{=name=fnm ty line=ft.line col=ft.col})
     _=p.eat(TK_COMMA)
    else:
     _parse_field_grp(p, true)
    if p.pos == bef: p.bump()
   _=p.expect(TK_RPAREN, "`)`")
- fs_ = commit<Field>(&p.ctx.fields, &p.sc.fields, fm)
- p.sc.vars.push(Variant{name=vn f_s=fs_.s f_n=fs_.n line=vt.line col=vt.col})
+ p.ctx.variants.push(Variant{name=vn f_s=fm f_n=p.ctx.fields.len-fm line=vt.line col=vt.col})
 
-_drain_fields(p *Parser, pm, ty uint):
- for i in pm..p.sc.pend.len:
-  pi = p.sc.pend[i]
-  p.sc.fields.push(Field{=name=pi.name ty line=pi.line col=pi.col})
- p.sc.pend.truncate(pm)
-
-_drain_params(p *Parser, pm, ty uint):
- for i in pm..p.sc.pend.len:
-  pi = p.sc.pend[i]
-  p.sc.params.push(Param{=name=pi.name ty def_e=NO use_fields=pi.flag line=pi.line col=pi.col})
- p.sc.pend.truncate(pm)
+// Grouped names are already in declaration order. Fill in their shared type.
+_param_group(p *Parser, first, ty uint) uint:
+ for i in first..p.ctx.params.len: p.ctx.params[i].ty = ty
+ p.ctx.params.len
 
 _parse_def_e(p *Parser) uint:
  pc = p.in_arg; pa = p.stop_as
@@ -250,26 +238,20 @@ _parse_def_e(p *Parser) uint:
  p.in_arg = pc; p.stop_as = pa
  e
 
-_parse_opt_def(p *Parser, pm uint, allow_def bool):
- if !p.at(TK_EQ): return
- if p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
- et = p.cur(); p.bump(); de = _parse_def_e(p)
- if allow_def: p.sc.params[p.sc.params.len - 1].def_e = de
- else: err_code(p.ctx, "E014", p.file, et.line, et.col, "default parameter values are not allowed here")
-
 _parse_field_grp(p *Parser, stop_rp bool):
- pm = p.sc.pend.len
+ fm = p.ctx.fields.len; typed = false
  while !p.at_stmt_end() && !p.at(TK_RBRACE) && !(stop_rp && p.at(TK_RPAREN)):
-  if p.sc.pend.len > pm && (p.eat(TK_COLON) || p.starts_ty()):
-   fty = p.parse_ty(true); _drain_fields(p, pm, fty); _=p.eat(TK_COMMA); return
-  if p.at_id():
-   fl = p.cur().line; fc = p.cur().col; fn_ = p.bump_str()
-   p.sc.pend.push(PendItem{name=fn_ line=fl col=fc})
-   _=p.eat(TK_COMMA)
-  else:
-   if p.sc.pend.len == pm: p.perr("expected field name")
+  if p.ctx.fields.len > fm && (p.eat(TK_COLON) || p.starts_ty()) { typed = true; break }
+  if !p.at_id():
+   if p.ctx.fields.len == fm: p.perr("expected field name")
    break
- if p.sc.pend.len > pm { dt = p.def_uint(); _drain_fields(p, pm, dt) }
+  line = p.cur_line(); col = p.cur_col(); name = p.bump_str()
+  p.ctx.fields.push(Field{=name line col})
+  _=p.eat(TK_COMMA)
+ if p.ctx.fields.len == fm: return
+ ty = if typed: p.parse_ty(true) else: p.def_uint()
+ for i in fm..p.ctx.fields.len: p.ctx.fields[i].ty = ty
+ if typed: _=p.eat(TK_COMMA)
 
 // In a parameter group, the name before a spaced `[]` belongs to the group.
 _starts_param_type(p *Parser) bool:
@@ -277,25 +259,29 @@ _starts_param_type(p *Parser) bool:
 
 _parse_params(p *Parser, allow_def bool) Span:
  _=p.expect(TK_LPAREN, "`(`")
- om = p.sc.params.len; pm = p.sc.pend.len
+ om = p.ctx.params.len; pm = om
  while !p.at(TK_RPAREN) && !p.at(TK_EOF):
   p.skip_nl_doc()
   if p.at(TK_RPAREN) || p.at(TK_EOF): break
   uf = p.eat(TK_USE)
-  if uf && p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
-  if p.sc.pend.len > pm && !uf && (p.eat(TK_COLON) || _starts_param_type(p)):
-   pty = p.parse_ty(true); _drain_params(p, pm, pty); _parse_opt_def(p, pm, allow_def); _=p.eat(TK_COMMA); continue
-  if p.at_id():
-   pl = p.cur().line; pc = p.cur().col; pn_ = p.bump_str()
-   p.sc.pend.push(PendItem{name=pn_ flag=uf line=pl col=pc})
-   if p.eat(TK_COLON) || _starts_param_type(p) { pty = p.parse_ty(true); _drain_params(p, pm, pty) }
-   _parse_opt_def(p, pm, allow_def)
-   _=p.eat(TK_COMMA)
-  else:
-   p.perr("unexpected token in parameter list"); p.bump()
- if p.sc.pend.len > pm { dt = p.def_uint(); _drain_params(p, pm, dt) }
+  if uf && p.ctx.params.len > pm { dt = p.def_uint(); pm = _param_group(p, pm, dt) }
+  typed = p.ctx.params.len > pm && (p.eat(TK_COLON) || _starts_param_type(p))
+  if !typed:
+   if !p.at_id() { p.perr("unexpected token in parameter list"); p.bump(); continue }
+   line = p.cur_line(); col = p.cur_col(); name = p.bump_str()
+   p.ctx.params.push(Param{=name line col def_e=NO use_fields=uf})
+   typed = p.eat(TK_COLON) || _starts_param_type(p)
+  if typed || p.at(TK_EQ):
+   ty = if typed: p.parse_ty(true) else: p.def_uint()
+   pm = _param_group(p, pm, ty)
+   if p.at(TK_EQ):
+    et = p.cur(); p.bump(); de = _parse_def_e(p)
+    if allow_def: p.ctx.params[pm-1].def_e = de
+    else: err_code(p.ctx, "E014", p.file, et.line, et.col, "default parameter values are not allowed here")
+  _=p.eat(TK_COMMA)
+ if p.ctx.params.len > pm { dt = p.def_uint(); _=_param_group(p, pm, dt) }
  _=p.expect(TK_RPAREN, "`)`")
- commit<Param>(&p.ctx.params, &p.sc.params, om)
+ Span{s=om n=p.ctx.params.len-om}
 
 _prev_end(p *Parser) word:
  if p.pos==0||p.pos>p.toks.len: return 0

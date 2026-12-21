@@ -268,23 +268,15 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
    m = g.eb.len; emit_coerce(g, g.sm.ctx.ids[ex.a + i], aty.a)
    w_tm(g, tm); w(g, ".d["); wu(g, i); w(g, "]="); eb_flush(g, m); w(g, ";\n")
   g.clean.len = cb; emit_expr_acts(g, eid); ew_tm(g, tm); return
- if k == EK_IF:
-  if ei.ty == T_VOID { cbody.emit_if_val(g, ex.a, 0, 0, T_VOID); return }
+ if k == EK_IF && ei.ty != T_VOID:
   d = g.sm.ctx.ifs[ex.a]
   if !d.has_bind && d.el_n == 0 && d.th_n == 1 && d.eb_n == 1 && _is_scalar_ty(g, ei.ty):
    ts = g.sm.ctx.stmts[g.sm.ctx.ids[d.th_s]]; es = g.sm.ctx.stmts[g.sm.ctx.ids[d.eb_s]]
    if ts.kind == SK_EXPR && es.kind == SK_EXPR && is_pure_expr(g, ts.a) && is_pure_expr(g, es.a):
     ew(g, "(("); emit_truthy(g, d.cond); ew(g, ")?("); emit_coerce(g, ts.a, ei.ty); ew(g, "):("); emit_coerce(g, es.a, ei.ty); ew(g, "))"); return
-  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
-  cbody.emit_if_val(g, ex.a, 2, tm, ei.ty); ew_tm(g, tm); return
- if k == EK_MATCH:
-  if ei.ty == T_VOID { cbody.emit_match_val(g, ex.a, ex.b, ex.c, 0, 0, T_VOID); return }
-  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
-  cbody.emit_match_val(g, ex.a, ex.b, ex.c, 2, tm, ei.ty); ew_tm(g, tm); return
- if k == EK_TRUST:
-  if ei.ty == T_VOID { cbody.emit_block(g, ex.a, ex.b); return }
-  tm = next_tmp(g); w(g, cty(g, ei.ty)); wb(g, ' '); w_tm(g, tm); w(g, "={0};\n")
-  cbody.emit_block_val(g, ex.a, ex.b, 2, tm, ei.ty); ew_tm(g, tm); return
+ if k in EK_IF, EK_MATCH, EK_TRUST:
+  if ei.ty == T_VOID { cbody.emit_branch(g, eid, 0, 0, T_VOID); return }
+  tm = next_tmp(g); cbody.emit_branch(g, eid, 2, tm, ei.ty); ew_tm(g, tm); return
  if k == EK_TRY:
   ii = g.sm.einfo[ex.a]
   if rk == RK_OPT_TRY:
@@ -431,16 +423,22 @@ _emit_in(g *CGen, ex Expr):
    ewb(g, '(')
    for i..ex.c:
     if i > 0: ew(g, "||")
-    ewb(g, '('); if use_lv { emit_lval(g, ex.a) } else { ew_tm(g, tv) }; ew(g, "=="); emit_expr(g, g.sm.ctx.ids[ex.b + i]); ewb(g, ')')
+    iid = g.sm.ctx.ids[ex.b + i]; it = g.sm.einfo[iid].ty; ct = g.sm.unify(vt, it)
+    ewb(g, '(')
+    if g.sm.tys[ct].kind == K_INT && (vt != ct || it != ct) { ew(g, "(("); ew(g, cty(g, ct)); ew(g, ")("); if use_lv { emit_lval(g, ex.a) } else { ew_tm(g, tv) }; ew(g, "))==(("); ew(g, cty(g, ct)); ew(g, ")("); emit_expr(g, iid); ew(g, "))") }
+    else { if use_lv { emit_lval(g, ex.a) } else { ew_tm(g, tv) }; ew(g, "=="); emit_expr(g, iid) }
+    ewb(g, ')')
    ewb(g, ')'); return
  m = g.eb.len; emit_expr(g, ex.a)
  tv = next_tmp(g); tm = next_tmp(g)
  w(g, cty(g, vt)); wb(g, ' '); w_tm(g, tv); wb(g, '='); eb_flush(g, m); w(g, ";\nbool "); w_tm(g, tm); w(g, "=false;\n")
  for i..ex.c:
   w(g, "if(!"); w_tm(g, tm); w(g, "){\n")
-  mi = g.eb.len; emit_expr(g, g.sm.ctx.ids[ex.b + i])
+  iid = g.sm.ctx.ids[ex.b + i]; it = g.sm.einfo[iid].ty; ct = g.sm.unify(vt, it)
+  mi = g.eb.len; emit_expr(g, iid)
   w(g, "if(")
   if g.sm.is_str_like(vt) { w(g, "qq_str_eq("); w_tm(g, tv); wb(g, ','); eb_flush(g, mi); wb(g, ')') }
+  elif g.sm.tys[ct].kind == K_INT && (vt != ct || it != ct) { w(g, "(("); w(g, cty(g, ct)); w(g, ")("); w_tm(g, tv); w(g, "))==(("); w(g, cty(g, ct)); w(g, ")("); eb_flush(g, mi); w(g, "))") }
   else { w_tm(g, tv); w(g, "=="); eb_flush(g, mi) }
   w(g, ")"); w_tm(g, tm); w(g, "=true;\n}\n")
  ew_tm(g, tm)

@@ -138,7 +138,7 @@ main() uint:
     assert!(sigs_json.contains(r#""variants":["Fast","Slow"]}"#));
     assert!(sigs_json.contains(r#""variants":["Empty","Val"],"payloads":[{"name":"Val","fields":[{"name":"n","ty":"uint"}]}]"#));
     assert!(sigs_json.contains("\"name\":\"add3\""), "sigs json: {sigs_json}");
-    assert!(sigs_json.contains("\"params\":[{\"name\":\"a\",\"ty\":\"uint\"},{\"name\":\"b\",\"ty\":\"uint\"},{\"name\":\"c\",\"ty\":\"uint\"}]"), "json schema compat: {sigs_json}");
+    assert!(sigs_json.contains(r#""params":[{"name":"a","ty":"uint"},{"name":"b","ty":"uint","default":"10"},{"name":"c","ty":"uint","default":"20"}]"#), "default arguments: {sigs_json}");
 
     run_all_backends("defaults", &prog, 42, None);
 }

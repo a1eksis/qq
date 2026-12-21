@@ -12,7 +12,7 @@ struct AGen:
  ro_map map.StrMap
  glob_off, fn_pos, ca_off Vec<uint>
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
- has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep bool
+ has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep, no_litpool bool
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b Vec<byte>
@@ -37,7 +37,7 @@ ty_size_c(g *AGen, ty uint) uint: if ty < g.ty_sz.len: g.ty_sz[ty] else: g.sm.ty
 is_sc(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 1) != 0 else: is_scalar(g.sm, ty)
 is_ropt(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 2) != 0 else: is_reg_opt(g.sm, ty)
 
-_emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) AGen:
+_emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, no_litpool bool) AGen:
  r = reach.compute(sm, entry, is_test)
  wcap = sm.ctx.stmts.len * 12; if wcap < 4096: wcap = 4096
  rcap = if sm.ctx.stmts.len > 4096: sm.ctx.stmts.len else: 4096
@@ -48,7 +48,7 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
   sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new()
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
   glob_sz=0 init_pos=0 rt_used=0 cur_fn=NO sret_off=0 self_off=0 arg_sp_off=0 sret_reg=0 self_reg=0 tcur=0 tmax=0 tpin=0 tmp_base=NO fresh_lo=0 fresh_hi=0 n_saved=0 tco_pos=NO tco_acc_reg=0 esp=0 esp_lim=5 hc_n=0 leaf_mask=0 hwc_off=NO hwc_reg=0
-  has_trap=false release=release unchecked=unchecked no_div_chk=false has_err=false frameless=false compact_sp=false used_fp=false bail_fp=false need_hwc=false is_raw=is_raw shared_ep=false
+  has_trap=false release=release unchecked=unchecked no_div_chk=false has_err=false frameless=false compact_sp=false used_fp=false bail_fp=false need_hwc=false is_raw=is_raw shared_ep=false no_litpool=no_litpool
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
   loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb
   clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() sroa=vec.with_cap<SroaLoc>(8)
@@ -100,7 +100,7 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked bool) A
  g
 
 emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf uses alloc mem:
- g = _emit_body(sm, entry, release, is_test, false, unchecked)
+ g = _emit_body(sm, entry, release, is_test, false, unchecked, false)
  if g.has_err || g.a.overflow { drop_val(&g); return str.buf_new() }
  imps = vec.new<str>()
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
@@ -147,7 +147,7 @@ emit_macho_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Buf us
  out
 
 emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) LinkOut uses alloc mem:
- g = _emit_body(sm, entry, release, is_test, false, unchecked)
+ g = _emit_body(sm, entry, release, is_test, false, unchecked, true)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  need_fmt = is_test || (entry != NO && sm.fns[entry].fallible)
  lrt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.hwc_off, g.has_trap, need_fmt, &g.ro)
@@ -160,7 +160,7 @@ emit_linux_elf_ex(sm *tys.Sema, entry uint, release, is_test, unchecked bool) Li
  out
 
 emit_raw_ex(sm *tys.Sema, entry uint, release, unchecked bool) LinkOut uses alloc mem:
- g = _emit_body(sm, entry, release, false, true, unchecked)
+ g = _emit_body(sm, entry, release, false, true, unchecked, true)
  if g.has_err || g.a.overflow { drop_val(&g); return LinkOut{ok=false err="aarch64: frame/branch out of range" buf=str.buf_new()} }
  out = link_raw(&g.a, &g.fn_pos, &g.ro, g.glob_sz); drop_val(&g); out
 
@@ -347,8 +347,8 @@ _emit_fn(g *AGen, fid uint) uint:
    pr = g.loc_reg[i]; if pr >= 2 && pr < min_pin: min_pin = pr
  if min_pin < nslots_in: need_raw = true
  no_fp = (g.leaf_mask & 4096) == 0 && g.tmax == base_sz && nslots_in <= 8
- try_fl = no_fp && (g.leaf_mask & 64) != 0 && g.n_saved == 0 && g.tco_pos == NO && g.hwc_reg == 0
- try_csp = no_fp && !try_fl; try_lcsp = try_csp && (g.leaf_mask & 64) != 0 && g.n_saved > 0 && g.hwc_reg == 0
+ try_fl = no_fp && (g.leaf_mask & 64) != 0 && g.n_saved == 0 && g.tco_pos == NO
+ try_csp = no_fp && !try_fl; try_lcsp = try_csp && (g.leaf_mask & 64) != 0 && g.n_saved > 0
  pre_skip = if !try_fl && !has_dr: a64_tco.try_emit_pre_guards(g, fid) else: 0
  sw = g.a.words.len; sf = g.a.fixups.len; st_tr = g.trap_brs.len; sov = g.a.overflow; serr = g.has_err; sv_tco = g.tco_pos
  for pass..3:
@@ -381,14 +381,14 @@ _emit_fn(g *AGen, fid uint) uint:
   if g.tco_pos != NO { g.a.align16(); g.tco_pos = g.a.pos() }
   a64_stmt.emit_fn_body_off(g, fid, pre_skip); a64_opt4.flush_epilog(g)
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
-  rx1 = f.fallible || is_ropt(g, f.ret)
+  rx1 = f.fallible || is_ropt(g, f.ret); iam = (if nslots_in >= 8: 0xff else: (1 << nslots_in) - 1) | (if g.no_litpool: 256 else: 0)
   if g.frameless:
-   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
+   if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
    try_csp = g.tmax == base_sz && !g.used_fp
   elif g.compact_sp:
-   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
+   if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
    if try_lcsp { try_lcsp = false; try_csp = g.tmax == base_sz && !g.used_fp } else { try_csp = false }
-  else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1); g.a.no_retarget = g.a.words.len; return ep }
+  else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
   g.a.words.len = sw; g.a.fixups.len = sf; g.trap_brs.len = st_tr; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr; g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear()
   g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.esp = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
  0

@@ -16,7 +16,7 @@ Modes:
       Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
 
   --verify-windows-package <bundle>
-      Builds and links DLL and static C11 consumers with an extracted Windows x64 SDK.
+      Checks test JSON and links DLL and static C11 consumers with an extracted Windows x64 SDK.
 
   --verify-linux --arch x64|arm64 --dir <dir>
       Executes linux-x64 / linux-a64 ELF64 binaries on real Linux.
@@ -501,6 +501,32 @@ def _windows_consumer(cc: str, lib: Path, env: dict[str, str] | None = None) -> 
     return 0
 
 
+def _verify_test_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
+    # Exercise the default test driver and a child launched inside the interpreter.
+    (tmp / "stream test.qq").write_text('test "logs":\n puts("QQ_CHILD_OUT")\n eputs("QQ_CHILD_ERR")\n')
+    (tmp / "nested test.qq").write_text(
+        'import std/os\ntest "exec": assert(os.exec([os.env_or("QQ_TEST_EXE", ""), "--version"]) == 0)\n')
+    version = _run([str(qq), "--version"], cwd=tmp, env=env).stdout.strip()
+    logs = ("QQ_CHILD_OUT", "QQ_CHILD_ERR")
+    for args, markers in (
+        (["test", "--json", "stream test.qq"], logs),
+        (["t", "--json", "stream test.qq"], logs),
+        (["d", "--json", "stream test.qq"], logs),
+        (["test", "--json", "-t", "interp", "nested test.qq"], (version,)),
+    ):
+        result = _run([str(qq), *args], cwd=tmp, env={**env, "QQ_TEST_EXE": str(qq)})
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            report = None
+        counts = [report.get(k) for k in ("total", "passed", "failed")] if isinstance(report, dict) else []
+        if result.returncode or counts != [1, 1, 0] or not all(m and m in result.stderr.splitlines() for m in markers):
+            print(f"FAIL installed qq {args!r} rc={result.returncode}:\n{result.stdout}\n{result.stderr}", file=sys.stderr)
+            return 1
+    print("  PASS  installed qq test and d keep child logs on stderr with --json")
+    return 0
+
+
 def cmd_verify_windows_package(bundle: Path) -> int:
     if os.name != "nt" or os.environ.get("OS") != "Windows_NT":
         print("error: --verify-windows-package requires Windows with OS=Windows_NT", file=sys.stderr)
@@ -524,6 +550,8 @@ def cmd_verify_windows_package(bundle: Path) -> int:
         env.pop("QQ_STD", None)
         env.pop("TMPDIR", None)
         env.update(QQ_CACHE=str(tmp / "cache"), TEMP=str(tmp), TMP=str(tmp))
+        if _verify_test_json(qq, tmp, env):
+            return 1
         src = tmp / "src" / fixture.name
         src.parent.mkdir()
         shutil.copyfile(fixture, src)

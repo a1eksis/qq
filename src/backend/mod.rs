@@ -48,28 +48,28 @@ pub fn run_cmd_with_stdin(program: &str, args: &[&str], stdin_data: &[u8]) -> Re
 
 /// Parse the `\x1eQQ_RET <val> <err>` or `\x1eQQ_TRAP <code>` marker emitted by report-mode executables.
 pub fn parse_reported_output(stdout: &[u8], stderr: &[u8]) -> Result<RunResult, String> {
+    // The driver appends its report even when the last user write has no newline.
+    let err = String::from_utf8_lossy(stderr);
+    let Some((text, marker)) = err.rsplit_once('\x1e') else {
+        return Err(format!("driver produced no result marker; stderr: {err}"));
+    };
     let mut res = RunResult {
         stdout: String::from_utf8_lossy(stdout).into_owned(),
+        stderr: text.to_owned(),
         ..Default::default()
     };
-    let err_str = String::from_utf8_lossy(stderr);
-    for line in err_str.lines() {
-        if let Some(rest) = line.strip_prefix("\x1eQQ_RET ") {
-            let mut it = rest.split_whitespace();
-            res.value = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            res.err_tag = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            return Ok(res);
-        }
-        if let Some(rest) = line.strip_prefix("\x1eQQ_TRAP ") {
-            res.trapped = rest.trim().parse().ok();
-            return Ok(res);
-        }
-        if !line.is_empty() {
-            res.stderr.push_str(line);
-            res.stderr.push('\n');
-        }
+    let marker = marker.trim_end();
+    if let Some((v, e)) = marker.strip_prefix("QQ_RET ").and_then(|s| s.split_once(' '))
+        && let (Ok(value), Ok(tag)) = (v.parse(), e.parse())
+    {
+        res.value = value;
+        res.err_tag = tag;
+    } else if let Some(code) = marker.strip_prefix("QQ_TRAP ").and_then(|s| s.parse().ok()) {
+        res.trapped = Some(code);
+    } else {
+        return Err(format!("driver produced invalid result marker; stderr: {err}"));
     }
-    Err(format!("driver produced no result marker; stderr: {err_str}"))
+    Ok(res)
 }
 
 pub fn run_bin_reported(bin: &Path, args: &[&str]) -> Result<RunResult, String> {
@@ -78,4 +78,16 @@ pub fn run_bin_reported(bin: &Path, args: &[&str]) -> Result<RunResult, String> 
         .output()
         .map_err(|e| format!("failed running {}: {e}", bin.display()))?;
     parse_reported_output(&out.stdout, &out.stderr)
+}
+
+#[test]
+fn test_driver_preserves_output() {
+    let r = parse_reported_output(b"out\n\npartial", b"a\r\n\nshort\x1eQQ_RET 513 7\r\n").unwrap();
+    assert_eq!((r.value, r.err_tag, r.trapped), (513, 7, None));
+    assert_eq!(r.stdout, "out\n\npartial");
+    assert_eq!(r.stderr, "a\r\n\nshort");
+    let t = parse_reported_output(b"", b"\n\x1eQQ_TRAP 17\n").unwrap();
+    assert_eq!(t.trapped, Some(17));
+    assert_eq!(t.stderr, "\n");
+    assert!(parse_reported_output(b"", b"\x1eQQ_RET incomplete\n").is_err());
 }

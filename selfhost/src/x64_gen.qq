@@ -339,6 +339,13 @@ _alloc_locals(g *XGen) uses alloc:
 
 _emit_fn(g *XGen, fid uint):
  f = g.sm.fns[fid]
+ // Tail-call the runtime with stderr redirection only for the trusted std/os helper.
+ if !g.is_raw && f.name == "_run_proc_stderr" && f.recv == ast.NO && f.par_n == 3 && f.ret == T_I64 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && safety_util.is_std_mod(g.sm.ctx, f.module):
+  p = g.sm.fparams[f.par_s].ty; file = g.sm.ctx.mods[f.module].file
+  if file < g.sm.ctx.files.len && c_hdr.path_base(g.sm.ctx.files[file].path) == "os.qq" && g.sm.is_ptr(p) && !g.sm.is_const_ptr(p) && g.sm.tys[p].a == T_U64 && g.sm.fparams[f.par_s + 1].ty == p && g.sm.fparams[f.par_s + 2].ty == T_U64:
+   g.a.mov_ri64(arg_reg(g.is_win, 3), 1)
+   g.rt_used |= 1 << RT_RUN_PROC
+   j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_RUN_PROC); return
  g.cur_fn = fid; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.ret_jmps.clear()
  x64_reg.plan_fn(g, fid)
  save_sz = g.n_saved * 8

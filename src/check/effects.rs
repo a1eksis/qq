@@ -78,8 +78,24 @@ impl Checker<'_> {
 
     pub(super) fn report_effects(&mut self, arena: &crate::ast::Arena) {
         // A closure may acquire effects through calls or implicit cleanup.
+        let calls = self.closure_bounds.calls(&self.fns, |id| self.fn_captures.contains_key(&id));
+        if !calls.is_empty() {
+            for (caller, callee, trusted) in calls {
+                self.link_caller(caller, callee);
+                self.eff_callees[caller.0 as usize].push((callee.0 as usize, trusted, false));
+            }
+            self.propagate_effects();
+        }
+        let limits = self.lambda_fns.values().copied().filter(|(id, mask)| {
+            !mask.is_empty() && !self.closure_bounds.redirected.contains(id)
+        }).collect();
+        let used = |fi: usize| self.fns[fi].inferred_effects.diff(self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY));
+        let (uses, bad) = self.closure_bounds.resolve(&self.fns, &self.types, limits, used);
+        for sid in bad {
+            self.diags.error("E116", arena.get_stmt(sid).1, "incompatible branch types: closure effects differ");
+        }
         let mut invalid = Vec::new();
-        for &(id, forbidden) in self.lambda_fns.values() {
+        for (id, forbidden) in uses {
             if forbidden.is_empty() { continue; }
             let f = &self.fns[id.0 as usize];
             let miss = Effects(f.inferred_effects.0 & forbidden.0);
@@ -94,8 +110,7 @@ impl Checker<'_> {
             let fi = fid.0 as usize;
             let f = &self.fns[fi];
             if f.is_private || f.is_test { continue; }
-            let used = f.inferred_effects.diff(self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY));
-            let missing = Effects(used.diff(f.declared_effects).0 & Effects::ENFORCED.0);
+            let missing = Effects(used(fi).diff(f.declared_effects).0 & Effects::ENFORCED.0);
             if !missing.is_empty() {
                 let effects = missing.format();
                 let hint = if missing.0 & Effects::MEM.0 != 0 && self.stmts_mutate_vec_buf_len(arena, *mi, body) { " (use .truncate() or .clear())" } else { "" };

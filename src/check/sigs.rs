@@ -2,7 +2,7 @@ use super::*;
 use crate::span::json_esc;
 
 #[derive(Debug, Clone, Default)]
-pub struct SigsOpts { pub only_modules: Option<Vec<usize>>, pub layout: bool, pub lines: bool }
+pub struct SigsOpts { pub only_modules: Option<Vec<usize>>, pub only_pub: bool, pub layout: bool, pub lines: bool }
 
 impl Checked {
     pub fn format_sigs(&self) -> String { self.format_sigs_opts(&SigsOpts::default(), None) }
@@ -13,19 +13,19 @@ impl Checked {
             if !show_mod(opts, mi) { continue; }
             out.push_str(&format!("{}.qq\n", m.name));
             for d in &m.decls {
-                if !matches!(d, Decl::Fn(_)) && let Some(line) = self.fmt_decl_sig(mi, d, opts, sm) {
+                if let Some(line) = self.fmt_decl_sig(mi, d, opts, sm) {
                     push_line_prefix(&mut out, opts, sm, decl_span(d)); out.push_str(&line); out.push('\n');
                 }
             }
             for f in &self.fns {
-                if self.is_public_user_fn(mi, f) {
+                if self.show_fn(mi, f, opts) {
                     push_line_prefix(&mut out, opts, sm, f.span); out.push_str(&self.fmt_fn_sig(f, sm)); out.push('\n');
                 }
             }
             for d in &m.decls {
-                if let Decl::Fn(fd) = d && !fd.name.starts_with('_') && self.is_generic_fn_decl(mi, fd) {
+                if let Decl::Fn(fd) = d && self.show_generic_fn(mi, fd, opts) {
                     push_line_prefix(&mut out, opts, sm, fd.span);
-                    out.push_str(&fmt_generic_fn(fd, &self.program.arena, sm)); out.push('\n');
+                    out.push_str(&fmt_generic_fn(fd, &self.program.arena, sm, opts.layout)); out.push('\n');
                 }
             }
         }
@@ -36,6 +36,7 @@ impl Checked {
 
     pub fn format_sigs_json_opts(&self, opts: &SigsOpts) -> String {
         let mut out = String::from("{\"modules\":[");
+        let default = |id| super::defaults::fmt_default_expr(&self.program.arena, id, None);
         let mut first_mod = true;
         for (mi, m) in self.program.modules.iter().enumerate() {
             if !show_mod(opts, mi) { continue; }
@@ -85,13 +86,13 @@ impl Checked {
                         let fs: Vec<_> = if type_params.is_empty() {
                             let Some(si) = self.types.structs.iter().find(|s| s.module == mi && s.name == *name) else { continue };
                             if opts.layout { parts.push(format!("\"size\":{},\"align\":{}", si.layout.size, si.layout.align)); }
-                            si.fields.iter().map(|f| {
+                            si.fields.iter().filter(|f| show_member(opts, &f.name)).map(|f| {
                                 if opts.layout { format!("{{{},\"offset\":{},{}}}", json_kv("name", &f.name), f.offset, json_kv("ty", &self.types.display(f.ty))) }
-                                else { json_param(&f.name, &self.types.display(f.ty), false) }
+                                else { json_param(&f.name, &self.types.display(f.ty), false, None) }
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
-                            json_fields(fields)
+                            json_fields(fields.iter().filter(|f| show_member(opts, &f.name)))
                         };
                         if !fs.is_empty() { parts.push(format!("\"fields\":[{}]", fs.join(","))); }
                         structs.push(self.json_item(mi, name, &parts.join(",")));
@@ -99,7 +100,7 @@ impl Checked {
                     Decl::Iface { name, .. } if !name.starts_with('_') => {
                         if let Some(ii) = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name) {
                             let ms: Vec<_> = ii.methods.iter().map(|im| {
-                                let ps: Vec<_> = im.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false)).collect();
+                                let ps: Vec<_> = im.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false, None)).collect();
                                 let mut mp = vec![json_kv("name", &im.name)];
                                 push_fn_tail(&mut mp, &ps, &self.types.display(im.ret), [], im.effects.names(), (false, false));
                                 format!("{{{}}}", mp.join(","))
@@ -110,15 +111,17 @@ impl Checked {
                     }
                     Decl::ExternFn { name, .. } if !name.starts_with('_') => {
                         if let Some(ex) = self.externs.iter().find(|e| e.module == mi && e.name == *name) {
-                            let ps: Vec<_> = ex.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false)).collect();
+                            let ps: Vec<_> = ex.params.iter().map(|(n, t)| json_param(n, &self.types.display(*t), false, None)).collect();
                             let mut ep = vec![json_kv("link_name", &ex.link_name)];
                             push_fn_tail(&mut ep, &ps, &self.types.display(ex.ret), [], ex.effects.names(), (false, false));
                             externs.push(self.json_item(mi, name, &ep.join(",")));
                         }
                     }
-                    Decl::Fn(fd) if !fd.name.starts_with('_') && self.is_generic_fn_decl(mi, fd) => {
+                    Decl::Fn(fd) if self.show_generic_fn(mi, fd, opts) => {
                         let tps = self.receiver_params(mi, fd).iter().chain(&fd.type_params).map(String::as_str);
-                        let ps: Vec<_> = fd.params.iter().map(|p| json_param(&p.name, &fmt_type_expr(&p.ty), p.use_fields)).collect();
+                        let ps: Vec<_> = fd.params.iter().map(|p| {
+                            json_param(&p.name, &fmt_type_expr(&p.ty), p.use_fields, p.default.map(default))
+                        }).collect();
                         let mut fp = vec![format!("\"type_params\":{}", json_str_arr(tps))];
                         let ret = fd.ret.as_ref().map_or_else(|| "void".into(), fmt_type_expr);
                         let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
@@ -129,8 +132,10 @@ impl Checked {
                 }
             }
             for f in &self.fns {
-                if !self.is_public_user_fn(mi, f) { continue; }
-                let ps: Vec<_> = f.params.iter().map(|(n, t, uf)| json_param(n, &self.types.display(*t), *uf)).collect();
+                if !self.show_fn(mi, f, opts) { continue; }
+                let ps: Vec<_> = f.params.iter().enumerate().map(|(i, (n, t, uf))| {
+                    json_param(n, &self.types.display(*t), *uf, f.default_of(i).map(default))
+                }).collect();
                 let mut fp = Vec::new();
                 let eff = f.effective_effects();
                 push_fn_tail(&mut fp, &ps, &self.types.display(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
@@ -154,9 +159,12 @@ impl Checked {
         if extra.is_empty() { format!("{{{nm}{doc}}}") } else { format!("{{{nm},{extra}{doc}}}") }
     }
 
-    fn is_public_user_fn(&self, mi: usize, f: &FnSig) -> bool {
+    fn show_fn(&self, mi: usize, f: &FnSig, opts: &SigsOpts) -> bool {
         f.module == mi && !f.is_test && !f.is_private && !f.name.contains('$')
-            && f.recv.is_none_or(|sid| !self.types.structs[sid.0 as usize].name.contains('$'))
+            && f.recv.is_none_or(|sid| {
+                let name = &self.types.structs[sid.0 as usize].name;
+                !name.contains('$') && show_member(opts, name)
+            })
     }
 
     fn receiver_params<'a>(&'a self, mi: usize, fd: &'a FnDecl) -> &'a [String] {
@@ -169,8 +177,9 @@ impl Checked {
         }).unwrap_or_default()
     }
 
-    fn is_generic_fn_decl(&self, mi: usize, fd: &FnDecl) -> bool {
-        !fd.type_params.is_empty() || !self.receiver_params(mi, fd).is_empty()
+    fn show_generic_fn(&self, mi: usize, fd: &FnDecl, opts: &SigsOpts) -> bool {
+        !fd.name.starts_with('_') && fd.recv.as_deref().is_none_or(|name| show_member(opts, name))
+            && (!fd.type_params.is_empty() || !self.receiver_params(mi, fd).is_empty())
     }
 
     fn fmt_const_val(&self, ty: TyId, val: u64) -> String {
@@ -207,10 +216,6 @@ impl Checked {
         else { format!("{val}") }
     }
 
-    fn fmt_named_ty(&self, name: &str, ty: TyId, off: Option<u64>) -> String {
-        let loc = off.map_or_else(|| name.to_string(), |o| format!("{name}@{o}"));
-        if ty == self.types.u64_ { loc } else { format!("{loc} {}", self.types.display(ty)) }
-    }
 
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
         match d {
@@ -237,8 +242,8 @@ impl Checked {
                 let ei = self.types.enums.iter().find(|e| e.module == mi && e.name == *name && !e.name.contains('$'))?;
                 let vs: Vec<_> = ei.variants.iter().map(|v| {
                     if v.fields.is_empty() { v.name.clone() } else {
-                        let fs: Vec<_> = v.fields.iter().map(|(n, t, _)| self.fmt_named_ty(n, *t, None)).collect();
-                        format!("{}({})", v.name, fs.join(", "))
+                        let fs = fmt_names(v.fields.iter().map(|(n, t, _)| named(n, self.types.display(*t))), false);
+                        format!("{}({})", v.name, fs)
                     }
                 }).collect();
                 Some(if ei.is_tagged && opts.layout { format!("enum {name}({}/{}): {}", ei.layout.size, ei.layout.align, vs.join(" ")) }
@@ -247,20 +252,23 @@ impl Checked {
             Decl::Struct { name, type_params, packed, fields, .. } if !name.starts_with('_') => {
                 let pk = if *packed { "packed " } else { "" };
                 if !type_params.is_empty() {
-                    let fs: Vec<_> = fields.iter().map(|f| fmt_named_te(&f.name, &f.ty)).collect();
-                    return Some(format!("{pk}struct {name}<{}> {{{}}}", type_params.join(", "), fs.join(", ")));
+                    let fs = fmt_names(fields.iter().filter(|f| show_member(opts, &f.name))
+                        .map(|f| named(&f.name, fmt_type_expr(&f.ty))), opts.layout);
+                    return Some(format!("{pk}struct {name}<{}> {{{}}}", type_params.join(", "), fs));
                 }
                 let si = self.types.structs.iter().find(|s| s.module == mi && s.name == *name && !s.name.contains('$'))?;
-                let fs: Vec<_> = si.fields.iter().map(|f| self.fmt_named_ty(&f.name, f.ty, opts.layout.then_some(f.offset))).collect();
-                Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs.join(", ")) }
-                    else { format!("{pk}struct {name} {{{}}}", fs.join(", ")) })
+                let fs = fmt_names(si.fields.iter().filter(|f| show_member(opts, &f.name)).map(|f| Named {
+                    offset: opts.layout.then_some(f.offset), ..named(&f.name, self.types.display(f.ty))
+                }), opts.layout);
+                Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs) }
+                    else { format!("{pk}struct {name} {{{}}}", fs) })
             }
             Decl::Iface { name, .. } if !name.starts_with('_') => {
                 let ii = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name)?;
                 let ms: Vec<_> = ii.methods.iter().map(|im| {
-                    let ps: Vec<_> = im.params.iter().map(|(n, t)| self.fmt_named_ty(n, *t, None)).collect();
-                    let mut s = if im.ret == self.types.void { format!("{}({})", im.name, ps.join(", ")) }
-                        else { format!("{}({}) {}", im.name, ps.join(", "), self.types.display(im.ret)) };
+                    let ps = fmt_names(im.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false);
+                    let mut s = if im.ret == self.types.void { format!("{}({})", im.name, ps) }
+                        else { format!("{}({}) {}", im.name, ps, self.types.display(im.ret)) };
                     if !im.effects.is_empty() { s.push_str(&format!(" uses {}", im.effects.format())); }
                     s
                 }).collect();
@@ -268,33 +276,24 @@ impl Checked {
             }
             Decl::ExternFn { name, .. } if !name.starts_with('_') => {
                 let ex = self.externs.iter().find(|e| e.module == mi && e.name == *name)?;
-                let ps: Vec<_> = ex.params.iter().map(|(n, t)| self.fmt_named_ty(n, *t, None)).collect();
-                let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps.join(", ")) }
-                    else { format!("extern {name}({})", ps.join(", ")) };
+                let ps = fmt_names(ex.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false);
+                let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps) }
+                    else { format!("extern {name}({})", ps) };
                 if ex.ret != self.types.void { line.push_str(&format!(" {}", self.types.display(ex.ret))); }
                 if !ex.effects.is_empty() { line.push_str(&format!(" uses {}", ex.effects.format())); }
                 append_contracts(&mut line, &self.program.arena, &ex.reqs, &ex.ens, sm);
                 Some(line)
-            }
-            Decl::Fn(fd) if !fd.name.starts_with('_') => {
-                if self.is_generic_fn_decl(mi, fd) { return Some(fmt_generic_fn(fd, &self.program.arena, sm)); }
-                let f = self.fns.iter().find(|f| {
-                    self.is_public_user_fn(mi, f) && f.name == fd.name
-                        && f.recv.map(|s| self.types.structs[s.0 as usize].name.as_str()) == fd.recv.as_deref()
-                })?;
-                Some(self.fmt_fn_sig(f, sm))
             }
             _ => None,
         }
     }
 
     fn fmt_fn_sig(&self, f: &FnSig, sm: Option<&SourceMap>) -> String {
-        let ps: Vec<_> = f.params.iter().enumerate().map(|(i, (n, t, uf))| {
-            let mut s = format!("{}{}", if *uf { "use " } else { "" }, self.fmt_named_ty(n, *t, None));
-            if let Some(d) = f.default_of(i) { s.push_str(&format!(" = {}", super::defaults::fmt_default_expr(&self.program.arena, d, sm))); }
-            s
-        }).collect();
-        let mut line = format!("{}({})", f.display_name(&self.types), ps.join(", "));
+        let ps = fmt_names(f.params.iter().enumerate().map(|(i, (n, t, uf))| Named {
+            use_fields: *uf, default: f.default_of(i).map(|d| super::defaults::fmt_default_expr(&self.program.arena, d, sm)),
+            ..named(n, self.types.display(*t))
+        }), false);
+        let mut line = format!("{}({})", f.display_name(&self.types), ps);
         if f.ret != self.types.void { line.push(' '); line.push_str(&self.types.display(f.ret)); }
         if !f.errs.is_empty() {
             let tags: Vec<&str> = f.errs.iter().map(String::as_str).collect();
@@ -311,8 +310,42 @@ impl Checked {
 }
 
 fn show_mod(opts: &SigsOpts, mi: usize) -> bool { opts.only_modules.as_ref().is_none_or(|ms| ms.contains(&mi)) }
-fn is_uint_te(te: &TypeExpr) -> bool { matches!(te, TypeExpr::Named(s) if s == "uint" || s == "u64") }
-fn fmt_named_te(name: &str, te: &TypeExpr) -> String { if is_uint_te(te) { name.to_string() } else { format!("{name} {}", fmt_type_expr(te)) } }
+fn show_member(opts: &SigsOpts, name: &str) -> bool { !opts.only_pub || !name.starts_with('_') }
+#[derive(Default)]
+struct Named<'a> {
+    name: &'a str,
+    ty: String,
+    offset: Option<u64>,
+    use_fields: bool,
+    default: Option<String>,
+}
+
+fn named(name: &str, ty: String) -> Named<'_> { Named { name, ty, ..Default::default() } }
+
+// An untyped name inherits the next explicit type. Only a trailing uint can stand alone.
+fn fmt_names<'a>(items: impl Iterator<Item = Named<'a>>, keep_uint: bool) -> String {
+    let mut out = String::new();
+    let mut items = items.peekable();
+    while let Some(p) = items.next() {
+        // A bare effect name after a callback's `uses` extends its effect list.
+        let keep = !p.use_fields && p.default.is_none() && Effects::from_name(p.name).is_some()
+            && out.rsplit(' ').find(|w| Effects::from_name(w).is_none()) == Some("uses");
+        if !out.is_empty() { out.push_str(", "); }
+        if p.use_fields { out.push_str("use "); }
+        out.push_str(p.name);
+        if let Some(off) = p.offset { out.push_str(&format!("@{off}")); }
+        let uint = matches!(&*p.ty, "uint" | "u64");
+        let next = items.peek();
+        let grouped = p.offset.is_none() && !p.use_fields && p.default.is_none()
+            && next.is_some_and(|n| !n.use_fields && n.ty == p.ty && (uint || n.default.is_none()));
+        if keep || !grouped && (keep_uint || !uint || (next.is_some() && p.default.is_none())) {
+            out.push(' ');
+            out.push_str(&p.ty);
+        }
+        if let Some(d) = p.default { out.push_str(" = "); out.push_str(&d); }
+    }
+    out
+}
 
 fn push_line_prefix(out: &mut String, opts: &SigsOpts, sm: Option<&SourceMap>, span: Span) {
     if opts.lines && let Some(sm) = sm && (span.file.0 as usize) < sm.files.len() {
@@ -352,7 +385,7 @@ fn decl_doc_key(d: &Decl) -> Option<String> {
     }
 }
 
-fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>) -> String {
+fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bool) -> String {
     let mut head = String::new();
     if let Some(r) = &fd.recv {
         head.push_str(r);
@@ -361,12 +394,11 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>) -> String 
     }
     head.push_str(&fd.name);
     if !fd.type_params.is_empty() { head.push_str(&format!("<{}>", fd.type_params.join(", "))); }
-    let ps: Vec<_> = fd.params.iter().map(|p| {
-        let mut s = format!("{}{}", if p.use_fields { "use " } else { "" }, fmt_named_te(&p.name, &p.ty));
-        if let Some(d) = p.default { s.push_str(&format!(" = {}", super::defaults::fmt_default_expr(arena, d, sm))); }
-        s
-    }).collect();
-    let mut line = format!("{head}({})", ps.join(", "));
+    let ps = fmt_names(fd.params.iter().map(|p| Named {
+        use_fields: p.use_fields, default: p.default.map(|d| super::defaults::fmt_default_expr(arena, d, sm)),
+        ..named(&p.name, fmt_type_expr(&p.ty))
+    }), layout);
+    let mut line = format!("{head}({ps})");
     if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&fmt_type_expr(ret)); }
     if let Some(es) = &fd.err_set {
         line.push('!'); line.push_str(&es.add.join("|"));
@@ -381,8 +413,8 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>) -> String 
 
 fn fmt_ast_variant(v: &EnumVariant) -> String {
     if v.fields.is_empty() { return v.name.clone(); }
-    let fs: Vec<_> = v.fields.iter().map(|f| fmt_named_te(&f.name, &f.ty)).collect();
-    format!("{}({})", v.name, fs.join(", "))
+    let fs = fmt_names(v.fields.iter().map(|f| named(&f.name, fmt_type_expr(&f.ty))), false);
+    format!("{}({})", v.name, fs)
 }
 
 pub(super) fn fmt_type_expr(te: &TypeExpr) -> String {
@@ -418,11 +450,20 @@ fn json_str_arr<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 fn json_kv(k: &str, v: &str) -> String { format!("\"{k}\":\"{}\"", json_esc(v)) }
-fn json_fields(fields: &[FieldDecl]) -> Vec<String> {
-    fields.iter().map(|f| json_param(&f.name, &fmt_type_expr(&f.ty), false)).collect()
+fn json_fields<'a>(fields: impl IntoIterator<Item = &'a FieldDecl>) -> Vec<String> {
+    fields.into_iter().map(|f| json_param(&f.name, &fmt_type_expr(&f.ty), false, None)).collect()
 }
 
-fn json_param(name: &str, ty: &str, uf: bool) -> String { format!("{{{},{}{}}}", json_kv("name", name), json_kv("ty", ty), if uf { ",\"use\":true" } else { "" }) }
+fn json_param(name: &str, ty: &str, uf: bool, default: Option<String>) -> String {
+    let mut s = format!("{{{},{}", json_kv("name", name), json_kv("ty", ty));
+    if uf { s.push_str(",\"use\":true"); }
+    if let Some(v) = default {
+        s.push(',');
+        s.push_str(&json_kv("default", &v));
+    }
+    s.push('}');
+    s
+}
 fn push_fn_tail<'a>(p: &mut Vec<String>, ps: &[String], ret: &str, errs: impl IntoIterator<Item = &'a str>, effs: impl IntoIterator<Item = &'a str>, trust: (bool, bool)) {
     if !ps.is_empty() { p.push(format!("\"params\":[{}]", ps.join(","))); }
     p.push(json_kv("ret", ret));
@@ -439,11 +480,16 @@ pub(super) fn emit_insert(sm: &SourceMap, diags: &mut DiagBag, code: &'static st
     } else { diags.error(code, span, msg); }
 }
 
-pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet) {
+pub(super) fn emit_e112(sm: &SourceMap, diags: &mut DiagBag, expr: &Expr, span: Span, errs: &ErrSet, caught: bool) {
+    let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
+    if caught {
+        let what = if tags.is_empty() { "error".into() } else { format!("error(s) '{}'", tags.join("|")) };
+        diags.error("E112", span, format!("unhandled {what}. Use 'catch' here. Adding '?' would bypass the outer handler"));
+        return;
+    }
     let msg = if errs.is_empty() {
         "unhandled fallible expression (use '?' or 'catch')".into()
     } else {
-        let tags: Vec<&str> = errs.iter().map(String::as_str).collect();
         format!("unhandled error(s) '{}': propagate with '?' or handle with 'catch'", tags.join("|"))
     };
     if matches!(expr, Expr::Call { .. }) && let Some(fix) = sm.files.get(span.file.0 as usize).and_then(|f| f.try_fix(span)) {

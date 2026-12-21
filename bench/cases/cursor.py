@@ -53,7 +53,70 @@ tag(input,head str) str!short:
 """
 
 
+_COPY = """struct View: label,src str,pos uint
+copy(v const *View,out *str): *out=v.src
+decode(data str,out *str):
+ v=View{src=data}
+ copy(out=out v=&v)
+"""
+
+_READER = """import std/bytes
+copy(v const *bytes.Reader,out *str): *out=v.src
+decode(data const []byte,out *str):
+ r=bytes.reader(data)
+ copy(&r,out)
+"""
+
+
 CASES = [
+    *[
+        Case("cursor_view_array_" + name, "temporal", "check", expected, f"""struct Frame: data byte[2]
+copy<T>(v const *Frame,out *T):
+ {body}
+decode<T>(out *T):
+ v=Frame{{}}
+ copy<T>(&v,out)
+check():
+ a {ty}
+ decode<{ty}>(&a)
+""", selfhost_strict=True)
+        for name, body, ty, expected in (
+            ("copy", "*out=v.data", "byte[2]", "pass"),
+            ("borrow", "*out=v.data", "const []byte", "err:E122"),
+            ("explicit", "*out=v.data[..]", "const []byte", "err:E122"),
+            ("bound", "s T=v.data\n *out=s", "const []byte", "err:E122"),
+        )
+    ],
+    _run("copy_view", _COPY + """relay(s str,out *str): decode(s,out)
+main():
+ a=""
+ relay("qq",&a)
+ assert(a=="qq")
+"""),
+    _run("copy_reader", _READER + """main():
+ a=""
+ decode("qq",&a)
+ assert(a=="qq")
+"""),
+    _reject("copy_growth", 'b=str.repeat("qq",1); a=""; decode(b.as_str(),&a); b.reserve(4096); _=a.len', "b", _READER),
+    Case("cursor_view_copy_branch", "temporal", "check", "err:E122", _COPY + """bad(data str,out *str,flag bool):
+ s byte[2]
+ v=View{src=data}
+ if flag: v.src=s[..] as str
+ copy(&v,out)
+""", selfhost_strict=True),
+    Case("cursor_view_copy_caller", "temporal", "check", "err:E122", _COPY + """bad() str:
+ s byte[2]
+ a=""
+ decode(s[..] as str,&a)
+ a
+""", selfhost_strict=True),
+    Case("cursor_view_copy_inline", "temporal", "check", "err:E122", """struct View: data byte[2],src str
+copy(v const *View,out *str): *out=v.data[..] as str
+bad(data str,out *str):
+ v=View{src=data}
+ copy(&v,out)
+""", selfhost_strict=True),
     _run("string_input", _TEXT + """main():
  t=forward("qq42") !_: { assert(false); return }
  assert(t=="qq")

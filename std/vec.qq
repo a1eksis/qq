@@ -18,10 +18,22 @@ with_cap<T>(cap uint) Vec<T> uses alloc:
 zeros<T>(n uint) Vec<T> uses alloc:
  if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return new<T>() }
  v=with_cap<T>(n)
- // with_cap checks n*T.size first. Publish only fully initialized elements.
- if n!=0: trust { memzero(v.ptr as *byte,n*T.size) }
- v.len=n
+ v._zero_from(0,n)
  v
+
+Vec<T>._zero_from(start,n uint) uses alloc:
+ if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return }
+ if n<start: return
+ if n>cap: _grow(n)
+ // Capacity bounds n*T.size. Publish only fully initialized elements.
+ if n>start: trust { memzero((ptr+start*T.size) as *byte,(n-start)*T.size) }
+ len=n
+
+/// Replaces all elements with n zeros, reusing capacity. Integers, floats and bool only.
+Vec<T>.reset_zeros(n uint) uses alloc: _zero_from(0,n)
+
+/// Extends to at least n elements with zeros. Preserves the prefix. Integers, floats and bool only.
+Vec<T>.grow_zeros(n uint) uses alloc: _zero_from(len,n)
 
 Vec<T>._grow(need uint) uses alloc:
  nc=if cap<8: 8 elif cap>_IMAX: need else: cap*2
@@ -186,11 +198,19 @@ test "zero-filled numeric vectors":
  for n in [0,1,7,8,17,257]:
   v=zeros<uint>(n); assert(v.len==n && v.cap==n)
   for x in v: assert(x==0)
-  v.push(7); assert(v[n]==7)
+  v.push(7); v.grow_zeros(n)
+  assert(v.len==n+1 && v[n]==7)
+  m=v.cap+1; v.grow_zeros(m)
+  assert(v.len==m && v[n]==7 && v[m-1]==0)
+  v[0]=8; cap=v.cap; v.reset_zeros(n); assert(v.len==n)
+  v.grow_zeros(m); assert(v.cap==cap)
+  for x in v: assert(x==0)
  b=zeros<byte>(33); b[16]=9
  assert(b[15]==0 && b[16]==9 && b[17]==0)
  f=zeros<f64>(2); i=zeros<int>(2); flags=zeros<bool>(2)
  assert(f[1]==0.0 && i[1]==0 && !flags[1])
+ flags[0]=true; flags.grow_zeros(3); assert(flags[0] && !flags[2])
+ flags.reset_zeros(1); assert(!flags[0])
 
 test "generic Vec<uint> and Vec<byte>":
  v=new<uint>(); assert(v.is_empty())

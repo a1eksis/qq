@@ -194,18 +194,19 @@ impl Checker<'_> {
         matches!(self.types.get(t), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
     }
 
-    // An index pins its entire owner unless both operands directly select
-    // independent scalar Vec/Buf fields. A pointer expression is not such a proof.
-    pub(super) fn index_slot(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+    // An index pins pointer roots. A loop may also use a direct parameter
+    // when inline_field proves it points to isolated numeric storage.
+    pub(super) fn index_slot(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, iter: bool) -> Option<(VarId, usize)> {
         if !self.scalar_storage(id) { return None; }
         match *self.expr_res.get(&id)? {
             ExprRes::SelfField(_, f) => Some((sc.self_vid?, f)),
             ExprRes::FieldAccess(_, f) => {
                 let Expr::Field { base, .. } = *arena.get_expr(id).0 else { return None };
-                if let Some(ExprRes::Local(n)) = self.expr_res.get(&base) && let Some(v) = sc.self_vid && sc.lookup(n) == Some(v) {
+                let root = self.expr_res.get(&base);
+                if let Some(ExprRes::Local(n)) = root && let Some(v) = sc.self_vid && sc.lookup(n) == Some(v) {
                     return Some((v, f));
                 }
-                self.local_root_vid(arena, id, sc)?;
+                if !iter || !matches!(root, Some(ExprRes::Local(_))) { self.local_root_vid(arena, id, sc)?; }
                 self.inline_field(arena, id, sc, st)
             }
             _ => None,
@@ -215,10 +216,35 @@ impl Checker<'_> {
     pub(super) fn reserve_index(&self, arena: &Arena, id: ExprId, base: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         let mut roots = FxSet::default();
         self.collect_place_owners(arena, id, sum, sc, st, &mut roots);
-        if roots.len() == 1 && let Some((v, f)) = self.index_slot(arena, base, sc, st) && roots.contains(&v) {
+        if roots.len() == 1 && let Some((v, f)) = self.index_slot(arena, base, sc, st, false) && roots.contains(&v) {
             sc.index_roots.push((v, Some(f)));
         } else {
             sc.index_roots.extend(roots.into_iter().map(|v| (v, None)));
+        }
+    }
+
+    pub(super) fn check_iter_write(&mut self, sc: &mut SCtx, (owner, index): (VarId, Option<usize>), via: Option<TyId>, key: u32, span: Span) {
+        if sc.iter_owners.iter().any(|&((v, slot), copy)|
+            v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
+        ) {
+            let msg = format!("cannot mutate '{}' while iterating over it", sc.name_of(owner));
+            self.emit_e130(sc, key, span, msg, None);
+        }
+    }
+
+    // q=p can copy a parameter address without creating a borrow edge.
+    // Check the current destinations of q.field[i] after evaluating the RHS.
+    pub(super) fn check_iter_alias(&mut self, arena: &Arena, base: ExprId, sc: &mut SCtx, st: &State, key: u32, span: Span) {
+        let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&base) else { return };
+        let Expr::Field { base: ptr, .. } = *arena.get_expr(base).0 else { return };
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&ptr) else { return };
+        let Some(v) = sc.lookup(n) else { return };
+        if !st.param_alias.contains(&v) { return; }
+        // An alias cannot prove a disjoint write slot. The direct check reports v if reserved.
+        if sc.iter_owners.iter().any(|&((root, _), _)| root == v) { return; }
+        for (root, whole) in st.pointer_targets(v) {
+            let slot = (whole && self.scalar_storage(base)).then_some(f);
+            self.check_iter_write(sc, (root, slot), None, key, span);
         }
     }
 

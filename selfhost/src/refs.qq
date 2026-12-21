@@ -2,19 +2,15 @@
 
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct RefHit: fi, line, col uint, encl str
-struct CalRef: qual, name str
+struct CalRef: qual, name str, recv ?str
 struct RW:
  ctx const *Ctx
  mode uint // 0 = refs, 1 = callees
- q_mod, q_qual, q_name, cur_mod, cur_recv, encl str
- cur_fi uint
+ q_mod, q_qual, q_name, cur_mod, encl str, cur_fi uint
  q_is_type, bare_mod_ok, bare_type, bare_len, bare_const bool
- mods, aliases, locals *map.StrMap
- avals, lvals *Vec<str>
- hits *Vec<RefHit>
- cals *Vec<CalRef>
+ mods, aliases *map.StrMap, avals *Vec<str>, scope *sym.RefScope
+ hits *Vec<RefHit>, cals *Vec<CalRef>
 
-_set_loc(w *RW, nm, ty str) uses alloc { if nm.len > 0 && ty.len > 0 { w.lvals.push(ty); w.locals.set(nm, w.lvals.len) } }
 _res_alias(aliases const *map.StrMap, avals const *Vec<str>, nm str) str { if v = aliases.get(nm): return avals[v - 1]; nm }
 _add_hit(w *RW, fi, ln, col uint) uses alloc { if ln > 0 && fi < w.ctx.files.len: w.hits.push(RefHit{=fi line=ln =col encl=w.encl}) }
 
@@ -52,46 +48,53 @@ _rw_pat(w *RW, p_s, p_n, ln, col uint) uses alloc:
 
 _rw_if(w *RW, id, d uint) uses alloc:
  if id >= w.ctx.ifs.len: return
- df = w.ctx.ifs[id]; _rw_e(w, df.cond, d + 1); _rw_ss(w, df.th_s, df.th_n, d + 1)
- for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _rw_e(w, el.cond, d + 1); _rw_ss(w, el.b_s, el.b_n, d + 1) }
+ df = w.ctx.ifs[id]; _rw_e(w, df.cond, d + 1); _rw_ss(w, df.th_s, df.th_n, d + 1, df.bind)
+ for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _rw_e(w, el.cond, d + 1); _rw_ss(w, el.b_s, el.b_n, d + 1, el.bind) }
  _rw_ss(w, df.eb_s, df.eb_n, d + 1)
 
-_rw_ss(w *RW, s, n, d uint) uses alloc:
+_rw_ss(w *RW, s, n, d uint, first str="", loop uint=NO, pat uint=NO) uses alloc:
  if d > 256: return
+ track=w.mode==1 || w.q_qual.len>0; mark=w.scope.defs.len
+ if track: w.scope.bind(first)
+ if track && pat!=NO:
+  p=w.ctx.pats[pat]
+  for j..p.b_n: w.scope.bind(w.ctx.strs[p.b_s+j])
+ if loop!=NO:
+  st=w.ctx.stmts[loop]
+  if st.kind==SK_FOR_ITER { if track { w.scope.bind(st.s2) }; _rw_e(w,st.b,d) }
+  for q..st.f: _rw_e(w,w.ctx.ids[st.e+q],d)
  for i..n:
-  if s + i >= w.ctx.ids.len: return
+  if s + i >= w.ctx.ids.len: break
   sid = w.ctx.ids[s + i]
   if sid >= w.ctx.stmts.len: continue
   st = w.ctx.stmts[sid]; k = st.kind
-  if k == SK_DECL:
-   _rw_ty(w, st.a, st.line, st.col)
-   if w.mode==1 || w.q_is_type:
-    if st.a != NO: _set_loc(w, st.s, sym.te_head(w.ctx, st.a))
-    elif st.b != NO: _set_loc(w, st.s, sym.infer_init_ty(w.ctx, st.b))
-   _rw_e(w, st.b, d + 1)
+  if k == SK_DECL { _rw_ty(w, st.a, st.line, st.col); _rw_e(w, st.b, d + 1) }
   elif k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE, SK_RETURN: _rw_e(w, st.a, d + 1)
-  elif k == SK_UNPACK: _rw_e(w, st.c, d + 1)
-  elif k == SK_ASSIGN { if (w.mode==1 || w.q_is_type) && st.b == AO_SET && st.a < w.ctx.exprs.len && w.ctx.exprs[st.a].kind == EK_IDENT { _set_loc(w, w.ctx.exprs[st.a].s, sym.infer_init_ty(w.ctx, st.c)) }; _rw_e(w, st.a, d + 1); _rw_e(w, st.c, d + 1) }
+  elif k in SK_UNPACK,SK_ASSIGN { _rw_e(w, st.c, d + 1); if k==SK_ASSIGN && (!track || !w.scope.bind_set(st,w.aliases)): _rw_e(w, st.a, d + 1) }
   elif k == SK_GUARD { _rw_e(w, st.a, d + 1); if st.b == GK_RETURN: _rw_e(w, st.c, d + 1) }
   elif k == SK_IF: _rw_if(w, st.a, d + 1)
-  elif k == SK_WHILE { _rw_e(w, st.a, d + 1); for q..st.f { _rw_e(w, w.ctx.ids[st.e + q], d + 1) }; _rw_ss(w, st.b, st.c, d + 1) }
-  elif k == SK_FOR_RANGE || k == SK_FOR_ITER { _rw_e(w, st.a, d + 1); _rw_e(w, st.b, d + 1); for q..st.f { _rw_e(w, w.ctx.ids[st.e + q], d + 1) }; _rw_ss(w, st.c, st.d, d + 1) }
-  elif k == SK_MATCH { _rw_e(w, st.a, d + 1); for j..st.c { ar = w.ctx.arms[st.b + j]; _rw_pat(w, ar.p_s, ar.p_n, ar.line, ar.col); _rw_ss(w, ar.b_s, ar.b_n, d + 1) } }
+  elif k == SK_WHILE { _rw_e(w, st.a, d + 1); _rw_ss(w, st.b, st.c, d + 1, st.s, sid) }
+  elif k in SK_FOR_RANGE,SK_FOR_ITER { _rw_e(w, st.a, d + 1); if k == SK_FOR_RANGE { _rw_e(w, st.b, d + 1) }; _rw_ss(w, st.c, st.d, d + 1, st.s, sid) }
+  elif k == SK_MATCH { _rw_e(w, st.a, d + 1); _rw_arms(w, st.b, st.c, d + 1) }
   elif k == SK_DEFER || k == SK_TRUST: _rw_ss(w, st.a, st.b, d + 1)
+  if track: w.scope.after(st,w.mods,w.aliases)
+ if track: w.scope.restore(mark)
+
+_rw_arms(w *RW,s,n,d uint) uses alloc:
+ for i..n:
+  ar=w.ctx.arms[s+i]; _rw_pat(w,ar.p_s,ar.p_n,ar.line,ar.col)
+  _rw_ss(w,ar.b_s,ar.b_n,d,pat=if ar.p_n>0: ar.p_s else: NO)
 
 _match_field(w const *RW, ex const *Expr) bool:
  if ex.s != w.q_name: return false
  if w.q_qual.len == 0: return true
- has_bi = ex.a < w.ctx.exprs.len && w.ctx.exprs[ex.a].kind == EK_IDENT
- if !w.q_is_type: return has_bi && _res_alias(w.aliases, w.avals, w.ctx.exprs[ex.a].s) == w.q_qual
- if !has_bi: return true
+ if ex.a>=w.ctx.exprs.len || w.ctx.exprs[ex.a].kind!=EK_IDENT: return w.q_is_type
  bn = w.ctx.exprs[ex.a].s
- if bn == w.q_qual: return true
- if is_upper(bn): return false
- if ti = w.locals.get(bn): return w.lvals[ti - 1] == w.q_qual
- !(w.mods.has(bn) || w.aliases.has(bn))
+ if ty=w.scope.hint(bn): return w.q_is_type && (ty.len==0 || ty==w.q_qual)
+ if !w.q_is_type: return _res_alias(w.aliases,w.avals,bn)==w.q_qual
+ bn==w.q_qual || !(is_upper(bn) || w.mods.has(bn) || w.aliases.has(bn))
 
-_rw_e(w *RW, id, d uint) uses alloc:
+_rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
  if id == NO || id >= w.ctx.exprs.len || d > 256: return
  // Inspect leaves in place. The recursive walk below can mutate w.
  k = w.ctx.exprs[id].kind
@@ -101,8 +104,8 @@ _rw_e(w *RW, id, d uint) uses alloc:
   if w.mode != 0 || leaf.s != w.q_name: return
   if w.q_qual.len > 0:
    if k == EK_DOTIDENT { if !w.q_is_type: return }
-   elif w.q_is_type { if w.cur_recv != w.q_qual || (w.q_mod.len > 0 && w.cur_mod != w.q_mod): return }
-   elif !w.bare_mod_ok: return
+   elif w.q_is_type { if w.scope.receiver!=w.q_qual || !w.scope.member(leaf.s,types) || (w.q_mod.len > 0 && w.cur_mod != w.q_mod): return }
+   elif !w.bare_mod_ok || (types!=NO && w.cur_mod!=w.q_qual && w.scope.generic_fn(leaf.s,true)) || w.scope.hint(leaf.s,types)!=none || w.scope.member(leaf.s,types): return
   _add_hit(w, leaf.file, leaf.line, leaf.col)
   return
  ex = w.ctx.exprs[id]
@@ -110,9 +113,9 @@ _rw_e(w *RW, id, d uint) uses alloc:
  elif k == EK_CALL:
   if w.mode == 1 && ex.a < w.ctx.exprs.len:
    ce = w.ctx.exprs[ex.a]
-   if ce.kind == EK_IDENT { if tys.builtin_id(ce.s) == 0: w.cals.push(CalRef{qual="" name=ce.s}) }
-   elif ce.kind == EK_FIELD { q = if ce.a < w.ctx.exprs.len && w.ctx.exprs[ce.a].kind == EK_IDENT: w.ctx.exprs[ce.a].s else: ""; w.cals.push(CalRef{qual=q name=ce.s}) }
-  _rw_e(w, ex.a, d + 1)
+   if ce.kind == EK_IDENT { if tys.builtin_id(ce.s)==0 && w.scope.hint(ce.s,ex.c)==none { cals=w.cals; cals.push(CalRef{qual="" name=ce.s recv=if w.scope.free_call(ce.s,ex.c): "" else: w.scope.receiver}) } }
+   elif ce.kind==EK_FIELD && ce.a<w.ctx.exprs.len && w.ctx.exprs[ce.a].kind==EK_IDENT { q=w.ctx.exprs[ce.a].s; cals=w.cals; cals.push(CalRef{qual=q name=ce.s recv=w.scope.hint(q)}) }
+  _rw_e(w, ex.a, d + 1, ex.c)
   for i..ex.c: _rw_ty(w, w.ctx.ids[ex.b + i], ex.line, ex.col)
   for i..ex.ival: _rw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
  elif k == EK_CAST { _rw_ty(w, ex.a, ex.line, ex.col); _rw_e(w, ex.b, d + 1) }
@@ -126,20 +129,25 @@ _rw_e(w *RW, id, d uint) uses alloc:
  elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b { _rw_e(w, w.ctx.ids[ex.a + i], d + 1) } }
  elif k == EK_IN { _rw_e(w, ex.a, d + 1); for i..ex.c { _rw_e(w, w.ctx.ids[ex.b + i], d + 1) } }
  elif k == EK_IF: _rw_if(w, ex.a, d + 1)
- elif k == EK_MATCH { _rw_e(w, ex.a, d + 1); for j..ex.c { ar = w.ctx.arms[ex.b + j]; _rw_pat(w, ar.p_s, ar.p_n, ar.line, ar.col); _rw_ss(w, ar.b_s, ar.b_n, d + 1) } }
+ elif k == EK_MATCH { _rw_e(w, ex.a, d + 1); _rw_arms(w, ex.b, ex.c, d + 1) }
  elif k == EK_TRUST: _rw_ss(w, ex.a, ex.b, d + 1)
  elif k == EK_CATCH { _rw_e(w, ex.a, d + 1); for j..ex.c { ca = w.ctx.carms[ex.b + j]; _rw_ss(w, ca.b_s, ca.b_n, d + 1) } }
  elif k == EK_GENERIC_REF { _rw_e(w, ex.a, d + 1); for i..ex.c { _rw_ty(w, w.ctx.ids[ex.b + i], ex.line, ex.col) } }
- elif k == EK_LAMBDA { for i..ex.b { lp = w.ctx.lam_params[ex.a + i]; if lp.ty != NO: _rw_ty(w, lp.ty, lp.line, lp.col) }; _rw_ss(w, ex.c, ex.d, d + 1) }
+ elif k == EK_LAMBDA:
+  mark=w.scope.defs.len; saved=w.scope.frame; outer=w.scope.receiver; w.scope.frame=mark; w.scope.receiver=""
+  for i..ex.b:
+   lp=w.ctx.lam_params[ex.a+i]
+   _rw_ty(w,lp.ty,lp.line,lp.col)
+   if w.mode==1 || w.q_qual.len>0: w.scope.typed(lp.name,lp.ty)
+  _rw_ss(w,ex.c,ex.d,d+1); w.scope.restore(mark); w.scope.frame=saved; w.scope.receiver=outer
 
-_setup_imps(w *RW, m Mod) uses alloc:
+_setup_imps(w *RW, m Mod, wsp *Pool) uses alloc:
+ if w.mode==1 || w.q_qual.len>0: w.scope.prepare(m,w.q_name,wsp)
  w.aliases.clear(); w.avals.clear(); w.bare_mod_ok = w.q_qual.len > 0 && !w.q_is_type && m.name == w.q_qual
  for ii..m.imp_n:
   imp = w.ctx.imports[m.imp_s + ii]; st = import_name(w.ctx,imp); al=import_alias(imp)
   if al!=st { w.avals.push(st); w.aliases.set(al, w.avals.len) }
-  if !w.q_is_type && st == w.q_qual:
-   if imp.kind == IK_ALL: w.bare_mod_ok = true
-   elif imp.kind == IK_LIST { for ji..imp.item_n { if w.ctx.imp_items[imp.item_s + ji].name == w.q_name: w.bare_mod_ok = true } }
+  if !w.q_is_type && st==w.q_qual && sym.exposes(w.ctx,imp,w.q_name): w.bare_mod_ok=true
   if w.mode == 0 && imp.kind == IK_LIST:
    for ji..imp.item_n:
     it = w.ctx.imp_items[imp.item_s + ji]
@@ -160,15 +168,6 @@ _bare_names(w *RW,m Mod,receivers *map.StrMap) bool uses alloc:
    if d.kind==DK_CONST && (d.ty==NO || w.ctx.tys[d.ty].kind!=TE_ARRAY): w.bare_const=false
    w.bare_len=false
  ty
-
-_seed_fn(w *RW, m Mod, fd FnDecl) uses alloc:
- w.locals.clear(); w.lvals.clear(); w.cur_recv = fd.recv
- if fd.recv.len > 0:
-  _set_loc(w, "self", fd.recv)
-  for di..m.decl_n:
-   dl = w.ctx.decls[m.decl_s + di]
-   if dl.kind == DK_STRUCT && dl.name == fd.recv { for fi..dl.d { fl = w.ctx.fields[dl.c + fi]; _set_loc(w, fl.name, sym.te_head(w.ctx, fl.ty)) }; break }
- for i..fd.par_n { p = w.ctx.params[fd.par_s + i]; _set_loc(w, p.name, sym.te_head(w.ctx, p.ty)) }
 
 _mod_path(ctx const *Ctx, mi uint) str { fi=ctx.mods[mi].file; if fi<ctx.files.len: ctx.files[fi].path else: "" }
 
@@ -193,10 +192,10 @@ _sort_dedup_hits(ctx const *Ctx, v *Vec<RefHit>, order *Vec<uint>) uses alloc:
 /// Collects deterministically sorted AST references without mutating the context.
 collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc mem:
  qm = ""; qq = ""; qn = ""; sym.parse_query(query, &qm, &qq, &qn)
- mods = map.str_new(); aliases = map.str_new(); locals = map.str_new()
- avals = vec.new<str>(); lvals = vec.new<str>(); cals = vec.new<CalRef>()
- w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals =hits cals=&cals}
- if w.q_is_type: for mi..ctx.mods.len: w.mods.set(ctx.mods[mi].name,1)
+ mods = map.str_new(); aliases = map.str_new(); scope = sym.ref_scope(ctx)
+ avals = vec.new<str>(); cals = vec.new<CalRef>()
+ w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases scope=&scope avals=&avals =hits cals=&cals}
+ if w.q_is_type: for i,m in ctx.mods: w.mods.set(m.name,i)
  // Parser.def_uint creates implicit types, and dotted patterns may include spaces.
  literal=qn!="uint" && !str.contains(qn,".")
  // Visiting matching modules in path order keeps the resulting hit list nearly sorted.
@@ -211,10 +210,10 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  for mi in visit:
   m=ctx.mods[mi]
   src=if literal && m.file<ctx.files.len: ctx.files[m.file].src else: ""
-  w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, m)
+  w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, m, wsp)
   ty=_bare_names(&w,m,&receivers)
   for di..m.decl_n:
-   dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file; w.cur_recv = ""
+   dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file
    if src.len>0:
     // Parser names borrow source tokens. Fall back to the AST for non-source names.
     lo=(dl.name.ptr as uint)-(src.ptr as uint)
@@ -227,18 +226,24 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
      shadow=if fd.rtp_n>0: _has_tp(&w,fd.rtp_s,fd.rtp_n) else: receivers.has(fd.recv)
      w.bare_type=!shadow && !_has_tp(&w,fd.tp_s,fd.tp_n)
     w.encl = if fd.recv.len > 0: join3(wsp, fd.recv, ".", fd.name) else: fd.name
-    if w.q_is_type: _seed_fn(&w, m, fd)
     _rw_ty(&w, fd.ret, fd.line, fd.col)
-    for pi..fd.par_n { p = ctx.params[fd.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) }
+    for pi..fd.par_n:
+     p=ctx.params[fd.par_s+pi]; _rw_ty(&w,p.ty,p.line,p.col)
+     // Defaults see module values before types, without parameters or receiver fields.
+     if p.def_e!=NO:
+      w.scope.clear(); outer=w.bare_mod_ok
+      w.bare_mod_ok=if w.scope.value.len>0: w.bare_len else: w.bare_type
+      _rw_e(&w,p.def_e,0); w.bare_mod_ok=outer
+    if w.q_qual.len>0: w.scope.seed(fd)
     for ri..fd.req_n: _rw_e(&w, ctx.ids[fd.req_s + ri], 0)
     for ei..fd.ens_n: _rw_e(&w, ctx.ids[fd.ens_s + ei], 0)
     _rw_ss(&w, fd.body_s, fd.body_n, 0)
    elif k == DK_STRUCT { w.encl = dl.name; for fi..dl.d { f = ctx.fields[dl.c + fi]; _rw_ty(&w, f.ty, f.line, f.col) } }
    elif k == DK_ENUM { w.encl = dl.name; for vi..dl.d { vr = ctx.variants[dl.c + vi]; for fi..vr.f_n { f = ctx.fields[vr.f_s + fi]; _rw_ty(&w, f.ty, f.line, f.col) } } }
-   elif k == DK_CONST || k == DK_GLOBAL { w.encl = dl.name; _rw_ty(&w, dl.ty, dl.line, dl.col); w.locals.clear(); w.lvals.clear(); _rw_e(&w, dl.val, 0) }
+   elif k == DK_CONST || k == DK_GLOBAL { w.encl = dl.name; _rw_ty(&w, dl.ty, dl.line, dl.col); w.scope.clear(); _rw_e(&w, dl.val, 0) }
    elif k == DK_EXTERN { w.encl = dl.name; _rw_ty(&w, dl.ty, dl.line, dl.col); for pi..dl.b { p = ctx.params[dl.a + pi]; _rw_ty(&w, p.ty, p.line, p.col) } }
    elif k == DK_IFACE { w.encl = dl.name; for ii..dl.b { im = ctx.imethods[dl.a + ii]; _rw_ty(&w, im.ret, im.line, im.col); for pi..im.par_n { p = ctx.params[im.par_s + pi]; _rw_ty(&w, p.ty, p.line, p.col) } } }
-   elif k == DK_TEST { w.encl = "test"; w.locals.clear(); w.lvals.clear(); _rw_ss(&w, dl.a, dl.b, 0) }
+   elif k == DK_TEST { w.encl = "test"; w.scope.clear(); _rw_ss(&w, dl.a, dl.b, 0) }
  _sort_dedup_hits(ctx, hits, &visit)
 
 _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
@@ -265,14 +270,16 @@ _set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k
 _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
  mods = map.str_new(); qmap = map.str_new(); bmap = map.str_new(); mmap = map.str_new()
  slots=vec.new<sym.DeclId>()
- aliases = map.str_new(); locals = map.str_new(); avals = vec.new<str>(); lvals = vec.new<str>()
+ aliases = map.str_new(); scope = sym.ref_scope(ctx); avals = vec.new<str>()
  hits = vec.new<RefHit>(); cals = vec.new<CalRef>(); seen = map.str_new(); sb = str.buf_with_cap(128)
- w=RW{=ctx mode=1 mods=&mods aliases=&aliases locals=&locals avals=&avals lvals=&lvals hits=&hits cals=&cals}
+ w=RW{=ctx mode=1 mods=&mods aliases=&aliases scope=&scope avals=&avals hits=&hits cals=&cals}
+ for i,m in ctx.mods: w.mods.set(m.name,i)
  for id in found:
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
   if dl.kind!=DK_FN: continue
-  m=ctx.mods[mi]; fd=ctx.fndecls[dl.a]; _setup_imps(&w,m)
-  _seed_fn(&w, m, fd); w.cals.clear()
+  m=ctx.mods[mi]; fd=ctx.fndecls[dl.a]
+  if w.cur_mod!=m.name { _setup_imps(&w,m,wsp); w.cur_mod=m.name }
+  w.scope.seed(fd); w.cals.clear()
   for ri..fd.req_n: _rw_e(&w, ctx.ids[fd.req_s + ri], 0)
   for ei..fd.ens_n: _rw_e(&w, ctx.ids[fd.ens_s + ei], 0)
   _rw_ss(&w, fd.body_s, fd.body_n, 0)
@@ -282,7 +289,7 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
    // An ambiguous query needs one shared index for all its declarations.
    if found.len==1: for c in w.cals: names.set(c.name,1)
    for cm..ctx.mods.len:
-    mod=ctx.mods[cm]; w.mods.set(mod.name,1)
+    mod=ctx.mods[cm]
     for ci..mod.decl_n:
      idx=mod.decl_s+ci; decl=&ctx.decls[idx]
      if !(decl.kind in DK_FN,DK_EXTERN) || (names.len>0 && !names.has(decl.name)): continue
@@ -296,18 +303,17 @@ _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str
    cr = w.cals[ci]; hv = NO
    if cr.qual.len > 0:
     rm = _res_alias(w.aliases, w.avals, cr.qual)
-    if w.mods.has(rm): hv = qmap.get(join3(wsp, rm, ".", cr.name)) ?? NO
-    elif ti = w.locals.get(cr.qual): hv = mmap.get(join3(wsp, w.lvals[ti - 1], ".", cr.name)) ?? NO
+    if ty=cr.recv: hv=mmap.get(join3(wsp,ty,".",cr.name)) ?? NO
+    elif w.mods.has(rm): hv = qmap.get(join3(wsp, rm, ".", cr.name)) ?? NO
     elif is_upper(cr.qual): hv = mmap.get(join3(wsp, cr.qual, ".", cr.name)) ?? NO
     else: hv = bmap.get(cr.name) ?? NO
    else:
-    if fd.recv.len > 0: hv = qmap.get(join3(wsp, join3(wsp, m.name, ".", fd.recv), ".", cr.name)) ?? NO
+    if recv=cr.recv: hv=qmap.get(join3(wsp,join3(wsp,m.name,".",recv),".",cr.name)) ?? NO
     if hv == NO: hv = qmap.get(join3(wsp, m.name, ".", cr.name)) ?? NO
     if hv == NO:
      for ii..m.imp_n:
       imp = ctx.imports[m.imp_s + ii]; st = import_name(ctx,imp)
-      if imp.kind == IK_ALL: hv = qmap.get(join3(wsp, st, ".", cr.name)) ?? NO
-      elif imp.kind == IK_LIST { for ji..imp.item_n { if ctx.imp_items[imp.item_s + ji].name == cr.name { hv = qmap.get(join3(wsp, st, ".", cr.name)) ?? NO; break } } }
+      if sym.exposes(ctx,imp,cr.name): hv=qmap.get(join3(wsp,st,".",cr.name)) ?? NO
       if hv != NO: break
     if hv == NO: hv = bmap.get(cr.name) ?? NO
    if hv == NO || hv == 0: continue
@@ -351,7 +357,7 @@ cmd_std(st, n uint) int uses io alloc mem:
   ctx = ctx_new(); defer close_ctx_srcs(&ctx)
   fv = vec.with_cap<str>(1); fv.push(fp)
   if !parse_files_only(&ctx, &fv): return 1
-  io.print(doc.format_sigs_ast(&ctx, SigsOpts{no_deps=true no_std=false layout=false lines=true json=as_json only_pub=!show_all root_mod=sub}))
+  io.print(doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all}))
   return 0
  terms=vec.new<str>()
  scan_std(&sp,sdir,as_json,&terms)

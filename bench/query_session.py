@@ -121,6 +121,13 @@ def check_import_targets(qq, cwd):
             entry.write_text(f"import {first} as a\nimport bridge\nmain(): assert(a.local()+bridge.read()>0)\n")
             assert same(query, "c")["ok"]
 
+        # Both import paths reach the same SDK file. Its peer is in the SDK, even under the project.
+        (sdk / "sub").mkdir()
+        (sdk / "sub/calc.qq").write_text("import amount: remote\nvalue() uint: remote()\n")
+        for base in ("std", "libqq", "std"):
+            entry.write_text(f"import {base}/sub/calc\nmain(): assert(calc.value()==42)\n")
+            assert same(query, "c")["ok"]
+
         # Unchanged entry, disappearing dependency. A sibling of the same name must never take its place.
         folder = cwd / "other"
         folder.mkdir()
@@ -165,6 +172,7 @@ def check_link_targets(qq, cwd):
     with session(qq, cwd, "via/lib/widget.qq", "b/lib/widget.qq") as query:
         for name, count in (("a", 2), ("b", 1), ("a", 2)):
             point(name)
+            assert same(query, "s")["out"].count("who()") == count
             assert same(query, "x who")["out"].count("(fn who)") == count
     for entry, std in (("via", "a"), ("a", "via")):
         with session(qq, cwd, f"{entry}/lib/read.qq", std=cwd / std / "lib") as query:
@@ -178,6 +186,11 @@ def check_link_targets(qq, cwd):
                 assert not same(query, "c")["ok"]
 
     # A direct link as QQ_STD must follow installation changes, just like a linked parent.
+    (cwd / "main.qq").write_text("import std/widget\nmain(): assert(widget.who()==1)\n")
+    for suffix in ("", "/", "/."):
+        point("a/lib")
+        with session(qq, cwd, "main.qq", std=str(link) + suffix) as query:
+            assert same(query, "c")["ok"]
     with session(qq, cwd, "a/lib/read.qq", std=link) as query:
         for name in ("a/lib", "b/lib", "a/lib"):
             point(name)
@@ -193,9 +206,24 @@ def check_project_changes(qq, cwd):
     inner = src / "qq.toml"
     inner.write_bytes(b"")
     entry = src / "app" / "main.qq"
-    entry.write_text("main(): _=0\n")
     valid = 'entry="src/app/main.qq"\n'
     mf.write_text(valid)
+    with session(qq, entry.parent) as query:
+        assert "missing project entry" in query("c")["err"]
+    # Relative and implicit roots still depend on the manifest above cwd.
+    (src / "helper.qq").write_text("value() uint: 1\n")
+    entry.write_text("import helper\nmain(): _=helper.value()\n")
+    for roots in ((), (entry.name,)):
+        with session(qq, entry.parent, *roots) as query:
+            assert same(query, "c")["ok"]
+            mf.write_text(valid + 'src="other"\n')
+            assert not same(query, "c")["ok"]
+            mf.write_text(valid)
+            assert same(query, "c")["ok"]
+    deep = entry.parent / ("d/" * 32)
+    deep.mkdir(parents=True)
+    with session(qq, deep) as query:
+        assert same(query, "c")["ok"]
     # Enough roots to exercise concurrent verification, with a partial batch at the end.
     paths = [src / f"unit{i}.qq" for i in range(35)]
     for i, path in enumerate(paths):
@@ -312,6 +340,84 @@ def check_ref_order(qq, cwd):
         same(query, "c", "x items.Item")
         hits = same(query, "refs Item")["out"]
         assert [(h["line"], h["col"]) for h in hits] == [(1, 1), (2, 1), (3, 2), (5, 15)]
+
+    # Receiver hints must follow local scope in fresh and cached queries.
+    entry = cwd / "scope.qq"
+    (cwd / "library.qq").write_text("read() uint: 9\n")
+    (cwd / "factory.qq").write_text("struct A: n uint\nA.read() uint: n\nA.close(): _=0\nnew() A: A{3}\npool_new() A: A{4}\n")
+    (cwd / "choice.qq").write_text("pick<X>(n X) X: n\n")
+    types = "struct A: n uint\nA.read() uint: n\nstruct B: n uint\nB.read() uint: n\n"
+    with session(qq, cwd, entry.name) as query:
+        def check_refs(text, expected, ok=True):
+            entry.write_text(text)
+            assert same(query, "c")["ok"] == ok
+            for name, lines in expected.items():
+                rows = same(query, "refs " + name)["out"]
+                actual = [r["line"] for r in rows if r["file"] == entry.name]
+                assert actual == lines, (name, actual, lines)
+
+        # A default refers to declarations in its module, never to generated call arguments.
+        (cwd / "limits.qq").write_text("const LIMIT=8\nstruct Header: n word\n")
+        check_refs("import limits as cfg\nvalue(cfg uint,n uint=cfg.LIMIT) uint: n+cfg\n"
+                   "run() uint: value(1)+value(2)\n", {"limits.LIMIT": [2]})
+        check_refs("import limits.*\nstruct T: LIMIT uint\nT.read(n uint=LIMIT) uint: n\n"
+                   "width<Header>(n uint=Header.size) uint: n\n", {"limits.LIMIT": [3], "T.LIMIT": [], "limits.Header": []})
+        check_refs("import limits: LIMIT\nconst LIMIT=9\nread(n uint=LIMIT) uint: n\n",
+                   {"limits.LIMIT": [1], "scope.LIMIT": [3]})
+
+        # The RHS sees the old field, the block sees the new local.
+        body = types + """struct T: item A, n uint
+T.pick(n uint) uint:
+ if n>0:
+  BIND
+  _=item.read()
+ n+item.read()
+T.forward() uint: pick(3)
+"""
+        for bind in ("n,item=(item.read(),B{n})", "n,item:=(item.read(),B{n})", "n=item.read(); item B=B{n}"):
+            check_refs(body.replace("BIND", bind), {"A.read": [8, 10], "B.read": [9], "T.item": [8, 10],
+                                                   "T.pick": [11], "T.n": []})
+            text = same(query, "x T.pick")["out"]
+            assert "A.read() uint" in text and "B.read() uint" in text
+        for op in ("=", ":="):
+            check_refs(types + f"struct T: a A, b B\nT.swap() uint:\n a,b{op}(b,a)\n x=a.read()\n x+b.read()\n",
+                       {"T.a": [7], "T.b": [7], "B.read": [8], "A.read": [9]})
+        check_refs(body.replace("BIND", "n,item=pair(item.read())") +
+                   "pair(n uint) (uint,B): (n,B{n})\nbad() uint: false\n", {"B.read": [9]}, ok=False)
+        assert "B.read() uint" in same(query, "x T.pick")["out"]
+        check_refs(body.replace("BIND", "n,item=pair(item)") +
+                   "pair<B>(v B) (uint,B): (1,v)\npick<X>(n X) X: n\n"
+                   "copy<B>(v B) uint { local=v; local.read() }\nmain() uint: copy(A{1})\n"
+                   "enum Mood: Hot, Cold\nMood.flip() Mood: Cold\nstruct F: pick uint\nF.get() uint: pick(3)\n",
+                   {"A.read": [9, 10, 14], "Mood.Cold": [17], "scope.pick": [11, 19], "T.pick": [], "F.pick": []})
+        assert "B.read() uint" not in same(query, "x T.pick")["out"]
+        for owner in ("T.forward", "F.get"):
+            assert "pick<X>(" in same(query, "x " + owner)["out"]
+        # A closure captures named locals, never an implicit receiver field.
+        check_refs("import library as r\nstruct A: n uint\nA.read() uint: n\nstruct T: r A\n"
+                   "invoke(cb Fn() uint) uint: cb()\nT.outer() uint:\n first=r.read()\n first+invoke(|| r.read())\n"
+                   "T.capture(r A) uint: invoke(|| r.read())\npick() uint: 2\nT.pick() uint: 1\n"
+                   "T.nested() uint: invoke(|| pick())\nmut count uint=1\nrun() uint uses mem:\n count=2\n pick=|| 1\n count+pick()\n",
+                   {"A.read": [7, 9], "library.read": [8], "T.r": [7], "T.pick": [], "scope.pick": [12], "scope.count": [15, 17]})
+        text = same(query, "x T.outer")["out"]
+        assert "A.read() uint" in text and "library.read() uint" in text
+        assert "T.pick() uint" not in same(query, "x T.nested")["out"]
+        for bind in ("out=vec.new()", "use out=vec.new()", "temp=vec.new(); out=temp", "temp=vec.new(); out,_=(temp,0)"):
+            check_refs("import factory as vec\nimport choice: pick\nstruct T: n uint\nT.pick(n uint) uint: n+1\n"
+                       "T.work() uint { " + bind + "; pick(out.read()) }\n",
+                       {"factory.A.read": [5], "choice.pick": [2, 5], "T.pick": []})
+            assert "choice.pick<X>(" in same(query, "x T.work")["out"]
+        check_refs("import factory: pool_new\nwork() uint { a=pool_new(); a.read() }\n",
+                   {"factory.A.read": [2], "factory.pool_new": [1, 2]})
+        check_refs("import choice: pick\nstruct F: pick fn(uint) uint\n"
+                   "F.run() uint: pick(1)\nF.direct() uint: pick<uint>(1)\nstruct G: n uint\n"
+                   "G.pick<X>(x X) uint: 4\nG.run() uint: pick(3)\nG.direct() uint: pick<uint>(3)\n",
+                   {"F.pick": [3], "G.pick": [8], "choice.pick": [1, 4, 7]})
+        assert "choice.pick<X>(" not in same(query, "x F.run")["out"]
+        assert "G.pick<X>(" in same(query, "x G.direct")["out"]
+        check_refs("import library\nrun() uses alloc:\n use library=vec.new<uint>()\n library.push(1)\n",
+                   {"Vec.push": [4], "Buf.push": [], "library.push": []})
+        assert "vec.Vec<T>.push(" in same(query, "x run")["out"]
 
 
 def check_sigs(qq, cwd):

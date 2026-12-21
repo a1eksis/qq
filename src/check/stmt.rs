@@ -1,7 +1,4 @@
-use super::collect::*;
-use super::fx::*;
-use super::sigs::emit_insert;
-use super::*;
+use super::{collect::*, fx::*, sigs::emit_insert, *};
 
 pub(super) struct IfParts<'b> {
     pub cond_bind: &'b Option<String>,
@@ -50,7 +47,8 @@ impl Checker<'_> {
         let nparams = self.fns[fi].params.len();
         for pi in 0..nparams {
             let (pt, uf) = (self.fns[fi].params[pi].1, self.fns[fi].params[pi].2);
-            ctx.define(&self.fns[fi].params[pi].0, pt);
+            let kind = self.closure_bounds.inferred.get(&(fid, pi)).copied().map_or(BindingKind::Local, BindingKind::Closure);
+            ctx.bind(&self.fns[fi].params[pi].0, pt, kind);
             if uf && let Some((s, _)) = self.types.struct_id_of(pt) {
                 ctx.withs.push((self.fns[fi].params[pi].0.clone(), s));
             }
@@ -67,6 +65,7 @@ impl Checker<'_> {
         ctx.in_inf_ret_tail = ret_inferred;
         let tail_ty = self.check_block(arena, ctx, &body, (!ret_inferred && old_ret != self.types.void).then_some(old_ret));
         ctx.in_inf_ret_tail = false;
+        self.closure_return(arena, ctx, tail_ty, &body, None);
         if ret_inferred {
             if !report && !ctx.value_return && tail_ty == self.types.void { self.callbacks.observe_tail(fi, arena, &body); }
             if tail_ty != self.types.void && tail_ty != self.types.error {
@@ -128,15 +127,16 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_block(&mut self, arena: &Arena, ctx: &mut FnCtx, stmts: &[StmtId], tail_exp: Option<TyId>) -> TyId {
-        let (saved_withs, saved_inf, saved_peer) = (ctx.withs.len(), ctx.in_inf_ret_tail, ctx.peer_tail);
+        let (saved_withs, saved_inf, saved_mode) = (ctx.withs.len(), ctx.in_inf_ret_tail, ctx.tail_mode);
         let mut last = self.types.void;
         for (i, &sid) in stmts.iter().enumerate() {
             let is_t = i + 1 == stmts.len();
-            (ctx.in_inf_ret_tail, ctx.peer_tail) = (saved_inf && is_t, is_t && (saved_peer || tail_exp.is_none()));
+            ctx.in_inf_ret_tail = saved_inf && is_t;
+            ctx.tail_mode = if !is_t { MODE_VAL } else if tail_exp.is_none() { saved_mode | super::expr::MODE_PEER } else { saved_mode };
             last = self.check_stmt(arena, ctx, sid, is_t.then_some(tail_exp).flatten());
+            if is_t && (saved_inf || tail_exp.is_some() || ctx.discard_tail) && matches!(self.types.get(last), Ty::Closure { .. }) { self.closure_tail(arena, ctx, sid, last, tail_exp.is_none()); }
         }
-        (ctx.in_inf_ret_tail, ctx.peer_tail) = (saved_inf, saved_peer);
-        ctx.withs.truncate(saved_withs);
+        ctx.withs.truncate(saved_withs); (ctx.in_inf_ret_tail, ctx.tail_mode) = (saved_inf, saved_mode);
         last
     }
 
@@ -162,7 +162,8 @@ impl Checker<'_> {
     }
 
     // Check breaks during the normal walk, including guards and expressions.
-    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, body: &[StmtId]) -> bool {
+    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, invs: &[ExprId], body: &[StmtId]) -> bool {
+        for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
         let outer = std::mem::take(&mut self.loop_break);
         ctx.loop_depth += 1;
         self.check_block(arena, ctx, body, None);
@@ -173,10 +174,11 @@ impl Checker<'_> {
 
     fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>) -> TyId {
         let (st, span) = arena.get_stmt(sid);
+        if ctx.tail_mode & MODE_CAUGHT != 0 && !matches!(st, Stmt::Expr(_) | Stmt::If { .. } | Stmt::Match { .. } | Stmt::Trust { .. }) { ctx.tail_mode &= !MODE_CAUGHT; }
         match st {
             Stmt::Expr(e) => {
                 let discard = ctx.discard_tail || (tail_exp.is_none() && !ctx.in_inf_ret_tail);
-                let m = if discard { MODE_STMT } else if ctx.peer_tail { super::expr::MODE_PEER } else { MODE_VAL };
+                let m = if discard { MODE_STMT | (ctx.tail_mode & MODE_CAUGHT) } else { ctx.tail_mode };
                 let t = self.check_expr_inner(arena, ctx, *e, tail_exp, m);
                 let Some(exp) = tail_exp.filter(|_| t != self.types.void && t != self.types.error) else { return t };
                 let inner = self.types.unwrap_opts(exp);
@@ -191,8 +193,7 @@ impl Checker<'_> {
                 let vt = self.resolve_type_ctx(ctx, ty, span);
                 if ctx.report && vt == self.types.void { self.diags.error("E116", span, "local cannot have type void"); }
                 if let Some(v) = value {
-                    let et = self.check_expr(arena, ctx, *v, Some(vt));
-                    self.check_compat_expr(arena, ctx, *v, et, vt, span);
+                    self.check_initializer(arena, ctx, *v, Some(vt), span);
                 } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
                 }
@@ -241,31 +242,29 @@ impl Checker<'_> {
                     ctx.define(bn, bt);
                     if ctx.report { self.stmt_var_ty.insert(sid, bt); }
                 }
-                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
-                let breaks = self.check_loop_body(arena, ctx, body);
-                if !breaks && matches!(arena.get_expr(*cond).0, Expr::Bool(true)) {
-                    self.forever_loops.insert(sid);
-                }
+                let breaks = self.check_loop_body(arena, ctx, invs, body);
+                if !breaks && matches!(arena.get_expr(*cond).0, Expr::Bool(true)) { self.forever_loops.insert(sid); }
             }
             Stmt::ForRange { var, start, end, invs, body, .. } => {
-                self.check_expr(arena, ctx, *start, Some(self.types.u64_));
-                self.check_expr(arena, ctx, *end, Some(self.types.u64_));
-                ctx.push_scope();
-                ctx.bind(var, self.types.u64_, BindingKind::Loop);
+                for bound in [*start, *end] { self.check_bound(arena, ctx, bound, "range bound"); }
+                ctx.push_scope(); ctx.bind(var, self.types.u64_, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
-                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
-                self.check_loop_body(arena, ctx, body);
+                self.check_loop_body(arena, ctx, invs, body);
             }
             Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
+                let before = self.diags.items.len();
                 let it = self.check_expr(arena, ctx, *iter, None);
-                let et = self.vec_buf_elem(it).map(|x| x.2).or_else(|| self.types.elem_ty(it)).unwrap_or(self.types.u64_);
+                let elem = self.vec_buf_elem(it).map(|x| x.2).or_else(|| self.types.elem_ty(it).filter(|_| !matches!(self.types.get(it), Ty::Ptr { .. })));
+                if ctx.report && elem.is_none() && it != self.types.error && self.diags.items.len() == before {
+                    self.diags.error("E116", arena.get_expr(*iter).1, format!("cannot iterate over value of type '{}'", self.types.display(it)));
+                }
+                let et = elem.unwrap_or_else(|| self.failed_projection(ctx, it));
                 ctx.push_scope();
                 if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop); }
                 ctx.bind(var, et, BindingKind::Loop);
                 if ctx.report { self.stmt_var_ty.insert(sid, et); }
                 if let Some(fl) = filter { self.check_cond(arena, ctx, *fl, None, None); }
-                for &iv in invs { self.check_cond(arena, ctx, iv, None, None); }
-                self.check_loop_body(arena, ctx, body);
+                self.check_loop_body(arena, ctx, invs, body);
             }
             Stmt::Match { scrut, arms } => return self.check_match(arena, ctx, *scrut, arms, tail_exp, false),
             Stmt::Trust { is_arena, body } => return self.check_trust_block(arena, ctx, *is_arena, body, tail_exp),
@@ -346,7 +345,7 @@ impl Checker<'_> {
                 }
                 let vt = self.check_expr(arena, ctx, value, None);
                 let vt = if vt == self.types.void { self.value_error(ctx, arena.get_expr(value).1) } else { vt };
-                ctx.define(name, vt);
+                ctx.bind(name, vt, self.binding_kind(arena, ctx, value, vt));
                 self.expr_ty[target.0 as usize] = vt;
                 if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }
                 return;
@@ -368,6 +367,7 @@ impl Checker<'_> {
                 self.diags.error("E116", span, msg.replace("{}", &self.types.display(vt)));
             }
         } else {
+            self.closure_assignment(arena, ctx, Some(target), value, vt, rhs_exp);
             self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);
         }
     }
@@ -380,6 +380,7 @@ impl Checker<'_> {
         match val {
             Some(v) => {
                 let vt = self.check_expr(arena, ctx, v, (!ret_inferred).then_some(ret));
+                self.closure_return(arena, ctx, vt, &[], Some(v));
                 if ret_inferred {
                     if ctx.report && vt == self.types.void && !self.expr_exits(arena, v, false) { ctx.empty_return.get_or_insert(span); }
                     if vt != self.types.error { self.merge_inferred_ret_expr(arena, ctx, vt, Some(v), span); }

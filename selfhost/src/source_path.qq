@@ -51,6 +51,28 @@ standard_dir(sp *Pool,p str) str uses io alloc mem:
 input(sp *Pool,p str,win bool) str uses alloc:
  if win: sp.dup(p) else: norm_path(sp,p)
 
+// Regular files with distinct lowercase module names need no realpath calls.
+// Fall back for Windows short names, case differences and non-ASCII paths.
+may_repeat(files const *Vec<str>) bool uses io alloc mem:
+ if files.len<2: return false
+ if on_windows(): return true
+ names=map.str_with_cap(files.len)
+ for f in *files:
+  leaf=path_base(f)
+  if leaf.len<4 || !str.ends_with(leaf,".qq"): return true
+  for b in leaf[..leaf.len-3]:
+   if !('a'<=b<='z'||b=='_'||str.is_digit(b)): return true
+  names.set(leaf,1)
+ names.len!=files.len
+
+// Only after checking the file kind. A symlink must still get its diagnostic.
+duplicate(sp *Pool,seen *map.StrMap,path str) bool uses io alloc mem:
+ key=pkg_cache.canon(sp,path)
+ if key.len==0: return false
+ n=seen.len
+ seen.set(key,1)
+ seen.len==n
+
 // Report filters must match the exact names stored on loaded files.
 roots(sp *Pool,files *Vec<str>) map.StrMap uses io alloc mem:
  win=windows(files)

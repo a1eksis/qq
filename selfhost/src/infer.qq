@@ -195,7 +195,7 @@ _pending(fc *FnCtx, ex *Expr) uint:
  value_error(fc,ex.a)
 
 // Keep compatible defaults. Defer a changed hint until typed arguments bind.
-_infer_literal(sm *Sema,fd *FnDecl,pt,at,exp uint,args *Vec<uint>,apply bool) bool uses alloc mem:
+_infer_hint(sm *Sema,fd *FnDecl,pt,at,exp uint,args *Vec<uint>,apply bool) bool uses alloc mem:
  ctx=sm.ctx; ret=fd.ret; raw=at
  if ctx.tys[pt].kind==TE_OPT && sm.is_opt(at) { pt=ctx.tys[pt].a; raw=sm.unwrap_opt(at) }
  if ctx.tys[pt].kind!=TE_NAMED: return false
@@ -213,7 +213,10 @@ _infer_literal(sm *Sema,fd *FnDecl,pt,at,exp uint,args *Vec<uint>,apply bool) bo
    hint=hints[i]
    if hint==NO: return false
   t=sm.unwrap_opts(hint)
-  fits=if sm.is_opt(at): !sm.is_opt(raw) || sm.is_opt(hint) else: sm.is_float(t) || (sm.is_int(t) && sm.is_int(raw))
+  fits=false
+  if sm.tys[raw].kind==K_CLOSURE: fits=ctx.tys[ret].kind==TE_GENERIC && sm.tys[hint].kind==K_CLOSURE && sm.can_widen(raw,hint)
+  elif sm.is_opt(at): fits=!sm.is_opt(raw) || sm.is_opt(hint)
+  else: fits=sm.is_float(t) || (sm.is_int(t) && sm.is_int(raw))
   if !fits || hint==raw || hint==T_VOID || hint==T_ERR: return false
   if apply: args[i]=hint
   return true
@@ -286,16 +289,17 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
    if k==EK_LAMBDA { has_lam=true; continue }
    lit=k in EK_INT,EK_FLOAT,EK_NONE
    if lit && !lit_pass { delayed=true; continue }
-   alias=context && (k in EK_IDENT,EK_FIELD,EK_UNARY) && consts.rank(fc,ca.val)!=consts.FIXED
-   if lit_pass && !lit && !alias: continue
+   hintable=context && (k in EK_IDENT,EK_FIELD,EK_UNARY) && consts.rank(fc,ca.val)!=consts.FIXED
    at=NO
    if !lit_pass:
     at=cexpr.check_expr(fc,ca.val,NO)
     if contains_void(sm,at) { pending=true; continue }
    else: at=if k==EK_INT: T_U64 elif k==EK_FLOAT: T_F64 elif k==EK_NONE: sm.mk_opt(T_U64) else: sm.einfo[ca.val].ty
+   if context && at!=NO && sm.tys[at].kind==K_CLOSURE: hintable=true
+   if lit_pass && !lit && !hintable: continue
    pt=_param(ctx,fd,ca,i,variant)
    if pt==NO: continue
-   if context && (lit || alias) && _infer_literal(sm,fd,pt,at,exp,&targs,lit_pass): delayed=true
+   if context && (lit || hintable) && _infer_hint(sm,fd,pt,at,exp,&targs,lit_pass): delayed=true
    elif lit==lit_pass: _unify_tp(sm,pt,at,ts,tn,&targs)
  if fd.ret != NO && exp != NO: _unify_tp(sm, fd.ret, exp, ts, tn, &targs)
  if has_lam && !pending:
@@ -357,7 +361,7 @@ infer_gen_call(fc *FnCtx, id uint, ex Expr, tmi uint, nm str, exp uint, literal_
  fid = ccall.inst_fn_c(fc, tmi, nm, targs, ex.file, ex.line, ex.col)
  if fid==NO: return ccall.check_args_err(fc,ex)
  sm.einfo[ex.a].rk = RK_FN; sm.einfo[ex.a].r1 = fid
- ccall.finish_fn_call(fc, id, ex, fid)
+ ccall.finish_fn_call(fc, id, ex, fid, exp)
 
 try_infer_method_call(fc *FnCtx, id uint, ex Expr, rid uint, is_self bool, nm str, exp uint, literal_hint bool) uint uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx
@@ -388,7 +392,7 @@ try_infer_method_call(fc *FnCtx, id uint, ex Expr, rid uint, is_self bool, nm st
  if !is_self: safety_chk.check_std_field_write(fc, ctx.exprs[ex.a].a)
  mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
  sm.einfo[ex.a].rk = RK_METHOD; sm.einfo[ex.a].r1 = mfid; sm.einfo[ex.a].r2 = if is_self: 1 else: 0
- ccall.finish_fn_call(fc, id, ex, mfid)
+ ccall.finish_fn_call(fc, id, ex, mfid, exp)
 
 
 // A value with the same name takes precedence over a type or module.

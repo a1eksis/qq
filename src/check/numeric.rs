@@ -16,6 +16,14 @@ impl ExactInt {
 }
 
 impl Checker<'_> {
+    pub(super) fn check_bound(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, what: &str) {
+        let before = self.diags.items.len();
+        let ty = self.check_expr(arena, ctx, id, Some(self.types.u64_));
+        if ctx.report && ty != self.types.error && !self.types.is_int(ty) && self.diags.items.len() == before {
+            self.diags.error("E116", arena.get_expr(id).1, format!("{what} must be an integer, got '{}'", self.types.display(ty)));
+        }
+    }
+
     pub(super) fn float_integer(&mut self, ctx: &FnCtx, id: ExprId, ex: ExactInt, ty: TyId, span: Span) -> TyId {
         if ctx.report {
             if !ex.fits_float(ty == self.types.f32_) {

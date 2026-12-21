@@ -1063,6 +1063,7 @@ main() uses alloc io:
             skip_interp=True,
             expected_severity="P1_CORRUPTION",
             code="""import std/gzip
+import std/gzip_enc
 import std/str
 
 try_decomp(s str, lim uint) bool uses alloc:
@@ -1111,9 +1112,17 @@ main() uses alloc io:
   out.push("inflate_accepts_trailing_garbage;")
 
  if out.len > 0:
-  use msg = str.buf_new(); msg.push("BUG:"); msg.push(out.as_str()); puts(msg.as_str())
- else:
-  puts("OK")
+  use msg = str.buf_new(); msg.push("BUG:"); msg.push(out.as_str()); puts(msg.as_str()); return
+
+ // 5) Drain a block with one pending bit, then finish its single-byte tail.
+ use enc = gzip_enc.encoder(); use dst = str.buf_new()
+ enc.write(big.as_str()[..65534], &dst); enc.write("\\xa0Z", &dst)
+ if dst.len <= 10 { puts("BUG:gzip_no_drain"); return }
+ out.push(dst.as_str()); dst.clear(); enc.finish(&dst); out.push(dst.as_str())
+ use decoded = gzip.decompress_str(out.as_str(), 65536) !_: { puts("BUG:gzip_stream"); return }
+ if decoded.len != 65536 || decoded.as_str()[..65534] != big.as_str()[..65534] || decoded.as_str()[65534..] != "\\xa0Z":
+  puts("BUG:gzip_stream_content"); return
+ puts("OK")
 """,
         ),
         TortureCase(
@@ -2808,6 +2817,7 @@ def cases_core_data_gfx_ui() -> List[TortureCase]:
             single_threaded=True,
             expected_severity="P0_CRASH_OOM",
             code="""import std/bytes
+import std/iter
 import std/str
 
 main() uses alloc io:
@@ -2817,6 +2827,18 @@ main() uses alloc io:
  b1 byte[1] = [0x42]
  b3 byte[3] = [1, 2, 3]
  b7 byte[7] = [1, 2, 3, 4, 5, 6, 7]
+ // Decode 0102, 0304, 0506 and a short frame (zero), then sum adjacent samples.
+ frames = iter.chunks(b7, 2)
+ samples uint[4]; n = 0
+ while frames.next() as frame:
+  if n >= samples.len || frame.len != (if n == 3: 1 else: 2) { puts("BUG:frame_size"); return }
+  samples[n] = bytes.read_u16_be(frame, 0); n++
+ pairs = iter.windows(samples, 2)
+ want = [0x0406, 0x080a, 0x0506]; i = 0
+ while pairs.next() as pair:
+  if i >= want.len || pair.len != 2 || pair[0]+pair[1] != want[i] { puts("BUG:window_sum"); return }
+  i++
+ if n != samples.len || i != want.len { puts("BUG:frame_or_window_count"); return }
  r16 = bytes.read_u16_le(b0[..], 0) + bytes.read_u16_le(b1[..], 0)
  r32 = bytes.read_u32_le(b3[..], 0) + bytes.read_u32_be(b3[..], 0)
  r64 = bytes.read_u64_le(b7[..], 0) + bytes.read_u64_be(b7[..], 0)

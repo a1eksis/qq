@@ -170,3 +170,55 @@ f(n uint)!three uses mem:
  v
 """, selfhost_strict=True),
 ]
+
+CASES += [
+    Case("transfer_vec_owned", "temporal", "run", "pass", """struct Row: n uint
+struct Block: rows Vec<Row>
+struct Item: block Block,label Buf
+struct Pool: items Vec<Item>
+make(n uint) Item uses alloc:
+ rows=vec.new<Row>()
+ rows.push(Row{n})
+ Item{Block{rows} str.repeat("x",n)}
+take(p *Pool) ?Item uses alloc: p.items.pop()
+main() uses alloc panic:
+ p=Pool{vec.new<Item>()}
+ p.items.push(make(1))
+ p.items.push(make(2))
+ first=p.items.swap_remove(0)
+ pending=take(&p)
+ p.items.push(make(3))
+ next=pending else trap()
+ assert(first.block.rows[0].n==1 && first.label.as_str()=="x")
+ assert(next.block.rows[0].n==2 && next.label.as_str()=="xx")
+ assert(p.items[0].block.rows[0].n==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *[
+        Case("transfer_vec_borrow_" + kind, "temporal", "check", "err:E130", f"""struct Meta: tag {ty}
+struct Entry: data Vec<uint>,meta Meta
+entry(tag str) Entry: Entry{{vec.new<uint>() Meta{{tag}}}}
+read() uses alloc:
+ b=str.repeat("q",1)
+ v=vec.new<Entry>()
+ v.push(entry(b.as_str()))
+ e={take}
+ b.reserve(4096)
+ _=e.meta.tag.len
+""", must_contain=("use of 'e' invalidated by mutation of 'b'",), selfhost_strict=True)
+        for kind, ty, take in (
+            ("str", "str", "v.pop() else return"),
+            ("slice", "const []byte", "v.swap_remove(0)"),
+        )
+    ],
+    Case("transfer_vec_peer", "temporal", "check", "err:E130", """import vec
+read(v *vec.Vec<str>) uses alloc:
+ a=v.pop() else return
+ b=v.swap_remove(0)
+ v.data.reserve(4096)
+ _=a.len
+ _=b.len
+""", extra_files=(("vec.qq", """struct Vec<T>: ptr *T,len uint,data Buf
+Vec<T>.pop() ?str: data.as_str()
+Vec<T>.swap_remove(i uint) str: data.as_str()
+"""),), min_count=2, selfhost_strict=True),
+]

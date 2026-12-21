@@ -138,6 +138,7 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
    if slot>=si.f_n: return false
    if !_inputs(sc,st,f.val,call,off+sm.sfields[si.f_s+slot].off,out): ok=false
   return ok
+ elif ei.rk==RK_SELF && address && call==NO && sc.self_vid!=NO: out.push(PtrPath{sc.self_vid off Projection{}})
  elif ei.rk==RK_LOCAL:
   v=ei.r1
   if call!=NO:
@@ -277,6 +278,21 @@ write_pointer(sc *SCtx,st *State,target,val uint) uses alloc:
  _=_inputs(sc,st,val,NO,0,&input)
  definite=places[0].off!=safety_pointee.ANY && _definite(&places)
  for i..places.len: _store(st,places[i],sm.ty_size(ei.ty),&input,definite)
+
+immutable_view(sm *Sema,ty uint) bool: ty==T_STR || sm.is_const_slice(ty)
+
+// A copied immutable descriptor stores its backing view, never the address
+// of the record or an inline array. Keep the may-store edge for callers.
+view_setter(sm *Sema,fid,dst,src uint) bool:
+ sid=_single_body(sm,fid); f=&sm.fns[fid]
+ if sid==NO || f.recv!=NO || f.par_n>63 || src>=f.par_n || dst>=f.par_n: return false
+ if f.has_trust || f.has_arena_trust || (f.decl_eff&EFF_MEM)!=0: return false
+ ctx=sm.ctx; s=ctx.stmts[sid]
+ if s.kind!=SK_ASSIGN || s.b!=AO_SET || ctx.exprs[s.a].kind!=EK_DEREF || ctx.exprs[s.c].kind!=EK_FIELD: return false
+ field=sm.einfo[s.c]; base=sm.einfo[ctx.exprs[s.c].a]; to=sm.einfo[ctx.exprs[s.a].a]
+ if field.rk!=RK_FIELD || to.rk!=RK_LOCAL || to.r1!=dst || base.rk!=RK_LOCAL || base.r1!=src || base.ty==NO || !sm.is_const_ptr(base.ty): return false
+ ty=sm.sfields[sm.structs[field.r1].f_s+field.r2].ty
+ immutable_view(sm,ty) && immutable_view(sm,sm.einfo[s.a].ty)
 
 // A setter with a single assignment writes the projected field in the caller.
 apply_setter(sc *SCtx,st *State,id,fid uint) uses alloc:

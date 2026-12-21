@@ -1,16 +1,10 @@
-/// Full-stack browser SDF UI showcase: bridges `std/ui` (compile-time reflected `ui.edit<T>`)
-/// and `std/gfx` (320x240 analytical SDF rasterizer) directly to HTML5 `<canvas>` via `std/web.blit`.
-/// Zero JavaScript layout code, zero npm, zero bundler, zero `uses mem`.
-
+/// Try `qq run -t web examples/web_ui.qq` or set QQ_WEB_GPU=0 to exercise Canvas2D.
+/// One reflected settings panel, presented as WebGPU instances or a software framebuffer.
 import std/web
 import std/gfx
 import std/ui
-import std/str
 
-struct Audio:
- mute bool
- channels uint
-
+struct Audio: mute bool, channels uint
 struct Controls:
  volume f64
  fps uint
@@ -19,7 +13,10 @@ struct Controls:
  dark_mode bool
 
 struct Settings: controls Controls, audio Audio
+
+// Keep only values and handles in the snapshot shared by callbacks.
 struct App:
+ cv web.El
  ctx web.Ctx2d
  active word
  live, saved Settings
@@ -27,13 +24,13 @@ struct App:
 default_cfg() Settings:
  Settings{controls = Controls{volume = 0.25, fps = 60, gain = 0.5, offset = -4}, audio = Audio{channels = 2}}
 
-render_dashboard(u *ui.Ui, cfg *Settings, inp ui.Input) (bool, bool, bool) uses alloc:
+App.dashboard(u *ui.Ui, inp ui.Input) (bool, bool, bool) uses alloc:
  u.begin_frame(inp, 320, 240)
- u.begin_panel("Settings")
- changed = u.edit<Controls>(&cfg.controls)
- u.label_kv("title", "qq-web-ui")
+ u.begin_panel(if ctx.valid(): "Settings" else: "GPU Settings")
+ changed = u.edit(&live.controls)
+ u.label_kv("title", if ctx.valid(): "qq-web-ui" else: "qq-webgpu")
  u.begin_panel("audio")
- if u.edit<Audio>(&cfg.audio): changed = true
+ if u.edit(&live.audio): changed = true
  u.end_panel()
  u.begin_row(6, 0)
  applied = u.button("Apply")
@@ -43,15 +40,23 @@ render_dashboard(u *ui.Ui, cfg *Settings, inp ui.Input) (bool, bool, bool) uses 
  u.end_frame()
  (changed, applied, reset)
 
-blit_frame(app *App, u *ui.Ui, fb *gfx.Framebuffer, inp ui.Input) word uses io alloc:
- _, applied, reset = render_dashboard(u, &app.live, inp)
- if applied: app.saved = app.live
+// Only Canvas2D needs pixel storage. Reuse it across a batch of frames.
+App.buffer() gfx.Framebuffer uses alloc:
+ if ctx.valid(): gfx.fb_new(320, 240) else: gfx.fb_new(0, 0)
+
+App.present(u *ui.Ui, fb *gfx.Framebuffer, inp ui.Input) word uses io alloc:
+ _, applied, reset = dashboard(u, inp)
+ if applied: saved = live
  if reset:
-  app.live = app.saved
-  _ = render_dashboard(u, &app.live, ui.input_new(mx = inp.mx, my = inp.my))
+  live = saved
+  _ = dashboard(u, ui.input_new(mx = inp.mx, my = inp.my))
+ dl = u.draw_list()
+ if !ctx.valid():
+  assert(web.gpu_present(cv, dl.as_rects(), 320, 240, u.theme.bg))
+  return 0
  fb.clear(u.theme.bg)
- fb.rasterize(u.draw_list())
- web.blit(app.ctx, fb)
+ fb.rasterize(dl)
+ web.blit(ctx, fb)
  fb.checksum()
 
 on_ptr(kind word, x, y f64) uses io alloc:
@@ -60,14 +65,17 @@ on_ptr(kind word, x, y f64) uses io alloc:
  active word = if pressed: 0 else: app.active
  down = pressed || (kind == web.PTR_MOVE && active != 0)
  u = ui.new(active = active)
- fb = gfx.fb_new(320, 240)
+ fb = app.buffer()
  inp = ui.input_new(x as f32, y as f32, down, pressed, kind == web.PTR_UP)
- crc = blit_frame(&app, &u, &fb, inp)
+ crc = app.present(&u, &fb, inp)
  app.active = u.active
  assert(web.save(&app))
- web.set_text(web.by_id("status"), f"live crc=0x{crc:08x}")
+ st = web.by_id("status")
+ if app.ctx.valid(): web.set_text(st, f"live crc=0x{crc:08x}")
+ else: web.set_text(st, f"live mode=webgpu rects={u.rect_count()}")
 
 main() uses io alloc:
+ assert(gfx.SdfRect.size == 64)
  wrap = web.node(web.body(), "main")
  web.set_style(wrap, "max-width", "360px")
  web.set_style(wrap, "margin", "24px auto")
@@ -76,23 +84,39 @@ main() uses io alloc:
  web.set_style(cv, "width", "320px")
  web.set_style(cv, "height", "240px")
  st = web.node(wrap, "pre", "status")
- app = App{ctx = web.canvas_ctx(cv, 320, 240), live = default_cfg()}
+ app = App{=cv live = default_cfg()}
+ gpu = web.gpu_init(cv, 320, 240)
+ if !gpu: app.ctx = web.canvas_ctx(cv, 320, 240)
  u = ui.new()
- fb = gfx.fb_new(320, 240)
- assert(fb.w == 320 && fb.h == 240)
- // Two identical renders must produce bit-identical framebuffers.
- crc1 = blit_frame(&app, &u, &fb, ui.input_new())
- crc2 = blit_frame(&app, &u, &fb, ui.input_new())
- assert(crc1 != 0 && crc1 == crc2)
- // Synthetic interaction: toggle `dark_mode` checkbox and verify framebuffer changes & blits cleanly.
- _ = blit_frame(&app, &u, &fb, ui.input_new(mx = 24, my = 113, pressed = true, released = true))
+ fb = app.buffer()
+ if gpu: assert(fb.as_bytes().len == 0)
+ else: assert(app.ctx.valid() && fb.w == 320 && fb.h == 240)
+ // Two idle frames must agree. Toggling dark mode adds one check mark.
+ crc1 = app.present(&u, &fb, ui.input_new())
+ n1 = u.rect_count()
+ idle = app.present(&u, &fb, ui.input_new())
+ assert(n1 > 20 && u.rect_count() == n1 && crc1 == idle)
+ _ = app.present(&u, &fb, ui.input_new(mx = 24, my = 113, pressed = true, released = true))
  assert(app.live.controls.dark_mode)
- crc_after = blit_frame(&app, &u, &fb, ui.input_new())
- assert(crc_after != 0 && crc_after != crc1)
+ crc2 = app.present(&u, &fb, ui.input_new())
+ n2 = u.rect_count()
+ assert(n2 == n1 + 1 && gpu == web.gpu_ready(cv))
+ if !gpu: assert(crc1 != 0 && crc2 != 0 && crc1 != crc2)
  app.saved = app.live
  assert(web.save(&app))
  web.on_pointer(cv, on_ptr)
- sb = f"WEB_UI_OK crc1=0x{crc1:08x} crc2=0x{crc_after:08x} rects={u.rect_count()}"
- msg = sb.as_str()
- web.set_text(st, msg)
- web.log(msg)
+ status =
+  if gpu: f"WEB_UI_OK mode=webgpu rects={n1}->{n2} bytes={n2 * gfx.SdfRect.size}"
+  else: f"WEB_UI_OK crc1=0x{crc1:08x} crc2=0x{crc2:08x} rects={n2}"
+ web.set_text(st, status.as_str())
+ web.log(status.as_str())
+
+test "web_ui reflected draw list and 64-byte SdfRect layout":
+ assert(gfx.SdfRect.size == 64)
+ app = App{live = default_cfg()}
+ u = ui.new()
+ _ = app.dashboard(&u, ui.input_new())
+ n = u.rect_count()
+ assert(n > 20 && u.draw_list().as_rects().len == n)
+ changed, _, _ = app.dashboard(&u, ui.input_new(mx = 24, my = 113, pressed = true, released = true))
+ assert(changed && app.live.controls.dark_mode && u.rect_count() == n + 1)

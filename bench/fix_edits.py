@@ -154,6 +154,22 @@ def check(qq, stage0, wd):
             assert err["code"] == "E112" and not err.get("fix") and not result.get("edits"), result
             assert path.read_bytes() == before
 
+        # Inserting '?' on a branch result would skip the outer handler.
+        for expr in ("trust {read()}", "trust {read() catch read()}", "trust {none ?? read()}",
+                     "(if true: read() else: 1)", "(match true {true: 1, false: read()})"):
+            line = f"probe() uint: {expr} catch {{a|b:7}}"
+            before = f"read() uint!a|b: fail b\n{line}\n".encode()
+            path.write_bytes(before)
+            for flags in (("--dry-run",), (), ("--atomic",)):
+                result = report(q, 1, "--fix", *flags)
+                err, = result["errors"]
+                assert (err["code"], err["line"], err["col"]) == ("E112", 2, line.rindex("read()") + 1), result
+                assert "outer handler" in err["msg"] and not err.get("fix") and not result.get("edits"), result
+                assert path.read_bytes() == before
+
+    verify("read() uint!a|b uses mem: fail b\nprobe() uint: trust {read()@}\n", "?")
+    verify("f() bool!x: fail x\ng() uint: trust {if f()@: 1 else: 0} catch 7\n", "?")
+
     # A direct memory effect and implicit destruction need one header edit.
     verify("import std/sync\nstruct W: ms sync.Mutex[2]\nf()@: _=W{}\n", " uses mem alloc sync")
     verify("import std/vec\nf(v vec.Vec<uint>) uses io@: _=v.ptr\n", " mem alloc")

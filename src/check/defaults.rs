@@ -229,34 +229,37 @@ pub(super) fn fmt_default_expr(arena: &Arena, id: ExprId, sm: Option<&SourceMap>
     fmt_const_expr_ast(arena, id)
 }
 
+// Match signature display in qq. Preserve valid UTF-8, escape other bytes individually.
+fn fmt_literal(bytes: &[u8], quote: char) -> String {
+    let mut s = String::with_capacity(bytes.len() + 2);
+    s.push(quote);
+    let text = std::str::from_utf8(bytes);
+    let emit = |c: char| match c {
+        '\n' => s.push_str("\\n"), '\r' => s.push_str("\\r"), '\t' => s.push_str("\\t"),
+        c if c == quote || c == '\\' => { s.push('\\'); s.push(c); }
+        ' '..='~' => s.push(c),
+        c if !c.is_ascii() && text.is_ok() => s.push(c),
+        _ => s.push_str(&format!("\\x{:02x}", c as u32)),
+    };
+    match text {
+        Ok(v) => v.chars().for_each(emit),
+        Err(_) => bytes.iter().copied().map(char::from).for_each(emit),
+    }
+    s.push(quote);
+    s
+}
+
 fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
     let operand = |e| {
         let v = fmt_const_expr_ast(arena, e);
-        if matches!(arena.get_expr(e).0, Expr::Binary { .. } | Expr::Cast { .. }) { format!("({v})") } else { v }
+        if matches!(arena.get_expr(e).0, Expr::Binary { .. }) { format!("({v})") } else { v }
     };
     match arena.get_expr(id).0 {
         Expr::Int(v) => v.to_string(),
         Expr::Float(f) => format!("{f:?}"),
         Expr::Bool(b) => if *b { "true" } else { "false" }.into(),
-        Expr::Char(c) => match *c {
-            b'\n' => "'\\n'".into(), b'\r' => "'\\r'".into(), b'\t' => "'\\t'".into(),
-            b'\'' => "'\\''".into(), b'\\' => "'\\\\'".into(), b'\0' => "'\\0'".into(),
-            32..=126 => format!("'{}'", *c as char),
-            b => format!("'\\x{b:02x}'"),
-        },
-        Expr::Str(bs) => {
-            let mut s = String::from("\"");
-            for &b in bs {
-                match b {
-                    b'\n' => s.push_str("\\n"), b'\r' => s.push_str("\\r"), b'\t' => s.push_str("\\t"),
-                    b'"' => s.push_str("\\\""), b'\\' => s.push_str("\\\\"),
-                    32..=126 => s.push(b as char),
-                    _ => s.push_str(&format!("\\x{b:02x}")),
-                }
-            }
-            s.push('"');
-            s
-        }
+        Expr::Char(c) => fmt_literal(&[*c], '\''),
+        Expr::Str(bs) => fmt_literal(bs, '"'),
         Expr::None => "none".into(),
         Expr::Ident(n) => n.clone(),
         Expr::DotIdent(n) => format!(".{n}"),
@@ -267,7 +270,8 @@ fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
         }
         Expr::Unary { op, inner } => {
             let p = match op { UnOp::Neg => "-", UnOp::Not => "!", UnOp::BitNot => "~" };
-            format!("{p}{}", operand(*inner))
+            let arg = operand(*inner);
+            if p == "-" && arg.starts_with('-') { format!("-({arg})") } else { format!("{p}{arg}") }
         }
         Expr::Binary { op, lhs, rhs } => {
             let o = match op {
@@ -278,7 +282,7 @@ fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
             };
             format!("{} {o} {}", operand(*lhs), operand(*rhs))
         }
-        Expr::Cast { ty, inner } => format!("{} as {}", operand(*inner), fmt_type_expr(ty)),
+        Expr::Cast { ty, inner } => format!("({} as {})", operand(*inner), fmt_type_expr(ty)),
         Expr::Call { callee, args, .. } => {
             let a = args.iter().map(|x| fmt_const_expr_ast(arena, x.value)).collect::<Vec<_>>().join(", ");
             format!("{}({a})", fmt_const_expr_ast(arena, *callee))

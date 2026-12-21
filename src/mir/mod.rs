@@ -264,6 +264,15 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    pub fn referenced_fn(&self) -> Option<usize> {
+        match *self {
+            Self::Call { func, .. } | Self::FnAddr(_, func) => Some(func.0 as usize),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Term {
     Jump(BlockId),
@@ -408,11 +417,7 @@ pub fn reachable_fns(prog: &MirProgram, roots: &[FnId]) -> Vec<bool> {
     while let Some(i) = stack.pop() {
         for bb in &prog.fns[i].blocks {
             for inst in &bb.insts {
-                let target = match *inst {
-                    Inst::Call { func, .. } | Inst::FnAddr(_, func) => Some(func.0 as usize),
-                    _ => None,
-                };
-                if let Some(ti) = target
+                if let Some(ti) = inst.referenced_fn()
                     && ti < seen.len()
                     && !seen[ti]
                 {

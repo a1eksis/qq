@@ -208,6 +208,9 @@ def main() -> int:
         run(["qq", "build", "--release", "-o", str(out_bin)], cwd=app_dir, env=env_path)
         exec_res = run([str(out_bin)], cwd=app_dir, env=env_no_std)
         assert exec_res.stdout.strip() == "hi", f"unexpected scaffold output: {exec_res.stdout!r}"
+        assert run([str(out_bin), "qq"], cwd=app_dir, env=env_no_std).stdout.strip() == "qq"
+        starter = run(["qq", "d", "--affected", "message"], cwd=app_dir, env=env_path)
+        assert starter.stdout.strip() == "ok 1", f"unexpected starter test output: {starter.stdout!r}"
 
         # Now import std/math + add a unit test in src/main.qq to prove installed prefix/std works for build & test!
         (app_dir / "src" / "main.qq").write_text(

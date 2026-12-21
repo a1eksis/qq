@@ -53,6 +53,18 @@ fmt_fn_decl(sm *tys.Sema,mi uint,dl Decl,sb *Buf,only_pub bool=true) bool uses a
  fmt_fn_sig_to(sm,f,sb)
  true
 
+// Keep each signature in one Markdown code span, even for literals containing backticks.
+_push_heading(sig str, sb *Buf):
+ ticks = 1; run = 0
+ for b in sig:
+  if b == '`' { run++; if run >= ticks: ticks = run + 1 }
+  else: run = 0
+ sb.push("### ")
+ for _i..ticks: sb.push_byte('`')
+ sb.push(sig)
+ for _i..ticks: sb.push_byte('`')
+ sb.push_byte('\n')
+
 format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str uses alloc mem io:
  use dsp = pool.pool_new()
  use roots = if no_deps: source_path.roots(&dsp,root_files) else: map.str_new()
@@ -63,7 +75,11 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
   if no_std && is_std_mod(sm.ctx, m): continue
   if no_deps && !(m.file < sm.ctx.files.len && roots.has(sm.ctx.files[m.file].path)): continue
   if sb.len > 0 { sb.push_byte('\n'); need_gap = false }
-  sb.push("# "); sb.push(m.name); sb.push_byte('\n')
+  sb.push("# ")
+  for b in m.name:
+   if b in '\\', '`': sb.push_byte('\\')
+   sb.push_byte(b)
+  sb.push_byte('\n')
   has_src = m.file < sm.ctx.files.len
   src = if has_src: sm.ctx.files[m.file].src else: ""
   li = build_lines(src)
@@ -77,7 +93,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
    ok = if dl.kind == ast.DK_FN: fmt_fn_decl(sm, mi, dl, &tmp) else: fmt_decl_sig_to(sm, mi, dl, true, true, &tmp)
    if !ok: continue
    if need_gap { sb.push_byte('\n'); need_gap = false }
-   sb.push("### `"); sb.push(tmp.as_str()); sb.push("`\n")
+   _push_heading(tmp.as_str(), &sb)
    if has_src && emit_doc_above(src, &li, dl.line, &sb): need_gap = true
  sm.ctx.sp.take(&sb)
 
@@ -178,7 +194,12 @@ fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
  elif k == EK_NONE: sb.push("none")
  elif k == EK_IDENT: sb.push(ex.s)
  elif k == EK_DOTIDENT { sb.push_byte('.'); sb.push(ex.s) }
- elif k == EK_UNARY { sb.push(if ex.a == UO_NEG: "-" elif ex.a == UO_BNOT: "~" else: "!"); fmt_expr_to(ctx, ex.b, d + 1, sb) }
+ elif k == EK_UNARY:
+  // Adjacent minus signs form the decrement token.
+  wrap = ex.a == UO_NEG && ex.b < ctx.exprs.len && ctx.exprs[ex.b].kind == EK_UNARY && ctx.exprs[ex.b].a == UO_NEG
+  sb.push(if wrap: "-(" elif ex.a == UO_NEG: "-" elif ex.a == UO_BNOT: "~" else: "!")
+  fmt_expr_to(ctx, ex.b, d + 1, sb)
+  if wrap: sb.push_byte(')')
  elif k == EK_BINARY:
   if d>0: sb.push_byte('(')
   fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(' '); sb.push(_bop_str(ex.a)); sb.push_byte(' '); fmt_expr_to(ctx, ex.c, d + 1, sb)
@@ -265,6 +286,16 @@ _j_te(ctx *Ctx, tid uint, sb *Buf):
  // The type grammar emits only identifiers, numbers and fixed punctuation.
  sb.push_byte('"'); fmt_te_to(ctx,tid,sb); sb.push_byte('"')
 
+_j_expr(ctx *Ctx,id uint,sb *Buf):
+ v=str.buf_with_cap(16)
+ fmt_expr_to(ctx,id,0,&v)
+ push_jstr(sb,v.as_str())
+
+j_param_end(ctx *Ctx,sb *Buf,use_fields bool,def_e uint) uses alloc:
+ if use_fields: sb.push(",\"use\":true")
+ if def_e!=NO { sb.push(",\"default\":"); _j_expr(ctx,def_e,sb) }
+ sb.push_byte('}')
+
 _j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
  if n == 0: return
  sb.push(",\""); sb.push(key); sb.push("\":[")
@@ -321,7 +352,11 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
  _j_params(ctx,sb,fd.rtp_s,fd.rtp_n,fd.tp_s,fd.tp_n)
  if fd.par_n > 0:
   sb.push(",\"params\":[")
-  for i..fd.par_n { if i > 0: sb.push_byte(','); p = ctx.params[fd.par_s + i]; sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb); if p.use_fields: sb.push(",\"use\":true"); sb.push_byte('}') }
+  for i..fd.par_n:
+   if i > 0: sb.push_byte(',')
+   p = ctx.params[fd.par_s + i]
+   sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb)
+   j_param_end(ctx,sb,p.use_fields,p.def_e)
   sb.push_byte(']')
  if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
  if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
@@ -334,8 +369,7 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
 
 _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
  sb.push("{\"modules\":["); fm = true
- for mi..ctx.mods.len:
-  if opts.roots>0&&mi>=opts.roots: break
+ for mi..opts.limit(ctx.mods.len):
   if opts.no_std && is_std_mod(ctx, ctx.mods[mi]): continue
   if !fm: sb.push_byte(',')
   fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
@@ -347,7 +381,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
    if dl.ty != NO { sb.push(",\"ty\":"); _j_te(ctx, dl.ty, sb) }
-   if _is_simple_val(ctx, dl.val) { vb = str.buf_with_cap(16); fmt_expr_to(ctx, dl.val, 0, &vb); sb.push(",\"val\":"); push_jstr(sb, vb.as_str()) }
+   if _is_simple_val(ctx, dl.val) { sb.push(",\"val\":"); _j_expr(ctx,dl.val,sb) }
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sc: sb.push_byte(']')
   for di..m.decl_n:
@@ -385,10 +419,9 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
 format_sigs_ast(ctx *Ctx, opts SigsOpts) str uses alloc mem:
  sb = str.buf_with_cap(ctx.decls.len * 48 + 256)
  if opts.json { _fmt_ast_json(ctx, opts, &sb); return ctx.sp.take(&sb) }
- pref = shared_dir_prefix(ctx, opts, true)
+ pref = shared_dir_prefix(ctx, opts)
  if pref.len > 0 { sb.push("# dir: "); sb.push(pref[..pref.len - 1]); sb.push_byte('\n') }
- for mi..ctx.mods.len:
-  if opts.roots>0 && mi>=opts.roots: break
+ for mi..opts.limit(ctx.mods.len):
   m = ctx.mods[mi]
   if opts.no_std && is_std_mod(ctx, m): continue
   push_mod_hdr_p(ctx, m, opts.lines, pref, &sb)

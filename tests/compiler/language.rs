@@ -35,6 +35,26 @@ add(a,b): a+b
 }
 
 #[test]
+fn sigs_preserve_types_across_groups() {
+    let src = "struct Header: first uint, _pad byte, ok bool, width uint
+struct Row<T>: pos uint, item T, size uint
+pair(a,b uint,ok bool,width uint=3) bool: ok
+pick<T>(pos uint,x T,size uint) T: x
+route(cb Fn(str) bool uses io,mem uint) uint: mem
+";
+    let (_, checked, _) = compile_src(src).expect("compile");
+    let opts = qq::check::SigsOpts { only_pub: true, ..Default::default() };
+    let sigs = checked.format_sigs_opts(&opts, None);
+    assert!(sigs.contains("struct Header {first uint, ok bool, width}"), "{sigs}");
+    assert!(sigs.contains("struct Row<T> {pos uint, item T, size}"), "{sigs}");
+    let pair = sigs.lines().find(|l| l.starts_with("pair(")).unwrap();
+    let pick = sigs.lines().find(|l| l.starts_with("pick<")).unwrap();
+    let route = sigs.lines().find(|l| l.starts_with("route(")).unwrap();
+    let replay = format!("{pair}: ok\n{pick}: x\n{route}: mem\nmain(): assert(pair(2,3,pick(4,true,5)))\n");
+    compile_src(&replay).expect("recheck printed signatures");
+}
+
+#[test]
 fn interp_and_emitters_smoke() {
     let src = "\
 fib(n):

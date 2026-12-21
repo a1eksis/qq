@@ -17,13 +17,14 @@ impl Checker<'_> {
         if matches!(e, Expr::Call { .. } | Expr::Catch { .. }) { self.clear_expr_err(id); }
         let exp_in = self.unwrap_exp(expected);
         let before = self.diags.items.len();
-        let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.peer_tail);
+        let saved_tail = (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.tail_mode);
         let disc = mode & (MODE_DISCARD | MODE_STMT);
         let peer = if mode & (super::consts::MODE_CMP | MODE_PEER) != 0 { MODE_PEER } else { MODE_VAL };
         let block = matches!(e, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. } | Expr::Catch { .. });
         if block {
             (ctx.in_inf_ret_tail, ctx.discard_tail) = (disc == 0, disc != 0);
-            ctx.peer_tail = !matches!(e, Expr::Catch { .. }) && (expected.is_none() || peer != 0);
+            ctx.tail_mode = mode & MODE_CAUGHT;
+            if !matches!(e, Expr::Catch { .. }) && (expected.is_none() || peer != 0) { ctx.tail_mode |= MODE_PEER; }
         }
         let ty = match e {
             Expr::Int(v) => self.check_literal(ctx, id, *v, false, exp_in, span),
@@ -64,7 +65,7 @@ impl Checker<'_> {
             Expr::Call { .. } => self.check_call(arena, ctx, id, expected, peer == MODE_VAL),
             Expr::Index { base, idx, checked } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
-                self.check_expr(arena, ctx, *idx, Some(self.types.u64_));
+                self.check_bound(arena, ctx, *idx, "index");
                 let vb = self.vec_buf_elem(bt);
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
@@ -81,8 +82,8 @@ impl Checker<'_> {
                 let bt = self.check_expr(arena, ctx, *base, None);
                 let vb = self.vec_buf_elem(bt);
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
-                if let Some(s) = start { self.check_expr(arena, ctx, *s, Some(self.types.u64_)); }
-                if let Some(en) = end { self.check_expr(arena, ctx, *en, Some(self.types.u64_)); }
+                if let Some(s) = start { self.check_bound(arena, ctx, *s, "slice bound"); }
+                if let Some(en) = end { self.check_bound(arena, ctx, *en, "slice bound"); }
                 if self.contains_void(bt) { self.value_error(ctx, span) }
                 else if bt == self.types.str_ { self.types.str_ } else {
                     let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or(self.types.u8_);
@@ -138,7 +139,7 @@ impl Checker<'_> {
                 else { it }
             }
             Expr::Catch { inner, arms, propagate } => {
-                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | disc | peer);
+                let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | MODE_CAUGHT | disc | peer);
                 let mut rem = self.expr_err.get(inner).cloned().unwrap_or_default();
                 let mut unknown = self.expr_has_err[inner.0 as usize] && rem.is_empty();
                 let mut has_ca = self.const_arr_exprs.contains(inner);
@@ -168,7 +169,7 @@ impl Checker<'_> {
             }
             Expr::Coalesce { lhs, rhs } => {
                 let r = if matches!(arena.get_expr(*lhs).0, Expr::None) && expected.is_none() {
-                    let rt = self.check_expr(arena, ctx, *rhs, None);
+                    let rt = self.check_expr_inner(arena, ctx, *rhs, None, mode & MODE_CAUGHT);
                     let ot = self.types.opt(rt);
                     self.check_expr(arena, ctx, *lhs, Some(ot));
                     rt
@@ -176,7 +177,7 @@ impl Checker<'_> {
                     let lexp = expected.map(|t| if self.types.is_opt(t) { t } else { self.types.opt(t) });
                     let lt = self.check_expr_inner(arena, ctx, *lhs, lexp, peer);
                     let unwrapped = self.types.unwrap_opt(lt).unwrap_or(lt);
-                    let rt = self.check_expr(arena, ctx, *rhs, Some(unwrapped));
+                    let rt = self.check_expr_inner(arena, ctx, *rhs, Some(unwrapped), mode & MODE_CAUGHT);
                     self.check_compat_expr(arena, ctx, *rhs, rt, unwrapped, arena.get_expr(*rhs).1);
                     unwrapped
                 };
@@ -202,13 +203,14 @@ impl Checker<'_> {
             Expr::GenericRef { base, type_args } => self.check_generic_ref(arena, ctx, id, *base, type_args, as_callee),
             Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
-        if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.peer_tail) = saved_tail; }
+        if block && matches!(self.types.get(ty), Ty::Closure { .. }) { self.closure_value(arena, ctx, id); }
+        if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.tail_mode) = saved_tail; }
         if block && ctx.report && disc == 0 && self.diags.items.len() == before { self.check_value_block(arena, id, ty); }
         self.expr_ty[id.0 as usize] = ty;
         if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize]
             && let Some(errs) = self.expr_err.get(&id)
-        { super::sigs::emit_e112(self.sm, self.diags, e, span, errs); }
+        { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, mode & MODE_CAUGHT != 0); }
         ty
     }
 
@@ -419,8 +421,7 @@ impl Checker<'_> {
                 }
             }
             let ft = slot.map(|k| info.fields[k].ty);
-            let vt = self.check_expr(arena, ctx, lf.value, ft);
-            if let Some(exp) = ft { self.check_compat_expr(arena, ctx, lf.value, vt, exp, fspan); }
+            self.check_initializer(arena, ctx, lf.value, ft, fspan);
         }
         st
     }

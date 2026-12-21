@@ -333,24 +333,24 @@ _read_src_rel(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:
  text = fs.read_all(tp) !_:
   *err = "read_manifest"
   return ""
- res = ""
+ defer free_str(text)
  i = 0
- while i < text.len:
-  ls = i
-  while i < text.len && text[i] != '\n': i++
-  ln = str.trim(text[ls..i])
-  if i < text.len: i++
-  if ln.len == 0 || ln[0] == '#': continue
-  if ln[0] == '[': break
-  if eq = str.index_of_byte(ln, '='):
-   key = str.trim(ln[..eq])
-   if key in "src", "src_dir":
-    v = str.trim(ln[eq + 1..])
-    if v.len >= 2 && (v[0] in '"', '\''): v = v[1..v.len - 1]
-    res = sp.dup(v)
+ while true:
+  ln = pkg_manifest.next_toml_line(text, &i)
+  if ln.len == 0 || ln[0] == '[': break
+  eq = pkg_manifest.find_eq(ln) else continue
+  ok = true
+  key = pkg_manifest.unquote_checked(sp, ln[..eq], &ok)
+  if !ok { *err = "bad_escape"; break }
+  if key in "src", "src_dir":
+   raw = str.trim_left(ln[eq + 1..])
+   if raw.len > 0 && (raw[0] in '"', '\'') && (raw.len < 2 || raw[raw.len - 1] != raw[0]):
+    *err = join2(sp, "unsafe_src:", raw)
     break
- free_str(text)
- res
+   rel = pkg_manifest.unquote_checked(sp, raw, &ok)
+   if !ok: *err = "bad_escape"
+   return rel
+ ""
 
 /// Resolves a package dir's `src/` safely (rejecting traversal and symlinks).
 dir_src_dir(sp *Pool, pkg_dir str, err *str) str uses io alloc mem:

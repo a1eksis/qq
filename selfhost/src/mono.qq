@@ -342,6 +342,25 @@ parse_effs(sm *Sema, s, n, fi, ln, col uint, rep bool) uint uses alloc mem io:
  for i..n: e |= resolve_effect(sm.ctx, sm.ctx.strs[s + i], fi, ln, col, rep)
  e
 
+_mentions(ctx const *Ctx, id uint, name str) bool:
+ if id==NO: return false
+ t=&ctx.tys[id]
+ if t.kind==TE_NAMED: return t.s==name
+ if t.kind in TE_PTR,TE_SLICE,TE_ARRAY,TE_OPT: return _mentions(ctx,t.a,name)
+ if t.kind in TE_GENERIC,TE_TUPLE,TE_FNPTR,TE_CLOSURE:
+  for i..t.b: if _mentions(ctx,ctx.ids[t.a+i],name): return true
+  if t.kind in TE_FNPTR,TE_CLOSURE: return _mentions(ctx,t.c,name)
+ false
+
+_parameter(sm *Sema, fd FnDecl, index uint, name str) word uses alloc:
+ shared=false
+ for i..fd.par_n:
+  t=sm.ctx.params[fd.par_s+i].ty
+  if i==index || !_mentions(sm.ctx,t,name): continue
+  if sm.ctx.tys[t].kind!=TE_NAMED: return 0
+  shared=true
+ closure.parameter(sm,shared,_mentions(sm.ctx,fd.ret,name))
+
 build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool) uint uses alloc mem io:
  fd = sm.ctx.fndecls[fdid]
  pv = vec.with_cap<FnParam>(fd.par_n)
@@ -349,7 +368,12 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
   p = sm.ctx.params[fd.par_s + i]
   pt = resolve_ty(sm, mi, p.ty, ss, sn, fd.file, p.line, p.col, true)
   de = if is_mono && p.def_e != NO: clone.clone_expr(sm.ctx, p.def_e) else: p.def_e
-  pv.push(FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO})
+  // Bare T slots carry their own effects unless a Box<T>-like slot fixes T.
+  origin=0 as word
+  if is_mono && sm.tys[pt].kind==K_CLOSURE && sm.ctx.tys[p.ty].kind==TE_NAMED:
+   tp=sm.ctx.tys[p.ty].s
+   for j..fd.tp_n { if sm.ctx.strs[fd.tp_s+j]==tp: origin=_parameter(sm,fd,i,tp) }
+  pv.push(FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO origin=origin})
  ps = sm.fparams.len
  for i..pv.len: sm.fparams.push(pv[i])
  pn = pv.len

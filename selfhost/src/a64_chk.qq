@@ -454,18 +454,43 @@ _crosses_wr(g *AGen, bs, be uint) bool:
 /// Finalizes local struct pointer-views (Level 1) and scalar-field SROA (Level 2).
 finalize_loc_refs(g *AGen, par_n uint) uses mem:
  for i in par_n..g.sp_ptr.len:
-  pl = g.sp_ptr[i]
-  if pl == NO: continue
+  pl = g.sp_ptr[i]; if pl == NO: continue
   ll = g.sp_len[i]
-  if ll != NO:
-   if (g.sc_spb[i] & 1) != 0 || (g.loc_nopin[i] & 1) != 0 || (g.sc_spb[i] & 16) == 0 { g.sp_ptr[i] = NO; g.sp_len[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1; g.loc_wt[ll] = 0; g.loc_nopin[ll] |= 1 }
-   else { if g.loc_wt[pl] > 0 { g.loc_wt[pl] += 1 }; if g.loc_wt[ll] > 0 { g.loc_wt[ll] += 1 } }
-   continue
+  if ll != NO { if (g.sc_spb[i] & 1) != 0 || (g.loc_nopin[i] & 1) != 0 || (g.sc_spb[i] & 16) == 0 { g.sp_ptr[i] = NO; g.sp_len[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1; g.loc_wt[ll] = 0; g.loc_nopin[ll] |= 1 } else { if g.loc_wt[pl] > 0 { g.loc_wt[pl] += 1 }; if g.loc_wt[ll] > 0 { g.loc_wt[ll] += 1 } }; continue }
   sidx = _find_sroa(g, i)
-  l1 = (g.sc_spb[i] & 1) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl] && ((g.sc_spb[i] & 4) != 0 || !_crosses_wr(g, g.sc_s[pl], g.sc_e[pl]))
-  if l1 { _kill_sroa(g, sidx); continue }
+  if (g.sc_spb[i] & 1) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl] && ((g.sc_spb[i] & 4) != 0 || !_crosses_wr(g, g.sc_s[pl], g.sc_e[pl])) { _kill_sroa(g, sidx); continue }
   g.sp_ptr[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1
-  if sidx != NO && (g.sc_spb[i] & 9) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sroa[sidx].n >= 1:
-   sb = 0; for k..g.sroa[sidx].n { sb += if is_sc(g, g.sroa[sidx].ty_flid[k] >> 32): 8 else: 16 }
-   if sb < ty_size_c(g, g.loc_ty[i]) { g.sp_len[i] = sidx; continue }
+  if sidx != NO && (g.sc_spb[i] & 9) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sroa[sidx].n >= 1 { sb = 0; for k..g.sroa[sidx].n { sb += if is_sc(g, g.sroa[sidx].ty_flid[k] >> 32): 8 else: 16 }; if sb < ty_size_c(g, g.loc_ty[i]) { g.sp_len[i] = sidx; continue } }
   _kill_sroa(g, sidx)
+
+/// Emits a pre-prologue zero-sret `return none` fast exit for sret `?T` methods (`[s=self.f; n=s.len;] while cond {...}; none`).
+try_sret_opt_guard(g *AGen, fid uint) uint uses alloc mem:
+ sm = g.sm; f = sm.fns[fid]
+ if f.recv == NO || sm.tys[f.ret].kind != tys.K_OPT || f.body_n < 2 || f.body_n > 5 || 2 + f.par_n > 8: return 0
+ sz = sm.ty_size(f.ret); if sz == 0 || sz > 128: return 0
+ lst = sm.ctx.stmts[sm.ctx.ids[f.body_s + f.body_n - 1]]; wst = sm.ctx.stmts[sm.ctx.ids[f.body_s + f.body_n - 2]]
+ if !((lst.kind == SK_EXPR || lst.kind == SK_RETURN) && lst.a != NO && sm.ctx.exprs[lst.a].kind == EK_NONE) || wst.kind != SK_WHILE || wst.flag: return 0
+ s_lid = NO; s_off = 0; blid uint[2]; breg uint[2]; boff uint[2]; nb = 0
+ for k..(f.body_n - 2):
+  sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+  rhs = if st.kind == SK_ASSIGN && si.is_new && st.b == AO_SET: st.c elif st.kind == SK_DECL && st.b != NO: st.b else: NO
+  if rhs == NO: return 0
+  re = sm.ctx.exprs[rhs]; rei = sm.einfo[rhs]
+  if sm.is_str_like(si.var_ty) && re.kind == EK_IDENT && rei.rk == tys.RK_SELF_FIELD && s_lid == NO { s_lid = si.var_id; s_off = sm.sfields[sm.structs[rei.r1].f_s + rei.r2].off; continue }
+  if nb >= 2 || sm.tys[si.var_ty].kind != tys.K_INT || sm.tys[si.var_ty].a != 64 || re.kind != EK_FIELD || rei.rk != tys.RK_SLICE_LEN || rei.r1 != NO: return 0
+  ae = sm.ctx.exprs[re.a]; aei = sm.einfo[re.a]
+  if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && aei.r1 == s_lid { blid[nb] = si.var_id; breg[nb] = 1; boff[nb] = s_off + 8; nb++ }
+  elif ae.kind == EK_IDENT && aei.rk == tys.RK_SELF_FIELD { blid[nb] = si.var_id; breg[nb] = 1; boff[nb] = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + 8; nb++ }
+  elif ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && aei.r1 < f.par_n { blid[nb] = si.var_id; breg[nb] = 2 + aei.r1; boff[nb] = 8; nb++ }
+  else: return 0
+ ce = sm.ctx.exprs[wst.a]; if ce.kind != EK_BINARY || !(ce.a in BO_LT,BO_LE,BO_GT,BO_GE,BO_EQ,BO_NE): return 0
+ ct = sm.tys[sm.unify(sm.einfo[ce.b].ty, sm.einfo[ce.c].ty)]; if ct.kind != tys.K_INT || ct.a != 64: return 0
+ lr = NO; lo = NO; rr = NO; ro = NO
+ for side..2:
+  e = if side == 0: ce.b else: ce.c; ex = sm.ctx.exprs[e]; ei = sm.einfo[e]; er = NO; eo = NO
+  if ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL { if ei.r1 < f.par_n && is_scalar(sm, sm.fparams[f.par_s + ei.r1].ty) { er = 2 + ei.r1 } else { for j..nb { if blid[j] == ei.r1 { er = breg[j]; eo = boff[j]; break } } } }
+  elif ex.kind == EK_FIELD && ei.rk == tys.RK_FIELD && sm.is_ptr(sm.einfo[ex.a].ty) && sm.tys[ei.ty].kind == tys.K_INT && sm.tys[ei.ty].a == 64 { ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; if ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL && aei.r1 < f.par_n { er = 2 + aei.r1; eo = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off } }
+  if er == NO || (eo != NO && (eo > 32760 || (eo & 7) != 0)): return 0
+  if side == 0 { lr = er; lo = eo } else { rr = er; ro = eo }
+ if lo != NO { g.a.ldr_uoff(10, lr, 8, lo); lr = 10 }; if ro != NO { g.a.ldr_uoff(11, rr, 8, ro); rr = 11 }
+ g.a.cmp(lr, rr); j_go = g.a.reserve(); a64_opt4.emit_zero_off(&g.a, 0, 0, sz); g.a.ret(); g.a.patch_cc_here(j_go, a64_opt.int_cc(ce.a, ct.flag)); 0

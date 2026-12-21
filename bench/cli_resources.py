@@ -151,6 +151,26 @@ test "π\\x00\\t\\xff": assert(true)
     assert not err["ok"] and err["errors"][0]["code"] == "E108"
 
 
+def check_fmt(run, tmp):
+    entry = tmp / "limits.qq"
+    entry.write_text("""struct Limits: min, max uint
+limits(lo, hi uint) Limits: Limits{min = lo, max = hi}
+clip(n, min = 2, max = 6) uint { n max= min; n min= max; n }
+struct Pair: min, value uint
+pair(min, value uint) Pair: Pair{min = value}
+main():
+ p = pair(3,8)
+ assert(p.min == 8 && p.value == 0)
+ assert(clip(4 min=2 max=3) == clip(4, min=2, max=3))
+""")
+    canon = run("fmt", entry, cwd=tmp)
+    for mode in ("--canon", "--pretty", "--dense"):
+        entry.write_text(run("fmt", mode, entry, cwd=tmp))
+        run("run", "-t", "interp", entry, cwd=tmp)
+        run("fmt", mode, "--check", entry, cwd=tmp)
+    assert run("fmt", entry, cwd=tmp) == canon
+
+
 def check(qq, tmp):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     cli = build(qq, tmp, env)
@@ -175,6 +195,7 @@ def check(qq, tmp):
     check_cost(run, tmp)
     files = ("client.qq", "lib.qq", "rev.qq")
     assert run("fmt", *files, cwd=tmp) == "".join(run("fmt", f, cwd=tmp) for f in files)
+    check_fmt(run, tmp)
     run("std", "--json")
     run("find", "Buf.push", "--json")
     run("find", "--json", code=2)
@@ -201,6 +222,9 @@ def check(qq, tmp):
     assert "alpha" in run("list", "--json", cwd=tmp)
     assert "missing:" in run("add", "alpha=path:missing", "--dry-run", "--json", cwd=tmp, code=1)
     assert lock.read_text() == pkg
+    deps = ["beta", "beta_x", *(f"beta{i}" for i in range(30))]
+    lock.write_text(pkg.replace('["beta"]', json.dumps(deps[::-1] + deps[::3])))
+    assert json.loads(run("list", "--json", cwd=tmp))[0]["deps"] == sorted(deps)
     lock.write_text(pkg + pkg)
     assert "lock_dup_pkg" in run("list", "--json", cwd=tmp, code=1)
     lock.write_text(pkg.replace('["beta"]', """[ 'beta', "g\\u0061mma", ]"""))
@@ -223,11 +247,12 @@ def check(qq, tmp):
     assert "idx_dup_ver" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
 
     # Alternating lengths exercise buffer reuse in hashing, effect checks and signatures.
-    files = {"data.bin": b"\x00\xff", "empty": b"", "qq.toml": b'name="alpha"\nversion="0.1.0"\n',
-             "src/a.qq": b"inc(x uint) uint: x+1\n", "src/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
-             "src/c.qq": b"", "src/d.qq": b"struct Data: n uint\n"}
+    files = {"data.bin": b"\x00\xff", "empty": b"", "legacy.qq": b"old() uint: 0\n",
+             "qq.toml": b'name="alpha"\nversion="0.1.0"\n"src_dir" = "v\\u00231" # public modules\n',
+             "v#1/a.qq": b"inc(x uint) uint: x+1\n", "v#1/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
+             "v#1/c.qq": b"", "v#1/d.qq": b"struct Data: n uint\n"}
     digest = hashlib.sha256(b"qq-tree-v1\n")
-    (tmp / "alpha/src").mkdir(parents=True)
+    (tmp / "alpha/v#1").mkdir(parents=True)
     for name, data in sorted(files.items()):
         (tmp / "alpha" / name).write_bytes(data)
         for piece in (name.encode(), data):
@@ -235,6 +260,8 @@ def check(qq, tmp):
             digest.update(piece)
     run("add", "alpha=path:alpha", "--json", cwd=tmp)
     run("pkg-verify", "--json", cwd=tmp)
+    (tmp / "consumer.qq").write_text("import alpha/a\nmain() uint: a.inc(2)\n")
+    run("check", "consumer.qq", cwd=tmp)
     info = json.loads(run("info", "alpha", "--json", cwd=tmp))
     assert info["sha256"] == digest.hexdigest() and info["uses"] == "io", info
     assert info["sigs"] == ["a.inc(x uint) uint", "b.say() uses io", "struct d.Data{n uint}"], info

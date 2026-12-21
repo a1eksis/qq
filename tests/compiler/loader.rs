@@ -8,9 +8,22 @@ fn std_imports_follow_the_configured_root() {
     let dir = TempDir::new("custom_std");
     dir.write("libqq/amount.qq", "num() uint: 3\n");
     dir.write("libqq/calc.qq", "import std/amount: num\nvalue() uint: num()\n");
-    let main = dir.write("main.qq", "import std/calc as c\nf() uint: c.value()\n");
+    dir.write("std/amount.qq", "local() uint: 4\n");
+    let main = dir.write("main.qq", "import std/calc as c\nimport std/amount: local\nf() uint: c.value() + local()\n");
     let result = load_and_check_opts_std(&[main], CheckOpts::default(), Some(&dir.0.join("libqq")));
     assert!(result.is_ok());
+}
+
+#[test]
+fn nested_sdk_peers_use_the_sdk_root() {
+    let dir = TempDir::new("sdk_peers");
+    dir.write("libqq/sub/calc.qq", "import amount: num\nvalue() uint: num() + tax.rate()\n");
+    dir.write("libqq/amount.qq", "num() uint: 3\n");
+    dir.write("libqq/tax.qq", "rate() uint: 1\n");
+    dir.write("amount.qq", "other() uint: 4\n");
+    dir.write("tax.qq", "other() uint: 2\n");
+    let main = dir.write("main.qq", "import std/sub/calc\nf() uint: calc.value()\n");
+    assert!(load_and_check_opts_std(&[main], CheckOpts::default(), Some(&dir.0.join("libqq"))).is_ok());
 }
 
 #[test]
@@ -52,14 +65,29 @@ fn check_json_reports_load_failures_and_separates_timings() {
 #[test]
 fn nested_relative_input_uses_project_manifest() {
     let project = TempDir::new("relative_manifest");
-    project.write("qq.toml", "src = \"lib\"\n");
+    project.write("qq.toml", "src = \"lib\"\nentry = \"tests/nested/example.qq\"\n");
     project.write("lib/helper.qq", "value() uint: 7\n");
     project.write("tests/nested/example.qq", "import helper\nf() uint: helper.value()\n");
-    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
-        .current_dir(&project.0)
-        .args(["check", "tests/nested/example.qq"])
-        .output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    project.write("tests/qq.toml", "");
+    #[cfg(unix)]
+    {
+        let other = TempDir::new("symlink_parent");
+        other.write("qq.toml", "src = \"elsewhere\"\n");
+        other.write("dir/linked/example.qq", "import helper\nf() uint: helper.value()\n");
+        std::os::unix::fs::symlink(other.0.join("dir/linked"), project.0.join("tests/linked")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+            .current_dir(&project.0)
+            .args(["check", "tests/linked/../linked/example.qq"])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    for (cwd, path) in [(".", Some("tests/nested/example.qq")), ("tests", Some("nested/example.qq")), ("tests/nested", None)] {
+        let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+            .current_dir(project.0.join(cwd))
+            .arg("check").args(path)
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
 }
 
 #[test]

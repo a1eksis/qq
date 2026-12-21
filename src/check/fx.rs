@@ -13,6 +13,7 @@ pub(super) const MODE_CALLEE: u8 = 1;
 pub(super) const MODE_ALLOW_ERR: u8 = 2;
 pub(super) const MODE_DISCARD: u8 = 4;
 pub(super) const MODE_STMT: u8 = 8;
+pub(super) const MODE_CAUGHT: u8 = 64; // A '?' on this value would skip an enclosing handler.
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -99,8 +100,8 @@ pub(super) enum ImplicitField { SelfField(StructId, usize), WithField(usize, Str
 
 // Keep loop bindings read-only across captures without qualifying copied values.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind { Local, Loop, Receiver }
-pub(super) type ScopeBinding = (String, TyId, BindingKind);
+pub(super) enum BindingKind { Local, Loop, Receiver, Closure(u32) }
+pub(super) type ScopeBinding = (Box<str>, TyId, BindingKind);
 
 #[derive(Default)]
 pub(super) struct FnCtx {
@@ -125,8 +126,8 @@ pub(super) struct FnCtx {
     pub in_inf_ret_tail: bool,
     // A discarded branch may still have a type hint from an earlier arm.
     pub discard_tail: bool,
-    // A result inferred from a peer can widen, unlike a declared destination.
-    pub peer_tail: bool,
+    // Only peer inference and the enclosing handler follow a block result.
+    pub tail_mode: u8,
     pub called_extern: bool,
     pub trust_blocks: u32,
     pub sole_write: bool,
@@ -142,7 +143,7 @@ impl FnCtx {
         self.value_return = false;
         self.empty_return = None;
         self.discard_tail = false;
-        self.peer_tail = false;
+        self.tail_mode = MODE_VAL;
         self.scopes.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
@@ -151,7 +152,7 @@ impl FnCtx {
         (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern) = (None, false, 0, false, false, false, false, false);
     }
 
-    #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n == name).then_some((i, *t, *s == BindingKind::Receiver))) }
+    #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n.as_ref() == name).then_some((i, *t, *s == BindingKind::Receiver))) }
 }
 
 impl Checker<'_> {
@@ -349,7 +350,7 @@ impl Checker<'_> {
         if self.is_deep_const(arena, ctx, id) { return true; }
         let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
         match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.local(n).or_else(|| ctx.captures.iter().find(|b| b.0 == *n)).is_some_and(|b| b.2 != BindingKind::Local),
+            Expr::Ident(n) => ctx.binding(n).is_some_and(|b| matches!(b.2, BindingKind::Loop | BindingKind::Receiver)),
             Expr::Field { base, .. } => matches!(ty_at(*base), Some(Ty::Struct(_))) && self.is_const_lvalue(arena, ctx, *base),
             Expr::Index { base, .. } => matches!(ty_at(*base), Some(Ty::Array { .. })) && self.is_const_lvalue(arena, ctx, *base),
             _ => false,

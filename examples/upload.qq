@@ -1,0 +1,54 @@
+/// Combine repeated upload fields into one gzip member. Run offline with qq run examples/upload.qq.
+import std/gzip
+import std/gzip_enc
+import std/http
+import std/iter
+import std/multipart
+import std/str
+
+/// Each part borrows the request. Return bytes only after validating the entire form.
+gzip_chunks(rq *http.Req) str.Buf!badmultipart|missing uses alloc:
+ form=multipart.reader(rq.body(),rq.header("content-type"))?
+ enc=gzip_enc.encoder()
+ out=str.buf_new()
+ found=false
+ while form.next()? as part:
+  if part.name!="chunk": continue
+  enc.write(part.data,&out)
+  found=true
+ found else missing
+ enc.finish(&out)
+ out
+
+// Simulate a client sending a short final chunk. No socket is needed.
+_request(text str,complete bool=true) http.Req!badhttp|limit uses alloc:
+ body=str.buf_new()
+ chunks=iter.chunks(text,7)
+ while chunks.next() as piece:
+  body.push("--q\r\nContent-Disposition: form-data; name=\"chunk\"\r\n\r\n")
+  body.push(piece)
+  body.push("\r\n")
+ if complete: body.push("--q--")
+ raw=str.buf_new()
+ raw.push("POST /upload HTTP/1.1\r\nHost: local\r\nContent-Type: multipart/form-data; boundary=q\r\n")
+ raw.push(f"Content-Length: {body.len}\r\n\r\n")
+ raw.push(body.as_str())
+ http.parse_req_buf(raw,1024)?
+
+main() uses io alloc panic:
+ rq=_request("hello from qq") !_: trap()
+ compressed=gzip_chunks(&rq) !_: trap()
+ plain=gzip.decompress_str(compressed.as_str(),1024) !_: trap()
+ puts(plain.as_str())
+
+test "join repeated fields in upload order":
+ rq=_request("byte\0stream")?
+ compressed=gzip_chunks(&rq)?
+ plain=gzip.decompress_str(compressed.as_str(),11)?
+ assert(plain.as_str()=="byte\0stream")
+
+test "a truncated second part rejects the entire upload":
+ rq=_request("hello from qq",false)?
+ rejected=false
+ _=gzip_chunks(&rq) !badmultipart { rejected=true } !_: { assert(false) }
+ assert(rejected)

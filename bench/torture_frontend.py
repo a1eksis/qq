@@ -489,6 +489,39 @@ main():
 
 # Semantic-preservation probes: build + run BEFORE vs AFTER `fmt` MUST match exit code!
 SEMANTIC_FMT_PROBES: Dict[str, str] = {
+    "sem_multiline_shorthand.qq": (
+        "struct Pair: x, y uint\n"
+        "main() uint:\n"
+        " x = 2; y = 7\n"
+        " p = Pair{\n  =x =y\n }\n"
+        " q = (Pair{\n  x\n  = y\n })\n"
+        " p.x * 10 + p.y + q.x\n"
+    ),
+    "sem_trust_catch_indent.qq": (
+        "main() int uses alloc:\n"
+        " if false:\n"
+        "  trust arena {1\n"
+        "} catch 2\n"
+        "  return 5\n"
+        " 3\n"
+    ),
+    "sem_checked_index_indent.qq": (
+        "bump(p *int, ok bool):\n"
+        "    if ok:\n"
+        "        a int[1] = [5]\n"
+        "        *p = a?[\n"
+        "  0] ?? 7\n"
+        "    *p += 1\n"
+        "main() int { n int = 3; bump(&n, false); n }\n"
+    ),
+    "sem_multiline_interpolation.qq": (
+        "echo(n int) int: n\n"
+        "main() int uses alloc:\n"
+        "  if false:\n"
+        '    use b = f"{echo(1 // f"{"\n)}"\n'
+        "    return 5\n"
+        "  3\n"
+    ),
     "sem_multiline_raw_str.qq": (
         'main() uint:\n'
         ' s = r"a\n'

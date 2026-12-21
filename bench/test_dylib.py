@@ -28,6 +28,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -915,7 +916,20 @@ def verify_header_text(hdr: str) -> None:
 
 
 def coff_exports(obj: str) -> set[str]:
-    return {fn.decode("ascii") for fn in re.findall(rb"/EXPORT:(\w+)", Path(obj).read_bytes())}
+    data = Path(obj).read_bytes()
+    _machine, nsec = struct.unpack_from("<HH", data, 0)
+    opt_sz = struct.unpack_from("<H", data, 16)[0]
+    off = 20 + opt_sz
+    drectve = bytearray()
+    for _ in range(nsec):
+        name = data[off:off + 8].rstrip(b"\x00")
+        raw_sz, raw_ptr = struct.unpack_from("<II", data, off + 16)
+        if name == b".drectve":
+            drectve.extend(data[raw_ptr:raw_ptr + raw_sz])
+            drectve.append(0x20)
+        off += 40
+    # LLVM 16-19 quotes COFF directives (/EXPORT:"sym"); LLVM 20+ omits quotes for C ids; GNU uses -export:.
+    return {fn.decode("ascii") for fn in re.findall(rb'(?:/EXPORT:|-export:)"?([A-Za-z_][A-Za-z0-9_]*)"?', bytes(drectve))}
 
 
 def main() -> int:
@@ -1357,7 +1371,10 @@ def main() -> int:
         check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dll_c, "-o", msvc_obj]), "compile calc.c to Windows MSVC COFF .obj")
         check_ok(run(["clang", "--target=x86_64-w64-windows-gnu", *win_c_flags, *inc_arg, "-c", dll_c, "-o", gnu_obj]), "compile calc.c to Windows GNU COFF .obj")
         check_ok(run(["clang", *win_c_flags, "-fsyntax-only", dll_c]), "syntax-check calc.c on host")
-        assert coff_exports(msvc_obj) == EXPECTED_LIBCALC_EXPORTS
+        msvc_exps = coff_exports(msvc_obj)
+        assert msvc_exps == EXPECTED_LIBCALC_EXPORTS, f"MSVC COFF exports mismatch: diff={msvc_exps ^ EXPECTED_LIBCALC_EXPORTS}"
+        gnu_exps = coff_exports(gnu_obj)
+        assert gnu_exps == EXPECTED_LIBCALC_EXPORTS, f"GNU COFF exports mismatch: diff={gnu_exps ^ EXPECTED_LIBCALC_EXPORTS}"
 
         # Also test examples/dylib_math.qq with -t dll
         if os.path.isfile(dm_src):
@@ -1367,7 +1384,8 @@ def main() -> int:
             assert dml == "dylib_math.dll" and set(dms) == want_dm
             dm_obj = os.path.join(dll_dir, "dylib_math.obj")
             check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dm_dll_c, "-o", dm_obj]), "compile dylib_math.c to Windows MSVC COFF .obj")
-            assert coff_exports(dm_obj) == want_dm
+            dm_exps = coff_exports(dm_obj)
+            assert dm_exps == want_dm, f"dylib_math COFF exports mismatch: diff={dm_exps ^ want_dm}"
 
         if platform.system() == "Windows":
             win_live = os.path.join(tmp, "win_live")

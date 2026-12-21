@@ -1,57 +1,72 @@
-/// Threads, atomics, channels, and parallel worker pool tests.
-
+/// Count newlines and bytes in parallel. Try `qq run examples/channels.qq -- README.md examples/frames.qq`.
+import std/fs
+import std/par
+import std/str
 import std/sync
+import std/vec
 
-struct SumCtx:
- acc *sync.Atomic
- n uint
+struct Counts: lines,size uint
+struct Job: file fs.File, reply par.OneShot<Counts>
 
-_add_worker(raw uint):
- c = raw as *SumCtx
- for i..c.n:
-  _=c.acc.add(1)
+_scan(file *fs.File) Counts!read uses io:
+ c=Counts{}
+ buf byte[8192]
+ while true:
+  n=file.read(buf)?
+  if n==0: break
+  c.lines+=str.count(buf[..n] as str,"\n")
+  c.size+=n
+ c
 
-struct ChanCtx:
- ch *sync.Chan<uint>
- count uint
+// A job owns its file and one end of the reply channel.
+_worker(job Job) uses io alloc sync panic:
+ c=_scan(&job.file) !read { job.reply.cancel(); return }
+ _=job.reply.send(c)
 
-_prod(raw uint):
- c = raw as *ChanCtx
- for i in 1..=c.count:
-  _=c.ch.send(i)
- c.ch.shutdown()
+submit(pool *sync.Pool,path str) par.OneShot<Counts> uses io alloc sync panic:
+ reply=par.oneshot<Counts>()
+ file=fs.open(path) !open { reply.cancel(); return reply }
+ if !par.pool_submit(pool,_worker,Job{file,reply.clone()}): reply.cancel()
+ reply
 
-_par_sum(lo, hi, raw):
- out = raw as *sync.Atomic
- s = 0
- for i in lo..hi:
-  s += i
- _=out.add(s)
+main() int uses io alloc sync panic:
+ if args_len()<2 { eputs("usage: channels FILE..."); return 2 }
+ n=args_len()-1
+ workers=n
+ workers min=4
+ pool=sync.pool_new(workers) !thread { eputs("cannot start workers"); return 1 }
+ pending=vec.with_cap<par.OneShot<Counts>>(workers)
+ for i..workers: pending.push(submit(&pool,arg(i+1)))
 
-test "atomics and threads":
- a = sync.atomic(0)
- ctx = SumCtx{acc=&a n=10000}
- t1 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
- t2 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
- t3 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
- t4 = sync.spawn(_add_worker, (&ctx) as uint) !_: trap()
- _=t1.join(); _=t2.join(); _=t3.join(); _=t4.join()
- assert(a.load() == 40000)
- assert(a.cas(40000, 99) == 40000)
- assert(a.load() == 99)
+ // Reuse each slot only after its reply. Output stays ordered with at most four jobs in flight.
+ status int=0
+ for i..n:
+  slot=i%workers
+  result=pending[slot].recv()
+  if i+workers<n: pending[slot]=submit(&pool,arg(i+workers+1))
+  path=arg(i+1)
+  c=result else { eputs(f"cannot read {path}"); status=1; continue }
+  puts(f"{c.lines} {c.size} {path}")
+ status
 
-test "bounded mpmc channel":
- ch = sync.chan<uint>(8)
- cctx = ChanCtx{ch=&ch count=500}
- t = sync.spawn(_prod, (&cctx) as uint) !_: trap()
- sum = 0
- while ch.recv() as v:
-  sum += v
- _=t.join()
- assert(sum == 500 * 501 / 2)
+_sample(f fs.File)!write uses io alloc:
+ block=str.repeat("x",8191)
+ f.write_all(block.as_str())?
+ f.write_all("\r\nlast")?
 
-test "worker pool par_for":
- p = sync.pool_new(4) !_: trap()
- total = sync.atomic(0)
- sync.par_for(&p, 100000, _par_sum, (&total) as uint)
- assert(total.load() == 99999 * 100000 / 2)
+_check(name str)!open|write|thread uses io alloc sync panic:
+ pool=sync.pool_new(2)?
+ file=fs.create_excl(name)?
+ defer: _=fs.remove(name)
+ _sample(file)?
+ missing=submit(&pool,"")
+ ok=submit(&pool,name)
+ c=ok.recv() else trap()
+ pool.wait()
+ assert(c.lines==1 && c.size==8197)
+ assert(missing.recv()==none)
+
+test "read across a chunk boundary and cancel a missing input":
+ path=fs.temp_file_path("qq_count_")?
+ _check(path.as_str())?
+ assert(!fs.exists(path.as_str()))

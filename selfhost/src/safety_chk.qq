@@ -235,20 +235,26 @@ check_foreign_struct_lit(fc *chk.FnCtx, sid uint, ex Expr) uses alloc:
    if (if lf.has_name: lf.name == sf.name else: i == k) { given = true; break }
   if !given && has_no_empty_std(sm, fc.module, sf.ty, 0) { fc.eff |= EFF_MEM; return }
 
-check_assign_rhs(fc *chk.FnCtx, tt, op, val, fi, ln, col uint) uses alloc mem io:
+check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
+ op = st.b
  is_pa = fc.sm.is_ptr(tt) && (op == AO_ADD || op == AO_SUB)
  rexp = if is_pa: T_U64 elif op == AO_QQ: fc.sm.unwrap_opt(tt) else: tt
- vt = cexpr.check_expr(fc, val, rexp)
+ vt = cexpr.check_expr(fc, st.c, rexp)
  if is_pa || op==AO_SHL || op==AO_SHR:
   if fc.report && !fc.sm.is_float(tt) && vt!=T_ERR && !fc.sm.is_int(vt):
    what=if is_pa: "pointer offset" else: "shift count"
    tn=fc.sm.fmt_ty(vt)
    b=f"{what} must be an integer, got '{tn}'"
    msg=fc.sm.ctx.sp.take(&b)
-   err_code(fc.sm.ctx,"E116",fi,ln,col,msg)
- else: _=ccall.check_iface_box(fc,val,vt,rexp,fi,ln,col)
+   err_code(fc.sm.ctx,"E116",st.file,st.line,st.col,msg)
+ else:
+  if fc.sm.tys[vt].kind==K_CLOSURE: closure.check_use(fc,st.c,vt,rexp,st.a)
+  _=ccall.check_iface_box(fc,st.c,vt,rexp,st.file,st.line,st.col)
 
-emit_e112(fc *chk.FnCtx, ex Expr) uses alloc mem io:
+emit_e112(fc *chk.FnCtx, ex Expr, caught bool) uses alloc mem io:
+ if caught:
+  err_code(fc.sm.ctx,"E112",ex.file,ex.line,ex.col,"unhandled error. Use 'catch' here. Adding '?' would bypass the outer handler")
+  return
  end=ex.end as uint
  fk=if ex.kind==EK_CALL&&end!=0: FX_ADD_TRY else: FX_NONE
  err_fix_at(fc.sm.ctx,"E112",ex.file,ex.line,ex.col,"unhandled fallible expression (use '?' or 'catch')",fk,end,"")

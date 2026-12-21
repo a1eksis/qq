@@ -132,6 +132,33 @@ main() uses mem:
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
+        "m3b_branch_initializer", "temporal", "run", "pass",
+        _TRACE + """struct Row: head uint, item Leaf, tail uint
+row(n uint) Row: Row{n+10,Leaf{n},n+20}
+digit(p *Row) uint:
+ n=p.item.n
+ assert(p.head==n+10 && p.tail==n+20)
+ n
+get(n uint) Row!bad { n!=2 else bad; row(5) }
+struct Point: x,y,z uint
+trial(n uint) uint!bad uses mem:
+ p=match n { 0: Point{9,8,7} }
+ assert(p.x+p.y+p.z==(if n==0: 24 else: 0))
+ a=if n==0: row(1) else: row(2)
+ b Row=match n { 0: row(3), 1: return 7, _: get(n)? }
+ c=trust { if n==3: row(6) else: row(7) }
+ 100*digit(&a)+10*digit(&b)+digit(&c)
+main() uses mem io:
+ x=trial(0) !bad: 0
+ y=trial(1) !bad: 0
+ z=trial(2) !bad: 99
+ w=trial(3) !bad: 0
+ assert(x==137 && y==7 && z==99 && w==256)
+ assert(trace==73122652 && count==8)
+ print_u(trace)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "m3b_replace_projection_effect", "cap", "check", "err:E105",
         _BASE + "put(x Box) Box { x.inner.b=Leaf{3}; x }\n", selfhost_strict=True,
     ),

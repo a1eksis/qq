@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct Manifest {
@@ -19,17 +19,20 @@ impl Manifest {
             start.to_path_buf()
         };
         loop {
-            let cand = dir.join("qq.toml");
+            let root = if dir.as_os_str().is_empty() { Path::new(".") } else { &dir };
+            let cand = root.join("qq.toml");
             if let Ok(meta) = fs::symlink_metadata(&cand) {
                 if meta.file_type().is_symlink() {
                     return Err(format!("refusing symlinked manifest: {}", cand.display()));
                 }
                 if meta.file_type().is_file() {
                     let text = fs::read_to_string(&cand).map_err(|e| format!("cannot read {}: {e}", cand.display()))?;
-                    // Popping the last relative component leaves an empty path, which canonicalize rejects.
-                    let root = if dir.as_os_str().is_empty() { Path::new(".") } else { &dir };
-                    return parse_manifest(root, &text).map(Some);
+                    if !text.is_empty() { return parse_manifest(root, &text).map(Some); }
                 }
+            }
+            // Preserve named paths, including symlink/.., until only the cwd or its parents remain.
+            if root.is_relative() && !root.components().any(|part| matches!(part, Component::Normal(_))) {
+                dir = fs::canonicalize(root).map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
             }
             if !dir.pop() {
                 return Ok(None);
@@ -157,7 +160,7 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
     let toml = format!(
         "name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.qq\"\nsrc = \"src\"\n"
     );
-    let main_qq = "/// Program entry point.\nmain() uses io:\n puts(\"hello from qq\")\n\ntest \"smoke\":\n assert(1+1==2)\n";
+    let main_qq = "message(s str) str: if s==\"\": \"hi\" else: s\n\nmain() uses io: puts(message(arg(1)))\n\ntest \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n";
     let toml_path = dir.join("qq.toml");
     let main_path = src_dir.join("main.qq");
     if !toml_path.exists()

@@ -65,12 +65,11 @@ struct SCtx:
  al_paths Vec<str>
  c_bp, c_ap, c_obs, c_obn, c_oas, c_oan, tmp_u Vec<uint>
  c_segs Vec<str>
- tmp_own OwnPair
+ tmp_own *OwnPair
  born Vec<uint>; const_views,view_types Vec<byte>; lseq, cloop uint
 
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
 OwnPair.close() uses alloc { b.close(); a.close() }
-own_close(o *OwnPair) uses alloc: o.close()
 RetSnap.close() uses alloc { own.close(); vids.close() }
 
 own_clone(o *OwnPair) OwnPair uses alloc:
@@ -236,19 +235,18 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
   fl = st.flags[vid]
   if (fl & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0 { nf = fl & (~FL_FLOW); if is_esc { nf = nf | FL_ALIAS }; if is_pa { nf = nf | FL_PAL }; st.flags[vid] = nf; return }
   e = own_new(); state_bind_ref(st, vid, is_esc, is_pa, &e); return
- o = own_new()
- trust { memcpy((&o) as *byte, (&sc.tmp_own) as const *byte, OwnPair.size); memzero((&sc.tmp_own) as *byte, OwnPair.size) }
+ // Owner collection may recurse, but never starts a second binding.
+ o = sc.tmp_own
  o.b.clear(); o.a.clear()
- safety_borrow.collect_owners(sc, val, st, &o)
+ safety_borrow.collect_owners(sc, val, st, o)
  if view: safety_borrow.collect_place_owners(sc,val,st,&o.b)
- state_bind_ref(st, vid, is_esc, is_pa, &o)
+ state_bind_ref(st, vid, is_esc, is_pa, o)
  if o.b.len>1 && vty!=NO && (sm.tys[vty].kind in K_PTR,K_SLICE,K_IFACE): safety_index.mark_inherited(sc,st,val,o.b.len)
  if o.a.len==0:
   if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
   for i..o.b.len:
    f=safety_field.borrow(sc,st,val,o.b[i])
    if f>0: st.borrows[st.borrows.len-o.b.len+i].field=f
- trust { memcpy((&sc.tmp_own) as *byte, (&o) as const *byte, OwnPair.size); memzero((&o) as *byte, OwnPair.size) }
 
 state_add_borrow(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.borrows, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
 state_add_arena(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.arena, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
@@ -317,8 +315,8 @@ saturate_state(sc *SCtx, st *State) uses alloc:
  for i..st.borrows.len: _=state_set_inv(st, st.borrows[i].src, invalidated(st.borrows[i].own), false)
  for i..st.arena.len: _=state_set_inv(st, st.arena[i].src, invalidated(st.arena[i].own), false)
 
-new_sctx(fc *chk.FnCtx,sum *safety_sum.SafetySum,sp *pool.Pool) SCtx uses alloc mem:
- SCtx{sm=fc.sm =fc sum sp dl=drop_live.live_new() self_vid=NO fid=NO skip_ret_vid=NO skip_send=true
+new_sctx(fc *chk.FnCtx,sum *safety_sum.SafetySum,sp *pool.Pool,tmp_own *OwnPair) SCtx uses alloc mem:
+ SCtx{sm=fc.sm =fc sum sp tmp_own dl=drop_live.live_new() self_vid=NO fid=NO skip_ret_vid=NO skip_send=true
   cp_map=map.str_new() seen_e122=map.u64_new() seen_e123=map.u64_new()
   seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new()}
 
@@ -356,8 +354,7 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
   emit_e123(sc, key, fi, ln, col, "cannot move or mutate an owning payload through an enum pointer"); return
  if sc.idx_own.len > sc.idx_base && safety_index.index_conflict(sc,own,index):
   nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while computing an index or pointer offset") })
- if sc.iter_own.len > 0 && safety_index.iter_conflict(sc,own,via):
-  nm = lname(sc, own); emit_e130(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while iterating over it") }, SourceLoc{})
+ if sc.iter_own.len>0: safety_index.check_iter_write(sc,own,index,via,key,fi,ln,col)
  sp = (own & SLICE_PARAM) != 0
  if sp && safety_index.copied_ptr(sc.sm, via): return
  raw = own & (~(SLICE_PARAM | ROW_TABLE))
@@ -373,14 +370,14 @@ invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, sk
   e = st.arena[i]
   if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, invalidated(own,fi,ln,col), true)
 
-invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint, via uint=NO, field uint=0) uses alloc mem io:
+invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint, via uint=NO, field uint=0, index uint=0) uses alloc mem io:
  if st.param_roots!=0 && (expand || (v<st.flags.len && (st.flags[v]&(FL_PAL|FL_STORED))!=0)): safety_field.invalidate_param_views(st,v,fi,ln,col)
  if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
   m = sc.tmp_u.len
   for i..st.borrows.len { if st.borrows[i].src == v: sc.tmp_u.push(st.borrows[i].own) }
   for i in m..sc.tmp_u.len: _invalidate_field(sc, st, sc.tmp_u[i], v, key, fi, ln, col, 0, via=via)
   sc.tmp_u.truncate(m)
- _invalidate_field(sc,st,v,NO,key,fi,ln,col,field)
+ _invalidate_field(sc,st,v,NO,key,fi,ln,col,field,index=index)
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=NO) uses alloc mem io:
  if key==(target|(1<<30)) && sc.splits.named.len>0 && sc.sm.einfo[target].rk==RK_LOCAL: sc.splits.forget(sc.sm.einfo[target].r1)
@@ -390,9 +387,11 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
  if sc.idx_own.len == 0 && sc.iter_own.len == 0 && sc.match_own.len == 0 && st.borrows.len == 0: return
  sm = sc.sm; cur = target; derefed = false; via_idx = false
- if sc.iter_own.len>0 && key==(target|(1<<30)) && sm.ctx.exprs[target].kind==EK_DEREF: via=sm.einfo[sm.ctx.exprs[target].a].ty
- index=0
- if sc.idx_own.len>sc.idx_base { _, f = safety_index.index_slot(sc,st,target); index=f }
+ if sc.iter_own.len>0 && key==(target|(1<<30)):
+  ex=&sm.ctx.exprs[target]
+  if ex.kind==EK_DEREF: via=sm.einfo[ex.a].ty
+  elif ex.kind==EK_INDEX && st.pointers.len>0: safety_index.check_iter_alias(sc,st,ex.a,key,fi,ln,col)
+ index=if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: safety_index.reserved_slot(sc,st,target,key) else: 0
  root,field=safety_field.write_slot(sc,st,target,key)
  if field!=0 { _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index); return }
  while cur != NO && cur < sm.ctx.exprs.len:
@@ -407,7 +406,8 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
   if k == EK_IDENT:
    if rk == RK_LOCAL:
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
-    invalidate_vid_deep(sc, st, r1, derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty)), key, fi, ln, col, via, safety_cursor.write(sc,target,key))
+    expand=derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty))
+    invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,safety_cursor.write(sc,target,key),index)
     if keep.isolated: st.independent.push(keep)
    elif ex.s!="_": safety_field.invalidate_param_views(st,NO,fi,ln,col)
    return
@@ -425,14 +425,13 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    guard=if key==(target|(1<<30)): safety_defer.guard_receiver(sm,cur) else: safety_index.offset_local(sm,cur,via)
    safety_field.invalidate_param_views(st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
    for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
-   own_close(&ow); return
+   return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
  if st.arena.len == 0: return
  owns = vec.new<uint>(); safety_borrow.collect_place_owners(sc, target, st, &owns)
  ow = safety_borrow.expr_owners(sc, target, st)
  for i..ow.b.len: push_u_uniq(&owns, ow.b[i])
- own_close(&ow)
  for i..owns.len: invalidate_arena_owner(st, owns[i], fi, ln, col)
 
 _tail_globals(sc *SCtx, s, n uint, st *State, out *Vec<uint>) uses alloc:

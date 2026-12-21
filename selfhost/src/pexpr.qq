@@ -475,26 +475,24 @@ _parse_struct_lit(p *Parser, ln, col, te uint) uint:
  _mk_e3(p, EK_STRUCT, ln, col, te, fp.s, fp.n)
 
 _parse_lambda(p *Parser, ln, col uint) uint:
- lm = p.sc.lps.len
+ lm = p.ctx.lam_params.len
  if !p.eat(TK_OROR):
   p.bump()
-  pm = p.sc.pend.len
+  pm = lm
   while !p.at(TK_PIPE) && !p.at(TK_EOF):
    bef = p.pos; pl = p.cur_line(); pc = p.cur_col(); nm = p.expect_id("lambda parameter")
-   if p.eat(TK_COMMA) { p.sc.pend.push(PendItem{name=nm line=pl col=pc}); continue }
-   ty = NO
-   if !p.at(TK_PIPE) { _=p.eat(TK_COLON); ty = p.parse_ty() }
-   for i in pm..p.sc.pend.len { pi = p.sc.pend[i]; p.sc.lps.push(LamParam{name=pi.name =ty line=pi.line col=pi.col}) }
-   p.sc.pend.truncate(pm)
-   p.sc.lps.push(LamParam{name=nm =ty line=pl col=pc})
+   p.ctx.lam_params.push(LamParam{name=nm ty=NO line=pl col=pc})
+   if p.eat(TK_COMMA): continue
+   if !p.at(TK_PIPE):
+    _=p.eat(TK_COLON); ty = p.parse_ty()
+    for i in pm..p.ctx.lam_params.len: p.ctx.lam_params[i].ty = ty
+   pm = p.ctx.lam_params.len
    if !p.eat(TK_COMMA) && p.pos == bef: p.bump()
-  for i in pm..p.sc.pend.len { pi = p.sc.pend[i]; p.sc.lps.push(LamParam{name=pi.name ty=NO line=pi.line col=pi.col}) }
-  p.sc.pend.truncate(pm)
   _=p.expect(TK_PIPE, "`|`")
- lp = commit<LamParam>(&p.ctx.lam_params, &p.sc.lps, lm)
+ n = p.ctx.lam_params.len - lm
  bd = Span{}
  if p.at(TK_LBRACE) { pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block(p); p.in_brace = pb }
  else { e = parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
  ex = mk_e(EK_LAMBDA, p.file, ln, col)
- ex.a = lp.s; ex.b = lp.n; ex.c = bd.s; ex.d = bd.n
+ ex.a = lm; ex.b = n; ex.c = bd.s; ex.d = bd.n
  add_e(p.ctx, ex)

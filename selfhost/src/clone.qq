@@ -5,17 +5,13 @@ clone_stmts(ctx *Ctx, s uint, n uint) uint uses alloc:
  if n == 0: return 0
  tmp = vec.with_cap<uint>(n)
  for i..n: tmp.push(clone_stmt(ctx, ctx.ids[s + i]))
- st = push_ids(ctx, &tmp)
- tmp.close()
- st
+ push_ids(ctx, &tmp)
 
 clone_exprs(ctx *Ctx, s uint, n uint) uint uses alloc:
  if n == 0: return 0
  tmp = vec.with_cap<uint>(n)
  for i..n: tmp.push(clone_expr(ctx, ctx.ids[s + i]))
- st = push_ids(ctx, &tmp)
- tmp.close()
- st
+ push_ids(ctx, &tmp)
 
 clone_opt_e(ctx *Ctx, id uint) uint uses alloc:
  if id == NO: NO else: clone_expr(ctx, id)
@@ -31,7 +27,7 @@ clone_if(ctx *Ctx, id uint) uint uses alloc:
   eb = clone_stmts(ctx, el.b_s, el.b_n)
   els.push(Elif{bind=el.bind has_bind=el.has_bind cond=ec b_s=eb b_n=el.b_n})
  nel_s = ctx.elifs.len
- for i..els.len: ctx.elifs.push(els[i])
+ ctx.elifs.extend_slice(els[..])
  els.close()
  neb = clone_stmts(ctx, d.eb_s, d.eb_n)
  nid = ctx.ifs.len
@@ -48,8 +44,7 @@ clone_arms(ctx *Ctx, s uint, n uint) uint uses alloc:
   nb = clone_stmts(ctx, ar.b_s, ar.b_n)
   av.push(MatchArm{p_s=nps p_n=ar.p_n b_s=nb b_n=ar.b_n line=ar.line col=ar.col})
  st = ctx.arms.len
- for i..av.len: ctx.arms.push(av[i])
- av.close()
+ ctx.arms.extend_slice(av[..])
  st
 
 clone_stmt(ctx *Ctx, id uint) uint uses alloc:
@@ -126,25 +121,20 @@ clone_expr(ctx *Ctx, id uint) uint uses alloc:
   av = vec.with_cap<CallArg>(ex.ival)
   for i..ex.ival:
    ca=ctx.cargs[ex.d+i]; ca.val=clone_expr(ctx,ca.val); av.push(ca)
-  nst = ctx.cargs.len
-  for i..av.len: ctx.cargs.push(av[i])
-  av.close()
-  ne.d = nst
+  ne.d = ctx.cargs.len
+  ctx.cargs.extend_slice(av[..])
  elif k == EK_STRUCT:
   fv = vec.with_cap<LitField>(ex.c)
   for i..ex.c:
    lf=ctx.lfields[ex.b+i]; lf.val=clone_expr(ctx,lf.val); fv.push(lf)
-  nst = ctx.lfields.len
-  for i..fv.len: ctx.lfields.push(fv[i])
-  fv.close()
-  ne.b = nst
+  ne.b = ctx.lfields.len
+  ctx.lfields.extend_slice(fv[..])
  elif k == EK_ARRAY:
   ne.a = clone_exprs(ctx, ex.a, ex.b)
  elif k == EK_FSTR:
   nv = vec.with_cap<uint>(ex.c)
   for i..ex.c { oe = ctx.ids[ex.a + i]; nv.push(if oe == NO: NO else: clone_expr(ctx, oe)) }
-  nst = ctx.ids.len; for i..nv.len: ctx.ids.push(nv[i])
-  nv.close(); ne.a = nst
+  ne.a = push_ids(ctx, &nv)
  elif k == EK_IF:
   ne.a = clone_if(ctx, ex.a)
  elif k == EK_MATCH:
@@ -163,8 +153,6 @@ clone_expr(ctx *Ctx, id uint) uint uses alloc:
    ca = ctx.carms[ex.b + i]
    ca.b_s = clone_stmts(ctx, ca.b_s, ca.b_n)
    cv.push(ca)
-  nst = ctx.carms.len
-  for i..cv.len: ctx.carms.push(cv[i])
-  cv.close()
-  ne.b = nst
+  ne.b = ctx.carms.len
+  ctx.carms.extend_slice(cv[..])
  add_e(ctx, ne)

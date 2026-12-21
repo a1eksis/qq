@@ -1,0 +1,182 @@
+/// Scoped capturing closures (`Fn(A) R [uses ...]`): free-variable scan and thunk synthesis.
+
+import ast.*; import chk.*; import tys.*
+
+struct CapScan:
+ ctx *Ctx
+ fc *FnCtx
+ sh_names Vec<str>
+ out *Vec<CapItem>
+
+_sh_has(cs *CapScan, nm str) bool:
+ for name in cs.sh_names: if name == nm: return true
+ false
+
+_out_has(cs *CapScan, nm str) bool:
+ for i..cs.out.len: if cs.out[i].name == nm: return true
+ false
+
+_sh_def(cs *CapScan, nm str) uses alloc:
+ if nm.len > 0 && nm != "_": cs.sh_names.push(nm)
+
+_note_id(cs *CapScan, nm str, assign bool=false) uses alloc:
+ if nm.len == 0 || nm == "_" || _sh_has(cs, nm) || _out_has(cs, nm): return
+ fc = cs.fc
+ idx = fc.lookup(nm)
+ if idx != NO:
+  sv = fc.scopes[idx]
+  cs.out.push(CapItem{name=nm ty=sv.ty outer_lid=sv.lid outer_cap=NO is_const=sv.is_const origin=sv.origin})
+  return
+ if nm == "self" && fc.recv != NO:
+  rt = fc.sm.recv_ty(fc.recv)
+  cs.out.push(CapItem{name="self" ty=fc.sm.mk_ptr(false, rt) outer_lid=NO outer_cap=NO is_self=true is_const=true})
+  return
+ oci = closure.lookup_capture(fc, nm)
+ if oci != NO:
+  oc = fc.sm.caps[fc.cap_s + oci]
+  cs.out.push(CapItem{name=nm ty=oc.ty outer_lid=oc.outer_lid outer_cap=oci is_self=oc.is_self is_const=oc.is_const origin=oc.origin})
+ elif assign: _sh_def(cs, nm)
+
+_scan_pat(cs *CapScan, pid uint) uses alloc:
+ pt = cs.ctx.pats[pid]
+ if pt.kind == PK_VAR:
+  for j..pt.b_n: _sh_def(cs, cs.ctx.strs[pt.b_s + j])
+
+// Restore the lexical scope, including any binders installed by the caller.
+_scan_stmts(cs *CapScan, s,n,base uint) uses alloc:
+ ctx = cs.ctx
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_EXPR || k == SK_WITH: _scan_e(cs, st.a)
+  elif k == SK_DECL { if st.b != NO: _scan_e(cs, st.b); _sh_def(cs, st.s) }
+  elif k == SK_USE { _scan_e(cs, st.a); _sh_def(cs, st.s) }
+  elif k == SK_ASSIGN:
+   _scan_e(cs, st.c); te = ctx.exprs[st.a]
+   if te.kind == EK_IDENT: _note_id(cs, te.s, st.b == AO_SET)
+   else: _scan_e(cs, st.a)
+  elif k == SK_UNPACK:
+   _scan_e(cs, st.c)
+   for j..st.b: _note_id(cs, ctx.strs[st.a + j], true)
+  elif k == SK_INCDEC: _scan_e(cs, st.a)
+  elif k == SK_RETURN { if st.a != NO: _scan_e(cs, st.a) }
+  elif k == SK_GUARD { _scan_e(cs, st.a); if st.b == GK_RETURN && st.c != NO: _scan_e(cs, st.c) }
+  elif k == SK_IF: _scan_if(cs, st.a)
+  elif k == SK_WHILE:
+   _scan_e(cs, st.a); mark = cs.sh_names.len
+   if st.flag: _sh_def(cs, st.s)
+   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
+   _scan_stmts(cs, st.b, st.c, mark)
+  elif k == SK_FOR_RANGE:
+   _scan_e(cs, st.a); _scan_e(cs, st.b); mark=cs.sh_names.len; _sh_def(cs, st.s)
+   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
+   _scan_stmts(cs, st.c, st.d, mark)
+  elif k == SK_FOR_ITER:
+   _scan_e(cs, st.a); mark = cs.sh_names.len
+   if st.flag: _sh_def(cs, st.s2)
+   _sh_def(cs, st.s)
+   if st.b != NO: _scan_e(cs, st.b)
+   for q..st.f: _scan_e(cs, ctx.ids[st.e + q])
+   _scan_stmts(cs, st.c, st.d, mark)
+  elif k == SK_MATCH: _scan_match(cs, st.a, st.b, st.c)
+  elif k in SK_TRUST, SK_DEFER: _scan_stmts(cs, st.a, st.b, cs.sh_names.len)
+ cs.sh_names.truncate(base)
+
+_scan_if(cs *CapScan, id uint) uses alloc:
+ d = cs.ctx.ifs[id]; _scan_e(cs, d.cond)
+ mark = cs.sh_names.len
+ if d.has_bind: _sh_def(cs, d.bind)
+ _scan_stmts(cs, d.th_s, d.th_n, mark)
+ for i..d.el_n:
+  el = cs.ctx.elifs[d.el_s + i]; _scan_e(cs, el.cond)
+  if el.has_bind: _sh_def(cs, el.bind)
+  _scan_stmts(cs, el.b_s, el.b_n, mark)
+ if d.eb_n>0: _scan_stmts(cs, d.eb_s, d.eb_n, mark)
+
+_scan_match(cs *CapScan, scrut, a_s, a_n uint) uses alloc:
+ _scan_e(cs, scrut)
+ for i..a_n:
+  ar = cs.ctx.arms[a_s + i]; mark=cs.sh_names.len
+  for j..ar.p_n: _scan_pat(cs, ar.p_s + j)
+  _scan_stmts(cs, ar.b_s, ar.b_n, mark)
+
+_scan_e(cs *CapScan, id uint) uses alloc:
+ if id == NO: return
+ ctx = cs.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_IDENT: _note_id(cs, ex.s)
+ elif k == EK_UNARY || k == EK_CAST: _scan_e(cs, ex.b)
+ elif k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD || k == EK_TRY || k == EK_GENERIC_REF: _scan_e(cs, ex.a)
+ elif k == EK_BINARY { _scan_e(cs, ex.b); _scan_e(cs, ex.c) }
+ elif k == EK_INDEX || k == EK_COALESCE { _scan_e(cs, ex.a); _scan_e(cs, ex.b) }
+ elif k == EK_SLICE { _scan_e(cs, ex.a); if ex.b != NO { _scan_e(cs, ex.b) }; if ex.c != NO { _scan_e(cs, ex.c) } }
+ elif k == EK_CALL { _scan_e(cs, ex.a); for i..ex.ival: _scan_e(cs, ctx.cargs[ex.d + i].val) }
+ elif k == EK_CHAINED || k == EK_ARRAY { for i..ex.b: _scan_e(cs, ctx.ids[ex.a + i]) }
+ elif k == EK_FSTR { for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _scan_e(cs, pe) } }
+ elif k == EK_IN { _scan_e(cs, ex.a); for i..ex.c: _scan_e(cs, ctx.ids[ex.b + i]) }
+ elif k == EK_STRUCT { for i..ex.c: _scan_e(cs, ctx.lfields[ex.b + i].val) }
+ elif k == EK_IF: _scan_if(cs, ex.a)
+ elif k == EK_MATCH: _scan_match(cs, ex.a, ex.b, ex.c)
+ elif k == EK_CATCH { _scan_e(cs, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _scan_stmts(cs, ca.b_s, ca.b_n, cs.sh_names.len) } }
+ elif k == EK_TRUST: _scan_stmts(cs, ex.a, ex.b, cs.sh_names.len)
+ elif k == EK_LAMBDA:
+  mark=cs.sh_names.len; for i..ex.b { _sh_def(cs, ctx.lam_params[ex.a + i].name) }
+  _scan_stmts(cs, ex.c, ex.d, mark)
+
+find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
+ out = vec.new<CapItem>()
+ cs = CapScan{=ctx=fc.sm.ctx fc sh_names=vec.new() out=&out}
+ for i..ex.b: _sh_def(&cs, fc.sm.ctx.lam_params[ex.a + i].name)
+ _scan_stmts(&cs, ex.c, ex.d, 0)
+ drop_val(&cs)
+ out
+
+check_closure_lambda(fc *FnCtx, id uint, ex Expr, ptys_in Vec<uint>, caps_in Vec<CapItem>, er uint, has_ee bool, ee uint) uint uses alloc mem io:
+ sm = fc.sm; ptys = ptys_in; caps = caps_in
+ cs_s = sm.caps.len; cn = caps.len
+ // Wait for a forward call before fixing the type of a captured local.
+ if fc.in_fp || !fc.report:
+  for i..cn:
+   if infer.contains_void(sm, caps[i].ty): return infer.value_error(fc, id)
+ for i..cn: sm.caps.push(caps[i])
+ caps.close()
+ env_pty = sm.mk_ptr(false, T_U8)
+ if fc.in_probe:
+  lctx = lambda.lam_fctx(sm, NO, fc.module, fc.sub_s, fc.sub_n, true)
+  lctx.cap_s = cs_s; lctx.cap_n = cn
+  _=lctx.define("__env", env_pty)
+  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
+  bt = check_block(&lctx, ex.c, ex.d, er)
+  rty = if er != NO: er elif lctx.has_inf: (if bt != T_VOID && bt != T_ERR: sm.unify(lctx.inf_ret, bt) else: lctx.inf_ret) else: bt
+  ef = if has_ee: ee else: lctx.eff
+  if !fc.in_fp || er!=NO || !infer.contains_void(sm,rty):
+   ps = sm.push_tids(&ptys); pn = ptys.len; ptys.close()
+   return sm.mk_closure(ps, pn, rty, ef)
+ fid = NO
+ if ex_f = sm.lam_map.get(id):
+  fid = ex_f; f0 = sm.fns[fid]
+  for i..ex.b { if i + 1 < f0.par_n && sm.fparams[f0.par_s + i + 1].ty != ptys[i] { sm.fparams[f0.par_s + i + 1].ty = ptys[i] } }
+  sm.fns[fid].cap_s = cs_s; sm.fns[fid].cap_n = cn
+ else:
+  fid = sm.fns.len; nm = pool.join_u(&sm.ctx.sp, "__clos_", fid); ps = sm.fparams.len
+  sm.fparams.push(FnParam{name="__env" ty=env_pty})
+  for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
+  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=NO name=nm par_s=ps par_n=ex.b + 1 ret=if er != NO: er else: T_VOID ret_inf=er == NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO cap_s=cs_s cap_n=cn})
+  sm.lam_map.set(id, fid)
+  if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
+  lctx = lambda.lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO; lctx.cap_s = cs_s; lctx.cap_n = cn
+  _=lctx.define("__env", env_pty)
+  for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
+  bt = check_block(&lctx, ex.c, ex.d, er)
+  rty = if er != NO: er elif lctx.has_inf: (if bt != T_VOID && bt != T_ERR: sm.unify(lctx.inf_ret, bt) else: lctx.inf_ret) else: bt
+  sm.fns[fid].ret = rty; sm.fns[fid].inf_eff = lctx.eff
+ fc.record_caller(fid)
+ f = sm.fns[fid]; feff = safety_util.fn_eff(f)
+ if fc.report: sm.fns[fid].closure_forbid=if has_ee: ((~ee)&EFF_ENF) as byte else: 0
+ if fc.report && (f.fallible || f.err_n > 0):
+  err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot convert fallible lambda to closure")
+ env_lid = NO; env_ty = NO
+ if cn > 0 && !fc.in_probe { env_ty = sm.mk_array(T_U64, cn); env_lid = fc.define("__cenv", env_ty) }
+ sm.einfo[id].rk = RK_CLOSURE; sm.einfo[id].r1 = fid; sm.einfo[id].r2 = env_lid
+ sm.einfo[id].r3 = cs_s; sm.einfo[id].r4 = cn; sm.einfo[id].ord_s = env_ty
+ ps2 = sm.push_tids(&ptys); pn2 = ptys.len; ptys.close()
+ if infer.defer_callback(fc,fid): return T_VOID
+ sm.mk_closure(ps2, pn2, f.ret, if has_ee: ee else: feff)

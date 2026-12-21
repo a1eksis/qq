@@ -22,7 +22,7 @@ fp_not_live_in(wp *word, tp *uint, tot, body, r uint) bool:
     if w == 0xd503201f { if (tp[k >> 6] & (1 << (k & 63))) != 0 { if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }; return false }; k++; continue }
     if w == 0xd65f03c0: break
     if (w & 0x1c000000) == 0x14000000:
-     if (w & 0xfc000000) == 0x94000000 || (w & 0xffbffc1f) == 0xd61f0000: return false
+     if (w & 0xfc000000) == 0x94000000 || (w & 0xff9ffc1f) == 0xd61f0000: return false
      if ((w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000) && (w & 31) == r: return false
      t = _br_tgt8(k, w); if t < (body as int) || (t as uint) >= tot: return false
      if (w & 0xfc000000) == 0x14000000 { k = t as uint; continue }
@@ -48,32 +48,18 @@ _fp_rw8(w, d uint) uint:
 /// Proves FP reg `d` is dead from `start` along all reachable CFG paths (handling loops & internal calls).
 _fp_dead8(wp *word, tp *uint, tot, start, d uint, has_imp bool) bool:
  if tot > 2048: return false
- nw = (tot + 63) >> 6; vis uint[32]; wl uint[32]; wn = 1; wl[0] = start
- cs_dead = d >= 16 || (!has_imp && d < 8)
+ nw = (tot + 63) >> 6; vis uint[32]; wl uint[32]; wn = 1; wl[0] = start; cs_dead = d >= 16 || (!has_imp && d < 8)
  trust:
   for q..32: vis[q] = 0
   while wn > 0:
    wn--; k = wl[wn]
    while k < tot:
-    vi = k >> 6; vb = 1 << (k & 63)
-    if (vis[vi] & vb) != 0: break
-    vis[vi] |= vb
+    vi = k >> 6; vb = 1 << (k & 63); if (vis[vi] & vb) != 0 { break }; vis[vi] |= vb
     w = wp[k] as uint; if w == 0 { k++; continue }
-    if w == 0xd503201f:
-     if (tp[k >> 6] & (1 << (k & 63))) != 0:
-      if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }
-      if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && cs_dead: break
-      return false
-     k++; continue
+    if w == 0xd503201f { if (tp[k >> 6] & (1 << (k & 63))) != 0 { if (tp[nw * 3 + (k >> 6)] & (1 << (k & 63))) != 0 { k += 2; continue }; if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 && cs_dead { break }; return false }; k++; continue }
     if w == 0xd65f03c0 { if d < 8 || d >= 16 { break } else { return false } }
-    if (w & 0x1c000000) == 0x14000000:
-     if (w & 0xfc000000) == 0x94000000 { if d < 8 || d >= 16 { break } else { return false } }
-     bt = _br_tgt8(k, w); if bt < 0 || (bt as uint) >= tot: return false
-     if (w & 0xfc000000) == 0x14000000 { k = bt as uint; continue }
-     if (vis[(bt as uint) >> 6] & (1 << ((bt as uint) & 63))) == 0 { if wn >= 32: return false; wl[wn] = bt as uint; wn++ }
-     k++; continue
-    rw = _fp_rw8(w, d); if rw == 1 { break }; if rw == 2 { return false }
-    k++
+    if (w & 0x1c000000) == 0x14000000 { if (w & 0xfc000000) == 0x94000000 { if d < 8 || d >= 16 { break } else { return false } }; bt = _br_tgt8(k, w); if bt < 0 || (bt as uint) >= tot { return false }; if (w & 0xfc000000) == 0x14000000 { k = bt as uint; continue }; if (vis[(bt as uint) >> 6] & (1 << ((bt as uint) & 63))) == 0 { if wn >= 32 { return false }; wl[wn] = bt as uint; wn++ }; k++; continue }
+    rw = _fp_rw8(w, d); if rw == 1 { break }; if rw == 2 { return false }; k++
  true
 
 _nzcv_read8(wp *word, tp *uint, k uint) bool:
@@ -81,30 +67,21 @@ _nzcv_read8(wp *word, tp *uint, k uint) bool:
  (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00c10) == 0xfa400000 || (w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0)
 
 /// Rewrites `fsqrt + movz qNaN + fmov + fcmp + fcsel` into `fcmp #0.0; b.lt cold; fsqrt` + cold stub.
-/// Exact IEEE-754 parity: `fcmp #0.0` sets `LT` (`N!=V`) iff `x < 0` or `x` is any NaN; preserves `-0.0`, `+0.0`, `+inf`.
 peep_sqrt_cold(words *Vec<word>, tp *uint, sw, body, tot uint, ret_x1, has_imp bool) bool uses alloc:
- has_chg = false; i = body; orig_tot = tot
- wp0 = trust { (words.ptr as uint + sw * 4) as *word }
- lk = orig_tot; trust { while lk > body && wp0[lk - 1] == 0: lk-- }
- if lk <= body { return false }
- lw = trust { wp0[lk - 1] as uint }
- if lw != 0xd65f03c0 && (lw & 0xfc000000) != 0x14000000: return false
+ has_chg = false; i = body; orig_tot = tot; wp0 = trust { (words.ptr as uint + sw * 4) as *word }
+ lk = orig_tot; trust { while lk > body && wp0[lk - 1] == 0: lk-- }; if lk <= body { return false }
+ lw = trust { wp0[lk - 1] as uint }; if lw != 0xd65f03c0 && (lw & 0xfc000000) != 0x14000000: return false
  while i < orig_tot:
-  wp = trust { (words.ptr as uint + sw * 4) as *word }
-  w0 = trust { wp[i] as uint }
+  wp = trust { (words.ptr as uint + sw * 4) as *word }; w0 = trust { wp[i] as uint }
   if (w0 & 0xffbffc00) != 0x1e21c000 { i++; continue }
   dbl = (w0 >> 22) & 1; dA = w0 & 31; dIn = (w0 >> 5) & 31
-  i1 = i + 1; trust { while i1 < orig_tot && wp[i1] == 0: i1++ }
-  if i1 >= orig_tot || (trust { tp[i1 >> 6] } & (1 << (i1 & 63))) != 0 { i++; continue }
+  i1 = i + 1; trust { while i1 < orig_tot && wp[i1] == 0: i1++ }; if i1 >= orig_tot || (trust { tp[i1 >> 6] } & (1 << (i1 & 63))) != 0 { i++; continue }
   w1 = trust { wp[i1] as uint }; want_mov = if dbl != 0: 0xd2efff10 else: 0xd2aff810; if w1 != want_mov { i++; continue }
-  i2 = i1 + 1; trust { while i2 < orig_tot && wp[i2] == 0: i2++ }
-  if i2 >= orig_tot || (trust { tp[i2 >> 6] } & (1 << (i2 & 63))) != 0 { i++; continue }
+  i2 = i1 + 1; trust { while i2 < orig_tot && wp[i2] == 0: i2++ }; if i2 >= orig_tot || (trust { tp[i2 >> 6] } & (1 << (i2 & 63))) != 0 { i++; continue }
   w2 = trust { wp[i2] as uint }; dS = w2 & 31; if w2 != ((if dbl != 0: 0x9e670200 else: 0x1e270200) | dS) { i++; continue }
-  i3 = i2 + 1; trust { while i3 < orig_tot && wp[i3] == 0: i3++ }
-  if i3 >= orig_tot || (trust { tp[i3 >> 6] } & (1 << (i3 & 63))) != 0 { i++; continue }
+  i3 = i2 + 1; trust { while i3 < orig_tot && wp[i3] == 0: i3++ }; if i3 >= orig_tot || (trust { tp[i3 >> 6] } & (1 << (i3 & 63))) != 0 { i++; continue }
   if (trust { wp[i3] as uint }) != ((if dbl != 0: 0x1e602000 else: 0x1e202000) | (dA << 16) | (dA << 5)) { i++; continue }
-  i4 = i3 + 1; trust { while i4 < orig_tot && wp[i4] == 0: i4++ }
-  if i4 >= orig_tot || (trust { tp[i4 >> 6] } & (1 << (i4 & 63))) != 0 { i++; continue }
+  i4 = i3 + 1; trust { while i4 < orig_tot && wp[i4] == 0: i4++ }; if i4 >= orig_tot || (trust { tp[i4 >> 6] } & (1 << (i4 & 63))) != 0 { i++; continue }
   w4 = trust { wp[i4] as uint }; dOut = w4 & 31; if w4 != ((if dbl != 0: 0x1e607c00 else: 0x1e207c00) | (dS << 16) | (dA << 5) | dOut) { i++; continue }
   k_nx = i4 + 1; trust { while k_nx < orig_tot && wp[k_nx] == 0: k_nx++ }
   if k_nx >= orig_tot || _nzcv_read8(wp, tp, k_nx) || !a64_opt9.gpr_dead9(wp, tp, orig_tot, i4 + 1, 16, ret_x1) { i = i4 + 1; continue }
@@ -157,15 +134,8 @@ _scan_vw_blk(sm *Sema, cur_fn, fid, s, n, dep uint, sc *VwScan) bool:
   if st.kind == SK_RETURN { if st.a != NO || sc.rets >= 16: return false; sc.rets += 1; continue }
   if st.kind == SK_TRUST { if !_scan_vw_blk(sm, cur_fn, fid, st.a, st.b, dep + 1, sc): return false; continue }
   if st.kind == SK_EXPR { if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc): return false; continue }
-  if st.kind == SK_DECL:
-   if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty): return false
-   sc.loc_tys[si.var_id] = si.var_ty
-   if st.b != NO && !_scan_vw_e(sm, cur_fn, fid, st.b, dep + 1, sc): return false
-   continue
-  if st.kind == SK_ASSIGN:
-   if si.is_new { if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty) { return false }; sc.loc_tys[si.var_id] = si.var_ty; if !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false }
-   else { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind == EK_IDENT && aei.rk == RK_SELF { return false }; if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n { sc.par_mut |= 1 << aei.r1 }; if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) || !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false }
-   continue
+  if st.kind == SK_DECL { if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty) { return false }; sc.loc_tys[si.var_id] = si.var_ty; if st.b != NO && !_scan_vw_e(sm, cur_fn, fid, st.b, dep + 1, sc) { return false }; continue }
+  if st.kind == SK_ASSIGN { if si.is_new { if si.var_id < par_n || si.var_id >= nloc || !is_scalar(sm, si.var_ty) { return false }; sc.loc_tys[si.var_id] = si.var_ty; if !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false } else { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind == EK_IDENT && aei.rk == RK_SELF { return false }; if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n { sc.par_mut |= 1 << aei.r1 }; if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) || !_scan_vw_e(sm, cur_fn, fid, st.c, dep + 1, sc): return false }; continue }
   if st.kind == SK_INCDEC { ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]; if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < par_n { sc.par_mut |= 1 << aei.r1 }; if !_scan_vw_e(sm, cur_fn, fid, st.a, dep + 1, sc) { return false }; continue }
   if st.kind == SK_IF { d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n > 8 || !_scan_vw_e(sm, cur_fn, fid, d.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, d.th_s, d.th_n, dep + 1, sc) { return false }; for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if el.has_bind || !_scan_vw_e(sm, cur_fn, fid, el.cond, dep + 1, sc) || !_scan_vw_blk(sm, cur_fn, fid, el.b_s, el.b_n, dep + 1, sc): return false }; if !_scan_vw_blk(sm, cur_fn, fid, d.eb_s, d.eb_n, dep + 1, sc) { return false }; continue }
   return false
@@ -263,7 +233,7 @@ try_inline_void_wide(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
 
 writes_reg8(w, r uint) bool:
  if w == 0 || w == 0xd503201f || w == 0xd65f03c0: return false
- if (w & 0x1c000000) == 0x14000000: return (w & 0xfc000000) == 0x94000000 || (w & 0xffbffc1f) == 0xd61f0000
+ if (w & 0x1c000000) == 0x14000000: return (w & 0xfc000000) == 0x94000000 || (w & 0xff9ffc1f) == 0xd61f0000
  g5 = (w >> 25) & 15
  if (g5 & 5) == 4:
   if (w & 0x00400000) == 0 || (w & 0x04000000) != 0: return false
@@ -285,28 +255,16 @@ try_fast_memcpy(g *AGen, eid uint) bool uses alloc mem:
  t1 = sm.einfo[a1].ty; t2 = sm.einfo[a2].ty
  if a64_reg.can_simple(sm, a1, t1) && a64_reg.can_simple(sm, a2, t2) && a64_reg.pinned_read(g, a1) != 0 && a64_reg.pinned_read(g, a2) != 0 && a64_reg.pinned_read(g, a2) != 1:
   a64_expr.emit_val(g, a0, 0); _= a64_reg.try_emit_simple(g, a1, 1); _= a64_reg.try_emit_simple(g, a2, 2)
- else:
-  s0 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a0, 0); st64_fp(g, 0, s0)
-  s1 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a1, 0); st64_fp(g, 0, s1)
-  a64_expr.emit_val(g, a2, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, s0); ld64_fp(g, 1, s1)
- a = &g.a; j_z = a.reserve(); a.cmp(0, 1); j_eq = a.reserve()
- a.cmp_imm(2, 512); j_hi = a.reserve(); a.sub(16, 0, 1); a.cmp(16, 2); j_ov = a.reserve()
- a.cmp_imm(2, 32); j_lt32 = a.reserve()
- lp32 = a.pos(); a.ldp_off(14, 15, 1, 0); a.ldp_off(16, 17, 1, 16); a.stp_off(14, 15, 0, 0); a.stp_off(16, 17, 0, 16)
- a.add_imm(1, 1, 32); a.add_imm(0, 0, 32); a.sub_imm(2, 2, 32); a.cmp_imm(2, 32); a.b_cc(CC_HS, (lp32 as int) - (a.pos() as int))
- j_z2 = a.reserve(); a.patch_cc_here(j_lt32, CC_LO)
- a.cmp_imm(2, 16); j_lt16 = a.reserve()
+ else { s0 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a0, 0); st64_fp(g, 0, s0); s1 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a1, 0); st64_fp(g, 0, s1); a64_expr.emit_val(g, a2, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, s0); ld64_fp(g, 1, s1) }
+ a = &g.a; j_z = a.reserve(); a.cmp(0, 1); j_eq = a.reserve(); a.cmp_imm(2, 512); j_hi = a.reserve(); a.sub(16, 0, 1); a.cmp(16, 2); j_ov = a.reserve(); a.cmp_imm(2, 32); j_lt32 = a.reserve()
+ lp32 = a.pos(); a.ldp_off(14, 15, 1, 0); a.ldp_off(16, 17, 1, 16); a.stp_off(14, 15, 0, 0); a.stp_off(16, 17, 0, 16); a.add_imm(1, 1, 32); a.add_imm(0, 0, 32); a.sub_imm(2, 2, 32); a.cmp_imm(2, 32); a.b_cc(CC_HS, (lp32 as int) - (a.pos() as int))
+ j_z2 = a.reserve(); a.patch_cc_here(j_lt32, CC_LO); a.cmp_imm(2, 16); j_lt16 = a.reserve()
  a.ldp_off(14, 15, 1, 0); a.sub_imm(16, 2, 16); a.add(17, 1, 16); a.ldp_off(1, 2, 17, 0); a.stp_off(14, 15, 0, 0); a.add(17, 0, 16); a.stp_off(1, 2, 17, 0); j_d16 = a.reserve()
- a.patch_cc_here(j_lt16, CC_LO); a.cmp_imm(2, 8); j_lt8 = a.reserve()
- a.ldr_uoff(14, 1, 8, 0); a.sub_imm(16, 2, 8); a.ldr_reg_u(15, 1, 16, 8); a.str_uoff(14, 0, 8, 0); _str_u(a, 15, 0, 16, 8); j_d8 = a.reserve()
- a.patch_cc_here(j_lt8, CC_LO); a.cmp_imm(2, 4); j_lt4 = a.reserve()
- a.ldr_uoff(14, 1, 4, 0); a.sub_imm(16, 2, 4); a.ldr_reg_u(15, 1, 16, 4); a.str_uoff(14, 0, 4, 0); _str_u(a, 15, 0, 16, 4); j_d4 = a.reserve()
- a.patch_cc_here(j_lt4, CC_LO)
- a.ldr_uoff(14, 1, 1, 0); a.sub_imm(16, 2, 1); a.ldr_reg_u(15, 1, 16, 1); a.lsr_imm(17, 2, 1); a.ldr_reg_u(2, 1, 17, 1)
- a.str_uoff(14, 0, 1, 0); _str_u(a, 15, 0, 16, 1); _str_u(a, 2, 0, 17, 1); j_d1 = a.reserve()
+ a.patch_cc_here(j_lt16, CC_LO); a.cmp_imm(2, 8); j_lt8 = a.reserve(); a.ldr_uoff(14, 1, 8, 0); a.sub_imm(16, 2, 8); a.ldr_reg_u(15, 1, 16, 8); a.str_uoff(14, 0, 8, 0); _str_u(a, 15, 0, 16, 8); j_d8 = a.reserve()
+ a.patch_cc_here(j_lt8, CC_LO); a.cmp_imm(2, 4); j_lt4 = a.reserve(); a.ldr_uoff(14, 1, 4, 0); a.sub_imm(16, 2, 4); a.ldr_reg_u(15, 1, 16, 4); a.str_uoff(14, 0, 4, 0); _str_u(a, 15, 0, 16, 4); j_d4 = a.reserve()
+ a.patch_cc_here(j_lt4, CC_LO); a.ldr_uoff(14, 1, 1, 0); a.sub_imm(16, 2, 1); a.ldr_reg_u(15, 1, 16, 1); a.lsr_imm(17, 2, 1); a.ldr_reg_u(2, 1, 17, 1); a.str_uoff(14, 0, 1, 0); _str_u(a, 15, 0, 16, 1); _str_u(a, 2, 0, 17, 1); j_d1 = a.reserve()
  a.patch_cc_here(j_hi, CC_HI); a.patch_cc_here(j_ov, CC_LO); call_rt(g, a64_rt.RT_MEMMOVE)
- a2p = &g.a; a2p.patch_cbz_here(j_z, 2); a2p.patch_cc_here(j_eq, CC_EQ); a2p.patch_cbz_here(j_z2, 2)
- a2p.patch_b_here(j_d16); a2p.patch_b_here(j_d8); a2p.patch_b_here(j_d4); a2p.patch_b_here(j_d1); true
+ a2p = &g.a; a2p.patch_cbz_here(j_z, 2); a2p.patch_cc_here(j_eq, CC_EQ); a2p.patch_cbz_here(j_z2, 2); a2p.patch_b_here(j_d16); a2p.patch_b_here(j_d8); a2p.patch_b_here(j_d4); a2p.patch_b_here(j_d1); true
 
 /// 16B/8B overlap-safe word-copy prefix for `for i..n: dp[i] = sp[i]` (`*byte` pointers), leaving `0..7` tail bytes.
 try_word_copy_for(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
@@ -347,6 +305,20 @@ can_inline_idx_byte(sm *Sema, cur_fn, eid uint) bool:
  if a0e.kind == EK_SLICE { if a0e.c != NO || a0e.b == NO || drop_plan.has_temp(sm, a0e.a) || drop_plan.has_temp(sm, a0e.b): return false; return sm.ctx.exprs[a0e.a].kind == EK_IDENT && sm.einfo[a0e.a].rk == RK_LOCAL && sm.is_str_like(sm.einfo[a0e.a].ty) && a64_reg.can_simple(sm, a0e.b, T_U64) }
  a0e.kind == EK_IDENT && sm.einfo[a0].rk == RK_LOCAL && sm.is_str_like(sm.einfo[a0].ty)
 
+_emit_idx_swar8(g *AGen, a1 uint) (uint, uint) uses alloc mem:
+ cc = a64_opt.const_u64(g.sm, a1); if !cc.ok { _= a64_reg.try_emit_simple(g, a1, 9) }
+ enc80 = encode_logical_imm(0x8080808080808080); g.a.movz(0, 0, 0); g.a.subs_imm(16, 15, 8); j_tail = g.a.reserve()
+ r01 = a64_reg.load_imm64(g, 17, 0x0101010101010101)
+ rpat = if cc.ok { ch = cc.v & 0xff; if ch == 0 { g.a.movz(9, 0, 0); 9 } else: a64_reg.load_imm64(g, 9, ch * 0x0101010101010101) } else { g.a.mul(9, 9, r01); 9 }
+ lp = g.a.pos(); g.a.ldr_reg_u(10, 14, 0, 8); g.a.eor(10, 10, rpat); g.a.sub(1, 10, r01); g.a.bic(1, 1, 10); g.a.log_imm(0xf2000000, 1, 1, enc80)
+ j_hs = g.a.reserve(); g.a.add_imm(0, 0, 8); g.a.cmp(0, 16); g.a.b_cc(CC_LS, (lp as int) - (g.a.pos() as int))
+ if !cc.ok { g.a.log_imm(0x92000000, 9, 9, encode_logical_imm(0xff)) }
+ g.a.patch_cc_here(j_tail, CC_LO); g.a.cmp(0, 15); jm1 = g.a.reserve()
+ bl = g.a.pos(); g.a.ldr_reg(10, 14, 0, 1); if cc.ok { g.a.cmp_imm(10, cc.v & 0xff) } else { g.a.cmp(10, 9) }; j_hb = g.a.reserve()
+ g.a.add_imm(0, 0, 1); g.a.cmp(0, 15); g.a.b_cc(CC_LO, (bl as int) - (g.a.pos() as int))
+ jm2 = g.a.reserve(); g.a.patch_cc_here(j_hs, CC_NE); g.a.rbit(1, 1); g.a.clz(1, 1); g.a.rrr_shift(0x8b000000, 0, 0, 1, 1, 3)
+ g.a.patch_cc_here(j_hb, CC_EQ); (jm1, jm2)
+
 /// Emits inline frameless SWAR `str.index_of_byte` (`x0 = idx` on hit, miss branches pushed to `g.brs`).
 try_inline_idx_byte(g *AGen, eid uint) bool uses alloc mem:
  if g.esp != 0 || !can_inline_idx_byte(g.sm, g.cur_fn, eid): return false
@@ -358,18 +330,41 @@ try_inline_idx_byte(g *AGen, eid uint) bool uses alloc mem:
  elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); g.a.ldp_off(14, 15, 14, 0) }
  else { off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, 29, off as int) } else { fp_addr(g, 14, off); g.a.ldp_off(14, 15, 14, 0) } }
  if a0e.kind == EK_SLICE { lr = a64_reg.pinned_read(g, a0e.b); if lr == 0 || lr == 14 || lr == 15 { _= a64_reg.try_emit_simple(g, a0e.b, 16); lr = 16 }; g.a.cmp(lr, 15); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, CC_HI, 0); g.a.add(14, 14, lr); g.a.sub(15, 15, lr) }
- cc = a64_opt.const_u64(sm, a1); if !cc.ok { _= a64_reg.try_emit_simple(g, a1, 9) }
- enc80 = encode_logical_imm(0x8080808080808080); g.a.movz(0, 0, 0); g.a.subs_imm(16, 15, 8); j_tail = g.a.reserve()
- r01 = a64_reg.load_imm64(g, 17, 0x0101010101010101)
- rpat = if cc.ok { ch = cc.v & 0xff; if ch == 0 { g.a.movz(9, 0, 0); 9 } else: a64_reg.load_imm64(g, 9, ch * 0x0101010101010101) } else { g.a.mul(9, 9, r01); 9 }
- lp = g.a.pos(); g.a.ldr_reg_u(10, 14, 0, 8); g.a.eor(10, 10, rpat); g.a.sub(1, 10, r01); g.a.bic(1, 1, 10); g.a.log_imm(0xf2000000, 1, 1, enc80)
- j_hs = g.a.reserve(); g.a.add_imm(0, 0, 8); g.a.cmp(0, 16); g.a.b_cc(CC_LS, (lp as int) - (g.a.pos() as int))
- if !cc.ok { g.a.log_imm(0x92000000, 9, 9, encode_logical_imm(0xff)) }
- g.a.patch_cc_here(j_tail, CC_LO); g.a.cmp(0, 15); jm1 = g.a.reserve()
- bl = g.a.pos(); g.a.ldr_reg(10, 14, 0, 1); if cc.ok { g.a.cmp_imm(10, cc.v & 0xff) } else { g.a.cmp(10, 9) }; j_hb = g.a.reserve()
- g.a.add_imm(0, 0, 1); g.a.cmp(0, 15); g.a.b_cc(CC_LO, (bl as int) - (g.a.pos() as int))
- jm2 = g.a.reserve(); g.a.patch_cc_here(j_hs, CC_NE); g.a.rbit(1, 1); g.a.clz(1, 1); g.a.rrr_shift(0x8b000000, 0, 0, 1, 1, 3)
- g.a.patch_cc_here(j_hb, CC_EQ); g.brs.push((jm1 << 10) | (CC_HS << 5)); g.brs.push((jm2 << 10) | (18 << 5)); true
+ jm1, jm2 = _emit_idx_swar8(g, a1); g.brs.push((jm1 << 10) | (CC_HS << 5)); g.brs.push((jm2 << 10) | (18 << 5)); true
+
+/// True if `eid` calls a 1-stmt `if off = str.index_of_byte(s[i..], c): i + off else: s.len` wrapper.
+can_inline_until(sm *Sema, cur_fn, eid uint) bool uses mem:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ci = sm.einfo[ex.a]
+ if ci.rk != RK_FN || ci.r1 == cur_fn || ex.ival != 3 || ei.fallible || ei.rk == RK_PUSH_FSTR || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0 || fstr.has_view(sm, ex): return false
+ f = sm.fns[ci.r1]
+ if f.recv != NO || f.body_n != 1 || f.par_n != 3 || f.nlocals != 4 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.ret != T_U64 || !sm.is_str_like(sm.fparams[f.par_s].ty) || sm.fparams[f.par_s + 1].ty != T_U64 || sm.fparams[f.par_s + 2].ty != T_U8: return false
+ st0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ iid = if st0.kind == SK_IF: st0.a elif (st0.kind == SK_EXPR || (st0.kind == SK_RETURN && st0.a != NO)) && sm.ctx.exprs[st0.a].kind == EK_IF: sm.ctx.exprs[st0.a].a else: NO
+ if iid == NO: return false
+ d = sm.ctx.ifs[iid]; if !d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n != 1 || !can_inline_idx_byte(sm, ci.r1, d.cond): return false
+ ce = sm.ctx.exprs[d.cond]; cei = sm.einfo[d.cond]; ca0 = sm.ctx.cargs[ce.d + (if cei.ord_s != 0 && cei.ord_n >= 1: sm.tids[cei.ord_s] else: 0)].val; ca1 = sm.ctx.cargs[ce.d + (if cei.ord_s != 0 && cei.ord_n >= 2: sm.tids[cei.ord_s + 1] else: 1)].val
+ sl = sm.ctx.exprs[ca0]; if sl.kind != EK_SLICE || sm.einfo[sl.a].r1 != 0 || sm.ctx.exprs[sl.b].kind != EK_IDENT || sm.einfo[sl.b].rk != RK_LOCAL || sm.einfo[sl.b].r1 != 1 || sm.ctx.exprs[ca1].kind != EK_IDENT || sm.einfo[ca1].rk != RK_LOCAL || sm.einfo[ca1].r1 != 2: return false
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; es = sm.ctx.stmts[sm.ctx.ids[d.eb_s]]; bv = sm.if_var[iid]
+ if !(ts.kind == SK_EXPR || ts.kind == SK_RETURN) || !(es.kind == SK_EXPR || es.kind == SK_RETURN): return false
+ te = sm.ctx.exprs[ts.a]; ee = sm.ctx.exprs[es.a]; eei = sm.einfo[es.a]
+ if te.kind != EK_BINARY || te.a != BO_ADD || sm.ctx.exprs[te.b].kind != EK_IDENT || sm.ctx.exprs[te.c].kind != EK_IDENT || sm.einfo[te.b].rk != RK_LOCAL || sm.einfo[te.c].rk != RK_LOCAL: return false
+ l0 = sm.einfo[te.b].r1; l1 = sm.einfo[te.c].r1; if !((l0 == 1 && l1 == bv) || (l0 == bv && l1 == 1)): return false
+ if ee.kind != EK_FIELD || eei.rk != RK_SLICE_LEN || eei.r1 != NO || sm.ctx.exprs[ee.a].kind != EK_IDENT || sm.einfo[ee.a].rk != RK_LOCAL || sm.einfo[ee.a].r1 != 0: return false
+ a0 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 1: sm.tids[ei.ord_s] else: 0)].val; a1 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 2: sm.tids[ei.ord_s + 1] else: 1)].val; a2 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 3: sm.tids[ei.ord_s + 2] else: 2)].val
+ sm.ctx.exprs[a0].kind == EK_IDENT && sm.einfo[a0].rk == RK_LOCAL && sm.is_str_like(sm.einfo[a0].ty) && !drop_plan.has_temp(sm, a1) && !drop_plan.has_temp(sm, a2) && a64_opt.is_call_free(sm, cur_fn, a1) && a64_reg.can_simple(sm, a2, T_U8)
+
+/// Inlines `_until`-style `index_of_byte` wrapper directly into frameless SWAR using `x12,x13` (zero call/spill).
+try_inline_until(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || !can_inline_until(g.sm, g.cur_fn, eid): return false
+ sm = g.sm; a0 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 1: sm.tids[ei.ord_s] else: 0)].val; a1 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 2: sm.tids[ei.ord_s + 1] else: 1)].val; a2 = sm.ctx.cargs[ex.d + (if ei.ord_s != 0 && ei.ord_n >= 3: sm.tids[ei.ord_s + 2] else: 2)].val
+ if a64_reg.can_simple(sm, a1, T_U64) { _= a64_reg.try_emit_simple(g, a1, 12) } else { a64_expr.emit_val(g, a1, 0); g.a.mov_reg(12, 0) }
+ lid = sm.einfo[a0].r1
+ if is_sp_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); ld_loc(g, 15, g.sp_len[lid], T_U64) }
+ elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); g.a.ldp_off(14, 15, 14, 0) }
+ else { off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, 29, off as int) } else { fp_addr(g, 14, off); g.a.ldp_off(14, 15, 14, 0) } }
+ g.a.mov_reg(13, 15); g.a.cmp(12, 15); tw = g.a.reserve(); a64_chk.push_trap_br(g, tw, a64_chk.TRAP_BOUNDS, CC_HI, 0)
+ g.a.add(14, 14, 12); g.a.sub(15, 15, 12); jm1, jm2 = _emit_idx_swar8(g, a2)
+ g.a.add(0, 12, 0); j_dn = g.a.reserve(); g.a.patch_cc_here(jm1, CC_HS); g.a.patch_b_here(jm2); g.a.mov_reg(0, 13); g.a.patch_b_here(j_dn); true
 
 _iter_red_ok(sm *Sema, id, acc_id, el_id, dep uint) bool:
  if id == NO || dep > 14: return false
@@ -441,7 +436,7 @@ peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, h
    top = tt as uint; ci = br; while ci > top { ci--; if wp[ci] != 0: break }
    if ci <= top || (tp[br >> 6] & (1 << (br & 63))) != 0: continue
    wc = wp[ci] as uint; has_call = false; sl_ok = true
-   for k in top..br { wk = wp[k] as uint; if wk == 0 { continue }; if k > top && (tp[k >> 6] & (1 << (k & 63))) != 0 { sl_ok = false }; if wk == 0xd503201f { if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 { has_call = true; break }; continue }; if (wk & 0xfc000000) == 0x94000000 || (wk & 0xffbffc1f) == 0xd61f0000 { has_call = true; break }; if (wk & 0x1c000000) == 0x14000000 { sl_ok = false } }
+   for k in top..br { wk = wp[k] as uint; if wk == 0 { continue }; if k > top && (tp[k >> 6] & (1 << (k & 63))) != 0 { sl_ok = false }; if wk == 0xd503201f { if (tp[nw + (k >> 6)] & (1 << (k & 63))) != 0 { has_call = true; break }; continue }; if (wk & 0xfc000000) == 0x94000000 || (wk & 0xff9ffc1f) == 0xd61f0000 { has_call = true; break }; if (wk & 0x1c000000) == 0x14000000 { sl_ok = false } }
    if has_call: continue
    if tr_n > st_tr && (wc & 0xffe0fc1f) == 0xeb00001f:
     ri = (wc >> 5) & 31; rl = (wc >> 16) & 31

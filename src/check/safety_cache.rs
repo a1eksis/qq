@@ -65,13 +65,32 @@ impl FlowInputs<'_> {
 }
 
 impl Checker<'_> {
+    // Removing T transfers its storage. Send currently excludes borrowed views.
+    fn moves_vec_element(&self, s: &FnSig) -> bool {
+        let Some(sid) = s.recv else { return false };
+        if !matches!(s.name.as_str(), "pop" | "swap_remove") || s.ret == NO_TY { return false; }
+        let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
+        if *module != s.module || name != "Vec" || std_short_name(self.mod_meta(), *module) != Some("vec") { return false; }
+        let [elem] = args.as_slice() else { return false };
+        let result = match (s.name.as_str(), s.params.len(), self.types.get(s.ret)) {
+            ("pop", 0, Ty::Opt(inner)) => *inner,
+            ("swap_remove", 1, _) => s.ret,
+            _ => return false,
+        };
+        result == *elem && result != NO_TY && result != self.types.error
+            && is_send_ty(&self.types, self.mod_meta(), result, &mut Vec::new())
+    }
+
     pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
         let mut owning = self.direct_owners();
         let (is_ar, has_ar) = self.propagate_type_flags(&mut owning);
         let nf = self.fns.len();
         let mut backing = vec![0; nf];
         let mut seen = Vec::new();
-        let esc_ret: Vec<bool> = self.fns.iter().map(|s| { seen.clear(); is_escape_ty(&self.types, s.ret, &mut seen) }).collect();
+        let esc_ret: Vec<bool> = self.fns.iter().map(|s| {
+            seen.clear();
+            is_escape_ty(&self.types, s.ret, &mut seen) && !self.moves_vec_element(s)
+        }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
         let (mut conv_f, mut fg_dirty, mut fg_map) = (false, true, FxMap::default());

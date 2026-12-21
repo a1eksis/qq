@@ -3,6 +3,7 @@
 import ast.*; import chk.*; import tys.*
 // A peer guides arithmetic, but cannot force a generic call to narrow.
 MODE_PEER=32
+MODE_CAUGHT=64 // A '?' on this value would skip an enclosing handler.
 _peer(mode uint) uint: if (mode&(consts.MODE_CMP|MODE_PEER))!=0: MODE_PEER else: 0
 
 check_expr(fc *FnCtx, id uint, exp uint) uint uses alloc mem io:
@@ -64,7 +65,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if crk == RK_FN || crk == RK_METHOD: fc.record_call(fc.sm.einfo[ex.a].r1)
  elif k == EK_INDEX:
   bt = check_expr(fc, ex.a, NO)
-  _=check_expr(fc, ex.b, T_U64)
+  numeric.check_bound(fc, ex.b, "index")
   et = fc.sm.vec_buf_elem(bt)
   if et == NO:
    if fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
@@ -74,8 +75,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_SLICE:
   bt = check_expr(fc, ex.a, NO); vbe = fc.sm.vec_buf_elem(bt)
   if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
-  if ex.b != NO: _=check_expr(fc, ex.b, T_U64)
-  if ex.c != NO: _=check_expr(fc, ex.c, T_U64)
+  if ex.b != NO: numeric.check_bound(fc, ex.b, "slice bound")
+  if ex.c != NO: numeric.check_bound(fc, ex.c, "slice bound")
   ro = fc.sm.is_const_slice(bt) || fc.sm.is_const_ptr(bt) || fc.sm.is_const_slice(ein) || (ein==NO && fc.sm.einfo[ex.a].is_const_arr)
   if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe, ro)
   elif infer.contains_void(fc.sm,bt): ty=infer.value_error(fc,id)
@@ -96,9 +97,9 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k in EK_IF, EK_MATCH, EK_TRUST, EK_CATCH:
   // A discarded branch may still have a type hint from an earlier arm.
   before=ctx.errs
-  prev_tail=fc.in_inf_ret_tail; prev_discard=fc.discard_tail; prev_peer=fc.peer_tail
+  prev_tail=fc.in_inf_ret_tail; prev_discard=fc.discard_tail; prev_mode=fc.tail_mode
   fc.discard_tail=(mode & 12)!=0; fc.in_inf_ret_tail=!fc.discard_tail
-  fc.peer_tail=k!=EK_CATCH && (exp==NO || _peer(mode)!=0)
+  fc.tail_mode=(mode & MODE_CAUGHT) | (if k!=EK_CATCH && (exp==NO || _peer(mode)!=0): MODE_PEER else: 0)
   if k == EK_IF:
    ty = check_if(fc, ex.a, exp, true)
    if safety_chk.if_has_const_arr(fc.sm, ex.a): fc.sm.einfo[id].is_const_arr = true
@@ -111,7 +112,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   else: ty = _check_catch(fc, id, ex, exp, mode)
   if fc.report && !fc.discard_tail && ctx.errs == before && !safety_util.expr_exits(fc.sm, id, true) && safety_chk.zero_closes(fc.sm, ty):
    err_code(ctx, "E116", ex.file, ex.line, ex.col, "owning expression must yield a value on all paths")
-  fc.in_inf_ret_tail=prev_tail; fc.discard_tail=prev_discard; fc.peer_tail=prev_peer
+  if fc.sm.tys[ty].kind==K_CLOSURE: closure.save_value(fc,id,ty)
+  fc.in_inf_ret_tail=prev_tail; fc.discard_tail=prev_discard; fc.tail_mode=prev_mode
  elif k == EK_GENERIC_REF: ty = lambda.check_generic_ref(fc, id, ex, as_cal)
  elif k == EK_FSTR: ty = fstr.check_fstr(fc, id, ex)
  elif k == EK_LAMBDA: ty = lambda.check_lambda(fc, id, ex, exp)
@@ -123,14 +125,14 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   else { en = fc.sm.einfo[ex.a].err_n; es = fc.sm.einfo[ex.a].err_s; for j..en: fc.add_err(fc.sm.strs[es + j]) }
  elif k == EK_COALESCE:
   if fc.sm.ctx.exprs[ex.a].kind == EK_NONE && exp == NO:
-   rt = check_expr(fc, ex.b, NO)
+   rt = check_expr_m(fc, ex.b, NO, mode & MODE_CAUGHT)
    ot = fc.sm.mk_opt(rt); _=check_expr(fc, ex.a, ot)
    ty = rt
   else:
    lexp = if exp == NO: NO elif fc.sm.is_opt(exp): exp else: fc.sm.mk_opt(exp)
    lt = check_expr_m(fc, ex.a, lexp, _peer(mode))
    uw = fc.sm.unwrap_opt(lt)
-   rt = check_expr(fc, ex.b, uw)
+   rt = check_expr_m(fc, ex.b, uw, mode & MODE_CAUGHT)
    rex = fc.sm.ctx.exprs[ex.b]; _=ccall.check_iface_box(fc, ex.b, rt, uw, rex.file, rex.line, rex.col)
    ty = uw
   if fc.sm.einfo[ex.a].is_const_arr || fc.sm.einfo[ex.b].is_const_arr: fc.sm.einfo[id].is_const_arr = true
@@ -138,7 +140,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  ica = fc.sm.tys[ty].kind == K_ARRAY && safety_util.is_const_lval(fc, id)
  if ica: fc.sm.einfo[id].is_const_arr = true
  if fc.report && !allow_err && fc.sm.einfo[id].fallible:
-  safety_chk.emit_e112(fc, ex)
+  safety_chk.emit_e112(fc, ex, (mode & MODE_CAUGHT)!=0)
  ty
 
 find_with_field(fc *FnCtx, nm str) uint:
@@ -403,8 +405,7 @@ _check_struct_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint:
      if fc.sm.tids[os + j] == fi { err_code(fc.sm.ctx, "E108", ex.file, lf.line, lf.col, pool.join3(&fc.sm.ctx.sp, "duplicate struct field '", fc.sm.sfields[si.f_s + fi].name, "'")); break }
    seen |= bit
   ft = if fi != NO: fc.sm.sfields[si.f_s + fi].ty else: NO
-  vt = check_expr(fc, lf.val, ft)
-  if fi != NO: _=ccall.check_iface_box(fc, lf.val, vt, ft, ex.file, lf.line, lf.col)
+  ccall.check_initializer(fc, lf.val, ft, ex.file, lf.line, lf.col)
   if fi == NO && fc.report:
    err_code(fc.sm.ctx, "E108", ex.file, lf.line, lf.col, pool.join3(&fc.sm.ctx.sp, "unknown struct field '", lf.name, "'"))
  fc.sm.einfo[id].ord_s = os; fc.sm.einfo[id].ord_n = n
@@ -430,9 +431,8 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
  fc.sm.mk_array(ety, ex.b)
 
 _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
- disc = mode & 12; it = check_expr_m(fc, ex.a, exp, 2 | disc | _peer(mode)); ii = fc.sm.einfo[ex.a]
- need_val = disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
- has_ca = ii.is_const_arr
+ disc = mode & 12; it = check_expr_m(fc, ex.a, exp, 2 | MODE_CAUGHT | disc | _peer(mode))
+ ii = fc.sm.einfo[ex.a]; has_ca = ii.is_const_arr; need_val = disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
  rem = vec.with_cap<str>(ii.err_n)
  for j..ii.err_n: rem.push(fc.sm.strs[ii.err_s + j])
  has_wild = false

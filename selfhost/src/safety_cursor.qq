@@ -82,10 +82,9 @@ view(sc *SCtx,id,own uint) bool uses alloc:
  base=sm.einfo[sm.ctx.exprs[ex.a].a]
  base.rk==RK_LOCAL && base.r1==own && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT && return_field(sm,ci.r1)!=NO
 
-// A local cursor may pass through one caller-owned slice. Keep its owner edges.
-input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
+_input_record(sc *SCtx,st *State,recv,v uint,tagged bool) bool:
  sm=sc.sm; sum=sc.sum
- if sum.ret_b[fid]!=1 || sum.ret_a[fid]!=0 || v>=st.flags.len: return false
+ if v>=st.flags.len: return false
  if (st.flags[v]&(FL_ALIAS|FL_RD|FL_STORED|FL_PAL))!=FL_PAL: return false
  e=sm.einfo[recv]
  if e.rk!=RK_LOCAL || e.ty==NO || sm.tys[e.ty].kind!=K_STRUCT || sum.is_owning_expr(sm,recv): return false
@@ -94,10 +93,31 @@ input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
   if b.src==v:
    if (b.own&(SLICE_PARAM|ROW_TABLE))!=SLICE_PARAM: return false
    found=true
- if !found: return false
+ if tagged && !found: return false
  for b in st.arena: if b.src==v: return false
  for b in st.glob_alias: if b.src==v: return false
- si=sm.structs[sm.tys[e.ty].a]; view=false
+ true
+
+// A str parameter need not have an explicit slice owner. Require the
+// enclosing function to forward immutable input storage to this output.
+view_store(sc *SCtx,st *State,dst,src uint) bool:
+ sm=sc.sm; arg=sm.ctx.exprs[src]
+ if arg.kind!=EK_ADDROF || !_input_record(sc,st,arg.a,sm.einfo[arg.a].r1,false): return false
+ i=safety_field.param_root(sc,st,dst)
+ if i==NO || sc.fid>=sm.fns.len: return false
+ n=sm.fns[sc.fid].par_n; start=sm.fns[sc.fid].par_s; span=sc.sum.stores.spans[sc.fid]
+ if n>63 || i>=n || i+1>=span.n: return false
+ row=sc.sum.stores.rows[span.start+i+1]
+ if row==0 || (row&1)!=0: return false
+ for j..n:
+  if (row&(2<<j))!=0 && !safety_pointer.immutable_view(sm,sm.fparams[start+j].ty): return false
+ true
+
+// A local cursor may pass through one caller-owned slice. Keep its owner edges.
+input_view(sc *SCtx,st *State,recv,fid,v uint) bool:
+ sm=sc.sm
+ if sc.sum.ret_b[fid]!=1 || sc.sum.ret_a[fid]!=0 || !_input_record(sc,st,recv,v,true): return false
+ si=sm.structs[sm.tys[sm.einfo[recv].ty].a]; view=false
  for i..si.f_n:
   ty=sm.sfields[si.f_s+i].ty
   if ty==NO: return false

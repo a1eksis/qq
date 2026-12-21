@@ -222,17 +222,17 @@ impl Parser<'_> {
         lines.join("\n")
     }
 
-    pub(super) fn at_stmt_end(&self) -> bool {
-        !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof)
-    }
+    pub(super) fn at_stmt_end(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof) }
 
     pub(super) fn trust_has_expr_cont(&self) -> bool {
-        if self.peek(1).kind != TokKind::LBrace { return false; }
-        let (mut i, mut depth) = (2usize, 1u32);
+        let arena = matches!(&self.peek(1).kind, TokKind::Ident(s) if s == "arena");
+        let (mut i, mut depth) = (if arena { 3 } else { 2 }, 1u32);
+        if self.peek(i - 1).kind != TokKind::LBrace { return false; }
         while depth > 0 {
             match self.peek(i).kind { TokKind::Eof => return false, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
             i += 1;
         }
+        if arena { return self.peek(i).kind == TokKind::Catch || self.at_inline_catch(i) && self.peek(i + 2).kind != TokKind::LBrace; }
         match self.peek(i).kind {
             TokKind::Else => self.peek(i + 1).kind != TokKind::Colon && !(self.in_inline_if() && self.peek(i + 1).kind == TokKind::LBrace),
             TokKind::AndAnd | TokKind::OrOr | TokKind::EqEq | TokKind::BangEq | TokKind::Lt | TokKind::LtEq | TokKind::Gt | TokKind::GtEq

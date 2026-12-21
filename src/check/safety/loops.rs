@@ -7,8 +7,13 @@ impl Checker<'_> {
         let place = ty != NO_TY && (matches!(self.types.get(ty), Ty::Array { .. }) || self.vec_buf_elem(ty).is_some());
         let mut own = self.expr_owners(arena, iter, sum, sc, st);
         if place { self.collect_place_owners(arena, iter, sum, sc, st, &mut own.0); }
+        // A scalar Vec/Buf pins its field. The copied number borrows nothing.
+        if own.0.len() == 1 && let Some((v, f)) = self.index_slot(arena, iter, sc, st, true) && own.0.contains(&v) {
+            sc.iter_owners.push(((v, Some(f)), None));
+            return Default::default();
+        }
         let copy = elem.filter(|&t| self.copied_pointer(t));
-        sc.iter_owners.extend(own.0.iter().map(|&root| (root, copy.filter(|_| root & SLICE_PARAM != 0))));
+        sc.iter_owners.extend(own.0.iter().map(|&root| ((root, None), copy.filter(|_| root & SLICE_PARAM != 0))));
         if elem.is_some_and(|t| self.copied_row(t)) {
             if place {
                 own.0.clear();

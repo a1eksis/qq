@@ -22,6 +22,25 @@ f() uses alloc:
  """
 
 CASES = [
+    _check("index", 'f(a []byte): _=a["x"]', "err:E116"),
+    _check("checked_index", "f(a []byte): _=a?[1.25]", "err:E116"),
+    _check("index_store", "f(a []byte): a[true]=0", "err:E116"),
+    _check("slice_low", "f(a []byte): _=a[false..]", "err:E116"),
+    _check("slice_high", 'f(a []byte): _=a[.."end"]', "err:E116"),
+    _check("range_low", "f(): for i in true..4: _=i", "err:E116"),
+    _check("range_high", 'f(): for i in 1..=limit(): _=i\nlimit(): "z"', "err:E116"),
+    _check("integer_bounds", "f(a []byte, i int, j u32): for n in i..j: _=a[i..j]?[n]", "pass"),
+    _check("scalar", "f(): for x in 123: _=x", "err:E116"),
+    _check("pointer", "f(p const *uint): for x in p: _=x", "err:E116"),
+    _check("cursor", 'import std/iter\nf(): for x in iter.chunks("abc",2): _=x', "err:E116"),
+    _check("sized", "import std/vec\nf(v const *vec.Vec<uint>): for x in v: _=x", "pass"),
+    _check("late_projection", """struct Row: n uint
+first():
+ for x in late(): return value(x)
+ 0
+value<T>(v T): v.n
+late(): [Row{7}]
+""", "pass"),
     _check("while_condition", _MOVE + "while accept(x): return\n _=x.n", "err:E123"),
     _check("while_alias", _VIEW + "while append(&b): return\n _=s.len", "err:E130"),
     _check("filter_skip", _MOVE + 'for c in "ab" if accept(x): return', "err:E123"),
@@ -75,7 +94,56 @@ main() uses alloc:
  assert(collect(&v)==4)
 """
 
+_INDEX = """import std/vec
+struct Index: hashes,slots vec.Vec<uint>
+"""
+
 CASES += [
+    Case("iteration_sibling", "temporal", "run", "pass", _INDEX + """Index.rebuild():
+ for i,h in hashes:
+  original=self.hashes[i]
+  slots[i]=h+1
+  assert(slots[i]==original+1 && hashes[i]==h)
+add_hashes(p *Index):
+ for i,h in p.hashes: p.slots[i]+=h
+copy_hashes(p,r *Index):
+ q=p
+ for i,h in p.hashes: q.slots[i]=h
+ q.hashes[0]=2
+ q=r
+ for i,h in p.hashes: q.hashes[i]=h+1
+main() uses alloc:
+ x=Index{vec.new<uint>() vec.zeros<uint>(2)}
+ x.hashes.push(3); x.hashes.push(8)
+ x.rebuild()
+ x.hashes.push(5)
+ for n in x.hashes: x.slots.push(n)
+ assert(x.slots.len==5 && x.slots[0]==4 && x.slots[1]==9 && x.slots[4]==5)
+ add_hashes(&x)
+ assert(x.slots[0]==7 && x.slots[1]==17 && x.slots[2]==8 && x.hashes[2]==5)
+ y=Index{vec.zeros<uint>(3) vec.new<uint>()}
+ copy_hashes(&x,&y)
+ assert(x.slots[0]==3 && x.hashes[0]==2 && y.hashes[0]==3 && y.hashes[2]==6)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("same_slot", _INDEX + "Index.change(): for i,h in hashes: self.hashes[i]=h", "err:E130"),
+    _check("param_same", _INDEX + "f(p *Index): for i,h in p.hashes: p.hashes[i]=h", "err:E130"),
+    _check("param_alias", _INDEX + "f(p *Index):\n q=p\n for i,h in q.hashes: p.hashes[i]=h", "err:E130"),
+    _check("param_write", _INDEX + "f(p *Index):\n q=p\n for i,h in p.hashes: q.hashes[i]=h", "err:E130"),
+    _check("param_merge", _INDEX + """f(p,r *Index,b bool):
+ q=r
+ if b: q=p
+ for i,h in p.hashes: q.hashes[i]+=h
+""", "err:E130"),
+    _check("self_write", _INDEX + "Index.work():\n q=self\n for i,h in hashes: q.hashes[i]=h", "err:E130"),
+    _check("param_index", _INDEX + "f(p *Index): p.slots[0]=p.hashes.pop() ?? 0", "err:E132"),
+    _check("nested_slot", _INDEX + """Index.grow() uses alloc:
+ for h in hashes:
+  for n in slots: hashes.push(n)
+""", "err:E130"),
+    _check("alias_slot", _INDEX + """Index.grow() uses alloc:
+ p=&hashes
+ for h in hashes: p.push(h)
+""", "err:E130"),
     Case("iteration_copy", "temporal", "run", "pass", _COPY,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("reserve_table", """import std/vec

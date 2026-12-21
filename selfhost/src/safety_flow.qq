@@ -20,20 +20,35 @@ compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
    out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
  out
 
+// Removing T transfers its storage. Send currently excludes borrowed views.
+_moves_vec_element(sm *Sema,fi uint) bool uses alloc:
+ f=&sm.fns[fi]
+ if f.recv>=sm.structs.len || !(f.name in "pop","swap_remove"): return false
+ s=&sm.structs[f.recv]
+ if s.module!=f.module || !s.is_mono || s.orig_name!="Vec" || s.orig_n!=1: return false
+ t=sm.tids[s.orig_s]
+ if t==NO || t==T_ERR: return false
+ if f.name=="pop":
+  if f.par_n!=0 || !sm.is_opt(f.ret) || sm.unwrap_opt(f.ret)!=t: return false
+ elif f.par_n!=1 || f.ret!=t: return false
+ std_short_name(sm.ctx,s.module)=="vec" && is_send_ty0(sm,t)
+
 _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool uses alloc mem:
  sm=fc.sm; cg_head=&fc.cg_head; cg_edges=&fc.cg_edges
  nf = sm.fns.len; ns = sm.structs.len
- use esc_ret = vec.with_cap<byte>(nf); use todo = vec.with_cap<byte>(nf); use ntodo = vec.zeros<byte>(nf); use uses_fp = vec.zeros<byte>(nf)
- for fi..nf { todo.push(1); rt = sm.fns[fi].ret; esc_ret.push(if rt < sm.ty_flags.len && (sm.ty_flags[rt] & 1) != 0: 1 else: 0) }
+ use esc_ret = vec.with_cap<byte>(nf); use todo = vec.with_cap<byte>(nf); use ntodo = vec.with_cap<byte>(nf); use uses_fp = vec.zeros<byte>(nf)
+ for fi..nf:
+  todo.push(1); rt=sm.fns[fi].ret
+  esc_ret.push(if rt<sm.ty_flags.len && (sm.ty_flags[rt]&1)!=0 && !_moves_vec_element(sm,fi): 1 else: 0)
  use any_m = vec.zeros<uint>(nf)
- fl = FlowCtx{=sm sum=out any_m=&any_m env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
+ fl = FlowCtx{=sm sum=out any_m=&any_m has_temps=sm.drops.pend_map.len!=0 env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
  fpc = safety_arena.init_fnptr_cache(sm)
  if from>0 && !fc.flow_failed && sm.ifaces.len==0 && sm.ctx.errs==0: call_graph.limit_drop_order(sm,from,&fpc,cg_head,cg_edges,ord,pos)
  conv_f = false; need_za = false; need_zd = false
  _=safety_arena.update_fnptr_glob(sm, &fpc, out, false)
  for _p..64:
   ch = false; fp_sg_chg = false
-  if nf > 0 { trust { memzero(ntodo.ptr, nf) } }
+  ntodo.reset_zeros(nf)
   for step..ord.len:
    fi = ord[step]
    if todo[fi] == 0: continue
@@ -50,10 +65,10 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool use
    f = &sm.fns[fi]; nl = f.nlocals; f_recv = f.recv; f_pn = f.par_n; f_ps = f.par_s; f_bs = f.body_s; f_bn = f.body_n; f_eff = f.decl_eff | f.inf_eff; ic = if f_recv != NO && f_pn == 0 && f.name == "close": 1 else: 0
    ap = if f_recv != NO: 1 else: 0; ms_ = ap
    if (ap == 0 && f_pn == 0) || (f_bn == 0 && ic == 0): continue
-   safety_arena.zero_uvec(&fl.env_b, nl); safety_arena.zero_bvec(&fl.local_flags, nl); fl.pts_s.clear(); fl.pts_d.clear()
-   if need_za { safety_arena.zero_uvec(&fl.env_a, nl); need_za = false } else { safety_arena.grow_uvec(&fl.env_a, nl) }
-   if need_zd { safety_arena.zero_uvec(&fl.direct, nl); need_zd = false } else { safety_arena.grow_uvec(&fl.direct, nl) }
-   safety_arena.grow_uvec(&fl.read_stamp, nl)
+   fl.env_b.reset_zeros(nl); fl.local_flags.reset_zeros(nl); fl.pts_s.clear(); fl.pts_d.clear()
+   if need_za { fl.env_a.reset_zeros(nl); need_za = false } else { fl.env_a.grow_zeros(nl) }
+   if need_zd { fl.direct.reset_zeros(nl); need_zd = false } else { fl.direct.grow_zeros(nl) }
+   fl.read_stamp.grow_zeros(nl)
    has_d = f_recv != NO; fl.record_vec=0
    for pi..f_pn:
     if pi >= nl: break

@@ -9,54 +9,58 @@ struct _TmpWal: path str
 _TmpWal.close() uses io: _ = fs.remove(path)
 
 // Only claim cleanup after exclusive creation. The file closes before kv.open initializes it.
-_tmp_wal(path str) _TmpWal!io uses io:
- _file = fs.create_excl(path) !open: fail io
- _TmpWal{path}
+_tmp_wal(path str, initial str = "") _TmpWal!io uses io:
+ file = fs.create_excl(path) !open: fail io
+ guard = _TmpWal{path}
+ if initial.len > 0: file.write_all(initial) !write { file.close(); fail io }
+ guard
 
 _ops_s(ops, ns uint) uint: if ns == 0: 0 else: (ops * 1_000_000_000) / ns
 
-_build_pairs(n uint, kpool, vpool *str.Buf) uses alloc:
- kpool.clear(); vpool.clear()
+_build_pairs(n uint) (str.Buf, str.Buf) uses alloc:
+ kpool = str.buf_with_cap(n * 10); vpool = str.buf_with_cap(n * 18)
  for i..n:
   if i > 0 { kpool.push_byte('\n'); vpool.push_byte('\n') }
-  kpool.push("key_"); kpool.push_uint_fmt(i, 4)
-  vpool.push("val_"); vpool.push_uint_fmt(i * 37 + 11, 6); vpool.push("_data")
+  kpool.push(f"key_{i:04}")
+  vpool.push(f"val_{i * 37 + 11:06}_data")
+ (kpool, vpool)
 
 run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
- if n == 0: fail badkey
+ n > 0 else badkey
  _guard = _tmp_wal(path)?
- kpool = str.buf_with_cap(n * 10); vpool = str.buf_with_cap(n * 18)
- _build_pairs(n, &kpool, &vpool)
+ kpool, vpool = _build_pairs(n)
  ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
- if ks.len != n || vs.len != n: fail corrupt
+ ks.len == n && vs.len == n else corrupt
  half = n / 2; crc word = 0; wal_before = 0; wal_after = 0
  if true:
   db = kv.open(path)?
-  db.put_batch(ks.as_slice()[..half], vs.as_slice()[..half])?
-  for i in half..n:
-   if i < ks.len && i < vs.len: db.put(ks[i], vs[i])?
-  if db.len() != n: fail corrupt
+  db.put_batch(ks[..half], vs[..half])?
+  for i in half..n: db.put(ks[i], vs[i])?
+  db.len() == n else corrupt
   for r..lookups:
    idx = (r * 131) % n
-   if idx < ks.len: crc = bytes.crc32(db.get(ks[idx]) ?? "", crc)
-  for i..half:
-   kidx = i * 2
-   if kidx < ks.len { if !db.del(ks[kidx])?: fail corrupt }
+   crc = bytes.crc32(db.get(ks[idx]) ?? "", crc)
+  for i..half: db.del(ks[i * 2])? else corrupt
   wal_before = db.stats().wal_bytes; db.compact()?; wal_after = db.stats().wal_bytes
-  if db.len() != n - half || db.stats().dead_bytes != 0 || wal_after >= wal_before: fail corrupt
+  db.len() == n - half && db.stats().dead_bytes == 0 && wal_after < wal_before else corrupt
  db2 = kv.open_strict(path)?
- if db2.len() != n - half || db2.stats().truncated_tail_bytes != 0: fail corrupt
+ db2.len() == n - half && db2.stats().truncated_tail_bytes == 0 else corrupt
  out_ks = vec.new<str.Buf>(); db2.keys_with_prefix("key_", &out_ks)
- if out_ks.len != n - half: fail corrupt
+ out_ks.len == n - half else corrupt
  for i..out_ks.len:
-  if i >= out_ks.len: break
   k = (&out_ks[i]).as_str()
   crc = bytes.crc32(db2.get(k) ?? "", bytes.crc32(k, crc))
  (crc, wal_before, wal_after)
 
-_bench_one(ks, vs const []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!DemoErr uses alloc io:
+struct _Timings: put, batch, get, compact, reopen uint[9]
+
+_median(samples []uint) uint:
+ sort.insertion(samples)
+ samples[samples.len / 2]
+
+_bench_one(ks, vs const []str, t *_Timings, r uint) uint!DemoErr uses alloc io:
  n = ks.len
- if n == 0 || vs.len != n: fail badkey
+ n > 0 && vs.len == n else badkey
  sink = 0
  if true:
   put = fs.temp_file_path("qq_kv_put_")?
@@ -64,24 +68,21 @@ _bench_one(ks, vs const []str, t_put, t_batch, t_get, t_cmp, t_open *uint) uint!
   db = kv.open(put.as_str())?
   t0 = os.now_ns()
   for i..n: db.put(ks[i], vs[i])?
-  *t_put = os.now_ns() - t0
+  t.put[r] = os.now_ns() - t0
  batch = fs.temp_file_path("qq_kv_batch_")?
  path = batch.as_str()
  _batch = _tmp_wal(path)?
  if true:
   db = kv.open(path)?
-  t0 = os.now_ns(); db.put_batch(ks, vs)?; *t_batch = os.now_ns() - t0
+  t0 = os.now_ns(); db.put_batch(ks, vs)?; t.batch[r] = os.now_ns() - t0
   t1 = os.now_ns()
-  for r..10000:
-   idx = (r * 131) % n
+  for i..10000:
+   idx = (i * 131) % n
    if v = db.get(ks[idx]): sink += v.len
-  *t_get = os.now_ns() - t1
-  del_n = n / 2
-  for i..del_n:
-   kidx = i * 2
-   if kidx < n: _ = db.del(ks[kidx])?
-  t2 = os.now_ns(); db.compact()?; *t_cmp = os.now_ns() - t2
- t3 = os.now_ns(); db2 = kv.open_strict(path)?; *t_open = os.now_ns() - t3
+  t.get[r] = os.now_ns() - t1
+  for i..n / 2: _ = db.del(ks[i * 2])?
+  t2 = os.now_ns(); db.compact()?; t.compact[r] = os.now_ns() - t2
+ t3 = os.now_ns(); db2 = kv.open_strict(path)?; t.reopen[r] = os.now_ns() - t3
  sink += db2.len(); sink
 
 test "kv_demo end-to-end persistence, compaction, and checksum":
@@ -94,10 +95,7 @@ test "kv_demo end-to-end persistence, compaction, and checksum":
 test "kv_demo leaves an occupied path alone":
  pb = fs.temp_file_path("qq_kv_taken_")?
  path = pb.as_str()
- file = fs.create_excl(path)?
- defer: _ = fs.remove(path)
- file.write_all("keep")?
- file.close()
+ _guard = _tmp_wal(path, "keep")?
  _ = run_demo(path, 2, 2) !io {
   data = fs.read_buf(path)?
   assert(data.as_str() == "keep")
@@ -110,26 +108,20 @@ main() int uses io alloc:
  demo_path = pb.as_str()
  crc, wal_b, wal_a = run_demo(demo_path, 1000, 10000) !_ { eputs("kv_demo: demo failed"); return 1 }
  if crc != GOLDEN_CRC_1K || fs.exists(demo_path) { eputs("kv_demo: verification mismatch"); return 1 }
- kpool = str.buf_with_cap(12000); vpool = str.buf_with_cap(20000)
- _build_pairs(1000, &kpool, &vpool)
+ kpool, vpool = _build_pairs(1000)
  ks = str.split_byte(kpool.as_str(), '\n'); vs = str.split_byte(vpool.as_str(), '\n')
- tp uint[9]; tb uint[9]; tg uint[9]; tc uint[9]; to uint[9]; sink = 0
- wp = 0; wb = 0; wg = 0; wc = 0; wo = 0
- sink += _bench_one(ks.as_slice(), vs.as_slice(), &wp, &wb, &wg, &wc, &wo) !_ { eputs("kv_demo: warmup failed"); return 1 }
- for r..9:
-  p = 0; b = 0; g = 0; c = 0; o = 0
-  sink += _bench_one(ks.as_slice(), vs.as_slice(), &p, &b, &g, &c, &o) !_ { eputs("kv_demo: bench failed"); return 1 }
-  tp[r] = p; tb[r] = b; tg[r] = g; tc[r] = c; to[r] = o
- sort.insertion(tp); sort.insertion(tb); sort.insertion(tg); sort.insertion(tc); sort.insertion(to)
- out = str.buf_with_cap(192)
- out.push(f"kv_demo crc=0x{crc:08x} wal_bytes={wal_b}->{wal_a} sink={sink}")
- io.println(out.as_str())
- out.clear()
- out.push(f"median_ops_s: put={_ops_s(1000, tp[4])} batch_put={_ops_s(1000, tb[4])} get={_ops_s(10000, tg[4])}")
- out.push(f" compact={_ops_s(1, tc[4])} reopen={_ops_s(1, to[4])}")
- io.println(out.as_str())
- out.clear()
- out.push(f"median_us: put_1k={tp[4] / 1000} batch_1k={tb[4] / 1000} get_10k={tg[4] / 1000}")
- out.push(f" compact_500={tc[4] / 1000} reopen_500={to[4] / 1000}")
+ t = _Timings{}
+ // The first timed run overwrites the warmup sample.
+ sink = _bench_one(ks[..], vs[..], &t, 0) !_ { eputs("kv_demo: warmup failed"); return 1 }
+ for r..t.put.len:
+  sink += _bench_one(ks[..], vs[..], &t, r) !_ { eputs("kv_demo: bench failed"); return 1 }
+ p = _median(t.put); b = _median(t.batch); g = _median(t.get)
+ c = _median(t.compact); o = _median(t.reopen)
+ out = str.buf_with_cap(256)
+ out.push(f"kv_demo crc=0x{crc:08x} wal_bytes={wal_b}->{wal_a} sink={sink}\n")
+ out.push(f"median_ops_s: put={_ops_s(1000, p)} batch_put={_ops_s(1000, b)} get={_ops_s(10000, g)}")
+ out.push(f" compact={_ops_s(1, c)} reopen={_ops_s(1, o)}\n")
+ out.push(f"median_us: put_1k={p / 1000} batch_1k={b / 1000} get_10k={g / 1000}")
+ out.push(f" compact_500={c / 1000} reopen_500={o / 1000}")
  io.println(out.as_str())
  0

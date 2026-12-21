@@ -265,9 +265,9 @@ impl Checker<'_> {
         for (i, nm) in names.iter().enumerate() {
             if nm == "_" { continue; }
             let ft = elems.get(i).copied().unwrap_or(self.types.error);
-            let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0 == *nm));
+            let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm));
             if let Some(&(_, prev, kind)) = binding {
-                if ctx.report && kind != BindingKind::Local && ft != self.types.error && elems.len() == names.len() {
+                if ctx.report && matches!(kind, BindingKind::Loop | BindingKind::Receiver) && ft != self.types.error && elems.len() == names.len() {
                     self.diags.error("E116", span, format!("cannot assign to immutable binding '{nm}'"));
                 }
                 if kind == BindingKind::Receiver { continue; }

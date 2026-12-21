@@ -1,12 +1,13 @@
 /// Reserve index operands and prove disjoint storage for direct calls.
 import ast.*; import tys.*; import safety_state.*
 
-// An index pins the whole owner unless both sides select scalar Vec/Buf storage.
-index_slot(sc *SCtx,st *State,id uint) (uint,uint):
+// An index pins pointer roots. A loop can use a direct parameter if slot proves isolation.
+index_slot(sc *SCtx,st *State,id uint,iter bool=false) (uint,uint):
  sm=sc.sm; ei=sm.einfo[id]
- if !safety_field.scalar_storage(sm,ei.ty): return (NO,0)
- if ei.rk==RK_SELF_FIELD || (ei.rk==RK_FIELD && sm.einfo[sm.ctx.exprs[id].a].rk==RK_SELF): return (sc.self_vid,ei.r2+1)
- if ei.rk!=RK_FIELD || local_root_vid(sm,id)==NO: return (NO,0)
+ if !(ei.rk in RK_FIELD,RK_SELF_FIELD) || !safety_field.scalar_storage(sm,ei.ty): return (NO,0)
+ base=if ei.rk==RK_SELF_FIELD: RK_SELF else: sm.einfo[sm.ctx.exprs[id].a].rk
+ if base==RK_SELF: return (sc.self_vid,ei.r2+1)
+ if (!iter || base!=RK_LOCAL) && local_root_vid(sm,id)==NO: return (NO,0)
  safety_field.slot(sc,st,id)
 
 reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
@@ -16,6 +17,15 @@ reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
   if root==roots[0] { sc.idx_own.push(IndexRoot{root field}); return }
  for v in roots: sc.idx_own.push(IndexRoot{v 0})
 
+// A completed element store selects its container. Keep enclosing indices pinned.
+reserved_slot(sc *SCtx,st *State,id,key uint) uint:
+ iter=sc.idx_own.len==sc.idx_base
+ if iter && key==(id|(1<<30)):
+  ex=&sc.sm.ctx.exprs[id]
+  if ex.kind==EK_INDEX: id=ex.a
+ _,field=index_slot(sc,st,id,iter)
+ field
+
 index_conflict(sc *SCtx,v,field uint) bool:
  for i in sc.idx_base..sc.idx_own.len:
   e=sc.idx_own[i]
@@ -23,7 +33,7 @@ index_conflict(sc *SCtx,v,field uint) bool:
  false
 
 // The pointer copied by a loop can update its pointee without writing the incoming slice.
-struct IterRoot: root, copy uint
+struct IterRoot: root, field, copy uint
 
 // A write through a scalar offset still uses the original local pointer.
 offset_local(sm *Sema,id,via uint) uint:
@@ -40,16 +50,30 @@ copied_ptr(sm *Sema, ty uint) bool:
  while base != NO && sm.is_ptr(base): base = sm.tys[base].a
  base != NO && (sm.tys[base].kind in K_INT, K_FLOAT, K_BOOL)
 
-reserve_iter(sc *SCtx,roots const *Vec<uint>,ty uint) uses alloc:
- sm=sc.sm; base=ty
- while base!=NO && sm.is_ptr(base): base=sm.tys[base].a
- if base==ty || base==NO || !(sm.tys[base].kind in K_INT,K_FLOAT,K_BOOL): ty=NO
- for root in roots: sc.iter_own.push(IterRoot{root, if (root&SLICE_PARAM)!=0: ty else: NO})
-
-iter_conflict(sc *SCtx,root,via uint) bool:
+iter_conflict(sc *SCtx,root,field,via uint) bool:
  for e in sc.iter_own:
-  if e.root==root && (via==NO || e.copy!=via): return true
+  if e.root==root && (e.field==0 || field==0 || e.field==field) && (via==NO || e.copy!=via): return true
  false
+
+check_iter_write(sc *SCtx,root,field,via,key,fi,ln,col uint) uses alloc mem io:
+ if !iter_conflict(sc,root,field,via): return
+ nm=lname(sc,root)
+ emit_e130(sc,key,fi,ln,col,trust { pool.join3(&sc.sm.ctx.sp,"cannot mutate '",nm,"' while iterating over it") },SourceLoc{})
+
+// q=p can copy a parameter address without creating a borrow edge.
+// Check the current destinations of q.field[i] after evaluating the RHS.
+check_iter_alias(sc *SCtx,st *State,id,key,fi,ln,col uint) uses alloc mem io:
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.rk!=RK_FIELD: return
+ base=sm.einfo[sm.ctx.exprs[id].a]; v=base.r1
+ if base.rk!=RK_LOCAL || v>=st.flags.len || (st.flags[v]&FL_PAL)==0: return
+ // An alias cannot prove a disjoint write slot. The direct check reports v if reserved.
+ if iter_conflict(sc,v,0,NO): return
+ for p in st.pointers:
+  if p.src!=v || p.field<safety_pointer.PTR_ADDRESS || p.own==v: continue
+  whole=p.field==safety_pointer.PTR_ADDRESS && p.via.pid==0
+  slot=if whole && safety_field.scalar_storage(sm,ei.ty): ei.r2+1 else: 0
+  check_iter_write(sc,p.own,slot,NO,key,fi,ln,col)
 
 // A slice of an inline array stays in that field. Stored views can point across fields.
 struct _FieldArg: root,slot uint, view bool
@@ -114,7 +138,7 @@ note_const_view(sc *SCtx, vid, ty uint) uses alloc:
  if k == K_STR || ((k in K_PTR,K_SLICE) && t.flag) { sc.const_views[vid] = 1; return }
  if !(k in K_OPT,K_ARRAY,K_STRUCT,K_ENUM,K_SLICE,K_PTR): return
  // Cache only complete searches. An in-progress traversal can cut cycles at different depths.
- if ty>=sc.view_types.len: safety_arena.zero_bvec(&sc.view_types,sc.sm.tys.len)
+ if ty>=sc.view_types.len: sc.view_types.reset_zeros(sc.sm.tys.len)
  v=sc.view_types[ty]
  if v==0:
   use seen=vec.new<uint>()

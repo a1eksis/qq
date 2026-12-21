@@ -579,6 +579,12 @@ def cmd_verify_windows_package(bundle: Path) -> int:
         env.pop("QQ_STD", None)
         env.pop("TMPDIR", None)
         env.update(QQ_CACHE=str(tmp / "cache"), TEMP=str(tmp), TMP=str(tmp))
+        profile = {k: v for k, v in env.items() if k not in ("HOME", "QQ_CACHE")}
+        profile["USERPROFILE"] = str(tmp)
+        result = _run([str(qq), "cache", "dir"], cwd=tmp, env=profile)
+        if result.returncode or Path(result.stdout.strip()) != tmp / ".qq" / "pkg":
+            print(f"FAIL Windows user cache: {result.stdout!r} {result.stderr}", file=sys.stderr)
+            return 1
         if _verify_test_json(qq, tmp, env) or _verify_update_json(qq, tmp, env):
             return 1
         src = tmp / "src" / fixture.name

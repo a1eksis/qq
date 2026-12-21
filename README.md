@@ -33,7 +33,7 @@ The [full program](bench/links/links.qq) reads a file or URL, extracts links and
 | [Go](bench/links/links.go) | 279 | 2,013 | 7.12 µs |
 | [Python](bench/links/links.py) | 135 | 1,036 | 117.62 µs |
 
-We counted whole files with `o200k_base`, including qq’s two tests. Times are medians for one 995-byte page already in memory on Apple Silicon. Rust was fastest when we included startup and file I/O. [Results and reproduction steps](bench/links/README.md#results).
+These measurements used qq 0.8.7. We counted whole files with `o200k_base`, including qq’s two tests. Times are medians for one 995-byte page already in memory on Apple Silicon. Rust was fastest when we included startup and file I/O. [Results and reproduction steps](bench/links/README.md#results).
 
 ## Try it
 

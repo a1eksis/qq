@@ -154,6 +154,16 @@ def check(c):
         ("E116", 0), ("E116", 2), ("E108", 2)
     ], errors
     assert not c.edit("Change", clean, 10)
+    # A contextual marker must not inherit a function or method's hover.
+    names = "struct S: n uint\r\nS.with(x uint) uint: n+x\r\nuse(x uint) uint: x\r\n"
+    body = 'f(use s S) uint { _="🙂é"; with s; use v=use(1); s.with(v) }'
+    assert not c.edit("Change", names + body, 11)
+
+    def tip_at(fragment):
+        return c.hover(3, units(body[:body.index(fragment)]))
+
+    assert tip_at("use s") is None and tip_at("with s") is None and tip_at("use v") is None
+    assert "use(x uint)" in tip_at("use(1)") and "S.with(x uint)" in tip_at("with(v)")
     other = "file:///tmp/other/qq%20editor.qq"
     assert not c.edit("Open", clean.replace("foo", "bar"), -2, other)
     assert not c.edit("Close")
@@ -210,6 +220,29 @@ def check_fixes(c):
     assert fixes(URI, 4, indexed) == group
     assert not c.edit("Change", "import std/os\n" + src, 5)
     assert not fixes(URI, 5, indexed)
+
+    for version, (code, source, typo, name) in enumerate((
+        ("E115", 'struct R: label str, count uint\r\nf() R: R{label="é中🙂" coutn=3}', "coutn", "count"),
+        ("E115", 'struct R: label str, count uint\r\nf() R: R{label="🙂π🙂e\u0301😀" coun=3}', "coun", "count"),
+        ("E107", "enum E: Ready, Done\nf() E: .Raedy", "Raedy", "Ready"),
+        ("E108", "f(total ?uint) uint {\nif value=total {\nvaleu\n} else: 1\n}", "valeu", "value"),
+        ("E109", "struct R: count uint\nf(t R) uint: t.counnt", "counnt", "count"),
+        ("E109", "f(arr uint[2]) uint: (arr.\nlne)", "lne", "len"),
+        ("E017", 'main() { _="π🙂"; if true: { return } }\r\n', ":", ""),
+        ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready: { x >>= 1 } }\r\n', ":", ""),
+        ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready:{x >>= 1} }\r\n', ":", " "),
+    ), 6):
+        errors = c.edit("Change", source, version)
+        assert [d["code"] for d in errors] == [code], errors
+        before = source[:source.rindex(typo)]
+        col = units(before.rsplit("\n", 1)[-1])
+        at = span(before.count("\n"), col, col + len(typo))
+        assert errors[0]["range"] == at, errors
+        assert fixes(URI, version, errors) == [[(name, at)]], errors
+        assert not fixes(URI, version, errors, only=["source.fixAll"])
+    version += 1
+    ambiguous = c.edit("Change", "struct R: cat,car uint\nf() R: R{cap=1}", version)
+    assert ambiguous[0]["code"] == "E115" and not fixes(URI, version, ambiguous)
     assert not c.edit("Close", uri=other)
     assert not c.edit("Close")
 

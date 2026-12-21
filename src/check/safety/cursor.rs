@@ -18,15 +18,15 @@ impl Checker<'_> {
     }
 
     fn counter(&self, a: &Arena, id: ExprId) -> bool {
-        self.number(id) && (self.direct_self_field(a, id) || matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))))
+        self.number(id) && (self.direct_self_slot(a, id).is_some() || matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))))
     }
 
-    fn direct_self_field(&self, a: &Arena, id: ExprId) -> bool {
-        match self.expr_res.get(&id) {
-            Some(ExprRes::SelfField(..)) => true,
-            Some(ExprRes::FieldAccess(..)) if let Expr::Field { base, .. } = a.get_expr(id).0 =>
-                matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if n == "self"),
-            _ => false,
+    pub(super) fn direct_self_slot(&self, a: &Arena, id: ExprId) -> Option<usize> {
+        match self.expr_res.get(&id)? {
+            ExprRes::SelfField(_, slot) => Some(*slot),
+            ExprRes::FieldAccess(_, slot) if let Expr::Field { base, .. } = a.get_expr(id).0 =>
+                matches!(self.expr_res.get(base), Some(ExprRes::Local(n)) if n == "self").then_some(*slot),
+            _ => None,
         }
     }
 
@@ -43,10 +43,10 @@ impl Checker<'_> {
         if !self.byte_view(id) { return false; }
         if let Expr::Cast { inner, .. } = *a.get_expr(id).0 { id = inner; }
         let Some(id) = Self::cursor_base(a, id) else { return false };
-        if self.byte_view(id) && self.direct_self_field(a, id) { return true; }
+        if self.byte_view(id) && self.direct_self_slot(a, id).is_some() { return true; }
         matches!(a.get_expr(id).0, Expr::Call { args, .. } if args.is_empty())
             && matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, func })
-                if self.direct_self_field(a, *recv) && self.scalar_storage(*recv)
+                if self.direct_self_slot(a, *recv).is_some() && self.scalar_storage(*recv)
                     && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|v| v.2 == self.types.u8_)
                     && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
     }
@@ -166,7 +166,7 @@ impl Checker<'_> {
         let call = ExprId(key ^ (1 << 30));
         if call == id {
             if !self.number(id) { return false; }
-            return self.direct_self_field(a, id) || matches!(a.get_expr(id).0, Expr::Field { base, .. }
+            return self.direct_self_slot(a, id).is_some() || matches!(a.get_expr(id).0, Expr::Field { base, .. }
                 if matches!(self.expr_res.get(base), Some(ExprRes::Local(_))) && self.is_ty(*base, |t| matches!(t, Ty::Struct(_))));
         }
         matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
@@ -191,7 +191,7 @@ impl Checker<'_> {
     fn scalar_target(&self, a: &Arena, sum: &SafetySummaries, id: ExprId) -> bool {
         if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
         if matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n != "self") { return true; }
-        self.number(id) && self.direct_self_field(a, id)
+        self.number(id) && self.direct_self_slot(a, id).is_some()
     }
 
     // Calls need a separate proof. Check bounds and every decoder argument.

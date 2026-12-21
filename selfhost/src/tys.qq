@@ -48,7 +48,7 @@ struct FnInfo:
  closure_forbid, closure_called byte // Fn signature limits and invocation masks.
  decl word // one-based FnDecl index, zero for synthetic functions
  exp_e_s, exp_e_n, err_s, err_n, decl_eff, inf_eff, drop_eff uint
- sub_s, sub_n, req_s, req_n, ens_s, ens_n, body_s, body_n, nlocals, ret_lid, cap_s, cap_n uint
+ sub_s, sub_n, req_s, req_n, ens_s, ens_n, body_s, body_n, nlocals, ret_lid, cap_s, cap_n, frame_masks uint
 struct GlobInfo:
  module, ty, val, file, line, col uint
  name str
@@ -65,7 +65,7 @@ struct ConstArrInfo: module uint, name str, ty, elem_ty, len, align, byte_s, byt
 struct ImpNode: tmi, next uint
 struct ErrAlias: s, n uint, ready bool
 struct GenTmpl: module, decl_idx uint
-struct ExprInfo: ty, rk, r1, r2, r3, r4, iface_impl uint, fallible, is_const_arr, mem_cast bool, closure_arm word, err_s, err_n, ord_s, ord_n uint
+struct ExprInfo: ty, rk, r1, r2, r3, r4, iface_impl uint, fallible, is_const_arr, mem_cast bool, array_slot byte, closure_arm word, err_s, err_n, ord_s, ord_n uint
 struct StmtInfo: var_id, var2_id, var_ty, extra uint, is_new, flag bool, closure_arm word
 struct PatBind: var_id, ty uint
 struct PatInfo: vid, b_s, b_n uint, is_const, is_str bool
@@ -167,6 +167,15 @@ Sema.mk_closure(ps, pn, rt, ef uint) uint uses alloc mem:
 // Calls store parameter→argument followed by argument→parameter. Zero selects identity.
 Sema.arg_slot(order, n, i uint) uint:
  if order == 0 || i >= n: i else: tids[order + n + i]
+
+// Unpack stores local IDs, any masks past the first 64 slots, then types only for widening.
+Sema.unpack_new(si StmtInfo, i uint) bool:
+ mask = if i < 64: si.var2_id else: tids[si.var_id + si.extra + (i >> 6) - 1]
+ (mask & (1 << (i & 63))) != 0
+
+Sema.unpack_ty(si StmtInfo, i uint) uint:
+ if si.flag: return tids[si.var_id + si.extra + ((si.extra - 1) >> 6) + i]
+ sfields[structs[tys[si.var_ty].a].f_s + i].ty
 
 Sema.push_tids(tmp *Vec<uint>) uint uses alloc:
  st = tids.len
@@ -376,6 +385,11 @@ _scalar_text(id uint) str:
 
 _prefix(t Ty) str: if t.kind == K_SLICE && t.flag: "const []" elif t.kind == K_SLICE: "[]" elif t.kind == K_OPT: "?" elif t.flag: "const *" else: "*"
 
+Sema.prefix_array(id uint) bool:
+ if tys[id].kind != K_ARRAY: return false
+ while tys[id].kind == K_ARRAY: id = tys[id].a
+ t = tys[id]; (t.kind in K_VOID, K_PTR, K_SLICE, K_OPT, K_FNPTR, K_CLOSURE) || (t.kind == K_STRUCT && str.starts_with(structs[t.a].name, "__tup$"))
+
 Sema.fmt_ty(id uint) str uses alloc mem:
  if id <= T_BYTES: return _scalar_text(id)
  t = tys[id]
@@ -385,7 +399,11 @@ Sema.fmt_ty(id uint) str uses alloc mem:
    sb = str.buf_new(); cur = id
    while tys[cur].kind in K_PTR, K_SLICE, K_OPT:
     part = tys[cur]; cur = part.a; sb.push(_prefix(part))
-   if tys[cur].kind == K_ARRAY { a = tys[cur]; sb.push(fmt_ty(a.a)); sb.push_byte('['); sb.push_u64(a.b); sb.push_byte(']') }
+   if tys[cur].kind == K_ARRAY:
+    a = tys[cur]; pre = prefix_array(cur); elem = fmt_ty(a.a)
+    if !pre: sb.push(elem)
+    sb.push_byte('['); sb.push_u64(a.b); sb.push_byte(']')
+    if pre: sb.push(elem)
    else: sb.push(fmt_ty(cur))
    ctx.sp.take(&sb)
   K_STRUCT:

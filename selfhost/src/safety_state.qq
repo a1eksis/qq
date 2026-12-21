@@ -8,6 +8,7 @@ CK_RAII = 1; CK_DEFER = 2; CK_IMP = 3; CK_PENDING = 4
 SLICE_PARAM = 1 << 61; ROW_TABLE = 1 << 60 // Tag incoming data separately from its descriptor.
 struct Storage: vid, mask uint, isolated bool
 struct IndexRoot: root,field uint
+struct Payload: vid uint, readonly bool
 struct BEdge: src, own, field uint, inherited bool
 struct Invalidation: own, reported uint, mutation SourceLoc // Joins keep the flow owner even when reporting an earlier source arm.
 struct Projection: off,pid uint
@@ -53,7 +54,7 @@ struct SCtx:
  cp_map map.StrMap
  esc_ret, in_trust, fn_has_mem, skip_send, warn_leaks, names_built, has_rd bool
  loops Vec<LoopEdges>
- iter_own Vec<safety_index.IterRoot>; match_own Vec<uint>; idx_own Vec<IndexRoot>
+ iter_own Vec<safety_index.IterRoot>; match_own Vec<Payload>; idx_own Vec<IndexRoot>
  cleanups Vec<Cleanup>
  cl_paths Vec<CPath>
  saved_flags Vec<byte>; saved_paths Vec<CPath>
@@ -68,7 +69,9 @@ struct SCtx:
  c_bp, c_ap, c_obs, c_obn, c_oas, c_oan, tmp_u Vec<uint>
  c_segs Vec<str>
  tmp_own *OwnPair
- born Vec<uint>; const_views,view_types Vec<byte>; lseq, cloop uint
+ born, view_seen Vec<uint>
+ const_views, view_types Vec<byte>
+ lseq, cloop uint
 
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
 OwnPair.close() uses alloc { b.close(); a.close() }
@@ -331,13 +334,17 @@ emit_e130(sc *SCtx, key, fi, ln, col uint, msg str, mutation SourceLoc) uses all
  if ctx.diags.len>before: ctx.diags[before].mutation=mutation
 emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
 
-invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false) uses alloc mem io:
- _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit)
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0) uses alloc mem io:
+ _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit,index)
 
 _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO) uses alloc mem io:
  safety_field.forget_storage(st,own)
- if sc.match_own.len > 0 && has_u(&sc.match_own, own):
-  emit_e123(sc, key, fi, ln, col, "cannot move or mutate an owning payload through an enum pointer"); return
+ for i..sc.match_own.len:
+  p=sc.match_own[i]
+  if p.vid!=own: continue
+  if p.readonly && sc.sm.seen_e114.has(key & ~(1<<30)): return
+  msg=if p.readonly: "cannot move or mutate a borrowed owning payload" else: "cannot move or mutate an owning payload through an enum pointer"
+  emit_e123(sc,key,fi,ln,col,msg); return
  if sc.idx_own.len > sc.idx_base && safety_index.index_conflict(sc,own,index):
   nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while computing an index or pointer offset") })
  if sc.iter_own.len>0: safety_index.check_iter_write(sc,own,index,via,key,fi,ln,col)

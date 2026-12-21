@@ -218,7 +218,7 @@ try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
    if le != NO { lr = _emit_lhs_reg(g, lhs); lb = if op == BO_AND: 0x92000000 elif op == BO_OR: 0xb2000000 else: 0xd2000000; g.a.log_imm(lb, 0, lr, le); if sg && ct.a < 64 { norm_reg(g, 0, cty) }; return true }
   if (op == BO_DIV || op == BO_REM) && ct.a == 64 && c.ok && c.v != 0:
    return if sg: _emit_sdiv_const(g, lhs, c.v, op == BO_REM) else: _emit_udiv_const(g, lhs, c.v, op == BO_REM)
-  if op == BO_OR && !sg && (ct.a == 32 || ct.a == 64) && (_try_ror(g, lhs, rhs, ct.a) || a64_inl.try_or_load(g, lhs, rhs, cty)): return true
+  if op == BO_OR && !sg && (ct.a == 16 || ct.a == 32 || ct.a == 64) && ((ct.a >= 32 && _try_ror(g, lhs, rhs, ct.a)) || a64_inl.try_or_load(g, lhs, rhs, cty)): return true
   if a64_peep.try_madd_msub(g, op, lhs, rhs, cty, 0): return true
   if op == BO_AND:
    re = g.sm.ctx.exprs[rhs]
@@ -231,9 +231,8 @@ try_bin_opt(g *AGen, op, lhs, rhs, cty uint) bool uses alloc mem:
    if hr != 0 && (op == BO_MUL || _alu_enc(op) != 0):
     lr = _emit_lhs_reg(g, lhs); _= emit_int_rr(g, op, cty, lr, hr); return true
   enc = _alu_enc(op)
-  if enc != 0:
-   if _can_shift_rhs(g, op, rhs, cty) { lr = _emit_lhs_reg(g, lhs); if _try_shift_rhs(g, op, enc, 0, lr, rhs, cty): return true }
-   if op != BO_SUB && _try_shift_lhs(g, op, enc, 0, lhs, rhs, cty): return true
+  if enc != 0 { if _can_shift_rhs(g, op, rhs, cty) { lr = _emit_lhs_reg(g, lhs); if _try_shift_rhs(g, op, enc, 0, lr, rhs, cty): return true }; if op != BO_SUB && _try_shift_lhs(g, op, enc, 0, lhs, rhs, cty): return true }
+  if (op == BO_SHL || op == BO_SHR) && ct.a == 64 { re = g.sm.ctx.exprs[rhs]; if re.kind == EK_BINARY && re.a == BO_AND && g.sm.tys[g.sm.einfo[re.b].ty].a == 64 { mc = const_u64(g.sm, re.c); if mc.ok && mc.v == 63 { rhs = re.b; lr = pinned_read(g, lhs); qr0 = pinned_read(g, rhs); if qr0 != 0 { lr2 = if lr != 0: lr else { a64_expr.emit_val(g, lhs, 0); 0 }; _= emit_int_rr(g, op, cty, lr2, qr0); return true }; if lr != 0 && is_call_free(g.sm, g.cur_fn, rhs) { a64_expr.emit_val(g, rhs, 0); _= emit_int_rr(g, op, cty, lr, 0); return true } } } }
  qr = pinned_read(g, rhs)
  if qr != 0 && _can_int_rr(g.sm, op, cty) { p1 = g.a.pos(); lr2 = _emit_lhs_reg(g, lhs); if lr2 == 0 && ct.kind == tys.K_INT && ct.a == 64 && op != BO_SUB && a64_opt4.try_fuse_shift(&g.a, op, 0, qr, p1) { return true }; _= emit_int_rr(g, op, cty, lr2, qr); return true }
  false

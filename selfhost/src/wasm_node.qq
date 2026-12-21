@@ -2,6 +2,10 @@
 
 const UNIX_MS_IMPORT = " sys_unix_ms(){try{const t=Date.now();return Number.isSafeInteger(t)&&t>=0?BigInt(t):-1n;}catch(_){return -1n;}},\n"
 
+// Node may queue writes past a guest mutation or memory growth. Own each chunk until it drains.
+const NODE_OUTPUT = "const output=(stream,s,nl=0)=>{const b=Buffer.alloc(s.length+nl);b.set(s);if(nl)b[s.length]=10;stream.write(b);};\n"
+const NODE_PRINT = " print_str(p,n){output(process.stdout,sl(p,n),1);},\n eprint_str(p,n){output(process.stderr,sl(p,n),1);},\n"
+
 /// Returns a heap-allocated JS script executing `wasm_path` (caller may `free(s.ptr as *byte)`).
 node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb = str.buf_with_cap(3600)
@@ -30,20 +34,19 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push(" const il=e+1;return s+(il>=d.length?d+'0'.repeat(il-d.length):d.slice(0,il)+'.'+d.slice(il));\n}\n")
  sb.push("const sl=(p,n)=>{const l=n>>>0;return l===0?new Uint8Array(0):new Uint8Array(mem.buffer,p>>>0,l);};\n")
  sb.push("const gs=(p,n)=>dec.decode(sl(p,n));\n")
+ sb.push(NODE_OUTPUT)
  sb.push("const allocStr=(b)=>{const p=inst.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  sb.push("const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
  sb.push("inst=new WebAssembly.Instance(new WebAssembly.Module(bytes),{env:{\n")
  sb.push(" trap(c){throw{qqTrap:c>>>0};},\n")
  sb.push(" exit(c){throw{qqExit:BigInt.asUintN(64,c)};},\n")
- sb.push(" print_str(p,n){process.stdout.write(gs(p,n)+'\\n');},\n")
- sb.push(" eprint_str(p,n){process.stderr.write(gs(p,n)+'\\n');},\n")
+ sb.push(NODE_PRINT)
  sb.push(" print_u64(v){process.stdout.write(BigInt.asUintN(64,v).toString()+'\\n');},\n")
  sb.push(" print_i64(v){process.stdout.write(BigInt.asIntN(64,v).toString()+'\\n');},\n")
  sb.push(" print_f64(v){process.stdout.write(fmtF64(v)+'\\n');},\n")
  sb.push(" write_fd(fd,p,n){\n")
  sb.push("  const k=fd|0,s=sl(p,n);\n")
- sb.push("  if(k===1){process.stdout.write(s);return s.length;}\n")
- sb.push("  if(k===2){process.stderr.write(s);return s.length;}\n")
+ sb.push("  if(k===1||k===2){output(k===1?process.stdout:process.stderr,s);return s.length;}\n")
  sb.push("  const r=fds.get(k);if(r===undefined)return -1;\n")
  sb.push("  try{return fs.writeSync(r,s,0,s.length);}catch(_){return -1;}\n },\n")
  sb.push(" read_fd(fd,p,n){\n")
@@ -106,5 +109,5 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push(" else{console.error(e);code=2;}\n")
  sb.push("}finally{\n")
  sb.push(" for(const r of fds.values()){try{fs.closeSync(r);}catch(_){}}\n")
- sb.push("}\nprocess.exit(code);\n")
+ sb.push("}\nprocess.exitCode=code;\n")
  sb

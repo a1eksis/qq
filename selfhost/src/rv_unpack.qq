@@ -1,0 +1,31 @@
+/// Shared RISC-V tuple assignment. Materialize the RHS once, before any replacements.
+import ast.*; import tys.*; import rv_common.*
+
+emit(g *RGen, sid uint, st Stmt, si StmtInfo) uses alloc mem:
+ valid = si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT
+ ts = if valid: alloc_tmp_ty(g, si.var_ty) else: 0
+ if g.a.rv64: rv64_expr.emit_val(g, st.c, ts)
+ else: rv32_expr.emit_val(g, st.c, ts)
+ if !valid: return
+ fs = g.sm.structs[g.sm.tys[si.var_ty].a].f_s
+ for j..si.extra:
+  ul = g.sm.tids[si.var_id + j]; if ul == NO: continue
+  sf = g.sm.sfields[fs + j]; is_d = g.sm.unpack_new(si, j)
+  ra = if is_d: drop_plan.RepAct{lid=NO cfid=NO flag_lid=NO} else: drop_plan.rep_act(g.sm, sid, j)
+  if ra.lid != NO: emit_rep_drop(g, ra)
+  _store_field(g, ts - sf.off, g.loc_off[ul], sf.ty, g.sm.unpack_ty(si, j))
+  if is_d: push_imp(g, ul, true) elif ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)
+ emit_unp_drops(g, sid, ts, fs)
+
+_store_field(g *RGen, src, dst, fr, to uint) uses alloc:
+ if fr != to && g.sm.is_opt(to):
+  inn = g.sm.unwrap_opt(to)
+  _store_field(g, src, dst, fr, inn)
+  g.a.li(T0, 1); st_fp_sc(g, T0, dst - g.sm.ty_size(inn), T_BOOL)
+ elif is_scalar(g.sm, fr):
+  ld_val_fp(g, src, fr)
+  if fr != to:
+   if g.a.rv64: rv64_expr.emit_cast_scalar(g, fr, to)
+   else: rv32_expr.emit_cast_scalar(g, fr, to)
+  st_val_fp(g, dst, to)
+ else: emit_copy_fp(g, dst, src, g.sm.ty_size(fr))

@@ -117,9 +117,8 @@ impl Parser<'_> {
     pub(super) fn peek(&self, off: usize) -> &Token { self.tokens.get(self.pos.saturating_add(off)).unwrap_or(&EOF_TOKEN) }
     pub(super) fn at(&self, k: &TokKind) -> bool { if self.pending_eq() { *k == TokKind::Eq } else { &self.cur().kind == k } }
     pub(super) fn at_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_)) }
-    pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::With | TokKind::Type) }
+    pub(super) fn at_member_ident(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Ident(_) | TokKind::Type) }
     pub(super) fn expect_member_ident(&mut self, what: &str) -> (String, Span) {
-        if self.at(&TokKind::With) { let sp = self.bump().span; return ("with".into(), sp); }
         if self.at(&TokKind::Type) { let sp = self.bump().span; return ("type".into(), sp); }
         self.expect_ident(what)
     }

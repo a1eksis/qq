@@ -85,29 +85,34 @@ days_in_month(year int,month uint) uint:
 
 /// Validates all civil date/time fields and UTC offset (`±23:59`, no leap seconds).
 DateTime.is_valid() bool:
- month>=1&&month<=12&&day>=1&&day<=days_in_month(year,month)&&hour<=23&&min<=59&&sec<=59&&nsec<1_000_000_000&&off_sec>=-86340&&off_sec<=86340
+ day>=1&&day<=days_in_month(year,month)&&hour<=23&&min<=59&&sec<=59&&nsec<1_000_000_000&&off_sec>=-86340&&off_sec<=86340
 
 /// Days since 1970-01-01 (Howard Hinnant's O(1) civil algorithm).
 days_from_civil(year int,month,day uint) int:
  y=if month<=2: year-1 else: year
- era=(if y>=0: y else: y-399)/400
- yoe=(y-era*400) as uint
+ // March starts the year. Count leap days with floor(y/4)-floor(y/100)+floor(y/400).
+ c=if y>=0: y/100 else: (y+1)/100-1
  doy=(153*(if month>2: month-3 else: month+9)+2)/5+day-1
- doe=yoe*365+yoe/4-yoe/100+doy
- era*146097+(doe as int)-719468
+ y*365+(y>>2)-c+(c>>2)+(doy as int)-719468
 
 /// Converts signed Unix epoch seconds to a UTC `DateTime` (infallible across full `i64`).
 from_unix_sec(unix_sec int) DateTime:
- days=unix_sec/86400; rem=unix_sec%86400
+ days=unix_sec/86400; rem=unix_sec-days*86400
  if rem<0 { rem+=86400; days-- }
- z=days+719468
- era=(if z>=0: z else: z-146096)/146097
- doe=(z-era*146097) as uint
- yoe=(doe-doe/1460+doe/36524-doe/146096)/365
- y=(yoe as int)+era*400
- doy=doe-(365*yoe+yoe/4-yoe/100)
- mp=(5*doy+2)/153
- d=doy-(153*mp+2)/5+1
+ // Count quarter-days from March 1, year 0. Each century starts at floor(c*146097/4).
+ z=(days+719468)*4+3
+ c=(if z>=0: z else: z-146096)/146097
+ // Round the remainder to the last quarter of its day before the same split by year.
+ q=((z-c*146097) as uint)|3
+ yc=q/1461
+ y=c*100+(yc as int)
+ doy=(q-yc*1461)>>2
+ // For zero-based March month m and day j, md=m*32768+1071*j+r.
+ // The twelve month starts give 102<=r<=991 and 1071*j+r<=32688.
+ // 245*1071=2^18+251 and 251*30+245*991<2^18, so the last shift recovers j.
+ md=1071*doy+512
+ mp=md>>15
+ d=(((md&32767)*245)>>18)+1
  m=if mp<10: mp+3 else: mp-9
  if m<=2: y++
  ru=rem as uint; hr=ru/3600; rm=ru-hr*3600; mn=rm/60; sc=rm-mn*60
@@ -273,6 +278,7 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
  assert(!is_leap_year(1900)&&is_leap_year(2000)&&is_leap_year(2024)&&!is_leap_year(2100)&&is_leap_year(0)&&!is_leap_year(-100)&&is_leap_year(-400))
  assert(days_in_month(1900,2)==28&&days_in_month(2000,2)==29&&days_in_month(2024,2)==29&&days_in_month(2100,2)==28)
  assert(days_in_month(2024,0)==0&&days_in_month(2024,13)==0&&days_in_month(2024,4)==30&&days_in_month(2024,12)==31)
+ for m in [0,13]: assert(_bad_unix(DateTime{year=2000 month=m day=1}))
  // Unix epoch 0, negative timestamps, far-future, i64::MIN / i64::MAX round-trip.
  ep=from_unix_sec(0)
  assert(ep.year==1970&&ep.month==1&&ep.day==1&&ep.hour==0&&ep.min==0&&ep.sec==0&&ep.to_unix_sec()?==0)
@@ -315,6 +321,16 @@ test "time civil calendar, leap years, epoch boundaries, and strict RFC 3339":
   "2024-01-01T00:00:00+00:60","2024-01-01T00:00:00+0100","2024-01-01T00:00:00Z ","2024-01-01X00:00:00Z","2024/01/01T00:00:00Z"
  ]: assert(_bad_rfc(bad))
  assert(_bad_rfc("2024-01-01T00:00:00Z\x00"))
+
+test "every day from March of year -1 through leap day of year zero":
+ t int=-62_193_657_600
+ for i,n in [31,30,31,30,31,31,30,31,30,31,31,29]:
+  y int=if i<10: -1 else: 0
+  for j..n:
+   dt=from_unix_sec(t)
+   assert(dt.year==y&&dt.month==(i+2)%12+1&&dt.day==j+1)
+   assert(dt.to_unix_sec()?==t)
+   t+=86400
 
 test "UTC offset carries across the signed Unix endpoints":
  lo=DateTime{year=-292_277_022_657 month=1 day=26 hour=8 min=30 sec=52 off_sec=-86340}

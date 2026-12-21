@@ -341,6 +341,22 @@ def check_ref_order(qq, cwd):
         hits = same(query, "refs Item")["out"]
         assert [(h["line"], h["col"]) for h in hits] == [(1, 1), (2, 1), (3, 2), (5, 15)]
 
+    # Two receivers on one line can refer to names on different lines.
+    with session(qq, cwd, "calls.qq") as query:
+        for name, label in (("read", "é🙂"), ("give", "😀漢"), ("read", "π😀漢")):
+            (cwd / "peer.qq").write_bytes(f"{name}() uint: 7\r\n".encode())
+            prefix = f'main() {{ _="{label}"; _=p.'
+            line, tail = f"{prefix}{name}(); _=(p.", f"  {name}()) }}"
+            (cwd / "calls.qq").write_bytes(f"import peer as p\r\n{line}\r\n{tail}\r\n".encode())
+            assert same(query, "c")["ok"]
+            rows = same(query, f"refs peer.{name}")["out"]
+            assert [(r["line"], r["col"], r["src"]) for r in rows] == [
+                (2, len(prefix.encode()) + 1, line), (3, 3, tail.strip())], rows
+            assert same(query, f"refs peer.{name} --count")["out"] == 2
+        (cwd / "calls.qq").write_text("enum Mood: Hot, Cold\npick() Mood: .Hot\n")
+        hit, = same(query, "refs Mood.Hot")["out"]
+        assert (hit["line"], hit["col"]) == (2, 15), hit
+
     # Receiver hints must follow local scope in fresh and cached queries.
     entry = cwd / "scope.qq"
     (cwd / "library.qq").write_text("read() uint: 9\n")
@@ -482,6 +498,9 @@ def check(qq, cwd):
             assert result["ok"] == (not qualifier)
             if qualifier:
                 assert [(d["code"], d["line"]) for d in result["errors"]] == [("E114", 2), ("E114", 3)]
+    with session(qq, ROOT, "std/csv.qq") as query:
+        row = same(query, "ownership Reader.next_row")
+        assert row["may_store"] == [{"into": "out", "from": ["self"]}] and not row["return_from"]
     # Reuse the same checked function IDs across changes of result provenance.
     with session(qq, cwd, main.name) as query:
         header = ("struct View: src str, n uint\n"
@@ -505,11 +524,43 @@ def check(qq, cwd):
         main.write_text(header.replace("n++", "src=other") + "src\n")
         replaced = same(query, "ownership View.pick")
         assert replaced["may_mutate"] == ["self"] and "scalar_only" not in replaced and "return_field" not in replaced
+        assert replaced["may_store"] == [{"into": "self", "from": ["other"]}]
+        main.write_text(header + "src\n")
+        assert "may_store" not in same(query, "ownership View.pick")
+        main.write_text(
+            "struct View: src str\n"
+            "View.set(s str): src=s\n"
+            "store(dst *View,a,b str,flag bool):\n"
+            " if flag: dst.set(b)\n"
+            " else: dst.src=a\n"
+            "swap(a,b *View):\n s=a.src\n a.src=b.src\n b.src=s\n"
+            "owned(pool *mem.Arena,dst *View,s str) uses alloc:\n"
+            " if v=pool.dup(s): dst.src=v\n"
+            "copy(dst *str.Buf,s str) uses alloc: dst.push(s)\n")
+        assert same(query, "ownership store")["may_store"] == [{"into": "dst", "from": ["a", "b"]}]
+        assert same(query, "ownership swap")["may_store"] == [
+            {"into": "a", "from": ["b"]}, {"into": "b", "from": ["a"]}]
+        assert same(query, "ownership owned")["may_store"] == [
+            {"into": "dst", "from": ["pool"], "arena_from": ["pool"]}]
+        assert "may_store" not in same(query, "ownership copy")
+        for kind in ("str", "bytes", "*uint", "const []byte"):
+            main.write_text(
+                f"struct Cell: v {kind}\n"
+                "struct Pair: x,y *Cell\n"
+                "Pair.copy(): x.v=y.v\n"
+                "transfer(a,b *Cell):\n p=Pair{y=a x=b}\n p.copy()\n"
+                f"pick(a,b *Cell) {kind}: Pair{{a b}}.x.v\n")
+            transfer = same(query, "ownership transfer")
+            assert transfer["may_mutate"] == ["b"]
+            assert transfer["may_store"] == [{"into": "b", "from": ["a"]}]
+            assert same(query, "ownership pick")["return_from"] == ["a"]
         main.write_text(header + "missing()\n")
         assert same(query, "ownership View.pick")["errors"]
         args = ",".join(f"s{i}" for i in range(63))
         main.write_text(f"wide({args} str) str: s62\n")
         assert same(query, "ownership wide")["return_from"] == ["s62"]
+        main.write_text(f"struct View: src str\nwide({args.rsplit(',', 1)[0]} str,dst *View): dst.src=s61\n")
+        assert same(query, "ownership wide")["may_store"] == [{"into": "dst", "from": ["s61"]}]
         main.write_text(f"wide({args},s63 str) str: s63\n")
         assert "at most 63" in same(query, "ownership wide")["err"]
     # Switch between materialized defaults and the source call, including an invalid revision.

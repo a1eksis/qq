@@ -163,6 +163,16 @@ Parser.peek_kind(off uint) uint:
  idx = pos + off
  if idx < toks.len: toks[idx].kind else: TK_EOF
 
+Parser.after_seps(i uint) uint:
+ while peek_kind(i) in TK_NL, TK_SEMI, TK_DOC: i++
+ i
+
+Parser.at_val_tail() bool:
+ if val_end == 0: return false
+ if val_end == 3: return true
+ k = peek_kind(after_seps(0))
+ if val_end == 1: k == TK_RBRACE || k == TK_EOF else: k == TK_DEDENT || k == TK_EOF
+
 Parser.at_catch_tags(first uint) bool:
  i = first
  while peek_kind(i) == TK_IDENT:
@@ -186,7 +196,10 @@ Parser.at_id() bool:
  !pending_eq && pos < toks.len && toks[pos].kind == TK_IDENT
 
 Parser.at_member_id() bool:
- !pending_eq && pos < toks.len && (toks[pos].kind == TK_IDENT || toks[pos].kind == TK_WITH || toks[pos].kind == TK_TYPE)
+ !pending_eq && pos < toks.len && (toks[pos].kind == TK_IDENT || toks[pos].kind == TK_TYPE)
+
+Parser.at_use_param() bool:
+ at_clause_kw("use", false) && peek_kind(1) == TK_IDENT
 
 Parser.at_clause_kw(kw str, in_body bool) bool:
  if pending_eq || pos >= toks.len || toks[pos].kind != TK_IDENT || toks[pos].text != kw: return false
@@ -254,7 +267,6 @@ Parser.expect_id(what str) str uses alloc mem io:
  ""
 
 Parser.expect_member_id(what str) str uses alloc mem io:
- if !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_WITH { pos++; return "with" }
  if !pending_eq && pos < toks.len && toks.ptr[pos].kind == TK_TYPE { pos++; return "type" }
  expect_id(what)
 
@@ -462,6 +474,7 @@ Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
  if !pending_gt && !pending_eq && eat(TK_USES):
   sb = str.buf_new()
   while at_id() && !at_clause_kw("req", false) && !at_clause_kw("ens", false) && peek_kind(1) != TK_LPAREN:
+   if named && at_use_param(): break
    // A typed or defaulted parameter may be named `mem`. Only the callback can default to none.
    if named && sb.len > 0:
     def = peek_kind(1) == TK_EQ

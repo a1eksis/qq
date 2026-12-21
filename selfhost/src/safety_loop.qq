@@ -1,7 +1,52 @@
 /// Loop dataflow. Keep exit paths separate from states that reach another iteration.
-import ast.*; import safety_borrow.*; import safety_state.*
+import ast.*; import tys.*; import safety_borrow.*; import safety_state.*
 
 mark_born(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] == 0 { sc.born[v] = sc.cloop } }
+
+_scalar(sm *Sema,ty uint) bool: ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR)
+
+// A single forwarding call can name one buffer through its receiver or
+// any argument. Keep this proof local to the active loop reservation.
+forwarded(sm *Sema,id,key uint) uint:
+ ctx=sm.ctx; call=key^(1<<30)
+ if call>=ctx.exprs.len || (id!=NO && !(sm.einfo[id].rk in RK_LOCAL,RK_SELF)): return 0
+ ce=ctx.exprs[call]
+ if ce.kind!=EK_CALL: return 0
+ ci=sm.einfo[ce.a]; method=ci.rk==RK_METHOD
+ if method:
+  if (if ci.r2==1: id!=NO else: ctx.exprs[ce.a].a!=id): return 0
+ elif ci.rk!=RK_FN || id==NO: return 0
+ fid=ci.r1; f=&sm.fns[fid]
+ if method!=(f.recv!=NO) || f.ret!=T_VOID || f.has_trust || f.has_arena_trust: return 0
+ ps=f.par_s; pn=f.par_n
+ sid=safety_pointer.single_body(sm,fid)
+ if sid==NO || ctx.stmts[sid].kind!=SK_EXPR: return 0
+ body=ctx.exprs[ctx.stmts[sid].a]
+ if body.kind!=EK_CALL: return 0
+ inner=sm.einfo[body.a]; field=NO
+ if inner.rk==RK_METHOD && inner.r2==0: field=ctx.exprs[body.a].a
+ elif inner.rk!=RK_FN || sm.fns[inner.r1].recv!=NO: return 0
+ for i..body.ival:
+  arg=ctx.cargs[body.d+i].val; e=&ctx.exprs[arg]
+  if e.kind==EK_ADDROF && field==NO: field=e.a
+  elif !_scalar(sm,sm.einfo[arg].ty) || fstr.expr_may_exit(ctx,arg): return 0
+ if field==NO || !safety_field.scalar_storage(sm,sm.einfo[field].ty,true): return 0
+ slot=sm.einfo[field].r2+1; param=NO
+ if method:
+  if !safety_cursor.self_field(sm,field): return 0
+ else:
+  if sm.einfo[field].rk!=RK_FIELD: return 0
+  base=sm.einfo[ctx.exprs[field].a]
+  if base.rk!=RK_LOCAL || base.r1>=pn || !sm.is_ptr(base.ty): return 0
+  param=base.r1
+ for i..pn: if i!=param && !_scalar(sm,sm.fparams[ps+i].ty): return 0
+ if method: return slot
+ for i..ce.ival:
+  if safety_util.arg_to_param(sm,call,i)!=param: continue
+  arg=ctx.cargs[ce.d+i].val
+  if arg==id || (ctx.exprs[arg].kind==EK_ADDROF && ctx.exprs[arg].a==id): return slot
+  break
+ 0
 
 // The loop reserves the container. A copied row keeps the dependencies of an indexed read.
 element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
@@ -9,7 +54,7 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
  place=sm.tys[ty].kind==tys.K_ARRAY || sm.vec_buf_elem(ty)!=NO
  own=expr_owners(sc,id,st)
  if place: collect_place_owners(sc,id,st,&own.b)
- // A scalar Vec/Buf pins its field. The copied number borrows nothing.
+ // Copying a numeric row does not borrow its vector. Pin only the field.
  if own.b.len==1:
   root,field=safety_index.index_slot(sc,st,id,true)
   if field!=0 && root==own.b[0]:
@@ -31,23 +76,23 @@ analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc b
  brk = state_new(0); has_brk = false; conv = false; sw = sc.warn_leaks
  // Revisit a loop that relied on a binding the back edge may change.
  proof=sc.dl.proof_uses
- cd=patterns.binding_dest(sc,cond,cc)
+ cd=patterns.binding_dest(sc,cond,cc); payloads=sc.match_own.len
  for iter..16:
   sc.warn_leaks = sw && iter == 0; ls = safety_defer.state_take_clone(sc, st)
-  v0e = v0e_in; v0pa = v0pa_in; v0o = own_new()
+  v0e = v0e_in; v0pa = v0pa_in; v0o = own_new(); take = false
   if cond != NO:
    if v0 != NO: v0pa = is_param_alias_expr(sc, &ls, cond)
    v0e = safety_expr.safety_expr(sc, cond, &ls, cd)
    // The false edge has evaluated the condition but never enters the binding.
    state_reset_copy(&post,&ls)
    if v0 != NO: v0o = expr_owners(sc, cond, &ls)
-   if cc { ok = sc.dl.br_kind; oky = sc.dl.br_key; sc.dl.br_kind = drop_live.AK_STMT; sc.dl.br_key = w_sid; safety.consume_place(sc, cond, &ls); sc.dl.br_kind = ok; sc.dl.br_key = oky }
+   if v0 != NO: take=patterns.take_cond(sc,&ls,cond,v0,cc,drop_live.AK_STMT,w_sid)
   elif v0 != NO && (v0o_in.b.len > 0 || v0o_in.a.len > 0): v0o = own_clone(v0o_in)
   if v0 != NO { state_bind(&ls, v0, v0e, v0pa, v0o); if w_ty != NO: safety_index.note_const_view(sc, v0, w_ty) }
   if v1 != NO: state_bind(&ls, v1, false, false, own_new())
   if flt != NO: _=safety_expr.safety_expr(sc, flt, &ls, drop_live.DEST_READ)
   mark = sc.cleanups.len
-  if v0 != NO && w_ty != NO: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
+  if take: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
   lcm = if in_ > 0: sc.cleanups.len else: mark
   sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
   // A false filter goes straight to the next element, bypassing the body.
@@ -60,6 +105,7 @@ analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc b
    else: _=state_union_chg(&ls,&ed.cont)
   checks = if cond!=NO && v0!=NO: in_ else: 0
   safety_defer.finish_iteration(sc,&ed,&brk,&has_brk,&ls,mark,is_,checks,&lfe)
+  sc.match_own.len=payloads
   chg = !ls.diverged && (_join(st,&ls,&sc.born,myl) || (iter==0 && proof!=sc.dl.proof_uses))
   safety_defer.state_put(sc, ls)
   if !chg { conv = true; break }

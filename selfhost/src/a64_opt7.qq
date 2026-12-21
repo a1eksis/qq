@@ -1,6 +1,6 @@
 /// Wave-8J+ AArch64 post-emit Pass 2: structural peepholes, branchless diamond/triangle
 /// collapse (`csel`/`csneg`/`csinc`/`csinv`), `madd`/`msub` fusion, and producer retargeting.
-import a64_asm.*; import a64_opt9
+import a64_asm.*; import a64_opt9; import a64_opt12
 
 _dead7(wp *word, tp *uint, tot, idx, r uint, ret_x1 bool) bool: peep_reg_dead(wp, tp, tot, idx, r, ret_x1) || a64_opt9.gpr_dead9(wp, tp, tot, idx + 1, r, ret_x1)
 _del7(wp *word, tp *uint, tot, moff, idx uint):
@@ -23,7 +23,7 @@ peep_mark_multi(wp *word, tp *uint, tot, nw uint):
  trust:
   for k..nw { tp[moff + k] = 0; tp[soff + k] = 0 }
   for i..tot:
-   w = wp[i] as uint; if w == 0 || (w & 0x18000000) != 0x10000000: continue
+   w = wp[i] as uint; if w == 0 || (w & 0x1c000000) != 0x14000000: continue
    u = tot
    if (w & 0x7c000000) == 0x14000000 { t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot: u = t as uint }
    elif (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 { t = (i as int) + (((((w >> 5) & 0x7ffff) << 45) as int) >> 45); if t >= 0 && (t as uint) < tot: u = t as uint }
@@ -72,7 +72,7 @@ _try_madd(wp *word, tp *uint, tot, moff, i, j, rd, rn, rm uint, ret_x1 bool) boo
 /// Pass 2: local structural peepholes, branchless select collapse, madd/msub, and producer retargeting.
 /// Returns bitmask: bit 0 = any edit, bit 1 = Rule 2e scaled-index fold fired (triggers post-Pass-2 CSE).
 peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
- res = 0; i = body; moff = nw * 4
+ res = 0; i = body; moff = nw * 4; n2e = 0
  trust:
   while i < tot:
    w1 = wp[i] as uint
@@ -84,7 +84,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
      if t >= 0 && (t as uint) < tot:
       tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }
       nx = i + 1; while nx < tot && wp[nx] == 0 { nx++ }
-      if tu == nx && !(has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0) { _del7(wp, tp, tot, moff, i); res |= 1 }
+      if tu == nx && !(has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0) { _del7(wp, tp, tot, moff, i); res |= 5 }
      i++; continue
     if (w1 & 0xff000010) == 0x54000000 || (w1 & 0x7e000000) == 0x34000000 || (w1 & 0x7e000000) == 0x36000000:
      is_tb = (w1 & 0x7e000000) == 0x36000000
@@ -104,7 +104,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
           inv = if is_bc: w1 ^ 1 else: w1 ^ 0x01000000
           wp[i] = (if is_tb: (inv & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5) else: (inv & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word
           wp[j] = 0; tp[nt >> 6] |= 1 << (nt & 63); tp[moff + (nt >> 6)] |= 1 << (nt & 63)
-          res |= 1; i = j + 1; continue
+          res |= 5; i = j + 1; continue
       // 2b2. `b.cc` 1-insn triangle (`if !cc: rd = op`) and diamond (`if !cc: a else: b`) -> csel/csneg/csinc/csinv
       if is_bc && j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
        ka, rda, ra = _cval(wp[j] as uint)
@@ -114,7 +114,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
          j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
          if tu == j2:
           cs = _mk_csel(ka, ra, 1, rda, rda, cc)
-          if cs != 0 { wp[i] = cs as word; wp[j] = 0; res |= 1; i = j + 1; continue }
+          if cs != 0 { wp[i] = cs as word; wp[j] = 0; res |= 5; i = j + 1; continue }
          elif !has_jtab && j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (((wp[j2] as uint) & 0xfc000000) == 0x14000000 || wp[j2] == 0xd65f03c0):
           j3 = j2 + 1; while j3 < tot && wp[j3] == 0 { j3++ }
           if tu == j3 && j3 < tot && (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0:
@@ -128,7 +128,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
             kb, rdb, rb = _cval(wp[j3] as uint)
             if kb != 0 && rdb == rda:
              cs = _mk_csel(ka, ra, kb, rb, rda, cc)
-             if cs != 0 { wp[i] = cs as word; wp[j] = 0; wp[j2] = 0; wp[j3] = 0; res |= 1; i = j3 + 1; continue }
+             if cs != 0 { wp[i] = cs as word; wp[j] = 0; wp[j2] = 0; wp[j3] = 0; res |= 5; i = j3 + 1; continue }
      i++; continue
    hi = w1 >> 24
    if hi >= 0x8a && ((0x0e06 >> (hi & 15)) & 1) != 0:
@@ -177,11 +177,12 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         u_idx[nu] = p; nu++; if is_ld && rt == rd { kld = true; break }; if is_ld && (rt == rn || rt == rm) { break }
        else:
         rwd = peep_rw_reg(w2, rd); if rwd == 2 { ok_e = false; break }; if rwd == 1 { kld = true; break }
-        if (rn != rd && (peep_rw_reg(w2, rn) == 1 || (peep_rw_reg(w2, rn) == 2 && ((w2 & 31) == rn || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rn))))) || (rm != rd && (peep_rw_reg(w2, rm) == 1 || (peep_rw_reg(w2, rm) == 2 && ((w2 & 31) == rm || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rm))))) { break }
+        rwn = if rn != rd: peep_rw_reg(w2, rn) else: 0; rwm = if rm != rd: peep_rw_reg(w2, rm) else: 0
+        if rwn == 1 || (rwn == 2 && ((w2 & 31) == rn || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rn))) || rwm == 1 || (rwm == 2 && ((w2 & 31) == rm || ((w2 & 0x3fc00000) == 0x29400000 && ((w2 >> 10) & 31) == rm))) { break }
        stp++; p++
       if ok_e && nu > 0 && (kld || _dead7(wp, tp, tot, u_idx[nu - 1], rd, ret_x1)):
        for q..nu { u = u_idx[q]; wu = wp[u] as uint; sz = wu >> 30; is_ld = (wu & 0x00400000) != 0; wp[u] = ((sz << 30) | (if is_ld: 0x38606800 else: 0x38206800) | (rm << 16) | ((if sh > 0: 1 else: 0) << 12) | (rn << 5) | (wu & 31)) as word }
-       _del7(wp, tp, tot, moff, i); res |= 3; i++; continue
+       _del7(wp, tp, tot, moff, i); n2e += nu; res |= if n2e >= 2: 3 else: 1; i++; continue
     // 2e2. `mul rd, rn, rm; [1 indep insn;] add/sub rd2, ra, rd` -> `madd/msub rd2, rn, rm, ra`
     elif hi == 0x9b && (w1 & 0xffe0fc00) == 0x9b007c00:
      rd = w1 & 31; rn = (w1 >> 5) & 31; rm = (w1 >> 16) & 31
@@ -229,7 +230,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd
         if bt >= 0 && (bt as uint) < tot && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && peep_reg_dead(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)):
          cc = ((w1 >> 12) & 15) ^ 1; if (w2 & 0x01000000) == 0 { cc ^= 1 }
-         wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue
+         wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 5; i = j + 1; continue
        if (w1 & 0xfffffc00) == 0x92407c00:
         rn = (w1 >> 5) & 31
         if rn < 31 && (w2 & 0xffe0ffe0) == 0x2a0003e0 && ((w2 >> 16) & 31) == rd && ((w2 & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)):
@@ -242,7 +243,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
          w3 = wp[k] as uint
          if (w3 & 0xffffefe0) == 0x9a9f07e0 || (w3 & 0xff00001e) == 0x54000000:
           k2 = k + 1; while k2 < tot && wp[k2] == 0 { k2++ }
-          if k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00c10) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
+          if k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00410) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
            if ((w1 & 0xfffffc00) == 0x92400000 || hi == 0x9a) && (w3 & 0xffffffe0) == 0x9a9f07e0 && (w3 & 31) == rd:
             wp[j] = 0; wp[k] = 0; res |= 1; if rd != 0 { i = k + 1; continue }
            elif hi != 0x9a:
@@ -256,7 +257,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
        k2 = j + 1; while k2 < tot && wp[k2] == 0 { k2++ }
        if k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00c10) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
         wp[j] = encode_tbz((w1 >> 5) & 31, (64 - ((w1 >> 16) & 63)) & 63, nd, (w2 & 1) != 0); _del7(wp, tp, tot, moff, i)
-        res |= 1; i = j + 1; continue
+        res |= 5; i = j + 1; continue
     elif hi == 0xf1 && (w1 & 0xfffffc1f) == 0xf100001f:
      rn = (w1 >> 5) & 31
      if rn < 31:
@@ -266,7 +267,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
        if k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00c10) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
         w2 = wp[j] as uint
         wp[j] = ((if (w2 & 1) != 0: 0xb5000000 else: 0xb4000000) | (w2 & 0x00ffffe0) | rn) as word; _del7(wp, tp, tot, moff, i)
-        res |= 1; i = j + 1; continue
+        res |= 5; i = j + 1; continue
    // 2g4. Narrowing `uxtb`/`uxth`/`mov w` before equal-or-narrower store when `rd` is dead
    elif (hi == 0x53 && ((w1 & 0xfffffc00) == 0x53001c00 || (w1 & 0xfffffc00) == 0x53003c00)) || (hi == 0x2a && (w1 & 0xffe0ffe0) == 0x2a0003e0):
     rd = w1 & 31
@@ -278,6 +279,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
       w2 = wp[j] as uint
       if (w2 & 31) == rd && (w2 >> 30) <= msz && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && _dead7(wp, tp, tot, j, rd, ret_x1):
        wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue
+   if hi == 0xd3 || (hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa2003e0) || (hi == 0xd2 && (w1 & 0xffffffe0) == 0xd2800000) { njx = a64_opt12.peep_p2_extra(wp, tp, tot, moff, i, w1, ret_x1); if njx != 0 { res |= 1; i = njx; continue } }
    // 2h/2i. Dead-mov/imm elim & backward ANY-REG producer retargeting from `mov rd, r` (gap 0..3)
    if hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa0003e0:
     rd = w1 & 31; r = (w1 >> 16) & 31
@@ -362,12 +364,12 @@ _try_alias_stmt(g *a64_gen.AGen, f tys.FnInfo, sid, rem_s, rem_n, out_s, out_n u
   if sm.ctx.exprs[ea].kind == ast.EK_IDENT && sm.einfo[ea].rk == tys.RK_LOCAL && a64_gen.is_sp_param(g, sm.einfo[ea].r1):
    src = if ei.rk == tys.RK_SLICE_PTR: g.sp_ptr[sm.einfo[ea].r1] else: g.sp_len[sm.einfo[ea].r1]
  elif ex.kind == ast.EK_IDENT && ei.rk == tys.RK_LOCAL && ei.r1 < f.par_n:
-  p = ei.r1; if !a64_gen.is_sp_param(g, p) && !a64_gen.is_ptr_param(g, p) && (g.loc_nopin[p] & 3) == 0 && !a64_chk.is_written(sm, f.body_s, f.body_n, p): src = p
+  p = ei.r1; if !a64_gen.is_sp_param(g, p) && !a64_gen.is_ptr_param(g, p) && (g.loc_nopin[p] & 3) == 0 && (g.sc_spb[p] & 64) == 0: src = p
  if src == ast.NO || (g.loc_nopin[src] & 3) != 0 || g.sc_s[src] == ast.NO: return
  lt = g.loc_ty[lid]; sct = g.loc_ty[src]
  if !a64_gen.is_scalar(sm, lt) || !a64_gen.is_scalar(sm, sct) || sm.is_float(lt) || sm.is_float(sct): return
  if lt != sct && !(a64_gen.ty_size_c(g, lt) == 8 && a64_gen.ty_size_c(g, sct) == 8): return
- if (rem_n > 0 && a64_chk.is_written(sm, rem_s, rem_n, lid)) || (out_n > 0 && a64_chk.is_written(sm, out_s, out_n, lid)): return
+ if (g.sc_spb[lid] & 64) != 0 && ((rem_n > 0 && a64_chk.is_written(sm, rem_s, rem_n, lid)) || (out_n > 0 && a64_chk.is_written(sm, out_s, out_n, lid))): return
  trust:
   for i..*an { if al[i] == lid: return }
   g.loc_wt[src] += g.loc_wt[lid]; if g.sc_e[lid] > g.sc_e[src]: g.sc_e[src] = g.sc_e[lid]
@@ -420,13 +422,13 @@ _eval_bpred(sm *tys.Sema, eid, xlid uint, m *uint, ops *uint, dep uint) bool use
   if _match_bop(sm, ex.b, xlid, &ork, &subk) { c = a64_opt.const_u64(sm, ex.c); if !c.ok || c.v > 255: return false; cv = c.v }
   elif _match_bop(sm, ex.c, xlid, &ork, &subk) { c = a64_opt.const_u64(sm, ex.b); if !c.ok || c.v > 255: return false; cv = c.v; op = if op == ast.BO_LT: ast.BO_GT elif op == ast.BO_LE: ast.BO_GE elif op == ast.BO_GT: ast.BO_LT elif op == ast.BO_GE: ast.BO_LE else: op }
   else: return false
-  trust { for q..4: m[q] = 0; for v..256 { if _cmp_u8(((v | ork) - subk) & 0xff, op, cv): m[v >> 6] |= 1 << (v & 63) } }
+  if ork == 0 && subk == 0 { a64_opt12.bmask_set_cmp(m, op, cv) } else { trust { for q..4: m[q] = 0; for v..256 { if _cmp_u8(((v | ork) - subk) & 0xff, op, cv): m[v >> 6] |= 1 << (v & 63) } } }
   *ops += 1; return true
  if k == ast.EK_CHAINED && ex.d == 2:
   v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]; op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
   if !_is_x_byte(sm, v1, xlid) || !_is_byte_ty(sm, sm.unify(sm.einfo[v0].ty, sm.einfo[v1].ty)) || !_is_byte_ty(sm, sm.unify(sm.einfo[v1].ty, sm.einfo[v2].ty)): return false
   c0 = a64_opt.const_u64(sm, v0); c2 = a64_opt.const_u64(sm, v2); if !c0.ok || !c2.ok || c0.v > 255 || c2.v > 255: return false
-  trust { for q..4: m[q] = 0; for v..256 { if _cmp_u8(c0.v, op0, v) && _cmp_u8(v, op1, c2.v): m[v >> 6] |= 1 << (v & 63) } }
+  if !a64_opt12.bmask_set_chained(m, c0.v, op0, op1, c2.v) { trust { for q..4: m[q] = 0; for v..256 { if _cmp_u8(c0.v, op0, v) && _cmp_u8(v, op1, c2.v): m[v >> 6] |= 1 << (v & 63) } } }
   *ops += 2; return true
  if k == ast.EK_IN && ex.c > 0 && _is_x_byte(sm, ex.a, xlid):
   trust { for q..4: m[q] = 0 }
@@ -465,8 +467,7 @@ try_br_char_mask(g *a64_gen.AGen, cond uint, on_true bool) bool uses alloc mem:
   xlid = _find_byte_lid(sm, cond); if xlid == ast.NO || !_eval_bpred(sm, cond, xlid, m.ptr, &ops, 0) || ops < 2: return false
  else: return false
  mn = 256; mx = 0; cnt = 0; cmn = 256; cmx = 0; ccnt = 0
- for v..256:
-  if (m[v >> 6] & (1 << (v & 63))) != 0 { if v < mn: mn = v; mx = v; cnt++ } else { if v < cmn: cmn = v; cmx = v; ccnt++ }
+ a64_opt12.bmask_stats(m.ptr, &mn, &mx, &cnt, &cmn, &cmx, &ccnt)
  if cnt == 0 || cnt == 256: return false
  ot = on_true; use_rng = false
  if cnt == mx - mn + 1 { use_rng = true } elif ccnt == cmx - cmn + 1 { ot = !ot; mn = cmn; mx = cmx; use_rng = true }
@@ -475,7 +476,7 @@ try_br_char_mask(g *a64_gen.AGen, cond uint, on_true bool) bool uses alloc mem:
  if use_rng:
   if mn == 0 { g.a.cmp_imm(cr, mx) } else { g.a.sub_imm(16, cr, mn); g.a.cmp_imm(16, mx - mn) }
   g.brs.push((g.a.reserve() << 10) | ((if ot: CC_LS else: CC_HI) << 5)); return true
- mask = 0; for b in mn..(mx + 1) { if (m[b >> 6] & (1 << (b & 63))) != 0: mask |= 1 << (b - mn) }
+ mask = a64_opt12.bmask_extract(m.ptr, mn)
  if mx <= 63 && mn > 0 && a64_opt3.imm_cost(m[0]) <= a64_opt3.imm_cost(mask) { mn = 0; mask = m[0] }
  ir = if mn == 0: cr else { g.a.sub_imm(16, cr, mn); 16 }
  g.a.cmp_imm(ir, mx - mn); j_no = ast.NO
@@ -490,10 +491,10 @@ scan_char_mask(g *a64_gen.AGen, cond uint) uint uses mem:
  elif ex.kind == ast.EK_BINARY && (ex.a == ast.BO_LAND || ex.a == ast.BO_LOR) { xlid = _find_byte_lid(sm, cond); if xlid == ast.NO || !_eval_bpred(sm, cond, xlid, m.ptr, &ops, 0) || ops < 2: return ast.NO }
  else: return ast.NO
  mn = 256; mx = 0; cnt = 0; cmn = 256; cmx = 0; ccnt = 0
- for v..256 { if (m[v >> 6] & (1 << (v & 63))) != 0 { if v < mn: mn = v; mx = v; cnt++ } else { if v < cmn: cmn = v; cmx = v; ccnt++ } }
+ a64_opt12.bmask_stats(m.ptr, &mn, &mx, &cnt, &cmn, &cmx, &ccnt)
  if cnt == 0 || cnt == 256 || cnt == mx - mn + 1 || ccnt == cmx - cmn + 1: return xlid
  if mx - mn > 63 { if cmx - cmn > 63: return ast.NO; mn = cmn; mx = cmx; for q..4: m[q] = ~m[q] }
- mask = 0; for b in mn..(mx + 1) { if (m[b >> 6] & (1 << (b & 63))) != 0: mask |= 1 << (b - mn) }
+ mask = a64_opt12.bmask_extract(m.ptr, mn)
  if mx <= 63 && mn > 0 && a64_opt3.imm_cost(m[0]) <= a64_opt3.imm_cost(mask) { mask = m[0] }
  if a64_opt3.imm_cost(mask) >= 2: a64_opt3.rec_hc(g, mask)
  xlid

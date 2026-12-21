@@ -352,6 +352,7 @@ impl Checker<'_> {
             match self.expr_res.get(&id) {
                 Some(ExprRes::ConstArray(_)) => return true,
                 Some(ExprRes::WithField(wn, ..)) => return sc.with_roots.get(wn).is_some_and(|w| w.is_const),
+                Some(ExprRes::Local(n)) if !sc.match_owners.is_empty() => return sc.lookup(n).is_some_and(|v| sc.match_owners.contains(&(v, true))),
                 _ => {}
             }
             match arena.get_expr(id).0 {
@@ -442,7 +443,7 @@ impl Checker<'_> {
         for &e in es { self.check_const_value(arena, e, elem_ty, sum, sc); }
     }
 
-    fn slot_readonly(sum: &SafetySummaries, f: FnId, slot: usize) -> bool {
+    pub(in super::super) fn slot_readonly(sum: &SafetySummaries, f: FnId, slot: usize) -> bool {
         slot < 64 && !sum.mutates_slot(f, slot) && !sum.closes_slot(f, slot) && !sum.stores_to_global(f, slot)
             && (sum.fn_ret_borrows[f.0 as usize] | sum.fn_ret_arena[f.0 as usize]) & (1u64 << slot) == 0
             && !sum.fn_stores_arg[f.0 as usize].iter().any(|row| row & (1u64 << slot) != 0)

@@ -1,6 +1,6 @@
 use crate::ast::{Expr, ExprId, GuardAction, MatchArm, Pattern, Stmt, StmtId};
 use crate::lexer::TokKind;
-use crate::span::Span;
+use crate::span::{Fix, Span};
 use crate::types::is_scalar_type_name;
 
 use super::{BLOCK_OPTS, FrameOpts, IF_BLOCK_OPTS, IF_VAL_OPTS, MATCH_OPTS, Parser, VAL_BLOCK_OPTS, is_upper_ident};
@@ -28,6 +28,13 @@ impl Parser<'_> {
 
     pub(super) fn parse_body(&mut self, opts: FrameOpts, next: impl FnMut(&mut Self) -> Option<StmtId>) -> Vec<StmtId> {
         if !self.enter_nest() { return Vec::new(); }
+        if self.at_brace_block(false) {
+            let colon = self.bump();
+            // Keep FLAG:{...} from becoming a FLAG{...} literal.
+            let sep = if colon.ws_before || self.cur().ws_before { "" } else { " " };
+            self.diags.error_fix("E017", colon.span, "remove `:` before `{ ... }` for a statement block",
+                Fix { line: 0, at: colon.span.start as usize, old: ":".into(), new: sep.into() });
+        }
         let body = self.with_flags(false, false, |p| p.parse_framed(opts, next));
         self.depth -= 1;
         body
@@ -39,9 +46,23 @@ impl Parser<'_> {
         let r = self.parse_stmt_inner(); self.depth -= 1; r
     }
 
+    // Keep grouped expressions and pointer access in `with` scopes, including `with(x)`.
+    fn stmt_kind(&self, i: usize) -> &TokKind {
+        let k = &self.peek(i).kind;
+        let TokKind::Ident(s) = k else { return k };
+        match (s.as_str(), &self.peek(i + 1).kind) {
+            ("use", TokKind::Ident(_)) if self.peek(i + 2).kind == TokKind::Eq || !self.starts_type_at(self.pos + i + 1) => &TokKind::Use,
+            ("with", TokKind::LBrack) if self.peek(i + 1).ws_before => &TokKind::With,
+            ("with", TokKind::LParen) if self.peek(i + 2).kind != TokKind::RParen => &TokKind::With,
+            ("with", TokKind::Amp | TokKind::Star) if !matches!(self.peek(i + 2).kind, TokKind::Int(_) | TokKind::Float(_) | TokKind::Char(_)) => &TokKind::With,
+            ("with", TokKind::Ident(_) | TokKind::If | TokKind::Match | TokKind::Trust | TokKind::LBrace) => &TokKind::With,
+            _ => k,
+        }
+    }
+
     fn parse_stmt_inner(&mut self) -> StmtId {
         let start = self.cur().span;
-        match &self.cur().kind {
+        match self.stmt_kind(0) {
             TokKind::Return => { self.bump(); let val = self.parse_opt_return_val(); self.stmt(Stmt::Return(val), start) }
             TokKind::Fail => { self.bump(); let (tag, _) = self.expect_ident("error tag"); self.stmt(Stmt::Fail(tag), start) }
             TokKind::Break => { self.bump(); self.stmt(Stmt::Break, start) }
@@ -54,13 +75,13 @@ impl Parser<'_> {
                 self.stmt(Stmt::Defer(body), start)
             }
             TokKind::Trust if !self.trust_has_expr_cont() => { self.bump(); let is_arena = self.eat_arena(); let body = self.parse_block(); self.stmt(Stmt::Trust { is_arena, body }, start) }
-            TokKind::With => { self.bump(); let e = self.parse_expr(); self.stmt(Stmt::With(e), start) }
+            TokKind::With => self.parse_expr_or_decl_stmt(start, true),
             TokKind::Use => { self.bump(); let (name, _) = self.expect_ident("variable name"); self.expect(&TokKind::Eq, "`=`"); let value = self.parse_assigned_value(); self.stmt(Stmt::UseBind { name, value }, start) }
             TokKind::If => self.parse_if(start),
             TokKind::While => self.parse_while(start),
             TokKind::For => self.parse_for(start),
             TokKind::Match => self.parse_match_in(start, false),
-            _ => self.parse_expr_or_decl_stmt(start),
+            _ => self.parse_expr_or_decl_stmt(start, false),
         }
     }
 
@@ -135,9 +156,10 @@ impl Parser<'_> {
         self.wrap_opt_else(cond, else_body, start)
     }
 
-    fn parse_expr_or_decl_stmt(&mut self, start: Span) -> StmtId {
+    fn parse_expr_or_decl_stmt(&mut self, start: Span, scoped: bool) -> StmtId {
         if let Some(sid) = self.try_parse_unpack(start) { return sid; }
-        if let Some(sid) = self.try_parse_typed_decl(start) { return sid; }
+        if let Some(sid) = self.try_parse_typed_decl(start, scoped) { return sid; }
+        if scoped { self.bump(); let e = self.parse_expr(); return self.stmt(Stmt::With(e), start); }
         let lhs = self.parse_expr();
         if self.eat(&TokKind::PlusPlus) { return self.stmt(Stmt::IncDec { target: lhs, inc: true }, start); }
         if self.eat(&TokKind::MinusMinus) { return self.stmt(Stmt::IncDec { target: lhs, inc: false }, start); }
@@ -177,49 +199,6 @@ impl Parser<'_> {
             return self.stmt(Stmt::Guard { cond: lhs, action }, start);
         }
         self.stmt(Stmt::Expr(lhs), start)
-    }
-
-    fn try_parse_unpack(&mut self, start: Span) -> Option<StmtId> {
-        if !self.at_ident() || self.peek(1).kind != TokKind::Comma { return None; }
-        let mark = self.save();
-        let mut names = Vec::new();
-        while self.at_ident() {
-            names.push(self.expect_ident("variable name").0);
-            if !self.eat(&TokKind::Comma) { break; }
-        }
-        if names.len() >= 2 && (self.eat(&TokKind::Eq) || self.eat(&TokKind::ColonEq)) {
-            let value = self.parse_assigned_value();
-            return Some(self.stmt(Stmt::Unpack { names, value }, start));
-        }
-        self.restore(mark);
-        None
-    }
-
-    /// Parses typed local declarations (`buf byte[4] = [1, 2, 3, 4]`, `x *T = ...`,
-    /// `x []u8`, `x ?[]u8`, `x mod.S = ...`, `x Vec<u64>`).
-    fn try_parse_typed_decl(&mut self, start: Span) -> Option<StmtId> {
-        let TokKind::Ident(s) = &self.cur().kind else { return None };
-        if !self.peek(1).ws_before {
-            return None;
-        }
-        let name = s.clone();
-        let star_spaced_rhs = self.peek(1).kind == TokKind::Star
-            && self.peek(2).ws_before
-            && self.peek(2).kind != TokKind::Const;
-        let mark = self.save();
-        self.bump();
-        if !self.starts_explicit_type() { self.restore(mark); return None; }
-        let ty = self.parse_type();
-        if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
-        if self.eat(&TokKind::Eq) {
-            let value = Some(self.parse_assigned_value());
-            return Some(self.stmt(Stmt::DeclVar { name, ty, value }, start));
-        }
-        if !star_spaced_rhs && self.at_stmt_end() {
-            return Some(self.stmt(Stmt::DeclVar { name, ty, value: None }, start));
-        }
-        self.restore(mark);
-        None
     }
 
     pub(super) fn at_clause_kw(&self, kw: &str, in_body: bool) -> bool {
@@ -369,12 +348,25 @@ impl Parser<'_> {
         self.stmt(Stmt::Match { scrut, arms }, start)
     }
 
-    fn at_match_brace_block(&self) -> bool {
+    // Outside match, records allow {} and ';'. ':=' can bind in if, and
+    // '>>=' can close nested type arguments before a shorthand field.
+    // After the first bare name, both tokens are assignments.
+    fn at_brace_block(&self, match_arm: bool) -> bool {
         if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
         let mut i = 2;
         while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Doc(_)) { i += 1; }
-        if matches!(self.peek(i).kind, TokKind::RBrace | TokKind::Return | TokKind::Break | TokKind::Continue
-            | TokKind::Fail | TokKind::Defer | TokKind::With | TokKind::Use | TokKind::While | TokKind::For) { return true; }
+        // Match arms allow a braced scope after ':'. A comma disambiguates a positional field.
+        if match_arm {
+            match self.stmt_kind(i) {
+                TokKind::With => return true,
+                TokKind::Use if self.peek(i + 2).kind == TokKind::Eq => return true,
+                _ => {}
+            }
+        } else if matches!(self.peek(i).kind, TokKind::Ident(_))
+            && matches!(self.peek(i + 1).kind, TokKind::ColonEq | TokKind::ShrEq) { return true; }
+        let stmt_only = |i| matches!(self.peek(i).kind, TokKind::Return | TokKind::Break | TokKind::Continue
+            | TokKind::Fail | TokKind::Defer | TokKind::While | TokKind::For);
+        if stmt_only(i) || (match_arm && self.peek(i).kind == TokKind::RBrace) { return true; }
         let mut depth = 0u32;
         loop {
             match self.peek(i).kind {
@@ -382,9 +374,13 @@ impl Parser<'_> {
                 TokKind::LBrace => depth += 1,
                 TokKind::RBrace if depth == 0 => return false,
                 TokKind::RBrace => depth -= 1,
-                TokKind::Semi | TokKind::ColonEq | TokKind::PlusPlus | TokKind::MinusMinus | TokKind::PlusEq
+                TokKind::Colon | TokKind::Catch if depth == 0 && !match_arm => return false,
+                TokKind::Semi | TokKind::Newline | TokKind::Doc(_)
+                    if depth == 0 && !match_arm && stmt_only(i + 1) => return true,
+                TokKind::Semi | TokKind::ColonEq | TokKind::ShrEq if depth == 0 && match_arm => return true,
+                TokKind::PlusPlus | TokKind::MinusMinus | TokKind::PlusEq
                 | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq | TokKind::PctEq | TokKind::AndEq
-                | TokKind::OrEq | TokKind::CaretEq | TokKind::ShlEq | TokKind::ShrEq | TokKind::QQEq if depth == 0 => return true,
+                | TokKind::OrEq | TokKind::CaretEq | TokKind::ShlEq | TokKind::QQEq if depth == 0 => return true,
                 _ => {}
             }
             i += 1;
@@ -400,7 +396,7 @@ impl Parser<'_> {
                 let s = self.parse_stmt(); self.set_val_end(pv); vec![s]
             }
         } else {
-            if self.at_match_brace_block() { self.bump(); }
+            if self.at_brace_block(true) { self.bump(); }
             self.parse_block_in(val_block, false)
         };
         MatchArm { pat, body, span: self.span_from(asp) }

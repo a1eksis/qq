@@ -195,10 +195,18 @@ impl Checker<'_> {
         matches!(self.types.get(t), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
     }
 
+    pub(super) fn scalar_storage(&self, id: ExprId) -> bool { self.numeric_storage(id, false) }
+
+    // Only iteration copies flat value records. A projection can still require cleanup.
+    pub(super) fn numeric_storage(&self, id: ExprId, rows: bool) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(_, ptr, elem)| !ptr && self.numeric_element(elem, rows))
+    }
+
     // An index pins pointer roots. A loop may also use a direct parameter
     // when inline_field proves it points to isolated numeric storage.
     pub(super) fn index_slot(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, iter: bool) -> Option<(VarId, usize)> {
-        if !self.scalar_storage(id) { return None; }
+        if !self.numeric_storage(id, iter) { return None; }
         match *self.expr_res.get(&id)? {
             ExprRes::SelfField(_, f) => Some((sc.self_vid?, f)),
             ExprRes::FieldAccess(_, f) => {
@@ -208,7 +216,7 @@ impl Checker<'_> {
                     return Some((v, f));
                 }
                 if !iter || !matches!(root, Some(ExprRes::Local(_))) { self.local_root_vid(arena, id, sc)?; }
-                self.inline_field(arena, id, sc, st)
+                self.inline_field(arena, id, sc, st, iter)
             }
             _ => None,
         }

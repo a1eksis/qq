@@ -1,6 +1,33 @@
 enum State: empty occupied dead
 
+State._address() const *State: self
+
+test "enum method receivers keep distinct storage":
+ a = State.empty._address()
+ b = State.occupied._address()
+ assert(*a == State.empty && *b == State.occupied)
+
 struct Point: x,y uint
+
+struct Options: use,with uint
+Point.use(use: uint) uint: use+y
+Point.with(with uint) uint: x+with
+
+_pick(use: Point) uint: use.x
+_scope_fields(p Point) uint { with(p); x+y }
+_first(use S) uint: S
+_pair(use,with uint) Options: Options{=use with}
+_arm(t bool, with,x uint) Options: match t { true: {with,x}, false: {x,with} }
+
+test "use and with work as names alongside implicit fields":
+ p=Point{2,3}
+ assert(_pick(use=p)==2 && _scope_fields(p)==5 && _first(S=9)==9)
+ opt=_pair(4,7)
+ assert(opt.use==4 && opt.with==7 && p.use(2)==5 && p.with(1)==3)
+ assert(_arm(true,2,8).use==2 && _arm(false,2,8).with==2)
+ with uint[2]=[4,9]
+ use=with[0]
+ assert(use==4)
 
 test "explicit field shorthand preserves positional literals":
  x=7; y=8
@@ -26,6 +53,15 @@ test "tuple = updates a parameter and shadows a field":
 test "tuple := updates a parameter and shadows a field":
  p=Point{4,5}
  assert(p._unpack(6,true)==5 && p.x==4 && p.y==5)
+
+test "tuple updates widen once and preserve optional layers":
+ n=0
+ x int=7; y uint=256; z f64=0.0
+ x,y,z,old=(-3 as i8,_step(&n) as byte,1.25 as f32,x)
+ assert(x==-3&&y==1&&z==1.25&&old==7&&n==1)
+ a ?uint=none; b ? ?uint=none
+ a,b:=(0,a)
+ assert((a ?? 9)==0&&b!=none&&(b ?? 1)==none)
 
 enum _Pair:
  empty
@@ -153,12 +189,15 @@ _map_pair(cb Fn(uint) uint uses alloc, mem, left, right uint) uint uses alloc:
 _add_default(cb Fn() uint uses io, mem uint=3) uint uses io:
  cb()+mem
 
+_map_x(cb Fn(uint) uint uses mem use point Point) uint uses mem: cb(x)
+
 test "closure effects stop before typed, grouped and defaulted parameters":
  s="ok"
  assert(_check_entry(|k,v| k=="error"&&v=="ok",err=&s))
  assert(_map_pair(|x| 2*x,4,5)==18)
  assert(_add_default(|| 7)==10)
  assert(_add_default(|| 7,mem=5)==12)
+ assert(_map_x(|v| v+1,Point{4,5})==5)
 
 enum _Record:
  Short(uint,byte)

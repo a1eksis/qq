@@ -15,12 +15,14 @@ python3 bench/test_roots.py --wasm
 QQ_STD=std ./bin/qq d -t wasm32 tests/qq/iteration.qq
 python3 bench/fix_edits.py --stage0 target/release/qqc
 python3 bench/safety_matrix.py --both --strict -j 1
+python3 bench/ownership_model.py
 python3 bench/diff_fuzz.py --batches 1 --jobs 1
 ```
 
 - `QQ_STD=std ./bin/qq run bench/fuzz.qq -- 100` runs 100 seeded standard library checks.
 - `safety_report.py` compares `qq safety --json` and the live `safety` request against `audit`, `check` and `verify`. Unknown and assumed obligations can remain after a successful check.
 - `cli_resources.py` builds a temporary C11 compiler with allocation counters and checks normal and error exits. Set `CC` to choose the compiler. It defaults to Clang.
+- `ownership_model.py` compares the exact order and count of cleanup events with an independent model of fallible operands, borrowed temporaries, tuple writes, discards and whole or partial replacement. It runs both interpreters, both C11 compilers, direct ARM64 and WebAssembly via Node.js. Use `--targets interp-s0,interp-sh` for a quick check on other hosts. The model covers these value transfers only. It makes no guarantees about aliases or concurrency.
 - Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js. Pass `--x64-runner .local/emu/bin/blink` to also run Linux x86-64 executables in debug and release modes.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` for arithmetic under emulation. Add `--runtime` if the runner supports file operations, inherited environment variables and launching child processes. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
@@ -42,7 +44,7 @@ node bench/agent_cost/score.cjs --test
 node bench/agent_cost/score.cjs < .local/attempts.jsonl
 ```
 
-The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `source_per_verified` divides all initial and repair tokens, including failed trials, by verified successes. It is `null` for zero successes. Report prompt, diagnostic, reasoning and billing data separately.
+The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported. For each tokenizer, `total` includes initial and repair tokens from both successful and failed trials. `source_per_verified` is `total / verified` or `null` for zero successes. Report prompt, diagnostic, reasoning and billing data separately.
 
 ## Performance
 

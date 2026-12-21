@@ -38,7 +38,7 @@ pub enum TokKind {
     Continue,
     Defer,
     Trust,
-    Use,
+    Use, // Contextual statement tags. Both words lex as identifiers.
     With,
     As,
     True,
@@ -159,8 +159,6 @@ pub(crate) fn keyword_or_ident(w: &str) -> TokKind {
         "continue" => TokKind::Continue,
         "defer" => TokKind::Defer,
         "trust" => TokKind::Trust,
-        "use" => TokKind::Use,
-        "with" => TokKind::With,
         "as" => TokKind::As,
         "true" => TokKind::True,
         "false" => TokKind::False,

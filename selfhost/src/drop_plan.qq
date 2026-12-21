@@ -131,11 +131,11 @@ structural(sm *Sema, ty uint) bool:
  cf = call_of(&sm.drops, ty)
  cf != NO && is_helper(sm, cf)
 
-_ensure(d *Drops, ty uint) uses alloc:
- while d.by_ty.len <= ty { d.by_ty.push(CL_UNKNOWN); d.call_fn.push(NO) }
-
 _set(d *Drops, ty uint, st byte, cf uint) uses alloc:
- _ensure(d, ty); d.by_ty[ty] = st; d.call_fn[ty] = cf
+ if ty >= d.by_ty.len:
+  d.by_ty.grow_fill(ty+1, CL_UNKNOWN)
+  d.call_fn.grow_fill(ty+1, NO)
+ d.by_ty[ty] = st; d.call_fn[ty] = cf
 
 _declared_recv(sm *Sema, rid uint) (byte, uint) uses alloc mem:
  kb byte[128]
@@ -229,16 +229,20 @@ _derive(fc *chk.FnCtx, ty uint, ch_pool *Vec<uint>, cs, cn uint, mat bool, fi, l
  fid = _new_helper(fc, ty, fi, ln, col, &calls)
  _set(d, ty, CL_CALL, fid)
 
+// Resolve children before deriving the enclosing cleanup. A first visit has no span.
+struct _Visit: ty, first, count uint
+
 _resolve(fc *chk.FnCtx, ty uint, mat bool, fi, ln, col uint) byte uses alloc mem io:
  if ty == NO || ty == T_ERR: return CL_TRIVIAL
  sm = fc.sm
  if ty < sm.drops.by_ty.len { st0 = sm.drops.by_ty[ty]; if st0 != CL_UNKNOWN && (!mat || st0 != CL_NEEDED): return st0 }
- use w_ty = vec.new<uint>(); use w_cs = vec.new<uint>(); use w_cn = vec.new<uint>(); use ch_pool = vec.new<uint>()
- w_ty.push(ty); w_cs.push(NO); w_cn.push(0)
- while w_ty.len > 0:
-  top = w_ty.len - 1; cur = w_ty[top]; cs = w_cs[top]; cn = w_cn[top]
-  w_ty.len = top; w_cs.len = top; w_cn.len = top
-  if cs != NO { _derive(fc, cur, &ch_pool, cs, cn, mat, fi, ln, col); continue }
+ work = vec.new<_Visit>(); ch_pool = vec.new<uint>()
+ work.push(_Visit{ty NO 0})
+ while true:
+  visit = work.pop() else break
+  cur = visit.ty
+  if cur == NO: continue
+  if visit.first != NO { _derive(fc, cur, &ch_pool, visit.first, visit.count, mat, fi, ln, col); continue }
   if cur < sm.drops.by_ty.len { st0 = sm.drops.by_ty[cur]; if st0 != CL_UNKNOWN && (!mat || st0 != CL_NEEDED): continue }
   st, cf = _declared_close(sm, cur)
   if st == CL_NEEDED && mat:
@@ -251,8 +255,8 @@ _resolve(fc *chk.FnCtx, ty uint, mat bool, fi, ln, col uint) byte uses alloc mem
   if st == CL_TRIVIAL:
    c0 = ch_pool.len; _push_children(sm, cur, &ch_pool); cn0 = ch_pool.len - c0
    if cn0 > 0:
-    w_ty.push(cur); w_cs.push(c0); w_cn.push(cn0)
-    for i..cn0 { w_ty.push(ch_pool[c0 + i]); w_cs.push(NO); w_cn.push(0) }
+    work.push(_Visit{cur c0 cn0})
+    for i..cn0: work.push(_Visit{ch_pool[c0+i] NO 0})
  if ty < sm.drops.by_ty.len: sm.drops.by_ty[ty] else: CL_TRIVIAL
 
 has_close(fc *chk.FnCtx, ty uint) bool uses alloc mem io:

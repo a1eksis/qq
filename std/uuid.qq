@@ -131,29 +131,41 @@ v5(ns Uuid, name const []byte) Uuid:
 /// Convenience `v5` overload accepting `str`.
 v5_str(ns Uuid, name str) Uuid: v5(ns, name)
 
-_hex_val(c byte) ?uint:
- if '0' <= c <= '9': (c - '0') as uint
- elif 'a' <= c <= 'f': (c - 'a' + 10) as uint
- elif 'A' <= c <= 'F': (c - 'A' + 10) as uint
- else: none
+const _ONES = 0x0101_0101_0101_0101
+
+_hex8(x uint) ?uint:
+ // XOR maps ASCII digits to 0..9 and case-folded letters A..F to 1..6.
+ // Adding (128 - k) sets bit 7 for lanes >= k without a carry across bytes.
+ n = (x & (_ONES * 127)) ^ (_ONES * '0')
+ a = (x & (_ONES * 0x5f)) ^ (_ONES * '@')
+ bad_digit = n + _ONES * (128 - 10)
+ bad_letter = (a + _ONES * (128 - 7)) | ~(a + _ONES * 127)
+ if ((x | (bad_digit & bad_letter)) & (_ONES << 7)) != 0: return none
+ // Add nine for each letter, then pack adjacent nibbles, bytes and halfwords.
+ v = (x & (_ONES * 15)) + ((x >> 6) & _ONES) * 9
+ v = (v | (v >> 4)) & 0x00ff_00ff_00ff_00ff
+ v = (v | (v >> 8)) & 0x0000_ffff_0000_ffff
+ (v | (v >> 16)) & 0xffff_ffff
 
 /// Parses canonical 36-char, compact 32-char, braced `{...}`, or `urn:uuid:...` UUID strings.
 parse(s str) ?Uuid:
  cur = s
- if cur.len >= 9 && str.eq_ignore_ascii(cur[..9], "urn:uuid:"):
-  cur = cur[9..]
- elif cur.len >= 2 && cur[0] == '{' && cur[cur.len - 1] == '}':
-  cur = cur[1..cur.len - 1]
+ if s.len >= 32 + 9 && str.eq_ignore_ascii(s[..9], "urn:uuid:"):
+  cur = s[9..]
+ elif s.len >= 32 + 2 && s[0] == '{' && s[s.len - 1] == '}':
+  cur = s[1..s.len - 1]
  hyph = cur.len == 36
  if !hyph && cur.len != 32: return none
  if hyph && (cur[8] != '-' || cur[13] != '-' || cur[18] != '-' || cur[23] != '-'): return none
- hi = 0; lo = 0; d = 0
- for i..cur.len:
-  if hyph && (i == 8 || i == 13 || i == 18 || i == 23): continue
-  v = _hex_val(cur[i])?
-  if d < 16: hi = (hi << 4) | v else: lo = (lo << 4) | v
-  d++
- if d != 32: return none
+ // Only the two middle groups of eight cross separators.
+ b =
+  if hyph: (bytes.read_u32_be(cur, 9) << 32) | bytes.read_u32_be(cur, 14)
+  else: bytes.read_u64_be(cur, 8)
+ c =
+  if hyph: (bytes.read_u32_be(cur, 19) << 32) | bytes.read_u32_be(cur, 24)
+  else: bytes.read_u64_be(cur, 16)
+ hi = (_hex8(bytes.read_u64_be(cur, 0))? << 32) | _hex8(b)?
+ lo = (_hex8(c)? << 32) | _hex8(bytes.read_u64_be(cur, cur.len - 8))?
  Uuid{=hi lo}
 
 _write_hex16(out []byte, pos uint, v uint, count uint):
@@ -262,7 +274,8 @@ test "uuid RFC 9562 v4, v5, v7, V7Clock monotonicity, bytes, and formatting":
  assert(cb.as_str() == "017f22e279b07cc398c4dc0c0c07398f")
 
 test "uuid multi-format parsing and malformed input rejection":
- want = parse("74738ff5-5367-5958-9aee-98fffdcd1876") else trap()
+ want = Uuid{0x7473_8ff5_5367_5958, 0x9aee_98ff_fdcd_1876}
+ assert((parse("74738ff5-5367-5958-9aee-98fffdcd1876") ?? nil()).eq(want))
  assert((parse("74738FF5-5367-5958-9AEE-98FFFDCD1876") ?? nil()).eq(want))
  assert((parse("74738ff5536759589aee98fffdcd1876") ?? nil()).eq(want))
  assert((parse("{74738ff5-5367-5958-9aee-98fffdcd1876}") ?? nil()).eq(want))
@@ -272,6 +285,7 @@ test "uuid multi-format parsing and malformed input rejection":
  for bad in [
   "", "74738ff5-5367-5958-9aee-98fffdcd187", "74738ff5-5367-5958-9aee-98fffdcd18760",
   "74738ff55-367-5958-9aee-98fffdcd1876", "74738ff5_5367_5958_9aee_98fffdcd1876",
+  "74738ff5-@367-5958-9aee-98fffdcd1876", "74738ff5-5367-595:-9aee-98fffdcd1876",
   "g4738ff5-5367-5958-9aee-98fffdcd1876", "74738ff5-5367-5958-9aee-98fffdcd187z",
   "{74738ff5-5367-5958-9aee-98fffdcd1876", "74738ff5-5367-5958-9aee-98fffdcd1876}",
   "urn:uuid:{74738ff5-5367-5958-9aee-98fffdcd1876}", " 74738ff5-5367-5958-9aee-98fffdcd1876",

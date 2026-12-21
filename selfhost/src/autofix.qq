@@ -34,25 +34,28 @@ _stage(edits *Vec<load.Edit>,path,before,after str):
   if edits[i].path.as_str()==path { edits[i].after.clear(); edits[i].after.push(after); return }
  edits.push(load.Edit{str.repeat(path,1) str.repeat(before,1) str.repeat(after,1)})
 
-struct Insert: at, kind, diag uint
+struct Mark: at, kind, diag uint
+
+Mark.end() uint: if kind==FX_REMOVE_COLON: at+1 else: at
 
 // Use original offsets so nested, grouped and multiline calls stay independent.
-collect_fix(ctx const *Ctx,fi uint,li const *sigs.LineIdx,i uint,marks *Vec<Insert>) bool uses alloc:
+collect_fix(ctx const *Ctx,fi uint,li const *sigs.LineIdx,i uint,marks *Vec<Mark>) bool uses alloc:
  raw=ctx.files[fi].src
  d=&ctx.diags[i]; p=d.fix_at; k=d.fix_kind
  if d.file!=fi||k==FX_NONE||p==0||p>raw.len: return false
- if k!=FX_ADD_TRY: marks.push(Insert{p k i})
+ if k==FX_REMOVE_COLON && (p==raw.len || raw[p]!=':'): return false
+ if k!=FX_ADD_TRY: marks.push(Mark{p k i})
  elif raw[p-1]!=')': return false
  elif p<raw.len&&raw[p]=='[':
   // Keep ordinary indexing distinct from checked indexing.
   if d.line==0||d.line>li.nlines||d.col==0: return false
   start=li.offs[d.line-1]+d.col-1
   if start>=p: return false
-  marks.push(Insert{start k i}); marks.push(Insert{p k i})
- else: marks.push(Insert{p k i})
+  marks.push(Mark{start k i}); marks.push(Mark{p k i})
+ else: marks.push(Mark{p k i})
  true
 
-_collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Insert>) uint:
+_collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Mark>) uint:
  n=0
  for i..ctx.diags.len:
   if collect_fix(ctx,fi,li,i,marks): n++
@@ -60,7 +63,7 @@ _collect(ctx const *Ctx,fi uint,li const *sigs.LineIdx,marks *Vec<Insert>) uint:
  if marks.len>1: marks.sort_by(|a,b| if a.at==b.at: (b.kind as int)-(a.kind as int) else: (a.at as int)-(b.at as int))
  n
 
-append_group(sb *Buf,ctx const *Ctx,v const []Insert) uses alloc:
+append_group(sb *Buf,ctx const *Ctx,v const []Mark) uses alloc:
  for i,mark in v:
   k=mark.kind; d=&ctx.diags[mark.diag]
   if k==FX_ADD_TRY:
@@ -77,8 +80,14 @@ append_group(sb *Buf,ctx const *Ctx,v const []Insert) uses alloc:
    else: sb.push_byte(' ')
   sb.push(d.fix_arg)
 
-// Emit non-overlapping byte insertions in descending order for direct replay.
-_preview(sb *Buf,ctx const *Ctx,fp str,v const []Insert):
+// A group may contain multiple insertions and one deletion at the same offset.
+_group_end(v const []Mark) uint:
+ p=v[0].at
+ for m in v: p max=m.end()
+ p
+
+// Emit non-overlapping byte ranges in descending order for direct replay.
+_preview(sb *Buf,ctx const *Ctx,fp str,v const []Mark):
  use ins=str.buf_new()
  end=v.len
  while end>0:
@@ -87,7 +96,7 @@ _preview(sb *Buf,ctx const *Ctx,fp str,v const []Insert):
   ins.clear(); append_group(&ins,ctx,v[j..end])
   if sb.len>0: sb.push_byte(',')
   sb.push("{\"file\":"); sigs.push_jstr(sb,fp); sb.push(",\"p\":[")
-  sb.push_u64(p); sb.push_byte(','); sb.push_u64(p)
+  sb.push_u64(p); sb.push_byte(','); sb.push_u64(_group_end(v[j..end]))
   sb.push("],\"s\":"); sigs.push_jstr(sb,ins.as_str()); sb.push_byte('}')
   end=j
 
@@ -117,7 +126,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
   if !is_exp && (!from_manifest || mroot.len == 0 || !pkg_cache.path_within(np, mroot)): continue
   raw=ctx.files[fi].src
   use li = sigs.build_lines(raw)
-  use marks=vec.new<Insert>()
+  use marks=vec.new<Mark>()
   fe=_collect(ctx,fi,&li,&marks)
   if fe>0:
    wok=true; v=marks[..]
@@ -131,7 +140,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
      if dry_run:
       while ln+1<li.nlines&&li.offs[ln+1]<=p: ln++
       if ob.len==0: pos=li.offs[ln]
-     ob.push(raw[pos..p]); append_group(&ob,ctx,v[j..k]); pos=p; j=k
+     ob.push(raw[pos..p]); append_group(&ob,ctx,v[j..k]); pos=_group_end(v[j..k]); j=k
      if dry_run:
       end=li.offs[ln]+sigs.get_line(raw,&li,ln+1).len
       if j==v.len||v[j].at>end:
@@ -151,7 +160,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
 
 _fix_str(sb *Buf, kind uint, arg str):
  sb.push(",\"fix\":\"")
- sb.push(if (kind in FX_ADD_EFF,FX_MORE_EFF): "add_eff:" elif kind==FX_ADD_ERR: "add_err:" elif kind==FX_ADD_VIEW: "add_view:" else: "add_try:")
+ sb.push(if (kind in FX_ADD_EFF,FX_MORE_EFF): "add_eff:" elif kind==FX_ADD_ERR: "add_err:" elif kind==FX_ADD_VIEW: "add_view:" elif kind==FX_REMOVE_COLON: "replace_colon:" else: "add_try:")
  sigs.push_json_esc(sb, arg); sb.push_byte('"')
 
 _diagnostic(ctx const *Ctx,d Diag,sb *Buf) uses alloc:

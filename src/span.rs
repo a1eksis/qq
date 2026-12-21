@@ -130,6 +130,7 @@ impl Level {
 
 #[derive(Debug, Clone)]
 pub struct Fix {
+    /// One-based line, or zero for the diagnostic line when parsing without a SourceMap.
     pub line: usize,
     pub at: usize,
     pub old: String,
@@ -212,7 +213,7 @@ impl DiagBag {
             }
             if let Some(ref fx) = d.fix {
                 let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", fx.old) };
-                out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", fx.line, fx.at, fx.new));
+                out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", if fx.line == 0 { line } else { fx.line }, fx.at, fx.new));
             }
         }
         out
@@ -265,7 +266,7 @@ impl DiagBag {
                 let at = fx.at;
                 let _ = write!(out,
                     ",\"fix\":{{\"line\":{},\"p\":[{at},{}],\"old\":\"{}\",\"new\":\"{}\"}}",
-                    fx.line, at + fx.old.len(),
+                    if fx.line == 0 { line } else { fx.line }, at + fx.old.len(),
                     json_esc(&fx.old),
                     json_esc(&fx.new)
                 );

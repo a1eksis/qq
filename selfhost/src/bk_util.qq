@@ -4,6 +4,11 @@ import ast.*; import tys.*
 
 struct OptU: ok bool, v uint
 
+// Lifetime of addressable storage tracked in ExprInfo.array_slot.
+ARRAY_FRAME = 1 as byte
+ARRAY_ARG = 2 as byte
+ARRAY_LOCAL = 3 as byte
+
 /// f32 is exactly representable in f64. Widen once when a value is reused by
 /// adjacent comparisons or membership tests, without re-evaluating the expression.
 cmp_ty(ty uint) uint: if ty == T_F32: T_F64 else: ty
@@ -65,15 +70,27 @@ inv_cmp(op uint) uint:
   BO_GT: BO_LE
   _: BO_LT
 
-/// Returns `NO` if `eid` denotes a stable lvalue address; otherwise returns the root rvalue `ExprId` whose storage must be pinned.
+// Walk inline field and index projections to their storage. Pointer and
+// slice projections borrow storage that already has a stable address.
+storage_root(sm *Sema, eid uint) uint:
+ while eid!=NO:
+  ex=&sm.ctx.exprs[eid]; ei=&sm.einfo[eid]
+  if ex.kind==EK_FIELD && ei.rk==RK_FIELD:
+   if ei.r3!=0: return NO
+   eid=ex.a
+  elif ex.kind==EK_INDEX && !ex.flag:
+   if sm.tys[sm.einfo[ex.a].ty].kind!=K_ARRAY: return NO
+   eid=ex.a
+  else: return eid
+ NO
+
 rval_root(sm *Sema, eid uint) uint:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ root=storage_root(sm,eid)
+ if root==NO: return NO
+ ei=&sm.einfo[root]
  if ei.rk in RK_LOCAL,RK_GLOBAL,RK_CONST_ARR,RK_SELF,RK_SELF_FIELD,RK_WITH_FIELD: return NO
- if ei.rk == RK_CAPTURE: return if ei.r2 == 0: NO else: eid
- if ex.kind == EK_DEREF: return NO
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD: return if ei.r3 != 0: NO else: rval_root(sm, ex.a)
- if ex.kind == EK_INDEX && !ex.flag: return if sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY: rval_root(sm, ex.a) else: NO
- eid
+ if (ei.rk==RK_CAPTURE && ei.r2==0) || sm.ctx.exprs[root].kind==EK_DEREF: return NO
+ root
 
 /// Returns `true` if scalar pattern `pid` matches via a 64-bit equality check against `want`; `false` for wild/range/str/tagged/impossible.
 is_tagged_pat(sm *Sema, sty uint, pi PatInfo) bool:

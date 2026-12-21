@@ -69,3 +69,54 @@ test "capturing closures read mutate nest generic method":
  assert(p == 11 && q == 24)
  msg = _apply_alloc(7, |n| f"val={n + k}")
  assert(msg.as_str() == "val=10")
+
+_block_word(c byte) (byte[3], uint):
+ a byte[3] = [c, 66, 67]
+ (a, 2)
+
+_block_views(take bool):
+ named str = "off"
+ projected ?str = none
+ selected ?*byte = none
+ matches Fn() bool = || false
+ if take:
+  data, n = _block_word(65)
+  named = data[..n]
+  local = _block_word(68).0
+  held str = local
+  matches = || held == "DBC"
+  selected = &_block_word(70).0[0]
+  projected = _block_word(88).0
+ if take:
+  first = selected else trap()
+  assert(*first == 70)
+  assert(named == "AB" && (projected ?? "") == "XBC" && matches())
+ else:
+  assert(named == "off" && !matches() && projected == none)
+
+test "views and captured locals survive an inner block":
+ _block_views(false)
+ _block_views(true)
+
+test "projected arrays keep their own backing after another call":
+ a str = _block_word(65).0
+ b ?str = _block_word(68).0
+ c = if true: _block_word(70).0 else: ""
+ d = [_block_word(72).0, ""]
+ _ = _block_word(88)
+ assert(a == "ABC" && (b ?? "") == "DBC" && c == "FBC" && d[0] == "HBC")
+
+struct BlockRow: data byte[3]
+BlockRow.text() str: self.data
+BlockRow.save(out *str): *out = data
+BlockRow.visit(f Fn(str) void): f(data)
+_block_row(c byte) (BlockRow, uint): (BlockRow{_block_word(c).0}, 2)
+
+test "views of projected method receivers survive a loop":
+ first = ""; second = ""; captured = ""
+ for c in "ADF":
+  if c == 'A': first = _block_row(c).0.text()[..2]
+  if c == 'D': _block_row(c).0.save(&second)
+  _block_row(c).0.visit(|s| { captured = s })
+ _ = _block_row(88)
+ assert(first == "AB" && second == "DBC" && captured == "FBC")

@@ -39,6 +39,8 @@ Pair<T>.read() T: val
 struct _Inner<T>: n T
 _Inner<T>.get() T: n
 tracked(cb Fn() uint uses div) uint: 0
+extern bridge(use: int, left, right byte, with uint) int
+batches(left, right: [3][]byte) uint: left.len + right.len
 test "hidden": assert(true)
 """)
     rows = run("find", "Box.pack", "--json")
@@ -48,8 +50,11 @@ test "hidden": assert(true)
     assert [rows[0]] == run("find", "a.BOX.pack", "view", "--json")
     assert rows[0]["line"] == 5 and rows[0]["sig"] == "Box.pack(x str) uint", rows[0]
     label = r'"雪 \"item\"\n"'
+    bridge = "extern bridge(use: int, left, right byte, with) int"
     for cmd in (("std", "a"), ("s", "a.qq"), ("sigs", "a.qq"), ("sigs", "--layout", "a.qq")):
-        assert "select<T>(cb Fn(T) T uses io, mem T, other T) T" in run(*cmd)
+        text = run(*cmd)
+        assert "select<T>(cb Fn(T) T uses io, mem T, other T) T" in text
+        assert bridge in text and "batches(left, right: [3][]byte) uint" in text, text
         fns = run(*cmd, "--json")["modules"][0]["fns"]
         defaults = {f["name"]: [p.get("default") for p in f.get("params", ())] for f in fns}
         assert defaults["Box.label"] == ["false", "0", label], defaults
@@ -60,6 +65,7 @@ test "hidden": assert(true)
     assert label in sig
     doc = run("doc", "--no-deps", "a.qq").splitlines()
     assert f"### `{sig}`" in doc, doc
+    assert f"### `{bridge}`" in doc, doc
     assert '### ```marker(s str = "`a` ``b``") str```' in doc and '### `Box.pack(x str) uint`' in doc, doc
     assert run("find", "hidden", "--json") == run("find", "pack", "absent", "--json") == []
     for args in ((), ("  ",), ("--all",)):
@@ -85,11 +91,20 @@ test "hidden": assert(true)
     assert all(f"{r['sig']}:{r['line']}" in sigs for r in real)
     assert run("find", "vec.Vec.push", "--json", std=std)[0]["name"] == "Vec.push"
     decimals = run("find", "parse decimal without allocation", "--json", std=std)
+    assert decimals and (decimals[0]["mod"], decimals[0]["name"]) == ("decimal", "parse")
     assert {"parse_u64", "parse_i64"} <= {r["name"] for r in decimals if r["mod"] == "str"}
-    assert any(r["name"] == "split_once" for r in run("find", "borrowed substring", "--json", std=std))
+    parts = run("find", "borrowed substring", "--json", std=std)
+    assert [(r["mod"], r["name"]) for r in parts[:2]] == [("str", "split_once"), ("str", "rsplit_once")]
     assert any("parse_u64(s str) uint!badint" in r["sig"] for r in decimals if r["mod"] == "str")
     exact = run("find", "allocation-free decimal parsing", "--json", std=std)
     assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)
+    for query, mod, name in (("stream compressed file", "gzip_enc", "encoder"),
+                             ("allocation-free chunks", "iter", "chunks"),
+                             ("borrowed windows", "iter", "windows"),
+                             ("cookie order", "cookies", "Reader.next"),
+                             ("cookie without allocation", "cookies", "get")):
+        hits = run("find", query, "--json", std=std)
+        assert hits and (hits[0]["mod"], hits[0]["name"]) == (mod, name), (query, hits)
     before = run("std", "--json")
     assert [r["name"] for r in before] == ["a", "z"]
     # Discover the whole SDK even when project roots are missing or broken.
@@ -156,10 +171,41 @@ test "hidden": assert(true)
         sdk.unlink()
         sdk.symlink_to(std, target_is_directory=True)
         assert same(query, "find Buf.push")["out"] == real
-        assert same(query, "find borrowed substring", "find parse decimal without allocation")["out"] == decimals
+        assert same(query, "find stream compressed file", "find borrowed substring",
+                    "find parse decimal without allocation")["out"] == decimals
     marked = root / "a`b`c.qq"
     marked.write_text("answer() uint: 7\n")
     assert run("doc", "--no-deps", marked, std=std).splitlines()[0] == r"# a\`b\`c"
+
+    # A bare [] can end a field group early or start an anonymous enum payload.
+    payload = wd / "payload.qq"
+    source = ("struct Chunks: use: []byte, with: []byte\n"
+              "enum Msg: One(data: []byte), Pair(a: []uint, b: []uint), End\n"
+              "struct Groups: a, b: [3][]byte, c: []byte[3], fixed byte[3]\n"
+              "enum Generic<T>: One(data: []T), Many(xs: [2][3][]T), End\n")
+    for flags in ((), ("--no-deps",)):
+        payload.write_text(source)
+        expected = run("sigs", "--layout", "--json", payload)
+        _, *rows = run("sigs", *flags, payload).splitlines()
+        assert "struct Chunks {use, with: []byte}" in rows, rows
+        assert "struct Groups {a, b: [3][]byte, c: []byte[3], fixed byte[3]}" in rows, rows
+        assert any("Many(xs: [2][3][]T)" in r for r in rows), rows
+        payload.write_text("\n".join(rows) + "\n")
+        assert run("sigs", "--layout", "--json", payload) == expected, rows
+
+    api = wd / "api.qq"
+    api.write_text("iface Task:\n run(use: [3][]byte, with uint) bool uses io\n reset()\n"
+                   "iface Empty {}\niface _Hidden: read() uint\n")
+    for cmd in (("sigs",), ("sigs", "--layout"), ("s", "--pub"), ("s", "--layout")):
+        task, empty = run(*cmd, "--json", api)["modules"][0]["ifaces"]
+        assert task["name"] == "Task" and empty["name"] == "Empty" and "methods" not in empty
+        call, reset = task["methods"]
+        assert call["name"] == "run" and call["ret"] == "bool" and reset["name"] == "reset"
+        assert call["params"] == [{"name": "use", "ty": "[3][]byte"}, {"name": "with", "ty": "uint"}]
+        assert call.get("uses", call.get("effects")) == ["io"]
+        if cmd[0] == "s":
+            assert [x["line"] for x in (task, call, reset, empty)] == [1, 2, 3, 4]
+    assert run("s", "--json", api)["modules"][0]["ifaces"][-1]["name"] == "_Hidden"
 
 
 if __name__ == "__main__":

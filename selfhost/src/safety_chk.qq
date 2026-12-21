@@ -3,34 +3,49 @@
 import ast.*; import safety_util.*; import tys.*
 struct ArmRes: ty uint, ca, div bool
 
+// Mark the producing temporary. For a named view the safety walk records
+// its local slot, skipping direct arguments that cannot outlive a call.
+pin_array(sm *Sema, id uint):
+ if id==NO || sm.einfo[id].ty==NO || sm.tys[sm.einfo[id].ty].kind!=K_ARRAY: return
+ root=bk_util.rval_root(sm,id)
+ if root==NO: sm.einfo[id].array_slot=bk_util.ARRAY_LOCAL
+ else: sm.einfo[root].array_slot=bk_util.ARRAY_FRAME
+
 const_disallowed_ty(sm *Sema, ty uint) bool:
  if ty == NO: return true
  t = sm.tys[ty]; k = t.kind
  !(k == K_INT || k == K_FLOAT || k == K_BOOL || k == K_STR || (k == K_ENUM && !sm.enums[t.a].is_tagged))
 
-block_has_const_arr(sm *Sema, s, n uint) bool:
- if n == 0: return false
- ctx = sm.ctx; ls = ctx.stmts[ctx.ids[s + n - 1]]; k = ls.kind
- if k == SK_EXPR: return ls.a < sm.einfo.len && sm.einfo[ls.a].is_const_arr
- if k == SK_TRUST: return block_has_const_arr(sm, ls.a, ls.b)
- if k == SK_IF:
-  d = ctx.ifs[ls.a]
-  if block_has_const_arr(sm, d.th_s, d.th_n) || block_has_const_arr(sm, d.eb_s, d.eb_n): return true
-  for i..d.el_n { el = ctx.elifs[d.el_s + i]; if block_has_const_arr(sm, el.b_s, el.b_n) { return true } }
-  return false
- if k == SK_MATCH:
-  for i..ls.c { ar = ctx.arms[ls.b + i]; if block_has_const_arr(sm, ar.b_s, ar.b_n) { return true } }
- false
+// A later arm may infer a view. Record every converted tail in that case.
+block_has_const_arr(sm *Sema,s,n uint,pin bool=false) bool:
+ if n==0: return false
+ st=sm.ctx.stmts[sm.ctx.ids[s+n-1]]
+ if st.kind==SK_EXPR:
+  if pin: pin_array(sm,st.a)
+  return st.a<sm.einfo.len && sm.einfo[st.a].is_const_arr
+ if st.kind==SK_TRUST: return block_has_const_arr(sm,st.a,st.b,pin)
+ if st.kind==SK_IF: return if_has_const_arr(sm,st.a,pin)
+ st.kind==SK_MATCH && match_has_const_arr(sm,st.b,st.c,pin)
 
-if_has_const_arr(sm *Sema, id uint) bool:
- d = sm.ctx.ifs[id]
- if block_has_const_arr(sm, d.th_s, d.th_n) || block_has_const_arr(sm, d.eb_s, d.eb_n): return true
- for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if block_has_const_arr(sm, el.b_s, el.b_n) { return true } }
- false
+if_has_const_arr(sm *Sema,id uint,pin bool=false) bool:
+ d=sm.ctx.ifs[id]
+ found=block_has_const_arr(sm,d.th_s,d.th_n,pin)
+ if found && !pin: return true
+ if block_has_const_arr(sm,d.eb_s,d.eb_n,pin): found=true
+ for i..d.el_n:
+  if found && !pin: return true
+  e=sm.ctx.elifs[d.el_s+i]
+  if block_has_const_arr(sm,e.b_s,e.b_n,pin): found=true
+ found
 
-match_has_const_arr(sm *Sema, a_s, a_n uint) bool:
- for i..a_n { ar = sm.ctx.arms[a_s + i]; if block_has_const_arr(sm, ar.b_s, ar.b_n) { return true } }
- false
+match_has_const_arr(sm *Sema,s,n uint,pin bool=false) bool:
+ found=false
+ for i..n:
+  ar=sm.ctx.arms[s+i]
+  if block_has_const_arr(sm,ar.b_s,ar.b_n,pin):
+   if !pin: return true
+   found=true
+ found
 
 check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc mem io:
  sm = fc.sm
@@ -115,10 +130,11 @@ check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col u
    msg = trust { pool.join3(&sm.ctx.sp, "catch arm must yield a value of type '", sm.fmt_ty(it), "' or diverge") }
    err_code(sm.ctx, "E116", ef, el, ec, msg)
   else: check_tail_compat(fc, bs, bn, at, it, ef, el, ec)
- block_has_const_arr(sm, bs, bn)
+ block_has_const_arr(sm, bs, bn, fc.report && need_val && sm.is_slice_like(sm.unwrap_opts(it)))
 
 check_arr_const(fc *chk.FnCtx, a_s, a_n, ety uint) uses alloc mem io:
  sm = fc.sm; ein = sm.unwrap_opts(ety)
+ if fc.report && sm.is_slice_like(ein) { for i..a_n: pin_array(sm,sm.ctx.ids[a_s+i]) }
  if !fc.report || fc.in_trust || (fc.decl_eff & EFF_MEM) != 0 || !sm.is_mut_slice(ein): return
  for i..a_n:
   el = sm.ctx.ids[a_s + i]

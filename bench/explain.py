@@ -55,6 +55,17 @@ def check(qq, qqc, wd):
             positions = [(i, j) for i, line in enumerate(decl.splitlines(), 1) for j, ch in enumerate(line, 1) if ch == "="]
             assert [(e["line"], e["col"]) for e in errors] == positions, errors
             assert all(e["code"] == "E014" and "default" in e["msg"] for e in errors), errors
+        preview = ("c", "--fix", "--dry-run", "--json", src.name)
+        src.write_text("f() uint: { return 7 }\n")
+        result = run(*preview, status=1, exe=exe)
+        assert result["errors"][0]["code"] == "E017" and "--dry-run" in answers["E017"]["action"], result
+        assert result["edits"] == [{"file": src.name, "p": [8, 9], "s": ""}], result
+        src.write_text("struct R: n uint\nf() R: {n=7}\n")
+        result = run(*preview, exe=exe)
+        assert result["ok"] and not result.get("edits"), result
+        src.write_text("f(): _=1; _=2\n")
+        result = run(*preview, status=1, exe=exe)
+        assert result["errors"][0]["code"] == "E017" and not result.get("edits"), result
         for decl in ("f(x=1,y uint): _=y", "f(x uint,y uint=x): _=y"):
             src.write_text(decl + "\n")
             err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]

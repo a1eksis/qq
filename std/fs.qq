@@ -98,8 +98,13 @@ size(path str) uint!io uses io:
 read_into(path str,out *str.Buf)!open|read uses io alloc:
  out.clear()
  f=open(path)?
- if out.cap==0:
-  sz=file_size(f.fd as uint)
+ f._read_to(out,whole=true)?
+
+File._read_to(out *str.Buf,whole bool)!read uses io alloc:
+ fd>=0 else read
+ // file_size reports the whole file even when a caller has consumed the prefix.
+ if whole && out.cap==0:
+  sz=file_size(fd as uint)
   if sz>0:
    cap=if (sz as uint)<67_108_864: (sz as uint)+1 else: 67_108_864
    out.reserve(cap)
@@ -107,21 +112,28 @@ read_into(path str,out *str.Buf)!open|read uses io alloc:
   if out.len<out.cap:
    // File.read checks the returned count before we expose the initialized prefix.
    trust:
-    n=f.read(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
+    n=read(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
     if n==0: return
     out.len+=n
   else:
    // Probe EOF without growing a full buffer or allocating for an empty file.
    tmp byte[4096]
-   n=f.read(tmp[..]) !read { out.clear(); fail read }
+   n=read(tmp[..]) !read { out.clear(); fail read }
    if n==0: return
    out.push(tmp[..n] as str)
 
+File._read_buf(whole bool) str.Buf!read uses io alloc:
+ b=str.buf_new()
+ _read_to(&b,whole)?
+ b
+
+/// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
+File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
+
 /// Streams an entire file (or pipe) into an owned `str.Buf`.
 read_buf(path str) str.Buf!open|read uses io alloc:
- b=str.buf_new()
- read_into(path,&b)?
- b
+ f=open(path)?
+ f._read_buf(whole=true)?
 
 _split_nul(raw str) vec.Vec<str> uses alloc:
  names=vec.new<str>(); i=0
@@ -371,13 +383,16 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  got=read_all(p)?
  assert(got=="hello world 123!")
  free(got.ptr as *byte)
- // Streaming File + runtime double-close guard.
+ // Streaming reads and writes, including a rejected handle.
  if true:
   fp=create(p)?
   assert(fp.write("ab")?==2)
   fp.write_all("cdef")?
   assert(fp.size()?==6)
  fneg=File{fd=-1}
+ failed=false
+ _=fneg.read_buf() !read { failed=true; str.buf_new() }
+ assert(failed)
  fa=open_append(p)?
  fa.write_all("!")?
  fr=open(p)?
@@ -385,6 +400,12 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  n=fr.read(buf[..])?
  assert(n==7&&(buf[..7] as str)=="abcdef!")
  assert(fr.read(buf[..])?==0)
+ tail=open(p)?
+ assert(tail.read(buf[..2])?==2)
+ rest=tail.read_buf()?
+ assert(rest.as_str()=="cdef!" && tail.read(buf[..])?==0)
+ end=tail.read_buf()?
+ assert(end.len==0 && end.cap==0)
  // Atomic replace + write_atomic_ex (custom mode/exec + dir/missing-parent rejection) + create_excl.
  write_atomic(p,"atomic-v2")?
  dup_ex=false; ex=create_excl(p) !open { dup_ex=true; File{fd=-1} }; assert(dup_ex)

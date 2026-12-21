@@ -114,6 +114,41 @@ f(b bool) uses mem:
         ("x=Leaf{1}\n send(if ok: Leaf{2} else: x,gate(ok)?)", 3183521),
         ("x=Leaf{9}\n send2(Leaf{1},x,gate(ok)?)", 31983591),
     ]),
+    _trials("tuple_update", [
+        # The underscore separates the failure trace from success. Both writes precede discards.
+        ("x ?Leaf=Leaf{1}\n _,x,x,_=(Leaf{2},Leaf{4},Leaf{gate(ok)?},Leaf{6})\n record(7)",
+         34218_3142675),
+        # A plain x keeps its lexical guard until commit. relay(x) transfers ownership earlier.
+        ("x=Leaf{1}\n y=Leaf{6}\n x,z,y=(Leaf{4},x,Leaf{gate(ok)?})\n record(7)",
+         34618_367154),
+        ("x=Leaf{1}\n y=Leaf{6}\n x,z,y=(Leaf{4},relay(x),Leaf{gate(ok)?})\n record(7)",
+         31468_367154),
+    ]),
+    _trials("borrow_field", [
+        ("n=peek(&Leaf{2}.n,gate(ok)?)\n record(n)", 328_327),
+        ("n=peek(&fresh().n,gate(ok)?)\n record(n)", 318_316),
+        ("x=Leaf{2}\n n=peek(&x.n,gate(ok)?)\n record(n)", 328_372),
+        ("n=read_item(&Leaf{2},gate(ok)?)\n record(n)", 328_327),
+        ("n=read_item(&fresh(),5)\n record(n)", 16_16),
+        ("finish(&Leaf{2})", 22),
+    ], """peek(p const *uint,n uint) uint: *p+n
+read_item(p const *Leaf,n uint) uint: p.n+n
+finish(p *Leaf) uses mem: p.close()
+"""),
+    _run("pending_borrow_identity", """mut seen=0
+struct Item: n uint
+Item.close() uses mem { seen=(&n) as uint; record(n) }
+read_addr(p const *Item) uint: (&p.n) as uint
+read_field(p const *uint) uint: p as uint
+make() Item: Item{3}
+main() uses mem:
+ a=read_addr(&Item{2})
+ assert(a!=0&&a==seen&&trace==2&&count==1)
+ b=read_addr(&make())
+ assert(b!=0&&b==seen&&trace==23&&count==2)
+ c=read_field(&Item{4}.n)
+ assert(c!=0&&c==seen&&trace==234&&count==3)
+"""),
     _trials("partial", [
         ("x=Pair{Leaf{1},gate(ok)?}\n record(x.n)", 318351),
         ("x=E.Pair(Leaf{1},gate(ok)?)\n record(5)", 318351),

@@ -39,7 +39,11 @@ hex_encode(s str,upper bool=false) str.Buf uses alloc:
  if s.len>0x3fff_ffff_ffff_ffff: return str.buf_with_cap(0x8000_0000_0000_0000)
  b=str.buf_with_cap(s.len<<1); hex_encode_into(s,&b,upper); b
 
-_hex_nib(c byte) uint: if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint else: 0xff
+_hex_nib(c byte) uint:
+ d=(c as uint)-'0'
+ if d<10: return d
+ a=((c as uint)|0x20)-'a'
+ if a<6: a+10 else: 0xff
 
 // Strictly decodes hexadecimal string `s` into `dst` (rejects odd length / non-hex; leaves `dst.len` unchanged).
 _unhex(s str,dst *str.Buf) bool uses alloc:
@@ -47,12 +51,13 @@ _unhex(s str,dst *str.Buf) bool uses alloc:
  if (n&1)!=0: return false
  if n==0: return true
  orig=dst.len; dst.reserve(n>>1)
- wbuf byte[2048]; i=0; bad=0
+ wbuf byte[128]; i=0; bad=0
+ width=wbuf.len*2
  m5f=0x5f5f_5f5f_5f5f_5f5f; m76=0x7676_7676_7676_7676; m79=0x7979_7979_7979_7979
- while i<=n&&n-i>=4096:
-  blk=s[i..i+4096]
-  if blk.len<4096: break
-  for k..256:
+ while n-i>=width:
+  blk=s[i..i+width]
+  if blk.len<width: break
+  for k..(width/16):
    j=k<<4; o=k<<3
    x=(blk[j] as uint)|((blk[j+1] as uint)<<8)|((blk[j+2] as uint)<<16)|((blk[j+3] as uint)<<24)|((blk[j+4] as uint)<<32)|((blk[j+5] as uint)<<40)|((blk[j+6] as uint)<<48)|((blk[j+7] as uint)<<56)
    t0=(x&0x7f7f_7f7f_7f7f_7f7f)^0x3030_3030_3030_3030; t1=(x&m5f)^0x4040_4040_4040_4040
@@ -67,14 +72,14 @@ _unhex(s str,dst *str.Buf) bool uses alloc:
    wbuf[o]=b0 as byte; wbuf[o+1]=(b0>>8) as byte; wbuf[o+2]=(b0>>16) as byte; wbuf[o+3]=(b0>>24) as byte
    wbuf[o+4]=b1 as byte; wbuf[o+5]=(b1>>8) as byte; wbuf[o+6]=(b1>>16) as byte; wbuf[o+7]=(b1>>24) as byte
   if (bad&0x8080_8080_8080_8080)!=0 { dst.truncate(orig); return false }
-  dst.push(wbuf[..] as str); i+=4096
- wp=0
- while i<n&&n-i>=2:
-  hi=_hex_nib(s[i]); lo=_hex_nib(s[i+1])
-  if ((hi|lo)&0x80)!=0 { dst.truncate(orig); return false }
-  if wp<2048 { wbuf[wp]=((hi<<4)|lo) as byte; wp++ }
-  i+=2
- if wp>0: dst.push(wbuf[..wp] as str)
+  dst.push(wbuf[..] as str); i+=width
+ tail=s[i..]
+ for k..(tail.len>>1):
+  j=k<<1
+  hi=_hex_nib(tail[j]); lo=_hex_nib(tail[j+1])
+  if (hi|lo)>15 { dst.truncate(orig); return false }
+  wbuf[k]=((hi<<4)|lo) as byte
+ if tail.len>0: dst.push(wbuf[..tail.len>>1] as str)
  true
 
 /// Decodes mixed-case hexadecimal. Rejects odd lengths and non-hex bytes.
@@ -309,7 +314,7 @@ test "hex case, strict rollback and odd chunk boundaries":
  lower=hex_encode(raw); upper=hex_encode(raw,true)
  assert(lower.as_str()=="00abcdff"&&upper.as_str()=="00ABCDFF")
  b=str.buf_new(); b.push("ok")
- for invalid in ["1","123z","00 ff","00\x00f"]:
+ for invalid in ["1","123z","00 ff","00\x00f","0:","0@","0G","0g","\xff1"]:
   hex_decode_into(invalid,&b) !bad_hex { assert(b.as_str()=="ok"); continue }
   trap()
  dec=HexDec{}
@@ -321,6 +326,21 @@ test "hex case, strict rollback and odd chunk boundaries":
  dec.write("f",&b)?
  dec.finish()?
  assert(b.as_str()=="ok\x00\xab\xcd\xff")
+
+test "hex rollback after full blocks preserves the pending nibble":
+ s=str.repeat("0aBcDeF1",64)
+ want=str.repeat("\x0a\xbc\xde\xf1",64)
+ b=hex_decode(s.as_str())?
+ assert(b.as_str()==want.as_str())
+ d=HexDec{}
+ d.write("a",&b)?
+ s.push("00:00")
+ failed=false
+ d.write(s.as_str(),&b) !bad_hex: failed=true
+ assert(failed&&b.as_str()==want.as_str())
+ d.write("B",&b)?
+ d.finish()?
+ assert(b.len==257&&b[256]==0xab)
 
 test "Base64 alphabets, padding and canonical trailing bits":
  raw="\xfb\xff"

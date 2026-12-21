@@ -107,6 +107,33 @@ main() uses mem:
  probe(false)
  assert(trace==213547367&&count==9)
 """),
+    _run("nested_spans", """struct Pair: x,y uint
+struct Row: v Pair, tag uint
+
+pack(a,b) uint: 10*a+b
+read(n uint) uint!missing:
+ if n==0: fail missing
+ n
+
+check<T>(p *T) uses alloc:
+ for i,f in T.fields:
+  x=f.get(p)
+  r=Row{tag=i v=Pair{y=pack(b=x a=pack(i,1)) x=x}}
+  assert(r.tag==i && r.v.x==x && r.v.y==10+100*i+x)
+  v=read(x) !missing: { read(0) !missing: 7 }
+  m=match i:
+   0: match v { 7: 9, _: 0 }
+   _: r.v.x
+  adjust=|a uint| {
+   add=|b uint| a+b
+   add(2)
+  }
+  assert(f"{f.name}={adjust(m)}"==(if i==0: "x=11" else: "y=6"))
+
+main() uses alloc:
+ p=Pair{0,4}
+ check(&p)
+"""),
     _run("types", """struct Box<T>: v T
 struct Foo: x uint,y bool
 copy<T>(p *T,q *T):

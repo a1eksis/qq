@@ -23,6 +23,8 @@ impl Lowerer<'_> {
         catch_err: bool,
     ) -> (Val, Option<Local>) {
         let c = self.c;
+        // Direct calls resolve here. In make()(x), the inner call's resolution
+        // belongs to the producer of the function.
         match c.expr_res.get(&call_id) {
             Some(ExprRes::TypeSize(v) | ExprRes::TypeAlign(v)) => return (Val::Scalar(self.const_u64(*v)), None),
             Some(ExprRes::Builtin(b)) => return (self.lower_builtin(*b, args, ret_ty).unwrap_or(Val::Void), None),
@@ -51,16 +53,6 @@ impl Lowerer<'_> {
             Some(ExprRes::IfaceCall { recv, iface, method }) => {
                 return (self.lower_iface_call(call_id, *recv, *iface, *method, args), None);
             }
-            _ => {}
-        }
-        match c.expr_res.get(&callee) {
-            Some(ExprRes::Fn(fid)) => return self.lower_user_call(call_id, *fid, None, args, catch_err),
-            Some(ExprRes::ExternFn(eid)) => return (self.lower_extern_call(call_id, *eid, args), None),
-            Some(ExprRes::EnumConstruct(eid, vidx)) => return (self.lower_enum_construct(*eid, *vidx, args), None),
-            Some(ExprRes::IfaceCall { recv, iface, method }) => {
-                return (self.lower_iface_call(call_id, *recv, *iface, *method, args), None);
-            }
-            Some(ExprRes::Builtin(b)) => return (self.lower_builtin(*b, args, ret_ty).unwrap_or(Val::Void), None),
             _ => {}
         }
         match c.types.get(c.ty_of(callee)) {

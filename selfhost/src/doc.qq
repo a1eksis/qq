@@ -65,7 +65,7 @@ _push_heading(sig str, sb *Buf):
  for _i..ticks: sb.push_byte('`')
  sb.push_byte('\n')
 
-format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str uses alloc mem io:
+format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) Buf uses alloc mem io:
  use dsp = pool.pool_new()
  use roots = if no_deps: source_path.roots(&dsp,root_files) else: map.str_new()
  est = sm.fns.len * 80 + sm.structs.len * 96 + 256
@@ -95,7 +95,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) str us
    if need_gap { sb.push_byte('\n'); need_gap = false }
    _push_heading(tmp.as_str(), &sb)
    if has_src && emit_doc_above(src, &li, dl.line, &sb): need_gap = true
- sm.ctx.sp.take(&sb)
+ sb
 
 // --- Fast AST-only trust scan, expr formatting, and `sigs --no-deps` ---
 
@@ -173,10 +173,10 @@ _literal_byte(sb *Buf,b,q byte):
  elif 32<=b<127: sb.push_byte(b)
  else { sb.push("\\x"); if b<16: sb.push_byte('0'); sb.push_hex(b as uint) }
 
-push_str_lit(s str, sb *Buf) uses alloc:
+push_str_lit(s str, sb *Buf, short_nul bool=true) uses alloc:
  sb.push_byte('"')
  utf8 = str.is_utf8(s)
- for b in s { if b == 0: sb.push("\\0") elif utf8 && b >= 128: sb.push_byte(b) else: _literal_byte(sb, b, '"') }
+ for b in s { if short_nul && b == 0: sb.push("\\0") elif utf8 && b >= 128: sb.push_byte(b) else: _literal_byte(sb, b, '"') }
  sb.push_byte('"')
 
 fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
@@ -186,11 +186,7 @@ fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
  elif k == EK_FLOAT: sb.push(ex.s)
  elif k == EK_BOOL: sb.push(if ex.flag: "true" else: "false")
  elif k == EK_CHAR { sb.push_byte('\''); _literal_byte(sb,ex.ival as byte,'\''); sb.push_byte('\'') }
- elif k == EK_STR:
-  sb.push_byte('"')
-  utf8=str.is_utf8(ex.s)
-  for b in ex.s { if utf8&&b>=128: sb.push_byte(b) else: _literal_byte(sb,b,'"') }
-  sb.push_byte('"')
+ elif k == EK_STR: push_str_lit(ex.s,sb,false)
  elif k == EK_NONE: sb.push("none")
  elif k == EK_IDENT: sb.push(ex.s)
  elif k == EK_DOTIDENT { sb.push_byte('.'); sb.push(ex.s) }
@@ -265,7 +261,7 @@ fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc:
   for i..dl.d:
    if i > 0: sb.push_byte(' ')
    v = ctx.variants[dl.c + i]; sb.push(v.name)
-   if v.f_n > 0 { sb.push_byte('('); for j..v.f_n { if j > 0: sb.push(", "); vf = ctx.fields[v.f_s + j]; sb.push(vf.name); sb.push_byte(' '); fmt_te_to(ctx, vf.ty, sb) }; sb.push_byte(')') }
+   if v.f_n > 0 { sb.push_byte('('); for j..v.f_n { if j > 0: sb.push(", "); vf = ctx.fields[v.f_s + j]; sb.push(vf.name); ast_field_type(ctx, vf.ty, sb) }; sb.push_byte(')') }
   return true
  elif k == DK_IFACE:
   sb.push("iface "); sb.push(dl.name)
@@ -286,21 +282,20 @@ _j_te(ctx *Ctx, tid uint, sb *Buf):
  // The type grammar emits only identifiers, numbers and fixed punctuation.
  sb.push_byte('"'); fmt_te_to(ctx,tid,sb); sb.push_byte('"')
 
-_j_expr(ctx *Ctx,id uint,sb *Buf):
- v=str.buf_with_cap(16)
- fmt_expr_to(ctx,id,0,&v)
- push_jstr(sb,v.as_str())
+_j_expr(ctx *Ctx,id uint,sb,tmp *Buf):
+ tmp.clear()
+ fmt_expr_to(ctx,id,0,tmp)
+ push_jstr(sb,tmp.as_str())
 
-j_param_end(ctx *Ctx,sb *Buf,use_fields bool,def_e uint) uses alloc:
+j_param_end(ctx *Ctx,sb,tmp *Buf,use_fields bool,def_e uint) uses alloc:
  if use_fields: sb.push(",\"use\":true")
- if def_e!=NO { sb.push(",\"default\":"); _j_expr(ctx,def_e,sb) }
+ if def_e!=NO { sb.push(",\"default\":"); _j_expr(ctx,def_e,sb,tmp) }
  sb.push_byte('}')
 
-_j_expr_arr(ctx *Ctx, key str, s, n uint, sb *Buf):
+_j_expr_arr(ctx *Ctx, key str, s, n uint, sb,tmp *Buf):
  if n == 0: return
  sb.push(",\""); sb.push(key); sb.push("\":[")
- eb = str.buf_with_cap(32)
- for i..n { if i > 0: sb.push_byte(','); eb.clear(); fmt_expr_to(ctx, ctx.ids[s + i], 0, &eb); push_jstr(sb, eb.as_str()) }
+ for i..n { if i > 0: sb.push_byte(','); _j_expr(ctx,ctx.ids[s+i],sb,tmp) }
  sb.push_byte(']')
 
 _j_params(ctx *Ctx,sb *Buf,ts,tn uint,us uint=0,un uint=0):
@@ -345,7 +340,43 @@ j_struct(ctx *Ctx,dl Decl,opts SigsOpts,sb *Buf) uses alloc:
  _j_fields(ctx,dl.c,dl.d,opts.only_pub,sb)
  jline(sb, dl.line, opts.lines); sb.push_byte('}')
 
-j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
+j_fparams(sm *tys.Sema, start, n, ret uint, sb,tmp *Buf) uses alloc mem:
+ if n > 0:
+  sb.push(",\"params\":[")
+  for i..n:
+   if i > 0: sb.push_byte(',')
+   p = sm.fparams[start + i]
+   sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(p.ty))
+   j_param_end(sm.ctx,sb,tmp,p.use_fields,if p.has_def: p.def_e else: NO)
+  sb.push_byte(']')
+ if ret != tys.T_VOID { sb.push(",\"ret\":"); push_jstr(sb, sm.fmt_ty(ret)) }
+
+// The struct pass records interface declarations in source order.
+j_ifaces(ctx *Ctx, mi uint, ids []uint, opts SigsOpts, sb,tmp *Buf, checked ?*tys.Sema=none) uses alloc mem:
+ opened = false
+ for id in ids:
+  dl = ctx.decls[id]; start = 0
+  if sm = checked:
+   iid = sm.iface_map.get(key_mi(&ctx.sp, mi, dl.name)) else continue
+   start = sm.ifaces[iid].im_s
+  j_open(sb, &opened, "ifaces"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
+  methods = false
+  for i..dl.b:
+   im = ctx.imethods[dl.a + i]
+   j_open(sb, &methods, "methods")
+   if sm = checked:
+    info = sm.imethods[start + i]
+    sb.push("{\"name\":"); push_jstr(sb, im.name)
+    j_fparams(sm, info.par_s, info.par_n, info.ret, sb, tmp); j_uses(sb, info.eff)
+    jline(sb, im.line, opts.lines); sb.push_byte('}')
+   else:
+    fd = FnDecl{name=im.name par_s=im.par_s par_n=im.par_n ret=im.ret eff_s=im.eff_s eff_n=im.eff_n line=im.line}
+    j_fn(ctx, fd, opts, sb, tmp)
+  if methods: sb.push_byte(']')
+  jline(sb, dl.line, opts.lines); sb.push_byte('}')
+ if opened: sb.push_byte(']')
+
+j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb,tmp *Buf) uses alloc:
  sb.push("{\"name\":\"")
  if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
  push_json_esc(sb, fd.name); sb.push_byte('"')
@@ -356,7 +387,7 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
    if i > 0: sb.push_byte(',')
    p = ctx.params[fd.par_s + i]
    sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); _j_te(ctx, p.ty, sb)
-   j_param_end(ctx,sb,p.use_fields,p.def_e)
+   j_param_end(ctx,sb,tmp,p.use_fields,p.def_e)
   sb.push_byte(']')
  if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
  if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
@@ -364,10 +395,11 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb *Buf) uses alloc:
  tm = scan_trust(ctx, fd.body_s, fd.body_n)
  if (tm & 1) != 0: sb.push(if (tm & 2) != 0: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
  if fd.eff_n > 0 { sb.push(",\"uses\":["); for i..fd.eff_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.eff_s + i]) }; sb.push_byte(']') }
- _j_expr_arr(ctx, "req", fd.req_s, fd.req_n, sb); _j_expr_arr(ctx, "ens", fd.ens_s, fd.ens_n, sb)
+ _j_expr_arr(ctx, "req", fd.req_s, fd.req_n, sb,tmp); _j_expr_arr(ctx, "ens", fd.ens_s, fd.ens_n, sb,tmp)
  jline(sb, fd.line, opts.lines); sb.push_byte('}')
 
 _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
+ tmp=str.buf_new()
  sb.push("{\"modules\":["); fm = true
  for mi..opts.limit(ctx.mods.len):
   if opts.no_std && is_std_mod(ctx, ctx.mods[mi]): continue
@@ -381,7 +413,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if dl.kind != DK_CONST || (opts.only_pub && is_priv(dl.name)): continue
    j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
    if dl.ty != NO { sb.push(",\"ty\":"); _j_te(ctx, dl.ty, sb) }
-   if _is_simple_val(ctx, dl.val) { sb.push(",\"val\":"); _j_expr(ctx,dl.val,sb) }
+   if _is_simple_val(ctx, dl.val) { sb.push(",\"val\":"); _j_expr(ctx,dl.val,sb,&tmp) }
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sc: sb.push_byte(']')
   for di..m.decl_n:
@@ -397,12 +429,15 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if dl.b!=0: templates.set(dl.name,m.decl_s+di)
    j_open(sb,&se,"enums"); j_enum(ctx,dl,opts,sb)
   if se: sb.push_byte(']')
+  use ifaces = vec.new<uint>()
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
+   if dl.kind == DK_IFACE && !(opts.only_pub && is_priv(dl.name)): ifaces.push(m.decl_s + di)
    if dl.kind != DK_STRUCT || (opts.only_pub && is_priv(dl.name)): continue
    if dl.b!=0: templates.set(dl.name,m.decl_s+di)
    j_open(sb,&ss,"structs"); j_struct(ctx,dl,opts,sb)
   if ss: sb.push_byte(']')
+  j_ifaces(ctx, mi, ifaces.as_slice(), opts, sb, &tmp)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_FN: continue
@@ -410,15 +445,15 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if skip_ast_fn(fd, opts.only_pub): continue
    if fd.recv.len>0&&fd.rtp_n==0:
     if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
-   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb)
+   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp)
   if sf: sb.push_byte(']')
   sb.push_byte('}')
  sb.push("]}\n")
 
 /// Fast AST-only signature formatter (no transitive dep loading, no type checking).
-format_sigs_ast(ctx *Ctx, opts SigsOpts) str uses alloc mem:
+format_sigs_ast(ctx *Ctx, opts SigsOpts) Buf uses alloc mem:
  sb = str.buf_with_cap(ctx.decls.len * 48 + 256)
- if opts.json { _fmt_ast_json(ctx, opts, &sb); return ctx.sp.take(&sb) }
+ if opts.json { _fmt_ast_json(ctx, opts, &sb); return sb }
  pref = shared_dir_prefix(ctx, opts)
  if pref.len > 0 { sb.push("# dir: "); sb.push(pref[..pref.len - 1]); sb.push_byte('\n') }
  for mi..opts.limit(ctx.mods.len):
@@ -435,7 +470,7 @@ format_sigs_ast(ctx *Ctx, opts SigsOpts) str uses alloc mem:
    fd = ctx.fndecls[dl.a]
    if skip_ast_fn(fd, opts.only_pub): continue
    fmt_ast_fn_to(ctx, fd, &sb); push_loc_p(ctx, &sb, fd.file, m.file, fd.line, opts.lines, pref); sb.push_byte('\n')
- ctx.sp.take(&sb)
+ sb
 
 /// Counts public types and functions/methods in AST module `mid`.
 count_pub_ast(ctx *Ctx, mid uint, ntypes, nfns *uint):

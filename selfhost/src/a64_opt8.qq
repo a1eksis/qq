@@ -64,7 +64,7 @@ _fp_dead8(wp *word, tp *uint, tot, start, d uint, has_imp bool) bool:
 
 _nzcv_read8(wp *word, tp *uint, k uint) bool:
  w = trust { wp[k] as uint }
- (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00c10) == 0xfa400000 || (w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0)
+ (w & 0xff000010) == 0x54000000 || (w & 0x7fe00800) == 0x1a800000 || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffe00410) == 0xfa400000 || (w == 0xd503201f && (trust { tp[k >> 6] } & (1 << (k & 63))) == 0)
 
 /// Rewrites `fsqrt + movz qNaN + fmov + fcmp + fcsel` into `fcmp #0.0; b.lt cold; fsqrt` + cold stub.
 peep_sqrt_cold(words *Vec<word>, tp *uint, sw, body, tot uint, ret_x1, has_imp bool) bool uses alloc:
@@ -239,7 +239,7 @@ writes_reg8(w, r uint) bool:
   if (w & 0x00400000) == 0 || (w & 0x04000000) != 0: return false
   if (w & 0x3fc00000) == 0x29400000 || (w & 0xffc00000) == 0xa9400000 || (w & 0xffc00000) == 0xa8c00000: return (w & 31) == r || ((w >> 10) & 31) == r
   return if (w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200c00) == 0x38000000: (w & 31) == r else: true
- if g5 == 8 || g5 == 9 || g5 == 5 || g5 == 13: return !((w & 0x7f80001f) == 0x7100001f || (w & 0x7f80001f) == 0x7200001f || (w & 0x7fe0fc1f) == 0x6b00001f || (w & 0xffe00c10) == 0xfa400000) && (w & 31) == r
+ if g5 == 8 || g5 == 9 || g5 == 5 || g5 == 13: return !((w & 0x7f80001f) == 0x7100001f || (w & 0x7f80001f) == 0x7200001f || (w & 0x7fe0fc1f) == 0x6b00001f || (w & 0xffe00410) == 0xfa400000) && (w & 31) == r
  if g5 == 7 || g5 == 15: return ((w & 0x7fbffc00) == 0x1e260000 || (w & 0x7fbefc00) == 0x1e380000) && (w & 31) == r
  true
 
@@ -426,10 +426,8 @@ try_inline_iter_reduce(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses al
 /// Loop-header dominated bounds-check elimination + straight-line leaf-loop multi-use 2-insn address CSE.
 peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, has_ind, ret_x1 bool) bool:
  if has_ind || tot > 1024: return false
- chg = false; nw = (tot + 63) >> 6; fn_used = 0
+ chg = false; nw = (tot + 63) >> 6; fm = 0; fm_ok = false
  trust:
-  for k in body..tot { wk = wp[k] as uint; if wk == 0 || wk == 0xd503201f || wk == 0xd65f03c0 || (wk & 0x1c000000) == 0x14000000: continue; for r in 10..16 { if peep_rw_reg(wk, r) != 0: fn_used |= 1 << r } }
-  fm = (~fn_used) & 0xfc00
   for br in body..tot:
    wb = wp[br] as uint; if (wb & 0xff00001f) != 0x54000003: continue
    tt = _br_tgt8(br, wb); if tt < (body as int) || (tt as uint) >= br: continue
@@ -454,6 +452,7 @@ peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, h
         for k in top..ci { wk = wp[k] as uint; if wk == 0 { continue }; if writes_reg8(wk, rl) { rl_ok = false; break }; if inc_k == ci && writes_reg8(wk, ri) { inc_k = k } }
         if rl_ok { for k in inc_k..ci { wk = wp[k] as uint; if (wk & 0x1c000000) == 0x14000000 { t2 = _br_tgt8(k, wk); if t2 >= (top as int) && (t2 as uint) < inc_k { rl_ok = false; break } } } }
         if rl_ok { for k in top..inc_k { if (wp[k] as uint) != wc { continue }; j = k + 1; while j < inc_k && wp[j] == 0: j++; if j >= inc_k || wp[j] != 0xd503201f || (tp[j >> 6] & (1 << (j & 63))) != 0 { continue }; k2 = j + 1; while k2 < tot && wp[k2] == 0: k2++; if k2 < tot && _nzcv_read8(wp, tp, k2) { continue }; for ti in st_tr..tr_n { tw = tr_p[ti]; if (tw >> 16) == sw + j && ((tw >> 5) & 31) == CC_HS { wp[k] = 0; wp[j] = 0; chg = true; break } } } }
+   if sl_ok && !fm_ok { fm_ok = true; fu = 0; for k in body..tot { wk = wp[k] as uint; if wk == 0 || wk == 0xd503201f || wk == 0xd65f03c0 || (wk & 0x1c000000) == 0x14000000: continue; for r in 10..16 { if (fu & (1 << r)) == 0 && peep_rw_reg(wk, r) != 0: fu |= 1 << r }; if fu == 0xfc00: break }; fm = (~fu) & 0xfc00 }
    if sl_ok && fm != 0:
     k = top
     while k < br && fm != 0:
@@ -483,7 +482,7 @@ peep_loop_opt(wp *word, tp *uint, tr_p *uint, sw, body, tot, st_tr, tr_n uint, h
      k = k3 + 1
  chg
 direct_unpack_expr(sm *Sema, sid uint) uint:
- st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; if si.var_id == NO || si.var_ty == NO || sm.tys[si.var_ty].kind != K_STRUCT || si.extra > 8 || drop_plan.unp_drops_of(sm, sid).1 != 0: return NO
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; if si.flag || si.var_id == NO || si.var_ty == NO || sm.tys[si.var_ty].kind != K_STRUCT || si.extra > 8 || drop_plan.unp_drops_of(sm, sid).1 != 0: return NO
  e = st.c; while sm.ctx.exprs[e].kind == EK_TRUST && sm.ctx.exprs[e].b == 1 && sm.ctx.stmts[sm.ctx.ids[sm.ctx.exprs[e].a]].kind == SK_EXPR { e = sm.ctx.stmts[sm.ctx.ids[sm.ctx.exprs[e].a]].a }
  ex = sm.ctx.exprs[e]; sti = sm.structs[sm.tys[si.var_ty].a]; if ex.kind != EK_STRUCT || ex.c != si.extra || ex.c != sti.f_n || sm.einfo[e].ord_n != ex.c || sm.einfo[e].ty != si.var_ty || drop_plan.has_temp(sm, e): return NO
  for j..si.extra { ul = sm.tids[si.var_id + j]; sf = sm.sfields[sti.f_s + j]; if !is_scalar(sm, sf.ty) || (ul != NO && (si.var2_id & (1 << j)) == 0): return NO }

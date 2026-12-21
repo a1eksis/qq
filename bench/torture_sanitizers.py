@@ -15,7 +15,7 @@ Runtime sanitizer environment:
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
 Suites covered:
-  1. stdlib   — All 52 adversarial stdlib torture cases imported from `bench/torture_stdlib.py`
+  1. stdlib   — All adversarial stdlib torture cases imported from `bench/torture_stdlib.py`
   2. examples — Runnable examples, the mix kernel and inline tests in examples/ and tests/qq/
   3. tests    — All `std/*.qq` inline `test "..."` harnesses
   4. oracle   — Stratified sample of accepted `bench/safety_oracle.py` programs across Waves 1-4
@@ -837,7 +837,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         _create_clang_wrapper(wrapper_dir, args.strict_warnings)
 
         if args.suite in ("all", "stdlib"):
-            print("\n[Suite 1/4: stdlib — 52 Adversarial Stdlib Torture Cases]", flush=True)
+            print("\n[Suite 1/4: stdlib — Adversarial Stdlib Torture Cases]", flush=True)
             all_results.extend(
                 run_suite_stdlib(compilers, workdir, args.timeout, args.strict_warnings, keep_dir, args.filter, args.verbose)
             )

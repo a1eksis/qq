@@ -231,12 +231,17 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
   if k < TK_QDOT: break
   tight = !t.ws
   match k:
-   TK_DOT:
+   TK_DOT | TK_QDOT:
     p.pos++
-    nm = if p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT: p.bump_str() elif p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_INT { idx = p.toks.ptr[p.pos].ival; p.pos++; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
-    id = p.ctx.exprs.len; if id == p.ctx.exprs.cap: p.ctx.exprs.reserve(1)
-    ep = &p.ctx.exprs.ptr[id]; ep.kind = EK_FIELD; ep.file = p.file; ep.line = ln; ep.col = col; ep.a = e; ep.b = 0; ep.c = 0; ep.d = 0; ep.s = nm; ep.ival = 0; ep.flag = false; ep.end = 0
-    p.ctx.exprs.len = id + 1; e = id
+    if k == TK_QDOT: e = _mk_e3(p, EK_TRY, ln, col, e, 0, 0)
+    member = if p.pos < p.toks.len: p.toks[p.pos].kind else: TK_EOF
+    nm = if member == TK_IDENT: p.bump_str()
+    elif member == TK_INT:
+     idx = p.toks[p.pos].ival
+     p.pos++
+     pool.join_u(&p.ctx.sp, "_", idx)
+    else: p.expect_member_id("field or method name")
+    e = _mk_es(p, EK_FIELD, ln, col, e, nm)
    TK_LPAREN:
     if !tight: break
     e = _parse_call(p, e, Span{}, ln, col)
@@ -253,10 +258,6 @@ _parse_postfix(p *Parser, skipped uint = 0) uint:
     e = nx
    TK_QUESTION:
     p.pos++; e = _mk_e3(p, EK_TRY, ln, col, e, 0, 0)
-   TK_QDOT:
-    p.pos++; e = _mk_e3(p, EK_TRY, ln, col, e, 0, 0)
-    nm = if p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT: p.bump_str() elif p.pos < p.toks.len && p.toks.ptr[p.pos].kind == TK_INT { idx = p.toks.ptr[p.pos].ival; p.pos++; pool.join_u(&p.ctx.sp, "_", idx) } else: p.expect_member_id("field or method name")
-    e = _mk_es(p, EK_FIELD, ln, col, e, nm)
    TK_QLBRACK:
     e = _parse_idx(p, e, true, ln, col)
    TK_BANG:
@@ -272,9 +273,8 @@ _can_have_ta(p *Parser, id uint) bool:
  ex.kind == EK_FIELD
 
 _is_type_expr(p *Parser, id uint) bool:
- ex = &p.ctx.exprs.ptr[id]; s = ex.s
- up = (s.len > 0 && 'A' <= s[0] <= 'Z') || (s.len > 1 && s[0] == '_' && 'A' <= s[1] <= 'Z')
- if !up: return false
+ ex = &p.ctx.exprs.ptr[id]
+ if !pool.is_upper(ex.s): return false
  if ex.kind == EK_IDENT: return true
  ex.kind == EK_FIELD && p.ctx.exprs.ptr[ex.a].kind == EK_IDENT
 
@@ -293,7 +293,7 @@ _try_gen_post(p *Parser, e, ln, col uint) uint:
   md = if ex.kind == EK_FIELD: p.ctx.exprs[ex.a].s else: ""
   te = add_te(p.ctx, TyExpr{kind=TE_GENERIC a=tas.s b=tas.n s=md s2=ex.s})
   return _parse_struct_lit(p, ln, col, te)
- if p.at(TK_DOT) && (p.peek_kind(1) in TK_IDENT, TK_WITH) && p.peek_kind(2) == TK_LPAREN:
+ if p.at(TK_DOT) && p.peek_kind(1) == TK_IDENT && p.peek_kind(2) == TK_LPAREN:
   p.bump()
   nm = p.expect_member_id("method name")
   cal = _mk_es(p, EK_FIELD, ln, col, e, nm)

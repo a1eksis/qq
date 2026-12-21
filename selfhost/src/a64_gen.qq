@@ -15,7 +15,7 @@ struct AGen:
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep, no_litpool bool
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
- loc_nopin, sc_spb, ty_sc, peep_b Vec<byte>
+ loc_nopin, sc_spb, ty_sc, peep_b, fn_inl Vec<byte>
  clean Vec<Cleanup>
  loops Vec<LoopCtx>
  sroa Vec<SroaLoc>
@@ -50,19 +50,18 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, no_lit
   glob_sz=0 init_pos=0 rt_used=0 cur_fn=NO sret_off=0 self_off=0 arg_sp_off=0 sret_reg=0 self_reg=0 tcur=0 tmax=0 tpin=0 tmp_base=NO fresh_lo=0 fresh_hi=0 n_saved=0 tco_pos=NO tco_acc_reg=0 esp=0 esp_lim=5 hc_n=0 leaf_mask=0 hwc_off=NO hwc_reg=0
   has_trap=false release=release unchecked=unchecked no_div_chk=false has_err=false frameless=false compact_sp=false used_fp=false bail_fp=false need_hwc=false is_raw=is_raw shared_ep=false no_litpool=no_litpool
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
-  loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb
+  loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb fn_inl=vec.zeros<byte>(sm.fns.len)
   clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() sroa=vec.with_cap<SroaLoc>(8)
-  brks=vec.new<uint>() cnts=vec.new<uint>() scr=vec.with_cap<uint>(64) brs=vec.with_cap<uint>(32) crc_stubs=vec.new<uint>() ep_patches=vec.with_cap<uint>(8) ep_brs=vec.with_cap<uint>(8) trap_brs=vec.with_cap<uint>(8)
+  brks=vec.new<uint>() cnts=vec.new<uint>() scr=vec.with_cap<uint>(64) brs=vec.with_cap<uint>(32) crc_stubs=vec.new<uint>() ep_patches=vec.with_cap<uint>(8) ep_brs=vec.with_cap<uint>(8) trap_brs=vec.with_cap<uint>(wcap >> 4)
   elid=vec.new<bool>()
  }
  g.ro.push_byte(0)
- if !unchecked && a64_chk.has_seq_idx(sm): g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, !release)
- else:
-  has_div = false
-  for ei..sm.ctx.exprs.len:
-   ex = &sm.ctx.exprs[ei]
-   if ex.kind == EK_BINARY && (ex.a == BO_DIV || ex.a == BO_REM) && sm.ctx.exprs[ex.c].kind != EK_INT { has_div = true; break }
-  if has_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, !release)
+ if !unchecked && release:
+  if a64_chk.has_seq_idx(sm): g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, false)
+  else:
+   has_div = false
+   for ei..sm.ctx.exprs.len { ex = &sm.ctx.exprs[ei]; if ex.kind == EK_BINARY && (ex.a == BO_DIV || ex.a == BO_REM) && sm.ctx.exprs[ex.c].kind != EK_INT { has_div = true; break } }
+   if has_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, false)
  goff = 0
  for gi..sm.globals.len:
   if !r.glob_live[gi] { g.glob_off.push(0); continue }
@@ -228,6 +227,13 @@ st_loc(g *AGen, rs, lid, ty uint) uses alloc:
  r = g.loc_reg[lid]
  if r != 0 { mov_norm(g, r, rs, ty); return }
  st_fp_scalar(g, rs, g.loc_off[lid], ty)
+store_unpack_field(g *AGen, lid, src, fr, to uint) uses alloc:
+ if fr == to && g.loc_reg[lid] != 0 { ld_fp_scalar(g, g.loc_reg[lid], src, fr); return }
+ // Add only the outer present tags. An optional source may itself be absent.
+ while fr != to && g.sm.is_opt(to) { to = g.sm.unwrap_opt(to); g.a.movz(1, 1, 0); st_fp_scalar(g, 1, g.loc_off[lid] + g.sm.ty_size(to), tys.T_U8) }
+ if is_scalar(g.sm, fr) { ld_fp_scalar(g, 0, src, fr); a64_expr.emit_cast_scalar(g, fr, to); st_loc(g, 0, lid, to) }
+ else: a64_opt4.emit_copy_fp_fp(g, g.loc_off[lid], src, g.sm.ty_size(fr))
+
 st_param_loc(g *AGen, rs, lid, ty uint) uses alloc { r = g.loc_reg[lid]; if r != 0: g.a.mov_reg(r, rs) else: st_fp_scalar(g, rs, g.loc_off[lid], ty) }
 set_drop_flag(g *AGen, fl uint, val byte) uses alloc { if fl != NO { g.a.movz(17, val as uint, 0); st_fp_scalar(g, 17, g.loc_off[fl], tys.T_BOOL) } }
 emit_expr_acts(g *AGen, eid uint) uses alloc { s, n = drop_plan.expr_acts(g.sm, eid); for i..n { a = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, a.flag_lid, a.val) } }
@@ -381,7 +387,7 @@ _emit_fn(g *AGen, fid uint) uint:
   if g.tco_pos != NO { g.a.align16(); g.tco_pos = g.a.pos() }
   a64_stmt.emit_fn_body_off(g, fid, pre_skip); a64_opt4.flush_epilog(g)
   if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
-  rx1 = f.fallible || is_ropt(g, f.ret); iam = (if nslots_in >= 8: 0xff else: (1 << nslots_in) - 1) | (if g.no_litpool: 256 else: 0)
+  rx1 = f.fallible || is_ropt(g, f.ret); iam = (if nslots_in >= 8: 0xff else: (1 << nslots_in) - 1) | (if g.no_litpool: 256 else: 0) | (if g.frameless || g.compact_sp: 512 else: 0) | (if g.release: 1024 else: 0)
   if g.frameless:
    if g.tmax == base_sz && !g.used_fp && a64_opt2.frameless_ok(&g.a, sw, sf) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
    try_csp = g.tmax == base_sz && !g.used_fp

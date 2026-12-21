@@ -175,6 +175,24 @@ fn closed_stdout_preserves_status_and_stderr() {
 }
 
 #[test]
+fn interpreter_preserves_output_bytes() {
+    let dir = TempDir::new("interp_bytes");
+    dir.write("main.qq", r#"import std/io
+main() uses io:
+ io.print("\xc3")
+ io.println("\xa9\x00\xff")
+ io.eprint("\x80")
+ io.eprintln("end")
+"#);
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc")).current_dir(&dir.0)
+        .env("QQ_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"))
+        .args(["run", "-t", "interp", "main.qq"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\xc3\xa9\x00\xff\n");
+    assert_eq!(result.stderr, b"\x80end\n");
+}
+
+#[test]
 fn interpreter_preserves_explicit_exit_status() {
     let dir = TempDir::new("interp_exit");
     for (source, status) in [

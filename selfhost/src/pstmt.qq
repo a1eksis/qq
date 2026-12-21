@@ -43,6 +43,9 @@ _parse_body(p *Parser, mode uint, vb, ib bool) Span uses alloc mem io:
  else: p.depth++
  pc = p.in_arg; pa = p.stop_as; p.in_arg = false; p.stop_as = false
  im = p.sc.ids.len; started = mode == 0; tl = p.toks.len
+ if phead.at_brace_block(p, false):
+  t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
+  err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
  fr = p.open_frame(1, "expected indented block", vb, ib); fk = fr.kind
  if fk == 2 || fk == 1:
   while true:
@@ -82,8 +85,9 @@ parse_stmt(p *Parser) uint uses alloc mem io:
  if p.pending_eq || p.pos >= p.toks.len:
   r = _parse_expr_stmt(p, p.cur_line(), p.cur_col())
  else:
-  t0 = &p.toks.ptr[p.pos]; k = t0.kind; ln = t0.line; col = t0.col
-  if k == TK_IDENT: r = _parse_expr_stmt(p, ln, col)
+  k = phead.stmt_kind(p, 0)
+  t0 = &p.toks.ptr[p.pos]; ln = t0.line; col = t0.col
+  if k == TK_IDENT || k == TK_WITH: r = _parse_expr_stmt(p, ln, col, k == TK_WITH)
   else:
    r = match k:
     TK_RETURN:
@@ -108,8 +112,6 @@ parse_stmt(p *Parser) uint uses alloc mem io:
      p.pos++
      bd = if p.at(TK_LBRACE) || p.at(TK_COLON): parse_block(p) else { pv = p.val_end; p.val_end = 0; one = parse_stmt(p); p.val_end = pv; p.one_id(one) }
      _mk_s(p, SK_DEFER, ln, col, bd.s, bd.n, 0)
-    TK_WITH:
-     p.pos++; we = pexpr.parse_expr(p); _mk_s(p, SK_WITH, ln, col, we, 0, 0)
     TK_USE:
      p.pos++; nm = p.expect_id("variable name"); _=p.expect(TK_EQ, "`=`"); bv = _assigned_value(p)
      _mk_ss(p, SK_USE, ln, col, bv, 0, nm)
@@ -124,13 +126,6 @@ _guard_else(p *Parser) bool:
  if !p.at(TK_ELSE): return false
  k = p.peek_kind(1)
  k != TK_COLON && !(p.in_inline_if && k == TK_LBRACE) && p.eat(TK_ELSE)
-
-_at_val_tail(p *Parser) bool:
- if p.val_end == 0: return false
- if p.val_end == 3: return true
- i = 0; k = p.peek_kind(0)
- while k == TK_NL || k == TK_SEMI || k == TK_DOC { i++; k = p.peek_kind(i) }
- if p.val_end == 1: k == TK_RBRACE || k == TK_EOF else: k == TK_DEDENT || k == TK_EOF
 
 _if_terms(p *Parser, id uint) bool:
  d = p.ctx.ifs[id]
@@ -237,11 +232,12 @@ _assigned_value(p *Parser) uint uses alloc mem io:
   p.recover_indent()
  v
 
-_parse_expr_stmt(p *Parser, ln, col uint) uint:
+_parse_expr_stmt(p *Parser, ln, col uint, scoped bool=false) uint:
  if !p.pending_eq && p.pos + 1 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT:
   t1 = &p.toks.ptr[p.pos + 1]
   if t1.kind == TK_COMMA { up = _try_unpack(p, ln, col); if up != NO: return up }
-  elif t1.ws && !p.pending_gt && p.starts_ty_at(p.pos + 1) { td = _try_typed_decl(p, ln, col); if td != NO: return td }
+  elif t1.ws && !p.pending_gt && p.starts_ty_at(p.pos + 1) { td = _try_typed_decl(p, ln, col, scoped); if td != NO: return td }
+  if scoped { p.pos++; we = pexpr.parse_expr(p); return _mk_s(p, SK_WITH, ln, col, we, 0, 0) }
  lhs = pexpr.parse_expr(p)
  if p.pending_eq:
   p.pending_eq = false; bv = _assigned_value(p)
@@ -265,7 +261,7 @@ _parse_expr_stmt(p *Parser, ln, col uint) uint:
   et = p.cur()
   if p.at(TK_LBRACE):
    bd = parse_block(p)
-   if _at_val_tail(p):
+   if p.at_val_tail():
     if bd.n == 0: err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block cannot be empty")
     we = _wrap_opt_else(p, lhs, bd); return _mk_s(p, SK_EXPR, ln, col, we, 0, 0)
    if !_blk_terms(p, bd.s, bd.n): err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block must exit via return, fail, break, or continue")
@@ -274,7 +270,7 @@ _parse_expr_stmt(p *Parser, ln, col uint) uint:
   tr = _try_else_trap(p)
   if tr != NO:
    eb = p.one_id(tr)
-   if _at_val_tail(p) { we = _wrap_opt_else(p, lhs, eb); return _mk_s(p, SK_EXPR, ln, col, we, 0, 0) }
+   if p.at_val_tail() { we = _wrap_opt_else(p, lhs, eb); return _mk_s(p, SK_EXPR, ln, col, we, 0, 0) }
    id = p.ctx.ifs.len; p.ctx.ifs.push(IfData{cond=lhs eb_s=eb.s eb_n=eb.n})
    return _mk_s(p, SK_IF, ln, col, id, 0, 0)
   st = mk_s(SK_GUARD, p.file, ln, col); st.a = lhs; st.c = NO
@@ -282,7 +278,7 @@ _parse_expr_stmt(p *Parser, ln, col uint) uint:
   elif p.eat(TK_BREAK): st.b = GK_BREAK
   elif p.eat(TK_CONTINUE): st.b = GK_CONT
   else { _=p.eat(TK_FAIL); st.b = GK_FAIL; st.s = p.expect_id("error tag") }
-  if _at_val_tail(p):
+  if p.at_val_tail():
    ex_s = mk_s(if st.b == GK_RETURN: SK_RETURN elif st.b == GK_BREAK: SK_BREAK elif st.b == GK_CONT: SK_CONT else: SK_FAIL, p.file, et.line, et.col)
    ex_s.a = st.c; ex_s.s = st.s; eb = p.one_id(add_s(p.ctx, ex_s))
    we = _wrap_opt_else(p, lhs, eb); return _mk_s(p, SK_EXPR, ln, col, we, 0, 0)
@@ -303,7 +299,7 @@ _try_unpack(p *Parser, ln, col uint) uint:
  st = mk_s(SK_UNPACK, p.file, ln, col); st.a = sp.s; st.b = sp.n; st.c = rhs
  add_s(p.ctx, st)
 
-_try_typed_decl(p *Parser, ln, col uint) uint:
+_try_typed_decl(p *Parser, ln, col uint, scoped bool) uint:
  k1 = p.toks.ptr[p.pos + 1].kind
  star_sp = k1 == TK_STAR && p.pos + 2 < p.toks.len && p.toks.ptr[p.pos + 2].ws && p.toks.ptr[p.pos + 2].kind != TK_CONST
  mk = p.save(); p.ctx.silent = true
@@ -313,7 +309,7 @@ _try_typed_decl(p *Parser, ln, col uint) uint:
   p.ctx.silent = mk.silent
   val = _assigned_value(p)
   return _mk_ss(p, SK_DECL, ln, col, ty, val, nm)
- if !star_sp && p.at_stmt_end():
+ if !scoped && !star_sp && p.at_stmt_end():
   p.ctx.silent = mk.silent
   return _mk_ss(p, SK_DECL, ln, col, ty, NO, nm)
  p.restore(mk)
@@ -420,22 +416,6 @@ parse_match(p *Parser, ln, col uint, val_block bool = false) uint uses alloc mem
  mp = parse_match_parts(p, val_block)
  _mk_s(p, SK_MATCH, ln, col, mp.scrut, mp.s, mp.n)
 
-_at_match_brace_block(p *Parser) bool:
- if !p.at(TK_COLON) || p.peek_kind(1) != TK_LBRACE: return false
- i = 2; k = p.peek_kind(i)
- while k == TK_NL || k == TK_SEMI || k == TK_DOC { i++; k = p.peek_kind(i) }
- if k in TK_RBRACE, TK_RETURN, TK_BREAK, TK_CONTINUE, TK_FAIL, TK_DEFER, TK_WITH, TK_USE, TK_WHILE, TK_FOR: return true
- depth = 0
- while k != TK_EOF:
-  if k == TK_LBRACE: depth++
-  elif k == TK_RBRACE:
-   if depth == 0: return false
-   depth--
-  elif depth == 0 && (k in TK_SEMI, TK_COLONEQ, TK_PLUSPLUS, TK_MINUSMINUS, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ, TK_SLASHEQ, TK_PCTEQ, TK_ANDEQ, TK_OREQ, TK_CARETEQ, TK_SHLEQ, TK_SHREQ, TK_QQEQ):
-   return true
-  i++; k = p.peek_kind(i)
- false
-
 _parse_arm(p *Parser, val_block bool) MatchArm:
  t = p.cur()
  pm = p.sc.pats.len
@@ -447,7 +427,7 @@ _parse_arm(p *Parser, val_block bool) MatchArm:
   if p.at(TK_LBRACE): bd = parse_block_in(p, val_block, false)
   else { pv = p.val_end; p.val_end = if val_block: 3 else: 0; one = parse_stmt(p); p.val_end = pv; bd = p.one_id(one) }
  else:
-  if _at_match_brace_block(p): p.bump()
+  if phead.at_brace_block(p, true): p.bump()
   bd = parse_block_in(p, val_block, false)
  MatchArm{p_s=pp.s p_n=pp.n b_s=bd.s b_n=bd.n line=t.line col=t.col}
 

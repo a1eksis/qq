@@ -59,7 +59,7 @@ FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
 
-check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*Vec<ownership.Flow> = none) uses alloc mem io:
+check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none) uses alloc mem io:
  sm.origins.clear(); sm.closure_tails.clear(); coll.reg_mods(sm); dup = coll.reg_shells(sm); coll.resolve_aliases(sm)
  pending = layout.resolve(sm, dup[..])
  _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
@@ -257,7 +257,7 @@ _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  f = *fp
  if drop_plan.is_helper(sm, fid): return
  ms = fmt_eff(&sm.ctx.sp, miss)
- hint = if (miss & EFF_MEM) != 0 && cexpr.stmts_mutate_vb_len(sm, f.module, f.body_s, f.body_n): " (use .truncate() or .clear())" else: ""
+ hint = if (miss & EFF_MEM) != 0: suggest.truncate_hint(sm, f.module, f.body_s, f.body_n) else: ""
  msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
  if f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
  fd=&sm.ctx.fndecls[(f.decl as uint)-1]; fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
@@ -374,6 +374,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_WITH:
   et = cexpr.check_expr(fc, st.a, NO); st_id = fc.sm.struct_of(et)
   if st_id != NO { lid = fc.define("__w", et); ip = fc.sm.is_ptr(et); fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth}); fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et; fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip }
+  elif fc.report && et != T_ERR: suggest.typed(fc.sm, "E110", st.file, st.line, st.col, "'with' expects a struct or pointer to struct, got", et)
   return T_VOID
  if k == SK_UNPACK { lambda.check_unpack(fc, sid, st); return T_VOID }
  if k == SK_USE:

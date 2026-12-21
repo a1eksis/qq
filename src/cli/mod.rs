@@ -24,11 +24,15 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Output(io::Result<()>);
 
 impl Output {
-    fn print(&mut self, args: std::fmt::Arguments<'_>) {
+    fn write(&mut self, f: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
         if self.0.is_ok() {
             let mut out = io::stdout().lock();
-            self.0 = out.write_fmt(args).and_then(|()| out.flush());
+            self.0 = f(&mut out).and_then(|()| out.flush());
         }
+    }
+
+    fn print(&mut self, args: std::fmt::Arguments<'_>) {
+        self.write(|out| out.write_fmt(args));
     }
 }
 
@@ -324,9 +328,9 @@ fn cmd_run(args: &[String], stdout: &mut Output) -> i32 {
 
     match f.target {
         Target::Interp => {
-            let res = interp::run_opts(&mir, entry, &full_args, true);
-            stdout.print(format_args!("{}", res.stdout));
-            eprint!("{}", res.stderr);
+            let (res, [out, err]) = interp::run_bytes(&mir, entry, &full_args, true);
+            stdout.write(|w| w.write_all(&out));
+            let _ = io::stderr().write_all(&err);
             finish_run(&mir, &res, "interp")
         }
         Target::Native | Target::C11 => {

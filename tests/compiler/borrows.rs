@@ -257,7 +257,7 @@ f() uint uses alloc:
 fn interface_and_wrapped_pointers() {
     let dir = TempDir::with_handles();
     // invalidate_target expands local Iface & struct-wrapped *T
-    dir.rejects("iface", "import std/vec\nstruct Box: v vec.Vec<uint>\niface Pusher:\n bump()\n uses alloc\nBox.bump() uses alloc: v.push(1)\n_run(p Pusher) uses alloc: p.bump()\nf() uses alloc:\n b = Box{v=vec.new<uint>()}\n b.v.push(7)\n p Pusher = &b\n r = &b.v[0]\n _run(p)\n _ = *r\n b.v.close()\n", "E130");
+    dir.rejects("iface", "import std/vec\nstruct Box: v vec.Vec<uint>\niface Pusher:\n bump() uses alloc\nBox.bump() uses alloc: v.push(1)\n_run(p Pusher) uses alloc: p.bump()\nf() uses alloc:\n b = Box{v=vec.new<uint>()}\n b.v.push(7)\n p Pusher = &b\n r = &b.v[0]\n _run(p)\n _ = *r\n b.v.close()\n", "E130");
     dir.rejects("wrap", "import std/vec\nstruct Box: v vec.Vec<uint>\nstruct W: p *Box\n_run(w W) uses alloc: w.p.v.push(1)\nf() uses alloc:\n b = Box{v=vec.new<uint>()}\n b.v.push(7)\n w = W{p=&b}\n r = &b.v[0]\n _run(w)\n _ = *r\n b.v.close()\n", "E130");
     dir.rejects("param_iface", "import std/vec\niface Pusher:\n go() uses alloc\nstruct B: v vec.Vec<uint>\nB.go() uses alloc: v.push(2)\nstruct W: p Pusher\nrun_w(w W) uses alloc: w.p.go()\nf2(b *B) uint uses alloc:\n w = W{p=b}\n r = &b.v[0]\n run_w(w)\n *r\n", "E130");
 }

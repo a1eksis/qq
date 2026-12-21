@@ -9,7 +9,7 @@ _bytes(sm *Sema,id uint) bool:
  ty=sm.einfo[id].ty
  ty==T_STR || (sm.is_const_slice(ty) && sm.tys[ty].a==T_U8)
 
-_self_field(sm *Sema,id uint) bool:
+self_field(sm const *Sema,id uint) bool:
  k=sm.einfo[id].rk
  k==RK_SELF_FIELD || (k==RK_FIELD && sm.einfo[sm.ctx.exprs[id].a].rk==RK_SELF)
 
@@ -26,20 +26,20 @@ _source(sm *Sema,id uint) uint:
  ctx=sm.ctx
  if ctx.exprs[id].kind==EK_CAST: id=ctx.exprs[id].b
  id=_base(sm,id); if id==NO: return NO
- if _bytes(sm,id) && _self_field(sm,id): return sm.einfo[id].r2
+ if _bytes(sm,id) && self_field(sm,id): return sm.einfo[id].r2
  ex=ctx.exprs[id]
  if ex.kind!=EK_CALL || ex.ival!=0: return NO
  ci=sm.einfo[ex.a]
  if ci.rk!=RK_METHOD || ci.r2!=0: return NO
  recv=ctx.exprs[ex.a].a; ty=sm.einfo[recv].ty
- if _self_field(sm,recv) && safety_field.scalar_storage(sm,ty) && sm.vec_buf_elem(ty)==T_U8 && (sm.fns[ci.r1].name in "as_str","as_slice"): return sm.einfo[recv].r2
+ if self_field(sm,recv) && safety_field.scalar_storage(sm,ty) && sm.vec_buf_elem(ty)==T_U8 && (sm.fns[ci.r1].name in "as_str","as_slice"): return sm.einfo[recv].r2
  NO
 
 _number(sm *Sema,id uint) bool:
  ty=sm.einfo[id].ty
  ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT)
 
-_counter(sm *Sema,id uint) bool: _number(sm,id) && (sm.einfo[id].rk==RK_LOCAL || _self_field(sm,id))
+_counter(sm *Sema,id uint) bool: _number(sm,id) && (sm.einfo[id].rk==RK_LOCAL || self_field(sm,id))
 
 // Follow a straight-line return through at most one local binding.
 return_field(sm *Sema,fid uint) uint:
@@ -130,7 +130,7 @@ write(sc *SCtx,id,key uint) uint:
  sm=sc.sm; e=sm.einfo[id]; call=key^(1<<30)
  if call==id:
   if !_number(sm,id): return 0
-  if _self_field(sm,id): return ADVANCE
+  if self_field(sm,id): return ADVANCE
   if e.rk!=RK_FIELD: return 0
   base=sm.einfo[sm.ctx.exprs[id].a]
   if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: return ADVANCE
@@ -157,7 +157,7 @@ _target(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
  e=sm.einfo[id]
  if e.ty==NO || e.ty==T_ERR || sum.is_owning_expr(sm,id): return false
  if e.rk==RK_LOCAL: return true
- _number(sm,id) && _self_field(sm,id)
+ _number(sm,id) && self_field(sm,id)
 
 // Calls need a separate proof. Check bounds and every decoder argument.
 _read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:

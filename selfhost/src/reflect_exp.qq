@@ -73,11 +73,18 @@ _expand_stmts(ec *reflect.ExpCtx, lim *_RfLim, s, n uint) (uint, uint) uses allo
  span = lim.commit(ec.fc.sm.ctx, base)
  (span.s, span.n)
 
+// Copy the span before descending. Nested expansion can grow the same table.
+_copy_span<T>(v *Vec<T>, s,n uint) uint uses alloc:
+ base = v.len
+ if n > 0: v.extend_from_within(s,s+n)
+ base
+
 _expand_exprs(ec *reflect.ExpCtx, lim *_RfLim, s, n uint) uint uses alloc mem io:
  if n == 0: return 0
  base = lim.out.len
  for i..n:
-  id = _expand_expr(ec, lim, ec.fc.sm.ctx.ids[s + i])
+  id = ec.fc.sm.ctx.ids[s + i]
+  if id != NO: id = _expand_expr(ec, lim, id)
   lim.out.push(id)
  lim.commit(ec.fc.sm.ctx, base).s
 
@@ -139,17 +146,15 @@ _prune_match(sm *Sema, mi uint, cv reflect.CtVal, a_s, a_n uint) uint uses alloc
 
 _expand_arms(ec *reflect.ExpCtx, lim *_RfLim, a_s, a_n uint) uint uses alloc mem io:
  if a_n == 0: return 0
- use av = vec.with_cap<MatchArm>(a_n)
+ st = _copy_span(&ec.fc.sm.ctx.arms, a_s, a_n)
  for i..a_n:
-  ar = ec.fc.sm.ctx.arms[a_s + i]
-  ctx = ec.fc.sm.ctx; nps = ctx.pats.len
-  for j..ar.p_n: ctx.pats.push(ctx.pats[ar.p_s + j])
+  ar = ec.fc.sm.ctx.arms[a_s+i]
+  nps = _copy_span(&ec.fc.sm.ctx.pats, ar.p_s, ar.p_n)
   mark = ec.scope.len; _bind_pat(ec, ar)
   bs, bn = _expand_stmts(ec, lim, ar.b_s, ar.b_n)
   ec.scope.truncate(mark)
-  av.push(MatchArm{p_s=nps p_n=ar.p_n b_s=bs b_n=bn line=ar.line col=ar.col})
- ctx = ec.fc.sm.ctx; st = ctx.arms.len
- for i..av.len: ctx.arms.push(av[i])
+  ar.p_s = nps; ar.b_s = bs; ar.b_n = bn
+  ec.fc.sm.ctx.arms[st+i] = ar
  st
 
 _try_diverge_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) (bool, uint, uint) uses alloc mem io:
@@ -390,10 +395,11 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
      fld = add_e(ec.fc.sm.ctx, Expr{kind=EK_FIELD file=ex.file line=ex.line col=ex.col a=v s=fname})
      return if cal.s == "ptr": add_e(ec.fc.sm.ctx, Expr{kind=EK_ADDROF file=ex.file line=ex.line col=ex.col a=fld}) else: fld
   ne = ex; ne.a = _expand_expr(ec, lim, ex.a); ne.b = reflect.rf_expand_tes(ec, ex.b, ex.c)
-  use av = vec.with_cap<CallArg>(ex.ival)
-  for i..ex.ival { ca = ec.fc.sm.ctx.cargs[ex.d + i]; ca.val = _expand_expr(ec, lim, ca.val); av.push(ca) }
-  ctx = ec.fc.sm.ctx; nst = ctx.cargs.len; for i..av.len: ctx.cargs.push(av[i])
-  ne.d = nst; return add_e(ctx, ne)
+  ne.d = _copy_span(&ec.fc.sm.ctx.cargs, ex.d, ex.ival)
+  for i..ex.ival:
+   v = _expand_expr(ec, lim, ec.fc.sm.ctx.cargs[ex.d+i].val)
+   ec.fc.sm.ctx.cargs[ne.d+i].val = v
+  return add_e(ec.fc.sm.ctx, ne)
  if k == EK_IF:
   si = _simplify_if(ec, ex.a)
   if !si.has_first { fb_s = si.fb_s; fb_n = si.fb_n; si.close(); return _block_to_expr(ec, lim, fb_s, fb_n, ex.file, ex.line, ex.col) }
@@ -418,29 +424,30 @@ _expand_expr(ec *reflect.ExpCtx, lim *_RfLim, id uint) uint uses alloc mem io:
  elif k == EK_IN { ne.a = _expand_expr(ec, lim, ex.a); ne.b = _expand_exprs(ec, lim, ex.b, ex.c) }
  elif k == EK_STRUCT:
   ne.a = reflect.rf_expand_te(ec, ex.a)
-  use fv = vec.with_cap<LitField>(ex.c)
-  for i..ex.c { lf = ec.fc.sm.ctx.lfields[ex.b + i]; lf.val = _expand_expr(ec, lim, lf.val); fv.push(lf) }
-  ctx = ec.fc.sm.ctx; nst = ctx.lfields.len; for i..fv.len: ctx.lfields.push(fv[i])
-  ne.b = nst
- elif k == EK_FSTR:
-  use nv = vec.with_cap<uint>(ex.c)
-  for i..ex.c { oe = ec.fc.sm.ctx.ids[ex.a + i]; nv.push(if oe == NO: NO else: _expand_expr(ec, lim, oe)) }
-  ne.a = push_ids(ec.fc.sm.ctx, &nv)
+  ne.b = _copy_span(&ec.fc.sm.ctx.lfields, ex.b, ex.c)
+  for i..ex.c:
+   v = _expand_expr(ec, lim, ec.fc.sm.ctx.lfields[ex.b+i].val)
+   ec.fc.sm.ctx.lfields[ne.b+i].val = v
+ elif k == EK_FSTR: ne.a = _expand_exprs(ec, lim, ex.a, ex.c)
  elif k == EK_TRUST { bs, bn = _expand_stmts(ec, lim, ex.a, ex.b); ne.a = bs; ne.b = bn }
  elif k == EK_GENERIC_REF { ne.a = _expand_expr(ec, lim, ex.a); ne.b = reflect.rf_expand_tes(ec, ex.b, ex.c) }
  elif k == EK_CATCH:
   ne.a = _expand_expr(ec, lim, ex.a)
-  use cv = vec.with_cap<CatchArm>(ex.c)
-  for i..ex.c { ca = ec.fc.sm.ctx.carms[ex.b + i]; bs, bn = _expand_stmts(ec, lim, ca.b_s, ca.b_n); ca.b_s = bs; ca.b_n = bn; cv.push(ca) }
-  ctx = ec.fc.sm.ctx; nst = ctx.carms.len; for i..cv.len: ctx.carms.push(cv[i])
-  ne.b = nst
+  ne.b = _copy_span(&ec.fc.sm.ctx.carms, ex.b, ex.c)
+  for i..ex.c:
+   ca = ec.fc.sm.ctx.carms[ex.b+i]
+   bs, bn = _expand_stmts(ec, lim, ca.b_s, ca.b_n)
+   ca.b_s = bs; ca.b_n = bn
+   ec.fc.sm.ctx.carms[ne.b+i] = ca
  elif k == EK_LAMBDA:
   mark = ec.scope.len
-  use lpv = vec.with_cap<LamParam>(ex.b)
-  for i..ex.b { lp = ec.fc.sm.ctx.lam_params[ex.a + i]; ec.scope.push(lp.name); lp.ty = reflect.rf_expand_te(ec, lp.ty); lpv.push(lp) }
-  ctx = ec.fc.sm.ctx; nst = ctx.lam_params.len; for i..lpv.len: ctx.lam_params.push(lpv[i])
+  ne.a = _copy_span(&ec.fc.sm.ctx.lam_params, ex.a, ex.b)
+  for i..ex.b:
+   lp = ec.fc.sm.ctx.lam_params[ex.a+i]; ec.scope.push(lp.name)
+   ty = reflect.rf_expand_te(ec, lp.ty)
+   ec.fc.sm.ctx.lam_params[ne.a+i].ty = ty
   shb = ec.has_brk_flag; sbn = ec.brk_flag; ec.has_brk_flag = false; ec.brk_flag = ""
   bs, bn = _expand_stmts(ec, lim, ex.c, ex.d)
   ec.has_brk_flag = shb; ec.brk_flag = sbn; ec.scope.truncate(mark)
-  ne.a = nst; ne.c = bs; ne.d = bn
+  ne.c = bs; ne.d = bn
  add_e(ec.fc.sm.ctx, ne)

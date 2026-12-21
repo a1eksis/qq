@@ -5,6 +5,17 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::{fs, process};
 
+struct Mark<'a> {
+    at: usize,
+    end: usize,
+    code: &'static str,
+    text: &'a str,
+}
+
+fn group_end(group: &[Mark<'_>]) -> usize {
+    group.iter().map(|m| m.end).max().unwrap()
+}
+
 pub(super) struct Edit {
     pub path: PathBuf,
     before: String,
@@ -42,13 +53,14 @@ impl Batch {
         Ok(())
     }
 
-    fn preview(&mut self, file: &str, marks: &[(usize, &str, &str)]) {
+    fn preview(&mut self, file: &str, marks: &[Mark<'_>]) {
         let file = json_esc(file);
-        for group in marks.chunk_by(|a, b| a.0 == b.0).rev() {
-            let at = group[0].0;
+        for group in marks.chunk_by(|a, b| a.at == b.at).rev() {
+            let at = group[0].at;
+            let end = group_end(group);
             if !self.preview.is_empty() { self.preview.push(','); }
-            let _ = write!(self.preview, "{{\"file\":\"{file}\",\"p\":[{at},{at}],\"s\":\"");
-            for (_, _, text) in group { self.preview.push_str(&json_esc(text)); }
+            let _ = write!(self.preview, "{{\"file\":\"{file}\",\"p\":[{at},{end}],\"s\":\"");
+            for m in group { self.preview.push_str(&json_esc(m.text)); }
             self.preview.push_str("\"}");
         }
     }
@@ -96,28 +108,30 @@ pub(super) fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], ma
         for (d, fx) in fixes {
             if d.code == "E112" {
                 if let Some(pair) = f.try_marks(d.span) && seen.insert((d.span.end as usize, d.code)) {
-                    marks.extend(pair.into_iter().filter(|(_, text)| !text.is_empty()).map(|(p, s)| (p, d.code, s)));
+                    marks.extend(pair.into_iter().filter(|(_, text)| !text.is_empty()).map(|(at, text)| Mark { at, end: at, code: d.code, text }));
                 }
-            } else if fx.old.is_empty() && f.src.is_char_boundary(fx.at) && seen.insert((fx.at, d.code)) {
-                marks.push((fx.at, d.code, fx.new.as_str()));
+            } else if (fx.old.is_empty() || (d.code == "E017" && fx.old == ":" && matches!(fx.new.as_str(), "" | " ")))
+                && f.src.get(fx.at..).is_some_and(|s| s.starts_with(&fx.old)) && seen.insert((fx.at, d.code))
+            {
+                marks.push(Mark { at: fx.at, end: fx.at + fx.old.len(), code: d.code, text: &fx.new });
             }
         }
         let n = seen.len();
         if n == 0 { continue; }
         // At equal offsets add error tags (E104) before the uses clause (E105).
-        marks.sort_unstable();
+        marks.sort_unstable_by_key(|m| (m.at, m.code, m.text));
         if batch.dry_run {
             if json { batch.preview(&f.name, &marks); }
             applied += n;
             continue;
         }
-        let added = marks.iter().map(|m| m.2.len()).sum::<usize>();
+        let added = marks.iter().map(|m| m.text.len()).sum::<usize>();
         let mut out = String::with_capacity(f.src.len() + added);
         let mut pos = 0;
-        for (at, _, text) in marks {
-            out.push_str(&f.src[pos..at]);
-            out.push_str(text);
-            pos = at;
+        for group in marks.chunk_by(|a, b| a.at == b.at) {
+            out.push_str(&f.src[pos..group[0].at]);
+            for m in group { out.push_str(m.text); }
+            pos = group_end(group);
         }
         out.push_str(&f.src[pos..]);
         if batch.atomic {

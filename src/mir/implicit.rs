@@ -9,13 +9,15 @@ use crate::types::{FnId, Ty, TyId};
 impl Lowerer<'_> {
     pub(super) fn finish_call(&mut self, id: ExprId, args: &[CallArg], base: usize) {
         let c = self.c;
-        let receiver = |e| matches!(c.expr_res.get(&e), Some(ExprRes::MethodCall { recv, .. })
-            if matches!(c.drops.implicit.temps.get(recv), Some((_, Temp::Pending))));
+        let pending = |base: &ExprId| matches!(c.drops.implicit.temps.get(base), Some((_, Temp::Pending)));
+        let receiver = |e| matches!(c.expr_res.get(&e), Some(ExprRes::MethodCall { recv, .. }) if pending(recv));
         let guarded = receiver(id);
         // The outer call consumes the view. Keep its receiver guarded until then.
         if guarded && c.ty_of(id) == c.types.str_ { return; }
-        let views = args.iter().any(|a| c.ty_of(a.value) == c.types.str_
-            && (matches!(c.program.arena.get_expr(a.value).0, Expr::FStr(_)) || receiver(a.value)));
+        let views = args.iter().any(|a| match c.program.arena.get_expr(a.value).0 {
+            Expr::AddrOf(place) => pending(match c.program.arena.get_expr(*place).0 { Expr::Field { base, .. } => base, _ => place }),
+            expr => c.ty_of(a.value) == c.types.str_ && (matches!(expr, Expr::FStr(_)) || receiver(a.value)),
+        });
         if guarded && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) {
             self.cleanups.truncate(base + 1);
         }
@@ -158,17 +160,18 @@ impl Lowerer<'_> {
         let Ty::Struct(sid) = *c.types.get(c.ty_of(value)) else { return };
         let fields = &c.types.structs[sid.0 as usize].fields;
         for (i, (nm, field)) in names.iter().zip(fields).enumerate() {
+            if nm == "_" { continue; }
             let site = Binding::Local(stmt, i);
-            if nm == "_" {
-                self.close_ignored(site, v.as_addr(), field.offset, field.ty);
-                continue;
-            }
             let addr = self.field_addr(v.as_addr(), sid, i);
             let fv = self.read_addr(addr, field.ty);
             let loc = self.lookup_var(nm).unwrap_or_else(|| self.bind_var(nm, field.ty));
             self.drop_before_write(site, loc);
             self.write_var(loc, fv, field.ty);
             self.bind_drop(site, loc);
+        }
+        // Apply all named updates before closing discarded components in source order.
+        for (i, (nm, field)) in names.iter().zip(fields).enumerate() {
+            if nm == "_" { self.close_ignored(Binding::Local(stmt, i), v.as_addr(), field.offset, field.ty); }
         }
     }
 }

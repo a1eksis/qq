@@ -237,8 +237,9 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  if g.has_bswap: wasm_isa.emit_bswap64(&sec)
  if g.has_sha2: wasm_isa.emit_sha256_block(&sec, g.sha2_k_off)
  if g.has_umulh: wasm_isa.emit_umulh(&sec)
- for i..g.reach.len: _emit_fn(&g, g.reach[i], &sec)
- if g.has_init: _emit_init(&g, &sec)
+ use body = str.buf_new()
+ for i..g.reach.len: _emit_fn(&g, g.reach[i], &sec, &body)
+ if g.has_init: _emit_init(&g, &sec, &body)
  if is_test: _emit_test_run(&g, &tests, &sec)
  else { if need_mw: _emit_main_wrap(&g, entry, &sec); if need_sw: _emit_start_wrap(&g, entry, mw_fn, &sec) }
  section(&out, SEC_CODE, &sec); sec.len = 0
@@ -379,36 +380,34 @@ _walk_e(g *WGen, id uint):
   prop = ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible
   if g.sm.einfo[ex.a].fallible && !hw && !ei.fallible && !prop: g.has_trap = true
 
-_wrap_body(g *WGen, sec *Buf, restore_at_end bool):
- tail_ret = !restore_at_end && g.b.len > 0 && g.last_ret_pos == g.b.len
- fsz = pool.align_u(g.tmax, 16); use fb = str.buf_with_cap(g.b.len + 32)
- fb.push_byte(2); uleb(&fb, 3 + g.n_pi32); fb.push_byte(I32)
- uleb(&fb, 2 + g.n_prom + g.wmax); fb.push_byte(I64)
- if fsz > 0 && (g.has_call || restore_at_end):
-  gget(&fb, GLOB_SP); ltee(&fb, g.psp_loc); i32c_u(&fb, fsz)
-  op(&fb, I32_SUB); ltee(&fb, g.fp_loc); gset(&fb, GLOB_SP)
-  if tail_ret && g.ret_s.len >= 3 && g.ret_d[g.ret_s.len - 1] == 0:
-   op(&fb, BLOCK); op(&fb, if g.cur_has_ret: I64 else: VOID)
-   bs = g.b.as_str(); p = 0; nr = g.ret_s.len
+WGen._wrap_body(sec, body *Buf, restore_at_end bool):
+ tail_ret = !restore_at_end && b.len > 0 && last_ret_pos == b.len
+ fsz = pool.align_u(tmax, 16); body.clear()
+ body.push_byte(2); uleb(body, 3 + n_pi32); body.push_byte(I32)
+ uleb(body, 2 + n_prom + wmax); body.push_byte(I64)
+ if fsz > 0 && (has_call || restore_at_end):
+  gget(body, GLOB_SP); ltee(body, psp_loc); i32c_u(body, fsz)
+  op(body, I32_SUB); ltee(body, fp_loc); gset(body, GLOB_SP)
+  if tail_ret && ret_s.len >= 3 && ret_d[ret_s.len - 1] == 0:
+   op(body, BLOCK); op(body, if cur_has_ret: I64 else: VOID)
+   bs = b.as_str(); p = 0; nr = ret_s.len
    for i..nr:
-    s = g.ret_s[i]; if s > p: fb.push(bs[p..s])
-    if i + 1 < nr: br(&fb, g.ret_d[i])
-    p = g.ret_e[i] + 1
-   if p < bs.len: fb.push(bs[p..])
-   op(&fb, END); lget(&fb, g.psp_loc); gset(&fb, GLOB_SP)
+    s = ret_s[i]; if s > p: body.push(bs[p..s])
+    if i + 1 < nr: br(body, ret_d[i])
+    p = ret_e[i] + 1
+   if p < bs.len: body.push(bs[p..])
+   op(body, END); lget(body, psp_loc); gset(body, GLOB_SP)
   else:
-   if tail_ret: g.b.len--
-   fb.push(g.b.as_str())
-   if restore_at_end { lget(&fb, g.psp_loc); gset(&fb, GLOB_SP) }
+   if tail_ret: b.len--
+   body.push(b.as_str())
+   if restore_at_end { lget(body, psp_loc); gset(body, GLOB_SP) }
  else:
-  if tail_ret: g.b.len--
-  if fsz > 0 { gget(&fb, GLOB_SP); i32c_u(&fb, fsz); op(&fb, I32_SUB); lset(&fb, g.fp_loc) }
-  if g.ret_s.len == 0: fb.push(g.b.as_str())
-  else:
-   bs = g.b.as_str(); p = 0
-   for i..g.ret_s.len { s = g.ret_s[i]; if s > p: fb.push(bs[p..s]); p = g.ret_e[i] }
-   if p < bs.len: fb.push(bs[p..])
- op(&fb, END); put_body(sec, &fb)
+  if tail_ret: b.len--
+  if fsz > 0 { gget(body, GLOB_SP); i32c_u(body, fsz); op(body, I32_SUB); lset(body, fp_loc) }
+  bs = b.as_str(); p = 0
+  for i..ret_s.len { s = ret_s[i]; if s > p: body.push(bs[p..s]); p = ret_e[i] }
+  if p < bs.len: body.push(bs[p..])
+ op(body, END); put_body(sec, body)
 
 grow_locals(g *WGen, n uint) uses alloc:
  g.loc_ty.grow_fill(n, T_U64); g.loc_nopin.grow_zeros(n); g.loc_used.grow_zeros(n)
@@ -422,14 +421,14 @@ _reset_fn(g *WGen, fid, nslots uint):
  g.last_fp_s = NO; g.last_fp_e = NO; g.last_zext_e = NO; g.last_lset_pos = NO; g.last_lset_e = NO; g.last_lset_loc = NO
  g.fp_loc = nslots; g.psp_loc = nslots + 1; g.ti0 = nslots + 2; g.t0 = nslots + 3; g.t1 = nslots + 4; g.wbase = nslots + 5
 
-_emit_fn(g *WGen, fid uint, sec *Buf):
+_emit_fn(g *WGen, fid uint, sec, body *Buf):
  f = g.sm.fns[fid]; hs = has_sret_ty(g.sm, f.ret)
  _reset_fn(g, fid, (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n)
  g.sret_loc = if hs: 0 else: NO; g.cur_has_ret = !hs && f.ret != T_VOID
  wasm_reg.plan_fn(g, fid, if hs: 1 else: 0); pin_tmp(g)
- wasm_stmt.emit_fn_body(g, fid); _wrap_body(g, sec, false)
+ wasm_stmt.emit_fn_body(g, fid); g._wrap_body(sec, body, false)
 
-_emit_init(g *WGen, sec *Buf):
+_emit_init(g *WGen, sec, body *Buf):
  _reset_fn(g, NO, 0); g.sret_loc = NO
  wasm_reg.plan_init(g); pin_tmp(g)
  for gi..g.sm.globals.len:
@@ -438,7 +437,7 @@ _emit_init(g *WGen, sec *Buf):
   if is_scalar(g.sm, gl.ty) { wasm_expr.emit_coerce(g, gl.val, gl.ty, NO); st_scalar_at(g, gl.ty, 0) }
   else { wasm_expr.emit_coerce_i32(g, gl.val, gl.ty); emit_copy_n(g, g.sm.ty_size(gl.ty)) }
   reset_tmp(g, m); g.wcur = mw
- _wrap_body(g, sec, true)
+ g._wrap_body(sec, body, true)
 
 _emit_sret_call(b *Buf, g *WGen, fid, tmp_loc uint):
  rsz = pool.align_u(g.sm.ty_size(g.sm.fns[fid].ret), 16)

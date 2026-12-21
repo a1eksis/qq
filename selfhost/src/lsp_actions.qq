@@ -32,30 +32,34 @@ _position(r,key str) ?uint:
  (ln<<32)|ch
 
 _title(sb *Buf,d const *Diag):
+ if d.fix_kind==FX_REMOVE_COLON { sb.push("Remove colon before statement block"); return }
  if d.fix_kind==FX_ADD_TRY { sb.push("Propagate the error with ?"); return }
- if d.fix_kind==FX_ADD_VIEW: sb.push("Convert to a string with ")
+ if d.suggest_end>0: sb.push("Replace with ")
+ elif d.fix_kind==FX_ADD_VIEW: sb.push("Convert to a string with ")
  elif d.fix_kind==FX_ADD_ERR: sb.push("Declare error ")
  else: sb.push("Declare effects ")
  sb.push(d.fix_arg)
+
+_edit(sb *Buf,row,col,end uint,text str):
+ sb.push(f"{{\"range\":{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{end}}}}},\"newText\":")
+ json.push_str(sb,text); sb.push_byte('}')
 
 render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params str) uses alloc mem:
  r=json.obj_get(params,"range") ?? ""
  a=_position(r,"start") ?? NO; b=_position(r,"end") ?? NO
  if a==NO || b==NO || a>b || !_wants_fix(params) { sb.push("[]"); return }
  src=ctx.files[0].src; cols=lsp.Columns{}; edits=lsp.Columns{}
- use marks=vec.new<autofix.Insert>()
+ use marks=vec.new<autofix.Mark>()
  use tmp=str.buf_new()
  sb.push_byte('[')
  for i..ctx.diags.len:
   d=&ctx.diags[i]
-  if d.line==0 || d.line>li.nlines || d.col==0: continue
-  ln=d.line-1
-  if ln<(a>>32) || ln>(b>>32): continue
+  if d.file!=0: continue
   marks.clear()
-  if !autofix.collect_fix(ctx,0,li,i,&marks): continue
-  line=sigs.get_line(src,li,d.line); at=d.col-1
-  if at>line.len: continue
-  ch=cols.at(line,ln,at); end=ch+lsp.tok_width(line,at)
+  if d.suggest_end==0:
+   if d.line==0 || d.line>li.nlines || d.col==0: continue
+   if !autofix.collect_fix(ctx,0,li,i,&marks): continue
+  ln,ch,end=lsp.diag_range(src,li,d,&cols)
   // Intersect a half-open selection or a single cursor with the published token.
   start=(ln<<32)|ch
   if start>b || (start==b && a!=b) || (a>start && a>=((ln<<32)|end)): continue
@@ -67,12 +71,13 @@ render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params 
   sb.push("],\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":")
   json.push_str(sb,uri)
   sb.push(f",\"version\":{version}}},\"edits\":[")
+  if d.suggest_end>0: _edit(sb,ln,ch,end,d.fix_arg)
   for j,m in marks:
    if j>0: sb.push_byte(',')
    row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,m.at)-1
    col=edits.at(src[li.offs[row]..],row,m.at-li.offs[row])
    tmp.clear(); autofix.append_group(&tmp,ctx,marks.as_slice()[j..j+1])
-   sb.push(f"{{\"range\":{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{col}}}}},\"newText\":")
-   json.push_str(sb,tmp.as_str()); sb.push_byte('}')
+   last=if m.end()==m.at: col else: edits.at(src[li.offs[row]..],row,m.end()-li.offs[row])
+   _edit(sb,row,col,last,tmp.as_str())
   sb.push("]}]}}")
  sb.push_byte(']')

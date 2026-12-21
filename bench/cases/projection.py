@@ -138,7 +138,57 @@ main() uses alloc mem:
 """
 
 
+_FORMATTED_HIT = _TRACE + """struct Hit: leaf Leaf, key str
+gate(ok bool) uint!bad uses mem { record(7); ok else bad; 1 }
+lookup(s,key str,n uint,ok bool) Hit!bad { ok else bad; Hit{Leaf{s.len+n},key} }
+run(a,b bool)!bad uses alloc mem:
+ defer record(4)
+ h=lookup(key="tag" s=f"v{2}" n=gate(a)? ok=b)?
+ assert(h.key=="tag" && h.leaf.n==3)
+ defer record(2)
+main() uses alloc mem:
+ run(true,true) !bad: assert(false)
+ assert(trace==7234 && count==4)
+ trace=0
+ run(false,true) !bad: record(1)
+ assert(trace==741)
+ trace=0
+ run(true,false) !bad: record(1)
+ assert(trace==741 && count==10)
+"""
+
+_LABEL = """struct Label: text str
+Label.mark(key,v str) Label { text=key; Label{key} }
+f(x *Label) Label uses alloc: x.mark("tag",f"value={1}")
+"""
+
+
+# Three leading slots and two arrays give 64 or 65 locals before the implicit drop flag.
+def _frame(padding):
+    return (f"frame{padding}(early bool) uint uses mem:\n owner=Leaf{{4}}\n s str=\"x\"\n"
+            + "".join(f" p{i}={i}\n" for i in range(padding))
+            + """ if early { x=[65 as byte]; s=x; owner.close() }
+ else { y=[66 as byte]; s=y }
+ record(7)
+ s[0] as uint
+""")
+
+
 CASES = [
+    Case("projection_frame_boundary", "temporal", "run", "pass",
+         _TRACE + _frame(59) + _frame(60) + """main() uses mem:
+ assert(frame59(true)==65 && frame59(false)==66)
+ assert(frame60(true)==65 && frame60(false)==66)
+ assert(trace==47744774 && count==8)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("projection_formatted_hit", "temporal", "run", "pass", _FORMATTED_HIT,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("format_file", """import std/fs
+read(n uint) fs.File!open uses alloc io: fs.open(f"p{n}.qq")?
+load(n uint) str.Buf!open|read uses alloc io: fs.read_buf(f"p{n}.qq")?"""),
+    _check("format_other", _LABEL),
+    _check("format_store", _LABEL.replace("text=key", "text=v"), "err:E116"),
+    _check("format_return", _LABEL.replace("Label{key}", "Label{v}"), "err:E116"),
     Case("projection_view_default", "temporal", "run", "pass", _DEFAULT_VIEW,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_view_default_warning", "temporal", "check", "pass", _DEFAULT_VIEW,

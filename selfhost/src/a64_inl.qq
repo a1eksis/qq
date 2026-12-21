@@ -1,6 +1,6 @@
 /// Direct-AArch64 leaf/cold/ropt/catch inlining, 4B/8B byte-OR load fusion, and branchless `csel` if-conversion.
 import a64_gen.*; import ast.*; import tys.*
-struct ByteLane: ok bool, brk, br1, br2, bkind, ilid, delta, lane, ieid uint
+struct ByteLane: ok bool, brk, br1, br2, bkind, bty, ilid, delta, lane, ieid uint
 struct BitCopy: ok bool, dlid, slid, dty, sz uint
 struct InlSave: len, fn_id, self_off, self_reg, sp_n, tco, acc, keep, esp, tcur uint, ty, off, reg uint[8], np byte[8]
 
@@ -62,27 +62,25 @@ _parse_byte_lane(sm *Sema, id uint) ByteLane:
  if xe.kind == EK_IDENT && xei.rk == RK_LOCAL && sm.einfo[ie.b].ty == T_U64: ilid = xei.r1
  elif xe.kind == EK_BINARY && xe.a == BO_ADD { le = sm.ctx.exprs[xe.b]; lei = sm.einfo[xe.b]; rc = a64_opt.const_u64(sm, xe.c); if le.kind == EK_IDENT && lei.rk == RK_LOCAL && lei.ty == T_U64 && rc.ok { ilid = lei.r1; delta = rc.v } else { return ByteLane{} } }
  else { dc = a64_opt.const_u64(sm, ie.b); if !dc.ok: return ByteLane{}; delta = dc.v }
- ByteLane{ok=true brk=aei.rk br1=aei.r1 br2=aei.r2 bkind=bkind ilid=ilid delta=delta lane=sh >> 3 ieid=cur}
+ ByteLane{ok=true brk=aei.rk br1=aei.r1 br2=aei.r2 bkind=bkind bty=aei.ty ilid=ilid delta=delta lane=sh >> 3 ieid=cur}
 
-/// Fuses 4- or 8-byte consecutive LE/BE `BO_OR` byte-load trees into a single `ldr w/x` (+ `rev`).
+/// Fuses 2/4/8-byte consecutive LE/BE `BO_OR` byte-load trees (checked or unchecked) into 1 `ldrh`/`ldr w`/`ldr x` (+ `rev`).
 try_or_load(g *AGen, lhs, rhs, cty uint) bool uses alloc mem:
- ct = g.sm.tys[cty]; if ct.kind != K_INT || ct.flag || (ct.a != 32 && ct.a != 64): return false
- leaves uint[8]; nl = 0; if !_flat_or(g.sm, lhs, leaves.ptr, &nl) || !_flat_or(g.sm, rhs, leaves.ptr, &nl) || (nl != 4 && nl != 8) || (nl == 8 && ct.a != 64): return false
- l0 = _parse_byte_lane(g.sm, leaves[0]); if !l0.ok || l0.lane >= nl || a64_chk.idx_needs_chk(g, l0.ieid, g.sm.ctx.exprs[l0.ieid]): return false
+ ct = g.sm.tys[cty]; if ct.kind != K_INT || ct.flag || (ct.a != 16 && ct.a != 32 && ct.a != 64): return false
+ leaves uint[8]; nl = 0; if !_flat_or(g.sm, lhs, leaves.ptr, &nl) || !_flat_or(g.sm, rhs, leaves.ptr, &nl) || !(nl in 2,4,8) || (nl == 8 && ct.a != 64) || (nl == 4 && ct.a < 32): return false
+ l0 = _parse_byte_lane(g.sm, leaves[0]); if !l0.ok || l0.lane >= nl: return false
+ any_chk = a64_chk.idx_needs_chk(g, l0.ieid, g.sm.ctx.exprs[l0.ieid])
  deltas uint[8]; lanes uint[8]; deltas[0] = l0.delta; lanes[0] = l0.lane; min_d = l0.delta
- for i in 1..nl { li = _parse_byte_lane(g.sm, leaves[i]); if !li.ok || li.lane >= nl || li.brk != l0.brk || li.br1 != l0.br1 || li.br2 != l0.br2 || li.ilid != l0.ilid || a64_chk.idx_needs_chk(g, li.ieid, g.sm.ctx.exprs[li.ieid]): return false; deltas[i] = li.delta; lanes[i] = li.lane; if li.delta < min_d: min_d = li.delta }
+ for i in 1..nl { li = _parse_byte_lane(g.sm, leaves[i]); if !li.ok || li.lane >= nl || li.brk != l0.brk || li.br1 != l0.br1 || li.br2 != l0.br2 || li.ilid != l0.ilid: return false; if a64_chk.idx_needs_chk(g, li.ieid, g.sm.ctx.exprs[li.ieid]) { any_chk = true }; deltas[i] = li.delta; lanes[i] = li.lane; if li.delta < min_d: min_d = li.delta }
  mask = 0; is_le = true; is_be = true
  for i..nl { rel = deltas[i] - min_d; if rel >= nl: return false; mask |= (1 << rel); if lanes[i] != rel: is_le = false; if lanes[i] != nl - 1 - rel: is_be = false }
  if mask != ((1 << nl) - 1) || (!is_le && !is_be): return false
- br = 14
- if l0.brk == RK_SELF_FIELD { off = g.sm.sfields[g.sm.structs[l0.br1].f_s + l0.br2].off; sb = self_base(g, 14); if off <= 32760 && (off & 7) == 0: g.a.ldr_uoff(14, sb, 8, off) else { g.a.add_sub_const(14, sb, off, 16, false); g.a.ldr_uoff(14, 14, 8, 0) } }
- elif l0.bkind == K_PTR { bp = g.loc_reg[l0.br1]; if bp != 0: br = bp else: ld64_fp(g, 14, g.loc_off[l0.br1]) }
- elif l0.bkind == K_ARRAY: fp_addr(g, 14, g.loc_off[l0.br1])
- elif is_sp_param(g, l0.br1) { bp = g.loc_reg[g.sp_ptr[l0.br1]]; if bp != 0: br = bp else: ld64_fp(g, 14, g.loc_off[g.sp_ptr[l0.br1]]) }
- else: ld64_fp(g, 14, g.loc_off[l0.br1])
- if l0.ilid != NO && min_d == 0 { ir = g.loc_reg[l0.ilid]; if ir == 0 { ld64_fp(g, 15, g.loc_off[l0.ilid]); ir = 15 }; g.a.ldr_reg_u(0, br, ir, nl) }
- else { if l0.ilid != NO { ir = g.loc_reg[l0.ilid]; if ir == 0 { ld64_fp(g, 15, g.loc_off[l0.ilid]); ir = 15 }; g.a.add(14, br, ir); br = 14 }; if min_d <= nl * 4095 && (min_d & (nl - 1)) == 0: g.a.ldr_uoff(0, br, nl, min_d) else { g.a.add_sub_const(14, br, min_d, 16, false); g.a.ldr_uoff(0, 14, nl, 0) } }
- if is_be { if nl == 4: g.a.rev32(0, 0) else: g.a.rev64(0, 0) }; true
+ if any_chk && l0.bkind == K_ARRAY && (g.sm.tys[l0.bty].b < nl || (l0.ilid == NO && min_d > g.sm.tys[l0.bty].b - nl)): return false
+ br, ir, idx_adj = a64_opt12.emit_combine_base(g, l0.brk, l0.br1, l0.br2, l0.bkind, l0.bty, l0.ilid, min_d, nl, any_chk)
+ eff_d = if idx_adj: 0 else: min_d
+ if ir != 0 && eff_d == 0: g.a.ldr_reg_u(0, br, ir, nl)
+ else { if ir != 0 { g.a.add(14, br, ir); br = 14 }; if eff_d <= nl * 4095 && (eff_d & (nl - 1)) == 0: g.a.ldr_uoff(0, br, nl, eff_d) elif eff_d <= 255: g.a.ldur_w(0, br, nl, eff_d as int) else { g.a.add_sub_const(14, br, eff_d, 16, false); g.a.ldr_uoff(0, 14, nl, 0) } }
+ if is_be { if nl == 2: g.a.rev16(0, 0) elif nl == 4: g.a.rev32(0, 0) else: g.a.rev64(0, 0) }; true
 
 // --- 2. Branchless `csel` if-conversion for pure scalar `if c: a else: b` ---
 _can_csel_arm(sm *Sema, eid, rty uint) bool:
@@ -123,6 +121,7 @@ _emit_csel_arm(g *AGen, eid, tmp uint) uint:
  if ex.kind == EK_BOOL { g.a.movz(tmp, if ex.flag: 1 else: 0, 0); return tmp }
  g.a.mov_imm64(tmp, a64_chk.norm_const(ex.ival, g.sm.tys[ei.ty])); tmp
 
+emit_csel_arm_pub(g *AGen, eid, tmp uint) uint uses alloc: _emit_csel_arm(g, eid, tmp)
 /// True if `if_id` is a pure single-expr `if c: a else: b` eligible for branchless `csel`.
 is_csel_if(sm *Sema, if_id, rty uint) bool uses mem:
  if rty == T_VOID || !is_scalar(sm, rty): return false
@@ -131,13 +130,8 @@ is_csel_if(sm *Sema, if_id, rty uint) bool uses mem:
  if ts.kind != SK_EXPR || es.kind != SK_EXPR || !_can_csel_arm(sm, ts.a, rty) || !_can_csel_arm(sm, es.a, rty): return false
  ce = sm.ctx.exprs[d.cond]
  if ce.kind == EK_BINARY && is_cmp(ce.a) { lt = sm.einfo[ce.b].ty; rt = sm.einfo[ce.c].ty; return is_scalar(sm, sm.unify(lt, rt)) && !sm.is_opt(lt) && !sm.is_opt(rt) && (!sm.is_str_like(lt) || !sm.is_str_like(rt)) && (rty != T_BOOL || a64_opt.is_small_cond(sm, d.cond, 0)) }
- if ce.kind == EK_CHAINED && ce.d == 2 && rty != T_BOOL:
-  op0 = sm.ctx.ids[ce.c]; op1 = sm.ctx.ids[ce.c + 1]
-  if (op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT):
-   v0 = sm.ctx.ids[ce.a]; v1 = sm.ctx.ids[ce.a + 1]; v2 = sm.ctx.ids[ce.a + 2]; t0 = sm.einfo[v0].ty; t1 = sm.einfo[v1].ty; t2 = sm.einfo[v2].ty; e2 = sm.ctx.exprs[v2]
-   v2_ok = a64_reg.can_simple(sm, v2, t2) || (e2.kind == EK_BINARY && (e2.a == BO_ADD || e2.a == BO_SUB) && a64_reg.can_simple(sm, e2.b, t2) && a64_reg.small_imm(sm, e2.c) <= 0xfff)
-   if sm.tys[t0].kind == K_INT && sm.tys[t1].kind == K_INT && sm.tys[t2].kind == K_INT && a64_reg.can_simple(sm, v0, t0) && a64_reg.can_simple(sm, v1, t1) && v2_ok: return true
- false
+ if ce.kind == EK_CHAINED && ce.d == 2 && rty != T_BOOL { op0 = sm.ctx.ids[ce.c]; op1 = sm.ctx.ids[ce.c + 1]; if (op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT) { v0 = sm.ctx.ids[ce.a]; v1 = sm.ctx.ids[ce.a + 1]; v2 = sm.ctx.ids[ce.a + 2]; t0 = sm.einfo[v0].ty; t1 = sm.einfo[v1].ty; t2 = sm.einfo[v2].ty; e2 = sm.ctx.exprs[v2]; v2_ok = a64_reg.can_simple(sm, v2, t2) || (e2.kind == EK_BINARY && (e2.a == BO_ADD || e2.a == BO_SUB) && a64_reg.can_simple(sm, e2.b, t2) && a64_reg.small_imm(sm, e2.c) <= 0xfff); if sm.tys[t0].kind == K_INT && sm.tys[t1].kind == K_INT && sm.tys[t2].kind == K_INT && a64_reg.can_simple(sm, v0, t0) && a64_reg.can_simple(sm, v1, t1) && v2_ok: return true } }
+ sm.einfo[d.cond].ty == T_BOOL && ((ce.kind == EK_UNARY && ce.a == UO_NOT && a64_reg.can_simple(sm, ce.b, T_BOOL)) || a64_reg.can_simple(sm, d.cond, T_BOOL))
 emit_fp_pair(g *AGen, ex Expr, ty uint) uses alloc mem { a64_expr.emit_coerce(g, ex.b, ty, 0); ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_coerce(g, ex.c, ty, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls) }
 try_emit_csel(g *AGen, if_id, rty uint) bool uses alloc mem: try_emit_csel_to(g, if_id, rty, 0)
 
@@ -166,16 +160,21 @@ try_emit_csel_to(g *AGen, if_id, rty, rd uint) bool uses alloc mem:
    r0 = a64_reg.pinned_read(g, v0); if r0 == 0 { _= a64_reg.try_emit_simple(g, v0, 14); r0 = 14 }
    r1 = a64_reg.pinned_read(g, v1); if r1 == 0 { _= a64_reg.try_emit_simple(g, v1, 15); r1 = 15 }
    g.a.cmp(r0, r1); g.a.ccmp(r1, r2, 2, a64_opt.int_cc(op0, g.sm.tys[t01].flag)); cc = a64_opt.int_cc(op1, g.sm.tys[t12].flag)
+ elif ce.kind != EK_BINARY || !is_cmp(ce.a):
+  neg = ce.kind == EK_UNARY && ce.a == UO_NOT; b_id = if neg: ce.b else: d.cond
+  br = a64_reg.pinned_read(g, b_id); if br == 0 { _= a64_reg.try_emit_simple(g, b_id, 0); br = 0 }
+  g.a.cmp_imm(br, 0); cc = if neg: a64_asm.CC_EQ else: a64_asm.CC_NE
  else:
   cty = g.sm.unify(g.sm.einfo[ce.b].ty, g.sm.einfo[ce.c].ty); ct = g.sm.tys[cty]
   if ct.kind == K_FLOAT { dbl = ct.a == 64; emit_fp_pair(g, ce, cty); g.a.fmov_to(dbl, 0, 0); g.a.fmov_to(dbl, 1, 1); g.a.fcmp(dbl, 0, 1); cc = a64_opt.fp_cc(ce.a) }
   else:
    cc = a64_opt.int_cc(ce.a, ct.kind == K_INT && ct.flag); imm = a64_reg.small_imm(g.sm, ce.c); pr = a64_reg.pinned_of(g, ce.b); nc = a64_opt.const_u64(g.sm, ce.c)
-   if imm <= 0xfff { if pr != 0: g.a.cmp_imm(pr, imm) else { a64_expr.emit_val(g, ce.b, 0); g.a.cmp_imm(0, imm) } }
+   if imm == 0 && a64_opt12.try_csel_tst(g, ce, cty) { }
+   elif imm <= 0xfff { if pr != 0: g.a.cmp_imm(pr, imm) else { a64_expr.emit_val(g, ce.b, 0); g.a.cmp_imm(0, imm) } }
    elif ct.kind == K_INT && ct.flag && ct.a == 64 && nc.ok && nc.v >= 0xfffffffffffff001 { if pr != 0: g.a.adds_imm(31, pr, 0 - nc.v) else { a64_expr.emit_val(g, ce.b, 0); g.a.adds_imm(31, 0, 0 - nc.v) } }
    else { qr = a64_reg.pinned_of(g, ce.c); if pr != 0 && qr != 0: g.a.cmp(pr, qr) elif pr != 0 && a64_reg.try_emit_simple(g, ce.c, 1): g.a.cmp(pr, 1) else { a64_expr.emit_val(g, ce.b, 0); if a64_reg.try_emit_simple(g, ce.c, 1): g.a.cmp(0, 1) else { ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_val(g, ce.c, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls); g.a.cmp(0, 1) } } }
- if pre { g.esp = oe } else { tr = _emit_csel_arm(g, te, r9); er = _emit_csel_arm(g, ee, r10) }
- g.a.csel(rd, tr, er, cc); true
+ if pre { g.esp = oe; g.a.csel(rd, tr, er, cc) } else { a64_opt12.emit_csel_res(g, te, ee, rty, rd, r9, r10, cc) }
+ true
 
 // --- 3. 1..6-statement pure leaf, `?T`, and fallible leaf inlining ---
 _unwrap_body_expr(sm *Sema, sid uint) uint:

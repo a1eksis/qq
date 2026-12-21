@@ -4,13 +4,13 @@ import ast.*; import pool.*; import tys.*
 MAX_MONO_DEPTH = 64
 MAX_MONO_TOTAL = 8192
 
-emit_mono_limit(sm *Sema, fi, ln, col uint, rep bool) uses alloc mem io:
+emit_mono_limit(sm *Sema, fi, ln, col uint, rep bool, msg str="monomorphization depth limit exceeded") uses alloc mem io:
  sm.mono_limit_hit = true
  if rep:
   k = (fi << 36) ^ (ln << 12) ^ col
-  if !sm.mono_rep.has(k) { sm.mono_rep.set(k, 1); err_code(sm.ctx, "E020", fi, ln, col, "monomorphization depth limit exceeded") }
+  if !sm.mono_rep.has(k) { sm.mono_rep.set(k, 1); err_code(sm.ctx, "E020", fi, ln, col, msg) }
 
-_ty_mono_ok(sm *Sema, ty, d uint, budget *uint) bool:
+_ty_mono_ok(sm const *Sema, ty, d uint, budget *uint) bool:
  if d >= MAX_MONO_DEPTH || *budget == 0: return false
  *budget -= 1
  if ty == NO || ty == T_ERR: return true
@@ -30,21 +30,26 @@ _ty_mono_ok(sm *Sema, ty, d uint, budget *uint) bool:
   if ei.is_mono { for i..ei.orig_n { if !_ty_mono_ok(sm, sm.tids[ei.orig_s + i], d + 1, budget) { return false } } }
  true
 
-check_mono_limit(sm *Sema, args *Vec<uint>, fi, ln, col uint, rep bool) bool uses alloc mem io:
+_mono_ok(sm const *Sema, args const []uint) bool:
  tot = sm.mono_s.len + sm.mono_e.len + sm.mono_f.len + sm.mono_m.len
+ if sm.mono_depth >= MAX_MONO_DEPTH || tot >= MAX_MONO_TOTAL: return false
  budget = 512
- if sm.mono_depth < MAX_MONO_DEPTH && tot < MAX_MONO_TOTAL:
-  ok = true
-  for i..args.len { if !_ty_mono_ok(sm, args[i], 0, &budget) { ok = false; break } }
-  if ok: return true
- emit_mono_limit(sm, fi, ln, col, rep)
- false
+ for arg in args { if !_ty_mono_ok(sm, arg, 0, &budget): return false }
+ true
 
-try_mangle(sm *Sema, base str, args *Vec<uint>, fi, ln, col uint, rep bool) str uses alloc mem io:
- sb = str.buf_new(); sb.push(base)
- for i..args.len { if sb.len > 4096 { break }; sb.push_byte('$'); sb.push_u64(args[i]) }
- if sb.len > 4096 { sb.close(); emit_mono_limit(sm, fi, ln, col, rep); return "" }
- sm.ctx.sp.take(&sb)
+try_mangle(sm *Sema, base str, args const []uint, fi, ln, col uint, rep bool) str uses alloc mem io:
+ n = base.len
+ for i..args.len { if n > 4096 { break }; n += 1 + str.digits10(args[i]) }
+ if n > 4096 { emit_mono_limit(sm, fi, ln, col, rep, "generic specialization name exceeds 4096 bytes"); return "" }
+ out = sm.ctx.sp.alloc_bytes(n)[..n]
+ if base.len > 0: memcpy(out.ptr, base.ptr, base.len)
+ // fmt_u64 writes into the tail, so fill the suffix from right to left.
+ i = args.len
+ while i > 0:
+  i--
+  n -= str.fmt_u64(args[i], out[..n]).len + 1
+  out[n] = '$'
+ out as str
 
 subst_lookup(sm *Sema, ss uint, sn uint, nm str) uint:
  for i..sn:
@@ -52,16 +57,13 @@ subst_lookup(sm *Sema, ss uint, sn uint, nm str) uint:
   if su.name == nm: return su.ty
  NO
 
-push_subst(sm *Sema, tp_s uint, tp_n uint, args Vec<uint>) uint uses alloc:
- av = args; st = sm.substs.len
- for i..tp_n:
-  nm = sm.ctx.strs[tp_s + i]
-  tv = if i < av.len: av[i] else: T_ERR
-  sm.substs.push(Subst{name=nm ty=tv})
- av.close(); st
+push_subst(sm *Sema, tp_s uint, args const []uint) uint uses alloc:
+ st = sm.substs.len
+ for i,ty in args: sm.substs.push(Subst{name=sm.ctx.strs[tp_s+i] ty})
+ st
 
 // Internal lookup only. Identifiers contain no dot, so the suffix can be raw type IDs.
-_mono_key(sm *Sema,mi uint,base str,args *Vec<uint>) str uses alloc mem:
+_mono_key(sm *Sema,mi uint,base str,args const []uint) str uses alloc mem:
  data=if args.len==0: "" else: (args.ptr as const *byte)[..args.len*8] as str
  key_mi2(&sm.ctx.sp,mi,base,data)
 
@@ -85,7 +87,7 @@ resolve_named(sm *Sema,mi uint,name str,ss,sn,fi,ln,col uint,rep bool) uint uses
  if rep: err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown type '", name, "'"))
  return T_ERR
 
-resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
+resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool) uint uses alloc mem io:
  te = sm.ctx.tys[te_id]
  k = te.kind
  if k == TE_VOID: return T_VOID
@@ -115,23 +117,12 @@ resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, co
     else:
      ptmi = imports.resolve_prelude(sm, mi, te.s2, imports.PK_GTYPE)
      if ptmi != NO: tmi = ptmi
-  rargs = vec.with_cap<uint>(te.b)
-  for i..te.b:
-   rargs.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
-  gk = key_mi(&sm.ctx.sp, tmi, te.s2)
-  res = T_ERR
-  if _ = sm.gstruct_map.get(gk):
-   check_priv(sm, mi, tmi, te.s2, fi, ln, col, rep)
-   sid = inst_struct(sm, tmi, te.s2, rargs, fi, ln, col, rep)
-   return if sid == NO: T_ERR else: sm.mk_struct(sid)
-  elif _ = sm.genum_map.get(gk):
-   check_priv(sm, mi, tmi, te.s2, fi, ln, col, rep)
-   eid = inst_enum(sm, tmi, te.s2, rargs, fi, ln, col, rep)
-   return if eid == NO: T_ERR else: sm.mk_enum(eid)
-  elif rep:
-   err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown generic type '", te.s2, "'"))
-  rargs.close()
-  return res
+  if te.b == 1:
+   arg = resolve_ty(sm, mi, sm.ctx.ids[te.a], ss, sn, fi, ln, col, rep)
+   return _generic_ty(sm, mi, tmi, te.s2, [arg], fi, ln, col, rep)
+  use args = vec.with_cap<uint>(te.b)
+  for i..te.b: args.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
+  return _generic_ty(sm, mi, tmi, te.s2, args[..], fi, ln, col, rep)
  if k == TE_PTR:
   it = resolve_ty(sm, mi, te.a, ss, sn, fi, ln, col, rep); return sm.mk_ptr(te.flag, it)
  if k == TE_SLICE:
@@ -143,17 +134,14 @@ resolve_ty(sm *Sema, mi uint, te_id uint, ss uint, sn uint, fi uint, ln uint, co
   n = if te.flag: layout.array_len(sm,mi,&te,ss,sn,fi,ln,col,rep) ?? 0 else: te.b
   if it != T_ERR && (safety_util.check_size_cap(sm, n, fi, ln, col, rep) || safety_util.check_size_cap(sm, safety_util.sat_mul_sz(sm.ty_size(it), n), fi, ln, col, rep)): n = 0
   return sm.mk_array(it, n)
- if k == TE_FNPTR || k == TE_CLOSURE:
+ if k in TE_FNPTR, TE_CLOSURE, TE_TUPLE:
   ps = vec.with_cap<uint>(te.b)
   for i..te.b:
    ps.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
+  if k == TE_TUPLE: return lambda.intern_tuple(sm, ps)
   p_s = sm.push_tids(&ps); p_n = ps.len; ps.close()
   rt = if te.c == NO: T_VOID else: resolve_ty(sm, mi, te.c, ss, sn, fi, ln, col, rep)
   return if k == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, rep)) else: sm.mk_fnptr(p_s, p_n, rt)
- if k == TE_TUPLE:
-  es = vec.with_cap<uint>(te.b)
-  for i..te.b: es.push(resolve_ty(sm, mi, sm.ctx.ids[te.a + i], ss, sn, fi, ln, col, rep))
-  return lambda.intern_tuple(sm, es)
  T_ERR
 
 _bad_arity(sm *Sema,nm str,want,got,fi,ln,col uint,rep bool):
@@ -161,57 +149,57 @@ _bad_arity(sm *Sema,nm str,want,got,fi,ln,col uint,rep bool):
   msg=f"'{nm}' expects {want} type argument(s), got {got}"
   err_code(sm.ctx,"E111",fi,ln,col,sm.ctx.sp.take(&msg))
 
-inst_struct(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
- args = args_in
- mk = _mono_key(sm, tmi, nm, &args)
- if sid = sm.mono_s.get(mk) { args.close(); return sid }
- if !check_mono_limit(sm, &args, fi, ln, col, rep) { args.close(); return NO }
+_generic_ty(sm *Sema, mi, tmi uint, nm str, args const []uint, fi, ln, col uint, rep bool) uint uses alloc mem io:
  gk = key_mi(&sm.ctx.sp, tmi, nm)
- tidx = sm.gstruct_map.get(gk) ?? 0
- gt = sm.gstructs[tidx]
- dl = sm.ctx.decls[gt.decl_idx]
- if args.len!=dl.b:
-  _bad_arity(sm,nm,dl.b,args.len,fi,ln,col,rep)
-  args.close(); return NO
- mnm = try_mangle(sm, nm, &args, fi, ln, col, rep)
- if mnm.len == 0 { args.close(); return NO }
- os = sm.push_tids(&args); on = args.len
- ss = push_subst(sm, dl.a, dl.b, args)
- sid = sm.structs.len
- sm.structs.push(SInfo{module=tmi name=mnm orig_mod=tmi orig_name=nm orig_s=os orig_n=on decl_idx=gt.decl_idx sub_s=ss is_mono=true is_packed=dl.flag align=1})
- sm.mono_s.set(mk, sid)
- sm.struct_map.set(key_mi(&sm.ctx.sp, tmi, mnm), sid)
- sm.mono_depth++
- sm.st_mdepth.set(sid, sm.mono_depth)
- _=layout_struct(sm, sid, tmi, dl.c, dl.d, ss, dl.b, dl.file, false)
- sm.mono_depth--
- sid
+ is_enum = !sm.gstruct_map.has(gk)
+ if is_enum && !sm.genum_map.has(gk):
+  if rep: err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown generic type '", nm, "'"))
+  return T_ERR
+ check_priv(sm, mi, tmi, nm, fi, ln, col, rep)
+ id = _inst_type(sm, tmi, nm, args, is_enum, fi, ln, col, rep)
+ if id == NO: return T_ERR
+ if is_enum: sm.mk_enum(id) else: sm.mk_struct(id)
 
-inst_enum(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
- args = args_in
- mk = _mono_key(sm, tmi, nm, &args)
- if eid = sm.mono_e.get(mk) { args.close(); return eid }
- if !check_mono_limit(sm, &args, fi, ln, col, rep) { args.close(); return NO }
+inst_struct(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ use args = args_in
+ _inst_type(sm, tmi, nm, args[..], false, fi, ln, col, rep)
+
+inst_enum(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ use args = args_in
+ _inst_type(sm, tmi, nm, args[..], true, fi, ln, col, rep)
+
+_inst_type(sm *Sema, tmi uint, nm str, args const []uint, is_enum bool, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ mk = _mono_key(sm, tmi, nm, args)
+ id = if is_enum: sm.mono_e.get(mk) ?? NO else: sm.mono_s.get(mk) ?? NO
+ if id != NO: return id
+ if !_mono_ok(sm, args) { emit_mono_limit(sm, fi, ln, col, rep); return NO }
  gk = key_mi(&sm.ctx.sp, tmi, nm)
- tidx = sm.genum_map.get(gk) ?? 0
- gt = sm.genums[tidx]
+ gt = if is_enum: sm.genums[sm.genum_map.get(gk) ?? 0] else: sm.gstructs[sm.gstruct_map.get(gk) ?? 0]
  dl = sm.ctx.decls[gt.decl_idx]
- if args.len!=dl.b:
-  _bad_arity(sm,nm,dl.b,args.len,fi,ln,col,rep)
-  args.close(); return NO
- mnm = try_mangle(sm, nm, &args, fi, ln, col, rep)
- if mnm.len == 0 { args.close(); return NO }
- os = sm.push_tids(&args); on = args.len
- ss = push_subst(sm, dl.a, dl.b, args)
- eid = sm.enums.len
- sm.enums.push(EInfo{module=tmi name=mnm orig_mod=tmi orig_name=nm orig_s=os orig_n=on decl_idx=gt.decl_idx sub_s=ss is_mono=true size=4 align=4})
- sm.mono_e.set(mk, eid)
- sm.enum_map.set(key_mi(&sm.ctx.sp, tmi, mnm), eid)
+ if args.len != dl.b:
+  _bad_arity(sm, nm, dl.b, args.len, fi, ln, col, rep)
+  return NO
+ mnm = try_mangle(sm, nm, args, fi, ln, col, rep)
+ if mnm.len == 0: return NO
+ os = sm.tids.len; sm.tids.extend_slice(args)
+ ss = push_subst(sm, dl.a, args)
  sm.mono_depth++
- sm.en_mdepth.set(eid, sm.mono_depth)
- _=layout_enum(sm, eid, tmi, dl.c, dl.d, ss, dl.b, dl.file, false)
+ if is_enum:
+  id = sm.enums.len
+  sm.enums.push(EInfo{module=tmi name=mnm orig_mod=tmi orig_name=nm orig_s=os orig_n=args.len decl_idx=gt.decl_idx sub_s=ss is_mono=true size=4 align=4})
+  sm.mono_e.set(mk, id)
+  sm.enum_map.set(key_mi(&sm.ctx.sp, tmi, mnm), id)
+  sm.en_mdepth.set(id, sm.mono_depth)
+  _=layout_enum(sm, id, tmi, dl.c, dl.d, ss, dl.b, dl.file, false)
+ else:
+  id = sm.structs.len
+  sm.structs.push(SInfo{module=tmi name=mnm orig_mod=tmi orig_name=nm orig_s=os orig_n=args.len decl_idx=gt.decl_idx sub_s=ss is_mono=true is_packed=dl.flag align=1})
+  sm.mono_s.set(mk, id)
+  sm.struct_map.set(key_mi(&sm.ctx.sp, tmi, mnm), id)
+  sm.st_mdepth.set(id, sm.mono_depth)
+  _=layout_struct(sm, id, tmi, dl.c, dl.d, ss, dl.b, dl.file, false)
  sm.mono_depth--
- eid
+ id
 
 layout_struct(sm *Sema, sid uint, mi uint, fs_ uint, fn_ uint, ss uint, sn uint, fi uint, rep bool) bool uses alloc mem io:
  cur = sm.structs[sid]
@@ -405,11 +393,11 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
  if is_mono: coll.validate_fn_defaults(sm, fid)
  fid
 
-inst_fn(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi uint, ln uint, col uint, rep bool) uint uses alloc mem io:
- args = args_in
- mk = _mono_key(sm, tmi, nm, &args)
- if fid = sm.mono_f.get(mk) { args.close(); return fid }
- if !check_mono_limit(sm, &args, fi, ln, col, rep) { args.close(); return NO }
+inst_fn(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi, ln, col uint, rep bool) uint uses alloc mem io:
+ use args = args_in
+ mk = _mono_key(sm, tmi, nm, args[..])
+ if fid = sm.mono_f.get(mk): return fid
+ if !_mono_ok(sm, args[..]) { emit_mono_limit(sm, fi, ln, col, rep); return NO }
  gk = key_mi(&sm.ctx.sp, tmi, nm)
  tidx = sm.gfn_map.get(gk) ?? 0
  gt = sm.gfns[tidx]
@@ -417,10 +405,10 @@ inst_fn(sm *Sema, tmi uint, nm str, args_in Vec<uint>, fi uint, ln uint, col uin
  fd = sm.ctx.fndecls[dl.a]
  if args.len!=fd.tp_n:
   _bad_arity(sm,nm,fd.tp_n,args.len,fi,ln,col,rep)
-  args.close(); return NO
- mnm = try_mangle(sm, nm, &args, fi, ln, col, rep)
- if mnm.len == 0 { args.close(); return NO }
- ss = push_subst(sm, fd.tp_s, fd.tp_n, args)
+  return NO
+ mnm = try_mangle(sm, nm, args[..], fi, ln, col, rep)
+ if mnm.len == 0: return NO
+ ss = push_subst(sm, fd.tp_s, args[..])
  sm.mono_depth++
  fid = build_fn(sm, tmi, NO, mnm, dl.a, ss, fd.tp_n, true)
  sm.fn_mdepth.set(fid, sm.mono_depth)
@@ -440,15 +428,16 @@ method_template(sm *Sema,sid uint,mname str) uint uses alloc mem:
  mk=trust { key_mi2(&sm.ctx.sp,mi,nm,mname) }
  sm.gmethod_map.get(mk) ?? NO
 
-lookup_method(sm *Sema, sid uint, mname str, extra_in Vec<uint>, fi uint, ln uint, col uint, rep bool,tmpl uint=NO) uint uses alloc mem io:
- extra = extra_in; is_empty = extra.len == 0; sm.mono_limit_hit = false
+lookup_method(sm *Sema, sid uint, mname str, extra_in Vec<uint>, fi, ln, col uint, rep bool, tmpl uint=NO) uint uses alloc mem io:
+ use extra = extra_in
+ is_empty = extra.len == 0; sm.mono_limit_hit = false
  if is_empty:
   kb byte[128]; k=key_mi_buf(kb,sid,mname,&sm.ctx.sp)
-  if fid = sm.method_map.get(k) { extra.close(); return fid }
+  if fid = sm.method_map.get(k): return fid
  tidx=if tmpl!=NO: tmpl else: method_template(sm,sid,mname)
- if tidx == NO { extra.close(); return NO }
- mk = _mono_key(sm, sid, mname, &extra)
- if fid = sm.mono_m.get(mk) { extra.close(); return fid }
+ if tidx == NO: return NO
+ mk = _mono_key(sm, sid, mname, extra[..])
+ if fid = sm.mono_m.get(mk): return fid
  gt=sm.gmethods[tidx]; tmi=gt.module
  is_e=sid>=RECV_ENUM
  is_m=if is_e: sm.enums[sid-RECV_ENUM].is_mono else: sm.structs[sid].is_mono
@@ -456,21 +445,26 @@ lookup_method(sm *Sema, sid uint, mname str, extra_in Vec<uint>, fi uint, ln uin
  fd = sm.ctx.fndecls[dl.a]
  if extra.len!=fd.tp_n:
   _bad_arity(sm,mname,fd.tp_n,extra.len,fi,ln,col,rep)
-  extra.close(); return NO
- rargs = vec.new<uint>()
+  return NO
+ os = 0; on = 0
  if is_m:
   os = if is_e: sm.enums[sid - RECV_ENUM].orig_s else: sm.structs[sid].orig_s
   on = if is_e: sm.enums[sid - RECV_ENUM].orig_n else: sm.structs[sid].orig_n
-  for i..on: rargs.push(sm.tids[os + i])
- if !check_mono_limit(sm, &rargs, fi, ln, col, rep) || !check_mono_limit(sm, &extra, fi, ln, col, rep) { rargs.close(); extra.close(); return NO }
- mnm = if extra.len == 0: mname else: try_mangle(sm, mname, &extra, fi, ln, col, rep)
- if extra.len > 0 && mnm.len == 0 { rargs.close(); extra.close(); return NO }
+ if !_mono_ok(sm, sm.tids[os..os+on]) || !_mono_ok(sm, extra[..]):
+  emit_mono_limit(sm, fi, ln, col, rep)
+  return NO
+ mnm = if is_empty: mname else: try_mangle(sm, mname, extra[..], fi, ln, col, rep)
+ if !is_empty && mnm.len == 0: return NO
  ts = fd.rtp_s; tn = fd.rtp_n
  if tn == 0 && is_m:
   di = if is_e: sm.enums[sid - RECV_ENUM].decl_idx else: sm.structs[sid].decl_idx
   gd = sm.ctx.decls[di]; ts = gd.a; tn = gd.b
- ss = push_subst(sm, ts, tn, rargs)
- _=push_subst(sm, fd.tp_s, fd.tp_n, extra)
+ // Bind receiver names before build_fn can grow sm.tids.
+ ss = sm.substs.len
+ for i..tn:
+  ty = if i < on: sm.tids[os + i] else: T_ERR
+  sm.substs.push(Subst{name=sm.ctx.strs[ts+i] ty})
+ _=push_subst(sm, fd.tp_s, extra[..])
  sn = sm.substs.len - ss
  sm.mono_depth++
  fid = build_fn(sm, tmi, sid, mnm, dl.a, ss, sn, true)

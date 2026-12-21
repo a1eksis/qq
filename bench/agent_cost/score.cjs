@@ -30,6 +30,9 @@ function score(rows) {
       if (attempts.length === 1) group.first_pass++
     }
   }
+  for (const group of runs.values()) {
+    group.first_pass_rate = group.tasks ? group.first_pass / group.tasks : null
+  }
   for (const name of ['cl100k_base', 'o200k_base']) {
     const enc = getEncoding(name)
     for (const group of runs.values()) group[name] = { initial: 0, repairs: 0 }
@@ -41,7 +44,8 @@ function score(rows) {
     }
     for (const group of runs.values()) {
       const counts = group[name]
-      counts.source_per_verified = group.verified ? (counts.initial + counts.repairs) / group.verified : null
+      counts.total = counts.initial + counts.repairs
+      counts.source_per_verified = group.verified ? counts.total / group.verified : null
     }
   }
   return [...runs.values()]
@@ -49,11 +53,13 @@ function score(rows) {
 
 if (process.argv[2] === '--test') {
   const row = { run: 'qq', task: 'one', result: 'pass', attempts: ['x'] }
-  const [a, b] = score([row, { ...row, task: 'two', attempts: ['x', 'y'] },
-    { ...row, task: 'three', result: 'fail' }, { ...row, run: 'other', result: 'fail' },
-    { ...row, task: 'four', result: 'unsupported', attempts: [] }])
-  assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 4])
-  assert.deepEqual(a.cl100k_base, { initial: 3, repairs: 1, source_per_verified: 2 })
+  const [a, b, c] = score([row, { ...row, task: 'two', attempts: ['x', 'y'] },
+    { ...row, task: 'three', result: 'fail', attempts: ['x', 'y', 'x y'] }, { ...row, run: 'other', result: 'fail' },
+    { ...row, task: 'four', result: 'unsupported', attempts: [] },
+    { ...row, run: 'unavailable', result: 'unsupported', attempts: [] }])
+  assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 6])
+  assert.deepEqual([a.first_pass_rate, b.first_pass_rate, c.first_pass_rate], [1 / 3, 0, null])
+  assert.deepEqual(a.cl100k_base, { initial: 3, repairs: 4, total: 7, source_per_verified: 3.5 })
   assert.deepEqual(a.o200k_base, a.cl100k_base)
   assert.equal(b.o200k_base.source_per_verified, null)
   assert.throws(() => score([row, row]), /duplicate/)

@@ -130,6 +130,25 @@ impl Checker<'_> {
         result.is_some_and(|v| self.fresh_constructor(arena, v, inputs))
     }
 
+    // A const pointer may borrow the fresh record or one scalar field through dispatch.
+    pub(super) fn plan_arg_address(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, call: ExprId, pi: usize, place: ExprId) {
+        if sc.auto.caller.is_none() { return; }
+        let base = match *arena.get_expr(place).0 {
+            Expr::Field { base, .. } if matches!(self.expr_res.get(&place), Some(ExprRes::FieldAccess(..)))
+                && self.independent_scalar(self.expr_ty[place.0 as usize]) => base,
+            Expr::StructLit { .. } | Expr::Call { .. } | Expr::Try(_) if self.is_ty(place, |t| matches!(t, Ty::Struct(_))) => place,
+            _ => return,
+        };
+        if !sum.is_owning_expr(&self.types, &self.expr_ty, base) || !self.fresh_base(arena, base, false) { return; }
+        let Some(f) = self.free_call(call) else { return };
+        let sig = &self.fns[f.0 as usize];
+        if sig.params.len() >= 64 || self.fn_calls_extern.contains(&f) || !self.independent_result(sig)
+            || !sig.params.get(pi).is_some_and(|p| p.1 != NO_TY && matches!(self.types.get(p.1), Ty::Ptr { is_const: true, .. }))
+            || sig.params.iter().enumerate().any(|(i, p)| i != pi && !self.independent_scalar(p.1))
+            || self.may_keep_view(sum, f, pi + 1) { return; }
+        self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
+    }
+
     // A view may borrow a temporary until a synchronous outer call finishes.
     pub(super) fn plan_arg_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, call: ExprId, ai: usize, arg: ExprId) {
         let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&arg) else { return };

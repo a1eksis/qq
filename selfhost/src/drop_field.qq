@@ -120,14 +120,11 @@ bind_addr(sc *SCtx, lid, eid uint) uses alloc mem:
  v=if sc.sum.is_owning_expr(sc.sm,e.a): _root(sc,e.a) else: safety_projection.descriptor_local(sc,e.a)
  if v!=NO: sc.dl.pointees.set(lid,v)
 
-// FL_CLOSED means "may be closed". Retain a definite empty path only for
-// direct parameter.close() calls so branch joins can weaken the proof.
-note_param_close(sc *SCtx, st *State, cid, v uint) uses alloc mem:
- sm=sc.sm; ctx=sm.ctx
- if sc.dl.in_ambig || cid>=ctx.exprs.len || ctx.exprs[cid].kind!=EK_CALL: return
- callee=ctx.exprs[cid].a; ci=sm.einfo[callee]
- if ci.rk!=RK_METHOD || ci.r2!=0 || sm.fns[ci.r1].par_n!=0 || sm.fns[ci.r1].name!="close": return
- if safety_field.param_root(sc,st,ctx.exprs[callee].a)==v:
+// Only a direct p.close() or drop_val(p) proves a whole parameter empty.
+note_param_close(sc *SCtx, st *State, id uint) uses alloc mem:
+ if sc.dl.in_ambig: return
+ v=safety_field.param_root(sc,st,id)
+ if v!=NO && (st.flags[v]&FL_CLOSED)!=0:
   pid=intern_cpath(sc,"")
   st.cpaths.push(CPath{vid=v pid=pid})
 

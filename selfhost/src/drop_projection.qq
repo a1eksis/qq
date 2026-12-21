@@ -151,6 +151,22 @@ plan_receiver(sc *SCtx, fid, recv, id uint) bool uses alloc mem:
  note_temp(sc, recv, sc.in_trust, false)
  true
 
+// A const pointer may borrow the fresh record or one scalar field through dispatch.
+plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
+ if sc.dl.fid==NO: return
+ sm=sc.sm; base=place; k=sm.ctx.exprs[place].kind; ty=sm.einfo[place].ty
+ if k==EK_FIELD:
+  if sm.einfo[place].rk!=RK_FIELD || !_plain(sm,ty): return
+  base=sm.ctx.exprs[place].a
+ elif !(k in EK_STRUCT,EK_CALL,EK_TRY) || ty==NO || sm.tys[ty].kind!=K_STRUCT: return
+ if !sc.sum.is_owning_expr(sm,base) || !_fresh_base(sm,base,false): return
+ f=sm.fns[fid]
+ if f.recv!=NO || f.calls_extern || f.par_n>=64 || pi>=f.par_n || !fstr.independent_result(sm,f.ret,f.fallible): return
+ pt=sm.fparams[f.par_s+pi].ty
+ if pt==NO || !sm.is_const_ptr(pt): return
+ for i..f.par_n: if i!=pi && !_plain(sm,sm.fparams[f.par_s+i].ty): return
+ if !fstr.may_keep_view(sc,fid,pi+1): note_temp(sc,base,sc.in_trust,false)
+
 // A view may borrow a temporary until a synchronous outer call finishes.
 plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx

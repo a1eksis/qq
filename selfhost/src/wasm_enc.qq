@@ -58,7 +58,7 @@ I32_REINT_F32 = 0xbc; I64_REINT_F64 = 0xbd; F32_REINT_I32 = 0xbe; F64_REINT_I64 
 I64_EXT8_S = 0xc2; I64_EXT16_S = 0xc3; I64_EXT32_S = 0xc4
 TRUNC_SAT_F32_S = 0x04; TRUNC_SAT_F32_U = 0x05; TRUNC_SAT_F64_S = 0x06; TRUNC_SAT_F64_U = 0x07
 
-struct SigTab: sp pool.Pool, keys Vec<str>, m map.StrMap
+struct SigTab: sp pool.Pool, keys Vec<str>, m map.StrMap, i64s uint[32]
 
 sig_new() SigTab: SigTab{sp=pool.pool_new() keys=vec.new<str>() m=map.str_new()}
 
@@ -68,16 +68,22 @@ sig_intern(st *SigTab, raw *Buf) uint uses alloc mem:
  id = st.keys.len; k = st.sp.dup(s); st.keys.push(k); st.m.set(k, id); raw.close(); id
 
 sig_i64(st *SigTab, np uint, has_ret bool) uint uses alloc mem:
+ // Cache common all-i64 signatures by arity and result bit. Zero means uncached.
+ key = np * 2 + (has_ret as uint)
+ if key < st.i64s.len && st.i64s[key] != 0: return st.i64s[key] - 1
  b = str.buf_with_cap(np + 6); b.push_byte(0x60); uleb(&b, np)
  for _i..np: b.push_byte(I64)
  if has_ret { b.push_byte(1); b.push_byte(I64) } else: b.push_byte(0)
- sig_intern(st, &b)
+ id = sig_intern(st, &b)
+ if key < st.i64s.len: st.i64s[key] = id + 1
+ id
 
 sig_code(st *SigTab, c uint) uint uses alloc mem:
+ if c == 1: return sig_i64(st, 1, false)
+ if c == 9: return sig_i64(st, 0, true)
  b = str.buf_with_cap(10); b.push_byte(0x60)
  i3 = I32 as byte; i6 = I64 as byte; f6 = F64 as byte
  if c == 0 { b.push_byte(2); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }
- elif c == 1 { b.push_byte(1); b.push_byte(i6); b.push_byte(0) }
  elif c == 2 { b.push_byte(1); b.push_byte(f6); b.push_byte(0) }
  elif c == 3 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
  elif c == 4 { b.push_byte(4); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
@@ -85,7 +91,6 @@ sig_code(st *SigTab, c uint) uint uses alloc mem:
  elif c == 6 { b.push_byte(1); b.push_byte(i3); b.push_byte(1); b.push_byte(i6) }
  elif c == 7 { b.push_byte(2); b.push_byte(i3); b.push_byte(i3); b.push_byte(1); b.push_byte(i3) }
  elif c == 8 { b.push_byte(0); b.push_byte(1); b.push_byte(i3) }
- elif c == 9 { b.push_byte(0); b.push_byte(1); b.push_byte(i6) }
  elif c == 10 { b.push_byte(1); b.push_byte(i3); b.push_byte(0) }
  elif c == 12 { b.push_byte(2); b.push_byte(i6); b.push_byte(i6); b.push_byte(1); b.push_byte(i3) }
  elif c == 13 { b.push_byte(3); b.push_byte(i3); b.push_byte(i3); b.push_byte(i3); b.push_byte(0) }

@@ -7,12 +7,16 @@ parse_import(p *Parser) Import uses alloc mem io:
  ip = ""
  if p.at(TK_STR): ip = p.bump_str()
  else:
-  sb = str.buf_new()
-  sb.push(p.expect_id("module path"))
-  while p.eat(TK_SLASH):
-   sb.push_byte('/')
-   sb.push(p.expect_id("module segment"))
-  ip = p.ctx.sp.take(&sb)
+  ip = p.expect_id("module path")
+  if p.eat(TK_SLASH):
+   part = p.expect_id("module segment")
+   if !p.at(TK_SLASH): ip = pool.join3(&p.ctx.sp,ip,"/",part)
+   else:
+    sb = f"{ip}/{part}"
+    while p.eat(TK_SLASH):
+     sb.push_byte('/')
+     sb.push(p.expect_id("module segment"))
+    ip = p.ctx.sp.take(&sb)
  if p.eat(TK_DOT):
   _=p.expect(TK_STAR, "`*`")
   return Import{target=NO path=ip kind=IK_ALL line=t.line col=t.col}
@@ -263,7 +267,9 @@ _parse_params(p *Parser, allow_def bool) Span:
  while !p.at(TK_RPAREN) && !p.at(TK_EOF):
   p.skip_nl_doc()
   if p.at(TK_RPAREN) || p.at(TK_EOF): break
-  uf = p.eat(TK_USE)
+  // Preserve even untyped `use NAME`. Write `use: T` to name the parameter itself.
+  uf = p.at_use_param()
+  if uf: p.bump()
   if uf && p.ctx.params.len > pm { dt = p.def_uint(); pm = _param_group(p, pm, dt) }
   typed = p.ctx.params.len > pm && (p.eat(TK_COLON) || _starts_param_type(p))
   if !typed:

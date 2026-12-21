@@ -36,7 +36,7 @@ impl Checker<'_> {
         Some(self.resolve_type_ctx(ctx, &TypeExpr::Generic { module, name, args: type_args.to_vec() }, span))
     }
 
-    pub(super) fn check_generic_ref(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, type_args: &[TypeExpr], as_callee: bool) -> TyId {
+    pub(super) fn resolve_generic_ref(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, base: ExprId, type_args: &[TypeExpr]) -> Option<FnId> {
         let span = arena.get_expr(id).1;
         let resolved: Vec<TyId> = type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, span)).collect();
         let target = match arena.get_expr(base).0 {
@@ -60,17 +60,13 @@ impl Checker<'_> {
             if ctx.report {
                 self.diags.error("E108", span, "generic type arguments require a generic function or type");
             }
-            return self.types.error;
+            return None;
         };
         self.check_privacy(ctx.module, tmi, &name, span, ctx.report);
-        let Some(fid) = self.instantiate_fn(tmi, &name, &resolved, span, ctx.report) else {
-            return self.types.error;
-        };
-        if as_callee {
-            self.record_caller(ctx, fid);
-            if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
-            return self.fns[fid.0 as usize].ret;
-        }
+        self.instantiate_fn(tmi, &name, &resolved, span, ctx.report)
+    }
+
+    pub(super) fn fn_value(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, span: Span) -> TyId {
         self.record_call(ctx, fid);
         let feff = self.fns[fid.0 as usize].effective_effects();
         ctx.used_effects = ctx.used_effects.union(feff);
@@ -273,6 +269,10 @@ impl Checker<'_> {
                 if kind == BindingKind::Receiver { continue; }
                 if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
                     self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
+                } else if ctx.report && kind != BindingKind::Loop && elems.len() == names.len()
+                    && matches!(self.types.get(ft), Ty::Array { .. }) && self.types.is_slice_like(self.types.unwrap_opts(prev))
+                {
+                    self.diags.error("E116", span, format!("cannot unpack an array into view '{nm}' (bind the array first)"));
                 }
             } else {
                 ctx.define(nm, ft);

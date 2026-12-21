@@ -208,13 +208,21 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_condition(&mut self, arena: &Arena, id: ExprId, name: &str, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> VarId {
-        self.check_const_value(arena, id, None, sum, sc);
         let ty = self.expr_ty[id.0 as usize];
         // Resolve the source before shadowing it in "if x=x".
         let var = sc.intern_vid((4, id.0), name);
-        if ty != NO_TY && let Ty::Opt(inner) = *self.types.get(ty) && sum.is_owning_ty(&self.types, inner) {
-            self.consume_place(arena, id, sum, sc, st);
-            self.track_local(sc, st, sum, Binding::Cond(id), var, inner, arena.get_expr(id).1, true);
+        let payload = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
+            .filter(|&inner| sum.is_owning_ty(&self.types, inner));
+        if payload.is_some() && let Expr::Deref(p) = *arena.get_expr(id).0
+            && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
+            // Like a borrowed enum payload, this copy never owns cleanup.
+            sc.match_owners.push((var, true));
+        } else {
+            self.check_const_value(arena, id, None, sum, sc);
+            if let Some(inner) = payload {
+                self.consume_place(arena, id, sum, sc, st);
+                self.track_local(sc, st, sum, Binding::Cond(id), var, inner, arena.get_expr(id).1, true);
+            }
         }
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
         var

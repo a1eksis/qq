@@ -11,13 +11,13 @@ An empirical log of recurring first-attempt agent friction patterns observed whi
 | `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `FIXED in v0.7.4` (`.rodata` `str` consts, `.len`, defaults, `match`) | `+4` / `+4` tok | Eliminated across all 6 backends (`-10` `o200k` tok in `bench/agent_cost`) |
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
 | `F05` | Narrowing casts on bounded integer results (`&`, `>>`, `%`) | `E116` | `FIXED in v0.7.4` | `+3` / `+3` tok | Eliminated for proven final masks, unsigned shifts & remainders |
-| `F06` | Unbraced `: a; b` inline multi-stmt & `: { ... }` syntax habits | `E017` / `E100` | `FIXED diag in v0.6.5` (rule intentional) | `+1` / `+1` tok | Medium (1 repair turn for Python/Rust transfer) |
+| `F06` | Unbraced `: a; b` inline multi-stmt & `: { ... }` syntax habits | `E017` / `E100` | `E017` with a byte edit for unambiguous blocks | `+1` / `+1` tok | Medium (1 repair turn for Python/Rust transfer) |
 | `F07` | 500-line per-file cap forcing artificial splits across dense modules | Policy (`<=500L`) | `POLICY — Ongoing` | Cross-module qual overhead | Low–Medium (loses `_`-private locality) |
 | `F08` | `qq safety --json` aggregates transitive `std/` `trust` into user `unsafe_blocks` | `qq safety` | `FIXED in v0.7.3` | `+80..250` tok/task if avoiding `std/` | Eliminated (`-718` `o200k` tok across 4 tasks via `root_unsafe_blocks`/`root_uses_mem`) |
 | `F09` | Explicit `use` boilerplate & rvalue/discard owner leaks (M3b-1/2/3) | `E131` / leak | `FIXED in v0.7.0–v0.7.2` | `+1` / `+1` tok (+ temp vars) | Eliminated (`-99.7%` explicit `use` in `std/`) |
 | `F10` | Untyped integer constant narrowing (`MAX = 255` used as `byte`/`word`/`f64`) | `E116` | `FIXED in v0.6.6` | `+4` / `+4` tok | Eliminated (`-485` `o200k` tok in `std/` sweep) |
 | `F11` | Disjoint sibling-field borrows & missing invalidation location | `E130` | `FIXED in v0.6.1 + v0.7.1` | `+7` / `+7` tok (clone workaround) | Eliminated (`mutation: {file,line,col}` added) |
-| `F12` | Contextual contract keywords colliding with `req`/`ens`/`inv` identifiers | `E011` / `E012` | `FIXED in v0.6.4` (`with` still reserved) | `+1` / `+1` tok | Eliminated across `std/http`, `std/h2`, `selfhost/` |
+| `F12` | Contextual contract keywords colliding with `req`/`ens`/`inv` identifiers | `E011` / `E012` | `FIXED in v0.6.4` | `+1` / `+1` tok | Eliminated across `std/http`, `std/h2`, `selfhost/` |
 | `F13` | Nested generic `>>` / `>>=` lexing as shift operators | `E011` | `FIXED in v0.6.6` | `+1` / `+1` tok | Eliminated (`Box<Pair<uint, int>>` works bare) |
 | `F14` | Exhaustive `bool` match, `else trap()`/`else { ... }`, and OR-pattern binds | `E107` / `E018` | `FIXED in v0.6.5–v0.7.1` | `+4` / `+4` tok | Eliminated (dead `_:` arms no longer needed) |
 
@@ -54,9 +54,8 @@ Both checkers accept the assignment when the final operation proves the value fi
 ### `F06` — Inline `: a; b` and `: { ... }` Transfer Habits (`E017`, Rule Intentional)
 
 - **Observed during:** Cross-language agent authoring (`bench/agent_cost/tasks/04_kv_json/prog.qq`, `07_ringbuf/prog.qq`, and `ai.txt` draft): agents habitually write `if cond: { a; b }`, `f() uint: a = 1; a + 2`, or indented `catch:\n full:\n ...`.
-- **Live diagnostic (`v0.7.2`):** `: a; b` produces a clean targeted `E017: use '{ ... }' for multiple statements after ':'`, whereas `if cond: { ... }` and `catch:` emit cascading `expected expression` parse errors (`E100`).
-- **Required pattern:** Use `{ a; b }` WITHOUT a preceding `:` for inline blocks (`if cond { a; b }`), and braced `catch { tag: expr }` for error handlers.
-- **Candidate resolution:** Keep `{ ... }` without `:` as canonical syntax, and add a targeted single diagnostic when `:` is immediately followed by `{` or when `catch` is followed by `:` to prevent cascading `E100` noise.
+- Write `if cond { a; b }` for a block and `catch { tag: expr }` for an error handler. `: a; b` still needs braces.
+- Both compilers point at the redundant colon in `if cond: { count++ }` and offer the same edit. `--fix --atomic` rechecks the result before writing. An implicit record can also start with `{`, so ambiguous bodies are left alone. `bench/fix_edits.py` checks the byte ranges, including inside formatted strings.
 
 ### `F07` — 500-Line Per-File Cap Pressure (`POLICY — Ongoing`)
 
@@ -90,7 +89,7 @@ Both checkers accept the assignment when the final operation proves the value fi
 ### `F12` — Contextual `req` / `ens` / `inv` Keywords (`FIXED in v0.6.4`)
 
 - **Before (`v0.6.3`):** Reserving `req`, `ens`, and `inv` globally collided constantly with HTTP request parameters (`req *http.Req`), forcing awkward renames (`rq`, `r_req`) and wasted agent retries.
-- **Resolution:** Made `req`, `ens`, and `inv` purely contextual in contract/loop-clause positions (`v0.6.4`). `with` remains reserved for scoped implicit field access (`with expr`).
+- **Resolution:** Made `req`, `ens`, and `inv` purely contextual in contract/loop-clause positions (`v0.6.4`). `use` and `with` are now contextual too. See [keyword rules](../../STABILITY.md#reserved-vs-contextual-keywords-stable-v07).
 
 ### `F13` — Nested Generic `>>` Closing Without Spaces (`FIXED in v0.6.6`)
 

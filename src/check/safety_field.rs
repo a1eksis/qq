@@ -86,13 +86,14 @@ impl State {
 }
 
 impl Checker<'_> {
-    pub(super) fn copied_row(&self, ty: TyId) -> bool { ty == self.types.str_ || self.flat_record(ty) }
+    pub(super) fn copied_row(&self, ty: TyId) -> bool { ty == self.types.str_ || self.flat_record(ty, true) }
 
-    fn flat_record(&self, elem: TyId) -> bool {
+    fn flat_record(&self, elem: TyId, strings: bool) -> bool {
         if elem == NO_TY { return false; }
         let Ty::Struct(sid) = *self.types.get(elem) else { return false };
         self.types.structs[sid.0 as usize].fields.iter().all(|f|
-            f.ty != NO_TY && matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str)
+            f.ty != NO_TY && (matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
+                || (strings && f.ty == self.types.str_))
         )
     }
 
@@ -213,7 +214,7 @@ impl Checker<'_> {
         let ty = self.expr_ty[base.0 as usize];
         if ty == NO_TY { return None; }
         let (_, false, elem) = self.vec_buf_elem(ty)? else { return None };
-        if !self.flat_record(elem) { return None; }
+        if !self.flat_record(elem, true) { return None; }
         let (mut cur, mut slot) = (*base, 0);
         while let Expr::Field { base: parent, .. } = arena.get_expr(cur).0 {
             let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&cur) else { return None };
@@ -237,7 +238,7 @@ impl Checker<'_> {
     }
 
     /// Scalar fields and inline numeric buffers have no mutable interior alias.
-    pub(super) fn inline_field(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> Option<(VarId, usize)> {
+    pub(super) fn inline_field(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, rows: bool) -> Option<(VarId, usize)> {
         let Expr::Field { base, .. } = arena.get_expr(id).0 else { return None };
         let Some(&ExprRes::FieldAccess(_, mut field)) = self.expr_res.get(&id) else { return None };
         // Keep the outer slot only. Two paths in the same branch still conflict.
@@ -256,36 +257,35 @@ impl Checker<'_> {
             return None;
         }
         let distinct = self.is_ty(cur, |t| match *t {
-            Ty::Struct(_) => self.scalar_storage(id) && (!nested || self.isolated_storage(self.expr_ty[cur.0 as usize], &mut 32)),
+            Ty::Struct(_) => self.numeric_storage(id, rows) && (!nested || self.isolated(self.expr_ty[cur.0 as usize], &mut 32, rows)),
             Ty::Ptr { inner, .. } => (!nested && self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })))
-                || (self.scalar_storage(id) && self.parameter_root(cur, sc, st).is_some() && self.isolated_storage(inner, &mut 32)),
+                || (self.numeric_storage(id, rows) && self.parameter_root(cur, sc, st).is_some() && self.isolated(inner, &mut 32, rows)),
             _ => false,
         });
         distinct.then_some((root, field))
     }
 
+    pub(super) fn numeric_element(&self, elem: TyId, rows: bool) -> bool {
+        elem != NO_TY && (matches!(self.types.get(elem), Ty::Int { .. } | Ty::Bool | Ty::Float { .. }) || (rows && self.flat_record(elem, false)))
+    }
+
     // A sibling can contain a view into this field. Restrict this proof to
     // scalars, numeric storage and inline records containing only those.
-    pub(super) fn isolated_storage(&self, ty: TyId, budget: &mut u8) -> bool {
+    pub(super) fn isolated_storage(&self, ty: TyId, budget: &mut u8) -> bool { self.isolated(ty, budget, false) }
+
+    fn isolated(&self, ty: TyId, budget: &mut u8, rows: bool) -> bool {
         if ty == NO_TY || *budget == 0 { return false; }
         *budget -= 1;
         match *self.types.get(ty) {
             Ty::Int { .. } | Ty::Bool | Ty::Float { .. } => true,
             Ty::Struct(sid) => {
                 if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
-                    return elem != NO_TY && matches!(self.types.get(elem), Ty::Int { .. } | Ty::Bool | Ty::Float { .. });
+                    return self.numeric_element(elem, rows);
                 }
-                self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated_storage(f.ty, budget))
+                self.types.structs[sid.0 as usize].fields.iter().all(|f| self.isolated(f.ty, budget, rows))
             }
             _ => false,
         }
-    }
-
-    pub(super) fn scalar_storage(&self, id: ExprId) -> bool {
-        let ty = self.expr_ty[id.0 as usize];
-        ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(_, ptr, elem)| {
-            !ptr && matches!(self.types.get(elem), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
-        })
     }
 
     /// A plain move to a fresh binding preserves a Buf/Vec allocation. Re-root
@@ -397,7 +397,7 @@ impl Checker<'_> {
         for &root in roots {
             // A branch can keep the parameter owner without a single field projection.
             if root < 64 && sc.params.contains_key(&root)
-                && self.is_ty(value, |t| matches!(t, Ty::Ptr { inner, .. } if self.flat_record(*inner))) {
+                && self.is_ty(value, |t| matches!(t, Ty::Ptr { inner, .. } if self.flat_record(*inner, true))) {
                 st.param_roots |= 1 << root;
             }
             if let Some(f) = self.view_slot(arena, value, root, sc, st) {
@@ -428,7 +428,7 @@ impl Checker<'_> {
         // usize::MAX denotes the complete allocation of a standalone Buf or Vec.
         let pair = match self.expr_res.get(&base) {
             Some(ExprRes::Local(n)) if self.scalar_storage(base) => sc.lookup(n).map(|v| (v, usize::MAX)),
-            _ => self.inline_field(arena, base, sc, st),
+            _ => self.inline_field(arena, base, sc, st, false),
         };
         pair.and_then(|(src, field)| (src == root).then_some(field))
     }

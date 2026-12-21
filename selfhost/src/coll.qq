@@ -435,34 +435,40 @@ _missing_args(sm *Sema, ex Expr, fid, ps, n, o uint) uses alloc mem io:
  for pi..n: if !sm.fparams[ps + pi].has_def: required++
  arg_count(sm.ctx, ex, label, required, required < n)
 
+arg_order(sm *Sema, n, prefix uint) uint uses alloc:
+ o = sm.tids.len
+ sm.tids.reserve(2 * n)
+ for i..n: sm.tids.push(if i < prefix: i else: NO)
+ for i..n: sm.tids.push(i)
+ o
+
 materialize_defaults(fc *chk.FnCtx, id uint, ex Expr, fid, ps, n uint, os *uint, bad_arg bool) uses alloc mem io:
  if !fc.report: return
  sm = fc.sm; o = *os
- for pi..n:
-  filled = if o != 0: sm.tids[o + pi] != NO else: pi < ex.ival
-  if !filled && !sm.fparams[ps + pi].has_def:
+ first = if o == 0: ex.ival else: 0
+ for pi in first..n:
+  if o != 0 && sm.tids[o + pi] != NO: continue
+  if !sm.fparams[ps + pi].has_def:
    _missing_args(sm, ex, fid, ps, n, o)
    return
  if bad_arg: return
  if o == 0 && n > 64:
-  o = sm.tids.len; sm.tids.reserve(2 * n)
-  for j..n: sm.tids.push(if j < ex.ival: j else: NO)
-  for j..n: sm.tids.push(j)
+  o = arg_order(sm, n, ex.ival)
   *os = o
- nv = vec.with_cap<CallArg>(n)
- for i..ex.ival: nv.push(sm.ctx.cargs[ex.d + i])
- for pi..n:
-  filled = if o != 0: sm.tids[o + pi] != NO else: pi < ex.ival
-  if filled: continue
+ // Reserve the whole call before cloning nested defaults like sizeof(T).
+ nd = sm.ctx.cargs.len
+ sm.ctx.cargs.reserve(n)
+ for i..n: sm.ctx.cargs.push(if i < ex.ival: sm.ctx.cargs[ex.d + i] else: CallArg{})
+ ai = ex.ival
+ for pi in first..n:
+  if o != 0 && sm.tids[o + pi] != NO: continue
   fp = sm.fparams[ps + pi]
   ceid = clone.clone_expr(sm.ctx, fp.def_e)
   sm.sync_tables()
-  nv.push(CallArg{name=if o != 0: fp.name else: "" has_name=o != 0 is_def=true val=ceid})
-  if o != 0 { ai = nv.len - 1; sm.tids[o + pi] = ai; sm.tids[o + n + ai] = pi }
+  sm.ctx.cargs[nd + ai] = CallArg{name=if o != 0: fp.name else: "" has_name=o != 0 is_def=true val=ceid}
+  if o != 0 { sm.tids[o + pi] = ai; sm.tids[o + n + ai] = pi }
+  ai++
   check_def_expr_in_callee(sm, fid, ceid, fp.ty, false)
- nd = sm.ctx.cargs.len
- for i..nv.len: sm.ctx.cargs.push(nv[i])
- nv.close()
  // Sessions restore only calls from the parsed AST, excluding checker-generated clones.
  if id<sm.ctx.parsed_exprs: sm.ctx.original_calls.push(DefaultCall{id ex.d ex.ival})
  sm.ctx.exprs[id].d = nd; sm.ctx.exprs[id].ival = n

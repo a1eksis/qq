@@ -1510,7 +1510,12 @@ _x64_fp_regs(n uint) uint:
  s = S16{{x=p.y, y=p.x}}
  math.f64_bits(v) ^ (s.x * 100 + s.y)
 
+_tuple_rebind(s str, x f64) uint:
+ s, x = ("xy", 3.5 as f32)
+ s.len * 10 + (x * 2.0) as uint
+
 main() uses io mem:
+ print_u(_tuple_rebind("older", 1.0))
  print_u(_test_wide_sret_and_iface({s_init}))
  print_u(_fp_tree_and_edges({s_init}))
  print_u(_x64_fp_regs(6))

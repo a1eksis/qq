@@ -13,6 +13,28 @@ def _check(name, program, expected="err:E132"):
 
 
 CASES = [
+    Case("slice_unpack_array_view", "temporal", "check", "err:E116", """pick() (byte[3],uint) { a byte[3]; (a,3) }
+f():
+ s str=""
+ s,n=pick()
+ opt ?str=none
+ opt,_=pick()
+ p=pick()
+ b bytes=[]
+ b,_=p
+ v const []uint=[]
+ a uint[2]
+ _,v=(n,a)
+""", min_count=4, must_contain=("bind the array first",), selfhost_strict=True),
+    Case("slice_unpack_array_bind", "temporal", "run", "pass", """pick() (byte[3],uint) { a byte[3]=[65,66,67]; (a,3) }
+main():
+ data,n=pick()
+ s str=data
+ assert(s=="ABC"&&n==3)
+ _,n=pick()
+ s,_=(data[..],n)
+ assert(s=="ABC")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "slice_const_views", "temporal", "run", "pass",
         """const DATA uint[_]=[2,5,9]
@@ -129,6 +151,9 @@ main():
  assert(name<?const []uint>()=="?const []uint")
  assert(name<const []const *byte>()=="const []const *byte")
  assert(name<[]const []uint>()=="[]const []uint")
+ assert(name<[3][]byte>()=="[3][]byte")
+ assert(name<[]byte[3]>()=="[]byte[3]")
+ assert(name<[2][3]const []uint>()=="[2][3]const []uint")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

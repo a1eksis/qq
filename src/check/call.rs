@@ -39,6 +39,10 @@ impl Checker<'_> {
                 self.check_args_untyped(ctx, &call)
             }
             Expr::Field { base, name } => self.check_field_call(ctx, *base, name, &call),
+            Expr::GenericRef { base, type_args } => {
+                let Some(fid) = self.resolve_generic_ref(arena, ctx, *callee, *base, type_args) else { return self.check_args_untyped(ctx, &call) };
+                self.finish_direct_call(ctx, fid, &CallSite { type_args, ..call })
+            }
             _ => {
                 let ct = self.check_expr_inner(arena, ctx, *callee, None, MODE_CALLEE);
                 self.check_fn_ptr_call(ctx, ct, &call)
@@ -54,11 +58,7 @@ impl Checker<'_> {
         if let Some(&fid) = self.fn_map[tmi].get(name) {
             self.non_generic(ctx, call);
             self.check_privacy(ctx.module, tmi, name, call.span, ctx.report);
-            if ctx.report {
-                self.expr_res.insert(call.callee, ExprRes::Fn(fid));
-                self.expr_res.insert(call.id, ExprRes::Fn(fid));
-            }
-            return Some(self.finish_fn_call(ctx, fid, call));
+            return Some(self.finish_direct_call(ctx, fid, call));
         }
         if !self.generic_fns[tmi].is_empty() && self.generic_fns[tmi].contains_key(name) {
             self.check_privacy(ctx.module, tmi, name, call.span, ctx.report);
@@ -226,6 +226,10 @@ impl Checker<'_> {
         let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut map)
             else { self.note_void_call(ctx, call, &tmpl); return self.types.void; };
         let Some(fid) = self.instantiate_fn(tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
+        self.finish_direct_call(ctx, fid, call)
+    }
+
+    fn finish_direct_call(&mut self, ctx: &mut FnCtx, fid: FnId, call: &CallSite<'_>) -> TyId {
         if ctx.report {
             self.expr_res.insert(call.callee, ExprRes::Fn(fid));
             self.expr_res.insert(call.id, ExprRes::Fn(fid));

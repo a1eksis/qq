@@ -40,6 +40,39 @@ main() uses mem:
  f(false)
  assert(trace==21331&&count==5)
 """),
+    _run("optional_read", """value(p const *Leaf) uint: p.n
+pick<T>(a,b const *?T) uint:
+ if x = *a: return value(&x)
+ elif x = *b: return value(&x)
+ 0
+peek(p const *?Leaf) uint:
+ n=0
+ while x = *p:
+  n=x.n
+  break
+ n
+read() uses mem:
+ a ?Leaf=Leaf{3}
+ b ?Leaf=none
+ assert(pick(&a,&b)==3 && pick(&b,&a)==3 && pick(&b,&b)==0)
+ assert(peek(&a)==3 && peek(&b)==0 && count==0)
+ if x=a: record(x.n+1)
+ record(8)
+main() uses mem:
+ read()
+ assert(trace==438 && count==3)
+"""),
+    _check("optional_const", """edit(p const *?Leaf) uses mem:
+ if x = *p: x.n++
+"""),
+    _check("optional_return", """take(p const *?Leaf) Leaf uses mem:
+ if x = *p: return x
+ Leaf{0}
+"""),
+    _check("optional_taken", """take(a ?Leaf) uses mem:
+ if x=a: record(x.n)
+ if y=a: record(y.n)
+"""),
     *[
         _run(kind, f"""enum E: A(Leaf), B(Leaf)
 f(flag bool) uses mem:

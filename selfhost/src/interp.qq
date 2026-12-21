@@ -49,7 +49,7 @@ _loc_s(sm *tys.Sema, lt, rv *Vec<uint>, s, n uint):
   elif k == SK_WITH || k == SK_USE { _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, st.a) }
   elif k == SK_DECL { _rec_loc(lt, si.var_id, si.var_ty); if st.b != NO: _loc_e(sm, lt, rv, st.b) }
   elif k == SK_UNPACK:
-   if si.var_id != NO && si.var_ty != NO && sm.tys[si.var_ty].kind == tys.K_STRUCT { sti = sm.structs[sm.tys[si.var_ty].a]; for j..si.extra { _rec_loc(lt, sm.tids[si.var_id + j], sm.sfields[sti.f_s + j].ty) } }
+   if si.var_id != NO && si.var_ty != NO && sm.tys[si.var_ty].kind == tys.K_STRUCT { for j..si.extra { _rec_loc(lt, sm.tids[si.var_id + j], sm.unpack_ty(si,j)) } }
    _loc_e(sm, lt, rv, st.c)
   elif k == SK_ASSIGN { if si.is_new: _rec_loc(lt, si.var_id, si.var_ty); _loc_e(sm, lt, rv, st.a); _loc_e(sm, lt, rv, st.c) }
   elif k == SK_RETURN { if st.a != NO: _loc_e(sm, lt, rv, st.a) }
@@ -79,9 +79,9 @@ _loc_m(sm *tys.Sema, lt, rv *Vec<uint>, sc, a_s, a_n uint):
    pi = sm.pinfo[ar.p_s + j]
    for bi..pi.b_n { pb = sm.pbinds[pi.b_s + bi]; _rec_loc(lt, pb.var_id, pb.ty) }
   _loc_s(sm, lt, rv, ar.b_s, ar.b_n)
-
 _loc_e(sm *tys.Sema, lt, rv *Vec<uint>, id uint):
  ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if (ei.array_slot in bk_util.ARRAY_FRAME,bk_util.ARRAY_ARG) || k == EK_ARRAY || (k == EK_CALL && sm.tys[ei.ty].kind == tys.K_ARRAY): _rec_rv(rv, id)
  if k == EK_UNARY || k == EK_CAST: _loc_e(sm, lt, rv, ex.b)
  elif k == EK_BINARY { _loc_e(sm, lt, rv, ex.b); _loc_e(sm, lt, rv, ex.c) }
  elif k == EK_INDEX || k == EK_COALESCE { _loc_e(sm, lt, rv, ex.a); _loc_e(sm, lt, rv, ex.b) }
@@ -90,12 +90,12 @@ _loc_e(sm *tys.Sema, lt, rv *Vec<uint>, id uint):
  elif k == EK_ADDROF { _rec_rv(rv, bk_util.rval_root(sm, ex.a)); _loc_e(sm, lt, rv, ex.a) }
  elif k == EK_DEREF || k == EK_TRY: _loc_e(sm, lt, rv, ex.a)
  elif k == EK_FIELD { if ei.rk == tys.RK_SLICE_PTR && ei.r1 != 0 { _rec_rv(rv, bk_util.rval_root(sm, ex.a)) }; _loc_e(sm, lt, rv, ex.a) }
- elif k == EK_SLICE { if sm.tys[sm.einfo[ex.a].ty].kind == tys.K_ARRAY { _rec_rv(rv, bk_util.rval_root(sm, ex.a)) }; _loc_e(sm, lt, rv, ex.a); if ex.b != NO { _loc_e(sm, lt, rv, ex.b) }; if ex.c != NO { _loc_e(sm, lt, rv, ex.c) } }
- elif k == EK_CALL { if sm.tys[ei.ty].kind == tys.K_ARRAY { _rec_rv(rv, id) }; _loc_e(sm, lt, rv, ex.a); for i..ex.ival: _loc_e(sm, lt, rv, sm.ctx.cargs[ex.d + i].val) }
+ elif k == EK_SLICE { _loc_e(sm, lt, rv, ex.a); if ex.b != NO { _loc_e(sm, lt, rv, ex.b) }; if ex.c != NO { _loc_e(sm, lt, rv, ex.c) } }
+ elif k == EK_CALL { _loc_e(sm, lt, rv, ex.a); for i..ex.ival: _loc_e(sm, lt, rv, sm.ctx.cargs[ex.d + i].val) }
  elif k == EK_STRUCT { for i..ex.c: _loc_e(sm, lt, rv, sm.ctx.lfields[ex.b + i].val) }
  elif k == EK_FSTR { for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe != NO: _loc_e(sm, lt, rv, pe) } }
  elif k == EK_LAMBDA && ei.rk == tys.RK_CLOSURE { if ei.r2 != NO && ei.ord_s != NO: _rec_loc(lt, ei.r2, ei.ord_s) }
- elif k == EK_ARRAY { _rec_rv(rv, id); for i..ex.b: _loc_e(sm, lt, rv, sm.ctx.ids[ex.a + i]) }
+ elif k == EK_ARRAY { for i..ex.b: _loc_e(sm, lt, rv, sm.ctx.ids[ex.a + i]) }
  elif k == EK_IF: _loc_if(sm, lt, rv, ex.a)
  elif k == EK_MATCH: _loc_m(sm, lt, rv, ex.a, ex.b, ex.c)
  elif k == EK_TRUST: _loc_s(sm, lt, rv, ex.a, ex.b)
@@ -340,10 +340,10 @@ exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
      sti = vm.sm.structs[vm.sm.tys[si.var_ty].a]
      for j..si.extra:
       ul = vm.sm.tids[si.var_id + j]; if ul == NO: continue
-      sf = vm.sm.sfields[sti.f_s + j]; is_decl = j < 64 && (si.var2_id & (1 << j)) != 0
+      sf = vm.sm.sfields[sti.f_s + j]; is_decl = vm.sm.unpack_new(si, j)
       ra = if is_decl: drop_plan.RepAct{lid=NO cfid=NO flag_lid=NO} else: drop_plan.rep_act(vm.sm, sid, j)
       if ra.lid != NO { _exec_rep_drop(vm, ra); if vm.flow != FL_NONE: break }
-      mem_copy(vm, loc_addr(vm, ul), ts + sf.off, vm.sm.ty_size(sf.ty))
+      bind_unpack(vm, ul, ts + sf.off, sf.ty, vm.sm.unpack_ty(si,j))
       if is_decl: push_imp(vm, ul, true)
       elif ra.flag_lid != NO: set_drop_flag(vm, ra.flag_lid, 1)
      us, un = drop_plan.unp_drops_of(vm.sm, sid)

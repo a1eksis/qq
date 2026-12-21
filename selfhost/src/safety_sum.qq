@@ -34,7 +34,7 @@ SafetySum.is_owning_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_owning
 struct StoreScratch: targets, refs Vec<uint>
 
 struct FlowCtx:
- scratch *StoreScratch
+ scratch *StoreScratch; record uint
  sm *Sema; sum *SafetySum; any_m *Vec<uint>
  env_b, env_a, direct, read_stamp, pts_s, pts_d, cap_b, cap_a, cap_dir, cap_wb, cap_wa Vec<uint>
  local_flags, cap_glob Vec<byte>
@@ -118,9 +118,11 @@ _binding_flow(fl *FlowCtx,id,dst uint,local bool) uint uses alloc:
  0
 
 stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
- sm = fl.sm; ctx = sm.ctx; lb = 0; la = 0
+ sm = fl.sm; ctx = sm.ctx; lb = 0; la = 0; record=0
  for i..n:
   it = i + 1 == n; is_t = tail && it; sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
+  fl.record=if record!=0 && safety_projection.immediate(sm,sid): record else: 0
+  record=0
   if k == SK_EXPR:
    sa = st.a
    if !it { if ctx.exprs[sa].kind > EK_DOTIDENT { expr_eff(fl, sa) }; lb = 0; la = 0; continue }
@@ -134,7 +136,9 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    if rk == RK_LOCAL:
     li = sm.einfo[sa].r1
     if li < 64: fl.rebound |= 1 << li
-    if !s_lit: safety_store.track_flow_bind(fl, li, sc_)
+    if !s_lit:
+     if st.b==AO_SET && ctx.exprs[sc_].kind==EK_STRUCT: record=sid+1
+     safety_store.track_flow_bind(fl, li, sc_)
     if vb != 0 || va != 0 { add_env(fl, li, vb, va); dm = direct_mask(fl, sc_); _add_dir(fl, li, dm) }
    elif rk == RK_CAPTURE && fl.in_lambda: safety_store.assign_cap_flow(fl, sm.einfo[sa].r1, sc_, vb, va)
    elif rk == RK_SELF_FIELD:
@@ -171,6 +175,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
     mb = _binding_flow(fl,ve,sm.sinfo[sid].var_ty,true); ma = fl.last_a; lid = sm.sinfo[sid].var_id
     dm = if mb != 0 || ma != 0: direct_mask(fl, ve) else: 0
     if lid != NO { add_env(fl, lid, mb, ma); _add_dir(fl, lid, dm); safety_store.track_flow_bind(fl, lid, ve) }
+    if k==SK_DECL && ctx.exprs[ve].kind==EK_STRUCT: record=sid+1
     if k == SK_USE: cleanup_input(fl,sm.sinfo[sid].extra,mb)
     if k == SK_USE && sm.is_ptr(sm.einfo[ve].ty):
      cf = sm.sinfo[sid].extra
@@ -214,7 +219,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    if fl.in_arena_trust && fl.has_alloc && (rb & 1) != 0 { rb = rb & (~1); ra = ra | 1 }
    fl.in_arena_trust = prev; lb = rb; la = ra
   else { lb = 0; la = 0 }
- fl.last_a = la; lb
+ fl.record=0; fl.last_a = la; lb
 
 _call_flow(fl *FlowCtx, id, recv, fid, ed, eival uint) uint uses alloc:
  if fl.sum.stores.has(fid) || fl.sum.stores_a.has(fid) || eival >= 64 || fl.sm.fns[fid].par_n >= 64: return _call_flow_st(fl, id, recv, fid, ed, eival)
@@ -241,12 +246,20 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
  if rmu!=0 && (has_st || ((fmp|fam)&1)!=0) && (recv==NO || safety_store.external(sm,recv)): writable=1
  if has_st { slots[0].b=rmb; slots[0].a=rma; if recv!=NO: slots[0].expr=recv+1 }
  ob = 0; oa = 0; hi_all = 0; gdst = if has_st && recv != NO && safety_store.is_global_flow(fl, recv): 1 else: 0
+ rd=rmu
+ if has_st && recv!=NO && rmu!=0 && (fl.record!=0 || ctx.exprs[recv].kind==EK_STRUCT):
+  dst,src=safety_projection.setter(fl,recv,fid,eival)
+  if dst!=NO:
+   rd=safety_store.place_mask(fl,dst)
+   if src!=NO:
+    slots[0].b=expr_flow(fl,src)
+    slots[0].a=fl.last_a
  if (any_m & 1) != 0:
   if (fm & 1) != 0 { ob |= rmb; oa |= rma }
   if (fa & 1) != 0: oa |= rmu
   if (fg & 1) != 0: fl.glob |= rmu
   if (fmp & 1) != 0 && writable!=0:
-   fl.mut_p |= rmu
+   fl.mut_p |= rd
    if (rmu & ~fl.backing_m)!=0 && ((sum.backing_mut[fid]&1)!=0 || safety_field.mutates_storage(sm,recv)): fl.backing_m|=rmu
    elif (rmu&fl.record_vec)!=0 && recv!=NO && !safety_field.record_vector(sm,sm.einfo[recv].ty): fl.backing_m|=rmu&fl.record_vec
   if writable!=0 && rmb != 0 && (fl.ar_m & rmb) != rmb && !fl.in_arena_trust && ((fam & 1) != 0 || (sum.has_any_ar && (fmp & 1) != 0 && recv != NO && in_ar_place(sm, &sum.is_ar, recv))): fl.ar_m |= rmb
@@ -278,7 +291,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
     elif (au&fl.record_vec)!=0 && !safety_field.record_vector(sm,sm.einfo[av].ty): fl.backing_m|=au&fl.record_vec
    if (writable&bit)!=0 && amb != 0 && (fl.ar_m & amb) != amb && !fl.in_arena_trust && ((fam & bit) != 0 || (sum.has_any_ar && (fmp & bit) != 0 && in_ar_place(sm, &sum.is_ar, av))): fl.ar_m |= amb
    if (fc & bit) != 0 { wr = (fcp & bit) != 0 || safety_store.field_pointer(fl, av); dm = safety_arena.direct_mask_ext(fl, av, wr, 0); fl.close |= dm; if wr: fl.close_p |= dm }
- if has_st: safety_store.propagate(fl,fid,slots,writable,gdst,hi_all)
+ if has_st: safety_store.propagate(fl,fid,slots,writable,gdst,hi_all,rd)
  fl.last_a = oa; ob
 
 _ignored_inputs(fl *FlowCtx,key,mb uint):
@@ -340,6 +353,9 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
    if k==EK_INDEX { eb=ex.b; if ctx.exprs[eb].kind>EK_DOTIDENT: expr_eff(fl,eb); bt=sm.einfo[ea].ty; if bt!=NO && (sm.tys[bt].kind in K_PTR,K_SLICE,K_BYTES) { ad=false } }
    elif k==EK_DEREF || sm.is_ptr(sm.einfo[ea].ty): ad=false
    if !place && !is_escape_expr_ty(sm,id) { if ctx.exprs[ea].kind>EK_DOTIDENT { expr_eff(fl,ea) }; fl.last_a=0; return 0 }
+   if k==EK_FIELD && !ad && (fl.record!=0 || (ctx.exprs[ea].kind==EK_STRUCT && !(fl.has_temps && drop_plan.has_temp(sm,ea)))):
+    arg=safety_projection.pointer(fl,id)
+    if arg!=NO { id=arg; continue }
    if k==EK_FIELD && ex.s=="ptr" && sm.einfo[ea].ty!=NO && sm.tys[sm.einfo[ea].ty].kind==K_ARRAY { place=true; ad=true }
    id=ea; continue
   if k == EK_CALL:

@@ -4,9 +4,25 @@ import ast.*; import tys.*
 const USAGE="usage: qq ownership <Name> [--json] [files...]"
 struct Flow: borrow,arena,mutate uint, scalar bool
 
-capture(sum const *safety_sum.SafetySum,out *Vec<Flow>) uses alloc:
- out.reserve(sum.ret_b.len)
- for i..sum.ret_b.len: out.push(Flow{sum.ret_b[i],sum.ret_a[i],sum.mut_param[i],sum.mut_self[i]==safety_sum.SCALAR_WRITE})
+struct Store: fid, dst, mask, arena uint
+struct Flows: items Vec<Flow>, stores Vec<Store>
+Flows.clear() { items.clear(); stores.clear() }
+
+capture(sum const *safety_sum.SafetySum,out *Flows) uses alloc:
+ out.items.reserve(sum.ret_b.len)
+ for i..sum.ret_b.len:
+  out.items.push(Flow{sum.ret_b[i],sum.ret_a[i],sum.mut_param[i],sum.mut_self[i]==safety_sum.SCALAR_WRITE})
+  if sum.ret_b[i]==~0 && sum.mut_param[i]==~0: continue
+  // stores includes arena dependencies. Keep only populated rows for queries.
+  r=sum.stores.spans[i]
+  if r.n==0: continue
+  a=sum.stores_a.spans[i]
+  for d..r.n:
+   mask=sum.stores.rows[r.start+d]
+   if mask!=0: out.stores.push(Store{i d mask if d<a.n: sum.stores_a.rows[a.start+d] else: 0})
+
+_name(sm const *Sema,f const *FnInfo,i uint) str:
+ if i==0: "self" else: sm.fparams[f.par_s+i-1].name
 
 // Bit zero is reserved for self even when the function has no receiver.
 _slots(sm const *Sema,f const *FnInfo,mask uint,json bool,b *Buf) uses alloc:
@@ -15,22 +31,41 @@ _slots(sm const *Sema,f const *FnInfo,mask uint,json bool,b *Buf) uses alloc:
  for i in (if f.recv==NO: 1 else: 0)..f.par_n+1:
   if (mask&(1<<i))==0: continue
   if sep: b.push_byte(',')
-  name=if i==0: "self" else: sm.fparams[f.par_s+i-1].name
+  name=_name(sm,f,i)
   if json: sigs.push_jstr(b,name)
   else: b.push(name)
   sep=true
  b.push_byte(']')
 
-report(sm *Sema,flows const *Vec<Flow>,query str,json bool,b *Buf) str uses alloc:
+_stores(sm const *Sema,f const *FnInfo,fid uint,rows const []Store,json bool,b *Buf) uses alloc:
+ sep=false
+ for s in rows:
+  if s.fid>fid: break
+  if s.fid!=fid || s.dst>f.par_n || (s.dst==0 && f.recv==NO): continue
+  dest=_name(sm,f,s.dst)
+  if json:
+   b.push(if sep: "," else: ",\"may_store\":[")
+   b.push("{\"into\":"); sigs.push_jstr(b,dest); b.push(",\"from\":")
+  else: b.push(f" may_store.{dest}=")
+  _slots(sm,f,s.mask,json,b)
+  if s.arena!=0:
+   if json: b.push(",\"arena_from\":")
+   else: b.push(f" arena_store.{dest}=")
+   _slots(sm,f,s.arena,json,b)
+  if json: b.push_byte('}')
+  sep=true
+ if json && sep: b.push_byte(']')
+
+report(sm *Sema,flows const *Flows,query str,json bool,b *Buf) str uses alloc:
  decl,msg=impact.resolve_fn(sm.ctx,query)
  if msg.len>0: return msg
  fd=sm.ctx.fndecls[decl-1]
  if fd.tp_n!=0 || fd.rtp_n!=0: return "generic ownership summary unavailable"
  if fd.par_n>63: return "ownership summary supports at most 63 parameters"
- for i..flows.len:
+ for i..flows.items.len:
   f=&sm.fns[i]
   if (f.decl as uint)!=decl || f.is_mono: continue
-  x=flows[i]
+  x=flows.items[i]
   // Nonconvergence fills both masks and loses the arena sources.
   if f.ret>=sm.ty_flags.len || (x.borrow==~0 && x.mutate==~0): break
   owning=(sm.ty_flags[f.ret]&safety_flags.OWN)!=0
@@ -50,6 +85,7 @@ report(sm *Sema,flows const *Vec<Flow>,query str,json bool,b *Buf) str uses allo
   _slots(sm,f,x.arena,json,b)
   b.push(if json: ",\"may_mutate\":" else: " may_mutate=")
   _slots(sm,f,x.mutate,json,b)
+  _stores(sm,f,i,flows.stores[..],json,b)
   if x.scalar: b.push(if json: ",\"scalar_only\":[\"self\"]" else: " scalar_only=[self]")
   recv=f.recv
   if x.borrow==1 && recv<sm.structs.len:
@@ -64,7 +100,7 @@ report(sm *Sema,flows const *Vec<Flow>,query str,json bool,b *Buf) str uses allo
  "ownership summary unavailable"
 
 run(ctx *Ctx,query str,json bool) int uses io alloc mem:
- use flows=vec.new<Flow>()
+ flows=Flows{}
  sm=sema_new(ctx)
  chk.check_into(&sm,false,false,false,0,&flows)
  if ctx.errs>0: return 1

@@ -9,6 +9,7 @@ use super::*;
 pub(super) struct FlowCtx<'a> {
     pub rb: FlowInputs<'a>, pub ra: &'a [u64], pub sm: &'a [Box<[u64]>], pub sm_a: &'a [Box<[u64]>], pub sg: &'a [u64], pub cl: &'a [u64], pub clp: &'a [u64], pub mp: &'a [u64], pub am: &'a [u64], pub bm: &'a [u64],
     pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
+    pub record: Option<StmtId>,
     pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>,
     pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>, pub addr_caps: u64, pub in_lambda: bool,
     pub all_params: u64, pub mut_slots: u64, pub record_vec: u64, pub has_alloc: bool, pub in_trust: bool, pub in_arena_trust: bool,
@@ -81,7 +82,9 @@ impl Checker<'_> {
 
     pub(super) fn stmts_flow(&self, arena: &Arena, stmts: &[StmtId], fl: &mut FlowCtx<'_>, tail: bool) -> (u64, u64) {
         let mut last = (0, 0);
+        let mut record = None;
         for (i, &sid) in stmts.iter().enumerate() {
+            fl.record = record.take().filter(|_| self.immediate_record_use(arena, sid));
             let is_t = tail && i + 1 == stmts.len();
             last = match arena.get_stmt(sid).0 {
                 Stmt::Expr(e) => {
@@ -90,6 +93,7 @@ impl Checker<'_> {
                     v
                 }
                 Stmt::DeclVar { name, value: Some(v), .. } => {
+                    if matches!(arena.get_expr(*v).0, Expr::StructLit { .. }) { record = Some(sid); }
                     let ty = self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY);
                     let m = self.binding_flow(arena, *v, ty, true, fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), m.0);
@@ -131,6 +135,7 @@ impl Checker<'_> {
                     let v = self.binding_flow(arena, *value, self.expr_ty[target.0 as usize], matches!(dest, Some(ExprRes::Local(_))), fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), v.0);
                     if let Some(ExprRes::Local(n)) = dest {
+                        if *op == AssignOp::Set && matches!(arena.get_expr(*value).0, Expr::StructLit { .. }) { record = Some(sid); }
                         self.track_flow_bind(arena, n, *value, fl);
                         if v != (0, 0) {
                             add_env(&mut fl.env, n, v);
@@ -216,6 +221,7 @@ impl Checker<'_> {
                 _ => (0, 0),
             };
         }
+        fl.record = None;
         last
     }
 
@@ -259,7 +265,13 @@ impl Checker<'_> {
                 if m != (0, 0) && self.expr_ty[id.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[id.0 as usize], &mut Vec::new()) { fl.mut_slots |= m.0 | m.1; }
                 m
             }
-            Expr::Deref(i) | Expr::Field { base: i, .. } => { let m = self.expr_flow(arena, *i, fl); if self.is_escape_expr_ty(id) { m } else { (0, 0) } }
+            Expr::Deref(i) | Expr::Field { base: i, .. } => {
+                let base = if fl.record.is_some() || (matches!(arena.get_expr(*i).0, Expr::StructLit { .. }) && !self.drops.implicit.temps.contains_key(i)) {
+                    self.projected_pointer(arena, id, fl).unwrap_or(*i)
+                } else { *i };
+                let m = self.expr_flow(arena, base, fl);
+                if self.is_escape_expr_ty(id) { m } else { (0, 0) }
+            }
             Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } | Expr::Coalesce { lhs, rhs } => {
                 let (a, b) = (self.expr_flow(arena, *lhs, fl), self.expr_flow(arena, *rhs, fl)); or_pair(a, b)
             }
@@ -385,8 +397,16 @@ impl Checker<'_> {
         let (fm, fa, fg, fc, fcp, fmp, fam) = (fl.rb.return_mask(fi), fl.ra[fi], fl.sg[fi], fl.cl[fi], fl.clp[fi], fl.mp[fi], fl.am[fi]);
         let rm = recv.map_or_else(|| (u64::from(has_r), 0), |r| self.addr_flow(arena, r, fl, (fm | fa) & 1 != 0));
         let (mut slots, mut dst_slots, mut spairs, mut sexprs, mut glob_dst) = ([0u64; 64], [0u64; 64], [(0u64, 0u64); 64], [None; 64], u64::from(recv.is_some_and(|r| self.is_global_flow(arena, r, fl))));
-        let rd = recv.map_or(rm.0 | rm.1, |r| self.dst_slot_mask(arena, r, rm.0 | rm.1));
+        let mut rd = recv.map_or(rm.0 | rm.1, |r| self.dst_slot_mask(arena, r, rm.0 | rm.1));
         (slots[0], dst_slots[0], spairs[0], sexprs[0]) = (rm.0 | rm.1, rd, rm, recv);
+        if let Some(r) = recv && rd != 0 && (!fl.sm[fi].is_empty() || !fl.sm_a[fi].is_empty())
+            && (fl.record.is_some() || matches!(arena.get_expr(r).0, Expr::StructLit { .. }))
+            && let Some((dst, src)) = self.setter_args(arena, r, func, args.len(), fl)
+        {
+            rd = self.place_mask(arena, dst, fl);
+            dst_slots[0] = rd;
+            if let Some(s) = src { spairs[0] = self.expr_flow(arena, s, fl); }
+        }
         let (mut out, mut out_a, mut hi_all) = (0u64, 0u64, 0u64);
         if fm & 1 != 0 { out |= rm.0; out_a |= rm.1; }
         if fa & 1 != 0 { out_a |= rm.0 | rm.1; }

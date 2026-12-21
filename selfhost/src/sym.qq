@@ -232,6 +232,7 @@ RefScope._guess(ex Expr,aliases const *map.StrMap) str uses mem:
 struct Hint: name, ty str, prev uint, guessed bool
 struct RefScope:
  ctx const *Ctx, file uint, pool_visible bool
+ lines LineIdx, line_file uint
  receiver, value str
  defs Vec<Hint>
  names, params, structs, funcs, members map.StrMap
@@ -239,6 +240,16 @@ struct RefScope:
 
 ref_scope(ctx const *Ctx) RefScope:
  RefScope{=ctx names=map.str_new() params=map.str_new() structs=map.str_new() funcs=map.str_new() members=map.str_new()}
+
+// A dotted expression starts at its receiver, possibly on an earlier line.
+RefScope.name_pos(ex Expr) (uint,uint) uses alloc mem:
+ if ex.kind==EK_IDENT: return (ex.line,ex.col)
+ at=suggest.name_start(ctx,ex) else return (ex.line,ex.col)
+ if lines.offs.len==0 || line_file!=ex.file:
+  build_lines_into(ctx.files[ex.file].src,&lines)
+  line_file=ex.file
+ ln=sort.upper_bound_u64(lines.offs.ptr,lines.offs.len,at)
+ (ln,at-lines.offs[ln-1]+1)
 
 RefScope.generic_fn(nm str,local bool=false) bool uses mem:
  id=funcs.get(nm) ?? NO

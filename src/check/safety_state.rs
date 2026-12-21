@@ -190,7 +190,7 @@ pub(super) struct SCtx {
     pub skip_send: bool,
     pub loops: Vec<LoopEdges>,
     pub iter_owners: Vec<(IndexRoot, Option<TyId>)>,
-    pub match_owners: Vec<VarId>,
+    pub match_owners: Vec<(VarId, bool)>, // borrowed payload, const source
     pub index_roots: Vec<IndexRoot>,
     pub cleanups: Vec<Vec<super::safety_defer::Cleanup>>,
     pub auto: super::implicit::Locals,
@@ -228,7 +228,6 @@ impl SCtx {
     pub(super) fn name_of(&self, vid: VarId) -> &str {
         self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", String::as_str)
     }
-
 }
 
 impl Checker<'_> {
@@ -262,7 +261,12 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot, skip: Option<VarId>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
         let via = arg.map(|a| a.0);
-        if sc.match_owners.contains(&owner) { self.emit_e123(sc, ExprId(key), span, "cannot move or mutate an owning payload through an enum pointer".into()); return; }
+        if let Some(&(_, readonly)) = sc.match_owners.iter().find(|(v, _)| *v == owner) {
+            if readonly && self.seen_e114.contains(&(key & !(1 << 30))) { return; }
+            let msg = if readonly { "cannot move or mutate a borrowed owning payload" } else { "cannot move or mutate an owning payload through an enum pointer" };
+            self.emit_e123(sc, ExprId(key), span, msg.into());
+            return;
+        }
         let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b);
         if sc.index_roots.iter().copied().any(conflict) {
             let on = sc.name_of(owner).to_string();
@@ -319,11 +323,12 @@ impl Checker<'_> {
         let index = if iter && sc.iter_owners.is_empty() { None } else {
             let base = if iter { indexed.unwrap_or(target) } else { target };
             self.index_slot(arena, base, sc, st, iter).map(|s| s.1)
+                .or_else(|| if iter && !assignment { self.iter_forward(arena, Some(base), key) } else { None })
         };
         if !st.fields.is_empty() || st.param_views != 0 {
             let field = if indexed.is_some() {
                 self.row_write(arena, target, sc, st).filter(|_| !sum.is_owning_ty(&self.types, self.expr_ty[target.0 as usize]))
-            } else { self.inline_field(arena, target, sc, st) };
+            } else { self.inline_field(arena, target, sc, st, false) };
             if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
         }
         let advance = (!st.fields.is_empty() && self.cursor_write(arena, target, key, sum))

@@ -4,11 +4,11 @@ import ast.*; import tys.*; import safety_state.*
 // An index pins pointer roots. A loop can use a direct parameter if slot proves isolation.
 index_slot(sc *SCtx,st *State,id uint,iter bool=false) (uint,uint):
  sm=sc.sm; ei=sm.einfo[id]
- if !(ei.rk in RK_FIELD,RK_SELF_FIELD) || !safety_field.scalar_storage(sm,ei.ty): return (NO,0)
+ if !(ei.rk in RK_FIELD,RK_SELF_FIELD) || !safety_field.scalar_storage(sm,ei.ty,iter): return (NO,0)
  base=if ei.rk==RK_SELF_FIELD: RK_SELF else: sm.einfo[sm.ctx.exprs[id].a].rk
  if base==RK_SELF: return (sc.self_vid,ei.r2+1)
  if (!iter || base!=RK_LOCAL) && local_root_vid(sm,id)==NO: return (NO,0)
- safety_field.slot(sc,st,id)
+ safety_field.slot(sc,st,id,iter)
 
 reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
  // Copy roots into the reservation stack before checking any nested operand.
@@ -21,8 +21,8 @@ reserve_index(sc *SCtx,st *State,id,base uint) uses alloc:
 
 // A completed element store selects its container. Keep enclosing indices pinned.
 reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses alloc mem io:
- iter=sc.idx_own.len==sc.idx_base
- if sc.iter_own.len>0 && key==(id|(1<<30)):
+ iter=sc.idx_own.len==sc.idx_base; store=key==(id|(1<<30))
+ if sc.iter_own.len>0 && store:
   ex=&sc.sm.ctx.exprs[id]
   if ex.kind==EK_DEREF: via=sc.sm.einfo[ex.a].ty
   elif ex.kind==EK_INDEX:
@@ -30,6 +30,7 @@ reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses all
    if st.pointers.len>0: check_iter_alias(sc,st,base,key,fi,ln,col)
    if iter: id=base
  _,field=index_slot(sc,st,id,iter)
+ if iter && !store && field==0: field=safety_loop.forwarded(sc.sm,id,key)
  (field,via)
 
 index_conflict(sc *SCtx,v,field uint) bool:
@@ -104,11 +105,11 @@ note_const_view(sc *SCtx, vid, ty uint) uses alloc:
  if ty>=sc.view_types.len: sc.view_types.reset_zeros(sc.sm.tys.len)
  v=sc.view_types[ty]
  if v==0:
-  use seen=vec.new<uint>()
-  if _has_const_view(sc.sm,ty,&seen,false): v=1
+  sc.view_seen.clear()
+  if _has_const_view(sc.sm,ty,&sc.view_seen,false): v=1
   else:
-   seen.clear()
-   v=if _has_const_view(sc.sm,ty,&seen,true): 2 else: 3
+   sc.view_seen.clear()
+   v=if _has_const_view(sc.sm,ty,&sc.view_seen,true): 2 else: 3
   sc.view_types[ty]=v
  if v!=3: sc.const_views[vid]=v
 
@@ -334,6 +335,9 @@ const_rooted(sc *SCtx,id uint) bool uses alloc mem:
   ei=sm.einfo[id]; t=ei.ty
   if ei.is_const_arr||ei.rk==RK_CONST_ARR||(t!=NO&&(sm.is_const_ptr(t)||sm.is_const_slice(t)||sm.tys[t].kind==K_STR)): return true
   if ei.rk==RK_WITH_FIELD: return ei.r1<sc.with_has.len&&(sc.with_has[ei.r1]&2)!=0
+  if ei.rk==RK_LOCAL && sc.match_own.len>0:
+   for p in sc.match_own: if p.vid==ei.r1: return p.readonly
+   return false
   ex=ctx.exprs[id]; k=ex.kind
   if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_TRY,EK_SLICE: id=ex.a
   elif k==EK_CAST: id=ex.b
@@ -413,7 +417,7 @@ check_const_array_lit(sc *SCtx, id uint) uses alloc mem io:
  et = if ty != NO && (sm.tys[ty].kind in K_ARRAY, K_SLICE): sm.tys[ty].a else: NO
  for i..eb: check_const_value(sc, ctx.ids[ea + i], et)
 
-_slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
+slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
  if slot >= 64 || sum.mutates_slot(fid, slot) || sum.closes_slot(fid, slot) || sum.stores_to_global(fid, slot): return false
  if ((sum.ret_b[fid] | sum.ret_a[fid]) & (1 << slot)) != 0: return false
  if sum.stores.has(fid):
@@ -430,10 +434,10 @@ check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc m
  for ai..eival:
   pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; pty = NO
   if rk == RK_FN || rk == RK_METHOD:
-   if _slot_readonly(sc.sum, r1, pi + 1): continue
+   if slot_readonly(sc.sum, r1, pi + 1): continue
    f = &sm.fns[r1]; if pi < f.par_n: pty = sm.fparams[f.par_s + pi].ty
   elif rk == RK_IFACE_CALL:
-   im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.tids[im.par_s + pi]
+   im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.fparams[im.par_s + pi].ty
   elif rk == RK_ENUM_VAL:
    vi = &sm.evars[sm.enums[r1].v_s + r2]; if ai < vi.f_n: pty = sm.vfields[vi.f_s + ai].ty
   elif ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):

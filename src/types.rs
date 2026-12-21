@@ -447,7 +447,14 @@ impl TypeArena {
             Ty::Ptr { is_const: true, inner } => format!("const *{}", self.display(*inner)),
             Ty::Ptr { is_const: false, inner } => format!("*{}", self.display(*inner)),
             Ty::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, self.display(*inner)),
-            Ty::Array { inner, len } => format!("{}[{len}]", self.display(*inner)),
+            Ty::Array { inner, len } => {
+                // A postfix length binds to a named type. On []T it would change [N][]T into []T[N].
+                let mut base = self.get(*inner);
+                while let Ty::Array { inner, .. } = base { base = self.get(*inner); }
+                let prefix = matches!(base, Ty::Void | Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Opt(_) | Ty::FnPtr { .. } | Ty::Closure { .. })
+                    || matches!(base, Ty::Struct(sid) if self.structs[sid.0 as usize].name.starts_with("__tup$"));
+                if prefix { format!("[{len}]{}", self.display(*inner)) } else { format!("{}[{len}]", self.display(*inner)) }
+            }
             Ty::Opt(inner) => format!("?{}", self.display(*inner)),
             Ty::Struct(sid) => {
                 let s = &self.structs[sid.0 as usize];

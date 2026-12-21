@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Check observable ownership order against a small independent value model.
+
+A trace records owner IDs, 6 (defer or continuation), 7 (committed), 8 (caught)
+and 9 (fallible operation). Close only logs the ID. The harness prints a count
+as well so even an extra close on zeroed storage cannot disappear.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+import tempfile
+
+import torture_backends as tb
+
+
+@dataclass(frozen=True)
+class Trial:
+    """x and y are initial bindings. A zero payload denotes an absent optional.
+
+    RHS entries are fresh IDs, negative IDs for fallible constructors, or
+    names. Prefixes model a borrow (@), a call moving its argument (+), and
+    moves on the true (?) or false (!) branch of a conditional.
+    """
+    group: str
+    lhs: str
+    rhs: tuple
+    initial: int = 1
+    depth: int = 0
+    mode: str = "plain"
+    drop: str = ""
+    op: str = "="
+
+    @property
+    def fallible(self):
+        return self.mode in ("fail", "producer") or any(isinstance(v, int) and v < 0 for v in self.rhs)
+
+    def inputs(self):
+        branch = any(isinstance(v, str) and v[0] in "?!" for v in self.rhs)
+        return (True, False) if branch or self.fallible or self.drop or self.mode == "return" else (True,)
+
+    def predict(self, ok: bool) -> str:
+        # Insertion order is cleanup registration order, even for vacant slots.
+        assert len(self.lhs) == len(self.rhs)
+        live = {"x": self.initial, "y": 2}
+        events = []
+
+        def close(value):
+            if value:
+                events.append(value)
+
+        def take(key):
+            value = live[key]
+            assert value is not None, (self, key)
+            live[key] = None
+            return value
+
+        if self.mode == "defer":
+            live["defer"] = 6
+        if self.drop and ok:
+            close(take(self.drop))
+
+        pending, names, values = [], [], []
+        failed = False
+        if self.mode == "producer":
+            events.append(9)
+            failed = not ok
+        for item in self.rhs:
+            if failed:
+                break
+            if isinstance(item, int):
+                if item < 0:
+                    events.append(9)
+                    if not ok:
+                        failed = True
+                        break
+                value = abs(item)
+            elif len(item) == 1:
+                # Direct operands retain their lexical guards until dispatch.
+                names.append(item)
+                values.append(live[item])
+                continue
+            else:
+                op, key = item
+                if op == "@":
+                    value = live[key] + 2
+                elif op == "+":
+                    value = take(key)
+                elif op in "?!":
+                    value = take(key) if ok == (op == "?") else 6
+                else:
+                    raise ValueError(item)
+            pending.append(value)
+            values.append(value)
+
+        if failed:
+            for value in reversed(pending):
+                close(value)
+        else:
+            for name in names:
+                take(name)
+            # Named writes are sequential. All discards follow in source order.
+            for key, value in zip(self.lhs, values):
+                if key != "_":
+                    close(live.get(key))
+                    live[key] = value
+            for key, value in zip(self.lhs, values):
+                if key == "_":
+                    close(value)
+            events.append(7)
+            if self.mode in ("return", "fail"):
+                if ok:
+                    events.append(6)
+                elif self.mode == "fail":
+                    failed = True
+        for value in reversed(live.values()):
+            close(value)
+        if failed:
+            events.append(8)
+        return "".join(map(str, events))
+
+    def body(self, name):
+        x = f"Item{{{self.initial}}}" if self.initial else "none"
+        ty = " " + "? " * self.depth + "Item" if self.depth else ""
+        lines = [f"x{ty}={x}", "y=Item{2}"]
+        if self.mode == "defer":
+            lines.append("defer mark(6)")
+        if self.drop:
+            lines.append(f"if ok: drop_val(&{self.drop})")
+
+        args = ",".join(operand(item) for item in self.rhs)
+        expr = f"({args})"
+        helper = ""
+        if self.mode == "producer":
+            result = ",".join(["Item"] * len(self.rhs))
+            helper = (f"make_{name}(ok bool) ({result})!stop uses mem:\n"
+                      f" mark(9)\n ok else stop\n {expr}\n")
+            expr = f"make_{name}(ok)?"
+        elif self.mode == "call":
+            expr = f"pack({args})"
+        lines += [",".join(self.lhs) + self.op + expr, "mark(7)"]
+        if self.mode == "return":
+            lines += ["if !ok: return", "mark(6)"]
+        elif self.mode == "fail":
+            lines += ["ok else stop", "mark(6)"]
+        errors = "!stop" if self.fallible else ""
+        return helper + f"{name}(ok bool){errors} uses mem:\n " + "\n ".join(lines) + "\n"
+
+
+def operand(item):
+    if isinstance(item, int):
+        if item < 0:
+            return f"gate({-item},ok)?"
+        return f"Item{{{item}}}" if item else "empty()"
+    if len(item) == 1:
+        return item
+    op, name = item
+    return {"@": f"copy_tag(&{name})", "+": f"pass_on({name})",
+            "?": f"if ok: {name} else: Item{{6}}",
+            "!": f"if ok: Item{{6}} else: {name}"}[op]
+
+
+PRELUDE = """mut trace=0
+mut count=0
+struct Item: n uint
+mark(n uint) uses mem { trace=trace*10+n; count++ }
+Item.close() uses mem: mark(n)
+gate(n uint,ok bool) Item!stop uses mem { mark(9); ok else stop; Item{n} }
+copy_tag(p const *Item) Item: Item{p.n+2}
+pass_on(v Item) Item: v
+pack(a,b,c Item) (Item,Item,Item): (a,b,c)
+empty() ?Item: none
+dump() uses mem io { print_u(trace); print_u(count); trace=0; count=0 }
+"""
+
+
+def trials():
+    states = [(1, 0), (1, 1), (0, 1), (1, 2), (0, 2)]
+    for lhs in "xyz yxz zxy xzy yzw zwy xy_ x_y _xy _yx z_y yx_ _x_ __x x__ ___ __z".split():
+        for state in states:
+            yield Trial("order", lhs, (3, 4, 5), *state)
+    for lhs in "xx zz xxx xxz zxx xzx x_x _xx xx_ zxz z_z _zz xxy xyx".split():
+        for state in states[:3]:
+            yield Trial("repeat", lhs, (3, 4, 5)[:len(lhs)], *state)
+    for lhs in "xyz zxy xy_ _xy x_y __x".split():
+        for rhs in [(3, 4, -5), (3, -4, 5), (-3, 4, 5)]:
+            for state in states[:3]:
+                yield Trial("operand", lhs, rhs, *state)
+        for mode in ("return", "fail", "producer"):
+            yield Trial(mode, lhs, (3, 4, 5), depth=1, mode=mode)
+        for name in "xy":
+            yield Trial("flags", lhs, (3, 4, 5), drop=name)
+    for lhs, rhs in [
+        ("xy", ("y", "x")), ("xy", (3, "x")), ("xz", ("x", 4)), ("zx", ("x", 4)),
+        ("x_", ("y", "x")), ("_x", ("x", "y")), ("xy", ("y", -3)),
+        ("_xy", ("x", "y", -3)), ("zxy", ("x", -3, "y")), ("zxy", ("x", "y", -3)),
+        ("xzy", (3, "x", -5)), ("y_x", ("x", "y", -3)),
+    ]:
+        yield Trial("moves", lhs, rhs)
+    for lhs in "xyz x_y _xy x_x xx_ zxy xy_".split():
+        for state in states[1:]:
+            rhs = tuple(0 if k == "x" else i + 3 for i, k in enumerate(lhs))
+            yield Trial("empty", lhs, rhs, *state)
+    for lhs in "_x x_ xy yx xx xz zx yy zz _z".split():
+        yield Trial("borrow", lhs, ("@x", "@y"))
+        yield Trial("borrow", lhs, ("@x", -5), op=":=")
+    for lhs in "xx xxy x_x xyx _xx yxy zxz".split():
+        for rhs in [(3, "x", -5), ("x", 4, -5), (3, "y", "x"), ("y", "x", 5)]:
+            yield Trial("again", lhs, rhs[:len(lhs)])
+    for lhs in "xx x_x xyx _xx xxy".split():
+        for state in states[1:4]:
+            for rhs in [(0, 4, 5), (3, 0, 0), (3, 4, -5), (3, -4, 0)]:
+                args = tuple(v if v or k == "x" else 6 for k, v in zip(lhs, rhs))
+                yield Trial("maybe", lhs, args, *state, drop="x")
+    for lhs in "_xy x_y xxy xyz xx_ x_z zxy".split():
+        for rhs in [("+x", 4, -5), (3, "+x", -5), ("x", "+y", -5), ("+x", "y", -5)]:
+            yield Trial("dispatch", lhs, rhs)
+        for rhs in [("?x", 4, -5), (3, "!x", -5), ("!x", "y", -5), ("?y", "!x", 5), ("!y", "?x", 5)]:
+            yield Trial("branch", lhs, rhs)
+        for op in ("=", ":="):
+            yield Trial("defer", lhs, (3, 4, -5), mode="defer", op=op)
+    for lhs in "xyz x_y _xy xxy".split():
+        for rhs in [("x", 4, -5), ("+x", 4, -5), (3, "x", -5), (3, "+x", -5), (3, -4, "y")]:
+            yield Trial("call", lhs, rhs, mode="call")
+
+
+BORROWED = """make() Item: Item{2}
+later(ok bool) uint!stop uses mem { mark(9); ok else stop; 5 }
+add(a,b uint) uint: a+b
+peek(p const *uint,n uint) uint: *p+n
+read_item(p const *Item,n uint=5) uint: p.n+n
+weighted(p const *Item,scale uint=2,bias uint=3) uint: p.n*scale+bias
+finish(p *Item) uses mem { p.close(); mark(7) }
+closed() uses mem { finish(&Item{2}); mark(6) }
+factory() uses mem { n=read_item(&make()); mark(n); mark(6) }
+copied(ok bool)!stop uses mem { defer mark(6); n=add(Item{2}.n,later(ok)?); mark(n) }
+field(ok bool)!stop uses mem { defer mark(6); n=peek(&Item{2}.n,later(ok)?); mark(n) }
+whole(ok bool)!stop uses mem { defer mark(6); n=read_item(&Item{2},later(ok)?); mark(n) }
+named(ok bool)!stop uses mem { v=Item{2}; defer mark(6); n=peek(&v.n,later(ok)?); mark(n) }
+reordered(ok bool)!stop uses mem { defer mark(6); n=weighted(bias=later(ok)?,p=&Item{1}); mark(n) }
+"""
+
+
+def borrowed_calls():
+    yield "closed()", "276"
+    yield "factory()", "276"
+    # A scalar copy drops before the next operand (9). A fresh borrow drops
+    # after it, before the caller observes 7. A named owner outlives defer (6).
+    for name in ("copied", "field", "whole", "named"):
+        before = "29" if name == "copied" else "9" if name == "named" else "92"
+        unwind = "62" if name == "named" else "6"
+        yield f"{name}(true) !stop: mark(8)", before + "7" + unwind
+        yield f"{name}(false) !stop: mark(8)", before + unwind + "8"
+    # Bias runs first. Failure skips owner 1, success uses the omitted scale.
+    yield "reordered(true) !stop: mark(8)", "9176"
+    yield "reordered(false) !stop: mark(8)", "968"
+
+
+def program():
+    definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses mem io:"], []
+    for i, trial in enumerate(dict.fromkeys(trials())):
+        name = f"trial{i}"
+        definitions.append(trial.body(name))
+        catch = " !stop: mark(8)" if trial.fallible else ""
+        for ok in trial.inputs():
+            call = f"{name}({str(ok).lower()})"
+            calls.append(f" {call}{catch}\n dump()")
+            rows.append((f"{trial.group} {call} {trial.lhs} <- {trial.rhs}", trial.predict(ok)))
+    for call, events in borrowed_calls():
+        calls.append(f" {call}\n dump()")
+        rows.append((call, events))
+    return "".join(definitions) + "\n".join(calls) + "\n", rows
+
+
+def run(qq, qqc, cfg, src):
+    if cfg.backend in ("interp-s0", "interp-sh", "wasm32"):
+        return tb._run_non_unicorn(qq, qqc, cfg, src, None, 30)
+    binary = src.parent / (cfg.name + (".exe" if cfg.backend == "x86_64-windows" else ""))
+    compiler = qqc if cfg.name == "native-s0" else qq
+    built, error = tb._build_artifact(compiler, cfg, src, binary, 30)
+    if not built:
+        return tb.RunResult(cfg.name, False, -1, "", "", error)
+    if cfg.needs_unicorn:
+        return tb._run_unicorn(cfg, binary)
+    return tb._run_non_unicorn(qq, qqc, cfg, src, binary, 30)
+
+
+def compare(result, rows):
+    if not result.ok or result.stderr:
+        return f"exit {result.rc} {result.error or result.stderr[:500]}"
+    lines = result.stdout.splitlines()
+    if len(lines) != 2 * len(rows):
+        return f"expected {2 * len(rows)} output lines, got {len(lines)}"
+    for i, (label, events) in enumerate(rows):
+        trace, count = lines[2 * i:2 * i + 2]
+        if (trace, count) != (str(int(events)), str(len(events))):
+            return f"{label} expected {events} ({len(events)} events), got {trace} ({count} events)"
+    return ""
+
+
+def main():
+    from ownership_replacement import program as replacements
+
+    targets = {t.name: t for t in tb.TARGETS}
+    targets["native-s0"] = tb.TargetCfg("native-s0", "native", ("-t", "native"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=tb.DEFAULT_QQ)
+    parser.add_argument("--qqc", type=Path, default=tb.DEFAULT_QQC)
+    parser.add_argument("--targets", default="interp-s0,interp-sh,native-s0,native-O0,aarch64-dev,wasm32-dev",
+                        help="Comma-separated configs from " + ", ".join(targets))
+    args = parser.parse_args()
+    names = list(dict.fromkeys(args.targets.split(",")))
+    for name in names:
+        if name not in targets:
+            parser.error(f"unknown target {name!r}")
+
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
+        for suite, generate in [("tuple", program), ("replacement", replacements)]:
+            src = Path(tmp) / f"{suite}.qq"
+            source, rows = generate()
+            assert rows and all(0 < len(s) <= 19 and s.isdecimal() for _, s in rows)
+            src.write_text(source, encoding="utf-8")
+            for name in names:
+                result = run(args.qq.resolve(), args.qqc.resolve(), targets[name], src)
+                error = compare(result, rows)
+                if error:
+                    failures += 1
+                    print(f"FAIL {suite} {name} {error}", file=sys.stderr)
+                else:
+                    print(f"PASS {suite} {name} ({len(rows)} traces)")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

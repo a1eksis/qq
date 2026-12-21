@@ -300,10 +300,21 @@ impl Checker<'_> {
         self.pending_mono.push(PendingMono { fid, mi, reqs: tmpl.reqs.clone(), ens: tmpl.ens.clone(), body: tmpl.body.clone(), subst });
     }
 
+    pub(super) fn emit_mono_limit(&mut self, span: Span, report: bool) {
+        self.mono_error(span, report, "monomorphization depth limit exceeded");
+    }
+
+    fn mono_error(&mut self, span: Span, report: bool, message: &str) {
+        self.mono_limit_hit = true;
+        if report && self.reported_gen_sigs.insert((usize::MAX, format!("m:{}:{}", span.file.0, span.start))) {
+            self.diags.error("E020", span, message);
+        }
+    }
+
     pub(super) fn try_mangle(&mut self, base: &str, args: &[TyId], span: Span, report: bool) -> Option<String> {
         let mut out = base.to_string();
         for &a in args { if out.len() > 4096 { break; } out.push('$'); self.mangle_ty(a, &mut out); }
-        if out.len() > 4096 { self.emit_mono_limit(span, report); None } else { Some(out) }
+        if out.len() > 4096 { self.mono_error(span, report, "generic specialization name exceeds 4096 bytes"); None } else { Some(out) }
     }
 
     fn mangle_ty(&self, ty: TyId, out: &mut String) {

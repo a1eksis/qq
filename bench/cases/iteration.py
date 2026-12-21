@@ -94,6 +94,24 @@ main() uses alloc:
  assert(collect(&v)==4)
 """
 
+_REPORT = """import std/vec
+struct Row: qty,unit uint
+struct Report: lines vec.Vec<Row>, text str.Buf
+Report.sep(s str) uses alloc: text.push(s)
+write(out *str.Buf,n uint) uses alloc: out.push_u64(n)
+append(n uint,r *Report) uses alloc: write(n=n+1 out=&r.text)
+Report.render() uses alloc:
+ for i,row in lines:
+  if i>0: sep(",")
+  append(r=self n=row.qty*row.unit)
+main() uses alloc:
+ r=Report{text=str.buf_new() lines=vec.new<Row>()}
+ r.lines.push(Row{unit=3 qty=2})
+ r.lines.push(Row{5 4})
+ r.render()
+ assert(r.text.as_str()=="7,21" && r.lines.len==2)
+"""
+
 _INDEX = """import std/vec
 struct Index: hashes,slots vec.Vec<uint>
 """
@@ -158,6 +176,20 @@ f() uses alloc:
  parts.push(s)
  v.push(1)
  _=parts[0][0]""", "err:E130"),
+    Case("iteration_forward", "temporal", "run", "pass", _REPORT,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    _check("forward_self", _REPORT.replace("text.push(s)", "lines.push(Row{1 1})"), "err:E130"),
+    _check("forward_named", _REPORT.replace("write(n=n+1 out=&r.text)", "r.lines.push(Row{n n})"), "err:E130"),
+    _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") +
+           "bump(v *vec.Vec<Row>) uint uses alloc { v.push(Row{}); 1 }", "err:E130"),
+    *[Case("iteration_forward_index_" + label, "temporal", "check", "err:E132",
+           """struct S: ns,slots,out Vec<uint>
+S.append(n uint) uses alloc: out.push(n)
+S.go() uses alloc:
+ for n in ns:
+  _=slots[if n>0 { CALL(n); 0 } else: 0]
+""".replace("CALL", call), allow_extra=("E130",), must_contain=("E130",), selfhost_strict=True)
+      for label, call in (("implicit", "append"), ("explicit", "self.append"))],
     Case("iteration_sibling", "temporal", "run", "pass", _INDEX + """Index.rebuild():
  for i,h in hashes:
   original=self.hashes[i]

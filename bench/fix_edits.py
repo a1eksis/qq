@@ -109,12 +109,12 @@ def check(qq, stage0, wd):
         assert rows == [warn, err, {"fixed": 1, "edits": dry["edits"]}]
         assert report(stage0, 0, "--fix", "--warn-leaks") == {"ok": True, "warnings": [warn], "fixed": 1}
 
-    def verify(marked, *inserts):
-        # Each @ marks an insertion point in the unmodified source.
+    def verify(marked, *inserts, old=""):
+        # Each @ stands for the original bytes replaced by this edit.
         parts = marked.split("@")
-        inserts = inserts or ("?",) * (len(parts) - 1)
+        inserts = inserts or (("" if old else "?"),) * (len(parts) - 1)
         assert len(inserts) + 1 == len(parts)
-        raw = "".join(parts).encode()
+        raw = old.join(parts).encode()
         expected = (parts[0] + "".join(a + b for a, b in zip(inserts, parts[1:]))).encode()
         path.write_bytes(raw)
         plan = report(qq, 1, "--fix", "--dry-run")
@@ -132,7 +132,7 @@ def check(qq, stage0, wd):
         got, last = raw, len(raw) + 1
         for edit in plan["edits"]:
             a, b = edit["p"]
-            assert edit["file"] == "p.qq" and 0 <= a == b < last, edit
+            assert edit["file"] == "p.qq" and 0 <= a <= b < last and raw[a:b] == old.encode(), edit
             got = got[:a] + edit["s"].encode() + got[b:]
             got.decode()
             last = a
@@ -145,6 +145,43 @@ def check(qq, stage0, wd):
             assert path.read_bytes() == expected, (q, path.read_bytes(), expected)
             assert report(q, 0, "--fix", *flags) == {"ok": True}
             assert path.read_bytes() == expected
+
+    verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
+    verify('FLAG=1\nmain() { x=1; if x==FLAG@{x++} }\n', " ", old=":")
+    verify('main() { ready=true; x=8; if ready@ { x >>= 1 }; if ready@ { use:=x; assert(use==4) } }\n', old=":")
+    verify('step(n uint) uint@ { v=n+1; return v }\r\n'
+           'main() { _="漢🙂"; n=0; if n==0@ { n++ }; if n==1@ { n++; assert(step(n)==3) } }\r\n', old=":")
+    for q in filter(None, (qq, stage0)):
+        # Syntax errors take precedence over a repairable missing effect in a different function.
+        path.write_bytes(b'f(): print_u(1)\nmain(): _=1+')
+        syntax = report(q, 1, "--fix", "--dry-run")
+        assert [e["code"] for e in syntax["errors"]] == ["E010"] and "edits" not in syntax, syntax
+        raw = b'main(): { missing(); return }\n'
+        path.write_bytes(raw)
+        plain = report(q, 1)
+        assert [e["code"] for e in plain["errors"]] == ["E017"]
+        assert report(q, 1, "--fix", "--atomic") == plain and path.read_bytes() == raw
+        path.write_bytes(b'main(): { print_u(2); return }\n')
+        assert report(q, 0, "--fix", "--atomic")["fixed"] == 2
+        assert path.read_bytes() == b'main() uses io { print_u(2); return }\n'
+
+    # Positional fields can start with a contextual name. A colon here is required.
+    path.write_text("""struct Pair: a,b uint
+with(n uint) uint: n+1
+basic(with,n uint) Pair: {with n}
+mixed(use,n uint) Pair: {use b=n}
+calls() Pair: {with(4),6}
+scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
+""")
+    for attempt in range(2):
+        before = path.read_bytes()
+        for q in filter(None, (qq, stage0)):
+            assert not report(q, 0, "--fix", "--dry-run").get("edits")
+            assert path.read_bytes() == before
+        dense = subprocess.check_output([qq, "fmt", "--dense", path.name], cwd=wd, timeout=10)
+        if attempt:
+            assert dense == before
+        path.write_bytes(dense)
 
     # Only named buffers against other names or literal bytes have a local edit.
     verify('f() uses alloc:\n a=str.buf_new(); b=str.buf_new()\n _="漢"; _=a@=="x"; _="y"!=b@; _=a@==b@\n',

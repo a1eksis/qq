@@ -345,6 +345,19 @@ try_emit_if_branchless(g *WGen, id uint) bool uses alloc mem:
   wasm_enc.op(&g.b, I64_ZEXT32); wasm_enc.op(&g.b, if a.inc: I64_ADD else: I64_SUB); w_lset(g, a.dst_wl)
  true
 
+// Only set the tags added by widening. An optional field carries its own tag.
+emit_unpack(g *WGen, lid, src, fr uint) uses alloc:
+ to = g.loc_ty[lid]; dst = g.loc_off[lid]
+ while to != fr && g.sm.is_opt(to):
+  to = g.sm.unwrap_opt(to)
+  lget(&g.b, g.fp_loc); i64c(&g.b, 1); mem_op(&g.b, I64_ST8, 0, dst + g.sm.ty_size(to))
+ prom = wasm_reg.is_prom(g, lid)
+ if !prom && (fr == to || !is_scalar(g.sm, fr)) { emit_copy_fp(g, dst, src, g.sm.ty_size(fr)); return }
+ if !prom: lget(&g.b, g.fp_loc)
+ lget(&g.b, g.fp_loc); ld_scalar_at(g, fr, src)
+ wasm_expr.emit_cast_scalar(g, fr, to)
+ if prom: wasm_reg.w_set_loc(g, lid) else: st_scalar_at(g, to, dst)
+
 _bind_from(g *WGen, sslot, fo uint, pb PatBind):
  if wasm_reg.is_prom(g, pb.var_id) { lget(&g.b, g.fp_loc); ld_scalar_at(g, pb.ty, fo); w_lset(g, g.loc_wloc[pb.var_id]) }
  elif is_scalar(g.sm, pb.ty) { lget(&g.b, g.fp_loc); lget(&g.b, g.fp_loc); ld_scalar_at(g, pb.ty, fo); st_scalar_at(g, pb.ty, g.loc_off[pb.var_id]) }

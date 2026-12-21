@@ -115,6 +115,7 @@ _emit_stmts(g *AGen, s, n uint, tail_ex uint = 0, allow_uf bool = true):
     if i + 2 < n && g.sm.ctx.exprs[g.sm.ctx.stmts[id0].c].kind == EK_IF: adv = a64_peep.try_emit_cswap(g, s, i, n)
     if adv == 0: adv = a64_opt3.try_emit_pair_mem(g, s, i, n)
     if adv == 0: adv = a64_opt4.try_emit_pair_fld(g, s, i, n)
+    if adv == 0 && i + 3 < n: adv = a64_opt12.try_emit_store_combine(g, s, i, n)
    elif no_dr && allow_uf && k0 == SK_UNPACK { ov = a64_opt11.try_unpack_fuse_dst(g, s, i, n + tail_ex); if ov != NO && _try_fast_unpack(g, id0, g.sm.ctx.stmts[id0], g.sm.sinfo[id0], ov) { adv = 2 } }
    elif no_dr && k0 == SK_IF && i + 3 < n: adv = a64_opt2.try_emit_seq_if_jtab(g, s, i, n)
   if adv > 0 { i += adv } else { emit_stmt(g, id0); i++ }
@@ -222,7 +223,7 @@ _emit_find_byte_swar(g *AGen, ch uint) (uint, uint) uses alloc:
  g.a.patch_cc_here(j_hb, a64_asm.CC_EQ); (jm1, jm2)
 
 _try_fast_unpack(g *AGen, sid uint, st Stmt, si tys.StmtInfo, ul1_ov uint = NO) bool uses alloc mem:
- if g.esp != 0 || si.extra != 2 || drop_plan.unp_drops_of(g.sm, sid).1 != 0: return false
+ if si.flag || g.esp != 0 || si.extra != 2 || drop_plan.unp_drops_of(g.sm, sid).1 != 0: return false
  sm = g.sm; sti = sm.structs[sm.tys[si.var_ty].a]
  if sm.sfields[sti.f_s].ty != tys.T_STR || sm.sfields[sti.f_s + 1].ty != tys.T_STR: return false
  ul0 = sm.tids[si.var_id]; ul1 = if ul1_ov != NO: ul1_ov else: sm.tids[si.var_id + 1]
@@ -301,11 +302,10 @@ emit_stmt(g *AGen, sid uint) uses alloc mem:
    ts = alloc_tmp_ty(g, si.var_ty); emit_val(g, st.c, ts); sti = g.sm.structs[g.sm.tys[si.var_ty].a]
    for j..si.extra:
     ul = g.sm.tids[si.var_id + j]; if ul == NO: continue
-    sf = g.sm.sfields[sti.f_s + j]; is_d = j < 64 && (si.var2_id & (1 << j)) != 0
+    sf = g.sm.sfields[sti.f_s + j]; is_d = g.sm.unpack_new(si, j)
     ra = if is_d: drop_plan.RepAct{lid=NO cfid=NO flag_lid=NO} else: drop_plan.rep_act(g.sm, sid, j)
     if ra.lid != NO: emit_rep_drop(g, ra)
-    if is_scalar(g.sm, sf.ty) { ur = g.loc_reg[ul]; if ur != 0 { ld_fp_scalar(g, ur, ts + sf.off, sf.ty) } else { ld_fp_scalar(g, 0, ts + sf.off, sf.ty); st_fp_scalar(g, 0, g.loc_off[ul], sf.ty) } }
-    else { a64_opt4.emit_copy_fp_fp(g, g.loc_off[ul], ts + sf.off, g.sm.ty_size(sf.ty)) }
+    store_unpack_field(g, ul, ts + sf.off, sf.ty, g.sm.unpack_ty(si, j))
     if is_d: push_imp(g, ul, true)
     elif ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)
    emit_unp_drops(g, sid, ts, sti.f_s)

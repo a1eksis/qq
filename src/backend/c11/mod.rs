@@ -103,6 +103,7 @@ fn emit_unit(prog: &MirProgram, live: &[bool], report_mode: bool, test_driver: b
     let used = scan_used(prog, live);
     let ptr_params = compute_ptr_params(prog, live);
     let mut s = String::with_capacity(live.iter().filter(|&&b| b).count() * 256 + 2048);
+    if report_mode { s.push_str("#ifdef _WIN32\n#include <fcntl.h>\n#include <io.h>\n#endif\n"); }
     emit_preamble(&mut s, prog, &used, report_mode, test_driver);
     emit_body(&mut s, prog, live, &ptr_params);
     (s, used)
@@ -113,6 +114,7 @@ pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> Stri
     let (mut s, used) = emit_unit(prog, &live, report_mode, false);
     if let Some(eid) = entry {
         s.push_str(if used.need_args() { "int main(int argc, char **argv) {\n qq_argc = argc; qq_argv = argv;\n" } else { "int main(void) {\n" });
+        if report_mode { s.push_str(rt::REPORT_STDIO); }
         emit_entry_call(&mut s, prog, eid, report_mode, " ");
         s.push_str("}\n");
     }
@@ -123,6 +125,7 @@ pub fn emit_c(prog: &MirProgram, entry: Option<FnId>, report_mode: bool) -> Stri
 pub fn emit_test_driver_c(prog: &MirProgram, entries: &[FnId]) -> String {
     let (mut s, used) = emit_unit(prog, &reachable_fns(prog, entries), true, true);
     s.push_str("int main(int argc, char **argv) {\n if (argc < 2) return 2;\n int idx = atoi(argv[1]);\n");
+    s.push_str(rt::REPORT_STDIO);
     if used.need_args() { s.push_str(" qq_argc = argc - 2; qq_argv = argv + 2;\n"); }
     s.push_str(" switch (idx) {\n");
     for (i, &fid) in entries.iter().enumerate() {
@@ -168,9 +171,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
         let need_stdio = u.has_trap || u.has(PrintStr) || u.has(EprintStr) || report_mode || u.fallible;
         let need_cstr = u.need_cstr();
         s.push_str("#if defined(__GNUC__) || defined(__clang__)\n");
-        if need_stdio {
-            s.push_str("#include <stdio.h>\n");
-        }
+        if need_stdio { s.push_str("#include <stdio.h>\n"); }
         s.push_str(
             "typedef __UINT8_TYPE__ uint8_t; typedef __UINT16_TYPE__ uint16_t;\n\
              typedef __UINT32_TYPE__ uint32_t; typedef __UINT64_TYPE__ uint64_t;\n\

@@ -1,5 +1,139 @@
 import ast.*; import safety_state.*; import tys.*
 
+// A copied pointer keeps its parameter origin.
+_path(sm *Sema,id uint) bool:
+ while id!=NO && sm.ctx.exprs[id].kind==EK_FIELD: id=sm.ctx.exprs[id].a
+ id!=NO && sm.ctx.exprs[id].kind<=EK_IDENT
+
+// Only the next statement, with no intervening operations or call arguments
+// that could rebind a field. All other paths retain the joined record mask.
+immediate(sm *Sema,next uint) bool:
+ ctx=sm.ctx; n=&ctx.stmts[next]
+ if n.kind==SK_ASSIGN: return _path(sm,n.a) && _path(sm,n.c)
+ if n.kind==SK_DECL: return _path(sm,n.b)
+ if !(n.kind in SK_RETURN,SK_EXPR) || n.a==NO: return false
+ e=&ctx.exprs[n.a]
+ if e.kind!=EK_CALL: return _path(sm,n.a)
+ if !(sm.einfo[e.a].rk in RK_FN,RK_METHOD) || !_path(sm,e.a): return false
+ for i..e.ival: if !_path(sm,ctx.cargs[e.d+i].val): return false
+ true
+
+_literal(fl *safety_sum.FlowCtx,id uint) uint:
+ sm=fl.sm; ctx=sm.ctx
+ if ctx.exprs[id].kind==EK_STRUCT: return id
+ if fl.record==0 || sm.einfo[id].rk!=RK_LOCAL: return NO
+ sid=fl.record-1; s=&ctx.stmts[sid]
+ local=if s.kind==SK_DECL: sm.sinfo[sid].var_id else: sm.einfo[s.a].r1
+ if local!=sm.einfo[id].r1: return NO
+ if s.kind==SK_DECL: s.b else: s.c
+
+_argument(sm *Sema,lit,idx uint) uint:
+ ctx=sm.ctx; e=&ctx.exprs[lit]; order=sm.einfo[lit].ord_s; arg=NO
+ for i..e.c:
+  val=ctx.lfields[e.b+i].val
+  if ctx.exprs[val].kind>EK_IDENT: return NO
+  slot=if order==0: i else: sm.tids[order+i]
+  if slot==idx: arg=val
+ if arg==NO: return NO
+ a=&sm.einfo[arg]
+ if (a.rk in RK_LOCAL,RK_SELF) && a.ty!=NO && sm.is_ptr(a.ty): arg else: NO
+
+pointer(fl *safety_sum.FlowCtx,id uint) uint:
+ sm=fl.sm; ei=&sm.einfo[id]
+ if ei.rk!=RK_FIELD || ei.ty==NO || !sm.is_ptr(ei.ty): return NO
+ lit=_literal(fl,sm.ctx.exprs[id].a)
+ if lit==NO: return NO
+ _argument(sm,lit,ei.r2)
+
+// For a single write through self.a, keep the destination separate from a
+// possible self.b source. Neither expression can rebind either pointer.
+_indirect(sm *Sema,lit,id uint) uint:
+ if sm.einfo[id].rk!=RK_FIELD: return NO
+ p=sm.ctx.exprs[id].a; ei=&sm.einfo[p]
+ if ei.ty==NO || !sm.is_ptr(ei.ty): return NO
+ if !safety_cursor.self_field(sm,p): return NO
+ _argument(sm,lit,ei.r2)
+
+setter(fl *safety_sum.FlowCtx,recv,fid,n uint) (uint,uint):
+ sm=fl.sm; f=&sm.fns[fid]; start=f.par_s
+ if f.recv==NO || n!=f.par_n || n>1 || f.ret!=T_VOID || f.has_trust || f.has_arena_trust: return (NO,NO)
+ sid=safety_pointer.single_body(sm,fid)
+ if sid==NO: return (NO,NO)
+ s=sm.ctx.stmts[sid]
+ if s.kind!=SK_ASSIGN || s.b!=AO_SET: return (NO,NO)
+ ty=sm.einfo[s.a].ty
+ if ty==NO || ty!=sm.einfo[s.c].ty || !(sm.is_slice_like(ty) || sm.is_ptr(ty)): return (NO,NO)
+ lit=_literal(fl,recv)
+ if lit==NO: return (NO,NO)
+ dst=_indirect(sm,lit,s.a)
+ if n==1 && sm.einfo[s.c].rk==RK_LOCAL && sm.fparams[start].ty==ty: return (dst,NO)
+ if n==0:
+  src=_indirect(sm,lit,s.c)
+  if src!=NO: return (dst,src)
+ (NO,NO)
+
+// A named slot may outlive its C block when a descriptor can retain it.
+// Store one word per 64 locals in tids, lazily, indexed by the declaring function.
+keep(sc *SCtx,lid uint) uses alloc:
+ if sc.fid==NO: return
+ sm=sc.sm; f=&sm.fns[sc.fid]; base=f.frame_masks; n=f.nlocals
+ if lid<f.par_n || lid>=n: return
+ if base==0:
+  base=sm.tids.len+1; f.frame_masks=base
+  for _i..((n+63)>>6): sm.tids.push(0)
+ sm.tids[base-1+(lid>>6)] |= 1<<(lid&63)
+
+kept(sm *Sema,fid,lid uint) bool:
+ s=sm.fns[fid].frame_masks
+ if s==0: return false
+ _, flags = drop_plan.fn_flags(sm, fid)
+ if lid >= sm.fns[fid].nlocals - flags: return false
+ (sm.tids[s-1+(lid>>6)] & (1<<(lid&63)))!=0
+
+place(sc *SCtx,id uint) uses alloc:
+ root=bk_util.storage_root(sc.sm,id)
+ if root==NO: return
+ ei=&sc.sm.einfo[root]
+ if ei.rk==RK_LOCAL || (ei.rk==RK_WITH_FIELD && ei.r3==0): keep(sc,ei.r1)
+
+// Inline fields can retain a receiver through a result, output or callback.
+receiver(sc *SCtx,id,rv,fid uint,keep_result bool) uses alloc:
+ sm=sc.sm; ty=sm.einfo[rv].ty
+ if sm.is_ptr(ty): return
+ root=bk_util.rval_root(sm,rv)
+ if root==NO: return
+ nargs=sm.ctx.exprs[id].ival; callee=sm.ctx.exprs[id].a
+ save=(keep_result && safety_util.is_escape_expr_ty(sm,id)) || safety_util.contains_mut_ptr0(sm,ty)
+ for ai..nargs:
+  if save: break
+  pi=safety_util.arg_to_param(sm,id,ai)
+  if sc.sum.stores_into(fid,pi+1,0) || sc.sum.stores_a.contains(fid,pi+1,0) { save=true; break }
+  pt=safety_alias.param_type(sm,callee,pi)
+  save=safety_util.contains_mut_ptr0(sm,pt) && safety_util.can_store_escape(sm,pt)
+ if save: sm.einfo[root].array_slot=bk_util.ARRAY_FRAME
+
+// A plain free function with no borrowed result or output channel need
+// not extend the lifetime of inline buffers read or modified during the call.
+transient(sc *SCtx,fid uint) bool:
+ sm=sc.sm; f=&sm.fns[fid]
+ if f.ret>T_F64 || f.par_n>=64 || f.recv!=NO || f.has_trust || f.calls_extern: return false
+ if fid<sc.fc.eff_head.len && sc.fc.eff_head[fid]!=NO: return false
+ if ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0 || sc.sum.stores_global[fid]!=0: return false
+ for i..f.par_n:
+  t=sm.fparams[f.par_s+i].ty
+  if t>T_BYTES && (t==NO || sm.tys[t].kind!=K_SLICE || sm.tys[t].a>T_F64): return false
+ true
+
+// A direct argument or a length read consumes the view in this block.
+array_arg(sm *Sema,id uint):
+ e = sm.ctx.exprs[id]
+ src = if e.kind == EK_SLICE: e.a elif e.kind == EK_CAST: e.b else: id
+ if sm.einfo[src].array_slot==bk_util.ARRAY_LOCAL { sm.einfo[src].array_slot=0; return }
+ ty = sm.einfo[src].ty
+ if ty == NO || sm.tys[ty].kind != K_ARRAY: return
+ root = bk_util.rval_root(sm, src)
+ if root != NO && sm.einfo[root].array_slot == bk_util.ARRAY_FRAME: sm.einfo[root].array_slot = bk_util.ARRAY_ARG
+
 // Inline arrays copy their elements. A slice also borrows the storage itself.
 stored_escape(sm *Sema,id,dst uint,esc bool) bool uses alloc:
  if dst==NO || (!esc && sm.ctx.exprs[id].kind!=EK_ARRAY): return esc

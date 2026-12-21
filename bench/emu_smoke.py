@@ -37,7 +37,7 @@ try:
     import unicorn  # type: ignore
     HAS_UNICORN = True
 except ImportError:
-    if VENV_PY.exists() and Path(sys.prefix).resolve() != (EMU_DIR / "venv").resolve():
+    if __name__ == "__main__" and VENV_PY.exists() and Path(sys.prefix).resolve() != (EMU_DIR / "venv").resolve():
         os.execv(str(VENV_PY), [str(VENV_PY), str(Path(__file__).resolve()), *sys.argv[1:]])
     HAS_UNICORN = False
 
@@ -1085,7 +1085,7 @@ def run_elf_rv64(binary: Path, argv: list[bytes] | None = None, *, fd_step: Call
     return int(state["exit"]), bytes(stdout), bytes(stderr)
 
 
-def run_raw_rv64_kernel(binary: Path) -> bytes:
+def run_raw_rv64_kernel(binary: Path, *, require_return: bool = False) -> bytes:
     img = binary.read_bytes()
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
     base = 0x8000_0000
@@ -1121,6 +1121,8 @@ def run_raw_rv64_kernel(binary: Path) -> bytes:
     mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
     mu.hook_add(UC_HOOK_CODE, on_code)
     mu.emu_start(base, sentinel, timeout=5_000_000)
+    if require_return and mu.reg_read(rvc.UC_RISCV_REG_PC) != sentinel:
+        raise AssertionError(f"{binary.name}: kernel stopped before returning")
     return bytes(uart_tx)
 
 
@@ -1159,7 +1161,27 @@ def run_raw_rv32_kernel(binary: Path) -> tuple[bytes, int]:
     mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
     mu.hook_add(UC_HOOK_CODE, on_code)
     mu.emu_start(base, sentinel, timeout=5_000_000)
+    if mu.reg_read(rvc.UC_RISCV_REG_PC) != sentinel:
+        raise AssertionError(f"{binary.name}: kernel stopped before returning")
     return bytes(uart_tx), int(mu.reg_read(rvc.UC_RISCV_REG_A0)) & 0xFFFFFFFF
+
+
+def check_wide_unpack(qq: str, target: str, tmp: Path) -> None:
+    if __package__:
+        from .cases.replacement import CASES
+    else:
+        from cases.replacement import CASES
+    src, binary = tmp / "wide.qq", tmp / ("wide_" + target)
+    src.write_text(next(c.code for c in CASES if c.name == "tuple_unpack_wide_cleanup"))
+    flags = ["--freestanding", "--stack-limit", "4096"] if target.endswith("-raw") else None
+    build_target(qq, target, src, binary, flags)
+    if target == "riscv32-raw":
+        run_raw_rv32_kernel(binary)
+    elif target == "riscv64-raw":
+        run_raw_rv64_kernel(binary, require_return=True)  # Unlike the UART sample, this must return.
+    else:
+        result = run_elf_rv64(binary)
+        assert result == (0, b"", b""), (target, "wide unpack", result)
 
 
 def run_linux_vm(share_dir: Path, timeout_sec: int = 25) -> tuple[int, str]:
@@ -1331,6 +1353,7 @@ def main() -> int:
                 build_target(qq, "riscv64-linux", smoke_src, b_rv_smoke)
                 build_target(qq, "riscv64-linux", ui_demo, b_rv_ui)
                 check_fd_retry(qq, "riscv64-linux", run_elf_rv64, tmp)
+                check_wide_unpack(qq, "riscv64-linux", tmp)
                 rc, out, err = run_elf_rv64(b_rv_smoke)
                 assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
                 rc_t, _, err_t = run_elf_rv64(b_rv_probe)
@@ -1343,6 +1366,7 @@ def main() -> int:
                 build_target(qq, "riscv64-raw", kernel_rv64, b_rv_kern, ["--freestanding", "--stack-limit", "4096"])
                 uart_rv = run_raw_rv64_kernel(b_rv_kern)
                 assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
+                check_wide_unpack(qq, "riscv64-raw", tmp)
                 results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
                 kernel_rv32 = ROOT / "examples" / "kernel_rv32.qq"
                 b_rv32_kern = tmp / "kernel_rv32.bin"
@@ -1356,6 +1380,7 @@ def main() -> int:
                     assert uart32 == b"qq-os: hello NS16550A rv32\r\ncrc=0xcbf43926\r\n" and rv32_a0 == 0x51513200, (
                         f"riscv32-raw mismatch: uart={uart32!r} a0={rv32_a0:#x}"
                     )
+                    check_wide_unpack(qq, "riscv32-raw", tmp)
                     results.append(("riscv32-raw (Unicorn)", f"PASS ({b_rv32_kern.stat().st_size} B, a0={rv32_a0:#x})", (time.perf_counter() - t2) * 1e3))
             else:
                 results.append(("riscv64/riscv32 (Unicorn)", "READY (rv64=42, rv32=42; compiler pre-rv64)", (time.perf_counter() - t0) * 1e3))

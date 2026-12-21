@@ -171,12 +171,8 @@ _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
    rt_ = g.sm.recv_ty(f.recv); rt_s = cgen.cty(g, rt_)
    ptr = g.sm.is_ptr(bt); addr = ptr || is_addr(g, base)
    if ptr { ewb(g, '('); ew(g, rt_s); ew(g, "*)("); cval.emit_expr(g, base); ewb(g, ')') }
-   elif addr { ew(g, "(&("); cval.emit_lval(g, base); ew(g, "))") }
-   elif drop_plan.pending_cf(g.sm, base) != ast.NO { ewb(g, '&'); cval.emit_expr(g, base) }
-   else:
-    cval.emit_expr(g, base); rtm = next_tmp(g)
-    w(g, rt_s); wb(g, ' '); w_tm(g, rtm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n")
-    ewb(g, '&'); ew_tm(g, rtm)
+   elif !addr && drop_plan.pending_cf(g.sm, base) != ast.NO { ewb(g, '&'); cval.emit_expr(g, base) }
+   else { ew(g, "(&"); cframe.backing(g, base, true); ewb(g, ')') }
    if addr && ex.ival > 0 && (ptr || g.sm.ctx.exprs[base].kind != ast.EK_IDENT):
     last = _last_effect(g, ex)
     if last > 0: _save(g, eb_m, rt_s, true)
@@ -184,7 +180,7 @@ _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
  ab = _eval_ord(g, ex, ei, f.par_s, false, last)
  tm = ast.NO
  if f.fallible { tm = next_tmp(g); w_retty(g, f.fallible, f.ret); wb(g, ' '); w_tm(g, tm); wb(g, '=') }
- elif f.ret != T_VOID { tm = next_tmp(g); w(g, cgen.cty(g, f.ret)); wb(g, ' '); w_tm(g, tm); wb(g, '=') }
+ elif f.ret != T_VOID: tm = cframe.temp_lhs(g, f.ret, ei.array_slot == bk_util.ARRAY_FRAME)
  w(g, "qqf_"); wu(g, fid); wb(g, '(')
  any = false
  if rp_n > 0 { eb_span_w(g, eb_m, rp_n); any = true }

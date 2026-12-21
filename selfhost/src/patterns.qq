@@ -134,8 +134,22 @@ bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut ui
  if !owned: return false
  if !sm.is_ptr(sm.einfo[scrut].ty): return true
  // Reading through *Enum is safe. The shallow copy cannot take ownership.
- sc.match_own.push(pb.var_id)
+ sc.match_own.push(safety_state.Payload{pb.var_id false})
  false
+
+// The present branch either borrows through const *?T or takes ownership.
+take_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned bool,bk byte,key uint) bool uses alloc mem io:
+ sm=sc.sm; e=sm.ctx.exprs[cond]
+ if owned && e.kind==EK_DEREF && sm.is_const_ptr(sm.einfo[e.a].ty):
+  sc.match_own.push(safety_state.Payload{=vid readonly=true})
+  return false
+ safety_index.check_const_value(sc,cond,NO)
+ if !owned: return false
+ prev=sc.dl.br_kind; prev_key=sc.dl.br_key
+ sc.dl.br_kind=bk; sc.dl.br_key=key
+ safety.consume_place(sc,cond,st)
+ sc.dl.br_kind=prev; sc.dl.br_key=prev_key
+ true
 
 // Named places move only in a binding arm. A compound value must transfer
 // at its producer, while the chosen operand is still known.

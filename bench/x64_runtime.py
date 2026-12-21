@@ -73,8 +73,8 @@ main() uint uses io alloc panic:
  assert(os.env_or("QQ_X64_TEST","")=="a=b c")
  if os.argc()==5 || os.argc()==6:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
-  if os.argc()==6 { puts("child out"); eputs("child err") }
-  return 127
+  if os.argc()==6 { puts("child out"); eputs("child err"); exit(0x17f) }
+  return 0x17f
  assert(os.argc()==4 && cpu_count()>0)
  assert(os.temp_dir()==os.argv(1))
  use ls=fs.list_dir(os.argv(1)) !_: trap()
@@ -157,7 +157,7 @@ def check(args, target, directory):
         env.pop("TMPDIR")
         env["TMP"] = str(data)
     run = subprocess.run(cmd, env=env, capture_output=True, check=True, timeout=30)
-    # A child returning 127 and a process that never started are distinct cases.
+    # Both return and exit expose the low byte (127), distinct from launch failure.
     if (run.stdout.splitlines() != [b"127", b"127", b"-1", b"-1"] or
             run.stderr.splitlines() != [b"child out", b"child err"]):
         raise AssertionError((target, run.stdout, run.stderr))

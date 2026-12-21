@@ -293,17 +293,17 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
 
     let t_ck = Instant::now();
     let prog = Program { arena, modules };
-    let checked = check::check_with_opts(prog, &sm, &mut diags, opts);
+    // A recovered syntax tree can produce spurious type errors and conflicting edits.
+    let checked = (!diags.has_errors()).then(|| check::check_with_opts(prog, &sm, &mut diags, opts));
     if let Some(t) = timings {
         t.lex = d_lex;
         t.parse = d_parse;
         t.scan = d_scan;
         t.check = t_ck.elapsed();
     }
-    if diags.has_errors() {
-        Err((sm, diags))
-    } else {
-        Ok((sm, checked, diags))
+    match checked {
+        Some(c) if !diags.has_errors() => Ok((sm, c, diags)),
+        _ => Err((sm, diags)),
     }
 }
 

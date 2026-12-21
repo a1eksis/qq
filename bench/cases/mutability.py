@@ -26,6 +26,8 @@ _SOURCE = _BOX + """iface Source:
  get() *Leaf
 struct Store: value Source
 check(s const *Store): """
+_COPY = _BOX + """iface Copier: copy(src const *Leaf, dst *Leaf)
+check(c Copier, p const *Box, q *Leaf): """
 _SHARED = """import std/par
 struct Leaf: n uint
 Leaf.inc(): n++
@@ -70,6 +72,8 @@ check(p const *Cursor) uint: p.next()""", "err:E114"),
     _check("iface_write", _STORE + "s.value.inc()", "err:E114"),
     _check("iface_get_read", _SOURCE + "_=s.value.get().read()"),
     _check("iface_get_write", _SOURCE + "s.value.get().inc()", "err:E114"),
+    _check("iface_arg_const", _COPY + "c.copy(dst=q, src=p.item)"),
+    _check("iface_arg_mut", _COPY + "c.copy(dst=p.item, src=q)", "err:E114"),
     _check("rows", """check(rows []str) uint:
  if rows.len==0: return 0
  s=rows; sub=s[..]; sub[0]="x"; s[0].len"""),

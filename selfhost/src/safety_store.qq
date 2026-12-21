@@ -93,7 +93,7 @@ external(sm *Sema,id uint) bool uses alloc:
 // Store the expression ID plus one so omitted arguments keep their zero value.
 struct FlowArg: b,a,expr uint
 
-propagate(fl *safety_sum.FlowCtx,fid uint,args const []FlowArg,writable,gdst,hi_all uint) uses alloc:
+propagate(fl *safety_sum.FlowCtx,fid uint,args const []FlowArg,writable,gdst,hi_all,recv_dst uint) uses alloc:
  sp0=fl.sum.stores.spans[fid]; spa=fl.sum.stores_a.spans[fid]
  n=if sp0.n>spa.n: sp0.n else: spa.n
  for d..n:
@@ -110,7 +110,9 @@ propagate(fl *safety_sum.FlowCtx,fid uint,args const []FlowArg,writable,gdst,hi_
    va|=args[s].b|args[s].a
   if vb==0 && va==0: continue
   if (gdst&bit)!=0: fl.glob|=vb|va
-  if (writable&bit)!=0 { du=args[d].b|args[d].a; expand(fl,du,vb); expand_a(fl,du,va) }
+  if (writable&bit)!=0:
+   du=if d==0: recv_dst else: args[d].b|args[d].a
+   expand(fl,du,vb); expand_a(fl,du,va)
   de=args[d].expr
   if de!=0: propagate_call_store_flow(fl,de-1,vb,va)
  if hi_all!=0:
@@ -171,6 +173,9 @@ place_mask(fl *safety_sum.FlowCtx, id uint) uint:
    return 0
   if rk == RK_CAPTURE: return if fl.in_lambda: (if ei.r1 < fl.cap_b.len: fl.cap_b[ei.r1] | fl.cap_a[ei.r1] else: 0) else: 2
   ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k==EK_FIELD && (fl.record!=0 || sm.ctx.exprs[ex.a].kind==EK_STRUCT):
+   arg=safety_projection.pointer(fl,cur)
+   if arg!=NO { cur=arg; continue }
   if k == EK_FIELD || k == EK_INDEX || k == EK_DEREF || k == EK_ADDROF: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   elif k == EK_BINARY && (ex.a == BO_ADD || ex.a == BO_SUB): return place_mask(fl, ex.b) | place_mask(fl, ex.c)

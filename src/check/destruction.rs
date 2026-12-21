@@ -431,6 +431,12 @@ impl Checker<'_> {
         st.is_path_closed(vid, path)
     }
 
+    pub(super) fn note_param_close(&self, id: ExprId, sc: &SCtx, st: &mut State) {
+        if !sc.auto.conditional && let Some(v) = self.parameter_root(id, sc, st) && st.closed.contains(&v) {
+            st.closed_paths.insert((v, String::new()), false);
+        }
+    }
+
     // The closed bit means "may be closed". Only an exact parameter close
     // on every incoming edge proves that an owning slot is empty.
     pub(super) fn restore_param(&self, id: ExprId, sc: &SCtx, st: &mut State) -> bool {
@@ -462,12 +468,6 @@ impl Checker<'_> {
             self.drops.implicit.disarm(sc, st, vid, call_id);
         } else { self.close_field(sc, vid, path, call_id, span); }
         st.mark_path_closed(vid, path);
-        if path.is_empty() && kind == "close" && !sc.auto.conditional
-            && let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&call_id)
-            && self.fns[func.0 as usize].name == "close" && self.fns[func.0 as usize].params.is_empty()
-            && self.parameter_root(recv, sc, st) == Some(vid) {
-            st.closed_paths.insert((vid, String::new()), false);
-        }
         if sc.auto.conditional && !path.is_empty() {
             st.closed_paths.insert((vid, path.to_string()), true);
         }

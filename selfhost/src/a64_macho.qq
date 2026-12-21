@@ -415,40 +415,40 @@ icf_compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe, fn_trs, fn_tre, fn_traps *Ve
  ov = a.overflow
  new_init = _icf_emit_out(a.words.ptr, a.fixups.ptr, fn_traps.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, fn_trs.ptr, fn_tre.ptr, canon.ptr, fn_el.ptr, &out_w, &out_fx, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, fn_traps.len, &ov, has_trap)
  a.overflow = ov
- if a.words.cap < out_w.len: a.words.reserve(out_w.len - a.words.len)
- if out_w.len > 0: trust { memcpy(a.words.ptr as *byte, out_w.ptr as const *byte, out_w.len * 4) }
- a.words.len = out_w.len; a.no_retarget = out_w.len
- if a.fixups.cap < out_fx.len: a.fixups.reserve(out_fx.len - a.fixups.len)
- trust { for i..out_fx.len { a.fixups.ptr[i] = out_fx.ptr[i] }; a.fixups.len = out_fx.len }
+ trust:
+  wp0 = a.words.ptr as uint; wc0 = a.words.cap; wp1 = out_w.ptr as uint; wl1 = out_w.len; wc1 = out_w.cap; a.words.ptr = wp1 as *word; a.words.len = wl1; a.words.cap = wc1; out_w.ptr = wp0 as *word; out_w.len = 0; out_w.cap = wc0
+  fp0 = a.fixups.ptr as uint; fc0 = a.fixups.cap; fp1 = out_fx.ptr as uint; fl1 = out_fx.len; fc1 = out_fx.cap; a.fixups.ptr = fp1 as *Fixup; a.fixups.len = fl1; a.fixups.cap = fc1; out_fx.ptr = fp0 as *Fixup; out_fx.len = 0; out_fx.cap = fc0
+ a.no_retarget = a.words.len
  new_init
 
 /// Pass 2b: fallthrough tail-hoisting (`W; b T -> b T-1`) + safe post-emit tail calls (`bl; epilog; ret -> epilog; b`).
-peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jtab bool) bool:
+peep_tail(wp *word, tp *uint, fx_p *Fixup, sw, body, tot, sf, fx_n uint, has_jtab bool, has_br bool = true) bool:
  has_del = false
  trust:
-  for i in body..tot:
-   w = wp[i] as uint
-   if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0): continue
-   t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
-   if t <= (body as int) || (t as uint) >= tot || (t as uint) == i: continue
-   p1 = i; p2 = t as uint; best1 = i; best2 = p2; cnt = 0
-   while p1 > body && p2 > body:
-    if (tp[p1 >> 6] & (1 << (p1 & 63))) != 0: break
-    q1 = p1 - 1; bad = false
-    while q1 >= body && wp[q1] == 0:
-     if (tp[q1 >> 6] & (1 << (q1 & 63))) != 0 { bad = true; break }
-     if q1 == body { bad = true; break }
-     q1--
-    if bad || wp[q1] == 0: break
-    q2 = p2 - 1; while q2 > body && wp[q2] == 0: q2--
-    if wp[q2] == 0 || q1 == q2 || (q2 >= q1 && q2 <= i): break
-    wk = wp[q2] as uint
-    if wp[q1] != wp[q2] || (wk & 0x18000000) == 0x10000000 || (wk & 0x3b000000) == 0x18000000 || wk == 0xd503201f: break
-    best1 = q1; best2 = q2; p1 = q1; p2 = q2; cnt++
-   if cnt > 0:
-    wp[best1] = encode_b((best2 as int) - (best1 as int))
-    for z in (best1 + 1)..(i + 1): wp[z] = 0
-    tp[best2 >> 6] |= 1 << (best2 & 63); has_del = true
+  if has_br:
+   for i in body..tot:
+    w = wp[i] as uint
+    if (w & 0xfc000000) != 0x14000000 || (has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0): continue
+    t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38)
+    if t <= (body as int) || (t as uint) >= tot || (t as uint) == i: continue
+    p1 = i; p2 = t as uint; best1 = i; best2 = p2; cnt = 0
+    while p1 > body && p2 > body:
+     if (tp[p1 >> 6] & (1 << (p1 & 63))) != 0: break
+     q1 = p1 - 1; bad = false
+     while q1 >= body && wp[q1] == 0:
+      if (tp[q1 >> 6] & (1 << (q1 & 63))) != 0 { bad = true; break }
+      if q1 == body { bad = true; break }
+      q1--
+     if bad || wp[q1] == 0: break
+     q2 = p2 - 1; while q2 > body && wp[q2] == 0: q2--
+     if wp[q2] == 0 || q1 == q2 || (q2 >= q1 && q2 <= i): break
+     wk = wp[q2] as uint
+     if wp[q1] != wp[q2] || (wk & 0x18000000) == 0x10000000 || (wk & 0x3b000000) == 0x18000000 || wk == 0xd503201f: break
+     best1 = q1; best2 = q2; p1 = q1; p2 = q2; cnt++
+    if cnt > 0:
+     wp[best1] = encode_b((best2 as int) - (best1 as int))
+     for z in (best1 + 1)..(i + 1): wp[z] = 0
+     tp[best2 >> 6] |= 1 << (best2 & 63); has_del = true
   if fx_n > sf:
    tc_chk = 0
    for fi in sf..fx_n:

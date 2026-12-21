@@ -53,6 +53,35 @@ qq build -t riscv64-linux -o target/hello-rv64 examples/hello.qq
 qq run examples/elf_header.qq -- target/hello-rv64
 ```
 
+Search the standard library by task and try the matching examples.
+
+```sh
+qq find "borrowed substring"
+qq find "parse decimal without allocation"
+qq run examples/ledger.qq
+qq find "stream compressed file"
+qq run examples/upload.qq
+```
+
+In [Ledger](examples/ledger.qq), `str.split_once(s, sep str) ?(str, str)` returns two slices that borrow the line. `decimal.parse(s str) ?Decimal` reads the amount without allocating. The number survives `line.clear()`.
+
+[Upload](examples/upload.qq) feeds borrowed parts to `gzip_enc.encoder()` and returns an owned `str.Buf` once the whole form is valid. To stream to a file where partial output is acceptable, call `file.write_all(out.as_str())?` then `out.clear()` after each `enc.write(chunk, &out)` and after `enc.finish(&out)`.
+
+[Geometry](examples/dylib_math.qq) exports qq functions to C. Build the static library and include its generated header to pass points by value. This client prints `5`.
+
+```sh
+mkdir -p target
+qq build -t staticlib --emit-header -o target/geometry.a examples/dylib_math.qq
+clang -std=c11 -Itarget -x c - -x none target/geometry.a -lm -o target/distance <<'C'
+#include <stdio.h>
+#include "geometry.h"
+int main(void) {
+    printf("%g\n", vec2_dist((Vec2){0, 0}, (Vec2){3, 4}));
+}
+C
+target/distance
+```
+
 [Web settings](examples/web_ui.qq) uses the same controls and draw list for WebGPU and Canvas2D. Run `qq run -t web examples/web_ui.qq` in the Node runner or set `QQ_WEB_GPU=0` to exercise the software renderer.
 
 Keep small syntax and compiler regressions in [tests/qq/](tests/qq/). Keep the inline tests for a worked example beside that program.

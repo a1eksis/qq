@@ -12,7 +12,46 @@ consume(y Leaf) uint uses mem: y.n
 close(p *Leaf) uint uses mem { p.close(); 1 }
 """
 
+# Fresh owners at 64, 65 and 129. Replace at 128 before dropping the first and last slots.
+_WIDE_UNPACK = (
+    " " + "_," * 63 + "a,b," + "_," * 62 + "old,c,n,_=(\n"
+    + "  Leaf{6}," + "0," * 62 + "Leaf{2},Leaf{3},\n"
+    + "  " + "0," * 62 + "Leaf{4},Leaf{5},small,Leaf{7})\n"
+)
+
 CASES = [
+    Case(
+        "replacement_drop_generic", "temporal", "run", "pass", _TRACE + """set<T>(p *?T, x ?T) uses mem:
+ drop_val(p)
+ *p=x
+main() uses mem:
+ if true:
+  v ?Leaf=Leaf{1}
+  set(&v,Leaf{2})
+  set(&v,none)
+  set(&v,Leaf{3})
+  assert(trace==12 && count==2)
+ assert(trace==123 && count==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
+        "replacement_drop_conditional", "temporal", "check", "err:E123", _TRACE + """set(p *?Leaf, c bool) uses mem:
+ if c: drop_val(p)
+ *p=Leaf{2}
+""", selfhost_strict=True,
+    ),
+    Case(
+        "tuple_unpack_wide_cleanup", "temporal", "run", "pass",
+        _TRACE + """run() uses mem:
+ old=Leaf{1}
+ small byte=255
+ n uint=8192
+""" + _WIDE_UNPACK + """ assert(n==255 && trace==167)
+main() uses mem:
+ run()
+ assert(trace==1675324 && count==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "m3b_index_before_rhs", "temporal", "run", "pass",
         _INDEX + """struct Item: x Leaf

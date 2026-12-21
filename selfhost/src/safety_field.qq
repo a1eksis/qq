@@ -46,7 +46,7 @@ write_slot(sc *SCtx,st *State,id,key uint) (uint,uint):
  slot(sc,st,id)
 
 // Keep the outer slot only. Two paths in the same branch still conflict.
-slot(sc *SCtx, st *State, id uint) (uint,uint):
+slot(sc *SCtx, st *State, id uint, rows bool=false) (uint,uint):
  sm=sc.sm
  if id==NO || id>=sm.einfo.len: return (NO,0)
  ei=sm.einfo[id]
@@ -59,21 +59,22 @@ slot(sc *SCtx, st *State, id uint) (uint,uint):
  if base.rk!=RK_LOCAL || base.r1>=st.flags.len || (st.flags[base.r1]&FL_EDGED)!=0 || base.ty==NO: return (NO,0)
  if nested && (st.param_views!=0 || retained_param(st,base.r1)): return (NO,0)
  if !nested && ei.r3!=0 && (sm.tys[ei.ty].kind in K_INT,K_BOOL,K_FLOAT): return (base.r1,field)
- if !scalar_storage(sm,ei.ty): return (NO,0)
+ if !scalar_storage(sm,ei.ty,rows): return (NO,0)
  top=base.ty
  if sm.is_ptr(top):
   if param_root(sc,st,cur)==NO: return (NO,0)
   top=sm.tys[top].a
  elif sm.tys[top].kind!=K_STRUCT: return (NO,0)
  elif !nested: return (base.r1,field)
- if !isolated_storage(sm,top): return (NO,0)
+ if !isolated_storage(sm,top,rows): return (NO,0)
  (base.r1,field)
 
-scalar_storage(sm *Sema,ty uint) bool:
+// Iteration can copy a numeric record. Projection cleanup still requires a scalar.
+scalar_storage(sm *Sema,ty uint,rows bool=false) bool:
  if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
  elem=sm.vec_buf_elem(ty)
  if elem==NO || elem==T_ERR: return false
- sm.tys[elem].kind in K_INT,K_BOOL,K_FLOAT
+ (sm.tys[elem].kind in K_INT,K_BOOL,K_FLOAT) || (rows && _flat_record(sm,elem,false))
 
 // A move to a fresh local preserves the allocation. Leave all other borrows
 // attached to the source so consume_place invalidates them.
@@ -224,12 +225,12 @@ invalidate_param_views(st *State, vid, fi, ln, col uint) uses alloc:
   e=st.borrows[i]
   if e.src!=vid && e.own<64 && (active&(1<<e.own))!=0: _=state_set_inv(st,e.src,invalidated(if vid==NO: e.own else: vid,fi,ln,col),true)
 
-_flat_record(sm *Sema,elem uint) bool:
+_flat_record(sm *Sema,elem uint,strings bool=true) bool:
  if elem==NO || sm.tys[elem].kind!=K_STRUCT: return false
  si=sm.structs[sm.tys[elem].a]
  for i..si.f_n:
   ft=sm.sfields[si.f_s+i].ty
-  if ft==NO || !(sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT,K_STR): return false
+  if ft==NO || !((sm.tys[ft].kind in K_INT,K_BOOL,K_FLOAT) || (strings && ft==T_STR)): return false
  true
 
 // Follow inline fields and array indices to their enclosing slice element.
@@ -320,7 +321,7 @@ invalidate_incoming(sc *SCtx,st *State,id,key,fi,ln,col uint) uses alloc mem io:
     if storage_parameter(sm,t) && sc.sum.is_owning_ty(sm,sm.tys[t].a): invalidate_owner(sc,st,pi,NO,key,fi,ln,col)
     break
 
-isolated_storage(sm *Sema,ty uint) bool { budget=32; _isolated(sm,ty,&budget) }
+isolated_storage(sm *Sema,ty uint,rows bool=false) bool { budget=32; _isolated(sm,ty,&budget,rows) }
 storage_parameter(sm *Sema,ty uint) bool: ty!=NO && sm.is_ptr(ty) && isolated_storage(sm,sm.tys[ty].a)
 
 drop_retained(st *State,v,fi,ln,col uint) uses alloc:
@@ -333,15 +334,15 @@ drop_retained(st *State,v,fi,ln,col uint) uses alloc:
    if a.src!=v && a.own==e.own: _=state_set_inv(st,a.src,invalidated(v,fi,ln,col),true)
 
 // Exclude embedded pointers and views, even when the fields have different addresses.
-_isolated(sm *Sema,ty uint,budget *uint) bool:
+_isolated(sm *Sema,ty uint,budget *uint,rows bool) bool:
  if ty==NO || *budget==0: return false
  *budget-=1
  t=sm.tys[ty]
  if t.kind!=K_STRUCT: return t.kind in K_INT,K_BOOL,K_FLOAT
- if sm.vec_buf_elem(ty)!=NO: return scalar_storage(sm,ty)
+ if sm.vec_buf_elem(ty)!=NO: return scalar_storage(sm,ty,rows)
  si=sm.structs[t.a]
  for i..si.f_n:
-  if !_isolated(sm,sm.sfields[si.f_s+i].ty,budget): return false
+  if !_isolated(sm,sm.sfields[si.f_s+i].ty,budget,rows): return false
  true
 
 bind_param_alias(sc *SCtx,st *State,vid,val uint) uses alloc:

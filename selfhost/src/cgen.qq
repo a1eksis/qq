@@ -1,20 +1,18 @@
 /// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
 
-import ast.*; import pool.*; import tys.*
+import ast.*; import pool.*; import tys.*; import std/bytes
 struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
 struct CGen:
  sm *Sema
  out, eb Buf
  tmp, cur_fn, bi, bi_hi uint
  jumps cloop.Targets
+ frame cframe.Storage
  release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
  clean Vec<Cleanup>
  ctys Vec<str>
  elid, const_self Vec<bool>
  aoff, alen, clos_lids Vec<uint>
-
-CGen.close() uses alloc:
- out.close(); eb.close(); clean.close(); ctys.close(); elid.close(); const_self.close(); aoff.close(); alen.close(); clos_lids.close()
 
 is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_seq_kind(k uint) bool: bk_util.is_seq_kind(k)
@@ -156,7 +154,7 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool) str 
  _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
  _emit_iimpls(&g, &r); _emit_fn_defs(&g, &r)
  _emit_init(&g, &r); _emit_main(&g, entry, is_test)
- res = sm.ctx.sp.adopt_buf(&g.out); r.close(); g.close(); res
+ sm.ctx.sp.adopt_buf(&g.out)
 
 _bf_grow(b *Buf, need uint) uses alloc mem:
  nc = if b.cap == 0: 64 else: b.cap * 2; while nc < need: nc *= 2
@@ -219,6 +217,8 @@ w_lv(g *CGen, lid uint) uses alloc mem: _bf_q4(&g.out, 'v', lid)
 w_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.out, 't', tid)
 ew_lv(g *CGen, lid uint) uses alloc mem: _bf_q4(&g.eb, 'v', lid)
 ew_tm(g *CGen, tid uint) uses alloc mem: _bf_q4(&g.eb, 't', tid)
+bf_decl(b *Buf, name str, kind byte, id uint) uses alloc mem:
+ bf_w(b, name); bf_b(b, ' '); _bf_q4(b, kind, id); bf_w(b, ";\n")
 next_tmp(g *CGen) uint { id = g.tmp; g.tmp++; id }
 
 w_flag_set(g *CGen, fl uint, val byte) uses alloc mem { w_lv(g, fl); w(g, if val != 0: "=true;\n" else: "=false;\n") }
@@ -397,31 +397,25 @@ _emit_iimpls(g *CGen, r *reach.Reach):
   for j..ii.fids_n { if !r.fn_live[sm.tids[ii.fids_s + j]] { all = false; break } }
   if all: cbi.emit_itable(g, i, ii)
 
-_splice_clos_envs(g *CGen, btop uint):
- m = g.eb.len
+_splice_frame(g *CGen, btop uint):
+ m = g.eb.len; cframe.emit(g)
  i = 0
  while i < g.clos_lids.len:
   ew(g, "uint64_t "); ew_lv(g, g.clos_lids[i]); ewb(g, '['); ewu(g, g.clos_lids[i + 1]); ew(g, "];\n")
   i += 2
  ins = g.eb.len - m
  if ins == 0: return
- blen = g.out.len - btop; nl = g.out.len + ins
- if nl > g.out.cap: _bf_grow(&g.out, nl)
- trust:
-  op = g.out.ptr as uint + btop
-  sp = g.eb.ptr as uint + m
-  dst = op as *byte
-  j = blen
-  while j > 0 { j--; dst[j + ins] = dst[j] }
-  src = sp as const *byte
-  for k..ins: dst[k] = src[k]
- g.out.len = nl; g.eb.len = m
+ blen = g.out.len - btop
+ g.out.reserve(ins); g.out.len += ins
+ bytes.copy_within(g.out[..], btop + ins, btop, blen)
+ _ = bytes.copy_slice(g.out[btop..btop + ins], g.eb[m..])
+ g.eb.len = m
 
 _emit_fn_defs(g *CGen, r *reach.Reach):
  for i..g.sm.fns.len:
   if !r.fn_live[i]: continue
   _emit_fn_sig(g, i); w(g, " {\n"); btop = g.out.len; g.clos_lids.len = 0
-  cbody.emit_fn_body(g, i); if g.clos_lids.len > 0 { _splice_clos_envs(g, btop) }; w(g, "}\n")
+  cbody.emit_fn_body(g, i); _splice_frame(g, btop); w(g, "}\n")
 
 _emit_init(g *CGen, r *reach.Reach):
  w(g, "static void qq_init(void) {\n"); g.cur_fn = NO; g.tmp = 0; btop = g.out.len; g.clos_lids.len = 0
@@ -429,7 +423,7 @@ _emit_init(g *CGen, r *reach.Reach):
   if !r.glob_live[i]: continue
   gl = g.sm.globals[i]
   if gl.val != NO { m = g.eb.len; cval.emit_coerce(g, gl.val, gl.ty); w(g, "qqg_"); wu(g, i); wb(g, '='); eb_flush(g, m); w(g, ";\n") }
- if g.clos_lids.len > 0: _splice_clos_envs(g, btop)
+ _splice_frame(g, btop)
  w(g, "}\n")
 
 self_root(sm *Sema, eid uint) bool:

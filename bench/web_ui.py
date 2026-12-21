@@ -11,6 +11,29 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_output(qq: Path, release: bool) -> None:
+    # Write past a pipe buffer, reuse the storage and mix raw writes with lines.
+    source = r"""import std/io
+import std/str
+main() uses io alloc:
+ b=str.repeat("a",131072)
+ io.print(b.as_str())
+ for i..b.len: b[i]='b'
+ io.println("\xff\x00")
+ io.println("")
+ io.eprint(b.as_str())
+ io.eprintln("\xef\xbb\xbfΩ🦊")
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / "output.qq"
+        app.write_text(source, encoding="utf-8")
+        for target in ("wasm32", "web"):
+            cmd = [qq, "run", "-t", target, *(["--release"] if release else []), app]
+            p = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")), capture_output=True, timeout=30)
+            assert p.returncode == 0 and p.stdout == b"a" * 131072 + b"\xff\0\n\n", (cmd, p.returncode, len(p.stdout))
+            assert p.stderr == b"b" * 131072 + "\ufeffΩ🦊\n".encode(), (cmd, len(p.stderr))
+
+
 def check_input(qq: Path, release: bool) -> None:
     source = """import std/web
 show(s str) uses io: web.log(s)
@@ -132,6 +155,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     check_boot(args.qq.resolve())
     for mode in (False, True):
+        check_output(args.qq.resolve(), mode)
         check_input(args.qq.resolve(), mode)
         for gpu in (False, True):
             check(args.qq.resolve(), mode, gpu)

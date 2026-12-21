@@ -87,7 +87,7 @@ impl Checker<'_> {
         }
     }
 
-    fn actual(&self, arena: &Arena, call: ExprId, f: FnId, name: &str) -> Option<ExprId> {
+    pub(super) fn actual(&self, arena: &Arena, call: ExprId, f: FnId, name: &str) -> Option<ExprId> {
         let Expr::Call { args, .. } = arena.get_expr(call).0 else { return None };
         let params = &self.fns[f.0 as usize].params;
         let order = self.call_arg_order.get(&call);

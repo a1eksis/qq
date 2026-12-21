@@ -68,7 +68,46 @@ decode(data const []byte,out *str):
 """
 
 
+_CSV = r"""import std/csv
+main() uses alloc:
+ input=str.repeat("apple,9\npear,8\n",1)
+ reader=csv.reader(input.as_str())
+ row=csv.row_new()
+ ok=reader.next_row(&row) !_: return
+ assert(ok)
+"""
+
+_OUT = """struct Cut: text str
+struct Parts: src str
+Parts.fill(other,out *Cut):
+ other.text="ready"
+ out.text=src
+main() uses alloc:
+ input=str.repeat("fruit",1)
+ p=Parts{input.as_str()}
+ x=Cut{}
+ y=Cut{}
+ p.fill(out=&x other=&y)
+ input.clear()
+"""
+
+
 CASES = [
+    _run("output_reuse", _CSV + """ next=csv.row_new()
+ ok=reader.next_row(&next) !_: return
+ assert(ok&&row.get(0)=="apple"&&next.get(0)=="pear")
+ input.clear()
+"""),
+    _run("output_other", _OUT + ' assert(y.text=="ready")\n'),
+    *[
+        Case("cursor_view_output_" + name, "temporal", "check", "err:E130", code,
+             must_contain=(f"use of '{var}' invalidated by mutation of 'input'",), selfhost_strict=True)
+        for name, code, var in (
+            ("row", _CSV + " input.clear()\n _=row.len()\n", "row"),
+            ("field", _CSV + " key=row.get(0)\n input.clear()\n _=key.len\n", "key"),
+            ("named", _OUT + " _=x.text.len\n", "x"),
+        )
+    ],
     *[
         Case("cursor_view_array_" + name, "temporal", "check", expected, f"""struct Frame: data byte[2]
 copy<T>(v const *Frame,out *T):

@@ -250,6 +250,22 @@ tok_width(line str,i uint) uint:
  while end<line.len && str.is_alnum(line[end]): end++
  end-i
 
+diag_range(text str,li const *sigs.LineIdx,d const *Diag,cols *Columns) (uint,uint,uint) uses mem:
+ // Member diagnostics can start at the receiver. Highlight the suggested name itself.
+ if d.suggest_end>0:
+  row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,d.fix_at)-1
+  off=li.offs[row]
+  start=cols.at(text[off..],row,d.fix_at-off)
+  return (row,start,cols.at(text[off..],row,d.suggest_end-off))
+ ln=if d.line>0: d.line-1 else: 0
+ if ln>=li.offs.len: ln=li.offs.len-1
+ line=sigs.get_line(text,li,ln+1)
+ at=if d.col>0: d.col-1 else: 0
+ if at>line.len: at=line.len
+ while at>0 && at<line.len && (line[at]&192)==128: at--
+ ch=cols.at(line,ln,at)
+ (ln,ch,ch+tok_width(line,at))
+
 _publish(uri str,v int,diagnostics str) uses alloc io:
  sb=str.buf_with_cap(uri.len+diagnostics.len+128)
  sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
@@ -264,15 +280,9 @@ _diagnostics(text str,ctx *Ctx,li *sigs.LineIdx,fb_code,fb_msg str,sb *Buf) uses
  cnt=0; cols=Columns{}
  for d in ctx.diags:
   if d.file!=0 && d.file!=NO: continue
-  ln=if d.line>0: d.line-1 else: 0
-  if ln>=li.offs.len: ln=li.offs.len-1
-  line=sigs.get_line(text,li,ln+1)
-  at=if d.col>0: d.col-1 else: 0
-  if at>line.len: at=line.len
-  while at>0 && at<line.len && (line[at]&192)==128: at--
-  ch=cols.at(line,ln,at)
+  ln,ch,end=diag_range(text,li,&d,&cols)
   cd=if d.code.len>0: d.code elif fb_code.len>0: fb_code else: "E100"
-  push_lsp_diag(sb,&cnt,ln,ch,ch+tok_width(line,at),cd,d.msg)
+  push_lsp_diag(sb,&cnt,ln,ch,end,cd,d.msg)
  if cnt == 0 && ctx.diags.len == 0 && fb_code.len > 0:
   push_lsp_diag(sb,&cnt,0,0,tok_width(sigs.get_line(text,li,1),0),fb_code,fb_msg)
  sb.push_byte(']')
@@ -309,7 +319,7 @@ Docs._select(params str) bool uses alloc mem io:
  _load(i); true
 
 Docs.actions(id_raw,params str,enabled bool) uses io alloc mem:
- if !enabled || !_select(params) || !parsed || entries[current].version==NO || ctx.mods[0].imp_n>0:
+ if !enabled || !_select(params) || ctx.mods.len==0 || entries[current].version==NO || ctx.mods[0].imp_n>0:
   _send_res(id_raw,"[]"); return
  _ensure_diag()
  sb=str.buf_new()
@@ -389,12 +399,23 @@ _push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc:
   sb.push(f"\n{doc.strip_doc(sigs.get_line(text,li,i))}")
 
 // Limit hover matches to identifier tokens and interpolated expressions.
-Docs._identifier(at uint,word str) bool:
- lo=0; hi=idents.len
+Docs._identifier(ln,off uint,word str) bool:
+ at=li.offs[ln]+off; lo=0; hi=idents.len
  while lo<hi:
   mid=(lo+hi)/2
   if idents[mid]<at: lo=mid+1 else: hi=mid
- if lo<idents.len && idents[lo]==at: return true
+ if lo<idents.len && idents[lo]==at:
+  // Contextual keywords share identifier tokens. Only their syntactic uses skip hover.
+  if word in "use","with":
+   for i..ctx.stmts.len:
+    st=&ctx.stmts[i]
+    if st.file==0 && st.line==ln+1 && st.col==off+1 && (st.kind in SK_USE,SK_WITH): return false
+   if word=="use" && lo+1<idents.len:
+    // The parameter stores its name, immediately after the marker.
+    next=entries[current].text[idents[lo+1]..]
+    for p in ctx.params:
+     if p.use_fields && p.name.ptr==next.ptr: return false
+  return true
  // The parser lexes interpolation bodies separately. Their names borrow the source.
  for i..ctx.exprs.len:
   ex=&ctx.exprs[i]
@@ -406,7 +427,7 @@ Docs.hover(id_raw,params str) uses io alloc mem:
  po=json.obj_get(params,"position") ?? ""
  ln=get_u64(po,"line"); off=0
  word=if ln<li.offs.len: _word_at(sigs.get_line(entries[current].text,&li,ln+1),get_u64(po,"character"),&off) else: ""
- if word.len==0 || !_identifier(li.offs[ln]+off,word) { _send_res(id_raw,"null"); return }
+ if word.len==0 || !_identifier(ln,off,word) { _send_res(id_raw,"null"); return }
  md = str.buf_new(); md.push("```qq\n"); hits = 0
  m=ctx.mods[0]; dl_line=0
  for di..m.decl_n:

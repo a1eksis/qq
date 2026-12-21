@@ -78,6 +78,44 @@ empty() {
         must_contain=("expected indented expression", "expected only one indented expression"),
     ),
     Case(
+        "colon_statement_block", "cap", "check", "err:E017",
+        """inc(x uint) uint: { return x+1 }
+add(x uint) uint: { y=x; y+=2; y }
+step(x uint) uint: { y=x+1; return y }
+main():
+ i=1
+ if i==1: { i++; assert(i==2) }
+""", min_count=4, must_contain=("remove `:` before `{ ... }`",), selfhost_strict=True,
+    ),
+    Case(
+        "colon_literal_or_arm", "cap", "run", "pass",
+        """struct Config: req,ens uint
+struct Box<T>: v T
+struct Pair: nested Box<Box<uint>>, n uint
+make(x Box<Box<uint>>,n uint) Pair: {nested=x as Box<Box<uint>>=n}
+cfg(x ?uint) Config: {req=if n:=x: n else: 0; ens=1}
+pick(b bool) Config: if b: {} else: {3,4}
+arm(d uint) Config: match d { 0: {req=2}, _: { v=d; v++; Config{v 0} } }
+names(use,with uint,t bool) Config: if t: {with use} else: {use ens=with}
+value_arm(with,n uint,t bool) Config: return match t { true: {with,n}, false: {n,with} }
+stmt_arm(s Config,t bool): match t { true: {with s}, false: {use x=1} }
+scoped(s Config,t bool) uint: match t { true: {with s
+ req} false: {use x=1
+ x} }
+cell(with uint[2][2],s Config) uint { with [s][0]; with[req][0] }
+miss() uint!bad: fail bad
+main():
+ assert(names(2,5,true).ens==2 && names(2,5,false).ens==5)
+ assert(scoped(Config{5,0},true)==5 && scoped(Config{},false)==1)
+ assert(value_arm(3,7,true).req==3 && cell([[1,2],[7,8]],Config{1,0})==7)
+ assert(cfg(7).req==7 && cfg(none).ens==1)
+ assert(make(Box<Box<uint>>{Box<uint>{7}},2).n==2)
+ assert(pick(true).req==0 && pick(false).ens==4)
+ assert(arm(0).req==2 && arm(3).req==4)
+ assert((miss() catch { bad: { 3 } })==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "a64_branch_join", "spatial", "run", "pass",
         """struct Pair: x,y uint
 struct Box: tag uint, p Pair

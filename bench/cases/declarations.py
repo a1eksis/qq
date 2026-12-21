@@ -366,6 +366,7 @@ main():
             ("generic", "E108", "f() uint: missing<uint>(1)"),
             ("method", "E109", "struct S: n uint\nf(s S) uint: s.missing<byte>(1)"),
             ("scalar", "E110", "f(n uint) uint: n()"),
+            ("with_scalar", "E110", "f(n uint) { with n }"),
             ("scalar_field", "E110", "struct S: n uint\nf(s S) uint: s.n()"),
             ("non_generic", "E111", "g() uint: 1\nf() uint: g<byte>()"),
             ("fn_count", "E111", "g<T>(x T) T: x\nf() uint: g<uint,byte>(1)"),

@@ -355,6 +355,7 @@ impl Parser<'_> {
         let mut effects = Vec::new();
         if !self.eat(&TokKind::Uses) { return effects; }
         while self.at_ident() && !self.at_clause_kw("req", false) && !self.at_clause_kw("ens", false) && self.peek(1).kind != TokKind::LParen {
+            if named && self.at_use_param() { break; }
             // A typed or defaulted parameter may be named `mem`. Only the callback can default to none.
             if named && !effects.is_empty() {
                 let default = self.peek(1).kind == TokKind::Eq;
@@ -444,6 +445,10 @@ impl Parser<'_> {
         }
     }
 
+    fn at_use_param(&self) -> bool {
+        self.at_clause_kw("use", false) && matches!(self.peek(1).kind, TokKind::Ident(_))
+    }
+
     // In a parameter group, the name before a spaced `[]` belongs to the group.
     fn starts_param_type(&self) -> bool {
         self.starts_explicit_type() && !(self.at_ident() && self.peek(1).kind == TokKind::LBrack
@@ -455,7 +460,9 @@ impl Parser<'_> {
         let mut out = Vec::new();
         let mut pending = Vec::new();
         while !matches!(self.cur().kind, TokKind::RParen | TokKind::Eof) {
-            let use_fields = self.eat(&TokKind::Use);
+            // Preserve even untyped `use NAME`. Write `use: T` to name the parameter itself.
+            let use_fields = self.at_use_param();
+            if use_fields { self.bump(); }
             if use_fields && !pending.is_empty() {
                 drain_typed(&mut pending, default_uint(), &mut out, mk_param);
             }

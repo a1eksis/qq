@@ -4,6 +4,19 @@
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*
 
+// Only set the tags added by widening. An optional field carries its own tag.
+emit_unpack(g *XGen, lid, src, fr uint) uses alloc:
+ to = g.loc_ty[lid]
+ while to != fr && g.sm.is_opt(to):
+  to = g.sm.unwrap_opt(to)
+  g.a.mov_ri64(RAX, 1)
+  st_fp_scalar(g, RAX, g.loc_off[lid] - g.sm.ty_size(to), T_U8)
+ if is_scalar(g.sm, fr):
+  ld_fp_scalar(g, RAX, src, fr)
+  x64_expr.emit_cast_scalar(g, fr, to)
+  st_loc(g, RAX, lid, to)
+ else: emit_copy_fp(g, g.loc_off[lid], src, g.sm.ty_size(fr))
+
 struct Scan: pt, self_s, self_e, self_wt uint, track, in_defer, has_cl, self_nopin, has_nc, uses_r89 bool
 
 _scan_new(g *XGen, cap uint, track bool) Scan { if track { g.sc_s.clear(); g.sc_e.clear(); g.sc_cpts.clear(); for _i..cap { g.sc_s.push(NO); g.sc_e.push(0) } }; Scan{pt=0 self_s=NO self_e=0 self_wt=0 track=track in_defer=false has_cl=false self_nopin=false has_nc=false uses_r89=false} }
@@ -155,8 +168,7 @@ _scan_stmts(g *XGen, sc *Scan, s, n, depth uint):
    if depth > 0 { rx = g.sm.ctx.exprs[st.c]; ce = if rx.kind == EK_IF && g.sm.ctx.ifs[rx.a].has_bind && g.sm.ctx.ifs[rx.a].el_n == 0: g.sm.ctx.ifs[rx.a].cond elif rx.kind == EK_COALESCE: rx.a else: NO; if ce != NO { s_e, ch = x64_sroa.is_split_once_1(g.sm, ce); if s_e != NO { x64_opt2.rec_hc(g, 0x0101010101010101); if ch != 0: x64_opt2.rec_hc(g, ch * 0x0101010101010101) } } }
    _scan_e(g, sc, st.c, depth)
    if si.var_id != NO && si.var_ty != NO && g.sm.tys[si.var_ty].kind == K_STRUCT:
-    sti = g.sm.structs[g.sm.tys[si.var_ty].a]
-    for j..si.extra { ul = g.sm.tids[si.var_id + j]; if ul != NO { _rec(g, sc, ul, g.sm.sfields[sti.f_s + j].ty, w); if ul < g.sc_spb.len: g.sc_spb[ul] = 1 } }
+    for j..si.extra { ul = g.sm.tids[si.var_id + j]; if ul != NO { _rec(g, sc, ul, g.sm.unpack_ty(si, j), w); if ul < g.sc_spb.len: g.sc_spb[ul] = 1 } }
   elif k == SK_RETURN { if st.a != NO: _scan_e(g, sc, st.a, depth) }
   elif k == SK_GUARD { _scan_e(g, sc, st.a, depth); if st.b == GK_RETURN && st.c != NO: _scan_e(g, sc, st.c, depth) }
   elif k == SK_IF: _scan_if(g, sc, st.a, depth)

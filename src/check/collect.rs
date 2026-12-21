@@ -172,13 +172,6 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
 }
 
 impl Checker<'_> {
-    pub(super) fn emit_mono_limit(&mut self, span: Span, report: bool) {
-        self.mono_limit_hit = true;
-        if report && self.reported_gen_sigs.insert((usize::MAX, format!("m:{}:{}", span.file.0, span.start))) {
-            self.diags.error("E020", span, "monomorphization depth limit exceeded");
-        }
-    }
-
     pub(super) fn check_mono_limit(&mut self, args: &[TyId], span: Span, report: bool) -> bool {
         const MAX_DEPTH: u32 = 64;
         const MAX_TOTAL: usize = 8192;

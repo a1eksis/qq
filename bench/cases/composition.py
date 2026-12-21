@@ -34,6 +34,11 @@ def _late_owners(n):
     return "\n".join(lines) + "\n"
 
 
+def _specialization(n):
+    name = "G" * n
+    return f"struct {name}<T>: value T\ntake(v {name}<byte>): _=v\n"
+
+
 def _late_returns(n, result=""):
     calls = "".join(f"_f{i}<T>(x T){result}: _f{i+1}(x)\n" for i in range(n))
     return """mut result=0
@@ -53,7 +58,64 @@ main(): _=0
 """
 
 
+_RECORD_STORE = """struct Slot: value str
+struct Pair: first,second *Slot
+Pair.set(s str): first.value=s
+Pair.copy(): self.first.value=self.second.value
+store(a,b *Slot,s str):
+ p=Pair{second=b first=a}
+ p.set(s)
+"""
+_RECORD = _RECORD_STORE + """Slot.assign(b *Slot,s str):
+ p=Pair{self b}
+ p.set(s)
+put(dst *Slot,s str): dst.value=s
+forward(dst,src,other *Slot):
+ p=Pair{src other}
+ put(dst,p.first.value)
+copy(a,b *Slot):
+ p=Pair{a b}
+ p.copy()
+keep(a,b *Slot) str:
+ p Pair={a b}
+ p.first.value
+check_pair(dst *Slot) str uses alloc:
+ b=str.repeat("seen",1)
+ inner=Slot{}
+ store(&inner,dst,b.as_str())
+ assert(inner.value=="seen")
+ copy(&inner,dst)
+ assert(inner.value=="outer")
+ fresh=Slot{}
+ fresh.assign(dst,b.as_str())
+ assert(fresh.value=="seen")
+ keep(dst,&inner)
+main() uses alloc:
+ s=Slot{"outer"}
+ assert(check_pair(&s)=="outer")
+ dst=Slot{}
+ check_forward(&dst,&s)
+ assert(dst.value=="outer")
+check_forward(dst,src *Slot):
+ other=Slot{}
+ forward(dst,src,&other)
+"""
+
 CASES = [
+    _run("record_paths", _RECORD),
+    _run("record_paths_direct", _RECORD.replace("p.set(s)", "p.first.value=s")
+         .replace("p.copy()", "p.first.value=p.second.value")),
+    *[Case("compose_record_paths_" + label, "cap", "check", "err:E122",
+           _RECORD_STORE.replace("p.set(s)", body) + """check_pair(dst *Slot) uses alloc:
+ b=str.repeat("seen",1)
+ inner=Slot{}
+ store(&inner,dst,b.as_str())
+""", selfhost_strict=True)
+      for label, body in [
+          ("sibling", "p.second.value=s"),
+          ("rebind", "p.first=b\n p.set(s)"),
+          ("conditional", "if s!=\"\" { p.first=b }\n p.set(s)"),
+      ]],
     _run("match_record_and_block", """struct Entry: x uint
 pick(d uint) Entry: match d { 0: {x=7}, _: {x=1} }
 main():
@@ -78,6 +140,9 @@ bad(raw uint):
     _run("late_owners", _late_owners(40)),
     _run("late_returns", _late_returns(24)),
     Case("compose_late_depth", "cap", "check", "err:E020", _late_returns(64, " T"), selfhost_strict=True),
+    Case("compose_long_name", "cap", "check", "pass", _specialization(4093), selfhost_strict=True),
+    Case("compose_name_limit", "cap", "check", "err:E020", _specialization(4096),
+         must_contain=("specialization name exceeds 4096 bytes",), selfhost_strict=True),
     _run("late_callback", """mut result=0
 struct Item: x uint
 struct Receipt<T>: val T

@@ -1,0 +1,46 @@
+/// Look ahead to distinguish statements, names and record literals.
+import prs.*; import tok.*
+
+// Statement-only tags. Preserve `with(x)` and pointer access as scopes.
+stmt_kind(p *Parser, i uint) uint:
+ k = p.peek_kind(i)
+ if k != TK_IDENT: return k
+ s = p.toks[p.pos + i].text
+ if s == "use":
+  if p.peek_kind(i + 1) == TK_IDENT && (p.peek_kind(i + 2) == TK_EQ || !p.starts_ty_at(p.pos + i + 1)): return TK_USE
+ elif s == "with":
+  n = p.peek_kind(i + 1)
+  if n == TK_LBRACK && p.peek(i + 1).ws: return TK_WITH
+  if n == TK_LPAREN && p.peek_kind(i + 2) != TK_RPAREN: return TK_WITH
+  if (n in TK_AMP, TK_STAR) && !(p.peek_kind(i + 2) in TK_INT, TK_FLOAT, TK_CHAR): return TK_WITH
+  if n in TK_IDENT, TK_IF, TK_MATCH, TK_TRUST, TK_LBRACE: return TK_WITH
+ k
+
+_stmt_only(p *Parser, i uint) bool:
+ p.peek_kind(i) in TK_RETURN, TK_BREAK, TK_CONTINUE, TK_FAIL, TK_DEFER, TK_WHILE, TK_FOR
+
+// Outside match, records allow {} and ';'. ':=' can bind in if, and
+// '>>=' can close nested type arguments before a shorthand field.
+// After the first bare name, both tokens are assignments.
+at_brace_block(p *Parser, match_arm bool) bool:
+ if !p.at(TK_COLON) || p.peek_kind(1) != TK_LBRACE: return false
+ i = p.after_seps(2); k = p.peek_kind(i)
+ // Match arms allow a braced scope after ':'. A comma disambiguates a positional field.
+ if match_arm:
+  head = stmt_kind(p, i)
+  if head == TK_WITH || (head == TK_USE && p.peek_kind(i + 2) == TK_EQ): return true
+ elif k == TK_IDENT && (p.peek_kind(i + 1) in TK_COLONEQ, TK_SHREQ): return true
+ if _stmt_only(p, i) || (match_arm && k == TK_RBRACE): return true
+ depth = 0
+ while k != TK_EOF:
+  if k == TK_LBRACE: depth++
+  elif k == TK_RBRACE:
+   if depth == 0: return false
+   depth--
+  elif depth == 0:
+   if !match_arm && (k == TK_COLON || k == TK_CATCH): return false
+   if !match_arm && (k in TK_SEMI, TK_NL, TK_DOC) && _stmt_only(p, i+1): return true
+   if match_arm && (k in TK_SEMI, TK_COLONEQ, TK_SHREQ): return true
+   if k == TK_QQEQ || TK_PLUSPLUS <= k <= TK_SHLEQ: return true
+  i++; k = p.peek_kind(i)
+ false

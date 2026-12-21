@@ -1745,11 +1745,57 @@ main() uses alloc io:
 
 
 # =============================================================================
-# Wave 2 — Group 8: std/http, std/http_wire, std/net, std/tls_net, std/async
+# Wave 2 — Group 8: std/http, std/http_wire, std/net, std/tls_net, std/async, std/cookies, std/multipart, std/iter
 # =============================================================================
+
+def _upload_case() -> TortureCase:
+    def literal(data: bytes) -> str:
+        return '"' + ''.join(f"\\x{c:02x}" for c in data) + '"'
+
+    # Cookie-octet ranges and a quoted 70-byte MIME boundary.
+    value = bytes(c for lo, hi in [(33, 34), (35, 44), (45, 59), (60, 92), (93, 127)] for c in range(lo, hi))
+    boundary = b'a:' + b'q' * 68
+    data = bytes(range(256)) * 2 + b'\r\n--' + boundary + b'X\r\n'
+    body = (b'--' + boundary + b'\r\nContent-Disposition: form-data; name=f; filename="a;\\"b"\r\n\r\n'
+            + data + b'\r\n--' + boundary + b'--')
+    # Split CRLF, quoted pairs and delimiters without changing the decoded bytes.
+    cuts = sorted({0, 1, 71, 511, 512, 513, len(body), *(i+1 for i, c in enumerate(body) if c in b'\r\\')})
+    wire = (b'POST /upload HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n'
+            b'Cookie: ID=x; id="' + value + b'"\r\nContent-Type: multipart/form-data; boundary="' + boundary + b'"\r\n\r\n')
+    for lo, hi in zip(cuts, cuts[1:]):
+        wire += b'%x\r\n' % (hi-lo) + body[lo:hi] + b'\r\n'
+    frames = ','.join(literal(data[i:i+257]) for i in range(0, len(data), 257))
+    return TortureCase(
+        group="http_net", name="chunked_form_cookie_w2", wave=2,
+        code=r"""import std/http
+import std/cookies
+import std/multipart
+import std/iter
+import std/str
+
+upload() str!badhttp|limit|badcookie|duplicate|badmultipart uses alloc:
+ raw = str.buf_new(); raw.push({WIRE})
+ use rq = http.parse_req_buf(raw, {LIMIT})?
+ h = rq.header("cookie") else return "BUG:header"
+ if (cookies.get(h, "id")? ?? "") != {VALUE}: return "BUG:cookie"
+ form = multipart.reader(rq.body(), rq.header("content-type"))?
+ p = form.next()? else return "BUG:missing"
+ if p.name != "f" || (p.filename ?? "") != "a;\\\"b": return "BUG:part"
+ chunks = iter.chunks(p.data, 257)
+ for expected in [{FRAMES}]:
+  if (chunks.next() ?? "") != expected: return "BUG:frame"
+ if chunks.next() != none || form.next()? != none: return "BUG:extra"
+ "OK"
+
+main() uses alloc io: puts(upload() catch "BUG:parse")
+""".replace("{WIRE}", literal(wire + b'0\r\n\r\n')).replace("{LIMIT}", str(len(body)))
+   .replace("{VALUE}", literal(value)).replace("{FRAMES}", frames),
+    )
+
 
 def cases_http_net() -> List[TortureCase]:
     return [
+        _upload_case(),
         TortureCase(
             group="http_net",
             name="http_smuggling_chunked_crlf_w2",

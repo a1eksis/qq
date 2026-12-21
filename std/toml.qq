@@ -296,13 +296,9 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
  if mode==_SKIP: pool.truncate(saved)
  *p=cur+1; true
 
-_join_sec(pool *str.Buf,cur_so,cur_sl,start,dlen uint) uint uses alloc:
- iso=pool.len; tb=str.buf_with_cap(cur_sl+1+dlen); ps=pool.as_str()
- tb.push(ps[cur_so..cur_so+cur_sl]); tb.push_byte('.'); tb.push(ps[start..start+dlen])
- pool.push(tb.as_str()); iso
-
 _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
  pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
+ joined=str.buf_new()
  kest=sn>>5; if kest>4096: kest=4096
  keys=if kest>=16: _Keys{ids=map.u64_with_cap(kest) parts=vec.with_cap<_Key>(kest)} else: _keys()
  while true:
@@ -327,7 +323,10 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
    k=keys._get(id-1); iso=cur_so; isl=cur_sl
    if k.off>start:
     if section==0 { iso=start; isl=k.off-start-1 }
-    else { iso=_join_sec(pool,cur_so,cur_sl,start,k.off-start-1); isl=pool.len-iso }
+    else:
+     ps=pool.as_str(); joined.clear()
+     joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
+     iso=pool.len; isl=joined.len; pool.push(joined.as_str())
    vo=pool.len
    if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else return false
    elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): return false; pool.push(src[vs..pos]) }
@@ -455,6 +454,10 @@ test "toml key scopes, scalars, utf8, and adversarial hardening":
  assert(_is_bad("x=\"\"\"unclosed")&&_is_bad("x='''unclosed")&&_is_bad("x=\"a\x00b\"")&&_is_bad("x=\"a\x08b\"")&&_is_bad("x='a\x00b'"))
  assert(_is_bad("d=2025-02-29")&&_is_bad("d=2025-02-30")&&_is_bad("d=2025-04-31")&&_is_bad("d=1900-02-29")&&_is_bad("d=2025-02-29T12:00:00Z"))
  _=parse("a=2000-02-29\nb=2024-02-29T00:00:00Z\n")?
+
+test "toml dotted keys in named sections":
+ d=parse("[ui]\nmenu.icon=1\nnav.bar.size=2\n[theme]\n'link.color'.dark=true")?
+ assert(d.section(1)=="ui.menu"&&d.section(2)=="ui.nav.bar"&&d.section(4)=="theme.link.color")
 
 test "toml grouped dates before comments and quoted keys":
  d=parse("days = [2024-02-29 #1: opening day\r\n]\nnext = [2024-03-01 09:30:00Z]")?

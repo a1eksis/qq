@@ -45,7 +45,8 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
     if rid0!=NO:
      mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp, literal_hint)
      if mt != NO: return mt
- ct = check_expr_m(fc, ex.a, exp, 1)
+ // Infer a function-producing call independently of the outer result type.
+ ct = check_expr_m(fc, ex.a, if ce.kind == EK_CALL: NO else: exp, 1)
  ci = fc.sm.einfo[ex.a]
  rk = ci.rk
  if rk == RK_FN || rk == RK_METHOD:
@@ -159,7 +160,7 @@ _check_arg(fc *chk.FnCtx, id, actual, expected uint, via word=0,bound uint=NO,re
  if fc.report && infer.contains_void(fc.sm,actual): _=infer.value_error(fc,id)
  elif fc.report && expected==T_STR && actual!=expected && fc.sm.ctx.exprs[id].kind==EK_FSTR && fc.sm.vec_buf_elem(actual)==T_U8:
   ex=&fc.sm.ctx.exprs[id]
-  err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())")
+  err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,fstr.FORMAT_MISMATCH)
  else:
   if fc.sm.tys[actual].kind==K_CLOSURE: closure.check_use(fc,id,actual,expected,NO,via,bound,returned)
   ex=&fc.sm.ctx.exprs[id]
@@ -173,10 +174,7 @@ _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str, exp uint=NO):
   coll.arg_count(sm.ctx, ex, coll.arg_label(sm, ci, name), n)
  for i..ex.ival:
   ca = sm.ctx.cargs[ex.d + i]; pi = if i < n: i else: NO
-  if os == 0 && (ca.has_name || n > 64):
-   os = sm.tids.len; sm.tids.reserve(2*n)
-   for j..n: sm.tids.push(if j < i: j else: NO)
-   for j..n: sm.tids.push(j)
+  if os == 0 && (ca.has_name || n > 64): os = coll.arg_order(sm, n, i)
   if ca.has_name:
    pi = NO
    for j..n:
@@ -243,6 +241,7 @@ check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col
  if fr == T_ERR || to == T_ERR || to == NO: return fr
  sm = fc.sm
  tin = sm.unwrap_opts(to)
+ if fc.report && sm.is_slice_like(tin): safety_chk.pin_array(sm,eid)
  if fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && eid != NO && sm.einfo.ptr[eid].is_const_arr && sm.is_mut_slice(tin):
   err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
   return to

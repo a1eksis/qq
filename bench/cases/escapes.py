@@ -3,6 +3,26 @@ from . import Case
 deep_types = "".join(f"struct S{i}: item S{i+1}\n" for i in range(70))
 deep_field = "x" + ".item" * 70 + ".value"
 CASES = [
+    Case("array_result_escape", "temporal", "check", "err:E122", """one() byte[3] { a byte[3]; a }
+pick() (byte[3],uint): (one(),3)
+relay(s str) str: s
+direct() str: one()
+stored() str { a str=""; a=pick().0; a }
+optional() ?str { a ?str=one(); a }
+sliced() const []byte: pick().0[..]
+forward() str: relay(one())
+""", min_count=5, selfhost_strict=True),
+    Case("array_result_copy", "temporal", "check", "pass", """struct Row: data byte[3], label str
+one() byte[3] { a byte[3]; a }
+copy() byte[3]: one()
+row(s str) Row: Row{one(),s}
+borrow(r const *Row) str: r.data
+enum Block: Inline(byte[3]), View(str)
+block() Block: Block.Inline(one())
+run(g fn(byte[3]) str) str: g(one())
+read(s str) uint: s.len
+local() uint { a str=one(); a.len+read(one()) }
+""", selfhost_strict=True),
     *[
         Case("receiver_format_cursor_" + name, "temporal", "check", expected,
              f"""struct Cursor: src str

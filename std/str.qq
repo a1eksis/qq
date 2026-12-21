@@ -122,10 +122,10 @@ find(hay,needle str) ?uint:
   while i<lim { if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i; i++ }
  none
 contains(hay,needle str) bool: find(hay,needle)!=none
-/// Returns two borrowed substrings of `s` split at the first `sep`, or none if absent.
+/// Splits `s` at the first `sep` into two borrowed substrings, or returns `none`. For known byte offsets use `s[lo..hi]`.
 split_once(s,sep str) ?(str,str) { i=find(s,sep)?; (s[..i],s[i+sep.len..]) }
+/// Returns two borrowed substrings split at the last `sep`, or `none` if absent.
 rsplit_once(s,sep str) ?(str,str) { i=rfind(s,sep)?; (s[..i],s[i+sep.len..]) }
-
 /// Returns byte index of last occurrence of `needle` in `hay` (or `none`).
 rfind(hay,needle str) ?uint:
  nl=needle.len; if nl==1: return last_index_of_byte(hay,needle[0])
@@ -263,11 +263,9 @@ Buf.reserve(extra uint) uses alloc:
  nc max=need
  if nc>_I64_MAX_U: _oom()
  ptr=trust { realloc(ptr,nc) }; cap=nc
-
 Buf.push_byte(b byte) uses alloc:
  if len==cap: reserve(1)
  trust { ptr[len]=b }; len++
-
 Buf.push(s str) uses alloc:
  n=s.len; if n==0: return
  assert(len<=cap)
@@ -280,19 +278,22 @@ Buf.push(s str) uses alloc:
  len+=n
 
 const _POW10 uint[_]=[0,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000,10000000000,100000000000,1000000000000,10000000000000,100000000000000,1000000000000000,10000000000000000,100000000000000000,1000000000000000000,10000000000000000000]
+const _PAIRS="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 // The fixed-point estimate matches floor(bits*log10(2)) for widths 0..64.
 digits10(v uint) uint { k=((64-clz(v))*1233)>>12; k+((v>=_POW10[k]) as uint) }
 /// Writes decimal digits into the tail of out and returns a borrowed slice.
 fmt_u64(v uint,out []byte) str req out.len>=digits10(v):
  i=out.len
- digits="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
  while v>=1000:
   r=v%10000; v/=10000; i-=4; a=(r/100)*2; b=(r%100)*2
-  out[i]=digits[a]; out[i+1]=digits[a+1]; out[i+2]=digits[b]; out[i+3]=digits[b+1]
- while v>=10 { k=(v%100)*2; v/=100; i-=2; out[i]=digits[k]; out[i+1]=digits[k+1] }
+  out[i]=_PAIRS[a]; out[i+1]=_PAIRS[a+1]; out[i+2]=_PAIRS[b]; out[i+3]=_PAIRS[b+1]
+ while v>=10 { k=(v%100)*2; v/=100; i-=2; out[i]=_PAIRS[k]; out[i+1]=_PAIRS[k+1] }
  if v!=0||i==out.len { i--; out[i]=('0' as uint+v) as byte }
  out[i..] as str
-
+Buf._push_dec4(v uint) uses alloc:
+ if cap-len<4: reserve(4)
+ h=(v*5243)>>19; a=h*2; b=(v-h*100)*2; len+=4 // h = v/100 for v < 10000
+ self[len-4]=_PAIRS[a]; self[len-3]=_PAIRS[a+1]; self[len-2]=_PAIRS[b]; self[len-1]=_PAIRS[b+1]
 Buf.push_u64(v uint) uses alloc:
  if v<1000:
   if v<10 { push_byte(('0' as uint+v) as byte); return }
@@ -300,13 +301,14 @@ Buf.push_u64(v uint) uses alloc:
   if v>=100 { h=v/100; push_byte('0'+(h as byte)); v-=h*100 }
   t=(v*103)>>10; len+=2
   self[len-2]='0'+(t as byte); self[len-1]='0'+((v-t*10) as byte); return
+ if v<10000 { _push_dec4(v); return }
  n=digits10(v); if cap-len<n: reserve(n)
  len+=n; _=fmt_u64(v,self[len-n..])
 Buf.push_i64(v int) uses alloc { if v<0 { push_byte('-'); push_u64(0-(v as uint)) } else: push_u64(v as uint) }
 Buf.push_hex(v uint) uses alloc: push_uint_fmt(v,1<<8)
-
 Buf._push_dec_pad(v,n uint) uses alloc:
  if n<=2 { if n==2&&v<10: push_byte('0'); push_u64(v); return }
+ if n==4&&v<10000 { _push_dec4(v); return }
  d=digits10(v); n max=d; reserve(n); o=len; len+=n
  for i..n-d: self[o+i]='0'
  _=fmt_u64(v,self[o..])
@@ -323,7 +325,6 @@ Buf.push_uint_fmt(v,spec uint) uses alloc:
 Buf.push_int_fmt(v int,w uint) uses alloc:
  if v<0 { push_byte('-'); _push_dec_pad(0-(v as uint),if w>1: w-1 else: 0) }
  else { _push_dec_pad(v as uint,w) }
-
 /// Appends `n` bytes from `data` as `2 * n` lowercase hexadecimal ASCII characters.
 Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem:
  if n==0: return
@@ -336,7 +337,6 @@ Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem:
  hex="0123456789abcdef"; o=len
  for i..n { b=src[i]; ptr[o]=hex[b>>4]; ptr[o+1]=hex[b&15]; o+=2 }
  len=o
-
 Buf.as_str() str: if len==0: "" else: trust { ptr[..len] as str }
 
 /// Appends `s` escaped for a C11 double-quoted string literal (without quotes).

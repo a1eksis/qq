@@ -9,6 +9,8 @@ use super::safety_state::SCtx;
 use super::safety_sum::SafetySummaries;
 use super::{Builtin, ExprRes, RuntimeFn};
 
+pub(super) const FORMAT_MISMATCH: &str = "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())";
+
 // Keep simple operands off the cleanup path, as in selfhost fstr._expr_may_mut.
 pub(super) fn may_exit(a: &Arena, id: ExprId) -> bool {
     match a.get_expr(id).0 {
@@ -50,10 +52,13 @@ impl<'a> Checker<'a> {
         for (i, arg) in call.args[..call.args.len() - 1].iter().enumerate() { guard(arg.value, i + 1); }
     }
 
-    // A scalar result can outlive call temporaries. Allow one optional or error tag.
+    // Allow one optional or error tag. Only scalar results are independent by type.
+    fn view_result(&self, f: &super::FnSig) -> TyId {
+        if f.fallible { f.ret } else { self.types.unwrap_opt(f.ret).unwrap_or(f.ret) }
+    }
+
     pub(super) fn independent_result(&self, f: &super::FnSig) -> bool {
-        let ty = if f.fallible { f.ret } else { self.types.unwrap_opt(f.ret).unwrap_or(f.ret) };
-        f.ret == self.types.void || matches!(self.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
+        f.ret == self.types.void || matches!(self.types.get(self.view_result(f)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
     }
 
     // A direct, synchronous call may view a formatted literal until dispatch
@@ -61,7 +66,10 @@ impl<'a> Checker<'a> {
     pub(super) fn accepts_format_views(&mut self, fid: FnId) -> bool {
         let primitive = |t: &Ty| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. });
         let f = &self.fns[fid.0 as usize];
-        if f.recv_enum.is_some() || !self.independent_result(f) { return false; }
+        if f.recv_enum.is_some() { return false; }
+        // For records the completed summary must exclude this input, even on fallthrough.
+        if !self.independent_result(f)
+            && (f.params.len() > 63 || !matches!(self.types.get(self.view_result(f)), Ty::Struct(_))) { return false; }
         for i in 0..f.params.len() {
             let pt = self.fns[fid.0 as usize].params[i].1;
             if pt == self.types.str_ || primitive(self.types.get(pt)) { continue; }
@@ -76,9 +84,16 @@ impl<'a> Checker<'a> {
     pub(super) fn reject_format_view(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries,
         (fid, slot): (FnId, usize), recv: Option<ExprId>, arg: ExprId) -> bool {
         let f = &self.fns[fid.0 as usize];
-        if f.recv.is_none() && !f.fallible && !self.types.is_opt(f.ret) { return false; }
+        let scalar = self.independent_result(f);
+        if scalar && f.recv.is_none() && !f.fallible && !self.types.is_opt(f.ret) { return false; }
         if self.may_keep_view(sum, fid, slot) {
-            self.emit_e122(sc, arena.get_expr(arg).1, "callee may retain formatted argument beyond this call, pass a longer-lived string".into());
+            let span = arena.get_expr(arg).1;
+            if scalar {
+                self.emit_e122(sc, span, "callee may retain formatted argument beyond this call, pass a longer-lived string".into());
+            } else if sc.seen_e122.insert((span.file.0, span.start)) {
+                // A record whose independence is unproven keeps the original type diagnostic.
+                self.diags.error("E116", span, FORMAT_MISMATCH);
+            }
             return true;
         }
         let Some(r) = recv else { return false };
@@ -99,7 +114,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
-        if sum.stores_into(fid, 0, slot) || sum.stores_to_global(fid, slot) || sum.closes_slot(fid, slot) || sum.mutates_slot(fid, slot) { return true; }
+        if !Self::slot_readonly(sum, fid, slot) { return true; }
         // A raw helper can retain an address outside the typed store model.
         // Follow reference-taking callees, stopping at the known byte copy.
         let mut todo = vec![fid.0 as usize];

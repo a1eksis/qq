@@ -190,8 +190,8 @@ impl Vm<'_> {
         }
         for t in threads { let _ = t.join(); }
         let Ok(st) = child.wait() else { return Some(u64::MAX); };
-        if !out_b.is_empty() { self.push_out(false, &String::from_utf8_lossy(&out_b), false)?; }
-        if !err_b.is_empty() { self.push_out(true, &String::from_utf8_lossy(&err_b), false)?; }
+        self.push_out(false, out_b, false)?;
+        self.push_out(true, err_b, false)?;
         Some(st.code().map_or(u64::MAX, |c| i64::from(c) as u64))
     }
 

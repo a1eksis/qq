@@ -52,8 +52,8 @@ emit_while(g *CGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
  outer = _enter(g); w(g, "{\n")
  if st.flag:
   emit_stmt_acts(g, sid)
-  w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '=')
-  if g.sm.is_opt(ct) && g.sm.ty_size(si.var_ty) == 0 { w(g, "{0}") }
+  cframe.bind(g,si.var_id,si.var_ty)
+  if g.sm.is_opt(ct) && g.sm.ty_size(si.var_ty) == 0 { cframe.empty(g,si.var_ty) }
   else { w_tm(g, ctm); if g.sm.is_opt(ct): w(g, ".v") }
   w(g, ";\n"); push_imp(g, si.var_id, true)
   if !g.release && st.f > 0:
@@ -78,14 +78,15 @@ emit_range(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  // The upper bound can mutate a local read by the lower bound.
  iv = si.var_id; lo_t = if st.flag: next_tmp(g) else: iv; et = next_tmp(g)
  m = g.eb.len; emit_coerce(g, st.a, tys.T_U64)
- w(g, "{uint64_t "); w_rvar(g, if st.flag: 2 else: 1, lo_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
+ wb(g, '{'); if st.flag: w(g, "uint64_t ") else: cframe.declare(g,iv,tys.T_U64)
+ w_rvar(g, if st.flag: 2 else: 1, lo_t); wb(g, '='); eb_flush(g, m); w(g, ";\n")
  emit_coerce(g, st.b, tys.T_U64)
  w(g, "uint64_t "); w_tm(g, et); wb(g, '='); eb_flush(g, m)
  outer = _enter(g)
  if st.flag:
   nx_t = next_tmp(g); go_t = next_tmp(g)
   w(g, ";if("); w_tm(g, lo_t); w(g, "<="); w_tm(g, et); w(g, "){uint64_t "); w_tm(g, nx_t); wb(g, '='); w_tm(g, lo_t)
-  w(g, ";bool "); w_tm(g, go_t); w(g, "=1;while("); w_tm(g, go_t); w(g, "){uint64_t "); w_lv(g, iv); wb(g, '='); w_tm(g, nx_t)
+  w(g, ";bool "); w_tm(g, go_t); w(g, "=1;while("); w_tm(g, go_t); w(g, "){"); cframe.bind(g,iv,tys.T_U64); w_tm(g, nx_t)
   wb(g, ';'); w_tm(g, go_t); w(g, "=("); w_lv(g, iv); wb(g, '<'); w_tm(g, et); w(g, ");if("); w_tm(g, go_t); wb(g, ')'); w_tm(g, nx_t); wb(g, '='); w_lv(g, iv); w(g, "+1;\n")
   _body(g, st, true)
   w(g, "}}}\n")
@@ -107,12 +108,13 @@ emit_iter(g *CGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   sep = if ity.kind == tys.K_PTR: "->qqm_" else: ".qqm_"
   pt_v = next_tmp(g); ln_v = next_tmp(g)
   w(g, cty(g, vbe)); w(g, " *"); w_tm(g, pt_v); wb(g, '='); w_tm(g, it_t); w(g, sep); w(g, "ptr;uint64_t "); w_tm(g, ln_v); wb(g, '='); w_tm(g, it_t); w(g, sep); w(g, "len;\n")
- w(g, "uint64_t "); w_rvar(g, idx_rk, idx_id); w(g, "=0;for(;"); w_rvar(g, idx_rk, idx_id); wb(g, '<')
+ if st.flag: cframe.declare(g,idx_id,tys.T_U64) else: w(g, "uint64_t ")
+ w_rvar(g, idx_rk, idx_id); w(g, "=0;for(;"); w_rvar(g, idx_rk, idx_id); wb(g, '<')
  if vbe != NO: w_tm(g, ln_v)
  elif ity.kind == tys.K_ARRAY { wu(g, ity.b); w(g, "ULL") }
  else { w_tm(g, it_t); w(g, ".len") }
  wb(g, ';'); w_rvar(g, idx_rk, idx_id); w(g, "++){\n")
- w(g, cty(g, si.var_ty)); wb(g, ' '); w_lv(g, si.var_id); wb(g, '=')
+ cframe.bind(g,si.var_id,si.var_ty)
  if vbe != NO { w_tm(g, pt_v); wb(g, '[') } else { w_tm(g, it_t); w(g, if ity.kind == tys.K_ARRAY: ".d[" else: ".ptr[") }
  w_rvar(g, idx_rk, idx_id); w(g, "];\n")
  if st.b != NO { mf = g.eb.len; emit_expr(g, st.b); w(g, "if(!("); eb_flush(g, mf); w(g, "))continue;\n") }

@@ -1,13 +1,52 @@
 use super::*;
 
 impl Checker<'_> {
+    // A single forwarding call can name one buffer through its receiver or
+    // any argument. Keep this proof local to the active loop reservation.
+    pub(in super::super) fn iter_forward(&self, a: &Arena, id: Option<ExprId>, key: u32) -> Option<usize> {
+        if id.is_some_and(|p| !self.is_local_expr(p)) { return None; }
+        let call = ExprId(key ^ (1 << 30));
+        let fid = match *self.expr_res.get(&call)? {
+            ExprRes::MethodCall { func, recv } if Some(recv) == id => func,
+            ExprRes::Fn(f) if self.fns[f.0 as usize].recv.is_some() == id.is_none() => f,
+            _ => return None,
+        };
+        let f = &self.fns[fid.0 as usize];
+        if f.ret != self.types.void || f.has_trust || f.has_arena_trust { return None; }
+        let Stmt::Expr(body) = *self.single_body(a, fid)? else { return None };
+        let Expr::Call { args, .. } = a.get_expr(body).0 else { return None };
+        let mut field = match *self.expr_res.get(&body)? {
+            ExprRes::MethodCall { recv, .. } => Some(recv),
+            ExprRes::Fn(g) if self.fns[g.0 as usize].recv.is_none() => None,
+            _ => return None,
+        };
+        let scalar = |ty| ty != NO_TY && matches!(self.types.get(ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str);
+        for arg in args {
+            if let Expr::AddrOf(inner) = *a.get_expr(arg.value).0 && field.is_none() {
+                field = Some(inner);
+            } else if super::super::fstr::may_exit(a, arg.value) || !scalar(self.expr_ty[arg.value.0 as usize]) { return None; }
+        }
+        let field = field?;
+        if !self.numeric_storage(field, true) { return None; }
+        if f.recv.is_some() {
+            if !f.params.iter().all(|p| scalar(p.1)) { return None; }
+            return self.direct_self_slot(a, field);
+        }
+        let Expr::Field { base, .. } = *a.get_expr(field).0 else { return None };
+        let ExprRes::FieldAccess(_, slot) = *self.expr_res.get(&field)? else { return None };
+        let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
+        if !self.is_ty(base, |ty| matches!(ty, Ty::Ptr { .. })) || !f.params.iter().all(|p| &p.0 == name || scalar(p.1)) { return None; }
+        let arg = self.actual(a, call, fid, name)?;
+        (arg == id? || matches!(a.get_expr(arg).0, Expr::AddrOf(v) if Some(*v) == id)).then_some(slot)
+    }
+
     // Reserve the container for the loop, then bind the element like an indexed read.
     pub(super) fn element_owners(&self, arena: &Arena, iter: ExprId, elem: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> OwnerPair {
         let ty = self.expr_ty[iter.0 as usize];
         let place = ty != NO_TY && (matches!(self.types.get(ty), Ty::Array { .. }) || self.vec_buf_elem(ty).is_some());
         let mut own = self.expr_owners(arena, iter, sum, sc, st);
         if place { self.collect_place_owners(arena, iter, sum, sc, st, &mut own.0); }
-        // A scalar Vec/Buf pins its field. The copied number borrows nothing.
+        // Copying a numeric row does not borrow its vector. Pin only the field.
         if own.0.len() == 1 && let Some((v, f)) = self.index_slot(arena, iter, sc, st, true) && own.0.contains(&v) {
             sc.iter_owners.push(((v, Some(f)), None));
             return Default::default();
@@ -26,6 +65,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn safety_loop(&mut self, arena: &Arena, lp: &LoopParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
+        let mark = sc.match_owners.len();
         let mut cur = st.clone();
         let mut brk = State::default();
         let mut post = None;
@@ -85,6 +125,7 @@ impl Checker<'_> {
             }
             if edges.has_brk { brk.union_from(&edges.brk); }
             sc.scopes.pop();
+            sc.match_owners.truncate(mark);
             if !edges.has_cont { converged = true; break; }
             let before = cur.clone();
             cur.union_from(&edges.cont);

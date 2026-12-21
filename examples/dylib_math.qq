@@ -1,11 +1,9 @@
-/// Pure-qq 0-trust Numeric & 2D Geometry Shared Library (`-t dylib --emit-header`).
-/// Demonstrates building a standalone C11/C++11/ctypes library with NO `main()`:
+/// Export geometry, slices and strings to C without a main function.
+///   qq test examples/dylib_math.qq
 ///   qq build -t dylib --release --emit-header examples/dylib_math.qq
-/// Showcases POD structs (`Vec2`, `BBox`), read-only `const []f64` slices (`dot_product`,
-/// `l2_norm` via hardware IEEE-754 `math.sqrt`), in-place mutable slices (`scale_all`, `axpy`),
-/// `str` FNV-1a checksum (`ascii_checksum`), and inline `test` blocks with 0 `trust`.
 
 import std/math
+import std/str
 
 /// 2D double-precision point or vector (C-ABI POD).
 struct Vec2:
@@ -20,10 +18,7 @@ vec2_add(a, b Vec2) Vec2:
  Vec2{x=a.x + b.x y=a.y + b.y}
 
 /// Returns Euclidean distance between `a` and `b`.
-vec2_dist(a, b Vec2) f64:
- dx = b.x - a.x
- dy = b.y - a.y
- math.sqrt(dx * dx + dy * dy)
+vec2_dist(a, b Vec2) f64: math.hypot(b.x - a.x, b.y - a.y)
 
 /// Returns the area of bounding box `b` (`0.0` if inverted or empty).
 bbox_area(b BBox) f64:
@@ -37,24 +32,27 @@ bbox_from_points(pts const []Vec2) BBox:
  lo = pts[0]
  hi = lo
  for p in pts[1..]:
-  if p.x < lo.x: lo.x = p.x
-  if p.y < lo.y: lo.y = p.y
-  if p.x > hi.x: hi.x = p.x
-  if p.y > hi.y: hi.y = p.y
+  lo.x min= p.x
+  lo.y min= p.y
+  hi.x max= p.x
+  hi.y max= p.y
  BBox{min=lo max=hi}
 
 /// Computes the inner product over the shared prefix of `a` and `b`.
 dot_product(a, b const []f64) f64:
- n = if a.len < b.len: a.len else: b.len
  acc = 0.0
- for i..n: acc += a[i] * b[i]
+ for i..math.min_u(a.len, b.len): acc += a[i] * b[i]
  acc
 
-/// Computes the Euclidean L2 norm `sqrt(sum(x_i^2))` using hardware IEEE-754 `math.sqrt`.
+/// Computes the Euclidean length of a vector.
 l2_norm(xs const []f64) f64:
- acc = 0.0
- for v in xs: acc += v * v
- math.sqrt(acc)
+ squared = dot_product(xs, xs)
+ // A zero, subnormal or infinite sum of squares can hide a representable length.
+ if squared < math.f64_from_bits(1 << 52) || math.is_inf(squared):
+  n = 0.0
+  for v in xs if v != 0.0: n = math.hypot(n, v)
+  return n
+ math.sqrt(squared)
 
 /// Multiplies every element of `xs` in place by `factor`.
 scale_all(xs []f64, factor f64):
@@ -62,16 +60,10 @@ scale_all(xs []f64, factor f64):
 
 /// Computes in-place BLAS-style `y[i] += alpha * x[i]` over the shared prefix.
 axpy(y []f64, x const []f64, alpha f64):
- n = if y.len < x.len: y.len else: x.len
- for i..n: y[i] += alpha * x[i]
+ for i..math.min_u(y.len, x.len): y[i] += alpha * x[i]
 
 /// Computes a deterministic 64-bit FNV-1a checksum over string `s`.
-ascii_checksum(s str) uint:
- h uint = 0xcbf2_9ce4_8422_2325
- for b in s:
-  h ^= b as uint
-  h *= 0x0000_0100_0000_01b3
- h
+ascii_checksum(s str) uint: str.hash(s)
 
 test "dylib_math vectors, bounding boxes, and geometry":
  a = Vec2{x=1.5 y=-2.0}
@@ -85,7 +77,7 @@ test "dylib_math vectors, bounding boxes, and geometry":
   Vec2{x=4.0 y=-2.0},
   Vec2{x=1.0 y=1.0},
  ]
- box = bbox_from_points(pts[..])
+ box = bbox_from_points(pts)
  assert(box.min.x == -1.0 && box.min.y == -2.0 && box.max.x == 4.0 && box.max.y == 5.0)
  assert(math.abs_f(bbox_area(box) - 35.0) < 1e-12)
  empty = bbox_from_points(pts[..0])
@@ -93,16 +85,23 @@ test "dylib_math vectors, bounding boxes, and geometry":
  inv = BBox{min=Vec2{x=5.0 y=5.0} max=Vec2{x=1.0 y=2.0}}
  assert(bbox_area(inv) == 0.0)
 
+test "length survives overflow and underflow of squared components":
+ for k in [1e200, 1e-160, 1e-200]:
+  p = Vec2{3.0 * k, 4.0 * k}
+  xyz = [p.x, p.y, 12.0 * k]
+  assert(math.abs_f(vec2_dist(Vec2{}, p) / k - 5.0) < 1e-12)
+  assert(math.abs_f(l2_norm(xyz) / k - 13.0) < 1e-12)
+
 test "dylib_math slices, l2_norm, scale_all, axpy, and ascii_checksum":
  u f64[3] = [3.0, 4.0, 0.0]
  v f64[3] = [2.0, -1.0, 5.0]
- assert(math.abs_f(dot_product(u[..], v[..]) - 2.0) < 1e-12)
- assert(math.abs_f(dot_product(u[..2], v[..]) - 2.0) < 1e-12)
- assert(math.abs_f(l2_norm(u[..]) - 5.0) < 1e-12)
+ assert(math.abs_f(dot_product(u, v) - 2.0) < 1e-12)
+ assert(math.abs_f(dot_product(u[..2], v) - 2.0) < 1e-12)
+ assert(math.abs_f(l2_norm(u) - 5.0) < 1e-12)
  assert(l2_norm(u[..0]) == 0.0)
- scale_all(u[..], 2.5)
+ scale_all(u, 2.5)
  assert(math.abs_f(u[0] - 7.5) < 1e-12 && math.abs_f(u[1] - 10.0) < 1e-12)
- axpy(u[..], v[..], -0.5)
+ axpy(u, v, -0.5)
  assert(math.abs_f(u[0] - 6.5) < 1e-12 && math.abs_f(u[1] - 10.5) < 1e-12 && math.abs_f(u[2] + 2.5) < 1e-12)
  // Standard 64-bit FNV-1a test vectors: "" and "foobar".
  assert(ascii_checksum("") == 0xcbf2_9ce4_8422_2325)

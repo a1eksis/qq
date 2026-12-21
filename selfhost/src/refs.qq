@@ -106,10 +106,10 @@ _rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
    if k == EK_DOTIDENT { if !w.q_is_type: return }
    elif w.q_is_type { if w.scope.receiver!=w.q_qual || !w.scope.member(leaf.s,types) || (w.q_mod.len > 0 && w.cur_mod != w.q_mod): return }
    elif !w.bare_mod_ok || (types!=NO && w.cur_mod!=w.q_qual && w.scope.generic_fn(leaf.s,true)) || w.scope.hint(leaf.s,types)!=none || w.scope.member(leaf.s,types): return
-  _add_hit(w, leaf.file, leaf.line, leaf.col)
+  fi=leaf.file; ln,col=w.scope.name_pos(*leaf); _add_hit(w,fi,ln,col)
   return
  ex = w.ctx.exprs[id]
- if k == EK_FIELD { if w.mode == 0 && _match_field(w, &ex): _add_hit(w, ex.file, ex.line, ex.col); _rw_e(w, ex.a, d + 1) }
+ if k == EK_FIELD { if w.mode == 0 && _match_field(w, &ex) { ln,col=w.scope.name_pos(ex); _add_hit(w,ex.file,ln,col) }; _rw_e(w,ex.a,d+1) }
  elif k == EK_CALL:
   if w.mode == 1 && ex.a < w.ctx.exprs.len:
    ce = w.ctx.exprs[ex.a]
@@ -248,7 +248,7 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
 
 _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_json bool, sb *Buf) uses alloc:
  fi=NO; li=LineIdx{}
- shown = if limit == 0 || hits.len <= limit: hits.len else: limit
+ shown=hits.len; if limit>0: shown min=limit
  if as_json: sb.push_byte('[')
  for i..shown:
   if budget > 0 && sb.len > budget: break
@@ -258,13 +258,13 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
   ls=str.trim(get_line(fobj.src,&li,h.line))
   if as_json:
    if i > 0: sb.push_byte(',')
-   sb.push("{\"file\":"); push_jstr(sb, fobj.path); sb.push(",\"line\":"); push_jstr_u(sb, h.line, h.col)
-   sb.push(",\"in\":"); push_jstr(sb, h.encl); sb.push(",\"src\":"); push_jstr(sb, ls); sb.push_byte('}')
-  else { sb.push(fobj.path); sb.push_byte(':'); sb.push_u64(h.line); sb.push(" ("); sb.push(h.encl); sb.push("): "); sb.push(ls); sb.push_byte('\n') }
+   sb.push("{\"file\":"); push_jstr(sb, fobj.path)
+   sb.push(f",\"line\":{h.line},\"col\":{h.col},\"in\":"); push_jstr(sb, h.encl)
+   sb.push(",\"src\":"); push_jstr(sb, ls); sb.push_byte('}')
+  else { sb.push(fobj.path); sb.push(f":{h.line} ("); sb.push(h.encl); sb.push("): "); sb.push_line(ls) }
  if as_json: sb.push_byte(']')
- elif shown < hits.len { sb.push("... +"); sb.push_u64(hits.len - shown); sb.push(" more\n") }
+ elif shown < hits.len: sb.push(f"... +{hits.len-shown} more\n")
 
-push_jstr_u(sb *Buf, ln, col uint) uses alloc { sb.push_u64(ln); sb.push(",\"col\":"); sb.push_u64(col) }
 _set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
 _collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
@@ -359,8 +359,8 @@ cmd_std(st, n uint) int uses io alloc mem:
   ctx = ctx_new(); defer close_ctx_srcs(&ctx)
   fv = vec.with_cap<str>(1); fv.push(fp)
   if !parse_files_only(&ctx, &fv): return 1
-  io.print(doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all}))
-  return 0
+  out=doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all})
+  io.print(out.as_str()); return 0
  terms=vec.new<str>()
  scan_std(&sp,sdir,as_json,&terms)
 
@@ -420,14 +420,14 @@ _outline(ctx *Ctx, id sym.DeclId, query str, room uint, sb *Buf) uses alloc:
  if dl.kind == DK_FN: doc.fmt_ast_fn_to(ctx, ctx.fndecls[dl.a], &sig)
  else: _ = doc.fmt_ast_decl_to(ctx, dl, false, &sig)
  sig.push_byte('\n')
- if sig.len > room { sig.clear(); sig.push(query); sig.push_byte('\n') }
+ if sig.len > room { sig.clear(); if query.len < room: sig.push_line(query) }
  path = ctx.files[m.file].path
+ room -= sig.len
  for i..2:
   loc.clear(); loc.push("// "); loc.push(if i == 0: path else: path_base(path))
   loc.push_byte(':'); loc.push_u64(dl.line); loc.push_byte('\n')
-  if loc.len + sig.len <= room || (sig.len > room && loc.len <= room): break
- if loc.len <= room && (loc.len + sig.len <= room || sig.len > room) { sb.push(loc.as_str()); room -= loc.len }
- if sig.len <= room: sb.push(sig.as_str())
+  if loc.len <= room { sb.push(loc.as_str()); break }
+ sb.push(sig.as_str())
 
 /// `qq context <Name> [--dense] [--limit N|--all] [-b N|--json] [files...]`
 cmd_context(st,n uint,dense bool) int uses io alloc mem:
@@ -479,18 +479,18 @@ format_context(ctx *Ctx,query str,dense,as_json bool,lim,budget uint,sb *Buf) bo
  else:
   sb.push(sout)
   if cals.len > 0:
-   sb.push("// callees ("); sb.push_u64(cals.len); sb.push(")\n"); cal_head = sb.len
-   for ci..cals.len:
+   sb.push(f"// callees ({cals.len})\n"); cal_head = sb.len
+   for cal in cals:
     if budget > 0 && sb.len > budget: break
-    sb.push(cals[ci]); sb.push_byte('\n')
+    sb.push_line(cal)
  hits=vec.new<RefHit>(); hsp=pool_new()
  // If even an empty references header would be cut, its contents cannot affect output.
  if budget==0 || sb.len+"// refs (0)\n".len<=budget: collect_refs(&hsp,ctx,query,&hits)
  if as_json:
-  sb.push("],\"refs\":"); _render_refs(ctx, &hits, lim, 0, true, sb); sb.push(",\"total_refs\":"); sb.push_u64(hits.len); sb.push("}\n")
+  sb.push("],\"refs\":"); _render_refs(ctx, &hits, lim, 0, true, sb); sb.push(f",\"total_refs\":{hits.len}}}\n")
  else:
   ref_start=sb.len
-  sb.push("// refs ("); sb.push_u64(hits.len); sb.push(")\n"); ref_head = sb.len
+  sb.push(f"// refs ({hits.len})\n"); ref_head = sb.len
   if hits.len>0: _render_refs(ctx, &hits, lim, budget, false, sb)
   if budget > 0 && sb.len > budget:
    cut = (str.last_index_of_byte(sb.as_str()[..budget-4], '\n') ?? 0) + 1

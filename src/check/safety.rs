@@ -2,6 +2,7 @@ pub(super) mod closure_flow;
 pub(super) mod cursor;
 pub(super) mod lambda_flow;
 mod loops;
+mod projection;
 mod store;
 
 use super::collect::Checker;
@@ -417,37 +418,32 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_if(&mut self, arena: &Arena, p: &IfParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
-        let cpa = self.is_param_alias_expr(arena, p.cond, sum, sc, st);
-        let ce = self.safety_expr(arena, p.cond, sum, sc, st, self.binding_dest(arena, p.cond, p.cond_bind.is_some(), sum));
-        let cown = self.expr_owners(arena, p.cond, sum, sc, st);
         let (mut acc, has_else, mut esc, mut rsnap) = (None, !p.else_body.is_empty(), false, None);
-        let mut s_then = st.clone();
-        sc.scopes.push(FxMap::default());
-        if let Some(b) = p.cond_bind {
-            let bv = self.bind_condition(arena, p.cond, b, sum, sc, &mut s_then);
-            s_then.bind(bv, ce, cpa, cown); self.note_const_view(bv, self.expr_ty[p.cond.0 as usize], &mut s_then);
-        }
-        sc.ret_snap = None;
-        esc |= self.safety_block(arena, p.then_body, sum, sc, &mut s_then, if has_else { dest } else { Dest::Statement }, fe) && has_else;
-        if dest == Dest::Return && has_else && !s_then.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
-        sc.scopes.pop();
-        State::merge_into(&mut acc, s_then);
-        let mut cur = st.clone();
-        for (eb, ec, ebody) in p.elifs {
-            let epa = self.is_param_alias_expr(arena, *ec, sum, sc, &cur);
-            let ece = self.safety_expr(arena, *ec, sum, sc, &mut cur, self.binding_dest(arena, *ec, eb.is_some(), sum));
-            let eown = self.expr_owners(arena, *ec, sum, sc, &cur);
-            let mut se = cur.clone();
+        let mut branch = |cond: ExprId, bind: Option<&str>, body: &[StmtId], cur: &mut State| {
+            let arg = self.binding_dest(arena, cond, bind.is_some(), sum);
+            let alias = bind.is_some() && self.is_param_alias_expr(arena, cond, sum, sc, cur);
+            let escaped = self.safety_expr(arena, cond, sum, sc, cur, arg);
+            let mut arm = cur.clone();
+            let mark = sc.match_owners.len();
             sc.scopes.push(FxMap::default());
-            if let Some(b) = eb {
-                let bv = self.bind_condition(arena, *ec, b, sum, sc, &mut se);
-                se.bind(bv, ece, epa, eown); self.note_const_view(bv, self.expr_ty[ec.0 as usize], &mut se);
+            if let Some(name) = bind {
+                let owners = self.expr_owners(arena, cond, sum, sc, cur);
+                let v = self.bind_condition(arena, cond, name, sum, sc, &mut arm);
+                arm.bind(v, escaped, alias, owners);
+                self.note_const_view(v, self.expr_ty[cond.0 as usize], &mut arm);
             }
             sc.ret_snap = None;
-            esc |= self.safety_block(arena, ebody, sum, sc, &mut se, if has_else { dest } else { Dest::Statement }, fe) && has_else;
-            if dest == Dest::Return && has_else && !se.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
+            let out = if has_else { dest } else { Dest::Statement };
+            esc |= self.safety_block(arena, body, sum, sc, &mut arm, out, fe) && has_else;
+            if out == Dest::Return && !arm.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
             sc.scopes.pop();
-            State::merge_into(&mut acc, se);
+            sc.match_owners.truncate(mark);
+            State::merge_into(&mut acc, arm);
+        };
+        branch(p.cond, p.cond_bind.as_deref(), p.then_body, st);
+        let mut cur = st.clone();
+        for (bind, cond, body) in p.elifs {
+            branch(*cond, bind.as_deref(), body, &mut cur);
         }
         if has_else {
             sc.ret_snap = None;

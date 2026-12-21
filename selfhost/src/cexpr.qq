@@ -102,13 +102,13 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   fc.tail_mode=(mode & MODE_CAUGHT) | (if k!=EK_CATCH && (exp==NO || _peer(mode)!=0): MODE_PEER else: 0)
   if k == EK_IF:
    ty = check_if(fc, ex.a, exp, true)
-   if safety_chk.if_has_const_arr(fc.sm, ex.a): fc.sm.einfo[id].is_const_arr = true
+   if safety_chk.if_has_const_arr(fc.sm, ex.a, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
   elif k == EK_MATCH:
    ty = check_match(fc, ex.a, ex.b, ex.c, exp, true)
-   if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c): fc.sm.einfo[id].is_const_arr = true
+   if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
   elif k == EK_TRUST:
    ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
-   if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b): fc.sm.einfo[id].is_const_arr = true
+   if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
   else: ty = _check_catch(fc, id, ex, exp, mode)
   if fc.report && !fc.discard_tail && ctx.errs == before && !safety_util.expr_exits(fc.sm, id, true) && safety_chk.zero_closes(fc.sm, ty):
    err_code(ctx, "E116", ex.file, ex.line, ex.col, "owning expression must yield a value on all paths")
@@ -137,6 +137,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    ty = uw
   if fc.sm.einfo[ex.a].is_const_arr || fc.sm.einfo[ex.b].is_const_arr: fc.sm.einfo[id].is_const_arr = true
  fc.sm.einfo[id].ty = ty
+ if fc.report && (k in EK_SLICE,EK_CAST) && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty)): safety_chk.pin_array(fc.sm,if k==EK_SLICE: ex.a else: ex.b)
  ica = fc.sm.tys[ty].kind == K_ARRAY && safety_util.is_const_lval(fc, id)
  if ica: fc.sm.einfo[id].is_const_arr = true
  if fc.report && !allow_err && fc.sm.einfo[id].fallible:
@@ -460,40 +461,3 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
   return it
  rem.close()
  it
-
-_is_foreign_vb(sm *Sema, m, sid uint) bool:
- if sid >= sm.structs.len: return false
- si = sm.structs[sid]; if si.module == m || !safety_util.is_std_mod(sm.ctx, si.module): return false
- md = safety_util.std_short_name(sm.ctx, si.module); nm = if si.is_mono: si.orig_name else: si.name; (md == "vec" && nm == "Vec") || (md == "str" && nm == "Buf")
-
-_target_vb_len(sm *Sema, m, tid uint) bool:
- if tid >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[tid]
- if ex.kind == EK_FIELD && ex.s == "len" && ex.a < sm.einfo.len { bt = sm.einfo[ex.a].ty; sid = if bt < sm.tys.len: sm.struct_of(bt) else: NO; return sid != NO && _is_foreign_vb(sm, m, sid) }
- ex.kind == EK_IDENT && ex.s == "len" && tid < sm.einfo.len && sm.einfo[tid].rk == RK_WITH_FIELD && _is_foreign_vb(sm, m, sm.einfo[tid].r4)
-
-_expr_mut_vb_len(sm *Sema, m, id uint) bool:
- if id == NO || id >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[id]; k = ex.kind
- if k == EK_ADDROF { pt = if id < sm.einfo.len: sm.einfo[id].ty else: NO; return (pt < sm.tys.len && !sm.is_const_ptr(pt) && _target_vb_len(sm, m, ex.a)) || _expr_mut_vb_len(sm, m, ex.a) }
- if k == EK_IF { d = sm.ctx.ifs[ex.a]; if _expr_mut_vb_len(sm, m, d.cond) || stmts_mutate_vb_len(sm, m, d.th_s, d.th_n) || stmts_mutate_vb_len(sm, m, d.eb_s, d.eb_n): return true; for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if _expr_mut_vb_len(sm, m, el.cond) || stmts_mutate_vb_len(sm, m, el.b_s, el.b_n): return true }; return false }
- if k == EK_MATCH { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.c { ar = sm.ctx.arms[ex.b + i]; if stmts_mutate_vb_len(sm, m, ar.b_s, ar.b_n): return true }; return false }
- if k == EK_CATCH { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.c { ca = sm.ctx.carms[ex.b + i]; if stmts_mutate_vb_len(sm, m, ca.b_s, ca.b_n): return true }; return false }
- if k == EK_CALL { if _expr_mut_vb_len(sm, m, ex.a): return true; for i..ex.ival { if _expr_mut_vb_len(sm, m, sm.ctx.cargs[ex.d + i].val): return true }; return false }
- if k in EK_UNARY, EK_CAST: return _expr_mut_vb_len(sm, m, ex.b)
- if k in EK_TRY, EK_DEREF, EK_FIELD: return _expr_mut_vb_len(sm, m, ex.a)
- if k == EK_BINARY: return _expr_mut_vb_len(sm, m, ex.b) || _expr_mut_vb_len(sm, m, ex.c)
- (k in EK_COALESCE, EK_INDEX) && (_expr_mut_vb_len(sm, m, ex.a) || _expr_mut_vb_len(sm, m, ex.b))
-
-stmts_mutate_vb_len(sm *Sema, m, s, n uint) bool:
- for i..n:
-  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
-  if k == SK_ASSIGN && (_target_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.c)): return true
-  if k == SK_INCDEC && (_target_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.a)): return true
-  if k == SK_IF { d = sm.ctx.ifs[st.a]; if _expr_mut_vb_len(sm, m, d.cond) || stmts_mutate_vb_len(sm, m, d.th_s, d.th_n) || stmts_mutate_vb_len(sm, m, d.eb_s, d.eb_n): return true; for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; if _expr_mut_vb_len(sm, m, el.cond) || stmts_mutate_vb_len(sm, m, el.b_s, el.b_n): return true } }
-  elif k == SK_MATCH { if _expr_mut_vb_len(sm, m, st.a): return true; for j..st.c { ar = sm.ctx.arms[st.b + j]; if stmts_mutate_vb_len(sm, m, ar.b_s, ar.b_n): return true } }
-  elif (k == SK_WHILE && (_expr_mut_vb_len(sm, m, st.a) || stmts_mutate_vb_len(sm, m, st.b, st.c))) || (k == SK_FOR_ITER && (_expr_mut_vb_len(sm, m, st.a) || stmts_mutate_vb_len(sm, m, st.c, st.d))): return true
-  elif (k == SK_FOR_RANGE && (_expr_mut_vb_len(sm, m, st.a) || _expr_mut_vb_len(sm, m, st.b) || stmts_mutate_vb_len(sm, m, st.c, st.d))) || (k == SK_DEFER && stmts_mutate_vb_len(sm, m, st.a, st.b)): return true
-  elif ((k in SK_EXPR, SK_WITH, SK_USE, SK_RETURN) && _expr_mut_vb_len(sm, m, st.a)) || (k == SK_DECL && _expr_mut_vb_len(sm, m, st.b)) || (k == SK_UNPACK && _expr_mut_vb_len(sm, m, st.c)): return true
-  elif k == SK_GUARD && (_expr_mut_vb_len(sm, m, st.a) || (st.b == GK_RETURN && _expr_mut_vb_len(sm, m, st.c))): return true
- false

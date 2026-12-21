@@ -2,6 +2,8 @@
 
 import ast.*; import tok.*; import tys.*
 
+const FORMAT_MISMATCH = "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())"
+
 _hex_val(b byte) int:
  if '0' <= b <= '9': return (b - '0') as int
  if 'a' <= b <= 'f': return (b - 'a' + 10) as int
@@ -244,13 +246,20 @@ _arg_ok(fc *chk.FnCtx, ty uint) bool:
  for i..st.f_n: if !_plain(sm, sm.sfields[st.f_s+i].ty): return false
  !drop_plan.has_close(fc, ty)
 
-// A scalar result can outlive call temporaries. Allow one optional or error tag.
+// Allow one optional or error tag. Only scalar results are independent by type.
+_view_result(sm *Sema, ty uint, fallible bool) uint:
+ if fallible || ty>=sm.tys.len: ty else: sm.unwrap_opt(ty)
+
 independent_result(sm *Sema, ty uint, fallible bool) bool:
- ty == T_VOID || (ty < sm.tys.len && _plain(sm, if fallible: ty else: sm.unwrap_opt(ty)))
+ ty==T_VOID || _plain(sm,_view_result(sm,ty,fallible))
 
 accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
  sm = fc.sm; f = sm.fns[fid]
- if (f.recv != NO && f.recv >= RECV_ENUM) || !independent_result(sm, f.ret, f.fallible): return false
+ if f.recv != NO && f.recv >= RECV_ENUM: return false
+ // For records the completed summary must exclude this input, even on fallthrough.
+ result=_view_result(sm,f.ret,f.fallible)
+ if result!=T_VOID && !_plain(sm,result):
+  if f.par_n>63 || result>=sm.tys.len || sm.tys[result].kind!=K_STRUCT: return false
  for i..f.par_n: if !_arg_ok(fc, sm.fparams[f.par_s+i].ty): return false
  true
 
@@ -258,10 +267,16 @@ accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
 // Consult completed summaries independently of declaration order.
 reject_format_view(sc *safety_state.SCtx, fid, slot, rv, av uint) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
- if sm.fns[fid].recv == NO && !sm.fns[fid].fallible && !sm.is_opt(sm.fns[fid].ret): return false
+ ret=sm.fns[fid].ret; fallible=sm.fns[fid].fallible
+ scalar=independent_result(sm,ret,fallible)
+ if scalar && sm.fns[fid].recv==NO && !fallible && !sm.is_opt(ret): return false
  if may_keep_view(sc, fid, slot):
   a = ctx.exprs[av]
-  safety_state.emit_e122(sc, a.file, a.line, a.col, "callee may retain formatted argument beyond this call, pass a longer-lived string")
+  if scalar:
+   safety_state.emit_e122(sc, a.file, a.line, a.col, "callee may retain formatted argument beyond this call, pass a longer-lived string")
+  elif safety_util.set_has_add(&sc.seen_e122, (a.file << 36) ^ (a.line << 12) ^ a.col):
+   // A record whose independence is unproven keeps the original type diagnostic.
+   err_code(ctx, "E116", a.file, a.line, a.col, FORMAT_MISMATCH)
   return true
  if rv == NO || !sc.sum.is_owning_expr(sm, rv) || sc.dl.pend_seen.has(rv): return false
  root = rv
@@ -291,7 +306,7 @@ _reads_string(sm *Sema, fid uint) bool:
  sm.is_opt(f.ret) && sm.unwrap_opt(f.ret) == T_U64 && safety_util.std_short_name(sm.ctx, f.module) == "str"
 
 may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
- if sc.sum.stores_into(fid, 0, slot) || sc.sum.stores_to_global(fid, slot) || sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot): return true
+ if !safety_index.slot_readonly(sc.sum, fid, slot): return true
  sm = sc.sm; fc = sc.fc
  // A raw helper can retain an address outside the typed store model.
  // Follow reference-taking callees, stopping at the known byte copy.
@@ -345,8 +360,11 @@ _receiver(sm *Sema, ex Expr) bool uses mem:
 _arg_view(sm *Sema, ex Expr) bool uses mem:
  for i..ex.ival:
   id = sm.ctx.cargs[ex.d+i].val
-  if sm.einfo[id].ty != T_STR: continue
   arg = sm.ctx.exprs[id]
+  if arg.kind == EK_ADDROF:
+   base = if sm.einfo[arg.a].rk == RK_FIELD: sm.ctx.exprs[arg.a].a else: arg.a
+   if drop_plan.pending_cf(sm, base) != NO: return true
+  if sm.einfo[id].ty != T_STR: continue
   if arg.kind == EK_FSTR || (arg.kind == EK_CALL && _receiver(sm, arg)): return true
  false
 

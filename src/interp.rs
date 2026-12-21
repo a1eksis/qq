@@ -46,14 +46,22 @@ pub fn run(prog: &MirProgram, entry: FnId) -> RunResult {
 }
 
 pub fn run_opts(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool) -> RunResult {
+    let (mut res, streams) = run_bytes(prog, entry, args, allow_os);
+    // Convert only after all writes. A code point may span more than one write.
+    [res.stdout, res.stderr] = streams.map(|v| String::from_utf8(v)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
+    res
+}
+
+pub(crate) fn run_bytes(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool) -> (RunResult, [Vec<u8>; 2]) {
     let mut vm = match Vm::new(prog, args, allow_os) {
         Ok(vm) => vm,
-        Err(code) => return RunResult { trapped: Some(code), ..Default::default() },
+        Err(code) => return (RunResult { trapped: Some(code), ..Default::default() }, Default::default()),
     };
     if let Some(init) = prog.init_fn
         && vm.exec_fn(init.0 as usize, &[]).is_none()
     {
-        return vm.res;
+        return (vm.res, vm.streams);
     }
     let entry = entry.0 as usize;
     if let Some((v, e)) = vm.exec_fn(entry, &[]) {
@@ -61,7 +69,7 @@ pub fn run_opts(prog: &MirProgram, entry: FnId, args: &[String], allow_os: bool)
         vm.res.value = if prog.fns[entry].returns_val { v } else { 0 };
         vm.res.err_tag = e;
     }
-    vm.res
+    (vm.res, vm.streams)
 }
 
 pub(crate) struct Vm<'a> {
@@ -82,6 +90,7 @@ pub(crate) struct Vm<'a> {
     next_sync: u64,
     start: Instant,
     pub(crate) res: RunResult,
+    streams: [Vec<u8>; 2],
 }
 
 struct Frame {
@@ -124,6 +133,7 @@ impl<'a> Vm<'a> {
             heap_base: heap_off, heap_end, heap_live: Vec::new(), sp,
             allow_os, live: HashMap::new(), free_list: Vec::new(), files: HashMap::new(),
             socks: HashMap::new(), next_sync: 1, start: Instant::now(), res: RunResult::default(),
+            streams: Default::default(),
         })
     }
 
@@ -159,21 +169,23 @@ impl<'a> Vm<'a> {
         Some(String::from_utf8_lossy(&self.mem[r]).into_owned())
     }
 
-    pub(crate) fn push_out(&mut self, is_err: bool, text: &str, nl: bool) -> Option<()> {
-        let cur = if is_err { self.res.stderr.len() } else { self.res.stdout.len() };
-        if cur.saturating_add(text.len()).saturating_add(usize::from(nl)) > MAX_OUT_BYTES { return self.trap(0x22); }
-        let dst = if is_err { &mut self.res.stderr } else { &mut self.res.stdout };
-        dst.push_str(text);
-        if nl { dst.push('\n'); }
+    fn append(dst: &mut Vec<u8>, bytes: &[u8], nl: bool) -> Option<()> {
+        if bytes.len() + usize::from(nl) > MAX_OUT_BYTES - dst.len() { return None; }
+        dst.extend_from_slice(bytes);
+        if nl { dst.push(b'\n'); }
         Some(())
+    }
+
+    pub(crate) fn push_out(&mut self, is_err: bool, data: impl AsRef<[u8]>, nl: bool) -> Option<()> {
+        let wrote = Self::append(&mut self.streams[usize::from(is_err)], data.as_ref(), nl);
+        self.tr(wrote, 0x22)
     }
 
     fn write_out(&mut self, is_err: bool, ptr: u64, len: u64, nl: bool) -> Option<u64> {
         let r = self.slice_range(ptr, len)?;
-        let n = r.len() as u64;
-        let text = String::from_utf8_lossy(&self.mem[r]).into_owned();
-        self.push_out(is_err, &text, nl)?;
-        Some(n)
+        let wrote = Self::append(&mut self.streams[usize::from(is_err)], &self.mem[r], nl);
+        self.tr(wrote, 0x22)?;
+        Some(len)
     }
 
     pub(crate) fn read_u64_at(&self, off: usize) -> u64 {
@@ -392,9 +404,9 @@ impl<'a> Vm<'a> {
             Exit => { self.res.value = arg(0); self.res.err_tag = 0; None }
             PrintStr => self.write_out(false, arg(0), arg(1), true).map(|_| 0),
             EprintStr => self.write_out(true, arg(0), arg(1), true).map(|_| 0),
-            PrintU => { self.push_out(false, &arg(0).to_string(), true)?; Some(0) }
-            PrintI => { self.push_out(false, &(arg(0) as i64).to_string(), true)?; Some(0) }
-            PrintF => { self.push_out(false, &fmt_f64_g15(f64::from_bits(arg(0))), true)?; Some(0) }
+            PrintU => { self.push_out(false, arg(0).to_string(), true)?; Some(0) }
+            PrintI => { self.push_out(false, (arg(0) as i64).to_string(), true)?; Some(0) }
+            PrintF => { self.push_out(false, fmt_f64_g15(f64::from_bits(arg(0))), true)?; Some(0) }
             AtomicLoad | AtomicStore | AtomicAdd | AtomicSub | AtomicXchg | AtomicCas => self.rt_atomic(func, arg(0), arg(1), arg(2)),
             MutexNew | CondNew => { let h = self.next_sync; self.next_sync += 1; Some(h) }
             MutexFree | MutexLock | MutexUnlock | CondFree | CondSignal | CondBroadcast => Some(0),

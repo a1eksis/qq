@@ -152,7 +152,7 @@ impl Checker<'_> {
         bindings(first, en, &mut |i, b, ty| {
             let bv = sc.def_var((8 + i as u32, a.span.start), b);
             if sum.is_owning_ty(&self.types, ty) {
-                if borrowed { sc.match_owners.push(bv); } else { owners_to_bind.push((i, bv, ty)); }
+                if borrowed { sc.match_owners.push((bv, false)); } else { owners_to_bind.push((i, bv, ty)); }
             } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
                 st.bind(bv, false, false, OwnerPair::default());
                 return;

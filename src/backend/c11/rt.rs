@@ -99,6 +99,13 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
     }
 }
 
+// Compare bytes as written. Windows text mode would insert CR before each LF.
+pub(super) const REPORT_STDIO: &str = "\
+#ifdef _WIN32
+ if (_setmode(_fileno(stdout), _O_BINARY) == -1 || _setmode(_fileno(stderr), _O_BINARY) == -1) return 2;
+#endif
+";
+
 pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
     use RuntimeFn::*;
     let exit_code = if report_mode {

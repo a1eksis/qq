@@ -5,9 +5,10 @@
 ///
 /// Supports structs (incl. nested structs and owning `str.Buf` with full
 /// RFC 8259 escape/surrogate decoding), tuples, fixed arrays `E[N]`,
-/// non-owning optionals `?U`, `str` (zero-copy unescaped JSON slices; use
+/// optionals `?U`, `str` (zero-copy unescaped JSON slices; use
 /// `str.Buf` when JSON escapes may appear), `bool`, all signed/unsigned
 /// integer widths (`i8`..`int`, `byte`..`uint`), and `f32`/`f64`.
+/// Encoding and equality borrow optional payloads. A decoded payload replaces the old one only after it parses.
 /// Zero `trust`, zero `uses mem`.
 
 import std/str
@@ -219,7 +220,7 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
   for i..(*v).len { if i > 0: out.push_byte(','); to_json(&(*v)[i], out) }
   out.push_byte(']')
  elif T.kind == "opt":
-  if !T.has_close { if x = *v: to_json(&x, out) else: out.push("null") } else: out.push("null")
+  if x = *v: to_json(&x, out) else: out.push("null")
  elif T.kind == "str": json.push_str(out, *v)
  elif T.kind == "bool": out.push_bool(*v)
  elif T.kind == "int": out.push_i64(*v as int)
@@ -231,8 +232,12 @@ to_json<T>(v const *T, out *str.Buf) uses alloc:
 to_json_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(128); to_json(v, &out); out }
 
 _from_json_opt<U>(src str, c *_JCur, dst *?U, strict bool) !SerdeErr uses alloc:
- if (_peek(src, c) else badjson) == 'n' { _parse_null(src, c)?; *dst = none; return }
- x U; _from_json_val(src, c, &x, strict)?; *dst = x
+ if (_peek(src, c) else badjson) == 'n':
+  _parse_null(src, c)?
+  drop_val(dst); *dst = none
+  return
+ x U; _from_json_val(src, c, &x, strict)?
+ drop_val(dst); *dst = x
 
 _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close: _parse_buf_str(src, c, dst)?
@@ -293,8 +298,7 @@ _from_json_val<T>(src str, c *_JCur, dst *T, strict bool) !SerdeErr uses alloc:
    _from_json_val(src, c, &(*dst)[i], strict)?
   if (_peek(src, c) else badjson) != ']': fail badjson
   c.pos++; c.depth--
- elif T.kind == "opt":
-  if !T.has_close: _from_json_opt(src, c, dst, strict)? else: fail badtype
+ elif T.kind == "opt": _from_json_opt(src, c, dst, strict)?
  elif T.kind == "str": *dst = _parse_raw_str(src, c)?
  elif T.kind == "bool": *dst = _parse_bool(src, c)?
  elif T.kind == "int":
@@ -337,7 +341,7 @@ to_bin<T>(v const *T, out *str.Buf) uses alloc:
  elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: to_bin(f.ptr(v), out)
  elif T.kind == "array": for i..(*v).len: to_bin(&(*v)[i], out)
  elif T.kind == "opt":
-  if !T.has_close { if x = *v { out.push_byte(1); to_bin(&x, out) } else: out.push_byte(0) }
+  if x = *v { out.push_byte(1); to_bin(&x, out) } else: out.push_byte(0)
  elif T.kind == "str": _bin_put_str(out, *v)
  elif T.kind == "bool": out.push_byte(if *v: 1 else: 0)
  elif T.kind == "int" || T.kind == "uint":
@@ -355,16 +359,18 @@ to_bin_buf<T>(v const *T) str.Buf uses alloc { out = str.buf_with_cap(if T.size 
 
 _from_bin_opt<U>(data const []byte, pos *uint, dst *?U) !SerdeErr uses alloc:
  tag = _bin_get_u8(data, pos)?
- if tag == 0 { *dst = none; return }
+ if tag == 0:
+  drop_val(dst); *dst = none
+  return
  if tag != 1: fail badbin
- x U; _from_bin_at(data, pos, &x)?; *dst = x
+ x U; _from_bin_at(data, pos, &x)?
+ drop_val(dst); *dst = x
 
 _from_bin_at<T>(data const []byte, pos *uint, dst *T) !SerdeErr uses alloc:
  if T.kind == "struct" && T.name == "Buf" && T.has_close { s = _bin_get_str(data, pos)?; dst.clear(); dst.push(s) }
  elif T.kind == "struct" || T.kind == "tuple": for f in T.fields: _from_bin_at(data, pos, f.ptr(dst))?
  elif T.kind == "array": for i..(*dst).len: _from_bin_at(data, pos, &(*dst)[i])?
- elif T.kind == "opt":
-  if !T.has_close: _from_bin_opt(data, pos, dst)? else: fail badtype
+ elif T.kind == "opt": _from_bin_opt(data, pos, dst)?
  elif T.kind == "str": *dst = _bin_get_str(data, pos)?
  elif T.kind == "bool" { b = _bin_get_u8(data, pos)?; if b > 1: fail badbin; *dst = b == 1 }
  elif T.kind == "int" || T.kind == "uint":
@@ -398,10 +404,7 @@ eq<T>(a, b const *T) bool:
   for i..(*a).len { if !eq(&(*a)[i], &(*b)[i]): return false }
   true
  elif T.kind == "opt":
-  if !T.has_close { if av = *a { if bv = *b: eq(&av, &bv) else: false } else: *b == none }
-  elif *a == none: *b == none
-  elif *b == none: false
-  else: a == b
+  if av = *a { if bv = *b: eq(&av, &bv) else: false } else: *b == none
  else: *a == *b
 
 struct _TOptBuf: s ?str.Buf
@@ -469,5 +472,26 @@ test "serde json and binary roundtrip, nested structs, widths, adversarial":
  bad_b byte[1] = [2]; assert(_bin_err<bool>(bad_b[..]) == 7)
  bad_u8 byte[6] = [2, 0, 0, 0, 0xc0, 0xaf]; assert(_bin_err<str>(bad_u8[..]) == 7)
  bb2 = to_bin_buf(&rec); bb2.push_byte(0); assert(_bin_err<_TRec>(bb2[..]) == 6)
- ob1 = _TOptBuf{s=none}; ob2 = _TOptBuf{s=none}; ob3 = _TOptBuf{s=str.repeat("x", 1)}
- assert(eq(&_TOptBuf{s=none}, &ob1) && eq(&ob1, &ob2) && !eq(&ob1, &ob3) && !eq(&ob3, &ob1) && eq(&ob3, &ob3))
+
+test "serde reads and replaces optional buffers":
+ absent = _TOptBuf{s=none}; other = _TOptBuf{s=none}
+ a = _TOptBuf{s=str.repeat("x\n", 1)}; b = _TOptBuf{s=str.repeat("x\n", 1)}
+ c = _TOptBuf{s=str.repeat("y\n", 1)}
+ text = to_json_buf(&a); wire = to_bin_buf(&a)
+ assert(text.as_str() == "{\"s\":\"x\\n\"}" && wire.as_str() == "\x01\x02\0\0\0x\n")
+ j = from_json<_TOptBuf>(text.as_str())?
+ d = from_bin<_TOptBuf>(wire[..])?
+ assert(eq(&j, &a) && eq(&d, &a))
+ from_json_into("{\"s\":\"y\\n\"}", &j)?
+ from_bin_into("\x01\x02\0\0\0y\n", &d)?
+ assert(eq(&j, &c) && eq(&d, &c))
+ failed = 0
+ from_json_into("{\"s\":\"x", &j) !_: failed++
+ from_bin_into(wire[..wire.len-1], &d) !_: failed++
+ assert(failed == 2 && eq(&j, &c) && eq(&d, &c))
+ text.clear(); wire.clear(); to_json(&absent, &text); to_bin(&absent, &wire)
+ assert(text.as_str() == "{\"s\":null}" && wire.as_str() == "\0")
+ from_json_into(text.as_str(), &j)?; from_bin_into(wire[..], &d)?
+ assert(eq(&j, &absent) && eq(&d, &absent))
+ assert(eq(&_TOptBuf{s=none}, &absent) && eq(&absent, &other) && !eq(&absent, &a) && !eq(&a, &absent))
+ assert(eq(&a, &a) && eq(&a, &b) && !eq(&a, &c))

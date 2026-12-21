@@ -1,0 +1,70 @@
+/// C storage for QQ values whose addresses can survive the declaring block.
+import ast.*; import cgen.*
+
+struct Storage: locals Vec<uint>, temps Buf
+
+// Queue a declaration once even if defer emits the same binding on multiple exits.
+hold(g *CGen, lid, ty uint) bool uses alloc mem:
+ if lid == NO || g.cur_fn == NO || !safety_projection.kept(g.sm, g.cur_fn, lid): return false
+ g.frame.locals.grow_fill(lid + 1, NO)
+ g.frame.locals[lid] = ty
+ true
+
+declare(g *CGen, lid, ty uint) uses alloc mem:
+ if !hold(g, lid, ty) { w(g, cty(g, ty)); wb(g, ' ') }
+
+bind(g *CGen, lid, ty uint) uses alloc mem:
+ declare(g, lid, ty)
+ w_lv(g, lid); wb(g, '=')
+
+// Write large zeroes in place, without a second stack-sized compound literal.
+init(g *CGen, lid, ty uint, zero bool = true) uses alloc mem:
+ if hold(g, lid, ty):
+  if zero:
+   w(g, "memset(&"); w_lv(g, lid); w(g, ",0,sizeof("); w_lv(g, lid); w(g, "));\n")
+ else:
+  w(g, cty(g, ty)); wb(g, ' '); w_lv(g, lid)
+  if zero: w(g, "={0}")
+  w(g, ";\n")
+
+empty(g *CGen, ty uint) uses alloc mem:
+ wb(g, '('); w(g, cty(g, ty)); w(g, "){0}")
+
+// The frame slot replaces the declaration, never the evaluation.
+temp_lhs(g *CGen, ty uint, frame bool) uint uses alloc mem:
+ id = next_tmp(g)
+ name = cty(g, ty)
+ if frame: bf_decl(&g.frame.temps, name, 't', id)
+ else { w(g, name); wb(g,' ') }
+ w_tm(g, id); wb(g, '=')
+ id
+
+array_data(g *CGen, eid uint) uses alloc mem:
+ backing(g,eid,false); ew(g,".d")
+
+// Direct infallible calls already materialize a result. Use its original
+// address through projections. A receiver needs frame storage only if retained.
+backing(g *CGen, eid uint, receiver bool) uses alloc mem:
+ sm = g.sm; root = bk_util.rval_root(sm,eid); addr = is_addr(g,eid)
+ stable = root == NO && addr; frame = true
+ if root != NO:
+  e = sm.ctx.exprs[root]; ei = sm.einfo[root]
+  frame = if receiver: ei.array_slot == bk_util.ARRAY_FRAME else: ei.array_slot != bk_util.ARRAY_ARG
+  stable = (!frame && addr) || (ei.array_slot != 0 && e.kind == EK_CALL && !ei.fallible &&
+   sm.einfo[e.a].rk in tys.RK_FN,tys.RK_METHOD && drop_plan.pending_cf(sm,root) == NO)
+ m = g.eb.len; ewb(g,'(')
+ if addr: cval.emit_lval(g,eid) else: cval.emit_expr(g,eid)
+ ewb(g,')')
+ if !stable:
+  id = temp_lhs(g,sm.einfo[eid].ty,frame); eb_flush(g,m); w(g,";\n"); ew_tm(g,id)
+
+emit(g *CGen) uses alloc mem:
+ for lid..g.frame.locals.len:
+  ty = g.frame.locals[lid]
+  if ty == NO: continue
+  name = cty(g, ty)
+  bf_decl(&g.eb, name, 'v', lid)
+ g.frame.locals.clear()
+ if g.frame.temps.len > 0:
+  g.eb.push_buf(&g.frame.temps)
+  g.frame.temps.clear()

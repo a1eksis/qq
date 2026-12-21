@@ -230,7 +230,7 @@ impl Parser<'_> {
             return Some(self.parse_struct_lit(start, Some(TypeExpr::Generic { module, name, args: type_args })));
         }
         if self.at(&TokKind::Dot)
-            && matches!(self.peek(1).kind, TokKind::Ident(_) | TokKind::With)
+            && matches!(self.peek(1).kind, TokKind::Ident(_))
             && self.peek(2).kind == TokKind::LParen
         {
             self.bump();

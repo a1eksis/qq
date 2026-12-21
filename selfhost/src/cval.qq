@@ -16,7 +16,13 @@ w_truthy_tm(g *CGen, tid, ty uint) uses alloc mem:
  w_tm(g, tid)
  if g.sm.is_opt(ty): w(g, ".ok")
 
-emit_lval(g *CGen, eid uint) uses alloc mem:
+// An escaping address keeps the whole producer, including sibling elements.
+emit_base(g *CGen, eid uint, keep bool) uses alloc mem:
+ if is_addr(g,eid): emit_lval(g,eid,keep)
+ elif keep && drop_plan.pending_cf(g.sm,eid)==NO: cframe.backing(g,eid,false)
+ else: emit_expr(g,eid)
+
+emit_lval(g *CGen, eid uint, keep bool=false) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
  if rk == RK_SELF { ew(g, "qqv_self"); return }
@@ -49,9 +55,9 @@ emit_lval(g *CGen, eid uint) uses alloc mem:
   fnm = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].name
   ewb(g, '(')
   if ei.r3 != 0 { emit_expr(g, ex.a); ew(g, ")->qqm_") }
-  else { if is_addr(g, ex.a): emit_lval(g, ex.a) else: emit_expr(g, ex.a); ew(g, ").qqm_") }
+  else { emit_base(g,ex.a,keep); ew(g, ").qqm_") }
   ew(g, fnm); return
- if ex.kind == EK_INDEX && !ex.flag { cgen_rt.emit_index(g, eid, ex); return }
+ if ex.kind == EK_INDEX && !ex.flag { cgen_rt.emit_index(g, eid, ex, keep); return }
  emit_expr(g, eid)
 
 emit_coerce(g *CGen, eid uint, to uint) uses alloc mem:
@@ -68,13 +74,8 @@ emit_coerce(g *CGen, eid uint, to uint) uses alloc mem:
   ii = g.sm.einfo[eid].iface_impl
   if ii != NO { ew(g, "((qqi_fat){(void*)("); emit_expr(g, eid); ew(g, "),qqiv_"); ewu(g, ii); ew(g, "})"); return }
  if a.kind == K_ARRAY && (b.kind == K_SLICE || b.kind == K_STR || b.kind == K_BYTES):
-  if is_addr(g, eid):
-   ew(g, "(("); ew(g, cty(g, to)); ew(g, "){("); ew(g, cty(g, a.a)); ew(g, "*)(")
-   emit_lval(g, eid); ew(g, ").d,"); ewu(g, a.b); ew(g, "ULL})"); return
-  m = g.eb.len; emit_expr(g, eid); at = next_tmp(g)
-  w(g, cty(g, fr)); wb(g, ' '); w_tm(g, at); wb(g, '='); eb_flush(g, m); w(g, ";\n")
   ew(g, "(("); ew(g, cty(g, to)); ew(g, "){("); ew(g, cty(g, a.a)); ew(g, "*)")
-  ew_tm(g, at); ew(g, ".d,"); ewu(g, a.b); ew(g, "ULL})"); return
+  cframe.array_data(g,eid); ewb(g, ','); ewu(g, a.b); ew(g, "ULL})"); return
  if g.sm.same_view(fr,to) || (a.kind == K_CLOSURE && b.kind == K_CLOSURE) { emit_expr(g, eid); return }
  emit_cast_expr(g, eid, fr, to)
 
@@ -223,13 +224,9 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
    else:
     aex = g.sm.ctx.exprs[ex.a]
     if aei.r3 != 0: emit_expr(g, aex.a)
-    elif is_addr(g, aex.a) { ew(g, "&("); emit_lval(g, aex.a); ewb(g, ')') }
-    else { m = g.eb.len; emit_expr(g, aex.a); tm = next_tmp(g); w(g, cty(g, g.sm.einfo[aex.a].ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n"); ewb(g, '&'); ew_tm(g, tm) }
+    else { ew(g, "&("); emit_base(g,aex.a,true); ewb(g,')') }
    ew(g, ")+"); ewu(g, foff); ew(g, "ULL))"); return
-  if is_addr(g, ex.a) { ew(g, "(&("); emit_lval(g, ex.a); ew(g, "))"); return }
-  m = g.eb.len; emit_expr(g, ex.a); tm = next_tmp(g)
-  w(g, cty(g, g.sm.einfo[ex.a].ty)); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_flush(g, m); w(g, ";\n")
-  ewb(g, '&'); ew_tm(g, tm); return
+  ew(g, "(&("); emit_base(g,ex.a,true); ew(g, "))"); return
  if k == EK_DEREF { emit_lval(g, eid); return }
  if k == EK_FIELD:
   if rk == RK_ARRAY_LEN { ew(g, "((void)("); emit_expr(g, ei.r2); ew(g, "),"); ewu(g, ei.r1); ew(g, "ULL)"); return }
@@ -237,7 +234,7 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
   if rk == RK_SLICE_LEN { ewb(g, '('); emit_expr(g, ex.a); ew(g, ").len"); return }
   if rk == RK_SLICE_PTR:
    ewb(g, '(')
-   if ei.r1 != 0 { if is_addr(g, ex.a): emit_lval(g, ex.a) else: emit_expr(g, ex.a); ew(g, ").d") }
+   if ei.r1 != 0 { emit_base(g,ex.a,true); ew(g, ").d") }
    else { emit_expr(g, ex.a); ew(g, ").ptr") }
    return
   emit_lval(g, eid); return

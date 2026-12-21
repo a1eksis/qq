@@ -216,7 +216,6 @@ impl Checked {
         else { format!("{val}") }
     }
 
-
     fn fmt_decl_sig(&self, mi: usize, d: &Decl, opts: &SigsOpts, sm: Option<&SourceMap>) -> Option<String> {
         match d {
             Decl::Const { name, .. } if !name.starts_with('_') => {
@@ -242,7 +241,7 @@ impl Checked {
                 let ei = self.types.enums.iter().find(|e| e.module == mi && e.name == *name && !e.name.contains('$'))?;
                 let vs: Vec<_> = ei.variants.iter().map(|v| {
                     if v.fields.is_empty() { v.name.clone() } else {
-                        let fs = fmt_names(v.fields.iter().map(|(n, t, _)| named(n, self.types.display(*t))), false);
+                        let fs = fmt_names(v.fields.iter().map(|(n, t, _)| named(n, self.types.display(*t))), false, false);
                         format!("{}({})", v.name, fs)
                     }
                 }).collect();
@@ -253,20 +252,20 @@ impl Checked {
                 let pk = if *packed { "packed " } else { "" };
                 if !type_params.is_empty() {
                     let fs = fmt_names(fields.iter().filter(|f| show_member(opts, &f.name))
-                        .map(|f| named(&f.name, fmt_type_expr(&f.ty))), opts.layout);
+                        .map(|f| named(&f.name, fmt_type_expr(&f.ty))), opts.layout, false);
                     return Some(format!("{pk}struct {name}<{}> {{{}}}", type_params.join(", "), fs));
                 }
                 let si = self.types.structs.iter().find(|s| s.module == mi && s.name == *name && !s.name.contains('$'))?;
                 let fs = fmt_names(si.fields.iter().filter(|f| show_member(opts, &f.name)).map(|f| Named {
                     offset: opts.layout.then_some(f.offset), ..named(&f.name, self.types.display(f.ty))
-                }), opts.layout);
+                }), opts.layout, false);
                 Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs) }
                     else { format!("{pk}struct {name} {{{}}}", fs) })
             }
             Decl::Iface { name, .. } if !name.starts_with('_') => {
                 let ii = self.types.ifaces.iter().find(|i| i.module == mi && i.name == *name)?;
                 let ms: Vec<_> = ii.methods.iter().map(|im| {
-                    let ps = fmt_names(im.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false);
+                    let ps = fmt_names(im.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
                     let mut s = if im.ret == self.types.void { format!("{}({})", im.name, ps) }
                         else { format!("{}({}) {}", im.name, ps, self.types.display(im.ret)) };
                     if !im.effects.is_empty() { s.push_str(&format!(" uses {}", im.effects.format())); }
@@ -276,7 +275,7 @@ impl Checked {
             }
             Decl::ExternFn { name, .. } if !name.starts_with('_') => {
                 let ex = self.externs.iter().find(|e| e.module == mi && e.name == *name)?;
-                let ps = fmt_names(ex.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false);
+                let ps = fmt_names(ex.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
                 let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps) }
                     else { format!("extern {name}({})", ps) };
                 if ex.ret != self.types.void { line.push_str(&format!(" {}", self.types.display(ex.ret))); }
@@ -292,7 +291,7 @@ impl Checked {
         let ps = fmt_names(f.params.iter().enumerate().map(|(i, (n, t, uf))| Named {
             use_fields: *uf, default: f.default_of(i).map(|d| super::defaults::fmt_default_expr(&self.program.arena, d, sm)),
             ..named(n, self.types.display(*t))
-        }), false);
+        }), false, true);
         let mut line = format!("{}({})", f.display_name(&self.types), ps);
         if f.ret != self.types.void { line.push(' '); line.push_str(&self.types.display(f.ret)); }
         if !f.errs.is_empty() {
@@ -323,7 +322,7 @@ struct Named<'a> {
 fn named(name: &str, ty: String) -> Named<'_> { Named { name, ty, ..Default::default() } }
 
 // An untyped name inherits the next explicit type. Only a trailing uint can stand alone.
-fn fmt_names<'a>(items: impl Iterator<Item = Named<'a>>, keep_uint: bool) -> String {
+fn fmt_names<'a>(items: impl Iterator<Item = Named<'a>>, keep_uint: bool, params: bool) -> String {
     let mut out = String::new();
     let mut items = items.peekable();
     while let Some(p) = items.next() {
@@ -339,8 +338,9 @@ fn fmt_names<'a>(items: impl Iterator<Item = Named<'a>>, keep_uint: bool) -> Str
         let grouped = p.offset.is_none() && !p.use_fields && p.default.is_none()
             && next.is_some_and(|n| !n.use_fields && n.ty == p.ty && (uint || n.default.is_none()));
         if keep || !grouped && (keep_uint || !uint || (next.is_some() && p.default.is_none())) {
-            out.push(' ');
-            out.push_str(&p.ty);
+            let bracket = p.offset.is_none() && p.ty.starts_with('[') && (!params || !p.ty.starts_with("[]"));
+            if bracket || params && p.name == "use" && !p.use_fields { out.push(':'); }
+            out.push(' '); out.push_str(&p.ty);
         }
         if let Some(d) = p.default { out.push_str(" = "); out.push_str(&d); }
     }
@@ -397,7 +397,7 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
     let ps = fmt_names(fd.params.iter().map(|p| Named {
         use_fields: p.use_fields, default: p.default.map(|d| super::defaults::fmt_default_expr(arena, d, sm)),
         ..named(&p.name, fmt_type_expr(&p.ty))
-    }), layout);
+    }), layout, true);
     let mut line = format!("{head}({ps})");
     if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&fmt_type_expr(ret)); }
     if let Some(es) = &fd.err_set {
@@ -413,7 +413,7 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
 
 fn fmt_ast_variant(v: &EnumVariant) -> String {
     if v.fields.is_empty() { return v.name.clone(); }
-    let fs = fmt_names(v.fields.iter().map(|f| named(&f.name, fmt_type_expr(&f.ty))), false);
+    let fs = fmt_names(v.fields.iter().map(|f| named(&f.name, fmt_type_expr(&f.ty))), false, false);
     format!("{}({})", v.name, fs)
 }
 
@@ -424,12 +424,14 @@ pub(super) fn fmt_type_expr(te: &TypeExpr) -> String {
             let a = args.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
             module.as_ref().map_or_else(|| format!("{name}<{a}>"), |m| format!("{m}.{name}<{a}>"))
         }
-        TypeExpr::Ptr { is_const: true, inner } => format!("const *{}", fmt_type_expr(inner)),
-        TypeExpr::Ptr { is_const: false, inner } => format!("*{}", fmt_type_expr(inner)),
+        TypeExpr::Ptr { is_const, inner } => format!("{}*{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
         TypeExpr::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
-        TypeExpr::Array { inner, len: ArrayLen::Lit(n) } => format!("{}[{n}]", fmt_type_expr(inner)),
-        TypeExpr::Array { inner, len: ArrayLen::Const(c) } => format!("{}[{c}]", fmt_type_expr(inner)),
-        TypeExpr::Array { inner, len: ArrayLen::Prop(base, prop) } => format!("{}[{base}.{prop}]", fmt_type_expr(inner)),
+        TypeExpr::Array { inner, len } => {
+            let mut base = &**inner; while let TypeExpr::Array { inner, .. } = base { base = inner; }
+            let n = match len { ArrayLen::Lit(n) => n.to_string(), ArrayLen::Const(c) => c.clone(), ArrayLen::Prop(t, p) => format!("{t}.{p}") };
+            if matches!(base, TypeExpr::Named(_) | TypeExpr::Qual(..) | TypeExpr::Generic { .. }) { format!("{}[{n}]", fmt_type_expr(inner)) }
+            else { format!("[{n}]{}", fmt_type_expr(inner)) }
+        }
         TypeExpr::Opt(i) => format!("?{}", fmt_type_expr(i)),
         TypeExpr::FnPtr { params, ret } => {
             let ps = params.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");

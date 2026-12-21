@@ -200,7 +200,8 @@ impl Checker<'_> {
                     self.failed_projection(ctx, it)
                 }
             }
-            Expr::GenericRef { base, type_args } => self.check_generic_ref(arena, ctx, id, *base, type_args, as_callee),
+            Expr::GenericRef { base, type_args } => self.resolve_generic_ref(arena, ctx, id, *base, type_args)
+                .map_or(self.types.error, |fid| self.fn_value(ctx, id, fid, span)),
             Expr::Lambda { params, body } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
         if block && matches!(self.types.get(ty), Ty::Closure { .. }) { self.closure_value(arena, ctx, id); }
@@ -257,17 +258,7 @@ impl Checker<'_> {
                 if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
                 return Some(self.fns[fid.0 as usize].ret);
             }
-            self.record_call(ctx, fid);
-            let feff = self.fns[fid.0 as usize].effective_effects();
-            ctx.used_effects = ctx.used_effects.union(feff);
-            if ctx.report {
-                let sig = &self.fns[fid.0 as usize];
-                if sig.fallible || !sig.errs.is_empty() {
-                    self.diags.error("E116", span, format!("cannot convert fallible function '{}' to function pointer", sig.display_name(&self.types)));
-                }
-                self.expr_res.insert(id, ExprRes::FnVal(fid));
-            }
-            return Some(self.fn_ptr_ty(fid));
+            return Some(self.fn_value(ctx, id, fid, span));
         }
         if let Some(&eid) = self.extern_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);

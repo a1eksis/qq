@@ -23,6 +23,7 @@ impl Checker<'_> {
             Some(ExprRes::Capture(ci, _)) if fl.in_lambda => return fl.cap_env.get(*ci).map_or(0, |v| v.0 | v.1),
             _ => {}
         }
+        if let Some(p) = self.projected_pointer(arena, id, fl) { return self.place_mask(arena, p, fl); }
         match arena.get_expr(id).0 {
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Cast { inner: base, .. } | Expr::AddrOf(base) => self.place_mask(arena, *base, fl),
             Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => self.place_mask(arena, *lhs, fl) | self.place_mask(arena, *rhs, fl),
@@ -409,7 +410,7 @@ impl Checker<'_> {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
             is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
             env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
-            cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], addr_caps: 0, in_lambda: true,
+            cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], record: None, addr_caps: 0, in_lambda: true,
             all_params: fl.all_params, mut_slots: fl.mut_slots, record_vec: fl.record_vec,
             has_alloc: fl.has_alloc, in_trust: fl.in_trust, in_arena_trust: fl.in_arena_trust,
             ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,

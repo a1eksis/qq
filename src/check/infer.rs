@@ -350,7 +350,7 @@ impl Checker<'_> {
         } else if ctx.report && want == self.types.str_ && ty != want && matches!(expr, Expr::FStr(_))
             && matches!(self.types.get(ty), Ty::Struct(s) if self.is_str_buf(*s))
         {
-            self.diags.error("E116", span, "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())");
+            self.diags.error("E116", span, super::fstr::FORMAT_MISMATCH);
         } else {
             self.closure_use(arena, ctx, value, ty, Some(want), param);
             self.check_compat_expr(arena, ctx, value, ty, want, span);

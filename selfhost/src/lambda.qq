@@ -183,60 +183,73 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
  infer.fn_ptr_ty(fc, fid)
 
 intern_tuple(sm *Sema, elems_in Vec<uint>) uint uses alloc mem:
- elems = elems_in
- sb = str.buf_new(); sb.push("__tup$")
- for i..elems.len { if i > 0: sb.push_byte('$'); sb.push_u64(elems[i]) }
- k = sm.ctx.sp.take(&sb)
- sid = sm.tup_map.get(k) ?? NO
+ use elems = elems_in
+ use sb = str.buf_new(); sb.push("__tup$")
+ for i,ty in elems { if i > 0: sb.push_byte('$'); sb.push_u64(ty) }
+ sid = sm.tup_map.get(sb.as_str()) ?? NO
  if sid == NO:
+  k = sm.ctx.sp.dup(sb.as_str())
   fs = sm.sfields.len
-  for i..elems.len: sm.sfields.push(SField{name=pool.join_u(&sm.ctx.sp, "_", i) ty=elems[i]})
+  for i,ty in elems: sm.sfields.push(SField{name=pool.join_u(&sm.ctx.sp, "_", i) ty})
   sid = sm.structs.len
   sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=elems.len align=1 name=k})
   sm.tup_map.set(k, sid)
- // A forward-declared element can change layout while retaining its type ID.
- fs = sm.structs[sid].f_s; off = 0; mal = 1
- for i..elems.len:
-  et = elems[i]; fa = sm.ty_align(et)
-  if fa > mal: mal = fa
-  off = pool.align_u(off, fa)
-  sm.sfields[fs + i].off = off
-  off = safety_util.sat_add_sz(off, sm.ty_size(et))
- elems.close()
- sm.structs[sid].size = pool.align_u(off, mal); sm.structs[sid].align = mal
+ _tuple_layout(sm, sid)
  sm.mk_struct(sid)
 
+_tuple_layout(sm *Sema, sid uint):
+ // A forward-declared element can change layout while retaining its type ID.
+ si = sm.structs[sid]; off = 0; mal = 1
+ for i in si.f_s..si.f_s+si.f_n:
+  et = sm.sfields[i].ty; fa = sm.ty_align(et)
+  if fa > mal: mal = fa
+  off = pool.align_u(off, fa)
+  sm.sfields[i].off = off
+  off = safety_util.sat_add_sz(off, sm.ty_size(et))
+ sm.structs[sid].size = pool.align_u(off, mal); sm.structs[sid].align = mal
+
+_tuple_sid(sm const *Sema, ty uint) uint:
+ if ty == NO || sm.tys[ty].kind != K_STRUCT: return NO
+ sid = sm.tys[ty].a
+ if str.starts_with(sm.structs[sid].name, "__tup$"): sid else: NO
+
 check_tuple_lit(fc *FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem io:
- sm = fc.sm; es = vec.with_cap<uint>(ex.c); ord = vec.with_cap<uint>(ex.c)
- has_et = ein != NO && sm.tys[ein].kind == K_STRUCT && str.starts_with(sm.structs[sm.tys[ein].a].name, "__tup$") && sm.structs[sm.tys[ein].a].f_n == ex.c
+ sm = fc.sm; sid = _tuple_sid(sm, ein)
+ if sid != NO && sm.structs[sid].f_n != ex.c: sid = NO
+ es = vec.with_cap<uint>(if sid == NO: ex.c else: 0)
  for i..ex.c:
   lf = sm.ctx.lfields[ex.b + i]
-  ef = if has_et: sm.sfields[sm.structs[sm.tys[ein].a].f_s + i].ty else: NO
+  ef = if sid == NO: NO else: sm.sfields[sm.structs[sid].f_s + i].ty
   vt = cexpr.check_expr(fc, lf.val, ef)
-  if ef != NO { _=ccall.check_iface_box(fc, lf.val, vt, ef, ex.file, lf.line, lf.col); es.push(ef) }
-  else: es.push(if vt == T_ERR: T_U64 else: vt)
-  ord.push(i)
- st = intern_tuple(sm, es)
- os = sm.push_tids(&ord); sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ord.len; ord.close()
+  if sid == NO: es.push(if vt == T_ERR: T_U64 else: vt)
+  else: _=ccall.check_iface_box(fc, lf.val, vt, ef, ex.file, lf.line, lf.col)
+ st = ein
+ if sid == NO: st = intern_tuple(sm, es)
+ else: _tuple_layout(sm, sid)
+ os = sm.tids.len
+ for i..ex.c: sm.tids.push(i)
+ sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = ex.c
  st
 
 check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
  sm = fc.sm; vt = cexpr.check_expr(fc, st.c, NO)
  sm.sinfo[sid].var_ty = vt; sm.sinfo[sid].var_id = NO; sm.sinfo[sid].extra = 0; sm.sinfo[sid].var2_id = 0; sm.sinfo[sid].is_new = false
  if vt == T_ERR || vt == NO: return
- t = sm.tys[vt]
- if t.kind != K_STRUCT || !str.starts_with(sm.structs[t.a].name, "__tup$"):
+ rec = _tuple_sid(sm, vt)
+ if rec == NO:
   if fc.report { msg = trust { pool.join3(&sm.ctx.sp, "cannot unpack non-tuple value of type '", sm.fmt_ty(vt), "'") }; err_code(sm.ctx, "E116", st.file, st.line, st.col, msg) }
   return
- si = sm.structs[t.a]
+ si = sm.structs[rec]
  if si.f_n != st.b:
   if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "tuple unpack arity mismatch")
   return
- lids = vec.with_cap<uint>(st.b); nmask = 0
+ ls = sm.tids.len; nmask = 0
+ ts = ls + st.b + ((st.b - 1) >> 6)
+ sm.tids.grow_zeros(ts)
  for i..st.b:
-  nm = sm.ctx.strs[st.a + i]; ft = sm.sfields[si.f_s + i].ty
-  if nm == "_": lids.push(NO)
-  else:
+  nm = sm.ctx.strs[st.a + i]; lid = NO
+  if nm != "_":
+   ft = sm.sfields[si.f_s + i].ty
    idx = fc.lookup(nm)
    ci = if idx == NO && nm == "self" && fc.cap_n > 0: closure.lookup_capture(fc, nm) else: NO
    if idx != NO:
@@ -245,15 +258,24 @@ check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
     if fc.report && ft != T_ERR && sv.ty != T_ERR && !sm.can_widen(ft, sv.ty):
      msg = trust { p1 = pool.join3(&sm.ctx.sp, "type mismatch: expected '", sm.fmt_ty(sv.ty), "', got '"); pool.join3(&sm.ctx.sp, p1, sm.fmt_ty(ft), "'") }
      err_code(sm.ctx, "E116", st.file, st.line, st.col, msg)
-    lids.push(sv.lid)
+    elif fc.report && !sv.is_const && safety.array_view(sm,ft,sv.ty):
+     err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot unpack an array into view '", nm, "' (bind the array first)"))
+    lid = sv.lid
+    if sv.ty != ft:
+     if sm.tids.len == ts:
+      for j..st.b: sm.tids.push(sm.sfields[si.f_s + j].ty)
+     sm.tids[ts + i] = sv.ty
    elif (fc.recv != NO && nm == "self") || (ci != NO && sm.caps[fc.cap_s + ci].is_self):
     if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "cannot assign to immutable binding 'self'")
-    lids.push(NO)
    else:
-    lid = fc.define(nm, ft); lids.push(lid)
+    lid = fc.define(nm, ft)
+    sm.sinfo[sid].is_new = true
     if i < 64: nmask |= 1 << i
- ls = sm.push_tids(&lids); lids.close()
- sm.sinfo[sid].var_id = ls; sm.sinfo[sid].extra = st.b; sm.sinfo[sid].var2_id = nmask; sm.sinfo[sid].is_new = nmask != 0
+    else: sm.tids[ls + st.b + (i >> 6) - 1] |= 1 << (i & 63)
+  sm.tids[ls + i] = lid
+ assert(sm.tids.len == ts || sm.tids.len == ts + st.b)
+ sm.sinfo[sid].flag = sm.tids.len > ts
+ sm.sinfo[sid].var_id = ls; sm.sinfo[sid].extra = st.b; sm.sinfo[sid].var2_id = nmask
 
 check_opt_try(fc *FnCtx, id uint, ex Expr, it uint) uint uses alloc mem io:
  sm = fc.sm

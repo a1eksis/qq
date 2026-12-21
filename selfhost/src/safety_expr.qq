@@ -6,9 +6,9 @@ lazy_expr(sc *SCtx, eid uint, st *State, dest byte) bool uses alloc mem io:
  if !bs.diverged: _=state_union_chg(st, &bs)
  safety_defer.state_put(sc, bs); r
 
-_safety_operand(sc *SCtx, id uint, st *State, later bool) bool uses alloc mem io:
+_safety_operand(sc *SCtx, id uint, st *State, later bool, transient bool=false) bool uses alloc mem io:
  sm = sc.sm
- if !later || !sc.sum.is_owning_expr(sm, id): return safety_expr(sc, id, st, drop_live.DEST_MOVE)
+ if !later || !sc.sum.is_owning_expr(sm, id): return safety_expr(sc, id, st, drop_live.DEST_MOVE, false, transient)
  src = safety_util.peel_casts(sm.ctx, id); sk = sm.ctx.exprs[src].kind
  if sk == EK_IDENT { pa = sc.dl.arg_eid; sc.dl.arg_eid = src; r = safety_expr(sc, id, st, drop_live.DEST_MOVE); sc.dl.arg_eid = pa; return r }
  r = safety_expr(sc, id, st, drop_live.DEST_MOVE)
@@ -16,10 +16,20 @@ _safety_operand(sc *SCtx, id uint, st *State, later bool) bool uses alloc mem io
   sc.cleanups.push(Cleanup{kind=CK_PENDING cid=id bind_vid=NO sid=NO in_trust=sc.in_trust})
  r
 
-safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool uses alloc mem io:
+// Views of inline array results borrow the caller's frame, even through a field.
+_array_call_storage(sm *Sema, id uint) bool uses alloc:
+ ty=sm.einfo[id].ty
+ if ty==NO || sm.tys[ty].kind!=K_ARRAY || safety_util.is_escape_ty0(sm,ty): return false
+ root=bk_util.rval_root(sm,id)
+ root!=NO && sm.ctx.exprs[root].kind==EK_CALL
+
+safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, transient bool=false) bool uses alloc mem io:
  if id == NO: return false
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
  if k <= EK_NONE: return false
+ if sm.einfo[id].array_slot==bk_util.ARRAY_LOCAL: safety_projection.place(sc,id)
+ if k==EK_FIELD && sm.einfo[id].rk==RK_SLICE_LEN: safety_projection.array_arg(sm,ex.a)
+ if k==EK_FIELD && sm.einfo[id].rk==RK_SLICE_PTR && sm.einfo[id].r1!=0: safety_projection.place(sc,ex.a)
  if drop_live.dest_discards(dest) && sc.sum.is_owning_expr(sm, id) && (drop_live.produces_owner(sm, id) || (dest == drop_live.DEST_DISC && safety_util.is_local_expr(sm, id))):
   safety_pointee.check_temp(sc,st,id)
   drop_live.note_temp(sc,id,sc.in_trust,true)
@@ -82,7 +92,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   if !done: be = safety_expr(sc, ea, st, drop_live.DEST_READ, true)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
   if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
-  esc = (be && (is_ptr_f || (itf & 1) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && local_root_vid(sm, id) != NO)
+  esc = (be && (is_ptr_f || (itf & 1) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || _array_call_storage(sm,id)))
   if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
   return esc
  dfe = 0
@@ -100,12 +110,14 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
   if offset && sm.einfo[eb].ty!=NO && sm.is_ptr(sm.einfo[eb].ty): re=safety.check_index_arg(sc,eb,ec,st)
   elif ctx.exprs[ec].kind>EK_NONE: re=if op in BO_LAND,BO_LOR: lazy_expr(sc,ec,st,d) else: safety_expr(sc,ec,st,d)
   esc = offset && (le || re)
- elif k==EK_CALL: esc=_safety_call(sc,id,st)
+ elif k==EK_CALL: esc=_safety_call(sc,id,st,!transient && !drop_live.dest_discards(dest)) || _array_call_storage(sm,id)
  elif k == EK_ADDROF:
   if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea, ex.file, ex.line, ex.col)
   esc = safety.safety_place(sc, ea, st)
  elif k == EK_INDEX:
-  drop_projection.plan_projection(sc, id, ea, dest); be = safety_expr(sc, ea, st, drop_live.DEST_READ)
+  // A scalar read only borrows its base until indexing. Address-taking uses safety_place.
+  scalar = !projected && dest!=drop_live.DEST_PLACE && sm.einfo[id].ty<=T_F64
+  drop_projection.plan_projection(sc, id, ea, dest); be = safety_expr(sc, ea, st, drop_live.DEST_READ, false, scalar)
   _=safety.check_index_arg(sc, ea, eb, st)
   if st.cpaths.len > 0:
    ip = safety_borrow.extract_var_path(sc, id)
@@ -114,10 +126,10 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
     emit_e123(sc, id, fi, ln, col, msg)
   id_ty = sm.einfo[id].ty; itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
   if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
-  esc = be && (itf & 1) != 0
+  esc = be && (itf & 1) != 0 || _array_call_storage(sm,id)
  elif k == EK_CAST:
   t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): drop_live.dest_nested(dest) else: drop_live.dest_value(dest)
-  esc = safety_expr(sc, eb, st, nx)
+  esc = safety_expr(sc, eb, st, nx, false, transient)
   if !esc && ctx.exprs[eb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
  elif k == EK_TRY:
@@ -144,7 +156,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
     if fk < si.f_n: esc = safety_projection.stored_escape(sm, lv, sm.sfields[si.f_s + fk].ty, escapes)
   drop_live.end_late(sc, id, pm, cm, st)
  elif k == EK_SLICE:
-  esc = safety_expr(sc, ea, st, drop_live.DEST_READ)
+  esc = safety_expr(sc, ea, st, drop_live.DEST_READ, false, transient)
   if !esc:
    bt = sm.einfo[ea].ty
    if sm.vec_buf_elem(bt) != NO:
@@ -188,7 +200,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false) bool 
 
 _dangling(sc *SCtx,id uint) uses alloc mem io:
  e=sc.sm.ctx.exprs[id]
- emit_e122(sc,e.file,e.line,e.col,"cannot return reference/slice to local stack variable (dangling pointer)")
+ emit_e122(sc,e.file,e.line,e.col,"cannot return a reference or view of local or temporary storage (dangling pointer)")
 
 can_skip_e130(sm *Sema, id uint) bool:
  cur = id; d = 0
@@ -271,9 +283,8 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
 
 _ae_at(am uint, aes *Vec<byte>, i uint) bool: if i < 64: (am & (1 << i)) != 0 else: aes[i] != 0
 
-_taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
+_taint_mut_args(sc *SCtx, id, fid, rv, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
  sm = sc.sm; f_pn = sm.fns[fid].par_n
- if !sc.sum.stores.has(fid) && f_pn < 64: return
  ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
  for ai..eival:
   pi = safety_util.arg_to_param(sm, id, ai)
@@ -282,6 +293,8 @@ _taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) 
    if (pt.kind in K_SLICE,K_PTR) && !pt.flag && safety_util.can_store_escape(sm,pty):
     arg=ctx.cargs[ed+ai].val; pl=if pt.kind==K_SLICE: safety_alias.store_base(ctx,arg) else: _unwrap_addr(ctx,arg)
     pvid = local_root_vid(sm, pl)
+    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
+     safety_pointer.retain_arg(sc,st,id,pl,pvid,rv,om+eival)
     for j..eival:
      if j == ai: continue
      pj = safety_util.arg_to_param(sm, id, j)
@@ -290,41 +303,59 @@ _taint_mut_args(sc *SCtx, id, fid, am uint, aes *Vec<byte>, om uint, st *State) 
        safety_borrow.taint_escape_target(sc,st,pl,fi,ln,col)
       if om+j<sc.c_obn.len: safety_pointer.retain_arg(sc,st,id,pl,pvid,ctx.cargs[ed+j].val,om+j)
 
-_safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
+_safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]
  ea = ex.a; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col
  if !sc.skip_send: safety_borrow.check_chan_send(sc, sm.einfo[id].ty, fi, ln, col)
  ce = &ctx.exprs[ea]; ck = ce.kind; ce_a = ce.a; cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
  if !sc.skip_send && (rk == RK_FN || rk == RK_METHOD): lambda.check_par_call_send(sc, r1, fi, ln, col)
+ if rk==RK_METHOD && r2==0: safety_projection.place(sc,ce_a)
  if rk == RK_METHOD && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
   if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, ce_a, r1, fi, ln, col, true)
-  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close"); return false
+  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close")
+  if r2==0 && sm.fns[r1].par_n==0: drop_field.note_param_close(sc,st,ce_a)
+  return false
  if rk == RK_IFACE_CALL && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
   safety.close_target(sc, id, ce_a, fi, ln, col, st, "close"); return false
  if rk == RK_BUILTIN:
   if r1 == BI_FREE && eival == 1 { safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "free"); return false }
   if r1 == BI_REALLOC && eival == 2 { _=safety_expr(sc, ctx.cargs[ed + 1].val, st, drop_live.DEST_READ); safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "realloc"); return false }
-  if r1 == BI_DROP_VAL && eival == 1 { if r2 != NO { safety.close_target(sc, id, ctx.cargs[ed].val, fi, ln, col, st, "close") } else { _=safety_expr(sc, ctx.cargs[ed].val, st, drop_live.DEST_READ) }; return false }
+  if r1 == BI_DROP_VAL && eival == 1:
+   arg=ctx.cargs[ed].val
+   if r2!=NO:
+    safety.close_target(sc,id,arg,fi,ln,col,st,"close")
+    drop_field.note_param_close(sc,st,arg)
+   else: _=safety_expr(sc,arg,st,drop_live.DEST_READ)
+   return false
   if r1 == BI_SIZEOF || r1 == BI_ALIGNOF: return false
  if rk == RK_CONST: return false
  safety_alias.check_call_aliasing(sc, id, st); safety_index.check_const_call_args(sc, id, ea, rk, r1, r2, ed, eival)
+ transient=rk==RK_FN && eival>0 && safety_projection.transient(sc,r1)
  pending_recv = rk == RK_METHOD && r2 == 0 && drop_projection.plan_receiver(sc, r1, ce_a, id)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
  fp = eival > 1 && cei.ty != NO && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE)
  need_own = eival > 0 && (rk == RK_IFACE_CALL || fp || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
+ // Row zero stores into self. Later rows describe writes to output arguments.
+ outputs = need_own && (rk in RK_METHOD,RK_FN) && (sc.sum.stores.spans[r1].n > 1 || sm.fns[r1].par_n >= 64)
  big_a = eival > 64; am = 0; aes = if big_a: vec.with_cap<byte>(eival) else: vec.new<byte>()
  bpm = sc.c_bp.len; apm = sc.c_ap.len; om = sc.c_obs.len
  any_esc = false; cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
  for ai..eival:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE && !big_a && !need_own: continue
+  if transient: safety_projection.array_arg(sm,av)
+  if ak==EK_ADDROF && rk==RK_FN: drop_projection.plan_arg_address(sc,r1,safety_util.arg_to_param(sm,id,ai),ctx.exprs[av].a)
   if ak == EK_CALL && sm.einfo[av].ty == T_STR: drop_projection.plan_arg_view(sc, id, ai, av)
-  ae = if ak <= EK_NONE: false else: _safety_operand(sc, av, st, ai + 1 < eival)
+  ae = if ak <= EK_NONE: false else: _safety_operand(sc, av, st, ai + 1 < eival, transient)
+  if ae && _array_call_storage(sm,av):
+   pt=safety_alias.param_type(sm,ea,safety_util.arg_to_param(sm,id,ai))
+   ae=safety_projection.stored_escape(sm,av,pt,ae)
   if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }
   if big_a: aes.push(if ae: 1 else: 0)
   if need_own: _save_owners(sc,st,av)
- if need_own && rk==RK_IFACE_CALL: _save_owners(sc,st,ce_a)
+ // Snapshot the receiver's inputs after the explicit operands, before any stores.
+ if (need_own && rk == RK_IFACE_CALL) || (outputs && rk == RK_METHOD && r2 == 0): _save_owners(sc,st,ce_a)
  drop_live.end_late(sc, id, pm, cm, st)
  if pending_recv: drop_projection.check_receiver_args(sc, id)
  key = id | (1 << 30); ret = false
@@ -339,6 +370,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
    if rv != NO && (need_rl || (can_st && need_own)): rvid = local_root_vid(sm, rv)
    recv_is_local = resc
    if rv != NO:
+    safety_projection.receiver(sc,id,rv,fid,keep_result)
     if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, rv, fid, fi, ln, col, false)
     if need_rl:
      if !recv_is_local:
@@ -359,7 +391,8 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
      elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv,fi,ln,col)
    elif sc.self_vid != NO && sc.sum.mut_self[fid] != 0:
     safety_field.invalidate_param_views(st,NO,fi,ln,col)
-    invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col)
+    index=if sc.iter_own.len>0 && sc.idx_own.len==sc.idx_base: safety_loop.forwarded(sm,NO,key) else: 0
+    invalidate_owner(sc, st, sc.self_vid, NO, key, fi, ln, col, index=index)
     if sc.sum.arena_mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || (sc.sum.backing_mut[fid]&1)!=0: invalidate_arena_owner(st, sc.self_vid, fi, ln, col)
    if (fm & 1) != 0 && recv_is_local:
     ret=resc || rv==NO || !safety_cursor.input_view(sc,st,rv,fid,rvid)
@@ -384,7 +417,7 @@ _safety_call(sc *SCtx, id uint, st *State) bool uses alloc mem io:
       if ae: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
       if need_own: safety_pointer.retain_arg(sc,st,id,rv,rvid,av,om+ai)
      if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
-   _taint_mut_args(sc, id, fid, am, &aes, om, st)
+   if outputs: _taint_mut_args(sc, id, fid, rv, am, &aes, om, st)
  elif rk == RK_IFACE_CALL:
   ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
  elif rk == RK_BUILTIN:

@@ -3,12 +3,17 @@
 import std/vec
 
 POLL_IN=1; POLL_OUT=2; POLL_ERR=4; POLL_HUP=8
+/// Default total budget for exact reads and full writes; it also bounds idle time within each operation.
+const DEFAULT_IO_TIMEOUT_MS=30_000
+/// Largest caller-selected network phase budget (24 hours).
+const MAX_IO_TIMEOUT_MS=86_400_000
+const _UMAX=0xffff_ffff_ffff_ffff
 
 _has_nul(s str) bool:
  for c in s: if c==0: return true
  false
 
-struct TcpStream: fd int
+struct TcpStream: fd int; nonblock bool
 
 /// Opens a TCP stream with no explicit handshake timeout.
 connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false,0)?
@@ -38,14 +43,8 @@ TcpStream.read(buf *byte,n uint) uint!net uses io mem:
 /// Reads up to buf.len bytes. Zero means EOF or an empty buffer.
 TcpStream.read_into(buf bytes) uint!net uses io: trust { read(buf.ptr,buf.len)? }
 
-/// Fills the buffer or fails with `eof` if the peer closes early.
-TcpStream.read_exact(buf bytes)!net|eof uses io:
- fd>=0 else net
- off=0
- while off<buf.len:
-  r=read_into(buf[off..])?
-  if r==0: fail eof
-  off+=r
+/// Fills the buffer under the default 30-second deadline, or fails with `eof` on an early close.
+TcpStream.read_exact(buf bytes)!net|eof uses io net: read_exact_timeout(buf,DEFAULT_IO_TIMEOUT_MS)?
 
 /// Writes up to `n` bytes and returns the count, which can be short.
 TcpStream.write(buf const *byte,n uint) uint!net uses io mem:
@@ -55,37 +54,25 @@ TcpStream.write(buf const *byte,n uint) uint!net uses io mem:
  r>=0&&(r as uint)<=n else net
  r as uint
 
-/// Retries short writes until all `n` bytes are sent or the stream stops making progress.
-TcpStream.write_all(buf const *byte,n uint)!net uses io mem:
- fd>=0 else net
- off=0
- while off<n:
-  w=write(((buf as uint)+off) as const *byte,n-off)?
-  w>0 else net
-  off+=w
+/// Sends all `n` bytes under the default 30-second deadline.
+TcpStream.write_all(buf const *byte,n uint)!net uses io mem net: write_all_timeout(buf,n,DEFAULT_IO_TIMEOUT_MS)?
 
 _clamp_ms(ms int) int: if ms<0: -1 elif ms>0x7fff_ffff: 0x7fff_ffff else: ms
 
 /// Writes a non-empty prefix of `s`, returning bytes written.
 TcpStream.write_some(s str) uint!net uses io: trust { write(s.ptr,s.len)? }
 
-/// Sends the full string and returns its byte length.
-TcpStream.write_str(s str) uint!net uses io:
- fd>=0 else net
- off=0
- while off<s.len:
-  w=write_some(s[off..])?
-  w>0 else net
-  off+=w
- s.len
+/// Sends the full string under the default 30-second deadline and returns its byte length.
+TcpStream.write_str(s str) uint!net uses io net: write_str_timeout(s,DEFAULT_IO_TIMEOUT_MS)?
 
 /// Sends the entire buffer and returns its byte length.
-TcpStream.write_bytes(buf bytes) uint!net uses io: write_str(buf as str)?
+TcpStream.write_bytes(buf bytes) uint!net uses io net: write_str(buf as str)?
 
 /// Enables or disables nonblocking I/O on the stream.
 TcpStream.set_nonblock(nb bool)!net uses net:
  fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
+ nonblock=nb
 
 /// Polls this stream for `events` up to `timeout_ms` ms, returning the revents bitmask (0 on timeout).
 TcpStream.poll_events(events uint,timeout_ms int) uint!net uses net:
@@ -100,9 +87,95 @@ TcpStream.poll_read(timeout_ms int) bool uses net:
  rev=poll_events(POLL_IN,timeout_ms) !net: return false
  (rev&(POLL_IN|POLL_HUP|POLL_ERR))!=0
 
+/// Returns a monotonic absolute deadline for a bounded network phase.
+deadline_after(timeout_ms int) uint!net uses io:
+ 1<=timeout_ms<=MAX_IO_TIMEOUT_MS else net
+ span=(timeout_ms as uint)*1_000_000; now=clock_ns()
+ if span>_UMAX-now: _UMAX else: now+span
+
+/// Returns the rounded-up milliseconds left before `deadline_ns`, or zero after expiry.
+deadline_remaining(deadline_ns uint) int uses io:
+ now=clock_ns()
+ if now>=deadline_ns: return 0
+ diff=deadline_ns-now; ms=(diff-1)/1_000_000+1
+ (if ms>0x7fff_ffff: 0x7fff_ffff else: ms) as int
+
+/// Reads once before an absolute deadline. Deadline or I/O failure closes the stream.
+TcpStream.read_into_deadline(buf bytes,deadline_ns uint) uint!net uses io net:
+ fd>=0 else net
+ if buf.len==0: return 0
+ restore=!nonblock
+ if restore: set_nonblock(true) !net { close(); fail net }
+ retries=0
+ while true:
+  rm=deadline_remaining(deadline_ns); if rm==0 { close(); fail net }
+  rv=poll_events(POLL_IN,rm) !net { close(); fail net }
+  if rv==0 { close(); fail net }
+  r=read_into(buf) !net {
+   retries+=1; if (rv&(POLL_ERR|POLL_HUP))!=0||retries>16 { close(); fail net }
+   continue
+  }
+  if restore: set_nonblock(false) !net { close(); fail net }
+  return r
+ 0
+
+/// Fills `buf` before one absolute deadline; timeout closes the stream, preventing partial-record reuse.
+TcpStream.read_exact_deadline(buf bytes,deadline_ns uint)!net|eof uses io net:
+ fd>=0 else net
+ off=0
+ while off<buf.len:
+  r=read_into_deadline(buf[off..],deadline_ns)?
+  if r==0: fail eof
+  off+=r
+
+/// Fills `buf` within `timeout_ms` using one operation-wide deadline.
+TcpStream.read_exact_timeout(buf bytes,timeout_ms int)!net|eof uses io net:
+ dl=deadline_after(timeout_ms)?; read_exact_deadline(buf,dl)?
+
+/// Sends `s` before one absolute deadline. Deadline or I/O failure closes the stream.
+TcpStream.write_str_deadline(s str,deadline_ns uint) uint!net uses io net:
+ fd>=0 else net
+ if s.len==0: return 0
+ restore=!nonblock
+ if restore: set_nonblock(true) !net { close(); fail net }
+ off=0; retries=0
+ while off<s.len:
+  rm=deadline_remaining(deadline_ns); if rm==0 { close(); fail net }
+  rv=poll_events(POLL_OUT,rm) !net { close(); fail net }
+  if rv==0||(rv&(POLL_ERR|POLL_HUP))!=0 { close(); fail net }
+  w=write_some(s[off..]) !net { retries+=1; if retries>16 { close(); fail net }; continue }
+  if w==0 { close(); fail net }
+  off+=w; retries=0
+ if restore: set_nonblock(false) !net { close(); fail net }
+ s.len
+
+/// Sends `s` within `timeout_ms` using one operation-wide deadline.
+TcpStream.write_str_timeout(s str,timeout_ms int) uint!net uses io net:
+ dl=deadline_after(timeout_ms)?; write_str_deadline(s,dl)?
+
+/// Sends `n` bytes before one absolute deadline.
+TcpStream.write_all_deadline(buf const *byte,n uint,deadline_ns uint)!net uses io mem net:
+ fd>=0 else net
+ if n==0: return
+ restore=!nonblock
+ if restore: set_nonblock(true) !net { close(); fail net }
+ off=0; retries=0
+ while off<n:
+  rm=deadline_remaining(deadline_ns); if rm==0 { close(); fail net }
+  rv=poll_events(POLL_OUT,rm) !net { close(); fail net }
+  if rv==0||(rv&(POLL_ERR|POLL_HUP))!=0 { close(); fail net }
+  w=write(((buf as uint)+off) as const *byte,n-off) !net { retries+=1; if retries>16 { close(); fail net }; continue }
+  if w==0 { close(); fail net }
+  off+=w; retries=0
+ if restore: set_nonblock(false) !net { close(); fail net }
+
+/// Sends `n` bytes within `timeout_ms` using one operation-wide deadline.
+TcpStream.write_all_timeout(buf const *byte,n uint,timeout_ms int)!net uses io mem net:
+ dl=deadline_after(timeout_ms)?; write_all_deadline(buf,n,dl)?
+
 /// Closes the stream once and marks its descriptor invalid.
 TcpStream.close() uses io:
- if fd>=0 { _=close_fd(fd as uint); fd=-1 }
+ if fd>=0 { _=close_fd(fd as uint); fd=-1 }; nonblock=false
 
 struct TcpListener: fd int
 
@@ -189,6 +262,9 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  assert(pl.wait(0)?==0&&pl.revents(31)==0)
  pl.add(s.fd,POLL_IN); assert(pl.wait(0)?==1&&(pl.revents(32)&POLL_IN)!=0)
  s.read_exact(buf[..])?; assert(buf[..] as str=="hello"&&c.write_str("ab")?==2)
+ dl=deadline_after(1000)?; assert(c.write_str_deadline("cd",dl)?==2)
+ bounded byte[4]; s.read_exact_deadline(bounded[..],dl)?; assert(bounded[..] as str=="abcd"&&!c.nonblock&&!s.nonblock)
+ bad_dl=false; _=deadline_after(0) !net { bad_dl=true; 0 }; assert(bad_dl)
  assert(fd_set_nonblock(-1,true)<0)
  c.set_nonblock(true)?; c.set_nonblock(false)?; ln.set_nonblock(true)?; c.close(); ln.close()
  e=false; s.read_exact(buf[..]) !eof: e=true !net: assert(false)

@@ -404,6 +404,7 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  assert(is_safe_rel_path("a/b.txt")&&is_safe_rel_path("./pkg/hi.txt")&&is_safe_rel_path("pkg/")&&is_safe_rel_path("a/..b"))
  assert(!is_safe_rel_path("")&&!is_safe_rel_path("/")&&!is_safe_rel_path(".")&&!is_safe_rel_path("./"))
  assert(!is_safe_rel_path("..")&&!is_safe_rel_path("../a")&&!is_safe_rel_path("a/../b")&&!is_safe_rel_path("a/.."))
+ assert(!is_safe_rel_path("a/.. /b")&&!is_safe_rel_path("a/. /b")&&!is_safe_rel_path("a/x./b")&&!is_safe_rel_path("a/x ")&&!is_safe_rel_path("a/x./"))
  assert(!is_safe_rel_path("/etc/passwd")&&!is_safe_rel_path("\\a")&&!is_safe_rel_path("a\\b")&&!is_safe_rel_path("C:a")&&!is_safe_rel_path("a//b"))
  nul byte[3] = ['a',0,'b']; assert(!is_safe_rel_path(nul[..] as str))
  // PAX metadata skip + PAX path override + ustar prefix + v7 typeflag 0.
@@ -424,8 +425,11 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  b0.clear(); _raw_tar(&b0,"h","",'1',0o644,""); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"././@LongLink","",'L',0,"a/b.txt"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"../evil","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ for unsafe in ["a/.. /b","a/. /b","a/x./b","a/x ","a/x./"]:
+  b0.clear(); _raw_tar(&b0,unsafe,"",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"d/","",'5',0o755,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
+ b0.clear(); _raw_tar(&b0,"p","",'x',0,"16 path=a/.. /b\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"17 linkpath=/etc\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"13 size=9999\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"99 badpax\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)

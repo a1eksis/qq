@@ -188,7 +188,8 @@ clean(p str) str.Buf uses alloc: norm(p)
 
 /// Returns true iff `p` is a safe relative path (rejects empty, leading `/` or `\`,
 /// `\`, NUL, `\r`, `\n`, `:`, empty inner `//`, any `..` segment, depth > 64,
-/// and paths containing only `.` segments).
+/// components ending in a space or dot (except `.`), and paths containing only
+/// `.` segments).
 is_safe_rel(p str) bool:
  if p.len==0||p[0]=='/'||p[0]=='\\': return false
  n=if p[p.len-1]=='/': p.len-1 else: p.len
@@ -201,6 +202,8 @@ is_safe_rel(p str) bool:
   slen=i-s; segs++
   if slen==0||segs>64: return false
   if slen==2&&s+1<n&&p[s]=='.'&&p[s+1]=='.': return false
+  // Ordinary Win32 paths trim these suffixes, which can turn `.. ` into `..`.
+  if (p[i-1]=='.'||p[i-1]==' ')&&(slen!=1||p[s]!='.'): return false
   if slen!=1||(s<n&&p[s]!='.'): has_real=true
   if i<n: i++
  has_real
@@ -222,6 +225,7 @@ test "path helpers, norm, and is_safe_rel":
  assert(is_safe_rel("a/b.qq")&&is_safe_rel("./pkg/x")&&is_safe_rel("dir/")&&is_safe_rel("a/..b"))
  assert(!is_safe_rel("")&&!is_safe_rel("/")&&!is_safe_rel(".")&&!is_safe_rel("./"))
  assert(!is_safe_rel("../a")&&!is_safe_rel("a/../b")&&!is_safe_rel("a/..")&&!is_safe_rel("a//b")&&!is_safe_rel("dir//"))
+ assert(!is_safe_rel("a/.. /b")&&!is_safe_rel("a/. /b")&&!is_safe_rel("a/x./b")&&!is_safe_rel("a/x ")&&!is_safe_rel("a/..."))
  assert(!is_safe_rel("a\\b")&&!is_safe_rel("C:x")&&!is_safe_rel("a\nb")&&!is_safe_rel("a\rb"))
  nul byte[3] = ['a',0,'b']
  assert(!is_safe_rel(nul[..] as str))
@@ -249,7 +253,7 @@ test "path helpers, norm, and is_safe_rel":
  for n in [28,70]:
   src=str.repeat("ab/../cd/",n); want=str.repeat("/cd",n)
   got=clean(src.as_str()); assert(got.as_str()==want.as_str()[1..])
- assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././")&&is_safe_rel("a/..."))
+ assert(ext(".")==""&&ext("a/..")==""&&ext("a/b.qq/")==".qq"&&stem(".")=="."&&stem("a/..")==".."&&!is_safe_rel("./.")&&!is_safe_rel("././"))
 
 test "staging directories and recursive removal targets":
  name="name\\"

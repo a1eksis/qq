@@ -33,6 +33,8 @@ The [full program](bench/links/links.qq) reads a file or URL, extracts links and
 | [Go](bench/links/links.go) | 279 | 2,013 | 7.33 µs |
 | [Python](bench/links/links.py) | 135 | 1,036 | 120.96 µs |
 
+The libraries make a difference here. qq uses [std/html](std/html.qq) and Python uses `html.parser`. Go and Rust scan the tags themselves. The Rust example also handles HTTP over TCP without external crates. [Compare three other programs](bench/apps/).
+
 We ran each program on the same 995-byte page in memory. Times are medians of seven batches on Apple Silicon with qq 0.8.10. We counted whole files with `o200k_base`, including qq’s two tests. [File and HTTP timings, sources and method](bench/links/README.md#qq-0810).
 
 ## Try it

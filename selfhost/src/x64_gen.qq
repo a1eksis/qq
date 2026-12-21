@@ -349,15 +349,22 @@ _alloc_locals(g *XGen) uses alloc:
   for k..ids.len { id = ids[k]; ty = g.loc_ty[id]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty); lo = if tier == 1: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[id] = lo }
  g.tcur = pool.align_u(g.tcur, 8); if g.tcur > g.tmax: g.tmax = g.tcur
 
+// Inlining must use the same decision as emission, or it sees the -2 fallback body.
+is_run_proc_stderr(g *XGen, f *FnInfo) bool:
+ if f.ret != T_I64 || f.par_n != 3 || f.name != "_run_proc_stderr" || f.recv != ast.NO || f.fallible || g.is_raw: return false
+ sm = g.sm
+ if f.req_n != 0 || f.ens_n != 0 || !safety_util.is_std_mod(sm.ctx, f.module): return false
+ file = sm.ctx.mods[f.module].file
+ if file >= sm.ctx.files.len || c_hdr.path_base(sm.ctx.files[file].path) != "os.qq": return false
+ p = sm.fparams[f.par_s].ty
+ sm.is_ptr(p) && !sm.is_const_ptr(p) && sm.tys[p].a == T_U64 && sm.fparams[f.par_s + 1].ty == p && sm.fparams[f.par_s + 2].ty == T_U64
+
 _emit_fn(g *XGen, fid uint):
  f = g.sm.fns[fid]
- // Tail-call the runtime with stderr redirection only for the trusted std/os helper.
- if !g.is_raw && f.name == "_run_proc_stderr" && f.recv == ast.NO && f.par_n == 3 && f.ret == T_I64 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && safety_util.is_std_mod(g.sm.ctx, f.module):
-  p = g.sm.fparams[f.par_s].ty; file = g.sm.ctx.mods[f.module].file
-  if file < g.sm.ctx.files.len && c_hdr.path_base(g.sm.ctx.files[file].path) == "os.qq" && g.sm.is_ptr(p) && !g.sm.is_const_ptr(p) && g.sm.tys[p].a == T_U64 && g.sm.fparams[f.par_s + 1].ty == p && g.sm.fparams[f.par_s + 2].ty == T_U64:
-   g.a.mov_ri64(arg_reg(g.is_win, 3), 1)
-   g.rt_used |= 1 << RT_RUN_PROC
-   j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_RUN_PROC); return
+ if is_run_proc_stderr(g, &f):
+  g.a.mov_ri64(arg_reg(g.is_win, 3), 1)
+  g.rt_used |= 1 << RT_RUN_PROC
+  j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_RUN_PROC); return
  g.cur_fn = fid; g.tco_pos = ast.NO; g.tco_acc_reg = 0; g.inl_depth = 0; g.hc_n = 0; g.lp_bregs = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.ret_jmps.clear()
  if x64_tco.try_emit_shrinkwrap(g, fid): return
  x64_reg.plan_fn(g, fid)

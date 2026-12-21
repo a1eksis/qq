@@ -7,7 +7,9 @@ python3 bench/links.py
 python3 bench/links.py --runs 7 --live
 ```
 
-The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. It requires curl for public HTTPS fetches. The loopback measurement uses `std/http` directly.
+The qq app uses the borrowed tag and attribute views in `std/html`, a reusable buffer for decoded text, and `http.get_url` for HTTPS input. The loopback measurement uses `std/http` directly. All four programs use curl for public HTTPS fetches.
+
+The source counts include every mode, even when we only time parsing and JSON output. Python uses `html.parser`. Go scans tags and uses `encoding/json` and `net/http`. The Rust file includes its own tag scanner, JSON escaping and loopback HTTP over TCP because it uses no external crates. We count application code only.
 
 The first command stays on your machine. It builds the [qq](links.qq), [Rust](links.rs) and [Go](links.go) examples in a temporary directory and runs them alongside [Python](links.py). All four must match [the expected JSON](fixture.json) for [the sample page](fixture.html). The optional `--live` check downloads `https://example.com/` once with curl and sends the same HTML through all four loopback servers. A page with no links or controls gives two empty arrays.
 

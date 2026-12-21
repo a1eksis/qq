@@ -140,19 +140,23 @@ _quote_arg(a *Asm) uint:
  p
 
 // Win64 stack slots after CreateProcessA's ten arguments.
-_START = 80; _INFO = 192; _CMD = 216; _END = 224; _IDX = 232; _EXIT = 240
+_START = 80; _INFO = 192; _CMD = 216; _END = 224; _IDX = 232; _EXIT = 240; _HANDLES = 248
 _STDIN = _START+80; _STDOUT = _START+88; _STDERR = _START+96; _ATTR = _START+104
 
-// Only the copies are inheritable. Never pass INVALID_HANDLE_VALUE as a process pseudo-handle.
+// A headless parent can lack any stream. RBX counts bytes of successfully duplicated handles.
 _dup_std(a *Asm, imps *Vec<str>, id, off uint) uint:
  a.mov_ri64(RCX, id); k32(a, imps, "GetStdHandle")
- a.add_i(RAX, 1); bad = a.jcc_rel32(CC_E); a.sub_i(RAX, 1)
- a.mov_ri64(RCX, U64_MAX); a.mov_rr(RDX, RAX); a.mov_rr(R8, RCX); a.lea(R9, RSP, off as int)
+ a.mov_rr(RDX, RAX); a.add_i(RAX, 1); a.cmp_i(RAX, 1)
+ absent = a.jcc_rel32(CC_BE) // NULL or INVALID_HANDLE_VALUE
+ a.mov_ri64(RCX, U64_MAX); a.mov_rr(R8, RCX); a.lea(R9, RSP, off as int)
  a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8)
  a.mov_ri64(RAX, 1); a.store(RSP, 40, RAX, 8)
  a.mov_ri64(RAX, 2); a.store(RSP, 48, RAX, 8)
  k32(a, imps, "DuplicateHandle"); a.mov_rr32(RAX, RAX)
- a.patch_here(bad); a.test_(RAX, RAX); a.jcc_rel32(CC_E)
+ a.test_(RAX, RAX); failed = a.jcc_rel32(CC_E)
+ a.load(RAX, RSP, off as int, 8); a.store_idx(RSP, RBX, 0, _HANDLES as int, RAX, 8); a.add_i(RBX, 8)
+ a.patch_here(absent)
+ failed
 
 _init_list(a *Asm, imps *Vec<str>):
  a.mov_rr(RCX, RDI); a.mov_ri64(RDX, 1); a.xor32(R8, R8); a.lea(R9, RSP, _IDX as int)
@@ -171,46 +175,50 @@ _create_process(a *Asm, imps *Vec<str>, alloc_pos, free_pos uint):
  a.patch_here(redir)
  a.load(RAX, RSP, _STDERR as int, 8); a.store(RSP, _STDOUT as int, RAX, 8)
  a.patch_here(j_duped)
- // Restrict inheritance to duplicated stdio handles so redirected pipes work without leaking other handles.
+ // No duplicates means plain STARTUPINFOA with inheritance disabled.
+ a.mov_ri64(RAX, 104); a.store(RSP, _START as int, RAX, 4)
+ a.test_(RBX, RBX); no_handles = a.jcc_rel32(CC_E)
  a.store(RSP, _IDX as int, RDI, 8); _init_list(a, imps)
  a.load(RCX, RSP, _IDX as int, 8); a.test_(RCX, RCX); size_fail = a.jcc_rel32(CC_E)
  a.call_pos(alloc_pos); a.mov_rr(RDI, RAX); _init_list(a, imps)
  a.test_(RAX, RAX); init_fail = a.jcc_rel32(CC_E)
  a.store(RSP, _ATTR as int, RDI, 8)
- a.mov_rr(RCX, RDI); a.xor32(RDX, RDX); a.mov_ri64(R8, 0x20002); a.lea(R9, RSP, _STDIN as int)
- a.load(RAX, RSP, _EXIT as int, 8); a.test_(RAX, RAX)
- a.mov_ri64(R10, 24); a.mov_ri64(R11, 16); a.cmovcc(CC_NE, R10, R11)
- a.store(RSP, 32, R10, 8); a.store(RSP, 40, RDX, 8); a.store(RSP, 48, RDX, 8)
+ a.mov_rr(RCX, RDI); a.xor32(RDX, RDX); a.mov_ri64(R8, 0x20002); a.lea(R9, RSP, _HANDLES as int)
+ a.store(RSP, 32, RBX, 8); a.store(RSP, 40, RDX, 8); a.store(RSP, 48, RDX, 8)
  k32(a, imps, "UpdateProcThreadAttribute"); a.mov_rr32(RAX, RAX)
  a.test_(RAX, RAX); update_fail = a.jcc_rel32(CC_E)
  a.mov_ri64(RAX, 112); a.store(RSP, _START as int, RAX, 4)
  a.mov_ri64(RAX, 0x100); a.store(RSP, (_START+60) as int, RAX, 4)
  a.mov_ri64(RAX, 1); a.store(RSP, 32, RAX, 8)
  a.mov_ri64(RAX, 0x80000); a.store(RSP, 40, RAX, 8)
+ a.patch_here(no_handles)
  a.xor32(RAX, RAX); a.store(RSP, 48, RAX, 8); a.store(RSP, 56, RAX, 8)
  a.lea(RAX, RSP, _START as int); a.store(RSP, 64, RAX, 8)
  a.lea(RAX, RSP, _INFO as int); a.store(RSP, 72, RAX, 8)
  a.xor32(RCX, RCX); a.load(RDX, RSP, _CMD as int, 8)
  a.xor32(R8, R8); a.xor32(R9, R9)
  k32(a, imps, "CreateProcessA"); a.mov_rr32(RSI, RAX)
+ a.test_(RDI, RDI); no_list = a.jcc_rel32(CC_E)
  a.patch_here(update_fail); a.mov_rr(RCX, RDI); k32(a, imps, "DeleteProcThreadAttributeList")
  a.patch_here(init_fail); a.mov_rr(RCX, RDI); a.call_pos(free_pos)
- a.patch_here(size_fail)
- a.load(RAX, RSP, _EXIT as int, 8); a.test_(RAX, RAX); skip_out = a.jcc_rel32(CC_NE)
- _close_handle(a, imps, _STDOUT)
- a.patch_here(skip_out)
- a.patch_here(out_fail); _close_handle(a, imps, _STDERR)
- a.patch_here(err_fail); _close_handle(a, imps, _STDIN)
- a.patch_here(in_fail); a.mov_rr(RAX, RSI)
+ a.patch_here(no_list); a.patch_here(size_fail)
+ a.patch_here(out_fail); a.patch_here(err_fail); a.patch_here(in_fail)
+ // The packed list is also the cleanup list, including partial failures and shared stdout/stderr.
+ a.mov_rr(RDI, RBX); a.xor32(RBX, RBX)
+ close = a.pos()
+ a.sub_i(RDI, 8); done = a.jcc_rel32(CC_B)
+ a.load_idx(RCX, RSP, RDI, 0, _HANDLES as int, 8); _close_handle(a, imps)
+ a.jmp_pos(close)
+ a.patch_here(done); a.mov_rr(RAX, RSI)
 
-_close_handle(a *Asm, imps *Vec<str>, off uint):
- a.load(RCX, RSP, off as int, 8); k32(a, imps, "CloseHandle")
+_close_handle(a *Asm, imps *Vec<str>):
+ k32(a, imps, "CloseHandle")
  a.mov_rr32(RAX, RAX); a.test_(RAX, RAX); j_ok = a.jcc_rel32(CC_NE)
  a.mov_ri64(RBX, U64_MAX); a.patch_here(j_ok)
 
 emit_run_proc(a *Asm, imps *Vec<str>, alloc_pos, free_pos uint) uint uses alloc:
  quote = _quote_arg(a)
- p = prolog(a, 3, RBX, RSI, RDI, 256)
+ p = prolog(a, 3, RBX, RSI, RDI, _HANDLES+24)
  a.store(RSP, _EXIT as int, R9, 8) // Redirect flag until launch, then child exit status.
  a.test_(R8, R8); j_zero = a.jcc_rel32(CC_E)
  // Even one-byte arguments require a delimiter or final NUL.
@@ -241,7 +249,8 @@ emit_run_proc(a *Asm, imps *Vec<str>, alloc_pos, free_pos uint) uint uses alloc:
  k32(a, imps, "GetExitCodeProcess"); a.mov_rr32(RAX, RAX)
  a.test_(RAX, RAX); j_exit = a.jcc_rel32(CC_E); a.load(RBX, RSP, _EXIT as int, 4)
  a.patch_here(j_wait); a.patch_here(j_exit); a.or_(RBX, RDI)
- _close_handle(a, imps, _INFO+8); _close_handle(a, imps, _INFO)
+ a.load(RCX, RSP, (_INFO+8) as int, 8); _close_handle(a, imps)
+ a.load(RCX, RSP, _INFO as int, 8); _close_handle(a, imps)
  j_free = a.jmp_rel32()
  a.patch_here(j_bad); a.patch_here(j_full); a.patch_here(j_create); a.mov_ri64(RBX, U64_MAX)
  a.patch_here(j_free); a.load(RCX, RSP, _CMD as int, 8); a.call_pos(free_pos)

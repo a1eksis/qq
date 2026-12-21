@@ -24,7 +24,7 @@ $result = [ordered]@{ ok = $true; changed = $false }
 if ($Json) { $Quiet = $true }
 trap {
     if ($Json) { Write-Output '{"ok":false,"err":"install_failed"}' }
-    throw
+    throw $_
 }
 $updater = $MyInvocation.MyCommand.Name -eq 'qqup.ps1'
 $bundle = Split-Path -Parent $PSScriptRoot
@@ -40,7 +40,8 @@ function Get-ActiveSdk {
     if ($link.LinkType -ne 'Junction') { throw "Refusing to replace $bin" }
     $target = [IO.Path]::GetFullPath(@($link.Target)[0])
     $dir = Split-Path -Parent $target
-    if ((Split-Path -Parent $dir) -ne $Prefix -or (Split-Path -Leaf $dir) -notmatch '^\.sdk-[a-f0-9]{32}$' -or
+    # Expand 8.3 names on both sides without changing the spelling in PATH.
+    if ((Split-Path -Parent $dir) -ne [IO.Path]::GetFullPath($Prefix) -or (Split-Path -Leaf $dir) -notmatch '^\.sdk-[a-f0-9]{32}$' -or
         (Split-Path -Leaf $target) -ne 'bin') { throw "Unmanaged qq directory at $target" }
     foreach ($path in $dir,$target,"$dir/.qq-installed") {
         if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {

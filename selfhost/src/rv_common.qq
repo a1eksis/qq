@@ -29,7 +29,9 @@ struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 
 struct Asm:
  words Vec<word>; fixups Vec<Fixup>
- rv64, overflow, short_br bool; a0_off, a0_sz uint
+ rv64, overflow, short_br bool
+ loop_depth word
+ a0_off, a0_sz uint
 
 struct RGen:
  sm *Sema; a Asm; ro Buf; ro_map map.StrMap
@@ -56,6 +58,8 @@ split12(v int) (int, int):
 
 Asm.emit(w uint) uses alloc { a0_off = 0; words.push((w & 0xffffffff) as word) }
 Asm.pos() uint { a0_off = 0; words.len }
+// Loop headers repeat before push_loop changes the target of break and continue.
+Asm.loop_top() uint { loop_depth++; pos() }
 Asm.nop() uses alloc: emit(NOP as uint)
 Asm.reserve() uint uses alloc { p = words.len; nop(); p }
 Asm.reserve_pair() uint uses alloc { p = words.len; nop(); nop(); p }
@@ -99,6 +103,16 @@ Asm.li(rd, v uint) uses alloc:
  if fits12(sv): addi(rd, ZERO, sv)
  else { hi, lo = split12(u as int); lui(rd, hi as uint); if lo != 0: addi(rd, rd, lo) }
  if rd != A0 && rd != FP { a0_off = oo; a0_sz = os }
+
+// tmp must differ from src. In loops a hoisted constant leaves one multiply per iteration.
+Asm.mul_imm(rd, src, v, tmp uint) uses alloc:
+ if v == 0: li(rd, 0)
+ elif v == 1: mv(rd, src)
+ elif v == ~0 || (!rv64 && v == 0xffffffff): neg(rd, src)
+ elif (v & (v - 1)) == 0: slli(rd, src, ctz(v))
+ elif loop_depth == 0 && ((v - 1) & (v - 2)) == 0 { slli(tmp, src, ctz(v - 1)); add(rd, tmp, src) }
+ elif loop_depth == 0 && (v & (v + 1)) == 0 { slli(tmp, src, ctz(v + 1)); sub(rd, tmp, src) }
+ else { li(tmp, v); mul(rd, src, tmp) }
 
 Asm.add_imm(rd, rs1 uint, imm int) uses alloc:
  if imm == 0 { mv(rd, rs1); return }
@@ -183,9 +197,7 @@ ld_fat_pair(a *Asm, r0, r1, base uint) uses alloc { if r0 == base { if a.rv64 { 
 has_rt(used, id uint) bool: (used & (1 << id)) != 0
 emit_scale_add(a *Asm, idx_r, base_r, esz uint) uses alloc:
  if esz == 0: a.mv(idx_r, base_r)
- elif esz == 1: a.add(idx_r, idx_r, base_r)
- elif (esz & (esz - 1)) == 0 { a.slli(idx_r, idx_r, ctz(esz)); a.add(idx_r, idx_r, base_r) }
- else { a.li(T3, esz); a.mul(idx_r, idx_r, T3); a.add(idx_r, idx_r, base_r) }
+ else { a.mul_imm(idx_r, idx_r, esz, T3); a.add(idx_r, idx_r, base_r) }
 
 emit_bswap32(a *Asm, rd, rs uint) uses alloc:
  a.andi(T0, rs, 0xff); a.slli(T0, T0, 24)
@@ -334,24 +346,6 @@ intern_ro(g *RGen, s str) uint uses alloc mem { if s.len == 0 { if g.empty_ro ==
 emit_str_eq_lit_a0(g *RGen, lit str) uses alloc mem { ld_fat_pair(&g.a, A0, A1, A0); ro = intern_ro(g, lit); emit_ro_addr(&g.a, A2, ro); g.a.li(A3, lit.len); call_rt(g, RT_STR_EQ) }
 emit_pat_str(g *RGen, sslot uint, ps str, hit bool) uint uses alloc mem { ro = intern_ro(g, ps); ld_w_fp(g, A0, sslot); ld_w_fp(g, A1, sslot - 8); emit_ro_addr(&g.a, A2, ro); g.a.li(A3, ps.len); call_rt(g, RT_STR_EQ); g.a.b_fwd(if hit: BR_NE else: BR_EQ, A0, ZERO) }
 
-emit_int_bin(g *RGen, op, ty uint) uses alloc:
- t = g.sm.tys[ty]; sg = t.kind == K_INT && t.flag
- if is_cmp(op):
-  if op == BO_EQ { g.a.sub(A0, A0, T0); g.a.seqz(A0, A0) } elif op == BO_NE { g.a.sub(A0, A0, T0); g.a.snez(A0, A0) }
-  elif op == BO_LT { if sg: g.a.slt(A0, A0, T0) else: g.a.sltu(A0, A0, T0) }
-  elif op == BO_LE { if sg: g.a.slt(A0, T0, A0) else: g.a.sltu(A0, T0, A0); g.a.xori(A0, A0, 1) }
-  elif op == BO_GT { if sg: g.a.slt(A0, T0, A0) else: g.a.sltu(A0, T0, A0) }
-  else { if sg: g.a.slt(A0, A0, T0) else: g.a.sltu(A0, A0, T0); g.a.xori(A0, A0, 1) }
-  return
- if op == BO_ADD: g.a.add(A0, A0, T0) elif op == BO_SUB: g.a.sub(A0, A0, T0) elif op == BO_MUL: g.a.mul(A0, A0, T0)
- elif op == BO_AND: g.a.and_(A0, A0, T0) elif op == BO_OR: g.a.or_(A0, A0, T0) elif op == BO_XOR: g.a.xor_(A0, A0, T0)
- elif op == BO_SHL: g.a.sll(A0, A0, T0) elif op == BO_SHR { if sg: g.a.sra(A0, A0, T0) else: g.a.srl(A0, A0, T0) }
- elif op == BO_DIV || op == BO_REM:
-  trap_if(g, BR_EQ, T0, ZERO, 0x10)
-  if sg: if op == BO_DIV { g.a.div(A0, A0, T0) } else { g.a.rem(A0, A0, T0) }
-  else: if op == BO_DIV { g.a.divu(A0, A0, T0) } else { g.a.remu(A0, A0, T0) }
- norm_reg(g, A0, ty)
-
 reset_fn(g *RGen, fid uint):
  g.cur_fn = fid; g.fn_nodes = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
@@ -399,7 +393,13 @@ patch_frame(g *RGen, p uint, wide bool) uses alloc:
 // --- Loop, drop-flag, slot-call, cleanup & match-bind helpers ---
 push_loop(g *RGen) uses alloc: g.loops.push(LoopCtx{brk_s=g.brks.len cnt_s=g.cnts.len cbase=g.clean.len cont_base=g.clean.len})
 patch_cont(g *RGen) { lc = g.loops[g.loops.len - 1]; for i in lc.cnt_s..g.cnts.len { g.a.patch_j_here(g.cnts[i]) }; g.cnts.truncate(lc.cnt_s) }
-pop_loop(g *RGen) { lc = g.loops[g.loops.len - 1]; for i in lc.brk_s..g.brks.len { g.a.patch_j_here(g.brks[i]) }; g.brks.truncate(lc.brk_s); g.cnts.truncate(lc.cnt_s); g.loops.truncate(g.loops.len - 1) }
+pop_loop(g *RGen):
+ g.a.loop_depth--
+ lc = g.loops[g.loops.len - 1]
+ for i in lc.brk_s..g.brks.len: g.a.patch_j_here(g.brks[i])
+ g.brks.truncate(lc.brk_s)
+ g.cnts.truncate(lc.cnt_s)
+ g.loops.truncate(g.loops.len - 1)
 set_drop_flag(g *RGen, fl, val uint) uses alloc { g.a.li(T0, val); st_fp_sc(g, T0, g.loc_off[fl], T_BOOL) }
 emit_acts(g *RGen, s, n uint) uses alloc { for i..n { ac = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, ac.flag_lid, ac.val as uint) } }
 emit_expr_acts(g *RGen, eid uint) uses alloc { s, n = drop_plan.expr_acts(g.sm, eid); emit_acts(g, s, n) }

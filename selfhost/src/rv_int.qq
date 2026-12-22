@@ -1,0 +1,52 @@
+/// Integer operations on single registers shared by RV32 and RV64.
+import ast.*; import rv_common.*
+
+pkg swap_cmp(op uint) uint:
+ if op == BO_LT: BO_GT
+ elif op == BO_LE: BO_GE
+ elif op == BO_GT: BO_LT
+ elif op == BO_GE: BO_LE
+ else: op
+
+pkg cmp_br_f3(op uint, sg, on_true bool) (uint, bool):
+ sw = op == BO_GT || op == BO_LE
+ f3 =
+  if op == BO_EQ: BR_EQ
+  elif op == BO_NE: BR_NE
+  elif op == BO_LT || op == BO_GT: (if sg: BR_LT else: BR_LTU)
+  else: (if sg: BR_GE else: BR_GEU)
+ (if on_true: f3 else: f3 ^ 1, sw)
+
+// For RV32 counts 32..63 only an arithmetic right shift retains the sign.
+pkg shift_high32(g *RGen, op, rd, lr uint, sg bool) uses alloc:
+ if op == BO_SHR && sg: g.a.srai(rd, lr, 31) else: g.a.addi(rd, ZERO, 0)
+
+pkg emit_int_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
+ sg = g.sm.is_signed(ty)
+ if is_cmp(op):
+  if op == BO_EQ { g.a.sub(rd, lr, rr); g.a.seqz(rd, rd) }
+  elif op == BO_NE { g.a.sub(rd, lr, rr); g.a.snez(rd, rd) }
+  elif op == BO_LT { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr) }
+  elif op == BO_LE { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr); g.a.xori(rd, rd, 1) }
+  elif op == BO_GT { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr) }
+  else { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr); g.a.xori(rd, rd, 1) }
+  return
+ if op == BO_ADD: g.a.add(rd, lr, rr)
+ elif op == BO_SUB: g.a.sub(rd, lr, rr)
+ elif op == BO_MUL: g.a.mul(rd, lr, rr)
+ elif op == BO_AND: g.a.and_(rd, lr, rr)
+ elif op == BO_OR: g.a.or_(rd, lr, rr)
+ elif op == BO_XOR: g.a.xor_(rd, lr, rr)
+ elif op == BO_SHL || op == BO_SHR:
+  // RV32 consumes only the low five bits. Save bit 5 before rd can overwrite rr.
+  rv32 = !g.a.rv64
+  if rv32: g.a.andi(T2, rr, 32)
+  if op == BO_SHL: g.a.sll(rd, lr, rr) elif sg: g.a.sra(rd, lr, rr) else: g.a.srl(rd, lr, rr)
+  if rv32:
+   g.a.bcc(BR_EQ, T2, ZERO, 2)
+   shift_high32(g, op, rd, rd, sg)
+ elif op == BO_DIV || op == BO_REM:
+  trap_if(g, BR_EQ, rr, ZERO, 0x10)
+  if sg { if op == BO_DIV: g.a.div(rd, lr, rr) else: g.a.rem(rd, lr, rr) }
+  else { if op == BO_DIV: g.a.divu(rd, lr, rr) else: g.a.remu(rd, lr, rr) }
+ norm_reg(g, rd, ty)

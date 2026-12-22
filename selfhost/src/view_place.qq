@@ -1,0 +1,69 @@
+/// Preserve qq's destination before evaluating a value that can change it.
+import ast.*
+import view_expr.*
+
+// A bare call cannot be an assignment target. Pointer slot zero names the same place.
+place(use v *View,id uint) uses alloc:
+ e=tree.exprs[id]
+ if lang==PY&&e.kind==EK_IDENT&&has_name(globals.as_slice(),e.s)&&!v.known(e.s)&&!v.field(e.s): py_writes.push(e.s)
+ if e.kind==EK_FIELD&&e.s=="len"&&lang!=JS {v.expr(e.a,11);v.put(".len")}
+ elif lang!=GO&&e.kind==EK_DEREF {v.expr(e.a,11);v.put("[0]")}
+ else: v.expr(id)
+
+bind_to(use v *View,lhs uint,fresh bool,written bool=false) uses alloc:
+ if fresh&&lang==JS: v.put(if written: "let " else: "const ")
+ place(v,lhs);v.put(if fresh&&lang==GO: " := " else: " = ")
+
+direct(use v *View,st Stmt) bool:
+ with tree
+ dst=exprs[st.a];value=exprs[st.c]
+ if dst.kind==EK_DEREF: return v.simple(dst.a)
+ if !v.simple(st.a): return false
+ if lang==JS||dst.kind!=EK_INDEX||value.kind!=EK_IF: return true
+ // A call in the condition or selected arm may change even a bare index.
+ v.value_arms(ifs[value.a],stable=true)
+
+_address(use v *View,id uint) uses alloc:
+ e=tree.exprs[id]
+ if e.kind==EK_DEREF: v.expr(e.a)
+ elif lang==GO {v.put("&");place(v,id)}
+ else {v.helper("ref");place(v,id);v.put(")")}
+
+_save(use v *View,id uint) uses alloc:
+ v.put("slot = ");_address(v,id);v.line(seen)
+
+// qq reads the scalar only after evaluating the right-hand side.
+update(use v *View,st Stmt,op str) uses alloc:
+ if !v.available("slot")||!v.available("rhs") {raw=true;return}
+ if lang!=PY {v.put("{");depth++;v.line(seen)}
+ v.put(v.style("slot, rhs = ","const [slot, rhs] = [","slot, rhs := "))
+ _address(v,st.a);v.put(", ");v.expr(st.c)
+ if lang==JS: v.put("]")
+ v.line(seen);v.put(if lang==GO: "*slot" else: "slot[0]");v.put(op);v.put("rhs")
+ if lang!=PY: v.end_block()
+
+through(use v *View,st Stmt) uses alloc:
+ if !v.available("slot") {raw=true;return}
+ _save(v,st.a);v.put("slot[0] = ");v.expr(st.c)
+
+missing(use v *View,condition uint,name str) uses alloc:
+ if lang==JS: v.put("const ")
+ v.put(name);v.put(if lang==GO: " := " else: " = ");v.expr(condition);v.line(seen)
+ v.put(if lang==JS: "if (" else: "if ");v.put(name)
+ v.put(v.style(" is None"," === null)"," == nil"));v.begin()
+
+fill(use v *View,st Stmt) uses alloc:
+ with tree
+ if lang==JS {place(v,st.a);v.put(" ??= ");v.expr(st.c);return}
+ named=exprs[st.a].kind==EK_IDENT
+ if !named&&!v.available("slot") {raw=true;return}
+ if !named&&lang==PY: _save(v,st.a)
+ v.put("if ")
+ if named: place(v,st.a)
+ elif lang==GO {v.put("slot := ");_address(v,st.a);v.put("; *slot")}
+ else: v.put("slot[0]")
+ v.put(if lang==PY: " is None" else: " == nil")
+ v.begin();v.line(seen)
+ if named: bind_to(v,st.a,false)
+ else: v.put(if lang==PY: "slot[0] = " else: "*slot = ")
+ v.expr(st.c);v.end_block()

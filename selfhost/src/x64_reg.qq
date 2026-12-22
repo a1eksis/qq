@@ -235,10 +235,6 @@ _scan_match(g *XGen, sc *Scan, scrut, a_s, a_n, depth uint):
    for bi..pi.b_n { pb = g.sm.pbinds[pi.b_s + bi]; _rec(g, sc, pb.var_id, pb.ty, w) }
   _scan_stmts(g, sc, ar.b_s, ar.b_n, depth)
 
-_add_saved(g *XGen, r uint):
- for i..g.n_saved { if g.saved_regs[i] == r: return }
- g.saved_regs[g.n_saved] = r; g.n_saved++
-
 _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  n = g.loc_ty.len; is_lf = !sc.has_cl && !sc.has_nc
  g.is_lf = is_lf; g.uses_r89 = sc.uses_r89
@@ -262,7 +258,9 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
    if best == n && sret_sh < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, sret_sh)
    elif best < f.par_n && self_sh + best < n_arg: pref = x64_rt_linux.arg_reg(g.is_win, self_sh + best)
   if no_call && lf_n > 0: got = reg_alloc.pick(lf_pool[..lf_n], used, pref)
-  if got == 0 { got = reg_alloc.pick(cs_pool[..cs_n], used); if got != 0: _add_saved(g, got) }
+  if got == 0:
+   got = reg_alloc.pick(cs_pool[..cs_n], used)
+   if got != 0 && (used_all & (1 << got)) == 0 { g.saved_regs[g.n_saved] = got; g.n_saved++ }
   if got == 0: continue
   if best < n: g.loc_reg[best] = got else: g.self_reg = got
   g.loc_off[pinned] = best; pinned++
@@ -270,13 +268,14 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
  g.loc_off.clear()
  if has_sret && is_lf && lf_n > 0:
   sr = reg_alloc.pick(lf_pool[..lf_n], used_all, x64_rt_linux.arg_reg(g.is_win, 0))
-  if sr != 0: g.sret_reg = sr
+  if sr != 0 { g.sret_reg = sr; used_all |= 1 << sr }
+ g.gp_mask = used_all
  x64_opt2.alloc_hc(g, is_lf, sc.uses_r89)
 
 plan_fn(g *XGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
- g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.is_lf = false; g.uses_r89 = false
+ g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.hc_n = 0; g.is_lf = false; g.uses_r89 = false
  sc = _scan_new(g, f.nlocals, true)
  if !is_scalar(g.sm, f.ret): sc.uses_r89 = true
  for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_wt.push(0); g.loc_nopin.push(0) }

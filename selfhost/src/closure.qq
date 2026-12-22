@@ -167,7 +167,7 @@ return_flow(fc *FnCtx, ty uint, value uint=NO) uses alloc:
     slot.deny|=(EFF_ENF & (~clos_eff(sm.tys[sm.unwrap_opts(f.ret)]))) as half
   p=node.next
 
-_literal_record(sm *Sema, value,ty uint) uint:
+_literal_record(sm const *Sema, value,ty uint) uint:
  if value==NO || ty==NO || sm.tys[ty].kind!=K_STRUCT || sm.einfo[value].ty!=ty: return NO
  if sm.ctx.exprs[value].kind!=EK_STRUCT: return NO
  sm.source_record(ty)
@@ -177,14 +177,23 @@ _field_slot(sm const *Sema, literal,i uint) uint:
  if order==0: i else: sm.tids[order+i]
 
 // Visit the same leaves when a write or alias retires a fresh literal.
-_index_targets(sm *Sema, value,ty uint, retire bool=false) bool uses alloc:
+_index_targets(fc *FnCtx, value,ty uint, retire bool=false, root bool=true) bool uses alloc:
  if value==NO || ty==NO: return false
- if sm.tys[ty].kind==K_FNPTR:
-  if retire { _=sm.fn_targets.remove(value); return false }
-  e=&sm.einfo[value]
-  if e.rk!=RK_FNVAL || e.ty!=ty || sm.ctx.exprs[value].kind==EK_LAMBDA: return false
-  sm.fn_targets.set(value,e.r1)
-  return true
+ sm=fc.sm; kind=sm.tys[ty].kind
+ // A whole-record copy has its own link. Retiring it leaves the source intact.
+ if kind==K_FNPTR || (root && kind==K_STRUCT && sm.fn_targets.len!=0 && sm.ctx.exprs[value].kind==EK_IDENT):
+  e=sm.einfo[value]
+  if !retire && e.ty==ty:
+   if kind==K_FNPTR && e.rk==RK_FNVAL && sm.ctx.exprs[value].kind!=EK_LAMBDA:
+    sm.fn_targets.set(value,e.r1)
+    return true
+   if _can_follow(fc) && (e.rk in RK_LOCAL,RK_FIELD):
+    src=binding_init(fc,value)
+    if src!=0:
+     sm.fn_targets.set(value,(src as uint)-1)
+     return true
+  _=sm.fn_targets.remove(value)
+  return false
  sid=_literal_record(sm,value,ty)
  if sid==NO: return false
  start=sm.structs[sid].f_s; count=sm.structs[sid].f_n
@@ -192,17 +201,18 @@ _index_targets(sm *Sema, value,ty uint, retire bool=false) bool uses alloc:
  for i..sm.ctx.exprs[value].c:
   slot=_field_slot(sm,value,i)
   if slot>=count: continue
-  if _index_targets(sm,sm.ctx.lfields[fields+i].val,sm.sfields[start+slot].ty,retire): found=true
+  if _index_targets(fc,sm.ctx.lfields[fields+i].val,sm.sfields[start+slot].ty,retire,false): found=true
  found
 
 define_local(fc *FnCtx, name str, ty,value uint, declared bool=false) uint uses alloc:
- lid=fc.define(name,ty)
  sm=fc.sm
+ // Resolve a shadowing initializer before the new binding is visible.
+ track=fc.report && !fc.in_probe && value!=NO && (sm.tys[ty].kind in K_FNPTR,K_STRUCT) && _index_targets(fc,value,ty)
+ lid=fc.define(name,ty)
  if !declared && sm.tys[ty].kind==K_CLOSURE:
   src=_origin(fc,value)
   fc.scopes[fc.scopes.len-1].origin=src.all
- elif fc.report && !fc.in_probe && value!=NO && (sm.tys[ty].kind in K_FNPTR,K_STRUCT):
-  if _index_targets(sm,value,ty): fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
+ elif track: fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
  lid
 
 // A write, address or capture disqualifies the whole binding, including
@@ -211,7 +221,7 @@ written_or_aliased(fc *FnCtx, idx uint) ScopeVar uses alloc:
  sv=fc.scopes[idx]
  if sv.fn_init!=0 && fc.report && !fc.in_probe:
   fc.scopes[idx].fn_init=0
-  _=_index_targets(fc.sm,(sv.fn_init as uint)-1,sv.ty,true)
+  _=_index_targets(fc,(sv.fn_init as uint)-1,sv.ty,true)
  sv
 
 // One mutation vetoes every saved call through this binding.
@@ -228,39 +238,46 @@ pkg retire_place(fc *FnCtx, id uint) uses alloc:
   elif k==EK_CAST: id=ex.b
   else: return
 
-_field_value(sm const *Sema, literal,slot uint) uint:
- ex=sm.ctx.exprs[literal]
- for i..ex.c:
-  if _field_slot(sm,literal,i)==slot: return sm.ctx.lfields[ex.b+i].val
+// Remember the binding while it is in scope. Resolve its fields after all writes.
+pkg binding_init(fc *FnCtx, id uint) word:
+ sm=fc.sm
+ while sm.ctx.exprs[id].kind==EK_FIELD:
+  if sm.einfo[id].rk!=RK_FIELD || sm.einfo[id].r3!=0: return 0
+  id=sm.ctx.exprs[id].a
+ ex=&sm.ctx.exprs[id]; ei=&sm.einfo[id]
+ if ex.kind!=EK_IDENT || ei.rk!=RK_LOCAL: return 0
+ idx=fc.lookup(ex.s)
+ if idx==NO: return 0
+ sv=fc.scopes[idx]
+ if sv.lid!=ei.r1 || sv.ty!=ei.ty: return 0
+ sv.fn_init
+
+// Follow record copies iteratively. Only the checked field path is recursive.
+_field_value(sm const *Sema, id,init uint) uint:
+ ex=&sm.ctx.exprs[id]; ei=&sm.einfo[id]
+ if ex.kind==EK_IDENT && ei.rk==RK_LOCAL:
+  for _..sm.fn_targets.len+1:
+   if sm.einfo[init].ty!=ei.ty: return NO
+   kind=sm.ctx.exprs[init].kind
+   if kind==EK_STRUCT: return init
+   if kind!=EK_IDENT || sm.einfo[init].rk!=RK_LOCAL: return NO
+   next=sm.fn_targets.get(init) else return NO
+   init=next
+  return NO
+ if ex.kind!=EK_FIELD || ei.rk!=RK_FIELD || ei.r3!=0: return NO
+ parent=_field_value(sm,ex.a,init)
+ if parent==NO || _literal_record(sm,parent,sm.einfo[ex.a].ty)!=ei.r1: return NO
+ literal=&sm.ctx.exprs[parent]
+ for i..literal.c:
+  if _field_slot(sm,parent,i)==ei.r2: return sm.ctx.lfields[literal.b+i].val
  NO
 
-// Follow only checked by-value fields back to the current local's literal token.
-_source_literal(fc *FnCtx, id uint) uint:
- sm=fc.sm; ex=sm.ctx.exprs[id]; ei=sm.einfo[id]; literal=NO
- if ex.kind==EK_IDENT && ei.rk==RK_LOCAL:
-  idx=fc.lookup(ex.s)
-  if idx==NO: return NO
-  sv=fc.scopes[idx]
-  if sv.fn_init==0 || sv.lid!=ei.r1 || sv.ty!=ei.ty: return NO
-  literal=(sv.fn_init as uint)-1
- elif ex.kind==EK_FIELD && ei.rk==RK_FIELD && ei.r3==0:
-  parent=_source_literal(fc,ex.a)
-  if parent==NO || _literal_record(sm,parent,sm.einfo[parent].ty)!=ei.r1: return NO
-  literal=_field_value(sm,parent,ei.r2)
- else: return NO
- if _literal_record(sm,literal,ei.ty)==NO: NO else: literal
-
-// The checker already mapped named fields to their destination slots at every hop.
-pkg field_init(fc *FnCtx, base,slot uint) word:
- literal=_source_literal(fc,base)
- if literal==NO: return 0
- value=_field_value(fc.sm,literal,slot)
- if value!=NO && fc.sm.fn_targets.has(value): return (value+1) as word
- return 0
+_can_follow(fc const *FnCtx) bool:
+ !fc.in_trust && !fc.in_defer && (fc.decl_eff&EFF_MEM)==0
 
 note_callee(fc *FnCtx, id uint, init word) uses alloc:
  if !fc.report || fc.in_probe: return
- if init!=0 && !fc.in_trust && !fc.in_defer && (fc.decl_eff&EFF_MEM)==0:
+ if init!=0 && _can_follow(fc):
   fc.sm.fn_sources.set(id,(init as uint)-1)
  else: _=fc.sm.fn_sources.remove(id)
 
@@ -268,11 +285,24 @@ note_callee(fc *FnCtx, id uint, init word) uses alloc:
 exact_callee(sm const *Sema, id,n uint) uint:
  if sm.fn_sources.len==0 || n>63 || !(sm.einfo[id].rk in RK_LOCAL,RK_FIELD): return NO
  init=sm.fn_sources.get(id) else return NO
- fid=sm.fn_targets.get(init) else return NO
- ty=sm.einfo[id].ty; e=&sm.einfo[init]; f=&sm.fns[fid]
- if ty==NO || sm.tys[ty].kind!=K_FNPTR || e.rk!=RK_FNVAL || e.r1!=fid || e.ty!=ty: return NO
- if f.recv!=NO || f.fallible || f.err_n!=0 || f.par_n!=n: return NO
- fid
+ ty=sm.einfo[id].ty
+ if ty==NO || sm.tys[ty].kind!=K_FNPTR: return NO
+ // Follow copies only after writes and captures have retired their sources.
+ for _..sm.fn_targets.len:
+  if sm.einfo[id].rk==RK_FIELD:
+   init=_field_value(sm,id,init)
+   if init==NO: return NO
+  target=sm.fn_targets.get(init) else return NO
+  e=&sm.einfo[init]
+  if e.ty!=ty: return NO
+  if e.rk in RK_LOCAL,RK_FIELD:
+   id=init; init=target
+   continue
+  if e.rk!=RK_FNVAL || e.r1!=target || target>=sm.fns.len: return NO
+  f=&sm.fns[target]
+  if f.recv!=NO || f.fallible || f.err_n!=0 || f.par_n!=n: return NO
+  return target
+ NO
 
 check_use(fc *FnCtx, id,fr,to uint, target uint=NO,via word=0,bound uint=NO,returned uint=NO) uses alloc:
  sm=fc.sm

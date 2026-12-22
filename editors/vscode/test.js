@@ -2,19 +2,28 @@ const assert = require('node:assert/strict')
 const { setTimeout: delay } = require('node:timers/promises')
 
 exports.checkReader = async function (bytes) {
-  const read = await require('./reading/reader').makeReader(bytes)
+  const { makeReader } = require('./reading/reader')
+  const read = await makeReader(bytes)
+  const preview = await makeReader(bytes, { linesOnly: true })
   for (const style of [1, 2, 3]) {
     const project = source => {
       const view = read(source + '\n', style)
       assert.ok(!view.paused && !view.mixed, view.text)
       return view.text
     }
-    const task = read('struct Triple: x,y,z uint\n_submit<F>(t Triple,job F) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n', style)
-    assert.ok(!task.paused && !task.mixed && task.lines.every((n, i, lines) => !i || lines[i - 1] <= n), task.text)
+    const source = 'struct Triple: x,y,z uint\n_submit<F>(t Triple,job F) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n'
+    const { sites, ...task } = read(source, style)
+    assert.deepEqual(preview(source, style), task)
+    assert.ok(sites.length && !task.paused && !task.mixed && task.lines.every((n, i, lines) => !i || lines[i - 1] <= n), task.text)
     const update = project('mut total = 0\nset(x uint) uses state: total=x')
     assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
     const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')
     assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
+    const indexed = project('pick(i *uint) bool { *i=1; true }\nf():\n data uint[2]\n i=0\n data[i]=if pick(&i): 7 else: 9')
+    assert.match(indexed, [/ref\(data\[i\]\).*pick\(/s, /data\[i\] = pick\(/, /&data\[i\]; pick\(/][style - 1])
+    const store = project('store(p *uint, pair ?(uint,uint)) uses mem:\n i,n=pair else return\n result2=n+1\n *(p+i*uint.size)=result2')
+    assert.doesNotMatch(store, /\bresult2 :?= pair\b/)
+    if (style === 2) assert.match(store, /n \+ 1(?:;\s+\(|\s+;\()/)
     const work = call => project(`check(n) uint!bad:\n if n==0: fail bad\n n\nf(n) uint!bad:\n _=${call}\n 7`)
     for (const call of ['check(n)', 'check(check(n)?)']) {
       assert.notEqual(work(call), work(call + '?'))

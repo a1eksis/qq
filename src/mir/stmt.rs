@@ -250,40 +250,31 @@ impl Lowerer<'_> {
             }
             return;
         }
-        let (reg, addr, lhs, rhs) = if let Some(VarLoc::Reg(r, _)) = self.lookup_local_target(target) {
-            let l = self.copy_local(r);
-            let Some(rv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
-            (Some(r), None, l, rv)
-        } else if self.late_address(target, false) {
-            let Some(rv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
-            let Some(a) = self.lvalue_ok(target) else { return };
-            (None, Some(a), self.load_scalar(a, tt, false), rv)
-        } else {
-            let Some(a) = self.lvalue_ok(target) else { return };
-            let l = self.load_scalar(a, tt, false);
-            let Some(rv) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
-            (None, Some(a), l, rv)
-        };
+        // Compute the place once. The RHS can change the scalar stored there.
+        let mut dest = self.lookup_local_target(target);
+        if dest.is_none() && !self.late_address(target, false) {
+            let Some(addr) = self.lvalue_ok(target) else { return };
+            dest = Some(VarLoc::AddrRef(addr, tt));
+        }
+        let Some(rhs) = self.lower_expr_ok(value).and_then(|v| self.coerce_ok(v, vt, tt)).map(Val::as_scalar) else { return };
+        let Some(dest) = dest.or_else(|| self.lvalue_ok(target).map(|a| VarLoc::AddrRef(a, tt))) else { return };
+        let lhs = self.read_var(dest).as_scalar();
         let res = match op.to_bin() {
             Some(bop) => self.emit_arith_op(bop, lhs, rhs, value, tt),
             None => self.emit_min_max(lhs, rhs, tt, op == AssignOp::Max),
         };
         let res = self.normalize_scalar(res, tt);
-        if let Some(r) = reg {
-            self.emit(Inst::Copy(r, res));
-        } else if let Some(a) = addr {
-            self.store_scalar(a, res, tt);
-        }
+        self.write_var(dest, Val::Scalar(res), tt);
     }
 
-    // Index evaluation reserves the base, so snapshot its address once before the RHS.
+    // An index or call can have side effects. Reserve its address once before the RHS.
     fn late_address(&self, id: ExprId, ptr: bool) -> bool {
         match self.c.program.arena.get_expr(id).0 {
-            Expr::Index { .. } => false,
-            Expr::Slice { .. } | Expr::Call { .. } => true,
-            Expr::Deref(p) => !self.deref_receiver(*p) && self.late_address(*p, true),
+            Expr::Index { .. } | Expr::Call { .. } => false,
+            Expr::Slice { .. } => true,
+            Expr::Deref(p) => self.late_address(*p, true),
             Expr::Field { base, .. } => self.late_address(*base, ptr || matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. })),
-            Expr::Cast { inner, .. } => self.late_address(*inner, ptr),
+            Expr::Cast { inner, .. } | Expr::Try(inner) => self.late_address(*inner, ptr),
             _ => ptr,
         }
     }

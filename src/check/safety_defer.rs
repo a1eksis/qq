@@ -32,7 +32,7 @@ pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
-        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0,
+        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0, reserving: false,
         seen_e122: FxSet::default(), seen_e123: FxSet::default(),
         seen_e130: FxSet::default(), seen_e131: FxSet::default(), seen_e132: FxSet::default(), seen_e134: FxSet::default(),
     }
@@ -307,7 +307,7 @@ impl Checker<'_> {
 
     pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         let mark = sc.index_roots.len();
-        if self.needs_index_reservation(arena, idx, sum) { self.reserve_index(arena, base, base, sum, sc, st); }
+        if self.needs_index_reservation(arena, idx, sum) { self.reserve_address(arena, base, base, sum, sc, st); }
         let escapes = self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
         sc.index_roots.truncate(mark);
         escapes

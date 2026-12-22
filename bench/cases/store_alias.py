@@ -147,6 +147,12 @@ _WRAP_BODY = 'b=str.repeat("A",32)\nv=Slot{}\no=Out{p=&v}\n'
 
 CASES.extend([
     _outparam("str", _SET_STR, _BUF + "p=&s\nset(p,b.as_str())\n" + _READ),
+    _outparam("call_order", """place(n *uint,tmp *str,v str) *uint { *tmp=v; n }
+save(dst *str,v str) uint { *dst=v; 1 }
+forward(dst *str,v str):
+ n=0
+ tmp=""
+ *place(&n,&tmp,v)=save(dst,tmp)""", _BUF + "forward(&s,b.as_str())\n" + _READ),
     _outparam("bytes", "set(p *bytes,s bytes): *p=s",
               'b=str.repeat("A",32)\ns bytes\np=&s\nset(p,b[..])\nb.close()\ns[0]=90'),
     _outparam("slice", "set(p *[]uint,s []uint): *p=s",

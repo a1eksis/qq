@@ -30,55 +30,76 @@ record_edge(fc *chk.FnCtx,caller,callee uint,trusted,by_type bool,ref_only bool=
  eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,by_type,literal_only}); eff_head[caller]=eff_edges.len-1
 
 enqueue_callers(fc *chk.FnCtx, fi uint, dirty *Vec<byte>, pending *Vec<uint>) uses alloc:
- sm = fc.sm; use wl = vec.new<uint>(); wl.push(fi); wi = 0
- while wi < wl.len:
-  u = wl[wi]; wi++
-  if u >= fc.cg_head.len: continue
-  ei = fc.cg_head[u]
+ wl = vec.new<uint>()
+ u = fi
+ wi = 0
+ while true:
+  ei = if u < fc.cg_head.len: fc.cg_head[u] else: NO
   while ei != NO:
-   c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
-   if drop_plan.is_helper(sm, c) { if !safety_util.has_u(&wl, c): wl.push(c) }
-   else { while dirty.len <= c: dirty.push(1); if dirty[c] == 0 { dirty[c] = 1; pending.push(c) } }
+   e = fc.cg_edges[ei]
+   ei = e.next
+   c = e.caller
+   if drop_plan.is_helper(fc.sm, c) { safety_util.push_u_uniq(&wl, c); continue }
+   while dirty.len <= c: dirty.push(1)
+   if dirty[c] == 0 { dirty[c] = 1; pending.push(c) }
+  if wi == wl.len: return
+  u = wl[wi]
+  wi++
 
-topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec<uint>) uses alloc:
- if nf == 0: return
- vis = vec.zeros<byte>(nf)
- stk_u = vec.with_cap<uint>(64); stk_e = vec.with_cap<uint>(64); lim = if cg_head.len < nf: cg_head.len else: nf
- for r..nf:
-  if vis[r] != 0: continue
-  vis[r] = 1; stk_u.push(r); stk_e.push(if r < lim: cg_head[r] else: NO)
-  while stk_u.len > 0:
-   top = stk_u.len - 1; ei = stk_e[top]
-   if ei != NO:
-    stk_e[top] = cg_edges[ei].next; c = cg_edges[ei].caller
-    if c < nf && vis[c] == 0 { vis[c] = 1; stk_u.push(c); stk_e.push(if c < lim: cg_head[c] else: NO) }
-   else { ord.push(stk_u[top]); stk_u.truncate(top); stk_e.truncate(top) }
- ord.reverse()
- pos.grow_fill(nf, NO)
- for i..ord.len: pos[ord[i]] = i
- vis.close(); stk_u.close(); stk_e.close()
+// DFS leaves every function marked for the first dataflow pass.
+pkg topo_order(cg_head const *Vec<uint>, cg_edges const *Vec<chk.CgEdge>, ord *Vec<uint>, vis *Vec<byte>):
+ nf = vis.len
+ depth = 0
+ out = nf
+ for root..nf:
+  if vis[root] != 0: continue
+  vis[root] = 1
+  ei = if root < cg_head.len: cg_head[root] else: NO
+  // Pending edges grow from the front. Finished nodes fill the back, leaving room for the root.
+  while ei != NO || depth != 0:
+   if ei == NO:
+    depth--
+    e = cg_edges[ord[depth]]
+    out--
+    ord[out] = e.caller
+    ei = e.next
+    continue
+   e = cg_edges[ei]
+   c = e.caller
+   if c >= nf || vis[c] != 0 { ei = e.next; continue }
+   vis[c] = 1
+   ord[depth] = ei
+   depth++
+   ei = if c < cg_head.len: cg_head[c] else: NO
+  out--
+  ord[out] = root
+
+// Clear a mark before visiting. Later callers run in this pass, earlier ones stay marked for the next.
+pkg mark_callers(fi uint, head const *Vec<uint>, edges const *Vec<chk.CgEdge>, todo *Vec<byte>):
+ if fi >= head.len: return
+ ei = head[fi]
+ while ei != NO:
+  e = edges[ei]; ei = e.next
+  if e.caller < todo.len && todo[e.caller] == 0: todo[e.caller] = 1
 
 // Late cleanup specializations only need their callees. Keep all callback
 // targets and captures. Interface dispatch still uses the complete order.
-limit_drop_order(sm const *Sema, from uint, fp const *safety_arena.FnPtrCache, head const *Vec<uint>, edges const *Vec<chk.CgEdge>, ord,pos *Vec<uint>) uses alloc:
- use needed=vec.zeros<byte>(ord.len)
- for i..ord.len:
-  if i>=from || sm.fns[i].cap_n!=0 || (i<fp.in_fp.len && fp.in_fp[i]!=0): needed[i]=1
- // Scan callers first. If recursion needs more passes, retain the full order.
+pkg limit_drop_order(head const *Vec<uint>, edges const *Vec<chk.CgEdge>, ord *Vec<uint>, todo *Vec<byte>):
+ // Both marks stay nonzero so a bounded fallback can visit the full order.
  for _pass..8:
   j=ord.len; changed=false
   while j>0:
    j--; fi=ord[j]
-   if needed[fi]!=0 || fi>=head.len: continue
+   if todo[fi]==2 || fi>=head.len: continue
    edge=head[fi]
    while edge!=NO:
     e=edges[edge]; edge=e.next
-    if e.caller<ord.len && needed[e.caller]!=0 { needed[fi]=1; changed=true; break }
+    if e.caller<ord.len && todo[e.caller]==2 { todo[fi]=2; changed=true; break }
   if changed: continue
   n=0
   for k..ord.len:
    fi=ord[k]
-   if needed[fi]!=0 { ord[n]=fi; pos[fi]=n; n++ }
+   if todo[fi]==2 { ord[n]=fi; n++ }
   ord.truncate(n)
   return
 

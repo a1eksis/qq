@@ -301,7 +301,7 @@ impl Checker<'_> {
                     return self.fold_float(arena, (*lhs, left), (*rhs, right), *op, hint, report);
                 }
                 if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt, span, report); }
-                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { lt }
+                let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { self.integer_rhs(lt, rt, span, report, "shift count") }
                     else if le.is_some() { rt } else if re.is_some() { lt } else { self.unify_ty(lt, rt) };
                 self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None, false))
             }

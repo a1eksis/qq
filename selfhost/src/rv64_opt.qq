@@ -2,6 +2,7 @@
 /// const mul & magic-number div/rem, direct compare-and-branch, and direct-to-reg assignments.
 
 import ast.*; import tys.*; import rv_common.*; import rv64_asm.*; import rv_reg.*; import rv64_mem.*
+import rv_int: cmp_br_f3, emit_int_rr, swap_cmp
 
 is_trap_free(sm *Sema, id uint) bool:
  if id == NO: return true
@@ -12,61 +13,16 @@ is_trap_free(sm *Sema, id uint) bool:
  if k == EK_UNARY || (k == EK_CAST && is_scalar(sm, sm.einfo[id].ty)): return is_trap_free(sm, ex.b)
  k == EK_BINARY && ex.a != BO_DIV && ex.a != BO_REM && ex.a != BO_LAND && ex.a != BO_LOR && !sm.is_str_like(sm.einfo[ex.b].ty) && is_trap_free(sm, ex.b) && is_trap_free(sm, ex.c)
 
-swap_cmp(op uint) uint: if op == BO_LT: BO_GT elif op == BO_LE: BO_GE elif op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
-
-cmp_br_f3(op uint, sg, on_true bool) (uint, bool):
- sw = op == BO_GT || op == BO_LE
- f3 = if op == BO_EQ: BR_EQ elif op == BO_NE: BR_NE elif op == BO_LT || op == BO_GT: (if sg: BR_LT else: BR_LTU) else: (if sg: BR_GE else: BR_GEU)
- (if on_true: f3 else: f3 ^ 1, sw)
-
 _lhs_reg(g *RGen, eid uint) uint uses alloc mem:
  pr = pinned_read(g, eid); if pr != 0: return pr
  rv64_expr.emit_val(g, eid, 0); A0
 
-// --- 2. Integer ALU / shift / const-mul / magic-div ---
-emit_int_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
- t = g.sm.tys[ty]; sg = t.kind == K_INT && t.flag
- if is_cmp(op):
-  if op == BO_EQ { g.a.sub(rd, lr, rr); g.a.seqz(rd, rd) }
-  elif op == BO_NE { g.a.sub(rd, lr, rr); g.a.snez(rd, rd) }
-  elif op == BO_LT { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr) }
-  elif op == BO_LE { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr); g.a.xori(rd, rd, 1) }
-  elif op == BO_GT { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr) }
-  else { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr); g.a.xori(rd, rd, 1) }
-  return
- if op == BO_ADD: g.a.add(rd, lr, rr)
- elif op == BO_SUB: g.a.sub(rd, lr, rr)
- elif op == BO_MUL: g.a.mul(rd, lr, rr)
- elif op == BO_AND: g.a.and_(rd, lr, rr)
- elif op == BO_OR: g.a.or_(rd, lr, rr)
- elif op == BO_XOR: g.a.xor_(rd, lr, rr)
- elif op == BO_SHL: g.a.sll(rd, lr, rr)
- elif op == BO_SHR { if sg: g.a.sra(rd, lr, rr) else: g.a.srl(rd, lr, rr) }
- elif op == BO_DIV || op == BO_REM:
-  trap_if(g, BR_EQ, rr, ZERO, 0x10)
-  if sg { if op == BO_DIV: g.a.div(rd, lr, rr) else: g.a.rem(rd, lr, rr) }
-  else { if op == BO_DIV: g.a.divu(rd, lr, rr) else: g.a.remu(rd, lr, rr) }
- norm_reg(g, rd, ty)
-
+// --- 2. Immediate ALU / shift / const-mul / magic-div ---
 _emit_mul_const(g *RGen, eid, c, cty, rd uint) uses alloc mem:
  if c == 0 { if !is_trap_free(g.sm, eid): rv64_expr.emit_val(g, eid, 0); g.a.li(rd, 0); return }
  lr = _lhs_reg(g, eid)
- if c == 1 { g.a.mv(rd, lr) }
- elif c == 0xffffffffffffffff { g.a.neg(rd, lr) }
- elif (c & (c - 1)) == 0 { g.a.slli(rd, lr, ctz(c)) }
- elif c == 3 { g.a.slli(T0, lr, 1); g.a.add(rd, T0, lr) }
- elif c == 5 { g.a.slli(T0, lr, 2); g.a.add(rd, T0, lr) }
- elif c == 7 { g.a.slli(T0, lr, 3); g.a.sub(rd, T0, lr) }
- elif c == 9 { g.a.slli(T0, lr, 3); g.a.add(rd, T0, lr) }
- else { g.a.li(T0, c); g.a.mul(rd, lr, T0) }
+ g.a.mul_imm(rd, lr, c, T0)
  norm_reg(g, rd, cty)
-
-_emit_mul_q(a *Asm, dst, q, d uint) uses alloc:
- if d == 3 { a.slli(T2, q, 1); a.add(dst, T2, q) }
- elif d == 5 { a.slli(T2, q, 2); a.add(dst, T2, q) }
- elif d == 7 { a.slli(T2, q, 3); a.sub(dst, T2, q) }
- elif d == 9 { a.slli(T2, q, 3); a.add(dst, T2, q) }
- else { a.li(T2, d); a.mul(dst, q, T2) }
 
 _emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem:
  if d == 1:
@@ -88,7 +44,7 @@ _emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem
  g.a.mulhu(T0, if m.pre: T0 else: lr, T1)
  if m.add { g.a.sub(T1, lr, T0); g.a.srli(T1, T1, 1); g.a.add(T0, T0, T1) }
  if m.shift > 0: g.a.srli(T0, T0, m.shift)
- if is_rem { _emit_mul_q(&g.a, T1, T0, d); g.a.sub(rd, lr, T1) } else: g.a.mv(rd, T0)
+ if is_rem { g.a.mul_imm(T1, T0, d, T2); g.a.sub(rd, lr, T1) } else: g.a.mv(rd, T0)
  true
 
 _emit_sdiv_const(g *RGen, lhs, du, cty, rd uint, is_rem bool) bool uses alloc mem:
@@ -112,7 +68,7 @@ _emit_sdiv_const(g *RGen, lhs, du, cty, rd uint, is_rem bool) bool uses alloc me
  if m.add: g.a.add(T0, T0, lr)
  if m.shift > 0: g.a.srai(T0, T0, m.shift)
  g.a.srli(T1, T0, 63); g.a.add(T0, T0, T1)
- if is_rem { _emit_mul_q(&g.a, T1, T0, ad); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
+ if is_rem { g.a.mul_imm(T1, T0, ad, T2); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
  true
 
 _emit_bin_imm(g *RGen, op, lhs, v, cty, rd uint) bool uses alloc mem:
@@ -194,13 +150,9 @@ _emit_imm_scratch(g *RGen, op, cty, rd, lr, v, itmp uint) uses alloc:
  if op == BO_AND && fits12(sv) { g.a.andi(rd, lr, sv); if !(!sg && sv >= 0 && (ct.a >= 16 || sv <= 255)): norm_reg(g, rd, cty); return }
  if (op == BO_OR || op == BO_XOR) && fits12(sv) { if v == 0: g.a.mv(rd, lr) elif op == BO_OR: g.a.ori(rd, lr, sv) else: g.a.xori(rd, lr, sv); norm_reg(g, rd, cty); return }
  if op == BO_MUL:
-  if v == 0 { g.a.li(rd, 0); return }
-  if v == 1 { g.a.mv(rd, lr); norm_reg(g, rd, cty); return }
-  if (v & (v - 1)) == 0 { g.a.slli(rd, lr, ctz(v)); norm_reg(g, rd, cty); return }
-  if v == 3 { g.a.slli(itmp, lr, 1); g.a.add(rd, itmp, lr); norm_reg(g, rd, cty); return }
-  if v == 5 { g.a.slli(itmp, lr, 2); g.a.add(rd, itmp, lr); norm_reg(g, rd, cty); return }
-  if v == 7 { g.a.slli(itmp, lr, 3); g.a.sub(rd, itmp, lr); norm_reg(g, rd, cty); return }
-  if v == 9 { g.a.slli(itmp, lr, 3); g.a.add(rd, itmp, lr); norm_reg(g, rd, cty); return }
+  g.a.mul_imm(rd, lr, v, itmp)
+  if v != 0: norm_reg(g, rd, cty)
+  return
  g.a.li(itmp, v); emit_int_rr(g, op, cty, rd, lr, itmp)
 
 _emit_t0(g *RGen, eid, rd, tmp uint) uses alloc mem:

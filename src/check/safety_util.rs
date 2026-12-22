@@ -95,11 +95,15 @@ pub(super) fn peel_casts(arena: &Arena, mut id: ExprId) -> ExprId {
     id
 }
 
-pub(super) fn indirect_target(arena: &Arena, id: ExprId) -> Option<&Expr> {
+pub(super) fn target_first(arena: &Arena, indirect: Option<ExprId>) -> bool {
+    indirect.is_some_and(|id| matches!(arena.get_expr(id).0, Expr::Index { .. } | Expr::Call { .. }))
+}
+
+pub(super) fn indirect_target(arena: &Arena, id: ExprId) -> Option<ExprId> {
     match arena.get_expr(id).0 {
-        e @ (Expr::Index { .. } | Expr::Slice { .. } | Expr::Call { .. }) => Some(e),
-        e @ Expr::Deref(p) => indirect_target(arena, *p).or(Some(e)),
-        Expr::Field { base, .. } | Expr::Cast { inner: base, .. } => indirect_target(arena, *base),
+        Expr::Index { .. } | Expr::Slice { .. } | Expr::Call { .. } => Some(id),
+        Expr::Deref(p) => indirect_target(arena, *p).or(Some(id)),
+        Expr::Field { base, .. } | Expr::Cast { inner: base, .. } | Expr::Try(base) => indirect_target(arena, *base),
         _ => None,
     }
 }

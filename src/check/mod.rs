@@ -7,6 +7,7 @@ mod compat;
 mod consts;
 mod defaults;
 mod destruction;
+mod drop_borrow;
 mod drop_projection;
 mod effects;
 mod expr;

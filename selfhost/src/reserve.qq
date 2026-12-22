@@ -1,15 +1,11 @@
-/// Two-phase call borrows. This only exempts an earlier address from a later
-/// mutation, leaving activation, indexing and arena conflicts checked separately.
+/// Keep addresses valid across call arguments, index expressions and assignment values.
+/// A two-phase call borrow still has to be exclusive when the call starts.
 import ast.*; import tys.*; import safety_state.*
 
 struct Head: vid, fid, slot, nested uint
 
-_scalar(sm *Sema, e uint) bool:
- t = sm.einfo[e].ty
- t != NO && (sm.tys[t].kind in K_INT, K_BOOL, K_FLOAT)
-
 scalar_leaf(sm *Sema, e uint, input bool=false) bool:
- if !_scalar(sm, e): return false
+ if !safety_cursor.number(sm, e): return false
  ctx = sm.ctx; v = e
  while ctx.exprs[v].kind == EK_FIELD: v = ctx.exprs[v].a
  // Only a copied scalar input to the nested call can read an index.
@@ -18,7 +14,7 @@ scalar_leaf(sm *Sema, e uint, input bool=false) bool:
   if sm.einfo[idx].rk != RK_LOCAL && ctx.exprs[idx].kind != EK_INT: return false
   v = ctx.exprs[v].a
   while ctx.exprs[v].kind == EK_FIELD: v = ctx.exprs[v].a
-  return sm.einfo[v].rk == RK_LOCAL
+  return sm.einfo[v].rk in RK_LOCAL, RK_SELF, RK_SELF_FIELD
  ctx.exprs[v].kind in EK_IDENT, EK_INT, EK_FLOAT, EK_BOOL
 
 // Only a direct address or method receiver on isolated inline storage.
@@ -38,7 +34,7 @@ _head(sc *SCtx, st *State, id, skip uint) Head:
  bad = Head{vid=NO}
  if ex.kind != EK_CALL: return bad
  ce = &sm.einfo[ex.a]; f = ce.r1; head = NO; slot = 0
- if ce.rk == RK_METHOD && ce.r2 == 0: head = ctx.exprs[ex.a].a
+ if ce.rk == RK_METHOD: head = if ce.r2 == 1: NO else: ctx.exprs[ex.a].a
  elif ce.rk == RK_FN && ex.ival > 0:
   first = ctx.cargs[ex.d].val
   p = safety_util.arg_to_param(sm, id, 0)
@@ -53,10 +49,13 @@ _head(sc *SCtx, st *State, id, skip uint) Head:
   if grp == skip: nested = arg
   elif !scalar_leaf(sm, arg, skip == 0): return bad
  if slot == 0 && skip != 0:
-  while ctx.exprs[head].kind == EK_FIELD:
-   t = sm.einfo[head].ty
-   if sm.einfo[head].rk != RK_FIELD || t == NO || sm.tys[t].kind != K_STRUCT: return bad
-   head = ctx.exprs[head].a
+  while head != NO:
+   ei = sm.einfo[head]
+   if !(ei.rk in RK_FIELD, RK_SELF_FIELD): break
+   if ei.ty == NO || sm.tys[ei.ty].kind != K_STRUCT: return bad
+   head = if ei.rk == RK_SELF_FIELD: NO else: ctx.exprs[head].a
+ if head == NO || sm.einfo[head].rk == RK_SELF:
+  return Head{vid=safety_field.direct_param(sc,st,sc.self_vid) fid=f slot=slot nested=nested}
  v = safety_field.param_root(sc,st,head)
  if v == NO: v = _local(sc, st, head, slot == 0)
  Head{vid=v fid=f slot=slot nested=nested}
@@ -76,10 +75,48 @@ _scalar_update(sm *Sema, f uint) bool:
 allows(sc *SCtx, st *State, id, i, j uint) bool:
  if i != 0 || j == 0: return false
  outer = _head(sc, st, id, j); sm = sc.sm
- if outer.vid == NO || outer.nested == NO || !_scalar(sm, outer.nested): return false
+ if outer.vid == NO || outer.nested == NO || !safety_cursor.number(sm, outer.nested): return false
  inner = _head(sc, st, outer.nested, 0)
  if inner.vid != outer.vid || inner.slot >= 16: return false
  f = inner.fid; slot = inner.slot; sig = &sm.fns[f]; sum = sc.sum
  if sig.fallible || sig.has_trust || sig.has_arena_trust || ((sig.decl_eff | sig.inf_eff) & (~(EFF_MEM | EFF_STATE | EFF_DIV))) != 0: return false
  if outer.slot == 0 && (((sig.decl_eff | sig.inf_eff) & (EFF_MEM | EFF_STATE)) != 0 || !_scalar_update(sm, f)): return false
  !sum.closes_slot(f, slot) && !sum.arena_mutates_slot(f, slot) && !sum.stores_to_global(f, slot) && !sum.stores_into(f, slot, slot)
+
+// Both indexes and computed destinations need their storage until the store.
+pkg target_first(sm *Sema, indirect uint) bool:
+ indirect!=NO && (sm.ctx.exprs[indirect].kind in EK_INDEX,EK_CALL)
+
+pkg address(sc *SCtx,st *State,id,base uint) uses alloc:
+ // Copy roots into the reservation stack before checking any nested operand.
+ o=sc.tmp_own; o.b.clear()
+ sc.reserving=true
+ safety_borrow.collect_place_owners(sc,id,st,&o.b)
+ sc.reserving=false
+ if o.b.len==1:
+  root,field=safety_index.index_slot(sc,st,base)
+  if root==o.b[0] { sc.idx_own.push(IndexRoot{root field}); return }
+ for v in o.b: sc.idx_own.push(IndexRoot{v 0})
+
+pkg conflict(sc *SCtx,v,field,key,fi,ln,col uint) bool uses alloc mem io:
+ for i in sc.idx_base..sc.idx_own.len:
+  e=sc.idx_own[i]
+  if e.root!=v || (e.field!=0 && field!=0 && e.field!=field): continue
+  name=lname(sc,v)
+  msg=trust { pool.join3(&sc.sm.ctx.sp,"cannot mutate '",name,"' while its address is needed for indexing or assignment") }
+  emit_e132(sc,key,fi,ln,col,msg)
+  return true
+ false
+
+// A computed address needs its roots through the store. A buffer view needs them until last use.
+pkg returned_pointer(sc *SCtx,st *State,id,arg uint,out *Vec<uint>) uses alloc:
+ sm=sc.sm; rt=sm.einfo[id].ty; ei=sm.einfo[arg]
+ if rt==NO || !sm.is_ptr(rt) || ei.ty==NO || !sm.is_ptr(ei.ty): return
+ if !sc.reserving && sm.vec_buf_elem(ei.ty)==NO: return
+ if ei.rk==RK_LOCAL:
+  // Rebinding a local pointer does not change the address it already returned.
+  v=ei.r1
+  if v<sc.is_param.len && sc.is_param[v]!=0: safety_util.push_u_uniq(out,v)
+  if v<st.flags.len && (st.flags[v]&FL_PAL)!=0: safety_pointer.pointer_roots(sc,st,arg,out)
+ elif sm.ctx.exprs[arg].kind in EK_IDENT,EK_FIELD:
+  safety_borrow.collect_place_owners(sc,arg,st,out)

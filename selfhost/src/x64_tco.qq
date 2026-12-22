@@ -64,20 +64,11 @@ setup_tco_acc(g *XGen, fid uint) uint:
  if k != 2: return k
  cs_pool uint[8] = [RBX, R12, R13, R14, R15, RDI, RSI, 0]
  cs_n = if g.is_win: 7 else: 5
- used = 0
- for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
- for i..g.hc_n { if g.hc_r[i] != 0: used |= 1 << (g.hc_r[i] as uint) }
- if g.self_reg != 0: used |= 1 << g.self_reg
- if g.sret_reg != 0: used |= 1 << g.sret_reg
- for i..cs_n:
-  r = cs_pool[i]
-  if (used & (1 << r)) == 0:
-   g.tco_acc_reg = r
-   found = false
-   for j..g.n_saved { if g.saved_regs[j] == r { found = true; break } }
-   if !found { g.saved_regs[g.n_saved] = r; g.n_saved++ }
-   return 2
- 0
+ r = reg_alloc.pick(cs_pool[..cs_n], g.gp_mask)
+ if r == 0: return 0
+ g.tco_acc_reg = r; g.gp_mask |= 1 << r
+ g.saved_regs[g.n_saved] = r; g.n_saved++
+ 2
 
 _store_call_args_loop(g *XGen, call_eid uint) uses alloc mem:
  f = g.sm.fns[g.cur_fn]
@@ -290,6 +281,7 @@ try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
  if g.loc_ty.len != 1 || g.loc_nopin[0] != 0: return false
  g.loc_off.clear(); g.loc_off.push(0)
  g.loc_reg[0] = RBX; g.n_saved = 2; g.saved_regs[0] = RBX; g.saved_regs[1] = R12
+ g.gp_mask = (1 << RBX) | (1 << R12)
  g.hc_n = 0; g.n_xsaved = 0; g.uses_r89 = true
  g.tcur = 16; g.tmax = 16; g.tpin = 16; g.sret_off = 0; g.self_off = 0
  g.tco_pos = NO; g.tco_acc_reg = 0; g.frameless = false

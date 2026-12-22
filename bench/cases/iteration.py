@@ -204,7 +204,7 @@ struct Report: lines vec.Vec<Row>, totals,counts str.Buf
 Report.record(q,n uint) uses alloc: _write(n=n r=self q=q)
 _write(r *Report,q,n uint) uses alloc: r._columns(q,n)
 Report._columns(q,n uint) uses alloc:
- totals.push_u64(n)
+ totals.push(f"{n}")
  self.counts.push_u64(q)
 separate(s str,r *Report) uses alloc:
  r.totals.push(s)
@@ -214,6 +214,8 @@ Report.render() uses alloc:
   if i>0: separate(r=self s=",")
   record(row.qty,row.qty*row.unit)
 """
+
+_BUMP = "bump(v *vec.Vec<Row>) uint uses alloc { v.push(Row{}); 1 }\n"
 
 _ENTRY = """import std/str
 import std/vec
@@ -326,6 +328,9 @@ f() uses alloc:
  assert(r.totals.as_str()=="6,20" && r.counts.as_str()=="2,5" && r.lines.len==2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("multi_chain_middle", _COLUMNS.replace(" self.counts", " lines.reserve(1)\n self.counts"), "err:E130"),
+    Case("iteration_multi_format_effect", "temporal", "check", "err:E130",
+         _COLUMNS.replace('f"{n}"', 'f"{bump(&lines)}"') + _BUMP,
+         must_contain=("while iterating",), selfhost_strict=True),
     *[Case(f"iteration_nested_helper_{field}_values", "temporal", "check", expected,
            f"""import std/vec
 struct Grid: rows,cols,keys,values vec.Vec<uint>
@@ -340,8 +345,7 @@ collect(g *Grid) uses alloc:
       for field, expected in (("keys", "pass"), ("rows", "err:E130"), ("cols", "err:E130"))],
     _check("forward_self", _REPORT.replace("text.push(s)", "lines.push(Row{1 1})"), "err:E130"),
     _check("forward_named", _REPORT.replace("write(n=n+1 out=&r.text)", "r.lines.push(Row{n n})"), "err:E130"),
-    _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") +
-           "bump(v *vec.Vec<Row>) uint uses alloc { v.push(Row{}); 1 }", "err:E130"),
+    _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") + _BUMP, "err:E130"),
     *[Case("iteration_forward_index_" + label, "temporal", "check", "err:E132",
            """struct S: ns,slots,out Vec<uint>
 S.append(n uint) uses alloc: out.push(n)

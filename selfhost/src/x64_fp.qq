@@ -53,16 +53,12 @@ intern_ro_fp(g *XGen, bits, nb uint) uint uses alloc:
 // --- 2. XMM register allocator & Win64 callee-saved xmm6..xmm15 prologue/epilogue ---
 xreg_of(g *XGen, lid uint) uint: if lid < g.loc_xreg.len: g.loc_xreg[lid] as uint else: 0
 
-_add_xsaved(g *XGen, xr uint):
- for i..g.n_xsaved { if (g.xsaved_regs[i] as uint) == xr: return }
- g.xsaved_regs[g.n_xsaved] = xr as byte; g.n_xsaved++
-
 /// Allocates `xmm4..xmm15` to hot `f64`/`f32` locals (`loc_xreg`).
 /// SysV: caller-saved `xmm4..xmm15` for non-call-crossing locals only (0 saves).
 /// Win64: caller-saved `xmm4..xmm5` (0 saves) + callee-saved `xmm6..xmm15` (128-bit `movups` save/restore).
 color_xmm(g *XGen, has_cl, is_lf bool) uses alloc:
  n = g.loc_ty.len
- g.loc_xreg.reset_zeros(n); g.n_xsaved = 0; g.xsave_off = 0
+ g.loc_xreg.reset_zeros(n); g.xreg_mask = 0; g.n_xsaved = 0; g.xsave_off = 0
  for i..n:
   if g.loc_nopin[i]==0 && g.sm.is_float(g.loc_ty[i]) && g.sc_s[i]!=NO && g.loc_wt[i]>1: g.loc_off.push(i)
  reg_alloc.prioritize(&g.loc_off, &g.loc_wt)
@@ -72,14 +68,14 @@ color_xmm(g *XGen, has_cl, is_lf bool) uses alloc:
   bs = g.sc_s[best]; be = g.sc_e[best]; used = 0
   for pi..pinned { j = g.loc_off[pi]; if !(g.sc_e[j] < bs || be < g.sc_s[j]) { used |= 1 << (g.loc_xreg[j] as uint) } }
   no_call = is_lf || (!has_cl && !reg_alloc.crosses(&g.sc_cpts, bs, be))
-  got = 0
-  if !g.is_win:
-   if no_call { for xr in 4..16 { if (used & (1 << xr)) == 0 { got = xr; break } } }
-  else:
-   if no_call { for xr in 4..6 { if (used & (1 << xr)) == 0 { got = xr; break } } }
-   if got == 0 && (no_call || g.loc_wt[best] >= 8) { for xr in 6..16 { if (used & (1 << xr)) == 0 { got = xr; _add_xsaved(g, xr); break } } }
-  if got == 0: continue
+  if !no_call && (!g.is_win || g.loc_wt[best] < 8): continue
+  free = ~used & (if no_call: 0xfff0 else: 0xffc0)
+  if free == 0: continue
+  got = ctz(free)
+  if g.is_win && got >= 6 && (g.xreg_mask & (1 << got)) == 0:
+   g.xsaved_regs[g.n_xsaved] = got as byte; g.n_xsaved++
   g.loc_xreg[best] = got as byte
+  g.xreg_mask |= 1 << got
   g.loc_off[pinned] = best; pinned++
  g.loc_off.clear()
 
@@ -93,15 +89,13 @@ emit_xmm_restore(g *XGen) uses alloc:
 
 /// Returns a free caller-saved XMM register (`xmm4..xmm15` SysV, `xmm4..xmm5` Win64) not used by caller's `loc_xreg`.
 alloc_inl_xreg(g *XGen, used_x *uint) uint:
- lim = if g.is_win: 6 else: 16
- for xr in 4..lim { if (*used_x & (1 << xr)) == 0 { *used_x |= 1 << xr; return xr } }
- 0
+ free = ~(*used_x) & (if g.is_win: 0x30 else: 0xfff0)
+ if free == 0: return 0
+ got = ctz(free)
+ *used_x |= 1 << got
+ got
 
-used_xmask(g *XGen) uint:
- if g.inl_depth != 0: return 0xffff
- u = 0
- for i..g.loc_xreg.len { if g.loc_xreg[i] != 0: u |= 1 << (g.loc_xreg[i] as uint) }
- u
+used_xmask(g *XGen) uint: if g.inl_depth != 0: 0xffff else: g.xreg_mask
 
 // --- 3. Proven-non-negative unsigned int (`< 2^63`) & float literal helpers ---
 is_u64_nonneg(sm *Sema, eid uint) bool:

@@ -193,6 +193,7 @@ pub(super) struct SCtx {
     pub iter_owners: Vec<(IndexRoot, Option<TyId>)>,
     pub match_owners: Vec<(VarId, bool)>, // borrowed payload, const source
     pub index_roots: Vec<IndexRoot>,
+    pub reserving: bool,
     pub cleanups: Vec<Vec<super::safety_defer::Cleanup>>,
     pub auto: super::implicit::Locals,
     pub splits: super::safety_alias::Splits,
@@ -272,13 +273,13 @@ impl Checker<'_> {
             self.emit_e123(sc, ExprId(key), span, msg.into());
             return;
         }
+        if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
         let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b);
         if sc.index_roots.iter().copied().any(conflict) {
-            let on = sc.name_of(owner).to_string();
-            self.emit_e132(sc, key, span, format!("cannot mutate '{on}' while computing an index or pointer offset"));
+            let msg = format!("cannot mutate '{}' while its address is needed for indexing or assignment", sc.name_of(owner));
+            return self.emit_e132(sc, key, span, msg);
         }
-        if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
-        sc.forget_records(owner);
+        sc.forget_records(owner, field);
         if writer.is_none_or(|(v, _)| v != owner) && self.string_param(sc, owner) {
             st.alias.insert(owner);
         }
@@ -339,7 +340,7 @@ impl Checker<'_> {
             let field = self.write_slot(arena, target, indexed, sum, sc, st);
             if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
         }
-        let projection = if st.fields.is_empty() { None } else { self.cursor_write(arena, target, key, sum) };
+        let projection = self.cursor_write(arena, target, key, sum, sc, st);
         // Use the parameter type before peeling '&' to distinguish p from &rows[i].
         let via = if assignment && !sc.iter_owners.is_empty() && let Expr::Deref(p) = *expr {
             Some(self.expr_ty[p.0 as usize])

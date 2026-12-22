@@ -139,6 +139,8 @@ impl Checker<'_> {
                 }
                 Stmt::Assign { target, op, value } => {
                     let dest = self.expr_res.get(target);
+                    let first = target_first(arena, indirect_target(arena, *target));
+                    if first { self.expr_flow(arena, *target, fl); }
                     let v = self.binding_flow(arena, *value, self.expr_ty[target.0 as usize], matches!(dest, Some(ExprRes::Local(_))), fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), v.0);
                     if let Some(ExprRes::Local(n)) = dest {
@@ -151,7 +153,7 @@ impl Checker<'_> {
                     } else if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = dest {
                         self.assign_cap_flow(arena, *ci, *value, v, fl);
                     } else {
-                        let _ = self.expr_flow(arena, *target, fl);
+                        if !first { self.expr_flow(arena, *target, fl); }
                         let dpm = self.write_mask(arena, *target, fl);
                         if !self.is_interior_target(arena, *target, fl) { fl.mut_p |= dpm; }
                         if !fl.in_arena_trust && (self.in_ar_place(arena, fl.is_ar, *target) || self.ty_has_ar_expr(fl.has_ar, *target)) { fl.ar_m |= dpm; }

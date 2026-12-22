@@ -6,13 +6,13 @@ import std/map
 struct Page: src str
 struct Tag: name, raw str
 struct Attr: key, value str
-struct Attrs: pos uint, names map.U64Map, _n uint, _k uint[8]
+struct Attrs: pos uint, names map.U64Map, _n uint, _sd uint, _k uint[8]
 
 /// Creates a reusable attribute cursor. Call `clear` before scanning a different tag.
 attrs() Attrs: Attrs{names=map.u64_new()}
 /// Reset for the next tag. Keep small tables without clearing a large allocation on every later tag.
 Attrs.clear() uses alloc:
- pos=0; _n=0
+ pos=0; _n=0; _sd=0
  if names.cap>128: names.close() elif names.len>0: names.clear()
 
 /// Wraps borrowed HTML for scanning without copying it or building a tree.
@@ -232,7 +232,9 @@ _attr_hash(k0,k1 uint,k str) uint:
 /// Iterate unique names in source order, matching without ASCII case. Call it.clear() before switching tags.
 /// Pass optional `low`/`dec` scratch buffers to lowercase keys and decode values in the same scan.
 Tag.next_attr(it *Attrs,low ?*str.Buf=none,dec ?*str.Buf=none) ?Attr uses alloc:
- s=raw; n=s.len; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
+ s=raw; n=s.len
+ if it._sd==0: it._sd=map.mix_seed(s)|1
+ sd=it._sd; k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
  while it.pos<n:
   i=it.pos
   while i<n { c=s[i]; if c>'='||!(_space(c)||c=='/'||c=='='): break; i++ }
@@ -335,10 +337,10 @@ _named_ref(b *str.Buf,name str) bool:
   "gt","GT": b.push_byte('>')
   "quot","QUOT": b.push_byte('"')
   "apos": b.push_byte('\'')
-  "nbsp": b.push("\xc2\xa0")
+  "nbsp","NonBreakingSpace": b.push("\xc2\xa0")
   "copy","COPY": b.push("©")
   "reg","REG": b.push("®")
-  "trade": b.push("™")
+  "trade","TRADE": b.push("™")
   "eacute": b.push("é")
   "ndash": b.push("–")
   "mdash": b.push("—")
@@ -405,7 +407,7 @@ test "raw text, nested elements and unfinished markup":
 
 test "decode numeric Unicode scalars and preserve unknown references":
  b=str.buf_new()
- assert(decode("&lt;&AMP;&gt;&#65;&#xE9;&#X6587;&#x1f600;",&b)=="<&>Aé文😀")
+ assert(decode("&lt;&AMP;&gt;&TRADE;&NonBreakingSpace;&#65;&#xE9;&#X6587;&#x1f600;",&b)=="<&>™\xc2\xa0Aé文😀")
  assert(decode("&#0;&#xD800;&#1114112;&#9999999999999999999999;",&b)=="����")
  assert(decode("&&amp;lt;&unknown;&#x;&#A;&#12g;&amp",&b)=="&&lt;&unknown;&#x;&#A;&#12g;&amp")
  assert(decode("&#00000000000000000000000000000000000065;",&b)=="A")

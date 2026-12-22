@@ -69,7 +69,7 @@ min_f(a,b f64) f64: if a>b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)|f
 max_f(a,b f64) f64: if a<b||a!=a: b elif a==0&&b==0: f64_from_bits(f64_bits(a)&f64_bits(b)) else: a
 /// Clamps `x` to the inclusive bounds and preserves a NaN input.
 clamp_f(x,lo,hi f64) f64: if is_nan(x): x else: min_f(max_f(x,lo),hi)
-/// Bit-exact IEEE-754 rounding (`trunc`, `floor`, `ceil`, `round` half-away-from-zero).
+/// Rounds toward zero, preserving signed zero.
 trunc(x f64) f64:
  b=f64_bits(x); e=(b>>52)&0x7ff
  if e>=1075: return x
@@ -275,7 +275,7 @@ _trig_sc(x f64) (uint,f64):
 sin(x f64) f64 { if x-x!=0: return nan(); if x==0: return x; q,r=_trig_sc(x); v=if (q&1)==0: _sin_k(r) else: _cos_k(r); if q<2: v else: -v }
 /// Returns the cosine of an angle in radians, or NaN for a nonfinite input.
 cos(x f64) f64 { if x-x!=0: return nan(); if x==0: return 1; q,r=_trig_sc(x); v=if (q&1)==0: _cos_k(r) else: _sin_k(r); if ((q+1)&2)==0: v else: -v }
-/// Tangent `tan(x)` with IEEE-754 edge cases (`±0.0`, `±Inf`/`NaN` -> `NaN`) and Payne-Hanek reduction.
+/// Returns the tangent of an angle in radians. Preserves signed zero and returns NaN for nonfinite input.
 tan(x f64) f64:
  if x-x!=0: return nan()
  if x==0: return x
@@ -339,7 +339,7 @@ min_f32(a,b f32) f32: min_f(a as f64,b as f64) as f32
 max_f32(a,b f32) f32: max_f(a as f64,b as f64) as f32
 /// Clamps `x` to `[lo, hi]` in single precision, preserving a NaN input.
 clamp_f32(x,lo,hi f32) f32: clamp_f(x as f64,lo as f64,hi as f64) as f32
-/// Linearly interpolates between `a` and `b` by `t` in single precision (exact at `t == 0`, `t == 1`, and `a == b`).
+/// Interpolates from `a` to `b` as `t` goes from 0 to 1. A NaN input returns NaN even at an endpoint.
 lerp_f32(a,b,t f32) f32: if a!=a||b!=b||t!=t: nan() as f32 elif t==0: a elif t==1: b elif !is_finite(t as f64): ((a as f64)+(t as f64)*((b as f64)-(a as f64))) as f32 elif a==b: a else: ((1-(t as f64))*(a as f64)+(t as f64)*(b as f64)) as f32
 /// Smooth Hermite interpolation between edges `e0` and `e1` in single precision.
 smoothstep_f32(e0,e1,x f32) f32 { if e0!=e0||e1!=e1||x!=x: return nan() as f32; if e0==e1: return if x<e0: 0 else: 1; if e0<e1 { if x<=e0: return 0; if x>=e1: return 1 } else { if x>=e0: return 0; if x<=e1: return 1 }; t=clamp_f(((x as f64)-(e0 as f64))/((e1 as f64)-(e0 as f64)),0,1); (t*t*(3-2*t)) as f32 }
@@ -367,7 +367,7 @@ atan2_f32(y,x f32) f32: atan2(y as f64,x as f64) as f32
 asin_f32(x f32) f32 { xd=x as f64; ax=abs_f(xd); if ax<=1: atan2(xd,sqrt((1-ax)*(1+ax))) as f32 else: nan() as f32 }
 /// Returns the single-precision principal arccosine in radians (`[0, pi]`), or NaN for `|x| > 1`.
 acos_f32(x f32) f32 { xd=x as f64; ax=abs_f(xd); if ax<=1: atan2(sqrt((1-ax)*(1+ax)),xd) as f32 else: nan() as f32 }
-/// Overflow- and underflow-safe single-precision Euclidean distance `sqrt(x^2 + y^2)`.
+/// Computes `sqrt(x^2 + y^2)` in `f64`. Rounding to `f32` can overflow to positive infinity.
 hypot_f32(x,y f32) f32: hypot(x as f64,y as f64) as f32
 /// Returns the single-precision natural exponential `e^x`.
 exp_f32(x f32) f32: exp(x as f64) as f32
@@ -380,7 +380,7 @@ pow_f32(x,y f32) f32: pow(x as f64,y as f64) as f32
 is_pow2(x uint) bool: x!=0&&(x&(x-1))==0
 /// Smallest power of two >= `x` (returns `1` for `0`, `0` if `x > 2^63`).
 next_pow2(x uint) uint { if x<=1: return 1; if x>0x8000_0000_0000_0000: return 0; v=x-1; v|=v>>1; v|=v>>2; v|=v>>4; v|=v>>8; v|=v>>16; v|=v>>32; v+1 }
-/// Rotate `x` left/right by `k & 63` bits (shift-safe for `k == 0` and `k >= 64`).
+/// Rotates `x` left by `k % 64` bit positions.
 rotl(x,k uint) uint: (x<<(k&63))|(x>>((0-k)&63))
 /// Rotates `x` right by `k % 64` bit positions.
 rotr(x,k uint) uint: (x>>(k&63))|(x<<((0-k)&63))
@@ -389,7 +389,7 @@ popcnt(x uint) uint:
  v=x-((x>>1)&0x5555_5555_5555_5555)
  v=(v&0x3333_3333_3333_3333)+((v>>2)&0x3333_3333_3333_3333)
  (((v+(v>>4))&0x0f0f_0f0f_0f0f_0f0f)*0x0101_0101_0101_0101)>>56
-/// Count leading/trailing zero bits in `x` (`clz(0) == ctz(0) == 64`).
+/// Counts leading zero bits, returning 64 for zero.
 clz(x uint) uint { v=x; v|=v>>1; v|=v>>2; v|=v>>4; v|=v>>8; v|=v>>16; v|=v>>32; 64-popcnt(v) }
 /// Counts trailing zero bits, returning 64 for zero.
 ctz(x uint) uint: popcnt((x&(0-x))-1)
@@ -397,7 +397,7 @@ ctz(x uint) uint: popcnt((x&(0-x))-1)
 ilog2(x uint) uint: if x==0: 0 else: 63-clz(x)
 /// Wrapping 64-bit unsigned integer exponentiation (`base^exp mod 2^64`).
 pow_u64(base,exp uint) uint { acc=1; b=base; e=exp; while e>0 { if (e&1)!=0: acc*=b; b*=b; e>>=1 }; acc }
-/// Greatest common divisor (Euclidean) and overflow-reduced LCM.
+/// Returns the greatest common divisor, or zero if both inputs are zero.
 gcd(a,b uint) uint { x=a; y=b; while y!=0 { t=x%y; x=y; y=t }; x }
 /// Returns the least common multiple, zero if either input is zero. The final product can wrap.
 lcm(a,b uint) uint { if a==0||b==0: return 0; g=gcd(a,b); if g==0: 0 else: (a/g)*b }

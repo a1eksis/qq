@@ -240,6 +240,13 @@ _result_bound(sm *Sema,id,fr uint) ?uint:
  elif !f.flag && e.a==BO_SHR:
   k=_number(sm,e.c) else return none
   bound=limit>>(k&63)
+ elif !f.flag && lt==fr && e.a==BO_SHL:
+  k=_number(sm,e.c) else return none
+  shift=k&63
+  a=_result_bound(sm,e.b,lt) else return none
+  // Check before shifting so loss of high bits cannot shrink the bound.
+  if a>(limit>>shift): return none
+  bound=a<<shift
  elif !f.flag && !sm.is_signed(lt) && e.a==BO_REM:
   k=_number(sm,e.c) else return none
   if k==0: return none
@@ -259,6 +266,14 @@ fits_result(sm *Sema,id,fr,to uint) bool:
  if sm.ctx.exprs[id].kind!=EK_BINARY || !sm.is_int(to): return false
  bound=_result_bound(sm,id,fr) else return false
  bound<=_integer_max(sm.tys[to])
+
+// Shifts and pointer offsets keep the left type regardless of the count's width.
+pkg integer_rhs(sm *Sema,lt,rt,fi,ln,col uint,report bool,what str="shift count") uint uses alloc mem io:
+ if report && lt!=T_ERR && rt!=T_ERR && !sm.is_float(lt) && !sm.is_int(rt):
+  tn=sm.fmt_ty(rt)
+  b=f"{what} must be an integer, got '{tn}'"
+  err_code(sm.ctx,"E116",fi,ln,col,sm.ctx.sp.take(&b))
+ lt
 
 _float_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
@@ -426,7 +441,8 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  ft=check_expr_m(fc,first,aexp,peer)
  goal=if sr==INT_EXPR && a<b && !fc.sm.is_float(ft): NO elif ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
  st=check_expr_m(fc,second,goal,consts.MODE_CMP)
- if ft==st && T_BOOL<=ft<=T_I64: return if ic: T_BOOL else: ft
+ shift=op in BO_SHL,BO_SHR
+ if ft==st && T_BOOL<=ft<=T_I64 && !(shift && ft==T_BOOL): return if ic: T_BOOL else: ft
  lt=if a<b: st else: ft
  rt=if a<b: ft else: st
  if ic && (fc.sm.is_opt(lt) || fc.sm.is_opt(rt)):
@@ -455,7 +471,8 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,"invalid binary operator on float")
  if ic { safety_util.check_mixed_cmp(fc.sm, lt, rt, ex.file, ex.line, ex.col, fc.report); return T_BOOL }
  if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt): return T_ERR
- if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
+ if shift: return integer_rhs(fc.sm,lt,rt,ex.file,ex.line,ex.col,fc.report && fc.sm.ctx.errs==before)
+ if fc.sm.can_widen(lt,rt): rt else: lt
 
 _operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem io:
  if v.is_fl: return interp_expr.eval_cast_scalar(sm,v.val,v.ty,ty)

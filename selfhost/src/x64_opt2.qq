@@ -113,10 +113,6 @@ scan_hc_bin(g *XGen, op, lhs, rhs, ty uint):
 
 alloc_hc(g *XGen, is_lf, uses_r89 bool):
  if g.hc_n == 0: return
- used = 0
- for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
- if g.self_reg != 0: used |= 1 << g.self_reg
- if g.sret_reg != 0: used |= 1 << g.sret_reg
  cs_pool uint[8] = [RBX, R12, R13, R14, R15, RDI, RSI, 0]
  cs_n = if g.is_win: 7 else: 5
  lf_pool uint[4] = [0, 0, 0, 0]; lf_n = 0
@@ -124,18 +120,12 @@ alloc_hc(g *XGen, is_lf, uses_r89 bool):
   if !uses_r89 { lf_pool[0] = R8; lf_pool[1] = R9; lf_n = 2 }
   if !g.is_win { lf_pool[lf_n] = RDI; lf_pool[lf_n + 1] = RSI; lf_n += 2 }
  for i..g.hc_n:
-  got = 0
-  if is_lf:
-   for k..lf_n { r = lf_pool[k]; if (used & (1 << r)) == 0 { got = r; break } }
+  got = if lf_n > 0: reg_alloc.pick(lf_pool[..lf_n], g.gp_mask) else: 0
   if got == 0:
-   for k..cs_n:
-    r = cs_pool[k]
-    if (used & (1 << r)) == 0:
-     got = r; fnd = false
-     for s..g.n_saved { if g.saved_regs[s] == r { fnd = true; break } }
-     if !fnd { g.saved_regs[g.n_saved] = r; g.n_saved++ }
-     break
-  if got != 0 { g.hc_r[i] = got as byte; used |= 1 << got }
+   got = reg_alloc.pick(cs_pool[..cs_n], g.gp_mask)
+   if got == 0: break
+   g.saved_regs[g.n_saved] = got; g.n_saved++
+  g.hc_r[i] = got as byte; g.gp_mask |= 1 << got
 
 emit_hc_init(g *XGen) uses alloc:
  for i..g.hc_n { if g.hc_r[i] != 0: g.a.mov_ri64(g.hc_r[i] as uint, g.hc_v[i]) }
@@ -211,16 +201,10 @@ _stmts_cf_r89(g *XGen, s, n uint) bool:
  true
 
 alloc_loop_bound_reg(g *XGen, st Stmt) uint:
- if st.filter != NO || g.uses_r89 || (!g.release && st.f > 0) || !_stmts_cf_r89(g, st.c, st.d): return 0
- used = g.lp_bregs
- for i..g.loc_reg.len { if g.loc_reg[i] != 0: used |= 1 << g.loc_reg[i] }
- if g.self_reg != 0: used |= 1 << g.self_reg
- if g.sret_reg != 0: used |= 1 << g.sret_reg
- if g.tco_acc_reg != 0: used |= 1 << g.tco_acc_reg
- for i..g.hc_n { if g.hc_r[i] != 0: used |= 1 << (g.hc_r[i] as uint) }
- if (used & (1 << R8)) == 0: return R8
- if (used & (1 << R9)) == 0: return R9
- 0
+ if st.filter != NO || g.uses_r89 || (!g.release && st.f > 0): return 0
+ free = ~g.gp_mask & ((1 << R8) | (1 << R9))
+ if free == 0 || !_stmts_cf_r89(g, st.c, st.d): return 0
+ ctz(free)
 
 // --- 4. Simple `while` loop rotation predicate ---
 can_rot_while(sm *Sema, cond uint) bool:

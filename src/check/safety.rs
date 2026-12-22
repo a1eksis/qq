@@ -312,16 +312,16 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn safety_assign(&mut self, arena: &Arena, sid: StmtId, target: ExprId, op: AssignOp, value: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
-        let (mark, indirect) = (sc.index_roots.len(), indirect_target(arena, target));
-        let indexed = matches!(indirect, Some(Expr::Index { .. }));
-        if indexed { self.safety_expr(arena, target, sum, sc, st, Dest::Place); }
-        if indirect.is_some() && self.needs_index_reservation(arena, value, sum) {
-            let base = match *arena.get_expr(target).0 { Expr::Index { base, .. } => base, _ => target };
-            self.reserve_index(arena, target, base, sum, sc, st);
-        }
-        let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
         let (te, tt) = (arena.get_expr(target).0, self.expr_ty[target.0 as usize]);
         if op == AssignOp::Set && matches!(te, Expr::Deref(_)) { self.plan_deref(arena, target, sc, sum); }
+        let (mark, indirect) = (sc.index_roots.len(), indirect_target(arena, target));
+        let reserved = target_first(arena, indirect);
+        if reserved { self.safety_expr(arena, target, sum, sc, st, Dest::Place); }
+        if indirect.is_some() && self.needs_index_reservation(arena, value, sum) {
+            let base = match *te { Expr::Index { base, .. } => base, _ => target };
+            self.reserve_address(arena, target, base, sum, sc, st);
+        }
+        let pa = if op == AssignOp::Set { self.is_param_alias_expr(arena, value, sum, sc, st) } else { false };
         let mut incoming = Vec::new();
         if !st.fields.is_empty() && op == AssignOp::Set && let Some(ExprRes::Local(name)) = self.expr_res.get(&target) {
             match sc.lookup(name) {
@@ -335,7 +335,7 @@ impl Checker<'_> {
             self.check_const_value(arena, value, Some(tt), sum, sc);
             self.check_temporary_view(arena, value, sum, sc);
         }
-        let mut val_esc = if indexed && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
+        let mut val_esc = if reserved && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
             else { self.safety_expr(arena, value, sum, sc, st, dest) };
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
@@ -368,7 +368,7 @@ impl Checker<'_> {
         let restored = owning && matches!(te, Expr::Deref(p) if self.restore_param(*p, sc, st));
         let mut reinit = restored || (op == AssignOp::Set && !owning && matches!(te, Expr::Deref(p) if self.revive_closed_deref(arena, *p, sc, st)));
         let shorthand = matches!(self.expr_res.get(&target), Some(ExprRes::WithField(..)));
-        if !indexed && !reinit && (op != AssignOp::Set || !matches!(te, Expr::Ident(_)) || shorthand) {
+        if !reserved && !reinit && (op != AssignOp::Set || !matches!(te, Expr::Ident(_)) || shorthand) {
             if op == AssignOp::Set && (matches!(te, Expr::Field { .. }) || shorthand) && !st.closed_paths.is_empty()
                 && let Some((v, p)) = self.extract_var_path(arena, target, sc)
                 && !p.is_empty() && !st.closed.contains(&v) && !st.freed.contains(&v) && !st.moved.contains(&v) && st.is_path_closed(v, &p)

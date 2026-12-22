@@ -11,12 +11,13 @@ struct Baseline:
  cg_head, eff_head, any_m Vec<uint>
  cg_edges Vec<CgEdge>
  eff_edges Vec<EffEdge>
- taken_fns, fn_scoped_pend Vec<byte>
+ taken_fns Vec<byte>
+ fn_limit Vec<word>
  has_chan, indirect_close, flow_failed, valid bool
 
 Baseline.clear():
  safety_flow.clear_sum(&sum); cg_head.clear(); eff_head.clear(); any_m.clear()
- cg_edges.clear(); eff_edges.clear(); taken_fns.clear(); fn_scoped_pend.clear()
+ cg_edges.clear(); eff_edges.clear(); taken_fns.clear(); fn_limit.clear()
  has_chan = false; indirect_close = false; flow_failed = false; valid = false
 
 struct FnCtx:
@@ -25,7 +26,7 @@ struct FnCtx:
  scopes Vec<ScopeVar>
  depth uint
  withs Vec<WithVar>
- next_lid, inf_ret, empty_return uint
+ next_lid, inf_ret, empty_return, probe_fid uint
  has_inf, inf_ret_ca, has_callbacks, value_return, flow_failed, indirect_close bool
  raised Vec<str>
  eff, decl_eff, type_eff, loop_d uint
@@ -60,6 +61,8 @@ FnCtx.record_caller(callee uint) uses alloc:
 
 FnCtx.record_call(callee uint,by_type bool=false,site uint=NO) uses alloc:
  if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,in_trust,by_type,site=site)
+ // A later argument hint can replace the specialization selected during inference.
+ elif in_probe && callee > probe_fid: probe_fid = callee
 
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
@@ -79,7 +82,7 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
  imports.validate_imports(sm); sm.sync_tables()
  fc = _new_fctx(sm); saw_diag = vec.zeros<byte>(fc.sm.fns.len)
  old_sil = fc.sm.ctx.silent; fc.old_sil = old_sil; fc.sm.ctx.silent = true; fc.in_fp = true; mr0 = fc.sm.mono_rep.len
- ok = _infer_bodies(&fc, &saw_diag)
+ ok = _infer_bodies(&fc, &saw_diag, base=base)
  any_mono = fc.sm.mono_rep.len > mr0
  if any_mono: fc.sm.mono_rep.clear()
  fc.in_fp = false; fc.sm.ctx.silent = old_sil
@@ -99,19 +102,19 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
    owned.materialize(fc.sm)
    if b = base:
     hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&b.sum)
-    drop_plan.finalize_implicit_drops(&fc,&b.sum)
+    drop_plan.finalize_implicit_drops(&fc,&b.sum,flows)
     if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows,&b.sum)
    else:
     hc = safety.check_safety_cg(&fc,0,nf0,true,flows)
-    drop_plan.finalize_implicit_drops(&fc)
+    drop_plan.finalize_implicit_drops(&fc,none,flows)
     if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows)
    // Cleanup can add effects to callees of a global initializer.
    if fc.sm.ctx.errs==0 && fc.sm.drops.fn_cfs.len!=0:
     for gi..fc.sm.globals.len:
      if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
-   drop_plan.materialize_bodies(fc.sm)
+   drop_emit.materialize_bodies(fc.sm)
   closure.resolve_bounds(&fc)
-  for fi2..fc.sm.fns.len: _report_miss_eff(fc.sm, fi2)
+  for fi2..fc.sm.fns.len: report_miss_eff(fc.sm, fi2)
   ccall.report_iface_effects(fc.sm)
   if valid:
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
@@ -160,10 +163,10 @@ resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
   for ci..cfs.len: sm.drops.fn_cfs.push(cfs[ci])
 
 // A silent pass can request a final check without emitting an error (e.g. interface boxing).
-_infer_fn(fc *FnCtx, fi uint) bool:
+pkg infer_fn(fc *FnCtx, fi uint) bool:
  sm = fc.sm; pe = sm.ctx.errs; d0 = sm.ctx.diags.len
  sm.mono_limit_hit = false; sm.fns[fi].pending_global = false
- changed = _check_fn(fc, fi)
+ changed = check_fn(fc, fi)
  real = pe + (sm.ctx.diags.len - d0)
  fc.need_rep = fc.need_rep || sm.ctx.errs > real || sm.mono_limit_hit
  sm.ctx.errs = real
@@ -171,7 +174,7 @@ _infer_fn(fc *FnCtx, fi uint) bool:
 
 // Each completed wave can specialize another close method. Use the same
 // inference and convergence checks as source functions on the new suffix.
-check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none) uses alloc mem io:
+check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none, flows ?*ownership.Flows = none) uses alloc mem io:
  sm = fc.sm; cur = from
  while cur < sm.fns.len:
   while cur < sm.fns.len && drop_plan.is_helper(sm, cur): cur++
@@ -187,17 +190,13 @@ check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none) uses 
   _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
   owned.materialize(sm)
-  _=safety.check_safety_cg(fc,cur,end,false,none,false,sum_out)
+  _=safety.check_safety_cg(fc,cur,end,false,flows,false,sum_out)
   resolve_drops(fc, cur, end, unp0, pend0, rep0)
   cur = end
 
-infer_fn(fc *FnCtx, fi uint) bool uses alloc mem io: _infer_fn(fc, fi)
-check_fn(fc *FnCtx, fid uint) bool uses alloc mem io: _check_fn(fc, fid)
-report_miss_eff(sm *Sema, fid uint) uses alloc mem io: _report_miss_eff(sm, fid)
-
 _recheck(fc *FnCtx, replay const *Vec<byte>, fi uint, all bool) uses alloc mem io:
  while fi < fc.sm.fns.len:
-  if all || fi >= replay.len || replay[fi] != 0: _=_check_fn(fc, fi)
+  if all || fi >= replay.len || replay[fi] != 0: _=check_fn(fc, fi)
   fi++
 
 _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool uses alloc mem io:
@@ -206,7 +205,7 @@ _record_rev(sm *Sema, revs *Vec<uint>, idx, fi, ln, col uint, old_sil bool) bool
  if revs[idx] > n - sm.drops.h_fids.len { sm.ctx.silent = old_sil; err_code(sm.ctx, "E116", fi, ln, col, "type inference did not converge, add an explicit type"); return false }
  true
 
-_infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0) bool uses alloc mem io:
+_infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0, base ?*Baseline=none) bool uses alloc mem io:
  fc.infer_from=from; fc.has_callbacks=false
  sm = fc.sm; ng = sm.globals.len; has_ext = false
  for xi..sm.externs.len { ex = sm.externs[xi]; if ex.req_n != 0 || ex.ens_n != 0 { has_ext = true; break } }
@@ -232,7 +231,13 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0) bool uses alloc mem i
    fi = if next < sm.fns.len { next++; next - 1 } else { phead++; pending[phead - 1] }
    dirty[fi] = 0
    if drop_plan.is_helper(sm, fi): continue
-   if _infer_fn(fc, fi):
+   before = sm.fns.len
+   changed = infer_fn(fc, fi)
+   if b = base:
+    // Only reuse specializations available before this body's first inference pass.
+    b.fn_limit.grow_fill(fi + 1, before as word)
+    if sm.fns.len != before: b.fn_limit[fi] = 0
+   if changed:
     f0 = sm.fns[fi]
     if !_record_rev(sm, &revs, ng + fi, f0.file, f0.line, f0.col, fc.old_sil): return false
     chg = true; call_graph.enqueue_callers(fc, fi, &dirty, &pending)
@@ -282,7 +287,7 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
  if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
  t
-_report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
+pkg report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  fp = &sm.fns[fid]
  if fp.is_priv { closure.report_effects(sm.ctx, fp); return }
  if fp.is_test: return
@@ -298,7 +303,7 @@ _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  if needs_mem || f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
  fd=&sm.ctx.fndecls[(f.decl as uint)-1]; fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
  err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,fk,fd.eff_at as uint,ms)
-_check_fn(fc *FnCtx, fid uint) bool:
+pkg check_fn(fc *FnCtx, fid uint) bool:
  sm = fc.sm; if drop_plan.is_helper(sm, fid): return false
  prev_md = sm.mono_depth; sm.mono_depth = sm.fn_mdepth.get(fid) ?? 0
  reflect_exp.maybe_expand_fn(fc, fid)

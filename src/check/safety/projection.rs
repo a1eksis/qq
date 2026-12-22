@@ -18,8 +18,16 @@ pub(in super::super) struct Rebind {
 }
 
 impl SCtx {
-    pub(in super::super) fn forget_records(&mut self, v: VarId) {
-        self.auto.string_records.remove(&v);
+    pub(in super::super) fn forget_string_record(&mut self, v: VarId) {
+        if self.auto.string_records.remove(&v) == Some(v) {
+            self.auto.string_records.retain(|_, root| *root != v);
+        }
+    }
+
+    pub(in super::super) fn forget_records(&mut self, v: VarId, field: Option<usize>) {
+        if field != Some(cursor::ADVANCE) || self.auto.string_records.get(&v) != Some(&v) {
+            self.forget_string_record(v);
+        }
         self.auto.wrapper_slots.remove(&v);
     }
 }

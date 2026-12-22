@@ -195,15 +195,14 @@ view_store(sc *SCtx,st *State,dst,src uint) bool:
   if (row&(2<<j))!=0 && !safety_pointer.immutable_view(sm,sm.fparams[start+j].ty): return false
  true
 
-// Only immutable string descriptors can be copied out of these records.
-// A flat row may also have scalar fields, and shared views may have arrays.
-_strings(sc *SCtx,ty uint) bool:
+// Track every string field, including named and out-of-order initializers.
+// Plain scalars may default to zero and cannot carry a borrow.
+_string_fields(sc *SCtx,ty uint) uint:
  sm=sc.sm
- if ty==NO || sm.tys[ty].kind!=K_STRUCT || sc.sum.is_owning_ty(sm,ty): return false
- if sc.sum.has_ar[sm.tys[ty].a]!=0: return false
- si=sm.structs[sm.tys[ty].a]
- for i..si.f_n: if sm.sfields[si.f_s+i].ty!=T_STR: return false
- si.f_n!=0
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT || sc.sum.is_owning_ty(sm,ty): return 0
+ if ty<sm.ty_flags.len && (sm.ty_flags[ty]&safety_flags.ESCAPE)==0: return 0
+ if sc.sum.has_ar[sm.tys[ty].a]!=0: return 0
+ safety_field.flat_fields(sm,ty,true,true) ?? 0
 
 _string_literal(sm *Sema,id uint) bool:
  sm.ctx.exprs[id].kind==EK_STR || sm.einfo[id].rk==RK_CONST_STR
@@ -214,18 +213,33 @@ _input_string(sc *SCtx,st *State,id uint) bool:
  if _string_literal(sm,id): return true
  e.rk==RK_LOCAL && e.r1<sc.is_param.len && sc.is_param[e.r1]==2 && _clean_record(st,e.r1,e.r1)
 
-_returns_strings(sc *SCtx,fid,slot uint) bool:
+_literal_inputs(sc *SCtx,st *State,id,count uint,factory bool) bool:
+ sm=sc.sm; e=sm.ctx.exprs[id]; strings=0
+ if e.kind!=EK_STRUCT || count==0: return false
+ for i..e.c:
+  v=sm.ctx.lfields[e.b+i].val; info=sm.einfo[v]
+  if safety_projection.literal_type(sm,id,i)!=T_STR:
+   if !reserve.scalar_leaf(sm,v) && sm.ctx.exprs[v].kind!=EK_CHAR && info.rk!=RK_ENUM_VAL: return false
+   continue
+  if factory:
+   if !_string_literal(sm,v) && !(info.rk==RK_LOCAL && info.r1==0): return false
+  elif !_input_string(sc,st,v): return false
+  strings++
+ strings==count
+
+_returns_strings(sc *SCtx,fid,slot uint,root bool=false) bool:
  sm=sc.sm; sum=sc.sum; f=sm.fns[fid]; bit=1<<slot
  if f.ret==NO || f.has_trust || f.has_arena_trust || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return false
  if sum.ret_b[fid]!=bit || sum.ret_a[fid]!=0: return false
- if sum.mutates_slot(fid,slot) || sum.closes_slot(fid,slot) || sum.stores_to_global(fid,slot): return false
+ if sum.mutates_slot(fid,slot) && !(root && slot==0 && f.par_n==0 && sum.scalar_receiver(fid)): return false
+ if sum.closes_slot(fid,slot) || sum.stores_to_global(fid,slot): return false
  if sum.arena_mutates_slot(fid,slot) || (sum.backing_mut[fid]&bit)!=0: return false
  ty=sm.unwrap_opts(f.ret)
- ty==T_STR || _strings(sc,ty)
+ ty==T_STR || _string_fields(sc,ty)>0
 
 // A borrow mask combines alternatives. Check that the constructor copies
 // its only input and literals, optionally through one scanner call.
-_factory_input(sc *SCtx,id uint,scan bool) uint:
+_factory_input(sc *SCtx,st *State,id uint,scan bool) uint:
  sm=sc.sm; ctx=sm.ctx; e=ctx.exprs[id]
  if e.kind!=EK_CALL || e.ival!=1: return NO
  ci=sm.einfo[e.a]
@@ -234,11 +248,7 @@ _factory_input(sc *SCtx,id uint,scan bool) uint:
  if f.recv!=NO || f.par_n!=1 || sm.fparams[f.par_s].ty!=T_STR: return NO
  arg=ctx.cargs[e.d].val; ret=safety_util.getter_result(sm,ci.r1)
  if ret!=NO:
-  ex=ctx.exprs[ret]; ty=sm.unwrap_opts(f.ret)
-  if ex.kind!=EK_STRUCT || ty==T_STR || ex.c!=sm.structs[sm.tys[ty].a].f_n: return NO
-  for i..ex.c:
-   v=ctx.lfields[ex.b+i].val; info=sm.einfo[v]
-   if !_string_literal(sm,v) && !(info.rk==RK_LOCAL && info.r1==0): return NO
+  if !_literal_inputs(sc,st,ret,_string_fields(sc,sm.unwrap_opts(f.ret)),true): return NO
   return arg
  // Between construction and the method call allow scalar bindings such
  // as pos=0. No alternate return or mutation of the scanner can intervene.
@@ -251,7 +261,7 @@ _factory_input(sc *SCtx,id uint,scan bool) uint:
  for i..call.ival: if fstr.expr_may_exit(ctx,ctx.cargs[call.d+i].val): return NO
  init=safety_util.local_init(sm,ctx.ids[f.body_s],ctx.exprs[call.a].a)
  if init==NO: return NO
- input=_factory_input(sc,init,false)
+ input=_factory_input(sc,st,init,false)
  if input==NO || sm.einfo[input].rk!=RK_LOCAL || sm.einfo[input].r1!=0: return NO
  for i in 1..f.body_n-1:
   s=ctx.stmts[ctx.ids[f.body_s+i]]
@@ -276,7 +286,8 @@ arm(sc *SCtx,s,n uint,st *State,dest byte,fe *uint,cm uint=NO) bool uses alloc m
   sc.dl.string_records.extend_slice(saved[..])
  escaped
 
-forget_record(sc *SCtx,v uint):
+forget_record(sc *SCtx,v uint,advance bool=false):
+ if advance && _record_root(sc,v)==v: return
  rows=&sc.dl.string_records; i=rows.len
  while i>0:
   i--
@@ -290,18 +301,18 @@ _record_root(sc *SCtx,v uint) uint:
 // evidence of static storage, even when its borrow set is empty.
 bind_record(sc *SCtx,st *State,v,id uint) uses alloc:
  sm=sc.sm; ty=sm.einfo[id].ty
- if sc.in_trust || sc.fn_has_mem || sc.defer_base!=0 || !_strings(sc,ty): return
+ if sc.dl.string_records.len>0: forget_record(sc,v)
+ if sc.in_trust || sc.fn_has_mem || sc.defer_base!=0: return
+ count=_string_fields(sc,ty); if count==0: return
  inner=patterns.guarded_input(sm,id)
  if inner!=NO: id=inner
  e=sm.ctx.exprs[id]
  if e.kind==EK_STRUCT:
-  if e.c!=sm.structs[sm.tys[ty].a].f_n: return
-  for i..e.c: if !_input_string(sc,st,sm.ctx.lfields[e.b+i].val): return
+  if !_literal_inputs(sc,st,id,count,false): return
  elif e.kind==EK_CALL:
-  arg=_factory_input(sc,id,true)
+  arg=_factory_input(sc,st,id,true)
   if arg==NO || !_input_string(sc,st,arg): return
  else: return
- forget_record(sc,v)
  sc.dl.string_records.push(StringRecord{v v})
 
 bind_record_result(sc *SCtx,v,cond uint) uses alloc:
@@ -311,7 +322,7 @@ bind_record_result(sc *SCtx,v,cond uint) uses alloc:
  if e.kind!=EK_CALL: return
  ci=sm.einfo[e.a]
  if ci.rk!=RK_METHOD || ci.r2!=0 || !_returns_strings(sc,ci.r1,0): return
- if !_strings(sc,sm.unwrap_opts(sm.fns[ci.r1].ret)): return
+ if _string_fields(sc,sm.unwrap_opts(sm.fns[ci.r1].ret))==0: return
  parent=sm.einfo[sm.ctx.exprs[e.a].a]
  if parent.rk!=RK_LOCAL || _record_root(sc,parent.r1)!=parent.r1: return
  sc.dl.string_records.push(StringRecord{v parent.r1})
@@ -331,7 +342,7 @@ _string_view(sc *SCtx,st *State,recv,fid,v uint) bool:
  e=sc.sm.einfo[recv]
  if e.rk!=RK_LOCAL || e.r1!=v: return false
  root=_record_root(sc,v)
- if root==NO || !_returns_strings(sc,fid,0) || !_clean_record(st,v,root): return false
+ if root==NO || !_returns_strings(sc,fid,0,root==v) || !_clean_record(st,v,root): return false
  if root!=v && (_record_root(sc,root)!=root || !_clean_record(st,root,root)): return false
  sc.dl.proof_uses++
  true

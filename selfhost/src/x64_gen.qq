@@ -20,7 +20,9 @@ struct XGen:
  ro Buf
  ro_map map.StrMap
  glob_off, fn_pos, ca_off, vtbl_off Vec<uint>
- glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, sret_reg, self_reg, tcur, tmax, tpin, n_saved, n_xsaved, xsave_off, tco_pos, tco_acc_reg, inl_depth, hc_n, lp_bregs uint
+ glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, sret_reg, self_reg, tcur, tmax, tpin, n_saved, n_xsaved, xsave_off, tco_pos, tco_acc_reg, inl_depth, hc_n uint
+ // Outer function assignments. gp_mask also reserves active loop bounds.
+ gp_mask, xreg_mask uint
  saved_regs uint[8]
  hc_v uint[4]
  hc_r byte[4]
@@ -354,7 +356,7 @@ _emit_fn(g *XGen, fid uint):
   g.a.mov_ri64(arg_reg(g.is_win, 3), 1)
   g.rt_used |= 1 << RT_RUN_PROC
   j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_RUN_PROC); return
- g.cur_fn = fid; g.tco_pos = ast.NO; g.tco_acc_reg = 0; g.inl_depth = 0; g.hc_n = 0; g.lp_bregs = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.ret_jmps.clear()
+ g.cur_fn = fid; g.tco_pos = ast.NO; g.tco_acc_reg = 0; g.inl_depth = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.ret_jmps.clear()
  if x64_tco.try_emit_shrinkwrap(g, fid): return
  x64_reg.plan_fn(g, fid)
  tco_k = x64_tco.setup_tco_acc(g, fid)
@@ -391,8 +393,9 @@ _emit_fn(g *XGen, fid uint):
   else { _finish_epilog(g); _patch_frame(g, fp_p); return }
 
 _emit_init(g *XGen, glive *Vec<bool>):
- g.cur_fn = ast.NO; g.n_saved = 0; g.n_xsaved = 0; g.xsave_off = 0; g.self_reg = 0; g.sret_reg = 0; g.frameless = false; g.is_lf = false; g.uses_r89 = false; g.inl_depth = 0; g.hc_n = 0; g.lp_bregs = 0
+ g.cur_fn = ast.NO; g.n_saved = 0; g.n_xsaved = 0; g.xsave_off = 0; g.self_reg = 0; g.sret_reg = 0; g.frameless = false; g.is_lf = false; g.uses_r89 = false; g.inl_depth = 0; g.hc_n = 0; g.tco_acc_reg = 0
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear(); g.loc_xreg.clear()
+ g.gp_mask = 0; g.xreg_mask = 0
  g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
  has_gi = false
  for gi..g.sm.globals.len:

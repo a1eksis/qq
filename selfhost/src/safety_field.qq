@@ -98,10 +98,13 @@ borrow(sc *SCtx,st *State,val,own uint) uint uses alloc:
  ty=sm.einfo[val].ty
  if ty!=NO && sm.is_ptr(ty) && flat_record(sm,sm.tys[ty].a): st.param_roots|=safety_rows.param_bit(sc,own)
  src=safety_projection.view_source(sc,val)
+ // Copying a token's string field keeps the checked cursor view.
+ field=ex.kind==EK_FIELD && ty==T_STR && sm.einfo[ex.a].rk==RK_LOCAL && cursor_row(sm,sm.einfo[ex.a].ty)
+ if field: src=sm.einfo[ex.a].r1
  if src!=NO:
   for i..st.borrows.len:
    e=st.borrows[i]
-   if e.src==src && e.own==own: return e.field
+   if e.src==src && e.own==own && (!field || e.field==safety_cursor.VIEW): return e.field
   return 0
  if ex.kind==EK_CALL:
   id=safety_cursor.storage_view(sm,sc.sum,val)
@@ -217,22 +220,24 @@ retained_param(st *State,v uint) bool:
    if e.src==v && e.own<st.flags.len && (st.flags[e.own]&FL_STORED)!=0: return true
  false
 
-pkg cursor_row(sm *Sema,elem uint) bool: _flat_fields(sm,elem,true,true)
+pkg cursor_row(sm *Sema,elem uint) bool: flat_fields(sm,elem,true,true)!=none
 
-pkg flat_record(sm *Sema,elem uint,strings bool=true) bool: _flat_fields(sm,elem,strings,!strings)
+pkg flat_record(sm *Sema,elem uint,strings bool=true) bool: flat_fields(sm,elem,strings,!strings)!=none
 
-_flat_fields(sm *Sema,elem uint,strings,plain_enums bool) bool:
- if elem==NO || sm.tys[elem].kind!=K_STRUCT: return false
+// Count the strings while ruling out fields with inline or mutable storage.
+pkg flat_fields(sm *Sema,elem uint,strings,plain_enums bool) ?uint:
+ if elem==NO || sm.tys[elem].kind!=K_STRUCT: return none
  si=sm.structs[sm.tys[elem].a]
+ count=0
  for i..si.f_n:
   ft=sm.sfields[si.f_s+i].ty
-  if ft==NO: return false
+  if ft==NO: return none
   t=sm.tys[ft]
   if t.kind in K_INT,K_BOOL,K_FLOAT: continue
-  if strings && ft==T_STR: continue
+  if strings && ft==T_STR { count++; continue }
   if plain_enums && t.kind==K_ENUM && !sm.enums[t.a].is_tagged: continue
-  return false
- true
+  return none
+ count
 
 // Follow inline fields and array indices to their enclosing slice element.
 store_table(sm *Sema,id uint) uint:

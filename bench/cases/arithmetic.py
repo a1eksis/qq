@@ -503,7 +503,10 @@ b(x f64) f64: ~x
 c(x f64) f64: x&7
 d() { x=4.0; x<<=2 }
 e() { x=3; x<<=true; x>>=1.5 }
-""", min_count=6, selfhost_strict=True),
+f(x word,b bool) word: x>>b
+g(b bool) bool: b<<b
+const BAD_SHIFT=1<<true
+""", min_count=9, must_contain=("shift count must be an integer, got 'bool'",), selfhost_strict=True),
     Case("f32_literal_context", "arith", "run", "pass", """import std/math
 import std/math_f32
 const HALF = 0.5

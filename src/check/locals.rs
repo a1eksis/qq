@@ -1,7 +1,7 @@
 // Only wide scopes need a lookup index. Keep the ordered bindings for shadowing
 // and suggestions. A bucket links its entries newest first using slot numbers.
 use super::collect::Checker;
-use super::fx::{BindingKind, FnCtx, FxHasher, FxMap, FxSet, ScopeBinding};
+use super::fx::{BindingKind, FnCtx, FxHasher, FxMap, FxSet, NO_TY, ScopeBinding};
 use super::ExprRes;
 use crate::ast::{Arena, Expr, ExprId};
 use crate::types::{FnId, Ty, TyId};
@@ -13,7 +13,9 @@ const LINEAR_LIMIT: usize = 16;
 // whole binding, including calls preceding a write on a loop back edge.
 #[derive(Default)]
 pub(super) struct FnValues {
-    calls: FxMap<ExprId, (ExprId, ExprId)>, // binding initializer, selected function
+    // Keep the immediate source binding and either the selected function leaf
+    // or, for a whole-record copy, the original literal used for field lookup.
+    links: FxMap<ExprId, (ExprId, ExprId)>,
     retired: FxSet<ExprId>,
 }
 
@@ -21,35 +23,66 @@ impl FnValues {
     pub fn retire(&mut self, kind: BindingKind) {
         if let BindingKind::FnValue(init) = kind { self.retired.insert(init); }
     }
+
+    // Check every binding after all writes are known. A copy chain may span
+    // arbitrarily many statements, but cannot visit more links than we recorded.
+    fn target(&self, callee: ExprId) -> Option<ExprId> {
+        let &(mut init, mut leaf) = self.links.get(&callee)?;
+        for _ in 0..self.links.len() {
+            if self.retired.contains(&init) { return None; }
+            // A field selection must survive the walk through its record copies.
+            // For a function-pointer local the initializer itself is the leaf.
+            if init != leaf && let Some(&(parent, _)) = self.links.get(&init) {
+                init = parent;
+                continue;
+            }
+            let Some(&next) = self.links.get(&leaf) else { return Some(leaf) };
+            (init, leaf) = next;
+        }
+        None
+    }
 }
 
 impl Checker<'_> {
     fn named_fn_value(&self, arena: &Arena, id: ExprId) -> bool {
-        self.is_ty(id, |t| matches!(t, Ty::FnPtr { .. }))
-            && matches!(self.expr_res.get(&id), Some(ExprRes::FnVal(_)))
+        matches!(self.expr_res.get(&id), Some(ExprRes::FnVal(_)))
             && !matches!(arena.get_expr(id).0, Expr::Lambda { .. })
     }
 
-    fn contains_named_fn(&self, arena: &Arena, id: ExprId) -> bool {
-        match arena.get_expr(id).0 {
-            Expr::StructLit { fields, .. } => fields.iter().any(|f| self.contains_named_fn(arena, f.value)),
-            _ => self.named_fn_value(arena, id),
+    fn record_fn_values(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        if let Expr::StructLit { fields, .. } = arena.get_expr(id).0 {
+            // Each field can introduce a separate link, even after a named function.
+            let mut found = false;
+            for f in fields { found |= self.record_fn_values(arena, ctx, f.value); }
+            return found;
         }
+        self.is_ty(id, |t| matches!(t, Ty::FnPtr { .. }))
+            && (self.named_fn_value(arena, id) || self.link_fn_source(arena, ctx, id))
     }
 
-    pub(super) fn fn_value_kind(&self, arena: &Arena, ctx: &FnCtx, value: Option<ExprId>, ty: TyId) -> BindingKind {
-        if ctx.report && let Some(init) = value && self.expr_ty[init.0 as usize] == ty
-            && self.contains_named_fn(arena, init)
-        { BindingKind::FnValue(init) } else { BindingKind::Local }
+    pub(super) fn fn_value_kind(&mut self, arena: &Arena, ctx: &FnCtx, value: Option<ExprId>, ty: TyId) -> BindingKind {
+        let Some(init) = value else { return BindingKind::Local };
+        if !ctx.report || ty == NO_TY || self.expr_ty[init.0 as usize] != ty { return BindingKind::Local; }
+        // Only a whole local can be copied here. A nested record would need
+        // separate retirement keys for its enclosing literal and its source.
+        let copy = matches!(arena.get_expr(init).0, Expr::Ident(_))
+            && matches!(self.types.source_record(ty), Some((_, false)));
+        if self.record_fn_values(arena, ctx, init) || copy && self.link_fn_source(arena, ctx, init) {
+            BindingKind::FnValue(init)
+        } else { BindingKind::Local }
     }
 
     // Resolve each checked field against the corresponding literal, retaining
-    // the original local's initializer as the retirement key for every leaf.
+    // the accessed local's initializer as the retirement key for every leaf.
     fn fn_source(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<(ExprId, ExprId)> {
         match (arena.get_expr(id).0, self.expr_res.get(&id)?) {
             (Expr::Ident(_), ExprRes::Local(name)) => {
                 let &(_, ty, BindingKind::FnValue(init)) = ctx.local(name)? else { return None };
-                (self.expr_ty[id.0 as usize] == ty).then_some((init, init))
+                if self.expr_ty[id.0 as usize] != ty { return None; }
+                let source = if matches!(self.types.get(ty), Ty::Struct(_)) {
+                    self.fn_values.links.get(&init).map_or(init, |&(_, literal)| literal)
+                } else { init };
+                Some((init, source))
             }
             (Expr::Field { base, .. }, &ExprRes::FieldAccess(sid, slot)) => {
                 let (init, parent) = self.fn_source(arena, ctx, *base)?;
@@ -65,11 +98,19 @@ impl Checker<'_> {
         }
     }
 
+    fn link_fn_source(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        if !ctx.report || ctx.in_trust || ctx.in_defer || ctx.declares_mem { return false; }
+        let Some((init, leaf)) = self.fn_source(arena, ctx, id) else { return false };
+        if self.expr_ty[id.0 as usize] != self.expr_ty[leaf.0 as usize]
+            || !(self.named_fn_value(arena, leaf) || self.fn_values.links.contains_key(&leaf)
+                || matches!(arena.get_expr(leaf).0, Expr::StructLit { .. }))
+        { return false; }
+        self.fn_values.links.insert(id, (init, leaf));
+        true
+    }
+
     pub(super) fn note_fn_call(&mut self, arena: &Arena, ctx: &FnCtx, callee: ExprId) {
-        if !ctx.report || ctx.in_trust || ctx.in_defer || ctx.declares_mem { return; }
-        if let Some((init, target)) = self.fn_source(arena, ctx, callee)
-            && self.named_fn_value(arena, target)
-        { self.fn_values.calls.insert(callee, (init, target)); }
+        self.link_fn_source(arena, ctx, callee);
     }
 
     pub(super) fn retire_local_fn(&mut self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) {
@@ -83,9 +124,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn known_fn(&self, callee: ExprId, nargs: usize) -> Option<FnId> {
-        let (init, target) = self.fn_values.calls.get(&callee)?;
-        if self.fn_values.retired.contains(init) || nargs >= 64 { return None; }
-        let &ExprRes::FnVal(f) = self.expr_res.get(target)? else { return None };
+        if nargs >= 64 { return None; }
+        let target = self.fn_values.target(callee)?;
+        let &ExprRes::FnVal(f) = self.expr_res.get(&target)? else { return None };
         let sig = &self.fns[f.0 as usize];
         (sig.recv.is_none() && sig.recv_enum.is_none() && !sig.fallible && sig.errs.is_empty()
             && sig.params.len() == nargs).then_some(f)

@@ -171,9 +171,12 @@ main():
         ("remainder", "f(x int) byte uses div: x%10"),
         ("zero", "f(x uint) byte uses div: x%0"),
     )],
+    _check("bound_left", """f(x uint) byte: (x&0x8000_0000_0000_0000)<<1
+g(x int) byte: (x&15)<<4""", "err:E116", min_count=2),
     Case(
         "const_bounded_results", "arith", "run", "pass",
         """MASK=255
+const SHIFT uint=68
 struct Box: b byte
 take(x byte) byte: x
 low(x int) byte: x&MASK
@@ -181,6 +184,7 @@ high(x uint) ?byte: x>>56
 mid(x word) byte: return x>>24
 rem(x uint) byte uses div: x%256
 pack(s int,x uint) byte uses div: ((s&64)|(x%65))+(x>>121)+1
+join(x,y uint) word: ((x&0xffff)<<16)|(y&0xffff)
 make(x uint) Box: Box{MASK&x}
 calc(x uint) byte:
  b byte[1]
@@ -195,6 +199,8 @@ main() uses div:
  assert(low(-1)==255 && make(x).b==255 && calc(x)==236)
  assert((high(x) ?? 0)==128 && mid(x as word)==18 && rem(x)==255)
  assert(pack(-1,0xffff_ffff_ffff_ffee)==255 && take(128^(x&127))==255)
+ assert(join(x,0x1234_abcd)==0x56ff_abcd)
+ assert(take(((x>>60)<<SHIFT)+(x&15))==143)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     _check("range_offset_unproven", """f(n uint) uses div:

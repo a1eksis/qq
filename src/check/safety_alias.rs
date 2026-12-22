@@ -55,7 +55,7 @@ pub(super) struct Splits {
 impl SCtx {
     pub(super) fn forget_views(&mut self, v: VarId) {
         self.splits.forget(v);
-        self.forget_records(v);
+        self.forget_records(v, None);
         self.auto.guard_views.retain(|&(p, g)| p != v && g != v);
     }
 }
@@ -230,16 +230,6 @@ impl Checker<'_> {
                 self.inline_field(arena, id, sc, st, iter)
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn reserve_index(&self, arena: &Arena, id: ExprId, base: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
-        let mut roots = FxSet::default();
-        self.collect_place_owners(arena, id, sum, sc, st, &mut roots);
-        if roots.len() == 1 && let Some((v, f)) = self.index_slot(arena, base, sc, st, false) && roots.contains(&v) {
-            sc.index_roots.push((v, Some(f)));
-        } else {
-            sc.index_roots.extend(roots.into_iter().map(|v| (v, None)));
         }
     }
 

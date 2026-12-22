@@ -129,9 +129,6 @@ patch_expr(live *serve_inc.Live, ea, eb uint) uses alloc mem:
    patch_expr(live, x.a, y.a)
    for i..x.c { ca = live.sm.ctx.carms[x.b + i]; cb = live.tmp.carms[y.b + i]; patch_stmts(live, ca.b_s, cb.b_s, ca.b_n) }
   EK_LAMBDA:
-   if fid = live.sm.lam_map.get(ea):
-    fl = live.sm.fns[fid].line; fc = live.sm.fns[fid].col
-    if fl != y.line || fc != y.col { live.loc_undo.fn_pos.push(FnPosUndo{=fid line=fl col=fc}); live.sm.fns[fid].line = y.line; live.sm.fns[fid].col = y.col }
    for i..x.b:
     la = live.sm.ctx.lam_params[x.a + i]; lb = live.tmp.lam_params[y.a + i]
     if _set_pos(&live.loc_undo, POS_LAM_PARAM, x.a + i, la.line, la.col, lb.line, lb.col) { live.sm.ctx.lam_params[x.a + i].line = lb.line; live.sm.ctx.lam_params[x.a + i].col = lb.col }
@@ -168,7 +165,7 @@ _patch_fields(live *serve_inc.Live, sa, sb, n uint) uses alloc:
   fa = live.sm.ctx.fields[sa + i]; fb = live.tmp.fields[sb + i]
   if _set_pos(&live.loc_undo, POS_FIELD, sa + i, fa.line, fa.col, fb.line, fb.col) { live.sm.ctx.fields[sa + i].line = fb.line; live.sm.ctx.fields[sa + i].col = fb.col }
 
-patch_mod_locs(live *serve_inc.Live, fi uint, changed_decl const *Vec<byte>) uses alloc mem:
+patch_mod_locs(live *serve_inc.Live, fi uint, changed_decl const *Vec<byte>) bool uses alloc mem:
  m = live.sm.ctx.mods[fi]; tm = live.tmp.mods[0]
  for i..m.imp_n:
   ia = live.sm.ctx.imports[m.imp_s + i]; ib = live.tmp.imports[tm.imp_s + i]
@@ -210,6 +207,13 @@ patch_mod_locs(live *serve_inc.Live, fi uint, changed_decl const *Vec<byte>) use
    DK_TEST:
     if changed_decl[di] == 0: patch_stmts(live, da.a, db.a, da.b)
    _: _ = 0
+ // Generic and reflection clones retain source positions, with separate expression IDs.
+ moved = map.u64_new()
+ for u in live.loc_undo.exprs:
+  e = live.sm.ctx.exprs[u.idx]
+  if e.kind != EK_LAMBDA || (u.line == e.line && u.col == e.col): continue
+  if u.line > NO || u.col > NO: return false
+  moved.set((u.line << 32) | u.col, u.idx)
  // Sync Sema positions for all items in module fi (including mono specializations of generic fns).
  kb byte[128]
  for k..live.sm.fns.len:
@@ -218,6 +222,11 @@ patch_mod_locs(live *serve_inc.Live, fi uint, changed_decl const *Vec<byte>) use
   if f.decl != 0:
    fdl = live.sm.ctx.fndecls[(f.decl as uint) - 1].line; fdc = live.sm.ctx.fndecls[(f.decl as uint) - 1].col
    if f.line != fdl || f.col != fdc { live.loc_undo.fn_pos.push(FnPosUndo{fid=k line=f.line col=f.col}); live.sm.fns[k].line = fdl; live.sm.fns[k].col = fdc }
+  elif !f.is_test && !drop_plan.is_helper(&live.sm, k) && f.line <= NO && f.col <= NO:
+   if ei = moved.get((f.line << 32) | f.col):
+    e = live.sm.ctx.exprs[ei]
+    live.loc_undo.fn_pos.push(FnPosUndo{fid=k line=f.line col=f.col})
+    live.sm.fns[k].line = e.line; live.sm.fns[k].col = e.col
  tord = 0
  for di..m.decl_n:
   da = live.sm.ctx.decls[m.decl_s + di]
@@ -243,3 +252,4 @@ patch_mod_locs(live *serve_inc.Live, fi uint, changed_decl const *Vec<byte>) use
    if iid = live.sm.iface_map.get(pool.key_mi_buf(kb, fi, da.name, &live.sm.ctx.sp)):
     il = live.sm.ifaces[iid].line; ic = live.sm.ifaces[iid].col
     if il != da.line || ic != da.col { live.loc_undo.glob_pos.push(GlobPosUndo{kind=2 idx=iid line=il col=ic}); live.sm.ifaces[iid].line = da.line; live.sm.ifaces[iid].col = da.col }
+ true

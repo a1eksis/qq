@@ -130,7 +130,7 @@ emit_branch(g *CGen, eid, rk, rid, ty uint) uses alloc mem:
  elif e.kind == EK_MATCH: emit_match_val(g, e.a, e.b, e.c, rk, rid, ty)
  else: emit_block_val(g, e.a, e.b, rk, rid, ty)
 
-_emit_local(g *CGen, eid, lid, ty uint):
+_emit_local(g *CGen, eid, lid, ty uint, implicit bool=true):
  // Write branch results into a fresh destination before registering cleanup.
  if eid == NO: cframe.init(g, lid, ty)
  elif (g.sm.ctx.exprs[eid].kind in EK_IF, EK_MATCH, EK_TRUST) && g.sm.einfo[eid].ty == ty && g.sm.ty_size(ty) > 16 && !drop_plan.has_temp(g.sm, eid):
@@ -138,7 +138,7 @@ _emit_local(g *CGen, eid, lid, ty uint):
  else:
   m = g.eb.len; emit_coerce(g, eid, ty)
   cframe.bind(g, lid, ty); eb_flush(g, m); w(g, ";\n")
- push_imp(g, lid, eid != NO)
+ if implicit: push_imp(g, lid, eid != NO)
 
 emit_stmt(g *CGen, sid uint) uses alloc mem:
  st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
@@ -170,15 +170,12 @@ emit_stmt(g *CGen, sid uint) uses alloc mem:
  if k == SK_TRUST { emit_block(g, st.a, st.b); return }
  if k == SK_MATCH { emit_match_val(g, st.a, st.b, st.c, 0, 0, tys.T_VOID); return }
  if k == SK_DEFER { emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO flag_lid=0}); return }
- if k == SK_WITH:
-  if si.var_id != NO:
-   m = g.eb.len; emit_expr(g, st.a)
-   cframe.bind(g, si.var_id, si.var_ty); eb_flush(g, m); w(g, ";\n")
+ if k in SK_WITH, SK_USE:
+  if si.var_id != NO: _emit_local(g, st.a, si.var_id, si.var_ty, implicit=false)
+  if k == SK_USE:
+   emit_stmt_acts(g, sid)
+   g.clean.push(Cleanup{is_use=true is_ptr=si.flag lid=si.var_id cfid=si.extra})
   return
- if k == SK_USE:
-  m = g.eb.len; emit_expr(g, st.a)
-  cframe.bind(g, si.var_id, si.var_ty); eb_flush(g, m); w(g, ";\n")
-  emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=true is_ptr=si.flag s=0 n=0 lid=si.var_id cfid=si.extra flag_lid=0}); return
  if k == SK_UNPACK:
   m = g.eb.len; emit_expr(g, st.c)
   if si.var_id == NO || si.var_ty == NO || g.sm.tys[si.var_ty].kind != tys.K_STRUCT { g.eb.len = m; return }

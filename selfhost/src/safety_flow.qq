@@ -122,10 +122,10 @@ compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
  for i..ns: out.owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
  for i..ne: out.owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
  safety_flags.propagate(sm, &out.owning, &out.has_ar, &out.non_copy)
- use ord = vec.with_cap<uint>(nf); use pos = vec.with_cap<uint>(nf)
- call_graph.topo_order(nf, &fc.cg_head, &fc.cg_edges, &ord, &pos)
- if !_flow_fp(fc, &out, from, &ord, &pos): fc.flow_failed=true
- drop_live.compute_must_closes(sm, &out, &fc.cg_head, &fc.cg_edges, &ord, &pos)
+ ord = vec.zeros<uint>(nf); todo = vec.zeros<byte>(nf)
+ call_graph.topo_order(&fc.cg_head, &fc.cg_edges, &ord, &todo)
+ if !_flow_fp(fc, &out, from, &ord, &todo): fc.flow_failed=true
+ drop_must.compute_must_closes(sm, &out, &fc.cg_head, &fc.cg_edges, &ord, &todo)
  safety_arena.compute_iface_summaries(sm, &out)
  for fi..nf:
   if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
@@ -165,26 +165,26 @@ _std_owned_result(sm *Sema,fi uint) bool uses alloc:
  elif f.par_n!=1 || f.ret!=t: return false
  std_short_name(sm.ctx,s.module)=="vec" && is_send_ty0(sm,t)
 
-_flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool uses alloc mem:
+_flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byte>) bool uses alloc mem:
  sm=fc.sm; cg_head=&fc.cg_head; cg_edges=&fc.cg_edges
- nf = sm.fns.len; ns = sm.structs.len
- use esc_ret = vec.with_cap<byte>(nf); use todo = vec.with_cap<byte>(nf); use ntodo = vec.with_cap<byte>(nf); use uses_fp = vec.zeros<byte>(nf)
+ nf = sm.fns.len
+ esc_ret = vec.with_cap<byte>(nf); uses_fp = vec.zeros<byte>(nf)
+ fpc = safety_arena.init_fnptr_cache(sm)
+ limited = from>0 && !fc.flow_failed && sm.ifaces.len==0 && sm.ctx.errs==0
  for fi..nf:
-  todo.push(1); rt=sm.fns[fi].ret
-  esc_ret.push(if rt<sm.ty_flags.len && (sm.ty_flags[rt]&1)!=0 && !_std_owned_result(sm,fi): 1 else: 0)
+  esc_ret.push(if is_esc_ret(sm, fi): 1 else: 0)
+  if limited && (fi>=from || sm.fns[fi].cap_n!=0 || (fi<fpc.in_fp.len && fpc.in_fp[fi]!=0)): todo[fi]=2
  use any_m = vec.zeros<uint>(nf)
  work = StoreScratch{}
  fl = FlowCtx{scratch=&work =sm sum=out any_m=&any_m has_temps=sm.drops.pend_map.len!=0 env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
- fpc = safety_arena.init_fnptr_cache(sm)
- if from>0 && !fc.flow_failed && sm.ifaces.len==0 && sm.ctx.errs==0: call_graph.limit_drop_order(sm,from,&fpc,cg_head,cg_edges,ord,pos)
+ if limited: call_graph.limit_drop_order(cg_head,cg_edges,ord,todo)
  conv_f = false; need_za = false; need_zd = false
  _=safety_arena.update_fnptr_glob(sm, &fpc, out, false)
  for _p..64:
   ch = false; fp_sg_chg = false
-  ntodo.reset_zeros(nf)
-  for step..ord.len:
-   fi = ord[step]
+  for fi in *ord:
    if todo[fi] == 0: continue
+   todo[fi] = 0
    hi = drop_plan.helper_idx(sm, fi)
    if hi != NO:
     cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; rg = 0; ram = 0; rbm = 0; rp = 0
@@ -193,7 +193,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool use
      if rg != out.stores_global[fi] && fi < fpc.in_fp.len && fpc.in_fp[fi] != 0: fp_sg_chg = true
      out.closes_ptr[fi] = rp; out.stores_global[fi] = rg; out.closes_arg[fi] = 1; out.mut_param[fi] = 1; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
      (*fl.any_m)[fi] = 1; ch = true
-     if fi < cg_head.len { ei = cg_head[fi]; while ei != NO { c = cg_edges[ei].caller; if c < nf { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next } }
+     call_graph.mark_callers(fi, cg_head, cg_edges, todo)
     continue
    res = eval_fn(fc.indirect_close, &fl, fi, esc_ret[fi] != 0, &need_za, &need_zd)
    if res.skip: continue
@@ -208,12 +208,9 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool use
     out.ret_b[fi] = rm; out.ret_a[fi] = ra; out.stores_global[fi] = rg; out.closes_arg[fi] = rc; out.closes_ptr[fi] = rcp; out.mut_param[fi] = rmp; out.arena_mut[fi] = ram; out.backing_mut[fi]=rbm
     (*fl.any_m)[fi] = rm | ra | rg | rc | rmp | ram | rbm
     ch = true
-    if fi < cg_head.len:
-     ei = cg_head[fi]
-     while ei != NO { c = cg_edges[ei].caller; if c < nf { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next }
-  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, &fpc, out, false) { ch = true; for fi..nf { if uses_fp[fi] != 0 { ntodo[fi] = 1 } } }
+    call_graph.mark_callers(fi, cg_head, cg_edges, todo)
+  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, &fpc, out, false) { ch = true; for fi..nf { if uses_fp[fi] != 0 { todo[fi] = 1 } } }
   if !ch { conv_f = true; break }
-  if nf > 0 { trust { memcpy(todo.ptr, ntodo.ptr as const *byte, nf) } }
  drop_val(&fl)
  if !conv_f:
   top = ~0

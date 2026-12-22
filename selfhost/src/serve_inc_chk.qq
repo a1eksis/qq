@@ -176,8 +176,8 @@ _check_fn_sum(sm *Sema, sum *safety_sum.SafetySum, any_m *Vec<uint>, indirect_cl
  // Verify must_closes_arg and scalar_receiver (mut_self).
  mc_res = 0
  if sum.closes_arg[fid] != 0:
-  mc = drop_live.MustCtx{=sm =sum direct=vec.with_cap<uint>(32) d_stk=vec.new<uint>()}
-  mc_res = drop_live.must_closes_one(&mc, fid)
+  mc = drop_must.MustCtx{=sm =sum direct=vec.with_cap<uint>(32) d_stk=vec.new<uint>()}
+  mc_res = drop_must.must_closes_one(&mc, fid)
   drop_val(&mc)
  if mc_res != sum.must_closes_arg[fid]: return false
  ms = 0 as byte
@@ -291,6 +291,7 @@ _recheck_body(sm *Sema, base *chk.Baseline, mk SemaMark, old_fns const *Vec<_Old
   tmp_du.pend_keys.push(fc.sm.drops.pend_drops[i].eid)
  if ok_fin:
   for fid in *fids:
+   if fc.probe_fid >= base.fn_limit[fid] || !reach.calls_before(fc.sm, fid, base.fn_limit[fid]) { ok_fin = false; break }
    if !drop_plan.fn_has_drops(fc.sm, fid): continue
    cs = fc.sm.drops.fn_cf_s[fid]; cn = fc.sm.drops.fn_cf_n[fid]
    for j..cn:
@@ -315,7 +316,12 @@ recheck_fns(live *serve_inc.Live, base *chk.Baseline, fids const *Vec<uint>, new
  // 1. Capture pre-edit body-inspection properties before mutating live.sm.fns.
  for i..fids.len:
   fid = fids[i]
+  limit = base.fn_limit[fid] as uint
+  if !reach.calls_before(&live.sm, fid, limit): return false
   hc = _may_have_callers(&live.sm, base, fid)
+  // Settling a provisional return (even a void callback) can reorder caller specializations.
+  if hc && limit < live.sm.fns.len && live.sm.fns[fid].ret_inf:
+   if live.sm.fns[fid].ret != T_VOID || base.taken_fns[fid] != 0: return false
   called.push(if hc: 1 else: 0)
   if hc && _callee_body_inspected(&live.sm, &base.sum, fid): return false
   old_rf.push(safety_cursor.return_field(&live.sm, fid))

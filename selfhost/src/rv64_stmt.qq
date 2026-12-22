@@ -230,7 +230,7 @@ _emit_invs(g *RGen, st Stmt):
  for q..st.f { m = g.tcur; use brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, g.sm.ctx.ids[st.e + q], true, &brs); call_trap(g, 6); for j in brs: g.a.patch_j_here(j); reset_tmp(g, m) }
 
 _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
- top = g.a.pos(); mc = g.tcur
+ top = g.a.loop_top(); mc = g.tcur
  if !st.flag:
   _emit_invs(g, st); use end_brs = vec.with_cap<uint>(4); rv64_opt.emit_br_list(g, st.a, false, &end_brs)
   reset_tmp(g, mc); push_loop(g); emit_block(g, st.b, st.c); patch_cont(g)
@@ -265,7 +265,7 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
  if st.flag:
   ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
-  j_end = g.a.b_fwd(BR_LTU, br, ir); body = g.a.pos()
+  j_end = g.a.b_fwd(BR_LTU, br, ir); body = g.a.loop_top()
   _emit_for_body(g, st, st.filter)
   ir2 = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   br2 = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
@@ -275,13 +275,13 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
  if st.filter == NO && (g.release || st.f == 0):
   ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
-  j_end = g.a.b_fwd(BR_GEU, ir, br); push_loop(g); body = g.a.pos()
+  j_end = g.a.b_fwd(BR_GEU, ir, br); push_loop(g); body = g.a.loop_top()
   emit_block(g, st.c, st.d); patch_cont(g)
   ir2 = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
   g.a.addi(ir2, ir2, 1); if ri == 0: st_loc_from(g, ir2, lid, T_U64)
   br2 = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
   g.a.b_pos(BR_LTU, ir2, br2, body); g.a.patch_j_here(j_end); pop_loop(g); return
- top = g.a.pos()
+ top = g.a.loop_top()
  if st.filter == NO { push_loop(g); _emit_invs(g, st) }
  ir = if ri != 0: ri else { ld_loc_to(g, A0, lid, T_U64); A0 }
  br = if rb != 0: rb elif cb.ok { g.a.li(T0, cb.v); T0 } else { ld_w_fp(g, T0, bslot); T0 }
@@ -304,7 +304,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  iri = if st.flag && si.var2_id < g.loc_reg.len: g.loc_reg[si.var2_id] else: 0
  ioff = if iri != 0: 0 elif st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 8, 8)
  if iri != 0: g.a.li(iri, 0) else: st_w_fp(g, ZERO, ioff)
- esz = g.sm.ty_size(si.var_ty); top = g.a.pos()
+ esz = g.sm.ty_size(si.var_ty); top = g.a.loop_top()
  if iri != 0: g.a.mv(A0, iri) else: ld_w_fp(g, A0, ioff)
  if ity.kind == K_ARRAY: g.a.li(T0, ity.b) else: ld_w_fp(g, T0, islot - 8)
  j_end = g.a.b_fwd(BR_GEU, A0, T0)

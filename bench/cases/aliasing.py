@@ -143,6 +143,12 @@ tv(n uint, v *vec.Vec<uint>): _ = n + v.len
 f1() { a = 1; b = 2; take(&a, bump(&b)) }
 f2() uses alloc { use v = vec.new<uint>(); v.push(1); tv(v.len, &v); v.push(v[0]) }
 f3() { s = 1; take(&s, ro(&s)) }
+pick(v *vec.Vec<uint>) *uint: &v[0]
+f4(a,b *vec.Vec<uint>) uint:
+ p=a
+ q=pick(p)
+ p=b
+ *q
 """,
         selfhost_strict=True,
     ),
@@ -255,19 +261,19 @@ f4() uses alloc:
         "a4_12_deref_assign_rhs_err", "temporal", "check", "err:E132",
         """import std/vec
 gp(v *vec.Vec<uint>) *uint: &v[0]
-grow(v *vec.Vec<uint>) uint uses alloc:
- v.push(9)
- 1
+id(p *uint) *uint: p
+grow(v *vec.Vec<uint>) uint uses alloc { v.push(9); 1 }
 f1() uses alloc:
- use v = vec.new<uint>()
+ v = vec.new<uint>()
  v.push(0)
  *gp(&v) = grow(&v)
-f2() uses alloc:
- use v = vec.new<uint>()
- v.push(0)
- *gp(&v) += grow(&v)
+f2(v *vec.Vec<uint>) uses alloc: *gp(v)+=grow(v)
+f3(v *vec.Vec<uint>) uses alloc:
+ pick=gp
+ p=id(pick(v))
+ *p=grow(v)
 """,
-        min_count=2,
+        min_count=3,
         selfhost_strict=True,
     ),
     Case(
@@ -406,10 +412,12 @@ wipe(r *Record) uint uses alloc { r.box.ids.close(); 0 }
 replace(r *Record) uint { r.box=Box{}; 1 }
 shrink(r *Record) uint { r.box.ids.truncate(0); 0 }
 pointer(r *Record): r.other.put(next(r))
+Record.issue() uint { box.seq++; box.seq }
+Record.indirect(): other.put(issue())
 close(r *Record) uses alloc: r.box.ids.push(wipe(r))
 swap(r *Record) uses alloc: r.box.ids.push(replace(r))
 resize(r *Record) uses alloc: r.box.ids.push(shrink(r))
-""", min_count=4, allow_extra=("E123",),
+""", min_count=5, allow_extra=("E123",),
         must_contain=("E123", "definitely live destination"), selfhost_strict=True,
     ),
     Case(

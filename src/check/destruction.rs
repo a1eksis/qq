@@ -268,9 +268,7 @@ impl Checker<'_> {
         if let Some(&(_, i)) = slots.iter().find(|(f, _)| *f == field) { return Some(i); }
         let idx = plan.owners.len();
         slots.push((field, idx));
-        plan.owners.push(super::implicit::Owner {
-            ty, method: None, flag: false, exits: 0, trusted: true, ..src
-        });
+        plan.owners.push(super::implicit::Owner::new(src.caller, src.span, ty));
         Some(idx)
     }
 
@@ -286,6 +284,8 @@ impl Checker<'_> {
         let range = init.and_then(|e| self.slice_bounds(arena, sc, e, true));
         let guard = init.filter(|&e| matches!(arena.get_expr(e).0, Expr::Call { .. }))
             .and_then(|e| self.guard_receiver(sc, e));
+        // A loop reuses the declaration ID even when the input proof no longer holds.
+        if !sc.auto.string_records.is_empty() && let Some(&v) = sc.decl_vids.get(&key) { sc.forget_string_record(v); }
         let strings = init.is_some_and(|e| self.string_record_init(arena, sum, sc, st, e));
         let slot = init.and_then(|e| self.wrapper_slot(arena, e, sum, sc));
         let v = sc.def_var(key, name);
@@ -397,7 +397,7 @@ impl Checker<'_> {
         if let Some(&(idx, _)) = plan.writes.get(&Binding::Local(sid, 0)) { return Some((v, idx)); }
         let idx = plan.owners.len();
         let ty = self.expr_ty[target.0 as usize];
-        plan.owners.push(Owner { caller, span, ty, method: None, flag: false, exits: 0, trusted: true, armed: true });
+        plan.owners.push(Owner::new(caller, span, ty));
         Some((v, idx))
     }
 

@@ -36,12 +36,17 @@ def stdio_process(argv, *, env, cwd=None, expected_stderr=b""):
 
 
 @contextmanager
-def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
+def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b"", raw=False):
     env = dict(os.environ, QQ_STD=str(std))
     with stdio_process([qq, "serve", *entries], cwd=cwd, env=env, expected_stderr=expected_stderr) as proc:
         def request(cmd, fresh=False):
             # An argv tuple preserves spaces within a specialization such as id<(uint, bool)>.
             line = cmd if isinstance(cmd, str) else " ".join(cmd)
+            if fresh and raw:
+                cold = subprocess.run([qq, "serve", *entries], cwd=cwd, env=env, input=(line + "\n").encode(),
+                                      capture_output=True, timeout=15)
+                assert cold.returncode == 0 and cold.stderr == expected_stderr, (line, cold.stderr[:400])
+                return cold.stdout
             if fresh:
                 rows = line.startswith(("impact ", "refs ", "find "))
                 structured = line in ("c", "safety", "cost") or line.startswith(("ownership ", "cost ")) or rows
@@ -64,7 +69,7 @@ def session(qq, cwd, *entries, std=ROOT / "std", expected_stderr=b""):
             assert select.select([proc.stdout], [], [], 15)[0], ("timeout", line)
             reply = proc.stdout.readline()
             assert reply, (line, proc.poll())
-            return json.loads(reply)
+            return reply if raw else json.loads(reply)
 
         yield request
 
@@ -364,12 +369,14 @@ render() uses alloc:
         # A new last declaration can hide a prelude name or introduce an implicit peer.
         shadow = "struct Vec<T>: len uint\n"
         load = "peek() uint: east.read()\n"
+        revisions = {}
         # Renaming alone changes dependencies without changing any table lengths.
         for extra in ("", shadow, shadow.replace("Vec", "Box"), shadow, "", load, load.replace("east.read", "west.give"), load, ""):
             entry.write_text("import west\nget(v const *Vec<uint>) uint: v.len\n" + extra)
-            assert same(query, "c")["ok"]
-            assert bool(same(query, "refs vec.Vec --count")["out"]) == (extra != shadow)
-            assert same(query, "refs east.read --count")["out"] == int(extra == load)
+            expected = revisions.setdefault(extra, {})
+            assert same(query, "c", expected=expected)["ok"]
+            assert bool(same(query, "refs vec.Vec --count", expected=expected)["out"]) == (extra != shadow)
+            assert same(query, "refs east.read --count", expected=expected)["out"] == int(extra == load)
 
     # Recheck an unchanged caller when the second root returns a different borrow.
     entry.write_text("import west\nforward(a,b str) str: west.pick(a,b)\n")
@@ -567,8 +574,9 @@ def full_ownership(query, name, sig):
 
 def check_cost(qq, cwd):
     main, helper = cwd / "main.qq", cwd / "helper.qq"
-    main.write_text("import helper as h\npeek() uint: h.Box{7}.peek()\nid<T>(x T) T: x\n"
-                    "unused<T>(x T) T: x\nmain() { assert(id(true)); assert(id(peek())==7) }\n")
+    header = ("import helper as h\npeek() uint: h.Box{7}.peek()\n"
+              "id<T>(x T) T: x\nunused<T>(x T) T: x\n")
+    main.write_text(header + "main() { assert(id<uint>(id<byte>(4) as uint)==4); assert(peek()==7) }\n")
     with session(qq, cwd, main.name) as query:
         for expr in ("n", "n/2", "oops()", "pad byte[64]; n + (pad[0] as uint)"):
             helper.write_text(f"struct Box: n uint\nBox.peek() uint {{ {expr} }}\n")
@@ -593,25 +601,48 @@ def check_cost(qq, cwd):
             assert caller["inferred_effects"] == row["inferred_effects"]
             ids = [r for r in costs if r["name"].startswith("main.id<")]
             assert len(ids) == 2 and same(query, "cost --fn id")["functions"] == ids
-            assert same(query, "cost --fn unused")["functions"] == []
-            assert "ambiguous" in same(query, "cost --fn peek")["err"]
-            assert same(query, "cost --fn missing")["query"] == "missing"
+        assert same(query, "cost --fn unused")["functions"] == []
+        assert "ambiguous" in same(query, "cost --fn peek")["err"]
+        assert same(query, "cost --fn missing")["query"] == "missing"
+        # Inferring the outer call specializes the inner one first. Deleting both empties the report.
+        for body, count in (("{ assert(id(id<byte>(4) as uint)==4); assert(peek()==7) }", 2), ("{}", 0)):
+            main.write_text(header + "main() " + body + "\n")
+            assert len(same(query, "cost --fn id")["functions"]) == count
+        # A void callback can settle on the first pass or after the generic caller.
+        for work in (": ping()", "{ ping(); return }"):
+            main.write_text(header + "ping() {}\nwork() " + work + "\nmain() { _=id(work); _=id(1) }\n")
+            assert len(same(query, "cost --fn id")["functions"]) == 2
+        # A generic close method created during cleanup needs a queryable ownership row.
+        cleanup = (header + "struct Cleanup<T>: item T\nCleanup<T>.close(): _=item\n"
+                   "main(): g=Cleanup<uint>{1}\n")
+        main.write_text(cleanup)
+        assert same(query, "cost --fn main.Cleanup<uint>.close")["ok"]
+        assert same(query, "ownership main.Cleanup<uint>.close --full")["ok"]
+        # Cloned lambdas must track edits at their source locations, including nested clones.
+        wrapped = (header + "apply(f Fn() uint) uint: f()\nwrap<T>(x T) uint:\n"
+                   " a=apply(|| 1)\n b=apply(|| apply(|| 2))\n a+b\n"
+                   "main() { _=wrap(1); _=wrap(true) }\n")
+        for code in (wrapped, "\n"+wrapped, wrapped.replace("||", "  ||"), wrapped):
+            main.write_text(code)
+            assert same(query, "cost", "c")["ok"]
         for bad in ("cost --fn", "cost --fn peek extra", "cost peek"):
             assert not query(bad)["ok"], bad
+    hint = subprocess.check_output([qq, "cost", "--fn", "unused", main.name], cwd=cwd, timeout=10,
+                                   env=dict(os.environ, QQ_STD=str(ROOT / "std")))
+    assert b"no checked specializations for unused" in hint and b"caller" in hint, hint
 
 
 def check_specializations(qq, cwd):
     main, helper = cwd / "main.qq", cwd / "helper.qq"
-    helper.write_text("struct Other: n uint\n")
+    box = "struct Box<T>: t T\nBox.get() T: t\n"
+    helper.write_text(box + "struct Other: n uint\n")
     source = """import helper as h
 struct Item: n uint
 Item.close(): n=0
-struct Box<T>: t T
-Box<T>.get() T: t
 id<T>(x T) T: x
 main():
  item=id(Item{1})
- box=Box<uint>{2}
+ box=h.Box<uint>{2}
  assert(id(box.get())==2)
  pair=id((1,true))
  assert(id("qq")=="qq")
@@ -624,7 +655,9 @@ main():
         assert full_ownership(query, "main.id<str>", "id<T>(x T) T")["return_from"] == ["x"]
         scalar = full_ownership(query, "main.id<uint>", "id<T>(x T) T")
         assert scalar["return_type"] == "uint" and not scalar["return_owning"] and "takes_ownership" not in scalar
-        full_ownership(query, "main.Box<uint>.get", "Box<T>.get() T")
+        getter = full_ownership(query, "h.Box<uint>.get", "Box.get() T")
+        assert getter["name"] == "helper.Box<uint>.get"
+        assert query(("ownership", getter["name"], "--full")) == getter
         pair = "main.id<(uint, bool)>"
         assert full_ownership(query, pair, row["sig"])["name"] == pair
         for cmd in ("ownership", "cost --fn"):
@@ -632,8 +665,8 @@ main():
                 assert same(query, f"{cmd} {bad}")["query"] == bad
             assert not query(f"{cmd} {pair} extra")["ok"]
         # Renaming an imported type can change the spelling of existing labels.
-        helper.write_text("struct Item: n uint\n")
-        main.write_text(source + " other=id(h.Item{1})\n nested=id(Box<h.Item>{h.Item{2}})\n")
+        helper.write_text(box + "struct Item: n uint\n")
+        main.write_text(source + " other=id(h.Item{1})\n nested=id(h.Box<h.Item>{h.Item{2}})\n")
         for cmd in ("ownership", "cost --fn"):
             assert same(query, f"{cmd} {owner}")["query"] == owner
         names = {r["name"] for r in query("cost --fn id")["functions"]}
@@ -643,7 +676,7 @@ main():
             other = full_ownership(query, name, row["sig"])
             assert not other["return_owning"] and "takes_ownership" not in other
         main.write_text(source)
-        helper.write_text("struct Other: n uint\n")
+        helper.write_text(box + "struct Other: n uint\n")
         assert full_ownership(query, owner, row["sig"]) == row
 
 
@@ -833,15 +866,16 @@ def check(qq, cwd):
                                          env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=10)
         assert "leaf" in json.loads(result)["mods"][0]["e"]
         # Only the imported callback body changes. The caller and signature stay fixed.
-        main.write_text("import std/str\nimport helper\nrun(p *str.Buf) uint uses alloc:\n"
-                        " cb=helper.touch\n cb(p)\n p.len\n")
+        main.write_text("import std/str\nimport helper\nstruct Handler: cb fn(*str.Buf)\n"
+                        "run(p *str.Buf) uint uses alloc:\n cb=helper.touch\n d=cb\n"
+                        " h=Handler{d}\n other=h\n other.cb(p)\n p.len\n")
         for closes in (False, True, False):
             body = "p.close()" if closes else 'p.push("x")'
             dep.write_text(f"import std/str\ntouch(p *str.Buf) uses alloc: {body}\n")
             result = same(query, "c")
             assert result["ok"] == (not closes), result
             if closes:
-                assert [(d["code"], d["line"]) for d in result["errors"]] == [("E123", 6)]
+                assert [(d["code"], d["line"]) for d in result["errors"]] == [("E123", 10)]
     leaf_path.unlink()
     dep.unlink()
     original = "answer(n uint=42) uint: n\nmain(): assert(answer()==42)\n"
@@ -938,21 +972,8 @@ def check(qq, cwd):
 
 def check_incremental_adversarial(qq, cwd):
     """Adversarial stale-cache torture suite (a)-(k) verifying byte-identical JSON vs fresh qq."""
-    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     main = cwd / "main.qq"
     dep = cwd / "dep.qq"
-
-    def raw_fresh(cmd):
-        r = subprocess.run([qq, "serve", "main.qq"], cwd=cwd, env=env,
-                           input=(cmd + "\n").encode(), capture_output=True, timeout=15)
-        assert r.returncode == 0 and not r.stderr, (cmd, r.stderr[:400])
-        return r.stdout
-
-    def all_same(query, *cmds):
-        res = None
-        for cmd in cmds:
-            res = same(query, cmd)
-        return res
 
     base_dep = """import io
 import str
@@ -1057,61 +1078,61 @@ main():
     main.write_text(base_main)
 
     with session(qq, cwd, "main.qq") as query:
-        assert all_same(query, "c", "s", "safety", "cost", "refs dep.foo", "impact dep.foo")["ok"]
+        baseline = {}
+        assert same(query, "c", "s", "safety", "cost", "refs dep.foo", "impact dep.foo", expected=baseline)["ok"]
+
+        def restore(target, *extra):
+            # Restore the exact starting pair and replay the warm requests against its cold answers.
+            target.write_text(base_main if target == main else base_dep)
+            assert same(query, "c", *extra, expected=baseline)["ok"]
 
         # (a) Valid -> syntax error -> fixed valid (root AND dep)
         for target, base_src in ((main, base_main), (dep, base_dep)):
             target.write_text(base_src.replace("x + 2" if target == main else "x + 10", "x + ("))
             assert not same(query, "c")["ok"]
-            target.write_text(base_src)
-            assert same(query, "c")["ok"]
+            restore(target)
 
         # (b) Valid -> type error (E116 / E105) -> fixed valid (root AND dep)
         main.write_text(base_main.replace("x + 2", '"bad"'))
-        r = all_same(query, "c", "ownership root_worker", "impact dep.foo", "cost", "safety")
-        assert not same(query, "c")["ok"] and same(query, "c")["errors"][0]["code"] == "E116"
-        main.write_text(base_main)
-        assert same(query, "c")["ok"]
+        err = same(query, "c", "ownership root_worker", "impact dep.foo", "cost", "safety", "c", "c")
+        assert not err["ok"] and err["errors"][0]["code"] == "E116"
+        restore(main)
         dep.write_text(base_dep.replace("x + 10", '"bad"'))
         assert same(query, "c")["errors"][0]["code"] == "E116"
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (c) Valid -> ownership/borrow errors (E122, E123, E130, E132) -> fixed valid
-        # E122: escape pointer to local
-        e122 = base_main.replace("own_target(x uint) uint:\n y = x + 1\n y",
-                                 "own_target(x uint) uint:\n p *uint = &x\n _ = p\n y = x + 1\n y")
         # Return-local-ref E122 via a helper that already returns str
         e122_main = base_main + "\nret_view(s str) str:\n s\n"
         main.write_text(e122_main)
-        assert same(query, "c")["ok"]
+        repaired = {}
+        assert same(query, "c", expected=repaired)["ok"]
         main.write_text(e122_main.replace("ret_view(s str) str:\n s",
                                           "ret_view(s str) str:\n b byte[4]\n b[..] as str"))
         err = same(query, "c")
         assert not err["ok"] and any(e["code"] == "E122" for e in err["errors"]), err
         main.write_text(e122_main)
-        assert same(query, "c")["ok"]
+        assert same(query, "c", expected=repaired)["ok"]
         # E123: use-after-close / double-close
         main.write_text(e122_main.replace("own_target(x uint) uint:\n y = x + 1\n y",
                                           "own_target(x uint) uint:\n b = Box{\"a\", x}\n b.close()\n b.close()\n x"))
         err = same(query, "c")
         assert not err["ok"] and any(e["code"] == "E123" for e in err["errors"]), err
         main.write_text(e122_main)
-        assert same(query, "c")["ok"]
+        assert same(query, "c", expected=repaired)["ok"]
         # E130: mutate owner while view borrowed
         main.write_text(e122_main.replace("use v = vec.new<uint>()\n v.push(x)\n v.len",
                                           "use b = str.buf_from(\"a\")\n s = b.as_str()\n b.push(\"c\")\n s.len + x"))
         err = same(query, "c")
         assert not err["ok"] and any(e["code"] == "E130" for e in err["errors"]), err
         main.write_text(e122_main)
-        assert same(query, "c")["ok"]
+        assert same(query, "c", expected=repaired)["ok"]
         # E132: aliasing mutable borrows in same call
         main.write_text(e122_main.replace("own_target(x uint) uint:\n y = x + 1\n y",
                                           "own_target(x uint) uint:\n n = x\n borrow_ok(&n, &n)"))
         err = same(query, "c")
         assert not err["ok"] and any(e["code"] == "E132" for e in err["errors"]), err
-        main.write_text(base_main)
-        assert same(query, "c")["ok"]
+        restore(main)
 
         # (d) Private/dep helper adds io, alloc, mem, state effect -> breaks pure caller in SAME & IMPORTING file
         effect_bodies = (
@@ -1125,59 +1146,51 @@ main():
             dep.write_text(base_dep.replace("_priv_eff(x uint) uint: x + 1", f"_priv_eff(x uint) uint:\n {body}"))
             err = same(query, "c")
             assert not err["ok"] and any(e["code"] == "E105" for e in err["errors"]), (eff_name, "same", err)
-            dep.write_text(base_dep)
-            assert same(query, "c")["ok"]
+            restore(dep)
             # Importing-file caller
             dep.write_text(base_dep.replace("pub_eff(x uint) uint: x + 1", f"pub_eff(x uint) uint:\n {body}"))
             err = same(query, "c")
             assert not err["ok"] and any(e["code"] == "E105" for e in err["errors"]), (eff_name, "import", err)
-            dep.write_text(base_dep)
-            assert same(query, "c")["ok"]
+            restore(dep)
 
         # (e) Helper starts closing parameter OR mutating non-scalar receiver field -> breaks SAME & IMPORTING callers
         dep.write_text(base_dep.replace("touch_res(r *Res): _ = r.n", "touch_res(r *Res): r.close()"))
         err = same(query, "c")
         assert not err["ok"] and len(err["errors"]) >= 2 and all(e["code"] == "E123" for e in err["errors"]), err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         dep.write_text(base_dep.replace("Holder.bump(): n++", 'Holder.bump(): s = "mut"'))
         err = same(query, "c")
         assert not err["ok"] and len(err["errors"]) >= 2 and any(e["code"] == "E130" for e in err["errors"]), err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (k1) return_field changes from s to conditional s/t -> loses return_field & breaks callers
         dep.write_text(base_dep.replace("Holder.pick() str: s", "Holder.pick() str: if n == 0: s else: t"))
         err = same(query, "c")
         assert not err["ok"] and len(err["errors"]) >= 2 and any(e["code"] == "E130" for e in err["errors"]), err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (k2) Implicit drop effect added inside helper body (use IoRes -> close uses io)
         dep.write_text(base_dep.replace("pub_eff(x uint) uint: x + 1", "pub_eff(x uint) uint:\n r = IoRes{x}\n r.n"))
         err = same(query, "c")
         assert not err["ok"] and any(e["code"] == "E105" for e in err["errors"]), err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (k3) Inferred error tag changes (!bad -> !other) -> breaks catch in SAME & IMPORTING callers
         dep.write_text(base_dep.replace("if !ok: fail bad", "if !ok: fail other"))
         err = same(query, "c")
         assert not err["ok"], err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (f) Inferred return type changes -> breaks SAME & IMPORTING callers (E116)
         dep.write_text(base_dep.replace("inf_fn(x uint): x + 1", 'inf_fn(x uint): "nope"'))
         err = same(query, "c")
         assert not err["ok"] and len(err["errors"]) >= 2 and any(e["code"] == "E116" for e in err["errors"]), err
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"]
+        restore(dep)
 
         # (g) Body edit adds & removes call to dep.foo -> impact & refs update immediately (root AND dep)
-        before_imp = same(query, "impact dep.foo")
-        before_ref = same(query, "refs dep.foo")
+        before_imp = same(query, "impact dep.foo", expected=baseline)
+        before_ref = same(query, "refs dep.foo", expected=baseline)
         main.write_text(base_main.replace("x + 2", "dep.foo(x) + 2"))
         assert same(query, "c")["ok"]
         after_imp = same(query, "impact dep.foo")
@@ -1185,69 +1198,72 @@ main():
         assert after_imp != before_imp and after_ref != before_ref
         assert same(query, "impact dep.foo --count")["out"] == before_imp["out"].__len__() + 2  # root_worker + main
         assert same(query, "refs dep.foo --count")["out"] == before_ref["out"].__len__() + 1
-        main.write_text(base_main)
-        assert same(query, "c")["ok"] and same(query, "impact dep.foo") == before_imp and same(query, "refs dep.foo") == before_ref
+        restore(main, "impact dep.foo", "refs dep.foo")
 
         dep.write_text(base_dep.replace("x + 10", "foo(x) + 10"))
         assert same(query, "c")["ok"]
         assert same(query, "impact dep.foo") != before_imp and same(query, "refs dep.foo") != before_ref
-        dep.write_text(base_dep)
-        assert same(query, "c")["ok"] and same(query, "impact dep.foo") == before_imp
+        restore(dep, "impact dep.foo")
 
         # (h) Body edit adds trust block (both new trust AND 2nd trust in already-trust fn) -> safety updates
-        base_safety = same(query, "safety")
+        base_safety = same(query, "safety", expected=baseline)
         main.write_text(base_main.replace("x + 2", "trust { _ = x }\n x + 2"))
         assert same(query, "c")["ok"]
         assert same(query, "safety") != base_safety
-        main.write_text(base_main)
-        assert same(query, "c")["ok"] and same(query, "safety") == base_safety
+        restore(main, "safety")
 
         main.write_text(base_main.replace("trust { _ = x }\n x + 3", "trust { _ = x }\n trust { _ = x + 1 }\n x + 3"))
         assert same(query, "c")["ok"]
         s2 = same(query, "safety")
         assert s2 != base_safety
-        main.write_text(base_main)
-        assert same(query, "c")["ok"] and same(query, "safety") == base_safety
+        restore(main, "safety")
 
         # (i) Body edit adds a new generic instantiation (vec.new<dep.UnusedTag>()) -> clean fallback
         main.write_text(base_main.replace("use v = vec.new<uint>()\n v.push(x)\n v.len",
                                           "use v = vec.new<uint>()\n v.push(x)\n use t = vec.new<dep.UnusedTag>()\n t.push(dep.UnusedTag{x, 1})\n v.len + t.len"))
-        assert all_same(query, "c", "cost", "cost --fn root_alloc", "ownership root_alloc --full", "safety")["ok"]
-        main.write_text(base_main)
-        assert same(query, "c")["ok"]
+        assert same(query, "c", "cost", "cost --fn root_alloc", "ownership root_alloc --full", "safety")["ok"]
+        restore(main)
 
         # (j) Chained edits across root & dep with line shifts; verify ALL query types after each step
-        queries = ("c", "s", "x root_worker", "x dep.dep_worker", "refs dep.dep_worker",
+        queries = ("s", "x root_worker", "x dep.dep_worker", "refs dep.dep_worker",
                    "impact dep.dep_worker", "ownership root_worker", "ownership root_worker --full",
                    "ownership dep.dep_worker --full", "cost", "cost --fn root_worker", "safety")
         e1 = base_main.replace("x + 2", "\n\n x + 20")
         e2 = e1.replace("x + 20", "x + 200")
         d1 = base_dep.replace("x + 10", "\n\n\n x + 100")
         d2 = d1.replace("x + 100", "x + 1000")
-        for target, text in ((main, e1), (main, e2), (dep, d1), (dep, d2), (main, base_main), (dep, base_dep)):
+        for target, text in ((main, e1), (main, e2), (dep, d1), (dep, d2), (main, base_main)):
             target.write_text(text)
-            assert all_same(query, *queries)["ok"]
+            assert same(query, "c", *queries)["ok"]
+        restore(dep, *queries)
 
-    # Literal raw byte-for-byte JSON line comparison across chained incremental body edits
-    env = dict(os.environ, QQ_STD=str(ROOT / "std"))
-    with stdio_process([qq, "serve", "main.qq"], cwd=cwd, env=env) as proc:
-        def raw_live(cmd):
-            proc.stdin.write((cmd + "\n").encode())
-            proc.stdin.flush()
-            assert select.select([proc.stdout], [], [], 15)[0], ("timeout", cmd)
-            return proc.stdout.readline()
-
-        assert raw_live("c") == raw_fresh("c")
-        for target, text in ((main, base_main.replace("x + 2", "\n x + 42")),
-                             (main, base_main.replace("x + 2", "dep.foo(x) + 42")),
-                             (dep, base_dep.replace("x + 10", "\n x + 77")),
-                             (dep, base_dep), (main, base_main)):
+    # Keep raw replies byte-identical to a fresh serve process across edits and restores.
+    with session(qq, cwd, "main.qq", raw=True) as query:
+        original, joined = {}, {}
+        same(query, "c", expected=original)
+        for target, text, expected in (
+            (main, base_main.replace("x + 2", "\n x + 42"), None),
+            (main, base_main.replace("x + 2", "dep.foo(x) + 42"), joined),
+            (dep, base_dep.replace("x + 10", "\n x + 77"), None),
+            (dep, base_dep, joined),
+            (main, base_main, original),
+        ):
             target.write_text(text)
-            for cmd in ("c", "s", "x root_worker", "x dep.dep_worker", "refs dep.foo",
-                        "impact dep.foo", "ownership root_worker", "ownership root_worker --full",
-                        "cost", "cost --fn dep.dep_worker", "safety"):
-                got, want = raw_live(cmd), raw_fresh(cmd)
-                assert got == want, (cmd, got[:300], want[:300])
+            same(query, "c", "s", "x root_worker", "x dep.dep_worker", "refs dep.foo",
+                 "impact dep.foo", "ownership root_worker", "ownership root_worker --full",
+                 "cost", "cost --fn dep.dep_worker", "safety", expected=expected)
+
+        # A late generic destructor must preserve summaries for later editor checks.
+        generic = ("struct Cleanup<T>: item T\nCleanup<T>.close(): _=item\n"
+                   "pass_text(s str) str: s\ntext() str:\n b byte[4]\n _=b[..] as str\n ")
+        tail = "\nmain():\n g=Cleanup<uint>{1}\n _=g.item\n"
+        for value in ('"ok"', 'b[..] as str', '"ok"'):
+            main.write_text(generic + f"pass_text({value})" + tail)
+            result = json.loads(same(query, "c"))
+            if value == '"ok"':
+                assert result["ok"]
+            else:
+                assert [e["code"] for e in result["errors"]] == ["E122"], result
 
 
 def timings(qq, cwd, n):
@@ -1273,7 +1289,8 @@ def timings(qq, cwd, n):
         entry.write_bytes(original.replace(b'"wasm"', b"  1234", 1))
         assert same(query, "c")["errors"][0]["code"] == "E116"
         entry.write_bytes(original)
-        assert same(query, "c")["ok"]
+        baseline = same(query, "c")
+        assert baseline["ok"]
         for label, (target, before, after, probe) in edits.items():
             clean = same(query, probe)
             target.write_bytes(after)
@@ -1281,7 +1298,7 @@ def timings(qq, cwd, n):
             result = same(query, probe)
             assert result["ok"] and result != clean, probe
             target.write_bytes(before)
-            assert same(query, "c")["ok"] and query(probe) == clean, probe
+            assert query("c") == baseline and query(probe) == clean, probe
             edit = target, before, after
             cases.append((label, "c", edit))
             if probe.startswith("x "):

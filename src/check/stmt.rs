@@ -352,10 +352,8 @@ impl Checker<'_> {
         let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
         let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));
         if matches!(op, AssignOp::Shl | AssignOp::Shr) || is_ptr_addsub {
-            if ctx.report && !self.types.is_float(tt) && vt != self.types.error && !self.types.is_int(vt) {
-                let msg = if is_ptr_addsub { "pointer offset must be an integer, got '{}'" } else { "shift count must be an integer, got '{}'" };
-                self.diags.error("E116", span, msg.replace("{}", &self.types.display(vt)));
-            }
+            let what = if is_ptr_addsub { "pointer offset" } else { "shift count" };
+            self.integer_rhs(tt, vt, span, ctx.report, what);
         } else {
             self.closure_assignment(arena, ctx, Some(target), value, vt, rhs_exp);
             self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);

@@ -1246,7 +1246,10 @@ _test_recognizers(seed uint) uint uses mem:
   for j..4: acc = acc * 31 + math.f64_bits(v[j])
  bodies _Body[3] = [_Body{{x=7.0 y=8.0}}, _Body{{x=4.0 y=6.0}}, _Body{{x=2.0 y=3.0}}]
  _update(bodies.ptr)
- for b in bodies: acc = (acc * 31 + math.f64_bits(b.vx)) * 31 + math.f64_bits(b.vy)
+ for b in bodies:
+  acc = (acc * 31 + math.f64_bits(b.vx)) * 31 + math.f64_bits(b.vy)
+  if b.vx == 0.0: continue
+  for c in bodies if c.x < b.x: acc ^= math.f64_bits(b.vx - c.vx)
  acc
 
 main() uses io mem state:

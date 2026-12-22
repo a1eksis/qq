@@ -10,8 +10,8 @@ Graph.clear():
 // conversions and synthetic closures/drops. Global initializers connect their dependencies to users.
 Graph._build(sm *Sema,conservative bool):
  nf = sm.fns.len; n = nf + sm.globals.len
- // For test selection only, add a node reaching every unresolved call.
- size=n+(conservative as uint)
+ // Test selection separates scoped Fn calls from other unresolved calls.
+ size=if conservative: n+2 else: n
  heads.reserve(size)
  use seen = vec.zeros<bool>(size); use calls = vec.new<uint>()
  use no_globals = vec.new<bool>(); use no_arrays = vec.new<bool>()
@@ -23,6 +23,7 @@ Graph._build(sm *Sema,conservative bool):
   if id < nf: reach.walk_fn(&walk, id)
   else: reach.walk_global(&walk, id - nf)
   if walk.indirect: calls.push(n)
+  elif walk.scoped: calls.push(n+1)
   for c in calls:
    edges.push(chk.CgEdge{id, heads[c]}); heads[c] = edges.len - 1
    seen[c] = false
@@ -35,15 +36,25 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
   depth.push(if root: 0 else: NO)
   if root: ids.push(i)
  if ids.len == 0: return
- if conservative: depth.push(0)
+ if conservative { depth.push(0); depth.push(0) }
  if heads.len!=depth.len { clear(); _build(sm,conservative) }
  _expand(sm,ids,depth,0)
  // Imported tests need a static path, as in impact --tests. Only root tests
- // can additionally qualify through the synthetic unresolved-call node.
+ // can additionally qualify through unresolved calls.
  if conservative:
   start=ids.len
   ids.push(n)
   _expand(sm,ids,depth,start)
+  // The ordinary fallback can itself reach a closure body. Include even
+  // zero-capture literals and functions taken as values.
+  if heads[n+1]!=NO:
+   for i..sm.einfo.len:
+    e=&sm.einfo[i]
+    if (e.rk in RK_CLOSURE,RK_FNVAL) && e.r1<nf && depth[e.r1]!=NO:
+     start=ids.len
+     ids.push(n+1)
+     _expand(sm,ids,depth,start)
+     break
 
 Graph._expand(sm const *Sema,ids,depth *Vec<uint>,start uint):
  i = start
@@ -68,17 +79,22 @@ _decl(ctx const *Ctx,query,short str,start,end uint,alias str) uint:
    decl = d.a + 1
  decl
 
+pkg alias_target(ctx const *Ctx,prefix str) (uint,str):
+ target=NO
+ for imp in ctx.imports:
+  if imp.alias.len==0 || imp.alias!=prefix || imp.target>=ctx.mods.len: continue
+  if target!=NO && target!=imp.target: return (NO,"ambiguous import alias, qualify with module or receiver")
+  target=imp.target
+ (target,"")
+
 resolve_fn(ctx const *Ctx,query str) (uint,str):
  short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
  decl = _decl(ctx,query,short,0,ctx.mods.len,"")
  // Keep canonical names authoritative. Only a unique explicit alias can resolve a miss.
  if decl==0 && short.len!=query.len:
   prefix = query[..str.index_of_byte(query,'.') ?? 0]
-  target = NO
-  for imp in ctx.imports:
-   if imp.alias.len==0 || imp.alias!=prefix || imp.target>=ctx.mods.len: continue
-   if target!=NO && target!=imp.target: return (0,"ambiguous import alias, qualify with module or receiver")
-   target=imp.target
+  target,msg=alias_target(ctx,prefix)
+  if msg.len>0: return (0,msg)
   if target!=NO: decl=_decl(ctx,query,short,target,target+1,prefix)
  if decl==NO: return (0,"ambiguous function, qualify with module or receiver")
  (decl,if decl==0: "function not found" else: "")
@@ -87,7 +103,7 @@ resolve_fn(ctx const *Ctx,query str) (uint,str):
 affected(sm *Sema,decl uint,depth *Vec<uint>) uses alloc mem:
  use graph=Graph{}
  use ids=vec.new<uint>()
- depth.reserve(sm.fns.len+sm.globals.len+1)
+ depth.reserve(sm.fns.len+sm.globals.len+2)
  graph._collect(sm,decl,&ids,depth,true)
  for i..sm.globals.len:
   if depth[sm.fns.len+i]!=NO && reach.startup(sm,i):

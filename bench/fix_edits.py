@@ -225,8 +225,8 @@ def check(qq, stage0, wd):
     verify('start(): assert(true)\r\nupdate(): assert(true)\r\n'
            'main() { _="漢🙂"; ready=true; x=8; if ready: { start(); update() }\r\n'
            ' if ready:{\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
-           ' else: { use:=x; assert(use==8) }; assert(step(x)==5) }\r\n'
-           'step(n uint) uint@ { v=n+1; return v }\r\n', old=":")
+           ' else: { use:=x; assert(use==8) }; assert(step(x)==10) }\r\n'
+           'step(n uint) uint@ { v=n+1; v*2 }\r\n', old=":")
     for q in filter(None, (qq, stage0)):
         # A split condition or type argument can resemble a second assignment.
         for body in ("{req=if\n n:=x: n else: 0}", "{v=x as Box<Box<\n uint>>=n}"):

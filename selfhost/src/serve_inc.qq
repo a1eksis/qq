@@ -38,10 +38,9 @@ Live.capture(base *chk.Baseline, plan_edges uint) uses alloc:
  for ei..sm.einfo.len:
   rk = sm.einfo[ei].rk
   if (rk == RK_FNVAL || rk == RK_CLOSURE) && sm.einfo[ei].r1 < nf: base.taken_fns[sm.einfo[ei].r1] = 1
- base.fn_scoped_pend.reset_zeros(nf)
  for i..sm.drops.pend_drops.len:
   p = sm.drops.pend_drops[i]
-  if p.scope != 0 && p.fid < nf: base.fn_scoped_pend[p.fid] = 1
+  if p.scope != 0 && p.fid < base.fn_limit.len: base.fn_limit[p.fid] = 0
  ready = true
 
 Live.revert() uses alloc mem:
@@ -113,14 +112,14 @@ _lookup_test_id(sm const *Sema, mi, tord uint) uint:
    seen++
  NO
 
-_fn_eligible(sm *Sema, base const *chk.Baseline, scoped_pend const *Vec<byte>, fid uint) bool:
+_fn_eligible(sm *Sema, base const *chk.Baseline, fid uint) bool:
  f = &sm.fns[fid]
  if f.is_mono || f.closure_forbid != 0 || f.closure_called != 0: return false
  if f.ret < sm.tys.len && sm.tys[f.ret].kind == K_CLOSURE: return false
  for pi..f.par_n:
   pr = &sm.fparams[f.par_s + pi]
   if pr.origin != 0 || (pr.ty < sm.tys.len && sm.tys[pr.ty].kind == K_CLOSURE): return false
- if fid < scoped_pend.len && scoped_pend[fid] != 0: return false
+ if fid >= base.fn_limit.len || base.fn_limit[fid] == 0: return false
  if base.indirect_close && drop_plan.fn_has_drops(sm, fid): return false
  true
 
@@ -174,14 +173,14 @@ Live._apply_src(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, fi
    if !serve_inc_ast.same_stmts(sm.ctx, &tmp, fa.body_s, fa.body_n, fb.body_s, fb.body_n):
     if fa.tp_n > 0 || fa.rtp_n > 0 || (fa.recv.len > 0 && fa.name == "close"): return false
     fid = _lookup_fn_id(&sm, fi, fa, da.a)
-    if fid == NO || sm.fns[fid].body_s != fa.body_s || !_fn_eligible(&sm, base, &base.fn_scoped_pend, fid): return false
+    if fid == NO || sm.fns[fid].body_s != fa.body_s || !_fn_eligible(&sm, base, fid): return false
     if serve_inc_ast.has_lambda_stmts(sm.ctx, fa.body_s, fa.body_n) || serve_inc_ast.has_lambda_stmts(&tmp, fb.body_s, fb.body_n): return false
     if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, fa.body_s, fa.body_n): return false
     changed_decl[di] = 1; changed.push(_ChangedItem{=di fid is_fn=true})
   elif da.kind == DK_TEST:
    if !serve_inc_ast.same_stmts(sm.ctx, &tmp, da.a, da.b, db.a, db.b):
     fid = _lookup_test_id(&sm, fi, tord)
-    if fid == NO || sm.fns[fid].body_s != da.a || !_fn_eligible(&sm, base, &base.fn_scoped_pend, fid): return false
+    if fid == NO || sm.fns[fid].body_s != da.a || !_fn_eligible(&sm, base, fid): return false
     if serve_inc_ast.has_lambda_stmts(sm.ctx, da.a, da.b) || serve_inc_ast.has_lambda_stmts(&tmp, db.a, db.b): return false
     if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, da.a, da.b): return false
     changed_decl[di] = 1; changed.push(_ChangedItem{=di fid is_fn=false})
@@ -191,7 +190,7 @@ Live._apply_src(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, fi
  _move_chunks(&sm, &tmp)
  old_rf_flag = if fi < sm.rf_file_flags.len: sm.rf_file_flags[fi] else: 0
  took = true; saved_src = sm.ctx.files[fi].src; sm.ctx.files[fi].src = new_src; active = true; file = fi
- serve_inc_loc.patch_mod_locs(self, fi, &changed_decl)
+ if !serve_inc_loc.patch_mod_locs(self, fi, &changed_decl) { revert(); return false }
  use fids = vec.with_cap<uint>(changed.len)
  use new_bs = vec.with_cap<uint>(changed.len)
  use new_bn = vec.with_cap<uint>(changed.len)

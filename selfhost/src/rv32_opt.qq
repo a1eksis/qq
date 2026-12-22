@@ -2,49 +2,11 @@
 /// direct compare-and-branch on pinned registers, base+offset addressing, and direct-to-reg assigns.
 
 import ast.*; import tys.*; import rv_common.*; import rv32_asm.*; import rv_reg.*
+import rv_int.*
 
 _lhs_reg32(g *RGen, eid uint) uint uses alloc mem:
  pr = pinned_read(g, eid); if pr != 0: return pr
  rv32_expr.emit_val(g, eid, 0); A0
-
-_swap_cmp(op uint) uint: if op == BO_LT: BO_GT elif op == BO_LE: BO_GE elif op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
-
-_cmp_br_f3(op uint, sg, on_true bool) (uint, bool):
- sw = op == BO_GT || op == BO_LE
- f3 = if op == BO_EQ: BR_EQ elif op == BO_NE: BR_NE elif op == BO_LT || op == BO_GT: (if sg: BR_LT else: BR_LTU) else: (if sg: BR_GE else: BR_GEU)
- (if on_true: f3 else: f3 ^ 1, sw)
-
-// The branch skips one instruction. Only an arithmetic right shift retains the sign.
-_shift_high(g *RGen, op, rd, lr uint, sg bool) uses alloc:
- if op == BO_SHR && sg: g.a.srai(rd, lr, 31) else: g.a.addi(rd, ZERO, 0)
-
-emit_int32_rr(g *RGen, op, ty, rd, lr, rr uint) uses alloc:
- t = g.sm.tys[ty]; sg = t.kind == K_INT && t.flag
- if is_cmp(op):
-  if op == BO_EQ { g.a.sub(rd, lr, rr); g.a.seqz(rd, rd) }
-  elif op == BO_NE { g.a.sub(rd, lr, rr); g.a.snez(rd, rd) }
-  elif op == BO_LT { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr) }
-  elif op == BO_LE { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr); g.a.xori(rd, rd, 1) }
-  elif op == BO_GT { if sg: g.a.slt(rd, rr, lr) else: g.a.sltu(rd, rr, lr) }
-  else { if sg: g.a.slt(rd, lr, rr) else: g.a.sltu(rd, lr, rr); g.a.xori(rd, rd, 1) }
-  return
- if op == BO_ADD: g.a.add(rd, lr, rr)
- elif op == BO_SUB: g.a.sub(rd, lr, rr)
- elif op == BO_MUL: g.a.mul(rd, lr, rr)
- elif op == BO_AND: g.a.and_(rd, lr, rr)
- elif op == BO_OR: g.a.or_(rd, lr, rr)
- elif op == BO_XOR: g.a.xor_(rd, lr, rr)
- elif op == BO_SHL || op == BO_SHR:
-  // RV32 consumes only the low five bits. Save bit 5 before rd can overwrite rr.
-  g.a.andi(T2, rr, 32)
-  if op == BO_SHL: g.a.sll(rd, lr, rr) elif sg: g.a.sra(rd, lr, rr) else: g.a.srl(rd, lr, rr)
-  g.a.bcc(BR_EQ, T2, ZERO, 2)
-  _shift_high(g, op, rd, rd, sg)
- elif op == BO_DIV || op == BO_REM:
-  trap_if(g, BR_EQ, rr, ZERO, 0x10)
-  if sg { if op == BO_DIV: g.a.div(rd, lr, rr) else: g.a.rem(rd, lr, rr) }
-  else { if op == BO_DIV: g.a.divu(rd, lr, rr) else: g.a.remu(rd, lr, rr) }
- norm_reg(g, rd, ty)
 
 emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
  sv int = v32 as i32; f12 = fits12(sv); sg = g.sm.is_signed(cty)
@@ -55,27 +17,23 @@ emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
  if op == BO_XOR && f12 { if sv == 0: g.a.mv(rd, lr) else: g.a.xori(rd, lr, sv); norm_reg(g, rd, cty); return }
  if op == BO_SHL || op == BO_SHR:
   sh = v32 & 63
-  if sh >= 32 { _shift_high(g, op, rd, lr, sg); return }
+  if sh >= 32 { shift_high32(g, op, rd, lr, sg); return }
   if sh == 0: g.a.mv(rd, lr) elif op == BO_SHL: g.a.slli(rd, lr, sh) elif sg: g.a.srai(rd, lr, sh) else: g.a.srli(rd, lr, sh)
   if op == BO_SHL || sg: norm_reg(g, rd, cty)
   return
+ // Nested operands hold the left value in T0. Use T1 for constants.
  if op == BO_MUL:
-  if v32 == 0 { g.a.li(rd, 0); return }
-  if v32 == 1 { g.a.mv(rd, lr); norm_reg(g, rd, cty); return }
-  if v32 == 0xffffffff { g.a.neg(rd, lr); norm_reg(g, rd, cty); return }
-  if (v32 & (v32 - 1)) == 0 { g.a.slli(rd, lr, ctz(v32)); norm_reg(g, rd, cty); return }
-  if v32 == 3 { g.a.slli(T0, lr, 1); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
-  if v32 == 5 { g.a.slli(T0, lr, 2); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
-  if v32 == 7 { g.a.slli(T0, lr, 3); g.a.sub(rd, T0, lr); norm_reg(g, rd, cty); return }
-  if v32 == 9 { g.a.slli(T0, lr, 3); g.a.add(rd, T0, lr); norm_reg(g, rd, cty); return }
+  g.a.mul_imm(rd, lr, v32, T1)
+  if v32 != 0: norm_reg(g, rd, cty)
+  return
  if (op == BO_DIV || op == BO_REM) && v32 != 0:
   if !sg && (v32 & (v32 - 1)) == 0:
    if op == BO_DIV { sh = ctz(v32); if sh == 0: g.a.mv(rd, lr) else: g.a.srli(rd, lr, sh) }
-   else { mask = v32 - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T0, mask); g.a.and_(rd, lr, T0) } }
+   else { mask = v32 - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T1, mask); g.a.and_(rd, lr, T1) } }
    norm_reg(g, rd, cty); return
-  g.a.li(T0, v32)
-  if sg { if op == BO_DIV: g.a.div(rd, lr, T0) else: g.a.rem(rd, lr, T0) }
-  else { if op == BO_DIV: g.a.divu(rd, lr, T0) else: g.a.remu(rd, lr, T0) }
+  g.a.li(T1, v32)
+  if sg { if op == BO_DIV: g.a.div(rd, lr, T1) else: g.a.rem(rd, lr, T1) }
+  else { if op == BO_DIV: g.a.divu(rd, lr, T1) else: g.a.remu(rd, lr, T1) }
   norm_reg(g, rd, cty); return
  if op == BO_EQ && v32 == 0 { g.a.seqz(rd, lr); return }
  if op == BO_NE && v32 == 0 { g.a.snez(rd, lr); return }
@@ -83,7 +41,7 @@ emit_bin32_imm_r(g *RGen, op, cty, rd, lr, v32 uint) uses alloc:
   if sg: g.a.slti(rd, lr, sv) else: g.a.sltiu(rd, lr, sv)
   if op == BO_GE: g.a.xori(rd, rd, 1)
   return
- g.a.li(T0, v32); emit_int32_rr(g, op, cty, rd, lr, T0)
+ g.a.li(T1, v32); emit_int_rr(g, op, cty, rd, lr, T1)
 
 is_cf32(sm *Sema, id uint) bool:
  if id == NO: return true
@@ -139,23 +97,9 @@ _emit_t0_32(g *RGen, eid, rd uint) uses alloc mem:
  rc = bk_util.const_u64(sm, ex.c)
  if rc.ok:
   lr = pinned_read(g, ex.b); if lr == 0 { _emit_t0_32(g, ex.b, rd); lr = rd }
-  v32 = rc.v & 0xffffffff
-  if op == BO_SHL || op == BO_SHR { emit_bin32_imm_r(g, op, cty, rd, lr, v32); return }
-  sv int = v32 as i32; sg = sm.is_signed(cty)
-  if op == BO_ADD && fits12(sv) { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, sv); norm_reg(g, rd, cty); return }
-  if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv == 0: g.a.mv(rd, lr) else: g.a.addi(rd, lr, 0 - sv); norm_reg(g, rd, cty); return }
-  if op == BO_AND && fits12(sv) { g.a.andi(rd, lr, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, rd, cty); return }
-  if (op == BO_OR || op == BO_XOR) && fits12(sv) { if sv == 0: g.a.mv(rd, lr) elif op == BO_OR: g.a.ori(rd, lr, sv) else: g.a.xori(rd, lr, sv); norm_reg(g, rd, cty); return }
-  if (op == BO_DIV || op == BO_REM) && v32 != 0:
-   if !sg && (v32 & (v32 - 1)) == 0:
-    if op == BO_DIV { sh = ctz(v32); if sh == 0: g.a.mv(rd, lr) else: g.a.srli(rd, lr, sh) }
-    else { mask = v32 - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T1, mask); g.a.and_(rd, lr, T1) } }
-    norm_reg(g, rd, cty); return
-   g.a.li(T1, v32)
-   if sg { if op == BO_DIV: g.a.div(rd, lr, T1) else: g.a.rem(rd, lr, T1) } else { if op == BO_DIV: g.a.divu(rd, lr, T1) else: g.a.remu(rd, lr, T1) }
-   norm_reg(g, rd, cty); return
-  g.a.li(T1, v32); emit_int32_rr(g, op, cty, rd, lr, T1); return
- emit_int32_rr(g, op, cty, rd, pinned_read(g, ex.b), pinned_read(g, ex.c))
+  emit_bin32_imm_r(g, op, cty, rd, lr, rc.v & 0xffffffff)
+  return
+ emit_int_rr(g, op, cty, rd, pinned_read(g, ex.b), pinned_read(g, ex.c))
 
 try_bin_opt32(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
  if is_i64(g.sm, cty) || g.sm.is_float(cty): return false
@@ -169,25 +113,25 @@ try_bin_opt32(g *RGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
  if lc.ok && ((op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR) || is_cmp(op)):
   rr = pinned_read(g, rhs)
   if rr == 0 { rv32_expr.emit_coerce(g, rhs, cty, 0); rr = A0 }
-  sop = if is_cmp(op): _swap_cmp(op) else: op
+  sop = if is_cmp(op): swap_cmp(op) else: op
   emit_bin32_imm_r(g, sop, cty, rd, rr, lc.v & 0xffffffff); return true
  rr = pinned_read(g, rhs); lr = pinned_read(g, lhs)
- if rr != 0 && lr != 0 { emit_int32_rr(g, op, cty, rd, lr, rr); return true }
+ if rr != 0 && lr != 0 { emit_int_rr(g, op, cty, rd, lr, rr); return true }
  if rr != 0 && !has_blk_expr(g.sm, lhs) && (is_callee_saved(rr) || is_cf32(g.sm, lhs)):
-  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); emit_int32_rr(g, op, cty, rd, A0, rr); return true
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); emit_int_rr(g, op, cty, rd, A0, rr); return true
  if can_simple(g, rhs, g.sm.einfo[rhs].ty):
-  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _ = try_emit_simple(g, rhs, T0); emit_int32_rr(g, op, cty, rd, A0, T0); return true
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _ = try_emit_simple(g, rhs, T0); emit_int_rr(g, op, cty, rd, A0, T0); return true
  if lr != 0 && !has_blk_expr(g.sm, rhs) && (is_callee_saved(lr) || is_cf32(g.sm, rhs)):
-  rv32_expr.emit_coerce(g, rhs, if is_sh: NO else: cty, 0); emit_int32_rr(g, op, cty, rd, lr, A0); return true
+  rv32_expr.emit_coerce(g, rhs, if is_sh: NO else: cty, 0); emit_int_rr(g, op, cty, rd, lr, A0); return true
  if _can_t0_32(g, rhs, g.sm.einfo[rhs].ty, 2):
-  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _emit_t0_32(g, rhs, T0); emit_int32_rr(g, op, cty, rd, A0, T0); return true
+  rv32_expr.emit_coerce(g, lhs, if is_sh: NO else: cty, 0); _emit_t0_32(g, rhs, T0); emit_int_rr(g, op, cty, rd, A0, T0); return true
  if ((op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR) || is_cmp(op)) && _can_t0_32(g, lhs, g.sm.einfo[lhs].ty, 2) && _is_tf32(g.sm, lhs) && is_cf32(g.sm, rhs) && !has_blk_expr(g.sm, rhs) && drop_plan.expr_acts(g.sm, rhs).1 == 0 && !drop_plan.has_temp(g.sm, rhs):
   rv32_expr.emit_coerce(g, rhs, cty, 0); _emit_t0_32(g, lhs, T0)
-  emit_int32_rr(g, if is_cmp(op): _swap_cmp(op) else: op, cty, rd, A0, T0); return true
+  emit_int_rr(g, if is_cmp(op): swap_cmp(op) else: op, cty, rd, A0, T0); return true
  false
 
 _emit_br32_pair(g *RGen, op uint, sg, on_true bool, lr, rr uint) uint uses alloc:
- f3, sw = _cmp_br_f3(op, sg, on_true)
+ f3, sw = cmp_br_f3(op, sg, on_true)
  g.a.b_fwd(f3, if sw: rr else: lr, if sw: lr else: rr)
 
 emit_br_list32(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
@@ -234,7 +178,7 @@ emit_br_list32(g *RGen, cond uint, on_true bool, brs *Vec<uint>) uses alloc mem:
      return
     lc = bk_util.const_u64(sm, ex.b)
     if lc.ok:
-     v = lc.v & 0xffffffff; rr = _lhs_reg32(g, ex.c); sop = _swap_cmp(ex.a)
+     v = lc.v & 0xffffffff; rr = _lhs_reg32(g, ex.c); sop = swap_cmp(ex.a)
      if v == 0: brs.push(_emit_br32_pair(g, sop, sg, on_true, rr, ZERO))
      else { g.a.li(T0, v); brs.push(_emit_br32_pair(g, sop, sg, on_true, rr, T0)) }
      return

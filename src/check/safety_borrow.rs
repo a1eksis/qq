@@ -27,7 +27,7 @@ impl Checker<'_> {
                 if let Some(v) = sc.lookup(n) {
                     out.insert(v);
                     // A pointer copy can still name a parameter's inline storage.
-                    if st.param_alias.contains(&v) { self.pointer_roots(arena, id, sum, sc, st, out); }
+                    if st.param_alias.contains(&v) { out.extend(st.pointer_targets(v).map(|(root, _)| root)); }
                     if let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
                 }
             }
@@ -246,28 +246,27 @@ impl Checker<'_> {
         }
         for (ai, a) in args.iter().enumerate() {
             let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if pi < 63 {
-                let bit = 1u64 << (pi + 1);
-                if fm & bit != 0 {
-                    self.collect_owners(arena, a.value, sum, sc, st, out);
-                    let params = &self.fns[func.0 as usize].params;
-                    let pt = params.get(pi).map_or(NO_TY, |p| p.1);
-                    if self.array_view(a.value, pt) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0); }
-                    // Only the result gets an origin when it borrows exactly this str as const []byte.
-                    if fm == bit && fa == 0 && params.len() <= 63 && self.expr_ty[a.value.0 as usize] == self.types.str_
-                        && pt != NO_TY && matches!(self.types.get(pt), Ty::Slice { inner, is_const: true } if *inner == self.types.u8_)
-                        && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
-                        && sc.auto.caller.is_some_and(|f| self.fns[f.0 as usize].params.len() <= 63)
-                        && let Some(ExprRes::Local(n)) = self.expr_res.get(&a.value) && let Some(p) = sc.lookup(n)
-                        && sc.params.get(&p) == Some(&true) && !st.alias.contains(&p) && !st.param_alias.contains(&p)
-                    { out.0.insert(SLICE_PARAM | p); }
-                    if self.returned_view(id, a.value) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.1); }
-                }
-                if fa & bit != 0 {
-                    let mut tmp = (FxSet::default(), FxSet::default());
-                    self.collect_owners(arena, a.value, sum, sc, st, &mut tmp);
-                    out.1.extend(tmp.0); out.1.extend(tmp.1);
-                }
+            let bit = 1u64 << (pi.min(62) + 1);
+            if fm & bit != 0 {
+                self.collect_owners(arena, a.value, sum, sc, st, out);
+                let params = &self.fns[func.0 as usize].params;
+                let pt = params.get(pi).map_or(NO_TY, |p| p.1);
+                self.returned_pointer((arena, sum, st), sc, id, a.value, &mut out.0);
+                if self.array_view(a.value, pt) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0); }
+                // Only the result gets an origin when it borrows exactly this str as const []byte.
+                if fm == bit && fa == 0 && params.len() <= 63 && self.expr_ty[a.value.0 as usize] == self.types.str_
+                    && pt != NO_TY && matches!(self.types.get(pt), Ty::Slice { inner, is_const: true } if *inner == self.types.u8_)
+                    && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
+                    && sc.auto.caller.is_some_and(|f| self.fns[f.0 as usize].params.len() <= 63)
+                    && let Some(ExprRes::Local(n)) = self.expr_res.get(&a.value) && let Some(p) = sc.lookup(n)
+                    && sc.params.get(&p) == Some(&true) && !st.alias.contains(&p) && !st.param_alias.contains(&p)
+                { out.0.insert(SLICE_PARAM | p); }
+                if self.returned_view(id, a.value) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.1); }
+            }
+            if fa & bit != 0 {
+                let mut tmp = (FxSet::default(), FxSet::default());
+                self.collect_owners(arena, a.value, sum, sc, st, &mut tmp);
+                out.1.extend(tmp.0); out.1.extend(tmp.1);
             }
         }
     }

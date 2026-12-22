@@ -254,7 +254,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--strict", "--expect-selfhost-strict", dest="strict", action="store_true",
                     help="Require E122-E135 (strict safety) to pass on selfhost")
     ap.add_argument("--category", choices=("spatial", "arith", "cap", "temporal"), default=None)
-    ap.add_argument("-k", "--filter", default=None, help="Substring filter on case name")
+    ap.add_argument("-k", "--filter", action="append", help="Match any of these case name substrings (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4))
     ap.add_argument("-v", "--verbose", action="store_true", help="Print failure details")
     args = ap.parse_args(argv)
@@ -290,7 +290,7 @@ def main(argv: list[str]) -> int:
     if args.category:
         cases = [c for c in cases if c.category == args.category]
     if args.filter:
-        cases = [c for c in cases if args.filter in c.name]
+        cases = [c for c in cases if any(term in c.name for term in args.filter)]
 
     if not cases or len({case.name for case in cases}) != len(cases):
         print("error: no matching cases or duplicate case names", file=sys.stderr)

@@ -4,7 +4,6 @@ use crate::ast::{
 };
 use crate::lexer::TokKind;
 use crate::span::Span;
-use crate::types::is_scalar_type_name;
 
 use super::{BLOCK_OPTS, FrameOpts, ITEMS_OPTS, Parser, VAL_BLOCK_OPTS};
 
@@ -395,30 +394,6 @@ impl Parser<'_> {
             recv, recv_type_params, name, type_params, fallible, params, ret,
             err_set, header_ends, effects, reqs, ens, body, doc, span: self.span_from(start),
         }
-    }
-
-    // A typed local can look like positional fields. Only disambiguate a whole
-    // function body when its explicit, non-generic result rules out a record.
-    fn at_typed_block(&mut self, ret: Option<&TypeExpr>) -> bool {
-        if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
-        match ret {
-            Some(TypeExpr::Named(n)) if is_scalar_type_name(n) => {}
-            Some(TypeExpr::Void) => {}
-            _ => return false,
-        }
-        let mut i = 2;
-        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Doc(_)) { i += 1; }
-        let ty = self.peek(i + 1);
-        if !matches!(&self.peek(i).kind, TokKind::Ident(s) if s != "with" && s != "use")
-            || !matches!(&ty.kind, TokKind::Ident(s) if ty.ws_before && is_scalar_type_name(s)) { return false; }
-        i += 2;
-        if self.peek(i).kind == TokKind::LBrack && !self.peek(i).ws_before {
-            if !matches!(self.peek(i + 1).kind, TokKind::Int(_) | TokKind::Ident(_))
-                || self.peek(i + 2).kind != TokKind::RBrack { return false; }
-            i += 3;
-        }
-        matches!(self.peek(i).kind, TokKind::Semi | TokKind::Newline | TokKind::Eq)
-            && self.after_brace(1).is_some_and(|end| matches!(self.peek(end).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof))
     }
 
     fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {

@@ -206,7 +206,13 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
    if off != 0 { i32c_u(&g.b, off); wasm_enc.op(&g.b, I32_ADD) }
    emit_zero_n(g, sz); return
   wasm_expr.emit_addr_i32(g, st.a); wasm_expr.emit_coerce_i32(g, st.c, tt); emit_copy_n(g, sz); return
- if st.b != AO_QQ && st.b != AO_MAX && st.b != AO_MIN && g.sm.is_float(tt) { bop = ao_to_bo(st.b); wasm_tco.emit_float_compound_mem(g, st.a, if bop == 0: BO_ADD else: bop, st.c, tt); return }
+ // Keep a call's result while reading the destination it may have changed.
+ arithmetic = !(st.b in AO_QQ, AO_MAX, AO_MIN)
+ staged = arithmetic && fstr.expr_may_exit(g.sm.ctx, st.c)
+ if arithmetic && !staged && g.sm.is_float(tt):
+  bop = ao_to_bo(st.b)
+  wasm_tco.emit_float_compound_mem(g, st.a, if bop == 0: BO_ADD else: bop, st.c, tt)
+  return
  aloc = wasm_reg.alloc_i64(g); wasm_expr.emit_addr(g, st.a); w_lset(g, aloc)
  if st.b == AO_QQ:
   inn = g.sm.unwrap_opt(tt); isz = g.sm.ty_size(inn)
@@ -224,9 +230,10 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
   wasm_reg.emit_cmp_i32(g, if st.b == AO_MAX: BO_GT else: BO_LT, tt)
   wasm_enc.op(&g.b, SELECT); st_scalar_at(g, tt, 0); return
  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
+ if staged { wasm_expr.emit_coerce(g, st.c, tt, NO); lset(&g.b, g.t0) }
  w_lget(g, aloc); wasm_enc.op(&g.b, I32_WRAP)
  lget(&g.b, aloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, tt, 0)
- wasm_expr.emit_coerce(g, st.c, tt, NO)
+ if staged: lget(&g.b, g.t0) else: wasm_expr.emit_coerce(g, st.c, tt, NO)
  wasm_expr.emit_bin_op(g, bop, tt); st_scalar_at(g, tt, 0)
 
 _bind_cond(g *WGen, ct, lid, vt, cloc uint):

@@ -37,7 +37,16 @@ pub(crate) struct Owner {
     pub armed: bool,
     pub exits: u8,
     pub flag: bool,
+    // An early return inside trust still closes outer locals in their declaration scope.
+    scope_trusted: bool,
+    // Only live closes contribute, including replacements before the final move.
     pub trusted: bool,
+}
+
+impl Owner {
+    pub(super) fn new(caller: FnId, span: Span, ty: TyId) -> Self {
+        Self { caller, span, ty, method: None, armed: true, exits: 0, flag: false, scope_trusted: false, trusted: true }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +193,7 @@ impl Checker<'_> {
         let method = self.lookup_close_fn(ty, span, true)?;
         let owners = &mut self.drops.implicit.owners;
         let index = owners.len();
-        owners.push(Owner { caller, span, ty, method: Some(method), armed: true, exits: LIVE, flag: false, trusted });
+        owners.push(Owner { method: Some(method), exits: LIVE, trusted, ..Owner::new(caller, span, ty) });
         Some((index, method))
     }
 
@@ -196,14 +205,18 @@ impl Checker<'_> {
         let plans = &mut self.drops.implicit;
         let idx = *plans.by_site.entry(site).or_insert_with(|| {
             let idx = plans.owners.len();
-            plans.owners.push(Owner { caller, span, ty, method: None, armed, exits: 0, flag: false, trusted: sc.in_trust });
+            plans.owners.push(Owner { armed, scope_trusted: sc.in_trust, ..Owner::new(caller, span, ty) });
             idx
         });
         sc.auto.ids.insert(var, idx);
         st.live.insert(var, if armed { LIVE } else { DEAD });
         if !armed { st.first.insert(var, (0, 0)); }
         let item = Cleanup::Implicit(var);
-        if matches!(site, Binding::Local(..)) { sc.cleanups.last_mut().unwrap().push(item); } else { sc.auto.bindings.push(item); }
+        if matches!(site, Binding::Local(..)) {
+            sc.cleanups.last_mut().unwrap().push(item);
+        } else {
+            sc.auto.bindings.push(item);
+        }
     }
 
     pub(super) fn bind_condition(
@@ -215,17 +228,21 @@ impl Checker<'_> {
         let mut owners = self.expr_owners(arena, id, sum, sc, st);
         let var = sc.intern_vid((4, id.0), name);
         self.bind_string_child(sum, sc, var, id);
-        let payload = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
-            .filter(|&inner| sum.is_move_ty(&self.types, inner));
+        let inner_ty = if ty == NO_TY { None } else { self.types.unwrap_opt(ty) };
+        let payload = inner_ty.filter(|&inner| sum.is_move_ty(&self.types, inner));
         let mut view = owners.0.iter().copied().find(|&root|
             owners.1.is_empty() && self.cursor_view(arena, id, root, sum, sc));
         if let Some(inner) = payload && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
             && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
-            if !sc.in_trust && !sc.fn_has_mem && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), inner, &mut Vec::new()) {
+            if !sc.in_trust && !sc.fn_has_mem
+                && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), inner, &mut Vec::new())
+            {
                 self.emit_e123(sc, id, arena.get_expr(id).1, "cannot borrow interior-mutable payload by value through pointer".into());
             }
             let field = matches!(arena.get_expr(id).0, Expr::Field { .. });
-            if field || owners.0.is_empty() { self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0); }
+            if field || owners.0.is_empty() {
+                self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0);
+            }
             if field && !self.is_escape_expr_ty(id)
                 && let Some(ExprRes::Local(n)) = self.expr_res.get(&p) && let Some(v) = sc.lookup(n)
                 && let Some((root, _)) = self.close_pointee(sc, st, v, self.expr_ty[p.0 as usize])
@@ -240,7 +257,7 @@ impl Checker<'_> {
         }
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
         st.bind(var, esc, alias, owners);
-        if payload.is_none() && let Some(inner) = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
+        if payload.is_none() && let Some(inner) = inner_ty
             && (matches!(self.types.get(inner), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(inner)) {
             self.mark_inherited(arena, var, id, sum, sc, st);
         }
@@ -308,7 +325,6 @@ impl Checker<'_> {
         self.drops.implicit.record(id, field, false);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_local(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
                              v: VarId, replace: Option<Binding>) {
         if replace.is_some() {
@@ -330,6 +346,7 @@ impl Checker<'_> {
             owner.flag |= owner.exits == (LIVE | DEAD);
         }
         if bits & LIVE == 0 { return; }
+        owner.trusted &= if replace.is_some() { sc.in_trust } else { owner.scope_trusted };
         let (ty, span) = (owner.ty, owner.span);
         let id = ExprId(v | (1 << 28));
         if owner.method.is_none() {
@@ -434,65 +451,5 @@ impl Checker<'_> {
                 for gi in 0..self.globals.len() { self.check_global_init(arena, ctx, gi, true); }
             }
         }
-    }
-}
-
-impl Checker<'_> {
-    // Dropping inline buffers and resetting borrowed fields never reads a stale view.
-    fn shallow_close(&self, arena: &Arena, sid: StructId, sum: &SafetySummaries) -> bool {
-        let Some(fid) = self.method_map[sid.0 as usize].get("close") else { return false };
-        let (_, _, reqs, ens, body) = &self.fn_bodies[fid.0 as usize];
-        if !reqs.is_empty() || !ens.is_empty() || body.is_empty() { return false; }
-        let field = |id| matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(s, _)) if *s == sid);
-        body.iter().all(|&s| match arena.get_stmt(s).0 {
-            Stmt::Assign { target, op: AssignOp::Set, value } => field(*target) && matches!(arena.get_expr(*value).0, Expr::Str(_)),
-            Stmt::Expr(e) => {
-                let Some(ExprRes::MethodCall { recv, func }) = self.expr_res.get(e) else { return false };
-                field(*recv) && self.fns[func.0 as usize].name == "close"
-                    && matches!(arena.get_expr(*e).0, Expr::Call { args, .. } if args.is_empty())
-                    && self.vec_buf_elem(self.expr_ty[recv.0 as usize]).is_some_and(|(_, ptr, et)| !ptr && !sum.is_owning_ty(&self.types, et))
-            }
-            _ => false,
-        })
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_cleanup_borrow(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, vid: VarId, ty: TyId, id: ExprId, span: Span, sum: &SafetySummaries, whole: bool) {
-        if whole && self.closes_borrow(sum, ty) && let Some(owners) = st.borrows.get(&vid) {
-            self.check_live_borrow(sc, st, id, span, owners.iter().copied().filter(|o| *o != vid));
-        }
-        if whole { self.drop_retained(st, vid, ty, sum, ((id.0 as usize) < arena.exprs.len()).then_some(span)); }
-        if let Some(&(owner, mutation)) = st.invalidated.get(&vid) {
-            if whole && self.drops_no_views(ty) { return; }
-            if super::safety_util::is_send_ty(&self.types, self.mod_meta(), ty, &mut Vec::new()) { return; }
-            // Freeing a Vec of views does not dereference the views.
-            if let Some((_, false, et)) = self.vec_buf_elem(ty) && !sum.is_owning_ty(&self.types, et) { return; }
-            if let Ty::Struct(sid) = *self.types.get(ty) {
-                if self.shallow_close(arena, sid, sum) { return; }
-                // Concurrent readers and permits can mutate counters while the owner is live.
-                let si = &self.types.structs[sid.0 as usize];
-                if matches!(si.name.as_str(), "RwReadGuard" | "SemGuard") && super::safety_util::is_sync_mod(self.mod_meta(), si.module)
-                    && !st.closed.contains(&owner) && !st.moved.contains(&owner) { return; }
-            }
-            let msg = Self::invalidation_msg(sc.name_of(owner), Some(format_args!("cleanup of '{}'", sc.name_of(vid))));
-            if matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner)) {
-                self.emit_e123(sc, id, span, msg);
-            } else {
-                self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, vid)));
-            }
-        }
-    }
-
-    // A borrowed field can have an independent lexical cleanup in this scope.
-    pub(super) fn check_live_borrow(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut owners: impl Iterator<Item = VarId>) {
-        if let Some(v) = owners.find(|v| st.live.get(v).is_some_and(|flags| flags & LIVE != 0)) {
-            self.emit_e123(sc, id, span, format!("cleanup may also close borrowed owner '{}'", sc.name_of(v)));
-        }
-    }
-
-    // A may-alias set does not identify which owner actually lost its cleanup.
-    pub(super) fn check_close_roots(&mut self, sc: &mut SCtx, st: &State, id: ExprId, span: Span, mut roots: impl Iterator<Item = VarId>) -> bool {
-        if !roots.any(|v| st.live.contains_key(&v)) { return false; }
-        self.emit_e123(sc, id, span, "ambiguous cleanup target, close each owner in its own branch".into());
-        true
     }
 }

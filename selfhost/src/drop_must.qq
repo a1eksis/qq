@@ -1,0 +1,187 @@
+/// Arguments closed on every exit, including deferred cleanup.
+import ast.*; import tys.*
+import safety_util: arg_to_param, indirect_target, match_is_exhaustive, peel_casts
+import drop_live: try_can_exit
+import drop_plan: is_helper
+
+pkg struct MustCtx: sm *Sema, sum *safety_sum.SafetySum, direct, d_stk Vec<uint>, cur, exits, dmask, lost uint, div bool
+
+_mc_pop(mc *MustCtx, to uint):
+ while mc.d_stk.len > to { v = mc.d_stk[mc.d_stk.len - 1]; mc.d_stk.len--; if !mc.div: mc.cur |= v }
+ m = 0; for i..mc.d_stk.len: m |= mc.d_stk[i]
+ mc.dmask = m
+
+_mc_dir(mc *MustCtx, eid uint) uint:
+ sm = mc.sm; ctx = sm.ctx; cur = eid; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 16:
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_CAST { cur = ex.b; d++; continue }
+  if k == EK_DEREF { cur = ex.a; d++; continue }
+  if k == EK_IDENT { ei = &sm.einfo[cur]; if ei.rk == RK_SELF { return 1 }; if ei.rk == RK_LOCAL && ei.r1 < mc.direct.len { return mc.direct[ei.r1] } }
+  return 0
+ 0
+
+pkg is_div_bi(ctx *Ctx, r1, ed, eival uint) bool:
+ r1 == BI_TRAP || r1 == BI_EXIT || (r1 == BI_ASSERT && eival == 1 && !ctx.cargs[ed].has_name && ctx.exprs[ctx.cargs[ed].val].kind == EK_BOOL && !ctx.exprs[ctx.cargs[ed].val].flag)
+
+_mc_if(mc *MustCtx, id uint) uses alloc:
+ sm = mc.sm; d = &sm.ctx.ifs[id]; _mc_expr(mc, d.cond)
+ if mc.div: return
+ base = mc.cur; acc = ~0; any_live = false
+ mc.cur = base; mc.div = false; _mc_block(mc, d.th_s, d.th_n)
+ if !mc.div { acc &= mc.cur; any_live = true }
+ for i..d.el_n:
+  el = &sm.ctx.elifs[d.el_s + i]; mc.cur = base; mc.div = false; _mc_expr(mc, el.cond)
+  if !mc.div: _mc_block(mc, el.b_s, el.b_n)
+  if !mc.div { acc &= mc.cur; any_live = true }
+ if d.eb_n > 0 { mc.cur = base; mc.div = false; _mc_block(mc, d.eb_s, d.eb_n); if !mc.div { acc &= mc.cur; any_live = true } }
+ else { acc &= base; any_live = true }
+ mc.div = !any_live; mc.cur = if any_live: acc else: ~0
+
+_mc_match(mc *MustCtx, scrut, a_s, a_n uint) uses alloc:
+ sm = mc.sm; _mc_expr(mc, scrut)
+ if mc.div: return
+ base = mc.cur; acc = ~0; any_live = false
+ for i..a_n { ar = &sm.ctx.arms[a_s + i]; mc.cur = base; mc.div = false; _mc_block(mc, ar.b_s, ar.b_n); if !mc.div { acc &= mc.cur; any_live = true } }
+ sty = sm.einfo[scrut].ty
+ if sty == NO || !match_is_exhaustive(sm, sty, a_s, a_n) { acc &= base; any_live = true }
+ mc.div = !any_live; mc.cur = if any_live: acc else: ~0
+
+_mc_expr(mc *MustCtx, eid uint) uses alloc:
+ if eid == NO || mc.div: return
+ sm = mc.sm; ctx = sm.ctx; ex = &ctx.exprs[eid]; k = ex.kind
+ if k <= EK_DOTIDENT: return
+ if k == EK_TRY:
+  _mc_expr(mc, ex.a)
+  if !mc.div && try_can_exit(sm, eid, ex.a): mc.exits &= (mc.cur | mc.dmask)
+  return
+ if k in EK_FIELD, EK_DEREF, EK_ADDROF { _mc_expr(mc, ex.a); return }
+ if k in EK_UNARY, EK_CAST { _mc_expr(mc, ex.b); return }
+ if k == EK_INDEX { _mc_expr(mc, ex.a); _mc_expr(mc, ex.b); return }
+ if k == EK_SLICE { _mc_expr(mc, ex.a); _mc_expr(mc, ex.b); _mc_expr(mc, ex.c); return }
+ if k == EK_BINARY { _mc_expr(mc, ex.b); if ex.a == BO_AND || ex.a == BO_OR { oc = mc.cur; od = mc.div; _mc_expr(mc, ex.c); mc.cur = oc; mc.div = od } else { _mc_expr(mc, ex.c) }; return }
+ if k == EK_COALESCE { _mc_expr(mc, ex.a); oc = mc.cur; od = mc.div; _mc_expr(mc, ex.b); mc.cur = oc; mc.div = od; return }
+ if k == EK_STRUCT { for i..ex.c: _mc_expr(mc, ctx.lfields[ex.b + i].val); return }
+ if k in EK_ARRAY, EK_CHAINED { for i..ex.b: _mc_expr(mc, ctx.ids[ex.a + i]); return }
+ if k == EK_FSTR { for i..ex.c: _mc_expr(mc, ctx.ids[ex.a + i]); return }
+ if k == EK_IN { _mc_expr(mc, ex.a); for i..ex.c: _mc_expr(mc, ctx.ids[ex.b + i]); return }
+ if k == EK_IF { _mc_if(mc, ex.a); return }
+ if k == EK_MATCH { _mc_match(mc, ex.a, ex.b, ex.c); return }
+ if k == EK_TRUST { _mc_block(mc, ex.a, ex.b); return }
+ if k == EK_CATCH:
+  _mc_expr(mc, ex.a)
+  if mc.div: return
+  base = mc.cur; acc = base
+  if sm.einfo[eid].r3 != 0: mc.exits &= (base | mc.dmask)
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; mc.cur = base; mc.div = false; _mc_block(mc, ca.b_s, ca.b_n); if !mc.div { acc &= mc.cur } }
+  mc.div = false; mc.cur = acc; return
+ if k != EK_CALL: return
+ ea = ex.a; ed = ex.d; eival = ex.ival; ce = &ctx.exprs[ea]; cei = &sm.einfo[ea]; rk = cei.rk
+ if ce.kind != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: _mc_expr(mc, ea)
+ for ai..eival: _mc_expr(mc, ctx.cargs[ed + ai].val)
+ if mc.div: return
+ if rk == RK_BUILTIN:
+  if is_div_bi(ctx, cei.r1, ed, eival) { mc.div = true; return }
+  if (cei.r1 == BI_FREE || (cei.r1 == BI_DROP_VAL && cei.r2 != NO)) && eival == 1: mc.cur |= _mc_dir(mc, ctx.cargs[ed].val)
+ elif rk in RK_METHOD,RK_FN,RK_LOCAL,RK_FIELD:
+  fid=if rk in RK_METHOD,RK_FN: cei.r1 else: closure.exact_callee(sm,ea,eival)
+  if fid==NO: return
+  m = mc.sum.must_closes_arg[fid]
+  if rk == RK_METHOD && eival == 0 && ce.kind == EK_FIELD && ce.s == "close": m |= 1
+  if m == 0: return
+  if rk == RK_METHOD && (m & 1) != 0: mc.cur |= if cei.r2 == 1: 1 else: _mc_dir(mc, ce.a)
+  for ai..eival { pi = arg_to_param(sm, eid, ai); if pi < 63 && (m & (1 << (pi + 1))) != 0: mc.cur |= _mc_dir(mc, ctx.cargs[ed + ai].val) }
+ elif rk == RK_IFACE_CALL && eival == 0 && ce.kind == EK_FIELD && ce.s == "close": mc.cur |= _mc_dir(mc, ce.a)
+
+_mc_block(mc *MustCtx, s, n uint) uses alloc:
+ sm = mc.sm; ctx = sm.ctx; dm0 = mc.d_stk.len
+ for i..n:
+  if mc.div: break
+  sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind
+  if k in SK_EXPR, SK_WITH, SK_INCDEC: _mc_expr(mc, st.a)
+  elif k == SK_DECL { _mc_expr(mc, st.b); lid = sm.sinfo[sid].var_id; if lid < mc.direct.len && st.b != NO { dv = _mc_dir(mc, st.b); mc.direct[lid] = dv } }
+  elif k == SK_ASSIGN && reserve.target_first(sm,indirect_target(sm,st.a)):
+   _mc_expr(mc,st.a)
+   if !mc.div:
+    reserved=mc.cur; _mc_expr(mc,st.c)
+    if st.b==AO_QQ { mc.cur=reserved; mc.div=false }
+  elif k == SK_ASSIGN:
+   _mc_expr(mc, st.c); te = &ctx.exprs[st.a]
+   if te.kind == EK_IDENT && sm.einfo[st.a].rk == RK_LOCAL { lid = sm.einfo[st.a].r1; if lid < mc.direct.len { dv = if sm.sinfo[sid].is_new: _mc_dir(mc, st.c) else: 0; mc.direct[lid] = dv } }
+   elif te.kind == EK_DEREF { mc.lost |= _mc_dir(mc, te.a); _mc_expr(mc, te.a) }
+   else: _mc_expr(mc, st.a)
+  elif k == SK_UNPACK: _mc_expr(mc, st.c)
+  elif k == SK_RETURN { _mc_expr(mc, st.a); if !mc.div: mc.exits &= (mc.cur | mc.dmask); mc.div = true }
+  elif k == SK_FAIL { mc.exits &= (mc.cur | mc.dmask); mc.div = true }
+  elif k == SK_GUARD:
+   _mc_expr(mc, st.a)
+   if !mc.div { if st.b == GK_FAIL { mc.exits &= (mc.cur | mc.dmask) } elif st.b == GK_RETURN { oc = mc.cur; od = mc.div; _mc_expr(mc, st.c); if !mc.div { mc.exits &= (mc.cur | mc.dmask) }; mc.cur = oc; mc.div = od } }
+  elif k in SK_BREAK, SK_CONT: mc.div = true
+  elif k == SK_IF: _mc_if(mc, st.a)
+  elif k == SK_MATCH: _mc_match(mc, st.a, st.b, st.c)
+  elif k == SK_TRUST: _mc_block(mc, st.a, st.b)
+  elif k == SK_USE { _mc_expr(mc, st.a); if !mc.div && sm.is_ptr(sm.einfo[st.a].ty) && sm.sinfo[sid].extra != NO { dm = _mc_dir(mc, st.a); if dm != 0 { mc.d_stk.push(dm); mc.dmask |= dm } } }
+  elif k == SK_DEFER:
+   oc = mc.cur; od = mc.div; oe = mc.exits; odm = mc.dmask; ods = mc.d_stk.len
+   mc.cur = 0; mc.div = false; mc.dmask = 0; _mc_block(mc, st.a, st.b)
+   dm = if mc.div: 0 else: mc.cur
+   mc.cur = oc; mc.div = od; mc.exits = oe; mc.d_stk.len = ods; mc.dmask = odm
+   if dm != 0 { mc.d_stk.push(dm); mc.dmask |= dm }
+  elif k in SK_WHILE, SK_FOR_RANGE, SK_FOR_ITER:
+   if k == SK_FOR_RANGE { _mc_expr(mc, st.a); _mc_expr(mc, st.b) } else: _mc_expr(mc, st.a)
+   if !mc.div:
+    oc = mc.cur
+    if k == SK_FOR_RANGE && st.filter != NO: _mc_expr(mc, st.filter)
+    if k == SK_WHILE: _mc_block(mc, st.b, st.c)
+    else: _mc_block(mc, st.c, st.d)
+    mc.cur = oc; mc.div = k == SK_WHILE && sm.sinfo[sid].flag
+ _mc_pop(mc, dm0)
+
+pkg must_closes_one(mc *MustCtx, fi uint) uint uses alloc mem:
+ sm = mc.sm; sum = mc.sum; f = sm.fns[fi]
+ ic = if f.recv != NO && f.par_n == 0 && f.name == "close": 1 else: 0
+ mc.direct.reset_zeros(f.nlocals); rb = sum.rebound[fi]
+ for pi..f.par_n { if pi < f.nlocals && pi < 63 && ((rb >> pi) & 1) == 0: mc.direct[pi] = 1 << (pi + 1) }
+ mc.d_stk.clear(); mc.cur = ic; mc.exits = ~0; mc.dmask = 0; mc.lost = 0; mc.div = false
+ _mc_block(mc, f.body_s, f.body_n)
+ (((if mc.div: ~0 else: mc.cur) & mc.exits & ~mc.lost) | ic) & sum.closes_arg[fi]
+
+pkg compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head const *Vec<uint>, cg_edges const *Vec<chk.CgEdge>, ord const *Vec<uint>, todo *Vec<byte>):
+ nf = sm.fns.len
+ sum.must_closes_arg.reset_zeros(nf)
+ // Helpers have a fixed answer. A mark of 2 excludes them and functions that never close an argument.
+ for fi..nf:
+  if is_helper(sm, fi) { sum.must_closes_arg[fi] = 1; todo[fi] = 2 }
+  else: todo[fi] = if sum.closes_arg[fi] != 0: 1 else: 2
+ mc = MustCtx{=sm sum direct=vec.with_cap<uint>(64) d_stk=vec.new<uint>()}
+ for _p..32:
+  changed = false
+  for fi in *ord:
+   if todo[fi] != 1: continue
+   todo[fi] = 0
+   res = must_closes_one(&mc, fi)
+   if res == sum.must_closes_arg[fi]: continue
+   sum.must_closes_arg[fi] = res
+   changed = true
+   call_graph.mark_callers(fi, cg_head, cg_edges, todo)
+  if !changed: break
+
+pkg collect_defer_closes_ex(sm *Sema, must_cl *Vec<uint>, s, n uint, all_out, must_out *Vec<uint>, is_must bool) uses alloc:
+ ctx = sm.ctx
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_EXPR:
+   ex = ctx.exprs[st.a]; if ex.kind != EK_CALL: continue
+   cei = sm.einfo[ex.a]; tgt = NO
+   if ex.ival == 0 && (cei.rk == RK_METHOD || cei.rk == RK_IFACE_CALL) { ce = ctx.exprs[ex.a]; if ce.kind == EK_FIELD && ce.s == "close": tgt = ce.a }
+   elif ex.ival == 1 && cei.rk == RK_BUILTIN && (cei.r1 == BI_FREE || (cei.r1 == BI_DROP_VAL && cei.r2 != NO)): tgt = peel_casts(ctx, ctx.cargs[ex.d].val)
+   if tgt != NO { all_out.push(tgt); if is_must: must_out.push(tgt); continue }
+   if (cei.rk == RK_FN || cei.rk == RK_METHOD) && cei.r1 < must_cl.len && must_cl[cei.r1] != 0:
+    mc = must_cl[cei.r1]
+    if cei.rk == RK_METHOD && cei.r2 == 0 && (mc & 1) != 0 { t0 = ctx.exprs[ex.a].a; all_out.push(t0); if is_must: must_out.push(t0) }
+    for ai..ex.ival { pi = arg_to_param(sm, st.a, ai); if pi < 63 && (mc & (1 << (pi + 1))) != 0 { av = peel_casts(ctx, ctx.cargs[ex.d + ai].val); all_out.push(av); if is_must: must_out.push(av) } }
+  elif k == SK_IF { d = ctx.ifs[st.a]; collect_defer_closes_ex(sm, must_cl, d.th_s, d.th_n, all_out, must_out, false); for j..d.el_n { el = ctx.elifs[d.el_s + j]; collect_defer_closes_ex(sm, must_cl, el.b_s, el.b_n, all_out, must_out, false) }; collect_defer_closes_ex(sm, must_cl, d.eb_s, d.eb_n, all_out, must_out, false) }
+  elif k == SK_MATCH { for j..st.c { ar = ctx.arms[st.b + j]; collect_defer_closes_ex(sm, must_cl, ar.b_s, ar.b_n, all_out, must_out, false) } }
+  elif k == SK_WHILE: collect_defer_closes_ex(sm, must_cl, st.b, st.c, all_out, must_out, false)
+  elif k in SK_FOR_RANGE, SK_FOR_ITER: collect_defer_closes_ex(sm, must_cl, st.c, st.d, all_out, must_out, false)
+  elif k in SK_TRUST, SK_DEFER: collect_defer_closes_ex(sm, must_cl, st.a, st.b, all_out, must_out, is_must)

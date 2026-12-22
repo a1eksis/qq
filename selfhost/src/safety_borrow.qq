@@ -82,6 +82,7 @@ _collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair) uses alloc:
   for i..ls.c { ar = ctx.arms[ls.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out) }
 
 _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnPair) uses alloc:
+ sm=sc.sm; n=sm.fns[fid].par_n
  fm = sc.sum.ret_b[fid]; fa = sc.sum.ret_a[fid]
  if fm == 0 && fa == 0: return
  if recv == NO && sc.self_vid != NO:
@@ -93,26 +94,25 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
    else: collect_place_owners(sc, recv, st, &out.b)
   if (fa & 1) != 0: collect_place_owners(sc, recv, st, &out.a)
  for ai..ex.ival:
-  pi = safety_util.arg_to_param(sc.sm, id, ai)
-  if pi < 63:
-   bit = 1 << (pi + 1); av = sc.sm.ctx.cargs[ex.d + ai].val
-   if (fm & bit) != 0:
-    collect_owners(sc,av,st,out)
-    sm=sc.sm; n=sm.fns[fid].par_n
-    if pi<n:
-     src=sm.einfo[av].ty; pt=sm.fparams[sm.fns[fid].par_s+pi].ty
-     if safety.array_view(sm,src,pt): collect_place_owners(sc,av,st,&out.b)
-     // Only the result gets an origin when it borrows exactly this str as const []byte.
-     elif fm==bit && fa==0 && n<=63 && src==T_STR && sm.is_const_slice(pt) && sm.tys[pt].a==T_U8:
-      ty=sm.einfo[id].ty; e=&sm.einfo[av]; p=e.r1
-      if ty!=NO && sm.tys[ty].kind==K_STRUCT && sc.fid!=NO && sm.fns[sc.fid].par_n<=63:
-       if e.rk==RK_LOCAL && p<sc.is_param.len && sc.is_param[p]==2 && (st.flags[p]&(FL_ALIAS|FL_PAL))==0:
-        safety_util.push_u_uniq(&out.b,SLICE_PARAM|p)
-    if safety_field.return_view(sc.sm,id,av): collect_place_owners(sc,av,st,&out.a)
-   if (fa & bit) != 0:
-    tmp = own_new(); collect_owners(sc, av, st, &tmp)
-    for k..tmp.b.len: safety_util.push_u_uniq(&out.a, tmp.b[k])
-    for k..tmp.a.len: safety_util.push_u_uniq(&out.a, tmp.a[k])
+  pi = safety_util.arg_to_param(sm, id, ai); av = sm.ctx.cargs[ex.d + ai].val
+  bit = 1 << safety_store.slot(pi)
+  if (fm & bit) != 0:
+   collect_owners(sc,av,st,out)
+   if pi<n:
+    src=sm.einfo[av].ty; pt=sm.fparams[sm.fns[fid].par_s+pi].ty
+    reserve.returned_pointer(sc,st,id,av,&out.b)
+    if safety.array_view(sm,src,pt): collect_place_owners(sc,av,st,&out.b)
+    // Only the result gets an origin when it borrows exactly this str as const []byte.
+    elif fm==bit && fa==0 && n<=63 && src==T_STR && sm.is_const_slice(pt) && sm.tys[pt].a==T_U8:
+     ty=sm.einfo[id].ty; e=&sm.einfo[av]; p=e.r1
+     if ty!=NO && sm.tys[ty].kind==K_STRUCT && sc.fid!=NO && sm.fns[sc.fid].par_n<=63:
+      if e.rk==RK_LOCAL && p<sc.is_param.len && sc.is_param[p]==2 && (st.flags[p]&(FL_ALIAS|FL_PAL))==0:
+       safety_util.push_u_uniq(&out.b,SLICE_PARAM|p)
+   if safety_field.return_view(sc.sm,id,av): collect_place_owners(sc,av,st,&out.a)
+  if (fa & bit) != 0:
+   tmp = own_new(); collect_owners(sc, av, st, &tmp)
+   for k..tmp.b.len: safety_util.push_u_uniq(&out.a, tmp.b[k])
+   for k..tmp.a.len: safety_util.push_u_uniq(&out.a, tmp.a[k])
 
 collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  sm = sc.sm; cur = id

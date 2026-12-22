@@ -469,6 +469,9 @@ f(t *Table,i uint) str:
         """import std/vec
 struct Bag: ids vec.Vec<uint>, seq uint
 Bag.issue(step uint) uint { seq+=step; seq }
+Bag.add(i uint) uses alloc:
+ ids.push(issue(ids[i]))
+ self.ids.push(self.issue(self.ids[i]))
 has(b *Bag,k uint) bool: b.seq==k
 advance(b *Bag,k uint) uint { b.seq+=k; b.seq }
 main() uses alloc panic:
@@ -478,7 +481,9 @@ main() uses alloc panic:
  b.ids.push(b.issue(1))
  i=0
  b.ids.push(b.issue(b.ids[i]))
- assert(b.ids.len==2 && b.ids[0]==5 && b.ids[1]==10 && b.seq==10)
+ b.add(1)
+ assert(b.ids.len==4 && b.ids[0]==5 && b.ids[1]==10)
+ assert(b.ids[2]==20 && b.ids[3]==30 && b.seq==30)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
 ]

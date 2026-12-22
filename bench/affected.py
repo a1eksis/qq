@@ -18,7 +18,12 @@ leaf(x uint) uint: x+2
 struct Handler: cb fn(uint) uint
 struct Panel: h Handler
 route(x uint) uint { p=Panel{Handler{helper.leaf}}; p.h.cb(x) }
-relay(x uint) uint { f=helper.leaf; f(x) }
+relay(x uint) uint:
+ cb=helper.leaf
+ d=cb
+ h=Handler{d}
+ f=h.cb
+ f(x)
 apply(f fn(uint) uint) uint: f(1)
 identity<T>(x T) T: x
 test "same": assert(false)
@@ -71,12 +76,14 @@ test "unrelated": assert(visits==0)
     (wd / "alt/helper.qq").write_text("leaf(x uint) uint: x+2\nstruct P: n uint\nP.read() uint: n\n")
     app.write_text("""import helper as left
 import alt/helper as right
+apply(f Fn(uint) uint) uint: (|| f(1))()
 test "first": assert(left.leaf(1)==2)
-test "second": assert(right.leaf(1)==3)
+test "second": assert(apply(|x| right.leaf(x))==3)
+test "capture": assert(apply(|x| x)==1)
 test "method" { p=right.P{5}; assert(p.read()==5) }
 """)
     assert selected("left.leaf") == selected("helper.leaf") == ["first"]
-    assert selected("right.leaf") == ["second"]
+    assert selected("right.leaf") == ["second", "capture"]
     assert selected("right.P.read") == ["method"]
     (wd / "peer.qq").write_text("import helper as right\nread() uint: right.leaf(0)\n")
     p = subprocess.run([qq, "impact", "right.leaf", "--json", app.name, "peer.qq"], cwd=wd,

@@ -154,12 +154,11 @@ def callback_samples():
                 name = f"callback_{mode}_{first}_{second}"
                 lines = [f"{name}(out *Totals) uses alloc:",
                          'x=Text{str.repeat("x",1),out}', 'y=Text{str.repeat("y",2),out}']
-                for op in dict.fromkeys((first, second)):
-                    if mode == "local":
-                        lines.append(f"cb_{op}={action[op]}")
-                for op in (first, second):
-                    target = action[op] if mode == "direct" else f"cb_{op}"
-                    lines.append(f"{target}(&x)")
+                if mode == "local":
+                    lines.extend(f"cb_{op}={action[op]}" for op in dict.fromkeys((first, second)))
+                    lines.extend((f"last=cb_{second}", f"cb_{first}(&x)", "last(&x)"))
+                else:
+                    lines.extend(f"{action[op]}(&x)" for op in (first, second))
                 lines.append("out.digits=out.digits*10+7; out.n++")
                 yield name, "\n ".join(lines) + "\n", trace
 

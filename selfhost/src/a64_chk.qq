@@ -83,7 +83,7 @@ _emit_seq_hdr(g *AGen, ex_a, br, lr uint, chk bool) uses alloc mem:
   if fc.kind == 1 { p = self_base(g, 16); if chk { g.a.ldp_off(br, lr, p, fc.off as int) } else { g.a.ldr_uoff(br, p, 8, fc.off) }; return }
   if fc.kind == 2 && !is_sp_param(g, fc.base) && g.loc_reg[fc.base] == 0:
    if is_sroa_loc(g, fc.base):
-    if ea.kind == EK_FIELD && aei.rk == tys.RK_FIELD { fl = sroa_flid(g, fc.base, aei.r2); if fl != NO { lo = g.loc_off[fl]; if chk && lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, lo as int); return }; ld64_fp(g, br, lo); if chk { ld64_fp(g, lr, lo + 8) }; return } }
+    if ea.kind == EK_FIELD && aei.rk == tys.RK_FIELD { fl = a64_sroa.field_local(g, fc.base, aei.r2); if fl != NO { lo = g.loc_off[fl]; if chk && lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.ldp_off(br, lr, 29, lo as int); return }; ld64_fp(g, br, lo); if chk { ld64_fp(g, lr, lo + 8) }; return } }
    else:
     if is_ptr_param(g, fc.base):
      pl = g.sp_ptr[fc.base]; p = g.loc_reg[pl]; if p == 0 { ld64_fp(g, 16, g.loc_off[pl]); p = 16 }
@@ -336,122 +336,9 @@ is_written(sm *tys.Sema, s, n, lid uint) bool uses mem:
   elif k == SK_DEFER || k == SK_TRUST: if is_written(sm, st.a, st.b, lid) { return true }
  false
 
-// --- Read-only local struct borrow (pointer-view SROA: zero stack copy) ---
-_stable_addr(sm *tys.Sema, eid uint) uint uses mem:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; k = ex.kind
- if k == EK_IDENT:
-  if ei.rk == tys.RK_CONST_ARR: return 2
-  if ei.rk == tys.RK_GLOBAL || ei.rk == tys.RK_SELF_FIELD || ei.rk == tys.RK_LOCAL || ei.rk == tys.RK_WITH_FIELD || (ei.rk == tys.RK_CAPTURE && ei.r2 == 0): return 1
-  return 0
- if k == EK_DEREF: return if sm.ctx.exprs[ex.a].kind != EK_ADDROF: 1 else: 0
- if k == EK_FIELD && ei.rk == tys.RK_FIELD: return if ei.r3 != 0: 1 else: _stable_addr(sm, ex.a)
- if k == EK_INDEX && !ex.flag:
-  bt = sm.einfo[ex.a].ty; bk = sm.tys[bt].kind
-  if bk == tys.K_PTR: return 1
-  if bk == tys.K_ARRAY: return _stable_addr(sm, ex.a)
-  if bk == tys.K_SLICE || bk == tys.K_STR || bk == tys.K_BYTES || sm.vec_buf_elem(bt) != NO: return if _stable_addr(sm, ex.a) != 0: 1 else: 0
- 0
-
 // Inline leaf expressions permit atomics. Even a load orders snapshot reads.
 // The checker already propagates sync through nested calls and trust expressions.
 pkg inl_ro_ok(sm *tys.Sema, fid uint) bool: (sm.fns[fid].inf_eff & tys.EFF_SYNC) == 0 && !a64_leaf.fn_has_mem_wr(sm, fid)
-
-/// Registers a single-init local `K_STRUCT` (`sz > 8`) initialized from a stable address as a pointer-view / SROA candidate.
-try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
- if g.cur_fn == NO || lid >= g.sp_ptr.len: return
- f = g.sm.fns[g.cur_fn]
- if lid < f.par_n || lid == f.ret_lid: return
- if (g.sc_spb[lid] & 2) != 0 { g.sc_spb[lid] |= 1; return }
- g.sc_spb[lid] |= 2
- if (g.sc_spb[lid] & 1) != 0 || (g.loc_nopin[lid] & 1) != 0: return
- tk = g.sm.tys[ty].kind
- if tk == tys.K_STR || tk == tys.K_BYTES || tk == tys.K_SLICE:
-  rt = g.sm.einfo[rhs].ty
-  if !is_addr(g, rhs) || (rt != ty && !(g.sm.is_str_like(ty) && g.sm.is_str_like(rt))): return
-  pl = g.loc_ty.len; ll = pl + 1
-  for _k..2 { g.loc_ty.push(tys.T_U64); g.loc_wt.push(0); g.loc_nopin.push(0); g.sc_s.push(pt); g.sc_e.push(pt) }
-  g.sp_ptr[lid] = pl; g.sp_len[lid] = ll; return
- if is_sc(g, ty) || tk != tys.K_STRUCT || g.sm.vec_buf_elem(ty) != NO || ty_size_c(g, ty) <= 8 || g.sm.einfo[rhs].ty != ty: return
- sk = _stable_addr(g.sm, rhs)
- if sk == 0: return
- pl = g.loc_ty.len
- g.loc_ty.push(tys.T_U64); g.loc_wt.push(w); g.loc_nopin.push(0); g.sc_s.push(pt); g.sc_e.push(pt)
- g.sp_ptr[lid] = pl; g.sp_len[lid] = NO
- if sk == 2: g.sc_spb[lid] |= 4
- if g.sroa.len < 64: g.sroa.push(SroaLoc{lid=lid pt=pt w=w n=0}) else: g.sc_spb[lid] |= 8
-
-_find_sroa(g *AGen, lid uint) uint:
- i = g.sroa.len
- while i > 0 { i--; if g.sroa[i].lid == lid: return i }
- NO
-
-/// Records a direct scalar field read `lid.f` for Level-2 scalar-field SROA.
-touch_sroa_fld(g *AGen, lid, fidx, foff, fty, pt, w uint, in_defer bool) uses alloc mem:
- if lid >= g.sc_spb.len || (g.sc_spb[lid] & 8) != 0: return
- if in_defer { g.sc_spb[lid] |= 8; return }
- idx = _find_sroa(g, lid)
- if idx == NO: return
- n = g.sroa[idx].n
- for k..n:
-  if (g.sroa[idx].fidx_off[k] >> 32) == fidx:
-   fl = g.sroa[idx].ty_flid[k] & 0xffffffff; g.loc_wt[fl] += w; if pt > g.sc_e[fl] { g.sc_e[fl] = pt }; return
- sz = ty_size_c(g, fty); fk = g.sm.tys[fty].kind
- is_16 = !is_sc(g, fty) && sz == 16 && (fk == tys.K_STR || fk == tys.K_BYTES || fk == tys.K_SLICE) && foff <= 504 && (foff & 7) == 0
- if n >= 12 || (!is_16 && (!is_sc(g, fty) || !(sz == 1 || sz == 2 || sz == 4 || sz == 8) || foff > sz * 4095 || (foff & (sz - 1)) != 0)) { g.sc_spb[lid] |= 8; return }
- fl = g.loc_ty.len; sp = g.sroa[idx].pt; sw = g.sroa[idx].w
- g.loc_ty.push(fty); g.loc_wt.push(sw + w); g.loc_nopin.push(if is_16: 1 else: 0); g.sc_s.push(sp); g.sc_e.push(pt)
- sl = &g.sroa[idx]; sl.fidx_off[n] = (fidx << 32) | foff; sl.ty_flid[n] = (fty << 32) | fl; sl.n = n + 1
-
-/// Looks up synthetic scalar local ID for field `fidx` of SROA'd local `lid`.
-sroa_flid(g *AGen, lid, fidx uint) uint:
- sl = &g.sroa[g.sp_len[lid]]
- for k..sl.n { if (sl.fidx_off[k] >> 32) == fidx: return sl.ty_flid[k] & 0xffffffff }
- NO
-
-/// Emits Level-2 SROA init: computes `&rhs` once into `X0` and snapshots only the `1..6` read scalar fields.
-emit_sroa_init(g *AGen, lid, rhs uint) uses alloc mem:
- emit_addr(g, rhs)
- sidx = g.sp_len[lid]; n = g.sroa[sidx].n
- for k..n:
-  foff = g.sroa[sidx].fidx_off[k] & 0xffffffff; tf = g.sroa[sidx].ty_flid[k]
-  fty = tf >> 32; fl = tf & 0xffffffff; sz = ty_size_c(g, fty)
-  if !is_sc(g, fty):
-   g.a.ldp_off(1, 15, 0, foff as int); lo = g.loc_off[fl]
-   if lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.stp_off(1, 15, 29, lo as int) }
-   else { fp_addr(g, 14, lo); g.a.stp_off(1, 15, 14, 0) }
-   continue
-  fr = g.loc_reg[fl]; rd = if fr != 0: fr else: 1
-  g.a.ldr_uoff(rd, 0, sz, foff)
-  if g.sm.is_signed(fty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
-  if fr == 0: st_fp_scalar(g, 1, g.loc_off[fl], fty)
-
-_kill_sroa(g *AGen, sidx uint):
- if sidx == NO: return
- n = g.sroa[sidx].n
- for k..n { fl = g.sroa[sidx].ty_flid[k] & 0xffffffff; g.loc_wt[fl] = 0; g.loc_nopin[fl] |= 1 }
-
-_crosses_wr(g *AGen, bs, be uint) bool:
- n = g.sc_wpts.len
- if n == 0 || be < (g.sc_wpts[0] >> 24) || bs > (g.sc_wpts[n - 1] >> 24): return false
- lo = 0; hi = n
- while lo < hi { m = (lo + hi) >> 1; if (g.sc_wpts[m] >> 24) < bs: lo = m + 1 else: hi = m }
- while lo < n && (g.sc_wpts[lo] >> 24) <= be:
-  tag = g.sc_wpts[lo] & 0xffffff
-  if tag == 0 || (g.loc_nopin[tag - 1] & 2) != 0: return true
-  lo++
- false
-
-/// Finalizes local struct pointer-views (Level 1) and scalar-field SROA (Level 2).
-finalize_loc_refs(g *AGen, par_n uint) uses mem:
- for i in par_n..g.sp_ptr.len:
-  pl = g.sp_ptr[i]; if pl == NO: continue
-  ll = g.sp_len[i]
-  if ll != NO { if (g.sc_spb[i] & 1) != 0 || (g.loc_nopin[i] & 1) != 0 || (g.sc_spb[i] & 16) == 0 { g.sp_ptr[i] = NO; g.sp_len[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1; g.loc_wt[ll] = 0; g.loc_nopin[ll] |= 1 } else { if g.loc_wt[pl] > 0 { g.loc_wt[pl] += 1 }; if g.loc_wt[ll] > 0 { g.loc_wt[ll] += 1 } }; continue }
-  sidx = _find_sroa(g, i)
-  if (g.sc_spb[i] & 1) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl] && ((g.sc_spb[i] & 4) != 0 || !_crosses_wr(g, g.sc_s[pl], g.sc_e[pl])) { _kill_sroa(g, sidx); continue }
-  g.sp_ptr[i] = NO; g.loc_wt[pl] = 0; g.loc_nopin[pl] |= 1
-  if sidx != NO && (g.sc_spb[i] & 9) == 0 && (g.loc_nopin[i] & 1) == 0 && g.sroa[sidx].n >= 1 { sb = 0; for k..g.sroa[sidx].n { sb += if is_sc(g, g.sroa[sidx].ty_flid[k] >> 32): 8 else: 16 }; if sb < ty_size_c(g, g.loc_ty[i]) { g.sp_len[i] = sidx; continue } }
-  _kill_sroa(g, sidx)
 
 /// Emits a pre-prologue zero-sret `return none` fast exit for sret `?T` methods (`[s=self.f; n=s.len;] while cond {...}; none`).
 try_sret_opt_guard(g *AGen, fid uint) uint uses alloc mem:

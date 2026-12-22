@@ -254,7 +254,7 @@ _emit_invs(g *RGen, st Stmt):
  for q..st.f { m = g.tcur; use brs = vec.with_cap<uint>(4); rv32_opt.emit_br_list32(g, g.sm.ctx.ids[st.e + q], true, &brs); call_trap(g, 6); for j in brs: g.a.patch_j_here(j); reset_tmp(g, m) }
 
 _emit_while(g *RGen, sid uint, st Stmt, si StmtInfo):
- top = g.a.pos(); mc = g.tcur
+ top = g.a.loop_top(); mc = g.tcur
  if !st.flag:
   _emit_invs(g, st); ce = g.sm.ctx.exprs[st.a]; use end_brs = vec.with_cap<uint>(4)
   if !(ce.kind == EK_BOOL && ce.flag): rv32_opt.emit_br_list32(g, st.a, false, &end_brs)
@@ -287,11 +287,11 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
   if ca.v >= lim: return
   if ca.v == 0 { st64_fp(g, ZERO, ZERO, ioff) } else { g.a.li(A0, ca.v); st64_fp(g, A0, ZERO, ioff) }
   if g.release || st.f == 0:
-   push_loop(g); body = g.a.pos()
+   push_loop(g); body = g.a.loop_top()
    emit_block(g, st.c, st.d); patch_cont(g)
    ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.li(T0, lim)
    g.a.b_pos(BR_LTU, A0, T0, body); pop_loop(g); return
-  push_loop(g); top = g.a.pos(); _emit_invs(g, st)
+  push_loop(g); top = g.a.loop_top(); _emit_invs(g, st)
   ld_w_fp(g, A0, ioff); g.a.li(T0, lim); j_end = g.a.b_fwd(BR_GEU, A0, T0)
   emit_block(g, st.c, st.d); patch_cont(g)
   ld_w_fp(g, A0, ioff); g.a.addi(A0, A0, 1); st_w_fp(g, A0, ioff); g.a.j_pos(top); g.a.patch_j_here(j_end); pop_loop(g); return
@@ -299,13 +299,13 @@ _emit_for_range(g *RGen, st Stmt, si StmtInfo):
  bslot = alloc_tmp(g, 8, 8); rv32_expr.emit_coerce(g, st.b, T_U64, 0); st64_fp(g, A0, A1, bslot)
  if st.flag:
   ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GT, false)
-  j_end = g.a.b_fwd(BR_NE, A0, ZERO); body = g.a.pos()
+  j_end = g.a.b_fwd(BR_NE, A0, ZERO); body = g.a.loop_top()
   _emit_for_body(g, st, st.filter)
   ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GE, false)
   j_done = g.a.b_fwd(BR_NE, A0, ZERO)
   ld64_fp(g, A0, A1, ioff); g.a.addi(A0, A0, 1); g.a.seqz(T0, A0); g.a.add(A1, A1, T0); st64_fp(g, A0, A1, ioff)
   g.a.j_pos(body); g.a.patch_j_here(j_end); g.a.patch_j_here(j_done); pop_loop(g); return
- top = g.a.pos()
+ top = g.a.loop_top()
  if st.filter == NO { push_loop(g); _emit_invs(g, st) }
  ld64_fp(g, A0, A1, ioff); ld64_fp(g, T0, T1, bslot); rv32_expr.emit_cmp64(g, BO_GE, false)
  j_end = g.a.b_fwd(BR_NE, A0, ZERO)
@@ -328,7 +328,7 @@ _emit_for_iter(g *RGen, st Stmt, si StmtInfo):
  else: rv32_expr.emit_val(g, st.a, islot)
  ioff = if st.flag: g.loc_off[si.var2_id] else: alloc_tmp(g, 4, 4)
  if st.flag: st64_fp(g, ZERO, ZERO, ioff) else: st_w_fp(g, ZERO, ioff)
- esz = g.sm.ty_size(si.var_ty); top = g.a.pos(); ld_w_fp(g, A0, ioff)
+ esz = g.sm.ty_size(si.var_ty); top = g.a.loop_top(); ld_w_fp(g, A0, ioff)
  if ity.kind == K_ARRAY: g.a.li(T0, ity.b) elif clen != NO: g.a.li(T0, clen) else: ld_w_fp(g, T0, islot - (if is_hdr: 4 else: 8))
  j_end = g.a.b_fwd(BR_GEU, A0, T0)
  if ity.kind == K_ARRAY: fp_addr(g, T0, islot) else: ld_w_fp(g, T0, islot)

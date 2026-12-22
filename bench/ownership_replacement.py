@@ -1,7 +1,8 @@
-"""Expected destruction events for one replacement in an ordinary qq block.
+"""Expected destruction events for replacements in ordinary qq blocks and loops.
 
-Digits 1..4 identify existing owners, 5..6 new ones, 7 an index evaluation,
-8 a construction attempt, 9 a caught error or loop exit, and 0 the next statement.
+Single writes use 1..4 for existing owners, 5..6 for new ones, 7 for an index
+evaluation and 8 for a construction attempt. The nested loop uses 1..8 for
+owners. Both use 9 for a catch or loop exit and 0 for the next statement.
 """
 from dataclasses import dataclass
 
@@ -58,6 +59,17 @@ index() uint uses state { mark(7); 1 }
 gate(n uint,ok bool) Item!stop uses state { mark(8); ok else stop; Item{n} }
 maybe(n uint,ok bool) ?Item uses state { mark(8); if ok: Item{n} else: none }
 dump() uses state io { print_u(trace); print_u(count); trace=0; count=0 }
+replace_in_loop() uses state:
+ x=Pair{Item{1} Item{2}}
+ for i..2:
+  outer=Item{7+i}
+  for j..3:
+   value=Item{3+2*i+j}
+   if i==j: x.a=value
+   mark(0)
+   if j==0: continue
+   break
+  mark(9)
 """
 
 
@@ -87,4 +99,9 @@ def program() -> tuple[str, list[tuple[str, str]]]:
                 expected = place.expected(stop, mode)
                 assert 0 < len(expected) <= 19 and expected[0] != "0"
                 rows.append((f"{name}_{stop}", expected))
+    main += [" replace_in_loop()", " dump()"]
+    rows.append(("replace_in_loop",
+                 "100497"  # Move 3 over 1 before continue, drop 4 on break, then close outer 7.
+                 "053098"  # Drop 5 on continue, move 6 over 3 before break, then close outer 8.
+                 "26"))    # Untouched sibling, then final replacement.
     return "\n".join(source + main) + "\n", rows

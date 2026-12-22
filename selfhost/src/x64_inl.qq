@@ -152,16 +152,6 @@ _bind_inl_self(g *XGen, ex Expr, ci ExprInfo, body_cf bool, new_self *uint, new_
   x64_expr.emit_val(g, base, 0); *new_self = alloc_tmp(g, 8, 8); st64_fp(g, RAX, *new_self)
  else { x64_expr.emit_addr(g, base); *new_self = alloc_tmp(g, 8, 8); st64_fp(g, RAX, *new_self) }
 
-_used_gmask(g *XGen) uint:
- if g.inl_depth != 0: return 0xffff
- u = g.lp_bregs
- for i..g.loc_reg.len { if g.loc_reg[i] != 0: u |= 1 << g.loc_reg[i] }
- if g.self_reg != 0: u |= 1 << g.self_reg
- if g.sret_reg != 0: u |= 1 << g.sret_reg
- if g.tco_acc_reg != 0: u |= 1 << g.tco_acc_reg
- for i..g.hc_n { if g.hc_r[i] != 0: u |= 1 << (g.hc_r[i] as uint) }
- u
-
 _alloc_inl_greg(g *XGen, ug *uint, ok_r89 bool) uint:
  if *ug == 0xffff: return 0
  if !g.is_win:
@@ -273,8 +263,8 @@ try_inline_call(g *XGen, ex Expr, ei, ci ExprInfo, dst uint, fp_xd uint = NO) bo
   if !body_cf: break
   sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
   if st.kind != SK_IF { r0 = if st.kind == SK_ASSIGN: st.c else: st.b; if sm.ctx.exprs[r0].kind != EK_IF && !is_call_free(sm, r0): body_cf = false }
- ug = if body_cf && is_scalar(sm, f.ret): _used_gmask(g) else: 0xffff
- ok_r89 = ug != 0xffff && !x64_opt2.fn_uses_r89(sm, fid)
+ ug = if body_cf && g.inl_depth == 0 && is_scalar(sm, f.ret): g.gp_mask else: 0xffff
+ ok_r89 = (~ug & ((1 << R8) | (1 << R9))) != 0 && !x64_opt2.fn_uses_r89(sm, fid)
  new_self = 0; new_sreg = 0; if is_m { _bind_inl_self(g, ex, ci, body_cf, &new_self, &new_sreg); if new_sreg != 0 && ug != 0xffff { ug |= 1 << new_sreg } }
  b_reg uint[4]; b_off uint[4]; b_xreg byte[4]; ux = x64_fp.used_xmask(g)
  _bind_inl_args(g, f, ex, ei, body_cf, is_scalar(sm, f.ret), ok_r89, &b_reg, &b_off, &b_xreg, &ux, &ug)

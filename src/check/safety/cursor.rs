@@ -220,13 +220,26 @@ impl Checker<'_> {
         row != 0 && row & 1 == 0 && params.iter().enumerate().all(|(j, p)| row & (2 << j) == 0 || self.immutable_view(p.1))
     }
 
-    // A record of string descriptors has no inline bytes for a returned str to borrow.
+    // A flat row has no inline array or buffer for a returned string to borrow.
     fn string_fields(&self, sum: &SafetySummaries, ty: TyId) -> Option<usize> {
         if ty == NO_TY { return None; }
         let Ty::Struct(s) = *self.types.get(ty) else { return None };
-        let fields = &self.types.structs[s.0 as usize].fields;
-        (!sum.has_ar[s.0 as usize] && !fields.is_empty() && fields.iter().all(|f| f.ty == self.types.str_)
-            && !sum.is_owning_ty(&self.types, ty)).then_some(fields.len())
+        if sum.has_ar[s.0 as usize] || sum.is_owning_ty(&self.types, ty) { return None; }
+        self.flat_fields(ty, true, true).filter(|&n| n > 0)
+    }
+
+    // Scalars may default. Every string must have a known source, even with named fields.
+    fn string_initializer(&self, a: &Arena, fields: &[LitField], count: usize, source: impl Fn(ExprId) -> bool) -> bool {
+        let mut strings = 0;
+        for field in fields {
+            let e = field.value;
+            if self.expr_ty[e.0 as usize] == self.types.str_ {
+                if !source(e) { return false; }
+                strings += 1;
+            } else if !self.scalar_leaf(a, e, false) && !matches!(a.get_expr(e).0, Expr::Char(_))
+                && !matches!(self.expr_res.get(&e), Some(ExprRes::EnumVal(..))) { return false; }
+        }
+        strings == count
     }
 
     fn clean_record(st: &State, v: VarId, root: VarId) -> bool {
@@ -248,12 +261,13 @@ impl Checker<'_> {
         escaped
     }
 
-    fn returns_strings(&self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
+    fn returns_strings(&self, sum: &SafetySummaries, fid: FnId, slot: usize, root: bool) -> bool {
         let i = fid.0 as usize;
         let sig = &self.fns[i];
+        let advance = root && slot == 0 && sig.params.is_empty() && sum.scalar_receiver(fid);
         if sig.ret == NO_TY || sig.has_trust || sig.has_arena_trust
             || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0
-            || sum.fn_ret_borrows[i] != 1 << slot || sum.fn_ret_arena[i] != 0 || sum.mutates_slot(fid, slot)
+            || sum.fn_ret_borrows[i] != 1 << slot || sum.fn_ret_arena[i] != 0 || sum.mutates_slot(fid, slot) && !advance
             || sum.closes_slot(fid, slot) || sum.arena_mutates_slot(fid, slot) || sum.stores_to_global(fid, slot)
             || sum.fn_backing_mut[i] & (1 << slot) != 0 { return false; }
         let ty = self.types.unwrap_opts(sig.ret);
@@ -272,13 +286,12 @@ impl Checker<'_> {
         let &ExprRes::Fn(f) = self.expr_res.get(&call)? else { return None };
         let sig = &self.fns[f.0 as usize];
         if sig.recv.is_some() || sig.recv_enum.is_some() || sig.params.len() != 1 || sig.params[0].1 != self.types.str_
-            || !self.returns_strings(sum, f, 1) { return None; }
+            || !self.returns_strings(sum, f, 1, false) { return None; }
         let formal = |e| matches!(self.expr_res.get(&e), Some(ExprRes::Local(n)) if *n == sig.params[0].0);
         if let Some(ret) = self.getter_result(a, f) {
             let Expr::StructLit { fields, .. } = a.get_expr(ret).0 else { return None };
             let count = self.string_fields(sum, self.types.unwrap_opts(sig.ret))?;
-            return (fields.len() == count && fields.iter().all(|v| formal(v.value) || self.string_literal(a, v.value)))
-                .then_some(arg.value);
+            return self.string_initializer(a, fields, count, |e| formal(e) || self.string_literal(a, e)).then_some(arg.value);
         }
         if !scan { return None; }
         // The scanner must be built from the same input. Intervening scalar
@@ -289,7 +302,7 @@ impl Checker<'_> {
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *a.get_stmt(last).0 else { return None };
         let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&ret)? else { return None };
         let Expr::Call { args, .. } = a.get_expr(ret).0 else { return None };
-        if !self.returns_strings(sum, func, 0) || args.iter().any(|v| may_exit(a, v.value)) { return None; }
+        if !self.returns_strings(sum, func, 0, false) || args.iter().any(|v| may_exit(a, v.value)) { return None; }
         let (&first, rest) = prefix.split_first()?;
         let init = self.local_init(a, first, recv)?;
         if !formal(self.factory_input(a, sum, init, false)?) { return None; }
@@ -322,7 +335,7 @@ impl Checker<'_> {
              || matches!(self.expr_res.get(&e), Some(ExprRes::Local(n))
                  if sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) && Self::clean_record(st, v, v))));
         match a.get_expr(id).0 {
-            Expr::StructLit { fields, .. } => fields.len() == count && fields.iter().all(|f| source(f.value)),
+            Expr::StructLit { fields, .. } => self.string_initializer(a, fields, count, source),
             Expr::Call { .. } => self.factory_input(a, sum, id, true).is_some_and(source),
             _ => false,
         }
@@ -332,11 +345,11 @@ impl Checker<'_> {
     // Its ordinary owner edge remains live for mutation and cleanup checks.
     pub(in super::super) fn bind_string_child(&self, sum: &SafetySummaries, sc: &mut SCtx, v: VarId, id: ExprId) {
         if sc.auto.string_records.is_empty() || sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 { return; }
-        sc.auto.string_records.remove(&v);
+        sc.forget_string_record(v);
         if let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id)
             && let Some(ExprRes::Local(n)) = self.expr_res.get(&recv)
             && let Some(root) = sc.lookup(n) && sc.auto.string_records.get(&root) == Some(&root)
-            && self.returns_strings(sum, func, 0)
+            && self.returns_strings(sum, func, 0, false)
             && self.types.unwrap_opts(self.fns[func.0 as usize].ret) != self.types.str_
         { sc.auto.string_records.insert(v, root); }
     }
@@ -346,7 +359,7 @@ impl Checker<'_> {
         if sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 || !self.is_local_expr(recv)
             || !Self::clean_record(st, v, root)
             || v != root && (sc.auto.string_records.get(&root) != Some(&root) || !Self::clean_record(st, root, root))
-            || !self.returns_strings(sum, fid, 0) { return false; }
+            || !self.returns_strings(sum, fid, 0, v == root) { return false; }
         sc.auto.proof_uses += 1;
         true
     }
@@ -381,7 +394,11 @@ impl Checker<'_> {
         (self.is_local_expr(base) && self.is_ty(base, |t| matches!(t, Ty::Struct(_)))).then_some(slot)
     }
 
-    pub(in super::super) fn cursor_write(&self, a: &Arena, id: ExprId, key: u32, sum: &SafetySummaries) -> Option<usize> {
+    pub(in super::super) fn cursor_write(
+        &self, a: &Arena, id: ExprId, key: u32, sum: &SafetySummaries, sc: &SCtx, st: &State,
+    ) -> Option<usize> {
+        // The first advance can precede the first borrowed token.
+        if st.fields.is_empty() && sc.auto.string_records.is_empty() { return None; }
         let field = self.direct_self_slot(a, id);
         if field.is_some() && self.scalar_storage(id) { return field; }
         let call = ExprId(key ^ (1 << 30));

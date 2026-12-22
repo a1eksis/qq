@@ -5,7 +5,6 @@ import std/http_wire
 
 struct Pair: name,value str
 struct Reader: _header str, _pos uint
-struct _Step: pair Pair, next uint
 
 _ows(s str,i uint) uint { while i<s.len&&(s[i]==' '||s[i]=='\t'): i++; i }
 
@@ -21,14 +20,9 @@ reader(header str) Reader: Reader{_header=header}
 /// the same header after advancing. Malformed input fails without advancing.
 /// Read to the end to validate the field.
 Reader.next() ?Pair!badcookie:
- item=_read(_header,_pos)? else return none
- _pos=item.next
- item.pair
-
-// Borrow from the original field so lookup can keep a value while scanning.
-_read(s str,pos uint) ?_Step!badcookie:
- if pos>0&&pos==s.len: return none
- start=_ows(s,pos)
+ s=_header
+ if _pos>0&&_pos==s.len: return none
+ start=_ows(s,_pos)
  eq=http_wire.token(s,start,s.len) else badcookie
  eq<s.len&&s[eq]=='=' else badcookie
  lo=eq+1; quoted=lo<s.len&&s[lo]=='"'
@@ -42,18 +36,18 @@ _read(s str,pos uint) ?_Step!badcookie:
   s[i]==';' else badcookie
   i=_ows(s,i+1)
   i<s.len else badcookie
- _Step{Pair{s[start..eq] s[lo..hi]} i}
+ _pos=i
+ Pair{s[start..eq] s[lo..hi]}
 
 /// Look up a case-sensitive name without allocation. Return a borrowed value,
 /// which may be empty, or `none` if absent. Malformed input takes precedence
 /// over a duplicate of the requested name. Other names may repeat.
 get(header,name str) ?str!badcookie|duplicate:
- pos=0; found ?str=none; repeated=false
- while _read(header,pos)? as item:
-  pos=item.next
-  if item.pair.name==name:
+ r=reader(header); found ?str=none; repeated=false
+ while r.next()? as pair:
+  if pair.name==name:
    if found!=none: repeated=true
-   found=item.pair.value
+   found=pair.value
  if repeated: fail duplicate
  found
 

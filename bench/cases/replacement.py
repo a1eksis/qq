@@ -10,6 +10,8 @@ _INDEX = _TRACE + """index(ok bool) uint!bad uses state { record(9); ok else bad
 value(ok bool) uint!bad uses state { record(7); ok else bad; 4 }
 consume(y Leaf) uint uses state: y.n
 close(p *Leaf) uint uses state { p.close(); 1 }
+struct Cell: v ?uint
+target(p *Cell) *Cell uses state { record(9); p }
 """
 
 # Fresh owners at 64, 65 and 129. Replace at 128 before dropping the first and last slots.
@@ -55,9 +57,12 @@ main() uses state:
     Case(
         "m3b_index_before_rhs", "temporal", "run", "pass",
         _INDEX + """struct Item: x Leaf
-struct Cell: v ?uint
 struct Slot: y ?Leaf
 check(want uint) uses state { assert(trace==want); trace=0 }
+mut total=1
+counter(ok bool) *uint!bad uses state { record(6); ok else bad; &total }
+reset() uint uses state { record(7); total=4; 3 }
+update(ok bool) !bad uses state: *counter(ok)?+=reset()
 replace(i,v bool) !bad uses state:
  a=[Leaf{1},Leaf{2}]; a[index(i)?]=Leaf{value(v)?}
 move(ok bool) !bad uses state:
@@ -72,6 +77,13 @@ run() !bad uses state:
  b[index(true)?].v??=value(true)?
  b[index(true)?].v??=value(true)?
  record(b[1].v ?? 8); check(9794)
+ c=Cell{}
+ target(&c).v??=value(true)?
+ target(&c).v=(c.v ?? 0)+value(true)?
+ record(c.v ?? 8); check(97978)
+ update(false) !bad: record(8)
+ update(true)?
+ record(total); check(68677)
  if true:
   x=[Slot{},Slot{Leaf{2}}]; y=Leaf{3}; x[index(true)?].y??=y
  check(932)
@@ -102,14 +114,18 @@ main() uses state:
     ),
     Case(
         "m3b_index_move_before_rhs", "temporal", "check", "err:E123",
-        _INDEX + "f() uses state { a=[1,2]; y=Leaf{1}; a[consume(y)]=y.n }\n", selfhost_strict=True,
+        _INDEX + """slot(p *uint,y Leaf) *uint uses state: p
+f() uses state { a=[1,2]; y=Leaf{1}; a[consume(y)]=y.n }
+g() uses state { n=0; y=Leaf{1}; *slot(&n,y)=y.n }
+""", min_count=2, selfhost_strict=True,
     ),
     Case(
         "m3b_index_lazy_close", "temporal", "check", "err:E123",
-        _INDEX + """struct Cell: v ?uint
-put(p *Leaf) uses state { a=[Cell{},Cell{2}]; a[1].v??=close(p) }
+        _INDEX + """put(p *Leaf) uses state { a=[Cell{},Cell{2}]; a[1].v??=close(p) }
+place(p *Leaf) uses state { c=Cell{1}; target(&c).v??=close(p) }
 f() uses state { y=Leaf{1}; put(&y) }
-""", selfhost_strict=True,
+g() uses state { y=Leaf{1}; place(&y) }
+""", min_count=2, selfhost_strict=True,
     ),
     Case(
         "m3b_index_conditional_close", "temporal", "check", "err:E123",
@@ -185,7 +201,7 @@ trial(n uint) uint!bad uses state:
  assert(p.x+p.y+p.z==(if n==0: 24 else: 0))
  a=if n==0: row(1) else: row(2)
  b Row=match n { 0: row(3), 1: return 7, _: get(n)? }
- c=trust { if n==3: row(6) else: row(7) }
+ use c=trust { if n==3: row(6) else: row(7) }
  100*digit(&a)+10*digit(&b)+digit(&c)
 main() uses state io:
  x=trial(0) !bad: 0

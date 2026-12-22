@@ -347,19 +347,23 @@ bad(source const []byte,flag bool) const []byte:
  if flag: r.data=s
  r.head()
 """, selfhost_strict=True),
-    _run("tokens", _LEXER + """main():
- p=Lexer{src="SELECT  id FROM users AS u"}
+    _run("tokens", _LEXER + """read(input str) ?Token:
+ p=Lexer{src=input}
  initial=p.peek()
- first=p.next() else { assert(false); return }
+ first=p.next() else return none
  n=0
  if column=p.next():
   while p.next() as key:
-   value=p.next() else { assert(false); return }
+   value=p.next() else return none
    if n==0: assert(key.text=="FROM"&&value.text=="users")
    else: assert(key.text=="AS"&&value.text=="u")
    n++
   assert(column.text=="id")
- assert(initial.text=="S"&&n==2&&first.kind==Kind.word&&first.text=="SELECT")
+ assert(initial.text=="S"&&n==2)
+ first
+main():
+ word=read("SELECT  id FROM users AS u") else { assert(false); return }
+ assert(word.kind==Kind.word&&word.text=="SELECT")
 """),
     *[
         _reject("token_" + name, f"""buf=str.repeat("SELECT id",1)
@@ -372,15 +376,16 @@ bad(source const []byte,flag bool) const []byte:
     _run("borrowed", _CURSOR + """Cursor.skip_spaces():
  if pos<src.len:
   while pos<src.len&&src[pos]==' ': pos++
-read(input str):
+read(input str) str:
  p=Cursor{src=input}
  a=p.next()
  b=p.next()
  c=a[..]
  p.skip_spaces()
  d=p.next()
- assert(a=="q"&&b=="x"&&c=="q"&&d=="!"&&p.pos==5)
-main(): read("qx  !")
+ assert(b=="x"&&c=="q"&&d=="!"&&p.pos==5)
+ a
+main(): assert(read("qx  !")=="q")
 """),
     _run("local", _CURSOR + """main() uses alloc:
  buf=str.repeat("q-x",1)

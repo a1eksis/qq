@@ -1,20 +1,21 @@
-// E132 reservation only concerns an earlier argument versus a later mutation.
-// Simultaneous borrows, indexed reads and arena storage remain independently checked.
+// Keep addresses valid across call arguments, index expressions and assignment values.
+// A two-phase call borrow still has to be exclusive when the call starts.
 use super::collect::Checker;
+use super::fx::FxSet;
 use super::safety_state::{SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
 
 impl Checker<'_> {
     pub(super) fn scalar_leaf(&self, arena: &Arena, mut e: ExprId, input: bool) -> bool {
-        if !self.is_ty(e, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })) { return false; }
+        if !self.number(e) { return false; }
         while let Expr::Field { base, .. } = arena.get_expr(e).0 { e = *base; }
         // Only a copied scalar input to the nested call can read an index.
         if input && let Expr::Index { base, idx, .. } = *arena.get_expr(e).0 {
             if !self.is_local_expr(idx) && !matches!(arena.get_expr(idx).0, Expr::Int(_)) { return false; }
             e = base;
             while let Expr::Field { base, .. } = arena.get_expr(e).0 { e = *base; }
-            return self.is_local_expr(e);
+            return matches!(self.expr_res.get(&e), Some(ExprRes::Local(_) | ExprRes::SelfField(..)));
         }
         matches!(arena.get_expr(e).0, Expr::Ident(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_))
     }
@@ -39,14 +40,17 @@ impl Checker<'_> {
     fn reservation_head(&self, arena: &Arena, id: ExprId, skip: usize, sc: &SCtx, st: &State) -> Option<(VarId, FnId, usize, Option<ExprId>)> {
         let Expr::Call { args, .. } = arena.get_expr(id).0 else { return None };
         let (f, mut head, slot) = match *self.expr_res.get(&id)? {
-            ExprRes::MethodCall { recv, func } => (func, recv, 0),
+            ExprRes::MethodCall { recv, func } => (func, Some(recv), 0),
             ExprRes::Fn(f) => {
                 let sig = &self.fns[f.0 as usize];
-                if sig.recv.is_some() || sig.recv_enum.is_some() { return None; }
-                let p = self.call_arg_order.get(&id).and_then(|o| o.first().copied()).unwrap_or(0);
-                let first = args.first()?.value;
-                if sig.params.get(p)?.1 != self.expr_ty[first.0 as usize] { return None; }
-                (f, first, p + 1)
+                if sig.recv.is_some() || sig.recv_enum.is_some() {
+                    (f, None, 0)
+                } else {
+                    let p = self.call_arg_order.get(&id).and_then(|o| o.first().copied()).unwrap_or(0);
+                    let first = args.first()?.value;
+                    if sig.params.get(p)?.1 != self.expr_ty[first.0 as usize] { return None; }
+                    (f, Some(first), p + 1)
+                }
             }
             _ => return None,
         };
@@ -58,12 +62,22 @@ impl Checker<'_> {
             else if !self.scalar_leaf(arena, a.value, skip == 0) { return None; }
         }
         if slot == 0 && skip != 0 {
-            while let Expr::Field { base, .. } = arena.get_expr(head).0 {
-                if !matches!(self.expr_res.get(&head), Some(ExprRes::FieldAccess(..))) || !self.is_ty(head, |t| matches!(t, Ty::Struct(_))) { return None; }
-                head = *base;
+            while let Some(e) = head {
+                match self.expr_res.get(&e) {
+                    Some(ExprRes::SelfField(..)) => head = None,
+                    Some(ExprRes::FieldAccess(..)) => {
+                        let Expr::Field { base, .. } = arena.get_expr(e).0 else { return None };
+                        head = Some(*base);
+                    }
+                    _ => break,
+                }
+                if !self.is_ty(e, |t| matches!(t, Ty::Struct(_))) { return None; }
             }
         }
-        let root = self.parameter_root(head, sc, st).or_else(|| self.local_reservation(arena, head, slot == 0, sc, st))?;
+        let root = match head {
+            None => Self::direct_param(sc, st, sc.self_vid?)?,
+            Some(e) => self.parameter_root(e, sc, st).or_else(|| self.local_reservation(arena, e, slot == 0, sc, st))?,
+        };
         Some((root, f, slot, nested))
     }
 
@@ -83,7 +97,7 @@ impl Checker<'_> {
         if i != 0 || j == 0 { return false; }
         let (arena, sum, st) = ctx;
         let Some((root, _, head_slot, Some(inner))) = self.reservation_head(arena, id, j, sc, st) else { return false };
-        if !self.is_ty(inner, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })) { return false; }
+        if !self.number(inner) { return false; }
         let Some((other, f, slot, _)) = self.reservation_head(arena, inner, 0, sc, st) else { return false };
         let sig = &self.fns[f.0 as usize];
         let effects = sig.declared_effects.0 | sig.inferred_effects.0;
@@ -92,5 +106,33 @@ impl Checker<'_> {
             && (head_slot != 0 || (effects & (Effects::MEM.0 | Effects::STATE.0) == 0 && self.scalar_update(arena, f)))
             && !sum.closes_slot(f, slot) && !sum.arena_mutates_slot(f, slot)
             && !sum.stores_to_global(f, slot) && !sum.stores_into(f, slot, slot)
+    }
+
+    pub(super) fn reserve_address(&self, arena: &Arena, id: ExprId, base: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
+        let mut roots = FxSet::default();
+        sc.reserving = true;
+        self.collect_place_owners(arena, id, sum, sc, st, &mut roots);
+        sc.reserving = false;
+        if roots.len() == 1 && let Some((v, f)) = self.index_slot(arena, base, sc, st, false) && roots.contains(&v) {
+            sc.index_roots.push((v, Some(f)));
+        } else {
+            sc.index_roots.extend(roots.into_iter().map(|v| (v, None)));
+        }
+    }
+
+    // A computed address needs its roots through the store. A buffer view needs them until last use.
+    pub(super) fn returned_pointer(
+        &self, ctx: (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, arg: ExprId, out: &mut FxSet<VarId>,
+    ) {
+        let (arena, sum, st) = ctx;
+        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) || !self.is_ty(arg, |t| matches!(t, Ty::Ptr { .. })) { return; }
+        if !sc.reserving && self.vec_buf_elem(self.expr_ty[arg.0 as usize]).is_none() { return; }
+        if let Some(ExprRes::Local(n)) = self.expr_res.get(&arg) && let Some(v) = sc.lookup(n) {
+            // Rebinding a local pointer does not change the address it already returned.
+            if sc.params.contains_key(&v) { out.insert(v); }
+            if st.param_alias.contains(&v) { out.extend(st.pointer_targets(v).map(|(root, _)| root)); }
+        } else if matches!(arena.get_expr(arg).0, Expr::Ident(_) | Expr::Field { .. }) {
+            self.collect_place_owners(arena, arg, sum, sc, st, out);
+        }
     }
 }

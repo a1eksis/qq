@@ -2,6 +2,11 @@
 import ast.*
 import view_expr.*
 
+unpack(use v *View,slot,n uint) uses alloc:
+ for i..n:
+  if i>0: v.put(", ")
+  v.put(names[slot].name);v.put("[");out.push_u64(i);v.put("]")
+
 tuple(use v *View,id uint) uses alloc:
  with tree
  e=exprs[id]
@@ -29,8 +34,6 @@ selector(use v *View,e Expr) uses alloc:
  if base.kind==EK_IDENT&&has_name(go_enums.as_slice(),base.s):
   v.expr(e.a,11);v.put("_");v.put(e.s);return
  v.expr(e.a,11);v.put(".");v.put(e.s,true)
-
-constant(ctx const *Ctx,id uint) bool: ctx.exprs[id].kind in EK_STR,EK_BOOL,EK_INT,EK_CHAR,EK_FLOAT
 
 // Use the declared type if available. Avoid evaluating either branch for type discovery.
 _infer(use v *View,id uint) bool:
@@ -82,7 +85,7 @@ choose(use v *View,b IfData) bool uses alloc:
  with tree
  if b.has_bind||b.el_n>0||b.th_n!=1||b.eb_n!=1: return false
  yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
- if yes.kind!=SK_EXPR||no.kind!=SK_EXPR||!constant(tree,yes.a)||!constant(tree,no.a): return false
+ if yes.kind!=SK_EXPR||no.kind!=SK_EXPR||!view_lit.constant(tree,yes.a)||!view_lit.constant(tree,no.a): return false
  v.put("choose(");v.expr(b.cond);v.put(", ");v.expr(yes.a);v.put(", ");v.expr(no.a);v.put(")")
  true
 
@@ -108,7 +111,7 @@ success(use v *View,id uint) uses alloc:
  if id==NO {if go_fallible: v.put(" nil");return}
  v.put(" ")
  if forward(v,id) {v.expr(tree.exprs[id].a);return}
- tuple(v,id)
+ if optional_result: v.expr(id) else: tuple(v,id)
  if go_fallible: v.put(", nil")
 
 _zero(use v *View,id uint):
@@ -142,17 +145,16 @@ pattern(use v *View,name str) uses alloc:
    v.put(name[..at]);v.put("_");v.put(name[at+1..]);return
  v.put(name)
 
-// Keep the declaration outside the conditional so both assignments have the same target.
-typed_choice(use v *View,name str,e Expr) bool uses alloc:
+// Bind an indexed destination in the if initializer. A named variable is already declared.
+typed_choice(use v *View,name str,e Expr,target uint=NO) bool uses alloc:
  with tree
  if e.kind!=EK_IF: return false
  b=ifs[e.a]
- if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
- if stmts[ids[b.th_s]].kind!=SK_EXPR||stmts[ids[b.eb_s]].kind!=SK_EXPR: return false
- for i..b.el_n:
-  alt=elifs[b.el_s+i]
-  if alt.has_bind||alt.b_n!=1||stmts[ids[alt.b_s]].kind!=SK_EXPR: return false
- v.line(seen);v.put("if ");v.expr(b.cond);v.begin()
+ if !v.value_arms(b): return false
+ if target==NO: v.line(seen)
+ v.put("if ")
+ if target!=NO {v.put(name);v.put(" := &");v.expr(target);v.put("; ")}
+ v.expr(b.cond);v.begin()
  for i..b.el_n+2:
   arm=if i==0: b.th_s elif i>b.el_n: b.eb_s else: elifs[b.el_s+i-1].b_s
   if i>0:
@@ -160,13 +162,15 @@ typed_choice(use v *View,name str,e Expr) bool uses alloc:
    if i<=b.el_n {v.put(" if ");v.expr(elifs[b.el_s+i-1].cond)}
    v.begin()
   st=stmts[ids[arm]]
-  v.before(st.line);v.line(seen);v.put(name);v.put(" = ");v.expr(st.a);v.end_block()
+  v.before(st.line);v.line(seen)
+  if target!=NO: v.put("*")
+  v.put(name);v.put(" = ");v.expr(st.a);v.end_block()
  true
 
 // Literal records, strings and scalar constants have no deferred work.
 immediate(ctx const *Ctx,id uint) bool:
  e=ctx.exprs[id]
- constant(ctx,id)||(e.kind==EK_STRUCT&&e.a!=NO&&e.c==0)
+ view_lit.constant(ctx,id)||(e.kind==EK_STRUCT&&e.a!=NO&&e.c==0)
 
 // Go keeps logical and comparison operators spaced even in compact contexts.
 PREC byte[_]=[0,1,2,3,3,3,3,3,3,4,4,5,5,5,4,4,5,5,5]

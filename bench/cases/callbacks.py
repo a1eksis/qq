@@ -72,7 +72,7 @@ run(p *str.Buf) uses alloc:
     _closed("tuple", "cb=append\n _,cb=(n,finish)\n cb(p)"),
     _closed("address", "cb=append\n slot=&cb\n *slot=finish\n cb(p)"),
     _closed("capture", "cb=append\n change=|| { cb=finish }\n change()\n cb(p)"),
-    _closed("backedge", "cb=append\n for _..n:\n  cb(p)\n  cb=finish"),
+    _closed("backedge", "cb=append\n for _..n:\n  d=cb\n  d(p)\n  cb=finish"),
     _closed("defer", "cb=finish\n if n>0: defer cb(p)"),
 ]
 
@@ -109,9 +109,10 @@ _HANDLER = """struct Handler: cb,done fn(*str.Buf)
 struct Panel: actions Handler
 helper(p *str.Buf) uses alloc:
  h=Panel{actions=Handler{done=finish cb=append}}
+ other=h
 """
-CASES.append(_forward("record_repeat", _HANDLER + " h.actions.cb(p)\n h.actions.cb(p)", "helper(&b)", False))
-CASES.append(_forward("record_rebind", _HANDLER + " h.actions.cb=h.actions.done\n h.actions.cb(p)", "helper(&b)", True))
+CASES.append(_forward("record_repeat", _HANDLER + " h.actions.cb(p)\n other.actions.cb(p)", "helper(&b)", False))
+CASES.append(_forward("record_rebind", _HANDLER + " other.actions.cb=h.actions.done\n other.actions.cb(p)", "helper(&b)", True))
 
 for kind, ty, arg in (("field", "str.Buf", "&s.buf"), ("pointer", "*str.Buf", "s.buf")):
     CASES.append(_case("relay_" + kind, f"""struct State: buf {ty}
@@ -121,9 +122,10 @@ run(s *State) uint uses alloc:
  s.buf.len""", "err:E123"))
 
 # With no later read, only a definite close can disarm implicit cleanup.
-for kind, invoke in (("always", "cb(p)"), ("maybe", "if done: cb(p)")):
+for kind, invoke in (("always", "d(p)"), ("maybe", "if done: d(p)")):
     CASES.append(_case("cleanup_" + kind, f"""helper(p *str.Buf,done bool) uses alloc:
  cb=finish
+ d=cb
  {invoke}
 run(done bool) uses alloc:
  b=str.buf_new()
@@ -174,8 +176,11 @@ second(x,y str) str: y
 """
 _RELAY = """struct Selector: pick fn(str,str) str
 relay(x,y str) str:
- h=(Selector{second},first)
- h.0.pick(x,h.1(y,x))
+ cb=second
+ source=(Selector{cb},first)
+ h=source
+ f=h.0.pick
+ f(x,h.1(y,x))
 """
 for name, params, call in (
     ("alias", "", "cb=second\n view=cb(x,y)"),

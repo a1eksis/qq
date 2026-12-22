@@ -1,4 +1,5 @@
 use super::*;
+use super::super::fstr::may_exit;
 
 impl Checker<'_> {
     // Keep the caller's owner as we follow the helper's parameter through wrappers.
@@ -78,12 +79,23 @@ impl Checker<'_> {
         let (fid, mut target) = match *self.expr_res.get(&call)? {
             ExprRes::MethodCall { recv, func } => (func, Some(recv)),
             ExprRes::Fn(g) => (g, None),
+            ExprRes::PushFStr { recv: Some(recv), push_fn, need_alias_check: false, .. } => {
+                // The fused argument has type void. Check each interpolation instead.
+                let [arg] = args.as_slice() else { return None };
+                let Expr::FStr(parts) = a.get_expr(arg.value).0 else { return None };
+                for part in parts {
+                    let FPart::Expr(id, _) = part else { continue };
+                    let ty = self.expr_ty[id.0 as usize];
+                    if may_exit(a, *id) || !self.numeric_element(ty, false) { return None; }
+                }
+                return Some((push_fn, Some(recv)));
+            }
             _ => return None,
         };
         for arg in args {
             if target.is_none() && self.fns[fid.0 as usize].recv.is_none() && self.is_ty(arg.value, |t| matches!(t, Ty::Ptr { .. })) {
                 target = Some(arg.value);
-            } else if super::super::fstr::may_exit(a, arg.value) || !self.iter_value(self.expr_ty[arg.value.0 as usize]) { return None; }
+            } else if may_exit(a, arg.value) || !self.iter_value(self.expr_ty[arg.value.0 as usize]) { return None; }
         }
         Some((fid, target))
     }

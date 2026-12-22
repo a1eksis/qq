@@ -303,7 +303,7 @@ _render(use v *View):
  v.before(idx.nlines+1)
  if out.len>0&&out[out.len-1]!='\n': v.line(idx.nlines,true)
 
-_project(lang uint,name,src str) int:
+_project(lang uint,name,src str,lines_only bool) int:
  if !str.is_utf8(src) {eputs("view: expected UTF-8");return 1}
  ctx=ctx_new()
  ctx.files.push(File{path=name src=src})
@@ -312,7 +312,7 @@ _project(lang uint,name,src str) int:
  scratch=prs.scratch_new()
  _=prs.parse_module_with(&ctx,str.path_stem(name),0,&tokens,&scratch)
  if ctx.errs>0: return 1
- return _print(&ctx,lang,src,&tokens)
+ return _print(&ctx,lang,src,&tokens,lines_only)
 
 // Only gaps outside lexer tokens can contain comments, including after raw strings.
 _index_comments(use v *View,tokens const *Vec<tok.Tok>) uses alloc:
@@ -323,6 +323,9 @@ _index_comments(use v *View,tokens const *Vec<tok.Tok>) uses alloc:
   while i<tokens.len&&tokens[i].start<hi:
    t=tokens[i];i++
    if t.kind==tok.TK_ELSE: alt=t.line
+   // A later declaration must not reuse an earlier result temporary.
+   if t.kind==tok.TK_IDENT&&t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6]):
+    result_names.push(src[t.start..t.start+t.len])
    if t.kind>tok.TK_DOC: pos=t.start+t.len
   pos max=lo
   while pos<hi&&str.is_space(src[pos]): pos++
@@ -348,7 +351,7 @@ _next_writes(ctx const *Ctx) Vec<uint>:
    last.set(name,k)
  writes
 
-_print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>) int:
+_print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) int:
  v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang}
  _index_comments(&v,tokens)
  for d in ctx.decls: if d.kind==DK_GLOBAL: v.globals.push(d.name)
@@ -374,6 +377,7 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>) int:
  sigs.push_jstr(&result,text)
  result.push(",\"lines\":[")
  for i,ln in mapped {if i>0: result.push_byte(',');result.push_u64(ln)}
+ if lines_only {result.push("]}");puts(result.as_str());return 0}
  result.push("],\"sites\":[")
  // Map only complete, original tokens so synthetic names never jump to a definition.
  first=true;lo=0
@@ -404,6 +408,8 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>) int:
 main() int uses io mem alloc:
  input=arg(0)
  if input.len<1||input.len>131073: return 1
- lang=(input[0]-'0') as uint
- if lang<PY||lang>GO: return 1
- _project(lang,"review.qq",input[1..])
+ // The playground requests line mapping only. VS Code also uses token positions.
+ mode=(input[0]-'0') as uint
+ lang=mode&3
+ if mode>7||lang<PY||lang>GO: return 1
+ _project(lang,"review.qq",input[1..],(mode&4)!=0)

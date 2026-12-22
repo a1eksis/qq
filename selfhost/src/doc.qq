@@ -163,9 +163,13 @@ push_str_lit(s str, sb *Buf, short_nul bool=true) uses alloc:
  for b in s { if short_nul && b == 0: sb.push("\\0") elif utf8 && b >= 128: sb.push_byte(b) else: literal_byte(sb, b, '"') }
  sb.push_byte('"')
 
-_push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf):
+pkg push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf) uses alloc:
  for i..rn { sb.push(" req "); doc_expr.write(ctx, ctx.ids[rs + i], 0, sb) }
  for i..en { sb.push(" ens "); doc_expr.write(ctx, ctx.ids[es + i], 0, sb) }
+
+pkg push_extern_tail(ctx *Ctx, dl const *Decl, sb *Buf) uses alloc:
+ if dl.d > 0 { sb.push(" uses"); for i..dl.d { sb.push_byte(' '); sb.push(ctx.strs[dl.c + i]) } }
+ if dl.val != NO && dl.val < ctx.ext_clauses.len { ec = ctx.ext_clauses[dl.val]; push_contracts(ctx, ec.req_s, ec.req_n, ec.ens_s, ec.ens_n, sb) }
 
 fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc:
  if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
@@ -175,7 +179,7 @@ fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc:
  if fd.ea_n > 0 { sb.push_byte('!'); for i..fd.ea_n { if i > 0: sb.push_byte('|'); sb.push(ctx.strs[fd.ea_s + i]) } }
  elif fd.fallible: sb.push_byte('!')
  if fd.eff_n > 0 { sb.push(" uses"); for i..fd.eff_n { sb.push_byte(' '); sb.push(ctx.strs[fd.eff_s + i]) } }
- _push_contracts(ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb)
+ push_contracts(ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb)
  push_trust_tag(scan_trust(ctx, fd.body_s, fd.body_n), sb)
 
 _is_simple_val(ctx *Ctx, id uint) bool:
@@ -204,8 +208,7 @@ fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc:
   if dl.link.len > 0 && dl.link != dl.name { sb.push_byte('"'); sb.push(dl.link); sb.push("\" ") }
   sb.push(dl.name); fmt_ast_params(ctx, dl.a, dl.b, false, sb)
   if !is_void_te(ctx, dl.ty) { sb.push_byte(' '); fmt_te_to(ctx, dl.ty, sb) }
-  if dl.d > 0 { sb.push(" uses"); for i..dl.d { sb.push_byte(' '); sb.push(ctx.strs[dl.c + i]) } }
-  if dl.val != NO && dl.val < ctx.ext_clauses.len { ec = ctx.ext_clauses[dl.val]; _push_contracts(ctx, ec.req_s, ec.req_n, ec.ens_s, ec.ens_n, sb) }
+  push_extern_tail(ctx, &dl, sb)
   return true
  elif k == DK_STRUCT: return fmt_ast_struct(ctx, dl, only_pub, false, sb)
  elif k == DK_ENUM:

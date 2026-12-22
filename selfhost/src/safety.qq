@@ -3,9 +3,9 @@
 import ast.*; import safety_borrow.*; import safety_state.*
 check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownership.Flows = none, verify bool=false, sum_out ?*safety_sum.SafetySum = none) bool uses alloc mem io:
  sm=fc.sm; has_chan=safety_util.init_ty_flags(sm)
- sum=safety_flow.compute_summaries_cg(fc, from)
+ sum=safety_flow.compute_summaries_cg(fc, if sum_out!=none || flows!=none: 0 else: from)
  if out=sum_out: safety_flow.capture_sum(&sum,out)
- if out=flows: if sm.ctx.errs==0: ownership.capture(&sum,out)
+ if out=flows: if sm.ctx.errs==0 { out.clear(); ownership.capture(&sum,out) }
  sp=pool.pool_new(); scratch=own_new(); sc=new_sctx(fc,&sum,&sp,&scratch); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
   g = sm.globals[gi]
@@ -56,7 +56,7 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc 
 verify_cleanup_inputs(fc *chk.FnCtx, flows ?*ownership.Flows, sum_out ?*safety_sum.SafetySum = none) uses alloc mem io:
  if fc.sm.drops.fn_cfs.len==0: return
  if fc.sm.ctx.errs!=0 { if out=flows: ownership.refresh_cleanup(fc,out); return }
- if out=flows { out.clear() }; fc.warn_leaks=false; _=check_safety_cg(fc,0,fc.sm.fns.len,true,flows,true,sum_out)
+ fc.warn_leaks=false; _=check_safety_cg(fc,0,fc.sm.fns.len,true,flows,true,sum_out)
 
 safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind
@@ -91,7 +91,7 @@ check_index_arg(sc *SCtx, base, idx uint, st *State) bool uses alloc mem io:
  if ik<=EK_NONE: return false
  if ik==EK_IDENT: return safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ)
  m=sc.idx_own.len
- safety_index.reserve_index(sc,st,base,base)
+ reserve.address(sc,st,base,base)
  esc=safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ)
  sc.idx_own.len=m
  esc
@@ -308,10 +308,11 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  im=sc.idx_own.len; tek=ctx.exprs[sa].kind; vk=ctx.exprs[sc_].kind
  if tek==EK_DEREF && sb==AO_SET: drop_projection.plan_deref(sc,sa,sid)
  indirect=if tek==EK_IDENT: NO else: safety_util.indirect_target(sm,sa)
- if indirect==EK_INDEX: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
+ reserved=reserve.target_first(sm,indirect)
+ if reserved: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
  // Pure reads need no reservation. An owning name can move even without a call.
  if indirect!=NO && (vk>EK_IDENT || (vk==EK_IDENT && sc.sum.is_move_expr(sm,sc_))):
-  safety_index.reserve_index(sc,st,sa,if tek==EK_INDEX: ctx.exprs[sa].a else: sa)
+  reserve.address(sc,st,sa,if tek==EK_INDEX: ctx.exprs[sa].a else: sa)
  is_set = sb == AO_SET; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
  rhs_e = is_set && is_loc && sc_esc; pa = if rhs_e: is_param_alias_expr(sc, st, sc_) else: false
@@ -320,7 +321,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  use moved=vec.new<BEdge>()
  if rhs_e && !is_disc && st.borrows.len>0: safety_field.assign_views(sc,st,sc_,sa,sm.sinfo[sid].is_new,&moved)
  if is_set && !is_disc: safety_index.check_stored_value(sc, sc_, tt)
- vesc = if vk<=EK_NONE: false elif sb==AO_QQ && indirect==EK_INDEX: safety_expr.lazy_expr(sc,sc_,st,drop_live.DEST_MOVE) else: safety_expr.safety_expr(sc,sc_,st,dest)
+ vesc = if vk<=EK_NONE: false elif sb==AO_QQ && reserved: safety_expr.lazy_expr(sc,sc_,st,drop_live.DEST_MOVE) else: safety_expr.safety_expr(sc,sc_,st,dest)
  sc.idx_own.len = im
  if is_disc: return
  if is_set: vesc = safety_projection.stored_escape(sm, sc_, tt, vesc)
@@ -348,12 +349,12 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  skip_t = restored
  shorthand = sm.einfo[sa].rk==tys.RK_WITH_FIELD
  if !is_set || tek != EK_IDENT || shorthand:
-  if indirect!=EK_INDEX && is_set && (tek==EK_FIELD || shorthand) && st.cpaths.len>0:
+  if !reserved && is_set && (tek==EK_FIELD || shorthand) && st.cpaths.len>0:
    vp0 = extract_var_path(sc, sa)
    if vp0.ok && vp0.path.len > 0 && vp0.vid < st.flags.len && (st.flags[vp0.vid] & (FL_CLOSED | FL_MOVED)) == 0 && state_is_path_closed(sc, st, vp0.vid, vp0.path):
     if !shorthand: _=safety_expr.safety_expr(sc, ctx.exprs[sa].a, st, drop_live.DEST_READ)
     skip_t = true
-  if indirect!=EK_INDEX && !skip_t: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
+  if !reserved && !skip_t: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
  if owning && !restored: drop_field.note_replace(sc, st, sid, sa, skip_t, &own)
  safety_index.check_const_write_target(sc, sa); invalidate_target(sc, st, sa, sa | (1 << 30), fi, ln, col); drop_live.note_arm(sc, true, sid, sa, st)
  if !sc.in_trust && st.arena.len > 0 && (safety_sum.in_ar_place(sm, &sc.sum.is_ar, sa) || safety_sum.ty_has_ar_expr(sm, &sc.sum.has_ar, sa)): invalidate_target_arena(sc, st, sa, fi, ln, col)

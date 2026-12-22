@@ -29,7 +29,7 @@ _name(sm *Sema, f const *FnInfo, out *Buf,labels *map.StrMap):
 
 // Match the label we actually emitted. A short type name can denote distinct
 // checked types in different modules, so reject duplicate spellings.
-resolve(sm *Sema,query str) (uint,uint,str) uses alloc mem:
+resolve(sm *Sema,query str,exact *Buf) (uint,uint,str) uses alloc mem:
  if query.len==0: return (0,NO,"")
  angle=str.index_of_byte(query,'<') ?? query.len
  if angle==query.len:
@@ -43,22 +43,35 @@ resolve(sm *Sema,query str) (uint,uint,str) uses alloc mem:
  // Discard temporary fmt_ty strings after comparing the labels.
  mark=sm.ctx.sp.mark()
  defer sm.ctx.sp.rewind(mark)
- id=NO
+ id=NO; target=NO
  label=str.buf_new()
  labels=map.str_new()
- for i..sm.fns.len:
-  if !sm.fns[i].is_mono || sm.fns[i].decl==0: continue
-  f=sm.fns[i]
-  fd=&sm.ctx.fndecls[(f.decl as uint)-1]
-  if (if fd.rtp_n>0: fd.recv else: fd.name)!=base: continue
-  if suffix.len>0 && fd.name!=suffix: continue
-  label.clear()
-  _name(sm,&f,&label,&labels)
-  if label.as_str()!=query: continue
-  if id!=NO: return (0,NO,"ambiguous specialization")
-  id=i
- if id==NO: return (0,NO,"specialization not found, select a qualified name from qq cost")
- (sm.fns[id].decl as uint,id,"")
+ for pass..2:
+  if pass==1:
+   cut=str.index_of_byte(prefix,'.') ?? prefix.len
+   mid,msg=impact.alias_target(sm.ctx,prefix[..cut])
+   if msg.len>0: return (0,NO,msg)
+   if mid==NO: break
+   target=mid
+   exact.push(sm.ctx.mods[mid].name)
+   exact.push(query[cut..])
+  wanted=if pass==0: query else: exact.as_str()
+  for i..sm.fns.len:
+   if !sm.fns[i].is_mono || sm.fns[i].decl==0: continue
+   f=sm.fns[i]
+   fd=&sm.ctx.fndecls[(f.decl as uint)-1]
+   if (if f.sub_n>fd.tp_n: fd.recv else: fd.name)!=base: continue
+   if suffix.len>0 && fd.name!=suffix: continue
+   if target!=NO && f.module!=target: continue
+   label.clear()
+   _name(sm,&f,&label,&labels)
+   if label.as_str()!=wanted: continue
+   if id!=NO: return (0,NO,"ambiguous specialization")
+   id=i
+  if id!=NO:
+   if pass==0: exact.push(query)
+   return (sm.fns[id].decl as uint,id,"")
+ (0,NO,"specialization not found, select a qualified name from qq cost")
 
 _json_header(f const *FnInfo, path, name str, out *Buf):
  out.push("{\"file\":"); sigs.push_jstr(out, path)
@@ -97,7 +110,8 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
  if ctx.errs > 0:
   if json: autofix.check_json(ctx,true,0,"","",out,false)
   return false
- decl,id,msg = resolve(sm,query)
+ use label = str.buf_new()
+ decl,id,msg = resolve(sm,query,&label)
  if msg.len > 0:
   if json: cli_aux.query_error_json(query,msg,out)
   else: _=cli_aux.query_error(query,msg,false)
@@ -108,7 +122,6 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
  defer ctx.sp.rewind(mark)
  use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
  labels=map.str_new()
- use label = str.buf_new()
  if json: out.push("{\"ok\":true,\"functions\":[")
  first = true
  for i..sm.fns.len:
@@ -118,21 +131,20 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
   if f.decl == 0 && !f.is_test && drop_plan.is_helper(sm, i): continue
   path = ctx.files[f.file].path
   if decl == 0 && !roots.has(path): continue
-  label.clear()
-  if id!=NO: label.push(query)
-  else: _name(sm,&f,&label,&labels)
+  if id==NO { label.clear(); _name(sm,&f,&label,&labels) }
   _ = dfs.estimate(sm, costs, i)
   c = &costs[i]
   if json:
    if !first: out.push_byte(',')
    _json_header(&f, path, label.as_str(), out)
-   first = false
   else:
    out.push(f"{path}:{f.line} ")
    if f.is_test { out.push("test "); sigs.push_jstr(out, label.as_str()) }
    else: out.push(label.as_str())
+  first = false
   push_metrics(&ctx.sp,&f,c,json,out)
   push_return(sm,f.ret,f.is_mono && f.decl!=0,json,out)
   out.push_byte(if json: '}' else: '\n')
  if json: out.push("]}\n")
+ elif decl!=0 && first: out.push(f"no checked specializations for {query}. Include a caller file.\n")
  true

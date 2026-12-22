@@ -12,7 +12,7 @@ Reach.close() uses alloc:
  ca_live.close()
 
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect bool
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -20,7 +20,9 @@ _is_std(ctx *Ctx, mi uint) bool:
  fi < ctx.files.len && (str.starts_with(ctx.files[fi].path, "std/") || str.contains(ctx.files[fi].path, "/std/"))
 
 _mark_fn(w *Walk, fid uint):
- if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
+ if fid >= w.fn_live.len:
+  if w.limit != 0 && fid >= w.limit && fid < w.sm.fns.len: w.limit = 0
+ elif !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
 
 _mark_glob(w *Walk, gi uint):
  if w.for_impact { _mark_fn(w, w.sm.fns.len + gi); return }
@@ -31,24 +33,24 @@ _mark_glob(w *Walk, gi uint):
 walk_global(w *Walk, gi uint) uses alloc: _walk_e(w, w.sm.globals[gi].val)
 
 /// Conservatively true if `id` may execute a call or branch with side effects.
-_has_call(ctx const *Ctx, id uint) bool:
+pkg has_call(ctx const *Ctx, id uint) bool:
  if id == NO || id >= ctx.exprs.len: return false
  ex = ctx.exprs[id]; k = ex.kind
  if k in EK_CALL, EK_FSTR, EK_IF, EK_MATCH, EK_CATCH, EK_TRY, EK_TRUST: return true
- if k in EK_UNARY, EK_CAST: return _has_call(ctx, ex.b)
- if k == EK_BINARY: return _has_call(ctx, ex.b) || _has_call(ctx, ex.c)
- if k in EK_INDEX, EK_COALESCE: return _has_call(ctx, ex.a) || _has_call(ctx, ex.b)
- if k in EK_ADDROF, EK_DEREF, EK_FIELD: return _has_call(ctx, ex.a)
- if k == EK_SLICE: return _has_call(ctx, ex.a) || _has_call(ctx, ex.b) || _has_call(ctx, ex.c)
+ if k in EK_UNARY, EK_CAST: return has_call(ctx, ex.b)
+ if k == EK_BINARY: return has_call(ctx, ex.b) || has_call(ctx, ex.c)
+ if k in EK_INDEX, EK_COALESCE: return has_call(ctx, ex.a) || has_call(ctx, ex.b)
+ if k in EK_ADDROF, EK_DEREF, EK_FIELD: return has_call(ctx, ex.a)
+ if k == EK_SLICE: return has_call(ctx, ex.a) || has_call(ctx, ex.b) || has_call(ctx, ex.c)
  if k in EK_CHAINED, EK_ARRAY:
-  for i..ex.b { if _has_call(ctx, ctx.ids[ex.a + i]): return true }
+  for i..ex.b { if has_call(ctx, ctx.ids[ex.a + i]): return true }
   return false
  if k == EK_IN:
-  if _has_call(ctx, ex.a): return true
-  for i..ex.c { if _has_call(ctx, ctx.ids[ex.b + i]): return true }
+  if has_call(ctx, ex.a): return true
+  for i..ex.c { if has_call(ctx, ctx.ids[ex.b + i]): return true }
   return false
  if k == EK_STRUCT:
-  for i..ex.c { if _has_call(ctx, ctx.lfields[ex.b + i].val): return true }
+  for i..ex.c { if has_call(ctx, ctx.lfields[ex.b + i].val): return true }
  false
 
 _walk_if(w *Walk, id uint):
@@ -107,7 +109,9 @@ _walk_e(w *Walk, id uint):
    else:
     c=&sm.einfo[ex.a]
     if c.rk==RK_BUILTIN: w.indirect=c.r1==BI_TH_SPAWN
-    elif c.rk in RK_LOCAL,RK_FIELD: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
+    elif c.rk in RK_LOCAL,RK_FIELD,RK_CAPTURE:
+     if c.ty!=NO && sm.tys[c.ty].kind==K_CLOSURE: w.scoped=true
+     else: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
     else: w.indirect=!(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
   _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val)
  elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
@@ -125,7 +129,7 @@ _walk_e(w *Walk, id uint):
 
 startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
- id!=NO && _has_call(sm.ctx,id)
+ id!=NO && has_call(sm.ctx,id)
 
 _run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
@@ -154,6 +158,15 @@ walk_fn(w *Walk, fid uint) uses alloc:
  for i..f.ens_n: _walk_e(w, ctx.ids[f.ens_s + i])
  _walk_ss(w, f.body_s, f.body_n)
  if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
+
+// An edit may drop the last use of a specialization or move its creation before another one.
+pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
+ if limit >= sm.fns.len: return true
+ empty = Reach{}
+ out = vec.new<uint>()
+ w = Walk{=sm fn_live=&empty.fn_live glob_live=&empty.glob_live ca_live=&empty.ca_live wl=&out for_impact=true limit=limit}
+ walk_fn(&w, fid)
+ w.limit != 0
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
 compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:

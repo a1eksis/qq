@@ -122,20 +122,6 @@ impl Checker<'_> {
             self.cursor_row(ty) && !sum.is_owning_ty(&self.types, ty))
     }
 
-    pub(super) fn cursor_row(&self, elem: TyId) -> bool { self.flat_fields(elem, true, true) }
-
-    fn flat_record(&self, elem: TyId, strings: bool) -> bool { self.flat_fields(elem, strings, !strings) }
-
-    fn flat_fields(&self, elem: TyId, strings: bool, plain_enums: bool) -> bool {
-        if elem == NO_TY { return false; }
-        let Ty::Struct(sid) = *self.types.get(elem) else { return false };
-        self.types.structs[sid.0 as usize].fields.iter().all(|f|
-            f.ty != NO_TY && (matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
-                || (strings && f.ty == self.types.str_)
-                || (plain_enums && matches!(self.types.get(f.ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))
-        )
-    }
-
     pub(super) fn has_indexed_views(&self, sid: StructId) -> bool {
         self.types.structs[sid.0 as usize].fields.iter().any(|f| {
             f.ty != NO_TY && self.vec_buf_elem(f.ty).is_some_and(|(_, _, elem)| {
@@ -404,6 +390,13 @@ impl Checker<'_> {
             value = *base;
         }
         if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }
+        // Copying a token's string field keeps the checked cursor view.
+        if let Expr::Field { base, .. } = arena.get_expr(value).0
+            && self.expr_ty[value.0 as usize] == self.types.str_
+            && let Some(ExprRes::Local(n)) = self.expr_res.get(base)
+            && self.cursor_row(self.expr_ty[base.0 as usize])
+            && let Some(v) = sc.lookup(n)
+        { return st.fields.get(&(v, root)).copied().filter(|&f| f == cursor::VIEW); }
         let view = self.storage_view(arena, sum, value);
         if view.is_none() && self.cursor_view(arena, value, root, sum, sc) { return Some(cursor::VIEW); }
         let base = match arena.get_expr(value).0 {

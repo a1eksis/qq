@@ -3,7 +3,7 @@
 use super::collect::Checker;
 use super::fx::NO_TY;
 use super::safety_sum::SafetySummaries;
-use super::safety_util::{indirect_target, match_is_exhaustive, peel_casts};
+use super::safety_util::{indirect_target, match_is_exhaustive, peel_casts, target_first};
 use super::*;
 
 impl Checker<'_> {
@@ -146,16 +146,16 @@ impl<'a> Proof<'a, '_> {
                     self.bind(name, value.map_or(0, |e| self.root(e)));
                 }
                 Stmt::Unpack { names, value, .. } => { self.expr(*value); for n in names { self.bind(n, 0); } }
-                Stmt::Assign { target, op, value } if matches!(indirect_target(self.arena, *target), Some(Expr::Index { .. })) => {
+                Stmt::Assign { target, op, value } if target_first(self.arena, indirect_target(self.arena, *target)) => {
                     self.expr(*target);
-                    let indexed = self.closed;
+                    let reserved = self.closed;
                     self.expr(*value);
-                    if *op == AssignOp::QQ { self.closed = indexed; }
+                    if *op == AssignOp::QQ { self.closed = reserved; }
                 }
                 Stmt::Assign { target, op, value } => {
                     let before = self.closed;
                     self.expr(*value);
-                    // A non-indexed pointer store can still evaluate the RHS first.
+                    // A plain pointer store can still evaluate the RHS first.
                     let rhs = if *op == AssignOp::QQ { 0 } else { self.closed };
                     self.closed = before;
                     match self.arena.get_expr(*target).0 {

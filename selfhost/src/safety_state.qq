@@ -53,7 +53,7 @@ struct SCtx:
  seen_owned Vec<byte>
  cp_strs Vec<str>
  cp_map map.StrMap
- esc_ret, in_trust, fn_has_mem, skip_send, warn_leaks, names_built, has_rd bool
+ esc_ret, in_trust, fn_has_mem, skip_send, warn_leaks, names_built, has_rd, reserving bool
  loops Vec<LoopEdges>
  iter_own Vec<safety_index.IterRoot>; match_own Vec<Payload>; idx_own Vec<IndexRoot>
  cleanups Vec<Cleanup>
@@ -77,12 +77,6 @@ struct SCtx:
 own_new() OwnPair: OwnPair{b=vec.new<uint>() a=vec.new<uint>()}
 OwnPair.close() uses alloc { b.close(); a.close() }
 RetSnap.close() uses alloc { own.close(); vids.close() }
-
-own_clone(o *OwnPair) OwnPair uses alloc:
- r = OwnPair{b=vec.with_cap<uint>(o.b.len) a=vec.with_cap<uint>(o.a.len)}
- for i..o.b.len: r.b.push(o.b[i])
- for i..o.a.len: r.a.push(o.a[i])
- r
 
 state_new(nloc uint) State uses alloc:
  State{flags=vec.zeros<byte>(nloc) live=vec.zeros<byte>(nloc) cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
@@ -172,13 +166,14 @@ loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
  elif !sc.loops[i].has_cont { nc = safety_defer.state_take_clone(sc, st); safety_defer.move_empty(&sc.loops[i].cont,&nc); sc.loops[i].has_cont = true }
  else: _=state_union_chg(&sc.loops[i].cont, st)
 
+_binding_flags(fl byte,esc,pa bool) byte:
+ (fl & (~(FL_FLOW | FL_EDGED))) | (if esc: FL_ALIAS else: 0) | (if pa: FL_PAL else: 0)
+
 state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
  if vid >= st.flags.len: return
  safety_field.forget_storage(st,vid)
  fl = st.flags[vid]; had_e = (fl & FL_EDGED) != 0
- nf = fl & (~(FL_FLOW | FL_EDGED))
- if is_esc: nf = nf | FL_ALIAS
- if is_pa: nf = nf | FL_PAL
+ nf = _binding_flags(fl,is_esc,is_pa)
  if o.b.len > 0 || o.a.len > 0: nf = nf | FL_EDGED
  st.flags[vid] = nf
  if st.cpaths.len > 0:
@@ -214,7 +209,9 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
    break
  if no_own && !view:
   fl = st.flags[vid]
-  if (fl & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0 { nf = fl & (~FL_FLOW); if is_esc { nf = nf | FL_ALIAS }; if is_pa { nf = nf | FL_PAL }; st.flags[vid] = nf; return }
+  if (fl&FL_EDGED)==0 && st.cpaths.len==0 && st.inv_own.len==0:
+   st.flags[vid]=_binding_flags(fl,is_esc,is_pa)
+   return
   e = own_new(); state_bind_ref(st, vid, is_esc, is_pa, &e); return
  // Owner collection may recurse, but never starts a second binding.
  o = sc.tmp_own
@@ -339,16 +336,15 @@ invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit
 
 _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO,guard_vid uint=NO) uses alloc mem io:
  safety_field.forget_storage(st,own)
- safety_split.invalidate_records(sc,st,own,skip)
+ safety_split.invalidate_records(sc,st,own,skip,field)
  for i..sc.match_own.len:
   p=sc.match_own[i]
   if p.vid!=own: continue
   if p.readonly && sc.sm.seen_e114.has(key & ~(1<<30)): return
   msg=if p.readonly: "cannot move or mutate a borrowed owning payload" else: "cannot move or mutate an owning payload through an enum pointer"
   emit_e123(sc,key,fi,ln,col,msg); return
- if sc.idx_own.len > sc.idx_base && safety_index.index_conflict(sc,own,index):
-  nm = lname(sc, own); emit_e132(sc, key, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "cannot mutate '", nm, "' while computing an index or pointer offset") })
  if sc.iter_own.len>0: safety_index.check_iter_write(sc,own,index,via,key,fi,ln,col)
+ if sc.idx_own.len>sc.idx_base && reserve.conflict(sc,own,index,key,fi,ln,col): return
  sp = (own & SLICE_PARAM) != 0
  if sp && safety_index.copied_ptr(sc.sm, via): return
  raw = own & (~(SLICE_PARAM | ROW_TABLE))

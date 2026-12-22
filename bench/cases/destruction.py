@@ -11,6 +11,10 @@ has<T>() bool: T.has_close
 wipe<T>(p *T): drop_val(p)
 """
 
+_EFFECTS = _TRACE + """struct Raw: n uint
+Raw.close() uses mem: n+=1
+"""
+
 _OWNER = """struct Leaf: n uint
 Leaf.close() uses io: print_u(n)
 struct Box<T>: item T
@@ -118,13 +122,12 @@ main() uses state:
     ),
     Case(
         "m3b_field_only_effect", "cap", "check", "pass",
-        _TRACE + """struct Log: n uint
+        _EFFECTS + """struct Log: n uint
 Log.close() uses io: print_u(n)
-struct Raw: n uint
-Raw.close() uses mem: n+=1
 struct Pair: a Leaf, b Log
 struct RawPair: a Raw, b Log
 put(p Pair) Pair uses state { p.a=Leaf{3}; p }
+replace(x Raw) Raw { trust { x=Raw{7} }; x }
 trusted(p RawPair) RawPair:
  trust:
   p.a=Raw{3}
@@ -146,12 +149,12 @@ f() uses alloc:
     ),
     Case(
         "m3b_field_missing_effect", "cap", "check", "err:E105",
-        _TRACE + """struct Pair: a,b Leaf
+        _EFFECTS + """struct Pair: a,b Leaf
 put(p Pair) Pair { p.b=Leaf{3}; p }
-struct Raw: n uint
-Raw.close() uses mem: n+=1
-outside() { trust { x=Raw{1} }; y=Raw{2} }
-""", min_count=2, must_contain=("outside", "mem"), selfhost_strict=True,
+outside() { trust { x=Raw{1} }; x=Raw{2} }
+mixed(x Raw) Raw { trust { x=Raw{2} }; x=Raw{3}; trust { x=Raw{4} }; x }
+outer() { x=Raw{1}; trust { return } }
+""", min_count=4, must_contain=("function 'put'", "state", "function 'outside'", "function 'mixed'", "function 'outer'", "mem"), selfhost_strict=True,
     ),
     Case(
         "m3a_override", "temporal", "run", "pass",

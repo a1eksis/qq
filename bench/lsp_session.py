@@ -267,7 +267,8 @@ def check_bindings(c):
 def check_signatures(c):
     line = ' puts(f"🦦 {add(calculate(c=2,a=3),4)}")'
     src = ("/// Add two numbers.\nadd(a,b uint) uint: a+b\n"
-           "calculate(a uint,b uint=3,c uint=4) uint: a*b+c\nmain() uses io alloc:\n")
+           "calculate(a uint,b uint=3,c uint=4) uint req b>0 ens ret==add(a/b,c): a/b+c\n"
+           "main() uses io alloc:\n")
     assert not c.edit("Open", src + line + "\n", 1)
 
     def signature(token, active):
@@ -279,6 +280,7 @@ def check_signatures(c):
     named = signature("c=2", 2)
     assert named == signature("a=3", 0) and named["label"].startswith("calculate("), named
     assert [p["label"] for p in named["parameters"]] == ["a uint", "b uint = 3", "c uint = 4"], named
+    assert named["label"].endswith(" req b > 0 ens ret == add((a / b), c)"), named
     outer = signature("4)", 1)
     assert outer["label"] == "add(a uint, b uint) uint" and outer["documentation"] == "Add two numbers.", outer
     assert c.at("signatureHelp", 4, units(line)) is None

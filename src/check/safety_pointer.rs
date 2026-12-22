@@ -1,12 +1,9 @@
-use super::{fx::{FxSet, NO_TY}, safety_sum::SafetySummaries};
-use super::collect::Checker;
-use super::safety_state::{SCtx, State, VarId};
+use super::{collect::Checker, fx::{FxSet, NO_TY}, safety_state::{SCtx, State, VarId}, safety_sum::SafetySummaries};
 use super::*;
 
 mod slots;
-
 // Inline layouts fit in 1 GiB. Mark subrecord addresses separately from pointer leaves.
-const ADDRESS: usize = 1 << 31;
+pub(super) const ADDRESS: usize = 1 << 31;
 // Only subrecord addresses need a path. Preserve it across copies and repeated projections.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Projection { off: usize, pub path: String }
@@ -98,7 +95,6 @@ impl Checker<'_> {
     }
 
     // Sum inline displacements only. Dereferencing a pointer starts another allocation.
-
     #[allow(clippy::too_many_arguments)]
     fn pointer_tail(&self, arena: &Arena, body: &[StmtId], sum: &SafetySummaries, sc: &SCtx, st: &State, call: Option<(ExprId, FnId)>, off: usize, out: &mut Vec<Place>) -> bool {
         if call.is_some() && body.len() != 1 { return false; }
@@ -164,9 +160,8 @@ impl Checker<'_> {
         let address = off >= ADDRESS;
         let mut view_leaf = false;
         let is_ptr = match *self.types.get(ty) {
-            Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => {
-                view_leaf = !address && !sum.is_owning_ty(&self.types, inner);
-                if view_leaf && !self.view_record_ptr(sum, id) { return true; }
+            Ty::Ptr { inner, .. } if self.alias_elem(ty) => {
+                view_leaf = !address && matches!(self.types.get(inner), Ty::Struct(_)) && !sum.is_owning_ty(&self.types, inner);
                 true
             }
             Ty::Iface(_) => true,
@@ -231,6 +226,10 @@ impl Checker<'_> {
             }
             _ if call.is_some() => return false,
             Expr::AddrOf(v) => {
+                if let Some(ExprRes::Local(name)) = self.expr_res.get(v) && let Some(root) = sc.lookup(name) {
+                    out.push((root, if address { ADDRESS } else { off }, None));
+                    return true;
+                }
                 let (base, _) = self.pointer_path(arena, *v);
                 for (root, k, mut via) in self.pointer_places(arena, *v, sum, sc, st) {
                     if base != *v {
@@ -240,7 +239,7 @@ impl Checker<'_> {
                 }
             }
             Expr::Index { .. } if is_ptr => self.slot_inputs(arena, id, sum, sc, st, off, out),
-            Expr::Field { .. } if address => {
+            Expr::Field { .. } | Expr::Deref(_) if address => {
                 for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
                     let pos = via.as_ref().map_or(0, |p| p.off);
                     out.push((owner, ADDRESS + pos, via));
@@ -253,7 +252,9 @@ impl Checker<'_> {
                     if st.pointers.is_empty() { return true; }
                     for (v, pos, _) in self.pointer_places(arena, id, sum, sc, st) {
                         for &(src, k, own, ref via) in &st.pointers {
-                            if v == src && (pos..pos + size).contains(&k) { out.push((own, off + (k - pos), via.clone())); }
+                            if v != src { continue; }
+                            if is_ptr && matches!(arena.get_expr(id).0, Expr::Deref(_)) && pos == 0 && k >= ADDRESS { out.push((own, off, via.clone())); }
+                            else if (pos..pos + size).contains(&k) { out.push((own, off + (k - pos), via.clone())); }
                         }
                     }
                 } else if base != id && self.is_ty(base, |t| matches!(t, Ty::Struct(_))) {
@@ -324,7 +325,7 @@ impl Checker<'_> {
         if ty == NO_TY { return; }
         if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(ty) { self.mark_inherited(arena, vid, value, sc, st); }
         let off = match *self.types.get(ty) {
-            Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Struct(_)) => ADDRESS,
+            Ty::Ptr { .. } if self.alias_elem(ty) => ADDRESS,
             Ty::Iface(_) => ADDRESS,
             Ty::Array { inner, .. } if self.alias_elem(inner) => 0,
             Ty::Slice { inner, .. } if self.alias_elem(inner) => {

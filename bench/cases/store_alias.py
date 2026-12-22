@@ -115,3 +115,65 @@ f() uses alloc:
          _PROJECTION + " s.text.len\n", selfhost_strict=True,
          must_contain=("invalidated by mutation of 'b'",)),
 ]
+
+
+def _outparam(name, decl, body, expected="err:E130"):
+    return Case("store_alias_outparam_" + name, "temporal", "check", expected,
+                decl + "\nmain() uses alloc io:\n " + body.replace("\n", "\n ") + "\n",
+                selfhost_strict=True)
+
+
+_SET_STR = "set(p *str,s str): *p=s"
+_BUF = 'b=str.repeat("A",32)\ns=""\n'
+_READ = "b.close()\nputs(s)"
+_WRAPPER = "struct Slot: text str\nstruct Out: p *Slot\nset(o *Out,s str): o.p.text=s"
+_WRAP_BODY = 'b=str.repeat("A",32)\nv=Slot{}\no=Out{p=&v}\n'
+
+CASES.extend([
+    _outparam("str", _SET_STR, _BUF + "p=&s\nset(p,b.as_str())\n" + _READ),
+    _outparam("bytes", "set(p *bytes,s bytes): *p=s",
+              'b=str.repeat("A",32)\ns bytes\np=&s\nset(p,b[..])\nb.close()\ns[0]=90'),
+    _outparam("slice", "set(p *[]uint,s []uint): *p=s",
+              "b=vec.zeros<uint>(4)\ns []uint\np=&s\nset(p,b[..])\nb.close()\ns[0]=42"),
+    _outparam("chain", _SET_STR, _BUF + "p=&s\nq=p\nset(q,b.as_str())\n" + _READ),
+    _outparam("field_address", "struct Slot: text str\n" + _SET_STR,
+              'b=str.repeat("A",32)\nv=Slot{}\np=&v.text\nset(p,b.as_str())\nb.close()\nputs(v.text)'),
+    _outparam("field_value", "struct Out: p *str\n" + _SET_STR,
+              _BUF + "o=Out{p=&s}\np=o.p\nset(p,b.as_str())\n" + _READ),
+    _outparam("array", _SET_STR, _BUF + "a=[&s]\np=a[0]\nset(p,b.as_str())\n" + _READ),
+    _outparam("vector", _SET_STR,
+              _BUF + "a=vec.new<*str>()\na.push(&s)\np=a[0]\nset(p,b.as_str())\n" + _READ),
+    _outparam("deref", _SET_STR, _BUF + "p=&s\nq=&p\nr=*q\nset(r,b.as_str())\n" + _READ),
+    _outparam("deref_actual", _SET_STR, _BUF + "p=&s\nq=&p\nset(*q,b.as_str())\n" + _READ),
+    _outparam("deref_destination", "set(p **str,s str): *(*p)=s",
+              _BUF + "p=&s\nq=&p\nset(q,b.as_str())\n" + _READ),
+    _outparam("join", _SET_STR,
+              _BUF + 't=""\np=if arg(1)=="s": &s else: &t\nset(p,b.as_str())\n' + _READ),
+    _outparam("rebind", _SET_STR,
+              _BUF + 't=""\np=&s\nset(p,b.as_str())\np=&t\n' + _READ),
+    _outparam("wrapper", _WRAPPER,
+              _WRAP_BODY + "set(&o,b.as_str())\ns=v.text\n" + _READ),
+    _outparam("wrapper_alias", _WRAPPER,
+              _WRAP_BODY + "p=&o\nset(p,b.as_str())\ns=v.text\n" + _READ),
+    _outparam("wrapper_nested", "struct Slot: text str\nstruct Out: p *Slot\n"
+              "struct Outer: p *Out\nset(o *Outer,s str): o.p.p.text=s",
+              _WRAP_BODY + "outer=Outer{p=&o}\np=&outer\nset(p,b.as_str())\ns=v.text\n" + _READ),
+    _outparam("serde", "import std/serde",
+              'b=str.repeat("\\\"AAAAAAAA\\\"",1)\ns=""\np=&s\n'
+              "serde.from_json_into(b.as_str(),p) !_ : return\n" + _READ),
+    _outparam("inline_control", _SET_STR, _BUF + "set(&s,b.as_str())\n" + _READ),
+    _outparam("pointer_control", _SET_STR,
+              _BUF + "p=&s\nset(p,b.as_str())\nb.close()\nputs(*p)"),
+    _outparam("live", _SET_STR,
+              _BUF + "p=&s\nset(p,b.as_str())\nputs(s)\nb.close()", "pass"),
+    _outparam("payload_not_target", _SET_STR,
+              'a=str.repeat("A",32)\nb=str.repeat("B",32)\ns=a.as_str()\np=&s\n'
+              "set(p,b.as_str())\nb.close()\nputs(a.as_str())", "pass"),
+    _outparam("unrelated", _SET_STR,
+              _BUF + 't="static"\np=&s\nset(p,b.as_str())\nb.close()\nputs(t)', "pass"),
+    _outparam("wrapper_payload_not_target", _WRAPPER,
+              'a=str.repeat("A",32)\nb=str.repeat("B",32)\nv=Slot{text=a.as_str()}\no=Out{p=&v}\np=&o\n'
+              "set(p,b.as_str())\nb.close()\nputs(a.as_str())", "pass"),
+    _outparam("read_only", "peek(p *str,s str): _=(*p).len+s.len",
+              _BUF + "p=&s\npeek(p,b.as_str())\n" + _READ, "pass"),
+])

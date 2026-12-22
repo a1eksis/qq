@@ -317,9 +317,25 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn retain_wrapper(&self, arena: &Arena, target: ExprId, own: &OwnerPair, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+        self.retain_wrapper_at(arena, (target, false), own, sum, sc, st);
+    }
+
+    fn retain_wrapper_at(&self, arena: &Arena, (target, addresses): (ExprId, bool), own: &OwnerPair, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
         if own.0.is_empty() && own.1.is_empty() { return; }
         let (mut through, mut roots) = (Vec::new(), Vec::new());
         self.collect_wrapper_targets(arena, target, sum, sc, st, &mut through, &mut roots);
+        // Follow stored pointer fields, never the pointee's payload lifetime edges.
+        // Collect before retaining so the new source cannot become a destination.
+        let mut i = 0;
+        while i < through.len() {
+            let v = through[i];
+            for &(src, k, owner, _) in &st.pointers {
+                if src == v && (addresses || k < super::super::safety_pointer::ADDRESS) && !st.inherited.contains(&(v, owner)) {
+                    Self::push_target(&mut through, owner);
+                }
+            }
+            i += 1;
+        }
         for &v in &through { Self::add_owners_other(st, v, own, None); }
         for &r in &roots {
             Self::add_owners_other(st, r, own, None);
@@ -340,12 +356,17 @@ impl Checker<'_> {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                 let pl = if matches!(self.types.get(pt), Ty::Slice { .. }) { Self::store_base(arena, pl) } else { pl };
                 let pvid = self.local_root_vid(arena, pl, sc);
-                let through = self.store_pointees(arena, a.value, pvid, sum, st);
-                let wrap_pl = pvid.is_none() && self.is_wrapper_target(self.expr_ty[pl.0 as usize]);
+                let through = self.store_pointees(arena, a.value, pvid, sum, sc, st);
+                let address_ty = match self.types.get(pt) {
+                    Ty::Ptr { inner, .. } if matches!(self.types.get(*inner), Ty::Ptr { .. }) => Some(*inner),
+                    _ => None,
+                };
+                let wrap_pl = self.is_wrapper_target(self.expr_ty[pl.0 as usize])
+                    || !through.is_empty() && matches!(self.types.get(pt), Ty::Ptr { inner, .. } if self.is_writable_field(*inner));
                 if let Some((rv, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
                     if rv_esc { self.taint_escape_arg(arena, pl, span, sum, sc, st); }
                     self.retain_through(arena, id, (pl, pvid, &through), (rv, &arg_owns[args.len()], None), sum, sc, st);
-                    if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[args.len()], sum, sc, st); }
+                    if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[rv.0 as usize])), &arg_owns[args.len()], sum, sc, st); }
                 }
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
@@ -364,7 +385,7 @@ impl Checker<'_> {
                             sc.lookup(name).filter(|v| st.borrows.get(v).is_none_or(|os| !os.contains(v)))
                         } else { None };
                         self.retain_through(arena, id, (pl, pvid, &through), (src, &arg_owns[j], skip), sum, sc, st);
-                        if wrap_pl { self.retain_wrapper(arena, pl, &arg_owns[j], sum, sc, st); }
+                        if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[src.0 as usize])), &arg_owns[j], sum, sc, st); }
                     }
                 }
             } else if self.is_wrapper_target(pt) {

@@ -192,19 +192,28 @@ retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) u
 
 // A join can select multiple records. A field selects only the addresses
 // stored at its own offset, never the other borrows of its container.
+store_pointees(sc *SCtx,st *State,actual,root uint) Vec<uint> uses alloc:
+ sm=sc.sm; out=vec.new<uint>()
+ ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]; k=sm.ctx.exprs[ptr].kind
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return out
+ if ei.rk==RK_LOCAL || k==EK_DEREF || (root==NO && k==EK_ADDROF):
+  use values=safety_pointer.pointer_values(sc,st,ptr)
+  for p in values:
+   if root!=NO || p.base>=sc.is_param.len || sc.is_param[p.base]==0: safety_util.push_u_uniq(&out,p.base)
+  return out
+ if root==NO || ei.rk!=RK_FIELD: return out
+ if sm.tys[sm.tys[ei.ty].a].kind==K_STRUCT && !safety_pointer.view_record_ptr(sc,ptr): return out
+ path=safety_pointer.pointer_path(sm,ptr); base=sm.einfo[path.base]
+ if base.rk!=RK_LOCAL || base.ty==NO || sm.tys[base.ty].kind!=K_STRUCT: return out
+ for p in st.pointers:
+  if p.src==root && p.field==path.off && p.own!=root: safety_util.push_u_uniq(&out,p.own)
+ out
+
 retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint,skip uint=NO) uses alloc mem io:
  sm=sc.sm; slot=NO
- use through=vec.new<uint>()
- if root!=NO && st.pointers.len>0 && (sc.c_obn[idx]>0 || sc.c_oan[idx]>0):
-  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
-  if ei.rk==RK_LOCAL && ei.ty!=NO && sm.is_ptr(ei.ty) && !sm.is_const_ptr(ei.ty):
-   slot=safety_pointer.PTR_ADDRESS
-  elif ei.rk==RK_FIELD && safety_pointer.view_record_ptr(sc,ptr):
-   path=safety_pointer.pointer_path(sm,ptr); base=sm.einfo[path.base]
-   if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT: slot=path.off
-  if slot!=NO:
-   for p in st.pointers:
-    if p.src==root && p.own!=root && p.field==slot && p.via.pid==0: through.push(p.own)
+ use through=store_pointees(sc,st,actual,root)
+ ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
+ if ei.rk==RK_FIELD: slot=0
  if through.len>0 && slot<safety_pointer.PTR_ADDRESS:
   for v in through: safety_pointee.add_flat_other(sc,st,v,idx,skip)
   safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)

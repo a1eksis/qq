@@ -618,4 +618,19 @@ main() uses io panic:
  mix(d[..],a[..],b[..])
  print_u(d[32] as uint)
 """, selfhost_strict=True),
+    Case("slice_header_snapshot", "arith", "run", "pass", """struct Block: data str
+mut calls uint
+read(s str) uint uses state:
+ calls++
+ s.len
+mutate(s str, v *Block) uint uses state:
+ // This field use disappears when the condition folds. The slice is still by value.
+ if false: calls = s.len
+ v.data = "q"
+ read(s)
+main() uses state panic:
+ v = Block{data="quality"}
+ n = mutate(v.data, &v)
+ assert(n == 7 && v.data == "q" && calls == 1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

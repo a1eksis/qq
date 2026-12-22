@@ -335,18 +335,21 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
  hint(view_layout.END);put(")")
 
+View.value_arm(st Stmt,stable bool) bool:
+ with tree
+ if st.kind==SK_EXPR: return !stable||!reach.has_call(tree,st.a)
+ st.kind==SK_IF&&!ifs[st.a].has_bind&&value_arms(ifs[st.a],stable)
+
 View.value_arms(b IfData,stable bool=false) bool:
  with tree
  if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
- yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
- if yes.kind!=SK_EXPR||no.kind!=SK_EXPR: return false
- if stable&&(reach.has_call(tree,b.cond)||reach.has_call(tree,yes.a)||reach.has_call(tree,no.a)): return false
+ if !value_arm(stmts[ids[b.th_s]],stable)||!value_arm(stmts[ids[b.eb_s]],stable)||stable&&reach.has_call(tree,b.cond): return false
  for i..b.el_n:
   alt=elifs[b.el_s+i]
-  if alt.has_bind||alt.b_n!=1: return false
-  step=stmts[ids[alt.b_s]]
-  if step.kind!=SK_EXPR||stable&&(reach.has_call(tree,alt.cond)||reach.has_call(tree,step.a)): return false
+  if alt.has_bind||alt.b_n!=1||stable&&reach.has_call(tree,alt.cond)||!value_arm(stmts[ids[alt.b_s]],stable): return false
  true
+
+View.value_expr(st Stmt) uses alloc { with tree; if st.kind==SK_EXPR: expr(st.a) elif st.kind==SK_IF: inline_if(ifs[st.a]) else: raw=true }
 
 View.inline_if(b IfData) uses alloc:
  with tree
@@ -355,28 +358,22 @@ View.inline_if(b IfData) uses alloc:
   if alt.kind==SK_EXPR:
    if lang==JS {expr(b.cond,3);put(" ?? ");expr(alt.a,3);return}
    fallback=exprs[alt.a]
-   if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0:
-    put("unwrap_or_trap(");expr(b.cond);put(")");return
-  if alt.kind==SK_FAIL:
-   put("require_some(");expr(b.cond);put(", ");put(alt.s);put(")");return
+   if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0 {put("unwrap_or_trap(");expr(b.cond);put(")");return}
+  if alt.kind==SK_FAIL {put("require_some(");expr(b.cond);put(", ");put(alt.s);put(")");return}
   if alt.kind==SK_RETURN&&alt.a==NO {put("unwrap_or_return(");expr(b.cond);put(")");return}
  if !value_arms(b) {raw=true;return}
- no=stmts[ids[b.eb_s]]
- cond=b.cond;body=b.th_s
+ no=stmts[ids[b.eb_s]];cond=b.cond;body=b.th_s
  if lang==PY&&view_py.extremum(self,b): return
  if lang==GO&&view_go.choose(self,b): return
  if lang==GO: put("func() auto { ")
  if lang==PY: hint(view_layout.CONDITION)
  for i..b.el_n+1:
-  if i>0:
-   part=elifs[b.el_s+i-1]
-   cond=part.cond;body=part.b_s
+  if i>0 {part=elifs[b.el_s+i-1];cond=part.cond;body=part.b_s}
   yes=stmts[ids[body]]
-  if lang==PY:
-   expr(yes.a,1);hint(view_layout.LOGIC);put(" if ");expr(cond,1);hint(view_layout.LOGIC);put(" else ")
-  elif lang==JS {expr(cond,1);put(" ? ");expr(yes.a);put(" : ")}
-  else {put("if ");expr(cond);put(" { return ");expr(yes.a);put(" }; ")}
- if lang==GO {put("return ");expr(no.a);put(" }()")} else: expr(no.a)
+  if lang==PY {value_expr(yes);hint(view_layout.LOGIC);put(" if ");expr(cond,1);hint(view_layout.LOGIC);put(" else ")}
+  elif lang==JS {expr(cond,1);put(" ? ");value_expr(yes);put(" : ")}
+  else {put("if ");expr(cond);put(" { return ");value_expr(yes);put(" }; ")}
+ if lang==GO {put("return ");value_expr(no);put(" }()")} else: value_expr(no)
  if lang==PY: hint(view_layout.END)
 
 View._recover(e Expr):

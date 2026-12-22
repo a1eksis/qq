@@ -68,6 +68,8 @@ python3 bench/agent_cost/jsonl/replay.py --control | node bench/agent_cost/score
 
 The first command counts submitted source, including the Rust manifest. It excludes generated files and prompt or tool text. The second uses Git to replay a synthetic repair in a temporary copy. It requires exactly two wrong answers from skipping accepted zero-cost records, then all six correct after the patch. Both record an acceptance identity derived from the replay script and task specification. Their retry budgets are zero and one respectively. Keep this control separate from submissions. One task cannot establish a language ranking.
 
+An exploratory blind-pilot source history for this task is recorded in [pilots/20261222_jsonl.jsonl](agent_cost/pilots/20261222_jsonl.jsonl) and summarized in [friction.md](agent_cost/friction.md). It includes failed submissions and counts source-attempt tokens only. Prompt, tool and compiler-feedback tokens are incomplete, so it does not measure full interaction cost.
+
 ## Performance
 
 ```sh

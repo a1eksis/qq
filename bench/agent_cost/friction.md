@@ -2,6 +2,20 @@
 
 Inspired by ilo’s `JOURNEY.md`, the v0.7.4 survey covered 142 compiler files, 43 standard library modules and the [agent tasks](tasks/). Token costs refer to the cited revisions and use `o200k_base` and `cl100k_base` from `js-tiktoken 1.0.21`. A fix covers the recorded example. The linked fixtures show the limits in this checkout.
 
+## Blind Pilot: JSON Lines Aggregation
+
+Five isolated source histories used the same [JSON Lines task](jsonl/task.txt). Rust, Go, Python and the preserved qq solution passed the same six-case [replay](jsonl/replay.py). A fresh qq pilot used all three allowed submissions without producing compilable source. The [scored attempt record](pilots/20261222_jsonl.jsonl) keeps each source submission and uses `score.cjs` with `o200k_base` and `cl100k_base`.
+
+| Pilot | Source attempts | Outcome | Source tokens (`o200k` / `cl100k`) |
+| --- | ---: | --- | ---: |
+| Preserved qq | 3 | 6/6 verified | 486 / 486 |
+| Fresh qq | 3 | No compilable submission | 506 / 506 |
+| Rust | 1 | 6/6 verified | 226 / 227 |
+| Go | 1 | 6/6 verified | 200 / 199 |
+| Python | 1 | 6/6 verified | 90 / 90 |
+
+These are source-attempt tokens only. The Rust count includes its required `Cargo.toml`. The task prompt, tool queries, compiler diagnostics and other input text are not included, so the table does not measure full interaction cost. The preserved qq run included library discovery and two compiler-feedback repairs. The other language pilots each submitted once. This single task records these pilot outcomes and does not establish a general language advantage.
+
 ## Priorities for new reports
 
 - **P0 · Ownership after a refactor.** Compare a [direct call and a local callback](../cases/callbacks.py) or an [inline loop and an extracted helper](../cases/iteration.py). Record the last valid use and the first invalidating operation.

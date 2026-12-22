@@ -75,31 +75,36 @@ sha256_hex(data const *byte,n uint,out *byte) uses mem { dig byte[32]; sha256(da
 /// Returns an owned 64-byte lowercase hex SHA-256 digest of `s`.
 sha256_hex_buf(s str) str.Buf uses alloc { dig byte[32]; _sha256_into(s,dig[..]); b=str.buf_with_cap(64); encoding.hex_encode_into(dig[..] as str,&b); b }
 
-/// Computes the 32-byte RFC 2104 HMAC-SHA256 tag into `out[0..32]` (zero heap alloc).
-hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem req mlen<=0x1fff_ffff_ffff_ffbf:
+_hmac_sha256_into(key,msg str,out []byte):
+ if out.len<32||msg.len>0x1fff_ffff_ffff_ffbf: return
  kbuf u64[8]; blk u64[8]; h u32[8]=_SHA256_IV
  ip=0x3636_3636_3636_3636; xr=0x6a6a_6a6a_6a6a_6a6a
- if klen==32:
-  kbuf[0]=_u64_le(key,0)^ip; kbuf[1]=_u64_le(key,8)^ip; kbuf[2]=_u64_le(key,16)^ip; kbuf[3]=_u64_le(key,24)^ip
+ if key.len==32:
+  kbuf[0]=_load_u64_le(key,0)^ip; kbuf[1]=_load_u64_le(key,8)^ip; kbuf[2]=_load_u64_le(key,16)^ip; kbuf[3]=_load_u64_le(key,24)^ip
   kbuf[4]=ip; kbuf[5]=ip; kbuf[6]=ip; kbuf[7]=ip
- elif klen>64:
-  kd byte[32]; sha256(key,klen,kd.ptr)
-  kbuf[0]=_u64_le(kd.ptr,0)^ip; kbuf[1]=_u64_le(kd.ptr,8)^ip; kbuf[2]=_u64_le(kd.ptr,16)^ip; kbuf[3]=_u64_le(kd.ptr,24)^ip
+ elif key.len>64:
+  kd byte[32]; _sha256_into(key,kd[..]); ks=kd[..] as str
+  kbuf[0]=_load_u64_le(ks,0)^ip; kbuf[1]=_load_u64_le(ks,8)^ip; kbuf[2]=_load_u64_le(ks,16)^ip; kbuf[3]=_load_u64_le(ks,24)^ip
   kbuf[4]=ip; kbuf[5]=ip; kbuf[6]=ip; kbuf[7]=ip
-  ct_zero(kd.ptr,32)
+  ct_zero_slice(kd[..])
  else:
-  if klen>0: memcpy(kbuf.ptr as *byte,key,klen)
-  kbuf[0]^=ip; kbuf[1]^=ip; kbuf[2]^=ip; kbuf[3]^=ip; kbuf[4]^=ip; kbuf[5]^=ip; kbuf[6]^=ip; kbuf[7]^=ip
- sha256_block(h.ptr,kbuf.ptr as const *byte)
- i=0
- while mlen-i>=64 { sha256_block(h.ptr,(msg as uint+i) as const *byte); i+=64 }
- rem=mlen-i
+  k=0; while key.len-k>=8 { kbuf[k>>3]=_load_u64_le(key,k); k+=8 }
+  sh=0; w=0
+  while k<key.len { w|=(key[k] as uint)<<sh; sh+=8; k++ }
+  if sh>0: kbuf[key.len>>3]=w
+  for j..8: kbuf[j]^=ip
+ _=_sha256_blocks(&h,"",&kbuf)
+ i=_sha256_blocks(&h,msg)
+ rem=msg.len-i
  if rem==0: blk[0]=0x80
  else:
-  bpb=blk.ptr as *byte; memcpy(bpb,(msg as uint+i) as const *byte,rem); bpb[rem]=0x80
-  if rem>=56 { sha256_block(h.ptr,blk.ptr as const *byte); blk[0]=0; blk[1]=0; blk[2]=0; blk[3]=0; blk[4]=0; blk[5]=0; blk[6]=0 }
- blk[7]=bswap64((mlen+64)<<3)
- sha256_block(h.ptr,blk.ptr as const *byte)
+  k=0; while rem-k>=8 { blk[k>>3]=_load_u64_le(msg,i+k); k+=8 }
+  sh=0; w=0
+  while k<rem { w|=(msg[i+k] as uint)<<sh; sh+=8; k++ }
+  blk[rem>>3]=w|(0x80<<sh)
+  if rem>=56 { _=_sha256_blocks(&h,"",&blk); blk[0]=0; blk[1]=0; blk[2]=0; blk[3]=0; blk[4]=0; blk[5]=0; blk[6]=0 }
+ blk[7]=bswap64((msg.len+64)<<3)
+ _=_sha256_blocks(&h,"",&blk)
  // Outer hash is always 64B opad + 32B inner = 96B (768 bits = 0x0300): direct 2-block compress.
  blk[0]=(bswap32(h[0]) as uint)|((bswap32(h[1]) as uint)<<32)
  blk[1]=(bswap32(h[2]) as uint)|((bswap32(h[3]) as uint)<<32)
@@ -107,22 +112,26 @@ hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses 
  blk[3]=(bswap32(h[6]) as uint)|((bswap32(h[7]) as uint)<<32)
  blk[4]=0x80; blk[5]=0; blk[6]=0; blk[7]=0x0003_0000_0000_0000
  kbuf[0]^=xr; kbuf[1]^=xr; kbuf[2]^=xr; kbuf[3]^=xr; kbuf[4]^=xr; kbuf[5]^=xr; kbuf[6]^=xr; kbuf[7]^=xr
- h=_SHA256_IV; sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
- for k..8 { v=h[k]; o=k<<2; out[o]=(v>>24) as byte; out[o+1]=(v>>16) as byte; out[o+2]=(v>>8) as byte; out[o+3]=v as byte }
- ct_zero(kbuf.ptr as *byte,64); ct_zero(blk.ptr as *byte,64); ct_zero(h.ptr as *byte,32)
+ h=_SHA256_IV; _=_sha256_blocks(&h,"",&kbuf); _=_sha256_blocks(&h,"",&blk)
+ _sha256_put(&h,out)
+ ct_zero_slice(kbuf[..]); ct_zero_slice(blk[..]); ct_zero_slice(h[..])
+
+/// Computes the 32-byte RFC 2104 HMAC-SHA256 tag into `out[0..32]` (zero heap alloc).
+hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses mem req mlen<=0x1fff_ffff_ffff_ffbf:
+ _hmac_sha256_into(if klen>0: key[..klen] as str else: "",if mlen>0: msg[..mlen] as str else: "",out[..32])
 
 /// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)`.
-hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(32); b.push(tag[..] as str); ct_zero_slice(tag[..]); b }
+hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_sha256_into(key,msg,tag[..]); b=str.buf_with_cap(32); b.push(tag[..] as str); ct_zero_slice(tag[..]); b }
 
 /// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag.
-hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(64); encoding.hex_encode_into(tag[..] as str,&b); ct_zero_slice(tag[..]); b }
+hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; _hmac_sha256_into(key,msg,tag[..]); b=str.buf_with_cap(64); encoding.hex_encode_into(tag[..] as str,&b); ct_zero_slice(tag[..]); b }
 
 /// RFC 5869 HKDF-SHA256 (extract + expand, zero heap alloc). Fails `badlen` if `out.len > 8160`.
 hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
  if out.len>8160: fail badlen
  if out.len==0: return
  prk byte[32]; pad u64[8]; hip u32[8]=_SHA256_IV; hop u32[8]=_SHA256_IV; t byte[32]; obuf byte[64]; ctr byte[1]
- trust { hmac_sha256(salt.ptr,salt.len,ikm.ptr,ikm.len,prk.ptr) }; ps=prk[..] as str
+ _hmac_sha256_into(salt,ikm,prk[..]); ps=prk[..] as str
  for i..4: pad[i]=_load_u64_le(ps,i<<3)
  for i..8: pad[i]^=0x3636_3636_3636_3636
  _=_sha256_blocks(&hip,"",&pad)

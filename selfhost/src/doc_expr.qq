@@ -1,8 +1,9 @@
 /// Source expressions in signature defaults, contracts and reading views.
 import ast.*
 
+// Keep postfix parsing independent of the base expression's spelling.
 _postfix_base(ctx const *Ctx, id, d uint, sb *Buf):
- wrap = id < ctx.exprs.len && ctx.exprs[id].kind == EK_DEREF
+ wrap = id < ctx.exprs.len && (ctx.exprs[id].kind in EK_DEREF, EK_ADDROF, EK_UNARY, EK_TRY, EK_GENERIC_REF)
  if wrap: sb.push_byte('(')
  write(ctx, id, d, sb)
  if wrap: sb.push_byte(')')
@@ -11,6 +12,12 @@ _op(sb *Buf, op uint):
  sb.push_byte(' ')
  sb.push(ast.binary_op(op))
  sb.push_byte(' ')
+
+_targs(ctx const *Ctx, s, n uint, sb *Buf):
+ if n == 0: return
+ sb.push_byte('<')
+ for i..n { if i > 0: sb.push(", "); sigs.fmt_te_to(ctx, ctx.ids[s + i], sb) }
+ sb.push_byte('>')
 
 pkg write(ctx const *Ctx, id, d uint, sb *Buf) uses alloc:
  if id == NO || id >= ctx.exprs.len || d > 16 { sb.push("..."); return }
@@ -23,14 +30,27 @@ pkg write(ctx const *Ctx, id, d uint, sb *Buf) uses alloc:
  elif k == EK_NONE: sb.push("none")
  elif k == EK_IDENT: sb.push(ex.s)
  elif k == EK_DOTIDENT { sb.push_byte('.'); sb.push(ex.s) }
- elif k == EK_DEREF { sb.push_byte('*'); write(ctx, ex.a, d + 1, sb) }
- elif k == EK_STRUCT && ex.flag && ex.a == NO:
-  sb.push_byte('(')
+ elif k in EK_DEREF, EK_ADDROF:
+  wrap = k == EK_ADDROF && ex.a < ctx.exprs.len && ctx.exprs[ex.a].kind == EK_ADDROF
+  sb.push_byte(if k == EK_DEREF: '*' else: '&')
+  if wrap: sb.push_byte('(')
+  write(ctx, ex.a, d + 1, sb)
+  if wrap: sb.push_byte(')')
+ elif k == EK_STRUCT:
+  tuple = ex.flag && ex.a == NO
+  if ex.a != NO: sigs.fmt_te_to(ctx, ex.a, sb)
+  sb.push_byte(if tuple: '(' else: '{')
   for i..ex.c:
    if i > 0: sb.push(", ")
-   write(ctx, ctx.lfields[ex.b + i].val, d + 1, sb)
-  if ex.c == 1: sb.push_byte(',')
-  sb.push_byte(')')
+   f = ctx.lfields[ex.b + i]
+   if f.has_name { sb.push(f.name); sb.push_byte('=') }
+   write(ctx, f.val, d + 1, sb)
+  if tuple && ex.c == 1: sb.push_byte(',')
+  sb.push_byte(if tuple: ')' else: '}')
+ elif k == EK_ARRAY:
+  sb.push_byte('[')
+  for i..ex.b { if i > 0: sb.push(", "); write(ctx, ctx.ids[ex.a + i], d + 1, sb) }
+  sb.push_byte(']')
  elif k == EK_UNARY:
   // Adjacent minus signs form the decrement token.
   wrap = ex.a == UO_NEG && ex.b < ctx.exprs.len && ctx.exprs[ex.b].kind == EK_UNARY && ctx.exprs[ex.b].a == UO_NEG
@@ -44,13 +64,23 @@ pkg write(ctx const *Ctx, id, d uint, sb *Buf) uses alloc:
   write(ctx, ex.c, d + 1, sb)
   if d>0: sb.push_byte(')')
  elif k == EK_GENERIC_REF:
-  write(ctx,ex.a,d+1,sb); sb.push_byte('<')
-  for i..ex.c { if i>0: sb.push(", "); sigs.fmt_te_to(ctx,ctx.ids[ex.b+i],sb) }
-  sb.push_byte('>')
+  _postfix_base(ctx, ex.a, d + 1, sb); _targs(ctx, ex.b, ex.c, sb)
  elif k == EK_CHAINED:
+  if d > 0: sb.push_byte('(')
   for i..ex.b:
    if i > 0: _op(sb, ctx.ids[ex.c + i - 1])
    write(ctx, ctx.ids[ex.a + i], d + 1, sb)
+  if d > 0: sb.push_byte(')')
+ elif k == EK_IN:
+  if d > 0: sb.push_byte('(')
+  write(ctx, ex.a, d + 1, sb); sb.push(" in (")
+  for i..ex.c { if i > 0: sb.push(", "); write(ctx, ctx.ids[ex.b + i], d + 1, sb) }
+  sb.push_byte(')')
+  if d > 0: sb.push_byte(')')
+ elif k == EK_COALESCE:
+  if d > 0: sb.push_byte('(')
+  write(ctx, ex.a, d + 1, sb); sb.push(" ?? "); write(ctx, ex.b, d + 1, sb)
+  if d > 0: sb.push_byte(')')
  elif k == EK_CAST { sb.push_byte('('); write(ctx, ex.b, d + 1, sb); sb.push(" as "); sigs.fmt_te_to(ctx, ex.a, sb); sb.push_byte(')') }
  elif k == EK_FIELD:
   _postfix_base(ctx, ex.a, d + 1, sb)
@@ -58,6 +88,7 @@ pkg write(ctx const *Ctx, id, d uint, sb *Buf) uses alloc:
   sb.push(ex.s)
  elif k == EK_CALL:
   _postfix_base(ctx, ex.a, d + 1, sb)
+  _targs(ctx, ex.b, ex.c, sb)
   sb.push_byte('(')
   for i..ctx.explicit_args(&ex):
    if i>0: sb.push(", ")
@@ -65,9 +96,13 @@ pkg write(ctx const *Ctx, id, d uint, sb *Buf) uses alloc:
    if arg.has_name { sb.push(arg.name); sb.push_byte('=') }
    write(ctx,arg.val,d+1,sb)
   sb.push_byte(')')
- elif k == EK_INDEX:
+ elif k in EK_INDEX, EK_SLICE:
   _postfix_base(ctx, ex.a, d + 1, sb)
-  sb.push_byte('[')
-  write(ctx, ex.b, d + 1, sb)
+  sb.push(if ex.flag: "?[" else: "[")
+  if ex.b != NO: write(ctx, ex.b, d + 1, sb)
+  if k == EK_SLICE:
+   sb.push("..")
+   if ex.c != NO: write(ctx, ex.c, d + 1, sb)
   sb.push_byte(']')
+ elif k == EK_TRY { _postfix_base(ctx, ex.a, d + 1, sb); sb.push_byte('?') }
  else: sb.push("...")

@@ -31,6 +31,8 @@ exports.checkReader = async function (bytes) {
     assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
     const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')
     assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
+    const nestedChoice = project('f(x uint,bp uint) uint:\n bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }\n bp')
+    assert.match(nestedChoice, style === 1 ? /bp \+= .* if .* else / : style === 2 ? /bp \+= .*\?/ : /bp \+= func\(\) auto/)
     const indexed = project('pick(i *uint) bool { *i=1; true }\nf():\n data uint[2]\n i=0\n data[i]=if pick(&i): 7 else: 9')
     assert.match(indexed, [/ref\(data\[i\]\).*pick\(/s, /data\[i\] = pick\(/, /&data\[i\]; pick\(/][style - 1])
     const store = project('store(p *uint, pair ?(uint,uint)) uses mem:\n i,n=pair else return\n result2=n+1\n *(p+i*uint.size)=result2')

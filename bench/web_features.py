@@ -55,6 +55,7 @@ alpha() bool uses io:
  web.gl_init(e, true) && !web.gl_init(e) && web.gl_blit_rgba(e, px[..], 1, 1)
 try_2d() bool uses io state: web.canvas_ctx(cv, 99, 77).valid()
 sound() bool uses io: web.tone(440, 25, 0.2)
+tone(hz, ms f64) bool uses io: web.tone(hz, ms)
 stop() uses io: web.stop_tones()
 lock() bool uses io state: web.pointer_lock(cv)
 locked() bool uses io state: web.pointer_locked(cv)
@@ -77,7 +78,7 @@ main() uses io state:
  web.on_motion(cv, motion)
 """
 EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motion_count", "dx", "dy",
-           "copy_ok", "copy_called", "frame", "alpha", "try_2d", "sound", "stop", "lock", "locked", "unlock", "copy", "download"]
+           "copy_ok", "copy_called", "frame", "alpha", "try_2d", "sound", "tone", "stop", "lock", "locked", "unlock", "copy", "download"]
 
 
 def check_pruning(qq: Path, root: Path, env: dict) -> None:
@@ -133,6 +134,15 @@ main() {}
 """)
     p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert p.returncode != 0 and p.stderr.count("E105") == 2, p.stderr
+    source.write_text("""import std/webgl
+struct Vertex: x, y f32
+main() uses io:
+ vertices Vertex[3]
+ webgl.Context{}.buffer_data(0, vertices[..], 0)
+""")
+    for mode in ([], ["--release"]):
+        p = subprocess.run([qq, "run", "-t", "web", *mode, source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+        assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
 def main() -> None:

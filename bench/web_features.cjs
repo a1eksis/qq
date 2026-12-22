@@ -290,6 +290,8 @@ async function main() {
       };
       delete qq.state.audio;
       const first = api.sound(), second = api.sound(); await new Promise(r => setTimeout(r));
+      if (api.tone(23999.9999, 25) || api.tone(Number.MIN_VALUE, 25) || api.tone(440, 1000/a.sampleRate))
+        throw Error('accepted an unrepresentable frequency or a one-sample tone');
       if (!api.sound()) throw Error('second note failed');
       await new Promise(r => setTimeout(r));
       globalThis.AudioContext = Original;

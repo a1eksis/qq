@@ -214,12 +214,19 @@ Context.vertex_attrib4fv(index word, values const []f32) uses io: trust { host.v
 Context.vertex_attrib_pointer(index word, size i32, kind word, normalized bool, stride i32, offset word) uses io: trust { host.vertex_attrib_pointer(id,index,size,kind,normalized,stride,offset) }
 Context.viewport(x, y, width, height i32) uses io: trust { host.viewport(id,x,y,width,height) }
 Context.buffer_data_size(target, size, usage word) uses io: trust { host.buffer_data_size(id,target,size,usage) }
+
+// Keep padding, pointers and owning values out of GPU transfers.
+_buffer_bytes<T>(n uint) word:
+ assert(T.is_int || T.is_float)
+ assert(n <= 0xffff_ffff / T.size)
+ (n * T.size) as word
+
+/// Upload integer or floating-point elements. Other types trigger an assertion.
 Context.buffer_data<T>(target word, data const []T, usage word) uses io:
- if (T.is_int || T.is_float || T.kind == "uint") && data.len <= 0xffff_ffff / T.size:
-  trust { host.buffer_data(id,target,(data.ptr as uint) as word,(data.len * T.size) as word,usage) }
+ trust { host.buffer_data(id,target,(data.ptr as uint) as word,_buffer_bytes<T>(data.len),usage) }
+/// Update at a byte offset using integer or floating-point elements.
 Context.buffer_sub_data<T>(target, offset word, data const []T) uses io:
- if (T.is_int || T.is_float || T.kind == "uint") && data.len <= 0xffff_ffff / T.size:
-  trust { host.buffer_sub_data(id,target,offset,(data.ptr as uint) as word,(data.len * T.size) as word) }
+ trust { host.buffer_sub_data(id,target,offset,(data.ptr as uint) as word,_buffer_bytes<T>(data.len)) }
 Context.compressed_tex_image_2d_offset(target word, level i32, internal_format word, width, height, border, image_size i32, offset word) uses io: trust { host.compressed_tex_image_2d_offset(id,target,level,internal_format,width,height,border,image_size,offset) }
 Context.compressed_tex_image_2d(target word, level i32, internal_format word, width, height, border i32, data const []byte) uses io: trust { host.compressed_tex_image_2d(id,target,level,internal_format,width,height,border,(data.ptr as uint) as word,data.len as word) }
 Context.compressed_tex_sub_image_2d_offset(target word, level, xoffset, yoffset, width, height i32, format word, image_size i32, offset word) uses io: trust { host.compressed_tex_sub_image_2d_offset(id,target,level,xoffset,yoffset,width,height,format,image_size,offset) }
@@ -244,9 +251,9 @@ Context.uniform_matrix2fv(location Uniform, transpose bool, value const []f32) u
 Context.uniform_matrix3fv(location Uniform, transpose bool, value const []f32) uses io: trust { host.uniform_matrix3fv(id,location.id,transpose,(value.ptr as uint) as word,value.len as word) }
 Context.uniform_matrix4fv(location Uniform, transpose bool, value const []f32) uses io: trust { host.uniform_matrix4fv(id,location.id,transpose,(value.ptr as uint) as word,value.len as word) }
 Context.copy_buffer_sub_data(read_target, write_target, read_offset, write_offset, size word) uses io: trust { host.copy_buffer_sub_data(id,read_target,write_target,read_offset,write_offset,size) }
+/// Read from a byte offset into integer or floating-point elements.
 Context.get_buffer_sub_data<T>(target, src_byte_offset word, dst []T) uses io:
- if (T.is_int || T.is_float || T.kind == "uint") && dst.len <= 0xffff_ffff / T.size:
-  trust { host.get_buffer_sub_data(id,target,src_byte_offset,(dst.ptr as uint) as word,(dst.len * T.size) as word) }
+ trust { host.get_buffer_sub_data(id,target,src_byte_offset,(dst.ptr as uint) as word,_buffer_bytes<T>(dst.len)) }
 Context.blit_framebuffer(src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1 i32, mask, filter word) uses io: trust { host.blit_framebuffer(id,src_x0,src_y0,src_x1,src_y1,dst_x0,dst_y0,dst_x1,dst_y1,mask,filter) }
 Context.framebuffer_texture_layer(target, attachment word, texture Texture, level, layer i32) uses io: trust { host.framebuffer_texture_layer(id,target,attachment,texture.id,level,layer) }
 Context.invalidate_framebuffer(target word, attachments const []word) uses io: trust { host.invalidate_framebuffer(id,target,(attachments.ptr as uint) as word,attachments.len as word) }

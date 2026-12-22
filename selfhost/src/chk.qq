@@ -4,7 +4,20 @@ import ast.*; import safety_util.*; import tys.*
 struct ScopeVar: name str, ty, lid, depth uint, is_const, fits_int bool, origin, fn_init word
 struct WithVar: lid, sid, depth uint, is_ptr bool
 struct CgEdge: caller, next uint
-struct EffEdge: callee, next uint, in_trust, drop, literal_only bool
+struct EffEdge: callee, next uint, in_trust, by_type, literal_only bool
+
+struct Baseline:
+ sum safety_sum.SafetySum
+ cg_head, eff_head, any_m Vec<uint>
+ cg_edges Vec<CgEdge>
+ eff_edges Vec<EffEdge>
+ taken_fns, fn_scoped_pend Vec<byte>
+ has_chan, indirect_close, flow_failed, valid bool
+
+Baseline.clear():
+ safety_flow.clear_sum(&sum); cg_head.clear(); eff_head.clear(); any_m.clear()
+ cg_edges.clear(); eff_edges.clear(); taken_fns.clear(); fn_scoped_pend.clear()
+ has_chan = false; indirect_close = false; flow_failed = false; valid = false
 
 struct FnCtx:
  sm *Sema
@@ -15,7 +28,7 @@ struct FnCtx:
  next_lid, inf_ret, empty_return uint
  has_inf, inf_ret_ca, has_callbacks, value_return, flow_failed, indirect_close bool
  raised Vec<str>
- eff, decl_eff, drop_eff, loop_d uint
+ eff, decl_eff, type_eff, loop_d uint
  sole_write bool
  report, in_fp, old_sil, need_rep, loop_break, in_defer, in_trust, has_trust, has_arena_trust, called_extern, in_inf_ret_tail, discard_tail, in_probe, warn_leaks bool
  ret_lid, tail_mode uint // Peer inference and an enclosing handler follow the block result.
@@ -45,20 +58,20 @@ FnCtx.add_err(tg str) uses alloc:
 FnCtx.record_caller(callee uint) uses alloc:
  if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,false,false,true)
 
-FnCtx.record_call(callee uint,drop bool=false,site uint=NO) uses alloc:
- if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,in_trust,drop,site=site)
+FnCtx.record_call(callee uint,by_type bool=false,site uint=NO) uses alloc:
+ if in_fp && report && fn_id!=NO: call_graph.record_edge(self,fn_id,callee,in_trust,by_type,site=site)
 
 FnCtx._reset(fid, mi, rv, ss, sn uint, rep bool):
  fn_id = fid; module = mi; recv = rv; sub_s = ss; sub_n = sn; cap_s = 0; cap_n = 0
  scopes.len = 0; depth = 0; withs.len = 0
  next_lid = 0; inf_ret = T_VOID; has_inf = false; inf_ret_ca = false; value_return = false; discard_tail = false; tail_mode = 0
- raised.len = 0; eff = 0; drop_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
+ raised.len = 0; eff = 0; type_eff = 0; loop_d = 0; report = rep; need_rep = false; ret_lid = NO; empty_return = NO
  in_defer = false; in_trust = false; has_trust = false; has_arena_trust = false; called_extern = false; in_inf_ret_tail = false; in_probe = false; decl_eff = 0; sole_write = false
 
 check(ctx *Ctx) Sema uses alloc mem io: check_ex(ctx,false,false,false,0)
 check_ex(ctx *Ctx, warn_leaks, freestanding, has_sl bool, stack_limit uint) Sema uses alloc mem io { sm=sema_new(ctx); check_into(&sm,warn_leaks,freestanding,has_sl,stack_limit); sm }
 
-check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none) uses alloc mem io:
+check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?*ownership.Flows = none,base ?*Baseline = none) uses alloc mem io:
  coll.reg_mods(sm); dup = coll.reg_shells(sm); coll.resolve_aliases(sm)
  pending = layout.resolve(sm, dup[..])
  _=coll.step_types(sm, true); _=coll.step_mono_types(sm, true); ms0 = sm.structs.len; me0 = sm.enums.len
@@ -80,12 +93,18 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
   _recheck(&fc, &saw_diag, 0, any_mono)
   _=coll.step_mono_se(fc.sm, ms0, me0, true); fc.ms0 = fc.sm.structs.len; fc.me0 = fc.sm.enums.len; fc.warn_leaks = warn_leaks
   valid = layout.valid(fc.sm, pending)
+  hc = false
   if valid:
    nf0 = fc.sm.fns.len
    owned.materialize(fc.sm)
-   safety.check_safety_cg(&fc,0,nf0,true,flows)
-   drop_plan.finalize_implicit_drops(&fc)
-   if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows)
+   if b = base:
+    hc = safety.check_safety_cg(&fc,0,nf0,true,flows,false,&b.sum)
+    drop_plan.finalize_implicit_drops(&fc,&b.sum)
+    if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows,&b.sum)
+   else:
+    hc = safety.check_safety_cg(&fc,0,nf0,true,flows)
+    drop_plan.finalize_implicit_drops(&fc)
+    if fc.indirect_close: safety.verify_cleanup_inputs(&fc,flows)
    // Cleanup can add effects to callees of a global initializer.
    if fc.sm.ctx.errs==0 && fc.sm.drops.fn_cfs.len!=0:
     for gi..fc.sm.globals.len:
@@ -96,6 +115,15 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
   ccall.report_iface_effects(fc.sm)
   if valid:
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
+  if b = base:
+   b.flow_failed = fc.flow_failed
+   if valid && fc.sm.ctx.errs == 0 && !fc.flow_failed:
+    safety_flow.extend_helpers(fc.sm, &b.sum)
+    b.has_chan = hc; b.indirect_close = fc.indirect_close; b.valid = true
+    b.cg_head.clear(); b.cg_head.extend_slice(fc.cg_head[..])
+    b.eff_head.clear(); b.eff_head.extend_slice(fc.eff_head[..])
+    b.cg_edges.clear(); b.cg_edges.extend_slice(fc.cg_edges[..])
+    b.eff_edges.clear(); b.eff_edges.extend_slice(fc.eff_edges[..])
 
 resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
  sm = fc.sm; use cfs = vec.new<uint>()
@@ -118,11 +146,12 @@ resolve_drops(fc *FnCtx, from, end uint, ui=0, pi=0, rep0=0) uses alloc mem io:
    pd = sm.drops.pend_drops[pi]; pi++
    if pd.ty == NO { sm.drops.pend_map.set(pd.eid, drop_plan.TEMP_NO_SKIP); continue }
    cf = drop_plan.resolve_close(fc, &cfs, pd.ty, pd.fi, pd.ln, pd.col, pd.in_trust)
-   mode = if pd.is_discard: drop_plan.TEMP_DISCARD elif pd.is_index: drop_plan.TEMP_INDEX else: 0
+   mode = if pd.is_discard: drop_plan.TEMP_DISCARD elif pd.is_index: drop_plan.TEMP_INDEX elif pd.is_guard: drop_plan.TEMP_GUARD else: 0
    if cf != NO: sm.drops.pend_map.set(pd.eid, cf | mode)
   while rep0<sm.drops.rep_acts.len && sm.drops.rep_acts[rep0].fid==fi:
-   r=sm.drops.rep_acts[rep0]; cf=sm.drops.loc_drops[ls+r.lid].cfid
-   if r.target!=NO:
+   r=sm.drops.rep_acts[rep0]; cf=NO
+   if r.target==NO: cf=sm.drops.loc_drops[ls+r.lid].cfid
+   else:
     e=sm.ctx.exprs[r.target]; ei=sm.einfo[r.target]
     cf=if r.kind==drop_plan.REP_NONE: NO else: drop_plan.resolve_close(fc,&cfs,ei.ty,e.file,e.line,e.col,r.in_trust)
     if r.kind!=drop_plan.REP_ADDR: sm.drops.rep_acts[rep0].off=drop_plan.rep_member(sm,r.target).off
@@ -142,7 +171,7 @@ _infer_fn(fc *FnCtx, fi uint) bool:
 
 // Each completed wave can specialize another close method. Use the same
 // inference and convergence checks as source functions on the new suffix.
-check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
+check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none) uses alloc mem io:
  sm = fc.sm; cur = from
  while cur < sm.fns.len:
   while cur < sm.fns.len && drop_plan.is_helper(sm, cur): cur++
@@ -158,9 +187,14 @@ check_new_fns(fc *FnCtx, from uint) uses alloc mem io:
   _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
   owned.materialize(sm)
-  safety.check_safety_cg(fc,cur,end)
+  _=safety.check_safety_cg(fc,cur,end,false,none,false,sum_out)
   resolve_drops(fc, cur, end, unp0, pend0, rep0)
   cur = end
+
+new_fctx(sm *Sema) FnCtx uses alloc mem: _new_fctx(sm)
+infer_fn(fc *FnCtx, fi uint) bool uses alloc mem io: _infer_fn(fc, fi)
+check_fn(fc *FnCtx, fid uint) bool uses alloc mem io: _check_fn(fc, fid)
+report_miss_eff(sm *Sema, fid uint) uses alloc mem io: _report_miss_eff(sm, fid)
 
 _recheck(fc *FnCtx, replay const *Vec<byte>, fi uint, all bool) uses alloc mem io:
  while fi < fc.sm.fns.len:
@@ -178,7 +212,7 @@ _infer_bodies(fc *FnCtx, saw_diag *Vec<byte>, from uint=0) bool uses alloc mem i
  sm = fc.sm; ng = sm.globals.len; has_ext = false
  for xi..sm.externs.len { ex = sm.externs[xi]; if ex.req_n != 0 || ex.ens_n != 0 { has_ext = true; break } }
  roots = from==0 && (ng != 0 || has_ext)
- use dirty = vec.with_cap<byte>(sm.fns.len); for _i..sm.fns.len: dirty.push(1)
+ use dirty = vec.filled<byte>(sm.fns.len, 1)
  use revs = vec.zeros<uint>(ng + sm.fns.len)
  use pending = vec.new<uint>(); phead = 0; next = from; layouts = 0
  while true:
@@ -235,7 +269,7 @@ _check_externs(fc *FnCtx, rep bool):
   if ex.ens_n > 0 && ex.ret != T_VOID: _=fc.define("ret", ex.ret)
   for j..ex.ens_n: _=check_cond(fc, sm.ctx.ids[ex.ens_s + j])
 // Record breaks while checking the body, including guards and expressions.
-_check_loop(fc *FnCtx, st Stmt, bs, bn uint) bool:
+check_loop(fc *FnCtx, st Stmt, bs, bn uint) bool uses alloc mem io:
  for ii..st.f: _=check_cond(fc, fc.sm.ctx.ids[st.e + ii])
  outer = fc.loop_break; fc.loop_break = false
  fc.loop_d++; _=check_block(fc, bs, bn, NO); fc.loop_d--; fc.pop_scope()
@@ -257,10 +291,12 @@ _report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
  if miss == 0: return
  f = *fp
  if drop_plan.is_helper(sm, fid): return
+ if f.is_mono && f.decl!=0: f.name=sm.ctx.fndecls[(f.decl as uint)-1].name
  ms = fmt_eff(&sm.ctx.sp, miss)
- hint = if (miss & EFF_MEM) != 0: suggest.truncate_hint(sm, f.module, f.body_s, f.body_n) else: ""
+ needs_mem = (miss & EFF_MEM) != 0
+ hint = if needs_mem: suggest.truncate_hint(sm, f.module, f.body_s, f.body_n) else: ""
  msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
- if f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
+ if needs_mem || f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
  fd=&sm.ctx.fndecls[(f.decl as uint)-1]; fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
  err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,fk,fd.eff_at as uint,ms)
 _check_fn(fc *FnCtx, fid uint) bool:
@@ -287,7 +323,7 @@ _check_fn(fc *FnCtx, fid uint) bool:
  fr = sm.fns[fid].ret
  if f.ens_n > 0 && fr != T_VOID: fc.ret_lid = fc.define("ret", fr)
  for i..f.ens_n: _=check_cond(fc, sm.ctx.ids[f.ens_s + i])
- sm.fns[fid].inf_eff = fc.eff | fc.drop_eff; sm.fns[fid].drop_eff = fc.drop_eff & (~(fc.eff|f.decl_eff))
+ sm.fns[fid].inf_eff = fc.eff | fc.type_eff; sm.fns[fid].type_eff = fc.type_eff & (~(fc.eff|f.decl_eff))
  if fc.raised.len > 1: pool.sort_strs(&fc.raised)
  if !f.has_err_exp && !f.is_test:
   if fc.raised.len > 0 && !sm.fns[fid].fallible { sm.fns[fid].fallible = true; chg = true }
@@ -351,6 +387,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_GUARD: _=check_cond(fc, st.a)
  if k == SK_FAIL || (k == SK_GUARD && st.b == GK_FAIL):
   if fc.in_defer && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "'fail' cannot exit a 'defer' block")
+  fc.sm.register_tag(st.s,st.file,st.line,st.col,fc.report)
   fc.add_err(st.s); return T_VOID
  if k == SK_RETURN || (k == SK_GUARD && st.b == GK_RETURN) { _check_ret(fc, sid, if k == SK_RETURN: st.a else: st.c); return T_VOID }
  if k == SK_BREAK || k == SK_CONT || k == SK_GUARD:
@@ -360,22 +397,20 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_WHILE:
   ct = check_cond(fc, st.a, st.s); fc.push_scope()
   if st.flag { bt = fc.sm.unwrap_opt(ct); vid = fc.define(st.s, bt); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = bt }
-  hit = _check_loop(fc, st, st.b, st.c); cond = ctx.exprs[st.a]; fc.sm.sinfo[sid].flag = cond.kind == EK_BOOL && cond.flag && !hit; return T_VOID
- if k in SK_FOR_RANGE, SK_FOR_ITER:
-  et = T_U64
-  fits_int = k == SK_FOR_RANGE && numeric.check_range(fc, st.a, st.b)
-  if k == SK_FOR_ITER:
-   before = ctx.errs; it = cexpr.check_expr(fc, st.a, NO); et = fc.sm.vec_buf_elem(it); if et == NO && !fc.sm.is_ptr(it): et = fc.sm.elem_ty(it)
-   if et == NO { if fc.report && it != T_ERR && ctx.errs == before { e = ctx.exprs[st.a]; suggest.typed(fc.sm, "E116", e.file, e.line, e.col, "cannot iterate over value of type", it) }; et = infer.projection(fc, it) }
-  fc.push_scope(); if k == SK_FOR_ITER && st.flag { v2 = fc.define(st.s2, T_U64, true); fc.sm.sinfo[sid].var2_id = v2 }
-  vid = fc.define(st.s, et, true, fits_int); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = et
-  flt = if k == SK_FOR_RANGE: st.filter as uint else: st.b
+  hit = check_loop(fc, st, st.b, st.c); cond = ctx.exprs[st.a]; fc.sm.sinfo[sid].flag = cond.kind == EK_BOOL && cond.flag && !hit; return T_VOID
+ if k == SK_FOR_ITER: return iter_desugar.check_for_iter(fc, sid, tail_exp)
+ if k == SK_FOR_RANGE:
+  fits_int = numeric.check_range(fc, st.a, st.b)
+  fc.push_scope()
+  vid = fc.define(st.s, T_U64, true, fits_int); fc.sm.sinfo[sid].var_id = vid; fc.sm.sinfo[sid].var_ty = T_U64
+  flt = st.filter as uint
   if flt != NO: _=check_cond(fc, flt)
-  _=_check_loop(fc, st, st.c, st.d); return T_VOID
+  _=check_loop(fc, st, st.c, st.d); return T_VOID
  if k == SK_TRUST: return check_trust(fc, st.a, st.b, tail_exp, st.flag)
  if k == SK_MATCH: return check_match(fc, st.a, st.b, st.c, tail_exp, false)
  if k == SK_DEFER { sl = fc.loop_d; sd = fc.in_defer; fc.loop_d = 0; fc.in_defer = true; fc.push_scope(); _=check_block(fc, st.a, st.b, NO); fc.pop_scope(); fc.loop_d = sl; fc.in_defer = sd; return T_VOID }
  if k == SK_WITH:
+  closure.retire_place(fc,st.a)
   et = cexpr.check_expr(fc, st.a, NO); st_id = fc.sm.source_record(et)
   if st_id != NO { lid = fc.define("__w", et); ip = fc.sm.is_ptr(et); fc.withs.push(WithVar{=lid sid=st_id is_ptr=ip depth=fc.depth}); fc.sm.sinfo[sid].var_id = lid; fc.sm.sinfo[sid].var_ty = et; fc.sm.sinfo[sid].extra = st_id; fc.sm.sinfo[sid].flag = ip }
   elif fc.report && et != T_ERR: suggest.typed(fc.sm, "E110", st.file, st.line, st.col, "'with' expects a struct or pointer to struct, got", et)
@@ -409,9 +444,11 @@ _check_ret(fc *FnCtx, sid, eid uint):
 
 check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
  d = fc.sm.ctx.ifs[id]; ct = check_cond(fc, d.cond, d.bind, tail_exp)
+ sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
+ best = if tail_exp == NO && rc && d.eb_n != 0: numeric.best_if(fc, d) else: 0
+ if best > 0: return numeric.check_if_ranked(fc, id, ct, best, rc, sv)
  fc.push_scope()
  if d.has_bind { bt = fc.sm.unwrap_opt(ct); vid = fc.define(d.bind, bt); fc.sm.if_var[id] = vid; fc.sm.if_ty[id] = bt }
- sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
  th=check_block(fc,d.th_s,d.th_n,tail_exp)
  res=safety_chk.arm_init(fc.sm,th,d.th_s,d.th_n); fc.pop_scope()
  for i..d.el_n:
@@ -433,12 +470,20 @@ check_match(fc *FnCtx, scrut uint, a_s uint, a_n uint, tail_exp uint, is_expr bo
  st = cexpr.check_expr(fc, scrut, NO); res = safety_chk.ArmRes{ty=T_VOID}
  if st != NO && st != T_ERR && fc.sm.is_ptr(st) && fc.sm.tys[fc.sm.tys[st].a].kind == K_ENUM: st = fc.sm.tys[st].a
  sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
+ best = if tail_exp == NO && rc && a_n > 1: numeric.best_match_arm(fc, a_s, a_n) else: 0
+ if best > 0:
+  ba = fc.sm.ctx.arms[a_s + best]; fc.push_scope()
+  patterns.check_arm(fc, st, ba, fc.sm.ctx.exprs[scrut].file)
+  bat = check_block(fc, ba.b_s, ba.b_n, NO); fc.pop_scope()
+  res = safety_chk.arm_init(fc.sm, bat, ba.b_s, ba.b_n)
+ seed = if best > 0 && res.ty != T_VOID && res.ty != T_ERR: res.ty else: NO
  for i..a_n:
+  if best > 0 && i == best: continue
   ar = fc.sm.ctx.arms[a_s + i]; fc.push_scope()
   patterns.check_arm(fc, st, ar, fc.sm.ctx.exprs[scrut].file)
-  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+  eexp = if seed != NO: numeric.arm_exp_block(fc, ar.b_s, ar.b_n, numeric.arm_binds(fc.sm.ctx, ar), seed) elif tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
   at = check_block(fc, ar.b_s, ar.b_n, eexp); fc.pop_scope()
-  res = if i == 0: safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n) else: safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, fc.sm.ctx.exprs[scrut].file, ar.line, ar.col)
+  res = if best == 0 && i == 0: safety_chk.arm_init(fc.sm, at, ar.b_s, ar.b_n) else: safety_chk.unify_arm(fc, res, at, ar.b_s, ar.b_n, rc, sv, fc.sm.ctx.exprs[scrut].file, ar.line, ar.col)
  rt = if tail_exp != NO: tail_exp else: res.ty
  if fc.report && rc && has_nonnull_default0(fc.sm, rt) && !match_is_exhaustive(fc.sm, st, a_s, a_n):
   sex = fc.sm.ctx.exprs[scrut]; suggest.typed(fc.sm, "E116", sex.file, sex.line, sex.col, "non-exhaustive match producing non-null type", rt)

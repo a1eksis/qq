@@ -1,17 +1,20 @@
 /// Markdown API documentation generator for `qq doc`.
 
 import ast.*; import pool.*; import sigs.*
+pkg is_doc(t str) bool:
+ str.starts_with(t, "///") && (t.len == 3 || t[3] != '/')
+
 strip_doc(raw str) str:
  t = str.trim_left(raw)
- if !str.starts_with(t, "///"): return ""
+ if !is_doc(t): return ""
  rest = t[3..]
  if rest.len > 0 && rest[0] == ' ': rest = rest[1..]
  str.trim_right(rest)
 
 _is_doc_line(raw str) bool:
- str.starts_with(str.trim_left(raw), "///")
+ is_doc(str.trim_left(raw))
 
-_emit_doc_range(src str, li *LineIdx, st, en uint, sb *Buf) bool:
+_emit_doc_range(src str, li const *LineIdx, st, en uint, sb *Buf) bool:
  while st < en && strip_doc(get_line(src, li, st)).len == 0: st++
  while en > st && strip_doc(get_line(src, li, en - 1)).len == 0: en--
  if st >= en: return false
@@ -25,12 +28,12 @@ _emit_doc_range(src str, li *LineIdx, st, en uint, sb *Buf) bool:
   sb.push(t); sb.push_byte('\n')
  true
 
-emit_doc_above(src str, li *LineIdx, ln uint, sb *Buf) bool uses alloc:
- if ln <= 1: return false
- st = ln
- while st > 1:
-  if !_is_doc_line(get_line(src, li, st - 1)): break
-  st--
+pkg start_line(src str, li const *LineIdx, ln uint) uint:
+ while ln > 1 && _is_doc_line(get_line(src, li, ln - 1)): ln--
+ ln
+
+emit_doc_above(src str, li const *LineIdx, ln uint, sb *Buf) bool uses alloc:
+ st = start_line(src, li, ln)
  if st == ln: return false
  _emit_doc_range(src, li, st, ln, sb)
 
@@ -97,29 +100,7 @@ format_doc_opts(sm *tys.Sema, no_deps, no_std bool, root_files *Vec<str>) Buf us
    if has_src && emit_doc_above(src, &li, dl.line, &sb): need_gap = true
  sb
 
-// --- Fast AST-only trust scan, expr formatting, and `sigs --no-deps` ---
-
-_bop_str(op uint) str:
- match op:
-  BO_LOR: "||"
-  BO_LAND: "&&"
-  BO_EQ: "=="
-  BO_NE: "!="
-  BO_LT: "<"
-  BO_LE: "<="
-  BO_GT: ">"
-  BO_GE: ">="
-  BO_OR: "|"
-  BO_XOR: "^"
-  BO_AND: "&"
-  BO_SHL: "<<"
-  BO_SHR: ">>"
-  BO_ADD: "+"
-  BO_SUB: "-"
-  BO_MUL: "*"
-  BO_DIV: "/"
-  BO_REM: "%"
-  _: "?"
+// --- Fast AST-only trust scan and `sigs --no-deps` ---
 
 _t_if(ctx *Ctx, id, d uint, m *uint):
  if id >= ctx.ifs.len || *m == 3: return
@@ -170,7 +151,7 @@ scan_trust(ctx *Ctx, s, n uint) uint:
  m = 0; _t_ss(ctx, s, n, 0, &m); m
 
 // Source literals need qq escapes, including for embedded NUL and non-UTF-8 bytes.
-_literal_byte(sb *Buf,b,q byte):
+pkg literal_byte(sb *Buf,b,q byte):
  if b==q||b=='\\' { sb.push_byte('\\'); sb.push_byte(b) }
  elif b in '\n','\r','\t' { sb.push_byte('\\'); sb.push_byte(if b=='\n': 'n' elif b=='\r': 'r' else: 't') }
  elif 32<=b<127: sb.push_byte(b)
@@ -179,51 +160,12 @@ _literal_byte(sb *Buf,b,q byte):
 push_str_lit(s str, sb *Buf, short_nul bool=true) uses alloc:
  sb.push_byte('"')
  utf8 = str.is_utf8(s)
- for b in s { if short_nul && b == 0: sb.push("\\0") elif utf8 && b >= 128: sb.push_byte(b) else: _literal_byte(sb, b, '"') }
+ for b in s { if short_nul && b == 0: sb.push("\\0") elif utf8 && b >= 128: sb.push_byte(b) else: literal_byte(sb, b, '"') }
  sb.push_byte('"')
 
-fmt_expr_to(ctx *Ctx, id, d uint, sb *Buf) uses alloc:
- if id == NO || id >= ctx.exprs.len || d > 16 { sb.push("..."); return }
- ex = ctx.exprs[id]; k = ex.kind
- if k == EK_INT: sb.push_u64(ex.ival)
- elif k == EK_FLOAT: sb.push(ex.s)
- elif k == EK_BOOL: sb.push(if ex.flag: "true" else: "false")
- elif k == EK_CHAR { sb.push_byte('\''); _literal_byte(sb,ex.ival as byte,'\''); sb.push_byte('\'') }
- elif k == EK_STR: push_str_lit(ex.s,sb,false)
- elif k == EK_NONE: sb.push("none")
- elif k == EK_IDENT: sb.push(ex.s)
- elif k == EK_DOTIDENT { sb.push_byte('.'); sb.push(ex.s) }
- elif k == EK_UNARY:
-  // Adjacent minus signs form the decrement token.
-  wrap = ex.a == UO_NEG && ex.b < ctx.exprs.len && ctx.exprs[ex.b].kind == EK_UNARY && ctx.exprs[ex.b].a == UO_NEG
-  sb.push(if wrap: "-(" elif ex.a == UO_NEG: "-" elif ex.a == UO_BNOT: "~" else: "!")
-  fmt_expr_to(ctx, ex.b, d + 1, sb)
-  if wrap: sb.push_byte(')')
- elif k == EK_BINARY:
-  if d>0: sb.push_byte('(')
-  fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(' '); sb.push(_bop_str(ex.a)); sb.push_byte(' '); fmt_expr_to(ctx, ex.c, d + 1, sb)
-  if d>0: sb.push_byte(')')
- elif k == EK_GENERIC_REF:
-  fmt_expr_to(ctx,ex.a,d+1,sb); sb.push_byte('<')
-  for i..ex.c { if i>0: sb.push(", "); fmt_te_to(ctx,ctx.ids[ex.b+i],sb) }
-  sb.push_byte('>')
- elif k == EK_CHAINED { for i..ex.b { if i > 0 { sb.push_byte(' '); sb.push(_bop_str(ctx.ids[ex.c + i - 1])); sb.push_byte(' ') }; fmt_expr_to(ctx, ctx.ids[ex.a + i], d + 1, sb) } }
- elif k == EK_CAST { sb.push_byte('('); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push(" as "); fmt_te_to(ctx, ex.a, sb); sb.push_byte(')') }
- elif k == EK_FIELD { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('.'); sb.push(ex.s) }
- elif k == EK_CALL:
-  fmt_expr_to(ctx,ex.a,d+1,sb); sb.push_byte('(')
-  for i..ctx.explicit_args(&ex):
-   if i>0: sb.push(", ")
-   arg=ctx.cargs[ex.d+i]
-   if arg.has_name { sb.push(arg.name); sb.push_byte('=') }
-   fmt_expr_to(ctx,arg.val,d+1,sb)
-  sb.push_byte(')')
- elif k == EK_INDEX { fmt_expr_to(ctx, ex.a, d + 1, sb); sb.push_byte('['); fmt_expr_to(ctx, ex.b, d + 1, sb); sb.push_byte(']') }
- else: sb.push("...")
-
 _push_contracts(ctx *Ctx, rs, rn, es, en uint, sb *Buf):
- for i..rn { sb.push(" req "); fmt_expr_to(ctx, ctx.ids[rs + i], 0, sb) }
- for i..en { sb.push(" ens "); fmt_expr_to(ctx, ctx.ids[es + i], 0, sb) }
+ for i..rn { sb.push(" req "); doc_expr.write(ctx, ctx.ids[rs + i], 0, sb) }
+ for i..en { sb.push(" ens "); doc_expr.write(ctx, ctx.ids[es + i], 0, sb) }
 
 fmt_ast_fn_to(ctx *Ctx, fd FnDecl, sb *Buf, keep_uint bool=false) uses alloc:
  if fd.recv.len > 0 { sb.push(fd.recv); push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
@@ -246,7 +188,7 @@ fmt_ast_decl_to(ctx *Ctx, dl Decl, only_pub bool, sb *Buf) bool uses alloc:
   sb.push("const "); sb.push(dl.name)
   if dl.ty != NO && ctx.tys[dl.ty].kind == TE_ARRAY { sb.push_byte(' '); fmt_te_to(ctx, dl.ty, sb); return true }
   if dl.ty != NO && !is_uint_te(ctx, dl.ty) { sb.push_byte(':'); fmt_te_to(ctx, dl.ty, sb) }
-  if _is_simple_val(ctx, dl.val) { sb.push_byte('='); fmt_expr_to(ctx, dl.val, 0, sb) }
+  if _is_simple_val(ctx, dl.val) { sb.push_byte('='); doc_expr.write(ctx, dl.val, 0, sb) }
   return true
  elif k == DK_GLOBAL:
   sb.push("mut "); sb.push(dl.name)
@@ -298,7 +240,7 @@ _j_te(ctx *Ctx, tid uint, sb *Buf):
 
 _j_expr(ctx *Ctx,id uint,sb,tmp *Buf):
  tmp.clear()
- fmt_expr_to(ctx,id,0,tmp)
+ doc_expr.write(ctx,id,0,tmp)
  push_jstr(sb,tmp.as_str())
 
 j_param_end(ctx *Ctx,sb,tmp *Buf,use_fields bool,def_e uint) uses alloc:
@@ -363,7 +305,7 @@ j_fparams(sm *tys.Sema, start, n, ret uint, sb,tmp *Buf) uses alloc mem:
    sb.push("{\"name\":"); push_jstr(sb, p.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(p.ty))
    j_param_end(sm.ctx,sb,tmp,p.use_fields,if p.has_def: p.def_e else: NO)
   sb.push_byte(']')
- if ret != tys.T_VOID { sb.push(",\"ret\":"); push_jstr(sb, sm.fmt_ty(ret)) }
+ if ret != tys.T_VOID { sb.push(",\"ret\":"); push_jstr(sb, owned.fmt_result(sm,ret)) }
 
 // The struct pass records interface declarations in source order.
 j_ifaces(ctx *Ctx, mi uint, ids []uint, opts SigsOpts, sb,tmp *Buf, checked ?*tys.Sema=none) uses alloc mem:

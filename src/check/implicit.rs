@@ -41,7 +41,7 @@ pub(crate) struct Owner {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Temp { Pending, Deref, Discard }
+pub(crate) enum Temp { Pending, ArgGuard, Deref, Discard }
 
 #[derive(Default)]
 pub(crate) struct Plans {
@@ -153,7 +153,7 @@ impl Checker<'_> {
         }
         let escapes = self.safety_expr(arena, id, sum, sc, st, Dest::Move);
         if !matches!(arena.get_expr(source).0, Expr::None)
-            && !matches!(self.expr_res.get(&source), Some(ExprRes::FStr { pending: true, .. }))
+            && !matches!(self.expr_res.get(&source), Some(ExprRes::FStr { mode, .. }) if *mode != FStrMode::Owned)
             && let Some(scope) = sc.cleanups.last_mut() {
             scope.push(Cleanup::Pending(id, sc.in_trust));
         }
@@ -220,8 +220,9 @@ impl Checker<'_> {
         let var = sc.intern_vid((4, id.0), name);
         self.bind_string_child(sum, sc, var, id);
         let payload = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
-            .filter(|&inner| sum.is_owning_ty(&self.types, inner));
-        let mut view = None;
+            .filter(|&inner| sum.is_move_ty(&self.types, inner));
+        let mut view = owners.0.iter().copied().find(|&root|
+            owners.1.is_empty() && self.cursor_view(arena, id, root, sum, sc));
         if payload.is_some() && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
             && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
             // The payload borrows its slot even when it owns just an integer handle.
@@ -423,7 +424,7 @@ impl Checker<'_> {
                 self.diags.error("E116", owner.span, msg);
             }
             self.link_caller(owner.caller, method);
-            let edge = (method.0 as usize, owner.trusted, super::effects::EdgeKind::Drop);
+            let edge = (method.0 as usize, owner.trusted, super::effects::EdgeKind::TypeDependent);
             let edges = &mut self.eff_callees[owner.caller.0 as usize];
             if !edges.contains(&edge) { edges.push(edge); }
             needed = true;
@@ -473,7 +474,7 @@ impl Checker<'_> {
                 if matches!(si.name.as_str(), "RwReadGuard" | "SemGuard") && super::safety_util::is_sync_mod(self.mod_meta(), si.module)
                     && !st.closed.contains(&owner) && !st.moved.contains(&owner) { return; }
             }
-            let msg = format!("cleanup of '{}' invalidated by mutation of '{}'", sc.name_of(vid), sc.name_of(owner));
+            let msg = Self::invalidation_msg(sc.name_of(owner), Some(format_args!("cleanup of '{}'", sc.name_of(vid))));
             if matches!(self.types.get(ty), Ty::Ptr { .. }) && (st.closed.contains(&owner) || st.moved.contains(&owner)) {
                 self.emit_e123(sc, id, span, msg);
             } else {

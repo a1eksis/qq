@@ -7,16 +7,13 @@ import tempfile
 import time
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench, fmt_rss, peak_rss, require_tools, run
+    from .measure import ROOT, RUN_A64, bench_kernel, fmt_rss, peak_rss, require_tools, run
 else:
-    from measure import ROOT, RUN_A64, bench, fmt_rss, peak_rss, require_tools, run
+    from measure import ROOT, RUN_A64, bench_kernel, fmt_rss, peak_rss, require_tools, run
 
 QQ = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qq"))
 
-EXTRA = {
-    "par_mix": {
-        "desc": "Parallel mix_work (1.8B iters; qq dynamic par_for vs static splits in C/Rust/Go)",
-        "qq": """\
+PAR_MIX_QQ = """\
 _work(lo,hi,raw) uses mem sync:
  out=raw as *sync.Atomic
  acc=0
@@ -32,7 +29,12 @@ main() uses io alloc mem sync panic:
  acc=sync.atomic(0)
  sync.par_for(&p,n,_work,(&acc) as uint)
  print_u(acc.load())
-""",
+"""
+
+EXTRA = {
+    "par_mix": {
+        "desc": "1.8B iterations, qq dynamic par_for vs static splits in C/Rust/Go",
+        "qq": PAR_MIX_QQ,
         "rs": """\
 use std::sync::atomic::{AtomicU64, Ordering};
 fn main() {
@@ -133,24 +135,8 @@ int main(int argc, char **argv) {
 """,
     },
     "par_mix_dyn": {
-        "desc": "Parallel mix_work (1.8B iters; all 5 use shared atomic-cursor dynamic chunking)",
-        "qq": """\
-_work(lo,hi,raw) uses mem sync:
- out=raw as *sync.Atomic
- acc=0
- for i in lo..hi:
-  x=i+0x9e3779b97f4a7c15
-  x=(x^(x>>30))*0xbf58476d1ce4e5b9
-  x=(x^(x>>27))*0x94d049bb133111eb
-  acc+=x^(x>>31)
- _=out.add(acc)
-main() uses io alloc mem sync panic:
- n=1800000000+(args_len()>>20)
- p=sync.pool_new(0) !_: trap()
- acc=sync.atomic(0)
- sync.par_for(&p,n,_work,(&acc) as uint)
- print_u(acc.load())
-""",
+        "desc": "1.8B iterations, shared atomic cursor, runtime-specific workers and reduction",
+        "qq": PAR_MIX_QQ,
         "rs": """\
 use std::sync::atomic::{AtomicU64, Ordering};
 fn main() {
@@ -275,12 +261,12 @@ int main(int argc, char **argv) {
 """,
     },
     "div_mix": {
-        "desc": "Constant-divisor div/mod (100M iters — magic-number reciprocal)",
+        "desc": "Constant divisors 10, 7 and 1000003 over 100M iterations",
         "qq": """\
 main() uses io:
  n=100000000+(args_len()>>20)
  acc=0x123456789abcdef
- for i..n: acc+=(i+acc)/10+(acc%7)+(i/1000000007)
+ for i..n: acc+=(i+acc)/10+(acc%7)+(i/1000003)
  print_u(acc)
 """,
         "rs": """\
@@ -288,7 +274,7 @@ fn main() {
     let n = 100_000_000u64 + ((std::env::args().len() as u64) >> 20);
     let mut acc: u64 = 0x123456789abcdef;
     for i in 0..n {
-        acc = acc.wrapping_add(i.wrapping_add(acc) / 10).wrapping_add(acc % 7).wrapping_add(i / 1_000_000_007);
+        acc = acc.wrapping_add(i.wrapping_add(acc) / 10).wrapping_add(acc % 7).wrapping_add(i / 1_000_003);
     }
     println!("{acc}");
 }
@@ -300,7 +286,7 @@ func main() {
     n := uint64(100000000) + (uint64(len(os.Args)) >> 20)
     acc := uint64(0x123456789abcdef)
     for i := uint64(0); i < n; i++ {
-        acc += (i + acc)/10 + (acc%7) + (i/1000000007)
+        acc += (i + acc)/10 + (acc%7) + (i/1000003)
     }
     fmt.Println(acc)
 }
@@ -313,14 +299,14 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t n = 100000000ULL + ((uint64_t)argc >> 20);
     uint64_t acc = 0x123456789abcdefULL;
-    for (uint64_t i = 0; i < n; i++) acc += (i + acc) / 10 + (acc % 7) + (i / 1000000007);
+    for (uint64_t i = 0; i < n; i++) acc += (i + acc) / 10 + (acc % 7) + (i / 1000003);
     printf("%" PRIu64 "\\n", acc);
     return 0;
 }
 """,
     },
     "iface_disp": {
-        "desc": "Dynamic dispatch (200M virtual calls, alternating 2 impls)",
+        "desc": "200M alternating interface calls, devirtualization allowed",
         "qq": """\
 iface Step: apply(x) uint
 struct Add: k
@@ -344,7 +330,7 @@ impl Step for Xor { fn apply(&self, x: u64) -> u64 { x ^ self.0 } }
 fn main() {
     let n = 200_000_000u64 + ((std::env::args().len() as u64) >> 20);
     let (a, b) = (Add(3), Xor(0x9e3779b9));
-    let s: [&dyn Step; 2] = [std::hint::black_box(&a), std::hint::black_box(&b)];
+    let s: [&dyn Step; 2] = [&a, &b];
     let mut acc = 1u64;
     for i in 0..n { acc = s[(i & 1) as usize].apply(acc); }
     println!("{acc}");
@@ -358,18 +344,14 @@ type Add struct{ k uint64 }
 func (a *Add) Apply(x uint64) uint64 { return x + a.k }
 type Xor struct{ k uint64 }
 func (x *Xor) Apply(v uint64) uint64 { return v ^ x.k }
-//go:noinline
-func runStep(s []Step, n uint64) uint64 {
+func main() {
+    n := uint64(200000000) + (uint64(len(os.Args)) >> 20)
+    s := [2]Step{&Add{3}, &Xor{0x9e3779b9}}
     acc := uint64(1)
     for i := uint64(0); i < n; i++ {
         acc = s[i&1].Apply(acc)
     }
-    return acc
-}
-func main() {
-    n := uint64(200000000) + (uint64(len(os.Args)) >> 20)
-    s := []Step{&Add{3}, &Xor{0x9e3779b9}}
-    fmt.Println(runStep(s, n))
+    fmt.Println(acc)
 }
 """,
         "c": """\
@@ -385,10 +367,10 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t n = 200000000ULL + ((uint64_t)argc >> 20);
     uint64_t k0 = 3, k1 = 0x9e3779b9ULL;
-    volatile Step s0 = {&k0, &va}, s1 = {&k1, &vx};
+    const Step steps[2] = {{&k0, &va}, {&k1, &vx}};
     uint64_t acc = 1;
     for (uint64_t i = 0; i < n; i++) {
-        Step s = (i & 1) == 0 ? s0 : s1;
+        Step s = steps[i & 1];
         acc = s.v->apply(s.d, acc);
     }
     printf("%" PRIu64 "\\n", acc);
@@ -397,7 +379,6 @@ int main(int argc, char **argv) {
 """,
     },
     "go_mix_work": {
-        "desc": "Go baseline for 100M mix_work",
         "go": """\
 package main
 import ("fmt"; "os")
@@ -414,7 +395,6 @@ func main() {
 """,
     },
     "go_fib_rec": {
-        "desc": "Go baseline for fib(38)",
         "go": """\
 package main
 import ("fmt"; "os")
@@ -423,22 +403,25 @@ func main() { fmt.Println(fib(38 + (uint64(len(os.Args)) >> 20))) }
 """,
     },
     "go_quicksort": {
-        "desc": "Go slices.Sort baseline (2M u64)",
         "go": """\
 package main
-import ("fmt"; "slices")
+import ("fmt"; "os"; "slices")
 func main() {
-    const n = 2000000
+    n := 2000000 + (len(os.Args) >> 20)
     a := make([]uint64, n)
     x := uint64(0x123456789abcdef)
     for i := 0; i < n; i++ { x = x*6364136223846793005 + 1442695040888963407; a[i] = x }
     slices.Sort(a)
-    fmt.Println(a[0] ^ a[n>>1] ^ a[n-1])
+    sum := a[0]
+    for i := 1; i < n; i++ {
+        if a[i] <= a[i-1] { panic("out of order") }
+        sum += a[i] * uint64(i+1)
+    }
+    fmt.Println(sum)
 }
 """,
     },
     "go_matmul": {
-        "desc": "Go 256x256 f64 matmul baseline",
         "go": """\
 package main
 import ("fmt"; "os")
@@ -460,8 +443,8 @@ func main() {
         }
     }
     s := 0.0
-    for _, v := range c { s += v }
-    fmt.Println(uint64(s * 1000.0))
+    for i, v := range c { s += v * float64(i%251+1) }
+    fmt.Println(uint64(s * 65536.0))
 }
 """,
     },
@@ -527,13 +510,15 @@ def main():
                 p = f"{gmod}/{k}.go"; b = f"{gmod}/{k}"
                 open(p, "w").write(EXTRA[k]["go"])
                 run(["go", "build", "-o", b, p], cwd=gmod)
-                m, mn, result = bench([b])
-                print(f"- `{k[3:]}`: **{m:.2f} / {mn:.2f} ms** (`{result.stdout.strip()}`)")
+                times, chk = bench_kernel(k[3:], {"go": b})
+                print(f"- `{k[3:]}`: **{times['go']} ms** (`{chk}`)")
             print()
 
         selected = only if only else all_names
-        print("## 3. Extended Benchmarks (median / min ms, all checksums matched)\n")
-        print("_Note: `par_mix` compares `qq` dynamic `par_for` against static splits in C/Rust/Go (kept for benchmark continuity); `par_mix_dyn` uses identical shared atomic-cursor dynamic chunking across languages._\n")
+        print("## 3. Extended Benchmarks (2 warmups + 5 rotating rounds, median / min ms)\n")
+        for name in selected:
+            print(f"- `{name}`: {EXTRA[name]['desc']}")
+        print()
         print("| Benchmark | `qq native -O3` | `qq aarch64` | `clang -O3` | `rustc -O` | `go build` | Checksum |")
         print("|---|---:|---:|---:|---:|---:|---:|")
         for name in selected:
@@ -548,17 +533,11 @@ def main():
             run(["clang", "-O3", "-pthread", pc, "-o", bc])
             run(["rustc", "-O", pr, "-o", br])
             run(["go", "build", "-o", bg, pg], cwd=gmod)
-            res, outs = {"a": "—"}, {}
-            for lbl, bp in (("n", bn), ("a", ba), ("c", bc), ("r", br), ("g", bg)):
-                if lbl == "a" and not RUN_A64:
-                    continue
-                m, mn, result = bench([bp])
-                res[lbl] = f"{m:.2f} / {mn:.2f}"
-                outs[lbl] = result.stdout.strip()
-            uniq = set(outs.values())
-            if len(uniq) != 1 or "" in uniq:
-                raise AssertionError(f"Mismatch on {name}: {outs}")
-            print(f"| `{name}` | {res['n']} | {res['a']} | {res['c']} | {res['r']} | {res['g']} | `{next(iter(uniq))}` |")
+            binaries = {"n": bn, "c": bc, "r": br, "g": bg}
+            if RUN_A64:
+                binaries["a"] = ba
+            res, chk = bench_kernel(name, binaries)
+            print(f"| `{name}` | {res['n']} | {res.get('a', '—')} | {res['c']} | {res['r']} | {res['g']} | `{chk}` |")
         print()
 
 

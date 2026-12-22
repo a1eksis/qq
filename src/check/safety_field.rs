@@ -103,13 +103,36 @@ impl State {
 impl Checker<'_> {
     pub(super) fn copied_row(&self, ty: TyId) -> bool { ty == self.types.str_ || self.flat_record(ty, true) }
 
-    fn flat_record(&self, elem: TyId, strings: bool) -> bool {
+    // A flat string record cannot borrow the address of a cursor's scalar fields.
+    pub(super) fn cursor_record(&self, sum: &SafetySummaries, recv: ExprId, func: FnId) -> bool {
+        let i = func.0 as usize;
+        let f = &self.fns[i];
+        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0
+            || !f.params.is_empty() || f.ret == NO_TY || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 {
+            return false;
+        }
+        if !sum.scalar_receiver(func) {
+            let Some((fid, _, reqs, ens, body)) = self.fn_bodies.get(i) else { return false };
+            if *fid != func || body.is_empty() || !reqs.is_empty() || !ens.is_empty()
+                || f.has_trust || f.has_arena_trust || sum.fn_mutates_param[i] != 0
+                || !Self::preserves_storage(sum, i) { return false; }
+        }
+        let result = self.types.unwrap_opt(f.ret).unwrap_or(f.ret);
+        [self.expr_ty[recv.0 as usize], result].into_iter().all(|ty|
+            self.cursor_row(ty) && !sum.is_owning_ty(&self.types, ty))
+    }
+
+    pub(super) fn cursor_row(&self, elem: TyId) -> bool { self.flat_fields(elem, true, true) }
+
+    fn flat_record(&self, elem: TyId, strings: bool) -> bool { self.flat_fields(elem, strings, !strings) }
+
+    fn flat_fields(&self, elem: TyId, strings: bool, plain_enums: bool) -> bool {
         if elem == NO_TY { return false; }
         let Ty::Struct(sid) = *self.types.get(elem) else { return false };
         self.types.structs[sid.0 as usize].fields.iter().all(|f|
             f.ty != NO_TY && (matches!(self.types.get(f.ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
                 || (strings && f.ty == self.types.str_)
-                || (!strings && matches!(self.types.get(f.ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))
+                || (plain_enums && matches!(self.types.get(f.ty), Ty::Enum(e) if !self.types.enums[e.0 as usize].is_tagged)))
         )
     }
 
@@ -382,7 +405,7 @@ impl Checker<'_> {
         }
         if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }
         let view = self.storage_view(arena, sum, value);
-        if view.is_none() && self.cursor_view(arena, value, root, sc) { return Some(cursor::VIEW); }
+        if view.is_none() && self.cursor_view(arena, value, root, sum, sc) { return Some(cursor::VIEW); }
         let base = match arena.get_expr(value).0 {
             Expr::AddrOf(i) => {
                 let Expr::Index { base, .. } = arena.get_expr(*i).0 else { return None };

@@ -10,7 +10,7 @@ mod stmt;
 use crate::ast::{Arena, ArrayLen, Expr, ExprId, Stmt, StmtId, TypeExpr};
 use crate::lexer::token::EOF_TOKEN;
 use crate::lexer::{TokKind, Token};
-use crate::span::{DiagBag, Span};
+use crate::span::{DiagBag, Fix, Span};
 use crate::types::is_scalar_type_name;
 
 pub(super) const MAX_NEST: u32 = 512;
@@ -35,11 +35,12 @@ pub(super) struct FrameOpts {
     pub(super) require_indent: bool,
     pub(super) val_block: bool,
     pub(super) if_branch: bool,
+    pub(super) fn_body: bool,
 }
 
 impl FrameOpts {
     const fn new(mode: BlockMode, allow_comma: bool, require_delim: bool, require_indent: bool, val_block: bool, if_branch: bool) -> Self {
-        Self { mode, allow_comma, require_delim, require_indent, val_block, if_branch }
+        Self { mode, allow_comma, require_delim, require_indent, val_block, if_branch, fn_body: false }
     }
 }
 
@@ -62,6 +63,7 @@ pub struct Parser<'a> {
     pub(super) in_list_item: bool,
     pub(super) in_brace: bool, // permits semicolons, including in inline value arms
     pub(super) brace_depth: u32,
+    pub(super) brace_close: Vec<u32>,
     pub(super) pending_gt: bool,
     pub(super) type_arg_depth: usize,
     pub(super) depth: u32,
@@ -192,17 +194,34 @@ impl Parser<'_> {
 
     pub(super) fn at_stmt_end(&self) -> bool { !self.pending_eq() && matches!(self.cur().kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof) }
 
-    pub(super) fn after_brace(&self, open: usize) -> Option<usize> {
-        let (mut i, mut depth) = (open + 1, 1u32);
-        if self.peek(open).kind != TokKind::LBrace { return None; }
-        while depth > 0 {
-            match self.peek(i).kind { TokKind::Eof => return None, TokKind::LBrace => depth += 1, TokKind::RBrace => depth -= 1, _ => {} }
-            i += 1;
-        }
-        Some(i)
+    pub(super) fn after_brace(&mut self, open: usize) -> Option<usize> {
+        let idx = self.pos.checked_add(open)?;
+        if self.tokens.get(idx).is_none_or(|t| t.kind != TokKind::LBrace) { return None; }
+        if self.brace_close.is_empty() { self.build_brace_close(); }
+        let end = *self.brace_close.get(idx)? as usize;
+        (end > idx).then(|| end - self.pos)
     }
 
-    pub(super) fn trust_has_expr_cont(&self) -> bool {
+    fn remove_block_colon(&mut self) {
+        let colon = self.bump();
+        // Keep FLAG:{...} from becoming a FLAG{...} literal.
+        let sep = if colon.ws_before || self.cur().ws_before { "" } else { " " };
+        self.diags.error_fix("E017", colon.span, "remove `:` before `{ ... }` for a statement block",
+            Fix { line: 0, at: colon.span.start as usize, old: ":".into(), new: sep.into() });
+    }
+
+    // A statement if without else yields void. Keep record expressions with continuations.
+    fn unpaired_block(&mut self) -> bool {
+        if !self.at(&TokKind::Colon) { return false; }
+        let Some(mut i) = self.after_brace(1) else { return false };
+        if !matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::RBrace | TokKind::Dedent | TokKind::Eof) {
+            return false;
+        }
+        while matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi) { i += 1; }
+        !matches!(self.peek(i).kind, TokKind::Else | TokKind::Elif)
+    }
+
+    pub(super) fn trust_has_expr_cont(&mut self) -> bool {
         let arena = matches!(&self.peek(1).kind, TokKind::Ident(s) if s == "arena");
         let Some(i) = self.after_brace(if arena { 2 } else { 1 }) else { return false };
         if arena { return self.peek(i).kind == TokKind::Catch || self.at_inline_catch(i) && self.peek(i + 2).kind != TokKind::LBrace; }
@@ -309,6 +328,7 @@ impl Parser<'_> {
                 items.push(v);
                 if !prev_brace && !opts.allow_comma && self.at(&TokKind::Semi) {
                     self.diags.error("E017", self.cur().span, "use `{ ... }` for multiple statements after `:`");
+                    if opts.fn_body { self.recover_line(); }
                 }
             }
             self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);

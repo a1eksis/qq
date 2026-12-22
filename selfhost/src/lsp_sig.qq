@@ -60,7 +60,8 @@ _parameter(out *Buf,i uint,s str):
 // Interface calls, enum constructors and callable values have no function declaration.
 _callable(sm *Sema,cal Expr,ci ExprInfo,label,params *Buf) ?uint:
  start=0;n=0;ret=T_VOID;effects=0
- if ci.rk==RK_IFACE_CALL:
+ named=ci.rk==RK_IFACE_CALL
+ if named:
   it=sm.ifaces[ci.r1]
   method=sm.imethods[it.im_s+ci.r2]
   label.push(it.name);label.push_byte('.')
@@ -78,7 +79,8 @@ _callable(sm *Sema,cal Expr,ci ExprInfo,label,params *Buf) ?uint:
   elif t.kind==K_STRUCT:
    fid=owned.invoke(sm,t.a)
    if fid==NO: return none
-   f=sm.fns[fid];ret=f.ret;effects=safety_util.fn_eff(f)
+   f=sm.fns[fid];start=f.par_s;n=f.par_n;ret=f.ret;effects=safety_util.fn_eff(f)
+   named=true
   else: return none
  // Type display strings are transient, even for a long-lived editor snapshot.
  mark=sm.ctx.sp.mark()
@@ -87,21 +89,21 @@ _callable(sm *Sema,cal Expr,ci ExprInfo,label,params *Buf) ?uint:
  for i..n:
   if i>0: label.push(", ")
   at=label.len
-  if ci.rk==RK_IFACE_CALL:
+  if named:
    f=sm.fparams[start+i]
-   label.push(f.name);label.push_byte(' ');label.push(sm.fmt_ty(f.ty))
+   label.push(f.name);label.push_byte(' ');label.push(owned.fmt_result(sm,f.ty))
   elif ci.rk==RK_ENUM_VAL:
    f=sm.vfields[start+i]
    if !str.starts_with(f.name,"_") {label.push(f.name);label.push_byte(' ')}
-   label.push(sm.fmt_ty(f.ty))
-  else: label.push(sm.fmt_ty(sm.tids[start+i]))
+   label.push(owned.fmt_result(sm,f.ty))
+  else: label.push(owned.fmt_result(sm,sm.tids[start+i]))
   _parameter(params,i,label.as_str()[at..])
  label.push_byte(')')
- if ret!=T_VOID {label.push_byte(' ');label.push(sm.fmt_ty(ret))}
+ if ret!=T_VOID {label.push_byte(' ');label.push(owned.fmt_result(sm,ret))}
  if (effects&EFF_ENF)!=0 {label.push(" uses ");sigs.push_eff(label,effects,' ')}
  n
 
-_signature(sm *Sema,root,off uint,out *Buf) bool:
+_signature(sm *Sema,root,off uint,lines const *sigs.LineIdx,out *Buf) bool:
  ctx=sm.ctx
  if root>=ctx.mods.len: return false
  m=ctx.mods[root]
@@ -123,21 +125,22 @@ _signature(sm *Sema,root,off uint,out *Buf) bool:
    if stop==rest.len: break
    rest=str.trim_left(rest[stop+1..])
  elif ci.rk in RK_NONE,RK_FN,RK_METHOD,RK_EXTERN,RK_FNVAL:
-  di=lsp_hover.target(sm,root,pos,cal.s)
+  fid=NO; di=lsp_hover.target(sm,root,pos,cal.s,&fid)
   if di==NO: return false
   d=ctx.decls[di]
   if !(d.kind in DK_FN,DK_EXTERN): return false
   ps=d.a;n=d.b
   if d.kind==DK_FN {fd=ctx.fndecls[d.a];ps=fd.par_s;n=fd.par_n}
-  lsp_hover.fmt_decl(ctx,d,&label)
+  lsp_hover.fmt_decl(sm,d,fid,&label)
   for i..n:
    note.clear()
    sigs.fmt_ast_params_ex(ctx,ps+i,1,true,true,true,", ","void",&note)
    _parameter(&params,i,note.as_str()[1..note.len-1])
   note.clear()
   text=ctx.files[d.file].src
-  li=sigs.build_lines(text)
-  _=doc.emit_doc_above(text,&li,d.line,&note)
+  scratch=sigs.LineIdx{}
+  li=lsp_workspace.lines_for(text,d.file==m.file,lines,&scratch)
+  _=doc.emit_doc_above(text,li,d.line,&note)
  else:
   n=_callable(sm,cal,ci,&label,&params) else return false
  out.push("{\"signatures\":[{\"label\":");sigs.push_jstr(out,label.as_str())
@@ -149,7 +152,7 @@ _signature(sm *Sema,root,off uint,out *Buf) bool:
  out.push_byte('}')
  true
 
-help(sm *Sema,root,off uint) Buf uses alloc mem io:
+help(sm *Sema,root,off uint,lines const *sigs.LineIdx) Buf uses alloc mem io:
  out=Buf{}
- if !_signature(sm,root,off,&out): out.push("null")
+ if !_signature(sm,root,off,lines,&out): out.push("null")
  out

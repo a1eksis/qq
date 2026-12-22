@@ -187,23 +187,6 @@ impl Checker<'_> {
             && self.copied_row(*inner) && self.shared_views(sum, *inner)))
     }
 
-    // A join can select multiple records. A field selects only the addresses
-    // stored at its own offset, never the other borrows of its container.
-    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<VarId> {
-        let ptr = peel_casts(arena, actual);
-        if !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { return Vec::new(); }
-        if self.is_local_expr(ptr) || matches!(arena.get_expr(ptr).0, Expr::Deref(_))
-            || root.is_none() && matches!(arena.get_expr(ptr).0, Expr::AddrOf(_)) {
-            return self.pointer_values(arena, ptr, sum, sc, st, false).into_iter().filter(|p| root.is_some() || !sc.params.contains_key(&p.0)).map(|p| p.0).collect();
-        }
-        let Some(v) = root else { return Vec::new() };
-        if !matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) { return Vec::new(); }
-        if self.is_ty(ptr, |t| matches!(t, Ty::Ptr { inner, .. } if matches!(self.types.get(*inner), Ty::Struct(_)))) && !self.view_record_ptr(sum, ptr) { return Vec::new(); }
-        let (base, off) = self.pointer_path(arena, ptr);
-        if !self.is_local_expr(base) || !self.is_ty(base, |t| matches!(t, Ty::Struct(_))) { return Vec::new(); }
-        st.pointers.iter().filter_map(|&(src, k, owner, _)| (src == v && k == off && owner != v).then_some(owner)).collect()
-    }
-
     // Apply the union of all possible targets' store rows. Only direct pointees of a
     // receiver or mutable argument are written, never their inherited dependencies.
     #[allow(clippy::too_many_arguments)]
@@ -222,7 +205,7 @@ impl Checker<'_> {
             if row == 0 && args.len() < limit { continue; }
             if d != 0 {
                 let Some(ty) = self.call_param_type(callee, self.expr_res.get(&id), d - 1) else { continue };
-                if !matches!(self.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })
+                if !matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. })
                     || !can_store_escape(&self.types, self.mod_meta(), ty, &mut Vec::new())
                 {
                     if self.is_wrapper_target(ty) {
@@ -241,10 +224,13 @@ impl Checker<'_> {
             if place == base || root.is_none() {
                 through.extend(origins.0.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !root.is_some_and(|r| st.inherited.contains(&(r, v)))));
             }
+            let wrap_pl = self.is_wrapper_target(self.expr_ty[place.0 as usize])
+                || !through.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { inner, .. } if self.is_writable_field(*inner)));
             for (si, own) in owners.iter().enumerate() {
                 let (s, src) = slot(si);
                 if d == s || s < limit && row & (1 << s) == 0 { continue; }
                 self.retain_through(arena, id, (place, root, &through), (src, own, None), sum, sc, st);
+                if wrap_pl { self.retain_wrapper(arena, place, own, sum, sc, st); }
             }
         }
     }
@@ -323,14 +309,13 @@ impl Checker<'_> {
             seen.push(ty);
             match *types.get(ty) {
                 Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Closure { .. } => true,
+                Ty::Ptr { is_const: true, inner } if super::thread::has_interior_mut(types, m, inner, &mut Vec::new()) => true,
                 Ty::Slice { inner: i, .. } => is_escape_ty(types, i, &mut Vec::new()),
                 Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, m, i, seen),
-                Ty::Struct(s) => {
-                    if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
-                        return is_escape_ty(types, et, &mut Vec::new());
-                    }
-                    types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen))
-                }
+                Ty::Struct(s) => vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).map_or_else(
+                    || types.structs[s.0 as usize].fields.iter().any(|f| rec(types, m, f.ty, seen)),
+                    |(_, _, et)| is_escape_ty(types, et, &mut Vec::new()),
+                ),
                 Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| rec(types, m, *ft, seen))),
                 _ => false,
             }

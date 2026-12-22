@@ -11,11 +11,28 @@ pub(super) fn extract_param_defaults(f: &FnDecl) -> Vec<Option<ExprId>> {
     }
 }
 
+// The template has no resolved names yet. The concrete pass checks each name.
+fn type_parts(arena: &Arena, id: ExprId, leaf: &impl Fn(&Expr) -> bool) -> bool {
+    match arena.get_expr(id).0 {
+        Expr::Deref(inner) => type_parts(arena, *inner, leaf),
+        Expr::StructLit { ty: Some(TypeExpr::Tuple(marker)), fields } if marker.is_empty() && fields.len() > 1 =>
+            fields.iter().all(|f| type_parts(arena, f.value, leaf)),
+        expr => leaf(expr),
+    }
+}
+
 // Reject executable defaults even when the template is never instantiated.
 fn const_template(arena: &Arena, id: ExprId) -> bool {
     match arena.get_expr(id).0 {
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None
         | Expr::DotIdent(_) | Expr::Ident(_) => true,
+        Expr::Field { base, name } if super::reflect::is_any_type_prop(name)
+            && matches!(arena.get_expr(*base).0, Expr::Deref(_) | Expr::StructLit { .. }) =>
+            type_parts(arena, *base, &|e| match e {
+                Expr::Ident(_) => true,
+                Expr::Field { base, .. } | Expr::GenericRef { base, .. } => const_template(arena, *base),
+                _ => false,
+            }),
         Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. }
         | Expr::GenericRef { base: inner, .. } => const_template(arena, *inner),
         Expr::Binary { lhs, rhs, .. } => const_template(arena, *lhs) && const_template(arena, *rhs),
@@ -146,7 +163,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn is_const_type_node(&self, arena: &Arena, mi: usize, id: ExprId, subst: &FxMap<String, TyId>) -> bool {
-        match arena.get_expr(id).0 {
+        type_parts(arena, id, &|expr| match expr {
             Expr::Ident(n) => {
                 subst.contains_key(n)
                     || self.types.scalar_by_name(n).is_some()
@@ -169,7 +186,7 @@ impl Checker<'_> {
                 _ => false,
             },
             _ => false,
-        }
+        })
     }
 
     fn enum_unit_variant(&self, eid: EnumId, name: &str) -> bool {
@@ -271,7 +288,15 @@ fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
         Expr::None => "none".into(),
         Expr::Ident(n) => n.clone(),
         Expr::DotIdent(n) => format!(".{n}"),
-        Expr::Field { base, name } => format!("{}.{name}", fmt_const_expr_ast(arena, *base)),
+        Expr::Field { base, name } => {
+            let b = fmt_const_expr_ast(arena, *base);
+            if matches!(arena.get_expr(*base).0, Expr::Deref(_)) { format!("({b}).{name}") } else { format!("{b}.{name}") }
+        }
+        Expr::Deref(inner) => format!("*{}", operand(*inner)),
+        Expr::StructLit { ty: Some(TypeExpr::Tuple(marker)), fields } if marker.is_empty() && fields.len() > 1 => {
+            let args = fields.iter().map(|f| fmt_const_expr_ast(arena, f.value)).collect::<Vec<_>>().join(", ");
+            format!("({args})")
+        }
         Expr::GenericRef { base, type_args } => {
             let args = type_args.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
             format!("{}<{args}>", fmt_const_expr_ast(arena, *base))

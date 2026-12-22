@@ -1,0 +1,136 @@
+/// Interior mutability and `Sync` boundary primitives: `NoSync`, `Cell<T>`, and `SyncCell<T>`.
+
+import std/mem
+
+/// Add a field of this type to forbid shared cross-thread reads (`!Sync`) while staying `Send`.
+/// The marker occupies no space and has alignment one.
+struct NoSync{}
+
+/// Single-threaded safe interior-mutable cell (`Send`, `!Sync`, move-only, zero `trust` for callers).
+/// Automatically drops `T` when the cell leaves scope.
+struct Cell<T>:
+ _val T
+ _unsync NoSync
+
+/// Create a `Cell<T>` initialized to `v`.
+new<T>(v T) Cell<T>: Cell<T>{_val=v _unsync=NoSync{}}
+
+/// Copy the inner value out of `self`. Requires a copyable `T` (owning/move-only `T` fails `E123`).
+Cell<T>.get() T: _val
+
+/// Replace the inner value and return ownership of the previous value without copying.
+Cell<T>.replace(v T) T:
+ trust { old=load(&_val); store(&_val,v); old }
+
+/// Store `v` into the cell, dropping any previous owning value after installing the replacement.
+Cell<T>.set(v T):
+ if T.has_close { _=replace(v) }
+ else: trust { store(&_val,v) }
+
+/// Exchange the values of two cells (safe even when `self` and `other` alias).
+Cell<T>.swap(other const *Cell<T>):
+ trust { p=other as *Cell<T>; a=load(&_val); b=load(&p._val); store(&_val,b); store(&p._val,a) }
+
+/// Consume `c` by value and return its inner value without copying or running `T.close()`.
+into_inner<T>(c Cell<T>) T:
+ u=mem.init(c)
+ trust { load(&u.as_ptr()._val) }
+
+/// Audited interior-mutability `Sync` boundary (`Send` and `Sync` iff `T: Send`, move-only).
+/// Constructing or borrowing raw `*T` requires `uses mem` so callers audit synchronization in `trust`.
+/// Automatically drops `T` when the cell leaves scope.
+struct SyncCell<T>:
+ _val T
+
+/// Construct an audited `SyncCell<T>`. Requires `uses mem` so the `Sync` boundary is audited by `qq safety`.
+sync_cell<T>(v T) SyncCell<T> uses mem: SyncCell<T>{_val=v}
+
+/// Borrow a mutable raw pointer to the inner value for synchronized interior mutation. Requires `uses mem`.
+SyncCell<T>.as_ptr() *T uses mem: &_val
+
+/// Borrow a read-only raw pointer to the inner value. Requires `uses mem`.
+SyncCell<T>.as_const_ptr() const *T uses mem: (&_val) as const *T
+
+/// Consume `c` by value and return its inner value (safe: exclusive ownership proves no concurrent readers).
+sync_into_inner<T>(c SyncCell<T>) T:
+ u=mem.init(c)
+ trust { load(&u.as_ptr()._val) }
+
+struct _CProbe: p,tag uint
+_CProbe.close() uses mem { if p!=0 { q=p as *uint; *q+=tag } }
+struct _CZst:
+struct _CPad: a byte, b uint
+struct _CBig: xs uint[24]
+
+struct _Counter:
+ n Cell<uint>
+_Counter.inc(): n.set(n.get()+1)
+_Counter.read() uint: n.get()
+
+_bump_const(c const *Cell<uint>) uint:
+ c.set(c.get()+1)
+ c.get()
+
+_bump_counter(c const *_Counter) uint:
+ c.inc()
+ c.read()
+
+test "NoSync, Cell, and SyncCell layout and single-threaded interior mutability":
+ assert(NoSync.size==0&&NoSync.align==1)
+ assert(Cell<uint>.size==uint.size&&Cell<uint>.align==uint.align&&!Cell<uint>.has_close)
+ assert(Cell<_CProbe>.size==_CProbe.size&&Cell<_CProbe>.align==_CProbe.align&&Cell<_CProbe>.has_close)
+ assert(Cell<_CZst>.size==0&&Cell<_CZst>.align==_CZst.align&&!Cell<_CZst>.has_close)
+ assert(Cell<_CPad>.size==_CPad.size&&Cell<_CPad>.align==_CPad.align)
+ assert(Cell<_CBig>.size==192&&Cell<_CBig>.align==8)
+ assert(SyncCell<uint>.size==uint.size&&SyncCell<uint>.align==uint.align&&!SyncCell<uint>.has_close)
+ assert(SyncCell<_CProbe>.size==_CProbe.size&&SyncCell<_CProbe>.align==_CProbe.align&&SyncCell<_CProbe>.has_close)
+ // Aliased const pointers mutate Cell safely with zero trust.
+ c=new(10 as uint)
+ p const *Cell<uint>=&c
+ q const *Cell<uint>=&c
+ assert(_bump_const(p)==11&&q.get()==11)
+ q.set(25); assert(p.get()==25)
+ assert(p.replace(40)==25&&q.get()==40)
+ d=new(99 as uint)
+ p.swap(&d); assert(q.get()==99&&d.get()==40)
+ p.swap(q); assert(p.get()==99)
+ assert(into_inner(c)==99&&into_inner(d)==40)
+ // Wrapper struct mutates through const * without trust.
+ ctr=_Counter{n=new(5 as uint)}
+ cp const *_Counter=&ctr; cq const *_Counter=&ctr
+ assert(_bump_counter(cp)==6&&cq.read()==6)
+
+test "Cell and SyncCell owning drop, replace, swap, ZST, padded, and large structs":
+ drops=0; dp=(&drops) as uint
+ if true:
+  c=new(_CProbe{p=dp tag=1})
+  cp const *Cell<_CProbe>=&c
+  old=cp.replace(_CProbe{p=dp tag=2})
+  assert(drops==0&&old.tag==1)
+  old.close(); assert(drops==1)
+  cp.set(_CProbe{p=dp tag=4})
+  assert(drops==3)
+  c2=new(_CProbe{p=dp tag=8})
+  cp.swap(&c2)
+  assert(drops==3)
+  cp.swap(cp)
+  assert(drops==3)
+  extracted=into_inner(c2)
+  assert(drops==3&&extracted.tag==4)
+  extracted.close(); assert(drops==7)
+ assert(drops==15)
+ // SyncCell structural drop and sync_into_inner.
+ drops=0
+ if true:
+  sc=trust { sync_cell(_CProbe{p=dp tag=10}) }
+  trust { assert(sc.as_const_ptr().tag==10); sc.as_ptr().tag=20 }
+ assert(drops==20)
+ sc2=trust { sync_cell(_CProbe{p=dp tag=30}) }
+ taken=sync_into_inner(sc2)
+ assert(drops==20&&taken.tag==30)
+ taken.close(); assert(drops==50)
+ // ZST, padded, and large structs.
+ cz=new(_CZst{}); _=cz.get(); cz.set(_CZst{}); _=cz.replace(_CZst{}); _=into_inner(cz)
+ cp2=new(_CPad{a=7 b=0x1234_5678}); p2=cp2.replace(_CPad{a=9 b=42}); assert(p2.a==7&&p2.b==0x1234_5678&&cp2.get().a==9)
+ b0=_CBig{}; for i..24: b0.xs[i]=i*2+1
+ cb=new(b0); got=into_inner(cb); assert(got.xs[0]==1&&got.xs[23]==47)

@@ -9,9 +9,9 @@ import subprocess
 import tempfile
 
 if __package__:
-    from .measure import BENCH_QQ, ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+    from .measure import BENCH_QQ, ROOT, RUN_A64, bench, bench_kernel, host, peak_rss, require_tools, run
 else:
-    from measure import BENCH_QQ, ROOT, RUN_A64, bench, host, peak_rss, require_tools, run
+    from measure import BENCH_QQ, ROOT, RUN_A64, bench, bench_kernel, host, peak_rss, require_tools, run
 
 QQC = os.environ.get("QQ_BIN", os.path.join(ROOT, "target", "release", "qqc"))
 
@@ -81,14 +81,13 @@ static uint64_t mix_work(uint64_t iters) {
     }
     return acc;
 }
-int main(void) {
-    volatile uint64_t n = 100000000ULL;
+int main(int argc, char **argv) {
+    uint64_t n = 100000000ULL + (argc >> 20);
     printf("%" PRIu64 "\\n", mix_work(n));
     return 0;
 }
 """,
         "rs": """\
-use std::hint::black_box;
 fn mix_work(iters: u64) -> u64 {
     let mut acc: u64 = 0xcbf29ce484222325;
     for i in 0..iters {
@@ -99,7 +98,8 @@ fn mix_work(iters: u64) -> u64 {
     acc
 }
 fn main() {
-    println!("{}", mix_work(black_box(100_000_000)));
+    let n = 100_000_000 + (std::env::args().len() as u64 >> 20);
+    println!("{}", mix_work(n));
 }
 """,
     },
@@ -121,20 +121,20 @@ static uint64_t fib(uint64_t n) {
     if (n < 2) return n;
     return fib(n - 1) + fib(n - 2);
 }
-int main(void) {
-    volatile uint64_t n = 38;
+int main(int argc, char **argv) {
+    uint64_t n = 38 + (argc >> 20);
     printf("%" PRIu64 "\\n", fib(n));
     return 0;
 }
 """,
         "rs": """\
-use std::hint::black_box;
 fn fib(n: u64) -> u64 {
     if n < 2 { return n; }
     fib(n - 1) + fib(n - 2)
 }
 fn main() {
-    println!("{}", fib(black_box(38)));
+    let n = 38 + (std::env::args().len() as u64 >> 20);
+    println!("{}", fib(n));
 }
 """,
     },
@@ -163,9 +163,8 @@ main() uses io alloc mem:
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-int main(void) {
-    volatile uint64_t vn = 10000000ULL;
-    size_t n = (size_t)vn;
+int main(int argc, char **argv) {
+    size_t n = 10000000 + (argc >> 20);
     uint8_t *comp = (uint8_t *)calloc(n + 1, 1);
     for (size_t i = 2; i * i <= n; i++) {
         if (!comp[i]) {
@@ -180,9 +179,8 @@ int main(void) {
 }
 """,
         "rs": """\
-use std::hint::black_box;
 fn main() {
-    let n = black_box(10_000_000usize);
+    let n = 10_000_000 + (std::env::args().len() >> 20);
     let mut comp = vec![0u8; n + 1];
     let mut i = 2usize;
     while i * i <= n {
@@ -202,7 +200,7 @@ fn main() {
     },
     "quicksort": {
         "qq": """\
-main() uses io alloc mem:
+main() uses io alloc mem panic:
  n=2_000_000+(args_len()>>20)
  a=alloc(n*8) as *uint
  x=0x123456789abcdef
@@ -210,7 +208,11 @@ main() uses io alloc mem:
   x=x*6364136223846793005+1442695040888963407
   a[i]=x
  sort.sort_u64(a,n)
- print_u(a[0]^a[n>>1]^a[n-1])
+ sum=a[0]
+ for i in 1..n:
+  if a[i]<=a[i-1]: trap()
+  sum+=a[i]*(i+1)
+ print_u(sum)
  free(a)
 """,
         "c": """\
@@ -249,8 +251,8 @@ static void qs_u64(uint64_t *a, size_t lo, size_t hi) {
     }
     ins_u64(a, l, h);
 }
-int main(void) {
-    size_t n = 2000000;
+int main(int argc, char **argv) {
+    size_t n = 2000000 + (argc >> 20);
     uint64_t *a = (uint64_t *)malloc(n * sizeof(uint64_t));
     uint64_t x = 0x123456789abcdefULL;
     for (size_t i = 0; i < n; i++) {
@@ -258,14 +260,19 @@ int main(void) {
         a[i] = x;
     }
     qs_u64(a, 0, n);
-    printf("%" PRIu64 "\\n", a[0] ^ a[n >> 1] ^ a[n - 1]);
+    uint64_t sum = a[0];
+    for (size_t i = 1; i < n; i++) {
+        if (a[i] <= a[i - 1]) abort();
+        sum += a[i] * (i + 1);
+    }
+    printf("%" PRIu64 "\\n", sum);
     free(a);
     return 0;
 }
 """,
         "rs": """\
 fn main() {
-    let n = 2_000_000usize;
+    let n = 2_000_000 + (std::env::args().len() >> 20);
     let mut a = Vec::with_capacity(n);
     let mut x: u64 = 0x123456789abcdef;
     for _ in 0..n {
@@ -273,7 +280,12 @@ fn main() {
         a.push(x);
     }
     a.sort_unstable();
-    println!("{}", a[0] ^ a[n >> 1] ^ a[n - 1]);
+    let mut sum = a[0];
+    for i in 1..n {
+        assert!(a[i] > a[i - 1]);
+        sum = sum.wrapping_add(a[i].wrapping_mul(i as u64 + 1));
+    }
+    println!("{sum}");
 }
 """,
     },
@@ -298,8 +310,8 @@ main() uses io alloc mem:
    for j..n:
     c[row+j]+=aik*b[brow+j]
  sum=0.0
- for i..nn: sum+=c[i]
- print_u((sum*1000.0) as uint)
+ for i..nn: sum+=c[i]*((i%251+1) as f64)
+ print_u((sum*65536.0) as uint)
  free(a); free(b); free(c)
 """,
         "c": """\
@@ -307,9 +319,8 @@ main() uses io alloc mem:
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-int main(void) {
-    volatile size_t vn = 256;
-    size_t n = vn, nn = n * n;
+int main(int argc, char **argv) {
+    size_t n = 256 + (argc >> 20), nn = n * n;
     double *a = (double *)malloc(nn * sizeof(double));
     double *b = (double *)malloc(nn * sizeof(double));
     double *c = (double *)calloc(nn, sizeof(double));
@@ -328,16 +339,15 @@ int main(void) {
         }
     }
     double sum = 0.0;
-    for (size_t i = 0; i < nn; i++) sum += c[i];
-    printf("%" PRIu64 "\\n", (uint64_t)(sum * 1000.0));
+    for (size_t i = 0; i < nn; i++) sum += c[i] * (i % 251 + 1);
+    printf("%" PRIu64 "\\n", (uint64_t)(sum * 65536.0));
     free(a); free(b); free(c);
     return 0;
 }
 """,
         "rs": """\
-use std::hint::black_box;
 fn main() {
-    let n = black_box(256usize);
+    let n = 256 + (std::env::args().len() >> 20);
     let nn = n * n;
     let mut a = vec![0.0f64; nn];
     let mut b = vec![0.0f64; nn];
@@ -358,8 +368,8 @@ fn main() {
             }
         }
     }
-    let sum: f64 = c.iter().sum();
-    println!("{}", (sum * 1000.0) as u64);
+    let sum: f64 = c.iter().enumerate().map(|(i, x)| x * (i % 251 + 1) as f64).sum();
+    println!("{}", (sum * 65536.0) as u64);
 }
 """,
     },
@@ -417,8 +427,8 @@ static inline uint64_t map_get(const U64Map *m, uint64_t k) {
     }
     return 0;
 }
-int main(void) {
-    size_t n = 500000;
+int main(int argc, char **argv) {
+    size_t n = 500000 + (argc >> 20);
     U64Map m = {0};
     for (size_t i = 0; i < n; i++) map_set(&m, (uint64_t)i * 0x9e3779b97f4a7c15ULL + 1, i ^ 0x5a5a5a5aULL);
     uint64_t sum = 0;
@@ -431,7 +441,7 @@ int main(void) {
         "rs": """\
 use std::collections::HashMap;
 fn main() {
-    let n = 500_000u64;
+    let n = 500_000 + (std::env::args().len() as u64 >> 20);
     let mut m: HashMap<u64, u64> = HashMap::new();
     for i in 0..n {
         let k = i.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1);
@@ -469,8 +479,8 @@ main() uses io alloc mem:
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-int main(void) {
-    size_t n = 16777216;
+int main(int argc, char **argv) {
+    size_t n = 16777216 + (argc >> 20);
     uint8_t *buf = (uint8_t *)malloc(n);
     uint64_t x = 0x9e3779b97f4a7c15ULL;
     for (size_t i = 0; i < n; i++) {
@@ -491,7 +501,7 @@ int main(void) {
 """,
         "rs": """\
 fn main() {
-    let n = 16_777_216usize;
+    let n = 16_777_216 + (std::env::args().len() >> 20);
     let mut buf = vec![0u8; n];
     let mut x: u64 = 0x9e3779b97f4a7c15;
     for b in &mut buf {
@@ -645,7 +655,7 @@ def main():
         print()
 
         # 3. Runtime benchmarks
-        print("## 3. Runtime (2 warmups + 7 runs, median / min ms)\n")
+        print("## 3. Runtime (2 warmups + 7 rotating rounds, median / min ms)\n")
         print("| Benchmark | `qqc native -O3` | `qqc aarch64` | `clang -O3` | `rustc -O` | Checksum (all matched) |")
         print("|---|---:|---:|---:|---:|---:|")
         wasm_rows = []
@@ -664,18 +674,11 @@ def main():
                     shutil.copy(path, os.path.join(keep_dir, f"{name}_{tag}"))
                 run([compiler, "build", "-t", "c11", "--release", "-o", os.path.join(keep_dir, f"{name}.c"), pq])
 
-            res, outs = {"a64": "—"}, {}
-            for lbl, bpath in (("nat", b_nat), ("a64", b_a64), ("c", b_c), ("r", b_r)):
-                if lbl == "a64" and not RUN_A64:
-                    continue
-                med, mn, result = bench([bpath], runs=7, warmup=2)
-                res[lbl] = f"{med:.2f} / {mn:.2f}"
-                outs[lbl] = result.stdout.strip()
-            uniq = set(outs.values())
-            if len(uniq) != 1 or "" in uniq:
-                raise AssertionError(f"Checksum mismatch on {name}: {outs}")
-            chk = next(iter(uniq))
-            print(f"| `{name}` | {res['nat']} | {res['a64']} | {res['c']} | {res['r']} | `{chk}` |")
+            binaries = {"nat": b_nat, "c": b_c, "r": b_r}
+            if RUN_A64:
+                binaries["a64"] = b_a64
+            res, chk = bench_kernel(name, binaries, runs=7)
+            print(f"| `{name}` | {res['nat']} | {res.get('a64', '—')} | {res['c']} | {res['r']} | `{chk}` |")
 
             if name in ("mix_work", "sieve") and shutil.which("node"):
                 bw = os.path.join(tmp, f"{name}.wasm")
@@ -685,12 +688,10 @@ def main():
                     raise AssertionError(f"wasm32 checksum mismatch on {name}: {wo} != {chk}")
                 wasm_rows.append((name, wm, wmn, wo))
         print(
-            "\n_Notes: `quicksort` compares `std/sort.qq` (256-way in-place zero-alloc MSB Ska Sort + 4x-unrolled "
-            "prefix-sum branchless two-sided fulcrum introsort + sorting networks + heapsort fallback) against a C11 Hoare "
-            "quicksort (+ cutoff 16) and Rust's `slice::sort_unstable` (ipnsort, branchless). `hashmap` compares `std/map.qq` "
-            "`U64Map` (7-bit SwissTable-style `h2` ctrl tags + contiguous entry array + unkeyed 1-mul mix; opt-in keyed via "
-            "`new_keyed`) against a C11 open-addressing table (splitmix64 + linear probing) and Rust's `std::collections::HashMap` "
-            "(hashbrown + default SipHash)._\n"
+            "\n_Notes: Timings include startup, input generation, computation, checksums and exit. "
+            "`quicksort` compares qq's radix hybrid, C Hoare quicksort and Rust's `sort_unstable`. "
+            "`hashmap` compares `U64Map`, a linear-probing C table and Rust's `HashMap`. "
+            "These measure different algorithms as well as compiler output._\n"
         )
         if wasm_rows:
             print("### Optional: `qqc -t wasm32` hot in V8 (Node, excluding startup)\n")
@@ -742,15 +743,13 @@ def main():
         else:
             print("| Benchmark | `qq` | `Rust` | `C` | `qq` vs `Rust` | `qq` vs `C` |")
             print("|---|---:|---:|---:|---:|---:|")
-            tq = tr = tc = 0
             for name in PROGS:
                 t = toks[name]
-                tq += t["qq"]; tr += t["rs"]; tc += t["c"]
                 print(
                     f"| `{name}` | {t['qq']} | {t['rs']} | {t['c']} "
                     f"| {(t['qq']/t['rs']-1)*100:+.1f}% | {(t['qq']/t['c']-1)*100:+.1f}% |"
                 )
-            print(f"| **Total** | **{tq}** | **{tr}** | **{tc}** | **{(tq/tr-1)*100:+.1f}%** | **{(tq/tc-1)*100:+.1f}%** |\n")
+            print()
 
 
 if __name__ == "__main__":

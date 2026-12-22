@@ -1,6 +1,7 @@
 //! E132 checks across independent operands of a call, record or array.
 mod fields;
 mod mutations;
+pub(super) use fields::std_container_ext_mut_ptr;
 
 use super::collect::Checker;
 use super::fx::{FxSet, NO_TY};
@@ -78,7 +79,7 @@ impl Splits {
 }
 
 impl Checker<'_> {
-    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<bool>) -> bool {
+    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<u64>) -> bool {
         if sc.splits.named.len() < 2 { return false; }
         let (Some(x), Some(y)) = (sc.splits.get(a), sc.splits.get(b)) else { return false };
         sc.auto.proof_uses += 1;
@@ -90,13 +91,10 @@ impl Checker<'_> {
         let Some((Expr::Call { args, .. }, _)) = ctx.0.exprs.get(call.0 as usize) else { return false };
         let n = args.len();
         if !(3..64).contains(&n) { return false; }
-        let offset = match self.expr_res.get(&call) {
-            Some(ExprRes::Fn(_)) => 0,
-            Some(ExprRes::MethodCall { .. }) => 1,
-            _ => return false,
-        };
+        let offset = usize::from(matches!(self.expr_res.get(&call), Some(ExprRes::MethodCall { .. })));
         let (mut i, mut j) = (n, n);
         for (k, arg) in args.iter().enumerate() {
+            if self.scalar_leaf(ctx.0, arg.value, false) { continue; }
             let Some(ExprRes::Local(n)) = self.expr_res.get(&arg.value) else { return false };
             let Some(v) = sc.lookup(n) else { return false };
             if ctx.2.invalidated.contains_key(&v) { return false; }
@@ -341,15 +339,19 @@ impl Checker<'_> {
 
     // Each slice checks lo <= hi before the call. A path therefore proves the
     // first slice ends before the last begins, regardless of argument order.
-    fn slice_chain(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> bool {
-        let n = args.len();
-        if !(3..64).contains(&n) { return false; }
-        let mut spans: Vec<Range> = Vec::with_capacity(n);
-        for arg in args {
-            let Some(r) = self.slice_arg(arena, sc, arg.value, true) else { return false };
-            if spans.first().is_some_and(|s| s.root != r.root) || sc.splits.addressed.iter().any(|&v| r.touches(v)) { return false; }
+    // The mask uses source positions so intervening scalars never inherit the proof.
+    fn slice_chain(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> u64 {
+        let mut mask = 0;
+        let mut spans: Vec<Range> = Vec::with_capacity(args.len());
+        for (k, arg) in args.iter().enumerate() {
+            if self.scalar_leaf(arena, arg.value, false) { continue; }
+            let Some(r) = self.slice_arg(arena, sc, arg.value, true) else { return 0 };
+            if spans.first().is_some_and(|s| s.root != r.root) || sc.splits.addressed.iter().any(|&v| r.touches(v)) { return 0; }
+            mask |= 1 << k;
             spans.push(r);
         }
+        let n = spans.len();
+        if n < 3 { return 0; }
         let mut before = [0u64; 64];
         for (i, a) in spans.iter().enumerate() {
             for (j, b) in spans.iter().enumerate() {
@@ -364,11 +366,11 @@ impl Checker<'_> {
         }
         for i in 0..n {
             for j in 0..i {
-                if before[i] & (1 << j) == 0 && before[j] & (1 << i) == 0 { return false; }
+                if before[i] & (1 << j) == 0 && before[j] & (1 << i) == 0 { return 0; }
             }
         }
         sc.auto.proof_uses += 1;
-        true
+        mask
     }
 
     // An unqualified method call is recorded as Fn with no receiver expression.
@@ -401,7 +403,7 @@ impl Checker<'_> {
         let mut arg = Operand { arena_slot, ..Operand::default() };
         // A write through a view record needs exclusive access to the slots,
         // while their existing string data still conflicts with another writer.
-        if known && mutable && self.writes_view_record(sum, st, id)
+        if known && mutable && (self.writes_view_record(sum, st, id) || self.writes_view_storage(sum, st, id))
             && let Some(v) = self.local_root_vid(arena, id, sc) && let Some(owners) = st.borrows.get(&v) {
             self.push_keys(arena, id, true, sc, st, &mut arg.borrows);
             for &o in owners {
@@ -460,7 +462,7 @@ impl Checker<'_> {
             // A callee may close a transferred owner while reading another argument.
             let pt = self.array_param_type(a.value, callee, res, pi);
             let view = self.array_view(a.value, pt);
-            let moved = sum.is_owning_expr(&self.types, &self.expr_ty, a.value) && !(view && self.is_local_expr(a.value));
+            let moved = sum.is_move_expr(&self.types, &self.expr_ty, a.value) && !(view && self.is_local_expr(a.value));
             let exclusive = self.call_arg_is_mut(callee, res, pi) || moved;
             groups.push(self.alias_operand(ctx, sc, (a.value, pt), exclusive, false, aslot, known));
         }

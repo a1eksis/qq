@@ -244,7 +244,7 @@ impl Checker<'_> {
         match self.resolve_imported_mod(ctx.module, name, span, ctx.report, Self::has_global) {
             Ok(Some(tmi)) => {
                 let gid = self.global_map[tmi][name];
-                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                ctx.used_effects = ctx.used_effects.union(Effects::STATE);
                 if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
                 return Some(Ok(self.globals[gid.0 as usize].ty));
             }

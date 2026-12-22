@@ -6,11 +6,11 @@ Open a `.qq` file for syntax highlighting, one-space indentation and doc comment
 
 [Install qq](https://qq-lang.com/install/) for the language server. Restart VS Code after changing PATH or set `qq.executablePath` to the absolute path of `qq` in User Settings. If you built the compiler yourself, keep the matching `std/` alongside `bin/`.
 
-To build the extension, put that compiler on PATH. The build uses it to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js and the VS Code CLI installed, run
+To build the extension, put that compiler on PATH. The build uses it to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js, Python 3, and the VS Code CLI installed, run
 
 ```sh
 npm ci
-npx @vscode/vsce package --out qq.vsix
+npm run package
 code --install-extension qq.vsix
 ```
 
@@ -18,7 +18,7 @@ Use **qq: Restart Language Server** after changing the executable. Check **Outpu
 
 ## Try it
 
-Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Change its doc comment without saving, then hover over the call in `main.qq`. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
+Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Edit its `///` comment without saving. Hover over the call in `main.qq` or request completion after `report.` to see the new text. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
 
 For a quick fix, type `main(): puts("hello")` in a new qq buffer. Use Quick Fix to add `uses io`. Format Document uses the compiler formatter.
 
@@ -29,6 +29,8 @@ Click the book in the status bar or run **qq: Read As…**. Pick Python, JavaScr
 **Ctrl+K, V** toggles the pane. On macOS use **⌘K, V**. The setting is `qq.readingStyle` and defaults to `Off`.
 
 Edit the source on the left. The tabs on the right (`main.qq.py`, `main.qq.ts`, `main.qq.go`) are read-only views. The compiler parses qq locally and formats each view as you type. No other language tools are required. These views explain the code and aren’t meant to run. A `qq |` comment preserves a declaration the reader can't express. Reading pauses for incomplete syntax or files over 128 KiB.
+
+In Python and TypeScript views, `ignore_error(check, read())` discards an error from `check` while letting an error from `read()` propagate. For a call whose signature is outside the file, `discard_result` marks the explicit discard without guessing which errors the call can return.
 
 ## Extension test
 

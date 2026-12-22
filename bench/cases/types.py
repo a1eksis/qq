@@ -505,9 +505,9 @@ main():
         "optional_presence", "cap", "run", "pass",
         """import std/vec
 mut hits=0
-probe(ok bool) ?uint uses mem { hits++; if ok: 0 else: none }
+probe(ok bool) ?uint uses state { hits++; if ok: 0 else: none }
 has<T>(o ?T) bool: none!=o
-main() uses alloc mem:
+main() uses alloc state:
  x ?uint=none; y ?uint=0; nested ? ?uint=x
  assert(x==none && none==x && y!=none && none!=y)
  assert(nested!=none && has<?uint>(nested))
@@ -526,15 +526,15 @@ main() uses alloc mem:
         "optional_presence_cleanup", "cap", "run", "pass",
         """mut trace=0
 struct Leaf: n uint
-Leaf.close() uses mem { trace=trace*10+n; n=0 }
+Leaf.close() uses state { trace=trace*10+n; n=0 }
 mk(n uint) ?Leaf: if n>0: Leaf{n} else: none
 attempt(ok bool) ?Leaf!bad { ok else bad; mk(4) }
-step(ok bool) bool!bad uses mem: attempt(ok)?!=none
-branch(flag bool) uses mem:
+step(ok bool) bool!bad uses state: attempt(ok)?!=none
+branch(flag bool) uses state:
  x=mk(3)
  assert((if flag: mk(2) else: x)!=none)
  assert(x!=none)
-main() uses mem:
+main() uses state:
  assert(none!=mk(1))
  assert(trace==1)
  if none==mk(0): assert(trace==1)

@@ -1,0 +1,152 @@
+/// Single-precision IEEE-754 (`f32`) graphics, interpolation, rounding, and transcendental math helpers.
+
+import std/math
+
+/// Single-precision ratio of a circle's circumference to its diameter (`pi`).
+const PI f32 = math.PI
+/// Single-precision full turn in radians (`2 * pi`).
+const TAU f32 = math.TAU
+/// Single-precision Euler's number (`e`).
+const E f32 = math.E
+/// Single-precision natural logarithm of 2 (`ln(2)`).
+const LN2 f32 = math.LN2
+
+/// Clears the IEEE-754 sign bit of a single-precision float (`abs_f32(-0.0) == +0.0`).
+abs_f32(x f32) f32: math.abs_f32(x)
+/// Single-precision IEEE-754 `fmin` ignores a single NaN and orders `-0.0 < +0.0`.
+min_f32(a,b f32) f32: math.min_f32(a,b)
+/// Single-precision IEEE-754 `fmax` ignores a single NaN and prefers `+0.0`.
+max_f32(a,b f32) f32: math.max_f32(a,b)
+/// Clamps `x` to `[lo, hi]` in single precision, preserving a NaN input.
+clamp_f32(x,lo,hi f32) f32: math.clamp_f32(x,lo,hi)
+/// Linearly interpolates between `a` and `b` by `t` in single precision (exact at `t == 0`, `t == 1`, and `a == b`).
+lerp_f32(a,b,t f32) f32: math.lerp_f32(a,b,t)
+/// Smooth Hermite interpolation between edges `e0` and `e1` in single precision.
+smoothstep_f32(e0,e1,x f32) f32: math.smoothstep_f32(e0,e1,x)
+/// Rounds `x` down to the nearest single-precision integer, preserving signed zero.
+floor_f32(x f32) f32: math.floor_f32(x)
+/// Rounds `x` up to the nearest single-precision integer, preserving signed zero.
+ceil_f32(x f32) f32: math.ceil_f32(x)
+/// Truncates `x` toward zero in single precision, preserving signed zero.
+trunc_f32(x f32) f32: math.trunc_f32(x)
+/// Rounds `x` to the nearest single-precision integer, with halfway ties away from zero.
+round_f32(x f32) f32: math.round_f32(x)
+/// Returns the fractional part `x - floor_f32(x)` in single precision.
+fract_f32(x f32) f32: math.fract_f32(x)
+/// Correctly-rounded IEEE-754 single-precision square root.
+sqrt_f32(x f32) f32: math.sqrt_f32(x)
+/// Returns the single-precision sine of an angle in radians.
+sin_f32(x f32) f32: math.sin_f32(x)
+/// Returns the single-precision cosine of an angle in radians.
+cos_f32(x f32) f32: math.cos_f32(x)
+/// Returns the single-precision tangent of an angle in radians.
+tan_f32(x f32) f32: math.tan_f32(x)
+/// Returns the single-precision principal arctangent in radians (`[-pi/2, pi/2]`).
+atan_f32(x f32) f32: math.atan_f32(x)
+/// Returns the single-precision quadrant-aware angle of `(x, y)` in radians (`[-pi, pi]`).
+atan2_f32(y,x f32) f32: math.atan2_f32(y,x)
+/// Returns the single-precision principal arcsine in radians (`[-pi/2, pi/2]`), or NaN for `|x| > 1`.
+asin_f32(x f32) f32: math.asin_f32(x)
+/// Returns the single-precision principal arccosine in radians (`[0, pi]`), or NaN for `|x| > 1`.
+acos_f32(x f32) f32: math.acos_f32(x)
+/// Overflow- and underflow-safe single-precision Euclidean distance `sqrt(x^2 + y^2)`.
+hypot_f32(x,y f32) f32: math.hypot_f32(x,y)
+/// Returns the single-precision natural exponential `e^x`.
+exp_f32(x f32) f32: math.exp_f32(x)
+/// Returns the single-precision natural logarithm `ln(x)`.
+ln_f32(x f32) f32: math.ln_f32(x)
+/// Returns single-precision `x^y` covering IEEE-754 special cases.
+pow_f32(x,y f32) f32: math.pow_f32(x,y)
+
+_f32_bits(x f32) uint:
+ b = math.f64_bits(x as f64)
+ s = (b >> 32) & 0x8000_0000
+ e = (b >> 52) & 0x7ff
+ m = b & 0x000f_ffff_ffff_ffff
+ if e == 0: return s
+ if e == 0x7ff: return s | 0x7f80_0000 | (if m != 0: 0x0040_0000 else: 0)
+ if e <= 896: return s | (((1 << 52) | m) >> (29 + (897 - e)))
+ s | ((e - 896) << 23) | (m >> 29)
+
+_f32_from_bits(u uint) f32:
+ s = (u & 0x8000_0000) << 32
+ e = (u >> 23) & 0xff
+ m = u & 0x007f_ffff
+ if e == 0:
+  if m == 0: return math.f64_from_bits(s) as f32
+  v = (m as f64) * math.f64_from_bits(874 << 52)
+  return (if s != 0: -v else: v) as f32
+ if e == 0xff: return math.f64_from_bits(s | 0x7ff0_0000_0000_0000 | (m << 29)) as f32
+ math.f64_from_bits(s | ((e + 896) << 52) | (m << 29)) as f32
+
+_ulp_ok(got f32, want_bits, max_ulp uint) bool:
+ gb = _f32_bits(got)
+ diff = if gb >= want_bits: gb - want_bits else: want_bits - gb
+ diff <= max_ulp
+
+test "f32 abs min max clamp rounding fract":
+ nz = _f32_from_bits(0x8000_0000); qn = math.nan() as f32; pi = math.inf() as f32; ni = -pi
+ sub = _f32_from_bits(1); submax = _f32_from_bits(0x007f_ffff); fmax = _f32_from_bits(0x7f7f_ffff)
+ assert(_f32_bits(abs_f32(nz)) == 0 && abs_f32(-2.5) == 2.5 && abs_f32(ni) == pi && abs_f32(-sub) == sub)
+ assert(math.is_nan(abs_f32(-qn) as f64) && (_f32_bits(abs_f32(-qn)) & 0x8000_0000) == 0)
+ assert(min_f32(qn, 1.0) == 1.0 && min_f32(1.0, qn) == 1.0 && max_f32(qn, 1.0) == 1.0 && max_f32(1.0, qn) == 1.0)
+ assert(_f32_bits(min_f32(0.0, nz)) == 0x8000_0000 && _f32_bits(min_f32(nz, 0.0)) == 0x8000_0000)
+ assert(_f32_bits(max_f32(0.0, nz)) == 0 && _f32_bits(max_f32(nz, 0.0)) == 0)
+ assert(math.is_nan(clamp_f32(qn, 0.0, 1.0) as f64) && clamp_f32(2.5, 0.0, 1.0) == 1.0 && clamp_f32(-1.0, 0.0, 1.0) == 0.0)
+ assert(_f32_bits(clamp_f32(nz, 0.0, 1.0)) == 0 && _f32_bits(clamp_f32(0.0, -1.0, nz)) == 0x8000_0000)
+ assert(clamp_f32(pi, -1.0, 1.0) == 1.0 && clamp_f32(ni, -1.0, 1.0) == -1.0)
+ assert(trunc_f32(1.9) == 1.0 && trunc_f32(-1.9) == -1.0 && _f32_bits(trunc_f32(nz)) == 0x8000_0000 && _f32_bits(trunc_f32(-sub)) == 0x8000_0000)
+ assert(trunc_f32(fmax) == fmax && math.is_nan(trunc_f32(qn) as f64))
+ assert(floor_f32(1.9) == 1.0 && floor_f32(-1.1) == -2.0 && floor_f32(-sub) == -1.0 && floor_f32(sub) == 0.0 && _f32_bits(floor_f32(nz)) == 0x8000_0000 && floor_f32(ni) == ni)
+ assert(ceil_f32(1.1) == 2.0 && ceil_f32(-1.9) == -1.0 && _f32_bits(ceil_f32(-0.5)) == 0x8000_0000 && ceil_f32(sub) == 1.0 && _f32_bits(ceil_f32(-sub)) == 0x8000_0000)
+ near_half = _f32_from_bits(0x3eff_ffff)
+ assert(round_f32(near_half) == 0.0 && _f32_bits(round_f32(-near_half)) == 0x8000_0000 && round_f32(0.5) == 1.0 && round_f32(-0.5) == -1.0 && round_f32(-1.5) == -2.0)
+ assert(round_f32(8388607.5) == 8388608.0 && round_f32(8388607.0) == 8388607.0 && round_f32(fmax) == fmax && round_f32(submax) == 0.0)
+ assert(fract_f32(1.75) == 0.75 && fract_f32(-0.25) == 0.75 && fract_f32(2.0) == 0.0 && _f32_bits(fract_f32(nz)) == 0)
+ assert(math.is_nan(fract_f32(pi) as f64) && math.is_nan(fract_f32(qn) as f64))
+
+test "f32 lerp and smoothstep":
+ nz = _f32_from_bits(0x8000_0000); qn = math.nan() as f32; pi = math.inf() as f32; ni = -pi
+ assert(lerp_f32(2.0, 6.0, 0.0) == 2.0 && lerp_f32(2.0, 6.0, 1.0) == 6.0 && lerp_f32(2.0, 6.0, 0.25) == 3.0)
+ assert(lerp_f32(2.0, 6.0, 1.5) == 8.0 && lerp_f32(2.0, 6.0, -0.5) == 0.0)
+ assert(lerp_f32(1e38, 1e38, 0.3) == 1e38 && lerp_f32(1e38, -1e38, 0.5) == 0.0)
+ assert(_f32_bits(lerp_f32(nz, 1.0, 0.0)) == 0x8000_0000 && _f32_bits(lerp_f32(1.0, nz, 1.0)) == 0x8000_0000)
+ assert(lerp_f32(1.0, 2.0, pi) == pi && lerp_f32(1.0, 2.0, ni) == ni)
+ assert(math.is_nan(lerp_f32(qn, 1.0, 0.5) as f64) && math.is_nan(lerp_f32(1.0, qn, 0.0) as f64) && math.is_nan(lerp_f32(1.0, 2.0, qn) as f64))
+ assert(smoothstep_f32(0.0, 1.0, -0.5) == 0.0 && smoothstep_f32(0.0, 1.0, 0.0) == 0.0 && smoothstep_f32(0.0, 1.0, 0.5) == 0.5 && smoothstep_f32(0.0, 1.0, 1.0) == 1.0 && smoothstep_f32(0.0, 1.0, 2.0) == 1.0)
+ t f32 = 0.25
+ expected = 3.0 * t * t - 2.0 * t * t * t
+ assert(smoothstep_f32(10.0, 14.0, 11.0) == expected)
+ assert(smoothstep_f32(2.0, 2.0, 1.5) == 0.0 && smoothstep_f32(2.0, 2.0, 2.0) == 1.0)
+ assert(smoothstep_f32(4.0, 2.0, 4.0) == 0.0 && smoothstep_f32(4.0, 2.0, 3.0) == 0.5 && smoothstep_f32(4.0, 2.0, 2.0) == 1.0)
+ assert(smoothstep_f32(0.0, 1.0, pi) == 1.0 && smoothstep_f32(0.0, 1.0, ni) == 0.0 && math.is_nan(smoothstep_f32(0.0, 1.0, qn) as f64))
+
+test "f32 trig inverse trig hypot exp ln pow accuracy and edge cases":
+ nz = _f32_from_bits(0x8000_0000); qn = math.nan() as f32; pi = math.inf() as f32; ni = -pi
+ sub = _f32_from_bits(1); fmax = _f32_from_bits(0x7f7f_ffff); near1 = _f32_from_bits(0x3f7f_ffff)
+ assert(_f32_bits(sin_f32(nz)) == 0x8000_0000 && sin_f32(0.0) == 0.0 && cos_f32(0.0) == 1.0 && cos_f32(nz) == 1.0)
+ assert(math.is_nan(sin_f32(pi) as f64) && math.is_nan(cos_f32(ni) as f64) && math.is_nan(tan_f32(pi) as f64) && math.is_nan(sin_f32(qn) as f64))
+ assert(_ulp_ok(sin_f32(1.0), 0x3f57_6aa4, 1) && _ulp_ok(cos_f32(1.0), 0x3f0a_5140, 1) && _ulp_ok(tan_f32(1.0), 0x3fc7_5923, 1))
+ assert(_ulp_ok(sin_f32(fmax), 0xbf05_99b3, 1) && _ulp_ok(cos_f32(fmax), 0x3f5a_5f96, 1) && _ulp_ok(tan_f32(fmax), 0xbf1c_9eca, 1))
+ assert(sin_f32(sub) == sub && sin_f32(-sub) == -sub && cos_f32(sub) == 1.0 && _f32_bits(tan_f32(nz)) == 0x8000_0000)
+ assert(abs_f32(math.sin_f32(math.PI * 0.5) - 1.0) < 1e-6 && abs_f32(math.cos_f32(math.PI) + 1.0) < 1e-6 && abs_f32(PI - math.PI) == 0.0)
+ assert(_f32_bits(atan_f32(nz)) == 0x8000_0000 && _ulp_ok(atan_f32(1.0), 0x3f49_0fdb, 1) && _ulp_ok(atan_f32(2.5), 0x3f98_5b6c, 1))
+ assert(atan_f32(pi) == (PI * 0.5) && math.is_nan(atan_f32(qn) as f64))
+ assert(_f32_bits(atan2_f32(nz, 0.0)) == 0x8000_0000 && _ulp_ok(atan2_f32(1.0, -1.0), 0x4016_cbe4, 1))
+ assert(atan2_f32(nz, nz) == -PI && atan2_f32(0.0, nz) == PI && math.is_nan(atan2_f32(qn, 1.0) as f64))
+ assert(_f32_bits(asin_f32(nz)) == 0x8000_0000 && asin_f32(0.0) == 0.0 && asin_f32(1.0) == PI * 0.5 && asin_f32(-1.0) == -PI * 0.5)
+ assert(_ulp_ok(asin_f32(0.5), 0x3f06_0a92, 1) && _ulp_ok(asin_f32(near1), 0x3fc9_048a, 1) && asin_f32(sub) == sub)
+ assert(math.is_nan(asin_f32(1.01) as f64) && math.is_nan(asin_f32(-1.01) as f64) && math.is_nan(asin_f32(pi) as f64) && math.is_nan(asin_f32(qn) as f64))
+ assert(acos_f32(1.0) == 0.0 && acos_f32(-1.0) == PI && acos_f32(0.0) == PI * 0.5 && acos_f32(nz) == PI * 0.5)
+ assert(_ulp_ok(acos_f32(0.5), 0x3f86_0a92, 1) && _ulp_ok(acos_f32(near1), 0x39b5_04f3, 1) && _ulp_ok(acos_f32(-near1), 0x4049_0a32, 1))
+ assert(math.is_nan(acos_f32(1.01) as f64) && math.is_nan(acos_f32(ni) as f64) && math.is_nan(acos_f32(qn) as f64))
+ assert(hypot_f32(3.0, 4.0) == 5.0 && _f32_bits(hypot_f32(nz, nz)) == 0 && hypot_f32(pi, qn) == pi && hypot_f32(qn, ni) == pi)
+ assert(_ulp_ok(hypot_f32(1e38, 1e38), 0x7ed4_c986, 1) && _ulp_ok(hypot_f32(1e-40, 1e-40), 0x0001_8a39, 1) && hypot_f32(fmax, fmax) == pi)
+ assert(exp_f32(0.0) == 1.0 && exp_f32(nz) == 1.0 && exp_f32(pi) == pi && exp_f32(ni) == 0.0 && exp_f32(90.0) == pi && exp_f32(-105.0) == 0.0 && math.is_nan(exp_f32(qn) as f64))
+ assert(_ulp_ok(exp_f32(1.0), 0x402d_f854, 1) && _ulp_ok(exp_f32(88.72283), 0x7f7f_ff84, 1) && _ulp_ok(exp_f32(-100.0), 0x0000_001b, 1))
+ assert(ln_f32(1.0) == 0.0 && ln_f32(0.0) == ni && ln_f32(nz) == ni && ln_f32(pi) == pi && math.is_nan(ln_f32(-1.0) as f64) && math.is_nan(ln_f32(qn) as f64))
+ assert(_ulp_ok(ln_f32(2.0), 0x3f31_7218, 1) && _ulp_ok(ln_f32(fmax), 0x42b1_7218, 1) && _ulp_ok(ln_f32(sub), 0xc2ce_8ed0, 1))
+ assert(pow_f32(qn, 0.0) == 1.0 && pow_f32(1.0, qn) == 1.0 && pow_f32(-1.0, pi) == 1.0 && pow_f32(nz, -3.0) == ni && pow_f32(nz, -2.0) == pi)
+ assert(_f32_bits(pow_f32(nz, 3.0)) == 0x8000_0000 && _f32_bits(pow_f32(nz, 2.0)) == 0 && math.is_nan(pow_f32(-2.0, 0.5) as f64))
+ assert(_ulp_ok(pow_f32(2.5, 3.5), 0x41c5_a471, 1) && _ulp_ok(pow_f32(10.0, 38.0), 0x7e96_7699, 1) && pow_f32(2.0, 128.0) == pi && pow_f32(2.0, -149.0) == sub)
+ assert(sqrt_f32(4.0) == 2.0 && _f32_bits(sqrt_f32(nz)) == 0x8000_0000 && math.is_nan(sqrt_f32(-1.0) as f64))

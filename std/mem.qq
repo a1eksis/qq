@@ -1,8 +1,14 @@
-/// Bump `Arena` and byte `cmp`.
+/// Bump `Arena`, `Uninit<T>` manual-lifecycle storage, and byte `cmp`.
 
 const _UMAX=0xffff_ffff_ffff_ffff
 /// Round `x` up to the power-of-two alignment `a`. Unsigned overflow wraps.
 align(x,a): align_up(x,a)
+
+/// Copy n numeric or boolean elements within a slice. Both ranges must fit and may overlap.
+copy_within<T>(a []T,dst,src,n uint):
+ if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return }
+ _=a[src..src+n]; _=a[dst..dst+n]
+ if n>0&&dst!=src: trust { memcpy(a.ptr+dst*T.size,a.ptr+src*T.size,n*T.size) }
 
 /// Lexicographical compare of `n` bytes (-1, 0, 1).
 cmp(a const *byte,b const *byte,n) int uses mem:
@@ -45,6 +51,31 @@ Arena.reset(): used=0
 /// Free the arena storage and invalidate all pointers and views into it.
 Arena.close() uses alloc { if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 } }
 
+/// Uninitialized or manually managed storage for `T` with identical size and alignment.
+/// Does not run `T.close()` on scope exit. Inherits `Send`/`Sync` and move-only rules from `T`.
+struct Uninit<T>: _val T
+
+/// Return uninitialized storage for `T`. Reading before `write` is UB (traps `TRAP_UNINIT` in `interp`).
+uninit<T>() Uninit<T> { u Uninit<T>; u }
+
+/// Wrap an initialized `v` without running `T.close()` when the wrapper leaves scope.
+init<T>(v T) Uninit<T>: Uninit<T>{_val=v}
+
+/// Write `v` into the slot without dropping any prior value. Safe to call, but overwriting an initialized owner leaks.
+Uninit<T>.write(v T): trust { store(&_val,v) }
+
+/// Move an initialized `T` out of the slot and leave it uninitialized. Requires `uses mem`.
+Uninit<T>.take() T uses mem: load(&_val)
+
+/// Drop an initialized `T` in place and leave the slot uninitialized. Requires `uses mem`.
+Uninit<T>.drop_in_place() uses mem: if T.has_close: drop_val(&_val)
+
+/// Mutable pointer to the underlying `T` storage. Requires `uses mem`.
+Uninit<T>.as_ptr() *T uses mem: &_val
+
+/// Const pointer to the underlying `T` storage. Requires `uses mem`.
+Uninit<T>.as_const_ptr() const *T uses mem: (&_val) as const *T
+
 test "arena bump, align, overflow, reset, dup, and cmp":
  a=arena_new(1024); p0=a.push(0,8) as uint; p1=a.push(13,8) as uint; p2=a.push(16,8) as uint
  assert(p0!=0&&p0==p1&&(p1&7)==0&&p2==p1+16&&a.used==32)
@@ -71,3 +102,53 @@ test "arena bump, align, overflow, reset, dup, and cmp":
    cb[1+pos]=0xff; ca[1+pos]=0x7f
    assert(cmp(ca.ptr+1,cb.ptr+1,ln)==-1&&cmp(cb.ptr+1,ca.ptr+1,ln)==1)
    b=((1+pos)*7+1) as byte; ca[1+pos]=b; cb[1+pos]=b
+
+struct _UProbe: p uint, tag uint
+_UProbe.close() uses mem { if p!=0 { q=p as *uint; *q+=tag } }
+struct _UZst:
+struct _UPad: a byte, b uint
+struct _UBig: xs uint[24]
+
+test "Uninit layout, ownership, ZST, padding, large struct, and reuse":
+ assert(Uninit<uint>.size==uint.size&&Uninit<uint>.align==uint.align&&!Uninit<uint>.has_close)
+ assert(Uninit<_UProbe>.size==_UProbe.size&&Uninit<_UProbe>.align==_UProbe.align&&!Uninit<_UProbe>.has_close)
+ assert(Uninit<_UZst>.size==0&&Uninit<_UZst>.align==_UZst.align&&!Uninit<_UZst>.has_close)
+ assert(Uninit<_UPad>.size==_UPad.size&&Uninit<_UPad>.align==_UPad.align)
+ assert(Uninit<_UBig>.size==192&&Uninit<_UBig>.align==8)
+ // Scalar write, pointer views, take, and reuse.
+ u=uninit<uint>(); u.write(41)
+ trust { assert(*u.as_const_ptr()==41); *u.as_ptr()=42; assert(u.take()==42) }
+ u.write(99); assert(trust { u.take() }==99)
+ // Owning value: uninit never drops, init suppresses auto-drop, take/drop_in_place manage lifecycle.
+ drops=0; dp=(&drops) as uint
+ empty=uninit<_UProbe>()
+ slot=init(_UProbe{p=dp tag=1})
+ assert(drops==0)
+ trust { slot.drop_in_place() }
+ assert(drops==1)
+ slot.write(_UProbe{p=dp tag=2})
+ taken=trust { slot.take() }
+ assert(drops==1&&taken.tag==2)
+ taken.close(); assert(drops==3)
+ // Reuse after take.
+ slot.write(_UProbe{p=dp tag=4})
+ trust { slot.drop_in_place() }
+ assert(drops==7)
+ _=empty
+ // Field-by-field initialization of padded struct via as_ptr (padding bytes stay uninit).
+ up=uninit<_UPad>()
+ trust { p=up.as_ptr(); p.a=7; p.b=0x1234_5678; got=up.take(); assert(got.a==7&&got.b==0x1234_5678) }
+ // Large struct & ZST.
+ ub=uninit<_UBig>()
+ b0=_UBig{}; for i..24: b0.xs[i]=i*3+1
+ ub.write(b0)
+ b1=trust { ub.take() }
+ assert(b1.xs[0]==1&&b1.xs[23]==70)
+ uz=uninit<_UZst>(); uz.write(_UZst{}); _=trust { uz.take() }; uz.write(_UZst{}); trust { uz.drop_in_place() }
+ // Array of Uninit<owning>: initialize subset, drop only initialized slots.
+ arr Uninit<_UProbe>[3]
+ arr[0].write(_UProbe{p=dp tag=8})
+ arr[2].write(_UProbe{p=dp tag=16})
+ assert(drops==7)
+ trust { arr[0].drop_in_place(); arr[2].drop_in_place() }
+ assert(drops==31)

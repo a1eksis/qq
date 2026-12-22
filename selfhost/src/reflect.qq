@@ -19,6 +19,27 @@ struct ExpCtx: fc *chk.FnCtx, mi, sub_s, sub_n uint, scope Vec<str>, fenv Vec<Fi
 
 ExpCtx.close() uses alloc { scope.close(); fenv.close() }
 
+// Composite operands share construction while each caller retains its own name lookup.
+pkg struct TypeOperand: sm *Sema, ordinary ?*chk.FnCtx, expanded ?*ExpCtx, mi uint, report bool
+
+TypeOperand._resolve(id uint) uint uses alloc mem io:
+ if ec=expanded: return rf_eval_type(ec,id)
+ if fc=ordinary: return cexpr.resolve_type_node(fc,id)
+ consts.resolve_type_node(sm,mi,id,report)
+
+pkg composite_type(op TypeOperand, id uint) uint uses alloc mem io:
+ sm=op.sm; ex=sm.ctx.exprs[id]
+ if ex.kind==EK_DEREF:
+  inner=op._resolve(ex.a)
+  return if inner==NO || inner==T_ERR: inner else: sm.mk_ptr(false,inner)
+ if ex.kind!=EK_STRUCT || !ex.flag || ex.c<2: return NO
+ parts=vec.with_cap<uint>(ex.c)
+ for i..ex.c:
+  ty=op._resolve(sm.ctx.lfields[ex.b+i].val)
+  if ty==NO || ty==T_ERR { parts.close(); return ty }
+  parts.push(ty)
+ lambda.intern_tuple(sm,parts)
+
 ExpCtx.in_scope(name str) bool:
  for i..scope.len { if scope[i] == name: return true }
  false
@@ -167,31 +188,50 @@ depth0_ctrl(ctx *Ctx, s, n uint) (bool, bool):
   elif k == SK_UNPACK { hb, hc = _expr_d0_ctrl(ctx, st.c); brk = brk || hb; cont = cont || hc }
  (brk, cont)
 
-_has_non_fn_val(sm *Sema, mi uint, nm str) bool uses alloc mem io:
+_declares_value(sm *Sema, mi uint, nm str) bool:
+ m=sm.ctx.mods[mi]
+ for i..m.decl_n:
+  d=sm.ctx.decls[m.decl_s+i]
+  if d.name==nm && (d.kind in DK_CONST,DK_GLOBAL): return true
+ false
+
+pkg has_non_fn_val(sm *Sema, mi uint, nm str, early bool=false) bool uses alloc mem io:
  kb byte[128]; lk = key_mi_buf(kb, mi, nm, &sm.ctx.sp)
  if sm.glob_map.has(lk) || sm.const_map.has(lk) || sm.const_arr_map.has(lk): return true
- imports.resolve_imported(sm, mi, nm, imports.PK_ASSIGN, 0, 0, 0, false) < imports.IMP_AMBIG
+ if imports.resolve_imported(sm, mi, nm, imports.PK_ASSIGN, 0, 0, 0, false) < imports.IMP_AMBIG: return true
+ // Module constants are evaluated before globals and fixed arrays enter the value maps.
+ if !early: return false
+ if _declares_value(sm,mi,nm): return true
+ if mi>=sm.has_imp.len || sm.has_imp[mi]==0 || pool.is_priv(nm): return false
+ for head in [sm.sel_head.get(lk) ?? NO,sm.glob_head[mi]]:
+  cur=head
+  while cur!=NO:
+   node=sm.imp_nodes[cur]
+   if _declares_value(sm,node.tmi,nm) && !imports.hidden(sm.ctx,mi,node.tmi,nm): return true
+   cur=node.next
+ false
 
 rf_eval_type(ec *ExpCtx, id uint) uint uses alloc mem io:
  sm = ec.fc.sm; ctx = sm.ctx; ex = ctx.exprs[id]
+ if ex.kind==EK_DEREF || (ex.kind==EK_STRUCT && ex.flag): return composite_type(TypeOperand{=sm expanded=ec},id)
  if ex.kind == EK_IDENT:
   rt = parse_rf_ty(ex.s); if rt != NO: return rt
   if ec.in_scope(ex.s) || ec.find_field(ex.s) != NO || ec.find_idx(ex.s) != NO: return NO
   st = mono.subst_lookup(sm, ec.sub_s, ec.sub_n, ex.s); if st != NO: return st
-  if _has_non_fn_val(sm, ec.mi, ex.s): return NO
+  if has_non_fn_val(sm, ec.mi, ex.s): return NO
   sc = scalar_by_name(ex.s); if sc != NO: return sc
   ut = imports.resolve_unqual_ty(sm, ec.mi, ex.s, ex.file, ex.line, ex.col, false)
   return if ut == T_ERR: NO else: ut
  if ex.kind == EK_FIELD:
   be = ctx.exprs[ex.a]
   if ex.s == "type" && be.kind == EK_IDENT { fi = ec.find_field(be.s); if fi != NO && !ec.fenv[fi].variant: return ec.fenv[fi].fty }
-  if be.kind != EK_IDENT || ec.in_scope(be.s) || ec.find_field(be.s) != NO: return NO
+  if be.kind != EK_IDENT || ec.in_scope(be.s) || ec.find_field(be.s) != NO || has_non_fn_val(sm,ec.mi,be.s): return NO
   tmi = sm.lookup_mod(ec.mi, be.s)
   if tmi == NO || imports.hidden(ctx,ec.mi,tmi,ex.s): return NO
   return sm.lookup_user_ty(tmi, ex.s)
  if ex.kind == EK_GENERIC_REF:
   be = ctx.exprs[ex.a]; tmi = NO; nm = ""
-  if be.kind == EK_IDENT && !ec.in_scope(be.s) && ec.find_field(be.s) == NO:
+  if be.kind == EK_IDENT && !ec.in_scope(be.s) && ec.find_field(be.s) == NO && !has_non_fn_val(sm,ec.mi,be.s):
    nm = be.s; kb byte[128]; lk = key_mi_buf(kb, ec.mi, nm, &ctx.sp)
    if sm.gstruct_map.has(lk) || sm.genum_map.has(lk): tmi = ec.mi
    else:
@@ -200,10 +240,12 @@ rf_eval_type(ec *ExpCtx, id uint) uint uses alloc mem io:
     elif itmi == NO: tmi = imports.resolve_prelude(sm, ec.mi, nm, imports.PK_GTYPE)
   elif be.kind == EK_FIELD:
    mb = ctx.exprs[be.a]
-   if mb.kind == EK_IDENT && !ec.in_scope(mb.s) && ec.find_field(mb.s) == NO:
+   if mb.kind == EK_IDENT && !ec.in_scope(mb.s) && ec.find_field(mb.s) == NO && !has_non_fn_val(sm,ec.mi,mb.s):
     m = sm.lookup_mod(ec.mi, mb.s)
     if m != NO && !imports.hidden(ctx,ec.mi,m,be.s) { tmi = m; nm = be.s }
   if tmi == NO: return NO
+  gk=key_mi(&sm.ctx.sp,tmi,nm)
+  if !sm.gstruct_map.has(gk) && !sm.genum_map.has(gk): return NO
   rargs = vec.with_cap<uint>(ex.c)
   for i..ex.c:
    ta = rf_expand_te(ec, ctx.ids[ex.b + i])

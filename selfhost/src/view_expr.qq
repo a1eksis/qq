@@ -4,7 +4,7 @@ import ast.*
 const PY=1
 const JS=2
 const GO=3
-struct Binding: name str,ty uint
+struct Binding: name str,ty uint,iterator bool
 struct Site: view,source,size uint
 struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
 
@@ -18,14 +18,17 @@ struct View:
  hints Vec<view_layout.Hint>
  row_start uint
  in_string bool
+ py_task str
+ py_closure uint
  lang,depth,seen uint
  raw,go_fallible,optional_result bool
  comments Vec<uint>
  else_at Vec<uint>
  writes Vec<uint>
- tests,block_start,go_ret,py_suffix uint
+ tests,block_start,go_ret,py_suffix,go_prefix uint
  names Vec<Binding>
- receiver,go_err,go_result,js_err str
+ globals,py_writes Vec<str>
+ receiver,fields_of,go_err,go_result,js_err str
  go_enums Vec<str>
  modules Vec<Namespace>
 
@@ -35,16 +38,18 @@ View.qualify(name str,value bool=false):
    if modules[i].first_use==0&&(!value||(!modules[i].shadowed&&!known(name)&&!field(name))): modules[i].first_use=out.len+1
    return
 
-py_reserved(s str) bool: s in "False","None","True","and","as","assert","async","await","break","class","continue","def","del","elif","else","except","finally","for","from","global","if","import","in","is","lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"
 View.py_name(name str) uses alloc:
  out.push(name)
- if py_reserved(name): for _..py_suffix: out.push_byte('_')
+ if view_names.py_reserved(name): for _..py_suffix: out.push_byte('_')
 View.style(py,js,go str) str: if lang==PY: py elif lang==JS: js else: go
-View.put(s str) uses alloc:
+View.put(s str,member bool=false) uses alloc:
  if s.len>0&&str.is_alpha(s[0]):
-  if start=suggest.name_start(tree,Expr{s=s}):
-   if lang==PY&&py_reserved(s) {py_name(s);return}
+  pos=suggest.name_start(tree,Expr{s=s})
+  if lang==GO&&(member||pos!=none): _=view_names.go_escape(self,s)
+  if start=pos:
+   if lang==JS&&!member&&view_names.js_reserved(s): out.push_byte('$')
    sites.push(Site{out.len start s.len})
+   if lang==PY {py_name(s);return}
  out.push(s)
 
 View.hint(kind uint) uses alloc:
@@ -65,8 +70,8 @@ View.gap(n uint) uses alloc:
  _pending()
  for _..n: line(seen,true)
 
-View._comment(text str):
- body=text[if str.starts_with(text,"///"): 3 else: 2..]
+View._comment(text str,leading bool=false):
+ body=text[if leading&&doc.is_doc(text): 3 else: 2..]
  put(if lang==PY: "#" else: "//")
  if body.len>0 {if !str.is_space(body[0]): out.push_byte(' ');out.push(body)}
 
@@ -83,7 +88,7 @@ View.before(ln uint) uses alloc:
   t=str.trim_right(sigs.get_line(src,&idx,seen))
   if comments[seen-1]!=NO:
    line(seen)
-   _comment(t[comments[seen-1]..])
+   _comment(t[comments[seen-1]..],true)
   elif t.len==0&&lines.len>0&&out.len>0&&out[out.len-1]!='\n': line(seen,true)
  seen=ln
 
@@ -98,28 +103,26 @@ View.end_block(close str="}") uses alloc:
  if lang!=PY&&out.len==block_start {put(close);return}
  if lang!=PY {line(seen);put(close)}
 
+View._type_args(start,n uint) uses alloc:
+ put(if lang==JS: "<" else: "[")
+ for i..n {if i>0: put(", ");ty(tree.ids[start+i])}
+ put(if lang==JS: ">" else: "]")
+
 View.ty(id uint) uses alloc:
  with tree
  if id==NO: return
  t=tys[id]
  if t.kind in TE_QUAL,TE_GENERIC||(t.kind==TE_ARRAY&&t.s2.len>0&&t.s2!="len"): qualify(t.s)
  if t.kind==TE_NAMED: put(t.s)
- elif t.kind==TE_QUAL {put(t.s);put(".");put(t.s2)}
+ elif t.kind==TE_QUAL {put(t.s);put(".");put(t.s2,true)}
  elif t.kind==TE_GENERIC:
   if t.s.len>0 {put(t.s);put(".")}
-  put(t.s2);put(if lang==JS: "<" else: "[")
-  for i..t.b {if i>0: put(", ");ty(ids[t.a+i])}
-  put(if lang==JS: ">" else: "]")
+  put(t.s2,t.s.len>0);_type_args(t.a,t.b)
  elif t.kind==TE_TUPLE:
   put(style("tuple[","[","Tuple["))
   for i..t.b {if i>0: put(", ");ty(ids[t.a+i])}
   put("]")
- elif lang==JS&&t.kind in TE_FNPTR,TE_CLOSURE:
-  put("(")
-  for i..t.b {if i>0: put(", ");put("arg");out.push_u64(i);put(": ");ty(ids[t.a+i])}
-  put(") => ")
-  if t.c==NO: put("void") else: ty(t.c)
-  if t.kind==TE_CLOSURE&&t.s.len>0 {put(" /* uses ");put(t.s);put(" */")}
+ elif t.kind in TE_FNPTR,TE_CLOSURE: view_lit.fn_type(self,t)
  elif t.kind==TE_OPT:
   if lang==JS&&tys[t.a].kind in TE_FNPTR,TE_CLOSURE {put("(");ty(t.a);put(") | null");return}
   if lang==GO: put("Optional[")
@@ -145,14 +148,13 @@ View.ty(id uint) uses alloc:
  elif t.kind==TE_PTR&&lang!=GO:
   put(if t.flag: "ReadOnlyRef" else: "Ref")
   put(if lang==PY: "[" else: "<");ty(t.a);put(if lang==PY: "]" else: ">")
- elif lang==GO&&t.kind in TE_FNPTR,TE_CLOSURE: view_go.fn_type(self,t)
  else: sigs.fmt_te_to(tree,id,&out)
 
 View.align(size,width uint) uses alloc:
  if width>size: for _..width-size: out.push_byte(' ')
 
-View.typed(name str,id uint,width uint=0) uses alloc:
- put(name)
+View.typed(name str,id uint,width uint=0,member bool=false) uses alloc:
+ put(name,member)
  put(if lang==GO: " " else: ": ");align(name.len,width)
  ty(id)
 
@@ -166,9 +168,7 @@ View._op(op uint,tight bool=false):
  elif lang==PY&&op==BO_LOR: put("or")
  elif lang==JS&&op==BO_EQ: put("===")
  elif lang==JS&&op==BO_NE: put("!==")
- else:
-  ops str[19]=["","||","&&","==","!=","<","<=",">",">=","|","^","&","<<",">>","+","-","*","/","%"]
-  put(ops[op])
+ else: put(ast.binary_op(op))
  if logical&&lang!=PY: hint(view_layout.LOGIC)
  if !tight: put(" ")
 
@@ -199,10 +199,7 @@ View._num_kind(id uint) uint:
   k=_num_kind(e.b)
   return if k==_LITERAL: _INT else: k
  if e.kind==EK_BINARY: return _both(e)
- if e.kind==EK_IDENT:
-  for i..names.len:
-   x=names[names.len-1-i]
-   if x.name==e.s: return _numeric(x.ty)
+ if e.kind==EK_IDENT: if x=binding(e.s): return _numeric(x.ty)
  if e.kind==EK_FIELD&&e.s=="len": return _UINT
  if e.kind==EK_IDENT||e.kind==EK_FIELD:
   recv=receiver
@@ -210,8 +207,7 @@ View._num_kind(id uint) uint:
    base=exprs[e.a]
    if base.kind!=EK_IDENT: return 0
    recv=""
-   for x in names:
-    if x.name==base.s&&x.ty<tys.len: recv=tys[x.ty].s
+   if x=binding(base.s): if x.ty<tys.len: recv=tys[x.ty].s
   if recv.len>0:
    for d in decls:
     if d.kind==DK_STRUCT&&d.name==recv:
@@ -266,23 +262,6 @@ View.binary(e Expr,outer uint,tight bool=false) uses alloc:
  expr(e.c,_operand_prec(e.a,e.c,prec+1),lang==GO&&(tight||view_go.tighter(tree,e.c,prec)))
  if whole||wrap: put(")")
 
-_same(ctx const *Ctx,x,y uint) bool:
- a=ctx.exprs[x];b=ctx.exprs[y]
- if a.kind!=b.kind||a.s!=b.s: return false
- if a.kind==EK_FIELD: return _same(ctx,a.a,b.a)
- a.kind==EK_IDENT
-
-// Only combine a comparison with matching branch values if both are simple reads.
-min_max(use v *View,b IfData) str:
- with tree
- if b.has_bind||b.th_n!=1||b.eb_n!=1||b.el_n>0: return ""
- c=exprs[b.cond];yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
- if c.kind!=EK_BINARY||!(c.a in BO_LT,BO_LE,BO_GT,BO_GE)||yes.kind!=SK_EXPR||no.kind!=SK_EXPR: return ""
- // Length comparisons stay in the integer domain, including when the other operand is a field.
- if v.bound_type(exprs[c.b])!=NO-1&&v.bound_type(exprs[c.c])!=NO-1: return ""
- if !_same(tree,c.b,yes.a)||!_same(tree,c.c,no.a): return ""
- if c.a in BO_LT,BO_LE: "min(" else: "max("
-
 // Only repeat reads of simple names, fields and indices, never calls.
 View.simple(id uint) bool:
  with tree
@@ -291,44 +270,67 @@ View.simple(id uint) bool:
  if e.kind==EK_INDEX&&!e.flag: return simple(e.a)&&simple(e.b)
  e.kind in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_STR,EK_DOTIDENT
 
-View.known(name str) bool:
- for x in names: if x.name==name: return true
+View.binding(name str) ?Binding:
+ for i..names.len:
+  x=names[names.len-1-i]
+  if x.name==name: return x
+ none
+View.known(name str) bool: binding(name)!=none
+
+has_name(items const []str,name str) bool:
+ for k in items: if k==name: return true
  false
 
 View.field(name str) bool:
  with tree
  if receiver.len==0||known(name): return false
- for f in fndecls: if f.recv==receiver&&f.name==name: return true
+ if fields_of.len==0: for f in fndecls: if f.recv==receiver&&f.name==name: return true
  for d in decls:
   if d.kind==DK_STRUCT&&d.name==receiver:
    for j..d.d: if fields[d.c+j].name==name: return true
  false
+
+View.available(name str) bool:
+ with tree
+ if known(name)||field(name): return false
+ for d in decls:
+  if d.name==name&&d.kind!=DK_TEST&&(d.kind!=DK_FN||fndecls[d.a].recv.len==0): return false
+ for m in imports: if m.kind==IK_ALL||import_alias(m)==name: return false
+ for item in imp_items: if item.name==name: return false
+ true
+
+View.helper(name str) uses alloc:
+ if !available(name): put("qq.")
+ put(name);put("(")
 
 View.size(t TyExpr) uses alloc:
  if !t.flag: out.push_u64(t.b)
  elif t.s=="_"&&lang==GO: put("...")
  elif t.s2=="len"&&lang==JS {put(t.s);put(".length")}
  elif t.s2=="len" {put("len(");put(t.s);put(")")}
- else {put(t.s);if t.s2.len>0 {put(".");put(t.s2)}}
+ else {put(t.s);if t.s2.len>0 {put(".");put(t.s2,true)}}
 
-View._call(e Expr,tight bool):
+View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
  with tree
+ if wrapper.len>0 {helper(wrapper);hint(view_layout.ARGS)}
  callee=exprs[e.a]
  if callee.kind==EK_FIELD&&callee.s=="len":
   if exprs[callee.a].kind==EK_IDENT: qualify(exprs[callee.a].s,true)
   expr(callee.a,11);put(".");put(callee.s)
  else: expr(e.a,11)
- if e.c>0:
-  put(if lang==JS: "<" else: "[")
-  for i..e.c {if i>0: put(", ");ty(ids[e.b+i])}
-  put(if lang==JS: ">" else: "]")
- put("(");hint(view_layout.ARGS)
+ if e.c>0: _type_args(e.b,e.c)
+ if wrapper.len==0 {put("(");hint(view_layout.ARGS)}
  for i..tree.explicit_args(&e):
   a=cargs[e.d+i]
-  if i>0: comma()
+  if wrapper.len>0||i>0: comma()
   if a.has_name:
    if lang==PY {put(a.name);put("=")}
    else {put("/* ");put(a.name);put(" */ ")}
+  arg=exprs[a.val]
+  if arg.kind==EK_DOTIDENT {view_names.variant(self,arg.s,view_names.parameter(self,e,i));continue}
+  if lang==GO&&arg.kind==EK_LAMBDA&&!arg.flag:
+   sig=view_names.parameter(self,e,i)
+   if sig<tys.len&&tys[sig].kind in TE_FNPTR,TE_CLOSURE&&tys[sig].b==arg.b {view_lit.callback(self,arg,sig);continue}
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
  hint(view_layout.END);put(")")
 
@@ -390,16 +392,18 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  elif k in EK_INT,EK_BOOL,EK_STR:
   start=out.len
   if k==EK_BOOL&&lang==PY: put(if e.flag: "True" else: "False")
-  else: doc.fmt_expr_to(tree,id,0,&out)
+  else: doc_expr.write(tree,id,0,&out)
   if e.line>0&&e.line<=idx.offs.len&&e.col>0:
    sites.push(Site{start idx.offs[e.line-1]+e.col-1 out.len-start})
  elif k==EK_IDENT:
-  if field(e.s): put(if lang==JS: "this." else: "self.")
-  put(if lang==JS&&e.s=="self": "this" else: e.s)
+  member=field(e.s)
+  if member:
+   if fields_of.len>0 {put(fields_of);put(".")}
+   else: put(if lang==JS: "this." else: "self.")
+  put(if lang==JS&&e.s=="self": "this" else: e.s,member)
  elif k==EK_CHAR&&lang!=GO:
-  buf byte[1];buf[0]=e.ival as byte
-  doc.push_str_lit(str(buf),&out,false)
- elif k in EK_CHAR,EK_FLOAT: doc.fmt_expr_to(tree,id,0,&out)
+  helper("byte");out.push_u64(e.ival);put(")")
+ elif k in EK_CHAR,EK_FLOAT: doc_expr.write(tree,id,0,&out)
  elif k==EK_BINARY: binary(e,outer,tight)
  elif k==EK_IN: view_lit.membership(self,id,outer)
  elif k==EK_CHAINED:
@@ -414,10 +418,10 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   if outer>0: put(")")
  elif k==EK_FIELD:
   if exprs[e.a].kind==EK_IDENT: qualify(exprs[e.a].s,true)
-  if e.s.len>0&&str.is_digit(e.s[0]) {expr(e.a,11);put("[");put(e.s);put("]")}
+  if e.s.len>1&&e.s[0]=='_'&&str.is_digit(e.s[1])&&suggest.name_start(tree,e)==none {expr(e.a,11);put("[");put(e.s[1..]);put("]")}
   elif e.s=="len"&&lang!=JS {put("len(");expr(e.a);put(")")}
   elif lang==GO: view_go.selector(self,e)
-  else {expr(e.a,11);put(".");put(if e.s=="len": "length" else: e.s)}
+  else {expr(e.a,11);put(".");put(if e.s=="len": "length" else: e.s,true)}
  elif k==EK_INDEX&&!e.flag:
   expr(e.a,11);put("[");expr(e.b,0,lang==GO);put("]")
  elif k==EK_SLICE:
@@ -443,12 +447,20 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    if group: put(")")
  elif k==EK_CAST {ty(e.a);put("(");expr(e.b,0,tight);put(")")}
  elif k in EK_ADDROF,EK_DEREF:
-  if lang==GO {put(if k==EK_ADDROF: "&" else: "*");expr(e.a,10)}
-  elif lang==PY&&k==EK_DEREF {expr(e.a,11);put(".value")}
-  else {put(if k==EK_ADDROF: "ref(" else: "deref(");expr(e.a);put(")")}
- elif k==EK_CALL: _call(e,tight)
+  if lang==GO:
+   if outer>10: put("(")
+   put(if k==EK_ADDROF: "&" else: "*");expr(e.a,10)
+   if outer>10: put(")")
+  else {helper(if k==EK_ADDROF: "ref" else: "deref");expr(e.a);put(")")}
+ elif k==EK_CALL: call(e,tight)
+ elif k==EK_GENERIC_REF:
+  if lang==JS&&outer>10: put("(")
+  expr(e.a,11);_type_args(e.b,e.c)
+  if lang==JS&&outer>10: put(")")
  elif k==EK_STRUCT: view_lit.record(self,e,outer)
  elif k==EK_ARRAY: view_lit.array(self,e)
+ elif k==EK_LAMBDA&&e.flag: view_lit.moved(self,id,e)
+ elif k==EK_LAMBDA: view_lit.selector(self,e,outer)
  elif k==EK_IF:
   wrap=outer>0&&lang!=GO&&!(lang==PY&&ifs[e.a].bind=="$v")
   if wrap: put("(")
@@ -456,7 +468,7 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   if wrap: put(")")
  elif k==EK_TRY:
   if lang!=GO&&!optional_result: expr(e.a,outer)
-  else {put("propagate(");expr(e.a);put(")")}
+  else {helper("propagate");expr(e.a);put(")")}
  elif k==EK_CATCH: _recover(e)
  elif k==EK_COALESCE:
   if lang==JS {if outer>0: put("(");expr(e.a,3);put(" ?? ");expr(e.b,3);if outer>0: put(")")}
@@ -468,8 +480,8 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   st=stmts[ids[e.a]]
   if st.kind!=SK_EXPR {raw=true;return}
   put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")
- elif k==EK_DOTIDENT {put(".");put(e.s)}
- elif k==EK_INDEX&&e.flag {put("get_optional(");expr(e.a);put(", ");expr(e.b);put(")")}
+ elif k==EK_DOTIDENT: view_names.variant(self,e.s)
+ elif k==EK_INDEX&&e.flag {helper("get_optional");expr(e.a);put(", ");expr(e.b);put(")")}
  elif k==EK_FSTR:
   saved=in_string;in_string=true
   view_lit.formatted(self,e);in_string=saved

@@ -3,6 +3,7 @@ use qq::check::CheckOpts;
 use qq::cli::load_and_check_opts_std;
 use qq::interp;
 use qq::mir::{Inst, TRAP_BOUNDS, TRAP_DIV0, lower_opts, optimize};
+use qq::span::{DiagBag, Fix, SourceMap, Span};
 
 fn has_trap(prog: &qq::mir::MirProgram, code: u32) -> bool {
     prog.fns
@@ -50,14 +51,14 @@ main() uint uses alloc:
     let js = checked.format_sigs_json();
     assert!(js.contains("\"name\":\"safe_read\"") && js.contains("\"trust\":true"), "json: {js}");
 
-    // `trust` must NOT mask alloc or io, and non-trust calls still need mem.
-    for (label, bad, want) in [
-        ("alloc_leaks", "f():\n trust { p = alloc(8); free(p) }\n", "uses alloc"),
-        ("io_leaks", "f():\n trust { puts(\"x\") }\n", "uses io"),
-        ("outside_call", "g() uses mem:\n _ = 0 as *int\nf():\n trust { g() }\n g()\n", "uses mem"),
+    // `trust` must NOT mask alloc or io, and non-trust calls still need mem (without auto-fix).
+    for (label, bad, want, has_fix) in [
+        ("alloc_leaks", "f():\n trust { p = alloc(8); free(p) }\n", "uses alloc", true),
+        ("io_leaks", "f():\n trust { puts(\"x\") }\n", "uses io", true),
+        ("outside_call", "g() uses mem:\n _ = 0 as *int\nf():\n trust { g() }\n g()\n", "undeclared effect(s): mem", false),
     ] {
         let err = compile_src(bad).err().unwrap_or_else(|| panic!("{label} compiled"));
-        assert!(err.contains("E105") && err.contains(want), "{label}: got {err}");
+        assert!(err.contains("E105") && err.contains(want) && err.contains("\"fix\"") == has_fix, "{label}: got {err}");
     }
 }
 
@@ -151,13 +152,43 @@ ok(v *vec.Vec<uint>, i uint) uint:
         ("raw_alloc.qq", "f() uses alloc:\n p = alloc(8)\n free(p)\n"),
         ("raw_free.qq", "f(p *byte) uses alloc: free(p)\n"),
         ("raw_realloc.qq", "f(p *byte) uses alloc: _ = realloc(p, 16)\n"),
-        ("mut_glob.qq", "mut G = 1\nf() uint: G\n"),
         ("ext_call.qq", "extern c_fn() uint\nf() uint: c_fn()\n"),
     ] {
         let p = dir.write(name, body);
         let (ok, json) = check_dir_json(&dir, &p, CheckOpts::default());
         assert!(!ok && json.contains("E105") && json.contains("mem"), "{name}: got ok={ok} {json}");
     }
+    // Mutable globals require `uses state`, NOT unsafe `uses mem`, and remain contextual + thread-checked.
+    for (name, body) in [
+        ("mut_glob_read.qq", "mut G = 1\nf() uint: G\n"),
+        ("mut_glob_write.qq", "mut G = 1\nf(): G = 2\n"),
+        ("mut_glob_addr.qq", "mut G = 1\nf(): _ = &G\n"),
+        ("mut_glob_trust.qq", "mut G = 1\nf() uint: trust { G }\n"),
+    ] {
+        let p = dir.write(name, body);
+        let (ok, json) = check_dir_json(&dir, &p, CheckOpts::default());
+        assert!(!ok && json.contains("E105") && json.contains("state") && !json.contains("mem"), "{name}: got ok={ok} {json}");
+    }
+    dir.accepts("uses_state_ok", "\
+mut state uint = 0
+const PURE = 42
+struct Box: state uint
+_priv_inc(): state += 1
+bump(state uint) uint uses state:
+ _priv_inc()
+ p = &state
+ b = Box{state = *p + PURE}
+ b.state
+");
+    dir.write("std/par.qq", "struct Future<R>: dummy uint\ngo<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync: Future<R>{dummy=0}\nspawn<F>(task F) uint!thread uses alloc sync: 0\n");
+    for (name, body) in [
+        ("par_spawn_state.qq", "import std/par\nmut G = 0\nrun() uses alloc sync state: _ = par.spawn(move || { G += 1 }) !_: return\n"),
+        ("par_go_state.qq", "import std/par\nmut G = 0\nw(x uint) uint uses state { G += x; G }\nrun() uses alloc sync state: _ = par.go(w, 1) !_: return\n"),
+        ("par_go_indirect_state.qq", "import std/par\nmut G = 0\nw(x uint) uint uses state { G += x; G }\nrun() uses alloc sync state { cb = w; _ = par.go(cb, 1) !_: return }\n"),
+    ] {
+        dir.rejects(name, body, "E134");
+    }
+    dir.accepts("par_go_pure_ok", "import std/par\nmut G = 0\ns(x uint) uint uses state { G += x; G }\np(x uint) uint: x + 1\nrun() uses alloc sync state { _ = s; _ = par.go(p, 1) !_: return }\n");
 }
 
 #[test]
@@ -166,7 +197,7 @@ fn escape_and_uaf_and_affine_move() {
     for (name, body) in [
         ("ret_local.qq", "f() *int:\n x = 1\n &x\n"),
         ("ret_slice.qq", "f() []byte:\n a byte[4]\n a[0..4]\n"),
-        ("store_glob.qq", "mut G ?*int\nf() uses mem:\n x = 1\n G = &x\n"),
+        ("store_glob.qq", "mut G ?*int\nf() uses state:\n x = 1\n G = &x\n"),
         ("store_self.qq", "struct S: p *int\nS.set():\n x = 1\n p = &x\n"),
         ("store_out.qq", "f(out **int):\n x = 1\n *out = &x\n"),
         ("push_param.qq", "import std/vec\nf(v Vec<*int>) uses alloc:\n x = 1\n v.push(&x)\n"),
@@ -400,4 +431,50 @@ test \"basic\":
         assert!(!ok, "{name} should fail under --freestanding");
         assert!(json.contains("\"code\":\"E135\""), "{name}: expected E135, got {json}");
     }
+}
+
+#[test]
+fn human_diagnostics_escape_terminal_controls_and_keep_plain_text() {
+    let mut sm = SourceMap::new();
+    let src = "before\x1b[2J\u{202e}after\n";
+    let primary = sm.add("main\x1b]0;forged\x07\u{202e}.qq", None, src.into());
+    let related = sm.add("related\n\u{2066}.qq", None, "binding\n".into());
+    let mut diags = DiagBag::default();
+    diags.error_fix(
+        "E001",
+        Span::new(primary, 0, src.len() - 1),
+        "unknown\nmodule \x1b[31mred\x1b[0m \u{009b}31m \u{061c}\u{200e}\u{200f}",
+        Fix { line: 1, at: 0, old: "\x7f\u{0085}".into(), new: "\x08\u{202a}".into() },
+    );
+    diags.items[0].mutation = Some(Span::new(related, 0, 1));
+    let rendered = diags.render_human(&sm);
+    for needle in [
+        "main\\x1b]0;forged\\x07\\u{202e}.qq",
+        "unknown\\nmodule \\x1b[31mred\\x1b[0m \\x9b31m \\u{61c}\\u{200e}\\u{200f}",
+        "before\\x1b[2J\\u{202e}after",
+        "related\\n\\u{2066}.qq",
+        "replace `\\x7f\\x85` with `\\x08\\u{202a}`",
+    ] {
+        assert!(rendered.contains(needle), "missing {needle:?} in {rendered:?}");
+    }
+    for ch in ['\x1b', '\x07', '\x7f', '\u{0085}', '\u{009b}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}'] {
+        assert!(!rendered.contains(ch), "unescaped terminal control {ch:?} in {rendered:?}");
+    }
+
+    // Decoded escape sequences in an import path must also be neutralized.
+    let imp_src = "import \"missing\\x1b[2J\\x1b]0;owned\\x07\"\n";
+    let (mut ism, mut idiags, mut arena) = (SourceMap::new(), DiagBag::default(), qq::ast::Arena::default());
+    let ifile = ism.add("main.qq", None, imp_src.into());
+    let toks = qq::lexer::lex(ifile, imp_src, &mut idiags);
+    let module = qq::parser::parse_module("main".into(), ifile, &toks, &mut arena, &mut idiags);
+    let _ = qq::check::check_with_opts(qq::ast::Program { arena, modules: vec![module] }, &ism, &mut idiags, CheckOpts::default());
+    let irendered = idiags.render_human(&ism);
+    assert!(irendered.contains("unknown module 'missing\\x1b[2J\\x1b]0;owned\\x07'"), "{irendered}");
+    assert!(!irendered.contains('\x1b') && !irendered.contains('\x07'));
+
+    // Plain human diagnostics remain byte-for-byte unchanged.
+    let (mut psm, mut pdiags) = (SourceMap::new(), DiagBag::default());
+    let pfile = psm.add("main.qq", None, "value\n".into());
+    pdiags.error_fix("E001", Span::new(pfile, 0, 5), "ordinary message", Fix { line: 1, at: 0, old: "value".into(), new: "other".into() });
+    assert_eq!(pdiags.render_human(&psm), "main.qq:1:1: error[E001]: ordinary message\n   1 | value\n     | ^^^^^\nfix (line 1, byte 0): replace `value` with `other`\n");
 }

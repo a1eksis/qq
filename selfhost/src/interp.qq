@@ -13,7 +13,8 @@ _annotate_fail(r *RunRes, seed, total uint) uses alloc:
  if r.stderr.len + 96 <= MAX_OUT:
   r.stderr.push("[interp] FAIL on schedule seed="); r.stderr.push_u64(seed)
   r.stderr.push_byte('/'); r.stderr.push_u64(total)
-  if !r.ok { r.stderr.push(" (trap "); r.stderr.push_u64(r.code); r.stderr.push_byte(')') }
+  if r.err_tag != 0: r.stderr.push(f" (error 0x{r.err_tag:08x})")
+  elif !r.ok { r.stderr.push(" (trap "); r.stderr.push_u64(r.code); r.stderr.push_byte(')') }
   r.stderr.push_byte('\n')
 
 _run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, interleave uint, strict_borrows bool = false) RunRes uses alloc mem io sync net:
@@ -87,8 +88,9 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
   if is_scalar(vm.sm, pt): wr_scalar(vm, la, pt, av, 0, interp_borrows.aprov_get(vm, arg_s + i))
   else: mem_copy(vm, la, av, vm.sm.ty_size(pt))
  op, osa = interp_borrows.enter_fn(vm, fid, self_v, self_prov, arg_s, arg_n)
+ interp_mem.uninit_call_pre(vm, fid, self_v)
  for pi..f.par_n: push_imp(vm, pi, true)
- for i..(if vm.release: 0 else: f.req_n):
+ for i..f.req_n:
   if vm.flow != FL_NONE: break
   msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.req_s + i], NO); vm.sp = msp
   if vm.flow == FL_NONE && v == 0: interp_rt.trap(vm, TRAP_REQ)
@@ -109,7 +111,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
  // A contract can propagate an error or return none, just like the body.
  if vm.flow == FL_NONE || vm.flow == FL_RET:
   vm.flow = FL_NONE
-  for i..(if vm.release: 0 else: f.ens_n):
+  for i..f.ens_n:
    msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.ens_s + i], NO); vm.sp = msp
    if vm.flow != FL_NONE: break
    if v == 0 { interp_rt.trap(vm, TRAP_ENS); break }
@@ -120,6 +122,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
    if is_scalar(vm.sm, f.ret) { vm.ret_val = rd_scalar(vm, rs, f.ret); vm.ret_prov = vm.last_prov }
    else { mem_copy(vm, sret, rs, vm.sm.ty_size(f.ret)); vm.ret_val = sret; vm.ret_prov = 0 }
   elif vm.flow == FL_NONE { vm.ret_val = 0; vm.ret_prov = 0 }
+ if vm.flow == FL_NONE: interp_mem.uninit_call_post(vm, fid, self_v)
  if vm.borrows != 0: interp_borrows.exit_fn(vm, op, osa)
  vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.ret_skip_lid = osk; vm.call_depth--
  if nfp < osp: interp_mem.poison_stack(vm, nfp, osp)
@@ -130,7 +133,9 @@ push_pending(vm *Vm, eid, r uint) uses alloc mem io sync net:
  if act==drop_plan.TEMP_NO_SKIP: return
  ty = vm.sm.einfo[eid].ty; msp = vm.sp; s = r
  if is_scalar(vm.sm, ty) { s = vm.temp_slot(ty); if vm.flow != FL_NONE { return }; wr_scalar(vm, s, ty, r, 0, vm.last_prov) }
- if (act&drop_plan.TEMP_DISCARD)==0: vm.clean.push(Cleanup{is_use=true s=s cfid=act&~drop_plan.TEMP_INDEX})
+ if (act&drop_plan.TEMP_DISCARD)==0:
+  cf = act & ~(drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD); is_g = (act & drop_plan.TEMP_GUARD) != 0
+  vm.clean.push(Cleanup{is_use=true is_guard=is_g s=s cfid=cf})
  else { _call_drop(vm,act&~drop_plan.TEMP_DISCARD,s); vm.sp=msp }
 
 _call_drop(vm *Vm, cfid, addr uint, aprov uint = 0) uses alloc mem io sync net:
@@ -155,6 +160,7 @@ _exec_cleanups(vm *Vm, base uint, skip_lid uint = NO):
   if cl.is_use:
    if cl.lid != 0 && (cl.lid - 1) == sk: continue
    if cl.flag_lid != 0 && rd_u8(vm, loc_addr(vm, cl.flag_lid - 1)) == 0: continue
+   if cl.is_stack && (rd_u64(vm, cl.s) & 1) != 0: continue
    if cl.cfid != NO:
     rv = if cl.s != 0: cl.s elif cl.is_ptr: rd_u64(vm, vm.fp + cl.off) else: (vm.fp + cl.off)
     rvp = if cl.is_ptr && cl.s == 0: vm.last_prov else: 0
@@ -220,7 +226,8 @@ exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
  if k == SK_EXPR: _=eval_val(vm, st.a, NO)
  elif k == SK_DECL:
   la = loc_addr(vm, si.var_id)
-  if st.b != NO: eval_into(vm, st.b, si.var_ty, la) else: mem_zero(vm, la, vm.sm.ty_size(si.var_ty))
+  if st.b != NO: eval_into(vm, st.b, si.var_ty, la)
+  else { mem_zero(vm, la, vm.sm.ty_size(si.var_ty)); if interp_mem.has_uninit_ty(vm.sm, si.var_ty): interp_mem.poison_uninit_ty(vm, la, si.var_ty) }
   push_imp(vm, si.var_id, st.b != NO)
  elif k == SK_ASSIGN: _exec_assign(vm, sid, st, si)
  elif k == SK_INCDEC:
@@ -446,6 +453,12 @@ finish_args(vm *Vm, base uint) uses alloc mem io sync net:
  ret = vm.ret_val
  _exec_cleanups(vm, base)
  vm.ret_val = ret
+
+compact_guards(vm *Vm, cb uint) bool:
+ w = cb
+ for i in cb..vm.clean.len:
+  if !vm.clean[i].is_guard { if w != i { vm.clean[w] = vm.clean[i] }; w++ }
+ vm.clean.truncate(w); w > cb
 
 finish_projection(vm *Vm, cb, value uint) uint uses alloc mem io sync net:
  if vm.clean.len > cb:

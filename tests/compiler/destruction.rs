@@ -4,7 +4,7 @@ use qq::check::CheckOpts;
 const LEAF: &str = "\
 mut trace=0
 struct Leaf: n uint
-Leaf.close() uses mem: trace=10*trace+n
+Leaf.close() uses state: trace=10*trace+n
 has<T>() bool: T.has_close
 ";
 
@@ -12,12 +12,12 @@ has<T>() bool: T.has_close
 fn close_selection_and_order() {
     let src = format!("{LEAF}{}", "\
 struct Auto<T>: value T
-Auto<T>.close(x uint) uses mem: trace=x
+Auto<T>.close(x uint) uses state: trace=x
 struct Manual<T>: value T
-Manual<T>.close() uses mem: trace=10*trace+9
+Manual<T>.close() uses state: trace=10*trace+9
 enum Item<T>: Empty, Present(T)
 struct Outer: a Auto<Leaf>, b Manual<Leaf>, c ?Item<Leaf>
-main() uint uses mem:
+main() uint uses state:
  assert(has<Outer>() && !has<Leaf[0]>() && !has<*Outer>())
  if true:
   use x=Outer{Auto<Leaf>{Leaf{1}} Manual<Leaf>{Leaf{2}} Item<Leaf>.Present(Leaf{3})}
@@ -44,8 +44,8 @@ fn array_cleanup_is_shared_and_bounded() {
         let src = format!("\
 mut count=0
 struct Elem: n byte
-Elem.close() uses mem: count++
-main() uint uses mem:
+Elem.close() uses state: count++
+main() uint uses state:
  a Elem[{n}]
  b Elem[{n}]
  drop_val(&a)
@@ -81,8 +81,8 @@ has<T>() bool: T.has_close
 #[test]
 fn structural_cleanup_consumes_its_owner() {
     let src = format!("{LEAF}struct Outer: x Leaf\nwipe<T>(p *T): drop_val(p)\n");
-    assert_error(&format!("{src}f() uses mem {{ x Outer; wipe(&x); wipe(&x) }}\n"), "E123");
-    assert_error(&format!("{src}f(p const *Outer) uses mem: use x=p\n"), "E114");
+    assert_error(&format!("{src}f() uses state {{ x Outer; wipe(&x); wipe(&x) }}\n"), "E123");
+    assert_error(&format!("{src}f(p const *Outer) uses state: use x=p\n"), "E114");
 }
 
 #[test]
@@ -97,10 +97,10 @@ fn structural_owners_cannot_be_consumed_twice() {
         "x=Wrap{Leaf{1}}; x.item.close(); use y=x",
         "x=Wrap{Leaf{1}}; x.item.close(); y=x; y.item.close()",
     ] {
-        assert_error(&format!("{prefix}f() uses mem {{ {body} }}\n"), "E123");
+        assert_error(&format!("{prefix}f() uses state {{ {body} }}\n"), "E123");
     }
     let src = format!("{prefix}{}", "\
-main() uint uses mem:
+main() uint uses state:
  if true:
   use x=Wrap{Leaf{1}}
   x.item.close()
@@ -115,7 +115,7 @@ main() uint uses mem:
 fn borrowed_sibling_is_not_an_inline_owner() {
     let src = format!("{LEAF}{}", "\
 struct Mix: child Leaf, borrowed *Leaf
-main() uint uses mem:
+main() uint uses state:
  p=Leaf{3}
  if true:
   use x=Mix{Leaf{5}, &p}
@@ -130,9 +130,9 @@ main() uint uses mem:
     run_all_backends("borrowed_sibling", &prog, 3547, None);
     let reader = format!("{LEAF}{}", "\
 struct Reader: p *Leaf
-Reader.close() uses mem: trace=p.n
+Reader.close() uses state: trace=p.n
 struct Outer: child Reader
-f() uses mem:
+f() uses state:
  p=Leaf{1}
  use x=Outer{Reader{&p}}
  p.close()
@@ -161,7 +161,7 @@ fn scalar_hook_still_requires_live_storage() {
     let prefix = format!("{LEAF}{}", "\
 struct Wrap: item Leaf
 struct Record: w Wrap
-f() uses mem:
+f() uses state:
  r=Record{Wrap{Leaf{1}}}
  q=&r
  b=r
@@ -175,11 +175,11 @@ f() uses mem:
 fn implicit_cleanup_follows_transfers() {
     let src = format!("{LEAF}{}", "\
 enum E: A(Leaf), B(Leaf)
-f(e E,b bool) uses mem:
+f(e E,b bool) uses state:
  x=Leaf{3}
  if b: use p=&x
  match e { A(e): defer e.close(), _: return }
-main() uint uses mem:
+main() uint uses state:
  f(E.A(Leaf{1}),true)
  f(E.B(Leaf{2}),false)
  trace
@@ -193,14 +193,14 @@ fn implicit_cleanup_effects_follow_moves_and_aliases() {
     let pure = format!("{LEAF}relay(x Leaf) Leaf: x\n");
     assert!(check_src_json(&pure, CheckOpts::default()).is_empty());
     assert_error(&format!("{pure}f(): y=relay(Leaf{{1}})\n"), "E105");
-    let two = format!("{LEAF}f(x,y Leaf,c bool) uses mem:\n p=if c: &x else: &y\n");
+    let two = format!("{LEAF}f(x,y Leaf,c bool) uses state:\n p=if c: &x else: &y\n");
     assert_error(&format!("{two} p.close()\n"), "E123");
-    let discard = format!("{LEAF}f() uses mem:\n x=Leaf{{1}}\n _=Leaf{{2}}\n");
+    let discard = format!("{LEAF}f() uses state:\n x=Leaf{{1}}\n _=Leaf{{2}}\n");
     let warnings = |src: &str| check_src_json(src, CheckOpts { warn_leaks: true, ..Default::default() });
     assert!(warnings(&discard).is_empty());
     let projected = discard.replace("_=Leaf{2}", "_=Leaf{2}.n");
     assert!(warnings(&projected).is_empty());
-    let view = format!("{LEAF}{}", "struct View: l Leaf, text str\nf() uses mem: _=View{Leaf{2},\"v\"}.text\n");
+    let view = format!("{LEAF}{}", "struct View: l Leaf, text str\nf() uses state: _=View{Leaf{2},\"v\"}.text\n");
     assert_eq!(warnings(&view).matches("E131").count(), 1);
 }
 
@@ -208,13 +208,13 @@ fn implicit_cleanup_effects_follow_moves_and_aliases() {
 fn discarded_results_close_once_before_the_next_statement() {
     let src = format!("{LEAF}{}", "\
 make(ok bool) Leaf!bad { ok else bad; Leaf{1} }
-take(ok bool)!bad uses mem:
+take(ok bool)!bad uses state:
  x=Leaf{2}
  defer { trace=10*trace+3 }
  _=make(ok)?
  _=x
  trace=10*trace+4
-main() uint uses mem:
+main() uint uses state:
  take(false) !bad: trace=10*trace+5
  take(true) !bad: assert(false)
  trace

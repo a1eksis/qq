@@ -402,7 +402,7 @@ impl Lowerer<'_> {
                     later.extend(self.scopes.drain(depth..).rev());
                     self.lower_tail(body, crate::mir::lower::TailDest::None);
                 }
-                Cleanup::Close { var_loc, is_ptr, method, flag } => self.run_drop(var_loc, is_ptr, method, flag),
+                Cleanup::Close { var_loc, is_ptr, method, flag, is_stack_buf, .. } => self.run_drop(var_loc, is_ptr, method, flag, is_stack_buf),
             }
         }
         self.scopes.extend(later.into_iter().rev());
@@ -453,7 +453,7 @@ impl Lowerer<'_> {
             let v = val.unwrap_or_else(|| self.zero_val(ret_ty));
             self.store_val(sret, v, ret_ty);
         }
-        if !self.release && !self.ens.is_empty() && !self.in_cleanup {
+        if !(self.release && self.unchecked) && !self.ens.is_empty() && !self.in_cleanup {
             self.scopes.push(HashMap::new());
             if let Some(sc) = saved {
                 let loc = self.alloc_var_loc(ret_ty, self.addr_taken.contains("ret"));

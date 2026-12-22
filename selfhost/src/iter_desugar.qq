@@ -1,0 +1,144 @@
+/// Structural `for x in iter:` and `for a, b in iter:` desugaring.
+
+import ast.*; import pool.*; import tys.*
+
+_IT_NONE = 0
+_IT_PENDING = 1
+_IT_BAD_PAIR = 2
+_IT_READY = 3
+
+struct _Probe: kind byte, t0, t1, ret uint
+
+_probe(fc *chk.FnCtx, it uint, want_pair bool, fi, ln, col uint) _Probe uses alloc mem io:
+ sm = fc.sm; t = sm.tys[it]; sid = NO
+ if t.kind == K_STRUCT: sid = t.a
+ elif t.kind == K_PTR && !t.flag && sm.tys[t.a].kind == K_STRUCT: sid = sm.tys[t.a].a
+ if sid == NO: return _Probe{kind=_IT_NONE}
+ fid = mono.lookup_method(sm, sid, "next", vec.new<uint>(), fi, ln, col, false)
+ if fid == NO: return _Probe{kind=_IT_NONE}
+ f = sm.fns[fid]
+ if f.par_n != 0 || f.fallible || f.err_n != 0: return _Probe{kind=_IT_NONE}
+ if imports.hidden_fn(sm, fc.module, fid, "next"): return _Probe{kind=_IT_NONE}
+ fc.record_caller(fid)
+ if !sm.is_opt(f.ret):
+  if f.ret_inf && !fc.report: return _Probe{kind=_IT_PENDING}
+  return _Probe{kind=_IT_NONE}
+ elem = sm.unwrap_opt(f.ret)
+ if !want_pair: return _Probe{kind=_IT_READY t1=elem ret=f.ret}
+ et = sm.tys[elem]
+ if et.kind == K_STRUCT:
+  si = sm.structs[et.a]
+  if str.starts_with(si.name, "__tup$") && si.f_n == 2:
+   return _Probe{kind=_IT_READY t0=sm.sfields[si.f_s].ty t1=sm.sfields[si.f_s + 1].ty ret=f.ret}
+ _Probe{kind=_IT_BAD_PAIR ret=f.ret}
+
+_bind(ctx *Ctx,name str,value,fi,ln,col uint) (uint,uint) uses alloc:
+ ref=Expr{kind=EK_IDENT file=fi line=ln =col s=name}
+ lhs=add_e(ctx,ref)
+ stmt=add_s(ctx,Stmt{kind=SK_ASSIGN file=fi line=ln =col a=lhs b=AO_SET c=value})
+ (stmt,add_e(ctx,ref))
+
+// Only a direct function's first argument can move before the call without
+// reordering evaluation of a receiver, function value or previous operand.
+_source(sm *Sema,id,sid uint) uint uses alloc:
+ ctx=sm.ctx; it=ctx.exprs[id]
+ if it.kind!=EK_CALL || sm.einfo[it.a].rk!=RK_FN || ctx.explicit_args(&it)==0: return NO
+ view=ctx.exprs[ctx.cargs[it.d].val]
+ if view.kind!=EK_CALL || view.ival!=0: return NO
+ field=ctx.exprs[view.a]; ci=sm.einfo[view.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0 || field.s!="as_str": return NO
+ base=ctx.exprs[field.a]; ty=sm.einfo[field.a].ty
+ if base.kind!=EK_CALL && !(base.kind==EK_TRY && ctx.exprs[base.a].kind==EK_CALL): return NO
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return NO
+ if sm.vec_buf_elem(ty)!=T_U8 || sm.structs[sm.tys[ty].a].name!="Buf": return NO
+ name=pool.join_u(&ctx.sp,"__source$",sid)
+ init,read=_bind(ctx,name,field.a,base.file,base.line,base.col)
+ ctx.save_expr(view.a)
+ ctx.exprs[view.a].a=read
+ init
+
+_desugar(sm *Sema, sid uint) uses alloc:
+ ctx = sm.ctx; st = ctx.stmts[sid]
+ fi = st.file; ln = st.line; col = st.col
+ source = _source(sm,st.a,sid)
+ it_nm = pool.join_u(&ctx.sp, "__iter$", sid)
+ assign_it,it_recv = _bind(ctx,it_nm,st.a,fi,ln,col)
+ cal = add_e(ctx, Expr{kind=EK_FIELD file=fi line=ln =col a=it_recv s="next"})
+ next_call = add_e(ctx, Expr{kind=EK_CALL file=fi line=ln =col a=cal})
+ use wb = vec.with_cap<uint>(st.d + 2)
+ bind = st.s
+ if st.flag:
+  bind = pool.join_u(&ctx.sp, "__pair$", sid)
+  ns = ctx.strs.len; ctx.strs.push(st.s2); ctx.strs.push(st.s)
+  pref = add_e(ctx, Expr{kind=EK_IDENT file=fi line=ln =col s=bind})
+  wb.push(add_s(ctx, Stmt{kind=SK_UNPACK file=fi line=ln =col a=ns b=2 c=pref flag=true}))
+ elif bind == "_":
+  bind = pool.join_u(&ctx.sp, "__elem$", sid)
+ if st.b != NO:
+  fe = ctx.exprs[st.b]
+  cont = add_s(ctx, mk_s(SK_CONT, fe.file, fe.line, fe.col))
+  ebs = ctx.ids.len; ctx.ids.push(cont)
+  ifid = ctx.ifs.len; ctx.ifs.push(IfData{cond=st.b eb_s=ebs eb_n=1})
+  wb.push(add_s(ctx, Stmt{kind=SK_IF file=fe.file line=fe.line col=fe.col a=ifid}))
+ for i..st.d: wb.push(ctx.ids[st.c + i])
+ ws = ctx.ids.len; for i..wb.len: ctx.ids.push(wb[i])
+ wh = add_s(ctx, Stmt{kind=SK_WHILE file=fi line=ln =col s=bind flag=true a=next_call b=ws c=wb.len e=st.e f=st.f})
+ z = add_e(ctx, Expr{kind=EK_INT file=fi line=ln =col ival=0})
+ bs = ctx.ids.len
+ if source!=NO: ctx.ids.push(source)
+ ctx.ids.push(assign_it); ctx.ids.push(wh)
+ ps = ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
+ as_ = ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=ctx.ids.len-bs line=ln =col})
+ if sid<ctx.parsed_stmts: ctx.saved_stmts.push(stmt_shape(sid, st))
+ ctx.stmts[sid] = Stmt{kind=SK_MATCH file=fi line=ln =col a=z b=as_ c=1 s=st.s s2=st.s2}
+ sm.sync_tables()
+
+check_for_iter(fc *chk.FnCtx, sid, tail_exp uint) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; st = ctx.stmts[sid]; before = ctx.errs
+ it = cexpr.check_expr(fc, st.a, NO)
+ et = sm.vec_buf_elem(it)
+ if et == NO && !sm.is_ptr(it): et = sm.elem_ty(it)
+ if et != NO:
+  fc.push_scope()
+  if st.flag { v2 = fc.define(st.s2, T_U64, true); sm.sinfo[sid].var2_id = v2 }
+  vid = fc.define(st.s, et, true); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = et
+  if st.b != NO: _=safety_util.check_cond(fc, st.b)
+  _=chk.check_loop(fc, st, st.c, st.d)
+  return T_VOID
+ pr = _probe(fc, it, st.flag, st.file, st.line, st.col)
+ if pr.kind == _IT_READY:
+  if !fc.in_probe && (!fc.report || ctx.errs == before):
+   _desugar(sm, sid)
+   return chk.check_stmt(fc, sid, tail_exp)
+  fc.push_scope()
+  if st.flag { v2 = fc.define(st.s2, pr.t0); sm.sinfo[sid].var2_id = v2 }
+  vid = fc.define(st.s, pr.t1); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = pr.t1
+  if st.b != NO: _=safety_util.check_cond(fc, st.b)
+  _=chk.check_loop(fc, st, st.c, st.d)
+  return T_VOID
+ if pr.kind == _IT_PENDING:
+  fc.push_scope()
+  if st.flag { v2 = fc.define(st.s2, T_VOID); sm.sinfo[sid].var2_id = v2 }
+  vid = fc.define(st.s, T_VOID); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = T_VOID
+  if st.b != NO: _=safety_util.check_cond(fc, st.b)
+  _=chk.check_loop(fc, st, st.c, st.d)
+  return T_VOID
+ if pr.kind == _IT_BAD_PAIR:
+  if fc.report && ctx.errs == before:
+   msg = trust { pool.join3(&ctx.sp, "for-in with two bindings requires iterator 'next()' to return a 2-tuple '?(A, B)', got '", sm.fmt_ty(pr.ret), "'") }
+   err_code(ctx, "E116", st.file, st.line, st.col, msg)
+  fc.push_scope()
+  if st.flag { v2 = fc.define(st.s2, T_ERR); sm.sinfo[sid].var2_id = v2 }
+  vid = fc.define(st.s, T_ERR); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = T_ERR
+  if st.b != NO: _=safety_util.check_cond(fc, st.b)
+  _=chk.check_loop(fc, st, st.c, st.d)
+  return T_VOID
+ if fc.report && it != T_ERR && ctx.errs == before:
+  e = ctx.exprs[st.a]; suggest.typed(sm, "E116", e.file, e.line, e.col, "cannot iterate over value of type", it)
+ et = infer.projection(fc, it)
+ fc.push_scope()
+ if st.flag { v2 = fc.define(st.s2, T_U64, true); sm.sinfo[sid].var2_id = v2 }
+ vid = fc.define(st.s, et, true); sm.sinfo[sid].var_id = vid; sm.sinfo[sid].var_ty = et
+ if st.b != NO: _=safety_util.check_cond(fc, st.b)
+ _=chk.check_loop(fc, st, st.c, st.d)
+ T_VOID

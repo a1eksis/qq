@@ -47,7 +47,7 @@ fn integer_ranges_and_pointer_dereference() {
 
 #[test]
 fn catch_and_constant_array_coercions() {
-    let dir = TempDir::with_mutex();
+    let dir = TempDir::with_std();
     let fh = "fall(p *uint) *uint !bad:\n if false: fail bad\n p\nfall_u() uint !bad:\n if false: fail bad\n 1\n";
     dir.rejects("mis", &format!("{fh}f(p *uint) *uint: fall(p) !_: 0xdead\n"), "E116");
     dir.rejects("void", &format!("{fh}f(p *uint) *uint: fall(p) !_: _ = 1\n"), "E116");
@@ -59,7 +59,7 @@ fn catch_and_constant_array_coercions() {
 
 #[test]
 fn inferred_returns_and_generic_layout() {
-    let dir = TempDir::with_mutex();
+    let dir = TempDir::with_std();
     // Inferred-return non-null & void-arm unification
     dir.rejects("inf", "_bad(c bool, p *uint):\n if c: return p\n", "E116");
     dir.rejects("va", "f(c bool, p *uint) *uint:\n y = 0\n _ = y\n if c { p } else { y = 1 }\n", "E116");
@@ -71,7 +71,7 @@ fn inferred_returns_and_generic_layout() {
 
 #[test]
 fn constant_array_views_and_references() {
-    let dir = TempDir::with_mutex();
+    let dir = TempDir::with_std();
     // const array -> mutable bytes via if/array/tail
     dir.rejects("if", "const K byte[4] = [1, 2, 3, 4]\nf(c bool, b bytes) bytes: if c { b } else { K }\n", "E114");
     dir.rejects("a1", "const K byte[4] = [1, 2, 3, 4]\nf(b bytes): _ = [K, b]\n", "E114");
@@ -88,7 +88,7 @@ fn constant_array_views_and_references() {
 
 #[test]
 fn string_and_optional_coercions() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // Expr::Str must not adopt `bytes` outside trust/uses mem
     dir.rejects("decl", "f():\n b bytes = \"abc\"\n _ = b\n", "E116");
     dir.rejects("arg", "g(b bytes): _ = b\nf(): g(\"abc\")\n", "E116");
@@ -129,7 +129,7 @@ main() uint:
 
 #[test]
 fn enum_casts() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // int -> fieldless Enum requires MEM; Enum -> int and Enum -> Enum stay safe
     dir.rejects("ic", "enum C: a, b\nf(): _ = 99 as C\n", "E105");
     dir.rejects("cc2", "enum A: x\nenum B: y\nf(): _ = A.x as B\n", "E105");
@@ -138,7 +138,7 @@ fn enum_casts() {
 
 #[test]
 fn constant_evaluation_and_generic_signatures() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // Scalar const rejects non-scalar & payload enum variants
     dir.rejects("st", "struct S: x uint\nconst X S = 0\n", "E116");
     dir.rejects("cs", "struct S: x uint\nconst X = 0 as S\n", "E116");

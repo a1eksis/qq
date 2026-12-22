@@ -64,18 +64,18 @@ import std/str
 
 mut trace=0
 mut closes=0
-mark(n uint) uses mem: trace=trace*10+n
+mark(n uint) uses state: trace=trace*10+n
 
 struct Cell: n uint
 Cell.view() *uint: &n
-Cell.dest() *uint uses mem { mark(6); &n }
-Cell.close() uses mem { mark(n); closes++; n=0 }
+Cell.dest() *uint uses state { mark(6); &n }
+Cell.close() uses state { mark(n); closes++; n=0 }
 
-later(ok bool) uint!bad uses mem { mark(7); ok else bad; 4 }
-try_write(ok bool)!bad uses mem: *Cell{3}.dest()=later(ok)?
-lazy(take bool) bool uses mem: take && *Cell{5}.view()==5
+later(ok bool) uint!bad uses state { mark(7); ok else bad; 4 }
+try_write(ok bool)!bad uses state: *Cell{3}.dest()=later(ok)?
+lazy(take bool) bool uses state: take && *Cell{5}.view()==5
 
-scalar() uses mem:
+scalar() uses state:
  n=*Cell{1}.view()
  assert(n==1 && trace==1 && closes==1)
  *Cell{2}.view()=9
@@ -114,7 +114,7 @@ push() uses alloc sync panic:
  g=sl.lock()
  assert(g.as_mut().as_str()=="ready")
 
-main() uses alloc mem sync panic:
+main() uses alloc state sync panic:
  scalar()
  locks()
  push()
@@ -130,8 +130,11 @@ make(x uint) Handle:
     _check("thread_bound_name", """struct ThreadBound: id uint
 run() uses alloc sync: _=par.shared(ThreadBound{7})"""),
     _check("thread_bound_job", """import std/window
-draw(w window.Window) uses io alloc: _=w.width()
-run(w window.Window) uses io alloc sync: _=par.go_void(draw,w) !_: return""", "err:E134"),
+draw(w window.Window) uses io alloc state: _=w.width()
+run(w window.Window) uses io alloc sync state: _=par.go_void(draw,w) !_: return""", "err:E134"),
+    _check("thread_bound_capture", _BOUND + """run(h Handle) uses alloc sync:
+ _=par.spawn(move || { h.raw }) !_: return""", "err:E134",
+           must_contain=("capture 'h' has type 'Handle'",)),
     _check("thread_bound_return", _BOUND + """make(x uint) Handle: Handle{raw=x}
 run() uses alloc sync: _=par.go(make,1) !_: return""", "err:E134"),
     _check("thread_bound_channel", _BOUND + """import std/sync
@@ -235,6 +238,57 @@ read(sl *par.SharedLock<uint>) uses alloc sync panic:
            must_contain=("bind the owner first",)),
     _check("temp_unproven", _CELL + """choose(b bool) Cell: if b: Cell{1} else: Cell{2}
 sample(b bool) uint: *choose(b).view()""", "warn:E131", check_flags=("--warn-leaks",)),
+    _check("state_par_spawn_move", """mut g uint = 0
+run() uses alloc sync state: _ = par.spawn(move || { g += 1; g }) !_: return""", "err:E134"),
+    _check("state_scope_spawn_move", """mut g uint = 0
+run() uses alloc sync state:
+ s = par.scope()
+ s.spawn(move || { g += 1; _ = g }) !_: return""", "err:E134"),
+    _check("state_par_go_fn", """mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+run() uses alloc sync state: _ = par.go(bump, 1) !_: return""", "err:E134"),
+    _check("state_par_go_lambda", """mut g uint = 0
+run() uses alloc sync state: _ = par.go(|x| { g += x; g }, 1) !_: return""", "err:E134"),
+    _check("state_par_go_indirect", """mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+run() uses alloc sync state:
+ cb = bump
+ _ = par.go(cb, 1) !_: return""", "err:E134"),
+    _check("state_par_go_wrapped", """mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+struct Wrap: f fn(uint) uint
+call_w(w Wrap) uint uses state: w.f(1)
+run() uses alloc sync state: _ = par.go(call_w, Wrap{bump}) !_: return""", "err:E134"),
+    _check("state_par_scope_go", """mut g uint = 0
+bump_v(x uint) uses state: g += x
+run() uses alloc sync state:
+ s = par.scope()
+ s.go(bump_v, 1) !_: return""", "err:E134"),
+    _check("state_par_for_each", """import std/sync
+mut g uint = 0
+chunk(lo, hi uint, c const *uint) uses state: g += hi - lo + *c
+run(p *sync.Pool) uses sync state:
+ par.for_each(p, 4, 1 as uint, chunk)""", "err:E134"),
+    _check("state_par_map", """import std/sync
+mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+run(p *sync.Pool) uses sync panic state:
+ xs uint[2] = [1, 2]
+ out uint[2]
+ par.map(p, xs[..], out[..], bump)""", "err:E134"),
+    _check("state_par_join", """import std/sync
+mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+pure_w(x uint) uint: x + 1
+run(p *sync.Pool) uses alloc sync state: _ = par.join(p, bump, 1 as uint, pure_w, 2 as uint)""", "err:E134"),
+    _check("state_par_pure_alongside_stateful", """mut g uint = 0
+bump(x uint) uint uses state { g += x; g }
+pure_w(x uint) uint: x + 1
+run() uint uses alloc sync panic state:
+ fp = bump
+ _ = fp(1)
+ f = par.go(pure_w, 2) !_: return 0
+ f.join()""", "pass"),
     _check("temp_compound", _CELL + "sample(): *Cell{1}.view()+=1", "warn:E131",
            check_flags=("--warn-leaks",)),
     # The outer lock is itself temporary. Only the named-parent case above
@@ -395,6 +449,116 @@ run(s par.SharedLock<uint>) uses alloc sync panic:
  f.join()""", "err:E134"),
     _check("guard_row_after_close", _ROW + """g.close()
  read(row)""", "err:E130"),
+    # User-extensible Sync & interior mutability (std/cell: NoSync, Cell, SyncCell).
+    _check("cell_nosync_send_ok", """import std/cell; import std/sync
+struct Tok: n uint, _ns cell.NoSync
+work(t Tok) uint: t.n
+run() uses alloc sync panic:
+ c=sync.chan<Tok>(2); _=c.send(Tok{n=1 _ns=cell.NoSync{}}); c.close()
+ f=par.go(work,Tok{n=2 _ns=cell.NoSync{}}) !thread: return
+ _=f.join()
+ sl=par.shared_lock(Tok{n=3 _ns=cell.NoSync{}}); _=sl.get()"""),
+    _check("cell_nosync_shared_err", """import std/cell
+run() uses alloc sync: _=par.shared(cell.NoSync{})""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_nosync_for_each_err", """import std/cell; import std/sync
+struct W: x uint, _ns cell.NoSync
+tick(a,b uint,w const *W): _=w.x
+run(p *sync.Pool) uses sync: par.for_each(p,4,W{x=1 _ns=cell.NoSync{}},tick)""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_nosync_reduce_err", """import std/cell; import std/sync
+struct W: x uint, _ns cell.NoSync
+part(a,b uint,w const *W) uint: w.x
+run(p *sync.Pool) uses sync: _=par.reduce(p,4,W{x=1 _ns=cell.NoSync{}},part,|a,b| a+b,0)""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_nosync_map_input_err", """import std/cell; import std/sync
+struct W: x uint, _ns cell.NoSync
+run(p *sync.Pool,src const []W,dst []uint) uses sync panic: par.map(p,src,dst,|w| w.x)""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_user_nosync_sync_ok", """struct NoSync{}
+struct Plain: x uint, _u NoSync
+run() uses alloc sync: _=par.shared(Plain{x=1 _u=NoSync{}})"""),
+    _check("cell_not_sync_err", """import std/cell
+run() uses alloc sync: _=par.shared(cell.new(1 as uint))""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_threadbound_nonsend_err", _BOUND + """import std/cell
+work(c cell.Cell<Handle>) { _=c }
+run() uses alloc sync: _=par.go_void(work,cell.new(Handle{raw=1 _thread=os.ThreadBound{}})) !thread: return""", "err:E134"),
+    _check("cell_move_only_err", """import std/cell
+run() uint:
+ c=cell.new(1 as uint); d=c; c.get()+d.get()""", "err:E123"),
+    _check("cell_field_mem_err", """import std/cell
+run() uint { c=cell.new(1 as uint); c._val }""", "err:E105"),
+    _check("cell_const_escape_err", """import std/cell
+store_loc(c const *cell.Cell<const *uint>) { y=1; c.set(&y) }
+run() { x=0; c=cell.new<const *uint>(&x); store_loc(&c) }""", "err:E122"),
+    _check("cell_const_swap_escape_err", """import std/cell
+bad(dst const *cell.Cell<const *uint>) { y=1; tmp=cell.new<const *uint>(&y); tmp.swap(dst) }
+run() { x=0; c=cell.new<const *uint>(&x); bad(&c) }""", "err:E122"),
+    _check("cell_const_get_mut_err", """import std/cell
+bad(c const *cell.Cell<*uint>) *uint: c.get()
+run() { x=1; c=cell.new<*uint>(&x); _=bad(&c) }""", "err:E114"),
+    _check("cell_const_swap_mut_err", """import std/cell
+bad(c const *cell.Cell<*uint>,d *cell.Cell<*uint>) { c.swap(d) }
+run() { x=1; y=2; c=cell.new<*uint>(&x); d=cell.new<*uint>(&y); bad(&c,&d) }""", "err:E114"),
+    _check("cell_borrow_inval_err", """import std/cell
+run() { x=1; y=2; c=cell.new<*uint>(&x); r const *cell.Cell<*uint>=&c; r.set(&y); p=c.get(); y=3; _=*p }""", "err:E130"),
+    _check("cell_synccell_ctor_mem_err", """import std/cell
+run() { _=cell.sync_cell(1 as uint) }""", "err:E105"),
+    _check("cell_synccell_empty_mem_err", """import std/cell
+run() { _=cell.SyncCell<uint>{} }""", "err:E105"),
+    _check("cell_synccell_ptr_mem_err", """import std/cell
+run(s const *cell.SyncCell<uint>) { _=s.as_ptr() }""", "err:E105"),
+    _check("cell_synccell_nonsend_err", _BOUND + """import std/cell
+run() uses alloc sync: _=par.shared(trust { cell.sync_cell(Handle{raw=1 _thread=os.ThreadBound{}}) })""", "err:E134"),
+    _check("cell_synccell_nested_bad_shared_err", """import std/cell
+run(s par.Shared<cell.SyncCell<par.Shared<cell.NoSync>>>) uses alloc sync: _=s""", "err:E134", must_contain=("requires Sync",)),
+    _check("cell_synccell_copy_err", """import std/cell
+run() uses alloc sync panic { s=par.shared(trust { cell.sync_cell(1 as uint) }); bad=*s.as_ref(); _=bad }""", "err:E123"),
+    _check("cell_synccell_branch_plain_err", """import std/cell
+struct Bad: plain uint, inner cell.SyncCell<uint>
+Bad.sneaky(cond bool) { trust { p=if cond: inner.as_ptr() else: &plain; *p=1 } }
+run(b const *Bad): b.sneaky(false)""", "err:E114"),
+    _check("cell_synccell_loop_plain_err", """import std/cell
+struct Bad: plain uint, inner cell.SyncCell<uint>
+Bad.sneaky(n uint) { trust { p=inner.as_ptr(); for _..n { *p=1; p=&plain } } }
+run(b const *Bad): b.sneaky(2)""", "err:E114"),
+    _check("cell_synccell_leak_ptr_err", """import std/cell
+struct Bad: inner cell.SyncCell<uint>
+Bad.leak() *uint: trust { inner.as_ptr() }
+run() uses alloc sync panic { s=par.shared(Bad{inner=trust { cell.sync_cell(1 as uint) }}); p=s.as_ref().leak(); *p=2 }""", "err:E114"),
+    _check("cell_synccell_close_inner_err", """import std/cell; import std/sync
+struct Inner: mu sync.Mutex, v uint
+struct Bad: inner cell.SyncCell<Inner>
+Bad.destroy() uses alloc sync { trust { p=inner.as_ptr(); p.mu.close() } }
+run() uses alloc sync panic { s=par.shared(Bad{inner=trust { cell.sync_cell(Inner{mu=sync.mutex() v=0}) }}); s.as_ref().destroy() }""", "err:E114"),
+    Case("ownership_par_client_cell_custom_sync_rt", "temporal", "run", "pass", """import std/cell; import std/par; import std/sync; import std/vec
+struct _Inner: mu sync.Mutex, v uint
+struct SafeCnt: _c cell.SyncCell<_Inner>
+safe_cnt() SafeCnt uses alloc sync: SafeCnt{_c=trust { cell.sync_cell(_Inner{mu=sync.mutex() v=0}) }}
+SafeCnt.add(d uint) uses sync { trust { p=_c.as_ptr(); p.mu.lock(); p.v+=d; p.mu.unlock() } }
+SafeCnt.get() uint uses sync { trust { p=_c.as_ptr(); p.mu.lock(); r=p.v; p.mu.unlock(); r } }
+_step(lo,hi uint,s const *par.Shared<SafeCnt>) uses sync { for _ in lo..hi: s.as_ref().add(1) }
+main() uses alloc sync io panic:
+ c=cell.new(10 as uint); p const *cell.Cell<uint>=&c; q const *cell.Cell<uint>=&c
+ p.set(q.get()+5); assert(c.get()==15)
+ sc=par.shared(safe_cnt()); a=sc.clone()
+ t=par.spawn(move || { a.as_ref().add(7) }) !thread: trap()
+ sc.as_ref().add(3); _=t.join()
+ pl=sync.pool_new(2) !thread: trap()
+ par.for_each(&pl,5,sc.clone(),_step)
+ assert(sc.as_ref().get()==15)
+""", selfhost_strict=True),
+    Case("ownership_par_client_cell_single_rt", "temporal", "run", "pass", """import std/cell; import std/vec
+struct Counter: n cell.Cell<uint>
+Counter.inc(): n.set(n.get()+1)
+main() uses alloc panic:
+ c=Counter{n=cell.new(4 as uint)}
+ p const *Counter=&c; q const *Counter=&c
+ p.inc(); q.inc(); assert(c.n.get()==6)
+ a=cell.new(vec.new<uint>()); b=cell.new(vec.new<uint>())
+ pa const *cell.Cell<vec.Vec<uint>>=&a
+ v=vec.new<uint>(); v.push(9); pa.set(v); pa.swap(&b)
+ assert(cell.into_inner(b)[0]==9)
+ sc=trust { cell.sync_cell(11 as uint) }
+ trust { *sc.as_ptr()+=4 }
+ assert(cell.sync_into_inner(sc)==15)
+""", selfhost_strict=True, profiles=ALL_RT_INTERP_PROFILES),
 ]
 
 
@@ -475,10 +639,11 @@ def program():
     from .destruction import _TRACE
 
     source = ["import std/par", _TRACE]
-    calls, rows = ["main() uses alloc sync panic mem io:"], []
+    calls, rows = ["main() uses alloc sync panic state mem io:"], []
 
-    def trial(name, body, events):
-        source.extend((f"{name}() uses alloc sync panic mem:", *body, " record(9)"))
+    def trial(name, body, events, extra_eff=""):
+        eff = "alloc sync panic state" + ((" " + extra_eff) if extra_eff else "")
+        source.extend((f"{name}() uses {eff}:", *body, " record(9)"))
         calls.append(f" {name}(); print_u(trace); print_u(count); trace=0; count=0")
         rows.append((name, events))
 
@@ -493,7 +658,9 @@ def program():
                     body.append(" b.set(Leaf{2})")
                 if take:
                     body.append(" if v=b.take_last() { record(v.n+2) } else { trap() }")
-                trial(f"{factory}_replace_{replace_at}_take_{int(take)}", body, _shared_events(replace_at, take))
+                # Leaf.close() mutates unsynchronized trace globals, so Shared<Leaf> needs an explicit mem opt-in here.
+                trial(f"{factory}_replace_{replace_at}_take_{int(take)}", body, _shared_events(replace_at, take),
+                      "mem" if factory == "shared" else "")
 
     for take in (False, True):
         body = [

@@ -5,18 +5,18 @@ import ast.*; import x64_asm.*; import x64_gen.*
 emit_fn_body(g *XGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]
  for pi..f.par_n: push_imp(g, pi, true)
- if !g.release:
+ if g.con.has_req(fid, f.req_n, g.release, g.unchecked):
   for i..f.req_n:
-   m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.req_s + i], true)
-   call_trap(g, 2); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
+   if !g.con.need_req(fid, i, g.release, g.unchecked): continue
+   m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.req_s + i], true); call_trap(g, 2); x64_opt.patch_brs(g, b0); reset_tmp(g, m)
  if f.ret != tys.T_VOID && f.body_n > 0:
   _emit_stmts(g, f.body_s, f.body_n - 1)
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]
   lst = g.sm.ctx.stmts[lsid]
   if lst.kind == SK_EXPR { _emit_return(g, lst.a); return }
   if lst.kind == SK_IF || lst.kind == SK_MATCH || lst.kind == SK_TRUST:
-   fast = is_scalar(g.sm, f.ret) && f.ret_lid == NO && g.clean.len == 0 && (g.release || f.ens_n == 0)
-   rs = if fast: VAL_RAX elif f.ret_lid != NO: g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
+   fast = is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(fid, f.ens_n, g.release, g.unchecked)
+   rs = if fast: VAL_RAX elif f.ret_lid != NO && g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
    if !fast: emit_zero_fp(g, rs, g.sm.ty_size(f.ret))
    if lst.kind == SK_IF: emit_if_val(g, lst.a, rs, f.ret)
    elif lst.kind == SK_TRUST: emit_block_val(g, lst.a, lst.b, rs, f.ret)
@@ -36,8 +36,8 @@ emit_fn_body(g *XGen, fid uint) uses alloc mem:
  _emit_default_ret(g)
 
 _emit_ens(g *XGen):
- f = g.sm.fns[g.cur_fn]; if g.release || f.ens_n == 0: return
- for i..f.ens_n { m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.ens_s + i], true); call_trap(g, 3); x64_opt.patch_brs(g, b0); reset_tmp(g, m) }
+ f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return
+ for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; m = g.tcur; b0 = g.brs.len; x64_opt.emit_br_list(g, g.sm.ctx.ids[f.ens_s + i], true); call_trap(g, 3); x64_opt.patch_brs(g, b0); reset_tmp(g, m) }
 
 _finish_ret_slot(g *XGen, rs uint, skip_lid uint = NO):
  f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
@@ -68,9 +68,9 @@ emit_cleanups(g *XGen, base uint, skip_lid uint = NO) uses alloc mem:
   if cl.is_use:
    if cl.lid != NO && cl.lid == skip_lid: continue
    if cl.cfid != NO:
-    j_sk = NO
-    if cl.flag_lid != 0 { ld_fp_scalar(g, R11, g.loc_off[cl.flag_lid - 1], tys.T_BOOL); g.a.test_(R11, R11); j_sk = g.a.jcc_rel32(CC_E) }
-    x64_call.call_close_slot(g, if cl.lid == NO: cl.s else: g.loc_off[cl.lid], cl.cfid, cl.is_ptr)
+    lo = if cl.lid == NO: cl.s else: g.loc_off[cl.lid]
+    j_sk = if cl.flag_lid != 0: drop_temp.x64_skip_flag(g, g.loc_off[cl.flag_lid - 1]) elif cl.is_stack: drop_temp.x64_skip_odd(g, lo) else: NO
+    x64_call.call_close_slot(g, lo, cl.cfid, cl.is_ptr)
     if j_sk != NO: g.a.patch_here(j_sk)
   else:
    saved = g.clean.len; use tail = vec.with_cap<Cleanup>(saved - i)
@@ -116,12 +116,12 @@ _emit_return(g *XGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && x64_tco.try_emit_tco(g, eid): return
  if eid != NO && f.ret != tys.T_VOID:
-  if is_scalar(g.sm, f.ret) && f.ret_lid == NO && g.clean.len == 0 && (g.release || f.ens_n == 0):
+  if is_scalar(g.sm, f.ret) && g.clean.len == 0 && !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked):
    x64_expr.emit_coerce(g, eid, f.ret, 0)
    if g.tco_acc_reg != 0 { g.a.add(RAX, g.tco_acc_reg); norm_reg(g, RAX, f.ret) }
    if f.fallible: g.a.mov_ri64(RDX, 0)
    emit_epilog(g); return
-  rs = if f.ret_lid != NO: g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
+  rs = if f.ret_lid != NO && g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): g.loc_off[f.ret_lid] else: alloc_tmp_ty(g, f.ret)
   sk = drop_plan.ret_skip_lid(g.sm, g.cur_fn, eid)
   x64_expr.emit_coerce(g, eid, f.ret, if is_scalar(g.sm, f.ret): 0 else: rs)
   if is_scalar(g.sm, f.ret): st_fp_scalar(g, RAX, rs, f.ret)

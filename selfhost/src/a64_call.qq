@@ -2,10 +2,11 @@
 
 import a64_gen.*; import a64_rt.*; import tys.*
 emit_fstr(g *AGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
- est = fstr_push.fstr_est(g.sm.ctx, ex); guard = ei.r2 != ast.NO
- d = if dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
- if guard: g.clean.push(Cleanup{is_use=true lid=ast.NO s=d cfid=ei.r2})
- fp_addr(g, 0, d); g.a.mov_imm64(1, est); bi0 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi0, ei.r1, 0, false)
+ stk = ei.r3 == fstr.FSTR_STACK; guard = ei.r2 != ast.NO
+ d = if stk: alloc_tmp(g, 288, 16) elif dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
+ if guard: g.clean.push(Cleanup{is_use=true is_guard=ei.r3 == fstr.FSTR_GUARD is_stack=stk lid=ast.NO s=d cfid=ei.r2})
+ if stk { fp_addr(g, 0, d); g.a.add_sub_const(1, 0, 25, 16, false); g.a.movz(2, 0, 0); g.a.stp_off(1, 2, 0, 0); g.a.movz(1, 256, 0); g.a.str_uoff(1, 0, 8, 16) }
+ else { fp_addr(g, 0, d); g.a.mov_imm64(1, fstr_push.fstr_est(g.sm.ctx, ex)); bi0 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi0, ei.r1, 0, false) }
  stmp = 0; cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]
@@ -60,7 +61,8 @@ emit_call(g *AGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst, false)
- if g.clean.len > cb && fstr.finish_call(g.sm, ex, &cb, &g.clean.len) { es = 0; if ei.fallible { es = alloc_tmp(g, 8, 8); st64_fp(g, 1, es) }; drop_temp.a64_index(g, cb); if ei.fallible: ld64_fp(g, 1, es) } else { g.clean.len = cb }; emit_expr_acts(g, eid)
+ if g.clean.len > cb: drop_temp.a64_finish_call(g, ex, cb, ei.fallible)
+ emit_expr_acts(g, eid)
 
 _emit_par_moves(g *AGen, src *uint, n uint):
  pend = 0
@@ -393,6 +395,7 @@ _emit_bi(g *AGen, ex ast.Expr, rty, bid, cty, dst uint):
  if bid == BI_WRITE_FD || bid == BI_READ_FD || bid == BI_RUN_PROC:
   a0 = _ev_slot(g, ex, 0, if bid == BI_RUN_PROC: ast.NO else: T_U64); a1 = _ev_slot(g, ex, 1, ast.NO); _ev(g, ex, 2, T_U64)
   g.a.mov_reg(2, 0); ld64_fp(g, 0, a0); ld64_fp(g, 1, a1)
+  if g.is_linux && bid == BI_RUN_PROC: g.a.movz(3, 0, 0)
   call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD elif bid == BI_READ_FD: RT_READ_FD else: RT_RUN_PROC); return
  if bid == BI_GETPID { call_rt(g, RT_GETPID); return }
  if bid == BI_RENAME:

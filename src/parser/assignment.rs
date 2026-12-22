@@ -15,7 +15,7 @@ impl Parser<'_> {
         }
         if names.len() >= 2 && (self.eat(&TokKind::Eq) || self.eat(&TokKind::ColonEq)) {
             let value = self.parse_assigned_value();
-            return Some(self.stmt(Stmt::Unpack { names, value }, start));
+            return Some(self.stmt(Stmt::Unpack { names, value, shadow: false }, start));
         }
         self.restore(mark);
         None

@@ -10,7 +10,7 @@ pack<T>(x T) Box<T>: Box<T>{x}
 """
 _COUNTER = """mut seen=0
 struct Count: n uint
-Count.close() uses mem: seen+=n
+Count.close() uses state: seen+=n
 """
 _IO_ERROR = ("closure performs undeclared effect(s): io",)
 
@@ -86,7 +86,7 @@ quiet() uint:
  n=7
  p=|| { c=Count{n}; n }
  _skip(|| p())+_skip(|| { c=Count{n}; n })+_relay(|| n)
-main() uses mem:
+main() uses state:
  assert(quiet()==11 && seen==0)
  n=5
  p=|| { c=Count{n}; n }
@@ -106,7 +106,7 @@ main() uses io:
 """),
     Case(
         "closure_alias_join_mismatch", "cap", "check", "err:E116",
-        _COUNTER + _RECEIPT + """main() uses io mem:
+        _COUNTER + _RECEIPT + """main() uses io state:
  a=7; b=3
  count=|x uint| { r=Count{a}; x }
  loud=|x uint| { r=Receipt{b}; x }
@@ -125,8 +125,8 @@ later(): 3
 """),
     Case(
         "closure_alias_join_ok", "cap", "run", "pass",
-        _COUNTER + """take(f Fn(uint) uint uses mem) uint uses mem: f(4)
-main() uses mem:
+        _COUNTER + """take(f Fn(uint) uint uses state) uint uses state: f(4)
+main() uses state:
  a=7; b=11; c=3
  count=|x uint| { r=Count{a}; x }
  quiet=|x uint| x+c
@@ -170,7 +170,7 @@ main() uses io:
         _COUNTER + """struct Log: n uint
 Log.close() uses io: print_u(n)
 ignore<T>(v T): _=v
-main() void uses mem io:
+main() void uses state io:
  a=7; b=11
  p=|| { r=Count{a}; a }
  q=|| { r=Log{b}; b }
@@ -182,7 +182,7 @@ main() void uses mem io:
         "closure_alias_join_discard_ok", "cap", "check", "pass",
         _COUNTER + """struct Log: n uint
 Log.close() uses io: print_u(n)
-main() void uses mem io:
+main() void uses state io:
  a=7; b=11
  p=|| { r=Count{a}; a }
  q=|| { r=Log{b}; b }
@@ -217,8 +217,8 @@ main() uses io:
 """),
     Case(
         "closure_alias_rebind_ok", "cap", "run", "pass",
-        _COUNTER + """take(f Fn(uint) uint uses mem) uint uses mem: f(4)
-main() uses mem:
+        _COUNTER + """take(f Fn(uint) uint uses state) uint uses state: f(4)
+main() uses state:
  a=7; b=3
  cb=|x uint| { r=Count{a}; x }
  slot=|x uint| { r=Count{b}; x }
@@ -245,10 +245,10 @@ main() uses io:
         "closure_alias_contexts", "cap", "run", "pass",
         """mut seen=0
 struct Receipt: n uint
-Receipt.close() uses mem: seen+=n
+Receipt.close() uses state: seen+=n
 take<T>(other T,f Fn(uint) uint) uint: f(4)
-allow(f Fn(uint) uint uses mem) uint uses mem: f(4)
-main() uses mem:
+allow(f Fn(uint) uint uses state) uint uses state: f(4)
+main() uses state:
  a=7; b=3
  cb=|x uint| { r=Receipt{a}; x }
  alias=cb

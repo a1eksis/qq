@@ -120,7 +120,7 @@ track_param(sc *safety_state.SCtx, st *safety_state.State, vid, ty uint) uses al
  st.borrows.push(safety_state.BEdge{src=vid own=vid})
 
 bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut uint, esc, pa bool, owners *safety_state.OwnPair) bool uses alloc:
- sm = sc.sm; owned = sc.sum.is_owning_ty(sm, pb.ty)
+ sm = sc.sm; owned = sc.sum.is_move_ty(sm, pb.ty)
  if !owned && !safety_util.is_escape_ty0(sm, pb.ty):
   safety_state.state_bind(st, pb.var_id, false, false, safety_state.own_new())
   return false
@@ -135,6 +135,16 @@ bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut ui
  // Reading through *Enum is safe. The shallow copy cannot take ownership.
  sc.match_own.push(safety_state.Payload{pb.var_id false})
  false
+
+// In "x = opt else return", only the synthetic success arm supplies x.
+pkg guarded_input(sm *Sema,id uint) uint uses alloc:
+ e=sm.ctx.exprs[id]
+ if e.kind!=EK_IF: return NO
+ d=sm.ctx.ifs[e.a]
+ if !d.has_bind || d.bind!="$v" || d.el_n!=0 || d.th_n!=1: return NO
+ s=sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+ if s.kind!=SK_EXPR || sm.einfo[s.a].rk!=RK_LOCAL || sm.einfo[s.a].r1!=sm.if_var[e.a]: return NO
+ if safety_util.block_exits(sm,d.eb_s,d.eb_n): d.cond else: NO
 
 // The present branch can borrow a const pointee or its optional field.
 bind_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned,esc,pa bool,bk byte,key uint,owners *safety_state.OwnPair) bool uses alloc mem io:
@@ -160,6 +170,10 @@ bind_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned,esc,p
   safety.consume_place(sc,cond,st)
   sc.dl.br_kind=prev; sc.dl.br_key=prev_key
  safety_state.state_bind_ref(st,vid,esc,pa,owners)
+ if !owned && owners.a.len==0:
+  for i..owners.b.len:
+   if safety_cursor.view(sc,cond,owners.b[i]):
+    st.borrows[st.borrows.len-owners.b.len+i].field=safety_cursor.VIEW
  if !owned && e.kind==EK_CALL: safety_cursor.bind_record_result(sc,vid,cond)
  owned
 
@@ -169,4 +183,4 @@ binding_dest(sc *safety_state.SCtx,id uint,bind bool) byte:
  if !bind: return drop_live.DEST_READ
  sm=sc.sm; k=sm.ctx.exprs[id].kind
  if !(k in EK_IF,EK_MATCH,EK_TRY,EK_CATCH,EK_COALESCE,EK_TRUST,EK_CALL): return drop_live.DEST_READ
- if sc.sum.is_owning_expr(sm,id): drop_live.DEST_MOVE else: drop_live.DEST_READ
+ if sc.sum.is_move_expr(sm,id): drop_live.DEST_MOVE else: drop_live.DEST_READ

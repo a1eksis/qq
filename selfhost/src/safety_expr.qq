@@ -1,7 +1,7 @@
 /// Expression-level safety checking and two-phase call checking.
 import ast.*; import safety_state.*; import tys.*
 lazy_expr(sc *SCtx, eid uint, st *State, dest byte) bool uses alloc mem io:
- if !sc.dl.active && !drop_live.dest_takes(dest): return safety_expr(sc, eid, st, dest)
+ if !drop_live.dest_takes(dest) && !fstr.expr_may_exit(sc.sm.ctx, eid): return safety_expr(sc, eid, st, dest)
  bs = safety_defer.state_take_clone(sc, st); r = safety_expr(sc, eid, &bs, dest)
  if !bs.diverged: _=state_union_chg(st, &bs)
  safety_defer.state_put(sc, bs); r
@@ -26,7 +26,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
  if drop_live.dest_discards(dest) && sc.sum.is_owning_expr(sm, id) && (drop_live.produces_owner(sm, id) || (dest == drop_live.DEST_DISC && safety_util.is_local_expr(sm, id))):
   safety_pointee.check_temp(sc,st,id)
   drop_live.note_temp(sc,id,sc.in_trust,true)
- if !sc.skip_send && sm.einfo[id].rk == RK_FNVAL: lambda.check_par_call_send(sc, sm.einfo[id].r1, ex.file, ex.line, ex.col)
+ if !sc.skip_send && sm.einfo[id].rk == RK_FNVAL: lambda.check_par_call_send(sc, sm.einfo[id].r1, NO, ex.file, ex.line, ex.col)
  ret_pos = dest == drop_live.DEST_RET; consume = drop_live.dest_takes(dest)
  if ret_pos && !(k in EK_IF, EK_MATCH, EK_TRUST): safety_index.check_stored_ret(sc, id)
  if k == EK_IDENT:
@@ -41,20 +41,20 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
      else: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "use of moved owning value '", nm, "'") })
     elif v < st.inv_own.len && st.inv_own[v].own != NO:
      fi = ex.file; ln = ex.line; col = ex.col; nm = ex.s; inv = st.inv_own[v]
-     msg = trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", nm, "' invalidated by mutation of '"), lname(sc, inv.reported), "'") }
+     msg = safety_names.invalidation_msg(sc,inv.reported,nm)
      emit_e130(sc, id, fi, ln, col, msg, inv.mutation, v)
-   if consume && ety < sm.ty_flags.len && (sm.ty_flags[ety] & 8) != 0: safety.consume_place(sc, id, st)
+   if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
    esc = (ety < sm.ty_flags.len && (sm.ty_flags[ety] & 64) != 0) || (fl & FL_ALIAS) != 0
   elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
    r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
    if rk == RK_WITH_FIELD: safety_path.read_with(sc, id, r1, st, projected)
-   if consume && (etf & 8) != 0: safety.consume_place(sc, id, st)
+   if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
    if rk == RK_WITH_FIELD && (etf & 1) != 0:
     if r1 < sc.with_has.len && sc.with_has[r1] != 0:
      wr = sc.with_roots[r1]
      esc = wr.is_local_esc || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)
   elif rk == RK_CAPTURE || rk == RK_GLOBAL:
-   if consume && ety < sm.ty_flags.len && (sm.ty_flags[ety] & 8) != 0: safety.consume_place(sc, id, st)
+   if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
   if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
   return esc
  if k == EK_FIELD:
@@ -85,7 +85,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
   // Check only the final field of a chain. A closed sibling need not block its parent.
   if !done: be = safety_expr(sc, ea, st, drop_live.DEST_READ, true)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
-  if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
+  if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
   esc = (be && (is_ptr_f || (itf & 1) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id)))
   if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
   return esc
@@ -96,6 +96,9 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
  ea = ex.a; eb = ex.b; ec = ex.c; fi = ex.file; ln = ex.line; col = ex.col; esc = false
  if k == EK_BINARY:
   op=ea
+  if op in BO_EQ,BO_NE:
+   if ctx.exprs[eb].kind==EK_CALL && sm.einfo[eb].ty==T_STR: drop_projection.plan_arg_view(sc,id,0,eb)
+   if ctx.exprs[ec].kind==EK_CALL && sm.einfo[ec].ty==T_STR: drop_projection.plan_arg_view(sc,id,1,ec)
   // Presence observes only the tag. Discard fresh payloads, keep named owners live.
   d = if is_cmp(op) && sm.is_opt(sm.einfo[eb].ty): drop_live.DEST_STMT else: drop_live.DEST_READ
   le = if ctx.exprs[eb].kind > EK_NONE: safety_expr(sc, eb, st, d) else: false
@@ -119,7 +122,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
     msg = trust { pool.join3(&ctx.sp, pool.join2(&ctx.sp, "use of closed element '", lname(sc, ip.vid)), ip.path, "'") }
     emit_e123(sc, id, fi, ln, col, msg)
   id_ty = sm.einfo[id].ty; itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
-  if consume && (itf & 8) != 0: safety.consume_place(sc, id, st)
+  if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
   esc = be && (itf & 1) != 0 || safety_projection.array_call_storage(sm,id)
  elif k == EK_CAST:
   t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): drop_live.dest_nested(dest) else: drop_live.dest_value(dest)
@@ -132,7 +135,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
  elif k == EK_DEREF:
   if !projected && dest!=drop_live.DEST_PLACE: drop_projection.plan_deref(sc,id)
   esc = safety_expr(sc, ea, st, drop_live.DEST_READ) && safety_projection.deref_escapes(sc, id, st)
-  if consume && sc.sum.is_owning_expr(sm, id): safety.consume_place(sc, id, st)
+  if consume && sc.sum.is_move_expr(sm, id): safety.consume_place(sc, id, st)
  elif k == EK_STRUCT:
   ty = sm.einfo[id].ty
   if !sc.skip_send: safety_borrow.check_chan_send(sc, ty, fi, ln, col)
@@ -286,7 +289,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  ea = ex.a; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col
  if !sc.skip_send: safety_borrow.check_chan_send(sc, sm.einfo[id].ty, fi, ln, col)
  ce = &ctx.exprs[ea]; ck = ce.kind; ce_a = ce.a; cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
- if !sc.skip_send && (rk == RK_FN || rk == RK_METHOD): lambda.check_par_call_send(sc, r1, fi, ln, col)
+ if !sc.skip_send && (rk == RK_FN || rk == RK_METHOD): lambda.check_par_call_send(sc, r1, id, fi, ln, col)
  if rk==RK_METHOD && r2==0: safety_projection.place(sc,ce_a)
  if rk == RK_METHOD && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
   if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, ce_a, r1, fi, ln, col, true)
@@ -312,7 +315,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  pending_recv = rk == RK_METHOD && r2 == 0 && drop_projection.plan_receiver(sc, r1, ce_a, id)
  resc = false
  if ck != EK_IDENT || rk == RK_NONE || rk == RK_LOCAL: resc = safety_expr(sc, ea, st, drop_live.DEST_READ)
- known=if rk==RK_LOCAL: closure.exact_callee(sm,ea,eival) else: NO
+ known=if rk in RK_LOCAL,RK_FIELD: closure.exact_callee(sm,ea,eival) else: NO
  if known!=NO { rk=RK_FN; r1=known }
  fp = known==NO && eival > 1 && cei.ty != NO && (sm.tys[cei.ty].kind in K_FNPTR,K_CLOSURE)
  need_own = eival > 0 && (rk == RK_IFACE_CALL || fp || ((rk == RK_METHOD || rk == RK_FN) && (sc.sum.stores.has(r1) || sm.fns[r1].par_n >= 64)))
@@ -344,6 +347,11 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  if sc.dl.active: drop_live.arm_call_args(sc, id, rk, r1, ea, ed, eival, st)
  if rk == RK_METHOD || rk == RK_FN:
   fid = r1; fm = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]; rv = NO; can_st = false; rvid = NO; recv_is_local = false
+  if !sc.in_trust && !sc.fn_has_mem:
+   ev = safety_flags.map_entry_val(sm, fid)
+   if ev != NO && safety_util.has_nonnull_default0(sm, ev):
+    msg = f"cannot zero-initialize non-null type '{sm.fmt_ty(ev)}' via Map.entry (use .set() or ?T)"
+    err_code(ctx, "E133", fi, ln, col, ctx.sp.take(&msg))
   if rk == RK_METHOD:
    rv = if r2 == 1: NO else: ce_a
    need_rl = (fm & 1) != 0 || (rv != NO && (sc.sum.stores_to_global(fid, 0) || outputs))
@@ -358,7 +366,8 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
      if !recv_is_local:
       rp = sm.is_ptr(sm.einfo[rv].ty)
       rtmp = rvid == NO && !rp && safety_borrow.escape_store_target(sc, st, rv, true).len == 0
-      if rtmp || (!rp && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] != 2) || (rvid != NO && rvid < st.flags.len && (st.flags[rvid] & (FL_ALIAS | FL_RD)) != 0): recv_is_local = true
+      bv = safety_flags.is_uninit_method(sm, fid, "take") || safety_flags.is_cell_method(sm, fid, "get") || safety_flags.is_cell_method(sm, fid, "replace") || safety_flags.is_cell_method(sm, fid, "swap") || safety_cursor.pure_cursor_recv(sc, rv, fid)
+      if (!bv && (rtmp || (!rp && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] != 2))) || (rvid != NO && rvid < st.flags.len && (st.flags[rvid] & (FL_ALIAS | FL_RD)) != 0): recv_is_local = true
      if recv_is_local && sc.sum.stores_to_global(fid, 0):
       emit_e122(sc, fi, ln, col, "cannot call method storing receiver reference to local stack variable in a global")
     if sc.sum.closes_slot(fid, 0):
@@ -426,7 +435,7 @@ is_pure_ret_expr(sc *SCtx, eid, d uint) bool:
  while dp < 12:
   ex = &ctx.exprs[id]; k = ex.kind
   if k <= EK_NONE: return true
-  ty = sm.einfo[id].ty; if ty < sm.ty_flags.len && (sm.ty_flags[ty] & 8) != 0: return false
+  ty = sm.einfo[id].ty; if sc.sum.is_move_ty(sm, ty): return false
   if k == EK_IDENT: return true
   if k == EK_FIELD || k == EK_DEREF || k == EK_TRY { id = ex.a; dp++; continue }
   if k == EK_CAST || k == EK_UNARY { id = ex.b; dp++; continue }
@@ -436,46 +445,3 @@ is_pure_ret_expr(sc *SCtx, eid, d uint) bool:
   if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { if !is_pure_ret_expr(sc, ctx.ids[ea + i], dp + 1) { return false } }; return true }
   return false
  false
-
-is_nondiv_expr(sm *Sema, eid, d uint) bool:
- if eid == NO: return true
- ctx = sm.ctx; id = eid; dp = d
- while dp < 12:
-  ex = &ctx.exprs[id]; k = ex.kind
-  if k <= EK_DOTIDENT: return true
-  if k == EK_FIELD || k == EK_DEREF || k == EK_TRY || k == EK_ADDROF { id = ex.a; dp++; continue }
-  if k == EK_UNARY || k == EK_CAST { id = ex.b; dp++; continue }
-  if k == EK_BINARY { eb = ex.b; ec = ex.c; return is_nondiv_expr(sm, eb, dp + 1) && is_nondiv_expr(sm, ec, dp + 1) }
-  if k == EK_INDEX || k == EK_COALESCE { ea = ex.a; eb = ex.b; return is_nondiv_expr(sm, ea, dp + 1) && is_nondiv_expr(sm, eb, dp + 1) }
-  if k == EK_SLICE { ea = ex.a; eb = ex.b; ec = ex.c; return is_nondiv_expr(sm, ea, dp + 1) && is_nondiv_expr(sm, eb, dp + 1) && is_nondiv_expr(sm, ec, dp + 1) }
-  if k == EK_CALL:
-   ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]
-   if cei.rk == RK_BUILTIN && (cei.r1 == BI_TRAP || cei.r1 == BI_EXIT): return false
-   if ctx.exprs[ea].kind != EK_IDENT && !is_nondiv_expr(sm, ea, dp + 1): return false
-   for i..eival { if !is_nondiv_expr(sm, ctx.cargs[ed + i].val, dp + 1) { return false } }
-   return true
-  if k == EK_STRUCT { eb = ex.b; ec = ex.c; for i..ec { if !is_nondiv_expr(sm, ctx.lfields[eb + i].val, dp + 1) { return false } }; return true }
-  if k == EK_ARRAY || k == EK_CHAINED { ea = ex.a; eb = ex.b; for i..eb { if !is_nondiv_expr(sm, ctx.ids[ea + i], dp + 1) { return false } }; return true }
-  if k == EK_FSTR { ea = ex.a; ec = ex.c; for i..ec { if !is_nondiv_expr(sm, ctx.ids[ea + i], dp + 1) { return false } }; return true }
-  if k == EK_IN { ea = ex.a; eb = ex.b; ec = ex.c; if !is_nondiv_expr(sm, ea, dp + 1) { return false }; for i..ec { if !is_nondiv_expr(sm, ctx.ids[eb + i], dp + 1) { return false } }; return true }
-  return false
- false
-
-is_mono_block(sc *SCtx, s, n uint, st *State) bool:
- sm = sc.sm; ctx = sm.ctx
- for i..n:
-  s0 = &ctx.stmts[ctx.ids[s + i]]; sk = s0.kind
-  if sk == SK_EXPR || sk == SK_INCDEC { if !is_nondiv_expr(sm, s0.a, 0) { return false } }
-  elif sk == SK_ASSIGN:
-   sa = s0.a; sc_ = s0.c
-   if s0.b != AO_SET { if !is_nondiv_expr(sm, sa, 0) || !is_nondiv_expr(sm, sc_, 0) { return false } }
-   elif sc.warn_leaks || st.cpaths.len > 0 || st.pointers.len>0 || !is_nondiv_expr(sm, sc_, 0): return false
-   else:
-    tek = ctx.exprs[sa].kind
-    if tek == EK_FIELD { if !is_nondiv_expr(sm, sa, 0) { return false } }
-    elif st.inv_own.len == 0 && tek == EK_IDENT && safety_util.is_local_expr(sm, sa):
-     v = sm.einfo[sa].r1
-     if v >= st.flags.len || (st.flags[v] & (FL_FLOW | FL_EDGED)) != 0: return false
-    else: return false
-  else: return false
- true

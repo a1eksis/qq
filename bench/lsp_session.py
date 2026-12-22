@@ -249,6 +249,18 @@ def check_bindings(c):
     ]
     assert c.at("signatureHelp", 4, 30)["signatures"][0]["label"] == "cb() uint"
     assert "value() uint" not in (c.hover(11, 2) or "")
+
+    src = ("struct Point: x int\nkind() str: (Point,str).kind\n"
+           "pair() bool: (*(*Point,Point)).is_pointer\nsize(Point int) uint: (Point,0).size\n")
+    assert not c.edit("Change", src, 2)
+    assert c.definition(1, 13) == {"uri": URI, "range": span(0, 7, 12)}
+    assert "struct Point: x int" in c.hover(2, 23)
+    assert c.definition(3, 23) == {"uri": URI, "range": span(3, 5, 10)}
+    refs = c.call("textDocument/references", {
+        "textDocument": {"uri": URI}, "position": {"line": 1, "character": 13},
+        "context": {"includeDeclaration": False},
+    })
+    assert refs == [{"uri": URI, "range": span(row, col, col + 5)} for row, col in ((1, 13), (2, 17), (2, 23))], refs
     assert not c.edit("Close")
 
 
@@ -289,10 +301,36 @@ def check_signatures(c):
     assert c.at("signatureHelp", 4, len(line)).get("activeParameter", 0) == 0
 
     call = "main(): _=puts(3)"
-    assert not c.edit("Change", "/// Local.\nputs(x uint) uint: x\n" + call, 4)
-    assert "Local." in c.hover(2, call.index("puts"))
-    item, = [x for x in c.at("completion", 2, call.index("puts") + 2) if x["label"] == "puts"]
-    assert item.get("documentation") != builtin["documentation"], item
+    assert not c.edit("Change", "//// Separator.\n/// Local.\nputs(x uint) uint: x\n" + call, 4)
+    hover = c.hover(3, call.index("puts"))
+    assert "Local." in hover and "Separator" not in hover, hover
+    item, = [x for x in c.at("completion", 3, call.index("puts") + 2) if x["label"] == "puts"]
+    assert item.get("documentation") == "Local." and item["detail"] == "puts(x uint) uint", item
+
+    src = "make(seed uint):\n move |delta uint| { seed+delta }\nmain():\n delta=3\n"
+    line = " cb=make(2); _=cb(delta=delta); build=make; _=build(3)"
+    extra = ("\nstruct Box<T>: item T\npack<T>(x T) Box<T>: Box<T>{x}\n"
+             "mut task=make(5)\nmut boxed=pack(make(6))")
+    assert not c.edit("Change", src + line + extra, 5)
+    closure = "<closure(delta) uint>"
+    factory = signature("2)", 0)["label"]
+    assert factory == f"make(seed uint) {closure}" and factory in c.hover(4, line.index("make"))
+    assert signature("3)", 0)["label"] == f"build(uint) {closure}"
+    assert f"mut task {closure}" in c.hover(7, 4)
+    assert f"mut boxed Box<{closure}>" in c.hover(8, 4)
+    assert signature("delta=", 0)["label"] == "cb(delta uint) uint"
+    assert c.definition(4, line.index("delta")) == {"uri": URI, "range": span(1, 7, 12)}
+    assert c.definition(4, line.rindex("delta")) == {"uri": URI, "range": span(3, 1, 6)}
+
+    src = ("run<F>(task F): task()\ndemo(n uint) uses io:\n"
+           " value=move || { n+1 }\n emit=move || { print_u(n) }\n")
+    line = " _=run(value); run(emit)"
+    assert not c.edit("Change", src + line, 6)
+    for arg, tail in (("value", "uint"), ("emit", "uses io")):
+        item = signature(arg, 0)
+        assert item["parameters"] == [{"label": "task F"}], item
+        assert item["label"] == f"run<F>(task F) {tail}", item
+        assert item["label"] in c.hover(4, line.index(f"run({arg})"))
     assert not c.edit("Close")
 
 
@@ -316,11 +354,11 @@ def check_symbols(c, tree):
     assert ranges == [span(0, 7, 12), span(0, 14, 15), span(0, 16, 17), span(1, 0, 3)], rows
     if tree:
         tail = '// final🙂"'
-        assert not c.edit("Change", f'{line}\n/// Internal helper\npkg  pkg() str: r"first\n{tail}', 2)
+        assert not c.edit("Change", f'{line}\n////\n/// Internal helper\npkg  pkg() str: r"first\n{tail}', 2)
         point, fn = c.call("textDocument/documentSymbol", params)
         assert point["range"] == span(0, 0, len(line)), point
-        assert fn["range"] == {"start": {"line": 1, "character": 0}, "end": {"line": 3, "character": units(tail)}}, fn
-        assert fn["selectionRange"] == span(2, 5, 8), fn
+        assert fn["range"] == {"start": {"line": 2, "character": 0}, "end": {"line": 4, "character": units(tail)}}, fn
+        assert fn["selectionRange"] == span(3, 5, 8), fn
     assert not c.edit("Close")
     assert c.call("textDocument/documentSymbol", params) == []
 
@@ -332,7 +370,8 @@ def _check_sibling(c, root, uri):
     assert not c.edit("Open", 'main() uses io alloc:\n' + prefix + 'inc(41)}")\n', 1, uri)
     assert c.definition(1, units(prefix) + 1, uri) == {"uri": math, "range": span(1, 0, 3)}
     assert "Add one." in c.hover(1, units(prefix), uri)
-    assert c.labels(1, units(prefix) + 2, uri) & {"inc", "dec"} == {"inc"}
+    item, = [x for x in c.at("completion", 1, units(prefix) + 2, uri) if x["label"] in {"inc", "dec"}]
+    assert item["label"] == "inc" and item["detail"] == "inc(x uint) uint" and item["documentation"] == "Add one.", item
     # A trailing dot and the keyword prefix "in" can both produce parse errors.
     for v, (suffix, want) in enumerate((("", {"inc", "dec"}), ("in", {"inc"})), 2):
         line = "main(): _=math." + suffix
@@ -442,7 +481,32 @@ def _check_visibility(c, root, uri):
         assert not c.edit("Close", uri=helper)
 
 
-def check_imports(c):
+def _check_locked(c, root, qq, env):
+    # Two paths with identical contents share one cache entry.
+    src = "value() uint: 1\n"
+    for name in ("first", "second"):
+        (root / name).mkdir()
+        (root / name / "lib.qq").write_text(src)
+    (root / "qq.toml").write_text('name="client"\n[deps]\na={path="first"}\nb={path="second"}\n')
+    subprocess.run([qq, "sync"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
+    cached, = Path(env["QQ_CACHE"]).glob("sha256/*/lib.qq")
+    uri, lib = (root / "main.qq").as_uri(), (root / "first/lib.qq").as_uri()
+    text = "import a\nmain(): _=a.value()\n"
+    assert not c.edit("Open", text, 1, uri)
+    assert not c.edit("Open", src, 1, lib)
+    assert c.definition(1, 12, uri)["uri"] == lib
+    refs = c.at("references", 0, 1, lib)
+    assert refs == [{"uri": uri, "range": span(1, 12, 17)}], refs
+    assert not c.edit("Change", src.replace("1", "2"), 2, lib)
+    assert c.definition(1, 12, uri)["uri"] == cached.as_uri()
+    assert not c.at("references", 0, 1, lib)
+    assert not c.edit("Close", uri=lib)
+    assert not c.edit("Change", "import b\n" + text, 2, uri)
+    assert c.definition(2, 12, uri)["uri"] == cached.as_uri()
+    assert not c.edit("Close", uri=uri)
+
+
+def check_imports(c, qq, env):
     with tempfile.TemporaryDirectory(prefix="qq lsp +#100% ") as folder:
         root = Path(folder)
         helper = root / "helper.qq"
@@ -490,6 +554,42 @@ def check_imports(c):
         _check_sdk_shadow(c, root, uri)
         _check_transitive(c, root, uri)
         _check_sdk_roots(c, root)
+        _check_locked(c, root, qq, env)
+
+
+def check_analysis_limits(c):
+    with tempfile.TemporaryDirectory(prefix="qq lsp limits ") as folder:
+        root = Path(folder)
+
+        def expect_limit(name, source):
+            uri = (root / (name + ".qq")).as_uri()
+            errors = c.edit("Open", source, 1, uri)
+            assert len(errors) == 1 and errors[0]["code"] == "E001", errors
+            assert "editor analysis limit exceeded" in errors[0]["message"], errors
+            assert not c.edit("Close", uri=uri)
+
+        expect_limit("large_open", "//" + "x" * 1_048_576)
+
+        (root / "huge.qq").write_text("//" + "x" * 1_048_576, encoding="utf-8")
+        expect_limit("large_root", "import huge\nmain(): _=0\n")
+
+        for i in range(256):
+            source = f"import graph_{i + 1}\n" if i < 255 else "value() uint: 1\n"
+            (root / f"graph_{i}.qq").write_text(source, encoding="utf-8")
+        expect_limit("wide_root", "import graph_0\nmain(): _=0\n")
+
+        for i in range(10):
+            next_import = f"import bytes_{i + 1}\n" if i < 9 else ""
+            (root / f"bytes_{i}.qq").write_text(next_import + "//" + "x" * 900_000, encoding="utf-8")
+        expect_limit("bytes_root", "import bytes_0\nmain(): _=0\n")
+
+        helper = root / "small.qq"
+        helper.write_text("value() uint: 7\n", encoding="utf-8")
+        uri = (root / "normal_root.qq").as_uri()
+        prefix = "main() uint: small."
+        assert not c.edit("Open", "import small\n" + prefix + "value()\n", 1, uri)
+        assert c.definition(1, len(prefix) + 1, uri) == {"uri": helper.as_uri(), "range": span(0, 0, 5)}
+        assert not c.edit("Close", uri=uri)
 
 
 def check_borrow(c, related):
@@ -563,6 +663,8 @@ def check_fixes(c):
     imported = c.edit("Change", "import std/os\r\n" + src, 9, other)
     assert [d["code"] for d in imported] == ["E112"], imported
     assert fixes(other, 9, imported) == [[("(", span(2, col, col)), ("?)", span(2, col + 6, col + 6))]]
+    manual = c.edit("Change", 'send()!busy { _="retry".ptr; fail closed }\n', 10, other)
+    assert {d["code"] for d in manual} == {"E104", "E105"} and fixes(other, 10, manual) == [[("|closed", at)]], manual
 
     for version, (code, source, typo, name) in enumerate((
         ("E115", 'struct R: label str, count uint\r\nf() R: R{label="é中🙂" coutn=3}', "coutn", "count"),
@@ -572,10 +674,8 @@ def check_fixes(c):
         ("E109", "struct R: count uint\nf(t R) uint: t.counnt", "counnt", "count"),
         ("E109", "f(arr uint[2]) uint: (arr.\nlne)", "lne", "len"),
         ("E017", 'peek() byte:{ // π🙂\r\n buf byte[2]=[1,2]\r\n buf[0]\r\n}\r\n', ":", " "),
-        ("E017", 'main() { _="π🙂"; if true: { return } }\r\n', ":", ""),
-        ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready: { x >>= 1 } }\r\n', ":", ""),
-        ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; if ready:{x >>= 1} }\r\n', ":", " "),
-        ("E017", 'main() { _="π🙂"; ready=true; x=8; if ready: {\r\n assert(x>0)\r\n x >>= 1\r\n} }\r\n', ":", ""),
+        ("E017", 'main() {\r\n _="π🙂"; ready=true; x=8; _=if ready:{x >>= 1; x} else { 0 } }\r\n', ":", " "),
+        ("E017", 'main() { _="π🙂"; ready=true; x=8; _=if ready: {\r\n assert(x>0)\r\n x >>= 1\r\n x\r\n} else { 0 } }\r\n', ":", ""),
     ), 6):
         errors = c.edit("Change", source, version)
         assert [d["code"] for d in errors] == [code], errors
@@ -612,7 +712,7 @@ def benchmark(c, n):
 
 def run(qq, version, client=None, quickfix=False, n=0):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
-    with stdio_process([qq, "lsp"], env=env) as proc:
+    with tempfile.TemporaryDirectory() as cache, stdio_process([qq, "lsp"], env=dict(env, QQ_CACHE=cache)) as proc:
         c = Client(proc)
         init = c.call("initialize", {"capabilities": client or {}})
         assert init["serverInfo"]["version"] == version, init["serverInfo"]
@@ -634,7 +734,8 @@ def run(qq, version, client=None, quickfix=False, n=0):
             assert caps["referencesProvider"] and caps["documentHighlightProvider"], caps
             assert isinstance(caps["completionProvider"], dict), caps
             check(c)
-            check_imports(c)
+            check_analysis_limits(c)
+            check_imports(c, qq, dict(env, QQ_CACHE=cache))
             check_bindings(c)
             assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps
             check_signatures(c)

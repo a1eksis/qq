@@ -9,22 +9,27 @@ struct Cursor:
  shadow,exact bool
  binding uint
  out *Buf
+ lines const *sigs.LineIdx
  seen map.StrMap
 
-Cursor._add(name str,kind uint,bid uint=0) uses alloc mem:
- if name.len==0 || name=="_" || name[0]=='$': return
+Cursor._begin_item(name str,kind uint) bool uses alloc mem:
+ if name.len==0 || name=="_" || name[0]=='$': return false
  if probe.len>0:
   if name==probe && !shadow:
    shadow=true
    if exact: binding=suggest.name_start(sm.ctx,Expr{file=sm.ctx.mods[root].file s=name}) ?? NO
-  return
- if !str.starts_with(name,prefix) || seen.has(name): return
+  return false
+ if !str.starts_with(name,prefix) || seen.has(name): return false
  seen.set(name,1)
  if out.len>1: out.push_byte(',')
  out.push("{\"label\":")
  json.push_str(out,name)
  out.push(",\"kind\":")
  out.push_u64(kind)
+ true
+
+Cursor._add(name str,kind uint,bid uint=0) uses alloc mem:
+ if !_begin_item(name,kind): return
  if bid!=0:
   info=lsp_builtins.info(bid)
   label=Buf{}
@@ -45,12 +50,16 @@ _kind(k uint) uint:
   DK_ERRALIAS: 25
   _: 0
 
-Cursor._decls(mi uint,recv str="",via uint=NO) uses alloc mem io:
+Cursor._decls(mi uint,receiver uint=NO,via uint=NO) uses alloc mem io:
  ctx=sm.ctx
  if mi>=ctx.mods.len: return
  m=ctx.mods[mi]
+ recv=if receiver==NO: "" else: ctx.decls[receiver].name
  external=imports.outside(ctx,root,mi)
  if external && recv.len>0 && m.pkg_item(ctx,recv): return
+ text=ctx.files[m.file].src
+ scratch=sigs.LineIdx{}
+ tmp=Buf{}
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
   if (mi!=root && pool.is_priv(d.name)) || (external && d.is_pkg): continue
@@ -64,7 +73,17 @@ Cursor._decls(mi uint,recv str="",via uint=NO) uses alloc mem io:
   if via!=NO:
    if !sym.exposes(ctx,ctx.imports[via],d.name): continue
    if imports.resolve_imported(sm,root,d.name,imports.PK_ANY,0,0,0,false)!=mi: continue
-  _add(d.name,k)
+  if !_begin_item(d.name,k): continue
+  if d.kind in DK_FN,DK_EXTERN:
+   tmp.clear()
+   lsp_hover.fmt_decl(sm,d,NO,&tmp,mi)
+   out.push(",\"detail\":"); json.push_str(out,tmp.as_str())
+  // Index an imported file once, only after a visible declaration matches.
+  if mi!=root && scratch.offs.len==0: sigs.build_lines_into(text,&scratch)
+  tmp.clear()
+  if doc.emit_doc_above(text,if mi==root: lines else: &scratch,d.line,&tmp):
+   out.push(",\"documentation\":"); json.push_str(out,str.trim_right(tmp.as_str()))
+  out.push_byte('}')
 
 Cursor._members(ty uint) uses alloc mem io:
  if ty>=sm.tys.len || ty==T_ERR: return
@@ -74,8 +93,7 @@ Cursor._members(ty uint) uses alloc mem io:
   for i..s.f_n:
    nm=sm.sfields[s.f_s+i].name
    if s.module==root || !pool.is_priv(nm): _add(nm,5)
-  recv=sm.structs[sid]
-  _decls(recv.module,if recv.is_mono: recv.orig_name else: recv.name)
+  _decls(s.module,s.decl_idx)
  elif sm.is_slice_like(ty) || sm.tys[ty].kind==K_ARRAY:
   _add("len",5)
   _add("ptr",5)
@@ -86,9 +104,7 @@ Cursor._members(ty uint) uses alloc mem io:
    if it.module==root || !pool.is_priv(nm): _add(nm,2)
  else:
   eid=sm.enum_of(ty)
-  if eid!=NO:
-   en=sm.enums[eid]
-   _decls(en.module,if en.is_mono: en.orig_name else: en.name)
+  if eid!=NO: _decls(sm.enums[eid].module,sm.enums[eid].decl_idx)
 
 // Visit only bindings on the AST path to the exact identifier. Walk outwards
 // so inner bindings win. A declaration does not bind its own initializer.
@@ -331,15 +347,15 @@ Cursor._fill(off uint) uses alloc mem io:
   mi=imports.resolve_imp_mod(sm,imp)
   if mi>=ctx.mods.len: continue
   _add(import_alias(imp),9)
-  if imp.kind!=IK_NONE: _decls(mi,"",m.imp_s+i)
+  if imp.kind!=IK_NONE: _decls(mi,NO,m.imp_s+i)
  if prefix.len>0:
   for bid in 1..BI_COUNT: _add(lsp_builtins.info(bid).name,3,bid)
 
-comp(sm *Sema,root,off uint) Buf uses alloc mem io:
+comp(sm *Sema,root,off uint,lines const *sigs.LineIdx) Buf uses alloc mem io:
  out=str.buf_new()
  out.push_byte('[')
  if root<sm.ctx.mods.len:
-  c=Cursor{=sm root key=NO out=&out seen=map.str_new()}
+  c=Cursor{=sm root lines key=NO out=&out seen=map.str_new()}
   c._fill(off)
  out.push_byte(']')
  out

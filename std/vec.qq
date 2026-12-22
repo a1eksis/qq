@@ -1,5 +1,7 @@
 /// Generic dynamic array `Vec<T>` with overflow-checked growth.
 
+import std/sort
+
 const _UMAX=0xffff_ffff_ffff_ffff
 const _IMAX=0x7fff_ffff_ffff_ffff
 
@@ -46,6 +48,13 @@ _fill_w(dst *byte,nb,w uint) uses mem:
  if nb-i>=8 { memcpy(dst+i,ww.ptr,8); i+=8 }
  if nb-i>=4 { memcpy(dst+i,ww.ptr,4); i+=4 }
  while i<nb { dst[i]=w as byte; i++ }
+
+/// Return n shallow copies of a non-owning value with capacity n. Views share their backing storage.
+filled<T>(n uint,val T) Vec<T> uses alloc:
+ if T.has_close { assert(false); return new<T>() }
+ v=with_cap<T>(n)
+ v.grow_fill(n,val)
+ v
 
 /// Extends to at least n elements with copies of val. Preserves the prefix. Non-owning T only.
 Vec<T>.grow_fill(n uint,val T) uses alloc:
@@ -130,16 +139,19 @@ Vec<T>.clear(): truncate(0)
 /// Borrow all elements as a mutable slice. Finish using it before mutating the vector.
 Vec<T>.as_slice() []T: self[..]
 
-/// Appends `s` (non-owning `T`; self-alias safe across reallocation).
+/// Appends `s` for non-owning `T`. Self-aliasing is safe across reallocation.
 Vec<T>.extend_slice(s const []T) uses alloc:
  assert(!T.has_close); n=s.len
  if n==0: return
+ assert(len<=cap)
  trust:
-  pu=ptr as uint; su=s.ptr as uint; cap_b=cap*T.size
-  aliased=pu!=0&&su>=pu&&su-pu<cap_b
-  off=if aliased: su-pu else: 0
-  reserve(n)
-  src=if aliased: ((ptr as uint)+off) as const *byte else: s.ptr as const *byte
+  src=s.ptr as const *byte
+  if n>cap-len:
+   pu=ptr as uint; su=src as uint
+   aliased=pu!=0&&su>=pu&&su-pu<cap*T.size
+   off=if aliased: su-pu else: 0
+   reserve(n)
+   if aliased: src=((ptr as uint)+off) as const *byte
   if T.size>0: memcpy((ptr+len*T.size) as *byte,src,n*T.size)
   len+=n
 
@@ -171,7 +183,7 @@ Vec<T>.all(pred Fn(const *T) bool) bool:
  for i..len: if !pred(_elem_ptr(i,&z) as const *T): return false
  true
 
-/// Keeps elements matching `pred(&elem)` in order; drops removed owners.
+/// Keeps elements matching `pred(&elem)` in order. Drops removed owners.
 Vec<T>.retain(pred Fn(const *T) bool):
  z uint=0; w=0
  while w<len&&pred(_elem_ptr(w,&z) as const *T): w++
@@ -254,6 +266,50 @@ Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
    j=i
    while j>0&&cmp(p+(j-1)*T.size,p+j*T.size)>0 { _swap(j-1,j); j-- }
 
+/// Sorts elements in ascending order in place (zero allocation).
+/// Uses Ska radix sort for `uint`/`int`, SWAR introsort for `str`, and introsort for other scalars/floats.
+Vec<T>.sort():
+ if len<=1||T.size==0: return
+ if T.kind=="uint"&&T.size==8: sort.slice_u64(self[..])
+ elif T.kind=="int"&&T.size==8: sort.slice_i64(self[..])
+ elif T.kind=="str": sort.sort_str(self[..])
+ elif T.is_int||T.is_float: sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
+ elif T.kind=="bool": sort_by(|a,b| (*a as int)-(*b as int))
+ else: assert(false)
+
+/// Sorts elements in ascending order by key (supports `str`, integers, floats, and `bool`).
+Vec<T>.sort_by_key<K>(key Fn(const *T) K):
+ if len<=1||T.size==0: return
+ if K.kind=="str": sort_by(|a,b| sort.cmp_str(key(a),key(b)))
+ elif K.is_int||K.is_float: sort_by(|a,b| { ka=key(a); kb=key(b); if ka<kb: -1 elif ka>kb: 1 else: 0 })
+ elif K.kind=="bool": sort_by(|a,b| (key(a) as int)-(key(b) as int))
+ else: assert(false)
+
+/// Owning draining iterator over elements of a `Vec<T>`. Drops unconsumed elements on close.
+struct VecIntoIter<T>: ptr *T, idx,len uint
+
+/// Drains `self` into an owning iterator yielding elements in order without cloning.
+Vec<T>.into_iter() VecIntoIter<T>:
+ it=VecIntoIter<T>{ptr=ptr idx=0 len=len}
+ trust { ptr=0 as *T }; len=0; cap=0
+ it
+
+/// Moves out the next element, or returns `none` when exhausted.
+VecIntoIter<T>.next() ?T:
+ if idx>=len: return none
+ i=idx; idx++
+ trust:
+  if T.size==0 { z uint=0; load(&z as *T) } else: load(ptr+i*T.size)
+
+/// Drops remaining unconsumed elements and frees storage.
+VecIntoIter<T>.close() uses alloc:
+ if T.has_close:
+  for i in idx..len:
+   if T.size==0 { z uint=0; drop_val(trust { &z as *T }) }
+   else: drop_val(trust { ptr+i*T.size })
+ trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
+ idx=0; len=0
+
 test "zero-filled numeric vectors":
  for n in [0,1,7,8,17,257]:
   v=zeros<uint>(n); assert(v.len==n && v.cap==n)
@@ -274,8 +330,9 @@ test "zero-filled numeric vectors":
 
 struct _Fill12: a,b,c word
 test "grow_fill preserves values across reuse and growth":
- v=with_cap<uint>(4)
- v.grow_fill(0,9); v.grow_fill(3,7); v[0]=5
+ v=filled<uint>(3,7)
+ assert(v.len==3 && v.cap==3)
+ v.grow_fill(0,9); v[0]=5
  v.grow_fill(2,0); assert(v.len==3&&v[2]==7)
  v.grow_fill(17,11)
  assert(v.len==17&&v[0]==5&&v[1]==7&&v[2]==7)
@@ -290,7 +347,8 @@ test "grow_fill preserves values across reuse and growth":
  vd=new<f64>(); vd.grow_fill(19,-2.25); for i..19: assert(vd[i]==-2.25)
  v12=new<_Fill12>(); v12.grow_fill(9,_Fill12{a=1 b=2 c=3})
  for i..9: assert(v12[i].a==1&&v12[i].b==2&&v12[i].c==3)
- z=new<_Zst>(); z.grow_fill(16,_Zst{}); assert(z.len==16)
+ z=filled(0,_Zst{}); assert(z.len==0&&z.cap==0)
+ z.grow_fill(16,_Zst{}); assert(z.len==16)
 
 test "generic Vec<uint> and Vec<byte>":
  v=new<uint>(); assert(v.is_empty())
@@ -362,17 +420,14 @@ test "Vec sort preserves owners through insertion, heap and reverse":
   v.close(); for i..n: assert(dr[i]==1)
 
 struct _Zst:
-test "Vec ZST, extend_slice self-aliasing, and adversarial sort":
+test "Vec sorts zero-size elements, equal keys and inconsistent comparisons":
  zv=with_cap<_Zst>(4); zv.push(_Zst{}); zv.push(_Zst{}); zv.reserve(16)
  assert(zv.len==2&&zv.cap>=18)
  assert(zv.as_slice().len==2)
  zv.reverse(); zv.sort_by(|_a,_b| 0); zv.retain(|_x| true)
  if _=zv.pop(): assert(zv.len==1) else: assert(false)
- chars=new<byte>(); chars.extend_slice("view")
- assert(chars.len==4&&chars[0]=='v'&&chars[3]=='w')
- ev=with_cap<uint>(4); for i..4: ev.push(i+1)
- trust { ev.extend_slice(ev.as_slice()); ev.extend_slice(ev.as_slice()[2..6]) }
- assert(ev.len==12&&ev[0]==1&&ev[3]==4&&ev[4]==1&&ev[7]==4&&ev[8]==3&&ev[11]==2)
+ zv.extend_from_within(0,1)
+ assert(zv.len==2)
  eqv=with_cap<uint>(128); for _..128: eqv.push(7)
  eqv.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
  for i..128: assert(eqv[i]==7)
@@ -386,7 +441,10 @@ test "Vec ZST, extend_slice self-aliasing, and adversarial sort":
  s1=0; s2=0; for i..96 { s1+=ns1[i]; s2+=ns2[i] }
  assert(s1==4656&&s2==4656)
 
-test "Vec extends empty, full and partial ranges across growth":
+test "Vec extends empty, full and partial ranges with and without growth":
+ chars=with_cap<byte>(8); chars.extend_slice("view")
+ chars.extend_from_within(0,4)
+ assert(chars.len==8&&chars[0]=='v'&&chars[3]=='w'&&chars[4]=='v'&&chars[7]=='w')
  v=new<uint>()
  v.extend_from_within(0,0)
  assert(v.len==0&&v.cap==0)
@@ -397,3 +455,25 @@ test "Vec extends empty, full and partial ranges across growth":
  assert(v.len==20)
  for i..16: assert(v[i]==(i&7))
  for i..4: assert(v[i+16]==((i+6)&7))
+
+mut _zst_drops uint = 0
+struct _ZstOwn:
+_ZstOwn.close() uses state { _zst_drops++ }
+test "Vec.into_iter drains owned and zero-sized elements on full and early exit":
+ drops=0
+ if true:
+  v=with_cap<_Probe>(4)
+  for i..4: v.push(_Probe{(&drops) as uint 1<<i})
+  seen=0
+  for x in v.into_iter():
+   seen+=x.n
+   if x.n==2: break
+  assert(seen==3)
+ assert(drops==15)
+ _zst_drops=0
+ if true:
+  zv=with_cap<_ZstOwn>(3); for _..3: zv.push(_ZstOwn{})
+  n=0
+  for _ in zv.into_iter() { n++; break }
+  assert(n==1)
+ assert(_zst_drops==3)

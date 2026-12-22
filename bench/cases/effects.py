@@ -26,7 +26,7 @@ mixed() uses io:
  _=_a(4)
 _a(n uint) uint: if n==0: 0 else: _b(n-1)
 _b(n uint) uint:
- if n==0: return count
+ if n==0: return *(0 as *uint)
  puts("visit")
  _a(n-1)
 """,
@@ -114,10 +114,10 @@ f(): _ = say
     ),
     Case("global_try_optional", "cap", "check", "err:E116", "read() ?uint: 7\nmut G=read()?\n", selfhost_strict=True),
     Case("global_try_uncaught", "cap", "run", "trap:0x11",
-         "read() uint!bad: fail bad\nmut G=read()?\nmain() int uses mem: G as int\n",
+         "read() uint!bad: fail bad\nmut G=read()?\nmain() int uses state: G as int\n",
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("global_try_argument", "cap", "run", "trap:0x11", "read() ?uint!bad: fail bad\nwrap(x ?uint) ?uint!other: x\n"
-         "mut G=wrap(read()?) catch {_: none}\nmain() int uses mem: (G ?? 9) as int\n", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+         "mut G=wrap(read()?) catch {_: none}\nmain() int uses state: (G ?? 9) as int\n", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "c9_glob_init_fs_err", "cap", "check", "err:E135",
         """mut G = alloc(8)
@@ -396,6 +396,19 @@ main() uses io:
         min_count=2, must_contain=("closure performs undeclared effect(s): io",), selfhost_strict=True,
     ),
     Case(
+        "owned_mixed_callback_effects", "cap", "check", "err:E105",
+        """both<F,G>(f F,g G,run fn(F)) { run(f); _=g() }
+bridge<A,B>(a A,b B): both(a,b,|x| { _=x() })
+relay<F>(f F): bridge(f,move || { 1 })
+local<F>(f F): bridge(f,move || { print_u(3) })
+main() uses io:
+ relay(move || { print_u(7) })
+ local(move || { 1 })
+""",
+        must_contain=("function 'local' performs undeclared effect(s): io",),
+        must_not_contain_re=r"(?s)error\[E105\].*error\[E105\]", selfhost_strict=True,
+    ),
+    Case(
         "w102_drop_effect_overlap", "cap", "check", "err:E105",
         """struct Hook: n uint
 Hook.close() uses io: print_u(n)
@@ -438,12 +451,11 @@ source(): 55
     ),
     Case(
         "forward_cast_preserves_real_mem", "cap", "check", "err:E105",
-        """mut counter=0
-read() uses io:
+        """read() uses io:
  n=number()
  print_i(n as int)
 main() uses io: read()
-number() uses mem: counter
+number() uint uses mem: *(0 as *uint)
 """,
         must_contain=("function 'main'", "mem"), min_count=2, selfhost_strict=True,
     ),
@@ -495,6 +507,129 @@ f() uses bad_fn: _=1
 """,
         must_contain=("unknown effect 'bad_iface'", "unknown effect 'bad_extern'", "unknown effect 'bad_fn'"),
         min_count=3,
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_safe_global_ok", "cap", "run", "pass",
+        """const BASE uint = 10
+mut state uint = 0
+mut gc = GlobalCounter{k=2}
+struct State: state uint
+pure_const() uint: BASE + 1
+_priv_bump(d uint) uint { state += d; state }
+bump(state uint) uint uses state: _priv_bump(state)
+bump_ref(d uint) uint uses state { p = &state; *p += d; *p }
+State.add(d uint) uint uses state { self.state += d; _priv_bump(d) + self.state }
+iface Counter: step(d uint) uint uses state
+struct GlobalCounter: k uint
+GlobalCounter.step(d uint) uint uses state { state += d * k; state }
+run_iface(c Counter, d uint) uint uses state: c.step(d)
+run_scoped(cb Fn(uint) uint uses state, state uint) uint uses state: cb(state)
+run_fnptr(f fn(uint) uint, x uint) uint uses state: f(x)
+make_esc(d uint) { move || { state += d; state } }
+main() uses state:
+ assert(pure_const() == 11)
+ assert(bump(2) == 2 && bump_ref(3) == 5)
+ s = State{state=1}
+ assert(s.add(4) == 14 && s.state == 5 && state == 9)
+ assert(run_iface(&gc, 3) == 15)
+ assert(run_scoped(|x| { state += x; state }, 5) == 20)
+ fp = bump
+ assert(run_fnptr(fp, 7) == 27)
+ esc = make_esc(3)
+ assert(esc() == 30 && state == 30)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_missing_e105", "cap", "check", "err:E105",
+        """mut g uint = 0
+rd() uint: g
+wr(): g = 1
+addr() *uint: &g
+""",
+        must_contain=("function 'rd' performs undeclared effect(s): state",
+                      "function 'wr' performs undeclared effect(s): state",
+                      "function 'addr' performs undeclared effect(s): state"),
+        must_not_contain_re=r"E105[^\n]*\bmem\b",
+        min_count=3,
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_trust_does_not_mask", "cap", "check", "err:E105",
+        """mut g uint = 0
+bad() uint: trust { g += 1; g }
+""",
+        must_contain=("function 'bad' performs undeclared effect(s): state",),
+        must_not_contain_re=r"E105[^\n]*\bmem\b",
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_closure_violation", "cap", "check", "err:E105",
+        """mut g uint = 0
+take(cb Fn() uint uses io) uint uses io: cb()
+main() uses io state: _ = take(|| { g += 1; g })
+""",
+        must_contain=("closure performs undeclared effect(s): state",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_iface_violation", "cap", "check", "err:E116",
+        """mut g uint = 0
+iface Pure: hit() uint
+struct S: k uint
+S.hit() uint uses state { g += k; g }
+run(p Pure) uint: p.hit()
+main() uses state { s = S{k=1}; _ = run(&s) }
+""",
+        must_contain=("state",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_global_init_rejected", "cap", "check", "err:E105",
+        """mut a uint = 1
+mut b uint = a + 1
+mut c uint = trust { a }
+""",
+        must_contain=("global 'b'", "global 'c'", "state"),
+        min_count=2,
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_freestanding_allowed", "cap", "check", "pass",
+        """mut counter uint = 0
+inc() uint uses state { counter += 1; counter }
+""",
+        check_flags=("--freestanding",),
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_cycle_not_masked", "cap", "check", "err:E105",
+        """mut count = 0
+masked(): _ = trust { _a(4) }
+_a(n uint) uint: if n == 0: 0 else: _b(n - 1)
+_b(n uint) uint: if n == 0: count else: _a(n - 1)
+""",
+        must_contain=("function 'masked' performs undeclared effect(s): state",),
+        must_not_contain_re=r"E105[^\n]*\bmem\b",
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_const_write_still_e114", "cap", "check", "err:E114",
+        """mut g uint = 0
+bad(p const *uint) uses state { g += 1; *p = g }
+""",
+        selfhost_strict=True,
+    ),
+    Case(
+        "state_iface_global_escape_e122", "temporal", "check", "err:E122",
+        """iface Sink: put(p *uint) uses state
+h(s Sink, p *uint) uses state: s.put(p)
+bad(s Sink) uses state:
+ x = 1
+ h(s, &x)
+""",
         selfhost_strict=True,
     ),
 ]

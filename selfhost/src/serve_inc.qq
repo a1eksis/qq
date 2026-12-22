@@ -1,0 +1,222 @@
+/// Single-file body-only incremental recheck overlay for persistent `qq serve` sessions.
+import ast.*; import tys.*
+
+struct _ChangedItem: di, fid uint, is_fn bool
+
+struct Live:
+ sm tys.Sema
+ tmp Ctx
+ ready, active bool
+ file uint
+ old_rf_flag byte
+ saved_src str
+ counts query_cache.Counts
+ sp_mark, edited_mark pool.PoolMark
+ saved_exprs_n,saved_stmts_n uint
+ smark serve_inc_chk.SemaMark
+ loc_undo serve_inc_loc.LocUndo
+ fn_undo Vec<serve_inc_chk.FnUndo>
+ drop_undo serve_inc_chk.DropUndo
+
+new_live(ctx *Ctx) Live uses alloc mem:
+ Live{sm=tys.sema_new(ctx) tmp=ctx_new()}
+
+Live.capture(base *chk.Baseline, plan_edges uint) uses alloc:
+ ctx = sm.ctx
+ ready = false; active = false
+ if ctx.errs != 0 || ctx.warnings.len != 0 || !base.valid || plan_edges != ctx.files.len || ctx.mods.len != ctx.files.len: return
+ for f in query_cache.Counts.fields: *f.ptr(&counts) = f.ptr(ctx).len
+ sp_mark = ctx.sp.mark(); edited_mark = ctx.edited.mark()
+ saved_exprs_n = ctx.saved_exprs.len; saved_stmts_n = ctx.saved_stmts.len
+ smark = serve_inc_chk.capture_mark(&sm)
+ nf = sm.fns.len
+ base.any_m.clear(); base.any_m.reserve(nf)
+ for fi..nf:
+  v = if drop_plan.is_helper(&sm, fi): 1 else: base.sum.ret_b[fi] | base.sum.ret_a[fi] | base.sum.stores_global[fi] | base.sum.closes_arg[fi] | base.sum.mut_param[fi] | base.sum.arena_mut[fi] | base.sum.backing_mut[fi]
+  base.any_m.push(v)
+ base.taken_fns.reset_zeros(nf)
+ for ei..sm.einfo.len:
+  rk = sm.einfo[ei].rk
+  if (rk == RK_FNVAL || rk == RK_CLOSURE) && sm.einfo[ei].r1 < nf: base.taken_fns[sm.einfo[ei].r1] = 1
+ base.fn_scoped_pend.reset_zeros(nf)
+ for i..sm.drops.pend_drops.len:
+  p = sm.drops.pend_drops[i]
+  if p.scope != 0 && p.fid < nf: base.fn_scoped_pend[p.fid] = 1
+ ready = true
+
+Live.revert() uses alloc mem:
+ if !active: return
+ ctx = sm.ctx
+ pkg_cache.free_str(ctx.files[file].src)
+ ctx.files[file].src = saved_src
+ saved_src = ""; active = false
+ i = fn_undo.len
+ while i > 0 { i--; u = fn_undo[i]; sm.fns[u.fid] = u.old }
+ fn_undo.clear()
+ loc_undo.restore(ctx, &sm)
+ drop_undo.restore(&sm, smark)
+ if file < sm.rf_file_flags.len: sm.rf_file_flags[file] = old_rf_flag
+ for f in query_cache.Counts.fields: f.ptr(ctx).truncate(f.get(counts))
+ ctx.saved_exprs.truncate(saved_exprs_n); ctx.saved_stmts.truncate(saved_stmts_n)
+ ctx.diags.clear(); ctx.warnings.clear(); ctx.fix_index.clear()
+ ctx.errs = 0; ctx.silent = false; ctx.sdk_hint = false
+ ctx.sp.rewind(sp_mark); ctx.edited.rewind(edited_mark)
+
+Live.clear_inc() uses alloc mem:
+ if active { pkg_cache.free_str(saved_src); saved_src = ""; active = false }
+ ready = false
+ loc_undo.clear(); fn_undo.clear(); drop_undo.clear()
+
+Live.close() uses alloc mem:
+ if active { pkg_cache.free_str(saved_src); saved_src = ""; active = false }
+ ready = false
+ loc_undo.close(); fn_undo.close(); drop_undo.close()
+ tmp.close(); drop_val(&sm)
+
+_same_edges(ctx const *Ctx, tmp *Ctx, prelude uint, peer_names const *Vec<str>, fi uint) bool uses alloc mem:
+ m = ctx.mods[fi]; tm = tmp.mods[0]
+ if tm.has_pkg != m.has_pkg || !serve_inc_ast.same_imports(ctx, tmp, m, tm): return false
+ for i..tm.imp_n: tmp.imports[tm.imp_s + i].target = ctx.imports[m.imp_s + i].target
+ tm.name = m.name
+ if imports.collect_prelude_refs(tmp, tm, 0, 0) != prelude: return false
+ use seen = map.str_new()
+ for i..fi + 1: seen.set(ctx.mods[i].name, 1)
+ use marks = map.str_new(); use miss = map.str_new(); use refs = vec.new<str>()
+ ra = query_cache.RefAcc{ctx=tmp seen=&seen rmap=&marks miss=&miss out=&refs gen=1 << 32}
+ query_cache.collect(&ra, tm, 0, 0, 0)
+ peer_refs.prune(&ra, tmp.mods[0], peer_refs.Start{})
+ if refs.len != peer_names.len: return false
+ for i..peer_names.len: if (*peer_names)[i] != refs[i]: return false
+ true
+
+_lookup_fn_id(sm *Sema, mi uint, fd FnDecl, fdi uint) uint uses alloc mem:
+ kb byte[128]
+ fid = NO
+ if fd.recv.len > 0:
+  if sm.gstruct_map.has(pool.key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)) || sm.genum_map.has(pool.key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)): return NO
+  rid = NO
+  if sid = sm.struct_map.get(pool.key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)): rid = sid
+  elif eid = sm.enum_map.get(pool.key_mi_buf(kb, mi, fd.recv, &sm.ctx.sp)): rid = RECV_ENUM | eid
+  if rid == NO: return NO
+  fid = sm.method_map.get(pool.key_mi_buf(kb, rid, fd.name, &sm.ctx.sp)) ?? NO
+ else:
+  fid = sm.fn_map.get(pool.key_mi_buf(kb, mi, fd.name, &sm.ctx.sp)) ?? NO
+ if fid == NO || (sm.fns[fid].decl as uint) != fdi + 1: return NO
+ fid
+
+_lookup_test_id(sm const *Sema, mi, tord uint) uint:
+ seen = 0
+ for k..sm.fns.len:
+  f = &sm.fns[k]
+  if f.is_test && f.module == mi:
+   if seen == tord: return k
+   seen++
+ NO
+
+_fn_eligible(sm *Sema, base const *chk.Baseline, scoped_pend const *Vec<byte>, fid uint) bool:
+ f = &sm.fns[fid]
+ if f.is_mono || f.closure_forbid != 0 || f.closure_called != 0: return false
+ if f.ret < sm.tys.len && sm.tys[f.ret].kind == K_CLOSURE: return false
+ for pi..f.par_n:
+  pr = &sm.fparams[f.par_s + pi]
+  if pr.origin != 0 || (pr.ty < sm.tys.len && sm.tys[pr.ty].kind == K_CLOSURE): return false
+ if fid < scoped_pend.len && scoped_pend[fid] != 0: return false
+ if base.indirect_close && drop_plan.fn_has_drops(sm, fid): return false
+ true
+
+_sort_changed(items *Vec<_ChangedItem>):
+ for i in 1..items.len:
+  x = items[i]; j = i
+  while j > 0 && items[j - 1].fid > x.fid { items[j] = items[j - 1]; j-- }
+  items[j] = x
+
+_move_chunks(sm *Sema, tmp *Ctx) uses alloc:
+ sm.ctx.edited.chunks.extend_slice(tmp.sp.chunks[..])
+ tmp.sp.chunks.clear()
+
+_reset_tmp(tmp *Ctx):
+ tmp.files.clear(); tmp.mods.clear()
+ for f in query_cache.Counts.fields: f.ptr(tmp).clear()
+ tmp.diags.clear(); tmp.warnings.clear(); tmp.fix_index.clear()
+ tmp.errs = 0; tmp.silent = false; tmp.sdk_hint = false
+ tmp.sp.rewind(pool.PoolMark{})
+
+Live.try_apply(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, changed_idx uint) bool uses alloc mem io:
+ if !ready || changed_idx >= sm.ctx.files.len || sm.ctx.mods[changed_idx].is_std: return false
+ if active && changed_idx != file: return false
+ path = sm.ctx.files[changed_idx].path
+ if fs.path_kind(path) != fs.PK_FILE: return false
+ new_src = fs.read_all(path) !_: return false
+ if !str.is_utf8(new_src) { pkg_cache.free_str(new_src); return false }
+ if active: revert()
+ _apply_src(base, prelude, peer_names, changed_idx, new_src)
+
+Live._apply_src(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, fi uint, new_src str) bool uses alloc mem io:
+ took = false
+ defer { _reset_tmp(&tmp); if !took: pkg_cache.free_str(new_src) }
+ _reset_tmp(&tmp); tmp.quiet = true
+ use toks = vec.new<tok.Tok>(); use ind = vec.new<uint>()
+ psc = prs.scratch_new()
+ tmp.files.push(File{path="" src=new_src})
+ lex.Lexer{ctx=&tmp out=&toks indents=&ind}.scan()
+ _ = prs.parse_module_with(&tmp, "", 0, &toks, &psc)
+ if tmp.errs != 0 || tmp.mods.len != 1 || !_same_edges(sm.ctx, &tmp, prelude, peer_names, fi): return false
+ m = sm.ctx.mods[fi]; tm = tmp.mods[0]
+ if m.decl_n != tm.decl_n: return false
+ use changed_decl = vec.zeros<byte>(m.decl_n)
+ use changed = vec.new<_ChangedItem>()
+ tord = 0
+ for di..m.decl_n:
+  da = sm.ctx.decls[m.decl_s + di]; db = tmp.decls[tm.decl_s + di]
+  if !serve_inc_ast.same_decl_non_body(sm.ctx, &tmp, da, db): return false
+  if da.kind == DK_FN:
+   fa = sm.ctx.fndecls[da.a]; fb = tmp.fndecls[db.a]
+   if !serve_inc_ast.same_stmts(sm.ctx, &tmp, fa.body_s, fa.body_n, fb.body_s, fb.body_n):
+    if fa.tp_n > 0 || fa.rtp_n > 0 || (fa.recv.len > 0 && fa.name == "close"): return false
+    fid = _lookup_fn_id(&sm, fi, fa, da.a)
+    if fid == NO || sm.fns[fid].body_s != fa.body_s || !_fn_eligible(&sm, base, &base.fn_scoped_pend, fid): return false
+    if serve_inc_ast.has_lambda_stmts(sm.ctx, fa.body_s, fa.body_n) || serve_inc_ast.has_lambda_stmts(&tmp, fb.body_s, fb.body_n): return false
+    if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, fa.body_s, fa.body_n): return false
+    changed_decl[di] = 1; changed.push(_ChangedItem{=di fid is_fn=true})
+  elif da.kind == DK_TEST:
+   if !serve_inc_ast.same_stmts(sm.ctx, &tmp, da.a, da.b, db.a, db.b):
+    fid = _lookup_test_id(&sm, fi, tord)
+    if fid == NO || sm.fns[fid].body_s != da.a || !_fn_eligible(&sm, base, &base.fn_scoped_pend, fid): return false
+    if serve_inc_ast.has_lambda_stmts(sm.ctx, da.a, da.b) || serve_inc_ast.has_lambda_stmts(&tmp, db.a, db.b): return false
+    if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, da.a, da.b): return false
+    changed_decl[di] = 1; changed.push(_ChangedItem{=di fid is_fn=false})
+   tord++
+ _sort_changed(&changed)
+ // Take ownership of new_src & tmp's decoded string pool; from here revert() handles all cleanup.
+ _move_chunks(&sm, &tmp)
+ old_rf_flag = if fi < sm.rf_file_flags.len: sm.rf_file_flags[fi] else: 0
+ took = true; saved_src = sm.ctx.files[fi].src; sm.ctx.files[fi].src = new_src; active = true; file = fi
+ serve_inc_loc.patch_mod_locs(self, fi, &changed_decl)
+ use fids = vec.with_cap<uint>(changed.len)
+ use new_bs = vec.with_cap<uint>(changed.len)
+ use new_bn = vec.with_cap<uint>(changed.len)
+ for item in changed:
+  didx = m.decl_s + item.di; da = sm.ctx.decls[didx]
+  dba = tmp.decls[tm.decl_s + item.di].a; dbb = tmp.decls[tm.decl_s + item.di].b
+  if item.is_fn:
+   fbs = tmp.fndecls[dba].body_s; fbn = tmp.fndecls[dba].body_n
+   nbs = serve_inc_ast.copy_stmts(self, fi, fbs, fbn)
+   sm.ctx.fndecls[da.a].body_s = nbs; sm.ctx.fndecls[da.a].body_n = fbn
+   if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, nbs, fbn) { revert(); return false }
+   fids.push(item.fid); new_bs.push(nbs); new_bn.push(fbn)
+  else:
+   loc_undo.tests.push(serve_inc_loc.TestBodyUndo{idx=didx a=da.a b=da.b})
+   nbs = serve_inc_ast.copy_stmts(self, fi, dba, dbb)
+   sm.ctx.decls[didx].a = nbs; sm.ctx.decls[didx].b = dbb
+   if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, nbs, dbb) { revert(); return false }
+   fids.push(item.fid); new_bs.push(nbs); new_bn.push(dbb)
+ if fids.len == 0:
+  if sm.ctx.files[fi].src == saved_src: revert()
+  return true
+ sm.ctx.swap_rewrites(false)
+ sm.ctx.begin_rewrites()
+ ok = serve_inc_chk.recheck_fns(self, base, &fids, &new_bs, &new_bn)
+ sm.ctx.end_rewrites()
+ sm.ctx.swap_rewrites(true)
+ if !ok { revert(); return false }
+ true

@@ -1,66 +1,20 @@
-/// Browser WebAssembly target (`-t web`): `extern "env"` scalar ABI lowering,
-/// isomorphic browser JS + WebGPU instanced-SDF runtime (`qq_web.js`), HTML shell, and Node runner.
+/// Browser bundle, WebGPU runtime and Node runner.
+import cli_aux: write_file_out
+import pool: Pool, join2
 
-import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
-
-_ext_val_ty(sm const *Sema, ty uint) uint:
- t = sm.tys[ty]; k = t.kind
- if k == K_BOOL || k == K_PTR || k == K_FNPTR: return I32
- if k == K_ENUM: return if !sm.enums[t.a].is_tagged: I32 else: 0
- if k == K_INT: return if t.a <= 32: I32 else: I64
- if k == K_FLOAT: return if t.a == 32: F32 else: F64
- 0
-
-mark_extern(g *WGen, xid uint) uses alloc:
- if xid == NO || xid >= g.sm.externs.len || g.ext_imp[xid] != NO: return
- xe = g.sm.externs[xid]
- for i..xe.par_n:
-  if _ext_val_ty(g.sm, g.sm.tids[xe.par_s + i]) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
- if xe.ret != T_VOID && _ext_val_ty(g.sm, xe.ret) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
- if xe.link in "web_gpu_init","web_gpu_present","web_gpu_ready": g.has_gpu=true
- g.ext_imp[xid] = g.ext_list.len
- g.ext_list.push(xid)
-
-emit_ext_imports(sm const *Sema, ext_list const *Vec<uint>, ext_imp *Vec<uint>, st *SigTab, imp_tid *Vec<uint>) uses alloc mem:
- for i..ext_list.len:
-  xid = ext_list[i]; xe = sm.externs[xid]
-  ext_imp[xid] = imp_tid.len
-  b = str.buf_with_cap(xe.par_n + 6); b.push_byte(0x60); uleb(&b, xe.par_n)
-  for pi..xe.par_n: b.push_byte(_ext_val_ty(sm, sm.tids[xe.par_s + pi]) as byte)
-  if xe.ret == T_VOID: b.push_byte(0)
-  else { b.push_byte(1); b.push_byte(_ext_val_ty(sm, xe.ret) as byte) }
-  imp_tid.push(sig_intern(st, &b))
-
-_coerce_ext_arg(g *WGen, pt uint) uses alloc mem:
- wt = _ext_val_ty(g.sm, pt)
- if wt == I32: emit_wrap(g)
- elif wt == F32 { emit_wrap(g); op(&g.b, F32_REINT_I32) }
- elif wt == F64: op(&g.b, F64_REINT_I64)
-
-emit_ext_call(g *WGen, ex Expr, ei ExprInfo, xid uint) uses alloc mem:
- xe = g.sm.externs[xid]
- if ei.ord_s == 0:
-  for ai..ex.ival:
-   pt = g.sm.tids[xe.par_s + ai]
-   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO)
-   _coerce_ext_arg(g, pt)
- else:
-  slots = vec.with_cap<uint>(xe.par_n)
-  for _i..xe.par_n: slots.push(wasm_reg.alloc_i64(g))
-  for ai..ex.ival:
-   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = g.sm.tids[xe.par_s + pi]
-   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO); w_lset(g, slots[pi])
-  for pi..xe.par_n { w_lget(g, slots[pi]); _coerce_ext_arg(g, g.sm.tids[xe.par_s + pi]) }
-  slots.close()
- g.has_call = true; call(&g.b, g.ext_imp[xid])
- rt = xe.ret
- if rt == T_VOID: return
- rwt = _ext_val_ty(g.sm, rt); rty = g.sm.tys[rt]
- if rwt == I32:
-  if g.sm.is_signed(rt) { op(&g.b, I64_SEXT32); if rty.a < 32: norm_i64(g, rt) }
-  else { emit_zext32(g); if rty.kind == K_BOOL || (rty.kind == K_INT && rty.a < 32): norm_i64(g, rt) }
- elif rwt == F32 { op(&g.b, I32_REINT_F32); emit_zext32(g) }
- elif rwt == F64: op(&g.b, I64_REINT_F64)
+pkg bundle(sp *Pool, sm *tys.Sema, release, unchecked bool, out, title str, names const []str) int uses io alloc mem:
+ use r = wasm_gen.emit_wasm_ex(sm, sm.main_fn, release, false, unchecked, true, names)
+ if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 }
+ d = if out.len > 1 && out[out.len - 1] == '/': out[..out.len - 1] else: out
+ k = fs.path_kind(d)
+ if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
+ elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }
+ use js = web_js_runtime("app.wasm", r.has_gpu)
+ use html = web_index_html(title)
+ ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
+ if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
+ if ok: ok = write_file_out(join2(sp, d, "/index.html"), html.as_str(), false)
+ if ok: 0 else: 1
 
 _push_html_esc(sb *Buf, s str) uses alloc:
  for ch in s:
@@ -316,24 +270,23 @@ web_js_runtime(wasm_name str, gpu bool) Buf uses alloc mem:
  sb.push("',doc=document){\n")
  sb.push(" const state={mem:null,exports:null,gpu:null},imports=createWebImports(doc,state);\n")
  if gpu: sb.push(" const gpuP=requestGpu(state);\n")
- sb.push(" let inst;\n")
+ sb.push(" let result;\n")
  sb.push(" if(typeof WebAssembly.instantiateStreaming==='function'){\n")
- sb.push("  try{inst=(await WebAssembly.instantiateStreaming(fetch(wasmUrl),imports)).instance;}\n")
- sb.push("  catch(_){const buf=await(await fetch(wasmUrl)).arrayBuffer();inst=(await WebAssembly.instantiate(buf,imports)).instance;}\n")
- sb.push(" }else{const buf=await(await fetch(wasmUrl)).arrayBuffer();inst=(await WebAssembly.instantiate(buf,imports)).instance;}\n")
+ sb.push("  try{result=await WebAssembly.instantiateStreaming(fetch(wasmUrl),imports);}catch(_){}\n }\n")
+ sb.push(" if(!result)result=await WebAssembly.instantiate(await(await fetch(wasmUrl)).arrayBuffer(),imports);\n")
+ sb.push(" const {module:mod,instance:inst}=result;\n")
  if gpu: sb.push(" await gpuP;\n")
  sb.push(" const E=inst.exports;state.exports=E;state.mem=E.memory;\n")
- sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();\n")
- sb.push(" if(typeof E.main==='function')E.main();else if(typeof E._start==='function')E._start();\n")
+ wasm_node.push_entry(&sb,false,browser=true)
  sb.push(" return{instance:inst,state};\n}\n")
- sb.push("if(typeof window!=='undefined'&&typeof document!=='undefined')boot().catch((e)=>console.error(e));\n")
+ sb.push("export const ready=typeof window!=='undefined'&&typeof document!=='undefined'?boot():null;\nif(ready)ready.catch((e)=>console.error(e));\n")
  sb
 
 web_node_runner(wasm_path str, is_test bool = false) Buf uses alloc mem:
  sb = str.buf_with_cap(15360)
  sb.push("const fs=require('fs'),crypto=require('crypto');\n")
  sb.push("const wasmPath=\""); sb.push_esc_c(wasm_path); sb.push("\";\n")
- sb.push("const bytes=fs.readFileSync(wasmPath);\n")
+ sb.push("const mod=new WebAssembly.Module(fs.readFileSync(wasmPath));\n")
  if is_test:
   sb.push("const testIdx=process.argv.length>2?parseInt(process.argv[2],10):-1;\n")
   sb.push("const progArgs=[wasmPath,...process.argv.slice(3)];\n")
@@ -389,7 +342,7 @@ web_node_runner(wasm_path str, is_test bool = false) Buf uses alloc mem:
  sb.push("const doc={body:new MockEl('body'),createElement:(t)=>new MockEl(t),getElementById:(id)=>findId(doc.body,id)};\n")
  sb.push("const rafQ=[];const state={mem:null,exports:null,_gpuTry:true,gpu:useGpu?{dev:createMockGpuDevice(),fmt:'bgra8unorm'}:null,args:progArgs,t0:process.hrtime.bigint(),raf:(f)=>{rafQ.push(f);}};\n")
  _push_web_env(&sb, true, true)
- sb.push("const inst=new WebAssembly.Instance(new WebAssembly.Module(bytes),createWebImports(doc,state));\n")
+ sb.push("const inst=new WebAssembly.Instance(mod,createWebImports(doc,state));\n")
  sb.push("const E=inst.exports;state.exports=E;state.mem=E.memory;let code=0;\n")
  sb.push("function runEvents(){\n")
  sb.push(" const raw=process.env.QQ_WEB_EVENTS||'';if(!raw)return;\n")
@@ -402,17 +355,9 @@ web_node_runner(wasm_path str, is_test bool = false) Buf uses alloc mem:
  sb.push("  else if(kind==='pointer'){const eq=rest.indexOf('='),sel=eq<0?'':rest.slice(0,eq),ps=(eq<0?rest:rest.slice(eq+1)).split(','),e=sel.startsWith('#')?doc.getElementById(sel.slice(1)):doc.body;const pt=ps[0]==='down'?'pointerdown':ps[0]==='up'?'pointerup':'pointermove';if(e)e.dispatchEvent({type:pt,x:parseFloat(ps[1]||'0'),y:parseFloat(ps[2]||'0')});}\n")
  sb.push("  else if(kind==='frame'){const ts=parseFloat(rest||'16')||16,q=rafQ.splice(0,rafQ.length);for(const f of q)f(ts);}\n }\n}\n")
  sb.push("try{\n")
- if is_test:
-  sb.push(" code=E.__qq_test_run(testIdx)|0;\n")
-  sb.push(" if(code===1&&typeof E.qq_last_err==='function'){const err=E.qq_last_err()>>>0;if(err)process.stderr.write('qq error 0x'+err.toString(16)+'\\n');}\n")
- else:
-  sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();\n")
-  sb.push(" const r=typeof E.main==='function'?E.main():E._start();\n")
-  sb.push(" runEvents();\n")
-  sb.push(" const err=typeof E.qq_last_err==='function'?(E.qq_last_err()>>>0):0;\n")
-  sb.push(" if(err){process.stderr.write('qq error 0x'+err.toString(16)+'\\n');code=1;}\n")
-  sb.push(" else if(typeof r==='bigint')code=Number(r&0xffn);\n")
-  sb.push(" else if(typeof r==='number')code=r&0xff;\n")
+ wasm_node.push_entry(&sb,is_test)
+ if !is_test:
+  sb.push(" if(!err)runEvents();\n")
   sb.push(" if(process.env.QQ_WEB_TRACE==='1')process.stderr.write('WEB_TRACE '+JSON.stringify(allCtxs.map((c)=>c.backend==='webgpu'?{id:c.el.id,w:c.el.width,h:c.el.height,backend:'webgpu',wgslLen:state.gpu.dev.wgslLen,wgslCrc:state.gpu.dev.wgslCrc,fontBytes:state.gpu.dev.fontBytes,pipelines:state.gpu.dev.pipelines,submits:state.gpu.dev.submits,draws:c.draws}:{id:c.el.id,w:c.el.width,h:c.el.height,draws:c.draws}))+'\\n');\n")
  sb.push("}catch(e){\n")
  sb.push(" if(e&&e.qqTrap!==undefined){process.stderr.write('qq trap 0x'+e.qqTrap.toString(16)+'\\n');code=1;}\n")

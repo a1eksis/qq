@@ -105,8 +105,8 @@ _pack(vm *Vm, locals, temps const []uint, receiver bool, result uint) uint:
  pool.align_u(cur, 16)
 
 build_fn_lay(vm *Vm, fid uint) uses alloc mem:
- sm = vm.sm; f = sm.fns[fid]; lt = vec.with_cap<uint>(f.nlocals); rv = vec.new<uint>()
- lt.grow_fill(f.nlocals, tys.T_U64)
+ sm = vm.sm; f = sm.fns[fid]
+ lt = vec.filled<uint>(f.nlocals, tys.T_U64); rv = vec.new<uint>()
  for i..f.par_n: _rec_loc(&lt, i, sm.fparams[f.par_s + i].ty)
  if f.ret_lid != NO: _rec_loc(&lt, f.ret_lid, f.ret)
  for i..f.req_n: _loc_e(sm, &lt, &rv, sm.ctx.ids[f.req_s + i])
@@ -119,7 +119,10 @@ build_fn_lay(vm *Vm, fid uint) uses alloc mem:
 
 init_globals(vm *Vm) uses alloc mem io sync net:
  sm = vm.sm; has = false; lt = vec.new<uint>(); rv = vec.new<uint>()
- for gi..sm.globals.len { gv = sm.globals[gi].val; if gv != NO { has = true; _loc_e(sm, &lt, &rv, gv) } }
+ for gi..sm.globals.len:
+  gl = sm.globals[gi]
+  if gl.val != NO { has = true; _loc_e(sm, &lt, &rv, gl.val) }
+  elif interp_mem.has_uninit_ty(sm, gl.ty): interp_mem.poison_uninit_ty(vm, GLOB_BASE + vm.glob_off[gi], gl.ty)
  if !has: return
  ls = vm.lay_offs.len
  fsz = _pack(vm, lt[..], [], false, tys.T_VOID)

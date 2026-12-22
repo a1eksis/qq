@@ -34,7 +34,10 @@ pointer_places(sc *SCtx,st *State,id uint) Vec<PtrPath> uses alloc:
   for i..roots.len:
    p=roots[i]; out.push(PtrPath{p.base path.off+p.via.off p.via})
   return out
- if root.rk!=RK_LOCAL || root.ty==NO: return out
+ if root.rk!=RK_LOCAL || root.ty==NO:
+  v=local_root_vid(sm,id)
+  if v!=NO: out.push(PtrPath{v safety_pointee.ANY Projection{}})
+  return out
  if sm.is_ptr(root.ty) || sm.tys[root.ty].kind==K_IFACE:
   for i..st.pointers.len:
    e=st.pointers[i]
@@ -297,10 +300,11 @@ shared_views(sc *SCtx,ty uint) bool uses alloc:
  if ty==NO || !(sm.tys[ty].kind in K_STRUCT,K_ENUM,K_OPT,K_ARRAY): return false
  !sc.sum.is_owning_ty(sm,ty) && safety_util.is_escape_ty0(sm,ty) && !safety_util.contains_mut_ptr0(sm,ty)
 
-// A call through a named pointer to a flat view record can change its
-// descriptors, but its inherited string storage remains read-only.
+// Replacing a descriptor through a named pointer leaves its backing data read-only.
 view_slot(sc *SCtx,id uint) bool uses alloc:
- sc.sm.einfo[id].rk==RK_LOCAL && view_record_ptr(sc,id)
+ e=sc.sm.einfo[id]
+ if e.rk!=RK_LOCAL || e.ty==NO: return false
+ view_record_ptr(sc,id) || safety_split.row_storage(sc,sc.sm.unwrap_opts(e.ty))
 
 view_record_ptr(sc *SCtx,id uint) bool uses alloc:
  sm=sc.sm; ei=sm.einfo[id]

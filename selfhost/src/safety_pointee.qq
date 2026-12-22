@@ -229,21 +229,40 @@ is_wrapper_target(sm *Sema, ty uint) bool uses alloc:
 
 is_wrapper_recv(sm *Sema, id uint) bool uses alloc:
  ty=sm.einfo[id].ty
- is_wrapper_target(sm,ty) && sm.vec_buf_elem(ty)==NO
+ inner=if ty!=NO && sm.is_ptr(ty): sm.tys[ty].a else: ty
+ is_wrapper_target(sm,inner) && sm.vec_buf_elem(inner)==NO
+
+pkg invalidate_computed(sc *SCtx,st *State,id,key,via uint,store bool,fi,ln,col uint) uses alloc mem io:
+ guard=inline_writer(sc,id,key,via,store)
+ safety_rows.invalidate(sc,st,NO,fi,ln,col)
+ root=safety_split.returned_storage(sc,id)
+ if root!=NO:
+  invalidate_owner(sc,st,root,guard,key,fi,ln,col)
+  return
+ ow=safety_borrow.expr_owners(sc,id,st)
+ for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
+
+// An index through *Vec can write the vector. Keep only previously inherited edges.
+_inherited_place(sm *Sema,st *State,id,root uint) bool:
+ v=local_root_vid(sm,id,owned=true)
+ if v!=NO: return v!=root
+ v=local_root_vid(sm,id)
+ if v!=NO && v!=root:
+  for e in st.borrows:
+   if e.src==v && e.own==root: return e.inherited
+ false
 
 // A dependency inherited through &record or a wrapper constrains its lifetime without being a write target.
 inherited(sc *SCtx,st *State,id,root uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]; k=ex.kind
  if k==EK_ADDROF:
-  r=local_root_vid(sm,ex.a)
-  return r!=NO && r!=root
+  return _inherited_place(sm,st,ex.a,root)
  if k==EK_CAST: return inherited(sc,st,ex.b,root)
  if k==EK_TRY: return inherited(sc,st,ex.a,root)
  if k==EK_SLICE:
   bt=sm.einfo[ex.a].ty
   if bt!=NO && sm.tys[bt].kind==K_SLICE: return inherited(sc,st,ex.a,root)
-  r=local_root_vid(sm,ex.a)
-  return r!=NO && r!=root
+  return _inherited_place(sm,st,ex.a,root)
  if k==EK_STRUCT:
   eb=ex.b; ec=ex.c
   for i..ec:
@@ -286,8 +305,15 @@ _inh_tail(sc *SCtx,st *State,s,n,root uint) bool uses alloc:
  stmt.kind==SK_EXPR && inherited(sc,st,stmt.a,root)
 
 mark_inherited(sc *SCtx,st *State,val,n uint) uses alloc:
- for i in st.borrows.len-n..st.borrows.len:
-  if inherited(sc,st,val,st.borrows[i].own): st.borrows[i].inherited=true
+ start=st.borrows.len-n
+ receiver=safety_split.returned_storage(sc,val)
+ known=false
+ if receiver!=NO:
+  for i in start..st.borrows.len:
+   if st.borrows[i].own==receiver: known=true
+ for i in start..st.borrows.len:
+  root=st.borrows[i].own
+  if (known && root!=receiver) || inherited(sc,st,val,root): st.borrows[i].inherited=true
 
 _push_tgt(st const *State, out *Vec<uint>, v uint) uses alloc:
  if v<st.flags.len: safety_util.push_u_uniq(out,v)
@@ -405,7 +431,7 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
   pi = safety_util.arg_to_param(sm, id, ai)
   if pi >= f_pn: continue
   pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]; arg = ctx.cargs[ed + ai].val
-  if (pt.kind in K_SLICE,K_PTR) && !pt.flag && safety_util.can_store_escape(sm,pty):
+  if (pt.kind in K_SLICE,K_PTR) && safety_util.can_store_escape(sm,pty):
    pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: safety_util.unwrap_addr(ctx,arg)
    pvid = local_root_vid(sm, pl)
    address_ty=if pt.kind==K_PTR && sm.is_ptr(pt.a): pt.a else: NO

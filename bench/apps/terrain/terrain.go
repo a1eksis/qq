@@ -1,19 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 )
 
 // The pending costs lie between the current cost and current + 9.
-func distances(grid []byte, stride int) []uint32 {
-	cost := make([]uint32, len(grid))
-	for i := range cost {
-		cost[i] = 0xffffffff
-	}
+func distances(grid []byte, stride int) []byte {
+	cost := bytes.Repeat([]byte{0xff}, 4*len(grid))
 	var buckets [10][]int
 	start := stride + 1
-	cost[start] = 0
+	binary.LittleEndian.PutUint32(cost[4*start:], 0)
 	grid[start] = 0
 	buckets[0] = append(buckets[0], start)
 	pending := 1
@@ -32,7 +30,7 @@ func distances(grid []byte, stride int) []uint32 {
 				// Every way into this cell costs the same, so first discovery is final.
 				grid[next] = 0
 				candidate := distance + int(weight)
-				cost[next] = uint32(candidate)
+				binary.LittleEndian.PutUint32(cost[4*next:], uint32(candidate))
 				dst := candidate % 10
 				buckets[dst] = append(buckets[dst], next)
 				pending++
@@ -62,12 +60,11 @@ func main() {
 		copy(grid[dst:dst+width], data[src:src+width])
 	}
 	cost := distances(grid, stride)
-	output := make([]byte, 0, width*height*4)
+	// Pack rows in place. Every destination starts before its source.
+	output := cost[:0]
 	for y := range height {
 		row := (y+1)*stride + 1
-		for _, value := range cost[row : row+width] {
-			output = binary.LittleEndian.AppendUint32(output, value)
-		}
+		output = append(output, cost[4*row:4*(row+width)]...)
 	}
 	if _, err := os.Stdout.Write(output); err != nil {
 		panic(err)

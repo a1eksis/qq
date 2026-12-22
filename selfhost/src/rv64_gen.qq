@@ -41,7 +41,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
 _emit_reach_fns(g *RGen, entry uint, is_test bool):
  if !is_test && entry >= g.sm.fns.len { set_err(g, "riscv64 entry function not found"); return }
  r = reach.compute(g.sm, entry, is_test)
- if !g.unchecked { verify.compute_elidable_into(g.sm.ctx, g.sm, &r.fn_live, false, !g.release, &g.elid) }
+ if !g.unchecked { verify.compute_elidable_ex(g.sm.ctx, g.sm, &r.fn_live, false, true, &g.elid, &g.con) }
  _ = layout_module(g, &r)
  raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len
  for fid..g.sm.fns.len:
@@ -104,8 +104,11 @@ _emit_fn_once(g *RGen, fid uint, f FnInfo, hs, any_agg, frameless bool, tco_k ui
  if !frameless: patch_frame(g, fp_p, true)
 
 _emit_fn(g *RGen, fid uint):
- if rv64_tco.try_emit_shrinkwrap(g, fid): return
  f = g.sm.fns[fid]
+ if !g.is_raw && bk_util.is_run_proc_stderr(g.sm, &f):
+  g.a.li(A3, 1); g.rt_used |= 1 << RT_RUN_PROC
+  emit_call_fix(&g.a, FX_RT, RT_RUN_PROC, true); return
+ if rv64_tco.try_emit_shrinkwrap(g, fid): return
  hs = rv_reg.plan_fn(g, fid)
  tco_k = rv64_tco.setup_tco_acc(g, fid)
  nslots = (if hs: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
@@ -148,7 +151,17 @@ _emit_main(g *RGen, entry uint, is_test bool) uint:
   call_fn(g, entry); j_err = NO
   if ef.fallible:
    g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
-   j_ok = g.a.b_fwd(BR_EQ, A1, ZERO); g.a.li(A0, 1); j_err = g.a.j_fwd(); g.a.patch_j_here(j_ok)
+   j_ok = g.a.b_fwd(BR_EQ, A1, ZERO)
+   use dones=vec.new<uint>()
+   for i..ef.err_n:
+    code,off=bk_util.error_literal(&g.ro,g.sm.strs[ef.err_s+i])
+    g.a.li(T0,code)
+    skip=g.a.b_fwd(BR_NE,A1,T0)
+    emit_ro_addr(&g.a,A0,off); g.a.li(A1,g.ro.len-off)
+    call_rt(g,RT_EPUTS); dones.push(g.a.j_fwd())
+    g.a.patch_j_here(skip)
+   for done in dones: g.a.patch_j_here(done)
+   g.a.li(A0, 1); j_err = g.a.j_fwd(); g.a.patch_j_here(j_ok)
   if g.sm.is_int(ef.ret): g.a.andi(A0, A0, 0xff) else: g.a.li(A0, 0)
   if j_err != NO: g.a.patch_j_here(j_err)
  else:

@@ -1,0 +1,155 @@
+/// Scalar Wasm imports and public entry points share the same host conversions.
+import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
+
+_ext_val_ty(sm const *Sema, ty uint) uint:
+ t = sm.tys[ty]; k = t.kind
+ if k == K_BOOL || k == K_PTR || k == K_FNPTR: return I32
+ if k == K_ENUM: return if !sm.enums[t.a].is_tagged: I32 else: 0
+ if k == K_INT: return if t.a <= 32: I32 else: I64
+ if k == K_FLOAT: return if t.a == 32: F32 else: F64
+ 0
+
+pkg mark_extern(g *WGen, xid uint) uses alloc:
+ if xid == NO || xid >= g.sm.externs.len || g.ext_imp[xid] != NO: return
+ xe = g.sm.externs[xid]
+ for i..xe.par_n:
+  if _ext_val_ty(g.sm, g.sm.tids[xe.par_s + i]) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
+ if xe.ret != T_VOID && _ext_val_ty(g.sm, xe.ret) == 0 { fail_err(g, "wasm: extern requires scalar params/return"); return }
+ if xe.link in "web_gpu_init","web_gpu_present","web_gpu_ready": g.has_gpu=true
+ g.ext_imp[xid] = g.ext_list.len
+ g.ext_list.push(xid)
+
+_signature(sm const *Sema, st *SigTab, first, n, ret uint, imported bool) uint:
+ b=str.buf_with_cap(n+6)
+ op(&b,0x60); uleb(&b,n)
+ for i in first..first+n:
+  ty=if imported: sm.tids[i] else: sm.fparams[i].ty
+  op(&b,_ext_val_ty(sm,ty))
+ if ret==T_VOID: op(&b,0)
+ else { op(&b,1); op(&b,_ext_val_ty(sm,ret)) }
+ sig_intern(st,&b)
+
+pkg emit_ext_imports(sm const *Sema, ext_list const *Vec<uint>, ext_imp *Vec<uint>, st *SigTab, imp_tid *Vec<uint>) uses alloc mem:
+ for xid in *ext_list:
+  xe=sm.externs[xid]
+  ext_imp[xid]=imp_tid.len
+  imp_tid.push(_signature(sm,st,xe.par_s,xe.par_n,xe.ret,true))
+
+_to_host(g *WGen, pt uint) uses alloc mem:
+ wt = _ext_val_ty(g.sm, pt)
+ if wt == I32: emit_wrap(g)
+ elif wt == F32 { emit_wrap(g); op(&g.b, F32_REINT_I32) }
+ elif wt == F64: op(&g.b, F64_REINT_I64)
+
+pkg emit_ext_call(g *WGen, ex Expr, ei ExprInfo, xid uint) uses alloc mem:
+ xe = g.sm.externs[xid]
+ if ei.ord_s == 0:
+  for ai..ex.ival:
+   pt = g.sm.tids[xe.par_s + ai]
+   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO)
+   _to_host(g, pt)
+ else:
+  slots = vec.with_cap<uint>(xe.par_n)
+  for _i..xe.par_n: slots.push(wasm_reg.alloc_i64(g))
+  for ai..ex.ival:
+   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = g.sm.tids[xe.par_s + pi]
+   wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, NO); w_lset(g, slots[pi])
+  for pi..xe.par_n { w_lget(g, slots[pi]); _to_host(g, g.sm.tids[xe.par_s + pi]) }
+  slots.close()
+ g.has_call = true; call(&g.b, g.ext_imp[xid])
+ if xe.ret!=T_VOID: _from_host(g,xe.ret)
+
+_from_host(g *WGen, rt uint):
+ rwt = _ext_val_ty(g.sm, rt); rty = g.sm.tys[rt]
+ if rwt == I32:
+  if g.sm.is_signed(rt): op(&g.b,I64_SEXT32) else: emit_zext32(g)
+  if rty.kind==K_BOOL || (rty.kind==K_INT && rty.a<32): norm_i64(g,rt)
+ elif rwt == F32 { op(&g.b, I32_REINT_F32); emit_zext32(g) }
+ elif rwt == F64: op(&g.b, I64_REINT_F64)
+
+pkg struct Export: fid, target uint
+
+_resolve(g *WGen, name str) (uint,str):
+ if name in "memory","main","qq_alloc","qq_free","qq_last_err": return (NO,"reserved name")
+ sm=g.sm; key byte[128]
+ fid=sm.fn_map.get(pool.key_mi_buf(key,0,name,&sm.ctx.sp)) ?? NO
+ if fid==NO || !bk_util.exportable(&sm.fns[fid]): return (NO,"expected a public non-fallible root function")
+ if g.fn_slot[fid]!=NO: return (NO,"duplicate name")
+ f=sm.fns[fid]
+ for i..f.par_n:
+  if !(sm.tys[sm.fparams[f.par_s+i].ty].kind in K_BOOL,K_INT,K_FLOAT): return (NO,"expected scalar parameters")
+ if !(sm.tys[f.ret].kind in K_VOID,K_BOOL,K_INT,K_FLOAT): return (NO,"expected a scalar or void result")
+ (fid,"")
+
+// Register roots before walking any function bodies so only explicit names keep code live.
+pkg roots(g *WGen, names const []str) Vec<uint> uses alloc mem:
+ items=vec.with_cap<uint>(names.len)
+ for name in names:
+  fid,msg=_resolve(g,name)
+  if msg.len>0:
+   b=f"wasm export {name}: {msg}"
+   fail_err(g,g.sm.ctx.sp.take(&b))
+   break
+  mark_fn(g,fid)
+  items.push(fid)
+ items
+
+pkg bind(g *WGen, roots const *Vec<uint>, st *SigTab, tids *Vec<uint>, imports uint) Vec<Export> uses alloc mem:
+ items=vec.with_cap<Export>(roots.len)
+ for fid in *roots:
+  f=g.sm.fns[fid]
+  raw=g.fn_base+g.fn_slot[fid]
+  tid=_signature(g.sm,st,f.par_s,f.par_n,f.ret,false)
+  // An all-i64 signature is already callable directly.
+  target=raw
+  if tid!=tids[raw-imports] { target=imports+tids.len; tids.push(tid) }
+  items.push(Export{fid target})
+ items
+
+pkg emit_bodies(g *WGen, items const *Vec<Export>, sec *Buf) uses alloc mem:
+ for e in *items:
+  raw=g.fn_base+g.fn_slot[e.fid]
+  if e.target==raw: continue
+  f=g.sm.fns[e.fid]
+  g.b.clear(); g.last_zext_e=NO
+  op(&g.b,0)
+  for pi..f.par_n:
+   lget(&g.b,pi)
+   _from_host(g,g.sm.fparams[f.par_s+pi].ty)
+  call(&g.b,raw)
+  if f.ret!=T_VOID: _to_host(g,f.ret)
+  op(&g.b,END)
+  put_body(sec,&g.b)
+
+pkg write_exports(g *WGen, items const *Vec<Export>, sec *Buf, is_test bool, tr_fn, mw_fn, sw_fn uint) uses alloc mem:
+ count=2+items.len+(if is_test: 1 else: 2)
+ if g.need_alloc: count++
+ if g.is_web && g.need_free: count++
+ if g.table_fns.len>0: count++
+ if g.has_init: count++
+ uleb(sec,count)
+ put_exp(sec,"memory",2,0)
+ put_exp(sec,"qq_last_err",0,g.last_err_fn)
+ if g.need_alloc: put_exp(sec,"qq_alloc",0,g.alloc_fn)
+ if g.is_web && g.need_free: put_exp(sec,"qq_free",0,g.free_fn)
+ if g.table_fns.len>0: put_exp(sec,"__qq_tbl",1,0)
+ if g.has_init: put_exp(sec,"__qq_init",0,g.init_fn)
+ if is_test: put_exp(sec,"__qq_test_run",0,tr_fn)
+ else { put_exp(sec,"main",0,mw_fn); put_exp(sec,"_start",0,sw_fn) }
+ for e in *items: put_exp(sec,g.sm.fns[e.fid].name,0,e.target)
+
+// Optional JSON lookup for hosts. qq_last_err still returns the numeric tag.
+pkg write_errors(sm const *Sema, entry uint, out, sec *Buf) uses alloc mem:
+ f=&sm.fns[entry]
+ if !f.fallible || f.err_n==0: return
+ sec.clear()
+ put_str(sec,"qq.errors")
+ sec.push_byte('{')
+ for i..f.err_n:
+  name=sm.strs[f.err_s+i]
+  tag=pool.fnv1a_32(name)
+  if i>0: sec.push_byte(',')
+  sec.push(f"\"{tag}\":")
+  json.push_str(sec,name)
+ sec.push_byte('}')
+ section(out,0,sec)

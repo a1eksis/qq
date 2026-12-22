@@ -11,6 +11,7 @@ is_send_container(sm *Sema, ty uint) bool:
  if !si.is_mono: return false
  nm = si.orig_name
  if nm == "Chan" && si.orig_n == 1 && safety_util.is_sync_mod(sm.ctx, si.orig_mod): return true
+ if nm == "SyncCell" && si.orig_n == 1 && safety_flags.is_cell_mod(sm.ctx, si.orig_mod): return true
  is_par_mod(sm.ctx, si.orig_mod) && (nm == "Future" || nm == "Locked" || nm == "Shared" || nm == "SharedLock" || nm == "OneShot" || nm == "VoidJob" || nm == "FnJob" || nm == "JoinBox")
 
 send_container_all_send(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
@@ -28,18 +29,20 @@ send_container_escape(sm *Sema, ty uint) bool uses alloc:
 _thread_error(sc *safety_state.SCtx, ty, fi, ln, col uint, prefix, suffix str) bool uses alloc mem io:
  if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
   sm = sc.sm
-  msg = trust { pool.join3(&sm.ctx.sp, prefix, sm.fmt_ty(ty), suffix) }
+  msg = trust { pool.join3(&sm.ctx.sp, prefix, owned.diagnostic_type(sm,ty), suffix) }
   err_code(sm.ctx, "E134", fi, ln, col, msg)
  true
 
 // The same payload can occur behind a lock and in a directly shared field.
-_thread_type(sc *safety_state.SCtx, ty, fi, ln, col uint, shared bool, seen *Vec<uint>) bool uses alloc mem io:
+// mode: 0 = ordinary, 1 = across thread boundary (Send), 2 = shared reads (Sync).
+_thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>) bool uses alloc mem io:
  sm = sc.sm
  if ty == NO || ty == T_ERR: return false
- if !shared && ty < sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND) == 0: return false
- key = (ty << 1) | (if shared: 1 else: 0)
+ if mode == 0 && ty < sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND) == 0: return false
+ key = (ty << 2) | mode
  if safety_util.has_u(seen, key): return false
  seen.push(key)
+ shared = mode == 2
  t = sm.tys[ty]; k = t.kind
  if is_send_container(sm, ty):
   si = sm.structs[t.a]; name = si.orig_name
@@ -48,54 +51,94 @@ _thread_type(sc *safety_state.SCtx, ty, fi, ln, col uint, shared bool, seen *Vec
    if !safety_util.is_send_ty0(sm, et):
     prefix = trust { pool.join3(&sm.ctx.sp, "'", name, "<") }
     return _thread_error(sc, et, fi, ln, col, prefix, ">' requires a Send element type")
-  if shared && !(name in "Shared","SharedLock","OneShot"):
+  if shared && !(name in "Shared","SharedLock","OneShot","SyncCell"):
    return _sync_error(sc, ty, fi, ln, col)
-  // SharedLock and OneShot protect the payload with a mutex.
+  // SharedLock and OneShot protect the payload with a mutex; SyncCell is an audited Sync boundary.
   for i..si.orig_n:
-   if _thread_type(sc, sm.tids[si.orig_s+i], fi, ln, col, name=="Shared", seen): return true
+   if _thread_type(sc, sm.tids[si.orig_s+i], fi, ln, col, if name=="Shared": 2 else: 1, seen): return true
   return false
  if k == K_STRUCT:
   vb = sm.vec_buf_elem(ty)
-  if vb != NO: return _thread_type(sc, vb, fi, ln, col, shared, seen)
+  if vb != NO: return _thread_type(sc, vb, fi, ln, col, mode, seen)
+ if shared && k == K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return _sync_error(sc, ty, fi, ln, col)
  if shared && drop_plan.explicit_close(sm, ty): return _sync_error(sc, ty, fi, ln, col)
- if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sc, t.a, fi, ln, col, shared, seen)
+ if mode > 0 && k == K_FNPTR && safety_flags.fnptr_uses_state(sm, ty):
+  return _thread_error(sc, ty, fi, ln, col, "'", "' may access mutable global state ('uses state') across threads")
+ if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sc, t.a, fi, ln, col, mode, seen)
  if k == K_STRUCT:
+  inv = owned.invoke(sm, t.a)
+  if mode > 0 && inv != NO && (safety_util.fn_eff(sm.fns[inv]) & EFF_STATE) != 0:
+   if safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
+    err_code(sm.ctx, "E134", fi, ln, col, "owned closure with 'uses state' cannot run across threads (use par.SharedLock)")
+   return true
   si = sm.structs[t.a]
   for i..si.f_n:
-   if _thread_type(sc, sm.sfields[si.f_s+i].ty, fi, ln, col, shared, seen): return true
+   if _thread_type(sc, sm.sfields[si.f_s+i].ty, fi, ln, col, mode, seen): return true
  elif k == K_ENUM:
   ei = sm.enums[t.a]
   for i..ei.v_n:
    vi = sm.evars[ei.v_s+i]
    for j..vi.f_n:
-    if _thread_type(sc, sm.vfields[vi.f_s+j].ty, fi, ln, col, shared, seen): return true
+    if _thread_type(sc, sm.vfields[vi.f_s+j].ty, fi, ln, col, mode, seen): return true
  false
 
 _sync_error(sc *safety_state.SCtx, ty, fi, ln, col uint) bool uses alloc mem io:
  _thread_error(sc, ty, fi, ln, col, "'", "' does not support shared reads (requires Sync)")
 
-check_thread_type(sc *safety_state.SCtx, ty, fi, ln, col uint, shared bool) bool uses alloc mem io:
+check_thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint) bool uses alloc mem io:
  use seen = vec.new<uint>()
- _thread_type(sc, ty, fi, ln, col, shared, &seen)
+ _thread_type(sc, ty, fi, ln, col, mode, &seen)
 
-check_par_call_send(sc *safety_state.SCtx, fid, fi, ln, col uint) uses alloc mem io:
+_par_worker_state(sc *safety_state.SCtx, fid, call_id uint, bn str, fi, ln, col uint) uses alloc mem io:
+ sm = sc.sm
+ if sm.globals.len == 0 || !(bn in "go","go_void","pool_submit","for_each","map","reduce","join","join2"): return
+ f = sm.fns[fid]; bad = false
+ if call_id != NO:
+  ex = sm.ctx.exprs[call_id]
+  for ai..ex.ival:
+   pi = safety_util.arg_to_param(sm, call_id, ai)
+   if pi >= f.par_n: continue
+   pt = sm.fparams[f.par_s + pi].ty
+   if sm.tys[pt].kind != K_FNPTR: continue
+   av = sm.ctx.cargs[ex.d + ai].val
+   bad = if sm.einfo[av].rk == RK_FNVAL: (safety_util.fn_eff(sm.fns[sm.einfo[av].r1]) & EFF_STATE) != 0 else: safety_flags.fnptr_uses_state(sm, pt)
+   if bad: break
+ else:
+  for pi..f.par_n:
+   pt = sm.fparams[f.par_s + pi].ty
+   if sm.tys[pt].kind == K_FNPTR && safety_flags.fnptr_uses_state(sm, pt) { bad = true; break }
+ if bad && safety_util.set_has_add(&sc.seen_e134, (fi << 36) ^ (ln << 12) ^ col):
+  msg = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' worker cannot access mutable global state ('uses state') across threads") }
+  err_code(sm.ctx, "E134", fi, ln, col, msg)
+
+check_par_call_send(sc *safety_state.SCtx, fid, call_id, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send: return
  sm = sc.sm; f = sm.fns[fid]
  if !is_par_mod(sm.ctx, f.module) || f.sub_n == 0: return
  bn = f.name
  if p = str.index_of_byte(bn, '$'): bn = bn[0..p]
- ok = bn == "go" || bn == "go_void" || bn == "pool_submit" || bn == "for_each" || bn == "map" || bn == "reduce" || bn == "join" || bn == "join2" || bn == "shared" || bn == "shared_lock" || bn == "locked" || bn == "oneshot"
- if !ok: return
+ worker = bn in "go","go_void","spawn","pool_submit","pool_spawn"
+ if !worker && !(bn in "for_each","map","reduce","join","join2","shared","shared_lock","locked","oneshot"): return
  for i..f.sub_n:
   bt = sm.substs[f.sub_s + i].ty
   if !safety_util.is_send_ty0(sm, bt):
+   t = sm.tys[bt]
+   if t.kind == K_STRUCT && owned.invoke(sm, t.a) != NO:
+    si = sm.structs[t.a]
+    for j..si.f_n:
+     field = sm.sfields[si.f_s + j]
+     if !safety_util.is_send_ty0(sm, field.ty):
+      detail = f"'par.{bn}' requires a Send closure, capture '{field.name}' has type '"
+      _ = _thread_error(sc, field.ty, fi, ln, col, detail.as_str(), "'")
+      return
    prefix = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' requires a Send type argument, got '") }
    _ = _thread_error(sc, bt, fi, ln, col, prefix, "'")
    return
  for i..f.sub_n:
   sub = sm.substs[f.sub_s+i]
   shared = (bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
-  if check_thread_type(sc, sub.ty, fi, ln, col, shared): return
+  if check_thread_type(sc, sub.ty, fi, ln, col, if shared: 2 else: 1): return
+ _par_worker_state(sc, fid, call_id, bn, fi, ln, col)
 
 ensure_iface_methods(sm *Sema, sid, iid, fi, ln, col uint) uses alloc mem io:
  if sid >= sm.structs.len || !sm.structs[sid].is_mono: return
@@ -122,10 +165,11 @@ resolve_generic_type_node(fc *FnCtx, ex Expr) uint uses alloc mem io:
   if tmi == NO: return NO
   nm = be.s
  else: return NO
+ gk = pool.key_mi(&sm.ctx.sp, tmi, nm)
+ if !sm.gstruct_map.has(gk) && !sm.genum_map.has(gk): return NO
  rargs = vec.with_cap<uint>(ex.c)
  for i..ex.c:
   rargs.push(mono.resolve_ty(sm, fc.module, sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
- gk = pool.key_mi(&sm.ctx.sp, tmi, nm)
  if sm.gstruct_map.has(gk):
   mono.check_priv(sm, fc.module, tmi, nm, ex.file, ex.line, ex.col, fc.report)
   sid = mono.inst_struct(sm, tmi, nm, rargs, ex.file, ex.line, ex.col, fc.report)
@@ -169,19 +213,30 @@ check_generic_ref(fc *FnCtx, id uint, ex Expr, as_cal bool) uint uses alloc mem 
 lam_fctx(sm *Sema, fid, mi, ss, sn uint, in_pr bool) FnCtx uses alloc mem:
  FnCtx{=sm fn_id=fid module=mi recv=NO sub_s=ss sub_n=sn scopes=vec.with_cap<ScopeVar>(8) inf_ret=T_VOID in_probe=in_pr ret_lid=NO edge_seen=map.u64_new()}
 
-// The caller appends the parameters starting at ps, including any hidden environment.
-pkg register(fc *FnCtx, id uint, ex Expr, name str, ps uint, er uint=NO, recv uint=NO) uint uses alloc:
- sm = fc.sm; fid = sm.fns.len
+// Only a scoped closure has a hidden environment parameter.
+pkg register(fc *FnCtx, id uint, ex Expr, name str, ptys const []uint, er uint=NO, recv uint=NO, env uint=NO) uint uses alloc:
+ sm = fc.sm; fid = sm.fns.len; ps = sm.fparams.len
+ if env!=NO: sm.fparams.push(FnParam{name="__env" ty=env})
+ for i..ex.b: sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a+i].name ty=ptys[i]})
+ // Only supplied owned closures need invocation masks separate from the parent.
+ ss=fc.sub_s
+ if sm.moved.records.len!=0:
+  for i..fc.sub_n:
+   if !owned.is_closure(sm,sm.substs[fc.sub_s+i].ty): continue
+   ss=sm.substs.len
+   for j..fc.sub_n:
+    arg=sm.substs[fc.sub_s+j]
+    sm.substs.push(Subst{name=arg.name ty=arg.ty})
+   break
  sm.fns.push(FnInfo{module=fc.module file=ex.file line=ex.line col=ex.col recv=recv
   name=name par_s=ps par_n=sm.fparams.len-ps ret=if er==NO: T_VOID else: er
-  ret_inf=er==NO is_priv=true sub_s=fc.sub_s sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
+  ret_inf=er==NO is_priv=true is_mono=fc.sub_n!=0 sub_s=ss sub_n=fc.sub_n body_s=ex.c body_n=ex.d ret_lid=NO})
  sm.lam_map.set(id, fid)
  fid
 
 check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
- if ex.flag: return owned.check_literal(fc,id,ex)
  sm = fc.sm; ep_s = 0; ep_n = 0; er = NO; has_clos = false; ee = 0; is_fp_exp = false
- if exp != NO:
+ if !ex.flag && exp != NO:
   eu = sm.unwrap_opts(exp); et = sm.tys[eu]
   if et.kind == K_FNPTR { ep_s = et.a; ep_n = et.b; is_fp_exp = true; if et.c != NO && et.c != T_ERR { er = et.c } }
   elif et.kind == K_CLOSURE { ep_s = et.a; ep_n = et.b; has_clos = true; ee = clos_eff(et); rt0 = clos_ret(et); if rt0 != NO && rt0 != T_ERR { er = rt0 } }
@@ -197,6 +252,7 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
    if fc.report: err_code(sm.ctx, "E116", ex.file, lp.line, lp.col, pool.join3(&sm.ctx.sp, "cannot infer type for lambda parameter '", lp.name, "'; add a type annotation"))
   ptys.push(pt)
  if missing { ptys.close(); return T_ERR }
+ if ex.flag: return owned.check_literal(fc,id,ex,ptys[..])
  if !is_fp_exp:
   caps = capture.find_captures(fc, ex)
   if has_clos || caps.len > 0: return capture.check_closure_lambda(fc, id, ex, ptys, caps, er, has_clos, ee)
@@ -214,9 +270,8 @@ check_lambda(fc *FnCtx, id uint, ex Expr, exp uint) uint uses alloc mem io:
   fid = ex_f; f0 = sm.fns[fid]
   for i..ex.b { if i < f0.par_n && sm.fparams[f0.par_s + i].ty != ptys[i] { sm.fparams[f0.par_s + i].ty = ptys[i] } }
  else:
-  nm = pool.join_u(&sm.ctx.sp, "__lam_", sm.fns.len); ps = sm.fparams.len
-  for i..ex.b { sm.fparams.push(FnParam{name=sm.ctx.lam_params[ex.a + i].name ty=ptys[i]}) }
-  fid = register(fc, id, ex, nm, ps, er)
+  nm = pool.join_u(&sm.ctx.sp, "__lam_", sm.fns.len)
+  fid = register(fc, id, ex, nm, ptys[..], er)
   if fc.in_probe && infer.defer_callback(fc,fid) { ptys.close(); return T_VOID }
   lctx = lam_fctx(sm, fid, fc.module, fc.sub_s, fc.sub_n, false); lctx.in_inf_ret_tail = er == NO
   for i..ex.b { _=lctx.define(sm.ctx.lam_params[ex.a + i].name, ptys[i]) }
@@ -300,8 +355,8 @@ check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
   nm = sm.ctx.strs[st.a + i]; lid = NO
   if nm != "_":
    ft = sm.sfields[si.f_s + i].ty
-   idx = fc.lookup(nm)
-   ci = if idx == NO && nm == "self" && fc.cap_n > 0: closure.lookup_capture(fc, nm) else: NO
+   idx = if st.flag: NO else: fc.lookup(nm)
+   ci = if !st.flag && idx == NO && nm == "self" && fc.cap_n > 0: closure.lookup_capture(fc, nm) else: NO
    if idx != NO:
     sv = closure.written_or_aliased(fc,idx)
     if sv.is_const && fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, pool.join3(&sm.ctx.sp, "cannot assign to immutable binding '", nm, "'"))
@@ -315,7 +370,7 @@ check_unpack(fc *FnCtx, sid uint, st Stmt) uses alloc mem io:
      if sm.tids.len == ts:
       for j..st.b: sm.tids.push(sm.sfields[si.f_s + j].ty)
      sm.tids[ts + i] = sv.ty
-   elif (fc.recv != NO && nm == "self") || (ci != NO && sm.caps[fc.cap_s + ci].is_self):
+   elif !st.flag && ((fc.recv != NO && nm == "self") || (ci != NO && sm.caps[fc.cap_s + ci].is_self)):
     if fc.report: err_code(sm.ctx, "E116", st.file, st.line, st.col, "cannot assign to immutable binding 'self'")
    else:
     lid = fc.define(nm, ft)
@@ -393,8 +448,9 @@ safety_lambda(sc *safety_state.SCtx, id, fi, ln, col uint, st *safety_state.Stat
    if (fl & safety_state.FL_CLOSED) != 0: safety_state.emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures closed/freed variable '", cp.name, "'") })
    elif (fl & safety_state.FL_MOVED) != 0: safety_state.emit_e123(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, "closure captures moved owning value '", cp.name, "'") })
    elif cp.outer_lid < st.inv_own.len && st.inv_own[cp.outer_lid].own != NO:
-    inv = st.inv_own[cp.outer_lid]; on = safety_state.lname(sc, inv.reported)
-    safety_state.emit_e130(sc, id, fi, ln, col, trust { pool.join3(&ctx.sp, pool.join3(&ctx.sp, "use of '", cp.name, "' invalidated by mutation of '"), on, "'") }, inv.mutation, cp.outer_lid)
+    inv = st.inv_own[cp.outer_lid]
+    msg = safety_names.invalidation_msg(sc,inv.reported,cp.name)
+    safety_state.emit_e130(sc, id, fi, ln, col, msg, inv.mutation, cp.outer_lid)
  if thunk < sc.sum.cap_flows.idx.len && sc.sum.cap_flows.idx[thunk] != NO && cn > 0:
   cf = sc.sum.cap_flows.meta[sc.sum.cap_flows.idx[thunk]]; cf_s = cf.start
   use vids = vec.with_cap<uint>(cn); use esc_dst = vec.with_cap<byte>(cn); use loc_src = vec.with_cap<byte>(cn)

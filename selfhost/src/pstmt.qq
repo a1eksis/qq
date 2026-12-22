@@ -37,6 +37,7 @@ struct LoopBody: s, n, inv_s, inv_n uint
 _parse_loop_body(p *Parser) LoopBody:
  im = p.sc.ids2.len
  while p.at_clause_kw("inv", false) { p.bump(); ie = pexpr.parse_expr(p); p.sc.ids2.push(ie) }
+ phead.control_block_colon(p,certain=true)
  bd = _parse_body(p, 2, false, false)
  isp = commit<uint>(&p.ctx.ids, &p.sc.ids2, im)
  LoopBody{s=bd.s n=bd.n inv_s=if isp.n > 0: isp.s else: 0 inv_n=isp.n}
@@ -69,8 +70,7 @@ _parse_body(p *Parser, mode uint, vb, ib bool) Span uses alloc mem io:
   elif !started && mode == 1 && p.at_clause_kw("ens", true) { p.pos++; e2 = pexpr.parse_expr(p); p.sc.ids3.push(e2) }
   elif !started && mode == 2 && p.at_clause_kw("inv", true) { p.pos++; e3 = pexpr.parse_expr(p); p.sc.ids2.push(e3) }
   else { s1 = parse_stmt(p); p.sc.ids.push(s1) }
-  if !fr.saved_brace && !p.pending_eq && p.pos < tl && p.toks.ptr[p.pos].kind == TK_SEMI && !p.depth_hit:
-   t = &p.toks.ptr[p.pos]; err_code(p.ctx, "E017", p.file, t.line, t.col, "use `{ ... }` for multiple statements after `:`")
+  p.frame_step(&fr, mode == 1)
  p.close_frame(fr); p.in_arg = pc; p.stop_as = pa; p.depth--
  if p.sc.ids.len == im: return Span{}
  n = p.sc.ids.len - im; s = p.ctx.ids.len
@@ -334,6 +334,7 @@ parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
  nested = p.in_inline_if; p.pos++
  // The condition ends at its block, even inside a call argument.
  sub=p.enter_sub(false); cb=_parse_cond(p); p.leave_sub(sub)
+ if !val_block: phead.control_block_colon(p,unpaired=true)
  th = parse_block_in(p, val_block, true)
  em = p.sc.elifs.len
  eb = Span{}
@@ -348,10 +349,12 @@ parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
   if kj == TK_ELIF:
    p.pos = j + 1
    sub=p.enter_sub(false); ec=_parse_cond(p); p.leave_sub(sub)
+   if !val_block: phead.control_block_colon(p)
    bd = parse_block_in(p, val_block, true)
    p.sc.elifs.push(Elif{bind=ec.bind has_bind=ec.has cond=ec.cond b_s=bd.s b_n=bd.n})
   elif kj == TK_ELSE:
    p.pos = j + 1
+   if !val_block: phead.control_block_colon(p)
    eb = parse_block_in(p, val_block, false)
    break
   else: break

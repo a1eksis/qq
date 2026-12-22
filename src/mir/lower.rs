@@ -50,7 +50,7 @@ impl VarLoc {
 #[derive(Debug, Clone)]
 pub(super) enum Cleanup {
     Defer(StmtId, usize),
-    Close { var_loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local> },
+    Close { var_loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local>, is_guard: bool, is_stack_buf: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -307,6 +307,8 @@ pub fn try_lower_opts(checked: &Checked, release: bool, unchecked: bool) -> Resu
         addr_taken_fns,
         err_tags: checked.types.err_tags.clone(),
         main_fn,
+        main_errors: main_fn.into_iter().flat_map(|id| &checked.fns[id.0 as usize].errs)
+            .map(|tag| crate::types::hash_err_tag(tag)).collect(),
         tests,
     })
 }
@@ -355,7 +357,7 @@ fn find_ptr_to_struct(types: &TypeArena, sid: StructId) -> TyId {
 }
 
 fn lower_fn(ctx: &LowerCtx<'_>, sig: &FnSig, reqs: &[ExprId], ens: &[ExprId], body: &[StmtId], rodata: &mut RodataPool) -> Result<MirFn, String> {
-    let (checked, release) = (ctx.c, ctx.release);
+    let checked = ctx.c;
     let mut addr_taken = HashSet::new();
     for &e in reqs.iter().chain(ens) { collect_expr_addr(checked, e, &mut addr_taken); }
     collect_addr_taken(checked, body, &mut addr_taken);
@@ -383,7 +385,7 @@ fn lower_fn(ctx: &LowerCtx<'_>, sig: &FnSig, reqs: &[ExprId], ens: &[ExprId], bo
         l.bind_param(pname, p, *pty);
         l.bind_drop(crate::check::implicit::Binding::Param(sig.id, i), l.lookup_var(pname).unwrap());
     }
-    if !release {
+    if !(l.release && l.unchecked) {
         for &r in reqs {
             let cond = l.lower_cond(r);
             if l.terminated {

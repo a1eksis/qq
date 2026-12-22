@@ -1,0 +1,417 @@
+/// Interprocedural `req`/`ens` contract verification, postcondition propagation, and proof-driven elision.
+import ast.*; import tys.*; import verify_smt.*; import verify_rel.*
+import verify_fields: is_sl_ty
+import bk_util: is_scalar
+import verify: Ver, ver_eval, ver_trunc, ver_pure, ver_rec, ver_refine, ver_env_new, ver_env_put, ver_mut_blk, ver_cmp_sg, ver_cmp_ev
+import verify_ip: IpRet, IP_TOP, IP_CYCLE, IP_HAS_RET, IP_RET_SL, MAX_RET_RELS
+
+/// Per-function contract elision bitmasks (bit `i` set => clause `i` statically proved & trap-free pure).
+struct ConElid: req, ens Vec<uint>
+
+pkg con_elid_new() ConElid uses alloc: ConElid{req=vec.new<uint>() ens=vec.new<uint>()}
+_mask_n(n uint) uint: if n >= 64: ~0 else: (1 << n) - 1
+ConElid.req_ok(fid, i uint) bool: fid < req.len && i < 64 && ((req[fid] & (1 << i)) != 0)
+ConElid.ens_ok(fid, i uint) bool: fid < ens.len && i < 64 && ((ens[fid] & (1 << i)) != 0)
+ConElid.need_req(fid, i uint, rel, unchk bool) bool: !(rel && unchk) && !(rel && req_ok(fid, i))
+ConElid.need_ens(fid, i uint, rel, unchk bool) bool: !(rel && unchk) && !(rel && ens_ok(fid, i))
+ConElid.has_req(fid, n uint, rel, unchk bool) bool: !(rel && unchk) && n > 0 && !(rel && n <= 64 && fid < req.len && (req[fid] & _mask_n(n)) == _mask_n(n))
+ConElid.has_ens(fid, n uint, rel, unchk bool) bool: !(rel && unchk) && n > 0 && !(rel && n <= 64 && fid < ens.len && (ens[fid] & _mask_n(n)) == _mask_n(n))
+ConElid.has_any(fid, rn, en uint, rel, unchk bool) bool: has_req(fid, rn, rel, unchk) || has_ens(fid, en, rel, unchk)
+
+pkg has_any_con(sm *Sema, live *Vec<bool>) bool:
+ for fid..sm.fns.len:
+  if live.len > fid && !live[fid]: continue
+  f = &sm.fns[fid]
+  if f.req_n > 0 || f.ens_n > 0: return true
+ false
+
+struct ConState:
+ req_seen, req_bad, ens_seen, ens_bad, ens_rdis, imm_val, imm_len Vec<uint>
+ has_req_edge, ens_checked, imm_done Vec<bool>
+
+pkg con_new() ConState uses alloc: ConState{}
+
+pkg con_init(c *ConState, nf uint) uses alloc:
+ c.req_seen.grow_fill(nf, 0); c.req_bad.grow_fill(nf, 0)
+ c.ens_seen.grow_fill(nf, 0); c.ens_bad.grow_fill(nf, 0); c.ens_rdis.grow_fill(nf, 0)
+ c.imm_val.grow_fill(nf, 0); c.imm_len.grow_fill(nf, 0)
+ c.has_req_edge.grow_fill(nf, false); c.ens_checked.grow_fill(nf, false); c.imm_done.grow_fill(nf, false)
+
+pkg con_mark_req_edge(c *ConState, caller uint):
+ if caller < c.has_req_edge.len: c.has_req_edge[caller] = true
+
+pkg con_has_req_edge(c *ConState, fid uint) bool:
+ fid < c.has_req_edge.len && c.has_req_edge[fid]
+
+/// True iff `id` is pure and cannot trap, mutate state, or call arbitrary functions.
+pkg is_trapfree_pure(ctx *Ctx, sm *Sema, id uint) bool:
+ cur = id; d = 0
+ while cur != NO && d < 64:
+  d++
+  if cur >= ctx.exprs.len: return false
+  ex = &ctx.exprs[cur]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+  if k in EK_INT, EK_CHAR, EK_BOOL, EK_STR, EK_DOTIDENT: return true
+  if k == EK_IDENT:
+   ei = &sm.einfo[cur]
+   return ei.rk in RK_LOCAL, RK_CONST, RK_CONST_STR, RK_SELF_FIELD
+  if k == EK_UNARY { cur = eb; continue }
+  if k == EK_CAST:
+   if !is_scalar(sm, sm.einfo[cur].ty) || !is_scalar(sm, sm.einfo[eb].ty): return false
+   cur = eb; continue
+  if k == EK_FIELD:
+   ei = &sm.einfo[cur]
+   if ei.rk == RK_ARRAY_LEN: return true
+   if ei.rk == RK_SLICE_LEN || (ei.rk == RK_FIELD && (ei.r3 == 0 || (ex.s == "len" && sm.vec_buf_elem(sm.einfo[ea].ty) != NO))):
+    cur = ea; continue
+   return false
+  if k == EK_BINARY:
+   if ea in BO_DIV, BO_REM: return false
+   if !is_trapfree_pure(ctx, sm, eb): return false
+   cur = ec; continue
+  if k == EK_CHAINED:
+   for i..eb:
+    if !is_trapfree_pure(ctx, sm, ctx.ids[ea + i]): return false
+   return true
+  if k == EK_IN:
+   if !is_trapfree_pure(ctx, sm, ea): return false
+   for i..ec:
+    if !is_trapfree_pure(ctx, sm, ctx.ids[eb + i]): return false
+   return true
+  return false
+ d < 64
+
+_ev_v(val Val) Ev: Ev{v=val slot=NO}
+_ev_x(x uint) Ev: Ev{v=v_exact(x) slot=NO}
+
+_find_caller_fs(v *Ver, nloc, root, f1 uint, is_len bool) uint:
+ if root == NO || root >= nloc || v.fslots.len == 0: return NO
+ for i..v.fslots.len:
+  fs = &v.fslots[i]
+  if fs.kind == FK_LOC_F && fs.root == root && fs.f1 == f1 && fs.f2 == NO && fs.is_len == is_len:
+   return nloc * 2 + i
+ NO
+
+_callee_cmp_off(v *Ver, e *Env, op, eb, ec uint, arg_v []Val, arg_sl []uint, len_v []Val, len_sl []uint, np uint, all_pure bool, recv_lid uint) uint:
+ if !(op in BO_LT, BO_LE, BO_GT, BO_GE): return CM_UNK
+ sw = op in BO_GT, BO_GE
+ xe = if sw: ec else: eb; ye = if sw: eb else: ec
+ eff = if op == BO_GT: BO_LT elif op == BO_GE: BO_LE else: op
+ xt = v.sm.einfo[xe].ty; yt = v.sm.einfo[ye].ty
+ if ver_cmp_sg(v.sm, xt, yt) != 0 || v.sm.tys[xt].a != 64: return CM_UNK
+ xex = v.ctx.exprs[xe]
+ if xex.kind != EK_BINARY || !(xex.a in BO_ADD, BO_SUB): return CM_UNK
+ yev = _eval_callee(v, e, ye, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, 0)
+ if yev.slot == NO: return CM_UNK
+ aev = _eval_callee(v, e, xex.b, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, 0)
+ bev = _eval_callee(v, e, xex.c, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, 0)
+ if xex.a == BO_SUB:
+  if aev.slot != NO && aev.v.lo >= bev.v.hi && env_check_rel(e, aev.slot, R_LEU, yev.slot) == CM_TRUE:
+   if eff == BO_LE || bev.v.lo >= 1: return CM_TRUE
+  return CM_UNK
+ la = aev.slot != NO && bev.v.lo == bev.v.hi; ra = bev.slot != NO && aev.v.lo == aev.v.hi
+ sl = if la: aev.slot elif ra: bev.slot else: NO; k = if la: bev.v.lo elif ra: aev.v.lo else: 0
+ if sl == NO: return CM_UNK
+ if eff == BO_LT:
+  if k == 0: return env_check_rel(e, sl, R_LTU, yev.slot)
+  if env_check_off(e, sl, k, yev.slot): return CM_TRUE
+ else:
+  if k == 0: return env_check_rel(e, sl, R_LEU, yev.slot)
+  if k == 1 && env_check_rel(e, sl, R_LTU, yev.slot) == CM_TRUE: return CM_TRUE
+  if k >= 2 && env_check_off(e, sl, k - 1, yev.slot): return CM_TRUE
+ CM_UNK
+
+_eval_callee(v *Ver, e *Env, id uint, arg_v []Val, arg_sl []uint, len_v []Val, len_sl []uint, np uint, all_pure bool, recv_lid, dep uint) Ev:
+ if id == NO || id >= v.ctx.exprs.len || dep > 32: return Ev{v=v_top() slot=NO}
+ ex = &v.ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c; ed = ex.d; eiv = ex.ival; efl = ex.flag
+ ei = &v.sm.einfo[id]; ety = ei.ty; erk = ei.rk; er1 = ei.r1; er2 = ei.r2
+ if erk == RK_CONST && er2 == 0: return _ev_v(ver_trunc(v.sm, v_exact(er1), ety))
+ if k == EK_INT || k == EK_CHAR: return _ev_v(ver_trunc(v.sm, v_exact(eiv), ety))
+ if k == EK_BOOL: return _ev_x(if efl: 1 else: 0)
+ if k == EK_IDENT:
+  if erk == RK_LOCAL && er1 < np: return Ev{v=arg_v[er1] slot=if all_pure: arg_sl[er1] else: NO}
+  if erk == RK_SELF_FIELD && recv_lid != NO && all_pure:
+   sl = _find_caller_fs(v, e.nloc, recv_lid, er2, false)
+   if sl != NO: return Ev{v=v_meet(e.vals[sl], v_for_ty(v.sm, ety)) slot=sl}
+  return _ev_v(v_for_ty(v.sm, ety))
+ if erk == RK_ARRAY_LEN: return _ev_x(er1)
+ if k == EK_FIELD:
+  if erk == RK_SLICE_LEN && er1 != NO: return _ev_x(er1)
+  if (erk == RK_SLICE_LEN && er1 == NO) || (erk == RK_FIELD && ex.s == "len" && v.sm.vec_buf_elem(v.sm.einfo[ea].ty) != NO):
+   be = v.ctx.exprs[ea]; bi = v.sm.einfo[ea]
+   if be.kind == EK_IDENT && bi.rk == RK_LOCAL && bi.r1 < np:
+    return Ev{v=len_v[bi.r1] slot=if all_pure: len_sl[bi.r1] else: NO}
+   if be.kind == EK_IDENT && bi.rk == RK_SELF_FIELD && recv_lid != NO && all_pure:
+    sl = _find_caller_fs(v, e.nloc, recv_lid, bi.r2, true)
+    if sl != NO: return Ev{v=e.vals[sl] slot=sl}
+   if v.sm.tys[bi.ty].kind == K_ARRAY: return _ev_x(v.sm.tys[bi.ty].b)
+   return Ev{v=v_top() slot=NO}
+  if erk == RK_FIELD && all_pure && ea < v.ctx.exprs.len:
+   be = v.ctx.exprs[ea]; bi = v.sm.einfo[ea]
+   if be.kind == EK_IDENT && bi.rk == RK_LOCAL && bi.r1 < np && arg_sl[bi.r1] < e.nloc:
+    sl = _find_caller_fs(v, e.nloc, arg_sl[bi.r1], er2, false)
+    if sl != NO: return Ev{v=v_meet(e.vals[sl], v_for_ty(v.sm, ety)) slot=sl}
+  return _ev_v(v_for_ty(v.sm, ety))
+ if k == EK_UNARY:
+  a = _eval_callee(v, e, eb, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+  if ea == UO_NOT: return _ev_v(if a.v.hi == 0: v_exact(1) elif a.v.lo > 0: v_exact(0) else: v_bool())
+  ty = v.sm.tys[ety]; if ty.kind != K_INT: return Ev{v=v_top() slot=NO}
+  return _ev_v(if ea == UO_NEG: v_bin(BO_SUB, v_exact(0), a.v, ty.flag, ty.a) else: v_bnot(a.v, ty.a, ty.flag))
+ if k == EK_CAST:
+  a = _eval_callee(v, e, eb, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+  ty = v.sm.tys[ety]; st = v.sm.einfo[eb].ty
+  if ty.kind == K_INT:
+   nv = v_trunc(a.v, ty.a, ty.flag)
+   return Ev{v=nv slot=if (v.sm.is_int(st) || st == T_BOOL) && v_eq(nv, a.v): a.slot else: NO}
+  return _ev_v(v_for_ty(v.sm, ety))
+ if k == EK_BINARY:
+  if ea == BO_LAND:
+   ae = _eval_callee(v, e, eb, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+   if ae.v.hi == 0: return _ev_x(0)
+   be = _eval_callee(v, e, ec, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+   if be.v.hi == 0 && is_trapfree_pure(v.ctx, v.sm, eb): return _ev_x(0)
+   return if ae.v.lo > 0 && be.v.lo > 0: _ev_x(1) else: _ev_v(v_bool())
+  if ea == BO_LOR:
+   ae = _eval_callee(v, e, eb, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+   if ae.v.lo > 0: return _ev_x(1)
+   be = _eval_callee(v, e, ec, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+   if be.v.lo > 0 && is_trapfree_pure(v.ctx, v.sm, eb): return _ev_x(1)
+   return if ae.v.hi == 0 && be.v.hi == 0: _ev_x(0) else: _ev_v(v_bool())
+  ae = _eval_callee(v, e, eb, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+  be = _eval_callee(v, e, ec, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+  if BO_EQ <= ea <= BO_GE:
+   cs = ver_cmp_sg(v.sm, v.sm.einfo[eb].ty, v.sm.einfo[ec].ty)
+   if cs == 2: return _ev_v(v_bool())
+   cm = ver_cmp_ev(e, ea, ae, be, cs == 1)
+   if cm == CM_UNK && cs == 0: cm = _callee_cmp_off(v, e, ea, eb, ec, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid)
+   return _ev_v(if cm == CM_TRUE: v_exact(1) elif cm == CM_FALSE: v_exact(0) else: v_bool())
+  if (ea in BO_DIV, BO_REM) && be.v.lo == 0: return _ev_v(v_for_ty(v.sm, ety))
+  ty = v.sm.tys[ety]
+  return if ty.kind == K_INT: _ev_v(v_bin(ea, ae.v, be.v, ty.flag, ty.a)) else: Ev{v=v_top() slot=NO}
+ if k == EK_CHAINED && ed > 0 && eb > ed:
+  all_t = true; any_f = false
+  pv0 = v.ctx.ids[ea]; pe = _eval_callee(v, e, pv0, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1); pt = v.sm.einfo[pv0].ty
+  for i..ed:
+   nv0 = v.ctx.ids[ea + i + 1]; ne = _eval_callee(v, e, nv0, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1); nt = v.sm.einfo[nv0].ty
+   cs = ver_cmp_sg(v.sm, pt, nt)
+   cm = if cs == 2: CM_UNK else: ver_cmp_ev(e, v.ctx.ids[ec + i], pe, ne, cs == 1)
+   if cm == CM_FALSE: any_f = true
+   elif cm != CM_TRUE: all_t = false
+   pe = ne; pt = nt
+  return _ev_v(if any_f: v_exact(0) elif all_t: v_exact(1) else: v_bool())
+ if k == EK_IN && ec > 0:
+  ae = _eval_callee(v, e, ea, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1); ta = v.sm.einfo[ea].ty
+  all_f = true
+  for i..ec:
+   bi = v.ctx.ids[eb + i]; be = _eval_callee(v, e, bi, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, dep + 1)
+   cs = ver_cmp_sg(v.sm, ta, v.sm.einfo[bi].ty)
+   cm = if cs == 2: CM_UNK else: ver_cmp_ev(e, BO_EQ, ae, be, cs == 1)
+   if cm == CM_TRUE: return _ev_x(1)
+   if cm != CM_FALSE: all_f = false
+  return _ev_v(if all_f: v_exact(0) else: v_bool())
+ if k == EK_CALL:
+  ci = &v.sm.einfo[ea]
+  if ci.rk == RK_FN && ci.r1 < v.ip.flags.len && (v.ip.flags[ci.r1] & (IP_HAS_RET | IP_TOP)) == (IP_HAS_RET | IP_TOP):
+   rt = v.ip.rets[v.ip.ret_idx[ci.r1]]
+   if rt.has_ret && (v.sm.is_int(ety) || ety == T_BOOL): return _ev_v(ver_trunc(v.sm, rt.val, ety))
+ _ev_v(v_for_ty(v.sm, ety))
+
+/// Checks all `req` clauses of `callee` against caller's abstract state `e` at `call_eid`.
+pkg con_check_call_req(v *Ver, e *Env, call_eid, ea, callee uint, arg_v []Val, arg_sl []uint, len_v []Val, len_sl []uint, np uint, all_pure bool) uses alloc:
+ if v.peek || v.in_ind || e.dead || v.ip.active_pass < 2 || callee >= v.sm.fns.len: return
+ if v.ip.scc_only_self || v.ip.scc_verify: return
+ f = v.sm.fns[callee]; if f.req_n == 0: return
+ recv_lid = NO
+ if v.sm.einfo[ea].rk == RK_METHOD && v.ctx.exprs[ea].kind == EK_FIELD:
+  ra = v.ctx.exprs[ea].a
+  if v.ctx.exprs[ra].kind == EK_IDENT && v.sm.einfo[ra].rk == RK_LOCAL: recv_lid = v.sm.einfo[ra].r1
+ ln = v.ctx.exprs[call_eid].line
+ for qi..f.req_n:
+  re = v.ctx.ids[f.req_s + qi]
+  cv = _eval_callee(v, e, re, arg_v, arg_sl, len_v, len_sl, np, all_pure, recv_lid, 0)
+  st = if cv.v.lo > 0: ST_PROVED elif cv.v.hi == 0: ST_DISPROVED else: ST_UNKNOWN
+  if v.ip.active_pass == 2 && qi < 64 && callee < v.con.req_seen.len:
+   v.con.req_seen[callee] |= 1 << qi
+   if st != ST_PROVED: v.con.req_bad[callee] |= 1 << qi
+  if v.want_obs:
+   ver_rec(v, e, OK_REQ, ln, st, "precondition violated", NO, SmtGoal{})
+
+/// True iff clause `qi` of `fid`'s `req` is statically proved at ALL reachable call sites (closed-world).
+pkg con_req_is_proved(v *Ver, fid, qi uint) bool:
+ if fid >= v.ip.flags.len || fid >= v.con.req_seen.len || qi >= 64: return false
+ if (v.ip.flags[fid] & (IP_TOP | IP_CYCLE)) != 0 || v.ip.call_cnt[fid] == 0: return false
+ bit = 1 << qi
+ if (v.con.req_seen[fid] & bit) == 0 || (v.con.req_bad[fid] & bit) != 0: return false
+ is_trapfree_pure(v.ctx, v.sm, v.ctx.ids[v.sm.fns[fid].req_s + qi])
+
+pkg con_begin_fn_ens(v *Ver, fid uint):
+ if v.ip.scc_only_self || v.ip.scc_verify || fid >= v.con.ens_seen.len: return
+ if v.ip.active_pass >= 2:
+  v.con.ens_seen[fid] = 0; v.con.ens_bad[fid] = 0; v.con.ens_checked[fid] = true
+
+pkg con_record_ens(v *Ver, fid, ei, raw_st, eff_st uint):
+ if v.peek || v.in_ind || fid >= v.con.ens_seen.len || ei >= 64: return
+ bit = 1 << ei
+ v.con.ens_seen[fid] |= bit
+ if eff_st != ST_PROVED: v.con.ens_bad[fid] |= bit
+ if raw_st == ST_DISPROVED: v.con.ens_rdis[fid] |= bit
+
+/// True iff clause `ei` of `fid`'s `ens` is statically proved on EVERY reachable return path.
+pkg con_ens_is_proved(v *Ver, fid, ei uint) bool:
+ if fid >= v.con.ens_checked.len || !v.con.ens_checked[fid] || ei >= 64: return false
+ if (v.con.ens_bad[fid] & (1 << ei)) != 0: return false
+ is_trapfree_pure(v.ctx, v.sm, v.ctx.ids[v.sm.fns[fid].ens_s + ei])
+
+_compute_imm(v *Ver, fid uint) uses alloc:
+ if fid >= v.con.imm_done.len || v.con.imm_done[fid]: return
+ v.con.imm_done[fid] = true
+ f = v.sm.fns[fid]; rm = umin(f.par_n, 12)
+ w = Walk{want_mut=true}; ver_mut_blk(v, f.body_s, f.body_n, &w)
+ sc = Walk{}; sc.collect_fs = false
+ walk_blk(v.ctx, v.sm, &v.fn_pure, f.body_s, f.body_n, &sc, false, &v.fslots, umin(f.nlocals, MAX_LOC))
+ am = sc.addr
+ iv = 0; il = 0
+ for i..rm:
+  if ((w.mask | am) & (1 << i)) != 0: continue
+  pt = v.sm.fparams[f.par_s + i].ty
+  if v.sm.is_int(pt) || pt == T_BOOL: iv |= 1 << i
+  if is_sl_ty(v.sm, pt) && (v.sm.is_slice_like(pt) || (!w.mem && w.self_mask == 0)): il |= 1 << i
+ v.con.imm_val[fid] = iv; v.con.imm_len[fid] = il
+
+_ret_push_uniq(rt *IpRet, r Rel):
+ if rt.rel_n >= MAX_RET_RELS: return
+ for i..rt.rel_n:
+  x = rt.rels[i]
+  if x.a == r.a && x.op == r.op && x.b == r.b: return
+ rt.rels[rt.rel_n] = r; rt.rel_n++
+
+_extract_pair(env *Env, rt *IpRet, tsl, psl, pidx uint, sg bool):
+ lt = if sg: R_LTS else: R_LTU; le = if sg: R_LES else: R_LEU
+ if env_check_only(env, tsl, R_EQ, psl) == CM_TRUE { _ret_push_uniq(rt, Rel{a=IP_RET_SL op=R_EQ b=pidx}); return }
+ if env_check_only(env, tsl, lt, psl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=IP_RET_SL op=lt b=pidx})
+ elif env_check_only(env, tsl, le, psl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=IP_RET_SL op=le b=pidx})
+ if env_check_only(env, psl, lt, tsl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=pidx op=lt b=IP_RET_SL})
+ elif env_check_only(env, psl, le, tsl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=pidx op=le b=IP_RET_SL})
+
+/// Merges sound `ens` postconditions of `fid` into its `IpRet` summary (only for pure, non-disproved clauses & immutable params).
+pkg con_extract_ens_ret(v *Ver, fid uint) uses alloc:
+ f = v.sm.fns[fid]
+ if f.ens_n == 0 || f.ret_lid == NO || f.ret_lid >= MAX_LOC: return
+ ri = v.ip.ret_idx[fid]; if ri == NO: return
+ is_sc = v.sm.is_int(f.ret) || f.ret == T_BOOL; is_sl = is_sl_ty(v.sm, f.ret)
+ if !is_sc && !is_sl: return
+ _compute_imm(v, fid)
+ nloc = umin(f.nlocals, MAX_LOC); np = umin(f.par_n, nloc)
+ o_sl = v.has_sl; v.has_sl = true; v.fslots.clear(); v.fs_self = false; v.fs_len = false
+ env = ver_env_new(v, nloc)
+ for i..np: env.vals[i] = v_for_ty(v.sm, v.sm.fparams[f.par_s + i].ty)
+ env.vals[f.ret_lid] = v_for_ty(v.sm, f.ret)
+ any_ref = false
+ for ei..f.ens_n:
+  if ei < 64 && (v.con.ens_rdis[fid] & (1 << ei)) != 0: continue
+  ee = v.ctx.ids[f.ens_s + ei]
+  if !is_trapfree_pure(v.ctx, v.sm, ee): continue
+  ver_refine(v, &env, ee, true); any_ref = true
+ if !any_ref || env.dead { ver_env_put(v, env); v.has_sl = o_sl; return }
+ rt = v.ip.rets[ri]
+ if is_sc:
+  ev = ver_trunc(v.sm, env.vals[f.ret_lid], f.ret)
+  nv = if rt.has_ret: v_meet(rt.val, ev) else: ev
+  if !v_empty_p(nv): rt.val = nv
+ if is_sl && nloc + f.ret_lid < env.vals.len:
+  el = env.vals[nloc + f.ret_lid]
+  nl = if rt.has_ret: v_meet(rt.rlen, el) else: el
+  if !v_empty_p(nl): rt.rlen = nl
+ tsl = if is_sc: f.ret_lid else: nloc + f.ret_lid
+ tsg = is_sc && v.sm.is_signed(f.ret)
+ iv = v.con.imm_val[fid]; il = v.con.imm_len[fid]; rm = umin(np, 12)
+ for i..rm:
+  if (iv & (1 << i)) != 0 && i < nloc:
+   psg = v.sm.is_signed(v.sm.fparams[f.par_s + i].ty)
+   if tsg == psg: _extract_pair(&env, &rt, tsl, i, i * 2, tsg)
+   elif tsg && !psg && env.vals[f.ret_lid].slo >= I0: _extract_pair(&env, &rt, tsl, i, i * 2, false)
+  if (il & (1 << i)) != 0 && nloc + i < env.vals.len:
+   if !tsg || env.vals[f.ret_lid].slo >= I0: _extract_pair(&env, &rt, tsl, nloc + i, i * 2 + 1, false)
+ useful = rt.rel_n > 0 || (rt.is_sl && !v_top_p(rt.rlen)) || (is_sc && !v_eq(rt.val, v_for_ty(v.sm, f.ret)) && !v_top_p(rt.val))
+ if useful { rt.has_ret = true; v.ip.flags[fid] |= IP_HAS_RET }
+ v.ip.rets[ri] = rt
+ ver_env_put(v, env); v.has_sl = o_sl
+
+/// Handles `ret <= base - k` (`k >= 1`, no underflow) at call sites like `clamp_u(x, 0, s.len - 1)`.
+pkg con_apply_ret_sub(v *Ver, e *Env, av, op uint, is_lhs, is_pure bool) uint:
+ if !is_lhs || !(op in R_LEU, R_EQ) || av == NO || av >= v.ctx.exprs.len: return NO
+ ex = v.ctx.exprs[av]
+ ty = v.sm.tys[v.sm.einfo[av].ty]
+ if ex.kind != EK_BINARY || ex.a != BO_SUB || ty.kind != K_INT || ty.flag || ty.a != 64: return NO
+ opk = v.peek; v.peek = true
+ ae = ver_eval(v, e, ex.b); be = ver_eval(v, e, ex.c)
+ v.peek = opk
+ if ae.slot != NO && be.v.lo >= 1 && ae.v.lo >= be.v.hi:
+  sl = ae.slot
+  surv = is_pure || (sl < e.nloc && (v.addr_mask & (1 << sl)) == 0) || (sl >= e.nloc && sl < e.nloc * 2 && (v.addr_mask & (1 << (sl - e.nloc))) == 0) || (sl >= e.nloc * 2 && sl - e.nloc * 2 < v.fslots.len && !v.fslots[sl - e.nloc * 2].is_mem)
+  if surv: return sl
+ NO
+
+/// True iff `re` is a pure conjunction of simple comparisons (no `||` / calls) so `req` refinement is exact.
+pkg con_req_is_exact(ctx *Ctx, sm *Sema, id uint) bool:
+ if id == NO || id >= ctx.exprs.len: return false
+ ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+ if k == EK_BOOL: return true
+ if k == EK_BINARY && ea == BO_LAND: return con_req_is_exact(ctx, sm, eb) && con_req_is_exact(ctx, sm, ec)
+ if k == EK_BINARY && BO_EQ <= ea <= BO_GE: return is_trapfree_pure(ctx, sm, eb) && is_trapfree_pure(ctx, sm, ec)
+ if k == EK_CHAINED: return is_trapfree_pure(ctx, sm, id)
+ false
+
+/// True if `cond` is a provably satisfiable branch on an unmodified parameter (zero false positives).
+pkg con_branch_witnessable(v *Ver, rem *Env, cond uint) bool:
+ if rem.over || rem.br || !v.req_exact || v.peek || v.in_ind || cond == NO: return false
+ f = v.sm.fns[v.fid]
+ ex = &v.ctx.exprs[cond]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
+ if k == EK_UNARY && ea == UO_NOT: return con_branch_witnessable(v, rem, eb)
+ if k == EK_IDENT:
+  ei = &v.sm.einfo[cond]
+  if ei.rk == RK_LOCAL && ei.r1 < f.par_n && ei.r1 < 64 && (v.par_mut_mask & (1 << ei.r1)) == 0 && ei.ty == T_BOOL:
+   bv = rem.vals[ei.r1]
+   return bv.lo == 0 && bv.hi == 1
+  return false
+ if k == EK_BINARY && BO_EQ <= ea <= BO_GE && v.fid < v.ip.flags.len && (v.ip.flags[v.fid] & IP_TOP) != 0:
+  l_par = v.ctx.exprs[eb].kind == EK_IDENT && v.sm.einfo[eb].rk == RK_LOCAL && v.sm.einfo[eb].r1 < f.par_n && v.sm.einfo[eb].r1 < 64 && (v.par_mut_mask & (1 << v.sm.einfo[eb].r1)) == 0
+  r_par = v.ctx.exprs[ec].kind == EK_IDENT && v.sm.einfo[ec].rk == RK_LOCAL && v.sm.einfo[ec].r1 < f.par_n && v.sm.einfo[ec].r1 < 64 && (v.par_mut_mask & (1 << v.sm.einfo[ec].r1)) == 0
+  l_c = v.ctx.exprs[eb].kind in EK_INT, EK_CHAR, EK_BOOL
+  r_c = v.ctx.exprs[ec].kind in EK_INT, EK_CHAR, EK_BOOL
+  if (l_par && r_c) || (r_par && l_c):
+   pid = if l_par: v.sm.einfo[eb].r1 else: v.sm.einfo[ec].r1
+   return v_eq(rem.vals[pid], v_for_ty(v.sm, v.sm.fparams[f.par_s + pid].ty))
+ false
+
+/// True iff argument expression `id` cannot mutate any local variable or memory.
+pkg con_arg_pure(v *Ver, id uint) bool:
+ if ver_pure(v.ctx, id): return true
+ if id == NO || id >= v.ctx.exprs.len: return false
+ ex = v.ctx.exprs[id]
+ if ex.kind == EK_CALL:
+  ci = v.sm.einfo[ex.a]
+  if ci.rk == RK_FN && fn_is_pure(v.ctx, v.sm, &v.fn_pure, ci.r1, 0):
+   for i..ex.ival:
+    if !con_arg_pure(v, v.ctx.cargs[ex.d + i].val): return false
+   return true
+ false
+
+/// Populates per-function `req`/`ens` elision bitmasks from completed verification state.
+pkg con_fill_elid(v *Ver, out *ConElid) uses alloc:
+ nf = v.sm.fns.len
+ out.req.clear(); out.ens.clear()
+ any = false
+ for fid..nf:
+  f = v.sm.fns[fid]
+  if f.req_n > 0 || f.ens_n > 0 { any = true; break }
+ if !any: return
+ out.req.grow_fill(nf, 0); out.ens.grow_fill(nf, 0)
+ for fid..nf:
+  f = v.sm.fns[fid]
+  rm = 0
+  for qi..umin(f.req_n, 64):
+   if con_req_is_proved(v, fid, qi): rm |= 1 << qi
+  em = 0
+  for ei..umin(f.ens_n, 64):
+   if con_ens_is_proved(v, fid, ei): em |= 1 << ei
+  out.req[fid] = rm; out.ens[fid] = em

@@ -71,16 +71,16 @@ def predict(steps):
 _PRELUDE = """import std/vec
 mut trace=0
 mut count=0
-mark(n uint) uses mem { trace=trace*10+n; count++ }
+mark(n uint) uses state { trace=trace*10+n; count++ }
 struct Row: id uint,a,b vec.Vec<uint>
-Row.close() uses mem alloc { mark(id); b.close(); a.close() }
+Row.close() uses state alloc { mark(id); b.close(); a.close() }
 row(id uint) Row uses alloc:
  a=vec.with_cap<uint>(1)
  b=vec.with_cap<uint>(1)
  a.push(id+2)
  b.push(id+3)
  Row{=id a b}
-consume(r Row) uses mem alloc: mark(6)
+consume(r Row) uses state alloc: mark(6)
 """
 
 _CODE = {
@@ -126,7 +126,7 @@ def sequences():
 def samples():
     for steps in sequences():
         name = "_".join("".join(map(str, step)) for step in steps)
-        lines = [f"{name}() uses alloc mem:", "x=row(1)", "y=row(2)"]
+        lines = [f"{name}() uses alloc state:", "x=row(1)", "y=row(2)"]
         lines.extend(_CODE[op].format(*args) for op, *args in steps)
         lines.append("mark(7)")
         yield name, "\n ".join(lines) + "\n", predict(steps)
@@ -166,7 +166,7 @@ def callback_samples():
 
 def program():
     defs = ["import std/str\n", _PRELUDE, _CALLBACKS]
-    calls = ["main() uses io alloc mem:"]
+    calls = ["main() uses io alloc state:"]
     rows = []
     for name, src, trace in samples():
         if trace.isdecimal():

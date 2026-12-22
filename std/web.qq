@@ -1,5 +1,5 @@
 /// Browser DOM, Event, HTML5 Canvas2D, and WebGPU instanced-SDF bindings for `-t web`.
-/// All public functions require only `uses io` (zero `uses mem` leaked to callers).
+/// All public functions require only `uses io` or `uses state` (zero `uses mem` leaked to callers).
 
 import std/gfx
 import std/math
@@ -62,46 +62,44 @@ _get<T>(s const *_State, i *uint, v *T) bool:
 
 /// Saves one record across callbacks on this page. Supports up to 64 numbers and booleans, including nested records, arrays and web handles.
 /// Returns false without replacing the last snapshot for owners, references, strings and other unsupported fields.
-save<T>(v const *T) bool uses io:
+save<T>(v const *T) bool uses state:
  s = _State{name = T.name, size = T.size}
  if !_put<T>(&s, v): return false
- trust { _state = s }
+ _state = s
  true
 
 /// Reads a copy of the last saved app state. Returns none before save or for a different record.
-load<T>() ?T uses io:
+load<T>() ?T uses state:
  if T.has_close: none
  else:
   i = 0; out T
-  trust {
-   if _state.name != T.name || _state.size != T.size: return none
-   if !_get<T>(&_state, &i, &out) || i != _state.n: return none
-  }
+  if _state.name != T.name || _state.size != T.size: return none
+  if !_get<T>(&_state, &i, &out) || i != _state.n: return none
   out
 
 mut _slots int[64]
 
 /// Reads app state slot `k` (`0..63`) for event callbacks without requiring `uses mem` in callers.
-slot_get(k word) int uses io:
+slot_get(k word) int uses state:
  if k >= 64: return 0
- trust { _slots[k] }
+ _slots[k]
 
 /// Writes app state slot `k` (`0..63`) for event callbacks without requiring `uses mem` in callers.
-slot_set(k word, v int) uses io:
+slot_set(k word, v int) uses state:
  if k >= 64: return
- trust { _slots[k] = v }
+ _slots[k] = v
 
 /// Stores an `El` handle in app state slot `k` (`0..63`).
-slot_set_el(k word, e El) uses io: slot_set(k, e.id as int)
+slot_set_el(k word, e El) uses state: slot_set(k, e.id as int)
 
 /// Loads an `El` handle from app state slot `k` (`0..63`).
-slot_el(k word) El uses io: El{id = slot_get(k) as word}
+slot_el(k word) El uses state: El{id = slot_get(k) as word}
 
 /// Stores a `Ctx2d` handle in app state slot `k` (`0..63`).
-slot_set_ctx(k word, c Ctx2d) uses io: slot_set(k, c.id as int)
+slot_set_ctx(k word, c Ctx2d) uses state: slot_set(k, c.id as int)
 
 /// Loads a `Ctx2d` handle from app state slot `k` (`0..63`).
-slot_ctx(k word) Ctx2d uses io: Ctx2d{id = slot_get(k) as word}
+slot_ctx(k word) Ctx2d uses state: Ctx2d{id = slot_get(k) as word}
 
 extern "web_body" _web_body() word uses io
 extern "web_el" _web_el(tp, tl word) word uses io

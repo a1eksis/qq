@@ -463,14 +463,14 @@ f(e *E) uses alloc: match e { .A(x) | E.B(x): x.close(), _: return }
         """struct Leaf: n uint
 Leaf.close() {}
 mut G Leaf
-mut H=trust { G }
-mut I=trust { if true: G as Leaf else: Leaf{2} }
 relay<T>(x T) T: x
 take(x Leaf) {}
-call() uses mem: take(G)
-forward() uses mem: _=relay(G)
-retg() Leaf uses mem: G
-discard() uses mem: _=G
+init() uses state { h = G; _ = h }
+branch() uses state: _ = if true: G as Leaf else: Leaf{2}
+call() uses state: take(G)
+forward() uses state: _=relay(G)
+retg() Leaf uses state: G
+discard() uses state: _=G
 """, min_count=6, selfhost_strict=True,
     ),
     Case(
@@ -480,9 +480,9 @@ Leaf.close() {}
 enum E: A(Leaf), B
 mut M E
 mut O ?Leaf
-arm() uses mem: match M { A(x): x.close(), B: {} }
-cond() uses mem: if x=O: x.close()
-loop() uses mem: while O as x: x.close()
+arm() uses state: match M { A(x): x.close(), B: {} }
+cond() uses state: if x=O: x.close()
+loop() uses state: while O as x: x.close()
 """, min_count=3, selfhost_strict=True,
     ),
     Case(
@@ -490,9 +490,8 @@ loop() uses mem: while O as x: x.close()
         """struct Leaf: n uint
 Leaf.close() {}
 mut G Leaf
-mut H=trust { G.n }
 read(x *Leaf) uint: x.n
-f() uses mem { G.n=3; _=read(&G); _=G.n; G.close() }
+f() uses state { G.n=3; _=read(&G); _=G.n; G.close() }
 """, selfhost_strict=True,
     ),
 ]

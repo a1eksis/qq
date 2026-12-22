@@ -4457,7 +4457,7 @@ main() uses alloc io:
 mut gi uint = 0
 struct Bag: ids vec.Vec<uint>, seq uint
 Bag.issue(step uint) uint { seq += step; seq }
-main() uses alloc mem io:
+main() uses alloc state io:
  use b = Bag{ids=vec.new<uint>(), seq=1}
  b.ids.push(65)
  b.ids.push(b.issue(b.ids[gi]))
@@ -4568,7 +4568,7 @@ main() uses io:
     code = """mut g uint = 3
 bump(p *uint) uint { *p += 1; *p }
 take(p *uint, n uint): *p += n
-main() uses mem io:
+main() uses state io:
  x = g
  take(&x, bump(&x))
  print_u(x)
@@ -5030,8 +5030,8 @@ main() uses alloc io:
         elif mode == "free_global":
             code = f"""import std/str
 mut saved = ""
-save(s str)!bad uses mem {{ s.len > 0 else bad; saved = s }}
-main() uses alloc mem io:
+save(s str)!bad uses state {{ s.len > 0 else bad; saved = s }}
+main() uses alloc state io:
  save(f"AAAA{{1234567890123456789}}") !bad: return
  use spray = str.repeat("ZZZZ", {spray_n})
  _ = spray.len
@@ -5041,8 +5041,8 @@ main() uses alloc mem io:
             code = f"""import std/str
 mut saved = ""
 struct Obj: n uint
-Obj.put(v str) uses mem: saved = v
-main() uses alloc mem io:
+Obj.put(v str) uses state: saved = v
+main() uses alloc state io:
  o = Obj{{n=0}}
  o.put(f"AAAA{{1234567890123456789}}")
  use spray = str.repeat("ZZZZ", {spray_n})
@@ -5053,12 +5053,12 @@ main() uses alloc mem io:
             code = f"""import std/str
 struct Cur: s str
 mut saved = ""
-Cur.leak() uses mem: saved = s
-run(s str) ?uint uses mem:
+Cur.leak() uses state: saved = s
+run(s str) ?uint uses state:
  c = Cur{{s=s}}
  c.leak()
  s.len
-main() uses alloc mem io:
+main() uses alloc state io:
  _ = run(f"AAAA{{1234567890123456789}}")
  use spray = str.repeat("ZZZZ", {spray_n})
  _ = spray.len
@@ -5168,9 +5168,9 @@ main() uses alloc io:
         else:
             code = f"""import std/str
 mut saved = ""
-stash(s str) uses mem: trust {{ saved = s }}
-mid(s str) uint uses mem {{ stash(s); s.len }}
-main() uses alloc mem io:
+stash(s str) uses state: trust {{ saved = s }}
+mid(s str) uint uses state {{ stash(s); s.len }}
+main() uses alloc state io:
  _ = mid(f"AAAA{{1234567890123456789}}")
  use spray = str.repeat("ZZZZ", {spray_n})
  _ = spray.len
@@ -6423,8 +6423,8 @@ main() uses alloc io:
     if variant == "sp_reject_global_pivot":
         code = """mut gm uint = 2
 f(x, y []uint) uint { x[0] = 41; y[0] = 99; x[0] }
-clobber() uses mem: gm = 0
-main() uses mem io:
+clobber() uses state: gm = 0
+main() uses state io:
  a = [1, 2, 3, 4]
  lo = a[..gm]
  clobber()

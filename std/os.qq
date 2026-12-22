@@ -45,8 +45,8 @@ temp_dir() str uses io:
 /// Spawns a subprocess with explicit arguments (no shell). Returns its exit code or -1.
 exec(argv_s const []str) int uses io alloc: _exec(argv_s,false)
 
-/// Send both child streams to stderr. Requires a program name not starting with -.
-/// The direct x86-64 backends launch the program themselves. Other backends use /bin/sh and return its status.
+/// Sends both child output streams to stderr. The program name cannot start with `-`.
+/// Direct Linux and Windows targets redirect without a shell. The fallback returns the status of `/bin/sh`.
 exec_stderr(argv_s const []str) int uses io alloc:
  rc=_exec(argv_s,true)
  if rc!=-2: return rc
@@ -55,20 +55,27 @@ exec_stderr(argv_s const []str) int uses io alloc:
  for a in argv_s: av.push(a)
  exec(av.as_slice())
 
-// Direct x86-64 returns a child status or -1. Other backends request the shell fallback with -2.
+// Direct Linux and Windows targets replace this stub with a child status or -1.
 _run_proc_stderr(ptrs,lens *uint,n uint) int uses io mem: -2
 
 _exec(argv_s const []str,redirect bool) int uses io alloc:
- if argv_s.len==0||argv_s[0].len==0||argv_s.len>(0x7fff_ffff_ffff_ffff/8): return -1
+ n=argv_s.len
+ if n==0||argv_s[0].len==0||n>0x7fff_ffff_ffff_ffff/(2*uint.size): return -1
  if redirect&&argv_s[0][0]=='-': return -1
  for s in argv_s: if _has_nul(s): return -1
+ small uint[48]
+ if n<=small.len/2: return _launch(argv_s,redirect,small[..])
+ large=vec.zeros<uint>(2*n)
+ _launch(argv_s,redirect,large[..])
+
+// Store pointers and lengths in separate halves. Both use 64-bit slots even on wasm32.
+_launch(argv_s const []str,redirect bool,words []uint) int uses io:
+ n=argv_s.len
  trust:
-  ptrs=alloc(argv_s.len*8) as *uint
-  lens=alloc(argv_s.len*8) as *uint
-  for i,s in argv_s { ptrs[i]=s.ptr as uint; lens[i]=s.len }
-  rc=if redirect: _run_proc_stderr(ptrs,lens,argv_s.len) else: run_proc(ptrs,lens,argv_s.len)
-  free(ptrs); free(lens)
-  rc
+  for i,s in argv_s { words[i]=s.ptr as uint; words[n+i]=s.len }
+  ptrs=words.ptr
+  lens=&words[n]
+  if redirect: _run_proc_stderr(ptrs,lens,n) else: run_proc(ptrs,lens,n)
 
 test "thread marker adds no storage or alignment":
  assert(ThreadBound.size==0&&ThreadBound.align==1)

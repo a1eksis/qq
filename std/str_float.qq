@@ -61,6 +61,37 @@ fixed(v f64,places uint,out []byte) str req places<=9&&out.len>=320:
  if sign!=0 { i--; out[i]='-' }
  out[i..] as str
 
+const _PAIRS="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Format a float in decimal or scientific notation into `out` (requires `out.len >= 64`).
+fmt_f64(v f64,out []byte) str req out.len>=64:
+ b=bits(v); neg=(b>>63)!=0; exp=(b>>52)&0x7ff; frac=b&0x000fffffffffffff
+ if exp==0x7ff: return if frac!=0: "NaN" elif neg: "-inf" else: "inf"
+ p=0
+ if neg { out[p]='-'; p++; v=-v }
+ if v==0.0 { out[p]='0'; return out[..p+1] as str }
+ e int=0; sci=v<0.0001||v>=1000000000000000.0
+ if sci:
+  while v>=1e16 { v/=1e16; e+=16 }
+  while v>=10.0 { v/=10.0; e+=1 }
+  while v<1e-16 { v*=1e16; e-=16 }
+  while v<1.0 { v*=10.0; e-=1 }
+ iv=v as uint; f6=((v-(iv as f64))*1000000.0+0.5) as uint
+ if f6>=1000000 { iv++; f6=0; if sci&&iv>=10 { iv=1; e+=1 } }
+ tmp byte[24]; ds=_digits(tmp,iv,1)
+ for k in ds..24 { out[p]=tmp[k]; p++ }
+ if f6>0:
+  a=f6/10000*2; b2=f6/100%100*2; c=f6%100*2
+  d byte[7]=['.',_PAIRS[a],_PAIRS[a+1],_PAIRS[b2],_PAIRS[b2+1],_PAIRS[c],_PAIRS[c+1]]
+  n=7; while d[n-1]=='0': n--
+  for j..n { out[p]=d[j]; p++ }
+ if sci:
+  out[p]='e'; p++
+  if e>=0 { out[p]='+'; p++ } else { out[p]='-'; p++; e=-e }
+  es=_digits(tmp,e as uint,1)
+  for k in es..24 { out[p]=tmp[k]; p++ }
+ out[..p] as str
+
 test "fixed writes to the tail of caller storage":
  out byte[320]; out[315]='!'
  s=fixed(0.125,2,out)

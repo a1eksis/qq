@@ -48,19 +48,83 @@ def run(cmd, cwd=ROOT, env=None, ok_codes=(0,)):
 
 
 def bench(cmd, runs=5, warmup=2, cwd=ROOT, env=None, ok_codes=(0,), stable=True):
-    times = []
-    previous = None
-    for i in range(warmup + runs):
-        start = time.perf_counter_ns()
-        p = run(cmd, cwd, env, ok_codes)
-        elapsed = time.perf_counter_ns() - start
-        if i >= warmup:
-            times.append(elapsed / 1e6)
-        result = (p.returncode, p.stdout if stable else None)
-        if previous is not None and previous != result:
-            raise RuntimeError(f"Inconsistent results for {cmd[0]} on run {i + 1}")
-        previous = result
-    return statistics.median(times), min(times), p
+    return bench_group({0: cmd}, runs, warmup, cwd, env, ok_codes, stable)[0]
+
+
+def round_orders(commands, runs, warmup):
+    """Balance four programs by position and predecessor. Rotate other group sizes.
+
+    >>> from itertools import permutations
+    >>> rows = list(round_orders("ABCD", 12, 1))
+    >>> pairs = set(permutations("ABCD", 2))
+    >>> {(x[-1], y[0]) for x, y in zip(rows, rows[1:])} == pairs
+    True
+    >>> for i in (1, 5, 9):
+    ...     block = rows[i:i+4]
+    ...     assert all(set(col) == set("ABCD") for col in zip(*block))
+    ...     assert {p for row in block for p in zip(row, row[1:])} == pairs
+    """
+    order = tuple(commands)
+    if len(order) != 4:
+        for _ in range(warmup + runs):
+            yield order
+            order = order[1:] + order[:1]
+        return
+
+    # Three four-round blocks also balance transitions between rounds.
+    # Count warmups backwards so measured rounds always start at row zero.
+    a, b, c, d = order
+    rows = (
+        (c, d, a, b), (d, b, c, a), (b, a, d, c), (a, c, b, d),
+        (a, c, d, b), (c, b, a, d), (b, d, c, a), (d, a, b, c),
+        (b, d, a, c), (d, c, b, a), (c, a, d, b), (a, b, c, d),
+    )
+    for i in range(-warmup, runs):
+        yield rows[i % len(rows)]
+
+
+def bench_group(commands, runs=5, warmup=2, cwd=ROOT, env=None, ok_codes=(0,), stable=True):
+    """Check each program against its own previous output."""
+    times = {key: [] for key in commands}
+    last = {}
+    for i, order in enumerate(round_orders(commands, runs, warmup)):
+        for key in order:
+            cmd = commands[key]
+            start = time.perf_counter_ns()
+            p = run(cmd, cwd, env, ok_codes)
+            elapsed = time.perf_counter_ns() - start
+            if i >= warmup:
+                times[key].append(elapsed / 1e6)
+            prev = last.get(key)
+            if prev and (prev.returncode != p.returncode or (stable and prev.stdout != p.stdout)):
+                raise RuntimeError(f"Inconsistent results for {cmd[0]} on run {i + 1}")
+            last[key] = p
+    return {key: (statistics.median(ts), min(ts), last[key]) for key, ts in times.items()}
+
+
+# Keep each implementation accountable even if all the others produce the same wrong answer.
+CHECKSUMS = {
+    "mix_work": "9505040092296301030",
+    "fib_rec": "39088169",
+    "sieve": "664579",
+    "quicksort": "11967800814192682585",
+    "matmul": "34350821377536",
+    "hashmap": "568497743389876",
+    "byte_scan": "3746157612040978584",
+    "par_mix": "7844695718311162781",
+    "par_mix_dyn": "7844695718311162781",
+    "div_mix": "985808928293402039",
+    "iface_disp": "674857985",
+}
+
+
+def bench_kernel(name, binaries, runs=5):
+    expected = CHECKSUMS[name]
+    results = bench_group({key: [exe] for key, exe in binaries.items()}, runs)
+    outputs = {key: p.stdout.strip() for key, (_, _, p) in results.items()}
+    if any(out != expected for out in outputs.values()):
+        raise AssertionError(f"{name}: expected {expected}, got {outputs}")
+    return {key: f"{med:.2f} / {mn:.2f}" for key, (med, mn, _) in results.items()}, expected
 
 
 def peak_rss(cmd, cwd=ROOT, env=None):

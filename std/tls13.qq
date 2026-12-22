@@ -19,14 +19,14 @@ const _MAX_SEQ uint = 0xffff_ffff_ffff_ffff; const STATE_FAILED byte = 255
 const _EMPTY_HASH byte[32] = [0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55]
 const _ZERO32 byte[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 const _TLS13_PFX = "tls13 "
-_u16_be(s str,o uint) uint { if o+2>s.len { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
-_u24_be(s str,o uint) uint { if o+3>s.len { return 0 }; b=s[o..o+3]; if b.len<3 { return 0 }; ((b[0] as uint)<<16)|((b[1] as uint)<<8)|(b[2] as uint) }
+_u16_be(s str,o uint) uint { if o>s.len||s.len-o<2 { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
+_u24_be(s str,o uint) uint { if o>s.len||s.len-o<3 { return 0 }; b=s[o..o+3]; if b.len<3 { return 0 }; ((b[0] as uint)<<16)|((b[1] as uint)<<8)|(b[2] as uint) }
 _pu16(b *str.Buf,v uint) uses alloc { b.push_byte((v>>8)&255); b.push_byte(v&255) }
 _pu24(b *str.Buf,v uint) uses alloc { b.push_byte((v>>16)&255); _pu16(b,v) }
 _hex_to_bytes(hx str,out []byte):
  if hx.len<out.len*2: return
  for i..out.len { k=i*2; if k+1>=hx.len { return }; h=hx[k]; l=hx[k+1]; out[i]=((((if h>='a': h-'a'+10 else: h-'0') as uint)<<4)|((if l>='a': l-'a'+10 else: l-'0') as uint)) as byte }
-/// Handshake message transcript accumulator (RFC 8446 §4.4.1; auto-destroyed by M3b).
+/// Handshake message transcript accumulator (RFC 8446 §4.4.1, auto-destroyed by M3b).
 struct Transcript: buf str.Buf
 /// Starts an empty handshake transcript.
 transcript_new() Transcript: Transcript{buf=str.buf_new()}
@@ -121,7 +121,7 @@ _record_nonce(iv *byte[12],seq uint,out *byte[12]):
  (*out)[10]=(*iv)[10]^((seq>>8) as byte); (*out)[11]=(*iv)[11]^(seq as byte)
 
 /// RFC 8446 §5.2/§5.4 ChaCha20-Poly1305 record encryption with optional `pad_zeros` (`0..255`).
-/// Zero heap allocations; uses zero-copy 4x-SIMD L1-fused `aead.seal_parts`.
+/// Zero heap allocations. Uses zero-copy 4x-SIMD L1-fused `aead.seal_parts`.
 _encrypt_rec_str(st *TrafficState,ctype byte,plaintext str,pad_zeros uint,out_record []byte) uint!badlen|seqovf:
  if st.seq==_MAX_SEQ: fail seqovf
  if ctype==0||plaintext.len>MAX_PLAINTEXT||pad_zeros>255||((ctype==CT_HANDSHAKE||ctype==CT_ALERT)&&plaintext.len==0): fail badlen

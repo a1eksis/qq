@@ -4,6 +4,7 @@ import ast.*; import tok.*; import tys.*
 
 const FORMAT_MISMATCH = "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())"
 const _FMT_CTOR_ERROR = "f-string requires a non-generic, infallible 'str.buf_with_cap(uint) Buf'"
+const FSTR_NONE = 0; const FSTR_GUARD = 1; const FSTR_VIEW = 2; const FSTR_STACK = 3
 
 _is_ascii_alnum(b byte) bool: ('0' <= b <= '9') || ('a' <= b <= 'z') || ('A' <= b <= 'Z')
 _is_id_ch(b byte) bool: _is_ascii_alnum(b) || b == '_'
@@ -250,18 +251,9 @@ _add_calls(sm *Sema, id, f, extra uint):
  sm.tids.push(f); sm.einfo[id].ord_n++
  if extra != NO { sm.tids.push(extra); sm.einfo[id].ord_n++ }
 
-// An argument may borrow a formatted literal for one synchronous direct call.
-// No other parameter may transfer ownership or carry a writable reference.
+// A direct, synchronous call may view a formatted literal until dispatch completes.
+// Soundness is proved by completed summaries (slot_readonly + may_keep_view).
 _plain(sm *Sema, ty uint) bool: ty < sm.tys.len && (sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT)
-_arg_ok(fc *chk.FnCtx, ty uint) bool:
- sm = fc.sm
- if ty == T_STR || _plain(sm, ty): return true
- if ty >= sm.tys.len || sm.tys[ty].kind != K_STRUCT: return false
- st = sm.structs[sm.tys[ty].a]
- for i..st.f_n: if !_plain(sm, sm.sfields[st.f_s+i].ty): return false
- !drop_plan.has_close(fc, ty)
-
-// Allow one optional or error tag. Only scalar results are independent by type.
 _view_result(sm *Sema, ty uint, fallible bool) uint:
  if fallible || ty>=sm.tys.len: ty else: sm.unwrap_opt(ty)
 
@@ -270,13 +262,7 @@ independent_result(sm *Sema, ty uint, fallible bool) bool:
 
 accepts_views(fc *chk.FnCtx, fid uint) bool uses alloc mem io:
  sm = fc.sm; f = sm.fns[fid]
- if f.recv != NO && f.recv >= RECV_ENUM: return false
- // For records the completed summary must exclude this input, even on fallthrough.
- result=_view_result(sm,f.ret,f.fallible)
- if result!=T_VOID && !_plain(sm,result):
-  if f.par_n>63 || result>=sm.tys.len || sm.tys[result].kind!=K_STRUCT: return false
- for i..f.par_n: if !_arg_ok(fc, sm.fparams[f.par_s+i].ty): return false
- true
+ independent_result(sm, f.ret, f.fallible) || f.par_n <= 63
 
 // The temporary ends at dispatch, even when the receiver is a local.
 // Consult completed summaries independently of declaration order.
@@ -318,28 +304,32 @@ sync_write(sm *Sema, s, n uint) bool:
  if !(x.link in "web_set_text","web_set_attr","web_set_style","web_fill_text"): return false
  safety_util.std_short_name(ctx,x.module)=="web"
 
-_reads_string(sm *Sema, fid uint) bool:
- f=&sm.fns[fid]
- if f.recv != NO || f.fallible || f.par_n != 2: return false
- if !(f.name in "index_of_byte","last_index_of_byte"): return false
- if sm.fparams[f.par_s].ty != T_STR || sm.fparams[f.par_s+1].ty != T_U8: return false
- sm.is_opt(f.ret) && sm.unwrap_opt(f.ret) == T_U64 && safety_util.std_short_name(sm.ctx, f.module) == "str"
+std_view_safe(sm *Sema, fi uint) bool:
+ f = sm.fns[fi]; m = safety_util.std_short_name(sm.ctx, f.module)
+ if m.len == 0: return false
+ free = f.recv == NO; sn = if f.recv != NO && f.recv < RECV_ENUM: sm.structs[f.recv].name else: ""
+ if m == "str": return free && (f.name in "index_of_byte","last_index_of_byte","eq_ignore_ascii","find","rfind","_skip_run","count","is_utf8","read_digits8","parse_u64")
+ if m == "io": return free && f.name == "_write_all"
+ if m == "mem": return sn == "Arena" && f.name == "dup"
+ if m == "map": return (free && f.name == "siphash13") || (sn == "StrMap" && (f.name in "get","has","remove")) || (f.recv != NO && f.recv < RECV_ENUM && sm.structs[f.recv].is_mono && sm.structs[f.recv].orig_name == "Map" && (f.name in "get","get_ref","get_mut","has","remove"))
+ if m == "fs": return (free && (f.name in "read_into","read_all","read_lines","list_dir","remove_all","write_atomic","write_atomic_ex","walk_dir","_take_buf_str","_free_raw")) || (sn == "File" && (f.name in "read","write","_read_to"))
+ if m == "net": return sn == "TcpStream" && (f.name in "write","write_all","write_some","write_str")
+ m == "log" && free && (f.name in "debug","info","warn","err")
 
 may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
  if !safety_index.slot_readonly(sc.sum, fid, slot): return true
  sm = sc.sm; fc = sc.fc
  // A raw helper can retain an address outside the typed store model.
- // Follow reference-taking callees, stopping at the known byte copy.
+ // Follow reference-taking callees, stopping at audited read-only stdlib helpers.
  todo = &sc.tmp_u; start = todo.len; i = start
  defer todo.truncate(start)
  todo.push(fid)
  while i < todo.len:
   fi = todo[i]; i++
+  if std_view_safe(sm, fi): continue
   f = &sm.fns[fi]
   if f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
-  if f.has_trust && !f.sole_write:
-   if _reads_string(sm,fi): continue
-   return true
+  if f.has_trust && !f.sole_write: return true
   if fi >= fc.eff_head.len: continue
   edge = fc.eff_head[fi]
   while edge != NO:
@@ -372,12 +362,16 @@ borrow_arg(fc *chk.FnCtx, id uint) bool uses alloc mem io:
   e = ctx.exprs[id]; cf = drop_plan.lookup_close_fn(fc, ty, e.file, e.line, e.col)
   if cf == NO: return false
   fc.record_call(cf); _add_calls(sm, id, cf, NO); sm.einfo[id].r2 = cf
- sm.einfo[id].ty = T_STR; sm.einfo[id].r3 = 1
+ kb byte[128]
+ stack = st.f_n == 3 && st.size == 24 && sm.sfields[st.f_s+2].name == "cap" && sm.sfields[st.f_s+2].off == 16 && sm.sfields[st.f_s+2].ty == T_U64 && sm.const_map.has(pool.key_mi_buf(kb, st.module, "_STACK_SCRATCH", &ctx.sp))
+ sm.einfo[id].ty = T_STR; sm.einfo[id].r3 = if stack: FSTR_STACK else: FSTR_VIEW
  true
 
 _receiver(sm *Sema, ex Expr) bool uses mem:
  ci = sm.einfo[ex.a]
- ci.rk == RK_METHOD && ci.r2 == 0 && drop_plan.pending_cf(sm, sm.ctx.exprs[ex.a].a) != NO
+ if ci.rk != RK_METHOD || ci.r2 != 0: return false
+ rv = sm.ctx.exprs[ex.a].a
+ drop_plan.pending_cf(sm, rv) != NO || (sm.ctx.exprs[rv].kind == EK_FSTR && sm.einfo[rv].r3 >= FSTR_VIEW)
 
 _arg_view(sm *Sema, ex Expr) bool uses mem:
  for i..ex.ival:
@@ -385,30 +379,17 @@ _arg_view(sm *Sema, ex Expr) bool uses mem:
   arg = sm.ctx.exprs[id]
   if arg.kind == EK_ADDROF:
    base = if sm.einfo[arg.a].rk == RK_FIELD: sm.ctx.exprs[arg.a].a else: arg.a
-   if drop_plan.pending_cf(sm, base) != NO: return true
+   if drop_plan.pending_cf(sm, base) != NO || (sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 >= FSTR_VIEW): return true
   if sm.einfo[id].ty != T_STR: continue
   if arg.kind == EK_FSTR || (arg.kind == EK_CALL && _receiver(sm, arg)): return true
  false
 
 has_view(sm *Sema, ex Expr) bool uses mem: _receiver(sm,ex) || _arg_view(sm,ex)
+keep_view_ret(sm *Sema, ex Expr) bool uses mem: _receiver(sm, ex) && sm.fns[sm.einfo[ex.a].r1].ret == T_STR
 
 borrowed_format(sm *Sema, av uint) bool:
  a = sm.ctx.exprs[av]
  a.kind == EK_ADDROF && sm.ctx.exprs[a.a].kind == EK_FSTR
-
-// Guarded borrowed formats and the receiver stay in the caller. Other
-// methods take ownership of their argument temporaries at dispatch.
-finish_call(sm *Sema, ex Expr, base, depth *uint) bool uses mem:
- ci = sm.einfo[ex.a]
- if ci.rk == RK_METHOD && can_fuse_push(sm, ci.r1, ex): return true
- if _arg_view(sm,ex): return true
- if _receiver(sm,ex):
-  // The outer call consumes the view. Keep its receiver guarded until then.
-  if sm.fns[sm.einfo[ex.a].r1].ret == T_STR { *base = *depth; return false }
-  if *depth > *base + 1:
-   for i..ex.ival: if borrowed_format(sm, sm.ctx.cargs[ex.d+i].val): return true
-  *depth = *base+1; return true
- false
 
 // A fresh argument or receiver stays guarded until the call starts. Only
 // inspect explicit f-strings, never a borrowed pointer to an existing owner.
@@ -424,7 +405,8 @@ guard_arg(fc *chk.FnCtx, av, start, end uint) uses alloc mem io:
    e = ctx.exprs[id]; cf = drop_plan.lookup_close_fn(fc, ty, e.file, e.line, e.col)
    if cf == NO: return
    fc.record_call(cf); _add_calls(sm, id, cf, NO); sm.einfo[id].r2 = cf
-  sm.einfo[id].r3 = 1; return
+  if sm.einfo[id].r3 == FSTR_NONE: sm.einfo[id].r3 = FSTR_GUARD
+  return
 
 is_buf_push(sm *Sema, fid uint) bool:
  f = sm.fns[fid]

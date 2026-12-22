@@ -1,4 +1,5 @@
 use crate::ast::{ExprId, FPart};
+use crate::check::FStrMode;
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
 use crate::mir::{Inst, Local, MBinOp};
 use crate::types::{FnId, StructId, Ty, TyId};
@@ -94,22 +95,42 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn lower_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], ty: TyId, close_fn: Option<FnId>, pending: bool) -> Option<Val> {
+    pub(super) fn lower_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], ty: TyId, close_fn: Option<FnId>, mode: FStrMode) -> Option<Val> {
         let ty = if ty == self.c.types.str_ { self.c.fns[buf_new.0 as usize].ret } else { ty };
-        let sret = self.zero_slot(ty);
+        let stack_buf = mode == FStrMode::ViewStack;
+        let sret = if stack_buf {
+            let off = self.alloc_slot(288, 16);
+            let base = self.stack_addr(off);
+            let scratch = self.add_imm(base, 25);
+            let zero = self.const_u64(0);
+            let cap = self.const_u64(256);
+            self.store_scalar(base, scratch, self.c.types.u64_);
+            let la = self.add_imm(base, 8);
+            self.store_scalar(la, zero, self.c.types.u64_);
+            let ca = self.add_imm(base, 16);
+            self.store_scalar(ca, cap, self.c.types.u64_);
+            base
+        } else {
+            self.zero_slot(ty)
+        };
         // A surrounding use binding takes ownership only after every interpolation succeeds.
         let base = self.cleanups.len();
         if let Some(method) = close_fn {
-            self.cleanups.push(Cleanup::Close { var_loc: VarLoc::AddrRef(sret, ty), is_ptr: false, method, flag: None });
+            self.cleanups.push(Cleanup::Close {
+                var_loc: VarLoc::AddrRef(sret, ty), is_ptr: false, method, flag: None,
+                is_guard: mode == FStrMode::ArgGuard, is_stack_buf: stack_buf,
+            });
         }
-        let result = self.fill_fstr(buf_new, part_fns, fparts, sret);
-        if !pending || result.is_none() { self.cleanups.truncate(base); }
+        let result = self.fill_fstr(buf_new, part_fns, fparts, sret, stack_buf);
+        if mode == FStrMode::Owned || result.is_none() { self.cleanups.truncate(base); }
         result
     }
 
-    fn fill_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], sret: Local) -> Option<Val> {
-        let cap = self.const_u64(estimate_fstr_cap(fparts));
-        self.emit(Inst::Call { dst: None, err: None, func: buf_new, args: vec![sret, cap] });
+    fn fill_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], sret: Local, stack_buf: bool) -> Option<Val> {
+        if !stack_buf {
+            let cap = self.const_u64(estimate_fstr_cap(fparts));
+            self.emit(Inst::Call { dst: None, err: None, func: buf_new, args: vec![sret, cap] });
+        }
         for (p, &pfid) in fparts.iter().zip(part_fns.iter()) {
             let base = self.cleanups.len();
             let mut cargs = vec![sret];
@@ -159,7 +180,7 @@ impl Lowerer<'_> {
         if ref_before_eff {
             let p0 = self.c.fns[spec.push_buf.0 as usize].params[0].1;
             let buf_ty = match *self.c.types.get(p0) { Ty::Ptr { inner, .. } => inner, _ => p0 };
-            let Some(tmp) = self.lower_fstr(spec.buf_new, spec.part_fns, spec.fparts, buf_ty, Some(spec.close_fn), false) else { return Val::Void };
+            let Some(tmp) = self.lower_fstr(spec.buf_new, spec.part_fns, spec.fparts, buf_ty, Some(spec.close_fn), FStrMode::Owned) else { return Val::Void };
             let ta = tmp.as_addr();
             self.emit(Inst::Call { dst: None, err: None, func: spec.push_buf, args: vec![recv_ptr, ta] });
             self.emit(Inst::Call { dst: None, err: None, func: spec.close_fn, args: vec![ta] });

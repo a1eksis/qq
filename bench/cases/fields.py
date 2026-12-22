@@ -462,14 +462,14 @@ act(top *Pack, b bool) uses alloc panic:
         "owner_sibling_drop_runtime", "temporal", "run", "pass",
         """mut n=0
 struct Item: id uint
-Item.close() uses mem: n=n*10+id
+Item.close() uses state: n=n*10+id
 struct Pair: a,b Item
-clean(p *Pair) uses mem:
+clean(p *Pair) uses state:
  x=&p.a; y=&p.b
  x.close()
  y.close()
-Pair.close() uses mem: clean(self)
-main() uses mem { p=Pair{Item{1} Item{2}}; p.close(); assert(n==12) }
+Pair.close() uses state: clean(self)
+main() uses state { p=Pair{Item{1} Item{2}}; p.close(); assert(n==12) }
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
 ]

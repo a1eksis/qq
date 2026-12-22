@@ -111,11 +111,11 @@ f2(i I) *uint:
     Case(
         "c5_global_escape_err", "temporal", "check", "err:E122",
         """mut G ?*uint
-save(p *uint) uses mem: G = p
-f1() uses mem:
+save(p *uint) uses state: G = p
+f1() uses state:
  x = 1
  G = &x
-f2() uses mem:
+f2() uses state:
  x = 1
  save(&x)
 """,
@@ -145,7 +145,7 @@ f2(d *uint) *uint:
         """struct S: x uint
 S.get() *uint: &x
 mut GP ?*uint
-S.leak() uses mem: GP = &x
+S.leak() uses state: GP = &x
 struct W: sl []uint
 id(p **uint) **uint: p
 f1() *uint:
@@ -158,7 +158,7 @@ f4(out **uint):
  x = 1
  p = id(out)
  *p = &x
-f5() uses mem:
+f5() uses state:
  s = S{x=1}
  s.leak()
 """,
@@ -281,7 +281,7 @@ E.bad() *uint:
     Case(
         "w28_clos_escape_global_e122_err", "temporal", "check", "err:E122",
         """mut g ?Fn(uint) uint = none
-bad() uses mem:
+bad() uses state:
  x = 42
  g = |y| x + y
 """,
@@ -320,18 +320,19 @@ f() str uses alloc:
         """import std/vec
 struct Box: n uint
 mut G const *Box = trust { 0 as const *Box }
-f() uses alloc:
+f() uses alloc state:
  use v = vec.new<Box>()
  v.push(Box{n=42})
- _ = v.find_by(|p| { trust { G = p }; false })
+ _ = v.find_by(|p| { G = p; false })
 """,
+        allow_extra=("E105",),
         selfhost_strict=True,
     ),
     Case(
         "w50_clos_global_store_direct_e122_err", "temporal", "check", "err:E122",
         """mut G const *uint = trust { 0 as const *uint }
-call_it(p const *uint, cb Fn(const *uint) bool uses mem) bool uses mem: cb(p)
-f() uses mem:
+call_it(p const *uint, cb Fn(const *uint) bool uses state) bool uses state: cb(p)
+f() uses state:
  x = 7
  _ = call_it(&x, |p| { G = p; false })
 """,
@@ -372,7 +373,7 @@ f():
         "w75_vec_slice_defer_glob_e122_err", "temporal", "check", "err:E122",
         """import std/vec
 mut G_SL []uint
-bad(v *vec.Vec<uint>) uses alloc mem:
+bad(v *vec.Vec<uint>) uses alloc state:
  defer { v.close() }
  G_SL = v[0..v.len]
 """,
@@ -414,8 +415,8 @@ f(e *E):
         "web_input_borrow_ends_at_callback", "temporal", "check", "err:E122",
         """import std/web
 mut held str
-save(text str) uses mem: held=text
-main() uses io mem: web.on_text(web.body(),save)
+save(text str) uses state: held=text
+main() uses io state: web.on_text(web.body(),save)
 """,
         selfhost_strict=True,
     ),
@@ -456,8 +457,8 @@ probe(s const *S,x {ref}S): s.forward({args}x)
         f"""struct Row: p ?*uint
 mut saved Row
 take(v *uint,{middle}out *Row): out.p=v
-relay(v *uint) uses mem: take(v,{args[2:]}&saved)
-probe() uses mem {{ x=1; relay(&x) }}
+relay(v *uint) uses state: take(v,{args[2:]}&saved)
+probe() uses state {{ x=1; relay(&x) }}
 """, selfhost_strict=True,
     ))
 

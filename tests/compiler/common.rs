@@ -41,30 +41,10 @@ impl TempDir {
         dir
     }
 
-    pub fn with_handles() -> Self {
-        let dir = Self::with_sync(&format!(
-            "{MINI_SYNC}\nstruct Mutex:\n h uint\nstruct Cond:\n h uint\nstruct Thread:\n h uint\n\
-             struct WaitGroup:\n n uint\nstruct Atomic:\n v uint\nstruct SpinLock:\n state uint\n"
-        ));
-        dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct UdpSocket:\n fd int\nstruct Poller:\n fd int\n");
-        dir.write("std/http.qq", "import std/str\nstruct Req:\n method str\n path str\n raw str.Buf\nstruct Resp:\n status uint\n raw str.Buf\n");
+    pub fn with_handles(extra_sync: &str) -> Self {
+        let dir = Self::with_sync(&format!("{MINI_SYNC}{extra_sync}"));
+        dir.write("std/net.qq", "struct TcpStream: fd int\nstruct TcpListener: fd int\nstruct UdpSocket: fd int\nstruct Poller: fd int\n");
         dir
-    }
-
-    pub fn with_resources() -> Self {
-        let dir = Self::with_sync(&format!(
-            "{MINI_SYNC}\nstruct Mutex:\n h uint\nMutex.lock() uses sync: _ = h\n\
-             struct Cond:\n h uint\nstruct Thread:\n h uint\nstruct WaitGroup:\n mu Mutex\n cv Cond\n n uint\n"
-        ));
-        dir.write("std/net.qq", "struct TcpStream:\n fd int\nstruct TcpListener:\n fd int\nstruct Poller:\n fd int\n");
-        dir.write("std/async.qq", "import std/net\nstruct Runtime:\n poller net.Poller\n");
-        dir.write("std/http.qq", "import std/str\nimport std/vec\nstruct Req:\n method str\n path str\n raw str.Buf\n headers vec.Vec<str>\nstruct Resp:\n status uint\n raw str.Buf\n headers vec.Vec<str>\n");
-        dir.write("std/regex.qq", "import std/vec\nstruct Regex:\n ops vec.Vec<uint>\n");
-        dir
-    }
-
-    pub fn with_mutex() -> Self {
-        Self::with_sync(&format!("{MINI_SYNC}\nstruct Mutex:\n h uint\n"))
     }
 
     // A fresh file name per case would let zero-import lookup load earlier test inputs as peers.
@@ -272,7 +252,7 @@ Buf.close() uses alloc:
    cap = 0
 ";
 
-pub const MINI_SYNC: &str = "\
+const MINI_SYNC: &str = "\
 struct Chan<T>:
  buf *T
  cap uint
@@ -287,6 +267,10 @@ Chan<T>.close() uses alloc sync:
   if (buf as uint) != 0:
    free(buf)
    buf = 0 as *T
+
+struct Mutex: h uint
+struct Cond: h uint
+struct Thread: h uint
 ";
 
 pub const MINI_MATH: &str = "\

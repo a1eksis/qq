@@ -2,21 +2,30 @@
 import ast.*
 import view_expr.*
 
-_available(use v *View,name str) bool:
- with tree
- if v.known(name)||v.field(name): return false
- for d in decls:
-  if d.name==name&&d.kind!=DK_TEST&&(d.kind!=DK_FN||fndecls[d.a].recv.len==0): return false
- for m in imports: if m.kind==IK_ALL||import_alias(m)==name: return false
- for item in imp_items: if item.name==name: return false
- true
+// Python needs global before a read, even when the write is inside a branch.
+rebind(use v *View,pos,row,mark uint) uses alloc:
+ view_layout.flush(v)
+ body=Buf{};body.push(out.as_str()[pos..]);out.truncate(pos)
+ out.push_byte('\n')
+ for _..depth: out.push("    ")
+ out.push("global ")
+ for i in mark..py_writes.len:
+  name=py_writes[i]
+  if has_name(py_writes[mark..i],name): continue
+  if i>mark: out.push(", ")
+  v.py_name(name)
+ delta=out.len-pos;out.push(body.as_str());row_start+=delta
+ lines.push(0)
+ mem.copy_within(lines.as_slice(),row,row-1,lines.len-row)
+ i=sites.len
+ while i>0&&sites[i-1].view>=pos {i--;sites[i].view+=delta}
 
 assertion(use v *View,e Expr) bool uses alloc:
  with tree
  callee=exprs[e.a]
  if callee.kind!=EK_IDENT||callee.s!="assert"||e.c!=0||tree.explicit_args(&e)!=1: return false
  arg=cargs[e.d];cond=exprs[arg.val]
- if arg.has_name||(cond.kind==EK_STRUCT&&cond.a==NO)||!_available(v,"assert"): return false
+ if arg.has_name||(cond.kind==EK_STRUCT&&cond.a==NO)||!v.available("assert"): return false
  // Link the original spelling even though Python uses a statement here.
  if pos=suggest.name_start(tree,callee): sites.push(Site{out.len pos callee.s.len})
  v.put("assert ")
@@ -33,8 +42,8 @@ negated(use v *View,id,outer uint) bool uses alloc:
 
 extremum(use v *View,b IfData) bool uses alloc:
  with tree
- op=min_max(v,b)
- if op.len==0||!_available(v,op[..op.len-1]): return false
+ op=view_lit.min_max(v,b)
+ if op.len==0||!v.available(op[..op.len-1]): return false
  if stmts[ids[b.th_s]].line!=seen||stmts[ids[b.eb_s]].line!=seen: return false
  c=exprs[b.cond]
  if !v.integer_pair(c): return false

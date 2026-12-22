@@ -63,6 +63,7 @@ impl Checker<'_> {
             match arena.get_stmt(sid).0 {
                 Stmt::Expr(e) => self.defer_call(arena, *e, sum, |ce| visit(ce, inner)),
                 Stmt::DeclVar { name, .. } | Stmt::UseBind { name, .. } => inner.push(name),
+                Stmt::Unpack { names, shadow: true, .. } => inner.extend(names.iter().filter(|n| *n != "_").map(String::as_str)),
                 Stmt::If { cond_bind, then_body, elifs, else_body, .. } => {
                     inner.extend(cond_bind.as_deref()); nested(then_body, inner);
                     for (bind, _, b) in elifs { inner.extend(bind.as_deref()); nested(b, inner); }

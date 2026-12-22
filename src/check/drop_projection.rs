@@ -75,11 +75,28 @@ impl Checker<'_> {
     }
 
     // A public standard builder returns its buffer by value, even across branches.
-    fn buf_result(&self, fid: FnId, sid: StructId) -> bool {
+    fn buf_result(&self, fid: FnId, sid: StructId, receiver: Option<StructId>) -> bool {
         let f = &self.fns[fid.0 as usize];
-        f.recv.is_none() && f.recv_enum.is_none() && !f.is_private && self.modules[f.module].is_std
-            && self.is_str_buf(sid) && f.params.iter().all(|&(_, t, _)| t == self.types.str_
-                || matches!(self.types.get(self.types.unwrap_opts(t)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }))
+        f.recv == receiver && f.recv_enum.is_none() && !f.is_private && self.modules[f.module].is_std
+            && self.is_str_buf(sid) && f.params.iter().all(|&(_, t, _)| t == self.types.str_ || self.independent_scalar(t))
+    }
+
+    // A numeric handle can still own storage. Only accept a read-only formatter
+    // on a copyable numeric record in its defining standard module.
+    fn fresh_buf_method(&self, sum: &SafetySummaries, id: ExprId) -> bool {
+        let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&id) else { return false };
+        let i = func.0 as usize;
+        let f = &self.fns[i];
+        let ty = self.expr_ty[recv.0 as usize];
+        if ty == NO_TY || f.ret == NO_TY || f.ret != self.expr_ty[id.0 as usize] { return false; }
+        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
+        let Some((buf, false, _)) = self.vec_buf_elem(f.ret) else { return false };
+        let effects = f.declared_effects.0 | f.inferred_effects.0;
+        f.params.is_empty() && !f.fallible && !f.has_trust && !f.has_arena_trust
+            && effects & Effects::ENFORCED.0 == Effects::ALLOC.0
+            && f.module == self.types.structs[sid.0 as usize].module && self.buf_result(func, buf, Some(sid))
+            && self.numeric_element(ty, true) && !sum.is_move_ty(&self.types, ty) && !sum.has_ar[sid.0 as usize]
+            && Self::slot_readonly(sum, func, 0) && (sum.fn_arena_mut[i] | sum.fn_backing_mut[i]) & 1 == 0
     }
 
     // A copied handle can contain no references at all, so an empty borrow
@@ -124,7 +141,7 @@ impl Checker<'_> {
     fn fresh_storage(&self, arena: &Arena, f: FnId) -> bool {
         let fi = f.0 as usize;
         let Some((sid, false, _)) = self.vec_buf_elem(self.fns[fi].ret) else { return false };
-        if self.buf_result(f, sid) || self.storage_constructor(sid, f) { return true; }
+        if self.buf_result(f, sid, None) || self.storage_constructor(sid, f) { return true; }
         let [prefix @ .., last] = self.fn_bodies[fi].4.as_slice() else { return false };
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *arena.get_stmt(*last).0 else { return false };
         let init = match prefix {
@@ -260,20 +277,22 @@ impl Checker<'_> {
         self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
     }
 
-    // A view may borrow a temporary until a synchronous outer call finishes.
+    // A view may borrow a temporary until a synchronous consumer finishes.
     pub(super) fn plan_arg_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, call: ExprId, ai: usize, arg: ExprId) {
+        if self.expr_ty[arg.0 as usize] != self.types.str_
+            || !matches!(arena.get_expr(arg).0, Expr::Call { args, .. } if args.is_empty()) { return; }
         let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&arg) else { return };
         if sc.auto.caller.is_none() || self.fns[func.0 as usize].fallible
-            || !matches!(arena.get_expr(arg).0, Expr::Call { args, .. } if args.is_empty())
             || !sum.is_owning_expr(&self.types, &self.expr_ty, recv)
-            || !self.fresh_base(arena, recv, self.scalar_storage(recv))
             || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0) { return; }
+        if !self.fresh_base(arena, recv, self.scalar_storage(recv)) && !self.fresh_buf_method(sum, recv) { return; }
         match self.expr_res.get(&call) {
             Some(&ExprRes::Fn(f) | &ExprRes::MethodCall { func: f, .. }) => {
                 let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
                 if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
             }
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PrintStr | RuntimeFn::EprintStr))) => {}
+            None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. }) => {}
             Some(ExprRes::FStr { parts, .. }) => {
                 let push = &self.fns[parts[ai].0 as usize];
                 if push.name != "push" || !push.recv.is_some_and(|sid| self.is_str_buf(sid)) { return; }

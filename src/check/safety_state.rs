@@ -1,6 +1,6 @@
 use super::{collect::Checker, fx::*};
 use super::safety_sum::SafetySummaries;
-use super::safety_util::{contains_mut_ptr, has_nonnull_default};
+use super::safety_util::contains_mut_ptr;
 use super::*;
 
 // A bare place statement reads its source. An explicit _= consumes it.
@@ -325,7 +325,7 @@ impl Checker<'_> {
             self.index_slot(arena, target, sc, st, false).map(|s| s.1)
         } else if sc.iter_owners.is_empty() { None } else {
             self.index_slot(arena, indexed.unwrap_or(target), sc, st, true).map(|s| s.1)
-                .or_else(|| if assignment { self.scalar_write_slot(arena, target) } else { self.iter_forward(arena, sc, Some(target), key) })
+                .or_else(|| if assignment { self.scalar_write_slot(arena, target) } else { self.iter_forward(arena, sum, sc, Some(target), key) })
         };
         if !st.fields.is_empty() || st.param_views != 0 {
             let field = self.write_slot(arena, target, indexed, sum, sc, st);
@@ -378,6 +378,7 @@ impl Checker<'_> {
                         let guard = if direct || !sc.auto.guard_views.is_empty() && self.guard_update(sc, sum, target, key) {
                             Self::write_guard(sc, st, v)
                         } else { None };
+                        let views = views || derefed && !st.inherited.is_empty() && self.row_storage(sum, target);
                         self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), projection, views), guard, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
@@ -399,7 +400,13 @@ impl Checker<'_> {
                 _ => {
                     st.invalidate_param_views(None, Some(span));
                     let guard = if assignment || self.guard_update(sc, sum, target, key) { self.guard_receiver(sc, target) } else { self.offset_local(arena, sc, target, via) };
-                    for o in self.expr_owners(arena, target, sum, sc, st).0 { self.invalidate_owner(sc, st, o, guard, key, span); }
+                    if let Some(root) = self.returned_storage(arena, sum, target, sc) {
+                        self.invalidate_owner(sc, st, root, guard, key, span);
+                    } else {
+                        for o in self.expr_owners(arena, target, sum, sc, st).0 {
+                            self.invalidate_owner(sc, st, o, guard, key, span);
+                        }
+                    }
                     return;
                 }
             }
@@ -480,21 +487,5 @@ impl Checker<'_> {
         let mut gs = FxSet::default();
         self.expr_globals(arena, val, sc, st, &mut gs);
         set_opt_map(&mut st.glob_alias, vid, gs);
-    }
-
-    pub(super) fn check_struct_lit_init(&mut self, sid: StructId, ty: TyId, fields: &[LitField], span: Span, sc: &SCtx) {
-        if sc.in_trust || sc.fn_has_mem || self.vec_buf_elem(ty).is_some() { return; }
-        let si = &self.types.structs[sid.0 as usize];
-        let mut init = vec![false; si.fields.len()];
-        for (i, lf) in fields.iter().enumerate() {
-            if let Some(fnm) = &lf.name { if let Some(k) = si.field_index(fnm) { init[k] = true; } } else if i < init.len() { init[i] = true; }
-        }
-        let sname = si.name.clone();
-        let flds: Vec<(String, TyId)> = si.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
-        for (k, (fnm, fty)) in flds.into_iter().enumerate() {
-            if !init[k] && has_nonnull_default(&self.types, self.mod_meta(), fty, &mut Vec::new()) {
-                self.diags.error("E133", span, format!("struct literal '{sname}' omits non-null field '{fnm}'"));
-            }
-        }
     }
 }

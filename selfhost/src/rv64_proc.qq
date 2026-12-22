@@ -1,0 +1,101 @@
+/// Linux process launch with an explicit argument vector and no shell.
+import rv_common.*
+import rv64_rt: retry, syscall
+import linux_abi.*
+
+// Append T2 nonempty bytes from T1, advancing T0 to the next free byte.
+_copy(a *Asm):
+ lp = a.pos(); a.lbu(T3, T1, 0); a.sb(T3, T0, 0)
+ a.addi(T1, T1, 1); a.addi(T0, T0, 1); a.addi(T2, T2, -1); a.b_pos(BR_NE, T2, ZERO, lp)
+
+// One allocation for argv, its null sentinel and the NUL-terminated arguments.
+_argv(a *Asm, alloc_pos uint) uint:
+ empty = a.b_fwd(BR_EQ, A2, ZERO)
+ a.srli(T0, A2, 59); huge = a.b_fwd(BR_NE, T0, ZERO)
+ a.mv(S1, A0); a.mv(S2, A1); a.slli(S3, A2, 3)
+ a.add(A0, S3, A2); a.addi(A0, A0, 8)
+ a.mv(T0, S2); a.add(T1, S2, S3)
+ measure = a.pos(); a.ld(T2, T0, 0); negative = a.b_fwd(BR_LT, T2, ZERO)
+ a.add(A0, A0, T2); overflow = a.b_fwd(BR_LT, A0, ZERO)
+ a.addi(T0, T0, 8); a.b_pos(BR_NE, T0, T1, measure)
+ a.call_pos(alloc_pos); a.mv(T4, A0); a.add(T0, A0, S3)
+ a.sd(ZERO, T0, 0); a.addi(T0, T0, 8); a.add(S3, S1, S3)
+ fill = a.pos(); a.sd(T0, T4, 0); a.ld(T1, S1, 0); a.ld(T2, S2, 0)
+ zero = a.b_fwd(BR_EQ, T2, ZERO); _copy(a); a.patch_j_here(zero)
+ a.sb(ZERO, T0, 0); a.addi(T0, T0, 1); a.addi(T4, T4, 8)
+ a.addi(S1, S1, 8); a.addi(S2, S2, 8); a.b_pos(BR_NE, S1, S3, fill)
+ a.mv(S1, A0); good = a.j_fwd()
+ a.patch_j_here(empty); a.patch_j_here(huge); a.patch_j_here(negative); a.patch_j_here(overflow)
+ invalid = a.j_fwd(); a.patch_j_here(good); invalid
+
+// A slash bypasses PATH. Otherwise S4 scans the components, including empty ones.
+_search(a *Asm, ro *Buf, argc_off, env_pos uint):
+ a.ld(S2, S1, 0); a.mv(S3, S2); a.li(S4, 0); a.li(T1, '/' as uint)
+ name = a.pos(); a.lbu(T0, S3, 0); a.addi(S3, S3, 1)
+ direct = a.b_fwd(BR_EQ, T0, T1); a.b_pos(BR_NE, T0, ZERO, name)
+ a.sub(S3, S3, S2); a.li(T0, 1); empty = a.b_fwd(BR_EQ, S3, T0)
+ emit_ro_addr(a, A0, ro.len); ro.push("PATH"); a.li(A1, 4); a.call_pos(env_pos)
+ a.mv(S4, A0); found = a.b_fwd(BR_NE, S4, ZERO)
+ emit_ro_addr(a, S4, ro.len); ro.push("/bin:/usr/bin\x00"); a.patch_j_here(found)
+ a.add_imm(SP, SP, -4096)
+ component = a.pos(); a.mv(T1, S4); a.li(T2, ':' as uint)
+ scan = a.pos(); a.lbu(T3, S4, 0); colon = a.b_fwd(BR_EQ, T3, T2)
+ end = a.b_fwd(BR_EQ, T3, ZERO); a.addi(S4, S4, 1); a.j_pos(scan)
+ a.patch_j_here(colon); a.patch_j_here(end)
+ a.sub(T2, S4, T1); current = a.b_fwd(BR_EQ, T2, ZERO)
+ a.add(T3, T2, S3); a.li(T0, 4096); long_dir = a.b_fwd(BR_GEU, T3, T0)
+ a.mv(T0, SP); _copy(a); a.li(T3, '/' as uint); a.sb(T3, T0, 0); a.addi(T0, T0, 1)
+ a.mv(T1, S2); a.mv(T2, S3); _copy(a); a.mv(A0, SP); ready = a.j_fwd()
+ a.patch_j_here(direct); a.patch_j_here(current); a.mv(A0, S2)
+ a.patch_j_here(ready); a.mv(A1, S1)
+ // Pass the initial stack's envp, immediately after argv[argc].
+ emit_glob_addr(a, T0, argc_off); a.ld(T1, T0, 0); a.ld(A2, T0, 8)
+ a.slli(T1, T1, 3); a.add(A2, A2, T1); a.addi(A2, A2, 8)
+ syscall(a, SYS_EXECVE); explicit = a.b_fwd(BR_EQ, S4, ZERO)
+ a.li(T0, -2 as uint); missing = a.b_fwd(BR_EQ, A0, T0)
+ a.li(T0, -13 as uint); denied = a.b_fwd(BR_EQ, A0, T0)
+ a.li(T0, -20 as uint); stop = a.b_fwd(BR_NE, A0, T0)
+ a.patch_j_here(long_dir); a.patch_j_here(missing); a.patch_j_here(denied)
+ a.lbu(T0, S4, 0); a.addi(S4, S4, 1); a.b_pos(BR_NE, T0, ZERO, component)
+ a.patch_j_here(stop); a.add_imm(SP, SP, 4096)
+ a.patch_j_here(explicit); a.patch_j_here(empty)
+
+_close(a *Asm, off int) { a.lw(A0, SP, off); syscall(a, SYS_CLOSE) }
+
+_child(a *Asm, ro *Buf, argc_off, env_pos uint):
+ a.lbu(T0, SP, 8); plain = a.b_fwd(BR_EQ, T0, ZERO)
+ // If a standard fd was closed, move the launch pipe clear of dup3(2, 1, 0).
+ _close(a, 0); a.lw(A0, SP, 4); a.li(T0, 2); safe = a.b_fwd(BR_LTU, T0, A0)
+ a.li(A1, F_DUPFD_CLOEXEC); a.li(A2, 3); retry(a, SYS_FCNTL)
+ move_err = a.b_fwd(BR_LT, A0, ZERO)
+ a.mv(S2, A0); _close(a, 4); a.sw(S2, SP, 4)
+ a.patch_j_here(safe); a.li(A0, 2); a.li(A1, 1); a.li(A2, 0); retry(a, SYS_DUP3)
+ dup_err = a.b_fwd(BR_LT, A0, ZERO)
+ a.patch_j_here(plain); _search(a, ro, argc_off, env_pos)
+ a.patch_j_here(move_err); a.patch_j_here(dup_err)
+ a.lw(A0, SP, 4); a.mv(A1, SP); a.li(A2, 1); retry(a, SYS_WRITE)
+ a.li(A0, 127); syscall(a, SYS_EXIT_GROUP); a.ebreak()
+
+// S1 holds argv. The 16 local bytes hold pipe fds, then redirect flag / wait status.
+// Only a failed exec writes to the pipe, so a real exit 127 stays distinguishable.
+pkg emit_run(a *Asm, ro *Buf, argc_off, env_pos, alloc_pos, free_pos uint) uses alloc:
+ a.sb(A3, SP, 8); invalid = _argv(a, alloc_pos)
+ a.mv(A0, SP); a.li(A1, O_CLOEXEC); syscall(a, SYS_PIPE2)
+ no_pipe = a.b_fwd(BR_NE, A0, ZERO)
+ // clone with SIGCHLD alone is fork on Linux RV64. The child inherits a copy of SP.
+ a.li(A0, SIGCHLD); a.li(A1, 0); a.li(A2, 0); a.li(A3, 0); a.li(A4, 0)
+ syscall(a, SYS_CLONE); parent = a.b_fwd(BR_NE, A0, ZERO)
+ _child(a, ro, argc_off, env_pos)
+ a.patch_j_here(parent); a.mv(S2, A0); _close(a, 4)
+ no_pid = a.b_fwd(BR_LT, S2, ZERO)
+ a.lw(A0, SP, 0); a.addi(A1, SP, 8); a.li(A2, 1); retry(a, SYS_READ)
+ a.mv(S3, A0); _close(a, 0)
+ a.mv(A0, S2); a.addi(A1, SP, 8); a.li(A2, 0); a.li(A3, 0); retry(a, SYS_WAIT4)
+ no_child = a.b_fwd(BR_NE, A0, S2); not_run = a.b_fwd(BR_NE, S3, ZERO)
+ a.lw(S2, SP, 8); a.andi(T0, S2, 127); signal = a.b_fwd(BR_NE, T0, ZERO)
+ a.srli(S2, S2, 8); a.andi(S2, S2, 255); done = a.j_fwd()
+ a.patch_j_here(no_pid); _close(a, 0)
+ a.patch_j_here(no_pipe); a.patch_j_here(no_child); a.patch_j_here(not_run); a.patch_j_here(signal)
+ a.li(S2, -1 as uint)
+ a.patch_j_here(done); a.mv(A0, S1); a.call_pos(free_pos); a.mv(A0, S2); finish = a.j_fwd()
+ a.patch_j_here(invalid); a.li(A0, -1 as uint); a.patch_j_here(finish)

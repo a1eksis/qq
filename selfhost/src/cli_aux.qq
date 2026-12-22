@@ -5,7 +5,7 @@ import pool.*
 qq_version() str: "0.8.10"
 
 /// Returns an unpredictable unused temporary file path inside `os.temp_dir()`.
-tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem:
+tmp_path(sp *Pool, tag str, ext str) str uses io alloc mem state:
  d = os.temp_dir()
  prefix = if d.len > 0 && (d[d.len-1] == '/' || (d[d.len-1] == '\\' && source_path.on_windows())): "qq_" else: "/qq_"
  for _t..64:
@@ -99,9 +99,8 @@ close_ctx_srcs(ctx *ast.Ctx) uses alloc mem:
  ctx.close()
 
 valid_output(out str, k int) bool uses io:
- if k == fs.PK_FILE || k == fs.PK_MISSING: return true
- io.eprint(if k == fs.PK_LINK: "qq: refusing to write symlink: " else: "qq: not a regular file: ")
- io.eprintln(out)
+ if k in fs.PK_FILE, fs.PK_MISSING, fs.PK_LINK: return true
+ io.eprint("qq: not a regular file: "); io.eprintln(out)
  false
 
 write_file_out(out str, data str, exec_bit bool) bool uses io alloc:
@@ -109,7 +108,7 @@ write_file_out(out str, data str, exec_bit bool) bool uses io alloc:
  if !valid_output(out, k): return false
  // Without stat mode bits, keep replacements private until explicitly made executable.
  mode = if k == fs.PK_FILE: 0o600 else: 0o644
- fs.write_atomic_ex(out, data, mode, exec_bit) !_ { io.eprint("qq: write failed: "); io.eprintln(out); return false }
+ fs.write_atomic_ex(out, data, mode, exec_bit, true) !_ { io.eprint("qq: write failed: "); io.eprintln(out); return false }
  true
 
 write_buf_out(out str, ok bool, err str, b const *Buf, exec_bit bool) bool uses io alloc:
@@ -143,7 +142,7 @@ _write_atomic(sp *Pool, dst str, data str) bool uses io alloc mem:
  io.eprint("qq fmt: write failed: "); io.eprintln(dst)
  false
 
-cmd_fmt(st, n uint) int uses io alloc mem:
+cmd_fmt(st, n uint) int uses io alloc mem state:
  mode = fmt.FM_CANON
  chk_only = false; write_back = false
  use files=vec.new<str>()
@@ -166,7 +165,7 @@ cmd_fmt(st, n uint) int uses io alloc mem:
  for fp in files:
   fs.read_into(fp,&input) !_ { io.eprint("qq fmt: read failed: "); io.eprintln(fp); fail_n++; continue }
   raw=input.as_str()
-  use ob=fmt.format_src(raw,mode); out=ob.as_str()
+  use ob=fmt.format_file(raw,mode); out=ob.as_str()
   changed = out != raw
   if chk_only { if changed { io.println(fp); diff_n++ } }
   elif write_back { if changed && !_write_atomic(&sp, fp, out): fail_n++ }

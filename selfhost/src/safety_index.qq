@@ -195,8 +195,8 @@ retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) u
 store_pointees(sc *SCtx,st *State,actual,root uint) Vec<uint> uses alloc:
  sm=sc.sm; out=vec.new<uint>()
  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]; k=sm.ctx.exprs[ptr].kind
- if ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return out
- if ei.rk==RK_LOCAL || k==EK_DEREF || (root==NO && k==EK_ADDROF):
+ if ei.ty==NO || !safety_flags.is_writable_ptr(sm,ei.ty): return out
+ if ei.rk==RK_LOCAL || (k in EK_DEREF,EK_INDEX) || (root==NO && k==EK_ADDROF):
   use values=safety_pointer.pointer_values(sc,st,ptr)
   for p in values:
    if root!=NO || p.base>=sc.is_param.len || sc.is_param[p.base]==0: safety_util.push_u_uniq(&out,p.base)
@@ -245,7 +245,7 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
    ty=safety_alias.param_type(sm,call.a,dst-1)
    if ty==NO: continue
    t=sm.tys[ty]
-   if !((t.kind in K_SLICE,K_PTR) && !t.flag) || !safety_util.can_store_escape(sm,ty):
+   if !(t.kind in K_SLICE,K_PTR) || !safety_util.can_store_escape(sm,ty):
     if safety_pointee.is_wrapper_target(sm,ty):
      target=ctx.cargs[call.d+i].val
      for j..count:
@@ -259,11 +259,13 @@ indirect_stores(sc *SCtx,st *State,id,idx,recv,om uint) uses alloc mem io:
   root=local_root_vid(sm,place)
   use through=vec.new<uint>()
   store_targets(sc,st,base,root,om+i,&through)
+  wrap_pl=safety_pointee.is_wrapper_target(sm,sm.einfo[place].ty) || (through.len>0 && sm.einfo[target].ty!=NO && sm.is_ptr(sm.einfo[target].ty) && safety_pointee.is_writable_field(sm,sm.tys[sm.einfo[target].ty].a))
   for j..count:
    src=if j==n: 0 else: safety_util.arg_to_param(sm,id,j)+1
    if src==dst || (src<limit && dst<limit && !sc.sum.indirect.contains(idx,dst,src)): continue
    arg=if j==n: recv else: ctx.cargs[call.d+j].val
    retain_store(sc,st,id,place,root,arg,om+j,&through)
+   if wrap_pl: safety_pointee.retain_wrapper(sc,st,place,om+j)
   mark_retained(st,root,&through)
 
 taint_assign_escape(sc *SCtx, st *State, target, val uint) uses alloc mem io:
@@ -298,7 +300,7 @@ taint_local_targets(sc *SCtx, st *State, target uint) uses alloc:
 _can_recv_esc(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
- if (k == K_PTR && !t.flag) || k == K_IFACE || k == K_CLOSURE: return true
+ if (k == K_PTR && (!t.flag || safety_flags.has_interior_mut(sm, t.a))) || k == K_IFACE || k == K_CLOSURE: return true
  if k == K_SLICE: return safety_util.is_escape_ty0(sm, t.a)
  if k == K_OPT || k == K_ARRAY: return _can_recv_esc(sm, t.a, seen)
  if k == K_STRUCT:

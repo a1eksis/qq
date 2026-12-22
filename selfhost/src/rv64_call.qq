@@ -13,7 +13,7 @@ emit_call(g *RGen, eid uint, ex Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst)
- if g.clean.len > cb && fstr.finish_call(g.sm, ex, &cb, &g.clean.len) { emit_index_drop(g, cb, ei.fallible) } else { g.clean.len = cb }
+ if g.clean.len > cb && compact_guards(g, cb) && !fstr.keep_view_ret(g.sm, ex): emit_index_drop(g, cb, ei.fallible)
  emit_expr_acts(g, eid)
 
 _uses_arg_reg(g *RGen, eid uint) bool:
@@ -185,10 +185,27 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
  if bid == BI_OPEN_FD:
   ss = _ev_slot(g, ex, 0, T_STR); fs_ = _ev_slot(g, ex, 1, T_U64); ms = _ev_slot(g, ex, 2, T_U64)
   ld_w_fp(g, T0, ss); ld_fat_pair(&g.a, A0, A1, T0); ld_w_fp(g, A2, fs_); ld_w_fp(g, A3, ms); call_rt(g, RT_OPEN_FD); return
- if bid == BI_WRITE_FD || bid == BI_READ_FD:
-  a0 = _ev_slot(g, ex, 0, T_U64); a1 = _ev_slot(g, ex, 1, NO); _ev(g, ex, 2, T_U64)
-  g.a.mv(A2, A0); ld_w_fp(g, A0, a0); ld_w_fp(g, A1, a1); call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD else: RT_READ_FD); return
+ if bid == BI_WRITE_FD || bid == BI_READ_FD || (bid == BI_RUN_PROC && !g.is_raw):
+  a0 = _ev_slot(g, ex, 0, if bid == BI_RUN_PROC: NO else: T_U64); a1 = _ev_slot(g, ex, 1, NO); _ev(g, ex, 2, T_U64)
+  g.a.mv(A2, A0); ld_w_fp(g, A0, a0); ld_w_fp(g, A1, a1)
+  if bid == BI_RUN_PROC: g.a.li(A3, 0)
+  call_rt(g, if bid == BI_WRITE_FD: RT_WRITE_FD elif bid == BI_READ_FD: RT_READ_FD else: RT_RUN_PROC); return
  if !g.is_raw:
+  if bid == BI_TCP_LISTEN || bid == BI_TCP_CONN:
+   host = alloc_tmp_ty(g, T_STR); rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, T_STR, host)
+   port = _ev_slot(g, ex, 1, T_U64)
+   if ex.ival >= 3: _ev(g, ex, 2, T_BOOL) // Linux always connects eagerly.
+   if ex.ival == 4 { _ev(g, ex, 3, T_I64); g.a.mv(A3, A0) }
+   ld_w_fp(g, A0, host); ld_w_fp(g, A1, host - 8); ld_w_fp(g, A2, port)
+   call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN elif ex.ival == 4: RT_TCP_TIMED else: RT_TCP_CONN); return
+  if bid == BI_TCP_ACCEPT || bid == BI_TCP_PORT:
+   _rt1(g, ex, T_I64, if bid == BI_TCP_ACCEPT: RT_TCP_ACCEPT else: RT_TCP_PORT); return
+  if bid == BI_FD_NB || bid == BI_POLL:
+   slots uint[5]
+   for i..ex.ival:
+    ty = if bid == BI_FD_NB: (if i == 0: T_I64 else: T_BOOL) elif i == 4: T_I64 elif i == 3: T_U64 else: NO
+    slots[i] = _ev_slot(g, ex, i, ty)
+   dispatch_slots(g, slots[..ex.ival], false, 0, FX_RT, if bid == BI_FD_NB: RT_FD_NB else: RT_POLL); return
   if bid == BI_MU_NEW || bid == BI_CV_NEW { call_rt(g, if bid == BI_MU_NEW: RT_MU_NEW else: RT_CV_NEW); return }
   if bid in BI_TH_JOIN,BI_MU_FREE,BI_MU_LOCK,BI_MU_UNLOCK,BI_CV_FREE,BI_CV_SIG,BI_CV_BCAST:
    rt = if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG else: RT_CV_BCAST

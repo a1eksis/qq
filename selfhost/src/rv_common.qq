@@ -2,7 +2,7 @@
 /// local scanner, frame/slot/memory/copy/drop/loop helpers, and shared ISA sequences.
 
 import ast.*; import tys.*
-import a64_asm: put32
+import std/bytes
 
 // Integer & floating-point registers (RISC-V ABI)
 ZERO = 0; RA = 1; SP = 2; GP = 3; TP = 4; T0 = 5; T1 = 6; T2 = 7; FP = 8; S1 = 9
@@ -24,7 +24,7 @@ RvOut.close() uses alloc: data.close()
 err_out(msg str) RvOut: RvOut{ok=false err=msg data=str.buf_new()}
 
 struct Fixup: kind, idx, a, b uint, tail bool
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
+struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 
 struct Asm:
@@ -38,7 +38,7 @@ struct RGen:
  saved_regs uint[12]
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, self_reg, sret_reg, n_saved, max_saved, tcur, tmax, tpin, fn_nodes, epilog_n, empty_ro, tco_pos, tco_acc_reg uint
  has_trap, release, unchecked, is_raw, is_leaf, frameless, used_fp bool; err str
- clean Vec<Cleanup>; loops Vec<LoopCtx>; elid Vec<bool>
+ clean Vec<Cleanup>; loops Vec<LoopCtx>; elid Vec<bool>; con verify_contract.ConElid
 
 // --- Base instruction format encoders & unified Asm ---
 asm_new(rv64 bool, wcap uint) Asm uses alloc { fc = wcap >> 3; Asm{words=vec.with_cap<word>(wcap) fixups=vec.with_cap<Fixup>(if fc < 128: 128 else: fc) =rv64} }
@@ -200,14 +200,14 @@ emit_crc32_sw(a *Asm) uint uses alloc:
 
 emit_raw_bytes(a *Asm, ro *Buf, glob_off, data_sz uint) Buf uses alloc mem:
  tot = glob_off + data_sz; out = str.buf_with_cap(tot)
- for w in a.words: put32(&out, w as uint)
+ out.push(bytes.u32_le_view(a.words[..]))
  if ro.len > 0: out.push(ro.as_str())
  if out.len < tot { memzero((out.ptr as uint + out.len) as *byte, tot - out.len); out.len = tot }
  out
 
 // --- Shared RGen init, predicates, layout & local variable scanner ---
 init_gen(sm *Sema, rv64, release, is_raw, unchecked bool) RGen uses alloc:
- RGen{=sm a=asm_new(rv64, if rv64: 4096 else: 1024) ro=str.buf_with_cap(if rv64: 4096 else: 512) ro_map=map.str_new() glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.zeros<uint>(sm.fns.len) fn_fxs=vec.zeros<uint>(sm.fns.len) fn_fxe=vec.zeros<uint>(sm.fns.len) fn_inl=vec.zeros<byte>(sm.fns.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len) cur_fn=NO empty_ro=NO tco_pos=NO =release =unchecked =is_raw err="" loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() loc_nopin=vec.new<byte>() sc_s=vec.new<uint>() sc_e=vec.new<uint>() sc_cpts=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() brks=vec.new<uint>() cnts=vec.new<uint>() elid=vec.new<bool>()}
+ RGen{=sm a=asm_new(rv64, if rv64: 4096 else: 1024) ro=str.buf_with_cap(if rv64: 4096 else: 512) ro_map=map.str_new() glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.zeros<uint>(sm.fns.len) fn_fxs=vec.zeros<uint>(sm.fns.len) fn_fxe=vec.zeros<uint>(sm.fns.len) fn_inl=vec.zeros<byte>(sm.fns.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len) cur_fn=NO empty_ro=NO tco_pos=NO =release =unchecked =is_raw err="" loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() loc_nopin=vec.new<byte>() sc_s=vec.new<uint>() sc_e=vec.new<uint>() sc_cpts=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() brks=vec.new<uint>() cnts=vec.new<uint>() elid=vec.new<bool>() con=verify_contract.con_elid_new()}
 
 is_elid(g *RGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_scalar(sm *Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
@@ -426,14 +426,20 @@ call_close_slot(g *RGen, lo, cfid uint, is_ptr bool) uses alloc:
  if is_ptr: ld_w_fp(g, a0, lo) else: fp_addr(g, a0, lo)
  call_fn(g, cfid)
 
+compact_guards(g *RGen, cb uint) bool:
+ w = cb
+ for i in cb..g.clean.len:
+  if !g.clean[i].is_guard { if w != i { g.clean[w] = g.clean[i] }; w++ }
+ g.clean.truncate(w); w > cb
+
 push_pending(g *RGen, eid, dst, act uint) uses alloc:
  ty = g.sm.einfo[eid].ty
  if (act & drop_plan.TEMP_DISCARD) == 0:
-  cf = act & ~drop_plan.TEMP_INDEX
-  if is_scalar(g.sm, ty) { ps = alloc_tmp_ty(g, ty); pin_tmp(g); st_val_fp(g, ps, ty); g.clean.push(Cleanup{is_use=true lid=NO s=ps cfid=cf}); return }
+  cf = act & ~(drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD); is_g = (act & drop_plan.TEMP_GUARD) != 0
+  if is_scalar(g.sm, ty) { ps = alloc_tmp_ty(g, ty); pin_tmp(g); st_val_fp(g, ps, ty); g.clean.push(Cleanup{is_use=true is_guard=is_g lid=NO s=ps cfid=cf}); return }
   s = dst; if s == 0 { s = alloc_tmp_ty(g, ty); fp_addr(g, T0, s); emit_copy(g, T0, A0, g.sm.ty_size(ty)); fp_addr(g, A0, s) }
   if (act & drop_plan.TEMP_INDEX) == 0: pin_tmp(g) else: fp_addr(g, A0, s)
-  g.clean.push(Cleanup{is_use=true lid=NO =s cfid=cf}); return
+  g.clean.push(Cleanup{is_use=true is_guard=is_g lid=NO =s cfid=cf}); return
  dcf = act & ~drop_plan.TEMP_DISCARD; fal = g.sm.einfo[eid].fallible; sc = is_scalar(g.sm, ty); j_sk = NO; err_r = if g.a.rv64: A1 else: A2
  if fal { if g.a.rv64 { g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32) }; j_sk = g.a.b_fwd(BR_NE, err_r, ZERO) }
  cf_fn = g.sm.fns[dcf]; hs = has_sret(g.sm, cf_fn.ret); a0 = if hs: A1 else: A0; ps = 0

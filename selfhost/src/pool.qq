@@ -190,3 +190,28 @@ key_mi2(sp *Pool, mi uint, a str, b str) str uses alloc mem:
  off=_write_mi(p,mi,a).len; p[off]='.'
  _=_copy(p,off+1,b)
  p[..tot] as str
+
+// Escape ASCII/C1 control bytes and Unicode bidi overrides before writing diagnostics to a terminal.
+push_term_esc(sb *str.Buf, s str) uses alloc:
+ hex="0123456789abcdef"; i=0; st=0
+ while i<s.len:
+  c=s[i]
+  if c>=0x20 && c<0x7f { i++; continue }
+  if c>=0xc2 && c<0xf5:
+   n=if c<0xe0: 2 elif c<0xf0: 3 else: 4
+   if i+n<=s.len && (s[i+1]&0xc0)==0x80 && (n<3 || (s[i+2]&0xc0)==0x80) && (n<4 || (s[i+3]&0xc0)==0x80):
+    cp=if n==2: ((c as uint&31)<<6)|(s[i+1] as uint&63) elif n==3: ((c as uint&15)<<12)|((s[i+1] as uint&63)<<6)|(s[i+2] as uint&63) else: ((c as uint&7)<<18)|((s[i+1] as uint&63)<<12)|((s[i+2] as uint&63)<<6)|(s[i+3] as uint&63)
+    valid=if n==2: true elif n==3: cp>=0x800 && !(0xd800<=cp<=0xdfff) else: 0x10000<=cp<=0x10ffff
+    if valid:
+     esc=(n==2 && (cp<=0x9f || cp==0x61c)) || (n==3 && (cp in 0x200e,0x200f || 0x202a<=cp<=0x202e || 0x2066<=cp<=0x2069))
+     if !esc { i+=n; continue }
+     if i>st: sb.push(s[st..i])
+     if cp<=0x9f { sb.push("\\x"); sb.push_byte(hex[cp>>4]); sb.push_byte(hex[cp&15]) }
+     else { sb.push("\\u{"); sb.push_hex(cp); sb.push_byte('}') }
+     i+=n; st=i; continue
+  if i>st: sb.push(s[st..i])
+  if c=='\n': sb.push("\\n") elif c=='\r': sb.push("\\r") elif c=='\t': sb.push("\\t")
+  elif c<0x20 || c==0x7f || (0x80<=c<=0x9f) { sb.push("\\x"); sb.push_byte(hex[c>>4]); sb.push_byte(hex[c&15]) }
+  else: sb.push_byte(c)
+  i++; st=i
+ if st<s.len: sb.push(s[st..])

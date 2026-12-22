@@ -3,10 +3,7 @@
 import cgen.*; import tys.*
 emit_call(g *CGen, eid uint, ex ast.Expr) uses alloc mem:
  cb = g.clean.len; m = g.eb.len; _emit_call(g, eid, ex)
- if g.clean.len > cb && fstr.finish_call(g.sm, ex, &cb, &g.clean.len):
-  if g.sm.einfo[eid].ty == T_VOID && !g.sm.einfo[eid].fallible && g.eb.len > m { eb_flush(g, m); w(g, ";\n") }
-  cbody.emit_cleanups(g, cb)
- g.clean.len = cb
+ if g.clean.len > cb: drop_temp.c_finish_call(g, eid, ex, cb, m)
 
 _emit_call(g *CGen, eid uint, ex ast.Expr):
  ei = g.sm.einfo[eid]; ci = g.sm.einfo[ex.a]
@@ -171,7 +168,7 @@ _emit_fn_call(g *CGen, ex ast.Expr, ei, ci ExprInfo):
    rt_ = g.sm.recv_ty(f.recv); rt_s = cgen.cty(g, rt_)
    ptr = g.sm.is_ptr(bt); addr = ptr || is_addr(g, base)
    if ptr { ewb(g, '('); ew(g, rt_s); ew(g, "*)("); cval.emit_expr(g, base); ewb(g, ')') }
-   elif !addr && drop_plan.pending_cf(g.sm, base) != ast.NO { ewb(g, '&'); cval.emit_expr(g, base) }
+   elif !addr && (drop_plan.pending_cf(g.sm, base) != ast.NO || (g.sm.ctx.exprs[base].kind == ast.EK_FSTR && g.sm.einfo[base].r3 >= fstr.FSTR_VIEW)) { ewb(g, '&'); cval.emit_expr(g, base) }
    else { ew(g, "(&"); cframe.backing(g, base, true); ewb(g, ')') }
    if addr && ex.ival > 0 && (ptr || g.sm.ctx.exprs[base].kind != ast.EK_IDENT):
     last = _last_effect(g, ex)
@@ -212,7 +209,7 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
   tm = next_tmp(g); tp = next_tmp(g)
   w(g, ts); wb(g, ' '); w_tm(g, tm); w(g, ";const void *"); w_tm(g, tp); w(g, "=(const void*)("); eb_flush(g, m)
   w(g, ");if(((uintptr_t)"); w_tm(g, tp); w(g, "&(_Alignof("); w(g, ts); w(g, ")-1))==0)"); w_tm(g, tm)
-  w(g, "=*(const volatile "); w(g, ts); w(g, "*)"); w_tm(g, tp); w(g, ";else memcpy(&"); w_tm(g, tm)
+  w(g, "=*("); w(g, ts); w(g, " const volatile *)"); w_tm(g, tp); w(g, ";else memcpy(&"); w_tm(g, tm)
   wb(g, ','); w_tm(g, tp); w(g, ",sizeof("); w(g, ts); w(g, "));\n"); ew_tm(g, tm); return
  if bid == BI_STORE:
   pe = g.sm.ctx.cargs[ex.d].val; pt = g.sm.tys[g.sm.einfo[pe].ty].a
@@ -222,8 +219,8 @@ _emit_bi(g *CGen, ex ast.Expr, rty, bid, cty_ uint):
   tm = next_tmp(g); tp = next_tmp(g); ts = cgen.cty(g, pt)
   wb(g, '{'); w(g, ts); wb(g, ' '); w_tm(g, tm); wb(g, '='); eb_span_w(g, mv, nv)
   w(g, ";void *"); w_tm(g, tp); w(g, "=(void*)("); eb_span_w(g, mp, np); g.eb.len = mp
-  w(g, ");if(((uintptr_t)"); w_tm(g, tp); w(g, "&(_Alignof("); w(g, ts); w(g, ")-1))==0)*(volatile ")
-  w(g, ts); w(g, "*)"); w_tm(g, tp); wb(g, '='); w_tm(g, tm); w(g, ";else memcpy(")
+  w(g, ");if(((uintptr_t)"); w_tm(g, tp); w(g, "&(_Alignof("); w(g, ts); w(g, ")-1))==0)*(")
+  w(g, ts); w(g, " volatile *)"); w_tm(g, tp); wb(g, '='); w_tm(g, tm); w(g, ";else memcpy(")
   w_tm(g, tp); w(g, ",&"); w_tm(g, tm); w(g, ",sizeof("); w(g, ts); w(g, "));}\n"); return
  if bid == BI_MEMZERO:
   mp = g.eb.len; _a_eb(g, ex, 0, ast.NO); np = g.eb.len - mp
@@ -331,10 +328,10 @@ _emit_tcp_host(g *CGen, ex ast.Expr, conn bool):
  ewb(g,')')
 
 emit_fstr(g *CGen, ex ast.Expr, ei ExprInfo) uses alloc mem:
- est = fstr_push.fstr_est(g.sm.ctx, ex)
- if ei.r2 != ast.NO: g.clean.push(Cleanup{is_use=true lid=ast.NO s=g.tmp cfid=ei.r2})
- tm = next_tmp(g); bts = cgen.cty(g, g.sm.fns[ei.r1].ret)
- w(g, bts); wb(g, ' '); w_tm(g, tm); w(g, "=qqf_"); wu(g, ei.r1); wb(g, '('); wu(g, est); w(g, "ULL);\n")
+ stk = ei.r3 == fstr.FSTR_STACK; tm = next_tmp(g); bts = cgen.cty(g, g.sm.fns[ei.r1].ret)
+ if ei.r2 != ast.NO: g.clean.push(Cleanup{is_use=true is_guard=ei.r3 == fstr.FSTR_GUARD is_stack=stk lid=ast.NO s=tm cfid=ei.r2})
+ if stk { sb = next_tmp(g); w(g, "_Alignas(16) uint8_t "); w_tm(g, sb); w(g, "[257];"); w(g, bts); wb(g, ' '); w_tm(g, tm); w(g, "={"); w_tm(g, sb); w(g, "+1,0ULL,256ULL};\n") }
+ else { w(g, bts); wb(g, ' '); w_tm(g, tm); w(g, "=qqf_"); wu(g, ei.r1); wb(g, '('); wu(g, fstr_push.fstr_est(g.sm.ctx, ex)); w(g, "ULL);\n") }
  cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]

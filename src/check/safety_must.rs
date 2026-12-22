@@ -145,7 +145,7 @@ impl<'a> Proof<'a, '_> {
                     if let Some(e) = value { self.expr(*e); }
                     self.bind(name, value.map_or(0, |e| self.root(e)));
                 }
-                Stmt::Unpack { names, value } => { self.expr(*value); for n in names { self.bind(n, 0); } }
+                Stmt::Unpack { names, value, .. } => { self.expr(*value); for n in names { self.bind(n, 0); } }
                 Stmt::Assign { target, op, value } if matches!(indirect_target(self.arena, *target), Some(Expr::Index { .. })) => {
                     self.expr(*target);
                     let indexed = self.closed;

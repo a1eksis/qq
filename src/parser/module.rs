@@ -9,7 +9,7 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
     let mut p = Parser {
         format_tail: None, tokens, pos: 0, prev_span: Span::new(file, init, init),
         no_inline_catch: false, in_inline_arm: false, stop_at_as: false, in_call_arg: false, in_list_item: false, in_brace: false,
-        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, arena, diags,
+        pending_gt: false, type_arg_depth: 0, depth: 0, brace_depth: 0, brace_close: Vec::new(), arena, diags,
     };
     let (mut imports, mut decls) = (Vec::new(), Vec::new());
     let mut has_pkg = false;
@@ -51,6 +51,19 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
 }
 
 impl Parser<'_> {
+    // Precompute matching '}' index + 1 lazily so nested brace lookaheads stay O(1).
+    pub(super) fn build_brace_close(&mut self) {
+        self.brace_close.resize(self.tokens.len(), 0);
+        let mut stack = Vec::new();
+        for (i, t) in self.tokens.iter().enumerate() {
+            match t.kind {
+                TokKind::LBrace => stack.push(i),
+                TokKind::RBrace => if let Some(o) = stack.pop() { self.brace_close[o] = (i + 1) as u32; },
+                _ => {}
+            }
+        }
+    }
+
     // Keep pkg(...), pkg.method(...) and typed constants named pkg ordinary identifiers.
     fn eat_pkg(&mut self) -> bool {
         if !matches!(&self.cur().kind, TokKind::Ident(s) if s == "pkg") { return false; }

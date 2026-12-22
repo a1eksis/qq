@@ -4,9 +4,9 @@ from . import Case, ALL_RT_INTERP_PROFILES
 # A zero-filled inactive member must not close, even if its digit is invisible.
 _TRACE = """mut trace=0
 mut count=0
-record(n uint) uses mem { trace=trace*10+n; count++ }
+record(n uint) uses state { trace=trace*10+n; count++ }
 struct Leaf: n uint
-Leaf.close() uses mem: record(n)
+Leaf.close() uses state: record(n)
 has<T>() bool: T.has_close
 wipe<T>(p *T): drop_val(p)
 """
@@ -18,7 +18,7 @@ struct Box<T>: item T
 
 _LEAF = """mut trace=0
 struct Leaf: n uint
-Leaf.close() uses mem: trace=trace*10+n
+Leaf.close() uses state: trace=trace*10+n
 has<T>() bool: T.has_close
 """
 
@@ -50,7 +50,7 @@ f()!bad:
 
 _FORWARD = """mut count=0
 struct Leaf: n uint
-Leaf.close() uses mem: count+=n
+Leaf.close() uses state: count+=n
 struct Box: item Leaf
 """
 
@@ -63,36 +63,43 @@ CASES = [
     Case(
         "ownership_move_callback", "temporal", "run", "pass",
         "import std/str\n" + _TRACE + """struct Owner: text str.Buf
-Owner.close() uses alloc mem { assert(text.len==193); record(9); text.close() }
+Owner.close() uses alloc state { assert(text.len==193); record(9); text.close() }
 
 check_opaque<T>(sample *T):
  assert(T.kind=="closure" && T.field_count==0 && T.has_close)
  for f in T.fields: assert(false)
 
-make() uses alloc mem:
+next(k uint) Owner!bad uses alloc:
+ k==2 else bad
+ Owner{str.repeat("b",129)}
+
+make() uses alloc state:
  item=Owner{str.repeat("a",1)}
- move || {
+ move |k uint| {
+  if k!=0 { item=next(k) !bad: return item.text.len }
   item.text.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
   item.text.len
  }
 
-main() uses alloc mem:
+main() uses alloc state:
  if true:
   cb=make()
   check_opaque(&cb)
-  assert(cb()==65); record(1)
-  assert(cb()==129); record(2)
+  assert(cb(0)==65); record(1)
+  assert(cb(0)==129); record(2)
   moved=cb
-  assert(moved()==193); record(3)
- assert(trace==1239 && count==4)
+  assert(moved(0)==193); record(3)
+  assert(moved(1)==193 && trace==123 && count==3)
+  assert(moved(2)==193 && trace==1239 && count==4); record(4)
+ assert(trace==123949 && count==6)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "m3b_replace_field", "temporal", "run", "pass",
         _TRACE + """struct Pair: a,b Leaf
-mk(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{3} }
-set(p Pair,ok bool) !bad uses mem: p.b=mk(ok)?
-main() uses mem:
+mk(ok bool) Leaf!bad uses state { record(7); ok else bad; Leaf{3} }
+set(p Pair,ok bool) !bad uses state: p.b=mk(ok)?
+main() uses state:
  if true:
   p=Pair{Leaf{1},Leaf{2}}
   p.a=Leaf{3}
@@ -113,9 +120,12 @@ main() uses mem:
         "m3b_field_only_effect", "cap", "check", "pass",
         _TRACE + """struct Log: n uint
 Log.close() uses io: print_u(n)
+struct Raw: n uint
+Raw.close() uses mem: _=*(0 as *uint)
 struct Pair: a Leaf, b Log
-put(p Pair) Pair uses mem { p.a=Leaf{3}; p }
-trusted(p Pair) Pair { trust { p.a=Leaf{3} }; p }
+struct RawPair: a Raw, b Log
+put(p Pair) Pair uses state { p.a=Leaf{3}; p }
+trusted(p RawPair) RawPair { trust { p.a=Raw{3} }; p }
 """, selfhost_strict=True,
     ),
     Case("m3b_field_self_borrow", "temporal", "check", "err:E130",
@@ -136,8 +146,8 @@ put(p Pair) Pair { p.b=Leaf{3}; p }
     Case(
         "m3a_override", "temporal", "run", "pass",
         _TRACE + """struct Manual<T>: item T
-Manual<T>.close() uses mem: record(8)
-main() uses mem:
+Manual<T>.close() uses state: record(8)
+main() uses state:
  assert(has<Leaf>() && has<Manual<Leaf> >())
  if true:
   use a=Leaf{1}
@@ -151,7 +161,7 @@ main() uses mem:
     Case(
         "m3a_borrowed_edges", "temporal", "run", "pass",
         _TRACE + """struct Borrow: p *Leaf, s []Leaf
-main() uses mem:
+main() uses state:
  assert(!has<uint>() && !has<*Leaf>() && !has<[]Leaf>() && !has<Borrow>())
  a=Leaf{1}
  data Leaf[2]=[Leaf{2},Leaf{3}]
@@ -177,7 +187,7 @@ main():
         "m3a_use_reverse", "temporal", "run", "pass",
         _TRACE + """struct Pair<T>: a,b T
 struct Nest: first Leaf, pair Pair<Leaf>, last Leaf[2]
-main() uses mem:
+main() uses state:
  if true:
   use n=Nest{Leaf{1} Pair<Leaf>{Leaf{2} Leaf{3}} [Leaf{4},Leaf{5}]}
   assert(count==0)
@@ -187,7 +197,7 @@ main() uses mem:
     Case(
         "m3a_drop_payload", "temporal", "run", "pass",
         _TRACE + """enum Choice<T>: Empty, One(T), Pair(T,T)
-main() uses mem:
+main() uses state:
  a ?Leaf=none
  b=Choice<Leaf>.Empty
  wipe(&a)
@@ -206,9 +216,9 @@ main() uses mem:
         "m3a_nested_payload", "temporal", "run", "pass",
         _TRACE + """enum Payload: Empty, Pair(Leaf[2])
 struct Msg: prefix Leaf, body ?Payload
-send(p ?Payload) uses mem:
+send(p ?Payload) uses state:
  use msg=Msg{Leaf{1} p}
-main() uses mem:
+main() uses state:
  send(none)
  send(Payload.Empty)
  send(Payload.Pair([Leaf{2},Leaf{3}]))
@@ -219,13 +229,13 @@ main() uses mem:
         "m3a_use_exits", "temporal", "run", "pass",
         _TRACE + """struct Wrap: child Leaf
 next(ok bool) uint!bad { ok else bad; 7 }
-step(mode uint) uint!bad uses mem:
+step(mode uint) uint!bad uses state:
  defer record(1)
  use w=Wrap{Leaf{2}}
  defer record(3)
  if mode==0: return count
  next(mode==1)?
-main() uses mem:
+main() uses state:
  assert((step(0) !bad: 99)==0 && trace==321 && count==3)
  assert((step(1) !bad: 99)==7 && trace==321321 && count==6)
  assert((step(2) !bad: 99)==99 && trace==321321321 && count==9)
@@ -234,7 +244,7 @@ main() uses mem:
     Case(
         "m3a_vec_elements", "temporal", "run", "pass",
         "import std/vec\n" + _TRACE + """struct Box<T>: item T
-main() uses alloc mem:
+main() uses alloc state:
  if true:
   use v=vec.new<Box<Leaf> >()
   v.push(Box<Leaf>{Leaf{1}})
@@ -257,11 +267,11 @@ bad(): use x=Wrap{str.buf_new()}
         "m3a_drop_effect", "cap", "check", "err:E105",
         """mut n=0
 struct Hook: k uint
-Hook.close() uses mem: n+=k
+Hook.close() uses state: n+=k
 struct Box<T>: item T
 wipe<T>(x *T): drop_val(x)
 bad(x *Box<Hook>): wipe(x)
-""", must_contain=("function 'bad'", ": mem"), selfhost_strict=True,
+""", must_contain=("function 'bad'", ": state"), selfhost_strict=True,
     ),
     Case(
         "m3a_vec_effect", "cap", "check", "err:E105",
@@ -305,8 +315,8 @@ f(): use x=Box{Leaf{1}}
     Case(
         "m3a_overloaded_close", "temporal", "run", "pass",
         _LEAF + """struct Box<T>: item T
-Box<T>.close(x uint) uses mem: trace=x
-main() uses mem:
+Box<T>.close(x uint) uses state: trace=x
+main() uses state:
  assert(has<Box<Leaf> >() && !has<Box<uint> >())
  if true: use x=Box<Leaf>{Leaf{3}}
  assert(trace==3)
@@ -327,7 +337,7 @@ main():
     Case(
         "m3a_closed_field_use", "temporal", "check", "err:E123",
         _LEAF + """struct Box: item Leaf
-f() uses mem:
+f() uses state:
  use x=Box{Leaf{3}}
  drop_val(&x.item)
 """, selfhost_strict=True,
@@ -335,7 +345,7 @@ f() uses mem:
     Case(
         "m3a_closed_field_move", "temporal", "check", "err:E123",
         _LEAF + """struct Box: item Leaf
-f() uses mem:
+f() uses state:
  x=Box{Leaf{3}}
  x.item.close()
  use y=x
@@ -344,7 +354,7 @@ f() uses mem:
     Case(
         "m3a_borrowed_sibling", "temporal", "run", "pass",
         _LEAF + """struct Mix: child Leaf, borrowed *Leaf
-main() uses mem:
+main() uses state:
  p=Leaf{3}
  if true:
   use x=Mix{Leaf{5}, &p}
@@ -381,7 +391,7 @@ main() uses mem:
         "m3a_vec_tree", "temporal", "run", "pass",
         "import std/vec\n" + _TRACE + """struct Tree: tag Leaf, children vec.Vec<Tree>
 node(n uint) Tree: Tree{Leaf{n} vec.new<Tree>()}
-main() uses mem alloc:
+main() uses state alloc:
  if true:
   use root=node(1)
   left=node(2)
@@ -396,7 +406,7 @@ main() uses mem alloc:
         "m3a_variant_array", "temporal", "run", "pass",
         _TRACE + """enum Tag<T>: None, Pair(T,T), Count(uint), Single(T)
 packed struct Row: marker byte, payload ?Tag<Leaf>
-main() uses mem:
+main() uses state:
  rows Row[5]=[Row{1 Tag<Leaf>.Pair(Leaf{1},Leaf{2})},Row{2 none},Row{3 Tag<Leaf>.Count(7)},Row{4 Tag<Leaf>.None},Row{5 Tag<Leaf>.Single(Leaf{3})}]
  wipe(&rows)
  assert(trace==321 && count==3)
@@ -405,7 +415,7 @@ main() uses mem:
     Case(
         "m3a_loop_cleanup", "temporal", "run", "pass",
         _TRACE + """struct Box<T>: item T
-main() uses mem:
+main() uses state:
  if true:
   use outer=Box<Leaf>{Leaf{7}}
   for i..4:
@@ -420,8 +430,8 @@ main() uses mem:
     Case(
         "m3a_zero_stride", "temporal", "run", "pass",
         _TRACE + """struct Unit{}
-Unit.close() uses mem: record(1)
-main() uses mem:
+Unit.close() uses state: record(1)
+main() uses state:
  assert(has<Unit[4]>() && !has<Unit[0]>())
  x Unit[4]
  y Unit[0]
@@ -433,9 +443,9 @@ main() uses mem:
     Case(
         "m3a_generic_enum_override", "temporal", "run", "pass",
         _TRACE + """enum Item<T>: Empty, Full(T)
-Item<T>.close() uses mem: record(8)
+Item<T>.close() uses state: record(8)
 struct Pair<T>: first Item<T>, second T
-main() uses mem:
+main() uses state:
  assert(has<Item<uint>>() && has<Pair<Leaf>>())
  a=Pair<Leaf>{Item<Leaf>.Full(Leaf{1}) Leaf{2}}
  b=Pair<uint>{Item<uint>.Empty 3}
@@ -447,7 +457,7 @@ main() uses mem:
     Case(
         "m3a_pointer_optin", "temporal", "run", "pass",
         _TRACE + """struct Wrap: item Leaf
-main() uses mem:
+main() uses state:
  assert(!has<*Wrap>() && has<Wrap>())
  x=Wrap{Leaf{1}}
  if true:
@@ -460,7 +470,7 @@ main() uses mem:
     Case(
         "m3a_swap_transfer", "temporal", "run", "pass",
         "import std/vec\n" + _TRACE + """struct Wrap: item Leaf
-main() uses mem alloc:
+main() uses state alloc:
  if true:
   use v=vec.new<Wrap>()
   for i..3: v.push(Wrap{Leaf{i+1}})
@@ -480,18 +490,18 @@ main() uses mem alloc:
     Case(
         "m3a_forward_effect", "cap", "check", "err:E105",
         _FORWARD + "bad(): use x=mk0()\n" + _forward(7, "Box{Leaf{1}}"),
-        must_contain=("function 'bad'", "mem"), selfhost_strict=True,
+        must_contain=("function 'bad'", "state"), selfhost_strict=True,
     ),
     Case(
         "m3a_forward_drop_effect", "cap", "check", "err:E105",
         _FORWARD + "bad() { x=mk0(); drop_val(&x) }\n" + _forward(8, "Box{Leaf{1}}"),
-        must_contain=("function 'bad'", "mem"), selfhost_strict=True,
+        must_contain=("function 'bad'", "state"), selfhost_strict=True,
     ),
     *[
         Case(
             "m3a_forward_" + name, "temporal", "run", "pass",
-            _FORWARD + "f() uses mem: use x=mk0()\n" + _forward(12, value)
-            + "main() uses mem { f(); assert(count==1) }\n",
+            _FORWARD + "f() uses state: use x=mk0()\n" + _forward(12, value)
+            + "main() uses state { f(); assert(count==1) }\n",
             profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
         )
         for name, value in [("leaf", "Leaf{1}"), ("box", "Box{Leaf{1}}")]
@@ -501,35 +511,94 @@ main() uses mem alloc:
 CASES += [
     Case("m3b_late_close", "temporal", "run", "pass", _TRACE + """struct Box<T>: n uint
 maybe(n uint) ?Leaf: Leaf{n}
-Box<T>.close() uses mem:
+Box<T>.close() uses state:
  if last=maybe(n) {}
-main() uses mem:
+main() uses state:
  if true: b=Box<uint>{3}
  assert(trace==3&&count==1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("m3b_assignment_unproven", "temporal", "check", "err:E123", _TRACE + """struct Cell<T>: val T
 struct Box<T>: p *Cell<T>
-Box<T>.put(v T,ok bool) bool uses mem:
+Box<T>.put(v T,ok bool) bool uses state:
  if ok { p.val=v; return true }
  false
-f(b Box<Leaf>) bool uses mem: b.put(Leaf{1},true)
+f(b Box<Leaf>) bool uses state: b.put(Leaf{1},true)
 """, must_contain=("definitely live destination",), selfhost_strict=True),
     Case("m3b_assignment_disarm", "temporal", "run", "pass", _TRACE + """struct Cell<T>: val T
 struct Box<T>: p *Cell<T>
-Box<T>.put(v T,ok bool) bool uses mem:
+Box<T>.put(v T,ok bool) bool uses state:
  // send supplies an empty cell exactly once and closes only a successful write.
  if ok { trust { p.val=v }; return true }
  false
-send(ok bool) uses mem:
+send(ok bool) uses state:
  dest Cell<Leaf>
  b=Box<Leaf>{&dest}
  done=b.put(Leaf{1},ok)
  record(2)
  if done: dest.val.close()
-main() uses mem:
+main() uses state:
  send(true)
  assert(trace==21&&count==2)
  send(false)
  assert(trace==2112&&count==4)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("audit_if_no_else_escape_default", "temporal", "check", "err:E130", """import std/str
+f(cond bool) uses alloc io:
+ s=""
+ if cond:
+  b=str.repeat("a",8)
+  s=b.as_str()
+ puts(s)
+""", selfhost_strict=True),
+    Case("audit_lazy_diverge_and_uaf", "temporal", "check", "err:E130", """import std/str
+f(cond bool) uses alloc io:
+ _=cond && (if true { return } else { return; false })
+ b=str.repeat("a",8)
+ s=b.as_str()
+ b.close()
+ puts(s)
+""", selfhost_strict=True),
+    Case("audit_lazy_diverge_or_closed", "temporal", "check", "err:E123", """import std/str
+f(cond bool) uint uses alloc:
+ _=cond || (if true { return 0 } else { return 1; false })
+ b=str.repeat("a",8)
+ b.close()
+ b.len
+""", selfhost_strict=True),
+    Case("audit_lazy_diverge_coalesce_closed", "temporal", "check", "err:E123", """import std/str
+f(o ?uint) uint uses alloc:
+ _=o ?? (if true { return 0 } else { return 1; 0 })
+ b=str.repeat("a",8)
+ b.close()
+ b.len
+""", selfhost_strict=True),
+    *[
+        Case("audit_explicit_close_partial_" + name, "temporal", "check", "err:E123", _TRACE + """struct Holder: a Leaf
+Holder.close() uses state: a.close()
+take(h Holder) uses state: h.close()
+f() uses state:
+""" + body + "\n", selfhost_strict=True)
+        for name, body in [
+            ("implicit", " h=Holder{Leaf{1}}\n h.a.close()"),
+            ("use", " use h=Holder{Leaf{1}}\n h.a.close()"),
+            ("move", " h=Holder{Leaf{1}}\n h.a.close()\n take(h)"),
+            ("capture", " h=Holder{Leaf{1}}\n h.a.close()\n c=move || { _=&h }\n c()"),
+        ]
+    ],
+    Case("audit_map_entry_nonnull", "temporal", "check", "err:E133", """import std/map
+f() uses alloc:
+ m=map.new<str,*int>()
+ _=m.entry("k")
+""", selfhost_strict=True),
+    Case("audit_map_entry_no_empty_std", "cap", "check", "err:E105", """import std/map
+import std/sync
+f() uses alloc sync:
+ m=map.new<str,sync.Mutex>()
+ _=m.entry("k")
+""", must_contain=("mem",), selfhost_strict=True),
+    Case("audit_store_fstr_view", "temporal", "check", "err:E116", """f(x uint) uses alloc:
+ s=""
+ trust { store(&s, f"{x}") }
+ _=s
+""", selfhost_strict=True),
 ]

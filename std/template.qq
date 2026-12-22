@@ -1,10 +1,11 @@
-/// Pure-qq streaming auto-escaping HTML and text template engine.
-/// Pre-compilable `Template` bytecode with XSS-safe HTML auto-escaping by default,
+/// Pure-qq streaming context-aware auto-escaping HTML and text template engine.
+/// Pre-compilable `Template` bytecode with fail-closed HTML5 context-aware auto-escaping,
 /// `{{ raw key }}`, `{# comment #}`, whitespace trimming, `if`/`elif`/`else`,
 /// nested `for` loops with `loop.index`/`first`/`last`, and strict anti-DoS caps.
 /// Zero `trust`, zero `uses mem`.
 
 import std/str
+import std/template_html
 import std/vec
 
 const _MAX_DEPTH uint=32
@@ -12,27 +13,10 @@ const _MAX_STEPS uint=1_000_000
 const _MAX_OUTPUT uint=16_777_216
 
 /// HTML-escapes `&`, `<`, `>`, `"`, and `'` (`&#39;`) into `out` for XSS safety.
-escape_html_into(s str,out *Buf) uses alloc:
- run=0
- for i,c in s:
-  rep=match c:
-   '&': "&amp;"
-   '<': "&lt;"
-   '>': "&gt;"
-   '"': "&quot;"
-   '\'': "&#39;"
-   _: ""
-  if rep.len > 0:
-   if i > run: out.push(s[run..i])
-   out.push(rep)
-   run=i+1
- if run < s.len: out.push(s[run..])
+escape_html_into(s str,out *Buf) uses alloc: template_html.escape_html_into(s,out)
 
 /// HTML-escapes `s` into a newly allocated `Buf`.
-escape_html(s str) Buf uses alloc:
- out=str.buf_with_cap(s.len)
- escape_html_into(s,&out)
- out
+escape_html(s str) Buf uses alloc { out=str.buf_with_cap(s.len); escape_html_into(s,&out); out }
 
 enum _VKind: vstr,vint,vbool,vlist
 
@@ -65,49 +49,29 @@ Ctx._entry(k str) *_Var uses alloc:
  _vars.push(_Var{koff=ko klen=kl})
  &_vars[_vars.len - 1]
 
-Ctx._set(k str,kind _VKind,a,b uint) uses alloc:
- v=_entry(k)
- v.kind=kind
- v.a=a
- v.b=b
- v.tail=0
+Ctx._set(k str,kind _VKind,a,b uint) uses alloc { v=_entry(k); v.kind=kind; v.a=a; v.b=b; v.tail=0 }
 
 /// Sets a string variable `k` in `Ctx`.
-Ctx.set(k,v str) uses alloc:
- vo,vl=_intern(&_pool,v)
- _set(k,_VKind.vstr,vo,vl)
+Ctx.set(k,v str) uses alloc { vo,vl=_intern(&_pool,v); _set(k,_VKind.vstr,vo,vl) }
 
 /// Sets a signed integer variable `k` in `Ctx` (0 is falsy in `{% if %}`, non-zero truthy).
-Ctx.set_int(k str,v int) uses alloc:
- _set(k,_VKind.vint,v as uint,0)
+Ctx.set_int(k str,v int) uses alloc: _set(k,_VKind.vint,v as uint,0)
 
 /// Sets a boolean variable `k` in `Ctx`.
-Ctx.set_bool(k str,v bool) uses alloc:
- _set(k,_VKind.vbool,if v: 1 else: 0,0)
+Ctx.set_bool(k str,v bool) uses alloc: _set(k,_VKind.vbool,if v: 1 else: 0,0)
 
 Ctx._push_item(k str,item _Item) uint uses alloc:
  _items.push(item)
- id=_items.len
- v=_entry(k)
- prev=v.tail
- v.tail=id
- if prev!=0:
-  v.b++
-  _items[prev - 1].next=id
- else:
-  v.kind=_VKind.vlist
-  v.a=id
-  v.b=1
+ id=_items.len; v=_entry(k); prev=v.tail; v.tail=id
+ if prev!=0 { v.b++; _items[prev - 1].next=id }
+ else { v.kind=_VKind.vlist; v.a=id; v.b=1 }
  id
 
 /// Appends a string `item` to the named list `k` (creating the list if absent).
-Ctx.push_list(k,item str) uses alloc:
- vo,vl=_intern(&_pool,item)
- _=_push_item(k,_Item{voff=vo vlen=vl})
+Ctx.push_list(k,item str) uses alloc { vo,vl=_intern(&_pool,item); _=_push_item(k,_Item{voff=vo vlen=vl}) }
 
 /// Appends an empty key-value row to list `k` and returns its row ID for `row_set`.
-Ctx.push_row(k str) uint uses alloc:
- _push_item(k,_Item{})
+Ctx.push_row(k str) uint uses alloc: _push_item(k,_Item{})
 
 /// Sets a field on a row from `push_row`. The last value for each field wins.
 Ctx.row_set(row_id uint,field,val str) uses alloc:
@@ -317,16 +281,24 @@ _is_truthy(r _Res) bool:
   .rbool: r.bv
   .rlist: r.list_len > 0
 
-_emit_res(r _Res,html bool,out *Buf) uses alloc:
+_emit_raw(r _Res,out *Buf) uses alloc:
  match r.kind:
-  .rnone: return
-  .rstr: if html: escape_html_into(r.s,out) else: out.push(r.s)
+  .rnone,.rlist: return
+  .rstr: out.push(r.s)
   .rint: out.push_i64(r.iv)
   .rbool: out.push(if r.bv: "true" else: "false")
-  .rlist: return
+
+_emit_html(r _Res,hc *template_html.HtmlCtx,out *Buf) bool uses alloc:
+ match r.kind:
+  .rnone,.rlist: hc.emit_empty()
+  .rstr: hc.emit_str(r.s,out)
+  .rint: hc.emit_int(r.iv,out)
+  .rbool: hc.emit_bool(r.bv,out)
 
 Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
  saved=out.len
+ hc=template_html.ctx_new()
+ if html&&saved > 0: hc.feed(out.as_str())
  source=_pool.as_str()
  loops _Loop[32];ldepth=0
  branch_taken bool[32];bdepth=0
@@ -336,10 +308,14 @@ Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
   if steps > _MAX_STEPS||out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
   op=_ops[pc]
   match op.kind:
-   .lit {out.push(source[op.a..op.a+op.b]);pc++}
+   .lit {s=source[op.a..op.a+op.b];out.push(s);if html: hc.feed(s);pc++}
    .var_,.raw_var:
     r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
-    _emit_res(r,html&&op.kind==_OpKind.var_,out)
+    if html&&op.kind==_OpKind.var_:
+     if !_emit_html(r,&hc,out) {out.truncate(saved);fail bad_tmpl}
+    else:
+     st=out.len;_emit_raw(r,out)
+     if html&&out.len > st: hc.feed(out.as_str()[st..])
     pc++
    .if_,.elif_:
     if op.kind==_OpKind.if_: bdepth++
@@ -374,35 +350,22 @@ Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
      else: ldepth--
  if out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
 
-/// Renders pre-compiled HTML template with XSS-safe auto-escape into `out`.
+/// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape into `out`.
 Template.render_html_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,true)?
-
-/// Renders pre-compiled HTML template with XSS-safe auto-escape.
-Template.render_html(ctx const *Ctx) Buf!bad_tmpl uses alloc:
- out=str.buf_with_cap(128);_render(ctx,&out,true)?;out
-
+/// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape.
+Template.render_html(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true)?; out }
 /// Renders pre-compiled `Template` in unescaped plain text mode into `out`.
 Template.render_text_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,false)?
-
 /// Renders pre-compiled `Template` in unescaped plain text mode.
-Template.render_text(ctx const *Ctx) Buf!bad_tmpl uses alloc:
- out=str.buf_with_cap(128);_render(ctx,&out,false)?;out
-
-/// Compiles and renders HTML template `tmpl` with XSS-safe auto-escape into `out`.
-render_html_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc:
- t=compile(tmpl)?;t.render_html_into(ctx,out)?
-
-/// Compiles and renders HTML template `tmpl` with XSS-safe auto-escape by default.
-render_html(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc:
- t=compile(tmpl)?;t.render_html(ctx)?
-
+Template.render_text(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false)?; out }
+/// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape into `out`.
+render_html_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html_into(ctx,out)? }
+/// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape by default.
+render_html(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html(ctx)? }
 /// Compiles and renders `tmpl` in unescaped text mode into `out`.
-render_text_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc:
- t=compile(tmpl)?;t.render_text_into(ctx,out)?
-
+render_text_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text_into(ctx,out)? }
 /// Compiles and renders `tmpl` in unescaped text mode.
-render_text(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc:
- t=compile(tmpl)?;t.render_text(ctx)?
+render_text(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text(ctx)? }
 
 test "template HTML escaping, raw values, text mode and comments":
  c=ctx_new()
@@ -460,3 +423,52 @@ test "template strict compile error rejection":
   failed=false
   _=compile(bad) !bad_tmpl {failed=true}
   assert(failed)
+
+test "template context-aware HTML escaping, unquoted attrs, and RCDATA":
+ c=ctx_new()
+ c.set("x","a&b<c>d\"e'f"); c.set("uq","a b\tc\nd\re\x0cf\0g=h`i/j\"k'l<m>n&o")
+ c.set("brk","</title><script>alert(1)</script>"); c.set("tbrk","</textarea><img onerror=1>")
+ c.set("cls","ok"); c.set("empty",""); c.set_int("n",42); c.set_bool("ok",true)
+ want_uq="a&#32;b&#9;c&#10;d&#13;e&#12;f&#xfffd;g&#61;h&#96;i&#47;j&quot;k&#39;l&lt;m&gt;n&amp;o"
+ w1=f"<div data-v={want_uq} class=ok data-n=42 data-b=true></div>"
+ w2=f"<div data-v=pre title=a\"{want_uq}\"><input value=\"a&amp;b&lt;c&gt;d&quot;e&#39;f\"><link class=\"ok\"></div>"
+ for row in [
+  ["<p title=\"{{ x }}\" data-s='{{ x }}'>{{ x }}</p>","<p title=\"a&amp;b&lt;c&gt;d&quot;e&#39;f\" data-s='a&amp;b&lt;c&gt;d&quot;e&#39;f'>a&amp;b&lt;c&gt;d&quot;e&#39;f</p>"],
+  ["<div data-v={{ uq }} class={{ cls }} data-n={{ n }} data-b={{ ok }}></div>",w1.as_str()],
+  ["<div data-v=pre{{ empty }} title=a\"{{ uq }}\"><input value=\"{{ x }}\"><link class=\"{{ cls }}\"></div>",w2.as_str()],
+  ["<title>{{ brk }}</title><textarea>{{ tbrk }}</textarea>","<title>&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title><textarea>&lt;/textarea&gt;&lt;img onerror=1&gt;</textarea>"],
+  ["<!-->{{ cls }}<!--->{{ cls }}<!-- a --!>{{ cls }}<script><!--<script></script></script>{{ cls }}","<!-->ok<!--->ok<!-- a --!>ok<script><!--<script></script></script>ok"]
+ ]:
+  h=render_html(row[0],&c)?; assert(h.as_str()==row[1])
+
+test "template HTML context fail-closed rejection, streaming prefix, raw tracking, and rollback":
+ c=ctx_new()
+ c.set("x","1"); c.set("empty",""); c.set_int("n",7)
+ c.set("open","<script>"); c.set("trusted","var a=1;")
+ for bad in [
+  "<img onerror=\"{{ x }}\">","<img ONCLICK={{ x }}>","<div class=\"a\"onerror=\"{{ x }}\">",
+  "<script>{{ x }}</script>","<script>{{ n }}</script>","<script><!--<script></script>{{ x }}</script>",
+  "<<script>{{ x }}</script>","<style>a{color:{{ x }}}</style>","<iframe>{{ x }}</iframe>",
+  "<noscript>{{ x }}</noscript>","<xmp>{{ x }}</xmp>","<noembed>{{ x }}</noembed>",
+  "<noframes>{{ x }}</noframes>","<plaintext></plaintext>{{ x }}","<a href=\"{{ x }}\">",
+  "<div style=\"{{ x }}\">","<div {{ x }}=1>","<{{ x }}>","</{{ x }}>","<!-- {{ x }} -->",
+  "<!DOCTYPE {{ x }}>","<iframe srcdoc=\"{{ x }}\">","<iframe sandbox=\"{{ x }}\">",
+  "<svg><animate attributeName=href values={{ x }}></svg>","<svg><a xlink:href=\"{{ x }}\"></a></svg>",
+  "<base target=\"{{ x }}\">","<link rel=\"{{ x }}\">","<link as=\"{{ x }}\">",
+  "<object data=\"{{ x }}\">","<param value=\"{{ x }}\">","<meta content=\"{{ x }}\">",
+  "<meta http-equiv=\"{{ x }}\">","<embed code=\"{{ x }}\">","<embed type=\"{{ x }}\">",
+  "<applet code=\"{{ x }}\">","<div data-x={{ empty }} onerror=1>","<div data-x={{ missing }} class=a>",
+  "<title></tit{{ x }}></title>","</div title=\"{{ x }}\">","{{ raw open }}{{ x }}"
+ ]:
+  failed=false; _=render_html(bad,&c) !bad_tmpl {failed=true}; assert(failed)
+ for pfx in ["<script>","<img onerror=\""]:
+  out=str.buf_new(); out.push(pfx); failed=false
+  render_html_into("ok{{ x }}",&c,&out) !bad_tmpl {failed=true}
+  assert(failed&&out.as_str()==pfx)
+ out=str.buf_new(); out.push("keep:"); failed=false
+ render_html_into("<div>ok</div><script>{{ x }}</script>",&c,&out) !bad_tmpl {failed=true}
+ assert(failed&&out.as_str()=="keep:")
+ ok_raw=render_html("<script>{{ raw trusted }}</script><p>{{ x }}</p>",&c)?
+ assert(ok_raw.as_str()=="<script>var a=1;</script><p>1</p>")
+ tx=render_text("<script>{{ x }}</script><img onerror=\"{{ x }}\">",&c)?
+ assert(tx.as_str()=="<script>1</script><img onerror=\"1\">")

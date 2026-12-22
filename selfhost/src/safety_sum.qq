@@ -3,7 +3,7 @@ import ast.*; import safety_util.*; import tys.*
 // mut_self is zero for no writes, one for general writes and two for scalar fields.
 SCALAR_WRITE = 2
 struct SafetySum:
- owning, is_ar, has_ar, mut_self Vec<byte>
+ owning, non_copy, is_ar, has_ar, mut_self Vec<byte>
  rebound, ret_b, ret_a, stores_global, closes_arg, must_closes_arg, closes_ptr, mut_param, arena_mut, backing_mut, iface_cl, iface_sg Vec<uint>
  stores, stores_a, indirect safety_store.Table; fnptr_glob map.U64Map; cap_flows safety_store.CapFlows; has_any_ar bool
 
@@ -29,6 +29,12 @@ SafetySum.is_owning_ty(sm *Sema, ty uint) bool:
  false
 
 SafetySum.is_owning_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_owning_ty(sm, sm.einfo[id].ty)
+
+SafetySum.is_move_ty(sm *Sema, ty uint) bool:
+ if ty < non_copy.len: return non_copy[ty] != 0
+ is_owning_ty(sm, ty)
+
+SafetySum.is_move_expr(sm *Sema, id uint) bool: id < sm.einfo.len && is_move_ty(sm, sm.einfo[id].ty)
 
 SafetySum.is_mut_owner_ptr(sm *Sema, ty uint) bool:
  if ty==NO: return false
@@ -172,7 +178,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
     if lid != NO:
      if vb != 0 || va != 0: add_env(fl, lid, vb, va)
     else:
-     pm = safety_store.place_mask(fl, sa); fl.mut_p |= pm
+     pm = safety_store.place_mask(fl, sa); if !safety_flow.is_interior_target(fl, sa): fl.mut_p |= pm
      if st.b == AO_SET && sak == EK_DEREF { dm = direct_mask(fl, ctx.exprs[sa].a); if dm != 0 && (dm & (dm - 1)) == 0: fl.close &= ~dm }
      if vb != 0 || va != 0:
       if safety_store.is_global_flow(fl, sa): fl.glob |= vb | va
@@ -216,7 +222,7 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    if sm.einfo[sa].rk != RK_LOCAL:
     if ctx.exprs[sa].kind > EK_DOTIDENT: expr_eff(fl, sa)
     pm = if safety_store.inline_local(sm, sa) == NO: safety_store.place_mask(fl, sa) else: 0
-    fl.mut_p |= pm
+    if !safety_flow.is_interior_target(fl, sa): fl.mut_p |= pm
     if pm != 0 && fl.sum.has_any_ar && (fl.ar_m & pm) != pm && !fl.in_arena_trust && (in_ar_place(sm, &fl.sum.is_ar, sa) || safety_arena.ty_has_ar_c(sm, &fl.sum.has_ar, sm.einfo[sa].ty)): fl.ar_m |= pm
    lb = 0; la = 0
   elif k == SK_GUARD:
@@ -279,7 +285,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
   if (fm & 1) != 0 { ob |= rmb; oa |= rma }
   if (fa & 1) != 0: oa |= rmu
   if (fg & 1) != 0: fl.glob |= rmu
-  if (fmp & 1) != 0 && writable!=0:
+  if (fmp & 1) != 0 && writable!=0 && ((fc & 1) != 0 || recv==NO || !safety_flow.is_interior_target(fl, recv)):
    fl.mut_p |= rd
    if (rmu & ~fl.backing_m)!=0 && ((sum.backing_mut[fid]&1)!=0 || safety_field.mutates_storage(sm,recv)): fl.backing_m|=rmu
    elif (rmu&fl.record_vec)!=0 && recv!=NO && !safety_field.record_vector(sm,sm.einfo[recv].ty): fl.backing_m|=rmu&fl.record_vec
@@ -306,7 +312,7 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
    if (fm & bit) != 0 { ob |= amb; oa |= ama }
    if (fa & bit) != 0: oa |= au
    if (fg & bit) != 0: fl.glob |= au
-   if (writable&bit)!=0 && (fmp & bit) != 0:
+   if (writable&bit)!=0 && (fmp & bit) != 0 && ((fc & bit) != 0 || !safety_flow.is_interior_ptr(fl, av)):
     fl.mut_p |= au
     if (au & ~fl.backing_m)!=0 && (sum.backing_mut[fid]&bit)!=0 && safety_field.transfers_storage(sm,av): fl.backing_m|=au
     elif (au&fl.record_vec)!=0 && !safety_field.record_vector(sm,sm.einfo[av].ty): fl.backing_m|=au&fl.record_vec
@@ -349,7 +355,7 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
   a=drop_plan.temp_action(fl.sm,eid)
   if a!=drop_plan.TEMP_NO_SKIP:
    mb=expr_flow(fl,eid,place,ad,false)
-   cleanup_input(fl,a & ~(drop_plan.TEMP_DISCARD|drop_plan.TEMP_INDEX),mb)
+   cleanup_input(fl,a & ~(drop_plan.TEMP_DISCARD|drop_plan.TEMP_INDEX|drop_plan.TEMP_GUARD),mb)
    return mb
  sm = fl.sm; ctx = sm.ctx; id = eid
  while id != NO:
@@ -382,7 +388,7 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
   if k == EK_CALL:
    ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]; rk = cei.rk
    if rk == RK_FN: return _call_flow(fl, id, NO, cei.r1, ed, eival)
-   if rk == RK_LOCAL:
+   if rk in RK_LOCAL,RK_FIELD:
     fid=closure.exact_callee(sm,ea,eival)
     if fid!=NO: return _call_flow(fl,id,NO,fid,ed,eival)
    if rk == RK_METHOD: return _call_flow(fl, id, if cei.r2 == 1: NO else: ctx.exprs[ea].a, cei.r1, ed, eival)
@@ -393,7 +399,7 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
      dmb = expr_flow(fl, a0); dma = fl.last_a; vmb = expr_flow(fl, a1); vma = fl.last_a
      if safety_store.is_global_flow(fl, a0): fl.glob |= vmb | vma
      if is_escape_expr_ty(sm, a1): safety_store.propagate_call_store_flow(fl, a0, vmb, vma)
-     fl.mut_slots |= dmb | dma; fl.mut_p |= dmb | dma
+     fl.mut_slots |= dmb | dma; if !safety_flow.is_interior_ptr(fl, a0): fl.mut_p |= dmb | dma
      if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, a0) { fl.ar_m |= dmb }
      safety_store.expand(fl, dmb | dma, vmb); safety_store.expand_a(fl, dmb | dma, vma); fl.last_a = 0; return 0
     if bid == BI_FREE && eival == 1:
@@ -404,14 +410,14 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
      if eival > 0 { mb = expr_flow(fl, ctx.cargs[ed].val); ma = fl.last_a; if (mb | ma) != 0 && contains_mut_ptr0(sm, sm.einfo[id].ty) { fl.mut_slots |= mb | ma }; fl.last_a = ma; return mb }
      fl.last_a = 0; return 0
     mi = if bid == BI_REALLOC || safety_arena.is_mut_bi0(bid): 0 elif bid == BI_READ_FD: 1 elif bid == BI_POLL: 2 else: NO
-    for ai..eival { av = ctx.cargs[ed + ai].val; if ai == mi { mb = expr_flow(fl, av); fl.mut_p |= mb | fl.last_a; if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, av) { fl.ar_m |= mb } } elif ctx.exprs[av].kind > EK_IDENT { _=expr_flow(fl, av) } }
+    for ai..eival { av = ctx.cargs[ed + ai].val; if ai == mi { mb = expr_flow(fl, av); if !safety_flow.is_interior_ptr(fl, av): fl.mut_p |= mb | fl.last_a; if !fl.in_arena_trust && safety_arena.is_ar_bi(sm, &fl.sum.is_ar, &fl.sum.has_ar, av) { fl.ar_m |= mb } } elif ctx.exprs[av].kind > EK_IDENT { _=expr_flow(fl, av) } }
     fl.last_a = 0; return 0
    if rk == RK_ENUM_VAL { ab = 0; aa = 0; for ai..eival { av = ctx.cargs[ed + ai].val; if ctx.exprs[av].kind > EK_NONE { ab |= expr_flow(fl, av); aa |= fl.last_a } }; fl.last_a = aa; return ab }
    all = 0; c_m = 0; g = 0; cg = true; top = ~0; gm = top
    if rk == RK_IFACE_CALL:
     ir1 = cei.r1; ir2 = cei.r2
     rmb = expr_flow(fl, ctx.exprs[ea].a, true, is_escape_expr_ty(sm, id),false); all = rmb | fl.last_a
-    cg = (sm.imethods[sm.ifaces[ir1].im_s + ir2].eff & EFF_MEM) != 0
+    cg = (sm.imethods[sm.ifaces[ir1].im_s + ir2].eff & (EFF_MEM | EFF_STATE)) != 0
     if cg: g = all
    else:
     cmb = expr_flow(fl, ea); cma = fl.last_a; ct = if ea < sm.einfo.len: cei.ty else: NO

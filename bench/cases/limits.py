@@ -2,12 +2,12 @@ from . import ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, INTERP_ONLY_PROFILE, Case
 
 _BOUND_WHILE = """mut closed=0
 struct Leaf: n uint
-Leaf.close() uses mem { closed+=n; n=0 }
+Leaf.close() uses state { closed+=n; n=0 }
 next(i *uint) ?Leaf:
  if *i==2: return none
  *i+=1
  Leaf{*i}
-main() uses mem:
+main() uses state:
  i=0
  while x=next(&i) inv x.n==i:
 """
@@ -47,9 +47,25 @@ CASES = [
         "loop_inv_release", "arith", "run", "pass",
         """f(x uint) uint req x>0 ens ret>0: x
 main():
- for i..1 inv false: assert(f(i)==0)
+ for i..1 inv false: assert(f(i+1)==1)
  for i..2 if i>0 inv false: assert(i==1)
 """, profiles=(("interp", ("-t", "interp", "--release")), ("nat-rel", ("-t", "native", "--release"))),
+        selfhost_strict=True,
+    ),
+    Case(
+        "req_ens_release_trap", "arith", "run", "trap:0x02",
+        """f(x uint) uint req x>0 ens ret>0: x
+main():
+ assert(f(0)==0)
+""", profiles=(("interp", ("-t", "interp", "--release")), ("nat-rel", ("-t", "native", "--release"))),
+        selfhost_strict=True,
+    ),
+    Case(
+        "req_ens_release_unchecked", "arith", "run", "pass",
+        """f(x uint) uint req x>0 ens ret>0: x
+main():
+ assert(f(0)==0)
+""", profiles=(("nat-unc", ("-t", "native", "--release", "--unchecked")),),
         selfhost_strict=True,
     ),
     Case(
@@ -356,18 +372,18 @@ struct Item: n uint
 make(): Item{17}
 wrap<T>(x T): x
 id<T>(x T): x
-main() uses mem: assert(g==17)
+main() uses state: assert(g==17)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
-        "inference_global_forward_read", "cap", "run", "pass",
+        "inference_global_forward_read", "cap", "check", "err:E105",
         """mut value uint=trust { get(item) }
 mut item=make()
 struct Item: n uint
 make(): Item{17}
 get<T>(x T): x.n
-main() uses mem { assert(value==0); assert(item.n==17) }
-""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+main() uses state { assert(value==0); assert(item.n==17) }
+""", must_contain=("state",), selfhost_strict=True,
     ),
     Case(
         "inference_global_init", "cap", "run", "pass",
@@ -375,7 +391,7 @@ main() uses mem { assert(value==0); assert(item.n==17) }
 struct Item: n uint
 get<T>(x T): x.n
 make(): Item{17}
-main() uses mem: assert(get(g)==17)
+main() uses state: assert(get(g)==17)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -438,8 +454,8 @@ apply<T>(f Fn(uint) T): f(1).n
         "inference_global_callback", "cap", "run", "pass",
         """struct Item: n uint
 mut cb=empty
-main() uses mem: assert(read(make)==17)
-make() uses mem: build(cb)
+main() uses state: assert(read(make)==17)
+make() uses state: build(cb)
 empty(): _=0
 build<T>(f fn() T) { _=f(); Item{17} }
 read<T>(f fn() T): f().n
@@ -497,7 +513,7 @@ read<T>(f fn() T): f()
         for name, code in [
             ("self", "f(): [f()]\n"),
             ("pair", "f(): (1,g())\ng(): f()\n"),
-            ("global", "mut g=f()\nf() uses mem: [g]\n"),
+            ("global", "mut g=f()\nf() uses state: [g]\n"),
         ]
     ],
 ]

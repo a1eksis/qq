@@ -12,6 +12,7 @@ check_expr(fc *FnCtx, id uint, exp uint) uint uses alloc mem io:
 
 check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.exprs[id].kind
+ if mode==MODE_WRITE && k!=EK_IDENT: closure.retire_place(fc,id)
  fc.sm.einfo[id].fallible = false; fc.sm.einfo[id].err_n = 0; fc.sm.einfo[id].is_const_arr = false
  ein = if exp == NO: NO else: fc.sm.unwrap_opts(exp)
  if k == EK_INT: return numeric.integer(fc,id,ein,id)
@@ -149,7 +150,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  ica = fc.sm.tys[ty].kind == K_ARRAY && safety_util.is_const_lval(fc, id)
  if ica: fc.sm.einfo[id].is_const_arr = true
  if fc.report && !allow_err && fc.sm.einfo[id].fallible:
-  safety_chk.emit_e112(fc, ex, (mode & MODE_CAUGHT)!=0)
+  safety_chk.emit_e112(fc.sm, id, (mode & MODE_CAUGHT)!=0)
  ty
 
 find_with_field(fc *FnCtx, nm str) uint:
@@ -161,6 +162,7 @@ find_with_field(fc *FnCtx, nm str) uint:
 
 resolve_type_node(fc *FnCtx, eid uint) uint uses alloc mem io:
  ex = fc.sm.ctx.exprs[eid]
+ if ex.kind==EK_DEREF || (ex.kind==EK_STRUCT && ex.flag): return reflect.composite_type(reflect.TypeOperand{sm=fc.sm ordinary=fc},eid)
  if ex.kind == EK_IDENT:
   rt = reflect.parse_rf_ty(ex.s); if rt != NO && rt < fc.sm.tys.len: return rt
   if fc.lookup(ex.s) != NO || shadows_type(fc, ex.s): return NO
@@ -184,7 +186,7 @@ check_mod_val(fc *FnCtx, id uint, tmi uint, nm str, ein, mode uint, fi uint, ln 
  if fc.sm.glob_map.len > 0:
   if gid = fc.sm.glob_map.get(mk):
    mono.check_priv(fc.sm, fc.module, tmi, nm, fi, ln, col, fc.report)
-   fc.eff |= EFF_MEM; fc.sm.einfo[id].rk = RK_GLOBAL; fc.sm.einfo[id].r1 = gid
+   fc.eff |= EFF_STATE; fc.sm.einfo[id].rk = RK_GLOBAL; fc.sm.einfo[id].r1 = gid
    return infer.global_type(fc,gid)
  if !as_cal && fc.sm.const_map.len > 0:
   if cid = fc.sm.const_map.get(mk):
@@ -373,7 +375,9 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
   fi = fc.sm.field_idx(sid, ex.s)
   if fi != NO:
    fc.sm.einfo[id].rk = RK_FIELD; fc.sm.einfo[id].r1 = sid; fc.sm.einfo[id].r2 = fi; fc.sm.einfo[id].r3 = if fc.sm.is_ptr(bt): 1 else: 0
-   ft = fc.sm.sfields[fc.sm.structs[sid].f_s + fi].ty; safety_chk.check_std_ptr_field(fc, sid, ft); return ft
+   ft = fc.sm.sfields[fc.sm.structs[sid].f_s + fi].ty; safety_chk.check_std_ptr_field(fc, sid, ft)
+   if as_cal && fc.sm.tys[ft].kind==K_FNPTR: closure.note_callee(fc,id,closure.field_init(fc,ex.a,fi))
+   return ft
   fc.sm.mono_limit_hit = false
   mfid = if as_cal: NO else: (fc.sm.method_map.get(pool.key_mi_buf(kb, sid, ex.s, &fc.sm.ctx.sp)) ?? NO)
   if mfid == NO: mfid = ccall.lookup_method_c(fc, sid, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
@@ -431,12 +435,15 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
   if et.kind == K_ARRAY || et.kind == K_SLICE: ee = et.a
   elif et.kind == K_BYTES || et.kind == K_STR: ee = T_U8
  if ex.b == 0: return fc.sm.mk_array(if ee != NO: ee else: T_U64, 0)
- ft = check_expr(fc, fc.sm.ctx.ids[ex.a], ee)
+ best = if ee == NO && ex.b > 1: numeric.best_array_elem(fc, ex.a, ex.b) else: 0
+ ft = check_expr(fc, fc.sm.ctx.ids[ex.a + best], ee)
  ety = if ee != NO: ee else: ft
- if ee != NO: _=ccall.check_iface_box(fc, fc.sm.ctx.ids[ex.a], ft, ee, ex.file, ex.line, ex.col)
- for i in 1..ex.b:
+ if ee != NO: _=ccall.check_iface_box(fc, fc.sm.ctx.ids[ex.a + best], ft, ee, ex.file, ex.line, ex.col)
+ for i..ex.b:
+  if i == best: continue
   el = fc.sm.ctx.ids[ex.a + i]
-  t = check_expr_m(fc, el, ety, if ee==NO: MODE_PEER else: 0)
+  exp = if ee == NO: numeric.peer_exp(fc, el, ety) else: ety
+  t = check_expr_m(fc, el, exp, if ee==NO: MODE_PEER else: 0)
   if ee == NO && fc.sm.can_widen(ety, t): ety = t
   else: _=ccall.check_iface_box(fc, el, t, ety, ex.file, ex.line, ex.col)
  if ety==T_VOID && fc.report: _=infer.value_error(fc,fc.sm.ctx.ids[ex.a])
@@ -453,6 +460,7 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
   ca = fc.sm.ctx.carms[ex.b + i]
   if ca.tag_n == 0 { rem.len = 0; has_wild = true }
   else:
+   for j..ca.tag_n: fc.sm.register_tag(fc.sm.ctx.strs[ca.tag_s+j],ex.file,ex.line,ex.col,fc.report)
    w = 0
    for j..rem.len { if !fc.sm.ctx.catch_has(ca, rem[j]) { rem[w] = rem[j]; w++ } }
    rem.len = w

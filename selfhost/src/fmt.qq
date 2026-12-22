@@ -318,6 +318,30 @@ _push_indent(sb *Buf, depth uint, unit uint):
  while n >= pad.len { sb.push(pad); n -= pad.len }
  if n > 0: sb.push(pad[..n])
 
+// Keep ordinary formatting and partial symbol excerpts independent of the parser.
+_maybe_control_block(src str) bool:
+ i=0
+ while d=str.index_of_byte(src[i..],'{'):
+  i+=d+1
+  j=i-1
+  while j>0 && _is_ws(src[j-1]): j--
+  if j>0 && src[j-1]==':': return true
+ false
+
+pkg format_file(src str, mode uint) Buf uses alloc mem io:
+ if !_maybe_control_block(src): return format_src(src,mode)
+ ctx=ast.ctx_new()
+ ctx.quiet=true
+ ctx.files.push(ast.File{path="" =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ sc=prs.Scratch{formatting=true}
+ if ctx.errs==0: _=prs.parse_module_with(&ctx,"",0,&toks,&sc)
+ if ctx.errs>0 || sc.block_colons.len==0: return format_src(src,mode)
+ clean=str.buf_from(src)
+ // A space keeps FLAG:{...} from turning into a typed literal.
+ for at in sc.block_colons: clean[at]=' '
+ format_src(clean.as_str(),mode)
+
 /// Formats `src` using `FM_CANON` (0), `FM_PRETTY` (1), or `FM_DENSE` (2).
 /// Stops after a complete line reaches `stop` bytes. Zero formats the whole source.
 format_src(src str, mode uint, stop uint=0) Buf uses alloc:
@@ -329,6 +353,7 @@ format_src(src str, mode uint, stop uint=0) Buf uses alloc:
  istack.push(0)
  use visual = vec.new<uint>(); depth = 0; braces = 0
  prev_blank = true
+ prev_doc = false
  i = 0
  while i < src.len:
   if stop>0 && sb.len>=stop: return sb
@@ -345,8 +370,9 @@ format_src(src str, mode uint, stop uint=0) Buf uses alloc:
   ws_end = 0
   while ws_end < raw.len && (raw[ws_end] == ' ' || raw[ws_end] == '\t'): ws_end++
   body = raw[ws_end..]
-  if body.len == 0:
-   if mode != FM_DENSE && !prev_blank && sb.len > 0:
+  if body.len == 0 || (mode == FM_DENSE && cut == ws_end && !doc.is_doc(body)):
+   // Removing a separator must not attach a module comment to the next declaration.
+   if !prev_blank && (mode != FM_DENSE || prev_doc):
     sb.push_byte('\n')
     prev_blank = true
    continue
@@ -355,12 +381,11 @@ format_src(src str, mode uint, stop uint=0) Buf uses alloc:
   code = str.trim_right(body[..cpos])
   has_cmt = cpos < body.len
   cmt = if has_cmt: str.trim_right(body[cpos..]) else: ""
-  is_doc = has_cmt && str.starts_with(cmt, "///")
+  prev_doc = code.len == 0
   // Lines starting inside delimiters (including the closing line) cannot dedent the outer block.
   if depth > 0 && visual.len == 0: visual.extend_slice(istack.as_slice())
   stack = if depth == 0: &istack else: &visual
   if code.len == 0:
-   if mode == FM_DENSE && !is_doc: continue
    d = _indent_depth_comment(stack, ind)
    _push_indent(&sb, d, unit)
    sb.push(cmt)
@@ -370,7 +395,7 @@ format_src(src str, mode uint, stop uint=0) Buf uses alloc:
   d = _indent_depth_code(stack, ind)
   _push_indent(&sb, d, unit)
   depth, braces = _fmt_code_line(code, mode, &sb, depth, braces)
-  if has_cmt && (mode != FM_DENSE || is_doc):
+  if has_cmt && mode != FM_DENSE:
    sb.push_byte(' ')
    sb.push(cmt)
   sb.push_byte('\n')

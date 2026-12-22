@@ -88,8 +88,8 @@ impl Checker<'_> {
         let sig = &self.fns[f.0 as usize];
         let effects = sig.declared_effects.0 | sig.inferred_effects.0;
         root == other && slot < 16 && !sig.fallible && !sig.has_trust && !sig.has_arena_trust
-            && effects & !(Effects::MEM.0 | Effects::DIV.0) == 0
-            && (head_slot != 0 || (effects & Effects::MEM.0 == 0 && self.scalar_update(arena, f)))
+            && effects & !(Effects::MEM.0 | Effects::STATE.0 | Effects::DIV.0) == 0
+            && (head_slot != 0 || (effects & (Effects::MEM.0 | Effects::STATE.0) == 0 && self.scalar_update(arena, f)))
             && !sum.closes_slot(f, slot) && !sum.arena_mutates_slot(f, slot)
             && !sum.stores_to_global(f, slot) && !sum.stores_into(f, slot, slot)
     }

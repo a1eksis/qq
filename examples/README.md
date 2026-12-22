@@ -26,6 +26,15 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory target/graph
 
 Open [localhost:8000](http://127.0.0.1:8000/). The graph runs in your tab.
 
+To call the [counter](web_counter.qq) from JavaScript, build it with `qq build -t web --export change --export on_reset -o target/counter examples/web_counter.qq` and serve `target/counter` as above. Run this in the page’s console. The `n` in `3n` passes a JavaScript BigInt for qq’s 64-bit `int`.
+
+```js
+const {ready} = await import("./qq_web.js")
+const {instance} = await ready
+instance.exports.change(3n)
+instance.exports.on_reset()
+```
+
 ## Audit a site offline
 
 [The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks the inputs and decodes DNS records. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.

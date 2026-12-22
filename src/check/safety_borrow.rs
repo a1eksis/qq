@@ -117,10 +117,17 @@ impl Checker<'_> {
             Expr::Field { base, name } => {
                 self.pointer_roots(arena, id, sum, sc, st, &mut out.0);
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
-                else if self.is_escape_expr_ty(id) { self.collect_owners(arena, *base, sum, sc, st, out); }
+                else if self.is_escape_expr_ty(id) && !self.copy_row(arena, *base, sum, sc, st, out) {
+                    self.collect_owners(arena, *base, sum, sc, st, out);
+                }
             }
             Expr::Index { base, .. } => if self.is_escape_expr_ty(id) { self.index_owners(arena, *base, sum, sc, st, out); },
-            Expr::Deref(ptr) if self.is_escape_expr_ty(id) => self.deref_owners(arena, (id, *ptr), sum, sc, st, out),
+            Expr::Deref(ptr) if self.is_escape_expr_ty(id) => {
+                if !self.copy_row(arena, *ptr, sum, sc, st, out) {
+                    self.collect_place_owners(arena, id, sum, sc, st, &mut out.0);
+                    self.collect_place_arena(arena, *ptr, sum, sc, st, &mut out.1);
+                }
+            }
             Expr::Cast { inner: base, .. } | Expr::Try(base) => self.collect_owners(arena, *base, sum, sc, st, out),
             Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } | Expr::Coalesce { lhs, rhs } => {
                 self.collect_owners(arena, *lhs, sum, sc, st, out);
@@ -228,7 +235,10 @@ impl Checker<'_> {
             if fa & 1 != 0 { out.1.insert(sv); }
         }
         if let Some(r) = recv {
-            if fm & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
+            if fm & 1 != 0 {
+                if self.is_uninit_method(func, "take") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
+                else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
+            }
             if fa & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }
         }
         for (ai, a) in args.iter().enumerate() {

@@ -2,12 +2,12 @@
 
 import cli_aux.*; import pool.*
 struct Flags:
- target, opt, out, hdr_out, def_out, filter, affected str
- release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl, strict_borrows bool
+ target, opt, out, hdr_out, def_out, filter, affected, receipt str
+ release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, warn_leaks, freestanding, has_sl, strict_borrows, verify_out bool
  stack_limit, interleave uint
- files, pargs Vec<str>
+ files, pargs, exports Vec<str>
 
-main() int uses io alloc mem sync net:
+main() int uses io alloc mem sync net state:
  n = os.argc()
  if n <= 1 { help.usage(); return 0 }
  cmd = os.argv(1)
@@ -65,10 +65,8 @@ _def_out(sp *Pool, t, src str) str:
  elif _is_x64_win(t) || (t == "native" && _win_host()): "a.exe"
  else: "a.out"
 
-Flags.close() uses alloc { files.close(); pargs.close() }
-
 _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
- fl = Flags{target=if _mac_host(): "aarch64" else: "native" files=vec.new<str>() pargs=vec.new<str>()}
+ fl = Flags{target=if _mac_host(): "aarch64" else: "native"}
  i = st
  while i < n:
   a = os.argv(i)
@@ -81,6 +79,10 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && a == "-o":
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.out = os.argv(i); fl.has_out = true
+  elif allow_out && a=="--export":
+   if i+1>=n || os.argv(i+1).len==0 || str.starts_with(os.argv(i+1),"-"):
+    _=err_arg(sub,a); fl.target="ERR"; return fl
+   i++; fl.exports.push(os.argv(i))
   elif allow_out && a == "--emit-header": fl.emit_hdr = true
   elif allow_out && str.starts_with(a, "--emit-header="):
    if a.len <= 14 { _ = err_arg(sub, "--emit-header"); fl.target = "ERR"; return fl }
@@ -91,6 +93,9 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif allow_out && str.starts_with(a, "--header="):
    if a.len <= 9 { _ = err_arg(sub, "--header"); fl.target = "ERR"; return fl }
    fl.emit_hdr = true; fl.hdr_out = a[9..]
+  elif allow_out && a == "--verify-output": fl.verify_out = true
+  elif allow_out && a == "--receipt" { if i + 1 >= n || os.argv(i + 1).len == 0 { _ = err_arg(sub, a); fl.target = "ERR"; return fl }; i++; fl.receipt = os.argv(i) }
+  elif allow_out && str.starts_with(a, "--receipt=") { if a.len <= 10 { _ = err_arg(sub, "--receipt"); fl.target = "ERR"; return fl }; fl.receipt = a[10..] }
   elif allow_out && a == "--emit-def": fl.emit_def = true
   elif allow_out && str.starts_with(a, "--emit-def="):
    if a.len <= 11 { _ = err_arg(sub, "--emit-def"); fl.target = "ERR"; return fl }
@@ -139,7 +144,7 @@ _link_ready(p str) bool:
 _move_link(src,dst str) bool:
  if !valid_output(dst, fs.path_kind(dst)): return false
  if sys_rename(src, dst) != 0:
-  fs.copy_file_ex(src, dst, true) !_ { io.eprint("qq: move failed: "); io.eprintln(dst); return false }
+  fs.copy_file_ex(src, dst, true, 0o644, true) !_ { io.eprint("qq: move failed: "); io.eprintln(dst); return false }
  true
 
 _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
@@ -157,12 +162,15 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  dll_base = c_hdr.path_base(out,is_win)
  dll_nm = if dll_base in "",".","..": "qq.dll" else: dll_base
  link_out = join3(sp, stage_dir, "/", if is_st: "qq.a" elif is_dll: dll_nm elif is_win: "qq.exe" else: "qq")
- if !write_file_out(tmp_c, c_src, false):
+ fs.write_atomic(tmp_c, c_src) !_:
+  io.eprint("qq: failed to write "); io.eprintln(tmp_c)
   fs.remove_all(stage_dir) !_: _ = 0
   return false
  oflag = join2(sp, "-O", opt)
  use av=vec.with_cap<str>(28)
- av.push(if is_dll && !is_win: "x86_64-w64-mingw32-gcc" else: "clang")
+ cc = if is_dll && !is_win: "x86_64-w64-mingw32-gcc" elif source_path.on_windows(): source_path.resolve_win_tool(sp, "clang") else: "clang"
+ if cc.len == 0 { io.eprintln("qq build: clang not found on PATH outside current directory"); fs.remove_all(stage_dir) !_: _ = 0; return false }
+ av.push(cc)
  av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
  if is_sh { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
  elif is_st:
@@ -185,16 +193,7 @@ _compile_c(sp *Pool, c_src str, out str, opt str, tgt str) bool:
  rc = os.exec(av.as_slice())
  if is_dll && !is_win && rc == -1:
   io.eprintln("qq build: -t dll requires Windows clang or x86_64-w64-mingw32-gcc (use -o <name>.c --emit-header to emit C11 DLL source + .def + .h on any OS)")
- if rc == 0 && is_st:
-  if is_mac:
-   ar_av str[6] = ["libtool", "-static", "-D", "-o", link_out, tmp_o]
-   rc = os.exec(ar_av[..])
-  else:
-   ar_d str[4] = ["ar", "rcsD", link_out, tmp_o]
-   rc = os.exec(ar_d[..])
-   if is_win && rc == -1 { ar_d[0] = "llvm-ar"; rc = os.exec(ar_d[..]) }
-   if rc > 0 { ar_d[1] = "rcs"; rc = os.exec(ar_d[..]) }
-   if is_win && rc == -1: io.eprintln("qq build: -t staticlib requires ar or llvm-ar")
+ if rc == 0 && is_st: rc = source_path.run_static_ar(sp, is_mac, is_win, link_out, tmp_o)
  imp = if is_dll && is_win: c_hdr.replace_ext(sp, link_out, ".lib") else: ""
  // Validate the DLL and its import library before replacing either output.
  ok = rc == 0 && _link_ready(link_out) && (imp.len == 0 || _link_ready(imp))
@@ -240,7 +239,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
   if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
-_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str) int:
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
@@ -269,7 +268,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   use r = rv32_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_wasm(tgt) || _is_web(tgt):
-  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt))
+  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt), exports)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if tgt in "c11","native":
   c_src = cgen.emit_c_ex(sm, entry, release, is_test, unchecked)
@@ -277,20 +276,6 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   return if ok: 0 else: 1
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
-
-_emit_web_bundle(sp *Pool, sm *tys.Sema, entry uint, release, unchecked bool, out, title str) int:
- use r = wasm_gen.emit_wasm_ex(sm, entry, release, false, unchecked, true)
- if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 }
- d = if out.len > 1 && out[out.len - 1] == '/': out[..out.len - 1] else: out
- k = fs.path_kind(d)
- if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
- elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }
- use js = wasm_web.web_js_runtime("app.wasm", r.has_gpu)
- use html = wasm_web.web_index_html(title)
- ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
- if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
- if ok: ok = write_file_out(join2(sp, d, "/index.html"), html.as_str(), false)
- if ok: 0 else: 1
 
 _write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web bool) str:
  use js = if is_web: wasm_web.web_node_runner(wasm_p, is_test) else: wasm_node.node_runner(wasm_p, is_test)
@@ -328,26 +313,34 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
   if ir.stderr.len>0: io.eprint(ir.stderr.as_str())
   if ir.ok: return ir.code as int
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
-  io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code))
-  return 1
- rc=if cmd=="build" && _is_web(fl.target):
-  _emit_web_bundle(paths,&sm,sm.main_fn,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]))
+  if ir.err_tag!=0 { io.eprintln(f"qq [interp]: returned error '{sm.tag_name(ir.err_tag)}' (0x{ir.err_tag:08x})"); return 1 }
+  io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code)); return 1
+ rc=if cmd=="build" && (fl.verify_out || fl.receipt.len>0) && receipt.can_verify(fl.target):
+  receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..])
+ elif cmd=="build" && _is_web(fl.target):
+  wasm_web.bundle(paths,&sm,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]),fl.exports[..])
  elif cmd=="build" && _is_clib(fl.target): _emit_clib(paths,&sm,fl,out)
- else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out)
+ else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..])
+ if cmd=="build" && rc==0 && fl.receipt.len>0 && !receipt.can_verify(fl.target):
+  rc=receipt.emit_file_receipt(paths,&sm,fl.files[..],fl.target,fl.release,out,fl.receipt)
  t3=os.now_ns()
  if fl.timings: print_timings(t1-t0,t2-t1,"emit",t3-t2,t3-t0)
  rc
 
 _cmd_compile(cmd str,st,n uint) int:
  use paths=pool_new()
- use fl=_parse_flags(cmd,st,n,cmd=="build",false)
+ fl=_parse_flags(cmd,st,n,cmd=="build",false)
  if fl.target=="ERR": return 2
+ if fl.exports.len>0 && !_is_wasm(fl.target) && !_is_web(fl.target):
+  io.eprintln("qq build: --export requires -t wasm32 or -t web")
+  return 2
  if cmd=="run"&&!_is_run_tgt(fl.target) { io.eprint("qq run: unsupported target "); io.eprintln(fl.target); return 2 }
  if fl.files.len==0:
   ent=resolve_entry(&paths)
   if ent.len==0: return 2
   fl.files.push(ent)
  if cmd=="build":
+  if fl.verify_out && !receipt.can_verify(fl.target) { io.eprintln("qq build: --verify-output requires -t aarch64|aarch64-linux|x86_64-linux|x86_64-windows|wasm32|web"); return 2 }
   if fl.emit_hdr && !_is_clib(fl.target) { io.eprintln("qq build: --emit-header requires -t dylib, -t so, -t dll, or -t staticlib"); return 2 }
   if fl.emit_def && fl.target != "dll" { io.eprintln("qq build: --emit-def requires -t dll"); return 2 }
   out=if fl.has_out: fl.out else: _def_out(&paths, fl.target, fl.files[0])
@@ -386,14 +379,18 @@ _push_jcase(jb *Buf, cnt *uint, fpath,tname str,ok,skipped bool):
  if skipped: jb.push(",\"skipped\":true")
  jb.push(if ok&&!skipped: ",\"ok\":true}" else: ",\"ok\":false}")
 
+_test_path(sm const *tys.Sema,fid uint,root str) str:
+ f=&sm.fns[fid]
+ if f.module==0: root else: sm.ctx.files[f.file].path
+
 _cmd_test(st,n uint,cmd str) int:
- use fl = _parse_flags("test", st, n, false, true)
+ paths=pool_new()
+ fl = _parse_flags("test", st, n, false, true)
  if cmd!="test": fl.fail_only=true
  if cmd=="d": fl.diff=true
  if fl.affected.len>0 && fl.files.len>1 { io.eprintln("qq test --affected: specify one root file"); return 2 }
  if fl.target=="ERR": return 2
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 }
- use paths=pool_new()
  if fl.files.len == 0 { ent = resolve_entry(&paths); if ent.len==0 { return 2 }; fl.files.push(ent) }
  web = _is_web(fl.target)
  wasm = _is_wasm(fl.target) || web
@@ -420,35 +417,39 @@ _cmd_test(st,n uint,cmd str) int:
    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<check>", false,false)
    else { io.print("  FAIL  "); io.print(fpath); io.println("  [check error]") }
    continue
-  use depth=vec.new<uint>()
+  // Diagnose the symbol even on an empty selection. Build the graph at the first candidate.
+  pending=0
   if fl.affected.len>0:
-   msg=impact.affected(&sm,fl.affected,&depth)
+   pending,msg=impact.resolve_fn(sm.ctx,fl.affected)
    if msg.len>0:
     total++; failed++
     _=query_error(fl.affected,msg,false)
     if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<affected>",false,false)
     continue
-  // Only the root module was requested. The drivers number the remaining tests in order.
+  // Only --affected follows imports. The drivers number retained tests in order.
+  use depth=vec.new<uint>()
   use cases=vec.new<uint>()
   for i..sm.fns.len:
-   f = sm.fns[i]
+   f = &sm.fns[i]
    if !f.is_test: continue
-   if f.module == 0 && (depth.len==0 || depth[i]!=ast.NO) && (fl.filter.len == 0 || str.contains(f.name, fl.filter)): cases.push(i)
-   else: sm.fns[i].is_test = false
+   if (f.module==0 || fl.affected.len>0) && (fl.filter.len==0 || str.contains(f.name,fl.filter)):
+    if pending!=0 { impact.affected(&sm,pending,&depth); pending=0 }
+    if depth.len==0 || depth[i]!=ast.NO { cases.push(i); continue }
+   sm.fns[i].is_test=false
   if cases.len==0: continue
   drop_plan.materialize_views(&sm)
   use sp=pool_new()
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""
-  bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin) == 0
+  bok = if use_interp: true else: _emit_target(&sp, &sm, ast.NO, fl.target, "0", fl.release, true, fl.unchecked, bin, []) == 0
   if bok && wasm { js_p = _write_wasm_runner(&sp, bin, true, web); if js_p.len == 0: bok = false }
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
-   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin) != 0: bok = false
+   if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, []) != 0: bok = false
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
-    if fl.as_json: _push_jcase(&jb, &jcnt, fpath, sm.fns[cases[ti]].name, false,false)
+    if fl.as_json: _push_jcase(&jb, &jcnt, _test_path(&sm,cases[ti],fpath), sm.fns[cases[ti]].name, false,false)
     elif ti == 0 { io.print("  FAIL  "); io.print(fpath); io.println("  [compile error]") }
    if !use_interp: _ = remove_file(bin)
    if js_p.len > 0: _ = remove_file(js_p)
@@ -468,10 +469,10 @@ _cmd_test(st,n uint,cmd str) int:
    if !ok { failed++; skipped=false }
    elif skipped: skips++
    if fl.as_json:
-    if !fl.fail_only||!ok: _push_jcase(&jb,&jcnt,fpath,sm.fns[fid].name,ok,skipped)
+    if !fl.fail_only||!ok: _push_jcase(&jb,&jcnt,_test_path(&sm,fid,fpath),sm.fns[fid].name,ok,skipped)
    elif !fl.fail_only || !ok:
     io.print(if skipped: "  SKIP  " elif ok: "  PASS  " else: "  FAIL  ")
-    io.print(fpath); io.print(" :: \""); io.print(sm.fns[fid].name); io.println("\"")
+    io.print(_test_path(&sm,fid,fpath)); io.print(" :: \""); io.print(sm.fns[fid].name); io.println("\"")
   if !use_interp: _ = remove_file(bin)
   if js_p.len > 0: _ = remove_file(js_p)
   if dbin.len > 0: _ = remove_file(dbin)

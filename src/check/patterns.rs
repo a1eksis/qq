@@ -1,9 +1,19 @@
 use super::collect::Checker;
 use super::fx::{FnCtx, NO_TY};
+use super::numeric::Rank;
 use super::safety_state::{Dest, OwnerPair, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::is_escape_ty;
+use super::stmt::IfParts;
 use super::*;
+
+fn pat_binds(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Or(ps) => ps.iter().any(pat_binds),
+        Pattern::Variant { binds, .. } => binds.iter().any(|b| b != "_"),
+        _ => false,
+    }
+}
 
 impl Checker<'_> {
     // Named places transfer on the binding arm. A compound value must instead
@@ -11,7 +21,133 @@ impl Checker<'_> {
     pub(super) fn binding_dest(&self, arena: &Arena, id: ExprId, bind: bool, sum: &SafetySummaries) -> Dest {
         if bind && matches!(arena.get_expr(id).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. }
             | Expr::Try(_) | Expr::Catch { .. } | Expr::Coalesce { .. } | Expr::Trust { .. } | Expr::Call { .. })
-            && sum.is_owning_expr(&self.types, &self.expr_ty, id) { Dest::Move } else { Dest::Read }
+            && sum.is_move_expr(&self.types, &self.expr_ty, id) { Dest::Move } else { Dest::Read }
+    }
+
+    pub(super) fn best_array_elem(&self, arena: &Arena, ctx: &FnCtx, elems: &[ExprId]) -> usize {
+        let (mut best, mut br) = (0, self.rank(arena, ctx, elems[0]));
+        for (i, &el) in elems.iter().enumerate().skip(1) {
+            if br == Rank::Fixed { break; }
+            let r = self.rank(arena, ctx, el);
+            if r > br { br = r; best = i; }
+        }
+        best
+    }
+
+    pub(super) fn peer_exp(&self, arena: &Arena, ctx: &FnCtx, id: ExprId, seed: TyId) -> Option<TyId> {
+        if self.types.is_float(seed) { return Some(seed); }
+        let r = self.rank(arena, ctx, id);
+        if r == Rank::IntExpr { return None; }
+        if r <= Rank::Negative && let Ty::Int { bits, signed } = *self.types.get(seed)
+            && let Some(ex) = self.comparison_int(arena, ctx, id) && !ex.fits(bits, signed)
+        {
+            let wide = if ex.neg || signed && ex.fits(64, true) { self.types.i64_ } else { self.types.u64_ };
+            if self.types.can_widen(seed, wide) { return None; }
+        }
+        Some(seed)
+    }
+
+    fn block_rank(&self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], has_bind: bool) -> Option<Rank> {
+        if self.stmts_diverge(arena, body) { return None; }
+        if !has_bind && let [sid] = body && let Stmt::Expr(e) = arena.get_stmt(*sid).0 {
+            return Some(self.rank(arena, ctx, *e));
+        }
+        Some(Rank::Fixed)
+    }
+
+    fn arm_exp_block(&self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], has_bind: bool, seed: TyId) -> Option<TyId> {
+        if !has_bind && let [sid] = body && let Stmt::Expr(e) = arena.get_stmt(*sid).0 {
+            self.peer_exp(arena, ctx, *e, seed)
+        } else { Some(seed) }
+    }
+
+    fn best_if_branch(&self, arena: &Arena, ctx: &FnCtx, p: &IfParts<'_>) -> usize {
+        let Some(mut br) = self.block_rank(arena, ctx, p.then_body, p.cond_bind.is_some()) else { return 0 };
+        if br == Rank::Fixed { return 0; }
+        let mut best = 0;
+        for (i, (eb, _, ebody)) in p.elifs.iter().enumerate() {
+            if let Some(r) = self.block_rank(arena, ctx, ebody, eb.is_some()) && r > br {
+                br = r; best = i + 1;
+                if br == Rank::Fixed { return best; }
+            }
+        }
+        if let Some(r) = self.block_rank(arena, ctx, p.else_body, false) && r > br { p.elifs.len() + 1 } else { best }
+    }
+
+    pub(super) fn check_if(&mut self, arena: &Arena, ctx: &mut FnCtx, p: &IfParts<'_>, tail_exp: Option<TyId>, stmt_id: Option<StmtId>) -> TyId {
+        let ct = self.check_cond(arena, ctx, p.cond, p.cond_bind.as_deref(), tail_exp);
+        let req_c = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
+        let strict_void = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void);
+        let best = if tail_exp.is_none() && req_c && !p.else_body.is_empty() { self.best_if_branch(arena, ctx, p) } else { 0 };
+        if best > 0 {
+            let ects: Vec<_> = p.elifs.iter().map(|(eb, ec, _)| self.check_cond(arena, ctx, *ec, eb.as_deref(), None)).collect();
+            let bspan = if best <= p.elifs.len() { arena.get_expr(p.elifs[best - 1].1).1 } else { arena.get_expr(p.cond).1 };
+            let bbody = if best <= p.elifs.len() { p.elifs[best - 1].2.as_slice() } else { p.else_body };
+            ctx.push_scope();
+            if best <= p.elifs.len() && let Some(bn) = &p.elifs[best - 1].0 { ctx.define(bn, self.types.unwrap_opt(ects[best - 1]).unwrap_or(ects[best - 1])); }
+            let bt0 = self.check_block(arena, ctx, bbody, None);
+            let (mut res, mut res_ca, mut res_div) = (bt0, self.block_has_const_arr(arena, bbody), bt0 == self.types.void && self.stmts_diverge(arena, bbody));
+            ctx.pop_scope();
+            let seed = (res != self.types.void && res != self.types.error).then_some(res);
+            ctx.push_scope();
+            if let Some(bn) = p.cond_bind {
+                let bt = self.types.unwrap_opt(ct).unwrap_or(ct);
+                ctx.define(bn, bt);
+                if ctx.report && let Some(sid) = stmt_id { self.stmt_var_ty.insert(sid, bt); }
+            }
+            let texp = seed.and_then(|s| self.arm_exp_block(arena, ctx, p.then_body, p.cond_bind.is_some(), s));
+            let th = self.check_block(arena, ctx, p.then_body, texp);
+            ctx.pop_scope();
+            (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), th, p.then_body, req_c, strict_void, bspan);
+            for (i, ((eb, ec, ebody), ect)) in p.elifs.iter().zip(ects).enumerate() {
+                if i + 1 == best { continue; }
+                ctx.push_scope();
+                if let Some(bn) = eb { ctx.define(bn, self.types.unwrap_opt(ect).unwrap_or(ect)); }
+                let exp = seed.and_then(|s| self.arm_exp_block(arena, ctx, ebody, eb.is_some(), s));
+                let et = self.check_block(arena, ctx, ebody, exp);
+                ctx.pop_scope();
+                (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, ebody, req_c, strict_void, arena.get_expr(*ec).1);
+            }
+            if best <= p.elifs.len() {
+                ctx.push_scope();
+                let exp = seed.and_then(|s| self.arm_exp_block(arena, ctx, p.else_body, false, s));
+                let et = self.check_block(arena, ctx, p.else_body, exp);
+                ctx.pop_scope();
+                res = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0;
+            }
+            return res;
+        }
+        ctx.push_scope();
+        if let Some(bn) = p.cond_bind {
+            let bt = self.types.unwrap_opt(ct).unwrap_or(ct);
+            ctx.define(bn, bt);
+            if ctx.report && let Some(sid) = stmt_id { self.stmt_var_ty.insert(sid, bt); }
+        }
+        let mut res = self.check_block(arena, ctx, p.then_body, tail_exp);
+        let mut res_ca = self.block_has_const_arr(arena, p.then_body);
+        let mut res_div = res == self.types.void && self.stmts_diverge(arena, p.then_body);
+        ctx.pop_scope();
+        for (eb, ec, ebody) in p.elifs {
+            let ect = self.check_cond(arena, ctx, *ec, eb.as_deref(), None);
+            ctx.push_scope();
+            if let Some(bn) = eb { ctx.define(bn, self.types.unwrap_opt(ect).unwrap_or(ect)); }
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let et = self.check_block(arena, ctx, ebody, exp);
+            ctx.pop_scope();
+            (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, ebody, req_c, strict_void, arena.get_expr(*ec).1);
+        }
+        if p.else_body.is_empty() {
+            if ctx.report && stmt_id.is_none() && self.check_nonnull_ty(res) {
+                self.diags.error("E116", arena.get_expr(p.cond).1, format!("'if' expression of non-null type '{}' requires an 'else' branch", self.types.display(res)));
+            }
+            self.types.void
+        } else {
+            ctx.push_scope();
+            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let et = self.check_block(arena, ctx, p.else_body, exp);
+            ctx.pop_scope();
+            self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0
+        }
     }
 
     pub(super) fn check_match(&mut self, arena: &Arena, ctx: &mut FnCtx, scrut: ExprId, arms: &[MatchArm], tail_exp: Option<TyId>, is_expr: bool) -> TyId {
@@ -19,11 +155,33 @@ impl Checker<'_> {
         let st = match *self.types.get(st0) { Ty::Ptr { inner, .. } if matches!(self.types.get(inner), Ty::Enum(_)) => inner, _ => st0 };
         let req_c = is_expr || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
         let strict_void = is_expr || tail_exp.is_some_and(|t| t != self.types.void);
+        let mut best = 0;
+        if tail_exp.is_none() && req_c && arms.len() > 1
+            && let Some(mut br) = self.block_rank(arena, ctx, &arms[0].body, pat_binds(&arms[0].pat)) && br < Rank::Fixed
+        {
+            for (i, arm) in arms.iter().enumerate().skip(1) {
+                if let Some(r) = self.block_rank(arena, ctx, &arm.body, pat_binds(&arm.pat)) && r > br {
+                    br = r; best = i;
+                    if br == Rank::Fixed { break; }
+                }
+            }
+        }
         let (mut res, mut res_ca, mut res_div) = (self.types.void, false, true);
-        for arm in arms {
+        if best > 0 {
+            let ba = &arms[best];
+            ctx.push_scope();
+            self.check_pattern(ctx, st, &ba.pat, ba.span, true);
+            let at = self.check_block(arena, ctx, &ba.body, None);
+            ctx.pop_scope();
+            (res, res_ca, res_div) = (at, self.block_has_const_arr(arena, &ba.body), at == self.types.void && self.stmts_diverge(arena, &ba.body));
+        }
+        let seed = (best > 0 && res != self.types.void && res != self.types.error).then_some(res);
+        for (i, arm) in arms.iter().enumerate() {
+            if best > 0 && i == best { continue; }
             ctx.push_scope();
             self.check_pattern(ctx, st, &arm.pat, arm.span, true);
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let exp = if let Some(s) = seed { self.arm_exp_block(arena, ctx, &arm.body, pat_binds(&arm.pat), s) }
+                else { tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res)) };
             let at = self.check_block(arena, ctx, &arm.body, exp);
             ctx.pop_scope();
             (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), at, &arm.body, req_c, strict_void, arm.span);
@@ -140,7 +298,7 @@ impl Checker<'_> {
         let mut_b = binding_layout(first, en).find_map(|(b, t)| (b != "_" && super::safety_util::contains_mut_ptr(&self.types, t, &mut Vec::new())).then_some(t));
         if let Some(bt) = mut_b { self.check_const_match(arena, arm.0, bt, sum, sc); }
         let en = &self.types.enums[eid.0 as usize];
-        let takes = !borrowed && binding_layout(first, en).any(|(b, t)| b != "_" && sum.is_owning_ty(&self.types, t));
+        let takes = !borrowed && binding_layout(first, en).any(|(b, t)| b != "_" && sum.is_move_ty(&self.types, t));
         if takes {
             // A wildcard keeps its owner. Transfer only when this arm extracts a payload.
             sc.auto.arm = Some(arm);
@@ -151,8 +309,8 @@ impl Checker<'_> {
         let mut owners_to_bind = Vec::new();
         bindings(first, en, &mut |i, b, ty| {
             let bv = sc.def_var((8 + i as u32, a.span.start), b);
-            if sum.is_owning_ty(&self.types, ty) {
-                if borrowed { sc.match_owners.push((bv, false)); } else { owners_to_bind.push((i, bv, ty)); }
+            if sum.is_move_ty(&self.types, ty) {
+                if borrowed { sc.match_owners.push((bv, false)); } else if sum.is_owning_ty(&self.types, ty) { owners_to_bind.push((i, bv, ty)); }
             } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
                 st.bind(bv, false, false, OwnerPair::default());
                 return;

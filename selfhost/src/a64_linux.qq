@@ -1,55 +1,43 @@
 /// Zero-libc static `aarch64-linux` (`svc #0`) runtime thunks, `_start`, and ELF64/raw linkers.
 
 import a64_asm.*; import a64_rt.*; import ast.*
-// Linux asm-generic AArch64 syscall numbers.
-SYS_MKDIRAT = 34; SYS_UNLINKAT = 35; SYS_FACCESSAT = 48; SYS_FCHMODAT = 53
-SYS_OPENAT = 56; SYS_CLOSE = 57; SYS_READ = 63; SYS_WRITE = 64; SYS_FSTAT = 80
-SYS_EXIT_GROUP = 94; SYS_CLOCK_GETTIME = 113; SYS_MUNMAP = 215; SYS_MREMAP = 216
-SYS_MMAP = 222; SYS_GETRANDOM = 278
+import std/bytes
+import linux_abi.*
 
 _X8 = 8; _TRAP_OOM = 0x12; _BRK0 word = 0xd4200000
-_STAT_SZ = 128; _STAT_SIZE_OFF = 48; _AT_FDCWD_INV = 99 // sizeof(stat)=128, st_size@48, ~99==-100 (AT_FDCWD)
+pkg const AT_FDCWD_INV = 99 // ~99 == -100 (AT_FDCWD)
 
 struct LinuxRtOut: ok bool, err str, rt RtOut
 struct LinkOut: ok bool, err str, buf Buf
 
-_bit(mask, id uint) bool: (mask & (1 << id)) != 0
-_svc(a *Asm, nr uint) { a.movz(_X8, nr, 0); a.emit(0xd4000001) } // svc #0
-_cmn_imm(a *Asm, rn, imm12 uint): a.emit(0xb100001f | ((imm12 & 0xfff) << 10) | (rn << 5))
+pkg has_rt(mask, id uint) bool: (mask & (1 << id)) != 0
+pkg svc(a *Asm, nr uint) uses alloc { a.movz(_X8, nr, 0); a.emit(0xd4000001) } // svc #0
 /// Converts Linux `-errno` (`-4095..=-1`) in X0 into `-1`.
-_norm_err(a *Asm) { _cmn_imm(a, 0, 4095); a.movn(9, 0, 0); a.csel(0, 9, 0, CC_HS) }
+pkg norm_err(a *Asm) uses alloc { a.adds_imm(31, 0, 4095); a.movn(9, 0, 0); a.csel(0, 9, 0, CC_HS) }
 _rt_err(msg str) LinuxRtOut: LinuxRtOut{ok=false err=msg rt=RtOut{argc_off=0 data_sz=0 fmt_pos=NO trap_pos=NO init_hwc_pos=NO rt_pos=vec.new<uint>() rt_imp=vec.new<uint>()}}
 _link_err(msg str) LinkOut: LinkOut{ok=false err=msg buf=str.buf_new()}
 
-_check_used(used uint) str:
- if _bit(used, RT_RUN_PROC): return "aarch64-linux does not support run_proc"
- supp = (1 << RT_ALLOC) | (1 << RT_REALLOC) | (1 << RT_FREE) | (1 << RT_WRITE_FD) | (1 << RT_READ_FD) | (1 << RT_EXIT)
- supp |= (1 << RT_CLOSE_FD) | (1 << RT_OPEN_FD) | (1 << RT_FILE_SIZE) | (1 << RT_FILE_EXISTS) | (1 << RT_REMOVE_FILE) | (1 << RT_MKDIR) | (1 << RT_CHMOD_EXEC)
- supp |= (1 << RT_ARGS_LEN) | (1 << RT_ARG) | (1 << RT_GETENV) | (1 << RT_CLOCK_NS) | (1 << RT_UNIX_MS) | (1 << RT_PUTS) | (1 << RT_EPUTS) | (1 << RT_PRINT_U) | (1 << RT_PRINT_I) | (1 << RT_PRINT_F)
- supp |= (1 << RT_MEMMOVE) | (1 << RT_MEMSET) | (1 << RT_STR_EQ) | (1 << RT_SYS_RANDOM) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_SW)
- supp |= (1 << RT_TH_SPAWN) | (1 << RT_TH_JOIN) | (1 << RT_SLEEP_NS) | (1 << RT_CPU_COUNT)
- supp |= (1 << RT_MU_NEW) | (1 << RT_MU_FREE) | (1 << RT_MU_LOCK) | (1 << RT_MU_UNLOCK) | (1 << RT_CV_NEW) | (1 << RT_CV_FREE) | (1 << RT_CV_WAIT) | (1 << RT_CV_SIG) | (1 << RT_CV_BCAST)
- if (used & ~supp) != 0: return "aarch64-linux does not support requested runtime operation"
- ""
+const _UNSUPPORTED = "aarch64-linux does not support requested runtime operation"
 
 /// Formats `[lead] + tag8 (LE) + u64(X0) + '\n'` ending at `SP + fend` and writes to fd 2.
 emit_write_tag(a *Asm, fmt_pos, fend, tag8, lead uint) uses alloc:
- emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); _svc(a, SYS_WRITE)
+ emit_write_tag_prep(a, fmt_pos, fend, tag8, lead); svc(a, SYS_WRITE)
 
 /// Emits used zero-libc Linux AArch64 runtime thunks; returns `ok=false` on unsupported ops.
 emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool, ro *Buf) LinuxRtOut uses alloc mem:
- bad = _check_used(used)
- if bad.len > 0: return _rt_err(bad)
+ if (used & 1) != 0 || (used >> RT_COUNT) != 0: return _rt_err(_UNSUPPORTED)
  argc_off = align_up(glob_sz, 16)
- rpos = vec.with_cap<uint>(RT_COUNT)
+ rpos = vec.filled<uint>(RT_COUNT, NO)
  rimp = vec.new<uint>()
- for _i..a64_rt.RT_COUNT: rpos.push(NO)
- need_cstr = _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC)
- need_mm = need_cstr || _bit(used, RT_MEMMOVE)
- need_alloc = need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW)
- need_free = need_cstr || _bit(used, RT_FREE) || _bit(used, RT_MU_FREE) || _bit(used, RT_CV_FREE)
- need_trap = has_trap || need_alloc || need_cstr
- need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
+ need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
+ need_cstr = need_cstr || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
+ path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
+ need_mm = path_buf || has_rt(used, RT_MEMMOVE)
+ need_heap = path_buf || has_rt(used, RT_POLL) || has_rt(used, RT_RUN_PROC)
+ need_alloc = need_heap || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
+ need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
+ need_trap = has_trap || need_alloc
+ need_fmt = need_fmt_extra || need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
  trap_pos = if need_trap: _emit_trap(a, fmt_pos) else: NO
  mm_pos = if need_mm: _emit_memmove(a) else: NO
@@ -58,47 +46,58 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  empty_imps = vec.new<str>()
  cstr_pos = if need_cstr: emit_cstr(a, trap_pos, false, &empty_imps, alloc_pos, mm_pos) else: NO
  empty_imps.close()
- if _bit(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
- if _bit(used, RT_REALLOC): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
- if _bit(used, RT_FREE): rpos[RT_FREE] = free_pos
- if _bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
- if _bit(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
- if _bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_sys_leaf(a, SYS_CLOSE)
- if _bit(used, RT_EXIT):
-  p = a.pos(); _svc(a, SYS_EXIT_GROUP); a.brk(0)
+ if has_rt(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
+ if has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
+ if has_rt(used, RT_FREE): rpos[RT_FREE] = free_pos
+ if has_rt(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
+ if has_rt(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
+ if has_rt(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_sys_leaf(a, SYS_CLOSE)
+ if has_rt(used, RT_EXIT):
+  p = a.pos(); svc(a, SYS_EXIT_GROUP); a.brk(0)
   rpos[RT_EXIT] = p
- if _bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
- if _bit(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
- if _bit(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
- if _bit(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
- if _bit(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_MKDIRAT, 0o755, false)
- if _bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at_call(a, cstr_pos, free_pos, SYS_FCHMODAT, 0o755, false)
- if _bit(used, RT_ARGS_LEN):
+ if has_rt(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
+ if has_rt(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
+ if has_rt(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
+ if has_rt(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
+ if has_rt(used, RT_RMDIR): rpos[RT_RMDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0x200, false)
+ if has_rt(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_MKDIRAT, 0o700, false)
+ if has_rt(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at_call(a, cstr_pos, free_pos, SYS_FCHMODAT, 0o755, false)
+ if has_rt(used, RT_RENAME): rpos[RT_RENAME] = a64_linux_fs.emit_rename(a, cstr_pos, free_pos)
+ if has_rt(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = a64_linux_fs.emit_path_kind(a, cstr_pos, free_pos)
+ if has_rt(used, RT_REALPATH): rpos[RT_REALPATH] = a64_linux_fs.emit_realpath(a, ro, alloc_pos, free_pos, mm_pos, fmt_pos)
+ if has_rt(used, RT_READ_DIR): rpos[RT_READ_DIR] = a64_linux_fs.emit_read_dir(a, rpos[RT_REALLOC], free_pos, mm_pos)
+ if has_rt(used, RT_GETPID): rpos[RT_GETPID] = _emit_sys_leaf(a, SYS_GETPID)
+ if has_rt(used, RT_ARGS_LEN):
   p = a.pos(); emit_glob_addr(a, 0, argc_off); a.ldr_uoff(0, 0, 8, 0); a.ret()
   rpos[RT_ARGS_LEN] = p
- if _bit(used, RT_ARG): rpos[RT_ARG] = a64_linux_args.emit_arg(a, argc_off)
- if _bit(used, RT_GETENV): rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
- if _bit(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
- if _bit(used, RT_UNIX_MS):
+ if has_rt(used, RT_ARG): rpos[RT_ARG] = a64_linux_args.emit_arg(a, argc_off)
+ if has_rt(used, RT_GETENV) || has_rt(used, RT_RUN_PROC): rpos[RT_GETENV] = a64_linux_args.emit_getenv(a, argc_off)
+ if has_rt(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = a64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
+ if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL):
+  rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ a64_linux_net.emit(a, used, &rpos, alloc_pos, free_pos)
+ if has_rt(used, RT_UNIX_MS):
   rpos[RT_UNIX_MS] = a.pos()
   a.sub_imm(SP, SP, 16)
-  a.movz(0, 0, 0); a.mov_sp(1, SP); _svc(a, SYS_CLOCK_GETTIME)
+  a.movz(0, 0, 0); a.mov_sp(1, SP); svc(a, SYS_CLOCK_GETTIME)
   emit_unix_ms_result(a, 0)
   a.add_imm(SP, SP, 16); a.ret()
- if _bit(used, RT_PUTS) || _bit(used, RT_EPUTS):
+ if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
   nl = ro.len; ro.push_byte('\n')
-  if _bit(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, nl, 1)
-  if _bit(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, nl, 2)
- if _bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
- if _bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
- if _bit(used, RT_PRINT_F): rpos[RT_PRINT_F] = _emit_print_f(a)
- if _bit(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = mm_pos
- if _bit(used, RT_MEMSET): rpos[RT_MEMSET] = _emit_memset(a)
- if _bit(used, RT_STR_EQ): rpos[RT_STR_EQ] = _emit_str_eq(a)
- if _bit(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
- if _bit(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
- if _bit(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
+  if has_rt(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, nl, 1)
+  if has_rt(used, RT_EPUTS): rpos[RT_EPUTS] = _emit_puts(a, nl, 2)
+ if has_rt(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
+ if has_rt(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
+ if has_rt(used, RT_PRINT_F): rpos[RT_PRINT_F] = _emit_print_f(a)
+ if has_rt(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = mm_pos
+ if has_rt(used, RT_MEMSET): rpos[RT_MEMSET] = _emit_memset(a)
+ if has_rt(used, RT_STR_EQ): rpos[RT_STR_EQ] = _emit_str_eq(a)
+ if has_rt(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
+ if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
+ if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
  a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
+ for id in 1..RT_COUNT:
+  if has_rt(used, id) && rpos[id] == NO: return _rt_err(_UNSUPPORTED)
  rt = RtOut{argc_off=argc_off data_sz=argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=NO rt_pos=rpos rt_imp=rimp}
  LinuxRtOut{ok=true err="" rt=rt}
 
@@ -108,7 +107,7 @@ emit_start(a *Asm, argc_off, hwc_off, main_pos uint) uint uses alloc:
  a.movz(FP, 0, 0); a.ldr_uoff(0, 31, 8, 0); a.add_imm(1, 31, 8)
  emit_glob_addr(a, 16, argc_off); a.stp_off(0, 1, 16, 0)
  if hwc_off != NO: a64_crc.emit_init_hwcaps_linux(a, hwc_off)
- a.bl_pos(main_pos); _svc(a, SYS_EXIT_GROUP); a.brk(0); p
+ a.bl_pos(main_pos); svc(a, SYS_EXIT_GROUP); a.brk(0); p
 
 /// Offset-0 stub for flat `aarch64-raw` images: calls `init` (returned fixup idx) then `entry`, then returns.
 emit_raw_entry(a *Asm, entry uint) uint uses alloc:
@@ -116,22 +115,24 @@ emit_raw_entry(a *Asm, entry uint) uint uses alloc:
  ci = a.reserve(); a.add_fix(FX_FN, ci, entry, 0, false)
  a.ldp_post(FP, LR, SP, 16); a.ret(); init_fix
 
+pkg retry(a *Asm, nr uint) uses alloc:
+ a.mov_reg(9, 0); lp = a.pos()
+ a.mov_reg(0, 9); svc(a, nr)
+ a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (lp as int) - (a.pos() as int))
+
 _emit_sys_leaf(a *Asm, nr uint) uint:
  p = a.pos()
- if nr in SYS_READ,SYS_WRITE:
-  a.mov_reg(9, 0); retry = a.pos()
-  a.mov_reg(0, 9); _svc(a, nr)
-  _cmn_imm(a, 0, 4); a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
- else: _svc(a, nr) // Never retry close.
- _norm_err(a); a.ret(); p
+ if nr in SYS_READ,SYS_WRITE: retry(a, nr)
+ else: svc(a, nr) // Never retry close.
+ norm_err(a); a.ret(); p
 
 _emit_sys_random(a *Asm) uint:
  p = a.pos()
  a.mov_reg(9, 0); a.mov_reg(10, 1)
  lp = a.pos()
  j_ok = a.reserve()
- a.mov_reg(0, 9); a.mov_reg(1, 10); a.movz(2, 0, 0); _svc(a, SYS_GETRANDOM)
- _cmn_imm(a, 0, 4); a.b_cc(CC_EQ, (lp as int) - (a.pos() as int))
+ a.mov_reg(0, 9); a.mov_reg(1, 10); a.movz(2, 0, 0); svc(a, SYS_GETRANDOM)
+ a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (lp as int) - (a.pos() as int))
  a.cmp_imm(0, 0); j_err = a.reserve()
  a.add(9, 9, 0); a.sub(10, 10, 0)
  a.b((lp as int) - (a.pos() as int))
@@ -145,7 +146,7 @@ _emit_trap(a *Asm, fmt_pos uint) uint:
  a.mov_reg(19, 0)
  emit_write_tag(a, fmt_pos, 80, 0x2070617274207171, 0) // "qq trap " in LE
  a.movz(1, 63, 0); a.and_(0, 19, 1); a.add_imm(0, 0, 128)
- _svc(a, SYS_EXIT_GROUP); a.brk(0)
+ svc(a, SYS_EXIT_GROUP); a.brk(0)
  p
 
 /// `alloc(size)` via `mmap` with 16-byte total-size header (`0 -> 1`, `> i64::MAX` -> trap OOM).
@@ -158,8 +159,8 @@ _emit_alloc(a *Asm, trap_pos uint) uint:
  a.movn(10, 4095, 0); a.and_(9, 9, 10)
  a.movz(0, 0, 0); a.mov_reg(1, 9); a.movz(2, 3, 0) // PROT_READ | PROT_WRITE
  a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0) // MAP_PRIVATE | MAP_ANON, fd=-1, off=0
- _svc(a, SYS_MMAP)
- _cmn_imm(a, 0, 4095); j_oom = a.reserve()
+ svc(a, SYS_MMAP)
+ a.adds_imm(31, 0, 4095); j_oom = a.reserve()
  a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16); a.ret()
  a.patch_cc_here(j_hi, CC_MI); a.patch_cc_here(j_oom, CC_HS)
  a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
@@ -168,7 +169,7 @@ _emit_alloc(a *Asm, trap_pos uint) uint:
 _emit_free(a *Asm) uint:
  p = a.pos()
  j_null = a.reserve()
- a.sub_imm(0, 0, 16); a.ldr_uoff(1, 0, 8, 0); _svc(a, SYS_MUNMAP)
+ a.sub_imm(0, 0, 16); a.ldr_uoff(1, 0, 8, 0); svc(a, SYS_MUNMAP)
  a.patch_cbz_here(j_null, 0); a.ret()
  p
 
@@ -182,8 +183,8 @@ _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
  a.sub_imm(0, 0, 16); a.ldr_uoff(1, 0, 8, 0)
  a.cmp(9, 1); j_same = a.reserve()
  a.mov_reg(2, 9); a.movz(3, 1, 0) // MREMAP_MAYMOVE
- _svc(a, SYS_MREMAP)
- _cmn_imm(a, 0, 4095); j_oom = a.reserve()
+ svc(a, SYS_MREMAP)
+ a.adds_imm(31, 0, 4095); j_oom = a.reserve()
  a.str_uoff(9, 0, 8, 0)
  a.patch_cc_here(j_same, CC_EQ)
  a.add_imm(0, 0, 16); a.ret()
@@ -205,8 +206,8 @@ _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  a.cmp_imm(19, 3); a.b_cc(CC_NE, 2); a.movz(2, 0x441, 0) // O_WRONLY|O_CREAT|O_APPEND
  a.cmp_imm(19, 4); a.b_cc(CC_NE, 2); a.movz(2, 0x00c1, 0) // O_WRONLY|O_CREAT|O_EXCL
  a.cbnz(20, 2); a.movz(20, 0o644, 0)
- a.movn(0, _AT_FDCWD_INV, 0); a.mov_reg(1, 21); a.mov_reg(3, 20)
- _svc(a, SYS_OPENAT); _norm_err(a)
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 21); a.mov_reg(3, 20)
+ svc(a, SYS_OPENAT); norm_err(a)
  a.mov_reg(19, 0); a.mov_reg(0, 21); a.bl_pos(free_pos); a.mov_reg(0, 19)
  a.ldp_off(21, 22, 31, 32); a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 48); a.ret()
  p
@@ -215,41 +216,43 @@ _emit_at_call(a *Asm, cstr_pos, free_pos, nr, arg2 uint, eq0 bool) uint:
  p = a.pos()
  a.stp_pre(29, 30, 31, -32); a.stp_off(19, 20, 31, 16)
  a.bl_pos(cstr_pos); a.mov_reg(19, 0)
- a.movn(0, _AT_FDCWD_INV, 0); a.mov_reg(1, 19); a.movz(2, arg2, 0); a.movz(3, 0, 0)
- _svc(a, nr)
- if eq0 { a.cmp_imm(0, 0); a.cset(20, CC_EQ) } else { _norm_err(a); a.mov_reg(20, 0) }
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 19); a.movz(2, arg2, 0); a.movz(3, 0, 0)
+ svc(a, nr)
+ if eq0 { a.cmp_imm(0, 0); a.cset(20, CC_EQ) } else { norm_err(a); a.mov_reg(20, 0) }
  a.mov_reg(0, 19); a.bl_pos(free_pos); a.mov_reg(0, 20)
  a.ldp_off(19, 20, 31, 16); a.ldp_post(29, 30, 31, 32); a.ret()
  p
 
 _emit_file_size(a *Asm) uint:
  p = a.pos()
- a.sub_imm(31, 31, _STAT_SZ); a.mov_sp(1, 31); _svc(a, SYS_FSTAT)
- _cmn_imm(a, 0, 4095); j_err = a.reserve()
- a.ldr_uoff(9, 31, 4, 16); a.movz(10, 0xf000, 0); a.and_(9, 9, 10)
- a.movz(10, 0x8000, 0); a.cmp(9, 10); a.ldr_uoff(9, 31, 8, _STAT_SIZE_OFF); a.movn(10, 0, 0); a.csel(0, 9, 10, CC_EQ); j_ok = a.reserve()
+ a.sub_imm(31, 31, STAT_SZ); a.mov_sp(1, 31); svc(a, SYS_FSTAT)
+ a.adds_imm(31, 0, 4095); j_err = a.reserve()
+ a.ldr_uoff(9, 31, 4, STAT_MODE_OFF); a.movz(10, 0xf000, 0); a.and_(9, 9, 10)
+ a.movz(10, 0x8000, 0); a.cmp(9, 10); a.ldr_uoff(9, 31, 8, STAT_SIZE_OFF); a.movn(10, 0, 0); a.csel(0, 9, 10, CC_EQ); j_ok = a.reserve()
  a.patch_cc_here(j_err, CC_HS); a.movn(0, 0, 0)
- a.patch_b_here(j_ok); a.add_imm(31, 31, _STAT_SZ); a.ret()
+ a.patch_b_here(j_ok); a.add_imm(31, 31, STAT_SZ); a.ret()
  p
 
 _emit_clock_ns(a *Asm) uint:
  p = a.pos()
  a.sub_imm(31, 31, 16)
- a.movz(0, 1, 0); a.mov_sp(1, 31); _svc(a, SYS_CLOCK_GETTIME) // CLOCK_MONOTONIC
- a.ldp_off(0, 1, 31, 0); a.add_imm(31, 31, 16)
- a.mov_imm64(2, 1000000000); a.madd(0, 0, 2, 1); a.ret()
+ a.movz(0, 1, 0); a.mov_sp(1, 31); svc(a, SYS_CLOCK_GETTIME) // CLOCK_MONOTONIC
+ fail_at = a.reserve()
+ a.ldp_off(0, 1, SP, 0); a.mov_imm64(2, 1_000_000_000); a.madd(0, 0, 2, 1)
+ done = a.reserve(); a.patch_cbnz_here(fail_at, 0); a.movn(0, 0, 0)
+ a.patch_b_here(done); a.add_imm(SP, SP, 16); a.ret()
  p
 
 _emit_puts(a *Asm, nl, fd uint) uint:
  p = a.pos()
  j_empty = a.reserve()
- a.mov_reg(2, 1); a.mov_reg(1, 0); a.movz(0, fd, 0); _svc(a, SYS_WRITE)
+ a.mov_reg(2, 1); a.mov_reg(1, 0); a.movz(0, fd, 0); svc(a, SYS_WRITE)
  a.patch_cbz_here(j_empty, 1)
- a.movz(0, fd, 0); emit_ro_addr(a, 1, nl); a.movz(2, 1, 0); _svc(a, SYS_WRITE); a.ret()
+ a.movz(0, fd, 0); emit_ro_addr(a, 1, nl); a.movz(2, 1, 0); svc(a, SYS_WRITE); a.ret()
  p
 
 _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
- p = emit_print_int_prep(a, fmt_pos, signed); _svc(a, SYS_WRITE)
+ p = emit_print_int_prep(a, fmt_pos, signed); svc(a, SYS_WRITE)
  a.ldp_post(29, 30, 31, 48); a.ret(); p
 
 _fscale_a64(a *Asm, cmp_bits, fac_bits uint, delta int, div bool):
@@ -303,7 +306,7 @@ _emit_print_f(a *Asm) uint:
  a.movz(13, 15, 0); lp_trim = a.pos(); a.cmp_imm(13, 1); j_t0 = a.reserve()
  a.sub_imm(14, 13, 1); a.ldr_reg(16, 3, 14, 1); a.cmp_imm(16, '0' as uint); j_t1 = a.reserve()
  a.sub_imm(13, 13, 1); a.b((lp_trim as int) - (a.pos() as int)); a.patch_cc_here(j_t0, CC_LS); a.patch_cc_here(j_t1, CC_NE)
- _cmn_imm(a, 12, 4); j_sci = a.reserve(); a.cmp_imm(12, 15); j_fix = a.reserve()
+ a.adds_imm(31, 12, 4); j_sci = a.reserve(); a.cmp_imm(12, 15); j_fix = a.reserve()
  a.patch_cc_here(j_sci, CC_LT); a.ldr_uoff(16, 3, 1, 0); a.str_uoff(16, 10, 1, 0); a.add_imm(10, 10, 1)
  a.cmp_imm(13, 1); j_nd = a.reserve()
  a.movz(16, '.' as uint, 0); a.str_uoff(16, 10, 1, 0); a.add_imm(10, 10, 1); a.movz(14, 1, 0); _fcopy_a64(a, 14, 13); a.patch_cc_here(j_nd, CC_LS)
@@ -324,7 +327,7 @@ _emit_print_f(a *Asm) uint:
  a.patch_b_here(j_zd); a.patch_b_here(j_scid); a.patch_b_here(j_negd); a.patch_b_here(j_intd)
  a.movz(16, '\n' as uint, 0); a.str_uoff(16, 10, 1, 0); a.add_imm(10, 10, 1)
  a.patch_b_here(j_nan); a.patch_b_here(j_infd)
- a.sub(2, 10, 9); a.mov_reg(1, 9); a.movz(0, 1, 0); _svc(a, SYS_WRITE); a.add_imm(31, 31, 64); a.ret(); p
+ a.sub(2, 10, 9); a.mov_reg(1, 9); a.movz(0, 1, 0); svc(a, SYS_WRITE); a.add_imm(31, 31, 64); a.ret(); p
 
 _copy_loop(a *Asm, bwd bool) uint:
  l8 = a.pos(); a.cmp_imm(16, 8); j1 = a.reserve()
@@ -435,11 +438,9 @@ link_elf64(a *Asm, fn_pos *Vec<uint>, rt *RtOut, ro *Buf, entry_off uint) LinkOu
   elif fx.kind == FX_FNADDR: a.patch_adrp_add(fx.idx, fx.b, pc, lay.text_va + fn_pos[fx.a] * 4)
   elif fx.kind == FX_EXT || fx.kind == FX_IMP: return _link_err("aarch64-linux static ELF64 does not support extern/import calls")
   else: return _link_err("aarch64-linux unknown fixup kind")
- code = str.buf_with_cap(code_len)
- for i..a.words.len: put32(&code, a.words[i] as uint)
+ code = bytes.u32_le_view(a.words[..])
  bss_sz = if rt.data_sz < 16: 16 else: rt.data_sz
- out = elf64.emit_elf64(elf64.EM_AARCH64, elf64.BASE_VA, elf64.PAGE_A64, entry_off, code.as_str(), ro.as_str(), "", bss_sz)
- code.close()
+ out = elf64.emit_elf64(elf64.EM_AARCH64, elf64.BASE_VA, elf64.PAGE_A64, entry_off, code, ro.as_str(), "", bss_sz)
  LinkOut{ok=true err="" buf=out}
 
 /// Emits a flat freestanding `aarch64-raw` image at base 0 (`text` + 16B-aligned `ro` + zeroed globals).
@@ -479,7 +480,7 @@ link_raw(a *Asm, fn_pos *Vec<uint>, ro *Buf, data_sz uint) LinkOut uses alloc me
   else: return _link_err("aarch64-raw unknown fixup kind")
  tot = glob_off + data_sz
  out = str.buf_with_cap(tot)
- for i..a.words.len: put32(&out, a.words[i] as uint)
+ out.push(bytes.u32_le_view(a.words[..]))
  if ro.len > 0: out.push(ro.as_str())
  if out.len < tot:
   memzero((out.ptr as uint + out.len) as *byte, tot - out.len)

@@ -3,7 +3,7 @@
 /// - `peep_sink_cold_call`: moves short inline cold `bl` blocks (e.g. `Vec.push` `_grow`, `Buf.reserve`) out-of-line
 /// - `is_pure_ep_bb` / `emit_ex_ep14`: shared-epilogue exit-block support for `peep_cold_call_sw`
 /// - `peep_multi_guard_sw`: multi-branch entry-guard shrink-wrapping with safe scratch-reg renaming
-import a64_asm.*; import a64_gen.*; import a64_opt9.*; import a64_opt12
+import a64_asm.*; import a64_gen.*; import a64_opt9.*; import a64_opt12; import ast.*; import tys.*
 
 _is_non_fp_store14(w uint) bool:
  g5 = (w >> 25) & 15; if (g5 & 5) != 4: return false
@@ -272,3 +272,99 @@ peep_multi_guard_sw(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, s
   for q..eg_pn { wp[pre_n + gn + en + q] = p_w[q] as word }
   for q in (pre_n + gn + en + eg_pn)..cont { wp[q] = 0 }
  true
+
+// --- 5. Counted-loop IV strength reduction + associative backedge height reduction ---
+_iv_is_loc14(sm *Sema, eid, lid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
+
+_iv_mid_ok14(g *AGen, id, ilid, d uint) bool uses mem:
+ if d > 8 || id == NO: return false
+ sm = g.sm; ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if ei.ty != T_U64 || drop_plan.has_temp(sm, id) || drop_plan.expr_acts(sm, id).1 != 0: return false
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL: return true
+ if k == EK_IDENT:
+  if ei.rk == RK_CONST && ei.r2 == 0: return true
+  return ei.rk == RK_LOCAL && ei.r1 != ilid && g.loc_reg[ei.r1] != 0
+ if k == EK_UNARY: return (ex.a == UO_NEG || ex.a == UO_BNOT) && _iv_mid_ok14(g, ex.b, ilid, d + 1)
+ if k == EK_BINARY:
+  op = ex.a
+  if op == BO_SHL || op == BO_SHR: return _iv_mid_ok14(g, ex.b, ilid, d + 1) && a64_reg.small_imm(sm, ex.c) < 64
+  if op == BO_ADD || op == BO_SUB || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR:
+   return _iv_mid_ok14(g, ex.b, ilid, d + 1) && _iv_mid_ok14(g, ex.c, ilid, d + 1)
+ false
+
+/// Strength-reduces `i * K` and software-pipelines `acc op= i*K; ...; acc op= acc >>|<< sh` (associative `^,+,|,&`),
+/// reassociating `(acc op (acc >> sh)) op next_iv` into `(acc op next_iv) op (acc >> sh)` to shorten loop-carried latency.
+try_iv_rot_loop(g *AGen, st Stmt, ilid, ir, eimm, er, eslot uint) bool uses alloc mem:
+ if g.esp != 0 || g.esp_lim < 5 || ir == 0 || ir == 9 || ir == 10 || st.d < 3 || st.d > 8: return false
+ sm = g.sm; acc_lid = NO
+ for k..st.d:
+  sid = sm.ctx.ids[st.c + k]; s = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+  if s.kind != SK_ASSIGN || si.is_new: return false
+  ae = sm.ctx.exprs[s.a]; aei = sm.einfo[s.a]
+  if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.ty != T_U64 || aei.r1 == ilid: return false
+  if acc_lid == NO { acc_lid = aei.r1 } elif acc_lid != aei.r1 { return false }
+ if acc_lid == NO: return false
+ ar = g.loc_reg[acc_lid]
+ if ar == 0 || ar == ir || ar == 9 || ar == 10 || (er != 0 && (er == ar || er == ir)): return false
+ s0 = sm.ctx.stmts[sm.ctx.ids[st.c]]; sl = sm.ctx.stmts[sm.ctx.ids[st.c + st.d - 1]]
+ ao = s0.b
+ if !(ao == AO_XOR || ao == AO_ADD || ao == AO_OR || ao == AO_AND) || sl.b != ao: return false
+ // Head RHS must be `i` or `i * K` / `K * i` (with K const or invariant pinned u64 local).
+ is_k1 = false; is_kc = false; kv = 0; kr = 0
+ if _iv_is_loc14(sm, s0.c, ilid): is_k1 = true
+ else:
+  he = sm.ctx.exprs[s0.c]
+  if he.kind != EK_BINARY || he.a != BO_MUL || sm.einfo[s0.c].ty != T_U64: return false
+  ke = if _iv_is_loc14(sm, he.b, ilid): he.c elif _iv_is_loc14(sm, he.c, ilid): he.b else: NO
+  if ke == NO: return false
+  c = a64_opt.const_u64(sm, ke)
+  if c.ok { is_kc = true; kv = c.v }
+  else:
+   kr = a64_reg.pinned_of(g, ke)
+   if kr == 0 || kr == ir || kr == ar || kr == 9 || kr == 10 || sm.einfo[ke].ty != T_U64: return false
+ // Tail RHS must be `acc >> sh` or `acc << sh` (`1 <= sh <= 63`).
+ te = sm.ctx.exprs[sl.c]
+ if te.kind != EK_BINARY || (te.a != BO_SHR && te.a != BO_SHL) || sm.einfo[sl.c].ty != T_U64 || !_iv_is_loc14(sm, te.b, acc_lid): return false
+ sh = a64_reg.small_imm(sm, te.c)
+ if sh == 0 || sh >= 64: return false
+ tail_shl = te.a == BO_SHL
+ // Middle statements must be pure u64 ops on `acc` without referencing `ilid`.
+ for m in 1..(st.d - 1):
+  smid = sm.ctx.stmts[sm.ctx.ids[st.c + m]]
+  if !(smid.b == AO_SET || smid.b == AO_ADD || smid.b == AO_SUB || smid.b == AO_MUL || smid.b == AO_AND || smid.b == AO_OR || smid.b == AO_XOR || smid.b == AO_SHL || smid.b == AO_SHR): return false
+  if !_iv_mid_ok14(g, smid.c, ilid, 0): return false
+ // Resolve `r_step` without clobbering `x9` (`r_cnt`) or live regs.
+ r_step = 0; need_r10 = false
+ if !is_k1:
+  if is_kc:
+   hr = a64_reg.find_hoisted(g, kv)
+   if hr != 0 && hr != 9 && hr != 10 && hr != ir && hr != ar { r_step = hr }
+   else { r_step = 10; need_r10 = true }
+  else: r_step = kr
+ ao_enc = if ao == AO_ADD: 0x8b000000 elif ao == AO_AND: 0x8a000000 elif ao == AO_OR: 0xaa000000 else: 0xca000000
+ if eimm <= 0xfff: g.a.movz(16, eimm, 0)
+ elif er != 0: g.a.mov_reg(16, er)
+ else: ld64_fp(g, 16, eslot)
+ g.a.subs(9, 16, ir); j_done = g.a.reserve()
+ if need_r10: g.a.mov_imm64(10, kv)
+ if !is_k1 && a64_reg.small_imm(sm, st.a) != 0: g.a.mul(ir, ir, r_step)
+ // Peel first iteration head (`acc op= lo * K`), then step `ir += K`.
+ g.a.rrr(ao_enc, ar, ar, ir)
+ if is_k1: g.a.add_imm(ir, ir, 1) else: g.a.add(ir, ir, r_step)
+ g.a.subs_imm(9, 9, 1); j_epi = g.a.reserve()
+ old_esp = g.esp; g.esp = if need_r10: 2 else: 1
+ if g.release: g.a.align16()
+ top = g.a.pos()
+ for m in 1..(st.d - 1): a64_stmt.emit_stmt(g, sm.ctx.ids[st.c + m])
+ g.a.rrr(ao_enc, 14, ar, ir)
+ if tail_shl: g.a.lsl_imm(15, ar, sh) else: g.a.lsr_imm(15, ar, sh)
+ g.a.rrr(ao_enc, ar, 14, 15)
+ if is_k1: g.a.add_imm(ir, ir, 1) else: g.a.add(ir, ir, r_step)
+ g.a.subs_imm(9, 9, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))
+ g.a.patch_cc_here(j_epi, CC_EQ)
+ for m in 1..(st.d - 1): a64_stmt.emit_stmt(g, sm.ctx.ids[st.c + m])
+ if tail_shl: g.a.lsl_imm(15, ar, sh) else: g.a.lsr_imm(15, ar, sh)
+ g.a.rrr(ao_enc, ar, ar, 15)
+ g.esp = old_esp; g.a.patch_cc_here(j_done, CC_LS); true

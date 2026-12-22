@@ -65,10 +65,10 @@ push_jstr(sb *Buf, s str) uses alloc:
  else { sb.push_byte('"'); _push_bytes(sb, s); sb.push_byte('"') }
 
 _push_eff_ex(sb *Buf, eff uint, sep byte, q bool):
- bits uint[7] = [EFF_MEM, EFF_ALLOC, EFF_IO, EFF_NET, EFF_MMIO, EFF_PANIC, EFF_SYNC]
- nms str[7] = ["mem", "alloc", "io", "net", "mmio", "panic", "sync"]
+ bits uint[8] = [EFF_MEM, EFF_ALLOC, EFF_IO, EFF_NET, EFF_MMIO, EFF_PANIC, EFF_SYNC, EFF_STATE]
+ nms str[8] = ["mem", "alloc", "io", "net", "mmio", "panic", "sync", "state"]
  first = true
- for i..7:
+ for i..8:
   if (eff & bits[i]) != 0:
    if !first: sb.push_byte(sep)
    if q: sb.push_byte('"')
@@ -238,7 +238,7 @@ _fmt_fparams(sm *Sema, ps, pn uint, show_use bool, sb *Buf, ast_start uint=NO) u
   nx = if has_nx: _sig_param(sm, ps, ast_start, i+1) else: FnParam{}
   same_nx = has_nx && !p.has_def && (!nx.has_def || p.ty == T_U64) && !(show_use && (p.use_fields || nx.use_fields)) && nx.ty == p.ty
   if keep || !same_nx && (p.ty != T_U64 || (has_nx && !p.has_def)) { _param_type_sep(sb, p.name, show_use && p.use_fields, sm.prefix_array(p.ty)); sb.push(sm.fmt_ty(p.ty)) }
-  if p.has_def { sb.push(" = "); doc.fmt_expr_to(sm.ctx, p.def_e, 0, sb) }
+  if p.has_def { sb.push(" = "); doc_expr.write(sm.ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
 _te_eq(ctx *Ctx, a, b uint) bool:
@@ -267,7 +267,7 @@ _fmt_decl_ex(sm *Sema, mi uint, dl Decl, layout, incl_gen, only_pub bool, sb *Bu
  elif k == DK_GLOBAL:
   if gid = sm.glob_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
    gt = sm.globals[gid].ty; sb.push("mut "); sb.push(dl.name)
-   if layout || gt != T_U64 { sb.push_byte(' '); sb.push(sm.fmt_ty(gt)) }
+   if layout || gt != T_U64 { sb.push_byte(' '); sb.push(owned.fmt_result(sm,gt)) }
    return true
  elif k == DK_ERRALIAS:
   if aid = sm.ealias_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
@@ -349,12 +349,14 @@ push_trust_tag(tm uint, sb *Buf) uses alloc:
 fmt_fn_sig_to(sm *Sema, f FnInfo, sb *Buf) uses alloc mem:
  if f.recv != NO { sb.push(sm.recv_name(f.recv)); sb.push_byte('.') }
  sb.push(f.name); _fmt_fparams(sm, f.par_s, f.par_n, true, sb)
- if f.ret != T_VOID { sb.push_byte(' '); sb.push(sm.fmt_ty(f.ret)) }
+ push_result(sm,f,if f.is_priv: f.inf_eff else: f.decl_eff,sb)
+ if f.has_trust: push_trust_tag(if f.has_arena_trust: 3 else: 1, sb)
+
+pkg push_result(sm *Sema, f FnInfo, eff uint, sb *Buf) uses alloc mem:
+ if f.ret != T_VOID { sb.push_byte(' '); sb.push(owned.fmt_result(sm,f.ret)) }
  if f.err_n > 0 { sb.push_byte('!'); for i..f.err_n { if i > 0: sb.push_byte('|'); sb.push(sm.strs[f.err_s + i]) } }
  elif f.fallible: sb.push_byte('!')
- eff = if f.is_priv: f.inf_eff else: f.decl_eff
  if (eff & EFF_ENF) != 0 { sb.push(" uses "); push_eff(sb, eff, ' ') }
- if f.has_trust: push_trust_tag(if f.has_arena_trust: 3 else: 1, sb)
 
 fmt_ast_params_ex(ctx *Ctx, ps, pn uint, keep_uint, show_use, skip_no bool, sep, no_str str, sb *Buf) uses alloc:
  sb.push_byte('(')
@@ -364,7 +366,7 @@ fmt_ast_params_ex(ctx *Ctx, ps, pn uint, keep_uint, show_use, skip_no bool, sep,
   if show_use && p.use_fields: sb.push("use ")
   sb.push(p.name)
   if (!skip_no || p.ty != NO) && (keep_uint || !is_uint_te(ctx, p.ty)) { _param_type_sep(sb, p.name, show_use && p.use_fields, _prefix_array(ctx, p.ty)); fmt_te_ex(ctx, p.ty, sep, no_str, sb) }
-  if p.def_e != NO { sb.push(" = "); doc.fmt_expr_to(ctx, p.def_e, 0, sb) }
+  if p.def_e != NO { sb.push(" = "); doc_expr.write(ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
 fmt_ast_params(ctx *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc:
@@ -379,7 +381,7 @@ fmt_ast_params(ctx *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc:
   nx_def = has_nx && ctx.params[ps + i + 1].def_e != NO
   same_nx = has_nx && p.def_e == NO && (!nx_def || is_uint_te(ctx, p.ty)) && !p.use_fields && !ctx.params[ps + i + 1].use_fields && _te_eq(ctx, p.ty, ctx.params[ps + i + 1].ty)
   if keep || !same_nx && (keep_uint || !is_uint_te(ctx, p.ty) || (has_nx && p.def_e == NO)) { _param_type_sep(sb, p.name, p.use_fields, _prefix_array(ctx, p.ty)); fmt_te_to(ctx, p.ty, sb) }
-  if p.def_e != NO { sb.push(" = "); doc.fmt_expr_to(ctx, p.def_e, 0, sb) }
+  if p.def_e != NO { sb.push(" = "); doc_expr.write(ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
 fmt_ast_struct(ctx *Ctx, dl Decl, only_pub, keep_uint bool, sb *Buf) bool uses alloc:
@@ -430,7 +432,8 @@ _j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb,tmp *Buf):
   dl = sm.ctx.decls[m.decl_s + di]
   if dl.kind != DK_GLOBAL || !doc.pub_decl(dl): continue
   if gid = sm.glob_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
-   j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.globals[gid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
+   j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
+   push_jstr(sb, owned.fmt_result(sm,sm.globals[gid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
  if sg: sb.push_byte(']')
  for di..m.decl_n:
   dl = sm.ctx.decls[m.decl_s + di]

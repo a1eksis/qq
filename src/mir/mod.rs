@@ -343,6 +343,8 @@ pub struct MirProgram {
     pub addr_taken_fns: Vec<FnId>,
     pub err_tags: BTreeMap<u32, String>,
     pub main_fn: Option<FnId>,
+    /// Final error set of the selected main, keyed into err_tags.
+    pub main_errors: Vec<u32>,
     pub tests: Vec<(String, FnId)>,
 }
 

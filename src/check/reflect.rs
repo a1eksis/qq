@@ -304,26 +304,27 @@ impl Checker<'_> {
 
     pub(super) fn rf_eval_type(&mut self, arena: &Arena, id: ExprId, ec: &ExpCtx) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
+        let bound = |n: &str| ec.in_scope(n) || ec.find_field(n).is_some() || ec.find_idx(n).is_some();
         match e {
             Expr::Ident(n) => {
                 if let Some(ty) = parse_rf_ty(n) { return Some(ty); }
-                if ec.in_scope(n) || ec.find_field(n).is_some() || ec.find_idx(n).is_some() { return None; }
+                if bound(n) { return None; }
                 if let Some(&ty) = ec.subst.get(n) { return Some(ty); }
-                if self.has_non_fn_value(ec.mi, n) || matches!(self.find_imported_mod_ro(ec.mi, n, Self::has_non_fn_value), Ok(Some(_))) { return None; }
+                if self.module_value(ec.mi, n) { return None; }
                 self.resolve_unqual_type(ec.mi, n, span, false).ok().flatten()
             }
             Expr::Field { base, name } => {
                 if name == "type" && let Expr::Ident(fv) = arena.get_expr(*base).0 && let Some(fb) = ec.find_field(fv)
                     && let Member::Field { ty, .. } = fb.member { return Some(ty); }
                 let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
-                if ec.in_scope(m) || ec.find_field(m).is_some() { return None; }
+                if bound(m) || self.module_value(ec.mi, m) { return None; }
                 let tmi = self.lookup_module(ec.mi, m)?;
                 if self.hidden(ec.mi, tmi, name) { return None; }
                 self.lookup_user_type(tmi, name)
             }
             Expr::GenericRef { base, type_args } => {
                 let (tmi, name) = match arena.get_expr(*base).0 {
-                    Expr::Ident(n) if !ec.in_scope(n) => {
+                    Expr::Ident(n) if !bound(n) && !self.module_value(ec.mi, n) => {
                         let m = if self.has_generic_type(ec.mi, n) { ec.mi }
                         else if let Ok(Some(m)) = self.find_imported_mod_ro(ec.mi, n, Self::has_generic_type) { m }
                         else { self.resolve_prelude_mod(ec.mi, n, Self::has_generic_type)? };
@@ -331,6 +332,7 @@ impl Checker<'_> {
                     }
                     Expr::Field { base: mb, name } => {
                         let Expr::Ident(m) = arena.get_expr(*mb).0 else { return None };
+                        if bound(m) || self.module_value(ec.mi, m) { return None; }
                         let tmi = self.lookup_module(ec.mi, m)?;
                         if self.hidden(ec.mi, tmi, name) { return None; }
                         (tmi, name.clone())
@@ -347,7 +349,7 @@ impl Checker<'_> {
                     self.instantiate_enum(tmi, &name, &rargs, span, false).map(|e| self.types.intern(Ty::Enum(e)))
                 } else { None }
             }
-            _ => None,
+            _ => self.compound_type_node(arena, id, |ck, child| ck.rf_eval_type(arena, child, ec)),
         }
     }
 

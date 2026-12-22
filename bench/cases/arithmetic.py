@@ -220,10 +220,10 @@ main() uses io:
         "a4_25_qq_assign_single_eval_ok", "arith", "run", "pass",
         """mut N = 0
 mut V ?uint = none
-idx() *?uint uses mem:
+idx() *?uint uses state:
  N += 1
  &V
-main() uses io mem:
+main() uses io state:
  *idx() ??= 42
  if N != 1: exit(1)
 """,
@@ -394,11 +394,11 @@ const Small uint[WIDTH]=[7]
     Case(
         "float_width_operands", "arith", "run", "pass",
         """mut trace=0
-small(x f32,n uint) f32 uses mem { trace=trace*10+n; x }
-big(x f64,n uint) f64 uses mem { trace=trace*10+n; x }
+small(x f32,n uint) f32 uses state { trace=trace*10+n; x }
+big(x f64,n uint) f64 uses state { trace=trace*10+n; x }
 mix(x,y f64,z f32) f64: x*z+y
 choose(x f32,y f64) uint: if x<y: 7 else: 8
-main() uses mem:
+main() uses state:
  a f32=2.5
  b=3.5
  near=3.500000000001
@@ -434,12 +434,12 @@ main() uses mem:
         "float_call_liveness", "arith", "run", "pass",
         """struct Owner: n uint
 mut trace=0
-Owner.close() uses mem: trace=trace*10+n
+Owner.close() uses state: trace=trace*10+n
 calc(x,y f64) f64: (x+y)*(x-y)
 member(v,x,y f64) bool: v in calc(x,y)
 product(v,x,y f64) f64: (v+1.0)*calc(x,y)
 live(a,b,c,d,e,f f32) f64: calc(e,f)+a+b+c+d+e+f
-main() uses mem:
+main() uses state:
  Owner{1}
  assert(trace==1)
  assert(member(21,5,2) && !member(22,5,2))
@@ -473,7 +473,7 @@ const D=1.5*3
 const E=4<4.25
 mut G f64=1/2
 calc() f64 uses div: 1/2
-main() uses mem div:
+main() uses state div:
  assert(Half==0.5&&A[0]==Half&&G==Half&&calc()==Half)
  assert(A[1]==7.5&&A[2]==-0.25&&A[3]==9007199254740994.0)
  assert(R==0&&C==4&&D==4.5&&E)
@@ -504,4 +504,67 @@ c(x f64) f64: x&7
 d() { x=4.0; x<<=2 }
 e() { x=3; x<<=true; x>>=1.5 }
 """, min_count=6, selfhost_strict=True),
+    Case("f32_literal_context", "arith", "run", "pass", """import std/math
+import std/math_f32
+const HALF = 0.5
+const THIRD = 1.0 / 3.0
+const NEG_HALF = -HALF
+struct Pt: x, y f32
+take_f32(x f32) f32: x
+id<T>(x T) T: x
+ret_lit() f32: 0.5
+ret_pi() f32: math.PI
+pick_if(c, d bool, t f32): if c: 0.5 elif d: 1 else: t
+pick_match(k uint, t f32): match k { 0: 0.5, 1: 0, _: t }
+main():
+ t f32 = 0.25
+ u = 1.0 - t
+ poly = 3.0 * t * t - 2.0 * t * t * t
+ c1 = 2.0 * 3.0 * t
+ c2 = (1.0 - 0.25) * t
+ c3 = (1.0 / 3.0) * t
+ c4 = -(1.0 + 0.5) * t
+ c5 = (1 + 2) * t
+ c6 = (if t < 0.5: 0.5 else: 1.0) * t
+ c7 = HALF * t + NEG_HALF
+ c8 = math.PI * t
+ assert(u.size == 4 && poly.size == 4 && c1.size == 4 && c2.size == 4 && c3.size == 4 && c4.size == 4 && c5.size == 4 && c6.size == 4 && c7.size == 4 && c8.size == 4)
+ assert(u == 0.75 && c1 == 1.5 && c2 == 0.1875 && c4 == -0.375 && c5 == 0.75 && c6 == 0.125 && c7 == -0.375)
+ third f32 = 1.0 / 3.0
+ assert(1.0 / 3.0 == third && third == 1.0 / 3.0 && THIRD == third && 1 / 2 > t && 0.0 <= t <= 1.0 && 0.5 > t && t < 0.5)
+ assert((0.5 + 0.25 in u, 1.0) && (u in 0.25, 0.75))
+ assert(take_f32(0.5) == 0.5 && take_f32(-1.0) == -1.0 && take_f32(ret_lit()) == 0.5 && take_f32(ret_pi()) == math.PI)
+ g1 f32 = id(1.0 + 0.5); g2 f32 = id(math.PI)
+ assert(g1 == 1.5 && g2 == math.PI)
+ p = Pt{0.5, -1.0}
+ arr f32[2] = [0.5, -1.0]; arr[0] = 0.25; arr[1] += 0.5
+ a1 = [0.5, t]; a2 = [1, t]
+ assert(p.x == 0.5 && p.y == -1.0 && arr[0] == 0.25 && arr[1] == -0.5 && a1[0].size == 4 && a2[0].size == 4 && a1[0] == 0.5 && a2[0] == 1.0)
+ i1 = pick_if(true, false, t); i2 = pick_if(false, true, t); m1 = pick_match(0, t); m2 = pick_match(1, t)
+ assert(i1.size == 4 && i2.size == 4 && m1.size == 4 && m2.size == 4 && i1 == 0.5 && i2 == 1.0 && m1 == 0.5 && m2 == 0.0)
+ def_half = HALF
+ assert(def_half.size == 8 && def_half == 0.5)
+ b byte = 1
+ sum_u = (200 + 200) + b; arr_u = [256, b]; if_u = if false: 256 else: b
+ assert(sum_u == 401 && arr_u[0] == 256 && arr_u[1] == 1 && if_u == 1)
+ assert(math.abs_f32(poly - math.smoothstep_f32(0.0, 1.0, t)) == 0.0 && math.lerp_f32(0.0, 4.0, t) == 1.0)
+ assert(math.abs_f32(math.sin_f32(math.PI * 0.5) - 1.0) < 1e-6 && math.abs_f32(math_f32.cos_f32(math_f32.PI) + 1.0) < 1e-6)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f32_narrow_err", "arith", "check", "err:E116", """const HALF = 0.5
+const F64 f64 = 0.5
+const CASTED = 0.5 as f64
+const BAD f32 = F64
+take_f32(x f32) f32: x
+r1(y f64) f32: y
+r2(a f32, y f64) f32: a + y
+r3() f32: F64
+r4() f32: CASTED
+r5(y f64):
+ x f32 = y
+ x += y
+ _ = take_f32(y)
+ g = HALF
+ z f32 = g
+ _ = x + z
+""", min_count=9, selfhost_strict=True),
 ]

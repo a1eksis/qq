@@ -1,7 +1,7 @@
 /// Deterministic C11 code generator: preamble, types, runtime, globals, functions, main.
 
 import ast.*; import pool.*; import tys.*; import std/bytes
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
+struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct CGen:
  sm *Sema
  out, eb Buf
@@ -11,7 +11,7 @@ struct CGen:
  release, unchecked, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
  clean Vec<Cleanup>
  ctys Vec<str>
- elid, const_self Vec<bool>
+ elid, const_self Vec<bool>; con verify_contract.ConElid
  aoff, alen, clos_lids Vec<uint>
 
 is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
@@ -127,15 +127,15 @@ _scan_used(g *CGen, is_test bool):
     if !nd && k == SK_ASSIGN && (sp[i].b == AO_DIV || sp[i].b == AO_REM): nd = true
     elif !g.release && !hcon && (k == SK_WHILE || k == SK_FOR_RANGE || k == SK_FOR_ITER) && sp[i].f > 0: hcon = true
     if nd && (g.release || hcon): break
- if !hf || (!g.release && !hcon):
+ if !hf || (!(g.release && g.unchecked) && !hcon):
   trust:
    fp = sm.fns.ptr
    for i..sm.fns.len:
     if fp[i].fallible: hf = true
     if fp[i].req_n > 0 || fp[i].ens_n > 0: hcon = true
-    if hf && (g.release || hcon): break
+    if hf && ((g.release && g.unchecked) || hcon): break
  nc = has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
- nt = nd || ni || ns || hc || (!g.release && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW)
+ nt = nd || ni || ns || hc || (!(g.release && g.unchecked) && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW)
  g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt
  g.need_stdio = nt || hf || has(g, BI_PUTS) || has(g, BI_EPUTS)
 
@@ -145,10 +145,10 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool) str 
  ctys = vec.with_cap<str>(sm.tys.len)
  for _i..sm.tys.len: ctys.push("")
  r = reach.compute(sm, entry, is_test)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
- if !g.unchecked && (g.need_idx || g.need_slice): g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, false, !g.release)
- elif g.need_div: g.elid = verify.compute_elidable_live(sm.ctx, sm, &r.fn_live, true, !g.release)
+ if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, true, &g.elid, &g.con)
+ elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, true, &g.elid, &g.con)
  cgen_rt.emit_preamble(&g, is_test); cgen_rt.emit_types(&g)
  _emit_runtime(&g); _emit_externs(&g)
  _emit_globals(&g, &r); _emit_fn_decls(&g, &r)
@@ -344,7 +344,7 @@ _emit_runtime(g *CGen):
  if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){struct stat st;if(fstat((int)fd,&st)!=0||!S_ISREG(st.st_mode))return -1;return(int64_t)st.st_size;}\n")
  if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
  if has(g, BI_REMOVE_FILE): w(g, "static int64_t qq_remove_file(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)unlink(r);free(r);return rc;}\n")
- if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0755);*q='/';}}if(mkdir(r,0755)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")
+ if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0700);*q='/';}}if(mkdir(r,0700)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")
  if has(g, BI_CHMOD_EXEC): w(g, "static int64_t qq_chmod_exec(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)chmod(r,0755);free(r);return rc;}\n")
  if has(g, BI_PATH_KIND): w(g, "static int64_t qq_path_kind(qqt_str s){char *r=qq_cstr(s);struct stat st;int rc=lstat(r,&st);free(r);if(rc!=0)return -1;return S_ISREG(st.st_mode)?1:S_ISDIR(st.st_mode)?2:S_ISLNK(st.st_mode)?3:0;}\n")
  if has(g, BI_READ_DIR): w(g, "static const char *qq_read_dir(qqt_str s,uint64_t *ol){char *r=qq_cstr(s);DIR *d=opendir(r);free(r);*ol=0;if(!d)return NULL;size_t cap=64,used=0;char *buf=(char*)malloc(cap);if(!buf){closedir(d);return NULL;}struct dirent *e;while((e=readdir(d))!=NULL){const char *nm=e->d_name;if(nm[0]=='.'&&(!nm[1]||(nm[1]=='.'&&!nm[2])))continue;size_t nl=strlen(nm);if(nl>=~(size_t)0-used){free(buf);closedir(d);return NULL;}size_t need=used+nl+1;if(need>cap){size_t nc=cap;while(nc<need)nc=nc<=(~(size_t)0>>1)?nc*2:need;char *nb=(char*)realloc(buf,nc);if(!nb){free(buf);closedir(d);return NULL;}buf=nb;cap=nc;}memcpy(buf+used,nm,nl);buf[used+nl]=0;used=need;}closedir(d);*ol=(uint64_t)used;return buf;}\n")
@@ -473,7 +473,12 @@ _emit_main(g *CGen, entry uint, is_test bool):
   f = g.sm.fns[entry]
   if f.fallible:
    w_retty(g, f.fallible, f.ret); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")
-   w(g, "if(r.e){fflush(stdout);fprintf(stderr,\"qq error 0x%08x\\n\",r.e);return 1;}\n")
+   w(g, "if(r.e){fflush(stdout);switch(r.e){\n")
+   for i..f.err_n:
+    name=g.sm.strs[f.err_s+i]
+    w(g,"case "); wu(g,pool.fnv1a_32(name)); w(g,"u:fputs(\"qq error: ")
+    w(g,name); w(g,"\\n\",stderr);break;\n")
+   w(g,"default:fprintf(stderr,\"qq error 0x%08x\\n\",r.e);}return 1;}\n")
    if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r.v&255);\n") else: w(g, "return 0;\n")
   elif f.ret != T_VOID:
    w(g, cty(g, f.ret)); w(g, " r=qqf_"); wu(g, entry); w(g, "();\n")

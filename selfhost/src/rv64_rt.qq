@@ -1,23 +1,17 @@
 /// Zero-libc static `riscv64-linux` (`ecall`) runtime thunks, `_start`, and ELF64/raw linkers.
 
 import rv_common.*; import rv64_asm.*; import ast.*
-import a64_asm: put32
+import std/bytes
+import linux_abi.*
 
 EM_RISCV = 243
-
-// Linux asm-generic RISC-V 64 syscall numbers (a7)
-SYS_GETCWD = 17; SYS_GETDENTS64 = 61; SYS_READLINKAT = 78
-SYS_MKDIRAT = 34; SYS_UNLINKAT = 35; SYS_RENAMEAT = 38; SYS_FACCESSAT = 48; SYS_FCHMODAT = 53
-SYS_OPENAT = 56; SYS_CLOSE = 57; SYS_READ = 63; SYS_WRITE = 64; SYS_NEWFSTATAT = 79
-SYS_FSTAT = 80; SYS_EXIT_GROUP = 94; SYS_CLOCK_GETTIME = 113
-SYS_GETAFFINITY = 123; SYS_GETPID = 172; SYS_MUNMAP = 215; SYS_MREMAP = 216; SYS_MMAP = 222; SYS_GETRANDOM = 278
+_SYS_RENAMEAT2 = 276 // RV64 omits legacy renameat.
 
 _TRAP_OOM = 0x12; _AT_FDCWD = -100 as int
-_STAT_SZ = 128; _STAT_MODE_OFF = 16; _STAT_SIZE_OFF = 48
 
 struct RtOut: ok bool, err str, argc_off, data_sz, trap_pos uint, rt_pos Vec<uint>
 
-_ecall(a *Asm, nr uint) { a.li(A7, nr); a.ecall() }
+pkg syscall(a *Asm, nr uint) uses alloc { a.li(A7, nr); a.ecall() }
 _norm_err(a *Asm) { a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint) }
 _rt_err(msg str) RtOut: RtOut{ok=false err=msg trap_pos=NO rt_pos=vec.new<uint>()}
 
@@ -37,13 +31,14 @@ _rest_s(a *Asm, sz, ns uint):
 emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
  if (used & ~(((1 as uint) << RT_COUNT) - 1)) != 0: return _rt_err("riscv64-linux does not support requested runtime operation")
  argc_off = elf64.align_up(glob_sz, 16)
- rpos = vec.with_cap<uint>(RT_COUNT)
- for _..RT_COUNT: rpos.push(NO)
+ rpos = vec.filled<uint>(RT_COUNT, NO)
  need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
+ run = has_rt(used, RT_RUN_PROC)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
  need_mm = path_buf || has_rt(used, RT_MEMMOVE)
- need_alloc = path_buf || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
- need_free = path_buf || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
+ need_heap = path_buf || run || has_rt(used, RT_POLL)
+ need_alloc = need_heap || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
+ need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
  need_trap = has_trap || need_alloc || need_cstr
  need_fmt = need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: _emit_fmt_u64(a) else: NO
@@ -58,13 +53,13 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
  if has_rt(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
  if has_rt(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_sys_leaf(a, SYS_CLOSE)
- if has_rt(used, RT_EXIT) { p = a.pos(); _ecall(a, SYS_EXIT_GROUP); a.ebreak(); rpos[RT_EXIT] = p }
+ if has_rt(used, RT_EXIT) { p = a.pos(); syscall(a, SYS_EXIT_GROUP); a.ebreak(); rpos[RT_EXIT] = p }
  if has_rt(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
  if has_rt(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
  if has_rt(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
  if has_rt(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
  if has_rt(used, RT_RMDIR): rpos[RT_RMDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0x200, false)
- if has_rt(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_MKDIRAT, 0o755, false)
+ if has_rt(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_at_call(a, cstr_pos, free_pos, SYS_MKDIRAT, 0o700, false)
  if has_rt(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = _emit_at_call(a, cstr_pos, free_pos, SYS_FCHMODAT, 0o755, false)
  if has_rt(used, RT_RENAME): rpos[RT_RENAME] = _emit_rename(a, cstr_pos, free_pos)
  if has_rt(used, RT_PATH_KIND): rpos[RT_PATH_KIND] = _emit_path_kind(a, cstr_pos, free_pos)
@@ -72,11 +67,17 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_READ_DIR): rpos[RT_READ_DIR] = _emit_read_dir(a, rpos[RT_REALLOC], free_pos, mm_pos)
  if has_rt(used, RT_ARGS_LEN) { p = a.pos(); emit_glob_addr(a, A0, argc_off); a.ld(A0, A0, 0); a.ret(); rpos[RT_ARGS_LEN] = p }
  if has_rt(used, RT_ARG): rpos[RT_ARG] = _emit_stack_str(a, argc_off, false)
- if has_rt(used, RT_GETENV): rpos[RT_GETENV] = _emit_stack_str(a, argc_off, true)
+ if run || has_rt(used, RT_GETENV): rpos[RT_GETENV] = _emit_stack_str(a, argc_off, true)
+ if run:
+  rpos[RT_RUN_PROC] = a.pos()
+  _save_s(a, 48, 3)
+  rv64_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
+  _rest_s(a, 48, 3)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)
- if has_rt(used, RT_CLOCK_NS): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ if has_rt(used, RT_CLOCK_NS) || has_rt(used, RT_TCP_TIMED) || has_rt(used, RT_POLL): rpos[RT_CLOCK_NS] = _emit_clock_ns(a)
+ _emit_net(a, ro, used, &rpos, alloc_pos, free_pos)
  if has_rt(used, RT_UNIX_MS): rpos[RT_UNIX_MS] = _emit_unix_ms(a)
- if has_rt(used, RT_GETPID) { p = a.pos(); _ecall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
+ if has_rt(used, RT_GETPID) { p = a.pos(); syscall(a, SYS_GETPID); a.ret(); rpos[RT_GETPID] = p }
  if has_rt(used, RT_PUTS) || has_rt(used, RT_EPUTS):
   nl = ro.len; ro.push_byte('\n')
   if has_rt(used, RT_PUTS): rpos[RT_PUTS] = _emit_puts(a, nl, 1)
@@ -93,11 +94,36 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
  RtOut{ok=true err="" =argc_off data_sz=argc_off + 16 =trap_pos rt_pos=rpos}
 
+_emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
+ timed = has_rt(used, RT_TCP_TIMED); clock = pos[RT_CLOCK_NS]; wait = NO
+ if timed || has_rt(used, RT_POLL):
+  wait = a.pos(); _save_s(a, 48, 3); rv64_net.wait(a, clock); _norm_err(a); _rest_s(a, 48, 3)
+ if has_rt(used, RT_TCP_LISTEN) || has_rt(used, RT_TCP_CONN) || timed:
+  parse = rv64_net.ipv4(a, ro)
+  if has_rt(used, RT_TCP_LISTEN):
+   pos[RT_TCP_LISTEN] = a.pos()
+   _save_s(a, 48, 2); rv64_net.socket(a, parse, true, NO, clock); _rest_s(a, 48, 2)
+  if has_rt(used, RT_TCP_CONN) || timed:
+   if has_rt(used, RT_TCP_CONN):
+    pos[RT_TCP_CONN] = a.pos()
+    if timed: a.li(A3, 0)
+   if timed: pos[RT_TCP_TIMED] = a.pos()
+   _save_s(a, 48, 2); rv64_net.socket(a, parse, false, if timed: wait else: NO, clock); _rest_s(a, 48, 2)
+ if has_rt(used, RT_TCP_PORT): pos[RT_TCP_PORT] = rv64_net.port(a)
+ if has_rt(used, RT_TCP_ACCEPT):
+  pos[RT_TCP_ACCEPT] = a.pos(); a.li(A1, 0); a.li(A2, 0)
+  retry(a, SYS_ACCEPT); _norm_err(a); a.ret()
+ if has_rt(used, RT_FD_NB):
+  pos[RT_FD_NB] = a.pos(); rv64_net.nonblock(a); _norm_err(a); a.ret()
+ if has_rt(used, RT_POLL):
+  pos[RT_POLL] = a.pos(); _save_s(a, 176, 3)
+  rv64_net.poll(a, alloc_pos, free_pos, wait); _rest_s(a, 176, 3)
+
 /// Linux RISC-V 64 `_start`: reads `argc=[sp]`, `argv=sp+8`, stores to `argc_off`, calls `main_pos`, exits.
 emit_start(a *Asm, argc_off, main_pos uint) uint uses alloc:
  p = a.pos(); a.li(FP, 0); a.ld(A0, SP, 0); a.addi(A1, SP, 8)
  emit_glob_addr(a, T0, argc_off); a.sd(A0, T0, 0); a.sd(A1, T0, 8)
- a.call_pos(main_pos); _ecall(a, SYS_EXIT_GROUP); a.ebreak(); p
+ a.call_pos(main_pos); syscall(a, SYS_EXIT_GROUP); a.ebreak(); p
 
 /// Offset-0 stub for flat `riscv64-raw`: saves `ra`/`fp`, calls `init` (returned pair idx), calls `entry`, returns.
 emit_raw_entry(a *Asm, entry, sret_sz uint) uint uses alloc:
@@ -118,33 +144,37 @@ _emit_trap(a *Asm, fmt_pos uint) uint:
  p = a.pos(); a.addi(SP, SP, -80); a.mv(S1, A0)
  a.li(T0, '\n' as uint); a.sb(T0, SP, 63); a.addi(A1, SP, 63); a.call_pos(fmt_pos)
  a.addi(A0, A0, -8); a.li(T0, 0x2070617274207171); a.sd(T0, A0, 0)
- a.addi(A2, SP, 64); a.sub(A2, A2, A0); a.mv(A1, A0); a.li(A0, 2); _ecall(a, SYS_WRITE)
- a.andi(A0, S1, 63); a.addi(A0, A0, 128); _ecall(a, SYS_EXIT_GROUP); a.ebreak(); p
+ a.addi(A2, SP, 64); a.sub(A2, A2, A0); a.mv(A1, A0); a.li(A0, 2); syscall(a, SYS_WRITE)
+ a.andi(A0, S1, 63); a.addi(A0, A0, 128); syscall(a, SYS_EXIT_GROUP); a.ebreak(); p
+
+pkg retry(a *Asm, nr uint) uses alloc:
+ a.mv(T1, A0); lp = a.pos(); a.mv(A0, T1); syscall(a, nr)
+ a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, lp)
 
 _emit_sys_leaf(a *Asm, nr uint) uint:
  p = a.pos()
- if nr in SYS_READ,SYS_WRITE { a.mv(T1, A0); retry = a.pos(); a.mv(A0, T1); _ecall(a, nr); a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, retry) }
- else: _ecall(a, nr)
+ if nr in SYS_READ,SYS_WRITE: retry(a, nr)
+ else: syscall(a, nr)
  _norm_err(a); a.ret(); p
 
 _emit_alloc(a *Asm, trap_pos uint) uint:
  p = a.pos(); a.bcc(BR_NE, A0, ZERO, 2); a.li(A0, 1); j_hi = a.b_fwd(BR_LT, A0, ZERO)
  a.li(T1, 4111); a.add(T1, A0, T1); a.li(T2, -4096 as uint); a.and_(T1, T1, T2)
  a.li(A0, 0); a.mv(A1, T1); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0)
- _ecall(a, SYS_MMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
+ syscall(a, SYS_MMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
  a.sd(A1, A0, 0); a.addi(A0, A0, 16); a.ret()
  a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.li(A0, _TRAP_OOM); a.j_pos(trap_pos); p
 
 _emit_free(a *Asm) uint:
  p = a.pos(); j_null = a.b_fwd(BR_EQ, A0, ZERO)
- a.addi(A0, A0, -16); a.ld(A1, A0, 0); _ecall(a, SYS_MUNMAP); a.patch_j_here(j_null); a.ret(); p
+ a.addi(A0, A0, -16); a.ld(A1, A0, 0); syscall(a, SYS_MUNMAP); a.patch_j_here(j_null); a.ret(); p
 
 _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
  p = a.pos(); j_null = a.b_fwd(BR_EQ, A0, ZERO)
  a.bcc(BR_NE, A1, ZERO, 2); a.li(A1, 1); j_hi = a.b_fwd(BR_LT, A1, ZERO)
  a.li(T1, 4111); a.add(T1, A1, T1); a.li(T2, -4096 as uint); a.and_(T1, T1, T2)
  a.addi(A0, A0, -16); a.ld(A1, A0, 0); j_same = a.b_fwd(BR_EQ, T1, A1)
- a.mv(A2, T1); a.li(A3, 1); _ecall(a, SYS_MREMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
+ a.mv(A2, T1); a.li(A3, 1); syscall(a, SYS_MREMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
  a.sd(A2, A0, 0); a.patch_j_here(j_same); a.addi(A0, A0, 16); a.ret()
  a.patch_j_here(j_null); a.mv(A0, A1); a.j_pos(alloc_pos)
  a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.li(A0, _TRAP_OOM); a.j_pos(trap_pos); p
@@ -166,12 +196,12 @@ _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  a.li(T0, 3); a.bcc(BR_NE, S1, T0, 2); a.li(A2, 0x441)
  a.li(T0, 4); a.bcc(BR_NE, S1, T0, 2); a.li(A2, 0xc1)
  a.bcc(BR_NE, S2, ZERO, 2); a.li(S2, 0o644)
- a.li(A0, _AT_FDCWD as uint); a.mv(A1, S3); a.mv(A3, S2); _ecall(a, SYS_OPENAT); _norm_err(a)
+ a.li(A0, _AT_FDCWD as uint); a.mv(A1, S3); a.mv(A3, S2); syscall(a, SYS_OPENAT); _norm_err(a)
  a.mv(S1, A0); a.mv(A0, S3); a.call_pos(free_pos); a.mv(A0, S1); _rest_s(a, 32, 3); p
 
 _emit_at_call(a *Asm, cstr_pos, free_pos, nr, arg2 uint, eq0 bool) uint:
  p = a.pos(); _save_s(a, 32, 2); a.call_pos(cstr_pos); a.mv(S1, A0)
- a.li(A0, _AT_FDCWD as uint); a.mv(A1, S1); a.li(A2, arg2); a.li(A3, 0); _ecall(a, nr)
+ a.li(A0, _AT_FDCWD as uint); a.mv(A1, S1); a.li(A2, arg2); a.li(A3, 0); syscall(a, nr)
  if eq0 { a.seqz(S2, A0) } else { _norm_err(a); a.mv(S2, A0) }
  a.mv(A0, S1); a.call_pos(free_pos); a.mv(A0, S2); _rest_s(a, 32, 2); p
 
@@ -179,22 +209,23 @@ _emit_rename(a *Asm, cstr_pos, free_pos uint) uint:
  p = a.pos(); _save_s(a, 32, 3); a.mv(S1, A2); a.mv(S2, A3); a.call_pos(cstr_pos); a.mv(S3, A0)
  a.mv(A0, S1); a.mv(A1, S2); a.call_pos(cstr_pos); a.mv(S1, A0)
  a.li(A0, _AT_FDCWD as uint); a.mv(A1, S3); a.li(A2, _AT_FDCWD as uint); a.mv(A3, S1)
- _ecall(a, SYS_RENAMEAT); _norm_err(a); a.mv(S2, A0)
+ // Linux RV64 has renameat2 with flags zero in place of renameat.
+ a.li(A4, 0); syscall(a, _SYS_RENAMEAT2); _norm_err(a); a.mv(S2, A0)
  a.mv(A0, S3); a.call_pos(free_pos); a.mv(A0, S1); a.call_pos(free_pos); a.mv(A0, S2); _rest_s(a, 32, 3); p
 
 _emit_path_kind(a *Asm, cstr_pos, free_pos uint) uint:
  p = a.pos(); _save_s(a, 160, 2); a.call_pos(cstr_pos); a.mv(S1, A0)
  a.li(A0, _AT_FDCWD as uint); a.mv(A1, S1); a.mv(A2, SP); a.li(A3, 0x100)
- _ecall(a, SYS_NEWFSTATAT); a.mv(S2, A0); a.mv(A0, S1); a.call_pos(free_pos)
+ syscall(a, SYS_NEWFSTATAT); a.mv(S2, A0); a.mv(A0, S1); a.call_pos(free_pos)
  a.li(T0, -4095 as uint); j_err = a.b_fwd(BR_GEU, S2, T0)
- lwu(a, T1, SP, _STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(A0, 0)
+ lwu(a, T1, SP, STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(A0, 0)
  a.li(T2, 0x8000); a.bcc(BR_NE, T1, T2, 2); a.li(A0, 1)
  a.li(T2, 0x4000); a.bcc(BR_NE, T1, T2, 2); a.li(A0, 2)
  a.li(T2, 0xa000); a.bcc(BR_NE, T1, T2, 2); a.li(A0, 3)
  j_dn = a.j_fwd(); a.patch_j_here(j_err); a.li(A0, -1 as uint); a.patch_j_here(j_dn); _rest_s(a, 160, 2); p
 
 _readlink(a *Asm, out uint):
- a.li(A0, _AT_FDCWD as uint); a.mv(A2, out); a.li(A3, 4096); _ecall(a, SYS_READLINKAT)
+ a.li(A0, _AT_FDCWD as uint); a.mv(A2, out); a.li(A3, 4096); syscall(a, SYS_READLINKAT)
 
 // Shared prologue. S1 points at the path in the first stack page, S3 holds the fd.
 _open_path(a *Asm, flags, mm_pos uint) uint:
@@ -202,8 +233,8 @@ _open_path(a *Asm, flags, mm_pos uint) uint:
  a.li(T0, 4096); too_big = a.b_fwd(BR_GEU, A1, T0)
  a.add_imm(S1, SP, 4095); a.sb(ZERO, S1, 0); a.sub(S1, S1, A1)
  a.mv(A2, A1); a.mv(A1, A0); a.mv(A0, S1); a.call_pos(mm_pos)
- a.li(A0, _AT_FDCWD as uint); a.mv(A1, S1); a.li(A2, flags | (1 << 19)) // O_CLOEXEC
- _ecall(a, SYS_OPENAT); opened = a.b_fwd(BR_GE, A0, ZERO)
+ a.li(A0, _AT_FDCWD as uint); a.mv(A1, S1); a.li(A2, flags | O_CLOEXEC)
+ syscall(a, SYS_OPENAT); opened = a.b_fwd(BR_GE, A0, ZERO)
  a.patch_j_here(too_big); a.li(A0, 0); a.li(A1, 0); a.add_imm(SP, SP, 4096); _rest_s(a, 64, 3)
  a.patch_j_here(opened); a.mv(S3, A0); p
 
@@ -215,7 +246,7 @@ _emit_realpath(a *Asm, ro *Buf, alloc_pos, free_pos, mm_pos, fmt_pos uint) uint:
  prefix = "/proc/self/fd/"; emit_ro_addr(a, A1, ro.len); ro.push(prefix)
  a.addi(A0, A0, 0 - (prefix.len as int)); a.li(A2, prefix.len); a.call_pos(mm_pos)
  a.mv(A1, A0); _readlink(a, S2)
- a.mv(T0, A0); a.mv(A0, S3); _ecall(a, SYS_CLOSE); a.mv(A0, T0)
+ a.mv(T0, A0); a.mv(A0, S3); syscall(a, SYS_CLOSE); a.mv(A0, T0)
  proc = a.b_fwd(BR_GE, A0, ZERO); _walk_path(a); a.patch_j_here(proc)
  a.li(T0, 4096); bad = a.b_fwd(BR_GEU, A0, T0)
  a.add(T0, S2, A0); a.sb(ZERO, T0, 0); a.mv(A1, A0); a.mv(A0, S2); ok = a.j_fwd()
@@ -229,7 +260,7 @@ _walk_path(a *Asm):
  a.mv(T5, SP); a.add_imm(SP, SP, -4096); a.add_imm(T4, S2, 4096)
  a.li(A4, 40); a.li(A5, '/' as uint); a.li(A6, '.' as uint)
  a.lbu(T0, S1, 0); absolute = a.b_fwd(BR_EQ, T0, A5)
- a.mv(A0, S2); a.li(A1, 4096); _ecall(a, SYS_GETCWD) // byte count includes NUL
+ a.mv(A0, S2); a.li(A1, 4096); syscall(a, SYS_GETCWD) // byte count includes NUL
  a.li(T0, 4096); cwd_err = a.b_fwd(BR_LTU, T0, A0)
  a.lbu(T0, S2, 0); unreachable = a.b_fwd(BR_NE, T0, A5)
  a.add(S3, S2, A0); a.addi(S3, S3, -1); a.addi(T0, S2, 1); relative = a.b_fwd(BR_LTU, T0, S3)
@@ -275,7 +306,7 @@ _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
  a.sub(T2, A1, S2); a.sub(A2, T0, T2); a.li(T2, 512); room = a.b_fwd(BR_GEU, A2, T2)
  a.slli(A1, T0, 1); a.j_pos(grow)
  a.patch_j_here(room); a.li(T2, 65536); a.bcc(BR_GEU, T2, A2, 2); a.mv(A2, T2)
- a.mv(A0, S3); _ecall(a, SYS_GETDENTS64)
+ a.mv(A0, S3); syscall(a, SYS_GETDENTS64)
  a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, batch)
  err = a.b_fwd(BR_LT, A0, ZERO); eof = a.b_fwd(BR_EQ, A0, ZERO)
  a.add(T0, A1, A0); a.li(T4, '.' as uint)
@@ -288,15 +319,15 @@ _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
  a.patch_j_here(dot); a.patch_j_here(dots); a.b_pos(BR_LTU, A1, T0, entry)
  a.sub(S1, T1, S2); a.j_pos(batch)
  a.patch_j_here(err); a.mv(A0, S2); a.call_pos(free_pos); a.li(S1, 0); a.li(S2, 0)
- a.patch_j_here(eof); a.mv(A0, S3); _ecall(a, SYS_CLOSE)
+ a.patch_j_here(eof); a.mv(A0, S3); syscall(a, SYS_CLOSE)
  a.mv(A0, S2); a.mv(A1, S1); _rest_s(a, 64, 3); p
 
 _emit_file_size(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -(_STAT_SZ as int)); a.mv(A1, SP); _ecall(a, SYS_FSTAT)
+ p = a.pos(); a.addi(SP, SP, -(STAT_SZ as int)); a.mv(A1, SP); syscall(a, SYS_FSTAT)
  a.li(T0, -4095 as uint); j_err = a.b_fwd(BR_GEU, A0, T0)
- lwu(a, T1, SP, _STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(T2, 0x8000); j_nr = a.b_fwd(BR_NE, T1, T2)
- a.ld(A0, SP, _STAT_SIZE_OFF as int); j_dn = a.j_fwd()
- a.patch_j_here(j_err); a.patch_j_here(j_nr); a.li(A0, -1 as uint); a.patch_j_here(j_dn); a.addi(SP, SP, _STAT_SZ as int); a.ret(); p
+ lwu(a, T1, SP, STAT_MODE_OFF as int); a.li(T2, 0xf000); a.and_(T1, T1, T2); a.li(T2, 0x8000); j_nr = a.b_fwd(BR_NE, T1, T2)
+ a.ld(A0, SP, STAT_SIZE_OFF as int); j_dn = a.j_fwd()
+ a.patch_j_here(j_err); a.patch_j_here(j_nr); a.li(A0, -1 as uint); a.patch_j_here(j_dn); a.addi(SP, SP, STAT_SZ as int); a.ret(); p
 
 // argv and envp borrow NUL-terminated strings from the initial Linux stack.
 _emit_stack_str(a *Asm, argc_off uint, env bool) uint:
@@ -323,7 +354,7 @@ _emit_stack_str(a *Asm, argc_off uint, env bool) uint:
 // Linux returns the byte size of the affinity mask, in whole unsigned longs.
 _emit_cpu_count(a *Asm) uint:
  p = a.pos(); a.add_imm(SP, SP, -8192)
- a.li(A0, 0); a.li(A1, 8192); a.mv(A2, SP); _ecall(a, SYS_GETAFFINITY)
+ a.li(A0, 0); a.li(A1, 8192); a.mv(A2, SP); syscall(a, SYS_SCHED_GETAFFINITY)
  a.li(T1, 0); err = a.b_fwd(BR_GE, ZERO, A0)
  a.add(T2, SP, A0); word = a.pos(); a.addi(T2, T2, -8); a.ld(A0, T2, 0)
  add_popcnt(a); a.b_pos(BR_NE, T2, SP, word)
@@ -331,12 +362,13 @@ _emit_cpu_count(a *Asm) uint:
  a.add_imm(SP, SP, 8192); a.ret(); p
 
 _emit_clock_ns(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 1); a.mv(A1, SP); _ecall(a, SYS_CLOCK_GETTIME)
- a.ld(A0, SP, 0); a.ld(A1, SP, 8); a.addi(SP, SP, 16)
- a.li(T0, 1000000000); a.mul(A0, A0, T0); a.add(A0, A0, A1); a.ret(); p
+ p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 1); a.mv(A1, SP); syscall(a, SYS_CLOCK_GETTIME)
+ failed = a.b_fwd(BR_LT, A0, ZERO)
+ a.ld(A0, SP, 0); a.ld(A1, SP, 8); a.li(T0, 1000000000); a.mul(A0, A0, T0); a.add(A0, A0, A1)
+ a.patch_j_here(failed); a.addi(SP, SP, 16); a.ret(); p
 
 _emit_unix_ms(a *Asm) uint:
- p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 0); a.mv(A1, SP); _ecall(a, SYS_CLOCK_GETTIME)
+ p = a.pos(); a.addi(SP, SP, -16); a.li(A0, 0); a.mv(A1, SP); syscall(a, SYS_CLOCK_GETTIME)
  j_err = a.b_fwd(BR_NE, A0, ZERO)
  // An unsigned bound also excludes pre-epoch seconds before multiplying.
  a.ld(A0, SP, 0); a.li(T0, 0x7fff_ffff_ffff_ffff / 1000); j_invalid = a.b_fwd(BR_LTU, T0, A0)
@@ -347,15 +379,15 @@ _emit_unix_ms(a *Asm) uint:
 
 _emit_sys_random(a *Asm) uint:
  p = a.pos(); a.mv(T1, A0); a.mv(T2, A1); lp = a.pos(); j_ok = a.b_fwd(BR_EQ, T2, ZERO)
- a.mv(A0, T1); a.mv(A1, T2); a.li(A2, 0); _ecall(a, SYS_GETRANDOM)
+ a.mv(A0, T1); a.mv(A1, T2); a.li(A2, 0); syscall(a, SYS_GETRANDOM)
  a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, lp); j_err = a.b_fwd(BR_GE, ZERO, A0)
  a.add(T1, T1, A0); a.sub(T2, T2, A0); a.j_pos(lp)
  a.patch_j_here(j_ok); a.li(A0, 0); a.ret(); a.patch_j_here(j_err); a.li(A0, -1 as uint); a.ret(); p
 
 _emit_puts(a *Asm, nl, fd uint) uint:
  p = a.pos(); j_empty = a.b_fwd(BR_EQ, A1, ZERO)
- a.mv(A2, A1); a.mv(A1, A0); a.li(A0, fd); _ecall(a, SYS_WRITE); a.patch_j_here(j_empty)
- a.li(A0, fd); emit_ro_addr(a, A1, nl); a.li(A2, 1); _ecall(a, SYS_WRITE); a.ret(); p
+ a.mv(A2, A1); a.mv(A1, A0); a.li(A0, fd); syscall(a, SYS_WRITE); a.patch_j_here(j_empty)
+ a.li(A0, fd); emit_ro_addr(a, A1, nl); a.li(A2, 1); syscall(a, SYS_WRITE); a.ret(); p
 
 _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  p = a.pos(); a.addi(SP, SP, -48); a.sd(RA, SP, 8); a.sd(S1, SP, 0)
@@ -363,7 +395,7 @@ _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  if signed { a.li(S1, 0); j_p = a.b_fwd(BR_GE, A0, ZERO); a.neg(A0, A0); a.li(S1, 1); a.patch_j_here(j_p) }
  a.addi(A1, SP, 47); a.call_pos(fmt_pos)
  if signed { j_n = a.b_fwd(BR_EQ, S1, ZERO); a.addi(A0, A0, -1); a.li(T0, '-' as uint); a.sb(T0, A0, 0); a.addi(A1, A1, 1); a.patch_j_here(j_n) }
- a.addi(A2, A1, 1); a.mv(A1, A0); a.li(A0, 1); _ecall(a, SYS_WRITE)
+ a.addi(A2, A1, 1); a.mv(A1, A0); a.li(A0, 1); syscall(a, SYS_WRITE)
  a.ld(S1, SP, 0); a.ld(RA, SP, 8); a.addi(SP, SP, 48); a.ret(); p
 
 _patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va, trap_pos uint, is_raw bool, err *str) bool:
@@ -390,9 +422,8 @@ link_elf64(g *RGen, rt *RtOut, entry_off uint, err *str) Buf uses alloc mem:
  code_len = g.a.words.len * 4
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, code_len, g.ro.len, 0)
  if !_patch_fixups(g, rt.rt_pos.as_slice(), lay.text_va, lay.ro_va, lay.bss_va, rt.trap_pos, false, err): return str.buf_new()
- code = str.buf_with_cap(code_len)
- for w in g.a.words: put32(&code, w as uint)
- elf64.emit_elf64(EM_RISCV, elf64.BASE_VA, elf64.PAGE_X64, entry_off, code.as_str(), g.ro.as_str(), "", if rt.data_sz < 16: 16 else: rt.data_sz)
+ code = bytes.u32_le_view(g.a.words[..])
+ elf64.emit_elf64(EM_RISCV, elf64.BASE_VA, elf64.PAGE_X64, entry_off, code, g.ro.as_str(), "", if rt.data_sz < 16: 16 else: rt.data_sz)
 
 /// Emits a position-independent flat freestanding `riscv64-raw` image (`auipc+addi`, `ebreak` traps).
 link_raw(g *RGen, err *str) Buf uses alloc mem:
@@ -401,7 +432,7 @@ link_raw(g *RGen, err *str) Buf uses alloc mem:
   if fx.kind == FX_RT:
    if fx.a in RT_MEMMOVE,RT_MEMSET,RT_STR_EQ,RT_SHA256_BLOCK,RT_CRC32_SW: used |= (1 << fx.a)
    else { *err = "riscv64-raw does not support OS runtime calls"; return str.buf_new() }
- rpos = vec.with_cap<uint>(RT_COUNT); for _..RT_COUNT: rpos.push(NO)
+ rpos = vec.filled<uint>(RT_COUNT, NO)
  if has_rt(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = rv64_sha2.emit_memmove(&g.a)
  if has_rt(used, RT_MEMSET): rpos[RT_MEMSET] = rv64_sha2.emit_memset(&g.a)
  if has_rt(used, RT_STR_EQ): rpos[RT_STR_EQ] = rv64_sha2.emit_str_eq(&g.a)

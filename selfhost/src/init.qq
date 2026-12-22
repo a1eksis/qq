@@ -11,6 +11,12 @@ _fail2(msg str, arg str, rc int) int uses io:
  io.eprintln(arg)
  rc
 
+_write_excl(path, data str) bool uses io:
+ fd = open_fd(path, 4, 0o644)
+ if fd < 0: return false
+ ok = io.write_all_fd(fd, data)
+ close_fd(fd as uint) == 0 && ok
+
 run_init(n uint) int uses io alloc mem:
  first = n > 2 && os.argv(2) == "--lib"
  lib = n == 4 && (first || os.argv(3) == "--lib")
@@ -21,23 +27,39 @@ run_init(n uint) int uses io alloc mem:
  valid = if lib: pkg_manifest.is_valid_pkg_name(name) else: _valid_name(name)
  if !valid: return _fail2("qq init: bad name: ", name, 2)
  sp = pool.pool_new()
- src_dir = pool.join2(&sp, name, "/src")
- toml_p = pool.join2(&sp, name, "/qq.toml")
  entry = if lib: "src/lib.qq" else: "src/main.qq"
- source = pool.join3(&sp, name, "/", entry)
- if fs.path_kind(toml_p) != fs.PK_MISSING: return _fail2("qq init: exists: ", toml_p, 1)
+ src_name = if lib: "lib.qq" else: "main.qq"
+ nk = fs.path_kind(name)
+ if nk == fs.PK_MISSING:
+  fs.make_dir(name) !_: return _fail2("qq init: mkdir failed: ", name, 1)
+ elif nk != fs.PK_DIR:
+  return _fail2("qq init: unsafe directory: ", name, 1)
+ root_c = pkg_cache.canon(&sp, name)
+ if root_c.len == 0: return _fail2("qq init: cannot resolve: ", name, 1)
+ toml_p = pool.join2(&sp, root_c, "/qq.toml")
+ if fs.path_kind(toml_p) != fs.PK_MISSING: return _fail2("qq init: exists: ", pool.join2(&sp, name, "/qq.toml"), 1)
+ src_dir = pool.join2(&sp, root_c, "/src")
+ sk = fs.path_kind(src_dir)
+ if sk == fs.PK_MISSING:
+  fs.make_dir(src_dir) !_: return _fail2("qq init: mkdir failed: ", pool.join2(&sp, name, "/src"), 1)
+ elif sk != fs.PK_DIR:
+  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1)
+ src_c = pkg_cache.canon(&sp, src_dir)
+ if src_c.len == 0 || !pkg_cache.path_within(src_c, root_c):
+  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1)
+ source = pool.join3(&sp, src_c, "/", src_name)
  kind = fs.path_kind(source)
- if kind != fs.PK_MISSING && kind != fs.PK_FILE: return _fail2("qq init: exists: ", source, 1)
- fs.mkdir_all(src_dir) !_: return _fail2("qq init: mkdir failed: ", src_dir, 1)
+ if kind != fs.PK_MISSING && kind != fs.PK_FILE:
+  return _fail2("qq init: exists: ", pool.join3(&sp, name, "/", entry), 1)
  buf = str.buf_with_cap(160)
  buf.push(f"name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\nsrc = \"src\"\n")
- fs.write_all(toml_p, buf.as_str()) !_: return _fail2("qq init: write failed: ", toml_p, 1)
+ if !_write_excl(toml_p, buf.as_str()): return _fail2("qq init: write failed: ", pool.join2(&sp, name, "/qq.toml"), 1)
  if kind == fs.PK_MISSING:
   buf.clear()
   buf.push("message(s str) str: if s==\"\": \"hi\" else: s\n\n")
   if !lib: buf.push("main() uses io: puts(message(arg(1)))\n\n")
   buf.push("test \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n")
-  fs.write_all(source, buf.as_str()) !_: return _fail2("qq init: write failed: ", source, 1)
+  if !_write_excl(source, buf.as_str()): return _fail2("qq init: write failed: ", pool.join3(&sp, name, "/", entry), 1)
  io.print("init ")
  io.println(name)
  0

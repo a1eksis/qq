@@ -155,7 +155,7 @@ impl Checker<'_> {
             }
         }
         let kind = if call { "method" } else { "field or method" };
-        let msg = format!("type '{}' has no {kind} '{name}'", self.types.display(ty));
+        let msg = format!("type '{}' has no {kind} '{name}'", self.diagnostic_type(ty));
         choice.report(self, "E109", span, msg);
     }
 

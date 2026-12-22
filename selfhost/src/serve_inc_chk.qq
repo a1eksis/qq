@@ -1,0 +1,344 @@
+/// Single-function incremental type, effect, safety, and drop checking with soundness verification.
+import ast.*; import tys.*
+
+struct SemaMark:
+ tys, tids, strs, structs, enums, fns, fparams, substs, caps, iimpls uint
+ moved_rec, moved_calls, origins, closure_tails uint
+ fn_sources, fn_targets, lam_map, tup_map, mono_rep uint
+ einfo, sinfo, pinfo, pbinds, if_var, elif_var, rf_scan_ex uint
+ d_h_fids, d_fn_has_drop, d_loc_drops, d_fn_cfs, d_flag_acts, d_rep_acts, d_unp_drops, d_pend_drops uint
+
+capture_mark(sm const *Sema) SemaMark:
+ d = &sm.drops
+ SemaMark{
+  tys=sm.tys.len tids=sm.tids.len strs=sm.strs.len structs=sm.structs.len enums=sm.enums.len
+  fns=sm.fns.len fparams=sm.fparams.len substs=sm.substs.len caps=sm.caps.len iimpls=sm.iimpls.len
+  moved_rec=sm.moved.records.len moved_calls=sm.moved.calls.len
+  origins=sm.origins.len closure_tails=sm.closure_tails.len
+  fn_sources=sm.fn_sources.len fn_targets=sm.fn_targets.len
+  lam_map=sm.lam_map.len tup_map=sm.tup_map.len mono_rep=sm.mono_rep.len
+  einfo=sm.einfo.len sinfo=sm.sinfo.len pinfo=sm.pinfo.len pbinds=sm.pbinds.len
+  if_var=sm.if_var.len elif_var=sm.elif_var.len rf_scan_ex=sm.rf_scan_ex
+  d_h_fids=d.h_fids.len d_fn_has_drop=d.fn_has_drop.len d_loc_drops=d.loc_drops.len
+  d_fn_cfs=d.fn_cfs.len d_flag_acts=d.flag_acts.len d_rep_acts=d.rep_acts.len
+  d_unp_drops=d.unp_drops.len d_pend_drops=d.pend_drops.len
+ }
+
+struct FnUndo: fid uint, old FnInfo
+struct _OldFn:
+ ret, err_s, err_n, inf_eff, type_eff uint
+ closure_forbid, closure_called half
+ settled_void, fallible, has_trust, has_arena_trust, sole_write, calls_extern bool
+struct DropFnUndo: fid uint, has byte, loc_s, loc_n, flag_s, flag_n, cf_s, cf_n uint
+
+struct DropUndo:
+ fns Vec<DropFnUndo>
+ expr_keys, stmt_keys, branch_keys, rep_keys, unp_keys, pend_keys Vec<uint>
+
+DropUndo.clear():
+ fns.clear(); expr_keys.clear(); stmt_keys.clear(); branch_keys.clear()
+ rep_keys.clear(); unp_keys.clear(); pend_keys.clear()
+
+DropUndo.close() uses alloc:
+ fns.close(); expr_keys.close(); stmt_keys.close(); branch_keys.close()
+ rep_keys.close(); unp_keys.close(); pend_keys.close()
+
+DropUndo.restore(sm *Sema, mk SemaMark):
+ d = &sm.drops
+ i = fns.len
+ while i > 0:
+  i--; u = fns[i]
+  if u.fid < d.fn_has_drop.len:
+   d.fn_has_drop[u.fid] = u.has; d.fn_loc_s[u.fid] = u.loc_s; d.fn_loc_n[u.fid] = u.loc_n
+   d.fn_flag_s[u.fid] = u.flag_s; d.fn_flag_n[u.fid] = u.flag_n
+   d.fn_cf_s[u.fid] = u.cf_s; d.fn_cf_n[u.fid] = u.cf_n
+ if d.fn_has_drop.len > mk.d_fn_has_drop:
+  d.fn_has_drop.truncate(mk.d_fn_has_drop); d.fn_loc_s.truncate(mk.d_fn_has_drop); d.fn_loc_n.truncate(mk.d_fn_has_drop)
+  d.fn_flag_s.truncate(mk.d_fn_has_drop); d.fn_flag_n.truncate(mk.d_fn_has_drop)
+  d.fn_cf_s.truncate(mk.d_fn_has_drop); d.fn_cf_n.truncate(mk.d_fn_has_drop)
+ for k in expr_keys: _ = d.expr_act_map.remove(k)
+ for k in stmt_keys: _ = d.stmt_act_map.remove(k)
+ for k in branch_keys: _ = d.branch_act_map.remove(k)
+ for k in rep_keys: _ = d.rep_map.remove(k)
+ for k in unp_keys: _ = d.unp_map.remove(k)
+ for k in pend_keys: _ = d.pend_map.remove(k)
+ d.loc_drops.truncate(mk.d_loc_drops); d.fn_cfs.truncate(mk.d_fn_cfs)
+ d.flag_acts.truncate(mk.d_flag_acts); d.rep_acts.truncate(mk.d_rep_acts)
+ d.unp_drops.truncate(mk.d_unp_drops); d.pend_drops.truncate(mk.d_pend_drops)
+ sm.einfo.truncate(mk.einfo); sm.sinfo.truncate(mk.sinfo)
+ sm.pinfo.truncate(mk.pinfo); sm.pbinds.truncate(mk.pbinds)
+ sm.if_var.truncate(mk.if_var); sm.if_ty.truncate(mk.if_var)
+ sm.elif_var.truncate(mk.elif_var); sm.elif_ty.truncate(mk.elif_var)
+ sm.tids.truncate(mk.tids); sm.strs.truncate(mk.strs)
+ sm.seen_e114.clear(); sm.rf_scan_ex = mk.rf_scan_ex
+ clear()
+
+_tables_unchanged(sm const *Sema, mk SemaMark) bool:
+ if sm.mono_limit_hit: return false
+ if sm.tys.len != mk.tys || sm.structs.len != mk.structs || sm.enums.len != mk.enums: return false
+ if sm.fns.len != mk.fns || sm.fparams.len != mk.fparams || sm.substs.len != mk.substs: return false
+ if sm.caps.len != mk.caps || sm.iimpls.len != mk.iimpls || sm.drops.h_fids.len != mk.d_h_fids: return false
+ if sm.moved.records.len != mk.moved_rec || sm.moved.calls.len != mk.moved_calls: return false
+ if sm.origins.len != mk.origins || sm.closure_tails.len != mk.closure_tails: return false
+ if sm.fn_sources.len != mk.fn_sources || sm.fn_targets.len != mk.fn_targets: return false
+ sm.lam_map.len == mk.lam_map && sm.tup_map.len == mk.tup_map && sm.mono_rep.len == mk.mono_rep
+
+_has_new_fnval(sm const *Sema, from uint) bool:
+ for i in from..sm.einfo.len:
+  rk = sm.einfo[i].rk
+  if rk == RK_FNVAL || rk == RK_CLOSURE: return true
+ false
+
+_may_have_callers(sm const *Sema, base const *chk.Baseline, fid uint) bool:
+ if fid < base.cg_head.len && base.cg_head[fid] != NO: return true
+ if fid < base.taken_fns.len && base.taken_fns[fid] != 0: return true
+ f = &sm.fns[fid]
+ if f.recv != NO && sm.ifaces.len > 0:
+  for im in sm.imethods: if im.name == f.name: return true
+ false
+
+// Conservatively guard every callee-body-inspection heuristic used by callers in safety/drop passes.
+_callee_body_inspected(sm *Sema, sum *safety_sum.SafetySum, fid uint) bool uses alloc:
+ f = sm.fns[fid]
+ if f.recv == NO && sum.is_owning_ty(sm, f.ret): return true
+ if f.recv == NO && f.par_n == 1 && sm.fparams[f.par_s].ty == T_STR:
+  rt = sm.unwrap_opts(f.ret)
+  if rt == T_STR || (rt < sm.tys.len && sm.tys[rt].kind == K_STRUCT && safety_util.is_escape_ty0(sm, f.ret)): return true
+ if safety_pointer.single_body(sm, fid) != NO:
+  if (f.recv != NO && f.ret == T_VOID && f.par_n <= 1) || sum.ret_b[fid] != 0 || safety_field.scalar_storage(sm, f.ret): return true
+ if safety_util.getter_result(sm, fid) != NO:
+  if sum.ret_b[fid] != 0 || safety_field.scalar_storage(sm, f.ret): return true
+ // Guard safety_loop.forwarded: void mutating helper whose body is exclusively call statements.
+ if f.ret == T_VOID && sum.mut_param[fid] != 0 && f.body_n > 0 && f.req_n == 0 && f.ens_n == 0 && !f.has_trust && !f.has_arena_trust:
+  all_calls = true
+  for i..f.body_n:
+   st = &sm.ctx.stmts[sm.ctx.ids[f.body_s + i]]
+   if st.kind != SK_EXPR || sm.ctx.exprs[st.a].kind != EK_CALL { all_calls = false; break }
+  if all_calls: return true
+ false
+
+_fn_view_unsafe(sm *Sema, head const *Vec<uint>, edges const *Vec<chk.EffEdge>, fid uint) bool uses alloc mem:
+ use todo = vec.new<uint>(); todo.push(fid); i = 0
+ while i < todo.len:
+  fi = todo[i]; i++
+  if fstr.std_view_safe(sm, fi): continue
+  f = &sm.fns[fi]
+  if f.has_arena_trust || ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0: return true
+  if f.has_trust && !f.sole_write: return true
+  if fi >= head.len: continue
+  edge = head[fi]
+  while edge != NO:
+   e = edges[edge]; edge = e.next
+   if e.literal_only: continue
+   j = e.callee; g = sm.fns[j]; ps = g.par_s; pn = g.par_n; rv = g.recv
+   if pn == 1 && !g.fallible && g.ret == T_VOID && sm.fparams[ps].ty == T_STR && fstr.is_buf_push(sm, j): continue
+   if !safety_util.has_u(&todo, j):
+    if rv != NO { rt = sm.recv_ty(rv); if safety_util.can_store_escape(sm, rt) { todo.push(j); continue } }
+    for p..pn: if safety_util.is_escape_ty0(sm, sm.fparams[ps + p].ty) { todo.push(j); break }
+ false
+
+_same_errs(sm const *Sema, cur FnInfo, old _OldFn) bool:
+ if cur.fallible != old.fallible || cur.err_n != old.err_n: return false
+ for i..old.err_n: if sm.strs[cur.err_s + i] != sm.strs[old.err_s + i]: return false
+ true
+
+_same_store_row(tab const *safety_store.Table, fid uint, vals const []uint, n uint) bool:
+ sp = tab.spans[fid]
+ if sp.n != n: return false
+ for i..n: if tab.rows[sp.start + i] != vals[i]: return false
+ true
+
+_check_fn_sum(sm *Sema, sum *safety_sum.SafetySum, any_m *Vec<uint>, indirect_close bool, fid uint) bool uses alloc mem:
+ esc = safety_flow.is_esc_ret(sm, fid)
+ work = safety_sum.StoreScratch{}
+ fl = safety_sum.FlowCtx{scratch=&work =sm sum any_m has_temps=sm.drops.pend_map.len != 0 env_b=vec.with_cap<uint>(32) env_a=vec.with_cap<uint>(32) direct=vec.with_cap<uint>(32) read_stamp=vec.with_cap<uint>(32)}
+ need_za = false; need_zd = false
+ res = safety_flow.eval_fn(indirect_close, &fl, fid, esc, &need_za, &need_zd)
+ reb = fl.rebound; sn = fl.store_n; san = fl.store_an
+ st0 uint[64]; sta uint[64]
+ for k..sn: st0[k] = fl.store[k]
+ for k..san: sta[k] = fl.store_a[k]
+ drop_val(&fl)
+ ok = true
+ if res.skip:
+  ok = sum.ret_b[fid] == 0 && sum.ret_a[fid] == 0 && sum.stores_global[fid] == 0 && sum.closes_arg[fid] == 0 && sum.closes_ptr[fid] == 0 && sum.mut_param[fid] == 0 && sum.arena_mut[fid] == 0 && sum.backing_mut[fid] == 0 && sum.rebound[fid] == 0 && !sum.stores.has(fid) && !sum.stores_a.has(fid)
+ else:
+  if res.rm != sum.ret_b[fid] || res.ra != sum.ret_a[fid] || res.rg != sum.stores_global[fid] || res.rc != sum.closes_arg[fid] || res.rcp != sum.closes_ptr[fid] || res.rmp != sum.mut_param[fid] || res.ram != sum.arena_mut[fid] || res.rbm != sum.backing_mut[fid]: ok = false
+  if ok && reb != sum.rebound[fid]: ok = false
+  if ok && !_same_store_row(&sum.stores_a, fid, sta[..], san): ok = false
+  if ok:
+   merged uint[64]
+   mn = if sn > san: sn else: san
+   for k..mn: merged[k] = (if k < sn: st0[k] else: 0) | (if k < san: sta[k] else: 0)
+   while mn > 0 && merged[mn - 1] == 0: mn--
+   if !_same_store_row(&sum.stores, fid, merged[..], mn): ok = false
+ if !ok: return false
+ // Verify must_closes_arg and scalar_receiver (mut_self).
+ mc_res = 0
+ if sum.closes_arg[fid] != 0:
+  mc = drop_live.MustCtx{=sm =sum direct=vec.with_cap<uint>(32) d_stk=vec.new<uint>()}
+  mc_res = drop_live.must_closes_one(&mc, fid)
+  drop_val(&mc)
+ if mc_res != sum.must_closes_arg[fid]: return false
+ ms = 0 as byte
+ if sm.fns[fid].recv != NO && (sum.mut_param[fid] & 1) != 0:
+  ms = if safety_cursor.scalar(sm, sum, fid): safety_sum.SCALAR_WRITE else: 1
+ ms == sum.mut_self[fid]
+
+_local_prop_eff(fc *chk.FnCtx, fids const *Vec<uint>):
+ // Converge effects across the changed subset using baseline callee effects.
+ for _p..fids.len + 2:
+  chg = false
+  for fid in *fids:
+   if fid >= fc.eff_head.len: continue
+   ei = fc.eff_head[fid]; cur = fc.sm.fns[fid].inf_eff
+   while ei != NO:
+    ed = fc.eff_edges[ei]; ef = safety_util.fn_eff(fc.sm.fns[ed.callee])
+    if ed.in_trust: ef &= ~EFF_MEM
+    cur |= ef; ei = ed.next
+   if cur != fc.sm.fns[fid].inf_eff { fc.sm.fns[fid].inf_eff = cur; chg = true }
+  if !chg: break
+
+_record_dl_keys(lc const *drop_live.LiveCtx, du *DropUndo) uses alloc:
+ if !lc.active: return
+ for a in lc.acts:
+  if a.kind == drop_live.AK_EXPR: du.expr_keys.push(a.key)
+  elif a.kind == drop_live.AK_STMT: du.stmt_keys.push(a.key)
+  elif a.kind >= drop_live.AK_IF: du.branch_keys.push((((a.kind - drop_live.AK_IF) as uint) << 32) | a.key)
+ for r in lc.reps: du.rep_keys.push((r.sid << 16) | r.slot)
+ for sid in lc.unp_sid: du.unp_keys.push(sid)
+
+_has_new_fstr(ctx const *Ctx, from uint) bool:
+ for i in from..ctx.exprs.len: if ctx.exprs[i].kind == EK_FSTR: return true
+ false
+
+_recheck_body(sm *Sema, base *chk.Baseline, mk SemaMark, old_fns const *Vec<_OldFn>, old_rf const *Vec<uint>, old_vu, called const *Vec<byte>, fids const *Vec<uint>, tmp_du *DropUndo) bool uses alloc mem io:
+ // 3. Silent fixpoint typecheck pass (records local eff_edges for fids).
+ fc = chk.FnCtx{=sm fn_id=NO recv=NO scopes=vec.with_cap<chk.ScopeVar>(32) inf_ret=T_VOID ret_lid=NO edge_seen=map.u64_new() warn_leaks=true indirect_close=base.indirect_close}
+ old_sil = fc.sm.ctx.silent; fc.old_sil = true; fc.sm.ctx.silent = true; fc.in_fp = true
+ use saw_diag = vec.zeros<byte>(fids.len)
+ conv = false
+ for _it..fids.len + 4:
+  chg = false
+  for i..fids.len:
+   fid = fids[i]
+   if chk.infer_fn(&fc, fid): chg = true
+   saw_diag[i] = if fc.need_rep: 1 else: 0
+  if !chg { conv = true; break }
+ fc.in_fp = false; fc.sm.ctx.silent = old_sil; fc.old_sil = old_sil
+ if !conv: return false
+ _local_prop_eff(&fc, fids)
+ // 4. Reporting pass only on functions that produced silent diagnostics.
+ for i..fids.len:
+  if saw_diag[i] != 0: _ = chk.check_fn(&fc, fids[i])
+ if !_tables_unchanged(fc.sm, mk) || _has_new_fnval(fc.sm, mk.einfo): return false
+ // 5. Verify post-typecheck external invariants.
+ for i..fids.len:
+  fid = fids[i]; f = fc.sm.fns[fid]; old = old_fns[i]
+  if f.ret != old.ret || f.settled_void != old.settled_void || !_same_errs(fc.sm, f, old): return false
+  if f.has_trust != old.has_trust || f.has_arena_trust != old.has_arena_trust || f.sole_write != old.sole_write: return false
+  if f.calls_extern != old.calls_extern || f.closure_forbid != old.closure_forbid || f.closure_called != old.closure_called: return false
+  if called[i] != 0 && (safety_cursor.return_field(fc.sm, fid) != old_rf[i] || _callee_body_inspected(fc.sm, &base.sum, fid)): return false
+  if !_check_fn_sum(fc.sm, &base.sum, &base.any_m, base.indirect_close, fid): return false
+ // 6. Temporarily splice new eff_edges onto base.eff_head/eff_edges for view_unsafe & safety_one.
+ eh_len0 = base.eff_head.len; ee_len0 = base.eff_edges.len
+ use old_eh = vec.with_cap<uint>(fids.len)
+ for i..fids.len:
+  fid = fids[i]
+  while base.eff_head.len <= fid: base.eff_head.push(NO)
+  old_eh.push(base.eff_head[fid])
+  base.eff_head[fid] = NO
+  if fid < fc.eff_head.len:
+   ei = fc.eff_head[fid]
+   while ei != NO:
+    ed = fc.eff_edges[ei]
+    base.eff_edges.push(chk.EffEdge{callee=ed.callee next=base.eff_head[fid] in_trust=ed.in_trust by_type=ed.by_type literal_only=ed.literal_only})
+    base.eff_head[fid] = base.eff_edges.len - 1
+    ei = ed.next
+ vu_ok = true
+ for i..fids.len:
+  if called[i] != 0 && (_fn_view_unsafe(fc.sm, &base.eff_head, &base.eff_edges, fids[i]) != (old_vu[i] != 0)): vu_ok = false
+ if vu_ok:
+  has_ch = base.has_chan
+  for i..fids.len:
+   fid = fids[i]
+   if fid < fc.sm.drops.fn_has_drop.len:
+    tmp_du.fns.push(DropFnUndo{=fid has=fc.sm.drops.fn_has_drop[fid] loc_s=fc.sm.drops.fn_loc_s[fid] loc_n=fc.sm.drops.fn_loc_n[fid] flag_s=fc.sm.drops.fn_flag_s[fid] flag_n=fc.sm.drops.fn_flag_n[fid] cf_s=fc.sm.drops.fn_cf_s[fid] cf_n=fc.sm.drops.fn_cf_n[fid]})
+    fc.sm.drops.fn_has_drop[fid] = 0; fc.sm.drops.fn_loc_n[fid] = 0; fc.sm.drops.fn_flag_n[fid] = 0; fc.sm.drops.fn_cf_n[fid] = 0
+  if _has_new_fstr(fc.sm.ctx, mk.einfo):
+   fc.eff_head.clear(); fc.eff_head.extend_slice(base.eff_head[..])
+   fc.eff_edges.clear(); fc.eff_edges.extend_slice(base.eff_edges[..])
+  use sp = pool.pool_new(); scratch = safety_state.own_new()
+  sc = safety_state.new_sctx(&fc, &base.sum, &sp, &scratch); st = safety_state.state_new(0)
+  for fid in *fids:
+   safety.safety_one(&sc, &st, has_ch, fid, false)
+   _record_dl_keys(&sc.dl, tmp_du)
+  drop_val(&sc); drop_val(&st)
+ for i..fids.len: base.eff_head[fids[i]] = old_eh[i]
+ base.eff_head.truncate(eh_len0); base.eff_edges.truncate(ee_len0)
+ if !vu_ok: return false
+ // 7. Resolve implicit drops for changed fns & propagate drop effects.
+ ui = mk.d_unp_drops; pi = mk.d_pend_drops; rep0 = mk.d_rep_acts
+ for fid in *fids:
+  if !drop_plan.fn_has_drops(fc.sm, fid): continue
+  chk.resolve_drops(&fc, fid, fid + 1, ui, pi, rep0)
+  while ui < fc.sm.drops.unp_drops.len && fc.sm.drops.unp_drops[ui].fid == fid: ui++
+  while pi < fc.sm.drops.pend_drops.len && fc.sm.drops.pend_drops[pi].fid == fid: pi++
+  while rep0 < fc.sm.drops.rep_acts.len && fc.sm.drops.rep_acts[rep0].fid == fid: rep0++
+ ok_fin = _tables_unchanged(fc.sm, mk)
+ for i in mk.d_pend_drops..fc.sm.drops.pend_drops.len:
+  if fc.sm.drops.pend_drops[i].scope != 0: ok_fin = false
+  tmp_du.pend_keys.push(fc.sm.drops.pend_drops[i].eid)
+ if ok_fin:
+  for fid in *fids:
+   if !drop_plan.fn_has_drops(fc.sm, fid): continue
+   cs = fc.sm.drops.fn_cf_s[fid]; cn = fc.sm.drops.fn_cf_n[fid]
+   for j..cn:
+    cf = fc.sm.drops.fn_cfs[cs + j]
+    if cf < base.sum.closes_ptr.len && (base.sum.closes_ptr[cf] & 1) != 0 { ok_fin = false; break }
+ if ok_fin:
+  fc.in_fp = false
+  _local_prop_eff(&fc, fids)
+  for i..fids.len:
+   fid = fids[i]; f = fc.sm.fns[fid]; old = old_fns[i]
+   if f.inf_eff != old.inf_eff || f.type_eff != old.type_eff { ok_fin = false; break }
+ if ok_fin:
+  for fid in *fids: chk.report_miss_eff(fc.sm, fid)
+ ok_fin
+
+recheck_fns(live *serve_inc.Live, base *chk.Baseline, fids const *Vec<uint>, new_bs, new_bn const *Vec<uint>) bool uses alloc mem io:
+ if fids.len == 0: return true
+ use old_rf = vec.with_cap<uint>(fids.len)
+ use old_vu = vec.with_cap<byte>(fids.len)
+ use called = vec.with_cap<byte>(fids.len)
+ use old_fns = vec.with_cap<_OldFn>(fids.len)
+ // 1. Capture pre-edit body-inspection properties before mutating live.sm.fns.
+ for i..fids.len:
+  fid = fids[i]
+  hc = _may_have_callers(&live.sm, base, fid)
+  called.push(if hc: 1 else: 0)
+  if hc && _callee_body_inspected(&live.sm, &base.sum, fid): return false
+  old_rf.push(safety_cursor.return_field(&live.sm, fid))
+  old_vu.push(if hc && _fn_view_unsafe(&live.sm, &base.eff_head, &base.eff_edges, fid): 1 else: 0)
+ // 2. Save baseline FnInfo and reset inferred fields before typechecking.
+ for i..fids.len:
+  fid = fids[i]; old = live.sm.fns[fid]
+  old_fns.push(_OldFn{ret=old.ret err_s=old.err_s err_n=old.err_n inf_eff=old.inf_eff type_eff=old.type_eff settled_void=old.settled_void fallible=old.fallible has_trust=old.has_trust has_arena_trust=old.has_arena_trust sole_write=old.sole_write calls_extern=old.calls_extern closure_forbid=old.closure_forbid closure_called=old.closure_called})
+  live.fn_undo.push(FnUndo{=fid old})
+  f = &live.sm.fns[fid]
+  f.body_s = new_bs[i]; f.body_n = new_bn[i]
+  if f.ret_inf { f.ret = T_VOID; f.settled_void = false }
+  if !f.has_err_exp && !f.is_test { f.fallible = if f.decl != 0: live.sm.ctx.fndecls[(f.decl as uint) - 1].fallible else: false; f.err_s = 0; f.err_n = 0 }
+  f.inf_eff = 0; f.type_eff = 0; f.has_trust = false; f.has_arena_trust = false
+  f.sole_write = false; f.calls_extern = false; f.nlocals = 0; f.ret_lid = NO; f.rf_done = false
+ live.sm.sync_tables()
+ use tmp_du = DropUndo{}
+ ok = _recheck_body(&live.sm, base, live.smark, &old_fns, &old_rf, &old_vu, &called, fids, &tmp_du)
+ live.drop_undo.fns.extend_slice(tmp_du.fns[..])
+ live.drop_undo.expr_keys.extend_slice(tmp_du.expr_keys[..])
+ live.drop_undo.stmt_keys.extend_slice(tmp_du.stmt_keys[..])
+ live.drop_undo.branch_keys.extend_slice(tmp_du.branch_keys[..])
+ live.drop_undo.rep_keys.extend_slice(tmp_du.rep_keys[..])
+ live.drop_undo.unp_keys.extend_slice(tmp_du.unp_keys[..])
+ live.drop_undo.pend_keys.extend_slice(tmp_du.pend_keys[..])
+ ok

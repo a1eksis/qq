@@ -16,6 +16,20 @@ Cursor.next() str:
  t
 """
 
+_LEXER = r"""struct Lexer: src str,pos uint
+enum Kind: word,keyword
+struct Token: kind Kind,text str
+Lexer.peek() Token: Token{Kind.word,src[pos..pos+1]}
+Lexer.next() ?Token:
+ while pos<src.len&&src[pos] in ' ','\t': pos++
+ if pos>=src.len: return none
+ scan_word(i=&pos,s=src)
+scan_word(s str,i *uint,sep byte=' ') Token:
+ start=*i
+ while *i<s.len&&s[*i]!=sep: *i+=1
+ Token{Kind.word,s[start..*i]}
+"""
+
 
 def _run(name, code):
     return Case("cursor_view_" + name, "temporal", "run", "pass", code,
@@ -326,6 +340,28 @@ bad(source const []byte,flag bool) const []byte:
  if flag: r.data=s
  r.head()
 """, selfhost_strict=True),
+    _run("tokens", _LEXER + """main():
+ p=Lexer{src="SELECT  id FROM users AS u"}
+ initial=p.peek()
+ first=p.next() else { assert(false); return }
+ n=0
+ if column=p.next():
+  while p.next() as key:
+   value=p.next() else { assert(false); return }
+   if n==0: assert(key.text=="FROM"&&value.text=="users")
+   else: assert(key.text=="AS"&&value.text=="u")
+   n++
+  assert(column.text=="id")
+ assert(initial.text=="S"&&n==2&&first.kind==Kind.word&&first.text=="SELECT")
+"""),
+    *[
+        _reject("token_" + name, f"""buf=str.repeat("SELECT id",1)
+ p=Lexer{{src=buf.as_str()}}
+ if a=p.next():
+  {mutation}
+  _=a.text.len""", owner, _LEXER)
+        for name, mutation, owner in (("source", 'p.src="UPDATE"', "p"), ("growth", "buf.reserve(4096)", "buf"))
+    ],
     _run("borrowed", _CURSOR + """Cursor.skip_spaces():
  if pos<src.len:
   while pos<src.len&&src[pos]==' ': pos++

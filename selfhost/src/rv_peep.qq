@@ -11,9 +11,9 @@ _is_fix_pair(fx Fixup, rv64 bool) bool:
 _retarget(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) uses mem:
  memzero(is_tgt, n + 1)
  for i..n:
-  if ws[i] == PDEAD || is_fix[i] != 0: continue
   op = (ws[i] as uint) & 0x7f
-  if op == 0x63 || op == 0x6f:
+  // PDEAD has opcode 0x7f. Only branches and jumps need a fixup lookup.
+  if (op == 0x63 || op == 0x6f) && is_fix[i] == 0:
    t = tgt[i]; while t < n && ws[t] == PDEAD { t++ }; tgt[i] = t
    if t <= n: is_tgt[t] = 1
 
@@ -21,15 +21,16 @@ _cfg_opt(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) bool use
  chg = false
  _retarget(ws, tgt, is_tgt, is_fix, n)
  for i..n:
-  if ws[i] == PDEAD || is_fix[i] != 0: continue
   w = ws[i] as uint; op = w & 0x7f
-  // 1. Kill NOP, self-mv, shift-by-0-to-self
-  if w == (NOP as uint) || (is_mv(w) && ((w >> 7) & 31) == ((w >> 15) & 31)):
-   ws[i] = PDEAD; chg = true; continue
-  if op == 0x13 && (((w >> 12) & 7) == 1 || ((w >> 12) & 7) == 5) && ((w >> 20) & 63) == 0 && ((w >> 7) & 31) == ((w >> 15) & 31):
-   ws[i] = PDEAD; chg = true; continue
+  // 1. Kill self-moves (including NOP) and shifts by zero to self.
+  if op == 0x13:
+   if ((w >> 7) & 31) != ((w >> 15) & 31) || is_fix[i] != 0: continue
+   f3 = (w >> 12) & 7
+   if (f3 == 0 && (w >> 20) == 0) || ((f3 in 1,5) && ((w >> 20) & 63) == 0):
+    ws[i] = PDEAD; chg = true
+   continue
   // 2. Unconditional jump: dead fallthrough, jump-to-ret, jump-threading
-  if is_j(w):
+  if is_j(w) && is_fix[i] == 0:
    t = tgt[i]; hops = 0
    while t < n && is_fix[t] == 0 && is_j(ws[t] as uint) && hops < 8:
     nt = tgt[t]; while nt < n && ws[nt] == PDEAD { nt++ }
@@ -41,7 +42,7 @@ _cfg_opt(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) bool use
    if t < n && is_fix[t] == 0 && ws[t] == RET_W { ws[i] = RET_W; chg = true; continue }
    continue
   // 3. Conditional branch: fallthrough kill, branch-over-jump shortening, threading
-  if op == 0x63:
+  if op == 0x63 && is_fix[i] == 0:
    t = tgt[i]; nl = next_live(ws, n, i)
    if t == nl { ws[i] = PDEAD; chg = true; continue }
    if nl < n && is_tgt[nl] == 0 && is_fix[nl] == 0 && is_j(ws[nl] as uint) && t == next_live(ws, n, nl):
@@ -54,12 +55,11 @@ _cfg_opt(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) bool use
     t2 = tgt[t]; while t2 < n && ws[t2] == PDEAD { t2++ }
     diff = ((t2 as int) - (i as int)) * 4
     if t2 != t && diff >= -4096 && diff <= 4094 { tgt[i] = t2; chg = true }
- _retarget(ws, tgt, is_tgt, is_fix, n)
+ if chg: _retarget(ws, tgt, is_tgt, is_fix, n)
  // 4. Kill unreachable code after unconditional jump / ret / ebreak (stopping at targets or fixups)
  for i..n:
-  if ws[i] == PDEAD || is_fix[i] != 0: continue
   w = ws[i] as uint
-  if is_j(w) || w == (RET_W as uint) || w == (EBREAK_W as uint):
+  if (is_j(w) || w == (RET_W as uint) || w == (EBREAK_W as uint)) && is_fix[i] == 0:
    k = i + 1
    while k < n && is_tgt[k] == 0 && is_fix[k] == 0:
     if ws[k] != PDEAD { ws[k] = PDEAD; chg = true }
@@ -68,99 +68,87 @@ _cfg_opt(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) bool use
 
 _stlf_pass(ws *word, is_tgt, is_fix const *byte, n uint, rv64 bool) bool uses mem:
  chg = false; sdisp int[32]; sreg uint[32]; sck bool[32]; scv int[32]; sao bool[32]; sad int[32]; smask uint = 0; sn = 0
- fpok bool[32]; fpd int[32]; rck bool[32]; rcv int[32]; rfa bool[32]; rfd int[32]
- fpok[FP] = true; rck[0] = true
+ // Register facts: frame-relative address, constant, or value loaded from a frame slot.
+ fpbit uint = 1 << FP; fpok = fpbit; rck uint = 1; rfa uint = 0
+ fpd int[32]; rcv int[32]; rfd int[32]
  wsz = if rv64: 8 else: 4; wf3 = if rv64: 3 else: 2
  for i..n:
-  if is_tgt[i] != 0 { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
+  if is_tgt[i] != 0 { smask = 0; fpok = fpbit; rck &= 1; rfa = 0; fpd[FP] = 0 }
   if ws[i] == PDEAD: continue
-  if is_fix[i] != 0:
-   if is_fix[i] >= 32:
-    rd = (is_fix[i] as uint) - 32
-    if rd == FP { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
-    else:
-     fpok[rd] = false; rck[rd] = false; rfa[rd] = false
-     if smask != 0 { for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } } }
-   else { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
-   continue
   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
-  if op == 0x6f || op == 0x67 || op == 0x63 || op == 0x73 || op == 0x2f || op == 0x0f { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0; continue }
-  // Store
-  if op == 0x23 || op == 0x27:
-   if !fpok[rs1] { smask = 0; for r in 1..32 { rfa[r] = false }; continue }
+  fix = is_fix[i] as uint
+  if fix == 0 && (op == 0x23 || op == 0x27):
+   if (fpok & (1 << rs1)) == 0 { smask = 0; rfa = 0; continue }
    d = fpd[rs1] + imm_s(w); nb = if f3 == 0: 1 elif f3 == 1: 2 elif f3 == 2: 4 else: 8
-   for r in 1..32 { if rfa[r] && rfd[r] < d + nb && d < rfd[r] + (wsz as int): rfa[r] = false }
-   hit = 32
-   if smask != 0:
-    for j..32:
-     b = (1 as uint) << j
-     if (smask & b) != 0:
-      if sdisp[j] < d + nb && d < sdisp[j] + (wsz as int) { smask &= ~b }
-      elif sao[j] && sad[j] < d + nb && d < sad[j] + (wsz as int) { sao[j] = false; if sreg[j] == NO && !sck[j]: smask &= ~b }
-     if hit == 32 && (smask & b) == 0: hit = j
-   else: hit = 0
+   regs = rfa
+   while regs != 0:
+    r = ctz(regs); regs &= regs - 1
+    if rfd[r] < d + nb && d < rfd[r] + (wsz as int): rfa &= ~(1 << r)
+   slots = smask
+   while slots != 0:
+    j = ctz(slots); slots &= slots - 1
+    if sdisp[j] < d + nb && d < sdisp[j] + (wsz as int) { smask &= ~(1 << j) }
+    elif sao[j] && sad[j] < d + nb && d < sad[j] + (wsz as int) { sao[j] = false; if sreg[j] == NO && !sck[j]: smask &= ~(1 << j) }
    if op == 0x23 && f3 == wf3:
+    hit = ctz(~smask)
     if hit == 32 { hit = sn & 31; sn++ }
-    sdisp[hit] = d; sreg[hit] = rs2; sck[hit] = rck[rs2]; scv[hit] = rcv[rs2]
-    sao[hit] = rfa[rs2] && rfd[rs2] != d && fits12(rfd[rs2]); sad[hit] = rfd[rs2]
-    smask |= (1 as uint) << hit
+    sdisp[hit] = d; sreg[hit] = rs2; sck[hit] = (rck & (1 << rs2)) != 0; scv[hit] = rcv[rs2]
+    sao[hit] = (rfa & (1 << rs2)) != 0 && rfd[rs2] != d && fits12(rfd[rs2]); sad[hit] = rfd[rs2]
+    smask |= 1 << hit
    continue
+  wm uint = 1 << rd; refill = 32
   // Full-word FP load -> forward from cached reg, 12-bit constant, or unmodified FP alias
-  if op == 0x03 && fpok[rs1] && f3 == wf3:
-   d = fpd[rs1] + imm_i(w); m = 32; hit = 32
-   if smask != 0:
-    for j..32:
-     b = (1 as uint) << j
-     if (smask & b) != 0 && sdisp[j] == d { m = j; break }
-     if hit == 32 && (smask & b) == 0: hit = j
-   else: hit = 0
+  if fix == 0 && op == 0x03 && (fpok & (1 << rs1)) != 0 && f3 == wf3:
+   d = fpd[rs1] + imm_i(w); m = 32; slots = smask
+   while slots != 0:
+    j = ctz(slots); slots &= slots - 1
+    if sdisp[j] == d { m = j; break }
    if m != 32:
     src = sreg[m]
-    if src != NO:
-     if rd == src { ws[i] = PDEAD; chg = true; continue }
-     ws[i] = enc_i(0x13, rd, 0, src, 0) as word; chg = true
-     if rd == FP { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
-     elif rd != 0:
-      fpok[rd] = fpok[src]; fpd[rd] = fpd[src]; rck[rd] = rck[src]; rcv[rd] = rcv[src]; rfa[rd] = rfa[src]; rfd[rd] = rfd[src]
-      for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } }
-     continue
-    if sck[m]:
-     ws[i] = enc_i(0x13, rd, 0, 0, scv[m]) as word; chg = true
-     if rd == FP { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
-     elif rd != 0:
-      fpok[rd] = false; rfa[rd] = false; rck[rd] = true; rcv[rd] = scv[m]
-      for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } }
-      sreg[m] = rd
-     continue
-    if sao[m]:
-     ws[i] = enc_i(0x03, rd, wf3, FP, sad[m]) as word; chg = true
-     if rd == FP { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0 }
-     elif rd != 0:
-      fpok[rd] = false; rck[rd] = false; rfa[rd] = true; rfd[rd] = sad[m]
-      for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } }
-      sreg[m] = rd
-     continue
-   if rd != 0 && rd != FP:
-    fpok[rd] = false; rck[rd] = false; rfa[rd] = true; rfd[rd] = d
-    for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } }
-    if hit == 32 { hit = sn & 31; sn++ }
-    sdisp[hit] = d; sreg[hit] = rd; sck[hit] = false; sao[hit] = false; smask |= (1 as uint) << hit
-    continue
-  // Track addi rd, rs1, imm (constants, FP-relative pointers, and mv propagation)
-  if op == 0x13 && f3 == 0 && rd != 0 && rd != FP:
+    if rd == src { ws[i] = PDEAD; chg = true; continue }
+    if src != NO: ws[i] = enc_i(0x13, rd, 0, src, 0) as word
+    elif sck[m]: ws[i] = enc_i(0x13, rd, 0, 0, scv[m]) as word
+    else: ws[i] = enc_i(0x03, rd, wf3, FP, sad[m]) as word
+    chg = true
+   if rd == 0: continue
+   if rd == FP { smask = 0; fpok = fpbit; rck &= 1; rfa = 0; fpd[FP] = 0; continue }
+   fpok &= ~wm; rck &= ~wm; rfa &= ~wm
+   if m == 32:
+    // Choose the victim before invalidating the old destination register.
+    refill = ctz(~smask)
+    if refill == 32 { refill = sn & 31; sn++ }
+    sdisp[refill] = d; sck[refill] = false; sao[refill] = false
+    rfa |= wm; rfd[rd] = d
+   elif sreg[m] != NO:
+    src = sreg[m]; bit uint = 1 << src
+    if (fpok & bit) != 0 { fpok |= wm; fpd[rd] = fpd[src] }
+    if (rck & bit) != 0 { rck |= wm; rcv[rd] = rcv[src] }
+    if (rfa & bit) != 0 { rfa |= wm; rfd[rd] = rfd[src] }
+   elif sck[m] { rck |= wm; rcv[rd] = scv[m]; refill = m }
+   else { rfa |= wm; rfd[rd] = sad[m]; refill = m }
+  elif fix == 0 && op == 0x13 && f3 == 0 && rd != 0 && rd != FP:
    im = imm_i(w)
-   if rs1 == 0 { fpok[rd] = false; rfa[rd] = false; rck[rd] = true; rcv[rd] = im }
-   elif fpok[rs1] { fpok[rd] = true; fpd[rd] = fpd[rs1] + im; rck[rd] = false; rfa[rd] = false }
-   elif im == 0 { fpok[rd] = false; rck[rd] = rck[rs1]; rcv[rd] = rcv[rs1]; rfa[rd] = rfa[rs1]; rfd[rd] = rfd[rs1] }
-   else { fpok[rd] = false; rck[rd] = false; rfa[rd] = false }
-   if smask != 0 { for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] == rd { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } } }
-   continue
-  _, wm = gpr_rw(w)
-  if (wm & ((1 as uint) << FP)) != 0 { smask = 0; for r in 1..32 { fpok[r] = r == FP; rck[r] = false; rfa[r] = false }; fpd[FP] = 0; continue }
-  if wm != 0:
-   for r in 1..32 { if r != FP && (wm & ((1 as uint) << r)) != 0 { fpok[r] = false; rck[r] = false; rfa[r] = false } }
-   if smask != 0:
-    for j..32 { b = (1 as uint) << j; if (smask & b) != 0 && sreg[j] != NO && sreg[j] != 0 && (wm & ((1 as uint) << sreg[j])) != 0 { sreg[j] = NO; if !sck[j] && !sao[j]: smask &= ~b } }
+   if rs1 == 0 { fpok &= ~wm; rfa &= ~wm; rck |= wm; rcv[rd] = im }
+   elif (fpok & (1 << rs1)) != 0 { fpok |= wm; fpd[rd] = fpd[rs1] + im; rck &= ~wm; rfa &= ~wm }
+   elif im == 0:
+    fpok &= ~wm; rck = (rck & ~wm) | (((rck >> rs1) & 1) << rd); rfa = (rfa & ~wm) | (((rfa >> rs1) & 1) << rd)
+    rcv[rd] = rcv[rs1]; rfd[rd] = rfd[rs1]
+   else { fpok &= ~wm; rck &= ~wm; rfa &= ~wm }
+  else:
+   if fix >= 32: wm = 1 << (fix - 32)
+   elif fix != 0 || (op in 0x6f,0x67,0x63,0x73,0x2f,0x0f): wm = fpbit
+   else { _, writes = gpr_rw(w); wm = writes }
+   if wm == 0: continue
+   if (wm & fpbit) != 0 { smask = 0; fpok = fpbit; rck &= 1; rfa = 0; fpd[FP] = 0; continue }
+   fpok &= ~wm; rck &= ~wm; rfa &= ~wm
+  // Overwritten registers lose their old values. Constant and alias fallbacks survive.
+  slots = smask
+  while slots != 0:
+   j = ctz(slots); slots &= slots - 1
+   if sreg[j] != NO && (wm & (1 << sreg[j])) != 0:
+    sreg[j] = NO
+    if !sck[j] && !sao[j]: smask &= ~(1 << j)
+  if refill != 32 { sreg[refill] = rd; smask |= 1 << refill }
  chg
 
 _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 bool) bool uses mem:
@@ -289,7 +277,7 @@ _opt_core(a *Asm, start, fx_start uint) uses alloc mem:
    c1 = _cfg_opt(wp, tgp, tp, fp, n)
    c2 = _stlf_pass(wp, tp, fp, n, a.rv64)
    c3 = _local_peep(wp, tgp, tp, fp, n, a.rv64)
-   c4 = peep_lvn_dse(wp, tp, fp, n, a.rv64)
+   c4 = rv_lvn.optimize(wp, tp, fp, n, a.rv64)
    if !(c1 || c2 || c3 || c4): break
   _retarget(wp, tgp, tp, fp, n)
   rot = loop_rotate1(wp, tgp, fp, n)
@@ -318,6 +306,13 @@ _opt_core(a *Asm, start, fx_start uint) uses alloc mem:
 
 _lp_opt_one(a *Asm, start, fx_start, min_back uint) (bool, uint) uses alloc mem:
  n = a.words.len - start; if n < 4 || n > 4096: return (false, n)
+ // B and J displacements share sign bit 31. Find a possible backedge before allocating scratch.
+ back = min_back
+ while back < n:
+  w = a.words[start + back] as uint
+  if (w >> 31) != 0 && ((w & 0x7f) == 0x63 || is_j(w)): break
+  back++
+ if back >= n: return (false, n)
  use is_fix = vec.zeros<byte>(n); use fx_map = vec.zeros<uint>(n); use is_tgt = vec.zeros<byte>(n + 1)
  use tgt = vec.zeros<uint>(n); use vis = vec.zeros<byte>(n + 1); use wbuf = vec.with_cap<word>(n)
  fp = is_fix.ptr; fmp = fx_map.ptr; tp = is_tgt.ptr; tgp = tgt.ptr; vp = vis.ptr
@@ -339,7 +334,6 @@ _lp_opt_one(a *Asm, start, fx_start, min_back uint) (bool, uint) uses alloc mem:
     to = (i as int) + (off >> 2); if to < 0 || to > (n as int): return (false, n)
     tgp[i] = to as uint; tp[to as uint] = 1
   if has_call: fn_u |= 0x3fc00
-  back = min_back
   while back < n:
    if fp[back] != 0 { back++; continue }
    wb = ws[back] as uint; opb = wb & 0x7f
@@ -358,7 +352,7 @@ _lp_opt_one(a *Asm, start, fx_start, min_back uint) (bool, uint) uses alloc mem:
     if opk == 0x23 || opk == 0x27: has_st = true
     rm, wm = gpr_rw(wk); lp_rd |= rm; lp_wr |= wm
    if !ok_lp { back++; continue }
-   use lo = rv64_mem.LpOut{pre = asm_new(a.rv64, 32) post = asm_new(a.rv64, 8)}
+   use lo = rv64_mem.LpOut{pre = Asm{rv64=a.rv64} post = Asm{rv64=a.rv64}}
    rot2 = false; rot2_w0 = 0; rot2_b = 0; chg = false
    if is_j(wb) && hdr + 2 < back && back - hdr <= 96 && fp[hdr] == 0 && fp[hdr + 1] == 0:
     wh0 = ws[hdr] as uint; wh1 = ws[hdr + 1] as uint; oph0 = wh0 & 0x7f

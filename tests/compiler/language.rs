@@ -299,7 +299,7 @@ may_fail(flag bool) uint!PeerErr:
  if flag: fail boom
  3
 
-main() uint uses alloc mem:
+main() uint uses alloc state:
  assert(abs_i(-9) == 9)
  assert(clamp_u(50, 0, 10) == 10)
  assert(TAG == 7 && TBL[1] == 20 && only_b() == 33 && add_a(2) == 3)

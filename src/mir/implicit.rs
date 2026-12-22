@@ -1,5 +1,5 @@
 //! Emit the checker's cleanup plan. Only mixed control paths need a flag.
-use crate::ast::{CallArg, Expr, ExprId, StmtId};
+use crate::ast::{ExprId, StmtId};
 use crate::check::ExprRes;
 use crate::check::implicit::{Binding, LIVE, Temp};
 use crate::mir::lower::{Cleanup, Lowerer, Val, VarLoc};
@@ -23,24 +23,22 @@ impl Lowerer<'_> {
         if self.cleanups.len() > base { self.run_cleanups_from(base, true); }
     }
 
-    pub(super) fn finish_call(&mut self, id: ExprId, args: &[CallArg], base: usize) {
+    pub(super) fn finish_call(&mut self, id: ExprId, base: usize) {
         if self.deref_receiver(id) { return; }
+        let mut w = base;
+        for i in base..self.cleanups.len() {
+            if !matches!(self.cleanups[i], Cleanup::Close { is_guard: true, .. }) {
+                if w != i { self.cleanups[w] = self.cleanups[i].clone(); }
+                w += 1;
+            }
+        }
+        self.cleanups.truncate(w);
         let c = self.c;
-        let pending = |base: &ExprId| matches!(c.drops.implicit.temps.get(base), Some((_, Temp::Pending)));
-        let receiver = |e| matches!(c.expr_res.get(&e), Some(ExprRes::MethodCall { recv, .. }) if pending(recv));
-        let guarded = receiver(id);
+        let guarded = matches!(c.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. })
+            if matches!(c.drops.implicit.temps.get(recv), Some((_, Temp::Pending))));
         // The outer call consumes the view. Keep its receiver guarded until then.
         if guarded && c.ty_of(id) == c.types.str_ { return; }
-        let views = args.iter().any(|a| match c.program.arena.get_expr(a.value).0 {
-            Expr::AddrOf(place) => pending(match c.program.arena.get_expr(*place).0 { Expr::Field { base, .. } => base, _ => place }),
-            expr => c.ty_of(a.value) == c.types.str_ && (matches!(expr, Expr::FStr(_)) || receiver(a.value)),
-        });
-        if guarded && !views && !args.iter().any(|a| crate::check::implicit::borrowed_format(&c.program.arena, a.value).is_some()) {
-            self.cleanups.truncate(base + 1);
-        }
-        if guarded || views || matches!(c.expr_res.get(&id), Some(ExprRes::PushFStr { .. })) {
-            self.run_cleanups_from(base, true);
-        } else { self.cleanups.truncate(base); }
+        if self.cleanups.len() > base { self.run_cleanups_from(base, true); }
     }
 
     // An optional field still points into the owner. Its close method may clear it.
@@ -83,7 +81,7 @@ impl Lowerer<'_> {
             r
         });
         if owner.exits & LIVE != 0 {
-            self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr: false, method, flag });
+            self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr: false, method, flag, is_guard: false, is_stack_buf: false });
         }
     }
 
@@ -108,7 +106,7 @@ impl Lowerer<'_> {
         let Some(method) = plans.owners[idx].method else { return };
         let flag = self.drop_flags.get(&idx).copied();
         if state & LIVE != 0 {
-            self.run_drop(loc, false, method, if state == LIVE { None } else { flag });
+            self.run_drop(loc, false, method, if state == LIVE { None } else { flag }, false);
         }
         if let Some(r) = flag { self.emit(Inst::Const(r, 1)); }
     }
@@ -123,9 +121,12 @@ impl Lowerer<'_> {
             };
             if matches!(when, Temp::Discard) {
                 let ok = err.map(|r| { let zero = self.const_u64(0); self.bin(MBinOp::Eq, r, zero) });
-                self.run_drop(var_loc, false, method, ok);
+                self.run_drop(var_loc, false, method, ok, false);
             } else {
-                self.cleanups.push(Cleanup::Close { var_loc, is_ptr: false, method, flag: None });
+                self.cleanups.push(Cleanup::Close {
+                    var_loc, is_ptr: false, method, flag: None,
+                    is_guard: matches!(when, Temp::ArgGuard), is_stack_buf: false,
+                });
             }
         }
         if self.drop_flags.is_empty() { return; }
@@ -144,8 +145,8 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn run_drop(&mut self, loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local>) {
-        let end = flag.map(|cond| {
+    pub(super) fn run_drop(&mut self, loc: VarLoc, is_ptr: bool, method: FnId, flag: Option<Local>, is_stack_buf: bool) {
+        let mut end = flag.map(|cond| {
             let (run, end) = (self.new_block(), self.new_block());
             self.branch(cond, run, end);
             self.switch_to(run);
@@ -164,6 +165,18 @@ impl Lowerer<'_> {
                 if is_ptr { self.load_scalar(a, loc.ty(), false) } else { a }
             }
         };
+        if is_stack_buf {
+            debug_assert!(end.is_none());
+            let ptr = self.load_scalar(recv, self.c.types.u64_, false);
+            let one = self.const_u64(1);
+            let odd = self.bin(MBinOp::And, ptr, one);
+            let zero = self.const_u64(0);
+            let spilled = self.bin(MBinOp::Eq, odd, zero);
+            let (run, skip) = (self.new_block(), self.new_block());
+            self.branch(spilled, run, skip);
+            self.switch_to(run);
+            end = Some(skip);
+        }
         let err = fn_is_fallible(&self.c.fns[method.0 as usize]).then(|| self.new_local());
         self.emit(Inst::Call { dst: None, err, func: method, args: vec![recv] });
         if let Some(end) = end {
@@ -172,7 +185,7 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn lower_unpack(&mut self, stmt: StmtId, names: &[String], value: ExprId) {
+    pub(super) fn lower_unpack(&mut self, stmt: StmtId, names: &[String], value: ExprId, shadow: bool) {
         let c = self.c;
         let Some(v) = self.lower_expr_ok(value) else { return };
         let Ty::Struct(sid) = *c.types.get(c.ty_of(value)) else { return };
@@ -182,7 +195,7 @@ impl Lowerer<'_> {
             let site = Binding::Local(stmt, i);
             let addr = self.field_addr(v.as_addr(), sid, i);
             let fv = self.read_addr(addr, field.ty);
-            let loc = self.lookup_var(nm).unwrap_or_else(|| self.bind_var(nm, field.ty));
+            let loc = if shadow { self.bind_var_shadow(nm, field.ty) } else { self.lookup_var(nm).unwrap_or_else(|| self.bind_var(nm, field.ty)) };
             self.drop_before_write(site, loc);
             self.write_var(loc, fv, field.ty);
             self.bind_drop(site, loc);
@@ -199,7 +212,7 @@ impl Lowerer<'_> {
         let plans = &self.c.drops.implicit;
         if let Some(&idx) = plans.by_site.get(&site) && let Some(method) = plans.owners[idx].method {
             let field = self.add_imm(addr, offset);
-            self.run_drop(VarLoc::AddrRef(field, ty), false, method, None);
+            self.run_drop(VarLoc::AddrRef(field, ty), false, method, None, false);
         }
     }
 

@@ -15,10 +15,10 @@ struct RatePer: k uint
 RatePer.weight(x uint) uint: x*k
 value(r Rate,x uint) uint: r.weight(x)
 struct Box<T>: tag uint
-Box<T>.close() uses mem:
+Box<T>.close() uses state:
  r=RatePer{3}
  total+=value(&r,tag)
-main() uses mem:
+main() uses state:
  if true: a=Box<word>{4}
  assert(total==12)
 """
@@ -28,10 +28,10 @@ def _late_owners(n):
     # Each generic destructor introduces a new owning local after ordinary inference.
     lines = ["mut ticks=0"]
     for i in range(n):
-        lines.extend((f"struct Wrap{i}<T>: item T", f"Wrap{i}<T>.close() uses mem:", " ticks++"))
+        lines.extend((f"struct Wrap{i}<T>: item T", f"Wrap{i}<T>.close() uses state:", " ticks++"))
         if i + 1 < n:
             lines.append(f" child=Wrap{i+1}<T>{{item}}")
-    lines += ["main() uses mem:", " if true: x=Wrap0<uint>{1}", f" assert(ticks=={n})"]
+    lines += ["main() uses state:", " if true: x=Wrap0<uint>{1}", f" assert(ticks=={n})"]
     return "\n".join(lines) + "\n"
 
 
@@ -44,8 +44,8 @@ def _late_returns(n, result=""):
     calls = "".join(f"_f{i}<T>(x T){result}: _f{i+1}(x)\n" for i in range(n))
     return """mut result=0
 struct Box<T>: item T
-Box<T>.close() uses mem: result=_f0(item)
-""" + calls + f"_f{n}<T>(x T){result}: x\n" + """main() uses mem:
+Box<T>.close() uses state: result=_f0(item)
+""" + calls + f"_f{n}<T>(x T){result}: x\n" + """main() uses state:
  if true: x=Box<uint>{9}
  assert(result==9)
 """
@@ -210,10 +210,10 @@ make<T>(): build(mark)
 build<U>(f fn() U) { _=f(); Item{17} }
 read<T>(f fn() T): f().x
 apply<T>(f Fn() T): f().x
-Receipt<T>.close() uses mem:
+Receipt<T>.close() uses state:
  value=make<T>()
  result+=read(make<T>)+read(|| make<T>())+apply(|| value)
-main() uses mem:
+main() uses state:
  if true: r=Receipt<uint>{3}
  assert(result==51)
 """),
@@ -380,12 +380,12 @@ def _format_view(name, code, reject=False):
                 selfhost_strict=True)
 
 
-_FORMAT_CALL = 'main() uses alloc: show(f"n={42}")\n'
+_FORMAT_CALL = 'main() uses alloc state: show(f"n={42}")\n'
 _CAPTURE = """mut address=0
-capture(s str): trust { address=s.ptr as uint }
+capture(s str) uses state: trust { address=s.ptr as uint }
 """
-_RELAY = _CAPTURE + """relay(s str="hint"): forward(s)
-forward(s str): capture(s)
+_RELAY = _CAPTURE + """relay(s str="hint") uses state: forward(s)
+forward(s str) uses state: capture(s)
 """
 
 CASES += [
@@ -394,11 +394,11 @@ _message(msg str): web.set_text(web.by_id("hint"),msg)
 main() uses io alloc: _message(f"n={42}")
 """),
     # Both calls to the same target must survive call graph deduplication.
-    *(_format_view("mixed_" + order, _CAPTURE + "show(msg str) { " + calls + " }\n" + _FORMAT_CALL, True)
+    *(_format_view("mixed_" + order, _CAPTURE + "show(msg str) uses state { " + calls + " }\n" + _FORMAT_CALL, True)
       for order, calls in (("literal_first", 'capture("hint"); capture(msg)'),
                            ("literal_last", 'capture(msg); capture("hint")'))),
-    _format_view("named_literal", _RELAY + 'show(msg str) { relay(s="hint"); _=msg.len }\n' + _FORMAT_CALL),
-    _format_view("callback", _RELAY + 'show(msg str) { relay("hint"); cb=relay; cb(msg) }\n' + _FORMAT_CALL, True),
+    _format_view("named_literal", _RELAY + 'show(msg str) uses state { relay(s="hint"); _=msg.len }\n' + _FORMAT_CALL),
+    _format_view("callback", _RELAY + 'show(msg str) uses state { relay("hint"); cb=relay; cb(msg) }\n' + _FORMAT_CALL, True),
     # Literal calls still contribute ordinary effects.
     Case("compose_format_literal_io", "cap", "check", "err:E105", """main() uses alloc: _show(f"n={42}")
 _show(msg str) { _log("hint"); _=msg.len }
@@ -407,16 +407,16 @@ _log(s str): puts(s)
     Case("compose_format_literal_mem", "cap", "check", "err:E105", """mut count=0
 main(): _record("hint")
 _record(s str): count+=s.len
-""", must_contain=("function 'main' performs undeclared effect(s): mem",), selfhost_strict=True),
+""", must_contain=("function 'main' performs undeclared effect(s): state",), selfhost_strict=True),
     _run("format_view_cleanup", _TRACE + """struct Text: data str.Buf, done Leaf
 Text.view() str: data.as_str()
 make() Text uses alloc: Text{str.repeat("ok",2),Leaf{7}}
-lookup(key str) uint: trust { assert(count==0); key.len }
-show(msg str) uint:
+lookup(key str) uint uses state { assert(count==0); key.len }
+show(msg str) uint uses state:
  id=lookup("hint")
  assert(msg=="okok")
  id+msg.len
-main() uses alloc mem:
+main() uses alloc state:
  n=show(make().view())
  assert(n==8 && trace==7 && count==1)
 """),

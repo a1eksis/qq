@@ -2,11 +2,38 @@
 use super::*;
 use super::super::{safety::cursor, safety_arena, safety_util};
 
+pub(in super::super) fn std_container_ext_mut_ptr(types: &TypeArena, m: super::super::safety_util::ModMeta<'_>, si: &StructInfo, seen: &mut Vec<TyId>) -> Option<bool> {
+    let mn = safety_util::std_short_name(m, si.module)?;
+    if mn == "map" {
+        if matches!(si.name.as_str(), "StrMap" | "U64Map") { return Some(false); }
+        if let Some((_, on, args)) = &si.generic_origin && on == "Map" {
+            return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
+        }
+    } else if mn == "vec" && let Some((_, on, args)) = &si.generic_origin && on == "VecIntoIter" {
+        return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
+    } else if mn == "map_iter" && let Some((_, on, args)) = &si.generic_origin && on == "MapIntoIter" {
+        return Some(args.iter().any(|&a| safety_arena::has_ext_mut_ptr(types, m, a, seen)));
+    }
+    None
+}
+
 impl From<bool> for Access {
     fn from(mutable: bool) -> Self { if mutable { Self::Exclusive } else { Self::Shared } }
 }
 
 impl Checker<'_> {
+    // Follow only inline storage. A pointer or slice can lead back to a sibling.
+    pub(in super::super) fn inline_local(&self, arena: &Arena, mut id: ExprId) -> bool {
+        loop {
+            match *arena.get_expr(id).0 {
+                Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => id = base,
+                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. })) => id = base,
+                Expr::Ident(_) => return self.is_local_expr(id),
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn array_field_dest(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
         if self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && self.is_local_expr(f.value) {
             self.array_field_type(arena, id, i, f)
@@ -22,7 +49,7 @@ impl Checker<'_> {
     pub(super) fn push_typed_borrows(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx,
         (id, dest): (ExprId, TyId), mutable: bool, out: &mut Vec<PlaceBorrow>) {
         let view = self.array_view(id, dest);
-        let transfer = dest != NO_TY && !view && self.is_local_expr(id) && sum.is_owning_expr(&self.types, &self.expr_ty, id);
+        let transfer = dest != NO_TY && !view && self.is_local_expr(id) && sum.is_move_expr(&self.types, &self.expr_ty, id);
         let start = out.len();
         self.push_arg_borrows(arena, id, mutable || transfer, sum, sc, st, out);
         if view || transfer && out.len() == start { self.push_keys(arena, id, mutable || transfer, sc, st, out); }
@@ -41,16 +68,29 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => return self.push_address((arena, sum, st), sc, *inner, eff_mut, out),
             Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Slice { .. } | Ty::Bytes)) =>
                 return self.push_arg_borrows(arena, *base, eff_mut, sum, sc, st, out),
-            Expr::Field { base, name } if name == "ptr" && matches!(self.expr_res.get(base), Some(ExprRes::SelfField(..) | ExprRes::Global(..))) => {
+            Expr::Field { base, name } if name == "ptr" => {
                 let bt = self.expr_ty[base.0 as usize];
-                if bt != NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) {
-                    self.push_keys(arena, *base, eff_mut, sc, st, out); return;
-                }
+                let array = self.is_ty(*base, |t| matches!(t, Ty::Array { .. }));
+                let keyed = match self.expr_res.get(base) {
+                    Some(ExprRes::SelfField(..) | ExprRes::Global(..)) => array || bt != NO_TY && self.vec_buf_elem(bt).is_some(),
+                    Some(ExprRes::Local(_)) => false,
+                    // Borrow the entire projected array, including every indexed element.
+                    _ => array && matches!(self.expr_res.get(&arg), Some(ExprRes::SlicePtr))
+                        && self.inline_local(arena, *base) && !self.is_escape_expr_ty(*base),
+                };
+                if keyed { return self.push_keys(arena, *base, eff_mut, sc, st, out); }
             }
             Expr::Cast { inner, .. } => { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); return; }
             Expr::StructLit { fields, .. } => {
+                // Moving a record copies its strings. Their bytes still conflict with writers.
+                let shared = eff_mut && !is_boxed_iface && sum.is_move_expr(&self.types, &self.expr_ty, arg)
+                    && self.stored_record(sum, self.expr_ty[arg.0 as usize]);
                 for (i, f) in fields.iter().enumerate() {
-                    push_elem(f.value, self.array_field_dest(arena, arg, i, f), out);
+                    if shared && self.expr_ty[f.value.0 as usize] == self.types.str_ && self.is_local_expr(f.value) {
+                        self.push_arg_borrows(arena, f.value, false, sum, sc, st, out);
+                    } else {
+                        push_elem(f.value, self.array_field_dest(arena, arg, i, f), out);
+                    }
                 }
                 return;
             }
@@ -85,20 +125,66 @@ impl Checker<'_> {
         while let Expr::Field { base, .. } = *a.get_expr(id).0 { id = base; }
         // shortcut: match the 32-node isolation limit until larger records need a cached type summary.
         self.is_local_expr(id) && self.is_ty(id, |t| matches!(t, Ty::Struct(_)))
-            && self.view_storage(sum, self.expr_ty[id.0 as usize], &mut 32)
+            && !safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), self.expr_ty[id.0 as usize], &mut Vec::new())
+            && self.view_storage(sum, self.expr_ty[id.0 as usize], &mut 32, false)
     }
 
-    fn view_storage(&self, sum: &SafetySummaries, ty: TyId, budget: &mut u8) -> bool {
+    // A returned address can select owned storage. A borrowed slice can itself contain pointers,
+    // so only follow owned fields and immutable strings when narrowing a write.
+    fn view_storage(&self, sum: &SafetySummaries, ty: TyId, budget: &mut u8, write: bool) -> bool {
         if ty == NO_TY || *budget == 0 { return false; }
         *budget -= 1;
         match *self.types.get(ty) {
-            Ty::Int { .. } | Ty::Float { .. } | Ty::Bool => true,
+            Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Str => true,
             Ty::Struct(sid) => {
-                if let Some((_, _, elem)) = self.vec_buf_elem(ty) { return self.shared_views(sum, elem); }
-                self.types.structs[sid.0 as usize].fields.iter().all(|f| self.view_storage(sum, f.ty, budget))
+                if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
+                    return (!write && self.shared_views(sum, elem)) || self.view_storage(sum, elem, budget, write);
+                }
+                let si = &self.types.structs[sid.0 as usize];
+                if let Some(mn) = safety_util::std_short_name(self.mod_meta(), si.module) {
+                    if mn == "map" {
+                        if matches!(si.name.as_str(), "StrMap" | "U64Map") { return true; }
+                        if let Some((_, on, args)) = &si.generic_origin && on == "Map" {
+                            return args.iter().all(|&a| self.view_storage(sum, a, budget, write));
+                        }
+                    } else if mn == "vec" && let Some((_, on, args)) = &si.generic_origin && on == "VecIntoIter" {
+                        return args.iter().all(|&a| self.view_storage(sum, a, budget, write));
+                    } else if mn == "map_iter" {
+                        if si.name == "StrMapIter" { return true; }
+                        if let Some((_, on, args)) = &si.generic_origin && matches!(on.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter") {
+                            return args.iter().all(|&a| self.view_storage(sum, a, budget, write));
+                        }
+                    }
+                }
+                si.fields.iter().all(|f| self.view_storage(sum, f.ty, budget, write))
             }
-            _ => self.immutable_view(ty),
+            _ => !write && self.immutable_view(ty),
         }
+    }
+
+    fn stored_record(&self, sum: &SafetySummaries, ty: TyId) -> bool {
+        ty != NO_TY && matches!(self.types.get(ty), Ty::Struct(sid) if !sum.has_ar[sid.0 as usize])
+            && self.view_storage(sum, ty, &mut 32, true)
+    }
+
+    pub(in super::super) fn row_storage(&self, sum: &SafetySummaries, id: ExprId) -> bool {
+        self.is_ty(id, |ty| matches!(ty, Ty::Ptr { inner, is_const: false }
+            if matches!(self.types.get(*inner), Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) || self.stored_record(sum, *inner)))
+    }
+
+    pub(in super::super) fn writes_view_storage(&self, sum: &SafetySummaries, st: &State, arg: ExprId) -> bool {
+        !st.inherited.is_empty() && self.is_local_expr(arg) && self.row_storage(sum, arg)
+    }
+
+    pub(in super::super) fn returned_storage(&self, a: &Arena, sum: &SafetySummaries, id: ExprId, sc: &SCtx) -> Option<VarId> {
+        let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&id)? else { return None };
+        let i = func.0 as usize;
+        if sum.fn_ret_borrows[i] != 1 || sum.fn_ret_arena[i] != 0
+            || !self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. })) {
+            return None;
+        }
+        let root = self.place_root(a, recv, sc, true)?;
+        self.stored_record(sum, self.expr_ty[recv.0 as usize]).then_some(root)
     }
 
     // Only direct arrays and owned buffers keep their field through indexing or slicing.
@@ -146,7 +232,7 @@ impl Checker<'_> {
     }
 
     // Only relax the conflict between these operands, never the mutation checks.
-    pub(super) fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &mut SCtx, id: ExprId, i: usize, j: usize, chain: &mut Option<bool>) -> bool {
+    pub(super) fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &mut SCtx, id: ExprId, i: usize, j: usize, chain: &mut Option<u64>) -> bool {
         let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
         let (fid, recv) = match self.expr_res.get(&id) {
             Some(ExprRes::Fn(f)) => (*f, None),
@@ -162,8 +248,11 @@ impl Checker<'_> {
             i < args.len() && j < args.len() && i != j && args.iter().enumerate().all(|(k, arg)|
                 k == i || k == j || literal(arena, arg.value) || self.scalar_leaf(arena, arg.value, false))
         };
-        let mut ordered = |sc: &mut SCtx| args.len() >= 3 && args.len() == sig.params.len()
-            && *chain.get_or_insert_with(|| self.slice_chain(arena, sc, args));
+        let mut ordered = |sc: &mut SCtx, i: usize, j: usize| {
+            if args.len() < 3 || args.len() != sig.params.len() { return false; }
+            let mask = *chain.get_or_insert_with(|| self.slice_chain(arena, sc, args));
+            mask & (1 << i) != 0 && mask & (1 << j) != 0
+        };
         let inline = |k: usize| self.inline_arg((arena, sum, st), sc, args.get(k)?.value, false);
         if let Some(base) = recv {
             if !no_escape { return false; }
@@ -178,7 +267,7 @@ impl Checker<'_> {
             if !self.is_local_expr(base) || !self.isolated_storage(self.expr_ty[base.0 as usize], &mut 32)
                 || sum.is_owning_expr(&self.types, &self.expr_ty, base) || sig.has_trust || sig.has_arena_trust
                 || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0 { return false; }
-            if !pair(i - 1, j - 1) { return ordered(sc); }
+            if !pair(i - 1, j - 1) { return ordered(sc, i - 1, j - 1); }
             let Some(x) = self.slice_arg(arena, sc, args[i - 1].value, true) else { return false };
             let Some(y) = self.slice_arg(arena, sc, args[j - 1].value, true) else { return false };
             if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v)) { return false; }
@@ -192,7 +281,7 @@ impl Checker<'_> {
             && let (Some((a, x, left_view)), Some((b, y, right_view))) = (inline(i), inline(j)) {
             return (left_view || right_view) && a == b && x != y;
         }
-        if no_escape && ordered(sc) { return true; }
+        if no_escape && ordered(sc, i, j) { return true; }
         let dynamic = pair(i, j);
         let part = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, dynamic);
         if no_escape && let (Some(x), Some(y)) = (args.get(i).and_then(part), args.get(j).and_then(part)) {

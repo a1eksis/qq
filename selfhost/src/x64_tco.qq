@@ -45,7 +45,7 @@ plan_tco(g *XGen, fid uint) uint:
  f = g.sm.fns[fid]
  n_arg = if g.is_win: 4 else: 6
  if f.recv != NO || f.fallible || f.ret_lid != NO || f.par_n > n_arg: return 0
- if !g.release && (f.req_n != 0 || f.ens_n != 0): return 0
+ if g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked): return 0
  if drop_plan.fn_has_drops(g.sm, fid): return 0
  if f.ret != T_VOID && !is_scalar(g.sm, f.ret): return 0
  if !_params_ok(g, f): return 0
@@ -90,8 +90,7 @@ _store_call_args_loop(g *XGen, call_eid uint) uses alloc mem:
   else: g.a.mov_ri64(RAX, 0)
   st_loc(g, RAX, 0, pt)
   g.a.jmp_pos(g.tco_pos); return
- use sls = vec.with_cap<uint>(f.par_n)
- for _..f.par_n: sls.push(NO)
+ use sls = vec.filled<uint>(f.par_n, NO)
  for ai..ex.ival:
   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)
   pt = g.sm.fparams[f.par_s + pi].ty
@@ -144,7 +143,7 @@ _simple_reg_mask(g *XGen, eid uint) uint:
 
 _can_sib_tail(g *XGen, eid uint) bool uses mem:
  sm = g.sm; f = sm.fns[g.cur_fn]
- if (!g.release && f.ens_n != 0) || f.ret_lid != NO || g.n_xsaved > 0: return false
+ if g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked) || f.ret_lid != NO || g.n_xsaved > 0: return false
  if f.ret != T_VOID && !is_scalar(sm, f.ret): return false
  if drop_plan.fn_has_drops(sm, g.cur_fn): return false
  cid = eid; ex = sm.ctx.exprs[eid]; is_try = false
@@ -242,7 +241,7 @@ try_emit_sib_tail(g *XGen, eid uint) bool uses alloc mem:
 /// Emits direct self-TCO, additive self-TCO, or sibling tail-call; returns `true` if handled.
 try_emit_tco(g *XGen, eid uint) bool uses alloc mem:
  if g.clean.len != 0 || g.cur_fn == NO: return false
- if !g.release && g.sm.fns[g.cur_fn].ens_n != 0: return false
+ if g.con.has_ens(g.cur_fn, g.sm.fns[g.cur_fn].ens_n, g.release, g.unchecked): return false
  if g.tco_pos != NO:
   if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
   ex = g.sm.ctx.exprs[eid]
@@ -261,7 +260,7 @@ _is_p0(sm *Sema, eid uint) bool:
 try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
  sm = g.sm; f = sm.fns[fid]
  if f.body_n != 2 || f.par_n != 1 || f.recv != NO || f.fallible || f.ret_lid != NO: return false
- if !g.release && (f.req_n != 0 || f.ens_n != 0): return false
+ if g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked): return false
  if drop_plan.fn_has_drops(sm, fid): return false
  rt = sm.tys[f.ret]; p0t = sm.fparams[f.par_s].ty
  if rt.kind != K_INT || rt.a != 64 || p0t != f.ret || f.nlocals != 1: return false

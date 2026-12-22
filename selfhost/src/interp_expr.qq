@@ -6,7 +6,8 @@ eval_into(vm *Vm, eid, ty, addr uint, aprov uint = 0) uses alloc mem io sync net
   v = eval_coerce(vm, eid, ty, NO)
   if vm.flow == FL_NONE: wr_scalar(vm, addr, ty, v, aprov, vm.last_prov)
  else:
-  r = eval_coerce(vm, eid, ty, addr)
+  d = if vm.borrows != 0 && aprov != 0: NO else: addr
+  r = eval_coerce(vm, eid, ty, d)
   if vm.flow == FL_NONE:
    if r != addr: mem_copy(vm, addr, r, vm.sm.ty_size(ty), aprov, vm.last_prov)
    elif vm.borrows != 0 && aprov != 0: interp_borrows.on_write(vm, addr, vm.sm.ty_size(ty), aprov)
@@ -180,7 +181,9 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
   si = vm.sm.structs[vm.sm.tys[ei.ty].a]
   d = if dst != NO: dst else: sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
   msp = vm.sp; ts = sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
-  mem_zero(vm, ts, si.size); cb = vm.clean.len
+  mem_zero(vm, ts, si.size)
+  if interp_mem.has_uninit_ty(vm.sm, ei.ty): interp_mem.poison_uninit_ty(vm, ts, ei.ty)
+  cb = vm.clean.len
   for i..ex.c:
    fi = vm.sm.tids[ei.ord_s + i]; if fi == NO: continue
    sf = vm.sm.sfields[si.f_s + fi]; fsp = vm.sp
@@ -368,11 +371,10 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
   vp = if ai < ex.ival: vm.last_prov else: 0
   if mapped { vm.astack[ab + pi] = v; interp_borrows.aprov_set(vm, ab + pi, vp) }
   else { vm.astack.push(v); interp_borrows.aprov_set(vm, vm.astack.len - 1, vp) }
- views = vm.flow == FL_NONE && vm.clean.len > cb && fstr.finish_call(vm.sm, ex, &cb, &vm.clean.len)
- if vm.clean.len != cb && !views: interp.finish_args(vm, cb)
- if vm.flow != FL_NONE { vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab); vm.sp = msp; return 0 }
+ if vm.flow != FL_NONE { if vm.clean.len != cb { interp.finish_args(vm, cb) }; vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab); vm.sp = msp; return 0 }
+ views = vm.clean.len > cb && interp.compact_guards(vm, cb) && !fstr.keep_view_ret(vm.sm, ex)
  hs = has_sret(vm.sm, f.ret); sr = if hs: (if dst != NO: dst else: vm.temp_slot(f.ret)) else: 0
- if vm.flow != FL_NONE { vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab); vm.sp = msp; return 0 }
+ if vm.flow != FL_NONE { if views { _=interp.finish_projection(vm, cb, 0) }; vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab); vm.sp = msp; return 0 }
  apply_expr_acts(vm, eid)
  interp.call_fn(vm, fid, self_v, ab, f.par_n, sr, self_prov); vm.astack.len = ab; interp_borrows.aprov_trunc(vm, ab)
  if views: vm.ret_val = interp.finish_projection(vm, cb, vm.ret_val)
@@ -383,10 +385,11 @@ _dispatch_fn(vm *Vm, eid, fid, self_v uint, ex Expr, ei ExprInfo, use_ord bool, 
  if hs: sr else: vm.ret_val
 
 _eval_fstr(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
- est = fstr_push.fstr_est(vm.sm.ctx, ex); bt = vm.sm.fns[ei.r1].ret
- d = if dst != NO && ei.ty != T_STR && (ei.r2 == NO || ei.r3 != 0): dst else: vm.temp_slot(bt)
+ stk = ei.r3 == fstr.FSTR_STACK; bt = vm.sm.fns[ei.r1].ret
+ d = if stk: sp_alloc(vm, 288, 16) elif dst != NO && ei.ty != T_STR && (ei.r2 == NO || ei.r3 != 0): dst else: vm.temp_slot(bt)
  if vm.flow != FL_NONE: return 0
- ab = vm.astack.len; vm.astack.push(est); interp.call_fn(vm, ei.r1, 0, ab, 1, d); vm.astack.len = ab
+ if stk { sp = interp_borrows.fstr_scratch_prov(vm, d + 25, 256); wr_u64(vm, d, d + 25, 0, sp); wr_u64(vm, d + 8, 0); wr_u64(vm, d + 16, 256) }
+ else { ab = vm.astack.len; vm.astack.push(fstr_push.fstr_est(vm.sm.ctx, ex)); interp.call_fn(vm, ei.r1, 0, ab, 1, d); vm.astack.len = ab }
  if vm.flow != FL_NONE: return 0
  for i..ex.c:
   pfid = vm.sm.tids[ei.ord_s + i]; pe = vm.sm.ctx.ids[ex.a + i]; msp = vm.sp; av = 0; cb = vm.clean.len
@@ -403,7 +406,7 @@ _eval_fstr(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
    else { at = vm.temp_slot(pt); if vm.flow != FL_NONE { return 0 }; av = eval_coerce(vm, pe, pt, at) }
    if vm.flow != FL_NONE:
     vm.sp = msp
-    if ei.r2 != NO && vm.flow != FL_TRAP && vm.flow != FL_EXIT:
+    if ei.r2 != NO && (!stk || (rd_u64(vm, d) & 1) == 0) && vm.flow != FL_TRAP && vm.flow != FL_EXIT:
      flow = vm.flow; tag = vm.err_tag; ret = vm.ret_val; vm.flow = FL_NONE; vm.err_tag = 0
      interp.call_fn(vm, ei.r2, d, vm.astack.len, 0, 0)
      if vm.flow == FL_NONE { vm.flow = flow; vm.err_tag = tag; vm.ret_val = ret }
@@ -413,7 +416,7 @@ _eval_fstr(vm *Vm, ex Expr, ei ExprInfo, dst uint) uint:
   interp.call_fn(vm, pfid, d, ab2, argc, 0); vm.astack.len = ab2; interp_borrows.aprov_trunc(vm, ab2)
   _=interp.finish_projection(vm, cb, 0); vm.sp = msp
   if vm.flow != FL_NONE: return 0
- if ei.r3 != 0: vm.clean.push(Cleanup{is_use=true s=d cfid=ei.r2})
+ if ei.r3 != 0: vm.clean.push(Cleanup{is_use=true is_guard=ei.r3 == fstr.FSTR_GUARD is_stack=stk s=d cfid=ei.r2})
  if dst != NO && d != dst { mem_copy(vm, dst, d, vm.sm.ty_size(ei.ty)); d = dst }
  d
 
@@ -436,7 +439,7 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
   if imp.iid != ci.r1 || ci.r2 >= imp.fids_n { interp_rt.trap(vm, TRAP_CALL); return 0 }
   return _dispatch_fn(vm, eid, vm.sm.tids[imp.fids_s + ci.r2], sv, ex, ei, true, dst, cb, NO, svp)
  if ci.rk == RK_EXTERN { interp_rt.trap(vm, TRAP_UNSUP); return 0 }
- if ci.rk == RK_BUILTIN { r = _eval_bi(vm, ex, ei.ty, ci.r1, ci.r2, dst); apply_expr_acts(vm, eid); return if vm.clean.len > cb && fstr.has_view(vm.sm, ex): interp.finish_projection(vm, cb, r) else: r }
+ if ci.rk == RK_BUILTIN { r = _eval_bi(vm, ex, ei.ty, ci.r1, ci.r2, dst); apply_expr_acts(vm, eid); return if vm.clean.len > cb: interp.finish_projection(vm, cb, r) else: r }
  if ci.rk == RK_ENUM_VAL:
   en = vm.sm.enums[ci.r1]; if !en.is_tagged: return ci.r2
   d = if dst != NO: dst else: sp_alloc(vm, en.size, en.align); if vm.flow != FL_NONE: return 0

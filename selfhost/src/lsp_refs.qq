@@ -2,7 +2,7 @@
 import ast.*
 
 struct Query:
- path,name str
+ path,name,physical str
  start uint
  win bool
  visited map.StrMap
@@ -26,15 +26,16 @@ Query._graph(sm *tys.Sema,target uint,entries const *Vec<lsp_workspace.Document>
   m=ctx.mods[mi]
   if mi!=0&&(m.is_std||m.sdk_fallback): continue
   f=ctx.files[m.file]
-  if visited.has(f.path): continue
-  visited.set(names.dup(f.path),1)
+  key=if mi==target: path else: f.path
+  if visited.has(key): continue
+  visited.set(names.dup(key),1)
   if !str.contains(f.src,name): continue
   queries[mi]=lsp_def.Search{word=name target=lsp_def.Location{file=target start=start} seen=map.u64_new()}
  lsp_def.scan_all(sm,&queries)
  for mi..queries.len:
   if queries[mi].positions.len==0: continue
   f=ctx.files[mi]
-  uri=lsp_workspace.file_uri(f.path,entries,win,if mi==0: current else: NO)
+  uri=lsp_workspace.file_uri(ctx,mi,entries,win,if mi==0: current else: NO)
   if uri.len==0: continue
   index=sigs.build_lines(f.src)
   _emit(out,&queries[mi],mi,f.src,uri.as_str(),&index)
@@ -48,7 +49,8 @@ Query._root(p str,entries const *Vec<lsp_workspace.Document>) uses io alloc mem:
  if ctx.mods.len==0||ctx.errs!=0: return
  for i..ctx.files.len:
   f=ctx.files[i]
-  if f.path!=path: continue
+  if f.path!=path && pool.path_base(f.path)!=pool.path_base(path): continue
+  if lsp_workspace.source_name(&names,&ctx,i,entries)!=path: continue
   if start>f.src.len||!str.starts_with(f.src[start..],name): return
   sm=chk.check(&ctx)
   _graph(&sm,i,entries)
@@ -63,6 +65,7 @@ _shared(ctx const *Ctx,loc lsp_def.Location) bool:
   nm=ctx.decls[m.decl_s+i].name
   if nm.ptr==ptr: return !pool.is_priv(nm)
  for p in ctx.params: if p.name.ptr==ptr: return true
+ for p in ctx.lam_params: if p.name.ptr==ptr: return true
  for f in ctx.fields: if f.name.ptr==ptr: return !pool.is_priv(f.name)
  for v in ctx.variants: if v.name.ptr==ptr: return true
  for f in ctx.imethods: if f.name.ptr==ptr: return true
@@ -72,7 +75,13 @@ Query.more(sm *tys.Sema,loc lsp_def.Location,entries const *Vec<lsp_workspace.Do
  _graph(sm,loc.file,entries,current)
  for i..entries.len:
   d=&entries[i]
-  if d.path==path||d.depends(path): _root(d.path,entries)
+  if visited.has(d.path): continue
+  if d.depends(path) { _root(d.path,entries); continue }
+  // Local edits never change the locked graph. Match physical roots only on a references request.
+  if d.packages.len==0: continue
+  if physical.len==0: physical=pkg_cache.canon(&names,path)
+  for dir in d.packages:
+   if pkg_cache.path_within(physical,pkg_cache.canon(&names,dir)) { _root(d.path,entries); break }
  if sm.ctx.mods[0].is_std: return
  dir=source_path.parent(sm.ctx.files[0].path,win)
  mf=load.discover_manifest(&names,dir,win)
@@ -87,7 +96,7 @@ render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf) u
  if !local:
   context=json.obj_get(params,"context") ??""
   if (json.obj_get(context,"includeDeclaration") ??"")=="true":
-   decl=lsp_workspace.definition(sm.ctx,loc,&entries,win,current)
+   decl=lsp_workspace.definition(sm.ctx,loc,&entries,win,current,&li)
    out.push(decl.as_str())
  if local||sm.ctx.editor_single_file||!_shared(sm.ctx,loc):
   name=Buf{}
@@ -97,7 +106,8 @@ render(use docs *lsp.Docs,loc lsp_def.Location,params str,local bool,out *Buf) u
   _emit(out,&q,0,sm.ctx.files[0].src,if local: "" else: entries[current].uri,&li)
  else:
   q=Query{start=loc.start =win visited=map.str_new() names=pool.pool_new() =out}
-  q.path=q.names.dup(f.path)
+  target=lsp_workspace.source_name(&q.names,sm.ctx,loc.file,&entries)
+  q.path=q.names.dup(target)
   q.name=q.names.dup(f.src[loc.start..loc.end])
   q.more(&sm,loc,&entries,current)
  out.push_byte(']')

@@ -28,24 +28,12 @@ pub(super) struct IfaceSummary {
 pub(super) enum ReceiverWrite { None, Scalar, Other }
 
 pub(super) struct SafetySummaries {
-    pub owning: Vec<bool>,
-    pub is_ar: Vec<bool>,
-    pub has_ar: Vec<bool>,
+    pub owning: Vec<bool>, pub non_copy: Vec<bool>, pub is_ar: Vec<bool>, pub has_ar: Vec<bool>,
     pub receiver_write: Vec<ReceiverWrite>,
-    pub fn_ret_borrows: Vec<u64>,
-    pub fn_ret_arena: Vec<u64>,
-    pub fn_stores_arg: Vec<Box<[u64]>>,
-    pub fn_stores_global: Vec<u64>,
-    pub fn_closes_arg: Vec<u64>,
-    pub fn_closes_ptr: Vec<u64>,
-    pub indirect_close: bool,
-    pub fn_must_close_arg: Vec<u64>,
-    pub fn_mutates_param: Vec<u64>,
-    pub fn_arena_mut: Vec<u64>,
-    pub fn_backing_mut: Vec<u64>,
-    pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>,
-    pub fnptr_stores: FxMap<TyId, Vec<u64>>,
-    pub fnptr_glob: FxMap<TyId, u64>,
+    pub fn_ret_borrows: Vec<u64>, pub fn_ret_arena: Vec<u64>, pub fn_stores_arg: Vec<Box<[u64]>>, pub fn_stores_global: Vec<u64>,
+    pub fn_closes_arg: Vec<u64>, pub fn_closes_ptr: Vec<u64>, pub indirect_close: bool, pub fn_must_close_arg: Vec<u64>,
+    pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,
+    pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>, pub fnptr_stores: FxMap<TyId, Vec<u64>>, pub fnptr_glob: FxMap<TyId, u64>,
     pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
 }
 
@@ -71,7 +59,11 @@ fn ty_has_ar(types: &TypeArena, has_ar: &[bool], ty: TyId) -> bool {
 }
 
 impl Checker<'_> {
-    pub(super) fn propagate_type_flags(&self, owning: &mut [bool]) -> (Vec<bool>, Vec<bool>) {
+    pub(super) fn propagate_type_flags(&self, owning: &mut [bool]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let mut non_copy = owning.to_vec();
+        for (i, nc) in non_copy.iter_mut().enumerate().take(self.types.structs.len()) {
+            if super::safety::thread::is_interior_mut_struct(&self.types, self.mod_meta(), StructId(i as u32)) { *nc = true; }
+        }
         let mut is_ar = vec![false; self.types.structs.len()];
         let mut has_ar = vec![false; owning.len()];
         for f in &self.fns {
@@ -81,20 +73,20 @@ impl Checker<'_> {
             }
         }
         // Seed direct facts once. A node can gain each property at most once.
-        let mut todo: Vec<_> = (0..owning.len()).filter(|&i| owning[i] || has_ar[i]).collect();
+        let mut todo: Vec<_> = (0..owning.len()).filter(|&i| owning[i] || non_copy[i] || has_ar[i]).collect();
         if !todo.is_empty() {
             let uses = self.value_edges(true);
             while let Some(i) = todo.pop() {
                 for &j in &uses[i] {
-                    if (owning[i] && !owning[j]) || (has_ar[i] && !has_ar[j]) {
-                        owning[j] |= owning[i];
-                        has_ar[j] |= has_ar[i];
+                    let keep_own = owning[i] && !owning[j] && !super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), StructId(j as u32));
+                    if keep_own || (non_copy[i] && !non_copy[j]) || (has_ar[i] && !has_ar[j]) {
+                        owning[j] |= keep_own; non_copy[j] |= non_copy[i]; has_ar[j] |= has_ar[i];
                         todo.push(j);
                     }
                 }
             }
         }
-        (is_ar, has_ar)
+        (non_copy, is_ar, has_ar)
     }
 
     pub(super) fn in_ar_place(&self, arena: &Arena, is_ar: &[bool], mut id: ExprId) -> bool {
@@ -249,9 +241,7 @@ impl Checker<'_> {
     pub(super) fn compute_iface_summaries(&self, cl: &[u64], sg: &[u64], stores: &[Box<[u64]>]) -> FxMap<(IfaceId, usize), IfaceSummary> {
         let mut out = FxMap::<_, IfaceSummary>::default();
         let mut count = FxMap::<IfaceId, usize>::default();
-        let mut seen = FxMap::<(IfaceId, StructId), ()>::default();
-        let mut add = |iid: IfaceId, sid: StructId, fns: &[FnId]| {
-            if seen.insert((iid, sid), ()).is_some() { return; }
+        let mut add = |iid: IfaceId, fns: &[FnId]| {
             *count.entry(iid).or_default() += 1;
             for (mi, &fid) in fns.iter().enumerate() {
                 let e = out.entry((iid, mi)).or_default();
@@ -260,12 +250,13 @@ impl Checker<'_> {
                 merge_stores(&mut e.stores, &stores[fid.0 as usize], 0);
             }
         };
-        for (iid, sid, fns) in &self.vtables { add(*iid, *sid, fns); }
+        for (iid, _, fns) in &self.vtables { add(*iid, fns); }
         for i in 0..self.types.ifaces.len() {
             let iid = IfaceId(i as u32);
             for s in 0..self.types.structs.len() {
                 let sid = StructId(s as u32);
-                if let Some(fns) = self.struct_impls_iface(sid, iid) { add(iid, sid, &fns); }
+                if self.vtable_map.contains_key(&(iid, sid)) { continue; }
+                if let Some(fns) = self.struct_impls_iface(sid, iid) { add(iid, &fns); }
             }
         }
         drop(add);
@@ -273,7 +264,7 @@ impl Checker<'_> {
             let iid = IfaceId(i as u32);
             if count.get(&iid).copied().unwrap_or(0) == 0 {
                 for (mi, m) in ii.methods.iter().enumerate() {
-                    let gm = if m.effects.0 & Effects::MEM.0 != 0 { u64::MAX } else { 0 };
+                    let gm = if m.effects.0 & (Effects::MEM.0 | Effects::STATE.0) != 0 { u64::MAX } else { 0 };
                     out.insert((iid, mi), IfaceSummary { closes: u64::MAX, global: gm, stores: vec![u64::MAX; (m.params.len() + 1).min(64)] });
                 }
             }
@@ -366,15 +357,17 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
         if sc.in_trust || sc.fn_has_mem || !self.is_const_rooted(arena, recv, sum, sc) { return; }
-        if is_close || Self::writes_receiver(sum, func) {
+        if is_close || self.writes_receiver(sum, func) {
             let nm = self.fns[func.0 as usize].name.clone();
             self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
     }
 
-    fn writes_receiver(sum: &SafetySummaries, func: FnId) -> bool {
-        sum.mutates_slot(func, 0) || sum.closes_slot(func, 0)
-            || sum.stores_to_global(func, 0) || sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0)
+    fn writes_receiver(&self, sum: &SafetySummaries, func: FnId) -> bool {
+        let safe_swap = self.cell_method_elem(func, "Cell", "swap")
+            .is_some_and(|et| !contains_mut_ptr(&self.types, et, &mut Vec::new()));
+        sum.mutates_slot(func, 0) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
+            || (!safe_swap && sum.fn_stores_arg[func.0 as usize].iter().skip(1).any(|row| row & 1 != 0))
     }
 
     // Resolve this rare const dispatch over the same implementations as compute_iface_summaries.
@@ -384,7 +377,7 @@ impl Checker<'_> {
             known = true;
             let i = f.0 as usize;
             if returns { (sum.fn_ret_borrows[i] | sum.fn_ret_arena[i]) & 1 != 0 }
-            else { Self::writes_receiver(sum, f) }
+            else { self.writes_receiver(sum, f) }
         };
         for (iid, _, fns) in &self.vtables {
             if *iid == iface && affects(fns[method]) { return true; }
@@ -481,6 +474,7 @@ pub(super) fn has_ext_mut_ptr(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen:
     seen.push(ty);
     match *types.get(ty) {
         Ty::Ptr { is_const: false, .. } | Ty::Iface(_) | Ty::Slice { is_const: false, .. } | Ty::Bytes | Ty::Closure { .. } => true,
+        Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner } => super::safety::thread::has_interior_mut(types, m, inner, &mut Vec::new()),
         Ty::Opt(i) | Ty::Array { inner: i, .. } => has_ext_mut_ptr(types, m, i, seen),
         Ty::Struct(s) => {
             if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
@@ -488,9 +482,7 @@ pub(super) fn has_ext_mut_ptr(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen:
             }
             if let Some(et) = chan_elem_ty(types, m, ty) { return has_ext_mut_ptr(types, m, et, seen); }
             let si = &types.structs[s.0 as usize];
-            if m[si.module].is_std && matches!(m[si.module].name.as_str(), "map" | "std_map" | "std/map") && matches!(si.name.as_str(), "StrMap" | "U64Map") {
-                return false;
-            }
+            if let Some(res) = super::safety_alias::std_container_ext_mut_ptr(types, m, si, seen) { return res; }
             si.fields.iter().any(|f| has_ext_mut_ptr(types, m, f.ty, seen))
         }
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| has_ext_mut_ptr(types, m, *ft, seen))),

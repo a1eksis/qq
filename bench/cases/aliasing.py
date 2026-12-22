@@ -1,34 +1,34 @@
 from . import Case, ALL_RT_INTERP_PROFILES
 from .fields import deep_field, deep_types
 
-CASES = [
-    Case(
-        "t16_alias_mut_call", "temporal", "check", "err:E132",
-        """swap(a *int, b *int):
+_SWAP = """struct Pair: a,b int, x,y int[2]
+swap(a,b *int):
  t = *a
  *a = *b
  *b = t
+"""
 
-f():
- x = 1 as int
+CASES = [
+    Case(
+        "t16_alias_mut_call", "temporal", "check", "err:E132",
+        _SWAP + """f():
+ x int=1
  swap(&x, &x)
+g() uses mem:
+ s Pair
+ swap(s.x.ptr, &s.x[1])
 """,
+        min_count=2,
         selfhost_strict=True,
     ),
     Case(
         "t17_alias_disjoint_ok", "temporal", "check", "pass",
-        """struct Pair:
- a int
- b int
-
-swap(a *int, b *int):
- t = *a
- *a = *b
- *b = t
-
-f():
- s = Pair{a=1 as int b=2 as int}
+        _SWAP + """f():
+ s=Pair{a=1 b=2}
  swap(&s.a, &s.b)
+g() uses mem:
+ s Pair
+ swap(s.x.ptr, s.y.ptr)
 """,
     ),
     Case(
@@ -74,7 +74,7 @@ f3() uses alloc:
 struct S: a uint
 S.bad(): swap(&a, &a)
 mut G = 1
-f_glob() uses mem: swap(&G, &G)
+f_glob() uses state: swap(&G, &G)
 f_with():
  s = S{a=1}
  with s
@@ -239,7 +239,7 @@ f2():
  s = S{x=1}
  with &s
  sw(&x, &s.x)
-f3() uses mem:
+f3() uses state:
  p = &G
  q = &G
  sw(p, q)

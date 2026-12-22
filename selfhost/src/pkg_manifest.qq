@@ -6,6 +6,10 @@ SPEC_VER = 1
 SPEC_PATH = 2
 SPEC_GIT = 3
 SPEC_URL = 4
+MAX_METADATA_BYTES = 4 * 1024 * 1024
+MAX_RESOLVE_PACKAGES = 512
+MAX_RESOLVE_EDGES = 4096
+MAX_RESOLVE_DEPTH = 128
 
 struct Dep:
  name str
@@ -41,12 +45,23 @@ normalize_source(sp *Pool, src str) str uses alloc mem:
 
 read_text(sp *Pool, path str, err *str) str uses io alloc mem:
  if !pkg_cache.require_real_file(sp, path, err): return ""
- raw = fs.read_all(path) !_:
+ f = fs.open(path) !_:
   *err = join2(sp, "read:", path)
   return ""
- out = sp.dup(raw)
- pkg_cache.free_str(raw)
- out
+ sz = f.size() !_:
+  *err = join2(sp, "read:", path)
+  return ""
+ if sz > MAX_METADATA_BYTES { *err = "resolve_limit_metadata"; return "" }
+ out = str.buf_with_cap(sz + 1)
+ tmp byte[16384]
+ while true:
+  n = f.read(tmp[..]) !_:
+   out.close(); *err = join2(sp, "read:", path); return ""
+  if n == 0: break
+  if n > MAX_METADATA_BYTES - out.len:
+   out.close(); *err = "resolve_limit_metadata"; return ""
+  out.push(tmp[..n] as str)
+ sp.take(&out)
 
 discover_root(sp *Pool, start str, err *str) str uses io alloc mem:
  dir = if start == ".":
@@ -302,6 +317,7 @@ parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
   if seen.has(k) { *err = join2(sp, "dup_dep:", k); return false }
   d = _parse_dep_val(sp, k, ln[eq + 1..])
   if d.kind == 0 { *err = join2(sp, "bad_spec:", k); return false }
+  if out.len >= MAX_RESOLVE_PACKAGES { *err = "resolve_limit_packages"; return false }
   seen.set(k, 1)
   out.push(d)
  sort_deps(out)
@@ -316,7 +332,7 @@ _dep_value(sp *Pool, d Dep) str uses alloc:
  sp.take(&sb)
 
 /// Apply one resolved set of changes. A requested name absent from deps is a removal.
-edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) bool uses io alloc mem:
+edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) bool uses io alloc mem state:
  path = pkg_cache.join_raw(sp, root, "qq.toml")
  text = read_text(sp, path, err)
  if (*err).len > 0: return false

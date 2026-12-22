@@ -1,7 +1,7 @@
 //! Owned closures use an ordinary inline record and a private receiver method.
 use super::call::CallSite;
 use super::collect::Checker;
-use super::fx::{BindingKind, FnCtx, FxSet, ImplicitField, NO_TY};
+use super::fx::{BindingKind, FnCtx, FxMap, FxSet, ImplicitField, NO_TY};
 use super::*;
 
 const INVOKE: &str = "__invoke$";
@@ -9,13 +9,64 @@ const INVOKE: &str = "__invoke$";
 #[derive(Default)]
 pub(super) struct Owned {
     immutable: FxSet<(StructId, usize)>,
+    pub(super) invoked: FxMap<(usize, StructId), Effects>,
     literals: Vec<(ExprId, StructId)>,
     calls: Vec<(ExprId, ExprId, FnId)>,
 }
 
+impl Checked {
+    // Keep internal type names distinct for reflection and generic lookups.
+    pub(super) fn result_label(&self, ty: TyId) -> String {
+        self.types.display_with(ty, &|sid| {
+            let fid = self.types.owned_invoke(sid)?;
+            let f = &self.fns[fid.0 as usize];
+            let required = Effects(f.effective_effects().0 & Effects::ENFORCED.0);
+            Some(format!("<{}>", self.fmt_fn_sig(f, None, required)))
+        })
+    }
+}
+
+impl Owned {
+    fn note_invocation(&mut self, caller: usize, sid: StructId, effects: Effects) -> bool {
+        if effects.is_empty() { return false; }
+        let mask = self.invoked.entry((caller, sid)).or_insert(Effects::EMPTY);
+        let old = *mask;
+        *mask = mask.union(effects);
+        *mask != old
+    }
+}
+
 impl Checker<'_> {
+    pub(super) fn is_owned_closure(&self, ty: TyId) -> bool {
+        matches!(*self.types.get(ty), Ty::Struct(s) if self.types.owned_invoke(s).is_some())
+    }
+
+    pub(super) fn diagnostic_type(&self, ty: TyId) -> String {
+        if self.is_owned_closure(ty) { "owned closure".into() } else { self.types.display(ty) }
+    }
+
     pub(super) fn is_owned_invoke(&self, fid: FnId) -> bool {
         self.fns[fid.0 as usize].recv.and_then(|sid| self.types.owned_invoke(sid)) == Some(fid)
+    }
+
+    // An invocation can change which caller supplies an effect without adding a new bit.
+    pub(super) fn note_invocations(&mut self, caller: usize, callee: usize, mask: Effects, direct: bool) -> bool {
+        let fid = FnId(callee as u32);
+        if direct {
+            let Some(sid) = self.fns[callee].recv else { return false };
+            return self.types.owned_invoke(sid) == Some(fid) && self.owned.note_invocation(caller, sid, mask);
+        }
+        if self.owned.invoked.is_empty() { return false; }
+        let Some(args) = self.fn_type_subst.get(&fid) else { return false };
+        let mut changed = false;
+        for &ty in args.values() {
+            if let Ty::Struct(s) = *self.types.get(ty)
+                && let Some(bits) = self.owned.invoked.get(&(callee, s)).copied()
+            {
+                changed |= self.owned.note_invocation(caller, s, Effects(bits.0 & mask.0));
+            }
+        }
+        changed
     }
 
     pub(super) fn immutable_capture(&self, ctx: &FnCtx, name: &str) -> bool {
@@ -27,9 +78,23 @@ impl Checker<'_> {
     pub(super) fn check_owned_lambda(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId,
                                     params: &[LambdaParam], body: &[StmtId]) -> TyId {
         let span = arena.get_expr(id).1;
-        if !params.is_empty() {
-            if ctx.report { self.diags.error("E116", span, "owned closure must have no parameters"); }
-            return self.types.error;
+        // The generated method has its own receiver and no contextual signature.
+        let Some(ptys) = self.lambda_param_types(ctx, params, &[]) else { return self.types.error };
+        let mut names = FxSet::default();
+        for (p, &ty) in params.iter().zip(&ptys) {
+            if p.name == "self" {
+                if ctx.report { self.diags.error("E116", p.span, "owned closure parameter cannot be named 'self'"); }
+                return self.types.error;
+            }
+            if params.len() > 1 && p.name != "_" && !names.insert(&p.name) {
+                if ctx.report { self.diags.error("E118", p.span, format!("duplicate parameter '{}'", p.name)); }
+                return self.types.error;
+            }
+            if ty == self.types.error { return self.types.error; }
+            if !self.numeric_element(ty, false) {
+                if ctx.report { self.diags.error("E116", p.span, "owned closure parameters must be numeric or bool"); }
+                return self.types.error;
+            }
         }
         let caps = self.find_lambda_captures(arena, ctx, params, body, true);
         if caps.iter().any(|c| c.2.is_some() || c.3 == BindingKind::Receiver) {
@@ -54,7 +119,8 @@ impl Checker<'_> {
             self.types.structs[s.0 as usize].fields = caps.iter().map(|c| StructFieldInfo {
                 name: c.0.to_string(), ty: c.1, offset: 0,
             }).collect();
-            let fid = self.register_lambda(ctx, body, span, INVOKE.into(), Vec::new(), None);
+            let signature = params.iter().zip(ptys).map(|(p, ty)| (p.name.clone(), ty, false)).collect();
+            let fid = self.register_lambda(ctx, body, span, INVOKE.into(), signature, None);
             self.fns[fid.0 as usize].recv = Some(s);
             self.types.structs[s.0 as usize].owned_invoke = Some(fid);
             s
@@ -74,11 +140,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn callable_field(&self, ty: TyId) -> bool {
-        match *self.types.get(ty) {
-            Ty::FnPtr { .. } | Ty::Closure { .. } => true,
-            Ty::Struct(sid) => self.types.owned_invoke(sid).is_some(),
-            _ => false,
-        }
+        matches!(*self.types.get(ty), Ty::FnPtr { .. } | Ty::Closure { .. }) || self.is_owned_closure(ty)
     }
 
     pub(super) fn owned_call(&mut self, ctx: &mut FnCtx, ty: TyId, site: &CallSite<'_>) -> Option<TyId> {

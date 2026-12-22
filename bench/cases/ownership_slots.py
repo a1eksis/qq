@@ -16,7 +16,7 @@ const ROWS=4
 mut closed=0
 struct Row: id uint
 
-Row.close() uses mem:
+Row.close() uses state:
  assert(id<ROWS)
  bit=1<<id
  assert((closed&bit)==0)
@@ -40,7 +40,7 @@ _try_rows(stop uint) bool:
  _consume(rows)
  true
 
-main() uses alloc mem:
+main() uses alloc state:
  for stop..=ROWS:
   closed=0
   ok=_try_rows(stop)
@@ -65,12 +65,12 @@ main() uses alloc:
 """),
     _case("pending", "import std/vec\n" + _TRACE + """struct Triple: a,b,c Leaf
 
-gate(ok bool) Leaf!bad uses mem:
+gate(ok bool) Leaf!bad uses state:
  record(9)
  ok else bad
  Leaf{6}
 
-attempt(ok bool)!bad uses alloc mem:
+attempt(ok bool)!bad uses alloc state:
  v=vec.with_cap<Triple>(3)
  v.push(Triple{Leaf{1},Leaf{2},Leaf{3}})
  defer record(7)
@@ -78,7 +78,7 @@ attempt(ok bool)!bad uses alloc mem:
  out=v.pop() else return
  record(8)
 
-main() uses alloc mem:
+main() uses alloc state:
  attempt(true) !bad: record(0)
  assert(trace==986547321 && count==9)
  trace=0; count=0
@@ -104,7 +104,7 @@ main() uses alloc mem:
  assert((trace==5634 || trace==5643) && count==4)
  assert(first.n==1 && second.n==2)
 
-main() uses alloc sync mem panic:
+main() uses alloc sync state panic:
  for drain in [false,true]:
   trace=0; count=0
   _cycle(drain)
@@ -119,22 +119,22 @@ _SOURCE = """import std/vec
 mut trace=0
 mut count=0
 mut closed=0
-mark(n uint) uses mem { trace=trace*10+n; count++ }
+mark(n uint) uses state { trace=trace*10+n; count++ }
 struct Item: id uint
-Item.close() uses mem:
+Item.close() uses state:
  assert(id>0 && id<=7)
  bit=1<<id
  assert((closed&bit)==0)
  closed|=bit
 
 // Observe the set closed by a bulk operation independent of traversal order.
-flush() uses mem:
+flush() uses state:
  for id in 1..=7: if (closed&(1<<id))!=0: mark(id)
  closed=0
 
-replacement(ok bool) Item!stop uses mem { mark(8); ok else stop; Item{6} }
+replacement(ok bool) Item!stop uses state { mark(8); ok else stop; Item{6} }
 
-cycle(index,keep uint,ok bool)!stop uses alloc mem panic:
+cycle(index,keep uint,ok bool)!stop uses alloc state panic:
  v=vec.new<Item>()
  for id in 1..=5: v.push(Item{id})
  moved=v.swap_remove(index)
@@ -155,7 +155,7 @@ cycle(index,keep uint,ok bool)!stop uses alloc mem panic:
  assert(closed==0)
  mark(9)
 
-main() uses alloc mem io panic:
+main() uses alloc state io panic:
 """
 
 
@@ -195,7 +195,7 @@ def program():
     return "".join(source), rows
 
 
-_CHANNEL = "import std/sync\n" + _TRACE + """cycle(cap uint,steps str) uses alloc sync mem panic:
+_CHANNEL = "import std/sync\n" + _TRACE + """cycle(cap uint,steps str) uses alloc sync state panic:
  q=sync.chan<Leaf>(cap)
  id=0
  for op in steps:
@@ -207,7 +207,7 @@ _CHANNEL = "import std/sync\n" + _TRACE + """cycle(cap uint,steps str) uses allo
   else { q.shutdown(); assert(q.is_closed()) }
  record(9)
 
-main() uses alloc sync mem panic io:
+main() uses alloc sync state panic io:
 """
 
 
@@ -258,17 +258,17 @@ def channel_program():
 _DEQUE = """import std/collections
 mut trace=0
 mut count=0
-mark(n uint) uses mem { trace=trace*10+n; count++ }
+mark(n uint) uses state { trace=trace*10+n; count++ }
 struct Leaf: n uint
 struct Batch: ring collections.Deque<Leaf>
 
-Batch.close() uses alloc mem panic:
+Batch.close() uses alloc state panic:
  for i..ring.len():
   leaf=ring.get(i) else trap()
   mark(leaf.n)
  ring.close()
 
-wrapped() collections.Deque<Leaf> uses alloc mem panic:
+wrapped() collections.Deque<Leaf> uses alloc state panic:
  q=collections.deque_with_cap<Leaf>(8)
  for n in 1..=6: q.push_back(Leaf{n})
  q.push_front(Leaf{7})
@@ -278,7 +278,7 @@ wrapped() collections.Deque<Leaf> uses alloc mem panic:
  q.push_back(first)
  q
 
-finish(b Batch,early bool) uses alloc mem panic:
+finish(b Batch,early bool) uses alloc state panic:
  defer mark(0)
  if early: return
  b.ring.push_front(Leaf{9})
@@ -286,7 +286,7 @@ finish(b Batch,early bool) uses alloc mem panic:
  b.ring.push_front(last)
  b.close()
 
-main() uses alloc mem io panic:
+main() uses alloc state io panic:
  for early in [true,false]:
   q=wrapped()
   finish(Batch{q},early)

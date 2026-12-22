@@ -4,11 +4,8 @@
 import tys.*; import x64_asm.*; import x64_gen.*
 
 emit_fstr(g *XGen, ex ast.Expr, ei ExprInfo, dst uint) uses alloc mem:
- est = fstr_push.fstr_est(g.sm.ctx, ex); guard = ei.r2 != ast.NO
- d = if dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
- if guard: g.clean.push(Cleanup{is_use=true lid=ast.NO s=d cfid=ei.r2})
+ guard = ei.r2 != ast.NO; d = drop_temp.x64_fstr_init(g, ex, ei, dst)
  r0 = x64_rt_linux.arg_reg(g.is_win, 0); r1 = x64_rt_linux.arg_reg(g.is_win, 1); r2 = x64_rt_linux.arg_reg(g.is_win, 2)
- fp_addr(g, r0, d); g.a.mov_ri64(r1, est); p0 = g.a.call_rel32(); g.a.mark_call(2, g.is_win); g.a.add_fix(FX_FN, p0, ei.r1)
  cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]; na = 2
@@ -42,12 +39,7 @@ emit_call(g *XGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
  else: _emit_ind_call(g, ex, ci.ty, dst)
- if g.clean.len > cb && fstr.finish_call(g.sm, ex, &cb, &g.clean.len):
-  tag = if ei.fallible: alloc_tmp(g, 8, 8) else: ast.NO
-  if tag != ast.NO: st64_fp(g, RDX, tag)
-  drop_temp.x64_index(g, cb)
-  if tag != ast.NO: ld64_fp(g, RDX, tag)
- else: g.clean.len = cb
+ if g.clean.len > cb: drop_temp.x64_finish_call(g, ex, cb, ei.fallible)
  emit_expr_acts(g, eid)
 
 _SLOT_ADDR = (1 as uint) << 62; _SLOT_IMM = (1 as uint) << 61; _SLOT_REG = (1 as uint) << 60; _SLOT_MASK = _SLOT_REG - 1

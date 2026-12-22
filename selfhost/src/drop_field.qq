@@ -148,6 +148,10 @@ _unknown(sc *SCtx, sid, target uint) uses alloc mem io:
 
 note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) uses alloc mem io:
  sm=sc.sm; ei=sm.einfo[target]; v=_root(sc,target)
+ // The invoke method borrows a fully initialized record. Its receiver is
+ // a safety root only, never a local with an exit drop or a liveness flag.
+ captured=ei.rk==RK_SELF_FIELD && sc.fid!=NO && owned.invoke(sm,ei.r1)==sc.fid
+ if captured: v=sc.self_vid
  named=NO
  if ei.rk==RK_WITH_FIELD && ei.r1<sc.with_has.len && sc.with_has[ei.r1]!=0:
   w=sc.with_roots[ei.r1]
@@ -161,7 +165,7 @@ note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) u
    if vp.ok && vp.path.len>0:
     for p in st.cpaths { if p.vid==vp.vid && !p.maybe && sc.cp_strs[p.pid]==vp.path: return }
   return _unknown(sc,sid,target)
- eligible=sc.dl.elig[v]!=0
+ eligible=!captured && sc.dl.elig[v]!=0
  raw=eligible && sc.dl.loc_info[v].no_init
  if raw:
   i=find_first(st,v); if i==NO: return _unknown(sc,sid,target)
@@ -178,7 +182,12 @@ note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) u
    s=sm.ctx.stmts[sid]
    emit_e123(sc,target,s.file,s.line,s.col,"cannot replace zero-sized owning storage through an address")
    return
-  if reinit || ((st.flags[v]&FL_RAII)==0 && (!eligible || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v)))): return _unknown(sc,sid,target)
+  if reinit: return _unknown(sc,sid,target)
+  if captured:
+   if v<st.inv_own.len && st.inv_own[v].own!=NO: return _unknown(sc,sid,target)
+   if (st.flags[v]&(FL_MOVED|FL_RAII))!=0 || state_is_path_closed(sc,st,v,"") || state_is_path_deferred(sc,st,v,""):
+    return _unknown(sc,sid,target)
+  elif (st.flags[v]&FL_RAII)==0 && (!eligible || (st.live[v]!=LV_LIVE && !pending_close(sc,st,v))): return _unknown(sc,sid,target)
   for j..st.cpaths.len:
    if st.cpaths[j].vid!=v: continue
    vp=safety_borrow.extract_var_path(sc,target)
@@ -190,7 +199,8 @@ note_replace(sc *SCtx, st *State, sid, target uint, reinit bool, own *OwnPair) u
  if (lv&LV_LIVE)!=0:
   if has_u(&own.b,v) || has_u(&own.a,v): emit_e130(sc,target,s.file,s.line,s.col,"replacement value borrows from the record being updated",SourceLoc{})
   _=safety_defer.check_cleanup_borrow(sc,st,v,ei.ty,target,s.file,s.line,s.col,target)
-  sc.dl.active=true; sc.dl.loc_info[v].has_field_rep=true
+  sc.dl.active=true
+  if !captured: sc.dl.loc_info[v].has_field_rep=true
  lc=&sc.dl; k=sid<<16; child=if direct: _slot(lc,v,ei.r2) else: NO
  if idx=lc.rep_idx.get(k) { lc.reps[idx].live|=lv; lv=lc.reps[idx].live }
  else { lc.rep_idx.set(k,lc.reps.len); lc.reps.push(RawRep{=sid target child lid=v live=lv in_trust=sc.in_trust}) }

@@ -5,7 +5,10 @@ use super::fx::*;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Rank { Positive, Negative, Float, Fixed }
+pub(super) enum Rank { Positive, Negative, IntExpr, Float, Fixed }
+
+#[derive(Clone, Copy)]
+enum UntypedConst { Int(ExactInt), Float }
 
 impl ExactInt {
     pub(super) fn fits_float(self, single: bool) -> bool {
@@ -58,20 +61,31 @@ impl Checker<'_> {
         }
     }
 
-    fn lookup_untyped_expr<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId) -> Option<(usize, &'a str, ExactInt)> {
+    fn lookup_untyped_const<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId) -> Option<(usize, &'a str, UntypedConst)> {
+        let lookup = |tmi: usize, n: &'a str| -> Option<(usize, &'a str, UntypedConst)> {
+            if let Some(&ex) = self.const_untyped[tmi].get(n) { return Some((tmi, n, UntypedConst::Int(ex))); }
+            self.const_untyped_float[tmi].contains(n).then_some((tmi, n, UntypedConst::Float))
+        };
         match arena.get_expr(id).0 {
             Expr::Ident(n) => {
                 if ctx.lookup(n).is_some() || ctx.lookup_capture(n).is_some()
                     || self.lookup_implicit_field(ctx, n).is_some() || self.global_map[ctx.module].contains_key(n) { return None; }
-                if let Some(&ex) = self.const_untyped[ctx.module].get(n) { return Some((ctx.module, n, ex)); }
+                if let Some(v) = lookup(ctx.module, n) { return Some(v); }
                 if self.consts[ctx.module].contains_key(n) || self.const_array_map[ctx.module].contains_key(n) { return None; }
                 let tmi = self.find_imported_mod_ro(ctx.module, n, Self::has_value).ok()??;
-                (!self.global_map[tmi].contains_key(n)).then(|| self.const_untyped[tmi].get(n).map(|&ex| (tmi, n.as_str(), ex))).flatten()
+                (!self.global_map[tmi].contains_key(n)).then(|| lookup(tmi, n)).flatten()
             }
             Expr::Field { base, name } => {
                 let (tmi, _) = self.as_mod_prefix(arena, ctx, *base)?;
-                (!self.global_map[tmi].contains_key(name)).then(|| self.const_untyped[tmi].get(name).map(|&ex| (tmi, name.as_str(), ex))).flatten()
+                (!self.global_map[tmi].contains_key(name)).then(|| lookup(tmi, name)).flatten()
             }
+            _ => None,
+        }
+    }
+
+    fn lookup_untyped_expr<'a>(&self, arena: &'a Arena, ctx: &FnCtx, id: ExprId) -> Option<(usize, &'a str, ExactInt)> {
+        match self.lookup_untyped_const(arena, ctx, id) {
+            Some((tmi, n, UntypedConst::Int(ex))) => Some((tmi, n, ex)),
             _ => None,
         }
     }
@@ -118,54 +132,96 @@ impl Checker<'_> {
         }
     }
 
+    fn integer_max(&self, ty: TyId) -> Option<u64> {
+        let Ty::Int { bits, signed } = *self.types.get(ty) else { return None };
+        Some(u64::MAX >> (64 - bits + u8::from(signed)))
+    }
+
     fn known_number(&self, arena: &Arena, id: ExprId) -> Option<u64> {
         let n = match (arena.get_expr(id).0, self.expr_res.get(&id)) {
             (Expr::Char(c), _) => u64::from(*c),
             (Expr::Int(n), _) | (_, Some(ExprRes::Const(n) | ExprRes::TypeSize(n) | ExprRes::TypeAlign(n))) => *n,
             _ => return None,
         };
-        let Ty::Int { bits, signed } = *self.types.get(self.expr_ty[id.0 as usize]) else { return None };
-        (n <= u64::MAX >> (64 - bits + u8::from(signed))).then_some(n)
+        (n <= self.integer_max(self.expr_ty[id.0 as usize])?).then_some(n)
     }
 
-    // Prove a bound only at the value's destination. Subexpressions keep their width.
-    pub(super) fn fits_result(&self, arena: &Arena, id: ExprId, from: TyId, to: TyId) -> bool {
-        let Expr::Binary { op, lhs, rhs } = *arena.get_expr(id).0 else { return false };
-        let Ty::Int { bits, signed } = *self.types.get(to) else { return false };
-        let Ty::Int { bits: width, signed: sign } = *self.types.get(from) else { return false };
-        let positive = bits - u8::from(signed);
-        let ty = |e: ExprId| self.expr_ty[e.0 as usize];
-        if !self.types.is_int(ty(lhs)) || !self.types.is_int(ty(rhs)) { return false; }
-        let bound = u64::MAX >> (64 - positive.min(width - u8::from(sign)));
+    // Bound the checked value at each operation's own width. A signed input
+    // needs evidence that it is nonnegative before it can contribute a bound.
+    fn result_bound(&self, arena: &Arena, id: ExprId, from: TyId) -> Option<u64> {
+        let limit = self.integer_max(from)?;
+        let signed = self.types.is_signed(from);
+        let Expr::Binary { op, lhs, rhs } = *arena.get_expr(id).0 else {
+            return self.known_number(arena, id).or((!signed).then_some(limit));
+        };
+        let lt = self.expr_ty[lhs.0 as usize];
+        let rt = self.expr_ty[rhs.0 as usize];
+        if !self.types.is_int(lt) || !self.types.is_int(rt) { return None; }
         let number = |e| self.known_number(arena, e);
-        match op {
-            BinOp::And => [lhs, rhs].into_iter().any(|e| number(e).is_some_and(|n| n <= bound)),
-            BinOp::Shr if !sign => number(rhs).is_some_and(|n| (n & 63) + u64::from(positive) >= u64::from(width)),
-            BinOp::Rem if !sign && !self.types.is_signed(ty(lhs)) =>
-                number(rhs).is_some_and(|n| n != 0 && n - 1 <= bound),
-            _ => false,
-        }
+        let bound = match op {
+            BinOp::And => [lhs, rhs].into_iter().filter_map(number).min()?,
+            BinOp::Shr if !signed => limit >> (number(rhs)? & 63),
+            BinOp::Rem if !signed && !self.types.is_signed(lt) => number(rhs)?.checked_sub(1)?,
+            BinOp::Or | BinOp::Xor | BinOp::Add => {
+                let a = self.result_bound(arena, lhs, lt)?;
+                let b = self.result_bound(arena, rhs, rt)?;
+                // A smaller operand can set low bits absent from its upper bound.
+                if op == BinOp::Add { a.checked_add(b)? }
+                else { u64::MAX.checked_shr((a | b).leading_zeros()).unwrap_or(0) }
+            }
+            _ => return None,
+        };
+        (bound <= limit).then_some(bound)
     }
 
-    pub(super) fn rank(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Rank {
+    pub(super) fn fits_result(&self, arena: &Arena, id: ExprId, from: TyId, to: TyId) -> bool {
+        if !matches!(arena.get_expr(id).0, Expr::Binary { .. }) { return false; }
+        let Some(limit) = self.integer_max(to) else { return false };
+        self.result_bound(arena, id, from).is_some_and(|n| n <= limit)
+    }
+
+    pub(super) fn rank(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Rank { self.rank_depth(arena, ctx, id, 0) }
+
+    fn rank_depth(&self, arena: &Arena, ctx: &FnCtx, id: ExprId, depth: u8) -> Rank {
+        if depth > 32 { return Rank::Fixed; }
+        let non_num = |e: ExprId| matches!(arena.get_expr(e).0, Expr::None | Expr::DotIdent(_));
         match arena.get_expr(id).0 {
             Expr::Int(_) | Expr::None | Expr::DotIdent(_) => Rank::Positive,
             Expr::Float(_) => Rank::Float,
-            Expr::Unary { op: UnOp::Neg, inner } => match arena.get_expr(*inner).0 {
-                Expr::Float(_) => Rank::Float,
-                Expr::Int(_) => Rank::Negative,
-                _ if self.lookup_untyped_expr(arena, ctx, *inner).is_some() => Rank::Negative,
-                _ => Rank::Fixed,
+            Expr::Unary { op: UnOp::Neg, inner } if !non_num(*inner) => match self.rank_depth(arena, ctx, *inner, depth + 1) {
+                Rank::Positive => Rank::Negative,
+                r => r,
             },
-            _ => match self.lookup_untyped_expr(arena, ctx, id) {
-                Some((_, _, e)) if e.neg => Rank::Negative,
+            Expr::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, lhs, rhs } if !non_num(*lhs) && !non_num(*rhs) => {
+                let lr = self.rank_depth(arena, ctx, *lhs, depth + 1);
+                if lr == Rank::Fixed { return Rank::Fixed; }
+                let rr = self.rank_depth(arena, ctx, *rhs, depth + 1);
+                if rr == Rank::Fixed { Rank::Fixed } else if lr == Rank::Float || rr == Rank::Float { Rank::Float } else { Rank::IntExpr }
+            }
+            Expr::IfExpr { cond_bind: None, then_body, elifs, else_body, .. }
+                if !else_body.is_empty() && elifs.iter().all(|(b, _, _)| b.is_none()) =>
+            {
+                let mut has_fl = false;
+                for body in [then_body.as_slice(), else_body.as_slice()].into_iter().chain(elifs.iter().map(|(_, _, b)| b.as_slice())) {
+                    let [sid] = body else { return Rank::Fixed };
+                    let Stmt::Expr(e) = arena.get_stmt(*sid).0 else { return Rank::Fixed };
+                    if non_num(*e) { return Rank::Fixed; }
+                    match self.rank_depth(arena, ctx, *e, depth + 1) {
+                        Rank::Fixed => return Rank::Fixed, Rank::Float => has_fl = true, _ => {}
+                    }
+                }
+                if has_fl { Rank::Float } else { Rank::IntExpr }
+            }
+            _ => match self.lookup_untyped_const(arena, ctx, id) {
+                Some((_, _, UntypedConst::Float)) => Rank::Float,
+                Some((_, _, UntypedConst::Int(e))) if e.neg => Rank::Negative,
                 Some(_) => Rank::Positive,
                 None => Rank::Fixed,
             },
         }
     }
 
-    fn comparison_int(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<ExactInt> {
+    pub(super) fn comparison_int(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<ExactInt> {
         let (lit, minus) = match arena.get_expr(id).0 {
             Expr::Unary { op: UnOp::Neg, inner } => (*inner, true),
             _ => (id, false),
@@ -220,8 +276,9 @@ impl Checker<'_> {
             let vt = if id == skip { ty } else if id == best { peer }
                 else if both && self.rank(arena, ctx, id) <= Rank::Negative { self.check_expr(arena, ctx, id, None) }
                 else {
-                    let goal = self.cmp_goal(arena, ctx, id, anchor.unwrap_or(ty), !member);
-                    self.check_expr_inner(arena, ctx, id, Some(goal), MODE_CMP)
+                    let goal = (self.rank(arena, ctx, id) != Rank::IntExpr || self.types.is_float(ty))
+                        .then(|| self.cmp_goal(arena, ctx, id, anchor.unwrap_or(ty), !member));
+                    self.check_expr_inner(arena, ctx, id, goal, MODE_CMP)
                 };
             let span = arena.get_expr(id).1;
             optional |= self.types.is_opt(vt);
@@ -335,10 +392,11 @@ impl Checker<'_> {
             let neg = |r, id| r == Rank::Negative && self.comparison_int(arena, ctx, id).is_some_and(|n| n.neg);
             arith_exp = Some(if neg(a, lhs) || neg(b, rhs) { self.types.i64_ } else { self.types.u64_ });
         }
-        let (first, second) = if a < b { (rhs, lhs) } else { (lhs, rhs) };
+        let (first, second, sr) = if a < b { (rhs, lhs, a) } else { (lhs, rhs, b) };
         let ft = self.check_expr_inner(arena, ctx, first, arith_exp, peer);
-        let exp = if is_cmp { self.cmp_goal(arena, ctx, second, ft, false) } else { ft };
-        let st = self.check_expr_inner(arena, ctx, second, Some(exp), MODE_CMP);
+        let sexp = if sr == Rank::IntExpr && a < b && !self.types.is_float(ft) { None }
+            else { Some(if is_cmp { self.cmp_goal(arena, ctx, second, ft, false) } else { ft }) };
+        let st = self.check_expr_inner(arena, ctx, second, sexp, MODE_CMP);
         let (lt, rt) = if a < b { (st, ft) } else { (ft, st) };
         if is_cmp && (self.types.is_opt(lt) || self.types.is_opt(rt)) {
             let literal = matches!(arena.get_expr(lhs).0, Expr::None) || matches!(arena.get_expr(rhs).0, Expr::None);
@@ -386,17 +444,12 @@ impl Checker<'_> {
     pub(super) fn fold_float(&mut self, arena: &Arena, l: (ExprId, EvalRes), r: (ExprId, EvalRes),
                              op: BinOp, hint: Option<TyId>, report: bool) -> Option<EvalRes> {
         let mut ty = None;
-        for (id, (_, t, _)) in [l, r] {
-            if !self.types.is_float(t) { continue; }
-            let literal = match arena.get_expr(id).0 {
-                Expr::Float(_) => true,
-                Expr::Unary { op: UnOp::Neg, inner } => matches!(arena.get_expr(*inner).0, Expr::Int(_) | Expr::Float(_)),
-                _ => false,
-            };
-            if !literal { ty = Some(ty.map_or(t, |prev| self.unify_ty(prev, t))); }
+        for (_, (_, t, _, uf)) in [l, r] {
+            if self.types.is_float(t) && !uf { ty = Some(ty.map_or(t, |prev| self.unify_ty(prev, t))); }
         }
+        let is_uf = !op.is_cmp() && ty.is_none() && (l.1.2.is_some() || l.1.3) && (r.1.2.is_some() || r.1.3);
         let ty = ty.or(hint).unwrap_or(self.types.f64_);
-        let mut operand = |(id, (cv, _, exact)): (ExprId, EvalRes)| {
+        let mut operand = |(id, (cv, _, exact, _)): (ExprId, EvalRes)| {
             let single = ty == self.types.f32_;
             if !matches!(cv, ConstVal::Float(_)) && !exact.is_some_and(|n| n.fits_float(single)) {
                 if report { self.diags.error("E116", arena.get_expr(id).1, "expected a float or an exactly representable integer"); }
@@ -411,7 +464,7 @@ impl Checker<'_> {
                 BinOp::Eq => a == b, BinOp::Ne => a != b, BinOp::Lt => a < b,
                 BinOp::Le => a <= b, BinOp::Gt => a > b, BinOp::Ge => a >= b, _ => unreachable!(),
             };
-            return Some((ConstVal::Int(i128::from(yes)), self.types.bool_, None));
+            return Some((ConstVal::Int(i128::from(yes)), self.types.bool_, None, false));
         }
         let v = match op {
             BinOp::Add => a + b, BinOp::Sub => a - b, BinOp::Mul => a * b, BinOp::Div => a / b,
@@ -420,7 +473,7 @@ impl Checker<'_> {
                 return None;
             }
         };
-        Some((self.cast_const(ConstVal::Float(v), ty), ty, None))
+        Some((self.cast_const(ConstVal::Float(v), ty), ty, None, is_uf))
     }
 
     pub(super) fn eval_const_bin(&self, op: BinOp, lv: ConstVal, rv: ConstVal, ty: TyId) -> Option<(ConstVal, TyId)> {

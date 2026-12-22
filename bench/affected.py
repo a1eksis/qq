@@ -15,6 +15,9 @@ def check(qq, wd):
     app = wd / "app.qq"
     app.write_text("""import helper
 leaf(x uint) uint: x+2
+struct Handler: cb fn(uint) uint
+struct Panel: h Handler
+route(x uint) uint { p=Panel{Handler{helper.leaf}}; p.h.cb(x) }
 relay(x uint) uint { f=helper.leaf; f(x) }
 apply(f fn(uint) uint) uint: f(1)
 identity<T>(x T) T: x
@@ -22,25 +25,31 @@ test "same": assert(false)
 test "same": assert(relay(identity(3))==4)
 test "known":
  cb=move || { identity(1) }
- assert(helper.leaf(1)==2)
+ assert(route(1)==2)
 test "callback": assert(apply(leaf)==3)
 test "local": assert(leaf(1)==3)
 """)
 
-    def selected(name, *args, status=0):
+    def selected(name, *args, status=0, source=app.name):
         p = subprocess.run([qq, "test", "--json", "-t", "interp", "--affected", name, *args, app.name],
                            cwd=wd, capture_output=True, env=dict(os.environ, QQ_STD=str(ROOT / "std")), timeout=10)
         assert p.returncode == status, (name, p)
         obj = json.loads(p.stdout)
         assert obj["failed"] == status and len(obj.get("cases", [])) == obj["total"], obj
+        assert all(Path(c["file"]).name == source for c in obj.get("cases", [])), obj
         return [c["name"] for c in obj.get("cases", [])]
 
     assert selected("helper.leaf") == ["same", "known", "callback"]
     assert selected("app.leaf") == ["callback", "local"]
     assert selected("identity") == ["same", "known", "callback"]
     assert selected("helper.leaf", "-k", "o") == ["known"]  # -k alone would also select "local".
-    for name in ("leaf", "missing"):
-        assert selected(name, status=1) == ["<affected>"]
+    assert selected("leaf", status=1) == ["<affected>"]
+    assert selected("missing", "-k", "no-match", status=1) == ["<affected>"]
+
+    # No root tests. Follow the imported caller, leaving helper's unrelated failing test out.
+    (wd / "via.qq").write_text('import helper\nrelay() uint: helper.leaf(0)\ntest "imported": assert(relay()==1)\n')
+    app.write_text("import via\nmain() uint: via.relay()\n")
+    assert selected("helper.leaf", source="via.qq") == ["imported"]
 
     app.write_text("""import std/vec
 seed() uint: 7

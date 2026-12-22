@@ -1,7 +1,8 @@
+import std/mem
+
 // The pending costs lie between the current cost and current + 9.
 distances(grid bytes,stride uint) Vec<word> uses alloc:
- cost=vec.new<word>()
- cost.grow_fill(grid.len,0xffff_ffff)
+ cost=vec.filled<word>(grid.len,0xffff_ffff)
  buckets Vec<uint>[10]
  start=stride+1
  cost[start]=0
@@ -39,8 +40,6 @@ main() int uses io alloc:
   dst=(y+1)*stride+1
   _=bytes.copy_slice(grid[dst..dst+width],data[src..src+width])
  cost=distances(grid[..],stride)
- output=bytes.writer_with_cap(width*height*4)
- for y..height:
-  row=(y+1)*stride+1
-  for value in cost[row..row+width]: output.u32_le(value)
- if io.write_all_fd(1,output.as_str()): 0 else: 1
+ // Pack rows in place. Every destination starts before its source.
+ for y..height: mem.copy_within(cost[..],y*width,(y+1)*stride+1,width)
+ if io.write_all_fd(1,bytes.u32_le_view(cost[..width*height])): 0 else: 1

@@ -326,9 +326,7 @@ impl Parser<'_> {
 
     fn parse_primary_inner(&mut self) -> ExprId {
         let start = self.cur().span;
-        if !self.in_list_item && matches!(&self.cur().kind, TokKind::Ident(s) if s == "move")
-            && self.peek(1).kind == TokKind::OrOr && self.peek(2).kind == TokKind::LBrace
-        {
+        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "move") && self.move_header() {
             self.bump();
             return self.parse_lambda(start, true);
         }
@@ -433,6 +431,23 @@ impl Parser<'_> {
         if shorthand && fields.is_empty() { self.diags.error("E018", start, "expected a field after '='"); }
         self.expect(&TokKind::RBrace, "`}`");
         self.expr(Expr::StructLit { ty, fields }, start)
+    }
+
+    // Require the full braced header. In a call, `move | x y | z` can be two arguments.
+    fn move_header(&self) -> bool {
+        if self.peek(1).kind == TokKind::OrOr { return !self.in_list_item && self.peek(2).kind == TokKind::LBrace; }
+        if self.peek(1).kind != TokKind::Pipe { return false; }
+        let mut i = 2;
+        while matches!(self.peek(i).kind, TokKind::Ident(_)) {
+            i += 1;
+            if self.peek(i).kind == TokKind::Comma { i += 1; continue; } // grouped names
+            if self.peek(i).kind == TokKind::Colon { i += 1; }
+            if !matches!(self.peek(i).kind, TokKind::Ident(_)) { return false; }
+            i += 1;
+            if self.peek(i).kind == TokKind::Comma { i += 1; }
+            if self.peek(i).kind == TokKind::Pipe { return self.peek(i + 1).kind == TokKind::LBrace; }
+        }
+        false
     }
 
     fn parse_lambda(&mut self, start: Span, move_captures: bool) -> ExprId {

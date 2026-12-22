@@ -77,11 +77,16 @@ impl Checker<'_> {
                 return;
             }
             if matches!(self.types.get(from), Ty::Struct(_)) {
-                let d = self.types.display(from);
+                let d = self.diagnostic_type(from);
                 self.diags.error("E116", span, format!("cannot coerce '{d}' to interface '{}' (pass '*{d}')", self.types.display(to_in)));
                 return;
             }
         }
-        self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
+        if self.is_owned_closure(to) && self.is_owned_closure(from) {
+            self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
+        } else {
+            self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'",
+                self.diagnostic_type(to), self.diagnostic_type(from)));
+        }
     }
 }

@@ -398,6 +398,7 @@ def main(argv: list[str]) -> int:
             ("tool:fmt", ["fmt", "rich.qq"], 0),
             ("tool:check-json-ok", ["check", "--json", "mm.qq"], 0),
             ("tool:check-json-err", ["check", "--json", "err.qq"], 1),
+            ("tool:safety-json", ["safety", "--json", "rich.qq"], 0),
         ):
             rows.append(compare_stdout(lbl, [qq, *targs], [qq, *targs], da, db, ea, eb, expect_rc=erc))
 

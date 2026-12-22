@@ -17,8 +17,13 @@ impl Checker<'_> {
         self.check_extern_contracts(arena, ctx, true);
         let mut i = 0;
         while i < self.fn_bodies.len() {
+            let mark = self.diags.items.len();
             self.check_fn(arena, ctx, i, true);
             self.flush_pending_mono(arena);
+            if !self.flush_iter_desugars(arena).is_empty() {
+                self.diags.items.truncate(mark);
+                continue;
+            }
             i += 1;
         }
     }
@@ -98,7 +103,7 @@ impl Checker<'_> {
 
         (self.fn_bodies[bi].2, self.fn_bodies[bi].3, self.fn_bodies[bi].4) = (reqs, ens, body);
         self.mono_depth = prev_mono;
-        self.set_fn_effects(fi, ctx.used_effects, ctx.drop_effects);
+        self.set_fn_effects(fi, ctx.used_effects, ctx.type_effects);
         (self.fns[fi].has_trust, self.fns[fi].has_arena_trust, self.fns[fi].trust_blocks) = (ctx.trust_blocks > 0, ctx.has_arena_trust, ctx.trust_blocks);
         self.fns[fi].sole_write = ctx.sole_write;
         let mut changed = self.fns[fi].ret != old_ret;
@@ -162,7 +167,7 @@ impl Checker<'_> {
     }
 
     // Check breaks during the normal walk, including guards and expressions.
-    fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, filter: Option<ExprId>, invs: &[ExprId], body: &[StmtId]) -> bool {
+    pub(super) fn check_loop_body(&mut self, arena: &Arena, ctx: &mut FnCtx, filter: Option<ExprId>, invs: &[ExprId], body: &[StmtId]) -> bool {
         for &e in filter.iter().chain(invs) { self.check_cond(arena, ctx, e, None, None); }
         let outer = std::mem::take(&mut self.loop_break);
         ctx.loop_depth += 1;
@@ -252,20 +257,7 @@ impl Checker<'_> {
                 if ctx.report { self.stmt_var_ty.insert(sid, self.types.u64_); }
                 self.check_loop_body(arena, ctx, *filter, invs, body);
             }
-            Stmt::ForIter { idx_var, var, iter, filter, invs, body } => {
-                let before = self.diags.items.len();
-                let it = self.check_expr(arena, ctx, *iter, None);
-                let elem = self.vec_buf_elem(it).map(|x| x.2).or_else(|| self.types.elem_ty(it).filter(|_| !matches!(self.types.get(it), Ty::Ptr { .. })));
-                if ctx.report && elem.is_none() && it != self.types.error && self.diags.items.len() == before {
-                    self.diags.error("E116", arena.get_expr(*iter).1, format!("cannot iterate over value of type '{}'", self.types.display(it)));
-                }
-                let et = elem.unwrap_or_else(|| self.failed_projection(ctx, it));
-                ctx.push_scope();
-                if let Some(iv) = idx_var { ctx.bind(iv, self.types.u64_, BindingKind::Loop { fits_int: false }); }
-                ctx.bind(var, et, BindingKind::Loop { fits_int: false });
-                if ctx.report { self.stmt_var_ty.insert(sid, et); }
-                self.check_loop_body(arena, ctx, *filter, invs, body);
-            }
+            Stmt::ForIter { .. } => self.check_for_iter(arena, ctx, sid, span),
             Stmt::Match { scrut, arms } => return self.check_match(arena, ctx, *scrut, arms, tail_exp, false),
             Stmt::Trust { is_arena, body } => return self.check_trust_block(arena, ctx, *is_arena, body, tail_exp),
             Stmt::Defer(body) => {
@@ -278,6 +270,7 @@ impl Checker<'_> {
             }
             Stmt::With(e) => {
                 let et = self.check_expr(arena, ctx, *e, None);
+                self.retire_local_fn(arena, ctx, *e);
                 if let Some((s, _)) = self.types.source_record(et) {
                     let key = format!("__with_{}_{}", s.0, sid.0);
                     ctx.define(&key, et);
@@ -302,7 +295,7 @@ impl Checker<'_> {
                     self.apply_close(ctx, cf, span, false);
                 }
             }
-            Stmt::Unpack { names, value } => self.check_unpack(arena, ctx, names, *value, span),
+            Stmt::Unpack { names, value, shadow } => self.check_unpack(arena, ctx, names, *value, *shadow, span),
         }
         self.types.void
     }
@@ -327,7 +320,7 @@ impl Checker<'_> {
                 if ctx.report { self.expr_res.insert(target, self.implicit_to_res(ctx, im)); }
                 Some(t)
             } else if let Some(&gid) = self.global_map[ctx.module].get(name) {
-                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                ctx.used_effects = ctx.used_effects.union(Effects::STATE);
                 if ctx.report { self.expr_res.insert(target, ExprRes::Global(gid)); }
                 Some(self.globals[gid.0 as usize].ty)
             } else if self.consts[ctx.module].contains_key(name) {
@@ -397,43 +390,6 @@ impl Checker<'_> {
     pub(super) fn check_value_block(&mut self, arena: &Arena, id: ExprId, ty: TyId) {
         if !self.expr_exits(arena, id, true) && self.zero_closes(ty, &mut Vec::new()) {
             self.diags.error("E116", arena.get_expr(id).1, "owning expression must yield a value on all paths");
-        }
-    }
-
-    pub(super) fn check_if(&mut self, arena: &Arena, ctx: &mut FnCtx, p: &IfParts<'_>, tail_exp: Option<TyId>, stmt_id: Option<StmtId>) -> TyId {
-        let ct = self.check_cond(arena, ctx, p.cond, p.cond_bind.as_deref(), tail_exp);
-        ctx.push_scope();
-        if let Some(bn) = p.cond_bind {
-            let bt = self.types.unwrap_opt(ct).unwrap_or(ct);
-            ctx.define(bn, bt);
-            if ctx.report && let Some(sid) = stmt_id { self.stmt_var_ty.insert(sid, bt); }
-        }
-        let req_c = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
-        let strict_void = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void);
-        let mut res = self.check_block(arena, ctx, p.then_body, tail_exp);
-        let mut res_ca = self.block_has_const_arr(arena, p.then_body);
-        let mut res_div = res == self.types.void && self.stmts_diverge(arena, p.then_body);
-        ctx.pop_scope();
-        for (eb, ec, ebody) in p.elifs {
-            let ect = self.check_cond(arena, ctx, *ec, eb.as_deref(), None);
-            ctx.push_scope();
-            if let Some(bn) = eb { ctx.define(bn, self.types.unwrap_opt(ect).unwrap_or(ect)); }
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
-            let et = self.check_block(arena, ctx, ebody, exp);
-            ctx.pop_scope();
-            (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), et, ebody, req_c, strict_void, arena.get_expr(*ec).1);
-        }
-        if p.else_body.is_empty() {
-            if ctx.report && stmt_id.is_none() && self.check_nonnull_ty(res) {
-                self.diags.error("E116", arena.get_expr(p.cond).1, format!("'if' expression of non-null type '{}' requires an 'else' branch", self.types.display(res)));
-            }
-            self.types.void
-        } else {
-            ctx.push_scope();
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
-            let et = self.check_block(arena, ctx, p.else_body, exp);
-            ctx.pop_scope();
-            self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0
         }
     }
 

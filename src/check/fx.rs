@@ -1,6 +1,6 @@
 use super::collect::Checker;
 use super::{Builtin, ExprRes};
-use crate::ast::{Arena, EnumVariant, Expr, ExprId, FieldDecl, StmtId};
+use crate::ast::{Arena, Decl, EnumVariant, Expr, ExprId, FieldDecl, StmtId, TypeExpr};
 use crate::mir::RuntimeFn;
 use crate::span::Span;
 use crate::types::{Effects, EnumId, ErrSet, FnId, StructId, Ty, TyId};
@@ -117,7 +117,7 @@ pub(super) struct FnCtx {
     pub withs: Vec<(String, StructId)>,
     pub type_subst: FxMap<String, TyId>,
     pub used_effects: Effects,
-    pub drop_effects: Effects,
+    pub type_effects: Effects,
     pub raised_errs: ErrSet,
     pub inferred_ret: Option<TyId>,
     pub inferred_ret_ca: bool,
@@ -149,7 +149,7 @@ impl FnCtx {
         self.tail_mode = MODE_VAL;
         self.scopes.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
-        (self.used_effects, self.drop_effects) = (Effects::EMPTY, Effects::EMPTY);
+        (self.used_effects, self.type_effects) = (Effects::EMPTY, Effects::EMPTY);
         if !self.raised_errs.is_empty() { self.raised_errs.clear(); }
         (self.trust_blocks, self.has_arena_trust, self.sole_write) = (0, false, false);
         (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern) = (None, false, 0, false, false, false, false, false);
@@ -202,10 +202,23 @@ impl Checker<'_> {
     }
 
     #[inline]
+    pub(super) fn module_value(&self, mi: usize, name: &str) -> bool {
+        self.has_non_fn_value(mi, name)
+            || matches!(self.find_imported_mod_ro(mi, name, Self::has_non_fn_value), Ok(Some(_)))
+    }
+
+    // Module constants are evaluated before the global and array maps are complete.
+    pub(super) fn declared_value(&self, mi: usize, name: &str) -> bool {
+        let has = |ck: &Self, m: usize, n: &str| ck.modules[m].decls.iter().any(|d| {
+            matches!(d, Decl::Const { name, .. } | Decl::Global { name, .. } if name == n)
+        });
+        has(self, mi, name) || !matches!(self.find_imported_mod_ro(mi, name, has), Ok(None))
+    }
+
+    #[inline]
     pub(super) fn is_value_ident(&self, ctx: &FnCtx, name: &str) -> bool {
         ctx.lookup(name).is_some() || ctx.lookup_capture(name).is_some() || self.lookup_implicit_field(ctx, name).is_some()
-            || self.has_non_fn_value(ctx.module, name)
-            || matches!(self.find_imported_mod_ro(ctx.module, name, Self::has_non_fn_value), Ok(Some(_)))
+            || self.module_value(ctx.module, name)
     }
 
     #[inline]
@@ -224,6 +237,25 @@ impl Checker<'_> {
             (en.module == module).then(|| en.variant_index(vname).map(|i| (EnumId(ei as u32), i))).flatten()
         })
     }
+
+    // Dereferences and tuple literals also spell types when every operand names a type.
+    pub(super) fn compound_type_node(
+        &mut self, arena: &Arena, id: ExprId, resolve: impl Fn(&mut Self, ExprId) -> Option<TyId>,
+    ) -> Option<TyId> {
+        let (expr, span) = arena.get_expr(id);
+        match expr {
+            Expr::Deref(inner) => {
+                let ty = resolve(self, *inner)?;
+                Some(self.types.ptr(false, ty))
+            }
+            Expr::StructLit { ty: Some(TypeExpr::Tuple(marker)), fields } if marker.is_empty() && fields.len() > 1 => {
+                let elems = fields.iter().map(|f| resolve(self, f.value)).collect::<Option<Vec<_>>>()?;
+                Some(self.intern_tuple(&elems, span))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn resolve_type_expr_node(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
@@ -232,14 +264,19 @@ impl Checker<'_> {
                 ctx.type_subst.get(n).copied().or_else(|| self.resolve_unqual_type(ctx.module, n, span, ctx.report).unwrap_or(Some(self.types.error)))
             }
             Expr::Field { base, name } => {
-                let Expr::Ident(n) = arena.get_expr(*base).0 else { return None };
-                let tmi = self.lookup_module(ctx.module, n)?;
+                let Expr::Ident(m) = arena.get_expr(*base).0 else { return None };
+                let tmi = self.lookup_module(ctx.module, m)?;
                 let ty = self.lookup_user_type(tmi, name)?;
                 self.check_privacy(ctx.module, tmi, name, span, ctx.report);
                 Some(ty)
             }
             Expr::GenericRef { base, type_args } => self.resolve_generic_type_node(arena, ctx, *base, type_args, span),
-            _ => None,
+            _ => self.compound_type_node(arena, id, |ck, child| {
+                // A specialized function in a value tuple is not a generic type.
+                if matches!(arena.get_expr(child).0, Expr::GenericRef { .. })
+                    && !ck.is_const_type_node(arena, ctx.module, child, &ctx.type_subst) { return None; }
+                ck.resolve_type_expr_node(arena, ctx, child)
+            }),
         }
     }
 

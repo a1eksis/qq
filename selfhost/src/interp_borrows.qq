@@ -258,17 +258,17 @@ after_cast(vm *Vm, val, fr, to, prov uint) uint uses alloc mem:
  sm = vm.sm; a = sm.tys[fr]; b = sm.tys[to]
  if a.kind == K_PTR && b.kind == K_INT { on_expose(vm, prov); return 0 }
  if a.kind == K_INT && b.kind == K_PTR:
-  if b.flag: return retag_const(vm, val, 0, sm.ty_size(b.a))
+  if b.flag && !safety_flags.has_interior_mut(sm, b.a): return retag_const(vm, val, 0, sm.ty_size(b.a))
   return 0
  if a.kind == K_PTR && b.kind == K_PTR:
-  if b.flag && !a.flag: return retag_const(vm, val, prov, sm.ty_size(b.a))
+  if b.flag && !a.flag && !safety_flags.has_interior_mut(sm, b.a): return retag_const(vm, val, prov, sm.ty_size(b.a))
   return prov
  0
 
 retag_slice(vm *Vm, ptr, ln, esz, ty, prov uint) uint uses alloc mem:
  if vm.borrows == 0 || ptr == 0: return 0
  t = vm.sm.tys[ty]
- if t.kind == K_STR || (t.kind == K_SLICE && t.flag):
+ if t.kind == K_STR || (t.kind == K_SLICE && t.flag && !safety_flags.has_interior_mut(vm.sm, t.a)):
   blen = if esz > 0 && ln <= MEM_SIZE / esz: ln * esz else: 0
   return retag_const(vm, ptr, prov, blen)
  prov
@@ -327,7 +327,7 @@ on_addrof(vm *Vm, target_eid, addr, ptr_ty, cur_prov uint) uint uses alloc mem:
    rsz = sm.ty_size(sm.einfo[target_eid].ty)
    if rsz == 0: rsz = 1
    pv = _ensure_stack_alloc(bs, vm.tid, addr, addr + rsz)
- if ptr_ty != NO && sm.is_const_ptr(ptr_ty):
+ if ptr_ty != NO && sm.is_const_ptr(ptr_ty) && !safety_flags.has_interior_mut(sm, sm.tys[ptr_ty].a):
   return retag_const(vm, addr, pv, sm.ty_size(sm.tys[ptr_ty].a))
  pv
 
@@ -360,13 +360,22 @@ _reg_prot(vm *Vm, bs *BorrowState, addr, blen, in_prov uint, is_const, is_str bo
  bs.ths[vm.tid].prots.push(nt)
  pack_prov(aid, nt)
 
+_reg_const_ty(vm *Vm, bs *BorrowState, addr, ty, ap, d uint) uses alloc:
+ if addr == 0 || ty == NO || d > 16: return
+ sm = vm.sm; sz = sm.ty_size(ty)
+ if sz == 0: return
+ if !safety_flags.has_interior_mut(sm, ty) { _ = _reg_prot(vm, bs, addr, sz, ap, true, false); return }
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT { if safety_flags.is_interior_mut_struct(sm, t.a) { return }; si = sm.structs[t.a]; for i..si.f_n { sf = sm.sfields[si.f_s + i]; _reg_const_ty(vm, bs, addr + sf.off, sf.ty, ap, d + 1) } }
+ elif k == K_ARRAY && t.b > 0 { esz = sm.ty_size(t.a); if esz > 0 { for i..t.b { _reg_const_ty(vm, bs, addr + i * esz, t.a, ap, d + 1) } } }
+
 enter_fn(vm *Vm, fid, self_v, self_prov, arg_s, arg_n uint) (uint, uint) uses alloc mem:
  if vm.borrows == 0: return (0, 0)
  bs = _bs(vm); sm = vm.sm; f = sm.fns[fid]
  op = bs.ths[vm.tid].prots.len; osa = bs.ths[vm.tid].sa.len
  if f.recv != NO && self_v != 0:
   rty = sm.recv_ty(f.recv); rsz = sm.ty_size(rty)
-  sp = _reg_prot(vm, bs, self_v, rsz, self_prov, false, false)
+  sp = if safety_flags.has_interior_mut(sm, rty): self_prov else: _reg_prot(vm, bs, self_v, rsz, self_prov, false, false)
   shadow_set(vm, vm.self_slot, sp)
  elif arg_n == 0 && drop_plan.is_helper(sm, fid):
   shadow_set(vm, loc_addr(vm, 0), self_prov)
@@ -374,7 +383,7 @@ enter_fn(vm *Vm, fid, self_v, self_prov, arg_s, arg_n uint) (uint, uint) uses al
   pt = sm.fparams[f.par_s + i].ty; t = sm.tys[pt]; la = loc_addr(vm, i)
   if t.kind == K_PTR:
    av = vm.astack[arg_s + i]; ap = aprov_get(vm, arg_s + i)
-   if av != 0 { np = _reg_prot(vm, bs, av, sm.ty_size(t.a), ap, t.flag, false); shadow_set(vm, la, np) }
+   if av != 0 { if t.flag && safety_flags.has_interior_mut(sm, t.a) { _reg_const_ty(vm, bs, av, t.a, ap, 0); shadow_set(vm, la, ap) } else { shadow_set(vm, la, _reg_prot(vm, bs, av, sm.ty_size(t.a), ap, t.flag, false)) } }
   elif t.kind == K_SLICE || t.kind == K_STR || t.kind == K_BYTES:
    ptr = rd_u64(vm, la); ln = rd_u64(vm, la + 8)
    if vm.flow != FL_NONE: break
@@ -382,8 +391,8 @@ enter_fn(vm *Vm, fid, self_v, self_prov, arg_s, arg_n uint) (uint, uint) uses al
     esz = sm.ty_size(sm.elem_ty(pt))
     if esz > 0 && ln <= (MEM_SIZE / esz):
      ap = shadow_get(vm, la); ic = t.kind == K_STR || t.flag
-     np = _reg_prot(vm, bs, ptr, ln * esz, ap, ic, t.kind == K_STR)
-     shadow_set(vm, la, np)
+     if t.kind == K_SLICE && t.flag && safety_flags.has_interior_mut(sm, t.a) { if !safety_flags.is_interior_mut_ty(sm, t.a) && ln <= 64 { for ei..ln: _reg_const_ty(vm, bs, ptr + ei * esz, t.a, ap, 0) } }
+     else { shadow_set(vm, la, _reg_prot(vm, bs, ptr, ln * esz, ap, ic, t.kind == K_STR)) }
  (op, osa)
 
 exit_fn(vm *Vm, op, osa uint) uses mem:
@@ -482,3 +491,6 @@ on_realloc_free_old(vm *Vm, p, del_lo, del_hi, ci uint, is_move bool) uses alloc
   aid = bs.chunk_aid[ci]; if aid != 0 && aid < bs.allocs.len: bs.allocs[aid].live = false
   bs.chunk_aid[ci] = 0
  shadow_clear(vm, del_lo, del_hi - del_lo)
+
+fstr_scratch_prov(vm *Vm, lo, sz uint) uint uses alloc mem:
+ if vm.borrows == 0: 0 else: _ensure_stack_alloc(_bs(vm), vm.tid, lo, lo + sz)

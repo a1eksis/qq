@@ -9,6 +9,22 @@ pub(super) struct BoundPlace {
 }
 
 impl Checker<'_> {
+    pub(super) fn check_struct_lit_init(&mut self, sid: StructId, ty: TyId, fields: &[LitField], span: Span, sc: &SCtx) {
+        if sc.in_trust || sc.fn_has_mem || self.vec_buf_elem(ty).is_some() { return; }
+        let si = &self.types.structs[sid.0 as usize];
+        let mut init = vec![false; si.fields.len()];
+        for (i, lf) in fields.iter().enumerate() {
+            if let Some(fnm) = &lf.name { if let Some(k) = si.field_index(fnm) { init[k] = true; } } else if i < init.len() { init[i] = true; }
+        }
+        let sname = si.name.clone();
+        let flds: Vec<(String, TyId)> = si.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
+        for (k, (fnm, fty)) in flds.into_iter().enumerate() {
+            if !init[k] && super::safety_util::has_nonnull_default(&self.types, self.mod_meta(), fty, &mut Vec::new()) {
+                self.diags.error("E133", span, format!("struct literal '{sname}' omits non-null field '{fnm}'"));
+            }
+        }
+    }
+
     // A slice borrows a named array, leaving its cleanup with the original binding.
     pub(super) fn coercion_dest(&self, id: ExprId, ty: TyId) -> Dest {
         if self.array_view(id, ty) && self.is_local_expr(id) { Dest::Read } else { Dest::Move }
@@ -60,14 +76,22 @@ impl Checker<'_> {
         (site.end > site.start).then_some(site)
     }
 
-    pub(super) fn local_root_vid(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> Option<VarId> {
+    pub(super) fn local_root_vid(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<VarId> {
+        self.place_root(arena, id, sc, false)
+    }
+
+    // A pointer to a vector names a binding, but never owns its indexed storage.
+    pub(super) fn place_root(&self, arena: &Arena, mut id: ExprId, sc: &SCtx, owned: bool) -> Option<VarId> {
         loop {
             match arena.get_expr(id).0 {
                 Expr::Ident(n) => return self.is_local_expr(id).then(|| sc.lookup(n)).flatten(),
                 Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) => id = *base,
                 Expr::Index { base, .. } => {
                     let bt = self.expr_ty[base.0 as usize];
-                    if bt != super::fx::NO_TY && (matches!(self.types.get(bt), Ty::Array { .. }) || self.vec_buf_elem(bt).is_some()) { id = *base; } else { return None; }
+                    if bt == NO_TY { return None; }
+                    if !matches!(self.types.get(bt), Ty::Array { .. })
+                        && !self.vec_buf_elem(bt).is_some_and(|(_, ptr, _)| !owned || !ptr) { return None; }
+                    id = *base;
                 }
                 Expr::AddrOf(inner) | Expr::Cast { inner, .. } => id = *inner,
                 _ => return None,

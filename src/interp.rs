@@ -386,7 +386,16 @@ impl<'a> Vm<'a> {
             FileSize => { self.require_os()?; Some(self.files.get(&(arg(0) as i64)).and_then(|f| f.metadata().ok()).filter(|m| m.is_file()).map_or(u64::MAX, |m| m.len())) }
             FileExists => { self.require_os()?; Some(u64::from(Path::new(&self.read_string(arg(0), arg(1))?).exists())) }
             RemoveFile => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::remove_file(p).is_ok()) }
-            Mkdir => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::create_dir_all(p).is_ok()) }
+            Mkdir => {
+                self.require_os()?;
+                self.path_op(arg(0), arg(1), |p| {
+                    let mut db = fs::DirBuilder::new();
+                    db.recursive(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
+                    db.create(p).is_ok()
+                })
+            }
             ChmodExec => { self.require_os()?; self.path_op(arg(0), arg(1), chmod_exec) }
             PathKind => { self.require_os()?; self.rt_path_kind(arg(0), arg(1)) }
             ReadDir => { self.require_os()?; self.rt_read_dir(arg(0), arg(1), arg(2)) }

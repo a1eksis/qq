@@ -291,17 +291,18 @@ plan_fn(g *RGen, fid uint) bool uses alloc mem:
   for di..dn { if drop_plan.is_local_drop_active(g.sm, fid, di): _nopin(g, &sc, di) }
  for i..f.par_n { pt = g.sm.fparams[f.par_s + i].ty; _rec(g, &sc, i, pt, 1); _big_call(g, &sc, pt) }
  if f.recv != NO { sc.self_s = 0; sc.self_wt = 1 }
- if f.ret_lid != NO { _rec(g, &sc, f.ret_lid, f.ret, 1); _nopin(g, &sc, f.ret_lid) }
+ if f.ret_lid != NO && g.con.has_ens(fid, f.ens_n, g.release, g.unchecked) { _rec(g, &sc, f.ret_lid, f.ret, 1); _nopin(g, &sc, f.ret_lid) }
  hs = has_sret(g.sm, f.ret); if hs: _big_call(g, &sc, f.ret)
  if !g.a.rv64 && is_i64(g.sm, f.ret): sc.has_i64 = true
- if !g.release { for i..f.req_n { _scan_e(g, &sc, g.sm.ctx.ids[f.req_s + i], 0) }; if f.ens_n > 0: sc.has_cl = true }
+ if g.con.has_req(fid, f.req_n, g.release, g.unchecked) { for i..f.req_n { if g.con.need_req(fid, i, g.release, g.unchecked): _scan_e(g, &sc, g.sm.ctx.ids[f.req_s + i], 0) } }
+ if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): sc.has_cl = true
  // Both emitters zero a large return slot before evaluating the tail expression.
  prefix = if hs && f.body_n>0: f.body_n-1 else: f.body_n
  _scan_stmts(g, &sc, f.body_s, prefix, 0)
  if prefix<f.body_n:
   _big_call(g, &sc, f.ret)
   _scan_stmts(g, &sc, f.body_s+prefix, 1, 0)
- if !g.release { sc.pt++; for i..f.ens_n: _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) }
+ if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked) { sc.pt++; for i..f.ens_n { if g.con.need_ens(fid, i, g.release, g.unchecked): _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) } }
  for i..g.loc_ty.len:
   g.loc_reg.push(0); ty = g.loc_ty[i]
   if g.loc_nopin[i] == 0 && (!is_scalar(g.sm, ty) || g.sm.ty_size(ty) == 0 || (!g.a.rv64 && is_i64(g.sm, ty))): g.loc_nopin[i] = 2

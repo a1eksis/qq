@@ -1,12 +1,12 @@
 /// Memory-safety analysis driver: E122, E123, E130, E131, E132, E133, E134, E135, and frame-size E117.
 
 import ast.*; import safety_borrow.*; import safety_state.*
-check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownership.Flows = none, verify bool=false) uses alloc mem io:
+check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownership.Flows = none, verify bool=false, sum_out ?*safety_sum.SafetySum = none) bool uses alloc mem io:
  sm=fc.sm; has_chan=safety_util.init_ty_flags(sm)
- sum=safety_flow.compute_summaries_cg(fc,from)
- if out=flows: ownership.capture(&sum,out)
- sp=pool.pool_new(); scratch=own_new()
- sc=new_sctx(fc,&sum,&sp,&scratch); st=state_new(0)
+ sum=safety_flow.compute_summaries_cg(fc, from)
+ if out=sum_out: safety_flow.capture_sum(&sum,out)
+ if out=flows: if sm.ctx.errs==0: ownership.capture(&sum,out)
+ sp=pool.pool_new(); scratch=own_new(); sc=new_sctx(fc,&sum,&sp,&scratch); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
   g = sm.globals[gi]
   if g.val == NO && safety_util.has_nonnull_default0(sm, g.ty):
@@ -15,49 +15,48 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownershi
   if g.val == NO && safety_chk.has_no_empty_std(sm, g.module, g.ty, 0):
    msg = f"uninitialized global '{g.name}' contains resource handle '{sm.fmt_ty(g.ty)}'"
    err_code(sm.ctx, "E105", g.file, g.line, g.col, sm.ctx.sp.take(&msg))
-  skip_g = !has_chan || safety_util.is_sync_mod(sm.ctx, g.module) || lambda.is_par_mod(sm.ctx, g.module)
+  skip_g = !has_chan || safety_util.is_sync_mod(sm.ctx, g.module) || lambda.is_par_mod(sm.ctx, g.module) || safety_flags.is_cell_mod(sm.ctx, g.module)
   if g.val != NO || !skip_g:
    safety_defer.reset_sctx(&sc, 0, NO, NO, false, false, skip_g, fc.warn_leaks); sc.has_rd = false
    if !skip_g: check_chan_send(&sc, g.ty, g.file, g.line, g.col)
    if g.val != NO { safety_defer.state_reset_n(&st, 0); _=safety_expr.safety_expr(&sc, g.val, &st, drop_live.DEST_MOVE) }
- for fi in from..to:
-  if drop_plan.is_helper(sm, fi): continue
-  fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_cn = fp.cap_n; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
-  esc_ret = safety_util.is_escape_ty0(sm, f_ret); fn_mem = (f_deff & tys.EFF_MEM) != 0
-  skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod)
-  has_r = f_recv != NO; nloc = f_nloc + (if has_r: 1 else: 0) + f_cn; svid = if has_r: f_nloc else: NO
-  safety_defer.reset_sctx(&sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, fc.warn_leaks); sc.has_rd = false
-  sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
-  drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(&st, nloc); fe = 0
-  if has_r: sc.is_param[svid] = 2
-  for pi..f_pn:
-   pty = sm.fparams[f_ps + pi].ty
-   if pi < nloc:
-    is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0
-    sc.is_param[pi] = if is_ref: 2 else: 1
-    if is_ref && (sm.tys[pty].kind in tys.K_BYTES,tys.K_SLICE):
-     table=sm.tys[pty].kind==tys.K_SLICE && safety_field.copied_row(sm,sm.tys[pty].a) && safety_util.is_escape_ty0(sm,sm.tys[pty].a)
-     state_add_borrow(&st,pi,SLICE_PARAM|pi|(if table: ROW_TABLE else: 0))
-    elem=sm.vec_buf_elem(pty)
-    if is_ref && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
-    if is_ref: patterns.track_param(&sc, &st, pi, pty)
-    safety_index.note_const_view(&sc, pi, pty)
-    if is_ref && (pi>=64 || ((sum.rebound[fi]>>pi)&1)!=0) && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(&st,pi)
-    drop_live.reg_elig(&sc, &st, pi, pty, f_fi, f_ln, f_col, true, false)
-   if !skip_s: check_chan_send(&sc, pty, f_fi, f_ln, f_col)
-  if !skip_s: check_chan_send(&sc, f_ret, f_fi, f_ln, f_col)
-  _=safety_block(&sc, f_bs, f_bn, &st, if f_ret == tys.T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
-  if !verify: drop_live.commit_fn(&sc.dl, sm, fi, &fe)
-  if fe > safety_util.MAX_TY_BYTES:
-   msg = trust { pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") }
-   err_code(sm.ctx, "E117", f_fi, f_ln, f_col, msg)
+ for fi in from..to: safety_one(&sc, &st, has_chan, fi, verify)
+ has_chan
+
+safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc mem io:
+ sm = sc.sm; sum = sc.sum; if drop_plan.is_helper(sm, fi): return
+ fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_cn = fp.cap_n; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
+ esc_ret = safety_util.is_escape_ty0(sm, f_ret); fn_mem = (f_deff & tys.EFF_MEM) != 0
+ skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod) || safety_flags.is_cell_mod(sm.ctx, f_mod)
+ has_r = f_recv != NO; nloc = f_nloc + (if has_r: 1 else: 0) + f_cn; svid = if has_r: f_nloc else: NO
+ safety_defer.reset_sctx(sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, sc.fc.warn_leaks); sc.has_rd = false
+ sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
+ drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(st, nloc); fe = 0
+ if has_r: sc.is_param[svid] = 2
+ for pi..f_pn:
+  pty = sm.fparams[f_ps + pi].ty
+  if pi < nloc:
+   is_ref = pty < sm.ty_flags.len && (sm.ty_flags[pty] & 9) != 0; sc.is_param[pi] = if is_ref: 2 else: 1
+   if is_ref && (sm.tys[pty].kind in tys.K_BYTES,tys.K_SLICE):
+    table=sm.tys[pty].kind==tys.K_SLICE && safety_field.copied_row(sm,sm.tys[pty].a) && safety_util.is_escape_ty0(sm,sm.tys[pty].a)
+    state_add_borrow(st,pi,SLICE_PARAM|pi|(if table: ROW_TABLE else: 0))
+   elem=sm.vec_buf_elem(pty); if is_ref && elem!=NO && safety_arena.has_ext_mut_ptr0(sm,elem): st.flags[pi]|=FL_STORED
+   if is_ref: patterns.track_param(sc, st, pi, pty)
+   safety_index.note_const_view(sc, pi, pty)
+   if is_ref && (pi>=64 || ((sum.rebound[fi]>>pi)&1)!=0) && sm.is_ptr(pty) && sm.struct_of(pty)!=NO: safety_pointer.seed_param(st,pi)
+   drop_live.reg_elig(sc, st, pi, pty, f_fi, f_ln, f_col, true, false)
+  if !skip_s: check_chan_send(sc, pty, f_fi, f_ln, f_col)
+ if !skip_s: check_chan_send(sc, f_ret, f_fi, f_ln, f_col)
+ _=safety_block(sc, f_bs, f_bn, st, if f_ret == tys.T_VOID: drop_live.DEST_STMT else: drop_live.DEST_RET, &fe, 0)
+ if !verify: drop_live.commit_fn(&sc.dl, sm, fi, &fe)
+ if fe > safety_util.MAX_TY_BYTES:
+  err_code(sm.ctx, "E117", f_fi, f_ln, f_col, trust { pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") })
 
 // Only cleanup through a borrowed input can change a caller's close set.
-verify_cleanup_inputs(fc *chk.FnCtx, flows ?*ownership.Flows) uses alloc mem io:
- if fc.sm.ctx.errs!=0 || fc.sm.drops.fn_cfs.len==0: return
- if out=flows: out.clear()
- fc.warn_leaks=false
- check_safety_cg(fc,0,fc.sm.fns.len,true,flows,true)
+verify_cleanup_inputs(fc *chk.FnCtx, flows ?*ownership.Flows, sum_out ?*safety_sum.SafetySum = none) uses alloc mem io:
+ if fc.sm.drops.fn_cfs.len==0: return
+ if fc.sm.ctx.errs!=0 { if out=flows: ownership.refresh_cleanup(fc,out); return }
+ if out=flows { out.clear() }; fc.warn_leaks=false; _=check_safety_cg(fc,0,fc.sm.fns.len,true,flows,true,sum_out)
 
 safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind
@@ -113,7 +112,7 @@ consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
   emit_e123(sc, id, fi, ln, col, sm.ctx.sp.take(&msg))
  elif (k == EK_IDENT && (rk == tys.RK_SELF_FIELD || rk == tys.RK_WITH_FIELD)) || (k == EK_FIELD && rk != tys.RK_ENUM_VAL): emit_e123(sc, id, fi, ln, col, "cannot move owning field out of struct; borrow with '&' instead")
  elif k == EK_INDEX || k == EK_DEREF: emit_e123(sc, id, fi, ln, col, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead")
- elif k == EK_CAST { eb = ex.b; if sc.sum.is_owning_expr(sm, eb): consume_place(sc, eb, st) }
+ elif k == EK_CAST { eb = ex.b; if sc.sum.is_move_expr(sm, eb): consume_place(sc, eb, st) }
 
 close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str, key uint, skip uint=NO) uses alloc mem io:
  if owned_safety.close_captured(sc, vid, cid, fi, ln, col): return
@@ -276,7 +275,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   elif sb == GK_BREAK || sb == GK_CONT { gs = safety_defer.state_take_clone(sc, st); safety_defer.loop_jump(sc, sb == GK_BREAK, &gs, fe); safety_defer.state_put(sc, gs) }
  elif k == SK_MATCH: return safety_match(sc, sa, sb, sc_, st, dest, fe)
  elif k == SK_WHILE:
-  vid = if sfl: si.var_id else: NO; wty = if sfl: si.var_ty else: NO; cc = sfl && sc.sum.is_owning_ty(sm, wty)
+  vid = if sfl: si.var_id else: NO; wty = if sfl: si.var_ty else: NO; cc = sfl && sc.sum.is_move_ty(sm, wty)
   v0o = own_new(); safety_loop.analyze(sc, sa, vid, NO, false, false, &v0o, cc, NO, se, sf, sb, sc_, st, fe, sid, wty, fi, ln, col)
  elif k == SK_FOR_RANGE:
   vid = si.var_id; flt = s0.filter
@@ -287,7 +286,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   ipa = is_param_alias_expr(sc, st, sa)
   ie = safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ)
   safety_index.check_const_for(sc, sa, vt, fi, ln, col)
-  if sc.sum.is_owning_ty(sm, vt) { emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead") }
+  if sc.sum.is_move_ty(sm, vt) { emit_e123(sc, sa, fi, ln, col, "cannot move owning element out of iterator in 'for'; index with '&' instead") }
   im = sc.iter_own.len
   iown=safety_loop.element_owners(sc,sa,vt,st)
   safety_index.note_const_view(sc, vid, vt)
@@ -310,7 +309,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  indirect=if tek==EK_IDENT: NO else: safety_util.indirect_target(sm,sa)
  if indirect==EK_INDEX: _=safety_expr.safety_expr(sc,sa,st,drop_live.DEST_PLACE)
  // Pure reads need no reservation. An owning name can move even without a call.
- if indirect!=NO && (vk>EK_IDENT || (vk==EK_IDENT && sc.sum.is_owning_expr(sm,sc_))):
+ if indirect!=NO && (vk>EK_IDENT || (vk==EK_IDENT && sc.sum.is_move_expr(sm,sc_))):
   safety_index.reserve_index(sc,st,sa,if tek==EK_INDEX: ctx.exprs[sa].a else: sa)
  is_set = sb == AO_SET; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
@@ -376,7 +375,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
 
 _bind_if(sc *SCtx, dst *State, src *State, cond, vid, vty uint, bk byte, bkey uint, ce, cpa bool) uses alloc mem io:
  safety_loop.mark_born(sc, vid); cown = expr_owners(sc, cond, src)
- take = patterns.bind_cond(sc,dst,cond,vid,sc.sum.is_owning_ty(sc.sm,vty),ce,cpa,bk,bkey,&cown)
+ take = patterns.bind_cond(sc,dst,cond,vid,sc.sum.is_move_ty(sc.sm,vty),ce,cpa,bk,bkey,&cown)
  safety_index.note_const_view(sc, vid, vty)
  if take:
   cx = &sc.sm.ctx.exprs[cond]

@@ -63,9 +63,10 @@ def check(qq, qqc, wd):
         src.write_text("struct R: n uint\nf() R: {n=7}\n")
         result = run(*preview, exe=exe)
         assert result["ok"] and not result.get("edits"), result
-        src.write_text("f(): _=1; _=2\n")
+        src.write_text("f() uint: a=1; a+2\ng() uint: b=1; b+3\n")
         result = run(*preview, status=1, exe=exe)
-        assert result["errors"][0]["code"] == "E017" and not result.get("edits"), result
+        assert [(e["code"], e["line"]) for e in result["errors"]] == [("E017", 1), ("E017", 2)], result
+        assert not result.get("edits"), result
         for decl in ("f(x=1,y uint): _=y", "f(x uint,y uint=x): _=y"):
             src.write_text(decl + "\n")
             err, = run("check", "--json", src.name, status=1, exe=exe)["errors"]

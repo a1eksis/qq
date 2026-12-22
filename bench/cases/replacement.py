@@ -6,10 +6,10 @@ _BASE = _TRACE + """struct Pair: a,b Leaf
 struct Box: pad Leaf, inner Pair
 """
 
-_INDEX = _TRACE + """index(ok bool) uint!bad uses mem { record(9); ok else bad; 1 }
-value(ok bool) uint!bad uses mem { record(7); ok else bad; 4 }
-consume(y Leaf) uint uses mem: y.n
-close(p *Leaf) uint uses mem { p.close(); 1 }
+_INDEX = _TRACE + """index(ok bool) uint!bad uses state { record(9); ok else bad; 1 }
+value(ok bool) uint!bad uses state { record(7); ok else bad; 4 }
+consume(y Leaf) uint uses state: y.n
+close(p *Leaf) uint uses state { p.close(); 1 }
 """
 
 # Fresh owners at 64, 65 and 129. Replace at 128 before dropping the first and last slots.
@@ -21,10 +21,10 @@ _WIDE_UNPACK = (
 
 CASES = [
     Case(
-        "replacement_drop_generic", "temporal", "run", "pass", _TRACE + """set<T>(p *?T, x ?T) uses mem:
+        "replacement_drop_generic", "temporal", "run", "pass", _TRACE + """set<T>(p *?T, x ?T) uses state:
  drop_val(p)
  *p=x
-main() uses mem:
+main() uses state:
  if true:
   v ?Leaf=Leaf{1}
   set(&v,Leaf{2})
@@ -35,19 +35,19 @@ main() uses mem:
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
-        "replacement_drop_conditional", "temporal", "check", "err:E123", _TRACE + """set(p *?Leaf, c bool) uses mem:
+        "replacement_drop_conditional", "temporal", "check", "err:E123", _TRACE + """set(p *?Leaf, c bool) uses state:
  if c: drop_val(p)
  *p=Leaf{2}
 """, selfhost_strict=True,
     ),
     Case(
         "tuple_unpack_wide_cleanup", "temporal", "run", "pass",
-        _TRACE + """run() uses mem:
+        _TRACE + """run() uses state:
  old=Leaf{1}
  small byte=255
  n uint=8192
 """ + _WIDE_UNPACK + """ assert(n==255 && trace==167)
-main() uses mem:
+main() uses state:
  run()
  assert(trace==1675324 && count==7)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
@@ -57,15 +57,15 @@ main() uses mem:
         _INDEX + """struct Item: x Leaf
 struct Cell: v ?uint
 struct Slot: y ?Leaf
-check(want uint) uses mem { assert(trace==want); trace=0 }
-replace(i,v bool) !bad uses mem:
+check(want uint) uses state { assert(trace==want); trace=0 }
+replace(i,v bool) !bad uses state:
  a=[Leaf{1},Leaf{2}]; a[index(i)?]=Leaf{value(v)?}
-move(ok bool) !bad uses mem:
+move(ok bool) !bad uses state:
  a=[Item{Leaf{1}},Item{Leaf{2}}]; y=Leaf{3}
  a[index(ok)?].x=y
-put(p *Leaf,ok bool) !bad uses mem:
+put(p *Leaf,ok bool) !bad uses state:
  a=[1,2]; a[close(p)]=value(ok)?
-run() !bad uses mem:
+run() !bad uses state:
  a=[1,2]; a[index(true)?]+=value(true)?
  record(a[1]); check(976)
  b=[Cell{},Cell{}]
@@ -83,7 +83,7 @@ run() !bad uses mem:
  record(h); check(974)
  y=Leaf{3}; a[if y.n==3: 1 else: 0]=consume(y)
  record(a[1]); check(33)
-main() uses mem:
+main() uses state:
  replace(true,true) !bad: record(8)
  check(97241)
  replace(false,true) !bad: record(8)
@@ -102,31 +102,31 @@ main() uses mem:
     ),
     Case(
         "m3b_index_move_before_rhs", "temporal", "check", "err:E123",
-        _INDEX + "f() uses mem { a=[1,2]; y=Leaf{1}; a[consume(y)]=y.n }\n", selfhost_strict=True,
+        _INDEX + "f() uses state { a=[1,2]; y=Leaf{1}; a[consume(y)]=y.n }\n", selfhost_strict=True,
     ),
     Case(
         "m3b_index_lazy_close", "temporal", "check", "err:E123",
         _INDEX + """struct Cell: v ?uint
-put(p *Leaf) uses mem { a=[Cell{},Cell{2}]; a[1].v??=close(p) }
-f() uses mem { y=Leaf{1}; put(&y) }
+put(p *Leaf) uses state { a=[Cell{},Cell{2}]; a[1].v??=close(p) }
+f() uses state { y=Leaf{1}; put(&y) }
 """, selfhost_strict=True,
     ),
     Case(
         "m3b_index_conditional_close", "temporal", "check", "err:E123",
-        _INDEX + """put(p *Leaf,ok bool) !bad uses mem:
+        _INDEX + """put(p *Leaf,ok bool) !bad uses state:
  a=[1,2]; a[index(ok)?]=close(p)
-f() uses mem { y=Leaf{1}; put(&y,false) !bad: record(8) }
+f() uses state { y=Leaf{1}; put(&y,false) !bad: record(8) }
 """, selfhost_strict=True,
     ),
     Case(
         "m3b_replace_projection", "temporal", "run", "pass",
         _BASE + """mut calls=0
-one() uint uses mem { calls++; 1 }
-make() Leaf uses mem { record(7); Leaf{4} }
-mk(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{4} }
-set(x Box,ok bool) !bad uses mem: x.inner.b=mk(ok)?
-check(want,n uint) uses mem { assert(trace==want && count==n); trace=0; count=0 }
-main() uses mem:
+one() uint uses state { calls++; 1 }
+make() Leaf uses state { record(7); Leaf{4} }
+mk(ok bool) Leaf!bad uses state { record(7); ok else bad; Leaf{4} }
+set(x Box,ok bool) !bad uses state: x.inner.b=mk(ok)?
+check(want,n uint) uses state { assert(trace==want && count==n); trace=0; count=0 }
+main() uses state:
  set(Box{Leaf{1} Pair{Leaf{2} Leaf{3}}},false) !bad: record(9)
  check(73219,5)
  set(Box{Leaf{1} Pair{Leaf{2} Leaf{3}}},true) !bad: record(9)
@@ -156,10 +156,10 @@ main() uses mem:
         "m3b_replace_first_write", "temporal", "run", "pass",
         """mut calls=0
 struct Leaf: n uint
-Leaf.close() uses mem: calls++
+Leaf.close() uses state: calls++
 struct Pair: a,b Leaf
 struct Box: a Pair
-main() uses mem:
+main() uses state:
  if true:
   x Box; x.a.b=Leaf{4}; assert(calls==0)
  calls=0
@@ -180,14 +180,14 @@ digit(p *Row) uint:
  n
 get(n uint) Row!bad { n!=2 else bad; row(5) }
 struct Point: x,y,z uint
-trial(n uint) uint!bad uses mem:
+trial(n uint) uint!bad uses state:
  p=match n { 0: Point{9,8,7} }
  assert(p.x+p.y+p.z==(if n==0: 24 else: 0))
  a=if n==0: row(1) else: row(2)
  b Row=match n { 0: row(3), 1: return 7, _: get(n)? }
  c=trust { if n==3: row(6) else: row(7) }
  100*digit(&a)+10*digit(&b)+digit(&c)
-main() uses mem io:
+main() uses state io:
  x=trial(0) !bad: 0
  y=trial(1) !bad: 0
  z=trial(2) !bad: 99
@@ -203,6 +203,6 @@ main() uses mem io:
     ),
     Case(
         "m3b_replace_projection_self", "temporal", "check", "err:E123",
-        _BASE + "put(x Box) uses mem: x.inner.b=x.inner.b\n", selfhost_strict=True,
+        _BASE + "put(x Box) uses state: x.inner.b=x.inner.b\n", selfhost_strict=True,
     ),
 ]

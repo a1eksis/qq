@@ -31,7 +31,7 @@ _mark_glob(w *Walk, gi uint):
 walk_global(w *Walk, gi uint) uses alloc: _walk_e(w, w.sm.globals[gi].val)
 
 /// Conservatively true if `id` may execute a call or branch with side effects.
-_has_call(ctx *Ctx, id uint) bool:
+_has_call(ctx const *Ctx, id uint) bool:
  if id == NO || id >= ctx.exprs.len: return false
  ex = ctx.exprs[id]; k = ex.kind
  if k in EK_CALL, EK_FSTR, EK_IF, EK_MATCH, EK_CATCH, EK_TRY, EK_TRUST: return true
@@ -107,11 +107,11 @@ _walk_e(w *Walk, id uint):
    else:
     c=&sm.einfo[ex.a]
     if c.rk==RK_BUILTIN: w.indirect=c.r1==BI_TH_SPAWN
-    elif c.rk==RK_LOCAL: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
+    elif c.rk in RK_LOCAL,RK_FIELD: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
     else: w.indirect=!(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
   _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val)
  elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
- elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
+ elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; if ei2.r3 != fstr.FSTR_STACK: _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
  elif k == EK_STRUCT:
   // The factory depends on the body even when no call needs code emitted.
@@ -123,7 +123,7 @@ _walk_e(w *Walk, id uint):
  elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b)
  elif k == EK_CATCH { _walk_e(w, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _walk_ss(w, ca.b_s, ca.b_n) } }
 
-startup(sm *Sema,gi uint) bool:
+startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && _has_call(sm.ctx,id)
 

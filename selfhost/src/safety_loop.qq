@@ -3,7 +3,7 @@ import ast.*; import tys.*; import safety_borrow.*; import safety_state.*
 
 mark_born(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] == 0 { sc.born[v] = sc.cloop } }
 
-_scalar(sm *Sema,ty uint) bool: ty!=NO && (sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR)
+_value(sm *Sema,ty uint) bool: ty==T_STR || safety_field.numeric_element(sm,ty,true)
 
 // Keep the caller's owner as we follow the helper's parameter through wrappers.
 forwarded(sc *SCtx,id,key uint) uint:
@@ -31,10 +31,12 @@ forwarded(sc *SCtx,id,key uint) uint:
   param=NO
   for i..pn:
    ty=sm.fparams[ps+i].ty
-   if _scalar(sm,ty): continue
+   if _value(sm,ty): continue
    if method || param!=NO || ty==NO || !sm.is_ptr(ty): return 0
    param=i
   if !method && (param==NO || !_matches(sm,call,id,param)): return 0
+  // Scalar updates cannot replace a reserved container. Whole roots still conflict.
+  if checked && method && sc.sum.scalar_receiver(fid): return safety_cursor.ADVANCE
   slot=0
   for i in bs..bs+n:
    stmt=&ctx.stmts[ctx.ids[i]]
@@ -85,7 +87,7 @@ _operand(sm *Sema,call uint) (uint,uint):
  for i in body.d..body.d+body.ival:
   arg=ctx.cargs[i].val; ty=sm.einfo[arg].ty
   if field==NO && !member && ty!=NO && sm.is_ptr(ty): field=arg
-  elif !_scalar(sm,ty) || fstr.expr_may_exit(ctx,arg): return (NO,NO)
+  elif !_value(sm,ty) || fstr.expr_may_exit(ctx,arg): return (NO,NO)
  (fid,field)
 
 // The loop reserves the container. A copied row keeps the dependencies of an indexed read.

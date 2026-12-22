@@ -74,7 +74,6 @@ impl Lowerer<'_> {
     pub(super) fn lower_expr_discard(&mut self, id: ExprId) {
         let _ = self.lower_expr_inner(id, false, true);
     }
-
     pub(super) fn lower_expr_fallible(&mut self, id: ExprId, catch_err: bool) -> (Val, Option<Local>) {
         self.lower_expr_inner(id, catch_err, false)
     }
@@ -120,13 +119,14 @@ impl Lowerer<'_> {
         };
         if self.cleanups.len() > base {
             match e {
-                Expr::Call { args, .. } => self.finish_call(id, args, base),
+                Expr::Call { .. } => self.finish_call(id, base),
+                Expr::Binary { op: BinOp::Eq | BinOp::Ne, lhs, .. }
+                    if c.types.is_slice_like(c.ty_of(*lhs)) => self.run_cleanups_from(base, true),
+                Expr::Field { .. } => val = self.finish_projection(base, val, ty, true),
+                Expr::Index { .. } | Expr::Deref(_) => val = self.finish_projection(base, val, ty, false),
                 Expr::StructLit { .. } | Expr::ArrayLit(_) => self.cleanups.truncate(base),
                 _ => {}
             }
-        }
-        if self.cleanups.len() > base && matches!(e, Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_)) {
-            val = self.finish_projection(base, val, ty, matches!(e, Expr::Field { .. }));
         }
         if !self.terminated { self.apply_owner_changes(id, val, err); }
         if !discard && !self.terminated && let Some(&vt_idx) = c.expr_iface_box.get(&id) && !c.types.is_opt(ty) {
@@ -189,7 +189,7 @@ impl Lowerer<'_> {
             ExprRes::ExternFn(_) | ExprRes::MethodCall { .. } | ExprRes::PushFStr { .. } | ExprRes::IfaceCall { .. } | ExprRes::Builtin(_) => {
                 self.emit(Inst::Trap { code: 0x23 }); self.terminate(Term::Unreachable); Val::Void
             }
-            ExprRes::FStr { buf_new, parts, close_fn, pending } => if let Expr::FStr(fparts) = e { return self.lower_fstr(*buf_new, parts, fparts, ty, *close_fn, *pending); } else { return None },
+            ExprRes::FStr { buf_new, parts, close_fn, mode } => if let Expr::FStr(fparts) = e { return self.lower_fstr(*buf_new, parts, fparts, ty, *close_fn, *mode); } else { return None },
             ExprRes::Closure { thunk, captures } => self.lower_closure(*thunk, captures, ty),
             ExprRes::Capture(idx, is_self) => { let p = self.capture_ptr(*idx); if *is_self { Val::Scalar(p) } else { self.read_addr(p, ty) } }
             ExprRes::OptTry => return None,

@@ -228,8 +228,8 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
  if vid>=st.inv_own.len || st.inv_own[vid].own==NO: return false
  inv=st.inv_own[vid]; owner=inv.own
  if !whole && local_root_vid(sm,target)==NO:
-  nm=lname(sc,vid); on=lname(sc,inv.reported)
-  msg=trust { pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "cleanup of '", pool.join2(&sm.ctx.sp, nm, path), "' invalidated by mutation of '"), on, "'") }
+  nm=lname(sc,vid)
+  msg=safety_names.invalidation_msg(sc,inv.reported,nm,cleanup=true,path=path)
   emit_e130(sc,cid,fi,ln,col,msg,inv.mutation,vid); return true
  if whole && drop_plan.drops_no_views(sm,ty): return false
  if is_send_ty0(sm,ty): return false
@@ -242,8 +242,9 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
   si=sm.structs[sm.tys[ty].a]
   if (si.name in "RwReadGuard","SemGuard") && is_sync_mod(sm.ctx,si.module): return false
  closed=sm.is_ptr(ty) && owner<st.flags.len && (st.flags[owner]&(FL_CLOSED|FL_MOVED))!=0
- nm=lname(sc,vid); on=lname(sc,if closed: owner else: inv.reported)
- msg=trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "cleanup of '", nm, "' invalidated by mutation of '"), on, "'") }
+ nm=lname(sc,vid)
+ reported=if closed: owner else: inv.reported
+ msg=safety_names.invalidation_msg(sc,reported,nm,cleanup=true)
  if closed: emit_e123(sc,cid,fi,ln,col,msg)
  else: emit_e130(sc,cid,fi,ln,col,msg,inv.mutation,vid)
  false
@@ -251,7 +252,7 @@ check_cleanup_borrow(sc *SCtx, st *State, vid,ty,cid,fi,ln,col uint,target uint=
 _run_item(sc *SCtx, it Cleanup, st *State, fe *uint) uses alloc mem io:
  if it.kind == CK_PENDING:
   safety_pointee.check_temp(sc,st,it.cid)
-  drop_live.note_temp(sc,it.cid,it.in_trust,false)
+  drop_live.note_temp(sc,it.cid,it.in_trust,false,is_guard=true)
   return
  if it.kind == CK_IMP { drop_live.run_imp_cleanup(sc, it, st); return }
  if it.kind == CK_RAII:
@@ -379,12 +380,12 @@ run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uin
      v = snap.vids[i]
      if v < st.inv_own.len && st.inv_own[v].own != NO && (i >= 64 || ((pre_inv >> i) & 1) == 0) { inv = st.inv_own[v]; break }
    if inv.own != NO && !sc.seen_e122.has((snap.fi << 36) ^ (snap.ln << 12) ^ snap.col):
-    on = lname(sc, inv.reported)
+    msg = safety_names.invalidation_msg(sc,inv.reported)
     view=NO
     if snap.vids.len==1 && (sc.sm.ctx.exprs[snap.eid].kind in EK_IDENT,EK_FIELD):
      v=snap.vids[0]
      if v<st.inv_own.len && st.inv_own[v].own==inv.own && local_root_vid(sc.sm,snap.eid)==v: view=v
-    emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, trust { pool.join3(&sc.sm.ctx.sp, "value is invalidated by 'defer'/'use' cleanup of '", on, "'") }, inv.mutation,view)
+    emit_e130(sc, snap.eid | (1 << 28), snap.fi, snap.ln, snap.col, msg, inv.mutation,view)
 
 // A branch's result is live across its local cleanup even before it is bound.
 run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte) uses alloc mem io:

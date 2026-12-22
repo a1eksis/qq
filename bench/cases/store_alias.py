@@ -38,6 +38,16 @@ f() uint uses alloc:
 """
 
 CASES = [
+    Case("store_alias_implicit_receiver", "temporal", "check", "err:E130",
+         """struct R: n uint
+R.read(other R) uint:
+ saved *uint = &other.n
+ mine=&n
+ *slot()=1
+ *saved+*mine
+R.slot() *uint: &n
+""", must_contain=("use of 'mine' invalidated by mutation of 'self'",),
+         must_not_contain_re="use of 'saved' invalidated", selfhost_strict=True),
     Case("store_alias_scalar_offset", "temporal", "run", "pass",
          """import std/str
 put(p *byte) uses mem: *p='Q'
@@ -51,7 +61,13 @@ paint(n uint) uses alloc:
   put(q-1)
   q[0]='.'
  assert(b.as_str()=="!xQQ.")
-main() uses alloc: paint(2)
+copy_value(x,y uint) uint:
+ dst=x
+ trust { memcpy(&dst as *byte,&y as const *byte,8) }
+ x*10+dst
+main() uses alloc:
+ paint(2)
+ assert(copy_value(3,7)==37)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     *[
         Case("store_alias_offset_" + name, "temporal", "check", "err:E132",
@@ -141,6 +157,7 @@ CASES.extend([
     _outparam("field_value", "struct Out: p *str\n" + _SET_STR,
               _BUF + "o=Out{p=&s}\np=o.p\nset(p,b.as_str())\n" + _READ),
     _outparam("array", _SET_STR, _BUF + "a=[&s]\np=a[0]\nset(p,b.as_str())\n" + _READ),
+    _outparam("index_actual", _SET_STR, _BUF + "a=[&s]\nset(a[0],b.as_str())\n" + _READ),
     _outparam("vector", _SET_STR,
               _BUF + "a=vec.new<*str>()\na.push(&s)\np=a[0]\nset(p,b.as_str())\n" + _READ),
     _outparam("deref", _SET_STR, _BUF + "p=&s\nq=&p\nr=*q\nset(r,b.as_str())\n" + _READ),
@@ -155,6 +172,8 @@ CASES.extend([
               _WRAP_BODY + "set(&o,b.as_str())\ns=v.text\n" + _READ),
     _outparam("wrapper_alias", _WRAPPER,
               _WRAP_BODY + "p=&o\nset(p,b.as_str())\ns=v.text\n" + _READ),
+    _outparam("wrapper_callback", _WRAPPER,
+              _WRAP_BODY + "cb=set\np=&o\ncb(p,b.as_str())\ns=v.text\n" + _READ),
     _outparam("wrapper_nested", "struct Slot: text str\nstruct Out: p *Slot\n"
               "struct Outer: p *Out\nset(o *Outer,s str): o.p.p.text=s",
               _WRAP_BODY + "outer=Outer{p=&o}\np=&outer\nset(p,b.as_str())\ns=v.text\n" + _READ),

@@ -10,7 +10,7 @@ pub(super) struct FlowCtx<'a> {
     pub rb: FlowInputs<'a>, pub ra: &'a [u64], pub sm: &'a [Box<[u64]>], pub sm_a: &'a [Box<[u64]>], pub sg: &'a [u64], pub cl: &'a [u64], pub clp: &'a [u64], pub mp: &'a [u64], pub am: &'a [u64], pub bm: &'a [u64],
     pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
     pub record: Option<StmtId>,
-    pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>,
+    pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>, pub interior_ptrs: FxSet<String>, pub non_interior_ptrs: FxSet<String>,
     pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>, pub addr_caps: u64, pub in_lambda: bool,
     pub all_params: u64, pub mut_slots: u64, pub record_vec: u64, pub has_alloc: bool, pub in_trust: bool, pub in_arena_trust: bool,
     pub ret: u64, pub ret_a: u64, pub store: StoreMat, pub store_a: StoreMat, pub glob: u64, pub close: u64, pub close_p: u64, pub ret_close: u64, pub mut_p: u64, pub ar_m: u64, pub backing_m: u64,
@@ -51,16 +51,8 @@ impl Checker<'_> {
     // Only an indirect write can mutate storage behind a by-value local.
     fn write_mask(&self, arena: &Arena, target: ExprId, fl: &FlowCtx<'_>) -> u64 {
         let full = self.place_mask(arena, target, fl);
-        if full == 0 { return 0; }
-        let mut id = target;
-        loop {
-            match *arena.get_expr(id).0 {
-                Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => id = base,
-                Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. })) => id = base,
-                Expr::Ident(_) if self.is_local_expr(id) => return 0,
-                _ => return self.dst_slot_mask(arena, target, full),
-            }
-        }
+        if full == 0 || self.inline_local(arena, target) { return 0; }
+        self.dst_slot_mask(arena, target, full)
     }
 
     // A pointer bound from a tuple, optional, enum or collection may select a borrowed field.
@@ -126,7 +118,7 @@ impl Checker<'_> {
                     }
                     (0, 0)
                 }
-                Stmt::Unpack { names, value: v } => {
+                Stmt::Unpack { names, value: v, .. } => {
                     let m = self.expr_flow(arena, *v, fl);
                     let dm = self.direct_mask(arena, *v, fl);
                     for (j, nm) in names.iter().enumerate() {
@@ -161,7 +153,7 @@ impl Checker<'_> {
                     } else {
                         let _ = self.expr_flow(arena, *target, fl);
                         let dpm = self.write_mask(arena, *target, fl);
-                        fl.mut_p |= dpm;
+                        if !self.is_interior_target(arena, *target, fl) { fl.mut_p |= dpm; }
                         if !fl.in_arena_trust && (self.in_ar_place(arena, fl.is_ar, *target) || self.ty_has_ar_expr(fl.has_ar, *target)) { fl.ar_m |= dpm; }
                         if *op == AssignOp::Set && let Expr::Deref(inner) = arena.get_expr(*target).0 {
                             let dm = self.direct_mask(arena, *inner, fl);
@@ -179,7 +171,7 @@ impl Checker<'_> {
                     if !matches!(self.expr_res.get(target), Some(ExprRes::Local(_))) {
                         let _ = self.expr_flow(arena, *target, fl);
                         let dpm = self.write_mask(arena, *target, fl);
-                        fl.mut_p |= dpm;
+                        if !self.is_interior_target(arena, *target, fl) { fl.mut_p |= dpm; }
                         if !fl.in_arena_trust && self.in_ar_place(arena, fl.is_ar, *target) { fl.ar_m |= dpm; }
                     }
                     (0, 0)
@@ -322,7 +314,8 @@ impl Checker<'_> {
                     let (dm, vm) = (self.expr_flow(arena, args[0].value, fl), self.expr_flow(arena, args[1].value, fl));
                     if self.is_global_flow(arena, args[0].value, fl) { fl.glob |= vm.0 | vm.1; }
                     if self.is_escape_expr_ty(args[1].value) { self.propagate_call_store_flow(arena, args[0].value, vm, fl); }
-                    fl.mut_slots |= dm.0 | dm.1; fl.mut_p |= dm.0 | dm.1;
+                    fl.mut_slots |= dm.0 | dm.1;
+                    if !self.is_interior_ptr(arena, args[0].value, fl) { fl.mut_p |= dm.0 | dm.1; }
                     if !fl.in_arena_trust && self.is_ar_bi(arena, fl.is_ar, fl.has_ar, args[0].value) { fl.ar_m |= dm.0; }
                     expand_store(&mut fl.store, dm.0 | dm.1, vm.0); expand_store(&mut fl.store_a, dm.0 | dm.1, vm.1); (0, 0)
                 }
@@ -354,7 +347,7 @@ impl Checker<'_> {
                 Some(ExprRes::Fn(func)) => self.call_flow(arena, id, None, *func, args, fl),
                 Some(ExprRes::IfaceCall { recv, iface, method }) => {
                     let rm = self.addr_flow(arena, *recv, fl, self.is_escape_expr_ty(id));
-                    let cg = (self.types.ifaces[iface.0 as usize].methods[*method].effects.0 & Effects::MEM.0) != 0;
+                    let cg = (self.types.ifaces[iface.0 as usize].methods[*method].effects.0 & (Effects::MEM.0 | Effects::STATE.0)) != 0;
                     let (mut all, mut g) = (rm.0 | rm.1, if cg { rm.0 | rm.1 } else { 0 });
                     for a in args { let am = self.expr_flow(arena, a.value, fl); let au = am.0 | am.1; all |= au; if cg && self.is_escape_expr_ty(a.value) { g |= au; } }
                     fl.mut_p |= all; if !fl.in_arena_trust { fl.ar_m |= all; } fl.glob |= g; expand_store(&mut fl.store, all, all); (all, 0)
@@ -364,7 +357,7 @@ impl Checker<'_> {
                     for (ai, a) in args.iter().enumerate() {
                         let m = self.expr_flow(arena, a.value, fl);
                         if mi == Some(ai) {
-                            fl.mut_p |= m.0 | m.1;
+                            if !self.is_interior_ptr(arena, a.value, fl) { fl.mut_p |= m.0 | m.1; }
                             if !fl.in_arena_trust && self.is_ar_bi(arena, fl.is_ar, fl.has_ar, a.value) { fl.ar_m |= m.0; }
                         }
                     }
@@ -448,7 +441,7 @@ impl Checker<'_> {
         if fm & 1 != 0 { out |= rm.0; out_a |= rm.1; }
         if fa & 1 != 0 { out_a |= rm.0 | rm.1; }
         if fg & 1 != 0 { fl.glob |= rm.0 | rm.1; }
-        if fmp & 1 != 0 {
+        if fmp & 1 != 0 && (fc & 1 != 0 || !recv.is_some_and(|r| self.is_interior_target(arena, r, fl))) {
             fl.mut_p |= rd;
             if fl.bm[fi] & 1 != 0 || recv.is_some_and(|r| self.mutates_storage(arena,r)) { fl.backing_m |= rd; }
             else if rd & fl.record_vec != 0 && recv.is_some_and(|r| !self.record_vector(self.expr_ty[r.0 as usize])) { fl.backing_m |= rd & fl.record_vec; }
@@ -471,7 +464,7 @@ impl Checker<'_> {
             if fm & bit != 0 { out |= am.0; out_a |= am.1; }
             if fa & bit != 0 { out_a |= au; }
             if fg & bit != 0 { fl.glob |= au; }
-            if fmp & bit != 0 {
+            if fmp & bit != 0 && (fc & bit != 0 || !self.is_interior_ptr(arena, a.value, fl)) {
                 fl.mut_p |= ad;
                 if fl.bm[fi] & bit != 0 && self.transfers_storage(arena, a.value) { fl.backing_m |= ad; }
                 else if ad & fl.record_vec != 0 && !self.record_vector(self.expr_ty[a.value.0 as usize]) { fl.backing_m |= ad & fl.record_vec; }

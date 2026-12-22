@@ -151,10 +151,10 @@ impl Lowerer<'_> {
                 self.write_var(loc, v, vt);
                 if let Some(&method) = c.stmt_close.get(&sid) {
                     let is_ptr = matches!(c.types.get(bt), Ty::Ptr { .. });
-                    self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr, method, flag: None });
+                    self.cleanups.push(Cleanup::Close { var_loc: loc, is_ptr, method, flag: None, is_guard: false, is_stack_buf: false });
                 }
             }
-            Stmt::Unpack { names, value } => self.lower_unpack(sid, names, *value),
+            Stmt::Unpack { names, value, shadow } => self.lower_unpack(sid, names, *value, *shadow),
         }
         self.arm_mutation(sid);
     }

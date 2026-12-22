@@ -1,6 +1,7 @@
 mod arenas;
 mod borrows;
 mod builtins;
+mod cell;
 mod common;
 mod defaults;
 mod destruction;
@@ -14,3 +15,4 @@ mod runtime;
 mod safety;
 mod stack_limit;
 mod types;
+mod uninit;

@@ -2,6 +2,26 @@
 
 import ast.*; import tys.*
 
+// E120 guarantees that each runtime tag identifies a single name.
+pkg error_literal(ro *Buf, name str) (uint,uint) uses alloc:
+ off=ro.len
+ ro.push("qq error: "); ro.push(name)
+ (pool.fnv1a_32(name),off)
+
+// Shared eligibility for user-selected Wasm and automatic C library exports.
+pkg exportable(f const *FnInfo) bool:
+ if f.module!=0 || f.recv!=NO || f.is_mono || f.is_test || f.fallible || f.decl==0: return false
+ !f.is_priv && !pool.is_priv(f.name) && f.name!="main"
+
+// Inlining must use the same decision as emission, or it sees the -2 fallback body.
+pkg is_run_proc_stderr(sm *Sema, f *FnInfo) bool:
+ if f.ret != T_I64 || f.par_n != 3 || f.name != "_run_proc_stderr" || f.recv != ast.NO || f.fallible: return false
+ if f.req_n != 0 || f.ens_n != 0 || !safety_util.is_std_mod(sm.ctx, f.module): return false
+ file = sm.ctx.mods[f.module].file
+ if file >= sm.ctx.files.len || c_hdr.path_base(sm.ctx.files[file].path) != "os.qq": return false
+ p = sm.fparams[f.par_s].ty
+ sm.is_ptr(p) && !sm.is_const_ptr(p) && sm.tys[p].a == T_U64 && sm.fparams[f.par_s + 1].ty == p && sm.fparams[f.par_s + 2].ty == T_U64
+
 struct OptU: ok bool, v uint
 
 // Use the source name and position. Synthetic calls can have neither.

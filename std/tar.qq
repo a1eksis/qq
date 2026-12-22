@@ -17,7 +17,7 @@ struct Entry:
  name_off, name_len, off, size, mode uint
  is_dir bool
 
-/// Parsed tar archive (owns `names` and `entries`; borrows `data`).
+/// Parsed tar archive. Owns `names` and `entries` and borrows `data`.
 struct Archive: data str, names str.Buf, entries vec.Vec<Entry>
 
 /// Counts file and directory entries.
@@ -254,7 +254,7 @@ _emit_ustar(b *str.Buf,name str,prefix str,add_slash bool,tf byte,mode uint,body
  h[156]=tf
  h[257]='u'; h[258]='s'; h[259]='t'; h[260]='a'; h[261]='r'; h[262]=0; h[263]='0'; h[264]='0'
  cv=sum; ci=154
- while cv>0&&ci>148&&ci<=154 { ci--; h[ci]=(48+(cv&7)) as byte; cv>>=3 }
+ while cv>0&&ci>148&&ci<=154 { ci--; h[ci]=48+(cv&7); cv>>=3 }
  b.reserve(total)
  b.push(h[..] as str)
  if body.len>0: b.push(body)
@@ -496,3 +496,5 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"a/./b.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
  assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE&&!is_safe_rel_path("a/./b")&&!is_safe_rel_path("dir/.")&&!is_safe_rel_path("././a"))
+ for bad in ["a/.. /b","a/. /b","a/x./b","a/x ","a/..."]:
+  b0.clear(); _raw_tar(&b0,bad,"",'0',0o644,"hi"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE&&!is_safe_rel_path(bad))

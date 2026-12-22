@@ -105,6 +105,14 @@ CASES.append(_forward("unknown_relay", """relay(action fn(*str.Buf),p *str.Buf) 
  cb=action
  cb(p)""", "apply=relay\n apply(finish,&b)", True))
 
+_HANDLER = """struct Handler: cb,done fn(*str.Buf)
+struct Panel: actions Handler
+helper(p *str.Buf) uses alloc:
+ h=Panel{actions=Handler{done=finish cb=append}}
+"""
+CASES.append(_forward("record_repeat", _HANDLER + " h.actions.cb(p)\n h.actions.cb(p)", "helper(&b)", False))
+CASES.append(_forward("record_rebind", _HANDLER + " h.actions.cb=h.actions.done\n h.actions.cb(p)", "helper(&b)", True))
+
 for kind, ty, arg in (("field", "str.Buf", "&s.buf"), ("pointer", "*str.Buf", "s.buf")):
     CASES.append(_case("relay_" + kind, f"""struct State: buf {ty}
 relay(s *State,action fn(*str.Buf)) uses alloc: action({arg})
@@ -164,10 +172,10 @@ _SELECT = """import std/str
 first(x,y str) str: x
 second(x,y str) str: y
 """
-_RELAY = """relay(x,y str) str:
- cb=second
- _=cb(y,x)
- cb(x,y)
+_RELAY = """struct Selector: pick fn(str,str) str
+relay(x,y str) str:
+ h=(Selector{second},first)
+ h.0.pick(x,h.1(y,x))
 """
 for name, params, call in (
     ("alias", "", "cb=second\n view=cb(x,y)"),

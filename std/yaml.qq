@@ -68,8 +68,8 @@ Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
  if _nodes.len>=_MAX_NODES: fail bad_yaml
  id=_nodes.len;_nodes.push(_Node{=kind a b});id
 Doc._intern(s str) (uint,uint) uses alloc {off=_pool.len;if s.len > 0 {_pool.push(s)};(off,s.len)}
-Doc._append(id,koff,klen,val uint,is_map bool)!bad_yaml uses alloc:
- if is_map:
+Doc._append(id,koff,klen,val uint,check_key bool)!bad_yaml uses alloc:
+ if check_key:
   ps=_pool.as_str();key=if klen==0: "" else: ps[koff..koff+klen];cur=_nodes[id].a
   while cur!=0:
    e=_entries[cur - 1]
@@ -91,7 +91,8 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
   cur=n.a
   while cur!=0:
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
-   d._append(id,e.koff,e.klen,cv,n.kind==Kind.map)?;cur=e.next
+   // A completed anchor already has unique keys.
+   d._append(id,e.koff,e.klen,cv,false)?;cur=e.next
  id
 
 _P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
@@ -353,6 +354,7 @@ _P._inline(d *Doc,pcol,depth,min_ind uint,aidx ?uint=none) uint!bad_yaml uses al
  id=_classify(d,raw)?;_end_anchor(aidx,id);id
 
 _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
+ if depth > max_depth: fail bad_yaml
  id=d._new_node(Kind.seq)?;if idx=aidx {anchors[idx].node=id}
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len: break
@@ -370,6 +372,7 @@ _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
  _end_anchor(aidx,id);id
 
 _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
+ if depth > max_depth: fail bad_yaml
  id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len: break
@@ -489,8 +492,8 @@ test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs
  bad_cases=[
   "a:\n\tb: 1\n","a:\n  b: 1\n c: 2\n","a: 1\na: 2\n","{a: 1, a: 2}",
   "[1, 2","{a: 1","[,]","\"unclosed","'unclosed","a: *unknown\n",
-  "a: &x [*x]\n","[[[[[1]]]]]",bomb
+  "a: &x [*x]\n","[[[[[1]]]]]",bomb,"- - - - - 1",str.repeat("- ",128).as_str()
  ]
  for idx,s in bad_cases:
-  md=if idx==11: 3 else: 64
+  md=if idx in 11,13: 3 else: 64
   failed=false;_=parse(s,md) !bad_yaml {failed=true};assert(failed)

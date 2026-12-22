@@ -28,7 +28,11 @@ impl MutationWalk<'_, '_> {
                 match res {
                     Some(ExprRes::MethodCall { recv, func }) => {
                         let is_arena = !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !ck.in_ar_place(arena, &sum.is_ar, *recv) && (sum.fn_ret_arena[func.0 as usize] & 1 != 0);
-                        if is_close || (sum.mutates_receiver(*func) && !is_arena) { ck.push_recv_borrows((arena, sum, st), *recv, true, sc, &mut self.out.mutations); }
+                        if is_close || (sum.mutates_receiver(*func) && !is_arena) {
+                            let scalar_cur = !is_close && sum.scalar_receiver(*func) && ck.expr_ty.get(recv.0 as usize).is_some_and(|&t| !matches!(ck.types.get(t), Ty::Ptr { .. }));
+                            if scalar_cur { ck.push_keys(arena, *recv, true, sc, st, &mut self.out.mutations); }
+                            else { ck.push_recv_borrows((arena, sum, st), *recv, true, sc, &mut self.out.mutations); }
+                        }
                         self.expr(*recv);
                     }
                     Some(ExprRes::Fn(f)) if sum.mutates_receiver(*f) => {

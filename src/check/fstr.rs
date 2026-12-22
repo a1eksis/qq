@@ -7,7 +7,7 @@ use super::collect::Checker;
 use super::fx::FnCtx;
 use super::safety_state::SCtx;
 use super::safety_sum::SafetySummaries;
-use super::{Builtin, ExprRes, RuntimeFn};
+use super::{Builtin, ExprRes, FStrMode, RuntimeFn};
 
 pub(super) const FORMAT_MISMATCH: &str = "type mismatch: expected 'str', got 'Buf' (bind the buffer as b and pass b.as_str())";
 
@@ -42,9 +42,9 @@ impl<'a> Checker<'a> {
             if !self.is_str_buf(sid) { return; }
             if let Some(cf) = self.lookup_close_fn(ty, span, false) {
                 self.record_call(ctx, cf);
-                if ctx.report && let Some(ExprRes::FStr { close_fn, pending, .. }) = self.expr_res.get_mut(&id) {
+                if ctx.report && let Some(ExprRes::FStr { close_fn, mode, .. }) = self.expr_res.get_mut(&id) {
                     *close_fn = Some(cf);
-                    *pending = true;
+                    if *mode == FStrMode::Owned { *mode = FStrMode::ArgGuard; }
                 }
             }
         };
@@ -62,21 +62,10 @@ impl<'a> Checker<'a> {
     }
 
     // A direct, synchronous call may view a formatted literal until dispatch
-    // completes. Its other operands must not transfer owners or retain a view.
+    // completes. Soundness is proved by completed summaries (slot_readonly + may_keep_view).
     pub(super) fn accepts_format_views(&mut self, fid: FnId) -> bool {
-        let primitive = |t: &Ty| matches!(t, Ty::Bool | Ty::Int { .. } | Ty::Float { .. });
         let f = &self.fns[fid.0 as usize];
-        if f.recv_enum.is_some() { return false; }
-        // For records the completed summary must exclude this input, even on fallthrough.
-        if !self.independent_result(f)
-            && (f.params.len() > 63 || !matches!(self.types.get(self.view_result(f)), Ty::Struct(_))) { return false; }
-        for i in 0..f.params.len() {
-            let pt = self.fns[fid.0 as usize].params[i].1;
-            if pt == self.types.str_ || primitive(self.types.get(pt)) { continue; }
-            let Ty::Struct(r) = *self.types.get(pt) else { return false };
-            if !self.types.structs[r.0 as usize].fields.iter().all(|v| primitive(self.types.get(v.ty))) || self.has_close(pt) { return false; }
-        }
-        true
+        self.independent_result(f) || f.params.len() <= 63
     }
 
     // The temporary ends at dispatch, even when the receiver is a local.
@@ -121,25 +110,44 @@ impl<'a> Checker<'a> {
         }
     }
 
+    pub(super) fn std_view_safe(&self, fi: usize) -> bool {
+        let f = &self.fns[fi];
+        let Some(m) = super::safety_util::std_short_name(self.mod_meta(), f.module) else { return false };
+        let free = f.recv.is_none() && f.recv_enum.is_none();
+        let recv_is = |nm: &str| f.recv.is_some_and(|s| self.types.structs[s.0 as usize].name == nm);
+        match m {
+            "str" => free && matches!(f.name.as_str(),
+                "index_of_byte" | "last_index_of_byte" | "eq_ignore_ascii" | "find" | "rfind"
+                | "_skip_run" | "count" | "is_utf8" | "read_digits8" | "parse_u64"),
+            "io" => free && f.name == "_write_all",
+            "mem" => recv_is("Arena") && f.name == "dup",
+            "map" => (free && f.name == "siphash13")
+                || (recv_is("StrMap") && matches!(f.name.as_str(), "get" | "has" | "remove"))
+                || (f.recv.is_some_and(|s| self.types.structs[s.0 as usize].generic_origin.as_ref().is_some_and(|o| o.1 == "Map"))
+                    && matches!(f.name.as_str(), "get" | "get_ref" | "get_mut" | "has" | "remove")),
+            "fs" => (free && matches!(f.name.as_str(),
+                "read_into" | "read_all" | "read_lines" | "list_dir" | "remove_all"
+                | "write_atomic" | "write_atomic_ex" | "walk_dir" | "_take_buf_str" | "_free_raw"))
+                || (recv_is("File") && matches!(f.name.as_str(), "read" | "write" | "_read_to")),
+            "net" => recv_is("TcpStream") && matches!(f.name.as_str(), "write" | "write_all" | "write_some" | "write_str"),
+            "log" => free && matches!(f.name.as_str(), "debug" | "info" | "warn" | "err"),
+            _ => false,
+        }
+    }
+
     pub(super) fn may_keep_view(&mut self, sum: &SafetySummaries, fid: FnId, slot: usize) -> bool {
         if !Self::slot_readonly(sum, fid, slot) { return true; }
         // A raw helper can retain an address outside the typed store model.
-        // Follow reference-taking callees, stopping at the known byte copy.
+        // Follow reference-taking callees, stopping at audited read-only stdlib helpers.
         let mut todo = vec![fid.0 as usize];
         let (mut i, mut seen) = (0, Vec::new());
         while i < todo.len() {
             let fi = todo[i];
             i += 1;
+            if self.std_view_safe(fi) { continue; }
             let f = &self.fns[fi];
             if f.has_arena_trust || (f.declared_effects.0 | f.inferred_effects.0) & Effects::MEM.0 != 0 { return true; }
-            if f.has_trust && !f.sole_write {
-                if f.recv.is_none() && f.recv_enum.is_none() && !f.fallible && f.params.len() == 2
-                    && matches!(f.name.as_str(), "index_of_byte" | "last_index_of_byte")
-                    && f.params[0].1 == self.types.str_ && f.params[1].1 == self.types.u8_
-                    && self.types.unwrap_opt(f.ret) == Some(self.types.u64_)
-                    && super::safety_util::std_short_name(self.mod_meta(), f.module) == Some("str") { continue; }
-                return true;
-            }
+            if f.has_trust && !f.sole_write { return true; }
             for &(j, _, kind) in &self.eff_callees[fi] {
                 if kind == super::effects::EdgeKind::LiteralStr || todo.contains(&j) { continue; }
                 let g = &self.fns[j];
@@ -162,16 +170,20 @@ impl<'a> Checker<'a> {
         let Ty::Struct(sid) = *self.types.get(ty) else { return false };
         if !self.is_str_buf(sid) { return false; }
         // All value backends copy the {ptr, len} prefix as the str descriptor.
-        let fields = &self.types.structs[sid.0 as usize].fields;
+        let si = &self.types.structs[sid.0 as usize];
+        let fields = &si.fields;
         let [ptr, len, ..] = fields.as_slice() else { return false };
         if ptr.name != "ptr" || ptr.offset != 0 || len.name != "len" || len.offset != 8 || len.ty != self.types.u64_
             || !matches!(self.types.get(ptr.ty), Ty::Ptr { inner, .. } if *inner == self.types.u8_) { return false; }
+        let stack = fields.len() == 3 && si.layout.size == 24
+            && fields[2].name == "cap" && fields[2].offset == 16 && fields[2].ty == self.types.u64_
+            && self.consts[si.module].contains_key("_STACK_SCRATCH");
         let Some(cf) = self.lookup_close_fn(ty, span, false) else { return false };
         self.record_call(ctx, cf);
         if ctx.report {
-            let Some(ExprRes::FStr { close_fn, pending, .. }) = self.expr_res.get_mut(&id) else { return false };
+            let Some(ExprRes::FStr { close_fn, mode, .. }) = self.expr_res.get_mut(&id) else { return false };
             *close_fn = Some(cf);
-            *pending = true;
+            *mode = if stack { FStrMode::ViewStack } else { FStrMode::ViewHeap };
             self.expr_ty[id.0 as usize] = self.types.str_;
         }
         true
@@ -218,7 +230,7 @@ impl<'a> Checker<'a> {
             self.lookup_close_fn(buf_ty, span, false)
         } else { None };
         if let Some(f) = close_fn { self.record_call(ctx, f); }
-        if ctx.report { self.expr_res.insert(id, ExprRes::FStr { buf_new, parts: pfns, close_fn, pending: false }); }
+        if ctx.report { self.expr_res.insert(id, ExprRes::FStr { buf_new, parts: pfns, close_fn, mode: FStrMode::Owned }); }
         buf_ty
     }
 

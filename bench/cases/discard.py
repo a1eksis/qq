@@ -55,7 +55,7 @@ CASES = [
     _discard("propagation", [
         ("_=reject(Leaf{1},gate(ok)?) catch {bad: record(2)}", 3183127),
         ("_=reject(Leaf{1},gate(ok)?)", 318317),
-    ], "reject(x Leaf,n uint)!bad uses mem: fail bad\n"),
+    ], "reject(x Leaf,n uint)!bad uses state: fail bad\n"),
     _discard("optional", [
         ("_=opt(ok)", 717),
         ("_=opt(ok) ?? Leaf{2}", 2717),
@@ -65,8 +65,8 @@ CASES = [
         ("x=Leaf{3}\n opt(ok) ?? x\n record(x.n)", 3731373),
         ("_=read(ok) ?? 0", 717),
         ("_=test_opt(ok) ?? 0", 717),
-    ], """read(ok bool) ?uint uses mem { _=opt(ok)?; 4 }
-test_opt(ok bool) ?uint uses mem { opt(ok)?; 4 }
+    ], """read(ok bool) ?uint uses state { _=opt(ok)?; 4 }
+test_opt(ok bool) ?uint uses state { opt(ok)?; 4 }
 """),
     _discard("optional_source", [
         ("x ?Leaf=Leaf{3}\n (if ok: opt(true) else: x) ?? Leaf{2}", 73173),
@@ -80,7 +80,7 @@ test_opt(ok bool) ?uint uses mem { opt(ok)?; 4 }
         ("y=Leaf{4}\n y as ?Leaf\n record(y.n)", 474474),
     ], """choice(ok bool) ?Leaf!bad { ok else bad; opt(true) }
 nested(ok bool) ? ?Leaf: if ok: opt(true) else: none
-read_mixed(ok bool) ?uint uses mem:
+read_mixed(ok bool) ?uint uses state:
  x ?Leaf=Leaf{3}
  (if ok: opt(true) else: x)?
  record(4)
@@ -96,7 +96,7 @@ read_mixed(ok bool) ?uint uses mem:
     ], """struct Pair: a,b Leaf
 enum E: Zero, One(Leaf)
 enum Tag: Empty, One(uint)
-Tag.close() uses mem: record(3)
+Tag.close() uses state: record(3)
 """),
     _discard("scope", [
         ("defer record(4)\n _=fresh()", 174174),
@@ -115,15 +115,15 @@ Tag.close() uses mem: record(3)
         ("defer { y=Leaf{2}; fresh() }", 1212),
     ], group="discard"),
     _run("discard_return", """make(ok bool) Leaf!bad { ok else bad; Leaf{1} }
-take(ok bool) Leaf uses mem:
+take(ok bool) Leaf uses state:
  _=make(ok) !bad: return Leaf{5}
  Leaf{2}
-main() uses mem:
+main() uses state:
  _=take(false)
  _=take(true)
  assert(trace==512&&count==3)
 """),
-    _run("discard_continue", """main() uses mem:
+    _run("discard_continue", """main() uses state:
  for i..3:
   x=Leaf{i+1}
   if i==1: continue
@@ -132,24 +132,24 @@ main() uses mem:
  assert(trace==17237&&count==5)
 """),
     Case("m3b_discard_buffer", "temporal", "run", "pass", "import std/str\n" + _TRACE + """struct Blob: b str.Buf
-Blob.close() uses alloc mem:
+Blob.close() uses alloc state:
  assert(b.as_str()=="hello7")
  b.close()
  record(1)
 make(ok bool) Blob!bad uses alloc { ok else bad; Blob{f"hello{7}"} }
-f(ok bool)!bad uses alloc mem:
+f(ok bool)!bad uses alloc state:
  _=make(ok)?
  record(2)
-main() uses alloc mem:
+main() uses alloc state:
  f(false) !bad: record(3)
  f(true) !bad: assert(false)
  assert(trace==312&&count==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _check("discard_effect", "mk() Leaf: Leaf{1}\nf() uses io: _=mk()\n", "err:E105"),
     _check("discard_defer_effect", "f(): defer Leaf{1}\n", "err:E105"),
-    _check("discard_reuse", "f() uses mem:\n x=Leaf{1}\n _=x\n _=x.n\n", "err:E123"),
-    _check("discard_use", "f() uses mem:\n use x=Leaf{1}\n _=x\n", "err:E123"),
-    _check("discard_deferred", "f() uses mem:\n x=Leaf{1}\n defer x.close()\n _=x\n", "err:E123"),
+    _check("discard_reuse", "f() uses state:\n x=Leaf{1}\n _=x\n _=x.n\n", "err:E123"),
+    _check("discard_use", "f() uses state:\n use x=Leaf{1}\n _=x\n", "err:E123"),
+    _check("discard_deferred", "f() uses state:\n x=Leaf{1}\n defer x.close()\n _=x\n", "err:E123"),
     _check("discard_invalid", "struct Bad: n uint\nBad.close() uint: n\nf(): _=Bad{1}\n", "err:E116"),
     _trials("scalar", [
         ("record(maybe(ok)?.n+3)", 814),
@@ -162,21 +162,21 @@ main() uses alloc mem:
         ("if Wrap{Leaf{2},ok}.ready: record(4)", 224),
     ], "struct Wrap: item Leaf, ready bool\n", group="projection"),
     _run("projection_copy", """struct Handle<T>: item T, n uint
-Handle<T>.close() uses mem { record(n); n=9 }
+Handle<T>.close() uses state { record(n); n=9 }
 make(n uint) Handle<uint>: Handle<uint>{0,n}
-mark(n uint) uint uses mem { record(7); n }
-read() uint uses mem: make(3).n
-main() uses mem:
+mark(n uint) uint uses state { record(7); n }
+read() uint uses state: make(3).n
+main() uses state:
  n=make(mark(2)).n
  assert(n==2 && trace==72)
  assert(read()==3 && trace==723 && count==3)
 """),
     _run("projection_borrow", """read(x *Leaf) Leaf: trust { load(x) }
 Leaf.peek() uint: n
-f() uses mem:
+f() uses mem state:
  x=Leaf{3}
  assert(load(&x).n==3&&read(&x).n==3&&x.peek()==3&&count==0)
-main() uses mem:
+main() uses mem state:
  f()
  assert(trace==3&&count==1)
 """),
@@ -186,15 +186,15 @@ main() uses mem:
         Case("m3b_" + label, "temporal", "check", "warn:E131",
              _TRACE + code + "\n", check_flags=("--warn-leaks",), selfhost_strict=True)
         for label, code in (
-            ("discard_projection", 'struct View: x Leaf, text str\nmake() View: View{Leaf{2},"v"}\nf() uses mem: _=make().text'),
-            ("projection_owner", "struct Pair: x,y Leaf\nf() void uses mem: Pair{Leaf{1},Leaf{2}}.x"),
+            ("discard_projection", 'struct View: x Leaf, text str\nmake() View: View{Leaf{2},"v"}\nf() uses state: _=make().text'),
+            ("projection_owner", "struct Pair: x,y Leaf\nf() void uses state: Pair{Leaf{1},Leaf{2}}.x"),
             ("projection_set", "make() Leaf: Leaf{2}\nf(): make().n=3"),
             ("projection_global", "make() Leaf: Leaf{2}\nmut n=make().n"),
         )
     ],
     *[
         Case("m3b_discard_" + label, "temporal", "check", "pass",
-             _TRACE + "make() Leaf: Leaf{2}\nf() uses mem:\n " + body + "\n",
+             _TRACE + "make() Leaf: Leaf{2}\nf() uses state:\n " + body + "\n",
              check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True)
         for label, body in (("literal", "_=Leaf{1}"), ("call", "make(); record(1)"), ("scalar", "_=make().n"))
     ],

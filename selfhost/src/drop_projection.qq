@@ -7,15 +7,32 @@ _plain(sm *Sema, ty uint) bool:
  t == T_BOOL || sm.is_int(t) || sm.is_float(t)
 
 // A public standard builder returns its buffer by value, even across branches.
-_buf_result(sm *Sema, fid, ty uint) bool:
+_buf_result(sm *Sema, fid, ty uint, receiver uint=NO) bool:
  if ty == NO || sm.tys[ty].kind != K_STRUCT || sm.structs[sm.tys[ty].a].name != "Buf" || sm.vec_buf_elem(ty) != T_U8: return false
  f = &sm.fns[fid]
- if f.ret != ty || f.recv != NO || f.is_priv || !sm.ctx.mods[f.module].is_std: return false
+ if f.ret != ty || f.recv != receiver || f.is_priv || !sm.ctx.mods[f.module].is_std: return false
  start = f.par_s; n = f.par_n
  for i..n:
   p = sm.fparams[start+i].ty
   if p != T_STR && !_plain(sm,p): return false
  true
+
+// A numeric handle can still own storage. Only accept a read-only formatter
+// on a copyable numeric record in its defining standard module.
+_fresh_buf_method(sc *SCtx,id uint) bool:
+ sm=sc.sm; call=sm.ctx.exprs[id]
+ if call.kind!=EK_CALL || call.ival!=0: return false
+ ci=sm.einfo[call.a]
+ if ci.rk!=RK_METHOD || ci.r2!=0: return false
+ ty=sm.einfo[sm.ctx.exprs[call.a].a].ty
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
+ sid=sm.tys[ty].a; fid=ci.r1; f=&sm.fns[fid]
+ if f.par_n!=0 || f.fallible || f.has_trust || f.has_arena_trust: return false
+ if ((f.decl_eff|f.inf_eff)&EFF_ENF)!=EFF_ALLOC || f.module!=sm.structs[sid].module: return false
+ if !_buf_result(sm,fid,sm.einfo[id].ty,sid) || !safety_field.numeric_element(sm,ty,true): return false
+ sum=sc.sum
+ if sum.is_move_ty(sm,ty) || sum.has_ar[sid]!=0: return false
+ safety_index.slot_readonly(sum,fid,0) && ((sum.arena_mut[fid]|sum.backing_mut[fid])&1)==0
 
 // A copied handle may have an empty borrow summary. Require construction,
 // recursively excluding borrowed owners and hidden control-flow exits.
@@ -188,7 +205,9 @@ plan_receiver(sc *SCtx, fid, recv, id uint) bool uses alloc mem:
  f = sm.fns[fid]
  if !fstr.independent_result(sm, f.ret, f.fallible): return false
  if sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0) || !_stores_static(sc, fid, id): return false
- if sm.ctx.exprs[recv].kind == EK_FSTR && sm.einfo[recv].r3 != 0: return false
+ if sm.ctx.exprs[recv].kind == EK_FSTR && sm.einfo[recv].r3 != 0:
+  if sm.einfo[recv].r3 == 1: sm.einfo[recv].r3 = 2
+  return true
  storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
  if !_fresh_base(sm, recv, storage): return false
  note_temp(sc, recv, sc.in_trust, false)
@@ -210,7 +229,7 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
  for i..f.par_n: if i!=pi && !_plain(sm,sm.fparams[f.par_s+i].ty): return
  if !fstr.may_keep_view(sc,fid,pi+1): note_temp(sc,base,sc.in_trust,false)
 
-// A view may borrow a temporary until a synchronous outer call finishes.
+// A view may borrow a temporary until its synchronous call or byte comparison finishes.
 plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
  a = ctx.exprs[av]
@@ -222,8 +241,13 @@ plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
  recv = ctx.exprs[a.a].a
  if !sc.sum.is_owning_expr(sm, recv) || sm.fns[method.r1].fallible: return
  storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
- if !_fresh_base(sm, recv, storage): return
+ if !_fresh_base(sm, recv, storage) && !_fresh_buf_method(sc,recv): return
  if sc.sum.closes_slot(method.r1, 0) || sc.sum.stores_to_global(method.r1, 0): return
+ outer=ctx.exprs[call]
+ if outer.kind==EK_BINARY:
+  if !(outer.a in BO_EQ,BO_NE) || !sm.is_str_like(sm.einfo[outer.b].ty) || !sm.is_str_like(sm.einfo[outer.c].ty): return
+  note_temp(sc,recv,sc.in_trust,false,scope=call+1)
+  return
  if ctx.exprs[call].kind == EK_FSTR:
   // The standard push copies the part before its receiver is released.
   fmt = sm.einfo[call]
@@ -236,6 +260,36 @@ plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
   elif ci.rk != RK_BUILTIN || !(ci.r1 in BI_PUTS, BI_EPUTS): return
  note_temp(sc, recv, sc.in_trust, false)
 
+// A right-hand owner must be acquired after the left value, including its getter.
+pkg saved_left(sm const *Sema, p drop_plan.PendDrop) uint:
+ if p.store: return NO
+ e=sm.ctx.exprs[(p.scope as uint)-1]
+ if e.kind!=EK_BINARY: return NO
+ rhs=sm.ctx.exprs[e.c]
+ if rhs.kind==EK_CALL && sm.ctx.exprs[rhs.a].a==p.eid: return e.b
+ NO
+
+// Both comparison operands are planned together, in evaluation order.
+pkg bind_views(sm *Sema, start, id uint) uses alloc mem:
+ first=sm.drops.pend_drops[start]
+ e=sm.ctx.exprs[id]
+ for i in start..sm.drops.pend_drops.len:
+  p=sm.drops.pend_drops[i]
+  if p.scope!=first.scope || p.store!=first.store: break
+  cf=drop_plan.pending_cf(sm,p.eid)
+  if cf==NO: continue
+  _=sm.drops.pend_map.remove(p.eid)
+  view=e.a
+  if e.kind==EK_BINARY:
+   left=saved_left(sm,p)
+   view=if left==NO: e.b else: e.c
+   if left!=NO:
+    local=drop_plan.bind_value(sm,p.fid,left,NO)
+    sm.ctx.exprs[id].b=local
+  cal=sm.ctx.exprs[view].a
+  local=drop_plan.bind_value(sm,p.fid,p.eid,cf)
+  sm.ctx.exprs[cal].a=local
+
 // plan_receiver excludes escaping results and stores through arguments.
 // Keep &f"..." in the caller only for read-only, non-transferring calls.
 check_receiver_args(sc *SCtx, id uint) uses alloc mem io:
@@ -247,6 +301,7 @@ check_receiver_args(sc *SCtx, id uint) uses alloc mem io:
    borrowed = true; slot = 1 + safety_util.arg_to_param(sm, id, i)
    if sc.sum.closes_slot(fid, slot) || sc.sum.mutates_slot(fid, slot) || sc.sum.stores_to_global(fid, slot): reject = true
    src = ctx.exprs[av].a
-   if sm.einfo[src].r3 == 0: note_temp(sc, src, sc.in_trust, false)
+   if sm.einfo[src].r3 == 1: sm.einfo[src].r3 = 2
+   elif sm.einfo[src].r3 == 0: note_temp(sc, src, sc.in_trust, false)
   elif sc.sum.is_owning_expr(sm, av): reject = true
  if borrowed && reject: emit_e123(sc, id, call.file, call.line, call.col, "bind the formatted buffer before borrowing it as an argument")

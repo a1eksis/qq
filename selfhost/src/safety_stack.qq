@@ -1,31 +1,28 @@
 /// Static worst-case stack usage bound check (`--stack-limit N`, `E136`).
 
 import ast.*; import tys.*
-struct Cost: frame uint, stack ?uint, alloc_sites, realloc_sites uint, indirect bool
+struct Cost:
+ frame uint, stack ?uint, alloc_sites, realloc_sites uint, indirect bool
+ state byte // 0=unseen, 1=visiting, 2=known (stack is none if unbounded)
 
 struct SlScan:
  alloc_sites, realloc_sites uint
  cur, ret_ty uint
- c_s, c_n uint
  ind_ex uint
  addr *Vec<byte>
  seen *Vec<byte>
 
 struct SlFrame:
- u, ci uint
+ u, ci, end uint
  unb bool
  msub, best uint
 
 struct SlDfs:
  diagnose bool
- sm *Sema
  limit uint
- cpool *Vec<uint>
- cs, cn, ind, frames *Vec<uint>
- state Vec<byte> // 0=new, 1=unbounded, 2=bounded, 3=visiting
- memo, next Vec<uint>
+ cpool, next Vec<uint>
+ addr, seen Vec<byte>
  work Vec<SlFrame>
-SlDfs.close() uses alloc { state.close(); memo.close(); next.close(); work.close() }
 
 _sat_add(a, b uint) uint:
  mx = ~0
@@ -43,7 +40,7 @@ _add_slot(sm *Sema, cur *uint, ty uint):
 
 _add_callee(sc *SlScan, cpool *Vec<uint>, fid uint) uses alloc:
  if fid < sc.seen.len && sc.seen[fid] == 0:
-  sc.seen[fid] = 1; cpool.push(fid); sc.c_n++
+  sc.seen[fid] = 1; cpool.push(fid)
 
 _is_scalar(sm *Sema, ty uint) bool: interp_rt.is_scalar(sm, ty)
 
@@ -198,8 +195,9 @@ _scan_expr(sm *Sema, id uint, sc *SlScan, cpool *Vec<uint>) uses alloc mem:
   if ex.b != NO: _scan_expr(sm, ex.b, sc, cpool)
   if ex.c != NO: _scan_expr(sm, ex.c, sc, cpool)
  elif k == EK_FSTR:
-  et = sm.einfo[id].ty; if et != NO: _add_slot(sm, &sc.cur, et)
-  ei2 = sm.einfo[id]; _add_callee(sc, cpool, ei2.r1)
+  ei2 = sm.einfo[id]
+  if ei2.r3 == fstr.FSTR_STACK { sc.cur = _sat_add(_sat_align(sc.cur, 16), 288) }
+  else { et = ei2.ty; if et != NO: _add_slot(sm, &sc.cur, et); _add_callee(sc, cpool, ei2.r1) }
   for i..ei2.ord_n: _add_callee(sc, cpool, sm.tids[ei2.ord_s + i])
   for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _scan_expr(sm, pe, sc, cpool) }
  elif k == EK_ARRAY:
@@ -231,13 +229,13 @@ _fmt_path(sm *Sema, next *Vec<uint>, start uint) str uses alloc mem:
   cur = next[cur]; steps++
  sm.ctx.sp.take(&sb)
 
-_fmt_cyc(d *SlDfs, pos, u uint) str uses alloc mem:
+_fmt_cyc(sm *Sema, d *SlDfs, pos, u uint) str uses alloc mem:
  sb = str.buf_with_cap(64)
  for i in pos..d.work.len:
   if i > pos: sb.push(" -> ")
-  sb.push(safety_util.fn_disp(d.sm, d.sm.fns[d.work[i].u]))
- sb.push(" -> "); sb.push(safety_util.fn_disp(d.sm, d.sm.fns[u]))
- d.sm.ctx.sp.take(&sb)
+  sb.push(safety_util.fn_disp(sm, sm.fns[d.work[i].u]))
+ sb.push(" -> "); sb.push(safety_util.fn_disp(sm, sm.fns[u]))
+ sm.ctx.sp.take(&sb)
 
 _emit_over(sm *Sema, fi, ln, col uint, nm str, tot, lim uint, ch str) uses alloc mem io:
  sb = str.buf_with_cap(128)
@@ -247,135 +245,126 @@ _emit_over(sm *Sema, fi, ln, col uint, nm str, tot, lim uint, ch str) uses alloc
  msg = sm.ctx.sp.take(&sb)
  err_code(sm.ctx, "E136", fi, ln, col, msg)
 
-_enter_dfs(d *SlDfs, u uint) byte uses alloc mem io:
- st = d.state[u]
- if st == 3:
+// Scan a body only when the selected query or a reachable caller needs it.
+_scan_fn(sm *Sema, rows *Vec<Cost>, fi uint, cpool *Vec<uint>, addr, seen *Vec<byte>) uint:
+ f = sm.fns[fi]
+ addr.reset_zeros(f.par_n)
+ sc = SlScan{cur=rows[fi].frame ret_ty=f.ret ind_ex=NO =addr =seen}
+ for r..f.req_n: _scan_expr(sm, sm.ctx.ids[f.req_s + r], &sc, cpool)
+ _scan_stmts(sm, f.body_s, f.body_n, &sc, cpool)
+ for e..f.ens_n: _scan_expr(sm, sm.ctx.ids[f.ens_s + e], &sc, cpool)
+ if drop_plan.fn_has_drops(sm, fi):
+  for k..sm.drops.fn_cf_n[fi]: _add_callee(&sc, cpool, sm.drops.fn_cfs[sm.drops.fn_cf_s[fi] + k])
+  _, fn_ = drop_plan.fn_flags(sm, fi); for _fl..fn_: _add_slot(sm, &sc.cur, T_BOOL)
+  for pi..f.par_n { if drop_plan.is_local_drop_active(sm, fi, pi): sc.addr[pi] = 1 }
+ cur = sc.cur
+ if f.ret != NO && f.ret != T_VOID && !_is_scalar(sm, f.ret): _add_slot(sm, &cur, f.ret)
+ sbase = if f.recv != NO: 1 else: 0
+ for pi..f.par_n:
+  pt = sm.fparams[f.par_s + pi].ty
+  if pt != NO && (!_is_scalar(sm, pt) || sbase + pi >= 8 || sc.addr[pi] != 0): _add_slot(sm, &cur, pt)
+ rows[fi] = Cost{frame=_sat_align(cur, 16) alloc_sites=sc.alloc_sites realloc_sites=sc.realloc_sites indirect=sc.ind_ex!=NO state=1}
+ sc.ind_ex
+
+_enter_dfs(d *SlDfs, sm *Sema, rows *Vec<Cost>, u uint) bool uses alloc mem io:
+ st = rows[u].state
+ if st == 1:
   // The first back edge proves this function unbounded, even while its scan finishes.
-  d.state[u] = 1
+  rows[u].state = 2
   if d.diagnose:
    pos = 0
    for i..d.work.len { if d.work[i].u == u { pos = i; break } }
-   ch = _fmt_cyc(d, pos, u)
+   ch = _fmt_cyc(sm, d, pos, u)
    sb = str.buf_with_cap(128)
    sb.push("unbounded stack usage: recursion cycle '"); sb.push(ch)
    sb.push("' under --stack-limit "); sb.push_u64(d.limit)
-   f = d.sm.fns[u]; msg = d.sm.ctx.sp.take(&sb)
-   err_code(d.sm.ctx, "E136", f.file, f.line, f.col, msg)
-  return 1
- if st != 0: return st
- d.state[u] = 3
- unb = d.ind[u] != NO
- if unb && d.diagnose:
-  ex = d.sm.ctx.exprs[d.ind[u]]
+   f = sm.fns[u]; msg = sm.ctx.sp.take(&sb)
+   err_code(sm.ctx, "E136", f.file, f.line, f.col, msg)
+ if st != 0: return false
+ start = d.cpool.len
+ ind = _scan_fn(sm, rows, u, &d.cpool, &d.addr, &d.seen)
+ for i in start..d.cpool.len: d.seen[d.cpool[i]] = 0
+ if ind != NO && d.diagnose:
+  ex = sm.ctx.exprs[ind]
   sb = str.buf_with_cap(128)
-  nm = safety_util.fn_disp(d.sm, d.sm.fns[u])
+  nm = safety_util.fn_disp(sm, sm.fns[u])
   sb.push("unbounded stack usage: indirect call in '"); sb.push(nm)
   sb.push("' under --stack-limit "); sb.push_u64(d.limit)
-  msg = d.sm.ctx.sp.take(&sb)
-  err_code(d.sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
- d.work.push(SlFrame{u=u ci=0 unb=unb msub=0 best=NO})
- 0
+  msg = sm.ctx.sp.take(&sb)
+  err_code(sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
+ d.work.push(SlFrame{=u ci=start end=d.cpool.len unb=ind!=NO best=NO})
+ true
 
-_dfs(d *SlDfs, root uint) bool uses alloc mem io:
- st0 = d.state[root]
- if st0 == 1 || st0 == 2: return st0 == 2
- d.work.len = 0
- r0 = _enter_dfs(d, root)
- if r0 != 0: return r0 == 2
- while d.work.len > 0:
-  wi = d.work.len - 1
-  u = d.work[wi].u; ci = d.work[wi].ci
-  if ci < d.cn[u]:
-   c = d.cpool[d.cs[u] + ci]
-   d.work[wi].ci = ci + 1
-   rc = _enter_dfs(d, c)
-   if rc == 1: d.work[wi].unb = true
-   elif rc == 2:
-    if d.work[wi].best == NO || d.memo[c] > d.work[wi].msub { d.work[wi].msub = d.memo[c]; d.work[wi].best = c }
+SlFrame._child(c uint, stack ?uint):
+ n = stack else { unb = true; return }
+ if best == NO || n > msub { msub = n; best = c }
+
+_init_rows(sm *Sema, rows *Vec<Cost>):
+ rows.grow_fill(sm.fns.len, Cost{frame=16})
+ // Hidden uses are materialized only after source diagnostics.
+ for i..sm.drops.pend_drops.len:
+  p = sm.drops.pend_drops[i]
+  if p.scope != 0: _add_slot(sm, &rows[p.fid].frame, p.ty)
+
+/// Only numeric estimates live across requests. The session clears them on edits.
+pkg SlDfs.estimate(sm *Sema, rows *Vec<Cost>, root uint) ?uint uses alloc mem io:
+ if rows.len == 0: _init_rows(sm, rows)
+ if rows[root].state == 2: return rows[root].stack
+ seen.grow_zeros(sm.fns.len)
+ cpool.clear()
+ _ = _enter_dfs(self, sm, rows, root)
+ while work.len > 0:
+  wi = work.len - 1
+  u = work[wi].u; ci = work[wi].ci
+  // An unknown bound settles this estimate. Diagnostics still visit every edge.
+  if ci < work[wi].end && (diagnose || !work[wi].unb):
+   c = cpool[ci]
+   work[wi].ci++
+   if !_enter_dfs(self, sm, rows, c): work[wi]._child(c, rows[c].stack)
   else:
-   unb = d.work[wi].unb; msub = d.work[wi].msub; best = d.work[wi].best
-   d.work.len--
-   if unb { d.state[u] = 1 }
-   else { d.memo[u] = _sat_add(d.frames[u], msub); d.next[u] = best; d.state[u] = 2 }
-   if d.work.len > 0:
-    pi = d.work.len - 1
-    if unb: d.work[pi].unb = true
-    elif d.work[pi].best == NO || d.memo[u] > d.work[pi].msub { d.work[pi].msub = d.memo[u]; d.work[pi].best = u }
- d.state[root] == 2
+   if !work[wi].unb:
+    rows[u].stack = _sat_add(rows[u].frame, work[wi].msub)
+    if diagnose: next[u] = work[wi].best
+   rows[u].state = 2
+   work.len--
+   if wi > 0:
+    cpool.len = work[wi-1].end
+    work[wi-1]._child(u, rows[u].stack)
+ rows[root].stack
 
 check_stack_limit(sm *Sema, has_lim bool, limit uint) uses alloc mem io:
  if !has_lim: return
- use unused = vec.new<Cost>()
- _analyze(sm, limit, true, &unused)
-
-/// One record per checked function. An unknown callee makes the whole chain unknown.
-estimates(sm *Sema, rows *Vec<Cost>) uses alloc mem io:
- rows.reserve(sm.fns.len)
- _analyze(sm, 0, false, rows)
-
-_analyze(sm *Sema, limit uint, diagnose bool, rows *Vec<Cost>) uses alloc mem io:
  nf = sm.fns.len
- use cpool = vec.new<uint>(); use cs = vec.with_cap<uint>(nf); use cn = vec.with_cap<uint>(nf)
- use ind = vec.with_cap<uint>(nf); use frames = vec.with_cap<uint>(nf)
- use seen = vec.zeros<byte>(nf); use addr = vec.new<byte>()
- pending = 0
- for fi..nf:
-  f = sm.fns[fi]; addr.len = 0
-  for _k..f.par_n: addr.push(0)
-  sc = SlScan{cur=16 ret_ty=f.ret c_s=cpool.len c_n=0 ind_ex=NO addr=&addr seen=&seen}
-  // Hidden uses are materialized only after source diagnostics.
-  while pending<sm.drops.pend_drops.len && sm.drops.pend_drops[pending].fid==fi:
-   p=sm.drops.pend_drops[pending]; pending++
-   if p.scope!=0: _add_slot(sm,&sc.cur,p.ty)
-  for r..f.req_n: _scan_expr(sm, sm.ctx.ids[f.req_s + r], &sc, &cpool)
-  _scan_stmts(sm, f.body_s, f.body_n, &sc, &cpool)
-  for e..f.ens_n: _scan_expr(sm, sm.ctx.ids[f.ens_s + e], &sc, &cpool)
-  if drop_plan.fn_has_drops(sm, fi):
-   for k..sm.drops.fn_cf_n[fi]: _add_callee(&sc, &cpool, sm.drops.fn_cfs[sm.drops.fn_cf_s[fi] + k])
-   _, fn_ = drop_plan.fn_flags(sm, fi); for _fl..fn_: _add_slot(sm, &sc.cur, T_BOOL)
-   for pi..f.par_n { if drop_plan.is_local_drop_active(sm, fi, pi): sc.addr[pi] = 1 }
-  cur = sc.cur
-  if f.ret != NO && f.ret != T_VOID && !_is_scalar(sm, f.ret): _add_slot(sm, &cur, f.ret)
-  sbase = if f.recv != NO: 1 else: 0
-  for pi..f.par_n:
-   pt = sm.fparams[f.par_s + pi].ty
-   if pt != NO && (!_is_scalar(sm, pt) || sbase + pi >= 8 || sc.addr[pi] != 0): _add_slot(sm, &cur, pt)
-  cs.push(sc.c_s); cn.push(sc.c_n); ind.push(sc.ind_ex); frames.push(_sat_align(cur, 16))
-  if !diagnose: rows.push(Cost{frame=frames[fi] alloc_sites=sc.alloc_sites realloc_sites=sc.realloc_sites indirect=sc.ind_ex!=NO})
-  for k..sc.c_n: sc.seen[cpool[sc.c_s + k]] = 0
- use d = SlDfs{=diagnose sm=sm limit=limit cpool=&cpool cs=&cs cn=&cn ind=&ind frames=&frames state=vec.zeros<byte>(nf) memo=vec.zeros<uint>(nf) next=vec.zeros<uint>(nf) work=vec.new<SlFrame>()}
- if !diagnose:
-  for i..nf { if _dfs(&d, i): rows[i].stack = d.memo[i] }
-  return
+ rows = vec.new<Cost>()
+ d = SlDfs{diagnose=true =limit next=vec.zeros<uint>(nf)}
  use roots = vec.new<uint>()
  for fi..nf { f = sm.fns[fi]; if !f.is_test && f.recv == NO && f.name == "main" { roots.push(fi) } }
  if roots.len == 0:
   for fi..nf { f = sm.fns[fi]; if !f.is_test && f.module == 0 && !drop_plan.is_helper(sm, fi) { roots.push(fi) } }
  for ri..roots.len:
   r = roots[ri]
-  if _dfs(&d, r) && d.memo[r] > limit:
+  n = d.estimate(sm, &rows, r) else continue
+  if n > limit:
    f = sm.fns[r]; ch = _fmt_path(sm, &d.next, r); nm = safety_util.fn_disp(sm, f)
-   _emit_over(sm, f.file, f.line, f.col, nm, d.memo[r], limit, ch)
+   _emit_over(sm, f.file, f.line, f.col, nm, n, limit, ch)
  has_gi = false; g0 = NO
  for gi..sm.globals.len { if sm.globals[gi].val != NO { if !has_gi { has_gi = true; g0 = gi } } }
  if has_gi:
-  addr.len = 0; use gcs = vec.new<uint>()
-  gs = SlScan{cur=16 ret_ty=NO c_s=0 c_n=0 ind_ex=NO addr=&addr seen=&seen}
+  gcs = vec.new<uint>()
+  d.addr.clear(); d.seen.grow_zeros(nf)
+  gs = SlScan{cur=16 ret_ty=NO ind_ex=NO addr=&d.addr seen=&d.seen}
   for gi..sm.globals.len { if sm.globals[gi].val != NO { _scan_expr(sm, sm.globals[gi].val, &gs, &gcs) } }
-  unb = false
-  if gs.ind_ex != NO:
-   unb = true; ex = sm.ctx.exprs[gs.ind_ex]
+  for c in gcs: d.seen[c] = 0
+  init = SlFrame{best=NO unb=gs.ind_ex!=NO}
+  if init.unb:
+   ex = sm.ctx.exprs[gs.ind_ex]
    sb = str.buf_with_cap(96)
    sb.push("unbounded stack usage: indirect call in '__qq_init' under --stack-limit "); sb.push_u64(limit)
    msg = sm.ctx.sp.take(&sb)
    err_code(sm.ctx, "E136", ex.file, ex.line, ex.col, msg)
-  msub = 0; best = NO
-  for k..gcs.len:
-   c = gcs[k]
-   if !_dfs(&d, c): unb = true
-   elif best == NO || d.memo[c] > msub { msub = d.memo[c]; best = c }
-  tot = _sat_align(gs.cur, 16); tot = _sat_add(tot, msub)
-  if !unb && tot > limit:
+  for c in gcs: init._child(c, d.estimate(sm, &rows, c))
+  tot = _sat_add(_sat_align(gs.cur, 16), init.msub)
+  if !init.unb && tot > limit:
    ch = "__qq_init"
-   if best != NO { bc = _fmt_path(sm, &d.next, best); ch = trust { pool.join2(&sm.ctx.sp, "__qq_init -> ", bc) } }
+   if init.best != NO { bc = _fmt_path(sm, &d.next, init.best); ch = trust { pool.join2(&sm.ctx.sp, "__qq_init -> ", bc) } }
    gl = sm.globals[g0]; _emit_over(sm, gl.file, gl.line, gl.col, "__qq_init", tot, limit, ch)

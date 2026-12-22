@@ -19,18 +19,33 @@ file_url_path(sp *Pool, u str) str uses alloc mem:
   return sp.dup(u[7..])
  ""
 
+_authority_ok(rest str) bool:
+ auth = if sl = str.index_of_byte(rest, '/'): rest[..sl] else: rest
+ if auth.len == 0: return false
+ host = auth
+ if at = str.last_index_of_byte(auth, '@'):
+  user = auth[..at]
+  if user.len == 0 || user[0] == '-': return false
+  host = auth[at + 1..]
+ host.len > 0 && host[0] != '-'
+
 validate_git_url(url str, allow_file bool, err *str) int uses mem:
  if url.len == 0 || url[0] == '-':
   *err = "bad_git_url"; return -1
  for b in url:
-  if b == 0 || str.is_space(b) { *err = "bad_git_url"; return -1 }
+  if b < 0x20 || b == 0x7f || str.is_space(b) { *err = "bad_git_url"; return -1 }
  if is_http_plain(url) { *err = "insecure_http"; return -1 }
- if str.starts_with(url, "https://") || str.starts_with(url, "ssh://"):
+ if str.starts_with(url, "https://"):
+  if !_authority_ok(url[8..]) { *err = "bad_git_url"; return -1 }
+  return 0
+ if str.starts_with(url, "ssh://"):
+  if !_authority_ok(url[6..]) { *err = "bad_git_url"; return -1 }
   return 0
  if str.starts_with(url, "git@"):
   rest = url[4..]
-  host = if sl = str.index_of_byte(rest, '/'): rest[..sl] else: rest
-  if host.len == 0 || str.contains(host, "::") { *err = "bad_git_url"; return -1 }
+  col = str.index_of_byte(rest, ':') else { *err = "bad_git_url"; return -1 }
+  host = rest[..col]; path = rest[col + 1..]
+  if host.len == 0 || host[0] == '-' || path.len == 0 || str.contains(host, "/") || str.contains(host, "::") { *err = "bad_git_url"; return -1 }
   return 0
  if str.starts_with(url, "file://"):
   if !allow_file { *err = "git_file_denied"; return -1 }
@@ -42,7 +57,7 @@ validate_git_rev(rev str, err *str) bool uses mem:
  if rev.len == 0 || rev[0] == '-' { *err = "bad_git_rev"; return false }
  if str.contains(rev, "..") { *err = "bad_git_rev"; return false }
  for b in rev:
-  if b == 0 || b == ':' || str.is_space(b) { *err = "bad_git_rev"; return false }
+  if b < 0x20 || b == 0x7f || b == ':' || str.is_space(b) { *err = "bad_git_rev"; return false }
  true
 
 _read_capped(path str, max_bytes uint, read_err str, big_err str, out *Buf, err *str) bool uses io alloc mem:
@@ -62,13 +77,62 @@ _read_capped(path str, max_bytes uint, read_err str, big_err str, out *Buf, err 
  _=close_fd(fd as uint)
  true
 
-_curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem:
+mut _curl_ver int = 0
+
+_ver_u(s str, pos *uint) ?uint:
+ i = *pos
+ if i >= s.len || !('0' <= s[i] <= '9'): return none
+ v = 0
+ while i < s.len && '0' <= s[i] <= '9':
+  d = (s[i] - '0') as uint
+  if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5): return none
+  v = v * 10 + d; i++
+ *pos = i; v
+
+_curl_ver_ok(s str) bool:
+ if !str.starts_with(s, "curl "): return false
+ p = 5
+ maj = _ver_u(s, &p) else return false
+ if p >= s.len || s[p] != '.': return false
+ p++
+ min = _ver_u(s, &p) else return false
+ if p >= s.len || s[p] != '.': return false
+ p++
+ _ = _ver_u(s, &p) else return false
+ if p < s.len && !(s[p] in ' ', '\t', '\r', '\n'): return false
+ maj > 8 || (maj == 8 && min >= 4)
+
+_curl_at_least_8_4() bool uses io alloc mem state:
+ if _curl_ver != 0: return _curl_ver > 0
+ _curl_ver = -1
+ td = fs.temp_dir_new("qq_cv_") !_: return false
+ defer _ = fs.remove_all(td.as_str())
+ vp = f"{td.as_str()}/ver"
+ p = vp.as_str()
+ rc = -1 as int
+ if os.env_or("OS", "") == "Windows_NT":
+  for c in p: if c in 0, '\r', '\n', '"', '%': return false
+  cmd = f"curl -q --version > \"{p}\" 2>NUL"
+  rc = os.exec(["cmd.exe", "/D", "/V:OFF", "/S", "/C", cmd.as_str()])
+ else:
+  rc = os.exec(["/bin/sh", "-c", "curl -q --version > \"$1\" 2>/dev/null", "qq-curl-ver", p])
+ if rc != 0: return false
+ buf = str.buf_new(); te = ""
+ if _read_capped(p, 4096, "curl_fail", "curl_fail", &buf, &te) && _curl_ver_ok(buf.as_str()):
+  _curl_ver = 1
+ _curl_ver > 0
+
+_curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem state:
  if is_http_plain(url) { *err = "insecure_http"; return false }
  if !is_https(url) { *err = "url_scheme_denied"; return false }
+ for b in url:
+  if b <= 0x20 || b == 0x7f { *err = "bad_url"; return false }
+ if !_curl_at_least_8_4() { *err = "curl_fail"; return false }
  av = vec.new<str>()
- av.push("curl"); av.push("-fsSL")
+ av.push("curl"); av.push("-q"); av.push("-fsSLg")
  av.push("--proto"); av.push("=https")
  av.push("--proto-redir"); av.push("=https")
+ av.push("--max-redirs"); av.push("8")
  av.push("--connect-timeout"); av.push("15")
  av.push("--max-time"); av.push("120")
  av.push("--max-filesize"); av.push(max_sz)
@@ -79,7 +143,7 @@ _curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem:
  if rc != 0 { *err = "curl_fail"; return false }
  true
 
-fetch_index_text(sp *Pool, url str, err *str) str uses io alloc mem:
+fetch_index_text(sp *Pool, url str, err *str) str uses io alloc mem state:
  fp = file_url_path(sp, url)
  if fp.len > 0:
   if !require_real_file(sp, fp, err): return ""
@@ -151,9 +215,10 @@ extract_tgz(sp *Pool, archive str, dest str, err *str) bool uses io alloc mem:
    tgt = _ensure_parents(sp, dest, nm, false, err)
    if tgt.len == 0 { ok = false; break }
    if fs.path_kind(tgt) != fs.PK_MISSING { *err = "tar_dup"; ok = false; break }
-   wok = true
-   fs.write_all(tgt, ar.entry_data(i)) !_: wok = false
-   if !wok { *err = "tar_write"; ok = false; break }
+   fd = open_fd(tgt, 4, 0o600)
+   if fd < 0 { *err = "tar_dup"; ok = false; break }
+   wok = io.write_all_fd(fd, ar.entry_data(i))
+   if close_fd(fd as uint) != 0 || !wok { _=remove_file(tgt); *err = "tar_write"; ok = false; break }
  ar.close()
  tar_buf.close()
  ok
@@ -205,7 +270,7 @@ _file_under_reg(sp *Pool, reg_dir str, fp str, err *str) str uses io alloc mem:
  require_under(sp, base, rel, false, err)
 
 /// Fetches a registry `[[version]].source` (`dir:`, `tar:`, `url:`) into a staging dir. Sets `tmp_out` for cleanup.
-materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem:
+materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem state:
  *tmp_out = ""
  reg_dir = file_url_path(sp, base)
  if str.starts_with(src, "dir:"):
@@ -246,7 +311,7 @@ materialize_source(sp *Pool, base str, src str, exp_sha str, tmp_out *str, err *
  if !extract_tgz(sp, arc, ext, err): return ""
  pick_extracted_root(sp, ext, exp_sha, err)
 
-fetch_url_tgz(sp *Pool, url str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem:
+fetch_url_tgz(sp *Pool, url str, exp_sha str, tmp_out *str, err *str) str uses io alloc mem state:
  *tmp_out = ""
  if is_http_plain(url) { *err = "insecure_http"; return "" }
  if !is_https(url) { *err = "url_scheme_denied"; return "" }
@@ -288,16 +353,11 @@ _checkout(sp *Pool, td, url, rev str, af bool, err *str) str uses io alloc mem:
   *err="git_init_fail"; return ""
  if _git_run(dir,af,["fetch","--quiet","--no-tags","--depth","1","--",url,rev])==0:
   if _git_run(dir,af,["checkout","--detach","--quiet","FETCH_HEAD","--"])==0: return dir
- // Preserve explicit short IDs and revision expressions that need local history.
- if !oid:
-  history=join_raw(sp,td,"history")
-  if _git_run("",af,["clone","--quiet","--no-checkout","--",url,history])==0:
-   if _git_run(history,af,["checkout","--detach","--quiet",rev,"--"])==0: return history
  *err="git_checkout_fail"
  ""
 
 /// Resolve the checkout itself, including annotated tags, before caching its tree.
-clone_git(sp *Pool, url, rev str, direct bool, tmp_out, commit, err *str) str uses io alloc mem:
+clone_git(sp *Pool, url, rev str, direct bool, tmp_out, commit, err *str) str uses io alloc mem state:
  *tmp_out = ""
  uf = validate_git_url(url, direct, err)
  if uf < 0 || !validate_git_rev(rev, err): return ""

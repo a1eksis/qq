@@ -91,7 +91,7 @@ main():
  assert(choose(4,false)==5&&choose("x",true)==3&&choose("x",false)==9)
  assert(early("x")==3&&early(4)==5)
 """),
-    _run("scopes", _TRACE + """probe<T>(v T) uses mem:
+    _run("scopes", _TRACE + """probe<T>(v T) uses state:
  if T.is_int:
   a=Leaf{1}
   defer record(2)
@@ -102,7 +102,7 @@ main():
    defer record(5)
   _: record(6)
  record(7)
-main() uses mem:
+main() uses state:
  probe(1)
  assert(trace==213547&&count==6)
  probe(false)
@@ -169,8 +169,8 @@ total<T>(v T) uint:
    if nx=f.get(v): s+=total(*nx)
   else: s+=f.get(v)
  s
-digits<T>(v T) uint:
- assert(T.kind=="tuple"&&T.field_count==2)
+digits<T>(v T, width uint=(T,T).size) uint:
+ assert(T.kind=="tuple"&&T.field_count==2&&width==2*T.size)
  s=0
  for i,f in T.fields:
   assert(f.index==i&&f.offset==i*8&&f.align==8)
@@ -181,18 +181,20 @@ digits<T>(v T) uint:
   else: s=s*10+f.get(v)
  s
 main():
+ assert((*int).is_pointer)
+ assert((int,str).kind=="tuple")
  a=Node<uint>{4,none}
  b=Node<uint>{3,&a}
  assert(total(b)==7&&digits((1,(2,3)))==123)
 """),
     _run("drop", _TRACE + """struct Pair: a,b Leaf
-Pair.close() uses mem:
+Pair.close() uses state:
  for f in Pair.fields: drop_val(f.ptr(self))
-probe(stop bool) uses mem:
+probe(stop bool) uses state:
  p=Pair{Leaf{1},Leaf{2}}
  if stop: return
  p.close()
-main() uses mem:
+main() uses state:
  probe(true)
  probe(false)
  assert(trace==1212&&count==4)
@@ -200,13 +202,13 @@ main() uses mem:
     _run("variants", _TRACE + """import ops
 struct Table: variants uint[2]
 enum Op: Nop, Show(str), Replace(old str,new str), Stop
-inspect<T>(limit uint) uses mem:
+inspect<T>(limit uint) uses state:
  for i,v in T.variants if v.index<limit:
   defer record(i+1)
   if v.field_count==0: continue
   if v.name=="Replace": break
   record(v.field_count+4)
-main() uses mem:
+main() uses state:
  inspect<Op>(4)
  assert(trace==1523 && count==4)
  n=0
@@ -284,7 +286,7 @@ probe(p *Row):
 get(i uint) ?uint:
  if i==1: return none
  i+1
-probe<T>(v T) uses mem:
+probe<T>(v T) uses state:
  for i,f in T.fields:
   use a=Leaf{i+1}
   x=get(i) else break
@@ -300,7 +302,7 @@ probe<T>(v T) uses mem:
  for i,f in T.fields:
   x=match i { 1: continue; _: i+1 }
   record(x)
-main() uses mem:
+main() uses state:
  probe(R{})
  assert(trace==112112313&&count==9)
 """),
@@ -346,7 +348,8 @@ probe<T>(v T) uint:
   for f in a: n=n*10+f.name
   if i=value(): n=n*10+i
   assert(n==1563&&i==f.index)
-  seen+=i
+  Info=&a[0]
+  if (*Info).name==5: seen+=i
  seen
 main(): assert(probe(R{})==3)
 """),

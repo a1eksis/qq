@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -212,44 +213,83 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         })
         .unwrap_or_else(|| "app".into());
 
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("qqc init: {e}");
+        return 1;
+    }
+    let root = match super::init_fs::Root::open(&dir) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("qqc init: {e}");
+            return 1;
+        }
+    };
     let toml_path = dir.join("qq.toml");
-    let has_manifest = toml_path.symlink_metadata().is_ok();
+    let has_manifest = match root.entry_exists("qq.toml") {
+        Ok(exists) => exists,
+        Err(e) => {
+            eprintln!("qqc init: {e}");
+            return 1;
+        }
+    };
     if lib && has_manifest {
         eprintln!("qqc init: exists: {}", toml_path.display());
         return 1;
     }
     let entry = if lib { "src/lib.qq" } else { "src/main.qq" };
     let source = dir.join(entry);
-    let existing = source.symlink_metadata();
-    if existing.as_ref().is_ok_and(|m| !m.is_file()) {
-        eprintln!("qqc init: exists: {}", source.display());
-        return 1;
-    }
-    let src_dir = dir.join("src");
-    if let Err(e) = fs::create_dir_all(&src_dir) {
-        eprintln!("qqc init: {e}");
-        return 1;
-    }
+    let src_dir = match root.open_or_create_dir("src") {
+        Ok(src) => src,
+        Err(e) => {
+            eprintln!("qqc init: {e}");
+            return 1;
+        }
+    };
+    let source_name = if lib { "lib.qq" } else { "main.qq" };
+    let source_exists = match src_dir.regular_file_exists(source_name) {
+        Ok(exists) => exists,
+        Err(e) => {
+            eprintln!("qqc init: {}: {e}", source.display());
+            return 1;
+        }
+    };
     // TOML basic strings also require DEL to be escaped.
     let toml = format!(
         "name = \"{}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\nsrc = \"src\"\n",
         crate::span::json_esc(&name).replace('\x7f', "\\u007f")
     );
-    if !has_manifest
-        && let Err(e) = fs::write(&toml_path, toml)
-    {
-        eprintln!("qqc init: {e}");
-        return 1;
+    if !has_manifest {
+        match root.create_file("qq.toml") {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(toml.as_bytes()) {
+                    eprintln!("qqc init: {e}");
+                    return 1;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !lib => {}
+            Err(e) => {
+                eprintln!("qqc init: {e}");
+                return 1;
+            }
+        }
     }
-    if existing.is_err() {
+    if !source_exists {
         let mut code = String::from("message(s str) str: if s==\"\": \"hi\" else: s\n\n");
         if !lib {
             code.push_str("main() uses io: puts(message(arg(1)))\n\n");
         }
         code.push_str("test \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n");
-        if let Err(e) = fs::write(&source, code) {
-            eprintln!("qqc init: {e}");
-            return 1;
+        match src_dir.create_file(source_name) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(code.as_bytes()) {
+                    eprintln!("qqc init: {e}");
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("qqc init: {e}");
+                return 1;
+            }
         }
     }
     stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));

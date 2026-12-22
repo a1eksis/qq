@@ -304,7 +304,7 @@ fn emit_entry_call(s: &mut String, prog: &MirProgram, fid: FnId, report_mode: bo
         if report_mode {
             let _ = writeln!(s, "{pad}fflush(stdout); fprintf(stderr, \"\\x1eQQ_RET %llu %u\\n\", (unsigned long long)res.v, res.e);\n{pad}return 0;");
         } else {
-            let _ = writeln!(s, "{pad}if (res.e) {{ fflush(stdout); fprintf(stderr, \"qq error 0x%08x\\n\", res.e); return 1; }}");
+            rt::emit_entry_error(s, prog, fid, pad);
             let _ = writeln!(s, "{pad}return {};", if ef.returns_val { "(int)(res.v & 255)" } else { "0" });
         }
     } else if ef.returns_val {
@@ -480,7 +480,7 @@ pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), S
     // Stage beside the requested output so a failed link preserves the previous build.
     let dir = out_path.parent().ok_or("missing output file name")?;
     let bin = compile_temp(c_src, opt, dir)?;
-    std::fs::rename(&bin.path, out_path)
+    crate::backend::publish_output(&bin.path, out_path)
         .map_err(|e| format!("move {}: {e}", out_path.display()))
 }
 

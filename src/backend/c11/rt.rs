@@ -106,6 +106,18 @@ pub(super) const REPORT_STDIO: &str = "\
 #endif
 ";
 
+pub(super) fn emit_entry_error(s: &mut String, prog: &MirProgram, fid: crate::types::FnId, pad: &str) {
+    use std::fmt::Write;
+    let _ = writeln!(s, "{pad}if (res.e) {{ fflush(stdout); switch (res.e) {{");
+    if prog.main_fn == Some(fid) {
+        for code in &prog.main_errors {
+            let Some(name) = prog.err_tags.get(code) else { continue };
+            let _ = writeln!(s, "{pad} case {code}u: fputs(\"qq error: {name}\\n\", stderr); break;");
+        }
+    }
+    let _ = writeln!(s, "{pad} default: fprintf(stderr, \"qq error 0x%08x\\n\", res.e);\n{pad}}} return 1; }}");
+}
+
 pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
     use RuntimeFn::*;
     let exit_code = if report_mode {
@@ -123,7 +135,7 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
         (u.has(FileSize), "static uint64_t qq_file_size(uint64_t fd) { struct stat st; if (fstat((int)fd, &st) != 0 || !S_ISREG(st.st_mode)) return UINT64_MAX; return (uint64_t)(int64_t)st.st_size; }\n"),
         (u.has(FileExists), "static uint64_t qq_file_exists(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t ok = access(r, F_OK) == 0 ? 1 : 0; free(r); return ok; }\n"),
         (u.has(RemoveFile), "static uint64_t qq_remove_file(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t rc = (uint64_t)(int64_t)unlink(r); free(r); return rc; }\n"),
-        (u.has(Mkdir), "static uint64_t qq_mkdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int64_t rc = 0; if (*r) { for (char *q = r + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(r, 0755); *q = '/'; } } if (mkdir(r, 0755) != 0 && errno != EEXIST) rc = -1; free(r); return (uint64_t)rc; }\n"),
+        (u.has(Mkdir), "static uint64_t qq_mkdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int64_t rc = 0; if (*r) { for (char *q = r + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(r, 0700); *q = '/'; } } if (mkdir(r, 0700) != 0 && errno != EEXIST) rc = -1; free(r); return (uint64_t)rc; }\n"),
         (u.has(ChmodExec), "static uint64_t qq_chmod_exec(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t rc = (uint64_t)(int64_t)chmod(r, 0755); free(r); return rc; }\n"),
         (u.has(PathKind), "static uint64_t qq_path_kind(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); struct stat st; int rc = lstat(r, &st); free(r); if (rc != 0) return UINT64_MAX; return S_ISREG(st.st_mode) ? 1ULL : S_ISDIR(st.st_mode) ? 2ULL : S_ISLNK(st.st_mode) ? 3ULL : 0ULL; }\n"),
         (u.has(ReadDir), "static uint64_t qq_read_dir(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); DIR *d = opendir(r); free(r); uint64_t len = 0; if (!d) { if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } size_t cap = 64, used = 0; char *buf = (char*)malloc(cap); if (!buf) { closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } struct dirent *e; while ((e = readdir(d)) != NULL) { const char *nm = e->d_name; if (nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2]))) continue; size_t nl = strlen(nm); if (nl >= ~(size_t)0 - used) { free(buf); closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } size_t need = used + nl + 1; if (need > cap) { size_t nc = cap; while (nc < need) nc = nc <= (~(size_t)0 >> 1) ? nc * 2 : need; char *nb = (char*)realloc(buf, nc); if (!nb) { free(buf); closedir(d); if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return 0; } buf = nb; cap = nc; } memcpy(buf + used, nm, nl); buf[used + nl] = 0; used = need; } closedir(d); len = (uint64_t)used; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return (uint64_t)(uintptr_t)buf; }\n"),

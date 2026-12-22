@@ -51,7 +51,7 @@ fn non_null_function_pointers() {
 
 #[test]
 fn safe_casts() {
-    let dir = TempDir::with_mutex();
+    let dir = TempDir::with_std();
     // Whitelist safe `as` casts & `bytes(...)`
     dir.rejects("sb", "f(s str): _ = s as bytes\n", "E105");
     dir.rejects("kb", "const K byte[4] = [1, 2, 3, 4]\nf(): _ = K as bytes\n", "E105");
@@ -66,7 +66,7 @@ fn safe_casts() {
 
 #[test]
 fn constant_receivers_and_slices() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // mutating/closing method call on const *S rejected with E114; read-only allowed
     dir.rejects("mut", "struct S: x uint\nS.set(v uint): x = v\nf(p const *S): p.set(9)\n", "E114");
     dir.rejects("close", "import std/vec\nf(p const *vec.Vec<uint>) uses alloc: p.close()\n", "E114");
@@ -83,7 +83,7 @@ fn constant_receivers_and_slices() {
 
 #[test]
 fn packed_fields() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // taking address of packed struct field with align > 1 requires MEM
     dir.rejects("packed", "packed struct P: a byte, b uint\nf(p *P): _ = &p.b\n", "E105");
     dir.accepts("align1", "packed struct P: a byte, b uint\nf(p *P): _ = &p.a\n");
@@ -92,7 +92,7 @@ fn packed_fields() {
 
 #[test]
 fn arithmetic_and_slice_aliases() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // reject ptr + ptr and ptr += ptr; allow ptr += int (byte offset) under uses mem
     dir.rejects("add", "f(p *byte, q *byte) uses mem: _ = p + q\n", "E116");
     dir.rejects("adda", "f(p *byte, q *byte) uses mem: p += q\n", "E116");

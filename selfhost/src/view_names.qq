@@ -1,0 +1,114 @@
+/// Target keywords and generated identifiers for the read-only views.
+import ast.*
+import view_expr.*
+
+py_reserved(s str) bool: s in "False","None","True","and","as","assert","async","await","break","class","continue","def","del","elif","else","except","finally","for","from","global","if","import","in","is","lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"
+
+// A dollar prefix is valid in JavaScript and cannot collide with a qq identifier.
+js_reserved(s str) bool:
+ s in "arguments","await","break","case","catch","class","const","continue","debugger","default","delete","do","else","enum","eval","export","extends","false","finally","for","function","if","implements","import","in","instanceof","interface","let","new","null","package","private","protected","public","return","static","super","switch","this","throw","true","try","typeof","var","void","while","with","yield"
+
+_go_reserved(name str) bool:
+ name in "break","default","func","interface","select","case","defer","go","map","struct","chan","else","goto","package","switch","const","fallthrough","if","range","type","continue","for","import","return","var"
+
+// A module's implicit name may be synthetic. Give it the same alias as its selectors.
+go_escape(use v *View,name str) bool uses alloc:
+ if !_go_reserved(name): return false
+ for _..go_prefix: out.push_byte('q')
+ true
+
+go_prefix(src str,tokens const *Vec<tok.Tok>) uint:
+ n=1
+ for t in *tokens:
+  if t.kind!=tok.TK_IDENT||t.len<3||src[t.start]!='q': continue
+  id=src[t.start..t.start+t.len];i=0
+  while i<id.len&&id[i]=='q': i++
+  if _go_reserved(id[i..]): n max=i+1
+ n
+
+py_suffix(src str,tokens const *Vec<tok.Tok>) uint:
+ n=1
+ for t in *tokens:
+  if t.kind!=tok.TK_IDENT||t.len<2||src[t.start+t.len-1]!='_': continue
+  id=src[t.start..t.start+t.len];i=id.len
+  while i>0&&id[i-1]=='_': i--
+  if py_reserved(id[..i]): n max=id.len-i+1
+ n
+
+// Keep generated locals distinct from source names.
+local(use v *View,tokens const *Vec<tok.Tok>,name str) str uses alloc mem:
+ key=name;i=0
+ while true:
+  found=false
+  for t in tokens:
+   if t.kind==tok.TK_IDENT&&t.len==key.len&&src[t.start..t.start+t.len]==key {found=true;break}
+  if !found: return key
+  i++;key=pool.join_u(&tree.sp,name,i)
+ name
+
+// Implicit fields require a local declaration, never a guess about an import.
+record(ctx const *Ctx,ty uint) str:
+ if ty>=ctx.tys.len: return ""
+ t=ctx.tys[ty]
+ if t.kind==TE_PTR: t=ctx.tys[t.a]
+ if t.kind!=TE_NAMED: return ""
+ for d in ctx.decls: if d.kind==DK_STRUCT&&d.name==t.s: return d.name
+ ""
+
+// Prefer the subject's type. Otherwise require an unambiguous local variant.
+variant(use v *View,name str,ty uint=NO) uses alloc:
+ with tree
+ if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+ expected=if ty<tys.len&&tys[ty].kind==TE_NAMED: tys[ty].s else: ""
+ owner=""
+ for d in decls:
+  if d.kind!=DK_ENUM||expected.len>0&&expected!=d.name: continue
+  for j..d.d:
+   if variants[d.c+j].name!=name: continue
+   if owner.len>0 {raw=true;return}
+   owner=d.name
+ if owner.len==0 {raw=true;return}
+ if lang==PY: v.py_name(owner)
+ else:
+  if lang==GO: _=go_escape(v,owner)
+  out.push(owner)
+ v.put(if lang==GO&&has_name(go_enums.as_slice(),owner): "_" else: ".")
+ v.put(name,true)
+
+// The file reader has no signatures for imports or dynamically bound callees.
+declaration(use v *View,call Expr) uint:
+ with tree
+ callee=exprs[call.a];recv=""
+ if callee.kind==EK_IDENT:
+  if v.known(callee.s): return NO
+  if v.field(callee.s): recv=receiver
+ elif callee.kind==EK_FIELD:
+  base=exprs[callee.a]
+  ty=v.bound_type(base)
+  if base.kind==EK_IDENT:
+   if base.s=="self": recv=receiver
+   if b=v.binding(base.s): ty=b.ty
+  if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+  if ty<tys.len&&tys[ty].kind==TE_NAMED: recv=tys[ty].s
+  if recv.len==0: return NO
+ else: return NO
+ for i..fndecls.len:
+  f=&fndecls[i]
+  if f.name==callee.s&&f.recv==recv: return i
+ NO
+
+// Only trust a concrete local parameter. Named arguments can occur out of order.
+parameter(use v *View,call Expr,index uint) uint:
+ with tree
+ di=declaration(v,call)
+ if di==NO: return NO
+ f=fndecls[di]
+ if f.tp_n>0||f.rtp_n>0||index>=f.par_n: return NO
+ arg=cargs[call.d+index]
+ if arg.has_name:
+  index=0
+  while index<f.par_n&&params[f.par_s+index].name!=arg.name: index++
+  if index==f.par_n: return NO
+ else:
+  for j..index: if cargs[call.d+j].has_name: return NO
+ params[f.par_s+index].ty

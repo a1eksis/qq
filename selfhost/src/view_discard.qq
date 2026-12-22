@@ -1,0 +1,24 @@
+/// Show which result is discarded without catching a failure in an argument.
+import ast.*
+import view_expr.*
+
+render(use v *View,id uint) uses alloc:
+ with tree
+ e=exprs[id]
+ decl=view_names.declaration(v,e)
+ if lang==GO:
+  if decl!=NO:
+   f=&fndecls[decl]
+   if f.fallible&&!sigs.is_void_te(tree,f.ret):
+    t=tys[f.ret]
+    n=if t.kind==TE_TUPLE: t.b else: 1
+    for _i..n: v.put("_, ")
+  v.put("_ = ");v.expr(id);return
+ if decl==NO {v.call(e,wrapper="discard_result");return}
+ if !fndecls[decl].fallible {v.put(if lang==PY: "_ = " else: "void ");v.expr(id);return}
+ for i..tree.explicit_args(&e):
+  if !v.simple(cargs[e.d+i].val) {v.call(e,wrapper="ignore_error");return}
+ v.put("try");v.begin();v.line(seen);v.expr(id);v.end_block()
+ if lang==PY:
+  v.line(seen);v.put("except Exception");v.begin();v.line(seen);v.put("pass");v.end_block()
+ else: v.put(" catch {}")

@@ -39,11 +39,11 @@ Use static UTF-8 HTML. The samples skip comments and scripts, never execute Java
 
 ## Read the timings
 
-Each measured batch runs inside one process. The runner rotates language order, discards one warmup batch and reports the median of the batch averages. It checks JSON values, so object key order and equivalent escape sequences can differ.
+Each parse or HTTP batch runs inside one process. The runner discards one warmup batch and reports the median of the batch averages. Each complete block of four measured rounds puts each language in every position once. Within those rounds, each language follows every other language once. It checks the last JSON result from each batch against the fixture. Object key order and equivalent escape sequences can differ.
 
 - **Parse + JSON** includes extraction and serialization from memory.
 - **HTTP + parse + JSON** adds a sequential HTTP/1.1 GET to a server in the same process on an OS-assigned `127.0.0.1` port. Each request opens a fresh TCP connection. The range spans the fastest and slowest batch averages. Requests/s is the reciprocal of the median time.
-- **File CLI** includes process startup, reading the sample, extraction, JSON output and exit. **HTTP peak RSS** comes from a separate one-request invocation.
+- **File CLI** includes process startup, reading the sample, extraction, JSON output and exit. File runs use the same order as the batches. Results through 0.8.10 grouped file runs by language. **HTTP peak RSS** comes from a separate one-request invocation.
 
 The results describe these programs and libraries on your machine. qq uses `std/http`, Go uses `net/http`, Python uses `http.server` and `http.client`, and Rust implements only the fixed loopback exchange over `std::net`. Build time and public network latency are separate from the table.
 

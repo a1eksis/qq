@@ -294,16 +294,10 @@ lp_xform_body(ws *word, tgp, fmp const *uint, tp, fp const *byte, vp *byte, n, h
   i = hdr
   while i < back:
    if ws[i] == PDEAD || fp[i] != 0 { i++; continue }
-   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
-   if rd == 0 || !(op == 0x37 || (op == 0x13 && f3 == 0 && rs1 == 0)) { i++; continue }
-   c = if op == 0x37: pnorm(w & 0xfffff000, rv64) else: pnorm(imm_i(w) as uint, rv64)
-   end = i; clen = 1; k = next_live(ws, back + 1, i)
-   while k <= back && tp[k] == 0 && fp[k] == 0:
-    wk = ws[k] as uint; if ((wk >> 7) & 31) != rd || ((wk >> 15) & 31) != rd: break
-    sok, nv = lvn_step(wk, c, rv64); if !sok: break
-    c = nv; end = k; clen++; k = next_live(ws, back + 1, k)
+   w = ws[i] as uint; rd = (w >> 7) & 31
+   if !rv_lvn.starts_li(w) { i++; continue }
+   c, end, clen, u = rv_lvn.read_li(ws, tp, fp, back+1, i, rv64)
    if (pass == 0 && clen < 2) || (pass == 1 && clen != 1) { i = end + 1; continue }
-   u = next_live(ws, back + 1, end)
    if u <= back && tp[u] == 0 && fp[u] == 0:
     wu = ws[u] as uint; opu = wu & 0x7f; rmu, _ = gpr_rw(wu)
     ok_u = (rmu & ((1 as uint) << rd)) != 0 && ((opu in 0x33,0x3b,0x63) || (opu == 0x23 && ((wu >> 20) & 31) == rd && ((wu >> 15) & 31) != rd) || (opu == 0x53 && ((wu >> 25) in 0x68,0x69,0x78,0x79)) || (clen >= 2 && is_mv(wu)))

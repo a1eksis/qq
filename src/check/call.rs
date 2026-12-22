@@ -76,7 +76,7 @@ impl Checker<'_> {
         if let Some(&gid) = self.global_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, call.span, ctx.report);
             let gt = self.global_ty(ctx, gid);
-            ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+            ctx.used_effects = ctx.used_effects.union(Effects::STATE);
             if ctx.report { self.expr_res.insert(call.callee, ExprRes::Global(gid)); }
             self.expr_ty[call.callee.0 as usize] = gt;
             return Some(self.check_fn_ptr_call(ctx, gt, call));
@@ -85,8 +85,7 @@ impl Checker<'_> {
     }
 
     fn check_ident_call(&mut self, ctx: &mut FnCtx, name: &str, call: &CallSite<'_>) -> TyId {
-        if let Some(&(_, lt, kind)) = ctx.local(name) {
-            self.fn_values.note_call(ctx, call.callee, kind);
+        if let Some(lt) = ctx.lookup(name) {
             if ctx.report { self.expr_res.insert(call.callee, ExprRes::Local(name.to_string())); }
             self.expr_ty[call.callee.0 as usize] = lt;
             return self.check_fn_ptr_call(ctx, lt, call);
@@ -210,7 +209,7 @@ impl Checker<'_> {
             match self.instantiate_method(sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         };
         self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
-        if let Some(r) = recv { self.check_std_field_write(call.arena, ctx, r); }
+        if let Some(r) = recv { self.retire_local_fn(call.arena, ctx, r); self.check_std_field_write(call.arena, ctx, r); }
         if let Some(rt) = self.try_push_fstr(ctx, recv, sid, fid, name, call) { return Some(rt); }
         if ctx.report {
             let res = recv.map_or(ExprRes::Fn(fid), |r| ExprRes::MethodCall { recv: r, func: fid });
@@ -289,6 +288,7 @@ impl Checker<'_> {
 
     fn check_fn_ptr_call(&mut self, ctx: &mut FnCtx, callee_ty: TyId, call: &CallSite<'_>) -> TyId {
         if let Some(ret) = self.owned_call(ctx, callee_ty, call) { return ret; }
+        if matches!(self.types.get(callee_ty), Ty::FnPtr { .. }) { self.note_fn_call(call.arena, ctx, call.callee); }
         let (n, ret, ceff) = match self.types.get(callee_ty) {
             Ty::FnPtr { params, ret } => (params.len(), *ret, Effects::EMPTY),
             Ty::Closure { params, ret, effects } => {
@@ -473,9 +473,9 @@ impl Checker<'_> {
             self.check_compat_expr(call.arena, ctx, a0.value, at, self.types.u32_, sp);
             let mut word = 0u32;
         match (!self.expr_uses_local_or_implicit(call.arena, ctx, a0.value)).then(|| self.eval_const(call.arena, ctx.module, a0.value, false)).flatten() {
-            Some((ConstVal::Int(v), _, ex)) if ex.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false)) => word = v as u32,
-            Some((ConstVal::Int(v), _, _)) if ctx.report && self.diags.items.len() == prev_d => self.diags.error("E116", sp, format!("asm_u32 instruction {v} out of range for 'word'")),
-            Some((ConstVal::Int(_), _, _)) => {}
+            Some((ConstVal::Int(v), _, ex, _)) if ex.map_or((0..=u32::MAX as i128).contains(&v), |e| e.fits(32, false)) => word = v as u32,
+            Some((ConstVal::Int(v), _, _, _)) if ctx.report && self.diags.items.len() == prev_d => self.diags.error("E116", sp, format!("asm_u32 instruction {v} out of range for 'word'")),
+            Some((ConstVal::Int(_), _, _, _)) => {}
             _ if ctx.report => self.diags.error("E124", sp, "asm_u32 argument must be a compile-time constant 'word'"),
             _ => {}
         }

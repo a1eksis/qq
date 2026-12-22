@@ -16,7 +16,7 @@ import fixtures
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from agent_cost.compare_langs import tokenize_batch
-from measure import ROOT, RUN_A64, require_tools, run
+from measure import ROOT, RUN_A64, require_tools, round_orders, run
 
 TASKS = {"reports": fixtures.reports, "stacks": fixtures.stacks,
          "terrain": fixtures.terrain, "links": fixtures.links}
@@ -35,8 +35,7 @@ def build(src, tmp, qq, target, env):
 def measure(commands, path, expected, runs):
     samples = {lang: [] for lang in commands}
     outputs = dict.fromkeys(commands, expected)
-    order = list(commands)
-    for i in range(runs + 1):
+    for i, order in enumerate(round_orders(commands, runs, warmup=1)):
         for lang in order:
             cmd = [*commands[lang], path]
             start = time.perf_counter_ns()
@@ -53,7 +52,6 @@ def measure(commands, path, expected, runs):
                                    f"got {len(result.stdout)} bytes, expected {len(outputs[lang])}. {detail}")
             if i:
                 samples[lang].append(ns)
-        order = order[1:] + order[:1]
     return samples, outputs
 
 

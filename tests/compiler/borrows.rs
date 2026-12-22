@@ -40,7 +40,7 @@ fn escaping_temporaries() {
     dir.rejects("pa", "f(out **uint):\n p = out\n x = 1\n *p = &x\n", "E122");
     dir.rejects("with_o", "struct H: p *uint\nf(out *H):\n x = 1\n with out\n p = &x\n", "E122");
     dir.rejects("with_l", "struct S: x uint\nf() *uint:\n s = S{x=1}\n with s\n &x\n", "E122");
-    dir.rejects("sg", "mut G ?*uint\nsave(p *uint) uses mem: G = p\nf() uses mem:\n x = 1\n save(&x)\n", "E122");
+    dir.rejects("sg", "mut G ?*uint\nsave(p *uint) uses state: G = p\nf() uses state:\n x = 1\n save(&x)\n", "E122");
     dir.rejects("catch_e", "g() uint!e: fail e\nf(d *uint) *uint:\n x = 1\n p = d\n _ = g() catch { _: if true { p = &x; 0 } else { 0 } }\n p\n", "E122");
     dir.rejects(
         "def_st",
@@ -91,7 +91,7 @@ fn mutable_arguments() {
     let dir = TempDir::with_std();
     let sw = "swap(a *uint, b *uint) { t = *a; *a = *b; *b = t }\n";
     dir.rejects("al_sf", &format!("{sw}struct S: a uint\nS.bad(): swap(&a, &a)\n"), "E132");
-    dir.rejects("al_g", &format!("{sw}mut G = 1\nf() uses mem: swap(&G, &G)\n"), "E132");
+    dir.rejects("al_g", &format!("{sw}mut G = 1\nf() uses state: swap(&G, &G)\n"), "E132");
     dir.rejects("al_w", &format!("{sw}struct S: a uint\nf():\n s = S{{a=1}}\n with s\n swap(&a, &a)\n"), "E132");
     dir.rejects("al_dr", &format!("{sw}f():\n x = 1\n p = &x\n swap(&*p, &x)\n"), "E132");
     dir.rejects("al_fp", &format!("{sw}f():\n x = 1\n fp = swap\n fp(&x, &x)\n"), "E132");
@@ -254,7 +254,7 @@ f() uint uses alloc:
 
 #[test]
 fn interface_and_wrapped_pointers() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // invalidate_target expands local Iface & struct-wrapped *T
     dir.rejects("iface", "import std/vec\nstruct Box: v vec.Vec<uint>\niface Pusher:\n bump() uses alloc\nBox.bump() uses alloc: v.push(1)\n_run(p Pusher) uses alloc: p.bump()\nf() uses alloc:\n b = Box{v=vec.new<uint>()}\n b.v.push(7)\n p Pusher = &b\n r = &b.v[0]\n _run(p)\n _ = *r\n b.v.close()\n", "E130");
     dir.rejects("wrap", "import std/vec\nstruct Box: v vec.Vec<uint>\nstruct W: p *Box\n_run(w W) uses alloc: w.p.v.push(1)\nf() uses alloc:\n b = Box{v=vec.new<uint>()}\n b.v.push(7)\n w = W{p=&b}\n r = &b.v[0]\n _run(w)\n _ = *r\n b.v.close()\n", "E130");
@@ -263,7 +263,7 @@ fn interface_and_wrapped_pointers() {
 
 #[test]
 fn parameter_alias_bindings() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // is_param_alias_expr on if/elif/match/while/for bindings
     dir.rejects("if", "f(out ?**uint):\n x = 1\n if p = out: *p = &x\n", "E122");
     dir.rejects("elif", "f(c bool, out ?**uint):\n x = 1\n if c: _ = 0\n elif p = out: *p = &x\n", "E122");
@@ -274,7 +274,7 @@ fn parameter_alias_bindings() {
 
 #[test]
 fn indirect_ownership() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // direct_mask expansion, IfaceCall closed-world union, FnPtr recursive owning wrapper
     dir.rejects("dm_if", "import std/vec\ndrop2(c bool, a *vec.Vec<uint>, b *vec.Vec<uint>) uses alloc: (if c: a else: b).close()\nf(c bool) uses alloc:\n a = vec.new<uint>(); b = vec.new<uint>()\n drop2(c, &a, &b)\n b.close()\n", "E123");
     dir.rejects("dm_wrap", "import std/vec\nstruct W: p *vec.Vec<uint>\ndrop_w(w *W) uses alloc: w.p.close()\ndrop_v(v *vec.Vec<uint>) uses alloc:\n w = W{p=v}\n drop_w(&w)\nf() uses alloc:\n v = vec.new<uint>()\n drop_v(&v)\n v.close()\n", "E123");
@@ -285,12 +285,12 @@ fn indirect_ownership() {
 
 #[test]
 fn indirect_escapes() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // E122 global escape for local &x passed to IfaceCall and FnPtr
-    dir.rejects("iface", "mut G ?*uint = none\niface S: put(p *uint) uses mem\nstruct H: x uint\nH.put(p *uint) uses mem: G = p\nf() uses mem:\n h = H{x=0}; s S = &h; x = 1\n s.put(&x)\n", "E122");
+    dir.rejects("iface", "mut G ?*uint = none\niface S: put(p *uint) uses state\nstruct H: x uint\nH.put(p *uint) uses state: G = p\nf() uses state:\n h = H{x=0}; s S = &h; x = 1\n s.put(&x)\n", "E122");
     dir.rejects(
         "fnptr",
-        "mut G ?*uint = none\nstash(p *uint) uses mem: G = p\nf() uses mem:\n fp = stash; x = 1\n fp(&x)\n",
+        "mut G ?*uint = none\nstash(p *uint) uses state: G = p\nf() uses state:\n fp = stash; x = 1\n fp(&x)\n",
         "E122",
     );
     dir.rejects("fnptr_open", "f(fp fn(*uint)):\n x = 1\n fp(&x)\n", "E122");
@@ -404,10 +404,10 @@ f() *uint:
     );
     let call = "\
 mut saved const *uint=trust { 0 as const *uint }
-call(p const *uint,cb Fn(const *uint) bool uses mem) bool uses mem: cb(p)
-forward(p const *uint) bool uses mem: call(p,|x| remember(x))
-remember(x const *uint) bool uses mem { saved=x; true }
-f() uses mem:
+call(p const *uint,cb Fn(const *uint) bool uses state) bool uses state: cb(p)
+forward(p const *uint) bool uses state: call(p,|x| remember(x))
+remember(x const *uint) bool uses state { saved=x; true }
+f() uses state:
  x=7
  _=forward(&x)
 ";
@@ -416,12 +416,12 @@ f() uses mem:
     let pointer = "\
 mut saved const *uint=trust { 0 as const *uint }
 invoke(cb fn(const *uint) bool,p const *uint) bool: cb(p)
-forward(p const *uint) bool: invoke(remember,p)
-remember(x const *uint) bool { trust { saved=x }; true }
-f():
+forward(p const *uint) bool uses state: invoke(remember,p)
+remember(x const *uint) bool uses state { saved=x; true }
+f() uses state:
  x=7
  _=forward(&x)
 ";
     dir.rejects("late_fn_store", pointer, "E122");
-    dir.accepts("late_fn_read", &pointer.replace("trust { saved=x }; ", ""));
+    dir.accepts("late_fn_read", &pointer.replace("saved=x; ", ""));
 }

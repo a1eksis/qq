@@ -4,9 +4,10 @@ c_push_pending(g *cgen.CGen, eid, m uint) uses alloc mem:
  if g.eb.len == m: return
  cf = drop_plan.pending_cf(g.sm, eid)
  if cf != ast.NO:
+  is_g = (drop_plan.temp_action(g.sm, eid) & drop_plan.TEMP_GUARD) != 0
   tm = cgen.next_tmp(g)
   cgen.w(g, cgen.cty(g, g.sm.einfo[eid].ty)); cgen.wb(g, ' '); cgen.w_tm(g, tm); cgen.wb(g, '='); cgen.eb_flush(g, m); cgen.w(g, ";\n")
-  g.clean.push(cgen.Cleanup{is_use=true is_ptr=false s=tm n=0 lid=ast.NO cfid=cf flag_lid=0}); cgen.ew_tm(g, tm); return
+  g.clean.push(cgen.Cleanup{is_use=true is_ptr=false is_guard=is_g s=tm n=0 lid=ast.NO cfid=cf flag_lid=0}); cgen.ew_tm(g, tm); return
  dcf = drop_plan.discard_cf(g.sm, eid); if dcf == ast.NO: return
  ei = g.sm.einfo[eid]; tm = cgen.next_tmp(g)
  if ei.fallible:
@@ -22,14 +23,14 @@ c_push_pending(g *cgen.CGen, eid, m uint) uses alloc mem:
 a64_push_pending(g *a64_gen.AGen, eid, dst, act uint) uses alloc:
  ty = g.sm.einfo[eid].ty
  if (act & drop_plan.TEMP_DISCARD) == 0:
-  cf = act & ~drop_plan.TEMP_INDEX
+  cf = act & ~(drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD); is_g = (act & drop_plan.TEMP_GUARD) != 0
   if a64_gen.is_scalar(g.sm, ty):
    ps = a64_gen.alloc_tmp_ty(g, ty); a64_gen.pin_tmp(g); a64_gen.st_fp_scalar(g, 0, ps, ty)
-   g.clean.push(a64_gen.Cleanup{is_use=true lid=ast.NO s=ps cfid=cf}); return
+   g.clean.push(a64_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=ps cfid=cf}); return
   s = dst
   if s == 0 { s = a64_gen.alloc_tmp_ty(g, ty); a64_opt4.emit_copy_fp_dst(g, s, 0, a64_gen.ty_size_c(g, ty)); a64_gen.fp_addr(g, 0, s) }
   if (act & drop_plan.TEMP_INDEX) == 0: a64_gen.pin_tmp(g) else: a64_gen.fp_addr(g, 0, s)
-  g.clean.push(a64_gen.Cleanup{is_use=true lid=ast.NO s=s cfid=cf}); return
+  g.clean.push(a64_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=s cfid=cf}); return
  dcf = act & ~drop_plan.TEMP_DISCARD
  fal = g.sm.einfo[eid].fallible; sc = a64_gen.is_scalar(g.sm, ty); j_sk = ast.NO
  if fal { g.a.mov32(1, 1); g.a.cmp_imm(1, 0); j_sk = g.a.reserve() }
@@ -45,14 +46,14 @@ a64_push_pending(g *a64_gen.AGen, eid, dst, act uint) uses alloc:
 x64_push_pending(g *x64_gen.XGen, eid, dst, act uint) uses alloc:
  ty = g.sm.einfo[eid].ty
  if (act & drop_plan.TEMP_DISCARD) == 0:
-  cf = act & ~drop_plan.TEMP_INDEX
+  cf = act & ~(drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD); is_g = (act & drop_plan.TEMP_GUARD) != 0
   if x64_gen.is_scalar(g.sm, ty):
    ps = x64_gen.alloc_tmp_ty(g, ty); x64_gen.pin_tmp(g); x64_gen.st_fp_scalar(g, x64_asm.RAX, ps, ty)
-   g.clean.push(x64_gen.Cleanup{is_use=true lid=ast.NO s=ps cfid=cf}); return
+   g.clean.push(x64_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=ps cfid=cf}); return
   s = dst
   if s == 0 { s = x64_gen.alloc_tmp_ty(g, ty); x64_gen.fp_addr(g, x64_asm.R10, s); x64_gen.emit_copy(g, x64_asm.RAX, g.sm.ty_size(ty)); x64_gen.fp_addr(g, x64_asm.RAX, s) }
   if (act & drop_plan.TEMP_INDEX) == 0: x64_gen.pin_tmp(g) else: x64_gen.fp_addr(g, x64_asm.RAX, s)
-  g.clean.push(x64_gen.Cleanup{is_use=true lid=ast.NO s=s cfid=cf}); return
+  g.clean.push(x64_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=s cfid=cf}); return
  dcf = act & ~drop_plan.TEMP_DISCARD
  fal = g.sm.einfo[eid].fallible; sc = x64_gen.is_scalar(g.sm, ty); j_sk = ast.NO
  if fal { g.a.mov_rr32(x64_asm.RDX, x64_asm.RDX); g.a.test_(x64_asm.RDX, x64_asm.RDX); j_sk = g.a.jcc_rel32(x64_asm.CC_NE) }
@@ -71,15 +72,15 @@ x64_push_pending(g *x64_gen.XGen, eid, dst, act uint) uses alloc:
 wasm_push_pending(g *wasm_gen.WGen, eid, dst, act uint) uses alloc mem:
  ty = g.sm.einfo[eid].ty
  if (act & drop_plan.TEMP_DISCARD) == 0:
-  cf = act & ~drop_plan.TEMP_INDEX
+  cf = act & ~(drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD); is_g = (act & drop_plan.TEMP_GUARD) != 0
   if wasm_gen.is_scalar(g.sm, ty):
    ps = wasm_gen.alloc_tmp_ty(g, ty); wasm_gen.pin_tmp(g)
    wasm_enc.lset(&g.b, g.t0); wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.lget(&g.b, g.t0); wasm_gen.st_scalar_at(g, ty, ps)
-   g.clean.push(wasm_gen.Cleanup{is_use=true lid=ast.NO s=ps cfid=cf}); wasm_enc.lget(&g.b, g.t0); return
+   g.clean.push(wasm_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=ps cfid=cf}); wasm_enc.lget(&g.b, g.t0); return
   s = dst
   if s == ast.NO { s = wasm_gen.alloc_tmp_ty(g, ty); wasm_enc.lset(&g.b, g.t0); wasm_gen.fp_addr_i32(g, s); wasm_enc.lget(&g.b, g.t0); wasm_enc.op(&g.b, wasm_enc.I32_WRAP); wasm_gen.emit_copy_n(g, g.sm.ty_size(ty)); wasm_gen.fp_addr(g, s) }
   if (act & drop_plan.TEMP_INDEX) == 0: wasm_gen.pin_tmp(g)
-  g.clean.push(wasm_gen.Cleanup{is_use=true lid=ast.NO s=s cfid=cf}); return
+  g.clean.push(wasm_gen.Cleanup{is_use=true is_guard=is_g lid=ast.NO s=s cfid=cf}); return
  dcf = act & ~drop_plan.TEMP_DISCARD
  fal = g.sm.einfo[eid].fallible; sc = wasm_gen.is_scalar(g.sm, ty)
  vl = g.wbase + g.wcur; g.wcur++; if g.wcur > g.wmax { g.wmax = g.wcur }
@@ -146,3 +147,81 @@ x64_index(g *x64_gen.XGen, cb uint) uses alloc mem:
  saved = x64_gen.alloc_tmp(g, 8, 8); x64_gen.st64_fp(g, x64_asm.RAX, saved)
  x64_stmt.emit_cleanups(g, cb); g.clean.len = cb
  x64_gen.ld64_fp(g, x64_asm.RAX, saved)
+
+a64_finish_call(g *a64_gen.AGen, ex ast.Expr, cb uint, fallible bool) uses alloc mem:
+ w = cb
+ for i in cb..g.clean.len:
+  if !g.clean[i].is_guard { if w != i { g.clean[w] = g.clean[i] }; w++ }
+ g.clean.len = w
+ if w > cb && !fstr.keep_view_ret(g.sm, ex):
+  es = 0; if fallible { es = a64_gen.alloc_tmp(g, 8, 8); a64_gen.st64_fp(g, 1, es) }
+  a64_index(g, cb); if fallible: a64_gen.ld64_fp(g, 1, es)
+
+x64_finish_call(g *x64_gen.XGen, ex ast.Expr, cb uint, fallible bool) uses alloc mem:
+ w = cb
+ for i in cb..g.clean.len:
+  if !g.clean[i].is_guard { if w != i { g.clean[w] = g.clean[i] }; w++ }
+ g.clean.len = w
+ if w > cb && !fstr.keep_view_ret(g.sm, ex):
+  tag = if fallible: x64_gen.alloc_tmp(g, 8, 8) else: ast.NO
+  if tag != ast.NO: x64_gen.st64_fp(g, x64_asm.RDX, tag)
+  x64_index(g, cb)
+  if tag != ast.NO: x64_gen.ld64_fp(g, x64_asm.RDX, tag)
+
+c_finish_call(g *cgen.CGen, eid uint, ex ast.Expr, cb, m uint) uses alloc mem:
+ w = cb
+ for i in cb..g.clean.len:
+  if !g.clean[i].is_guard { if w != i { g.clean[w] = g.clean[i] }; w++ }
+ g.clean.len = w
+ if w > cb && !fstr.keep_view_ret(g.sm, ex):
+  ei = g.sm.einfo[eid]
+  if g.eb.len > m:
+   if ei.ty == tys.T_VOID && !ei.fallible { cgen.eb_flush(g, m); cgen.w(g, ";\n") }
+   elif g.sm.einfo[ex.a].rk == tys.RK_BUILTIN { c_projection(g, ei.ty, cb, m); return }
+  cbody.emit_cleanups(g, cb); g.clean.len = cb
+
+wasm_finish_call(g *wasm_gen.WGen, ex ast.Expr, cb uint, fallible bool) uses alloc mem:
+ w = cb
+ for i in cb..g.clean.len:
+  if !g.clean[i].is_guard { if w != i { g.clean[w] = g.clean[i] }; w++ }
+ g.clean.len = w
+ if w > cb && !fstr.keep_view_ret(g.sm, ex):
+  if fallible: wasm_enc.gget(&g.b, wasm_enc.GLOB_ERR)
+  wasm_stmt.emit_cleanups(g, cb); g.clean.len = cb
+  if fallible: wasm_enc.gset(&g.b, wasm_enc.GLOB_ERR)
+
+x64_fstr_init(g *x64_gen.XGen, ex ast.Expr, ei tys.ExprInfo, dst uint) uint uses alloc mem:
+ stk = ei.r3 == fstr.FSTR_STACK; guard = ei.r2 != ast.NO
+ d = if stk: x64_gen.alloc_tmp(g, 288, 16) elif dst != 0 && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: x64_gen.alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
+ if guard: g.clean.push(x64_gen.Cleanup{is_use=true is_guard=ei.r3 == fstr.FSTR_GUARD is_stack=stk lid=ast.NO s=d cfid=ei.r2})
+ if stk:
+  x64_gen.fp_addr(g, x64_asm.RAX, d); g.a.lea(x64_asm.R10, x64_asm.RAX, 25); g.a.store(x64_asm.RAX, 0, x64_asm.R10, 8)
+  g.a.mov_ri64(x64_asm.R11, 0); g.a.store(x64_asm.RAX, 8, x64_asm.R11, 8)
+  g.a.mov_ri64(x64_asm.R11, 256); g.a.store(x64_asm.RAX, 16, x64_asm.R11, 8)
+ else:
+  r0 = x64_rt_linux.arg_reg(g.is_win, 0); r1 = x64_rt_linux.arg_reg(g.is_win, 1)
+  x64_gen.fp_addr(g, r0, d); g.a.mov_ri64(r1, fstr_push.fstr_est(g.sm.ctx, ex))
+  p0 = g.a.call_rel32(); g.a.mark_call(2, g.is_win); g.a.add_fix(x64_asm.FX_FN, p0, ei.r1)
+ d
+
+x64_skip_flag(g *x64_gen.XGen, off uint) uint uses alloc:
+ x64_gen.ld_fp_scalar(g, x64_asm.R11, off, tys.T_BOOL); g.a.test_(x64_asm.R11, x64_asm.R11); g.a.jcc_rel32(x64_asm.CC_E)
+
+x64_skip_odd(g *x64_gen.XGen, off uint) uint uses alloc:
+ x64_gen.ld64_fp(g, x64_asm.R11, off); g.a.test_i(x64_asm.R11, 1); g.a.jcc_rel32(x64_asm.CC_NE)
+
+wasm_fstr_init(g *wasm_gen.WGen, ex ast.Expr, ei tys.ExprInfo, dst uint) uint uses alloc mem:
+ stk = ei.r3 == fstr.FSTR_STACK; guard = ei.r2 != ast.NO
+ d = if stk: wasm_gen.alloc_tmp(g, 288, 16) elif dst != ast.NO && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: wasm_gen.alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
+ if guard: g.clean.push(wasm_gen.Cleanup{is_use=true is_guard=ei.r3 == fstr.FSTR_GUARD is_stack=stk lid=ast.NO s=d cfid=ei.r2})
+ if stk:
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_gen.fp_addr(g, d + 25); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, d)
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.i64c(&g.b, 0); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, d + 8)
+  wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.i64c(&g.b, 256); wasm_enc.mem_op(&g.b, wasm_enc.I64_ST, 0, d + 16)
+ else { wasm_gen.fp_addr(g, d); wasm_enc.i64c(&g.b, fstr_push.fstr_est(g.sm.ctx, ex)); wasm_gen.call_fn(g, ei.r1) }
+ d
+
+wasm_begin_stack_if(g *wasm_gen.WGen, lo uint) uses alloc:
+ wasm_enc.lget(&g.b, g.fp_loc); wasm_enc.mem_op(&g.b, wasm_enc.I64_LD, 0, lo)
+ wasm_enc.i64c(&g.b, 1); wasm_enc.op(&g.b, wasm_enc.I64_AND); wasm_enc.op(&g.b, wasm_enc.I64_EQZ)
+ wasm_gen.begin_if(g, wasm_enc.VOID)

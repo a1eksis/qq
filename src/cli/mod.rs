@@ -1,4 +1,5 @@
 mod fix;
+mod init_fs;
 mod loader;
 mod peer_refs;
 mod project;
@@ -14,7 +15,7 @@ pub use loader::{load_and_check, load_and_check_opts_std};
 use loader::{CompileOpts, Timings, compile_mir, finish_run, resolve_input_files};
 use std::{env, fs};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -61,6 +62,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
+        "test" if has_affected(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
@@ -71,6 +73,20 @@ fn dispatch(stdout: &mut Output) -> i32 {
             2
         }
     }
+}
+
+// A filter may itself be the literal string "--affected".
+fn has_affected(args: &[String]) -> bool {
+    let mut flags = args.iter();
+    while let Some(arg) = flags.next() {
+        match arg.as_str() {
+            "--affected" => return true,
+            "--" => break,
+            "-k" | "--filter" | "-t" | "--target" => { flags.next(); }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_delegated_target(t: &str) -> bool {
@@ -97,7 +113,9 @@ fn has_delegated_target(args: &[String]) -> bool {
             s if s.starts_with("-t=") || s.starts_with("--target=") => {
                 if let Some((_, t)) = s.split_once('=') && is_delegated_target(t) { return true; }
             }
-            "-o" | "--header" => { i += 2; continue; }
+            "--verify-output" | "--receipt" => return true,
+            s if s.starts_with("--receipt=") => return true,
+            "-o" | "--header" | "--export" => { i += 2; continue; }
             _ => {}
         }
         i += 1;
@@ -116,6 +134,10 @@ fn delegate_riscv_builds() {
         assert!(has_delegated_target(&["--header".into(), "out.h".into(), "-t".into(), t.into()]));
         assert!(!has_delegated_target(&["--".into(), "-t".into(), t.into()]));
     }
+    assert!(has_delegated_target(&["--verify-output".into(), "src/main.qq".into()]));
+    assert!(has_delegated_target(&["--receipt".into(), "-".into(), "src/main.qq".into()]));
+    assert!(has_delegated_target(&["--receipt=out.json".into(), "src/main.qq".into()]));
+    assert!(!has_delegated_target(&["--".into(), "--verify-output".into()]));
 }
 
 fn selfhost_exe() -> Option<PathBuf> {
@@ -167,9 +189,10 @@ fn print_usage() {
            qq doc [-o out.md] [files...]\n  \
            qq fmt [--pretty|--dense|--write|--check] <files...>\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"
     );
@@ -267,8 +290,8 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
     Ok((f, files, mir, entry, tm))
 }
 
-fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
-    fs::write(path, data).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
+fn write_file(path: &Path, data: &[u8], cmd: &str) -> i32 {
+    crate::backend::write_output(data, path).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
 }
 
 fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {

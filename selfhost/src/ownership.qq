@@ -8,6 +8,17 @@ struct Store: fid, dst, mask, arena uint
 struct Flows: items Vec<Flow>, stores Vec<Store>
 Flows.clear() { items.clear(); stores.clear() }
 
+pkg available(ctx const *Ctx,flows const *Flows) bool:
+ if ctx.errs==0: return true
+ flows.items.len!=0 && ctx.errs==ctx.diags.len && safety_report.ownership_errors(ctx)==ctx.errs
+
+// The caller check failed, but resolving implicit drops can change may_mutate.
+pkg refresh_cleanup(fc *chk.FnCtx,out *Flows) uses alloc mem:
+ if !available(fc.sm.ctx,out): return
+ sum=safety_flow.compute_summaries_cg(fc,0)
+ out.clear()
+ capture(&sum,out)
+
 capture(sum const *safety_sum.SafetySum,out *Flows) uses alloc:
  out.items.reserve(sum.ret_b.len)
  for i..sum.ret_b.len:
@@ -76,7 +87,6 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf,costs *Vec<safety_
  fd=sm.ctx.fndecls[decl-1]
  if id==NO && (fd.tp_n!=0 || fd.rtp_n!=0): return "generic ownership summary unavailable, select a name from qq cost"
  if fd.par_n>63: return "ownership summary supports at most 63 parameters"
- if full && costs.len==0: safety_stack.estimates(sm,costs)
  for i..flows.items.len:
   f=&sm.fns[i]
   if (f.decl as uint)!=decl || (if id==NO: f.is_mono else: i!=id): continue
@@ -97,6 +107,9 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf,costs *Vec<safety_
    name.push(fd.name)
   if json { b.push("{\"ok\":true,\"name\":"); sigs.push_jstr(b,name.as_str()) }
   else: b.push(name.as_str())
+  if sm.ctx.errs>0:
+   b.push(if json: ",\"ownership_errors\":" else: " ownership_errors=")
+   b.push_u64(sm.ctx.errs)
   b.push(if json: ",\"params\":" else: " params=")
   _slots(sm,f,~0,json,b)
   if takes!=0:
@@ -112,14 +125,18 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf,costs *Vec<safety_
   _slots(sm,f,x.mutate,json,b)
   _stores(sm,f,i,flows.stores[..],json,b)
   if x.scalar: b.push(if json: ",\"scalar_only\":[\"self\"]" else: " scalar_only=[self]")
-  recv=f.recv
-  if full: _details(sm.ctx,fd,f,&costs[i],json,b)
+  recv=f.recv; ret=f.ret
+  if full:
+   dfs=safety_stack.SlDfs{}
+   _=dfs.estimate(sm,costs,i)
+   _details(sm.ctx,fd,&sm.fns[i],&costs[i],json,b)
   if x.borrow==1 && recv<sm.structs.len:
    field=safety_cursor.return_field(sm,i)
    if field<sm.structs[recv].f_n:
     src=sm.sfields[sm.structs[recv].f_s+field].name
     if json { b.push(",\"return_field\":"); sigs.push_jstr(b,src) }
     else: b.push(f" return_field={src}")
+  cost.push_return(sm,ret,id!=NO,json,b)
   if json: b.push_byte('}')
   b.push_byte('\n')
   return ""
@@ -128,8 +145,11 @@ report(sm *Sema,flows const *Flows,query str,json bool,b *Buf,costs *Vec<safety_
 run(ctx *Ctx,query str,json,full bool) int uses io alloc mem:
  flows=Flows{}
  sm=sema_new(ctx)
+ ctx.quiet=true
  chk.check_into(&sm,false,false,false,0,&flows)
- if ctx.errs>0: return 1
+ if !available(ctx,&flows):
+  autofix.render_check(ctx,false,json,true,0,0,false,"","")
+  return 1
  use out=str.buf_new()
  costs=vec.new<safety_stack.Cost>()
  msg=report(&sm,&flows,query,json,&out,&costs,full)

@@ -1,0 +1,255 @@
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+        ),
+    ),
+    target_vendor = "apple",
+))]
+mod imp {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    #[cfg(target_vendor = "apple")]
+    const O_RDONLY: c_int = 0;
+    const O_WRONLY: c_int = 1;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm"),
+    ))]
+    const O_DIRECTORY: c_int = 0o40000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm"),
+    ))]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm")),
+    ))]
+    const O_DIRECTORY: c_int = 0o200000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm")),
+    ))]
+    const O_NOFOLLOW: c_int = 0o400000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_PATH: c_int = 0o10000000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const DIR_FLAGS: c_int = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const INSPECT_FLAGS: c_int = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ELOOP: c_int = 40;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type Mode = c_uint;
+
+    #[cfg(target_vendor = "apple")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_vendor = "apple")]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(target_vendor = "apple")]
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(target_vendor = "apple")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_vendor = "apple")]
+    const O_CLOEXEC: c_int = 0x0100_0000;
+    #[cfg(target_vendor = "apple")]
+    const DIR_FLAGS: c_int = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    #[cfg(target_vendor = "apple")]
+    const INSPECT_FLAGS: c_int = 0x8000 | O_NOFOLLOW | O_CLOEXEC; // O_EVTONLY
+    #[cfg(target_vendor = "apple")]
+    const ELOOP: c_int = 62;
+    #[cfg(target_vendor = "apple")]
+    type Mode = u16;
+
+    unsafe extern "C" {
+        #[link_name = "openat"]
+        fn c_openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        #[link_name = "mkdirat"]
+        fn c_mkdirat(dir: c_int, path: *const c_char, mode: Mode) -> c_int;
+    }
+
+    pub(crate) struct Root(File);
+    pub(crate) struct Dir(File);
+
+    fn c_name(name: &str) -> io::Result<CString> {
+        CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))
+    }
+
+    fn open_at(dir: &File, name: &str, flags: c_int, mode: c_uint) -> io::Result<File> {
+        let name = c_name(name)?;
+        // SAFETY: name is NUL-terminated, dir is live for the call, and a mode is supplied for O_CREAT.
+        let fd = unsafe { c_openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: openat returned a new owned descriptor.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    impl Root {
+        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+            let canonical = fs::canonicalize(path)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).custom_flags(DIR_FLAGS);
+            let dir = opts.open(canonical)?;
+            if !dir.metadata()?.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::NotADirectory, "project root is not a directory"));
+            }
+            Ok(Self(dir))
+        }
+
+        pub(crate) fn entry_exists(&self, name: &str) -> io::Result<bool> {
+            match open_at(&self.0, name, INSPECT_FLAGS, 0) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) if e.raw_os_error() == Some(ELOOP) => Ok(true),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn open_or_create_dir(&self, name: &str) -> io::Result<Dir> {
+            let open = || open_at(&self.0, name, DIR_FLAGS, 0);
+            match open() {
+                Ok(dir) => Ok(Dir(dir)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let name = c_name(name)?;
+                    // SAFETY: name is NUL-terminated and the root descriptor is live for the call.
+                    let rc = unsafe { c_mkdirat(self.0.as_raw_fd(), name.as_ptr(), 0o777) };
+                    if rc < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+                    }
+                    open().map(Dir)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+            open_at(&self.0, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+        }
+    }
+
+    impl Dir {
+        pub(crate) fn regular_file_exists(&self, name: &str) -> io::Result<bool> {
+            match open_at(&self.0, name, INSPECT_FLAGS, 0) {
+                Ok(file) if file.metadata()?.is_file() => Ok(true),
+                Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "source path is not a regular file")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+            open_at(&self.0, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+        ),
+    ),
+    target_vendor = "apple",
+)))]
+mod imp {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct Root(PathBuf);
+    pub(crate) struct Dir {
+        root: PathBuf,
+        path: PathBuf,
+    }
+
+    fn checked_dir(root: &Path, path: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || !fs::canonicalize(path)?.starts_with(root) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe linked project directory"));
+        }
+        Ok(())
+    }
+
+    impl Root {
+        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+            let canonical = fs::canonicalize(path)?;
+            checked_dir(&canonical, &canonical)?;
+            Ok(Self(canonical))
+        }
+
+        pub(crate) fn entry_exists(&self, name: &str) -> io::Result<bool> {
+            match fs::symlink_metadata(self.0.join(name)) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn open_or_create_dir(&self, name: &str) -> io::Result<Dir> {
+            let path = self.0.join(name);
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            checked_dir(&self.0, &path)?;
+            Ok(Dir { root: self.0.clone(), path })
+        }
+
+        pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+            OpenOptions::new().write(true).create_new(true).open(self.0.join(name))
+        }
+    }
+
+    impl Dir {
+        fn check(&self) -> io::Result<()> {
+            checked_dir(&self.root, &self.path)
+        }
+
+        pub(crate) fn regular_file_exists(&self, name: &str) -> io::Result<bool> {
+            self.check()?;
+            match fs::symlink_metadata(self.path.join(name)) {
+                Ok(meta) if meta.is_file() => Ok(true),
+                Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "source path is not a regular file")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+            self.check()?;
+            OpenOptions::new().write(true).create_new(true).open(self.path.join(name))
+        }
+    }
+}
+
+pub(super) use imp::Root;

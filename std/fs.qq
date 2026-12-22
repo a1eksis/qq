@@ -257,20 +257,20 @@ _open_stage(name bytes,mode uint) int!open|io uses io:
   if sys_path_kind(name as str)==PK_MISSING: fail open
  fail io
 
-_can_replace(path str) bool uses io:
+_can_replace(path str,replace_link bool) bool uses io:
  k=sys_path_kind(path)
- k==PK_MISSING||k==PK_FILE
+ k==PK_MISSING||k==PK_FILE||(replace_link&&k==PK_LINK)
 
-_publish(tp,dst str,exec_bit bool)!io uses io:
- if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst)||sys_rename(tp,dst)!=0:
+_publish(tp,dst str,exec_bit,replace_link bool)!io uses io:
+ if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
   _=remove_file(tp); fail io
 
 /// Copies a regular file atomically via an `O_EXCL` sibling, refusing symlinks.
 copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
-copy_file_ex(src,dst str,exec_bit bool)!io uses io:
+copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!io uses io:
  if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
- if sys_path_kind(src)!=PK_FILE||!_can_replace(dst): fail io
+ if sys_path_kind(src)!=PK_FILE||!_can_replace(dst,replace_link): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
  // The allocation-free copy API uses OS only to choose the staging prefix.
  dir=paths.sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
@@ -285,7 +285,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
  for i..8: tbuf[pos+i]=_HEX[(pid>>((7-i)*4))&15]
  tbuf[pos+8]='.'
  name=tbuf[..pos+9+32]
- dfd=_open_stage(name,0o644) !_: fail io
+ dfd=_open_stage(name,mode) !_: fail io
  tp=name as str
  buf byte[65536]
  ok=true
@@ -294,7 +294,7 @@ copy_file_ex(src,dst str,exec_bit bool)!io uses io:
   if r==0: break
   if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
- _publish(tp,dst,exec_bit)?
+ _publish(tp,dst,exec_bit,replace_link)?
 
 _valid_prefix(p str) bool:
  if p==".."||p.len>128: return false
@@ -310,8 +310,8 @@ _push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
 /// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
 write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,data,0o600,false)?
 /// Create with `mode` subject to umask, optionally setting 0755 before publishing.
-write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io alloc:
- if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path): fail io
+write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false)!open|write|io uses io alloc:
+ if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path,replace_link): fail io
  win=_windows_path(path)?
  dir=paths.sibling_prefix(path,win)
  if dir.len==path.len: fail io
@@ -325,7 +325,7 @@ write_atomic_ex(path,data str,mode uint,exec_bit bool)!open|write|io uses io all
  tp=tb.as_str()
  wok=io.write_all_fd(fd,data)
  if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
- _publish(tp,path,exec_bit)?
+ _publish(tp,path,exec_bit,replace_link)?
 
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
 temp_file_path(prefix str) str.Buf!io uses io alloc:

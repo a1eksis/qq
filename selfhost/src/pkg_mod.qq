@@ -4,12 +4,9 @@ import pkg_lock.*; import pkg_manifest.*; import pool.*
 is_pkg_cmd(cmd str) bool:
  cmd in "get", "add", "rm", "sync", "tidy", "list", "pkg-verify", "cache", "info"
 
-resolve_dep_dir(sp *Pool, root str, name str, verify bool, err *str) str uses io alloc mem:
- pkg_resolve.resolve_dep_dir(sp, root, name, verify, err)
-
 _print_err(msg str, as_json bool) int uses io alloc: pkg_cache.print_err(msg, as_json, 1)
 
-run_pkg(cmd str, st uint, n uint) int uses io alloc mem:
+run_pkg(cmd str, st uint, n uint) int uses io alloc mem state:
  sp = pool_new()
  _run(&sp, cmd, st, n)
 
@@ -135,10 +132,9 @@ _cmd_rm(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem:
  err = ""
  deps = vec.new<Dep>()
  if !read_deps(sp, root, &deps, &err): return _print_err(err, as_json)
- found = false
- for i..deps.len:
-  if deps[i].name == nm { _=deps.swap_remove(i); found = true; break }
- if !found: return _print_err(join2(sp, "not_found:", nm), as_json)
+ di = find_pkg(&deps,nm)
+ if di==ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
+ _=deps.swap_remove(di)
  pins = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pins, &has_l, &err): return _print_err(err, as_json)
  ro = pkg_resolve.resolve_all(sp, root, &deps, &pins, has_l, true, true)

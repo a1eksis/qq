@@ -69,11 +69,30 @@ impl Checker<'_> {
     // A removed element owns its storage. A cloned handle owns a separate
     // reference. In both cases Send excludes borrowed payloads.
     fn std_owned_result(&self, s: &FnSig) -> bool {
+        if s.recv.is_none() {
+            if !matches!(s.name.split('$').next(), Some("into_inner" | "sync_into_inner"))
+                || s.params.len() != 1 || s.ret == NO_TY || s.ret == self.types.error
+                || std_short_name(self.mod_meta(), s.module) != Some("cell") { return false; }
+            let Ty::Struct(sid) = *self.types.get(s.params[0].1) else { return false };
+            let want = if s.name.starts_with("sync_") { "SyncCell" } else { "Cell" };
+            return super::safety::thread::cell_generic_elem(&self.types, self.mod_meta(), sid, want) == Some(s.ret)
+                && is_send_ty(&self.types, self.mod_meta(), s.ret, &mut Vec::new());
+        }
         let Some(sid) = s.recv else { return false };
-        if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone") || s.ret == NO_TY { return false; }
+        if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone" | "take" | "get" | "replace") || s.ret == NO_TY { return false; }
         let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
         let [elem] = args.as_slice() else { return false };
         if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
+        if matches!(s.name.as_str(), "get" | "replace") {
+            return name == "Cell" && std_short_name(self.mod_meta(), *module) == Some("cell")
+                && s.params.len() == usize::from(s.name == "replace") && s.ret == *elem
+                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+        }
+        if s.name == "take" {
+            return name == "Uninit" && std_short_name(self.mod_meta(), *module) == Some("mem")
+                && s.params.is_empty() && s.ret == *elem
+                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+        }
         if s.name == "clone" {
             return matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot")
                 && std_short_name(self.mod_meta(), *module) == Some("par")
@@ -92,7 +111,7 @@ impl Checker<'_> {
 
     pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
         let mut owning = self.direct_owners();
-        let (is_ar, has_ar) = self.propagate_type_flags(&mut owning);
+        let (non_copy, is_ar, has_ar) = self.propagate_type_flags(&mut owning);
         let nf = self.fns.len();
         let mut backing = vec![0; nf];
         let mut seen = Vec::new();
@@ -150,7 +169,7 @@ impl Checker<'_> {
         let indirect_close = cl_p.iter().zip(&self.fns).any(|(&bits, f)| bits & 1 != 0 && f.name == "close");
         let mut sum = SafetySummaries {
             indirect_close,
-            owning, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
         };
@@ -181,7 +200,7 @@ impl Checker<'_> {
             if is_escape_ty(&self.types, *pt, seen) { env.insert(pn.clone(), (bit, 0)); all_params |= bit; }
             seen.clear();
             let has_mut = contains_mut_ptr(&self.types, *pt, seen);
-            if has_mut { mut_slots |= bit; }
+            if has_mut || super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), *pt, &mut Vec::new()) { mut_slots |= bit; }
             if has_mut || matches!(self.types.get(*pt), Ty::Ptr { .. }) {
                 direct.insert(pn.clone(), bit); all_params |= bit;
                 if self.record_vector(*pt) { record_vec |= bit; }
@@ -189,8 +208,10 @@ impl Checker<'_> {
         }
         let has_alloc = has_r && ((sig.declared_effects.0 | sig.inferred_effects.0) & Effects::ALLOC.0 != 0);
         let ic = u64::from(has_r && sig.name == "close" && sig.params.is_empty());
+        let uninit_drop = self.is_uninit_method(sig.id, "drop_in_place");
+        let uninit_mut = u64::from(uninit_drop || self.is_uninit_method(sig.id, "take") || self.is_uninit_method(sig.id, "as_ptr"));
         let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
-        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(), record: None, addr_caps: 0, in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic, ar_m: init_am, backing_m: 0 };
+        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(), record: None, addr_caps: 0, in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic | uninit_mut, ar_m: init_am, backing_m: 0 };
         if !self.drops.implicit.by_site.is_empty() {
             for (pi, (name, _, _)) in sig.params.iter().enumerate() {
                 if let Some(&(mask, _)) = fl.env.get(name) {
@@ -199,6 +220,14 @@ impl Checker<'_> {
             }
         }
         self.stmts_flow(arena, body, &mut fl, true);
+        if uninit_drop { fl.close &= !1; fl.ret_close &= !1; }
+        let cell_swap = self.cell_method_elem(sig.id, "Cell", "swap");
+        let cell_elem = cell_swap.or_else(|| self.cell_method_elem(sig.id, "Cell", "set")).or_else(|| self.cell_method_elem(sig.id, "Cell", "replace"));
+        if let Some(et) = cell_elem {
+            let m = if cell_swap.is_some() { 3u64 } else { 1u64 };
+            fl.mut_p &= !(m & !fl.close_p); fl.ar_m &= !m; fl.backing_m &= !m;
+            if is_send_ty(&self.types, self.mod_meta(), et, &mut Vec::new()) { fl.store = [0; 64]; fl.store_a = [0; 64]; }
+        }
         for d in 0..64 { if fl.mut_slots & (1u64 << d) == 0 { fl.store[d] = 0; fl.store_a[d] = 0; } }
         (fl.ret, fl.ret_a, fl.store, fl.store_a, fl.glob, fl.close | fl.ret_close, fl.close_p, fl.mut_p, fl.ar_m, fl.backing_m)
     }

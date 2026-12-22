@@ -243,7 +243,7 @@ impl Checker<'_> {
         let as_callee = exp.1 & MODE_CALLEE != 0;
         if let Some(&gid) = self.global_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);
-            ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+            ctx.used_effects = ctx.used_effects.union(Effects::STATE);
             if ctx.report { self.expr_res.insert(id, ExprRes::Global(gid)); }
             return Some(self.global_ty(ctx, gid));
         }
@@ -433,12 +433,14 @@ impl Checker<'_> {
             _ => None,
         });
         let Some(&first) = elems.first() else { return self.types.array(elem_exp.unwrap_or(self.types.u64_), 0); };
-        let ft = self.check_expr(arena, ctx, first, elem_exp);
+        let best = if elem_exp.is_none() && elems.len() > 1 { self.best_array_elem(arena, ctx, elems) } else { 0 };
+        let ft = self.check_expr(arena, ctx, elems[best], elem_exp);
         let mut et = elem_exp.unwrap_or(ft);
-        if let Some(exp) = elem_exp { self.check_compat_expr(arena, ctx, first, ft, exp, arena.get_expr(first).1); }
-        for &el in &elems[1..] {
-            let mode = if elem_exp.is_none() { MODE_PEER } else { MODE_VAL };
-            let t = self.check_expr_inner(arena, ctx, el, Some(et), mode);
+        if let Some(exp) = elem_exp { self.check_compat_expr(arena, ctx, elems[best], ft, exp, arena.get_expr(elems[best]).1); }
+        for (i, &el) in elems.iter().enumerate() {
+            if i == best { continue; }
+            let (mode, exp) = if elem_exp.is_none() { (MODE_PEER, self.peer_exp(arena, ctx, el, et)) } else { (MODE_VAL, Some(et)) };
+            let t = self.check_expr_inner(arena, ctx, el, exp, mode);
             if elem_exp.is_none() && self.types.can_widen(et, t) { et = t; }
             else { self.check_compat_expr(arena, ctx, el, t, et, arena.get_expr(el).1); }
         }
@@ -472,7 +474,10 @@ impl Checker<'_> {
 
     #[inline] pub(super) fn check_std_ptr_field(&self, ctx: &mut FnCtx, sid: StructId, fty: TyId) {
         let si = &self.types.structs[sid.0 as usize];
-        if !si.name.starts_with("__tup$") && si.module != ctx.module && self.modules[si.module].is_std && matches!(self.types.get(fty), Ty::Ptr { .. }) {
+        if !si.name.starts_with("__tup$") && si.module != ctx.module && self.modules[si.module].is_std
+            && (matches!(self.types.get(fty), Ty::Ptr { .. }) || super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), sid)
+                || super::safety::thread::is_interior_mut_struct(&self.types, self.mod_meta(), sid))
+        {
             ctx.used_effects = ctx.used_effects.union(Effects::MEM);
         }
     }

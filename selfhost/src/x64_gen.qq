@@ -11,7 +11,7 @@ struct X64Out:
  data Buf
 X64Out.close() uses alloc: data.close()
 
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
+struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
 
 struct XGen:
@@ -32,7 +32,7 @@ struct XGen:
  clean Vec<Cleanup>
  loops Vec<LoopCtx>
  brks, cnts, brs, ret_jmps Vec<uint>
- elid Vec<bool>
+ elid Vec<bool>; con verify_contract.ConElid
 
 is_elid(g *XGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 
@@ -53,14 +53,14 @@ _init_gen(sm *Sema, release, is_win, is_raw, unchecked bool) XGen:
   sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_spb=vec.new<byte>()
   loc_xreg=vec.new<byte>() ro_f_bits=vec.new<uint>() ro_f_off=vec.new<uint>() ro_f_nb=vec.new<byte>()
   clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>()
-  brks=vec.new<uint>() cnts=vec.new<uint>() brs=vec.with_cap<uint>(32) ret_jmps=vec.with_cap<uint>(16) elid=vec.new<bool>()
+  brks=vec.new<uint>() cnts=vec.new<uint>() brs=vec.with_cap<uint>(32) ret_jmps=vec.with_cap<uint>(16) elid=vec.new<bool>() con=verify_contract.con_elid_new()
  }
  g.ro.push_byte(0); g
 
 _emit_reach_fns(g *XGen, entry uint, is_test bool):
  if !is_test && entry >= g.sm.fns.len { set_err(g, "x86_64 entry function not found"); return }
  use r = reach.compute(g.sm, entry, is_test)
- if !g.unchecked { verify.compute_elidable_into(g.sm.ctx, g.sm, &r.fn_live, false, !g.release, &g.elid) }
+ if !g.unchecked { verify.compute_elidable_ex(g.sm.ctx, g.sm, &r.fn_live, false, true, &g.elid, &g.con) }
  goff = 0
  for gi..g.sm.globals.len:
   if !r.glob_live[gi] { g.glob_off.push(0); continue }
@@ -159,8 +159,7 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) X64Out uses alloc mem
  _= g.a.patch_rel32(init_c, g.init_pos)
  raw_ok = (1 << RT_MEMMOVE) | (1 << RT_MEMZERO) | (1 << RT_STR_EQ) | (1 << RT_SHA256_BLOCK) | (1 << RT_CRC32_8) | (1 << RT_CRC32_32) | (1 << RT_CRC32_64)
  if (g.rt_used & (~raw_ok)) != 0 { drop_val(&g); return _err_out("x86_64-raw does not support OS runtime op") }
- use rpos = vec.with_cap<uint>(RT_COUNT)
- for _i..x64_asm.RT_COUNT: rpos.push(ast.NO)
+ use rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rpos)
  if (g.rt_used & (1 << RT_SHA256_BLOCK)) != 0: rpos[RT_SHA256_BLOCK] = x64_sha2.emit_sha256_block(&g.a, &g.ro, false)
  x64_crc.emit_crc32_thunks(&g.a, &g.ro, g.rt_used, &rpos)
@@ -349,19 +348,9 @@ _alloc_locals(g *XGen) uses alloc:
   for k..ids.len { id = ids[k]; ty = g.loc_ty[id]; sz = g.sm.ty_size(ty); al = g.sm.ty_align(ty); lo = if tier == 1: _alloc_loc_slot(g, sz, al) else: alloc_tmp(g, sz, al); g.loc_off[id] = lo }
  g.tcur = pool.align_u(g.tcur, 8); if g.tcur > g.tmax: g.tmax = g.tcur
 
-// Inlining must use the same decision as emission, or it sees the -2 fallback body.
-is_run_proc_stderr(g *XGen, f *FnInfo) bool:
- if f.ret != T_I64 || f.par_n != 3 || f.name != "_run_proc_stderr" || f.recv != ast.NO || f.fallible || g.is_raw: return false
- sm = g.sm
- if f.req_n != 0 || f.ens_n != 0 || !safety_util.is_std_mod(sm.ctx, f.module): return false
- file = sm.ctx.mods[f.module].file
- if file >= sm.ctx.files.len || c_hdr.path_base(sm.ctx.files[file].path) != "os.qq": return false
- p = sm.fparams[f.par_s].ty
- sm.is_ptr(p) && !sm.is_const_ptr(p) && sm.tys[p].a == T_U64 && sm.fparams[f.par_s + 1].ty == p && sm.fparams[f.par_s + 2].ty == T_U64
-
 _emit_fn(g *XGen, fid uint):
  f = g.sm.fns[fid]
- if is_run_proc_stderr(g, &f):
+ if !g.is_raw && bk_util.is_run_proc_stderr(g.sm, &f):
   g.a.mov_ri64(arg_reg(g.is_win, 3), 1)
   g.rt_used |= 1 << RT_RUN_PROC
   j = g.a.jmp_rel32(); g.a.add_fix(FX_RT, j, RT_RUN_PROC); return
@@ -456,6 +445,16 @@ _emit_main(g *XGen, entry uint, is_test bool) uint:
   j_err = ast.NO
   if ef.fallible:
    g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+   use dones=vec.new<uint>()
+   for i..ef.err_n:
+    code,off=bk_util.error_literal(&g.ro,g.sm.strs[ef.err_s+i])
+    g.a.mov_ri64(RAX,code); g.a.cmp(RDX,RAX)
+    skip=g.a.jcc_rel32(CC_NE)
+    lea_ro(&g.a,arg_reg(g.is_win,0),off)
+    g.a.mov_ri64(arg_reg(g.is_win,1),g.ro.len-off)
+    call_rt(g,RT_EPUTS); dones.push(g.a.jmp_rel32())
+    g.a.patch_here(skip)
+   for done in dones: g.a.patch_here(done)
    g.a.mov_ri64(RAX, 1); j_err = g.a.jmp_rel32(); g.a.patch_here(j_ok)
   if g.sm.is_int(ef.ret): g.a.movzx8(RAX, RAX) else: g.a.mov_ri64(RAX, 0)
   if j_err != ast.NO: g.a.patch_here(j_err)

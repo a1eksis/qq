@@ -43,7 +43,7 @@ impl Checker<'_> {
                     if report { self.diags.error("E108", span, format!("unknown array length constant '{base}'")); }
                     return None;
                 };
-                if let Some((ConstVal::Int(n), _, _)) = self.const_array_len(owner, base) { return Some(n as u64); }
+                if let Some((ConstVal::Int(n), _, _, _)) = self.const_array_len(owner, base) { return Some(n as u64); }
                 if let Some(&(ty, raw, _)) = self.consts[owner].get(base) && ty == self.types.str_
                     && let Some(s) = self.const_strs.get(raw as usize) { return Some(s.len() as u64); }
                 if report { self.diags.error("E116", span, format!("array length '{base}.len' requires a constant string or array")); }

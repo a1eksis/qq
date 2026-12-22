@@ -371,7 +371,7 @@ impl Checker<'_> {
     fn ty_to_te(&self, ty: TyId, from_mod: usize, budget: &mut u32) -> TypeExpr {
         if *budget == 0 { return TypeExpr::Void; }
         *budget -= 1;
-        let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Qual(self.modules[m].name.clone(), n.to_string()) };
+        let qual = |m: usize, n: &str| if m == from_mod { TypeExpr::Named(n.to_string()) } else { TypeExpr::Named(format!("__rf${}", ty.0)) };
         match self.types.get(ty) {
             Ty::Void | Ty::Error => TypeExpr::Void,
             Ty::Bool => TypeExpr::Named("bool".into()),
@@ -442,7 +442,7 @@ impl Checker<'_> {
             Stmt::Trust { is_arena, body } => Stmt::Trust { is_arena, body: self.clone_stmts(a, &body, mi, s) },
             Stmt::With(e) => Stmt::With(self.clone_expr(a, e, mi, s)),
             Stmt::UseBind { name, value } => Stmt::UseBind { name, value: self.clone_expr(a, value, mi, s) },
-            Stmt::Unpack { names, value } => Stmt::Unpack { names, value: self.clone_expr(a, value, mi, s) },
+            Stmt::Unpack { names, value, shadow } => Stmt::Unpack { names, value: self.clone_expr(a, value, mi, s), shadow },
             other @ (Stmt::Fail(_) | Stmt::Break | Stmt::Continue) => other,
         };
         a.stmt(ns, span)

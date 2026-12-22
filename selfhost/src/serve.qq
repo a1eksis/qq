@@ -1,12 +1,15 @@
 /// Persistent, read-only project queries. One command and one JSON reply per line.
 import ast.*; import cli_aux.*
-import serve_watch: VerifyPool, Watch, VERIFY_BYTES, files_same
+import serve_watch: VerifyPool, Watch, VERIFY_BYTES, WATCH_SAME, WATCH_RELOAD, files_same
 
 _MAX_LINE=4096
 _MAX_XCACHE=64
 
+struct Reply: key,body Buf, used uint
+
 struct Session:
- sm tys.Sema
+ live serve_inc.Live
+ base chk.Baseline
  plan query_cache.Plan
  graph impact.Graph
  flows ownership.Flows
@@ -16,27 +19,27 @@ struct Session:
  std_index find.Index
  check_out,safety_out,cost_out,sig,x_buf Buf
  sig_roots uint
- x_map map.StrMap
- x_vals Vec<str>
- x_pool pool.Pool
+ replies Vec<Reply>
+ sequence uint
  valid,typed bool
 
 Session._clear_caches() uses alloc:
  check_out.clear(); safety_out.clear(); cost_out.clear(); costs.clear(); sig.clear()
- x_map.clear(); x_vals.clear(); x_pool.rewind(pool.PoolMark{})
+ replies.clear(); sequence=0
 
 Session.close() uses alloc mem sync:
  vpool.close()
  watch.close(); drop_val(&std_index)
  plan.close()
  drop_val(&graph); drop_val(&flows); costs.close()
- drop_val(&sm)
+ drop_val(&base)
+ live.close()
  check_out.close(); safety_out.close(); cost_out.close(); sig.close(); x_buf.close()
- x_map.close(); x_vals.close(); x_pool.close()
+ replies.close()
 
 // A signatures-only query intentionally ignores transitive imports and their errors.
 Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
- ctx=sm.ctx
+ ctx=live.sm.ctx
  scratch byte[VERIFY_BYTES]
  win=source_path.windows(files); n=0
  check_paths=source_path.may_repeat(files)
@@ -50,19 +53,26 @@ Session.same_roots(files *Vec<str>,sp *pool.Pool) bool uses alloc mem io:
  sig_roots=n
  true
 
-Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool,fresh const *load.Manifest) bool uses alloc mem io sync:
- ctx=sm.ctx
+Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool,fresh const *load.Manifest,need_full bool=false) bool uses alloc mem io sync:
  // A failed dependency can still leave every requested root complete.
  if roots && (valid || files.len<=plan.edges.len) && same_roots(files,sp): return true
- reusable=false
- if !roots && valid && plan.edges.len>0 && plan.edges.len==ctx.files.len:
-  if same=watch.root_same(ctx,files,sp,&vpool,fresh,plan.scoped):
-   if same: return true
-   reusable=true
+ changed=WATCH_RELOAD
+ if !roots && !need_full && valid && plan.edges.len>0 && plan.edges.len==live.sm.ctx.files.len:
+  changed=watch.diff(live.sm.ctx,files,sp,&vpool,fresh,plan.scoped)
+  if changed==WATCH_SAME: return true
+  if changed!=WATCH_RELOAD && typed && live.ready:
+   e=plan.edges[changed]
+   use pnames=vec.with_cap<str>(e.n)
+   for i..e.n: pnames.push(sp.dup(plan.names[e.first+i]))
+   if live.try_apply(&base,e.prelude,&pnames,changed) { graph.clear(); _clear_caches(); return true }
+ if live.active { live.revert(); _clear_caches() }
+ live.clear_inc(); base.clear()
+ reusable=changed==0 && !need_full
+ ctx=live.sm.ctx
  if typed:
   graph.clear(); flows.clear()
-  ctx.saved_exprs.clear()
-  sm.reset()
+  ctx.clear_rewrites()
+  live.sm.reset()
   plan.rewind(ctx,plan.edges.len)
   typed=false
  if reusable && plan.reparse(ctx) { _clear_caches(); return true }
@@ -74,32 +84,34 @@ Session.refresh(files *Vec<str>,sp *pool.Pool,roots bool,fresh const *load.Manif
   valid=parse_files_only(ctx,files)
   sig_roots=ctx.files.len
  else:
-  valid=load.load_plan(ctx,files,[],&plan)
+  valid=load.load_plan(ctx,files,[],&plan,fresh)
   if valid && plan.edges.len==ctx.files.len:
-   watch.capture(ctx,files,sp)
+   if !plan.locked: watch.capture(ctx,files,sp)
    if !plan.changed: return true
  _clear_caches()
  valid
 
 // Source queries use the parsed tree. Semantic queries replay its checked replacements.
 Session._begin_typed() uses alloc mem io:
- ctx=sm.ctx
- if typed: ctx.swap_exprs(false)
+ ctx=live.sm.ctx
+ if typed: ctx.swap_rewrites(false)
  else:
-  ctx.parsed_exprs=ctx.exprs.len
-  chk.check_into(&sm,true,false,false,0,&flows)
-  ctx.parsed_exprs=0
+  ctx.begin_rewrites()
+  base.clear()
+  chk.check_into(&live.sm,true,false,false,0,&flows,&base)
+  ctx.end_rewrites()
   typed=true
+  if ctx.errs==0 && base.valid && plan.edges.len==ctx.files.len: live.capture(&base,plan.edges.len)
 
 Session.check(op str,files *Vec<str>) str uses alloc mem io:
  if op=="safety" && safety_out.len>0: return safety_out.as_str()
  if op=="cost" && cost_out.len>0: return cost_out.as_str()
  if op=="c" && check_out.len>0: return check_out.as_str()
- ctx=sm.ctx; _begin_typed()
- if op=="safety": _=safety_report.report(&sm,true,&safety_out)
- elif op=="cost": _=cost.report(&sm,files,&costs,true,&cost_out)
+ ctx=live.sm.ctx; _begin_typed()
+ if op=="safety": _=safety_report.report(&live.sm,true,&safety_out)
+ elif op=="cost": _=cost.report(&live.sm,files,&costs,true,&cost_out)
  else: autofix.check_json(ctx,ctx.errs>0,0,"","",&check_out,false)
- ctx.swap_exprs(true)
+ ctx.swap_rewrites(true)
  dst=if op=="safety": &safety_out elif op=="cost": &cost_out else: &check_out
  if !str.is_utf8(dst.as_str()) { dst.clear(); _error(dst,"invalid UTF-8 result") }
  dst.as_str()
@@ -192,8 +204,8 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
  fresh=load.Manifest{}
  msg=resolve_inputs(sp,files,&fresh)
  if msg.len>0 { _error(out,msg); return false }
- ctx=sm.ctx
- if !refresh(files,sp,op=="s",&fresh):
+ ctx=live.sm.ctx
+ if !refresh(files,sp,op=="s",&fresh,(op=="safety" || (op=="ownership" && live.sm.ctx.errs>0)) && live.active):
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out)
   else: _error(out,"cannot load project")
   return false
@@ -207,36 +219,32 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
    if !str.is_utf8(sig.as_str()) { sig.clear(); _error(out,"invalid UTF-8 result"); return true }
   out.push(sig.as_str())
   return true
- xk_s=""
- if op=="x": xk_s=pool.join3(sp,name,":",pool.fmt_u(sp,cap))
- elif op=="impact": xk_s=pool.join3(sp,if tests: "impact tests " else: "impact ",name,if count: " --count" else: "")
- elif full: xk_s=pool.join3(sp,"ownership ",name," --full")
- elif count: xk_s=pool.join3(sp,"refs ",name," --count")
- else: xk_s=pool.join3(sp,op," ",name)
- if idx=x_map.get(xk_s):
-  out.push(x_vals[idx])
-  return true
+ // Cache the request itself. A long-lived session must keep admitting new queries.
+ sequence++
+ for i..replies.len:
+  r=&replies[i]
+  if r.key.as_str()==line { r.used=sequence; out.push(r.body.as_str()); return true }
  if op=="cost":
   _begin_typed()
-  _=cost.report(&sm,files,&costs,true,out,name)
-  ctx.swap_exprs(true)
+  _=cost.report(&live.sm,files,&costs,true,out,name)
+  ctx.swap_rewrites(true)
  elif op=="impact":
   _begin_typed()
   if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
   else:
    out.push("{\"ok\":true,\"out\":")
-   err=graph.report(&sm,name,count,true,tests,out)
+   err=graph.report(&live.sm,name,count,true,tests,out)
    if err.len>0 { out.clear(); query_error_json(name,err,out) }
    else: out.push("}\n")
-  ctx.swap_exprs(true)
+  ctx.swap_rewrites(true)
  elif op=="ownership":
   check_now=full || !typed
   if check_now: _begin_typed()
-  if ctx.errs>0: autofix.check_json(ctx,true,0,"","",out,false)
+  if !ownership.available(ctx,&flows): autofix.check_json(ctx,true,0,"","",out,false)
   else:
-   err=ownership.report(&sm,&flows,name,true,out,&costs,full)
+   err=ownership.report(&live.sm,&flows,name,true,out,&costs,full)
    if err.len>0: query_error_json(name,err,out)
-  if check_now: ctx.swap_exprs(true)
+  if check_now: ctx.swap_rewrites(true)
  elif op=="refs":
   out.push("{\"ok\":true,\"out\":")
   refs.format_refs(ctx,name,count,true,out)
@@ -246,9 +254,13 @@ Session.query(line str,files *Vec<str>,sp *pool.Pool,out *Buf) bool uses alloc m
   if refs.format_context(ctx,name,true,false,25,cap,&x_buf): _text(out,x_buf.as_str())
   else: _error(out,"not found")
  if !str.is_utf8(out.as_str()) { out.clear(); _error(out,"invalid UTF-8 result"); return true }
- if x_vals.len<_MAX_XCACHE && out.len<=65536:
-  xk=x_pool.dup(xk_s); xv=x_pool.dup(out.as_str())
-  nidx=x_vals.len; x_map.set(xk,nidx); x_vals.push(xv)
+ if out.len<=65536:
+  reply=Reply{str.buf_from(line),str.buf_from(out.as_str()),sequence}
+  if replies.len<_MAX_XCACHE: replies.push(reply)
+  else:
+   oldest=0
+   for i in 1..replies.len: if replies[i].used<replies[oldest].used: oldest=i
+   replies.set(oldest,reply)
  true
 
 _reply(sess *Session,line str,long bool,st,n uint,out *Buf) bool uses alloc mem io sync:
@@ -267,9 +279,8 @@ run(st,n uint) int uses io alloc mem sync:
  for i in st..n { if str.starts_with(os.argv(i),"-"): return err_flag("serve",os.argv(i)) }
  ctx=ctx_new(); defer close_ctx_srcs(&ctx)
  use sess=Session{
-  sm=tys.sema_new(&ctx) plan=query_cache.new(true)
-  watch=Watch{wp=pool.pool_new()} std_index=find.new_index()
-  x_map=map.str_new() x_pool=pool.pool_new()
+  live=serve_inc.new_live(&ctx) base=chk.Baseline{sum=safety_flow.empty_sum()}
+  plan=query_cache.new(true) watch=Watch{wp=pool.pool_new()} std_index=find.new_index()
  }
  use out=str.buf_new()
  use line=str.buf_new()

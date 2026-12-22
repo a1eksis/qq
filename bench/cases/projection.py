@@ -40,14 +40,14 @@ sample() uses alloc panic:
 
 _HOLDER = _TRACE + """struct Row: cells byte[2]
 struct Holder: row Row, tag uint
-Holder.close() uses mem: record(tag)
+Holder.close() uses state: record(tag)
 make(n uint) Holder: Holder{row=Row{cells=[0,1]} tag=n}
 maybe(ok bool) Holder!bad { ok else bad; Holder{row=Row{cells=[3,4]} tag=6} }
 """
 
 _LENGTH = _HOLDER + """pack() Leaf[2]: [Leaf{4},Leaf{5}]
-width(ok bool) uint!bad uses mem: maybe(ok)?.row.cells.len
-read() uses mem:
+width(ok bool) uint!bad uses state: maybe(ok)?.row.cells.len
+read() uses state:
  keep=make(1)
  assert(make(2).row.cells.len==2 && trace==2)
  assert(keep.row.cells.len==2 && trace==2)
@@ -57,19 +57,19 @@ read() uses mem:
  assert(n==2 && trace==254876)
  _=width(false) !bad: record(9)
  assert(trace==2548769 && count==7)
-main() uses mem:
+main() uses state:
  read()
  assert(trace==25487691 && count==8)
 """
 
-_CHOICE = _HOLDER + """read(b,ok bool) uint!bad uses mem:
+_CHOICE = _HOLDER + """read(b,ok bool) uint!bad uses state:
  keep=make(1)
  assert((if b { match ok { true: make(2), false: make(7) } } else: keep).row.cells.len==2)
  assert((match b { true: keep, false: if ok: make(3) else: make(8) }).row.cells.len==2)
  assert((if b { tmp=make(4); tmp } else: keep).row.cells.len==2)
  assert(keep.tag==1)
  (if b: maybe(ok)? elif ok: keep else: make(5)).row.cells.len
-main() uses mem:
+main() uses state:
  n=read(true,true) !bad { assert(false); return }
  assert(n==2 && trace==2461)
  m=read(false,true) !bad { assert(false); return }
@@ -81,12 +81,12 @@ main() uses mem:
 """
 
 _TRANSFER = _TRACE + """struct Item: code uint,cells byte[2]
-Item.close() uses mem: record(code)
+Item.close() uses state: record(code)
 struct Wrap: item Item
 pass<T>(x T) T: x
 wrap(x Item) Wrap: Wrap{x}
 make(cells byte[2]) Item: Item{code=4 cells}
-read() uses mem:
+read() uses state:
  keep=Item{code=1}
  a=Item{code=2}
  b=Item{code=3}
@@ -94,33 +94,44 @@ read() uses mem:
  assert(wrap(b).item.cells.len==2 && trace==23)
  assert(make(keep.cells).cells.len==2 && trace==234)
  assert(keep.cells.len==2 && count==3)
-main() uses mem:
+main() uses state:
  read()
  assert(trace==2341 && count==4)
 """
 
 
 _VIEW = _TRACE + """struct Text: data str.Buf, done Leaf
-Text.view() str: data.as_str()
+Text.view() str uses state:
+ if done.n==4: record(1)
+ data.as_str()
 make(s str,d uint) Text uses alloc: Text{path.join("x",s),Leaf{d}}
-later(k uint) uint!bad uses mem { record(3); k!=2 else bad; k }
+later(k uint) uint!bad uses state { record(3); k!=2 else bad; k }
 consume(a,b str,k uint) uint!bad:
  assert(a=="x/y" && b=="x/z")
  k==0 else bad
  a.len+b.len
-read(k uint) uint!bad uses alloc mem:
+read(k uint) uint!bad uses alloc state:
  n=consume(make("y",4).view(),make("z",5).view(),later(k)?)?
  record(6)
  n
-main() uses alloc mem:
+compare(k uint)!bad uses alloc state:
+ if make("y",4).view()!=make("z",later(k)?).view(): record(6)
+main() uses alloc state:
  n=read(0) !bad: 0
- assert(n==6 && trace==3546)
+ assert(n==6 && trace==13546)
  trace=0
  _=read(1) !bad: record(9)
- assert(trace==3549)
+ assert(trace==13549)
  trace=0
  _=read(2) !bad: record(8)
- assert(trace==3548 && count==12)
+ assert(trace==13548 && count==15)
+ trace=0
+ same=make("y",4).view()==make("y",5).view()
+ assert(same && trace==154)
+ compare(5) !bad: assert(false)
+ assert(trace==15413546)
+ compare(2) !bad: record(8)
+ assert(trace==154135461348 && count==27)
 """
 
 
@@ -138,10 +149,10 @@ Text.view(lo uint=1,hi uint=3) str: data.as_str()[lo..hi]
 make(ok bool) Text!bad uses alloc { ok else bad; Text{path.join("x","y"),Leaf{4}} }
 struct Font: unit uint
 Font.width(s str,scale uint=1) uint: s.len*unit*scale
-read(ok bool) uint!bad uses alloc mem:
+read(ok bool) uint!bad uses alloc state:
  f=Font{3}
  f.width(make(ok)?.view())
-main() uses alloc mem:
+main() uses alloc state:
  n=read(true) !bad: 0
  assert(n==6 && trace==4 && count==1)
  n=read(false) !bad: 7
@@ -150,14 +161,14 @@ main() uses alloc mem:
 
 
 _FORMATTED_HIT = _TRACE + """struct Hit: leaf Leaf, key str
-gate(ok bool) uint!bad uses mem { record(7); ok else bad; 1 }
+gate(ok bool) uint!bad uses state { record(7); ok else bad; 1 }
 lookup(s,key str,n uint,ok bool) Hit!bad { ok else bad; Hit{Leaf{s.len+n},key} }
-run(a,b bool)!bad uses alloc mem:
+run(a,b bool)!bad uses alloc state:
  defer record(4)
  h=lookup(key="tag" s=f"v{2}" n=gate(a)? ok=b)?
  assert(h.key=="tag" && h.leaf.n==3)
  defer record(2)
-main() uses alloc mem:
+main() uses alloc state:
  run(true,true) !bad: assert(false)
  assert(trace==7234 && count==4)
  trace=0
@@ -172,14 +183,14 @@ _FORMAT_VIEW = """import std/str
 """ + _TRACE + """struct Text: data str.Buf, done Leaf
 Text.view() str: data.as_str()
 make(ok bool,n uint) Text!bad uses alloc { ok else bad; Text{str.repeat("x",3),Leaf{n}} }
-gate(ok bool) uint!bad uses mem { record(2); ok else bad; 7 }
-render(first,last bool)!bad uses alloc mem:
+gate(ok bool) uint!bad uses state { record(2); ok else bad; 7 }
+render(first,last bool)!bad uses alloc state:
  b=f"{make(first,1)?.view()}:{gate(last)?}"
  b.push(f"{make(true,3)?.view()}")
  keep=make(true,4)?
  b.push(f"/{keep.view()}")
  assert(b.as_str()=="xxx:7xxx/xxx" && keep.view()=="xxx")
-main() uses alloc mem:
+main() uses alloc state:
  render(false,true) !bad: record(9)
  render(true,false) !bad: record(8)
  render(true,true) !bad: assert(false)
@@ -194,7 +205,7 @@ f(x *Label) Label uses alloc: x.mark("tag",f"value={1}")
 
 # Three leading slots and two arrays give 64 or 65 locals before the implicit drop flag.
 def _frame(padding):
-    return (f"frame{padding}(early bool) uint uses mem:\n owner=Leaf{{4}}\n s str=\"x\"\n"
+    return (f"frame{padding}(early bool) uint uses state:\n owner=Leaf{{4}}\n s str=\"x\"\n"
             + "".join(f" p{i}={i}\n" for i in range(padding))
             + """ if early { x=[65 as byte]; s=x; owner.close() }
  else { y=[66 as byte]; s=y }
@@ -205,7 +216,7 @@ def _frame(padding):
 
 CASES = [
     Case("projection_frame_boundary", "temporal", "run", "pass",
-         _TRACE + _frame(59) + _frame(60) + """main() uses mem:
+         _TRACE + _frame(59) + _frame(60) + """main() uses state:
  assert(frame59(true)==65 && frame59(false)==66)
  assert(frame60(true)==65 && frame60(false)==66)
  assert(trace==47744774 && count==8)
@@ -261,8 +272,8 @@ f(p *str.Buf) uint: read(copy(p).as_str())
     Case("array_len_choice_warning", "temporal", "check", "pass", _CHOICE,
          check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
     Case("array_len_choice_unknown", "temporal", "check", "warn:E131", _HOLDER + """
-choose(b bool,x,y Holder) Holder uses mem: if b: x else: y
-width(b bool) uint uses mem: (if b: choose(b,make(1),make(2)) else: make(3)).row.cells.len
+choose(b bool,x,y Holder) Holder uses state: if b: x else: y
+width(b bool) uint uses state: (if b: choose(b,make(1),make(2)) else: make(3)).row.cells.len
 """, check_flags=("--warn-leaks",), selfhost_strict=True),
     Case("array_len_transfer", "temporal", "run", "pass", _TRANSFER,
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
@@ -270,8 +281,8 @@ width(b bool) uint uses mem: (if b: choose(b,make(1),make(2)) else: make(3)).row
          check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
     Case("array_len_moved", "temporal", "run", "pass", _TRACE + """struct Body: key Leaf, cells byte[2]
 maybe(ok bool) Leaf!bad { ok else bad; Leaf{3} }
-width(ok bool) uint!bad uses mem: [Leaf{2},maybe(ok)?].len
-read() uses mem:
+width(ok bool) uint!bad uses state: [Leaf{2},maybe(ok)?].len
+read() uses state:
  items=[Leaf{1},Leaf{2}]
  assert(items.len==2 && count==0)
  x=Leaf{3}
@@ -282,7 +293,7 @@ read() uses mem:
  assert(n==2 && trace==43532)
  _=width(false) !bad: record(9)
  assert(trace==4353229 && items.len==2)
-main() uses mem:
+main() uses state:
  read()
  assert(trace==435322921 && count==9)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),

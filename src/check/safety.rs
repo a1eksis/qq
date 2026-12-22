@@ -4,7 +4,7 @@ pub(super) mod lambda_flow;
 mod loops;
 mod projection;
 mod store;
-mod thread;
+pub(super) mod thread;
 
 use super::{collect::Checker, implicit::Binding, stmt::IfParts};
 use super::fx::*;
@@ -35,7 +35,7 @@ impl Checker<'_> {
                 let g = &self.globals[gi];
                 (g.ty, g.init, g.span, g.module, g.name.clone())
             };
-            let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod));
+            let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod) || thread::is_cell_mod(self.mod_meta(), gmod));
             if init.is_none() {
                 if has_nonnull_default(&self.types, self.mod_meta(), gt, &mut Vec::new()) {
                     self.emit_e133(gspan, "global", &gname, gt);
@@ -55,7 +55,7 @@ impl Checker<'_> {
             let (ret, fn_has_mem, skip_send, sig_span, has_recv) = {
                 let s = &self.fns[fi];
                 let mm = self.mod_meta();
-                (s.ret, s.declared_effects.0 & Effects::MEM.0 != 0, is_sync_mod(mm, s.module) || is_par_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
+                (s.ret, s.declared_effects.0 & Effects::MEM.0 != 0, is_sync_mod(mm, s.module) || is_par_mod(mm, s.module) || thread::is_cell_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
             };
             let esc_ret = is_escape_ty(&self.types, ret, &mut seen);
             let mut sc = new_sctx(esc_ret, fn_has_mem, skip_send);
@@ -236,7 +236,7 @@ impl Checker<'_> {
                 st.raii.insert(vid);
                 self.register_raii(arena, sid, vid, *value, span, sum, sc, st);
             }
-            Stmt::Unpack { names, value } => self.safety_unpack(arena, sid, names, *value, span, sum, sc, st, fe),
+            Stmt::Unpack { names, value, shadow } => self.safety_unpack(arena, sid, names, *value, *shadow, span, sum, sc, st, fe),
             Stmt::Assign { target, op, value } => self.safety_assign(arena, sid, *target, *op, *value, span, sum, sc, st, fe),
             Stmt::IncDec { target, .. } => {
                 self.safety_expr(arena, *target, sum, sc, st, Dest::Place);
@@ -290,7 +290,7 @@ impl Checker<'_> {
                 let elem = self.stmt_var_ty.get(&sid).copied();
                 if let Some(et) = elem {
                     self.check_const_for(arena, *iter, et, span, sum, sc);
-                    if sum.is_owning_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into()); }
+                    if sum.is_move_ty(&self.types, et) { self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for'; index with '&' instead".into()); }
                 }
                 let mark = sc.iter_owners.len();
                 let iown = self.element_owners(arena, *iter, elem, sum, sc, st);

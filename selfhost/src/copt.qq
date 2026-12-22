@@ -1,0 +1,446 @@
+/// General C11 high-level loop & recursion optimizations (100% portable C11, exact QQ semantics):
+/// 1) `try_emit_acc_tco`: self-recursive additive-accumulator TCO with base-case guard (`fib`-style)
+/// 2) `try_emit_strided_byte_fill`: 4x-unrolled overflow-safe strided constant byte-store loop
+/// 3) `try_range_opt`:
+///    - IV strength reduction + associative backedge height reduction (`_try_iv_rot_loop`)
+///    - 4-way k-unroll-and-jam exact IEEE-754 GEMM prefix with runtime disjointness guard + `restrict`
+///    - 64B chunked `u8` byte-equality counter prefix (auto-vectorizes to NEON/AVX2)
+///    - 32B chunked `u8` disjoint byte-range/match classifier prefix
+
+import ast.*; import cgen.*; import cval.*; import tys.*
+
+struct U64Arg: ok, is_imm bool, val uint
+struct F64Ref: ok bool, plid, blid uint
+struct ByteRng: ok bool, lo, hi uint
+
+_is_loc_id(sm *Sema, eid, lid uint) bool:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
+
+_const_byte(sm *Sema, eid uint) uint:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_CHAR && ex.ival <= 255: return ex.ival
+ if ex.kind == EK_INT && ex.ival <= 255 && !sm.is_signed(ei.ty): return ex.ival
+ if ex.kind == EK_IDENT && ei.rk == RK_CONST && ei.r2 == 0 && ei.r1 <= 255 && !sm.is_signed(ei.ty): return ei.r1
+ if ex.kind == EK_CAST && sm.tys[ei.ty].kind == K_INT && !sm.tys[ei.ty].flag && sm.tys[ei.ty].a == 8:
+  return _const_byte(sm, ex.b)
+ 0x1000
+
+_const_i64(sm *Sema, eid uint, sg bool) (bool, uint):
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_INT && sm.tys[ei.ty].kind == K_INT: return (true, ex.ival)
+ if ex.kind == EK_IDENT && ei.rk == RK_CONST && ei.r2 == 0 && sm.tys[ei.ty].kind == K_INT: return (true, ei.r1)
+ if sg && ex.kind == EK_UNARY && ex.a == UO_NEG:
+  ok, v = _const_i64(sm, ex.b, true)
+  if ok: return (true, 0 - v)
+ (false, 0)
+
+_w_i64_lit(g *CGen, v uint, sg bool) uses alloc mem:
+ if sg { w(g, "((int64_t)"); wu(g, v); w(g, "ULL)") } else { wu(g, v); w(g, "ULL") }
+
+_is_self_call1(sm *Sema, eid, fid uint) uint:
+ if drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return NO
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_CALL || ex.ival != 1: return NO
+ ci = sm.einfo[ex.a]
+ if ci.rk != RK_FN || ci.r1 != fid: return NO
+ ei = sm.einfo[eid]
+ ai = if ei.ord_n > 0: sm.tids[ei.ord_s] else: NO
+ if ai >= ex.ival: return NO
+ sm.ctx.cargs[ex.d + ai].val
+
+// --- 1. Self-recursive additive-accumulator TCO + base-case guard ---
+/// Transforms `f(n): if n <|<= K: return n|C; lhs + f(arg_r)` into an accumulator loop with inlined base-case check.
+try_emit_acc_tco(g *CGen, fid uint) bool uses alloc mem:
+ sm = g.sm; f = sm.fns[fid]
+ if f.body_n != 2 || f.par_n != 1 || f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.nlocals != 1: return false
+ if drop_plan.fn_flags(sm, fid).1 != 0 || drop_plan.loc_drop(sm, fid, 0).kind != drop_plan.DROP_NONE: return false
+ rt = sm.tys[f.ret]; p0t = sm.fparams[f.par_s].ty
+ if rt.kind != K_INT || rt.a != 64 || p0t != f.ret: return false
+ s0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; s1 = sm.ctx.stmts[sm.ctx.ids[f.body_s + 1]]
+ if s0.kind != SK_IF: return false
+ d = sm.ctx.ifs[s0.a]
+ if d.el_n != 0 || d.eb_n != 0 || d.has_bind || d.th_n != 1: return false
+ ce = sm.ctx.exprs[d.cond]
+ if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !_is_loc_id(sm, ce.b, 0): return false
+ sg = rt.flag
+ kok, kv = _const_i64(sm, ce.c, sg)
+ if !kok: return false
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+ if ts.kind != SK_RETURN || ts.a == NO: return false
+ ret_p0 = _is_loc_id(sm, ts.a, 0)
+ cok = true; cv = 0
+ if !ret_p0: cok, cv = _const_i64(sm, ts.a, sg)
+ if !cok: return false
+ tail_e = if s1.kind == SK_EXPR: s1.a elif s1.kind == SK_RETURN && s1.a != NO: s1.a else: NO
+ if tail_e == NO: return false
+ te = sm.ctx.exprs[tail_e]
+ if te.kind != EK_BINARY || te.a != BO_ADD: return false
+ arg_r = _is_self_call1(sm, te.c, fid)
+ if arg_r == NO: return false
+ arg_l = _is_self_call1(sm, te.b, fid)
+ if !is_pure_expr(g, arg_r) || (arg_l == NO && !is_pure_expr(g, te.b)) || (arg_l != NO && !is_pure_expr(g, arg_l)): return false
+ cmp_s = if ce.a == BO_LT: "<" else: "<="
+ ct = if sg: "int64_t" else: "uint64_t"
+ // Fast base-case exit before accumulator loop.
+ w(g, "if(qqv_0"); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")return ")
+ if ret_p0: w(g, "qqv_0;\n") else { _w_i64_lit(g, cv, sg); w(g, ";\n") }
+ acc = next_tmp(g)
+ w(g, "uint64_t "); w_tm(g, acc); w(g, "=0ULL;\nfor(;;){\n")
+ if arg_l != NO:
+  la = next_tmp(g); ml = g.eb.len; emit_coerce(g, arg_l, p0t)
+  w(g, ct); wb(g, ' '); w_tm(g, la); wb(g, '='); eb_flush(g, ml); w(g, ";\n")
+  w_tm(g, acc); w(g, "+=(uint64_t)(("); w_tm(g, la); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")?")
+  if ret_p0: w_tm(g, la) else: _w_i64_lit(g, cv, sg)
+  w(g, ":qqf_"); wu(g, fid); wb(g, '('); w_tm(g, la); w(g, "));\n")
+ else:
+  ml = g.eb.len; emit_coerce(g, te.b, p0t)
+  w_tm(g, acc); w(g, "+=(uint64_t)("); eb_flush(g, ml); w(g, ");\n")
+ mr = g.eb.len; emit_coerce(g, arg_r, p0t)
+ w(g, "qqv_0="); eb_flush(g, mr); w(g, ";\n")
+ w(g, "if(qqv_0"); w(g, cmp_s); _w_i64_lit(g, kv, sg); w(g, ")return ("); w(g, ct); w(g, ")("); w_tm(g, acc); w(g, "+(uint64_t)")
+ if ret_p0: w(g, "qqv_0);\n}\n") else { _w_i64_lit(g, cv, sg); w(g, ");\n}\n") }
+ true
+
+// --- 2. 4x-unrolled overflow-safe strided constant byte-store loop ---
+/// Unrolls `while j <=|< n { p[j] = K; j += step }` 4x with overflow guard + original tail loop.
+try_emit_strided_byte_fill(g *CGen, st Stmt) bool uses alloc mem:
+ if st.flag || (!g.release && st.f > 0) || st.c != 2: return false
+ sm = g.sm; ce = sm.ctx.exprs[st.a]
+ if ce.kind != EK_BINARY || (ce.a != BO_LE && ce.a != BO_LT) || sm.einfo[ce.b].ty != T_U64 || sm.einfo[ce.c].ty != T_U64: return false
+ je = sm.ctx.exprs[ce.b]; jei = sm.einfo[ce.b]; ne = sm.ctx.exprs[ce.c]; nei = sm.einfo[ce.c]
+ if je.kind != EK_IDENT || jei.rk != RK_LOCAL || ne.kind != EK_IDENT || nei.rk != RK_LOCAL: return false
+ jlid = jei.r1; nlid = nei.r1; if jlid == nlid: return false
+ id0 = sm.ctx.ids[st.b]; id1 = sm.ctx.ids[st.b + 1]; s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]
+ if s0.kind != SK_ASSIGN || sm.sinfo[id0].is_new || s0.b != AO_SET || s1.kind != SK_ASSIGN || sm.sinfo[id1].is_new || s1.b != AO_ADD: return false
+ if !_is_loc_id(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
+ se = sm.ctx.exprs[s1.c]; sei = sm.einfo[s1.c]
+ if se.kind != EK_IDENT || sei.rk != RK_LOCAL: return false
+ slid = sei.r1; if slid == jlid || slid == nlid: return false
+ ix = sm.ctx.exprs[s0.a]; if ix.kind != EK_INDEX || ix.flag || cgen_rt.idx_needs_chk(g, s0.a, ix): return false
+ et = sm.tys[sm.einfo[s0.a].ty]; if et.kind != K_INT || et.flag || et.a != 8: return false
+ bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.is_const_ptr(bt) || sm.vec_buf_elem(bt) != NO: return false
+ pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || !_is_loc_id(sm, ix.b, jlid): return false
+ plid = pei.r1; if plid == jlid || plid == nlid || plid == slid: return false
+ kv = _const_byte(sm, s0.c); if kv > 255: return false
+ is_lt = ce.a == BO_LT
+ lim = next_tmp(g); s2 = next_tmp(g); s3 = next_tmp(g); s4 = next_tmp(g); hi = next_tmp(g); qp = next_tmp(g)
+ w(g, "{\nif("); w_lv(g, jlid); w(g, if is_lt: "<" else: "<="); w_lv(g, nlid)
+ w(g, "&&"); w_lv(g, slid); w(g, ">0ULL&&"); w_lv(g, slid); w(g, "<(1ULL<<56)&&"); w_lv(g, nlid); w(g, "<(1ULL<<56)){\n")
+ w(g, "uint64_t "); w_tm(g, lim); wb(g, '='); w_lv(g, nlid); if is_lt: w(g, "-1ULL")
+ w(g, ";uint64_t "); w_tm(g, s2); wb(g, '='); w_lv(g, slid); w(g, "<<1;uint64_t "); w_tm(g, s3); wb(g, '='); w_tm(g, s2); wb(g, '+'); w_lv(g, slid)
+ w(g, ";uint64_t "); w_tm(g, s4); wb(g, '='); w_lv(g, slid); w(g, "<<2;\nif("); w_tm(g, lim); w(g, ">="); w_tm(g, s3); w(g, "){\n")
+ w(g, "uint64_t "); w_tm(g, hi); wb(g, '='); w_tm(g, lim); wb(g, '-'); w_tm(g, s3); w(g, ";\nfor(;"); w_lv(g, jlid); w(g, "<="); w_tm(g, hi); wb(g, ';'); w_lv(g, jlid); w(g, "+="); w_tm(g, s4); w(g, "){\n")
+ w(g, "uint8_t *"); w_tm(g, qp); wb(g, '='); w_lv(g, plid); wb(g, '+'); w_lv(g, jlid); w(g, ";\n")
+ w_tm(g, qp); w(g, "[0]=(uint8_t)"); wu(g, kv); w(g, "U;"); w_tm(g, qp); wb(g, '['); w_lv(g, slid); w(g, "]=(uint8_t)"); wu(g, kv)
+ w(g, "U;"); w_tm(g, qp); wb(g, '['); w_tm(g, s2); w(g, "]=(uint8_t)"); wu(g, kv); w(g, "U;"); w_tm(g, qp); wb(g, '['); w_tm(g, s3); w(g, "]=(uint8_t)"); wu(g, kv); w(g, "U;\n}\n}\n}\n")
+ w(g, "while("); w_lv(g, jlid); w(g, if is_lt: "<" else: "<="); w_lv(g, nlid); w(g, "){\n")
+ w_lv(g, plid); wb(g, '['); w_lv(g, jlid); w(g, "]=(uint8_t)"); wu(g, kv); w(g, "U;"); w_lv(g, jlid); w(g, "+="); w_lv(g, slid); w(g, ";\n}\n}\n")
+ true
+
+// --- 3. Range-loop prefixes: GEMM 4-way k-unroll-and-jam, byte count, byte classify ---
+_u64_arg(sm *Sema, eid uint) U64Arg:
+ ok, v = _const_i64(sm, eid, false)
+ if ok && sm.tys[sm.einfo[eid].ty].kind == K_INT && !sm.tys[sm.einfo[eid].ty].flag: return U64Arg{ok=true is_imm=true val=v}
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.ty == T_U64: return U64Arg{ok=true is_imm=false val=ei.r1}
+ U64Arg{}
+
+_w_u64_arg(g *CGen, a U64Arg) uses alloc mem:
+ if a.is_imm { wu(g, a.val); w(g, "ULL") } else { w_lv(g, a.val) }
+
+_parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
+ ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
+ if _is_loc_id(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
+ ie = sm.ctx.exprs[ex.b]
+ if ie.kind == EK_BINARY && ie.a == BO_ADD:
+  be = if _is_loc_id(sm, ie.c, ilid): ie.b elif _is_loc_id(sm, ie.b, ilid): ie.c else: NO
+  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
+   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
+ F64Ref{}
+
+_not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
+
+_try_gemm_kjam(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
+ if st.d != 3: return false
+ sm = g.sm; klid = si.var_id
+ id0 = sm.ctx.ids[st.c]; id1 = sm.ctx.ids[st.c + 1]; id2 = sm.ctx.ids[st.c + 2]
+ s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]; s2 = sm.ctx.stmts[id2]
+ si0 = sm.sinfo[id0]; si1 = sm.sinfo[id1]; si2 = sm.sinfo[id2]
+ if s0.kind != SK_ASSIGN || !si0.is_new || s1.kind != SK_ASSIGN || !si1.is_new: return false
+ if s2.kind != SK_FOR_RANGE || s2.filter != NO || s2.flag || s2.f != 0 || s2.d != 1: return false
+ sa = s0; sia = si0; sb = s1; sib = si1
+ if sia.var_ty != T_F64 { sa = s1; sia = si1; sb = s0; sib = si0 }
+ if sia.var_ty != T_F64 || sib.var_ty != T_U64: return false
+ aik_lid = sia.var_id; brow_lid = sib.var_id; jlid = si2.var_id
+ if aik_lid == klid || brow_lid == klid || jlid == klid || aik_lid == brow_lid || aik_lid == jlid || brow_lid == jlid: return false
+ ar = _parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return false
+ bm = sm.ctx.exprs[sb.c]
+ if bm.kind != EK_BINARY || bm.a != BO_MUL || sm.einfo[sb.c].ty != T_U64: return false
+ se = if _is_loc_id(sm, bm.b, klid): bm.c elif _is_loc_id(sm, bm.c, klid): bm.b else: NO
+ if se == NO: return false
+ stride = _u64_arg(sm, se); if !stride.ok: return false
+ jlo = _u64_arg(sm, s2.a); jhi = _u64_arg(sm, s2.b); if !jlo.ok || !jhi.ok: return false
+ bs = sm.ctx.stmts[sm.ctx.ids[s2.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return false
+ cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return false
+ if sm.is_const_ptr(sm.einfo[sm.ctx.exprs[bs.a].a].ty): return false
+ me = sm.ctx.exprs[bs.c]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return false
+ be = if _is_loc_id(sm, me.b, aik_lid): me.c elif _is_loc_id(sm, me.c, aik_lid): me.b else: NO
+ if be == NO: return false
+ br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return false
+ if !_not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return false
+ if !_not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return false
+ if (!stride.is_imm && !_not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !_not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !_not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return false
+ t_jl = next_tmp(g); t_jh = next_tmp(g); t_st = next_tmp(g); t_nj = next_tmp(g); t_ke = next_tmp(g)
+ t_cb = next_tmp(g); t_ce = next_tmp(g); t_bb = next_tmp(g); t_be = next_tmp(g); t_ab = next_tmp(g); t_ae = next_tmp(g)
+ t_cp = next_tmp(g); t_ap = next_tmp(g); t_a0 = next_tmp(g); t_a1 = next_tmp(g); t_a2 = next_tmp(g); t_a3 = next_tmp(g)
+ t_b0 = next_tmp(g); t_b1 = next_tmp(g); t_b2 = next_tmp(g); t_b3 = next_tmp(g); t_j = next_tmp(g); t_v = next_tmp(g)
+ w(g, "{\nuint64_t "); w_tm(g, t_jl); wb(g, '='); _w_u64_arg(g, jlo); w(g, ";uint64_t "); w_tm(g, t_jh); wb(g, '='); _w_u64_arg(g, jhi)
+ w(g, ";uint64_t "); w_tm(g, t_st); wb(g, '='); _w_u64_arg(g, stride); w(g, ";\nif("); w_tm(g, et); wb(g, '>'); w_lv(g, klid)
+ w(g, "&&("); w_tm(g, et); wb(g, '-'); w_lv(g, klid); w(g, ")>=4ULL&&"); w_tm(g, t_jh); wb(g, '>'); w_tm(g, t_jl); w(g, "){\n")
+ w(g, "uint64_t "); w_tm(g, t_nj); wb(g, '='); w_tm(g, t_jh); wb(g, '-'); w_tm(g, t_jl)
+ w(g, ";uint64_t "); w_tm(g, t_ke); wb(g, '='); w_lv(g, klid); w(g, "+(("); w_tm(g, et); wb(g, '-'); w_lv(g, klid); w(g, ")&~3ULL);\n")
+ w(g, "if("); w_tm(g, t_st); w(g, "<=0x10000000ULL&&"); w_tm(g, t_ke); w(g, "<=0x10000000ULL&&"); w_tm(g, t_jh); w(g, "<=0x10000000ULL")
+ if cr.blid != NO { w(g, "&&"); w_lv(g, cr.blid); w(g, "<=0x1000000000000ULL") }
+ if ar.blid != NO { w(g, "&&"); w_lv(g, ar.blid); w(g, "<=0x1000000000000ULL") }
+ w(g, "){\nuintptr_t "); w_tm(g, t_cb); w(g, "=(uintptr_t)"); w_lv(g, cr.plid); w(g, "+(uintptr_t)((")
+ if cr.blid != NO { w_lv(g, cr.blid); wb(g, '+') }
+ w_tm(g, t_jl); w(g, ")*8ULL);\nuintptr_t "); w_tm(g, t_ce); w(g, "=(uintptr_t)"); w_lv(g, cr.plid); w(g, "+(uintptr_t)((")
+ if cr.blid != NO { w_lv(g, cr.blid); wb(g, '+') }
+ w_tm(g, t_jh); w(g, ")*8ULL);\nuintptr_t "); w_tm(g, t_bb); w(g, "=(uintptr_t)"); w_lv(g, br.plid); w(g, "+(uintptr_t)(("); w_lv(g, klid); wb(g, '*'); w_tm(g, t_st); wb(g, '+'); w_tm(g, t_jl)
+ w(g, ")*8ULL);\nuintptr_t "); w_tm(g, t_be); w(g, "=(uintptr_t)"); w_lv(g, br.plid); w(g, "+(uintptr_t)((("); w_tm(g, t_ke); w(g, "-1ULL)*"); w_tm(g, t_st); wb(g, '+'); w_tm(g, t_jh)
+ w(g, ")*8ULL);\nuintptr_t "); w_tm(g, t_ab); w(g, "=(uintptr_t)"); w_lv(g, ar.plid); w(g, "+(uintptr_t)((")
+ if ar.blid != NO { w_lv(g, ar.blid); wb(g, '+') }
+ w_lv(g, klid); w(g, ")*8ULL);\nuintptr_t "); w_tm(g, t_ae); w(g, "=(uintptr_t)"); w_lv(g, ar.plid); w(g, "+(uintptr_t)((")
+ if ar.blid != NO { w_lv(g, ar.blid); wb(g, '+') }
+ w_tm(g, t_ke); w(g, ")*8ULL);\nif("); w_tm(g, t_cb); w(g, "<="); w_tm(g, t_ce); w(g, "&&"); w_tm(g, t_bb); w(g, "<="); w_tm(g, t_be); w(g, "&&"); w_tm(g, t_ab); w(g, "<="); w_tm(g, t_ae)
+ w(g, "&&("); w_tm(g, t_ce); w(g, "<="); w_tm(g, t_bb); w(g, "||"); w_tm(g, t_be); w(g, "<="); w_tm(g, t_cb)
+ w(g, ")&&("); w_tm(g, t_ce); w(g, "<="); w_tm(g, t_ab); w(g, "||"); w_tm(g, t_ae); w(g, "<="); w_tm(g, t_cb); w(g, ")){\n")
+ w(g, "double * restrict "); w_tm(g, t_cp); wb(g, '='); w_lv(g, cr.plid); if cr.blid != NO { wb(g, '+'); w_lv(g, cr.blid) }
+ wb(g, '+'); w_tm(g, t_jl); w(g, ";\nconst double * restrict "); w_tm(g, t_ap); wb(g, '='); w_lv(g, ar.plid); if ar.blid != NO { wb(g, '+'); w_lv(g, ar.blid) }
+ w(g, ";\nfor(;"); w_lv(g, klid); wb(g, '<'); w_tm(g, t_ke); wb(g, ';'); w_lv(g, klid); w(g, "+=4ULL){\n")
+ w(g, "double "); w_tm(g, t_a0); wb(g, '='); w_tm(g, t_ap); wb(g, '['); w_lv(g, klid); w(g, "],"); w_tm(g, t_a1); wb(g, '='); w_tm(g, t_ap); wb(g, '['); w_lv(g, klid); w(g, "+1ULL],")
+ w_tm(g, t_a2); wb(g, '='); w_tm(g, t_ap); wb(g, '['); w_lv(g, klid); w(g, "+2ULL],"); w_tm(g, t_a3); wb(g, '='); w_tm(g, t_ap); wb(g, '['); w_lv(g, klid); w(g, "+3ULL];\n")
+ w(g, "const double * restrict "); w_tm(g, t_b0); wb(g, '='); w_lv(g, br.plid); wb(g, '+'); w_lv(g, klid); wb(g, '*'); w_tm(g, t_st); wb(g, '+'); w_tm(g, t_jl)
+ w(g, ";\nconst double * restrict "); w_tm(g, t_b1); wb(g, '='); w_tm(g, t_b0); wb(g, '+'); w_tm(g, t_st)
+ w(g, ";\nconst double * restrict "); w_tm(g, t_b2); wb(g, '='); w_tm(g, t_b1); wb(g, '+'); w_tm(g, t_st)
+ w(g, ";\nconst double * restrict "); w_tm(g, t_b3); wb(g, '='); w_tm(g, t_b2); wb(g, '+'); w_tm(g, t_st); w(g, ";\n")
+ w(g, "for(uint64_t "); w_tm(g, t_j); w(g, "=0ULL;"); w_tm(g, t_j); wb(g, '<'); w_tm(g, t_nj); wb(g, ';'); w_tm(g, t_j); w(g, "++){\n")
+ w(g, "double "); w_tm(g, t_v); wb(g, '='); w_tm(g, t_cp); wb(g, '['); w_tm(g, t_j); w(g, "];\n")
+ w_tm(g, t_v); w(g, "+="); w_tm(g, t_a0); wb(g, '*'); w_tm(g, t_b0); wb(g, '['); w_tm(g, t_j); w(g, "];"); w_tm(g, t_v); w(g, "+="); w_tm(g, t_a1); wb(g, '*'); w_tm(g, t_b1); wb(g, '['); w_tm(g, t_j); w(g, "];\n")
+ w_tm(g, t_v); w(g, "+="); w_tm(g, t_a2); wb(g, '*'); w_tm(g, t_b2); wb(g, '['); w_tm(g, t_j); w(g, "];"); w_tm(g, t_v); w(g, "+="); w_tm(g, t_a3); wb(g, '*'); w_tm(g, t_b3); wb(g, '['); w_tm(g, t_j); w(g, "];\n")
+ w_tm(g, t_cp); wb(g, '['); w_tm(g, t_j); w(g, "]="); w_tm(g, t_v); w(g, ";\n}\n}\n}\n}\n}\n}\n")
+ true
+
+_w_add_cnt(g *CGen, clid, cty_id, stmp uint) uses alloc mem:
+ if g.sm.is_signed(cty_id) { w_lv(g, clid); w(g, "=(int64_t)((uint64_t)"); w_lv(g, clid); wb(g, '+'); w_tm(g, stmp); w(g, ");\n") }
+ else { w_lv(g, clid); w(g, "+="); w_tm(g, stmp); w(g, ";\n") }
+
+_try_byte_count(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
+ if st.d != 1: return false
+ sm = g.sm; klid = si.var_id
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]; if bs.kind != SK_IF: return false
+ d = sm.ctx.ifs[bs.a]; if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
+ ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if ts.kind != SK_INCDEC || !ts.flag: return false
+ cty_id = sm.einfo[ts.a].ty; ct = sm.tys[cty_id]; if ct.kind != K_INT || ct.a != 64: return false
+ te = sm.ctx.exprs[ts.a]; tei = sm.einfo[ts.a]
+ if te.kind != EK_IDENT || tei.rk != RK_LOCAL || tei.r1 == klid: return false
+ cnt_lid = tei.r1
+ ce = sm.ctx.exprs[d.cond]; if ce.kind != EK_BINARY || ce.a != BO_EQ: return false
+ ieid = NO; kval = 0x1000; kc = _const_byte(sm, ce.c); kb = _const_byte(sm, ce.b)
+ if kc <= 255 { ieid = ce.b; kval = kc } elif kb <= 255 { ieid = ce.c; kval = kb } else: return false
+ ix = sm.ctx.exprs[ieid]; if ix.kind != EK_INDEX || ix.flag || cgen_rt.idx_needs_chk(g, ieid, ix): return false
+ ett = sm.tys[sm.einfo[ieid].ty]; if ett.kind != K_INT || ett.flag || ett.a != 8: return false
+ bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
+ pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == klid || pei.r1 == cnt_lid || !_is_loc_id(sm, ix.b, klid): return false
+ plid = pei.r1
+ blks = next_tmp(g); qp = next_tmp(g); acc = next_tmp(g); bi = next_tmp(g); ui = next_tmp(g); smt = next_tmp(g)
+ w(g, "while("); w_tm(g, et); wb(g, '>'); w_lv(g, klid); w(g, "&&("); w_tm(g, et); wb(g, '-'); w_lv(g, klid); w(g, ")>=64ULL){\n")
+ w(g, "uint64_t "); w_tm(g, blks); w(g, "=("); w_tm(g, et); wb(g, '-'); w_lv(g, klid); w(g, ")>>6;if("); w_tm(g, blks); w(g, ">63ULL)"); w_tm(g, blks); w(g, "=63ULL;\n")
+ w(g, "const uint8_t *"); w_tm(g, qp); wb(g, '='); w_lv(g, plid); wb(g, '+'); w_lv(g, klid); w(g, ";uint8_t "); w_tm(g, acc); w(g, "[64]={0};\n")
+ w(g, "for(uint64_t "); w_tm(g, bi); w(g, "=0ULL;"); w_tm(g, bi); wb(g, '<'); w_tm(g, blks); wb(g, ';'); w_tm(g, bi); w(g, "++,"); w_tm(g, qp); w(g, "+=64){\n")
+ w(g, "for(uint64_t "); w_tm(g, ui); w(g, "=0ULL;"); w_tm(g, ui); w(g, "<64ULL;"); w_tm(g, ui); w(g, "++)"); w_tm(g, acc); wb(g, '['); w_tm(g, ui); w(g, "]+=(uint8_t)("); w_tm(g, qp); wb(g, '['); w_tm(g, ui); w(g, "]=="); wu(g, kval); w(g, "U);\n}\n")
+ w(g, "uint64_t "); w_tm(g, smt); w(g, "=0ULL;for(uint64_t "); w_tm(g, ui); w(g, "=0ULL;"); w_tm(g, ui); w(g, "<64ULL;"); w_tm(g, ui); w(g, "++)"); w_tm(g, smt); w(g, "+="); w_tm(g, acc); wb(g, '['); w_tm(g, ui); w(g, "];\n")
+ _w_add_cnt(g, cnt_lid, cty_id, smt)
+ w_lv(g, klid); w(g, "+="); w_tm(g, blks); w(g, "<<6;\n}\n")
+ true
+
+_match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
+ ex = sm.ctx.exprs[cid]
+ if ex.kind == EK_CHAINED && ex.d == 2:
+  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
+  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
+  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
+  if !_is_loc_id(sm, v1, clid): return ByteRng{}
+  lo = _const_byte(sm, v0); hi = _const_byte(sm, v2)
+  if lo > 255 || hi > 255: return ByteRng{}
+  if op0 == BO_LT: lo++
+  if op1 == BO_LT { if hi == 0 { return ByteRng{} }; hi-- }
+  return if lo <= hi && hi <= 255: ByteRng{ok=true lo=lo hi=hi} else: ByteRng{}
+ if ex.kind == EK_BINARY && ex.a == BO_EQ:
+  kc = _const_byte(sm, ex.c); kb = _const_byte(sm, ex.b)
+  if kc <= 255 && _is_loc_id(sm, ex.b, clid): return ByteRng{ok=true lo=kc hi=kc}
+  if kb <= 255 && _is_loc_id(sm, ex.c, clid): return ByteRng{ok=true lo=kb hi=kb}
+ if ex.kind == EK_BINARY && ex.a == BO_LAND:
+  e0 = sm.ctx.exprs[ex.b]; e1 = sm.ctx.exprs[ex.c]
+  if e0.kind == EK_BINARY && e1.kind == EK_BINARY:
+   lo = 0x1000; hi = 0x1000
+   if (e0.a == BO_GE || e0.a == BO_GT) && _is_loc_id(sm, e0.b, clid) { lo = _const_byte(sm, e0.c); if e0.a == BO_GT { lo++ } }
+   elif (e0.a == BO_LE || e0.a == BO_LT) && _is_loc_id(sm, e0.c, clid) { lo = _const_byte(sm, e0.b); if e0.a == BO_LT { lo++ } }
+   if (e1.a == BO_LE || e1.a == BO_LT) && _is_loc_id(sm, e1.b, clid) { hi = _const_byte(sm, e1.c); if e1.a == BO_LT { if hi == 0 { return ByteRng{} }; hi-- } }
+   elif (e1.a == BO_GE || e1.a == BO_GT) && _is_loc_id(sm, e1.c, clid) { hi = _const_byte(sm, e1.b); if e1.a == BO_GT { if hi == 0 { return ByteRng{} }; hi-- } }
+   if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
+ ByteRng{}
+
+_inc_cnt_lid(sm *Sema, s, n, bad0, bad1, bad2 uint) (uint, uint):
+ if n != 1: return (NO, 0)
+ st = sm.ctx.stmts[sm.ctx.ids[s]]; if st.kind != SK_INCDEC || !st.flag: return (NO, 0)
+ cty_id = sm.einfo[st.a].ty; t = sm.tys[cty_id]; if t.kind != K_INT || t.a != 64: return (NO, 0)
+ ex = sm.ctx.exprs[st.a]; ei = sm.einfo[st.a]
+ if ex.kind != EK_IDENT || ei.rk != RK_LOCAL || ei.r1 == bad0 || ei.r1 == bad1 || ei.r1 == bad2: return (NO, 0)
+ (ei.r1, cty_id)
+
+_try_byte_classify(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
+ if st.d != 2: return false
+ sm = g.sm; ilid = si.var_id
+ id0 = sm.ctx.ids[st.c]; s0 = sm.ctx.stmts[id0]; si0 = sm.sinfo[id0]; if s0.kind != SK_ASSIGN || !si0.is_new: return false
+ clid = si0.var_id; ct = sm.tys[si0.var_ty]; if clid == ilid || ct.kind != K_INT || ct.flag || ct.a != 8: return false
+ ix = sm.ctx.exprs[s0.c]; if ix.kind != EK_INDEX || ix.flag || cgen_rt.idx_needs_chk(g, s0.c, ix): return false
+ ett = sm.tys[sm.einfo[s0.c].ty]; if ett.kind != K_INT || ett.flag || ett.a != 8: return false
+ bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
+ pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == ilid || pei.r1 == clid || !_is_loc_id(sm, ix.b, ilid): return false
+ plid = pei.r1
+ s1 = sm.ctx.stmts[sm.ctx.ids[st.c + 1]]; los uint[4]; his uint[4]; lids uint[4]; ctys uint[4]; na = 0
+ if s1.kind == SK_IF:
+  d = sm.ctx.ifs[s1.a]; if d.has_bind || d.eb_n != 0 || d.el_n > 3: return false
+  r0 = _match_byte_rng(sm, d.cond, clid); l0, t0 = _inc_cnt_lid(sm, d.th_s, d.th_n, ilid, clid, plid)
+  if !r0.ok || l0 == NO: return false
+  los[0] = r0.lo; his[0] = r0.hi; lids[0] = l0; ctys[0] = t0; na = 1
+  for q..d.el_n:
+   el = sm.ctx.elifs[d.el_s + q]; if el.has_bind: return false
+   rk = _match_byte_rng(sm, el.cond, clid); lk, tk = _inc_cnt_lid(sm, el.b_s, el.b_n, ilid, clid, plid)
+   if !rk.ok || lk == NO: return false
+   for j..na { if !(his[j] < rk.lo || rk.hi < los[j]): return false }
+   los[na] = rk.lo; his[na] = rk.hi; lids[na] = lk; ctys[na] = tk; na++
+ elif s1.kind == SK_MATCH:
+  if !_is_loc_id(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return false
+  for q..s1.c:
+   ar = sm.ctx.arms[s1.b + q]
+   if ar.p_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD { if ar.b_n == 0 { break }; return false }
+   if ar.b_n == 0: return false
+   lk, tk = _inc_cnt_lid(sm, ar.b_s, ar.b_n, ilid, clid, plid)
+   if lk == NO: return false
+   for j..ar.p_n:
+    pt = sm.ctx.pats[ar.p_s + j]; lo = 0; hi = 0
+    if pt.kind == PK_RANGE { lo_u, sp_u, md = pt.range_bounds(false); if md == 0 { continue }; if md != 1 || lo_u > 255 || sp_u > 255 || lo_u + sp_u > 255 { return false }; lo = lo_u; hi = lo_u + sp_u }
+    elif pt.kind == PK_INT || pt.kind == PK_CHAR { wv = if pt.kind == PK_INT: (if pt.neg: 0 - pt.ival else: pt.ival) else: pt.ival; if wv > 255 { return false }; lo = wv; hi = wv }
+    else: return false
+    if na >= 4: return false
+    for prev..na { if !(his[prev] < lo || hi < los[prev]): return false }
+    los[na] = lo; his[na] = hi; lids[na] = lk; ctys[na] = tk; na++
+  if na == 0: return false
+ else: return false
+ blks = next_tmp(g); qp = next_tmp(g); bi = next_tmp(g); ui = next_tmp(g); cv = next_tmp(g)
+ accs uint[4]; sms uint[4]
+ for k..na { accs[k] = next_tmp(g); sms[k] = next_tmp(g) }
+ w(g, "while("); w_tm(g, et); wb(g, '>'); w_lv(g, ilid); w(g, "&&("); w_tm(g, et); wb(g, '-'); w_lv(g, ilid); w(g, ")>=32ULL){\n")
+ w(g, "uint64_t "); w_tm(g, blks); w(g, "=("); w_tm(g, et); wb(g, '-'); w_lv(g, ilid); w(g, ")>>5;if("); w_tm(g, blks); w(g, ">127ULL)"); w_tm(g, blks); w(g, "=127ULL;\n")
+ w(g, "const uint8_t *"); w_tm(g, qp); wb(g, '='); w_lv(g, plid); wb(g, '+'); w_lv(g, ilid); w(g, ";\n")
+ for k..na { w(g, "uint8_t "); w_tm(g, accs[k]); w(g, "[32]={0};") }
+ w(g, "\nfor(uint64_t "); w_tm(g, bi); w(g, "=0ULL;"); w_tm(g, bi); wb(g, '<'); w_tm(g, blks); wb(g, ';'); w_tm(g, bi); w(g, "++,"); w_tm(g, qp); w(g, "+=32){\n")
+ w(g, "for(uint64_t "); w_tm(g, ui); w(g, "=0ULL;"); w_tm(g, ui); w(g, "<32ULL;"); w_tm(g, ui); w(g, "++){\nuint8_t "); w_tm(g, cv); wb(g, '='); w_tm(g, qp); wb(g, '['); w_tm(g, ui); w(g, "];\n")
+ for k..na:
+  w_tm(g, accs[k]); wb(g, '['); w_tm(g, ui); w(g, "]+=(uint8_t)(")
+  if los[k] == his[k] { w_tm(g, cv); w(g, "=="); wu(g, los[k]); w(g, "U") }
+  elif los[k] == 0 { w_tm(g, cv); w(g, "<="); wu(g, his[k]); w(g, "U") }
+  else { w(g, "(uint8_t)("); w_tm(g, cv); wb(g, '-'); wu(g, los[k]); w(g, "U)<="); wu(g, his[k] - los[k]); w(g, "U") }
+  w(g, ");\n")
+ w(g, "}\n}\n")
+ for k..na { w(g, "uint64_t "); w_tm(g, sms[k]); w(g, "=0ULL;") }
+ w(g, "\nfor(uint64_t "); w_tm(g, ui); w(g, "=0ULL;"); w_tm(g, ui); w(g, "<32ULL;"); w_tm(g, ui); w(g, "++){")
+ for k..na { w_tm(g, sms[k]); w(g, "+="); w_tm(g, accs[k]); wb(g, '['); w_tm(g, ui); w(g, "];") }
+ w(g, "}\n")
+ for k..na: _w_add_cnt(g, lids[k], ctys[k], sms[k])
+ w_lv(g, ilid); w(g, "+="); w_tm(g, blks); w(g, "<<5;\n}\n")
+ true
+
+/// Dispatches fast prefixes or full replacements for exclusive `for i in lo..hi` loops.
+/// Returns `true` if the entire loop was emitted (caller only closes `}`), `false` if scalar tail loop should follow.
+_iv_mid_ok(sm *Sema, id, ilid, d uint) bool:
+ if d > 8 || id == NO: return false
+ ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if ei.ty != T_U64 || drop_plan.has_temp(sm, id) || drop_plan.expr_acts(sm, id).1 != 0: return false
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL: return true
+ if k == EK_IDENT: return (ei.rk == RK_CONST && ei.r2 == 0) || (ei.rk == RK_LOCAL && ei.r1 != ilid)
+ if k == EK_UNARY: return (ex.a == UO_NEG || ex.a == UO_BNOT) && _iv_mid_ok(sm, ex.b, ilid, d + 1)
+ if k == EK_BINARY:
+  op = ex.a
+  if op == BO_SHL || op == BO_SHR:
+   ok, sv = _const_i64(sm, ex.c, false)
+   return ok && sv < 64 && _iv_mid_ok(sm, ex.b, ilid, d + 1)
+  if op == BO_ADD || op == BO_SUB || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR:
+   return _iv_mid_ok(sm, ex.b, ilid, d + 1) && _iv_mid_ok(sm, ex.c, ilid, d + 1)
+ false
+
+_try_iv_rot_loop(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
+ if st.d < 3 || st.d > 8: return false
+ sm = g.sm; ilid = si.var_id; acc_lid = NO
+ for k..st.d:
+  sid = sm.ctx.ids[st.c + k]; s = sm.ctx.stmts[sid]; ssi = sm.sinfo[sid]
+  if s.kind != SK_ASSIGN || ssi.is_new: return false
+  ae = sm.ctx.exprs[s.a]; aei = sm.einfo[s.a]
+  if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.ty != T_U64 || aei.r1 == ilid: return false
+  if acc_lid == NO { acc_lid = aei.r1 } elif acc_lid != aei.r1 { return false }
+ if acc_lid == NO: return false
+ s0 = sm.ctx.stmts[sm.ctx.ids[st.c]]; sl = sm.ctx.stmts[sm.ctx.ids[st.c + st.d - 1]]
+ ao = s0.b
+ if !(ao == AO_XOR || ao == AO_ADD || ao == AO_OR || ao == AO_AND) || sl.b != ao: return false
+ is_k1 = false; karg = U64Arg{}
+ if _is_loc_id(sm, s0.c, ilid): is_k1 = true
+ else:
+  he = sm.ctx.exprs[s0.c]
+  if he.kind != EK_BINARY || he.a != BO_MUL || sm.einfo[s0.c].ty != T_U64: return false
+  ke = if _is_loc_id(sm, he.b, ilid): he.c elif _is_loc_id(sm, he.c, ilid): he.b else: NO
+  if ke == NO: return false
+  karg = _u64_arg(sm, ke)
+  if !karg.ok || (!karg.is_imm && (karg.val == ilid || karg.val == acc_lid)): return false
+ te = sm.ctx.exprs[sl.c]
+ if te.kind != EK_BINARY || (te.a != BO_SHR && te.a != BO_SHL) || sm.einfo[sl.c].ty != T_U64 || !_is_loc_id(sm, te.b, acc_lid): return false
+ sok, sh = _const_i64(sm, te.c, false)
+ if !sok || sh == 0 || sh >= 64: return false
+ sh_s = if te.a == BO_SHL: "<<" else: ">>"
+ for m in 1..(st.d - 1):
+  smid = sm.ctx.stmts[sm.ctx.ids[st.c + m]]
+  if !(smid.b == AO_SET || smid.b == AO_ADD || smid.b == AO_SUB || smid.b == AO_MUL || smid.b == AO_AND || smid.b == AO_OR || smid.b == AO_XOR || smid.b == AO_SHL || smid.b == AO_SHR): return false
+  if !_iv_mid_ok(sm, smid.c, ilid, 0): return false
+ op_s = if ao == AO_ADD: "+" elif ao == AO_AND: "&" elif ao == AO_OR: "|" else: "^"
+ op_as = if ao == AO_ADD: "+=" elif ao == AO_AND: "&=" elif ao == AO_OR: "|=" else: "^="
+ tiv = next_tmp(g); tcnt = next_tmp(g); ts = next_tmp(g); tt = next_tmp(g)
+ w(g, "if("); w_lv(g, ilid); wb(g, '<'); w_tm(g, et); w(g, "){\nuint64_t "); w_tm(g, tiv); wb(g, '='); w_lv(g, ilid)
+ if !is_k1 { wb(g, '*'); _w_u64_arg(g, karg) }
+ w(g, ";\n"); w_lv(g, acc_lid); w(g, op_as); w_tm(g, tiv); w(g, ";\n")
+ if is_k1 { w_tm(g, tiv); w(g, "++;\n") } else { w_tm(g, tiv); w(g, "+="); _w_u64_arg(g, karg); w(g, ";\n") }
+ w(g, "for(uint64_t "); w_tm(g, tcnt); wb(g, '='); w_tm(g, et); wb(g, '-'); w_lv(g, ilid); w(g, "-1ULL;"); w_tm(g, tcnt); w(g, ">0ULL;"); w_tm(g, tcnt); w(g, "--){\n")
+ for m in 1..(st.d - 1): cbody.emit_stmt(g, sm.ctx.ids[st.c + m])
+ w(g, "uint64_t "); w_tm(g, ts); wb(g, '='); w_lv(g, acc_lid); w(g, sh_s); wu(g, sh); w(g, "U;\nuint64_t "); w_tm(g, tt); wb(g, '='); w_lv(g, acc_lid); w(g, op_s); w_tm(g, tiv)
+ w(g, ";\nQQ_KEEP("); w_tm(g, tt); w(g, ");\n"); w_lv(g, acc_lid); wb(g, '='); w_tm(g, tt); w(g, op_s); w_tm(g, ts); w(g, ";\n")
+ if is_k1 { w_tm(g, tiv); w(g, "++;\n}\n") } else { w_tm(g, tiv); w(g, "+="); _w_u64_arg(g, karg); w(g, ";\n}\n") }
+ for m in 1..(st.d - 1): cbody.emit_stmt(g, sm.ctx.ids[st.c + m])
+ w_lv(g, acc_lid); w(g, op_as); wb(g, '('); w_lv(g, acc_lid); w(g, sh_s); wu(g, sh); w(g, "U);\n}\n")
+ true
+
+try_range_opt(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
+ if st.flag || st.filter != NO || (!g.release && st.f > 0): return false
+ if _try_iv_rot_loop(g, st, si, et): return true
+ if _try_gemm_kjam(g, st, si, et): return false
+ if _try_byte_count(g, st, si, et): return false
+ _= _try_byte_classify(g, st, si, et)
+ false

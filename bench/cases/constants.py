@@ -162,6 +162,7 @@ main():
         ("sign", "f(x uint) i8: x&128"),
         ("negative", "f(x int) byte: x&-1"),
         ("widened", "f(x uint) byte: (x&255)+1"),
+        ("combined_bits", "f(x,y uint) byte uses div: ((x%129)|(y%129))+1"),
         ("underflow", "f(x uint) byte: (x&255)-1"),
         ("shift", "f(x uint) byte: x>>55"),
         ("wrapped", "f(x uint) byte: x>>64"),
@@ -179,6 +180,7 @@ low(x int) byte: x&MASK
 high(x uint) ?byte: x>>56
 mid(x word) byte: return x>>24
 rem(x uint) byte uses div: x%256
+pack(s int,x uint) byte uses div: ((s&64)|(x%65))+(x>>121)+1
 make(x uint) Box: Box{MASK&x}
 calc(x uint) byte:
  b byte[1]
@@ -192,6 +194,7 @@ main() uses div:
  assert(y==127 && z==4 && take(x&255)==255)
  assert(low(-1)==255 && make(x).b==255 && calc(x)==236)
  assert((high(x) ?? 0)==128 && mid(x as word)==18 && rem(x)==255)
+ assert(pack(-1,0xffff_ffff_ffff_ffee)==255 && take(128^(x&127))==255)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     _check("range_offset_unproven", """f(n uint) uses div:

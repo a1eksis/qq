@@ -1,6 +1,6 @@
 /// Endian readers/writers, `Reader`, `Writer`, slice ops, and hardware CRC-32.
 
-import std/str
+import std/str; import std/mem
 
 _swap32(v uint) uint: bswap32(v as word) as uint
 
@@ -28,6 +28,13 @@ w_u16_be(p *byte,o,v uint) uses mem: w_u16_le(p,o,((v&0xff)<<8)|((v>>8)&0xff))
 w_u32_be(p *byte,o,v uint) uses mem: w_u32_le(p,o,_swap32(v))
 /// Writes `v` in big-endian order at `p+o`. Requires 8 writable bytes.
 w_u64_be(p *byte,o,v uint) uses mem: w_u64_le(p,o,bswap64(v))
+
+/// Borrows 32-bit words as little-endian bytes without copying. The view shares `s`'s lifetime.
+u32_le_view(s const []word) str:
+ if s.len==0: return ""
+ assert(s.len<=0x7fff_ffff_ffff_ffff/word.size)
+ // Like w_u32_le, this relies on the little-endian word ABI of supported qq targets.
+ trust { (s.ptr as const *byte)[..s.len*word.size] as str }
 
 /// Reads 2 little-endian bytes at offset `o`, returning zero if they do not fit.
 read_u16_le(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; (s[o] as uint)|((s[o+1] as uint)<<8) }
@@ -189,9 +196,7 @@ copy_slice(dst bytes,src const []byte) uint:
  n
 
 /// Copies `n` bytes inside `a`, allowing overlap. Both ranges must fit.
-copy_within(a bytes,dst,src,n uint):
- _=a[src..src+n]; _=a[dst..dst+n]
- if n>0&&dst!=src: trust { memcpy(a.ptr+dst,a.ptr+src,n) }
+copy_within(a bytes,dst,src,n uint): mem.copy_within(a,dst,src,n)
 
 /// Reverses the slice in place, byte by byte.
 reverse(a bytes):
@@ -282,10 +287,13 @@ crc32(data str,init word=0) word: _crc32_str(init as uint,data) as word
 crc32_bytes(data const []byte,init word=0) word: _crc32_str(init as uint,data) as word
 
 test "Reader matches Writer and leaves position unchanged on short input":
- w=writer()
+ w=writer_with_cap(13)
  w.u8(0); w.u16_le(0x1234); w.u16_be(0x1234)
  w.u32_le(0x12345678); w.u32_be(0x12345678)
- w.u64_le(0x0123456789abcdef); w.u64_be(0x0123456789abcdef)
+ words word[3]=[0,0x89abcdef,0x01234567]
+ mem.copy_within(words[..],0,1,2)
+ w.bytes(u32_le_view(words[..0])); w.bytes(u32_le_view(words[..2]))
+ w.u64_be(0x0123456789abcdef)
  r=reader(w.as_str())
  assert(r.remaining()==29&&r.u8()?==0)
  assert(r.u16_le()?==0x1234&&r.u16_be()?==0x1234)

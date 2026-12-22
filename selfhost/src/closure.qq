@@ -28,12 +28,12 @@ lookup_capture(fc *FnCtx, nm str) uint:
  NO
 
 // Both sets use one-based links. A name carries only the first.
-struct Origin: fid,next,slot word, deny,called byte, shared,result bool
-struct Flow: src,via,caller word, trusted bool, mask byte
+struct Origin: fid,next,slot word, deny,called half, shared,result bool
+struct Flow: src,via,caller word, trusted bool, mask half
 struct Sources: all, literals word
 struct Arm: src Sources, ty word, infer_peers bool
 // A branch uses the saved arm as src so a recheck supersedes its earlier comparison.
-struct Rebind: src,dst,site word, allowed,actual byte
+struct Rebind: src,dst,site word, allowed,actual half
 
 _link(sm *Sema, fid,next word,slot word=0,shared bool=false,result bool=false) word uses alloc:
  sm.origins.push(Origin{=fid next slot shared result})
@@ -68,7 +68,7 @@ _bind(fc *FnCtx, src Sources, dst word, known uint) uses alloc:
    node=fc.sm.origins[(p as uint)-1]
    fc.sm.fns[node.fid as uint].closure_forbid=0
    p=node.next
- if src.all!=0 && src.all!=dst: fc.closure_pairs.push(Rebind{src.all,dst,0,known as byte,0})
+ if src.all!=0 && src.all!=dst: fc.closure_pairs.push(Rebind{src.all,dst,0,known as half,0})
 
 _arm(fc *FnCtx, prev Arm, s,n uint) Arm uses alloc:
  if n==0: return prev
@@ -86,7 +86,7 @@ _arm(fc *FnCtx, prev Arm, s,n uint) Arm uses alloc:
   if literals==arm.src.all: return prev
  // A later arm with no hint belongs to a discarded statement.
  if fc.report && !arm.infer_peers:
-  fc.closure_pairs.push(Rebind{idx,prev.src.all,(sid+1) as word,clos_eff(sm.tys[a]) as byte,clos_eff(sm.tys[b]) as byte})
+  fc.closure_pairs.push(Rebind{idx,prev.src.all,(sid+1) as word,clos_eff(sm.tys[a]) as half,clos_eff(sm.tys[b]) as half})
  all=_merge(sm,prev.src.all,arm.src.all)
  fresh=_merge(sm,prev.src.literals,arm.src.literals)
  Arm{Sources{all,fresh},if wider: arm.ty else: prev.ty,prev.infer_peers}
@@ -164,8 +164,36 @@ return_flow(fc *FnCtx, ty uint, value uint=NO) uses alloc:
    slot=&sm.origins[(node.slot as uint)-1]
    if f.ret_inf { if slot.fid==fc.fn_id as word: slot.result=true }
    elif fc.report && !slot.result && sm.can_widen(ty,f.ret):
-    slot.deny|=(EFF_ENF & (~clos_eff(sm.tys[sm.unwrap_opts(f.ret)]))) as byte
+    slot.deny|=(EFF_ENF & (~clos_eff(sm.tys[sm.unwrap_opts(f.ret)]))) as half
   p=node.next
+
+_literal_record(sm *Sema, value,ty uint) uint:
+ if value==NO || ty==NO || sm.tys[ty].kind!=K_STRUCT || sm.einfo[value].ty!=ty: return NO
+ if sm.ctx.exprs[value].kind!=EK_STRUCT: return NO
+ sm.source_record(ty)
+
+_field_slot(sm const *Sema, literal,i uint) uint:
+ order=sm.einfo[literal].ord_s
+ if order==0: i else: sm.tids[order+i]
+
+// Visit the same leaves when a write or alias retires a fresh literal.
+_index_targets(sm *Sema, value,ty uint, retire bool=false) bool uses alloc:
+ if value==NO || ty==NO: return false
+ if sm.tys[ty].kind==K_FNPTR:
+  if retire { _=sm.fn_targets.remove(value); return false }
+  e=&sm.einfo[value]
+  if e.rk!=RK_FNVAL || e.ty!=ty || sm.ctx.exprs[value].kind==EK_LAMBDA: return false
+  sm.fn_targets.set(value,e.r1)
+  return true
+ sid=_literal_record(sm,value,ty)
+ if sid==NO: return false
+ start=sm.structs[sid].f_s; count=sm.structs[sid].f_n
+ fields=sm.ctx.exprs[value].b; found=false
+ for i..sm.ctx.exprs[value].c:
+  slot=_field_slot(sm,value,i)
+  if slot>=count: continue
+  if _index_targets(sm,sm.ctx.lfields[fields+i].val,sm.sfields[start+slot].ty,retire): found=true
+ found
 
 define_local(fc *FnCtx, name str, ty,value uint, declared bool=false) uint uses alloc:
  lid=fc.define(name,ty)
@@ -173,19 +201,62 @@ define_local(fc *FnCtx, name str, ty,value uint, declared bool=false) uint uses 
  if !declared && sm.tys[ty].kind==K_CLOSURE:
   src=_origin(fc,value)
   fc.scopes[fc.scopes.len-1].origin=src.all
- elif sm.tys[ty].kind==K_FNPTR && value!=NO && fc.report && !fc.in_probe:
-  e=&sm.einfo[value]
-  if e.rk==RK_FNVAL && e.ty==ty && sm.ctx.exprs[value].kind!=EK_LAMBDA:
-   fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
-   sm.fn_targets.set(value,e.r1)
+ elif fc.report && !fc.in_probe && value!=NO && (sm.tys[ty].kind in K_FNPTR,K_STRUCT):
+  if _index_targets(sm,value,ty): fc.scopes[fc.scopes.len-1].fn_init=(value+1) as word
  lid
 
 // A write, address or capture disqualifies the whole binding, including
 // calls already checked before a loop backedge. The next check starts fresh.
-written_or_aliased(fc *FnCtx, idx uint) ScopeVar:
+written_or_aliased(fc *FnCtx, idx uint) ScopeVar uses alloc:
  sv=fc.scopes[idx]
- if sv.fn_init!=0 && fc.report && !fc.in_probe: _=fc.sm.fn_targets.remove((sv.fn_init as uint)-1)
+ if sv.fn_init!=0 && fc.report && !fc.in_probe:
+  fc.scopes[idx].fn_init=0
+  _=_index_targets(fc.sm,(sv.fn_init as uint)-1,sv.ty,true)
  sv
+
+// One mutation vetoes every saved call through this binding.
+pkg retire_place(fc *FnCtx, id uint) uses alloc:
+ if !fc.report || fc.in_probe || fc.sm.fn_targets.len==0: return
+ ctx=fc.sm.ctx
+ while id!=NO:
+  ex=ctx.exprs[id]; k=ex.kind
+  if k==EK_IDENT:
+   idx=fc.lookup(ex.s)
+   if idx!=NO: _=written_or_aliased(fc,idx)
+   return
+  if k in EK_FIELD,EK_INDEX,EK_DEREF,EK_ADDROF: id=ex.a
+  elif k==EK_CAST: id=ex.b
+  else: return
+
+_field_value(sm const *Sema, literal,slot uint) uint:
+ ex=sm.ctx.exprs[literal]
+ for i..ex.c:
+  if _field_slot(sm,literal,i)==slot: return sm.ctx.lfields[ex.b+i].val
+ NO
+
+// Follow only checked by-value fields back to the current local's literal token.
+_source_literal(fc *FnCtx, id uint) uint:
+ sm=fc.sm; ex=sm.ctx.exprs[id]; ei=sm.einfo[id]; literal=NO
+ if ex.kind==EK_IDENT && ei.rk==RK_LOCAL:
+  idx=fc.lookup(ex.s)
+  if idx==NO: return NO
+  sv=fc.scopes[idx]
+  if sv.fn_init==0 || sv.lid!=ei.r1 || sv.ty!=ei.ty: return NO
+  literal=(sv.fn_init as uint)-1
+ elif ex.kind==EK_FIELD && ei.rk==RK_FIELD && ei.r3==0:
+  parent=_source_literal(fc,ex.a)
+  if parent==NO || _literal_record(sm,parent,sm.einfo[parent].ty)!=ei.r1: return NO
+  literal=_field_value(sm,parent,ei.r2)
+ else: return NO
+ if _literal_record(sm,literal,ei.ty)==NO: NO else: literal
+
+// The checker already mapped named fields to their destination slots at every hop.
+pkg field_init(fc *FnCtx, base,slot uint) word:
+ literal=_source_literal(fc,base)
+ if literal==NO: return 0
+ value=_field_value(fc.sm,literal,slot)
+ if value!=NO && fc.sm.fn_targets.has(value): return (value+1) as word
+ return 0
 
 note_callee(fc *FnCtx, id uint, init word) uses alloc:
  if !fc.report || fc.in_probe: return
@@ -193,9 +264,9 @@ note_callee(fc *FnCtx, id uint, init word) uses alloc:
   fc.sm.fn_sources.set(id,(init as uint)-1)
  else: _=fc.sm.fn_sources.remove(id)
 
-// The callee stays RK_LOCAL. Its initializer already records the function edge.
+// Callees stay local/field reads. Their initializers already record the function edge.
 exact_callee(sm const *Sema, id,n uint) uint:
- if sm.fn_sources.len==0 || n>63 || sm.einfo[id].rk!=RK_LOCAL: return NO
+ if sm.fn_sources.len==0 || n>63 || !(sm.einfo[id].rk in RK_LOCAL,RK_FIELD): return NO
  init=sm.fn_sources.get(id) else return NO
  fid=sm.fn_targets.get(init) else return NO
  ty=sm.einfo[id].ty; e=&sm.einfo[init]; f=&sm.fns[fid]
@@ -236,7 +307,7 @@ check_use(fc *FnCtx, id,fr,to uint, target uint=NO,via word=0,bound uint=NO,retu
   src=_origin(fc,id)
   _bind(fc,src,dst,clos_eff(t))
 
-_effects(sm *Sema, head word, known byte) uint:
+_effects(sm *Sema, head word, known half) uint:
  out=known as uint; p=head
  while p!=0:
   node=sm.origins[(p as uint)-1]
@@ -257,18 +328,18 @@ _calls(fc *FnCtx) uses alloc:
     via=sm.origins[(e.via as uint)-1]
     mask=if sm.fns[via.fid as uint].is_priv: via.called as uint else: 0
    if e.trusted: mask&=~EFF_MEM
-   e.mask=mask as byte
+   e.mask=mask as half
    outer=&sm.fns[e.caller as uint]
    if outer.cap_n!=0: mask&=outer.closure_called as uint
    if node.slot==0:
     f=&sm.fns[node.fid as uint]
     if (mask & (~(f.closure_called as uint)))!=0:
-     f.closure_called|=mask as byte
+     f.closure_called|=mask as half
      changed=true
    else:
     slot=&sm.origins[(node.slot as uint)-1]
     if (mask & (~(slot.called as uint)))!=0:
-     slot.called|=mask as byte
+     slot.called|=mask as half
      changed=true
  for i..fc.forwards.len:
   e=fc.forwards[i]
@@ -288,7 +359,7 @@ _resolve_flows(fc *FnCtx):
    e=fc.forwards[i]; node=sm.origins[(e.src as uint)-1]
    // Known effects are reported at their bound. Forward only symbolic effects.
    outer=&sm.fns[e.caller as uint]
-   mask=e.mask & outer.closure_forbid & (~(outer.inf_eff as byte))
+   mask=e.mask & outer.closure_forbid & (~(outer.inf_eff as half))
    if e.via!=0: mask|=sm.origins[(e.via as uint)-1].deny
    if node.slot==0:
     f=&sm.fns[node.fid as uint]
@@ -299,7 +370,7 @@ _resolve_flows(fc *FnCtx):
     slot=&sm.origins[(node.slot as uint)-1]
     // Check after propagation. Explicit effects already have a repair on the owner.
     owner=&sm.fns[node.fid as uint]
-    if !owner.is_priv: mask|=slot.called & (~((owner.decl_eff|safety_util.decl_required(owner)) as byte))
+    if !owner.is_priv: mask|=slot.called & (~((owner.decl_eff|safety_util.decl_required(owner)) as half))
     if (mask & (~slot.deny))!=0:
      slot.deny|=mask
      changed=true
@@ -321,7 +392,7 @@ resolve_bounds(fc *FnCtx) uses alloc mem io:
   src=b.src
   while src!=0:
    node=sm.origins[(src as uint)-1]
-   mask=((~allowed)&EFF_ENF) as byte
+   mask=((~allowed)&EFF_ENF) as half
    if node.slot==0: sm.fns[node.fid as uint].closure_forbid|=mask
    else: sm.origins[(node.slot as uint)-1].deny|=mask
    src=node.next

@@ -94,8 +94,8 @@ _mc_expr(mc *MustCtx, eid uint) uses alloc:
  if rk == RK_BUILTIN:
   if is_div_bi(ctx, cei.r1, ed, eival) { mc.div = true; return }
   if (cei.r1 == BI_FREE || (cei.r1 == BI_DROP_VAL && cei.r2 != NO)) && eival == 1: mc.cur |= _mc_dir(mc, ctx.cargs[ed].val)
- elif rk in RK_METHOD,RK_FN,RK_LOCAL:
-  fid=if rk==RK_LOCAL: closure.exact_callee(sm,ea,eival) else: cei.r1
+ elif rk in RK_METHOD,RK_FN,RK_LOCAL,RK_FIELD:
+  fid=if rk in RK_METHOD,RK_FN: cei.r1 else: closure.exact_callee(sm,ea,eival)
   if fid==NO: return
   m = mc.sum.must_closes_arg[fid]
   if rk == RK_METHOD && eival == 0 && ce.kind == EK_FIELD && ce.s == "close": m |= 1
@@ -148,6 +148,15 @@ _mc_block(mc *MustCtx, s, n uint) uses alloc:
     mc.cur = oc; mc.div = k == SK_WHILE && sm.sinfo[sid].flag
  _mc_pop(mc, dm0)
 
+must_closes_one(mc *MustCtx, fi uint) uint uses alloc mem:
+ sm = mc.sm; sum = mc.sum; f = sm.fns[fi]
+ ic = if f.recv != NO && f.par_n == 0 && f.name == "close": 1 else: 0
+ mc.direct.reset_zeros(f.nlocals); rb = sum.rebound[fi]
+ for pi..f.par_n { if pi < f.nlocals && pi < 63 && ((rb >> pi) & 1) == 0: mc.direct[pi] = 1 << (pi + 1) }
+ mc.d_stk.clear(); mc.cur = ic; mc.exits = ~0; mc.dmask = 0; mc.lost = 0; mc.div = false
+ _mc_block(mc, f.body_s, f.body_n)
+ (((if mc.div: ~0 else: mc.cur) & mc.exits & ~mc.lost) | ic) & sum.closes_arg[fi]
+
 compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos const *Vec<uint>) uses alloc mem:
  nf = sm.fns.len; sum.must_closes_arg.reset_zeros(nf)
  use todo = vec.with_cap<byte>(nf); use ntodo = vec.with_cap<byte>(nf)
@@ -157,12 +166,7 @@ compute_must_closes(sm *Sema, sum *safety_sum.SafetySum, cg_head *Vec<uint>, cg_
   ch = false; ntodo.reset_zeros(nf)
   for step..ord.len:
    fi = ord[step]; if todo[fi] == 0 || is_helper(sm, fi): continue
-   f = sm.fns[fi]; ic = if f.recv != NO && f.par_n == 0 && f.name == "close": 1 else: 0
-   mc.direct.reset_zeros(f.nlocals); rb = sum.rebound[fi]
-   for pi..f.par_n { if pi < f.nlocals && pi < 63 && ((rb >> pi) & 1) == 0: mc.direct[pi] = 1 << (pi + 1) }
-   mc.d_stk.len = 0; mc.cur = ic; mc.exits = ~0; mc.dmask = 0; mc.lost = 0; mc.div = false
-   _mc_block(&mc, f.body_s, f.body_n)
-   res = (((if mc.div: ~0 else: mc.cur) & mc.exits & ~mc.lost) | ic) & sum.closes_arg[fi]
+   res = must_closes_one(&mc, fi)
    if res != sum.must_closes_arg[fi]:
     sum.must_closes_arg[fi] = res; ch = true
     if fi < cg_head.len { ei = cg_head[fi]; while ei != NO { c = cg_edges[ei].caller; if c < nf && sum.closes_arg[c] != 0 { if pos[c] > step { todo[c] = 1 } else { ntodo[c] = 1 } }; ei = cg_edges[ei].next } }
@@ -269,14 +273,14 @@ end_late(sc *SCtx, eid, pm, cm uint, st *State) uses alloc mem:
  for i in pm..lc.pend_vid.len { v = lc.pend_vid[i]; if v < st.live.len { st.live[v] = LV_DEAD }; _add_act(lc, AK_EXPR, eid, v, ACT_DISARM) }
  lc.pend_vid.len = pm; sc.cleanups.len = cm
 
-note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool=false, scope uint=0, store bool=false) uses alloc mem:
+note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool=false, scope uint=0, store bool=false, is_guard bool=false) uses alloc mem:
  lc = &sc.dl
  if lc.fid == NO || lc.pend_seen.has(eid): return
  ex = sc.sm.ctx.exprs[eid]; ty = sc.sm.einfo[eid].ty
  if ty == NO || ty == T_ERR: return
  lc.pend_seen.set(eid, 1); lc.active = true
  lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col
-  in_trust=in_trust is_discard=is_discard is_index=is_index scope=scope as word store=store})
+  in_trust=in_trust is_discard=is_discard is_index=is_index is_guard=is_guard scope=scope as word store=store})
 
 note_no_skip(sc *SCtx, eid uint) uses alloc mem:
  lc = &sc.dl
@@ -422,7 +426,7 @@ on_try_exit(sc *SCtx, st *State) uses alloc mem io:
   i--; it = sc.cleanups[i]
   if it.kind == CK_PENDING:
    safety_pointee.check_temp(sc,st,it.cid)
-   note_temp(sc,it.cid,it.in_trust,false)
+   note_temp(sc,it.cid,it.in_trust,false,is_guard=true)
    continue
   if it.kind != CK_IMP || !sc.dl.active: continue
   v = it.bind_vid
@@ -472,10 +476,10 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint, frame *uint) uses alloc mem:
  _push_grouped_acts(d, true, lc, AK_STMT)
  for i..lc.acts.len { a = lc.acts[i]; if a.kind >= AK_IF { fl = lc.loc_info[a.lid].flag_lid; if fl != NO { d.branch_act_map.set((((a.kind - AK_IF) as uint) << 32) | a.key, fl) } } }
  for i..lc.reps.len:
-  r = lc.reps[i]; ld = lc.loc_info[r.lid]
+  r = lc.reps[i]
   rk = if r.live == LV_BOTH: REP_FLAG elif r.live == LV_LIVE: REP_STATIC else: REP_NONE
   if r.target!=NO && r.child==NO: rk=REP_ADDR
-  fl=if r.target==NO: ld.flag_lid elif r.child==NO: NO else: lc.fields[r.child].flag
+  fl=if r.target==NO: lc.loc_info[r.lid].flag_lid elif r.child==NO: NO else: lc.fields[r.child].flag
   if rk==REP_NONE && fl==NO: continue
   d.rep_map.set((r.sid << 16) | r.slot, d.rep_acts.len)
   d.rep_acts.push(RepAct{=fid lid=r.lid cfid=NO flag_lid=fl target=r.target kind=rk in_trust=r.in_trust})
@@ -485,5 +489,8 @@ commit_fn(lc *LiveCtx, sm *Sema, fid uint, frame *uint) uses alloc mem:
   for j in i..lc.unps.len { if lc.unp_sid[j] == sid: d.unp_drops.push(lc.unps[j]) }
   d.unp_map.set(sid, (s0 << 32) | (d.unp_drops.len - s0))
  for p in lc.pends:
-  if p.scope!=0: *frame=safety_util.sat_add_sz(*frame,sm.ty_size(p.ty))
+  if p.scope!=0:
+   *frame=safety_util.sat_add_sz(*frame,sm.ty_size(p.ty))
+   left=drop_projection.saved_left(sm,p)
+   if left!=NO: *frame=safety_util.sat_add_sz(*frame,sm.ty_size(sm.einfo[left].ty))
   d.pend_drops.push(p)

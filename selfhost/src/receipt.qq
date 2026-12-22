@@ -1,0 +1,245 @@
+/// Post-codegen verification dispatch (AArch64, x86-64, Wasm) and canonical JSON verification receipts.
+import ast.*; import cli_aux.*; import pool.*; import verify_mc_a64: McVerifyRes
+
+_is_a64(t str) bool: t in "aarch64","arm64","macho","fast"
+_is_x64_lin(t str) bool: t in "x86_64-linux","x64-linux"
+_is_x64_win(t str) bool: t in "x86_64-windows","x64-windows","pe"
+_is_wasm(t str) bool: t in "wasm32","wasm"
+_is_web(t str) bool: t in "web","wasm-web"
+
+can_verify(t str) bool:
+ _is_a64(t) || t == "aarch64-linux" || _is_x64_lin(t) || _is_x64_win(t) || _is_wasm(t) || _is_web(t)
+
+canon_target(t str) str:
+ if _is_a64(t): "aarch64"
+ elif _is_x64_lin(t): "x86_64-linux"
+ elif _is_x64_win(t): "x86_64-windows"
+ elif _is_wasm(t): "wasm32"
+ elif _is_web(t): "web"
+ else: t
+
+// --- Independent WebAssembly binary header/section structural verifier ---
+_uleb32(p const *byte, pos *uint, end uint) (bool, uint):
+ val = 0; sh = 0; n = 0
+ while *pos < end && n < 5:
+  b = trust { p[*pos] as uint }; *pos += 1; n++
+  if n == 5 && (b & 0xf0) != 0: return (false, 0)
+  val |= (b & 0x7f) << sh
+  if (b & 0x80) == 0: return (true, val)
+  sh += 7
+ (false, 0)
+
+_wasm_sec_order(sid uint) uint:
+ if sid == 12: 10
+ elif sid >= 10: sid + 1
+ else: sid
+
+verify_wasm(data str) McVerifyRes uses mem:
+ if data.len < 8: return McVerifyRes{ok=false err="wasm binary truncated" err_off=0}
+ p = data.ptr
+ trust:
+  if p[0] != 0x00 || p[1] != 0x61 || p[2] != 0x73 || p[3] != 0x6d:
+   return McVerifyRes{ok=false err="invalid wasm magic" err_off=0}
+  if p[4] != 1 || p[5] != 0 || p[6] != 0 || p[7] != 0:
+   return McVerifyRes{ok=false err="unsupported wasm version" err_off=4}
+ pos = 8; last_ord = 0; has_fn_sec = false; fn_cnt = 0; imps = 0; code_fns = 0; code_bytes = 0
+ while pos < data.len:
+  sec_off = pos
+  sid = trust { p[pos] as uint }; pos++
+  if sid > 12: return McVerifyRes{ok=false err="invalid wasm section id" err_off=sec_off}
+  if sid != 0:
+   ord = _wasm_sec_order(sid)
+   if ord <= last_ord: return McVerifyRes{ok=false err="wasm sections out of order or duplicated" err_off=sec_off}
+   last_ord = ord
+  ok_l, slen = _uleb32(p, &pos, data.len)
+  if !ok_l || slen > data.len - pos: return McVerifyRes{ok=false err="wasm section size out of bounds" err_off=sec_off}
+  sec_end = pos + slen
+  if sid == 2: // Import section
+   q = pos; ok_c, cnt = _uleb32(p, &q, sec_end)
+   if !ok_c: return McVerifyRes{ok=false err="invalid wasm import count" err_off=pos}
+   imps = cnt
+  elif sid == 3: // Function section
+   q = pos; ok_c, cnt = _uleb32(p, &q, sec_end)
+   if !ok_c || cnt > sec_end - q: return McVerifyRes{ok=false err="invalid wasm function section count" err_off=pos}
+   for _i..cnt:
+    ok_t, _ = _uleb32(p, &q, sec_end)
+    if !ok_t: return McVerifyRes{ok=false err="invalid wasm function type index" err_off=q}
+   if q != sec_end: return McVerifyRes{ok=false err="trailing bytes in wasm function section" err_off=q}
+   has_fn_sec = true; fn_cnt = cnt
+  elif sid == 10: // Code section
+   q = pos; ok_c, bcnt = _uleb32(p, &q, sec_end)
+   if !ok_c || (has_fn_sec && bcnt != fn_cnt): return McVerifyRes{ok=false err="wasm code section count mismatch" err_off=pos}
+   for _i..bcnt:
+    boff = q; ok_b, bsz = _uleb32(p, &q, sec_end)
+    if !ok_b || bsz == 0 || bsz > sec_end - q: return McVerifyRes{ok=false err="invalid wasm function body size" err_off=boff}
+    bend = q + bsz
+    if trust { p[bend - 1] } != 0x0b: return McVerifyRes{ok=false err="wasm function body missing END opcode" err_off=bend - 1}
+    ok_ld, ld_n = _uleb32(p, &q, bend)
+    if !ok_ld: return McVerifyRes{ok=false err="invalid wasm local decl count" err_off=boff}
+    for _j..ld_n:
+     ok_ln, _ = _uleb32(p, &q, bend)
+     if !ok_ln || q >= bend: return McVerifyRes{ok=false err="invalid wasm local decl entry" err_off=q}
+     q++
+    code_bytes += bend - q; q = bend; code_fns++
+   if q != sec_end: return McVerifyRes{ok=false err="trailing bytes in wasm code section" err_off=q}
+  pos = sec_end
+ McVerifyRes{ok=true fns=code_fns insns=code_bytes syscalls=imps}
+
+verify_bytes(tgt, data str) McVerifyRes uses alloc mem:
+ if _is_a64(tgt): verify_mc_a64.verify_macho(data)
+ elif tgt == "aarch64-linux": verify_mc_a64.verify_elf64(data)
+ elif _is_x64_lin(tgt): verify_mc_x64.verify_elf64(data)
+ elif _is_x64_win(tgt): verify_mc_x64.verify_pe(data)
+ elif _is_wasm(tgt) || _is_web(tgt): verify_wasm(data)
+ else: McVerifyRes{ok=false err="unsupported verify-output target" err_off=0}
+
+print_verify_err(r McVerifyRes) uses io alloc:
+ use sb = str.buf_with_cap(128)
+ sb.push("error[verify-output]: "); sb.push(r.err); sb.push(f" at offset 0x{r.err_off:x}")
+ io.eprintln(sb.as_str())
+
+// --- Canonical zero-path-leak source & artifact SHA-256 hashing ---
+struct _SrcKey: key str, idx uint
+
+_is_abs(p str) bool: p.len > 0 && (p[0] == '/' || (p.len >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\')))
+
+_norm_key(sp *Pool, raw, root_dir str) str uses alloc:
+ // Replace backslashes with `/` and strip any absolute host directory prefix.
+ use tmp = str.buf_with_cap(raw.len)
+ for i..raw.len { c = raw[i]; tmp.push_byte(if c == '\\': '/' as byte else: c) }
+ s = sp.dup(tmp.as_str())
+ if idx = str.find(s, "/std/"): return s[idx + 1..]
+ if str.starts_with(s, "std/"): return s
+ if root_dir.len > 0 && str.starts_with(s, root_dir):
+  rest = s[root_dir.len..]
+  if rest.len > 0 && rest[0] == '/': return rest[1..]
+  if rest.len > 0: return rest
+ while str.starts_with(s, "./"): s = s[2..]
+ if _is_abs(s): return path_base(s)
+ s
+
+_hash_u64_le(h *crypto.Sha256, v uint) uses mem:
+ b byte[8]
+ for i..8: b[i] = ((v >> (i * 8)) & 0xff) as byte
+ h.update(b.ptr as const *byte, 8)
+
+_finish_hex(sp *Pool, h *crypto.Sha256) str uses alloc mem:
+ dig byte[32]; hex byte[64]
+ h.finish(dig.ptr); crypto.hex_encode(dig.ptr, 32, hex.ptr)
+ sp.dup(hex[..] as str)
+
+_source_sha256(sp *Pool, ctx const *Ctx, files *Vec<str>) str uses alloc mem:
+ win = source_path.windows(files)
+ rd_raw = if files.len > 0: source_path.directory(sp, files[0], win) else: ""
+ use rd_b = str.buf_with_cap(rd_raw.len)
+ for i..rd_raw.len { c = rd_raw[i]; rd_b.push_byte(if c == '\\': '/' as byte else: c) }
+ rd = sp.dup(rd_b.as_str())
+ root_dir = if _is_abs(rd): rd else: ""
+ use keys = vec.with_cap<_SrcKey>(ctx.files.len)
+ for i..ctx.files.len:
+  k = _norm_key(sp, ctx.files[i].path, root_dir)
+  keys.push(_SrcKey{key=k idx=i})
+ if keys.len > 1:
+  keys.sort_by(|a, b| { c = str.cmp(a.key, b.key); if c != 0: c else: str.cmp(ctx.files[a.idx].src, ctx.files[b.idx].src) })
+ h = crypto.sha256_init()
+ tag = "qq-src-v1\n"
+ h.update(tag.ptr, tag.len)
+ for i..keys.len:
+  k = keys[i].key; src = ctx.files[keys[i].idx].src
+  _hash_u64_le(&h, k.len); h.update(k.ptr, k.len)
+  _hash_u64_le(&h, src.len); h.update(src.ptr, src.len)
+ _finish_hex(sp, &h)
+
+_bytes_sha256(sp *Pool, data str) str uses alloc mem:
+ h = crypto.sha256_init()
+ if data.len > 0: h.update(data.ptr, data.len)
+ _finish_hex(sp, &h)
+
+/// Writes canonical verification receipt JSON to `rpath` (or stdout when `rpath == "-"`).
+write_receipt(sp *Pool, sm *tys.Sema, files *Vec<str>, tgt str, release, verified bool, vres McVerifyRes, art str, rpath str) bool uses io alloc mem:
+ src_hex = _source_sha256(sp, sm.ctx, files)
+ art_hex = _bytes_sha256(sp, art)
+ use ax = safety_axioms.collect(sp, sm, files)
+ use empty_live = vec.new<bool>()
+ pr = 0; rt = 0
+ if sm.main_fn != NO:
+  use rc = reach.compute(sm, sm.main_fn, false)
+  pr, rt = verify.bounds_stats(sm.ctx, sm, &rc.fn_live, true)
+ else:
+  pr, rt = verify.bounds_stats(sm.ctx, sm, &empty_live, true)
+ use jb = str.buf_with_cap(512)
+ jb.push("{\n")
+ jb.push("  \"schema\": 1,\n")
+ jb.push("  \"compiler\": "); sigs.push_jstr(&jb, qq_version()); jb.push(",\n")
+ jb.push("  \"target\": "); sigs.push_jstr(&jb, canon_target(tgt)); jb.push(",\n")
+ jb.push("  \"release\": "); jb.push(if release: "true" else: "false"); jb.push(",\n")
+ jb.push("  \"source_sha256\": "); sigs.push_jstr(&jb, src_hex); jb.push(",\n")
+ jb.push("  \"artifact_sha256\": "); sigs.push_jstr(&jb, art_hex); jb.push(",\n")
+ jb.push(f"  \"artifact_bytes\": {art.len},\n")
+ jb.push(f"  \"bounds_proved\": {pr},\n")
+ jb.push(f"  \"bounds_retained\": {rt},\n")
+ jb.push(f"  \"reachable_trust_count\": {ax.trust_sites.len},\n")
+ jb.push(f"  \"reachable_extern_count\": {ax.externs.len},\n")
+ jb.push("  \"backend_verified\": "); jb.push(if verified: "true" else: "false"); jb.push(",\n")
+ jb.push(f"  \"verified_functions\": {if verified: vres.fns else: 0},\n")
+ jb.push(f"  \"verified_instructions\": {if verified: vres.insns else: 0},\n")
+ jb.push(f"  \"verified_branches\": {if verified: vres.branches else: 0},\n")
+ jb.push(f"  \"verified_syscalls\": {if verified: vres.syscalls else: 0},\n")
+ jb.push(f"  \"verified_indirect_calls\": {if verified: vres.indirect_calls else: 0}\n")
+ jb.push("}\n")
+ if rpath == "-" { io.print(jb.as_str()); return true }
+ write_file_out(rpath, jb.as_str(), false)
+
+_finish_direct(sp *Pool, sm *tys.Sema, files *Vec<str>, tgt str, release, verify_out bool, rpath, out str, em_ok bool, em_err str, b const *Buf, exe bool) int uses io alloc mem:
+ if !em_ok { io.eprint("qq: "); io.eprintln(em_err); return 1 }
+ vres = McVerifyRes{}
+ if verify_out { vres = verify_bytes(tgt, b.as_str()); if !vres.ok { print_verify_err(vres); return 1 } }
+ if !write_buf_out(out, true, "", b, exe): return 1
+ if rpath.len > 0 && !write_receipt(sp, sm, files, tgt, release, verify_out, vres, b.as_str(), rpath): return 1
+ 0
+
+/// Emits, independently verifies (before writing), writes artifact, and writes optional receipt for direct verifiable targets.
+build_direct(sp *Pool, sm *tys.Sema, files_sl const []str, tgt str, release, unchecked, verify_out bool, rpath, out str, exports const []str) int uses io alloc mem:
+ use files = vec.with_cap<str>(files_sl.len)
+ for f in files_sl: files.push(f)
+ if _is_web(tgt):
+  use r = wasm_gen.emit_wasm_ex(sm, sm.main_fn, release, false, unchecked, true, exports)
+  if !r.ok { io.eprint("qq: "); io.eprintln(r.err); return 1 }
+  vres = McVerifyRes{}
+  if verify_out { vres = verify_bytes(tgt, r.data.as_str()); if !vres.ok { print_verify_err(vres); return 1 } }
+  d = if out.len > 1 && out[out.len - 1] == '/': out[..out.len - 1] else: out
+  k = fs.path_kind(d)
+  if k == fs.PK_MISSING { fs.mkdir_all(d) !_ { io.eprint("qq: mkdir failed: "); io.eprintln(d); return 1 } }
+  elif k != fs.PK_DIR { io.eprint("qq: not a directory: "); io.eprintln(d); return 1 }
+  use js = wasm_web.web_js_runtime("app.wasm", r.has_gpu)
+  use html = wasm_web.web_index_html(str.path_stem(files[0]))
+  ok = write_file_out(join2(sp, d, "/app.wasm"), r.data.as_str(), false)
+  if ok: ok = write_file_out(join2(sp, d, "/qq_web.js"), js.as_str(), false)
+  if ok: ok = write_file_out(join2(sp, d, "/index.html"), html.as_str(), false)
+  if !ok: return 1
+  if rpath.len > 0 && !write_receipt(sp, sm, &files, tgt, release, verify_out, vres, r.data.as_str(), rpath): return 1
+  return 0
+ if _is_a64(tgt):
+  use b = a64_gen.emit_macho_ex(sm, sm.main_fn, release, false, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, b.len > 0, "aarch64: frame/branch out of range", &b, true)
+ if tgt == "aarch64-linux":
+  use r = a64_gen.emit_linux_elf_ex(sm, sm.main_fn, release, false, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.buf, true)
+ if _is_x64_lin(tgt):
+  use r = x64_gen.emit_linux_ex(sm, sm.main_fn, release, false, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.data, true)
+ if _is_x64_win(tgt):
+  use r = x64_gen.emit_windows_ex(sm, sm.main_fn, release, false, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.data, false)
+ if _is_wasm(tgt):
+  use r = wasm_gen.emit_wasm_ex(sm, sm.main_fn, release, false, unchecked, false, exports)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.data, false)
+ 1
+
+/// Emits a verification receipt for non-direct targets (e.g. `c11`, `native`, libraries) from the written artifact file.
+emit_file_receipt(sp *Pool, sm *tys.Sema, files_sl const []str, tgt str, release bool, out, rpath str) int uses io alloc mem:
+ use files = vec.with_cap<str>(files_sl.len)
+ for f in files_sl: files.push(f)
+ art = fs.read_all(out) !_ { io.eprint("qq: cannot read artifact for receipt: "); io.eprintln(out); return 1 }
+ defer: pkg_cache.free_str(art)
+ if write_receipt(sp, sm, &files, tgt, release, false, McVerifyRes{}, art, rpath): 0 else: 1

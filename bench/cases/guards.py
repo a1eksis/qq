@@ -89,7 +89,7 @@ add(x uint) uint: { y=x; y+=2; y }
 step(x uint) uint: { y=x+1; return y }
 main():
  i=1
- if i==1: { i++; assert(i==2) }
+ _=if i==1: { i++; i } else { 0 }
 """, min_count=4, must_contain=("remove `:` before `{ ... }`",), selfhost_strict=True,
     ),
     Case(
@@ -110,6 +110,12 @@ scoped(s Config,t bool) uint: match t { true: {with s
 cell(with uint[2][2],s Config) uint { with [s][0]; with[req][0] }
 miss() uint!bad: fail bad
 main():
+ n=0
+ for i..3: {
+  if i==0: { n++ } elif i==1:{ n*=2 } else: { n+=4 }
+ }
+ while n>0: { n--; break }
+ assert(n==5)
  assert(names(2,5,true).ens==2 && names(2,5,false).ens==5)
  assert(scoped(Config{5,0},true)==5 && scoped(Config{},false)==1)
  assert(value_arm(3,7,true).req==3 && cell([[1,2],[7,8]],Config{1,0})==7)

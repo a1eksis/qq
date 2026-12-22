@@ -508,12 +508,12 @@ main() uses alloc:
         "index_evaluation_order", "spatial", "run", "pass",
         """mut trace=0
 mut item uint[1]
-base() []uint uses mem { trace=trace*10+1; item[..] }
-idx(ok bool) uint!bad uses mem { trace=trace*10+2; ok else bad; 0 }
-read(ok bool)!bad uses mem: _=base()[idx(ok)?]
-checked(ok bool)!bad uses mem: _=base()?[idx(ok)?]
-write(ok bool)!bad uses mem: base()[idx(ok)?]=3
-main() uses mem:
+base() []uint uses state { trace=trace*10+1; item[..] }
+idx(ok bool) uint!bad uses state { trace=trace*10+2; ok else bad; 0 }
+read(ok bool)!bad uses state: _=base()[idx(ok)?]
+checked(ok bool)!bad uses state: _=base()?[idx(ok)?]
+write(ok bool)!bad uses state: base()[idx(ok)?]=3
+main() uses state:
  read(true) !bad: assert(false)
  read(false) !bad: trace=trace*10+3
  checked(true) !bad: assert(false)

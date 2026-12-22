@@ -32,7 +32,82 @@ CASES = [
     _check("integer_bounds", "f(a []byte, i int, j u32): for n in i..j: _=a[i..j]?[n]", "pass"),
     _check("scalar", "f(): for x in 123: _=x", "err:E116"),
     _check("pointer", "f(p const *uint): for x in p: _=x", "err:E116"),
-    _check("cursor", 'import std/iter\nf(): for x in iter.chunks("abc",2): _=x', "err:E116"),
+    Case("iteration_cursor", "temporal", "check", "pass", """import std/iter
+import std/str
+f() uses alloc:
+ for x in iter.chunks(str.repeat("abc",2).as_str(),2): _=x
+""", check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+    _check("struct_no_next", "struct Plain: n uint\nf(): for x in Plain{1}: _=x", "err:E116"),
+    _check("iter_unpack_mismatch", """struct One: n uint
+One.next() ?uint: none
+f() { for a,b in One{0} { _=a; _=b } }""", "err:E116"),
+    _check("iter_buf_mutate", """import std/str
+f() uses alloc:
+ b=str.buf_from("a\\nb")
+ for line in str.lines(b.as_str()):
+  b.push("x")
+  _=line.len""", "err:E130"),
+    Case("iteration_saved_line", "temporal", "check", "err:E130", """import std/str
+f(input str) uint uses alloc:
+ saved=""
+ for line in str.lines(str.repeat(input,2).as_str()):
+  saved=line
+  break
+ saved.len
+""", must_contain=("bind the buffer before the loop",), selfhost_strict=True),
+    _check("iter_lines_escape", """import std/str
+bad() str uses alloc:
+ b=str.buf_from("a\\nb")
+ for line in str.lines(b.as_str()): return line
+ "" """, "err:E122"),
+    _check("map_iter_mutate", """import std/map
+f() uses alloc:
+ m=map.new<str,uint>()
+ m.set("a",1)
+ for k,v in m.iter():
+  m.set("b",2)
+  _=k.len+v""", "err:E130"),
+    _check("map_entry_dangling_grow", """import std/map
+f() uses alloc:
+ m=map.new<str,uint>()
+ p=m.entry("a")
+ m.set("b",2)
+ _=*p""", "err:E130"),
+    _check("map_entry_dangling_close", """import std/map
+f() uses alloc:
+ m=map.new<str,uint>()
+ p=m.entry("a")
+ m.close()
+ _=*p""", "err:E130"),
+    _check("map_entry_escape", """import std/map
+bad() *uint uses alloc:
+ m=map.new<str,uint>()
+ m.entry("a")""", "err:E122"),
+    _check("map_key_backing_mutate", """import std/map
+import std/str
+f() uses alloc:
+ b=str.buf_from("hello")
+ m=map.new<str,uint>()
+ *m.entry(b.as_str())+=1
+ b.push("!")
+ _=m.get("hello")""", "err:E130"),
+    _check("map_entry_and_next_same_call", """import std/map
+import std/str
+f() uses alloc:
+ b=str.buf_from("a\\t1")
+ m=map.new<str,uint>()
+ fs=str.split(b.as_str(),"\\t")
+ *m.entry(fs.next() ?? "")+=1""", "pass"),
+    _check("cursor_push_backing_same_call", """import std/str
+f() uses alloc:
+ b=str.buf_from("a,b")
+ fs=str.split(b.as_str(),",")
+ b.push(fs.next() ?? "")""", "err:E132"),
+    _check("cursor_ptr_and_next_same_call", """import std/str
+take(p const *str.Split, s ?str) { _=p.pos; _=s }
+f():
+ fs=str.split("a,b",",")
+ take(&fs,fs.next())""", "err:E132"),
     _check("sized", "import std/vec\nf(v const *vec.Vec<uint>): for x in v: _=x", "pass"),
     _check("late_projection", """struct Row: n uint
 first():
@@ -67,12 +142,12 @@ main() int:
  for p..72: s+=total((p*5)%18,(p*7+1)%29,(p/3)%8)
  if s==135_313_340_180: 0 else: 1
 """, profiles=ALL_RT_INTERP_PROFILES),
-    Case("iteration_once", "temporal", "run", "pass", _TRACE + """accept(x Leaf) bool uses mem: x.n==1
-f(n uint) uses mem:
+    Case("iteration_once", "temporal", "run", "pass", _TRACE + """accept(x Leaf) bool uses state: x.n==1
+f(n uint) uses state:
  a=Leaf{n}
  while accept(a): return
  record(3)
-main() uses mem:
+main() uses state:
  f(1)
  f(2)
  assert(trace==123&&count==3)
@@ -140,27 +215,39 @@ Report.render() uses alloc:
   record(row.qty,row.qty*row.unit)
 """
 
-CASES += [
-    Case("iteration_replace_views", "temporal", "run", "pass", """import std/str
+_ENTRY = """import std/str
 import std/vec
-struct Entry: text str
-struct Lines: rows vec.Vec<Entry>
-Lines.add(s str) uses alloc: rows.push(Entry{s})
-main() uses alloc:
+struct Entry: text str, count uint, values vec.Vec<uint>
+"""
+
+CASES += [
+    Case("iteration_replace_views", "temporal", "run", "pass", _ENTRY + """struct Lines: ids map.StrMap, rows vec.Vec<Entry>
+Lines.entry(s str) *Entry uses alloc mem:
+ if i=ids.get(s): return &rows[i]
+ i=rows.len
+ ids.set(s,i)
+ rows.push(Entry{text=s})
+ &rows[i]
+main() uses alloc mem:
  b=str.buf_new()
  b.push("ab")
  s=b.as_str()
  a str[2]
  t=vec.new<str>()
  t.push(s); t.push(s)
- lines=Lines{}
+ lines=Lines{ids=map.str_new()}
  for i..2:
   a[i]=s[i..i+1]
   t[i]=s[0..i+1]
-  lines.add(s[i..])
+  lines.entry(s[i..]).count++
+  row=&lines.rows[i]
+  row.values.push(i)
+ same=lines.entry(s)
+ same.count++
  assert(s=="ab" && a[0]=="a" && a[1]=="b")
  assert(t[0]=="a" && t[1]=="ab")
  assert(lines.rows[0].text=="ab" && lines.rows[1].text=="b")
+ assert(lines.rows.len==2 && lines.rows[0].count==2 && lines.rows[1].values[0]==1)
  v=vec.zeros<uint>(2)
  v[0]=7
  values const []uint=v[..]
@@ -171,6 +258,21 @@ main() uses alloc:
  for i..2: parts[i]=values[i..i+1]
  assert(parts[0][0]==7 && parts[1][0]==0)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("iteration_row_backing", "temporal", "check", "err:E130", _ENTRY + """f() uses alloc:
+ b=str.repeat("ab",1)
+ rows=vec.new<Entry>()
+ for i..2:
+  text=b.as_str()[i..]
+  rows.push(Entry{=text})
+ p=&rows
+ held=rows.as_slice()
+ row=&p[0]
+ row.count++
+ _=held[0].count
+ b.push("!")
+ _=rows[0].text.len
+""", must_contain=("use of 'held' invalidated by mutation of 'rows'", "use of 'rows' invalidated by mutation of 'b'"),
+         selfhost_strict=True),
     _check("replace_backing", """import std/str
 f() uses alloc:
  b=str.buf_new()
@@ -251,10 +353,12 @@ S.go() uses alloc:
     Case("iteration_scalar_sibling", "temporal", "run", "pass", """import std/vec
 struct Sale: units,price uint
 struct Batch: items Vec<Sale>, units,total uint
+Batch._tally(s Sale):
+ units+=s.units
+ self.total+=s.units*s.price
+Batch.add(s Sale): _tally(s)
 Batch.sum():
- for s in items:
-  units+=s.units
-  self.total+=s.units*s.price
+ for s in items: add(s)
 main() uses alloc:
  b=Batch{items=vec.new<Sale>()}
  b.items.push(Sale{2 5})

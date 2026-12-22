@@ -490,6 +490,9 @@ main() uses alloc panic:
  assert(n==2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    # Distinct tag names must keep their identity even after inference and propagation.
+    Case("error_tag_identity", "cap", "check", "err:E120",
+         "f(): fail liquid\ng(): fail costarring\nmain() { f()?; g()? }\n", selfhost_strict=True),
     *[
         Case("catch_group_" + name, "cap", "check", "err:" + code,
              "f() uint!a|b|c: fail b\ng() uint: f() " + arm + "\n", selfhost_strict=True)

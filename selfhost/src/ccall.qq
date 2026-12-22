@@ -217,11 +217,14 @@ _check_args(fc *chk.FnCtx, id uint, ex Expr, ps, n uint, name str, exp uint=NO):
   coll.materialize_defaults(fc, id, ex, ci.r1, ps, n, &os, bad_arg)
  sm.einfo[id].ord_s = os; sm.einfo[id].ord_n = n
 
-finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint, exp uint=NO) uint uses alloc mem io:
+finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint, exp uint=NO, by_type bool=false) uint uses alloc mem io:
  f = fc.sm.fns[fid]
  if fc.sm.tys[f.ret].kind==K_CLOSURE: fc.sm.einfo[id].closure_arm=0
- safety_util.apply_effects(fc,fid,false)
+ safety_util.apply_effects(fc,fid,by_type)
+ ev = safety_flags.map_entry_val(fc.sm, fid)
+ if ev != NO && safety_chk.has_no_empty_std(fc.sm, fc.module, ev, 0): fc.eff |= EFF_MEM
  if fc.sm.einfo[ex.a].rk == RK_METHOD:
+  if fc.sm.einfo[ex.a].r2 == 0: closure.retire_place(fc,fc.sm.ctx.exprs[ex.a].a)
   if ex.ival != 0 && fc.sm.einfo[ex.a].r2 == 0: fstr.guard_arg(fc, fc.sm.ctx.exprs[ex.a].a, ex.d, ex.d + ex.ival)
   if fstr.can_fuse_push(fc.sm, fid, ex): return fstr.check_push_fstr(fc, id, ex, fid)
  _check_args(fc, id, ex, f.par_s, f.par_n, f.name, exp)
@@ -268,8 +271,11 @@ check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint) uint uses alloc mem
  if eid != NO && numeric.fits_result(sm, eid, fr, tin): return tin
  if !sm.is_iface(tin):
   if fc.report:
-   msg = f"type mismatch: expected '{sm.fmt_ty(to)}', got '{sm.fmt_ty(fr)}'"
-   err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&msg))
+   if owned.is_closure(sm,to) && owned.is_closure(sm,fr):
+    err_code(sm.ctx, "E116", fi, ln, col, "type mismatch: each 'move' closure expression has a distinct type")
+   else:
+    msg = f"type mismatch: expected '{owned.diagnostic_type(sm,to)}', got '{owned.diagnostic_type(sm,fr)}'"
+    err_code(sm.ctx, "E116", fi, ln, col, sm.ctx.sp.take(&msg))
   return fr
  ft = sm.tys[fr]
  iid = sm.tys[tin].a
@@ -294,7 +300,7 @@ check_resolved_expr(fc *chk.FnCtx, eid,fr,to,fi,ln,col uint) uint uses alloc mem
      sm.einfo[eid].iface_impl=ii
   return tin
  if fc.report && ft.kind == K_STRUCT:
-  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.structs.ptr[ft.a].name, "' to interface (pass pointer)") })
+  err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", owned.diagnostic_type(sm,fr), "' to interface (pass pointer)") })
  elif fc.report:
   err_code(sm.ctx, "E116", fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot coerce '", sm.fmt_ty(fr), "' to interface") })
  tin

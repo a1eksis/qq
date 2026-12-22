@@ -1,7 +1,7 @@
 /// Parser-based whole-package effect audit (incl. private fns, externs, globals, trust, builtins) and AST sigs for `qq info`.
 
 import ast.*; import pool.*; import tys.*
-EFF_TRUST = 256
+EFF_TRUST = 512
 
 eff_bit(name str) uint:
  if name == "trust": return EFF_TRUST
@@ -22,6 +22,7 @@ eff_fmt(sp *Pool, mask uint) str uses alloc:
  _eff_add(&sb, mask, EFF_MMIO, "mmio")
  _eff_add(&sb, mask, EFF_NET, "net")
  _eff_add(&sb, mask, EFF_PANIC, "panic")
+ _eff_add(&sb, mask, EFF_STATE, "state")
  _eff_add(&sb, mask, EFF_SYNC, "sync")
  _eff_add(&sb, mask, EFF_TRUST, "trust")
  sp.take(&sb)
@@ -41,7 +42,8 @@ eff_parse_list(s str, sep byte, ok *bool) uint:
   mask |= b
  mask
 
-_collect_qq(sp *Pool, dir str, out *Vec<str>, err *str) bool uses io alloc:
+_collect_qq(sp *Pool, dir str, out *Vec<str>, err *str, depth uint = 0) bool uses io alloc:
+ if depth > pkg_cache.MAX_PATH_DEPTH { *err = "path_too_deep"; return false }
  if !pkg_cache.require_real_dir(sp, dir, err): return false
  dl = fs.list_dir(dir) !_:
   *err = "readdir"; return false
@@ -50,7 +52,7 @@ _collect_qq(sp *Pool, dir str, out *Vec<str>, err *str) bool uses io alloc:
   if pkg_cache.is_ignored(nm) || nm in ".", "..": continue
   p = pkg_cache.join_raw(sp, dir, nm)
   k = fs.path_kind(p)
-  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err): return false }
+  if k == fs.PK_DIR { if !_collect_qq(sp, p, out, err, depth + 1): return false }
   elif k == fs.PK_FILE { if str.ends_with(nm, ".qq"): out.push(p) }
   elif k == fs.PK_LINK { *err = join2(sp, "symlink:", p); return false }
   else { *err = join2(sp, "non_regular:", p); return false }
@@ -198,7 +200,7 @@ _audit_mod(sp *Pool, ctx *Ctx, mid uint, mask *uint, err *str) bool uses alloc:
     for ri..ec.req_n: _aw_e(&w, ctx.ids[ec.req_s + ri], 0)
     for ei..ec.ens_n: _aw_e(&w, ctx.ids[ec.ens_s + ei], 0)
   elif dl.kind == DK_GLOBAL:
-   w.mask |= EFF_MEM
+   w.mask |= EFF_STATE
    if dl.val != NO: _aw_e(&w, dl.val, 0)
   elif dl.kind == DK_CONST:
    if dl.val != NO: _aw_e(&w, dl.val, 0)

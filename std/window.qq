@@ -153,10 +153,10 @@ _blit_native(layer, tex, q, pipe, rpd, w, h uint, rgba []byte) uses io:
   metal.pool_pop(pool)
 
 /// Returns `true` if macOS AppKit, QuartzCore, and Metal frameworks are loadable.
-available() bool uses io: _ensure_rt()
+available() bool uses io state: _ensure_rt()
 
 /// Headless-safe probe verifying AppKit classes, `CAMetalLayer`, BGRA8 blit pipeline, and ARM64 `NSInvocation` ABI.
-appkit_probe() bool uses alloc io:
+appkit_probe() bool uses alloc io state:
  if !_ensure_rt(): return false
  bsrc = _blit_msl()
  trust:
@@ -250,14 +250,14 @@ Window._sync_buffers() uses alloc io:
  _sync_native_layer(dim_chg)
 
 /// Opens a headless offscreen window (GPU via `std/metal` or CPU via `std/gfx`).
-open_headless(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
+open_headless(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io state:
  _ = title
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
  win = Window{=w, =h, _scale = 1.0, _headless = true, _use_gpu = use_gpu}
  win._sync_buffers(); win
 
 /// Opens a native macOS AppKit + `CAMetalLayer` window (or headless when `QQ_WINDOW_HEADLESS=1`).
-open(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
+open(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io state:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
  if _wants_headless(): return open_headless(title, w, h, use_gpu)?
  if !_ensure_rt(): fail no_backend
@@ -266,7 +266,7 @@ open(title str, w, h uint, use_gpu bool = true) Window!WinErr uses alloc io:
  win._sync_buffers(); win
 
 /// Deterministically releases all AppKit, QuartzCore, Metal, and CPU resources.
-Window.close() uses alloc io { _release_native(); _metal.close(); _metal_ok = false; _fb.close(); _px.close(); _clip.close(); _closed = true }
+Window.close() uses alloc io state { _release_native(); _metal.close(); _metal_ok = false; _fb.close(); _px.close(); _clip.close(); _closed = true }
 
 /// Returns the content width in logical points.
 Window.width() f32: w as f32
@@ -293,10 +293,10 @@ Window.events() const *Events: &_ev
 /// Marks the window closed so `running()` returns false.
 Window.request_close() { _closed = true; _ev.closed = true }
 /// Returns an owned buffer containing the Metal device name or `cpu-sdf`.
-Window.device_name() str.Buf uses alloc io { if _metal_ok: return _metal.device_name(); b = str.buf_new(); b.push("cpu-sdf"); b }
+Window.device_name() str.Buf uses alloc io state { if _metal_ok: return _metal.device_name(); b = str.buf_new(); b.push("cpu-sdf"); b }
 
 /// Updates the native window title (no-op in headless mode).
-Window.set_title(title str) uses alloc io:
+Window.set_title(title str) uses alloc io state:
  if _headless || _nswin == 0: return
  tbuf = str.buf_with_cap(title.len + 1); tbuf.push(title); tbuf.push_byte(0)
  trust { pool = metal.pool_push(); _ = metal.msg1(_nswin, metal.sel("setTitle:\0"), metal.ns_str(tbuf.ptr as uint)); metal.pool_pop(pool) }
@@ -360,8 +360,8 @@ Window._pump_native() uses io:
    if _inv_get(_nswin, metal.sel("backingScaleFactor\0"), &sc as uint) && sc >= 0.5 && sc <= 8.0: _scale = sc as f32
   metal.pool_pop(pool)
 
-/// Pumps OS or synthetic events for the next frame; returns `false` once closed.
-Window.running() bool uses io:
+/// Pumps OS or synthetic events for the next frame. Returns `false` once closed.
+Window.running() bool uses io state:
  if _closed: return false
  _ev.pressed = false; _ev.released = false; _ev.right_pressed = false; _ev.right_released = false
  _ev.scroll_dx = 0; _ev.scroll_dy = 0; _ev.key_down = 0; _ev.key_up = 0; _ev.text_len = 0; _ev.resized = false
@@ -385,7 +385,7 @@ Window.running() bool uses io:
  !_closed
 
 /// Renders and presents `dl` via `std/metal` GPU (or `std/gfx` CPU fallback) to the window.
-Window.present(dl const *gfx.DrawList, clear_rgba word = _DEFAULT_BG) uses alloc io:
+Window.present(dl const *gfx.DrawList, clear_rgba word = _DEFAULT_BG) uses alloc io state:
  _sync_buffers(); _last_raw = false
  if _metal_ok && !_gpu_render(&_metal, dl, clear_rgba, &_px): _metal_ok = false
  crc word = 0
@@ -399,7 +399,7 @@ Window.present(dl const *gfx.DrawList, clear_rgba word = _DEFAULT_BG) uses alloc
  _last_crc = crc; _frames++
 
 /// Presents raw RGBA8 pixels (`w * h * 4` bytes) directly, decoupled from `std/gfx` and `std/ui`.
-Window.present_rgba(rgba []byte) uses alloc io:
+Window.present_rgba(rgba []byte) uses alloc io state:
  _sync_buffers(); need = w * h * 4
  if rgba.len < need: return
  if _px.len != need { _px.close(); _px = vec.zeros<byte>(need) }
@@ -411,7 +411,7 @@ Window.present_rgba(rgba []byte) uses alloc io:
 Window.readback_rgba() []byte: if _last_raw || _metal_ok: _px.as_slice() else: _fb.as_bytes()
 
 /// Reads UTF-8 text from the clipboard (in-memory in headless mode, `NSPasteboard` on desktop).
-Window.clipboard_get() str.Buf uses alloc io:
+Window.clipboard_get() str.Buf uses alloc io state:
  out = str.buf_new()
  if _headless { out.push(_clip.as_str()); return out }
  trust:
@@ -424,7 +424,7 @@ Window.clipboard_get() str.Buf uses alloc io:
   metal.pool_pop(pool); out
 
 /// Writes UTF-8 text to the clipboard (in-memory in headless mode, `NSPasteboard` on desktop).
-Window.clipboard_set(s str) bool uses alloc io:
+Window.clipboard_set(s str) bool uses alloc io state:
  if _headless { _clip.clear(); _clip.push(s); return true }
  tmp = str.buf_with_cap(s.len + 1); tmp.push(s); tmp.push_byte(0)
  trust:

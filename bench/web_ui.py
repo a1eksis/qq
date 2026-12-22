@@ -23,6 +23,8 @@ main() uses io alloc:
  io.println("")
  io.eprint(b.as_str())
  io.eprintln("\xef\xbb\xbfΩ🦊")
+ finish()?
+finish()!overflow: fail overflow
 """
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / "output.qq"
@@ -30,8 +32,8 @@ main() uses io alloc:
         for target in ("wasm32", "web"):
             cmd = [qq, "run", "-t", target, *(["--release"] if release else []), app]
             p = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")), capture_output=True, timeout=30)
-            assert p.returncode == 0 and p.stdout == b"a" * 131072 + b"\xff\0\n\n", (cmd, p.returncode, len(p.stdout))
-            assert p.stderr == b"b" * 131072 + "\ufeffΩ🦊\n".encode(), (cmd, len(p.stderr))
+            assert p.returncode == 1 and p.stdout == b"a" * 131072 + b"\xff\0\n\n", (cmd, p.returncode, len(p.stdout))
+            assert p.stderr == b"b" * 131072 + "\ufeffΩ🦊\nqq error: overflow\n".encode(), (cmd, len(p.stderr))
 
 
 def check_input(qq: Path, release: bool) -> None:
@@ -79,11 +81,24 @@ def check_boot(qq: Path) -> None:
     # The browser entry point starts once, even if WebGPU is present but unavailable.
     for app, gpu, marker in (("web_counter", False, "WEB_COUNTER_OK"), ("web_ui", True, "WEB_UI_OK crc1=")):
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([qq, "build", "-t", "web", "--release", "-o", tmp, f"examples/{app}.qq"],
+            source = ROOT / "examples" / f"{app}.qq"
+            exports = []
+            if app == "web_counter":
+                # The host can call rate with indices never passed by the app.
+                extra = Path(tmp) / source.name
+                extra.write_text(source.read_text() + """
+rate(i uint) f64 uses panic:
+ rates f64[2]=[64.0,128.0]
+ rates[i]
+update(dt f64) uses io alloc panic state: change((dt*rate(0)) as int)
+""")
+                source = extra
+                exports = ["--export", "update", "--export", "rate"]
+            subprocess.run([qq, "build", "-t", "web", "--release", *exports, "-o", tmp, source],
                            cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=30)
             js = (Path(tmp) / "qq_web.js").read_text()
             assert ("web_gpu_present(" in js) == gpu
-            js += """
+            js = """
 import {readFileSync} from "node:fs";
 const wasm = readFileSync("app.wasm");
 const fetch = async () => ({arrayBuffer: async () => wasm});
@@ -95,11 +110,24 @@ function element() {
             addEventListener(k, f) { this[k] = f }, getContext(k) { if (k === "2d") return this },
             putImageData() {}, clearRect() {}, fillRect() {}, fillText() {}};
 }
-await boot("app.wasm", {body: element(), createElement: element, getElementById: k => ids.get(k)});
+const window = {}, document = {body: element(), createElement: element, getElementById: k => ids.get(k)};
+""" + js + """
+const {instance} = await ready;
 console.log("probes", probes);
 """
+            if exports:
+                js += """
+import assert from "node:assert/strict";
+const api = instance.exports;
+assert(!("change" in api));
+assert.equal(api.update(1 / 64), undefined);
+api.update(1 / 16);
+assert.equal(ids.get("count").textContent, "Count: 5");
+assert.equal(api.rate(1n), 128);
+assert.throws(() => api.rate(2n), e => e.qqTrap === 5);
+"""
             p = subprocess.run(["node", "--input-type=module"], cwd=tmp, input=js, capture_output=True, text=True, timeout=30)
-            assert p.returncode == 0 and marker in p.stdout and p.stdout.endswith(f"probes {int(gpu)}\n"), (p.stdout, p.stderr)
+            assert p.returncode == 0 and p.stdout.count(marker) == 1 and f"probes {int(gpu)}" in p.stdout.splitlines(), (p.stdout, p.stderr)
 
 
 def check(qq: Path, release: bool, gpu: bool) -> None:

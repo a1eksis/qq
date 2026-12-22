@@ -114,6 +114,28 @@ BO_MUL = 16
 BO_DIV = 17
 BO_REM = 18
 
+pkg binary_op(op uint) str:
+ match op:
+  BO_LOR: "||"
+  BO_LAND: "&&"
+  BO_EQ: "=="
+  BO_NE: "!="
+  BO_LT: "<"
+  BO_LE: "<="
+  BO_GT: ">"
+  BO_GE: ">="
+  BO_OR: "|"
+  BO_XOR: "^"
+  BO_AND: "&"
+  BO_SHL: "<<"
+  BO_SHR: ">>"
+  BO_ADD: "+"
+  BO_SUB: "-"
+  BO_MUL: "*"
+  BO_DIV: "/"
+  BO_REM: "%"
+  _: "?"
+
 // Assign ops
 AO_SET = 1
 AO_ADD = 2
@@ -130,6 +152,7 @@ AO_QQ = 12
 AO_MAX = 13
 AO_MIN = 14
 
+struct EditorRoot: cached,local str
 struct File:
  path, src str
 
@@ -287,6 +310,7 @@ struct Diag:
  mutation,binding SourceLoc // line zero when the site is unknown
 
 struct SavedExpr: id, kind, a, b, c, d, ival uint, flag bool
+struct SavedStmt: id, kind, a, b, c, d, e, f uint, flag bool, filter word
 
 struct Ctx:
  sp,edited pool.Pool
@@ -317,20 +341,36 @@ struct Ctx:
  diags,warnings Vec<Diag>
  fix_index map.U64Map
  saved_exprs Vec<SavedExpr>
- parsed_exprs,errs uint
- silent, quiet, sdk_hint bool
- editor_single_file bool
+ saved_stmts Vec<SavedStmt>
+ parsed_exprs,parsed_stmts,errs uint
+ silent, quiet, sdk_hint, editor_single_file bool
+ editor_roots Vec<EditorRoot>
 
 // These rewrites preserve expression text and source spans. Extend the
 // journal before changing s, file, line, col or end in a parsed expression.
 _shape(id uint, ex Expr) SavedExpr:
  SavedExpr{id ex.kind ex.a ex.b ex.c ex.d ex.ival ex.flag}
 
+stmt_shape(id uint, st Stmt) SavedStmt:
+ SavedStmt{id st.kind st.a st.b st.c st.d st.e st.f st.flag st.filter}
+
+Ctx.begin_rewrites() { parsed_exprs=exprs.len; parsed_stmts=stmts.len }
+Ctx.end_rewrites() { parsed_exprs=0; parsed_stmts=0 }
+Ctx.clear_rewrites() { saved_exprs.clear(); saved_stmts.clear() }
+
 Ctx.save_expr(id uint) uses alloc:
  if id<parsed_exprs: saved_exprs.push(_shape(id,exprs[id]))
 
 // A node may be rewritten twice. Restore in reverse and replay forward.
-Ctx.swap_exprs(source bool):
+Ctx.swap_rewrites(source bool):
+ n=saved_stmts.len
+ for i..n:
+  j=if source: n-i-1 else: i
+  saved=saved_stmts[j]
+  saved_stmts[j]=stmt_shape(saved.id,stmts[saved.id])
+  st=&stmts[saved.id]
+  st.kind=saved.kind; st.a=saved.a; st.b=saved.b; st.c=saved.c
+  st.d=saved.d; st.e=saved.e; st.f=saved.f; st.flag=saved.flag; st.filter=saved.filter
  n=saved_exprs.len
  for i..n:
   j=if source: n-i-1 else: i
@@ -376,21 +416,26 @@ Ctx.catch_matches(ca CatchArm, code uint) bool:
  ca.tag_n == 0
 
 Ctx.close() uses alloc:
- files.close(); mods.close(); imports.close(); imp_items.close(); decls.close()
+ editor_roots.close(); files.close(); mods.close(); imports.close(); imp_items.close(); decls.close()
  fndecls.close(); fields.close(); params.close(); variants.close()
  imethods.close(); ext_clauses.close(); strs.close(); ids.close()
  tys.close(); exprs.close(); stmts.close(); ifs.close(); elifs.close()
- pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close(); saved_exprs.close(); sp.close(); edited.close()
+ pats.close(); arms.close(); carms.close(); cargs.close(); lfields.close(); lam_params.close(); diags.close(); warnings.close(); fix_index.close()
+ saved_exprs.close(); saved_stmts.close(); sp.close(); edited.close()
 
 print_diag(ctx const *Ctx, d Diag) uses alloc mem io:
- if d.file < ctx.files.len: io.eprint(ctx.files[d.file].path) else: io.eprint("<input>")
- if d.code.len > 0: io.eprintln(f":{d.line}:{d.col}: error[{d.code}]: {d.msg}")
- else: io.eprintln(f":{d.line}:{d.col}: error: {d.msg}")
+ use sb = str.buf_with_cap(d.msg.len + 64)
+ pool.push_term_esc(&sb, if d.file < ctx.files.len: ctx.files[d.file].path else: "<input>")
+ sb.push_byte(':'); sb.push_u64(d.line); sb.push_byte(':'); sb.push_u64(d.col)
+ if d.code.len > 0 { sb.push(": error["); sb.push(d.code); sb.push("]: ") }
+ else: sb.push(": error: ")
+ pool.push_term_esc(&sb, d.msg); io.eprintln(sb.as_str())
  for i,m in [d.mutation,d.binding]:
   if m.line==0 || m.file>=ctx.files.len: continue
-  note=if i==0: "borrow invalidated here" else: "view declared here"
-  io.eprint(ctx.files[m.file].path)
-  io.eprintln(f":{m.line}:{m.col}: note: {note}")
+  sb.clear(); pool.push_term_esc(&sb, ctx.files[m.file].path)
+  sb.push_byte(':'); sb.push_u64(m.line); sb.push_byte(':'); sb.push_u64(m.col)
+  sb.push(if i==0: ": note: borrow invalidated here" else: ": note: view declared here")
+  io.eprintln(sb.as_str())
 
 // A missing prelude can precede thousands of errors in the SDK itself.
 _fallback_error(ctx const *Ctx,d Diag) bool:
@@ -427,33 +472,12 @@ err_code(ctx *Ctx, code str, fi, ln, col uint, msg str) uses alloc mem io:
 err(ctx *Ctx, fi uint, ln uint, col uint, msg str) uses alloc mem io:
  err_fix_at(ctx, "", fi, ln, col, msg, FX_NONE, 0, "")
 
-push_ids(ctx *Ctx, tmp *Vec<uint>) uint uses alloc:
- st = ctx.ids.len
- ctx.ids.extend_slice(tmp[..])
- st
-
-add_te(ctx *Ctx, te TyExpr) uint uses alloc:
- id = ctx.tys.len
- ctx.tys.push(te)
- id
-
-add_e(ctx *Ctx, ex Expr) uint uses alloc:
- id = ctx.exprs.len
- ctx.exprs.push(ex)
- id
-
-add_s(ctx *Ctx, st Stmt) uint uses alloc:
- id = ctx.stmts.len
- ctx.stmts.push(st)
- id
-
-mk_e(k, fi, ln, col uint) Expr:
- Expr{=kind=k file=fi line=ln col s=""}
-
-mk_s(k, fi, ln, col uint) Stmt:
- Stmt{=kind=k file=fi line=ln col s="" s2="" filter=NO}
-
-is_cmp(op uint) bool:
- BO_EQ <= op <= BO_GE
+push_ids(ctx *Ctx, tmp *Vec<uint>) uint uses alloc { st = ctx.ids.len; ctx.ids.extend_slice(tmp[..]); st }
+add_te(ctx *Ctx, te TyExpr) uint uses alloc { id = ctx.tys.len; ctx.tys.push(te); id }
+add_e(ctx *Ctx, ex Expr) uint uses alloc { id = ctx.exprs.len; ctx.exprs.push(ex); id }
+add_s(ctx *Ctx, st Stmt) uint uses alloc { id = ctx.stmts.len; ctx.stmts.push(st); id }
+mk_e(k, fi, ln, col uint) Expr: Expr{=kind=k file=fi line=ln col s=""}
+mk_s(k, fi, ln, col uint) Stmt: Stmt{=kind=k file=fi line=ln col s="" s2="" filter=NO}
+is_cmp(op uint) bool: BO_EQ <= op <= BO_GE
 
 ao_to_bo(op uint) uint { if op == AO_ADD: BO_ADD elif op == AO_SUB: BO_SUB elif op == AO_MUL: BO_MUL elif op == AO_DIV: BO_DIV elif op == AO_REM: BO_REM elif op == AO_AND: BO_AND elif op == AO_OR: BO_OR elif op == AO_XOR: BO_XOR elif op == AO_SHL: BO_SHL elif op == AO_SHR: BO_SHR else: 0 }

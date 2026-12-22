@@ -42,9 +42,9 @@ slot(sc *SCtx, st *State, id uint, rows bool=false) (uint,uint):
 // Iteration can copy a numeric record. Projection cleanup still requires a scalar.
 scalar_storage(sm *Sema,ty uint,rows bool=false) bool:
  if ty==NO || sm.tys[ty].kind!=K_STRUCT: return false
- _numeric_element(sm,sm.vec_buf_elem(ty),rows)
+ numeric_element(sm,sm.vec_buf_elem(ty),rows)
 
-_numeric_element(sm *Sema,elem uint,rows bool) bool:
+pkg numeric_element(sm *Sema,elem uint,rows bool) bool:
  if elem==NO || elem==T_ERR: return false
  (sm.tys[elem].kind in K_INT,K_BOOL,K_FLOAT) || (rows && flat_record(sm,elem,false))
 
@@ -217,7 +217,11 @@ retained_param(st *State,v uint) bool:
    if e.src==v && e.own<st.flags.len && (st.flags[e.own]&FL_STORED)!=0: return true
  false
 
-pkg flat_record(sm *Sema,elem uint,strings bool=true) bool:
+pkg cursor_row(sm *Sema,elem uint) bool: _flat_fields(sm,elem,true,true)
+
+pkg flat_record(sm *Sema,elem uint,strings bool=true) bool: _flat_fields(sm,elem,strings,!strings)
+
+_flat_fields(sm *Sema,elem uint,strings,plain_enums bool) bool:
  if elem==NO || sm.tys[elem].kind!=K_STRUCT: return false
  si=sm.structs[sm.tys[elem].a]
  for i..si.f_n:
@@ -226,7 +230,7 @@ pkg flat_record(sm *Sema,elem uint,strings bool=true) bool:
   t=sm.tys[ft]
   if t.kind in K_INT,K_BOOL,K_FLOAT: continue
   if strings && ft==T_STR: continue
-  if !strings && t.kind==K_ENUM && !sm.enums[t.a].is_tagged: continue
+  if plain_enums && t.kind==K_ENUM && !sm.enums[t.a].is_tagged: continue
   return false
  true
 
@@ -337,7 +341,7 @@ _isolated(sm *Sema,ty uint,budget *uint,rows,arrays bool) bool:
  if ty==NO || *budget==0: return false
  *budget-=1
  t=sm.tys[ty]
- if arrays && t.kind==K_ARRAY: return _numeric_element(sm,t.a,rows)
+ if arrays && t.kind==K_ARRAY: return numeric_element(sm,t.a,rows)
  if t.kind!=K_STRUCT: return t.kind in K_INT,K_BOOL,K_FLOAT
  if sm.vec_buf_elem(ty)!=NO: return scalar_storage(sm,ty,rows)
  isolated_fields(sm,t.a,budget,rows,arrays)

@@ -146,7 +146,7 @@ impl Checker<'_> {
         match item {
             Cleanup::Pending(id, trusted) => {
                 self.check_temp_cleanup(arena, sc, st, sum, *id);
-                self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::Pending);
+                self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::ArgGuard);
             }
             Cleanup::Implicit(v) => self.drop_local(arena, sc, st, sum, *v, None),
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
@@ -284,14 +284,14 @@ impl Checker<'_> {
                 vids.iter().find_map(|v| st.invalidated.get(v).filter(|(owner, _)| prior.get(v) != Some(owner)).copied())
             })
                 && !sc.seen_e122.contains(&(span.file.0, span.start)) {
-                let on = sc.name_of(own).to_string();
+                let msg = Self::invalidation_msg(sc.name_of(own), None);
                 let view = match vids.as_slice() {
                     [v] if matches!(arena.get_expr(*eid).0, Expr::Ident(_) | Expr::Field { .. })
                         && st.invalidated.get(v).is_some_and(|p| p.0 == own)
                         && self.local_root_vid(arena, *eid, sc) == Some(*v) => Some((arena, *v)),
                     _ => None,
                 };
-                self.emit_e130(sc, eid.0 | (1 << 28), *span, format!("value is invalidated by 'defer'/'use' cleanup of '{on}'"), mutation, view);
+                self.emit_e130(sc, eid.0 | (1 << 28), *span, msg, mutation, view);
             }
         }
     }
@@ -300,7 +300,7 @@ impl Checker<'_> {
     pub(super) fn needs_index_reservation(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> bool {
         match arena.get_expr(id).0 {
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => false,
-            Expr::Ident(_) => sum.is_owning_expr(&self.types, &self.expr_ty, id),
+            Expr::Ident(_) => sum.is_move_expr(&self.types, &self.expr_ty, id),
             _ => true,
         }
     }
@@ -336,7 +336,7 @@ impl Checker<'_> {
                 self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
             Expr::Field { .. } if !matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..))) => self.emit_e123(sc, id, sp, "cannot move owning field out of struct; borrow with '&' instead".into()),
             Expr::Index { .. } | Expr::Deref(_) => self.emit_e123(sc, id, sp, "cannot move owning value out of indexed/dereferenced place; borrow with '&' instead".into()),
-            Expr::Cast { inner, .. } if sum.is_owning_expr(&self.types, &self.expr_ty, *inner) => self.consume_place(arena, *inner, sum, sc, st),
+            Expr::Cast { inner, .. } if sum.is_move_expr(&self.types, &self.expr_ty, *inner) => self.consume_place(arena, *inner, sum, sc, st),
             _ => {}
         }
     }
@@ -427,7 +427,7 @@ impl Checker<'_> {
             // when its own type contains no references.
             if !whole && let Some(&(owner, mutation)) = st.invalidated.get(&vid)
                 && self.local_root_vid(arena, target, sc).is_none() {
-                let msg = format!("cleanup of '{nm}{path}' invalidated by mutation of '{}'", sc.name_of(owner));
+                let msg = Self::invalidation_msg(sc.name_of(owner), Some(format_args!("cleanup of '{nm}{path}'")));
                 self.emit_e130(sc, call_id.0, span, msg, mutation, Some((arena, vid)));
                 return;
             }

@@ -25,7 +25,8 @@ python3 bench/diff_fuzz.py --batches 1 --jobs 1
 - `ownership_model.py` compares observed events and counts with independent models of fallible operands, borrowed temporaries, tuple writes, discards and whole or partial replacement. It runs both interpreters, both C11 compilers, direct ARM64 and WebAssembly via Node.js. Use `--targets interp-s0,interp-sh` for a quick check on other hosts. For straight-line moves and read-only views of two vector fields, `cases/ownership_steps.py` also follows each owner across moves and checks invalidation at the next read. Run `python3 bench/safety_matrix.py --both --strict -j 1 -k ownership_` to compare the predicted acceptances and diagnostics. Only accepted sequences run in the trace harness.
 - `cases/ownership_slots.py` tracks the initialized elements of a vector through removal, growth, failed and successful replacement, retention, truncation and reuse. It compares the owners closed at each step without imposing an order within a bulk drop. The paired checks also exercise partially built records, failed vector construction and a nonblocking channel with wrapped slots. It also follows one wrapped deque through moves and disposal. The deque owns its storage and its elements are plain values. A bounded FIFO predicts successful sends, rejected sends, shutdown, receipt and cleanup in nine sequential channel traces at capacities 1–3. These checks do not model arbitrary aliases or concurrent interleavings.
 - `cases/parallel.py` checks sequential ownership across clones of `Shared`, `SharedLock` and `OneShot`. It counts handle releases, payload replacements, rejected sends and delivery or cleanup of the queued owner. These traces start no threads. The runner skips the channel and handle traces on `aarch64-linux` and `riscv64-linux`, which lack mutex support.
-- Add `--bench` to either session script for latency measurements. Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js. Pass `--x64-runner .local/emu/bin/blink` to also run Linux x86-64 executables in debug and release modes.
+- Add `--bench` to either session script for latency measurements. In `python3 bench/query_session.py --bench -n 8`, `c` repeats a check with unchanged inputs. The edit rows measure a replaced literal (`edit`), a new call in the same file (`edit body`), an optional parameter (`edit signature`) and an edit to an imported parser (`edit dep`). Rows ending in ` x` time source context. Each median covers a request through its decoded reply, excluding the file write. Each pair compares the live session with a fresh process on the same input. Multiples of four balance both edit directions and process order.
+- Use `-k NAME` to narrow the safety matrix. The differential check runs WebAssembly through Node.js. Pass `--x64-runner .local/emu/bin/blink` to also run Linux x86-64 executables in debug and release modes.
 - `python3 bench/repro_check.py --strict` compares artifacts across build environments. It uses `strings`, `bin/qq`, `bin/qq-a64` and `target/release/qqc`.
 - `python3 bench/x64_runtime.py` cross-builds Linux and Windows probes and executes them on matching hosts. Pass `--target x64-linux --runner PATH` for arithmetic under emulation. Add `--runtime` if the runner supports file operations, inherited environment variables and launching child processes. `validate_bins.py` inspects existing ELF, PE and raw files using `file` and a target-aware `objdump`.
 
@@ -54,6 +55,17 @@ For each tokenizer, `total` counts source tokens across all attempts, including 
 
 On Apple Silicon macOS, run `python3 bench/agent_cost/compare_langs.py --json` to compare the checked-in programs with the available toolchains. Omit `--json` for Markdown. Token counts require Node.js and `js-tiktoken` as above. The [historical v0.7.4 report](agent_cost/RESULTS.md) includes an `ilo` source-only comparison. Test the renderer offline with `python3 bench/agent_cost/test_compare_langs.py`.
 
+### Replay a JSON Lines task
+
+Four independent submissions use the same [file-processing task](agent_cost/jsonl/task.txt) and six inputs. The expected sum and count come from the records before encoding. This opt-in replay needs a local QQ compiler, Go, Python 3 and Cargo with the [locked Rust packages](agent_cost/jsonl/rust/Cargo.lock) cached. Builds run offline. Use `--qq PATH` to select a compiler.
+
+```sh
+python3 bench/agent_cost/jsonl/replay.py | node bench/agent_cost/score.cjs
+python3 bench/agent_cost/jsonl/replay.py --control | node bench/agent_cost/score.cjs
+```
+
+The first command counts submitted source, including the Rust manifest. It excludes generated files and prompt or tool text. The second uses Git to replay a synthetic repair in a temporary copy. It requires exactly two wrong answers from skipping accepted zero-cost records, then all six correct after the patch. Keep this control separate from submissions. One task cannot establish a language ranking.
+
 ## Performance
 
 ```sh
@@ -73,5 +85,9 @@ Use `--section cli,cross,pkg,stdlib` for all workloads or `--qq PATH --qq-a64 OT
 | `suite_swift.py` | Swift compile time, sizes and runtime | `swiftc` |
 
 Set `QQ_BIN` to select the compiler in `suite.py` and `suite_v3.py`. Their default Rust entry points delegate AArch64 and WebAssembly builds to `bin/qq`. Set `QQ_TIKTOKEN_PATH` to the package directory if `js-tiktoken` is outside `node_modules/`.
+
+With four programs, each block of four measured rounds puts each program in every position once. Within those rounds, each program follows every other program once. Other group sizes rotate the first program each round. Timings include startup, input generation, the calculation, checksums and exit. Sorting checks every adjacent pair and weights each value by its one-based position. Matrix multiplication weights each cell by `1 + i % 251` in row order and scales by 65,536 to retain the exact fractional bits. A plain sum cannot distinguish the product from its transpose. The reference values in [measure.py](measure.py) also apply to the Go and Swift runs.
+
+Rerun both sides when comparing with 0.8.10. The checks above changed, `div_mix` now divides by 1,000,003 so the quotient can be nonzero, and `iface_disp` lets every compiler optimize the calls. Use `par_mix_dyn` to compare dynamic scheduling. `par_mix` uses static splits outside qq.
 
 For `python3 bench/track.py record NAME --json-file FILE`, extract the metrics you want into a flat JSON object of finite numbers. Skip unavailable values. `python3 bench/track.py report` compares local snapshots in `.local/bench/history.jsonl`. Higher values win for `first_pass_rate` and names ending in `_first_pass_rate`, `_mibs`, `_locs` or `_ops`. Lower values win for other metrics, including `source_per_verified`.

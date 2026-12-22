@@ -198,6 +198,14 @@ impl Checker<'_> {
                     { self.callbacks.settle(owner.0 as usize); }
                 }
                 self.flush_pending_mono(arena);
+                let desugared = self.flush_iter_desugars(arena);
+                if !desugared.is_empty() {
+                    if !self.dirty[fi] { self.dirty[fi] = true; pending.push_back(fi); }
+                    for owner in desugared.into_iter().flatten() {
+                        let oi = owner.0 as usize;
+                        if oi < next && !self.dirty[oi] { self.dirty[oi] = true; pending.push_back(oi); }
+                    }
+                }
                 if !update { continue; }
                 self.record_revision(&mut revisions, ng + fi, self.fns[fi].span)?;
                 changed = true;
@@ -369,8 +377,12 @@ impl Checker<'_> {
                 let lit = matches!(expr, Expr::Int(_) | Expr::Float(_) | Expr::None);
                 if lit && !literals { delayed = true; continue; }
                 let hintable = context && (matches!(self.types.get(at), Ty::Closure { .. })
-                    || matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Unary { op: UnOp::Neg, .. })
-                    && self.rank(inp.arena, ctx, a.value) != super::numeric::Rank::Fixed);
+                    || match expr {
+                        Expr::Ident(_) | Expr::Field { .. } | Expr::Unary { op: UnOp::Neg, .. } =>
+                            matches!(self.rank(inp.arena, ctx, a.value), super::numeric::Rank::Positive | super::numeric::Rank::Negative | super::numeric::Rank::Float),
+                        Expr::Binary { .. } => self.rank(inp.arena, ctx, a.value) == super::numeric::Rank::Float,
+                        _ => false,
+                    });
                 if literals && !lit && !hintable { continue; }
                 let pidx = a.name.as_ref().and_then(|an| inp.params.iter().position(|p| p.name == *an)).unwrap_or(i);
                 let Some(p) = inp.params.get(pidx) else { continue };

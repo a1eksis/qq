@@ -2,12 +2,12 @@
 import ast.*
 import tys.*
 
-struct Location: file,start,end uint
+struct Location: file,start,end,fid uint
 
-_loc(ctx const *Ctx,fi uint,name str) ?Location:
+_loc(ctx const *Ctx,fi uint,name str,fid uint=NO) ?Location:
  if name.len==0: return none
  start=suggest.name_start(ctx,Expr{file=fi s=name}) else return none
- Location{fi start start+name.len}
+ Location{fi start start+name.len fid}
 
 _enclosing(ctx const *Ctx,m Mod,line,col uint) uint:
  di=NO
@@ -73,13 +73,13 @@ _expr(sm *Sema,root,key uint) ?Location:
  // An owned closure's implicit fields refer to the original lexical bindings.
  if (k in RK_LOCAL,RK_CAPTURE) || (k==RK_SELF_FIELD && owned.invoke(sm,id)!=NO):
   start=lsp_complete.local_start(sm,root,key) else return none
-  return Location{ctx.mods[root].file start start+ctx.exprs[key].s.len}
+  return Location{ctx.mods[root].file start start+ctx.exprs[key].s.len NO}
  if k in RK_FN,RK_FNVAL,RK_METHOD:
   f=sm.fns[id]
   if f.decl==0: return none
   name=ctx.fndecls[(f.decl as uint)-1].name
   if imports.hidden_fn(sm,root,id,name): return none
-  return _loc(ctx,f.file,name)
+  return _loc(ctx,f.file,name,id)
  if k in RK_FIELD,RK_SELF_FIELD,RK_WITH_FIELD:
   si=sm.structs[if k==RK_WITH_FIELD: ei.r4 else: id]
   return _member(ctx,root,si.module,sm.sfields[si.f_s+ei.r2].name)
@@ -112,7 +112,10 @@ Search.wants(name str) bool uses mem: if target.file==NO: name.ptr==word.ptr els
 
 Search.record(ctx const *Ctx,fi uint,name str,loc Location) uses alloc mem:
  if target.file==NO:
-  if hit.file!=NO&&(hit.file!=loc.file||hit.start!=loc.start): ambiguous=true
+  if hit.file!=NO:
+   if hit.file!=loc.file||hit.start!=loc.start: ambiguous=true
+   // Generic body copies can agree on a declaration but have different result types.
+   if hit.fid!=loc.fid: loc.fid=NO
   hit=loc
   return
  pos=suggest.name_start(ctx,Expr{file=fi s=name}) else return
@@ -123,20 +126,26 @@ _label(sm *Sema,root,callee uint,name str) ?Location:
  if callee>=sm.einfo.len: return none
  ci=sm.einfo[callee]
  ctx=sm.ctx
- if ci.rk in RK_FN,RK_FNVAL,RK_METHOD:
-  fnc=sm.fns[ci.r1]
-  if fnc.decl==0: return none
-  f=ctx.fndecls[(fnc.decl as uint)-1]
-  if imports.hidden_fn(sm,root,ci.r1,f.name): return none
-  for i..f.par_n:
-   p=ctx.params[f.par_s+i].name
-   if p==name: return _loc(ctx,f.file,p)
- elif ci.rk==RK_EXTERN:
+ if ci.rk==RK_EXTERN:
   x=sm.externs[ci.r1]
   if imports.hidden(ctx,root,x.module,x.name): return none
   for i..x.par_n:
    p=ctx.params[x.ast_par_s+i].name
    if p==name: return _loc(ctx,ctx.mods[x.module].file,p)
+  return none
+ // Open documents keep the original callee. A checked dependency can
+ // already have its invoke method. Both retain the source parameter names.
+ fid=NO
+ if ci.rk in RK_FN,RK_FNVAL,RK_METHOD: fid=ci.r1
+ elif ci.ty<sm.tys.len && sm.tys[ci.ty].kind==K_STRUCT: fid=owned.invoke(sm,sm.tys[ci.ty].a)
+ if fid==NO: return none
+ f=sm.fns[fid]
+ if f.decl!=0:
+  if imports.hidden_fn(sm,root,fid,ctx.fndecls[(f.decl as uint)-1].name): return none
+ elif !owned.is_invoke(sm,fid): return none
+ for i..f.par_n:
+  p=sm.fparams[f.par_s+i].name
+  if p==name: return _loc(ctx,f.file,p)
  none
 
 _field(sm *Sema,root,id uint,name str) ?Location:
@@ -200,7 +209,26 @@ Search._statement(sm *Sema,root,i uint):
    if sm.unpack_new(si,j):
     if loc=_loc(ctx,fi,nm): record(ctx,fi,nm,loc)
    elif at=lsp_complete.local_start(sm,root,st.c,nm):
-    record(ctx,fi,nm,Location{fi at at+nm.len})
+    record(ctx,fi,nm,Location{fi at at+nm.len NO})
+
+Search._type_name(sm *Sema,root uint,name str):
+ ctx=sm.ctx; m=ctx.mods[root]
+ if tp=_type_param(ctx,m,name): record(ctx,m.file,name,tp)
+ elif scalar_by_name(name)==NO:
+  if loc=_named(sm,root,"",name,imports.PK_TYPE): record(ctx,m.file,name,loc)
+
+// A type operand stays untyped. A value tuple can also have a constant .size.
+Search._type_operand(sm *Sema,root,id uint,generic bool=false):
+ if id>=sm.einfo.len||sm.einfo[id].rk!=RK_NONE||sm.einfo[id].ty!=T_VOID: return
+ ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind in EK_DEREF,EK_GENERIC_REF: _type_operand(sm,root,e.a,e.kind==EK_GENERIC_REF)
+ elif e.kind==EK_STRUCT&&e.flag:
+  for j..e.c: _type_operand(sm,root,ctx.lfields[e.b+j].val)
+ elif wants(e.s):
+  if e.kind==EK_IDENT&&!generic { _type_name(sm,root,e.s); return }
+  if e.kind!=EK_IDENT&&!(e.kind==EK_FIELD&&ctx.exprs[e.a].kind==EK_IDENT): return
+  qual=if e.kind==EK_FIELD: ctx.exprs[e.a].s else: ""
+  if loc=_named(sm,root,qual,e.s,if generic: imports.PK_GTYPE else: imports.PK_TYPE): record(ctx,ctx.mods[root].file,e.s,loc)
 
 Search._expression(sm *Sema,root,i uint):
  ctx=sm.ctx
@@ -208,10 +236,8 @@ Search._expression(sm *Sema,root,i uint):
  e=&ctx.exprs[i]
  if e.kind==EK_MATCH: _patterns(sm,root,e.a,e.b,e.c)
  if e.kind==EK_FIELD&&e.a<sm.einfo.len&&i<sm.einfo.len:
-  base=ctx.exprs[e.a]
-  if base.kind==EK_IDENT&&wants(base.s)&&sm.einfo[e.a].rk==RK_NONE:
-   if sm.einfo[i].rk==RK_ENUM_VAL||(sm.einfo[i].rk in RK_CONST,RK_CONST_STR)&&reflect.is_any_ty_prop(e.s):
-    if loc=_named(sm,root,"",base.s,imports.PK_TYPE): record(ctx,m.file,base.s,loc)
+  if sm.einfo[i].rk==RK_ENUM_VAL||(sm.einfo[i].rk in RK_CONST,RK_CONST_STR)&&reflect.is_any_ty_prop(e.s):
+   _type_operand(sm,root,e.a)
  if e.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT:
   if !wants(e.s): return
   if i>=sm.einfo.len||sm.einfo[i].rk==RK_NONE:
@@ -280,9 +306,7 @@ Search._names(sm *Sema,root uint):
    if loc=_named(sm,root,"",t.s,if t.s2=="len": imports.PK_ASSIGN else: imports.PK_CONST): record(ctx,m.file,t.s,loc)
   elif (t.kind==TE_NAMED||t.kind==TE_ARRAY&&t.flag&&(t.s2 in "size","align"))&&wants(t.s):
    if target.file!=NO&&_loc(ctx,m.file,t.s)==none: continue
-   if tp=_type_param(ctx,m,t.s): record(ctx,m.file,t.s,tp)
-   elif scalar_by_name(t.s)==NO:
-    if loc=_named(sm,root,"",t.s,imports.PK_TYPE): record(ctx,m.file,t.s,loc)
+   _type_name(sm,root,t.s)
   elif (t.kind in TE_QUAL,TE_GENERIC)&&wants(t.s2):
    if target.file!=NO&&_loc(ctx,m.file,t.s2)==none: continue
    if loc=_named(sm,root,t.s,t.s2,if t.kind==TE_GENERIC: imports.PK_GTYPE else: imports.PK_TYPE): record(ctx,m.file,t.s2,loc)

@@ -45,7 +45,10 @@ impl Checker<'_> {
             }
             return out;
         }
-        let Some(ExprRes::Local(name)) = self.expr_res.get(&root) else { return out };
+        let Some(ExprRes::Local(name)) = self.expr_res.get(&root) else {
+            if let Some(v) = self.local_root_vid(arena, id, sc) { out.push((v, ANY, None)); }
+            return out;
+        };
         let Some(v) = sc.lookup(name) else { return out };
         if self.is_ty(root, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_))) {
             for &(src, slot, own, ref via) in &st.pointers {
@@ -109,7 +112,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn slot_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, off: usize, out: &mut Vec<Place>) {
+    pub(in super::super) fn slot_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, off: usize, out: &mut Vec<Place>) {
         for (v, slot, _) in self.slot_places(arena, id, sum, sc, st) {
             for &(src, k, own, ref via) in &st.pointers {
                 if src == v && k < ADDRESS && (slot == k || slot == ANY || k == ANY) {

@@ -7,6 +7,17 @@ use super::*;
 const DANGLING_RETURN: &str = "cannot return a reference or view of local or temporary storage (dangling pointer)";
 
 impl Checker<'_> {
+    pub(super) fn invalidation_msg(owner: &str, subject: Option<std::fmt::Arguments<'_>>) -> String {
+        if owner.starts_with("__source$") {
+            let subject = subject.unwrap_or(format_args!("use of this value"));
+            format!("{subject} after the loop closed its temporary buffer (bind the buffer before the loop and any container that borrows it)")
+        } else if let Some(subject) = subject {
+            format!("{subject} invalidated by mutation of '{owner}'")
+        } else {
+            format!("value is invalidated by 'defer'/'use' cleanup of '{owner}'")
+        }
+    }
+
     pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String, mutation: Option<Span>, view: Option<(&Arena, VarId)>) {
         if !sc.seen_e130.insert(key) { return; }
         let binding = view.and_then(|(arena, v)| self.view_site(arena, sc, v));
@@ -20,7 +31,7 @@ impl Checker<'_> {
     pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, projected: bool) -> bool {
         let (ret_pos, consume) = (dest == Dest::Return, dest.takes());
         let (e, span) = arena.get_expr(id);
-        if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, span, sc); }
+        if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, None, span, sc); }
         let mut dfe = 0u64;
         match e {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } =>
@@ -45,14 +56,14 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{n}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{n}'")); }
                     else if let Some(&(own, mutation)) = st.invalidated.get(&v) {
-                        let on = sc.name_of(own).to_string();
-                        self.emit_e130(sc, id.0, span, format!("use of '{n}' invalidated by mutation of '{on}'"), mutation, Some((arena, v)));
+                        let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{n}'")));
+                        self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                     }
-                    if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                     self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || st.alias.contains(&v)
                 } else {
                     let esc = self.read_with_field(arena, id, sc, st, projected);
-                    if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                     esc
                 }
             }
@@ -65,13 +76,11 @@ impl Checker<'_> {
             Expr::FStr(ps) => {
                 for (i, p) in ps.iter().enumerate() {
                     let FPart::Expr(x, _) = p else { continue };
-                    if self.expr_ty[x.0 as usize] == self.types.str_ && matches!(arena.get_expr(*x).0, Expr::Call { .. }) {
-                        self.plan_arg_view(arena, sc, sum, id, i, *x);
-                    }
+                    self.plan_arg_view(arena, sc, sum, id, i, *x);
                     self.safety_expr(arena, *x, sum, sc, st, Dest::Read);
                     let base = match arena.get_expr(*x).0 { Expr::AddrOf(b) => *b, _ => *x };
                     if sum.is_owning_expr(&self.types, &self.expr_ty, base)
-                        && !matches!(self.expr_res.get(&base), Some(ExprRes::FStr { pending: true, .. }))
+                        && !matches!(self.expr_res.get(&base), Some(ExprRes::FStr { mode, .. }) if *mode != FStrMode::Owned)
                         && self.fresh_base(arena, base, self.scalar_storage(base)) {
                         self.drop_temp(arena, sc, base, sc.in_trust, super::implicit::Temp::Pending);
                     }
@@ -122,7 +131,7 @@ impl Checker<'_> {
             Expr::Deref(inner) => {
                 if !projected && dest != Dest::Place { self.plan_deref(arena, id, sc, sum); }
                 let be = self.safety_expr(arena, *inner, sum, sc, st, Dest::Read);
-                if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 be && self.deref_escapes(arena, id, sc, st)
             }
             Expr::Field { base, name } => {
@@ -147,7 +156,7 @@ impl Checker<'_> {
                     self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
                 } else { self.safety_expr(arena, *base, sum, sc, st, Dest::Read) };
                 if !projected { self.check_closed_field(arena, id, sc, st); }
-                if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 (be && (carries_ref || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
                     || self.array_call_storage(arena, id)
@@ -170,7 +179,7 @@ impl Checker<'_> {
                 if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
-                if consume && sum.is_owning_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 be && self.is_escape_expr_ty(id) || self.array_call_storage(arena, id)
             }
             Expr::Coalesce { lhs, rhs } => self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, dest.nested()),
@@ -178,6 +187,10 @@ impl Checker<'_> {
                 self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, Dest::Read); false
             }
             Expr::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    self.plan_arg_view(arena, sc, sum, id, 0, *lhs);
+                    self.plan_arg_view(arena, sc, sum, id, 1, *rhs);
+                }
                 let d = if op.is_cmp() && self.is_ty(*lhs, |t| matches!(t, Ty::Opt(_))) { Dest::Statement } else { Dest::Read };
                 let le = self.safety_expr(arena, *lhs, sum, sc, st, d);
                 let offset = matches!(op, BinOp::Add | BinOp::Sub);
@@ -219,7 +232,7 @@ impl Checker<'_> {
         self.check_chan_send(self.expr_ty[id.0 as usize], span, sc);
         let ce = arena.get_expr(callee).0;
         let res = self.expr_res.get(&id).cloned();
-        if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res.as_ref() { self.check_par_call_send(*f, span, sc); }
+        if let Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) = res.as_ref() { self.check_par_call_send(*f, Some((id, args)), span, sc); }
         match res.as_ref() {
             Some(ExprRes::MethodCall { recv, func }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
@@ -312,9 +325,7 @@ impl Checker<'_> {
             if let Expr::AddrOf(place) = *arena.get_expr(a.value).0 {
                 self.plan_arg_address(arena, sc, sum, id, pi, place);
             }
-            if self.expr_ty[a.value.0 as usize] == self.types.str_ && matches!(arena.get_expr(a.value).0, Expr::Call { .. }) {
-                self.plan_arg_view(arena, sc, sum, id, i, a.value);
-            }
+            self.plan_arg_view(arena, sc, sum, id, i, a.value);
             let pt = self.array_param_type(a.value, callee, res.as_ref(), pi);
             let view = self.coercion_dest(a.value, pt) == Dest::Read;
             let mut ae = if view {
@@ -334,7 +345,7 @@ impl Checker<'_> {
         let key = id.0 | (1 << 30);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
-            let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, sc, None, key) } else { None };
+            let index = if !sc.iter_owners.is_empty() && sc.index_roots.is_empty() { self.iter_forward(arena, sum, sc, None, key) } else { None };
             self.invalidate_field(sc, st, (sv, index), None, key, span, None, false, None);
             if sum.arena_mutates_slot(*f, 0) || sum.closes_slot(*f, 0) || sum.fn_backing_mut[f.0 as usize] & 1 != 0 { self.invalidate_arena_owner(st, sv, None, Some(span)); }
         }
@@ -346,7 +357,8 @@ impl Checker<'_> {
                 let rvid = self.local_root_vid(arena, *recv, sc);
                 let recv_is_ptr = self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. }));
                 let recv_is_temp = rvid.is_none() && !recv_is_ptr && self.escape_store_target(arena, *recv, sum, sc, st, true).is_none();
-                let recv_is_local = recv_esc || recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))
+                let by_val = self.is_uninit_method(*func, "take") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
+                let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));
                 if recv_is_local && sum.stores_to_global(*func, 0) {
                     self.emit_e122(sc, span, "cannot call method storing receiver reference to local stack variable in a global".into());
@@ -354,7 +366,7 @@ impl Checker<'_> {
                 if sum.closes_slot(*func, 0) { self.close_argument(arena, id, *recv, *func, 0, span, sum, sc, st); }
                 else if sum.mutates_receiver(*func) {
                     self.arm_call(arena, *recv, id, sc, st);
-                    let views = self.writes_view_record(sum, st, *recv);
+                    let views = self.writes_view_record(sum, st, *recv) || self.writes_view_storage(sum, st, *recv);
                     self.invalidate_via(arena, sum, sc, st, (*recv, None, views), key, span);
                     if sum.arena_mutates_slot(*func, 0) || self.in_ar_place(arena, &sum.is_ar, *recv) { self.invalidate_target_arena(arena, sum, sc, st, *recv, span); }
                     else if sum.fn_backing_mut[func.0 as usize] & 1 != 0 { self.invalidate_storage(arena, sum, sc, st, *recv, span); }
@@ -385,6 +397,11 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn check_call_args(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<(ExprId, Option<VarId>, bool, bool, bool)>, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+        if !sc.in_trust && !sc.fn_has_mem && let Some(vty) = self.map_entry_val(func)
+            && has_nonnull_default(&self.types, self.mod_meta(), vty, &mut Vec::new())
+        {
+            self.diags.error("E133", span, format!("cannot zero-initialize non-null type '{}' via Map.entry (use .set() or ?T)", self.types.display(vty)));
+        }
         let rebind = if recv.is_none() && args.len() == 2 && arg_owns.len() == 2 {
             self.wrapper_rebind(arena, (id, func), arg_owns, sum, sc, st)
         } else { None };
@@ -435,29 +452,6 @@ impl Checker<'_> {
         ret_esc
     }
 
-    // Packing a pointer into a fresh record behaves like the literal. Share
-    // one budget across the tree so recursive and repeated calls stay bounded.
-    fn packs_record(&self, arena: &Arena, sum: &SafetySummaries, f: FnId, budget: &mut u8) -> bool {
-        let sig = &self.fns[f.0 as usize];
-        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.fallible || !sum.is_owning_ty(&self.types, sig.ret)
-            || sig.params.iter().any(|p| sum.is_owning_ty(&self.types, p.1)) { return false; }
-        self.getter_result(arena, f).is_some_and(|v| matches!(arena.get_expr(v).0, Expr::StructLit { .. })
-            && self.packed_value(arena, sum, v, budget))
-    }
-
-    fn packed_value(&self, arena: &Arena, sum: &SafetySummaries, v: ExprId, budget: &mut u8) -> bool {
-        if *budget == 0 { return false; }
-        *budget -= 1;
-        match arena.get_expr(v).0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
-            Expr::Ident(_) => self.is_local_expr(v),
-            Expr::StructLit { fields, .. } => fields.iter().all(|a| self.packed_value(arena, sum, a.value, budget)),
-            Expr::Call { args, .. } => matches!(self.expr_res.get(&v), Some(ExprRes::Fn(f))
-                if self.packs_record(arena, sum, *f, budget) && args.iter().all(|a| self.packed_value(arena, sum, a.value, budget))),
-            _ => false,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn invalidate_mut_ptr_args(&mut self, arena: &Arena, id: ExprId, func: FnId, args: &[CallArg], ord: Option<&[usize]>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32) {
         for (ai, a) in args.iter().enumerate() {
@@ -473,7 +467,7 @@ impl Checker<'_> {
                     let pl = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                     if ms && !sum.closes_slot(func, pi + 1) { self.arm_call(arena, pl, id, sc, st); }
                     if !is_ptr { self.mutate_wrapper(arena, pl, func, pi, key, span, sum, sc, st); }
-                    let views = is_ptr && self.writes_view_record(sum, st, a.value);
+                    let views = is_ptr && (self.writes_view_record(sum, st, a.value) || self.writes_view_storage(sum, st, a.value));
                     self.invalidate_via(arena, sum, sc, st, (pl, Some(pt), views), key, span);
                     if ms && !st.retained.is_empty() && (pi >= 63 || sum.fn_backing_mut[func.0 as usize] & (1 << (pi + 1)) != 0) { self.invalidate_incoming(pl, key, span, sc, st, sum); }
                     if sum.arena_mutates_slot(func, pi + 1) || (ms && self.in_ar_place(arena, &sum.is_ar, pl)) {

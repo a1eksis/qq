@@ -52,18 +52,18 @@ mut count=0
 struct Item: n uint
 struct Pair: a,b Item
 struct Nest: head Item,inner Pair,tail Item
-mark(n uint) uses mem { trace=trace*10+n; count++ }
-Item.close() uses mem: mark(n)
-index() uint uses mem { mark(7); 1 }
-gate(n uint,ok bool) Item!stop uses mem { mark(8); ok else stop; Item{n} }
-maybe(n uint,ok bool) ?Item uses mem { mark(8); if ok: Item{n} else: none }
-dump() uses mem io { print_u(trace); print_u(count); trace=0; count=0 }
+mark(n uint) uses state { trace=trace*10+n; count++ }
+Item.close() uses state: mark(n)
+index() uint uses state { mark(7); 1 }
+gate(n uint,ok bool) Item!stop uses state { mark(8); ok else stop; Item{n} }
+maybe(n uint,ok bool) ?Item uses state { mark(8); if ok: Item{n} else: none }
+dump() uses state io { print_u(trace); print_u(count); trace=0; count=0 }
 """
 
 
 def program() -> tuple[str, list[tuple[str, str]]]:
     source = [_HEADER]
-    main = ["main() uses mem io:"]
+    main = ["main() uses state io:"]
     rows = []
     for place in _PLACES:
         for mode in ("propagate", "return", "break"):
@@ -75,7 +75,7 @@ def program() -> tuple[str, list[tuple[str, str]]]:
                 items.append(f"gate{args}?" if propagate else f"(maybe{args} else {mode})")
             rhs = items[0] if len(items) == 1 else "Pair{" + ",".join(items) + "}"
             error = " !stop" if propagate else ""
-            source += [f"{name}(stop uint){error} uses mem:", f" x={place.init}"]
+            source += [f"{name}(stop uint){error} uses state:", f" x={place.init}"]
             statement = f"{place.target}={rhs}"
             if mode == "break":
                 source += [" for _..1:", "  " + statement, "  mark(0)", " mark(9)"]

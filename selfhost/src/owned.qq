@@ -14,10 +14,35 @@ Registry.clear() uses alloc:
  records.clear(); fields.clear(); calls.clear()
  placed=0; wrapped=0
 
-invoke(sm *Sema, sid uint) uint:
+// Render invocations inside checked results without changing type identities.
+pkg fmt_result(sm *Sema, ty uint) str uses alloc mem:
+ result_label(sm,ty,true) ?? "<err>"
+
+pkg result_label(sm *Sema, ty uint, required bool=false) ?str uses alloc mem:
+ if ty>=sm.tys.len: return none
+ if !required && (sm.moved.records.len==0 || ty<=T_BYTES): return none
+ seen=false
+ label=ty_text.format(sm,ty,none,&seen)
+ if required || seen: label else: none
+
+pkg fmt_invoke(sm *Sema, fid uint) str uses alloc mem:
+ f=sm.fns[fid]; f.recv=NO; f.name="closure"
+ sb=str.buf_new()
+ sb.push_byte('<')
+ sigs.fmt_fn_sig_to(sm,f,&sb)
+ sb.push_byte('>')
+ sm.ctx.sp.take(&sb)
+
+invoke(sm const *Sema, sid uint) uint:
  if sid>=sm.structs.len: return NO
  n=sm.structs[sid].invoke_plus_one
  if n==0: NO else: n-1
+
+pkg is_closure(sm const *Sema, ty uint) bool:
+ ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && invoke(sm,sm.tys[ty].a)!=NO
+
+pkg diagnostic_type(sm *Sema, ty uint) str uses alloc mem:
+ if is_closure(sm,ty): "owned closure" else: sm.fmt_ty(ty)
 
 is_invoke(sm *Sema, fid uint) bool:
  fid<sm.fns.len && sm.fns[fid].recv!=NO && invoke(sm,sm.fns[fid].recv)==fid
@@ -33,7 +58,7 @@ _error(fc *chk.FnCtx, ex Expr, msg str) uint uses alloc mem io:
 
 // Lambda IDs are distinct in each generic specialization. The regular body
 // worklist infers the method result and effects, including forward calls.
-_register(fc *chk.FnCtx,id uint,ex Expr,caps const []CapItem) uint uses alloc mem:
+_register(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint,caps const []CapItem) uint uses alloc mem:
  sm=fc.sm; sid=sm.structs.len; fs=sm.sfields.len
  sm.moved.records.push(Record{id sid sm.moved.fields.len})
  for cp in caps:
@@ -43,7 +68,7 @@ _register(fc *chk.FnCtx,id uint,ex Expr,caps const []CapItem) uint uses alloc me
  name=pool.join_u(&sm.ctx.sp,"__owned$",id)
  sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=caps.len align=1 name=name})
  sm.index_fields(sid)
- fid=lambda.register(fc,id,ex,"__invoke$",sm.fparams.len,recv=sid)
+ fid=lambda.register(fc,id,ex,"__invoke$",ptys,recv=sid)
  sm.structs[sid].invoke_plus_one=fid+1
  fid
 
@@ -63,9 +88,27 @@ _refresh(sm *Sema,fid uint,caps const []CapItem) bool:
   sm.moved.fields[first+i]=Binding{caps[i].outer_lid caps[i].is_const}
  true
 
-check_literal(fc *chk.FnCtx,id uint,ex Expr) uint uses alloc mem io:
- if ex.b!=0: return _error(fc,ex,"owned closure must have no parameters")
+// The generated method has an implicit receiver and ordinary named arguments.
+_parameters(fc *chk.FnCtx,ex Expr,ptys const []uint) bool uses alloc mem io:
+ use seen=map.str_new()
+ for i..ex.b:
+  p=fc.sm.ctx.lam_params[ex.a+i]; ty=ptys[i]
+  msg=""; code="E116"
+  if p.name=="self": msg="owned closure parameter cannot be named 'self'"
+  elif seen.has(p.name):
+   code="E118"
+   msg=pool.join3(&fc.sm.ctx.sp,"duplicate parameter '",p.name,"'")
+  elif ty==T_ERR: return false
+  elif !(fc.sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT): msg="owned closure parameters must be numeric or bool"
+  if msg.len!=0:
+   if fc.report: err_code(fc.sm.ctx,code,ex.file,p.line,p.col,msg)
+   return false
+  if ex.b>1 && p.name!="_": seen.set(p.name,1)
+ true
+
+check_literal(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint) uint uses alloc mem io:
  sm=fc.sm
+ if ex.b!=0 && !_parameters(fc,ex,ptys): return T_ERR
  use caps=capture.find_captures(fc,ex)
  for i..caps.len:
   cp=caps[i]
@@ -74,7 +117,7 @@ check_literal(fc *chk.FnCtx,id uint,ex Expr) uint uses alloc mem io:
   if cp.ty==T_ERR: return T_ERR
   if cp.ty==NO || infer.contains_void(sm,cp.ty): return infer.value_error(fc,id)
  fid=sm.lam_map.get(id) ?? NO
- if fid==NO: fid=_register(fc,id,ex,caps[..])
+ if fid==NO: fid=_register(fc,id,ex,ptys,caps[..])
  elif !_refresh(sm,fid,caps[..]):
   return _error(fc,ex,"owned closure captures changed during inference")
  sid=sm.fns[fid].recv
@@ -82,13 +125,48 @@ check_literal(fc *chk.FnCtx,id uint,ex Expr) uint uses alloc mem io:
  fc.record_caller(fid)
  sm.mk_struct(sid)
 
+_supplied(sm const *Sema, caller, sid uint) uint:
+ if caller>=sm.fns.len: return NO
+ f=&sm.fns[caller]
+ for i..f.sub_n:
+  ix=f.sub_s+i; ty=sm.substs[ix].ty
+  if ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && sm.tys[ty].a==sid: return ix
+ NO
+
+_note(sm *Sema, caller, sid, bits uint) bool:
+ ix=_supplied(sm,caller,sid)
+ if ix==NO || (sm.substs[ix].invoked & bits)==bits: return false
+ sm.substs[ix].invoked|=bits
+ true
+
+// Only invocations of a locally supplied callback count against the adapter.
+pkg forwarded_effects(sm const *Sema, caller, callee uint) uint:
+ f=&sm.fns[callee]; derived=f.type_eff
+ if derived==0 || sm.moved.records.len==0: return derived
+ for i..f.sub_n:
+  arg=sm.substs[f.sub_s+i]
+  if arg.invoked!=0 && _supplied(sm,caller,sm.tys[arg.ty].a)==NO: derived &= ~arg.invoked
+ derived
+
+// Track the origin even when the caller's total effect mask stays the same.
+pkg note_invocations(sm *Sema, caller, callee, mask uint, direct bool) bool:
+ if mask==0 || sm.moved.records.len==0: return false
+ f=sm.fns[callee]
+ if direct: return is_invoke(sm,callee) && _note(sm,caller,f.recv,mask)
+ changed=false
+ for i..f.sub_n:
+  arg=sm.substs[f.sub_s+i]; bits=mask & arg.invoked
+  if bits!=0 && _note(sm,caller,sm.tys[arg.ty].a,bits): changed=true
+ changed
+
 // Before the AST is final the callee is still the original value expression.
 // Record its method dependency explicitly so return inference can revisit it.
 check_call(fc *chk.FnCtx,id uint,ex Expr,fid uint) uint uses alloc mem io:
+ by_type=_supplied(fc.sm,fc.fn_id,fc.sm.fns[fid].recv)!=NO
  if fc.report && !fc.in_probe:
   safety_util.push_u_uniq(&fc.sm.moved.calls,id)
-  fc.record_call(fid,site=id)
- ccall.finish_fn_call(fc,id,ex,fid)
+  fc.record_call(fid,by_type,site=id)
+ ccall.finish_fn_call(fc,id,ex,fid,by_type=by_type)
 
 _literal(sm *Sema,r Record) uses alloc mem io:
  fid=invoke(sm,r.sid)

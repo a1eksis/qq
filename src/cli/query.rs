@@ -2,7 +2,7 @@
 use super::loader::{self, Timings, load_and_check_timed};
 use super::{Output, fix, parse_stack_limit};
 use crate::check::CheckOpts;
-use crate::span::{DiagBag, SourceMap};
+use crate::span::{DiagBag, SourceMap, terminal_esc};
 use std::fs;
 use std::path::PathBuf;
 
@@ -167,15 +167,33 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
     for d in &diags.items {
         let sf = sm.get(d.span.file);
         let (l, c) = sf.line_byte_col(d.span.start);
-        let _ = write!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
+        let _ = write!(out, "{}:{l}:{c} {} {}", terminal_esc(&sf.name), d.code, terminal_esc(&d.msg));
         for (kind, site) in d.related() {
             let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
             let (line, col) = file.line_byte_col(site.start);
             let _ = write!(out, " ({kind} at ");
-            if site.file != d.span.file { let _ = write!(out, "{}:", file.name); }
+            if site.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
             let _ = write!(out, "{line}:{col})");
         }
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::span::Span;
+
+    #[test]
+    fn compact_diagnostics_escape_terminal_controls() {
+        let mut sm = SourceMap::new();
+        let a = sm.add("a\x1b]0;t\x07\u{202e}.qq", None, "x\n".into());
+        let b = sm.add("b\n\u{009b}31m.qq", None, "y\n".into());
+        let mut diags = DiagBag::default();
+        diags.error("E001", Span::new(a, 0, 1), "bad \x1b[31mred\x1b[0m \u{2066}");
+        diags.items[0].binding = Some(Span::new(b, 0, 1));
+        let out = render_compact(&sm, &diags);
+        assert_eq!(out, "a\\x1b]0;t\\x07\\u{202e}.qq:1:1 E001 bad \\x1b[31mred\\x1b[0m \\u{2066} (binding at b\\n\\x9b31m.qq:1:1)\n");
+    }
 }

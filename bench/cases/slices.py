@@ -499,18 +499,18 @@ run() uint:
     Case("slice_owner_cleanup", "temporal", "run", "pass",
          _TRACE + """read(a const []Leaf,n uint) uint: a[0].n+a[1].n+n
 bump(a []Leaf,n uint): a[0].n+=n
-later(stop,n uint) uint!bad uses mem:
+later(stop,n uint) uint!bad uses state:
  assert(count==0)
  stop!=n else bad
  n
-trial(sliced bool,stop uint)!bad uses mem:
+trial(sliced bool,stop uint)!bad uses state:
  a=[Leaf{1},Leaf{2}]
  v=if sliced: read(a[..],later(stop,1)?) else: read(a,later(stop,1)?)
  assert(v==4&&a[0].n==1&&count==0)
  if sliced: bump(a[..],later(stop,2)?)
  else: bump(a,later(stop,2)?)
  assert(a[0].n==3&&a[1].n==2&&count==0)
-main() uses mem:
+main() uses state:
  for sliced in [false,true]:
   for stop..3:
    trace=0; count=0

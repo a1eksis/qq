@@ -1,0 +1,130 @@
+/// Linux AArch64 process launch with a single allocation for argv and its strings.
+import a64_asm.*; import a64_rt.*
+import a64_linux: svc, retry
+import linux_abi.*
+
+_RD=48; _WR=52; _STATUS=56
+
+// Only the SDK redirect hook sets the fourth argument.
+pkg redirect(g *a64_gen.AGen) uses alloc:
+ g.a.movz(3,1,0)
+ g.rt_used|=1<<RT_RUN_PROC
+ j=g.a.reserve(); g.a.add_fix(FX_RT,j,RT_RUN_PROC,0,true)
+
+// Append X12 bytes from X11 to X10. Both pointers advance.
+_copy(a *Asm):
+ empty=a.reserve()
+ lp=a.pos()
+ a.ldr_uoff(13,11,1,0); a.add_imm(11,11,1)
+ a.str_uoff(13,10,1,0); a.add_imm(10,10,1)
+ a.sub_imm(12,12,1); a.cbnz(12,(lp as int)-(a.pos() as int))
+ a.patch_cbz_here(empty,12)
+
+_argv(a *Asm,alloc_pos uint) uint:
+ a.mov_reg(19,0); a.mov_reg(20,1); a.mov_reg(21,2)
+ empty=a.reserve(); a.lsr_imm(9,21,59); huge=a.reserve()
+ // One pointer and one terminator per argument plus the trailing null pointer.
+ a.add_lsl(0,21,21,3); a.add_imm(0,0,8); a.movz(9,0,0)
+ measure=a.pos()
+ a.ldr_reg(10,20,9,8); negative=a.reserve()
+ a.add(0,0,10); overflow=a.reserve()
+ a.add_imm(9,9,1); a.cmp(9,21); a.b_cc(CC_LO,(measure as int)-(a.pos() as int))
+ a.bl_pos(alloc_pos); a.add_lsl(10,0,21,3)
+ a.str_uoff(31,10,8,0); a.add_imm(10,10,8); a.movz(9,0,0)
+ fill=a.pos()
+ a.str_reg(10,0,9,8)
+ a.ldr_reg(11,19,9,8); a.ldr_reg(12,20,9,8); _copy(a)
+ a.str_uoff(31,10,1,0); a.add_imm(10,10,1)
+ a.add_imm(9,9,1); a.cmp(9,21); a.b_cc(CC_LO,(fill as int)-(a.pos() as int))
+ a.mov_reg(19,0); ok=a.reserve()
+ a.patch_cbz_here(empty,21); a.patch_cbnz_here(huge,9)
+ a.patch_tbnz_here(negative,10,63); a.patch_tbnz_here(overflow,0,63)
+ invalid=a.reserve(); a.patch_b_here(ok); invalid
+
+// X19 points to argv. A slash bypasses PATH. An empty component uses the current directory.
+_search(a *Asm,ro *Buf,argc_off,env_pos uint):
+ a.ldr_uoff(20,19,8,0); a.mov_reg(21,20); a.movz(22,0,0)
+ name=a.pos()
+ a.ldr_uoff(9,21,1,0); a.add_imm(21,21,1)
+ a.cmp_imm(9,'/' as uint); direct=a.reserve()
+ a.cbnz(9,(name as int)-(a.pos() as int))
+ a.sub(21,21,20); a.cmp_imm(21,1); empty=a.reserve()
+ emit_ro_addr(a,0,ro.len); ro.push("PATH"); a.movz(1,4,0); a.bl_pos(env_pos)
+ emit_ro_addr(a,22,ro.len); ro.push("/bin:/usr/bin\0")
+ a.cmp_imm(0,0); a.csel(22,0,22,CC_NE)
+ a.add_sub_const(SP,SP,4096,9,true)
+ component=a.pos()
+ a.mov_reg(11,22)
+ scan=a.pos()
+ a.ldr_uoff(9,22,1,0); a.cmp_imm(9,':' as uint); colon=a.reserve(); end=a.reserve()
+ a.add_imm(22,22,1); a.b((scan as int)-(a.pos() as int))
+ a.patch_cc_here(colon,CC_EQ); a.patch_cbz_here(end,9)
+ a.sub(12,22,11); current=a.reserve()
+ a.add(9,12,21); a.cmp_imm(9,4095); long_dir=a.reserve()
+ a.mov_sp(10,31); _copy(a); a.movz(9,'/' as uint,0)
+ a.str_uoff(9,10,1,0); a.add_imm(10,10,1)
+ a.mov_reg(11,20); a.mov_reg(12,21); _copy(a); a.mov_sp(0,31); ready=a.reserve()
+ a.patch_cc_here(direct,CC_EQ); a.patch_cbz_here(current,12); a.mov_reg(0,20)
+ a.patch_b_here(ready); a.mov_reg(1,19)
+ a64_linux_args.envp(a,argc_off); a.mov_reg(2,3); svc(a,SYS_EXECVE)
+ explicit=a.reserve()
+ // Continue only for missing, denied or non-directory components.
+ a.adds_imm(31,0,2); missing=a.reserve()
+ a.adds_imm(31,0,13); denied=a.reserve()
+ a.adds_imm(31,0,20); stop=a.reserve()
+ a.patch_cc_here(long_dir,CC_HI); a.patch_cc_here(missing,CC_EQ); a.patch_cc_here(denied,CC_EQ)
+ a.ldr_uoff(9,22,1,0); a.add_imm(22,22,1)
+ a.cbnz(9,(component as int)-(a.pos() as int))
+ a.patch_cbz_here(explicit,22); a.patch_cc_here(stop,CC_NE); a.patch_cc_here(empty,CC_EQ)
+ a.mov_sp(31,29)
+
+_close(a *Asm,off uint):
+ a.ldr_uoff(0,31,4,off); svc(a,SYS_CLOSE)
+
+_child(a *Asm,ro *Buf,argc_off,env_pos uint):
+ _close(a,_RD)
+ a.ldr_uoff(9,31,1,_STATUS); plain=a.reserve()
+ // If a standard descriptor was closed, move the error pipe out of its slot.
+ a.ldr_uoff(0,31,4,_WR); a.cmp_imm(0,2); safe=a.reserve()
+ a.movz(1,F_DUPFD_CLOEXEC,0); a.movz(2,3,0); retry(a,SYS_FCNTL)
+ move_err=a.reserve()
+ a.mov_reg(20,0); _close(a,_WR); a.str_uoff(20,31,4,_WR)
+ a.patch_cc_here(safe,CC_HI)
+ a.movz(0,2,0); a.movz(1,1,0); a.movz(2,0,0); retry(a,SYS_DUP3)
+ dup_err=a.reserve()
+ a.patch_cbz_here(plain,9); _search(a,ro,argc_off,env_pos)
+ a.patch_tbnz_here(move_err,0,63); a.patch_tbnz_here(dup_err,0,63)
+ a.ldr_uoff(0,31,4,_WR); a.add_imm(1,31,_STATUS); a.movz(2,1,0); retry(a,SYS_WRITE)
+ a.movz(0,127,0); svc(a,SYS_EXIT_GROUP); a.brk(0)
+
+// The pipe closes on successful exec, so ordinary exit 127 remains distinguishable.
+pkg emit_run(a *Asm,ro *Buf,argc_off,env_pos,alloc_pos,free_pos uint) uint uses alloc mem:
+ p=a.pos()
+ a.stp_pre(29,30,31,-64); a.mov_sp(29,31)
+ a.stp_off(19,20,31,16); a.stp_off(21,22,31,32)
+ a.str_uoff(3,31,1,_STATUS)
+ invalid=_argv(a,alloc_pos)
+ a.add_imm(0,31,_RD); a.movz(1,O_CLOEXEC>>16,1); svc(a,SYS_PIPE2)
+ no_pipe=a.reserve()
+ // SIGCHLD alone gives fork semantics, including a private copy of the stack.
+ a.movz(0,SIGCHLD,0)
+ for reg in 1..5: a.movz(reg,0,0)
+ svc(a,SYS_CLONE); child=a.reserve()
+ a.mov_reg(20,0); _close(a,_WR); no_pid=a.reserve()
+ a.ldr_uoff(0,31,4,_RD); a.add_imm(1,31,_STATUS); a.movz(2,1,0)
+ retry(a,SYS_READ); a.mov_reg(21,0); _close(a,_RD)
+ a.mov_reg(0,20); a.add_imm(1,31,_STATUS); a.movz(2,0,0); a.movz(3,0,0)
+ retry(a,SYS_WAIT4); a.cmp(0,20); no_child=a.reserve(); not_run=a.reserve()
+ a.ldr_uoff(20,31,4,_STATUS); a.movz(9,127,0); a.tst_reg(20,9); signal=a.reserve()
+ a.lsr_imm(20,20,8); a.movz(9,255,0); a.and_(20,20,9); done=a.reserve()
+ a.patch_tbnz_here(no_pid,20,63); _close(a,_RD)
+ a.patch_cbnz_here(no_pipe,0); a.patch_cc_here(no_child,CC_NE)
+ a.patch_cbnz_here(not_run,21); a.patch_cc_here(signal,CC_NE)
+ a.movn(20,0,0)
+ a.patch_b_here(done); a.mov_reg(0,19); a.bl_pos(free_pos)
+ a.mov_reg(0,20); finish=a.reserve()
+ a.patch_b_here(invalid); a.movn(0,0,0)
+ a.patch_b_here(finish)
+ a.ldp_off(21,22,31,32); a.ldp_off(19,20,31,16); a.ldp_post(29,30,31,64); a.ret()
+ a.patch_cbz_here(child,0); _child(a,ro,argc_off,env_pos)
+ p

@@ -1,41 +1,21 @@
-struct Report:
- route str
- errors,total uint
- times Vec<uint>
+struct Report: errors, total uint, times Vec<uint>
 
-Report.percentile(p uint) uint: times[(times.len*p-1)/100]
+Report.pct(p uint) uint: times[(times.len * p - 1) / 100]
 
-field(text str,pos *uint,sep byte) str:
- start=*pos
- n=str.index_of_byte(text[start..],sep)??(text.len-start)
- *pos=start+n+1
- text[start..start+n]
+Report.print(route str) uses io alloc:
+ times.sort()
+ puts(f"{route}\t{times.len}\t{errors}\t{total}\t{pct(50)}\t{pct(95)}\t{pct(99)}")
 
-summarize(text str) int uses io alloc mem:
- ids=map.str_new()
- reports=vec.new<Report>()
- pos=0
- while pos<text.len:
-  route=field(text,&pos,'\t')
-  status=str.parse_u64(field(text,&pos,'\t')) !_: return 1
-  size=str.parse_u64(field(text,&pos,'\t')) !_: return 1
-  latency=str.parse_u64(field(text,&pos,'\n')) !_: return 1
-  i=ids.get(route)??reports.len
-  if i==reports.len:
-   ids.set(route,i)
-   reports.push(Report{=route})
-  r=&reports[i]
-  if status>=500: r.errors++
-  r.total+=size
-  r.times.push(latency)
+main()!open|read|badint uses io alloc:
+ input = fs.read_buf(arg(1))?
+ reports = map.new<str, Report>()
+ for line in str.lines(input.as_str()):
+  fields = str.split(line, "\t")
+  r = reports.entry(fields.next() ?? "")
+  if str.parse_u64(fields.next() ?? "")? >= 500: r.errors++
+  r.total += str.parse_u64(fields.next() ?? "")?
+  r.times.push(str.parse_u64(fields.next() ?? "")?)
 
- reports.sort_by(|a,b|str.cmp(a.route,b.route))
- for i..reports.len:
-  sort.slice_u64(reports[i].times.as_slice())
-  r=&reports[i]
-  puts(f"{r.route}\t{r.times.len}\t{r.errors}\t{r.total}\t{r.percentile(50)}\t{r.percentile(95)}\t{r.percentile(99)}")
- 0
-
-main() int uses io alloc mem:
- input=fs.read_buf(arg(1)) !_: return 1
- summarize(input.as_str())
+ rows = reports.into_entries()
+ rows.sort_by_key(|a| a.0)
+ for route, r in rows.into_iter(): r.print(route)

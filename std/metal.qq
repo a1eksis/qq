@@ -57,34 +57,34 @@ dlopen(path str) *byte uses io mem: _dlopen(path.ptr, _RTLD_LAZY)
 /// Looks up a NUL-terminated symbol name in an open library.
 dlsym(handle *byte, sym str) *byte uses io mem: _dlsym(handle, sym.ptr)
 /// Registers a NUL-terminated selector name after `objc_ensure()` succeeds.
-sel(name str) uint uses mem { p = _rt.p_sel; load(&p as const *_Fn1).f(name.ptr as uint) }
+sel(name str) uint uses mem state { p = _rt.p_sel; load(&p as const *_Fn1).f(name.ptr as uint) }
 /// Looks up an Objective-C class by NUL-terminated name after `objc_ensure()` succeeds.
-cls(name str) uint uses mem { p = _rt.p_cls; load(&p as const *_Fn1).f(name.ptr as uint) }
+cls(name str) uint uses mem state { p = _rt.p_cls; load(&p as const *_Fn1).f(name.ptr as uint) }
 /// Opens an autorelease pool and returns the token for `pool_pop`.
-pool_push() uint uses mem { p = _rt.p_push; load(&p as const *_Fn0).f() }
+pool_push() uint uses mem state { p = _rt.p_push; load(&p as const *_Fn0).f() }
 /// Drains the autorelease pool identified by the token.
-pool_pop(pool uint) uses mem { p = _rt.p_pop; load(&p as const *_FnPop).f(pool) }
+pool_pop(pool uint) uses mem state { p = _rt.p_pop; load(&p as const *_FnPop).f(pool) }
 /// Returns the retained default Metal device or zero if unavailable.
-default_dev() uint uses mem { p = _rt.p_dev; load(&p as const *_Fn0).f() }
+default_dev() uint uses mem state { p = _rt.p_dev; load(&p as const *_Fn0).f() }
 /// Sends an Objective-C message with no arguments and returns a machine word.
-msg0(o, s uint) uint uses mem { p = _rt.p_msg; load(&p as const *_FnM0).f(o, s) }
+msg0(o, s uint) uint uses mem state { p = _rt.p_msg; load(&p as const *_FnM0).f(o, s) }
 /// Sends one machine-word argument to an Objective-C selector and returns a word.
-msg1(o, s, a uint) uint uses mem { p = _rt.p_msg; load(&p as const *_FnM1).f(o, s, a) }
+msg1(o, s, a uint) uint uses mem state { p = _rt.p_msg; load(&p as const *_FnM1).f(o, s, a) }
 /// Sends two machine-word arguments to an Objective-C selector and returns a word.
-msg2(o, s, a, b uint) uint uses mem { p = _rt.p_msg; load(&p as const *_FnM2).f(o, s, a, b) }
+msg2(o, s, a, b uint) uint uses mem state { p = _rt.p_msg; load(&p as const *_FnM2).f(o, s, a, b) }
 /// Sends three machine-word arguments to an Objective-C selector and returns a word.
-msg3(o, s, a, b, c uint) uint uses mem { p = _rt.p_msg; load(&p as const *_FnM3).f(o, s, a, b, c) }
+msg3(o, s, a, b, c uint) uint uses mem state { p = _rt.p_msg; load(&p as const *_FnM3).f(o, s, a, b, c) }
 /// Sends four machine-word arguments to an Objective-C selector and returns a word.
-msg4(o, s, a, b, c, d uint) uint uses mem { p = _rt.p_msg; load(&p as const *_FnM4).f(o, s, a, b, c, d) }
+msg4(o, s, a, b, c, d uint) uint uses mem state { p = _rt.p_msg; load(&p as const *_FnM4).f(o, s, a, b, c, d) }
 /// Calls a void Objective-C method with four machine-word arguments.
-msg4v(o, s, a, b, c, d uint) uses mem { p = _rt.p_msg; load(&p as const *_FnM4v).f(o, s, a, b, c, d) }
+msg4v(o, s, a, b, c, d uint) uses mem state { p = _rt.p_msg; load(&p as const *_FnM4v).f(o, s, a, b, c, d) }
 /// Sends `release` to a nonzero Objective-C handle.
-release(h uint) uses mem { if h != 0: _ = msg0(h, _rt.s_rel) }
+release(h uint) uses mem state { if h != 0: _ = msg0(h, _rt.s_rel) }
 /// Creates an autoreleased NSString from a NUL-terminated UTF-8 pointer.
-ns_str(cstr uint) uint uses mem: msg1(cls("NSString\0"), _rt.s_str_utf8, cstr)
+ns_str(cstr uint) uint uses mem state: msg1(cls("NSString\0"), _rt.s_str_utf8, cstr)
 
 /// Ensures the macOS ObjC/Foundation/Metal runtime bridge is loaded.
-objc_ensure() bool uses io:
+objc_ensure() bool uses io state:
  trust:
   if _rt.tried: return _rt.ok
   _rt.tried = true
@@ -187,7 +187,7 @@ _make_pipe(dev, lib uint, vname, fname str, blend bool) uint uses mem:
  pipe
 
 /// Returns `true` if a Metal GPU device is available on this host.
-available() bool uses io:
+available() bool uses io state:
  if !objc_ensure(): return false
  trust:
   pool = pool_push()
@@ -198,7 +198,7 @@ available() bool uses io:
   ok
 
 /// Deterministically releases all retained Metal GPU objects owned by `self`.
-MetalCtx.close() uses alloc io:
+MetalCtx.close() uses alloc io state:
  if !objc_ensure(): return
  trust:
   pool = pool_push()
@@ -213,7 +213,7 @@ MetalCtx.close() uses alloc io:
   pool_pop(pool)
 
 /// Initializes an offscreen `w x h` RGBA8 Metal GPU instanced-SDF renderer.
-init(w, h uint) MetalCtx!MetalErr uses alloc io:
+init(w, h uint) MetalCtx!MetalErr uses alloc io state:
  if w == 0 || h == 0 || w > _MAX_DIM || h > _MAX_DIM: fail bad_size
  if !objc_ensure(): fail no_device
  src = _msl_source()
@@ -269,7 +269,7 @@ init(w, h uint) MetalCtx!MetalErr uses alloc io:
  ctx
 
 /// Returns the active Apple GPU device name (e.g., `"Apple M5 Max"`).
-MetalCtx.device_name() str.Buf uses alloc io:
+MetalCtx.device_name() str.Buf uses alloc io state:
  out = str.buf_new()
  if _dev == 0 || !objc_ensure(): return out
  trust:
@@ -285,7 +285,7 @@ MetalCtx.device_name() str.Buf uses alloc io:
  out
 
 /// Renders `rects` in one instanced Metal GPU draw call into `out_rgba` (`w * h * 4` bytes).
-MetalCtx.render(rects []gfx.SdfRect, clear_rgba word, out_rgba []byte) !MetalErr uses alloc io:
+MetalCtx.render(rects []gfx.SdfRect, clear_rgba word, out_rgba []byte) !MetalErr uses alloc io state:
  if _dev == 0 || _queue == 0 || _tex == 0: fail no_device
  need = w * h * 4
  if out_rgba.len < need: fail bad_size
@@ -328,7 +328,7 @@ MetalCtx.render(rects []gfx.SdfRect, clear_rgba word, out_rgba []byte) !MetalErr
  if !ok: fail alloc_err
 
 /// Renders `dl` in one instanced Metal GPU draw call into `out_rgba` (`w * h * 4` bytes).
-MetalCtx.render_dl(dl const *gfx.DrawList, clear_rgba word, out_rgba []byte) !MetalErr uses alloc io:
+MetalCtx.render_dl(dl const *gfx.DrawList, clear_rgba word, out_rgba []byte) !MetalErr uses alloc io state:
  render(dl.as_rects(), clear_rgba, out_rgba)?
 
 _ch_diff(a, b byte) uint: if a >= b: (a - b) as uint else: (b - a) as uint

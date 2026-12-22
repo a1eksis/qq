@@ -86,7 +86,9 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
   if (fm & 1) != 0: safety_util.push_u_uniq(&out.b, sc.self_vid)
   if (fa & 1) != 0: safety_util.push_u_uniq(&out.a, sc.self_vid)
  if recv != NO:
-  if (fm & 1) != 0: collect_place_owners(sc, recv, st, &out.b)
+  if (fm & 1) != 0:
+   if safety_flags.is_uninit_method(sc.sm, fid, "take") || safety_flags.is_cell_method(sc.sm, fid, "get") || safety_flags.is_cell_method(sc.sm, fid, "replace") || safety_cursor.pure_cursor_recv(sc, recv, fid): collect_owners(sc, recv, st, out)
+   else: collect_place_owners(sc, recv, st, &out.b)
   if (fa & 1) != 0: collect_place_owners(sc, recv, st, &out.a)
  for ai..ex.ival:
   pi = safety_util.arg_to_param(sc.sm, id, ai)
@@ -132,7 +134,11 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
  if k >= EK_INT && k <= EK_NONE: return
  if k == EK_ADDROF { collect_place_owners(sc, ex.a, st, &out.b); collect_place_arena(sc, ex.a, st, &out.a); return }
- if k == EK_DEREF && safety_util.is_escape_expr_ty(sm, id) { safety_projection.deref_owners(sc, id, ex.a, st, out); return }
+ if k==EK_DEREF && safety_util.is_escape_expr_ty(sm,id):
+  if !safety_projection.copy_row(sc,ex.a,st,out):
+   collect_place_owners(sc,id,st,&out.b)
+   collect_place_arena(sc,ex.a,st,&out.a)
+  return
  if k == EK_IDENT && safety_util.is_local_expr(sm, id):
   v = sm.einfo[id].r1; _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a)
   if sm.einfo[id].iface_impl != NO && sm.is_ptr(sm.einfo[id].ty): safety_util.push_u_uniq(&out.b, v)
@@ -145,7 +151,8 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  if k == EK_FIELD:
   safety_pointer.pointer_roots(sc,st,id,&out.b)
   if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
-  elif safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
+  elif safety_util.is_escape_expr_ty(sm,id) && !safety_projection.copy_row(sc,ex.a,st,out):
+   collect_owners(sc,ex.a,st,out)
   return
  if k == EK_INDEX:
   if safety_util.is_escape_expr_ty(sm,id): safety_field.index_owners(sc,ex.a,st,out)
@@ -277,7 +284,7 @@ extract_var_path(sc *SCtx, id uint) VarPath uses alloc:
 check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send || ty == NO || ty == T_ERR || sc.sm.tys[ty].kind <= K_BYTES: return
  if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & safety_flags.SEND) == 0: return
- _ = lambda.check_thread_type(sc, ty, fi, ln, col, false)
+ _ = lambda.check_thread_type(sc, ty, fi, ln, col, 0)
 
 check_struct_lit_init(sc *SCtx, sid, ty uint, ex Expr, fi, ln, col uint) uses alloc mem io:
  sm = sc.sm

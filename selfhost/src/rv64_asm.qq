@@ -10,7 +10,9 @@ RT_PUTS = 21; RT_EPUTS = 22; RT_PRINT_U = 23; RT_PRINT_I = 24; RT_SYS_RANDOM = 2
 RT_SHA256_BLOCK = 26; RT_GETPID = 27; RT_SLEEP_NS = 28; RT_RENAME = 29; RT_RMDIR = 30
 RT_PATH_KIND = 31; RT_UNIX_MS = 32; RT_REALPATH = 33; RT_READ_DIR = 34; RT_GETENV = 35
 RT_CPU_COUNT = 36; RT_TH_SPAWN = 37; RT_TH_JOIN = 38; RT_MU_NEW = 39; RT_MU_FREE = 40; RT_MU_LOCK = 41; RT_MU_UNLOCK = 42
-RT_CV_NEW = 43; RT_CV_FREE = 44; RT_CV_WAIT = 45; RT_CV_SIG = 46; RT_CV_BCAST = 47; RT_COUNT = 48
+RT_CV_NEW = 43; RT_CV_FREE = 44; RT_CV_WAIT = 45; RT_CV_SIG = 46; RT_CV_BCAST = 47; RT_RUN_PROC = 48
+RT_TCP_LISTEN = 49; RT_TCP_CONN = 50; RT_TCP_TIMED = 51; RT_TCP_PORT = 52; RT_TCP_ACCEPT = 53
+RT_FD_NB = 54; RT_POLL = 55; RT_COUNT = 56
 
 patch_auipc_jalr(a *Asm, idx, pc, target uint, tail bool) { a.patch_auipc_pair(idx, if tail: T6 else: RA, if tail: ZERO else: RA, 0x67, pc, target) }
 add_popcnt(a *Asm) uses alloc { lp = a.pos(); done = a.b_fwd(BR_EQ, A0, ZERO); a.addi(T0, A0, -1); a.and_(A0, A0, T0); a.addi(T1, T1, 1); a.j_pos(lp); a.patch_j_here(done) }
@@ -70,16 +72,21 @@ next_live(ws const *word, n, i uint) uint uses mem { k = i + 1; while k < n && w
 pnorm(v uint, rv64 bool) uint { if rv64: v else { s int = v as i32; s as uint } }
 
 gpr_rw(w uint) (uint, uint):
- op = w & 0x7f; rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
- if op == 0x37 || op == 0x17 || op == 0x6f: return (0, ((1 as uint) << rd) & ~1)
- if op == 0x67 || op == 0x03 || op == 0x13 || op == 0x1b: return (((1 as uint) << rs1) & ~1, ((1 as uint) << rd) & ~1)
- if op == 0x63 || op == 0x23: return ((((1 as uint) << rs1) | ((1 as uint) << rs2)) & ~1, 0)
- if op == 0x33 || op == 0x3b || op == 0x2f: return ((((1 as uint) << rs1) | ((1 as uint) << rs2)) & ~1, ((1 as uint) << rd) & ~1)
- if op == 0x07 || op == 0x27: return (((1 as uint) << rs1) & ~1, 0)
+ op = w & 0x7f
+ src = (1 << ((w >> 15) & 31)) & ~1
+ dst = (1 << ((w >> 7) & 31)) & ~1
+ // OP-IMM and OP have the same register use as their W variants.
+ alu = op & ~8
+ if alu == 0x13 || op == 0x03 || op == 0x67: return (src, dst)
+ both = (src | (1 << ((w >> 20) & 31))) & ~1
+ if op in 0x23,0x63: return (both, 0)
+ if alu == 0x33 || op == 0x2f: return (both, dst)
+ if op in 0x37,0x17,0x6f: return (0, dst)
+ if op in 0x07,0x27: return (src, 0)
  if op == 0x53:
-  f7 = w >> 25
-  if f7 == 0x50 || f7 == 0x51 || f7 == 0x60 || f7 == 0x61 || f7 == 0x70 || f7 == 0x71: return (0, ((1 as uint) << rd) & ~1)
-  if f7 == 0x68 || f7 == 0x69 || f7 == 0x78 || f7 == 0x79: return (((1 as uint) << rs1) & ~1, 0)
+  f7 = (w >> 25) & ~1 // S and D use the same GPRs.
+  if f7 in 0x50,0x60,0x70: return (0, dst)
+  if f7 in 0x68,0x78: return (src, 0)
   return (0, 0)
  if op == 0x0f: return (0, 0)
  (0xffffffff, 0xffffffff)
@@ -173,228 +180,6 @@ _is_epi5(ws const *word, is_tgt, fp const *byte, n, e0 uint, rv64 bool) (bool, u
  w3 = ws[e3] as uint; if !is_mv(w3) || ((w3 >> 7) & 31) != SP || ((w3 >> 15) & 31) != T6: return (false, 0, 0, 0, 0)
  e4 = next_live(ws, n, e3); if e4 >= n || is_tgt[e4] != 0 || fp[e4] != 0 || ws[e4] != RET_W: return (false, 0, 0, 0, 0)
  (true, e1, e2, e3, e4)
-
-_dse_fp(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) bool:
- chg = false; wsz = if rv64: 8 else: 4; min_addr = 0 as int; wf_ok = true
- ld_lo int[256]; ld_hi int[256]; nld = 0
- // 1. Scan whole function for FP loads and address-taken FP lower bound
- i = 0
- while i < n:
-  if ws[i] == PDEAD { i++; continue }
-  if fp[i] != 0 { i++; continue }
-  w = ws[i] as uint; op = w & 0x7f; f3 = (w >> 12) & 7; rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
-  rm, _ = gpr_rw(w)
-  if (rm & ((1 as uint) << FP)) != 0:
-   if (op == 0x03 || op == 0x07) && rs1 == FP:
-    d = imm_i(w); nb = if f3 == 0 || f3 == 4: 1 elif f3 == 1 || f3 == 5: 2 elif f3 == 2 || f3 == 6: 4 else: 8
-    if nld < 256 { ld_lo[nld] = d; ld_hi[nld] = d + nb; nld++ } else: wf_ok = false
-   elif (op == 0x23 || op == 0x27) && ((rs1 == FP && (op == 0x27 || rs2 != FP)) || (op == 0x23 && rs1 == SP && rs2 == FP)):
-    d = imm_s(w); _ = d
-   elif op == 0x13 && f3 == 0 && rs1 == FP:
-    d = imm_i(w)
-    if rd == T6 && d == 0:
-     j = next_live(ws, n, i); k = if j < n: next_live(ws, n, j) else: n
-     wj = if j < n: ws[j] as uint else: 0; wk = if k < n: ws[k] as uint else: 0
-     wf3 = if rv64: 3 else: 2; bj = (wj >> 15) & 31
-     if !(j < n && k < n && (wj & 0x7f) == 0x03 && ((wj >> 12) & 7) == wf3 && ((wj >> 7) & 31) == FP && (bj == T6 || bj == FP) && is_mv(wk) && ((wk >> 7) & 31) == SP && ((wk >> 15) & 31) == T6): wf_ok = false
-    elif d < min_addr: min_addr = d
-   else: wf_ok = false
-  i++
- // Kill unread FP temp-slot stores strictly below all address-taken objects
- if wf_ok:
-  prot = if rv64: 0 - ((wsz * 2) as int) else: -56
-  lim = if min_addr < prot: min_addr else: prot
-  for k..n:
-   if ws[k] == PDEAD || fp[k] != 0: continue
-   w = ws[k] as uint; op = w & 0x7f; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
-   if (op == 0x23 || op == 0x27) && rs1 == FP:
-    d = imm_s(w); nb = if f3 == 0: 1 elif f3 == 1: 2 elif f3 == 2: 4 else: 8
-    if d + nb <= lim:
-     used = false
-     for m..nld { if ld_lo[m] < d + nb && d < ld_hi[m] { used = true; break } }
-     if !used { ws[k] = PDEAD; chg = true }
- // 2. Intra-block overwritten FP store elimination
- for k..n:
-  if ws[k] == PDEAD || fp[k] != 0: continue
-  w = ws[k] as uint; op = w & 0x7f; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
-  if !((op == 0x23 || op == 0x27) && rs1 == FP): continue
-  d = imm_s(w); nb = if f3 == 0: 1 elif f3 == 1: 2 elif f3 == 2: 4 else: 8
-  j = k + 1; steps = 0
-  while j < n && steps < 64:
-   if is_tgt[j] != 0: break
-   if ws[j] == PDEAD { j++; continue }
-   if fp[j] != 0: break
-   wj = ws[j] as uint; opj = wj & 0x7f; f3j = (wj >> 12) & 7; rs1j = (wj >> 15) & 31
-   if opj == 0x6f || opj == 0x67 || opj == 0x63 || opj == 0x73 || opj == 0x2f || opj == 0x0f: break
-   if opj == 0x03 || opj == 0x07:
-    if rs1j == FP { dj = imm_i(wj); nbj = if f3j == 0 || f3j == 4: 1 elif f3j == 1 || f3j == 5: 2 elif f3j == 2 || f3j == 6: 4 else: 8; if dj < d + nb && d < dj + nbj: break }
-    elif !wf_ok || d + nb > min_addr: break
-   elif opj == 0x23 || opj == 0x27:
-    if rs1j == FP { dj = imm_s(wj); nbj = if f3j == 0: 1 elif f3j == 1: 2 elif f3j == 2: 4 else: 8; if dj <= d && dj + nbj >= d + nb { ws[k] = PDEAD; chg = true; break } }
-   _, wmj = gpr_rw(wj); if (wmj & ((1 as uint) << FP)) != 0: break
-   j++; steps++
- chg
-
-lvn_step(w, val uint, rv64 bool) (bool, uint):
- op = w & 0x7f; f3 = (w >> 12) & 7
- if op == 0x13:
-  im = imm_i(w)
-  if f3 == 0: return (true, pnorm(val + (im as uint), rv64))
-  if f3 == 1: return (true, pnorm(val << ((w >> 20) & (if rv64: 63 else: 31)), rv64))
-  if f3 == 4: return (true, pnorm(val ^ (im as uint), rv64))
-  if f3 == 5:
-   sh = (w >> 20) & (if rv64: 63 else: 31)
-   if (w >> 30) != 0: return (true, pnorm(((val as int) >> (sh as int)) as uint, rv64))
-   return (true, pnorm((if rv64: val else: val & 0xffffffff) >> sh, rv64))
-  if f3 == 6: return (true, pnorm(val | (im as uint), rv64))
-  if f3 == 7: return (true, pnorm(val & (im as uint), rv64))
- if rv64 && op == 0x1b && f3 == 0:
-  s int = ((val + (imm_i(w) as uint)) as i32); return (true, s as uint)
- (false, 0)
-
-_lvn_clr(ck *bool, cp *uint, aek *byte) { for r in 1..32 { ck[r] = false; cp[r] = 0; aek[r] = 0 } }
-_lvn_inv(cp *uint, aek *byte, aeb, aex const *uint, rd uint) { for r in 1..32 { if r != rd && cp[r] == rd { cp[r] = 0 }; if r != rd && aek[r] != 0 && (aeb[r] == rd || aex[r] == rd) { aek[r] = 0 } } }
-
-_lvn_pass(ws *word, is_tgt, fp const *byte, n uint, rv64 bool, fn_u *uint) bool:
- chg = false; ck bool[32]; cv uint[32]; cp uint[32]; aek byte[32]; aeb uint[32]; aex uint[32]; aei uint[32]
- ck[0] = true; cv[0] = 0; wbits = if rv64: 64 else: 32; i = 0
- while i < n:
-  if is_tgt[i] != 0: _lvn_clr(&ck[0], &cp[0], &aek[0])
-  if ws[i] == PDEAD { i++; continue }
-  if fp[i] != 0:
-   if fp[i] >= 32 { rd = (fp[i] as uint) - 32; ck[rd] = false; cp[rd] = 0; aek[rd] = 0; _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd) }
-   else { _lvn_clr(&ck[0], &cp[0], &aek[0]) }
-   i++; continue
-  w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
-  if op == 0x6f || op == 0x67 || op == 0x73 || op == 0x2f || op == 0x0f { _lvn_clr(&ck[0], &cp[0], &aek[0]); i++; continue }
-  // 1. Copy propagation on source operands
-  if (op in 0x13,0x1b,0x33,0x3b,0x03,0x23,0x07,0x27,0x63) || (op == 0x53 && ((w >> 25) in 0x68,0x69,0x78,0x79)):
-   nw = w; has2 = op in 0x33,0x3b,0x23,0x63
-   if rs1 != 0 && cp[rs1] != 0 && cp[rs1] != rs1 { nw = (nw & ~(31 << 15)) | (cp[rs1] << 15); rs1 = cp[rs1] }
-   if has2 && rs2 != 0 && cp[rs2] != 0 && cp[rs2] != rs2 { nw = (nw & ~(31 << 20)) | (cp[rs2] << 20); rs2 = cp[rs2] }
-   if nw != w { ws[i] = nw as word; w = nw; chg = true }
-  if op == 0x63 { _lvn_clr(&ck[0], &cp[0], &aek[0]); i++; continue }
-  if is_mv(w) && rd == rs1 { ws[i] = PDEAD; chg = true; i++; continue }
-  // 2. 2-instruction address CSE: (slli rd, rx, sh; add rd, base, rd) or (lui rd, hi; add rd, base, rd)
-  if ((op == 0x13 && f3 == 1 && rd != 0 && rd != rs1) || (op == 0x37 && rd != 0)):
-   j = next_live(ws, n, i)
-   if j < n && is_tgt[j] == 0 && fp[j] == 0:
-    wj = ws[j] as uint
-    if (wj & 0x7f) == 0x33 && ((wj >> 12) & 7) == 0 && (wj >> 25) == 0 && ((wj >> 7) & 31) == rd:
-     s1 = (wj >> 15) & 31; s2 = (wj >> 20) & 31
-     base = if s1 == rd: s2 elif s2 == rd: s1 else: 0
-     if base != 0 && base != rd:
-      nk byte = if op == 0x37: 2 else: 1; nx = if op == 0x37: 0 else: rs1; ni = if op == 0x37: (w & 0xfffff000) else: ((w >> 20) & 63)
-      if aek[rd] == nk && aeb[rd] == base && aex[rd] == nx && aei[rd] == ni { ws[i] = PDEAD; ws[j] = PDEAD; chg = true; i = j + 1; continue }
-      hr = 0; for r in 1..32 { if r != rd && aek[r] == nk && aeb[r] == base && aex[r] == nx && aei[r] == ni { hr = r; break } }
-      if hr != 0 { ws[i] = enc_i(0x13, rd, 0, hr, 0) as word; ws[j] = PDEAD; chg = true; cp[rd] = hr } else { cp[rd] = 0 }
-      ck[rd] = false; aek[rd] = nk; aeb[rd] = base; aex[rd] = nx; aei[rd] = ni; _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd)
-      i = j + 1; continue
-  // 3. Constant materialization chain recognition & dedup / shift-derivation / intra-block preservation
-  if rd != 0 && (op == 0x37 || (op == 0x13 && f3 == 0 && rs1 == 0)):
-   prev_ok = ck[rd]; prev_v = cv[rd]
-   c = if op == 0x37: pnorm(w & 0xfffff000, rv64) else: pnorm(imm_i(w) as uint, rv64)
-   end = i; clen = 1; k = next_live(ws, n, i)
-   while k < n && is_tgt[k] == 0 && fp[k] == 0:
-    wk = ws[k] as uint; if ((wk >> 7) & 31) != rd || ((wk >> 15) & 31) != rd: break
-    sok, nv = lvn_step(wk, c, rv64); if !sok: break
-    c = nv; end = k; clen++; k = next_live(ws, n, k)
-   if prev_ok && prev_v == c { p = i; while p <= end { ws[p] = PDEAD; p++ }; chg = true; i = end + 1; continue }
-   if clen >= 2:
-    eq_r = 0; sh_r = 0; sh_k = 0
-    for r in 1..32:
-     ok_r = if r == rd: prev_ok else: ck[r]; vr = if r == rd: prev_v else: cv[r]
-     if !ok_r: continue
-     if r != rd && vr == c { eq_r = r; break }
-     if sh_r == 0 && vr != 0 && c != 0 && ctz(c) > ctz(vr):
-      sk = ctz(c) - ctz(vr); if sk < wbits && pnorm(vr << sk, rv64) == c { sh_r = r; sh_k = sk }
-    if eq_r != 0 { ws[i] = enc_i(0x13, rd, 0, eq_r, 0) as word; p = i + 1; while p <= end { ws[p] = PDEAD; p++ }; chg = true }
-    elif sh_r != 0 { ws[i] = enc_i(0x13, rd, 1, sh_r, sh_k as int) as word; p = i + 1; while p <= end { ws[p] = PDEAD; p++ }; chg = true }
-    elif fits12(c as int) { ws[i] = enc_i(0x13, rd, 0, 0, c as int) as word; p = i + 1; while p <= end { ws[p] = PDEAD; p++ }; chg = true }
-    elif clen >= 4 && (rd == T0 || rd == T1):
-     fr = if (*fn_u & (1 << T2)) == 0: T2 elif (*fn_u & (1 << T3)) == 0: T3 elif (*fn_u & (1 << T5)) == 0: T5 else: 0
-     if fr != 0:
-      q = next_live(ws, n, end); redef = 0; rd_b = (1 as uint) << rd; steps = 0; match_c = false
-      while q < n && steps < 48 && is_tgt[q] == 0 && fp[q] == 0:
-       wq = ws[q] as uint; opq = wq & 0x7f; if opq == 0x6f || opq == 0x67 || opq == 0x63 || opq == 0x73 || opq == 0x2f || opq == 0x0f: break
-       if redef == 0:
-        rmq, wmq = gpr_rw(wq)
-        if (rmq & rd_b) != 0 && !rew_gpr_src(wq, rd, rd).0: break
-        if (wmq & rd_b) != 0: redef = if (rmq & rd_b) != 0: q + 1 else: q
-       elif opq == 0x37 || (opq == 0x13 && ((wq >> 12) & 7) == 0 && ((wq >> 15) & 31) == 0):
-        rdq = (wq >> 7) & 31
-        if rdq != 0:
-         c2 = if opq == 0x37: pnorm(wq & 0xfffff000, rv64) else: pnorm(imm_i(wq) as uint, rv64); cl2 = 1; q2 = next_live(ws, n, q)
-         while q2 < n && is_tgt[q2] == 0 && fp[q2] == 0 { wk2 = ws[q2] as uint; if ((wk2 >> 7) & 31) != rdq || ((wk2 >> 15) & 31) != rdq: break; sok2, nv2 = lvn_step(wk2, c2, rv64); if !sok2: break; c2 = nv2; cl2++; q2 = next_live(ws, n, q2) }
-         if cl2 >= 4 && (c2 == c || (c != 0 && c2 != 0 && ctz(c2) > ctz(c) && ctz(c2) - ctz(c) < wbits && pnorm(c << (ctz(c2) - ctz(c)), rv64) == c2)) { match_c = true; break }
-       q = next_live(ws, n, q); steps++
-      if match_c && redef != 0:
-       ws[i] = (((ws[i] as uint) & ~(31 << 7)) | (fr << 7)) as word
-       p = i + 1; while p <= end { if ws[p] != PDEAD { wp_ = ws[p] as uint; ws[p] = ((wp_ & ~((31 << 7) | (31 << 15))) | (fr << 7) | (fr << 15)) as word }; p++ }
-       lp_rew_range(ws, fp, end + 1, redef, rd, fr)
-       *fn_u |= (1 as uint) << fr; ck[fr] = true; cv[fr] = c; cp[fr] = 0; aek[fr] = 0; chg = true; i = end + 1; continue
-   ck[rd] = true; cv[rd] = c; cp[rd] = 0; aek[rd] = 0; _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd)
-   i = end + 1; continue
-  // 4. Single-instruction constant fold (I-type & R-type)
-  if rd != 0 && (op == 0x13 || op == 0x1b) && ck[rs1]:
-   sok, nv = lvn_step(w, cv[rs1], rv64)
-   if sok:
-    if ck[rd] && cv[rd] == nv { ws[i] = PDEAD; chg = true; i++; continue }
-    if fits12(nv as int) { ws[i] = enc_i(0x13, rd, 0, 0, nv as int) as word; chg = true }
-    ck[rd] = true; cv[rd] = nv; cp[rd] = 0; aek[rd] = 0; _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd); i++; continue
-  if rd != 0 && op == 0x33 && ((w >> 25) == 0 || (w >> 25) == 0x20) && ck[rs1] && ck[rs2]:
-   va = cv[rs1]; vb = cv[rs2]; f7 = w >> 25; okf = true; nv = 0
-   if f3 == 0 && f7 == 0: nv = pnorm(va + vb, rv64)
-   elif f3 == 0 && f7 == 0x20: nv = pnorm(va - vb, rv64)
-   elif f3 == 4 && f7 == 0: nv = pnorm(va ^ vb, rv64)
-   elif f3 == 6 && f7 == 0: nv = pnorm(va | vb, rv64)
-   elif f3 == 7 && f7 == 0: nv = pnorm(va & vb, rv64)
-   else: okf = false
-   if okf:
-    if ck[rd] && cv[rd] == nv { ws[i] = PDEAD; chg = true; i++; continue }
-    if fits12(nv as int) { ws[i] = enc_i(0x13, rd, 0, 0, nv as int) as word; chg = true }
-    ck[rd] = true; cv[rd] = nv; cp[rd] = 0; aek[rd] = 0; _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd); i++; continue
-  // 5. General state update
-  _, wm = gpr_rw(w)
-  if is_mv(w) && rd != 0 && rs1 != 0 && rd != FP && rd != SP:
-   ck[rd] = ck[rs1]; cv[rd] = cv[rs1]; cp[rd] = rs1; aek[rd] = aek[rs1]; aeb[rd] = aeb[rs1]; aex[rd] = aex[rs1]; aei[rd] = aei[rs1]
-   _lvn_inv(&cp[0], &aek[0], &aeb[0], &aex[0], rd)
-  elif wm != 0:
-   for r in 1..32 { if (wm & ((1 as uint) << r)) != 0 { ck[r] = false; cp[r] = 0; aek[r] = 0 } }
-   for r in 1..32 { if cp[r] != 0 && (wm & ((1 as uint) << cp[r])) != 0 { cp[r] = 0 }; if aek[r] != 0 && (wm & (((1 as uint) << aeb[r]) | ((1 as uint) << aex[r]))) != 0 { aek[r] = 0 } }
-  i++
- chg
-
-_dce_pass(ws *word, fp const *byte, n uint) bool:
- chg = false; fn_rd uint = 0
- tmp_mask uint = (1 << T0) | (1 << T1) | (1 << T2) | (1 << T3) | (1 << T4) | (1 << T5) | (1 << T6)
- ret_dead uint = tmp_mask | (1 << A3) | (1 << A4) | (1 << A5) | (1 << A6) | (1 << A7)
- for k..n { if ws[k] != PDEAD && fp[k] == 0 { rm, _ = gpr_rw(ws[k] as uint); fn_rd |= rm } }
- all_live uint = 0xffffffff & ~(tmp_mask & ~fn_rd); live = all_live
- i = n
- while i > 0:
-  i--
-  if ws[i] == PDEAD: continue
-  if fp[i] != 0:
-   if fp[i] >= 32: live &= ~((1 as uint) << ((fp[i] as uint) - 32))
-   else: live = all_live & ~tmp_mask
-   continue
-  w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31
-  if w == (RET_W as uint) { live = all_live & ~ret_dead; continue }
-  if op == 0x6f { if rd == RA: live = all_live & ~tmp_mask else: live = all_live; continue }
-  if op == 0x63 { rm, _ = gpr_rw(w); live = all_live | rm; continue }
-  if op == 0x67 || op == 0x73 || op == 0x2f || op == 0x0f { live = all_live; continue }
-  if ((op in 0x13,0x1b,0x33,0x3b,0x37) || (op == 0x03 && ((w >> 15) & 31) == FP)) && rd != 0 && (live & ((1 as uint) << rd)) == 0:
-   ws[i] = PDEAD; chg = true; continue
-  rm, wm = gpr_rw(w); live = (live & ~wm) | rm
- chg
-
-/// Combined DSE + LVN + backward DCE pass invoked by `rv_peep.opt_fn`.
-peep_lvn_dse(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) bool uses mem:
- fn_u uint = 0
- for k..n { if ws[k] != PDEAD { if fp[k] >= 32 { fn_u |= (1 as uint) << ((fp[k] as uint) - 32) } elif fp[k] == 0 { rm, wm = gpr_rw(ws[k] as uint); fn_u |= rm | wm } } }
- c1 = _dse_fp(ws, is_tgt, fp, n, rv64); c2 = _lvn_pass(ws, is_tgt, fp, n, rv64, &fn_u); c3 = _dce_pass(ws, fp, n)
- c1 || c2 || c3
 
 /// Exact CFG-reachability deadness check for `reg` starting at `from`.
 reg_dead_cfg(ws const *word, tgt const *uint, fp const *byte, vis *byte, n, from, reg uint) bool uses mem:

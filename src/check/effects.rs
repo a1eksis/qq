@@ -1,13 +1,13 @@
-//! Keep type-dependent cleanup effects separate until declarations have been checked.
+//! Generic calls forward effects determined by their concrete type arguments.
 use super::call::CallSite;
 use super::collect::Checker;
 use super::fx::FnCtx;
 use super::{Effects, Expr, FnId, Span, Ty};
 
 // Keep a literal call distinct from a second call that forwards a borrowed value.
-// Both have ordinary effects. Only Drop contributes type-dependent cleanup.
+// Drops and calls on a supplied closure can carry type-dependent effects.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum EdgeKind { Call, Drop, LiteralStr }
+pub(super) enum EdgeKind { Call, TypeDependent, LiteralStr }
 
 impl Checker<'_> {
     pub(super) fn record_call(&mut self, ctx: &FnCtx, fid: FnId) {
@@ -28,7 +28,7 @@ impl Checker<'_> {
         if ctx.report && let Some(msg) = self.invalid_close(fid) {
             self.diags.error("E116", span, msg);
         }
-        self.apply_call(ctx, fid, if generic_drop { EdgeKind::Drop } else { EdgeKind::Call });
+        self.apply_call(ctx, fid, if generic_drop { EdgeKind::TypeDependent } else { EdgeKind::Call });
     }
 
     pub(super) fn apply_site_call(&mut self, ctx: &mut FnCtx, fid: FnId, call: &CallSite<'_>) {
@@ -37,7 +37,33 @@ impl Checker<'_> {
             && f.params[0].1 == self.types.str_ && f.recv.is_none() && f.recv_enum.is_none()
             && matches!(call.arena.get_expr(call.args[0].value).0, Expr::Str(_))
             && !self.fn_captures.contains_key(&fid);
-        self.apply_call(ctx, fid, if literal { EdgeKind::LiteralStr } else { EdgeKind::Call });
+        let kind = if literal { EdgeKind::LiteralStr }
+            else if !ctx.type_subst.is_empty() && self.is_owned_invoke(fid)
+                && ctx.type_subst.values().any(|&t| matches!(*self.types.get(t), Ty::Struct(s) if Some(s) == f.recv))
+            { EdgeKind::TypeDependent }
+            else { EdgeKind::Call };
+        self.apply_call(ctx, fid, kind);
+        if let Some(vty) = self.map_entry_val(fid) && self.ty_has_no_empty(ctx.module, vty, &mut Vec::new()) {
+            ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+        }
+    }
+
+    // A locally supplied callback pays only for its own invocations, never for
+    // independent cleanup or another callback passed to the same adapter.
+    fn forwarded_effects(&self, caller: Option<FnId>, callee: usize) -> Effects {
+        let Some(mut effects) = self.type_only.get(&callee).copied() else { return Effects::EMPTY };
+        if self.owned.invoked.is_empty() { return effects; }
+        let Some(args) = self.fn_type_subst.get(&FnId(callee as u32)) else { return effects };
+        let inputs = caller.and_then(|id| self.fn_type_subst.get(&id));
+        for &ty in args.values() {
+            if let Ty::Struct(s) = *self.types.get(ty)
+                && let Some(mask) = self.owned.invoked.get(&(callee, s))
+                && !inputs.is_some_and(|ts| ts.values().any(|&t| t == ty))
+            {
+                effects = effects.diff(*mask);
+            }
+        }
+        effects
     }
 
     pub(super) fn apply_call(&mut self, ctx: &mut FnCtx, fid: FnId, kind: EdgeKind) {
@@ -45,8 +71,8 @@ impl Checker<'_> {
         let ci = fid.0 as usize;
         let all = self.fns[ci].effective_effects();
         if !ctx.type_subst.is_empty() && !ctx.in_probe {
-            let derived = if kind == EdgeKind::Drop { all } else { self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY) };
-            ctx.drop_effects = ctx.drop_effects.union(if ctx.in_trust { derived.diff(Effects::MEM) } else { derived });
+            let derived = if kind == EdgeKind::TypeDependent { all } else { self.forwarded_effects(ctx.fn_id, ci) };
+            ctx.type_effects = ctx.type_effects.union(if ctx.in_trust { derived.diff(Effects::MEM) } else { derived });
             ctx.used_effects = ctx.used_effects.union(all.diff(derived));
         } else {
             ctx.used_effects = ctx.used_effects.union(all);
@@ -58,34 +84,41 @@ impl Checker<'_> {
         let f = &mut self.fns[fi];
         f.inferred_effects = plain.union(derived);
         let only = derived.diff(plain).diff(f.declared_effects);
-        if !only.is_empty() { self.drop_only.insert(fi, only); }
-        else if !self.drop_only.is_empty() { self.drop_only.remove(&fi); }
+        if !only.is_empty() { self.type_only.insert(fi, only); }
+        else if !self.type_only.is_empty() { self.type_only.remove(&fi); }
     }
 
     pub(super) fn propagate_effects(&mut self) {
         // Reuse the now drained type inference queue flags. An edge wakes
-        // its caller even if only the drop-only classification changed.
+        // its caller even if only the type-dependent classification changed.
         self.dirty.fill(true);
         let mut pending = (0..self.fns.len()).collect::<std::collections::VecDeque<_>>();
         while let Some(fi) = pending.pop_front() {
             self.dirty[fi] = false;
-            let edges = &self.eff_callees[fi];
-            if edges.is_empty() { continue; }
+            if self.eff_callees[fi].is_empty() { continue; }
             let prev = self.fns[fi].inferred_effects;
-            let auto = self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY);
+            let auto = self.type_only.get(&fi).copied().unwrap_or(Effects::EMPTY);
             let mono = self.fn_type_subst.contains_key(&FnId(fi as u32));
             let (mut all, mut plain) = (prev, prev.diff(auto));
-            for &(ci, trusted, kind) in edges {
+            let mut changed = false;
+            for i in 0..self.eff_callees[fi].len() {
+                let (ci, trusted, kind) = self.eff_callees[fi][i];
                 let mut ef = self.fns[ci].effective_effects();
                 if trusted { ef = ef.diff(Effects::MEM); }
                 all = all.union(ef);
-                if mono && kind != EdgeKind::Drop {
-                    plain = plain.union(ef.diff(self.drop_only.get(&ci).copied().unwrap_or(Effects::EMPTY)));
+                if !mono || ef.is_empty() { continue; }
+                let direct = kind == EdgeKind::TypeDependent;
+                let derived = if direct { ef } else {
+                    Effects(ef.0 & self.forwarded_effects(Some(FnId(fi as u32)), ci).0)
+                };
+                plain = plain.union(ef.diff(derived));
+                if !derived.is_empty() {
+                    changed |= self.note_invocations(fi, ci, derived, direct);
                 }
             }
             let only = if mono { all.diff(plain).diff(self.fns[fi].declared_effects) } else { auto };
-            if all == prev && only == auto { continue; }
-            if only != auto { self.drop_only.insert(fi, only); }
+            if !changed && all == prev && only == auto { continue; }
+            if only != auto { self.type_only.insert(fi, only); }
             self.fns[fi].inferred_effects = all;
             self.queue_callers(fi, &mut pending);
         }
@@ -104,7 +137,7 @@ impl Checker<'_> {
         let limits = self.lambda_fns.values().copied().filter(|(id, mask)| {
             !mask.is_empty() && !self.closure_bounds.redirected.contains(id)
         }).collect();
-        let used = |fi: usize| self.fns[fi].inferred_effects.diff(self.drop_only.get(&fi).copied().unwrap_or(Effects::EMPTY));
+        let used = |fi: usize| self.fns[fi].inferred_effects.diff(self.type_only.get(&fi).copied().unwrap_or(Effects::EMPTY));
         let (uses, bad) = self.closure_bounds.resolve(&self.fns, &self.types, limits, used);
         for sid in bad {
             self.diags.error("E116", arena.get_stmt(sid).1, "incompatible branch types: closure effects differ");
@@ -128,8 +161,16 @@ impl Checker<'_> {
             let missing = Effects(used(fi).diff(f.declared_effects).0 & Effects::ENFORCED.0);
             if !missing.is_empty() {
                 let effects = missing.format();
-                let hint = if missing.0 & Effects::MEM.0 != 0 && self.stmts_mutate_vec_buf_len(arena, *mi, body) { " (use .truncate() or .clear())" } else { "" };
-                let msg = format!("function '{}' performs undeclared effect(s): {effects}{hint}", f.display_name(&self.types));
+                let needs_mem = missing.0 & Effects::MEM.0 != 0;
+                let hint = if needs_mem && self.stmts_mutate_vec_buf_len(arena, *mi, body) { " (use .truncate() or .clear())" } else { "" };
+                let name = f.display_name(&self.types);
+                let suffix = f.name.find('$').map_or("", |i| &f.name[i..]);
+                let name = name.strip_suffix(suffix).unwrap_or(&name);
+                let msg = format!("function '{name}' performs undeclared effect(s): {effects}{hint}");
+                if needs_mem {
+                    self.diags.error("E105", f.span, msg);
+                    continue;
+                }
                 let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();
                 let prefix = if start == at { " uses " } else { " " };
                 super::sigs::emit_insert(self.sm, self.diags, "E105", f.span, msg, at, &format!("{prefix}{effects}"));

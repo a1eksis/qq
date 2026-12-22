@@ -1,6 +1,154 @@
 /// Numeric literal inference and operand compatibility.
 import ast.*; import chk.*; import tys.*; import cexpr.*
 
+// A typed operand provides context first, then a float, then compound int/neg/pos literals.
+POS=0
+NEG=1
+INT_EXPR=2
+FLOAT=3
+FIXED=4
+
+_non_num(ctx *Ctx, id uint) bool: ctx.exprs[id].kind in EK_NONE,EK_DOTIDENT
+
+_rank_d(fc *FnCtx, id, d uint) uint uses alloc mem io:
+ if d > 32: return FIXED
+ ctx = fc.sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k in EK_INT,EK_NONE,EK_DOTIDENT: return POS
+ if k == EK_FLOAT: return FLOAT
+ if k == EK_UNARY && ex.a == UO_NEG:
+  if _non_num(ctx, ex.b): return FIXED
+  r = _rank_d(fc, ex.b, d + 1)
+  return if r == POS: NEG else: r
+ if k == EK_BINARY && (ex.a in BO_ADD,BO_SUB,BO_MUL,BO_DIV):
+  if _non_num(ctx, ex.b) || _non_num(ctx, ex.c): return FIXED
+  lr = _rank_d(fc, ex.b, d + 1); if lr == FIXED: return FIXED
+  rr = _rank_d(fc, ex.c, d + 1); if rr == FIXED: return FIXED
+  return if lr == FLOAT || rr == FLOAT: FLOAT else: INT_EXPR
+ if k == EK_IF:
+  ifd = ctx.ifs[ex.a]
+  if ifd.has_bind || ifd.eb_n == 0: return FIXED
+  for i..ifd.el_n: if ctx.elifs[ifd.el_s + i].has_bind: return FIXED
+  has_fl = false
+  n_br = ifd.el_n + 2
+  for bi..n_br:
+   bs = if bi == 0: ifd.th_s elif bi <= ifd.el_n: ctx.elifs[ifd.el_s + bi - 1].b_s else: ifd.eb_s
+   bn = if bi == 0: ifd.th_n elif bi <= ifd.el_n: ctx.elifs[ifd.el_s + bi - 1].b_n else: ifd.eb_n
+   if bn != 1: return FIXED
+   st = ctx.stmts[ctx.ids[bs]]
+   if st.kind != SK_EXPR || _non_num(ctx, st.a): return FIXED
+   br = _rank_d(fc, st.a, d + 1)
+   if br == FIXED: return FIXED
+   if br == FLOAT: has_fl = true
+  return if has_fl: FLOAT else: INT_EXPR
+ if k != EK_IDENT && k != EK_FIELD: return FIXED
+ cid = consts.untyped_id(fc, id)
+ if cid == NO: FIXED elif fc.sm.consts[cid].is_float: FLOAT elif fc.sm.consts[cid].is_neg: NEG else: POS
+
+rank(fc *FnCtx, id uint) uint uses alloc mem io: _rank_d(fc, id, 0)
+
+best_array_elem(fc *FnCtx, a_s, a_n uint) uint uses alloc mem io:
+ ctx = fc.sm.ctx; best = 0; br = rank(fc, ctx.ids[a_s])
+ for i in 1..a_n:
+  if br == FIXED: break
+  r = rank(fc, ctx.ids[a_s + i])
+  if r > br { br = r; best = i }
+ best
+
+peer_exp(fc *FnCtx, id, seed uint) uint uses alloc mem io:
+ sm = fc.sm
+ if sm.is_float(seed): return seed
+ r = rank(fc, id)
+ if r == INT_EXPR: return NO
+ if r <= NEG && sm.is_int(seed):
+  e = sm.ctx.exprs[id]; neg = e.kind == EK_UNARY && e.a == UO_NEG
+  lit = if neg: e.b else: id; le = sm.ctx.exprs[lit]; ok = false; mag = 0; ovf = false
+  if le.kind == EK_INT { mag = le.ival; ok = true }
+  elif le.kind == EK_IDENT || le.kind == EK_FIELD:
+   cid = consts.untyped_id(fc, lit)
+   if cid != NO && !sm.consts[cid].is_float { c = sm.consts[cid]; mag = c.mag; neg = neg != c.is_neg; ovf = c.ovf; ok = true }
+  if ok:
+   if mag == 0: neg = false
+   t = sm.tys[seed]
+   if !consts.exact_fits(mag, neg, ovf, t.a, t.flag):
+    wide = if neg || (t.flag && !ovf && mag < (1 << 63)): T_I64 else: T_U64
+    if sm.can_widen(seed, wide): return NO
+ seed
+
+block_rank(fc *FnCtx, bs, bn uint, has_bind bool) ?uint uses alloc mem io:
+ if safety_util.block_exits(fc.sm, bs, bn): return none
+ if !has_bind && bn == 1:
+  st = fc.sm.ctx.stmts[fc.sm.ctx.ids[bs]]
+  if st.kind == SK_EXPR: return rank(fc, st.a)
+ FIXED
+
+arm_exp_block(fc *FnCtx, bs, bn uint, has_bind bool, seed uint) uint uses alloc mem io:
+ if !has_bind && bn == 1:
+  st = fc.sm.ctx.stmts[fc.sm.ctx.ids[bs]]
+  if st.kind == SK_EXPR: return peer_exp(fc, st.a, seed)
+ seed
+
+best_if(fc *FnCtx, d IfData) uint uses alloc mem io:
+ br = block_rank(fc, d.th_s, d.th_n, d.has_bind) else return 0
+ if br == FIXED: return 0
+ best = 0
+ for i..d.el_n:
+  el = fc.sm.ctx.elifs[d.el_s + i]
+  if r = block_rank(fc, el.b_s, el.b_n, el.has_bind):
+   if r > br { br = r; best = i + 1; if br == FIXED: return best }
+ if r = block_rank(fc, d.eb_s, d.eb_n, false):
+  if r > br: return d.el_n + 1
+ best
+
+best_match_arm(fc *FnCtx, a_s, a_n uint) uint uses alloc mem io:
+ ar0 = fc.sm.ctx.arms[a_s]
+ br = block_rank(fc, ar0.b_s, ar0.b_n, arm_binds(fc.sm.ctx, ar0)) else return 0
+ if br == FIXED: return 0
+ best = 0
+ for i in 1..a_n:
+  ar = fc.sm.ctx.arms[a_s + i]
+  if r = block_rank(fc, ar.b_s, ar.b_n, arm_binds(fc.sm.ctx, ar)):
+   if r > br { br = r; best = i; if br == FIXED: break }
+ best
+
+check_if_ranked(fc *FnCtx, id, ct, best uint, rc, sv bool) uint uses alloc mem io:
+ d = fc.sm.ctx.ifs[id]
+ use ects = vec.with_cap<uint>(d.el_n)
+ for i..d.el_n { el = fc.sm.ctx.elifs[d.el_s + i]; ects.push(safety_util.check_cond(fc, el.cond, el.bind)) }
+ fc.push_scope()
+ b_s = if best <= d.el_n: fc.sm.ctx.elifs[d.el_s + best - 1].b_s else: d.eb_s
+ b_n = if best <= d.el_n: fc.sm.ctx.elifs[d.el_s + best - 1].b_n else: d.eb_n
+ if best <= d.el_n:
+  eid = d.el_s + best - 1; el = fc.sm.ctx.elifs[eid]
+  if el.has_bind { bt = fc.sm.unwrap_opt(ects[best - 1]); vid = fc.define(el.bind, bt); fc.sm.elif_var[eid] = vid; fc.sm.elif_ty[eid] = bt }
+ bt0 = check_block(fc, b_s, b_n, NO); res = safety_chk.arm_init(fc.sm, bt0, b_s, b_n); fc.pop_scope()
+ seed = if res.ty != T_VOID && res.ty != T_ERR: res.ty else: NO
+ fc.push_scope()
+ if d.has_bind { bt = fc.sm.unwrap_opt(ct); vid = fc.define(d.bind, bt); fc.sm.if_var[id] = vid; fc.sm.if_ty[id] = bt }
+ texp = if seed != NO: arm_exp_block(fc, d.th_s, d.th_n, d.has_bind, seed) else: NO
+ th = check_block(fc, d.th_s, d.th_n, texp); fc.pop_scope()
+ bcex = fc.sm.ctx.exprs[if best <= d.el_n: fc.sm.ctx.elifs[d.el_s + best - 1].cond else: d.cond]
+ res = safety_chk.unify_arm(fc, res, th, d.th_s, d.th_n, rc, sv, bcex.file, bcex.line, bcex.col)
+ for i..d.el_n:
+  if i + 1 == best: continue
+  eid = d.el_s + i; el = fc.sm.ctx.elifs[eid]; fc.push_scope()
+  if el.has_bind { bt = fc.sm.unwrap_opt(ects[i]); vid = fc.define(el.bind, bt); fc.sm.elif_var[eid] = vid; fc.sm.elif_ty[eid] = bt }
+  eexp = if seed != NO: arm_exp_block(fc, el.b_s, el.b_n, el.has_bind, seed) else: NO
+  et = check_block(fc, el.b_s, el.b_n, eexp); fc.pop_scope()
+  cex = fc.sm.ctx.exprs[el.cond]; res = safety_chk.unify_arm(fc, res, et, el.b_s, el.b_n, rc, sv, cex.file, cex.line, cex.col)
+ if best <= d.el_n:
+  fc.push_scope()
+  eexp = if seed != NO: arm_exp_block(fc, d.eb_s, d.eb_n, false, seed) else: NO
+  ebt = check_block(fc, d.eb_s, d.eb_n, eexp); fc.pop_scope()
+  cex0 = fc.sm.ctx.exprs[d.cond]; res = safety_chk.unify_arm(fc, res, ebt, d.eb_s, d.eb_n, rc, sv, cex0.file, cex0.line, cex0.col)
+ res.ty
+
+arm_binds(ctx *Ctx, ar MatchArm) bool:
+ for j..ar.p_n:
+  pt = ctx.pats[ar.p_s + j]
+  if pt.kind == PK_VAR:
+   for k..pt.b_n: if ctx.strs[pt.b_s + k] != "_": return true
+ false
+
 check_bound(fc *FnCtx, id uint, what str) uses alloc mem io:
  ctx = fc.sm.ctx; before = ctx.errs
  ty = check_expr(fc, id, T_U64)
@@ -39,11 +187,12 @@ integer(fc *FnCtx,id,ein,site uint) uint uses io alloc mem:
  sm.einfo[id].ty=ty
  ty
 
+_integer_max(t Ty) uint: 0xffff_ffff_ffff_ffff>>(64-t.a+(t.flag as uint))
+
 _number(sm const *Sema,id uint) ?uint:
  e=sm.ctx.exprs[id]; info=sm.einfo[id]
  v=if e.kind==EK_INT || e.kind==EK_CHAR: e.ival elif info.rk==RK_CONST: info.r1 else: return none
- t=sm.tys[info.ty]
- if v<=0xffff_ffff_ffff_ffff>>(64-t.a+(t.flag as uint)): v else: none
+ if v<=_integer_max(sm.tys[info.ty]): v else: none
 
 _bounded_index(fc const *FnCtx,id uint) bool:
  if fc.sm.einfo[id].rk!=RK_LOCAL: return false
@@ -71,24 +220,45 @@ fits_index(fc const *FnCtx,id uint) bool:
   return _bounded_index(fc,e.c) && _nonnegative_int(fc,e.b)
  _bounded_index(fc,id)
 
-// Prove a bound only at the value's destination. Subexpressions keep their width.
-fits_result(sm *Sema, id, fr, to uint) bool:
+// Bound each operation at its own width. Unknown signed values might be negative.
+_result_bound(sm *Sema,id,fr uint) ?uint:
+ if !sm.is_int(fr): return none
+ f=sm.tys[fr]
+ limit=_integer_max(f)
  e=sm.ctx.exprs[id]
- if e.kind!=EK_BINARY || !sm.is_int(fr) || !sm.is_int(to): return false
+ if e.kind!=EK_BINARY:
+  if v=_number(sm,id): return v
+  return if f.flag: none else: limit
  lt=sm.einfo[e.b].ty; rt=sm.einfo[e.c].ty
- if lt==NO || rt==NO || !sm.is_int(lt) || !sm.is_int(rt): return false
- t=sm.tys[to]; f=sm.tys[fr]; bits=t.a-(t.flag as uint)
- cap=bits; cap min=f.a-(f.flag as uint)
- bound=0xffff_ffff_ffff_ffff>>(64-cap)
+ if lt==NO || rt==NO || !sm.is_int(lt) || !sm.is_int(rt): return none
+ bound=0
  if e.a==BO_AND:
-  if v=_number(sm,e.b):
-   if v<=bound: return true
-  if w=_number(sm,e.c): return w<=bound
- elif !f.flag && (e.a==BO_SHR || e.a==BO_REM):
-  k=_number(sm,e.c) else return false
-  if e.a==BO_SHR: return (k&63)+bits>=f.a
-  return k!=0 && k-1<=bound && !sm.is_signed(lt)
- false
+  left=_number(sm,e.b); right=_number(sm,e.c)
+  if left==none && right==none: return none
+  bound=left ?? ~0
+  bound min=(right ?? ~0)
+ elif !f.flag && e.a==BO_SHR:
+  k=_number(sm,e.c) else return none
+  bound=limit>>(k&63)
+ elif !f.flag && !sm.is_signed(lt) && e.a==BO_REM:
+  k=_number(sm,e.c) else return none
+  if k==0: return none
+  bound=k-1
+ elif e.a in BO_OR,BO_XOR,BO_ADD:
+  a=_result_bound(sm,e.b,lt) else return none
+  b=_result_bound(sm,e.c,rt) else return none
+  if e.a==BO_ADD:
+   if a>limit || b>limit-a: return none
+   return a+b
+  // Lower bits absent from the maxima may be set in smaller values.
+  if (a|b)!=0: bound=0xffff_ffff_ffff_ffff>>clz(a|b)
+ else: return none
+ if bound<=limit: bound else: none
+
+fits_result(sm *Sema,id,fr,to uint) bool:
+ if sm.ctx.exprs[id].kind!=EK_BINARY || !sm.is_int(to): return false
+ bound=_result_bound(sm,id,fr) else return false
+ bound<=_integer_max(sm.tys[to])
 
 _float_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
@@ -155,7 +325,7 @@ _cmp_goal(fc *FnCtx,id,t uint,chain bool) uint uses alloc mem io:
  if e.kind!=EK_INT:
   if !chain || (e.kind!=EK_IDENT && e.kind!=EK_FIELD): return t
   cid=consts.untyped_id(fc,id)
-  if cid==NO: return t
+  if cid==NO || sm.consts[cid].is_float: return t
   c=sm.consts[cid]; mag=c.mag; neg=neg!=c.is_neg
  if mag==0: neg=false
  ty=sm.tys[t]
@@ -175,17 +345,17 @@ _dual_sign(sm *Sema,id uint) bool:
 comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  member=e.kind==EK_IN; ctx=fc.sm.ctx
  n=if member: e.c+1 else: e.b
- first=NO; best=consts.POS
+ first=NO; best=POS
  for i..n:
   id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
-  r=consts.rank(fc,id)
+  r=rank(fc,id)
   if first==NO || r>best { first=id; best=r }
-  if best==consts.FIXED: break
+  if best==FIXED: break
  if first==NO: return T_BOOL
- if member && best==consts.NEG: first=e.a
+ if member && best==NEG: first=e.a
  // A generic list item still takes its hint from the tested value.
- hint=if member && first!=e.a && best==consts.FIXED: check_expr(fc,e.a,NO) else: NO
- anchor=if member || best>consts.NEG: NO elif best==consts.NEG: T_I64 else: T_U64
+ hint=if member && first!=e.a && best==FIXED: check_expr(fc,e.a,NO) else: NO
+ anchor=if member || best>NEG: NO elif best==NEG: T_I64 else: T_U64
  goal=if anchor==NO: hint else: _cmp_goal(fc,first,anchor,true)
  peer=check_expr_m(fc,first,goal,consts.MODE_CMP)
  optional=fc.sm.is_opt(peer) || (hint!=NO && fc.sm.is_opt(hint))
@@ -194,14 +364,15 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
  skip=if keep: e.a else: first
  t=if keep: hint else: peer
  // An untyped head in 0..=INT64_MAX works with signed and unsigned list items.
- both=member && (keep || best<=consts.NEG) && fc.sm.is_int(t) && _dual_sign(fc.sm,e.a)
+ both=member && (keep || best<=NEG) && fc.sm.is_int(t) && _dual_sign(fc.sm,e.a)
  prev=NO
  for i..n:
   id=if !member: ctx.ids[e.a+i] elif i==0: e.a else: ctx.ids[e.b+i-1]
   v=
    if id==skip: t
    elif id==first: peer
-   elif both && consts.rank(fc,id)<=consts.NEG: check_expr(fc,id,NO)
+   elif both && rank(fc,id)<=NEG: check_expr(fc,id,NO)
+   elif rank(fc,id)==INT_EXPR && !fc.sm.is_float(t): check_expr_m(fc,id,NO,consts.MODE_CMP)
    else:
     expected=_cmp_goal(fc,id,if anchor==NO: t else: anchor,!member)
     check_expr_m(fc,id,expected,consts.MODE_CMP)
@@ -244,15 +415,16 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  // Keep input widths until fits_result checks a bounded result.
  if op in BO_AND,BO_SHR,BO_REM: peer=cexpr.MODE_PEER
  ic = is_cmp(op); aexp = if !ic && ein != NO && (fc.sm.is_int(ein) || fc.sm.is_float(ein)): ein else: NO
- a=if aexp==NO || aexp==T_F32 || aexp==T_F64: consts.rank(fc,ex.b) else: consts.FIXED
- b=if a==consts.FIXED: a else: consts.rank(fc,ex.c)
- if ic && a<=consts.NEG && b<=consts.NEG:
-  neg=(a==consts.NEG && _cmp_goal(fc,ex.b,T_U64,true)==T_I64) || (b==consts.NEG && _cmp_goal(fc,ex.c,T_U64,true)==T_I64)
+ a=if aexp==NO || aexp==T_F32 || aexp==T_F64: rank(fc,ex.b) else: FIXED
+ b=if a==FIXED: a else: rank(fc,ex.c)
+ if ic && a<=NEG && b<=NEG:
+  neg=(a==NEG && _cmp_goal(fc,ex.b,T_U64,true)==T_I64) || (b==NEG && _cmp_goal(fc,ex.c,T_U64,true)==T_I64)
   aexp=if neg: T_I64 else: T_U64
  first=if a<b: ex.c else: ex.b
  second=if a<b: ex.b else: ex.c
+ sr=if a<b: a else: b
  ft=check_expr_m(fc,first,aexp,peer)
- goal=if ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
+ goal=if sr==INT_EXPR && a<b && !fc.sm.is_float(ft): NO elif ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
  st=check_expr_m(fc,second,goal,consts.MODE_CMP)
  if ft==st && T_BOOL<=ft<=T_I64: return if ic: T_BOOL else: ft
  lt=if a<b: st else: ft
@@ -285,14 +457,6 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  if invalid_operands(fc, before, ex.file, ex.line, ex.col, lt, rt): return T_ERR
  if op == BO_SHL || op == BO_SHR || !fc.sm.can_widen(lt, rt): lt else: rt
 
-_fixed_float(ctx *Ctx,id uint) bool:
- e=ctx.exprs[id]
- if e.kind==EK_FLOAT: return false
- if e.kind==EK_UNARY && e.a==UO_NEG:
-  k=ctx.exprs[e.b].kind
-  return k!=EK_INT && k!=EK_FLOAT
- true
-
 _operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem io:
  if v.is_fl: return interp_expr.eval_cast_scalar(sm,v.val,v.ty,ty)
  if v.untyped && !v.ovf && fits_float(v.mag,ty): return float_bits(sm,v.mag,v.is_neg,ty)
@@ -303,14 +467,15 @@ _operand(sm *Sema,id uint,v consts.CVal,ty uint,rep bool) ?uint uses alloc mem i
 
 fold(sm *Sema,e Expr,a,b consts.CVal,goal uint,rep bool) consts.CVal uses alloc mem io:
  ty=NO
- if a.is_fl && _fixed_float(sm.ctx,e.b): ty=a.ty
- if b.is_fl && _fixed_float(sm.ctx,e.c): ty=if ty==NO: b.ty else: sm.unify(ty,b.ty)
+ if a.is_fl && !a.untyped: ty=a.ty
+ if b.is_fl && !b.untyped: ty=if ty==NO: b.ty else: sm.unify(ty,b.ty)
+ cmp=is_cmp(e.a)
+ ut=!cmp && ty==NO && a.untyped && b.untyped
  if ty==NO: ty=if goal==NO: T_F64 else: goal
  x=_operand(sm,e.b,a,ty,rep) else return consts.CVal{}
  y=_operand(sm,e.c,b,ty,rep) else return consts.CVal{}
- cmp=is_cmp(e.a)
  if !cmp && !(BO_ADD<=e.a<=BO_DIV):
   if rep: err_code(sm.ctx,"E116",e.file,e.line,e.col,"invalid binary operator on float")
   return consts.CVal{}
  bits=interp_expr.float_op(e.a,x,y,ty)
- consts.CVal{ok=true ty=if cmp: T_BOOL else: ty val=bits is_fl=!cmp}
+ consts.CVal{ok=true ty=if cmp: T_BOOL else: ty val=bits is_fl=!cmp untyped=ut}

@@ -6,7 +6,6 @@ import std/sync
 import std/vec
 
 struct Counts: lines,size uint
-struct Job: file fs.File, reply par.OneShot<Counts>
 
 _scan(file *fs.File) Counts!read uses io:
  c=Counts{}
@@ -18,15 +17,15 @@ _scan(file *fs.File) Counts!read uses io:
   c.size+=n
  c
 
-// A job owns its file and one end of the reply channel.
-_worker(job Job) uses io alloc sync panic:
- c=_scan(&job.file) !read { job.reply.cancel(); return }
- _=job.reply.send(c)
-
 submit(pool *sync.Pool,path str) par.OneShot<Counts> uses io alloc sync panic:
  reply=par.oneshot<Counts>()
  file=fs.open(path) !open { reply.cancel(); return reply }
- if !par.pool_submit(pool,_worker,Job{file,reply.clone()}): reply.cancel()
+ sender=reply.clone()
+ queued=par.pool_spawn(pool,move || {
+  c=_scan(&file) !read { sender.cancel(); return }
+  _=sender.send(c)
+ })
+ if !queued: reply.cancel()
  reply
 
 main() int uses io alloc sync panic:

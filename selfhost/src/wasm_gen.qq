@@ -2,7 +2,7 @@
 
 import ast.*; import tys.*; import wasm_enc.*
 struct WasmOut: ok, has_gpu bool, err str, data Buf
-struct Cleanup: is_use, is_ptr bool, s, n, lid, cfid, flag_lid uint
+struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_d, cnt_d, cbase, cont_base uint
 
 struct WGen:
@@ -17,7 +17,7 @@ struct WGen:
  loc_off, loc_ty, loc_wloc, loc_i32, loc_nopin, loc_used, loc_wr, loc_rd, ret_s, ret_e, ret_d Vec<uint>
  clean Vec<Cleanup>
  loops Vec<LoopCtx>
- elid Vec<bool>
+ elid Vec<bool>; con verify_contract.ConElid
 
 is_elid(g *WGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_seq_kind(k uint) bool: bk_util.is_seq_kind(k)
@@ -95,23 +95,23 @@ intern_str_desc(g *WGen, s str) uint uses alloc mem:
 need_zero_ro(g *WGen, sz uint):
  if sz > g.zero_ro_sz && sz <= 32: g.zero_ro_sz = sz
 
-_slots(n uint) Vec<uint> uses alloc:
- v = vec.with_cap<uint>(n); v.grow_fill(n, NO); v
-
-emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool = false) WasmOut uses alloc mem:
+emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, names const []str) WasmOut uses alloc mem:
  if !is_test && (entry == NO || entry >= sm.fns.len):
   return WasmOut{ok=false err="wasm: missing entry function" data=str.buf_new()}
  g = WGen{
   sm=sm b=str.buf_with_cap(512) ro=str.buf_with_cap(256) ro_map=map.str_new() sdesc_map=map.str_new()
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_slot=_slots(sm.fns.len) ca_off=_slots(sm.const_arrs.len)
-  reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=_slots(sm.fns.len)
-  rt_imp=_slots(RT_COUNT) ext_imp=_slots(sm.externs.len) ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>() vtbl_off=_slots(sm.iimpls.len) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
+  glob_off=vec.with_cap<uint>(sm.globals.len)
+  fn_slot=vec.filled<uint>(sm.fns.len, NO) ca_off=vec.filled<uint>(sm.const_arrs.len, NO)
+  reach=vec.new<uint>() table_fns=vec.new<uint>() table_idx=vec.filled<uint>(sm.fns.len, NO)
+  rt_imp=vec.filled<uint>(RT_COUNT, NO) ext_imp=vec.filled<uint>(sm.externs.len, NO)
+  ext_list=vec.new<uint>() ind_sigs=vec.new<uint>() ind_tid=vec.new<uint>()
+  vtbl_off=vec.filled<uint>(sm.iimpls.len, NO) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
   imp_trap=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO chk_seq_ptr_fn=NO chk_seq_p8_fn=NO chk_seq_p1_fn=NO chk_seq_ld64_fn=NO chk_seq_ld8u_fn=NO chk_seq_copy_fn=NO trap5_fn=NO copy16_fn=NO zero16_fn=NO mcpy_fn=NO mzero_fn=NO
   alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO str_eq_lit_fn=NO str_eq_s_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
   release=release unchecked=unchecked is_web=is_web
   err="" cur_fn=NO sret_loc=NO self_wloc=NO self_i32=NO last_fp_s=NO last_fp_e=NO last_zext_e=NO last_lset_pos=NO last_lset_e=NO last_lset_loc=NO
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_wloc=vec.new<uint>() loc_i32=vec.new<uint>() loc_nopin=vec.new<uint>() loc_used=vec.new<uint>() loc_wr=vec.new<uint>() loc_rd=vec.new<uint>()
-  ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>()
+  ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>() con=verify_contract.con_elid_new()
  }
  g.ro.push_byte(0)
  // 1. Global layout
@@ -126,6 +126,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
   for fi..sm.fns.len:
    if sm.fns[fi].is_test { tests.push(fi); mark_fn(&g, fi) }
  else: mark_fn(&g, entry)
+ roots=wasm_abi.roots(&g,names)
  for gi..sm.globals.len:
   gv = sm.globals[gi].val
   if gv != NO { g.has_init = true; g.cur_fn = NO; _walk_e(&g, gv) }
@@ -133,14 +134,17 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  while ri < g.reach.len:
   fid = g.reach[ri]; ri++; f = sm.fns[fid]; g.cur_fn = fid
   if fid < sm.drops.fn_cf_n.len { cs = sm.drops.fn_cf_s[fid]; for ci..sm.drops.fn_cf_n[fid]: mark_fn(&g, sm.drops.fn_cfs[cs + ci]) }
-  if !release && (f.req_n > 0 || f.ens_n > 0): g.has_trap = true
+  if !(release && unchecked) && (f.req_n > 0 || f.ens_n > 0): g.has_trap = true
   for i..f.req_n: _walk_e(&g, sm.ctx.ids[f.req_s + i])
   for i..f.ens_n: _walk_e(&g, sm.ctx.ids[f.ens_s + i])
   _walk_s(&g, f.body_s, f.body_n)
  if g.err.len > 0 { em = g.err; tests.close(); drop_val(&g); return WasmOut{ok=false err=em data=str.buf_new()} }
  if g.need_realloc || is_web { g.need_alloc = true; g.need_free = true }
  if g.need_alloc || g.need_u32: g.has_trap = true
- if (!g.unchecked && g.has_idx) || g.has_div { fl = vec.with_cap<bool>(sm.fns.len); for fi..sm.fns.len { fl.push(g.fn_slot[fi] != NO) }; g.elid = verify.compute_elidable_live(sm.ctx, sm, &fl, g.unchecked || !g.has_idx, !g.release); fl.close() }
+ live=vec.with_cap<bool>(sm.fns.len); for slot in g.fn_slot: live.push(slot!=NO)
+ if (!g.unchecked && (g.has_idx || verify_contract.has_any_con(sm, &live))) || g.has_div:
+  verify.compute_elidable_ex(sm.ctx,sm,&live,g.unchecked||!g.has_idx,true,&g.elid,&g.con,&roots)
+ live.close()
  if g.has_sha2 { while (g.ro.len & 3) != 0 { g.ro.push_byte(0) }; g.sha2_k_off = RODATA_BASE + g.ro.len; for i..64: wasm_enc.f32(&g.ro, a64_sha2.k_word(i)) }
  if g.has_crc32 { while (g.ro.len & 3) != 0 { g.ro.push_byte(0) }; g.crc32_t_off = RODATA_BASE + g.ro.len; for i..256 { c = i; for _b..8 { c = (c >> 1) ^ (if (c & 1) != 0: 0xedb88320 else: 0) }; wasm_enc.f32(&g.ro, c) } }
  if g.zero_ro_sz > 0 { while (g.ro.len & 7) != 0 { g.ro.push_byte(0) }; g.zero_ro = RODATA_BASE + g.ro.len; for _i..g.zero_ro_sz: g.ro.push_byte(0) }
@@ -158,7 +162,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  if g.has_trap { g.imp_trap = 0; imp_nm.push("trap"); imp_tid.push(sig_code(&st, 10)) }
  for r..wasm_enc.RT_COUNT:
   if (g.rt_used & (1 << r)) != 0 { g.rt_imp[r] = imp_nm.len; imp_nm.push(rt_name(r)); imp_tid.push(sig_code(&st, rt_sc(r))) }
- wasm_web.emit_ext_imports(sm, &g.ext_list, &g.ext_imp, &st, &imp_tid)
+ wasm_abi.emit_ext_imports(sm, &g.ext_list, &g.ext_imp, &st, &imp_tid)
  h0 = imp_tid.len
  g.last_err_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 8))
  if g.has_trap && g.has_idx { g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12)); if g.reach.len >= 8 { g.chk_seq_ptr_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 15)); g.chk_seq_p8_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_p1_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_ld64_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_ld8u_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_copy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 18)) } }
@@ -185,6 +189,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
   if ehs { need_mw = true; mw_fn = h0 + fn_tids.len; fn_tids.push(sig_i64(&st, 0, false)) } else: mw_fn = g.fn_base + g.fn_slot[entry]
   if g.has_init || ehr || ehs { need_sw = true; sw_fn = h0 + fn_tids.len; fn_tids.push(sig_i64(&st, 0, false)) } else: sw_fn = mw_fn
  for i..g.ind_sigs.len { k = g.ind_sigs[i]; g.ind_tid.push(sig_i64(&st, k >> 1, (k & 1) != 0)) }
+ exports=wasm_abi.bind(&g,&roots,&st,&fn_tids,h0)
  // 4. Emit binary sections
  out = str.buf_with_cap(1024); sec = str.buf_with_cap(512); put_header(&out)
  uleb(&sec, st.keys.len)
@@ -208,13 +213,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  if g.need_alloc: mut_i32_global(&sec, heap_base)
  if g.need_free: mut_i32_global(&sec, 0)
  section(&out, SEC_GLOBAL, &sec); sec.len = 0
- uleb(&sec, 2 + (if g.need_alloc: 1 else: 0) + (if is_web && g.need_free: 1 else: 0) + (if g.table_fns.len > 0: 1 else: 0) + (if g.has_init: 1 else: 0) + (if is_test: 1 else: 2))
- put_exp(&sec, "memory", 2, 0); put_exp(&sec, "qq_last_err", 0, g.last_err_fn)
- if g.need_alloc: put_exp(&sec, "qq_alloc", 0, g.alloc_fn)
- if is_web && g.need_free: put_exp(&sec, "qq_free", 0, g.free_fn)
- if g.table_fns.len > 0: put_exp(&sec, "__qq_tbl", 1, 0)
- if g.has_init: put_exp(&sec, "__qq_init", 0, g.init_fn)
- if is_test: put_exp(&sec, "__qq_test_run", 0, tr_fn) else { put_exp(&sec, "main", 0, mw_fn); put_exp(&sec, "_start", 0, sw_fn) }
+ wasm_abi.write_exports(&g,&exports,&sec,is_test,tr_fn,mw_fn,sw_fn)
  section(&out, SEC_EXPORT, &sec); sec.len = 0
  if g.table_fns.len > 0:
   uleb(&sec, 1); sec.push_byte(0); i32c(&sec, 0); sec.push_byte(END)
@@ -240,11 +239,12 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked bool, is_web bool
  if g.has_init: _emit_init(&g, &sec, &body)
  if is_test: _emit_test_run(&g, &tests, &sec)
  else { if need_mw: _emit_main_wrap(&g, entry, &sec); if need_sw: _emit_start_wrap(&g, entry, mw_fn, &sec) }
+ wasm_abi.emit_bodies(&g,&exports,&sec)
  section(&out, SEC_CODE, &sec); sec.len = 0
  if g.ro.len > 1:
   uleb(&sec, 1); sec.push_byte(0); i32c_u(&sec, RODATA_BASE); sec.push_byte(END)
-  uleb(&sec, g.ro.len); sec.push(g.ro.as_str())
-  section(&out, SEC_DATA, &sec)
+  uleb(&sec, g.ro.len); sec.push(g.ro.as_str()); section(&out, SEC_DATA, &sec)
+ if !is_test: wasm_abi.write_errors(sm, entry, &out, &sec)
  em = g.err; has_gpu=g.has_gpu
  sec.close(); fn_tids.close(); imp_nm.close(); imp_tid.close(); tests.close(); drop_val(&st); drop_val(&g)
  if em.len > 0 { out.close(); return WasmOut{ok=false err=em data=str.buf_new()} }
@@ -321,7 +321,7 @@ _walk_e(g *WGen, id uint):
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; k = ex.kind
  if ei.rk == RK_FN || ei.rk == RK_METHOD: mark_fn(g, ei.r1)
  elif ei.rk == RK_FNVAL || ei.rk == RK_CLOSURE { mark_fn(g, ei.r1); wasm_iface.add_table_fn(g, ei.r1) }
- elif ei.rk == RK_EXTERN: wasm_web.mark_extern(g, ei.r1)
+ elif ei.rk == RK_EXTERN: wasm_abi.mark_extern(g, ei.r1)
  elif ei.rk == RK_CONST_ARR && g.ca_off[ei.r1] == NO { co = consts.intern_one_const_arr(g.sm, ei.r1, &g.ro); g.ca_off[ei.r1] = co }
  if ei.iface_impl != NO && ei.iface_impl < g.sm.iimpls.len: wasm_iface.mark_impl(g, ei.iface_impl)
  if k == EK_STR || ei.rk == RK_CONST_STR { _=intern_str_desc(g, if ei.rk == RK_CONST_STR: g.sm.strs[ei.r1] else: ex.s); return }
@@ -368,7 +368,8 @@ _walk_e(g *WGen, id uint):
    else: _walk_e(g, ae)
  elif k == EK_STRUCT { for i..ex.c: _walk_e(g, g.sm.ctx.lfields[ex.b + i].val) }
  elif k == EK_FSTR:
-  mark_fn(g, ei.r1); for i..ei.ord_n: mark_fn(g, g.sm.tids[ei.ord_s + i])
+  if ei.r3 != fstr.FSTR_STACK: mark_fn(g, ei.r1)
+  for i..ei.ord_n: mark_fn(g, g.sm.tids[ei.ord_s + i])
   for i..ex.c { pe = g.sm.ctx.ids[ex.a + i]; if pe == NO { _=intern_str_desc(g, g.sm.ctx.strs[ex.b + i]) } else: _walk_e(g, pe) }
  elif k == EK_ARRAY { for i..ex.b: _walk_e(g, g.sm.ctx.ids[ex.a + i]) }
  elif k == EK_IF: _walk_if(g, ex.a)

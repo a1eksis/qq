@@ -48,7 +48,7 @@ impl ExactInt {
     fn disp(self) -> String { if self.ovf { "overflow".into() } else if self.neg { format!("-{}", self.mag) } else { format!("{}", self.mag) } }
 }
 
-pub(super) type EvalRes = (ConstVal, TyId, Option<ExactInt>);
+pub(super) type EvalRes = (ConstVal, TyId, Option<ExactInt>, bool);
 
 impl Checker<'_> {
     pub(super) fn step_consts(&mut self, arena: &Arena, modules: &[Module], report: bool) -> bool {
@@ -71,7 +71,7 @@ impl Checker<'_> {
         }
         let prev_d = self.diags.items.len();
         let target = ty.as_ref().map(|t| self.resolve_type_impl(mi, t, *span, None, report));
-        if let Some((cv, inf_ty, exact)) = self.eval_const_as(arena, mi, *value, report, target) {
+        if let Some((cv, inf_ty, exact, uf)) = self.eval_const_as(arena, mi, *value, report, target) {
             let has_ty = target.is_some();
             let cty = target.unwrap_or(inf_ty);
             if cty == self.types.error { return false; }
@@ -79,17 +79,19 @@ impl Checker<'_> {
                 if report { self.diags.error("E116", *span, format!("constant '{name}' must have a scalar, str, or fieldless enum type")); }
                 return false;
             }
-            if has_ty && report { self.check_const_target(&format!("constant '{name}'"), cv, inf_ty, exact, cty, *span); }
+            if has_ty && report { self.check_const_target(&format!("constant '{name}'"), cv, inf_ty, exact, uf, cty, *span); }
             let raw = if !has_ty && let Some(ex) = exact { ex.raw() } else {
                 match self.cast_const(cv, cty) { ConstVal::Float(f) => f.to_bits(), ConstVal::Int(v) => v as u64, ConstVal::Str(i) => u64::from(i) }
             };
             let entry = (cty, raw, name.starts_with('_'));
-            let ex_val = (!has_ty).then_some(exact).flatten();
-            let changed = self.consts[mi].get(name) != Some(&entry) || self.const_untyped[mi].get(name).copied() != ex_val;
+            let (ex_val, is_uf) = ((!has_ty).then_some(exact).flatten(), !has_ty && uf);
+            let changed = self.consts[mi].get(name) != Some(&entry)
+                || self.const_untyped[mi].get(name).copied() != ex_val
+                || self.const_untyped_float[mi].contains(name) != is_uf;
             if changed {
                 self.consts[mi].insert(name.clone(), entry);
-                if let Some(ex) = ex_val { self.const_untyped[mi].insert(name.clone(), ex); }
-                else { self.const_untyped[mi].remove(name); }
+                if let Some(ex) = ex_val { self.const_untyped[mi].insert(name.clone(), ex); } else { self.const_untyped[mi].remove(name); }
+                if is_uf { self.const_untyped_float[mi].insert(name.clone()); } else { self.const_untyped_float[mi].remove(name); }
             }
             return changed;
         } else if report && self.diags.items.len() == prev_d {
@@ -144,14 +146,14 @@ impl Checker<'_> {
             let (ee, esp) = arena.get_expr(el);
             if !report && matches!(ee, Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Char(_)) { continue; }
             let ep = self.diags.items.len();
-            let Some((cv, et, exact)) = self.eval_const_as(arena, mi, el, report, Some(inner_ty)) else {
+            let Some((cv, et, exact, uf)) = self.eval_const_as(arena, mi, el, report, Some(inner_ty)) else {
                 if report && self.diags.items.len() == ep {
                     self.diags.error("E124", esp, "const array element must be a compile-time constant");
                 }
                 return false;
             };
             if !report { continue; }
-            if !self.check_const_target("const array element", cv, et, exact, inner_ty, esp) { return false; }
+            if !self.check_const_target("const array element", cv, et, exact, uf, inner_ty, esp) { return false; }
             let cv = if kind.0 == 2 { self.cast_const(cv, inner_ty) } else { cv };
             if !self.pack_const_elem(&mut bytes, kind, inner_ty, cv, et, esp) { return false; }
         }
@@ -224,15 +226,15 @@ impl Checker<'_> {
         let float = expected.filter(|&t| self.types.is_float(t));
         let (e, span) = arena.get_expr(id);
         match e {
-            Expr::Int(v) => Some((ConstVal::Int(*v as i128), self.types.u64_, Some(ExactInt::u64(*v)))),
-            Expr::Float(f) => Some((ConstVal::Float(*f), self.types.f64_, None)),
-            Expr::Bool(b) => Some((ConstVal::Int(i128::from(*b)), self.types.bool_, None)),
-            Expr::Char(c) => Some((ConstVal::Int(*c as i128), self.types.u8_, None)),
-            Expr::Str(b) => Some((ConstVal::Str(self.intern_const_str(b)), self.types.str_, None)),
+            Expr::Int(v) => Some((ConstVal::Int(*v as i128), self.types.u64_, Some(ExactInt::u64(*v)), false)),
+            Expr::Float(f) => Some((ConstVal::Float(*f), self.types.f64_, None, true)),
+            Expr::Bool(b) => Some((ConstVal::Int(i128::from(*b)), self.types.bool_, None, false)),
+            Expr::Char(c) => Some((ConstVal::Int(*c as i128), self.types.u8_, None, false)),
+            Expr::Str(b) => Some((ConstVal::Str(self.intern_const_str(b)), self.types.str_, None, false)),
             Expr::Ident(n) => {
                 let (tmi, ct, raw) = self.lookup_const_mod(mi, n, span, report).ok()??;
                 let ex = self.const_untyped[tmi].get(n).copied();
-                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex))
+                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex, self.const_untyped_float[tmi].contains(n)))
             }
             Expr::Field { base, name } => self.eval_const_field(arena, mi, *base, name, span, report),
             Expr::Call { callee, type_args, args } if type_args.is_empty() && (args.len() == 1 || args.len() == 2) => {
@@ -240,24 +242,24 @@ impl Checker<'_> {
                 if args.len() == 1 && (n == "sizeof" || n == "alignof") && args[0].name.is_none() {
                     let ty = self.eval_const_type(arena, mi, args[0].value, report)?;
                     let l = self.types.layout(ty);
-                    return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_, None));
+                    return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_, None, false));
                 }
                 if args.len() == 2 && n == "umulh" && args[0].name.is_none() && args[1].name.is_none() {
-                    let (ConstVal::Int(a), at, _) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
-                    let (ConstVal::Int(b), bt, _) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
+                    let (ConstVal::Int(a), at, _, _) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
+                    let (ConstVal::Int(b), bt, _, _) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
                     if self.types.is_int(at) && !self.types.is_signed(at) && self.types.is_int(bt) && !self.types.is_signed(bt) {
                         let hi = ((u128::from(a as u64) * u128::from(b as u64)) >> 64) as u64;
-                        return Some((ConstVal::Int(i128::from(hi)), self.types.u64_, None));
+                        return Some((ConstVal::Int(i128::from(hi)), self.types.u64_, None, false));
                     }
                 }
                 None
             }
             Expr::Cast { ty, inner } => {
-                let (cv, it, _) = self.eval_const(arena, mi, *inner, report)?;
+                let (cv, it, _, _) = self.eval_const(arena, mi, *inner, report)?;
                 let tt = self.resolve_type_impl(mi, ty, span, None, report);
                 if tt == self.types.error { return None; }
                 if matches!(cv, ConstVal::Str(_)) || tt == self.types.str_ {
-                    if it == self.types.str_ && tt == self.types.str_ { return Some((cv, tt, None)); }
+                    if it == self.types.str_ && tt == self.types.str_ { return Some((cv, tt, None, false)); }
                     if report { self.diags.error("E116", span, "cannot cast to or from 'str' in constant expression"); }
                     return None;
                 }
@@ -265,33 +267,33 @@ impl Checker<'_> {
                     if report { self.diags.error("E116", span, "cannot cast to non-scalar type in constant expression"); }
                     return None;
                 }
-                Some((self.cast_const(cv, tt), tt, None))
+                Some((self.cast_const(cv, tt), tt, None, false))
             }
             Expr::Unary { op, inner } => {
-                let (cv, ty, ex) = self.eval_const_as(arena, mi, *inner, report, float)?;
+                let (cv, ty, ex, uf) = self.eval_const_as(arena, mi, *inner, report, float)?;
                 if let (Some(t), UnOp::Neg, Some(e)) = (float, op, ex) && e.fits_float(t == self.types.f32_) {
-                    return Some((ConstVal::Float(-(e.to_i128() as f64)), t, None));
+                    return Some((ConstVal::Float(-(e.to_i128() as f64)), t, None, false));
                 }
                 match (op, cv, ex) {
                     (UnOp::Neg, ConstVal::Int(_), Some(e)) => {
                         let ne = e.neg();
                         let nt = if ne.neg || e.mag == 0 { self.types.i64_ } else { self.types.u64_ };
-                        Some((ConstVal::Int(ne.to_i128()), nt, Some(ne)))
+                        Some((ConstVal::Int(ne.to_i128()), nt, Some(ne), false))
                     }
-                    (UnOp::Neg, ConstVal::Int(v), None) => Some((self.cast_const(ConstVal::Int(v.wrapping_neg()), ty), ty, None)),
-                    (UnOp::Neg, ConstVal::Float(f), _) => Some((self.cast_const(ConstVal::Float(-f), ty), ty, None)),
-                    (UnOp::BitNot, ConstVal::Int(v), _) => Some((self.cast_const(ConstVal::Int(!v), ty), ty, None)),
-                    (UnOp::Not, ConstVal::Int(v), _) => Some((ConstVal::Int(i128::from(v == 0)), self.types.bool_, None)),
+                    (UnOp::Neg, ConstVal::Int(v), None) => Some((self.cast_const(ConstVal::Int(v.wrapping_neg()), ty), ty, None, false)),
+                    (UnOp::Neg, ConstVal::Float(f), _) => Some((self.cast_const(ConstVal::Float(-f), ty), ty, None, uf)),
+                    (UnOp::BitNot, ConstVal::Int(v), _) => Some((self.cast_const(ConstVal::Int(!v), ty), ty, None, false)),
+                    (UnOp::Not, ConstVal::Int(v), _) => Some((ConstVal::Int(i128::from(v == 0)), self.types.bool_, None, false)),
                     _ => None,
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
                 let hint = if op.is_cmp() { None } else { float };
-                let left @ (lv, lt, le) = self.eval_const_as(arena, mi, *lhs, report, hint)?;
-                let right @ (rv, rt, re) = self.eval_const_as(arena, mi, *rhs, report, hint)?;
+                let left @ (lv, lt, le, _) = self.eval_const_as(arena, mi, *lhs, report, hint)?;
+                let right @ (rv, rt, re, _) = self.eval_const_as(arena, mi, *rhs, report, hint)?;
                 if matches!(lv, ConstVal::Str(_)) || matches!(rv, ConstVal::Str(_)) {
                     if let (ConstVal::Str(a), ConstVal::Str(b)) = (lv, rv) && matches!(op, BinOp::Eq | BinOp::Ne) {
-                        return Some((ConstVal::Int(i128::from((a == b) == (*op == BinOp::Eq))), self.types.bool_, None));
+                        return Some((ConstVal::Int(i128::from((a == b) == (*op == BinOp::Eq))), self.types.bool_, None, false));
                     }
                     return None;
                 }
@@ -301,7 +303,7 @@ impl Checker<'_> {
                 if let (Some(a), Some(b)) = (le, re) { return self.eval_exact_bin(*op, a, b, lt, rt, span, report); }
                 let ty = if matches!(op, BinOp::Shl | BinOp::Shr) { lt }
                     else if le.is_some() { rt } else if re.is_some() { lt } else { self.unify_ty(lt, rt) };
-                self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None))
+                self.eval_const_bin(*op, lv, rv, ty).map(|(v, t)| (v, t, None, false))
             }
             _ => None,
         }
@@ -317,21 +319,22 @@ impl Checker<'_> {
     fn eval_const_type(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
-            Expr::Ident(n) => self.resolve_unqual_type(mi, n, span, report).ok().flatten(),
+            Expr::Ident(n) if !self.declared_value(mi, n) => self.resolve_unqual_type(mi, n, span, report).ok().flatten(),
             Expr::Field { base, name } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*base) else { return None };
+                if self.declared_value(mi, m) { return None; }
                 let tmi = self.lookup_module(mi, m)?;
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 self.resolve_local_type(tmi, name)
             }
-            _ => None,
+            _ => self.compound_type_node(arena, id, |ck, child| ck.eval_const_type(arena, mi, child, report)),
         }
     }
 
     pub(super) fn const_array_len(&self, mi: usize, name: &str) -> Option<EvalRes> {
         let &idx = self.const_array_map[mi].get(name)?;
         if let Ty::Array { len, .. } = *self.types.get(self.const_arrays[idx as usize].ty) {
-            Some((ConstVal::Int(len as i128), self.types.u64_, None))
+            Some((ConstVal::Int(len as i128), self.types.u64_, None, false))
         } else { None }
     }
 
@@ -340,10 +343,10 @@ impl Checker<'_> {
             && let Some(ty) = self.eval_const_type(arena, mi, base, report)
             && let Some((rty, cv)) = self.eval_type_prop(ty, name, super::reflect::PropSite::Const)
         {
-            return Some((cv, rty, None));
+            return Some((cv, rty, None, false));
         }
-        if name == "len" && let Some((ConstVal::Str(idx), _, _)) = self.eval_const_as(arena, mi, base, false, None) {
-            return Some((ConstVal::Int(self.const_strs[idx as usize].len() as i128), self.types.u64_, None));
+        if name == "len" && let Some((ConstVal::Str(idx), _, _, _)) = self.eval_const_as(arena, mi, base, false, None) {
+            return Some((ConstVal::Int(self.const_strs[idx as usize].len() as i128), self.types.u64_, None, false));
         }
         match arena.get_expr(base).0 {
             Expr::Ident(bn) => {
@@ -359,13 +362,13 @@ impl Checker<'_> {
                         if report { self.diags.error("E116", span, format!("payload enum variant '{name}' cannot be used in a constant expression")); }
                         return None;
                     }
-                    return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None));
+                    return Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None, false));
                 }
                 let tmi = self.lookup_module(mi, bn)?;
                 let &(ct, raw, _) = self.consts[tmi].get(name)?;
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 let ex = self.const_untyped[tmi].get(name).copied();
-                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex))
+                Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex, self.const_untyped_float[tmi].contains(name)))
             }
             Expr::Field { base: mb, name: en } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*mb) else { return None };
@@ -378,13 +381,14 @@ impl Checker<'_> {
                     if report { self.diags.error("E116", span, format!("payload enum variant '{name}' cannot be used in a constant expression")); }
                     return None;
                 }
-                Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None))
+                Some((ConstVal::Int(idx as i128), self.types.intern(Ty::Enum(eid)), None, false))
             }
             _ => None,
         }
     }
 
-    fn check_const_target(&mut self, label: &str, cv: ConstVal, inf_ty: TyId, exact: Option<ExactInt>, cty: TyId, span: Span) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn check_const_target(&mut self, label: &str, cv: ConstVal, inf_ty: TyId, exact: Option<ExactInt>, uf: bool, cty: TyId, span: Span) -> bool {
         let mis = |s: &Self| format!("{label} type mismatch: expected '{}', got '{}'", s.types.display(cty), s.types.display(inf_ty));
         match *self.types.get(cty) {
             Ty::Int { bits, signed } => {
@@ -397,7 +401,7 @@ impl Checker<'_> {
                 } else if !self.types.can_widen(inf_ty, cty) { self.diags.error("E116", span, mis(self)); return false; }
             }
             Ty::Float { bits } if exact.is_some_and(|e| e.fits_float(bits == 32)) => {}
-            Ty::Float { .. } if !matches!(cv, ConstVal::Float(_)) => { self.diags.error("E116", span, mis(self)); return false; }
+            Ty::Float { .. } if !matches!(cv, ConstVal::Float(_)) || (!uf && !self.types.can_widen(inf_ty, cty)) => { self.diags.error("E116", span, mis(self)); return false; }
             Ty::Bool if inf_ty != self.types.bool_ => { self.diags.error("E116", span, mis(self)); return false; }
             Ty::Str if inf_ty != self.types.str_ => { self.diags.error("E116", span, mis(self)); return false; }
             Ty::Enum(_) if inf_ty != cty => { self.diags.error("E116", span, mis(self)); return false; }
@@ -430,6 +434,11 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_const_ref(&mut self, ctx: &FnCtx, id: ExprId, tmi: usize, name: &str, ct: TyId, cv: u64, exp: (Option<TyId>, u8), span: Span) -> TyId {
         self.check_privacy(ctx.module, tmi, name, span, ctx.report);
+        if self.const_untyped_float[tmi].contains(name) {
+            let ty = exp.0.filter(|&t| self.types.is_float(t)).unwrap_or(self.types.f64_);
+            if ctx.report { self.expr_res.insert(id, ExprRes::FloatConst(f64::from_bits(cv))); }
+            return ty;
+        }
         if let Some(&ex) = self.const_untyped[tmi].get(name) {
             if let Some(ty) = exp.0.filter(|&t| self.types.is_float(t)) {
                 return self.float_integer(ctx, id, ex, ty, span);
@@ -454,11 +463,11 @@ impl Checker<'_> {
                 BinOp::Eq => ord.is_eq(), BinOp::Ne => ord.is_ne(),
                 BinOp::Lt => ord.is_lt(), BinOp::Le => ord.is_le(), BinOp::Gt => ord.is_gt(), BinOp::Ge => ord.is_ge(), _ => false,
             };
-            return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None));
+            return Some((ConstVal::Int(i128::from(r)), self.types.bool_, None, false));
         }
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let (az, bz) = (a.mag != 0 || a.ovf, b.mag != 0 || b.ovf);
-            return Some((ConstVal::Int(i128::from(if op == BinOp::LogAnd { az && bz } else { az || bz })), self.types.bool_, None));
+            return Some((ConstVal::Int(i128::from(if op == BinOp::LogAnd { az && bz } else { az || bz })), self.types.bool_, None, false));
         }
         if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
             let ex = match op {
@@ -466,7 +475,7 @@ impl Checker<'_> {
                 _ => ExactInt::div_rem(a, b, op == BinOp::Rem)?,
             };
             let ty = if !ex.neg && lt != self.types.i64_ && rt != self.types.i64_ { self.types.u64_ } else { self.types.i64_ };
-            return Some((ConstVal::Int(ex.to_i128()), ty, Some(ex)));
+            return Some((ConstVal::Int(ex.to_i128()), ty, Some(ex), false));
         }
         if !a.neg && !b.neg && !a.ovf && !b.ovf && lt != self.types.i64_ && rt != self.types.i64_ {
             let (x, y) = (a.mag, b.mag);
@@ -475,7 +484,7 @@ impl Checker<'_> {
                 BinOp::Shl => x.wrapping_shl((y as u32) & 63), BinOp::Shr => x.wrapping_shr((y as u32) & 63),
                 _ => return None,
             };
-            return Some((ConstVal::Int(i128::from(r)), self.types.u64_, Some(ExactInt::u64(r))));
+            return Some((ConstVal::Int(i128::from(r)), self.types.u64_, Some(ExactInt::u64(r)), false));
         }
         let ex = match op {
             BinOp::And => ExactInt::from_i64((a.raw() & b.raw()) as i64, a.ovf || b.ovf),
@@ -485,6 +494,6 @@ impl Checker<'_> {
             BinOp::Shr => ExactInt::from_i64((a.raw() as i64).wrapping_shr((b.raw() as u32) & 63), a.ovf || b.ovf),
             _ => return None,
         };
-        Some((ConstVal::Int(ex.to_i128()), self.types.i64_, Some(ex)))
+        Some((ConstVal::Int(ex.to_i128()), self.types.i64_, Some(ex), false))
     }
 }

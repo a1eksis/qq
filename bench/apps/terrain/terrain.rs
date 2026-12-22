@@ -2,11 +2,11 @@ use std::io::{self, Write};
 use std::{env, fs};
 
 // The pending costs lie between the current cost and current + 9.
-fn distances(grid: &mut [u8], stride: usize) -> Vec<u32> {
-    let mut cost = vec![u32::MAX; grid.len()];
+fn distances(grid: &mut [u8], stride: usize) -> Vec<[u8; 4]> {
+    let mut cost = vec![u32::MAX.to_le_bytes(); grid.len()];
     let mut buckets = [const { Vec::new() }; 10];
     let start = stride + 1;
-    cost[start] = 0;
+    cost[start] = [0; 4];
     grid[start] = 0;
     buckets[0].push(start);
     let mut distance = 0;
@@ -23,7 +23,7 @@ fn distances(grid: &mut [u8], stride: usize) -> Vec<u32> {
                 // Every way into this cell costs the same, so first discovery is final.
                 grid[next] = 0;
                 let candidate = distance + usize::from(weight);
-                cost[next] = candidate as u32;
+                cost[next] = (candidate as u32).to_le_bytes();
                 buckets[candidate % 10].push(next);
                 pending += 1;
             }
@@ -47,13 +47,12 @@ fn main() -> io::Result<()> {
         let dst = (y + 1) * stride + 1;
         grid[dst..dst + width].copy_from_slice(row);
     }
-    let cost = distances(&mut grid, stride);
-    let mut output = Vec::with_capacity(width * height * 4);
+    let mut cost = distances(&mut grid, stride);
+    // Pack rows in place. Every destination starts before its source.
     for y in 0..height {
         let row = (y + 1) * stride + 1;
-        for value in &cost[row..row + width] {
-            output.extend_from_slice(&value.to_le_bytes());
-        }
+        cost.copy_within(row..row + width, y * width);
     }
-    io::stdout().lock().write_all(&output)
+    let output = cost[..width * height].as_flattened();
+    io::stdout().lock().write_all(output)
 }

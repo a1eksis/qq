@@ -4,12 +4,20 @@ import ast.*
 _fmt_strs(ctx *Ctx, s uint, n uint, sep str, sb *Buf) uses alloc:
  for i..n { if i > 0: sb.push(sep); sb.push(ctx.strs[s + i]) }
 
-fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc:
+_inferred(sm *tys.Sema, ty uint, sb *Buf) uses alloc mem:
+ mark=sm.ctx.sp.mark()
+ if result=owned.result_label(sm,ty) { sb.push_byte(' '); sb.push(result) }
+ sm.ctx.sp.rewind(mark)
+
+fmt_decl(sm *tys.Sema, dl Decl, fid uint, sb *Buf, mi uint=NO) uses alloc mem:
+ ctx=sm.ctx
  k = dl.kind
  if k in DK_CONST, DK_GLOBAL:
   pfx = if k == DK_CONST: "const" else: "mut"
   sb.push(f"{pfx} {dl.name}")
   if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
+  elif k==DK_GLOBAL && sm.moved.records.len>0 && dl.val<sm.einfo.len:
+   _inferred(sm,sm.einfo[dl.val].ty,sb)
  elif k == DK_ERRALIAS:
   sb.push(f"type {dl.name}="); _fmt_strs(ctx, dl.a, dl.b, "|", sb)
   for j..dl.d: sb.push(f"-{ctx.strs[dl.c + j]}")
@@ -30,25 +38,30 @@ fmt_decl(ctx *Ctx, dl Decl, sb *Buf) uses alloc:
   if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, dl.ty, sb) }
  elif k == DK_FN:
   fd = ctx.fndecls[dl.a]
-  if fd.fallible && !fd.has_err: sb.push_byte('!')
+  checked=fid<sm.fns.len && sm.fns[fid].is_mono && (sm.fns[fid].decl as uint)==dl.a+1
+  if !checked && fd.fallible && !fd.has_err: sb.push_byte('!')
   if fd.recv.len > 0 { sb.push(fd.recv); sigs.push_targs(ctx, fd.rtp_s, fd.rtp_n, sb); sb.push_byte('.') }
   sb.push(fd.name); sigs.push_targs(ctx, fd.tp_s, fd.tp_n, sb); sigs.fmt_ast_params_ex(ctx, fd.par_s, fd.par_n, true, true, true, ", ", "void", sb)
+  if checked:
+   f=sm.fns[fid]; mark=ctx.sp.mark()
+   sigs.push_result(sm,f,safety_util.fn_eff(f),sb)
+   ctx.sp.rewind(mark)
+   return
   if fd.ret != NO { sb.push_byte(' '); sigs.fmt_te_to(ctx, fd.ret, sb) }
+  elif sm.moved.records.len>0 && fd.tp_n==0 && fd.rtp_n==0:
+   // Completion already has the module. Avoid a full function scan per item.
+   if mi!=NO:
+    mark=ctx.sp.mark()
+    fid=sigs.lookup_fn_id(sm,mi,fd)
+    ctx.sp.rewind(mark)
+   else:
+    for i..sm.fns.len:
+     if sm.fns[i].decl as uint==dl.a+1 { fid=i; break }
+   if fid<sm.fns.len && sm.fns[fid].decl as uint==dl.a+1: _inferred(sm,sm.fns[fid].ret,sb)
   if fd.has_err:
    sb.push_byte('!'); _fmt_strs(ctx, fd.ea_s, fd.ea_n, "|", sb)
    for j..fd.es_n: sb.push(f"-{ctx.strs[fd.es_s + j]}")
   if fd.eff_n > 0 { sb.push(" uses "); _fmt_strs(ctx, fd.eff_s, fd.eff_n, " ", sb) }
-
-_push_docs(text str,li *sigs.LineIdx,ln uint,sb *Buf) uses alloc:
- first=ln
- while first>1:
-  t=str.trim_left(sigs.get_line(text,li,first-1))
-  if !str.starts_with(t,"///") || str.starts_with(t,"////"): break
-  first--
- if first==ln: return
- sb.push_byte('\n')
- for i in first..ln:
-  sb.push(f"\n{doc.strip_doc(sigs.get_line(text,li,i))}")
 
 // Partial documents can still have a complete AST for a local call or type.
 // Only use a unique declaration in this module, never a method by spelling.
@@ -86,21 +99,23 @@ _fallback(sm *tys.Sema,root uint,word str) uint uses alloc mem:
  if lsp_complete.shadowed(sm,root,key,word): return NO
  found
 
-target(sm *tys.Sema,root,off uint,word str) uint uses alloc mem io:
+target(sm *tys.Sema,root,off uint,word str,fid *uint) uint uses alloc mem io:
  ctx=sm.ctx
  if root>=ctx.mods.len || word.len==0: return NO
  if loc=lsp_def.resolve(sm,root,off):
   name=ctx.files[loc.file].src[loc.start..loc.end]
   for i..ctx.decls.len:
    d=&ctx.decls[i]
-   if d.file==loc.file && d.kind!=DK_TEST && d.name.ptr==name.ptr: return i
+   if d.file==loc.file && d.kind!=DK_TEST && d.name.ptr==name.ptr { *fid=loc.fid; return i }
   // A resolved local, field or type parameter must not inherit a global's docs.
   return NO
  src=ctx.files[ctx.mods[root].file].src
  if off>=src.len || word.len>src.len-off: return NO
  _fallback(sm,root,src[off..off+word.len])
 
-render(sm *tys.Sema,root,off uint,word str) Buf uses alloc mem io:
+render(sm *tys.Sema,root,off,len uint,lines const *sigs.LineIdx) Buf uses alloc mem io:
+ ctx=sm.ctx
+ word=ctx.files[ctx.mods[root].file].src[off..off+len]
  out=str.buf_new()
  md=str.buf_new()
  md.push("```qq\n")
@@ -110,15 +125,17 @@ render(sm *tys.Sema,root,off uint,word str) Buf uses alloc mem io:
   info.label(bid,&md)
   md.push("\n```\n\n");md.push(info.summary)
  else:
-  di=target(sm,root,off,word)
+  fid=NO; di=target(sm,root,off,word,&fid)
   if di==NO {out.push("null");return out}
-  ctx=sm.ctx
   d=ctx.decls[di]
-  fmt_decl(ctx,d,&md)
+  fmt_decl(sm,d,fid,&md)
   md.push("\n```")
   text=ctx.files[d.file].src
-  li=sigs.build_lines(text)
-  _push_docs(text,&li,d.line,&md)
+  scratch=sigs.LineIdx{}
+  li=lsp_workspace.lines_for(text,d.file==ctx.mods[root].file,lines,&scratch)
+  md.push("\n\n")
+  if doc.emit_doc_above(text,li,d.line,&md): md.truncate(md.len-1)
+  else: md.truncate(md.len-2)
  out.reserve(md.len+48)
  out.push("{\"contents\":{\"kind\":\"markdown\",\"value\":")
  json.push_str(&out,md.as_str())

@@ -68,12 +68,21 @@ import std/os
 main() uint uses io alloc panic:
  if os.argc()==1: trap()
  if os.argc()==2:
+  if os.argv(1)=="QQ_PROBE=argv":
+   if _=os.env("QQ_PROB"): assert(false)
+   assert(os.env_or("QQ_PROB","missing")=="missing")
+   assert((os.env("QQ_PROBE_EMPTY") ?? "missing")=="")
+   assert(os.env_or("QQ_PROBE_EMPTY","missing")=="")
+   assert(os.env_or("QQ_PROBE","missing")=="a=b")
+   puts("ARM_ENV_OK")
+   return 0
   for i..1 inv i<1: _=i
  if os.argc()==3 { a=[1,2]; return a[os.argc()] }
  assert(os.env_or("QQ_X64_TEST","")=="a=b c")
- if os.argc()==5 || os.argc()==6:
+ if os.argc()==24 || os.argc()==25:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
-  if os.argc()==6 { puts("child out"); eputs("child err"); exit(0x17f) }
+  assert(os.argv(os.argc()-1)=="log")
+  if os.argc()==25 { puts("child out"); eputs("child err"); exit(0x17f) }
   return 0x17f
  assert(os.argc()==4 && cpu_count()>0)
  assert(os.temp_dir()==os.argv(1))
@@ -83,14 +92,29 @@ main() uint uses io alloc panic:
  use buf=fs.read_buf(path) !_: trap()
  trust { free(path.ptr as *byte) }
  assert(buf.as_str()=="qq")
- av str[6]=[os.argv(0),"one two","","a\"b\\c","tail \\","log"]
- print_i(os.exec(av[..5]))
+ // The two launches straddle the small-argument allocation threshold.
+ av str[25]
+ for i,s in [os.argv(0),"one two","","a\"b\\c","tail \\"]: av[i]=s
+ for i in 5..av.len: av[i]="log"
+ print_i(os.exec(av[..24]))
  print_i(os.exec_stderr(av[..]))
  av[0]=os.argv(3)
- print_i(os.exec(av[..5]))
+ print_i(os.exec(av[..24]))
  print_i(os.exec_stderr(av[..]))
  0
 """
+
+# Both return and exit expose the low byte (127), distinct from launch failure.
+RUNTIME_STDOUT = "127\n127\n-1\n-1"
+RUNTIME_STDERR = "child out\nchild err"
+
+
+def runtime_files(directory):
+    data = directory / "input files"
+    data.mkdir()
+    sample = data / "a b"
+    sample.write_bytes(b"qq")
+    return data, sample, data / "absent"
 
 
 def expected_results():
@@ -147,19 +171,15 @@ def check(args, target, directory):
         run = subprocess.run([*runner, runtime, *(["x"] * n)], capture_output=True, timeout=30)
         if run.returncode != 1 or run.stderr != f"qq trap 0x{code:02x}\n".encode():
             raise AssertionError((target, code, run))
-    data = directory / "input files"
-    data.mkdir()
-    sample = data / "a b"
-    sample.write_bytes(b"qq")
-    cmd = [*runner, runtime, data, sample, data / "absent"]
+    data, sample, absent = runtime_files(directory)
+    cmd = [*runner, runtime, data, sample, absent]
     env = dict(os.environ, QQ_X64_TEST="a=b c", TMPDIR=str(data))
     if target == "x64-windows":
         env.pop("TMPDIR")
         env["TMP"] = str(data)
     run = subprocess.run(cmd, env=env, capture_output=True, check=True, timeout=30)
-    # Both return and exit expose the low byte (127), distinct from launch failure.
-    if (run.stdout.splitlines() != [b"127", b"127", b"-1", b"-1"] or
-            run.stderr.splitlines() != [b"child out", b"child err"]):
+    if (run.stdout.splitlines() != RUNTIME_STDOUT.encode().splitlines() or
+            run.stderr.splitlines() != RUNTIME_STDERR.encode().splitlines()):
         raise AssertionError((target, run.stdout, run.stderr))
     print(f"{target} arguments, environment, CPU, files and process launch passed")
 

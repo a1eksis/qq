@@ -12,12 +12,12 @@ Inspired by ilo’s `JOURNEY.md`, the v0.7.4 survey covered 142 compiler files, 
 
 | ID | Friction Pattern | Diagnostic | Status | Per-Site Workaround Cost (`o200k` / `cl100k`) | Retry Cost Impact |
 | --- | --- | --- | --- | ---: | --- |
-| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges; extended to shared local split points) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
-| `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3` (M3b-4/5; borrowed/owner projections remain `E131`) | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
+| `F01` | Disjoint mutable sub-slices of one array/buffer in a single call (`aead.seal(ss[0..32], ss[32..44], ...)`) | `E132` | `FIXED in v0.7.4` (constant-disjoint local-array/same-descriptor ranges, extended to shared local split points) | `+31` / `+31` tok | Eliminated for constant-bound disjoint slices |
+| `F02` | Fresh-owner scalar/optional field & `Vec`/`Buf` index projection (`_ = mk().n`, `mk().item != none`, `mk_vec()[i]`) | `E131` | `FIXED in v0.7.3` (M3b-4/5). Borrowed/owner projections remain `E131`. | `+3` / `+3` tok | Eliminated for fresh scalar/optional/index projections |
 | `F03` | Top-level `str` constants (`DATA = "..."`) rejected as non-const | `E124` | `FIXED in v0.7.4` (`.rodata` `str` consts, `.len`, defaults, `match`) | `+4` / `+4` tok | Eliminated across all 6 backends (`-10` `o200k` tok in `bench/agent_cost`) |
 | `F04` | Optional equality `opt == none` / `none == opt` fails late in C11 emit | C11 emit | `FIXED in v0.7.3` (both orders + nested `?T` + owning temp drop) | `+2` / `+2` tok | Eliminated across all 6 backends |
 | `F05` | Narrowing casts on bounded integer results (`&`, `>>`, `%`) | `E116` | `FIXED in v0.7.4` | `+3` / `+3` tok | Eliminated for proven final masks, unsigned shifts & remainders |
-| `F06` | Unbraced `: a; b` inline multi-stmt & `: { ... }` syntax habits | `E017` / `E100` | `E017` with a byte edit for unambiguous blocks | `+1` / `+1` tok | Medium (1 repair turn for Python/Rust transfer) |
+| `F06` | Inline `: a; b` and braced `: { ... }` | `E017` / `E100` | Optional colon on statement blocks where unambiguous | Unmeasured | Check the remaining repair cases |
 | `F07` | Splitting a module at the 500-line cap | Policy | Keep helpers inside the package where possible | Unmeasured | Check visibility and inferred effects after extraction |
 | `F08` | `qq safety --json` aggregates transitive `std/` `trust` into user `unsafe_blocks` | `qq safety` | `FIXED in v0.7.3` | `+80..250` tok/task if avoiding `std/` | Eliminated (`-718` `o200k` tok across 4 tasks via `root_unsafe_blocks`/`root_uses_mem`) |
 | `F09` | Explicit `use` boilerplate & rvalue/discard owner leaks (M3b-1/2/3) | `E131` / leak | `FIXED in v0.7.0–v0.7.2` | `+1` / `+1` tok (+ temp vars) | Eliminated (`-99.7%` explicit `use` in `std/`) |
@@ -62,12 +62,13 @@ In this checkout, the [range cases](../cases/constants.py) contrast `dx int=x-32
 ### `F06` — Inline `: a; b` and `: { ... }` Transfer Habits (`E017`, Rule Intentional)
 
 - **Observed during:** Cross-language agent authoring (`bench/agent_cost/tasks/04_kv_json/prog.qq`, `07_ringbuf/prog.qq`, and `ai.txt` draft): agents habitually write `if cond: { a; b }`, `f() uint: a = 1; a + 2`, or indented `catch:\n full:\n ...`.
-- Write `if cond { a; b }` for a block and `catch { tag: expr }` for an error handler. `: a; b` still needs braces.
+- `qq fmt` normalizes `if ready: { start(); update() }` to `if ready {start();update()}`. In a chain use plain braces when a branch could also construct a record. `: a; b` still needs braces. Use `catch { tag: expr }` for an error handler.
+- For `f() uint: a=1; a+2`, both compilers now report one `E017` on the semicolon. They resume at the next declaration. The [diagnostic fixture](../explain.py) checks two consecutive malformed functions. The recorded 434 to 128 bytes with `qq check --json p.qq` measure compiler output for this example only. Repair cost still requires a trial.
 - Preview `E017` edits with `qq c --fix --dry-run --json`. `--fix --atomic` rechecks before writing. The [repair cases](../fix_edits.py) cover typed locals, formatted strings and ambiguous record literals that must stay untouched.
 
 ### `F07` — 500-Line Per-File Cap Pressure (`POLICY — Ongoing`)
 
-- **Observed during:** Scaling `selfhost/src/` (`137` files, `48,072` LOC) and `std/` (`38` modules, `12,539` LOC) under `CONTRIBUTING.md`'s strict `<= 500` LOC cap (`std/json.qq` 500L + `std/json_ext.qq` 348L; `std/regex.qq` 498L + `std/regex_ext.qq` 334L; `std/sort.qq` 500L; `selfhost/src/a64_opt.qq`..`a64_opt6.qq`; 12 `safety_*.qq` files).
+- **At the time**, `selfhost/src/` had `137` files (`48,072` LOC) and `std/` had `38` modules (`12,539` LOC). `CONTRIBUTING.md` sets a strict `<= 500` LOC cap per file. The files included `std/json.qq` 500L + `std/json_ext.qq` 348L, `std/regex.qq` 498L + `std/regex_ext.qq` 334L, `std/sort.qq` 500L, `selfhost/src/a64_opt.qq`..`a64_opt6.qq`, and 12 `safety_*.qq` files.
 - **Visibility after a split.** A leading `_` limits a helper to its file. The [package cases](../cases/modules.py) show how `pkg` keeps a helper callable by siblings while direct external use gives `E113`. Public callers still declare inherited effects.
 
 ## Resolved Friction Patterns (`FIXED in v0.6.x – v0.7.3`)
@@ -85,7 +86,7 @@ In this checkout, the [range cases](../cases/constants.py) contrast `dx int=x-32
 
 ### `F10` — Contextual Narrowing of Untyped Integer Constants (`FIXED in v0.6.6`)
 
-- **Before (`v0.6.5`):** Unannotated constants like `MAX = 255` defaulted to `uint`, forcing `(MAX as byte)` across every smaller integer context (`+4` tokens per use; `-485` `o200k` tokens removed across `std/` in `v0.6.1`–`v0.6.6`).
+- **Before (`v0.6.5`),** unannotated constants like `MAX = 255` defaulted to `uint`, forcing `(MAX as byte)` across every smaller integer context (`+4` tokens per use). The net change was `-485` `o200k` tokens across `std/` in `v0.6.1`–`v0.6.6`.
 - **Resolution:** Unannotated constants retain exact pre-normalization values and narrow contextually when mathematically in range (raising `E116` on out-of-range) and promote to `f32`/`f64` when exact, while explicitly typed `const K uint = 1` stays strict.
 
 ### `F11` — Field-Sensitive `E130` Sibling Borrows & Mutation Locations (`FIXED in v0.6.1 + v0.7.1`)

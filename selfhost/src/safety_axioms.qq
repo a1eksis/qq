@@ -1,0 +1,358 @@
+/// Transitive reachability-exact extern FFI and trust/mem site manifest for `qq safety`.
+
+import ast.*; import tys.*; import pool.*; import sigs.*
+
+struct TrustSite:
+ fn_name, file str
+ line, trust_blocks, trust_arena uint
+ uses_mem, is_std bool
+
+struct ExtSite:
+ symbol, c_name, file str
+ line uint
+
+struct Axioms:
+ trust_sites Vec<TrustSite>
+ externs Vec<ExtSite>
+
+Axioms.close() uses alloc:
+ trust_sites.close()
+ externs.close()
+
+empty() Axioms uses alloc:
+ Axioms{trust_sites=vec.new<TrustSite>() externs=vec.new<ExtSite>()}
+
+struct _Walk:
+ sm const *Sema
+ fn_live, glob_live, ext_live *Vec<bool>
+ wl *Vec<uint>
+
+struct _TrustCnt: blocks, arena uint
+
+_mark_fn(w *_Walk, fid uint) uses alloc:
+ if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
+
+_mark_glob(w *_Walk, gi uint) uses alloc:
+ if gi < w.glob_live.len && !w.glob_live[gi]:
+  w.glob_live[gi] = true
+  _walk_e(w, w.sm.globals[gi].val, 0)
+
+_mark_ext(w *_Walk, xid uint) uses alloc:
+ if xid < w.ext_live.len && !w.ext_live[xid]:
+  w.ext_live[xid] = true
+  ex = w.sm.externs[xid]; ctx const *Ctx = w.sm.ctx
+  for i..ex.req_n: _walk_e(w, ctx.ids[ex.req_s + i], 0)
+  for i..ex.ens_n: _walk_e(w, ctx.ids[ex.ens_s + i], 0)
+
+_walk_if(w *_Walk, id, d uint) uses alloc:
+ ctx const *Ctx = w.sm.ctx
+ if id >= ctx.ifs.len || d > 256: return
+ df = &ctx.ifs[id]; _walk_e(w, df.cond, d + 1); _walk_ss(w, df.th_s, df.th_n, d + 1)
+ for i..df.el_n { el = &ctx.elifs[df.el_s + i]; _walk_e(w, el.cond, d + 1); _walk_ss(w, el.b_s, el.b_n, d + 1) }
+ _walk_ss(w, df.eb_s, df.eb_n, d + 1)
+
+_walk_match(w *_Walk, scrut, a_s, a_n, d uint) uses alloc:
+ ctx const *Ctx = w.sm.ctx; _walk_e(w, scrut, d + 1)
+ for i..a_n { ar = &ctx.arms[a_s + i]; _walk_ss(w, ar.b_s, ar.b_n, d + 1) }
+
+_walk_ss(w *_Walk, s, n, d uint) uses alloc:
+ if d > 256: return
+ sm = w.sm; ctx const *Ctx = sm.ctx
+ for i..n:
+  if s + i >= ctx.ids.len: return
+  sid = ctx.ids[s + i]
+  if sid >= ctx.stmts.len: continue
+  st = &ctx.stmts[sid]; k = st.kind
+  if k in SK_EXPR, SK_INCDEC, SK_WITH: _walk_e(w, st.a, d + 1)
+  elif k == SK_USE { _walk_e(w, st.a, d + 1); if sid < sm.sinfo.len && sm.sinfo[sid].extra != NO: _mark_fn(w, sm.sinfo[sid].extra) }
+  elif k == SK_DECL { if st.b != NO: _walk_e(w, st.b, d + 1) }
+  elif k == SK_UNPACK: _walk_e(w, st.c, d + 1)
+  elif k == SK_ASSIGN { _walk_e(w, st.a, d + 1); _walk_e(w, st.c, d + 1) }
+  elif k == SK_RETURN { if st.a != NO: _walk_e(w, st.a, d + 1) }
+  elif k == SK_GUARD { _walk_e(w, st.a, d + 1); if st.b == GK_RETURN && st.c != NO: _walk_e(w, st.c, d + 1) }
+  elif k == SK_IF: _walk_if(w, st.a, d + 1)
+  elif k == SK_WHILE { _walk_e(w, st.a, d + 1); for q..st.f { _walk_e(w, ctx.ids[st.e + q], d + 1) }; _walk_ss(w, st.b, st.c, d + 1) }
+  elif k in SK_FOR_RANGE, SK_FOR_ITER:
+   _walk_e(w, st.a, d + 1)
+   if st.b != NO: _walk_e(w, st.b, d + 1)
+   if k == SK_FOR_RANGE && st.filter != NO: _walk_e(w, st.filter as uint, d + 1)
+   for q..st.f: _walk_e(w, ctx.ids[st.e + q], d + 1)
+   _walk_ss(w, st.c, st.d, d + 1)
+  elif k == SK_MATCH: _walk_match(w, st.a, st.b, st.c, d + 1)
+  elif k in SK_DEFER, SK_TRUST: _walk_ss(w, st.a, st.b, d + 1)
+
+_walk_e(w *_Walk, id, d uint) uses alloc:
+ sm = w.sm; ctx const *Ctx = sm.ctx
+ if id == NO || id >= ctx.exprs.len || d > 256: return
+ if id < sm.einfo.len:
+  ei = sm.einfo[id]; rk = ei.rk
+  if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE: _mark_fn(w, ei.r1)
+  elif rk == RK_EXTERN: _mark_ext(w, ei.r1)
+  elif rk == RK_BUILTIN && ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
+  elif rk == RK_GLOBAL: _mark_glob(w, ei.r1)
+  elif rk == RK_PUSH_FSTR { _mark_fn(w, ei.r2); _mark_fn(w, ei.r3) }
+  if ei.iface_impl != NO && ei.iface_impl < sm.iimpls.len:
+   ii = sm.iimpls[ei.iface_impl]
+   for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
+ ex = &ctx.exprs[id]; k = ex.kind
+ if k in EK_UNARY, EK_CAST: _walk_e(w, ex.b, d + 1)
+ elif k == EK_BINARY { _walk_e(w, ex.b, d + 1); _walk_e(w, ex.c, d + 1) }
+ elif k in EK_INDEX, EK_COALESCE { _walk_e(w, ex.a, d + 1); _walk_e(w, ex.b, d + 1) }
+ elif k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_TRY, EK_GENERIC_REF: _walk_e(w, ex.a, d + 1)
+ elif k == EK_SLICE { _walk_e(w, ex.a, d + 1); if ex.b != NO: _walk_e(w, ex.b, d + 1); if ex.c != NO: _walk_e(w, ex.c, d + 1) }
+ elif k == EK_CALL { _walk_e(w, ex.a, d + 1); for i..ex.ival { _walk_e(w, ctx.cargs[ex.d + i].val, d + 1) } }
+ elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i], d + 1) }
+ elif k == EK_FSTR:
+  if id < sm.einfo.len { ei2 = sm.einfo[id]; _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }
+  for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe, d + 1) }
+ elif k == EK_IN { _walk_e(w, ex.a, d + 1); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i], d + 1) }
+ elif k == EK_STRUCT { for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val, d + 1) }
+ elif k == EK_IF: _walk_if(w, ex.a, d + 1)
+ elif k == EK_MATCH: _walk_match(w, ex.a, ex.b, ex.c, d + 1)
+ elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b, d + 1)
+ elif k == EK_CATCH { _walk_e(w, ex.a, d + 1); for i..ex.c { ca = &ctx.carms[ex.b + i]; _walk_ss(w, ca.b_s, ca.b_n, d + 1) } }
+
+_walk_fn(w *_Walk, fid uint, walk_defs bool) uses alloc:
+ sm = w.sm; ctx const *Ctx = sm.ctx; f = sm.fns[fid]
+ if walk_defs:
+  for pi..f.par_n { def = sm.fparams[f.par_s + pi].def_e; if def != NO: _walk_e(w, def, 0) }
+ for i..f.req_n: _walk_e(w, ctx.ids[f.req_s + i], 0)
+ for i..f.ens_n: _walk_e(w, ctx.ids[f.ens_s + i], 0)
+ _walk_ss(w, f.body_s, f.body_n, 0)
+ if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
+
+_cnt_ids(ctx const *Ctx, c *_TrustCnt, s, n, d uint):
+ for i..n: _cnt_e(ctx, c, ctx.ids[s + i], d)
+
+_cnt_if(ctx const *Ctx, c *_TrustCnt, id, d uint):
+ if id >= ctx.ifs.len || d > 256: return
+ df = &ctx.ifs[id]; _cnt_e(ctx, c, df.cond, d + 1); _cnt_ss(ctx, c, df.th_s, df.th_n, d + 1)
+ for i..df.el_n { el = &ctx.elifs[df.el_s + i]; _cnt_e(ctx, c, el.cond, d + 1); _cnt_ss(ctx, c, el.b_s, el.b_n, d + 1) }
+ _cnt_ss(ctx, c, df.eb_s, df.eb_n, d + 1)
+
+_cnt_match(ctx const *Ctx, c *_TrustCnt, id, s, n, d uint):
+ _cnt_e(ctx, c, id, d)
+ for i..n { ar = &ctx.arms[s + i]; _cnt_ss(ctx, c, ar.b_s, ar.b_n, d) }
+
+_cnt_ss(ctx const *Ctx, c *_TrustCnt, s, n, d uint):
+ if d > 256: return
+ for i..n:
+  if s + i >= ctx.ids.len: return
+  sid = ctx.ids[s + i]
+  if sid >= ctx.stmts.len: continue
+  st = &ctx.stmts[sid]; k = st.kind
+  if k == SK_TRUST { c.blocks++; if st.flag: c.arena++; _cnt_ss(ctx, c, st.a, st.b, d + 1) }
+  elif k == SK_IF: _cnt_if(ctx, c, st.a, d + 1)
+  elif k in SK_WHILE, SK_FOR_RANGE, SK_FOR_ITER:
+   _cnt_e(ctx, c, st.a, d + 1)
+   if k != SK_WHILE: _cnt_e(ctx, c, st.b, d + 1)
+   if k == SK_FOR_RANGE: _cnt_e(ctx, c, st.filter as uint, d + 1)
+   _cnt_ids(ctx, c, st.e, st.f, d + 1)
+   if k == SK_WHILE: _cnt_ss(ctx, c, st.b, st.c, d + 1)
+   else: _cnt_ss(ctx, c, st.c, st.d, d + 1)
+  elif k == SK_MATCH: _cnt_match(ctx, c, st.a, st.b, st.c, d + 1)
+  elif k == SK_DEFER: _cnt_ss(ctx, c, st.a, st.b, d + 1)
+  elif k == SK_ASSIGN { _cnt_e(ctx, c, st.a, d + 1); _cnt_e(ctx, c, st.c, d + 1) }
+  elif k == SK_DECL: _cnt_e(ctx, c, st.b, d + 1)
+  elif k == SK_GUARD { _cnt_e(ctx, c, st.a, d + 1); if st.b == GK_RETURN: _cnt_e(ctx, c, st.c, d + 1) }
+  elif k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE, SK_RETURN: _cnt_e(ctx, c, st.a, d + 1)
+  elif k == SK_UNPACK: _cnt_e(ctx, c, st.c, d + 1)
+
+_cnt_e(ctx const *Ctx, c *_TrustCnt, id, d uint):
+ if id == NO || id >= ctx.exprs.len || d > 256: return
+ ex = &ctx.exprs[id]; k = ex.kind
+ if k <= EK_DOTIDENT || k == EK_LAMBDA: return
+ if k == EK_TRUST { c.blocks++; if ex.flag: c.arena++; _cnt_ss(ctx, c, ex.a, ex.b, d + 1) }
+ elif k in EK_UNARY, EK_CAST: _cnt_e(ctx, c, ex.b, d + 1)
+ elif k == EK_BINARY { _cnt_e(ctx, c, ex.b, d + 1); _cnt_e(ctx, c, ex.c, d + 1) }
+ elif k in EK_INDEX, EK_COALESCE { _cnt_e(ctx, c, ex.a, d + 1); _cnt_e(ctx, c, ex.b, d + 1) }
+ elif k in EK_ADDROF, EK_DEREF, EK_TRY, EK_FIELD, EK_GENERIC_REF: _cnt_e(ctx, c, ex.a, d + 1)
+ elif k == EK_SLICE { _cnt_e(ctx, c, ex.a, d + 1); _cnt_e(ctx, c, ex.b, d + 1); _cnt_e(ctx, c, ex.c, d + 1) }
+ elif k == EK_CALL:
+  _cnt_e(ctx, c, ex.a, d + 1)
+  for i..ex.ival:
+   arg = &ctx.cargs[ex.d + i]
+   if !arg.is_def: _cnt_e(ctx, c, arg.val, d + 1)
+ elif k == EK_FSTR: _cnt_ids(ctx, c, ex.a, ex.c, d + 1)
+ elif k in EK_CHAINED, EK_ARRAY: _cnt_ids(ctx, c, ex.a, ex.b, d + 1)
+ elif k == EK_IN { _cnt_e(ctx, c, ex.a, d + 1); _cnt_ids(ctx, c, ex.b, ex.c, d + 1) }
+ elif k == EK_STRUCT { for i..ex.c: _cnt_e(ctx, c, ctx.lfields[ex.b + i].val, d + 1) }
+ elif k == EK_IF: _cnt_if(ctx, c, ex.a, d + 1)
+ elif k == EK_MATCH: _cnt_match(ctx, c, ex.a, ex.b, ex.c, d + 1)
+ elif k == EK_CATCH { _cnt_e(ctx, c, ex.a, d + 1); for j..ex.c { ca = &ctx.carms[ex.b + j]; _cnt_ss(ctx, c, ca.b_s, ca.b_n, d + 1) } }
+
+_mod_is_std(ctx const *Ctx, mi uint) bool:
+ if mi >= ctx.mods.len: return false
+ m = ctx.mods[mi]
+ m.is_std || (m.file < ctx.files.len && sigs.is_std_path(ctx.files[m.file].path))
+
+_last_std(p str) uint:
+ if p.len < 5: return NO
+ i = p.len - 5
+ while true:
+  if p[i] == '/' && p[i + 1] == 's' && p[i + 2] == 't' && p[i + 3] == 'd' && p[i + 4] == '/': return i
+  if i == 0: break
+  i--
+ NO
+
+_is_abs(p str) bool: (p.len > 0 && p[0] == '/') || source_path.volume(p) > 0
+
+_norm_file(ctx const *Ctx, sp *Pool, fi uint, is_std bool, root_dir str) str uses alloc mem:
+ if fi >= ctx.files.len: return "<input>"
+ raw = ctx.files[fi].path
+ p = if str.contains(raw, "\\"): source_path.logical(sp, raw, true) else: raw
+ if is_std || sigs.is_std_path(p):
+  if str.starts_with(p, "std/"): return p
+  pos = _last_std(p)
+  if pos != NO: return p[pos + 1..]
+  return pool.join2(sp, "std/", pool.path_base(p))
+ if !_is_abs(p):
+  while str.starts_with(p, "./"): p = p[2..]
+  return p
+ if root_dir.len > 0 && str.starts_with(p, root_dir):
+  if root_dir == "/": return p[1..]
+  if p.len > root_dir.len && p[root_dir.len] == '/': return p[root_dir.len + 1..]
+ pool.path_base(p)
+
+_fn_label(sm const *Sema, sp *Pool, fid uint) str uses alloc mem:
+ ctx const *Ctx = sm.ctx; f = &sm.fns[fid]
+ if f.is_test: return if f.name.len > 0: sp.dup(f.name) else: "test"
+ mn = if f.module < ctx.mods.len: ctx.mods[f.module].name else: ""
+ if f.decl == 0:
+  sb = f"{mn}.<lambda@{f.line}:{f.col}>"
+  return sp.take(&sb)
+ fd = ctx.fndecls[(f.decl as uint) - 1]
+ if fd.recv.len > 0:
+  sb = f"{mn}.{fd.recv}.{fd.name}"
+  return sp.take(&sb)
+ if mn.len > 0: pool.join3(sp, mn, ".", fd.name) else: fd.name
+
+_u_cmp(a, b uint) int: if a < b: -1 elif a > b: 1 else: 0
+
+_trust_cmp(a, b TrustSite) int:
+ c = str.cmp(a.file, b.file)
+ if c != 0: return c
+ if a.line != b.line: return _u_cmp(a.line, b.line)
+ str.cmp(a.fn_name, b.fn_name)
+
+_ext_cmp(a, b ExtSite) int:
+ c = str.cmp(a.file, b.file)
+ if c != 0: return c
+ if a.line != b.line: return _u_cmp(a.line, b.line)
+ c = str.cmp(a.symbol, b.symbol)
+ if c != 0: return c
+ str.cmp(a.c_name, b.c_name)
+
+_is_helper(sm const *Sema, fid uint) bool:
+ sm.drops.h_fids.len > 0 && sm.drops.h_map.has(fid)
+
+/// Computes transitively reachable trust/mem sites and extern FFI symbols from entry points.
+collect(sp *Pool, sm const *Sema, files *Vec<str>) Axioms uses alloc mem io:
+ ctx const *Ctx = sm.ctx
+ ax = Axioms{trust_sites=vec.new<TrustSite>() externs=vec.new<ExtSite>()}
+ win = source_path.windows(files)
+ rd = if files.len > 0: source_path.directory(sp, files[0], win) else: ""
+ root_dir = if _is_abs(rd): rd else: ""
+ use roots = source_path.roots(sp, files)
+ nf = sm.fns.len; ng = sm.globals.len; ne = sm.externs.len
+ use fn_live = vec.zeros<bool>(nf)
+ use glob_live = vec.zeros<bool>(ng)
+ use ext_live = vec.zeros<bool>(ne)
+ use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
+ w = _Walk{=sm fn_live=&fn_live glob_live=&glob_live ext_live=&ext_live wl=&wl}
+ has_main = sm.main_fn != NO
+ if has_main: _mark_fn(&w, sm.main_fn)
+ else:
+  for fid..nf:
+   f = sm.fns[fid]
+   if !f.is_test && !f.is_mono && !f.is_priv && f.decl != 0 && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))) && f.file < ctx.files.len && roots.has(ctx.files[f.file].path):
+    _mark_fn(&w, fid)
+  if w.wl.len == 0:
+   for fid..nf:
+    f = sm.fns[fid]
+    if f.is_test && f.file < ctx.files.len && roots.has(ctx.files[f.file].path): _mark_fn(&w, fid)
+ for gi..ng { if reach.startup(sm, gi): _mark_glob(&w, gi) }
+ qi = 0
+ while qi < w.wl.len { _walk_fn(&w, w.wl[qi], !has_main); qi++ }
+ use decl_slot = vec.zeros<uint>(ctx.fndecls.len + 1)
+ for fid..nf:
+  if !fn_live[fid] || _is_helper(sm, fid): continue
+  f = sm.fns[fid]
+  cnt = _TrustCnt{}
+  for pi..f.par_n { def = sm.fparams[f.par_s + pi].def_e; if def != NO: _cnt_e(ctx, &cnt, def, 0) }
+  _cnt_ids(ctx, &cnt, f.req_s, f.req_n, 0); _cnt_ids(ctx, &cnt, f.ens_s, f.ens_n, 0)
+  _cnt_ss(ctx, &cnt, f.body_s, f.body_n, 0)
+  um = ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0
+  if cnt.blocks == 0 && !um: continue
+  if !f.is_test && f.decl != 0:
+   di = f.decl as uint
+   if di < decl_slot.len && decl_slot[di] != 0:
+    st = &ax.trust_sites[decl_slot[di] - 1]
+    if cnt.blocks > st.trust_blocks: st.trust_blocks = cnt.blocks
+    if cnt.arena > st.trust_arena: st.trust_arena = cnt.arena
+    if um: st.uses_mem = true
+    continue
+   is_std = _mod_is_std(ctx, f.module)
+   fd = ctx.fndecls[di - 1]
+   file = _norm_file(ctx, sp, fd.file, is_std, root_dir)
+   nm = _fn_label(sm, sp, fid)
+   ax.trust_sites.push(TrustSite{fn_name=nm file=file line=fd.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=um is_std=is_std})
+   if di < decl_slot.len: decl_slot[di] = ax.trust_sites.len
+  else:
+   is_std = _mod_is_std(ctx, f.module)
+   file = _norm_file(ctx, sp, f.file, is_std, root_dir)
+   nm = _fn_label(sm, sp, fid)
+   merged = false
+   for si..ax.trust_sites.len:
+    ex_s = &ax.trust_sites[si]
+    if ex_s.line == f.line && ex_s.file == file && ex_s.fn_name == nm:
+     if cnt.blocks > ex_s.trust_blocks: ex_s.trust_blocks = cnt.blocks
+     if cnt.arena > ex_s.trust_arena: ex_s.trust_arena = cnt.arena
+     if um: ex_s.uses_mem = true
+     merged = true; break
+   if !merged:
+    ax.trust_sites.push(TrustSite{fn_name=nm file=file line=f.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=um is_std=is_std})
+ for gi..ng:
+  if !glob_live[gi]: continue
+  g = sm.globals[gi]
+  cnt = _TrustCnt{}; _cnt_e(ctx, &cnt, g.val, 0)
+  if cnt.blocks == 0: continue
+  is_std = _mod_is_std(ctx, g.module)
+  mn = if g.module < ctx.mods.len: ctx.mods[g.module].name else: ""
+  nm = if mn.len > 0: pool.join3(sp, mn, ".", g.name) else: g.name
+  file = _norm_file(ctx, sp, g.file, is_std, root_dir)
+  ax.trust_sites.push(TrustSite{fn_name=nm file=file line=g.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=false is_std=is_std})
+ for xid..ne:
+  if !ext_live[xid]: continue
+  ex = sm.externs[xid]
+  is_std = _mod_is_std(ctx, ex.module)
+  file = _norm_file(ctx, sp, ex.file, is_std, root_dir)
+  mn = if ex.module < ctx.mods.len: ctx.mods[ex.module].name else: ""
+  sym = if mn.len > 0: pool.join3(sp, mn, ".", ex.name) else: ex.name
+  ax.externs.push(ExtSite{symbol=sym c_name=ex.link file=file line=ex.line})
+ if ax.trust_sites.len > 1: ax.trust_sites.sort_by(|a, b| _trust_cmp(*a, *b))
+ if ax.externs.len > 1: ax.externs.sort_by(|a, b| _ext_cmp(*a, *b))
+ ax
+
+/// Appends transitive reachable axiom fields to a `qq safety --json` object.
+write_json(ax const *Axioms, out *Buf) uses alloc:
+ out.push(f",\"reachable_trust_count\":{ax.trust_sites.len},\"reachable_extern_count\":{ax.externs.len},\"reachable_trust_sites\":[")
+ for i..ax.trust_sites.len:
+  s = ax.trust_sites[i]
+  if i > 0: out.push_byte(',')
+  out.push("{\"fn\":"); sigs.push_jstr(out, s.fn_name)
+  out.push(",\"file\":"); sigs.push_jstr(out, s.file)
+  out.push(f",\"line\":{s.line},\"trust_blocks\":{s.trust_blocks},\"trust_arena\":{s.trust_arena},\"uses_mem\":")
+  out.push(if s.uses_mem: "true" else: "false")
+  out.push(",\"is_std\":")
+  out.push(if s.is_std: "true" else: "false")
+  out.push_byte('}')
+ out.push("],\"reachable_externs\":[")
+ for i..ax.externs.len:
+  e = ax.externs[i]
+  if i > 0: out.push_byte(',')
+  out.push("{\"symbol\":"); sigs.push_jstr(out, e.symbol)
+  out.push(",\"c_name\":"); sigs.push_jstr(out, e.c_name)
+  out.push(",\"file\":"); sigs.push_jstr(out, e.file)
+  out.push(f",\"line\":{e.line}"); out.push_byte('}')
+ out.push_byte(']')

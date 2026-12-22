@@ -15,13 +15,13 @@ def _check(name, body):
 
 CASES = [
     *[
-        _run(kind, f"""f(flag bool) uses mem:
+        _run(kind, f"""f(flag bool) uses state:
  a ?Leaf=Leaf{{1}}
  b ?Leaf=Leaf{{2}}
  {head} x=({select}):
   record(x.n+3){tail}
  record(8)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==41825281&&count==8)
@@ -31,11 +31,11 @@ main() uses mem:
             ("while", "while", "match flag { true: a, false: b }", "\n  break"),
         )
     ],
-    _run("if_none", """f(flag bool) uses mem:
+    _run("if_none", """f(flag bool) uses state:
  a ?Leaf=Leaf{1}
  if x=(if flag: a else: none): record(x.n+1)
  record(3)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==21331&&count==5)
@@ -51,21 +51,21 @@ peek(p const *?Leaf) uint:
   n=x.n
   break
  n
-read() uses mem:
+read() uses state:
  a ?Leaf=Leaf{3}
  b ?Leaf=none
  assert(pick(&a,&b)==3 && pick(&b,&a)==3 && pick(&b,&b)==0)
  assert(peek(&a)==3 && peek(&b)==0 && count==0)
  if x=a: record(x.n+1)
  record(8)
-main() uses mem:
+main() uses state:
  read()
  assert(trace==438 && count==3)
 """),
-    _check("optional_const", """edit(p const *?Leaf) uses mem:
+    Case("transfer_optional_const", "temporal", "check", "err:E114", _TRACE + """edit(p const *?Leaf):
  if x = *p: x.n++
-"""),
-    _check("optional_return", """take(p const *?Leaf) Leaf uses mem:
+""", selfhost_strict=True),
+    _check("optional_return", """take(p const *?Leaf) Leaf uses state:
  if x = *p: return x
  Leaf{0}
 """),
@@ -88,7 +88,7 @@ via_ptr(r const *Row) uint:
  if x=*p: return x.n
  0
 
-read() uses mem:
+read() uses state:
  a=Row{41,Leaf{3}}
  b=Row{42,Leaf{5}}
  empty=Row{43,none}
@@ -96,27 +96,27 @@ read() uses mem:
  assert(peek(&a)==3 && via_ptr(&a)==3)
  assert(peek(&empty)==0 && via_ptr(&empty)==0 && count==0)
 
-main() uses mem:
+main() uses state:
  read()
  assert(trace==53 && count==2)
 """),
     _check("optional_field_move", """struct Row: item ?Leaf
-take(r const *Row) Leaf uses mem:
+take(r const *Row) Leaf uses state:
  if x=r.item: return x
  Leaf{0}
 """),
     _check("optional_field_extract", """struct Row: item ?Leaf
-read(r const *Row) uint uses mem:
+read(r const *Row) uint uses state:
  x=r.item else return 0
  x.n
 """),
-    _check("optional_field_edit", """struct Row: item ?Leaf
-edit(r const *Row) uses mem:
+    Case("transfer_optional_field_edit", "temporal", "check", "err:E114", _TRACE + """struct Row: item ?Leaf
+edit(r const *Row):
  if x=r.item: x.n++
-"""),
+""", selfhost_strict=True),
     *[
         _check("optional_field_" + name, f"""struct Row: item ?Leaf
-read(r {ty}) uses mem:
+read(r {ty}) uses state:
  if x=r.item: record(x.n)
 """)
         for name, ty in (("value", "Row"), ("mutable", "*Row"))
@@ -167,18 +167,18 @@ main():
             ("scalar", "if n=r.tag", "row.tag=none; _=n", ""),
         )
     ],
-    _check("optional_taken", """take(a ?Leaf) uses mem:
+    _check("optional_taken", """take(a ?Leaf) uses state:
  if x=a: record(x.n)
  if y=a: record(y.n)
 """),
     *[
         _run(kind, f"""enum E: A(Leaf), B(Leaf)
-f(flag bool) uses mem:
+f(flag bool) uses state:
  a=E.A(Leaf{{1}})
  b=E.B(Leaf{{2}})
  match ({select}) {{ A(x): record(x.n+3), B(x): record(x.n+3) }}
  record(8)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==41825281&&count==8)
@@ -188,23 +188,23 @@ main() uses mem:
         )
     ],
     _run("match_default", """enum E: A(Leaf), Empty
-f(flag bool) uses mem:
+f(flag bool) uses state:
  a ?E=if flag: E.A(Leaf{1}) else: none
  b=E.A(Leaf{2})
  match (a ?? b) { A(x): record(x.n+3), Empty: record(7) }
  record(8)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==4182528&&count==7)
 """),
-    _check("use_chosen", """f(flag bool) uses mem:
+    _check("use_chosen", """f(flag bool) uses state:
  a ?Leaf=Leaf{1}
  if x=(if flag: a else: none): record(x.n)
  if y=a: record(y.n)
 """),
     _check("use_selected_enum", """enum E: A(Leaf), Empty
-f(flag bool) uses mem:
+f(flag bool) uses state:
  e=E.A(Leaf{1})
  match (if flag: e else: E.Empty) { A(x): record(x.n), Empty: record(2) }
  match e { A(x): record(x.n), Empty: record(3) }
@@ -214,44 +214,44 @@ f(flag bool) uses mem:
 CASES += [
     _run("try", """enum E: A(Leaf), Empty
 get(ok bool) E!bad { ok else bad; E.A(Leaf{1}) }
-trial(ok bool)!bad uses mem:
+trial(ok bool)!bad uses state:
  match get(ok)? { A(x): record(x.n+3), Empty: record(7) }
  record(8)
-main() uses mem:
+main() uses state:
  trial(true) !bad: record(5)
  trial(false) !bad: record(5)
  assert(trace==4185&&count==4)
 """),
     _run("catch", """get(ok bool) ?Leaf!bad { ok else bad; Leaf{1} }
-f(ok bool) uses mem:
+f(ok bool) uses state:
  b ?Leaf=Leaf{2}
  if x=(get(ok) !bad: b): record(x.n+3)
  record(8)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==4182528&&count==7)
 """),
     _run("wild", """enum E: A(Leaf), B(Leaf), Empty
-f(flag bool) uses mem:
+f(flag bool) uses state:
  a=E.A(Leaf{1})
  b=E.B(Leaf{2})
  match (if flag: a else: b) { A(x): record(x.n+3), _: record(9) }
  record(8)
-main() uses mem:
+main() uses state:
  f(true)
  f(false)
  assert(trace==41822981&&count==8)
 """),
     _run("ignored", """enum E: Single(Leaf), Pair(Leaf,Leaf), Empty
 make(k uint) E: if k==0: E.Single(Leaf{1}) elif k==1: E.Pair(Leaf{2},Leaf{3}) else: E.Empty
-main() uses mem:
+main() uses state:
  for i..3:
   match make(i) { Pair(_,_) | Single(_): record(7), _: record(8) }
  assert(trace==173278&&count==6)
 """),
     _check("nonexhaustive", """enum E: A(Leaf), B(Leaf)
-f(flag bool) uses mem:
+f(flag bool) uses state:
  a=E.A(Leaf{1})
  b=E.B(Leaf{2})
  match (if flag: a else: b) { A(x): record(x.n) }
@@ -270,28 +270,28 @@ CASES += [
  source(n) !one|two|three: {}
  (source(n) catch {one|two|three: {}})?
  v
-restore(v *Leaf,n uint) uses mem:
+restore(v *Leaf,n uint) uses state:
  v.close()
  (source(n) catch {_: {}})?
  *v=Leaf{n+5}
-finish(v *Leaf,n uint)!one|two|three uses mem:
+finish(v *Leaf,n uint)!one|two|three uses state:
  v.close()
  source(n)?
-release(v *Leaf,n uint) uses mem:
+release(v *Leaf,n uint) uses state:
  source(n) !one|two: {} !three: {}
  (source(n) catch {_: {}})?
  finish(v,n) !_: {}
-main() uses mem:
+main() uses state:
  for n..4:
   v=make(n)
   restore(&v,n)
   release(&v,n)
  assert(trace==15263748&&count==8)
 """),
-    _check("catch_partial", _SOURCE + """release(v *Leaf,n uint)!three uses mem:
+    _check("catch_partial", _SOURCE + """release(v *Leaf,n uint)!three uses state:
  source(n) !one|two: {}
  v.close()
-f(n uint)!three uses mem:
+f(n uint)!three uses state:
  v=Leaf{1}
  release(&v,n)?
 """),

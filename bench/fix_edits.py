@@ -215,29 +215,26 @@ def check(qq, stage0, wd):
             assert path.read_bytes() == expected
 
     verify('YES=true\nmain() uses alloc:\n use s=f"猫 {if YES@{ i=1; i++; i } else: 0}"\n assert(s.len>0)\n', " ", old=":")
-    verify('FLAG=1\nmain() { x=1; if x==FLAG@{x++} }\n', " ", old=":")
+    verify('FLAG=1\nmain() { x=1; _=if x==FLAG@{x++; x} else { 0 } }\n', " ", old=":")
     verify('peek() uint@ { pad byte[64]; pad[0] as uint }\n'
            'reset() void@ { n uint; _=n }\n'
            'next() uint@ { n byte=4; n as uint }\n', old=":")
     verify('peek() uint@{ // scratch\r\n pad byte[64]\r\n pad[0] as uint\r\n}\r\n'
            'last() byte@{ b byte[2]=[1,2]; b[1] }\n', " ", " ", old=":")
-    verify('struct C: n uint\nC.update(): n++\n'
-           'main() uses io { _="漢"; ready=true; c=C{0}; if ready@ { print_u(1) }; '
-           'if ready@{assert(ready); print_u(2)\n c.update();} }\n', "", " ", old=":")
-    verify('main() { ready=true; x=8; if ready@ { x >>= 1 }; if ready@ { use:=x; assert(use==4) } }\n', old=":")
-    verify('main() { ready=true; x=8; if ready@ {\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
-           'else@ { assert(x>0); y:=x; assert(y==8) } }\r\n', old=":")
-    verify('step(n uint) uint@ { v=n+1; return v }\r\n'
-           'main() { _="漢🙂"; n=0; if n==0@ { n++ }; if n==1@ { n++; assert(step(n)==3) } }\r\n', old=":")
+    # Only the function body needs repair. The statement controls must stay byte-identical.
+    verify('start(): assert(true)\r\nupdate(): assert(true)\r\n'
+           'main() { _="漢🙂"; ready=true; x=8; if ready: { start(); update() }\r\n'
+           ' if ready:{\r\n assert(x>0)\r\n x >>= 1\r\n}\r\n'
+           ' else: { use:=x; assert(use==8) }; assert(step(x)==5) }\r\n'
+           'step(n uint) uint@ { v=n+1; return v }\r\n', old=":")
     for q in filter(None, (qq, stage0)):
         # A split condition or type argument can resemble a second assignment.
         for body in ("{req=if\n n:=x: n else: 0}", "{v=x as Box<Box<\n uint>>=n}"):
             path.write_text("build(x ?uint) Config: " + body + "\n")
             report_ = report(q, 1, "--fix", "--dry-run")
             assert not report_.get("edits") and all(e["code"] != "E017" for e in report_["errors"])
-        for stmt in ("if true: { val() }", "if true: { x=assert(true) }", "if true: { with(true) }",
-                     "if true: { assert(true), assert(false) }", "if true: { assert(true); val() }"):
-            path.write_text("val() uint: 3\nwith(b bool): assert(b)\nmain() { " + stmt + " }\n")
+        for fields in ("val()", "x=assert(true)", "with(true)", "assert(true), assert(false)", "assert(true); val()"):
+            path.write_text("val() uint: 3\nwith(b bool): assert(b)\nmain(): { " + fields + " }\n")
             issue = report(q, 1, "--fix", "--dry-run")
             assert not issue.get("edits") and [e["code"] for e in issue["errors"]] == ["E116"], issue
         # Syntax errors take precedence over a repairable missing effect in a different function.
@@ -269,6 +266,8 @@ trio(pad byte[2],byte byte[2]) Trio: {pad byte[0]; pad[0]}
 pick_trio<uint>(pad byte[2],byte byte[2]) uint: {pad byte[0]; pad[0]}
 check_trio() Trio: pick_trio<Trio>([1,2],[3,4])
 scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
+FLAG=1
+tick(x uint) uint { if x==FLAG:{ x++ }; x }
 """)
     for attempt in range(2):
         before = path.read_bytes()
@@ -276,6 +275,7 @@ scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
             assert not report(q, 0, "--fix", "--dry-run").get("edits")
             assert path.read_bytes() == before
         dense = subprocess.check_output([qq, "fmt", "--dense", path.name], cwd=wd, timeout=10)
+        assert b"FLAG {x++}" in dense
         if attempt:
             assert dense == before
         path.write_bytes(dense)
@@ -294,7 +294,8 @@ scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
         for flags in (("--dry-run",), ()):
             result = report(q, 1, "--fix", *flags)
             err, = result["errors"]
-            assert err["code"] == "E112" and not err.get("fix") and not result.get("edits"), result
+            assert err["code"] == "E112" and "'read'" in err["msg"], result
+            assert not err.get("fix") and not result.get("edits"), result
             assert path.read_bytes() == before
 
         # Inserting '?' on a branch result would skip the outer handler.
@@ -307,15 +308,31 @@ scope(with uint[2], p Pair) uint { with [p][0]; with[a] }
                 result = report(q, 1, "--fix", *flags)
                 err, = result["errors"]
                 assert (err["code"], err["line"], err["col"]) == ("E112", 2, line.rindex("read()") + 1), result
-                assert "outer handler" in err["msg"] and not err.get("fix") and not result.get("edits"), result
+                assert "'a|b'" in err["msg"] and "outer handler" in err["msg"], result
+                assert not err.get("fix") and not result.get("edits"), result
                 assert path.read_bytes() == before
 
-    verify("read() uint!a|b uses mem: fail b\nprobe() uint: trust {read()@}\n", "?")
+    verify("read() uint!a|b uses mem: fail b\nmain() uint: trust {read()@}\n", "?")
+    # The repaired call propagates the tag out of main, including under schedule replay.
+    child = subprocess.run([qq, "run", "-t", "interp", "--interleave=2", path.name],
+                           cwd=wd, capture_output=True, timeout=15)
+    assert child.returncode == 1 and b"returned error 'b'" in child.stderr and b"trap" not in child.stderr, child
+    for compiler in filter(None, (qq, stage0)):
+        child = subprocess.run([compiler, "run", path.name], cwd=wd, capture_output=True, timeout=15)
+        assert (child.returncode, child.stdout, child.stderr) == (1, b"", b"qq error: b\n"), child
     verify("f() bool!x: fail x\ng() uint: trust {if f()@: 1 else: 0} catch 7\n", "?")
 
-    # A direct memory effect and implicit destruction need one header edit.
-    verify("import std/sync\nstruct W: ms sync.Mutex[2]\nf()@: _=W{}\n", " uses mem alloc sync")
-    verify("import std/vec\nf(v vec.Vec<uint>) uses io@: _=v.ptr\n", " mem alloc")
+    # Missing mem needs review, even when implicit cleanup also adds effects.
+    before = (b"import std/sync\nimport std/vec\nstruct W: ms sync.Mutex[2]\nf(): _=W{}\n"
+              b"g(v vec.Vec<uint>) uses io: _=v.ptr\nh(s str): _=s.ptr\n")
+    path.write_bytes(before)
+    for q in filter(None, (qq, stage0)):
+        for flags in (("--dry-run",), (), ("--atomic",)):
+            plan = report(q, 1, "--fix", *flags)
+            errors = plan["errors"]
+            assert len(errors) == 3 and all(e["code"] == "E105" and "mem" in e["msg"] and "fix" not in e for e in errors), plan
+            assert not plan.get("edits") and not plan.get("fixed") and path.read_bytes() == before, plan
+    verify("import std/vec\nf(v vec.Vec<uint>) uses mem@: _=v.ptr\n", " alloc")
     verify('f(x=1) uint!bad: x\nmain() { a=f(f()@)@; b=1+f()@ }\n')
     verify('f(x) uint!bad: x\r\nmain(): _=f(\r\n 2 // )\r\n )@+1')
     verify('f() str!bad: "a"\nmain(): _=@f()@[0]\n', "(", "?)")

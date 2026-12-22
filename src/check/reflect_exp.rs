@@ -299,7 +299,7 @@ impl Checker<'_> {
             Stmt::Trust { is_arena, body } => { let b2 = self.rf_expand_stmts(arena, &body, ec, lim); out.push(arena.stmt(Stmt::Trust { is_arena, body: b2 }, span)); }
             Stmt::With(e) => { let e2 = self.rf_expand_expr(arena, e, ec, lim); out.push(arena.stmt(Stmt::With(e2), span)); }
             Stmt::UseBind { name, value } => { let v2 = self.rf_expand_expr(arena, value, ec, lim); ec.scope.push(name.clone()); out.push(arena.stmt(Stmt::UseBind { name, value: v2 }, span)); }
-            Stmt::Unpack { names, value } => { let v2 = self.rf_expand_expr(arena, value, ec, lim); for n in &names { ec.scope.push(n.clone()); } out.push(arena.stmt(Stmt::Unpack { names, value: v2 }, span)); }
+            Stmt::Unpack { names, value, shadow } => { let v2 = self.rf_expand_expr(arena, value, ec, lim); for n in &names { ec.scope.push(n.clone()); } out.push(arena.stmt(Stmt::Unpack { names, value: v2, shadow }, span)); }
         }
         false
     }

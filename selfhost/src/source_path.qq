@@ -67,6 +67,30 @@ resolve_exe(sp *Pool,a0 str) str uses io alloc mem:
   if pe.len>0: return pe
  ""
 
+/// Resolve a Windows build tool strictly from absolute PATH directories outside CWD.
+resolve_win_tool(sp *Pool, tool str) str uses io alloc mem:
+ if tool.len==0: return ""
+ path_env=os.env_or("PATH","")
+ cwd=pkg_cache.canon(sp,".")
+ if path_env.len==0 || cwd.len==0: return ""
+ has_ext=tool.len>=4 && str.eq_ignore_ascii(tool[tool.len-4..],".exe")
+ exe=if has_ext: tool else: join2(sp,tool,".exe")
+ i=0
+ while i<path_env.len:
+  st=i
+  while i<path_env.len && path_env[i]!=';': i++
+  ent=str.trim(path_env[st..i])
+  if i<path_env.len: i++
+  if ent.len>=2 && ent[0]=='"' && ent[ent.len-1]=='"': ent=ent[1..ent.len-1]
+  if ent.len==0: continue
+  norm=logical(sp,ent,true)
+  if volume(norm)==0: continue
+  cdir=pkg_cache.canon(sp,norm)
+  if cdir.len==0 || str.eq_ignore_ascii(cdir,cwd): continue
+  hit=_exe_hit(sp,pkg_cache.join_raw(sp,cdir,exe))
+  if hit.len>0 && !str.eq_ignore_ascii(parent(hit,true),cwd): return hit
+ ""
+
 // Retain the caller's spelling in diagnostics, edit records and query identities.
 input(sp *Pool,p str,win bool) str uses alloc:
  if win: sp.dup(p) else: norm_path(sp,p)
@@ -161,3 +185,16 @@ assign_origins(ctx *ast.Ctx,sp *Pool,q const *Vec<load.QMod>,seen const *map.Str
  for i..ctx.mods.len:
   id=if ids[i]==ast.NO: 0 as word else: ids[i]
   if ctx.mods[i].origin!=id { ctx.mods[i].origin=id; plan.changed=true }
+
+run_static_ar(sp *Pool, is_mac, is_win bool, link_out, tmp_o str) int uses io alloc mem:
+ if is_mac:
+  ar_av str[6] = ["libtool", "-static", "-D", "-o", link_out, tmp_o]
+  return os.exec(ar_av[..])
+ rw = on_windows()
+ ar = if rw: resolve_win_tool(sp, "ar") else: "ar"
+ ar_d str[4] = [ar, "rcsD", link_out, tmp_o]
+ rc = if ar.len > 0: os.exec(ar_d[..]) else: -1
+ if (is_win || rw) && rc == -1 { ar_d[0] = if rw: resolve_win_tool(sp, "llvm-ar") else: "llvm-ar"; rc = if ar_d[0].len > 0: os.exec(ar_d[..]) else: -1 }
+ if rc > 0 { ar_d[1] = "rcs"; rc = os.exec(ar_d[..]) }
+ if (is_win || rw) && rc == -1: io.eprintln("qq build: -t staticlib requires ar or llvm-ar on PATH outside current directory")
+ rc

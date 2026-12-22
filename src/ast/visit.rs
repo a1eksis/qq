@@ -65,7 +65,7 @@ pub(crate) trait Visit<'a> {
                 }
                 Stmt::DeclVar { name, value, ty } => { self.ty(ty); if let Some(v) = value { self.expr(*v); } self.bind(name); }
                 Stmt::UseBind { name, value } => { self.expr(*value); self.bind(name); }
-                Stmt::Unpack { names, value } => { self.expr(*value); for n in names { self.assign(n); } }
+                Stmt::Unpack { names, value, .. } => { self.expr(*value); for n in names { self.assign(n); } }
                 Stmt::IncDec { target: e, .. } | Stmt::Expr(e) | Stmt::With(e) | Stmt::Return(Some(e)) => self.expr(*e),
                 Stmt::Guard { cond, action } => {
                     self.expr(*cond);

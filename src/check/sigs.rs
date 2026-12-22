@@ -19,7 +19,9 @@ impl Checked {
             }
             for f in &self.fns {
                 if self.show_fn(mi, f, opts) {
-                    push_line_prefix(&mut out, opts, sm, f.span); out.push_str(&self.fmt_fn_sig(f, sm)); out.push('\n');
+                    push_line_prefix(&mut out, opts, sm, f.span);
+                    out.push_str(&self.fmt_fn_sig(f, sm, f.effective_effects()));
+                    out.push('\n');
                 }
             }
             for d in &m.decls {
@@ -56,7 +58,7 @@ impl Checked {
                     }
                     Decl::Global { name, .. } => {
                         if let Some(g) = self.globals.iter().find(|g| g.module == mi && g.name == *name) {
-                            globals.push(self.json_item(mi, name, &json_kv("ty", &self.types.display(g.ty))));
+                            globals.push(self.json_item(mi, name, &json_kv("ty", &self.result_label(g.ty))));
                         }
                     }
                     Decl::ErrAlias { name, .. } => {
@@ -140,7 +142,7 @@ impl Checked {
                 }).collect();
                 let mut fp = Vec::new();
                 let eff = f.effective_effects();
-                push_fn_tail(&mut fp, &ps, &self.types.display(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
+                push_fn_tail(&mut fp, &ps, &self.result_label(f.ret), f.errs.iter().map(String::as_str), eff.names(), (f.has_trust, f.has_arena_trust));
                 fns.push((f.span.start, self.json_item(mi, &f.display_name(&self.types), &fp.join(","))));
             }
             fns.sort_by_key(|(offset, _)| *offset);
@@ -231,7 +233,7 @@ impl Checked {
             }
             Decl::Global { name, .. } => {
                 let g = self.globals.iter().find(|g| g.module == mi && g.name == *name)?;
-                Some(format!("mut {name} {}", self.types.display(g.ty)))
+                Some(format!("mut {name} {}", self.result_label(g.ty)))
             }
             Decl::ErrAlias { name, .. } => {
                 let tags: Vec<&str> = self.err_aliases.get(&(mi, name.clone()))?.iter().map(String::as_str).collect();
@@ -291,18 +293,17 @@ impl Checked {
         }
     }
 
-    fn fmt_fn_sig(&self, f: &FnSig, sm: Option<&SourceMap>) -> String {
+    pub(super) fn fmt_fn_sig(&self, f: &FnSig, sm: Option<&SourceMap>, eff: Effects) -> String {
         let ps = fmt_names(f.params.iter().enumerate().map(|(i, (n, t, uf))| Named {
             use_fields: *uf, default: f.default_of(i).map(|d| super::defaults::fmt_default_expr(&self.program.arena, d, sm)),
             ..named(n, self.types.display(*t))
         }), false, true);
         let mut line = format!("{}({})", f.display_name(&self.types), ps);
-        if f.ret != self.types.void { line.push(' '); line.push_str(&self.types.display(f.ret)); }
+        if f.ret != self.types.void { line.push(' '); line.push_str(&self.result_label(f.ret)); }
         if !f.errs.is_empty() {
             let tags: Vec<&str> = f.errs.iter().map(String::as_str).collect();
             line.push('!'); line.push_str(&tags.join("|"));
         } else if f.fallible { line.push('!'); }
-        let eff = f.effective_effects();
         if !eff.is_empty() { line.push_str(&format!(" uses {}", eff.format())); }
         if f.has_trust { line.push_str(if f.has_arena_trust { " [trust arena]" } else { " [trust]" }); }
         if sm.is_some() && let Some((_, _, reqs, ens, _)) = self.fn_bodies.iter().find(|b| b.0 == f.id) {

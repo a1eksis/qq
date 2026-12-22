@@ -1,28 +1,30 @@
 /// Threads, atomics, channels, and parallel worker pool tests.
 
+import std/cell
 import std/par
 import std/str
 import std/sync
+import std/vec
 
-struct Scan: text str.Buf, target byte
-
-_count(job Scan) uint uses alloc:
- hits=0
- for b in job.text if b==job.target: hits++
- hits
-
-_inc(total par.SharedLock<uint>) uses alloc sync panic:
- g=total.lock()
- g.set(g.get()+1)
+_increment(total par.SharedLock<uint>):
+ move || {
+  g=total.lock()
+  g.set(g.get()+1)
+ }
 
 test "typed workers transfer an owner and join without raw arguments":
- job=Scan{str.repeat("one\ntwo\n",3),'\n'}
- worker=par.go(_count,job) !thread: trap()
+ text=str.repeat("one\ntwo\n",3)
+ target='\n'
+ worker=par.spawn(move || {
+  hits=0
+  for b in text if b==target: hits++
+  hits
+ }) !thread: trap()
  assert(worker.join()==6)
  total=par.shared_lock<uint>(0)
- t=par.go_void(_inc,total.clone()) !thread: trap()
+ t=par.spawn(_increment(total.clone())) !thread: trap()
  group=par.scope()
- group.go(_inc,total.clone()) !thread: trap()
+ group.spawn(_increment(total.clone())) !thread: trap()
  group.wait()
  _=t.join()
  assert(total.get()==2 && total.strong_count()==1)
@@ -80,3 +82,46 @@ test "worker pool par_for":
  total = sync.atomic(0)
  sync.par_for(&p, 100000, _par_sum, (&total) as uint)
  assert(total.load() == 99999 * 100000 / 2)
+
+struct _CntInner: mu sync.Mutex, val uint
+struct _SafeCounter: _inner cell.SyncCell<_CntInner>
+_safe_counter() _SafeCounter uses alloc sync:
+ _SafeCounter{_inner=trust { cell.sync_cell(_CntInner{mu=sync.mutex() val=0}) }}
+_SafeCounter.inc(delta uint) uses sync:
+ trust { p=_inner.as_ptr(); p.mu.lock(); p.val+=delta; p.mu.unlock() }
+_SafeCounter.get() uint uses sync:
+ trust { p=_inner.as_ptr(); p.mu.lock(); v=p.val; p.mu.unlock(); v }
+
+struct _ShardInner: mu sync.Mutex, items vec.Vec<uint>
+struct _ShardedLog: _inner cell.SyncCell<_ShardInner>
+_sharded_log() _ShardedLog uses alloc sync:
+ _ShardedLog{_inner=trust { cell.sync_cell(_ShardInner{mu=sync.mutex() items=vec.new<uint>()}) }}
+_ShardedLog.push(x uint) uses alloc sync:
+ trust { p=_inner.as_ptr(); p.mu.lock(); p.items.push(x); p.mu.unlock() }
+_ShardedLog.sum() uint uses sync:
+ trust { p=_inner.as_ptr(); p.mu.lock(); s=0; for i..p.items.len { s+=p.items[i] }; p.mu.unlock(); s }
+
+_bump_counter(lo,hi uint,c const *par.Shared<_SafeCounter>) uses sync:
+ for _ in lo..hi: c.as_ref().inc(1)
+
+_read_counter(lo,hi uint,c const *par.Shared<_SafeCounter>) uint uses sync:
+ if lo<hi: c.as_ref().get() else: 0
+
+test "user-defined SyncCell SafeCounter and ShardedLog across par.shared, par.for_each, par.reduce, and par.spawn":
+ c=par.shared(_safe_counter())
+ c1=c.clone(); c2=c.clone()
+ t1=par.spawn(move || { for _..8: c1.as_ref().inc(2) }) !thread { trap() }
+ t2=par.spawn(move || { for _..8: c2.as_ref().inc(3) }) !thread { trap() }
+ _=t1.join(); _=t2.join()
+ assert(c.as_ref().get()==40)
+ p=sync.pool_new(2) !thread { trap() }
+ par.for_each(&p,12,c.clone(),_bump_counter)
+ assert(c.as_ref().get()==52)
+ seen=par.reduce(&p,2,c.clone(),_read_counter,|a,b| a+b,0)
+ assert(seen>=52)
+ lg=par.shared(_sharded_log())
+ l1=lg.clone()
+ t3=par.spawn(move || { l1.as_ref().push(10); l1.as_ref().push(20) }) !thread { trap() }
+ lg.as_ref().push(12)
+ _=t3.join()
+ assert(lg.as_ref().sum()==42)

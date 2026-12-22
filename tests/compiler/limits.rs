@@ -194,7 +194,7 @@ fn inference_settles_before_cleanup_and_effects() {
     let owners = "\
 mut count=0
 struct Leaf: n uint
-Leaf.close() uses mem: count+=n
+Leaf.close() uses state: count+=n
 struct Box: item Leaf
 ";
     let mut chain = String::new();
@@ -205,12 +205,12 @@ struct Box: item Leaf
     }
     let main = "\
 mut g=mk0()
-run() uses mem:
+run() uses state:
  use x=mk0()
  drop_val(&g)
  z=mk0()
  drop_val(&z)
-main() uint uses mem { run(); count }
+main() uint uses state { run(); count }
 ";
     let moved = main.replace("drop_val(&g)", "use y=g");
     assert_error(&format!("{owners}{moved}{chain}"), "E123");
@@ -329,7 +329,7 @@ f(n uint): g2(n)
 g2(n uint):
  if n==0: return Item{17}
  f(n-1)
-main() uint uses mem: get(g)
+main() uint uses state: get(g)
 ";
     let (_, _, prog) = compile_src(source).unwrap();
     crate::common::run_all_backends("generic_global", &prog, 17, None);
@@ -354,11 +354,14 @@ fn generic_global_reads_use_declared_order_and_final_types() {
     let defs = "struct Item: n uint\nmake(): Item{17}\nget<T>(x T): x.n\n";
     let a = "mut a uint=trust { get(b) }\n";
     let b = "mut b=make()\n";
-    for (name, order, want) in [("forward", format!("{a}{b}"), 0), ("reverse", format!("{b}{a}"), 17)] {
-        let src = format!("{defs}{order}main() uint uses mem: a\n");
-        let (_, _, prog) = compile_src(&src).unwrap();
-        crate::common::run_all_backends(name, &prog, want, None);
+    for order in [format!("{a}{b}"), format!("{b}{a}")] {
+        let src = format!("{defs}{order}main() uint uses state: a\n");
+        let msg = check_src_json(&src, CheckOpts::default());
+        assert!(msg.contains("E105") && msg.contains("state"), "{msg}");
     }
+    let ok = format!("{defs}{b}main() uint uses state: get(b)\n");
+    let (_, _, prog) = compile_src(&ok).unwrap();
+    crate::common::run_all_backends("global_final_ty", &prog, 17, None);
 }
 
 #[test]

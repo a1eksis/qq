@@ -13,11 +13,11 @@ _literal_only(sm *Sema,site,callee uint) bool:
 
 // Keep one reverse edge per pair. The same callee can receive both a literal
 // and a borrowed view, so keep those calls distinct within each effect class.
-record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=false,site uint=NO) uses alloc:
+record_edge(fc *chk.FnCtx,caller,callee uint,trusted,by_type bool,ref_only bool=false,site uint=NO) uses alloc:
  with fc
  k=(caller<<32)|callee
  literal_only=site!=NO && _literal_only(sm,site,callee)
- bit=if ref_only: 0 else: 1<<(((literal_only as uint)<<2)|((drop as uint)<<1)|(trusted as uint))
+ bit=if ref_only: 0 else: 1<<(((literal_only as uint)<<2)|((by_type as uint)<<1)|(trusted as uint))
  if seen=edge_seen.get(k):
   if (seen&bit)==bit: return
   edge_seen.set(k,seen|bit)
@@ -27,7 +27,7 @@ record_edge(fc *chk.FnCtx,caller,callee uint,trusted,drop bool,ref_only bool=fal
   cg_edges.push(chk.CgEdge{caller,cg_head[callee]}); cg_head[callee]=cg_edges.len-1
   if ref_only: return
  while eff_head.len<=caller: eff_head.push(NO)
- eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,drop,literal_only}); eff_head[caller]=eff_edges.len-1
+ eff_edges.push(chk.EffEdge{callee,eff_head[caller],trusted,by_type,literal_only}); eff_head[caller]=eff_edges.len-1
 
 enqueue_callers(fc *chk.FnCtx, fi uint, dirty *Vec<byte>, pending *Vec<uint>) uses alloc:
  sm = fc.sm; use wl = vec.new<uint>(); wl.push(fi); wi = 0
@@ -54,7 +54,7 @@ topo_order(nf uint, cg_head *Vec<uint>, cg_edges *Vec<chk.CgEdge>, ord, pos *Vec
     if c < nf && vis[c] == 0 { vis[c] = 1; stk_u.push(c); stk_e.push(if c < lim: cg_head[c] else: NO) }
    else { ord.push(stk_u[top]); stk_u.truncate(top); stk_e.truncate(top) }
  ord.reverse()
- pos.reserve(nf); for _i..nf: pos.push(NO)
+ pos.grow_fill(nf, NO)
  for i..ord.len: pos[ord[i]] = i
  vis.close(); stk_u.close(); stk_e.close()
 
@@ -83,7 +83,7 @@ limit_drop_order(sm const *Sema, from uint, fp const *safety_arena.FnPtrCache, h
   return
 
 // Sweep once in declaration order. Only changed effects can wake earlier callers.
-// A generic can keep the same overall effects but lose a drop-only effect.
+// A generic may retain an effect after it stops depending on a type argument.
 propagate_effects(fc *chk.FnCtx) uses alloc:
  sm=fc.sm; n=fc.eff_head.len
  use queued=vec.zeros<byte>(n); use pending=vec.new<uint>()
@@ -92,16 +92,20 @@ propagate_effects(fc *chk.FnCtx) uses alloc:
   fi=if next<n { next++; next-1 } else { head++; pending[head-1] }
   queued[fi]=0; ei=fc.eff_head[fi]
   if ei==NO: continue
-  f=&sm.fns[fi]; cur=f.inf_eff; plain=cur & (~f.drop_eff); mono=f.is_mono && f.sub_n>0
+  f=sm.fns[fi]; cur=f.inf_eff; plain=cur & (~f.type_eff); mono=f.is_mono && f.sub_n>0
+  changed=false
   while ei!=NO:
    ed=fc.eff_edges[ei]; cal=&sm.fns[ed.callee]; ef=safety_util.fn_eff(*cal)
    if ed.in_trust: ef &= ~EFF_MEM
    cur|=ef
-   if mono && !ed.drop: plain|=ef & (~cal.drop_eff)
+   if mono && ef!=0:
+    derived=if ed.by_type: ef else: ef & owned.forwarded_effects(sm,fi,ed.callee)
+    plain|=ef & (~derived)
+    if owned.note_invocations(sm,fi,ed.callee,derived,ed.by_type): changed=true
    ei=ed.next
-  only=if mono: cur & (~(plain|f.decl_eff)) else: f.drop_eff
-  if cur==f.inf_eff && only==f.drop_eff: continue
-  f.inf_eff=cur; f.drop_eff=only
+  only=if mono: cur & (~(plain|f.decl_eff)) else: f.type_eff
+  if !changed && cur==f.inf_eff && only==f.type_eff: continue
+  sm.fns[fi].inf_eff=cur; sm.fns[fi].type_eff=only
   if fi>=fc.cg_head.len: continue
   ei=fc.cg_head[fi]
   while ei!=NO:

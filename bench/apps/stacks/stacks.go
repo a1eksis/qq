@@ -16,12 +16,16 @@ func main() {
 	}
 	own := make(map[string]uint64)
 	for line := range strings.Lines(string(data)) {
-		path, raw, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
-		n, err := strconv.ParseUint(raw, 10, 64)
+		line = strings.TrimSuffix(line, "\n")
+		i := strings.LastIndexByte(line, ' ')
+		if i < 0 {
+			panic("missing sample count")
+		}
+		n, err := strconv.ParseUint(line[i+1:], 10, 64)
 		if err != nil {
 			panic(err)
 		}
-		own[path] += n
+		own[line[:i]] += n
 	}
 
 	// Expand each distinct stack once, regardless of how often it was sampled.

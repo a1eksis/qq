@@ -1,0 +1,127 @@
+/// Classify cursor methods that only update scalar state.
+import ast.*; import tys.*
+
+_scanner_result(sm *Sema,sum const *safety_sum.SafetySum,i uint) bool:
+ f=&sm.fns[i]; mask=sum.ret_b[i]
+ if f.ret==NO || f.par_n>63 || mask==0 || (mask&(mask-1))!=0: return false
+ if sum.ret_a[i]!=0 || !safety_cursor.preserves_storage(sum,i): return false
+ slot=ctz(mask)
+ if slot==0 || slot>f.par_n: return false
+ t=sm.unwrap_opt(f.ret)
+ if !safety_pointer.immutable_view(sm,sm.fparams[f.par_s+slot-1].ty): return false
+ if t>=sm.ty_flags.len || sm.tys[t].kind!=K_STRUCT || sum.has_ar[sm.tys[t].a]!=0: return false
+ (sm.ty_flags[t]&(safety_flags.ESCAPE|safety_flags.MUT|safety_flags.OWN))==safety_flags.ESCAPE
+
+_target(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
+ e=sm.einfo[id]
+ if e.ty==NO || e.ty==T_ERR || sum.is_owning_expr(sm,id): return false
+ if e.rk==RK_LOCAL: return true
+ safety_cursor.number(sm,id) && safety_cursor.self_field(sm,id)
+
+// A scanner may also update a single explicit counter, never the input
+// that supplies the returned view. Match by parameter even for named calls.
+_free_call(sm *Sema,sum const *safety_sum.SafetySum,id,fid uint) bool:
+ ctx=sm.ctx; f=&sm.fns[fid]
+ start=f.par_s; count=f.par_n
+ writes=sum.mut_param[fid]
+ if writes!=0 || f.ret==T_VOID:
+  if f.body_n==0 || f.req_n!=0 || f.ens_n!=0 || f.has_trust || f.has_arena_trust: return false
+  if (f.decl_eff|f.inf_eff)!=0 || sum.closes_ptr[fid]!=0 || !safety_cursor.preserves_storage(sum,fid): return false
+  if writes!=0 && ((writes&(writes-1))!=0 || !_scanner_result(sm,sum,fid)): return false
+ elif !safety_cursor.scalar_val(sm,id) && !_scanner_result(sm,sum,fid): return false
+ counter=0
+ for ai..count:
+  pi=safety_util.arg_to_param(sm,id,ai)
+  if pi>=count: return false
+  ty=sm.fparams[start+pi].ty; arg=ctx.cargs[ctx.exprs[id].d+ai].val
+  if ty==NO: return false
+  if writes!=0 && sm.is_ptr(ty) && !sm.is_const_ptr(ty):
+   if ctx.exprs[arg].kind!=EK_ADDROF: return false
+   target=ctx.exprs[arg].a
+   if sm.tys[ty].a!=sm.einfo[target].ty || !safety_cursor.counter(sm,target): return false
+   counter|=2<<pi
+   continue
+  if !(sm.tys[ty].kind in K_INT,K_BOOL,K_FLOAT,K_STR) && !(sm.is_const_slice(ty) && sm.tys[ty].a==T_U8): return false
+  if !_read(sm,sum,arg): return false
+ counter==writes
+
+// Calls need a separate proof. Check bounds and every decoder argument.
+_read(sm *Sema,sum const *safety_sum.SafetySum,id uint) bool:
+ if id==NO || sm.einfo[id].ty==NO || sm.einfo[id].ty==T_ERR || sum.is_owning_expr(sm,id): return false
+ ctx=sm.ctx
+ if ctx.exprs[id].kind==EK_TRY: id=ctx.exprs[id].a
+ if ctx.exprs[id].kind==EK_CAST:
+  inner=ctx.exprs[id].b
+  if safety_cursor.number(sm,id) && safety_cursor.number(sm,inner): return _read(sm,sum,inner)
+  if sm.einfo[id].ty==T_STR: id=inner
+ id=safety_cursor.slice_base(sm,id); if id==NO: return false
+ e=ctx.exprs[id]
+ if e.kind==EK_BINARY: return _read(sm,sum,e.b) && _read(sm,sum,e.c)
+ if e.kind==EK_COALESCE || e.kind==EK_INDEX: return _read(sm,sum,e.a) && _read(sm,sum,e.b)
+ if e.kind==EK_UNARY: return _read(sm,sum,e.b)
+ if e.kind==EK_CHAINED:
+  for i..e.b: if !_read(sm,sum,ctx.ids[e.a+i]): return false
+  return true
+ if e.kind==EK_IN:
+  if !_read(sm,sum,e.a): return false
+  for i..e.c: if !_read(sm,sum,ctx.ids[e.b+i]): return false
+  return true
+ if e.kind==EK_STRUCT && safety_field.cursor_row(sm,sm.einfo[id].ty):
+  for i..e.c: if !_read(sm,sum,ctx.lfields[e.b+i].val): return false
+  return true
+ if e.kind==EK_IF:
+  d=ctx.ifs[e.a]
+  if sm.einfo[id].ty==NO: return false
+  t=sm.tys[sm.einfo[id].ty]
+  simple=safety_cursor.scalar_val(sm,id) || (t.kind==K_ENUM && !sm.enums[t.a].is_tagged)
+  if (d.has_bind || !simple) && patterns.guarded_input(sm,id)==NO: return false
+  if !_read(sm,sum,d.cond) || !block(sm,sum,d.th_s,d.th_n) || !block(sm,sum,d.eb_s,d.eb_n): return false
+  for j..d.el_n:
+   b=ctx.elifs[d.el_s+j]
+   if b.has_bind || !_read(sm,sum,b.cond) || !block(sm,sum,b.b_s,b.b_n): return false
+  return true
+ if e.kind!=EK_CALL: return !fstr.expr_may_exit(ctx,id)
+ ci=sm.einfo[e.a]
+ if ci.rk==RK_BUILTIN && (BI_CRC32_U8<=ci.r1<=BI_BSWAP64 || ci.r1==BI_UMULH):
+  for i..e.ival:
+   if !_read(sm,sum,ctx.cargs[e.d+i].val): return false
+  return true
+ if ci.rk==RK_FN || (ci.rk==RK_METHOD && ci.r2==1):
+  fid=ci.r1; f=sm.fns[fid]
+  safe_std=fstr.std_view_safe(sm,fid) && ((f.decl_eff|f.inf_eff)&EFF_ENF)==0
+  if f.par_n!=e.ival || (!safe_std && (f.has_trust || f.has_arena_trust || (f.decl_eff|f.inf_eff)!=0)): return false
+  if f.recv!=NO:
+   // A direct take(n)? can feed a scalar decoder without mutating the input.
+   if f.recv>=sm.structs.len || sum.mut_param[fid]!=1 || safety_cursor.return_field(sm,fid)==NO: return false
+   for i..e.ival:
+    if fstr.expr_may_exit(ctx,ctx.cargs[e.d+i].val): return false
+   return true
+  return _free_call(sm,sum,id,fid)
+ safety_cursor.storage_view(sm,sum,id)!=NO
+
+pkg block(sm *Sema,sum const *safety_sum.SafetySum,s,n uint) bool:
+ ctx=sm.ctx
+ for i..n:
+  st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
+  if k in SK_ASSIGN,SK_INCDEC:
+   if !_target(sm,sum,st.a) || (k==SK_ASSIGN && !_read(sm,sum,st.c)): return false
+  elif k==SK_EXPR || (k==SK_RETURN && st.a!=NO):
+   if !_read(sm,sum,st.a): return false
+  elif k==SK_DECL:
+   if !_read(sm,sum,st.b): return false
+  elif k==SK_GUARD:
+   if !_read(sm,sum,st.a) || (st.b==GK_RETURN && st.c!=NO && !_read(sm,sum,st.c)): return false
+  elif k==SK_IF:
+   d=ctx.ifs[st.a]
+   if d.has_bind || !_read(sm,sum,d.cond) || !block(sm,sum,d.th_s,d.th_n) || !block(sm,sum,d.eb_s,d.eb_n): return false
+   for j..d.el_n:
+    b=ctx.elifs[d.el_s+j]
+    if b.has_bind || !_read(sm,sum,b.cond) || !block(sm,sum,b.b_s,b.b_n): return false
+  elif k==SK_WHILE:
+   if st.flag || st.f!=0 || !_read(sm,sum,st.a) || !block(sm,sum,st.b,st.c): return false
+  elif k==SK_FOR_RANGE:
+   if st.f!=0 || !_read(sm,sum,st.a) || !_read(sm,sum,st.b): return false
+   if st.filter!=NO && !_read(sm,sum,st.filter): return false
+   if !block(sm,sum,st.c,st.d): return false
+  elif !(k in SK_RETURN,SK_BREAK,SK_CONT,SK_FAIL): return false
+ true

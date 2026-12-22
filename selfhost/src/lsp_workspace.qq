@@ -4,7 +4,7 @@ import ast.*
 struct Document:
  uri,path,text str
  version int
- deps Vec<str>
+ deps,packages Vec<str>
  names pool.Pool
 
 _dup(s str) str uses alloc mem:
@@ -28,7 +28,7 @@ Document.replace(src str) uses alloc mem:
 
 Document.close() uses alloc mem:
  _free(uri); _free(path); _free(text)
- deps.close(); names.close()
+ deps.close(); packages.close(); names.close()
 
 Document.depends(p str) bool:
  if p.len==0: return false
@@ -36,12 +36,16 @@ Document.depends(p str) bool:
  false
 
 Document._record(ctx const *Ctx,peers const *Vec<str>) uses alloc:
- deps.clear(); names.rewind(pool.PoolMark{})
+ deps.clear(); packages.clear(); names.rewind(pool.PoolMark{})
+ for r in ctx.editor_roots: packages.push(names.dup(r.local))
  for i in 1..ctx.files.len: deps.push(names.dup(ctx.files[i].path))
  for path in *peers: deps.push(names.dup(path))
 
 // Virtual documents have no local directory for resolving imports.
 _virtual(ctx *Ctx,d const *Document) uses alloc mem io:
+ if d.text.len>load_overlay.EDITOR_MAX_FILE_BYTES:
+  _=load.load_error(ctx,pool.join2(&ctx.sp,"qqc: editor analysis limit exceeded: ",d.uri))
+  return
  ctx.editor_single_file=true
  ctx.files.push(File{path=d.uri src=d.text})
  toks=lex.lex_vec(ctx,0,d.text)
@@ -68,23 +72,56 @@ load_root(ctx *Ctx,entries const *Vec<Document>,p str,i uint=NO,peers ?*Vec<str>
  if i<entries.len: sources.push(load_overlay.Source{p entries[i].text})
  _=load.editor(ctx,&files,sources.as_slice(),peers)
 
-file_uri(path str,entries const *Vec<Document>,win bool,current uint) Buf uses alloc mem:
+// The compiler always sees the locked file. Only navigate to an identical local copy.
+_local(sp *pool.Pool,r EditorRoot,f File,entries const *Vec<Document>) str uses io alloc mem:
+ err=""
+ file=pkg_cache.require_under(sp,r.local,f.path[r.cached.len+1..],false,&err)
+ if file.len==0 || !load_overlay.matches_disk(file,f.src): return ""
+ path=pkg_cache.canon(sp,file)
+ if path.len==0: return ""
+ target=path
+ for i..entries.len:
+  d=&entries[i]
+  if d.path!=path && pkg_cache.canon(sp,d.path)!=path: continue
+  if d.text!=f.src: return ""
+  target=d.path
+ target
+
+pkg source_name(sp *pool.Pool,ctx const *Ctx,fi uint,entries const *Vec<Document>) str uses io alloc mem:
+ f=ctx.files[fi]
+ for r in ctx.editor_roots:
+  if f.path.len<=r.cached.len || !pkg_cache.path_within(f.path,r.cached): continue
+  local=_local(sp,r,f,entries)
+  if local.len>0: return local
+  break
+ f.path
+
+file_uri(ctx const *Ctx,fi uint,entries const *Vec<Document>,win bool,current uint) Buf uses io alloc mem:
  uri=Buf{}
  // Preserve the selected URI for the root. For imports the last open overlay wins.
  if current<entries.len {uri.push(entries[current].uri);return uri}
+ sp=pool.pool_new()
+ path=source_name(&sp,ctx,fi,entries)
  for k..entries.len:
   d=&entries[entries.len-1-k]
   if d.path==path {uri.push(d.uri);return uri}
  _=lsp_uri.encode(path,&uri,win)
  uri
 
-definition(ctx const *Ctx,loc lsp_def.Location,entries const *Vec<Document>,win bool,current uint) Buf uses alloc mem:
+// The active document is already indexed by load_open. Only imports need scratch storage.
+pkg lines_for(text str,local bool,active const *sigs.LineIdx,scratch *sigs.LineIdx) const *sigs.LineIdx uses alloc:
+ if local: return active
+ sigs.build_lines_into(text,scratch)
+ scratch
+
+definition(ctx const *Ctx,loc lsp_def.Location,entries const *Vec<Document>,win bool,current uint,lines const *sigs.LineIdx) Buf uses io alloc mem:
  f=ctx.files[loc.file]
- uri=file_uri(f.path,entries,win,if loc.file==0: current else: NO)
+ uri=file_uri(ctx,loc.file,entries,win,if loc.file==0: current else: NO)
  if uri.len==0: return Buf{}
- li=sigs.build_lines(f.src)
+ scratch=sigs.LineIdx{}
+ li=lines_for(f.src,loc.file==0,lines,&scratch)
  out=str.buf_new()
- push_location(&out,uri.as_str(),f.src,&li,loc.start,loc.end)
+ push_location(&out,uri.as_str(),f.src,li,loc.start,loc.end)
  out
 
 // Highlights use a bare range in the active document. Locations also carry a URI.

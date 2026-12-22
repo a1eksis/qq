@@ -1,0 +1,144 @@
+/// Linux RV64 TCP and ppoll thunks. Frames and saved registers are set up by rv64_rt.
+import rv_common.*
+import ast: NO
+import rv64_rt: syscall
+import linux_abi.*
+
+// Strict dotted IPv4 or case-insensitive localhost. Use byte loads on unaligned views.
+pkg ipv4(a *Asm, ro *Buf) uint uses alloc:
+ p = a.pos(); a.add(T4, A0, A1)
+ a.li(T0, 9); numeric = a.b_fwd(BR_NE, A1, T0)
+ a.mv(T0, A0); emit_ro_addr(a, T1, ro.len); ro.push("localhost")
+ name = a.pos(); a.lbu(T2, T0, 0); a.ori(T2, T2, 32); a.lbu(T3, T1, 0)
+ other = a.b_fwd(BR_NE, T2, T3)
+ a.addi(T0, T0, 1); a.addi(T1, T1, 1); a.b_pos(BR_NE, T0, T4, name)
+ a.li(A0, 0x0100007f); a.ret()
+ a.patch_j_here(numeric); a.patch_j_here(other)
+ a.li(T0, 0); a.li(T1, 0); a.li(T5, 10); a.li(T6, '.' as uint)
+ start = a.pos(); missing = a.b_fwd(BR_GEU, A0, T4)
+ a.lbu(T2, A0, 0); a.addi(T2, T2, -48); first = a.b_fwd(BR_GEU, T2, T5)
+ digit = a.pos(); a.addi(A0, A0, 1); end = a.b_fwd(BR_EQ, A0, T4)
+ a.lbu(T3, A0, 0); dot = a.b_fwd(BR_EQ, T3, T6); zero = a.b_fwd(BR_EQ, T2, ZERO)
+ a.addi(T3, T3, -48); invalid = a.b_fwd(BR_GEU, T3, T5)
+ a.mul(T2, T2, T5); a.add(T2, T2, T3); a.sltiu(T3, T2, 256); a.b_pos(BR_NE, T3, ZERO, digit)
+ bad = a.pos(); a.patch_j_here(missing); a.patch_j_here(first); a.patch_j_here(zero); a.patch_j_here(invalid)
+ a.li(A0, -1 as uint); a.ret()
+ a.patch_j_here(end); a.patch_j_here(dot)
+ a.sll(T2, T2, T1); a.or_(T0, T0, T2); a.addi(T1, T1, 8); a.li(T3, 32)
+ done = a.b_fwd(BR_EQ, A0, T4); a.b_pos(BR_GEU, T1, T3, bad)
+ a.addi(A0, A0, 1); a.j_pos(start)
+ a.patch_j_here(done); a.b_pos(BR_NE, T1, T3, bad); a.mv(A0, T0); a.ret(); p
+
+// Replace a bounded timeout in milliseconds with a monotonic deadline in nanoseconds.
+_deadline(a *Asm, clock, reg uint) uint:
+ a.call_pos(clock); failed = a.b_fwd(BR_LT, A0, ZERO)
+ a.li(T0, 1_000_000); a.mul(reg, reg, T0); a.add(reg, reg, A0); failed
+
+// A0=pollfd*, A1=count, A2=ms, A3=existing deadline or zero. Linux ppoll may
+// modify the timespec, so recompute it from the same deadline after EINTR.
+pkg wait(a *Asm, clock uint) uses alloc:
+ a.mv(S1, A0); a.mv(S2, A1); a.mv(S3, A3); pending = a.b_fwd(BR_NE, S3, ZERO)
+ a.mv(S3, A2); a.li(A2, 0); infinite = a.b_fwd(BR_LT, S3, ZERO)
+ a.li(A0, 0); immediate = a.b_fwd(BR_EQ, S3, ZERO)
+ a.li(T0, 0x7fff_ffff); a.bcc(BR_GE, T0, S3, 2); a.mv(S3, T0)
+ failed = _deadline(a, clock, S3)
+ remaining = a.pos(); a.patch_j_here(immediate); a.sub(T1, S3, A0)
+ a.li(T0, 1_000_000_000); a.divu(T2, T1, T0); a.remu(T1, T1, T0)
+ a.sd(T2, SP, 0); a.sd(T1, SP, 8); a.mv(A2, SP)
+ retry = a.pos(); a.patch_j_here(infinite)
+ a.mv(A0, S1); a.mv(A1, S2); a.li(A3, 0); a.li(A4, 8); syscall(a, SYS_PPOLL)
+ a.li(T0, -4 as uint); done = a.b_fwd(BR_NE, A0, T0)
+ a.b_pos(BR_LT, S3, ZERO, retry); zero = a.b_fwd(BR_EQ, S3, ZERO)
+ a.patch_j_here(pending); a.call_pos(clock); error = a.b_fwd(BR_LT, A0, ZERO)
+ a.b_pos(BR_LTU, A0, S3, remaining)
+ a.patch_j_here(zero); a.li(A0, 0)
+ a.patch_j_here(failed); a.patch_j_here(error); a.patch_j_here(done)
+
+// Timed sockets start nonblocking. Never repeat connect on EINTR.
+_finish_connect(a *Asm, wait_pos uint):
+ blocking = a.b_fwd(BR_EQ, S2, ZERO); ready = a.b_fwd(BR_EQ, A0, ZERO)
+ a.li(T0, -115 as uint); pending = a.b_fwd(BR_EQ, A0, T0) // EINPROGRESS
+ a.li(T0, -4 as uint); interrupted = a.b_fwd(BR_EQ, A0, T0)
+ bad = a.pos(); a.li(A0, -1 as uint); done = a.j_fwd()
+ a.patch_j_here(pending); a.patch_j_here(interrupted)
+ a.sw(S1, SP, 0); a.li(T0, 4); a.sw(T0, SP, 4) // POLLOUT
+ a.mv(A0, SP); a.li(A1, 1); a.mv(A3, S2); a.call_pos(wait_pos)
+ a.li(T0, 1); a.b_pos(BR_NE, A0, T0, bad)
+ a.lhu(T0, SP, 6); a.andi(T0, T0, 4); a.b_pos(BR_EQ, T0, ZERO, bad)
+ // SOL_SOCKET, SO_ERROR. Both the result and returned socklen must be valid.
+ a.li(T0, (4 << 32) | 0xffffffff); a.sd(T0, SP, 8)
+ a.mv(A0, S1); a.li(A1, 1); a.li(A2, 4); a.addi(A3, SP, 8); a.addi(A4, SP, 12)
+ syscall(a, SYS_GETSOCKOPT); a.b_pos(BR_NE, A0, ZERO, bad)
+ a.ld(T0, SP, 8); a.li(T1, 4 << 32); a.b_pos(BR_NE, T0, T1, bad)
+ a.patch_j_here(ready); a.mv(A0, S1); a.li(A1, 4); a.li(A2, 0); syscall(a, SYS_FCNTL)
+ a.patch_j_here(done); a.patch_j_here(blocking)
+
+// A0/A1 host, A2 port, A3 timeout for the timed entry. The sockaddr_in is reused
+// for the pending connection's pollfd and SO_ERROR.
+pkg socket(a *Asm, parse uint, listener bool, wait_pos, clock uint) uses alloc:
+ timed = wait_pos != NO; limit = NO; any = NO; clock_fail = NO
+ if timed:
+  a.srli(T0, A3, 31); limit = a.b_fwd(BR_NE, T0, ZERO); a.mv(S2, A3)
+ a.srli(T0, A2, 16); port_err = a.b_fwd(BR_NE, T0, ZERO)
+ a.li(T0, 2); a.sd(T0, SP, 0); a.sd(ZERO, SP, 8)
+ a.srli(T0, A2, 8); a.sb(T0, SP, 2); a.sb(A2, SP, 3)
+ if listener: any = a.b_fwd(BR_EQ, A1, ZERO)
+ a.call_pos(parse); invalid = a.b_fwd(BR_LT, A0, ZERO); a.sw(A0, SP, 4)
+ if listener: a.patch_j_here(any)
+ a.li(A0, 2); a.li(A1, 1); a.li(A2, 0)
+ if timed:
+  plain = a.b_fwd(BR_EQ, S2, ZERO); a.li(A1, 1 | O_NONBLOCK); a.patch_j_here(plain)
+ syscall(a, SYS_SOCKET); no_fd = a.b_fwd(BR_LT, A0, ZERO); a.mv(S1, A0)
+ if timed:
+  plain = a.b_fwd(BR_EQ, S2, ZERO); clock_fail = _deadline(a, clock, S2); a.patch_j_here(plain)
+ if listener:
+  a.li(A1, 1); a.li(A2, 2); a.addi(A3, SP, 16); a.sw(A1, SP, 16); a.li(A4, 4)
+  syscall(a, SYS_SETSOCKOPT) // SO_REUSEADDR is best effort.
+ a.mv(A0, S1); a.mv(A1, SP); a.li(A2, 16); syscall(a, if listener: SYS_BIND else: SYS_CONNECT)
+ if timed: _finish_connect(a, wait_pos)
+ rejected = a.b_fwd(BR_LT, A0, ZERO)
+ if listener { a.mv(A0, S1); a.li(A1, 128); syscall(a, SYS_LISTEN) }
+ ok = a.b_fwd(BR_GE, A0, ZERO)
+ if timed: a.patch_j_here(clock_fail)
+ a.patch_j_here(rejected); a.mv(A0, S1); syscall(a, SYS_CLOSE)
+ if timed: a.patch_j_here(limit)
+ a.patch_j_here(port_err); a.patch_j_here(invalid); a.patch_j_here(no_fd); a.li(S1, -1 as uint)
+ a.patch_j_here(ok); a.mv(A0, S1)
+
+pkg port(a *Asm) uint uses alloc:
+ p = a.pos(); a.addi(SP, SP, -32); a.mv(A1, SP); a.addi(A2, SP, 16)
+ a.li(T0, 16); a.sw(T0, SP, 16); syscall(a, SYS_GETSOCKNAME)
+ failed = a.b_fwd(BR_LT, A0, ZERO)
+ a.lbu(A0, SP, 2); a.lbu(T0, SP, 3); a.slli(A0, A0, 8); a.or_(A0, A0, T0)
+ done = a.j_fwd(); a.patch_j_here(failed); a.li(A0, -1 as uint)
+ a.patch_j_here(done); a.addi(SP, SP, 32); a.ret(); p
+
+pkg nonblock(a *Asm) uses alloc:
+ a.mv(T1, A0); a.mv(T2, A1); a.li(A1, 3); syscall(a, SYS_FCNTL) // F_GETFL
+ bad = a.b_fwd(BR_LT, A0, ZERO)
+ a.li(T0, O_NONBLOCK); a.or_(A2, A0, T0); a.bcc(BR_NE, T2, ZERO, 2); a.xor_(A2, A2, T0)
+ a.mv(A0, T1); a.li(A1, 4); syscall(a, SYS_FCNTL); a.patch_j_here(bad)
+
+// Pack the three qq arrays into pollfd records. Keep up to 16 records on stack.
+pkg poll(a *Asm, alloc_pos, free_pos, wait_pos uint) uses alloc:
+ a.li(T0, 1 << 28); huge = a.b_fwd(BR_LTU, T0, A3)
+ a.mv(S1, A0); a.mv(S2, A1); a.mv(S3, A3); a.sd(A2, SP, 128); a.sd(A4, SP, 136)
+ a.mv(A0, SP); a.li(T0, 16); small = a.b_fwd(BR_GEU, T0, S3)
+ a.slli(A0, S3, 3); a.call_pos(alloc_pos)
+ a.patch_j_here(small); a.mv(T0, A0); a.slli(T1, S3, 3); a.add(T1, A0, T1)
+ empty = a.b_fwd(BR_EQ, S3, ZERO)
+ fill = a.pos(); a.lw(T2, S1, 0); a.sw(T2, T0, 0)
+ a.lbu(T2, S2, 0); a.andi(T2, T2, 3); a.andi(T3, T2, 2); a.add(T2, T2, T3); a.sw(T2, T0, 4)
+ a.addi(S1, S1, 8); a.addi(S2, S2, 8); a.addi(T0, T0, 8); a.b_pos(BR_NE, T0, T1, fill)
+ a.patch_j_here(empty); a.mv(S1, A0); a.mv(A1, S3); a.ld(A2, SP, 136); a.li(A3, 0); a.call_pos(wait_pos)
+ a.mv(S2, A0); bad = a.b_fwd(BR_LT, S2, ZERO); skip = a.b_fwd(BR_EQ, S3, ZERO)
+ a.mv(T0, S1); a.ld(T1, SP, 128)
+ // IN stays 1. OUT/ERR/HUP shift right by one. NVAL also maps to ERR.
+ read = a.pos(); a.lbu(T2, T0, 6); a.bcc(BR_NE, S2, ZERO, 2); a.li(T2, 0)
+ a.andi(T3, T2, 1); a.andi(T4, T2, 28); a.srli(T4, T4, 1); a.or_(T3, T3, T4)
+ a.andi(T4, T2, 32); a.srli(T4, T4, 3); a.or_(T3, T3, T4); a.sd(T3, T1, 0)
+ a.addi(T0, T0, 8); a.addi(T1, T1, 8); a.addi(S3, S3, -1); a.b_pos(BR_NE, S3, ZERO, read)
+ a.patch_j_here(skip); a.patch_j_here(bad)
+ local = a.b_fwd(BR_EQ, S1, SP); a.mv(A0, S1); a.call_pos(free_pos)
+ a.patch_j_here(local); a.mv(A0, S2); done = a.j_fwd()
+ a.patch_j_here(huge); a.li(A0, -1 as uint); a.patch_j_here(done)

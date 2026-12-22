@@ -104,10 +104,9 @@ impl Checker<'_> {
         self.is_escape_expr_ty(id) && self.view_source(arena, id, sc).is_none_or(|v| st.alias.contains(&v))
     }
 
-    // As in index_owners, a flat row copy retains the table's lifetime, not its slot.
     // Require a single proven origin. Other payloads keep all mutable dependencies.
-    fn copied_param_row(&self, id: ExprId, ptr: ExprId, sc: &SCtx, st: &State) -> Option<VarId> {
-        if st.param_roots == 0 || !self.copied_row(self.expr_ty[id.0 as usize]) { return None; }
+    fn copied_param_row(&self, ptr: ExprId, sc: &SCtx, st: &State) -> Option<VarId> {
+        if st.param_roots == 0 { return None; }
         let ExprRes::Local(n) = self.expr_res.get(&ptr)? else { return None };
         let v = sc.lookup(n)?;
         let roots = st.borrows.get(&v)?;
@@ -118,17 +117,16 @@ impl Checker<'_> {
             && !st.glob_alias.contains_key(&root)).then_some(root)
     }
 
-    pub(super) fn deref_owners(&self, arena: &Arena, (id, ptr): (ExprId, ExprId), sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
-        // Loading an element directly is the same projection as indexing by value.
-        if let Expr::AddrOf(place) = arena.get_expr(ptr).0 && matches!(arena.get_expr(*place).0, Expr::Index { .. })
-            && self.copied_row(self.expr_ty[id.0 as usize]) {
-            return self.collect_owners(arena, *place, sum, sc, st, out);
-        }
-        if let Some(root) = self.copied_param_row(id, ptr, sc, st) {
-            out.1.insert(root);
+    // Both r.text and (*r).text copy a view whose lifetime follows its backing table.
+    pub(super) fn copy_row(&self, arena: &Arena, ptr: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) -> bool {
+        if !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { inner, .. } if self.copied_row(*inner))) { return false; }
+        if let Expr::AddrOf(place) = arena.get_expr(ptr).0 && matches!(arena.get_expr(*place).0, Expr::Index { .. }) {
+            self.collect_owners(arena, *place, sum, sc, st, out);
         } else {
-            self.collect_place_owners(arena, id, sum, sc, st, &mut out.0);
+            let Some(root) = self.copied_param_row(ptr, sc, st) else { return false; };
+            out.1.insert(root);
+            self.collect_place_arena(arena, ptr, sum, sc, st, &mut out.1);
         }
-        self.collect_place_arena(arena, ptr, sum, sc, st, &mut out.1);
+        true
     }
 }

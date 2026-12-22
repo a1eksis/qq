@@ -6,10 +6,10 @@ _RECV = _TRACE + """mk(n uint) Leaf: Leaf{n}
 Leaf.get() uint: n
 Leaf.bump(): n++
 Leaf.add(x uint) uint: n+x
-Leaf.take(x Leaf) uint uses mem: n+x.n
-Leaf.mix(x Leaf,y uint) uint uses mem: n+x.n+y
-gate(ok bool) uint!bad uses mem { record(7); ok else bad; 9 }
-check(t,k uint) uses mem { assert(trace==t && count==k); trace=0; count=0 }
+Leaf.take(x Leaf) uint uses state: n+x.n
+Leaf.mix(x Leaf,y uint) uint uses state: n+x.n+y
+gate(ok bool) uint!bad uses state { record(7); ok else bad; 9 }
+check(t,k uint) uses state { assert(trace==t && count==k); trace=0; count=0 }
 """
 
 def _run(name, code):
@@ -23,12 +23,12 @@ def _check(name, code, expected, category='temporal', **kwargs):
 CASES = [
     _run('receiver_branch', _RECV + """Leaf.ok() bool: n>1
 Leaf.edit(ok bool)!bad { ok else bad; n++ }
-branch(x uint) uses mem:
+branch(x uint) uses state:
  if mk(x).ok(): record(9)
  else: record(8)
-handle(c bool) uses mem:
+handle(c bool) uses state:
  mk(3).edit(c) !bad: record(8)
-main() uses mem:
+main() uses state:
  branch(1)
  check(18,2)
  branch(2)
@@ -38,12 +38,12 @@ main() uses mem:
  handle(false)
  check(38,2)
 """),
-    _run('receiver_fallible', _RECV + """Leaf.read(ok bool) uint!bad uses mem { record(7); ok else bad; n+4294967296 }
-Leaf.edit(ok bool)!bad uses mem { record(6); n++; ok else bad }
-Leaf.accept(x Leaf,ok bool) uint!bad uses mem { record(5); ok else bad; n+x.n }
-read(ok bool) uint!bad uses mem: mk(1).read(ok)?
-edit(ok bool)!bad uses mem: mk(2).edit(ok)?
-main() uses mem:
+    _run('receiver_fallible', _RECV + """Leaf.read(ok bool) uint!bad uses state { record(7); ok else bad; n+4294967296 }
+Leaf.edit(ok bool)!bad uses state { record(6); n++; ok else bad }
+Leaf.accept(x Leaf,ok bool) uint!bad uses state { record(5); ok else bad; n+x.n }
+read(ok bool) uint!bad uses state: mk(1).read(ok)?
+edit(ok bool)!bad uses state: mk(2).edit(ok)?
+main() uses state:
  x=read(true) !bad: 0
  check(71,2); assert(x==4294967297)
  y=read(false) !bad { record(8); 42 }
@@ -58,11 +58,11 @@ main() uses mem:
  check(5438,4); assert(b==7)
 """),
     _run('receiver_fallible_cleanup', _RECV + """struct Tag: n uint
-Tag.close() uses mem { _=gate(true) !bad: 0; record(n) }
+Tag.close() uses state { _=gate(true) !bad: 0; record(n) }
 Tag.read(ok bool) uint!bad { ok else bad; n }
 fresh(ok bool) Tag!bad { ok else bad; Tag{2} }
-both(a,b bool) uint!bad uses mem: fresh(a)?.read(b)?
-main() uses mem:
+both(a,b bool) uint!bad uses state: fresh(a)?.read(b)?
+main() uses state:
  x=both(false,true) !bad { record(8); 0 }
  check(8,1); assert(x==0)
  y=both(true,false) !bad { record(8); 0 }
@@ -80,9 +80,9 @@ explicit(n uint) Leaf:
  x.n=n
  return x
 struct Label: name str, n uint
-Label.close() uses mem: record(n)
+Label.close() uses state: record(n)
 Label.size() uint: name.len
-main() uses mem:
+main() uses state:
  a=prepared(1).get()
  check(3,1); assert(a==3)
  b=explicit(4).n
@@ -90,7 +90,7 @@ main() uses mem:
  assert(Label{"hi" 5}.size()==2)
  check(5,1)
 """),
-    _run('receiver_scope', _RECV + """main() uses mem:
+    _run('receiver_scope', _RECV + """main() uses state:
  a=mk(1).get()
  check(1,1); assert(a==1)
  b=Leaf{2}.add(mk(3).get())
@@ -106,11 +106,11 @@ main() uses mem:
   x=mk(8); p=&x; assert(p.get()==8); check(0,0)
  check(8,1)
 """),
-    _run('receiver_arguments', _RECV + """attempt(ok bool) uint!bad uses mem: mk(1).add(gate(ok)?)
-named(ok bool) uint!bad uses mem:
+    _run('receiver_arguments', _RECV + """attempt(ok bool) uint!bad uses state: mk(1).add(gate(ok)?)
+named(ok bool) uint!bad uses state:
  x=mk(2)
  mk(3).mix(x,gate(ok)?)
-main() uses mem:
+main() uses state:
  n=attempt(true) !bad: 0
  check(71,2); assert(n==10)
  _=attempt(false) !bad: 0
@@ -122,15 +122,15 @@ main() uses mem:
  check(732,3)
 """),
     _check('receiver_cleanup_effect', _RECV + "f() uint: mk(1).get()\n", "err:E105", category='cap',
-           must_contain=("function 'f'", "mem")),
-    _check('receiver_cleanup_known', _RECV + "f() uint uses mem: mk(1).get()\n", 'pass',
+           must_contain=("function 'f'", "state")),
+    _check('receiver_cleanup_known', _RECV + "f() uint uses state: mk(1).get()\n", 'pass',
            check_flags=('--warn-leaks',), must_not_contain_re="E131"),
-    _run('receiver_pending_transfer', _RECV + """Leaf.accept(a,b Leaf,y uint,ok bool) uint!bad uses mem:
+    _run('receiver_pending_transfer', _RECV + """Leaf.accept(a,b Leaf,y uint,ok bool) uint!bad uses state:
  record(8); ok else bad; n+a.n+b.n+y
-f(ok,call bool) uint!bad uses mem: mk(1).accept(mk(2),mk(3),gate(ok)?,call)?
-nested(ok bool) uint!bad uses mem: mk(1).mix(mk(2),mk(3).mix(mk(4),gate(ok)?))
-named(ok bool) uint!bad uses mem: mk(1).accept(b=mk(2) a=mk(3) y=gate(ok)? ok=true)?
-main() uses mem:
+f(ok,call bool) uint!bad uses state: mk(1).accept(mk(2),mk(3),gate(ok)?,call)?
+nested(ok bool) uint!bad uses state: mk(1).mix(mk(2),mk(3).mix(mk(4),gate(ok)?))
+named(ok bool) uint!bad uses state: mk(1).accept(b=mk(2) a=mk(3) y=gate(ok)? ok=true)?
+main() uses state:
  x=f(true,true) !bad: 0
  check(78321,5); assert(x==15)
  _=f(true,false) !bad { record(9); 0 }
@@ -147,18 +147,18 @@ main() uses mem:
  check(7321,4)
 """),
     _run('receiver_formatted_transfer', 'import std/str\n' + _RECV + """Leaf.buffer(v str.Buf,y uint) uint uses alloc: n+v.len+y
-formatted(ok bool) uint!bad uses mem alloc: mk(1).buffer(f"value={42}",gate(ok)?)
-main() uses mem alloc:
+formatted(ok bool) uint!bad uses state alloc: mk(1).buffer(f"value={42}",gate(ok)?)
+main() uses state alloc:
  x=formatted(true) !bad: 0
  check(71,2); assert(x==18)
  _=formatted(false) !bad: 0
  check(71,2)
 """),
     _run('receiver_formatted_borrow', 'import std/str\n' + _RECV + """Leaf.borrow(v *str.Buf,y uint) uint: n+v.len+y
-Leaf.pair(y uint,a,b *str.Buf,ok bool) uint!bad uses mem { record(8); ok else bad; n+a.len*10+b.len+y }
-one(first,last bool) uint!bad uses mem alloc: mk(1).borrow(&f"value={gate(first)?}",gate(last)?)
-both(ok,call bool) uint!bad uses mem alloc: mk(1).pair(b=&f"{222}" a=&f"{11}" y=gate(ok)? ok=call)?
-main() uses mem alloc:
+Leaf.pair(y uint,a,b *str.Buf,ok bool) uint!bad uses state { record(8); ok else bad; n+a.len*10+b.len+y }
+one(first,last bool) uint!bad uses state alloc: mk(1).borrow(&f"value={gate(first)?}",gate(last)?)
+both(ok,call bool) uint!bad uses state alloc: mk(1).pair(b=&f"{222}" a=&f"{11}" y=gate(ok)? ok=call)?
+main() uses state alloc:
  p=mk(1).borrow(&f"value={42}",9)
  check(1,1); assert(p==18)
  x=one(true,true) !bad: 0
@@ -175,24 +175,24 @@ main() uses mem alloc:
  check(7819,4)
 """),
     _check('receiver_formatted_mutation', 'import std/str\n' + _RECV + """Leaf.edit(y uint,v *str.Buf) uint uses alloc { v.push("more"); n+v.len+y }
-f(ok bool) uint!bad uses mem alloc: mk(1).edit(v=&f"value={ok}" y=gate(ok)?)
+f(ok bool) uint!bad uses state alloc: mk(1).edit(v=&f"value={ok}" y=gate(ok)?)
 """, 'err:E123', must_contain=('bind the formatted buffer',)),
     _check('receiver_formatted_close', 'import std/str\n' + _RECV + """Leaf.consume(v *str.Buf,y uint) uint uses alloc { v.close(); n+y }
-f(ok bool) uint!bad uses mem alloc: mk(1).consume(&f"value={ok}",gate(ok)?)
+f(ok bool) uint!bad uses state alloc: mk(1).consume(&f"value={ok}",gate(ok)?)
 """, 'err:E123', must_contain=('bind the formatted buffer',)),
-    _check('receiver_formatted_mixed', 'import std/str\n' + _RECV + """Leaf.mixed(v *str.Buf,x Leaf,y uint) uint uses mem: n+x.n+v.len+y
-f(ok bool) uint!bad uses mem alloc: mk(1).mixed(&f"value={ok}",mk(2),gate(ok)?)
+    _check('receiver_formatted_mixed', 'import std/str\n' + _RECV + """Leaf.mixed(v *str.Buf,x Leaf,y uint) uint uses state: n+x.n+v.len+y
+f(ok bool) uint!bad uses state alloc: mk(1).mixed(&f"value={ok}",mk(2),gate(ok)?)
 """, 'err:E123', must_contain=('bind the formatted buffer',)),
     _check('receiver_formatted_escape', 'import std/str\n' + _RECV + """mut saved ?*str.Buf
-Leaf.remember(y uint,v *str.Buf) uint uses mem { saved=v; n+y }
-f(ok bool) uint!bad uses mem alloc: mk(1).remember(v=&f"{ok}" y=gate(ok)?)
+Leaf.remember(y uint,v *str.Buf) uint uses state { saved=v; n+y }
+f(ok bool) uint!bad uses state alloc: mk(1).remember(v=&f"{ok}" y=gate(ok)?)
 """, 'err:E122', allow_extra=('E123',)),
     _run('receiver_format_view', _RECV + """Leaf.size(key,value str,extra uint=0) uint: n+key.len*10+value.len+extra
 Leaf.matches(s str) bool: s=="n=1"
 Leaf.label() bool uses alloc: matches(f"n={n}")
-trial(first,last bool) uint!bad uses mem alloc:
+trial(first,last bool) uint!bad uses state alloc:
  mk(1).size(value=f"{gate(first)?}" key=f"{12}" extra=gate(last)?)
-main() uses mem alloc:
+main() uses state alloc:
  if mk(2).matches(f"n={1}"): record(3)
  check(23,2)
  assert(mk(1).label())
@@ -237,8 +237,8 @@ f(x *Label) uses alloc: x.put(f"value {1}")
 """, 'err:E122'),
     _check('receiver_format_global', """mut saved=""
 struct Label: n uint
-Label.put(v str) uses mem: saved=v
-f(x *Label) uses alloc mem: x.put(f"value {1}")
+Label.put(v str) uses state: saved=v
+f(x *Label) uses alloc state: x.put(f"value {1}")
 """, 'err:E122'),
     _check('receiver_format_opaque', """struct Buf: n uint
 Buf.write(s str): push(s)
@@ -247,9 +247,9 @@ f(b *Buf) uses alloc: b.write(f"v={1}")
 """, 'err:E122'),
     _run('receiver_format_static', """mut closes=0
 struct Label: text str
-Label.close() uses mem { assert(text=="ok"); closes++ }
+Label.close() uses state { assert(text=="ok"); closes++ }
 Label.put(key,value str) uint { text=key; value.len }
-main() uses alloc mem:
+main() uses alloc state:
  assert(Label{""}.put("ok","one")==3)
  assert(closes==1)
  assert(Label{""}.put(value=f"v={1}" key="ok")==3)
@@ -268,9 +268,9 @@ f(x *Label) uint uses alloc { b=f"value {1}"; x.size(b) }
 Leaf.keep(s str)!bad: s=="v1" else bad
 width(s str) uint!bad { s=="v1" else bad; s.len }
 put(s str)!bad: s=="v1" else bad
-trial(a,b,ok bool) uint!bad uses alloc mem: mk(1).size(f"{gate(a)?}",gate(b)?,ok)?
+trial(a,b,ok bool) uint!bad uses alloc state: mk(1).size(f"{gate(a)?}",gate(b)?,ok)?
 save(n uint)!bad uses alloc: put(f"v{n}")?
-main() uses alloc mem:
+main() uses alloc state:
  x=trial(true,true,true) !bad: 0
  check(771,3); assert(x==4294967307)
  _=trial(true,true,false) !bad { record(8); 0 }
@@ -288,15 +288,15 @@ main() uses alloc mem:
 """),
     _run('receiver_format_optional', _RECV + """Leaf.peek(s str) ?uint: if s=="v1": 4294967296+n else: none
 peek(s str) ?uint: if s=="v1": 0 else: none
-read(n uint) ?uint uses alloc mem: mk(3).peek(f"v{n}")?
-main() uses alloc mem:
+read(n uint) ?uint uses alloc state: mk(3).peek(f"v{n}")?
+main() uses alloc state:
  assert((peek(f"v{1}")??9)==0&&(peek(f"v{2}")??9)==9)
  assert((read(1)??9)==4294967299&&(read(2)??9)==9)
  check(33,2)
 """),
     _check('receiver_format_retained_free', """mut saved=""
-save(s str)!bad uses mem { s.len>0 else bad; saved=s }
-f()!bad uses mem alloc: save(f"v{1}")?
+save(s str)!bad uses state { s.len>0 else bad; saved=s }
+f()!bad uses state alloc: save(f"v{1}")?
 """, 'err:E122'),
     _check('receiver_format_borrowed', """echo(s str) ?str: s
 f() ?str uses alloc: echo(f"v{1}")
@@ -318,12 +318,12 @@ f(x *Label) uint uses alloc: x.size(f"value {1}",2)
 _OWN = _TRACE + """struct Pair: a,b Leaf
 struct Box: a Leaf, pair Pair
 struct Hook: item Leaf
-Hook.close() uses mem { record(9); item.close() }
-check(t,k uint) uses mem { assert(trace==t && count==k); trace=0; count=0 }
+Hook.close() uses state { record(9); item.close() }
+check(t,k uint) uses state { assert(trace==t && count==k); trace=0; count=0 }
 """
 
 CASES += [
-    _run('replacement_live', _OWN + """main() uses mem:
+    _run('replacement_live', _OWN + """main() uses state:
  if true:
   x=Leaf{1}; x=Leaf{2}
  check(12,2)
@@ -345,12 +345,12 @@ CASES += [
   use x=Hook{Leaf{1}}; x.item.close(); x.item=Leaf{2}
  check(192,3)
 """),
-    _run('replacement_vector', "import std/vec\n" + _OWN + """value(ok bool) Leaf!bad uses mem { record(7); ok else bad; Leaf{4} }
-idx() uint uses mem { record(9); 1 }
-put(ok bool)!bad uses mem alloc:
+    _run('replacement_vector', "import std/vec\n" + _OWN + """value(ok bool) Leaf!bad uses state { record(7); ok else bad; Leaf{4} }
+idx() uint uses state { record(9); 1 }
+put(ok bool)!bad uses state alloc:
  v=vec.new<Leaf>(); v.push(Leaf{1}); v.push(Leaf{2})
  v[idx()]=value(ok)?
-main() uses mem alloc:
+main() uses state alloc:
  put(false) !bad: record(8)
  check(97128,5)
  put(true) !bad: record(8)
@@ -359,18 +359,18 @@ main() uses mem alloc:
   use v=vec.new<Leaf>(); v.push(Leaf{1}); v[0]=Leaf{2}
  check(12,2)
 """),
-    _run('replacement_explicit', _OWN + """Hook.reset() uses mem { item.close(); item=Leaf{2} }
-put(p *Hook) uses mem { p.item.close(); p.item=Leaf{3} }
-main() uses mem:
+    _run('replacement_explicit', _OWN + """Hook.reset() uses state { item.close(); item=Leaf{2} }
+put(p *Hook) uses state { p.item.close(); p.item=Leaf{3} }
+main() uses state:
  if true:
   h=Hook{Leaf{1}}; h.reset()
  check(192,3)
 """),
-    _run('replacement_restore', _OWN + """reset(p *Leaf) uint uses mem { p.close(); *p=Leaf{2}; p.n }
-again(p *Leaf,c bool) uses mem:
+    _run('replacement_restore', _OWN + """reset(p *Leaf) uint uses state { p.close(); *p=Leaf{2}; p.n }
+again(p *Leaf,c bool) uses state:
  if c: p.close() else: p.close()
  *p=Leaf{3}
-main() uses mem:
+main() uses state:
  if true:
   x=Leaf{1}
   assert(reset(&x)==2&&x.n==2)
@@ -398,70 +398,70 @@ f(c bool) uint uses alloc:
  maybe(&v,c)
  v.len
 """, "err:E123"),
-    _check('replacement_restore_conditional', _OWN + """put(p *Leaf,c bool) uses mem:
+    _check('replacement_restore_conditional', _OWN + """put(p *Leaf,c bool) uses state:
  if c: p.close()
  *p=Leaf{2}
 """, "err:E123"),
-    _check('replacement_restore_alias', _OWN + """put(p *Leaf) uses mem:
+    _check('replacement_restore_alias', _OWN + """put(p *Leaf) uses state:
  q=p
  q.close()
  *q=Leaf{2}
 """, "err:E123"),
-    _check('replacement_restore_moved', _OWN + """f() uses mem:
+    _check('replacement_restore_moved', _OWN + """f() uses state:
  x=Leaf{1}; p=&x; y=x
  *p=Leaf{2}
 """, "err:E123", allow_extra=("E130",)),
-    _check('replacement_restore_twice', _OWN + """put(p *Leaf) uses mem:
+    _check('replacement_restore_twice', _OWN + """put(p *Leaf) uses state:
  p.close()
  *p=Leaf{2}
  *p=Leaf{3}
 """, "err:E123", must_contain=("definitely live destination",)),
-    _check('replacement_restore_rebound', _OWN + """put(p,q *Leaf) uses mem:
+    _check('replacement_restore_rebound', _OWN + """put(p,q *Leaf) uses state:
  p=q
  p.close()
  *p=Leaf{2}
 """, "err:E123"),
-    _check('replacement_restore_branch', _OWN + """put(p *Leaf,c bool) uses mem:
+    _check('replacement_restore_branch', _OWN + """put(p *Leaf,c bool) uses state:
  p.close()
  if c: *p=Leaf{2}
-f(c bool) uses mem:
+f(c bool) uses state:
  x=Leaf{1}; put(&x,c)
 """, "err:E123", must_contain=("only conditionally closed",)),
-    _check('replacement_restore_loop', _OWN + """put(p *Leaf,c bool) uses mem:
+    _check('replacement_restore_loop', _OWN + """put(p *Leaf,c bool) uses state:
  p.close()
  while c { *p=Leaf{2}; break }
-f(c bool) uses mem:
+f(c bool) uses state:
  x=Leaf{1}; put(&x,c)
 """, "err:E123", must_contain=("only conditionally closed",)),
     _check('replacement_restore_early', _OWN + """make(ok bool) Leaf!bad { ok else bad; Leaf{2} }
-put(p *Leaf,c bool)!bad uses mem:
+put(p *Leaf,c bool)!bad uses state:
  p.close()
  *p=make(c)?
-f(c bool) uint uses mem:
+f(c bool) uint uses state:
  x=Leaf{1}; put(&x,c) !bad: return 0
  x.n
 """, "err:E123"),
 ]
 for suffix, body in (
-    ("ptr", "put(p *Leaf) uses mem: *p=Leaf{2}"),
-    ("param", "put(p *Hook) uses mem: p.item=Leaf{2}"),
-    ("slice", "put(p []Leaf) uses mem: p[0]=Leaf{2}"),
-    ("self", "Hook.put() uses mem: item=Leaf{2}"),
-    ("self_dot", "Hook.put() uses mem: self.item=Leaf{2}"),
-    ("packed", "packed struct P: a byte, item Leaf\nput(p P) uses mem: p.item=Leaf{2}"),
-    ("maybe", "Hook.put(c bool) uses mem { if c { item.close() }; item=Leaf{2} }"),
-    ("use_maybe", "put(c bool) uses mem { use x=Hook{Leaf{1}}; if c { x.item.close() }; x.item=Leaf{2} }"),
-    ("loop", "put(q *Leaf) uses mem { x=Leaf{1}; p=&x; for i..2 { *p=Leaf{i}; p=q } }"),
+    ("ptr", "put(p *Leaf) uses state: *p=Leaf{2}"),
+    ("param", "put(p *Hook) uses state: p.item=Leaf{2}"),
+    ("slice", "put(p []Leaf) uses state: p[0]=Leaf{2}"),
+    ("self", "Hook.put() uses state: item=Leaf{2}"),
+    ("self_dot", "Hook.put() uses state: self.item=Leaf{2}"),
+    ("packed", "packed struct P: a byte, item Leaf\nput(p P) uses state: p.item=Leaf{2}"),
+    ("maybe", "Hook.put(c bool) uses state { if c { item.close() }; item=Leaf{2} }"),
+    ("use_maybe", "put(c bool) uses state { use x=Hook{Leaf{1}}; if c { x.item.close() }; x.item=Leaf{2} }"),
+    ("loop", "put(q *Leaf) uses state { x=Leaf{1}; p=&x; for i..2 { *p=Leaf{i}; p=q } }"),
 ):
     CASES.append(_check("replacement_unknown_" + suffix, _OWN + body + "\n", "err:E123",
                         must_contain=("definitely live destination",)))
 
 CASES += [
-    _run('replacement_first_write', _OWN + """mixed(c bool) uses mem:
+    _run('replacement_first_write', _OWN + """mixed(c bool) uses state:
  x=Hook{Leaf{1}}
  if c: x.item.close()
  x.item=Leaf{2}
-main() uses mem:
+main() uses state:
  if true:
   x Leaf; p=&x; *p=Leaf{1}; check(0,0)
  check(1,1)
@@ -480,19 +480,19 @@ main() uses mem:
  mixed(true); check(192,3)
  mixed(false); check(192,3)
 """),
-    _check("replacement_ambiguous_first", _OWN + """put(c bool) uses mem:
+    _check("replacement_ambiguous_first", _OWN + """put(c bool) uses state:
  x Pair
  if c: x.a=Leaf{1}
  x.a=Leaf{2}
 """, "err:E123", must_contain=("definitely live destination",)),
-    _check("replacement_active_view", "import std/vec\n" + _OWN + """put() uint uses alloc mem:
+    _check("replacement_active_view", "import std/vec\n" + _OWN + """put() uint uses alloc state:
  v=vec.new<Leaf>(); v.push(Leaf{1})
  p=&v[0]; v[0]=Leaf{2}
  p.n
 """, "err:E130"),
 ]
 CASES.append(_check("replacement_zero_size", "import std/vec\n" + _OWN + """struct Unit{}
-Unit.close() uses mem: record(1)
-put() uses mem alloc:
+Unit.close() uses state: record(1)
+put() uses state alloc:
  v=vec.new<Unit>(); v.push(Unit{}); v[0]=Unit{}
 """, "err:E123", must_contain=("zero-sized owning storage",)))

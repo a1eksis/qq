@@ -1646,10 +1646,10 @@ import std/str
 mut g_drops = 0
 struct Probe:
  tag uint
-Probe.close() uses mem:
+Probe.close() uses state:
  g_drops++
 
-main() uses alloc io mem:
+main() uses alloc io state:
  // Exercise push, growth, set, swap_remove, pop, truncate, clear, retain on owning Probe
  if true:
   use v = vec.new<Probe>()
@@ -1678,10 +1678,10 @@ import std/str
 mut g_zst_drops = 0
 struct ZstProbe:
  _dummy uint[0]
-ZstProbe.close() uses mem:
+ZstProbe.close() uses state:
  g_zst_drops++
 
-main() uses alloc io mem:
+main() uses alloc io state:
  // For zero-sized owning types (T.size == 0), Vec.ptr stays NULL (std/vec.qq:13,73-77)
  // and Vec.close() skips the entire drop loop when (ptr as uint) == 0 -> SILENT LEAK!
  v = vec.new<ZstProbe>()
@@ -3125,7 +3125,7 @@ import std/str
 struct TinyState: a uint, b bool
 struct BigState: arr uint[65]
 
-main() uses alloc io mem:
+main() uses alloc io mem state:
  use out = str.buf_new()
  nan64 = math.nan(); inf64 = math.inf(); nan32 = nan64 as f32
 
@@ -3202,10 +3202,10 @@ import std/math
 import std/str
 
 mut g_fz_cnt uint = 0
-fz_cb(s []byte) uses mem:
+fz_cb(s []byte) uses state:
  g_fz_cnt += s.len + 1
 
-main() uses alloc io mem:
+main() uses alloc io mem state:
  use out = str.buf_new()
  // 1) std/cli adversarial edge cases
  av str[11] = ["qq", "-o", "--", "--u=18446744073709551616", "--i=-9223372036854775809", "-5", "-=bad", "--=bad", "-k=1", "-k=2", "--"]

@@ -1,8 +1,33 @@
 const assert = require('node:assert/strict')
 const { setTimeout: delay } = require('node:timers/promises')
-const vscode = require('vscode')
+
+exports.checkReader = async function (bytes) {
+  const read = await require('./reading/reader').makeReader(bytes)
+  for (const style of [1, 2, 3]) {
+    const project = source => {
+      const view = read(source + '\n', style)
+      assert.ok(!view.paused && !view.mixed, view.text)
+      return view.text
+    }
+    const update = project('mut total = 0\nset(x uint) uses state: total=x')
+    assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
+    const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')
+    assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
+    const work = call => project(`check(n) uint!bad:\n if n==0: fail bad\n n\nf(n) uint!bad:\n _=${call}\n 7`)
+    for (const call of ['check(n)', 'check(check(n)?)']) {
+      assert.notEqual(work(call), work(call + '?'))
+    }
+    const byte = expr => project(`byte(n) uint: n+1\nf() uint: ${expr} as uint`)
+    assert.notEqual(byte('byte(32)'), byte("' '"))
+    const field = expr => project(`struct Cell: value *uint\nf(p *Cell): _=${expr}`)
+    assert.notEqual(field('(*p).value'), field('*p.value'))
+  }
+}
 
 exports.run = async function () {
+  const vscode = require('vscode')
+  const wasm = require('node:path').join(__dirname, 'dist/reader/app.wasm')
+  await exports.checkReader(await require('node:fs/promises').readFile(wasm))
   const doc = await vscode.workspace.openTextDocument({
     language: 'qq',
     content: '/// Add one.\ninc(x uint) uint: x + 1\nmain(): puts("hello")\n'

@@ -60,7 +60,7 @@ Pool.close() uses alloc:\n trust:\n  if (buf as uint) != 0:\n   free(buf)\n   bu
 
 #[test]
 fn pool_mutations() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // arena_mut precision & adversarial Pool cases
     let pool_hdr = "\
 import std/vec

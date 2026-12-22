@@ -311,16 +311,17 @@ main():
     ),
     Case(
         "slice_three_named", "temporal", "run", "pass",
-        """paint(x,y,z bytes):
+        """struct Opts: ink byte
+paint(x,y,z bytes,ink byte):
  if x.len>0: x[0]=1
  if y.len>0: y[0]=2
- if z.len>0: z[0]=3
+ if z.len>0: z[0]=ink
 split(a bytes,i,j uint):
  l=a[..i]; mid=a[i..j]; h=a[j..a.len]
- paint(l,mid,h)
+ paint(l,mid,h,3)
 mixed(a bytes,i,j uint):
  mid=a[i..j]
- paint(z=a[j..],y=mid,x=a[..i])
+ paint(z=a[j..],ink=3,y=mid,x=a[..i])
 main():
  a byte[4]
  split(a,1,3)
@@ -329,11 +330,12 @@ main():
  assert(a[0]==3)
  i=1; j=3
  l=a[..i]; mid=a[i..j]; h=a[j..]
- paint(l,mid,h)
+ paint(l,mid,h,3)
  assert(l[0]==1 && mid[0]==2 && h[0]==3)
- paint(z=l,x=h,y=mid)
- assert(l[0]==3 && mid[0]==2 && h[0]==1)
- paint(h,a[i..j],l)
+ opts=Opts{9}
+ paint(z=l,ink=opts.ink,x=h,y=mid)
+ assert(l[0]==9 && mid[0]==2 && h[0]==1)
+ paint(h,a[i..j],l,3)
  assert(a[0]==3 && a[1]==2 && a[3]==1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
@@ -367,6 +369,9 @@ main():
     ],
     _check("three_call", _THREE + """step(p *uint) uint { *p+=1; *p }
 run(a bytes,i,j uint): three(a[..i],a[i..step(&j)],a[j..])"""),
+    _check("three_scalar_call", """step(p *uint) uint { *p+=1; *p }
+mix(x,y,z bytes,k uint): x[0]=y[k]+z[k]
+run(a bytes,i,j uint): mix(x=a[..i],k=step(&i),y=a[i..j],z=a[j..])"""),
     _check("three_default", """four(x,y,z bytes,n uint=0): x[0]=z[n]
 run(a bytes,i,j uint): four(a[..i],a[i..j],a[j..])"""),
     _check("three_retained", """keep(x,y,z bytes) bytes: y
@@ -442,7 +447,8 @@ main(): run(1,2,3,4)
  paint(p,a[i..j],a[j..k],a[k..])"""),
     Case(
         "slice_method_chain", "temporal", "run", "pass",
-        _METHOD_CUT + """main():
+        _METHOD_CUT + """Counter.stamp(x,y,z bytes,step uint) { n+=step; z[0]=x[0]+y[0] }
+main():
  a byte[4]
  split(a,1,1,4)
  assert(a[0]==4 && a[1]==1)
@@ -451,6 +457,8 @@ main(): run(1,2,3,4)
  c=Counter{}
  c.paint(z=p,x=q,w=s,y=r)
  assert(p[0]==4 && q[0]==2 && r[0]==3 && s[0]==1 && c.n==1)
+ c.stamp(p,q,r,2)
+ assert(r[0]==6 && c.n==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

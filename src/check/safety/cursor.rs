@@ -1,5 +1,7 @@
 //! A byte view can outlive a cursor advance. Keep the original owner and
 //! every transitive borrow, and exempt only the receiver's scalar writes.
+mod read;
+
 use super::*;
 use super::super::fstr::may_exit;
 
@@ -13,8 +15,42 @@ impl Checker<'_> {
             || matches!(t, Ty::Slice { is_const: true, inner } if *inner == self.types.u8_))
     }
 
+    fn byte_view_opt(&self, id: ExprId) -> bool {
+        self.byte_view(id) || self.is_ty(id, |t| matches!(t, Ty::Opt(inner)
+            if matches!(self.types.get(*inner), Ty::Str)
+                || matches!(self.types.get(*inner), Ty::Slice { is_const: true, inner: u } if *u == self.types.u8_)))
+    }
+
     pub(in super::super) fn number(&self, id: ExprId) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. }))
+    }
+
+    fn scalar_val(&self, id: ExprId) -> bool {
+        self.number(id) || self.is_ty(id, |t| matches!(t, Ty::Opt(inner)
+            if matches!(self.types.get(*inner), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })))
+    }
+
+    fn pure_cursor_expr(&self, a: &Arena, id: ExprId) -> bool {
+        match a.get_expr(id).0 {
+            Expr::Call { args, .. } => matches!(self.expr_res.get(&id), Some(&ExprRes::Fn(f))
+                if self.std_view_safe(f.0 as usize) && self.fns[f.0 as usize].recv.is_none()
+                    && !self.fns[f.0 as usize].fallible && self.scalar_val(id))
+                && args.iter().all(|x| self.pure_cursor_expr(a, x.value)),
+            Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Field { base: inner, .. } => self.pure_cursor_expr(a, *inner),
+            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } =>
+                self.pure_cursor_expr(a, *lhs) && self.pure_cursor_expr(a, *rhs),
+            Expr::ChainedCmp { vals, .. } => vals.iter().all(|&v| self.pure_cursor_expr(a, v)),
+            Expr::Slice { base, start, end } => self.pure_cursor_expr(a, *base)
+                && start.is_none_or(|x| self.pure_cursor_expr(a, x)) && end.is_none_or(|x| self.pure_cursor_expr(a, x)),
+            Expr::IfExpr { cond_bind: None, cond, then_body, elifs, else_body } => self.pure_cursor_expr(a, *cond)
+                && elifs.iter().all(|(b, c, bd)| b.is_none() && self.pure_cursor_expr(a, *c) && self.pure_cursor_val_block(a, bd))
+                && self.pure_cursor_val_block(a, then_body) && self.pure_cursor_val_block(a, else_body),
+            _ => !may_exit(a, id),
+        }
+    }
+
+    fn pure_cursor_val_block(&self, a: &Arena, body: &[StmtId]) -> bool {
+        matches!(body, [s] if matches!(*a.get_stmt(*s).0, Stmt::Expr(e) if self.pure_cursor_expr(a, e)))
     }
 
     fn counter(&self, a: &Arena, id: ExprId) -> bool {
@@ -51,8 +87,30 @@ impl Checker<'_> {
                     && matches!(self.fns[func.0 as usize].name.as_str(), "as_str" | "as_slice"))
     }
 
-    // Require a straight-line return with at most one binding of the returned
-    // value. Control flow and side effects in other expressions lose this proof.
+    fn byte_return_stmts(&self, a: &Arena, stmts: &[StmtId], ret: Option<ExprId>, init: &mut Option<ExprId>) -> bool {
+        for &sid in stmts {
+            if let Some(r) = ret && let Some(value) = self.local_init(a, sid, r) {
+                if init.replace(value).is_some() { return false; }
+                continue;
+            }
+            match *a.get_stmt(sid).0 {
+                Stmt::Guard { cond, action: GuardAction::Fail(_) } if self.pure_cursor_expr(a, cond) => {}
+                Stmt::IncDec { target, .. } if self.counter(a, target) => {}
+                Stmt::Assign { target, value, .. } if self.counter(a, target) && self.pure_cursor_expr(a, value) => {}
+                Stmt::DeclVar { value: Some(v), .. } if self.number(v) && self.pure_cursor_expr(a, v) => {}
+                Stmt::Return(Some(e)) if matches!(a.get_expr(e).0, Expr::None) => {}
+                Stmt::If { cond_bind: None, cond, ref then_body, ref elifs, ref else_body }
+                    if self.pure_cursor_expr(a, cond)
+                        && self.byte_return_stmts(a, then_body, None, init)
+                        && elifs.iter().all(|(b, c, bd)| b.is_none() && self.pure_cursor_expr(a, *c) && self.byte_return_stmts(a, bd, None, init))
+                        && self.byte_return_stmts(a, else_body, None, init) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    // Require a straight-line return (plus early `return none` guards) with at most one binding.
     fn byte_return(&self, a: &Arena, fid: FnId) -> bool {
         let Some((f, _, req, ens, body)) = self.fn_bodies.get(fid.0 as usize) else { return false };
         let sig = &self.fns[fid.0 as usize];
@@ -61,34 +119,44 @@ impl Checker<'_> {
         let Some((&last, prefix)) = body.split_last() else { return false };
         let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *a.get_stmt(last).0 else { return false };
         let mut init = None;
-        for &sid in prefix {
-            if let Some(value) = self.local_init(a, sid, ret) {
-                if init.replace(value).is_some() { return false; }
-                continue;
-            }
-            match *a.get_stmt(sid).0 {
-                Stmt::Guard { cond, action: GuardAction::Fail(_) } if !may_exit(a, cond) => {}
-                Stmt::IncDec { target, .. } if self.counter(a, target) => {}
-                Stmt::Assign { target, value, .. } if self.counter(a, target) && !may_exit(a, value) => {}
-                Stmt::DeclVar { value: Some(v), .. } if self.number(v) && !may_exit(a, v) => {}
-                _ => return false,
-            }
-        }
+        if !self.byte_return_stmts(a, prefix, Some(ret), &mut init) { return false; }
         self.byte_source(a, init.unwrap_or(ret))
     }
 
-    pub(in super::super) fn cursor_view(&self, a: &Arena, id: ExprId, root: VarId, sc: &SCtx) -> bool {
-        if !self.byte_view(id) { return false; }
+    pub(in super::super) fn cursor_view(&self, a: &Arena, id: ExprId, root: VarId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        let bytes = self.byte_view_opt(id);
+        if !bytes && !self.is_ty(id, |t| matches!(t, Ty::Struct(_) | Ty::Opt(_))) { return false; }
+        let mut id = id;
+        if let Some(cond) = self.guarded_input(a, id) { id = cond; }
+        else if let Expr::Coalesce { lhs, rhs } = *a.get_expr(id).0 && self.string_literal(a, rhs) {
+            id = lhs;
+        }
         // A propagating call binds a view on its success path only.
-        let id = match a.get_expr(id).0 {
+        id = match a.get_expr(id).0 {
             Expr::Try(inner) => *inner,
             Expr::Catch { inner, arms, .. } if arms.iter().all(|arm| self.block_exits(a, &arm.body, false)) => *inner,
             _ => id,
         };
-        if sc.self_vid == Some(root) { return self.byte_source(a, id); }
+        if sc.self_vid == Some(root) { return bytes && self.byte_source(a, id); }
         let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&id) else { return false };
         matches!(self.expr_res.get(&recv), Some(ExprRes::Local(n)) if sc.lookup(n) == Some(root))
-            && self.is_ty(recv, |t| matches!(t, Ty::Struct(_))) && self.byte_return(a, func)
+            && self.is_ty(recv, |t| matches!(t, Ty::Struct(_)))
+            && if bytes { self.byte_return(a, func) } else { self.cursor_record(sum, recv, func) }
+    }
+
+    // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
+    pub(in super::super) fn pure_cursor_recv(&self, _a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&recv) else { return false };
+        let Some(v) = sc.lookup(n) else { return false };
+        if sc.params.get(&v) == Some(&true) { return false; }
+        let rt = self.expr_ty[recv.0 as usize];
+        let Ty::Struct(sid) = *self.types.get(rt) else { return false };
+        let si = &self.types.structs[sid.0 as usize];
+        let (sm, fnm) = (super::super::safety_util::std_short_name(self.mod_meta(), si.module), self.fns[func.0 as usize].name.as_str());
+        (sm == Some("map") && matches!(fnm, "clone" | "entries" | "into_entries" | "into_iter") && (si.name == "StrMap" || si.generic_origin.as_ref().is_some_and(|o| o.1 == "Map")))
+            || (sm == Some("vec") && ((fnm == "into_iter" && si.generic_origin.as_ref().is_some_and(|o| o.1 == "Vec")) || (fnm == "next" && si.generic_origin.as_ref().is_some_and(|o| o.1 == "VecIntoIter"))))
+            || (sm == Some("map_iter") && fnm == "next" && (si.name == "StrMapIter" || si.generic_origin.as_ref().is_some_and(|o| matches!(o.1.as_str(), "MapIter" | "MapRefIter" | "MapIntoIter"))))
+            || (sm == Some("str") && fnm == "next" && matches!(si.name.as_str(), "Lines" | "SplitByte" | "Split"))
     }
 
     pub(in super::super) fn immutable_view(&self, ty: TyId) -> bool {
@@ -239,13 +307,7 @@ impl Checker<'_> {
     pub(in super::super) fn string_record_init(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &State, id: ExprId) -> bool {
         if sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 { return false; }
         let Some(count) = self.string_fields(sum, self.expr_ty[id.0 as usize]) else { return false };
-        // In "x = factory(s) else return", only the synthetic success arm produces x.
-        let id = if let Expr::IfExpr { cond_bind: Some(n), cond, then_body, elifs, else_body } = a.get_expr(id).0
-            && n == "$v" && elifs.is_empty() && let [sid] = then_body.as_slice()
-            && let Stmt::Expr(value) = *a.get_stmt(*sid).0
-            && matches!(self.expr_res.get(&value), Some(ExprRes::Local(name)) if name == n)
-            && self.stmts_diverge(a, else_body)
-        { *cond } else { id };
+        let id = self.guarded_input(a, id).unwrap_or(id);
         let source = |e: ExprId| self.expr_ty[e.0 as usize] == self.types.str_ &&
             (self.string_literal(a, e)
              || matches!(self.expr_res.get(&e), Some(ExprRes::Local(n))
@@ -293,6 +355,7 @@ impl Checker<'_> {
             if f.ty == NO_TY { return false; }
             match self.types.get(f.ty) {
                 Ty::Bool | Ty::Int { .. } | Ty::Float { .. } => {}
+                Ty::Str => view = true,
                 Ty::Slice { is_const: true, inner } if !view && *inner == self.types.u8_ => view = true,
                 _ => return false,
             }
@@ -319,7 +382,7 @@ impl Checker<'_> {
             .then_some(ADVANCE)
     }
 
-    fn preserves_storage(sum: &SafetySummaries, i: usize) -> bool {
+    pub(in super::super) fn preserves_storage(sum: &SafetySummaries, i: usize) -> bool {
         sum.fn_stores_arg[i].is_empty()
             && sum.fn_closes_arg[i] | sum.fn_stores_global[i] | sum.fn_arena_mut[i] | sum.fn_backing_mut[i] == 0
     }
@@ -342,40 +405,6 @@ impl Checker<'_> {
         if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
         if matches!(self.expr_res.get(&id), Some(ExprRes::Local(n)) if n != "self") { return true; }
         self.number(id) && self.direct_self_slot(a, id).is_some()
-    }
-
-    // Calls need a separate proof. Check bounds and every decoder argument.
-    fn scalar_read(&self, a: &Arena, sum: &SafetySummaries, mut id: ExprId) -> bool {
-        if !self.is_ty(id, |t| !matches!(t, Ty::Error)) || sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
-        if let Expr::Try(call) = *a.get_expr(id).0 { id = call; }
-        if let Expr::Cast { inner, .. } = *a.get_expr(id).0 {
-            if self.number(id) && self.number(inner) { return self.scalar_read(a, sum, inner); }
-            if self.expr_ty[id.0 as usize] == self.types.str_ { id = inner; }
-        }
-        let Some(id) = Self::cursor_base(a, id) else { return false };
-        let Expr::Call { args, .. } = a.get_expr(id).0 else { return !may_exit(a, id) };
-        use RuntimeFn as R;
-        if let Some(ExprRes::Builtin(Builtin::Rt(R::Crc32U8 | R::Crc32U32 | R::Crc32U64 | R::Popcnt
-            | R::Clz | R::Ctz | R::Bswap32 | R::Bswap64 | R::Umulh))) = self.expr_res.get(&id) {
-            return args.iter().all(|x| self.scalar_read(a, sum, x.value));
-        }
-        if let Some(&ExprRes::Fn(func)) = self.expr_res.get(&id) {
-            let f = &self.fns[func.0 as usize];
-            if f.params.len() != args.len() || f.has_trust || f.has_arena_trust
-                || f.declared_effects.0 | f.inferred_effects.0 != 0 { return false; }
-            if f.recv.is_some() {
-                // A direct take(n)? can feed a scalar decoder without mutating the input.
-                return sum.fn_mutates_param[func.0 as usize] == 1 && self.byte_return(a, func)
-                    && args.iter().all(|x| !may_exit(a, x.value));
-            }
-            return f.recv_enum.is_none() && sum.fn_mutates_param[func.0 as usize] == 0
-                && self.number(id) && f.params.iter().all(|&(_, ty, _)| ty != NO_TY && match *self.types.get(ty) {
-                    Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Str => true,
-                    Ty::Slice { is_const: true, inner } => inner == self.types.u8_,
-                    _ => false,
-                }) && args.iter().all(|x| self.scalar_read(a, sum, x.value));
-        }
-        self.storage_view(a, sum, id).is_some()
     }
 
     // A direct standard view has exactly one origin and leaves its owner intact.

@@ -4,9 +4,9 @@ import os
 import tempfile
 
 if __package__:
-    from .measure import bench, fmt_rss, peak_rss, require_tools, run
+    from .measure import bench, bench_kernel, fmt_rss, peak_rss, require_tools, run
 else:
-    from measure import bench, fmt_rss, peak_rss, require_tools, run
+    from measure import bench, bench_kernel, fmt_rss, peak_rss, require_tools, run
 
 MIX = """\
 let n: UInt64 = 100_000_000 &+ (UInt64(CommandLine.arguments.count) >> 20)
@@ -21,7 +21,6 @@ while i < n {
 print(acc)
 """
 FIB = """\
-@inline(never)
 func fib(_ n: UInt64) -> UInt64 { n < 2 ? n : fib(n &- 1) &+ fib(n &- 2) }
 let n: UInt64 = 38 &+ (UInt64(CommandLine.arguments.count) >> 20)
 print(fib(n))
@@ -35,7 +34,12 @@ for i in 0..<n {
     a[i] = x
 }
 a.sort()
-print(a[0] ^ a[n / 2] ^ a[n - 1])
+var sum = a[0]
+for i in 1..<n {
+    if a[i] <= a[i - 1] { fatalError("out of order") }
+    sum &+= a[i] &* UInt64(i + 1)
+}
+print(sum)
 """
 MATMUL = """\
 let n = 256 + (CommandLine.arguments.count >> 20)
@@ -56,8 +60,8 @@ for i in 0..<n {
     }
 }
 var sum = 0.0
-for x in c { sum += x }
-print(UInt64(sum * 1000.0))
+for (i, x) in c.enumerated() { sum += x * Double(i % 251 + 1) }
+print(UInt64(sum * 65536.0))
 """
 
 
@@ -89,23 +93,13 @@ def main():
         print(f"- `swiftc -O` 5k LOC (625 fns, {s5_txt.count(chr(10))} LOC): **{m5:.2f} ms** (min {mn5:.2f} ms) | peak RSS: **{fmt_rss(r5)}**\n")
         print("| Benchmark | `swiftc -O` ms | `swiftc -Ounchecked` ms | Checksum |")
         print("|---|---:|---:|---:|")
-        expected = {
-            "mix_work": "9505040092296301030",
-            "fib_rec": "39088169",
-            "quicksort": "9224889313135777590",
-            "matmul": "4161600000",
-        }
         for name, src in (("mix_work", MIX), ("fib_rec", FIB), ("quicksort", QSORT), ("matmul", MATMUL)):
             sp = f"{tmp}/{name}.swift"; open(sp, "w").write(src)
             bo = f"{tmp}/{name}_O"; bu = f"{tmp}/{name}_Ou"
             run(["swiftc", "-O", sp, "-o", bo])
             run(["swiftc", "-Ounchecked", sp, "-o", bu])
-            mo, mno, checked = bench([bo])
-            mu, mnu, unchecked = bench([bu])
-            oo, ou = checked.stdout.strip(), unchecked.stdout.strip()
-            if not oo == ou == expected[name]:
-                raise AssertionError(f"{name}: got -O={oo} -Ounchecked={ou}, expected {expected[name]}")
-            print(f"| `{name}` | {mo:.2f} / {mno:.2f} | {mu:.2f} / {mnu:.2f} | `{oo}` |")
+            times, chk = bench_kernel(name, {"O": bo, "unchecked": bu})
+            print(f"| `{name}` | {times['O']} | {times['unchecked']} | `{chk}` |")
 
 if __name__ == "__main__":
     main()

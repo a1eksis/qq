@@ -83,7 +83,7 @@ owner() uses alloc sync panic:
 ]
 
 _SLOTS = """import std/vec
-""" + _TRACE + """iface Closer: close() uses mem
+""" + _TRACE + """iface Closer: close() uses state
 struct Holder: c Closer
 """
 
@@ -102,26 +102,26 @@ for label, init in (
     ("slice_write", "p=[&b]; s=p[..]; s[0]=&a; s[0].close()"),
 ):
     CASES.append(Case("slot_closed_" + label, "temporal", "check", "err:E123",
-                      _SLOTS + "f() uint uses alloc mem:\n a=Leaf{1}; b=Leaf{2}\n " + init + "\n a.n\n",
+                      _SLOTS + "f() uint uses alloc state:\n a=Leaf{1}; b=Leaf{2}\n " + init + "\n a.n\n",
                       must_contain=("'a'",), selfhost_strict=True))
 
 CASES += [
-    Case("slot_ambiguous", "temporal", "check", "err:E123", _SLOTS + """f(i uint) uses mem:
+    Case("slot_ambiguous", "temporal", "check", "err:E123", _SLOTS + """f(i uint) uses state:
  a=Leaf{1}; b=Leaf{2}; p=[&a,&b]
  p[i].close()
 """, must_contain=("ambiguous cleanup",), selfhost_strict=True),
-    Case("slot_branch", "temporal", "check", "err:E123", _SLOTS + """f(c bool) uses mem:
+    Case("slot_branch", "temporal", "check", "err:E123", _SLOTS + """f(c bool) uses state:
  a=Leaf{1}; b=Leaf{2}; p=[&a]
  if c: p[0]=&b
  p[0].close()
 """, must_contain=("ambiguous cleanup",), selfhost_strict=True),
-    Case("slot_defer_rebind", "temporal", "check", "err:E123", _SLOTS + """f() uses mem:
+    Case("slot_defer_rebind", "temporal", "check", "err:E123", _SLOTS + """f() uses state:
  a=Leaf{1}; b=Leaf{2}; c Closer=&a; d Closer=&b
  h=Holder{c}
  defer h.c.close()
  h.c=d
 """, must_contain=("cannot reassign 'h.c'",), selfhost_strict=True),
-    Case("slot_reference_scope", "temporal", "run", "pass", _SLOTS + """main() uses mem:
+    Case("slot_reference_scope", "temporal", "run", "pass", _SLOTS + """main() uses state:
  if true:
   a=Leaf{1}; b=Leaf{2}; p=[&b,&a]
   if true: use q=p[1]
@@ -132,7 +132,7 @@ CASES += [
   assert(count==3 && trace==123 && b.n==4)
  assert(count==4 && trace==1234)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("slot_cleanup", "temporal", "run", "pass", _SLOTS + """main() uses alloc mem:
+    Case("slot_cleanup", "temporal", "run", "pass", _SLOTS + """main() uses alloc state:
  if true:
   a=Leaf{1}; b=Leaf{2}; p=[&a,&b]
   p[0].close(); assert(b.n==2)
@@ -276,14 +276,14 @@ CASES.extend(_WITH_REPLACE)
 _DRAFT = _TRACE + """struct Draft: book *Leaf, text Leaf
 draft(book *Leaf,n uint) Draft: Draft{book Leaf{n}}
 """
-_FINISH = "finish(d *Draft) uses mem: drop_val(d)\n"
+_FINISH = "finish(d *Draft) uses state: drop_val(d)\n"
 _PROJECT = """pair<T>(p *T) (*T,uint): (p,1)
 maybe(p *Leaf) ?*Leaf: p
 """
-_MANUAL = """Draft.close() uses mem: text.close()
-finish(d *Draft) uses mem: (*d).close()
+_MANUAL = """Draft.close() uses state: text.close()
+finish(d *Draft) uses state: (*d).close()
 """
-_REVIEW = """review(book *Leaf) uses mem:
+_REVIEW = """review(book *Leaf) uses state:
  d=draft(book,1)
  finish(&d)
  d=draft(book,2)
@@ -292,7 +292,7 @@ _REVIEW = """review(book *Leaf) uses mem:
  d=draft(book,3)
  defer finish(&d)
  record(4)
-main() uses mem:
+main() uses state:
  b=Leaf{9}
  review(&b)
  assert(trace==1243 && count==4 && b.n==9)
@@ -305,17 +305,17 @@ CASES += [
          profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
     for name, hook in [("structural", _FINISH), ("manual", _MANUAL)]
 ] + [
-    Case("drop_helper_root", "temporal", "check", "err:E123", _DRAFT + _FINISH + """read(book *Leaf) uses mem:
+    Case("drop_helper_root", "temporal", "check", "err:E123", _DRAFT + _FINISH + """read(book *Leaf) uses state:
  d=draft(book,1)
  finish(&d)
  _=d.text.n
 """, must_contain=("variable 'd'",), selfhost_strict=True),
 ] + [
-    Case("drop_helper_field_" + name, "temporal", "check", "err:E123", _DRAFT + _FINISH + _PROJECT + f"""Draft.close() uses mem {{ text.close(); {consume} }}
-review(book *Leaf) uses mem:
+    Case("drop_helper_field_" + name, "temporal", "check", "err:E123", _DRAFT + _FINISH + _PROJECT + f"""Draft.close() uses state {{ text.close(); {consume} }}
+review(book *Leaf) uses state:
  d=draft(book,1)
  {action}
-read() uses mem:
+read() uses state:
  b=Leaf{{9}}
  review(&b)
  _=b.n
@@ -332,12 +332,12 @@ read() uses mem:
 ]
 
 CASES.append(Case(
-    "drop_helper_local_choice", "temporal", "run", "pass", _DRAFT + _PROJECT + _MANUAL + """review(book *Leaf,c bool) uses mem:
+    "drop_helper_local_choice", "temporal", "run", "pass", _DRAFT + _PROJECT + _MANUAL + """review(book *Leaf,c bool) uses state:
  d=draft(book,1)
  a,_=pair(&d)
  p=if c: a else: &d
  p.close()
-main() uses mem:
+main() uses state:
  b=Leaf{9}
  review(&b,false)
  review(&b,true)
@@ -347,7 +347,7 @@ main() uses mem:
 
 CASES.append(Case(
     "drop_helper_vector", "temporal", "run", "pass", "import std/vec\n" + _TRACE + """struct Row: source const *Leaf, item Leaf
-review(book const *Leaf) uses alloc mem:
+review(book const *Leaf) uses alloc state:
  p=book
  v=vec.new<Row>()
  v.push(Row{p Leaf{1}})
@@ -356,29 +356,29 @@ review(book const *Leaf) uses alloc mem:
  q.clear()
  assert(v.len==0 && q.len==0 && p.n==9 && trace==12 && count==2)
  v.push(Row{p Leaf{3}})
-main() uses alloc mem:
+main() uses alloc state:
  b=Leaf{9}
  review(&b)
  assert(b.n==9 && trace==123 && count==3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
 ))
 
-_REPLACE = _DRAFT + """Draft.close() uses mem { text.close(); _=book.n }
+_REPLACE = _DRAFT + """Draft.close() uses state { text.close(); _=book.n }
 struct Shelf: note Draft
 shelf(b *Leaf,n uint) Shelf: Shelf{draft(b,n)}
 """
 CASES += [
-    Case("drop_replace_read", "temporal", "run", "pass", _REPLACE + """main() uses mem:
+    Case("drop_replace_read", "temporal", "run", "pass", _REPLACE + """main() uses state:
  b=Leaf{9}
  if true { x=draft(&b,1); x=draft(&b,2) }
  if true { y=shelf(&b,3); y=shelf(&b,4) }
  assert(trace==1234 && count==4 && b.n==9)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("drop_replace_changed", "temporal", "check", "err:E130", _REPLACE + """change(b *Leaf) Draft { b.n++; draft(b,2) }
-before() uses mem:
+before() uses state:
  b=Leaf{9}; c=Leaf{8}
  x=draft(&b,1); b.n++; x=draft(&c,2)
-during() uses mem:
+during() uses state:
  b=Leaf{9}
  x=draft(&b,1); x=change(&b)
 """, must_contain=("cleanup of 'x' invalidated by mutation of 'b'",), min_count=2, selfhost_strict=True),
@@ -389,21 +389,21 @@ enum Edit: Empty, Saved(Draft)
 select(p *Leaf) ?Draft: draft(p,3)
 pack(p *Leaf) Edit: Edit.Saved(draft(p,4))
 pair(p *Leaf) (Draft,uint): (draft(p,5),0)
-take(x Draft,n uint=0) uses mem: _=x.text.n+n
+take(x Draft,n uint=0) uses state: _=x.text.n+n
 later() ?uint: none
-attempt(p *Leaf) ?uint uses mem:
+attempt(p *Leaf) ?uint uses state:
  take(draft(p,6),later()?)
  1
 save(p *Leaf) Draft:
  x=draft(p,7)
  x
 """
-_CONSUME = "Draft.close() uses mem { text.close(); book.close() }\n"
+_CONSUME = "Draft.close() uses state { text.close(); book.close() }\n"
 CASES += [
     Case("drop_borrow_" + name, "temporal", "check", "err:E123",
-         _BORROWED + _CONSUME + f"""review(p *Leaf) uses mem:
+         _BORROWED + _CONSUME + f"""review(p *Leaf) uses state:
  {action}
-read() uses mem:
+read() uses state:
  b=Leaf{{9}}
  review(&b)
  _=b.n
@@ -422,20 +422,20 @@ read() uses mem:
     ]
 ] + [
     Case("drop_borrow_same_scope", "temporal", "check", "err:E123",
-         _BORROWED + _CONSUME + """read() uses mem:
+         _BORROWED + _CONSUME + """read() uses state:
  b=Leaf{9}
  if true { x=Shelf{draft(&b,1)} }
-take_arg() uses mem:
+take_arg() uses state:
  b=Leaf{9}
  take(draft(&b,2))
 """, must_contain=("borrowed owner 'b'",), min_count=2, selfhost_strict=True),
     Case("drop_borrow_aliased", "temporal", "check", "err:E123",
-         _BORROWED + _CONSUME + """aliased() uses mem:
+         _BORROWED + _CONSUME + """aliased() uses state:
  b=Leaf{9}
  x=draft(&b,3); y=&x; y.close()
 """, must_contain=("borrowed owner 'b'",), selfhost_strict=True),
-    Case("drop_borrow_reader", "temporal", "run", "pass", _BORROWED + """Draft.close() uses mem { text.close(); _=book.n }
-review(p *Leaf) uses mem:
+    Case("drop_borrow_reader", "temporal", "run", "pass", _BORROWED + """Draft.close() uses state { text.close(); _=book.n }
+review(p *Leaf) uses state:
  if true { x=draft(p,1) }
  if true { x=Shelf{draft(p,2)} }
  if x=select(p): _=x.text.n
@@ -443,7 +443,7 @@ review(p *Leaf) uses mem:
  _,y=pair(p)
  _=attempt(p) ?? 0
  _=save(p)
-main() uses mem:
+main() uses state:
  b=Leaf{9}
  review(&b)
  take(draft(&b,8))

@@ -36,10 +36,10 @@ get(t *Table,i uint) *Row uses alloc panic:
  &t.rows[i]
 """
 MEM = """mut G uint=0
-readp(p *uint) uint uses mem:
+readp(p *uint) uint uses mem state:
  G=load(p)
  G
-count(p *uint) uint: trust {readp(p)}
+count(p *uint) uint uses state: trust {readp(p)}
 value(p *uint) uint: trust arena {load(p)}
 raw(p *uint,n uint) uint uses mem:
  t=n as *uint
@@ -70,6 +70,8 @@ def check(qq, seed, cwd):
             assert run("safety", "--json", exe=seed, code=code) == data
         if data.get("unchecked_operations") is None:
             assert code == 1 and data["errors"]
+            if "unchecked_operations" in data:
+                assert data["reachable_trust_count"] is None and data["reachable_extern_count"] is None, data
             return data
         audit = run("audit", "--summary", "--json")
         verify = run("verify", "--brief", "--json", code=code)
@@ -79,25 +81,71 @@ def check(qq, seed, cwd):
         for key in ("proved", "disproved", "assumed"):
             assert data[key] == verify[key], (key, data, verify)
         assert data["unresolved_obligations"] == verify["unknown"]
-        parts = ("mem_calls", "raw_pointer_ops", "mem_casts", "global_accesses")
+        parts = ("mem_calls", "raw_pointer_ops", "mem_casts")
         assert data["unchecked_operations"] == sum(data[k] for k in parts)
         assert data["possible_leaks"] == len(data.get("warnings", []))
+        tsites = data["reachable_trust_sites"]
+        rexts = data["reachable_externs"]
+        assert data["reachable_trust_count"] == len(tsites), data
+        assert data["reachable_extern_count"] == len(rexts), data
+        assert tsites == sorted(tsites, key=lambda r: (r["file"], r["line"], r["fn"])), tsites
+        assert rexts == sorted(rexts, key=lambda r: (r["file"], r["line"], r["symbol"], r["c_name"])), rexts
+        for row in (*tsites, *rexts):
+            assert "/Users/" not in row["file"] and "/tmp/" not in row["file"], row
         return data
 
     # The first inference pass sees an unresolved return type at both casts.
     d = report("f() int: (value() as int) + int(value())\nvalue(): 7\n")
     assert d["ok"] and d["mem_casts"] == d["unchecked_operations"] == 0, d
     d = report(MEM)
-    assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"]) == (2, 1, 2)
-    assert (d["root_unsafe_blocks"], d["root_uses_mem"]) == (2, 2), d
+    assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
+    assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d
     assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
+    d = report("mut counter uint=0\nbump() uint uses state { counter+=1; counter }\n")
+    assert d["ok"] and (d["unsafe_blocks"], d["uses_mem"], d["root_uses_mem"], d["unchecked_operations"]) == (0, 0, 0, 0), d
+    assert (d["uses_state"], d["root_uses_state"], d["global_accesses"]) == (1, 1, 2), d
     d = report("get<T>(p *T) T: trust {load(p)}\nf(p *uint,b *byte) uint: get<uint>(p)+(get<byte>(b) as uint)\n")
     assert d["unsafe_blocks"] == 1 and d["root_unsafe_blocks"] == 1 and d["root_uses_mem"] == 0 and d["mem_calls"] == 2, d
     # F08: safe root code importing std/ reports 0 root TCB while preserving whole-program totals.
     d = report('import std/str\nf(s str) uint: str.parse_u64(s) !_: 0\n')
     assert d["ok"] and d["unsafe_blocks"] > 0 and d["root_unsafe_blocks"] == 0 and d["root_uses_mem"] == 0, d
     out, err = run("safety")
-    assert not err and b"root_trust=0 root_mem=0" in out, (out, err)
+    assert not err and b"root_trust=0 root_mem=0" in out and b"reachable_trust=" in out and b"reachable_extern=0" in out, (out, err)
+    # Transitive reachability: pure 0-trust program importing std/json and std/math reports 0 reachable trust/extern.
+    d = report('import std/math\nimport std/json\nmain() uint:\n p=json.parser(" true")\n ok=p.parse_bool() ?? false\n math.clamp_u(if ok: 7 else: 0, 1, 10)\n')
+    assert d["ok"] and d["unsafe_blocks"] > 0 and d["root_unsafe_blocks"] == 0, d
+    assert d["reachable_trust_count"] == 0 and d["reachable_extern_count"] == 0, d
+    assert d["reachable_trust_sites"] == [] and d["reachable_externs"] == [], d
+    # Transitive reachability: std/vec lists ONLY reachable trust/mem functions, excluding dead std/vec functions.
+    d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
+    assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d
+    v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert {"vec.new", "vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
+    assert not ({"vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
+    assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    # Transitive reachability: std/sync lists ONLY reachable sync primitives, excluding dead channel/pool code.
+    d = report('import std/sync\nmain() uses alloc sync:\n use m=sync.mutex()\n m.lock()\n m.unlock()\n')
+    assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d
+    s_fns = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert {"sync.mutex", "sync.Mutex.lock", "sync.Mutex.unlock", "sync.Mutex.close"} <= s_fns, s_fns
+    assert not ({"sync.chan", "sync.pool_new", "sync.par_for"} & s_fns), s_fns
+    # Transitive reachability: two externs where only one is reachable from main lists ONLY the reachable extern.
+    d = report('extern "c_used_sym" used_ext(x uint) uint\nextern "c_dead_sym" dead_ext(x uint) uint\n'
+               'helper(x uint) uint uses mem: used_ext(x)\ndead_helper(x uint) uint uses mem: dead_ext(x)\n'
+               'main() uint: trust { helper(1) }\n')
+    assert d["ok"] and d["extern"] == 2 and d["reachable_extern_count"] == 1, d
+    assert d["reachable_externs"] == [{"symbol": "main.used_ext", "c_name": "c_used_sym", "file": "main.qq", "line": 1}], d
+    assert d["reachable_trust_sites"] == [
+        {"fn": "main.helper", "file": "main.qq", "line": 3, "trust_blocks": 0, "trust_arena": 0, "uses_mem": True, "is_std": False},
+        {"fn": "main.main", "file": "main.qq", "line": 5, "trust_blocks": 1, "trust_arena": 0, "uses_mem": False, "is_std": False},
+    ], d["reachable_trust_sites"]
+    out, err = run("safety")
+    assert not err and b"reachable_trust=2 reachable_extern=1" in out, (out, err)
+    # Absolute path invocation must not leak /tmp/ or /Users/ into reachable manifests.
+    abs_r = subprocess.run([qq, "safety", "--json", str(main.resolve())], cwd=cwd, env=env, capture_output=True, timeout=15)
+    assert abs_r.returncode == 0 and not abs_r.stderr, abs_r
+    abs_d = json.loads(abs_r.stdout)
+    assert abs_d["reachable_externs"] == d["reachable_externs"] and abs_d["reachable_trust_sites"] == d["reachable_trust_sites"], abs_d
     assert report("bad(): assert(false)\n", 1)["disproved"] == 1
     assert report("div(n uint) uint: 1/n\n")["unresolved_obligations"] == 1
     # Only a completed slice with the same offset on both sides has a known width.
@@ -212,7 +260,7 @@ def check(qq, seed, cwd):
         dep.write_text("value() uint: 1\n")
         assert same(query, "x main", "safety") == clean
         main.write_text(MEM)
-        assert same(query, "safety", "s", "c", "safety")["unchecked_operations"] == 11
+        assert same(query, "safety", "s", "c", "safety")["unchecked_operations"] == 9
         assert not query("safety unknown")["ok"]
         # F08: dep TCB excluded from root_unsafe_blocks / root_uses_mem in standalone & qq serve.
         dep.write_text("raw(p *uint) uint uses mem: load(p)\nvalue(p *uint) uint: trust {raw(p)}\narena_v(p *uint) uint: trust arena {load(p)}\n")
@@ -222,6 +270,16 @@ def check(qq, seed, cwd):
         main.write_text("mine(p *uint) uint uses mem: load(p)\nmain(p *uint) uint: helper.value(p)+helper.arena_v(p)+trust {mine(p)}\n")
         d = same(query, "safety")
         assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 1, 1), d
+        # Live edit toggling reachable externs in qq serve matches cold qq safety --json byte-for-byte.
+        dep.write_text('extern "c_live" ext_a() uint\nextern "c_dead" ext_b() uint\nrun_a() uint: trust { ext_a() }\nrun_b() uint: trust { ext_b() }\n')
+        main.write_text("main() uint: helper.run_a()\n")
+        d = same(query, "safety")
+        assert d["reachable_externs"] == [{"symbol": "helper.ext_a", "c_name": "c_live", "file": "helper.qq", "line": 1}], d
+        main.write_text("main() uint: helper.run_b()\n")
+        d = same(query, "safety")
+        assert d["reachable_externs"] == [{"symbol": "helper.ext_b", "c_name": "c_dead", "file": "helper.qq", "line": 2}], d
+        dep.write_text("raw(p *uint) uint uses mem: load(p)\nvalue(p *uint) uint: trust {raw(p)}\narena_v(p *uint) uint: trust arena {load(p)}\n")
+        main.write_text("mine(p *uint) uint uses mem: load(p)\nmain(p *uint) uint: helper.value(p)+helper.arena_v(p)+trust {mine(p)}\n")
     with session(qq, cwd, main.name, dep.name) as query:
         d = same(query, "safety")
         assert (d["unsafe_blocks"], d["uses_mem"], d["root_unsafe_blocks"], d["root_uses_mem"]) == (3, 2, 3, 2), d

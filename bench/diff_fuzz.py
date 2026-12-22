@@ -609,7 +609,7 @@ struct Big96: a uint[12]
 struct Odd31: d byte[31]
 struct Pair2: x, y uint
 struct Track: id uint
-Track.close() uses mem: _drop_log = _drop_log * 31 + id
+Track.close() uses state: _drop_log = _drop_log * 31 + id
 enum Shape:
  Dot
  Circle(r uint)
@@ -895,7 +895,7 @@ def batch_programs(seed: int, n_fns: int, with_iface: bool):
                 break
             end += 1
         assert end > first, "a single generated function plus helpers exceeds 500 lines"
-        main = ["main() uses alloc io mem panic:", *calls[first:end]]
+        main = ["main() uses alloc io mem state panic:", *calls[first:end]]
         source = prelude + "\n".join([*functions[first:end], *main]) + "\n"
         assert len(source.splitlines()) <= 500
         yield first, end - first, source

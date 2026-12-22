@@ -18,6 +18,7 @@ Usage:
 """
 import argparse
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -72,10 +73,14 @@ import std/ws
 
 mut trace=0
 struct Owner: n uint
-Owner.close() uses mem: trace=10*trace+n
+Owner.close() uses state: trace=10*trace+n
 struct Pair: a,b Owner
 
-main() uses alloc io mem:
+main() uses alloc io mem state:
+ // RV64 LUI sign-extends bit 31. Its result differs from the zero-extended word.
+ high = [0xffffffff80000000, 0x80000000]
+ assert((high[0] ^ high[1]) == 0xffffffff00000000)
+
  // Replacement must close and update the projected field, even at a nonzero offset.
  if true { p=Pair{Owner{1} Owner{2}}; p.b=Owner{4} }
  assert(trace==241)
@@ -142,29 +147,16 @@ main() uses io:
 BARE_X64_QQ = r'''
 mut g_acc uint = 7
 
-mix(n uint) uint uses mem:
+mix(n uint) uint uses state:
  s = g_acc
  for i..n: s = (s * 31 + i + 1) ^ (s >> 3)
  g_acc = s
  s
 
-main() uint uses mem:
+main() uint uses state:
  a = mix(16)
  b = mix(8)
  a ^ b
-'''
-
-ENV_LINUX_QQ = r'''
-import std/os
-
-main() uses io panic:
- if _=os.env("QQ_PROB"): assert(false)
- assert(os.env_or("QQ_PROB","missing")=="missing")
- assert((os.env("QQ_PROBE_EMPTY") ?? "missing")=="")
- assert(os.env_or("QQ_PROBE_EMPTY","missing")=="")
- assert(os.env_or("QQ_PROBE","missing")=="a=b")
- assert(os.argc()==2 && os.argv(1)=="QQ_PROBE=argv")
- puts("ARM_ENV_OK")
 '''
 
 PAR_LINUX_QQ = r'''
@@ -371,13 +363,6 @@ def check_builtin_diagnostics(qq: str, tmp: Path) -> None:
         expected = f"{src.name}:2:4: {target}: unsupported builtin mutex_new"
         assert result.returncode == 1 and expected in result.stderr, (target, result)
         assert not out.exists()
-    net_src = tmp / "unsupported_net.qq"
-    net_src.write_text('main() uses net:\n _=tcp_listen("127.0.0.1", 0)\n')
-    result = subprocess.run([qq, "build", "-t", "riscv64-linux", "-o", str(out), str(net_src)],
-                            cwd=ROOT, capture_output=True, text=True, timeout=20)
-    expected = f"{net_src.name}:2:4: riscv64-linux: unsupported builtin tcp_listen"
-    assert result.returncode == 1 and expected in result.stderr, ("riscv64-linux", result)
-    assert not out.exists()
 
 
 def check_linux_env(binary: Path, run: Callable) -> None:
@@ -401,23 +386,29 @@ def check_fd_retry(qq: str, target: str, run: Callable, tmp: Path) -> None:
     # asm-generic syscall numbers. Force one EINTR before each short transfer.
     src, binary = tmp / "fd.qq", tmp / ("fd_" + target)
     src.write_text('''
-main() int uses io mem:
+main() int uses io mem net:
  b byte[7]
  if trust { read_fd(0,&b[0],7) }!=2: return 1
  if trust { write_fd(1,"hello".ptr,5) }!=3: return 2
  if trust { read_fd(0,&b[0],1) }!=0: return 3
  if trust { write_fd(1,"no".ptr,2) }!=-1: return 4
  if close_fd(0)!=-1: return 5
+ if tcp_accept(3)!=4: return 6
  0
 ''')
     build_target(qq, target, src, binary)
-    plan = [(63, 7, -4), (63, 7, 2), (64, 5, -4), (64, 5, 3), (63, 1, 0), (64, 2, -11), (57, 0, -4)]
+    # syscall, descriptor, transfer size, result
+    plan = [
+        (63, 0, 7, -4), (63, 0, 7, 2), (64, 1, 5, -4), (64, 1, 5, 3),
+        (63, 0, 1, 0), (64, 1, 2, -11), (57, 0, 0, -4),
+        (202, 3, 0, -4), (202, 3, 0, 4),  # accept must retry on the same listener
+    ]
     pointers = {}
 
     def step(nr: int, fd: int, ptr: int, count: int) -> int:
         assert plan, (target, "unexpected retry", nr)
-        want, size, result = plan.pop(0)
-        assert nr == want and fd == (1 if nr == 64 else 0), (target, nr, fd, want)
+        want, descriptor, size, result = plan.pop(0)
+        assert (nr, fd) == (want, descriptor), (target, nr, fd, want, descriptor)
         if size:
             assert ptr and count == size and pointers.setdefault((nr, size), ptr) == ptr, (target, nr, count, ptr)
         return result & 0xffff_ffff_ffff_ffff
@@ -520,7 +511,7 @@ def run_elf_arm64(
         x0 = uc.reg_read(a64c.UC_ARM64_REG_X0)
         x1 = uc.reg_read(a64c.UC_ARM64_REG_X1)
         x2 = uc.reg_read(a64c.UC_ARM64_REG_X2)
-        if fd_step and nr in (57, 63, 64):
+        if fd_step and nr in (57, 63, 64, 202):
             uc.reg_write(a64c.UC_ARM64_REG_X0, fd_step(nr, x0, x1, x2))
             return
         if nr == 64:  # write(fd, buf, count)
@@ -1245,7 +1236,7 @@ def run_elf_rv64(
         if fs_step and nr in (17, 56, 57, 61, 78):
             uc.reg_write(rvc.UC_RISCV_REG_A0, fs_step(uc, nr, a0, a1, a2))
             return
-        if fd_step and nr in (57, 63, 64):
+        if fd_step and nr in (57, 63, 64, 202):
             uc.reg_write(rvc.UC_RISCV_REG_A0, fd_step(nr, a0, a1, a2))
             return
         if nr == 64:  # write
@@ -1528,8 +1519,10 @@ def main() -> int:
 
         b_env_a64 = tmp / "env_a64_linux"
         if HAS_UNICORN or VM_BIN.exists():
+            from x64_runtime import RUNTIME, RUNTIME_STDOUT, RUNTIME_STDERR, runtime_files
+
             env_src = tmp / "env_linux.qq"
-            env_src.write_text(ENV_LINUX_QQ)
+            env_src.write_text(RUNTIME)
             build_target(qq, "aarch64-linux", env_src, b_env_a64)
 
         # 1. x86_64-linux via self-contained Blink 1.1.0
@@ -1694,10 +1687,15 @@ def main() -> int:
             build_target(qq, "aarch64-linux", par_src, b_par_a64)
             build_target(qq, "aarch64-linux", par_src, b_par_a64_rel, ["--release"])
             build_target(qq, "x86_64-linux", par_src, b_par_x64)
+            # The runtime probe re-execs itself. Capture stdout separately from the VM console.
+            paths = ["/mnt/" + str(p.relative_to(tmp)) for p in runtime_files(tmp)]
+            cmd = shlex.join(["/mnt/env_a64_linux", *paths])
             (tmp / "run.sh").write_text(
                 "#!/bin/sh\nset -e\n"
                 "unset QQ_PROB\n"
                 "QQ_PROBE_EMPTY= QQ_PROBE=a=b /mnt/env_a64_linux QQ_PROBE=argv\n"
+                f"proc=$(QQ_X64_TEST='a=b c' TMPDIR={shlex.quote(paths[0])} {cmd})\n"
+                'echo "VM_PROC[$proc]"\n'
                 "/mnt/ui_a64_linux\n"
                 "/mnt/par_a64_linux\n"
                 "/mnt/par_a64_linux_rel\n"
@@ -1706,7 +1704,9 @@ def main() -> int:
                 "echo VM_SMP_ALL_OK\n"
             )
             ec, out = run_linux_vm(tmp)
+            out = out.replace("\r\n", "\n")
             assert "ARM_ENV_OK" in out, f"Linux micro-VM env failed: {out!r}"
+            assert RUNTIME_STDERR in out and f"VM_PROC[{RUNTIME_STDOUT}]" in out, f"Linux micro-VM exec failed: {out!r}"
             assert ec == 0 and out.count(args.ui_crc) >= 2 and out.count("VM_PAR_THREADS_OK") == 3 and "VM_SMP_ALL_OK" in out, (
                 f"Linux micro-VM failed: ec={ec} out={out!r}"
             )

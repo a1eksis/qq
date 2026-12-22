@@ -91,6 +91,7 @@ _zero_closes(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc mem:
  t = sm.tys[ty]
  if t.kind == K_ARRAY: return t.b > 0 && _zero_closes(sm, t.a, seen)
  if t.kind == K_STRUCT:
+  if safety_flags.is_uninit_struct(sm, t.a): return false
   s = sm.structs[t.a]
   for i..s.f_n:
    if _zero_closes(sm, sm.sfields[s.f_s + i].ty, seen): return true
@@ -183,12 +184,14 @@ is_foreign_std_no_empty(sm *Sema, from_m, sid uint) bool:
  elif m == "fs": nm == "File"
  elif m == "http": nm == "Server"
  elif m == "h2": nm == "H2Conn"
+ elif m == "cell": nm == "SyncCell"
  else: false
 
 has_no_empty_std(sm *Sema, from_m, ty, d uint) bool:
  if ty == NO || ty == T_ERR || d > 16: return false
  t = sm.tys[ty]; k = t.kind
  if k == K_STRUCT:
+  if safety_flags.is_uninit_struct(sm, t.a): return false
   if is_foreign_std_no_empty(sm, from_m, t.a): return true
   si = sm.structs[t.a]
   for i..si.f_n { if has_no_empty_std(sm, from_m, sm.sfields[si.f_s + i].ty, d + 1) { return true } }
@@ -236,7 +239,7 @@ is_packed_unaligned_field(sm *Sema, id uint) bool:
 
 check_std_ptr_field(fc *chk.FnCtx, sid, fty uint):
  sm = fc.sm
- if !sm.is_ptr(fty) || sid >= sm.structs.len: return
+ if sid >= sm.structs.len || (!sm.is_ptr(fty) && !safety_flags.is_uninit_struct(sm, sid) && !safety_flags.is_interior_mut_struct(sm, sid)): return
  smod = sm.structs[sid].module
  if smod != fc.module && is_std_mod(sm.ctx, smod): fc.eff |= EFF_MEM
 
@@ -290,7 +293,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
     fc.sm.einfo[st.a].rk = RK_SELF_FIELD; fc.sm.einfo[st.a].r1 = fc.recv; fc.sm.einfo[st.a].r2 = fi
     if fc.report && owned.immutable(fc.sm,fc.recv,fi): report_const_write(fc,st,RK_CAPTURE)
    elif gid = fc.sm.glob_map.get(pool.key_mi_buf(kb, fc.module, te.s, &fc.sm.ctx.sp)):
-    fc.eff |= EFF_MEM; tt = fc.sm.globals[gid].ty
+    fc.eff |= EFF_STATE; tt = fc.sm.globals[gid].ty
     fc.sm.einfo[st.a].rk = RK_GLOBAL; fc.sm.einfo[st.a].r1 = gid
    elif imports.check_assign_sym(fc, st, te.s, &tt):
     if tt == T_ERR { _=cexpr.check_expr(fc, st.c, NO); return }
@@ -309,6 +312,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
     return
   fc.sm.einfo[st.a].ty = tt
  else:
+  closure.retire_place(fc,st.a)
   tt = cexpr.check_expr(fc, st.a, NO)
   check_std_field_write(fc, st.a)
  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
@@ -334,13 +338,22 @@ check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
   if fc.sm.tys[vt].kind==K_CLOSURE: closure.check_use(fc,st.c,vt,rexp,st.a)
   _=ccall.check_iface_box(fc,st.c,vt,rexp,st.file,st.line,st.col)
 
-emit_e112(fc *chk.FnCtx, ex Expr, caught bool) uses alloc mem io:
+emit_e112(sm *Sema, id uint, caught bool) uses alloc mem io:
+ ex=sm.ctx.exprs[id]
+ info=sm.einfo[id]
+ msg="unhandled fallible expression (use '?' or 'catch')"
+ if info.err_n>0:
+  tags=str.join(sm.strs[info.err_s..info.err_s+info.err_n],"|")
+  tail=if caught: "'. Use 'catch' here. Adding '?' would bypass the outer handler"
+  else: "': propagate with '?' or handle with 'catch'"
+  msg=pool.join3(&sm.ctx.sp,"unhandled error(s) '",tags.as_str(),tail)
+ elif caught: msg="unhandled error. Use 'catch' here. Adding '?' would bypass the outer handler"
  if caught:
-  err_code(fc.sm.ctx,"E112",ex.file,ex.line,ex.col,"unhandled error. Use 'catch' here. Adding '?' would bypass the outer handler")
+  err_code(sm.ctx,"E112",ex.file,ex.line,ex.col,msg)
   return
  end=ex.end as uint
  fk=if ex.kind==EK_CALL&&end!=0: FX_ADD_TRY else: FX_NONE
- err_fix_at(fc.sm.ctx,"E112",ex.file,ex.line,ex.col,"unhandled fallible expression (use '?' or 'catch')",fk,end,"")
+ err_fix_at(sm.ctx,"E112",ex.file,ex.line,ex.col,msg,fk,end,"")
 
 missing_errors(sm *Sema, fid uint, raised *Vec<str>, report bool) bool uses alloc mem io:
  f = sm.fns[fid]; sb = str.buf_new()

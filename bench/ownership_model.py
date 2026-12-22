@@ -135,7 +135,7 @@ class Trial:
         helper = ""
         if self.mode == "producer":
             result = ",".join(["Item"] * len(self.rhs))
-            helper = (f"make_{name}(ok bool) ({result})!stop uses mem:\n"
+            helper = (f"make_{name}(ok bool) ({result})!stop uses state:\n"
                       f" mark(9)\n ok else stop\n {expr}\n")
             expr = f"make_{name}(ok)?"
         elif self.mode == "call":
@@ -146,7 +146,7 @@ class Trial:
         elif self.mode == "fail":
             lines += ["ok else stop", "mark(6)"]
         errors = "!stop" if self.fallible else ""
-        return helper + f"{name}(ok bool){errors} uses mem:\n " + "\n ".join(lines) + "\n"
+        return helper + f"{name}(ok bool){errors} uses state:\n " + "\n ".join(lines) + "\n"
 
 
 def operand(item):
@@ -166,14 +166,14 @@ PRELUDE = """import std/str
 mut trace=0
 mut count=0
 struct Item: n uint
-mark(n uint) uses mem { trace=trace*10+n; count++ }
-Item.close() uses mem: mark(n)
-gate(n uint,ok bool) Item!stop uses mem { mark(9); ok else stop; Item{n} }
+mark(n uint) uses state { trace=trace*10+n; count++ }
+Item.close() uses state: mark(n)
+gate(n uint,ok bool) Item!stop uses state { mark(9); ok else stop; Item{n} }
 copy_tag(p const *Item) Item: Item{p.n+2}
 pass_on(v Item) Item: v
 pack(a,b,c Item) (Item,Item,Item): (a,b,c)
 empty() ?Item: none
-dump() uses mem io { print_u(trace); print_u(count); trace=0; count=0 }
+dump() uses state io { print_u(trace); print_u(count); trace=0; count=0 }
 """
 
 
@@ -228,53 +228,74 @@ def trials():
 
 
 BORROWED = """make() Item: Item{2}
-later(ok bool) uint!stop uses mem { mark(9); ok else stop; 5 }
+later(ok bool) uint!stop uses state { mark(9); ok else stop; 5 }
 add(a,b uint) uint: a+b
 peek(p const *uint,n uint) uint: *p+n
 read_item(p const *Item,n uint=5) uint: p.n+n
 weighted(p const *Item,scale uint=2,bias uint=3) uint: p.n*scale+bias
-finish(p *Item) uses mem { p.close(); mark(7) }
-closed() uses mem { finish(&Item{2}); mark(6) }
-factory() uses mem { n=read_item(&make()); mark(n); mark(6) }
-copied(ok bool)!stop uses mem { defer mark(6); n=add(Item{2}.n,later(ok)?); mark(n) }
-field(ok bool)!stop uses mem { defer mark(6); n=peek(&Item{2}.n,later(ok)?); mark(n) }
-whole(ok bool)!stop uses mem { defer mark(6); n=read_item(&Item{2},later(ok)?); mark(n) }
-named(ok bool)!stop uses mem { v=Item{2}; defer mark(6); n=peek(&v.n,later(ok)?); mark(n) }
-reordered(ok bool)!stop uses mem { defer mark(6); n=weighted(bias=later(ok)?,p=&Item{1}); mark(n) }
+finish(p *Item) uses state { p.close(); mark(7) }
+closed() uses state { finish(&Item{2}); mark(6) }
+factory() uses state { n=read_item(&make()); mark(n); mark(6) }
+copied(ok bool)!stop uses state { defer mark(6); n=add(Item{2}.n,later(ok)?); mark(n) }
+field(ok bool)!stop uses state { defer mark(6); n=peek(&Item{2}.n,later(ok)?); mark(n) }
+whole(ok bool)!stop uses state { defer mark(6); n=read_item(&Item{2},later(ok)?); mark(n) }
+named(ok bool)!stop uses state { v=Item{2}; defer mark(6); n=peek(&v.n,later(ok)?); mark(n) }
+reordered(ok bool)!stop uses state { defer mark(6); n=weighted(bias=later(ok)?,p=&Item{1}); mark(n) }
 
-Item.dest() *uint uses mem { mark(6); &n }
+Item.dest() *uint uses state { mark(6); &n }
 struct Piece: data str.Buf, done Item
 Piece.view() str: data.as_str()
 piece(s str,n uint) Piece uses alloc: Piece{str.repeat(s,n),Item{n}}
 joined(a,b str,d uint) uint { assert(a=="a"&&b=="bb"&&d==5); a.len+b.len+1 }
 width(s str) uint { assert(s=="abb5"); s.len }
-store_call(ok bool)!stop uses alloc mem:
+store_call(ok bool)!stop uses alloc state:
  defer mark(5)
  *Item{3}.dest()=joined(piece("a",1).view(),piece("b",2).view(),later(ok)?)
  mark(7)
-store_parts(ok bool)!stop uses alloc mem:
+store_parts(ok bool)!stop uses alloc state:
  defer mark(5)
  *Item{3}.dest()=width(f"{piece("a",1).view()}{piece("b",2).view()}{later(ok)?}")
+ mark(7)
+checked(s str,different bool) uint uses state:
+ assert(s=="a" && different)
+ mark(4)
+ 8
+store_compare(ok bool,skip bool=false)!stop uses alloc state:
+ defer mark(5)
+ *Item{3}.dest()=checked(piece("a",1).view(),skip||piece("b",2).view()!=piece("c",later(ok)?).view())
  mark(7)
 """
 
 
-def composed_events(parts, ok):
-    # The destination outlives both views. A formatter copies each part
-    # immediately, whereas argument borrows last until dispatch or unwind.
+def composed_events(name, ok, skip=False):
+    # The destination outlives the entire RHS, even on early return.
     value, events, pending = 3, [6], []
-    fields = ("a", "bb")
-    for owner in range(1, len(fields) + 1):
-        (events if parts else pending).append(owner)
-    events.append(9)  # later() runs after both operands.
+    committed = skip or ok
+    if name == "store_compare":
+        pending.append(1)  # First argument stays borrowed across the comparison.
+        if not skip:
+            operands = [2]
+            events.append(9)  # later()
+            if ok:
+                operands.append(5)
+            events.extend(reversed(operands))
+        if committed:
+            events.append(4)  # checked() runs after the comparison releases both views.
+            value = 8
+    else:
+        # Formatting copies each part immediately. Calls hold both arguments.
+        fields = ("a", "bb")
+        for owner in range(1, len(fields) + 1):
+            (events if name == "store_parts" else pending).append(owner)
+        events.append(9)
+        if ok:
+            value = len("".join(fields) + str(5))
     events.extend(reversed(pending))
-    if ok:
-        value = len("".join(fields) + str(5))
     events.append(value)  # Closing the destination observes the committed value.
-    if ok:
+    if committed:
         events.append(7)
     events.append(5)  # defer
-    if not ok:
+    if not committed:
         events.append(8)  # caller's catch
     return "".join(map(str, events))
 
@@ -292,13 +313,14 @@ def borrowed_calls():
     # Bias runs first. Failure skips owner 1, success uses the omitted scale.
     yield "reordered(true) !stop: mark(8)", "9176"
     yield "reordered(false) !stop: mark(8)", "968"
-    for name, parts in (("store_call", False), ("store_parts", True)):
+    for name in ("store_call", "store_parts", "store_compare"):
         for ok in (False, True):
-            yield f"{name}({str(ok).lower()}) !stop: mark(8)", composed_events(parts, ok)
+            yield f"{name}({str(ok).lower()}) !stop: mark(8)", composed_events(name, ok)
+    yield "store_compare(false,true) !stop: mark(8)", composed_events("store_compare", False, skip=True)
 
 
 def program():
-    definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses alloc mem io:"], []
+    definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses alloc state io:"], []
     for i, trial in enumerate(dict.fromkeys(trials())):
         name = f"trial{i}"
         definitions.append(trial.body(name))

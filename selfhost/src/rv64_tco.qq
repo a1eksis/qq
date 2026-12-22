@@ -34,7 +34,7 @@ _scan_tco(sm *Sema, s, n, fid uint) uint:
 plan_tco(g *RGen, fid uint) uint:
  f = g.sm.fns[fid]
  if f.recv != NO || f.fallible || f.ret_lid != NO || f.par_n > 8: return 0
- if !g.release && (f.req_n != 0 || f.ens_n != 0): return 0
+ if g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked): return 0
  if drop_plan.fn_has_drops(g.sm, fid): return 0
  if f.ret != T_VOID && !is_scalar(g.sm, f.ret): return 0
  for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): return 0 }
@@ -72,8 +72,7 @@ _store_call_args_loop(g *RGen, call_eid uint) uses alloc mem:
   if ai < ex.ival: rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0)
   else: g.a.li(A0, 0)
   st_loc(g, 0, pt); g.a.j_pos(g.tco_pos); return
- use sls = vec.with_cap<uint>(f.par_n)
- for _..f.par_n: sls.push(NO)
+ use sls = vec.filled<uint>(f.par_n, NO)
  for ai..ex.ival:
   pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = g.sm.fparams[f.par_s + pi].ty
   rv64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d + ai].val, pt, 0)
@@ -86,7 +85,7 @@ _store_call_args_loop(g *RGen, call_eid uint) uses alloc mem:
 
 try_emit_tco(g *RGen, eid uint) bool uses alloc mem:
  if g.tco_pos == NO || g.clean.len != 0 || g.cur_fn == NO: return false
- if !g.release && g.sm.fns[g.cur_fn].ens_n != 0: return false
+ if g.con.has_ens(g.cur_fn, g.sm.fns[g.cur_fn].ens_n, g.release, g.unchecked): return false
  if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
  ex = g.sm.ctx.exprs[eid]
  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn):
@@ -111,7 +110,7 @@ _emit_sw_br_pos(a *Asm, op uint, sg, on_true bool, lr, rr, pos uint) uses alloc:
 try_emit_shrinkwrap(g *RGen, fid uint) bool uses alloc mem:
  sm = g.sm; f = sm.fns[fid]
  if f.body_n != 2 || f.par_n != 1 || f.recv != NO || f.fallible || f.ret_lid != NO: return false
- if !g.release && (f.req_n != 0 || f.ens_n != 0): return false
+ if g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked): return false
  if drop_plan.fn_has_drops(sm, fid): return false
  rt = sm.tys[f.ret]; p0t = sm.fparams[f.par_s].ty
  if rt.kind != K_INT || rt.a != 64 || p0t != f.ret || f.nlocals != 1: return false
@@ -269,8 +268,9 @@ can_inline_fn(g *RGen, cur_fn, fid uint, is_m bool) bool:
  cached = g.fn_inl[fid]
  if cached != 0: return cached == 2 && (g.sm.fns[fid].recv != NO) == is_m
  f = g.sm.fns[fid]
- ok = !f.fallible && f.ret_lid == NO && f.cap_n == 0 && (g.release || (f.req_n == 0 && f.ens_n == 0)) && !drop_plan.fn_has_drops(g.sm, fid)
+ ok = !f.fallible && f.ret_lid == NO && f.cap_n == 0 && !g.con.has_any(fid, f.req_n, f.ens_n, g.release, g.unchecked) && !drop_plan.fn_has_drops(g.sm, fid)
  ok = ok && f.par_n <= 4 && f.nlocals <= 6 && f.body_n >= 1 && f.body_n <= 6 && (f.ret == T_VOID || is_scalar(g.sm, f.ret))
+ if ok && !g.is_raw && bk_util.is_run_proc_stderr(g.sm, &f): ok = false
  if ok { for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty) { ok = false; break } } }
  if ok { b = 40; ok = _inl_stmts_ok(g.sm, f.body_s, f.body_n, &b, true) }
  g.fn_inl[fid] = if ok: 2 else: 1

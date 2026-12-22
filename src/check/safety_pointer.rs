@@ -323,7 +323,7 @@ impl Checker<'_> {
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
         let ty = self.expr_ty[value.0 as usize];
         if ty == NO_TY { return; }
-        if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(ty) { self.mark_inherited(arena, vid, value, sc, st); }
+        if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(ty) { self.mark_inherited(arena, vid, value, sum, sc, st); }
         let off = match *self.types.get(ty) {
             Ty::Ptr { .. } if self.alias_elem(ty) => ADDRESS,
             Ty::Iface(_) => ADDRESS,

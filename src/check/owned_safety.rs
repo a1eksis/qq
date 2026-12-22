@@ -1,6 +1,7 @@
 //! A moved environment must be self-contained at construction and reusable after each call.
 use super::collect::Checker;
 use super::fx::NO_TY;
+use super::lambda::send_container_args;
 use super::safety_state::{Dest, SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
@@ -53,8 +54,8 @@ impl Checker<'_> {
         true
     }
 
-    // Only genuine SDK buffers own their internal pointers here. Thread affinity
-    // matters later at a transfer boundary, so a local Window is admissible.
+    // SDK buffers and ref-counted handles own their storage. Check their payloads
+    // here and thread affinity separately at the transfer boundary.
     fn capture_value(&self, ty: TyId, seen: &mut Vec<TyId>) -> bool {
         if ty == NO_TY { return false; }
         if seen.contains(&ty) { return true; }
@@ -65,6 +66,9 @@ impl Checker<'_> {
             Ty::Struct(s) => {
                 if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
                     return self.capture_value(elem, seen);
+                }
+                if let Some(("Shared" | "SharedLock" | "OneShot", [elem])) = send_container_args(&self.types, self.mod_meta(), ty) {
+                    return self.capture_value(*elem, seen);
                 }
                 self.types.structs[s.0 as usize].fields.iter().all(|f| self.capture_value(f.ty, seen))
             }

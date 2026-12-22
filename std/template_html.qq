@@ -1,0 +1,273 @@
+/// Internal HTML5 context tokenizer and context-aware auto-escaper for `std/template`.
+/// Tracks rendered output bytes across HTML data, RCDATA, RAWTEXT, script/style, comments,
+/// declarations, and quoted/unquoted attributes to enforce fail-closed XSS protection.
+/// Zero `trust`, zero `uses mem`, zero heap allocations in tokenizer state.
+
+import std/str
+
+enum _State: data,tag_open,end_tag_open,tag_name,before_attr,attr_name,after_attr,before_value,attr_dq,attr_sq,attr_uq,markup,comment,decl,script_data,script_esc,script_double,style_data,rawtext,rcdata
+enum _RawTag: none_,script,style,xmp,iframe,noembed,noframes,noscript,plaintext,title,textarea
+enum _Mode: deny,text,uq,uq_req
+
+pkg struct HtmlCtx:
+ st _State
+ raw _RawTag
+ is_end, tag_over, attr_over bool
+ tag_len, attr_len, sub, dashes, mlen uint
+ tag byte[32]
+ attr byte[32]
+
+pkg ctx_new() HtmlCtx: HtmlCtx{st=_State.data raw=_RawTag.none_}
+
+_escape_into(s str, out *Buf, uq bool) uses alloc:
+ run = 0
+ for i, c in s:
+  rep = match c:
+   '&': "&amp;"
+   '<': "&lt;"
+   '>': "&gt;"
+   '"': "&quot;"
+   '\'': "&#39;"
+   '=': if uq: "&#61;" else: ""
+   '`': if uq: "&#96;" else: ""
+   '/': if uq: "&#47;" else: ""
+   ' ': if uq: "&#32;" else: ""
+   '\t': if uq: "&#9;" else: ""
+   '\n': if uq: "&#10;" else: ""
+   '\x0c': if uq: "&#12;" else: ""
+   '\r': if uq: "&#13;" else: ""
+   '\0': if uq: "&#xfffd;" else: ""
+   _: ""
+  if rep.len > 0 { if i > run: out.push(s[run..i]); out.push(rep); run = i + 1 }
+ if run < s.len: out.push(s[run..])
+
+pkg escape_html_into(s str, out *Buf) uses alloc: _escape_into(s, out, false)
+pkg escape_attr_uq_into(s str, out *Buf) uses alloc: _escape_into(s, out, true)
+
+_lower(c byte) byte: if 'A' <= c <= 'Z': c + 32 else: c
+_is_alpha(c byte) bool: ('A' <= c <= 'Z') || ('a' <= c <= 'z')
+_is_space(c byte) bool: c <= ' ' && (c == ' ' || ('\t' <= c <= '\r' && c != 11))
+
+_raw_name(r _RawTag) str:
+ match r:
+  .script: "script"
+  .style: "style"
+  .xmp: "xmp"
+  .iframe: "iframe"
+  .noembed: "noembed"
+  .noframes: "noframes"
+  .noscript: "noscript"
+  .title: "title"
+  .textarea: "textarea"
+  _: ""
+
+_is_dangerous_global(a str) bool:
+ match a:
+  "style","href","src","action","formaction","poster","cite","background": true
+  "usemap","longdesc","profile","manifest","ping","srcset","imagesrcset","xlink:href": true
+  "srcdoc","codebase","classid","archive","pluginspage","dynsrc","lowsrc","definitionurl": true
+  "icon","attributename","values","from","to","by","is": true
+  _: false
+
+HtmlCtx._is_dangerous_attr() bool:
+ if is_end || attr_len == 0: return true
+ if attr_len >= 2 && attr[0] == 'o' && attr[1] == 'n': return true
+ if !tag_over:
+  t = tag[..tag_len] as str
+  if t == "script" || t == "base": return true
+  if !attr_over:
+   a = attr[..attr_len] as str
+   if _is_dangerous_global(a): return true
+   return match t:
+    "link": a == "rel" || a == "as"
+    "object": a == "data" || a == "type"
+    "param": a == "value"
+    "meta": a == "content" || a == "http-equiv"
+    "iframe": a == "sandbox"
+    "embed": a == "code" || a == "type"
+    "applet": a == "code"
+    _: false
+ if attr_over: return false
+ _is_dangerous_global(attr[..attr_len] as str)
+
+HtmlCtx._push_tag(c byte): if tag_len < 32 { tag[tag_len] = _lower(c); tag_len++ } else: tag_over = true
+HtmlCtx._push_attr(c byte): if attr_len < 32 { attr[attr_len] = _lower(c); attr_len++ } else: attr_over = true
+HtmlCtx._clear_attr() { attr_len = 0; attr_over = false }
+HtmlCtx._begin_attr(c byte) { attr[0] = _lower(c); attr_len = 1; attr_over = false; st = _State.attr_name }
+
+HtmlCtx._finish_tag():
+ _clear_attr(); sub = 0; dashes = 0; mlen = 0
+ if is_end || tag_over { st = _State.data; raw = _RawTag.none_ }
+ else:
+  match tag[..tag_len] as str:
+   "script" { st = _State.script_data; raw = _RawTag.script }
+   "style" { st = _State.style_data; raw = _RawTag.style }
+   "xmp" { st = _State.rawtext; raw = _RawTag.xmp }
+   "iframe" { st = _State.rawtext; raw = _RawTag.iframe }
+   "noembed" { st = _State.rawtext; raw = _RawTag.noembed }
+   "noframes" { st = _State.rawtext; raw = _RawTag.noframes }
+   "noscript" { st = _State.rawtext; raw = _RawTag.noscript }
+   "plaintext" { st = _State.rawtext; raw = _RawTag.plaintext }
+   "title" { st = _State.rcdata; raw = _RawTag.title }
+   "textarea" { st = _State.rcdata; raw = _RawTag.textarea }
+   _ { st = _State.data; raw = _RawTag.none_ }
+ is_end = false; tag_len = 0; tag_over = false
+
+HtmlCtx._exit_raw(c byte):
+ sub = 0; dashes = 0; mlen = 0; raw = _RawTag.none_
+ if c == '>': st = _State.data
+ else { st = _State.before_attr; is_end = true; tag_len = 0; tag_over = false; _clear_attr() }
+
+HtmlCtx._step_raw(c byte):
+ if raw == _RawTag.plaintext: return
+ want = _raw_name(raw)
+ if sub == 0 { if c == '<': sub = 1 }
+ elif sub == 1 { if c == '/' { sub = 2; mlen = 0 } elif c != '<': sub = 0 }
+ elif mlen < want.len { if _lower(c) == want[mlen]: mlen++ else: sub = if c == '<': 1 else: 0 }
+ elif c == '>' || c == '/' || _is_space(c): _exit_raw(c)
+ else: sub = if c == '<': 1 else: 0
+
+HtmlCtx._esc_reset(c byte):
+ if c == '-' { sub = 0; dashes = 1 } elif c == '<' { sub = 1; dashes = 0 } else { sub = 0; dashes = 0 }
+
+HtmlCtx._step_script(c byte):
+ want = "script"
+ if st == _State.script_data:
+  match sub:
+   0: if c == '<': sub = 1
+   1: if c == '/' { sub = 2; mlen = 0 } elif c == '!': sub = 3 elif c != '<': sub = 0
+   2:
+    if mlen < 6 { if _lower(c) == want[mlen]: mlen++ else: sub = if c == '<': 1 else: 0 }
+    elif c == '>' || c == '/' || _is_space(c): _exit_raw(c)
+    else: sub = if c == '<': 1 else: 0
+   3: if c == '-': sub = 4 else: sub = if c == '<': 1 else: 0
+   _: if c == '-' { st = _State.script_esc; sub = 0; dashes = 2 } else: sub = if c == '<': 1 else: 0
+  return
+ is_dbl = st == _State.script_double
+ if sub == 0:
+  if c == '-' { if dashes < 2: dashes++ }
+  elif c == '>' && dashes >= 2 { st = _State.script_data; dashes = 0 }
+  elif c == '<' { sub = 1; dashes = 0 }
+  else: dashes = 0
+ elif sub == 1:
+  if c == '/' { sub = 2; mlen = 0 }
+  elif !is_dbl && _lower(c) == 's' { sub = 5; mlen = 1 }
+  else: _esc_reset(c)
+ elif mlen < 6 { if _lower(c) == want[mlen]: mlen++ else: _esc_reset(c) }
+ elif c == '>' || c == '/' || _is_space(c):
+  if sub == 5 { st = _State.script_double; sub = 0; dashes = 0 }
+  elif is_dbl { st = _State.script_esc; sub = 0; dashes = 0 }
+  else: _exit_raw(c)
+ else: _esc_reset(c)
+
+HtmlCtx._step_comment(c byte):
+ match sub:
+  0: if c == '-': sub = 1
+  1: sub = if c == '-': 2 else: 0
+  2: if c == '>' { st = _State.data; sub = 0 } elif c == '!': sub = 5 elif c != '-': sub = 0
+  3: if c == '>' { st = _State.data; sub = 0 } elif c == '-': sub = 4 else: sub = 0
+  4: if c == '>' { st = _State.data; sub = 0 } elif c == '-': sub = 2 else: sub = 0
+  _: if c == '>' { st = _State.data; sub = 0 } elif c == '-': sub = 1 else: sub = 0
+
+HtmlCtx._step(c byte):
+ match st:
+  .data: if c == '<': st = _State.tag_open
+  .tag_open:
+   if _is_alpha(c) { is_end = false; tag_len = 0; tag_over = false; _push_tag(c); st = _State.tag_name }
+   elif c == '/' { is_end = true; tag_len = 0; tag_over = false; st = _State.end_tag_open }
+   elif c == '!' { st = _State.markup; sub = 0 }
+   elif c == '?': st = _State.decl
+   elif c != '<': st = _State.data
+  .end_tag_open:
+   if _is_alpha(c) { _push_tag(c); st = _State.tag_name }
+   elif c == '>' { st = _State.data; is_end = false }
+   else { st = _State.decl; is_end = false }
+  .tag_name:
+   if _is_space(c) || c == '/': st = _State.before_attr
+   elif c == '>': _finish_tag()
+   else: _push_tag(c)
+  .before_attr:
+   if _is_space(c) || c == '/': return
+   elif c == '>': _finish_tag()
+   else: _begin_attr(c)
+  .attr_name:
+   if _is_space(c): st = _State.after_attr
+   elif c == '/' { _clear_attr(); st = _State.before_attr }
+   elif c == '=': st = _State.before_value
+   elif c == '>': _finish_tag()
+   else: _push_attr(c)
+  .after_attr:
+   if _is_space(c): return
+   elif c == '/' { _clear_attr(); st = _State.before_attr }
+   elif c == '=': st = _State.before_value
+   elif c == '>': _finish_tag()
+   else: _begin_attr(c)
+  .before_value:
+   if _is_space(c): return
+   elif c == '"': st = _State.attr_dq
+   elif c == '\'': st = _State.attr_sq
+   elif c == '>': _finish_tag()
+   else: st = _State.attr_uq
+  .attr_dq: if c == '"' { _clear_attr(); st = _State.before_attr }
+  .attr_sq: if c == '\'' { _clear_attr(); st = _State.before_attr }
+  .attr_uq:
+   if _is_space(c) { _clear_attr(); st = _State.before_attr }
+   elif c == '>': _finish_tag()
+  .markup:
+   if sub == 0 { if c == '-': sub = 1 elif c == '>': st = _State.data else: st = _State.decl }
+   elif c == '-' { st = _State.comment; sub = 3 }
+   elif c == '>' { st = _State.data; sub = 0 }
+   else { st = _State.decl; sub = 0 }
+  .comment: _step_comment(c)
+  .decl: if c == '>': st = _State.data
+  .script_data, .script_esc, .script_double: _step_script(c)
+  .style_data, .rawtext, .rcdata: _step_raw(c)
+
+pkg HtmlCtx.feed(s str): for c in s: _step(c)
+
+HtmlCtx._mode() _Mode:
+ match st:
+  .data: _Mode.text
+  .rcdata: if sub == 0: _Mode.text else: _Mode.deny
+  .attr_dq, .attr_sq: if _is_dangerous_attr(): _Mode.deny else: _Mode.text
+  .before_value: if _is_dangerous_attr(): _Mode.deny else: _Mode.uq_req
+  .attr_uq: if _is_dangerous_attr(): _Mode.deny else: _Mode.uq
+  _: _Mode.deny
+
+pkg HtmlCtx.emit_str(s str, out *Buf) bool uses alloc:
+ m = _mode()
+ if m == _Mode.deny || (m == _Mode.uq_req && s.len == 0): return false
+ start = out.len; _escape_into(s, out, m != _Mode.text)
+ if out.len > start: feed(out.as_str()[start..])
+ true
+
+pkg HtmlCtx.emit_int(v int, out *Buf) bool uses alloc:
+ if _mode() == _Mode.deny: return false
+ start = out.len; out.push_i64(v); feed(out.as_str()[start..]); true
+
+pkg HtmlCtx.emit_bool(v bool, out *Buf) bool uses alloc:
+ if _mode() == _Mode.deny: return false
+ s = if v: "true" else: "false"; out.push(s); feed(s); true
+
+pkg HtmlCtx.emit_empty() bool { m = _mode(); m == _Mode.text || m == _Mode.uq }
+
+test "HTML5 tokenizer chunk invariance, comments, script escape, and RCDATA/RAWTEXT":
+ samples = [
+  "<!DOCTYPE html><html><head><title>a < b</title><style>p{color:red}</style></head>",
+  "<body><!-->x<!---><!----><!-- a --!><script><!--<script></script></script>ok",
+  "<iframe src=\"x\">raw</iframe><noscript>raw</noscript><xmp>raw</xmp><textarea>ok</textarea>"
+ ]
+ for s in samples:
+  a = ctx_new(); a.feed(s); b = ctx_new()
+  for i..s.len: b.feed(s[i..i+1])
+  assert(a.st == b.st && a.st == _State.data && a.raw == b.raw && a.sub == b.sub)
+ sc = ctx_new(); sc.feed("<script><!--<script></script>")
+ assert(sc.st == _State.script_esc && sc._mode() == _Mode.deny)
+ sc.feed("</script>"); assert(sc.st == _State.data && sc._mode() == _Mode.text)
+ pt = ctx_new(); pt.feed("<plaintext>hello</plaintext>")
+ assert(pt.st == _State.rawtext && pt._mode() == _Mode.deny)
+ rc = ctx_new(); rc.feed("<title>Hi "); assert(rc._mode() == _Mode.text)
+ rc.feed("<"); assert(rc._mode() == _Mode.deny)
+ rc.feed(" "); assert(rc._mode() == _Mode.text)
+ rc.feed("</tit"); assert(rc._mode() == _Mode.deny)
+ rc.feed("le>"); assert(rc.st == _State.data && rc._mode() == _Mode.text)

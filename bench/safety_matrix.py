@@ -61,8 +61,11 @@ def _run_cmd(cmd: list[str], env: dict[str, str], timeout: float = 25.0, cwd: st
     )
 
 
-def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str = ROOT) -> RunResult:
-    cmd = [qq_bin, "check", *case.check_flags, src]
+_NO_WL_CODES = frozenset({"E120", "E122", "E123", "E130", "E132", "E134"})
+
+
+def _eval_check_once(qq_bin: str, case: Case, flags: tuple[str, ...], src: str, env: dict[str, str], cwd: str) -> RunResult:
+    cmd = [qq_bin, "check", *flags, src]
     try:
         cp = _run_cmd(cmd, env, timeout=5.0, cwd=cwd)
     except subprocess.TimeoutExpired:
@@ -109,6 +112,19 @@ def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str 
         return RunResult(False, f"got {tag}", out)
 
     return RunResult(False, f"bad-exp:{case.expected}", out)
+
+
+def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str = ROOT) -> RunResult:
+    res = _eval_check_once(qq_bin, case, case.check_flags, src, env, cwd)
+    if not res.ok:
+        return res
+    # Safety rejection cases must never rely on --warn-leaks being enabled.
+    if case.expected.startswith("err:") and case.expected.split(":", 1)[1] in _NO_WL_CODES and "--warn-leaks" in case.check_flags:
+        no_wl = tuple(f for f in case.check_flags if f != "--warn-leaks")
+        res2 = _eval_check_once(qq_bin, case, no_wl, src, env, cwd)
+        if not res2.ok:
+            return RunResult(False, f"no-wl:{res2.summary}", res2.detail)
+    return res
 
 
 def paired_seed_case(case: Case) -> Case:

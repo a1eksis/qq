@@ -2,7 +2,7 @@ use super::*;
 
 impl Checker<'_> {
     // Keep the caller's owner as we follow the helper's parameter through wrappers.
-    pub(in super::super) fn iter_forward(&self, a: &Arena, sc: &SCtx, mut id: Option<ExprId>, key: u32) -> Option<usize> {
+    pub(in super::super) fn iter_forward(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, mut id: Option<ExprId>, key: u32) -> Option<usize> {
         let owner = if let Some(p) = id {
             let ExprRes::Local(n) = self.expr_res.get(&p)? else { return None };
             sc.lookup(n)?
@@ -26,13 +26,15 @@ impl Checker<'_> {
             if !checked && (step > 1 || body.len() > 1) { return None; }
             let mut root = f.recv.map(|_| "self");
             for (name, ty, _) in &f.params {
-                if self.iter_scalar(*ty) { continue; }
+                if self.iter_value(*ty) { continue; }
                 if root.is_some() || *ty == NO_TY || !matches!(self.types.get(*ty), Ty::Ptr { .. }) { return None; }
                 let arg = self.actual(a, call, fid, name)?;
                 if arg != id? && !matches!(a.get_expr(arg).0, Expr::AddrOf(v) if Some(*v) == id) { return None; }
                 root = Some(name.as_str());
             }
             let root = root?;
+            // Scalar updates cannot replace a reserved container. Whole roots still conflict.
+            if checked && f.recv.is_some() && sum.scalar_receiver(fid) { return Some(cursor::ADVANCE); }
             let mut slot = None;
             for &sid in body {
                 let Stmt::Expr(inner) = *a.get_stmt(sid).0 else { return None };
@@ -67,8 +69,8 @@ impl Checker<'_> {
         None
     }
 
-    fn iter_scalar(&self, ty: TyId) -> bool {
-        ty != NO_TY && matches!(self.types.get(ty), Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Str)
+    fn iter_value(&self, ty: TyId) -> bool {
+        ty == self.types.str_ || self.numeric_element(ty, true)
     }
 
     fn iter_operand(&self, a: &Arena, call: ExprId) -> Option<(FnId, Option<ExprId>)> {
@@ -81,7 +83,7 @@ impl Checker<'_> {
         for arg in args {
             if target.is_none() && self.fns[fid.0 as usize].recv.is_none() && self.is_ty(arg.value, |t| matches!(t, Ty::Ptr { .. })) {
                 target = Some(arg.value);
-            } else if super::super::fstr::may_exit(a, arg.value) || !self.iter_scalar(self.expr_ty[arg.value.0 as usize]) { return None; }
+            } else if super::super::fstr::may_exit(a, arg.value) || !self.iter_value(self.expr_ty[arg.value.0 as usize]) { return None; }
         }
         Some((fid, target))
     }

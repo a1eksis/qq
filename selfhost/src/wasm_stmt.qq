@@ -3,8 +3,9 @@
 import ast.*; import wasm_enc.*; import wasm_gen.*
 emit_fn_body(g *WGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]; for pi..f.par_n { push_imp(g, pi, true) }
- if !g.release:
+ if g.con.has_req(fid, f.req_n, g.release, g.unchecked):
   for i..f.req_n:
+   if !g.con.need_req(fid, i, g.release, g.unchecked): continue
    m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[f.req_s + i], true)
    begin_if(g, VOID); call_trap(g, 2); end_blk(g); reset_tmp(g, m); g.wcur = mw
  g.tco_kind = wasm_tco.plan_tco(g, fid)
@@ -13,7 +14,7 @@ emit_fn_body(g *WGen, fid uint) uses alloc mem:
   for i..f.body_n - 1: emit_stmt(g, g.sm.ctx.ids[f.body_s + i])
   lsid = g.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = g.sm.ctx.stmts[lsid]; is_ct = lst.kind in SK_EXPR,SK_IF,SK_MATCH,SK_TRUST
   if f.ret != tys.T_VOID && is_ct:
-   if f.ret_lid == NO && (g.release || f.ens_n == 0) && g.clean.len == 0:
+   if !g.con.has_ens(fid, f.ens_n, g.release, g.unchecked) && g.clean.len == 0:
     if lst.kind == SK_EXPR { _emit_return(g, lst.a); wasm_tco.finish_tco_loop(g, f.ret); return }
     wasm_tco.emit_tail_ctrl(g, lst, f.ret)
     if !(g.b.len > 0 && g.last_ret_pos == g.b.len): _emit_default_ret(g)
@@ -35,7 +36,7 @@ emit_fn_body(g *WGen, fid uint) uses alloc mem:
 
 _ret_slot(g *WGen, f tys.FnInfo) uint { if f.ret_lid != NO: (if wasm_reg.is_prom(g, f.ret_lid): wasm_reg.WLOC_TAG | g.loc_wloc[f.ret_lid] else: g.loc_off[f.ret_lid]) elif is_scalar(g.sm, f.ret): wasm_reg.WLOC_TAG | wasm_reg.alloc_i64(g) else: alloc_tmp_ty(g, f.ret) }
 _zero_slot(g *WGen, rs, ty uint) { if (rs & wasm_reg.WLOC_TAG) != 0 { i64c(&g.b, 0); w_lset(g, rs & wasm_reg.WLOC_MASK) } else: emit_zero_fp(g, rs, g.sm.ty_size(ty)) }
-_emit_ens(g *WGen) { f = g.sm.fns[g.cur_fn]; if g.release || f.ens_n == 0: return; for i..f.ens_n { m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[f.ens_s + i], true); begin_if(g, VOID); call_trap(g, 3); end_blk(g); reset_tmp(g, m); g.wcur = mw } }
+_emit_ens(g *WGen) { f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return; for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[f.ens_s + i], true); begin_if(g, VOID); call_trap(g, 3); end_blk(g); reset_tmp(g, m); g.wcur = mw } }
 
 _finish_ret_slot(g *WGen, rs uint, skip_lid uint = NO):
  f = g.sm.fns[g.cur_fn]; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
@@ -63,9 +64,10 @@ emit_cleanups(g *WGen, base uint, skip_lid uint = NO) uses alloc mem:
   if cl.is_use:
    if cl.lid != NO && cl.lid == skip_lid: continue
    if cl.cfid != NO:
-    if cl.flag_lid != 0: begin_flag_if(g, cl.flag_lid - 1)
-    call_close_slot(g, if cl.lid == NO: cl.s else: g.loc_off[cl.lid], cl.cfid, cl.is_ptr, cl.lid)
-    if cl.flag_lid != 0: end_blk(g)
+    lo = if cl.lid == NO: cl.s else: g.loc_off[cl.lid]
+    if cl.flag_lid != 0 { begin_flag_if(g, cl.flag_lid - 1) } elif cl.is_stack { drop_temp.wasm_begin_stack_if(g, lo) }
+    call_close_slot(g, lo, cl.cfid, cl.is_ptr, cl.lid)
+    if cl.flag_lid != 0 || cl.is_stack: end_blk(g)
   else:
    saved = g.clean.len; use tail = vec.with_cap<Cleanup>(saved - i)
    for k in i..saved: tail.push(g.clean[k])
@@ -101,7 +103,7 @@ _emit_truthy_i32(g *WGen, ct uint):
 _emit_return(g *WGen, eid uint):
  f = g.sm.fns[g.cur_fn]
  if eid != NO && f.ret != tys.T_VOID:
-  if f.ret_lid == NO && (g.release || f.ens_n == 0) && g.clean.len == 0:
+  if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked) && g.clean.len == 0:
    if wasm_tco.try_emit_tco(g, eid): return
    if is_scalar(g.sm, f.ret) { wasm_expr.emit_coerce(g, eid, f.ret, NO); wasm_tco.emit_tco_ret_add(g, f.ret) }
    else:
@@ -470,10 +472,7 @@ _emit_pat_cmp(g *WGen, sslot, sty, pid uint):
  if want == 0: wasm_enc.op(&g.b, I64_EQZ) else { i64c(&g.b, want); wasm_enc.op(&g.b, I64_EQ) }
 
 emit_fstr(g *WGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
- est = fstr_push.fstr_est(g.sm.ctx, ex); guard = ei.r2 != NO
- d = if dst != NO && fstr_push.can_write_into(g.sm, g.cur_fn, dst, &g.loc_off, ei): dst else: alloc_tmp_ty(g, g.sm.fns[ei.r1].ret)
- if guard: g.clean.push(Cleanup{is_use=true lid=NO s=d cfid=ei.r2})
- fp_addr(g, d); i64c(&g.b, est); call_fn(g, ei.r1)
+ guard = ei.r2 != NO; d = drop_temp.wasm_fstr_init(g, ex, ei, dst)
  cb = g.clean.len
  for i..ex.c:
   pfid = g.sm.tids[ei.ord_s + i]; pe = g.sm.ctx.ids[ex.a + i]

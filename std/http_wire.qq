@@ -1,5 +1,5 @@
-/// Checked HTTP/1.1 lexical primitives. End offsets are exclusive.
-import std/str
+/// Checked HTTP/1.1 lexical primitives and internal wire/HTTPS helpers. End offsets are exclusive.
+import std/fs; import std/net; import std/os; import std/str
 
 const _S20 = 0x2020_2020_2020_2020; const _S21 = 0x2121_2121_2121_2121; const _S01 = 0x0101_0101_0101_0101; const _S80 = 0x8080_8080_8080_8080
 // HTTP token characters, one bit per byte value.
@@ -90,6 +90,96 @@ value_end(s str,i,end uint) ?uint:
   break
  i
 
+pkg put(dst []byte,o uint,s str) uint:
+ n=s.len
+ if o<=dst.len&&n<=dst.len-o { d=dst[o..o+n]; i=0; if d.len==n { while n-i>=8 { d[i]=s[i]; d[i+1]=s[i+1]; d[i+2]=s[i+2]; d[i+3]=s[i+3]; d[i+4]=s[i+4]; d[i+5]=s[i+5]; d[i+6]=s[i+6]; d[i+7]=s[i+7]; i+=8 }; while i<n { d[i]=s[i]; i++ } } }
+ o+n
+
+pkg put_u64(dst []byte,o,v uint) uint { db byte[20]; put(dst,o,str.fmt_u64(v,db[..])) }
+pkg push_extra(b *str.Buf,eh str) uses alloc { if eh.len==0: return; b.push(eh); if !str.ends_with(eh,"\r\n"): b.push("\r\n") }
+pkg push_host(rb *str.Buf,host str,port uint,def_port uint = 80) uses alloc { rb.push("Host: "); if str.contains(host,":")&&host[0]!='[' { rb.push_byte('['); rb.push(host); rb.push_byte(']') } else: rb.push(host); if port!=def_port { rb.push_byte(':'); rb.push_u64(port) }; rb.push("\r\n") }
+pkg ct_hdr(ct str) str.Buf!badhttp uses alloc { clean(ct,false) else badhttp; hb=str.buf_new(); if ct.len>0 { hb.reserve(16+ct.len); hb.push("Content-Type: "); hb.push(ct); hb.push("\r\n") }; hb }
+
+pkg write_chunk_deadline(c *net.TcpStream,data str,dl uint)!net uses alloc io net:
+ if data.len==0: return
+ if data.len>65536 { b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n"); _=c.write_str_deadline(b.as_str(),dl)?; _=c.write_str_deadline(data,dl)?; _=c.write_str_deadline("\r\n",dl)?; return }
+ b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n"); b.push(data); b.push("\r\n"); _=c.write_str_deadline(b.as_str(),dl)?
+
+pkg write_resp_small(c *net.TcpStream,status uint,status_s,ct,body str,no_body bool,dl uint)!net uses io net:
+ sbuf byte[2048]
+ o=if status==200: put(sbuf[..],0,"HTTP/1.1 200 OK\r\n") else { o0=put(sbuf[..],0,"HTTP/1.1 "); o0=put_u64(sbuf[..],o0,status); o0=put(sbuf[..],o0," "); o0=put(sbuf[..],o0,status_s); put(sbuf[..],o0,"\r\n") }
+ if ct.len>0 { o=put(sbuf[..],o,"Content-Type: "); o=put(sbuf[..],o,ct); o=put(sbuf[..],o,"\r\n") }
+ if !no_body { o=put(sbuf[..],o,"Content-Length: "); o=put_u64(sbuf[..],o,body.len); o=put(sbuf[..],o,"\r\n") }
+ o=put(sbuf[..],o,"Connection: close\r\n\r\n"); if body.len>0 { o=put(sbuf[..],o,body) }
+ _=c.write_str_deadline(sbuf[..o] as str,dl)?
+
+_version_part(s str,pos *uint) ?uint:
+ i=*pos
+ if i>=s.len||s[i]<'0'||s[i]>'9': return none
+ v=0
+ while i<s.len&&'0'<=s[i]<='9':
+  d=(s[i]-'0') as uint
+  if v>1844674407370955161||(v==1844674407370955161&&d>5): return none
+  v=v*10+d; i++
+ *pos=i
+ v
+
+_version_at_least_8_4(s str) bool:
+ if !str.starts_with(s,"curl "): return false
+ p=5
+ major=_version_part(s,&p) else return false
+ if p>=s.len||s[p]!='.': return false
+ p++
+ minor=_version_part(s,&p) else return false
+ if p>=s.len||s[p]!='.': return false
+ p++
+ _patch=_version_part(s,&p) else return false
+ if p<s.len&&!(s[p] in ' ','\t','\r','\n'): return false
+ major>8||(major==8&&minor>=4)
+
+// cmd.exe expands percent expressions even inside quotes; quotes and newlines can
+// also break the quoted redirection target. Delayed exclamation expansion is disabled.
+_cmd_path_safe(path str) bool:
+ if path.len==0: return false
+ for c in path:
+  if c in 0,'\r','\n','"','%': return false
+ true
+
+_write_curl_version(path str) bool uses io alloc:
+ if os.env_or("OS","")=="Windows_NT":
+  if !_cmd_path_safe(path): return false
+  cmd=str.buf_with_cap(path.len+32)
+  cmd.push("curl -q --version > \""); cmd.push(path); cmd.push_byte('"')
+  rc=os.exec(["cmd.exe","/D","/V:OFF","/S","/C",cmd.as_str()])
+  cmd.close()
+  return rc==0
+ os.exec(["/bin/sh","-c","curl -q --version > \"$1\"","qq-curl-version",path])==0
+
+pkg curl_at_least_8_4() bool!io uses io alloc:
+ path=fs.temp_file_path("qq-curl-version-")?
+ f=fs.create_excl(path.as_str()) !_: fail io
+ f.close(); defer _=fs.remove(path.as_str())
+ if !_write_curl_version(path.as_str()): return false
+ sz=fs.size(path.as_str())?
+ if sz==0||sz>4096: return false
+ out=fs.read_buf(path.as_str()) !_: fail io
+ ok=_version_at_least_8_4(out.as_str())
+ out.close()
+ ok
+
+pkg https_get(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses net io alloc:
+ if !curl_at_least_8_4()?: fail fetch
+ path=fs.temp_file_path("qq-https-")?
+ file=fs.create_excl(path.as_str()) !_: fail io
+ file.close(); defer _=fs.remove(path.as_str())
+ cap=max_body; cap min=0x7fff_ffff_ffff_ffff; cap max=1; size=f"{cap}"; secs=f"{timeout_s}"
+ cmd str[17]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https","--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),"-o",path.as_str(),"--",address]
+ rc=os.exec(cmd[..]); if rc==63: fail limit
+ rc==0 else fetch
+ fs.size(path.as_str())?<=max_body else limit
+ b=fs.read_buf(path.as_str()) !_: fail io
+ b.len<=max_body else limit; b
+
 test "wire bounds, numeric framing and line endings":
  assert((decimal("18446744073709551615") ?? 0)==0xffff_ffff_ffff_ffff)
  for bad in ["","_","1_0","+2","-0","0 ","18446744073709551616"]: assert(decimal(bad)==none)
@@ -109,3 +199,13 @@ test "wire token and field value alphabets":
   assert((token(s,0,1)!=none)==name)
   assert(clean(s,false)==val&&(value_end(s,0,1)!=none)==val)
   assert(clean(s,true)==(0x20<c<0x7f))
+
+test "curl guard requires unknown-length max-filesize support":
+ assert(_version_at_least_8_4("curl 8.4.0 (x86_64) libcurl/8.4.0"))
+ assert(_version_at_least_8_4("curl 9.0.0 libcurl/9.0.0"))
+ assert(!_version_at_least_8_4("curl 8.3.99 libcurl/8.3.99"))
+ assert(!_version_at_least_8_4("curl 8.4 libcurl/8.4"))
+ assert(!_version_at_least_8_4("curl 8.4.0-DEV libcurl/8.4.0-DEV"))
+ assert(!_version_at_least_8_4("not-curl 8.4.0"))
+ assert(_cmd_path_safe("C:\\Temp Folder\\qq-version"))
+ assert(!_cmd_path_safe("C:\\Temp%USER%\\qq-version"))

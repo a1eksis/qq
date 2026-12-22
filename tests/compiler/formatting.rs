@@ -163,55 +163,55 @@ fn fstr_cleanup_before_ownership() {
     let st = r#"
 mut live=0
 mut trace=0
-order() uint: trust { trace%100 }
-count() uint: trust { live }
+order() uint uses state: trace%100
+count() uint uses state: live
 struct Buf: ptr *byte, len,cap uint
-buf_with_cap(n uint) Buf uses alloc { trust { live++; Buf{cap=n} } }
+buf_with_cap(n uint) Buf uses alloc state { live++; Buf{cap=n} }
 Buf.push(s str) uses alloc: len+=s.len
 Buf.push_u64(n uint) uses alloc: len++
 Buf.push_buf(other const *Buf) uses alloc { assert(other.cap!=0); len+=other.len }
-Buf.close() uses alloc { assert(cap!=0); cap=0; trust { trace=(trace%100)*10+len; live-- } }
-Buf.consume(n uint) uint uses alloc { close(); n }
+Buf.close() uses alloc state { assert(cap!=0); cap=0; trace=(trace%100)*10+len; live-- }
+Buf.consume(n uint) uint uses alloc state { close(); n }
 "#;
     let main = r#"
 import std/str
 get(ok bool) uint!bad { ok else bad; 7 }
-compose(ok bool) uint!bad uses alloc:
+compose(ok bool) uint!bad uses alloc state:
  use b=f"{f"x"}{get(ok)?}"
  assert(str.count()==1)
  b.push(f"{f"ab"}")
  assert(str.count()==1)
  b.len
-attempt(ok bool) uint!bad uses alloc:
+attempt(ok bool) uint!bad uses alloc state:
  use b=f"x={get(ok)?}"
  b.len
-maybe(v ?uint) ?str.Buf uses alloc: f"v={v?}"
+maybe(v ?uint) ?str.Buf uses alloc state: f"v={v?}"
 tiny(n uint) uint: n+1
-outer(n uint,v ?uint) ?uint uses alloc:
+outer(n uint,v ?uint) ?uint uses alloc state:
  use b=f"{tiny(n)}={v?}"
  b.len
-take(b str.Buf,n uint,bonus uint=1) uint uses alloc:
+take(b str.Buf,n uint,bonus uint=1) uint uses alloc state:
  defer b.close()
  b.len+n+bonus
-pair(a,b str.Buf,n uint) uint uses alloc:
+pair(a,b str.Buf,n uint) uint uses alloc state:
  defer a.close()
  defer b.close()
  a.len+2*b.len+n
-taken(b str.Buf,n uint) uint!bad uses alloc:
+taken(b str.Buf,n uint) uint!bad uses alloc state:
  defer b.close()
  if n==7: fail bad
  n
-ptr(b *str.Buf,n uint) uint uses alloc { b.close(); n }
+ptr(b *str.Buf,n uint) uint uses alloc state { b.close(); n }
 borrow(b *str.Buf,n uint) uint: b.len+n
-named(v ?uint) ?uint uses alloc: take(b=f"x",n=v?)
-reverse(v ?uint) ?uint uses alloc: pair(b=f"abc",a=f"x",n=v?)
-nested(v ?uint) ?uint uses alloc: take(f"x",take(f"abc",v?))
-method(v ?uint) ?uint uses alloc: f"x".consume(v?)
-pointer(v ?uint) ?uint uses alloc: ptr(&f"x",v?)
+named(v ?uint) ?uint uses alloc state: take(b=f"x",n=v?)
+reverse(v ?uint) ?uint uses alloc state: pair(b=f"abc",a=f"x",n=v?)
+nested(v ?uint) ?uint uses alloc state: take(f"x",take(f"abc",v?))
+method(v ?uint) ?uint uses alloc state: f"x".consume(v?)
+pointer(v ?uint) ?uint uses alloc state: ptr(&f"x",v?)
 owner(b *str.Buf,v ?uint) ?uint: borrow(b,v?)
-early(flag bool) uint uses alloc: take(f"z",if flag { return 11 } else: 7)
-failed(ok bool) uint!bad uses alloc: taken(f"x",get(ok)?)?
-main() uint uses alloc:
+early(flag bool) uint uses alloc state: take(f"z",if flag { return 11 } else: 7)
+failed(ok bool) uint!bad uses alloc state: taken(f"x",get(ok)?)?
+main() uint uses alloc state:
  assert((outer(3,none) ?? 0)==0 && (outer(3,7) ?? 0)==3)
  assert((named(none) ?? 0)==0 && (named(7) ?? 0)==9)
  assert((reverse(none) ?? 0)==0 && str.order()==13)
@@ -282,6 +282,152 @@ fn push_fstr_safety_diagnostics() {
     let files = cases.map(|(name, src, _)| dir.write(name, src));
     let (sm, diags) = load_and_check_opts_std(&files, CheckOpts::default(), Some(real_std()))
         .err().expect("expected formatting errors");
+    for ((name, _, want), file) in cases.into_iter().zip(files) {
+        let found = diags.items.iter().any(|d| {
+            d.level == Level::Error && d.code == want && sm.get(d.span.file).path.as_ref() == Some(&file)
+        });
+        assert!(found, "{name}: expected {want}, got {}", diags.render_json(&sm));
+    }
+}
+
+#[test]
+fn fstr_generalized_views_and_stack_promotion() {
+    let dir = TempDir::new("fstr_views_stack");
+    let main = dir.write(
+        "main.qq",
+        r#"
+import std/str
+import std/map
+import std/mem
+import std/ui
+
+enum Mode:
+ Fast
+ Safe
+
+Mode.tag_len(s str) uint:
+ match self:
+  .Fast: s.len + 1
+  .Safe: s.len + 10
+
+struct Acc: total uint
+Acc.add_pair(a, b str, out *uint) uint!bad:
+ if a.len == 0: fail bad
+ total += a.len + b.len
+ *out = total
+ total
+
+fail_if(ok bool) uint!bad { ok else bad; 7 }
+
+take_mixed(owned str.Buf, view str, n uint) uint!bad uses alloc:
+ defer owned.close()
+ if n == 0: fail bad
+ owned.len + view.len + n
+
+mix_call(ok bool, x uint) uint!bad uses alloc:
+ take_mixed(f"own={x}", f"view={x}", fail_if(ok)?)?
+
+hot_view(i, v uint) uint uses alloc:
+ m = Mode.Fast
+ m.tag_len(f"item_{i}={v}")
+
+check_bytes(s str, want_len uint, ch byte) uint:
+ assert(s.len == want_len)
+ if want_len > 0 { assert(s[0] == ch && s[want_len - 1] == ch) }
+ s.len
+
+main() uint uses alloc mem:
+ // 1. Enum receiver + struct method with *uint + fallible ?
+ assert(hot_view(3, 99) == 10)
+ acc = Acc{}
+ last = 0
+ assert((acc.add_pair(f"a={1}", f"b={22}", &last) !_ { 0 }) == 7 && last == 7)
+ bad_hit = false
+ _=acc.add_pair(f"", f"x={1}", &last) !bad: bad_hit = true
+ assert(bad_hit && last == 7)
+
+ // 2. Mixed Bucket A (owning rvalue) + Bucket B (f"..." view) + fallible ?
+ assert((mix_call(true, 42) !_ { 0 }) == 20)
+ mix_err = false
+ _=mix_call(false, 42) !bad: mix_err = true
+ assert(mix_err)
+ callee_err = false
+ _=take_mixed(f"own={1}", f"v={2}", 0) !bad: callee_err = true
+ assert(callee_err)
+
+ // 3. Real std APIs: StrMap (get/has/remove), str (contains/parse_u64/split_once), Arena.dup, Ui
+ use mp = map.str_new()
+ mp.set("k_1", 10); mp.set("k_2", 20)
+ assert((mp.get(f"k_{1}") ?? 0) == 10 && mp.has(f"k_{2}") && mp.remove(f"k_{1}") && !mp.has(f"k_{1}"))
+ hay = "alpha=42=omega"
+ assert(str.contains(hay, f"={42}="))
+ assert((str.parse_u64(f"{12345}") !_ { 0 }) == 12345)
+ if sp = str.split_once(hay, f"={42}="):
+  assert(sp.0 == "alpha" && sp.1 == "omega")
+ else: assert(false)
+ use ar = mem.arena_new(256)
+ if ds = ar.dup(f"arena_{7}"): assert(ds == "arena_7") else: assert(false)
+ use u = ui.new()
+ u.begin_frame(ui.input_new(), 400.0, 300.0)
+ u.label(f"Count: {42}")
+ u.label_kv(f"k={1}", f"v={2}")
+ _=u.button(f"Btn {3}")
+ fl = false; _=u.checkbox(f"Opt {4}", &fl)
+ u.end_frame()
+ assert(u.rect_count() > 0)
+
+ // 4. Stack-buffer fast path (0..256 B) and seamless heap spill (257 B, 300 B, 4 KiB, 64 KiB)
+ use s255 = str.repeat("a", 255); use s256 = str.repeat("b", 256)
+ use s257 = str.repeat("c", 257); use s4k = str.repeat("d", 4096)
+ use s64k = str.repeat("e", 65536)
+ assert(check_bytes(f"", 0, 'x') == 0)
+ assert(check_bytes(f"{s255.as_str()}", 255, 'a') == 255)
+ assert(check_bytes(f"{s256.as_str()}", 256, 'b') == 256)
+ assert(check_bytes(f"{s257.as_str()}", 257, 'c') == 257)
+ assert(check_bytes(f"x{s256.as_str()}x", 258, 'x') == 258)
+ assert(check_bytes(f"{s4k.as_str()}", 4096, 'd') == 4096)
+ assert(check_bytes(f"{s64k.as_str()}", 65536, 'e') == 65536)
+ 42
+"#,
+    );
+    let opts = CheckOpts { warn_leaks: true, ..Default::default() };
+    let (sm, checked, diags) = load_and_check_opts_std(&[main], opts, Some(real_std()))
+        .unwrap_or_else(|(sm, d)| panic!("{}", d.render_json(&sm)));
+    assert!(!diags.items.iter().any(|d| d.code == "E131"), "unexpected leak warning: {}", diags.render_json(&sm));
+    let mut prog = mir::lower(&checked, false);
+    mir::optimize(&mut prog);
+    let hot = prog.fns.iter().find(|f| f.name == "main_hot_view").expect("missing main_hot_view");
+    for bb in &hot.blocks {
+        for inst in &bb.insts {
+            if let mir::Inst::Call { func, .. } = inst {
+                let nm = prog.fns[func.0 as usize].name.as_str();
+                assert!(!nm.contains("buf_with_cap"), "hot_view unexpectedly called '{nm}'");
+            }
+        }
+    }
+    run_all_backends("fstr_views_stack", &prog, 42, None);
+}
+
+#[test]
+fn fstr_view_soundness_rejections() {
+    let dir = TempDir::new("fstr_view_reject");
+    let cases = [
+        ("id_ret.qq", "import std/str\nid(s str) str: s\nf(n uint) str uses alloc: id(f\"x={n}\")\n", "E116"),
+        ("opt_ret.qq", "import std/str\necho(s str) ?str: s\nf(n uint) ?str uses alloc: echo(f\"x={n}\")\n", "E116"),
+        ("split_hay.qq", "import std/str\nf(n uint) ?(str,str) uses alloc: str.split_once(f\"a={n}\", \"=\")\n", "E116"),
+        ("wrap_ret.qq", "import std/str\nstruct W: s str\nmk(s str) W: W{=s}\nf(n uint) W uses alloc: mk(f\"x={n}\")\n", "E116"),
+        ("ui_frame_str.qq", "import std/ui\nf(u *ui.Ui, n uint) str uses alloc: u.frame_str(f\"x={n}\")\n", "E116"),
+        ("repeat_owned.qq", "import std/str\nf(n uint) str.Buf uses alloc: str.repeat(f\"x={n}\", 2)\n", "E116"),
+        ("strmap_set.qq", "import std/map\nf(m *map.StrMap, n uint) uses alloc mem: m.set(f\"k={n}\", 1)\n", "E122"),
+        ("save_out.qq", "import std/str\nsave(out *str, s str) { *out = s }\nf(n uint) str uses alloc { o = \"\"; save(&o, f\"x={n}\"); o }\n", "E122"),
+        ("label_put.qq", "import std/str\nstruct L: t str\nL.put(s str) { t = s }\nf(n uint) str uses alloc { l = L{t=\"\"}; l.put(f\"x={n}\"); l.t }\n", "E122"),
+        ("trust_opaque.qq", "import std/str\nraw_keep(s str) uint: trust { s.len }\nf(n uint) uint uses alloc: raw_keep(f\"x={n}\")\n", "E122"),
+        ("mem_callee.qq", "import std/str\npeek(s str) uint uses mem: s.len\nf(n uint) uint uses alloc mem: peek(f\"x={n}\")\n", "E122"),
+        ("cb_forward.qq", "import std/str\napply(cb Fn(str) uint, s str) uint: cb(s)\nlen_of(s str) uint: s.len\nf(n uint) uint uses alloc: apply(|x| len_of(x), f\"x={n}\")\n", "E122"),
+    ];
+    let files = cases.map(|(name, src, _)| dir.write(name, src));
+    let (sm, diags) = load_and_check_opts_std(&files, CheckOpts::default(), Some(real_std()))
+        .err().expect("expected fstr view rejection errors");
     for ((name, _, want), file) in cases.into_iter().zip(files) {
         let found = diags.items.iter().any(|d| {
             d.level == Level::Error && d.code == want && sm.get(d.span.file).path.as_ref() == Some(&file)

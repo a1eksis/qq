@@ -36,7 +36,10 @@ pub(super) fn is_escape_ty(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) ->
 pub(super) fn can_store_escape(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
     if ty == NO_TY { return false; }
     let inner = match *types.get(ty) {
-        Ty::Ptr { is_const: true, .. } => return false,
+        Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner } => {
+            if !super::safety::thread::has_interior_mut(types, m, inner, &mut Vec::new()) { return false; }
+            inner
+        }
         Ty::Ptr { inner, .. } => inner,
         _ => ty,
     };
@@ -55,7 +58,7 @@ pub(super) fn has_nonnull_default(types: &TypeArena, m: ModMeta<'_>, ty: TyId, s
         Ty::Array { inner, len } => len > 0 && has_nonnull_default(types, m, inner, seen),
         Ty::Struct(sid) => {
             if types.owned_invoke(sid).is_some() { return true; }
-            if vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).is_some() { return false; }
+            if super::safety::thread::is_uninit_struct(types, m, sid) || vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std).is_some() { return false; }
             types.structs[sid.0 as usize].fields.iter().any(|f| has_nonnull_default(types, m, f.ty, seen))
         }
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.first()
@@ -233,6 +236,15 @@ impl Checker<'_> {
         self.block_exits(arena, stmts, false)
     }
 
+    // In "x = opt else return", only the synthetic success arm supplies x.
+    pub(super) fn guarded_input(&self, arena: &Arena, id: ExprId) -> Option<ExprId> {
+        let Expr::IfExpr { cond_bind: Some(n), cond, then_body, elifs, else_body } = arena.get_expr(id).0 else { return None };
+        let [sid] = then_body.as_slice() else { return None };
+        let Stmt::Expr(value) = *arena.get_stmt(*sid).0 else { return None };
+        (n == "$v" && elifs.is_empty() && matches!(self.expr_res.get(&value), Some(ExprRes::Local(name)) if name == n)
+            && self.stmts_diverge(arena, else_body)).then_some(*cond)
+    }
+
     // Only a tail statement can supply the block value. A prior unconditional
     // exit still satisfies the block when the remaining statements are unreachable.
     pub(super) fn block_exits(&self, arena: &Arena, stmts: &[StmtId], value: bool) -> bool {
@@ -341,7 +353,7 @@ impl Checker<'_> {
             (Some("sync"), "Mutex" | "Cond" | "Thread" | "Barrier" | "RwLock" | "Semaphore" | "MutexGuard" | "RwReadGuard" | "RwWriteGuard" | "SemGuard" | "Pool")
             | (Some("par"), "Future" | "Scope" | "LockGuard" | "Locked" | "Shared" | "SharedLock" | "OneShot")
             | (Some("async"), "Waker") | (Some("net"), "TcpStream" | "TcpListener" | "UdpSocket" | "Poller")
-            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn")
+            | (Some("fs"), "File") | (Some("http"), "Server") | (Some("h2"), "H2Conn") | (Some("cell"), "SyncCell")
         )
     }
 
@@ -349,6 +361,7 @@ impl Checker<'_> {
         if ty == NO_TY || ty == self.types.error || seen.contains(&ty) { return false; }
         seen.push(ty);
         match self.types.get(ty).clone() {
+            Ty::Struct(sid) if super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), sid) => false,
             Ty::Struct(sid) => self.is_foreign_std_no_empty(from_mod, sid)
                 || self.types.structs[sid.0 as usize].fields.iter().map(|f| f.ty).collect::<Vec<_>>().into_iter().any(|ft| self.ty_has_no_empty(from_mod, ft, seen)),
             Ty::Array { inner, len } if len > 0 => self.ty_has_no_empty(from_mod, inner, seen),

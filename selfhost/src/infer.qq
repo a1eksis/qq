@@ -207,8 +207,7 @@ _infer_hint(sm *Sema,fd *FnDecl,pt,at,exp uint,args *Vec<uint>,apply bool) bool 
    if ctx.tys[ret].s!=ctx.tys[pt].s || sm.can_widen(raw,exp): return false
    hint=if sm.is_opt(at): exp else: sm.unwrap_opts(exp)
   else:
-   hints=vec.with_cap<uint>(fd.tp_n)
-   for _..fd.tp_n: hints.push(NO)
+   hints=vec.filled<uint>(fd.tp_n,NO)
    _unify_tp(sm,ret,sm.unwrap_opts(exp),fd.tp_s,fd.tp_n,&hints)
    hint=hints[i]
    if hint==NO: return false
@@ -250,7 +249,7 @@ _default_atom(sm *Sema,mi,id uint) uint uses alloc mem io:
  cid=sm.const_map.get(pool.key_mi_buf(kb,from,e.s,&sm.ctx.sp)) else return NO
  c=sm.consts[cid]
  if !c.ready || imports.hidden(sm.ctx,mi,from,e.s) || sm.can_widen(c.ty,T_U64): return NO
- if c.untyped && consts.exact_fits(c.mag,c.is_neg,c.ovf,64,false): return NO
+ if c.untyped && !c.is_float && consts.exact_fits(c.mag,c.is_neg,c.ovf,64,false): return NO
  c.ty
 
 // An omitted argument is a last resort, after supplied arguments and results.
@@ -274,7 +273,7 @@ _slot_default(sm *Sema,ex *Expr,fd *FnDecl,mi,slot,narg uint) uint uses alloc me
 _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?Vec<uint> uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; ts = fd.tp_s; tn = fd.tp_n; variant=mi==NO
  narg=ctx.explicit_args(ex)
- targs = vec.with_cap<uint>(tn); for _i..tn: targs.push(NO)
+ targs = vec.filled<uint>(tn, NO)
  sr = fc.report; sp = fc.in_probe; se = fc.eff; srl = fc.raised.len
  seh = if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] else: NO
  context=literal_hint && exp!=NO && fd.ret!=NO
@@ -287,7 +286,8 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
    if k==EK_LAMBDA && !ctx.exprs[ca.val].flag { has_lam=true; continue }
    lit=k in EK_INT,EK_FLOAT,EK_NONE
    if lit && !lit_pass { delayed=true; continue }
-   hintable=context && (k in EK_IDENT,EK_FIELD,EK_UNARY) && consts.rank(fc,ca.val)!=consts.FIXED
+   rk=if context && (k in EK_IDENT,EK_FIELD,EK_UNARY,EK_BINARY): numeric.rank(fc,ca.val) else: numeric.FIXED
+   hintable=context && ((k in EK_IDENT,EK_FIELD,EK_UNARY) && (rk in numeric.POS,numeric.NEG,numeric.FLOAT) || (k==EK_BINARY && rk==numeric.FLOAT))
    at=NO
    if !lit_pass:
     at=cexpr.check_expr(fc,ca.val,NO)

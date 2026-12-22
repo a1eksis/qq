@@ -1,0 +1,160 @@
+/// Zero-libc Linux AArch64 path queries and directory listings.
+import a64_asm.*; import a64_linux.*
+import a64_rt: emit_ro_addr
+import linux_abi.*
+
+_RENAMEAT = 38
+_O_DIRECTORY = 0x4000; _O_PATH = 1 << 21 // O_DIRECTORY differs on arm64.
+_PATH_MAX = 4096
+
+_save(a *Asm) uint:
+ p = a.pos()
+ a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
+ p
+
+_restore(a *Asm):
+ a.ldp_off(21, 22, SP, 32); a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48); a.ret()
+
+pkg emit_rename(a *Asm, cstr_pos, free_pos uint) uint uses alloc:
+ p = _save(a)
+ a.mov_reg(19, 2); a.mov_reg(20, 3); a.bl_pos(cstr_pos); a.mov_reg(21, 0)
+ a.mov_reg(0, 19); a.mov_reg(1, 20); a.bl_pos(cstr_pos); a.mov_reg(19, 0)
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 21); a.mov_reg(2, 0); a.mov_reg(3, 19)
+ svc(a, _RENAMEAT); a.asr_imm(20, 0, 63) // 0 on success, -1 on any error
+ a.mov_reg(0, 21); a.bl_pos(free_pos); a.mov_reg(0, 19); a.bl_pos(free_pos)
+ a.mov_reg(0, 20); _restore(a); p
+
+pkg emit_path_kind(a *Asm, cstr_pos, free_pos uint) uint uses alloc:
+ p = _save(a)
+ a.bl_pos(cstr_pos); a.mov_reg(19, 0); a.sub_imm(SP, SP, STAT_SZ)
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 19); a.mov_sp(2, SP)
+ a.movz(3, 0x100, 0); svc(a, SYS_NEWFSTATAT) // AT_SYMLINK_NOFOLLOW
+ a.mov_reg(20, 0); a.mov_reg(0, 19); a.bl_pos(free_pos)
+ a.movn(0, 0, 0); missing = a.reserve()
+ // The high nibble of the low 16 bits of st_mode is the file type.
+ a.ldr_uoff(9, SP, 2, STAT_MODE_OFF); a.lsr_imm(9, 9, 12)
+ a.cmp_imm(9, 8); a.cset(0, CC_EQ) // regular file, otherwise PK_OTHER
+ a.cmp_imm(9, 4); a.b_cc(CC_NE, 2); a.movz(0, 2, 0)
+ a.cmp_imm(9, 10); a.b_cc(CC_NE, 2); a.movz(0, 3, 0)
+ a.patch_cbnz_here(missing, 20)
+ a.add_imm(SP, SP, STAT_SZ); _restore(a); p
+
+// X19 points to the NUL-terminated path at the end of the stack buffer.
+// On success X21 holds the fd. On failure return the absent (0, 0) pair.
+_open_path(a *Asm, flags, mm_pos uint) uint:
+ p = _save(a)
+ a.add_sub_const(SP, SP, _PATH_MAX, 9, true)
+ a.cmp_imm(1, _PATH_MAX - 1); too_long = a.reserve()
+ a.add_imm(19, SP, _PATH_MAX - 1); a.str_uoff(31, 19, 1, 0); a.sub(19, 19, 1)
+ a.mov_reg(2, 1); a.mov_reg(1, 0); a.mov_reg(0, 19); a.bl_pos(mm_pos)
+ a.movn(0, AT_FDCWD_INV, 0); a.mov_reg(1, 19); a.mov_imm64(2, flags | O_CLOEXEC)
+ a.movz(3, 0, 0); svc(a, SYS_OPENAT); a.cmp_imm(0, 0); opened = a.reserve()
+ a.patch_cc_here(too_long, CC_HI)
+ a.movz(0, 0, 0); a.movz(1, 0, 0); a.add_imm_lsl12(SP, SP, 1); _restore(a)
+ a.patch_cc_here(opened, CC_GE); a.mov_reg(21, 0)
+ p
+
+// Compact aligned getdents64 batches in place. The output never overtakes
+// d_name. X19 is the packed length, X20 the allocation, X22 its capacity.
+pkg emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint uses alloc:
+ p = _open_path(a, _O_DIRECTORY, mm_pos)
+ a.add_imm_lsl12(SP, SP, 1); a.movz(19, 0, 0); a.movz(20, 0, 0); a.movz(22, 4096, 0)
+ grow = a.pos()
+ a.mov_reg(0, 20); a.mov_reg(1, 22); a.bl_pos(realloc_pos); a.mov_reg(20, 0)
+ batch = a.pos()
+ a.add_imm(9, 19, 7); a.movn(10, 7, 0); a.and_(9, 9, 10)
+ a.sub(2, 22, 9); a.cmp_imm(2, 512); room = a.reserve()
+ a.add(22, 22, 22); a.b((grow as int) - (a.pos() as int))
+ a.patch_cc_here(room, CC_HS)
+ a.movz(10, 1, 1); a.cmp(2, 10); a.csel(2, 10, 2, CC_HI) // at most 64 KiB per call
+ a.mov_reg(0, 21); a.add(1, 20, 9); svc(a, SYS_GETDENTS64)
+ a.adds_imm(31, 0, 4); a.b_cc(CC_EQ, (batch as int) - (a.pos() as int)) // EINTR
+ a.cmp_imm(0, 0); err = a.reserve(); eof = a.reserve()
+ a.add(0, 1, 0); a.add(9, 20, 19)
+ entry = a.pos()
+ a.ldr_uoff(2, 1, 2, 16); a.add_imm(3, 1, 19); a.add(1, 1, 2) // d_reclen and d_name
+ a.ldr_uoff(2, 3, 1, 0); a.cmp_imm(2, '.' as uint); plain = a.reserve()
+ a.ldr_uoff(2, 3, 1, 1); dot = a.reserve(); a.cmp_imm(2, '.' as uint); other = a.reserve()
+ a.ldr_uoff(2, 3, 1, 2); dots = a.reserve()
+ a.patch_cc_here(plain, CC_NE); a.patch_cc_here(other, CC_NE)
+ copy = a.pos()
+ a.ldr_uoff(2, 3, 1, 0); a.str_uoff(2, 9, 1, 0); a.add_imm(3, 3, 1); a.add_imm(9, 9, 1)
+ a.cbnz(2, (copy as int) - (a.pos() as int))
+ a.patch_cbz_here(dot, 2); a.patch_cbz_here(dots, 2)
+ a.cmp(1, 0); a.b_cc(CC_LO, (entry as int) - (a.pos() as int))
+ a.sub(19, 9, 20); a.b((batch as int) - (a.pos() as int))
+ a.patch_cc_here(err, CC_LT)
+ a.mov_reg(0, 20); a.bl_pos(free_pos); a.movz(19, 0, 0); a.movz(20, 0, 0)
+ a.patch_cc_here(eof, CC_EQ)
+ a.mov_reg(0, 21); svc(a, SYS_CLOSE)
+ a.mov_reg(0, 20); a.mov_reg(1, 19); _restore(a); p
+
+// X1 = path, X2 = destination.
+_readlink(a *Asm):
+ a.movn(0, AT_FDCWD_INV, 0); a.movz(3, _PATH_MAX, 0); svc(a, SYS_READLINKAT)
+
+// Open first to validate the full path, including execute-only files.
+pkg emit_realpath(a *Asm, ro *Buf, alloc_pos, free_pos, mm_pos, fmt_pos uint) uint uses alloc:
+ p = _open_path(a, _O_PATH, mm_pos)
+ a.movz(0, _PATH_MAX, 0); a.bl_pos(alloc_pos); a.mov_reg(20, 0)
+ a.sub_imm(SP, SP, 32); a.add_imm(1, SP, 31); a.str_uoff(31, 1, 1, 0)
+ a.mov_reg(0, 21); a.bl_pos(fmt_pos)
+ prefix = "/proc/self/fd/"; emit_ro_addr(a, 1, ro.len); ro.push(prefix)
+ a.sub_imm(0, 0, prefix.len); a.movz(2, prefix.len, 0); a.bl_pos(mm_pos)
+ a.mov_reg(1, 0); a.mov_reg(2, 20); _readlink(a)
+ a.mov_reg(22, 0); a.mov_reg(0, 21); svc(a, SYS_CLOSE)
+ a.add_imm(SP, SP, 32); a.mov_reg(0, 22); a.cmp_imm(0, 0); proc = a.reserve()
+ _walk_path(a, mm_pos)
+ a.patch_cc_here(proc, CC_GE)
+ a.cmp_imm(0, _PATH_MAX - 1); bad = a.reserve()
+ a.str_reg(31, 20, 0, 1); a.mov_reg(1, 0); a.mov_reg(0, 20); ok = a.reserve()
+ a.patch_cc_here(bad, CC_HI)
+ a.mov_reg(0, 20); a.bl_pos(free_pos); a.movz(0, 0, 0); a.movz(1, 0, 0)
+ a.patch_b_here(ok); a.add_imm_lsl12(SP, SP, 1); _restore(a); p
+
+// Without procfs, prepend each link target to the pending suffix at X19.
+// X21 is the result length in X20, with length zero denoting the root.
+_walk_path(a *Asm, mm_pos uint):
+ a.mov_sp(22, SP); a.stp_pre(23, 24, SP, -16); a.add_sub_const(SP, SP, _PATH_MAX, 9, true)
+ a.movz(23, 40, 0)
+ a.ldr_uoff(4, 19, 1, 0); a.cmp_imm(4, '/' as uint); absolute = a.reserve()
+ a.mov_reg(0, 20); a.movz(1, _PATH_MAX, 0); svc(a, SYS_GETCWD)
+ a.sub_imm(21, 0, 1); a.cmp_imm(21, _PATH_MAX - 1); cwd_err = a.reserve()
+ a.ldr_uoff(4, 20, 1, 0); a.cmp_imm(4, '/' as uint); unreachable = a.reserve()
+ a.cmp_imm(21, 1); relative = a.reserve()
+ root = a.pos(); a.patch_cc_here(absolute, CC_EQ); a.movz(21, 0, 0)
+ part = a.pos(); a.patch_cc_here(relative, CC_HI)
+ a.ldr_uoff(4, 19, 1, 0); end = a.reserve()
+ a.mov_reg(1, 19); a.add_imm(19, 19, 1)
+ a.cmp_imm(4, '/' as uint); a.b_cc(CC_EQ, (part as int) - (a.pos() as int))
+ scan = a.pos()
+ a.ldr_uoff(3, 19, 1, 0); tail = a.reserve(); a.cmp_imm(3, '/' as uint); slash = a.reserve()
+ a.add_imm(19, 19, 1); a.b((scan as int) - (a.pos() as int))
+ a.patch_cbz_here(tail, 3); a.patch_cc_here(slash, CC_EQ)
+ a.sub(2, 19, 1); a.cmp_imm(4, '.' as uint); ordinary = a.reserve()
+ a.cmp_imm(2, 1); a.b_cc(CC_EQ, (part as int) - (a.pos() as int))
+ a.cmp_imm(2, 2); longer = a.reserve()
+ a.ldr_uoff(3, 1, 1, 1); a.cmp_imm(3, '.' as uint); hidden = a.reserve()
+ parent = a.pos(); a.cbz(21, (part as int) - (a.pos() as int))
+ a.sub_imm(21, 21, 1); a.ldr_reg(3, 20, 21, 1); a.cmp_imm(3, '/' as uint)
+ a.b_cc(CC_NE, (parent as int) - (a.pos() as int)); a.b((part as int) - (a.pos() as int))
+ a.patch_cc_here(ordinary, CC_NE); a.patch_cc_here(longer, CC_NE); a.patch_cc_here(hidden, CC_NE)
+ a.mov_reg(24, 21); a.add_imm(21, 21, 1); a.add(21, 21, 2)
+ a.cmp_imm(21, _PATH_MAX - 1); long_path = a.reserve()
+ a.movz(4, '/' as uint, 0); a.str_reg(4, 20, 24, 1)
+ a.add(0, 20, 24); a.add_imm(0, 0, 1); a.bl_pos(mm_pos)
+ a.str_reg(31, 20, 21, 1); a.mov_reg(1, 20); a.mov_sp(2, SP); _readlink(a)
+ a.adds_imm(31, 0, 22); a.b_cc(CC_EQ, (part as int) - (a.pos() as int)) // EINVAL: ordinary component
+ a.sub(1, 19, 22); a.sub_imm(2, 0, 1); a.cmp(2, 1); link_err = a.reserve()
+ loop_err = a.reserve(); a.sub_imm(23, 23, 1)
+ a.mov_reg(21, 24); a.sub(19, 19, 0)
+ a.mov_reg(2, 0); a.mov_sp(1, SP); a.mov_reg(0, 19); a.bl_pos(mm_pos)
+ a.ldr_uoff(4, 19, 1, 0); a.cmp_imm(4, '/' as uint)
+ a.b_cc(CC_EQ, (root as int) - (a.pos() as int)); a.b((part as int) - (a.pos() as int))
+ a.patch_cbz_here(end, 4); nonroot = a.reserve()
+ a.movz(4, '/' as uint, 0); a.str_uoff(4, 20, 1, 0); a.movz(21, 1, 0)
+ a.patch_cbnz_here(nonroot, 21); a.mov_reg(0, 21); done = a.reserve()
+ a.patch_cc_here(cwd_err, CC_HI); a.patch_cc_here(unreachable, CC_NE)
+ a.patch_cc_here(long_path, CC_HI); a.patch_cc_here(link_err, CC_HS); a.patch_cbz_here(loop_err, 23)
+ a.movn(0, 0, 0)
+ a.patch_b_here(done); a.add_imm_lsl12(SP, SP, 1); a.ldp_post(23, 24, SP, 16)

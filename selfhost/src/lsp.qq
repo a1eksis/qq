@@ -21,7 +21,8 @@ Docs._reset() uses alloc mem:
  sm.reset()
  if ctx.editor_single_file: ctx.files.clear()
  ctx.editor_single_file=false
- ctx.saved_exprs.clear()
+ ctx.editor_roots.clear()
+ ctx.clear_rewrites()
  plan.rewind(ctx,0)
  current=NO
  idents.clear(); reply.clear()
@@ -209,10 +210,10 @@ Docs._load(i uint) uses io alloc mem:
   if d.file==0 || d.file==NO: valid=false
  parsed=valid
  if parsed && sm.ctx.errs==0 && (!sm.ctx.editor_single_file || sm.ctx.mods[0].imp_n==0):
-  sm.ctx.parsed_exprs=sm.ctx.exprs.len
+  sm.ctx.begin_rewrites()
   chk.check_into(&sm,false,false,false,0)
-  sm.ctx.parsed_exprs=0
-  sm.ctx.swap_exprs(true)
+  sm.ctx.end_rewrites()
+  sm.ctx.swap_rewrites(true)
 
 Docs._ensure_diag() uses io alloc mem:
  if reply.len!=0: return
@@ -244,7 +245,7 @@ Docs.actions(id_raw,params str,enabled bool) uses io alloc mem:
 Docs.format(id_raw,params str) uses io alloc mem:
  if !_select(params) || !parsed { lsp_wire.send_res(id_raw,"[]"); return }
  text=entries[current].text
- fb = fmt.format_src(text, fmt.FM_CANON); formatted = fb.as_str()
+ fb = fmt.format_file(text, fmt.FM_CANON); formatted = fb.as_str()
  sb = str.buf_with_cap(formatted.len + 96)
  ln = li.offs.len - 1
  sb.push(f"[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{ln},\"character\":{_utf16(sigs.get_line(text,&li,ln+1))}}}}},\"newText\":")
@@ -308,15 +309,15 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
  if col==NO { lsp_wire.send_res(id_raw,miss); return }
  at=li.offs[ln]+col
  if complete:
-  out=lsp_complete.comp(&sm,0,at)
+  out=lsp_complete.comp(&sm,0,at,&li)
   lsp_wire.send_res(id_raw,out.as_str())
  elif method=="textDocument/signatureHelp":
-  out=lsp_sig.help(&sm,0,at)
+  out=lsp_sig.help(&sm,0,at,&li)
   lsp_wire.send_res(id_raw,out.as_str())
  elif method in "textDocument/definition","textDocument/references","textDocument/documentHighlight":
   loc=lsp_def.resolve(&sm,0,at) else {lsp_wire.send_res(id_raw,miss);return}
   if method=="textDocument/definition":
-   out=lsp_workspace.definition(sm.ctx,loc,&entries,win,current)
+   out=lsp_workspace.definition(sm.ctx,loc,&entries,win,current,&li)
    lsp_wire.send_res(id_raw,if out.len==0: "null" else: out.as_str())
   else:
    out=Buf{}
@@ -326,12 +327,12 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
   start=col
   word=_word_at(line,col,&start)
   if word.len==0 || !_identifier(ln,start,word) { lsp_wire.send_res(id_raw,"null"); return }
-  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word)
+  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word.len,&li)
   lsp_wire.send_res(id_raw,out.as_str())
 
 Docs.symbols(id_raw,params str,opts lsp_symbols.Options) uses io alloc mem:
  if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,"[]"); return }
- out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts)
+ out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts,&li)
  lsp_wire.send_res(id_raw,out.as_str())
 
 run_lsp() int uses io alloc mem:

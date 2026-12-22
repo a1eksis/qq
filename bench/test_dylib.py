@@ -106,8 +106,8 @@ maybe_pos(x int) ?int: if x > 0: x else: none
 // --- Exportable C-ABI functions ---
 
 // All scalar types + 0-arg + void + C-keyword parameter names.
-get_magic() int uses mem: MAGIC
-next_id() int uses mem { _counter += 1; _counter }
+get_magic() int uses state: MAGIC
+next_id() int uses state { _counter += 1; _counter }
 noop(): _ = 0
 
 add_i8(a, b i8) i8: a + b
@@ -492,7 +492,7 @@ packed struct AlphaPkt:
  tag byte
  val word
 
-alpha_seed() int uses mem: ALPHA_SEED
+alpha_seed() int uses state: ALPHA_SEED
 alpha_crc(b bytes) word: bytes.crc32(b)
 alpha_sha256(s str, out *byte) uses mem: crypto.sha256(s.ptr, s.len, out)
 alpha_sum(xs []int) int:
@@ -515,7 +515,7 @@ packed struct BetaPkt:
  kind byte
  seq word
 
-beta_seed() int uses mem: BETA_SEED
+beta_seed() int uses state: BETA_SEED
 beta_crc(b bytes) word: bytes.crc32(b)
 beta_sha256(s str, out *byte) uses mem: crypto.sha256(s.ptr, s.len, out)
 beta_sum(xs []int) int:

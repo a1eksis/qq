@@ -22,6 +22,7 @@ pub(super) fn send_container_args<'a>(types: &'a TypeArena, m: ModMeta<'_>, ty: 
     let Ty::Struct(sid) = *types.get(ty) else { return None };
     let (mi, orig, args) = types.structs[sid.0 as usize].generic_origin.as_ref()?;
     let ok = (orig == "Chan" && args.len() == 1 && std_short_name(m, *mi) == Some("sync"))
+        || (orig == "SyncCell" && args.len() == 1 && std_short_name(m, *mi) == Some("cell"))
         || (is_par_mod(m, *mi) && matches!(orig.as_str(), "Future" | "Locked" | "Shared" | "SharedLock" | "OneShot" | "VoidJob" | "FnJob" | "JoinBox"));
     ok.then_some((orig.as_str(), args.as_slice()))
 }
@@ -67,9 +68,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn fn_value(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, span: Span) -> TyId {
-        self.record_call(ctx, fid);
-        let feff = self.fns[fid.0 as usize].effective_effects();
-        ctx.used_effects = ctx.used_effects.union(feff);
+        self.apply_call(ctx, fid, super::effects::EdgeKind::Call);
         if ctx.report {
             let sig = &self.fns[fid.0 as usize];
             if sig.fallible || !sig.errs.is_empty() {
@@ -80,13 +79,7 @@ impl Checker<'_> {
         self.fn_ptr_ty(fid)
     }
 
-    pub(super) fn check_lambda(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, params: &[LambdaParam], body: &[StmtId], expected: Option<TyId>) -> TyId {
-        let span = arena.get_expr(id).1;
-        let (exp_params, exp_ret, exp_clos, exp_fnptr): (Vec<TyId>, Option<TyId>, Option<Effects>, bool) = match expected.map(|t| self.types.get(self.types.unwrap_opts(t)).clone()) {
-            Some(Ty::FnPtr { params: ep, ret: er }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), None, true),
-            Some(Ty::Closure { params: ep, ret: er, effects }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), Some(effects), false),
-            _ => (Vec::new(), None, None, false),
-        };
+    pub(super) fn lambda_param_types(&mut self, ctx: &FnCtx, params: &[LambdaParam], exp_params: &[TyId]) -> Option<Vec<TyId>> {
         let mut ptys = Vec::with_capacity(params.len());
         let mut missing = false;
         for (i, lp) in params.iter().enumerate() {
@@ -101,7 +94,17 @@ impl Checker<'_> {
             };
             ptys.push(pt);
         }
-        if missing { return self.types.error; }
+        (!missing).then_some(ptys)
+    }
+
+    pub(super) fn check_lambda(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, params: &[LambdaParam], body: &[StmtId], expected: Option<TyId>) -> TyId {
+        let span = arena.get_expr(id).1;
+        let (exp_params, exp_ret, exp_clos, exp_fnptr): (Vec<TyId>, Option<TyId>, Option<Effects>, bool) = match expected.map(|t| self.types.get(self.types.unwrap_opts(t)).clone()) {
+            Some(Ty::FnPtr { params: ep, ret: er }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), None, true),
+            Some(Ty::Closure { params: ep, ret: er, effects }) => (ep, (er != NO_TY && er != self.types.error).then_some(er), Some(effects), false),
+            _ => (Vec::new(), None, None, false),
+        };
+        let Some(ptys) = self.lambda_param_types(ctx, params, &exp_params) else { return self.types.error };
         if !exp_fnptr {
             let caps = self.find_lambda_captures(arena, ctx, params, body, false);
             if exp_clos.is_some() || !caps.is_empty() {
@@ -141,9 +144,7 @@ impl Checker<'_> {
             s.inferred_effects = lctx.used_effects;
             fid
         };
-        self.record_call(ctx, fid);
-        let feff = self.fns[fid.0 as usize].effective_effects();
-        ctx.used_effects = ctx.used_effects.union(feff);
+        self.apply_call(ctx, fid, super::effects::EdgeKind::Call);
         if ctx.report {
             let sig = &self.fns[fid.0 as usize];
             if sig.fallible || !sig.errs.is_empty() {
@@ -214,7 +215,7 @@ impl Checker<'_> {
         self.intern_tuple(&tys, span)
     }
 
-    pub(super) fn check_unpack(&mut self, arena: &Arena, ctx: &mut FnCtx, names: &[String], value: ExprId, span: Span) {
+    pub(super) fn check_unpack(&mut self, arena: &Arena, ctx: &mut FnCtx, names: &[String], value: ExprId, shadow: bool, span: Span) {
         let vt = self.check_expr(arena, ctx, value, None);
         let elems: Vec<TyId> = match *self.types.get(vt) {
             Ty::Struct(sid) if self.types.structs[sid.0 as usize].name.starts_with("__tup$") => {
@@ -233,7 +234,7 @@ impl Checker<'_> {
         for (i, nm) in names.iter().enumerate() {
             if nm == "_" { continue; }
             let ft = elems.get(i).copied().unwrap_or(self.types.error);
-            let binding = ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm));
+            let binding = if shadow { None } else { ctx.local(nm).or_else(|| ctx.captures.iter().find(|b| b.2 == BindingKind::Receiver && b.0.as_ref() == nm)) };
             if let Some(&(_, prev, kind)) = binding {
                 if ctx.report { self.fn_values.retire(kind); }
                 if ctx.report && kind.immutable() && ft != self.types.error && elems.len() == names.len() {
@@ -271,7 +272,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
+    pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, shadow: bool, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State, fe: &mut u64) {
         self.check_const_value(arena, value, None, sum, sc);
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
         let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
@@ -285,7 +286,7 @@ impl Checker<'_> {
         let shared = fields.is_none().then(|| self.expr_owners(arena, value, sum, sc, st));
         let mut replaced = Vec::new();
         let mut frozen = Vec::new();
-        if let Some(items) = fields && self.is_escape_expr_ty(value)
+        if !shadow && let Some(items) = fields && self.is_escape_expr_ty(value)
             && names.iter().any(|n| n != "_" && sc.lookup(n).is_some()) {
             frozen.extend(items.iter().map(|f| self.expr_owners(arena, f.value, sum, sc, st)));
         }
@@ -304,7 +305,7 @@ impl Checker<'_> {
                 continue;
             }
             let f_esc = ft != NO_TY && super::safety_util::is_escape_ty(&self.types, ft, &mut Vec::new());
-            let vid = if let Some(vid) = sc.lookup(nm) {
+            let vid = if !shadow && let Some(vid) = sc.lookup(nm) {
                 if st.raii.contains(&vid) || st.deferred.contains(&vid) {
                     self.emit_e123(sc, value, span, format!("cannot reassign '{nm}' while managed by 'use'/'defer'"));
                 }

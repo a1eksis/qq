@@ -1,0 +1,97 @@
+/// Hashing, 8-byte SWAR control-group operations, and key traits for `std/map`.
+
+pkg const MAX_CAP = 1 << 56
+pkg const U64_MAX = 0xffff_ffff_ffff_ffff
+pkg const I64_MAX_U = 0x7fff_ffff_ffff_ffff
+pkg const WY_SEED = 0xa076_1d64_78bd_642f
+pkg const WY_K1 = 0xe703_7ed1_a0b4_28db
+pkg const WY_M1 = 0xd6e8_feb8_6659_fd93
+pkg const WY_M2 = 0x9e37_79b9_7f4a_7c15
+pkg const SWAR_ONES = 0x0101_0101_0101_0101
+pkg const SWAR_HIGH = 0x8080_8080_8080_8080
+
+pkg u32_le(p const *byte,o uint) uint uses mem:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+
+pkg u64_le(p const *byte,o uint) uint uses mem:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+pkg swar_eq(w,pat uint) uint { x=w^pat; ((x-SWAR_ONES)&(~x))&SWAR_HIGH }
+pkg swar_empty(w uint) uint: (~(w|(w<<7)))&SWAR_HIGH
+pkg wymix(a,b uint) uint { lo=a*b; umulh(a,b)^lo }
+pkg wymix1(a uint) uint { lo=a*WY_M1; umulh(a,WY_M1)^lo }
+pkg wymix2(a uint) uint { lo=a*WY_M2; umulh(a,WY_M2)^lo }
+
+pkg hash_bytes(p const *byte,n,seed uint) uint uses mem:
+ if n>16:
+  h1=seed^n; h2=seed^WY_K1; i=0
+  while n-i>16 { h1=(h1^u64_le(p,i))*WY_M1; h2=(h2^u64_le(p,i+8))*WY_M2; i+=16 }
+  return wymix((h1^u64_le(p,n-16))^WY_M1,(h2^u64_le(p,n-8))^WY_M2)
+ if n>=8: return wymix(u64_le(p,0)^seed^n,u64_le(p,n-8)^WY_K1)
+ if n>=4: return wymix((seed^n)^((u32_le(p,0)<<32)|u32_le(p,n-4)),WY_M1)
+ if n>0: return wymix((seed^n)^(((p[0] as uint)<<16)|((p[n>>1] as uint)<<8)|(p[n-1] as uint)),WY_M1)
+ wymix(seed,WY_M1)
+
+pkg sip13_raw(k0,k1 uint,p const *byte,n uint) uint uses mem:
+ v0=k0^0x736f6d6570736575; v1=k1^0x646f72616e646f6d
+ v2=k0^0x6c7967656e657261; v3=k1^0x7465646279746573
+ i=0
+ while n-i>=8:
+  m=u64_le(p,i); v3^=m
+  v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32); v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+  v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0; v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+  v0^=m; i+=8
+ b=(n&0xff)<<56; k=0
+ if n-i>=4 { b|=u32_le(p,i); i+=4; k=4 }
+ while i<n { b|=(p[i] as uint)<<(k<<3); i++; k++ }
+ v3^=b
+ v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32); v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+ v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0; v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+ v0^=b; v2^=0xff
+ for _..3:
+  v0+=v1; v1=(v1<<13)|(v1>>51); v1^=v0; v0=(v0<<32)|(v0>>32); v2+=v3; v3=(v3<<16)|(v3>>48); v3^=v2
+  v0+=v3; v3=(v3<<21)|(v3>>43); v3^=v0; v2+=v1; v1=(v1<<17)|(v1>>47); v1^=v2; v2=(v2<<32)|(v2>>32)
+ v0^v1^v2^v3
+
+pkg rand_keys(k0 *uint,k1 *uint) bool uses io:
+ raw uint[2]
+ trust:
+  ok=sys_random(raw.ptr as *byte,16)>=0
+  if ok { *k0=raw[0]; *k1=raw[1] }
+  store(raw.ptr,0); store(raw.ptr+8,0)
+  ok
+
+pkg oom() uses alloc { p=trust { alloc(U64_MAX) }; assert((p as uint)==0x10) }
+
+pkg cap_for(need,sh uint) uint:
+ if need>MAX_CAP-(MAX_CAP>>sh): return U64_MAX
+ if need<16: return if need<=16-(16>>sh): 16 else: 32
+ nc=1<<(64-clz(need))
+ if nc-(nc>>sh)<need: nc*2 else: nc
+
+pkg memeq(a const *byte,b const *byte,n uint) bool uses mem:
+ if a==b||n==0: return true
+ if n>=8:
+  if u64_le(a,0)!=u64_le(b,0)||u64_le(a,n-8)!=u64_le(b,n-8): return false
+  i=8; while n-i>8 { if u64_le(a,i)!=u64_le(b,i): return false; i+=8 }
+  return true
+ if n>=4: return u32_le(a,0)==u32_le(b,0)&&u32_le(a,n-4)==u32_le(b,n-4)
+ a[0]==b[0]&&a[n>>1]==b[n>>1]&&a[n-1]==b[n-1]
+
+// Group tg has a tombstone and no empty slots. Callers first check later groups for the key.
+pkg reuse_tomb(c *uint,tg,tag uint) uint uses mem:
+ w=c[tg]; os=ctz((~w)&SWAR_HIGH)>>3; ts=os<<3
+ c[tg]=(w&(~(0xff<<ts)))|(tag<<ts); (tg<<3)+os
+
+pkg hash_key<K>(k K,seed,k1 uint,keyed bool) uint uses mem:
+ if K.kind=="str":
+  if keyed: sip13_raw(seed,k1,k.ptr,k.len) else: hash_bytes(k.ptr,k.len,seed)
+ elif K.is_int||K.kind=="bool"||K.is_plain_enum:
+  h=wymix1((k as uint)^seed)
+  if keyed: wymix2(h^k1) else: h
+ else { assert(false); 0 }
+
+pkg key_eq<K>(a,b K) bool uses mem:
+ if K.kind=="str": a.len==b.len&&memeq(a.ptr,b.ptr,a.len)
+ elif K.is_int||K.kind=="bool"||K.is_plain_enum: a==b
+ else { assert(false); false }

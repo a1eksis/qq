@@ -22,9 +22,9 @@ FL_RESULT_ERR = 7
 // Trap codes
 TRAP_ASSERT = 0x01; TRAP_REQ = 0x02; TRAP_ENS = 0x03; TRAP_TRAP = 0x04; TRAP_BOUNDS = 0x05; TRAP_INV = 0x06
 TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12; TRAP_UNSUP = 0x1f
-TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24; TRAP_RACE = 0x25; TRAP_DEADLOCK = 0x26; TRAP_ALIAS = 0x27
+TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24; TRAP_RACE = 0x25; TRAP_DEADLOCK = 0x26; TRAP_ALIAS = 0x27; TRAP_UNINIT = 0x28
 
-struct Cleanup: is_use, is_ptr bool, s, n, off, cfid, lid, flag_lid uint
+struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, off, cfid, lid, flag_lid uint
 struct Chunk: off, len, cap uint, live bool
 
 struct Vm:
@@ -100,7 +100,7 @@ mem_zero(vm *Vm, dst, n uint, dprov uint = 0) uses alloc mem:
  if vm.flow == FL_NONE { memzero(dp, n); interp_mem.mark_init(vm, dst, n, true); if vm.borrows != 0: interp_borrows.shadow_clear(vm, dst, n) }
 
 rd_u64(vm *Vm, addr uint, aprov uint = 0) uint uses alloc mem:
- if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 && (addr & 7) == 0 { o = addr - MEM_BASE; if vm.init_bm[o >> 3] != 0xff { trap(vm, TRAP_MEM); return 0 }; return load((vm.mem.ptr + o) as *uint) }
+ if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 && (addr & 7) == 0 { o = addr - MEM_BASE; if vm.init_bm[o >> 3] != 0xff { trap(vm, TRAP_UNINIT); return 0 }; return load((vm.mem.ptr + o) as *uint) }
  p = mem_r_init(vm, addr, 8, aprov); if vm.flow != FL_NONE: return 0
  v = 0; memcpy(&v as *byte, p, 8); if vm.borrows != 0 { vm.last_prov = interp_borrows.shadow_get(vm, addr) }; v
 
@@ -110,7 +110,7 @@ wr_u64(vm *Vm, addr, v uint, aprov uint = 0, vprov uint = 0) uses alloc mem:
  x = v; memcpy(p, &x as *byte, 8); interp_mem.mark_init(vm, addr, 8, true); if vm.borrows != 0: interp_borrows.shadow_set(vm, addr, vprov)
 
 rd_u8(vm *Vm, addr uint, aprov uint = 0) uint uses alloc mem:
- if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr < STACK_TOP { o = addr - MEM_BASE; if (vm.init_bm[o >> 3] & ((1 << (o & 7)) as byte)) == 0 { trap(vm, TRAP_MEM); return 0 }; return vm.mem.ptr[o] as uint }
+ if vm.mt == 0 && vm.borrows == 0 && addr >= vm.sp && addr < STACK_TOP { o = addr - MEM_BASE; if (vm.init_bm[o >> 3] & ((1 << (o & 7)) as byte)) == 0 { trap(vm, TRAP_UNINIT); return 0 }; return vm.mem.ptr[o] as uint }
  p = mem_r_init(vm, addr, 1, aprov); if vm.flow != FL_NONE: return 0
  if vm.borrows != 0 { vm.last_prov = 0 }; p[0] as uint
 
@@ -123,7 +123,7 @@ norm_val(sm *Sema, v, ty uint) uint: bk_util.norm_const(v, sm.tys[ty])
 
 rd_scalar(vm *Vm, addr, ty uint, aprov uint = 0) uint uses alloc mem:
  sz = vm.sm.ty_size(ty)
- if vm.mt == 0 && vm.borrows == 0 && sz == 8 && (addr & 7) == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 { o = addr - MEM_BASE; if vm.init_bm[o >> 3] != 0xff { trap(vm, TRAP_MEM); return 0 }; return load((vm.mem.ptr + o) as *uint) }
+ if vm.mt == 0 && vm.borrows == 0 && sz == 8 && (addr & 7) == 0 && addr >= vm.sp && addr <= STACK_TOP - 8 { o = addr - MEM_BASE; if vm.init_bm[o >> 3] != 0xff { trap(vm, TRAP_UNINIT); return 0 }; return load((vm.mem.ptr + o) as *uint) }
  if sz == 0 { if vm.borrows != 0 { vm.last_prov = 0 }; return 0 }
  p = mem_r_init(vm, addr, sz, aprov); if vm.flow != FL_NONE: return 0
  v = 0; memcpy(&v as *byte, p, sz); if vm.borrows != 0 { vm.last_prov = if sz == 8 && (addr & 7) == 0: interp_borrows.shadow_get(vm, addr) else: 0 }; norm_val(vm.sm, v, ty)
@@ -182,11 +182,10 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
   glob_off=vec.with_cap<uint>(sm.globals.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len) argv_p=vec.with_cap<uint>(argv.len) argv_n=vec.with_cap<uint>(argv.len) quar=vec.new<uint>()
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>() init_bm=vec.new<byte>() sock_nb=vec.new<byte>() syncs=vec.new<interp_dpor.SyncObj>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
-  fn_lay_s=vec.with_cap<uint>(sm.fns.len) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
+  fn_lay_s=vec.filled<uint>(sm.fns.len, NO) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
   lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>()
   stdout=str.buf_new() stderr=str.buf_new()
  }
- vm.fn_lay_s.grow_fill(sm.fns.len, NO)
  for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
  goff = 0; lim = MEM_END - GLOB_BASE
  for gi..sm.globals.len:

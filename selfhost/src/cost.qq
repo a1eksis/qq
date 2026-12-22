@@ -66,6 +66,14 @@ _json_header(f const *FnInfo, path, name str, out *Buf):
  out.push(",\"kind\":"); sigs.push_jstr(out, if f.is_test: "test" elif f.decl == 0: "lambda" else: "fn")
  out.push(",\"name\":"); sigs.push_jstr(out, name)
 
+// A generic selector must stay distinct even when two results have the same label.
+pkg push_return(sm *Sema, ret uint, specialized,json bool, out *Buf) uses alloc mem:
+ mark=sm.ctx.sp.mark()
+ defer sm.ctx.sp.rewind(mark)
+ label=owned.result_label(sm,ret,specialized) else return
+ if json { out.push(",\"return_type\":"); sigs.push_jstr(out,label) }
+ else: out.push(f" return_type={label}")
+
 push_metrics(sp *pool.Pool,f const *FnInfo,c const *safety_stack.Cost,json bool,out *Buf) uses alloc:
  if json:
   out.push(",\"inferred_effects\":"); sigs.push_eff_json(out, f.inf_eff)
@@ -94,7 +102,7 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
   if json: cli_aux.query_error_json(query,msg,out)
   else: _=cli_aux.query_error(query,msg,false)
   return false
- if costs.len == 0: safety_stack.estimates(sm, costs)
+ dfs = safety_stack.SlDfs{}
  // The session keeps only the rendered bytes and numeric estimates.
  mark=ctx.sp.mark()
  defer ctx.sp.rewind(mark)
@@ -113,6 +121,7 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
   label.clear()
   if id!=NO: label.push(query)
   else: _name(sm,&f,&label,&labels)
+  _ = dfs.estimate(sm, costs, i)
   c = &costs[i]
   if json:
    if !first: out.push_byte(',')
@@ -123,6 +132,7 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
    if f.is_test { out.push("test "); sigs.push_jstr(out, label.as_str()) }
    else: out.push(label.as_str())
   push_metrics(&ctx.sp,&f,c,json,out)
+  push_return(sm,f.ret,f.is_mono && f.decl!=0,json,out)
   out.push_byte(if json: '}' else: '\n')
  if json: out.push("]}\n")
  true

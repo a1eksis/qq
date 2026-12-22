@@ -1,0 +1,326 @@
+import std/iter
+import std/map
+import std/str
+import std/vec
+
+enum Color: Red, Green, Blue
+struct Zst:
+struct CountRange: cur, end uint
+CountRange.next() ?uint:
+ if cur>=end: return none
+ v=cur; cur++; v
+
+struct PairIter: cur, end uint
+PairIter.next() ?(uint,uint):
+ if cur>=end: return none
+ v=cur; cur++; (v,v*10)
+
+struct Probe: p uint, tag uint
+Probe.close() uses mem { if p!=0 { q=p as *uint; *q+=tag } }
+
+struct ProbeIter: p uint, cur, end uint
+ProbeIter.next() ?Probe:
+ if cur>=end: return none
+ cur++; Probe{p=p tag=cur}
+ProbeIter.close() uses mem { if p!=0 { q=p as *uint; *q+=1000 } }
+
+struct PairProbeIter: p uint, cur, end uint
+PairProbeIter.next() ?(uint,Probe):
+ if cur>=end: return none
+ cur++; (cur,Probe{p=p tag=cur})
+
+_early_ret_map(dp uint) uint uses alloc:
+ m=map.new<uint,Probe>()
+ for i in 1..=5: m.set(i,Probe{p=dp tag=i})
+ sum=0
+ for k,v in m.into_iter():
+  sum+=k
+  if k==2: return sum
+ sum
+
+_early_err_map(dp uint) uint!boom uses alloc:
+ m=map.new<uint,Probe>()
+ for i in 1..=4: m.set(i,Probe{p=dp tag=i})
+ for k,v in m.into_iter():
+  _=v.tag
+  if k==1: fail boom
+ 0
+
+_early_ret_vec(dp uint) uint uses alloc:
+ v=vec.new<Probe>()
+ for i in 1..=5: v.push(Probe{p=dp tag=i})
+ for x in v.into_iter():
+  if x.tag==2: return x.tag
+ 0
+
+_sum_generic<I>(it I) uint:
+ s=0
+ for x in it: s+=x
+ s
+
+test "StrMap, U64Map, clear, and keyed SipHash-1-3":
+ sm=map.str_new(); sm.set("alpha",1); sm.set("beta",2); sm.set("alpha",10)
+ assert((sm.get("alpha")??0)==10&&(sm.get("beta")??0)==2&&(sm.get("gamma")??99)==99&&sm.has("alpha")&&!sm.has("gamma")&&sm.len==2)
+ assert(sm.remove("alpha")&&!sm.remove("alpha")&&!sm.has("alpha")&&sm.len==1)
+ sm.set("alpha",77); assert((sm.get("alpha")??0)==77&&sm.len==2)
+ sc=sm.cap; sm.clear(); assert(sm.len==0&&sm.cap==sc&&!sm.has("alpha")&&!sm.has("beta"))
+ sm.set("beta",9); assert((sm.get("beta")??0)==9)
+ assert(sm.inc("beta",4)==13&&sm.inc("delta",5)==5&&sm.len==2)
+ smc=sm.clone(); sm.set("beta",99); assert((smc.get("beta")??0)==13&&(smc.get("delta")??0)==5)
+ ssum=0; scnt=0; for k,v in smc.iter() { assert(k=="beta"||k=="delta"); ssum+=v; scnt++ }
+ ents=smc.entries(); assert(ssum==18&&scnt==2&&ents.len==2)
+ sm2=map.str_with_cap(0); sm1=map.str_with_cap(1); sm1.set("",42)
+ assert(sm2.cap==0&&!sm2.remove("x")&&(sm2.get("x")??5)==5&&sm1.cap==16&&(sm1.get("")??0)==42&&sm1.remove("")&&!sm1.has(""))
+ um=map.u64_with_cap(8); assert(um.cap==16)
+ for i..100: um.set(i*7,i*i)
+ assert(um.len==100&&(um.get(49)??0)==49&&um.has(49)&&(um.get(3)??999)==999&&!um.has(3))
+ for i..50: assert(um.remove(i*7))
+ assert(um.len==50)
+ for i..50: assert(!um.has(i*7)&&!um.remove(i*7))
+ for i in 50..100: assert((um.get(i*7)??9999)==i*i)
+ cb=um.cap; for r..2000 { um.set(10000+r,r); assert(um.remove(10000+r)) }
+ assert(um.cap<=cb*2&&um.len==50)
+ for i in 50..100: assert((um.get(i*7)??9999)==i*i)
+ umax=~0
+ um.set(0,12345); um.set(umax,99999); um.set(1,11); um.set(umax-1,88)
+ assert((um.get(0)??0)==12345&&(um.get(umax)??0)==99999&&(um.get(umax-1)??0)==88&&um.len==54)
+ assert(um.remove(0)&&um.remove(umax)&&!um.has(0)&&!um.has(umax))
+ uc=um.cap; um.clear(); um.set(umax,7)
+ assert(um.len==1&&um.cap==uc&&!um.has(1)&&(um.get(umax)??0)==7)
+ um0=map.u64_with_cap(0); um1=map.u64_with_cap(1); assert(um0.cap==0&&um1.cap==16&&!um0.remove(0))
+ k0=0x0706050403020100; k1=0x0f0e0d0c0b0a0908; msg byte[63]; for i..63: msg[i]=i as byte
+ assert(map.siphash13(k0,k1,msg[..0] as str)==0xabac0158050fc4dc&&map.siphash13(k0,k1,msg[..1] as str)==0xc9f49bf37d57ca93&&map.siphash13(k0,k1,msg[..7] as str)==0xd3927d989bb11140)
+ assert(map.siphash13(k0,k1,msg[..8] as str)==0x369095118d299a8e&&map.siphash13(k0,k1,msg[..15] as str)==0xd320d86d2a519956&&map.siphash13(k0,k1,msg[..16] as str)==0xcc4fdd1a7d908b66)
+ assert(map.siphash13(k0,k1,msg[..] as str)==0x9d199062b7bbb3a8&&map.siphash13(0,0,"")==0xd1fba762150c532c&&map.siphash13(0,0,"abc")==0xc03bc3a0042630f2)
+ sk=map.str_new_keyed(0,0); sk.set("a",1); sk.set("b",2); assert(sk.keyed&&(sk.get("b")??0)==2)
+ sr=map.str_new_random()?; sr2=map.str_new_random()?; sr.set("k",42)
+ assert(sr.keyed&&(sr.seed!=sr2.seed||sr.k1!=sr2.k1)&&(sr.get("k")??0)==42)
+ sr.clear(); assert(sr.keyed&&sr.len==0&&!sr.has("k")); sr.set("k",7); assert((sr.get("k")??0)==7)
+ uk=map.u64_new_keyed(k0,k1); for i..40 { uk.set(i*13,i) }; assert((uk.get(26)??0)==2)
+ ur=map.u64_new_random()?; ur2=map.u64_new_random()?; assert(ur.keyed&&(ur.seed!=ur2.seed||ur.k1!=ur2.k1))
+ for i..200: ur.set(i*17+3,i*3+1)
+ assert(ur.len==200&&(ur.get(100*17+3)??0)==301)
+ for i..150: assert(ur.remove(i*17+3))
+ for i..100: ur.set(50000+i,i)
+ assert(ur.len==150&&(ur.get(170*17+3)??0)==511&&!ur.has(3))
+ st=map.str_new(); assert(!st.keyed); buf byte[64]; buf2 byte[64]
+ for i..64 { b=('a' as uint+(i%26)) as byte; buf[i]=b; buf2[i]=b }
+ for l..36: st.set(buf[..l] as str,l+100)
+ assert(st.len==36)
+ for l..36:
+  assert((st.get(buf[..l] as str)??0)==l+100&&(st.get(buf2[..l] as str)??0)==l+100)
+  if l>0 { buf2[l>>1]^=1; assert(!st.has(buf2[..l] as str)); buf2[l>>1]^=1 }
+ st.set(buf2[..16] as str,777); assert(st.len==36&&(st.get(buf[..16] as str)??0)==777)
+ for l..24: assert(st.remove(buf[..l] as str))
+ sc2=st.cap; kb byte[8]
+ for r..300:
+  for j..8: kb[j]=('A' as uint+((r>>(j*2))&15)) as byte
+  ks=kb[..] as str; st.set(ks,r); assert((st.get(ks)??9999)==r&&st.remove(ks))
+ assert(st.cap<=sc2*2&&st.len==12)
+ for l in 24..36: assert((st.get(buf[..l] as str)??0)==l+100)
+ ur2=map.u64_new(); ur2.reserve(0); assert(ur2.cap==0); ur2.reserve(100); assert(ur2.cap==256)
+ sr_r=map.str_new(); sr_r.reserve(0); assert(sr_r.cap==0); sr_r.reserve(28); assert(sr_r.cap==32)
+ lk byte[256]; lk2 byte[256]; for i..256 { b=((i*29+7)&255) as byte; lk[i]=b; lk2[i]=b }
+ sr_r.set(lk[..128] as str,11); sr_r.set(lk[..] as str,22)
+ assert((sr_r.get(lk2[..128] as str)??0)==11&&(sr_r.get(lk2[..] as str)??0)==22)
+ lk2[255]^=1; assert(!sr_r.has(lk2[..] as str)); lk2[255]^=1
+ tm=map.u64_with_cap(12); for i..12: tm.set(i+1,i*10)
+ assert(tm.len==12&&tm.cap==16)
+ for i..6: assert(tm.remove(i+1))
+ for i in 6..12: tm.set(i+1,i*100)
+ assert(tm.len==6)
+ for i in 6..12: assert((tm.get(i+1)??0)==i*100&&tm.remove(i+1))
+ assert(tm.len==0); for i..12: tm.set(100+i,i)
+ assert(tm.len==12&&tm.cap==16)
+
+test "StrMap and U64Map spare, reserve, and updates past tombstones":
+ s=map.str_new(); u=map.u64_new()
+ assert(s.spare()==0&&u.spare()==0)
+ s.reserve(14); u.reserve(12)
+ assert(s.spare()==14&&u.spare()==12)
+ s.set("x",1); u.set(1,2)
+ s.reserve(13); u.reserve(11)
+ assert(s.cap==16&&u.cap==16&&s.spare()==13&&u.spare()==11)
+ s.reserve(14); u.reserve(12)
+ assert(s.cap==32&&u.cap==32&&s.spare()==27&&u.spare()==23)
+ s.clear(); u.clear(); assert(s.spare()==28&&u.spare()==24)
+ u2=map.u64_new_keyed(1,2); s2=map.str_new(); text="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ for i..47 { u2.set(i,i); s2.set(text[..i],i) }
+ for i..15 { assert(u2.remove(i*3)); assert(s2.remove(text[..i*3])) }
+ for i..47 { j=46-i; u2.set(j,j+1); s2.set(text[..j],j+1) }
+ assert(u2.len==47&&s2.len==47)
+ for i..47: assert((u2.get(i)??0)==i+1&&(s2.get(text[..i])??0)==i+1)
+
+test "Generic Map<K, V> key types, lengths, tombstones, clone, and iter":
+ // String keys across every length tier (0, 1..3, 4..7, 8..16, 17..64, 128, 256).
+ gm=map.new<str,uint>()
+ a byte[256]; b byte[256]
+ for i..256 { v=((i*31+5)&255) as byte; a[i]=v; b[i]=v }
+ for l in [0,1,2,3,4,5,7,8,9,15,16,17,24,25,32,63,64,128,256]:
+  *gm.entry(a[..l] as str)+=l+1
+  *gm.entry(a[..l] as str)+=10
+ assert(gm.len==19)
+ for l in [0,1,2,3,4,5,7,8,9,15,16,17,24,25,32,63,64,128,256]:
+  assert((gm.get(b[..l] as str)??0)==l+11&&gm.has(a[..l] as str))
+  if l>0 { b[l>>1]^=1; assert(!gm.has(b[..l] as str)); b[l>>1]^=1 }
+ assert(gm.remove(a[..16] as str)&&!gm.has(b[..16] as str)&&!gm.remove(b[..16] as str))
+ *gm.entry(a[..16] as str)=777; assert((gm.get(b[..16] as str)??0)==777&&gm.len==19)
+ gc=gm.clone(); gm.set("extra",1); assert(gc.len==19&&!gc.has("extra")&&(gc.get(b[..16] as str)??0)==777)
+ // Empty map clone + keyed + random + reserve/spare.
+ ge=map.new<str,uint>(); gec=ge.clone(); assert(gec.cap==0&&gec.len==0)
+ gk=map.new_keyed<str,uint>(11,22); gk.set("hello",42); assert(gk.keyed&&(gk.get("hello")??0)==42)
+ gr=map.new_random<str,uint>()?; gr.set("rnd",9); assert(gr.keyed&&(gr.get("rnd")??0)==9)
+ gres=map.with_cap<uint,uint>(14); assert(gres.cap==16&&gres.spare()==14)
+ // Integer, signed int, bool, plain enum, and ZST value maps.
+ mi=map.new<int,str>(); mi.set(-5,"neg"); mi.set(0,"zero"); mi.set(9,"pos")
+ assert((mi.get(-5)??"")=="neg"&&(mi.get(0)??"")=="zero"&&(mi.get(9)??"")=="pos"&&mi.remove(0)&&!mi.has(0))
+ mb=map.new<bool,uint>(); *mb.entry(true)+=3; *mb.entry(false)+=7; assert((mb.get(true)??0)==3&&(mb.get(false)??0)==7)
+ me=map.new<Color,uint>(); *me.entry(Color.Red)+=1; *me.entry(Color.Blue)+=5; assert((me.get(Color.Red)??0)==1&&!me.has(Color.Green)&&(me.get(Color.Blue)??0)==5)
+ mz=map.new<str,Zst>(); mz.set("z",Zst{}); assert(mz.has("z")&&mz.len==1&&mz.remove("z")&&!mz.has("z"))
+ // Tombstone churn + updates past tombstones on generic Map.
+ mt=map.new<uint,uint>()
+ for i..60: *mt.entry(i)+=i*2
+ for i..20: assert(mt.remove(i*3))
+ for i..60: mt.set(59-i,i+1)
+ assert(mt.len==60)
+ for i..60: assert((mt.get(59-i)??0)==i+1)
+ // get_ref / get_mut.
+ if p=mt.get_mut(10): *p=999
+ if rp=mt.get_ref(10): assert(*rp==999)
+ else: assert(false)
+
+test "Generic Map<K, V> owning value lifecycle (exact drops on overwrite/remove/clear/rehash/drain)":
+ drops=0; dp=(&drops) as uint
+ // Scope-exit close drops every live value once, rehash moves without dropping.
+ if true:
+  m=map.new<uint,Probe>()
+  for i in 1..=30: m.set(i,Probe{p=dp tag=i})
+  assert(drops==0&&m.cap>=64)
+  // Overwrite key 5 drops old tag 5 once.
+  m.set(5,Probe{p=dp tag=50})
+  assert(drops==5)
+  // Remove key 10 drops tag 10 once.
+  assert(m.remove(10)&&drops==15)
+  // iter_ref borrows owning values without moving or dropping.
+  seen=0; for k,vp in m.iter_ref() { seen+=vp.tag; assert(k>=1&&k<=30) }
+  assert(seen==(30*31)/2-5+50-10&&drops==15)
+  // clear drops all remaining live entries once.
+  m.clear()
+  assert(drops==(30*31)/2+50&&m.len==0)
+  // Refill after clear and let scope exit close it.
+  m.set(1,Probe{p=dp tag=7}); m.set(2,Probe{p=dp tag=8})
+ assert(drops==(30*31)/2+50+15)
+ // entry() + owning Vec<uint> field + into_entries().
+ drops=0
+ if true:
+  m=map.new<str,Probe>()
+  p=m.entry("a"); p.p=dp; p.tag=3
+  q=m.entry("b"); q.p=dp; q.tag=4
+  rows=m.into_entries()
+  assert(m.len==0&&m.cap==0&&rows.len==2&&drops==0)
+  rows.sort_by_key(|r| r.0)
+  assert(rows[0].0=="a"&&rows[0].1.tag==3&&rows[1].0=="b"&&rows[1].1.tag==4)
+ assert(drops==7)
+ // into_iter full drain.
+ drops=0
+ if true:
+  m=map.new<uint,Probe>()
+  for i in 1..=4: m.set(i,Probe{p=dp tag=i})
+  sum=0
+  for k,v in m.into_iter(): sum+=v.tag
+  assert(sum==10&&drops==10)
+ // into_iter early break drops both yielded and unconsumed entries once.
+ drops=0
+ if true:
+  m=map.new<uint,Probe>()
+  for i in 1..=5: m.set(i,Probe{p=dp tag=i})
+  for k,v in m.into_iter():
+   _=k; _=v.tag; break
+ assert(drops==15)
+ // into_iter early return & ? propagation drop everything once.
+ drops=0; assert(_early_ret_map(dp)>=2&&drops==15)
+ drops=0
+ r=_early_err_map(dp) !boom: 99
+ assert(r==99&&drops==10)
+
+test "Zero-alloc string iterators (lines, split_by, split)":
+ // lines: empty, \n, \r\n, trailing newline, no trailing newline.
+ n=0
+ for _ in str.lines(""): n++
+ assert(n==0)
+ ls=vec.new<str>()
+ for l in str.lines("a\nb\r\nc\n"): ls.push(l)
+ assert(ls.len==3&&ls[0]=="a"&&ls[1]=="b"&&ls[2]=="c")
+ ls2=vec.new<str>()
+ for l in str.lines("only\r\n\nlast"): ls2.push(l)
+ assert(ls2.len==3&&ls2[0]=="only"&&ls2[1]==""&&ls2[2]=="last")
+ // split_by: preserves empty and trailing fields.
+ fs=vec.new<str>()
+ for f in str.split_by("a,,b,",','): fs.push(f)
+ assert(fs.len==4&&fs[0]=="a"&&fs[1]==""&&fs[2]=="b"&&fs[3]=="")
+ f0=vec.new<str>(); for f in str.split_by("",'\t'): f0.push(f)
+ assert(f0.len==1&&f0[0]=="")
+ // split: 1-byte SWAR path, multi-byte sep, empty sep.
+ sp1=vec.new<str>(); for f in str.split("x\ty\tz","\t"): sp1.push(f)
+ assert(sp1.len==3&&sp1[0]=="x"&&sp1[1]=="y"&&sp1[2]=="z")
+ sp2=vec.new<str>(); for f in str.split("one::two::::three::","::"): sp2.push(f)
+ assert(sp2.len==5&&sp2[0]=="one"&&sp2[1]=="two"&&sp2[2]==""&&sp2[3]=="three"&&sp2[4]=="")
+ sp3=vec.new<str>(); for f in str.split("abc",""): sp3.push(f)
+ assert(sp3.len==1&&sp3[0]=="abc")
+
+test "Structural for loops, tuple unpacking, shadowing, filters, owning drops, and Vec.sort":
+ // Custom 1-binding & 2-binding structural iterators + shadowing + filter + generic + std/iter.chunks.
+ x=999; a=777; b=888; sum=0
+ for x in CountRange{cur=1 end=6} if x%2==1: sum+=x
+ assert(sum==9&&x==999)
+ psum=0
+ for a,b in PairIter{cur=1 end=5}: psum+=a+b
+ assert(psum==110&&a==777&&b==888)
+ p2=0; for _,b in PairIter{cur=1 end=4}: p2+=b
+ assert(p2==60&&b==888)
+ assert(_sum_generic(CountRange{cur=2 end=6})==14)
+ ctot=0; for ch in iter.chunks("abcdefg",3): ctot+=ch.len
+ assert(ctot==7)
+ // Owning iterator + owning element drops on full run, continue, break, and wildcard discard.
+ drops=0; dp=(&drops) as uint
+ if true:
+  for p in ProbeIter{p=dp cur=0 end=4}:
+   if p.tag==2: continue
+   if p.tag==3: break
+ assert(drops==1006)
+ drops=0
+ if true:
+  for _ in ProbeIter{p=dp cur=0 end=3}: _=0
+ assert(drops==1006)
+ drops=0
+ if true:
+  for k,_ in PairProbeIter{p=dp cur=0 end=4}: _=k
+ assert(drops==10)
+ // Vec<T>.into_iter() early break and return drop remaining owners once.
+ drops=0
+ if true:
+  vp=vec.new<Probe>()
+  for i in 1..=5: vp.push(Probe{p=dp tag=i})
+  for x in vp.into_iter():
+   if x.tag==2: break
+ assert(drops==15)
+ drops=0; assert(_early_ret_vec(dp)==2&&drops==15)
+ // Vec<T>.sort() across uint, int, str, f64, byte, word, bool + sort_by_key.
+ vu=vec.new<uint>(); for v in [9,2,7,1,5] { vu.push(v) }; vu.sort()
+ assert(vu[0]==1&&vu[1]==2&&vu[2]==5&&vu[3]==7&&vu[4]==9)
+ vi=vec.new<int>(); ia int[5]=[3,-5,0,2,-1]; for v in ia { vi.push(v) }; vi.sort()
+ assert(vi[0]==-5&&vi[1]==-1&&vi[2]==0&&vi[3]==2&&vi[4]==3)
+ vs=vec.new<str>(); for s in ["pear","apple","fig","banana"] { vs.push(s) }; vs.sort()
+ assert(vs[0]=="apple"&&vs[1]=="banana"&&vs[2]=="fig"&&vs[3]=="pear")
+ vf=vec.new<f64>(); for v in [3.5,-1.0,2.25,0.0] { vf.push(v) }; vf.sort()
+ assert(vf[0]==-1.0&&vf[1]==0.0&&vf[2]==2.25&&vf[3]==3.5)
+ vb=vec.new<bool>(); vb.push(true); vb.push(false); vb.push(true); vb.sort()
+ assert(!vb[0]&&vb[1]&&vb[2])
+ vw=vec.new<word>(); vw.push(9 as word); vw.push(1 as word); vw.push(4 as word); vw.sort()
+ assert(vw[0]==1&&vw[1]==4&&vw[2]==9)
+ vy=vec.new<byte>(); vy.push(9 as byte); vy.push(1 as byte); vy.push(4 as byte); vy.sort()
+ assert(vy[0]==1&&vy[1]==4&&vy[2]==9)
+ pairs=vec.new<(str,int)>()
+ pairs.push(("z",-1)); pairs.push(("a",10)); pairs.push(("m",0))
+ pairs.sort_by_key(|p| p.0); assert(pairs[0].0=="a"&&pairs[1].0=="m"&&pairs[2].0=="z")
+ pairs.sort_by_key(|p| p.1); assert(pairs[0].1==-1&&pairs[1].1==0&&pairs[2].1==10)

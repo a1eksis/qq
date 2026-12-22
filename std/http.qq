@@ -1,14 +1,19 @@
 /// RFC 9112 HTTP/1.1 client, server, chunked-transfer parser, and post-quantum HTTPS (`std/tls_net`).
 /// Caps headers and chunk framing at 64 KiB each, blocks CRLF injection, rejects
 /// duplicate/conflicting `Content-Length` and `Transfer-Encoding`, and enforces `max_body`.
+/// Convenience I/O has a 30-second total budget. Timeout variants bound the complete header/body
+/// read, response write, TLS exchange, or connect+handshake+exchange and therefore cap idle stalls.
 
-import std/http_wire
-import std/url; import std/fs; import std/os
+import std/http_wire; import std/url
 import std/bytes; import std/net; import std/str; import std/vec; import std/sync
 import std/tls_net; import std/tls13; import std/ed25519
 
-const _MAX_HDR = 65536; const _U64_MAX = 0xffff_ffff_ffff_ffff; const _MAX_TO_MS = 86_400_000
+const _MAX_HDR = 65536; const _U64_MAX = 0xffff_ffff_ffff_ffff; const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS
 const _OK = 0; const _EBAD = 1; const _ELIMIT = 2; const _ENET = 3; const _MORE = 4
+/// Default absolute budget (ms) to finish reading HTTP/1.1 headers over TLS.
+const DEFAULT_TLS_HEADER_TIMEOUT_MS = 10_000
+/// Default absolute budget (ms) to finish an HTTP/1.1 request/response over TLS.
+const DEFAULT_TLS_REQUEST_TIMEOUT_MS = 30_000
 type TlsHttpErr = net|badhttp|limit|eof|badtls|badrec|badtag|badlen|seqovf|closed
 type TlsDialErr = net|badhttp|limit|eof|badtls|badrec|badtag|badcert|badfin|badlen|seqovf|rand|closed
 type TlsWriteErr = net|badhttp|badlen|seqovf|closed
@@ -150,9 +155,9 @@ _finish(raw *str.Buf,h _Head,max_body uint,is_req,is_head bool) _Head!badhttp|li
  h
 _parse_resp_impl(raw str.Buf,max_body uint,no_body bool) Resp!badhttp|limit uses alloc { hs=vec.with_cap<Header>(4); h=_decode(&raw,&hs,max_body,false,no_body)?; _response(raw,hs,h) }
 _response(raw str.Buf,hs vec.Vec<Header>,h _Head) Resp uses alloc: Resp{status=h.status body_off=h.boff body_len=raw.len-h.boff =raw headers=hs}
-/// Parses an owned HTTP/1.1 response buffer (takes ownership of `raw`; closes on error).
+/// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
 parse_resp_buf(raw str.Buf,max_body uint) Resp!badhttp|limit uses alloc: _parse_resp_impl(raw,max_body,false)?
-/// Parses an owned HTTP/1.1 request buffer (takes ownership of `raw`; closes on error).
+/// Parses an HTTP/1.1 request. Takes ownership of `raw` and closes it on error.
 parse_req_buf(raw str.Buf,max_body uint) Req!badhttp|limit uses alloc:
  hs=vec.with_cap<Header>(4); h=_decode(&raw,&hs,max_body,true,false)?; _request(raw,hs,h)
 _request(raw str.Buf,hs vec.Vec<Header>,h _Head) Req uses alloc:
@@ -184,39 +189,20 @@ _rstate_step(st *RState,raw *str.Buf,prev,max_body uint,is_req,is_head bool,hs ?
  if st.close_delim&&raw.len-st.boff>max_body: return _ELIMIT
  if raw.len>st.need: _EBAD elif raw.len==st.need: _OK else: _MORE
 
-_read_chunk_into(c *net.TcpStream,st *RState,raw *str.Buf,tmp []byte,max_body uint,is_req,is_head bool,hs *vec.Vec<Header>,head *_Head) uint uses alloc io:
+_read_step_dl(c *net.TcpStream,st *RState,raw *str.Buf,tmp []byte,max_body uint,is_req,is_head bool,hs *vec.Vec<Header>,head *_Head,dl uint) uint uses alloc io net:
  if raw.len>=st.need||st.need>st.cap_lim: return _EBAD
  prev=raw.len; want=st.need-prev; want min=tmp.len
- r=c.read_into(tmp[..want]) !_: return _ENET
+ r=c.read_into_deadline(tmp[..want],dl) !net: return _ENET
  if r==0: return if st.close_delim: _OK else: _EBAD
- if r>want: return _ELIMIT
  raw.push(tmp[..r] as str); _rstate_step(st,raw,prev,max_body,is_req,is_head,hs,head)
 
-_poll_one(c *net.TcpStream,ev uint,ms int,out_rv *uint) bool uses net { rv=c.poll_events(ev,ms) !net: return false; if rv==0: return false; *out_rv=rv; (rv&ev)!=0||(ev==net.POLL_IN&&(rv&net.POLL_HUP)!=0) }
-_rem_ms(dl uint) int { now=clock_ns(); if now>=dl: 0 else: ((dl-now+999_999)/1_000_000) as int }
-_write_to(c *net.TcpStream,s str,has_to bool,dl uint,first bool) bool uses io net:
- off=0; retries=0
- while off<s.len:
-  rv=0
-  if has_to&&(!first||retries!=0||off>0):
-   rm=_rem_ms(dl); if rm==0: return false
-   if retries!=0||(first&&off>0):
-    if !_poll_one(c,net.POLL_OUT,rm,&rv): return false
-    if first&&(rv&(net.POLL_ERR|net.POLL_HUP))!=0: return false
-  w=c.write_some(s[off..]) !_ { if !first&&has_to&&(rv&(net.POLL_ERR|net.POLL_HUP))==0&&retries<16 { retries++; continue }; return false }
-  if w==0: return false
-  off+=w; retries=0
- true
 // Keep the validated head and offsets from the streaming pass.
-_read_to(c *net.TcpStream,raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_head,has_to bool,dl uint) _Head!net|badhttp|limit uses io alloc net:
- st=_rstate_new(max_body,is_head); retries=0; h=_Head{}; tmp byte[2048]
+_read_to(c *net.TcpStream,raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_head bool,dl uint) _Head!net|badhttp|limit uses io alloc net:
+ st=_rstate_new(max_body,is_head); h=_Head{}; tmp byte[2048]
  while raw.len<st.need:
-  rv=0; if has_to&&(raw.len==0||retries>0) { rm=_rem_ms(dl); if rm==0||!_poll_one(c,net.POLL_IN,rm,&rv): fail net }
-  rc=_read_chunk_into(c,&st,raw,tmp[..],max_body,false,is_head,hs,&h)
-  if rc==_ENET&&has_to&&(rv&(net.POLL_ERR|net.POLL_HUP))==0&&retries<16 { retries++; continue }
+  rc=_read_step_dl(c,&st,raw,tmp[..],max_body,false,is_head,hs,&h,dl)
   if rc==_OK: return _finish(raw,h,max_body,false,is_head)?
   if rc!=_MORE { if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
-  retries=0
  fail badhttp
 /// Validates `Name: Value` lines (`\r\n`-sep). `mode`: 0=resp, 1=req, 2=ordered req.
 /// Returns 0 invalid, else bitmask: 1=ok, 2=TE:chunked, 4=Host, 8=Connection, 16=Content-Length.
@@ -231,14 +217,6 @@ _check_extra_hdrs(eh str,mode,body_len uint) uint:
   elif str.eq_ignore_ascii(nm,"transfer-encoding") { if mode!=0||(fl&2)!=0||!str.eq_ignore_ascii(vl,"chunked"): return 0; fl|=2 }
  if (fl&18)==18: 0 else: fl
 
-_put(dst []byte,o uint,s str) uint:
- n=s.len
- if o<=dst.len&&n<=dst.len-o { d=dst[o..o+n]; i=0; if d.len==n { while n-i>=8 { d[i]=s[i]; d[i+1]=s[i+1]; d[i+2]=s[i+2]; d[i+3]=s[i+3]; d[i+4]=s[i+4]; d[i+5]=s[i+5]; d[i+6]=s[i+6]; d[i+7]=s[i+7]; i+=8 }; while i<n { d[i]=s[i]; i++ } } }
- o+n
-_put_u64(dst []byte,o,v uint) uint { db byte[20]; _put(dst,o,str.fmt_u64(v,db[..])) }
-_push_extra(b *str.Buf,eh str) uses alloc { if eh.len==0: return; b.push(eh); if !str.ends_with(eh,"\r\n"): b.push("\r\n") }
-_push_host(rb *str.Buf,host str,port uint,def_port uint = 80) uses alloc { rb.push("Host: "); if str.contains(host,":")&&host[0]!='[' { rb.push_byte('['); rb.push(host); rb.push_byte(']') } else: rb.push(host); if port!=def_port { rb.push_byte(':'); rb.push_u64(port) }; rb.push("\r\n") }
-_ct_hdr(ct str) str.Buf!badhttp uses alloc { http_wire.clean(ct,false) else badhttp; hb=str.buf_new(); if ct.len>0 { hb.reserve(16+ct.len); hb.push("Content-Type: "); hb.push(ct); hb.push("\r\n") }; hb }
 _build_req(method,host str,port uint,path,eh,body str,raw_order bool,def_port uint) str.Buf!badhttp uses alloc:
  if port==0||port>65535||method.len==0||host.len==0||path.len==0: fail badhttp
  (http_wire.token(method,0,method.len) ?? 0)==method.len else badhttp
@@ -246,37 +224,36 @@ _build_req(method,host str,port uint,path,eh,body str,raw_order bool,def_port ui
  if hf==0: fail badhttp
  hint=if path.len>65536||eh.len>65536||body.len>65536: 128 else: 128+path.len+eh.len+body.len
  rb=str.buf_with_cap(hint); rb.push(method); rb.push_byte(' '); rb.push(path); rb.push(" HTTP/1.1\r\n")
- if raw_order: _push_extra(&rb,eh)
- if (hf&4)==0: _push_host(&rb,host,port,def_port)
+ if raw_order: http_wire.push_extra(&rb,eh)
+ if (hf&4)==0: http_wire.push_host(&rb,host,port,def_port)
  if (hf&8)==0: rb.push("Connection: close\r\n")
- if !raw_order: _push_extra(&rb,eh)
+ if !raw_order: http_wire.push_extra(&rb,eh)
  if (hf&18)==0&&(body.len>0||method in "POST","PUT","PATCH") { rb.push("Content-Length: "); rb.push_u64(body.len); rb.push("\r\n") }
  rb.push("\r\n"); if body.len>0 { rb.push(body) }; rb
 
-_req_impl(method,host str,port uint,path,eh,body str,max_body uint,has_to bool,to_ms int,raw_order bool) Resp!net|badhttp|limit uses alloc io net:
+_req_impl(method,host str,port uint,path,eh,body str,max_body uint,to_ms int,raw_order bool) Resp!net|badhttp|limit uses alloc io net:
  sbuf byte[512]; rb=str.buf_new(); req_s=""
  if !raw_order&&eh.len==0&&body.len==0&&method.len>0&&host.len>0&&path.len>0&&!(method in "POST","PUT","PATCH")&&method.len+path.len+host.len<=384:
   if port==0||port>65535||(http_wire.token(method,0,method.len) ?? 0)!=method.len||!http_wire.clean(host,true)||!http_wire.clean(path,true): fail badhttp
-  o=_put(sbuf[..],0,method); o=_put(sbuf[..],o," "); o=_put(sbuf[..],o,path); o=_put(sbuf[..],o," HTTP/1.1\r\nHost: ")
-  if str.contains(host,":")&&host[0]!='[' { o=_put(sbuf[..],o,"["); o=_put(sbuf[..],o,host); o=_put(sbuf[..],o,"]") } else: o=_put(sbuf[..],o,host)
-  if port!=80 { o=_put(sbuf[..],o,":"); o=_put_u64(sbuf[..],o,port) }
-  o=_put(sbuf[..],o,"\r\nConnection: close\r\n\r\n"); req_s=sbuf[..o] as str
+  o=http_wire.put(sbuf[..],0,method); o=http_wire.put(sbuf[..],o," "); o=http_wire.put(sbuf[..],o,path); o=http_wire.put(sbuf[..],o," HTTP/1.1\r\nHost: ")
+  if str.contains(host,":")&&host[0]!='[' { o=http_wire.put(sbuf[..],o,"["); o=http_wire.put(sbuf[..],o,host); o=http_wire.put(sbuf[..],o,"]") } else: o=http_wire.put(sbuf[..],o,host)
+  if port!=80 { o=http_wire.put(sbuf[..],o,":"); o=http_wire.put_u64(sbuf[..],o,port) }
+  o=http_wire.put(sbuf[..],o,"\r\nConnection: close\r\n\r\n"); req_s=sbuf[..o] as str
  else { rb=_build_req(method,host,port,path,eh,body,raw_order,80)?; req_s=rb.as_str() }
- is_head=method=="HEAD"; dl=if has_to: clock_ns()+(to_ms as uint)*1_000_000 else: 0
+ is_head=method=="HEAD"; dl=net.deadline_after(to_ms)?
  // A write-first connection is pending until the reply. Do not replay a failed write.
- first=has_to&&!raw_order&&0<req_s.len<=2048
- c=if has_to: net.connect_timeout(host,port,to_ms,first)? else: net.connect(host,port)?
- if has_to: c.set_nonblock(true)?
- _write_to(&c,req_s,has_to,dl,first) else net
- raw=str.buf_new(); hs=vec.with_cap<Header>(4); h=_read_to(&c,&raw,&hs,max_body,is_head,has_to,dl)?
+ first=!raw_order&&0<req_s.len<=2048
+ c=net.connect_timeout(host,port,to_ms,first)?; c.set_nonblock(true)?
+ _=c.write_str_deadline(req_s,dl)?
+ raw=str.buf_new(); hs=vec.with_cap<Header>(4); h=_read_to(&c,&raw,&hs,max_body,is_head,dl)?
  _response(raw,hs,h)
 /// Sends an HTTP/1.1 request (`extra_hdrs` is `Name: Value\r\n` lines, validated against injection).
-request(method,host str,port uint,path,extra_hdrs,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net: _req_impl(method,host,port,path,extra_hdrs,body,max_body,false,0,false)?
+request(method,host str,port uint,path,extra_hdrs,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net: _req_impl(method,host,port,path,extra_hdrs,body,max_body,net.DEFAULT_IO_TIMEOUT_MS,false)?
 /// Shares one millisecond budget (1..=86_400_000) across connection, writes and reads. Synchronous DNS cannot be interrupted.
-request_timeout(method,host str,port uint,path,extra_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,extra_hdrs,body,max_body,true,timeout_ms,false)? }
+request_timeout(method,host str,port uint,path,extra_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,extra_hdrs,body,max_body,timeout_ms,false)? }
 /// Like `request_timeout`, emitting validated `ordered_hdrs` verbatim in caller order (appending `Host`/`Connection: close`/`Content-Length` only when omitted).
-request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,true,timeout_ms,true)? }
-_req_ct(m,host str,port uint,path,ct,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net { b=_ct_hdr(ct)?; request(m,host,port,path,b.as_str(),body,max_body)? }
+request_ordered(method,host str,port uint,path,ordered_hdrs,body str,max_body uint,timeout_ms int) Resp!net|badhttp|limit uses alloc io net { 1<=timeout_ms<=_MAX_TO_MS else badhttp; _req_impl(method,host,port,path,ordered_hdrs,body,max_body,timeout_ms,true)? }
+_req_ct(m,host str,port uint,path,ct,body str,max_body uint) Resp!net|badhttp|limit uses alloc io net { b=http_wire.ct_hdr(ct)?; request(m,host,port,path,b.as_str(),body,max_body)? }
 /// Fetches the status and headers without reading a response body.
 head(host str,port uint,path str) Resp!net|badhttp|limit uses alloc io net: request("HEAD",host,port,path,"","",0)?
 /// Fetches a response, failing with `limit` if the body exceeds `max_body` bytes.
@@ -294,28 +271,16 @@ del(host str,port uint,path str,max_body uint) Resp!net|badhttp|limit uses alloc
 
 /// Fetch an HTTP(S) URL into an owned buffer, up to max_body bytes.
 /// HTTP uses this module directly and returns only 2xx bodies. Its timeout covers TCP connection and I/O. DNS may take longer.
-/// HTTPS uses curl with certificate checks and HTTPS-only redirects. Use curl 8.4+ to cap unknown-length transfers in flight.
+/// HTTPS uses curl 8.4+ with certificate checks, HTTPS-only redirects, and in-flight transfer limits.
 get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetch|limit|io uses net io alloc:
  u,target=url.parse_target(address)?; 0<timeout_s<=86400 else badurl
- if u.scheme=="https": return _https(address,max_body,timeout_s)?
+ if u.scheme=="https": return http_wire.https_get(address,max_body,timeout_s)?
  path=str.buf_new()
  if target.len==0: target="/"
  elif target[0]=='?' { path.reserve(target.len+1); path.push_byte('/'); path.push(target); target=path.as_str() }
  r=request_timeout("GET",u.host,u.port,target,"","",max_body,(timeout_s*1000) as int) !limit: fail limit !_: fail fetch
  200<=r.status<300 else fetch
  out=str.buf_with_cap(r.body_len); out.push(r.body()); out
-
-_https(address str,max_body,timeout_s uint) str.Buf!io|fetch|limit uses net io alloc:
- path=fs.temp_file_path("qq-https-")?
- file=fs.create_excl(path.as_str()) !_: fail io
- file.close(); defer _=fs.remove(path.as_str())
- cap=max_body; cap min=0x7fff_ffff_ffff_ffff; cap max=1; size=f"{cap}"; secs=f"{timeout_s}"
- cmd str[17]=["curl","-q","-fsSLg","--proto","=https","--proto-redir","=https","--max-redirs","8","--max-time",secs.as_str(),"--max-filesize",size.as_str(),"-o",path.as_str(),"--",address]
- rc=os.exec(cmd[..]); if rc==63: fail limit
- rc==0 else fetch
- fs.size(path.as_str())?<=max_body else limit
- b=fs.read_buf(path.as_str()) !_: fail io
- b.len<=max_body else limit; b
 
 test "get_url rejects invalid addresses or deadlines before I/O":
  for s in ["","file:///tmp/data","https://user@host/","http://host/\r\n","ftp://h/"]:
@@ -332,36 +297,43 @@ _resp_prefix(status uint,extra_hdrs,body str) str.Buf!badhttp uses alloc:
  if ehk==0||status<100||status>599||(chunk&&_no_body_st(status))||((chunk||_no_body_st(status))&&body.len>0): fail badhttp
  inline_len=if body.len<=_INLINE: body.len else: 0
  b=str.buf_with_cap((if extra_hdrs.len>4096: 128 else: 96+extra_hdrs.len)+inline_len)
- b.push("HTTP/1.1 "); b.push_u64(status); b.push_byte(' '); b.push(status_text(status)); b.push("\r\n"); _push_extra(&b,extra_hdrs)
+ b.push("HTTP/1.1 "); b.push_u64(status); b.push_byte(' '); b.push(status_text(status)); b.push("\r\n"); http_wire.push_extra(&b,extra_hdrs)
  if !chunk&&!_no_body_st(status) { b.push("Content-Length: "); b.push_u64(body.len); b.push("\r\n") }
  b.push("Connection: close\r\n\r\n"); if inline_len>0 { b.push(body) }; b
-/// Reads and parses a single HTTP/1.1 request (including chunked bodies) from `c`.
-read_req(c *net.TcpStream,max_body uint) Req!net|badhttp|limit uses alloc io:
+_read_req_deadline(c *net.TcpStream,max_body,dl uint) Req!net|badhttp|limit uses alloc io net:
  raw=str.buf_new(); hs=vec.with_cap<Header>(4); st=_rstate_new(max_body,true); h=_Head{}; rc=_MORE; tmp byte[2048]
- while rc==_MORE: rc=_read_chunk_into(c,&st,&raw,tmp[..],max_body,true,false,&hs,&h)
+ while rc==_MORE: rc=_read_step_dl(c,&st,&raw,tmp[..],max_body,true,false,&hs,&h,dl)
  rc==_OK else { if rc==_ELIMIT: fail limit elif rc==_ENET: fail net else: fail badhttp }
  _=_finish(&raw,h,max_body,true,false)?
  _request(raw,hs,h)
+/// Reads one request under the default 30-second total header-and-body deadline.
+read_req(c *net.TcpStream,max_body uint) Req!net|badhttp|limit uses alloc io net: _read_req_deadline(c,max_body,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Reads one request within a total header-and-body deadline. A timeout closes `c`.
+read_req_timeout(c *net.TcpStream,max_body uint,timeout_ms int) Req!net|badhttp|limit uses alloc io net: _read_req_deadline(c,max_body,net.deadline_after(timeout_ms)?)?
+_write_resp_ex_deadline(c *net.TcpStream,status uint,extra_hdrs,body str,dl uint)!net uses alloc io net:
+ b=_resp_prefix(status,extra_hdrs,body) !badhttp: fail net
+ _=c.write_str_deadline(b.as_str(),dl)?
+ if body.len>_INLINE: _=c.write_str_deadline(body,dl)?
 /// Writes a response. For chunked transfer, pass an empty body and use `write_chunk` / `write_chunk_end`.
-write_resp_ex(c *net.TcpStream,status uint,extra_hdrs,body str)!net uses alloc io { b=_resp_prefix(status,extra_hdrs,body) !badhttp: fail net; _=c.write_str(b.as_str())?; if body.len>_INLINE: _=c.write_str(body)? }
-/// Writes an HTTP/1.1 response with `Content-Type` and `Content-Length`.
-write_resp(c *net.TcpStream,status uint,ct str,body str)!net uses alloc io:
+write_resp_ex(c *net.TcpStream,status uint,extra_hdrs,body str)!net uses alloc io net: _write_resp_ex_deadline(c,status,extra_hdrs,body,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one response within a total header-and-body deadline. A timeout closes `c`.
+write_resp_ex_timeout(c *net.TcpStream,status uint,extra_hdrs,body str,timeout_ms int)!net uses alloc io net: _write_resp_ex_deadline(c,status,extra_hdrs,body,net.deadline_after(timeout_ms)?)?
+_write_resp_deadline(c *net.TcpStream,status uint,ct str,body str,dl uint)!net uses alloc io net:
  if status<100||status>599||!http_wire.clean(ct,false)||(_no_body_st(status)&&body.len>0): fail net
- if body.len<=1792&&ct.len<=128:
-  sbuf byte[2048]
-  o=if status==200: _put(sbuf[..],0,"HTTP/1.1 200 OK\r\n") else { o0=_put(sbuf[..],0,"HTTP/1.1 "); o0=_put_u64(sbuf[..],o0,status); o0=_put(sbuf[..],o0," "); o0=_put(sbuf[..],o0,status_text(status)); _put(sbuf[..],o0,"\r\n") }
-  if ct.len>0 { o=_put(sbuf[..],o,"Content-Type: "); o=_put(sbuf[..],o,ct); o=_put(sbuf[..],o,"\r\n") }
-  if !_no_body_st(status) { o=_put(sbuf[..],o,"Content-Length: "); o=_put_u64(sbuf[..],o,body.len); o=_put(sbuf[..],o,"\r\n") }
-  o=_put(sbuf[..],o,"Connection: close\r\n\r\n"); if body.len>0 { o=_put(sbuf[..],o,body) }
-  _=c.write_str(sbuf[..o] as str)?; return
- hb=_ct_hdr(ct) !badhttp { fail net }; write_resp_ex(c,status,hb.as_str(),body)?
-/// Writes one non-empty RFC 9112 chunk (`<hex>\r\n<data>\r\n`); empty `data` is a no-op.
-write_chunk(c *net.TcpStream,data str)!net uses alloc io:
- if data.len==0: return
- if data.len>65536 { b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n"); _=c.write_str(b.as_str())?; _=c.write_str(data)?; _=c.write_str("\r\n")?; return }
- b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n"); b.push(data); b.push("\r\n"); _=c.write_str(b.as_str())?
+ if body.len<=1792&&ct.len<=128 { http_wire.write_resp_small(c,status,status_text(status),ct,body,_no_body_st(status),dl)?; return }
+ hb=http_wire.ct_hdr(ct) !badhttp { fail net }; _write_resp_ex_deadline(c,status,hb.as_str(),body,dl)?
+/// Writes an HTTP/1.1 response with `Content-Type` and `Content-Length`.
+write_resp(c *net.TcpStream,status uint,ct str,body str)!net uses alloc io net: _write_resp_deadline(c,status,ct,body,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one response within a total header-and-body deadline. A timeout closes `c`.
+write_resp_timeout(c *net.TcpStream,status uint,ct str,body str,timeout_ms int)!net uses alloc io net: _write_resp_deadline(c,status,ct,body,net.deadline_after(timeout_ms)?)?
+/// Writes one non-empty RFC 9112 chunk (`<hex>\r\n<data>\r\n`). Empty `data` is a no-op.
+write_chunk(c *net.TcpStream,data str)!net uses alloc io net: http_wire.write_chunk_deadline(c,data,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one chunk within a total framing-and-data deadline. A timeout closes `c`.
+write_chunk_timeout(c *net.TcpStream,data str,timeout_ms int)!net uses alloc io net: http_wire.write_chunk_deadline(c,data,net.deadline_after(timeout_ms)?)?
 /// Writes the terminating zero-length RFC 9112 chunk (`0\r\n\r\n`).
-write_chunk_end(c *net.TcpStream)!net uses alloc io: _=c.write_str("0\r\n\r\n")?
+write_chunk_end(c *net.TcpStream)!net uses alloc io net: _=c.write_str_timeout("0\r\n\r\n",net.DEFAULT_IO_TIMEOUT_MS)?
+/// Writes the terminating chunk within `timeout_ms`. A timeout closes `c`.
+write_chunk_end_timeout(c *net.TcpStream,timeout_ms int)!net uses alloc io net: _=c.write_str_timeout("0\r\n\r\n",timeout_ms)?
 /// Opens a TCP listener for HTTP, letting the OS pick the port when `port` is zero.
 serve_listen(host str,port uint) Server!net uses net: Server{ln=net.listen(host,port)?}
 /// Returns the bound port, including one chosen by the OS.
@@ -371,35 +343,61 @@ Server.accept() net.TcpStream!net uses net: ln.accept()?
 /// Closes the listener and leaves accepted streams open.
 Server.close() uses io: ln.close()
 // Zero-trust Post-Quantum HTTPS (HTTP/1.1 over `std/tls_net.TlsStream`).
-_read_tls(ts *tls_net.TlsStream,max_body uint,is_req,is_head bool,raw *str.Buf)!TlsHttpErr uses io alloc:
+_read_tls_deadline(ts *tls_net.TlsStream,max_body uint,is_req,is_head bool,raw *str.Buf,hdr_dl,tot_dl uint)!TlsHttpErr uses io alloc net:
  st=_rstate_new(max_body,is_head||is_req)
  while raw.len<st.need:
-  prev=raw.len; n=ts.read_record(raw)?; if n==0 { if st.close_delim: return; fail badhttp }
+  phase_dl=if !st.got_hdr&&hdr_dl<tot_dl: hdr_dl else: tot_dl
+  idle_dl=net.deadline_after(tls_net.DEFAULT_RECORD_TIMEOUT_MS)?
+  dl=if idle_dl<phase_dl: idle_dl else: phase_dl
+  prev=raw.len; n=ts.read_record_deadline(raw,dl)?; if n==0 { if st.close_delim: return; fail badhttp }
   rc=_rstate_step(&st,raw,prev,max_body,is_req,is_head)
   if rc==_OK: return
   if rc!=_MORE { if rc==_ELIMIT: fail limit else: fail badhttp }
  fail badhttp
-
-_send_tls_raw(ts *tls_net.TlsStream,req_wire str,is_head bool,max_body uint) Resp!TlsHttpErr uses io alloc { ts.write_all(req_wire)?; raw=str.buf_new(); _read_tls(ts,max_body,false,is_head,&raw)?; _parse_resp_impl(raw,max_body,is_head)? }
-/// Sends an HTTP/1.1 request over an encrypted `TlsStream` (honoring `raw_order` custom header order; supports CL, chunked, and `close_notify` EOF).
-send_tls(ts *tls_net.TlsStream,method,host str,port uint,path,hdrs,body str,max_body uint,raw_order bool = false) Resp!TlsHttpErr uses io alloc { rb=_build_req(method,host,port,path,hdrs,body,raw_order,443)?; _send_tls_raw(ts,rb.as_str(),method=="HEAD",max_body)? }
-/// Post-quantum `X25519MLKEM768` + `Ed25519` + `ChaCha20-Poly1305` HTTPS request over TCP (`sni` defaults to `host`; sends `close_notify`).
-request_pq(method,host str,port uint,path,hdrs,body,server_pk str,max_body uint = 1048576,sni str = "",raw_order bool = false) Resp!TlsDialErr uses net io alloc { rb=_build_req(method,host,port,path,hdrs,body,raw_order,443)?; ts=tls_net.dial_pq(host,port,server_pk,if sni.len>0: sni else: host)?; r=_send_tls_raw(&ts,rb.as_str(),method=="HEAD",max_body)?; ts.shutdown(); r }
-/// 1-line post-quantum `X25519MLKEM768` + `Ed25519` HTTPS GET over TCP (`sni` defaults to `host`; sends `close_notify`).
+_send_tls_raw_deadline(ts *tls_net.TlsStream,req_wire str,is_head bool,max_body,hdr_dl,tot_dl uint) Resp!TlsHttpErr uses io alloc net { ts.write_all_deadline(req_wire,tot_dl)?; raw=str.buf_new(); _read_tls_deadline(ts,max_body,false,is_head,&raw,hdr_dl,tot_dl)?; _parse_resp_impl(raw,max_body,is_head)? }
+/// Sends an HTTP/1.1 request over TLS with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
+send_tls(ts *tls_net.TlsStream,method,host str,port uint,path,hdrs,body str,max_body uint,raw_order bool = false) Resp!TlsHttpErr uses io alloc net { rb=_build_req(method,host,port,path,hdrs,body,raw_order,443)?; _send_tls_raw_deadline(ts,rb.as_str(),method=="HEAD",max_body,net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?,net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)? }
+/// Sends and reads one TLS HTTP exchange within total `timeout_ms` (and optional tighter `header_timeout_ms`).
+send_tls_timeout(ts *tls_net.TlsStream,method,host str,port uint,path,hdrs,body str,max_body uint,timeout_ms int,raw_order bool = false,header_timeout_ms ?int = none) Resp!TlsHttpErr uses io alloc net { rb=_build_req(method,host,port,path,hdrs,body,raw_order,443)?; tot=net.deadline_after(timeout_ms)?; hdr=if h=header_timeout_ms: net.deadline_after(h)? else: tot; _send_tls_raw_deadline(ts,rb.as_str(),method=="HEAD",max_body,hdr,tot)? }
+_request_pq_deadline(method,host str,port uint,path,hdrs,body,server_pk str,max_body uint,sni str,raw_order bool,hdr_dl,tot_dl uint) Resp!TlsDialErr uses net io alloc:
+ rb=_build_req(method,host,port,path,hdrs,body,raw_order,443)?
+ rm=net.deadline_remaining(tot_dl); if rm==0: fail net
+ ts=tls_net.dial_pq_timeout(host,port,server_pk,if sni.len>0: sni else: host,rm)?
+ r=_send_tls_raw_deadline(&ts,rb.as_str(),method=="HEAD",max_body,hdr_dl,tot_dl)?
+ ts.shutdown_deadline(tot_dl); r
+/// Post-quantum `X25519MLKEM768` + `Ed25519` + `ChaCha20-Poly1305` HTTPS request over TCP. `sni` defaults to `host`. Sends `close_notify`.
+request_pq(method,host str,port uint,path,hdrs,body,server_pk str,max_body uint = 1048576,sni str = "",raw_order bool = false) Resp!TlsDialErr uses net io alloc: _request_pq_deadline(method,host,port,path,hdrs,body,server_pk,max_body,sni,raw_order,net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?,net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
+/// Post-quantum HTTPS request with one total connect, handshake, write, and response deadline.
+request_pq_timeout(method,host str,port uint,path,hdrs,body,server_pk str,max_body uint,sni str,raw_order bool,timeout_ms int) Resp!TlsDialErr uses net io alloc { dl=net.deadline_after(timeout_ms)?; _request_pq_deadline(method,host,port,path,hdrs,body,server_pk,max_body,sni,raw_order,dl,dl)? }
+/// 1-line post-quantum `X25519MLKEM768` + `Ed25519` HTTPS GET over TCP. `sni` defaults to `host`. Sends `close_notify`.
 get_pq(host str,port uint,path,server_pk str,sni str = "",max_body uint = 1048576) Resp!TlsDialErr uses net io alloc: request_pq("GET",host,port,path,"","",server_pk,max_body,sni,false)?
-/// Reads and parses a single HTTP/1.1 request (including chunked bodies) from an encrypted `TlsStream`.
-read_req_tls(ts *tls_net.TlsStream,max_body uint = 65536) Req!TlsHttpErr uses io alloc { raw=str.buf_new(); _read_tls(ts,max_body,true,false,&raw)?; parse_req_buf(raw,max_body)? }
+/// One-line post-quantum HTTPS GET with one total connect, handshake, and exchange deadline.
+get_pq_timeout(host str,port uint,path,server_pk str,timeout_ms int,sni str = "",max_body uint = 1048576) Resp!TlsDialErr uses net io alloc: request_pq_timeout("GET",host,port,path,"","",server_pk,max_body,sni,false,timeout_ms)?
+/// Reads one TLS HTTP request with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
+read_req_tls(ts *tls_net.TlsStream,max_body uint = 65536) Req!TlsHttpErr uses io alloc net { raw=str.buf_new(); _read_tls_deadline(ts,max_body,true,false,&raw,net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?,net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?; parse_req_buf(raw,max_body)? }
+/// Reads one TLS HTTP request within `header_timeout_ms` and optional total `total_timeout_ms` (defaults to `header_timeout_ms`).
+read_req_tls_timeout(ts *tls_net.TlsStream,max_body uint,header_timeout_ms int,total_timeout_ms ?int = none) Req!TlsHttpErr uses io alloc net { hdr=net.deadline_after(header_timeout_ms)?; tot=if t=total_timeout_ms: net.deadline_after(t)? else: hdr; raw=str.buf_new(); _read_tls_deadline(ts,max_body,true,false,&raw,hdr,tot)?; parse_req_buf(raw,max_body)? }
+_write_resp_ex_tls_deadline(ts *tls_net.TlsStream,status uint,extra_hdrs,body str,dl uint)!TlsWriteErr uses io alloc net { b=_resp_prefix(status,extra_hdrs,body)?; ts.write_all_deadline(b.as_str(),dl)?; if body.len>_INLINE: ts.write_all_deadline(body,dl)? }
 /// Writes an HTTP/1.1 response over an encrypted `TlsStream` (for chunked, pass empty `body` + `write_chunk_tls`).
-write_resp_ex_tls(ts *tls_net.TlsStream,status uint,extra_hdrs,body str)!TlsWriteErr uses io alloc { b=_resp_prefix(status,extra_hdrs,body)?; ts.write_all(b.as_str())?; if body.len>_INLINE: ts.write_all(body)? }
+write_resp_ex_tls(ts *tls_net.TlsStream,status uint,extra_hdrs,body str)!TlsWriteErr uses io alloc net: _write_resp_ex_tls_deadline(ts,status,extra_hdrs,body,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one TLS response within a total header-and-body deadline.
+write_resp_ex_tls_timeout(ts *tls_net.TlsStream,status uint,extra_hdrs,body str,timeout_ms int)!TlsWriteErr uses io alloc net: _write_resp_ex_tls_deadline(ts,status,extra_hdrs,body,net.deadline_after(timeout_ms)?)?
 /// Writes an HTTP/1.1 response with `Content-Type` and `Content-Length` over an encrypted `TlsStream`.
-write_resp_tls(ts *tls_net.TlsStream,status uint,ct,body str)!TlsWriteErr uses io alloc { hb=_ct_hdr(ct)?; write_resp_ex_tls(ts,status,hb.as_str(),body)? }
-/// Writes one non-empty RFC 9112 chunk over an encrypted `TlsStream`; empty `data` is a no-op.
-write_chunk_tls(ts *tls_net.TlsStream,data str)!TlsWriteErr uses io alloc:
+write_resp_tls(ts *tls_net.TlsStream,status uint,ct,body str)!TlsWriteErr uses io alloc net { hb=http_wire.ct_hdr(ct)?; write_resp_ex_tls(ts,status,hb.as_str(),body)? }
+/// Writes one typed TLS response within a total header-and-body deadline.
+write_resp_tls_timeout(ts *tls_net.TlsStream,status uint,ct,body str,timeout_ms int)!TlsWriteErr uses io alloc net { hb=http_wire.ct_hdr(ct)?; write_resp_ex_tls_timeout(ts,status,hb.as_str(),body,timeout_ms)? }
+_write_chunk_tls_deadline(ts *tls_net.TlsStream,data str,dl uint)!TlsWriteErr uses io alloc net:
  if data.len==0: return
- if data.len>65536 { b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n"); ts.write_all(b.as_str())?; ts.write_all(data)?; ts.write_all("\r\n")?; return }
- b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n"); b.push(data); b.push("\r\n"); ts.write_all(b.as_str())?
+ if data.len>65536 { b=str.buf_with_cap(24); b.push_hex(data.len); b.push("\r\n"); ts.write_all_deadline(b.as_str(),dl)?; ts.write_all_deadline(data,dl)?; ts.write_all_deadline("\r\n",dl)?; return }
+ b=str.buf_with_cap(data.len+20); b.push_hex(data.len); b.push("\r\n"); b.push(data); b.push("\r\n"); ts.write_all_deadline(b.as_str(),dl)?
+/// Writes one non-empty RFC 9112 chunk over an encrypted `TlsStream`. Empty `data` is a no-op.
+write_chunk_tls(ts *tls_net.TlsStream,data str)!TlsWriteErr uses io alloc net: _write_chunk_tls_deadline(ts,data,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one TLS chunk within a total framing-and-data deadline.
+write_chunk_tls_timeout(ts *tls_net.TlsStream,data str,timeout_ms int)!TlsWriteErr uses io alloc net: _write_chunk_tls_deadline(ts,data,net.deadline_after(timeout_ms)?)?
 /// Writes the terminating zero-length RFC 9112 chunk (`0\r\n\r\n`) over an encrypted `TlsStream`.
-write_chunk_end_tls(ts *tls_net.TlsStream)!TlsWriteErr uses io alloc: ts.write_all("0\r\n\r\n")?
+write_chunk_end_tls(ts *tls_net.TlsStream)!TlsWriteErr uses io alloc net: ts.write_all_timeout("0\r\n\r\n",net.DEFAULT_IO_TIMEOUT_MS)?
+/// Writes the terminating TLS chunk within `timeout_ms`.
+write_chunk_end_tls_timeout(ts *tls_net.TlsStream,timeout_ms int)!TlsWriteErr uses io alloc net: ts.write_all_timeout("0\r\n\r\n",timeout_ms)?
 
 _hdr_csv(rq *Req) str.Buf uses alloc { ob=str.buf_new(); rs=rq.raw.as_str(); for i,h in rq.headers { if i>0 { ob.push_byte(',') }; ob.push(rs[h.name_off..h.name_off+h.name_len]) }; ob }
 
@@ -407,8 +405,8 @@ _srv_fn(arg uint):
  a=arg as *uint; sv=a[0] as *Server
  for _..11:
   c=sv.accept() !_: return
-  rq=read_req(&c,4096) !_: return
-  if rq.method=="GET"&&rq.path=="/hi": write_resp(&c,200,"text/plain","pong") !_: {}
+  rq=read_req_timeout(&c,4096,5000) !_: return
+  if rq.method=="GET"&&rq.path=="/hi": write_resp_timeout(&c,200,"text/plain","pong",5000) !_: {}
   elif rq.method=="HEAD"&&rq.path=="/hi": write_resp_ex(&c,200,"X-Head: 1\r\n","") !_: {}
   elif rq.method=="POST"&&rq.path=="/echo": write_resp(&c,201,"application/json",rq.body()) !_: {}
   elif rq.method=="GET"&&rq.path=="/ch" { write_resp_ex(&c,200,"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n","") !_: {}; write_chunk(&c,"hel") !_: {}; write_chunk(&c,"") !_: {}; write_chunk(&c,"lo") !_: {}; write_chunk_end(&c) !_: {} }
@@ -450,7 +448,7 @@ test "http parser, chunked TE, security, and loopback":
  for bq in ["GET / HTTP/1.1\r\n\r\n","GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n","GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n","GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n","POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiX"]: assert(_req_buf_err(bq,64)==_EBAD)
  for br in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiX","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nJUNK","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n","HTTP/1.1 200 O\x01K\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi","HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n"]: assert(_resp_err(br,64)==_EBAD)
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
- hb=str.buf_new(); _push_host(&hb,"::1",8080); _push_host(&hb,"[::1]",80); _push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
+ hb=str.buf_new(); http_wire.push_host(&hb,"::1",8080); http_wire.push_host(&hb,"[::1]",80); http_wire.push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
  nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
  assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0)
  assert(_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD)
@@ -479,9 +477,9 @@ _pq_pair(sv *Server,port uint,seed,pk str) (tls_net.TlsStream,tls_net.TlsStream)
 test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badcert)":
  sv=serve_listen("127.0.0.1",0)?; port=sv.port()?
  seed byte[32]; pk byte[32]; ed25519.keygen(seed[..],pk[..])?; sd=seed[..] as str; pks=pk[..] as str
- cli1,srv1=_pq_pair(&sv,port,sd,pks)?; write_resp_tls(&srv1,200,"text/plain","pq-ok")?
- r1=send_tls(&cli1,"POST","pq.local",port,"/ord","X-First: 1\r\nHost: pq.local\r\nX-Second: 2\r\n","hi",1024,true)?
- rq1=read_req_tls(&srv1,1024)?; oc=_hdr_csv(&rq1)
+ cli1,srv1=_pq_pair(&sv,port,sd,pks)?; write_resp_tls_timeout(&srv1,200,"text/plain","pq-ok",5000)?
+ r1=send_tls_timeout(&cli1,"POST","pq.local",port,"/ord","X-First: 1\r\nHost: pq.local\r\nX-Second: 2\r\n","hi",1024,5000,true,2000)?
+ rq1=read_req_tls_timeout(&srv1,1024,2000,5000)?; oc=_hdr_csv(&rq1)
  assert(r1.status==200&&r1.body()=="pq-ok"&&(r1.header("content-type") ?? "")=="text/plain"&&rq1.method=="POST"&&rq1.path=="/ord"&&rq1.body()=="hi"&&oc.as_str()=="X-First,Host,X-Second,Connection,Content-Length")
  cli1.shutdown(); srv1.shutdown()
  cli2,srv2=_pq_pair(&sv,port,sd,pks)?
@@ -497,4 +495,5 @@ test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badc
  got_bc=false
  _=tls_net.client_finish(c4,&ch4,bad_pk[..] as str) catch { badcert: { got_bc=true; tls_net.TlsStream{conn=net.TcpStream{fd=-1} closed=true} } _: tls_net.TlsStream{conn=net.TcpStream{fd=-1} closed=true} }
  got_bh=false; _=get_pq("127.0.0.1",port,"/bad\r\npath",pks) !badhttp { got_bh=true; Resp{} } !_ { Resp{} }
- assert(got_bc&&got_bh)
+ cli5,srv5=_pq_pair(&sv,port,sd,pks)?; cli5.write_all("GET / HTTP/1.1\r\nHost: pq.local\r\n")?
+ got_to=false; _=read_req_tls_timeout(&srv5,1024,20,5000) !net { got_to=true; Req{} } !_ { Req{} }; assert(got_bc&&got_bh&&got_to)

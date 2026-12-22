@@ -66,14 +66,12 @@ direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
    return acc
   if rk == RK_BUILTIN && (cei.r1 == BI_CAST || cei.r1 == BI_LOAD) && ex.ival > 0:
    return direct_mask_ext(fl, ctx.cargs[ex.d].val, wrap, d + 1)
-  if rk == RK_FN && (wrap || sm.is_ptr(ei.ty)):
-   return _call_dm(fl, id, NO, cei.r1, ex, wrap, d + 1)
-  if rk == RK_LOCAL && (wrap || sm.is_ptr(ei.ty)):
-   fid=closure.exact_callee(sm,ex.a,ex.ival)
+  if (rk in RK_FN,RK_METHOD,RK_LOCAL,RK_FIELD) && (wrap || sm.is_ptr(ei.ty)):
+   if rk == RK_METHOD:
+    rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
+    return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
+   fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
    if fid!=NO: return _call_dm(fl,id,NO,fid,ex,wrap,d+1)
-  if rk == RK_METHOD && (wrap || sm.is_ptr(ei.ty)):
-   rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
-   return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
  0
 
 _struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem:
@@ -100,22 +98,18 @@ compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
  ni = sm.ifaces.len
  if ni == 0: return
  cnt = vec.zeros<uint>(ni)
- seen = map.u64_new()
- for vi..sm.iimpls.len:
-  imp = sm.iimpls[vi]; k = (imp.iid << 32) | imp.sid
-  if set_has_add(&seen, k):
-   cnt[imp.iid] = cnt[imp.iid] + 1; ms = sm.ifaces[imp.iid].im_s
-   for mi..imp.fids_n: _iface_target(sum,ms+mi,sm.tids[imp.fids_s+mi])
+ for imp in sm.iimpls:
+  cnt[imp.iid]++; ms = sm.ifaces[imp.iid].im_s
+  for mi..imp.fids_n: _iface_target(sum,ms+mi,sm.tids[imp.fids_s+mi])
  tmp = vec.new<uint>()
  for iid..ni:
   ms = sm.ifaces[iid].im_s
   for sid..sm.structs.len:
-   k = (iid << 32) | sid
-   if seen.has(k): continue
+   if sm.iimpl_map.has((iid << 32) | sid): continue
    if _struct_impls_iface(sm, sid, iid, &tmp):
-    seen.set(k, 1); cnt[iid] = cnt[iid] + 1
+    cnt[iid]++
     for mi..tmp.len: _iface_target(sum,ms+mi,tmp[mi])
- tmp.close(); seen.close(); top = ~0
+ tmp.close(); top = ~0
  for iid..ni:
   if cnt[iid] == 0:
    ii = sm.ifaces[iid]
@@ -123,7 +117,7 @@ compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
     m = sm.imethods[ii.im_s + mi]
     sum.iface_cl[ii.im_s + mi] = top
     sum.indirect.include(ii.im_s+mi,&sum.stores,NO,0)
-    sum.iface_sg[ii.im_s + mi] = if (m.eff & EFF_MEM) != 0: top else: 0
+    sum.iface_sg[ii.im_s + mi] = if (m.eff & (EFF_MEM | EFF_STATE)) != 0: top else: 0
  cnt.close()
 
 struct FnPtrCache: fp_tys, taken, clos Vec<uint>, in_fp Vec<byte>
@@ -222,7 +216,7 @@ ty_has_mut_owning_ptr0(sm *Sema, sum *safety_sum.SafetySum, ty uint) bool uses a
 has_ext_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || has_u(seen, ty): return false
  seen.push(ty); t = sm.tys[ty]; k = t.kind
- if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): return true
+ if ((k in K_PTR,K_SLICE) && (!t.flag || safety_flags.has_interior_mut(sm, t.a))) || (k in K_IFACE,K_BYTES,K_CLOSURE): return true
  if k == K_OPT || k == K_ARRAY: return has_ext_mut_ptr(sm, t.a, seen)
  if k == K_STRUCT:
   vb = sm.vec_buf_elem(ty)
@@ -230,7 +224,14 @@ has_ext_mut_ptr(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
   ce = chan_elem_ty(sm, ty)
   if ce != NO: return has_ext_mut_ptr(sm, ce, seen)
   si = sm.structs[t.a]
-  if is_map_mod(sm.ctx, si.module) && (si.name == "StrMap" || si.name == "U64Map"): return false
+  if is_map_mod(sm.ctx, si.module):
+   if si.name == "StrMap" || si.name == "U64Map": return false
+   if si.is_mono && si.orig_name == "Map":
+    for i..si.orig_n { if has_ext_mut_ptr(sm, sm.tids[si.orig_s + i], seen) { return true } }
+    return false
+  if si.is_mono && ((si.orig_name == "VecIntoIter" && std_short_name(sm.ctx, si.module) == "vec") || (si.orig_name == "MapIntoIter" && std_short_name(sm.ctx, si.module) == "map_iter")):
+   for i..si.orig_n { if has_ext_mut_ptr(sm, sm.tids[si.orig_s + i], seen) { return true } }
+   return false
   for i..si.f_n { if has_ext_mut_ptr(sm, sm.sfields[si.f_s + i].ty, seen) { return true } }
   return false
  if k == K_ENUM:
@@ -252,9 +253,11 @@ is_cap_vid(sc *SCtx, vid uint) bool:
  cn = sc.sm.fns[sc.fid].cap_n
  cn > 0 && vid < sc.nloc && vid >= sc.nloc - cn
 
-_receiver_effect(sc *SCtx,fid uint,returns bool) bool:
+_receiver_effect(sc *SCtx,fid uint,returns bool) bool uses alloc:
  if returns: return ((sc.sum.ret_b[fid]|sc.sum.ret_a[fid])&1)!=0
  if sc.sum.mut_self[fid]!=0||sc.sum.mutates_slot(fid,0)||sc.sum.closes_slot(fid,0)||sc.sum.stores_to_global(fid,0): return true
+ cet = safety_flags.cell_method_elem(sc.sm, fid, "Cell", "swap")
+ if cet != NO && !contains_mut_ptr0(sc.sm, cet): return false
  if sc.sum.stores.has(fid):
   for d in 1..sc.sum.stores.spans[fid].n: if sc.sum.stores_into(fid,d,0): return true
  false

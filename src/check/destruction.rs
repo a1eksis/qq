@@ -79,6 +79,7 @@ impl Checker<'_> {
         if self.explicit_close(ty) { return true; }
         match *self.types.get(ty) {
             Ty::Array { inner, len: 1.. } => self.zero_closes(inner, seen),
+            Ty::Struct(s) if super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), s) => false,
             Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().any(|f| self.zero_closes(f.ty, seen)),
             Ty::Enum(e) => self.types.enums[e.0 as usize].variants.first()
                 .is_some_and(|v| v.fields.iter().any(|(_, t, _)| self.zero_closes(*t, seen))),
@@ -94,6 +95,7 @@ impl Checker<'_> {
 
     fn inline_children(&self, ty: TyId) -> Vec<TyId> {
         match *self.types.get(ty) {
+            Ty::Struct(s) if super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), s) => Vec::new(),
             Ty::Struct(s) => self.types.structs[s.0 as usize].fields.iter().map(|f| f.ty).collect(),
             Ty::Enum(e) => self.types.enums[e.0 as usize].variants.iter()
                 .flat_map(|v| v.fields.iter().map(|f| f.1)).collect(),
@@ -185,7 +187,7 @@ impl Checker<'_> {
         self.dirty.push(false);
         self.callers.push(Vec::new());
         for &callee in calls { self.link_caller(id, callee); }
-        self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, super::effects::EdgeKind::Drop)).collect());
+        self.eff_callees.push(calls.iter().map(|f| (f.0 as usize, false, super::effects::EdgeKind::TypeDependent)).collect());
         self.drops.helpers.insert(id, ty);
         id
     }
@@ -218,9 +220,12 @@ impl Checker<'_> {
         let f = &self.fns[func.0 as usize];
         if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
             || !self.receiver_stores_static(arena, sum, func, call)
-            || matches!(self.expr_res.get(&recv), Some(ExprRes::FStr { pending: true, .. }))
             || !self.fresh_base(arena, recv, self.scalar_storage(recv)) {
             return false;
+        }
+        if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {
+            if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; return true; }
+            if *mode != FStrMode::Owned { return true; }
         }
         self.drop_temp(arena, sc, recv, sc.in_trust, super::implicit::Temp::Pending);
         true
@@ -237,8 +242,9 @@ impl Checker<'_> {
                 borrowed = true;
                 let slot = 1 + self.call_arg_order.get(&id).and_then(|o| o.get(i)).copied().unwrap_or(i);
                 reject |= sum.closes_slot(func, slot) || sum.mutates_slot(func, slot) || sum.stores_to_global(func, slot);
-                if !matches!(self.expr_res.get(&src), Some(ExprRes::FStr { pending: true, .. })) {
-                    self.drop_temp(arena, sc, src, sc.in_trust, super::implicit::Temp::Pending);
+                if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&src) {
+                    if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; }
+                    else if *mode == FStrMode::Owned { self.drop_temp(arena, sc, src, sc.in_trust, super::implicit::Temp::Pending); }
                 }
             } else { reject |= sum.is_owning_expr(&self.types, &self.expr_ty, arg.value); }
         }
@@ -331,16 +337,24 @@ impl Checker<'_> {
             None
         };
         let named = self.named_with_base(target, sc);
+        // The caller owns the environment. Only its invoke method may assume
+        // a direct capture starts live, without registering a drop for self.
+        let capture = matches!(self.expr_res.get(&target), Some(&ExprRes::SelfField(s, _))
+            if self.types.owned_invoke(s) == Some(caller));
+        let root = if capture {
+            let Some(v) = sc.self_vid else { return unknown(self, sc) };
+            if st.is_path_closed(v, "") || st.is_path_deferred(v, "") || st.moved.contains(&v)
+                || st.freed.contains(&v) || st.invalidated.contains_key(&v) { return unknown(self, sc); }
+            Some(v)
+        } else { self.projected_root(arena, target, sc) };
         // A use binding has no per-field flag. An exact prior close still proves the field empty.
-        let Some(v) = self.projected_root(arena, target, sc).filter(|v| !reinit || !st.raii.contains(v)) else {
+        let Some(v) = root.filter(|v| !reinit || !st.raii.contains(v)) else {
             let direct = matches!(self.expr_res.get(&target), Some(ExprRes::SelfField(..)))
                 || named.is_some()
                 || matches!(arena.get_expr(target).0, Expr::Field { base, .. }
                     if matches!(arena.get_expr(*base).0, Expr::Ident(_)) && !matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))));
             if direct && !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, target, sc)
-                && !path.is_empty() && st.closed_paths.get(&(v, path)) == Some(&false) {
-                return None;
-            }
+                && !path.is_empty() && st.closed_paths.get(&(v, path)) == Some(&false) { return None; }
             return unknown(self, sc);
         };
         let parent = sc.auto.ids.get(&v).copied();
@@ -373,7 +387,7 @@ impl Checker<'_> {
             self.emit_e123(sc, target, span, "cannot replace zero-sized owning storage through an address".into());
             return None;
         }
-        if reinit || (!st.raii.contains(&v) && st.live.get(&v) != Some(&LIVE))
+        if reinit || (!capture && !st.raii.contains(&v) && st.live.get(&v) != Some(&LIVE))
             || (st.closed_paths.keys().any(|(root, _)| *root == v)
                 && !self.extract_var_path(arena, target, sc).is_some_and(|(root, p)|
                     root == v && !p.is_empty() && !st.is_path_closed(v, &p))) {
@@ -390,7 +404,7 @@ impl Checker<'_> {
     // A move can occur without a generated helper. Follow inline storage in the type.
     // A nested explicit hook may read its entire receiver.
     fn drops_path(&self, mut ty: TyId, mut path: &str) -> bool {
-        if self.explicit_close(ty) { return false; }
+        if self.explicit_close(ty) { return true; }
         loop {
             if matches!(self.types.get(ty), Ty::Ptr { .. } | Ty::Slice { .. }) { return false; }
             if path.is_empty() { return true; }
@@ -461,26 +475,17 @@ impl Checker<'_> {
     pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
         if self.close_captured_owner(sc, vid, call_id, span) { return; }
         let nm = sc.name_of(vid).to_string();
-        if sc.cap_vids.contains(&vid) {
-            self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure"));
-            return;
-        }
+        if sc.cap_vids.contains(&vid) { self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure")); return; }
         if st.moved.contains(&vid) { self.emit_e123(sc, call_id, span, format!("use of moved owning value '{nm}'")); }
         else if path.is_empty() && st.raii.contains(&vid) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} 'use' variable '{nm}' (closed automatically at scope exit)")); }
         else if st.is_path_deferred(vid, path) { self.emit_e123(sc, call_id, span, format!("cannot manually {kind} '{nm}{path}' (already scheduled in 'defer')")); }
-        else if self.already_closed(call_id, vid, path, st, kind) {
-            self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'"));
-        }
+        else if self.already_closed(call_id, vid, path, st, kind) { self.emit_e123(sc, call_id, span, format!("double-{kind} of already-closed '{nm}{path}'")); }
         if path.is_empty() {
-            if sc.auto.conditional && st.live.contains_key(&vid) {
-                self.emit_e123(sc, call_id, span, format!("helper may leave '{nm}' only conditionally closed"));
-            }
+            if sc.auto.conditional && st.live.contains_key(&vid) { self.emit_e123(sc, call_id, span, format!("helper may leave '{nm}' only conditionally closed")); }
             self.drops.implicit.disarm(sc, st, vid, call_id);
         } else { self.close_field(sc, vid, path, call_id, span); }
         st.mark_path_closed(vid, path);
-        if sc.auto.conditional && !path.is_empty() {
-            st.closed_paths.insert((vid, path.to_string()), true);
-        }
+        if sc.auto.conditional && !path.is_empty() { st.closed_paths.insert((vid, path.to_string()), true); }
         if path.is_empty() && matches!(kind, "free" | "realloc") { st.freed.insert(vid); }
         self.invalidate_owner(sc, st, vid, skip, key, span);
         self.invalidate_arena_owner(st, vid, None, Some(span));

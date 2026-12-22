@@ -15,6 +15,7 @@ mod fx;
 mod imports;
 pub(crate) mod implicit;
 mod infer;
+mod iter_desugar;
 mod lambda;
 mod layout;
 mod locals;
@@ -72,6 +73,9 @@ pub enum Builtin {
     Rt(RuntimeFn),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FStrMode { Owned, ArgGuard, ViewHeap, ViewStack }
+
 #[derive(Debug, Clone)]
 pub enum ExprRes {
     Local(String),
@@ -97,7 +101,7 @@ pub enum ExprRes {
     SlicePtr,
     None,
     OptTry,
-    FStr { buf_new: FnId, parts: Vec<FnId>, close_fn: Option<FnId>, pending: bool },
+    FStr { buf_new: FnId, parts: Vec<FnId>, close_fn: Option<FnId>, mode: FStrMode },
     PushFStr {
         recv: Option<ExprId>,
         push_fn: FnId,

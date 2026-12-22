@@ -189,14 +189,18 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
    push_arg_borrows(sc,grp,base,em,st,to_mut)
    return
  if k == EK_FIELD && ex.s.len == 3 && ex.s == "ptr":
-  ea = ex.a; brk = sm.einfo[ea].rk
-  if brk == RK_SELF_FIELD || brk == RK_GLOBAL:
-   bt = sm.einfo[ea].ty
-   if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO { push_keys(sc, grp, ea, em, st, to_mut); return }
+  ea=ex.a; brk=sm.einfo[ea].rk; bt=sm.einfo[ea].ty
+  direct=(brk in RK_SELF_FIELD,RK_GLOBAL) && (sm.tys[bt].kind==K_ARRAY || sm.vec_buf_elem(bt)!=NO)
+  fixed=rk==RK_SLICE_PTR && r1!=0 && brk!=RK_LOCAL && !safety_util.is_escape_ty0(sm,bt) && safety_store.inline_local(sm,ea)!=NO
+  if direct || fixed { push_keys(sc,grp,ea,em,st,to_mut); return }
  if k == EK_CAST { eb = ex.b; push_arg_borrows(sc, grp, eb, em, st, to_mut); return }
  if k == EK_STRUCT:
   eb=ex.b; ec=ex.c
-  for i..ec: safety_projection.push_elem(sc,grp,ctx.lfields[eb+i].val,em,st,to_mut,safety_projection.literal_type(sm,arg,i))
+  share=em && !to_mut && sm.einfo[arg].iface_impl==NO && sc.sum.is_move_expr(sm,arg) && safety_split.stored_record(sc,ty)
+  for i..ec:
+   v=ctx.lfields[eb+i].val
+   outer=em && !(share && sm.einfo[v].rk==RK_LOCAL && sm.einfo[v].ty==T_STR)
+   safety_projection.push_elem(sc,grp,v,outer,st,to_mut,safety_projection.literal_type(sm,arg,i))
   return
  if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { safety_projection.push_elem(sc, grp, ctx.ids[ea + i], em, st, to_mut) }; return }
  if k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
@@ -381,7 +385,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
     if uv != NO && (seen_v & (1 << uv)) == 0: seen_v |= 1 << uv else: all_u = false
    if !any_m:
     pi = safety_util.arg_to_param(sm, id, ai)
-    if _arg_can_mut(sm, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)): any_m = true
+    if _arg_can_mut(sm, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_move_expr(sm, av)): any_m = true
    if ne >= 2 && any_m && !all_u: break
   if ne <= 1 || !any_m || all_u: return
  elif rk == RK_IFACE_CALL || rk == RK_EXTERN || (cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE)):
@@ -412,7 +416,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    _push_arena_own(sc, g, rv, st)
   elif sc.self_vid != NO: sc.al_grps.push(PlaceBorrow{grp=g rk=sc.self_vid pid=0 is_mut=mutable})
   g++
- known=(rk in RK_FN,RK_METHOD) || (rk==RK_LOCAL && closure.exact_callee(sm,ea,eival)!=NO)
+ known=(rk in RK_FN,RK_METHOD) || closure.exact_callee(sm,ea,eival)!=NO
  for ai..eival:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
@@ -420,7 +424,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   dst=if safety_projection.named_array(sm,av): param_type(sm,ea,pi) else: NO
   if dst!=NO: safety_projection.push_elem(sc,g,av,false,st,false,dst)
   else:
-   exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_owning_expr(sm, av)
+   exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_move_expr(sm, av)
    begin=sc.al_grps.len
    push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
    if exclusive && known: safety_pointer.read_payloads(sc,st,av,begin)

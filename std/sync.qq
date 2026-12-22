@@ -1,6 +1,6 @@
 /// Atomics, locks, condvar, sync primitives, MPMC `Chan<T>`, threads, and `Pool`.
 
-import std/vec; import std/sync_pool
+import std/vec; import std/sync_pool; import std/mem
 
 const _CLOSED_BIT=0x8000_0000_0000_0000
 const _NO_MASK=0xffff_ffff_ffff_ffff
@@ -158,7 +158,7 @@ Thread.join() int uses sync { trust { th=atomic_xchg(&h,0); if th==0: 0 else: th
 /// Joins the thread and discards the status. Scope exit calls this automatically.
 Thread.close() uses sync: _=join()
 
-struct _CSlot<T>: seq Atomic, val T
+struct _CSlot<T>: seq Atomic, val mem.Uninit<T>
 
 struct Chan<T>:
  slots *_CSlot<T>
@@ -242,7 +242,7 @@ Chan<T>._send(val T,blk bool) bool uses sync:
    if dif==0:
     old=tail.cas(pos,pos+1)
     if old==pos:
-     sl.val=val
+     sl.val.write(val)
      sl.seq.store(want+1)
      if _aload(&wait_empty)>0: _wake_r()
      return true
@@ -261,7 +261,7 @@ Chan<T>._recv(blk bool) ?T uses sync:
    if dif==0:
     old=head.cas(pos,pos+1)
     if old==pos:
-     val T; memcpy(&val,&sl.val,T.size)
+     val=sl.val.take()
      sl.seq.store((pos+cap)<<1)
      if _aload(&wait_full)>0: _wake_s()
      return val
@@ -291,6 +291,8 @@ Chan<T>._mark_closed() uses sync:
 /// Stops sends and wakes waiters. Receivers can still drain queued values.
 Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock() }
 
+_drop_slot<T>(sl *_CSlot<T>): drop_val(trust { sl.val.as_ptr() })
+
 /// Drops unread values and frees storage. Call after other channel users finish.
 Chan<T>.close() uses alloc sync:
  if !mu._live(): return
@@ -300,7 +302,7 @@ Chan<T>.close() uses alloc sync:
   h=head.load(); ft=tail.load()&(~_CLOSED_BIT)
   while h<ft:
    sl=trust { &slots[if mask!=_NO_MASK: h&mask elif cap>0: h%cap else: 0] }
-   if sl.seq.load()==(h<<1)+1: drop_val(&sl.val)
+   if sl.seq.load()==(h<<1)+1: _drop_slot(sl)
    h++
  trust { if (slots as uint)!=0 { free(slots as *byte); slots=0 as *_CSlot<T> } }
  mu.unlock(); not_empty.close(); not_full.close(); mu.close()

@@ -5,18 +5,41 @@ remove_block_colon(p *Parser) uses alloc mem io:
  t=p.bump(); sep=if t.ws || p.cur().ws: "" else: " "
  err_fix_at(p.ctx,"E017",p.file,t.line,t.col,"remove `:` before `{ ... }` for a statement block",FX_REMOVE_COLON,t.start,sep)
 
-after_brace(p *Parser,open uint) ?uint:
- i = open+1; depth = 1
- if p.peek_kind(open) != TK_LBRACE: return none
- while depth > 0:
-  k = p.peek_kind(i); i++
-  if k == TK_EOF: return none
-  if k == TK_LBRACE { depth++ } elif k == TK_RBRACE { depth-- }
- i
+// An unpaired statement if yields void. Do not consume a record with a continuation.
+_unpaired_block(p *Parser) bool uses alloc:
+ end=after_brace(p,1) else return false
+ if !(p.peek_kind(end) in TK_NL,TK_SEMI,TK_RBRACE,TK_DEDENT,TK_EOF): return false
+ while p.peek_kind(end) in TK_NL,TK_SEMI: end++
+ !(p.peek_kind(end) in TK_ELSE,TK_ELIF)
+
+// Only the parser knows whether the brace starts a block or an anonymous record.
+pkg control_block_colon(p *Parser, certain bool=false, unpaired bool=false) uses alloc:
+ if !p.at(TK_COLON) || p.peek_kind(1)!=TK_LBRACE: return
+ if !certain && !(unpaired && _unpaired_block(p)) && !at_brace_block(p,false): return
+ t=p.bump()
+ if p.sc.formatting && !p.ctx.silent: p.sc.block_colons.push(t.start)
+
+// Precompute matching '}' index + 1 lazily so nested brace lookaheads stay O(1).
+_build_braces(p *Parser) uses alloc:
+ n = p.toks.len
+ p.brace_close.reset_zeros(n)
+ use stk = vec.new<uint>()
+ for i..n:
+  k = p.toks[i].kind
+  if k == TK_LBRACE: stk.push(i)
+  elif k == TK_RBRACE:
+   if open = stk.pop(): p.brace_close[open] = i + 1
+
+after_brace(p *Parser,open uint) ?uint uses alloc:
+ idx = p.pos + open
+ if idx >= p.toks.len || p.toks[idx].kind != TK_LBRACE: return none
+ if p.brace_close.len == 0: _build_braces(p)
+ end = p.brace_close[idx]
+ if end > idx: end - p.pos else: none
 
 // A typed local can look like positional fields. Only disambiguate a whole
 // function body when its explicit, non-generic result rules out a record.
-at_typed_block(p *Parser,rt uint) bool:
+at_typed_block(p *Parser,rt uint) bool uses alloc:
  if !p.at(TK_COLON) || p.peek_kind(1)!=TK_LBRACE || rt==NO: return false
  ret=&p.ctx.tys[rt]
  if ret.kind!=TE_VOID && !(ret.kind==TE_NAMED && pool.is_scalar_name(ret.s)): return false
@@ -59,7 +82,7 @@ _stmt_only(p *Parser, i uint) bool:
 // Outside match, records allow {} and ';'. ':=' can bind in if, and
 // '>>=' can close nested type arguments before a shorthand field.
 // After a bare name at a statement boundary, both tokens are assignments.
-at_brace_block(p *Parser, match_arm bool) bool:
+at_brace_block(p *Parser, match_arm bool) bool uses alloc:
  if !p.at(TK_COLON) || p.peek_kind(1) != TK_LBRACE: return false
  i = p.after_seps(2); k = p.peek_kind(i)
  // Match arms allow a braced scope after ':'. A comma disambiguates a positional field.
@@ -67,16 +90,13 @@ at_brace_block(p *Parser, match_arm bool) bool:
   head = stmt_kind(p, i)
   if head == TK_WITH || (head == TK_USE && p.peek_kind(i + 2) == TK_EQ): return true
  if _stmt_only(p, i) || (match_arm && k == TK_RBRACE): return true
- depth = 0
- while k != TK_EOF:
-  if k == TK_LBRACE: depth++
-  elif k == TK_RBRACE:
-   if depth == 0: return false
-   depth--
-  elif depth == 0:
-   if !match_arm && (k == TK_COLON || k == TK_CATCH): return false
-   if !match_arm && (k in TK_SEMI, TK_NL, TK_DOC) && _stmt_only(p, i+1): return true
-   if match_arm && (k in TK_SEMI, TK_COLONEQ, TK_SHREQ): return true
-   if k == TK_QQEQ || TK_PLUSPLUS <= k <= TK_SHLEQ: return true
+ while k != TK_EOF && k != TK_RBRACE:
+  if k == TK_LBRACE:
+   i = after_brace(p, i) else return false
+   k = p.peek_kind(i); continue
+  if !match_arm && (k == TK_COLON || k == TK_CATCH): return false
+  if !match_arm && (k in TK_SEMI, TK_NL, TK_DOC) && _stmt_only(p, i+1): return true
+  if match_arm && (k in TK_SEMI, TK_COLONEQ, TK_SHREQ): return true
+  if k == TK_QQEQ || TK_PLUSPLUS <= k <= TK_SHLEQ: return true
   i++; k = p.peek_kind(i)
  false

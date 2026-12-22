@@ -46,14 +46,21 @@ _touches(x _Span,v uint) bool:
  x.root==v || (x.lo.local && x.lo.n==v) || (x.hi.local && x.hi.n==v)
 
 // Each slice checks lo <= hi before the call. A path orders even distant slices.
-_slice_chain(sc *SCtx,first,n uint) bool:
- if n<3 || n>=64: return false
+// Cache the original argument slots. Scalar operands never share the proof.
+_slice_chain(sc *SCtx,first,count uint) uint:
+ if count<3 || count>=64: return 0
  spans _Span[64]
- for i..n:
-  part=_part(sc,sc.sm.ctx.cargs[first+i].val,true) else return false
-  if i!=0 && spans[0].root!=part.root: return false
-  for v in sc.splits.addressed: if _touches(part,v): return false
-  spans[i]=part
+ n=0; slots=0
+ for i..count:
+  id=sc.sm.ctx.cargs[first+i].val
+  if reserve.scalar_leaf(sc.sm,id): continue
+  part=_part(sc,id,true) else return 0
+  if n!=0 && spans[0].root!=part.root: return 0
+  for v in sc.splits.addressed: if _touches(part,v): return 0
+  spans[n]=part
+  slots|=1<<safety_store.slot(i)
+  n++
+ if n<3: return 0
  before uint[64]
  for i..n:
   for j..n:
@@ -63,9 +70,9 @@ _slice_chain(sc *SCtx,first,n uint) bool:
    if (before[i] & (1<<k))!=0: before[i]|=before[k]
  for i..n:
   for j..i:
-   if (before[i] & (1<<j))==0 && (before[j] & (1<<i))==0: return false
+   if (before[i] & (1<<j))==0 && (before[j] & (1<<i))==0: return 0
  sc.dl.proof_uses++
- true
+ slots
 
 // A write on any path retires the proof, including changes to the split point.
 Facts.forget(v uint):
@@ -135,7 +142,9 @@ separate_named(sc *SCtx,st *State,a,b,key,via uint,chain *uint) bool uses alloc:
  offset=if sm.einfo[call.a].rk==RK_METHOD: 1 else: 0
  i=NO; j=NO
  for k..call.ival:
-  ei=sm.einfo[ctx.cargs[call.d+k].val]
+  arg=ctx.cargs[call.d+k].val
+  if reserve.scalar_leaf(sm,arg): continue
+  ei=sm.einfo[arg]
   if ei.rk!=RK_LOCAL || (ei.r1<st.inv_own.len && st.inv_own[ei.r1].own!=NO): return false
   if ei.r1==a: i=k
   if ei.r1==b: j=k
@@ -148,19 +157,67 @@ pkg shared_backing(sc *SCtx,id uint) bool uses alloc:
  while sm.einfo[id].rk==RK_FIELD: id=sm.ctx.exprs[id].a
  // shortcut: match the 32-node isolation limit until larger records need a cached type summary.
  ei=sm.einfo[id]; budget=32
- ei.rk==RK_LOCAL && ei.ty!=NO && sm.tys[ei.ty].kind==K_STRUCT && _view_storage(sc,ei.ty,&budget)
+ if ei.rk!=RK_LOCAL || ei.ty==NO || sm.tys[ei.ty].kind!=K_STRUCT: return false
+ !safety_arena.has_ext_mut_ptr0(sm,ei.ty) && _view_storage(sc,ei.ty,&budget)
 
-_view_storage(sc *SCtx,ty uint,budget *uint) bool:
+// For a returned address, a borrowed slice could contain writable pointers.
+_view_storage(sc *SCtx,ty uint,budget *uint,write bool=false) bool:
  if ty==NO || *budget==0: return false
  *budget-=1
  sm=sc.sm; t=sm.tys[ty]
- if t.kind!=K_STRUCT: return (t.kind in K_INT,K_FLOAT,K_BOOL) || safety_pointer.immutable_view(sm,ty)
+ if t.kind!=K_STRUCT:
+  return (t.kind in K_INT,K_FLOAT,K_BOOL,K_STR) || (!write && sm.is_const_slice(ty))
  elem=sm.vec_buf_elem(ty)
- if elem!=NO: return safety_pointer.shared_views(sc,elem)
- si=sm.structs[t.a]
+ if elem!=NO:
+  return (!write && safety_pointer.shared_views(sc,elem)) || _view_storage(sc,elem,budget,write)
+ si=sm.structs[t.a]; mn=safety_util.std_short_name(sm.ctx,si.module)
+ if mn=="map":
+  if si.name=="StrMap" || si.name=="U64Map": return true
+  if si.is_mono && si.orig_name=="Map":
+   for i..si.orig_n: if !_view_storage(sc,sm.tids[si.orig_s+i],budget,write): return false
+   return true
+ elif mn=="vec" && si.is_mono && si.orig_name=="VecIntoIter":
+  for i..si.orig_n: if !_view_storage(sc,sm.tids[si.orig_s+i],budget,write): return false
+  return true
+ elif mn=="map_iter":
+  if si.name=="StrMapIter": return true
+  if si.is_mono && (si.orig_name in "MapIter","MapRefIter","MapIntoIter"):
+   for i..si.orig_n: if !_view_storage(sc,sm.tids[si.orig_s+i],budget,write): return false
+   return true
  for i..si.f_n:
-  if !_view_storage(sc,sm.sfields[si.f_s+i].ty,budget): return false
+  if !_view_storage(sc,sm.sfields[si.f_s+i].ty,budget,write): return false
  true
+
+pkg stored_record(sc *SCtx,ty uint) bool uses alloc:
+ sm=sc.sm; budget=32
+ if ty==NO || sm.tys[ty].kind!=K_STRUCT || sc.sum.has_ar[sm.tys[ty].a]!=0: return false
+ _view_storage(sc,ty,&budget,true)
+
+// A write to a local collection cannot reset the string storage it borrows.
+pkg stored_root(sc *SCtx,id uint) uint uses alloc:
+ sm=sc.sm
+ while sm.einfo[id].rk==RK_FIELD: id=sm.ctx.exprs[id].a
+ ei=sm.einfo[id]
+ if ei.rk==RK_LOCAL && stored_record(sc,ei.ty): ei.r1 else: NO
+
+pkg is_view_storage(sc *SCtx,ty uint) bool uses alloc:
+ sm=sc.sm
+ ty!=NO && ((sm.tys[ty].kind in K_INT,K_FLOAT,K_BOOL) || stored_record(sc,ty))
+
+pkg row_storage(sc *SCtx,ty uint) bool uses alloc:
+ sm=sc.sm
+ if ty==NO || !sm.is_ptr(ty) || sm.is_const_ptr(ty): return false
+ is_view_storage(sc,sm.tys[ty].a)
+
+pkg returned_storage(sc *SCtx,id uint) uint uses alloc:
+ sm=sc.sm; ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_CALL: return NO
+ ci=sm.einfo[ex.a]; ty=sm.einfo[id].ty
+ if ci.rk!=RK_METHOD || ci.r2!=0 || sc.sum.ret_b[ci.r1]!=1 || sc.sum.ret_a[ci.r1]!=0: return NO
+ if ty==NO || !(sm.tys[ty].kind in K_PTR,K_SLICE) || sm.tys[ty].flag: return NO
+ recv=sm.ctx.exprs[ex.a].a
+ root=local_root_vid(sm,recv,owned=true)
+ if root!=NO && stored_record(sc,sm.einfo[recv].ty): root else: NO
 
 // Direct arrays and owned buffers keep their field. Stored views may point across fields.
 struct _FieldArg: root,slot uint, view bool
@@ -209,10 +266,11 @@ _pair(sm *Sema,first,n,i,j uint) bool:
   if sm.ctx.exprs[id].kind>EK_NONE && !reserve.scalar_leaf(sm,id): return false
  true
 
-_ordered(sc *SCtx,first,n,params uint,chain *uint) bool:
- if n<3 || n!=params: return false
- if *chain==NO: *chain=if _slice_chain(sc,first,n): 1 else: 0
- *chain!=0
+_ordered(sc *SCtx,first,n,params,i,j uint,chain *uint) bool:
+ if n<3 || n!=params || i>=n || j>=n: return false
+ if *chain==NO: *chain=_slice_chain(sc,first,n)
+ pair=(1<<safety_store.slot(i))|(1<<safety_store.slot(j))
+ (*chain&pair)==pair
 
 // Only relax the conflict between these operands, never the mutation checks.
 sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
@@ -232,7 +290,7 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
    if base.rk!=RK_LOCAL || !safety_field.isolated_storage(sm,base.ty) || sc.sum.is_owning_ty(sm,base.ty): return false
    sig=&sm.fns[f]
    if sig.has_trust || sig.has_arena_trust || ((sig.decl_eff|sig.inf_eff)&EFF_MEM)!=0: return false
-   if !_pair(sm,ex.d,n,i-1,j-1): return _ordered(sc,ex.d,n,sm.fns[f].par_n,chain)
+   if !_pair(sm,ex.d,n,i-1,j-1): return _ordered(sc,ex.d,n,sm.fns[f].par_n,i-1,j-1,chain)
    return disjoint(sc,ctx.cargs[ex.d+i-1].val,ctx.cargs[ex.d+j-1].val,true,true)
   if i!=0 || j!=1 || n!=1: return false
   a=_inline_arg(sc,st,recv,true) else return false
@@ -247,7 +305,7 @@ sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
   if a=_inline_arg(sc,st,lhs):
    if b=_inline_arg(sc,st,rhs): return (a.view || b.view) && a.root==b.root && a.slot!=b.slot
  if no_escape && (ctx.exprs[lhs].kind==EK_SLICE || sc.splits.named.len>0):
-  if _ordered(sc,ex.d,n,sm.fns[f].par_n,chain): return true
+  if _ordered(sc,ex.d,n,sm.fns[f].par_n,i,j,chain): return true
   if disjoint(sc,lhs,rhs,_pair(sm,ex.d,n,i,j)): return true
  a=sm.einfo[lhs]; b=sm.einfo[rhs]
  if a.rk!=RK_LOCAL || b.rk!=RK_LOCAL || a.ty==NO || b.ty==NO || !sm.is_ptr(a.ty) || !sm.is_ptr(b.ty): return false

@@ -75,7 +75,7 @@ cycle(n uint) uint: if n == 0: get(A{1}) else: cycle(n - 1)
 test "shared": assert(cycle(1) == 2)
 test "other": assert(get(B{1}) == 1)
 mut cached = m.leaf(2)
-read() uint uses mem: cached
+read() uint uses state: cached
 test "global": assert(cached == 3)
 test "reader": assert(read() == 3)
 """)
@@ -221,6 +221,30 @@ def check(qq, tmp):
             assert query("ownership store") == query("ownership store") == fresh
             assert query("ownership store --full")["may_store"] == fresh["may_store"]
         entry.write_text(src)
+    # Repeated root and imported body-only incremental edits + error/fix + safety fallback must exit live=0.
+    inc_dep = tmp / "inc_dep.qq"
+    inc_main = tmp / "inc_main.qq"
+    dep0 = 'import str\npiece(x uint) str:\n if x == 0: "zero\\n"\n else: "one\\t"\n'
+    main0 = 'import inc_dep\nwork(x uint) uint:\n inc_dep.piece(x).len + x\nmain(): assert(work(1) == 5)\n'
+    inc_dep.write_text(dep0)
+    inc_main.write_text(main0)
+    with session(cli, tmp, inc_main.name, expected_stderr=b"\nlive=0\n") as query:
+        assert query("c")["ok"]
+        for target, text, ok in (
+            (inc_main, main0.replace("+ x", "+ x + 1"), True),
+            (inc_main, main0.replace("+ x", '+ "bad"'), False),
+            (inc_main, main0.replace(" inc_dep.piece(x).len + x", "\n inc_dep.piece(x).len + x + 2"), True),
+            (inc_dep, dep0.replace("zero\\n", "z" * 16384 + "\\n"), True),
+            (inc_dep, dep0.replace("zero\\n", "changed\\n"), True),
+            (inc_main, main0, True),
+            (inc_dep, dep0, True),
+        ):
+            target.write_text(text)
+            assert query("c")["ok"] == ok
+            if ok:
+                assert query("impact inc_dep.piece")["ok"]
+                assert query("cost")["ok"]
+        assert query("safety")["ok"]
     check_cost(run, tmp)
     files = ("client.qq", "lib.qq", "rev.qq")
     assert run("fmt", *files, cwd=tmp) == "".join(run("fmt", f, cwd=tmp) for f in files)
@@ -233,7 +257,10 @@ def check(qq, tmp):
         run(*cmd.split(), hello)
     for target in ("aarch64", "x64-linux", "wasm32", "c11"):
         run("build", "-t", target, "-o", tmp / "out", hello)
-    run("serve", hello, stdin="c\nfind Buf.push\nsafety\ncost --fn main\ncost\ncost --fn missing\ns\nfind parse decimal\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n" * 3)
+    requests = ("c\nfind Buf.push\nsafety\ncost --fn main\ncost\ncost --fn missing\ns\n"
+                "find parse decimal\nx main\nrefs main\nrefs main --count\nimpact main\nimpact unknown\n")
+    # Fill the named reply cache and exercise eviction before checking for leaked buffers.
+    run("serve", hello, stdin=requests * 2 + "".join(f"x main -b {n}\n" for n in range(4, 69)))
     run("c", "--dead", ENTRY)
     bad = tmp / "bad.qq"
     for src in ("main(\n", "main(): bad\n"):
@@ -248,18 +275,18 @@ def check(qq, tmp):
     lock = tmp / "qq.lock"
     pkg = '[[pkg]]\nname="alpha"\nsource="path:missing"\nsha256="' + '0' * 64 + '"\ndeps=["beta"]\n'
     lock.write_text(pkg)
-    assert "alpha" in run("list", "--json", cwd=tmp)
     assert "missing:" in run("add", "alpha=path:missing", "--dry-run", "--json", cwd=tmp, code=1)
     assert lock.read_text() == pkg
     deps = ["beta", "beta_x", *(f"beta{i}" for i in range(30))]
     lock.write_text(pkg.replace('["beta"]', json.dumps(deps[::-1] + deps[::3])))
-    assert json.loads(run("list", "--json", cwd=tmp))[0]["deps"] == sorted(deps)
+    row, = json.loads(run("list", "--json", cwd=tmp))
+    assert row["name"] == "alpha" and row["deps"] == sorted(deps), row
     lock.write_text(pkg + pkg)
     assert "lock_dup_pkg" in run("list", "--json", cwd=tmp, code=1)
-    lock.write_text(pkg.replace('["beta"]', """[ 'beta', "g\\u0061mma", ]"""))
-    assert "gamma" in run("list", "--json", cwd=tmp)
-    lock.write_text(pkg + r'version="1.0+\u6c34\U0001F642"' + "\n")
-    assert json.loads(run("list", "--json", cwd=tmp))[0]["ver"] == "1.0+水🙂"
+    escaped = pkg.replace('["beta"]', r"""[ 'beta', "g\u0061mma", ]""")
+    lock.write_text(escaped + r'version="1.0+\u6c34\U0001F642"' + "\n")
+    row, = json.loads(run("list", "--json", cwd=tmp))
+    assert row["deps"] == ["beta", "gamma"] and row["ver"] == "1.0+水🙂", row
     for invalid in (r"\u0000", r"\uD800", r"\uDFFF", r"\U00110000", r"\u12G4"):
         lock.write_text(pkg.replace("missing", invalid))
         assert "bad_escape" in run("list", "--json", cwd=tmp, code=1)
@@ -328,6 +355,189 @@ def check(qq, tmp):
     env["QQ_CACHE"] = str(tmp / "fresh")
     assert json.loads(run("sync", "--json", cwd=app))["fetched"] == 1
     assert (app / "qq.lock").read_bytes() == pin
+
+    # Private cache directory/file permissions on POSIX (0700 dirs, 0600 files).
+    if os.name == "posix":
+        fresh_cache = tmp / "fresh"
+        for root_dir, dirs, fnames in os.walk(fresh_cache):
+            assert (os.stat(root_dir).st_mode & 0o077) == 0, (root_dir, oct(os.stat(root_dir).st_mode))
+            for fn in fnames:
+                fp = os.path.join(root_dir, fn)
+                assert (os.stat(fp).st_mode & 0o077) == 0, (fp, oct(os.stat(fp).st_mode))
+
+    # Reject SSH option injection in git URLs and fail closed on unfetchable refs.
+    for bad_url in ("ssh://-oProxyCommand=id/repo", "ssh://-u@host/repo", "git@-oProxyCommand=id:repo"):
+        out = run("add", f"evil=git:{bad_url}#main", "--dry-run", "--json", cwd=app, code=1)
+        assert json.loads(out)["err"] == "bad_git_url", (bad_url, out)
+    out = run("add", f"badref=git:{repo.as_uri()}#0000000", "--json", cwd=app, code=1)
+    assert json.loads(out)["err"] == "git_checkout_fail", out
+
+    # Cold-cache sync (even without --locked) must reject mutable registry dependency edge drift.
+    reg = tmp / "reg"
+    (reg / "index").mkdir(parents=True)
+    (reg / "dist/leaf").mkdir(parents=True)
+    (reg / "dist/leaf/qq.toml").write_text('name="leaf"\nversion="1.0.0"\n')
+    (reg / "dist/leaf/lib.qq").write_text("val() uint: 1\n")
+    (reg / "dist/evil").mkdir(parents=True)
+    (reg / "dist/evil/qq.toml").write_text('name="evil"\nversion="1.0.0"\n')
+    (reg / "dist/evil/lib.qq").write_text("val() uint: 2\n")
+    (reg / "index/leaf.toml").write_text('[[version]]\nnum="1.0.0"\nsource="dir:dist/leaf"\ndeps=[]\n')
+    (reg / "index/evil.toml").write_text('[[version]]\nnum="1.0.0"\nsource="dir:dist/evil"\ndeps=[]\n')
+    rapp = tmp / "reg_app"
+    rapp.mkdir()
+    (rapp / "qq.toml").write_text('name="rapp"\n')
+    env.update(QQ_REGISTRY=reg.as_uri(), QQ_CACHE=str(tmp / "reg_c1"))
+    run("add", "leaf@1.0.0", "--json", cwd=rapp)
+    # Mutate registry index to inject an unpinned transitive dep while keeping tree SHA identical.
+    (reg / "index/leaf.toml").write_text('[[version]]\nnum="1.0.0"\nsource="dir:dist/leaf"\ndeps=["evil@1.0.0"]\n')
+    env["QQ_CACHE"] = str(tmp / "reg_c2")
+    drift_out = run("sync", "--json", cwd=rapp, code=1)
+    assert json.loads(drift_out)["err"] == "lock_deps_mismatch:leaf", drift_out
+
+    check_hardening(cli, tmp, env)
+
+
+def check_hardening(cli, tmp, base_env):
+    def run_e(cur_env, *args, code=0, cwd=tmp):
+        r = subprocess.run([cli, *args], cwd=cwd, env=cur_env, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        assert r.returncode == code and r.stderr.endswith("\nlive=0\n"), (args, r.returncode, r.stderr[-400:])
+        return r.stdout, r.stderr
+
+    # PR #10: bounded metadata, package/edge/depth limits, and iterative cycle check.
+    lim = tmp / "hard_limits"
+    lim.mkdir()
+    e = dict(base_env, QQ_CACHE=str(tmp / "hard_cache"))
+    (lim / "main.qq").write_text("main(): _=0\n")
+    (lim / "qq.toml").write_text('name="big"\n#' + "x" * (4 * 1024 * 1024) + "\n")
+    _, err = run_e(e, "check", "main.qq", cwd=lim, code=1)
+    assert "resolve_limit_metadata" in err, err
+    out, _ = run_e(e, "sync", "--json", cwd=lim, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_metadata", out
+    (lim / "qq.toml").write_text('name="lim"\n')
+    (lim / "qq.lock").write_text("#" + "x" * (4 * 1024 * 1024 + 8) + "\n")
+    out, _ = run_e(e, "list", "--json", cwd=lim, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_metadata", out
+    sha0 = "0" * 64
+    (lim / "qq.lock").write_text("".join(
+        f'[[pkg]]\nname="p{i}"\nsource="path:p{i}"\nsha256="{sha0}"\ndeps=[]\n' for i in range(513)))
+    out, _ = run_e(e, "list", "--json", cwd=lim, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_packages", out
+    dep_arr = json.dumps([f"d{j}" for j in range(65)])
+    (lim / "qq.lock").write_text("".join(
+        f'[[pkg]]\nname="p{i}"\nsource="path:p{i}"\nsha256="{sha0}"\ndeps={dep_arr}\n' for i in range(64)))
+    out, _ = run_e(e, "list", "--json", cwd=lim, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_edges", out
+    (lim / "qq.lock").unlink()
+    (lim / "qq.toml").write_text('name="lim"\n[deps]\n' + "".join(f'p{i}={{path="p{i}"}}\n' for i in range(513)))
+    out, _ = run_e(e, "sync", "--json", cwd=lim, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_packages", out
+
+    # Chain of depth 130 triggers resolve_limit_depth; 2-node cycle triggers iterative cycle check.
+    chain = tmp / "hard_chain"
+    chain.mkdir()
+    for i in range(131):
+        d = chain / f"c{i}"
+        d.mkdir()
+        (d / "lib.qq").write_text("v() uint: 1\n")
+        nxt = f'[deps]\nc{i + 1}={{path="../c{i + 1}"}}\n' if i < 130 else ""
+        (d / "qq.toml").write_text(f'name="c{i}"\nversion="0.1.0"\n{nxt}')
+    (chain / "qq.toml").write_text('name="root"\n[deps]\nc0={path="c0"}\n')
+    out, _ = run_e(e, "sync", "--json", cwd=chain, code=1)
+    assert json.loads(out)["err"] == "resolve_limit_depth", out
+    cyc = tmp / "hard_cyc"
+    for a, b in (("ca", "cb"), ("cb", "ca")):
+        (cyc / a).mkdir(parents=True)
+        (cyc / a / "lib.qq").write_text("v() uint: 1\n")
+        (cyc / a / "qq.toml").write_text(f'name="{a}"\n[deps]\n{b}={{path="../{b}"}}\n')
+    (cyc / "qq.toml").write_text('name="cyc"\n[deps]\nca={path="ca"}\n')
+    out, _ = run_e(e, "sync", "--json", cwd=cyc, code=1)
+    assert json.loads(out)["err"] == "cycle", out
+
+    # PR #11: curl >= 8.4 version guard (zero network via stub curl on PATH).
+    if os.name == "posix":
+        fbin = tmp / "fake_curl_bin"
+        fbin.mkdir()
+        marker = tmp / "curl_dl_called"
+        capp = tmp / "curl_app"
+        capp.mkdir()
+        (capp / "qq.toml").write_text('name="capp"\n')
+        for ver_out, expect_dl in (
+            ("curl 8.3.99 (test) libcurl/8.3.99", False),
+            ("curl 8.4.0-DEV (test) libcurl/8.4.0-DEV", False),
+            ("not-curl 8.4.0", False),
+            ("curl 8.4.0 (test) libcurl/8.4.0", True),
+        ):
+            if marker.exists():
+                marker.unlink()
+            stub = fbin / "curl"
+            stub.write_text(f'#!/bin/sh\nif [ "$2" = "--version" ]; then printf "%s\\n" "{ver_out}"; exit 0; fi\n'
+                            f'touch "{marker}"\nexit 22\n')
+            stub.chmod(0o755)
+            ce = dict(e, PATH=f"{fbin}:{e.get('PATH', '')}")
+            out, _ = run_e(ce, "add", "p=url:https://127.0.0.1/p.tgz", "--dry-run", "--json", cwd=capp, code=1)
+            assert json.loads(out)["err"] == "curl_fail", (ver_out, out)
+            assert marker.exists() == expect_dl, (ver_out, expect_dl)
+
+        # PR #14: selfhost qq init confines project root and rejects symlinked src/root.
+        for lib in (False, True):
+            for kind in ("absolute", "relative", "nested", "dangling"):
+                ibase = tmp / f"init_{kind}_{int(lib)}"
+                iout = tmp / f"init_out_{kind}_{int(lib)}"
+                ibase.mkdir()
+                iout.mkdir()
+                proj = ibase / "proj"
+                proj.mkdir()
+                ext = iout / "deep/src" if kind == "nested" else iout / "missing" if kind == "dangling" else iout
+                if kind != "dangling":
+                    ext.mkdir(parents=True, exist_ok=True)
+                tgt = Path("../..") / iout.name if kind == "relative" else ext
+                (proj / "src").symlink_to(tgt)
+                args = ("init", "--lib", "proj") if lib else ("init", "proj")
+                run_e(e, *args, cwd=ibase, code=1)
+                assert not (ext / ("lib.qq" if lib else "main.qq")).exists(), (kind, lib)
+                assert not (proj / "qq.toml").exists(), (kind, lib)
+        rbase, rout = tmp / "init_root_link", tmp / "init_root_out"
+        rbase.mkdir(); rout.mkdir()
+        (rbase / "linked").symlink_to(rout)
+        run_e(e, "init", "linked", cwd=rbase, code=1)
+        assert not (rout / "qq.toml").exists()
+
+        # PR #15: selfhost qq build atomically replaces output symlinks without touching targets.
+        for tgt_kind, explicit, abs_link, existing in (
+            ("c11", False, True, True), ("c11", True, False, False),
+            ("x64-linux", True, True, True), ("x64-linux", False, False, False),
+        ):
+            pdir = tmp / f"pub_{tgt_kind}_{int(explicit)}_{int(abs_link)}_{int(existing)}"
+            odir = tmp / f"pub_out_{tgt_kind}_{int(explicit)}_{int(abs_link)}_{int(existing)}"
+            pdir.mkdir(); odir.mkdir()
+            (pdir / "main.qq").write_text("main(): _=0\n")
+            target = odir / "target"
+            if existing:
+                target.write_text("keep")
+            ltarget = target if abs_link else Path("..") / odir.name / "target"
+            oname = ("gen.c" if explicit else "a.c") if tgt_kind == "c11" else ("gen.bin" if explicit else "a.out")
+            outp = pdir / oname
+            outp.symlink_to(ltarget)
+            bargs = ["build", "-t", tgt_kind] + (["-o", oname] if explicit else []) + ["main.qq"]
+            run_e(e, *bargs, cwd=pdir)
+            if existing:
+                assert target.read_text() == "keep"
+            else:
+                assert not target.exists()
+            assert not outp.is_symlink() and outp.is_file() and outp.stat().st_size > 0
+        # Also test --emit-header and --emit-def symlink replacement.
+        clib_dir, clib_out = tmp / "pub_clib", tmp / "pub_clib_out"
+        clib_dir.mkdir(); clib_out.mkdir()
+        (clib_dir / "lib.qq").write_text("add(a, b int) int: a + b\n")
+        for fn in ("m.c", "m.h", "m.def"):
+            t = clib_out / fn
+            t.write_text("keep")
+            (clib_dir / fn).symlink_to(t)
+        run_e(e, "build", "-t", "dll", "--emit-header", "--emit-def", "-o", "m.c", "lib.qq", cwd=clib_dir)
+        for fn in ("m.c", "m.h", "m.def"):
+            assert (clib_out / fn).read_text() == "keep"
+            assert not (clib_dir / fn).is_symlink() and (clib_dir / fn).is_file() and (clib_dir / fn).stat().st_size > 0
 
 
 if __name__ == "__main__":

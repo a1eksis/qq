@@ -3,11 +3,13 @@ import ast.*; import cli_aux: file_same
 
 _MAX_WORKERS=5
 pkg const VERIFY_BYTES=65536
+pkg const WATCH_SAME=NO
+pkg const WATCH_RELOAD=NO-1
 
 pkg struct VerifyPool:
  mu,cv_go,cv_done uint
- gen,done,nthreads,ok,cursor uint
- stop,tried bool
+ gen,done,nthreads,ok,cursor,changed_n,changed_idx uint
+ stop,tried,allow_one bool
  files *Vec<File>
  tids uint[_MAX_WORKERS]
 
@@ -36,7 +38,15 @@ VerifyPool.check_files(scratch bytes) bool uses io mem sync:
   i=cursor; cursor++
   mutex_unlock(mu)
   if i>=fs.len: break
-  if !file_same(fs[i].path,fs[i].src,scratch): return false
+  if !file_same(fs[i].path,fs[i].src,scratch):
+   if !allow_one: return false
+   mutex_lock(mu)
+   changed_n++
+   keep=changed_n==1
+   if keep: changed_idx=i
+   else { ok=0; cursor=fs.len }
+   mutex_unlock(mu)
+   if !keep: return false
  true
 
 _vp_worker(arg uint) uses io mem sync:
@@ -72,11 +82,11 @@ VerifyPool.ensure(nfiles uint) uses alloc io mem sync:
   tids[k]=h; nthreads++
  if nthreads==0: _free_sync()
 
-VerifyPool.start(files *Vec<File>,first uint=0) bool uses alloc io mem sync:
+VerifyPool.start(files *Vec<File>,first uint=0,one bool=false) bool uses alloc io mem sync:
  if !tried && files.len>=32: ensure(files.len)
  if nthreads==0 || first>=files.len: return false
  mutex_lock(mu)
- self.files=files; ok=1; done=0; cursor=first; gen++
+ self.files=files; ok=1; done=0; cursor=first; allow_one=one; changed_n=0; changed_idx=WATCH_SAME; gen++
  cond_broadcast(cv_go)
  mutex_unlock(mu)
  true
@@ -87,6 +97,15 @@ VerifyPool.finish(pre_ok bool,scratch bytes) bool uses io mem sync:
  if !main_ok: cursor=files.len
  while done<nthreads: cond_wait(cv_done,mu)
  res=ok!=0 && main_ok
+ mutex_unlock(mu)
+ res
+
+VerifyPool.finish_diff(pre_ok bool,scratch bytes) uint uses io mem sync:
+ main_ok=pre_ok && check_files(scratch)
+ mutex_lock(mu)
+ if !main_ok { ok=0; cursor=files.len }
+ while done<nthreads: cond_wait(cv_done,mu)
+ res=if ok==0 || !main_ok || changed_n>1: WATCH_RELOAD elif changed_n==1: changed_idx else: WATCH_SAME
  mutex_unlock(mu)
  res
 
@@ -134,19 +153,17 @@ Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
  _add_dir(sdir)
  for i..ctx.files.len:
   _add_dir(if win: source_path.directory(sp,ctx.files[i].path,true) else: str.path_dir(ctx.files[i].path))
- for mi..ctx.mods.len:
-  m=ctx.mods[mi]
+ std_import=false
+ for m in ctx.mods:
   for ii..m.imp_n:
    ip=ctx.imports[m.imp_s+ii].path
    while str.starts_with(ip,"./"): ip=ip[2..]
    if _=str.index_of_byte(ip,'/'):
-    if str.starts_with(ip,"std/") && !str.contains(ip[4..],"/"):
-     for dir in dirs:
-      if dir.path!=sdir && fs.path_kind(pkg_cache.join_raw(sp,dir.path,"std"))!=fs.PK_MISSING:
-       return
-    else: return
+    if !str.starts_with(ip,"std/") || str.contains(ip[4..],"/"): return
+    std_import=true
  for i..dirs.len:
   d=dirs[i].path
+  if std_import && d!=sdir && fs.path_kind(pkg_cache.join_raw(sp,d,"std"))!=fs.PK_MISSING: return
   if fs.path_kind(d)!=fs.PK_DIR: return
   resolved=pkg_cache.canon(&wp,d)
   if resolved.len==0: return
@@ -156,13 +173,13 @@ Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
   pkg_cache.free_str(raw)
  ready=true
 
-// Compare all files even when the root changed. None requires a full reload.
-Watch.root_same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,fresh const *load.Manifest,scoped bool) ?bool uses alloc mem io sync:
- if !ready || files.len!=req_files.len: return none
+// Compare all watched files in parallel. Returns WATCH_SAME, a single changed file index, or WATCH_RELOAD.
+Watch.diff(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,fresh const *load.Manifest,scoped bool) uint uses alloc mem io sync:
+ if !ready || files.len!=req_files.len: return WATCH_RELOAD
  win=source_path.windows(files)
  for i..files.len:
-  if files[i]!=req_files[i] && source_path.input(sp,files[i],win)!=req_files[i]: return none
- par=vp.start(&ctx.files,1)
+  if files[i]!=req_files[i] && source_path.input(sp,files[i],win)!=req_files[i]: return WATCH_RELOAD
+ par=vp.start(&ctx.files,0,true)
  start=source_path.directory(sp,files[0],win)
  // Reuse the cwd we verify below. Still check for newly created manifests.
  if !project.found && start=="." && dirs.len>0 && dirs[0].path==".":
@@ -184,11 +201,15 @@ Watch.root_same(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,fresh cons
    if !same { ok=false; break }
  if ok && scoped: ok=same_origins(ctx,sp,source_path.windows(files))
  scratch byte[VERIFY_BYTES]
- root_ok=ok && file_same(ctx.files[0].path,ctx.files[0].src,scratch[..])
- if par:
-  if !vp.finish(ok,scratch[..]): return none
- elif !ok || !files_same(&ctx.files,scratch[..],1): return none
- root_ok
+ if par: return vp.finish_diff(ok,scratch[..])
+ if !ok: return WATCH_RELOAD
+ changed=WATCH_SAME
+ for i..ctx.files.len:
+  f=ctx.files[i]
+  if !file_same(f.path,f.src,scratch[..]):
+   if changed!=WATCH_SAME: return WATCH_RELOAD
+   changed=i
+ changed
 
 pkg files_same(loaded const *Vec<File>,scratch bytes,start uint=0) bool uses io:
  for i in start..loaded.len:

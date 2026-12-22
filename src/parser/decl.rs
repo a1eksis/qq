@@ -6,7 +6,7 @@ use crate::lexer::TokKind;
 use crate::span::Span;
 use crate::types::is_scalar_type_name;
 
-use super::{BLOCK_OPTS, ITEMS_OPTS, Parser, VAL_BLOCK_OPTS};
+use super::{BLOCK_OPTS, FrameOpts, ITEMS_OPTS, Parser, VAL_BLOCK_OPTS};
 
 fn default_uint() -> TypeExpr {
     TypeExpr::Named("uint".into())
@@ -399,7 +399,7 @@ impl Parser<'_> {
 
     // A typed local can look like positional fields. Only disambiguate a whole
     // function body when its explicit, non-generic result rules out a record.
-    fn at_typed_block(&self, ret: Option<&TypeExpr>) -> bool {
+    fn at_typed_block(&mut self, ret: Option<&TypeExpr>) -> bool {
         if !self.at(&TokKind::Colon) || self.peek(1).kind != TokKind::LBrace { return false; }
         match ret {
             Some(TypeExpr::Named(n)) if is_scalar_type_name(n) => {}
@@ -423,7 +423,7 @@ impl Parser<'_> {
 
     fn parse_fn_body(&mut self, reqs: &mut Vec<ExprId>, ens: &mut Vec<ExprId>, has_ret: bool) -> Vec<StmtId> {
         let (mut started, opts) = (false, if has_ret { VAL_BLOCK_OPTS } else { BLOCK_OPTS });
-        self.parse_body(opts, |p| {
+        self.parse_body(FrameOpts { fn_body: true, ..opts }, |p| {
             if !started && p.at_clause_kw("req", true) { p.bump(); reqs.push(p.parse_expr()); return None; }
             if !started && p.at_clause_kw("ens", true) { p.bump(); ens.push(p.parse_expr()); return None; }
             started = true;

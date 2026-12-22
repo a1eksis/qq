@@ -207,7 +207,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
     if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
     elif rk != RK_SELF && rk != RK_CAPTURE: no_own = true
     break
-   if k == EK_FIELD { if (st.pointers.len>0 && sm.is_ptr(vty)) || ex.s=="ptr" { break }; cur = ex.a; d++; continue }
+   if k == EK_FIELD { if st.pointers.len>0 || ex.s=="ptr" { break }; cur = ex.a; d++; continue }
    if k == EK_INDEX || k == EK_TRY { ea=ex.a; if k==EK_INDEX && safety_field.index_owns(sm,ea) { break }; cur=ea; d++; continue }
    if k == EK_CAST { cur = ex.b; d++; continue }
    if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
@@ -401,6 +401,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
     expand=derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty))
     keep_guard=if sc.dl.guard_ptrs.len>0: safety_pointee.write_guard(sc,st,target,cur,r1,key) else: NO
+    if derefed && expand && st.borrows.len>0 && safety_split.row_storage(sc,ty): view_slot=true
     invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,projection,index,keep_guard,view_slot)
     if keep.isolated: st.independent.push(keep)
    elif ex.s!="_": safety_rows.invalidate(sc,st,NO,fi,ln,col)
@@ -421,9 +422,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
     if contains_mut_ptr0(sm,sm.einfo[item].ty): invalidate_target(sc,st,item,key,fi,ln,col)
    return
   else:
-   guard=safety_pointee.inline_writer(sc,cur,key,via,store)
-   safety_rows.invalidate(sc,st,NO,fi,ln,col); ow=safety_borrow.expr_owners(sc,cur,st)
-   for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
+   safety_pointee.invalidate_computed(sc,st,cur,key,via,store,fi,ln,col)
    return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
@@ -433,7 +432,8 @@ invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses allo
  roots = &ow.a; roots.clear()
  safety_borrow.collect_place_owners(sc, target, st, roots)
  for i..ow.b.len: push_u_uniq(roots, ow.b[i])
- for i..roots.len: invalidate_arena_owner(st, roots[i], fi, ln, col)
+ skip=safety_split.stored_root(sc,target)
+ for i..roots.len: invalidate_arena_owner(st, roots[i], fi, ln, col,skip)
 
 _tail_globals(sc *SCtx, s, n uint, st *State, out *Vec<uint>) uses alloc:
  if n == 0: return
@@ -485,7 +485,7 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
  if gs.len > 0 { for i..gs.len { st.glob_alias.push(BEdge{src=vid own=gs[i]}) }; st.flags[vid] = st.flags[vid] | FL_EDGED }
 
-local_root_vid(sm *Sema, id uint) uint:
+local_root_vid(sm *Sema, id uint, owned bool=false) uint:
  cur = id
  while cur != NO && cur < sm.ctx.exprs.len:
   ex = &sm.ctx.exprs[cur]; k = ex.kind; ea = ex.a
@@ -493,7 +493,7 @@ local_root_vid(sm *Sema, id uint) uint:
   if k == EK_FIELD && sm.tys[sm.einfo[ea].ty].kind == K_STRUCT: cur = ea
   elif k == EK_INDEX:
    bt = sm.einfo[ea].ty
-   if sm.tys[bt].kind == K_ARRAY || sm.vec_buf_elem(bt) != NO: cur = ea else: return NO
+   if sm.tys[bt].kind==K_ARRAY || ((!owned || !sm.is_ptr(bt)) && sm.vec_buf_elem(bt)!=NO): cur=ea else: return NO
   elif k == EK_ADDROF: cur = ea
   elif k == EK_CAST: cur = ex.b
   else: return NO

@@ -8,18 +8,17 @@ reg_mods(sm *Sema) uses alloc mem:
   if sm.ctx.mods[mi].is_std && name in "str","std_str": sm.mod_map.set("std/str", mi)
  imports.reg_imports(sm)
 
-_decl_key(sm *Sema, mi uint, dl Decl) str uses alloc mem:
- if dl.kind == DK_FN:
-  fd = sm.ctx.fndecls[dl.a]
-  if fd.recv.len > 0: return key_mi2(&sm.ctx.sp, mi, fd.recv, fd.name)
-  return key_mi(&sm.ctx.sp, mi, fd.name)
- key_mi(&sm.ctx.sp, mi, dl.name)
+// These tables only track membership. A second insertion leaves the size unchanged.
+_duplicate(seen *map.StrMap, name str) bool:
+ n = seen.len
+ seen.set(name, 1)
+ seen.len == n
 
-_dup_decl_err(sm *Sema, dl Decl) uses alloc mem io:
- sp = &sm.ctx.sp
- disp = if dl.kind == DK_FN && sm.ctx.fndecls[dl.a].recv.len > 0: join3(sp, sm.ctx.fndecls[dl.a].recv, ".", sm.ctx.fndecls[dl.a].name) else: dl.name
- msg = join3(sp, "duplicate declaration '", disp, "'")
- err_code(sm.ctx, "E118", dl.file, dl.line, dl.col, msg)
+_decl_name(ctx *Ctx, dl Decl) str:
+ if dl.kind == DK_FN:
+  fd = ctx.fndecls[dl.a]
+  if fd.recv.len > 0: return join3(&ctx.sp, fd.recv, ".", fd.name)
+ dl.name
 
 _check_dup_fields(sm *Sema, fi, s, n uint) uses alloc mem io:
  if n <= 16:
@@ -28,11 +27,10 @@ _check_dup_fields(sm *Sema, fi, s, n uint) uses alloc mem io:
    for j..i:
     if sm.ctx.fields[s + j].name == f.name { err_code(sm.ctx, "E118", fi, f.line, f.col, join3(&sm.ctx.sp, "duplicate field '", f.name, "'")); break }
   return
- use seen = map.str_new()
+ seen = map.str_with_cap(n)
  for i..n:
   f = sm.ctx.fields[s + i]
-  if seen.has(f.name): err_code(sm.ctx, "E118", fi, f.line, f.col, join3(&sm.ctx.sp, "duplicate field '", f.name, "'"))
-  else: seen.set(f.name, 1)
+  if _duplicate(&seen, f.name): err_code(sm.ctx, "E118", fi, f.line, f.col, join3(&sm.ctx.sp, "duplicate field '", f.name, "'"))
 
 _check_dup_params(sm *Sema, fi, s, n uint) uses alloc mem io:
  if n <= 16:
@@ -41,11 +39,11 @@ _check_dup_params(sm *Sema, fi, s, n uint) uses alloc mem io:
    for j..i:
     if sm.ctx.params[s + j].name == p.name { err_code(sm.ctx, "E118", fi, p.line, p.col, join3(&sm.ctx.sp, "duplicate parameter '", p.name, "'")); break }
   return
- use seen = map.str_new()
+ seen = map.str_new()
  for i..n:
   p = sm.ctx.params[s + i]; if p.name == "_": continue
-  if seen.has(p.name): err_code(sm.ctx, "E118", fi, p.line, p.col, join3(&sm.ctx.sp, "duplicate parameter '", p.name, "'"))
-  else: seen.set(p.name, 1)
+  if seen.len == 0: seen.reserve(n)
+  if _duplicate(&seen, p.name): err_code(sm.ctx, "E118", fi, p.line, p.col, join3(&sm.ctx.sp, "duplicate parameter '", p.name, "'"))
 
 _check_dup_enum(sm *Sema, dl Decl) uses alloc mem io:
  if dl.d <= 16:
@@ -55,24 +53,22 @@ _check_dup_enum(sm *Sema, dl Decl) uses alloc mem io:
     if sm.ctx.variants[dl.c + j].name == v.name { err_code(sm.ctx, "E118", dl.file, v.line, v.col, join3(&sm.ctx.sp, "duplicate variant '", v.name, "'")); break }
    _check_dup_fields(sm, dl.file, v.f_s, v.f_n)
   return
- use seen = map.str_new()
+ seen = map.str_with_cap(dl.d)
  for i..dl.d:
   v = sm.ctx.variants[dl.c + i]
-  if seen.has(v.name): err_code(sm.ctx, "E118", dl.file, v.line, v.col, join3(&sm.ctx.sp, "duplicate variant '", v.name, "'"))
-  else: seen.set(v.name, 1)
+  if _duplicate(&seen, v.name): err_code(sm.ctx, "E118", dl.file, v.line, v.col, join3(&sm.ctx.sp, "duplicate variant '", v.name, "'"))
   _check_dup_fields(sm, dl.file, v.f_s, v.f_n)
 
 _check_dup_iface(sm *Sema, dl Decl) uses alloc mem io:
- use seen = map.str_new()
+ seen = map.str_with_cap(dl.b)
  for i..dl.b:
   im = sm.ctx.imethods[dl.a + i]
-  if seen.has(im.name): err_code(sm.ctx, "E118", dl.file, im.line, im.col, join3(&sm.ctx.sp, "duplicate method '", im.name, "'"))
-  else: seen.set(im.name, 1)
+  if _duplicate(&seen, im.name): err_code(sm.ctx, "E118", dl.file, im.line, im.col, join3(&sm.ctx.sp, "duplicate method '", im.name, "'"))
   _check_dup_params(sm, dl.file, im.par_s, im.par_n)
 
 reg_shells(sm *Sema) Vec<bool> uses alloc mem io:
  dup = vec.new<bool>()
- for _i..sm.ctx.mods.len: sm.mod_has_enum.push(0)
+ sm.mod_has_enum.reset_zeros(sm.ctx.mods.len)
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
   use seen = map.str_new()
@@ -82,11 +78,20 @@ reg_shells(sm *Sema) Vec<bool> uses alloc mem io:
    k = dl.kind
    if k == DK_TEST: continue
    if seen.len == 0: seen.reserve(m.decl_n)
-   mk = _decl_key(sm, mi, dl)
-   if seen.has(mk):
+   name = _decl_name(sm.ctx, dl)
+   if _duplicate(&seen, name):
     dup.grow_zeros(idx + 1); dup[idx] = true
-    _dup_decl_err(sm, dl); continue
-   seen.set(mk, idx)
+    err_code(sm.ctx, "E118", dl.file, dl.line, dl.col, join3(&sm.ctx.sp, "duplicate declaration '", name, "'"))
+    continue
+   if k == DK_FN:
+    fd = sm.ctx.fndecls[dl.a]
+    _check_dup_params(sm, fd.file, fd.par_s, fd.par_n)
+    continue
+   if k == DK_EXTERN:
+    _check_dup_params(sm, dl.file, dl.a, dl.b)
+    continue
+   if k == DK_GLOBAL: continue
+   mk = key_mi(&sm.ctx.sp, mi, dl.name)
    if k == DK_STRUCT:
     _check_dup_fields(sm, dl.file, dl.c, dl.d)
     if dl.b == 0:
@@ -121,17 +126,12 @@ reg_shells(sm *Sema) Vec<bool> uses alloc mem io:
     cid = sm.consts.len
     sm.consts.push(ConstInfo{ty=T_U64 ftxt="" is_priv=pool.is_priv(dl.name)})
     sm.const_map.set(mk, cid)
-   elif k == DK_FN:
-    fd = sm.ctx.fndecls[dl.a]; _check_dup_params(sm, fd.file, fd.par_s, fd.par_n)
-   elif k == DK_EXTERN:
-    _check_dup_params(sm, dl.file, dl.a, dl.b)
  dup
 
 resolve_aliases(sm *Sema) uses alloc mem io:
  na = sm.ealiases.len
  if na == 0: return
- use al_mod = vec.with_cap<uint>(na); use al_decl = vec.with_cap<uint>(na)
- for _..na { al_mod.push(0); al_decl.push(NO) }
+ use al_mod = vec.zeros<uint>(na); use al_decl = vec.filled<uint>(na, NO)
  kb byte[128]
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
@@ -141,7 +141,7 @@ resolve_aliases(sm *Sema) uses alloc mem io:
    aid = sm.ealias_map.get(key_mi_buf(kb, mi, dl.name, &sm.ctx.sp)) ?? NO
    if aid != NO && al_decl[aid] == NO { al_mod[aid] = mi; al_decl[aid] = idx }
  use color = vec.zeros<byte>(na); use cyclic = vec.zeros<byte>(na)
- use in_pos = vec.with_cap<uint>(na); for _..na: in_pos.push(0)
+ use in_pos = vec.zeros<uint>(na)
  use stk_u = vec.new<uint>(); use stk_i = vec.new<uint>(); use order = vec.with_cap<uint>(na)
  for root..na:
   if color[root] != 0 || al_decl[root] == NO: continue
@@ -167,6 +167,12 @@ resolve_aliases(sm *Sema) uses alloc mem io:
   ev = mono.resolve_err_set(sm, al_mod[u], dl.a, dl.b, dl.c, dl.d)
   en = ev.len; es = sm.push_strs(ev)
   sm.ealiases[u].s = es; sm.ealiases[u].n = en; sm.ealiases[u].ready = true
+ // Register the final members in declaration order, independent of alias dependencies.
+ for aid..na:
+  al=sm.ealiases[aid]
+  if al.n==0: continue
+  dl=sm.ctx.decls[al_decl[aid]]
+  for i..al.n: sm.register_tag(sm.strs[al.s+i],dl.file,dl.line,dl.col)
 
 step_types(sm *Sema, rep bool) uint uses alloc mem io:
  chg = NO; kb byte[128]
@@ -261,7 +267,7 @@ reg_vals_fns(sm *Sema, dup const []bool) uses alloc mem io:
      ec = sm.ctx.ext_clauses[dl.val]
      rqs = ec.req_s; rqn = ec.req_n; ens_ = ec.ens_s; enn = ec.ens_n
     xid = sm.externs.len
-    sm.externs.push(ExtInfo{module=mi name=dl.name link=if dl.link.len > 0: dl.link else: dl.name par_s=ps par_n=pn ast_par_s=dl.a ret=rt eff=ef req_s=rqs req_n=rqn ens_s=ens_ ens_n=enn is_priv=pool.is_priv(dl.name)})
+    sm.externs.push(ExtInfo{module=mi file=dl.file line=dl.line name=dl.name link=if dl.link.len > 0: dl.link else: dl.name par_s=ps par_n=pn ast_par_s=dl.a ret=rt eff=ef req_s=rqs req_n=rqn ens_s=ens_ ens_n=enn is_priv=pool.is_priv(dl.name)})
     sm.ext_map.set(key_mi(&sm.ctx.sp, mi, dl.name), xid)
    elif k == DK_GLOBAL:
     gt = if dl.val == NO: T_U64 else: T_VOID; ginf = true
@@ -320,11 +326,19 @@ reg_vals_fns(sm *Sema, dup const []bool) uses alloc mem io:
    elif k == DK_TEST:
     sm.fns.push(FnInfo{
      module=mi file=dl.file line=dl.line col=dl.col recv=NO name=dl.name
-     ret=T_VOID fallible=true decl_eff=0xff is_test=true
+     ret=T_VOID fallible=true decl_eff=0x1ff is_test=true
      body_s=dl.a body_n=dl.b ret_lid=NO
     })
  sm.sync_tables()
  for fi..sm.fns.len: validate_fn_defaults(sm, fi)
+
+_type_operand_ast(ctx *Ctx, id uint) bool:
+ ex=ctx.exprs[id]; k=ex.kind
+ if k in EK_IDENT,EK_GENERIC_REF: return true
+ if k in EK_FIELD,EK_DEREF: return _type_operand_ast(ctx,ex.a)
+ if k!=EK_STRUCT || !ex.flag || ex.c<2: return false
+ for i..ex.c: if !_type_operand_ast(ctx,ctx.lfields[ex.b+i].val): return false
+ true
 
 _is_const_ast(ctx *Ctx, id uint) bool:
  if id == NO || id >= ctx.exprs.len: return false
@@ -333,7 +347,7 @@ _is_const_ast(ctx *Ctx, id uint) bool:
  if k == EK_UNARY: return (ex.a == UO_NEG || ex.a == UO_NOT || ex.a == UO_BNOT) && _is_const_ast(ctx, ex.b)
  if k == EK_BINARY: return _is_const_ast(ctx, ex.b) && _is_const_ast(ctx, ex.c)
  if k == EK_CAST: return _is_const_ast(ctx, ex.b)
- if k == EK_FIELD: return _is_const_ast(ctx, ex.a)
+ if k == EK_FIELD: return (reflect.is_any_ty_prop(ex.s) && _type_operand_ast(ctx,ex.a)) || _is_const_ast(ctx, ex.a)
  if k == EK_CALL && ex.ival == 1 && ctx.exprs[ex.a].kind == EK_IDENT:
   cn = ctx.exprs[ex.a].s
   return cn == "sizeof" || cn == "alignof"

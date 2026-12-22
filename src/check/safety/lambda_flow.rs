@@ -93,14 +93,14 @@ impl Checker<'_> {
     pub(in super::super) fn loop_flow(&self, fl: &mut FlowCtx<'_>, mut step: impl FnMut(&mut FlowCtx<'_>)) {
         let entry = fl.close;
         for _ in 0..8 {
-            let fields = fl.field_ptrs.len();
+            let fields = (fl.field_ptrs.len(), fl.interior_ptrs.len(), fl.non_interior_ptrs.len());
             let (env, direct, pts, gl) = (fl.env.clone(), fl.direct.clone(), fl.pts.clone(), fl.glob_locals.clone());
             let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps);
             let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.store_a, f.mut_slots, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
             let before = values(fl);
             step(fl);
             fl.close |= entry; // A loop may skip the restoring write.
-            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals && fields == fl.field_ptrs.len()
+            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals && fields == (fl.field_ptrs.len(), fl.interior_ptrs.len(), fl.non_interior_ptrs.len())
                 && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps) { return; }
         }
         for v in fl.env.values_mut() { *v = (fl.all_params, 0); }
@@ -301,6 +301,8 @@ impl Checker<'_> {
 
     pub(in super::super) fn track_flow_bind(&self, arena: &Arena, name: &str, val: ExprId, fl: &mut FlowCtx<'_>) {
         if self.field_pointer(arena, val, fl) { fl.field_ptrs.insert(name.to_string()); }
+        if self.is_interior_ptr(arena, val, fl) { fl.interior_ptrs.insert(name.to_string()); }
+        else { fl.non_interior_ptrs.insert(name.to_string()); }
         if self.is_global_flow(arena, val, fl) { fl.glob_locals.insert(name.to_string()); }
         let mut refs = Vec::new();
         self.collect_flow_refs(arena, val, fl, &mut refs, 0);
@@ -428,7 +430,7 @@ impl Checker<'_> {
         let mut sub = FlowCtx {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
             is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
-            env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
+            env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
             cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], record: None, addr_caps: 0, in_lambda: true,
             all_params: fl.all_params, mut_slots: fl.mut_slots, record_vec: fl.record_vec,
             has_alloc: fl.has_alloc, in_trust: fl.in_trust, in_arena_trust: fl.in_arena_trust,

@@ -7,6 +7,75 @@ EXTERNAL = 128 as byte
 ALL = ESCAPE | MUT | NONNULL | OWN | ARENA | SEND | EXTERNAL
 NO_DEFAULT = ALL & (~NONNULL) // The default value need not initialize this child.
 
+is_uninit_struct(sm *Sema, sid uint) bool:
+ if sid >= sm.structs.len: return false
+ si = sm.structs[sid]
+ si.is_mono && si.orig_n == 1 && si.orig_name == "Uninit" && safety_util.std_short_name(sm.ctx, si.module) == "mem"
+
+is_uninit_ty(sm *Sema, ty uint) bool:
+ ty != NO && ty < sm.tys.len && sm.tys[ty].kind == K_STRUCT && is_uninit_struct(sm, sm.tys[ty].a)
+
+uninit_elem(sm *Sema, ty uint) uint:
+ if !is_uninit_ty(sm, ty): return NO
+ sm.tids[sm.structs[sm.tys[ty].a].orig_s]
+
+is_uninit_method(sm *Sema, fid uint, name str) bool:
+ if fid >= sm.fns.len: return false
+ f = sm.fns[fid]
+ f.name == name && f.recv < sm.structs.len && sm.structs[f.recv].module == f.module && is_uninit_struct(sm, f.recv)
+
+is_cell_mod(ctx *Ctx, mi uint) bool: safety_util.std_short_name(ctx, mi) == "cell"
+
+is_no_sync_struct(sm *Sema, sid uint) bool:
+ sid < sm.structs.len && sm.structs[sid].name == "NoSync" && is_cell_mod(sm.ctx, sm.structs[sid].module)
+
+cell_generic_elem(sm *Sema, sid uint, want str) uint:
+ if sid >= sm.structs.len: return NO
+ si = sm.structs[sid]
+ if si.is_mono && si.orig_n == 1 && si.orig_name == want && is_cell_mod(sm.ctx, si.orig_mod): sm.tids[si.orig_s] else: NO
+
+is_cell_struct(sm *Sema, sid uint) bool: cell_generic_elem(sm, sid, "Cell") != NO
+is_sync_cell_struct(sm *Sema, sid uint) bool: cell_generic_elem(sm, sid, "SyncCell") != NO
+is_interior_mut_struct(sm *Sema, sid uint) bool: is_cell_struct(sm, sid) || is_sync_cell_struct(sm, sid)
+
+is_interior_mut_ty(sm *Sema, ty uint) bool:
+ ty != NO && ty < sm.tys.len && sm.tys[ty].kind == K_STRUCT && is_interior_mut_struct(sm, sm.tys[ty].a)
+
+cell_method_elem(sm *Sema, fid uint, sname, name str) uint:
+ if fid >= sm.fns.len: return NO
+ f = sm.fns[fid]
+ if f.name != name || f.recv >= sm.structs.len || sm.structs[f.recv].module != f.module: return NO
+ cell_generic_elem(sm, f.recv, sname)
+
+is_cell_method(sm *Sema, fid uint, name str) bool: cell_method_elem(sm, fid, "Cell", name) != NO
+is_sync_cell_method(sm *Sema, fid uint, name str) bool: cell_method_elem(sm, fid, "SyncCell", name) != NO
+
+map_entry_val(sm *Sema, fid uint) uint:
+ if fid >= sm.fns.len: return NO
+ f = sm.fns[fid]
+ if f.name != "entry" || f.recv >= sm.structs.len || sm.structs[f.recv].module != f.module: return NO
+ si = sm.structs[f.recv]
+ if si.is_mono && si.orig_n == 2 && si.orig_name == "Map" && safety_util.is_map_mod(sm.ctx, si.orig_mod): sm.tids[si.orig_s + 1] else: NO
+
+has_interior_mut(sm *Sema, ty uint, d uint = 0) bool:
+ if ty == NO || ty >= sm.tys.len || d > 32: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_OPT || k == K_ARRAY: return has_interior_mut(sm, t.a, d + 1)
+ if k == K_STRUCT:
+  if is_interior_mut_struct(sm, t.a): return true
+  si = sm.structs[t.a]
+  for i..si.f_n { if has_interior_mut(sm, sm.sfields[si.f_s + i].ty, d + 1): return true }
+  return false
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if has_interior_mut(sm, sm.vfields[vi.f_s + j].ty, d + 1): return true } }
+ false
+
+is_writable_ptr(sm *Sema, ty uint) bool:
+ if ty == NO || ty >= sm.tys.len: return false
+ t = sm.tys[ty]
+ t.kind == K_PTR && (!t.flag || has_interior_mut(sm, t.a))
+
 init(sm *Sema) bool uses alloc:
  n = sm.tys.len; sm.ty_flags.clear(); sm.ty_flags.reserve(n)
  hc = false
@@ -15,6 +84,7 @@ init(sm *Sema) bool uses alloc:
   t = sm.tys[i]; k = t.kind; b byte = 0
   if k == K_PTR || k == K_SLICE || k == K_STR || k == K_BYTES || k == K_IFACE || k == K_CLOSURE: b |= ESCAPE
   if ((k in K_PTR,K_SLICE) && !t.flag) || (k in K_IFACE,K_BYTES,K_CLOSURE): b |= MUT | EXTERNAL
+  elif (k in K_PTR,K_SLICE) && t.flag && has_interior_mut(sm, t.a): b |= EXTERNAL
   if k == K_PTR || k == K_IFACE || k == K_FNPTR || k == K_CLOSURE: b |= NONNULL
   if lambda.is_send_container(sm, i) { b |= SEND; hc = true }
   if k == K_ARRAY: b |= 64
@@ -30,10 +100,9 @@ Uses.add(child, parent uint, mask byte) uses alloc:
  edges.push(Edge{parent=parent next=head[child] mask=mask})
  head[child] = edges.len - 1
 
-propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
+propagate(sm *Sema, owning, has_ar, non_copy *Vec<byte>) uses alloc:
  n = sm.ty_flags.len
- use graph = Uses{head=vec.with_cap<uint>(n) edges=vec.with_cap<Edge>(n)}
- for _i..n: graph.head.push(NO)
+ use graph = Uses{head=vec.filled<uint>(n, NO) edges=vec.with_cap<Edge>(n)}
  use queue = vec.with_cap<uint>(n)
  for i..n:
   t = sm.tys[i]; k = t.kind
@@ -44,12 +113,20 @@ propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
    if has_ar[t.a] != 0: sm.ty_flags[i] |= ARENA
    // Owned storage is private. Only its elements can refer to external mutable data.
    vb=sm.vec_buf_elem(i)
-   mask=if vb==NO: ALL else: NO_DEFAULT
+   uninit = is_uninit_struct(sm, t.a)
+   mask=if uninit: NO_DEFAULT & (~OWN) elif vb==NO: ALL else: NO_DEFAULT
    elem=if vb!=NO: vb else: safety_util.chan_elem_ty(sm,i)
    if elem!=NO:
     mask &= ~EXTERNAL
     graph.add(elem,i,EXTERNAL)
-   elif (s.name=="StrMap" || s.name=="U64Map") && safety_util.is_map_mod(sm.ctx,s.module): mask &= ~EXTERNAL
+   elif safety_util.is_map_mod(sm.ctx,s.module):
+    if s.name=="StrMap" || s.name=="U64Map": mask &= ~EXTERNAL
+    elif s.is_mono && s.orig_name=="Map":
+     mask &= ~EXTERNAL
+     for k0..s.orig_n: graph.add(sm.tids[s.orig_s+k0],i,EXTERNAL)
+   elif s.is_mono && ((s.orig_name=="VecIntoIter" && safety_util.std_short_name(sm.ctx,s.module)=="vec") || (s.orig_name=="MapIntoIter" && safety_util.std_short_name(sm.ctx,s.module)=="map_iter")):
+    mask &= ~EXTERNAL
+    for k0..s.orig_n: graph.add(sm.tids[s.orig_s+k0],i,EXTERNAL)
    for j..s.f_n: graph.add(sm.sfields[s.f_s + j].ty, i, mask)
   elif k == K_ENUM:
    if sm.structs.len + t.a < owning.len && owning[sm.structs.len + t.a] != 0: sm.ty_flags[i] |= OWN
@@ -73,12 +150,40 @@ propagate(sm *Sema, owning, has_ar *Vec<byte>) uses alloc:
    e = graph.edges[edge]; edge = e.next
    before = sm.ty_flags[e.parent]; after = before | (b & e.mask)
    if before != after { sm.ty_flags[e.parent] = after; queue.push(e.parent) }
+ // Propagate move-only status across value containers including mem.Uninit<T>.
+ non_copy.reset_zeros(n); queue.clear()
+ for i..n:
+  if (sm.ty_flags[i] & OWN) != 0 || is_interior_mut_ty(sm, i) { non_copy[i] = 1; queue.push(i) }
+ cursor = 0
+ while cursor < queue.len:
+  child = queue[cursor]; cursor++
+  edge = graph.head[child]
+  while edge != NO:
+   e = graph.edges[edge]; edge = e.next
+   if non_copy[e.parent] == 0 && ((e.mask & OWN) != 0 || is_uninit_ty(sm, e.parent)):
+    non_copy[e.parent] = 1; queue.push(e.parent)
  // Include records used only as receivers, even without an interned type.
  for i..sm.structs.len:
   s = sm.structs[i]
+  uninit = is_uninit_struct(sm, i)
   for j..s.f_n:
    ty = sm.sfields[s.f_s + j].ty
    if ty >= n: continue
    b = sm.ty_flags[ty]
-   if (b & OWN) != 0: owning[i] = 1
+   if !uninit && (b & OWN) != 0: owning[i] = 1
    if (b & ARENA) != 0: has_ar[i] = 1
+
+pkg fnptr_uses_state(sm *Sema, ty uint) bool:
+ if sm.globals.len == 0 || ty >= sm.tys.len: return false
+ t = &sm.tys[ty]
+ if t.kind != K_FNPTR: return false
+ for i..sm.einfo.len:
+  ei = &sm.einfo[i]
+  if ei.rk != RK_FNVAL: continue
+  s = &sm.fns[ei.r1]
+  if (safety_util.fn_eff(*s) & EFF_STATE) == 0 || s.fallible || s.err_n > 0 || s.recv != NO || s.ret != t.c || s.par_n != t.b: continue
+  ok = true
+  for pi..t.b:
+   if !closure.fn_param_accepts(sm, sm.fparams[s.par_s + pi].ty, sm.tids[t.a + pi]) { ok = false; break }
+  if ok: return true
+ false

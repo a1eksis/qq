@@ -35,15 +35,26 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
   depth.push(if root: 0 else: NO)
   if root: ids.push(i)
  if ids.len == 0: return
- if conservative { depth.push(0); ids.push(n) }
+ if conservative: depth.push(0)
  if heads.len!=depth.len { clear(); _build(sm,conservative) }
- i = 0
+ _expand(sm,ids,depth,0)
+ // Imported tests need a static path, as in impact --tests. Only root tests
+ // can additionally qualify through the synthetic unresolved-call node.
+ if conservative:
+  start=ids.len
+  ids.push(n)
+  _expand(sm,ids,depth,start)
+
+Graph._expand(sm const *Sema,ids,depth *Vec<uint>,start uint):
+ i = start
  while i < ids.len:
   id = ids[i]; i++
   e = heads[id]
   while e != NO:
    caller = edges[e].caller; e = edges[e].next
-   if depth[caller] == NO { depth[caller] = depth[id] + 1; ids.push(caller) }
+   if depth[caller]!=NO: continue
+   if start!=0 && caller<sm.fns.len && sm.fns[caller].is_test && sm.fns[caller].module!=0: continue
+   depth[caller] = depth[id] + 1; ids.push(caller)
 
 _decl(ctx const *Ctx,query,short str,start,end uint,alias str) uint:
  decl = 0
@@ -72,17 +83,16 @@ resolve_fn(ctx const *Ctx,query str) (uint,str):
  if decl==NO: return (0,"ambiguous function, qualify with module or receiver")
  (decl,if decl==0: "function not found" else: "")
 
-// Depth is indexed by function ID. An empty vector keeps all root tests.
-affected(sm *Sema,query str,depth *Vec<uint>) str uses alloc mem:
- decl,msg=resolve_fn(sm.ctx,query)
- if msg.len>0: return msg
+// Depth is indexed by function ID. A startup dependency adds every root test.
+affected(sm *Sema,decl uint,depth *Vec<uint>) uses alloc mem:
  use graph=Graph{}
  use ids=vec.new<uint>()
  depth.reserve(sm.fns.len+sm.globals.len+1)
  graph._collect(sm,decl,&ids,depth,true)
  for i..sm.globals.len:
-  if depth[sm.fns.len+i]!=NO && reach.startup(sm,i) { depth.clear(); break }
- ""
+  if depth[sm.fns.len+i]!=NO && reach.startup(sm,i):
+   for j..sm.fns.len: if sm.fns[j].is_test && sm.fns[j].module==0: depth[j]=0
+   break
 
 Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses alloc mem:
  ctx = sm.ctx

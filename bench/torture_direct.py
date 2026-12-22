@@ -170,13 +170,13 @@ def gen_joins(rng: random.Random, seed: int, cat_idx: int) -> str:
         test = f"s == {_qq_str(hay[:16])}" if vw_call_mode == 2 else f's in "bookkeeper", {_qq_str(hay)}'
         vw_extra_decl = f'''
 mut _vw_g = 7
-_wide_rt_streq(s str, a uint, b uint, c uint, d uint, e uint) uses mem:
+_wide_rt_streq(s str, a uint, b uint, c uint, d uint, e uint) uses state:
  t1 = a * 3 + b
  t2 = c * 5 + d
  eq = if {test}: 100 else: 200
  _vw_g = (_vw_g * 13) + eq + t1 + t2 + a + b + c + d + e
 
-_caller_vw_rt(s str, x uint, y uint, z uint) uint uses mem:
+_caller_vw_rt(s str, x uint, y uint, z uint) uint uses state:
  for i..6:
   _wide_rt_streq(s, x + i, y * 2 + i, z * 3 + i, x ^ y, y ^ z)
  _vw_g ^ x ^ y ^ z
@@ -186,17 +186,17 @@ _caller_vw_rt(s str, x uint, y uint, z uint) uint uses mem:
         vw_extra_decl = '''
 struct Big160: v uint[20]
 mut _vw_g = 9
-_wide_rt_big(dst *Big160, src const *Big160, a uint, b uint, c uint, d uint) uses mem:
+_wide_rt_big(dst *Big160, src const *Big160, a uint, b uint, c uint, d uint) uses state:
  t1 = a * 5 + b
  t2 = c * 7 + d
  *dst = *src
  _vw_g = (_vw_g * 13) + t1 + t2 + a + b + c + d + dst.v[0] + dst.v[19]
 
-_copy_and_keep(dst *Big160, src const *Big160, a,b,c,d uint) uint uses mem:
+_copy_and_keep(dst *Big160, src const *Big160, a,b,c,d uint) uint uses state:
  for i..1: _wide_rt_big(dst,src,a,b,c,d)
  a
 
-_caller_vw_rt(s str, x uint, y uint, z uint) uint uses mem:
+_caller_vw_rt(s str, x uint, y uint, z uint) uint uses state:
  src = Big160{}; dst = Big160{}
  for k..20: src.v[k] = x + k * 3 + s.len
  for i..5:
@@ -493,7 +493,7 @@ _run_joins(seed uint) uint uses mem:
  if offc = str.index_of_byte(hay[2..], {needle_ch}): acc ^= offc * 19 + 5
  acc
 
-main() uses io mem:
+main() uses io mem{' state' if vw_call_mode != 1 else ''}:
  print_u(_make_tag(true) * 100 + _make_tag(false))
  print_i(_deep_join(1))
  for mode in [0, 2]: print_u(_guarded_tail(7, mode))
@@ -543,7 +543,7 @@ def gen_tco(rng: random.Random, seed: int, cat_idx: int) -> str:
 mut _sw_calls = 0
 
 struct TOwner: id uint
-TOwner.close() uses mem: _drop_trace = _drop_trace * 31 + id + 1
+TOwner.close() uses state: _drop_trace = _drop_trace * 31 + id + 1
 
 struct SRet: v uint[{sret_n}]
 struct SPair: a, b uint
@@ -601,7 +601,7 @@ _rec_opt_sret(n uint, acc uint) ?SRet:
  _rec_opt_sret(n - 1, acc + n * 3)
 
 // 5. Auto-drop (`Owner.close()`) & `defer` in tail-position recursion (MUST NOT skip drops!)
-_rec_drop(n uint, acc uint) uint uses mem:
+_rec_drop(n uint, acc uint) uint uses state:
  o = TOwner{{id=n + 1}}
  defer {{ _drop_trace = _drop_trace * 17 + (n ^ 5) }}
  if n == 0: return acc + o.id
@@ -621,11 +621,11 @@ _sw_fib_i(n int) int:
  if n <= {sw_k}: return {sw_c}
  _sw_fib_i(n - 1) + _sw_fib_i(n - 2)
 
-_side_term(n uint) uint uses mem:
+_side_term(n uint) uint uses state:
  _sw_calls += 1
  (n * {k1} + _sw_calls) ^ (n >> 1)
 
-_sw_side(n uint) uint uses mem:
+_sw_side(n uint) uint uses state:
  if n <= {sw_k}: return {sw_c}
  _side_term(n) + _sw_side(n - 1)
 
@@ -723,7 +723,7 @@ _clob_par_fld(x, a uint, p, q *SPair) uint uses io:
  if x == 0: return tmp.base + tmp.sub
  _clob_slow(x, a, q.b, p.a, p.b, q.a)
 
-main() uses io mem:
+main() uses io mem state:
  print_u(_direct_tco(40, {s_init}, -17, -99, 7, 123))
  root_v = {s_init + 77}
  print_u(_alias_local(14, &root_v, 11))
@@ -962,7 +962,7 @@ _inv_parts(s str) uint:
 
 mut _lp_drop_log = 1
 struct LRes: tag uint
-LRes.close() uses mem: _lp_drop_log = _lp_drop_log * 37 + tag + 1
+LRes.close() uses state: _lp_drop_log = _lp_drop_log * 37 + tag + 1
 
 struct IterState:
  pos, lim, seed uint
@@ -1019,7 +1019,7 @@ _may_err(x uint) uint!boom:
  if (x & 15) == 13: fail boom
  x * 3 + 1
 
-_test_ranges_drops(seed uint) uint!boom uses mem:
+_test_ranges_drops(seed uint) uint!boom uses state:
  acc = 0
  start = 2
  for i in start..=_bump_hi(&start):
@@ -1249,7 +1249,7 @@ _test_recognizers(seed uint) uint uses mem:
  for b in bodies: acc = (acc * 31 + math.f64_bits(b.vx)) * 31 + math.f64_bits(b.vy)
  acc
 
-main() uses io mem:
+main() uses io mem state:
  print_u(_inv_parts("head,tail"))
  digits byte[2] = ['4','2']
  print_u(str.parse_u64(digits) !badint: 999)

@@ -1,8 +1,8 @@
 /// A moved environment must be self-contained at construction and reusable after each call.
 import ast.*; import safety_state.*; import tys.*
 
-// Only genuine SDK buffers own their internal pointers here. Thread affinity
-// matters later at a transfer boundary, so a local Window is admissible.
+// SDK buffers and ref-counted handles own their storage. Check their payloads
+// here and thread affinity separately at the transfer boundary.
 _capture_value(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO: return false
  if safety_util.has_u(seen, ty): return true
@@ -14,6 +14,8 @@ _capture_value(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc:
   elem = sm.vec_buf_elem(ty)
   if elem != NO: return _capture_value(sm, elem, seen)
   si = sm.structs[t.a]
+  if si.orig_n == 1 && (si.orig_name in "Shared", "SharedLock", "OneShot") && lambda.is_send_container(sm, ty):
+   return _capture_value(sm, sm.tids[si.orig_s], seen)
   for i..si.f_n:
    if !_capture_value(sm, sm.sfields[si.f_s + i].ty, seen): return false
   return true

@@ -369,7 +369,7 @@ mut signal uint = 17
 mut y0 uint = 23
 mut j1 uint = 29
 
-bump(stat uint, open uint) uint uses mem:
+bump(stat uint, open uint) uint uses state:
  errno += stat
  time += open
  index ^= errno + time
@@ -378,7 +378,7 @@ bump(stat uint, open uint) uint uses mem:
  j1 += 2
  errno + time + index + signal + y0 + j1
 
-main() uses io mem:
+main() uses io state:
  a = bump({k2}, {k3})
  b = bump({k3}, {k1})
  print_u(a)
@@ -1096,7 +1096,7 @@ struct Owner:
  buf str.Buf
  subs vec.Vec<str.Buf>
 
-Owner.close() uses mem:
+Owner.close() uses state:
  g_drops += 1
  g_trace = g_trace * 31 + self.id
 
@@ -1133,18 +1133,18 @@ enum Payload:
  Two(Owner, Owner)
  Tag(uint)
 
-consume(p Payload) uint uses alloc mem:
+consume(p Payload) uint uses alloc state:
  match p:
   One(o): o.id + o.buf.len + o.subs.len
   Two(x, y): x.id + y.id + x.buf.len + y.buf.len
   .Empty | Tag(_): 5
 
-discard_wild(p Payload) uint uses mem:
+discard_wild(p Payload) uint uses state:
  match p:
   .Empty: 1
   _: 2
 
-main() uses io alloc mem:
+main() uses io alloc state:
  s1 = consume(Payload.One(mk_owner({a})))
  s2 = consume(Payload.Two(mk_owner({b}), mk_owner({c})))
  s3 = consume(Payload.Tag(7))
@@ -1161,15 +1161,15 @@ main() uses io alloc mem:
 maybe_owner(flag bool, id uint) ?Owner uses alloc:
  if flag: mk_owner(id) else: none
 
-unwrap_else(flag bool, id uint) uint uses alloc mem:
+unwrap_else(flag bool, id uint) uint uses alloc state:
  o = maybe_owner(flag, id) else return 99
  o.id + o.buf.len
 
-unwrap_q(flag bool, id uint) ?uint uses alloc mem:
+unwrap_q(flag bool, id uint) ?uint uses alloc state:
  o = maybe_owner(flag, id)?
  o.id * 10 + o.subs.len
 
-main() uses io alloc mem:
+main() uses io alloc state:
  acc uint = 0
  if o = maybe_owner(true, {a}):
   acc += o.id + o.buf.len
@@ -1195,10 +1195,10 @@ may_fail(flag bool, v uint) uint!boom:
  if flag: fail boom
  v
 
-take_all(o1 Owner, s1 str.Buf, o2 Owner, s2 str.Buf, n uint) uint uses alloc mem:
+take_all(o1 Owner, s1 str.Buf, o2 Owner, s2 str.Buf, n uint) uint uses alloc state:
  o1.id + o2.id + s1.len + s2.len + n
 
-drive(fail_first bool, fail_second bool) uint!boom uses alloc mem:
+drive(fail_first bool, fail_second bool) uint!boom uses alloc state:
  take_all(
   mk_owner({a}),
   f"a={{may_fail(fail_first, {b})?}}",
@@ -1207,7 +1207,7 @@ drive(fail_first bool, fail_second bool) uint!boom uses alloc mem:
   11
  )
 
-main() uses io alloc mem:
+main() uses io alloc state:
  r1 = drive(false, false) !boom: 100
  r2 = drive(true, false) !boom: 200
  r3 = drive(false, true) !boom: 300
@@ -1227,13 +1227,13 @@ next_owner(ok bool, id uint) Owner!bad uses alloc:
  if !ok: fail bad
  mk_owner(id)
 
-run_replace(ok bool, id uint) uint!bad uses alloc mem:
+run_replace(ok bool, id uint) uint!bad uses alloc state:
  h = Holder{{first=mk_owner(1) second=mk_owner(2)}}
  h.second = next_owner(ok, id)?
  h.first = mk_owner(5)
  h.first.id + h.second.id
 
-main() uses io alloc mem:
+main() uses io alloc state:
  acc uint = 0
  acc += run_replace(true, 3) !bad: 50
  acc += run_replace(false, 4) !bad: 60
@@ -1255,7 +1255,7 @@ main() uses io alloc mem:
         code = OWNER_PRELUDE + f"""
 mut g_defers uint = 0
 
-work(mode uint) uint!bad uses alloc mem:
+work(mode uint) uint!bad uses alloc state:
  o1 = mk_owner(1)
  defer: g_defers = g_defers * 10 + 1
  o2 = mk_owner(2)
@@ -1268,7 +1268,7 @@ work(mode uint) uint!bad uses alloc mem:
  defer: g_defers = g_defers * 10 + 3
  o1.id + o2.id + o3.id
 
-main() uses io alloc mem:
+main() uses io alloc state:
  r0 = work(0) !bad: 77
  r1 = work(1) !bad: 88
  r2 = work(2) !bad: 99
@@ -1284,7 +1284,7 @@ main() uses io alloc mem:
 pick_owner(flag bool) Owner uses alloc:
  if flag: mk_owner({a}) else: mk_owner({b})
 
-main() uses io alloc mem:
+main() uses io alloc state:
  acc uint = 0
  if true:
   x = pick_owner(true)
@@ -1307,13 +1307,13 @@ enum Boxed:
  Two(Pair<Owner, Owner>)
  Empty
 
-run_boxed(b Boxed) uint uses alloc mem:
+run_boxed(b Boxed) uint uses alloc state:
  match b:
   One(o): o.id
   Two(p): p.left.id * 10 + p.right.id
   .Empty: 0
 
-main() uses io alloc mem:
+main() uses io alloc state:
  s1 = run_boxed(Boxed.One(mk_owner({a})))
  s2 = run_boxed(Boxed.Two(Pair<Owner, Owner>{{left=mk_owner({b}) right=mk_owner({c})}}))
  s3 = run_boxed(Boxed.Empty)
@@ -1325,7 +1325,7 @@ main() uses io alloc mem:
 
     if tpl == "drop_loop_break_continue_err":
         code = OWNER_PRELUDE + f"""
-loop_work(fail_at uint) uint!bad uses alloc mem:
+loop_work(fail_at uint) uint!bad uses alloc state:
  acc uint = 0
  for i..6:
   o = mk_owner(i + 1)
@@ -1335,7 +1335,7 @@ loop_work(fail_at uint) uint!bad uses alloc mem:
   if i == 4: break
  acc
 
-main() uses io alloc mem:
+main() uses io alloc state:
  r1 = loop_work(99) !bad: 500
  r2 = loop_work(3) !bad: 600
  print_u(r1 + r2)
@@ -1350,11 +1350,11 @@ Owner.check(a str, b str, fail_now bool) uint!bad:
  if fail_now: fail bad
  self.id + a.len + b.len + self.buf.len
 
-drive(fail_now bool) uint!bad uses alloc mem:
+drive(fail_now bool) uint!bad uses alloc state:
  o = mk_owner({a})
  o.check(f"x={{o.id + {b}}}", f"y={{o.buf}}:{c}", fail_now)?
 
-main() uses io alloc mem:
+main() uses io alloc state:
  r1 = drive(false) !bad: 100
  r2 = drive(true) !bad: 200
  print_u(r1 + r2)
@@ -2206,12 +2206,12 @@ refl_score<T>(v *T, mult uint = {a}, bias uint = {b}) uint:
   if f.type.kind == "str": acc += (*f.ptr(v)).len * 5
  acc
 
-run_step(ok bool, id uint, rec *MetaRec) uint!bad uses alloc mem:
+run_step(ok bool, id uint, rec *MetaRec) uint!bad uses alloc state:
  o = mk_owner(id)
  if !ok: fail bad
  o.id + o.buf.len + refl_score<MetaRec>(rec, bias={c} mult=2)
 
-main() uses io alloc mem:
+main() uses io alloc state:
  r = MetaRec{{a={a} b=-{b} tag="mega"}}
  v1 = run_step(true, 1, &r) !bad: 100
  v2 = run_step(false, 2, &r) !bad: 200
@@ -2324,14 +2324,14 @@ eval_one(eng Engine, xs const []uint, bonus uint) S24!bad:
 
 apply_u(f Fn(uint) uint, v uint) uint: f(v)
 
-eval_all(eng Engine, xs const []uint, bonus uint = {c}) uint uses alloc mem:
+eval_all(eng Engine, xs const []uint, bonus uint = {c}) uint uses alloc state:
  o = mk_owner(1)
  defer: g_trace += 1
  s = eval_one(eng, xs, apply_u(|v| v + bonus + o.buf.len, 1)) !bad: S24{{a=7 b=8 c=9}}
  p = Pair<S24, Empty>{{left=s right=Empty{{}}}}
  p.left.a + p.left.b + p.left.c + Pair<S24, Empty>.size
 
-main() uses io alloc mem:
+main() uses io alloc state:
  arr uint[4] = [{a}, {b}, {c}, 5]
  arr[0] += 1
  arr[2] += 2

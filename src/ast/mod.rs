@@ -350,6 +350,7 @@ pub enum Stmt {
     Unpack {
         names: Vec<String>,
         value: ExprId,
+        shadow: bool,
     },
 }
 

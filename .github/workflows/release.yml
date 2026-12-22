@@ -23,7 +23,34 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce immutable Action SHA pins across workflows
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          for path in (Path(".github/workflows/release.yml"), Path(".github/workflows/ci.yml")):
+              refs = re.findall(r"^\s*uses:\s*([^#\s]+)", path.read_text(encoding="utf-8"), re.M)
+              assert refs, f"no Action references found in {path}"
+              mutable = [ref for ref in refs if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref)]
+              assert not mutable, f"{path} Actions must pin full 40-char commit SHAs: {mutable}"
+              print(f"Verified {len(refs)} immutable SHA-pinned Actions in {path}")
+          PY
+
+      - name: Verify release tag commit is merged into origin/main
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "ERROR: release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          echo "Verified ${GITHUB_REF_NAME} (${GITHUB_SHA}) is reachable from origin/main"
 
       - name: Validate Cargo.toml, selfhost version, and tag
         id: ver
@@ -72,20 +99,24 @@ jobs:
     runs-on: macos-15
     needs: meta
     timeout-minutes: 30
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust stable + clippy
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Core Rust checks, Stage 0 build, and 8/8 DDC bootstrap
         run: |
@@ -147,12 +178,24 @@ jobs:
           set -euo pipefail
           WIN_TMP="$(mktemp -d)"
           trap 'rm -rf "$WIN_TMP"' EXIT
-          QQ_STD=std ./bin/qq build -t x86_64-windows --release selfhost/src/main.qq -o "$WIN_TMP/qq.exe"
+          QQ_STD=std ./bin/qq build -t x86_64-windows --release --verify-output selfhost/src/main.qq -o "$WIN_TMP/qq.exe"
           python3 bench/validate_bins.py --pe-x64 "$WIN_TMP/qq.exe"
           python3 -B scripts/package.py "$REL_TAG" x86_64-windows "$WIN_TMP/qq.exe"
 
+      - name: Attest macOS ARM64 release archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-aarch64-macos.tar.gz
+
+      - name: Attest Windows x64 release archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-x86_64-windows.zip
+
       - name: Upload macOS ARM64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-aarch64-macos
           path: dist/qq-*-aarch64-macos.tar.gz
@@ -160,7 +203,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows x64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-x86_64-windows
           path: dist/qq-*-x86_64-windows.zip
@@ -168,7 +211,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload cross-compiled CI binaries for Windows verification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-bins
           path: ci-bins/
@@ -185,10 +228,10 @@ jobs:
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download cross-compiled CI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ci-bins
           path: ci-bins
@@ -197,7 +240,7 @@ jobs:
         run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
 
       - name: Download Windows x64 release archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-x86_64-windows
           path: dist
@@ -290,12 +333,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: meta
     timeout-minutes: 25
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Ensure clang is installed
         run: |
@@ -303,10 +350,10 @@ jobs:
           clang --version
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Core Rust tests, Stage 1-3 C11 fixed point, and .so check
         run: |
@@ -368,8 +415,14 @@ jobs:
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
+      - name: Attest Linux x64 release archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-x86_64-linux.tar.gz
+
       - name: Upload Linux x64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-x86_64-linux
           path: dist/qq-*-x86_64-linux.tar.gz
@@ -381,12 +434,16 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: meta
     timeout-minutes: 25
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     env:
       REL_TAG: ${{ needs.meta.outputs.tag }}
       REL_VER: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Ensure clang is installed
         run: |
@@ -394,10 +451,10 @@ jobs:
           clang --version
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 C11 fixed point & .so check
         run: |
@@ -458,8 +515,14 @@ jobs:
           )
           echo "OK: clean-directory install gate passed for ${PKG}.tar.gz"
 
+      - name: Attest Linux ARM64 release archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/qq-${{ env.REL_TAG }}-aarch64-linux.tar.gz
+
       - name: Upload Linux ARM64 release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-aarch64-linux
           path: dist/qq-*-aarch64-linux.tar.gz
@@ -476,10 +539,18 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml version and origin/main ancestry
         run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "ERROR: release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
           python3 - <<'PY'
           import os, re
           from pathlib import Path
@@ -489,11 +560,11 @@ jobs:
           want = f"v{ver}"
           got = os.environ["GITHUB_REF_NAME"]
           assert got == want, f"tag mismatch: {got!r} != {want!r}"
-          print(f"Verified tag {got} == Cargo.toml v{ver}")
+          print(f"Verified tag {got} == Cargo.toml v{ver} and reachable from origin/main")
           PY
 
       - name: Download all verified release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: release-assets

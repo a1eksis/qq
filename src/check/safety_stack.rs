@@ -193,12 +193,12 @@ impl Checker<'_> {
                     out.def(name);
                     self.scan_expr_stack(arena, *value, out);
                 }
-                Stmt::Unpack { names, value } => {
+                Stmt::Unpack { names, value, shadow } => {
                     let vt = self.expr_ty[value.0 as usize];
                     self.add_stack_slot(&mut out.cur, vt);
                     if vt != NO_TY && let Ty::Struct(sid) = *self.types.get(vt) {
                         for (i, nm) in names.iter().enumerate() {
-                            if nm != "_" && !out.in_scope(nm) {
+                            if nm != "_" && (*shadow || !out.in_scope(nm)) {
                                 out.def(nm);
                                 if let Some(f) = self.types.structs[sid.0 as usize].fields.get(i) {
                                     self.add_stack_slot(&mut out.cur, f.ty);
@@ -401,10 +401,11 @@ impl Checker<'_> {
             Expr::Binary { lhs, rhs, .. } | Expr::Index { base: lhs, idx: rhs, .. } => { self.scan_expr_stack(arena, *lhs, out); self.scan_expr_stack(arena, *rhs, out); }
             Expr::Str(_) => { out.cur = align_up(out.cur, 8).saturating_add(16); }
             Expr::FStr(ps) => {
-                let et = self.expr_ty[id.0 as usize];
-                if et != NO_TY { self.add_stack_slot(&mut out.cur, et); }
+                let stack_buf = matches!(self.expr_res.get(&id), Some(ExprRes::FStr { mode: FStrMode::ViewStack, .. }));
+                if stack_buf { out.cur = align_up(out.cur, 16).saturating_add(288); }
+                else { let et = self.expr_ty[id.0 as usize]; if et != NO_TY { self.add_stack_slot(&mut out.cur, et); } }
                 if let Some(ExprRes::FStr { buf_new, parts, close_fn, .. }) = self.expr_res.get(&id) {
-                    out.callees.push(*buf_new);
+                    if !stack_buf { out.callees.push(*buf_new); }
                     out.callees.extend(close_fn);
                     for &f in parts { out.callees.push(f); }
                 }

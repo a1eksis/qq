@@ -737,7 +737,7 @@ TRAP_PROGRAMS: dict[str, tuple[str, int]] = {
     "trap_global_try": (
         r'''read() uint!bad: fail bad
 mut G=read()?
-main() int uses mem: G as int
+main() int uses state: G as int
 ''',
         0x11,
     ),

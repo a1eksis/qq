@@ -151,7 +151,8 @@ pkg Box.hidden() uint: HIDDEN
     assert any("parse_u64(s str) uint!badint" in r["sig"] for r in decimals if r["mod"] == "str")
     exact = run("find", "allocation-free decimal parsing", "--json", std=std)
     assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)
-    for query, mod, name in (("stream compressed file", "gzip_enc", "encoder"),
+    for query, mod, name in (("log.info", "log", "info"),
+                             ("stream compressed file", "gzip_enc", "encoder"),
                              ("string view", "str", "Buf.as_str"),
                              ("decimal to string", "decimal", "Decimal.to_str"),
                              ("buffer append decimal", "decimal", "Decimal.write_into"),

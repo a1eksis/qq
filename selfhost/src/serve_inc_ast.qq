@@ -1,0 +1,383 @@
+/// Structural AST diff, lambda check, and cross-context body copier for incremental `qq serve`.
+import ast.*
+
+_same_strs(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na: if a.strs[sa + i] != b.strs[sb + i]: return false
+ true
+
+_same_ty_ids(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na: if !same_ty(a, b, a.ids[sa + i], b.ids[sb + i]): return false
+ true
+
+_same_expr_ids(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na: if !same_expr(a, b, a.ids[sa + i], b.ids[sb + i]): return false
+ true
+
+same_imports(a, b const *Ctx, ma, mb Mod) bool:
+ if ma.imp_n != mb.imp_n: return false
+ for i..ma.imp_n:
+  ia = a.imports[ma.imp_s + i]; ib = b.imports[mb.imp_s + i]
+  if ia.path != ib.path || ia.alias != ib.alias || ia.kind != ib.kind || ia.item_n != ib.item_n: return false
+  for j..ia.item_n: if a.imp_items[ia.item_s + j].name != b.imp_items[ib.item_s + j].name: return false
+ true
+
+same_ty(a, b const *Ctx, ta, tb uint) bool:
+ if ta == NO || tb == NO: return ta == tb
+ ea = &a.tys[ta]; eb = &b.tys[tb]
+ if ea.kind != eb.kind || ea.flag != eb.flag: return false
+ match ea.kind:
+  TE_VOID: true
+  TE_NAMED: ea.s == eb.s
+  TE_QUAL: ea.s == eb.s && ea.s2 == eb.s2
+  TE_GENERIC: ea.s == eb.s && ea.s2 == eb.s2 && _same_ty_ids(a, b, ea.a, ea.b, eb.a, eb.b)
+  TE_PTR | TE_SLICE | TE_OPT: same_ty(a, b, ea.a, eb.a)
+  TE_ARRAY: ea.b == eb.b && ea.s == eb.s && ea.s2 == eb.s2 && same_ty(a, b, ea.a, eb.a)
+  TE_FNPTR: _same_ty_ids(a, b, ea.a, ea.b, eb.a, eb.b) && same_ty(a, b, ea.c, eb.c)
+  TE_CLOSURE: ea.s == eb.s && _same_ty_ids(a, b, ea.a, ea.b, eb.a, eb.b) && same_ty(a, b, ea.c, eb.c)
+  TE_TUPLE: _same_ty_ids(a, b, ea.a, ea.b, eb.a, eb.b)
+  _: false
+
+_same_if(a, b const *Ctx, ia, ib uint) bool:
+ da = &a.ifs[ia]; db = &b.ifs[ib]
+ if da.has_bind != db.has_bind || da.bind != db.bind || da.el_n != db.el_n: return false
+ if !same_expr(a, b, da.cond, db.cond) || !same_stmts(a, b, da.th_s, da.th_n, db.th_s, db.th_n): return false
+ for i..da.el_n:
+  ea = &a.elifs[da.el_s + i]; eb = &b.elifs[db.el_s + i]
+  if ea.has_bind != eb.has_bind || ea.bind != eb.bind || !same_expr(a, b, ea.cond, eb.cond) || !same_stmts(a, b, ea.b_s, ea.b_n, eb.b_s, eb.b_n): return false
+ same_stmts(a, b, da.eb_s, da.eb_n, db.eb_s, db.eb_n)
+
+_same_pat(a, b const *Ctx, pa, pb Pat) bool:
+ if pa.kind != pb.kind || pa.s != pb.s || pa.ival != pb.ival || pa.neg != pb.neg: return false
+ if pa.ival2 != pb.ival2 || pa.neg2 != pb.neg2 || pa.incl != pb.incl || pa.dot != pb.dot || pa.is_bool != pb.is_bool: return false
+ _same_strs(a, b, pa.b_s, pa.b_n, pb.b_s, pb.b_n)
+
+_same_arms(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na:
+  aa = &a.arms[sa + i]; ab = &b.arms[sb + i]
+  if aa.p_n != ab.p_n: return false
+  for j..aa.p_n: if !_same_pat(a, b, a.pats[aa.p_s + j], b.pats[ab.p_s + j]): return false
+  if !same_stmts(a, b, aa.b_s, aa.b_n, ab.b_s, ab.b_n): return false
+ true
+
+same_expr(a, b const *Ctx, ea, eb uint) bool:
+ if ea == NO || eb == NO: return ea == eb
+ x = &a.exprs[ea]; y = &b.exprs[eb]
+ if x.kind != y.kind || x.flag != y.flag || x.ival != y.ival || x.s != y.s: return false
+ match x.kind:
+  EK_INT | EK_FLOAT | EK_BOOL | EK_CHAR | EK_STR | EK_NONE | EK_IDENT | EK_DOTIDENT: true
+  EK_UNARY: x.a == y.a && same_expr(a, b, x.b, y.b)
+  EK_CAST: same_ty(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b)
+  EK_BINARY: x.a == y.a && same_expr(a, b, x.b, y.b) && same_expr(a, b, x.c, y.c)
+  EK_CHAINED:
+   if x.d != y.d || !_same_expr_ids(a, b, x.a, x.b, y.a, y.b): return false
+   for i..x.d: if a.ids[x.c + i] != b.ids[y.c + i]: return false
+   true
+  EK_IN: same_expr(a, b, x.a, y.a) && _same_expr_ids(a, b, x.b, x.c, y.b, y.c)
+  EK_ADDROF | EK_DEREF | EK_FIELD | EK_TRY: same_expr(a, b, x.a, y.a)
+  EK_INDEX | EK_COALESCE: same_expr(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b)
+  EK_SLICE: same_expr(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b) && same_expr(a, b, x.c, y.c)
+  EK_CALL:
+   if !same_expr(a, b, x.a, y.a) || !_same_ty_ids(a, b, x.b, x.c, y.b, y.c): return false
+   for i..x.ival:
+    ca = &a.cargs[x.d + i]; cb = &b.cargs[y.d + i]
+    if ca.has_name != cb.has_name || ca.is_def != cb.is_def || ca.name != cb.name || !same_expr(a, b, ca.val, cb.val): return false
+   true
+  EK_STRUCT:
+   if x.c != y.c || !same_ty(a, b, x.a, y.a): return false
+   for i..x.c:
+    la = &a.lfields[x.b + i]; lb = &b.lfields[y.b + i]
+    if la.has_name != lb.has_name || la.name != lb.name || !same_expr(a, b, la.val, lb.val): return false
+   true
+  EK_ARRAY: _same_expr_ids(a, b, x.a, x.b, y.a, y.b)
+  EK_FSTR: _same_expr_ids(a, b, x.a, x.c, y.a, y.c) && _same_strs(a, b, x.b, x.c, y.b, y.c)
+  EK_IF: _same_if(a, b, x.a, y.a)
+  EK_MATCH: same_expr(a, b, x.a, y.a) && _same_arms(a, b, x.b, x.c, y.b, y.c)
+  EK_TRUST: same_stmts(a, b, x.a, x.b, y.a, y.b)
+  EK_GENERIC_REF: same_expr(a, b, x.a, y.a) && _same_ty_ids(a, b, x.b, x.c, y.b, y.c)
+  EK_CATCH:
+   if x.c != y.c || !same_expr(a, b, x.a, y.a): return false
+   for i..x.c:
+    ca = &a.carms[x.b + i]; cb = &b.carms[y.b + i]
+    if !_same_strs(a, b, ca.tag_s, ca.tag_n, cb.tag_s, cb.tag_n) || !same_stmts(a, b, ca.b_s, ca.b_n, cb.b_s, cb.b_n): return false
+   true
+  EK_LAMBDA:
+   if x.b != y.b: return false
+   for i..x.b:
+    la = &a.lam_params[x.a + i]; lb = &b.lam_params[y.a + i]
+    if la.name != lb.name || !same_ty(a, b, la.ty, lb.ty): return false
+   same_stmts(a, b, x.c, x.d, y.c, y.d)
+  _: false
+
+same_stmt(a, b const *Ctx, sa, sb uint) bool:
+ x = &a.stmts[sa]; y = &b.stmts[sb]
+ if x.kind != y.kind || x.flag != y.flag || x.s != y.s || x.s2 != y.s2: return false
+ match x.kind:
+  SK_EXPR | SK_INCDEC | SK_RETURN | SK_WITH | SK_USE: same_expr(a, b, x.a, y.a)
+  SK_DECL: same_ty(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b)
+  SK_ASSIGN: x.b == y.b && same_expr(a, b, x.a, y.a) && same_expr(a, b, x.c, y.c)
+  SK_FAIL | SK_BREAK | SK_CONT: true
+  SK_GUARD: x.b == y.b && same_expr(a, b, x.a, y.a) && (x.b != GK_RETURN || same_expr(a, b, x.c, y.c))
+  SK_IF: _same_if(a, b, x.a, y.a)
+  SK_WHILE: same_expr(a, b, x.a, y.a) && same_stmts(a, b, x.b, x.c, y.b, y.c) && _same_expr_ids(a, b, x.e, x.f, y.e, y.f)
+  SK_FOR_RANGE: same_expr(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b) && same_expr(a, b, x.filter as uint, y.filter as uint) && same_stmts(a, b, x.c, x.d, y.c, y.d) && _same_expr_ids(a, b, x.e, x.f, y.e, y.f)
+  SK_FOR_ITER: same_expr(a, b, x.a, y.a) && same_expr(a, b, x.b, y.b) && same_stmts(a, b, x.c, x.d, y.c, y.d) && _same_expr_ids(a, b, x.e, x.f, y.e, y.f)
+  SK_MATCH: same_expr(a, b, x.a, y.a) && _same_arms(a, b, x.b, x.c, y.b, y.c)
+  SK_DEFER | SK_TRUST: same_stmts(a, b, x.a, x.b, y.a, y.b)
+  SK_UNPACK: _same_strs(a, b, x.a, x.b, y.a, y.b) && same_expr(a, b, x.c, y.c)
+  _: false
+
+same_stmts(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na: if !same_stmt(a, b, a.ids[sa + i], b.ids[sb + i]): return false
+ true
+
+_same_params(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na:
+  pa = &a.params[sa + i]; pb = &b.params[sb + i]
+  if pa.name != pb.name || pa.use_fields != pb.use_fields || !same_ty(a, b, pa.ty, pb.ty) || !same_expr(a, b, pa.def_e, pb.def_e): return false
+ true
+
+_same_fields(a, b const *Ctx, sa, na, sb, nb uint) bool:
+ if na != nb: return false
+ for i..na:
+  fa = &a.fields[sa + i]; fb = &b.fields[sb + i]
+  if fa.name != fb.name || !same_ty(a, b, fa.ty, fb.ty): return false
+ true
+
+same_decl_non_body(a, b const *Ctx, da, db Decl) bool:
+ if da.kind != db.kind || da.name != db.name || da.link != db.link || da.is_pkg != db.is_pkg || da.flag != db.flag: return false
+ match da.kind:
+  DK_STRUCT: _same_strs(a, b, da.a, da.b, db.a, db.b) && _same_fields(a, b, da.c, da.d, db.c, db.d)
+  DK_ENUM:
+   if da.d != db.d || !_same_strs(a, b, da.a, da.b, db.a, db.b): return false
+   for i..da.d:
+    va = &a.variants[da.c + i]; vb = &b.variants[db.c + i]
+    if va.name != vb.name || !_same_fields(a, b, va.f_s, va.f_n, vb.f_s, vb.f_n): return false
+   true
+  DK_IFACE:
+   if da.b != db.b: return false
+   for i..da.b:
+    ma = &a.imethods[da.a + i]; mb = &b.imethods[db.a + i]
+    if ma.name != mb.name || !_same_params(a, b, ma.par_s, ma.par_n, mb.par_s, mb.par_n) || !same_ty(a, b, ma.ret, mb.ret) || !_same_strs(a, b, ma.eff_s, ma.eff_n, mb.eff_s, mb.eff_n): return false
+   true
+  DK_ERRALIAS: _same_strs(a, b, da.a, da.b, db.a, db.b) && _same_strs(a, b, da.c, da.d, db.c, db.d)
+  DK_CONST | DK_GLOBAL: same_ty(a, b, da.ty, db.ty) && same_expr(a, b, da.val, db.val)
+  DK_EXTERN:
+   if !same_ty(a, b, da.ty, db.ty) || !_same_params(a, b, da.a, da.b, db.a, db.b) || !_same_strs(a, b, da.c, da.d, db.c, db.d): return false
+   if da.val == NO || db.val == NO: return da.val == db.val
+   ea = &a.ext_clauses[da.val]; eb = &b.ext_clauses[db.val]
+   _same_expr_ids(a, b, ea.req_s, ea.req_n, eb.req_s, eb.req_n) && _same_expr_ids(a, b, ea.ens_s, ea.ens_n, eb.ens_s, eb.ens_n)
+  DK_FN:
+   fa = &a.fndecls[da.a]; fb = &b.fndecls[db.a]
+   if fa.name != fb.name || fa.recv != fb.recv || fa.is_pkg != fb.is_pkg || fa.fallible != fb.fallible || fa.has_err != fb.has_err: return false
+   if !_same_strs(a, b, fa.rtp_s, fa.rtp_n, fb.rtp_s, fb.rtp_n) || !_same_strs(a, b, fa.tp_s, fa.tp_n, fb.tp_s, fb.tp_n): return false
+   if !_same_params(a, b, fa.par_s, fa.par_n, fb.par_s, fb.par_n) || !same_ty(a, b, fa.ret, fb.ret): return false
+   if !_same_strs(a, b, fa.ea_s, fa.ea_n, fb.ea_s, fb.ea_n) || !_same_strs(a, b, fa.es_s, fa.es_n, fb.es_s, fb.es_n) || !_same_strs(a, b, fa.eff_s, fa.eff_n, fb.eff_s, fb.eff_n): return false
+   _same_expr_ids(a, b, fa.req_s, fa.req_n, fb.req_s, fb.req_n) && _same_expr_ids(a, b, fa.ens_s, fa.ens_n, fb.ens_s, fb.ens_n)
+  DK_TEST: true
+  _: false
+
+// --- Lambda check ---
+
+_has_lam_if(ctx const *Ctx, id uint) bool:
+ d = &ctx.ifs[id]
+ if _has_lam_e(ctx, d.cond) || has_lambda_stmts(ctx, d.th_s, d.th_n) || has_lambda_stmts(ctx, d.eb_s, d.eb_n): return true
+ for i..d.el_n { el = &ctx.elifs[d.el_s + i]; if _has_lam_e(ctx, el.cond) || has_lambda_stmts(ctx, el.b_s, el.b_n): return true }
+ false
+
+_has_lam_arms(ctx const *Ctx, s, n uint) bool:
+ for i..n { ar = &ctx.arms[s + i]; if has_lambda_stmts(ctx, ar.b_s, ar.b_n): return true }
+ false
+
+_has_lam_ids(ctx const *Ctx, s, n uint) bool:
+ for i..n { if _has_lam_e(ctx, ctx.ids[s + i]): return true }
+ false
+
+_has_lam_e(ctx const *Ctx, id uint) bool:
+ if id == NO: return false
+ ex = &ctx.exprs[id]
+ match ex.kind:
+  EK_LAMBDA: true
+  EK_UNARY | EK_CAST: _has_lam_e(ctx, ex.b)
+  EK_BINARY: _has_lam_e(ctx, ex.b) || _has_lam_e(ctx, ex.c)
+  EK_INDEX | EK_COALESCE: _has_lam_e(ctx, ex.a) || _has_lam_e(ctx, ex.b)
+  EK_ADDROF | EK_DEREF | EK_FIELD | EK_TRY | EK_GENERIC_REF: _has_lam_e(ctx, ex.a)
+  EK_SLICE: _has_lam_e(ctx, ex.a) || _has_lam_e(ctx, ex.b) || _has_lam_e(ctx, ex.c)
+  EK_CALL:
+   if _has_lam_e(ctx, ex.a): return true
+   for i..ex.ival { if _has_lam_e(ctx, ctx.cargs[ex.d + i].val): return true }
+   false
+  EK_STRUCT:
+   for i..ex.c { if _has_lam_e(ctx, ctx.lfields[ex.b + i].val): return true }
+   false
+  EK_ARRAY | EK_CHAINED: _has_lam_ids(ctx, ex.a, ex.b)
+  EK_FSTR: _has_lam_ids(ctx, ex.a, ex.c)
+  EK_IN: _has_lam_e(ctx, ex.a) || _has_lam_ids(ctx, ex.b, ex.c)
+  EK_IF: _has_lam_if(ctx, ex.a)
+  EK_MATCH: _has_lam_e(ctx, ex.a) || _has_lam_arms(ctx, ex.b, ex.c)
+  EK_TRUST: has_lambda_stmts(ctx, ex.a, ex.b)
+  EK_CATCH: true
+  _: false
+
+has_lambda_stmts(ctx const *Ctx, s, n uint) bool:
+ for i..n:
+  st = &ctx.stmts[ctx.ids[s + i]]
+  match st.kind:
+   SK_EXPR | SK_INCDEC | SK_RETURN | SK_WITH | SK_USE: if _has_lam_e(ctx, st.a): return true
+   SK_DECL: if _has_lam_e(ctx, st.b): return true
+   SK_ASSIGN: if _has_lam_e(ctx, st.a) || _has_lam_e(ctx, st.c): return true
+   SK_FAIL: return true
+   SK_GUARD: if st.b == GK_FAIL || _has_lam_e(ctx, st.a) || (st.b == GK_RETURN && _has_lam_e(ctx, st.c)): return true
+   SK_IF: if _has_lam_if(ctx, st.a): return true
+   SK_WHILE: if _has_lam_e(ctx, st.a) || has_lambda_stmts(ctx, st.b, st.c) || _has_lam_ids(ctx, st.e, st.f): return true
+   SK_FOR_RANGE: if _has_lam_e(ctx, st.a) || _has_lam_e(ctx, st.b) || _has_lam_e(ctx, st.filter as uint) || has_lambda_stmts(ctx, st.c, st.d) || _has_lam_ids(ctx, st.e, st.f): return true
+   SK_FOR_ITER: if _has_lam_e(ctx, st.a) || _has_lam_e(ctx, st.b) || has_lambda_stmts(ctx, st.c, st.d) || _has_lam_ids(ctx, st.e, st.f): return true
+   SK_MATCH: if _has_lam_e(ctx, st.a) || _has_lam_arms(ctx, st.b, st.c): return true
+   SK_DEFER | SK_TRUST: if has_lambda_stmts(ctx, st.a, st.b): return true
+   SK_UNPACK: if _has_lam_e(ctx, st.c): return true
+   _: _ = 0
+ false
+
+// --- Cross-context AST copier (relocates file -> fi; callers reject EK_LAMBDA upfront) ---
+
+_copy_strs(live *serve_inc.Live, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ dst = live.sm.ctx; st = dst.strs.len; dst.strs.reserve(n)
+ for i..n: dst.strs.push(live.tmp.strs[s + i])
+ st
+
+_copy_u_ids(live *serve_inc.Live, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ dst = live.sm.ctx; st = dst.ids.len; dst.ids.reserve(n)
+ for i..n: dst.ids.push(live.tmp.ids[s + i])
+ st
+
+_copy_ty_ids(live *serve_inc.Live, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ st = live.sm.ctx.ids.len; live.sm.ctx.ids.grow_zeros(st + n)
+ for i..n { v = _copy_ty(live, live.tmp.ids[s + i]); live.sm.ctx.ids[st + i] = v }
+ st
+
+_copy_ty(live *serve_inc.Live, id uint) uint uses alloc:
+ if id == NO: return NO
+ te = live.tmp.tys[id]
+ match te.kind:
+  TE_GENERIC: te.a = _copy_ty_ids(live, te.a, te.b)
+  TE_PTR | TE_SLICE | TE_ARRAY | TE_OPT: te.a = _copy_ty(live, te.a)
+  TE_FNPTR | TE_CLOSURE: { te.a = _copy_ty_ids(live, te.a, te.b); te.c = _copy_ty(live, te.c) }
+  TE_TUPLE: te.a = _copy_ty_ids(live, te.a, te.b)
+  _: _ = 0
+ add_te(live.sm.ctx, te)
+
+_copy_expr_ids(live *serve_inc.Live, fi, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ st = live.sm.ctx.ids.len; live.sm.ctx.ids.grow_zeros(st + n)
+ for i..n { v = _copy_opt_e(live, fi, live.tmp.ids[s + i]); live.sm.ctx.ids[st + i] = v }
+ st
+
+_copy_opt_e(live *serve_inc.Live, fi, id uint) uint uses alloc:
+ if id == NO: NO else: _copy_expr(live, fi, id)
+
+_copy_if(live *serve_inc.Live, fi, id uint) uint uses alloc:
+ d = live.tmp.ifs[id]
+ nc = _copy_expr(live, fi, d.cond)
+ nth = copy_stmts(live, fi, d.th_s, d.th_n)
+ nel_s = live.sm.ctx.elifs.len; live.sm.ctx.elifs.reserve(d.el_n)
+ for i..d.el_n: live.sm.ctx.elifs.push(live.tmp.elifs[d.el_s + i])
+ for i..d.el_n:
+  el = live.tmp.elifs[d.el_s + i]
+  ec = _copy_expr(live, fi, el.cond)
+  eb = copy_stmts(live, fi, el.b_s, el.b_n)
+  live.sm.ctx.elifs[nel_s + i].cond = ec; live.sm.ctx.elifs[nel_s + i].b_s = eb
+ neb = copy_stmts(live, fi, d.eb_s, d.eb_n)
+ nid = live.sm.ctx.ifs.len
+ live.sm.ctx.ifs.push(IfData{bind=d.bind has_bind=d.has_bind cond=nc th_s=nth th_n=d.th_n el_s=nel_s el_n=d.el_n eb_s=neb eb_n=d.eb_n})
+ nid
+
+_copy_arms(live *serve_inc.Live, fi, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ st = live.sm.ctx.arms.len; live.sm.ctx.arms.reserve(n)
+ for i..n: live.sm.ctx.arms.push(live.tmp.arms[s + i])
+ for i..n:
+  ar = live.tmp.arms[s + i]
+  ps = live.sm.ctx.pats.len; live.sm.ctx.pats.reserve(ar.p_n)
+  for j..ar.p_n:
+   pt = live.tmp.pats[ar.p_s + j]
+   pt.b_s = _copy_strs(live, pt.b_s, pt.b_n)
+   live.sm.ctx.pats.push(pt)
+  live.sm.ctx.arms[st + i].p_s = ps
+  bs = copy_stmts(live, fi, ar.b_s, ar.b_n)
+  live.sm.ctx.arms[st + i].b_s = bs
+ st
+
+_copy_expr(live *serve_inc.Live, fi, id uint) uint uses alloc:
+ ex = live.tmp.exprs[id]; ne = ex; ne.file = fi
+ match ex.kind:
+  EK_UNARY: ne.b = _copy_expr(live, fi, ex.b)
+  EK_CAST: { ne.a = _copy_ty(live, ex.a); ne.b = _copy_expr(live, fi, ex.b) }
+  EK_BINARY: { ne.b = _copy_expr(live, fi, ex.b); ne.c = _copy_expr(live, fi, ex.c) }
+  EK_INDEX | EK_COALESCE: { ne.a = _copy_expr(live, fi, ex.a); ne.b = _copy_expr(live, fi, ex.b) }
+  EK_CHAINED: { ne.a = _copy_expr_ids(live, fi, ex.a, ex.b); ne.c = _copy_u_ids(live, ex.c, ex.d) }
+  EK_IN: { ne.a = _copy_expr(live, fi, ex.a); ne.b = _copy_expr_ids(live, fi, ex.b, ex.c) }
+  EK_ADDROF | EK_DEREF | EK_FIELD | EK_TRY: ne.a = _copy_expr(live, fi, ex.a)
+  EK_SLICE: { ne.a = _copy_expr(live, fi, ex.a); ne.b = _copy_opt_e(live, fi, ex.b); ne.c = _copy_opt_e(live, fi, ex.c) }
+  EK_CALL:
+   ne.a = _copy_expr(live, fi, ex.a)
+   if ex.c > 0: ne.b = _copy_ty_ids(live, ex.b, ex.c)
+   ds = live.sm.ctx.cargs.len; live.sm.ctx.cargs.reserve(ex.ival)
+   for i..ex.ival: live.sm.ctx.cargs.push(live.tmp.cargs[ex.d + i])
+   for i..ex.ival { v = _copy_expr(live, fi, live.tmp.cargs[ex.d + i].val); live.sm.ctx.cargs[ds + i].val = v }
+   ne.d = ds
+  EK_STRUCT:
+   if ex.a != NO: ne.a = _copy_ty(live, ex.a)
+   bs = live.sm.ctx.lfields.len; live.sm.ctx.lfields.reserve(ex.c)
+   for i..ex.c: live.sm.ctx.lfields.push(live.tmp.lfields[ex.b + i])
+   for i..ex.c { v = _copy_expr(live, fi, live.tmp.lfields[ex.b + i].val); live.sm.ctx.lfields[bs + i].val = v }
+   ne.b = bs
+  EK_ARRAY: ne.a = _copy_expr_ids(live, fi, ex.a, ex.b)
+  EK_FSTR: { ne.a = _copy_expr_ids(live, fi, ex.a, ex.c); ne.b = _copy_strs(live, ex.b, ex.c) }
+  EK_IF: ne.a = _copy_if(live, fi, ex.a)
+  EK_MATCH: { ne.a = _copy_expr(live, fi, ex.a); ne.b = _copy_arms(live, fi, ex.b, ex.c) }
+  EK_TRUST: ne.a = copy_stmts(live, fi, ex.a, ex.b)
+  EK_GENERIC_REF: { ne.a = _copy_expr(live, fi, ex.a); if ex.c > 0 { ne.b = _copy_ty_ids(live, ex.b, ex.c) } }
+  EK_CATCH:
+   ne.a = _copy_expr(live, fi, ex.a)
+   bs = live.sm.ctx.carms.len; live.sm.ctx.carms.reserve(ex.c)
+   for i..ex.c: live.sm.ctx.carms.push(live.tmp.carms[ex.b + i])
+   for i..ex.c:
+    ca = live.tmp.carms[ex.b + i]
+    ts = _copy_strs(live, ca.tag_s, ca.tag_n)
+    cbs = copy_stmts(live, fi, ca.b_s, ca.b_n)
+    live.sm.ctx.carms[bs + i].tag_s = ts; live.sm.ctx.carms[bs + i].b_s = cbs
+   ne.b = bs
+  _: _ = 0
+ add_e(live.sm.ctx, ne)
+
+_copy_stmt(live *serve_inc.Live, fi, id uint) uint uses alloc:
+ st = live.tmp.stmts[id]; ns = st; ns.file = fi
+ match st.kind:
+  SK_EXPR | SK_INCDEC | SK_WITH | SK_USE: ns.a = _copy_expr(live, fi, st.a)
+  SK_RETURN: ns.a = _copy_opt_e(live, fi, st.a)
+  SK_DECL: { ns.a = _copy_ty(live, st.a); ns.b = _copy_opt_e(live, fi, st.b) }
+  SK_ASSIGN: { ns.a = _copy_expr(live, fi, st.a); ns.c = _copy_expr(live, fi, st.c) }
+  SK_GUARD: { ns.a = _copy_expr(live, fi, st.a); if st.b == GK_RETURN { ns.c = _copy_opt_e(live, fi, st.c) } }
+  SK_IF: ns.a = _copy_if(live, fi, st.a)
+  SK_WHILE: { ns.a = _copy_expr(live, fi, st.a); ns.b = copy_stmts(live, fi, st.b, st.c); if st.f > 0 { ns.e = _copy_expr_ids(live, fi, st.e, st.f) } }
+  SK_FOR_RANGE: { ns.a = _copy_expr(live, fi, st.a); ns.b = _copy_expr(live, fi, st.b); if st.filter != NO { ns.filter = _copy_expr(live, fi, st.filter as uint) as word }; ns.c = copy_stmts(live, fi, st.c, st.d); if st.f > 0 { ns.e = _copy_expr_ids(live, fi, st.e, st.f) } }
+  SK_FOR_ITER: { ns.a = _copy_expr(live, fi, st.a); ns.b = _copy_opt_e(live, fi, st.b); ns.c = copy_stmts(live, fi, st.c, st.d); if st.f > 0 { ns.e = _copy_expr_ids(live, fi, st.e, st.f) } }
+  SK_MATCH: { ns.a = _copy_expr(live, fi, st.a); ns.b = _copy_arms(live, fi, st.b, st.c) }
+  SK_DEFER | SK_TRUST: ns.a = copy_stmts(live, fi, st.a, st.b)
+  SK_UNPACK: { ns.a = _copy_strs(live, st.a, st.b); ns.c = _copy_expr(live, fi, st.c) }
+  _: _ = 0
+ add_s(live.sm.ctx, ns)
+
+copy_stmts(live *serve_inc.Live, fi, s, n uint) uint uses alloc:
+ if n == 0: return 0
+ st = live.sm.ctx.ids.len; live.sm.ctx.ids.grow_zeros(st + n)
+ for i..n { v = _copy_stmt(live, fi, live.tmp.ids[s + i]); live.sm.ctx.ids[st + i] = v }
+ st

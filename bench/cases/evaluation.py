@@ -54,7 +54,7 @@ main() uses alloc:
         """mut g uint=3
 bump(p *uint) uint { *p+=1; *p }
 take(p *uint,n uint): *p+=n
-main() uses mem:
+main() uses state:
  x=g
  take(&x,bump(&x))
  assert(x==8 && g==3)

@@ -40,7 +40,7 @@ fn recursive_channel_elements() {
 
 #[test]
 fn foreign_fields() {
-    let dir = TempDir::with_mutex();
+    let dir = TempDir::with_std();
     // Foreign is_std struct invariant fields & opaque sync handles
     dir.rejects("vl", "import std/vec\nf(v *vec.Vec<uint>): v.len = 100\n", "E105");
     dir.rejects("vc", "import std/vec\nf(v *vec.Vec<uint>): v.cap = 100\n", "E105");
@@ -71,7 +71,7 @@ fn close_and_alias() {
     dir.rejects("rc", "struct S: x uint\nS.add(o *S): x += o.x\nf(c bool):\n a = S{x=1}\n b = S{x=2}\n (if c { &a } else { &b }).add(&a)\n", "E132");
     dir.rejects(
         "ga",
-        "mut G uint\nsw(a *uint, b *uint): *a = *b\nf() uses mem:\n p = &G\n q = &G\n sw(p, q)\n",
+        "mut G uint\nsw(a *uint, b *uint): *a = *b\nf() uses state:\n p = &G\n q = &G\n sw(p, q)\n",
         "E132",
     );
     dir.rejects("tr", "take(a *uint, b uint): *a = b\nf():\n x = 1\n take(&x, trust { x = 2; 1 })\n", "E132");
@@ -79,7 +79,7 @@ fn close_and_alias() {
 
 #[test]
 fn synchronization_and_network_handles() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_handles("struct WaitGroup: n uint\nstruct Atomic: v uint\nstruct SpinLock: state uint\n");
     // Additional foreign std invariant structs (sync + net)
     dir.rejects("wg", "import std/sync\nf(w *sync.WaitGroup): w.n = 1\n", "E105");
     dir.rejects("at", "import std/sync\nf(a *sync.Atomic): a.v = 1\n", "E105");
@@ -160,6 +160,11 @@ f() uses alloc:
         "iface S: put(p *uint) uses mem\nh(s S, p *uint) uses mem: s.put(p)\nf(s S) uses mem:\n x = 1\n h(s, &x)\n",
         "E122",
     );
+    dir.rejects(
+        "ig_state",
+        "iface S: put(p *uint) uses state\nh(s S, p *uint) uses state: s.put(p)\nf(s S) uses state:\n x = 1\n h(s, &x)\n",
+        "E122",
+    );
     dir.rejects("fp", "h(g fn(*uint), p *uint): g(p)\nf(g fn(*uint)):\n x = 1\n h(g, &x)\n", "E122");
     dir.accepts("ip", "iface A: add(x uint) uint\nstruct C: b uint\nC.add(x uint) uint: b + x\napply(a A, x uint) uint: a.add(x)\nf() uint:\n c = C{b=1}\n apply(&c, 2)\n");
 
@@ -179,7 +184,8 @@ f() uses alloc:
 
 #[test]
 fn http_and_network_handles() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_handles("");
+    dir.write("std/http.qq", "import std/str\nstruct Req: method str, path str, raw str.Buf\nstruct Resp: status uint, raw str.Buf\n");
     // http.Req / http.Resp foreign std invariant write requires MEM
     dir.rejects("req", "import std/http\nimport std/str\nf(r *http.Req): r.raw = str.buf_new()\n", "E105");
     dir.rejects("resp", "import std/http\nf(r *http.Resp): r.status = 200\n", "E105");
@@ -207,14 +213,14 @@ fn http_and_network_handles() {
 
 #[test]
 fn non_owning_use() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // UseBind on non-closing *uint compiles cleanly
     dir.accepts("use_ptr", "f() uint:\n x = 7\n if true:\n  use p = &x\n  _ = p\n x\n");
 }
 
 #[test]
 fn conditional_closes() {
-    let dir = TempDir::with_handles();
+    let dir = TempDir::with_std();
     // Close-then-overwrite & partial-path close & free
     dir.accepts(
         "cl_deref",
@@ -229,9 +235,13 @@ fn conditional_closes() {
     dir.accepts("cl_vec_str", "import std/vec\nf(s str) uint uses alloc:\n v = vec.new<str>()\n r = &s\n v.push(s)\n v.push(\"b\")\n x = (*r).len\n v.close()\n x\n");
 }
 
+const NESTED_WAIT_GROUP: &str = "Mutex.lock() uses sync: _ = h\nstruct WaitGroup: mu Mutex, cv Cond, n uint\n";
+
 #[test]
 fn foreign_fields_and_methods() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_handles(NESTED_WAIT_GROUP);
+    dir.write("std/regex.qq", "import std/vec\nstruct Regex: ops vec.Vec<uint>\n");
+    dir.write("std/http.qq", "import std/str\nimport std/vec\nstruct Resp: status uint, raw str.Buf, headers vec.Vec<str>\n");
     // regex.Regex is a foreign std invariant struct
     dir.rejects("re_lit", "import std/regex\nimport std/vec\nf(): _ = regex.Regex{ops=vec.new<uint>()}\n", "E105");
     dir.rejects("re_mut", "import std/regex\nf(r *regex.Regex): r.ops.len = 9\n", "E105");
@@ -254,7 +264,7 @@ fn invalidation_location() {
 
 #[test]
 fn deferred_cleanup() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // defer executed LIFO at block exit / return / tail return / break / continue
     dir.rejects(
         "ret_tail",
@@ -314,7 +324,8 @@ fn deferred_cleanup() {
 
 #[test]
 fn omitted_fields() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_handles(NESTED_WAIT_GROUP);
+    dir.write("std/async.qq", "import std/net\nstruct Runtime: poller net.Poller\n");
     // recursive no_empty on struct literals (omitted fields) & uninitialized globals
     for (n, src) in [
         ("c4_w.qq", "import std/net\nstruct W: ln net.TcpListener\nf(): _ = W{}\n"),
@@ -339,7 +350,7 @@ fn omitted_fields() {
 
 #[test]
 fn use_captures_target() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // use p = q snapshots target at entry & runs on break/continue
     dir.rejects("snap", "import std/vec\nf() uses alloc:\n v1 = vec.new<uint>()\n v2 = vec.new<uint>()\n q = &v1\n if true:\n  use p = q\n  _ = p\n  q = &v2\n _ = v2.len\n v1.close()\n v2.close()\n", "E123");
     dir.accepts("snap_ok", "import std/vec\nf() uses alloc:\n v1 = vec.new<uint>()\n v2 = vec.new<uint>()\n q = &v1\n if true:\n  use p = q\n  _ = p\n  q = &v2\n _ = v2.len\n v2.close()\n");
@@ -350,7 +361,7 @@ fn use_captures_target() {
 
 #[test]
 fn deferred_control_flow() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     // return and escaping break/continue inside defer rejected with E116; inner loop break allowed
     dir.rejects("ret", "f():\n defer: return\n", "E116");
     dir.rejects("brk", "f():\n for i..2:\n  _ = i\n  defer: break\n", "E116");
@@ -360,16 +371,9 @@ fn deferred_control_flow() {
 
 #[test]
 fn handle_fields_and_methods() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_handles("struct Barrier: mu Mutex, n uint\nstruct Once: state uint\n");
     dir.write("std/fs.qq", "import std/vec\nstruct File:\n fd int\nstruct DirList:\n raw str\n names vec.Vec<str>\n");
     dir.write("std/http.qq", "import std/net\nstruct Server:\n ln net.TcpListener\n");
-    dir.write(
-        "std/sync.qq",
-        &format!(
-            "{}\nstruct Mutex:\n h uint\nstruct Barrier:\n mu Mutex\n n uint\nstruct Once:\n state uint\n",
-            common::MINI_SYNC
-        ),
-    );
 
     // Invariant (non-empty lit & field write) -> E105
     for (name, src) in [
@@ -406,7 +410,7 @@ fn handle_fields_and_methods() {
 
 #[test]
 fn standard_library_value_types() {
-    let dir = TempDir::with_resources();
+    let dir = TempDir::with_std();
     dir.write("std/crypto.qq", "struct Sha256: n uint\n");
     dir.write("std/json.qq", "struct Parser: src str, pos uint\n");
     dir.write("std/time.qq", "struct Dur: ns uint\nstruct DateTime: off_sec int\n");

@@ -10,9 +10,9 @@ import time
 from pathlib import Path
 
 if __package__:
-    from .measure import ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from .measure import ROOT, RUN_A64, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
 else:
-    from measure import ROOT, RUN_A64, bench, fmt_rss, host, peak_rss, require_tools, run
+    from measure import ROOT, RUN_A64, bench_group, fmt_rss, host, peak_rss, require_tools, round_orders, run
 
 SRC = Path(ROOT) / "bench" / "links"
 PAGE = SRC / "fixture.html"
@@ -69,20 +69,21 @@ def measure(apps, runs):
     print(f"Median over {runs} measured batches after one warmup, "
           f"{PARSES} extractions or {REQUESTS} separate HTTP connections per batch.", flush=True)
     timings = {name: ([], []) for name in apps}
-    order = list(apps)
-    for sample in range(runs + 1):
+    for sample, order in enumerate(round_orders(apps, runs, warmup=1)):
         for name in order:
             for times, flags, count in zip(timings[name], [[], ["--loopback"]], [PARSES, REQUESTS]):
                 ns = int(check([*apps[name], *flags, PAGE, str(count)], expected))
                 if sample:
                     times.append(ns / count / 1000)
-        order = order[1:] + order[:1]
+    files = bench_group({name: [*cmd, PAGE] for name, cmd in apps.items()}, runs=runs, warmup=1)
     print("App       Parse+JSON   HTTP+parse+JSON   HTTP min–max (µs)   Requests/s   File CLI   HTTP peak RSS")
     for name, cmd in apps.items():
         parse, http = map(statistics.median, timings[name])
         samples = timings[name][1]
         spread = f"{min(samples):.1f}–{max(samples):.1f}"
-        cli, _, _ = bench([*cmd, PAGE], runs=runs, warmup=1)
+        cli, _, result = files[name]
+        if json.loads(result.stdout) != expected:
+            raise RuntimeError(f"Wrong file output from {name}")
         rss = peak_rss([*cmd, "--loopback", PAGE])
         print(f"{name:<8} {parse:8.2f} µs {http:13.2f} µs {spread:>18} {1e6/http:12,.0f} "
               f"{cli:8.2f} ms {fmt_rss(rss):>12}")

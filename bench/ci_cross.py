@@ -290,25 +290,22 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
         hello_src = ROOT / "examples" / "hello.qq"
         ui_src = ROOT / "examples" / "ui_demo.qq"
 
-        # (target_flag, out_subdir, ext, include_threads, collector)
         specs = [
-            ("x86_64-windows", win_dir, ".exe", True, pe_bins),
-            ("x86_64-linux", lx64_dir, "", True, elf_x64_bins),
-            ("aarch64-linux", la64_dir, "", True, elf_a64_bins),
+            ("x86_64-windows", win_dir, ".exe", pe_bins),
+            ("x86_64-linux", lx64_dir, "", elf_x64_bins),
+            ("aarch64-linux", la64_dir, "", elf_a64_bins),
         ]
 
         programs = [
-            ("hello", hello_src, True),
-            ("ui_demo", ui_src, True),
-            ("sqrt_check", sqrt_src, True),
-            ("sync_threads", sync_src, False),
-            ("trap_oob", trap_src, True),
+            ("hello", hello_src),
+            ("ui_demo", ui_src),
+            ("sqrt_check", sqrt_src),
+            ("sync_threads", sync_src),
+            ("trap_oob", trap_src),
         ]
 
-        for target, subdir, ext, has_threads, collector in specs:
-            for name, src, build_for_single_thread in programs:
-                if not build_for_single_thread and not has_threads:
-                    continue
+        for target, subdir, ext, collector in specs:
+            for name, src in programs:
                 out_bin = subdir / f"{name}{ext}"
                 cmd = [str(qq), "build", "-t", target, "--release", str(src), "-o", str(out_bin)]
                 r = _run(cmd, cwd=ROOT, env=env, timeout=60.0)
@@ -373,7 +370,7 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
     return 0
 
 
-def _verify_native_dir(bin_dir: Path, *, ext: str, expect_threads: bool, label: str) -> int:
+def _verify_native_dir(bin_dir: Path, *, ext: str, label: str) -> int:
     bin_dir = bin_dir.resolve()
     if not bin_dir.is_dir():
         print(f"error: binary directory not found: {bin_dir}", file=sys.stderr)
@@ -410,15 +407,12 @@ def _verify_native_dir(bin_dir: Path, *, ext: str, expect_threads: bool, label: 
     )
     print(f"  PASS  {label}/sqrt_check: exact 5/5 IEEE-754 bits matched")
 
-    # 4. sync_threads (x86_64-windows, x86_64-linux, and aarch64-linux)
-    if expect_threads:
-        r_sync = exec_bin("sync_threads", timeout=45.0)
-        assert "SYNC_THREADS_OK" in r_sync.stdout, (
-            f"{label}/sync_threads: missing SYNC_THREADS_OK in {r_sync.stdout!r}"
-        )
-        print(f"  PASS  {label}/sync_threads: SYNC_THREADS_OK")
-    else:
-        print(f"  NOTE  {label}/sync_threads: skipped (aarch64-linux zero-libc backend is single-threaded)")
+    # 4. sync_threads
+    r_sync = exec_bin("sync_threads", timeout=45.0)
+    assert "SYNC_THREADS_OK" in r_sync.stdout, (
+        f"{label}/sync_threads: missing SYNC_THREADS_OK in {r_sync.stdout!r}"
+    )
+    print(f"  PASS  {label}/sync_threads: SYNC_THREADS_OK")
 
     # 5. trap_oob
     r_trap = exec_bin("trap_oob", expect_zero=False, timeout=15.0)
@@ -799,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dir:
                 print("error: --verify-windows requires --dir <dir>", file=sys.stderr)
                 return 2
-            rc = _verify_native_dir(Path(args.dir), ext=".exe", expect_threads=True, label="win-x64")
+            rc = _verify_native_dir(Path(args.dir), ext=".exe", label="win-x64")
             if rc != 0:
                 return rc
             return _verify_windows_dll(Path(args.dir))
@@ -807,12 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dir or not args.arch:
                 print("error: --verify-linux requires --arch x64|arm64 and --dir <dir>", file=sys.stderr)
                 return 2
-            return _verify_native_dir(
-                Path(args.dir),
-                ext="",
-                expect_threads=True,
-                label=f"linux-{args.arch}",
-            )
+            return _verify_native_dir(Path(args.dir), ext="", label=f"linux-{args.arch}")
         if args.verify_so:
             return cmd_verify_so(Path(args.qq))
     except AssertionError as exc:

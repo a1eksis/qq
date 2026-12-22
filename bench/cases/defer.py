@@ -2,10 +2,10 @@ from . import Case, ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, INTERP_ONLY_PROFILE
 from .destruction import _TRACE
 
 _TOUCH = """mut calls=0
-touch<T>(p *T) *T uses mem { calls++; p }
-index() uint uses mem { calls++; 1 }
+touch<T>(p *T) *T uses state { calls++; p }
+index() uint uses state { calls++; 1 }
 struct Item: n uint
-Item.close() uses mem: calls+=n
+Item.close() uses state: calls+=n
 """
 
 _HELPERS = (("helper.qq", """struct Item: n uint
@@ -25,41 +25,41 @@ def _vec_e123(name, body):
 CASES = [
     Case("contract_exit_cleanup", "temporal", "run", "pass", _TRACE + """reject() bool!bad: fail bad
 missing() ?bool: none
-pre(a,b Leaf) bool!bad uses mem req reject()?: true
-post(a Leaf) uint!bad uses mem ens pre(Leaf{1},Leaf{2})?:
+pre(a,b Leaf) bool!bad uses state req reject()?: true
+post(a Leaf) uint!bad uses state ens pre(Leaf{1},Leaf{2})?:
  defer record(4)
  v=Leaf{5}
  defer record(6)
  5
-opt(a Leaf) ?uint uses mem req missing()?: 5
-drive() uint uses mem:
+opt(a Leaf) ?uint uses state req missing()?: 5
+drive() uint uses state:
  defer record(8)
  record(post(Leaf{3}) catch {bad:9})
  opt(Leaf{7}) ?? 9
-main() uses mem: assert(drive()==9&&trace==216543978&&count==9)
+main() uses state: assert(drive()==9&&trace==216543978&&count==9)
 """, profiles=INTERP_ONLY_PROFILE + DEV_RT_PROFILES, selfhost_strict=True),
     Case(
         "void_return_order", "temporal", "run", "pass",
         """mut log=0
-mark(n uint) uses mem: log=10*log+n
+mark(n uint) uses state: log=10*log+n
 struct Item: n uint
-Item.close() uses mem: mark(n)
-write(n uint)!bad uses mem:
+Item.close() uses state: mark(n)
+write(n uint)!bad uses state:
  mark(n)
  if n==0: fail bad
-doit(n uint)!bad uses mem:
+doit(n uint)!bad uses state:
  defer mark(3)
  item=Item{2}
  n!=1 else return mark(1)
  return write(n)?
-check(n uint) uses mem:
+check(n uint) uses state:
  doit(n) !bad: return mark(4)
  mark(5)
-branch(b bool) uses mem:
+branch(b bool) uses state:
  return if b: mark(1) else: mark(2)
-pick(n uint) uses mem:
+pick(n uint) uses state:
  return match n { 1: mark(3), _: mark(4) }
-main() uses mem:
+main() uses state:
  check(1); check(6); check(0)
  assert(log==123562350234)
  log=0
@@ -70,8 +70,8 @@ main() uses mem:
     Case(
         "defer_shadow_local", "temporal", "run", "pass",
         """mut log=0
-mark(v uint) uses mem: log=log*10+v
-go(stop bool) uses mem:
+mark(v uint) uses state: log=log*10+v
+go(stop bool) uses state:
  x=1
  defer mark(x)
  x=2
@@ -84,7 +84,7 @@ go(stop bool) uses mem:
   defer mark(x)
   return
  x=5
-main() uses mem:
+main() uses state:
  go(true)
  go(false)
  assert(log==43252)
@@ -94,15 +94,15 @@ main() uses mem:
         "defer_shadow_owner", "temporal", "run", "pass",
         """mut log=0
 struct Item: n uint
-Item.close() uses mem: log=log*10+n
-go() uses mem:
+Item.close() uses state: log=log*10+n
+go() uses state:
  use x=Item{1}
  use x=Item{2}
  x Item=Item{3}
  defer x.close()
  x Item=Item{4}
  assert(x.n==4)
-main() uses mem:
+main() uses state:
  go()
  assert(log==4321)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
@@ -110,13 +110,13 @@ main() uses mem:
     Case(
         "defer_shadow_nested", "temporal", "run", "pass",
         """mut log=0
-mark(v uint) uses mem: log=log*10+v
-go() uses mem:
+mark(v uint) uses state: log=log*10+v
+go() uses state:
  x uint=1
  defer { defer mark(x); x uint=2; mark(x) }
  x uint=3
  defer mark(x)
-main() uses mem:
+main() uses state:
  go()
  assert(log==321)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
@@ -141,7 +141,7 @@ go(s *P,d **uint):
     ),
     Case(
         "drop_eval_argument_once", "temporal", "run", "pass",
-        _TOUCH + """main() uses mem:
+        _TOUCH + """main() uses state:
  x=Item{7}
  drop_val(touch(&x))
  assert(calls==8)

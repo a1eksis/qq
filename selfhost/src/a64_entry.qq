@@ -1,0 +1,85 @@
+/// Hosted AArch64 program and test entry points.
+import a64_gen.*; import a64_asm.*; import ast.*
+
+_write_tag(g *AGen, fmt_pos uint, imps *Vec<str>):
+ g.a.mov_reg(0, 1)
+ if g.is_linux: a64_linux.emit_write_tag(&g.a, fmt_pos, 96, 0x20726f7272652071, 0x71)
+ else: a64_rt.emit_write_tag(&g.a, imps, fmt_pos, 96, 0x20726f7272652071, 0x71)
+
+_write_error(g *AGen, entry, fmt_pos uint, imps *Vec<str>):
+ base=g.sm.fns[entry].err_s
+ start=g.scr.len
+ for i..g.sm.fns[entry].err_n:
+  code,off=bk_util.error_literal(&g.ro,g.sm.strs[base+i])
+  g.a.mov_imm64(2,code); g.a.cmp(1,2)
+  skip=g.a.reserve()
+  a64_rt.emit_ro_addr(&g.a,0,off); g.a.mov_imm64(1,g.ro.len-off)
+  call_rt(g,a64_rt.RT_EPUTS)
+  g.scr.push(g.a.reserve())
+  g.a.patch_cc_here(skip,CC_NE)
+ _write_tag(g,fmt_pos,imps)
+ for i in start..g.scr.len: g.a.patch_b_here(g.scr[i])
+ g.scr.len=start
+
+pkg emit_main(g *AGen, entry uint, is_test bool, argc_off, fmt_pos, init_hwc_pos uint, imps *Vec<str>) uint:
+ pos = g.a.pos()
+ g.a.stp_pre(29, 30, 31, -96); g.a.mov_sp(29, 31)
+ g.a.stp_off(19, 20, 29, 16); g.a.stp_off(21, 22, 29, 32)
+ g.a.mov32(0, 0); g.a.mov_reg(19, 0); g.a.mov_reg(20, 1)
+ a64_rt.emit_glob_addr(&g.a, 16, argc_off); g.a.stp_off(0, 1, 16, 0)
+ if init_hwc_pos != NO: g.a.bl_pos(init_hwc_pos)
+ if !is_test:
+  g.a.bl_pos(g.init_pos)
+  ef = g.sm.fns[entry]
+  if fn_has_sret(g.sm, ef.ret, ef.fallible):
+   rsz = pool.align_u(g.sm.ty_size(ef.ret), 16)
+   g.a.add_sub_const(31, 31, rsz, 16, true); g.a.mov_sp(0, 31)
+  ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, entry, 0, false)
+  g.a.mov_sp(31, 29)
+  j_err = NO
+  if ef.fallible:
+   g.a.mov32(1, 1); j_ok = g.a.reserve()
+   _write_error(g,entry,fmt_pos,imps)
+   g.a.movz(0, 1, 0); j_err = g.a.reserve()
+   g.a.patch_cbz_here(j_ok, 1)
+  if g.sm.is_int(ef.ret) { g.a.movz(2, 0xff, 0); g.a.and_(0, 0, 2) } else { g.a.movz(0, 0, 0) }
+  if j_err != NO: g.a.patch_b_here(j_err)
+ else:
+  g.a.movn(21, 0, 0)
+  g.a.cmp_imm(19, 2); j_all = g.a.reserve()
+  g.a.sub_imm(19, 19, 2); g.a.add_imm(20, 20, 16)
+  a64_rt.emit_glob_addr(&g.a, 16, argc_off); g.a.stp_off(19, 20, 16, 0)
+  g.a.sub_imm(9, 20, 8); g.a.ldr_uoff(9, 9, 8, 0)
+  g.a.movz(21, 0, 0); g.a.movz(11, 10, 0)
+  lp = g.a.pos()
+  g.a.ldr_uoff(10, 9, 1, 0); j_end = g.a.reserve()
+  g.a.sub_imm(10, 10, '0' as uint); g.a.madd(21, 21, 11, 10); g.a.add_imm(9, 9, 1)
+  g.a.b((lp as int) - (g.a.pos() as int))
+  g.a.patch_cbz_here(j_end, 10)
+  g.a.patch_cc_here(j_all, CC_LT)
+  db = g.scr.len
+  ti = 0
+  for fi..g.sm.fns.len:
+   if !g.sm.fns[fi].is_test: continue
+   g.a.cmp_imm(21, 0); j_run = g.a.reserve()
+   g.a.mov_imm64(2, ti); g.a.cmp(21, 2); j_skip = g.a.reserve()
+   g.a.patch_cc_here(j_run, CC_LT)
+   g.a.bl_pos(g.init_pos)
+   ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, fi, 0, false)
+   g.a.mov32(1, 1); j_ok = g.a.reserve()
+   _write_tag(g,fmt_pos,imps)
+   g.a.movz(0, 1, 0); g.scr.push(g.a.reserve())
+   g.a.patch_cbz_here(j_ok, 1)
+   g.a.cmp_imm(21, 0); j_cont = g.a.reserve()
+   g.a.movz(0, 0, 0); g.scr.push(g.a.reserve())
+   g.a.patch_cc_here(j_cont, CC_LT)
+   g.a.patch_cc_here(j_skip, CC_NE)
+   ti++
+  g.a.cmp_imm(21, 0); j_z = g.a.reserve()
+  g.a.movz(0, 3, 0); g.scr.push(g.a.reserve())
+  g.a.patch_cc_here(j_z, CC_LT); g.a.movz(0, 0, 0)
+  for i in db..g.scr.len: g.a.patch_b_here(g.scr[i])
+  g.scr.len = db
+ g.a.ldp_off(21, 22, 29, 32); g.a.ldp_off(19, 20, 29, 16)
+ g.a.mov_sp(31, 29); g.a.ldp_post(29, 30, 31, 96); g.a.ret()
+ pos

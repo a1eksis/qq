@@ -898,6 +898,7 @@ id_u(x uint) uint: x
 id_i32(x i32) i32: x
 compound(x uint, y word) word { n=x; n>>=32; (n as word)+y }
 narrow(x word) byte: x >> 32
+observe(n *uint) bool { *n+=1; true }
 
 mk_big(k uint) Big40:
  Big40{v=[k, k * 3 + 1, k * 7 + 2, k * 11 + 3, k * 13 + 5]}
@@ -908,6 +909,11 @@ take_big(a Big40, b Big40, x uint, y int) uint:
  acc
 
 main() word uses mem:
+ empty byte[0]
+ checks=0
+ for i..empty.len inv observe(&checks): return 0
+ for i..=1 inv i<=1: checks+=i
+ if checks!=2: return 0
  if compound(0x1_0000_0000, 7) != 8: return 0
  h uint = 0x123456789abcdef0
  imin = id_i(-9223372036854775807 - 1)

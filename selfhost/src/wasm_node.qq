@@ -6,6 +6,14 @@ const UNIX_MS_IMPORT = " sys_unix_ms(){try{const t=Date.now();return Number.isSa
 const NODE_OUTPUT = "const output=(stream,s,nl=0)=>{const b=Buffer.alloc(s.length+nl);b.set(s);if(nl)b[s.length]=10;stream.write(b);};\n"
 const NODE_PRINT = " print_str(p,n){output(process.stdout,sl(p,n),1);},\n eprint_str(p,n){output(process.stderr,sl(p,n),1);},\n"
 
+// Keep the supported external names explicit so an unknown import still fails to link.
+pkg push_math_imports(sb *Buf) uses alloc:
+ sb.push("const qqMath={};\n")
+ sb.push("for(const n of ['acos','acosh','asin','asinh','atan','atanh','atan2','cbrt','ceil','cos','cosh','exp','expm1','floor','hypot','log','log10','log1p','log2','pow','sin','sinh','sqrt','tan','tanh','trunc'])qqMath[n]=Math[n];\n")
+ sb.push("Object.assign(qqMath,{fabs:Math.abs,exp2:(x)=>2**x,fmod:(x,y)=>x%y,round:(x)=>x<0?-Math.round(-x):Math.round(x),fmin:(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.min(x,y),fmax:(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.max(x,y)});\n")
+ sb.push("for(const [n,f] of Object.entries(qqMath))qqMath[n+'f']=(...a)=>Math.fround(f(...a));\n")
+ sb.push("Object.assign(qqMath,{abs:(x)=>Math.abs(x|0)|0,labs:(x)=>x<0n?-x:x,llabs:(x)=>x<0n?-x:x});\n")
+
 // Inspect main's tag before a web callback can change it. Older modules have no name table.
 pkg push_entry(sb *Buf, is_test bool, browser bool = false) uses alloc:
  if is_test:
@@ -59,7 +67,9 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push(NODE_OUTPUT)
  sb.push("const allocStr=(b)=>{const p=inst.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  sb.push("const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
+ push_math_imports(&sb)
  sb.push("inst=new WebAssembly.Instance(mod,{env:{\n")
+ sb.push(" ...qqMath,\n")
  sb.push(" trap(c){throw{qqTrap:c>>>0};},\n")
  sb.push(" exit(c){throw{qqExit:BigInt.asUintN(64,c)};},\n")
  sb.push(NODE_PRINT)

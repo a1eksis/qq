@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+import platform
 import sys
 import tempfile
 
@@ -336,16 +337,42 @@ def program():
 
 
 def run(qq, qqc, cfg, src):
-    if cfg.backend in ("interp-s0", "interp-sh", "wasm32"):
-        return tb._run_non_unicorn(qq, qqc, cfg, src, None, 30)
-    binary = src.parent / (cfg.name + (".exe" if cfg.backend == "x86_64-windows" else ""))
-    compiler = qqc if cfg.name == "native-s0" else qq
-    built, error = tb._build_artifact(compiler, cfg, src, binary, 30)
-    if not built:
-        return tb.RunResult(cfg.name, False, -1, "", "", error)
-    if cfg.needs_unicorn:
-        return tb._run_unicorn(cfg, binary)
-    return tb._run_non_unicorn(qq, qqc, cfg, src, binary, 30)
+    try:
+        if cfg.backend in ("interp-s0", "interp-sh", "wasm32"):
+            return tb._run_non_unicorn(qq, qqc, cfg, src, None, 30)
+        binary = src.parent / (cfg.name + (".exe" if cfg.backend == "x86_64-windows" else ""))
+        compiler = qqc if cfg.name == "native-s0" else qq
+        built, error = tb._build_artifact(compiler, cfg, src, binary, 30)
+        if not built:
+            return tb.RunResult(cfg.name, False, -1, "", "", error)
+        if cfg.needs_unicorn:
+            return tb._run_unicorn(cfg, binary)
+        return tb._run_non_unicorn(qq, qqc, cfg, src, binary, 30)
+    except OSError as error:
+        return tb.RunResult(cfg.name, False, -1, "", "", f"execution unavailable: {error}")
+
+
+def default_target_names(targets):
+    """Select host-available defaults including the primary direct backend."""
+    names = ["interp-s0", "interp-sh", "native-s0", "native-O0", "wasm32-dev"]
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Darwin" and machine in ("arm64", "aarch64"):
+        direct = "aarch64-dev"
+    elif system == "Linux" and machine in ("x86_64", "amd64"):
+        direct = "x86_64-linux-dev"
+    elif system == "Linux" and machine in ("aarch64", "arm64"):
+        direct = "aarch64-linux-scal"
+    else:
+        direct = ""
+    if direct in targets:
+        names.insert(4, direct)
+    else:
+        for fallback in ("aarch64-dev", "x86_64-linux-dev", "aarch64-linux-scal"):
+            if fallback in targets:
+                names.insert(4, fallback)
+                break
+    return ",".join(name for name in names if name in targets)
 
 
 def compare(result, rows):
@@ -356,13 +383,29 @@ def compare(result, rows):
         return f"expected {2 * len(rows)} output lines, got {len(lines)}"
     for i, (label, events) in enumerate(rows):
         trace, count = lines[2 * i:2 * i + 2]
-        if (trace, count) != (str(int(events)), str(len(events))):
-            return f"{label} expected {events} ({len(events)} events), got {trace} ({count} events)"
+        parsed = expected_pair(events)
+        if parsed is None:
+            return f"{label} has an invalid expected row {events!r}"
+        expected, summary = parsed
+        if (trace, count) != expected:
+            return f"{label} expected {summary}, got {trace} ({count} events)"
     return ""
 
 
+def expected_pair(events):
+    """Normalize legacy trace strings and order-independent mask rows."""
+    if isinstance(events, tuple):
+        if len(events) != 2 or any(type(value) is not int or value < 0 for value in events):
+            return None
+        mask, count = events
+        return (str(mask), str(count)), f"mask {mask} ({count} events)"
+    if isinstance(events, str) and 0 < len(events) <= 19 and events.isdecimal():
+        return (str(int(events)), str(len(events))), f"{events} ({len(events)} events)"
+    return None
+
+
 def main():
-    from cases import ownership_slots, ownership_steps, parallel
+    from cases import ownership_map_uninit, ownership_slots, ownership_steps, parallel
     import ownership_replacement
 
     targets = {t.name: t for t in tb.TARGETS}
@@ -370,7 +413,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=tb.DEFAULT_QQ)
     parser.add_argument("--qqc", type=Path, default=tb.DEFAULT_QQC)
-    parser.add_argument("--targets", default="interp-s0,interp-sh,native-s0,native-O0,aarch64-dev,wasm32-dev",
+    parser.add_argument("--targets", default=default_target_names(targets),
                         help="Comma-separated configs from " + ", ".join(targets))
     args = parser.parse_args()
     names = list(dict.fromkeys(args.targets.split(",")))
@@ -386,13 +429,20 @@ def main():
         ("deque", ownership_slots.deque_program),
         ("channel", ownership_slots.channel_program),
         ("handles", parallel.program),
+        ("map-uninit", ownership_map_uninit.program),
     )
     failures = 0
+    schedule_error = ownership_map_uninit.strict_schedule(args.qq.resolve())
+    if schedule_error:
+        failures += 1
+        print(f"FAIL map-uninit strict-schedule {schedule_error}", file=sys.stderr)
+    else:
+        print("PASS map-uninit strict-schedule (OneShot DPOR)")
     with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
         for suite, generate in suites:
             src = Path(tmp) / f"{suite}.qq"
             source, rows = generate()
-            assert rows and all(0 < len(s) <= 19 and s.isdecimal() for _, s in rows)
+            assert rows and all(expected_pair(expected) is not None for _, expected in rows)
             src.write_text(source, encoding="utf-8")
             for name in names:
                 result = run(args.qq.resolve(), args.qqc.resolve(), targets[name], src)

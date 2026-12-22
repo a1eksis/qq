@@ -36,7 +36,7 @@ struct Window:
  w, h, _buf_w, _buf_h, _pend_w, _pend_h, _frames uint
  _scale, _buf_scale f32
  _headless, _use_gpu, _metal_ok, _closed, _last_raw bool
- _last_inj_down, _last_inj_rdown, _has_ptr, _has_rptr, _has_resize bool
+ _last_inj_down, _last_inj_rdown, _has_ptr, _has_rptr, _has_resize, _has_key bool
  _last_crc word
  _inp ui.Input
  _ev, _pend Events
@@ -310,7 +310,7 @@ Window.inject_right_pointer(mx, my f32, down bool) { _pend.mx = mx; _pend.my = m
 /// Accumulates horizontal and vertical scroll deltas for the next headless frame.
 Window.inject_scroll(dx, dy f32) { _pend.scroll_dx += dx; _pend.scroll_dy += dy }
 /// Sets the pending key press or release and modifiers for a headless frame.
-Window.inject_key(key word, down bool, mods word = 0) { _pend.mods = mods; if down: _pend.key_down = key else: _pend.key_up = key }
+Window.inject_key(key word, down bool, mods word = 0) { _has_key = true; _pend.mods = mods; if down: _pend.key_down = key else: _pend.key_up = key }
 /// Queue text for the next headless frame. Only complete UTF-8 characters fit in its 64 bytes.
 Window.inject_text(s str) { for i..s.len { if _pend.text_len >= 64 { break }; _pend.text[_pend.text_len] = s[i]; _pend.text_len++ } }
 /// Queues a headless resize if each dimension is between 1 and 16,384 points.
@@ -369,12 +369,12 @@ Window.running() bool uses io state:
   if _has_ptr { _ev.mx = _pend.mx; _ev.my = _pend.my; _ev.down = _pend.down; _ev.pressed = _pend.pressed; _ev.released = _pend.released }
   if _has_rptr { _ev.mx = _pend.mx; _ev.my = _pend.my; _ev.right_down = _pend.right_down; _ev.right_pressed = _pend.right_pressed; _ev.right_released = _pend.right_released }
   _ev.scroll_dx = _pend.scroll_dx; _ev.scroll_dy = _pend.scroll_dy; _ev.key_down = _pend.key_down; _ev.key_up = _pend.key_up
-  if _pend.key_down != 0 || _pend.key_up != 0 || _pend.mods != 0: _ev.mods = _pend.mods
+  if _has_key: _ev.mods = _pend.mods
   tn = if _pend.text_len <= 64: _pend.text_len else: 64
   for i..tn { _ev.text[i] = _pend.text[i] }
   _ev.text_len = tn
   if _has_resize { w = _pend_w; h = _pend_h; _ev.resized = true }
-  _pend = Events{}; _has_ptr = false; _has_rptr = false; _has_resize = false
+  _pend = Events{}; _has_ptr = false; _has_rptr = false; _has_resize = false; _has_key = false
  else: _pump_native()
  // Both event sources can fill the buffer partway through a UTF-8 character.
  if _ev.text_len > 0 && !str.is_utf8(_ev.text_str()):
@@ -441,7 +441,7 @@ test "window headless lifecycle, synthetic events, clipboard, resize, and GPU/CP
  _ = open_headless("bad", 0, 16) !bad_size { bad = true; Window{} } !_: Window{}
  assert(bad)
  win = open_headless("Probe", 64, 48, true)?
- assert(win.is_headless() && win.width() == 64.0 && win.height() == 48.0 && win.scale() == 1.0 && win.uses_gpu())
+ assert(win.is_headless() && win.width() == 64.0 && win.height() == 48.0 && win.scale() == 1.0 && win.uses_gpu() == metal.available())
  dname = win.device_name()
  assert(dname.len > 0 && win.clipboard_set("hello-qq"))
  cb = win.clipboard_get(); assert(cb.as_str() == "hello-qq")
@@ -470,3 +470,14 @@ test "window headless lifecycle, synthetic events, clipboard, resize, and GPU/CP
  win.inject_text(prefix.as_str()[..60]); win.inject_text("🦘")
  assert(win.running() && win.events().text_len == 64 && str.ends_with(win.events().text_str(), "🦘"))
  win.request_close(); assert(!win.running())
+
+test "window headless zero key code updates modifiers and idle frames retain them":
+ win = open_headless("Keys", 8, 8, false)?
+ win.inject_key(KEY_SPACE, true, MOD_SHIFT)
+ assert(win.running() && win.events().mods == MOD_SHIFT)
+ assert(win.running() && win.events().mods == MOD_SHIFT)
+ win.inject_key(0, true)
+ assert(win.running() && win.events().mods == 0)
+ win.inject_key(0, false, MOD_CTRL)
+ assert(win.running() && win.events().mods == MOD_CTRL)
+ assert(win.running() && win.events().mods == MOD_CTRL)

@@ -2,7 +2,7 @@
 
 ---
 
-qq is a systems programming language for coding agents. The goal is to get to tested code in less time, with fewer tokens.
+qq is a general-purpose programming language for coding agents. The goal is to get to tested code in less time, with fewer tokens.
 
 A one-liner gets expensive if your agent has to write it three times. When agents keep making the [same mistake](bench/agent_cost/friction.md), we look at what we can change in the language or the compiler.
 

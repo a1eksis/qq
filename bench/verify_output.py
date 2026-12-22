@@ -298,7 +298,7 @@ def main():
         probe_exe = td / "probe"
         sh_src = ROOT / "selfhost/src"
         subprocess.run(
-            [qq, "build", "--release", "-t", "aarch64", "--verify-output", "-o", str(probe_exe),
+            [qq, "build", "--release", "-t", "native", "-O2", "-o", str(probe_exe),
              str(probe_src), str(sh_src / "receipt.qq"), str(sh_src / "verify_mc_a64.qq"), str(sh_src / "verify_mc_x64.qq")],
             cwd=ROOT, env=env, check=True,
         )

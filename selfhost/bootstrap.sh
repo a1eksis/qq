@@ -2,9 +2,48 @@
 set -euo pipefail
 
 export LC_ALL=C TZ=UTC ZERO_AR_DATE=1
-if [ "$(uname -s)" = "Darwin" ]; then
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [ "$OS" = "Darwin" ]; then
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 fi
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+case "$OS-$ARCH" in
+  Darwin-arm64)
+    DIRECT_TARGET="aarch64"
+    DIRECT_FLAGS=(--timings)
+    DIRECT_BIN="qq-a64"
+    DIRECT_LABEL="direct ARM64 Mach-O"
+    DIRECT_NOTE="zero clang/ld/codesign"
+    ;;
+  Linux-x86_64)
+    DIRECT_TARGET="x86_64-linux"
+    DIRECT_FLAGS=(--release --verify-output --timings)
+    DIRECT_BIN="qq-x64"
+    DIRECT_LABEL="direct x86_64 ELF64"
+    DIRECT_NOTE="zero clang/ld, --release --verify-output"
+    ;;
+  Linux-aarch64|Linux-arm64)
+    DIRECT_TARGET="aarch64-linux"
+    DIRECT_FLAGS=(--release --verify-output --timings)
+    DIRECT_BIN="qq-a64"
+    DIRECT_LABEL="direct ARM64 ELF64"
+    DIRECT_NOTE="zero clang/ld, --release --verify-output"
+    ;;
+  *)
+    echo "error: unsupported bootstrap host $OS-$ARCH" >&2
+    exit 1
+    ;;
+esac
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SELF="$ROOT/selfhost"
 QQC0="${QQC0:-$ROOT/target/release/qqc}"
@@ -26,10 +65,10 @@ QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq"
 QQ_STD="$STD" "$BOOT/s2/qq" build -t native -O2 -o "$BOOT/s3/qq" "$SELF/src/main.qq"
 
 echo "[4/8] Verifying C11/native SHA-256 fixed point"
-H2C="$(shasum -a 256 "$BOOT/stage2.c" | awk '{print $1}')"
-H3C="$(shasum -a 256 "$BOOT/stage3.c" | awk '{print $1}')"
-H2B="$(shasum -a 256 "$BOOT/s2/qq" | awk '{print $1}')"
-H3B="$(shasum -a 256 "$BOOT/s3/qq" | awk '{print $1}')"
+H2C="$(sha256_file "$BOOT/stage2.c")"
+H3C="$(sha256_file "$BOOT/stage3.c")"
+H2B="$(sha256_file "$BOOT/s2/qq")"
+H3B="$(sha256_file "$BOOT/s3/qq")"
 echo "  stage2.c: $H2C ($(wc -c < "$BOOT/stage2.c" | tr -d ' ') B)"
 echo "  stage3.c: $H3C"
 echo "  stage2:   $H2B ($(wc -c < "$BOOT/s2/qq" | tr -d ' ') B)"
@@ -37,39 +76,51 @@ echo "  stage3:   $H3B"
 [ "$H2C" = "$H3C" ] || { echo "MISMATCH: stage2.c != stage3.c" >&2; exit 1; }
 [ "$H2B" = "$H3B" ] || { echo "MISMATCH: stage2 != stage3" >&2; exit 1; }
 
-echo "[5/8] Stage 2 -> Stage 3 -> Stage 4 (direct ARM64 Mach-O, zero clang/ld/codesign)"
-QQ_STD="$STD" "$BOOT/s2/qq" build -t aarch64 --timings -o "$BOOT/stage3_a64" "$SELF/src/main.qq"
-codesign --verify --strict "$BOOT/stage3_a64"
-QQ_STD="$STD" "$BOOT/stage3_a64" build -t aarch64 --timings -o "$BOOT/stage4_a64" "$SELF/src/main.qq"
-codesign --verify --strict "$BOOT/stage4_a64"
+echo "[5/8] Stage 2 -> Stage 3 -> Stage 4 ($DIRECT_LABEL, $DIRECT_NOTE)"
+QQ_STD="$STD" "$BOOT/s2/qq" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq"
+if [ "$OS" = "Darwin" ]; then
+  codesign --verify --strict "$BOOT/stage3_direct"
+fi
+QQ_STD="$STD" "$BOOT/stage3_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage4_direct" "$SELF/src/main.qq"
+if [ "$OS" = "Darwin" ]; then
+  codesign --verify --strict "$BOOT/stage4_direct"
+fi
 
-echo "[6/8] Verifying direct ARM64 Mach-O SHA-256 fixed point"
-H3A="$(shasum -a 256 "$BOOT/stage3_a64" | awk '{print $1}')"
-H4A="$(shasum -a 256 "$BOOT/stage4_a64" | awk '{print $1}')"
-echo "  stage3_a64: $H3A ($(wc -c < "$BOOT/stage3_a64" | tr -d ' ') B)"
-echo "  stage4_a64: $H4A"
-[ "$H3A" = "$H4A" ] || { echo "MISMATCH: stage3_a64 != stage4_a64" >&2; exit 1; }
+echo "[6/8] Verifying $DIRECT_LABEL SHA-256 fixed point"
+H3D="$(sha256_file "$BOOT/stage3_direct")"
+H4D="$(sha256_file "$BOOT/stage4_direct")"
+echo "  stage3_direct: $H3D ($(wc -c < "$BOOT/stage3_direct" | tr -d ' ') B)"
+echo "  stage4_direct: $H4D"
+[ "$H3D" = "$H4D" ] || { echo "MISMATCH: stage3_direct != stage4_direct" >&2; exit 1; }
 
-echo "[7/8] Verifying pure-qq WASM32 cross-self-compile (Stage 2 == Stage 3_a64)"
+echo "[7/8] Verifying pure-qq WASM32 cross-self-compile (Stage 2 == Stage 3_direct)"
 QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq"
-QQ_STD="$STD" "$BOOT/stage3_a64" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq"
-H2W="$(shasum -a 256 "$BOOT/s2.wasm" | awk '{print $1}')"
-H3W="$(shasum -a 256 "$BOOT/s3.wasm" | awk '{print $1}')"
+QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq"
+H2W="$(sha256_file "$BOOT/s2.wasm")"
+H3W="$(sha256_file "$BOOT/s3.wasm")"
 echo "  s2.wasm: $H2W ($(wc -c < "$BOOT/s2.wasm" | tr -d ' ') B)"
 echo "  s3.wasm: $H3W"
 [ "$H2W" = "$H3W" ] || { echo "MISMATCH: s2.wasm != s3.wasm" >&2; exit 1; }
-node -e "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))) process.exit(1);" "$BOOT/s2.wasm"
+if command -v node >/dev/null 2>&1; then
+  node -e "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))) process.exit(1);" "$BOOT/s2.wasm"
+elif command -v wasmtime >/dev/null 2>&1; then
+  wasmtime compile -o "$BOOT/s2.cwasm" "$BOOT/s2.wasm" >/dev/null
+else
+  echo "error: need node or wasmtime to validate s2.wasm" >&2
+  exit 1
+fi
 
 if [ "${1:-}" = "--install" ]; then
-  echo "[8/8] Installing verified self-hosted binaries to $ROOT/bin/{qq,qq-a64}"
+  echo "[8/8] Installing verified self-hosted binaries to $ROOT/bin/{qq,$DIRECT_BIN}"
   mkdir -p "$ROOT/bin"
   STAGE="$(mktemp -d "$ROOT/bin/.qq_install_XXXXXXXX")"
   trap 'rm -rf "$STAGE" "$BOOT"' EXIT
-  cp "$BOOT/s2/qq" "$BOOT/stage3_a64" "$STAGE/"
-  chmod +x "$STAGE/qq" "$STAGE/stage3_a64"
+  cp "$BOOT/s2/qq" "$STAGE/qq"
+  cp "$BOOT/stage3_direct" "$STAGE/$DIRECT_BIN"
+  chmod +x "$STAGE/qq" "$STAGE/$DIRECT_BIN"
   mv -f "$STAGE/qq" "$ROOT/bin/qq"
-  mv -f "$STAGE/stage3_a64" "$ROOT/bin/qq-a64"
+  mv -f "$STAGE/$DIRECT_BIN" "$ROOT/bin/$DIRECT_BIN"
 else
-  echo "[8/8] Done (pass --install to write $ROOT/bin/{qq,qq-a64})"
+  echo "[8/8] Done (pass --install to write $ROOT/bin/{qq,$DIRECT_BIN})"
 fi
-echo "OK: bit-for-bit C11/native AND direct ARM64 Mach-O AND WASM32 fixed points verified!"
+echo "OK: bit-for-bit C11/native AND $DIRECT_LABEL AND WASM32 fixed points verified!"

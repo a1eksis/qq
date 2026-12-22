@@ -4,7 +4,7 @@
 Generates deterministic, seeded, high-signal `.qq` stress programs targeting subtle
 optimizer and codegen passes across AArch64 Phase 5 (`a64_opt*`, `a64_tco`, `a64_for`,
 `a64_fp`, `a64_inl`, `a64_crc`), C11 (`-O0/-O2/-O3` + ASan/UBSan), WASM32, and
-x86_64-linux (Blink), comparing exact `(exit_code, stdout)` against `./bin/qq run -t interp`.
+x86_64-linux (native Linux or Blink), comparing exact `(exit_code, stdout)` against `./bin/qq run -t interp`.
 
 Categories:
   - joins        : Multi-arm if/elif/else & match value exprs (incl. jump tables),
@@ -49,6 +49,7 @@ import concurrent.futures
 import difflib
 import hashlib
 import os
+import platform
 import random
 import shutil
 import signal
@@ -60,10 +61,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from direct_host import direct_runner
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
 STD_DIR = ROOT / "std"
-BLINK_BIN = ROOT / ".local" / "emu" / "bin" / "blink"
+A64_TARGET = "aarch64" if platform.system() == "Darwin" else "aarch64-linux"
+A64_RUNNER = direct_runner(A64_TARGET, ROOT)
+X64_RUNNER = direct_runner("x86_64-linux", ROOT)
 CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 NODE_BIN = shutil.which("node")
 
@@ -1910,13 +1915,16 @@ def run_one_seed(
         if not ref_ok:
             return rep
 
-        # Direct AArch64 (dev + release)
-        rep.results["aarch64-dev"] = _run_build_and_exec(
-            "aarch64-dev", qq, ["-t", "aarch64"], src, sdir / "a64_dev", [], sdir, timeout_s, ref_rc, ref_out
-        )
-        rep.results["aarch64-rel"] = _run_build_and_exec(
-            "aarch64-rel", qq, ["-t", "aarch64", "--release"], src, sdir / "a64_rel", [], sdir, timeout_s, ref_rc, ref_out
-        )
+        # Direct AArch64 with a host-compatible container and execution path.
+        for mode, flags in (("dev", []), ("rel", ["--release"])):
+            name = f"aarch64-{mode}"
+            if A64_RUNNER is None:
+                rep.results[name] = BackendRes(name, "SKIP", detail=f"no runner for {A64_TARGET}")
+            else:
+                rep.results[name] = _run_build_and_exec(
+                    name, qq, ["-t", A64_TARGET, *flags], src, sdir / f"a64_{mode}",
+                    A64_RUNNER, sdir, timeout_s, ref_rc, ref_out
+                )
 
         # C11 Native (-O0, -O2, -O3)
         rep.results["native-O0"] = _run_build_and_exec(
@@ -1933,14 +1941,15 @@ def run_one_seed(
         w_flags = ["--release"] if (cat_idx % 2 == 1) else []
         rep.results["wasm32"] = _run_wasm32("wasm32", qq, w_flags, src, sdir, timeout_s, ref_rc, ref_out)
 
-        # Sampled cross-arch x86_64-linux via Blink (balanced across every category, both dev & --release)
-        if run_x64 and BLINK_BIN.exists():
-            x_flags = ["-t", "x86_64-linux", "--release"] if x64_rel else ["-t", "x86_64-linux"]
-            rep.results["x86_64-blink"] = _run_build_and_exec(
-                "x86_64-blink", qq, x_flags, src, sdir / "x64_elf", [str(BLINK_BIN)], sdir, timeout_s, ref_rc, ref_out
+        # Balance sampled x86-64 dev and release builds within every category.
+        if run_x64 and X64_RUNNER is not None:
+            x_flags = ["-t", "x86_64-linux", *(["--release"] if x64_rel else [])]
+            rep.results["x86_64-linux"] = _run_build_and_exec(
+                "x86_64-linux", qq, x_flags, src, sdir / "x64_elf", X64_RUNNER, sdir, timeout_s, ref_rc, ref_out
             )
         else:
-            rep.results["x86_64-blink"] = BackendRes("x86_64-blink", "SKIP", 0, "", "", "sampled/unavailable", 0.0)
+            reason = "sampled" if not run_x64 else "no x86_64-linux runner"
+            rep.results["x86_64-linux"] = BackendRes("x86_64-linux", "SKIP", detail=reason)
 
         # C11 ASan + UBSan on sampled subset OR automatically on ANY failure/diff!
         any_bad = any(r.status in ("FAIL", "DIFF", "CRASH") for r in rep.results.values())
@@ -1988,7 +1997,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--qq", default=str(DEFAULT_QQ), help="Path to qq compiler binary (default: ./bin/qq)")
     ap.add_argument("-j", "--jobs", type=int, default=2, help="Max concurrent seed workers, RAM-polite <=2 (default: 2)")
     ap.add_argument("--asan-every", type=int, default=7, help="Run C11 ASan+UBSan every N seeds (and on every failure; default: 7)")
-    ap.add_argument("--x64-every", type=int, default=2, help="Run x86_64-linux via Blink every N per-category seeds (default: 2)")
+    ap.add_argument("--x64-every", type=int, default=1 if X64_RUNNER == () else 2, help="Run x86_64-linux every N per-category seeds (default: 1 natively, 2 with Blink, 0 disables)")
     ap.add_argument("--timeout", type=float, default=20.0, help="Per-subprocess timeout in seconds (default: 20)")
     ap.add_argument("--keep-fail", default=None, help="Directory to save failing .qq reproducers and reports")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print per-seed status and detailed diffs")
@@ -2056,7 +2065,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "native-O2",
         "native-O3",
         "wasm32",
-        "x86_64-blink",
+        "x86_64-linux",
         "c11-asan",
     ]
 
@@ -2088,7 +2097,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"=== qq Direct-Backend Optimizer & Codegen Soundness Fuzzer ({elapsed:.2f}s) ===")
     print(f"Compiler : {qq} | seeds={args.seeds} (start={args.seed_start}) | category={args.category} | jobs={jobs}")
-    print(f"Blink    : {'yes' if BLINK_BIN.exists() else 'no'} | Node: {'yes' if NODE_BIN else 'no'} | Clang: {CLANG_BIN}")
+    for target, runner in ((A64_TARGET, A64_RUNNER), ("x86_64-linux", X64_RUNNER)):
+        mode = "unavailable" if runner is None else "native" if not runner else " ".join(runner)
+        print(f"{target:<13} execution {mode}")
+    print(f"Node {'yes' if NODE_BIN else 'no'} | Clang {CLANG_BIN}")
 
     print("\n[Per-Category Summary]")
     print(f"  {'CATEGORY':<14} {'PASS':>6} {'FAIL':>6} {'DIFF':>6} {'CRASH':>6} {'TOTAL':>6}")

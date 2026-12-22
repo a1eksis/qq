@@ -1,0 +1,121 @@
+/// Streaming descriptive statistics with mergeable Welford state.
+///
+/// `Stats` accepts finite `f64` samples and keeps count, mean, variance,
+/// minimum and maximum without storing the input. `merge` combines partial
+/// accumulators with the same result as one pass over both inputs.
+
+import std/math
+
+const _MAX_N uint = 0xffff_ffff_ffff_ffff
+
+/// A numerically stable accumulator for finite floating point samples.
+struct Stats:
+ _n uint
+ _mean, _m2, _lo, _hi f64
+
+/// Creates an empty accumulator.
+new() Stats: Stats{}
+
+/// Adds one finite sample. Returns `false` for NaN, infinity or sample count overflow.
+Stats.push(x f64) bool:
+ if !math.is_finite(x) || _n==_MAX_N: return false
+ if _n==0:
+  _n=1; _mean=x; _m2=0; _lo=x; _hi=x
+  return true
+ _n++
+ d=x-_mean
+ if math.is_inf(d):
+  _mean=_mean*((_n-1) as f64/(_n as f64))+x/(_n as f64)
+  _m2=math.inf()
+ else:
+  _mean += d/(_n as f64)
+  _m2 += d*(x-_mean)
+ if x<_lo: _lo=x
+ if x>_hi: _hi=x
+ true
+
+/// Combines two accumulators without replaying their samples. Fails with `overflow` if combined count exceeds `uint.max`.
+Stats.merge(b Stats) Stats!overflow:
+ if b._n==0: return Stats{=_n _mean _m2 _lo _hi}
+ if _n==0: return Stats{_n=b._n _mean=b._mean _m2=b._m2 _lo=b._lo _hi=b._hi}
+ if b._n>_MAX_N-_n: fail overflow
+ total=_n+b._n
+ d=b._mean-_mean
+ w=b._n as f64
+ out=Stats{_n=total}
+ if math.is_inf(d):
+  out._mean=_mean*((_n as f64)/(total as f64))+b._mean*(w/(total as f64))
+  out._m2=math.inf()
+ else:
+  out._mean=_mean+d*(w/(total as f64))
+  out._m2=_m2+b._m2+d*d*((_n as f64)*(w/(total as f64)))
+ out._lo=math.min_f(_lo,b._lo)
+ out._hi=math.max_f(_hi,b._hi)
+ out
+
+/// Number of accepted samples.
+Stats.count() uint: _n
+
+/// Arithmetic mean, or `none` for an empty accumulator.
+Stats.mean() ?f64: if _n==0: none else: _mean
+
+/// Population variance, or `none` for an empty accumulator.
+Stats.variance() ?f64: if _n==0: none else: _m2/(_n as f64)
+
+/// Unbiased sample variance, or `none` when fewer than two samples exist.
+Stats.sample_variance() ?f64: if _n<2: none else: _m2/((_n-1) as f64)
+
+/// Population standard deviation, or `none` for an empty accumulator.
+Stats.stddev() ?f64:
+ if _n==0: return none
+ v=_m2/(_n as f64)
+ if v<=0.0: 0.0 else: math.sqrt(v)
+
+/// Smallest accepted sample, or `none` for an empty accumulator.
+Stats.min() ?f64: if _n==0: none else: _lo
+
+/// Largest accepted sample, or `none` for an empty accumulator.
+Stats.max() ?f64: if _n==0: none else: _hi
+
+test "stats keeps stable moments and rejects non-finite samples":
+ s=new()
+ assert(s.mean()==none&&s.variance()==none&&s.sample_variance()==none)
+ assert(!s.push(math.nan())&&!s.push(math.inf())&&s.count()==0)
+ for x in [1.0,2.0,3.0,4.0,5.0]: assert(s.push(x))
+ assert(s.count()==5&&(s.mean()??0.0)==3.0&&(s.variance()??0.0)==2.0&&(s.sample_variance()??0.0)==2.5)
+ assert(math.abs((s.stddev()??0.0)-math.sqrt(2.0))<1e-15&&(s.min()??0.0)==1.0&&(s.max()??0.0)==5.0)
+
+test "stats keeps the mean finite when a finite delta overflows":
+ a=new(); b=new(); c=new()
+ assert(a.push(1.7e308)&&a.push(-1.7e308))
+ assert((a.mean()??1.0)==0.0&&math.is_inf(a.variance()??0.0))
+ assert(b.push(1.7e308)&&c.push(-1.7e308))
+ merged=b.merge(c)?
+ assert(merged.count()==2&&(merged.mean()??1.0)==0.0&&math.is_inf(merged.variance()??0.0))
+ assert((merged.min()??0.0)==-1.7e308&&(merged.max()??0.0)==1.7e308)
+
+test "stats merge matches one pass and handles empty sides":
+ all=new(); left=new(); right=new()
+ for x in [1e16,1.0,-1e16,3.0,7.0]: assert(all.push(x))
+ for x in [1e16,1.0,-1e16]: assert(left.push(x))
+ for x in [3.0,7.0]: assert(right.push(x))
+ merged=left.merge(right)?
+ assert(merged.count()==all.count())
+ assert(math.abs((merged.mean()??0.0)-(all.mean()??0.0))<1e-12)
+ assert(math.abs((merged.variance()??0.0)-(all.variance()??0.0))<1e-1)
+ l0=left.merge(new())?; r0=new().merge(right)?
+ assert(l0.count()==left.count()&&r0.count()==right.count())
+
+test "stats rejects sample count overflow in merge and push":
+ p=new(); acc=new()
+ assert(p.push(2.0))
+ for i..64:
+  acc=acc.merge(p)?
+  if i<63: p=p.merge(p)?
+ assert(p.count()==9223372036854775808)
+ ov=false
+ _ = p.merge(p) !overflow { ov=true; p }
+ assert(ov&&p.count()==9223372036854775808&&(p.mean()??0.0)==2.0)
+ assert(acc.count()==_MAX_N&&!acc.push(1.0)&&acc.count()==_MAX_N&&(acc.mean()??0.0)==2.0)
+ acc0=acc.merge(new())?
+ assert(acc0.count()==_MAX_N)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import random
 from pathlib import Path
 import subprocess
@@ -902,6 +903,23 @@ def batch_programs(seed: int, n_fns: int, with_iface: bool):
         first = end
 
 
+def host_direct_profiles(qq: str, x64_runner: str | None) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    host = (platform.system(), platform.machine())
+    if host == ("Darwin", "arm64"):
+        profs = [("a64_dev", qq, "aarch64", ()), ("a64_rel", qq, "aarch64", ("--release",))]
+        if x64_runner:
+            profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
+        return profs
+    if host == ("Linux", "x86_64"):
+        return [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
+    if host in (("Linux", "aarch64"), ("Linux", "arm64")):
+        profs = [("a64_dev", qq, "aarch64-linux", ()), ("a64_rel", qq, "aarch64-linux", ("--release",))]
+        if x64_runner:
+            profs += [("x64_dev", qq, "x86_64-linux", ()), ("x64_rel", qq, "x86_64-linux", ("--release",))]
+        return profs
+    return []
+
+
 def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, first, count) -> str:
     def run(*cmd):
         return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
@@ -911,14 +929,10 @@ def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, fir
     profiles = [
         ("stage0", args.stage0, "native", ("--release",)),
         ("native_rel", args.qq, "native", ("--release",)),
-        ("a64_dev", args.qq, "aarch64", ()),
-        ("a64_rel", args.qq, "aarch64", ("--release",)),
+        *host_direct_profiles(args.qq, args.x64_runner),
         ("interp", args.qq, "interp", ()),
         ("wasm32", args.qq, "wasm32", ()),
     ]
-    if args.x64_runner:
-        profiles += [("x64_dev", args.qq, "x86_64-linux", ()),
-                     ("x64_rel", args.qq, "x86_64-linux", ("--release",))]
     for name, compiler, target, flags in profiles:
         if target == "interp":
             result = run(compiler, "run", "-t", target, src)
@@ -927,7 +941,7 @@ def compare(bdir: Path, src: Path, wasm_js: Path, env: dict[str, str], args, fir
             build = run(compiler, "build", "-t", target, *flags, src, "-o", exe)
             if build.returncode:
                 return f"{name} build failed ({build.returncode})\n{build.stdout}{build.stderr}"
-            if target == "x86_64-linux":
+            if target == "x86_64-linux" and args.x64_runner:
                 result = run(args.x64_runner, exe)
             elif target == "wasm32":
                 result = run("node", wasm_js, exe)
@@ -995,7 +1009,7 @@ def main() -> int:
 
     dt = time.monotonic() - t0
     total_fns = args.batches * args.fns
-    profiles = 8 if args.x64_runner else 6
+    profiles = 4 + len(host_direct_profiles(args.qq, args.x64_runner))
     iface_batches = sum(1 for i in range(args.batches) if i % 4 == 3)
     print(
         f"diff_fuzz: {ok_n}/{args.batches} batches ({total_fns} fns: {profiles} profiles incl. wasm32 + "

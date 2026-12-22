@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """8-Backend Cross-Architecture Differential Torture Suite for `qq`.
 
-Compiles and executes dense adversarial `.qq` programs across ALL 8 live
-executable backends (16 target x mode configurations) plus 3 freestanding
+Compiles and executes dense adversarial `.qq` programs across executable
+target x mode configurations available on the host plus 3 freestanding
 bare-metal raw kernels (`riscv32-raw`, `aarch64-raw`, `x86_64-raw`), asserting
 BIT-EXACT identical stdout & exit codes across every single target, plus
 exact trap-code parity for runtime traps.
@@ -11,7 +11,7 @@ Targets covered:
   1. native         (`-t native -O3 --release` AND `-t native -O0`)
   2. aarch64        (`-t aarch64 --release` AND `-t aarch64` dev)
   3. interp         (`./bin/qq run -t interp` AND `./target/release/qqc run -t interp`)
-  4. x86_64-linux   (`.local/emu/bin/blink`, dev AND `--release`)
+  4. x86_64-linux   (native Linux x64 or `.local/emu/bin/blink`, dev AND `--release`)
   5. aarch64-linux  (Unicorn ARM64 `hwcap=0` scalar AND `--release` `hwcap=crc+sha2`)
   6. x86_64-windows (Unicorn Win64 PE32+, dev AND `--release`)
   7. riscv64-linux  (Unicorn RV64IMAFD, dev AND `--release`)
@@ -39,11 +39,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from direct_host import direct_runner
+
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = Path(__file__).resolve().parent
 EMU_DIR = ROOT / ".local" / "emu"
 VENV_PY = EMU_DIR / "venv" / "bin" / "python"
-BLINK_BIN = EMU_DIR / "bin" / "blink"
 DEFAULT_QQ = ROOT / "bin" / "qq"
 DEFAULT_QQC = ROOT / "target" / "release" / "qqc"
 
@@ -1050,6 +1051,13 @@ TRAP_TARGETS: list[TargetCfg] = [
     TargetCfg("wasm32",         "wasm32",         ("-t", "wasm32")),
 ]
 
+HOST_UNAVAILABLE_TARGETS = [
+    cfg.name for cfg in TARGETS
+    if cfg.backend == "aarch64" and direct_runner(cfg.backend, ROOT) is None
+]
+TARGETS = [cfg for cfg in TARGETS if cfg.name not in HOST_UNAVAILABLE_TARGETS]
+TRAP_TARGETS = [cfg for cfg in TRAP_TARGETS if cfg.name not in HOST_UNAVAILABLE_TARGETS]
+
 
 @dataclass
 class RunResult:
@@ -1070,6 +1078,8 @@ def _subproc(cmd: list[str], timeout: float, cwd: Path = ROOT) -> tuple[int, str
         out = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         err = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return -999, out, f"TIMEOUT({timeout}s): {err}"
+    except OSError as e:
+        return -1, "", f"cannot execute {cmd[0]}: {e}"
 
 
 def _build_artifact(qq: Path, cfg: TargetCfg, src: Path, out_path: Path, timeout: float) -> tuple[bool, str]:
@@ -1088,14 +1098,15 @@ def _run_non_unicorn(qq: Path, qqc: Path, cfg: TargetCfg, src: Path, artifact: O
         rc, out, err = _subproc([str(qqc), "run", "-t", "interp", str(src)], timeout=timeout)
     elif cfg.backend == "wasm32":
         rc, out, err = _subproc([str(qq), "run", *cfg.build_flags, str(src)], timeout=timeout)
-    elif cfg.backend in ("native", "aarch64"):
+    elif cfg.backend == "native":
         assert artifact is not None
         rc, out, err = _subproc([str(artifact)], timeout=timeout)
-    elif cfg.backend == "x86_64-linux":
+    elif cfg.backend in ("aarch64", "x86_64-linux"):
         assert artifact is not None
-        if not BLINK_BIN.exists():
-            return RunResult(cfg.name, False, -1, "", "", "blink missing", 0.0)
-        rc, out, err = _subproc([str(BLINK_BIN), str(artifact)], timeout=timeout)
+        runner = direct_runner(cfg.backend, ROOT)
+        if runner is None:
+            return RunResult(cfg.name, False, -1, "", "", f"no executable runner for {cfg.backend}", 0.0)
+        rc, out, err = _subproc([*runner, str(artifact)], timeout=timeout)
     else:
         return RunResult(cfg.name, False, -1, "", "", f"unexpected non-unicorn backend {cfg.backend}", 0.0)
     ms = (time.perf_counter() - t0) * 1e3
@@ -1387,6 +1398,9 @@ def main(argv: list[str] | None = None) -> int:
     qq = Path(args.qq).resolve()
     qqc = Path(args.qqc).resolve()
     t_start = time.perf_counter()
+    if HOST_UNAVAILABLE_TARGETS:
+        print("Mach-O execution requires a macOS ARM64 host, excluded configurations "
+              + ", ".join(HOST_UNAVAILABLE_TARGETS))
 
     suite_reports: list[dict[str, Any]] = []
     compat_reports: list[dict[str, Any]] = []
@@ -1445,11 +1459,11 @@ def main(argv: list[str] | None = None) -> int:
                     for ln in mm["diff"].splitlines():
                         print(f"        {ln}")
 
-    _print_diff_section("Differential Suites — 16 Target x Mode Configs Across 8 Backends", suite_reports)
-    _print_diff_section("Cross-Arch Feature & Compatibility Probes — 16 Configs", compat_reports)
+    _print_diff_section(f"Differential Suites — {len(TARGETS)} Executable Target x Mode Configs", suite_reports)
+    _print_diff_section(f"Cross-Arch Feature & Compatibility Probes — {len(TARGETS)} Configs", compat_reports)
 
     if trap_reports:
-        print("\n[Exact Trap-Code Parity — All 8 Executable Targets (+ native -O3/-O0)]")
+        print(f"\n[Exact Trap-Code Parity — {len(TRAP_TARGETS)} Executable Configs]")
         for trep in trap_reports:
             n_iss = len(trep["issues"])
             total_failures += n_iss
@@ -1476,6 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "elapsed_s": round(elapsed, 2),
                     "total_failures": total_failures,
+                    "host_unavailable_targets": HOST_UNAVAILABLE_TARGETS,
                     "suites": suite_reports,
                     "compat": compat_reports,
                     "traps": trap_reports,

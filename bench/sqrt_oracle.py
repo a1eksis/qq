@@ -6,7 +6,7 @@ independent arbitrary-precision integer significand oracle (`math.isqrt`) across
   1. Pure-Python proof of the IEEE-754 Sqrt Midpoint Impossibility Theorem and
      zero-double-rounding for `f32 -> f64 -> sqrt -> f32` across 40,000+ adversarial cases.
   2. All 16 executable target x mode configurations (native -O3/-O0, aarch64 rel/dev,
-     x86_64-linux Blink dev/rel, aarch64-linux Unicorn scalar/hwcap, x86_64-windows PE64
+     x86_64-linux native/Blink dev/rel, aarch64-linux Unicorn scalar/hwcap, x86_64-windows PE64
      Unicorn dev/rel, riscv64-linux Unicorn dev/rel, wasm32 Node dev/rel, interp selfhost
      & Stage 0) on 1,024 f64 AND 1,024 f32 adversarial bit patterns.
 
@@ -521,8 +521,16 @@ def main(argv: list[str] | None = None) -> int:
     want_stdout = f"sqrt_oracle_summary:\n0\n0\n{want_hash}\n"
 
     targets = list(tb.TARGETS)
+    if tb.HOST_UNAVAILABLE_TARGETS:
+        print("Mach-O execution requires a macOS ARM64 host, excluded configurations "
+              + ", ".join(tb.HOST_UNAVAILABLE_TARGETS))
     if args.targets:
         wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
+        unavailable = wanted.intersection(tb.HOST_UNAVAILABLE_TARGETS)
+        if unavailable:
+            print("error: requested configurations cannot execute on this host "
+                  + ", ".join(sorted(unavailable)), file=sys.stderr)
+            return 2
         targets = [c for c in targets if c.name in wanted]
         if not targets:
             print(f"error: no matching targets in {args.targets!r}", file=sys.stderr)
@@ -608,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
                     "want_hash": f"0x{want_hash:016x}",
                     "passed_targets": passed,
                     "total_targets": len(targets),
+                    "host_unavailable_targets": tb.HOST_UNAVAILABLE_TARGETS,
                     "failures": failures,
                     "targets": per_target,
                 },

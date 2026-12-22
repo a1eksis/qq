@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
@@ -31,7 +32,10 @@ from typing import Optional
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
 DEFAULT_QQ = os.path.join(ROOT, "bin", "qq")
-DEFAULT_QQ_A64 = os.path.join(ROOT, "bin", "qq-a64")
+IS_LINUX_X64 = platform.system() == "Linux" and platform.machine() == "x86_64"
+DIRECT_NAME = "qq-x64" if IS_LINUX_X64 else "qq-a64"
+DIRECT_TAG = "x64" if IS_LINUX_X64 else "a64"
+DEFAULT_QQ_DIRECT = os.path.join(ROOT, "bin", DIRECT_NAME)
 DEFAULT_STAGE0 = os.path.join(ROOT, "target", "release", "qqc")
 SELFHOST_MAIN = os.path.join(ROOT, "selfhost", "src", "main.qq")
 VERIFY_EX = os.path.join(ROOT, "examples", "contracts.qq")
@@ -250,7 +254,8 @@ def is_exec(p: Optional[str]) -> bool:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="qq bit-for-bit reproducibility check suite")
     ap.add_argument("--qq", default=DEFAULT_QQ, help=f"Primary qq binary (default {DEFAULT_QQ})")
-    ap.add_argument("--qq-a64", default=DEFAULT_QQ_A64, help=f"Direct-ARM64 qq binary (default {DEFAULT_QQ_A64})")
+    ap.add_argument("--qq-a64", "--qq-direct", dest="qq_direct", default=DEFAULT_QQ_DIRECT,
+                    help=f"Direct-backend qq binary (default {DEFAULT_QQ_DIRECT})")
     ap.add_argument("--stage0", default=DEFAULT_STAGE0, help=f"Stage 0 qqc binary (default {DEFAULT_STAGE0})")
     ap.add_argument("--skip-stage0", action="store_true", help="Skip Stage 0 qqc checks")
     ap.add_argument("--skip-selfhost", action="store_true", help="Skip selfhost/src/main.qq self-compile checks")
@@ -262,7 +267,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     qq = os.path.abspath(args.qq)
-    qq_a64 = os.path.abspath(args.qq_a64) if args.qq_a64 else ""
+    qq_direct = os.path.abspath(args.qq_direct) if args.qq_direct else ""
     stage0 = os.path.abspath(args.stage0) if args.stage0 else ""
     if not is_exec(qq):
         print(f"error: qq binary not found or not executable: {qq}", file=sys.stderr)
@@ -352,15 +357,15 @@ def main(argv: list[str]) -> int:
                 rows.append(Row(f"consec-1s:{lbl}", "PASS" if d1 == d2 else "FAIL", h1, h2,
                                 f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
 
-        # 4. bin/qq vs bin/qq-a64 across all 7 direct targets + c11
-        if is_exec(qq_a64):
+        # 4. bin/qq vs direct-backend binary across all 7 direct targets + c11
+        if is_exec(qq_direct):
             for t in (*DIRECT_TARGETS, "c11"):
                 src = "bare.qq" if t.endswith("-raw") else "hello.qq"
                 pa, pb = f"{oa}/vs_{t}", f"{ob}/vs_{t}"
-                rows.append(compare_files(f"qq-vs-a64:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
-                                          [qq_a64, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
+                rows.append(compare_files(f"qq-vs-{DIRECT_TAG}:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
+                                          [qq_direct, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
         else:
-            add_skip("qq-vs-a64:*", f"missing {qq_a64}")
+            add_skip(f"qq-vs-{DIRECT_TAG}:*", f"missing {qq_direct}")
 
         # 5. Stage 0 qqc (c11, native-O0, native-O3)
         if args.skip_stage0:
@@ -469,12 +474,12 @@ def main(argv: list[str]) -> int:
         rows.append(compare_files("tool:sync-lock", [qq, "sync"], f"{da}/qq.lock",
                                   [qq, "sync"], f"{db}/qq.lock", da, db, ea, eb))
 
-        # 8. strings leak checks on bin/qq and bin/qq-a64
+        # 8. strings leak checks on bin/qq and direct-backend binary
         rows.append(check_strings_leak(qq, "qq"))
-        if is_exec(qq_a64):
-            rows.append(check_strings_leak(qq_a64, "qq-a64"))
+        if is_exec(qq_direct):
+            rows.append(check_strings_leak(qq_direct, DIRECT_NAME))
         else:
-            add_skip("strings:qq-a64", f"missing {qq_a64}")
+            add_skip(f"strings:{DIRECT_NAME}", f"missing {qq_direct}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

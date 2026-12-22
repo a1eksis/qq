@@ -25,6 +25,37 @@ processed(rendered audio.Buffer) uses io state:
  // Offline rendering can outrun main-thread processor callbacks in Firefox.
  assert(rendered.length() == 4096)
  ctx.release()
+ ctx = audio.offline(1, FRAMES, 32000.0)
+ assert(ctx.add_module("mix.js", mix_ready))
+
+// Change gain at frame 2048 and finish partway through a render quantum.
+const FRAMES = 4109
+left_at(i uint) f32: (i%37) as f32 / 64.0
+right_at(i uint) f32: (i%23) as f32 / 32.0
+
+mix_ready(ok bool) uses io state:
+ assert(ok)
+ mixer = ctx.create_worklet("mix", "{\"outputChannelCount\":[1]}")
+ gain = mixer.parameter("gain")
+ assert(gain.set_value_at_time(0.75, 0.0) && gain.set_value_at_time(0.25, 0.064))
+ input = ctx.create_buffer(2, FRAMES, 32000.0)
+ left f32[FRAMES]
+ right f32[FRAMES]
+ for i..FRAMES { left[i] = left_at(i); right[i] = right_at(i) }
+ assert(input.copy_to_channel(left[..], 0) && input.copy_to_channel(right[..], 1))
+ source = ctx.create_buffer_source()
+ assert(source.set_buffer(input) && source.connect(mixer) && mixer.connect(ctx.destination()))
+ assert(source.start() && ctx.render(mixed))
+
+mixed(buf audio.Buffer) uses io state:
+ out f32[FRAMES]
+ assert(buf.length() == FRAMES && buf.copy_from_channel(out[..]))
+ for i..out.len:
+  gain f32 = if i < 2048: 0.75 else: 0.25
+  delta = out[i] - (left_at(i)*gain + right_at(i)*(1.0-gain))
+  // Readback can be perturbed. Keep every sample within half a 1/256 step.
+  assert(-1.0/512.0 < delta < 1.0/512.0)
+ ctx.release()
  status = 1
 
 complete(buf audio.Buffer) uses io state:

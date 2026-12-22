@@ -184,6 +184,10 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
+            simd = ["--wasm-simd"] if release else []
+            subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "channel",
+                            "--export", "mix", "-o", plain / "mix.wasm", ROOT / "bench/web_mixer.qq"],
+                           cwd=ROOT, env=env, check=True, timeout=60)
             subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "-o", plain / "wave",
                             ROOT / "examples/web_wave.qq"], cwd=ROOT, env=env, check=True, timeout=60)
             browsers = ["--firefox"] if args.firefox else []

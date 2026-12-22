@@ -94,6 +94,19 @@ def check(qq, seed, cwd):
             assert "/Users/" not in row["file"] and "/tmp/" not in row["file"], row
         return data
 
+    # Each parenthesized chain parses independently. Both the expression and
+    # the nested statements cross the walkers' recursion budget.
+    expr = "(trust { first() })"
+    for _ in range(3):
+        expr = "(" + expr + " + 1.0" * 200 + ")"
+    nested = "if true { " * 130 + "_=leaf()" + " }" * 130
+    d = report('extern "c_first" first() f64\nextern "c_second" second() f64\nextern "c_unused" unused() f64\n'
+               f'deep() f64: {expr}\nleaf() f64: trust {{ second() }}\ndead() f64: trust {{ unused() }}\n'
+               f'main():\n _=deep()\n {nested}\n')
+    assert (d["unsafe_blocks"], d["reachable_trust_count"], d["reachable_extern_count"]) == (3, 2, 2), d
+    sites = run("audit", "--json")["items"]
+    assert [site["name"] for site in sites if site["kind"] == "trust"] == ["deep", "leaf", "dead"], sites
+
     # The first inference pass sees an unresolved return type at both casts.
     d = report("f() int: (value() as int) + int(value())\nvalue(): 7\n")
     assert d["ok"] and d["mem_casts"] == d["unchecked_operations"] == 0, d

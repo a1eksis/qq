@@ -58,16 +58,34 @@ main() {}
             assert receipt["reachable_extern_count"] == int(enabled), receipt
             assert (receipt["reachable_trust_count"] > 0) == enabled, receipt
             assert receipt["bounds_retained"] == int(enabled), receipt
-        # A global function value has a callable slot in the exported __qq_tbl.
+        # Only the exported table reaches read(). Its argument keeps at()'s
+        # bounds check live even though main() calls at() with a constant.
         source.write_text("""extern "web_now_ms" host() f64
-read() f64: trust { host() }
-mut entry fn() f64 = read
-main() {}
+at(i uint) uint:
+ values uint[2] = [11,22]
+ values[i]
+read(i uint) uint: at(i) + (trust { host() }) as uint
+mut entry fn(uint) uint = read
+main(): assert(at(0)==11)
 """)
         raw = subprocess.check_output([qq, "build", "-t", target, "--release", "--verify-output",
                                        "--receipt", "-", "-o", root / "callback", source], cwd=ROOT, timeout=60)
         receipt = json.loads(raw)
         assert receipt["reachable_extern_count"] == 1 and receipt["reachable_trust_count"] == 1, receipt
+        assert receipt["bounds_retained"] == 1, receipt
+        wasm = root / "callback"
+        if target == "web":
+            wasm /= "app.wasm"
+        subprocess.run(["node", "-e", """
+const assert = require("node:assert/strict");
+const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+const env = {web_now_ms: () => 0, trap: c => { throw Error("qq trap " + c) }};
+const e = new WebAssembly.Instance(mod, {env}).exports;
+e.__qq_init();
+const read = e.__qq_tbl.get(0);
+assert.equal(read(1n), 22n);
+assert.throws(() => read(2n), /qq trap 5/);
+""", wasm], cwd=ROOT, check=True, timeout=30)
 
 
 def check_simd(qq: Path, node: str, target: str):

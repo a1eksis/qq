@@ -26,6 +26,7 @@ struct _Walk:
  sm const *Sema
  fn_live, glob_live, ext_live *Vec<bool>
  wl *Vec<uint>
+ pending *Vec<audit.Pending>
 
 _mark_fn(w *_Walk, fid uint) uses alloc:
  if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
@@ -44,7 +45,7 @@ _mark_ext(w *_Walk, xid uint) uses alloc:
 
 _walk_if(w *_Walk, id, d uint) uses alloc:
  ctx const *Ctx = w.sm.ctx
- if id >= ctx.ifs.len || d > 256: return
+ if id >= ctx.ifs.len: return
  df = &ctx.ifs[id]; _walk_e(w, df.cond, d + 1); _walk_ss(w, df.th_s, df.th_n, d + 1)
  for i..df.el_n { el = &ctx.elifs[df.el_s + i]; _walk_e(w, el.cond, d + 1); _walk_ss(w, el.b_s, el.b_n, d + 1) }
  _walk_ss(w, df.eb_s, df.eb_n, d + 1)
@@ -54,7 +55,7 @@ _walk_match(w *_Walk, scrut, a_s, a_n, d uint) uses alloc:
  for i..a_n { ar = &ctx.arms[a_s + i]; _walk_ss(w, ar.b_s, ar.b_n, d + 1) }
 
 _walk_ss(w *_Walk, s, n, d uint) uses alloc:
- if d > 256: return
+ if d >= audit.WALK_DEPTH { if n > 0: w.pending.push(audit.Pending{s,n}); return }
  sm = w.sm; ctx const *Ctx = sm.ctx
  for i..n:
   if s + i >= ctx.ids.len: return
@@ -81,7 +82,8 @@ _walk_ss(w *_Walk, s, n, d uint) uses alloc:
 
 _walk_e(w *_Walk, id, d uint) uses alloc:
  sm = w.sm; ctx const *Ctx = sm.ctx
- if id == NO || id >= ctx.exprs.len || d > 256: return
+ if id == NO || id >= ctx.exprs.len: return
+ if d >= audit.WALK_DEPTH { w.pending.push(audit.Pending{id,NO}); return }
  if id < sm.einfo.len:
   ei = sm.einfo[id]; rk = ei.rk
   if rk in RK_FN, RK_METHOD, RK_FNVAL, RK_CLOSURE: _mark_fn(w, ei.r1)
@@ -210,9 +212,10 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>, exports ?const *Vec<uint> = n
  use glob_live = vec.zeros<bool>(ng)
  use ext_live = vec.zeros<bool>(ne)
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
- w = _Walk{=sm fn_live=&fn_live glob_live=&glob_live ext_live=&ext_live wl=&wl}
+ use pending = vec.new<audit.Pending>()
+ w = _Walk{=sm fn_live=&fn_live glob_live=&glob_live ext_live=&ext_live wl=&wl pending=&pending}
  use decl_slot = vec.zeros<uint>(ctx.fndecls.len + 1)
- counter=audit.AW{=ctx separate_lambdas=true}
+ use counter=audit.AW{=ctx separate_lambdas=true}
  has_main = sm.main_fn != NO
  if has_main: _mark_fn(&w, sm.main_fn)
  else:
@@ -242,7 +245,12 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>, exports ?const *Vec<uint> = n
  if entries = exports: for fid in *entries: _mark_fn(&w, fid)
  for gi..ng { if reach.startup(sm, gi): _mark_glob(&w, gi) }
  qi = 0
- while qi < w.wl.len { _walk_fn(&w, w.wl[qi], !has_main); qi++ }
+ // A deferred subtree can make more functions reachable.
+ while qi < w.wl.len || w.pending.len > 0:
+  while qi < w.wl.len { _walk_fn(&w, w.wl[qi], !has_main); qi++ }
+  while part = w.pending.pop():
+   if part.n == NO: _walk_e(&w, part.id, 0)
+   else: _walk_ss(&w, part.id, part.n, 0)
  for fid..nf:
   if !fn_live[fid] || _is_helper(sm, fid): continue
   f = sm.fns[fid]

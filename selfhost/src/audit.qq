@@ -3,17 +3,24 @@
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct AItem: fi, line, col, kind uint, name str
 struct Counts: trusted, arena, uses_mem, uses_state, external, axioms uint
+// A valid tree can contain several independently parsed operator chains.
+// Bound the recursive walk by deferring subtrees. NO denotes an expression,
+// otherwise n is the length of a statement range starting at id.
+WALK_DEPTH = 256
+pkg struct Pending: id, n uint
+
 struct AW:
  ctx const *Ctx
  owner str
  items Vec<AItem>
+ pending Vec<Pending>
  names Pool
  totals Counts
  detail, hit, separate_lambdas bool
 
 pkg Counts.blocks() uint: trusted+arena
 
-AW.close() uses alloc { items.close(); names.close() }
+AW.close() uses alloc { items.close(); pending.close(); names.close() }
 
 _add(w *AW, fi, ln, col, kind uint) uses alloc:
  if kind==1: w.totals.trusted++
@@ -39,7 +46,7 @@ _aw_if(w *AW, id, d uint) uses alloc:
  _aw_ss(w, df.eb_s, df.eb_n, d + 1)
 
 _aw_ss(w *AW, s, n, d uint) uses alloc:
- if d > 256: return
+ if d >= WALK_DEPTH { if n > 0: w.pending.push(Pending{s,n}); return }
  ctx=w.ctx
  for i..n:
   if s + i >= ctx.ids.len: return
@@ -65,13 +72,20 @@ _aw_ss(w *AW, s, n, d uint) uses alloc:
   elif k in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _aw_e(w, st.a, d + 1)
   elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
 
-pkg expr(w *AW,id uint) uses alloc: _aw_e(w,id,0)
+// Drain before switching owners so deferred trust sites keep their names.
+_drain(w *AW) uses alloc:
+ while part = w.pending.pop():
+  if part.n == NO: _aw_e(w, part.id, 0)
+  else: _aw_ss(w, part.id, part.n, 0)
+
+pkg expr(w *AW,id uint) uses alloc { _aw_e(w,id,0); _drain(w) }
 
 _aw_e(w *AW, id, d uint) uses alloc:
  ctx=w.ctx
- if id == NO || id >= ctx.exprs.len || d > 256: return
+ if id == NO || id >= ctx.exprs.len: return
  ex=&ctx.exprs[id]; k=ex.kind
  if k<=EK_DOTIDENT: return
+ if d >= WALK_DEPTH { w.pending.push(Pending{id,NO}); return }
  if k==EK_TRUST:
   _add(w,ex.file,ex.line,ex.col,if ex.flag: 2 else: 1)
   _aw_ss(w,ex.a,ex.b,d+1)
@@ -107,6 +121,7 @@ _kind_str(k uint) str:
 pkg body(w *AW,rs,rn,es,en,bs,bn uint) uses alloc:
  _aw_ids(w,rs,rn,0); _aw_ids(w,es,en,0)
  _aw_ss(w,bs,bn,0)
+ _drain(w)
 
 pkg declaration(w *AW,di uint) uses alloc:
  ctx=w.ctx; fd=&ctx.fndecls[di]
@@ -135,21 +150,21 @@ _module(w *AW,m Mod) uses alloc:
    w.owner=dl.name
    if dl.val<ctx.ext_clauses.len:
     ec=&ctx.ext_clauses[dl.val]
-    _aw_ids(w,ec.req_s,ec.req_n,0); _aw_ids(w,ec.ens_s,ec.ens_n,0)
+    _aw_ids(w,ec.req_s,ec.req_n,0); _aw_ids(w,ec.ens_s,ec.ens_n,0); _drain(w)
     if ec.req_n>0 || ec.ens_n>0:
      w.totals.axioms++
      if w.detail:
       suf=if ec.req_n>0&&ec.ens_n>0: " [req/ens]" elif ec.req_n>0: " [req]" else: " [ens]"
       nb=f"{dl.name}{suf}"; w.owner=w.names.dup(nb.as_str())
    _add(w,dl.file,dl.line,dl.col,4)
-  elif dl.kind in DK_CONST,DK_GLOBAL { w.owner=dl.name; _aw_e(w,dl.val,0) }
-  elif dl.kind==DK_TEST { w.owner="test"; _aw_ss(w,dl.a,dl.b,0) }
+  elif dl.kind in DK_CONST,DK_GLOBAL { w.owner=dl.name; expr(w,dl.val) }
+  elif dl.kind==DK_TEST { w.owner="test"; _aw_ss(w,dl.a,dl.b,0); _drain(w) }
 
 // Count both sets in one pass. Root totals omit imported files.
 pkg count(ctx const *Ctx,files *Vec<str>) (Counts,Counts) uses alloc mem io:
  use sp=pool_new()
  use roots=source_path.roots(&sp,files)
- w=AW{=ctx names=pool_new()}
+ use w=AW{=ctx names=pool_new()}
  root=Counts{}
  for m in ctx.mods:
   before=w.totals
@@ -160,7 +175,7 @@ pkg count(ctx const *Ctx,files *Vec<str>) (Counts,Counts) uses alloc mem io:
  (w.totals,root)
 
 _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc:
- w=AW{=ctx names=pool_new() detail=!summary}
+ use w=AW{=ctx names=pool_new() detail=!summary}
  seen=map.str_new()
  files=0; tot_l=0; tf=0
  for m in ctx.mods:

@@ -524,7 +524,7 @@ def _verify_test_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
 
 def _verify_update_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
     # Exercise the packaged binary without calling the installed updater or the network.
-    bin_dir = tmp / "update" / "bin"
+    bin_dir = tmp / ".sdk-test" / "bin"
     bin_dir.mkdir(parents=True)
     compiler = bin_dir / "qq.exe"
     shutil.copyfile(qq, compiler)

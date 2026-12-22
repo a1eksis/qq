@@ -99,8 +99,7 @@ main() uint uses io alloc panic:
  use ls=fs.list_dir(os.argv(1)) !_: trap()
  assert(ls.names.len==1 && ls.names[0]=="a b")
  path=fs.real_path(os.argv(2)) !_: trap()
- use buf=fs.read_buf(path) !_: trap()
- trust { free(path.ptr as *byte) }
+ use buf=fs.read_all(path.as_str()) !_: trap()
  assert(buf.as_str()=="qq")
  // The two launches straddle the small-argument allocation threshold.
  av str[25]

@@ -97,6 +97,12 @@ is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
 size(path str) uint!io uses io:
  f=_open_mode(path,0,0) !open: fail io
  f.size()?
+/// Reads an entire file (or pipe) into an owned `str.Buf`.
+read_all(path str) str.Buf!open|read uses io alloc:
+ f=open(path)?
+ f._read_buf(whole=true)?
+/// Compatibility alias for `read_all`.
+read_buf(path str) str.Buf!open|read uses io alloc: read_all(path)?
 /// Reads a file or pipe into a reusable buffer. Replaces the destination's contents and reuses its capacity. On error `out` is empty.
 read_into(path str,out *str.Buf)!open|read uses io alloc:
  out.clear()
@@ -129,10 +135,6 @@ File._read_buf(whole bool) str.Buf!read uses io alloc:
  b
 /// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
 File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
-/// Streams an entire file (or pipe) into an owned `str.Buf`.
-read_buf(path str) str.Buf!open|read uses io alloc:
- f=open(path)?
- f._read_buf(whole=true)?
 _listing(raw str) DirList uses alloc:
  if raw.len==0: return DirList{}
  names=vec.new<str>();kinds=vec.new<byte>();i=0
@@ -147,14 +149,9 @@ _listing_plain(raw str) DirList uses alloc:
  names=str.split_byte(str.strip_suffix(raw,"\x00"),0);kinds=vec.zeros<byte>(names.len)
  DirList{=raw names kinds}
 
-/// Reads an entire file into a heap-allocated `str` (caller may `free(s.ptr as *byte)`).
-read_all(path str) str!open|read uses io alloc:
- b=read_buf(path)?
- b.reserve(1)
- trust { b.ptr[b.len]=0; pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
- b=read_buf(path)?
+ b=read_all(path)?
  raw=_take_buf_str(b)
  items=vec.new<str>(); i=0
  while str.index_of_byte(raw[i..],'\n') as off:
@@ -183,8 +180,12 @@ make_exec(path str)!io uses io: _ok_path(path)&&chmod_exec(path)==0 else io
 rename(old str,new str)!io uses io: _ok_path(old)&&_ok_path(new)&&sys_rename(old,new)==0 else io
 /// Removes an empty directory or returns `io` on failure.
 remove_dir(path str)!io uses io: _ok_path(path)&&sys_rmdir(path)==0 else io
-/// Resolves canonical absolute path (caller frees `s.ptr as *byte`).
-real_path(path str) str!io uses io alloc { _ok_path(path) else io; return sys_realpath(path) else io }
+/// Resolves canonical absolute path into an owned `str.Buf`.
+real_path(path str) str.Buf!io uses io alloc:
+ _ok_path(path) else io
+ s=sys_realpath(path) else io
+ if s.len==0 { trust { if s.ptr as uint!=0: free(s.ptr as *byte) }; return str.buf_new() }
+ trust { str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len} }
 /// Lists directory entries (excluding `.` and `..`).
 list_dir(path str) DirList!io uses io alloc:
  _ok_path(path) else io
@@ -229,8 +230,8 @@ _remove_all_d(path str,depth uint)!io uses io alloc:
 _windows_path(path str) bool!io uses io alloc:
  if !(path.len>=2&&path[1]==':')&&!str.starts_with(path,"//")&&!str.contains(path,"\\"): return false
  cwd=os.cwd()?
- defer _free_raw(cwd)
- cwd.len>=2&&((cwd[0]!='/'&&cwd[1]==':')||cwd[..2] in "//","\\\\")
+ c=cwd.as_str()
+ c.len>=2&&((c[0]!='/'&&c[1]==':')||c[..2] in "//","\\\\")
 
 /// Removes a named file, final symlink or directory tree up to 128 levels deep.
 /// Missing entries succeed. Volume roots, . and .. are rejected before traversal.
@@ -387,9 +388,8 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  append_all(p,"!")?
  b=read_buf(p)?
  assert(b.as_str()=="hello world 123!")
- got=read_all(p)?
- assert(got=="hello world 123!")
- free(got.ptr as *byte)
+ got=read_all(p)?; assert(got.as_str()=="hello world 123!")
+ rp=real_path(p)?; assert(rp.len>0); rp.push("/x"); assert(str.ends_with(rp.as_str(),"/x"))
  // Streaming reads and writes, including a rejected handle.
  if true:
   fp=create(p)?
@@ -450,12 +450,11 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  bc1=read_buf(f1.as_str())?
  bc2=read_buf(f2.as_str())?
  assert(bc1.as_str()=="copy-me"&&bc2.as_str()=="copy-me")
- // read_all on empty (0-size) file streams cleanly and returns freeable empty str.
+ // read_all on empty (0-size) file streams cleanly and returns an empty Buf.
  ef=f"{root}/empty.txt"
  write_all(ef.as_str(),"")?
  er=read_all(ef.as_str())?
- assert(er=="")
- free(er.ptr as *byte)
+ assert(er.as_str()=="")
  read_into(ef.as_str(),&b2)?; assert(b2.len==0&&b2.cap==9)
  eb=read_buf(ef.as_str())?; assert(eb.len==0)
  remove_all(ef.as_str())?

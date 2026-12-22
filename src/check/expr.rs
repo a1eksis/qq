@@ -76,7 +76,8 @@ impl Checker<'_> {
                 }
                 let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or_else(|| {
                     if ctx.report && bt != self.types.error {
-                        self.diags.error("E116", span, format!("cannot index value of type '{}'", self.types.display(bt)));
+                        let hint = self.index_hint(bt);
+                        self.diags.error("E116", span, format!("cannot index value of type '{}'{}", self.types.display(bt), hint));
                     }
                     self.failed_projection(ctx, bt)
                 });

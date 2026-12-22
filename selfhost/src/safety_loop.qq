@@ -123,11 +123,15 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
 analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc bool, flt, is_, in_, bs, bn uint, st *State, fe *uint, w_sid uint=NO, w_ty uint=NO, w_fi uint=0, w_ln uint=0, w_col uint=0) uses alloc mem io:
  sc.lseq++; myl = sc.lseq; ploop = sc.cloop; sc.cloop = myl; mark_born(sc, v0); mark_born(sc, v1)
  post = if cond!=NO: safety_defer.state_take_new(sc) else: state_new(0)
- brk = state_new(0); has_brk = false; conv = false; sw = sc.warn_leaks
+ brk = state_new(0); has_brk = false; sw = sc.warn_leaks
  // Revisit a loop that relied on a binding the back edge may change.
  proof=sc.dl.proof_uses
  cd=patterns.binding_dest(sc,cond,cc); payloads=sc.match_own.len
- for iter..16:
+ // Budget one step per incoming descriptor or pointer. Never grow the
+ // budget with the state. Recheck without slice proofs before giving up.
+ limit=64+st.split_facts.len+st.pointers.len
+ for iter in 0..=limit:
+  if iter==limit: st.split_facts.clear()
   sc.warn_leaks = sw && iter == 0; ls = safety_defer.state_take_clone(sc, st)
   take = false
   if cond != NO:
@@ -159,13 +163,14 @@ analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc b
   safety_defer.finish_iteration(sc,&ed,&brk,&has_brk,&ls,mark,is_,checks,&lfe)
   sc.match_own.len=payloads
   if !ls.diverged: _check_loop_escapes(sc, &ls, myl, w_fi, w_ln, w_col)
+  if !ls.diverged && iter!=0: safety_pointee.widen_slots(sc,st,&ls)
   chg = !ls.diverged && (_join(st,&ls,&sc.born,myl) || (iter==0 && proof!=sc.dl.proof_uses))
   safety_defer.state_put(sc, ls)
-  if !chg { conv = true; break }
+  if !chg: break
+  if iter==limit: emit_e132(sc,w_sid|(1<<31),w_fi,w_ln,w_col,"cannot establish stable borrows across loop iterations")
  sc.cloop = ploop; sc.warn_leaks = sw
  if cond!=NO { state_reset_copy(st,&post); safety_defer.state_put(sc,post) }
  if has_brk { _check_loop_escapes(sc, &brk, myl, w_fi, w_ln, w_col); _=_join(st,&brk,&sc.born,myl); safety_defer.state_put(sc,brk) }
- if !conv: saturate_state(sc,st)
 
 _check_loop_escapes(sc *SCtx, st *State, myl, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || st.borrows.len == 0: return

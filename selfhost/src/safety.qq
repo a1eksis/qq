@@ -91,14 +91,15 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
 
 check_index_arg(sc *SCtx, base, idx uint, st *State) bool uses alloc mem io: drop_projection.check_index_arg(sc,base,idx,st)
 
-consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
+consume_place(sc *SCtx, site uint, st *State, ret_field bool=false) uses alloc mem io:
+ id=if ret_field: drop_plan.return_source(sc,st,site) else: site
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind; ei = &sm.einfo[id]; rk = ei.rk; fi = ex.file; ln = ex.line; col = ex.col
  if k == EK_IDENT && rk == tys.RK_LOCAL:
   v = ei.r1; et = ei.ty
   if v < st.flags.len:
    if (st.flags[v] & FL_RD) != 0: emit_e123(sc, id, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot move '", sm.ctx.exprs[id].s, "' while managed by 'use'/'defer'") })
    if drop_plan.partial_drop(sc, st, v, "", et): emit_e123(sc, id, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "cannot move '", sm.ctx.exprs[id].s, "' with a closed field") })
-   st.flags[v] = st.flags[v] | FL_MOVED; drop_live.on_consume(sc, id, v, st)
+   st.flags[v] = st.flags[v] | FL_MOVED; drop_live.on_consume(sc, site, v, st)
    invalidate_owner(sc, st, v, NO, id | (1 << 30), fi, ln, col)
    if st.arena.len > 0: invalidate_arena_owner(st, v, fi, ln, col)
  elif rk == tys.RK_GLOBAL: emit_e123(sc, id, fi, ln, col, "cannot move a global owning value, borrow with '&' instead")
@@ -145,6 +146,7 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
    if safety_pointee.close_aliases(sc,st,vid,tt,cid,fi,ln,col,kd,owner): return
   if p.len>0:
    safety_pointee.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
+   if st.intra_e.len>0: safety_intra.invalidate_target(sc,target,true,st,fi,ln,col)
    if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
   close_vid(sc,cid,vid,p,fi,ln,col,st,kd,key)
  else:
@@ -276,7 +278,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
  elif k == SK_FOR_RANGE:
   vid = si.var_id; flt = s0.filter
   _=safety_expr.safety_expr(sc, sa, st, drop_live.DEST_READ); _=safety_expr.safety_expr(sc, sb, st, drop_live.DEST_READ)
-  v0o = own_new(); safety_loop.analyze(sc, NO, vid, NO, false, false, &v0o, false, flt, se, sf, sc_, sd, st, fe, w_fi=fi, w_ln=ln, w_col=col)
+  v0o = own_new(); safety_loop.analyze(sc, NO, vid, NO, false, false, &v0o, false, flt, se, sf, sc_, sd, st, fe, w_sid=sid, w_fi=fi, w_ln=ln, w_col=col)
  elif k == SK_FOR_ITER:
   vid = si.var_id; v2id = if sfl: si.var2_id else: NO; vt = si.var_ty
   ipa = is_param_alias_expr(sc, st, sa)
@@ -286,7 +288,7 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   im = sc.iter_own.len
   iown=safety_loop.element_owners(sc,sa,vt,st)
   safety_index.note_const_view(sc, vid, vt)
-  safety_loop.analyze(sc, NO, vid, v2id, ie, ipa, &iown, false, sb, se, sf, sc_, sd, st, fe, w_fi=fi, w_ln=ln, w_col=col)
+  safety_loop.analyze(sc, NO, vid, v2id, ie, ipa, &iown, false, sb, se, sf, sc_, sd, st, fe, w_sid=sid, w_fi=fi, w_ln=ln, w_col=col)
   sc.iter_own.len = im
  elif k == SK_DEFER { sc.has_rd = true; safety_defer.register_defer(sc, sid, st) }
  elif k == SK_TRUST:
@@ -369,6 +371,7 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
    if rt!=NO { state_add_owners(st, rt, &own); safety_pointer.retain_vec_param(sc,st,sa,rt,sc_) }
    safety_index.store_indirect_owners(sc, st, sa, rt, &own)
   if tek in EK_FIELD,EK_DEREF,EK_INDEX: safety_pointer.write_pointer(sc,st,sa,sc_)
+  safety_intra.record_assign(sc, sa, sc_, st)
  if vesc:
   if is_loc && (sb == AO_QQ || sb == AO_ADD || sb == AO_SUB):
    v = sm.einfo[sa].r1

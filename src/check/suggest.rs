@@ -119,8 +119,34 @@ impl Checker<'_> {
             self.consts[mi].keys().for_each(&mut add);
             self.const_array_map[mi].keys().for_each(&mut add);
         }
+        if module.is_none() && !call && name == "null" && choice.hit.is_none() && !choice.ambiguous {
+            choice.hit = Some("none".into());
+            let end = span.end as usize;
+            if let Some(start) = end.checked_sub(4).filter(|&s| {
+                self.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(s..end)) == Some("null")
+            }) {
+                self.diags.push_suggest_raw("E108", Span::new(span.file, start, end),
+                    "undefined identifier 'null' (use 'none' for empty optionals)".into(), "none".into());
+                return;
+            }
+            self.diags.error("E108", span, "undefined identifier 'null' (use 'none' for empty optionals)");
+            return;
+        }
         let kind = if call { "function" } else if module.is_some() { "symbol" } else { "identifier" };
         choice.report(self, "E108", span, format!("undefined {kind} '{name}'"));
+    }
+
+    pub(super) fn index_hint(&self, bt: TyId) -> &'static str {
+        let Ty::Struct(sid) = *self.types.get(bt) else { return "" };
+        let si = &self.types.structs[sid.0 as usize];
+        let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |(_, n, _)| n.as_str());
+        if super::safety_util::std_short_name(self.mod_meta(), si.module) == Some("map")
+            && matches!(base, "StrMap" | "U64Map" | "Map")
+        {
+            " (use '.get(k)' or '.set(k, v)')"
+        } else {
+            ""
+        }
     }
 
     pub(super) fn suggest_literal_field(&mut self, ctx: &FnCtx, span: Span, ty: TyId, fields: &[LitField], i: usize, value: Span) {

@@ -228,6 +228,8 @@ pkg Box.hidden() uint: HIDDEN
     assert {"parse_u64", "parse_i64"} <= {r["name"] for r in decimals if r["mod"] == "str"}
     parts = run("find", "borrowed substring", "--json", std=std)
     assert [(r["mod"], r["name"]) for r in parts[:2]] == [("str", "split_once"), ("str", "rsplit_once")]
+    rf = run("find", "read file", "--json", std=std)
+    assert ("fs", "read_all") in [(r["mod"], r["name"]) for r in rf[:2]], rf
     assert any("parse_u64(s str) uint!badint" in r["sig"] for r in decimals if r["mod"] == "str")
     exact = run("find", "allocation-free decimal parsing", "--json", std=std)
     assert any((r["mod"], r["name"]) == ("decimal", "parse") for r in exact)

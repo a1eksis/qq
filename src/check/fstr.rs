@@ -126,7 +126,7 @@ impl<'a> Checker<'a> {
                 || (f.recv.is_some_and(|s| self.types.structs[s.0 as usize].generic_origin.as_ref().is_some_and(|o| o.1 == "Map"))
                     && matches!(f.name.as_str(), "get" | "get_ref" | "get_mut" | "has" | "remove")),
             "fs" => (free && matches!(f.name.as_str(),
-                "read_into" | "read_all" | "read_lines" | "list_dir" | "remove_all"
+                "read_into" | "read_all" | "read_buf" | "read_lines" | "real_path" | "list_dir" | "remove_all"
                 | "write_atomic" | "write_atomic_ex" | "walk_dir" | "_take_buf_str" | "_free_raw"))
                 || (recv_is("File") && matches!(f.name.as_str(), "read" | "write" | "_read_to")),
             "net" => recv_is("TcpStream") && matches!(f.name.as_str(), "write" | "write_all" | "write_some" | "write_str"),

@@ -69,7 +69,7 @@ For every seed:
   - Runs `check` on BOTH Stage 0 (`--qq`) and Selfhost (`--selfhost`), flagging
     any accept/reject or error-code parity disagreement.
   - Whenever BOTH compilers accept (or the accepting compiler on a one-sided accept),
-    compiles & runs on `aarch64` (and `native` C11 for Wave 3, plus `interp` when
+    builds and runs on a supported host target (plus C11 for Wave 3/4 and `interp` when
     single-threaded) and asserts all runtime safety invariants:
       * exact owner drops (`drops == created`, every tag dropped exactly once)
       * zero heap leaks (verified via `leaks --atExit` on macOS for Wave 3 alloc cases)
@@ -81,10 +81,12 @@ For every seed:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import random
 import re
 import shutil
@@ -94,6 +96,11 @@ import sys
 import tempfile
 import time
 from typing import Callable, Optional
+
+if __package__:
+    from .direct_host import direct_runner
+else:
+    from direct_host import direct_runner
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
@@ -110,6 +117,18 @@ WAVE4_CATEGORIES = ("slice_split", "ptr_offset_alias", "num_cmp_exact", "ownersh
 CATEGORIES = WAVE2_CATEGORIES + WAVE3_CATEGORIES + WAVE4_CATEGORIES
 
 HAS_MACOS_LEAKS = sys.platform == "darwin" and shutil.which("leaks") is not None
+
+
+def _runtime() -> tuple[str, tuple[str, ...]]:
+    """Keep AArch64 coverage on Linux when the native host or QEMU can run it."""
+    for target in ("aarch64", "aarch64-linux", "x86_64-linux"):
+        runner = direct_runner(target, Path(ROOT))
+        if runner is not None:
+            return target, runner
+    return "native", ()
+
+
+TARGET, RUNNER = _runtime()
 
 
 @dataclass
@@ -157,7 +176,7 @@ class SeedOutcome:
     sh_rc: int
     s0_codes: list[str]
     sh_codes: list[str]
-    ran_a64: bool = False
+    runtime: str = ""
     ran_c11: bool = False
     ran_interp: bool = False
     ran_leaks: bool = False
@@ -8067,20 +8086,17 @@ def evaluate_seed(
 
     # Compile and run whenever at least one compiler accepts (exposes one-sided soundness escapes too!)
     if s0_rc == 0 or sh_rc == 0:
-        if s0_rc == 0 and sh_rc == 0:
-            runner_lbl = "aarch64"
-            out_bin = os.path.join(sub, "prog_a64")
-            build_cmd = [selfhost_bin, "build", "-t", "aarch64", "-o", out_bin, src]
-        elif s0_rc == 0:
-            runner_lbl = "native:s0"
-            out_bin = os.path.join(sub, "prog_s0")
-            build_cmd = [stage0_bin, "build", "-t", "native", "-O0", "-o", out_bin, src]
+        out_bin = os.path.join(sub, "prog")
+        if sh_rc == 0:
+            runner_lbl = TARGET if s0_rc == 0 else f"{TARGET}:sh"
+            runner = RUNNER
+            build_cmd = [selfhost_bin, "build", "-t", TARGET, "-o", out_bin, src]
         else:
-            runner_lbl = "aarch64:sh"
-            out_bin = os.path.join(sub, "prog_sh")
-            build_cmd = [selfhost_bin, "build", "-t", "aarch64", "-o", out_bin, src]
+            runner_lbl = "native:s0"
+            runner = ()
+            build_cmd = [stage0_bin, "build", "-t", "native", "-O0", "-o", out_bin, src]
         b_rc, b_out, b_err, b_to = _run_cmd(build_cmd, env, timeout, ROOT)
-        a64_stdout: Optional[str] = None
+        runtime_stdout: Optional[str] = None
         if b_to:
             outcome.findings.append(Finding(
                 case.seed, case.category, case.template, "BUILD_HANG", "P0_HANG",
@@ -8093,14 +8109,14 @@ def evaluate_seed(
                 f"{b_out[:200]}\n{b_err[:400]}", full_code,
             ))
         else:
-            outcome.ran_a64 = True
-            r_rc, r_out, r_err, r_to = _run_cmd([out_bin], env, timeout, sub)
-            a64_stdout = r_out.strip()
+            outcome.runtime = runner_lbl
+            r_rc, r_out, r_err, r_to = _run_cmd([*runner, out_bin], env, timeout, sub)
+            runtime_stdout = r_out.strip()
             fnd = verify_runtime_output(case, runner_lbl, r_rc, r_out, r_err, r_to)
             if fnd:
                 fnd.code = full_code
                 outcome.findings.append(fnd)
-            elif run_leaks and case.check_leaks and HAS_MACOS_LEAKS and s0_rc == 0 and sh_rc == 0 and r_rc == 0:
+            elif run_leaks and case.check_leaks and HAS_MACOS_LEAKS and not runner and s0_rc == 0 and sh_rc == 0 and r_rc == 0:
                 outcome.ran_leaks = True
                 lfnd = _run_leak_check(case, runner_lbl, out_bin, env, timeout, sub, full_code)
                 if lfnd:
@@ -8134,11 +8150,11 @@ def evaluate_seed(
                     if not any(f.kind == fnd_c.kind for f in outcome.findings):
                         outcome.findings.append(fnd_c)
                 else:
-                    if a64_stdout is not None and cr_rc == 0 and cr_out.strip() != a64_stdout:
+                    if runtime_stdout is not None and cr_rc == 0 and cr_out.strip() != runtime_stdout:
                         if not any(f.severity == "P0_SOUNDNESS" for f in outcome.findings):
                             outcome.findings.append(Finding(
                                 case.seed, case.category, case.template, "BACKEND_DIFF_C11", "P1_PARITY",
-                                f"aarch64 vs c11 output mismatch: a64={a64_stdout!r} vs c11={cr_out.strip()!r}",
+                                f"{runner_lbl} vs c11 output mismatch: {runner_lbl}={runtime_stdout!r} vs c11={cr_out.strip()!r}",
                                 "", full_code,
                             ))
                     if run_leaks and case.check_leaks and HAS_MACOS_LEAKS and cr_rc == 0:
@@ -8157,14 +8173,14 @@ def evaluate_seed(
             fnd_i = verify_runtime_output(case, "interp", i_rc, i_out, i_err, i_to)
             if fnd_i:
                 fnd_i.code = full_code
-                # Only record if not duplicate of exact same soundness finding on a64
+                # Only record if not duplicate of exact same finding on the first backend
                 if not any(f.kind == fnd_i.kind for f in outcome.findings):
                     outcome.findings.append(fnd_i)
-            elif a64_stdout is not None and i_rc == 0 and i_out.strip() != a64_stdout:
+            elif runtime_stdout is not None and i_rc == 0 and i_out.strip() != runtime_stdout:
                 if not any(f.severity == "P0_SOUNDNESS" for f in outcome.findings):
                     outcome.findings.append(Finding(
                         case.seed, case.category, case.template, "BACKEND_DIFF", "P1_PARITY",
-                        f"aarch64 vs interp output mismatch: a64={a64_stdout!r} vs interp={i_out.strip()!r}",
+                        f"{runner_lbl} vs interp output mismatch: {runner_lbl}={runtime_stdout!r} vs interp={i_out.strip()!r}",
                         "", full_code,
                     ))
 
@@ -8243,7 +8259,8 @@ def main(argv: list[str]) -> int:
     both_reject = sum(1 for o in outcomes if o.s0_rc != 0 and o.sh_rc != 0)
     parity_diffs = sum(1 for o in outcomes if any(f.severity == "P1_PARITY" for f in o.findings))
     soundness_hits = sum(1 for o in outcomes if any(f.severity == "P0_SOUNDNESS" for f in o.findings))
-    ran_a64 = sum(1 for o in outcomes if o.ran_a64)
+    runtimes = Counter(o.runtime for o in outcomes if o.runtime)
+    runs = "".join(f"{runtimes[name]} {name}, " for name in sorted(runtimes))
     ran_c11 = sum(1 for o in outcomes if o.ran_c11)
     ran_interp = sum(1 for o in outcomes if o.ran_interp)
     ran_leaks = sum(1 for o in outcomes if o.ran_leaks)
@@ -8252,8 +8269,10 @@ def main(argv: list[str]) -> int:
     print(f"=== qq Safety-Property Oracle ({args.seeds} seeds, wave={args.wave}, {elapsed:.2f}s) ===")
     print(f"Compilers : stage0={stage0_bin}")
     print(f"            selfhost={selfhost_bin}")
+    if RUNNER and runtimes[TARGET] + runtimes[f"{TARGET}:sh"]:
+        print(f"Runner    : {TARGET} via {RUNNER[0]}")
     own_str = f", {ran_ownership} ownership-queried" if ran_ownership else ""
-    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({ran_a64} aarch64, {ran_c11} c11, {ran_interp} interp, {ran_leaks} leak-checked{own_str}) | {both_reject} both-reject")
+    print(f"Checked   : {len(outcomes)} total | {both_accept} both-accept ({runs}{ran_c11} c11, {ran_interp} interp, {ran_leaks} leak-checked{own_str}) | {both_reject} both-reject")
     print(f"Findings  : {len(unique)} unique classes ({len(all_findings)} total hits) | {soundness_hits} soundness seeds | {parity_diffs} parity-diff seeds")
 
     if unique:
@@ -8279,6 +8298,7 @@ def main(argv: list[str]) -> int:
             "elapsed_s": round(elapsed, 3),
             "both_accept": both_accept,
             "both_reject": both_reject,
+            "runtimes": runtimes,
             "unique_findings": [
                 {
                     "seed": f.seed,

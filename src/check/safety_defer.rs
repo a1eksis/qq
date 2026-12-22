@@ -197,7 +197,8 @@ impl Checker<'_> {
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => self.drops.implicit.ret_local(sc, n, id, aggregate, out),
             Expr::Cast { inner, .. } => self.collect_ret_vids(arena, *inner, aggregate, sc, out, d + 1),
-            Expr::Try(x) | Expr::AddrOf(x) | Expr::Field { base: x, .. } | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } =>
+            Expr::Field { base, .. } => self.collect_ret_vids(arena, *base, id, sc, out, d + 1),
+            Expr::Try(x) | Expr::AddrOf(x) | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } =>
                 self.collect_ret_vids(arena, *x, *x, sc, out, d + 1),
             Expr::StructLit { fields, .. } => for f in fields { self.collect_ret_vids(arena, f.value, id, sc, out, d + 1); },
             Expr::ArrayLit(es) => for &e in es { self.collect_ret_vids(arena, e, id, sc, out, d + 1); },
@@ -302,7 +303,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn consume_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
-        let sp = arena.get_expr(id).1;
+        self.consume_at(arena, id, id, sum, sc, st);
+    }
+
+    pub(super) fn consume_at(&mut self, arena: &Arena, id: ExprId, site: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        let sp = arena.get_expr(site).1;
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) {
                 if st.raii.contains(&v) || st.deferred.contains(&v) {
@@ -311,7 +316,7 @@ impl Checker<'_> {
                 if self.partial_drop(st, v, "", self.expr_ty[id.0 as usize]) {
                     self.emit_e123(sc, id, sp, format!("cannot move '{n}' with a closed field"));
                 }
-                self.drops.implicit.take(sc, st, v, id);
+                self.drops.implicit.take(sc, st, v, site);
                 st.moved.insert(v);
                 self.invalidate_owner(sc, st, v, None, id.0 | (1 << 30), sp);
                 self.invalidate_arena_owner(st, v, None, Some(sp));
@@ -459,6 +464,7 @@ impl Checker<'_> {
             }
             if !path.is_empty() {
                 self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
+                if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
                 if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) {
                     self.invalidate_target_arena(arena, sum, sc, st, target, span);
                 }

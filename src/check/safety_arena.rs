@@ -35,7 +35,7 @@ pub(super) struct SafetySummaries {
     pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,
     pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>, pub fnptr_stores: FxMap<TyId, Vec<u64>>, pub fnptr_glob: FxMap<TyId, u64>,
     pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
-    pub globals: super::safety::globals::GlobalSummaries, pub self_stores: super::safety::self_store::SelfStoreSummaries,
+    pub globals: super::safety::globals::GlobalSummaries, pub self_stores: super::safety::self_store::SelfStoreSummaries, pub intra: super::safety::intra::IntraSummaries,
 }
 
 impl SafetySummaries {
@@ -430,7 +430,7 @@ impl Checker<'_> {
         }
         self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(iface, method), None, key, span);
         self.indirect_stores(arena, id, Some(recv), args, ord, arg_owns, stores, sum, sc, st);
-        self.apply_iface_self_stores(arena, iface, method, recv, args, ord, span, sum, sc, st); any_esc || recv_esc || r_esc
+        self.apply_iface_self_stores(arena, iface, method, recv, args, ord, span, sum, sc, st); self.apply_iface_intra(arena, iface, method, recv, args, ord, span, sum, sc, st); any_esc || recv_esc || r_esc
     }
 
     #[allow(clippy::too_many_arguments)]

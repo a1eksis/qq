@@ -245,6 +245,7 @@ impl Checker<'_> {
             if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("use of closed/freed variable '{}'", sc.name_of(v))); }
             else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("use of moved owning value '{}'", sc.name_of(v))); }
             else if !projected { self.check_closed_field(arena, id, sc, st); }
+            if !st.intra.is_empty() { self.intra_check_read(arena, id, sc, st); }
         }
         esc
     }

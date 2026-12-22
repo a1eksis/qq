@@ -1,5 +1,6 @@
 /// OS process, argument, environment, and monotonic clock helpers.
 
+import std/str
 import std/vec
 
 /// Add a field of this type to prevent transferring a handle between threads.
@@ -32,8 +33,11 @@ args_all() vec.Vec<str> uses io alloc:
  for i..n: v.push(arg(i))
  v
 
-/// Resolves the current directory or returns `io`. The caller frees `s.ptr as *byte` on success.
-cwd() str!io uses io alloc: sys_realpath(".") else io
+/// Resolves the current directory into an owned `str.Buf` or returns `io`.
+cwd() str.Buf!io uses io alloc:
+ s=sys_realpath(".") else io
+ if s.len==0 { trust { if s.ptr as uint!=0: free(s.ptr as *byte) }; return str.buf_new() }
+ trust { str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len} }
 
 /// Prefer TMPDIR. On Windows also try TMP, TEMP, then USERPROFILE.
 temp_dir() str uses io:
@@ -85,6 +89,7 @@ test "thread marker adds no storage or alignment":
 test "os clock, args, env NUL guard, and exec NUL guard":
  t1=now_ns(); t2=now_ns()
  assert(t2>=t1&&pid()>0&&temp_dir().len>0)
+ c=cwd()?; assert(c.len>0); c.push("/x"); assert(str.ends_with(c.as_str(),"/x"))
  assert(env_or("QQ_NONEXISTENT_ENV_VAR_XYZ","fallback")=="fallback")
  if _=env(""): assert(false)
  if _=env("PATH\x00evil"): assert(false)

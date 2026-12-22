@@ -121,15 +121,15 @@ encode_req_headers(cfg *H2Config,r *H2Req) str.Buf uses alloc:
    if r.method=="GET": out.push_byte(0x82)
    elif r.method=="POST": out.push_byte(0x83)
    else: hpack.enc_lit_noidx(&out,2,"",r.method)
-  elif c=='s':
+  elif c=='s'&&r.method!="CONNECT":
    if r.scheme=="https": out.push_byte(0x87)
    elif r.scheme=="http": out.push_byte(0x86)
    else: hpack.enc_lit_noidx(&out,6,"",r.scheme)
-  elif c=='p':
+  elif c=='p'&&r.method!="CONNECT":
    if r.path=="/": out.push_byte(0x84)
    elif r.path=="/index.html": out.push_byte(0x85)
    else: hpack.enc_lit_noidx(&out,4,"",r.path)
-  elif r.authority.len>0: hpack.enc_lit_noidx(&out,1,"",r.authority)
+  elif c=='a'&&r.authority.len>0: hpack.enc_lit_noidx(&out,1,"",r.authority)
  ord=if r.header_order.len>0: r.header_order else: cfg.header_order
  if ord.len==0 { ps=r.hdr_buf.as_str(); for h in r.hdrs { _enc_lower_hdr(&out,ps[h.noff..h.noff+h.nlen],ps[h.voff..h.voff+h.vlen]) }; return out }
  _emit_ordered(&out,r,ord); out
@@ -220,9 +220,9 @@ _parse_cl(s str) ?uint:
  v
 
 _valid_req(r *H2Req) bool:
- if r.method.len==0||r.scheme.len==0||r.path.len==0: return false
+ if r.method.len==0||(r.method=="CONNECT"&&(r.authority.len==0||r.scheme.len!=0||r.path.len!=0))||(r.method!="CONNECT"&&(r.scheme.len==0||r.path.len==0)): return false
  for c in r.method { if !_is_tchar_low(if 'A'<=c<='Z': c+32 else: c): return false }
- if !_valid_pseudo(r.authority)||!_valid_pseudo(r.scheme)||!_valid_pseudo(r.path): return false
+ if !_valid_pseudo(r.authority)||(r.method!="CONNECT"&&!_valid_pseudo(r.scheme))||(r.method!="CONNECT"&&!_valid_pseudo(r.path)): return false
  ps=r.hdr_buf.as_str(); has_cl=false
  for h in r.hdrs:
   nm=ps[h.noff..h.noff+h.nlen]; vl=ps[h.voff..h.voff+h.vlen]
@@ -454,8 +454,7 @@ test "h2 header validation and request encoding":
  assert(zdh.len==3&&validate_req_headers(zdb.as_str(),&zdh)&&hpack.hdr_name(zdb.as_str(),zdh[0])==":method"&&hpack.hdr_name(zdb.as_str(),zdh[1])==":scheme"&&hpack.hdr_name(zdb.as_str(),zdh[2])==":path")
  bad_rb=str.buf_new(); hpack.enc_header(&bad_rb,"x-a","1",false); hpack.enc_header(&bad_rb,":method","GET",false)
  zdb.clear(); zdh.clear(); hpack.decode_block(bad_rb.as_str(),8,&zdb,&zdh)?; assert(!validate_req_headers(zdb.as_str(),&zdh))
- conn_rb=str.buf_new(); hpack.enc_header(&conn_rb,":method","CONNECT",false); hpack.enc_header(&conn_rb,":authority","h:443",false)
- zdb.clear(); zdh.clear(); hpack.decode_block(conn_rb.as_str(),8,&zdb,&zdh)?; assert(validate_req_headers(zdb.as_str(),&zdh))
+ conn_req=request("CONNECT","h:443","",""); assert(_valid_req(&conn_req)); conn_blk=encode_req_headers(&cfg2,&conn_req); zdb.clear(); zdh.clear(); hpack.decode_block(conn_blk.as_str(),8,&zdb,&zdh)?; assert(zdh.len==2&&validate_req_headers(zdb.as_str(),&zdh))
  eh=str.buf_new(); _enc_lower_hdr(&eh,"x-low","1"); _enc_lower_hdr(&eh,"Authorization","tok")
  long_nm="X-Long-Header-Name-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-END"
  _enc_lower_hdr(&eh,long_nm,"v"); edb=str.buf_new(); edh=vec.new<hpack.Hdr>(); hpack.decode_block(eh.as_str(),16,&edb,&edh)?; eps=edb.as_str()

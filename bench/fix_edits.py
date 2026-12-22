@@ -351,6 +351,12 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
         verify('g()@: puts("x")\n//'.ljust(size + 1, "x"), " uses io")
     verify('g()!other@ { puts("x"); fail yes }\n', "|yes uses io")
     verify('f() uint!bad: 7\nmain() { ' + '; '.join(['_=f()@+1'] * 80) + ' }\n')
+    # D3 transfer-habit --fix replacements (import dot, uses pipe, let/mut local prefixes).
+    verify('import std@fs\nmain(): _=0\n', "/", old=".")
+    verify('import std/str\nmain() uses io@alloc:\n puts("hi")\n _=str.buf_new().len\n', " ", old="|")
+    verify('main():\n @x = 1\n _=x\n', "", old="let ")
+    verify('main():\n @x = 1\n _=x\n', "", old="let mut ")
+    verify('main():\n @x = 1\n _=x\n', "", old="mut ")
 
     (wd / "peer.qq").write_text("receive() uint: 1\n_secret() uint: 4\n")
     for src, code, miss, answer in (

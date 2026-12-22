@@ -3,6 +3,7 @@ pub(super) mod cursor;
 pub(super) mod globals;
 pub(super) mod lambda_flow;
 mod loops;
+pub(super) mod intra;
 mod projection;
 pub(super) mod self_store;
 mod store;
@@ -406,6 +407,7 @@ impl Checker<'_> {
             let root = self.store_owners(arena, target, sum, sc, st, &own);
             if pa && let Some(v) = root { self.retain_vec_param(arena, target, v, value, sum, sc, st); }
             self.write_pointer(arena, target, value, sum, sc, st);
+            self.intra_record_assign(arena, target, value, sum, sc, st);
         }
         if val_esc {
             if let Expr::Ident(n) = te && self.is_local_expr(target) && matches!(op, AssignOp::QQ | AssignOp::Add | AssignOp::Sub) {

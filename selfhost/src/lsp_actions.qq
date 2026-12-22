@@ -63,6 +63,9 @@ _position(r,key str) ?uint:
 _title(sb *Buf,d const *Diag):
  if d.fix_kind==FX_REMOVE_COLON { sb.push("Remove colon before statement block"); return }
  if d.fix_kind==FX_ADD_TRY { sb.push("Propagate the error with ?"); return }
+ if d.fix_kind==FX_REPLACE:
+  if d.fix_arg.len==0 { sb.push("Remove unexpected keyword"); return }
+  sb.push("Replace with "); sb.push(d.fix_arg); return
  if d.suggest_end>0: sb.push("Replace with ")
  elif d.fix_kind==FX_ADD_VIEW: sb.push("Convert to a string with ")
  elif d.fix_kind==FX_ADD_ERR: sb.push("Declare error ")
@@ -87,7 +90,8 @@ render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params 
   d=&ctx.diags[i]
   if d.file!=0: continue
   marks.clear()
-  if d.suggest_end==0:
+  is_suggest = d.fix_kind==FX_NONE && d.suggest_end>0
+  if !is_suggest:
    if d.line==0 || d.line>li.nlines || d.col==0: continue
    if !autofix.collect_fix(ctx,0,li,i,&marks): continue
   ln,ch,end=lsp.diag_range(src,li,d,&cols)
@@ -102,7 +106,7 @@ render(sb *Buf,ctx const *Ctx,li const *sigs.LineIdx,uri str,version int,params 
   sb.push("}],\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":")
   json.push_str(sb,uri)
   sb.push(f",\"version\":{version}}},\"edits\":[")
-  if d.suggest_end>0: _edit(sb,ln,ch,end,d.fix_arg)
+  if is_suggest: _edit(sb,ln,ch,end,d.fix_arg)
   for j,m in marks:
    if j>0: sb.push_byte(',')
    row=sort.upper_bound_u64(li.offs.ptr,li.offs.len,m.at)-1

@@ -382,7 +382,7 @@ def check(qq, tmp):
         assert "lock_bad_deps" in run("list", "--json", cwd=tmp, code=1)
     lock.write_text("")
     (tmp / "index").mkdir()
-    version = '[[version]]\nnum="1.0"\nsource="dir:dist"\ndeps=["beta"]\n'
+    version = '[[version]]\nnum="1.0.0"\nsource="dir:dist"\ndeps=["beta"]\n'
     index = tmp / "index/alpha.toml"
     index.write_text(version.replace('["beta"]', '["beta",, "gamma"]'))
     assert "idx_bad_deps" in run("add", "alpha@2.0", "--dry-run", "--json", cwd=tmp, code=1)
@@ -896,6 +896,7 @@ def check_local_pkg_identity(qq, work):
         "wide": (["1.0.0-alpha.9999999999999999999",
                   "1.0.0-alpha.18446744073709551616"],
                  "1.0.0-alpha.18446744073709551616"),
+        "metadata": (["v1.2.3+build.007"], "v1.2.3+build.007"),
     }
     manifest = ['name="versions"', "[deps]"]
     for name, (versions, _) in cases.items():
@@ -918,6 +919,36 @@ def check_local_pkg_identity(qq, work):
     lock_text = (version_app / "qq.lock").read_text()
     for name, (_, expected) in cases.items():
         assert f'name = "{name}"\nversion = "{expected}"' in lock_text, (name, expected, lock_text)
+
+    # Invalid SemVer index entries must never participate in latest selection.
+    bad_app = work / "bad_version_app"
+    bad_app.mkdir()
+    (bad_app / "qq.toml").write_text('name="bad_versions"\n[deps]\nbad="latest"\n')
+    bad_index = registry / "index/bad.toml"
+    invalid_versions = ("999999.0.0.0", "01.0.0", "1.0.0-alpha.01", "1.0.0-",
+                        "1.0.0+", "1.0.0+build..x")
+    for invalid in invalid_versions:
+        bad_index.write_text(
+            '[[version]]\nnum="1.0.0"\nsource="dir:dist/bad"\ndeps=[]\n'
+            f'[[version]]\nnum="{invalid}"\nsource="dir:dist/bad"\ndeps=[]\n')
+        bad_env = dict(env, QQ_REGISTRY=registry.as_uri(), QQ_CACHE=str(work / "bad_version_cache"))
+        result = subprocess.run([qq, "sync", "--json"], cwd=bad_app, env=bad_env,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 1 and not result.stderr, result
+        assert json.loads(result.stdout) == dict(ok=False, err="idx_bad_version"), result.stdout
+        assert not (bad_app / "qq.lock").exists()
+
+    # The legacy v-prefix alias must not make equal versions row-order dependent.
+    for versions in (("1.0.0", "v1.0.0"), ("v1.0.0", "1.0.0")):
+        bad_index.write_text("".join(
+            f'[[version]]\nnum="{version}"\nsource="dir:dist/{i}"\ndeps=[]\n'
+            for i, version in enumerate(versions)))
+        alias_env = dict(env, QQ_REGISTRY=registry.as_uri(), QQ_CACHE=str(work / f"alias_cache_{versions[0][0]}"))
+        result = subprocess.run([qq, "sync", "--json"], cwd=bad_app, env=alias_env,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 1 and not result.stderr, result
+        assert json.loads(result.stdout) == dict(ok=False, err="idx_dup_ver:" + versions[1]), result.stdout
+        assert not (bad_app / "qq.lock").exists()
 
 
 if __name__ == "__main__":

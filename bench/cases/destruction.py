@@ -64,6 +64,41 @@ def _forward(last, value):
 
 
 CASES = [
+    Case("ownership_return_field", "temporal", "run", "pass", _TRACE + """struct Box<T>: tag byte, item T
+take<T>(x Box<T>) T: x.item
+pick(x,y Box<Leaf>,first bool) ?Leaf uses state:
+ if first: x.item as ?Leaf else: y.item
+main() uses state:
+ if true:
+  a=take(Box<Leaf>{0,Leaf{1}})
+  assert(a.n==1&&count==0)
+ assert(trace==1&&count==1)
+ if true:
+  b=pick(Box<Leaf>{0,Leaf{2}},Box<Leaf>{0,Leaf{3}},true) else { assert(false); return }
+  assert(b.n==2&&trace==13)
+ assert(trace==132&&count==3)
+ if true:
+  c=pick(Box<Leaf>{0,Leaf{4}},Box<Leaf>{0,Leaf{5}},false) else { assert(false); return }
+  assert(c.n==5&&trace==1324)
+ assert(trace==13245&&count==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("ownership_return_field_guard", "temporal", "check", "err:E123", """import std/mem
+struct Leaf: n uint
+Leaf.close(): n=0
+struct Box: item Leaf
+struct Two: item Leaf, other mem.Uninit<Leaf>
+struct Custom: item Leaf
+Custom.close(): item.close()
+borrowed(p *Box) Leaf: p.item
+sibling(x Two) Leaf: x.item
+custom(x Custom) Leaf: x.item
+read(n uint): _=n
+pending(x Box) Leaf { defer read(x.item.n); x.item }
+""", min_count=4, selfhost_strict=True),
+    Case("ownership_return_field_deferred_alias", "temporal", "check", "err:E130", _LEAF + """struct Box: item Leaf
+peek(p *Leaf): _=p.n
+take(x Box) Leaf { q=&x.item; defer peek(q); x.item }
+""", must_contain=("invalidated by mutation of 'x'",), selfhost_strict=True),
     Case(
         "ownership_move_callback", "temporal", "run", "pass",
         "import std/str\n" + _TRACE + """struct Owner: text str.Buf

@@ -38,6 +38,16 @@ run(a []uint,m uint):
  c=Counter{}
  """
 
+_LONG_BACK_EDGE = (
+    "mix(dst []uint,src const []uint): dst[0]=src[0]\n"
+    "run(a []uint):\n l=a[..1]; "
+    + "; ".join(f"s{i}=a[1..]" for i in range(16))
+    + "\n for i..17 { mix(l,s0); t=s1[..]; s0=t[..]; "
+    + "; ".join(f"s{i}=s{i+1}" for i in range(1, 15))
+)
+_LONG_BACK_EDGE_OVERLAP = _LONG_BACK_EDGE + "; s15=a[..1] }\n"
+_LONG_BACK_EDGE_SAFE = _LONG_BACK_EDGE + "; s15=a[1..] }\n"
+
 
 CASES = [
     Case(
@@ -218,6 +228,30 @@ run(a []uint,m uint,b bool):
  l=a[..m]; r=a[m..]
  if b: r=a[m..]
  mix(l,r)""", "pass"),
+    _check("shift_pointer_slots", """struct Box: x uint
+run(a,b,c const *Box) uint:
+ arr=[a,b,c]
+ s=arr[..]
+ for i..2: s=s[1..]
+ s[0].x""", "pass"),
+    _check("named_scope_reborrow", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint,b bool):
+ l=a[..m]; r=a[m..]
+ if b { t=a[m..]; r=t[..] }
+ mix(l,r)""", "pass"),
+    _check("named_branch_hull", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m,n,k uint,b bool):
+ l=a[..m]; r=a[m..]
+ if b: r=a[m..k]
+ else: r=a[m..n]
+ mix(l,r)""", "pass"),
+    _check("named_loop_scope_reborrow", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m,k uint):
+ l=a[..m]; r=a[m..]
+ for i..k { t=a[m..]; r=t[1..] }
+ mix(l,r)""", "pass"),
+    _check("named_long_back_edge_safe", _LONG_BACK_EDGE_SAFE, "pass"),
+    _check("named_long_back_edge_overlap", _LONG_BACK_EDGE_OVERLAP),
     _check("named_rebind_branch_overlap", """mix(dst []uint,src const []uint): dst[0]=src[0]
 run(a []uint,m uint,b bool):
  l=a[..m]; r=a[m..]

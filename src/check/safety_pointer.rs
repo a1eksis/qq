@@ -248,7 +248,7 @@ impl Checker<'_> {
             Expr::Field { .. } | Expr::Deref(_) if !address => {
                 let (base, start) = self.pointer_path(arena, id);
                 let size = self.types.layout(ty).size as usize;
-                if self.is_local_expr(base) {
+                if self.is_local_expr(base) || (base != id && self.is_ty(base, |t| matches!(t, Ty::Ptr { .. }))) {
                     if st.pointers.is_empty() { return true; }
                     for (v, pos, _) in self.pointer_places(arena, id, sum, sc, st) {
                         for &(src, k, own, ref via) in &st.pointers {

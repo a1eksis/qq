@@ -193,6 +193,40 @@ impl Checker<'_> {
         branches.into_iter().all(|body| self.fresh_tail(arena, body, storage, length, sum))
     }
 
+    // Standard ownership-transferring calls (Cell.replace, cell.into_inner, Uninit.take,
+    // Vec.pop/swap_remove, Shared/SharedLock/OneShot.clone) return a fresh owned value.
+    fn fresh_std_owner(&self, id: ExprId) -> bool {
+        let fid = match self.expr_res.get(&id) {
+            Some(&ExprRes::MethodCall { func, .. }) => func,
+            _ => match self.free_call(id) { Some(f) => f, None => return false },
+        };
+        let s = &self.fns[fid.0 as usize];
+        if s.ret == NO_TY || s.ret == self.types.error { return false; }
+        let m = self.mod_meta();
+        if s.recv.is_none() {
+            if !matches!(s.name.split('$').next(), Some("into_inner" | "sync_into_inner"))
+                || s.params.len() != 1 || super::safety_util::std_short_name(m, s.module) != Some("cell") { return false; }
+            let Ty::Struct(sid) = *self.types.get(s.params[0].1) else { return false };
+            let want = if s.name.starts_with("sync_") { "SyncCell" } else { "Cell" };
+            return super::safety::thread::cell_generic_elem(&self.types, m, sid, want) == Some(s.ret);
+        }
+        let Some(sid) = s.recv else { return false };
+        if !matches!(s.name.as_str(), "replace" | "take" | "pop" | "swap_remove" | "clone") { return false; }
+        let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
+        let [elem] = args.as_slice() else { return false };
+        if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
+        let sm = super::safety_util::std_short_name(m, *module);
+        match s.name.as_str() {
+            "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
+            "take" => name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
+                && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
+            "pop" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),
+            "swap_remove" => name == "Vec" && sm == Some("vec") && s.params.len() == 1 && s.ret == *elem,
+            _ => false,
+        }
+    }
+
     pub(super) fn fresh_result(&self, arena: &Arena, mut id: ExprId, storage: bool, length: Option<&SafetySummaries>, sum: Option<&SafetySummaries>) -> bool {
         let value = self.expr_ty[id.0 as usize];
         loop {
@@ -221,6 +255,7 @@ impl Checker<'_> {
                 _ => return false,
             }
         }
+        if self.fresh_std_owner(id) { return true; }
         if storage && let Some(sum) = sum {
             let callee = match self.expr_res.get(&id) {
                 Some(&ExprRes::MethodCall { func, .. }) => Some(func),

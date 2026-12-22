@@ -82,6 +82,56 @@ owner() uses alloc sync panic:
     ),
 ]
 
+_PAIR = """struct R: n uint
+R.close(): _=n
+struct Pair: left,right R
+"""
+_CHAIN = (_PAIR + "f(o *Pair,k uint):\n "
+          + "; ".join(f"p{i}=&o.left" for i in range(16))
+          + """
+ for i..k:
+  if i==k-1:
+   p0.close()
+   _=o.right.n
+   break
+  """ + "; ".join(f"p{i}=p{i+1}" for i in range(15)) + "; p15=&o.right\n")
+_WALK = """run(o *Pair,b *R,n uint):
+ a=[&o.left,b,&o.right]
+ s=a[..]
+ for i..n: s={base}[1..]
+ s[0].close()
+ _=o.right.n
+"""
+_DEREF = """struct Holder: slot *R
+project(o *Pair):
+ q=o; p=&q
+ h=Holder{{&(*p).left}}
+ h.slot.close()
+ _=o.{field}.n
+read(o *Pair):
+ h=Holder{{&o.left}}; q=&h; p=&q
+ other=Holder{{(*p).slot}}
+ other.slot.close()
+ _=o.{field}.n
+"""
+
+CASES += [
+    Case("slot_loop_chain", "temporal", "check", "err:E123", _CHAIN,
+         must_contain=("closed field 'o.right.n'",), selfhost_strict=True),
+    Case("slot_loop_shift", "temporal", "check", "err:E123", _PAIR + _WALK.format(base="s"),
+         must_contain=("closed field 'o.right.n'",), selfhost_strict=True),
+    Case("slot_loop_reset", "temporal", "check", "pass", _PAIR + _WALK.format(base="a"), selfhost_strict=True),
+    Case("slot_loop_recursive", "temporal", "check", "pass", """struct Node: n uint, next *Node
+walk(tail *Node,count uint):
+ h=Node{1 tail}; q=&h; p=&q
+ for i..count: p=&(*p).next
+ _=(*p).n
+""", selfhost_strict=True),
+    Case("slot_deref_closed", "temporal", "check", "err:E123", _PAIR + _DEREF.format(field="left"),
+         must_contain=("closed field 'o.left.n'",), min_count=2, selfhost_strict=True),
+    Case("slot_deref_sibling", "temporal", "check", "pass", _PAIR + _DEREF.format(field="right"), selfhost_strict=True),
+]
+
 _SLOTS = """import std/vec
 """ + _TRACE + """iface Closer: close() uses state
 struct Holder: c Closer

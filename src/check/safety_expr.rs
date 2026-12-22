@@ -20,11 +20,8 @@ impl Checker<'_> {
 
     pub(super) fn emit_e130(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String, mutation: Option<Span>, view: Option<(&Arena, VarId)>) {
         if !sc.seen_e130.insert(key) { return; }
-        let binding = view.and_then(|(arena, v)| self.view_site(arena, sc, v));
-        self.diags.error("E130", span, msg);
-        let d = self.diags.items.last_mut().unwrap();
-        d.mutation = mutation;
-        d.binding = binding;
+        let binding = view.and_then(|(arena, v)| self.view_site(arena, sc, v)); self.diags.error("E130", span, msg);
+        let d = self.diags.items.last_mut().unwrap(); d.mutation = mutation; d.binding = binding;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -63,6 +60,7 @@ impl Checker<'_> {
                     self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || st.alias.contains(&v)
                 } else {
                     let esc = self.read_with_field(arena, id, sc, st, projected);
+                    if !st.intra.is_empty() && dest != Dest::Place && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) { self.intra_check_read(arena, id, sc, st); }
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                     esc
                 }
@@ -117,7 +115,7 @@ impl Checker<'_> {
             Expr::ChainedCmp { vals, .. } => { self.lazy_operands(arena, vals, 2, sum, sc, st, Dest::Read); false }
             Expr::Cast { inner, .. } => {
                 let (t, from) = (self.expr_ty[id.0 as usize], self.expr_ty[inner.0 as usize]);
-                let next = if t == from || (t != NO_TY && self.types.unwrap_opt(t) == Some(from)) { dest.nested() } else { dest.value() };
+                let next = if t == from || (t != NO_TY && self.types.unwrap_opt(t) == Some(from)) { dest } else { dest.value() };
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, next);
                 ie || ((matches!(arena.get_expr(*inner).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, *inner, sc)) && t != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(t)))
             }
@@ -157,7 +155,8 @@ impl Checker<'_> {
                 } else { self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum)) };
                 if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
                 if !projected { self.check_closed_field(arena, id, sc, st); }
-                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if !st.intra.is_empty() && dest != Dest::Place { self.intra_check_read(arena, id, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
                     || self.array_call_storage(arena, id)
@@ -454,6 +453,7 @@ impl Checker<'_> {
             if let Some((rv_e, rvid, can_st, _, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
                 if ae { self.taint_escape_arg(arena, rv_e, span, sum, sc, st); }
                 self.check_temporary_view(arena, args[ai].value, sum, sc);
+                if self.is_cell_method(func, "set") || self.is_cell_method(func, "replace") { self.intra_record_store(arena, rv_e, args[ai].value, false, sum, sc, st); }
                 let own = sum.stored_owners(func, 0, pi + 1, &arg_owns[ai]);
                 if self.is_wrapper_recv(rv_e) { self.retain_wrapper(arena, rv_e, &own, sum, sc, st); }
                 else {
@@ -467,7 +467,7 @@ impl Checker<'_> {
             self.taint_mut_ptr_args(arena, id, func, Some((rv, rloc)), args, ord, arg_escs, arg_owns, span, sum, sc, st);
         }
         self.apply_out_globals(arena, func, recv.map(|r| r.0), args, ord, sum, sc, st);
-        self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); ret_esc
+        self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); self.apply_call_intra(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); ret_esc
     }
 
     #[allow(clippy::too_many_arguments)]

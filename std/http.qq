@@ -58,7 +58,7 @@ _header_line(s str,end uint,pos *uint) ?Header:
  Header{name_off=i name_len=col-i val_off=vs val_len=ve-vs}
 
 struct _Head: status, sp1, sp2, boff, cl uint, has_cl, is_ch bool
-_no_framing(st uint) bool: st<200||st==204
+_no_framing(st uint) bool: st<200||st==204||st==205
 _no_body_st(st uint) bool: _no_framing(st)||st==304
 _parse_head(s str,end uint,is_req bool,hs ?*vec.Vec<Header>) ?_Head:
  bad=false; le=http_wire.crlf(s,0,end,&bad)?; h=_Head{boff=end+2}; v10=false; host=false
@@ -450,10 +450,9 @@ test "http parser, chunked TE, security, and loopback":
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
  hb=str.buf_new(); http_wire.push_host(&hb,"::1",8080); http_wire.push_host(&hb,"[::1]",80); http_wire.push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
  nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
- assert(_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
- assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0)
- assert(_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD)
- assert(_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")
+ nb205=str.buf_new(); nb205.push("HTTP/1.1 205 Reset Content\r\n\r\n"); r205=parse_resp_buf(nb205,10)?; h205=_resp_prefix(205,"","")?; bad205=false; _=_resp_prefix(205,"","x") !badhttp { bad205=true; str.Buf{} } !_ { str.Buf{} }
+ assert(r205.status==205&&r205.body()==""&&!str.contains(h205.as_str(),"Content-Length")&&bad205&&_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
+ assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0&&_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD&&_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")
  sv=serve_listen("127.0.0.1",0)?; port=sv.port()?
  ok=0; args uint[2]=[(&sv) as uint,(&ok) as uint]; th=sync.spawn(_srv_fn,(&args[0]) as uint) !_: trap()
  g=request_timeout("GET","127.0.0.1",port,"/hi","","",1024,5000)?; assert(g.status==200&&g.body()=="pong")

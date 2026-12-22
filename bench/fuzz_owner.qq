@@ -3,7 +3,7 @@
 /// generic slice/pointer structs, with blocks, iterators, enums, defer, catch, and ??.
 ///
 /// Usage:
-///   qq run -t native bench/fuzz_owner.qq                       # self-check 64 seed pairs
+///   qq run -t native bench/fuzz_owner.qq                       # self-check 72 seed pairs
 ///   qq run -t native bench/fuzz_owner.qq -- emit <seed> <0|1>  # print base (0) or meta (1)
 ///   qq run -t native bench/fuzz_owner.qq -- write <dir> <start> <count>
 ///   qq run -t native bench/fuzz_owner.qq -- verify <qqc> <qq> <start> <count> [targets...]
@@ -17,6 +17,10 @@ import std/os
 import std/rand
 import std/str
 import std/vec
+
+_FAMILIES=8
+_DIAGNOSTICS=9
+_DEFAULT=_FAMILIES*_DIAGNOSTICS
 
 _pick(r *rand.Rng, n uint) uint: r.below(n)
 
@@ -188,6 +192,51 @@ _gen_proj_recv(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
  b.push(" print_u(sum)\n print_u(tr)\n")
  b.push(f" assert(tr == {k2*100000+12000+k1*100+34})\n")
 
+// Loop variants move a single new origin one binding per back edge.
+_gen_loop(b *str.Buf,r *rand.Rng,kind uint,meta bool) str uses alloc:
+ if kind==7:
+  // A constant tail and a runtime tail must reach the same pointer.
+  n=2+_pick(r,6); v=1+_pick(r,20)
+  b.push("struct Box: n uint\nwalk(k uint) uint:\n")
+  for i..=n: b.push(f" b{i}=Box{{{v+i}}}\n")
+  b.push(" a=[&b0")
+  for i in 1..=n: b.push(f",&b{i}")
+  step=if meta: "k" else: "1"
+  b.push(f"]\n s=a[..]\n for i..{n}: s=s[{step}..]\n s[0].n\n")
+  b.push(f"main() uses io:\n got=walk(1)\n assert(got=={v+n})\n print_u(got)\n")
+  return ""
+ lengths=[15,16,17,31,32,63,64,65,96]
+ n=lengths[_pick(r,lengths.len)]
+ delayed=_pick(r,2)==1
+ if kind==6:
+  b.push("mix(x []uint,y const []uint): x[0]+=y[0]\nrun(a []uint,m uint) uint:\n l=a[..m]\n")
+  for i..n: b.push(f" s{i}=a[m..]\n")
+  b.push(f" for i..{n+1}:\n")
+  if delayed: b.push(f"  if i=={n} {{ defer mix(l,s0); break }}\n")
+  else: b.push("  mix(l,s0)\n")
+  b.push("  t=s1[..]; s0=t[..]\n")
+  for i in 1..n-1: b.push(f"  s{i}=s{i+1}\n")
+  tail=if meta: "a[..m]" else: "a[m..]"
+  b.push(f"  s{n-1}={tail}\n")
+  if delayed: b.push("  continue\n")
+  b.push(" l[0]\n")
+  m=1+_pick(r,3); x=1+_pick(r,12); y=1+_pick(r,12)
+  want=x+y*(if delayed: 1 else: n+1)
+  b.push(f"main() uses io:\n a uint[4]\n a[0]={x}; a[{m}]={y}\n got=run(a[..],{m})\n assert(got=={want})\n print_u(got)\n")
+  return if meta: "E132" else: ""
+ // Closing through a chain and closing directly must diagnose the same read.
+ b.push("struct R: n uint\nR.close(): n=0\nstruct Pair: left,right R\ncheck(o *Pair,k uint):\n")
+ if !meta: b.push(" o.right.close()\n")
+ else:
+  for i..n: b.push(f" p{i}=&o.left\n")
+  b.push(" for i..k:\n  if i+1==k:\n   p0.close()\n")
+  if delayed: b.push("   _=o.right.n\n")
+  b.push("   break\n")
+  for i..n-1: b.push(f"  p{i}=p{i+1}\n")
+  b.push(f"  p{n-1}=&o.right\n")
+ if !meta || !delayed: b.push(" _=o.right.n\n")
+ "E123"
+
 // Family 6 exercises borrow diagnostics. Only accepted variants run.
 _gen_diagnostic(b *str.Buf, kind uint, meta bool) str uses alloc:
  if kind == 0:
@@ -265,14 +314,16 @@ _program(seed uint, meta bool) (str.Buf,str) uses alloc:
  b = str.buf_with_cap(1024)
  code = ""
  r = rand.rng(seed * 0x9e3779b97f4a7c15 + 0x517cc1b727220a95)
- fam = seed % 8
+ fam = seed % _FAMILIES
  if fam == 0: _gen_owned_fn(&b, &r, meta)
  elif fam == 1: _gen_enum_fn(&b, &r, meta)
  elif fam == 2: _gen_cell_fn(&b, &r, meta)
  elif fam == 3: _gen_arena_uninit(&b, &r, meta)
  elif fam == 4: _gen_generic_iter(&b, &r, meta)
  elif fam == 5: _gen_proj_recv(&b, &r, meta)
- elif fam == 6: code = _gen_diagnostic(&b, seed/8%6, meta)
+ elif fam == 6:
+  kind=seed/_FAMILIES%_DIAGNOSTICS
+  code=if kind<6: _gen_diagnostic(&b,kind,meta) else: _gen_loop(&b,&r,kind,meta)
  else: _gen_nested_fn_cell(&b, &r, meta)
  (b,code)
 
@@ -361,15 +412,15 @@ main() uses io alloc panic:
  if argc >= 5 && os.argv(1) == "write":
   dir = os.argv(2)
   start = str.parse_u64(os.argv(3)) !_: 0
-  cnt = str.parse_u64(os.argv(4)) !_: 64
+  cnt = str.parse_u64(os.argv(4)) !_: _DEFAULT
   for i..cnt:
    _write_pair(dir, start + i) !_: trap()
   io.println(f"WROTE_{cnt}_PAIRS")
   return
- cnt = 64
+ cnt = _DEFAULT
  if argc >= 2:
-  cnt = str.parse_u64(os.argv(1)) !_: 64
-  if cnt == 0: cnt = 64
+  cnt = str.parse_u64(os.argv(1)) !_: _DEFAULT
+  if cnt == 0: cnt = _DEFAULT
  for i..cnt:
   b0 = gen_program(i, false)
   b1 = gen_program(i, true)

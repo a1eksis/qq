@@ -187,6 +187,10 @@ impl DiagBag {
         self.push(Level::Error, code, span, format!("{msg} (try '{name}')"), Some(name), None);
     }
 
+    pub(crate) fn push_suggest_raw(&mut self, code: &'static str, span: Span, msg: String, name: String) {
+        self.push(Level::Error, code, span, msg, Some(name), None);
+    }
+
     pub fn error_fix(&mut self, code: &'static str, span: Span, msg: impl Into<String>, fix: Fix) {
         self.push(Level::Error, code, span, msg, None, Some(fix));
     }

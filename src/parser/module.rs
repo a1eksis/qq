@@ -81,7 +81,7 @@ impl Parser<'_> {
 
     fn parse_import(&mut self) -> ImportDecl {
         let start = self.bump().span;
-        let path = if let TokKind::Str(b) = &self.cur().kind {
+        let mut path = if let TokKind::Str(b) = &self.cur().kind {
             let s = String::from_utf8_lossy(b).into_owned();
             self.bump();
             s
@@ -93,6 +93,10 @@ impl Parser<'_> {
             }
             p
         };
+        if self.at(&TokKind::Dot) && matches!(self.peek(1).kind, TokKind::Ident(_)) {
+            let dot_sp = self.bump().span;
+            self.parse_dotted_import(&mut path, dot_sp);
+        }
         let (alias, items) = if self.eat(&TokKind::Dot) {
             self.expect(&TokKind::Star, "`*`");
             (None, ImportItems::All)

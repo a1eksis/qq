@@ -73,7 +73,11 @@ impl Parser<'_> {
                 if self.is_fn_decl() {
                     Some(Decl::Fn(self.parse_fn(start, false, doc)))
                 } else {
-                    Some(self.parse_const(start, doc))
+                    match self.check_top_transfer_habit() {
+                        1 => None,
+                        2 => Some(Decl::Fn(self.parse_fn(start, false, doc))),
+                        _ => Some(self.parse_const(start, doc)),
+                    }
                 }
             }
             _ => {
@@ -339,7 +343,9 @@ impl Parser<'_> {
                 let TokKind::Ident(next) = &self.peek(1).kind else { break };
                 if Effects::from_name(next).is_none() || self.starts_type_at(self.pos + 1) { break; }
             }
-            self.eat(&TokKind::Comma);
+            if !self.eat(&TokKind::Comma) && !closure {
+                let _ = self.eat_pipe_effect_sep();
+            }
         }
         effects
     }

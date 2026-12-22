@@ -12,7 +12,7 @@ impl Checker<'_> {
             let Some(&ExprRes::FieldAccess(sid, slot)) = self.expr_res.get(&id) else { break };
             off += self.types.structs[sid.0 as usize].fields[slot].offset as usize;
             id = *base;
-            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { break; }
+            if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return (id, off); }
         }
         if let Expr::Deref(v) = arena.get_expr(id).0 { id = *v; }
         (id, off)
@@ -39,7 +39,9 @@ impl Checker<'_> {
     pub(super) fn pointer_places(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<Place> {
         let (root, off) = self.pointer_path(arena, id);
         let mut out = Vec::new();
-        if root != id && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..))) {
+        // A pointer-valued field or explicit dereference starts a new allocation.
+        if root != id && (matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..)))
+            || matches!(arena.get_expr(root).0, Expr::Deref(_))) {
             for (own, _, via) in self.pointer_values(arena, root, sum, sc, st, false) {
                 out.push((own, off + via.as_ref().map_or(0, |p| p.off), via));
             }
@@ -94,6 +96,23 @@ impl Checker<'_> {
             for (_, k, _) in &mut p { *k = ANY; }
         }
         p
+    }
+
+    // Keep the first back edge exact. A slice that keeps shifting within
+    // the same table can reach any slot, without changing its owner.
+    pub(in super::super) fn widen_slots(&self, sc: &SCtx, head: &State, edge: &mut State) {
+        for (v, k, owner, _) in &mut edge.pointers {
+            if *k < ADDRESS || *k == ADDRESS + ANY { continue; }
+            let ty = sc.var_ty(*v);
+            if ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. }) { continue; }
+            let mut shifted = false;
+            for &(src, slot, own, _) in &head.pointers {
+                if src != *v || own != *owner || slot < ADDRESS { continue; }
+                shifted = slot != *k;
+                if !shifted { break; }
+            }
+            if shifted { *k = ADDRESS + ANY; }
+        }
     }
 
     fn shift_slots(&self, arena: &Arena, idx: ExprId, elem: TyId, places: &mut [Place]) {

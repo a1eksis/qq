@@ -35,6 +35,7 @@ struct State:
  independent Vec<Storage>
  inv_own Vec<Invalidation>
  split_facts Vec<SplitFact>
+ intra_e Vec<safety_intra.IntraEdge>; intra_i Vec<safety_intra.IntraInv>
  param_views,param_roots uint, diverged bool
 
 struct LoopEdges: cleanup_depth, split_depth uint, brk, cont State, has_brk, has_cont, in_index bool
@@ -177,6 +178,7 @@ state_bind_ref(st *State, vid uint, is_esc, is_pa bool, o *OwnPair) uses alloc:
   for i..st.cpaths.len { if st.cpaths[i].vid != vid { st.cpaths[w] = st.cpaths[i]; w++ } }
   st.cpaths.truncate(w)
  if vid < st.inv_own.len: st.inv_own[vid].own = NO
+ safety_intra.clear_vid(st, vid)
  if had_e { state_clear_edges(&st.borrows, vid); state_clear_edges(&st.arena, vid); state_clear_edges(&st.glob_alias, vid) }
  for i..o.b.len: st.borrows.push(BEdge{src=vid own=o.b[i]})
  for i..o.a.len: st.arena.push(BEdge{src=vid own=o.a[i]})
@@ -290,14 +292,6 @@ restore_rd(sc *SCtx, st *State, m CleanupMark) uses alloc:
  sc.saved_paths.truncate(m.paths)
 has_any_rd(st *State) bool { if st.dpaths.len > 0 { return true }; for i..st.flags.len { if (st.flags[i] & FL_RD) != 0 { return true } }; false }
 
-saturate_state(sc *SCtx, st *State) uses alloc:
- st.independent.clear()
- for v..sc.nloc:
-  if v < st.flags.len: st.flags[v] = st.flags[v] | FL_ALIAS
-  if v < st.live.len && st.live[v] != 0: st.live[v] = drop_live.LV_BOTH
- for i..st.borrows.len: _=state_set_inv(st, st.borrows[i].src, invalidated(st.borrows[i].own), false)
- for i..st.arena.len: _=state_set_inv(st, st.arena[i].src, invalidated(st.arena[i].own), false)
-
 new_sctx(fc *chk.FnCtx,sum *safety_sum.SafetySum,sp *pool.Pool,tmp_own *OwnPair) SCtx uses alloc mem:
  SCtx{sm=fc.sm =fc sum sp tmp_own dl=drop_live.live_new() self_vid=NO fid=NO skip_ret_vid=NO skip_send=true
   cp_map=map.str_new() seen_e122=map.u64_new() seen_e123=map.u64_new()
@@ -375,6 +369,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  if !store && (sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target)):
   safety_pointee.affect_pointers(sc,st,target,key,fi,ln,col,"")
  if st.arena.len>0 && safety_field.mutates_storage(sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
+ if st.intra_e.len>0 && !safety_sum.in_ar_place(sm,&sc.sum.is_ar,target) && !safety_sum.ty_has_ar_expr(sm,&sc.sum.has_ar,target): safety_intra.invalidate_target(sc,target,false,st,fi,ln,col)
  if !sc.splits.string_input && sc.idx_own.len==0 && sc.iter_own.len==0 && sc.match_own.len==0 && st.borrows.len==0 && sc.dl.string_records.len==0 && sc.dl.pointer_slots.len==0: return
  cur=target; derefed=false; via_idx=false; index=0
  if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: index,via=safety_index.reserved_slot(sc,st,target,via,key,fi,ln,col)
@@ -421,6 +416,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
+ if st.intra_e.len > 0: safety_intra.invalidate_target(sc, target, true, st, fi, ln, col)
  if st.arena.len == 0: return
  ow = safety_borrow.scratch_owners(sc, target, st)
  // Use the spare arena list to keep place roots first in diagnostics.

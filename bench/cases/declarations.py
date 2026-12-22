@@ -531,4 +531,57 @@ main() uses alloc panic:
     ],
     Case("catch_group_format_width", "cap", "check", "err:E116",
          'import std/str\nf(n,y uint,x bool) uses alloc: _=f"{n + !x|y:0x}"\n', selfhost_strict=True),
+    # D5-Quick: vec.from safety (dangling view E122 and borrow invalidation E130).
+    Case("vec_from_dangling_view", "temporal", "check", "err:E122",
+         "import std/vec\nbad() vec.Vec<str> uses alloc:\n b byte[4] = [65, 66, 67, 68]\n vec.from([b[..] as str])\n",
+         selfhost_strict=True),
+    Case("vec_from_borrow_invalidated", "temporal", "check", "err:E130",
+         'import std/str\nimport std/vec\nf() uses alloc:\n b = str.buf_from("hi")\n xs = vec.from([b.as_str()])\n b.push("!")\n _ = xs[0]\n',
+         selfhost_strict=True),
+    # D3: transfer-habit diagnostics and zero false positives on valid identifiers.
+    Case("d3_valid_contextual_names", "cap", "run", "pass",
+         """import std/str
+mut g = 0
+let(x uint) uint: x + 1
+def = 7
+main() uses alloc state:
+ or = 3
+ g += let(or) + def
+ assert(g == 11)
+ use b = str.buf_from("ok")
+ assert(b.len == 2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("d3_import_dot", "cap", "check", "err:E010",
+         "import std.fs\nmain(): _=0\n",
+         must_contain=("import a/b",), selfhost_strict=True),
+    Case("d3_use_top", "cap", "check", "err:E010",
+         "use std.fs\nmain(): _=0\n",
+         must_contain=("use 'import'",), selfhost_strict=True),
+    Case("d3_let_mut_local", "cap", "check", "err:E010",
+         "main():\n let mut x = 1\n _=x\n",
+         must_contain=("do not use 'let' or 'mut'",), selfhost_strict=True),
+    Case("d3_mut_local", "cap", "check", "err:E010",
+         "main():\n mut x = 1\n _=x\n",
+         must_contain=("mutable by default",), selfhost_strict=True),
+    Case("d3_uses_pipe", "cap", "check", "err:E010",
+         'main() uses io|alloc:\n puts("hi")\n',
+         must_contain=("uses io alloc",), selfhost_strict=True),
+    Case("d3_def_fn", "cap", "check", "err:E010",
+         "def foo(x uint) uint: x\n",
+         must_contain=("do not use 'def'",), selfhost_strict=True),
+    Case("d3_or_brace", "cap", "check", "err:E010",
+         "f() uint!bad: 1\nmain() uint: f() or { return 0 }\n",
+         must_contain=("unexpected 'or'",), selfhost_strict=True),
+    Case("d3_bang_postfix", "cap", "check", "err:E010",
+         "f() uint!bad: 1\nmain(): x = f()!\n",
+         must_contain=("unexpected '!'",), selfhost_strict=True),
+    Case("d3_else_fallible", "cap", "check", "err:E116",
+         "f() uint!bad: fail bad\nmain(): x = f() else return\n",
+         allow_extra=("E112",), must_contain=("cannot use 'else' on a fallible expression",), selfhost_strict=True),
+    Case("d3_null_hint", "cap", "check", "err:E108",
+         "f(x ?uint) bool: x == null\n",
+         must_contain=("use 'none' for empty optionals",), selfhost_strict=True),
+    Case("d3_map_index_hint", "cap", "check", "err:E116",
+         'import std/map\nf(m map.StrMap) uint uses alloc: m["k"]\n',
+         must_contain=(".get(k)",), selfhost_strict=True),
 ]

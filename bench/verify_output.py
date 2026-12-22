@@ -49,9 +49,8 @@ main() int uses io alloc mem:
  if os.argc() < 3: return 2
  tgt = os.argv(1); path = os.argv(2)
  data = fs.read_all(path) !_ { io.eprintln("read error"); return 2 }
- defer: pkg_cache.free_str(data)
  code_len = if os.argc() > 3: str.parse_u64(os.argv(3)) !_ { io.eprintln("bad code length"); return 2 } else: 0
- r = receipt.verify_bytes(tgt, data, code_len)
+ r = receipt.verify_bytes(tgt, data.as_str(), code_len)
  if r.ok { io.println(f"OK fns={r.fns} insns={r.insns} br={r.branches}"); return 0 }
  receipt.print_verify_err(r)
  1

@@ -23,13 +23,14 @@ pointer_path(sm *Sema,id uint) PtrPath:
   ei=sm.einfo[id]
   off+=sm.sfields[sm.structs[ei.r1].f_s+ei.r2].off
   id=sm.ctx.exprs[id].a; t=sm.einfo[id].ty
-  if t==NO || sm.is_ptr(t): break
+  if t==NO || sm.is_ptr(t): return PtrPath{id off Projection{}}
  if sm.ctx.exprs[id].kind==EK_DEREF: id=sm.ctx.exprs[id].a
  PtrPath{id off Projection{}}
 
 pointer_places(sc *SCtx,st *State,id uint) Vec<PtrPath> uses alloc:
  out=vec.new<PtrPath>(); sm=sc.sm; path=pointer_path(sm,id); root=sm.einfo[path.base]
- if id!=path.base && root.rk==RK_FIELD:
+ // A pointer-valued field or explicit dereference starts a new allocation.
+ if id!=path.base && (root.rk==RK_FIELD || sm.ctx.exprs[path.base].kind==EK_DEREF):
   use roots=pointer_values(sc,st,path.base)
   for i..roots.len:
    p=roots[i]; out.push(PtrPath{p.base path.off+p.via.off p.via})
@@ -186,7 +187,7 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
    out.push(PtrPath{item.base PTR_ADDRESS+item.via.off item.via})
  elif !address && (k==EK_FIELD || k==EK_DEREF):
   path=pointer_path(sm,id); bt=sm.einfo[path.base].ty
-  if sm.einfo[path.base].rk==RK_LOCAL:
+  if sm.einfo[path.base].rk==RK_LOCAL || (path.base!=id && bt!=NO && sm.is_ptr(bt)):
    if st.pointers.len==0: return true
    use places=pointer_places(sc,st,id)
    for j..places.len:

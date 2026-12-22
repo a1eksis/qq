@@ -10,7 +10,8 @@ BR_IF = 0; BR_ELIF = 1; BR_MATCH = 2; MATCH_UNP_TAG = 1 << 40
 TEMP_GUARD = (1 as uint) << 60; TEMP_INDEX = (1 as uint) << 61; TEMP_DISCARD = (1 as uint) << 62; TEMP_NO_SKIP = (1 as uint) << 63
 
 struct LocDrop: ty, cfid, flag_lid, fi, ln, col, field_s, field_n uint, kind byte, is_param, no_init, has_rep, has_field_rep, scope_trusted, in_trust bool
-struct FlagAct: flag_lid uint, val byte
+// The first action in an expression group carries its one-based expression ID.
+struct FlagAct: flag_lid uint, val byte, expr word
 struct RepAct: fid, lid, cfid, flag_lid, target, off uint, kind byte, in_trust bool
 struct UnpDrop: fid, idx, ty, cfid, fi, ln, col uint, in_trust bool
 // scope is a one-based consumer ExprId or, for a store, the enclosing StmtId.
@@ -304,6 +305,20 @@ invalid_close(sm *Sema, fid uint) str uses alloc mem:
    pending.extend_slice(sm.drops.h_cp[cs..cs+cn])
   cur = pending.pop() ?? NO
  ""
+
+// A by-value parameter with no custom cleanup can transfer its only
+// move-only field on return. Disarm cleanup when the field value is read.
+pkg return_source(sc *safety_state.SCtx, st *safety_state.State, id uint) uint uses alloc mem:
+ sm=sc.sm; field=sm.einfo[id]
+ if field.rk!=RK_FIELD || field.r3!=0: return id
+ base=sm.ctx.exprs[id].a; b=sm.einfo[base]
+ if b.rk!=RK_LOCAL || b.ty==NO || sm.tys[b.ty].kind!=K_STRUCT || b.r1>=sc.is_param.len || sc.is_param[b.r1]==0: return id
+ if safety_state.state_is_path_deferred(sc,st,b.r1,"") || (b.r1<st.inv_own.len && st.inv_own[b.r1].own!=NO): return id
+ if explicit_close(sm,b.ty) || safety_flags.is_uninit_struct(sm,field.r1): return id
+ s=sm.structs[field.r1]
+ for i..s.f_n:
+  if i!=field.r2 && sc.sum.is_move_ty(sm,sm.sfields[s.f_s+i].ty): return id
+ base
 
 // --- Structural safety predicates ---
 

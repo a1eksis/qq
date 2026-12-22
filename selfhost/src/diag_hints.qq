@@ -1,0 +1,100 @@
+/// Transfer-habit diagnostics and safe replacement fixes for parser and checker cold paths.
+
+import ast.*; import prs.*; import tok.*; import tys.*
+
+parse_dotted_import(p *Parser, ip str, dt_line, dt_col, dt_start uint) str uses alloc mem io:
+ err_fix_at(p.ctx, "E010", p.file, dt_line, dt_col, "use '/' in module import paths: 'import a/b'", FX_REPLACE, dt_start, "/", dt_start + 1)
+ use sb = str.buf_from(ip)
+ while true:
+  seg = p.expect_id("module segment")
+  if seg.len > 0 { sb.push_byte('/'); sb.push(seg) }
+  if !p.at(TK_DOT) || p.peek_kind(1) != TK_IDENT: break
+  dt = p.bump()
+  err_fix_at(p.ctx, "E010", p.file, dt.line, dt.col, "use '/' in module import paths: 'import a/b'", FX_REPLACE, dt.start, "/", dt.start + 1)
+ p.ctx.sp.dup(sb.as_str())
+
+// Returns 0 for normal decl, 1 if top-level `use` consumed, 2 if `def` skipped before fn decl.
+check_top_transfer_habit(p *Parser) uint uses alloc mem io:
+ t = p.cur()
+ if t.kind != TK_IDENT: return 0
+ if t.text == "use" && p.peek_kind(1) == TK_IDENT && (p.peek_kind(2) in TK_DOT, TK_SLASH):
+  err_code(p.ctx, "E010", p.file, t.line, t.col, "use 'import' for modules at top level (e.g. 'import std/fs')")
+  p.recover_line()
+  return 1
+ if t.text == "def" && p.peek_kind(1) == TK_IDENT && (p.peek_kind(2) in TK_LPAREN, TK_LT):
+  p.bump()
+  err_code(p.ctx, "E010", p.file, t.line, t.col, "functions in qq do not use 'def': write 'foo(...)'")
+  return 2
+ 0
+
+eat_pipe_effect_sep(p *Parser) bool uses alloc mem io:
+ if !p.at(TK_PIPE) || p.peek_kind(1) != TK_IDENT: return false
+ t = p.bump()
+ err_fix_at(p.ctx, "E010", p.file, t.line, t.col, "separate effects with spaces: 'uses io alloc'", FX_REPLACE, t.start, " ", t.start + 1)
+ true
+
+_starts_local_binding(p *Parser, off uint) bool:
+ if p.peek_kind(off) != TK_IDENT: return false
+ k1 = p.peek_kind(off + 1)
+ (k1 in TK_EQ, TK_COLONEQ, TK_COLON) || (p.peek(off + 1).ws && p.starts_ty_at(p.pos + off + 1))
+
+_plain_spaces(raw str, a, b uint) bool:
+ if b < a || b > raw.len: return false
+ for i in a..b: if raw[i] != ' ': return false
+ true
+
+// Returns 0 = not matched, 1 = stripped prefix (continue parsing), 2 = recovered `x: T` line.
+strip_local_binding_prefix(p *Parser) uint uses alloc mem io:
+ if p.pending_eq || p.pos >= p.toks.len: return 0
+ t0 = p.cur(); k0 = t0.kind; is_let_tok = k0 == TK_IDENT && t0.text == "let"
+ t0_line = t0.line; t0_col = t0.col; t0_start = t0.start; t0_len = t0.len
+ is_let = false; has_mut = false; next_off = 0
+ if k0 == TK_MUT && _starts_local_binding(p, 1):
+  has_mut = true; next_off = 1
+ elif is_let_tok:
+  if p.peek_kind(1) == TK_MUT && _starts_local_binding(p, 2):
+   is_let = true; has_mut = true; next_off = 2
+  elif _starts_local_binding(p, 1):
+   is_let = true; next_off = 1
+  else: return 0
+ else: return 0
+ next = p.peek(next_off); next_start = next.start
+ has_colon = p.peek_kind(next_off + 1) == TK_COLON
+ msg = if is_let: "locals in qq do not use 'let' or 'mut': write 'x = ...'" else: "locals in qq are mutable by default: write 'x = ...'"
+ ok_fix = false
+ if !has_colon && next_start > t0_start && p.file < p.ctx.files.len:
+  raw = p.ctx.files[p.file].src
+  prev = p.peek(next_off - 1)
+  ok_fix = _plain_spaces(raw, prev.start + prev.len, next_start)
+  if ok_fix && is_let && has_mut: ok_fix = _plain_spaces(raw, t0_start + t0_len, prev.start)
+ if ok_fix: err_fix_at(p.ctx, "E010", p.file, t0_line, t0_col, msg, FX_REPLACE, t0_start, "", next_start)
+ else: err_code(p.ctx, "E010", p.file, t0_line, t0_col, msg)
+ p.bump()
+ if is_let && has_mut: p.bump()
+ if has_colon { p.recover_line(); return 2 }
+ 1
+
+check_stmt_trailing_habit(p *Parser) uses alloc mem io:
+ if p.pending_eq || p.in_arg || p.pos >= p.toks.len: return
+ t = p.cur()
+ if t.kind == TK_IDENT && t.text == "or" && (p.peek_kind(1) in TK_LBRACE, TK_RETURN, TK_BREAK, TK_CONTINUE):
+  p.bump()
+  err_code(p.ctx, "E010", p.file, t.line, t.col, "unexpected 'or': handle errors with '!_: ...' or 'catch { _: ... }', optionals with 'else ...' or '??'")
+  if p.at(TK_LBRACE): _=pstmt.parse_block(p)
+  else: p.recover_line()
+ elif t.kind == TK_BANG && !t.ws && (p.no_icatch || !p.at_catch_tags(1)):
+  p.bump()
+  err_code(p.ctx, "E010", p.file, t.line, t.col, "unexpected '!': propagate errors with '?' or handle with '!tag: ...'")
+
+index_hint(sm *Sema, bt uint) str:
+ if bt == NO || bt >= sm.tys.len || sm.tys[bt].kind != K_STRUCT: return ""
+ si = sm.structs[sm.tys[bt].a]
+ base = if si.is_mono: si.orig_name else: si.name
+ if safety_util.is_map_mod(sm.ctx, si.module) && (base in "StrMap", "U64Map", "Map"):
+  return " (use '.get(k)' or '.set(k, v)')"
+ ""
+
+else_cond_msg(sm *Sema, eid uint) str:
+ if eid < sm.einfo.len && sm.einfo[eid].fallible:
+  return "cannot use 'else' on a fallible expression (use '!_: ...' or 'catch { _: ... }' for errors, 'else' is for '?T' optionals)"
+ "binding with 'else' requires an optional"

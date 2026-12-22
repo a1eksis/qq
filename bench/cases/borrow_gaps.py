@@ -144,4 +144,81 @@ f_fresh_err() uint!bad uses alloc:
 main() uses alloc:
  assert((f_move() ?? 0) == 1 && (f_stmt() ?? 0) == 5 && (f_fresh_opt() ?? 0) == 2 && (f_fresh_err() !bad: 0) == 1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    # Gap 8: Intra-aggregate self-borrow field invalidation (struct/method/tuple/array/arena/with/vec/cell).
+    Case("intra_struct_self_borrow_err", "temporal", "check", "err:E130", """import std/str
+import std/vec
+import std/cell
+import std/mem
+struct S: b str.Buf, view str, other str
+S.bind(): view = b.as_str()
+S.grow() uses alloc: b.reserve(65536)
+S.first() uint: view[0] as uint
+struct A: ar mem.Arena, view str
+struct V: v vec.Vec<uint>, view const []uint
+struct C: b str.Buf, c cell.Cell<str>
+f_buf() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.view = s.b.as_str(); s.b.reserve(65536); _ = s.view[0] }
+f_reass() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.view = s.b.as_str(); s.b = str.buf_new(); _ = s.view[0] }
+f_method() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other="ok"}; s.bind(); s.grow(); _ = s.view[0] }
+f_tuple() uses alloc { t = (str.repeat("AAAA", 16), ""); t.1 = t.0.as_str(); t.0.reserve(65536); _ = t.1[0] }
+f_array() uses alloc { a = [S{b=str.repeat("AAAA", 16) view="" other=""}, S{b=str.buf_new() view="" other=""}]; a[0].view = a[0].b.as_str(); a[0].b.reserve(65536); _ = a[0].view[0] }
+f_arena() uses alloc { a = A{ar=mem.arena_new(64) view=""}; a.view = a.ar.dup("AAAA") ?? ""; a.ar.reset(); _ = a.view[0] }
+f_with() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other=""}; with &s; view = b.as_str(); b.reserve(65536); _ = view[0] }
+f_vec() uses alloc { x = V{v=vec.new<uint>() view=[]}; x.v.push(1); x.view = x.v.as_slice(); x.v.reserve(4096); _ = x.view[0] }
+f_cell() uses alloc { x = C{b=str.repeat("AAAA", 16) c=cell.new("")}; x.c.set(x.b.as_str()); x.b.reserve(65536); _ = x.c.get()[0] }
+f_alias() uses alloc { s = S{b=str.repeat("AAAA", 16) view="" other=""}; s.view = s.b.as_str(); p = &s; p.b.reserve(65536); _ = s.view[0] }
+struct Inner: pad uint, b str.Buf
+Inner.grow() uses alloc: b.reserve(65536)
+Inner.view() str: b.as_str()
+struct Outer: sub Inner, v str
+Outer.bind(): v = sub.b.as_str()
+Outer.grow_sub() uses alloc: sub.grow()
+f_nested_mut() uses alloc { o = Outer{sub=Inner{pad=0 b=str.repeat("AAAA", 16)} v=""}; o.bind(); o.grow_sub(); _ = o.v[0] }
+f_nested_view() uses alloc { o = Outer{sub=Inner{pad=0 b=str.repeat("AAAA", 16)} v=""}; o.v = o.sub.view(); o.sub.b.reserve(65536); _ = o.v[0] }
+""", min_count=12, selfhost_strict=True),
+
+    Case("intra_struct_sibling_ok", "temporal", "check", "pass", """import std/str
+import std/mem
+struct S: b str.Buf, view str, other str
+S.bind(): view = b.as_str()
+S.grow() uses alloc: b.reserve(65536)
+struct A: ar mem.Arena, view str, other str
+main() uses alloc:
+ s = S{b=str.repeat("AAAA", 16) view="" other="ok"}
+ s.view = s.b.as_str()
+ s.b.reserve(65536)
+ _ = s.other[0]
+ s.view = s.b.as_str()
+ _ = s.view[0]
+ s.bind()
+ s.grow()
+ _ = s.other[0]
+ s.bind()
+ _ = s.view[0]
+ a = A{ar=mem.arena_new(64) view="" other="hi"}
+ a.view = a.ar.dup("AAAA") ?? ""
+ _ = a.ar.dup("BBBB")
+ _ = a.view[0]
+ a.ar.reset()
+ _ = a.other[0]
+""", selfhost_strict=True),
+
+    # Gap 9: const *Struct with interior-mutable Cell field compiles cleanly under C11.
+    Case("const_struct_cell_field_ok", "temporal", "run", "pass", """import std/cell
+struct Ctx: n cell.Cell<uint>
+bump(p const *Ctx) uint { p.n.set(p.n.get() + 1); p.n.get() }
+main():
+ c = Ctx{n=cell.new(1 as uint)}
+ assert(bump(&c) == 2 && bump(&c) == 3)
+""", selfhost_strict=True),
+
+    # Gap 10: Temporary owning projection on Cell.replace / cell.into_inner drops cleanly.
+    Case("cell_temp_projection_ok", "temporal", "run", "pass", """import std/cell
+import std/str
+main() uses alloc:
+ cb = cell.new(str.repeat("ab", 4))
+ ln = cb.replace(str.repeat("cd", 6)).len
+ assert(ln == 8)
+ assert(cell.into_inner(cb).len == 12)
+""", selfhost_strict=True),
 ]

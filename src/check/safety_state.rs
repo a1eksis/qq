@@ -48,7 +48,7 @@ pub(super) struct State {
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>, pub glob_alias: FxMap<VarId, FxSet<u32>>,
-    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>, pub split_facts: SplitState,
+    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>, pub split_facts: SplitState, pub intra: FxMap<VarId, super::safety::intra::IntraBorrow>,
 }
 
 impl State {
@@ -81,16 +81,15 @@ impl State {
         merge_borrows(&mut self.arena_borrows, &b.arena_borrows);
         merge_borrows(&mut self.glob_alias, &b.glob_alias); self.split_facts.join_from(&b.split_facts);
         for (&k, &v) in &b.invalidated { self.invalidated.entry(k).or_insert(v); }
+        for (&k, v) in &b.intra { self.intra.entry(k).or_default().union_from(v); }
     }
 
     pub(super) fn bind(&mut self, vid: VarId, is_esc: bool, is_param_alias: bool, owners: OwnerPair) {
-        self.closed.remove(&vid);
-        self.freed.remove(&vid);
-        self.independent.remove(&vid);
+        self.closed.remove(&vid); self.freed.remove(&vid); self.independent.remove(&vid);
         self.inherited.retain(|&(v, _)| v != vid);
         if !self.closed_paths.is_empty() { self.closed_paths.retain(|(v, _), _| *v != vid); }
-        self.moved.remove(&vid);
-        self.invalidated.remove(&vid);
+        self.moved.remove(&vid); self.invalidated.remove(&vid);
+        if !self.intra.is_empty() { self.intra.remove(&vid); }
         if is_esc { self.alias.insert(vid); } else { self.alias.remove(&vid); }
         if !self.retained.is_empty() { self.retained.remove(&vid); }
         if is_param_alias { self.param_alias.insert(vid); } else { self.param_alias.remove(&vid); }
@@ -116,8 +115,7 @@ impl State {
 
     pub(super) fn revive_path(&mut self, vid: VarId, path: &str) {
         if path.is_empty() {
-            self.closed.remove(&vid);
-            self.freed.remove(&vid);
+            self.closed.remove(&vid); self.freed.remove(&vid);
             if !self.closed_paths.is_empty() { self.closed_paths.retain(|(v, _), _| *v != vid); }
         } else if !self.closed_paths.is_empty() {
             self.closed_paths.retain(|(v, p), _| !(*v == vid && path_covers(path, p)));
@@ -324,6 +322,7 @@ impl Checker<'_> {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
+        if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sc, st, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
         let index = if !sc.index_roots.is_empty() {
             self.index_slot(arena, target, sc, st, false).map(|s| s.1)
@@ -436,6 +435,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {
+        if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
         if st.arena_borrows.is_empty() { return; }
         let mut owns = FxSet::default();
         self.collect_place_owners(arena, target, sum, sc, st, &mut owns);

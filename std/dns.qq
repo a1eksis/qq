@@ -296,6 +296,7 @@ decode(pkt const []byte) Message!bad_dns uses alloc:
  _decode_rrs(pkt,&off,hdr.ancount,&answers)?
  _decode_rrs(pkt,&off,hdr.nscount,&authorities)?
  _decode_rrs(pkt,&off,hdr.arcount,&additionals)?
+ if off!=pkt.len: fail bad_dns
  Message{header=hdr =questions answers authorities additionals}
 
 /// Formats a 4-byte DNS A record RDATA as dotted-quad IPv4 (`192.0.2.1`).
@@ -473,6 +474,9 @@ test "dns hardened rejection of pointer cycles, bombs, truncation, and bad names
  // 6. Truncated RR rdata
  trunc_rr="\x00\x01\x81\x80\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02"
  bad=false;_=decode(trunc_rr) !bad_dns {bad=true};assert(bad)
+ // Bytes after the counted sections are outside the RFC 1035 message.
+ trailing_buf=encode_query(0x77,TYPE_A,"trailing.example")?; trailing_buf.push_byte(0)
+ bad=false;_=decode(trailing_buf.as_str()) !bad_dns {bad=true};assert(bad)
  // 7. Invalid names: interior empty label, >63B label, control byte, NUL
  long64="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
  for nm in ["a..b",".a.b","..",long64,"bad\x00name.com","bad\nname.com"]:

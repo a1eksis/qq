@@ -3,6 +3,7 @@ mod catch;
 mod decl;
 mod expr;
 mod fstr;
+mod hints;
 mod module;
 pub use module::parse_module;
 mod stmt;
@@ -342,7 +343,7 @@ impl Parser<'_> {
         !self.pending_gt && !self.pending_eq() && self.starts_type_at(self.pos)
     }
 
-    fn starts_type_at(&self, i: usize) -> bool {
+    pub(super) fn starts_type_at(&self, i: usize) -> bool {
         let cur = self.tokens.get(i).unwrap_or(&EOF_TOKEN);
         match &cur.kind {
             TokKind::Star | TokKind::Const | TokKind::LBrack | TokKind::Question | TokKind::QLBrack | TokKind::Fn => true,

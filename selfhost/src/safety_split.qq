@@ -51,42 +51,50 @@ Facts.depth_of(v uint) uint:
  for e in depths: if e.vid==v: return e.depth
  depth
 
-// Descriptor facts live in State. Retire only values declared in this scope.
 pkg Facts.leave_block(st *State):
- w=0
- for i..st.split_facts.len:
-  fact=st.split_facts[i]; local=false
-  for e in depths:
-   if e.depth==depth && (e.vid==fact.vid || _touches(fact.span,e.vid)) { local=true; break }
-  if !local { st.split_facts[w]=fact; w++ }
- st.split_facts.truncate(w)
+ leave_loop(st,depth)
  depth--
 
+// Retire one local at a time so a view can follow a chain of retiring parents.
+// A local endpoint only costs us that end of the enclosing interval.
 pkg Facts.leave_loop(st *State,d uint):
- w=0
- for i..st.split_facts.len:
-  fact=st.split_facts[i]; local=false
-  for e in depths:
-   if e.depth>=d && (e.vid==fact.vid || _touches(fact.span,e.vid)) { local=true; break }
-  if !local { st.split_facts[w]=fact; w++ }
- st.split_facts.truncate(w)
+ i=depths.len
+ while i>0 && st.split_facts.len>0:
+  i--; e=depths[i]
+  if e.depth<d: continue
+  v=e.vid; parent=get(st,v); w=0
+  for j..st.split_facts.len:
+   fact=st.split_facts[j]
+   if fact.vid==v: continue
+   if fact.span.root==v:
+    p=parent else continue
+    if p.root==v: continue
+    fact.span=p
+   if fact.span.lo.local && fact.span.lo.n==v: fact.span.lo=SplitBound{}
+   if fact.span.hi.local && fact.span.hi.n==v: fact.span.hi=SplitBound{0xffff_ffff_ffff_ffff false}
+   st.split_facts[w]=fact; w++
+  st.split_facts.truncate(w)
 
 _touches(x SplitSpan,v uint) bool:
  x.root==v || (x.lo.local && x.lo.n==v) || (x.hi.local && x.hi.n==v)
 
 _eq_bound(a,b SplitBound) bool: a.n==b.n && a.local==b.local
-_eq_span(a,b SplitSpan) bool: a.root==b.root && _eq_bound(a.lo,b.lo) && _eq_bound(a.hi,b.hi)
 
+// Keep the enclosing interval on a common root, widening only the bounds that differ.
 pkg join_split_facts(dst *State,src *State) bool:
  w=0; changed=false
  for i..dst.split_facts.len:
-  a=dst.split_facts[i]; keep=false
+  a=dst.split_facts[i]
   for e in src.split_facts:
-   if a.vid==e.vid && a.depth==e.depth && _eq_span(a.span,e.span) { keep=true; break }
-  if keep:
-   if w!=i: dst.split_facts[w]=a
-   w++
-  else: changed=true
+   if a.vid!=e.vid || a.depth!=e.depth || a.span.root!=e.span.root: continue
+   x=a.span; y=e.span
+   if !_at_most(x.lo,y.lo):
+    a.span.lo=if _at_most(y.lo,x.lo): y.lo else: SplitBound{}
+   if !_at_most(y.hi,x.hi):
+    a.span.hi=if _at_most(x.hi,y.hi): y.hi else: SplitBound{0xffff_ffff_ffff_ffff false}
+   if !_eq_bound(a.span.lo,x.lo) || !_eq_bound(a.span.hi,x.hi): changed=true
+   if changed || w!=i: dst.split_facts[w]=a
+   w++; break
  if w!=dst.split_facts.len { dst.split_facts.truncate(w); changed=true }
  changed
 

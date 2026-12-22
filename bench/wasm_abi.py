@@ -173,7 +173,8 @@ _partial(code *Buf,out *Buf,mode str) uses alloc mem:
 main() uses io alloc mem:
  for i in 1..args_len():
   path=arg(i)
-  input=fs.read_all(path) catch {_: ""}
+  in_buf=fs.read_all(path) catch {_: str.buf_new()}
+  input=in_buf.as_str()
   assert(input.len>=8)
   for mode in ["peep","spec","full"]:
    use output=str.buf_new(); output.push(input[..8])
@@ -189,7 +190,6 @@ main() uses io alloc mem:
    if mode=="full": wasm_opt.opt_code_section(&output,&code)
    else: _partial(&code,&output,mode)
    fs.write_all(f"{path}.{mode}.wasm",output.as_str()) !_: assert(false)
-  trust { free(input.ptr as *byte) }
 '''
 LOAD_TRAP_NODE = r'''
 const assert=require('node:assert/strict');

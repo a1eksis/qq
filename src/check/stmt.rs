@@ -158,7 +158,11 @@ impl Checker<'_> {
         if !ctx.report || t == self.types.error { return t; }
         let msg = match bind {
             None if t != self.types.bool_ => format!("condition must have type 'bool', got '{}'", self.types.display(t)),
-            Some("$v") if !self.types.is_opt(t) => "binding with 'else' requires an optional".into(),
+            Some("$v") if !self.types.is_opt(t) => if self.expr_has_err[id.0 as usize] {
+                "cannot use 'else' on a fallible expression (use '!_: ...' or 'catch { _: ... }' for errors, 'else' is for '?T' optionals)".into()
+            } else {
+                "binding with 'else' requires an optional".into()
+            },
             Some(_) if !self.types.is_opt(t) && (!self.types.is_scalar(t) || self.types.is_float(t) || t == self.types.void) =>
                 "condition binding requires an optional or non-floating scalar".into(),
             _ => return t,

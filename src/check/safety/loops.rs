@@ -133,12 +133,14 @@ impl Checker<'_> {
         let mut cur = st.clone();
         let mut brk = None;
         let mut post = None;
-        // Recheck writes after a back edge can retire an address proof.
         // Revisit a loop that relied on a binding the back edge may change.
         let proof = sc.auto.proof_uses;
-        let mut converged = false;
         let cd = lp.cond.map_or(Dest::Read, |c| self.binding_dest(arena, c, lp.vars[0].is_some(), sum));
-        for iter in 0..16 {
+        // Budget one step per incoming descriptor or pointer. Never grow the
+        // budget with the state. Recheck without slice proofs before giving up.
+        let limit = 64 + cur.split_facts.len() + cur.pointers.len();
+        for iter in 0..=limit {
+            if iter == limit { cur.split_facts = Default::default(); }
             let mut ls = cur.clone();
             sc.scopes.push(FxMap::default());
             let (v0e, v0pa) = match lp.cond {
@@ -203,16 +205,20 @@ impl Checker<'_> {
             }
             sc.scopes.pop();
             sc.match_owners.truncate(mark);
-            if !edges.has_cont { converged = true; break; }
+            if !edges.has_cont { break; }
+            if iter != 0 { self.widen_slots(sc, &cur, &mut edges.cont); }
             let before = cur.clone();
             cur.union_from(&edges.cont);
-            if cur == before && (iter != 0 || proof == sc.auto.proof_uses) { converged = true; break; }
+            if cur == before && (iter != 0 || proof == sc.auto.proof_uses) { break; }
+            if iter == limit {
+                self.emit_e132(sc, lp.sid.0 | (1 << 31), arena.get_stmt(lp.sid).1,
+                    "cannot establish stable borrows across loop iterations".into());
+            }
         }
         sc.auto.cloop = ploop;
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = post.unwrap_or(cur);
         if let Some(brk) = brk { st.union_from(&brk); }
-        if !converged { sc.saturate_state(st); }
         (st.raii, st.deferred) = (raii, deferred);
     }
 
@@ -239,18 +245,5 @@ impl SCtx {
         self.iter_owners.iter().any(|&((v, slot), copy)|
             v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
         )
-    }
-
-    fn saturate_state(&self, st: &mut State) {
-        st.independent.clear();
-        st.inherited.clear();
-        let all: Vec<VarId> = (0..self.vid_name.len() as VarId).collect();
-        for &v in &all { st.alias.insert(v); }
-        for (&s, owners) in &st.borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
-        }
-        for (&s, owners) in &st.arena_borrows {
-            if let Some(&o) = owners.iter().next() { st.invalidated.entry(s).or_insert((o, None)); }
-        }
     }
 }

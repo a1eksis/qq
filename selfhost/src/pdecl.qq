@@ -64,6 +64,9 @@ _parse_import(p *Parser) Import:
      sb.push_byte('/')
      sb.push(p.expect_id("module segment"))
     ip = p.ctx.sp.take(&sb)
+  if p.at(TK_DOT) && p.peek_kind(1) == TK_IDENT:
+   dt = p.bump()
+   ip = diag_hints.parse_dotted_import(p, ip, dt.line, dt.col, dt.start)
  if p.eat(TK_DOT):
   _=p.expect(TK_STAR, "`*`")
   return Import{target=NO path=ip kind=IK_ALL line=t.line col=t.col}
@@ -95,7 +98,12 @@ _parse_decl(p *Parser) Decl:
   TK_EXTERN { p.bump(); return _parse_extern(p, ln, col) }
   TK_FN { p.bump(); return _parse_fn(p, ln, col, p.eat(TK_BANG)) }
   TK_BANG { p.bump(); return _parse_fn(p, ln, col, true) }
-  TK_IDENT: return if _is_fn_decl(p): _parse_fn(p, ln, col, false) else: _parse_const(p, ln, col)
+  TK_IDENT:
+   if _is_fn_decl(p): return _parse_fn(p, ln, col, false)
+   th = diag_hints.check_top_transfer_habit(p)
+   if th == 1: return Decl{file=p.file line=ln =col ty=NO val=NO}
+   if th == 2: return _parse_fn(p, ln, col, false)
+   return _parse_const(p, ln, col)
   _:
    p.perr("unexpected token at top level")
    p.bump(); p.recover_line()
@@ -187,7 +195,7 @@ _parse_effects(p *Parser) Span:
  m = p.sc.strs.len
  while p.at_id() && !p.at_clause_kw("req", false) && !p.at_clause_kw("ens", false) && p.peek_kind(1) != TK_LPAREN:
   efn = p.expect_id("effect name"); p.sc.strs.push(efn)
-  _=p.eat(TK_COMMA)
+  if !p.eat(TK_COMMA): _=diag_hints.eat_pipe_effect_sep(p)
  p.commit_strs(m)
 
 _parse_contracts(p *Parser, skip_nl bool):

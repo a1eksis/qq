@@ -224,6 +224,21 @@ alias_elem(sm *Sema,ty uint) bool:
  while sm.is_ptr(inner): inner=sm.tys[inner].a
  sm.tys[inner].kind in K_STRUCT,K_STR,K_BYTES,K_SLICE,K_IFACE,K_OPT
 
+// Keep the first back edge exact. A slice that keeps shifting within
+// the same table can reach any slot, without changing its owner.
+widen_slots(sc *SCtx,head,edge *State):
+ for i..edge.pointers.len:
+  e=edge.pointers[i]
+  if e.field<PTR_ADDRESS || e.field==PTR_ADDRESS+ANY || e.src>=sc.var_ty.len: continue
+  ty=sc.var_ty[e.src]
+  if ty==0 || sc.sm.tys[ty-1].kind!=K_SLICE: continue
+  shifted=false
+  for p in head.pointers:
+   if p.src!=e.src || p.own!=e.own || p.field<PTR_ADDRESS: continue
+   shifted=p.field!=e.field
+   if !shifted: break
+  if shifted: edge.pointers[i].field=PTR_ADDRESS+ANY
+
 _shift(sm *Sema,idx,elem uint,p *Vec<PtrPath>):
  x=sm.ctx.exprs[idx]
  delta=if x.kind==EK_INT && x.ival<=ANY: x.ival*sm.ty_size(elem) else: ANY

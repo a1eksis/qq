@@ -13,6 +13,13 @@ _oom() uses alloc { p=trust { alloc(_UMAX) }; assert((p as uint)==0x10) }
 /// Create an empty vector without allocating storage.
 new<T>() Vec<T>: trust { Vec<T>{ptr=0 as *T} }
 
+/// Create a `Vec<T>` copied from a slice or array literal (non-owning `T` only).
+from<T>(s const []T) Vec<T> uses alloc:
+ assert(!T.has_close)
+ v=with_cap<T>(s.len)
+ v.extend_slice(s)
+ v
+
 /// Create an empty vector with room for `cap` elements. Zero-sized elements need no allocation.
 with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap==0: return new<T>()
@@ -331,3 +338,11 @@ VecIntoIter<T>.close() uses alloc:
    else: drop_val(trust { ptr+i*T.size })
  trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
  idx=0; len=0
+
+test "vec.from copies slices and arrays":
+ a=from([1,2,3])
+ assert(a.len==3&&a[0]==1&&a[1]==2&&a[2]==3)
+ b=from<uint>([])
+ assert(b.len==0&&b.cap==0)
+ c=from(["x","yy"])
+ assert(c.len==2&&c[0]=="x"&&c[1]=="yy")

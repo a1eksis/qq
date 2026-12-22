@@ -319,7 +319,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
  safety_glob.invalidate_globals(sc, st, sc.sum.globals.iface_mut_mask(sm, m.b, m.c), NO, key, fi, ln, col)
  safety_index.indirect_stores(sc, st, id, idx, rv, om)
- safety_self_store.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st); any_esc || resc || r_esc
+ safety_self_store.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st); safety_intra.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st); any_esc || resc || r_esc
 
 safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; ct = m.a; callee = m.b
@@ -425,7 +425,7 @@ wipe_div(sc *SCtx, st *State) uses alloc:
  if sc.has_rd:
   for i..st.flags.len: st.flags[i] &= FL_RD
  else: st.flags.reset_zeros(st.flags.len)
- st.first.clear(); st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.split_facts.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
+ st.first.clear(); st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.split_facts.clear(); st.intra_e.clear(); st.intra_i.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
 
 finish_join(sc *SCtx, st *State, acc *State, has_acc bool) uses alloc:
  if !has_acc { wipe_div(sc, st); return }
@@ -481,4 +481,5 @@ join_refs(dst,src *State,source_first bool,born ?const *Vec<uint>=none,level uin
  if src.glob_alias.len>0 && _join_edges(&dst.flags,&dst.glob_alias,&src.glob_alias,false,born,level): ch=true
  for i,inv in src.inv_own:
   if inv.own!=NO && !_local(born,level,i) && state_set_inv(dst,i,inv,false,source_first): ch=true
+ if (src.intra_e.len>0 || src.intra_i.len>0) && safety_intra.join(dst,src,born,level): ch=true
  ch

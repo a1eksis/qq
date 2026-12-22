@@ -477,10 +477,10 @@ import std/str
 main() uses io alloc mem panic:
  raw = fs.read_all(arg(1)) !_: trap()
  t0 = clock_ns()
- out = gzip.decompress_str(raw, 8388608) !_: trap()
+ out = gzip.decompress_str(raw.as_str(), 8388608) !_: trap()
  dt = clock_ns() - t0
  print_u(dt); print_u(out.len ^ (out.ptr[0] as uint) ^ (out.ptr[out.len - 1] as uint))
- out.close(); free(raw.ptr as *byte)
+ out.close()
 """, [gz_path], "gzip.qq"))
 
     specs.append(("tar.parse (1000 entries)", 0, """\
@@ -489,10 +489,10 @@ import std/fs
 main() uses io alloc mem panic:
  raw = fs.read_all(arg(1)) !_: trap()
  t0 = clock_ns()
- ents = tar.parse_str(raw, 50000, 134217728) !_: trap()
+ ents = tar.parse_str(raw.as_str(), 50000, 134217728) !_: trap()
  dt = clock_ns() - t0
  print_u(dt); print_u(ents.len())
- ents.close(); free(raw.ptr as *byte)
+ ents.close()
 """, [tar_path], "tar.qq"))
 
     specs.append(("str.is_utf8 (16 MiB)", 16 * 1024 * 1024, """\

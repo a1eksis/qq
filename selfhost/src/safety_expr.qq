@@ -54,6 +54,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
    r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
    if rk == RK_WITH_FIELD: safety_path.read_with(sc, id, r1, st, projected)
+   elif st.intra_i.len > 0 && dest != drop_live.DEST_PLACE: safety_intra.check_read(sc, id, st)
    if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
    if rk == RK_WITH_FIELD && (etf & 1) != 0:
     if r1 < sc.with_has.len && sc.with_has[r1] != 0:
@@ -95,7 +96,8 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    be=safety_expr(sc,ea,st,drop_projection.receiver_dest(sc,ea),true)
   if temporary: drop_live.invalidate_temp(sc,st,ea)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
-  if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
+  if st.intra_i.len > 0 && dest != drop_live.DEST_PLACE: safety_intra.check_read(sc, id, st)
+  if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st, ret_pos)
   esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id)))
   if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id))): _dangling(sc,id)
   return esc
@@ -136,7 +138,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
   esc = be && (itf & 1) != 0 || safety_projection.array_call_storage(sm,id)
  elif k == EK_CAST:
-  t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): drop_live.dest_nested(dest) else: drop_live.dest_value(dest)
+  t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): dest else: drop_live.dest_value(dest)
   esc = safety_expr(sc, eb, st, nx, false, transient)
   if !esc && (ctx.exprs[eb].kind == EK_ARRAY || safety_projection.temp_array_slice(sm, eb)) && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
@@ -291,7 +293,7 @@ _packed_value(sc *SCtx,id uint,budget *uint) bool:
  true
 
 _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
- if !sc.splits.string_input && sc.idx_own.len==0 && sc.iter_own.len==0 && sc.match_own.len==0 && st.borrows.len==0 && st.arena.len==0: return
+ if !sc.splits.string_input && sc.idx_own.len==0 && sc.iter_own.len==0 && sc.match_own.len==0 && st.borrows.len==0 && st.arena.len==0 && st.intra_e.len==0: return
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
  fi = ex.file; ln = ex.line; col = ex.col; key = id | (1 << 30)
  f_pn = sm.fns[fid].par_n; f_ps = sm.fns[fid].par_s; has_ar = st.arena.len > 0
@@ -310,7 +312,7 @@ _inval_mut_args(sc *SCtx, id, fid uint, st *State) uses alloc mem io:
     slot=is_p && safety_pointer.view_slot(sc,ctx.cargs[ed+ai].val)
     invalidate_target(sc, st, pl, key, fi, ln, col, pty, slot)
     if ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_incoming(sc,st,pl,key,fi,ln,col)
-    if has_ar && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
+    if (has_ar || st.intra_e.len > 0) && (sc.sum.arena_mutates_slot(fid, pi + 1) || (ms && safety_sum.in_ar_place(sm, &sc.sum.is_ar, pl))):
      invalidate_target_arena(sc, st, pl, fi, ln, col)
     elif has_ar && ms && (pi>=63 || (sc.sum.backing_mut[fid]&(1<<(pi+1)))!=0): safety_field.invalidate_storage(sc,st,pl,fi,ln,col)
 
@@ -417,7 +419,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
      drop_live.note_arm(sc, false, id, rv, st)
      slot=safety_pointer.view_slot(sc,rv)
      invalidate_target(sc, st, rv, key, fi, ln, col, view_slot=slot)
-     if st.arena.len > 0 && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv, fi, ln, col)
+     if (st.arena.len > 0 || st.intra_e.len > 0) && (sc.sum.arena_mutates_slot(fid, 0) || safety_sum.in_ar_place(sm, &sc.sum.is_ar, rv)): invalidate_target_arena(sc, st, rv, fi, ln, col)
      elif st.arena.len>0 && (sc.sum.backing_mut[fid]&1)!=0: safety_field.invalidate_storage(sc,st,rv,fi,ln,col)
    elif sc.self_vid != NO && sc.sum.mut_self[fid] != 0:
     safety_rows.invalidate(sc,st,NO,fi,ln,col)
@@ -457,12 +459,12 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_index.taint_escape_arg(sc, st, rv, fi, ln, col)
       safety_borrow.check_temp_view(sc, av)
+      if safety_flags.is_cell_method(sm, fid, "set") || safety_flags.is_cell_method(sm, fid, "replace"): safety_intra.record_store(sc, rv, av, false, st)
       if need_own: safety_pointee.retain_recv(sc,st,id,rv,rvid,av,om+ai,sc.sum.stores_only_arena(fid,0,pi+1))
      if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
    if outputs: safety_projection.taint_mut_args(sc, id, fid, rv, recv_is_local, am, &aes, om, st)
    if binding=update: safety_projection.apply_rebind(sc,st,binding)
-  safety_glob.apply_out_globals(sc, id, fid, rv, ed, eival, st)
-  safety_self_store.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
+  safety_glob.apply_out_globals(sc, id, fid, rv, ed, eival, st); safety_self_store.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st); safety_intra.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
  elif rk == RK_IFACE_CALL:
   ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
  elif rk == RK_EXTERN:

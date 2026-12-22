@@ -134,7 +134,7 @@ impl Parser<'_> {
     pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
-        if !self.eat_guard_else() { return cond; }
+        if !self.eat_guard_else() { self.check_stmt_trailing_habit(); return cond; }
         let else_body = if self.at(&TokKind::LBrace) {
             let esp = self.cur().span;
             let body = self.parse_block();
@@ -150,7 +150,8 @@ impl Parser<'_> {
         self.wrap_opt_else(cond, else_body, start)
     }
 
-    fn parse_expr_or_decl_stmt(&mut self, start: Span, scoped: bool) -> StmtId {
+    fn parse_expr_or_decl_stmt(&mut self, mut start: Span, scoped: bool) -> StmtId {
+        if !scoped && let Some(done) = self.strip_local_prefix(&mut start) { return done; }
         if let Some(sid) = self.try_parse_unpack(start) { return sid; }
         if let Some(sid) = self.try_parse_typed_decl(start, scoped) { return sid; }
         if scoped { self.bump(); let e = self.parse_expr(); return self.stmt(Stmt::With(e), start); }
@@ -192,6 +193,7 @@ impl Parser<'_> {
             }
             return self.stmt(Stmt::Guard { cond: lhs, action }, start);
         }
+        self.check_stmt_trailing_habit();
         self.stmt(Stmt::Expr(lhs), start)
     }
 

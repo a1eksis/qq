@@ -1,0 +1,90 @@
+import std/regex
+import std/regex_ext as re
+import std/regex_cache as cache
+import std/str
+
+// Small budgets exercise the production boundary and saturation rules cheaply.
+test "regex cache rejects oversized inputs before allocating traces":
+ for width in [1,64,65,130,4096]:
+  words=(width+63)>>6
+  dc=cache.new(width,128/words,128)
+  for pos..256:
+   assert(dc.step_bm(pos,0,7)==7)
+   dc.record_pike(pos,0,0)
+  dc.commit_bm(0); dc.commit_pike(0)
+  assert(dc.words==0&&dc.bits.cap==0&&dc.tr.cap==0)
+ for slen in [4_194_304,10_000_000,0xffff_ffff_ffff_ffff]:
+  dc=cache.new(1,slen)
+  _=dc.step_bm(100,0,1); dc.record_pike(100,0,0)
+  assert(dc.words==0&&dc.bits.cap==0&&dc.tr.cap==0)
+ zero=cache.new(0,0); wide=cache.new(4097,0); empty=cache.new(1,0,0)
+ assert(zero.words==0&&wide.words==0&&empty.words==0)
+
+test "bitmask trace is bounded and commits only beyond the final match":
+ dc=cache.new(64,127,128)
+ for pos..128: assert(dc.step_bm(pos,0,3)==3)
+ assert(dc.tr.len==128&&dc.tr.cap==128&&dc.bits.len==0)
+ dc.commit_bm(50)
+ assert(dc.bits.len==128&&dc.bits.cap==128&&dc.tr.len==0)
+ assert(!cache.dead_has(&dc,34,0)&&cache.dead_has(&dc,51,0))
+ assert(!cache.dead_has(&dc,127,0))
+ assert(dc.step_bm(51,0,7)==4)
+ dc.clear_tr(); assert(dc.tr.len==0)
+
+test "PikeVM trace budget covers multiple state words and permits reuse":
+ dc=cache.new(130,127,512)
+ for pos..128:
+  for pc..130: dc.record_pike(pos,pc,0)
+ assert(dc.tr.len==512&&dc.tr.cap==512&&dc.bits.len==0)
+ dc.commit_pike(34)
+ assert(dc.bits.len==384&&dc.bits.cap<=512&&dc.tr.len==0)
+ assert(!cache.dead_has(&dc,34,65)&&cache.dead_has(&dc,35,65))
+ assert(!cache.dead_has(&dc,127,65))
+ dc.record_pike(100,129,99); dc.commit_pike(99)
+ assert(cache.dead_has(&dc,100,129))
+
+_check(pat,s str) uses alloc:
+ r=regex.compile(pat)?
+ matches=r.find_all(s)
+ count=if pat=="z": 0 elif pat=="a*": s.len+1 elif s.len==0: 0 elif pat=="^a(?:b*x)?": 1 else: s.len/2
+ assert(matches.len==count)
+ for i,m in matches:
+  start=if pat=="a*": i else: 2*i
+  end=if pat=="a*"&&(i==s.len||(i&1)!=0): start else: start+1
+  assert(m.start==start&&m.end==end)
+ parts=r.split(s); assert(parts.len==count+1)
+ result=r.replace_all(s,"z"); expected=str.buf_new(); last=0
+ for m in matches { expected.push(s[last..m.start]); expected.push("z"); last=m.end }
+ expected.push(s[last..]); assert(result.as_str()==expected.as_str())
+
+test "bounded cache preserves bitmask and PikeVM repeated-match results":
+ input=str.repeat("ab",256)
+ for pat in ["a.*x|a","a(?:b*x)?","^a(?:b*x)?","(?:a.*x)*a","a*","a+","z"]:
+  _check(pat,input.as_str())?
+  _check(pat,"")?
+
+test "capture-expanding replacements retain PikeVM cache semantics":
+ input=str.repeat("ab",256)
+ r=regex.compile("(a.*x)|(a)")?
+ out=r.replace_all(input.as_str(),"[$2]")
+ want=str.repeat("[a]b",256)
+ assert(out.as_str()==want.as_str())
+
+test "multi-alternative cached searches preserve known repeated matches":
+ input=str.repeat("ab",256)
+ r=regex.compile("a.*x|a.*y|a")?
+ ms=r.find_all(input.as_str())
+ assert(ms.len==256)
+ for i,m in ms: assert(m.start==2*i&&m.end==2*i+1)
+
+test "saturated PikeVM traces remain optional hints in both execution loops":
+ input=str.repeat("ab",63)
+ r=regex.compile("(a.*x)|(a.*y)|(a)")?
+ for slots in [2,8]:
+  dc=cache.new(r.ops.len,input.len,128)
+  pos=0; count=0; sl uint[8]
+  while re.pike_run(&r.ops,&r.classes,input.as_str(),pos,slots,sl[..slots],false,&dc):
+   assert(sl[0]==count*2&&sl[1]==count*2+1)
+   assert(dc.bits.cap<=128&&dc.tr.cap<=128)
+   pos=sl[1]; count++
+  assert(count==63&&dc.tr.cap==128)

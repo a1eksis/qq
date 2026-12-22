@@ -4,31 +4,11 @@
 
 import std/str
 import std/vec
+import std/regex_cache.*
 
 const OP_CHAR = 1; const OP_ANY = 2; const OP_CLASS = 3; const OP_BOL = 4; const OP_EOL = 5; const OP_JMP = 6
 const OP_SPLIT = 7; const OP_MATCH = 8; const OP_SAVE = 9; const OP_WB = 10; const OP_NWB = 11
 const MAX_CAPS = 16; const MAX_SLOTS = 32; const NO_CAP = 0xffff_ffff_ffff_ffff; const _UNDO_BIT = 0x8000_0000_0000_0000
-
-/// Lazily-allocated dead-state cache preventing O(N^2) multi-match rescans.
-struct DeadCache: bits, tr vec.Vec<uint>, words uint
-DeadCache.close() uses alloc { bits.close(); tr.close() }
-DeadCache.clear_tr() { tr.clear() }
-DeadCache.step_bm(pos,be,cur uint) uint uses alloc:
- if pos<bits.len: cur&=~bits[pos]
- if cur!=0&&pos>be&&(bits.len>0||pos>be+32) { tr.push(pos); tr.push(cur) }
- cur
-dead_has(dc *DeadCache,sp,pc uint) bool { idx=sp*dc.words+(pc>>6); idx<dc.bits.len&&(dc.bits[idx]&(1<<(pc&63)))!=0 }
-dead_commit_bm(dc *DeadCache,slen,be uint) uses alloc:
- if dc.tr.len<2 { dc.tr.clear(); return }
- if dc.bits.len==0 { if slen<4_194_304 { dc.words=1; dc.bits.reset_zeros(slen+1) } else { dc.tr.clear(); return } }
- i=0
- while i+1<dc.tr.len { p=dc.tr[i]; m=dc.tr[i+1]; if p>be&&p<dc.bits.len: dc.bits[p]|=m; i+=2 }
- dc.tr.clear()
-_dead_commit_pike(dc *DeadCache,n,slen,be uint) uses alloc:
- if dc.tr.len==0: return
- if dc.bits.len==0 { w=(n+63)>>6; tot=(slen+1)*w; if w>0&&slen+1<=4_194_304/w { dc.words=w; dc.bits.reset_zeros(tot) } else { dc.tr.clear(); return } }
- for e in dc.tr { p=e>>12; pc=e&0xfff; if p>be { idx=p*dc.words+(pc>>6); if idx<dc.bits.len: dc.bits[idx]|=1<<(pc&63) } }
- dc.tr.clear()
 
 /// Single compiled NFA instruction.
 struct Op: kind, a, b uint
@@ -390,7 +370,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
    if matched&&sp>out[1]:
-    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; d.record_pike(sp,p,out[1]) }
    o=ops[p]
    if o.kind==OP_MATCH:
     base=p*nslots
@@ -413,7 +393,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
- if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
+ if d=dc { if matched: d.commit_pike(out[1]) else: d.clear_tr() }
  matched
 
 _add_thread2(ops []Op,s str,sp,pc,gen,st uint,seen,lst,sl,stk []uint,ln *uint):
@@ -458,7 +438,7 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
    if matched&&sp>out[1]:
-    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; d.record_pike(sp,p,out[1]) }
    o=ops[p]
    if o.kind==OP_MATCH { out[0]=csl[p]; out[1]=sp; matched=true; break }
    if sp<slen:
@@ -471,7 +451,7 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
- if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
+ if d=dc { if matched: d.commit_pike(out[1]) else: d.clear_tr() }
  matched
 
 _pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,dc ?*DeadCache) bool uses alloc { cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]; _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],dc) }

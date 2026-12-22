@@ -5,6 +5,7 @@
 import std/str
 import std/vec
 import std/regex_ext as re
+import std/regex_cache as cache
 
 const _MAX_PAT = 1024; const _MAX_DEPTH = 32; const _MAX_QUANT = 256; const _MAX_OPS = 4096
 const _FL_I = 1; const _FL_S = 2; const _FL_M = 4
@@ -273,7 +274,7 @@ _bm_is_match(r *Regex,s str) bool:
   cur=nxt
  false
 
-_bm_find_full(r *Regex,s str,pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
+_bm_find_full(r *Regex,s str,pos uint,dc ?*cache.DeadCache=none) ?Match uses alloc:
  n=r.ops.len; tm=r.tmask.as_slice(); ep=r.eps.as_slice(); ha=r.has_anchor
  if n==0||n>64||tm.len<256||ep.len<64||(ha&&ep.len<256): return none
  pl=if r.pfx_len<=32: r.pfx_len else: 0
@@ -298,10 +299,10 @@ _bm_find_full(r *Regex,s str,pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
    while em!=0 { qb=em&(0-em); q=ctz(em)&63; em&=em-1; if (nxt&qb)==0||st<ns[q] { nxt|=qb; ns[q]=st } }
   tmp=nxt; while tmp!=0 { q=ctz(tmp)&63; cs[q]=ns[q]; tmp&=tmp-1 }
   cur=nxt
- if d=dc { if found: re.dead_commit_bm(d,slen,be) else: d.clear_tr() }
+ if d=dc { if found: d.commit_bm(be) else: d.clear_tr() }
  if found: Match{start=bs end=be} else: none
 
-_bm_find(r *Regex,s str,start_pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
+_bm_find(r *Regex,s str,start_pos uint,dc ?*cache.DeadCache=none) ?Match uses alloc:
  pl=if r.pfx_len<=32: r.pfx_len else: 0; pf=r.pfx[..pl] as str
  if r.pfx_exact { off=str.find(s[start_pos..],pf)?; st=start_pos+off; return Match{start=st end=st+pl} }
  tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return none
@@ -328,12 +329,12 @@ _bm_find(r *Regex,s str,start_pos uint,dc ?*re.DeadCache=none) ?Match uses alloc
     hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { break }
     nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
     if (nxt&mbit)!=0 { be=pos }; cur=nxt
-   if d=dc: re.dead_commit_bm(d,slen,be)
+   if d=dc: d.commit_bm(be)
    return Match{start=st0 end=be}
   if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt,dc) }
  none
 
-Regex._find_caps(s str,pos,n uint,sl []uint,dc ?*re.DeadCache=none) bool uses alloc:
+Regex._find_caps(s str,pos,n uint,sl []uint,dc ?*cache.DeadCache=none) bool uses alloc:
  if has_bm:
   m=_bm_find(self,s,pos,dc) else return false
   if n<=2 { if sl.len>=2 { sl[0]=m.start; sl[1]=m.end }; return true }
@@ -352,7 +353,7 @@ Regex.captures(s str) ?Captures uses alloc:
   if i<ng { c.starts[i]=sl[i*2]; c.ends[i]=sl[i*2+1] } else { c.starts[i]=NO_GROUP; c.ends[i]=NO_GROUP }
  c
 
-Regex._find_dc(s str,pos uint,dc ?*re.DeadCache) ?Match uses alloc:
+Regex._find_dc(s str,pos uint,dc ?*cache.DeadCache) ?Match uses alloc:
  if ops.len==0||pos>s.len: return none
  if has_bm: return _bm_find(self,s,pos,dc)
  sl uint[2]; if _find_caps(s,pos,2,sl[..],dc): Match{start=sl[0] end=sl[1]} else: none
@@ -372,7 +373,7 @@ Regex.find_all(s str) vec.Vec<Match> uses alloc:
   needle=pfx[..pfx_len] as str
   while (if pfx_len==1: str.index_of_byte(s[pos..],needle[0]) else: str.find(s[pos..],needle)) as off { start=pos+off; pos=start+pfx_len; out.push(Match{=start end=pos}) }
   return out
- use dc=re.DeadCache{}
+ use dc=cache.new(if has_bm: 1 else: ops.len,s.len)
  while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out
 
@@ -380,7 +381,7 @@ Regex._replace(s,rep str,all bool) str.Buf uses alloc:
  if ops.len==0: return str.buf_from(s)
  expand=rep.len>=2&&str.index_of_byte(rep,'$')!=none
  if all&&pfx_exact&&!expand&&pfx_len<=32&&(s.len<=65536||rep.len>=pfx_len): return str.replace_all(s,pfx[..pfx_len] as str,rep)
- b=str.buf_with_cap(if s.len>65536: 256 else: s.len); last=0; pos=0; use dc=re.DeadCache{}
+ b=str.buf_with_cap(if s.len>65536: 256 else: s.len); last=0; pos=0; use dc=cache.new(if has_bm: 1 else: ops.len,s.len)
  if !expand&&has_bm:
   while pos<=s.len:
    m=_bm_find(self,s,pos,if all: &dc else: none) else break
@@ -404,7 +405,7 @@ Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
  if pfx_exact&&0<pfx_len<=32: return re.split_literal(s,pfx[..pfx_len] as str)
- out=vec.new<str>(); last=0; pos=0; use dc=re.DeadCache{}
+ out=vec.new<str>(); last=0; pos=0; use dc=cache.new(if has_bm: 1 else: ops.len,s.len)
  while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out.push(s[last..]); out
 /// Escapes all regex metacharacters in `s` with a leading backslash.

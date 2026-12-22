@@ -1,0 +1,40 @@
+/// Bounded, best-effort dead-state memoization for repeated regex searches.
+/// Both the bit table and pending trace use at most 4,194,304 uints (32 MiB each).
+/// Ineligible inputs disable caching before recording; a full trace omits further hints.
+import std/vec
+
+const MAX_WORDS=4_194_304
+struct DeadCache: bits,tr vec.Vec<uint>, words,total,budget uint
+
+/// Configure for one input and VM width without allocating. Zero state disables caching.
+new(n,slen uint,budget uint=MAX_WORDS) DeadCache:
+ budget min=MAX_WORDS
+ if n==0||n>4096||budget==0: return DeadCache{}
+ w=(n+63)>>6
+ if w>budget||slen>=budget/w: return DeadCache{}
+ DeadCache{words=w total=(slen+1)*w budget=budget}
+
+DeadCache.close() uses alloc { bits.close(); tr.close() }
+DeadCache.clear_tr() { tr.clear() }
+DeadCache.step_bm(pos,be,cur uint) uint uses alloc:
+ if words!=1: return cur
+ if pos<bits.len: cur&=~bits[pos]
+ if cur!=0&&pos>be&&(bits.len>0||pos>be+32)&&budget>=2&&tr.len<=budget-2 { tr.push(pos); tr.push(cur) }
+ cur
+
+dead_has(dc *DeadCache,sp,pc uint) bool { idx=sp*dc.words+(pc>>6); idx<dc.bits.len&&(dc.bits[idx]&(1<<(pc&63)))!=0 }
+DeadCache.record_pike(sp,pc,be uint) uses alloc:
+ if words>0&&pc<words*64&&sp>be&&(bits.len>0||sp>be+32)&&tr.len<budget: tr.push((sp<<12)|pc)
+
+DeadCache.commit_bm(be uint) uses alloc:
+ if words!=1||tr.len<2 { tr.clear(); return }
+ if bits.len==0: bits.reset_zeros(total)
+ i=0
+ while i+1<tr.len { p=tr[i]; m=tr[i+1]; if p>be&&p<bits.len: bits[p]|=m; i+=2 }
+ tr.clear()
+
+DeadCache.commit_pike(be uint) uses alloc:
+ if words==0||tr.len==0 { tr.clear(); return }
+ if bits.len==0: bits.reset_zeros(total)
+ for e in tr { p=e>>12; pc=e&0xfff; if p>be { idx=p*words+(pc>>6); if idx<bits.len: bits[idx]|=1<<(pc&63) } }
+ tr.clear()

@@ -1,10 +1,8 @@
 /// RFC 9113 HTTP/2 framing, ordered `SETTINGS`/`WINDOW_UPDATE`/`PRIORITY`,
 /// ordered pseudo-headers and custom headers, Akamai H2 fingerprint, and `h2c` client.
 /// Zero `trust`, zero `uses mem`.
-
 import std/bytes: push_u16_be, push_u32_be, read_u32_be, write_u32_be
 import std/hpack; import std/net; import std/str; import std/vec
-
 const FT_DATA = 0; const FT_HEADERS = 1; const FT_PRIORITY = 2; const FT_RST = 3; const FT_SETTINGS = 4
 const FT_PUSH_PROMISE = 5; const FT_PING = 6; const FT_GOAWAY = 7; const FT_WINUPD = 8; const FT_CONT = 9
 const FL_END_STREAM = 1; const FL_ACK = 1; const FL_END_HEADERS = 4; const FL_PADDED = 8; const FL_PRIORITY = 0x20
@@ -13,10 +11,8 @@ const SET_MAX_FRAME = 5; const SET_MAX_HDR_LIST = 6; const SET_NO_RFC7540 = 9
 const _MAX_FRAME_CAP = 0x00ff_ffff
 const _MAX_WIN = 0x7fff_ffff
 const _MAX_CONT = 32
-
 /// 24-byte RFC 9113 HTTP/2 client connection preface.
 preface() str: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-
 struct Setting: id half, val word
 struct Prio: sid word, excl bool, dep word, weight byte
 /// Ordered HTTP/2 connection & fingerprint configuration.
@@ -26,13 +22,11 @@ default_config() H2Config uses alloc:
  ss=vec.with_cap<Setting>(4)
  ss.push(Setting{id=1 val=65536}); ss.push(Setting{id=2 val=0}); ss.push(Setting{id=4 val=6291456}); ss.push(Setting{id=6 val=262144})
  H2Config{settings=ss conn_window_update=15663105 pseudo_order=['m','a','s','p']}
-
 _set_po(dst []byte,order str)!badh2:
  if dst.len<4||order.len!=4: fail badh2
  mask=0
  for i..4 { c=order[i]; bit=if c=='m': 1 elif c=='a': 2 elif c=='s': 4 elif c=='p': 8 else: fail badh2; if (mask&bit)!=0: fail badh2; mask|=bit }
  for i..4: dst[i]=order[i]
-
 /// Sets pseudo-header emission order. `order` must be a permutation of `"masp"`.
 H2Config.set_pseudo_order(order str)!badh2: _set_po(pseudo_order[..],order)?
 /// Removes all SETTINGS entries while keeping the allocated space.
@@ -49,7 +43,6 @@ H2Config.set_hdr_priority(dep word,excl bool,weight byte): hdr_prio=Prio{=excl d
 H2Config.set_header_order(csv str): header_order=csv
 /// Releases the settings and priority lists.
 H2Config.close() uses alloc { settings.close(); priorities.close() }
-
 /// Returns the Akamai HTTP/2 fingerprint (`settings|winupd|priorities|pseudo_order`).
 fingerprint(cfg *H2Config) str.Buf uses alloc:
  b=str.buf_with_cap(80)
@@ -65,7 +58,6 @@ fingerprint(cfg *H2Config) str.Buf uses alloc:
    b.push_byte(':'); b.push_u64(p.dep as uint); b.push_byte(':'); b.push_u64(p.weight as uint)
  tail byte[8]=['|',cfg.pseudo_order[0],',',cfg.pseudo_order[1],',',cfg.pseudo_order[2],',',cfg.pseudo_order[3]]
  b.push(tail[..] as str); b
-
 /// HTTP/2 request with owned header storage (preserves insertion order).
 struct H2Req: method, authority, scheme, path str, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, pseudo_order byte[4], header_order, body str
 /// Borrows the four pseudo-header values for a new request.
@@ -158,10 +150,14 @@ parse_frame(buf str,max_frame uint) ?(byte,byte,word,str,uint):
  sid=((((buf[5] as uint)<<24)|((buf[6] as uint)<<16)|((buf[7] as uint)<<8)|(buf[8] as uint))&_MAX_WIN) as word
  (buf[3],buf[4],sid,buf[9..9+plen],9+plen)
 /// Writes one frame or fails with `badh2` if the length exceeds 24 bits.
-write_frame(c *net.TcpStream,ftype,flags byte,sid word,payload str)!net|badh2 uses alloc io net { if payload.len>_MAX_FRAME_CAP: fail badh2; fb=str.buf_with_cap(9+payload.len); encode_frame(&fb,ftype,flags,sid,payload)?; _=c.write_str(fb.as_str())? }
+write_frame(c *net.TcpStream,ftype,flags byte,sid word,payload str)!net|badh2 uses alloc io net: write_frame_deadline(c,ftype,flags,sid,payload,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Writes one frame before an absolute monotonic deadline shared with the caller.
+write_frame_deadline(c *net.TcpStream,ftype,flags byte,sid word,payload str,deadline_ns uint)!net|badh2 uses alloc io net { if payload.len>_MAX_FRAME_CAP: fail badh2; fb=str.buf_with_cap(9+payload.len); encode_frame(&fb,ftype,flags,sid,payload)?; _=c.write_str_deadline(fb.as_str(),deadline_ns)? }
 /// Reads one frame, rejecting payloads over `max_frame` before allocation.
-read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io net:
- hdr byte[9]; c.read_exact(hdr[..])?
+read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io net: read_frame_deadline(c,max_frame,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
+/// Reads the header and all payload chunks under one absolute monotonic deadline.
+read_frame_deadline(c *net.TcpStream,max_frame,deadline_ns uint) Frame!net|eof|badh2 uses alloc io net:
+ hdr byte[9]; c.read_exact_deadline(hdr[..],deadline_ns)?
  hs=hdr[..]; plen=((hs[0] as uint)<<16)|((hs[1] as uint)<<8)|(hs[2] as uint)
  lim=if max_frame<_MAX_FRAME_CAP: max_frame else: _MAX_FRAME_CAP
  if plen>lim: fail badh2
@@ -169,7 +165,7 @@ read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io ne
  pb=str.buf_with_cap(plen)
  if plen>0:
   buf byte[4096]; rem=plen
-  while rem>0 { ch=if rem>4096: 4096 else: rem; c.read_exact(buf[..ch])?; pb.push(buf[..ch] as str); rem-=ch }
+  while rem>0 { ch=if rem>4096: 4096 else: rem; c.read_exact_deadline(buf[..ch],deadline_ns)?; pb.push(buf[..ch] as str); rem-=ch }
  Frame{=ftype flags sid payload=pb}
 
 /// HTTP/2 response owning header storage and response body.
@@ -182,7 +178,10 @@ H2Resp.close() uses alloc { hdr_buf.close(); hdrs.close(); body.close() }
 /// Plaintext HTTP/2 (`h2c`) client connection.
 struct H2Conn: c net.TcpStream, next_sid, peer_max_frame, local_max_frame, peer_conn_win, peer_init_win word, dt hpack.DynTable, dead bool
 /// Connects to `host:port` and sends preface, ordered `SETTINGS`, optional `WINDOW_UPDATE` and `PRIORITY`.
-connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net:
+connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net: connect_h2c_timeout(host,port,cfg,net.DEFAULT_IO_TIMEOUT_MS)?
+/// Bounds the TCP handshake and preface write. DNS resolution cannot be interrupted.
+connect_h2c_timeout(host str,port uint,cfg *H2Config,timeout_ms int) H2Conn!net|badh2 uses alloc io net:
+ dl=net.deadline_after(timeout_ms)?
  if cfg.settings.len>2730: fail badh2
  hdr_tbl=4096; lmf=16384
  for s in cfg.settings:
@@ -194,12 +193,13 @@ connect_h2c(host str,port uint,cfg *H2Config) H2Conn!net|badh2 uses alloc io net
  for pr in cfg.priorities { psid=(pr.sid as uint)&_MAX_WIN; if psid==0||((pr.dep as uint)&_MAX_WIN)==psid: fail badh2 }
  wu=(cfg.conn_window_update as uint)&_MAX_WIN
  if wu>_MAX_WIN-65535: fail badh2
- c=net.connect(host,port)?; out=str.buf_with_cap(64+cfg.settings.len*6); out.push(preface())
+ rm=net.deadline_remaining(dl); rm>0 else net
+ c=net.connect_timeout(host,port,rm)?; out=str.buf_with_cap(64+cfg.settings.len*6); out.push(preface())
  sb=str.buf_with_cap(cfg.settings.len*6); for s in cfg.settings { push_u16_be(&sb,s.id as uint); push_u32_be(&sb,s.val as uint) }
  encode_frame(&out,FT_SETTINGS,0,0,sb.as_str())?
  if wu>0 { wb byte[4]; write_u32_be(wb[..],0,wu); encode_frame(&out,FT_WINUPD,0,0,wb[..] as str)? }
  for pr in cfg.priorities { pb byte[5]; write_u32_be(pb[..],0,((pr.dep as uint)&_MAX_WIN)|(if pr.excl: 0x8000_0000 else: 0)); pb[4]=pr.weight; encode_frame(&out,FT_PRIORITY,0,pr.sid,pb[..] as str)? }
- _=c.write_str(out.as_str())?
+ _=c.write_str_deadline(out.as_str(),dl)?
  H2Conn{=c next_sid=1 peer_max_frame=16384 local_max_frame=lmf as word peer_conn_win=65535 peer_init_win=65535 dt=hpack.dyn_table(hdr_tbl)}
 
 _strip_pad(s str,flags byte) ?str { if (flags&FL_PADDED)==0: return s; if s.len<1: return none; pl=s[0] as uint; if pl>s.len-1: none else: s[1..s.len-pl] }
@@ -302,7 +302,11 @@ _finish_hdrs(dt *hpack.DynTable,hblk str,hdr_es bool,got_hdr *bool,got_end *bool
  true
 
 /// Sends an HTTP/2 request on a new odd stream ID and collects headers + body.
-H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses alloc io net:
+H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses alloc io net: send_timeout(cfg,r,max_body,net.DEFAULT_IO_TIMEOUT_MS)?
+/// Bounds the entire request, including every frame, payload chunk, and control-frame ACK.
+/// Timeout closes the stream and leaves the connection unusable.
+H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!net|badh2|limit uses alloc io net:
+ dl=net.deadline_after(timeout_ms)?
  if dead||(next_sid as uint)>0x7fff_fffd||!_valid_req(r): fail badh2
  sid=next_sid; next_sid=(next_sid as uint+2) as word
  hb=encode_req_headers(cfg,r); pay=str.buf_with_cap(hb.len+5)
@@ -325,7 +329,7 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
   while bo<r.body.len:
    rem=r.body.len-bo; ch=if rem<mfu: rem else: mfu; bo2=bo+ch
    encode_frame(&wire,FT_DATA,if bo2==r.body.len: FL_END_STREAM else: 0,sid,r.body[bo..bo2])?; bo=bo2
- dead=true; _=c.write_str(wire.as_str())?
+ dead=true; _=c.write_str_deadline(wire.as_str(),dl)?
  bl int=if r.body.len>_MAX_WIN: _MAX_WIN as int else: r.body.len as int
  conn_win int=(peer_conn_win as int)-bl
  stream_win int=(peer_init_win as int)-bl
@@ -333,7 +337,7 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
  in_hdr=false; hdr_es=false; got_end=false; got_hdr=false; has_cl=false; cl_val=0; interim=0; nf=0; cont_n=0; got_goaway=false
  while !got_end||in_hdr:
   nf<2048 else limit; nf++
-  f=read_frame(&c,local_max_frame as uint) !net: fail net !eof: fail badh2 !badh2: fail badh2
+  f=read_frame_deadline(&c,local_max_frame as uint,dl) !net: fail net !eof: fail badh2 !badh2: fail badh2
   ps=f.payload.as_str()
   if (in_hdr&&(f.ftype!=FT_CONT||f.sid!=sid))||(!in_hdr&&f.ftype==FT_CONT): fail badh2
   if f.ftype==FT_SETTINGS:
@@ -346,9 +350,9 @@ H2Conn.send(cfg *H2Config,r *H2Req,max_body uint) H2Resp!net|badh2|limit uses al
      if ((id==SET_PUSH||id==SET_NO_RFC7540)&&val>1)||(id==SET_INIT_WIN&&val>_MAX_WIN): fail badh2
      if id==SET_INIT_WIN { delta=(val as int)-(peer_init_win as int); if stream_win+delta>(_MAX_WIN as int): fail badh2; stream_win+=delta; peer_init_win=val as word }
      elif id==SET_MAX_FRAME { 16384<=val<=_MAX_FRAME_CAP else badh2; peer_max_frame=val as word }
-    write_frame(&c,FT_SETTINGS,FL_ACK,0,"")?
+    write_frame_deadline(&c,FT_SETTINGS,FL_ACK,0,"",dl)?
   elif f.ftype==FT_PUSH_PROMISE: fail badh2
-  elif f.ftype==FT_PING { f.sid==0&&ps.len==8 else badh2; if (f.flags&FL_ACK)==0: write_frame(&c,FT_PING,FL_ACK,0,ps)? }
+  elif f.ftype==FT_PING { f.sid==0&&ps.len==8 else badh2; if (f.flags&FL_ACK)==0: write_frame_deadline(&c,FT_PING,FL_ACK,0,ps,dl)? }
   elif f.ftype==FT_WINUPD:
    ps.len==4 else badh2
    inc=read_u32_be(ps,0)&_MAX_WIN; inc!=0 else badh2

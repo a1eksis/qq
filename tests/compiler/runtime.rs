@@ -428,3 +428,15 @@ fn c11_build_overwrites_regular_output() {
         assert_eq!(std::fs::metadata(output).unwrap().permissions().mode() & 0o777, 0o640);
     }
 }
+
+#[test]
+fn h2_request_deadline_covers_control_frames_and_partial_payloads() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The peer uses native threads; the interpreter cannot run this fixture.
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(root).env("QQ_STD", root.join("std"))
+        .args(["test", "-t", "native", "tests/native/h2_deadline.qq"])
+        .output().unwrap();
+    assert!(result.status.success(), "{}\n{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}

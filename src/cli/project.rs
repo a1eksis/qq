@@ -270,24 +270,33 @@ fn parse_sdk_version(text: &str) -> Option<&str> {
     None
 }
 
+fn init_error(stdout: &mut super::Output, as_json: bool, code: i32, message: std::fmt::Arguments<'_>) -> i32 {
+    if as_json {
+        stdout.print(format_args!("{{\"ok\":false,\"err\":\"{}\"}}\n", crate::span::json_esc(&message.to_string())));
+    } else {
+        eprintln!("{message}");
+    }
+    code
+}
+
 pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
-    let (dir, lib) = match args {
-        [] => (PathBuf::from("."), false),
-        [dir] if !dir.starts_with('-') => (PathBuf::from(dir), false),
-        [a, b] if a == "--lib" || b == "--lib" => {
+    let as_json = args.iter().any(|arg| arg == "--json");
+    let mut positional = args.iter().filter(|arg| *arg != "--json");
+    let (dir, lib) = match (positional.next(), positional.next(), positional.next()) {
+        (None, None, None) => (PathBuf::from("."), false),
+        (Some(dir), None, None) if !dir.starts_with('-') => (PathBuf::from(dir), false),
+        (Some(a), Some(b), None) if a == "--lib" || b == "--lib" => {
             let name = if a == "--lib" { b } else { a };
             // Match pkg_manifest.is_valid_pkg_name so a local dependency can use this name.
             if name.len() > 64 || !name.starts_with(|c: char| c.is_ascii_lowercase())
                 || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
             {
-                eprintln!("qqc init: bad name: {name}");
-                return 2;
+                return init_error(stdout, as_json, 2, format_args!("qqc init: bad name: {name}"));
             }
             (PathBuf::from(name), true)
         }
         _ => {
-            eprintln!("usage: qqc init [dir] | qqc init --lib <name>");
-            return 2;
+            return init_error(stdout, as_json, 2, format_args!("usage: qqc init [dir] [--json] | qqc init --lib <name> [--json]"));
         }
     };
     let name = dir
@@ -303,43 +312,37 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         .unwrap_or_else(|| "app".into());
 
     if let Err(e) = fs::create_dir_all(&dir) {
-        eprintln!("qqc init: {e}");
-        return 1;
+        return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
     }
     let root = match super::init_fs::Root::open(&dir) {
         Ok(root) => root,
         Err(e) => {
-            eprintln!("qqc init: {e}");
-            return 1;
+            return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
         }
     };
     let toml_path = dir.join("qq.toml");
     let has_manifest = match root.entry_exists("qq.toml") {
         Ok(exists) => exists,
         Err(e) => {
-            eprintln!("qqc init: {e}");
-            return 1;
+            return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
         }
     };
     if lib && has_manifest {
-        eprintln!("qqc init: exists: {}", toml_path.display());
-        return 1;
+        return init_error(stdout, as_json, 1, format_args!("qqc init: exists: {}", toml_path.display()));
     }
     let entry = if lib { "src/lib.qq" } else { "src/main.qq" };
     let source = dir.join(entry);
     let src_dir = match root.open_or_create_dir("src") {
         Ok(src) => src,
         Err(e) => {
-            eprintln!("qqc init: {e}");
-            return 1;
+            return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
         }
     };
     let source_name = if lib { "lib.qq" } else { "main.qq" };
     let source_exists = match src_dir.regular_file_exists(source_name) {
         Ok(exists) => exists,
         Err(e) => {
-            eprintln!("qqc init: {}: {e}", source.display());
-            return 1;
+            return init_error(stdout, as_json, 1, format_args!("qqc init: {}: {e}", source.display()));
         }
     };
     // TOML basic strings also require DEL to be escaped.
@@ -351,14 +354,12 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         match root.create_file("qq.toml") {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(toml.as_bytes()) {
-                    eprintln!("qqc init: {e}");
-                    return 1;
+                    return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !lib => {}
             Err(e) => {
-                eprintln!("qqc init: {e}");
-                return 1;
+                return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
             }
         }
     }
@@ -371,16 +372,18 @@ pub(super) fn cmd_init(args: &[String], stdout: &mut super::Output) -> i32 {
         match src_dir.create_file(source_name) {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(code.as_bytes()) {
-                    eprintln!("qqc init: {e}");
-                    return 1;
+                    return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
                 }
             }
             Err(e) => {
-                eprintln!("qqc init: {e}");
-                return 1;
+                return init_error(stdout, as_json, 1, format_args!("qqc init: {e}"));
             }
         }
     }
-    stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));
+    if as_json {
+        stdout.print(format_args!("{{\"ok\":true,\"dir\":\"{}\",\"lib\":{lib}}}\n", crate::span::json_esc(&dir.to_string_lossy())));
+    } else {
+        stdout.print(format_args!("initialized qq project '{name}' in {}\n", dir.display()));
+    }
     0
 }

@@ -329,7 +329,7 @@ _cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) uses alloc 
   else: return
  err_code(sm.ctx,"E116",e.file,e.line,e.col,msg)
 
-// After checking optional equality, only the nonliteral operand needs evaluation.
+// Payload comparisons are lowered to typed helpers. The remaining tests compare with none.
 opt_arg(sm *Sema,a,b uint) uint: if sm.ctx.exprs[a].kind==EK_NONE: b else: a
 
 // A small nonnegative value can widen on either adjacent edge of a chain.
@@ -403,7 +403,7 @@ comparisons(fc *FnCtx,e Expr) uint uses io alloc mem:
   if !optional: _cmp_pair(fc,t,v,x,member)
  if fc.report && optional:
   x=ctx.exprs[if member: e.a else: ctx.ids[e.a]]
-  err_code(ctx,"E116",x.file,x.line,x.col,"optional comparison requires '== none' or '!= none'")
+  err_code(ctx,"E116",x.file,x.line,x.col,"use separate '==' or '!=' comparisons for optionals")
  T_BOOL
 
 _valid_operand(sm *Sema, ty uint, logical bool) bool:
@@ -437,21 +437,19 @@ binary(fc *FnCtx, ex Expr, ein,peer uint) uint uses io alloc mem:
  if ic && a<=NEG && b<=NEG:
   neg=(a==NEG && _cmp_goal(fc,ex.b,T_U64,true)==T_I64) || (b==NEG && _cmp_goal(fc,ex.c,T_U64,true)==T_I64)
   aexp=if neg: T_I64 else: T_U64
- first=if a<b: ex.c else: ex.b
- second=if a<b: ex.b else: ex.c
- sr=if a<b: a else: b
+ right=a<b || ((op in BO_EQ,BO_NE) && agg_eq.contextual(fc.sm.ctx,ex.b) && !agg_eq.contextual(fc.sm.ctx,ex.c))
+ first=if right: ex.c else: ex.b
+ second=if right: ex.b else: ex.c
+ sr=if right: a else: b
  ft=check_expr_m(fc,first,aexp,peer)
- goal=if sr==INT_EXPR && a<b && !fc.sm.is_float(ft): NO elif ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
+ goal=if sr==INT_EXPR && right && !fc.sm.is_float(ft) && !fc.sm.is_opt(ft): NO elif ic && ft!=T_U64 && ft!=T_I64: _cmp_goal(fc,second,ft,false) else: ft
  st=check_expr_m(fc,second,goal,consts.MODE_CMP)
  shift=op in BO_SHL,BO_SHR
  if ft==st && T_BOOL<=ft<=T_I64 && !(shift && ft==T_BOOL): return if ic: T_BOOL else: ft
- lt=if a<b: st else: ft
- rt=if a<b: ft else: st
+ lt=if right: st else: ft
+ rt=if right: ft else: st
  if ic && (fc.sm.is_opt(lt) || fc.sm.is_opt(rt)):
-  literal = fc.sm.ctx.exprs[ex.b].kind==EK_NONE || fc.sm.ctx.exprs[ex.c].kind==EK_NONE
-  if fc.report && lt!=T_ERR && rt!=T_ERR && !(literal && lt==rt && (op==BO_EQ || op==BO_NE)):
-   msg=if literal && lt!=rt: "'none' requires an optional operand" else: "optional comparison requires '== none' or '!= none'"
-   err_code(fc.sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
+  if fc.report && lt!=T_ERR && rt!=T_ERR: agg_eq.check_optional(fc.sm, ex, lt, rt)
   return T_BOOL
  if !ic && (fc.sm.is_ptr(lt) || fc.sm.is_ptr(rt)):
   lp=fc.sm.is_ptr(lt); rp=fc.sm.is_ptr(rt)

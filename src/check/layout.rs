@@ -20,18 +20,26 @@ pub(super) fn value_node(types: &TypeArena, mut ty: TyId, include_empty: bool) -
 }
 
 impl Checker<'_> {
+    fn array_int_len(&mut self, ty: TyId, raw: u64, exact: Option<super::consts::ExactInt>, span: Span, size_span: Span, report: bool) -> Option<u64> {
+        let overflow = exact.is_some_and(|v| v.ovf);
+        let invalid = exact.map_or_else(|| self.types.is_signed(ty) && (raw as i64) < 0, |v| !v.fits(64, false));
+        if invalid {
+            if report {
+                if overflow { self.diags.error("E117", size_span, "array type exceeds maximum size of 1 GiB"); }
+                else { self.diags.error("E015", span, "array length cannot be negative"); }
+            }
+            None
+        } else { Some(exact.map_or(raw, |v| v.mag)) }
+    }
+
     pub(super) fn resolve_array_len(
         &mut self, arena: &Arena, mi: usize, len: &ArrayLen, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool,
     ) -> Option<u64> {
         match len {
             ArrayLen::Lit(n) => Some(*n),
-            ArrayLen::Const(name) => match self.lookup_const_val(mi, name, span, report).ok()? {
-                Some((ty, raw, _)) if self.types.is_int(ty) => {
-                    if self.types.is_signed(ty) && (raw as i64) < 0 {
-                        if report { self.diags.error("E015", span, "array length cannot be negative"); }
-                        None
-                    } else { Some(raw) }
-                }
+            ArrayLen::Const(name) => match self.lookup_const_mod(mi, name, span, report).ok()? {
+                Some((owner, ty, raw)) if self.types.is_int(ty) =>
+                    self.array_int_len(ty, raw, self.const_untyped[owner].get(name).copied(), span, span, report),
                 Some(_) => {
                     if report { self.diags.error("E116", span, format!("array length constant '{name}' must be an integer")); }
                     None
@@ -71,11 +79,7 @@ impl Checker<'_> {
                             if report { self.diags.error("E116", span, format!("array length constant '{base}.{prop}' must be an integer")); }
                             return None;
                         }
-                        if self.types.is_signed(ty) && (raw as i64) < 0 {
-                            if report { self.diags.error("E015", span, "array length cannot be negative"); }
-                            return None;
-                        }
-                        return Some(raw);
+                        return self.array_int_len(ty, raw, self.const_untyped[tmi].get(prop).copied(), span, span, report);
                     }
                     if report { self.diags.error("E108", span, format!("unknown array length constant '{base}.{prop}'")); }
                     return None;
@@ -95,23 +99,8 @@ impl Checker<'_> {
                     if report { self.diags.error("E116", arena.get_expr(*eid).1, "array length must be an integer"); }
                     return None;
                 }
-                if let Some(ex) = exact {
-                    if ex.ovf {
-                        if report { self.diags.error("E117", span, "array type exceeds maximum size of 1 GiB"); }
-                        return None;
-                    }
-                    if ex.neg && ex.mag != 0 {
-                        if report { self.diags.error("E015", arena.get_expr(*eid).1, "array length cannot be negative"); }
-                        return None;
-                    }
-                    return Some(ex.mag);
-                }
                 match cv {
-                    ConstVal::Int(v) if v < 0 => {
-                        if report { self.diags.error("E015", arena.get_expr(*eid).1, "array length cannot be negative"); }
-                        None
-                    }
-                    ConstVal::Int(v) => Some(v as u64),
+                    ConstVal::Int(v) => self.array_int_len(ty, v as u64, exact, arena.get_expr(*eid).1, span, report),
                     _ => None,
                 }
             }

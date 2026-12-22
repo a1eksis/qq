@@ -343,6 +343,13 @@ impl TypeArena {
         }
     }
 
+    // Equality can supply one present layer, even if the payload is itself optional.
+    pub(crate) fn opt_eq_ty(&self, lhs: TyId, rhs: TyId) -> Option<TyId> {
+        if self.unwrap_opt(lhs).is_some_and(|t| lhs == rhs || t == rhs) { Some(lhs) }
+        else if self.unwrap_opt(rhs) == Some(lhs) { Some(rhs) }
+        else { None }
+    }
+
     #[inline]
     pub fn unwrap_opts(&self, mut id: TyId) -> TyId { while let Ty::Opt(i) = *self.get(id) { id = i; } id }
 

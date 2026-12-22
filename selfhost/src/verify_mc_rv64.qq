@@ -1,0 +1,380 @@
+/// Independent post-codegen verifier for RV64IMAFD ELF images.
+/// Decodes instruction fields locally and never imports backend encoder logic.
+import verify_mc_a64: McVerifyRes
+
+struct _RvBr: site, target uint, call bool
+
+_fail(msg str, off uint) McVerifyRes: McVerifyRes{ok=false err=msg err_off=off}
+_u16(p const *byte, o uint) uint { trust { (p[o] as uint) | ((p[o + 1] as uint) << 8) } }
+_u32(p const *byte, o uint) uint { trust { (p[o] as uint) | ((p[o + 1] as uint) << 8) | ((p[o + 2] as uint) << 16) | ((p[o + 3] as uint) << 24) } }
+_u64(p const *byte, o uint) uint { _u32(p, o) | (_u32(p, o + 4) << 32) }
+_sext(v, bits uint) int { sh = 64 - bits; ((v << sh) as int) >> sh }
+_eq_cstr(p const *byte, o, cap uint, want str) bool:
+ if want.len > cap: return false
+ trust:
+  for i..want.len:
+   if p[o + i] != want[i]: return false
+  want.len == cap || p[o + want.len] == 0
+
+_rv_fp_cs(r uint) bool: r in 8,9 || (r >= 18 && r <= 27)
+
+/// Accepts the RV64IMAFD encoding subset emitted by qq and its runtime.
+_valid(w uint) bool:
+ if (w & 3) != 3: return false
+ op = w & 0x7f; f3 = (w >> 12) & 7; f7 = w >> 25
+ if op == 0x37 || op == 0x17 || op == 0x6f: return true
+ if op == 0x67: return f3 == 0
+ if op == 0x63: return f3 in 0,1,4,5,6,7
+ if op == 0x03: return f3 <= 6
+ if op == 0x23: return f3 <= 3
+ if op == 0x13:
+  if f3 == 1: return (w >> 26) == 0
+  if f3 == 5: return (w >> 26) == 0 || (w >> 26) == 0x10
+  return true
+ if op == 0x1b:
+  if f3 == 1: return (w >> 25) == 0
+  if f3 == 5: return (w >> 25) == 0 || (w >> 25) == 0x20
+  return f3 == 0 || f3 == 5
+ if op == 0x33 || op == 0x3b:
+  if f7 == 0x01: return op == 0x33 || f3 in 0,4,5,6,7
+  if f7 == 0: return op == 0x33 || f3 in 0,1,5
+  if f7 == 0x20: return f3 in 0,5
+  return false
+ if op == 0x2f:
+  width = f3; amo = (w >> 27) & 31; rs2 = (w >> 20) & 31
+  if width != 2 && width != 3: return false
+  if amo == 2: return rs2 == 0
+  return amo in 0,1,3,4,8,12,16,20,24,28
+ if op == 0x07 || op == 0x27:
+  r = if op == 0x07: (w >> 7) & 31 else: (w >> 20) & 31
+  return f3 in 2,3 && !_rv_fp_cs(r)
+ if op == 0x53:
+  rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
+  if f7 in 0x00,0x01,0x04,0x05,0x08,0x09,0x0c,0x0d: return (f3 <= 4 || f3 == 7) && !_rv_fp_cs(rd) && !_rv_fp_cs(rs1) && !_rv_fp_cs(rs2)
+  if f7 in 0x10,0x11: return f3 <= 2 && !_rv_fp_cs(rd) && !_rv_fp_cs(rs1) && !_rv_fp_cs(rs2)
+  if f7 in 0x14,0x15: return f3 <= 1 && !_rv_fp_cs(rd) && !_rv_fp_cs(rs1) && !_rv_fp_cs(rs2)
+  if f7 in 0x20,0x21: return (f3 <= 4 || f3 == 7) && rs2 == (if f7 == 0x20: 1 else: 0) && !_rv_fp_cs(rd) && !_rv_fp_cs(rs1)
+  if f7 in 0x2c,0x2d: return (f3 <= 4 || f3 == 7) && rs2 == 0 && !_rv_fp_cs(rd) && !_rv_fp_cs(rs1)
+  if f7 in 0x50,0x51: return f3 <= 2 && !_rv_fp_cs(rs1) && !_rv_fp_cs(rs2)
+  if f7 in 0x60,0x61: return (f3 <= 4 || f3 == 7) && rs2 <= 3 && !_rv_fp_cs(rs1)
+  if f7 in 0x68,0x69: return (f3 <= 4 || f3 == 7) && rs2 <= 3 && !_rv_fp_cs(rd)
+  if f7 in 0x70,0x71: return f3 <= 1 && rs2 == 0 && !_rv_fp_cs(rs1)
+  if f7 in 0x78,0x79: return f3 == 0 && rs2 == 0 && !_rv_fp_cs(rd)
+  return false
+ if op == 0x0f: return f3 == 0 && (w & 0x000fffff) == 0x0000000f
+ if op == 0x73: return w == 0x00000073 || w == 0x00100073 || w == 0x10500073
+ false
+
+_bimm(w uint) int:
+ v = (((w >> 31) & 1) << 12) | (((w >> 7) & 1) << 11) | (((w >> 25) & 63) << 5) | (((w >> 8) & 15) << 1)
+ _sext(v, 13)
+
+_jimm(w uint) int:
+ v = (((w >> 31) & 1) << 20) | (((w >> 12) & 255) << 12) | (((w >> 20) & 1) << 11) | (((w >> 21) & 1023) << 1)
+ _sext(v, 21)
+
+_rv_jalr_target(p const *byte, off, pc, va uint) (bool, int):
+ w = _u32(p, off + pc * 4)
+ if (w & 0x707f) != 0x67 || (((w >> 7) & 31) != 0 && ((w >> 7) & 31) != 1): return (false, 0)
+ rs1 = (w >> 15) & 31
+ if rs1 == 0: return (true, _sext(w >> 20, 12))
+ if pc == 0: return (false, 0)
+ prev = _u32(p, off + (pc - 1) * 4)
+ rd = (prev >> 7) & 31
+ if (prev & 0x7f) != 0x17 || rd == 0 || rs1 != rd: return (false, 0)
+ imm = _sext(prev & 0xfffff000, 32) + _sext(w >> 20, 12)
+ (true, ((va + (pc - 1) * 4) as int) + imm)
+
+_rv_auipc_addi_target(p const *byte, off, pc, va uint) (bool, int):
+ up = _u32(p, off + pc * 4); add = _u32(p, off + (pc + 1) * 4)
+ rd = (up >> 7) & 31
+ if (up & 0x7f) != 0x17 || rd == 0 || (add & 0x707f) != 0x13 || ((add >> 7) & 31) != rd || ((add >> 15) & 31) != rd: return (false, 0)
+ imm = _sext(up & 0xfffff000, 32) + _sext(add >> 20, 12)
+ (true, ((va + pc * 4) as int) + imm)
+
+struct _RvSt:
+ pc uint
+ ra_pc uint
+ sp, fp, t6 int
+ ra_ok, fp_ok, t6_ok bool
+ sv, dirty uint
+ slots int[13]
+ addr_valid uint
+ addr_off int[32]
+ addr_uncertain bool
+
+_rv_cs_idx(r uint) uint:
+ if r == 1: 0
+ elif r == 8: 1
+ elif r == 9: 2
+ elif r >= 18 && r <= 27: r - 15
+ else: 32
+
+_rv_rd(w uint) uint:
+ op = w & 0x7f
+ if op in 0x13,0x17,0x1b,0x2f,0x33,0x37,0x3b,0x03,0x67,0x6f: return (w >> 7) & 31
+ if op == 0x53 && (w >> 25) in 0x60,0x61,0x70,0x71: return (w >> 7) & 31
+ 32
+
+_rv_write(st *_RvSt, rd uint):
+ if rd == 0: return
+ idx = _rv_cs_idx(rd)
+ if idx < 13 && (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
+ if rd == 1: st.ra_ok = false
+ if rd == 8: st.fp_ok = false
+ if rd == 31: st.t6_ok = false
+
+_rv_addr(st *_RvSt, r uint) (bool, int):
+ if r == 2: return (true, st.sp)
+ if r == 8 && st.fp_ok: return (true, st.fp)
+ if r == 31 && st.t6_ok: return (true, st.t6)
+ if (st.addr_valid & (1 << r)) != 0: return (true, st.addr_off[r])
+ (false, 0)
+
+_rv_call(st *_RvSt): st.addr_valid &= ~0xf003fce2
+
+_rv_save(st *_RvSt, idx uint, addr int) bool:
+ bit = 1 << idx
+ if st.sp >= 0 || (st.sv & bit) != 0 || (st.dirty & bit) != 0 || addr >= 0 || addr < st.sp || addr + 8 > 0: return false
+ for i..13:
+  if (st.sv & (1 << i)) != 0 && st.slots[i] == addr: return false
+ st.slots[idx] = addr; st.sv |= bit; true
+
+_rv_restore(st *_RvSt, idx uint, addr int):
+ bit = 1 << idx
+ if (st.sv & bit) != 0 && st.slots[idx] == addr:
+  st.sv &= ~bit; st.dirty &= ~bit
+  if idx == 0: st.ra_ok = false
+  if idx == 1: st.fp_ok = false
+ elif (st.sv & bit) == 0: st.dirty |= bit
+
+_rv_check_ret(st *_RvSt) (bool, str):
+ if st.sp != 0: return (false, "unbalanced RV64 stack pointer at return")
+ if st.sv != 0: return (false, "unrestored RV64 callee-saved register at return")
+ if st.dirty != 0: return (false, "clobbered unsaved RV64 callee-saved register at return")
+ (true, "")
+
+_rv_bget(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0
+
+/// Checks reachable RV64 paths for aligned calls and balanced saved-register frames.
+_verify_frames(p const *byte, off, size, va uint, fns, is_fn *Vec<uint>) McVerifyRes uses alloc mem:
+ n = size / 4
+ vgen = vec.zeros<uint>(n); vsp = vec.zeros<int>(n); vfp = vec.zeros<int>(n); vt6 = vec.zeros<int>(n); vra = vec.zeros<uint>(n)
+ vflags = vec.zeros<byte>(n); vsv = vec.zeros<uint>(n); vdirty = vec.zeros<uint>(n)
+ vslots = vec.zeros<int>(n * 13); vaddr_valid = vec.zeros<uint>(n); vaddr_off = vec.zeros<int>(n * 32); vuncertain = vec.zeros<byte>(n); wl = vec.with_cap<_RvSt>(64)
+ for fi..fns.len:
+  entry = fns[fi]; gen = fi + 1
+  wl.clear(); wl.push(_RvSt{pc=entry sp=0})
+  while wl.len > 0:
+   st = wl[wl.len - 1]; wl.len--
+   pc = st.pc
+   while pc < n:
+    if pc != entry && _rv_bget(is_fn, pc):
+     ok, msg = _rv_check_ret(&st)
+     if !ok: return _fail("unrestored RV64 frame before next function", off + pc * 4)
+     break
+    if vgen[pc] == gen:
+     state_flags = (if st.ra_ok: 1 else: 0) | (if st.fp_ok: 2 else: 0) | (if st.t6_ok: 4 else: 0)
+     if vsp[pc] != st.sp: return _fail("inconsistent RV64 stack offset at control-flow merge", off + pc * 4)
+     if (vflags[pc] & 6) != (state_flags & 6): return _fail("inconsistent RV64 frame-base validity at control-flow merge", off + pc * 4)
+     if (state_flags & 2) != 0 && vfp[pc] != st.fp: return _fail("inconsistent RV64 frame pointer at control-flow merge", off + pc * 4)
+     if (state_flags & 4) != 0 && vt6[pc] != st.t6: return _fail("inconsistent RV64 temporary frame base at control-flow merge", off + pc * 4)
+     if vsv[pc] != st.sv: return _fail("inconsistent RV64 saved-register slots at control-flow merge", off + pc * 4)
+     if vdirty[pc] != st.dirty: return _fail("inconsistent RV64 callee-saved writes at control-flow merge", off + pc * 4)
+     same = true
+     for i..13:
+      if (st.sv & (1 << i)) != 0 && vslots[pc * 13 + i] != st.slots[i] { same = false; break }
+     if !same: return _fail("inconsistent RV64 frame state at control-flow merge", off + pc * 4)
+     alias_changed = vaddr_valid[pc] != st.addr_valid || (vuncertain[pc] != 0 && !st.addr_uncertain)
+     if alias_changed { st.addr_valid = 0; st.addr_uncertain = true; vaddr_valid[pc] = 0; vuncertain[pc] = 1 }
+     if st.addr_uncertain: vuncertain[pc] = 1
+     if !alias_changed && vaddr_valid[pc] == st.addr_valid:
+      for r..32:
+       if (st.addr_valid & (1 << r)) != 0 && vaddr_off[pc * 32 + r] != st.addr_off[r] { st.addr_valid = 0; st.addr_uncertain = true; vaddr_valid[pc] = 0; vuncertain[pc] = 1; alias_changed = true; break }
+     ra_same = ((vflags[pc] & 1) != 0) == st.ra_ok && (!st.ra_ok || vra[pc] == st.ra_pc)
+     if ra_same && !alias_changed: break
+     // A join can follow different calls. Their RA values differ, but frame state is unchanged.
+     st.ra_ok = false; st.ra_pc = 0; vflags[pc] &= ~1; vra[pc] = 0
+    vgen[pc] = gen; vsp[pc] = st.sp; vfp[pc] = st.fp; vt6[pc] = st.t6; vra[pc] = if st.ra_ok: st.ra_pc else: 0
+    vflags[pc] = (if st.ra_ok: 1 else: 0) | (if st.fp_ok: 2 else: 0) | (if st.t6_ok: 4 else: 0); vsv[pc] = st.sv; vdirty[pc] = st.dirty; vaddr_valid[pc] = st.addr_valid; vuncertain[pc] = st.addr_uncertain as byte
+    for i..13: vslots[pc * 13 + i] = st.slots[i]
+    for r..32: vaddr_off[pc * 32 + r] = st.addr_off[r]
+    w = _u32(p, off + pc * 4); op = w & 0x7f
+    if op == 0x63:
+     t = ((pc * 4) as int) + _bimm(w)
+     nx = st; nx.pc = (t as uint) / 4; wl.push(nx)
+     pc++; st.pc = pc; continue
+    if op == 0x6f:
+     rd = (w >> 7) & 31
+     if rd != 0:
+      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at call", off + pc * 4)
+      if rd == 1 { _rv_write(&st, rd); _rv_call(&st); st.ra_ok = true; st.ra_pc = pc + 1 }
+      st.t6_ok = false; pc++; st.pc = pc; continue
+     t = ((pc * 4) as int) + _jimm(w); tu = (t as uint) / 4
+     if tu != entry && _rv_bget(is_fn, tu):
+      ok, msg = _rv_check_ret(&st)
+      if !ok: return _fail("unrestored RV64 frame at tail call", off + pc * 4)
+      break
+     pc = tu; st.pc = pc; continue
+    if op == 0x67:
+     rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; imm = _sext(w >> 20, 12)
+     if rd == 0 && rs1 == 1 && imm == 0:
+      ok, msg = _rv_check_ret(&st)
+      if !ok: return _fail(msg, off + pc * 4)
+      break
+     has_target, direct_target = _rv_jalr_target(p, off, pc, va)
+     if has_target && (direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0): return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
+     if rd != 0:
+      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at indirect call", off + pc * 4)
+      if rd == 1 { _rv_write(&st, rd); _rv_call(&st); st.ra_ok = true; st.ra_pc = pc + 1 }
+      st.t6_ok = false; pc++; st.pc = pc; continue
+     if has_target:
+      if direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0: return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
+      tu = ((direct_target as uint) - va) / 4
+      if _rv_bget(is_fn, tu):
+       ok, msg = _rv_check_ret(&st)
+       if !ok: return _fail("unrestored RV64 frame at direct tail call", off + pc * 4)
+       break
+      pc = tu; st.pc = pc; continue
+     ok, msg = _rv_check_ret(&st)
+     if !ok: return _fail("unrestored RV64 frame at indirect tail call", off + pc * 4)
+     break
+    if op == 0x73 && w == 0x00100073: break
+    if op == 0x73 && w == 0x00000073 && (st.sp & 15) != 0: return _fail("misaligned RV64 stack at syscall", off + pc * 4)
+    if op == 0x13 && ((w >> 12) & 7) == 0:
+     rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; imm = _sext(w >> 20, 12)
+     known, base = _rv_addr(&st, rs1)
+     if rd == 2:
+      if !known: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
+      st.sp = base + imm
+      if (st.sp & 15) != 0: return _fail("misaligned RV64 stack pointer", off + pc * 4)
+     elif rd == 8 || rd == 31:
+      _rv_write(&st, rd)
+      if rd == 8 { st.fp_ok = known; if known: st.fp = base + imm }
+      else { st.t6_ok = known; if known: st.t6 = base + imm }
+     else:
+      _rv_write(&st, rd)
+      if rd != 0 && known { st.addr_valid |= 1 << rd; st.addr_off[rd] = base + imm }
+      elif rd != 0: st.addr_valid &= ~(1 << rd)
+     pc++; st.pc = pc; continue
+    if op == 0x33 && ((w >> 12) & 7) == 0 && (w >> 25) == 0x20 && ((w >> 7) & 31) == 2 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31:
+     if pc < 2 || pc + 1 >= n: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
+     up = _u32(p, off + (pc - 2) * 4); lo = _u32(p, off + (pc - 1) * 4); nx = _u32(p, off + (pc + 1) * 4)
+     if (up & 0x7f) != 0x37 || ((up >> 7) & 31) != 31 || (lo & 0x707f) != 0x1b || ((lo >> 7) & 31) != 31 || ((lo >> 15) & 31) != 31 || (nx & 0x7f) != 0x33 || (nx >> 25) != 0 || ((nx >> 12) & 7) != 0 || ((nx >> 7) & 31) != 31 || ((nx >> 15) & 31) != 2 || ((nx >> 20) & 31) != 31:
+      return _fail("invalid wide RV64 frame prologue", off + pc * 4)
+     frame = _sext(up & 0xfffff000, 32) + _sext(lo >> 20, 12)
+     if frame <= 2032 || (frame & 15) != 0: return _fail("invalid wide RV64 frame size", off + pc * 4)
+     st.sp -= frame; st.t6 = st.sp + frame; st.t6_ok = true
+     pc++; st.pc = pc; continue
+    if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 31 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31 && st.t6_ok:
+     pc++; st.pc = pc; continue
+    if op == 0x23:
+     f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
+     imm = _sext(((w >> 25) << 5) | ((w >> 7) & 31), 12)
+     known, base = _rv_addr(&st, rs1)
+     if known:
+      addr = base + imm; width = 1 << f3; idx = _rv_cs_idx(rs2)
+      if addr < st.sp || addr + width > 0: return _fail("RV64 store outside allocated stack frame", off + pc * 4)
+      for i..13:
+       if (st.sv & (1 << i)) != 0 && addr < st.slots[i] + 8 && st.slots[i] < addr + width:
+        return _fail("RV64 store overwrites a saved register", off + pc * 4)
+      if f3 == 3 && idx < 13 && (st.sv & (1 << idx)) == 0 && (st.dirty & (1 << idx)) == 0:
+       if !_rv_save(&st, idx, addr): return _fail("invalid RV64 callee-save slot", off + pc * 4)
+     elif st.addr_uncertain && st.sv != 0:
+      return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
+     pc++; st.pc = pc; continue
+    if op == 0x03:
+     f3 = (w >> 12) & 7; rd = (w >> 7) & 31; rs1 = (w >> 15) & 31
+     imm = _sext(w >> 20, 12)
+     known, base = _rv_addr(&st, rs1)
+     idx = _rv_cs_idx(rd)
+     if rd == 2: return _fail("untracked RV64 stack pointer load", off + pc * 4)
+     if idx < 13:
+      if f3 == 3 && known: _rv_restore(&st, idx, base + imm)
+      elif (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
+     if rd == 8: st.fp_ok = false
+     if rd == 31: st.t6_ok = false
+     if rd != 0: st.addr_valid &= ~(1 << rd)
+     pc++; st.pc = pc; continue
+    rd = _rv_rd(w)
+    if rd < 32:
+     if rd == 2: return _fail("untracked RV64 stack pointer write", off + pc * 4)
+     _rv_write(&st, rd)
+     st.addr_valid &= ~(1 << rd)
+    pc++; st.pc = pc
+   if pc >= n: return _fail("RV64 function falls through .text", off + size - 4)
+ McVerifyRes{ok=true}
+
+_verify_text(p const *byte, off, size, va, entry uint) McVerifyRes uses alloc mem:
+ n = size / 4
+ if n == 0 || entry >= n: return _fail("invalid RV64 .text entry", off)
+ branches = vec.with_cap<_RvBr>(256); syscalls = 0; indirect_calls = 0
+ is_fn = vec.zeros<uint>((n + 63) / 64); fns = vec.with_cap<uint>(128)
+ fns.push(entry); is_fn[entry >> 6] |= 1 << (entry & 63)
+ for i..n:
+  w = _u32(p, off + i * 4)
+  if !_valid(w): return _fail("illegal or unsupported RV64 instruction encoding", off + i * 4)
+  op = w & 0x7f; rd = (w >> 7) & 31
+  if op == 0x63 || op == 0x6f:
+   d = if op == 0x63: _bimm(w) else: _jimm(w)
+   t = ((i * 4) as int) + d
+   if t < 0 || (t as uint) >= size || ((t as uint) & 3) != 0: return _fail("RV64 direct branch target out of bounds", off + i * 4)
+   br = _RvBr{site=i target=(t as uint) / 4 call=op == 0x6f && rd == 1}
+   branches.push(br)
+   if br.call && (is_fn[br.target >> 6] & (1 << (br.target & 63))) == 0 { is_fn[br.target >> 6] |= 1 << (br.target & 63); fns.push(br.target) }
+  elif op == 0x73 && w == 0x00000073: syscalls++
+  if op == 0x17 && i + 1 < n:
+   has_target, t = _rv_jalr_target(p, off, i + 1, va)
+   if has_target:
+    if t < (va as int) || (t as uint) - va >= size || (((t as uint) - va) & 3) != 0: return _fail("RV64 direct JALR target out of bounds", off + i * 4)
+    nx = _u32(p, off + (i + 1) * 4)
+    if ((nx >> 7) & 31) == 1:
+     ti = ((t as uint) - va) / 4
+     if (is_fn[ti >> 6] & (1 << (ti & 63))) == 0 { is_fn[ti >> 6] |= 1 << (ti & 63); fns.push(ti) }
+   has_ptr, ptr = _rv_auipc_addi_target(p, off, i, va)
+   if has_ptr && ptr >= (va as int) && (ptr as uint) - va < size && (((ptr as uint) - va) & 3) == 0:
+    ti = ((ptr as uint) - va) / 4
+    if (is_fn[ti >> 6] & (1 << (ti & 63))) == 0 { is_fn[ti >> 6] |= 1 << (ti & 63); fns.push(ti) }
+  if op == 0x67:
+   has_target, direct_target = _rv_jalr_target(p, off, i, va)
+   if has_target && (direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0): return _fail("RV64 direct JALR target out of bounds", off + i * 4)
+   rs1 = (w >> 15) & 31; imm = _sext(w >> 20, 12)
+   if !has_target && (rd == 1 || (rd == 0 && !(rs1 == 1 && imm == 0))): indirect_calls++
+ fr = _verify_frames(p, off, size, va, &fns, &is_fn)
+ if !fr.ok: return fr
+ McVerifyRes{ok=true fns=fns.len insns=n branches=branches.len indirect_calls=indirect_calls syscalls=syscalls}
+
+/// Independently checks an RV64 little-endian ELF64 artifact.
+verify_elf64(data str) McVerifyRes uses alloc mem:
+ if data.len < 64: return _fail("ELF64 image truncated", 0)
+ p = data.ptr
+ trust:
+  if p[0] != 0x7f || p[1] != 'E' || p[2] != 'L' || p[3] != 'F': return _fail("invalid ELF magic", 0)
+  if p[4] != 2 || p[5] != 1: return _fail("ELF is not 64-bit little-endian", 4)
+ if _u16(p, 16) != 2 && _u16(p, 16) != 3: return _fail("ELF is not an executable image", 16)
+ if _u16(p, 18) != 243: return _fail("ELF e_machine is not EM_RISCV", 18)
+ entry_va = _u64(p, 24); shoff = _u64(p, 40); shent = _u16(p, 58); shnum = _u16(p, 60); shstr = _u16(p, 62)
+ if shent < 64 || shnum == 0 || shstr >= shnum || shoff > data.len || shnum * shent > data.len - shoff: return _fail("invalid ELF64 section header table", shoff)
+ phoff = _u64(p, 32); phent = _u16(p, 54); phnum = _u16(p, 56)
+ if phent < 56 || phnum == 0 || phoff > data.len || phnum * phent > data.len - phoff: return _fail("invalid ELF64 program header table", phoff)
+ shs = shoff + shstr * shent; names = _u64(p, shs + 24); names_sz = _u64(p, shs + 32)
+ if names > data.len || names_sz > data.len - names: return _fail("ELF64 section names out of bounds", names)
+ text_off = 0; text_sz = 0; text_va = 0; text_seen = false
+ for i..shnum:
+  sh = shoff + i * shent; nm = _u32(p, sh)
+  if nm < names_sz && _eq_cstr(p, names + nm, names_sz - nm, ".text"):
+   if text_seen: return _fail("duplicate ELF64 .text section", sh)
+   if (_u64(p, sh + 8) & 6) != 6: return _fail("ELF64 .text missing ALLOC|EXEC flags", sh)
+   text_va = _u64(p, sh + 16); text_off = _u64(p, sh + 24); text_sz = _u64(p, sh + 32); text_seen = true
+ if text_sz == 0 || (text_sz & 3) != 0 || text_off > data.len || text_sz > data.len - text_off: return _fail("invalid or missing ELF64 .text section", text_off)
+ load_text = false
+ for i..phnum:
+  ph = phoff + i * phent
+  if _u32(p, ph) != 1 || (_u32(p, ph + 4) & 1) == 0: continue
+  po = _u64(p, ph + 8); pv = _u64(p, ph + 16); psz = _u64(p, ph + 32); msz = _u64(p, ph + 40)
+  if po > data.len || psz > data.len - po || psz > msz: return _fail("invalid ELF64 executable load segment", ph)
+  if text_off >= po && text_off - po <= psz && text_sz <= psz - (text_off - po) && text_off - po <= 0xffffffffffffffff - pv && pv + (text_off - po) == text_va:
+   load_text = true
+ if !load_text: return _fail("ELF64 .text is not in an executable PT_LOAD segment", text_off)
+ if entry_va < text_va || entry_va - text_va >= text_sz || ((entry_va - text_va) & 3) != 0: return _fail("ELF64 entry point outside .text", 24)
+ _verify_text(p, text_off, text_sz, text_va, (entry_va - text_va) / 4)

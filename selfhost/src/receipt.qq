@@ -1,14 +1,16 @@
-/// Post-codegen verification dispatch (AArch64, x86-64, Wasm) and canonical JSON verification receipts.
-import ast.*; import cli_aux.*; import pool.*; import verify_mc_a64: McVerifyRes
+/// Post-codegen verification dispatch (AArch64, x86-64, RV64, RV32, Wasm) and canonical JSON verification receipts.
+import ast.*; import cli_aux.*; import pool.*; import verify_mc_a64: McVerifyRes; import verify_mc_rv64; import verify_mc_rv32
 
 _is_a64(t str) bool: t in "aarch64","arm64","macho","fast"
 _is_x64_lin(t str) bool: t in "x86_64-linux","x64-linux"
 _is_x64_win(t str) bool: t in "x86_64-windows","x64-windows","pe"
 _is_wasm(t str) bool: t in "wasm32","wasm"
 _is_web(t str) bool: t in "web","wasm-web"
+_is_rv64_linux(t str) bool: t in "riscv64-linux","rv64-linux"
+_is_rv32_raw(t str) bool: t in "riscv32-raw","rv32-raw"
 
 can_verify(t str) bool:
- _is_a64(t) || t == "aarch64-linux" || _is_x64_lin(t) || _is_x64_win(t) || _is_wasm(t) || _is_web(t)
+ _is_a64(t) || t == "aarch64-linux" || _is_x64_lin(t) || _is_x64_win(t) || _is_wasm(t) || _is_web(t) || _is_rv64_linux(t) || _is_rv32_raw(t)
 
 canon_target(t str) str:
  if _is_a64(t): "aarch64"
@@ -16,6 +18,8 @@ canon_target(t str) str:
  elif _is_x64_win(t): "x86_64-windows"
  elif _is_wasm(t): "wasm32"
  elif _is_web(t): "web"
+ elif _is_rv64_linux(t): "riscv64-linux"
+ elif _is_rv32_raw(t): "riscv32-raw"
  else: t
 
 // --- Independent WebAssembly binary header/section structural verifier ---
@@ -88,11 +92,13 @@ verify_wasm(data str) McVerifyRes uses mem:
  if fn_cnt != code_fns: return McVerifyRes{ok=false err="wasm function/code section count mismatch" err_off=pos}
  McVerifyRes{ok=true fns=code_fns insns=code_bytes syscalls=imps}
 
-verify_bytes(tgt, data str) McVerifyRes uses alloc mem:
+verify_bytes(tgt, data str, code_len uint=0) McVerifyRes uses alloc mem:
  if _is_a64(tgt): verify_mc_a64.verify_macho(data)
  elif tgt == "aarch64-linux": verify_mc_a64.verify_elf64(data)
  elif _is_x64_lin(tgt): verify_mc_x64.verify_elf64(data)
  elif _is_x64_win(tgt): verify_mc_x64.verify_pe(data)
+ elif _is_rv64_linux(tgt): verify_mc_rv64.verify_elf64(data)
+ elif _is_rv32_raw(tgt): verify_mc_rv32.verify_raw(data, code_len)
  elif _is_wasm(tgt) || _is_web(tgt): verify_wasm(data)
  else: McVerifyRes{ok=false err="unsupported verify-output target" err_off=0}
 
@@ -193,10 +199,10 @@ write_receipt(sp *Pool, sm *tys.Sema, files *Vec<str>, tgt str, release, verifie
  if rpath == "-" { io.print(jb.as_str()); return true }
  write_file_out(rpath, jb.as_str(), false)
 
-_finish_direct(sp *Pool, sm *tys.Sema, files *Vec<str>, tgt str, release, verify_out bool, rpath, out str, em_ok bool, em_err str, b const *Buf, exe bool) int uses io alloc mem:
+_finish_direct(sp *Pool, sm *tys.Sema, files *Vec<str>, tgt str, release, verify_out bool, rpath, out str, em_ok bool, em_err str, b const *Buf, exe bool, code_len uint=0) int uses io alloc mem:
  if !em_ok { io.eprint("qq: "); io.eprintln(em_err); return 1 }
  vres = McVerifyRes{}
- if verify_out { vres = verify_bytes(tgt, b.as_str()); if !vres.ok { print_verify_err(vres); return 1 } }
+ if verify_out { vres = verify_bytes(tgt, b.as_str(), code_len); if !vres.ok { print_verify_err(vres); return 1 } }
  if !write_buf_out(out, true, "", b, exe): return 1
  if rpath.len > 0 && !write_receipt(sp, sm, files, tgt, release, verify_out, vres, b.as_str(), rpath): return 1
  0
@@ -222,6 +228,12 @@ build_direct(sp *Pool, sm *tys.Sema, files_sl const []str, tgt str, release, unc
   if !ok: return 1
   if rpath.len > 0 && !write_receipt(sp, sm, &files, tgt, release, verify_out, vres, r.data.as_str(), rpath): return 1
   return 0
+ if _is_rv64_linux(tgt):
+  use r = rv64_gen.emit_linux_ex(sm, sm.main_fn, release, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.data, true)
+ if _is_rv32_raw(tgt):
+  use r = rv32_gen.emit_raw_ex(sm, sm.main_fn, release, unchecked)
+  return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, r.ok, r.err, &r.data, false, r.code_len)
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, sm.main_fn, release, false, unchecked)
   return _finish_direct(sp, sm, &files, tgt, release, verify_out, rpath, out, b.len > 0, "aarch64: frame/branch out of range", &b, true)

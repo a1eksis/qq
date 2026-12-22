@@ -1,4 +1,4 @@
-/// Structural equality eligibility and backend-independent helper lowering for value structs and fixed-size arrays.
+/// Structural equality eligibility and typed helper lowering for records, arrays and optional payloads.
 
 import ast.*; import tys.*
 
@@ -23,7 +23,7 @@ _supports_ty(sm *Sema, ty, depth uint) bool uses alloc mem:
  if k in K_BOOL, K_INT, K_FLOAT, K_PTR, K_FNPTR, K_STR, K_BYTES: return true
  if k == K_SLICE: return t.a == T_U8
  if k == K_ENUM: return !sm.enums[t.a].is_tagged
- if k == K_ARRAY: return _supports_ty(sm, t.a, depth + 1)
+ if k in K_ARRAY, K_OPT: return _supports_ty(sm, t.a, depth + 1)
  if k == K_STRUCT:
   sid = t.a; si = sm.structs[sid]
   if !si.is_mono && sm.vec_buf_elem(ty) == T_U8: return false
@@ -38,6 +38,50 @@ _supports_ty(sm *Sema, ty, depth uint) bool uses alloc mem:
 
 pkg supports(sm *Sema, ty uint) bool uses alloc mem:
  ty != NO && ty < sm.tys.len && (sm.tys[ty].kind in K_STRUCT, K_ARRAY) && _supports_ty(sm, ty, 0)
+
+pkg presence(ctx const *Ctx, l, r uint) bool: ctx.exprs[l].kind == EK_NONE || ctx.exprs[r].kind == EK_NONE
+
+_tail(ctx const *Ctx, s, n, depth uint) bool:
+ if n == 0: return false
+ st = &ctx.stmts[ctx.ids[s+n-1]]
+ st.kind == SK_EXPR && contextual(ctx, st.a, depth+1)
+
+// Give untyped aggregate literals a peer even when every branch constructs one.
+pkg contextual(ctx const *Ctx, id uint, depth uint=0) bool:
+ if depth > 32: return false
+ e = &ctx.exprs[id]
+ if e.kind == EK_IF:
+  d = &ctx.ifs[e.a]
+  if !_tail(ctx, d.th_s, d.th_n, depth) || !_tail(ctx, d.eb_s, d.eb_n, depth): return false
+  for i..d.el_n:
+   arm = &ctx.elifs[d.el_s+i]
+   if !_tail(ctx, arm.b_s, arm.b_n, depth): return false
+  return true
+ if e.kind == EK_MATCH:
+  for i..e.c:
+   arm = &ctx.arms[e.b+i]
+   if !_tail(ctx, arm.b_s, arm.b_n, depth): return false
+  return e.c != 0
+ if e.kind == EK_TRUST: return _tail(ctx, e.a, e.b, depth)
+ e.kind == EK_ARRAY || (e.kind == EK_STRUCT && e.a == NO)
+
+// Equality can supply one present layer, even if the payload is itself optional.
+_opt_eq_ty(sm *Sema, lt, rt uint) uint:
+ if sm.is_opt(lt) && (lt == rt || sm.unwrap_opt(lt) == rt): lt
+ elif sm.is_opt(rt) && sm.unwrap_opt(rt) == lt: rt
+ else: NO
+
+pkg check_optional(sm *Sema, e Expr, lt, rt uint) uses alloc mem io:
+ literal = presence(sm.ctx, e.b, e.c)
+ msg =
+  if literal && lt != rt: "'none' requires an optional operand"
+  elif !(e.a in BO_EQ, BO_NE): "optionals support only '==' and '!='"
+  elif literal: return
+  else:
+   ty = _opt_eq_ty(sm, lt, rt)
+   if _supports_ty(sm, ty, 0): return
+   "optional equality requires the same comparable type or its exact payload, use '== none' or '!= none' for presence"
+ err_code(sm.ctx, "E116", e.file, e.line, e.col, msg)
 
 _push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
  id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
@@ -55,16 +99,21 @@ _s_ret_bool(sm *Sema, v bool) uint uses alloc:
  be = sm.add_typed_expr(Expr{kind=EK_BOOL flag=v}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO})
  _push_s(sm, Stmt{kind=SK_RETURN a=be}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
 
-_s_if_ret_false(sm *Sema, cond uint) uint uses alloc:
- use th = vec.with_cap<uint>(1); th.push(_s_ret_bool(sm, false))
- bs = ast.push_ids(sm.ctx, &th)
+_s_if(sm *Sema, cond, first uint, second uint=NO, bind str="", lid uint=NO, ty uint=T_VOID) uint uses alloc:
+ bs = sm.ctx.ids.len
+ sm.ctx.ids.push(first)
+ if second != NO: sm.ctx.ids.push(second)
  ifid = sm.ctx.ifs.len
- sm.ctx.ifs.push(IfData{=cond th_s=bs th_n=1})
- sm.if_var.push(NO); sm.if_ty.push(T_VOID)
+ sm.ctx.ifs.push(IfData{=cond =bind has_bind=lid!=NO th_s=bs th_n=sm.ctx.ids.len-bs})
+ sm.if_var.push(lid); sm.if_ty.push(ty)
  _push_s(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
 
+_s_if_ret_false(sm *Sema, cond uint) uint uses alloc:
+ no = _s_ret_bool(sm, false)
+ _s_if(sm, cond, no)
+
 _neq_expr(sm *Sema, helpers *map.U64Map, a, b, ty uint) uint uses alloc mem:
- if sm.tys[ty].kind in K_STRUCT, K_ARRAY:
+ if sm.tys[ty].kind in K_STRUCT, K_ARRAY, K_OPT:
   cfid = _ensure_helper(sm, helpers, ty)
   cal = sm.add_typed_expr(Expr{kind=EK_IDENT s=sm.fns[cfid].name}, ExprInfo{ty=T_BOOL rk=RK_FN r1=cfid iface_impl=NO})
   d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=a}); sm.ctx.cargs.push(CallArg{val=b})
@@ -87,6 +136,19 @@ _ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
  use body = vec.new<uint>()
  t = sm.tys[ty]
  if sm.ty_size(ty) == 0:
+  body.push(_s_ret_bool(sm, true))
+ elif t.kind == K_OPT:
+  // Ordinary call coercion supplies a present layer for a plain payload.
+  sm.fns[fid].nlocals = 4
+  x = _e_loc(sm, 2, t.a, "x"); y = _e_loc(sm, 3, t.a, "y")
+  neq = _neq_expr(sm, helpers, x, y, t.a)
+  diff = _s_if_ret_false(sm, neq)
+  b = _e_loc(sm, 1, ty, "b"); yes = _s_ret_bool(sm, true)
+  both = _s_if(sm, b, diff, yes, "y", 3, t.a)
+  a = _e_loc(sm, 0, ty, "a"); no = _s_ret_bool(sm, false)
+  body.push(_s_if(sm, a, both, no, "x", 2, t.a))
+  other = _e_loc(sm, 1, ty, "b")
+  body.push(_s_if_ret_false(sm, other))
   body.push(_s_ret_bool(sm, true))
  elif t.kind == K_STRUCT:
   sid = t.a; si = sm.structs[sid]
@@ -133,10 +195,11 @@ pkg materialize(sm *Sema) uses alloc mem:
   if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL: continue
   if e.b >= sm.einfo.len || e.c >= sm.einfo.len: continue
   lt = sm.einfo[e.b].ty; rt = sm.einfo[e.c].ty
-  if lt == NO || lt != rt || lt >= sm.tys.len: continue
-  k = sm.tys[lt].kind
-  if k != K_STRUCT && k != K_ARRAY: continue
-  fid = _ensure_helper(sm, &helpers, lt)
+  if lt >= sm.tys.len || rt >= sm.tys.len: continue
+  ty = if lt == rt: lt else: _opt_eq_ty(sm, lt, rt)
+  if ty == NO || !(sm.tys[ty].kind in K_STRUCT, K_ARRAY, K_OPT): continue
+  if sm.is_opt(ty) && presence(sm.ctx, e.b, e.c): continue
+  fid = _ensure_helper(sm, &helpers, ty)
   nm = sm.fns[fid].name
   cal = sm.add_typed_expr(Expr{kind=EK_IDENT s=nm file=e.file line=e.line col=e.col}, ExprInfo{ty=T_BOOL rk=RK_FN r1=fid iface_impl=NO})
   d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=e.b}); sm.ctx.cargs.push(CallArg{val=e.c})

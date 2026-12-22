@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from verify_rv64 import check_fp_rtz, check_sync_atomic, mutate_rv64
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Program with non-trivial frame, callee-saved regs across calls, proved bounds, and 0 trust blocks.
@@ -50,7 +52,8 @@ main() int uses io alloc mem:
  tgt = os.argv(1); path = os.argv(2)
  data = fs.read_all(path) !_ { io.eprintln("read error"); return 2 }
  defer: pkg_cache.free_str(data)
- r = receipt.verify_bytes(tgt, data)
+ code_len = if os.argc() > 3: str.parse_u64(os.argv(3)) !_ { io.eprintln("bad code length"); return 2 } else: 0
+ r = receipt.verify_bytes(tgt, data, code_len)
  if r.ok { io.println(f"OK fns={r.fns} insns={r.insns} br={r.branches}"); return 0 }
  receipt.print_verify_err(r)
  1
@@ -100,14 +103,63 @@ def parse_pe_text(data: bytes):
     raise AssertionError("PE .text not found")
 
 
-def run_probe(probe_exe: Path, tgt: str, data: bytes, td: Path, name: str, expect_sub: str):
+def run_probe(probe_exe: Path, tgt: str, data: bytes, td: Path, name: str, expect_sub: str | None, code_len: int | None = None):
     p = td / f"mut_{tgt}_{name}.bin"
     p.write_bytes(data)
-    r = subprocess.run([str(probe_exe), tgt, str(p)], capture_output=True, text=True)
+    cmd = [str(probe_exe), tgt, str(p)]
+    if code_len is not None:
+        cmd.append(str(code_len))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if expect_sub is None:
+        assert r.returncode == 0, f"[{tgt}:{name}] expected PASS, got {r.stderr.strip()}"
+        return r.stdout.strip()
     assert r.returncode != 0, f"[{tgt}:{name}] expected failure, got PASS: {r.stdout}"
     assert "error[verify-output]:" in r.stderr and "at offset 0x" in r.stderr, (tgt, name, r.stderr)
     assert expect_sub.lower() in r.stderr.lower(), f"[{tgt}:{name}] expected '{expect_sub}', got: {r.stderr.strip()}"
     return r.stderr.strip()
+
+
+def rv32_words(*words: int) -> bytes:
+    return struct.pack("<" + "I" * len(words), *words)
+
+
+def mutate_rv32(probe_exe: Path, raw: bytes, code_len: int, td: Path):
+    assert 0 < code_len <= len(raw) and code_len % 4 == 0
+    # A raw image carries no section table. The exact linker-provided prefix is code.
+    # An illegal word at the first rodata byte must stay outside the decode range.
+    assert code_len + 4 <= len(raw), "RV32 fixture needs appended rodata/global bytes"
+    data = bytearray(raw)
+    data[code_len:code_len + 4] = struct.pack("<I", 0x0000001B)
+    run_probe(probe_exe, "riscv32-raw", bytes(data), td, "rodata_is_not_code", None, code_len)
+
+    # Reject reserved encodings, including RV64 OP-IMM-32 and LD which share the base ISA.
+    for name, word in (("bad_slli", 0x02001093), ("rv64_addiw", 0x0000001B), ("rv64_ld", 0x00003003), ("rv32_amo", 0x00B5202F)):
+        run_probe(probe_exe, "riscv32-raw", struct.pack("<I", word), td, name, "illegal", 4)
+
+    # A JAL whose target is exactly the code/data boundary must be rejected.
+    run_probe(probe_exe, "riscv32-raw", struct.pack("<I", 0x0040006F), td, "oob_jal", "out of bounds", 4)
+
+    # Misaligned stack frames are rejected before a return can hide the invalid adjustment.
+    run_probe(probe_exe, "riscv32-raw", struct.pack("<I", 0xFE810113), td, "misaligned_sp", "misaligned", 4)
+    # Every integer callee-saved register must be tracked independently.
+    for reg in (1, 8, 9, *range(18, 28)):
+        word = (1 << 20) | (reg << 7) | 0x13  # addi sN, zero, 1
+        run_probe(probe_exe, "riscv32-raw", struct.pack("<II", word, 0x00008067), td,
+                  f"unsaved_s{reg}", "clobbered unsaved", 8)
+    # Static absolute JALR must not escape, and the cold-start SP exception is prefix-specific.
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0xFF010113, 0x100000E7, 0x00008067), td,
+              "absolute_jalr_oob", "JALR target out of bounds", 12)
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0xFF010113, 0x80100137, 0x01010113, 0x00008067), td,
+              "non_entry_lui_sp", "untracked RV32 stack pointer", 16)
+    # A save in a function with no allocated frame would overlap the caller's frame.
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0x00112023, 0x00008067), td,
+              "save_without_frame", "outside allocated stack frame", 8)
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0xFE012E23, 0x00008067), td,
+              "store_outside_frame", "outside allocated stack frame", 8)
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0xFF010113, 0x00112623, 0x00C10293, 0x0002A023, 0x00C12083, 0x01010113, 0x00008067), td,
+              "stack_alias_overwrite", "overwrites a saved register", 28)
+    run_probe(probe_exe, "riscv32-raw", rv32_words(0xFF010113, 0x00112623, 0x00C000EF, 0x0080006F, 0x00100073, 0x00008067), td,
+              "tail_root_skips_restore", "unrestored RV32 frame at tail call", 24)
 
 
 def mutate_a64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: Path):
@@ -299,11 +351,11 @@ def main():
         sh_src = ROOT / "selfhost/src"
         subprocess.run(
             [qq, "build", "--release", "-t", "native", "-O2", "-o", str(probe_exe),
-             str(probe_src), str(sh_src / "receipt.qq"), str(sh_src / "verify_mc_a64.qq"), str(sh_src / "verify_mc_x64.qq")],
+             str(probe_src), str(sh_src / "receipt.qq"), str(sh_src / "verify_mc_a64.qq"), str(sh_src / "verify_mc_x64.qq"), str(sh_src / "verify_mc_rv64.qq"), str(sh_src / "verify_mc_rv32.qq")],
             cwd=ROOT, env=env, check=True,
         )
 
-        # 2. Build real emitted binaries for all 5 verifiable targets and test adversarial mutations.
+        # 2. Build real emitted binaries for every verifiable target and test adversarial mutations.
         dir_a = td / "dir_alpha"
         dir_b = td / "dir_beta"
         dir_a.mkdir(); dir_b.mkdir()
@@ -311,12 +363,16 @@ def main():
         src_b = dir_b / "prog.qq"
         src_a.write_text(SAFE_PROG)
         src_b.write_text(SAFE_PROG)
+        src_rv32 = dir_a / "raw.qq"
+        src_rv32.write_text(SAFE_PROG[:SAFE_PROG.index("main()") ] + "main() int:\n driver(4) as int\n")
+        # Keep appended globals in the raw fixture without depending on a host I/O runtime.
+        src_rv32.write_text("g uint[2] = [7, 9]\n" + src_rv32.read_text().replace("driver(4) as int", "(driver(g[0]) + g[1]) as int"))
 
-        for tgt in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "wasm32"):
+        for tgt in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "riscv64-linux", "riscv32-raw", "wasm32"):
             out = td / f"prog_{tgt}"
             rcp = td / f"rcp_{tgt}.json"
             subprocess.run(
-                [qq, "build", "--release", "-t", tgt, "--verify-output", "--receipt", str(rcp), "-o", str(out), str(src_a)],
+                [qq, "build", "--release", "-t", tgt, "--verify-output", "--receipt", str(rcp), "-o", str(out), str(src_rv32 if tgt == "riscv32-raw" else src_a)],
                 env=env, check=True,
             )
             d = json.loads(rcp.read_text())
@@ -324,6 +380,8 @@ def main():
             assert d["bounds_proved"] >= 1, d
             assert d["reachable_trust_count"] == 0, d
             assert d["reachable_extern_count"] == 0, d
+            if tgt == "riscv64-linux":
+                assert d["verified_syscalls"] > 0, d
 
             raw = out.read_bytes()
             if tgt == "aarch64":
@@ -338,6 +396,11 @@ def main():
             elif tgt == "x86_64-windows":
                 foff, fsz = parse_pe_text(raw)
                 mutate_x64(probe_exe, tgt, raw, foff, fsz, td, is_pe=True)
+            elif tgt == "riscv64-linux":
+                foff, fsz = parse_elf64_text(raw)
+                mutate_rv64(probe_exe, raw, foff, fsz, td, run_probe)
+            elif tgt == "riscv32-raw":
+                mutate_rv32(probe_exe, raw, d["verified_instructions"] * 4, td)
             elif tgt == "wasm32":
                 run_probe(probe_exe, tgt, b"\x00bad" + raw[4:], td, "bad_magic", "magic")
                 run_probe(probe_exe, tgt, raw[:-5], td, "trunc_sec", "out of bounds")
@@ -375,6 +438,9 @@ def main():
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 5, 1, 3, 1, 1, 0x0b]), td, "local_eat_end", "valtype")
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 0x55, 0x0b]), td, "bad_valtype", "valtype")
             print(f"  PASS {tgt:15s}: verified + all adversarial mutations caught!")
+
+        check_fp_rtz(qq, env, td, check_receipt_schema, parse_elf64_text)
+        check_sync_atomic(qq, env, td, check_receipt_schema, parse_elf64_text, probe_exe, run_probe)
 
         # 3. Receipt determinism across two separate directories + zero absolute host path leaks + stdout `-`
         out_a = td / "det_a"; out_b = td / "det_b"

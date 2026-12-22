@@ -307,7 +307,7 @@ impl Checker<'_> {
         }
     }
 
-    fn lookup_const_mod(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<(usize, TyId, u64)>, ()> {
+    pub(super) fn lookup_const_mod(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<(usize, TyId, u64)>, ()> {
         if let Some(&(ct, raw, _)) = self.consts[mi].get(name) { return Ok(Some((mi, ct, raw))); }
         if let Some(tmi) = self.resolve_imported_mod(mi, name, span, report, Self::has_const)?
             && let Some(&(ct, raw, _)) = self.consts[tmi].get(name) { return Ok(Some((tmi, ct, raw))); }

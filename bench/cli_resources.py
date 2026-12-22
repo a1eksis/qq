@@ -11,9 +11,11 @@ from pathlib import Path
 
 if __package__:
     from .cases.composition import _RECORD_STORE
+    from .pkg_paths import PUBLICATION_FAULTS, check_publication
     from .query_session import session
 else:
     from cases.composition import _RECORD_STORE
+    from pkg_paths import PUBLICATION_FAULTS, check_publication
     from query_session import session
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,7 +56,7 @@ def build(qq, tmp, env):
     # Insert after the headers, before any function can allocate.
     marker = "static inline QQ_MALLOC"
     assert marker in text and "int main(" in text
-    source.write_text(text.replace(marker, COUNTERS + marker, 1) + DRIVER)
+    source.write_text(text.replace(marker, COUNTERS + PUBLICATION_FAULTS + marker, 1) + DRIVER)
     subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-O0", "-fno-strict-aliasing",
                     "-Wno-incompatible-pointer-types", "-Wno-pointer-sign", "-Wno-parentheses-equality",
                     "-Wno-address-of-packed-member", source, "-lm", "-pthread", "-o", exe], check=True, timeout=180)
@@ -190,6 +192,52 @@ main():
     assert run("fmt", entry, cwd=tmp) == canon
 
 
+def check_init(run, tmp):
+    base = tmp / "init_json"
+    base.mkdir()
+    variants = (("--json",), ("--json", "--lib"), ("--lib", "--json"),
+                ("--lib",), ("--json", "--lib", "--json"))
+    for i, flags in enumerate(variants):
+        name = f"sample{i}"
+        lib = "--lib" in flags
+        args = (*flags, name) if i != 3 else (name, "--lib", "--json")
+        row = json.loads(run("init", *args, cwd=base))
+        assert row == dict(ok=True, dir=name, lib=lib), row
+        project = base / name
+        source = project / "src" / ("lib.qq" if lib else "main.qq")
+        assert source.is_file() and ("main()" in source.read_text()) != lib
+        assert (project / "qq.toml").read_text().count(f'entry = "src/{source.name}"') == 1
+        if lib:
+            manifest, text = (project / "qq.toml").read_bytes(), source.read_bytes()
+            err = json.loads(run("init", name, "--json", "--lib", cwd=base, code=1))
+            assert err["ok"] is False and err["err"]
+            assert (project / "qq.toml").read_bytes() == manifest and source.read_bytes() == text
+    for flags in (("--lib",), ("--lib", "--lib"), ("--lib", "Upper"),
+                  ("--lib", 'bad"\n'), ("--bad",), ("one", "two"), ("--lib", "one", "two")):
+        before = sorted(base.rglob("*"))
+        row = json.loads(run("init", *flags, "--json", cwd=base, code=2))
+        assert row["ok"] is False and row["err"] and sorted(base.rglob("*")) == before
+    for where in ("blocked", "blocked/src", "blocked/src/main.qq"):
+        root = base / ("case" + str(where.count("/")))
+        root.mkdir()
+        target = root / where
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if where.endswith("main.qq"):
+            target.mkdir()
+        else:
+            target.write_text("preserve")
+        row = json.loads(run("init", "--json", "blocked", cwd=root, code=1))
+        assert row["ok"] is False and row["err"]
+        assert target.is_dir() if where.endswith("main.qq") else target.read_text() == "preserve"
+        assert not (root / "blocked/qq.toml").exists()
+    project = base / "preserved"
+    (project / "src").mkdir(parents=True)
+    source = project / "src/main.qq"
+    source.write_text("main(): _=7\n")
+    assert json.loads(run("init", "preserved", "--json", cwd=base))["ok"]
+    assert source.read_text() == "main(): _=7\n"
+
+
 def check(qq, tmp):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     cli = build(qq, tmp, env)
@@ -198,8 +246,11 @@ def check(qq, tmp):
         r = subprocess.run([cli, *args], cwd=cwd, env=env, input=stdin, text=True,
                            stdout=subprocess.DEVNULL if cwd == ROOT else subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         assert r.returncode == code and r.stderr.endswith("\nlive=0\n"), (args, r.returncode, r.stderr[-400:])
+        if args[0] == "init" and "--json" in args:
+            assert r.stderr == "\nlive=0\n", (args, r.stderr)
         return r.stdout
 
+    check_init(run, tmp)
     check_impact(run, tmp)
     # Escapes require decoded storage. Replace multiple pool chunks, drop the import and recover.
     src = 'import lib\nmain(): assert(lib.leaf("a\\n".len)=="a\\n!".len)\n'
@@ -394,6 +445,7 @@ def check(qq, tmp):
     drift_out = run("sync", "--json", cwd=rapp, code=1)
     assert json.loads(drift_out)["err"] == "lock_deps_mismatch:leaf", drift_out
 
+    check_publication(run, tmp / "package_publication", env)
     check_hardening(cli, tmp, env)
 
 
@@ -495,12 +547,16 @@ def check_hardening(cli, tmp, base_env):
                 (proj / "src").symlink_to(tgt)
                 args = ("init", "--lib", "proj") if lib else ("init", "proj")
                 run_e(e, *args, cwd=ibase, code=1)
+                out, err = run_e(e, *args, "--json", cwd=ibase, code=1)
+                assert json.loads(out)["ok"] is False and err == "\nlive=0\n"
                 assert not (ext / ("lib.qq" if lib else "main.qq")).exists(), (kind, lib)
                 assert not (proj / "qq.toml").exists(), (kind, lib)
         rbase, rout = tmp / "init_root_link", tmp / "init_root_out"
         rbase.mkdir(); rout.mkdir()
         (rbase / "linked").symlink_to(rout)
         run_e(e, "init", "linked", cwd=rbase, code=1)
+        out, err = run_e(e, "init", "linked", "--json", cwd=rbase, code=1)
+        assert json.loads(out)["ok"] is False and err == "\nlive=0\n"
         assert not (rout / "qq.toml").exists()
 
         # PR #15: selfhost qq build atomically replaces output symlinks without touching targets.

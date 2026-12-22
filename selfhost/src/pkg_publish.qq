@@ -1,0 +1,55 @@
+/// Guarded package metadata writes with conditional rollback after publication errors.
+import pool.*
+
+struct Edit:
+ path,before,after,stage str
+ present bool
+
+_changed(e const *Edit) bool: !e.present||e.before!=e.after
+
+_matches(path,text str,present bool) bool uses io:
+ if !present: return fs.path_kind(path)==fs.PK_MISSING
+ scratch byte[4096]
+ cli_aux.file_same(path,text,scratch[..])
+
+_clean(edits const []Edit) uses io:
+ for e in edits:
+  if e.stage.len>0: _=fs.remove(e.stage)
+
+_restore(sp *Pool,e const *Edit) bool uses io alloc mem state:
+ if !_matches(e.path,e.after,true): return false
+ if !e.present:
+  fs.remove(e.path) !_: return false
+  return true
+ err=""
+ tmp=pkg_cache.stage_atomic(sp,e.path,e.before,&err)
+ if tmp.len==0: return false
+ defer: _=fs.remove(tmp)
+ if !_matches(e.path,e.after,true): return false
+ fs.rename(tmp,e.path) !_: return false
+ true
+
+_rollback(sp *Pool,edits const []Edit,end uint,err *str) uses io alloc mem state:
+ i=end
+ while i>0:
+  i--;e=&edits[i]
+  if _changed(e)&&!_restore(sp,e): *err=join3(sp,*err," rollback_fail:",e.path)
+
+/// Stage every changed file before publishing and retain unrelated external edits.
+write(sp *Pool,edits []Edit,err *str) bool uses io alloc mem state:
+ defer: _clean(edits)
+ for i..edits.len:
+  e=&edits[i]
+  if !_changed(e): continue
+  e.stage=pkg_cache.stage_atomic(sp,e.path,e.after,err)
+  if e.stage.len==0: return false
+ for e in edits:
+  if !_matches(e.path,e.before,e.present) { *err=join2(sp,"stale_file:",e.path);return false }
+ for i..edits.len:
+  e=&edits[i]
+  if !_matches(e.path,e.before,e.present): *err=join2(sp,"stale_file:",e.path)
+  elif _changed(e):
+   fs.rename(e.stage,e.path) !_: *err=join2(sp,"rename_fail:",e.path)
+   if (*err).len==0: e.stage=""
+  if (*err).len>0 { _rollback(sp,edits,i,err);return false }
+ true

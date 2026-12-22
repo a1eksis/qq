@@ -1,0 +1,70 @@
+/// Equality compares optional tags first and only reads payloads when both are present.
+
+enum Mode: off on
+struct Empty:
+struct Entry: id uint, label ?str
+mut trace uint = 0
+
+_same<T>(opt ?T, value T) bool: value == opt && opt == value
+
+_probe(digit uint, present bool) ?uint uses state:
+ trace = trace * 10 + digit
+ if present: 7 else: none
+
+_value(digit uint) uint uses state:
+ trace = trace * 10 + digit
+ 7
+
+_replace(p *?uint) uint:
+ *p = none
+ 7
+
+_reset(p *Entry) Entry:
+ p.label = none
+ Entry{1, "before"}
+
+test "literal context, checked indexing and a single present layer":
+ s = "ok"
+ assert(s?[1] == 'k' && 'x' != s?[1] && s?[2] != 0 && 0 != s?[2])
+ m ?Mode = .on
+ assert(.on == m && m != .off)
+ n ?i32 = -1
+ assert(n == -1 && -1 == n && _same(n, -1))
+ u ?byte = 7
+ assert(3 + 4 == u && u == 3 + 4)
+ pair ?byte[2] = [3, 4]
+ assert([3, 4] == pair && pair != [4, 3])
+ assert((if m == .on: [3, 4] else: [0, 1]) == pair)
+ assert((match m == .off { true: [0, 1], false: [3, 4] }) == pair)
+ a ?uint = none
+ b ?uint = none
+ zero ?uint = 0
+ assert(a == b && a != zero && zero == 0 && a != 0)
+ inner ? ?uint = a
+ outer ? ?uint = none
+ assert(inner != none && inner == a && a == inner)
+ assert(outer == none && outer != a && outer != inner)
+
+test "recursive comparison preserves float and string semantics":
+ empty ?Empty = Empty{}
+ absent ?Empty = none
+ assert(empty == Empty{} && empty != absent && absent != Empty{})
+ a ?Entry = Entry{4, "abc"}
+ b ?Entry = Entry{4, "zabc"[1..]}
+ assert(a == b && a != Entry{4, none})
+ assert({4, "abc"} == a && b != {5, "abc"})
+ assert([a, b] == [b, a])
+ x ?f32 = -0.0
+ y ?f32 = 0.0 / 0.0
+ assert(x == 0.0 && 0.0 == x && y != y && !(y == y))
+
+test "both operands run once in source order even when one is absent":
+ trace = 0
+ assert(_probe(1, false) != _value(2) && _value(3) == _probe(4, true))
+ assert(_probe(5, false) == _probe(6, false) && trace == 123456)
+ assert(true || _probe(7, true) == 7)
+ assert(trace == 123456)
+ x ?uint = 7
+ assert(x == _replace(&x) && x == none)
+ row = Entry{1, "before"}
+ assert(row == _reset(&row) && row.label == none)

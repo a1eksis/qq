@@ -179,7 +179,7 @@ fn print_usage(stdout: Option<&mut Output>) {
     let usage = concat!(
         "qq / qqc — qq compiler & package manager (v", env!("CARGO_PKG_VERSION"), ")\n\n\
          Usage:\n  \
-           qq init [dir] | qq init --lib <name>\n  \
+           qq init [dir] [--json] | qq init --lib <name> [--json]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
            qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \

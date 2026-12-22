@@ -25,7 +25,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
 | Reproducible build guarantees (`81/81` strict checks) | `Stable v0.7+` | `bench/repro_check.py --strict` |
-| `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
+| `qq init`, `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
 | `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/lsp_rename.py`, `bench/repro_check.py` |
@@ -146,9 +146,12 @@ Treat a nonzero exit as failure. Reported errors use `{"ok":false,"err":str}`. D
 
 ### Package Manager JSON Commands (`Evolving`)
 
+`qq init [--lib] NAME --json` returns `{"ok":true,"dir":str,"lib":bool}`. The directory string preserves the requested spelling. Errors return `{"ok":false,"err":str}` with exit `2` for invalid arguments or `1` for filesystem failures. These JSON responses leave stderr empty. Existing source files are preserved. Existing manifest behavior stays compiler-specific, with the selfhost rejecting a present manifest and Stage 0 preserving app manifests. Stage 0 also accepts `init --json` in the current directory. Selfhost help requests use human-readable output. Stage 0 retains its usage error for `init --help --json`, encoded as JSON with exit `2`.
+
 - `qq list --json`: emits a JSON array `[{"name": str, "ver": str, "sha": str, "uses": str, "deps"?: [str]}]` (`[]` when no dependencies are locked).
 - `qq info NAME --json` returns a list entry with a full `sha256`, the resolved `commit` when available for Git, and optional `sigs` (an array of signatures). `sha` is the first 12 hex digits of `sha256`.
 - `qq add SOURCE --json` and `qq get SOURCE --json` return `{"ok":true,"pkgs":[...]}` for the requested packages. Each row has the same fields as `info` except `sigs`. With `--dry-run` the response is `{"dry":true,"pkgs":[...]}`. A preview can populate the cache but leaves `qq.toml` and `qq.lock` unchanged.
+- `add`, `get` and `rm` stage changed manifest and lock contents before publishing. They check the revisions read during resolution and attempt to restore already-published proposals after a write failure. A failed restoration appends `rollback_fail:<file>` to the reported error. Byte-identical files retain their metadata. Changed files request mode `0600`, subject to umask, and other file metadata is not preserved. Publication uses per-file replacement, and concurrent writers require external coordination. Process crashes can leave partially published metadata.
 - `qq sync --json` returns `{"ok":true,"n":uint,"cached":uint,"fetched":uint}`. With `--locked`, success requires an existing matching lock and a complete cache. `fetched` is zero.
 - `qq pkg-verify --json`: emits `{"ok": true, "n": uint}` when all locked packages match their cached SHA-256 trees, or `{"bad": [{"name": str, "err": str}], "ok": false, "n": uint}` with exit `1`.
 - Package command errors use `{"ok":false,"err":str}` with a nonzero exit. Usage errors can exit `1` (`qq add --bad --json`) or `2` (`qq cache bogus --json`). Check the status before reading a success response.

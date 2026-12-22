@@ -116,28 +116,32 @@ make_unique_dir(sp *Pool, parent str, prefix str, err *str) str uses io alloc me
  *err = "tmp_dir_fail"
  ""
 
-/// Atomically writes `data` to `path` via a unique sibling temp file (`O_EXCL`) and `fs.rename` (no fallback).
-write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem state:
+/// Writes and closes an exclusive sibling. The caller must publish or remove it.
+pkg stage_atomic(sp *Pool, path str, data str, err *str) str uses io alloc mem state:
  ek = fs.path_kind(path)
- if ek != fs.PK_MISSING && ek != fs.PK_FILE { *err = join2(sp, "not_file:", path); return false }
+ if ek != fs.PK_MISSING && ek != fs.PK_FILE { *err = join2(sp, "not_file:", path); return "" }
  dir = str.path_dir(path); base = path_base(path)
  for _..64:
   tmp = join_raw(sp, dir, join3(sp, base, ".tmp.", random_hex(sp)))
   f = fs.create_excl(tmp) !open:
    if fs.path_kind(tmp) != fs.PK_MISSING: continue
-   *err = join2(sp, "write_fail:", path); return false
+   *err = join2(sp, "write_fail:", path); return ""
   wok = true
   f.write_all(data) !_: wok = false
-  f.close()
-  if !wok { _=fs.remove(tmp); *err = join2(sp, "write_fail:", path); return false }
-  ek2 = fs.path_kind(path)
-  if ek2 != fs.PK_MISSING && ek2 != fs.PK_FILE { _=fs.remove(tmp); *err = join2(sp, "not_file:", path); return false }
-  rok = true
-  fs.rename(tmp, path) !_: rok = false
-  if !rok { _=fs.remove(tmp); *err = join2(sp, "rename_fail:", path); return false }
-  return true
+  closed=close_fd(f.fd as uint);f.fd=-1
+  if !wok||closed!=0 { _=fs.remove(tmp); *err = join2(sp, "write_fail:", path); return "" }
+  return tmp
  *err = "tmp_file_fail"
- false
+ ""
+
+/// Atomically writes through a unique sibling, rejecting non-regular destinations.
+write_atomic(sp *Pool, path str, data str, err *str) bool uses io alloc mem state:
+ tmp=stage_atomic(sp,path,data,err)
+ if tmp.len==0: return false
+ ek=fs.path_kind(path)
+ if ek!=fs.PK_MISSING&&ek!=fs.PK_FILE { _=fs.remove(tmp);*err=join2(sp,"not_file:",path);return false }
+ fs.rename(tmp,path) !_ { _=fs.remove(tmp);*err=join2(sp,"rename_fail:",path);return false }
+ true
 
 _require_kind(sp *Pool, p str, want int, bad_pfx str, err *str) bool uses io alloc:
  k = fs.path_kind(p)

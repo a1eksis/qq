@@ -208,7 +208,7 @@ impl Checker<'_> {
             if !optional { self.check_cmp_pair(ctx, ty, vt, span, member, None); }
         }
         if ctx.report && optional {
-            self.diags.error("E116", arena.get_expr(head).1, "optional comparison requires '== none' or '!= none'");
+            self.diags.error("E116", arena.get_expr(head).1, "use separate '==' or '!=' comparisons for optionals");
         }
         self.types.bool_
     }
@@ -318,17 +318,23 @@ impl Checker<'_> {
             let neg = |r, id| r == Rank::Negative && self.comparison_int(arena, ctx, id).is_some_and(|n| n.neg);
             arith_exp = Some(if neg(a, lhs) || neg(b, rhs) { self.types.i64_ } else { self.types.u64_ });
         }
-        let (first, second, sr) = if a < b { (rhs, lhs, a) } else { (lhs, rhs, b) };
+        let right_first = a < b || (matches!(op, BinOp::Eq | BinOp::Ne)
+            && agg_eq::contextual(arena, lhs, 0) && !agg_eq::contextual(arena, rhs, 0));
+        let (first, second, sr) = if right_first { (rhs, lhs, a) } else { (lhs, rhs, b) };
         let ft = self.check_expr_inner(arena, ctx, first, arith_exp, peer);
-        let sexp = if sr == Rank::IntExpr && a < b && !self.types.is_float(ft) { None }
+        let sexp = if sr == Rank::IntExpr && right_first && !self.types.is_float(ft) && !self.types.is_opt(ft) { None }
             else { Some(if is_cmp { self.cmp_goal(arena, ctx, second, ft, false) } else { ft }) };
         let st = self.check_expr_inner(arena, ctx, second, sexp, MODE_CMP);
-        let (lt, rt) = if a < b { (st, ft) } else { (ft, st) };
+        let (lt, rt) = if right_first { (st, ft) } else { (ft, st) };
         if is_cmp && (self.types.is_opt(lt) || self.types.is_opt(rt)) {
-            let literal = matches!(arena.get_expr(lhs).0, Expr::None) || matches!(arena.get_expr(rhs).0, Expr::None);
-            if ctx.report && lt != self.types.error && rt != self.types.error && !(literal && lt == rt && matches!(op, BinOp::Eq | BinOp::Ne)) {
+            let literal = arena.presence_operand(lhs, rhs).is_some();
+            if ctx.report && lt != self.types.error && rt != self.types.error {
+                let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+                let compatible = if literal { lt == rt } else { self.supports_opt_eq(lt, rt) };
+                if equality && compatible { return self.types.bool_; }
                 let msg = if literal && lt != rt { "'none' requires an optional operand" }
-                    else { "optional comparison requires '== none' or '!= none'" };
+                    else if !equality { "optionals support only '==' and '!='" }
+                    else { "optional equality requires the same comparable type or its exact payload, use '== none' or '!= none' for presence" };
                 self.diags.error("E116", span, msg);
             }
             return self.types.bool_;

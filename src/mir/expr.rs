@@ -121,7 +121,7 @@ impl Lowerer<'_> {
             match e {
                 Expr::Call { .. } => self.finish_call(id, base),
                 Expr::Binary { op: BinOp::Eq | BinOp::Ne, lhs, .. }
-                    if c.types.is_slice_like(c.ty_of(*lhs)) => self.run_cleanups_from(base, true),
+                    if c.types.is_slice_like(c.types.unwrap_opts(c.ty_of(*lhs))) => self.run_cleanups_from(base, true),
                 Expr::Field { .. } => val = self.finish_projection(base, val, ty, true),
                 Expr::Index { .. } | Expr::Deref(_) => val = self.finish_projection(base, val, ty, false),
                 Expr::StructLit { .. } | Expr::ArrayLit(_) => self.cleanups.truncate(base),
@@ -489,9 +489,8 @@ impl Lowerer<'_> {
             return Some(Val::Scalar(res));
         }
         let (lt, rt) = (self.c.ty_of(lhs), self.c.ty_of(rhs));
-        if op.is_cmp() && let Ty::Opt(t) = *self.c.types.get(lt) { return self.lower_presence(op, lhs, rhs, t); }
+        if op.is_cmp() { return self.lower_cmp(op, lhs, rhs, lt, rt); }
         let (lv, rv) = (self.lower_expr_ok(lhs)?, self.lower_expr_ok(rhs)?);
-        if op.is_cmp() { return Some(Val::Scalar(self.emit_cmp(op, lv, lt, rv, rt))); }
         let ls = self.coerce_ok(lv, lt, out_ty)?.as_scalar();
         let rs = self.coerce_ok(rv, rt, out_ty)?.as_scalar();
         let r = self.emit_arith_op(op, ls, rs, rhs, out_ty);

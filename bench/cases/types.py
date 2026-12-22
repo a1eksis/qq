@@ -552,7 +552,7 @@ main() uses state:
     ),
     Case(
         "optional_presence_invalid", "cap", "check", "err:E116",
-        """check(a,b ?uint) bool: a==b
+        """check(a ?uint,b ?byte) bool: a==b
 order(a ?uint) bool: a<none
 wrong(a uint) bool: a==none
 chain(a ?uint) bool: none==a==none

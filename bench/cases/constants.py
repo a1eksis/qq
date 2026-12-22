@@ -31,6 +31,23 @@ def _initializers():
         yield _check("array_" + name, f"{decl}const A {ty}[1]=[{value}]", "err:E116")
 
 
+def _array_lengths():
+    for tag, value, expected in (
+        ("negative", "-18446744073709551615", "err:E015"),
+        ("overflow", "18446744073709551615+2", "err:E117"),
+    ):
+        for form, prefix, bound, extra in (
+            ("named", f"const N={value}\n", "N", ()),
+            ("forward", f"const N=NEXT\nconst NEXT={value}\n", "N", ()),
+            ("qualified", "import lengths\n", "lengths.N", (("lengths.qq", f"const N={value}\n"),)),
+            ("imported", "import lengths.*\n", "N", (("lengths.qq", f"const N={value}\n"),)),
+        ):
+            for site, use in (("field", f"struct A: data byte[{bound}]"),
+                              ("const", f"const A byte[{bound}]=[1]")):
+                yield _check(f"array_len_{tag}_{form}_{site}", prefix + use, expected, extra_files=extra)
+    yield _check("array_len_unsigned_high_bit", "const N uint=9223372036854775808\nstruct A: data byte[N]", "err:E117")
+
+
 CASES = [
     _check("duplicate_names", "const N=1\nconst N=missing\nconst A byte[_]=[1]\nconst A byte[2]=[2]",
            "err:E118", min_count=2, must_not_contain_re=r"\bE(?:108|116)\b"),
@@ -44,6 +61,7 @@ main():
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     *_bounds(),
     *_initializers(),
+    *_array_lengths(),
     _check("typed", "const K uint=1\nf() byte: K", "err:E116"),
     _check("local", "const K=1\nf() byte:\n x=K\n return x", "err:E116"),
     _check("runtime_expr", "const K=1\nf(x uint) byte: x+K", "err:E116"),

@@ -35,6 +35,12 @@ impl Arena {
         (e, *s)
     }
 
+    pub(crate) fn presence_operand(&self, lhs: ExprId, rhs: ExprId) -> Option<ExprId> {
+        if matches!(self.get_expr(lhs).0, Expr::None) { Some(rhs) }
+        else if matches!(self.get_expr(rhs).0, Expr::None) { Some(lhs) }
+        else { None }
+    }
+
     pub fn get_stmt(&self, id: StmtId) -> (&Stmt, Span) {
         let (st, s) = &self.stmts[id.0 as usize];
         (st, *s)

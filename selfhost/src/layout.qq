@@ -1,6 +1,15 @@
 /// Resolve dependent layouts and reject recursive by-value types.
 import ast.*; import tys.*
 
+_int_len(sm *Sema,cv consts.CVal,site,size_site SourceLoc,rep bool) ?uint uses io alloc mem:
+ invalid=if cv.untyped: !consts.exact_fits(cv.mag,cv.is_neg,cv.ovf,64,false) else: sm.is_signed(cv.ty)&&(cv.val as int)<0
+ if invalid:
+  overflow=cv.untyped&&cv.ovf
+  loc=if overflow: size_site else: site
+  if rep: err_code(sm.ctx,if overflow: "E117" else: "E015",loc.file,loc.line,loc.col,if overflow: "array type exceeds maximum size of 1 GiB" else: "array length cannot be negative")
+  return none
+ if cv.untyped: cv.mag else: cv.val
+
 // Both type declarations and typed constant arrays use the same bound rules.
 array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, decl bool=false) ?uint uses alloc mem io:
  if te.c > 0:
@@ -13,14 +22,7 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
   if !sm.is_int(cv.ty):
    if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "array length must be an integer")
    return none
-  if cv.untyped:
-   if cv.ovf { if rep { err_code(sm.ctx, "E117", fi, ln, col, "array type exceeds maximum size of 1 GiB") }; return none }
-   if cv.is_neg && cv.mag != 0 { if rep { err_code(sm.ctx, "E015", ex.file, ex.line, ex.col, "array length cannot be negative") }; return none }
-   return cv.mag
-  if sm.is_signed(cv.ty) && (cv.val as int) < 0:
-   if rep: err_code(sm.ctx, "E015", ex.file, ex.line, ex.col, "array length cannot be negative")
-   return none
-  return cv.val
+  return _int_len(sm,cv,SourceLoc{ex.file ex.line ex.col},SourceLoc{fi ln col},rep)
  name=te.s; prop=te.s2
  if prop in "size","align":
   ty=mono.resolve_named(sm,mi,name,ss,sn,fi,ln,col,rep)
@@ -59,10 +61,7 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
     if !sm.is_int(ci.ty):
      if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"' must be an integer"))
      return none
-    if sm.is_signed(ci.ty) && (ci.val as int) < 0:
-     if rep: err_code(sm.ctx,"E015",fi,ln,col,"array length cannot be negative")
-     return none
-    return ci.val
+    return _int_len(sm,consts.cval_from_info(ci),SourceLoc{fi ln col},SourceLoc{fi ln col},rep)
    if rep: err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"'"))
    return none
   if rep: err_code(sm.ctx,"E015",fi,ln,col,"expected T.size, T.align or NAME.len for array length")
@@ -77,8 +76,7 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
   return none
  ci=sm.consts[id]
  if sm.is_int(ci.ty):
-  if sm.is_signed(ci.ty) && (ci.val as int) < 0 { if rep { err_code(sm.ctx,"E015",fi,ln,col,"array length cannot be negative") }; return none }
-  return ci.val
+  return _int_len(sm,consts.cval_from_info(ci),SourceLoc{fi ln col},SourceLoc{fi ln col},rep)
  if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",name,"' must be an integer"))
  none
 

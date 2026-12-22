@@ -10,6 +10,68 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+PUBLICATION_FAULTS = r"""
+static int pkg_test_rename(const char *from, const char *to) {
+    static unsigned manifests;
+    const char *root = getenv("QQ_TEST_PKG_ROOT"), *fault = getenv("QQ_TEST_PKG_FAULT");
+    if (root && fault && !strncmp(to, root, strlen(root)) && to[strlen(root)] == '/') {
+        const char *name = to + strlen(root) + 1;
+        int lock = !strcmp(name, "qq.lock") && strstr(from, "qq.lock.tmp.");
+        int rollback = !strcmp(name, "qq.toml") && ++manifests > 1 && !strcmp(fault, "rollback");
+        if (lock || rollback) { errno = EIO; return -1; }
+    }
+    return rename(from, to);
+}
+#define rename pkg_test_rename
+"""
+
+
+def check_publication(run, work, env):
+    """Exercise the real package CLI through deterministic metadata rename failures."""
+    if os.name != "posix":
+        return
+    work.mkdir()
+    app, dep = work / "app", work / "unit"
+    app.mkdir()
+    dep.mkdir()
+    (dep / "qq.toml").write_text('name="unit"\nversion="1.0.0"\n')
+    (dep / "lib.qq").write_text("value() uint: 1\n")
+    project, lock = app / "qq.toml", app / "qq.lock"
+    original = b'name="app"\n# retain this comment\n'
+    try:
+        env["QQ_TEST_PKG_ROOT"] = str(app)
+        for prior in (None, b"", b"# empty lock\n"):
+            for cmd in ("add", "get"):
+                project.write_bytes(original)
+                lock.unlink(missing_ok=True)
+                if prior is not None:
+                    lock.write_bytes(prior)
+                env["QQ_TEST_PKG_FAULT"] = "lock"
+                result = json.loads(run(cmd, "../unit", "--json", cwd=app, code=1))
+                assert result == dict(ok=False, err="rename_fail:" + str(lock)), result
+                assert project.read_bytes() == original
+                assert lock.read_bytes() == prior if prior is not None else not lock.exists()
+                assert not list(app.glob("*.tmp.*"))
+        env.pop("QQ_TEST_PKG_FAULT")
+        run("add", "../unit", "--json", cwd=app)
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (project, lock)]
+        env["QQ_TEST_PKG_FAULT"] = "lock"
+        # Identical proposals avoid publication and preserve timestamps.
+        run("get", "../unit", "--json", cwd=app)
+        assert before == [(p.read_bytes(), p.stat().st_mtime_ns) for p in (project, lock)]
+        result = json.loads(run("rm", "unit", "--json", cwd=app, code=1))
+        assert result == dict(ok=False, err="rename_fail:" + str(lock)), result
+        assert [p.read_bytes() for p in (project, lock)] == [data for data, _ in before]
+        assert not list(app.glob("*.tmp.*"))
+        env["QQ_TEST_PKG_FAULT"] = "rollback"
+        result = json.loads(run("rm", "unit", "--json", cwd=app, code=1))
+        assert result == dict(ok=False, err="rename_fail:" + str(lock) + " rollback_fail:" + str(project)), result
+        assert "unit" not in project.read_text() and lock.read_bytes() == before[1][0]
+        assert not list(app.glob("*.tmp.*"))
+    finally:
+        env.pop("QQ_TEST_PKG_ROOT", None)
+        env.pop("QQ_TEST_PKG_FAULT", None)
+
 
 def check(qq, work):
     app, alpha, beta, home, guard = (work / name for name in ("app", "alpha", "beta", "home", "guard"))

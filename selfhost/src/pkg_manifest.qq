@@ -281,11 +281,12 @@ _parse_dep_val(sp *Pool, name str, raw str) Dep uses alloc:
 
 sort_deps(v *Vec<Dep>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
-read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str) bool uses io alloc mem:
+read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none) bool uses io alloc mem:
  p = pkg_cache.join_raw(sp, dir, "qq.toml")
  if fs.path_kind(p) == fs.PK_MISSING: return true
  text = read_text(sp, p, err)
  if (*err).len > 0: return false
+ if dest=raw: *dest=text
  parse_deps_str(sp, text, out, err)
 
 parse_deps_str(sp *Pool, text str, out *Vec<Dep>, err *str) bool uses alloc mem:
@@ -331,11 +332,8 @@ _dep_value(sp *Pool, d Dep) str uses alloc:
  else { sb.push("{ url = "); json.push_str(&sb, d.val); sb.push(" }") }
  sp.take(&sb)
 
-/// Apply one resolved set of changes. A requested name absent from deps is a removal.
-edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) bool uses io alloc mem state:
- path = pkg_cache.join_raw(sp, root, "qq.toml")
- text = read_text(sp, path, err)
- if (*err).len > 0: return false
+/// Render resolved changes against the manifest revision used for resolution.
+render_deps(sp *Pool, text str, deps *Vec<Dep>, changed *map.StrMap, err *str) str uses alloc mem:
  lines = str.split_byte(text, '\n')
  if lines[lines.len - 1].len == 0: lines.truncate(lines.len - 1)
  keys = vec.new<str>()
@@ -348,7 +346,7 @@ edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) boo
   ln = str.trim_left(bare)
   if ln.len >= 2 && ln[0] == '[' && ln[ln.len - 1] == ']':
    if _hdr_name(ln) == "deps":
-    if ds != ast.NO { *err = "dup_deps_section"; return false }
+    if ds != ast.NO { *err = "dup_deps_section"; return "" }
     ds = i
    elif ds != ast.NO && de == lines.len: de = i
   elif ds != ast.NO && i < de:
@@ -363,7 +361,7 @@ edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) boo
     _ = changed.remove(k)
  cr = if str.contains(text, "\r\n"): "\r" else: ""
  if ds == ast.NO:
-  if changed.len == 0: return true
+  if changed.len == 0: return text
   if lines.len > 0 && str.trim(lines[lines.len - 1]).len > 0: lines.push(cr)
   ds = lines.len
   lines.push(join2(sp, "[deps]", cr))
@@ -387,7 +385,7 @@ edit_deps(sp *Pool, root str, deps *Vec<Dep>, changed *map.StrMap, err *str) boo
   for i in j..de:
    if i != skip: sb.push(f"{lines[i]}\n")
  for i in de..lines.len: sb.push(f"{lines[i]}\n")
- pkg_cache.write_atomic(sp, path, sb.as_str(), err)
+ sp.take(&sb)
 
 _git_dep(sp *Pool, url, rev, alias str, err *str) Dep uses alloc mem:
  if url.len==0 { *err="empty_git"; return Dep{} }

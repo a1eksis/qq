@@ -68,8 +68,10 @@ fn init_quotes_the_manifest_name() {
     let dir = TempDir::new("init_name");
     let name = "山 \"#\"\\n\t\n\x1f\x7f";
     let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
-        .current_dir(&dir.0).args(["init", name]).output().unwrap();
+        .current_dir(&dir.0).args(["init", "--json", name]).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("{{\"ok\":true,\"dir\":\"{}\",\"lib\":false}}\n", qq::span::json_esc(name)));
     let text = std::fs::read_to_string(dir.0.join(name).join("qq.toml")).unwrap();
     assert!(text.starts_with("name = \"山 \\\"#\\\"\\\\n\\t\\n\\u001f\\u007f\"\n"), "{text}");
 }
@@ -103,8 +105,11 @@ fn init_rejects_linked_source_directories() {
             let mut command = Command::new(env!("CARGO_BIN_EXE_qqc"));
             command.current_dir(&base.0).arg("init");
             if lib { command.arg("--lib"); }
-            let result = command.arg(&name).output().unwrap();
+            let result = command.arg(&name).arg("--json").output().unwrap();
             assert!(!result.status.success(), "{target_kind} src link accepted for lib={lib}");
+            assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+            assert!(result.stdout.starts_with(b"{\"ok\":false,\"err\":\""), "{:?}", result.stdout);
+            assert!(result.stdout.ends_with(b"\"}\n"), "{:?}", result.stdout);
             let source = if lib { "lib.qq" } else { "main.qq" };
             assert!(!external_dir.join(source).exists(), "wrote through {target_kind} src link for lib={lib}");
             assert!(!project.join("qq.toml").exists(), "created manifest after rejecting {target_kind} src link");
@@ -128,13 +133,21 @@ fn init_preserves_existing_project_files() {
 fn init_creates_library_template() {
     let dir = TempDir::new("init_library");
     let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
-        .current_dir(&dir.0).args(["init", "--lib", "sample_lib"]).output().unwrap();
+        .current_dir(&dir.0).args(["init", "--lib", "sample_lib", "--json"]).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, b"{\"ok\":true,\"dir\":\"sample_lib\",\"lib\":true}\n");
     let manifest = std::fs::read_to_string(dir.0.join("sample_lib/qq.toml")).unwrap();
     let source = std::fs::read_to_string(dir.0.join("sample_lib/src/lib.qq")).unwrap();
     assert!(manifest.contains("entry = \"src/lib.qq\""), "{manifest}");
     assert!(source.starts_with("message(s str) str:"), "{source}");
     assert!(!source.contains("main()"), "{source}");
+    let invalid = "bad\"\n";
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0).args(["init", "--lib", invalid, "--json"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("{{\"ok\":false,\"err\":\"qqc init: bad name: {}\"}}\n", qq::span::json_esc(invalid)));
 }
 
 #[test]

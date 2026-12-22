@@ -116,6 +116,9 @@ read(k uint) uint!bad uses alloc state:
  n
 compare(k uint)!bad uses alloc state:
  if make("y",4).view()!=make("z",later(k)?).view(): record(6)
+optional(ok bool) ?str!bad uses state { record(2); ok else bad; "x/y" }
+compare_optional(ok bool) bool!bad uses alloc state:
+ make("y",4).view()==optional(ok)?
 main() uses alloc state:
  n=read(0) !bad: 0
  assert(n==6 && trace==13546)
@@ -132,6 +135,13 @@ main() uses alloc state:
  assert(trace==15413546)
  compare(2) !bad: record(8)
  assert(trace==154135461348 && count==27)
+ trace=0
+ assert((optional(true) !bad: none)==make("y",4).view() && trace==214)
+ assert((compare_optional(true) !bad: false) && trace==214124)
+ _=compare_optional(false) !bad: record(8)
+ assert(trace==2141241248)
+ absent ?str=none
+ assert(absent!=make("y",4).view() && trace==214124124814)
 """
 
 

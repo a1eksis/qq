@@ -191,7 +191,7 @@ impl Checker<'_> {
                     self.plan_arg_view(arena, sc, sum, id, 0, *lhs);
                     self.plan_arg_view(arena, sc, sum, id, 1, *rhs);
                 }
-                let d = if op.is_cmp() && self.is_ty(*lhs, |t| matches!(t, Ty::Opt(_))) { Dest::Statement } else { Dest::Read };
+                let d = if op.is_cmp() && arena.presence_operand(*lhs, *rhs).is_some() { Dest::Statement } else { Dest::Read };
                 let le = self.safety_expr(arena, *lhs, sum, sc, st, d);
                 let offset = matches!(op, BinOp::Add | BinOp::Sub);
                 let re = if offset && self.is_ty(*lhs, |t| matches!(t, Ty::Ptr { .. })) {

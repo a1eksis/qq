@@ -64,12 +64,13 @@ _ArrIter.step(sp *Pool, k *str, v *str, err *str, dup_key str = "") uint uses al
   elif strict { *err = "lock_bad_line"; return 3 }
  0
 
-read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str) bool uses io alloc mem:
+read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str, raw ?*str=none) bool uses io alloc mem:
  p = pkg_cache.join_raw(sp, root, "qq.lock")
  if fs.path_kind(p) == fs.PK_MISSING { *has_lock = false; return true }
  *has_lock = true
  text = read_text(sp, p, err)
  if (*err).len > 0: return false
+ if dest=raw: *dest=text
  seen = map.str_new()
  it = _ArrIter{=text hdr="pkg" strict=true keys=map.str_new()}
  cur = _empty_pkg(); k = ""; v = ""; edges = 0
@@ -101,6 +102,9 @@ read_lockfile(sp *Pool, root str, out *Vec<LockedPkg>, has_lock *bool, err *str)
  false
 
 write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io alloc mem state:
+ pkg_cache.write_atomic(sp, pkg_cache.join_raw(sp, root, "qq.lock"), render_lockfile(sp,pkgs), err)
+
+render_lockfile(sp *Pool, pkgs *Vec<LockedPkg>) str uses alloc mem:
  sort_locked(pkgs)
  sb = str.buf_new()
  sb.push("# qq.lock v1 — deterministic; do not hand-edit\n")
@@ -118,7 +122,7 @@ write_lockfile(sp *Pool, root str, pkgs *Vec<LockedPkg>, err *str) bool uses io 
    if j > 0: sb.push(", ")
    json.push_str(&sb, p.deps[j])
   sb.push("]\n")
- pkg_cache.write_atomic(sp, pkg_cache.join_raw(sp, root, "qq.lock"), sb.as_str(), err)
+ sp.take(&sb)
 
 parse_index(sp *Pool, text str, out *Vec<IdxVer>, err *str) bool uses alloc mem:
  seen = map.str_new()

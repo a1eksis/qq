@@ -1,4 +1,4 @@
-/// Project scaffolding for qq init [--lib] <name>.
+/// Project scaffolding for qq init [--lib] <name> [--json].
 
 _valid_name(s str) bool:
  if s.len == 0 || s.len > 64 || !str.is_alpha(s[0]): return false
@@ -6,7 +6,10 @@ _valid_name(s str) bool:
   if !str.is_alnum(s[i]) && s[i] != '-': return false
  true
 
-_fail2(msg str, arg str, rc int) int uses io:
+_fail2(msg str,arg str,rc int,as_json bool) int uses io alloc:
+ if as_json:
+  text=Buf{};text.push(msg);text.push(arg)
+  return pkg_cache.print_err(text.as_str(),true,rc)
  io.eprint(msg)
  io.eprintln(arg)
  rc
@@ -18,48 +21,57 @@ _write_excl(path, data str) bool uses io:
  close_fd(fd as uint) == 0 && ok
 
 run_init(n uint) int uses io alloc mem:
- first = n > 2 && os.argv(2) == "--lib"
- lib = n == 4 && (first || os.argv(3) == "--lib")
- if !lib && (n != 3 || first):
-  io.eprintln("usage: qq init [--lib] <name>")
-  return 2
- name = os.argv(if first: 3 else: 2)
+ as_json=false;npos=0;first="";second=""
+ for i in 2..n:
+  a=os.argv(i)
+  if a=="--json": as_json=true
+  else:
+   if npos==0: first=a
+   elif npos==1: second=a
+   npos++
+ lib=npos==2&&(first=="--lib"||second=="--lib")
+ if !lib&&(npos!=1||first=="--lib"):
+  return _fail2("usage: qq init [--lib] <name> [--json]","",2,as_json)
+ name=if first=="--lib": second else: first
  valid = if lib: pkg_manifest.is_valid_pkg_name(name) else: _valid_name(name)
- if !valid: return _fail2("qq init: bad name: ", name, 2)
+ if !valid: return _fail2("qq init: bad name: ", name, 2,as_json)
  sp = pool.pool_new()
  entry = if lib: "src/lib.qq" else: "src/main.qq"
  src_name = if lib: "lib.qq" else: "main.qq"
  nk = fs.path_kind(name)
  if nk == fs.PK_MISSING:
-  fs.make_dir(name) !_: return _fail2("qq init: mkdir failed: ", name, 1)
+  fs.make_dir(name) !_: return _fail2("qq init: mkdir failed: ", name, 1,as_json)
  elif nk != fs.PK_DIR:
-  return _fail2("qq init: unsafe directory: ", name, 1)
+  return _fail2("qq init: unsafe directory: ", name, 1,as_json)
  root_c = pkg_cache.canon(&sp, name)
- if root_c.len == 0: return _fail2("qq init: cannot resolve: ", name, 1)
+ if root_c.len == 0: return _fail2("qq init: cannot resolve: ", name, 1,as_json)
  toml_p = pool.join2(&sp, root_c, "/qq.toml")
- if fs.path_kind(toml_p) != fs.PK_MISSING: return _fail2("qq init: exists: ", pool.join2(&sp, name, "/qq.toml"), 1)
+ if fs.path_kind(toml_p) != fs.PK_MISSING: return _fail2("qq init: exists: ", pool.join2(&sp, name, "/qq.toml"), 1,as_json)
  src_dir = pool.join2(&sp, root_c, "/src")
  sk = fs.path_kind(src_dir)
  if sk == fs.PK_MISSING:
-  fs.make_dir(src_dir) !_: return _fail2("qq init: mkdir failed: ", pool.join2(&sp, name, "/src"), 1)
+  fs.make_dir(src_dir) !_: return _fail2("qq init: mkdir failed: ", pool.join2(&sp, name, "/src"), 1,as_json)
  elif sk != fs.PK_DIR:
-  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1)
+  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1,as_json)
  src_c = pkg_cache.canon(&sp, src_dir)
  if src_c.len == 0 || !pkg_cache.path_within(src_c, root_c):
-  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1)
+  return _fail2("qq init: unsafe directory: ", pool.join2(&sp, name, "/src"), 1,as_json)
  source = pool.join3(&sp, src_c, "/", src_name)
  kind = fs.path_kind(source)
  if kind != fs.PK_MISSING && kind != fs.PK_FILE:
-  return _fail2("qq init: exists: ", pool.join3(&sp, name, "/", entry), 1)
+  return _fail2("qq init: exists: ", pool.join3(&sp, name, "/", entry), 1,as_json)
  buf = str.buf_with_cap(160)
  buf.push(f"name = \"{name}\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\nsrc = \"src\"\n")
- if !_write_excl(toml_p, buf.as_str()): return _fail2("qq init: write failed: ", pool.join2(&sp, name, "/qq.toml"), 1)
+ if !_write_excl(toml_p, buf.as_str()): return _fail2("qq init: write failed: ", pool.join2(&sp, name, "/qq.toml"), 1,as_json)
  if kind == fs.PK_MISSING:
   buf.clear()
   buf.push("message(s str) str: if s==\"\": \"hi\" else: s\n\n")
   if !lib: buf.push("main() uses io: puts(message(arg(1)))\n\n")
   buf.push("test \"smoke\":\n assert(message(\"\")==\"hi\")\n assert(message(\"qq\")==\"qq\")\n")
-  if !_write_excl(source, buf.as_str()): return _fail2("qq init: write failed: ", pool.join3(&sp, name, "/", entry), 1)
- io.print("init ")
- io.println(name)
+  if !_write_excl(source, buf.as_str()): return _fail2("qq init: write failed: ", pool.join3(&sp, name, "/", entry), 1,as_json)
+ if as_json:
+  buf.clear();buf.push("{\"ok\":true,\"dir\":")
+  json.push_str(&buf,name);buf.push(f",\"lib\":{lib}}}")
+  io.println(buf.as_str())
+ else {io.print("init ");io.println(name)}
  0

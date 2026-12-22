@@ -1,7 +1,7 @@
 /// Pure-qq streaming context-aware auto-escaping HTML and text template engine.
 /// Pre-compilable `Template` bytecode with fail-closed HTML5 context-aware auto-escaping,
 /// `{{ raw key }}`, `{# comment #}`, whitespace trimming, `if`/`elif`/`else`,
-/// nested `for` loops with `loop.index`/`first`/`last`, structured `*_diag` errors, and anti-DoS caps.
+/// nested `for` loops with `loop.index`/`first`/`last`, optional structured `Error` diagnostics, and anti-DoS caps.
 /// Zero `trust`, zero `uses mem`.
 
 import std/str
@@ -15,7 +15,7 @@ const _MAX_OUTPUT uint=16_777_216
 /// Category of template compile or render failure.
 enum ErrorKind: none_,syntax,html_context,limit
 
-/// Structured diagnostic populated by `*_diag` APIs when a template fails with `bad_tmpl`.
+/// Structured diagnostic optionally populated when a template fails with `bad_tmpl`.
 struct Error: kind ErrorKind,line,col,offset uint,reason,snippet Buf
 
 /// Creates an empty template diagnostic record.
@@ -84,7 +84,7 @@ Ctx.row_set(row_id uint,field,val str) uses alloc:
 
 enum _OpKind: lit,var_,raw_var,if_,elif_,else_,end_if,for_,for_else,end_for
 struct _Op: kind _OpKind,a,b,c,d,jump,line,col,off uint
-struct _Frame: is_for bool,head_op,prev_br,off uint,has_else bool
+struct _Frame: is_for bool,head_op,prev_br uint,has_else bool
 
 /// Pre-compiled template ready for fast repeated HTML or text rendering.
 struct Template: _ops Vec<_Op>,_pool Buf
@@ -129,13 +129,14 @@ _adv_loc(src str,pos,ln,col *uint,to uint):
   if src[*pos]=='\n' { *ln=*ln+1; *col=1 } else: *col=*col+1
   *pos=*pos+1
 
-_set_syn(err ?*Error,src str,off uint,msg str) uses alloc:
+_set_syn(err ?*Error,src str,off,ln,col uint,msg str) uses alloc:
  if e=err:
-  e.clear(); e.kind=ErrorKind.syntax; e.offset=off
-  ln,col=template_html.loc_at(src,off); e.line=ln; e.col=col
+  e.clear(); e.kind=ErrorKind.syntax; e.offset=off; e.line=ln; e.col=col
   e.reason.push(msg); template_html.snippet_at(src,off,&e.snippet)
 
-_compile_in(src str,err ?*Error) Template!bad_tmpl uses alloc:
+/// Pre-compiles template source `src` into bytecode, strictly validating all tags,
+/// expressions, block nesting (`<= 32`), and delimiters. Fills `err` on `bad_tmpl` when provided.
+compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
  if e=err: e.clear()
  ops=vec.with_cap<_Op>(16); pool=str.buf_with_cap(src.len)
  stack _Frame[32]; sp=0; i=0; n=src.len; trim_next=false
@@ -157,16 +158,16 @@ _compile_in(src str,err ?*Error) Template!bad_tmpl uses alloc:
   body_start=i+2
   end_rel=str.find(src[body_start..],close_tok) else {
    msg=if kind_ch=='{': "unclosed '{{' expression tag, expected '}}'" elif kind_ch=='%': "unclosed '{%' block tag, expected '%}'" else: "unclosed '{#' comment tag, expected '#}'"
-   _set_syn(err,src,tag_off,msg); fail bad_tmpl
+   _set_syn(err,src,tag_off,tln,tcol,msg); fail bad_tmpl
   }
   raw_body=src[body_start..body_start+end_rel]; i=body_start+end_rel+2
   if raw_body.len > 0&&raw_body[0]=='-' { _trim_prev_lit(&ops,&pool); raw_body=raw_body[1..] }
   if raw_body.len > 0&&raw_body[raw_body.len - 1]=='-' { trim_next=true; raw_body=raw_body[..raw_body.len - 1] }
   if kind_ch=='#': continue
   body=str.trim(raw_body)
-  if body.len==0 { _set_syn(err,src,tag_off,"empty template tag"); fail bad_tmpl }
+  if body.len==0 { _set_syn(err,src,tag_off,tln,tcol,"empty template tag"); fail bad_tmpl }
   if kind_ch=='{':
-   raw,k=_parse_expr(body,"raw") !bad_tmpl { _set_syn(err,src,tag_off,"invalid expression in '{{ ... }}' tag"); fail bad_tmpl }
+   raw,k=_parse_expr(body,"raw") !bad_tmpl { _set_syn(err,src,tag_off,tln,tcol,"invalid expression in '{{ ... }}' tag"); fail bad_tmpl }
    ko,kl=_intern(&pool,k)
    ops.push(_Op{kind=if raw: _OpKind.raw_var else: _OpKind.var_ a=ko b=kl line=tln col=tcol off=tag_off})
    continue
@@ -174,31 +175,31 @@ _compile_in(src str,err ?*Error) Template!bad_tmpl uses alloc:
   if first||kw=="elif":
    idx=ops.len
    if first:
-    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
-    stack[sp]=_Frame{head_op=idx prev_br=idx off=tag_off}; sp++
+    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
+    stack[sp]=_Frame{head_op=idx prev_br=idx}; sp++
    else:
-    if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
+    if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,tln,tcol,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
     ops[stack[sp - 1].prev_br].jump=idx; stack[sp - 1].prev_br=idx
-   neg,k=_parse_expr(rest,"not") !bad_tmpl { _set_syn(err,src,tag_off,"invalid condition in '{% if %}' or '{% elif %}' tag"); fail bad_tmpl }
+   neg,k=_parse_expr(rest,"not") !bad_tmpl { _set_syn(err,src,tag_off,tln,tcol,"invalid condition in '{% if %}' or '{% elif %}' tag"); fail bad_tmpl }
    ko,kl=_intern(&pool,k)
    ops.push(_Op{kind=if first: _OpKind.if_ else: _OpKind.elif_ a=ko b=kl c=neg as uint line=tln col=tcol off=tag_off})
   elif kw=="else":
-   if rest.len!=0 { _set_syn(err,src,tag_off,"'{% else %}' does not take arguments"); fail bad_tmpl }
-   if sp==0||stack[sp - 1].has_else { _set_syn(err,src,tag_off,"unexpected or duplicate '{% else %}' tag"); fail bad_tmpl }
+   if rest.len!=0 { _set_syn(err,src,tag_off,tln,tcol,"'{% else %}' does not take arguments"); fail bad_tmpl }
+   if sp==0||stack[sp - 1].has_else { _set_syn(err,src,tag_off,tln,tcol,"unexpected or duplicate '{% else %}' tag"); fail bad_tmpl }
    idx=ops.len; ops[stack[sp - 1].prev_br].jump=idx
    ops.push(_Op{kind=if stack[sp - 1].is_for: _OpKind.for_else else: _OpKind.else_ a=stack[sp - 1].head_op line=tln col=tcol off=tag_off})
    stack[sp - 1].prev_br=idx; stack[sp - 1].has_else=true
   elif kw=="for":
-   if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
+   if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
    vname,r1=_split_word(rest); in_kw,lname=_split_word(r1)
-   if vname=="loop" { _set_syn(err,src,tag_off,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
-   if !_valid_ident(vname)||in_kw!="in"||!_valid_expr(lname) { _set_syn(err,src,tag_off,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
+   if vname=="loop" { _set_syn(err,src,tag_off,tln,tcol,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
+   if !_valid_ident(vname)||in_kw!="in"||!_valid_expr(lname) { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
    vo,vl=_intern(&pool,vname); lo,ll=_intern(&pool,lname); idx=ops.len
    ops.push(_Op{kind=_OpKind.for_ a=vo b=vl c=lo d=ll line=tln col=tcol off=tag_off})
-   stack[sp]=_Frame{is_for=true head_op=idx prev_br=idx off=tag_off}; sp++
+   stack[sp]=_Frame{is_for=true head_op=idx prev_br=idx}; sp++
   elif kw=="end":
-   if rest.len!=0 { _set_syn(err,src,tag_off,"'{% end %}' does not take arguments"); fail bad_tmpl }
-   if sp==0 { _set_syn(err,src,tag_off,"unexpected '{% end %}' with no matching open block"); fail bad_tmpl }
+   if rest.len!=0 { _set_syn(err,src,tag_off,tln,tcol,"'{% end %}' does not take arguments"); fail bad_tmpl }
+   if sp==0 { _set_syn(err,src,tag_off,tln,tcol,"unexpected '{% end %}' with no matching open block"); fail bad_tmpl }
    sp--; fr=stack[sp]; end_idx=ops.len; ops[fr.prev_br].jump=end_idx
    if fr.is_for: ops.push(_Op{kind=_OpKind.end_for jump=fr.head_op line=tln col=tcol off=tag_off})
    else:
@@ -206,18 +207,12 @@ _compile_in(src str,err ?*Error) Template!bad_tmpl uses alloc:
     k=ops[fr.head_op].jump
     while k<end_idx&&ops[k].kind==_OpKind.elif_ { ops[k].d=end_idx; k=ops[k].jump }
     ops.push(_Op{kind=_OpKind.end_if line=tln col=tcol off=tag_off})
-  else { _set_syn(err,src,tag_off,"unknown template block tag"); fail bad_tmpl }
+  else { _set_syn(err,src,tag_off,tln,tcol,"unknown template block tag"); fail bad_tmpl }
  if sp!=0:
-  fr=stack[sp - 1]
-  _set_syn(err,src,fr.off,if fr.is_for: "unclosed '{% for %}' block, expected '{% end %}'" else: "unclosed '{% if %}' block, expected '{% end %}'")
+  fr=stack[sp - 1]; op=ops[fr.head_op]
+  _set_syn(err,src,op.off,op.line,op.col,if fr.is_for: "unclosed '{% for %}' block, expected '{% end %}'" else: "unclosed '{% if %}' block, expected '{% end %}'")
   fail bad_tmpl
  Template{_ops=ops _pool=pool}
-
-/// Pre-compiles template source `src` into bytecode, strictly validating all tags,
-/// expressions, block nesting (`<= 32`), and delimiters.
-compile(src str) Template!bad_tmpl uses alloc: _compile_in(src,none)?
-/// Pre-compiles `src` and fills `err` with line, column, reason, and snippet on `bad_tmpl`.
-compile_diag(src str,err *Error) Template!bad_tmpl uses alloc: _compile_in(src,err)?
 
 struct _Loop: for_op uint,name str,item_id,idx,count uint
 enum _ResKind: rnone,rstr,rint,rbool,rlist
@@ -338,37 +333,21 @@ Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error = none)!bad_tmpl 
   fail bad_tmpl
 
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape into `out`.
-Template.render_html_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,true)?
-/// Renders pre-compiled HTML template into `out`, filling `err` on `bad_tmpl`.
-Template.render_html_into_diag(ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc: _render(ctx,out,true,err)?
+Template.render_html_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,true,err)?
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape.
-Template.render_html(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true)?; out }
-/// Renders pre-compiled HTML template, filling `err` on `bad_tmpl`.
-Template.render_html_diag(ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err)?; out }
+Template.render_html(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err)?; out }
 /// Renders pre-compiled `Template` in unescaped plain text mode into `out`.
-Template.render_text_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,false)?
-/// Renders pre-compiled `Template` in plain text mode into `out`, filling `err` on `bad_tmpl`.
-Template.render_text_into_diag(ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc: _render(ctx,out,false,err)?
+Template.render_text_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,false,err)?
 /// Renders pre-compiled `Template` in unescaped plain text mode.
-Template.render_text(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false)?; out }
-/// Renders pre-compiled `Template` in plain text mode, filling `err` on `bad_tmpl`.
-Template.render_text_diag(ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err)?; out }
+Template.render_text(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err)?; out }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape into `out`.
-render_html_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html_into(ctx,out)? }
-/// Compiles and renders HTML template `tmpl` into `out`, filling `err` on `bad_tmpl`.
-render_html_into_diag(tmpl str,ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_html_into_diag(ctx,out,err)? }
+render_html_into(tmpl str,ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_html_into(ctx,out,err)? }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape by default.
-render_html(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html(ctx)? }
-/// Compiles and renders HTML template `tmpl`, filling `err` on `bad_tmpl`.
-render_html_diag(tmpl str,ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_html_diag(ctx,err)? }
+render_html(tmpl str,ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_html(ctx,err)? }
 /// Compiles and renders `tmpl` in unescaped text mode into `out`.
-render_text_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text_into(ctx,out)? }
-/// Compiles and renders `tmpl` in unescaped text mode into `out`, filling `err` on `bad_tmpl`.
-render_text_into_diag(tmpl str,ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_text_into_diag(ctx,out,err)? }
+render_text_into(tmpl str,ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_text_into(ctx,out,err)? }
 /// Compiles and renders `tmpl` in unescaped text mode.
-render_text(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text(ctx)? }
-/// Compiles and renders `tmpl` in unescaped text mode, filling `err` on `bad_tmpl`.
-render_text_diag(tmpl str,ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_text_diag(ctx,err)? }
+render_text(tmpl str,ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_text(ctx,err)? }
 
 test "template HTML escaping, raw values, text mode and comments":
  c=ctx_new(); title="<b title=\"x'&\">"; c.set("title",title); c.set("safe","<b>ok</b>")

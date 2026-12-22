@@ -1,11 +1,35 @@
-//! MIR lowering for structural equality on value structs and fixed-size arrays.
+//! MIR lowering for structural equality on value structs, arrays and optional payloads.
 
-use crate::ast::BinOp;
+use crate::ast::{BinOp, ExprId};
 use crate::mir::lower::{Lowerer, Val};
 use crate::mir::{BlockId, Inst, Local, MBinOp};
 use crate::types::{Ty, TyId};
 
 impl Lowerer<'_> {
+    pub(super) fn lower_cmp(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, lt: TyId, rt: TyId) -> Option<Val> {
+        if let Some(id) = self.c.program.arena.presence_operand(lhs, rhs) {
+            let addr = self.lower_expr_ok(id)?.as_addr();
+            let tag = self.opt_tag_addr(addr, self.c.types.unwrap_opt(lt)?);
+            let has = self.load_scalar(tag, self.c.types.u8_, false);
+            let zero = self.const_u64(0);
+            return Some(Val::Scalar(self.bin(if op == BinOp::Eq { MBinOp::Eq } else { MBinOp::Ne }, has, zero)));
+        }
+        // A by-value left operand must survive a right operand that can replace its storage.
+        let opt = self.c.types.opt_eq_ty(lt, rt);
+        let left = self.lower_expr_ok(lhs)?;
+        let lv = if let Some(ty) = opt && lt != ty {
+            self.coerce_ok(left, lt, ty)?
+        } else if matches!(left, Val::Addr(_)) && self.expr_may_mutate(rhs) {
+            let slot = self.alloc_slot_ty(lt);
+            let copy = self.stack_addr(slot);
+            self.store_val(copy, left, lt);
+            Val::Addr(copy)
+        } else { left };
+        let right = self.lower_expr_ok(rhs)?;
+        let rv = self.coerce_ok(right, rt, opt.unwrap_or(rt))?;
+        Some(Val::Scalar(self.emit_cmp(op, lv, opt.unwrap_or(lt), rv, opt.unwrap_or(rt))))
+    }
+
     pub(super) fn emit_agg_eq(&mut self, op: BinOp, lv: Val, rv: Val, ty: TyId) -> Local {
         if self.c.types.layout(ty).size == 0 {
             return self.const_u64(u64::from(op == BinOp::Eq));
@@ -26,6 +50,20 @@ impl Lowerer<'_> {
     fn emit_agg_eq_addr(&mut self, la: Local, ra: Local, ty: TyId, fail_bb: BlockId) {
         if self.c.types.layout(ty).size == 0 { return; }
         match *self.c.types.get(ty) {
+            Ty::Opt(inner) => {
+                let (ta, tb) = (self.opt_tag_addr(la, inner), self.opt_tag_addr(ra, inner));
+                let a = self.load_scalar(ta, self.c.types.u8_, false);
+                let b = self.load_scalar(tb, self.c.types.u8_, false);
+                let same = self.bin(MBinOp::Eq, a, b);
+                let (matched, present, next) = (self.new_block(), self.new_block(), self.new_block());
+                self.branch(same, matched, fail_bb);
+                self.switch_to(matched);
+                self.branch(a, present, next);
+                self.switch_to(present);
+                self.emit_val_eq_addr(la, ra, inner, fail_bb);
+                self.jump(next);
+                self.switch_to(next);
+            }
             Ty::Struct(sid) => {
                 let fields: Vec<(u64, TyId)> = self.c.types.structs[sid.0 as usize]
                     .fields.iter().map(|f| (f.offset, f.ty)).collect();
@@ -59,7 +97,7 @@ impl Lowerer<'_> {
 
     fn emit_val_eq_addr(&mut self, la: Local, ra: Local, ty: TyId, fail_bb: BlockId) {
         if self.c.types.layout(ty).size == 0 { return; }
-        if matches!(self.c.types.get(ty), Ty::Struct(_) | Ty::Array { .. }) {
+        if matches!(self.c.types.get(ty), Ty::Struct(_) | Ty::Array { .. } | Ty::Opt(_)) {
             self.emit_agg_eq_addr(la, ra, ty, fail_bb);
         } else if self.c.types.is_slice_like(ty) {
             let eq = self.emit_slice_eq(la, ra, 1);

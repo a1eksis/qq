@@ -9,6 +9,22 @@ def _reject(name, hint, count, code):
 
 
 CASES = [
+    _reject("optional_payloads", "optional equality requires", 8, """import std/cell
+struct Owner: n uint
+Owner.close(): n=0
+struct Wrap: value ?Owner
+enum Kind:
+ absent
+ present(n uint)
+owner(a ?Owner,b Owner) bool: a==b
+owners(a,b ?Owner) bool: a!=b
+wrapper(a,b Wrap) bool: a==b
+cell_value(a ?cell.Cell<uint>,b cell.Cell<uint>) bool: b==a
+variant(a ?Kind,b Kind) bool: a==b
+width(a ?byte,b uint) bool: b==a
+sign(a ?int,b uint) bool: a==b
+depth(a ? ?uint,b uint) bool: a==b
+"""),
     _reject("records", "cannot compare aggregates", 3, """struct S: x,y uint
 mixed() bool: S{1,2}==1
 chain(a,b,c S) bool: a<b<c

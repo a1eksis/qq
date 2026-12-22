@@ -236,7 +236,7 @@ f3() uses alloc { p = &vec.new<uint>(); _ = p.len }
 f4() uses alloc { p = &S{b=str.buf_from("hi") n=3}.n; _ = *p }
 f5(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); p = &(if c: a else: b); p.push(1) }
 f6() uses alloc { grow(&vec.new<uint>()) }
-f7() uses alloc { b = str.buf_from("hi"); _ = peek(&S{b=b n=4}) }
+f7() uses alloc { b = str.buf_from("hi"); _ = peek(&S{b=b n=4}); _ = b.len }
 f8(ok bool)!bad uses alloc { finish(&str.buf_from("hi"), gate(ok)?) }
 """, min_count=8, selfhost_strict=True),
 
@@ -254,6 +254,8 @@ main() uses alloc state panic:
  assert(CLOSES == 3)
  finish(&Track{b=str.buf_from("z") tag=10})
  assert(CLOSES == 13)
+ moved=str.buf_from("ab")
+ assert(peek2(&Track{b=moved tag=4}, &Track{b=str.buf_new() tag=8})==2 && CLOSES==25)
  b = str.buf_new()
  b.push_buf(&f"n={42}")
  assert(b.as_str() == "n=42")

@@ -128,7 +128,21 @@ parse_target(s str) (Url,str)!badurl:
  query=if qi<end: s[qi+1..end] else: ""
  (Url{=scheme host path query port},s[ae..end])
 
-/// Normalizes a URL path per RFC 3986 §5.2.4 (resolves `.` and `..` segments without escaping `/`).
+_dot_piece(path str,i,end uint) uint:
+ if i<end&&path[i]=='.': return 1
+ if end-i>=3&&path[i]=='%'&&path[i+1]=='2'&&(path[i+2]=='e'||path[i+2]=='E'): return 3
+ 0
+
+_dot_kind(path str,lo,hi uint) uint:
+ w=_dot_piece(path,lo,hi)
+ if w==0: return 0
+ i=lo+w
+ if i==hi: return 1
+ w=_dot_piece(path,i,hi)
+ if w>0&&i+w==hi: return 2
+ 0
+
+/// Resolves literal and percent-encoded dot segments in HTTP(S) URL paths.
 normalize_path(path str) str.Buf uses alloc:
  n=path.len
  if n==0 { out=str.buf_with_cap(1); out.push_byte('/'); return out }
@@ -136,22 +150,26 @@ normalize_path(path str) str.Buf uses alloc:
  i=0
  while i<n:
   if path[i]=='/':
-   if i+1<n&&path[i+1]=='.':
-    if i+2==n { out.push_byte('/'); break }
-    if i+2<n&&path[i+2]=='/' { i+=2; continue }
-    if i+2<n&&path[i+2]=='.'&&(i+3==n||(i+3<n&&path[i+3]=='/')):
-     while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
-     if out.len>0: out.truncate(out.len-1)
-     if i+3==n { out.push_byte('/'); break }
-     i+=3; continue
    j=i+1; while j<n&&path[j]!='/': j++
+   dots=_dot_kind(path,i+1,j)
+   if dots==1:
+    if j==n { out.push_byte('/'); break }
+    i=j; continue
+   if dots==2:
+    while out.len>0&&out[out.len-1]!='/': out.truncate(out.len-1)
+    if out.len>0: out.truncate(out.len-1)
+    if j==n { out.push_byte('/'); break }
+    i=j; continue
    out.push(path[i..j]); i=j
   else:
-   if path[i]=='.':
-    if i+1==n: break
-    if i+1<n&&path[i+1]=='/' { i+=2; continue }
-    if i+1<n&&path[i+1]=='.'&&(i+2==n||(i+2<n&&path[i+2]=='/')) { i=if i+2==n: n else: i+3; continue }
    j=i; while j<n&&path[j]!='/': j++
+   dots=_dot_kind(path,i,j)
+   if dots==1:
+    if j==n: break
+    i=j+1; continue
+   if dots==2:
+    if j==n { i=n; continue }
+    i=j+1; continue
    out.push(path[i..j]); i=j
  if out.len==0&&path.len>0&&path[0]=='/': out.push_byte('/')
  out
@@ -299,7 +317,10 @@ test "url adversarial RFC 3986 hardening and path normalization":
  // RFC 3986 §5.2.4 path normalization (blocks .. traversal above root).
  n1=normalize_path("/a/b/c/./../../g"); n2=normalize_path("/../../etc/passwd"); n3=normalize_path("/a/b/..")
  n4=normalize_path("/a/b/."); n5=normalize_path(""); n6=normalize_path("mid/content=5/../6")
+ n7=normalize_path("/a/%2e/b"); n8=normalize_path("/a/.%2E/b"); n9=normalize_path("/a/%2e./b")
+ n10=normalize_path("/a/%2E%2e/b"); n11=normalize_path("/a/%2e.x/b"); n12=normalize_path("/a//%2e%2e/b")
  assert(n1.as_str()=="/a/g"&&n2.as_str()=="/etc/passwd"&&n3.as_str()=="/a/"&&n4.as_str()=="/a/b/"&&n5.as_str()=="/"&&n6.as_str()=="mid/6")
+ assert(n7.as_str()=="/a/b"&&n8.as_str()=="/b"&&n9.as_str()=="/b"&&n10.as_str()=="/b"&&n11.as_str()=="/a/%2e.x/b"&&n12.as_str()=="/a/b")
 
 test "preserve absent and empty queries in request targets":
  a,x=parse_target("http://example.test/items#?")?

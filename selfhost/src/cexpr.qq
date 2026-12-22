@@ -92,19 +92,20 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if vbe == NO && fc.sm.is_ptr(bt): fc.eff |= EFF_MEM
   if ex.b != NO: numeric.check_bound(fc, ex.b, "slice bound")
   if ex.c != NO: numeric.check_bound(fc, ex.c, "slice bound")
-  ro = fc.sm.is_const_slice(bt) || fc.sm.is_const_ptr(bt) || fc.sm.is_const_slice(ein) || (ein==NO && fc.sm.einfo[ex.a].is_const_arr)
-  if vbe != NO: ty = if ein == T_STR && vbe == T_U8: T_STR else: fc.sm.mk_slice(vbe, ro)
-  elif infer.contains_void(fc.sm,bt): ty=infer.value_error(fc,id)
+  if infer.contains_void(fc.sm,bt): ty=infer.value_error(fc,id)
   elif bt == T_STR: ty = T_STR
   else:
-   et = fc.sm.elem_ty(bt)
+   et = if vbe != NO: vbe else: fc.sm.elem_ty(bt)
    if et == NO: et = T_U8
    if ein == T_STR && et == T_U8: ty = T_STR
    else:
-    if !ro && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a)):
+    ro = fc.sm.is_const_slice(bt) || fc.sm.is_const_ptr(bt) || fc.sm.is_const_slice(ein)
+    mutable_view = vbe != NO && fc.sm.is_ptr(bt)
+    frozen = !ro && !mutable_view && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a))
+    if frozen && ein != NO && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0:
      if ctx.silent || safety_util.set_has_add(&fc.sm.seen_e114, id):
-      err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' array into mutable slice")
-    ty = fc.sm.mk_slice(et, ro)
+      err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' storage into mutable slice")
+    ty = fc.sm.mk_slice(et, ro || frozen && ein==NO)
  elif k == EK_STRUCT:
   ty = if ex.flag: tuple_chk.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
  elif k == EK_ARRAY:

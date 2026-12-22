@@ -20,8 +20,15 @@ struct FnJob<A,R>: f fn(A) R, arg mem.Uninit<A>, res mem.Uninit<R>, slot WorkSlo
 /// Move the argument into the worker function and store its result for the future.
 FnJob<A,R>.exec() uses alloc mem sync { res.write((f)(arg.take())) }
 
+// Keep rejection outside trust so the caller sees the argument's cleanup effects.
+_start(slot *WorkSlot) sync.Thread!thread uses sync:
+ h=trust { thread_spawn(_run_work,slot as uint) }
+ h!=0 else thread
+ trust { sync.Thread{=h} }
+_discard<J>(jb *J) uses alloc { jb.arg.drop_live(); trust { free(jb) } }
+
 _void_job<A>(f fn(A),arg A) *VoidJob<A> uses alloc:
- trust { jb=alloc(VoidJob<A>.size) as *VoidJob<A>; jb.f=f; jb.arg.write(arg); jb.slot.w=jb; jb }
+ jb=trust { alloc(VoidJob<A>.size) as *VoidJob<A> }; jb.f=f; jb.arg.write(arg); jb.slot.w=jb; jb
 
 /// Handle to a spawned OS thread returning `R`.
 struct Future<R>: th sync.Thread, box *byte, res_ptr *mem.Uninit<R>
@@ -29,10 +36,9 @@ struct Future<R>: th sync.Thread, box *byte, res_ptr *mem.Uninit<R>
 /// Spawn a thread with a typed Send argument and result. Join once for the result.
 /// Dropping the future joins the worker and discards its result.
 go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
- trust:
-  jb=alloc(FnJob<A,R>.size) as *FnJob<A,R>; jb.f=f; jb.arg.write(arg); jb.slot.w=jb
-  th=sync.spawn(_run_work,(&jb.slot) as uint) !thread { jb.arg.drop_in_place(); free(jb); fail thread }
-  Future<R>{=th box=jb as *byte res_ptr=&jb.res}
+ jb=trust { alloc(FnJob<A,R>.size) as *FnJob<A,R> }; jb.f=f; jb.arg.write(arg); jb.slot.w=jb
+ th=_start(&jb.slot) !thread { _discard(jb); fail thread }
+ Future<R>{=th box=trust { jb as *byte } res_ptr=&jb.res}
 
 /// Wait for the worker and take its result exactly once. A second join panics.
 Future<R>.join() R uses alloc sync panic:
@@ -42,18 +48,19 @@ Future<R>.join() R uses alloc sync panic:
 /// Join the worker and drop any unclaimed result.
 Future<R>.close() uses alloc sync:
  _=th.join(); if (box as uint)==0: return
- trust { res_ptr.drop_in_place(); free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
+ if R.has_close: res_ptr.drop_live()
+ trust { free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
 
 /// Spawn a thread with a typed Send argument and no result. The handle joins on scope exit.
 go_void<A>(f fn(A),arg A) sync.Thread!thread uses alloc sync:
  jb=_void_job(f,arg)
- trust { sync.spawn(_run_work,(&jb.slot) as uint) !thread { jb.arg.drop_in_place(); free(jb); fail thread } }
+ _start(&jb.slot) !thread { _discard(jb); fail thread }
 
 /// Submit a typed job to the pool. Rejection drops the argument and returns false.
 pool_submit<A>(p *sync.Pool,f fn(A),arg A) bool uses alloc sync:
  jb=_void_job(f,arg)
- trust { if p.submit(_run_work,(&jb.slot) as uint): return true; jb.arg.drop_in_place(); free(jb) }
- false
+ if trust { p.submit(_run_work,(&jb.slot) as uint) }: return true
+ _discard(jb); false
 
 !_spawn<A,R>(f fn(A) R,arg A) uses alloc sync:
  if R.kind=="void": go_void(f,arg)?
@@ -195,7 +202,9 @@ OneShot<T>.close() uses alloc sync:
  bp.mu.lock(); bp.rc--; rem=bp.rc
  if rem>0&&bp.state==0&&bp.waiters>=rem { bp.wake_gen++; bp.cv.broadcast() }
  bp.mu.unlock()
- if rem==0 { trust { if bp.state==1: bp.val.drop_in_place(); bp.cv.close(); bp.mu.close(); free(bp) } }
+ if rem==0:
+  if T.has_close&&bp.state==1: bp.val.drop_live()
+  bp.cv.close(); bp.mu.close(); trust { free(bp) }
 
 struct ForJob<C>: ctx C, f fn(uint,uint,const *C)
 /// Run the callback on `[lo, hi)` with a read-only pointer to the job context.
@@ -215,7 +224,7 @@ MapJob<T,R>.run(lo,hi uint) uses mem sync:
   else: dst[i]=v
 _drop_at_slice<R>(s []R,i uint):
  if R.size==0 { z uint=0; drop_val(trust { (&z) as *R }) }
- else: trust { drop_val(&s[i]) }
+ else: drop_val(trust { &s[i] })
 
 /// Map a read-only source into an equally sized destination. Pass each input by value. Input elements must be copyable.
 map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync panic:

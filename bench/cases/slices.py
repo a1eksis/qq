@@ -171,6 +171,39 @@ main():
  assert(name<[2][3]const []uint>()=="[2][3]const []uint")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case("slice_const_storage", "temporal", "run", "pass", """import std/vec
+import std/str
+struct Row: name str, fields vec.Vec<str>
+struct Input: row Row, text str.Buf, counts []uint
+Input.label() str: row.name
+copy(h const *Input) Row uses alloc:
+ names=h.row.fields[1..]
+ text=h.text[..]
+ counts=h.counts[..]
+ assert(names[0]=="b" && text[0]=='a' && counts[0]==2)
+ Row{h.label(),vec.from<str>(h.row.fields[..])}
+main() uses alloc:
+ ns=[2]
+ h=Input{Row{"name",vec.from<str>(["a","b"])},str.repeat("a",2),ns[..]}
+ r=copy(&h)
+ assert(r.name=="name" && r.fields[1]=="b")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("slice_const_storage_write", "temporal", "check", "err:E114", """import std/vec
+struct Row: names vec.Vec<str>, counts []uint
+edit(h const *Row):
+ names=h.names[..]
+ counts=h.counts[..]
+ names[0]="a"
+ counts[0]++
+""", min_count=2, must_contain=("cannot mutate through",), selfhost_strict=True),
+    Case("slice_copied_alias", "temporal", "check", "err:E132", """import std/vec
+struct Row: key const *uint, fields vec.Vec<*uint>
+Row.first() const *uint: key
+copy(h *Row) Row uses alloc: Row{h.first(),vec.from<*uint>(h.fields[..])}
+struct Words: key str, fields vec.Vec<str>
+Words.edit() str { fields[0]="new"; key }
+update(h *Words) Words uses alloc: Words{h.edit(),vec.from<str>(h.fields[..])}
+""", min_count=2, selfhost_strict=True),
     Case(
         "slice_const_ranges", "temporal", "check", "err:E114",
         "const DATA uint[_]=[2,5,9]\nf():\n a []uint=DATA[..1]; b []uint=DATA[1..]\n",

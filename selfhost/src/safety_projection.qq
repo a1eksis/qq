@@ -57,13 +57,25 @@ push_address(sc *SCtx,grp,ea uint,em bool,st *State,to_mut bool) uses alloc:
    use gs=vec.new<uint>(); expr_globals(sc,cur,st,&gs)
    for g in gs: _push_addr_pb(sc,to_mut,PlaceBorrow{grp safety_glob.glob_rk(g) 0 trans_mut false})
 
+// A vector copied from an immutable slice owns its buffer. Only its
+// elements can carry mutable access back to the source.
+_element_mutable(sm *Sema,id,ty uint) bool uses alloc:
+ if !safety_util.contains_mut_ptr0(sm,ty): return false
+ e=&sm.ctx.exprs[id]
+ if e.kind==EK_CALL && sm.einfo[e.a].rk==RK_FN && sm.tys[ty].kind==K_STRUCT:
+  fid=sm.einfo[e.a].r1; elem=sm.vec_buf_elem(ty); f=&sm.fns[fid]
+  if elem!=NO && f.ret==ty && f.module==sm.structs[sm.tys[ty].a].module && f.recv==NO && f.par_n==1:
+   arg=sm.fparams[f.par_s].ty
+   if sm.is_const_slice(arg) && sm.tys[arg].a==elem: return safety_arena.has_ext_mut_ptr0(sm,elem)
+ true
+
 // A named array supplied to a field follows the same rule as a call argument.
 push_elem(sc *SCtx,grp,e uint,outer bool,st *State,to_mut bool,dst uint=NO) uses alloc:
  sm=sc.sm; src=sm.einfo[e].ty
  named=dst!=NO && named_array(sm,e)
  view=named && safety.array_view(sm,src,dst)
  transfer=named && !view && sc.sum.is_move_expr(sm,e)
- mutable=outer || transfer || safety_util.contains_mut_ptr0(sm,if dst!=NO: dst else: src)
+ mutable=outer || transfer || _element_mutable(sm,e,if dst!=NO: dst else: src)
  safety_alias.push_arg_borrows(sc,grp,e,mutable,st,to_mut,transfer)
  if view: safety_alias.push_keys(sc,grp,e,mutable,st,to_mut)
 

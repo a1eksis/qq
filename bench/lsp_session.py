@@ -1318,6 +1318,36 @@ def _check_path_dependency_rename(qq, cache, expected_stderr=b""):
             c.send("exit", None)
 
 
+def _check_closed_workspace_references(qq, cache, expected_stderr=b""):
+    with tempfile.TemporaryDirectory(prefix="refs-workspace-", dir=cache.parent) as tmp:
+        root = Path(tmp).resolve()
+        helper, other, main = (root / name for name in ("helper.qq", "other.qq", "main.qq"))
+        helper.write_text("old() uint: 1\n", encoding="utf-8")
+        other.write_text("import helper\nf() uint: helper.old()\n", encoding="utf-8")
+        main.write_text("import helper\nmain(): _=helper.old()\n", encoding="utf-8")
+        env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+        params = {"capabilities": RENAME_CAPABILITIES,
+                  "workspaceFolders": [{"uri": root.as_uri(), "name": "refs-workspace"}]}
+        with stdio_process([str(qq), "lsp"], cwd=root, env=env,
+                           expected_stderr=expected_stderr) as proc:
+            c = Client(proc)
+            assert c.call("initialize", params)["capabilities"]["referencesProvider"]
+            c.send("initialized", {})
+            uri = helper.as_uri()
+            assert not c.edit("Open", helper.read_text(encoding="utf-8"), 1, uri)
+            refs = c.call("textDocument/references", {
+                "textDocument": {"uri": uri},
+                "position": {"line": 0, "character": 0},
+                "context": {"includeDeclaration": False},
+            })
+            got = {(item["uri"], item["range"]["start"]["line"],
+                    item["range"]["start"]["character"], item["range"]["end"]["character"])
+                   for item in refs}
+            assert got == {(main.as_uri(), 1, 17, 20), (other.as_uri(), 1, 17, 20)}, refs
+            assert c.call("shutdown", None) is None
+            c.send("exit", None)
+
+
 def _check_rename_workspaces(qq, cache, expected_stderr=b""):
     def checked(root, entry):
         env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
@@ -1436,6 +1466,7 @@ def check_lsp_rename(qq, cwd, expected_stderr=b""):
         assert answer.get("error", {}).get("code") == -32601, answer
     _check_rename_workspaces(qq, cwd / "workspaces", expected_stderr)
     _check_path_dependency_rename(qq, cwd / "path-dep-cache", expected_stderr)
+    _check_closed_workspace_references(qq, cwd / "references-workspace-cache", expected_stderr)
     print("LSP semantic rename checks passed", flush=True)
 
 

@@ -58,7 +58,7 @@ _header_line(s str,end uint,pos *uint) ?Header:
  Header{name_off=i name_len=col-i val_off=vs val_len=ve-vs}
 
 struct _Head: status, sp1, sp2, boff, cl uint, has_cl, is_ch bool
-_no_framing(st uint) bool: st<200||st==204||st==205
+_no_framing(st uint) bool: st<200||st==204
 _no_body_st(st uint) bool: _no_framing(st)||st==304
 _parse_head(s str,end uint,is_req bool,hs ?*vec.Vec<Header>) ?_Head:
  bad=false; le=http_wire.crlf(s,0,end,&bad)?; h=_Head{boff=end+2}; v10=false; host=false
@@ -146,12 +146,13 @@ _decode(raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_req,is_head bool) _Hea
  _finish(raw,h,max_body,is_req,is_head)?
 _finish(raw *str.Buf,h _Head,max_body uint,is_req,is_head bool) _Head!badhttp|limit uses alloc:
  avail=raw.len-h.boff
+ if h.status==205&&h.has_cl&&h.cl>0: fail badhttp
  if is_head||(!is_req&&_no_body_st(h.status)): avail==0 else badhttp
  elif h.is_ch:
   st=RState{boff=h.boff scan_pos=h.boff}; rc=_chunk_scan(raw,&st,max_body,0,true)
   if rc==_ELIMIT: fail limit
-  rc==_OK else badhttp; raw.truncate(h.boff+st.scan_tot)
- else { len=if h.has_cl: h.cl elif is_req: 0 else: avail; len<=max_body else limit; avail==len else badhttp }
+  rc==_OK else badhttp; if h.status==205&&st.scan_tot>0 { fail badhttp }; raw.truncate(h.boff+st.scan_tot)
+ else { len=if h.has_cl: h.cl elif is_req: 0 else: avail; len<=max_body else limit; h.status!=205||len==0 else badhttp; avail==len else badhttp }
  h
 _parse_resp_impl(raw str.Buf,max_body uint,no_body bool) Resp!badhttp|limit uses alloc { hs=vec.with_cap<Header>(4); h=_decode(&raw,&hs,max_body,false,no_body)?; _response(raw,hs,h) }
 _response(raw str.Buf,hs vec.Vec<Header>,h _Head) Resp uses alloc: Resp{status=h.status body_off=h.boff body_len=raw.len-h.boff =raw headers=hs}
@@ -294,7 +295,7 @@ status_text(code uint) str: match code { 100: "Continue", 101: "Switching Protoc
 _INLINE = 4096
 _resp_prefix(status uint,extra_hdrs,body str) str.Buf!badhttp uses alloc:
  ehk=_check_extra_hdrs(extra_hdrs,0,0); chunk=(ehk&2)!=0
- if ehk==0||status<100||status>599||(chunk&&_no_body_st(status))||((chunk||_no_body_st(status))&&body.len>0): fail badhttp
+ if ehk==0||status<100||status>599||(chunk&&_no_body_st(status))||((chunk||_no_body_st(status)||status==205)&&body.len>0): fail badhttp
  inline_len=if body.len<=_INLINE: body.len else: 0
  b=str.buf_with_cap((if extra_hdrs.len>4096: 128 else: 96+extra_hdrs.len)+inline_len)
  b.push("HTTP/1.1 "); b.push_u64(status); b.push_byte(' '); b.push(status_text(status)); b.push("\r\n"); http_wire.push_extra(&b,extra_hdrs)
@@ -319,7 +320,7 @@ write_resp_ex(c *net.TcpStream,status uint,extra_hdrs,body str)!net uses alloc i
 /// Writes one response within a total header-and-body deadline. A timeout closes `c`.
 write_resp_ex_timeout(c *net.TcpStream,status uint,extra_hdrs,body str,timeout_ms int)!net uses alloc io net: _write_resp_ex_deadline(c,status,extra_hdrs,body,net.deadline_after(timeout_ms)?)?
 _write_resp_deadline(c *net.TcpStream,status uint,ct str,body str,dl uint)!net uses alloc io net:
- if status<100||status>599||!http_wire.clean(ct,false)||(_no_body_st(status)&&body.len>0): fail net
+ if status<100||status>599||!http_wire.clean(ct,false)||((_no_body_st(status)||status==205)&&body.len>0): fail net
  if body.len<=1792&&ct.len<=128 { http_wire.write_resp_small(c,status,status_text(status),ct,body,_no_body_st(status),dl)?; return }
  hb=http_wire.ct_hdr(ct) !badhttp { fail net }; _write_resp_ex_deadline(c,status,hb.as_str(),body,dl)?
 /// Writes an HTTP/1.1 response with `Content-Type` and `Content-Length`.
@@ -450,8 +451,8 @@ test "http parser, chunked TE, security, and loopback":
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
  hb=str.buf_new(); http_wire.push_host(&hb,"::1",8080); http_wire.push_host(&hb,"[::1]",80); http_wire.push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
  nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
- nb205=str.buf_new(); nb205.push("HTTP/1.1 205 Reset Content\r\n\r\n"); r205=parse_resp_buf(nb205,10)?; h205=_resp_prefix(205,"","")?; bad205=false; _=_resp_prefix(205,"","x") !badhttp { bad205=true; str.Buf{} } !_ { str.Buf{} }
- assert(r205.status==205&&r205.body()==""&&!str.contains(h205.as_str(),"Content-Length")&&bad205&&_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
+ nb205=str.buf_new(); nb205.push("HTTP/1.1 205 Reset Content\r\n\r\n"); r205=parse_resp_buf(nb205,10)?; nb205cl=str.buf_new(); nb205cl.push("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"); r205cl=parse_resp_buf(nb205cl,0)?; head205=str.buf_new(); head205.push("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n"); badhead205=false; _=_parse_resp_impl(head205,10,true) !badhttp { badhead205=true; Resp{} } !_ { Resp{} }; h205=_resp_prefix(205,"","")?; bad205=false; _=_resp_prefix(205,"","x") !badhttp { bad205=true; str.Buf{} } !_ { str.Buf{} }
+ assert(r205.status==205&&r205.body()==""&&badhead205&&r205cl.status==205&&r205cl.body()==""&&str.contains(h205.as_str(),"Content-Length: 0")&&bad205&&_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",0)==_OK&&_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 205 Reset Content\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
  assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0&&_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD&&_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")
  sv=serve_listen("127.0.0.1",0)?; port=sv.port()?
  ok=0; args uint[2]=[(&sv) as uint,(&ok) as uint]; th=sync.spawn(_srv_fn,(&args[0]) as uint) !_: trap()

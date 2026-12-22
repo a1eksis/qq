@@ -306,18 +306,25 @@ invalid_close(sm *Sema, fid uint) str uses alloc mem:
   cur = pending.pop() ?? NO
  ""
 
-// A by-value parameter with no custom cleanup can transfer its only
-// move-only field on return. Disarm cleanup when the field value is read.
-pkg return_source(sc *safety_state.SCtx, st *safety_state.State, id uint) uint uses alloc mem:
+// The caller and callee agree on which structural field can move on return.
+pkg return_field_base(sc *safety_state.SCtx,id uint) uint uses alloc mem:
  sm=sc.sm; field=sm.einfo[id]
- if field.rk!=RK_FIELD || field.r3!=0: return id
+ if field.rk!=RK_FIELD || field.r3!=0: return NO
  base=sm.ctx.exprs[id].a; b=sm.einfo[base]
- if b.rk!=RK_LOCAL || b.ty==NO || sm.tys[b.ty].kind!=K_STRUCT || b.r1>=sc.is_param.len || sc.is_param[b.r1]==0: return id
- if safety_state.state_is_path_deferred(sc,st,b.r1,"") || (b.r1<st.inv_own.len && st.inv_own[b.r1].own!=NO): return id
- if explicit_close(sm,b.ty) || safety_flags.is_uninit_struct(sm,field.r1): return id
+ if b.rk!=RK_LOCAL || b.ty==NO || sm.tys[b.ty].kind!=K_STRUCT: return NO
+ if explicit_close(sm,b.ty) || safety_flags.is_uninit_struct(sm,field.r1): return NO
  s=sm.structs[field.r1]
  for i..s.f_n:
-  if i!=field.r2 && sc.sum.is_move_ty(sm,sm.sfields[s.f_s+i].ty): return id
+  if i!=field.r2 && sc.sum.is_move_ty(sm,sm.sfields[s.f_s+i].ty): return NO
+ base
+
+// Disarm the by-value parameter's cleanup when the field value is read.
+pkg return_source(sc *safety_state.SCtx, st *safety_state.State, id uint) uint uses alloc mem:
+ base=return_field_base(sc,id)
+ if base==NO: return id
+ v=sc.sm.einfo[base].r1
+ if v>=sc.is_param.len || sc.is_param[v]==0: return id
+ if safety_state.state_is_path_deferred(sc,st,v,"") || (v<st.inv_own.len && st.inv_own[v].own!=NO): return id
  base
 
 // --- Structural safety predicates ---

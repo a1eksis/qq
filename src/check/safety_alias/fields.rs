@@ -64,7 +64,17 @@ impl Checker<'_> {
 
     pub(super) fn element_mutable(&self, id: ExprId, dest: TyId) -> bool {
         let ty = if dest == NO_TY { self.expr_ty[id.0 as usize] } else { dest };
-        ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new())
+        if ty == NO_TY || !contains_mut_ptr(&self.types, ty, &mut Vec::new()) { return false; }
+        // A vector copied from an immutable slice owns its buffer. Only the
+        // elements can carry mutable access back to the source.
+        if let Some(fid) = self.free_call(id) && let Some((sid, false, elem)) = self.vec_buf_elem(ty) {
+            let f = &self.fns[fid.0 as usize];
+            if f.ret == ty && f.module == self.types.structs[sid.0 as usize].module
+                && let [(_, arg, _)] = f.params.as_slice() && matches!(self.types.get(*arg), Ty::Slice { is_const: true, inner } if *inner == elem) {
+                return safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), elem, &mut Vec::new());
+            }
+        }
+        true
     }
 
     // A named array can move or lend a slice. Its stored borrows keep their own keys.

@@ -31,25 +31,30 @@ impl Checker<'_> {
             && Self::slot_readonly(sum, func, 0) && (sum.fn_arena_mut[i] | sum.fn_backing_mut[i]) & 1 == 0
     }
 
-    // A copied handle can contain no references at all, so an empty borrow
-    // summary is not proof of ownership. Require an actual constructor.
-    fn fresh_constructor(&self, arena: &Arena, id: ExprId, inputs: Option<(FnId, &SafetySummaries)>) -> bool {
+    // The caller takes the binding's cleanup along with the value. Only
+    // direct returns can transfer the sole owning field of a parameter.
+    fn returns_owner(&self, arena: &Arena, f: FnId, id: ExprId, sum: &SafetySummaries) -> bool {
+        if !sum.is_owning_expr(&self.types, &self.expr_ty, id) { return false; }
+        let source = self.return_field_base(arena, id, sum).unwrap_or(id);
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&source) else { return false };
+        self.fns[f.0 as usize].params.iter().any(|(p, t, _)| p == n && *t == self.expr_ty[source.0 as usize])
+    }
+
+    // Building an aggregate consumes its owning locals. A pointer load
+    // can copy a handle even when the borrow summary is empty.
+    fn fresh_constructor(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> bool {
         let mut value = self.expr_ty[id.0 as usize];
-        if let Some((f, sum)) = inputs {
-            // Only direct single-expression factories. No intervening binding can shadow a parameter.
-            if let Some(ExprRes::Local(n)) = self.expr_res.get(&id)
-                && sum.is_owning_expr(&self.types, &self.expr_ty, id)
-                && self.fns[f.0 as usize].params.iter().any(|(p, t, _)| p == n && *t == value) { return true; }
-            while value != NO_TY && let Ty::Array { inner, .. } = *self.types.get(value) { value = inner; }
-        }
+        if self.is_local_expr(id) && sum.is_owning_expr(&self.types, &self.expr_ty, id) { return true; }
+        while value != NO_TY && let Ty::Array { inner, .. } = *self.types.get(value) { value = inner; }
         match arena.get_expr(id).0 {
             Expr::ArrayLit(items) => self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
-                && items.iter().all(|&v| self.fresh_constructor(arena, v, inputs)),
-            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, inputs)),
+                && items.iter().all(|&v| self.fresh_constructor(arena, v, sum)),
+            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, sum)),
             Expr::Call { .. } => self.free_call(id).is_some_and(|f| {
                 (value != NO_TY && self.is_owned_closure(value))
                     || Self::simple_call(arena, id) && (self.independent_scalar(value)
-                        || self.scalar_storage(id) && self.fresh_storage(arena, f))
+                        || self.scalar_storage(id) && self.fresh_storage(arena, f)
+                        || self.getter_result(arena, f).is_some_and(|v| self.returns_owner(arena, f, v, sum)))
             }),
             Expr::None => true,
             Expr::Str(_) => self.expr_ty[id.0 as usize] == self.types.str_,
@@ -163,16 +168,12 @@ impl Checker<'_> {
         found
     }
 
-    pub(super) fn fresh_base(&self, arena: &Arena, id: ExprId, storage: bool) -> bool {
-        self.fresh_result(arena, id, storage, None, None)
-    }
-
-    pub(super) fn fresh_base_with(&self, arena: &Arena, id: ExprId, storage: bool, sum: &SafetySummaries) -> bool {
-        self.fresh_result(arena, id, storage, None, Some(sum))
+    pub(super) fn fresh_base(&self, arena: &Arena, id: ExprId, storage: bool, sum: &SafetySummaries) -> bool {
+        self.fresh_result(arena, id, storage, false, sum)
     }
 
     fn fresh_tail(&self, arena: &Arena, body: &[StmtId], storage: bool,
-                  length: Option<&SafetySummaries>, sum: Option<&SafetySummaries>) -> bool {
+                  length: bool, sum: &SafetySummaries) -> bool {
         let Some((&last, prefix)) = body.split_last() else { return false };
         if self.stmts_diverge(arena, prefix) { return true; }
         match arena.get_stmt(last).0 {
@@ -190,7 +191,7 @@ impl Checker<'_> {
     }
 
     fn fresh_branches<'a>(&self, arena: &Arena, branches: impl IntoIterator<Item = &'a [StmtId]>,
-                      storage: bool, length: Option<&SafetySummaries>, sum: Option<&SafetySummaries>) -> bool {
+                      storage: bool, length: bool, sum: &SafetySummaries) -> bool {
         branches.into_iter().all(|body| self.fresh_tail(arena, body, storage, length, sum))
     }
 
@@ -228,7 +229,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn fresh_result(&self, arena: &Arena, mut id: ExprId, storage: bool, length: Option<&SafetySummaries>, sum: Option<&SafetySummaries>) -> bool {
+    pub(super) fn fresh_result(&self, arena: &Arena, mut id: ExprId, storage: bool, length: bool, sum: &SafetySummaries) -> bool {
         let value = self.expr_ty[id.0 as usize];
         loop {
             match arena.get_expr(id).0 {
@@ -241,23 +242,23 @@ impl Checker<'_> {
                 | Expr::Catch { .. } | Expr::Trust { .. } | Expr::Coalesce { .. }
                     if value != NO_TY && self.is_owned_closure(value) => return true,
                 Expr::IfExpr { then_body, elifs, else_body, .. }
-                    if value != NO_TY && sum.is_some_and(|s| s.is_owning_ty(&self.types, value)) => {
+                    if value != NO_TY && sum.is_owning_ty(&self.types, value) => {
                     let branches = std::iter::once(then_body.as_slice())
                         .chain(elifs.iter().map(|(_, _, body)| body.as_slice()))
                         .chain(std::iter::once(else_body.as_slice()));
                     return self.fresh_branches(arena, branches, storage, length, sum);
                 }
                 Expr::MatchExpr { arms, .. }
-                    if value != NO_TY && sum.is_some_and(|s| s.is_owning_ty(&self.types, value)) => {
+                    if value != NO_TY && sum.is_owning_ty(&self.types, value) => {
                     return self.fresh_branches(arena, arms.iter().map(|arm| arm.body.as_slice()), storage, length, sum);
                 }
-                Expr::StructLit { .. } | Expr::ArrayLit(_) => return length.is_some() || self.fresh_constructor(arena, id, None),
+                Expr::StructLit { .. } | Expr::ArrayLit(_) => return length || self.fresh_constructor(arena, id, sum),
                 Expr::Call { .. } => break,
                 _ => return false,
             }
         }
         if self.fresh_std_owner(id) { return true; }
-        if storage && let Some(sum) = sum {
+        if storage {
             let callee = match self.expr_res.get(&id) {
                 Some(&ExprRes::MethodCall { func, .. }) => Some(func),
                 _ => self.free_call(id),
@@ -272,7 +273,6 @@ impl Checker<'_> {
             let (Stmt::Expr(v) | Stmt::Return(Some(v))) = *arena.get_stmt(*tail).0 else { return None };
             (!super::fstr::may_exit(arena, cond)).then_some(v)
         });
-        let inputs = length.filter(|_| self.fn_bodies[f.0 as usize].4.len() == 1).map(|sum| (f, sum));
-        result.is_some_and(|v| self.fresh_constructor(arena, v, inputs))
+        result.is_some_and(|v| self.fresh_constructor(arena, v, sum) || self.returns_owner(arena, f, v, sum))
     }
 }

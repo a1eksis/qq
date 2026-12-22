@@ -194,6 +194,13 @@ impl Checker<'_> {
         Some((owner, depth))
     }
 
+    pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
+        if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
+            let owners = self.expr_owners(arena, id, sum, sc, st).0;
+            self.check_live_borrow(sc, st, id, arena.get_expr(id).1, owners.into_iter());
+        }
+    }
+
     pub(super) fn invalidate_temp(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if let Some(&(method, _)) = self.drops.implicit.temps.get(&id) {
             self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, id.0 | (1 << 30), arena.get_expr(id).1);

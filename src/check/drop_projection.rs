@@ -40,13 +40,6 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
-        if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
-            let owners = self.expr_owners(arena, id, sum, sc, st).0;
-            self.check_live_borrow(sc, st, id, arena.get_expr(id).1, owners.into_iter());
-        }
-    }
-
     // Only stored views outlive the expression. Synchronous calls may borrow a pending owner.
     pub(super) fn check_temporary_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
         let ty = self.expr_ty[id.0 as usize];
@@ -170,7 +163,7 @@ impl Checker<'_> {
             Expr::Call { .. } if self.free_call(recv).is_some_and(|f| !self.fns[f.0 as usize].fallible) => {}
             _ => return,
         }
-        if self.fresh_base(arena, recv, false) { self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref); }
+        if self.fresh_base(arena, recv, false, sum) { self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Deref); }
     }
 
     // A const pointer may borrow the fresh record or one scalar field through dispatch.
@@ -182,7 +175,7 @@ impl Checker<'_> {
             Expr::StructLit { .. } | Expr::Call { .. } | Expr::Try(_) | Expr::FStr(_) if self.is_ty(place, |t| matches!(t, Ty::Struct(_))) => place,
             _ => return,
         };
-        if !sum.is_owning_expr(&self.types, &self.expr_ty, base) || !self.fresh_base_with(arena, base, self.scalar_storage(base), sum) { return; }
+        if !sum.is_owning_expr(&self.types, &self.expr_ty, base) || !self.fresh_base(arena, base, self.scalar_storage(base), sum) { return; }
         let f = match self.expr_res.get(&call) {
             Some(&ExprRes::MethodCall { func, .. }) => func,
             _ => if let Some(f) = self.free_call(call) { f } else { return },
@@ -204,7 +197,7 @@ impl Checker<'_> {
         if sc.auto.caller.is_none() || self.fns[func.0 as usize].fallible
             || !sum.is_owning_expr(&self.types, &self.expr_ty, recv)
             || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0) { return; }
-        if !self.fresh_base_with(arena, recv, self.scalar_storage(recv), sum) && !self.fresh_buf_method(sum, recv) { return; }
+        if !self.fresh_base(arena, recv, self.scalar_storage(recv), sum) && !self.fresh_buf_method(sum, recv) { return; }
         match self.expr_res.get(&call) {
             Some(&ExprRes::Fn(f) | &ExprRes::MethodCall { func: f, .. }) => {
                 let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
@@ -240,7 +233,7 @@ impl Checker<'_> {
             }
         }
         if !self.computed_owner(arena, owner)
-            && !self.fresh_base_with(arena, owner, self.scalar_storage(owner), sum) { return None; }
+            && !self.fresh_base(arena, owner, self.scalar_storage(owner), sum) { return None; }
         if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {
             if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; return Some(owner); }
             if *mode != FStrMode::Owned { return Some(owner); }
@@ -249,8 +242,6 @@ impl Checker<'_> {
         Some(owner)
     }
 
-    // A value-producing branch materializes a single receiver. Its selected
-    // source must move before the branch-local cleanup runs.
     // The base has been acquired before an index can return. Only walk its
     // address chain, leaving initializer cleanups at their original boundaries.
     fn pending_projection(&self, arena: &Arena, mut base: ExprId, sum: &SafetySummaries, sc: &mut SCtx) -> Option<(ExprId, usize)> {
@@ -277,8 +268,9 @@ impl Checker<'_> {
 
     fn temp_place_root(&self, arena: &Arena, mut cur: ExprId, sum: &SafetySummaries, follow_vec: bool) -> Option<ExprId> {
         loop {
+            // A try or identity cast owns the cleanup of its successful result.
+            if self.temporary_owner(arena, cur, sum).is_some() { return Some(cur); }
             cur = projection_source(arena, cur);
-            if let Some(owner) = self.temporary_owner(arena, cur, sum) { return Some(owner); }
             match *arena.get_expr(cur).0 {
                 Expr::Field { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Struct(_))) => cur = base,
                 Expr::Index { base, .. } if self.is_ty(base, |t| matches!(t, Ty::Array { .. }))
@@ -300,15 +292,25 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_close_temp(&mut self, arena: &Arena, cid: ExprId, target: ExprId, sum: &SafetySummaries, sc: &mut SCtx) {
-        if sc.in_trust { return; }
+    fn fresh_close_value(&self, arena: &Arena, place: ExprId, sum: &SafetySummaries) -> bool {
+        sum.is_owning_expr(&self.types, &self.expr_ty, place)
+            && !matches!(arena.get_expr(projection_source(arena, place)).0,
+                Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Coalesce { .. } | Expr::Trust { .. })
+            && self.fresh_base(arena, place, self.scalar_storage(place), sum)
+    }
+
+    // Explicit cleanup skips ordinary call argument checking. Acquire a fresh
+    // receiver first so its input moves and any early returns are recorded.
+    pub(super) fn close_explicit(&mut self, arena: &Arena, cid: ExprId, target: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let inner = match *arena.get_expr(target).0 { Expr::AddrOf(p) => p, _ => target };
-        let src = projection_source(arena, inner);
-        if !matches!(arena.get_expr(src).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Coalesce { .. } | Expr::Trust { .. })
-            && sum.is_owning_expr(&self.types, &self.expr_ty, src)
-            && self.fresh_base_with(arena, src, self.scalar_storage(src), sum) { return; }
-        if self.temp_place_root(arena, inner, sum, true).is_some() {
-            self.emit_e123(sc, cid, arena.get_expr(cid).1, "cannot close a temporary owner (bind it first)".into());
+        let span = arena.get_expr(cid).1;
+        if self.fresh_close_value(arena, inner, sum) {
+            self.safety_expr(arena, inner, sum, sc, st, Dest::Move);
+            if !st.diverged { self.check_temp_cleanup(arena, sc, st, sum, inner); }
+        } else if !sc.in_trust && self.temp_place_root(arena, inner, sum, true).is_some() {
+            self.emit_e123(sc, cid, span, "cannot close a temporary owner (bind it first)".into());
+        } else {
+            self.close_target(arena, cid, target, span, sum, sc, st, "close");
         }
     }
 
@@ -331,17 +333,14 @@ impl Checker<'_> {
         if later_exit { return None; }
         let Expr::AddrOf(place) = *arena.get_expr(arg).0 else { return None };
         let Some(&ExprRes::Fn(f) | &ExprRes::MethodCall { func: f, .. }) = res else { return None };
-        let src = projection_source(arena, place);
-        (!matches!(arena.get_expr(src).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Coalesce { .. } | Expr::Trust { .. })
-            && sum.must_close_slot(f, pi + 1) && sum.is_owning_expr(&self.types, &self.expr_ty, place)
-            && self.fresh_base_with(arena, place, self.scalar_storage(place), sum)).then_some(arg)
+        (sum.must_close_slot(f, pi + 1) && self.fresh_close_value(arena, place, sum)).then_some(arg)
     }
 
     pub(super) fn plan_fstr_part(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, x: ExprId) {
         let base = match arena.get_expr(x).0 { Expr::AddrOf(b) => *b, _ => x };
         if sum.is_owning_expr(&self.types, &self.expr_ty, base)
             && !matches!(self.expr_res.get(&base), Some(ExprRes::FStr { mode, .. }) if *mode != FStrMode::Owned)
-            && self.fresh_base_with(arena, base, self.scalar_storage(base), sum) {
+            && self.fresh_base(arena, base, self.scalar_storage(base), sum) {
             self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
         }
     }
@@ -451,7 +450,7 @@ impl Checker<'_> {
     fn length_source(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, root: ExprId) {
         self.projection_values(arena, &Stmt::Expr(root), &mut |this, id| {
             if !sum.is_owning_expr(&this.types, &this.expr_ty, id) { return; }
-            if this.fresh_result(arena, id, false, Some(sum), None) {
+            if this.fresh_result(arena, id, false, true, sum) {
                 this.drop_temp(arena, sc, id, sc.in_trust, Temp::Discard);
             } else {
                 this.warn_projection(arena, sc, sum, id);
@@ -484,7 +483,7 @@ impl Checker<'_> {
             bt != NO_TY && self.vec_buf_elem(bt).is_some()
         };
         if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
-            && independent() && self.fresh_base_with(arena, base, storage, sum) {
+            && independent() && self.fresh_base(arena, base, storage, sum) {
             self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
             return true;
         }

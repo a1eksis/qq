@@ -293,8 +293,6 @@ Chan<T>._mark_closed() uses sync:
 /// Stops sends and wakes waiters. Receivers can still drain queued values.
 Chan<T>.shutdown() uses sync { _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock() }
 
-_drop_slot<T>(sl *_CSlot<T>): drop_val(trust { sl.val.as_ptr() })
-
 /// Drops unread values and frees storage. Call after other channel users finish.
 Chan<T>.close() uses alloc sync:
  if !mu._live(): return
@@ -304,7 +302,7 @@ Chan<T>.close() uses alloc sync:
   h=head.load(); ft=tail.load()&(~_CLOSED_BIT)
   while h<ft:
    sl=trust { &slots[if mask!=_NO_MASK: h&mask elif cap>0: h%cap else: 0] }
-   if sl.seq.load()==(h<<1)+1: _drop_slot(sl)
+   if sl.seq.load()==(h<<1)+1: sl.val.drop_live()
    h++
  trust { if (slots as uint)!=0 { free(slots as *byte); slots=0 as *_CSlot<T> } }
  mu.unlock(); not_empty.close(); not_full.close(); mu.close()

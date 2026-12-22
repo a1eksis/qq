@@ -85,21 +85,26 @@ impl Checker<'_> {
         }
     }
 
-    // Returning the only move-only field of a by-value parameter transfers
-    // the whole binding. The flag action belongs to the field read, since
-    // evaluating its base address need not emit an expression.
-    pub(super) fn consume_field(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret: bool) {
-        let mut source = id;
-        if ret && let Expr::Field { base, .. } = *arena.get_expr(id).0
-            && let Some(&ExprRes::FieldAccess(s, field)) = self.expr_res.get(&id)
-            && let Expr::Ident(n) = arena.get_expr(base).0 && self.is_local_expr(base)
-            && self.is_ty(base, |t| matches!(*t, Ty::Struct(_)))
-            && let Some(v) = sc.lookup(n) && sc.params.contains_key(&v)
-            && !st.is_path_deferred(v, "") && !st.invalidated.contains_key(&v)
+    // The same transfer disarms the callee's binding and proves that
+    // a scalar projection in the caller owns the returned temporary.
+    pub(super) fn return_field_base(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> Option<ExprId> {
+        let Expr::Field { base, .. } = *arena.get_expr(id).0 else { return None };
+        let &ExprRes::FieldAccess(s, field) = self.expr_res.get(&id)? else { return None };
+        (self.is_local_expr(base) && self.is_ty(base, |t| matches!(*t, Ty::Struct(_)))
             && !self.explicit_close(self.expr_ty[base.0 as usize])
             && !super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), s)
             && self.types.structs[s.0 as usize].fields.iter().enumerate()
-                .all(|(i, f)| i == field || !sum.is_move_ty(&self.types, f.ty))
+                .all(|(i, f)| i == field || !sum.is_move_ty(&self.types, f.ty))).then_some(base)
+    }
+
+    // The flag action belongs to the field read. Evaluating the base
+    // address need not emit an expression.
+    pub(super) fn consume_field(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, ret: bool) {
+        let mut source = id;
+        if ret && let Some(base) = self.return_field_base(arena, id, sum)
+            && let Expr::Ident(n) = arena.get_expr(base).0
+            && let Some(v) = sc.lookup(n) && sc.params.contains_key(&v)
+            && !st.is_path_deferred(v, "") && !st.invalidated.contains_key(&v)
         {
             source = base;
         }

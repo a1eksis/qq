@@ -350,8 +350,9 @@ Map<K,V>._insert_idx(key K) uint uses alloc mem:
   if ft==U64_MAX&&((~w)&SWAR_HIGH)!=0: ft=g
   g=(g+1)&gmask
 
-Map<K,V>._set_slow(key K,val V) uses alloc mem { r=_insert_idx(key); sp=slots+(r>>1)*map_iter.Slot<K,V>.size; if (r&1)==0&&V.has_close { sp.val.drop_in_place() }; store(sp.val.as_ptr(),val) }
-Map<K,V>._set_str_slow(kp const *byte,kl uint,val V) uses alloc mem: if K.kind=="str": _set_slow(if kl==0: "" else: kp[..kl] as str,val)
+Map<K,V>._set_slow(key K,val V) uses alloc:
+ r=trust { _insert_idx(key) }; sp=trust { slots+(r>>1)*map_iter.Slot<K,V>.size }
+ if V.has_close&&(r&1)==0 { trust { &sp.val }.drop_live() }; trust { store(sp.val.as_ptr(),val) }
 Map<K,V>._get_str_slow(kp const *byte,kl uint) ?V uses mem:
  if K.kind=="str"&&!V.has_close:
   h=if keyed: sip13_raw(seed,k1,kp,kl) elif kl>16 { h1=seed^kl; h2=seed^WY_K1; i=0; while kl-i>16 { h1=(h1^u64_le(kp,i))*WY_M1; h2=(h2^u64_le(kp,i+8))*WY_M2; i+=16 }; wymix((h1^u64_le(kp,kl-16))^WY_M1,(h2^u64_le(kp,kl-8))^WY_M2) } elif kl>=8: wymix(u64_le(kp,0)^seed^kl,u64_le(kp,kl-8)^WY_K1) elif kl>=4: wymix((seed^kl)^((u32_le(kp,0)<<32)|u32_le(kp,kl-4)),WY_M1) elif kl>0: wymix((seed^kl)^(((kp[0] as uint)<<16)|((kp[kl>>1] as uint)<<8)|(kp[kl-1] as uint)),WY_M1) else: wymix(seed,WY_M1)
@@ -393,25 +394,24 @@ Map<K,V>.entry(key K) *V uses alloc:
   sp.val.as_ptr()
 /// Inserts or updates `key` with `val`, dropping any replaced owner.
 Map<K,V>.set(key K,val V) uses alloc:
- trust:
-  cp=cap
-  if K.kind=="str" { if fill>=cp-(cp>>3)||keyed||key.len<8||key.len>16 { _set_str_slow(key.ptr,key.len,val); return } }
-  elif K.is_int||K.kind=="bool"||K.is_plain_enum { if fill>=cp-(cp>>3)||keyed { _set_slow(key,val); return } }
-  else { _set_slow(key,val); return }
-  h=if K.kind=="str" { ha=u64_le(key.ptr,0)^seed^key.len; hb=u64_le(key.ptr,key.len-8)^WY_K1; hl=ha*hb; umulh(ha,hb)^hl } else: wymix1((key as uint)^seed)
-  gmask=(cp>>3)-1; c=ctrl; sl=slots; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
-  while true:
-   w=c[g]; em=swar_eq(w,tpat)
-   while em!=0:
-    sp=sl+((g<<3)+(ctz(em)>>3))*map_iter.Slot<K,V>.size; akp=sp.key.as_const_ptr()
-    hit=if K.kind=="str": (*akp).len==key.len&&((*akp).ptr==key.ptr||(u64_le((*akp).ptr,0)==u64_le(key.ptr,0)&&u64_le((*akp).ptr,key.len-8)==u64_le(key.ptr,key.len-8))) else: *akp==key
-    if hit { if V.has_close { sp.val.drop_in_place() }; store(sp.val.as_ptr(),val); return }
-    em&=em-1
-   emp=swar_empty(w)
-   if emp!=0 { sh=ctz(emp)&56; c[g]=w|((tpat&0xff)<<sh); fill++; len++; sp=sl+((g<<3)+(sh>>3))*map_iter.Slot<K,V>.size; store(sp.key.as_ptr(),key); store(sp.val.as_ptr(),val); return }
-   if ((~w)&SWAR_HIGH)!=0: break
-   g=(g+1)&gmask
-  if K.kind=="str": _set_str_slow(key.ptr,key.len,val) else: _set_slow(key,val)
+ cp=cap
+ if K.kind=="str" { if fill>=cp-(cp>>3)||keyed||key.len<8||key.len>16 { _set_slow(key,val); return } }
+ elif K.is_int||K.kind=="bool"||K.is_plain_enum { if fill>=cp-(cp>>3)||keyed { _set_slow(key,val); return } }
+ else { _set_slow(key,val); return }
+ h=trust { if K.kind=="str" { ha=u64_le(key.ptr,0)^seed^key.len; hb=u64_le(key.ptr,key.len-8)^WY_K1; hl=ha*hb; umulh(ha,hb)^hl } else: wymix1((key as uint)^seed) }
+ gmask=(cp>>3)-1; c=ctrl; sl=slots; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
+ while true:
+  w=trust { c[g] }; em=swar_eq(w,tpat)
+  while em!=0:
+   os=ctz(em)>>3; sp=trust { sl+((g<<3)+os)*map_iter.Slot<K,V>.size }
+   hit=trust { if K.kind=="str" { akp=sp.key.as_const_ptr(); (*akp).len==key.len&&((*akp).ptr==key.ptr||(u64_le((*akp).ptr,0)==u64_le(key.ptr,0)&&u64_le((*akp).ptr,key.len-8)==u64_le(key.ptr,key.len-8))) } else: *sp.key.as_const_ptr()==key }
+   if hit { if V.has_close { trust { &sp.val }.drop_live() }; trust { store(sp.val.as_ptr(),val) }; return }
+   em&=em-1
+  emp=swar_empty(w)
+  if emp!=0: trust { sh=ctz(emp)&56; c[g]=w|((tpat&0xff)<<sh); fill++; len++; sp=sl+((g<<3)+(sh>>3))*map_iter.Slot<K,V>.size; store(sp.key.as_ptr(),key); store(sp.val.as_ptr(),val); return }
+  if ((~w)&SWAR_HIGH)!=0: break
+  g=(g+1)&gmask
+ _set_slow(key,val)
 /// Returns a copy of `key`'s value for non-owning `V`, or `none` if absent. Use `get_ref` or `get_mut` for owners.
 Map<K,V>.get(key K) ?V:
  if V.has_close { assert(false); return none }
@@ -440,23 +440,23 @@ Map<K,V>.has(key K) bool: trust { _find(key)!=U64_MAX }
 /// Removes `key` if present, dropping any owned key/value, and returns whether it existed.
 Map<K,V>.remove(key K) bool:
  if len==0: return false
- trust:
-  idx=_find(key); if idx==U64_MAX: return false
-  g=idx>>3; sh=(idx&7)<<3; w=ctrl[g]; sp=slots+idx*map_iter.Slot<K,V>.size
-  sp.key.drop_in_place(); sp.val.drop_in_place()
-  if swar_empty(w)!=0 { ctrl[g]=w&(~(0xff<<sh)); fill-- } else: ctrl[g]=(w&(~(0xff<<sh)))|(1<<sh)
-  len--; true
-Map<K,V>._drop_live() uses mem:
+ idx=trust { _find(key) }; if idx==U64_MAX: return false
+ g=idx>>3; sh=(idx&7)<<3; w=trust { ctrl[g] }
+ if K.has_close { trust { &slots[idx].key }.drop_live() }; if V.has_close { trust { &slots[idx].val }.drop_live() }
+ trust { if swar_empty(w)!=0 { ctrl[g]=w&(~(0xff<<sh)); fill-- } else: ctrl[g]=(w&(~(0xff<<sh)))|(1<<sh) }
+ len--; true
+Map<K,V>._drop_live():
  if (K.has_close||V.has_close)&&len>0:
-  ng=cap>>3; ssz=map_iter.Slot<K,V>.size
+  ng=cap>>3
   for gi..ng:
-   lm=ctrl[gi]&SWAR_HIGH
+   lm=trust { ctrl[gi]&SWAR_HIGH }
    while lm!=0:
-    os=ctz(lm)>>3; lm&=lm-1; sp=slots+((gi<<3)+os)*ssz; sp.key.drop_in_place(); sp.val.drop_in_place()
+    os=ctz(lm)>>3; lm&=lm-1; idx=(gi<<3)+os
+    if K.has_close { trust { &slots[idx].key }.drop_live() }; if V.has_close { trust { &slots[idx].val }.drop_live() }
 /// Drops all live entries while retaining allocated capacity.
-Map<K,V>.clear(): if cap>0 { trust { _drop_live(); memzero(ctrl as *byte,cap) }; len=0; fill=0 }
+Map<K,V>.clear(): if cap>0 { _drop_live(); trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
 /// Drops all live entries, frees storage, and resets the map to empty.
-Map<K,V>.close() uses alloc: if cap>0 { trust { _drop_live(); free(ctrl as *byte); ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V> }; cap=0; len=0; fill=0 }
+Map<K,V>.close() uses alloc: if cap>0 { _drop_live(); trust { free(ctrl as *byte); ctrl=0 as *uint; slots=0 as *map_iter.Slot<K,V> }; cap=0; len=0; fill=0 }
 /// Returns an independent shallow copy of the map (non-owning `K` and `V` only).
 Map<K,V>.clone() Map<K,V> uses alloc:
  if K.has_close||V.has_close { assert(false); return new<K,V>() }

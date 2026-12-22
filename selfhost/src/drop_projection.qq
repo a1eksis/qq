@@ -34,26 +34,33 @@ _fresh_buf_method(sc *SCtx,id uint) bool:
  if sum.is_move_ty(sm,ty) || sum.has_ar[sid]!=0: return false
  safety_index.slot_readonly(sum,fid,0) && ((sum.arena_mut[fid]|sum.backing_mut[fid])&1)==0
 
-// A copied handle may have an empty borrow summary. Require construction,
-// recursively excluding borrowed owners and hidden control-flow exits.
-_fresh_constructor(sm *Sema, id uint, inputs uint=NO) bool:
- ex = sm.ctx.exprs[id]; value=sm.einfo[id].ty
- if inputs!=NO:
-  // Only direct single-expression factories. A parameter passes its ownership on.
-  ei=sm.einfo[id]
-  if ei.rk==RK_LOCAL && ei.r1<sm.fns[inputs].par_n && value<sm.ty_flags.len && (sm.ty_flags[value]&8)!=0: return true
-  while value!=NO && sm.tys[value].kind==K_ARRAY: value=sm.tys[value].a
+// A direct getter transfers an owning parameter or its sole owning field.
+_returns_owner(sc *SCtx,fid,id uint) bool uses alloc mem:
+ sm=sc.sm
+ if id==NO || !sc.sum.is_owning_expr(sm,id): return false
+ base=drop_plan.return_field_base(sc,id)
+ ei=sm.einfo[if base==NO: id else: base]
+ ei.rk==RK_LOCAL && ei.r1<sm.fns[fid].par_n
+
+// Building an aggregate consumes its owning locals. A pointer load
+// can copy a handle even when the borrow summary is empty.
+_fresh_constructor(sc *SCtx, id uint) bool uses alloc mem:
+ sm=sc.sm; ex=sm.ctx.exprs[id]; value=sm.einfo[id].ty
+ if sm.einfo[id].rk==RK_LOCAL && sc.sum.is_owning_ty(sm,value): return true
+ while value!=NO && sm.tys[value].kind==K_ARRAY: value=sm.tys[value].a
  if ex.kind == EK_ARRAY:
   if sm.tys[sm.einfo[id].ty].kind != K_ARRAY: return false
-  for i..ex.b { if !_fresh_constructor(sm, sm.ctx.ids[ex.a + i],inputs): return false }
+  for i..ex.b { if !_fresh_constructor(sc,sm.ctx.ids[ex.a+i]): return false }
   return true
  if ex.kind == EK_STRUCT:
-  for i..ex.c { if !_fresh_constructor(sm, sm.ctx.lfields[ex.b + i].val,inputs): return false }
+  for i..ex.c { if !_fresh_constructor(sc,sm.ctx.lfields[ex.b+i].val): return false }
   return true
  if ex.kind == EK_CALL:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
-  return _plain(sm, value) || owned.is_closure(sm,value) || (safety_field.scalar_storage(sm, ty) && (_buf_result(sm, ci.r1, ty) || safety_field.fresh_storage(sm, ci.r1, ty)))
+  if _plain(sm,value) || owned.is_closure(sm,value): return true
+  if safety_field.scalar_storage(sm,ty) && (_buf_result(sm,ci.r1,ty) || safety_field.fresh_storage(sm,ci.r1,ty)): return true
+  return _returns_owner(sc,ci.r1,safety_util.getter_result(sm,ci.r1))
  if ex.kind == EK_NONE: return true
  if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
@@ -105,7 +112,7 @@ _fresh_storage_fn(sc *SCtx, fid uint, seen *Vec<uint>) bool uses alloc:
     found = true
  _ = seen.pop(); found
 
-_fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc:
+_fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  if n==0: return false
  if safety_util.block_exits(sc.sm,s,n-1): return true
  ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
@@ -116,13 +123,13 @@ _fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc:
  if st.kind==SK_TRUST: return _fresh_tail(sc,st.a,st.b,storage,length)
  false
 
-_fresh_if(sc *SCtx, id uint, storage, length bool) bool uses alloc:
+_fresh_if(sc *SCtx, id uint, storage, length bool) bool uses alloc mem:
  d=sc.sm.ctx.ifs[id]
  if !_fresh_tail(sc,d.th_s,d.th_n,storage,length): return false
  for i..d.el_n { e=sc.sm.ctx.elifs[d.el_s+i]; if !_fresh_tail(sc,e.b_s,e.b_n,storage,length): return false }
  _fresh_tail(sc,d.eb_s,d.eb_n,storage,length)
 
-_fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc:
+_fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  for i..n { a=sc.sm.ctx.arms[s+i]; if !_fresh_tail(sc,a.b_s,a.b_n,storage,length): return false }
  true
 
@@ -152,7 +159,7 @@ _fresh_std_owner(sm *Sema, fi uint) bool:
  if f.name=="pop": f.par_n==0 && sm.is_opt(f.ret) && sm.unwrap_opt(f.ret)==t
  else: f.par_n==1 && f.ret==t
 
-_fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc:
+_fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc mem:
  sm = sc.sm; id = base
  while true:
   kind = sm.ctx.exprs[id].kind; ea = sm.ctx.exprs[id].a; eb = sm.ctx.exprs[id].b; ec = sm.ctx.exprs[id].c
@@ -164,7 +171,7 @@ _fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses allo
   if (kind in EK_STRUCT,EK_CALL,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE) && owned.is_closure(sm,sm.einfo[base].ty): return true
   if kind==EK_IF && sc.sum.is_owning_ty(sm,sm.einfo[base].ty): return _fresh_if(sc,ea,storage,length)
   if kind==EK_MATCH && sc.sum.is_owning_ty(sm,sm.einfo[base].ty): return _fresh_match(sc,eb,ec,storage,length)
-  if kind in EK_STRUCT, EK_ARRAY: return length || _fresh_constructor(sm, id)
+  if kind in EK_STRUCT, EK_ARRAY: return length || _fresh_constructor(sc,id)
   if kind != EK_CALL: return false
   ck = sm.einfo[ea].rk; cr1 = sm.einfo[ea].r1; cr2 = sm.einfo[ea].r2
   if ((ck == RK_METHOD && cr2 == 0) || (ck == RK_FN && sm.fns[cr1].recv == NO)) && _fresh_std_owner(sm, cr1): return true
@@ -182,7 +189,7 @@ _fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses allo
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
    if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
     if last.kind in SK_EXPR,SK_RETURN: v = last.a
-  return v != NO && _fresh_constructor(sm, v, if length && n==1: fid else: NO)
+  return v!=NO && (_fresh_constructor(sc,v) || _returns_owner(sc,fid,v))
  false
 
 // Computed receivers transfer the selected result, including a named branch.
@@ -223,8 +230,10 @@ _peel_src(sm *Sema, id uint) uint:
 _temp_place_root(sc *SCtx, id uint, follow_vec bool) uint:
  sm = sc.sm; cur = id
  while true:
-  cur = _peel_src(sm, cur)
-  if sc.sum.is_owning_expr(sm, cur) && computed_owner(sm, cur): return cur
+  // A try or identity cast owns the cleanup of its successful result.
+  src = _peel_src(sm, cur)
+  if sc.sum.is_owning_expr(sm, src) && computed_owner(sm, src): return cur
+  cur=src
   ex = sm.ctx.exprs[cur]
   if ex.kind == EK_FIELD && sm.einfo[ex.a].ty != NO && sm.tys[sm.einfo[ex.a].ty].kind == K_STRUCT: cur = ex.a
   elif ex.kind == EK_INDEX && sm.einfo[ex.a].ty != NO && (sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY || (follow_vec && sm.vec_buf_elem(sm.einfo[ex.a].ty) != NO)): cur = ex.a
@@ -243,14 +252,22 @@ pkg check_addrof_temp(sc *SCtx, id, inner uint) uses alloc mem io:
   ex = sc.sm.ctx.exprs[id]
   emit_e123(sc, id, ex.file, ex.line, ex.col, "cannot take address of a temporary owner (bind it first)")
 
-pkg check_close_temp(sc *SCtx, cid, target uint) uses alloc mem io:
- if sc.in_trust: return
- sm = sc.sm; inner = if sm.ctx.exprs[target].kind == EK_ADDROF: sm.ctx.exprs[target].a else: target
- src = _peel_src(sm, inner)
- if !_is_branch_expr(sm.ctx.exprs[src].kind) && sc.sum.is_owning_expr(sm, src) && _fresh_base(sc, src, safety_field.scalar_storage(sm, sm.einfo[src].ty)): return
- if _temp_place_root(sc, inner, true) != NO:
-  ex = sm.ctx.exprs[cid]
-  emit_e123(sc, cid, ex.file, ex.line, ex.col, "cannot close a temporary owner (bind it first)")
+_fresh_close_value(sc *SCtx,place uint) bool uses alloc mem:
+ sm=sc.sm
+ if !sc.sum.is_owning_expr(sm,place): return false
+ src=_peel_src(sm,place)
+ !_is_branch_expr(sm.ctx.exprs[src].kind) && _fresh_base(sc,place,safety_field.scalar_storage(sm,sm.einfo[place].ty))
+
+// Record input moves and early returns before explicitly closing a fresh value.
+pkg close_explicit(sc *SCtx,cid,target uint,st *State) uses alloc mem io:
+ ctx=sc.sm.ctx; ex=ctx.exprs[cid]
+ inner=if ctx.exprs[target].kind==EK_ADDROF: ctx.exprs[target].a else: target
+ if _fresh_close_value(sc,inner):
+  _=safety_expr.safety_expr(sc,inner,st,DEST_MOVE)
+  if !st.diverged: safety_pointee.check_temp(sc,st,inner)
+ elif !sc.in_trust && _temp_place_root(sc,inner,true)!=NO:
+  emit_e123(sc,cid,ex.file,ex.line,ex.col,"cannot close a temporary owner (bind it first)")
+ else: safety.close_target(sc,cid,target,ex.file,ex.line,ex.col,st,"close")
 
 pkg check_receiver_temp(sc *SCtx, fid, recv, call uint) uses alloc mem io:
  if sc.in_trust: return
@@ -266,13 +283,11 @@ pkg check_with_temp(sc *SCtx, target uint) uses alloc mem io:
   ex = sc.sm.ctx.exprs[target]
   emit_e123(sc, target, ex.file, ex.line, ex.col, "cannot use 'with' on a temporary owner (bind it first)")
 
-pkg allow_close_addr(sc *SCtx, rk, fid, pi, arg, ed, ai, eival uint) uint uses alloc:
+pkg allow_close_addr(sc *SCtx, rk, fid, pi, arg, ed, ai, eival uint) uint uses alloc mem:
  sm = sc.sm
  if sm.ctx.exprs[arg].kind != EK_ADDROF || !(rk in RK_FN, RK_METHOD): return NO
  for j in ai+1..eival: if fstr.expr_may_exit(sm.ctx, sm.ctx.cargs[ed + j].val): return NO
- place = sm.ctx.exprs[arg].a; src = _peel_src(sm, place)
- if _is_branch_expr(sm.ctx.exprs[src].kind) || !sc.sum.must_closes_slot(fid, pi + 1) || !sc.sum.is_owning_expr(sm, place): return NO
- if _fresh_base(sc, place, safety_field.scalar_storage(sm, sm.einfo[place].ty)): arg else: NO
+ if sc.sum.must_closes_slot(fid,pi+1) && _fresh_close_value(sc,sm.ctx.exprs[arg].a): arg else: NO
 
 pkg receiver_dest(sc *SCtx,id uint) byte:
  if sc.sum.is_owning_expr(sc.sm,id) && sc.dl.pend_seen.has(id): DEST_MOVE else: DEST_READ

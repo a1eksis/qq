@@ -237,8 +237,7 @@ impl Checker<'_> {
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
                 self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, true);
-                self.check_close_temp(arena, id, *recv, sum, sc);
-                self.close_target(arena, id, *recv, span, sum, sc, st, "close");
+                self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*func), None, id.0 | (1 << 30), span);
                 if self.fns[func.0 as usize].params.is_empty() { self.note_param_close(*recv, sc, st); }
                 return false;
@@ -246,8 +245,7 @@ impl Checker<'_> {
             Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
-                self.check_close_temp(arena, id, *recv, sum, sc);
-                self.close_target(arena, id, *recv, span, sum, sc, st, "close");
+                self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;
             }
@@ -265,8 +263,7 @@ impl Checker<'_> {
             Some(ExprRes::Builtin(Builtin::DropVal(cf))) if args.len() == 1 => {
                 let arg = args[0].value;
                 if let Some(f) = cf {
-                    self.check_close_temp(arena, id, arg, sum, sc);
-                    self.close_target(arena, id, arg, span, sum, sc, st, "close");
+                    self.close_explicit(arena, id, arg, sum, sc, st);
                     self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*f), None, id.0 | (1 << 30), span);
                     self.note_param_close(arg, sc, st);
                 } else { self.safety_expr(arena, arg, sum, sc, st, Dest::Read); }

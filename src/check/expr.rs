@@ -95,13 +95,13 @@ impl Checker<'_> {
                     if exp_in == Some(self.types.str_) && et == self.types.u8_ { self.types.str_ } else {
                         // A read-only binding can still point to a mutable Vec or Buf.
                         let readonly = matches!(self.types.get(bt), Ty::Slice { is_const: true, .. } | Ty::Ptr { is_const: true, .. })
-                            || exp_in.is_some_and(|t| matches!(self.types.get(t), Ty::Slice { is_const: true, .. }))
-                            || exp_in.is_none() && self.const_arr_exprs.contains(base);
+                            || exp_in.is_some_and(|t| matches!(self.types.get(t), Ty::Slice { is_const: true, .. }));
                         let mutable_view = vb.is_some() && matches!(self.types.get(bt), Ty::Ptr { is_const: false, .. });
-                        if !readonly && !mutable_view && ctx.report && !ctx.in_trust && !ctx.declares_mem && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base)) {
-                            self.emit_e114(id, span, "cannot slice immutable 'const' array into mutable slice".into());
+                        let frozen = !readonly && !mutable_view && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base));
+                        if frozen && exp_in.is_some() && ctx.report && !ctx.in_trust && !ctx.declares_mem {
+                            self.emit_e114(id, span, "cannot slice immutable 'const' storage into mutable slice".into());
                         }
-                        self.types.slice(readonly, et)
+                        self.types.slice(readonly || frozen && exp_in.is_none(), et)
                     }
                 }
             }

@@ -108,6 +108,20 @@ main() uses alloc sync io panic:
 def strict_cases():
     """Selfhost interpreter checks for OneShot scheduling and initialization bits."""
     yield "oneshot", _SCHEDULE, ["9"], None
+    # Removal must consume the initialized slot even when close only writes.
+    yield "removed-slot", """import std/map
+struct Item: n uint
+Item.close(): n=0
+main() uses mem alloc:
+ m=map.new<uint,Item>()
+ m.set(1,Item{9})
+ p=m.get_ref(1) else return
+ i=0
+ while i<m.cap&&m.slots[i].val.as_const_ptr()!=p: i++
+ assert(i<m.cap)
+ assert(m.remove(1))
+ m.slots[i].val.drop_in_place()
+""", [], 0x28
     yield "default-payload", """import std/mem
 enum Entry: Live(byte,mem.Uninit<uint>), Empty
 struct Row: count uint, data Entry[2]

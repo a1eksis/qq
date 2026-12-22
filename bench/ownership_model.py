@@ -245,6 +245,24 @@ whole(ok bool)!stop uses state { defer mark(6); n=read_item(&Item{2},later(ok)?)
 named(ok bool)!stop uses state { v=Item{2}; defer mark(6); n=peek(&v.n,later(ok)?); mark(n) }
 reordered(ok bool)!stop uses state { defer mark(6); n=weighted(bias=later(ok)?,p=&Item{1}); mark(n) }
 
+struct Pair<T>: tag uint, left T, right ?T
+pair<T>(a,b T) Pair<T>: Pair<T>{2,a,b}
+staged(a,b Item) Pair<Item> { r=Pair<Item>{1,a,b}; r.tag=2; r }
+guarded(a,b Item,ok bool) Pair<Item>!stop uses state { ok else stop; Pair<Item>{2,a,b} }
+struct Single: tag uint, item Item
+unpack(s Single) Item: s.item
+forward(a Item) Item { b=a; b }
+explicit(ok bool)!stop uses state:
+ a=Item{3}
+ b=Item{4}
+ defer mark(6)
+ if ok: forward(a).close()
+ drop_val(&guarded(Item{2},b,ok)?)
+ mark(7)
+project(ok bool) uses state:
+ defer mark(6)
+ mark((if ok: pass_on(Item{2}) else: pass_on(Item{1})).n+5)
+
 Item.dest() *uint uses state { mark(6); &n }
 struct Piece: data str.Buf, done Item
 Piece.view() str: data.as_str()
@@ -303,6 +321,26 @@ def composed_events(name, ok, skip=False):
     return "".join(map(str, events))
 
 
+def transfers():
+    # The same result arrives inline, through a returned local, or by moving
+    # the sole owning field. The right optional closes before the left.
+    for i, expr in enumerate(("pair(a,b)", "(Pair<Item>{2,a,b} as Pair<Item>)", "staged(a,b)", "guarded(a,b,true)?",
+                              "Pair<Item>{2,forward(a),b}")):
+        for op, arg, events in (("add", "", "439"), ("peek", "&", "943")):
+            name = f"transfer{i}_{op}"
+            source = f"""{name}(ok bool)!stop uses state:
+ a=Item{{3}}
+ b=Item{{4}}
+ defer mark(6)
+ mark({op}({arg}{expr}.tag,later(ok)?))
+"""
+            yield source, name, events
+    yield """unpacked(ok bool)!stop uses state:
+ defer mark(6)
+ mark(add(unpack(Single{0,Item{2}}).n,later(ok)?))
+""", "unpacked", "29"
+
+
 def borrowed_calls():
     yield "closed()", "276"
     yield "factory()", "276"
@@ -313,6 +351,16 @@ def borrowed_calls():
         unwind = "62" if name == "named" else "6"
         yield f"{name}(true) !stop: mark(8)", before + "7" + unwind
         yield f"{name}(false) !stop: mark(8)", before + unwind + "8"
+    # Scalar copies release before later(). Borrows last until dispatch or unwind.
+    for _, name, before in transfers():
+        yield f"{name}(true) !stop: mark(8)", before + "76"
+        yield f"{name}(false) !stop: mark(8)", before + "68"
+    for cond, tag in (("true", 2), ("false", 1)):
+        yield f"project({cond})", f"{tag}{tag + 5}6"
+    # Direct cleanup still consumes each input. A failed constructor owns
+    # both parameters, and the untaken conditional leaves a live until exit.
+    yield "explicit(true) !stop: mark(8)", "34276"
+    yield "explicit(false) !stop: mark(8)", "42638"
     # Bias runs first. Failure skips owner 1, success uses the omitted scale.
     yield "reordered(true) !stop: mark(8)", "9176"
     yield "reordered(false) !stop: mark(8)", "968"
@@ -324,6 +372,7 @@ def borrowed_calls():
 
 def program():
     definitions, calls, rows = [PRELUDE, BORROWED], ["main() uses alloc state io:"], []
+    definitions.extend(source for source, _, _ in transfers())
     for i, trial in enumerate(dict.fromkeys(trials())):
         name = f"trial{i}"
         definitions.append(trial.body(name))

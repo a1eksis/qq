@@ -409,6 +409,42 @@ main() uses io:
         must_not_contain_re=r"(?s)error\[E105\].*error\[E105\]", selfhost_strict=True,
     ),
     Case(
+        "map_live_slot_effects", "cap", "check", "err:E105",
+        """import std/map
+struct Hook: n uint
+Hook.close() uses mem: _=n
+replace(m *map.Map<str,Hook>) uses alloc: m.set("key",Hook{1})
+remove(m *map.Map<uint,Hook>): _=m.remove(1)
+clear(m *map.Map<uint,?Hook>): m.clear()
+auto() uses alloc: m=map.new<uint,Hook>()
+drain(m *map.Map<uint,Hook>) uses alloc: it=m.into_iter()
+grow(m *map.Map<uint,Hook>) uses alloc: m.reserve(64)
+guarded(m *map.Map<uint,Hook>): trust { m.clear() }
+""",
+        must_contain=tuple(f"function '{name}' performs undeclared effect(s): mem"
+                           for name in ("replace", "remove", "clear", "auto", "drain")),
+        must_not_contain_re="function '(grow|guarded|Map[^']*)'", selfhost_strict=True,
+    ),
+    Case(
+        "par_live_slot_effects", "cap", "check", "err:E105",
+        """import std/par
+import std/sync
+struct Hook: n uint
+Hook.close() uses mem: _=n
+worker(f fn(Hook) uint)!thread uses alloc sync: t=par.go(f,Hook{1})?
+start(f fn(Hook))!thread uses alloc sync: t=par.go_void(f,Hook{1})?
+pending(f fn(uint) Hook)!thread uses alloc sync: t=par.go(f,1)?
+submit(p *sync.Pool,f fn(Hook)) uses alloc sync: _=par.pool_submit(p,f,Hook{1})
+replace(p *sync.Pool,s const []uint,d []Hook,f fn(uint) Hook) uses sync panic: par.map(p,s,d,f)
+close(m *par.OneShot<Hook>) uses alloc sync: m.close()
+cancel(m *par.OneShot<Hook>) uses alloc sync panic: m.cancel()
+guarded(p *sync.Pool,f fn(Hook)) uses alloc sync: trust { _=par.pool_submit(p,f,Hook{1}) }
+""",
+        must_contain=tuple(f"function '{name}' performs undeclared effect(s): mem"
+                           for name in ("worker", "start", "pending", "submit", "replace", "close")),
+        must_not_contain_re="function '(cancel|guarded|par[^']*)'", selfhost_strict=True,
+    ),
+    Case(
         "w102_drop_effect_overlap", "cap", "check", "err:E105",
         """struct Hook: n uint
 Hook.close() uses io: print_u(n)

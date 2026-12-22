@@ -91,6 +91,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "audio": ("_ = web.tone(440, 10)", "web_tone("),
         "webgl": ("_ = webgl.open(web.El{})", "webgl_open("),
         "webaudio": ("_ = webaudio.open()", "webaudio_open("),
+        "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
         "lock": ("_ = web.pointer_locked(web.El{})", "web_pointer_locked("),
         "clipboard": ('web.copy_text("x", |ok| {})', "web_copy_text("),
@@ -104,7 +105,10 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         runtime = (output / "qq_web.js").read_text()
         for other, (_, token) in hosts.items():
             assert (token in runtime) == (other == feature), (feature, other)
-        assert "const glRelease=" not in runtime and "const auRelease=" not in runtime
+        assert "const glRelease=" not in runtime
+        # Only the process callback owns temporary buffers, even without an explicit release.
+        for helper in ("const auProcess=", "const auRelease="):
+            assert (helper in runtime) == (feature == "process"), (feature, helper)
         assert "webgl_create_buffer(" not in runtime and "webaudio_context_render(" not in runtime
     print("each optional browser host emitted only when reached")
 

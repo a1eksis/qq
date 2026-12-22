@@ -472,3 +472,5 @@ f() uses alloc:
  pair(v[..], g(9))
 ", &["E132"]);
 }
+
+mod owned_fields;

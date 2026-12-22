@@ -1,12 +1,9 @@
 /// Borrow-owner tracking, close-path extraction, Send/init checks, escape-store helpers, and leak warnings.
-
 import ast.*; import safety_state.*; import tys.*
 struct VarPath: ok, dynamic bool, vid uint, path str
-
 _ext_borrows(edges *Vec<BEdge>, lid uint, out *Vec<uint>) uses alloc:
  for i..edges.len:
   if edges[i].src == lid: safety_util.push_u_uniq(out, edges[i].own)
-
 collect_ptr_borrows(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  sm = sc.sm; cur = id
  while cur != NO && cur < sm.ctx.exprs.len:
@@ -156,6 +153,9 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   safety_pointer.pointer_roots(sc,st,id,&out.b)
   if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
   elif safety_util.is_escape_expr_ty(sm,id) && !safety_projection.copy_row(sc,ex.a,st,out):
+   // Descriptor fields can borrow sibling-owned storage created inside trust.
+   if safety_field.owner_field_view(sc,id):
+    collect_place_owners(sc,ex.a,st,&out.a)
    collect_owners(sc,ex.a,st,out)
   return
  if k == EK_INDEX:

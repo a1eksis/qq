@@ -463,3 +463,18 @@ fresh_storage(sm *Sema, fid, ty uint) bool:
   if !(m.name in "push","push_byte","push_u64") && !str.starts_with(m.name,"push$"): return false
   if obj.rk != RK_LOCAL || obj.r1 != sm.einfo[last.a].r1: return false
  true
+
+// Field descriptors can borrow their owning record even without a constructor edge.
+owner_field_view(sc *SCtx,id uint) bool uses alloc:
+ sm=sc.sm
+ if id>=sm.ctx.exprs.len || id>=sm.einfo.len: return false
+ ex=sm.ctx.exprs[id]
+ if sc.in_trust || sc.fn_has_mem || sm.einfo[id].rk!=RK_FIELD || ex.kind!=EK_FIELD || !sm.is_slice_like(sm.einfo[id].ty): return false
+ if sc.fid!=NO && (safety_util.fn_eff(sm.fns[sc.fid])&EFF_MEM)!=0: return false
+ bt=sm.einfo[ex.a].ty
+ bt!=NO && sc.sum.is_owning_ty(sm,bt) && !sc.sum.is_owning_ty(sm,sm.einfo[id].ty)
+
+local_owner_field(sc *SCtx,id uint) bool uses alloc:
+ if !owner_field_view(sc,id): return false
+ v=local_root_vid(sc.sm,sc.sm.ctx.exprs[id].a)
+ v!=NO && v<sc.is_param.len && sc.is_param[v]==0

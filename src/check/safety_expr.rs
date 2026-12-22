@@ -155,7 +155,8 @@ impl Checker<'_> {
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
-                    || self.array_call_storage(arena, id)
+                    || self.array_call_storage(arena, id) || (self.owning_field_view(id, *base, sum, sc)
+                        && self.local_root_vid(arena, *base, sc).is_some_and(|v| !sc.params.contains_key(&v)))
             }
             Expr::Slice { base, start, end } => {
                 let be = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);

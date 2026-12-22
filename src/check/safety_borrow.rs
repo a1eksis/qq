@@ -6,6 +6,14 @@ pub(super) type PlaceKey = (String, String, String);
 pub(super) type PlaceBorrow = (String, String, String, super::safety_alias::Access);
 
 impl Checker<'_> {
+    pub(super) fn owning_field_view(&self, id: ExprId, base: ExprId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        let ty = self.expr_ty[base.0 as usize];
+        !sc.in_trust && !sc.fn_has_mem && ty != NO_TY && self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. }))
+            && sc.auto.caller.is_none_or(|f| self.fns[f.0 as usize].inferred_effects.0 & Effects::MEM.0 == 0)
+            && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+            && sum.is_owning_ty(&self.types, ty) && !sum.is_owning_ty(&self.types, self.expr_ty[id.0 as usize])
+    }
+
     pub(super) fn expr_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
         let mut out = (FxSet::default(), FxSet::default());
         if self.is_escape_expr_ty(id) { self.collect_owners(arena, id, sum, sc, st, &mut out); }
@@ -124,6 +132,12 @@ impl Checker<'_> {
                 self.pointer_roots(arena, id, sum, sc, st, &mut out.0);
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
                 else if self.is_escape_expr_ty(id) && !self.copy_row(arena, *base, sum, sc, st, out) {
+                    // A descriptor field may refer to storage owned by another field,
+                    // even when the constructor hides that relationship behind trust.
+                    // Keep its owner alive; existing provenance still controls mutations.
+                    if self.owning_field_view(id, *base, sum, sc) {
+                        self.collect_place_owners(arena, *base, sum, sc, st, &mut out.1);
+                    }
                     self.collect_owners(arena, *base, sum, sc, st, out);
                 }
             }

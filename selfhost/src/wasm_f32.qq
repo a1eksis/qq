@@ -65,6 +65,16 @@ _block(g *WGen, e f32_loop.Mix, dst, lhs, rhs _View, width uint) uses alloc mem:
   simd(&g.b, if e.op == BO_ADD: F32X4_ADD else: F32X4_SUB)
   simd(&g.b, V128_STORE, dst.off + j * 16)
 
+_loop(g *WGen, e f32_loop.Mix, dst, lhs, rhs _View, iw uint, bound bk_util.OptU, end, step uint) uses alloc mem:
+ begin_loop(g)
+ w_lget(g, iw); op(&g.b, I32_WRAP); i32c(&g.b, 2); op(&g.b, I32_SHL); lset(&g.b, g.ti0)
+ _block(g, e, dst, lhs, rhs, step)
+ w_lget(g, iw); i64c(&g.b, step); op(&g.b, I64_ADD); ltee(&g.b, iw)
+ if bound.ok: i64c(&g.b, bound.v & ~3)
+ else { w_lget(g, end); i64c(&g.b, ~(step - 1)); op(&g.b, I64_AND) }
+ op(&g.b, I64_LT_U); br_if(&g.b, 0)
+ end_blk(g)
+
 // The caller can omit its scalar loop only if every element was covered
 // and no run-time check could have skipped the vector code.
 pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) bool uses alloc mem:
@@ -78,35 +88,34 @@ pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) boo
  lhs = _view(g, e.lhs.idx) else return false
  rhs = _view(g, e.rhs.idx) else return false
  limit = dst.len; limit min= lhs.len; limit min= rhs.len
- if bound.ok && bound.v > limit: return false
- fixed = bound.ok && dst.header == NO && lhs.header == NO && rhs.header == NO
- mask = if fixed: ~3 else: ~(_WIDTH - 1)
- if fixed:
-  // Peel whole vectors first so the unrolled loop leaves at most three scalars.
-  lanes = bound.v & mask
+ if limit < 4 || (bound.ok && bound.v > limit): return false
+ guarded = !bound.ok || dst.header != NO || lhs.header != NO || rhs.header != NO
+ if guarded:
+  // Fall back before mutation to preserve partial writes and trap order.
+  begin_blk(g, VOID)
+  if !bound.ok:
+   w_lget(g, end); i64c(&g.b, 4); op(&g.b, I64_SUB)
+   i64c(&g.b, limit - 4); op(&g.b, I64_GT_U); br_if(&g.b, 0)
+  _guard(g, dst, bound, end); _guard(g, lhs, bound, end); _guard(g, rhs, bound, end)
+  _alias(g, dst, lhs); _alias(g, dst, rhs)
+ if bound.ok:
+  // Peel whole vectors so the unrolled loop ends at the last full vector.
+  lanes = bound.v & ~3
   lead = if lanes < 2 * _WIDTH: lanes else: lanes % _WIDTH
   if lead != 0:
    i32c(&g.b, 0); lset(&g.b, g.ti0)
    _block(g, e, dst, lhs, rhs, lead)
-   if lead == bound.v: return true
+   if !guarded && lead == bound.v: return true
    i64c(&g.b, lead); w_lset(g, iw)
-   if lead == lanes: return false
+  if lead < lanes: _loop(g, e, dst, lhs, rhs, iw, bound, end, _WIDTH)
  else:
-  if limit < _WIDTH || (bound.ok && bound.v < _WIDTH): return false
-  // Fall back before mutation to preserve partial writes and trap order.
-  begin_blk(g, VOID)
-  if !bound.ok:
-   w_lget(g, end); i64c(&g.b, _WIDTH); op(&g.b, I64_SUB)
-   i64c(&g.b, limit - _WIDTH); op(&g.b, I64_GT_U); br_if(&g.b, 0)
-  _guard(g, dst, bound, end); _guard(g, lhs, bound, end); _guard(g, rhs, bound, end)
-  _alias(g, dst, lhs); _alias(g, dst, rhs)
- begin_loop(g)
- w_lget(g, iw); op(&g.b, I32_WRAP); i32c(&g.b, 2); op(&g.b, I32_SHL); lset(&g.b, g.ti0)
- _block(g, e, dst, lhs, rhs, _WIDTH)
- w_lget(g, iw); i64c(&g.b, _WIDTH); op(&g.b, I64_ADD); ltee(&g.b, iw)
- if bound.ok: i64c(&g.b, bound.v & mask)
- else { w_lget(g, end); i64c(&g.b, mask); op(&g.b, I64_AND) }
- op(&g.b, I64_LT_U); br_if(&g.b, 0)
- end_blk(g)
- if !fixed: end_blk(g)
- fixed && bound.v % 4 == 0
+  // The guard proved 4 <= n <= limit. Only n & 12 samples remain
+  // vectorizable after the 16-sample groups.
+  if limit >= _WIDTH:
+   w_lget(g, end); i64c(&g.b, _WIDTH); op(&g.b, I64_GE_U); begin_if(g, VOID)
+   _loop(g, e, dst, lhs, rhs, iw, bound, end, _WIDTH)
+   end_blk(g)
+   w_lget(g, end); i64c(&g.b, _WIDTH - 4); op(&g.b, I64_AND); op(&g.b, I64_EQZ); br_if(&g.b, 0)
+  _loop(g, e, dst, lhs, rhs, iw, bound, end, 4)
+ if guarded: end_blk(g)
+ !guarded && bound.v % 4 == 0

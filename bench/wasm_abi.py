@@ -96,11 +96,15 @@ def check_simd(qq: Path, node: str, target: str):
 mut src f32[65]
 mut dst f32[66]
 mut ones f32[66]
+mut small f32[13]
 reset() uses state:
  for i..65: src[i] = i as f32
+ for i..small.len: small[i] = i as f32
  for i..66 { dst[i] = -1.0; ones[i] = 1.0 }
 mix(n word) uses state:
  for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
+short(n word) uses state:
+ for i..(n as uint): dst[i] = small[i] + ones[i]
 fixed() uses state:
  for i..48: dst[i] = src[i] + ones[i]
  block f32[12]
@@ -111,13 +115,13 @@ fixed() uses state:
  for i..45: dst[i] = dst[i] + ones[i] * 2.0
  dst[48] = 99.0
 prefix(a const []f32) uses state:
- for i..32: dst[i] = a[i] + ones[i]
+ for i..45: dst[i] = a[i] + ones[i]
 limited(n word) uses state: prefix(src[..(n as uint)])
 scale(d []f32, a,b const []f32, k f32):
  for i..d.len: d[i] = k * a[i] + b[i]
-shift(gap word) uses state mem:
- g = gap as uint
- trust { scale(dst[g..g+49], dst[..49], ones[..49], 1.0) }
+shift(gap, count word) uses state mem:
+ g = gap as uint; n = count as uint
+ trust { scale(dst[g..g+n], dst[..n], ones[..n], 1.0) }
 at(i word) f32 uses state: dst[i as uint]
 span() uint uses state mem: ((&src[0]) as uint) - ((&marker) as uint)
 main() uses state mem:
@@ -133,7 +137,7 @@ main() uses state mem:
         assert p.returncode == 2 and "--wasm-simd requires --release" in p.stderr, p
         for enabled in (False, True):
             out = root / "app"
-            exports = ["reset", "mix", "fixed", "limited", "shift", "at"]
+            exports = ["reset", "mix", "short", "fixed", "limited", "shift", "at"]
             build(qq, target, True, out, source, exports, verify=True, simd=enabled)
             wasm = out / "app.wasm" if target == "web" else out
             # Only the 12-element .len loop subtracts. A dynamic upper bound would miss SIMD.
@@ -150,19 +154,28 @@ for (let i = 0; i < 66; ++i) {
   const initial = i < 12 ? i-1 : i < 48 ? i+1 : i === 48 ? 99 : -1;
   assert.equal(api.at(i), initial + (i < 29 ? 1 : 0) + (i < 45 ? 2 : 0));
 }
-api.reset();
-assert.throws(() => api.limited(31), /trap 5/);
-for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < 31 ? i+1 : -1);
+for (const n of [0, 3, 4, 12, 13, 14, 0xffffffff]) {
+  api.reset();
+  if (n > 13) assert.throws(() => api.short(n), /trap 5/);
+  else api.short(n);
+  for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < Math.min(n, 13) ? i+1 : -1);
+}
+for (const n of [11, 31, 44, 45]) {
+  api.reset();
+  if (n < 45) assert.throws(() => api.limited(n), /trap 5/);
+  else api.limited(n);
+  for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < n ? i+1 : -1);
+}
 for (let n = 0; n <= 66; ++n) {
   api.reset();
   if (n === 66) assert.throws(() => api.mix(n), /trap 5/);
   else api.mix(n);
   for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < Math.min(n,65) ? i*.75+.25 : -1);
 }
-for (let gap = 1; gap <= 17; ++gap) {
+for (const n of [4, 13, 16, 29, 45, 49]) for (let gap = 0; gap <= 17; ++gap) {
   api.reset();
-  api.shift(gap);
-  for (let i = 0; i < 49; ++i) assert.equal(api.at(i+gap), Math.floor(i/gap));
+  api.shift(gap, n);
+  for (let i = 0; i < n; ++i) assert.equal(api.at(i+gap), gap ? Math.floor(i/gap) : 0);
 }
 """, str(wasm)], check=True, timeout=30)
     print(target, "scalar and SIMD128 tails, bounds traps and forward overlap passed")

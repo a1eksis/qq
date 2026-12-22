@@ -111,6 +111,7 @@ EXCLUDED_TEST_EXAMPLES = {
     "examples/kernel_rv64.qq",
     "examples/web_counter.qq",
     "examples/web_ui.qq",
+    "examples/web_wave.qq",
     "examples/multi/math.qq",
 }
 

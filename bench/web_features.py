@@ -150,6 +150,7 @@ def main() -> None:
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--playwright-module", default="playwright")
     parser.add_argument("--browser", default="")
+    parser.add_argument("--firefox", action="store_true", help="also check media in Playwright Firefox")
     args = parser.parse_args()
     qq = args.qq.resolve()
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
@@ -174,7 +175,11 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
-            subprocess.run(["node", str(ROOT / "bench/web_features.cjs"), str(plain), args.playwright_module, args.browser], check=True, timeout=120)
+            subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "-o", plain / "wave",
+                            ROOT / "examples/web_wave.qq"], cwd=ROOT, env=env, check=True, timeout=60)
+            browsers = ["--firefox"] if args.firefox else []
+            subprocess.run(["node", str(ROOT / "bench/web_features.cjs"), str(plain), args.playwright_module,
+                            args.browser, *browsers], check=True, timeout=120)
             print("release" if release else "dev", "browser host lifecycle passed")
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)

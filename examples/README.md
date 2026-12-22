@@ -57,6 +57,10 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory target/ui
 
 Open [localhost:8000](http://127.0.0.1:8000/). The example also checks repeated idle frames and a changed checkbox before registering live pointer input.
 
+## Plot a sound wave
+
+[A4](web_wave.qq) renders a 440 Hz note in Web Audio and plots the samples with WebGL2. Follow the [browser media guide](web.md) to run it and choose a drawing or audio API.
+
 ## Audit a site offline
 
 [The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks the inputs and decodes DNS records. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.

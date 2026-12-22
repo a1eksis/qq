@@ -91,6 +91,8 @@ target/distance
 
 [Web settings](examples/web_ui.qq) uses the same controls and draw list for WebGPU and Canvas2D. Run `qq run -t web examples/web_ui.qq` in the Node runner or set `QQ_WEB_GPU=0` to exercise the software renderer.
 
+For WebGL2 and Web Audio, run the [waveform example](examples/web.md) in a browser and the [browser checks](bench/README.md#checks) for the generated host.
+
 Keep small syntax and compiler regressions in [tests/qq/](tests/qq/). Keep the inline tests for a worked example beside that program.
 
 ## Integrate with qq

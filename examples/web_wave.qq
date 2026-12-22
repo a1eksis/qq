@@ -1,0 +1,93 @@
+/// Render 16 ms of A4 offline and plot the actual samples with WebGL2.
+import std/web
+import std/webgl
+import std/webgl_const as gl
+import std/webaudio as audio
+
+const VERTEX = "#version 300 es\nlayout(location=0) in float y;\nvoid main(){float x=float(gl_VertexID)*2.0/511.0-1.0;gl_Position=vec4(x,y*0.8,0,1);}"
+const FRAGMENT = "#version 300 es\nprecision highp float;\nout vec4 color;\nvoid main(){color=vec4(0.33,0.94,0.8,1);}"
+
+mut graph audio.Context
+mut pcm f32[512]
+
+status(message str) uses io: web.set_text(web.by_id("status"), message)
+
+play() uses io:
+ if web.tone(440, 350, 0.1): status("Playing A4 at 440 Hz.")
+ else: status("Press Play again to enable sound. Your browser may have disabled audio.")
+
+attach(g webgl.Context, p webgl.Program, kind word, source str) bool uses io alloc:
+ shader = g.create_shader(kind)
+ if !shader.valid(): return false
+ defer: g.delete_shader(shader)
+ g.shader_source(shader, source)
+ g.compile_shader(shader)
+ if g.get_shader_parameter(shader, gl.COMPILE_STATUS) == 0:
+  use log = g.get_shader_info_log(shader)
+  web.log(log.as_str())
+  return false
+ g.attach_shader(p, shader)
+ true
+
+plot(g webgl.Context) bool uses io state alloc:
+ if !g.resize(768, 240): return false
+ g.viewport(0, 0, 768, 240)
+ p = g.create_program()
+ if !p.valid(): return false
+ defer: g.delete_program(p)
+ if !attach(g, p, gl.VERTEX_SHADER, VERTEX) || !attach(g, p, gl.FRAGMENT_SHADER, FRAGMENT): return false
+ g.link_program(p)
+ if g.get_program_parameter(p, gl.LINK_STATUS) == 0:
+  use log = g.get_program_info_log(p)
+  web.log(log.as_str())
+  return false
+ buf = g.create_buffer()
+ if !buf.valid(): return false
+ defer: g.delete_buffer(buf)
+ g.use_program(p)
+ defer: g.use_program(webgl.Program{})
+ g.bind_buffer(gl.ARRAY_BUFFER, buf)
+ g.buffer_data(gl.ARRAY_BUFFER, pcm[..], gl.STATIC_DRAW)
+ g.vertex_attrib_pointer(0, 1, gl.FLOAT, false, 0, 0)
+ g.enable_vertex_attrib_array(0)
+ g.clear_color(0.04, 0.08, 0.12, 1.0)
+ g.clear(gl.COLOR_BUFFER_BIT)
+ g.draw_arrays(gl.LINE_STRIP, 0, pcm.len as i32)
+ g.get_error() == gl.NO_ERROR
+
+draw() uses io state alloc:
+ cv = web.by_id("wave")
+ g = webgl.open_with(cv, webgl.Options{antialias=true preserve_drawing_buffer=true})
+ if !g.valid() { status("This browser could not open WebGL2."); return }
+ g.on_restored(draw)
+ if plot(g): status("512 samples at 32 kHz. Press Play to hear a longer note.")
+ elif !g.is_context_lost():
+  g.release()
+  status("Unable to draw the waveform.")
+
+rendered(buf audio.Buffer) uses io state alloc:
+ ok = buf.valid() && buf.copy_from_channel(pcm[..])
+ graph.release()
+ if ok: draw()
+ else: status("Unable to read the rendered audio.")
+
+main() uses io state alloc:
+ card = web.node(web.body(), "main")
+ web.set_style(card, "max-width", "640px")
+ web.set_style(card, "margin", "5vh auto")
+ web.set_style(card, "padding", "20px")
+ _ = web.node(card, "h1", "", "A4 · 440 Hz")
+ cv = web.node(card, "canvas", "wave")
+ web.set_attr(cv, "role", "img")
+ web.set_attr(cv, "aria-label", "Seven cycles of a 440 Hz sine wave over 16 milliseconds")
+ web.set_style(cv, "width", "100%")
+ info = web.node(card, "p", "status", "Rendering waveform…")
+ web.set_attr(info, "role", "status")
+ button = web.button(card, "play", "Play A4", play)
+ web.set_style(button, "padding", "10px 24px")
+ graph = audio.offline(1, 512, 32000.0)
+ if !graph.valid() { status("Offline audio is unavailable."); return }
+ osc = graph.create_oscillator()
+ if osc.valid() && osc.frequency().set_value(440.0) && osc.connect(graph.destination()) && osc.start() && graph.render(rendered): return
+ graph.release()
+ status("Could not start the audio graph.")

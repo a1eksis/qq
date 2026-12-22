@@ -3,10 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const {chromium} = require(process.argv[3] || 'playwright');
+const {chromium, firefox} = require(process.argv[3] || 'playwright');
 const directory = path.resolve(process.argv[2]);
 const files = new Set(['index.html', 'app.wasm', 'qq_web.js', 'app.mjs']);
-for (const name of [...files]) for (const sub of ['graphics','sound']) files.add(sub+'/'+name);
+for (const name of [...files]) for (const sub of ['graphics','sound','wave']) files.add(sub+'/'+name);
 const server = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
   if (name === 'sound/echo.js') {
@@ -26,7 +26,8 @@ const server = http.createServer((req, res) => {
 
 async function checkMedia(page, base) {
   for (const name of ['graphics', 'sound']) {
-    await page.goto(base+name+'/index.html');
+    // Let the no-gesture audio probe run before automation can activate the page.
+    await page.goto(base+name+'/index.html', {waitUntil:'networkidle'});
     await page.locator(name === 'graphics' ? '#target' : '#play').waitFor();
     await page.evaluate(async () => { window.api = (await (await import('./qq_web.js')).ready).instance.exports; });
     await page.waitForFunction(() => api.finished() === 1);
@@ -87,19 +88,30 @@ async function checkMedia(page, base) {
       }), ['ended','live']);
     }
   }
+  await page.goto(base+'wave/index.html');
+  await page.waitForFunction(() => document.getElementById('status')?.textContent.startsWith('512'));
+  await page.evaluate(() => {
+    const gl = document.getElementById('wave').getContext('webgl2');
+    const {width, height} = gl.canvas, pixels = new Uint8Array(4 * width * height);
+    gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    // The seven-cycle waveform must cross the midline, with a crest and a trough.
+    const hits = y => pixels.subarray(4*y*width,4*(y+1)*width).filter((v,i) => i%4 === 1 && v > 100).length;
+    if (hits(height/2) < 12 || !hits(height/4) || !hits(3*height/4) || hits(0) || gl.getError())
+      throw Error('unexpected waveform');
+  });
 }
 
 async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/`;
   const browser = await chromium.launch({headless: true,
     ...(process.argv[4] ? {executablePath: process.argv[4]} : {}),
-    args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
+    args: ['--no-sandbox', '--mute-audio', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
   try {
     const context = await browser.newContext({acceptDownloads: true, viewport: {width: 500, height: 400}});
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    const base = `http://127.0.0.1:${server.address().port}/`;
     await page.goto(base);
     await page.locator('#probe').waitFor();
     await page.evaluate(async () => {
@@ -361,6 +373,16 @@ async function main() {
     await context.close();
   } finally {
     await browser.close();
+  }
+  if (process.argv.includes('--firefox')) {
+    const ff = await firefox.launch({firefoxUserPrefs:{'media.volume_scale':'0.0'}});
+    try {
+      const page = await ff.newPage(), errors = [];
+      page.on('pageerror', e => errors.push(e.message));
+      await checkMedia(page, base);
+      assert.deepEqual(errors, []);
+      console.log('Firefox media lifecycle passed');
+    } finally { await ff.close(); }
   }
 }
 

@@ -7,7 +7,13 @@ import std/str
 import std/vec
 
 const _MAX_DIM uint = 16384
+const _MAX_IDAT_BYTES uint = 268_435_456
 const _PNG_SIG = "\x89PNG\r\n\x1a\n"
+
+const DEFAULT_MAX_PIXELS uint = 8_388_608
+const DEFAULT_MAX_OUTPUT_BYTES uint = 33_554_432
+const DEFAULT_MAX_INFLATED_BYTES uint = 33_570_816
+const DEFAULT_MAX_PEAK_BYTES uint = 167_772_160
 
 type PngErr = badpng | crc | deflate | oom | badsize
 
@@ -15,6 +21,20 @@ type PngErr = badpng | crc | deflate | oom | badsize
 struct Image:
  w, h uint
  px vec.Vec<byte>
+
+/// Resource ceilings for PNG decoding. `max_peak_bytes` bounds decoder-owned
+/// IDAT capacity, RGBA output, and a conservative upper bound for inflate storage.
+struct DecodeLimits:
+ max_pixels, max_output_bytes, max_inflated_bytes, max_peak_bytes uint
+
+/// Returns the limits used by `decode` (8M pixels, 32 MiB output, 160 MiB peak).
+default_decode_limits() DecodeLimits:
+ DecodeLimits{
+  max_pixels = DEFAULT_MAX_PIXELS,
+  max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES,
+  max_inflated_bytes = DEFAULT_MAX_INFLATED_BYTES,
+  max_peak_bytes = DEFAULT_MAX_PEAK_BYTES
+ }
 
 /// Borrows mutable RGBA8 pixels in row order from top left to bottom right.
 Image.as_bytes() []byte: px.as_slice()
@@ -219,10 +239,11 @@ _expand_rgba(rb const []byte, w, h, bpp uint, ctype byte) vec.Vec<byte> uses all
    x += cnt
  px
 
-/// Decodes an RFC 2083 PNG (8-bit Gray, RGB, Gray+Alpha, RGBA) into normalized RGBA8 `Image`.
-decode(data const []byte) Image!PngErr uses alloc:
+/// Decodes an RFC 2083 PNG within caller-supplied pixel and memory ceilings.
+decode_limited(data const []byte, limits DecodeLimits) Image!PngErr uses alloc:
  if data.len < 33 || data[..8] != _PNG_SIG: fail badpng
- pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0
+ pos uint = 8; w uint = 0; h uint = 0; ctype byte = 0; bpp uint = 0
+ stride uint = 0; raw_len uint = 0; output_len uint = 0; idat_cap_limit uint = 0
  seen_ihdr = false; seen_idat = false; seen_iend = false; idat_done = false; seen_plte = false
  idat = str.buf_new()
  while pos < data.len:
@@ -242,11 +263,33 @@ decode(data const []byte) Image!PngErr uses alloc:
    if cdata[8] != 8 || cdata[10] != 0 || cdata[11] != 0 || cdata[12] != 0: fail badpng
    ctype = cdata[9]
    if ctype != 0 && ctype != 2 && ctype != 4 && ctype != 6: fail badpng
+   bpp = if ctype == 6: 4 elif ctype == 2: 3 elif ctype == 4: 2 else: 1
+   // Divide before multiplying so hostile dimensions cannot wrap a budget check.
+   if h > limits.max_pixels / w: fail badsize
+   pixels = w * h
+   if pixels > limits.max_output_bytes / 4: fail badsize
+   output_len = pixels * 4
+   if w > limits.max_inflated_bytes / bpp: fail badsize
+   stride = w * bpp
+   if stride >= limits.max_inflated_bytes: fail badsize
+   row_bytes = stride + 1
+   if h > limits.max_inflated_bytes / row_bytes: fail badsize
+   raw_len = h * row_bytes
+   // Inflate's growable buffer can reserve less than twice max_out+32 bytes.
+   if output_len > limits.max_peak_bytes: fail badsize
+   peak_rem = limits.max_peak_bytes - output_len
+   if peak_rem < 64 || raw_len > (peak_rem - 64) / 2: fail badsize
+   idat_cap_limit = peak_rem - (raw_len * 2 + 64)
    seen_ihdr = true
   elif tag == "IHDR": fail badpng
   elif tag == "IDAT":
    if idat_done: fail badpng
-   if clen > 268_435_456 - idat.len: fail oom
+   if idat.len > _MAX_IDAT_BYTES || clen > _MAX_IDAT_BYTES - idat.len: fail oom
+   new_idat_len = idat.len + clen
+   if new_idat_len > idat.cap:
+    next_cap = if idat.cap < 64: 64 else: idat.cap * 2
+    next_cap max= new_idat_len
+    if next_cap > idat_cap_limit: fail oom
    idat.push(cdata); seen_idat = true
   elif tag == "IEND":
    if clen != 0: fail badpng
@@ -262,8 +305,6 @@ decode(data const []byte) Image!PngErr uses alloc:
  if z.len < 6: fail deflate
  cmf = z[0] as uint; flg = z[1] as uint
  if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20) != 0: fail deflate
- bpp uint = if ctype == 6: 4 elif ctype == 2: 3 elif ctype == 4: 2 else: 1
- stride = w * bpp; raw_len = h * (stride + 1)
  raw = gzip.inflate(z[2..z.len - 4], raw_len) !baddeflate: fail deflate !bomb: fail deflate
  if raw.len != raw_len: fail deflate
  if _adler32(raw[..]) != (bytes.read_u32_be(z, z.len - 4) as word): fail crc
@@ -271,8 +312,16 @@ decode(data const []byte) Image!PngErr uses alloc:
  px = _expand_rgba(raw[..], w, h, bpp, ctype)
  Image{=w =h =px}
 
+/// Decodes an RFC 2083 PNG using conservative default resource ceilings.
+decode(data const []byte) Image!PngErr uses alloc:
+ decode_limited(data, default_decode_limits())?
+
 _dec_err(d const []byte) uint uses alloc:
  _ = decode(d) !badpng: return 1 !crc: return 2 !deflate: return 3 !oom: return 4 !badsize: return 5
+ 0
+
+_dec_lim_err(d const []byte, limits DecodeLimits) uint uses alloc:
+ _ = decode_limited(d, limits) !badpng: return 1 !crc: return 2 !deflate: return 3 !oom: return 4 !badsize: return 5
  0
 
 _build_raw_png(w, h uint, ctype byte, filt_rows const []byte, split_idat bool, out *str.Buf) uses alloc:
@@ -312,6 +361,22 @@ test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  enc = str.buf_new(); encode_rgba(w, h, rgba, &enc)?
  img = decode(enc[..])?
  assert(img.w == w && img.h == h && bytes.eq(img.as_bytes(), rgba))
+ // Exact caller limits preserve ordinary decoding; every lower ceiling rejects.
+ pixels = w * h; output_len = pixels * 4; raw_len = h * (w * 4 + 1)
+ idat_len = bytes.read_u32_be(enc[..], 33)
+ idat_cap = if idat_len < 64: 64 else: idat_len
+ tight = DecodeLimits{
+  max_pixels = pixels,
+  max_output_bytes = output_len,
+  max_inflated_bytes = raw_len,
+  max_peak_bytes = output_len + raw_len * 2 + 64 + idat_cap
+ }
+ lim_img = decode_limited(enc[..], tight)?
+ assert(lim_img.w == w && lim_img.h == h && bytes.eq(lim_img.as_bytes(), rgba))
+ low = tight; low.max_pixels--; assert(_dec_lim_err(enc[..], low) == 5)
+ low = tight; low.max_output_bytes--; assert(_dec_lim_err(enc[..], low) == 5)
+ low = tight; low.max_inflated_bytes--; assert(_dec_lim_err(enc[..], low) == 5)
+ low = tight; low.max_peak_bytes--; assert(_dec_lim_err(enc[..], low) == 4)
  // RGB8 roundtrip (expands A=255).
  rgb_v = vec.zeros<byte>(8 * 6 * 3); rgb = rgb_v.as_slice()
  for i..48 { rgb[i * 3] = (i * 5) as byte; rgb[i * 3 + 1] = (255 - i * 4) as byte; rgb[i * 3 + 2] = (i * 9) as byte }
@@ -348,6 +413,10 @@ test "png encode/decode roundtrip (RGBA, RGB, filters, adversarial)":
  bh byte[13]; bytes.write_u32_be(bh[..], 0, 100000); bytes.write_u32_be(bh[..], 4, 100000); bh[8] = 8; bh[9] = 6
  big_h = str.buf_new(); big_h.push(_PNG_SIG); _write_chunk(&big_h, "IHDR", bh[..]); _write_chunk(&big_h, "IEND", bh[..0])
  assert(_dec_err(big_h[..]) == 5)
+ // Maximum per-axis dimensions are rejected by total-pixel limits before IDAT.
+ bytes.write_u32_be(bh[..], 0, 16384); bytes.write_u32_be(bh[..], 4, 16384)
+ at_cap = str.buf_new(); at_cap.push(_PNG_SIG); _write_chunk(&at_cap, "IHDR", bh[..]); _write_chunk(&at_cap, "IEND", bh[..0])
+ assert(_dec_err(at_cap[..]) == 5)
  bytes.write_u32_be(bh[..], 0, 1); bytes.write_u32_be(bh[..], 4, 1); bh[8] = 16
  bd16 = str.buf_new(); bd16.push(_PNG_SIG); _write_chunk(&bd16, "IHDR", bh[..]); _write_chunk(&bd16, "IEND", bh[..0])
  bh[8] = 8; bh[12] = 1

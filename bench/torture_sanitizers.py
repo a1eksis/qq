@@ -120,11 +120,14 @@ def _uses_fixed_tmp(path: Path) -> bool:
 
 
 ALL_SUITES = ("stdlib", "examples", "tests", "oracle")
+# Cluster stdlib groups by shared heavy imports (e.g. tls13/ed25519/aead/pq, gzip/png,
+# json/html/toml/regex) so clang compiles each stdlib cluster once instead of across buckets.
 STDLIB_BATCH_BUCKETS = (
-    {"sync_par", "http_net", "h2_hpack_ws"},
-    {"crypto_tls", "crypto_encodings_w2", "png_gzip_tar", "kv"},
+    {"crypto_tls", "crypto_encodings_w2", "http_net"},
+    {"core_data_gfx_ui", "png_gzip_tar"},
     {"parsers", "serde_containers", "text_formats_w2"},
-    {"core_data_gfx_ui", "fs_path_time", "wave3"},
+    {"wave3", "kv", "fs_path_time"},
+    {"h2_hpack_ws", "sync_par"},
 )
 _MAIN_DECL_RE = re.compile(r"^main\(", re.MULTILINE)
 _MAIN_RET_RE = re.compile(r"^main\([^)]*\)\s+(?!uses\b|[:{])", re.MULTILINE)
@@ -497,12 +500,9 @@ def _run_inline_tests_file(
 ) -> RunResult:
     t0 = time.monotonic()
     env = _base_env(extra_path=str(wrapper_dir))
-    if compiler_name == "selfhost":
-        cmd = [str(compiler_bin), "test", "-t", "native", rel_path]
-    else:
-        # Stage 0 `qqc test` compiles and runs the C11 test driver via our sanitized clang wrapper
-        # without paying for the un-sanitized Rust interpreter (--diff is already checked by cargo/qq d).
-        cmd = [str(compiler_bin), "test", rel_path]
+    # Both selfhost and stage0 must pass `-t native` so inline tests actually compile
+    # through our sanitized clang wrapper (stage0 defaults to `interp` otherwise).
+    cmd = [str(compiler_bin), "test", "-t", "native", rel_path]
 
     rc, out, err, to = _run_cmd(cmd, timeout_s=timeout_s, cwd=str(ROOT), env=env)
     elapsed = time.monotonic() - t0
@@ -763,7 +763,10 @@ def _build_stdlib_tasks(
                     # Automatic per-case fallback preserves exact failure attribution & --keep-repros.
                     return [_run_single(c, cn, cb) for c in b_list]
 
-                tasks.append((100_000.0 + 1000.0 * len(bcases), _run_batch))
+                # Weight heaviest buckets & stage0 (1.6x slower clang TU) first for LPT.
+                src_bytes = sum((bdir / f"c{i}.qq").stat().st_size for i in range(len(bcases)))
+                cmp_mul = 1.6 if cname == "stage0" else 1.0
+                tasks.append(((100_000.0 + src_bytes + 4000.0 * len(bcases)) * cmp_mul, _run_batch))
 
     for c in standalone:
         for cname, cbin in compilers:
@@ -835,6 +838,7 @@ def _build_examples_tasks(
         flk = lock_for(rel)
         w = weight_for(rel, is_tests=False)
         for cname, cbin in compilers:
+            cmp_w = w * (1.6 if cname == "stage0" else 1.0)
             safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{case_name}_{cname}")
             case_dir = edir / safe
             case_dir.mkdir(parents=True, exist_ok=True)
@@ -857,7 +861,7 @@ def _build_examples_tasks(
                     )
                 ]
 
-            tasks.append((w, _run_main))
+            tasks.append((cmp_w, _run_main))
 
     # 2. Inline tests in examples and language fixtures
     for rel in _discover_test_examples():
@@ -867,6 +871,7 @@ def _build_examples_tasks(
         flk = lock_for(rel)
         w = weight_for(rel, is_tests=True)
         for cname, cbin in compilers:
+            cmp_w = w * (1.6 if cname == "stage0" else 1.0)
             def _run_inline(r=rel, cn=case_name, cmp_n=cname, cmp_b=cbin, lk=flk) -> List[RunResult]:
                 with (lk or nullcontext()):
                     res = _run_inline_tests_file(
@@ -881,7 +886,7 @@ def _build_examples_tasks(
                 res.case_name = cn
                 return [res]
 
-            tasks.append((w, _run_inline))
+            tasks.append((cmp_w, _run_inline))
 
     return tasks
 

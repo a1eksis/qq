@@ -91,37 +91,49 @@ _win_reset(w *Win):
  w.in_b = 0; w.nin = 0; w.stk_b = 0; w.nstk = 0; w.lt_b = 0; w.nl = 0
  w.l0 = 0; w.l1 = 0; w.l2 = 0; w.l3 = 0; w.blen = 0; w.h1 = 0xcbf29ce484222325; w.h2 = 0x517cc1b727220a95
 
-_win_step(ws *Win, ins WInsn, m *ModIR, lvt const *byte, nloc uint) bool uses mem:
+_pack_meta(ins WInsn, m *ModIR, lvt const *byte, nl uint) uint uses mem:
  op = ins.op as uint
- if op == DROP:
+ if op == DROP: return (1 << 25) | (1 << 33)
+ if op == SELECT: return (1 << 25) | (2 << 33)
+ ib = 0; req = 0; oc = 0; no = 0
+ if !_op_tsig(ins, m, lvt, nl, &ib, &req, &oc, &no): return 0
+ ib | (req << 18) | (oc << 21) | (no << 24) | (_insn_bytes(ins) << 25) | (3 << 33)
+
+_win_step(ws *Win, ins WInsn, meta uint) bool:
+ kind = meta >> 33
+ if kind == 0: return false
+ op = ins.op as uint
+ if kind == 1:
   if ws.nstk == 0: return false
   ws.nstk--; ws.stk_b &= (1 << (ws.nstk * 3)) - 1; ws.blen += 1
   ws.h1 = ((ws.h1 ^ 0x1a) * 0x100000001b3) ^ (ws.h1 >> 27)
   ws.h2 = ((ws.h2 ^ 0x1a01) * 0x9e3779b97f4a7c15) ^ (ws.h2 >> 31)
   return true
- if op == SELECT:
+ if kind == 2:
   if ws.nstk < 3 || ((ws.stk_b >> ((ws.nstk - 1) * 3)) & 7) != 1: return false
   if ((ws.stk_b >> ((ws.nstk - 3) * 3)) & 7) != ((ws.stk_b >> ((ws.nstk - 2) * 3)) & 7): return false
   ws.nstk -= 2; ws.stk_b &= (1 << (ws.nstk * 3)) - 1; ws.blen += 1
   ws.h1 = ((ws.h1 ^ 0x1b) * 0x100000001b3) ^ (ws.h1 >> 27)
   ws.h2 = ((ws.h2 ^ 0x1b01) * 0x9e3779b97f4a7c15) ^ (ws.h2 >> 31)
   return true
- ib = 0; req = 0; oc = 0; no = 0
- if !_op_tsig(ins, m, lvt, nloc, &ib, &req, &oc, &no): return false
- if ws.nstk >= req:
-  sh = (ws.nstk - req) * 3; mask = (1 << (req * 3)) - 1
-  if ((ws.stk_b >> sh) & mask) != ib: return false
-  ws.nstk -= req; ws.stk_b &= (1 << (ws.nstk * 3)) - 1
- else:
-  need = req - ws.nstk
-  if ws.nin + need > 6: return false
-  if ws.nstk > 0:
-   mask = (1 << (ws.nstk * 3)) - 1
-   if (ws.stk_b & mask) != ((ib >> (need * 3)) & mask): return false
-  pmask = (1 << (need * 3)) - 1
-  ws.in_b = (ws.in_b << (need * 3)) | (ib & pmask)
-  ws.nin += need; ws.stk_b = 0; ws.nstk = 0
- if no == 1:
+ req = (meta >> 18) & 7
+ if req != 0:
+  ib = meta & 0x3ffff
+  if ws.nstk >= req:
+   sh = (ws.nstk - req) * 3; mask = (1 << (req * 3)) - 1
+   if ((ws.stk_b >> sh) & mask) != ib: return false
+   ws.nstk -= req; ws.stk_b &= (1 << (ws.nstk * 3)) - 1
+  else:
+   need = req - ws.nstk
+   if ws.nin + need > 6: return false
+   if ws.nstk > 0:
+    mask = (1 << (ws.nstk * 3)) - 1
+    if (ws.stk_b & mask) != ((ib >> (need * 3)) & mask): return false
+   pmask = (1 << (need * 3)) - 1
+   ws.in_b = (ws.in_b << (need * 3)) | (ib & pmask)
+   ws.nin += need; ws.stk_b = 0; ws.nstk = 0
+ oc = (meta >> 21) & 7
+ if ((meta >> 24) & 1) != 0:
   if ws.nstk >= 12: return false
   ws.stk_b |= oc << (ws.nstk * 3); ws.nstk++
  ca = ins.a; cb = ins.b
@@ -138,7 +150,7 @@ _win_step(ws *Win, ins WInsn, m *ModIR, lvt const *byte, nloc uint) bool uses me
    ws.lt_b |= oc << (slot * 3); ws.nl++
   ca = slot; cb = 0
  if ws.nin + ws.nl > 7: return false
- ws.blen += _insn_bytes(ins)
+ ws.blen += (meta >> 25) & 0xff
  v1 = op ^ (ca << 8) ^ (ca >> 56) ^ (cb << 37)
  v2 = (op * 1315423911) ^ (ca * 0x9e3779b97f4a7c15) ^ (cb * 0xbf58476d1ce4e5b9)
  ws.h1 = ((ws.h1 ^ v1) * 0x100000001b3) ^ (ws.h1 >> 27)
@@ -213,8 +225,20 @@ outline_module(m *ModIR) bool uses alloc mem:
    all_ins.extend_slice(tmp_ins[..]); fn_ok[f] = 1
   fn_is.push(is0); fn_ie.push(all_ins.len)
 
- // Persistent cache-friendly hash table (6 uints/slot = 48B) & helper storage across rounds.
- use ht = vec.zeros<uint>(hcap * 6)
+ // Precompute invariant per-instruction type-signature & byte-length metadata once.
+ if all_ins.len >= 0x40000000: return false
+ use ins_meta = vec.with_cap<uint>(all_ins.len + 1024)
+ use next_meta = vec.with_cap<uint>(all_ins.len + 1024)
+ aip0 = all_ins.ptr as const *WInsn; lvp0 = all_lvt.ptr as const *byte
+ for f..n_orig:
+  s0 = fn_is[f]; e0 = fn_ie[f]
+  if fn_ok[f] == 0 { for _i in s0..e0 { ins_meta.push(0) }; continue }
+  ls = fn_ls[f]; nloc = fn_le[f] - ls; flv = trust { (lvp0 as uint + ls) as const *byte }
+  for i in s0..e0: ins_meta.push(_pack_meta(trust { aip0[i] }, m, flv, nloc))
+
+ // Split key/value hash table: 4MB dense k1 (fast probe/zero/scan) + 32B/slot values (k2, sig|ln|blen, pos|cnt).
+ use ht_k1 = vec.zeros<uint>(hcap)
+ use ht_v = vec.zeros<uint>(hcap * 4)
  use top_slot = vec.with_cap<uint>(max_per_rnd); use top_net = vec.with_cap<uint>(max_per_rnd)
  use sel_h1 = vec.with_cap<uint>(max_per_rnd); use sel_h2 = vec.with_cap<uint>(max_per_rnd); use sel_sig = vec.with_cap<uint>(max_per_rnd)
  use sel_ps = vec.with_cap<uint>(max_per_rnd); use sel_len = vec.with_cap<uint>(max_per_rnd)
@@ -225,12 +249,11 @@ outline_module(m *ModIR) bool uses alloc mem:
  any_all = false; ws = Win{in_b=0 nin=0 stk_b=0 nstk=0 lt_b=0 nl=0 l0=0 l1=0 l2=0 l3=0 blen=0 h1=0 h2=0}
 
  for _rnd..max_rnd:
-  ht.reset_zeros(hcap * 6)
-  aip = all_ins.ptr as const *WInsn; lvp = all_lvt.ptr as const *byte; htp = ht.ptr
+  ht_k1.reset_zeros(hcap)
+  aip = all_ins.ptr as const *WInsn; mip = ins_meta.ptr as const *uint; hkp = ht_k1.ptr; hvp = ht_v.ptr
   for f..n_orig:
    if fn_ok[f] == 0: continue
-   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
-   flv = trust { (lvp as uint + ls) as const *byte }
+   s0 = fn_is[f]; e0 = fn_ie[f]
    bstk.clear(); ld = 0
    for i in s0..e0:
     if cold_only:
@@ -238,10 +261,11 @@ outline_module(m *ModIR) bool uses alloc mem:
      if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; continue }
      if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; continue }
      if ld > 0: continue
+    if i + 1 >= e0 || trust { (mip[i] >> 33) } != 3 || trust { mip[i + 1] } == 0: continue
     _win_reset(&ws)
     lim = if i + 12 < e0: i + 12 else: e0
     for j in i..lim:
-     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
+     if !_win_step(&ws, trust { aip[j] }, trust { mip[j] }): break
      ln = j - i + 1
      if ln >= 2 && ws.nstk <= 1:
       cs_c = 2 * ws.nl + 3
@@ -250,18 +274,18 @@ outline_module(m *ModIR) bool uses alloc mem:
        sl = k1 & hmask
        trust:
         for _p..12:
-         b6 = sl * 6; eh = htp[b6]
-         if eh == 0 { htp[b6] = k1; htp[b6 + 1] = k2; htp[b6 + 2] = sig; htp[b6 + 3] = 1; htp[b6 + 4] = i; htp[b6 + 5] = ln | (ws.blen << 8) | (ws.nl << 24) | (ws.nin << 28); break }
-         if eh == k1 && htp[b6 + 1] == k2 && htp[b6 + 2] == sig { htp[b6 + 3] += 1; break }
+         eh = hkp[sl]
+         if eh == 0 { hkp[sl] = k1; b4 = sl << 2; hvp[b4] = k2; hvp[b4 + 1] = sig | (ln << 40) | (ws.blen << 48); hvp[b4 + 2] = (i << 32) | 1; break }
+         if eh == k1 { b4 = sl << 2; if hvp[b4] == k2 && (hvp[b4 + 1] & 0xffffffffff) == sig { hvp[b4 + 2] += 1; break } }
          sl = (sl + 1) & hmask
 
   // Select top non-trivial candidates by estimated net byte savings.
   top_slot.clear(); top_net.clear()
   for s..hcap:
-   b6 = s * 6
-   if trust { htp[b6] } == 0: continue
-   cnt = trust { htp[b6 + 3] }; if cnt < 2: continue
-   mt = trust { htp[b6 + 5] }; blen = (mt >> 8) & 0xffff; nl = (mt >> 24) & 15; nin = (mt >> 28) & 15
+   if trust { hkp[s] } == 0: continue
+   b4 = s << 2
+   cnt = trust { hvp[b4 + 2] } & 0xffffffff; if cnt < 2: continue
+   sm = trust { hvp[b4 + 1] }; blen = sm >> 48; nl = (sm >> 33) & 7; nin = (sm >> 18) & 7
    cs_c = 2 * nl + 3; hc = blen + 2 * nin + 6
    gain = cnt * (blen - cs_c)
    if gain <= hc + min_net: continue
@@ -279,8 +303,8 @@ outline_module(m *ModIR) bool uses alloc mem:
   sel_h1.clear(); sel_h2.clear(); sel_sig.clear(); sel_ps.clear(); sel_len.clear(); sel_fid.clear(); sel_hcost.clear(); sel_gain.clear(); sel_nin.clear()
   sel_ht.clear(); sel_ht.grow_fill(1024, ast.NO); pair_ok.reset_zeros(2048); max_sl = 2
   for k..top_slot.len:
-   b6 = top_slot[k] * 6; eh1 = trust { htp[b6] }; eh2 = trust { htp[b6 + 1] }; esig = trust { htp[b6 + 2] }; epos = trust { htp[b6 + 4] }; mt = trust { htp[b6 + 5] }
-   ln = mt & 0xff; blen = (mt >> 8) & 0xffff; nin = (mt >> 28) & 15
+   ts = top_slot[k]; b4 = ts << 2; eh1 = trust { hkp[ts] }; eh2 = trust { hvp[b4] }; sm = trust { hvp[b4 + 1] }; epos = trust { hvp[b4 + 2] } >> 32
+   esig = sm & 0xffffffffff; ln = (sm >> 40) & 0xff; blen = sm >> 48; nin = (esig >> 18) & 7
    if ln > max_sl: max_sl = ln
    ps0 = pat_ins.len; _emit_canon_pat(aip, epos, ln, &pat_ins)
    p0 = pat_ins[ps0].op as uint; p1 = pat_ins[ps0 + 1].op as uint
@@ -296,8 +320,7 @@ outline_module(m *ModIR) bool uses alloc mem:
   use m_pos = vec.with_cap<uint>(4096); use m_meta = vec.with_cap<uint>(4096); use m_loc = vec.with_cap<uint>(4096)
   for f..n_orig:
    if fn_ok[f] == 0: continue
-   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
-   flv = trust { (lvp as uint + ls) as const *byte }
+   s0 = fn_is[f]; e0 = fn_ie[f]
    bstk.clear(); ld = 0; i = s0
    while i < e0:
     if cold_only:
@@ -305,10 +328,10 @@ outline_module(m *ModIR) bool uses alloc mem:
      if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; i++; continue }
      if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; i++; continue }
      if ld > 0 { i++; continue }
-    if i + 1 >= e0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { i++; continue }
+    if i + 1 >= e0 || trust { (mip[i] >> 33) } != 3 || trust { mip[i + 1] } == 0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { i++; continue }
     _win_reset(&ws); lim = if i + max_sl < e0: i + max_sl else: e0; bk = ast.NO; bsv = 0; bln = 0; bnl = 0; bl0 = 0; bl1 = 0; bl2 = 0; bl3 = 0
     for j in i..lim:
-     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
+     if !_win_step(&ws, trust { aip[j] }, trust { mip[j] }): break
      ln = j - i + 1
      if ln >= 2 && ws.nstk <= 1:
       sig = _win_sig(&ws); k1 = (ws.h1 ^ (sig * 0x9e3779b97f4a7c15)) | 1; k2 = ws.h2 ^ (sig * 0xbf58476d1ce4e5b9); sl = k1 & 1023
@@ -347,22 +370,26 @@ outline_module(m *ModIR) bool uses alloc mem:
   if n_kept == 0: break
 
   // Pass B: apply cached non-overlapping replacements for committed profitable helpers.
-  next_ins.clear(); rnd_sv = 0; mi = 0; li = 0
+  next_ins.clear(); next_meta.clear(); rnd_sv = 0; mi = 0; li = 0
+  lvp = all_lvt.ptr as const *byte
   for f..n_orig:
    ns0 = next_ins.len
    if fn_ok[f] == 0 { fn_is[f] = ns0; fn_ie[f] = ns0; continue }
    s0 = fn_is[f]; e0 = fn_ie[f]; i = s0
+   ls = fn_ls[f]; nloc = fn_le[f] - ls; flv = trust { (lvp as uint + ls) as const *byte }
    while mi < m_pos.len && m_pos[mi] < e0:
     mp = m_pos[mi]; mt = m_meta[mi]; mi++
     bk = mt & 0xffff; bln = (mt >> 16) & 0xff; bnl = (mt >> 24) & 0xff; bsv = mt >> 32
     if sel_fid[bk] == ast.NO { li += bnl; continue }
-    while i < mp { next_ins.push(trust { aip[i] }); i++ }
-    for _q..bnl { next_ins.push(WInsn{op=LGET as byte a=m_loc[li] b=0}); li++ }
-    next_ins.push(WInsn{op=CALL as byte a=sel_fid[bk] b=0})
+    while i < mp { next_ins.push(trust { aip[i] }); next_meta.push(trust { mip[i] }); i++ }
+    for _q..bnl { lw = WInsn{op=LGET as byte a=m_loc[li] b=0}; next_ins.push(lw); next_meta.push(_pack_meta(lw, m, flv, nloc)); li++ }
+    cw = WInsn{op=CALL as byte a=sel_fid[bk] b=0}
+    next_ins.push(cw); next_meta.push(_pack_meta(cw, m, flv, nloc))
     fn_dirty[f] = 1; rnd_sv += bsv; i = mp + bln
-   while i < e0 { next_ins.push(trust { aip[i] }); i++ }
+   while i < e0 { next_ins.push(trust { aip[i] }); next_meta.push(trust { mip[i] }); i++ }
    fn_is[f] = ns0; fn_ie[f] = next_ins.len
   all_ins.clear(); all_ins.extend_slice(next_ins[..])
+  ins_meta.clear(); ins_meta.extend_slice(next_meta[..])
   if rnd_sv > 0: any_all = true
   if rnd_sv < (if big: 800 else: 150): break
 

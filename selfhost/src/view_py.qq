@@ -2,21 +2,38 @@
 import ast.*
 import view_expr.*
 
-// Python needs global before a read, even when the write is inside a branch.
-rebind(use v *View,pos,row,mark uint) uses alloc:
+_names(use v *View,mark uint,nonlocal bool):
+ first=true
+ if nonlocal:
+  for i in mark..py_nonlocals.len:
+   name=py_nonlocals[i]
+   if has_name(py_nonlocals[mark..i],name): continue
+   if !first: out.push(", ")
+   first=false;v.py_name(name)
+ else:
+  for i in mark..py_writes.len:
+   name=py_writes[i]
+   if has_name(py_writes[mark..i],name): continue
+   if !first: out.push(", ")
+   first=false;v.py_name(name)
+
+// Python needs scope declarations before any read, even inside a branch.
+rebind(use v *View,pos,row,gmark,nmark uint) uses alloc:
  view_layout.flush(v)
  body=Buf{};body.push(out.as_str()[pos..]);out.truncate(pos)
  out.push_byte('\n')
  for _..depth: out.push("    ")
- out.push("global ")
- for i in mark..py_writes.len:
-  name=py_writes[i]
-  if has_name(py_writes[mark..i],name): continue
-  if i>mark: out.push(", ")
-  v.py_name(name)
+ if py_writes.len>gmark {out.push("global ");_names(v,gmark,false)}
+ if py_nonlocals.len>nmark:
+  if py_writes.len>gmark:
+   out.push_byte('\n');for _..depth: out.push("    ")
+  out.push("nonlocal ");_names(v,nmark,true)
  delta=out.len-pos;out.push(body.as_str());row_start+=delta
  lines.push(0)
  mem.copy_within(lines.as_slice(),row,row-1,lines.len-row)
+ if py_nonlocals.len>nmark:
+  lines.push(0)
+  mem.copy_within(lines.as_slice(),row+1,row,lines.len-row-1)
  i=sites.len
  while i>0&&sites[i-1].view>=pos {i--;sites[i].view+=delta}
 

@@ -106,6 +106,50 @@ def check(qq, seed, cwd):
     assert (d["uses_state"], d["root_uses_state"], d["global_accesses"]) == (1, 1, 2), d
     d = report("get<T>(p *T) T: trust {load(p)}\nf(p *uint,b *byte) uint: get<uint>(p)+(get<byte>(b) as uint)\n")
     assert d["unsafe_blocks"] == 1 and d["root_unsafe_blocks"] == 1 and d["root_uses_mem"] == 0 and d["mem_calls"] == 2, d
+    site, = d["reachable_trust_sites"]
+    assert (site["fn"], site["trust_blocks"]) == ("main.get", 1), d
+    # Library roots include uninstantiated exports and pkg entry points, never private receivers or dead tests.
+    library = """extern "kept" used() uint
+extern "dead" unused() uint
+_call() uint uses mem: used()
+_dead() uint uses mem: unused()
+_load<T>(p *T) T: trust {load(p)}
+read<T>(p *T) T: _load(p)
+pkg entry(p *uint) uint: trust {load(p)}
+struct Box<T>: x T
+Box<T>.fetch() uint: trust {_call()}
+struct _Hidden<T>: x T
+_Hidden<T>.fetch() uint: trust {_dead()}
+test "private": trust {_=unused()}
+"""
+    d = report(library)
+    assert [(s["fn"], s["trust_blocks"], s["uses_mem"]) for s in d["reachable_trust_sites"]] == [
+        ("main._call", 0, True), ("main._load", 1, False), ("main.entry", 1, False), ("main.Box.fetch", 1, False)
+    ], d
+    assert [x["c_name"] for x in d["reachable_externs"]] == ["kept"], d
+    d = report(library + "main() uint: 0\n")
+    assert d["reachable_trust_count"] == d["reachable_extern_count"] == 0, d
+    # One specialization can fold away a source branch. Its library declaration still has both blocks.
+    d = report("read<T>(p *T) uint:\n if T.size==0: return trust {0}\n trust {load(p); 1}\nf(p *uint) uint: read(p)\n")
+    site, = d["reachable_trust_sites"]
+    assert site["trust_blocks"] == d["root_unsafe_blocks"] == 2, d
+    # Give a nested lambda one source site even when a specialization folds its branch away.
+    for cond in ("==", ">"):
+        d = report(f"calc<T>(x T) uint:\n if T.size{cond}0:\n  f Fn() uint=|| {{ trust {{2}} }}\n  return f()\n 0\ngo() uint: calc(1)\n")
+        site, = d["reachable_trust_sites"]
+        assert site["fn"].startswith("main.<lambda@3:") and site["trust_blocks"] == d["root_unsafe_blocks"] == 1, d
+    # Follow a named value, selective import and qualified receiver while respecting a shadowing parameter.
+    dep.write_text("run() uint: trust {1}\nextra<T>(p *T) T: trust {load(p)}\n"
+                   "dead() uint: trust {2}\nstruct Cell<T>: p *T\nCell<T>.fetch() T: trust {load(p)}\n")
+    src = ("import helper as h\nimport helper: extra,dead\n"
+           "read<T>(c *h.Cell<T>,p *T,dead fn() uint) T:\n f=h.run\n _=f()+dead()\n _=extra(p)\n c.fetch()\n"
+           'test "fallback": trust {_=0}\ntest "pure": assert(true)\n')
+    d = report(src)
+    assert [s["fn"] for s in d["reachable_trust_sites"]] == ["helper.run", "helper.extra", "helper.Cell.fetch"], d
+    d = report(src.replace("read<T>", "_read<T>"))
+    site, = d["reachable_trust_sites"]
+    assert (site["fn"], site["uses_mem"]) == ("fallback", False), d
+    dep.unlink()
     # F08: safe root code importing std/ reports 0 root TCB while preserving whole-program totals.
     d = report('import std/str\nf(s str) uint: str.parse_u64(s) !_: 0\n')
     assert d["ok"] and d["unsafe_blocks"] > 0 and d["root_unsafe_blocks"] == 0 and d["root_uses_mem"] == 0, d

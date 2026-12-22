@@ -66,6 +66,7 @@ if HAS_UNICORN:
 SMOKE_FULL_QQ = r'''
 import std/crypto
 import std/http
+import std/mem
 import std/png
 import std/str
 import std/vec
@@ -75,11 +76,17 @@ mut trace=0
 struct Owner: n uint
 Owner.close() uses state: trace=10*trace+n
 struct Pair: a,b Owner
+struct Big32: x,y,z,w uint
+move_big32(src,dst *mem.Uninit<Big32>) uses mem: dst.write(src.take())
 
 main() uses alloc io mem state:
  // RV64 LUI sign-extends bit 31. Its result differs from the zero-extended word.
  high = [0xffffffff80000000, 0x80000000]
  assert((high[0] ^ high[1]) == 0xffffffff00000000)
+
+ // Inlined direct-store (`Uninit.write`) must allocate full >16B argument slot.
+ u0=mem.init(Big32{1 2 3 4}); u1=mem.uninit<Big32>()
+ trust { move_big32(&u0,&u1); bv=u1.take(); assert(bv.x==1&&bv.y==2&&bv.z==3&&bv.w==4) }
 
  // Replacement must close and update the projected field, even at a nonzero offset.
  if true { p=Pair{Owner{1} Owner{2}}; p.b=Owner{4} }
@@ -1132,14 +1139,14 @@ main() int uses io alloc:
  assert(p == "/d/f")
  trust { free(p.ptr as *byte) }
  d = sys_read_dir("/d") else return 2
- assert(d == ".a\0file\0")
+ assert(d.len==26&&d[0]==1&&d[1..4]==".a\0"&&d[4]==1&&d[5..10]=="file\0"&&d[10]==2&&d[11..15]=="dir\0"&&d[15]==3&&d[16..21]=="link\0"&&d[21]==0&&d[22..26]=="unk\0")
  trust { free(d.ptr as *byte) }
  0
 ''')
     build_target(qq, "riscv64-linux", src, binary)
     for proc in (True, False):
-        names = (b".", b"..", b".a", b"file")
-        records = b"".join(struct.pack("<QqHB5s", i, i, 24, 8, s) for i, s in enumerate(names, 1))
+        entries = ((b".", 8), (b"..", 4), (b".a", 8), (b"file", 8), (b"dir", 4), (b"link", 10), (b"unk", 0))
+        records = b"".join(struct.pack("<QqHB5s", i, i, 24, kind, name) for i, (name, kind) in enumerate(entries, 1))
         batches = [-4, records[:72], records[72:], 0]
         closes = []
 

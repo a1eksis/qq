@@ -4,17 +4,19 @@ Inspired by ilo’s `JOURNEY.md`, the v0.7.4 survey covered 142 compiler files, 
 
 ## Blind Pilot: JSON Lines Aggregation
 
-Five source histories were recorded against the same [JSON Lines task](jsonl/task.txt). Rust, Go, Python and the preserved qq solution pass the same six cases. A fresh qq pilot used all three allowed submissions without producing compilable source. The [scored attempt record](pilots/20261222_jsonl.jsonl) keeps each source submission and uses `score.cjs` with `o200k_base` and `cl100k_base`. The exact sources can be replayed with [replay_record.py](jsonl/replay_record.py) using `python3 -B bench/agent_cost/jsonl/replay_record.py --qq ./bin/qq`. This rebuilds the four passing final sources against all six cases and confirms that the three fresh qq submissions still fail to compile.
+Seven source histories use the same [JSON Lines task](jsonl/task.txt) and six-case acceptance suite. The scored [source record](pilots/20261222_jsonl.jsonl) includes an earlier qq solution, two fresh qq runs, two Rust runs, and one run each for Go and Python. All six passing final sources replay against the six cases with the compiler at 5221683. The first fresh qq run failed to compile on all three submissions. The repeat passed on its third submission after two syntax failures. The repeated Rust pilot passed after a formatting repair and kept its required Cargo.toml in each counted source attempt. Its last submission also uses `args_os()` to support non-UTF-8 operating-system paths, which the task did not require.
 
-| Pilot | Source attempts | Outcome | Source tokens (`o200k` / `cl100k`) |
+| Pilot | Source attempts | Outcome | Source tokens (o200k / cl100k) |
 | --- | ---: | --- | ---: |
 | Preserved qq | 3 | 6/6 verified | 486 / 486 |
-| Fresh qq | 3 | No compilable submission | 506 / 506 |
-| Rust | 1 | 6/6 verified | 226 / 227 |
+| Fresh qq, first run | 3 | No compilable submission | 506 / 506 |
+| Fresh qq, repeat | 3 | 6/6 verified on attempt 3 | 587 / 587 |
+| Rust, first run | 1 | 6/6 verified | 226 / 227 |
+| Rust, repeat | 3 | 6/6 verified on attempt 3 | 686 / 686 |
 | Go | 1 | 6/6 verified | 200 / 199 |
 | Python | 1 | 6/6 verified | 90 / 90 |
 
-These are source-attempt tokens only. The Rust count includes its required `Cargo.toml`. The record does not include prompts or tool transcripts, so it cannot measure full interaction cost or independently verify pilot blindness. The preserved qq run included library discovery and two compiler-feedback repairs. The other language pilots each submitted once. This single task records these pilot outcomes and does not establish a general language advantage.
+These are source-attempt tokens only. They exclude the task text, compiler diagnostics, tool queries, and the rest of each interaction. The original tool transcripts are not retained, so the record cannot establish full interaction cost or independently verify pilot blindness. The preserved qq run included library discovery and two compiler-feedback repairs. The earlier Rust, Go, and Python runs each passed from one source submission. This is a small sample from one task and does not establish a general language advantage.
 
 ## Priorities for new reports
 

@@ -16,7 +16,7 @@ def run(command: list[str], cwd: pathlib.Path) -> tuple[int, str]:
     start = time.perf_counter_ns()
     proc = subprocess.run(command, cwd=cwd, text=True, capture_output=True)
     elapsed = time.perf_counter_ns() - start
-    if proc.returncode not in (0, 1):
+    if proc.returncode != 0:
         raise RuntimeError(f"{command[0]} failed ({proc.returncode}): {proc.stderr}")
     return elapsed, proc.stdout
 
@@ -26,6 +26,8 @@ def main() -> int:
     parser.add_argument("--binary", type=pathlib.Path, default=pathlib.Path("target/flexgrep"))
     parser.add_argument("--runs", type=int, default=9)
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
     binary = args.binary.resolve()
     rg = shutil.which("rg")
     if not binary.is_file() or not rg:

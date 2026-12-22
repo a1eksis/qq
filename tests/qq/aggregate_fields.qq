@@ -1,3 +1,4 @@
+import std/mem
 import std/str
 
 struct StringFields: a str,b str,tail uint
@@ -53,3 +54,39 @@ test "explicit and pointer-expression aggregate field stores preserve their base
  assert(y.a=="AA"&&y.b=="explicit"&&y.tail==7)
  _set_through_call(&y,"pointer")
  assert(y.a=="AA"&&y.b=="pointer"&&y.tail==7)
+
+struct Big32: x,y,z,w uint
+struct Odd24: a,b,c uint
+struct BigBox: tag uint,slot Big32
+
+BigBox.put(v Big32) uses mem: trust { store(&slot,v) }
+_move_big32(src,dst *mem.Uninit<Big32>) uses mem: dst.write(src.take())
+_move_odd24(src,dst *mem.Uninit<Odd24>) uses mem: dst.write(src.take())
+_write_big_load(p *Big32,dst *mem.Uninit<Big32>) uses mem: trust { dst.write(load(p)) }
+_make_big32(k uint) Big32: Big32{k k+1 k+2 k+3}
+
+test "inlined direct-store methods preserve >16B sret and load temporaries":
+ a=mem.init(Big32{1 2 3 4})
+ b=mem.uninit<Big32>()
+ trust:
+  _move_big32(&a,&b)
+  v=b.take()
+  assert(v.x==1&&v.y==2&&v.z==3&&v.w==4)
+  b.write(_make_big32(10))
+  v2=b.take()
+  assert(v2.x==10&&v2.y==11&&v2.z==12&&v2.w==13)
+  raw=Big32{21 22 23 24}
+  _write_big_load(&raw,&b)
+  v3=b.take()
+  assert(v3.x==21&&v3.y==22&&v3.z==23&&v3.w==24)
+  o1=mem.init(Odd24{7 8 9})
+  o2=mem.uninit<Odd24>()
+  _move_odd24(&o1,&o2)
+  vo=o2.take()
+  assert(vo.a==7&&vo.b==8&&vo.c==9)
+  src2=mem.init(Big32{31 32 33 34})
+  box=BigBox{tag=99}
+  box.put(src2.take())
+  assert(box.tag==99&&box.slot.x==31&&box.slot.y==32&&box.slot.z==33&&box.slot.w==34)
+  store(&box.slot,_make_big32(40))
+  assert(box.tag==99&&box.slot.x==40&&box.slot.y==41&&box.slot.z==42&&box.slot.w==43)

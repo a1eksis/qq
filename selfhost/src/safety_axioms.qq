@@ -1,4 +1,4 @@
-/// Transitive reachability-exact extern FFI and trust/mem site manifest for `qq safety`.
+/// Reachable extern symbols and trust/mem sites for safety reports and receipts.
 
 import ast.*; import tys.*; import pool.*; import sigs.*
 
@@ -26,8 +26,6 @@ struct _Walk:
  sm const *Sema
  fn_live, glob_live, ext_live *Vec<bool>
  wl *Vec<uint>
-
-struct _TrustCnt: blocks, arena uint
 
 _mark_fn(w *_Walk, fid uint) uses alloc:
  if fid < w.fn_live.len && !w.fn_live[fid] { w.fn_live[fid] = true; w.wl.push(fid) }
@@ -121,66 +119,6 @@ _walk_fn(w *_Walk, fid uint, walk_defs bool) uses alloc:
  _walk_ss(w, f.body_s, f.body_n, 0)
  if fid < sm.drops.fn_cf_n.len { for k..sm.drops.fn_cf_n[fid]: _mark_fn(w, sm.drops.fn_cfs[sm.drops.fn_cf_s[fid] + k]) }
 
-_cnt_ids(ctx const *Ctx, c *_TrustCnt, s, n, d uint):
- for i..n: _cnt_e(ctx, c, ctx.ids[s + i], d)
-
-_cnt_if(ctx const *Ctx, c *_TrustCnt, id, d uint):
- if id >= ctx.ifs.len || d > 256: return
- df = &ctx.ifs[id]; _cnt_e(ctx, c, df.cond, d + 1); _cnt_ss(ctx, c, df.th_s, df.th_n, d + 1)
- for i..df.el_n { el = &ctx.elifs[df.el_s + i]; _cnt_e(ctx, c, el.cond, d + 1); _cnt_ss(ctx, c, el.b_s, el.b_n, d + 1) }
- _cnt_ss(ctx, c, df.eb_s, df.eb_n, d + 1)
-
-_cnt_match(ctx const *Ctx, c *_TrustCnt, id, s, n, d uint):
- _cnt_e(ctx, c, id, d)
- for i..n { ar = &ctx.arms[s + i]; _cnt_ss(ctx, c, ar.b_s, ar.b_n, d) }
-
-_cnt_ss(ctx const *Ctx, c *_TrustCnt, s, n, d uint):
- if d > 256: return
- for i..n:
-  if s + i >= ctx.ids.len: return
-  sid = ctx.ids[s + i]
-  if sid >= ctx.stmts.len: continue
-  st = &ctx.stmts[sid]; k = st.kind
-  if k == SK_TRUST { c.blocks++; if st.flag: c.arena++; _cnt_ss(ctx, c, st.a, st.b, d + 1) }
-  elif k == SK_IF: _cnt_if(ctx, c, st.a, d + 1)
-  elif k in SK_WHILE, SK_FOR_RANGE, SK_FOR_ITER:
-   _cnt_e(ctx, c, st.a, d + 1)
-   if k != SK_WHILE: _cnt_e(ctx, c, st.b, d + 1)
-   if k == SK_FOR_RANGE: _cnt_e(ctx, c, st.filter as uint, d + 1)
-   _cnt_ids(ctx, c, st.e, st.f, d + 1)
-   if k == SK_WHILE: _cnt_ss(ctx, c, st.b, st.c, d + 1)
-   else: _cnt_ss(ctx, c, st.c, st.d, d + 1)
-  elif k == SK_MATCH: _cnt_match(ctx, c, st.a, st.b, st.c, d + 1)
-  elif k == SK_DEFER: _cnt_ss(ctx, c, st.a, st.b, d + 1)
-  elif k == SK_ASSIGN { _cnt_e(ctx, c, st.a, d + 1); _cnt_e(ctx, c, st.c, d + 1) }
-  elif k == SK_DECL: _cnt_e(ctx, c, st.b, d + 1)
-  elif k == SK_GUARD { _cnt_e(ctx, c, st.a, d + 1); if st.b == GK_RETURN: _cnt_e(ctx, c, st.c, d + 1) }
-  elif k in SK_EXPR, SK_INCDEC, SK_WITH, SK_USE, SK_RETURN: _cnt_e(ctx, c, st.a, d + 1)
-  elif k == SK_UNPACK: _cnt_e(ctx, c, st.c, d + 1)
-
-_cnt_e(ctx const *Ctx, c *_TrustCnt, id, d uint):
- if id == NO || id >= ctx.exprs.len || d > 256: return
- ex = &ctx.exprs[id]; k = ex.kind
- if k <= EK_DOTIDENT || k == EK_LAMBDA: return
- if k == EK_TRUST { c.blocks++; if ex.flag: c.arena++; _cnt_ss(ctx, c, ex.a, ex.b, d + 1) }
- elif k in EK_UNARY, EK_CAST: _cnt_e(ctx, c, ex.b, d + 1)
- elif k == EK_BINARY { _cnt_e(ctx, c, ex.b, d + 1); _cnt_e(ctx, c, ex.c, d + 1) }
- elif k in EK_INDEX, EK_COALESCE { _cnt_e(ctx, c, ex.a, d + 1); _cnt_e(ctx, c, ex.b, d + 1) }
- elif k in EK_ADDROF, EK_DEREF, EK_TRY, EK_FIELD, EK_GENERIC_REF: _cnt_e(ctx, c, ex.a, d + 1)
- elif k == EK_SLICE { _cnt_e(ctx, c, ex.a, d + 1); _cnt_e(ctx, c, ex.b, d + 1); _cnt_e(ctx, c, ex.c, d + 1) }
- elif k == EK_CALL:
-  _cnt_e(ctx, c, ex.a, d + 1)
-  for i..ex.ival:
-   arg = &ctx.cargs[ex.d + i]
-   if !arg.is_def: _cnt_e(ctx, c, arg.val, d + 1)
- elif k == EK_FSTR: _cnt_ids(ctx, c, ex.a, ex.c, d + 1)
- elif k in EK_CHAINED, EK_ARRAY: _cnt_ids(ctx, c, ex.a, ex.b, d + 1)
- elif k == EK_IN { _cnt_e(ctx, c, ex.a, d + 1); _cnt_ids(ctx, c, ex.b, ex.c, d + 1) }
- elif k == EK_STRUCT { for i..ex.c: _cnt_e(ctx, c, ctx.lfields[ex.b + i].val, d + 1) }
- elif k == EK_IF: _cnt_if(ctx, c, ex.a, d + 1)
- elif k == EK_MATCH: _cnt_match(ctx, c, ex.a, ex.b, ex.c, d + 1)
- elif k == EK_CATCH { _cnt_e(ctx, c, ex.a, d + 1); for j..ex.c { ca = &ctx.carms[ex.b + j]; _cnt_ss(ctx, c, ca.b_s, ca.b_n, d + 1) } }
-
 _mod_is_std(ctx const *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
  m = ctx.mods[mi]
@@ -214,18 +152,32 @@ _norm_file(ctx const *Ctx, sp *Pool, fi uint, is_std bool, root_dir str) str use
   if p.len > root_dir.len && p[root_dir.len] == '/': return p[root_dir.len + 1..]
  pool.path_base(p)
 
-_fn_label(sm const *Sema, sp *Pool, fid uint) str uses alloc mem:
- ctx const *Ctx = sm.ctx; f = &sm.fns[fid]
- if f.is_test: return if f.name.len > 0: sp.dup(f.name) else: "test"
- mn = if f.module < ctx.mods.len: ctx.mods[f.module].name else: ""
- if f.decl == 0:
-  sb = f"{mn}.<lambda@{f.line}:{f.col}>"
-  return sp.take(&sb)
- fd = ctx.fndecls[(f.decl as uint) - 1]
- if fd.recv.len > 0:
-  sb = f"{mn}.{fd.recv}.{fd.name}"
-  return sp.take(&sb)
- if mn.len > 0: pool.join3(sp, mn, ".", fd.name) else: fd.name
+_decl_site(sp *Pool,ctx const *Ctx,mi,di uint,root_dir str,cnt audit.Counts) TrustSite uses alloc mem:
+ fd=ctx.fndecls[di]; std_mod=_mod_is_std(ctx,mi)
+ mn=ctx.mods[mi].name
+ head=if fd.recv.len>0: pool.join3(sp,mn,".",fd.recv) else: mn
+ nm=if head.len>0: pool.join3(sp,head,".",fd.name) else: fd.name
+ TrustSite{fn_name=nm file=_norm_file(ctx,sp,fd.file,std_mod,root_dir) line=fd.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=cnt.uses_mem>0 is_std=std_mod}
+
+_merge(st *TrustSite,c audit.Counts):
+ if c.blocks()>st.trust_blocks: st.trust_blocks=c.blocks()
+ if c.arena>st.trust_arena: st.trust_arena=c.arena
+ if c.uses_mem>0: st.uses_mem=true
+
+// Anonymous functions have no declaration ID. Specializations keep their source position.
+_anon(ax *Axioms,sp *Pool,ctx const *Ctx,mi,fi,line,col uint,name,root_dir str,c audit.Counts) uses alloc mem:
+ std_mod=_mod_is_std(ctx,mi)
+ file=_norm_file(ctx,sp,fi,std_mod,root_dir)
+ nm=name
+ if nm.len==0:
+  mn=if mi<ctx.mods.len: ctx.mods[mi].name else: ""
+  sb=f"{mn}.<lambda@{line}:{col}>"
+  nm=sp.take(&sb)
+ else: nm=sp.dup(nm)
+ for i..ax.trust_sites.len:
+  st=&ax.trust_sites[i]
+  if st.line==line && st.file==file && st.fn_name==nm { _merge(st,c); return }
+ ax.trust_sites.push(TrustSite{fn_name=nm =file =line trust_blocks=c.blocks() trust_arena=c.arena uses_mem=c.uses_mem>0 is_std=std_mod})
 
 _u_cmp(a, b uint) int: if a < b: -1 elif a > b: 1 else: 0
 
@@ -253,75 +205,75 @@ collect(sp *Pool, sm const *Sema, files *Vec<str>) Axioms uses alloc mem io:
  win = source_path.windows(files)
  rd = if files.len > 0: source_path.directory(sp, files[0], win) else: ""
  root_dir = if _is_abs(rd): rd else: ""
- use roots = source_path.roots(sp, files)
  nf = sm.fns.len; ng = sm.globals.len; ne = sm.externs.len
  use fn_live = vec.zeros<bool>(nf)
  use glob_live = vec.zeros<bool>(ng)
  use ext_live = vec.zeros<bool>(ne)
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
  w = _Walk{=sm fn_live=&fn_live glob_live=&glob_live ext_live=&ext_live wl=&wl}
+ use decl_slot = vec.zeros<uint>(ctx.fndecls.len + 1)
+ counter=audit.AW{=ctx separate_lambdas=true}
  has_main = sm.main_fn != NO
  if has_main: _mark_fn(&w, sm.main_fn)
  else:
-  for fid..nf:
-   f = sm.fns[fid]
-   if !f.is_test && !f.is_mono && !f.is_priv && f.decl != 0 && (f.recv == NO || !pool.is_priv(sm.recv_name(f.recv))) && f.file < ctx.files.len && roots.has(ctx.files[f.file].path):
-    _mark_fn(&w, fid)
-  if w.wl.len == 0:
+  use keys=pool.pool_new()
+  use roots=source_path.roots(&keys,files)
+  lib=safety_templates.library(sm,&keys,&roots)
+  for fid in lib.fids: _mark_fn(&w,fid)
+  for xid in lib.xids: _mark_ext(&w,xid)
+  for gi in lib.gids: _mark_glob(&w,gi)
+  for gt in lib.templates:
+   di=ctx.decls[gt.decl_idx].a
+   counter.totals=audit.Counts{}
+   audit.declaration(&counter,di)
+   cnt=counter.totals
+   if cnt.blocks()>0 || cnt.uses_mem>0:
+    ax.trust_sites.push(_decl_site(sp,ctx,gt.module,di,root_dir,cnt))
+    decl_slot[di+1]=ax.trust_sites.len
+  for lam in lib.lambdas:
+   e=ctx.exprs[lam.id]; counter.totals=audit.Counts{}
+   audit.body(&counter,0,0,0,0,e.c,e.d)
+   c=counter.totals
+   if c.blocks()>0: _anon(&ax,sp,ctx,lam.module,e.file,e.line,e.col,"",root_dir,c)
+  if lib.fids.len==0 && lib.templates.len==0:
    for fid..nf:
     f = sm.fns[fid]
     if f.is_test && f.file < ctx.files.len && roots.has(ctx.files[f.file].path): _mark_fn(&w, fid)
  for gi..ng { if reach.startup(sm, gi): _mark_glob(&w, gi) }
  qi = 0
  while qi < w.wl.len { _walk_fn(&w, w.wl[qi], !has_main); qi++ }
- use decl_slot = vec.zeros<uint>(ctx.fndecls.len + 1)
  for fid..nf:
   if !fn_live[fid] || _is_helper(sm, fid): continue
   f = sm.fns[fid]
-  cnt = _TrustCnt{}
-  for pi..f.par_n { def = sm.fparams[f.par_s + pi].def_e; if def != NO: _cnt_e(ctx, &cnt, def, 0) }
-  _cnt_ids(ctx, &cnt, f.req_s, f.req_n, 0); _cnt_ids(ctx, &cnt, f.ens_s, f.ens_n, 0)
-  _cnt_ss(ctx, &cnt, f.body_s, f.body_n, 0)
-  um = ((f.decl_eff | f.inf_eff) & EFF_MEM) != 0
-  if cnt.blocks == 0 && !um: continue
+  counter.totals=audit.Counts{}
+  for pi..f.par_n { def=sm.fparams[f.par_s+pi].def_e; if def!=NO: audit.expr(&counter,def) }
+  audit.body(&counter,f.req_s,f.req_n,f.ens_s,f.ens_n,f.body_s,f.body_n)
+  cnt=counter.totals
+  // The test harness grants every effect. Only its inferred effects describe the body.
+  ef = if f.is_test: f.inf_eff else: f.decl_eff | f.inf_eff
+  if (ef & EFF_MEM)!=0: cnt.uses_mem=1
+  if cnt.blocks()==0 && cnt.uses_mem==0: continue
   if !f.is_test && f.decl != 0:
    di = f.decl as uint
    if di < decl_slot.len && decl_slot[di] != 0:
-    st = &ax.trust_sites[decl_slot[di] - 1]
-    if cnt.blocks > st.trust_blocks: st.trust_blocks = cnt.blocks
-    if cnt.arena > st.trust_arena: st.trust_arena = cnt.arena
-    if um: st.uses_mem = true
+    _merge(&ax.trust_sites[decl_slot[di]-1],cnt)
     continue
-   is_std = _mod_is_std(ctx, f.module)
-   fd = ctx.fndecls[di - 1]
-   file = _norm_file(ctx, sp, fd.file, is_std, root_dir)
-   nm = _fn_label(sm, sp, fid)
-   ax.trust_sites.push(TrustSite{fn_name=nm file=file line=fd.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=um is_std=is_std})
+   ax.trust_sites.push(_decl_site(sp,ctx,f.module,di-1,root_dir,cnt))
    if di < decl_slot.len: decl_slot[di] = ax.trust_sites.len
   else:
-   is_std = _mod_is_std(ctx, f.module)
-   file = _norm_file(ctx, sp, f.file, is_std, root_dir)
-   nm = _fn_label(sm, sp, fid)
-   merged = false
-   for si..ax.trust_sites.len:
-    ex_s = &ax.trust_sites[si]
-    if ex_s.line == f.line && ex_s.file == file && ex_s.fn_name == nm:
-     if cnt.blocks > ex_s.trust_blocks: ex_s.trust_blocks = cnt.blocks
-     if cnt.arena > ex_s.trust_arena: ex_s.trust_arena = cnt.arena
-     if um: ex_s.uses_mem = true
-     merged = true; break
-   if !merged:
-    ax.trust_sites.push(TrustSite{fn_name=nm file=file line=f.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=um is_std=is_std})
+   nm=if !f.is_test: "" elif f.name.len>0: f.name else: "test"
+   _anon(&ax,sp,ctx,f.module,f.file,f.line,f.col,nm,root_dir,cnt)
  for gi..ng:
   if !glob_live[gi]: continue
   g = sm.globals[gi]
-  cnt = _TrustCnt{}; _cnt_e(ctx, &cnt, g.val, 0)
-  if cnt.blocks == 0: continue
+  counter.totals=audit.Counts{}; audit.expr(&counter,g.val)
+  cnt=counter.totals
+  if cnt.blocks() == 0: continue
   is_std = _mod_is_std(ctx, g.module)
   mn = if g.module < ctx.mods.len: ctx.mods[g.module].name else: ""
   nm = if mn.len > 0: pool.join3(sp, mn, ".", g.name) else: g.name
   file = _norm_file(ctx, sp, g.file, is_std, root_dir)
-  ax.trust_sites.push(TrustSite{fn_name=nm file=file line=g.line trust_blocks=cnt.blocks trust_arena=cnt.arena uses_mem=false is_std=is_std})
+  ax.trust_sites.push(TrustSite{fn_name=nm file=file line=g.line trust_blocks=cnt.blocks() trust_arena=cnt.arena uses_mem=false is_std=is_std})
  for xid..ne:
   if !ext_live[xid]: continue
   ex = sm.externs[xid]

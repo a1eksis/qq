@@ -27,7 +27,7 @@ struct View:
  writes Vec<uint>
  tests,block_start,js_start,go_ret,py_suffix,go_prefix uint
  names Vec<Binding>
- globals,py_writes,result_names Vec<str>
+ globals,py_writes,py_nonlocals,py_captures,result_names Vec<str>
  receiver,fields_of,go_err,go_result,js_err str
  go_enums Vec<str>
  modules Vec<Namespace>
@@ -335,46 +335,8 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
  hint(view_layout.END);put(")")
 
-View.value_arm(st Stmt,stable bool) bool:
- with tree
- if st.kind==SK_EXPR: return !stable||!reach.has_call(tree,st.a)
- st.kind==SK_IF&&!ifs[st.a].has_bind&&value_arms(ifs[st.a],stable)
-
-View.value_arms(b IfData,stable bool=false) bool:
- with tree
- if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
- if !value_arm(stmts[ids[b.th_s]],stable)||!value_arm(stmts[ids[b.eb_s]],stable)||stable&&reach.has_call(tree,b.cond): return false
- for i..b.el_n:
-  alt=elifs[b.el_s+i]
-  if alt.has_bind||alt.b_n!=1||stable&&reach.has_call(tree,alt.cond)||!value_arm(stmts[ids[alt.b_s]],stable): return false
- true
-
-View.value_expr(st Stmt) uses alloc { with tree; if st.kind==SK_EXPR: expr(st.a) elif st.kind==SK_IF: inline_if(ifs[st.a]) else: raw=true }
-
-View.inline_if(b IfData) uses alloc:
- with tree
- if b.bind=="$v"&&b.eb_n==1:
-  alt=stmts[ids[b.eb_s]]
-  if alt.kind==SK_EXPR:
-   if lang==JS {expr(b.cond,3);put(" ?? ");expr(alt.a,3);return}
-   fallback=exprs[alt.a]
-   if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0 {put("unwrap_or_trap(");expr(b.cond);put(")");return}
-  if alt.kind==SK_FAIL {put("require_some(");expr(b.cond);put(", ");put(alt.s);put(")");return}
-  if alt.kind==SK_RETURN&&alt.a==NO {put("unwrap_or_return(");expr(b.cond);put(")");return}
- if !value_arms(b) {raw=true;return}
- no=stmts[ids[b.eb_s]];cond=b.cond;body=b.th_s
- if lang==PY&&view_py.extremum(self,b): return
- if lang==GO&&view_go.choose(self,b): return
- if lang==GO: put("func() auto { ")
- if lang==PY: hint(view_layout.CONDITION)
- for i..b.el_n+1:
-  if i>0 {part=elifs[b.el_s+i-1];cond=part.cond;body=part.b_s}
-  yes=stmts[ids[body]]
-  if lang==PY {value_expr(yes);hint(view_layout.LOGIC);put(" if ");expr(cond,1);hint(view_layout.LOGIC);put(" else ")}
-  elif lang==JS {expr(cond,1);put(" ? ");value_expr(yes);put(" : ")}
-  else {put("if ");expr(cond);put(" { return ");value_expr(yes);put(" }; ")}
- if lang==GO {put("return ");value_expr(no);put(" }()")} else: value_expr(no)
- if lang==PY: hint(view_layout.END)
+View.value_arms(b IfData,stable bool=false) bool: view_lit.value_arms(self,b,stable)
+View.inline_if(b IfData) uses alloc: view_lit.inline_if(self,b)
 
 View._recover(e Expr):
  with tree
@@ -468,11 +430,12 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  elif k==EK_STRUCT: view_lit.record(self,e,outer)
  elif k==EK_ARRAY: view_lit.array(self,e)
  elif k==EK_LAMBDA&&e.flag: view_lit.moved(self,id,e)
+ elif k==EK_LAMBDA&&lang==JS&&(e.d!=1||stmts[ids[e.c]].kind!=SK_EXPR||exprs[stmts[ids[e.c]].a].kind==EK_IF): view_lit.callback(self,e)
  elif k==EK_LAMBDA: view_lit.selector(self,e,outer)
  elif k==EK_IF:
   wrap=outer>0&&lang!=GO&&!(lang==PY&&ifs[e.a].bind=="$v")
   if wrap: put("(")
-  inline_if(ifs[e.a])
+  view_lit.inline_if(self,ifs[e.a])
   if wrap: put(")")
  elif k==EK_TRY:
   if lang!=GO&&!optional_result: expr(e.a,outer)

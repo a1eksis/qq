@@ -2,99 +2,6 @@
 import ast.*; import tys.*; import cli_aux.*
 
 struct Ops: calls, raw, casts, globals uint
-struct RootTcb: blocks, uses_mem, uses_state uint
-
-_rt_ids(ctx const *Ctx,rt *RootTcb,s,n,d uint):
- for i..n: _rt_e(ctx,rt,ctx.ids[s+i],d)
-
-_rt_match(ctx const *Ctx,rt *RootTcb,id,s,n,d uint):
- _rt_e(ctx,rt,id,d)
- for i..n { ar=&ctx.arms[s+i]; _rt_ss(ctx,rt,ar.b_s,ar.b_n,d) }
-
-_rt_if(ctx const *Ctx,rt *RootTcb,id,d uint):
- if id>=ctx.ifs.len: return
- df=&ctx.ifs[id]; _rt_e(ctx,rt,df.cond,d+1); _rt_ss(ctx,rt,df.th_s,df.th_n,d+1)
- for i..df.el_n { el=&ctx.elifs[df.el_s+i]; _rt_e(ctx,rt,el.cond,d+1); _rt_ss(ctx,rt,el.b_s,el.b_n,d+1) }
- _rt_ss(ctx,rt,df.eb_s,df.eb_n,d+1)
-
-_rt_ss(ctx const *Ctx,rt *RootTcb,s,n,d uint):
- if d>256: return
- for i..n:
-  if s+i>=ctx.ids.len: return
-  sid=ctx.ids[s+i]
-  if sid>=ctx.stmts.len: continue
-  st=&ctx.stmts[sid]; k=st.kind
-  if k==SK_TRUST { rt.blocks++; _rt_ss(ctx,rt,st.a,st.b,d+1) }
-  elif k==SK_IF: _rt_if(ctx,rt,st.a,d+1)
-  elif k in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
-   _rt_e(ctx,rt,st.a,d+1)
-   if k!=SK_WHILE: _rt_e(ctx,rt,st.b,d+1)
-   if k==SK_FOR_RANGE: _rt_e(ctx,rt,st.filter,d+1)
-   _rt_ids(ctx,rt,st.e,st.f,d+1)
-   if k==SK_WHILE: _rt_ss(ctx,rt,st.b,st.c,d+1)
-   else: _rt_ss(ctx,rt,st.c,st.d,d+1)
-  elif k==SK_MATCH: _rt_match(ctx,rt,st.a,st.b,st.c,d+1)
-  elif k==SK_DEFER: _rt_ss(ctx,rt,st.a,st.b,d+1)
-  elif k==SK_ASSIGN { _rt_e(ctx,rt,st.a,d+1); _rt_e(ctx,rt,st.c,d+1) }
-  elif k==SK_DECL: _rt_e(ctx,rt,st.b,d+1)
-  elif k==SK_GUARD { _rt_e(ctx,rt,st.a,d+1); if st.b==GK_RETURN: _rt_e(ctx,rt,st.c,d+1) }
-  elif k in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _rt_e(ctx,rt,st.a,d+1)
-  elif k==SK_UNPACK: _rt_e(ctx,rt,st.c,d+1)
-
-_rt_e(ctx const *Ctx,rt *RootTcb,id,d uint):
- if id==NO||id>=ctx.exprs.len||d>256: return
- ex=&ctx.exprs[id]; k=ex.kind
- if k<=EK_DOTIDENT: return
- if k==EK_TRUST { rt.blocks++; _rt_ss(ctx,rt,ex.a,ex.b,d+1) }
- elif k==EK_UNARY||k==EK_CAST: _rt_e(ctx,rt,ex.b,d+1)
- elif k==EK_BINARY { _rt_e(ctx,rt,ex.b,d+1); _rt_e(ctx,rt,ex.c,d+1) }
- elif k==EK_INDEX||k==EK_COALESCE { _rt_e(ctx,rt,ex.a,d+1); _rt_e(ctx,rt,ex.b,d+1) }
- elif k in EK_ADDROF,EK_DEREF,EK_TRY,EK_FIELD,EK_GENERIC_REF: _rt_e(ctx,rt,ex.a,d+1)
- elif k==EK_SLICE { _rt_e(ctx,rt,ex.a,d+1); _rt_e(ctx,rt,ex.b,d+1); _rt_e(ctx,rt,ex.c,d+1) }
- elif k==EK_CALL:
-  _rt_e(ctx,rt,ex.a,d+1)
-  for i..ex.ival:
-   arg=&ctx.cargs[ex.d+i]
-   if !arg.is_def: _rt_e(ctx,rt,arg.val,d+1)
- elif k==EK_FSTR: _rt_ids(ctx,rt,ex.a,ex.c,d+1)
- elif k in EK_CHAINED,EK_ARRAY: _rt_ids(ctx,rt,ex.a,ex.b,d+1)
- elif k==EK_IN { _rt_e(ctx,rt,ex.a,d+1); _rt_ids(ctx,rt,ex.b,ex.c,d+1) }
- elif k==EK_STRUCT { for i..ex.c { _rt_e(ctx,rt,ctx.lfields[ex.b+i].val,d+1) } }
- elif k==EK_IF: _rt_if(ctx,rt,ex.a,d+1)
- elif k==EK_MATCH: _rt_match(ctx,rt,ex.a,ex.b,ex.c,d+1)
- elif k==EK_CATCH { _rt_e(ctx,rt,ex.a,d+1); for j..ex.c { ca=&ctx.carms[ex.b+j]; _rt_ss(ctx,rt,ca.b_s,ca.b_n,d+1) } }
- elif k==EK_LAMBDA: _rt_ss(ctx,rt,ex.c,ex.d,d+1)
-
-_rt_mod(ctx const *Ctx,rt *RootTcb,m Mod):
- for di..m.decl_n:
-  dl=&ctx.decls[m.decl_s+di]
-  if dl.kind==DK_FN:
-   fd=&ctx.fndecls[dl.a]
-   has_m=false; has_s=false
-   for ei..fd.eff_n:
-    en=ctx.strs[fd.eff_s+ei]
-    if en=="mem" && !has_m { has_m=true; rt.uses_mem++ }
-    elif en=="state" && !has_s { has_s=true; rt.uses_state++ }
-   for pi..fd.par_n:
-    def=ctx.params[fd.par_s+pi].def_e
-    if def!=NO: _rt_e(ctx,rt,def,0)
-   _rt_ids(ctx,rt,fd.req_s,fd.req_n,0); _rt_ids(ctx,rt,fd.ens_s,fd.ens_n,0)
-   _rt_ss(ctx,rt,fd.body_s,fd.body_n,0)
-  elif dl.kind==DK_EXTERN:
-   if dl.val<ctx.ext_clauses.len:
-    ec=&ctx.ext_clauses[dl.val]
-    _rt_ids(ctx,rt,ec.req_s,ec.req_n,0); _rt_ids(ctx,rt,ec.ens_s,ec.ens_n,0)
-  elif dl.kind in DK_CONST,DK_GLOBAL: _rt_e(ctx,rt,dl.val,0)
-  elif dl.kind==DK_TEST: _rt_ss(ctx,rt,dl.a,dl.b,0)
-
-_root_tcb(ctx const *Ctx,files *Vec<str>) RootTcb uses alloc io mem:
- use rpool=pool.pool_new()
- use roots=source_path.roots(&rpool,files)
- rt=RootTcb{}
- for m in ctx.mods:
-  if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path):
-   _rt_mod(ctx,&rt,m)
- rt
 
 _ptr(sm *Sema,id uint) bool:
  if id>=sm.einfo.len: return false
@@ -141,8 +48,7 @@ pkg ownership_errors(ctx const *Ctx) uint:
 
 _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
  ctx=sm.ctx
- a=audit.count(ctx)
- rt=_root_tcb(ctx,files)
+ a,rt=audit.count(ctx,files)
  owners=ownership_errors(ctx)
  checked=ctx.errs==0
  v=verify.VerRes{}; ops=Ops{}
@@ -152,11 +58,11 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
  use ax_sp=pool.pool_new()
  use ax=if checked: safety_axioms.collect(&ax_sp,sm,files) else: safety_axioms.empty()
  ok=checked&&v.disproved==0
- blocks=a.trusted+a.arena
+ blocks=a.blocks()
  total=ops.calls+ops.raw+ops.casts
  if json:
   out.push(if ok: "{\"ok\":true" else: "{\"ok\":false")
-  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks},\"root_uses_mem\":{rt.uses_mem},\"root_uses_state\":{rt.uses_state},\"extern\":{a.external},\"axioms\":{a.axioms}")
+  out.push(f",\"unsafe_blocks\":{blocks},\"trust_arena\":{a.arena},\"uses_mem\":{a.uses_mem},\"uses_state\":{a.uses_state},\"root_unsafe_blocks\":{rt.blocks()},\"root_uses_mem\":{rt.uses_mem},\"root_uses_state\":{rt.uses_state},\"extern\":{a.external},\"axioms\":{a.axioms}")
   out.push(f",\"ownership_errors\":{owners},\"possible_leaks\":{ctx.warnings.len}")
   if checked:
    out.push(f",\"unchecked_operations\":{total},\"mem_calls\":{ops.calls},\"raw_pointer_ops\":{ops.raw},\"mem_casts\":{ops.casts},\"global_accesses\":{ops.globals}")
@@ -166,7 +72,7 @@ _report(sm *Sema,files *Vec<str>,json bool,out *Buf) bool uses alloc mem io:
   autofix.diagnostics_json(ctx,!checked,out)
   out.push("}\n")
  else:
-  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} root_trust={rt.blocks} root_mem={rt.uses_mem} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
+  out.push(f"trust={blocks} arena={a.arena} mem={a.uses_mem} root_trust={rt.blocks()} root_mem={rt.uses_mem} extern={a.external} ownership_errors={owners} possible_leaks={ctx.warnings.len}")
   if checked: out.push(f" unchecked={total} proved={v.proved} disproved={v.disproved} unknown={v.unknown} assumed={v.assumed} reachable_trust={ax.trust_sites.len} reachable_extern={ax.externs.len}")
   else: out.push(" verification=skipped")
   out.push_byte('\n')

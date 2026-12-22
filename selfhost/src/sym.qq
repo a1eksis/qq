@@ -148,17 +148,16 @@ parse_query(q str, qm, qq, qn *str):
  d2 = str.index_of_byte(rest, '.') else { *qq = q[..d1]; *qn = rest; return }
  *qm = q[..d1]; *qq = rest[..d2]; *qn = rest[d2 + 1..]
 
-/// Returns the head type identifier of a `TyExpr` after stripping pointer/opt/slice/array wrappers.
-te_head(ctx const *Ctx, tid uint) str:
+// Keep the type qualifier when stripping pointer/opt/slice/array wrappers.
+_te_head(ctx const *Ctx, tid uint) uint:
  cur = tid
  for _..16:
-  if cur == NO || cur >= ctx.tys.len: return ""
+  if cur >= ctx.tys.len: break
   te = &ctx.tys[cur]
   if te.kind in TE_PTR, TE_OPT, TE_SLICE, TE_ARRAY: cur = te.a
-  elif te.kind == TE_NAMED: return te.s
-  elif te.kind in TE_QUAL, TE_GENERIC: return te.s2
-  else: return ""
- ""
+  elif te.kind in TE_NAMED, TE_QUAL, TE_GENERIC: return cur
+  else: break
+ NO
 
 /// Lightweight AST-only initializer type hint for method-reference filtering without `chk`.
 RefScope._guess(ex Expr,aliases const *map.StrMap) str uses mem:
@@ -178,7 +177,7 @@ RefScope._guess(ex Expr,aliases const *map.StrMap) str uses mem:
 
 // Each hint points back to its previous binding so leaving a block restores
 // shadowed names without searching through unrelated locals.
-struct Hint: name, ty str, prev uint, guessed bool
+struct Hint: name, ty str, prev uint, guessed bool, tid word
 struct RefScope:
  ctx const *Ctx, file uint, pool_visible bool
  lines LineIdx, line_file uint
@@ -254,15 +253,24 @@ RefScope.prepare(mi uint,query str,keys *pool.Pool) uses alloc mem:
    f=ctx.fndecls[d.a]
    if f.recv.len==0 && f.tp_n>0 && visible_import(ctx,mi,imp,f.name) && !generic_fn(f.name): funcs.set(f.name,d.a)
 
-RefScope.bind(nm str,head str="",guessed bool=false) uses alloc mem:
+RefScope.bind(nm str,head str="",guessed bool=false,tid word=NO) uses alloc mem:
  if nm.len==0 || nm=="_": return
  prev=names.get(nm) ?? NO
- names.set(nm,defs.len); defs.push(Hint{nm head prev guessed})
+ names.set(nm,defs.len); defs.push(Hint{nm head prev guessed tid})
 
 RefScope.typed(nm str,tid uint) uses alloc mem:
- head=te_head(ctx,tid)
- if params.has(head) && tid<ctx.tys.len && ctx.tys[tid].kind!=TE_QUAL: head=""
- bind(nm,head)
+ id=_te_head(ctx,tid)
+ if id==NO { bind(nm); return }
+ te=ctx.tys[id]
+ head=if te.kind==TE_NAMED: te.s else: te.s2
+ if params.has(head) && te.kind!=TE_QUAL: head=""
+ bind(nm,head,false,id as word)
+
+RefScope.qualifier(nm str) str uses mem:
+ i=_index(nm)
+ if i==NO: return ""
+ tid=defs[i].tid
+ if tid!=NO && ctx.tys[tid].kind!=TE_NAMED: ctx.tys[tid].s else: ""
 
 RefScope.restore(mark uint) uses alloc mem:
  while defs.len>mark:
@@ -313,7 +321,7 @@ RefScope._bind_init(nm str,id uint,aliases const *map.StrMap,limit uint=NO) uses
   ex=ctx.exprs[id]
   if ex.kind==EK_IDENT:
    i=_index(ex.s,limit)
-   if i!=NO && !defs[i].guessed: head=defs[i].ty
+   if i!=NO && !defs[i].guessed { h=defs[i]; bind(nm,h.ty,false,h.tid); return }
   elif ex.kind in EK_STRUCT,EK_CAST { typed(nm,ex.a); return }
   elif limit==NO && ex.kind==EK_CALL { head=_guess(ex,aliases); guessed=true }
  bind(nm,head,guessed)

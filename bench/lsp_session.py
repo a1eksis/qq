@@ -594,6 +594,120 @@ def check_analysis_limits(c):
         assert not c.edit("Close", uri=uri)
 
 
+ANALYSIS_KEYS = {
+    "Function": "name", "Estimated frame bytes": "frame_est_bytes",
+    "Estimated stack bytes": "stack_est_bytes", "Allocation sites": "alloc_sites",
+    "Reallocation sites": "realloc_sites", "Inferred effects": "inferred_effects",
+    "Returns owning value": "return_owning", "Return borrows": "return_from",
+    "Arena sources": "arena_from", "May mutate": "may_mutate", "May store": "may_store",
+    "Takes ownership": "takes_ownership", "Scalar writes only": "scalar_only",
+    "Returned field": "return_field", "Indirect calls": "has_indirect_call",
+    "External calls": "calls_extern", "Checked return type": "return_type",
+}
+
+
+def function_analysis(tip):
+    rows = {}
+    for line in (tip or "").splitlines():
+        if not line.startswith("| ") or not line.endswith("` |"):
+            continue
+        label, value = line[2:-2].split(" | ", 1)
+        if label in ANALYSIS_KEYS:
+            rows[ANALYSIS_KEYS[label]] = json.loads(value.strip("` "))
+    return rows
+
+
+def check_function_analysis(c, qq, env):
+    with tempfile.TemporaryDirectory(prefix="qq hover +🙂 ") as folder:
+        root = Path(folder)
+        oracle = root / "oracle"
+        oracle.mkdir()
+        source = ("import helper\n/// Return the original view.\nkeep(x str) str:x\n"
+                  "struct Holder: value str\nHolder.set(s str): value=s\nHolder.get() str: value\n"
+                  "struct Counter: value uint\nCounter.bump(): value+=1\n"
+                  "reserve(n uint) Buf uses alloc: str.buf_with_cap(n)\n"
+                  "consume(use b Buf) uint uses alloc: b.len\n"
+                  "cleanup(n uint) uint uses alloc:\n use b=str.buf_with_cap(n)\n b.len\n"
+                  "scratch(n uint) uses alloc: trust { free(realloc(alloc(n),n+1)) }\n"
+                  "apply(cb fn(uint) uint) uint:(cb)(1)\n"
+                  "identity<T>(x T) T:x\n"
+                  "recur(n uint) uint: if n==0: 0 else: recur(n-1)\n"
+                  "main() uses alloc:\n _=identity<uint>(2)\n _=identity<str>(\"text\")\n"
+                  ' use b=reserve(16)\n _="🙂é"; _=keep("live"); _=helper.read(1)\n')
+        dependency = "read(x uint) uint:x\n"
+        for folder in (root, oracle):
+            (folder / "helper.qq").write_text(dependency, encoding="utf-8")
+        entry = root / "analysis.qq"
+        entry.write_text(source, encoding="utf-8")
+        uri = entry.as_uri()
+
+        def report(command, name):
+            if not name.startswith(("analysis.", "helper.", "str.")):
+                name = "analysis." + name
+            args = [qq, command, *(["--fn", name] if command == "cost" else [name, "--full"]),
+                    "--json", "analysis.qq"]
+            result = subprocess.run(args, cwd=oracle, env=env, capture_output=True, text=True, timeout=15)
+            assert result.returncode == 0 and not result.stderr, (args, result.stdout, result.stderr)
+            row = json.loads(result.stdout)
+            return row["functions"][0] if command == "cost" else row
+
+        def expect(text, fragment, name, occurrence=0):
+            (oracle / "analysis.qq").write_text(text, encoding="utf-8")
+            start = -1
+            for _ in range(occurrence + 1):
+                start = text.index(fragment, start + 1)
+            line = text[:start].count("\n")
+            col = units(text[:start].rsplit("\n", 1)[-1])
+            tip = c.hover(line, col, uri)
+            actual = function_analysis(tip)
+            full, cost = report("ownership", name), report("cost", name)
+            for key in ("name", "frame_est_bytes", "stack_est_bytes", "alloc_sites", "realloc_sites",
+                        "inferred_effects", "has_indirect_call", "calls_extern"):
+                assert full[key] == cost[key], (name, key, full, cost)
+            always = {"name", "frame_est_bytes", "stack_est_bytes", "return_owning"}
+            expected = {key: full[key] for key in ANALYSIS_KEYS.values() if key in full
+                        and (key in always or full[key] not in (0, False, []))}
+            assert actual == expected, (name, actual, expected, tip)
+            assert function_analysis(c.hover(line, col, uri)) == actual
+            return actual
+
+        assert not c.edit("Open", source, 1, uri)
+        for fragment, name in (("keep(x", "keep"), ("set(s", "Holder.set"), ("get()", "Holder.get"),
+                               ("bump()", "Counter.bump"), ("reserve(n", "reserve"),
+                               ("consume(use", "consume"), ("cleanup(n", "cleanup"),
+                               ("scratch(n", "scratch"), ("apply(cb", "apply"), ("recur(n", "recur"),
+                               ("identity<uint>", "analysis.identity<uint>"),
+                               ("identity<str>", "analysis.identity<str>"),
+                               ("buf_with_cap", "str.buf_with_cap")):
+            expect(source, fragment, name)
+        assert "Return the original view." in c.hover(2, 0, uri)
+        generic_line = source[:source.index("identity<T>")].count("\n")
+        assert not function_analysis(c.hover(generic_line, 0, uri))
+        before = expect(source, 'keep("live")', "keep")
+        updated = source.replace("keep(x str) str:x", "keep(x str) str:\n pad byte[64]\n _=pad[0]\n x")
+        assert not c.edit("Change", updated, 2, uri)
+        assert expect(updated, 'keep("live")', "keep")["frame_est_bytes"] > before["frame_est_bytes"]
+        assert entry.read_text(encoding="utf-8") == source
+        invalid = updated.replace(" _=pad[0]", " _=missing")
+        assert c.edit("Change", invalid, 3, uri)
+        assert not function_analysis(c.hover(2, 0, uri))
+        assert c.edit("Change", updated + "broken(\n", 4, uri)
+        assert not function_analysis(c.hover(2, 0, uri))
+        assert not c.edit("Change", source, 5, uri)
+        assert expect(source, 'keep("live")', "keep") == before
+        imported = expect(source, "read(1)", "helper.read")
+        helper_uri = (root / "helper.qq").as_uri()
+        assert not c.edit("Open", dependency, 1, helper_uri)
+        dependency = "read(x uint) uint:\n pad byte[64]\n _=pad[0]\n x\n"
+        (oracle / "helper.qq").write_text(dependency, encoding="utf-8")
+        assert not c.edit("Change", dependency, 2, helper_uri)
+        assert expect(source, "read(1)", "helper.read")["frame_est_bytes"] > imported["frame_est_bytes"]
+        assert not c.edit("Close", uri=helper_uri)
+        (oracle / "helper.qq").write_text("read(x uint) uint:x\n", encoding="utf-8")
+        assert expect(source, "read(1)", "helper.read") == imported
+        assert not c.edit("Close", uri=uri)
+
+
 def check_borrow(c, related):
     def where(line, prefix, token):
         return span(line, units(prefix), units(prefix + token))
@@ -738,6 +852,7 @@ def run(qq, version, client=None, quickfix=False, n=0):
             check(c)
             check_analysis_limits(c)
             check_imports(c, qq, dict(env, QQ_CACHE=cache))
+            check_function_analysis(c, qq, dict(env, QQ_CACHE=cache))
             check_bindings(c)
             assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps
             check_signatures(c)

@@ -1,10 +1,12 @@
 /// Agent-first CLI discovery commands: `qq refs`, `qq impact` and `qq context`.
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 struct RefHit: fi, line, col uint, encl str
-struct CalRef: qual, name str, recv ?str
+struct CalRef: qual, name str, recv ?str, recv_mod str
 struct RW:
  ctx const *Ctx
  mode uint // 0 = refs, 1 = callees
+ values bool // Include named values and lambda sites in untyped template bodies.
+ lambdas Vec<uint>
  q_mod, q_qual, q_name, cur_mod, encl str, cur_fi uint
  q_is_type, bare_mod_ok, bare_type, bare_len, bare_const bool
  mods, aliases *map.StrMap, avals *Vec<str>, scope *sym.RefScope
@@ -102,6 +104,9 @@ _rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
  if k<=EK_NONE: return
  if k == EK_IDENT || k == EK_DOTIDENT:
   leaf = &w.ctx.exprs[id]
+  if w.values:
+   if types==NO && k==EK_IDENT && w.scope.hint(leaf.s)==none { cals=w.cals; cals.push(CalRef{name=leaf.s}) }
+   return
   if w.mode != 0 || leaf.s != w.q_name: return
   if w.q_qual.len > 0:
    if k == EK_DOTIDENT { if !w.q_is_type: return }
@@ -110,12 +115,19 @@ _rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
   fi=leaf.file; ln,col=w.scope.name_pos(*leaf); _add_hit(w,fi,ln,col)
   return
  ex = w.ctx.exprs[id]
- if k == EK_FIELD { if w.mode == 0 && _match_field(w, &ex) { ln,col=w.scope.name_pos(ex); _add_hit(w,ex.file,ln,col) }; _rw_e(w,ex.a,d+1) }
+ if k == EK_FIELD:
+  if w.mode == 0 && _match_field(w, &ex) { ln,col=w.scope.name_pos(ex); _add_hit(w,ex.file,ln,col) }
+  if w.values && types==NO && w.ctx.exprs[ex.a].kind==EK_IDENT:
+   q=w.ctx.exprs[ex.a].s
+   if w.scope.hint(q)==none: w.cals.push(CalRef{qual=q name=ex.s})
+  _rw_e(w,ex.a,d+1)
  elif k == EK_CALL:
   if w.mode == 1 && ex.a < w.ctx.exprs.len:
    ce = w.ctx.exprs[ex.a]
    if ce.kind == EK_IDENT { if tys.builtin_id(ce.s)==0 && w.scope.hint(ce.s,ex.c)==none { cals=w.cals; cals.push(CalRef{qual="" name=ce.s recv=if w.scope.free_call(ce.s,ex.c): "" else: w.scope.receiver}) } }
-   elif ce.kind==EK_FIELD && ce.a<w.ctx.exprs.len && w.ctx.exprs[ce.a].kind==EK_IDENT { q=w.ctx.exprs[ce.a].s; cals=w.cals; cals.push(CalRef{qual=q name=ce.s recv=w.scope.hint(q)}) }
+   elif ce.kind==EK_FIELD && ce.a<w.ctx.exprs.len && w.ctx.exprs[ce.a].kind==EK_IDENT:
+    q=w.ctx.exprs[ce.a].s; cals=w.cals
+    cals.push(CalRef{qual=q name=ce.s recv=w.scope.hint(q) recv_mod=if w.values: w.scope.qualifier(q) else: ""})
   _rw_e(w, ex.a, d + 1, ex.c)
   for i..ex.c: _rw_ty(w, w.ctx.ids[ex.b + i], ex.line, ex.col)
   for i..ex.ival: _rw_e(w, w.ctx.cargs[ex.d + i].val, d + 1)
@@ -135,6 +147,7 @@ _rw_e(w *RW, id, d uint, types uint=NO) uses alloc:
  elif k == EK_CATCH { _rw_e(w, ex.a, d + 1); for j..ex.c { ca = w.ctx.carms[ex.b + j]; _rw_ss(w, ca.b_s, ca.b_n, d + 1) } }
  elif k == EK_GENERIC_REF { _rw_e(w, ex.a, d + 1); for i..ex.c { _rw_ty(w, w.ctx.ids[ex.b + i], ex.line, ex.col) } }
  elif k == EK_LAMBDA:
+  if w.values: w.lambdas.push(id)
   mark=w.scope.defs.len; saved=w.scope.frame; outer=w.scope.receiver; w.scope.frame=mark; w.scope.receiver=""
   for i..ex.b:
    lp=w.ctx.lam_params[ex.a+i]
@@ -269,6 +282,15 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
 
 _set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
+pkg walk_calls(w *RW,wsp *Pool,mi uint,fd FnDecl) uses alloc mem:
+ ctx=w.ctx; m=ctx.mods[mi]
+ if w.cur_mod!=m.name { _setup_imps(w,mi,wsp); w.cur_mod=m.name }
+ w.scope.seed(fd); w.cals.clear()
+ if w.values: for i..fd.par_n: _rw_e(w,ctx.params[fd.par_s+i].def_e,0)
+ for i..fd.req_n: _rw_e(w,ctx.ids[fd.req_s+i],0)
+ for i..fd.ens_n: _rw_e(w,ctx.ids[fd.ens_s+i],0)
+ _rw_ss(w,fd.body_s,fd.body_n,0)
+
 _collect_callees(wsp *Pool, ctx const *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
  mods = map.str_new(); qmap = map.str_new(); bmap = map.str_new(); mmap = map.str_new()
  slots=vec.new<sym.DeclId>()
@@ -280,11 +302,7 @@ _collect_callees(wsp *Pool, ctx const *Ctx, found const *Vec<sym.DeclId>, out *V
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
   if dl.kind!=DK_FN: continue
   m=ctx.mods[mi]; fd=ctx.fndecls[dl.a]
-  if w.cur_mod!=m.name { _setup_imps(&w,mi,wsp); w.cur_mod=m.name }
-  w.scope.seed(fd); w.cals.clear()
-  for ri..fd.req_n: _rw_e(&w, ctx.ids[fd.req_s + ri], 0)
-  for ei..fd.ens_n: _rw_e(&w, ctx.ids[fd.ens_s + ei], 0)
-  _rw_ss(&w, fd.body_s, fd.body_n, 0)
+  walk_calls(&w,wsp,mi,fd)
   if w.cals.len==0: continue
   if slots.len==0:
    names=map.str_new()

@@ -125,7 +125,7 @@ validate_imports(sm *Sema) uses alloc mem io:
      msg = trust { join2(&ctx.sp, join3(&ctx.sp, "module '", mnm, "' has no symbol '"), join2(&ctx.sp, it.name, "'")) }
      err_code(ctx, "E108", m.file, it.line, it.col, msg)
 
-_scan_ro(sm *Sema, mi, head uint, nm str, pk uint, out1 *uint) uint:
+_scan_ro(sm const *Sema, mi, head uint, nm str, pk uint, out1 *uint) uint:
  hit0 = NO; hit1 = NO; cur = head
  while cur != NO:
   nd = sm.imp_nodes[cur]
@@ -165,7 +165,7 @@ resolve_imported(sm *Sema, mi uint, nm str, pk uint, fi, ln, col uint, rep bool)
  _scan_list(sm, mi, gh, nm, pk, fi, ln, col, rep)
 
 /// Resolves lazy prelude `Vec` -> `std/vec` and `Buf` -> `std/str` if loaded.
-resolve_prelude(sm *Sema, mi uint, nm str, pk uint) uint uses alloc mem:
+resolve_prelude(sm const *Sema, mi uint, nm str, pk uint) uint uses alloc mem:
  if nm == "Vec":
   if t = sm.mod_map.get("std_vec"):
    if t != mi && sm.ctx.mods[t].is_std && has_sym(sm, t, nm, pk) && !hidden(sm.ctx,mi,t,nm): return t
@@ -209,17 +209,23 @@ lookup_const_arr(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint use
  k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
  sm.const_arr_map.get(k1) ?? NO
 
+// Read-only lookup for queries that cannot emit a new ambiguity diagnostic.
+pkg imported(sm const *Sema, mi uint, nm, k0 str, pk uint) uint:
+ if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
+ h1 = NO; itmi = NO
+ if sm.sel_head.len > 0:
+  if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, mi, sh, nm, pk, &h1)
+ if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, mi, sm.glob_head[mi], nm, pk, &h1)
+ if h1 != NO || itmi == NO: return NO
+ itmi
+
 lookup_err_alias(sm *Sema, mi uint, nm str) uint uses alloc mem:
  if sm.ealias_map.len == 0: return NO
  kbuf byte[128]
  k0 = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
  if aid = sm.ealias_map.get(k0): return aid
- if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
- h1 = NO; itmi = NO
- if sm.sel_head.len > 0:
-  if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, mi, sh, nm, PK_ERRALIAS, &h1)
- if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, mi, sm.glob_head[mi], nm, PK_ERRALIAS, &h1)
- if h1 != NO || itmi == NO: return NO
+ itmi=imported(sm,mi,nm,k0,PK_ERRALIAS)
+ if itmi==NO: return NO
  k1 = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
  sm.ealias_map.get(k1) ?? NO
 

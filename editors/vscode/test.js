@@ -33,6 +33,12 @@ exports.checkReader = async function (bytes) {
     assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
     const nestedChoice = project('f(x uint,bp uint) uint:\n bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }\n bp')
     assert.match(nestedChoice, style === 1 ? /bp \+= .* if .* else / : style === 2 ? /bp \+= .*\?/ : /bp \+= func\(\) auto/)
+    if (style === 2) {
+      const callback = project('take<F>(f F, n uint) uint: f(n)\nmain() uint: take(|x uint| { y=x; y+=1; y }, 0)')
+      assert.match(callback, /=> \{\s+let y = x\s+y \+= 1\s+return y\s+\}/)
+      const branch = project('take<F>(f F, n uint) uint: f(n)\nmain() uint: take(|x uint| if x>0 { y=x+1; y } else { y=x-1; y }, 0)')
+      assert.match(branch, /=> \{\s+if \(x > 0\) \{\s+const y = x \+ 1\s+return y\s+\} else \{\s+const y = x - 1\s+return y\s+\}/)
+    }
     const indexed = project('pick(i *uint) bool { *i=1; true }\nf():\n data uint[2]\n i=0\n data[i]=if pick(&i): 7 else: 9')
     assert.match(indexed, [/ref\(data\[i\]\).*pick\(/s, /data\[i\] = pick\(/, /&data\[i\]; pick\(/][style - 1])
     const store = project('store(p *uint, pair ?(uint,uint)) uses mem:\n i,n=pair else return\n result2=n+1\n *(p+i*uint.size)=result2')
@@ -41,6 +47,10 @@ exports.checkReader = async function (bytes) {
     const work = call => project(`check(n) uint!bad:\n if n==0: fail bad\n n\nf(n) uint!bad:\n _=${call}\n 7`)
     for (const call of ['check(n)', 'check(check(n)?)']) {
       assert.notEqual(work(call), work(call + '?'))
+    const callback = project('sum(n uint) uint:\n total=0\n each(n, move || {\n  total+=1\n  total\n }, 0)\n total')
+    if (style === 1) assert.match(callback, /def task\(\):\n\s+nonlocal total\n/)
+    const unpack = project('take<F>(f F,n uint) uint: f(n)\nmain() uint:\n a=0\n b=0\n take(move |x uint| { a,b=(x,x+1); a+b },0)\n a+b')
+    if (style === 1) assert.match(unpack, /nonlocal a, b\n/)
     }
     const byte = expr => project(`byte(n) uint: n+1\nf() uint: ${expr} as uint`)
     assert.notEqual(byte('byte(32)'), byte("' '"))

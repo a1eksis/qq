@@ -562,10 +562,58 @@ main() uses io alloc mem:
  _=x
  for i..n:
   {fill}
+ before_sum=0; before_sq=0
+ for i..n:
+  v=a[i]%1000000007
+  before_sum=(before_sum+v)%1000000007
+  before_sq=(before_sq+v*v)%1000000007
  t0 = clock_ns()
  sort.sort_u64(a, n)
  dt = clock_ns() - t0
- print_u(dt); print_u(a[0] ^ a[n >> 1] ^ a[n - 1])
+ ordered = 1
+ for i..n:
+  if i > 0 && a[i - 1] > a[i]:
+   ordered = 0
+   break
+ after_sum=0; after_sq=0
+ for i..n:
+  v=a[i]%1000000007
+  after_sum=(after_sum+v)%1000000007
+  after_sq=(after_sq+v*v)%1000000007
+ valid=if ordered&&before_sum==after_sum&&before_sq==after_sq: 1 else: 0
+ print_u(dt); print_u(valid); print_u(a[0] ^ a[n >> 1] ^ a[n - 1]); print_u(n * 8)
+ free(a as *byte)
+""", [], "sort.qq"))
+
+    specs.append(("sort.sort_u64 dispatch boundaries", sum((192, 193, 2048, 2049, 262143, 262144)) * 8, """\
+import std/sort
+main() uses io alloc mem:
+ sizes uint[6]=[192,193,2048,2049,262143,262144]
+ a=alloc(262144*8) as *uint
+ valid=1; fingerprint=0; elapsed=0
+ for n in sizes:
+  x=0x123456789abcdef
+  for i..n:
+   x=x*6364136223846793005+1442695040888963407
+   a[i]=x
+  before_sum=0; before_sq=0
+  for i..n:
+   v=a[i]%1000000007
+   before_sum=(before_sum+v)%1000000007
+   before_sq=(before_sq+v*v)%1000000007
+  t0=clock_ns()
+  sort.sort_u64(a,n)
+  elapsed+=clock_ns()-t0
+  for i in 1..n:
+   if a[i-1]>a[i]: valid=0
+  after_sum=0; after_sq=0
+  for i..n:
+   v=a[i]%1000000007
+   after_sum=(after_sum+v)%1000000007
+   after_sq=(after_sq+v*v)%1000000007
+  if before_sum!=after_sum||before_sq!=after_sq: valid=0
+  fingerprint^=a[0]^a[n>>1]^a[n-1]
+ print_u(elapsed); print_u(valid); print_u(fingerprint); print_u(4230152)
  free(a as *byte)
 """, [], "sort.qq"))
 
@@ -695,14 +743,17 @@ def _bench_timed_bin(bpath, extra_args, runs, warmup):
     previous = None
     for i in range(warmup + runs):
         lines = run(cmd).stdout.strip().splitlines()
-        if len(lines) not in (2, 3) or not all(x.isdecimal() for x in lines) or int(lines[0]) == 0:
+        if len(lines) not in (2, 3, 4) or not all(x.isdecimal() for x in lines) or int(lines[0]) == 0:
             raise RuntimeError(f"bad output: {lines}")
         if previous is not None and previous != lines[1:]:
             raise AssertionError(f"Inconsistent checksum or byte count for {bpath}")
         previous = lines[1:]
         if i >= warmup:
             ts.append(int(lines[0]) / 1e6)
-    chk, nbytes = lines[1], int(lines[2]) if len(lines) == 3 else 0
+    if len(lines) == 4 and lines[1] != "1":
+        raise AssertionError(f"sorted order check failed for {bpath}")
+    chk = lines[2] if len(lines) == 4 else lines[1]
+    nbytes = int(lines[3]) if len(lines) == 4 else int(lines[2]) if len(lines) == 3 else 0
     return statistics.median(ts), min(ts), chk, nbytes
 
 

@@ -217,7 +217,14 @@ impl Vm<'_> {
             let Ok(e) = entry else { return self.alloc_opt_bytes(None, out_len_ptr); };
             let name = e.file_name();
             let nb = name.as_encoded_bytes();
-            if buf.len().saturating_add(nb.len()).saturating_add(1) > MAX_OUT_BYTES { return self.trap(0x22); }
+            let kind = match e.file_type() {
+                Ok(ft) if ft.is_file() => 1,
+                Ok(ft) if ft.is_dir() => 2,
+                Ok(ft) if ft.is_symlink() => 3,
+                Ok(_) | Err(_) => 0,
+            };
+            if buf.len().saturating_add(nb.len()).saturating_add(2) > MAX_OUT_BYTES { return self.trap(0x22); }
+            buf.push(kind);
             buf.extend_from_slice(nb);
             buf.push(0);
         }

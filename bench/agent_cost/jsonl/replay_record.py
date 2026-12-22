@@ -16,7 +16,9 @@ from replay import HERE, ROOT, run, verify
 EXPECTED_RUNS = {
     "qq_historical": 3,
     "qq_fresh": 3,
+    "qq_fresh_repeat": 3,
     "rust_fresh": 1,
+    "rust_fresh_repeat": 3,
     "go_fresh": 1,
     "python_fresh": 1,
 }
@@ -73,6 +75,78 @@ def build_qq(work: Path, qq: Path, name: str, source: str, attempt: int):
     ), output
 
 
+def rust_files(name: str, text: str) -> tuple[str, str, str, str]:
+    marker = text.find("\nuse ")
+    if marker < 0:
+        raise SystemExit(f"{name}: Rust source has no manifest boundary")
+    manifest = text[:marker].rstrip() + "\n"
+    source = text[marker + 1 :]
+    package_name = None
+    fields = {}
+    in_package = False
+    in_bin = False
+    for line in manifest.splitlines():
+        if line.strip() == "[package]":
+            in_package = True
+            in_bin = False
+        elif line.strip() == "[[bin]]":
+            in_package = False
+            in_bin = True
+        elif line.startswith("["):
+            in_package = False
+            in_bin = False
+        if in_package and line.startswith("name"):
+            key, separator, value = line.partition("=")
+            if separator and key.strip() == "name":
+                package_name = json.loads(value.strip())
+        if in_bin:
+            key, separator, value = line.partition("=")
+            if separator and key.strip() in ("name", "path"):
+                fields[key.strip()] = json.loads(value.strip())
+    if not fields:
+        fields = {"name": package_name, "path": "src/main.rs"}
+    if not fields.get("name"):
+        fields["name"] = package_name
+    if not fields.get("path"):
+        fields["path"] = "src/main.rs"
+    if not fields.get("name") or not fields.get("path"):
+        raise SystemExit(f"{name}: manifest must identify a package binary")
+    relative_source = Path(fields["path"])
+    if relative_source.is_absolute() or ".." in relative_source.parts:
+        raise SystemExit(f"{name}: source path must stay inside the replay directory")
+    return manifest, source, fields["name"], str(relative_source)
+
+
+def replay_rust(work: Path, name: str, attempts: list[str]) -> None:
+    crate = work / name
+    expected_format_failures = {1} if name == "rust_fresh_repeat" else set()
+    target = crate / "target"
+    for attempt, text in enumerate(attempts, 1):
+        manifest, source, binary_name, relative_path = rust_files(name, text)
+        source_path = crate / relative_path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        (crate / "Cargo.toml").write_text(manifest, encoding="utf-8")
+        source_path.write_text(source, encoding="utf-8")
+        formatted = subprocess.run(
+            ["cargo", "fmt", "--", "--check"],
+            cwd=crate,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        expected_format_failure = attempt in expected_format_failures
+        if (formatted.returncode != 0) != expected_format_failure:
+            detail = (formatted.stdout + formatted.stderr).decode(errors="replace")
+            raise SystemExit(
+                f"{name} attempt {attempt} formatting result changed\n{detail}"
+            )
+        run(
+            ["cargo", "build", "--release", "--offline", "-j1", "--target-dir", target],
+            crate,
+        )
+        verify(work, [target / "release" / binary_name])
+
+
 def replay_record(work: Path, qq: Path, path: Path) -> None:
     rows = load_record(path)
     historical = rows["qq_historical"]
@@ -90,36 +164,20 @@ def replay_record(work: Path, qq: Path, path: Path) -> None:
         if result.returncode == 0:
             raise SystemExit(f"fresh qq attempt {attempt} unexpectedly compiled")
 
-    rust_text = rows["rust_fresh"]["attempts"][0]
-    marker = rust_text.find("\nuse ")
-    if marker < 0:
-        raise SystemExit("Rust pilot source has no manifest boundary")
-    manifest = rust_text[:marker].rstrip() + "\n"
-    rust_source = rust_text[marker + 1 :]
-    fields = {}
-    in_bin = False
-    for line in manifest.splitlines():
-        if line.strip() == "[[bin]]":
-            in_bin = True
-        elif line.startswith("["):
-            in_bin = False
-        if in_bin:
-            key, separator, value = line.partition("=")
-            if separator and key.strip() in ("name", "path"):
-                fields[key.strip()] = json.loads(value.strip())
-    if not fields.get("name") or not fields.get("path"):
-        raise SystemExit("Rust pilot manifest must name one binary path")
-    relative_source = Path(fields["path"])
-    if relative_source.is_absolute() or ".." in relative_source.parts:
-        raise SystemExit("Rust pilot source path must stay inside the replay directory")
-    crate = work / "rust_fresh"
-    source_path = crate / relative_source
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    (crate / "Cargo.toml").write_text(manifest, encoding="utf-8")
-    source_path.write_text(rust_source, encoding="utf-8")
-    target = crate / "target"
-    run(["cargo", "build", "--release", "--offline", "-j1", "--target-dir", target], crate)
-    verify(work, [target / "release" / fields["name"]])
+    repeat = rows["qq_fresh_repeat"]
+    for attempt, source in enumerate(repeat["attempts"], 1):
+        result, program = build_qq(work, qq, "qq_fresh_repeat", source, attempt)
+        if attempt < len(repeat["attempts"]):
+            if result.returncode == 0:
+                raise SystemExit(f"repeat qq attempt {attempt} unexpectedly compiled")
+        elif result.returncode:
+            detail = (result.stdout + result.stderr).decode(errors="replace")
+            raise SystemExit(f"recorded repeat qq source did not build\n{detail}")
+        else:
+            verify(work, [program])
+
+    for name in ("rust_fresh", "rust_fresh_repeat"):
+        replay_rust(work, name, rows[name]["attempts"])
 
     go_dir = work / "go_fresh"
     go_dir.mkdir()
@@ -134,7 +192,7 @@ def replay_record(work: Path, qq: Path, path: Path) -> None:
     python_source = python_dir / "main.py"
     python_source.write_text(rows["python_fresh"]["attempts"][0], encoding="utf-8")
     verify(work, [sys.executable, "-B", python_source])
-    print("pilot record: 4 final sources pass all six cases, 3 fresh qq submissions fail to compile")
+    print("pilot record: six final sources pass all six cases, Rust source checks replay, and the first fresh qq pilot fails to compile three times")
 
 
 def main() -> int:

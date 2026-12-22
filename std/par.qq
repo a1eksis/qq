@@ -26,8 +26,6 @@ _void_job<A>(f fn(A),arg A) *VoidJob<A> uses alloc:
 /// Handle to a spawned OS thread returning `R`.
 struct Future<R>: th sync.Thread, box *byte, res_ptr *mem.Uninit<R>
 
-_const_ref<C>(p *C) const *C: trust { (p as uint) as const *C }
-
 /// Spawn a thread with a typed Send argument and result. Join once for the result.
 /// Dropping the future joins the worker and discards its result.
 go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
@@ -198,16 +196,20 @@ OneShot<T>.close() uses alloc sync:
 
 struct ForJob<C>: ctx C, f fn(uint,uint,const *C)
 /// Run the callback on `[lo, hi)` with a read-only pointer to the job context.
-ForJob<C>.run(lo,hi uint) uses mem sync { (f)(lo,hi,_const_ref(&ctx)) }
+ForJob<C>.run(lo,hi uint) uses mem sync { (f)(lo,hi,(&ctx) as const *C) }
 /// Parallel `[0, n)` loop over `p`.
 for_each<C>(p *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
  if n==0: return
- if n==1||p.size()<=1 { (f)(0,n,_const_ref(&ctx)); return }
+ if n==1||p.size()<=1 { (f)(0,n,(&ctx) as const *C); return }
  trust { jb=ForJob<C>{=ctx f}; sl=RangeSlot{w=&jb}; sync.par_for(p,n,_run_rwork,(&sl) as uint) }
 
 struct MapJob<T,R>: src const []T, dst []R, f fn(T) R
-/// Initialize output slots in `[lo, hi)` from the inputs. Drop old owners first.
-MapJob<T,R>.run(lo,hi uint) uses mem sync { for i in lo..hi: _init_slot(&dst[i],(f)(src[i])) }
+/// Fill disjoint slots in `[lo, hi)` after the caller drops their old contents.
+MapJob<T,R>.run(lo,hi uint) uses mem sync:
+ for i in lo..hi:
+  v=(f)(src[i])
+  if R.has_close: ((&dst[i]) as *mem.Uninit<R>).write(v)
+  else: dst[i]=v
 _drop_at_slice<R>(s []R,i uint):
  if R.size==0 { z uint=0; drop_val(trust { (&z) as *R }) }
  else: trust { drop_val(&s[i]) }
@@ -216,7 +218,7 @@ _drop_at_slice<R>(s []R,i uint):
 map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync panic:
  assert(src.len==dst.len)
  if src.len==0: return
- // Drop old owners here. Each worker initializes its disjoint slots once via _init_slot.
+ // Each worker writes its share once. Destructors stay on the calling thread.
  if R.has_close: for i..dst.len: _drop_at_slice(dst,i)
  trust { jb=MapJob<T,R>{=src dst f}; sl=RangeSlot{w=&jb}; sync.par_for(p,src.len,_run_rwork,(&sl) as uint) }
 
@@ -232,14 +234,14 @@ struct RedJob<C>: q,r uint, ctx C, f fn(uint,uint,const *C) uint, slots *PadSlot
 RedJob<C>.run(lo,hi uint) uses mem sync:
  for c in lo..hi:
   a=c*q+(if c<r: c else: r); c1=c+1; b=c1*q+(if c1<r: c1 else: r)
-  v=(f)(a,b,_const_ref(&ctx)); slots[c].v=v
+  v=(f)(a,b,(&ctx) as const *C); slots[c].v=v
 
 /// Deterministic cache-line-padded parallel reduction over `[0, n)`.
 reduce<C>(p *sync.Pool,n uint,ctx C,chunk_fn fn(uint,uint,const *C) uint,comb fn(uint,uint) uint,init uint) uint uses sync:
  if n==0: return init
  nw=p.size(); chunks=if nw>=16: 64 else: nw*4
  if chunks>n: chunks=n
- if chunks<=1: return comb(init,chunk_fn(0,n,_const_ref(&ctx)))
+ if chunks<=1: return comb(init,chunk_fn(0,n,(&ctx) as const *C))
  slots PadSlot[64]
  trust { jb=RedJob<C>{q=n/chunks r=n%chunks =ctx f=chunk_fn slots=&slots[0]}; sl=RangeSlot{w=&jb}; sync.par_for(p,chunks,_run_rwork,(&sl) as uint) }
  acc=init; for c..chunks { acc=comb(acc,slots[c].v) }; acc
@@ -254,8 +256,7 @@ JoinBox<A,R>.exec() uses alloc mem sync:
   if waiter.load()!=0: pool.wake_all()
  if rc.sub(1)==1: free(self)
 
-_init_slot<R>(dst *R,val R) { trust { *dst=val } }
-_replace<R>(dst *R,val R) { if R.has_close { _old=_exchange(dst,val) } else { _init_slot(dst,val) } }
+_replace<R>(dst *R,val R) { if R.has_close { _old=_exchange(dst,val) } else { *dst=val } }
 
 _join_uninit<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *mem.Uninit<R1>,r2 *mem.Uninit<R2>) uses alloc sync:
  if p.is_closing() { r1.write(f1(a1)); r2.write(f2(a2)); return }

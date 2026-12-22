@@ -354,7 +354,7 @@ _unpack(use v *View,st Stmt,written bool):
  for j..st.b:
   name=strs[st.a+j]
   if name=="_": continue
-  if v.known(name): used++
+  if v.known(name) {used++;if lang==PY&&has_name(py_captures.as_slice(),name) {py_nonlocals.push(name)}}
   else {names.push(Binding{name=name ty=NO});fresh++}
  if direct&&fresh==0&&!v.known(go_err):
   v.put("var ");v.put(go_err);v.put(" error");v.line(seen)
@@ -410,11 +410,13 @@ _fail(use v *View,tag str):
  if lang==JS: v.put("\" }")
 
 render(use v *View,start,count uint,tail bool=false) uses alloc:
- if lang!=PY||globals.len==0: return _block(v,start,count,tail)
+ if lang!=PY||(globals.len==0&&py_captures.len==0): return _block(v,start,count,tail)
  view_layout.flush(v)
- pos=out.len;row=lines.len;mark=py_writes.len
+ pos=out.len;row=lines.len;mark=py_writes.len;nmark=py_nonlocals.len
  _block(v,start,count,tail)
- if py_writes.len>mark {if !raw: view_py.rebind(v,pos,row,mark);py_writes.truncate(mark)}
+ if py_writes.len>mark||py_nonlocals.len>nmark:
+  if !raw: view_py.rebind(v,pos,row,mark,nmark)
+  py_writes.truncate(mark);py_nonlocals.truncate(nmark)
 
 _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
  with tree

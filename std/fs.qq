@@ -15,36 +15,39 @@ PK_LINK = 3 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
 struct File: fd int
-
 _free_raw(raw str) uses alloc:
  if raw.len>0: trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }
 
 /// Directory entries borrow the buffer owned by the list.
-struct DirList: raw str, names vec.Vec<str>
+/// `kinds[i]` is `PK_FILE`, `PK_DIR`, `PK_LINK`, or `PK_OTHER` for an unknown or other kind.
+struct DirList: raw str, names vec.Vec<str>, kinds vec.Vec<byte>
+struct _NameKind: name str, kind byte
 
 /// Sorts names in byte order. Borrow entries after sorting.
-DirList.sort_names(): names.sort_by(|a,b| str.cmp(*a,*b))
+DirList.sort_names() uses alloc:
+ if kinds.len!=names.len { names.sort_by(|a,b| str.cmp(*a,*b)); return }
+ pairs=vec.with_cap<_NameKind>(names.len)
+ for i..names.len: pairs.push(_NameKind{name=names[i] kind=kinds[i]})
+ pairs.sort_by(|a,b| str.cmp(a.name,b.name))
+ for i..names.len { names[i]=pairs[i].name; kinds[i]=pairs[i].kind }
+ pairs.close()
 /// Releases the directory listing and invalidates all borrowed names.
-DirList.close() uses alloc { _free_raw(raw); raw=""; names.close() }
+DirList.close() uses alloc { _free_raw(raw); raw=""; names.close(); kinds.close() }
 
 /// Line views borrow the buffer owned by the list.
 struct Lines: raw str, items vec.Vec<str>
 /// Releases the file contents and the list of borrowed lines.
 Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
-
 _ok_path(s str) bool: s.len>0&&str.index_of_byte(s,0)==none
 _trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
-
 _take_buf_str(b str.Buf) str uses alloc:
  if b.len==0: return ""
  trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
-
 _open_mode(path str,flags,mode uint) File!open uses io:
  _ok_path(path) else open
  fd=open_fd(path,flags,mode)
  fd>=0 else open
  File{=fd}
-
 /// Opens an existing file for reading.
 open(path str) File!open uses io: _open_mode(path,0,0)?
 /// Opens an existing file for reading and writing without truncating it.
@@ -55,15 +58,15 @@ create(path str) File!open uses io: _open_mode(path,1,0o644)?
 open_append(path str) File!open uses io: _open_mode(path,3,0o644)?
 /// Atomically creates a new file (`O_WRONLY|O_CREAT|O_EXCL`, mode `0600`), failing if it exists.
 create_excl(path str) File!open uses io: _open_mode(path,4,0o600)?
-
 /// Reads up to `buf.len` bytes into `buf` (`0` indicates EOF).
-File.read(buf bytes) uint!read uses io:
+File.read_into(buf bytes) uint!read uses io:
  fd>=0 else read
  if buf.len==0: return 0
  r=trust { read_fd(fd as uint,buf.ptr,buf.len) }
  r>=0&&(r as uint)<=buf.len else read
  r as uint
-
+/// Compatibility alias for `read_into`.
+File.read(buf bytes) uint!read uses io: self.read_into(buf)?
 /// Writes a non-empty prefix of `data`, returning bytes written.
 File.write(data str) uint!write uses io:
  fd>=0 else write
@@ -71,17 +74,14 @@ File.write(data str) uint!write uses io:
  r=trust { write_fd(fd as uint,data.ptr,data.len) }
  r>0&&(r as uint)<=data.len else write
  r as uint
-
 /// Writes all bytes of `data`, looping on short writes.
 File.write_all(data str)!write uses io: io.write_all_fd(fd,data) else write
-
 /// Returns the file's byte length without changing the current offset.
 File.size() uint!io uses io:
  fd>=0 else io
  sz=file_size(fd as uint)
  sz>=0 else io
  sz as uint
-
 /// Closes the file descriptor if open (safe to call multiple times).
 File.close() uses io:
  if fd>=0 { _=close_fd(fd as uint); fd=-1 }
@@ -93,7 +93,6 @@ is_file(path str) bool uses io: path_kind(path)==PK_FILE
 is_dir(path str) bool uses io: path_kind(path)==PK_DIR
 /// Tests whether the final path component is a symbolic link.
 is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
-
 /// Returns the byte length of `path`.
 size(path str) uint!io uses io:
  f=_open_mode(path,0,0) !open: fail io
@@ -103,7 +102,6 @@ read_into(path str,out *str.Buf)!open|read uses io alloc:
  out.clear()
  f=open(path)?
  f._read_to(out,whole=true)?
-
 File._read_to(out *str.Buf,whole bool)!read uses io alloc:
  fd>=0 else read
  // file_size reports the whole file even when a caller has consumed the prefix.
@@ -116,39 +114,44 @@ File._read_to(out *str.Buf,whole bool)!read uses io alloc:
   if out.len<out.cap:
    // File.read checks the returned count before we expose the initialized prefix.
    trust:
-    n=read(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
+    n=read_into(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
     if n==0: return
     out.len+=n
   else:
    // Probe EOF without growing a full buffer or allocating for an empty file.
    tmp byte[4096]
-   n=read(tmp[..]) !read { out.clear(); fail read }
+   n=read_into(tmp[..]) !read { out.clear(); fail read }
    if n==0: return
    out.push(tmp[..n] as str)
-
 File._read_buf(whole bool) str.Buf!read uses io alloc:
  b=str.buf_new()
  _read_to(&b,whole)?
  b
-
 /// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
 File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
-
 /// Streams an entire file (or pipe) into an owned `str.Buf`.
 read_buf(path str) str.Buf!open|read uses io alloc:
  f=open(path)?
  f._read_buf(whole=true)?
-
 _listing(raw str) DirList uses alloc:
  if raw.len==0: return DirList{}
- DirList{=raw names=str.split_byte(str.strip_suffix(raw,"\x00"),0)}
+ names=vec.new<str>();kinds=vec.new<byte>();i=0
+ while i<raw.len:
+  kind=raw[i];i++
+  start=i
+  while i<raw.len&&raw[i]!=0: i++
+  names.push(raw[start..i]);kinds.push(kind);if i<raw.len: i++
+ DirList{=raw names kinds}
+_listing_plain(raw str) DirList uses alloc:
+ if raw.len==0: return DirList{}
+ names=str.split_byte(str.strip_suffix(raw,"\x00"),0);kinds=vec.zeros<byte>(names.len)
+ DirList{=raw names kinds}
 
 /// Reads an entire file into a heap-allocated `str` (caller may `free(s.ptr as *byte)`).
 read_all(path str) str!open|read uses io alloc:
  b=read_buf(path)?
  b.reserve(1)
  trust { b.ptr[b.len]=0; pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
-
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
  b=read_buf(path)?
@@ -160,7 +163,6 @@ read_lines(path str) Lines!open|read uses io alloc:
   i=end+1
  if i<raw.len: items.push(raw[i..])
  Lines{=raw items}
-
 _write_file(path,data str,flags uint)!open|write uses io:
  f=_open_mode(path,flags,0o644)?
  io.write_all_fd(f.fd,data) else write
@@ -181,17 +183,14 @@ make_exec(path str)!io uses io: _ok_path(path)&&chmod_exec(path)==0 else io
 rename(old str,new str)!io uses io: _ok_path(old)&&_ok_path(new)&&sys_rename(old,new)==0 else io
 /// Removes an empty directory or returns `io` on failure.
 remove_dir(path str)!io uses io: _ok_path(path)&&sys_rmdir(path)==0 else io
-
 /// Resolves canonical absolute path (caller frees `s.ptr as *byte`).
 real_path(path str) str!io uses io alloc { _ok_path(path) else io; return sys_realpath(path) else io }
-
-/// Lists directory entries (excluding `.` and `..`). Single heap allocation.
+/// Lists directory entries (excluding `.` and `..`).
 list_dir(path str) DirList!io uses io alloc:
  _ok_path(path) else io
  raw=sys_read_dir(path) else io
  if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
  _listing(raw)
-
 _mkdir_all_d(path str,depth uint)!io uses io:
  p=_trim_slash(path)
  if !_ok_path(p)||depth>128: fail io
@@ -209,12 +208,10 @@ _mkdir_all_d(path str,depth uint)!io uses io:
 
 /// Creates `path` and any missing parent directories (depth capped at 128).
 mkdir_all(path str)!io uses io: _mkdir_all_d(path,0)?
-
 _push_join(b *str.Buf,dir,nm str) uses alloc:
  b.push(dir)
  if dir.len>0&&dir[dir.len-1]!='/': b.push_byte('/')
  b.push(nm)
-
 _remove_all_d(path str,depth uint)!io uses io alloc:
  if depth>128: fail io
  k=sys_path_kind(path)
@@ -258,11 +255,9 @@ _open_stage(name bytes,mode uint) int!open|io uses io:
   if fd>=0: return fd
   if sys_path_kind(name as str)==PK_MISSING: fail open
  fail io
-
 _can_replace(path str,replace_link bool) bool uses io:
  k=sys_path_kind(path)
  k==PK_MISSING||k==PK_FILE||(replace_link&&k==PK_LINK)
-
 _publish(tp,dst str,exec_bit,replace_link bool)!io uses io:
  if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
   _=remove_file(tp); fail io
@@ -297,7 +292,6 @@ copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!
   if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
  if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
  _publish(tp,dst,exec_bit,replace_link)?
-
 _valid_prefix(p str) bool:
  if p==".."||p.len>128: return false
  for c in p { if c in '/','\\',0: return false }
@@ -377,7 +371,7 @@ pkg walk_each(root str,limit uint,visit Fn(str,str) void uses alloc)!io uses io 
 walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new()
  walk_each(root,128,|path,_| { pool.push(path); pool.push_byte(0) })?
- _listing(_take_buf_str(pool))
+ _listing_plain(_take_buf_str(pool))
 
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
@@ -410,7 +404,7 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  fa.write_all("!")?
  fr=open(p)?
  buf byte[16]
- n=fr.read(buf[..])?
+ n=fr.read_into(buf[..])?
  assert(n==7&&(buf[..7] as str)=="abcdef!")
  assert(fr.read(buf[..])?==0)
  tail=open(p)?
@@ -439,6 +433,12 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  // copy_file + mkdir_all + walk_dir deterministic order.
  sub=f"{root}/a/b"
  mkdir_all(sub.as_str())?
+ listed=list_dir(root)?;assert(listed.names.len==listed.kinds.len);listed.sort_names()
+ has_file=false;has_dir=false
+ for i..listed.names.len:
+  if listed.names[i]=="f.txt": has_file=listed.kinds[i]==PK_FILE
+  elif listed.names[i]=="a": has_dir=listed.kinds[i]==PK_DIR
+ assert(has_file&&has_dir);listed.close()
  f1=f"{sub.as_str()}/y.txt"
  f2=f"{sub.as_str()}/x.txt"
  write_all(f1.as_str(),"copy-me")?

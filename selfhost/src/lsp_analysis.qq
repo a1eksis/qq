@@ -1,0 +1,60 @@
+/// Checked function resources and parameter flows from the active editor snapshot.
+import ast.*;import tys.*
+
+struct Cache:
+ flows ownership.Flows
+ costs Vec<safety_stack.Cost>
+ text Vec<Buf>
+
+Cache.clear() uses alloc:
+ flows.clear();costs.clear();text.clear()
+
+Cache.close() uses alloc:
+ drop_val(&flows);costs.close();text.close()
+
+_row(out *Buf,label,raw str) uses alloc:
+ out.push("| ");out.push(label);out.push(" | `")
+ for c in raw:
+  if c in '|','`': out.push(if c=='|': "\\u007c" else: "\\u0060")
+  else: out.push_byte(c)
+ out.push("` |\n")
+
+_format(record str,out *Buf) uses alloc:
+ out.push("\n\n**Function analysis**\n\n")
+ out.push("| Checked property | Value |\n| --- | --- |\n")
+ _row(out,"Function",json.obj_get(record,"name") ??"null")
+ keys str[15]=["frame_est_bytes","stack_est_bytes","alloc_sites","realloc_sites","inferred_effects","return_owning","return_from","arena_from","may_mutate","may_store","takes_ownership","scalar_only","return_field","has_indirect_call","calls_extern"]
+ labels str[15]=["Estimated frame bytes","Estimated stack bytes","Allocation sites","Reallocation sites","Inferred effects","Returns owning value","Return borrows","Arena sources","May mutate","May store","Takes ownership","Scalar writes only","Returned field","Indirect calls","External calls"]
+ for i..keys.len:
+  raw=json.obj_get(record,keys[i]) else continue
+  if i>1&&i!=5&&(raw in "0","false","[]"): continue
+  _row(out,labels[i],raw)
+ if raw=json.obj_get(record,"return_type"): _row(out,"Checked return type",raw)
+
+// A declaration without a checked specialization has no single set of facts.
+_function(sm *Sema,dl Decl,fid uint) uint uses alloc mem:
+ if dl.kind!=DK_FN: return NO
+ if fid<sm.fns.len:
+  f=sm.fns[fid]
+  if f.decl as uint==dl.a+1&&f.par_n<=63: return fid
+ fd=sm.ctx.fndecls[dl.a]
+ if fd.tp_n>0||fd.rtp_n>0: return NO
+ for i..sm.fns.len:
+  f=sm.fns[i]
+  if f.decl as uint==dl.a+1&&!f.is_mono&&f.par_n<=63: return i
+ NO
+
+Cache.append(sm *Sema,dl Decl,fid uint,out *Buf) uses io alloc mem:
+ if sm.ctx.errs>0||flows.items.len==0: return
+ id=_function(sm,dl,fid)
+ if id==NO||id>=flows.items.len: return
+ while text.len<=id: text.push(Buf{})
+ if text[id].len==0:
+  name=Buf{};cost.fn_name(sm,id,&name)
+  record=Buf{}
+  sm.ctx.swap_rewrites(false)
+  defer sm.ctx.swap_rewrites(true)
+  issue=ownership.report(sm,&flows,name.as_str(),true,&record,&costs,true)
+  if issue.len>0: return
+  _format(record.as_str(),&text[id])
+ out.push(text[id].as_str())

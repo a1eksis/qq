@@ -9,7 +9,9 @@ struct AW:
  items Vec<AItem>
  names Pool
  totals Counts
- detail, hit bool
+ detail, hit, separate_lambdas bool
+
+pkg Counts.blocks() uint: trusted+arena
 
 AW.close() uses alloc { items.close(); names.close() }
 
@@ -63,6 +65,8 @@ _aw_ss(w *AW, s, n, d uint) uses alloc:
   elif k in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _aw_e(w, st.a, d + 1)
   elif k == SK_UNPACK: _aw_e(w, st.c, d + 1)
 
+pkg expr(w *AW,id uint) uses alloc: _aw_e(w,id,0)
+
 _aw_e(w *AW, id, d uint) uses alloc:
  ctx=w.ctx
  if id == NO || id >= ctx.exprs.len || d > 256: return
@@ -88,7 +92,7 @@ _aw_e(w *AW, id, d uint) uses alloc:
  elif k == EK_IF: _aw_if(w, ex.a, d + 1)
  elif k==EK_MATCH: _aw_match(w,ex.a,ex.b,ex.c,d+1)
  elif k == EK_CATCH { _aw_e(w, ex.a, d + 1); for j..ex.c { ca = &ctx.carms[ex.b + j]; _aw_ss(w, ca.b_s, ca.b_n, d + 1) } }
- elif k == EK_LAMBDA: _aw_ss(w, ex.c, ex.d, d + 1)
+ elif k == EK_LAMBDA && !w.separate_lambdas: _aw_ss(w, ex.c, ex.d, d + 1)
 
 _item_cmp(ctx const *Ctx, a, b AItem) int:
  if a.fi != b.fi: return str.cmp(ctx.files[a.fi].path, ctx.files[b.fi].path)
@@ -100,27 +104,33 @@ _item_cmp(ctx const *Ctx, a, b AItem) int:
 _kind_str(k uint) str:
  if k == 1: "trust" elif k == 2: "trust_arena" elif k == 3: "uses_mem" else: "extern"
 
+pkg body(w *AW,rs,rn,es,en,bs,bn uint) uses alloc:
+ _aw_ids(w,rs,rn,0); _aw_ids(w,es,en,0)
+ _aw_ss(w,bs,bn,0)
+
+pkg declaration(w *AW,di uint) uses alloc:
+ ctx=w.ctx; fd=&ctx.fndecls[di]
+ if w.detail:
+  if fd.recv.len>0 { nb=f"{fd.recv}.{fd.name}"; w.owner=w.names.dup(nb.as_str()) }
+  else: w.owner=fd.name
+ has_m=false; has_s=false
+ for ei..fd.eff_n:
+  en=ctx.strs[fd.eff_s+ei]
+  if en=="mem" && !has_m { has_m=true; _add(w,fd.file,fd.line,fd.col,3) }
+  elif en=="state" && !has_s { has_s=true; w.totals.uses_state++ }
+ // Count defaults at the declaration once, even after materialization at call sites.
+ for pi..fd.par_n:
+  def=ctx.params[fd.par_s+pi].def_e
+  if def!=NO: _aw_e(w,def,0)
+ body(w,fd.req_s,fd.req_n,fd.ens_s,fd.ens_n,fd.body_s,fd.body_n)
+
 _module(w *AW,m Mod) uses alloc:
  ctx=w.ctx
  w.hit=false
  for di..m.decl_n:
   dl=&ctx.decls[m.decl_s+di]
   if dl.kind==DK_FN:
-   fd=&ctx.fndecls[dl.a]
-   if w.detail:
-    if fd.recv.len>0 { nb=f"{fd.recv}.{fd.name}"; w.owner=w.names.dup(nb.as_str()) }
-    else: w.owner=fd.name
-   has_m=false; has_s=false
-   for ei..fd.eff_n:
-    en=ctx.strs[fd.eff_s+ei]
-    if en=="mem" && !has_m { has_m=true; _add(w,fd.file,fd.line,fd.col,3) }
-    elif en=="state" && !has_s { has_s=true; w.totals.uses_state++ }
-   // Count defaults at the declaration once, even after materialization at call sites.
-   for pi..fd.par_n:
-    def=ctx.params[fd.par_s+pi].def_e
-    if def!=NO: _aw_e(w,def,0)
-   _aw_ids(w,fd.req_s,fd.req_n,0); _aw_ids(w,fd.ens_s,fd.ens_n,0)
-   _aw_ss(w,fd.body_s,fd.body_n,0)
+   declaration(w,dl.a)
   elif dl.kind==DK_EXTERN:
    w.owner=dl.name
    if dl.val<ctx.ext_clauses.len:
@@ -135,11 +145,19 @@ _module(w *AW,m Mod) uses alloc:
   elif dl.kind in DK_CONST,DK_GLOBAL { w.owner=dl.name; _aw_e(w,dl.val,0) }
   elif dl.kind==DK_TEST { w.owner="test"; _aw_ss(w,dl.a,dl.b,0) }
 
-/// Count source declarations in a loaded context without gathering names or locations.
-count(ctx const *Ctx) Counts uses alloc:
+// Count both sets in one pass. Root totals omit imported files.
+pkg count(ctx const *Ctx,files *Vec<str>) (Counts,Counts) uses alloc mem io:
+ use sp=pool_new()
+ use roots=source_path.roots(&sp,files)
  w=AW{=ctx names=pool_new()}
- for m in ctx.mods: _module(&w,m)
- w.totals
+ root=Counts{}
+ for m in ctx.mods:
+  before=w.totals
+  _module(&w,m)
+  if m.file<ctx.files.len && roots.has(ctx.files[m.file].path):
+   root.trusted+=w.totals.trusted-before.trusted; root.arena+=w.totals.arena-before.arena
+   root.uses_mem+=w.totals.uses_mem-before.uses_mem; root.uses_state+=w.totals.uses_state-before.uses_state
+ (w.totals,root)
 
 _run_audit(ctx const *Ctx, no_deps, no_std, summary, as_json bool) uses io alloc:
  w=AW{=ctx names=pool_new() detail=!summary}

@@ -153,6 +153,64 @@ _params(use v *View,e Expr,inline_py bool=false,sig uint=NO) uses alloc:
   if !inline_py&&p.ty!=NO: v.typed(p.name,p.ty)
   else {v.put(p.name);if lang==GO: v.put(" auto")}
 
+_value_arm(use v *View,st Stmt,stable bool) bool:
+ with tree
+ if st.kind==SK_EXPR: return !stable||!reach.has_call(tree,st.a)
+ if st.kind!=SK_IF: return false
+ child=ifs[st.a]
+ !child.has_bind&&_value_arms(v,child,stable)
+
+_value_arms(use v *View,b IfData,stable bool=false) bool:
+ with tree
+ if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
+ yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
+ if !_value_arm(v,yes,stable)||!_value_arm(v,no,stable)||stable&&reach.has_call(tree,b.cond): return false
+ for i..b.el_n:
+  alt=elifs[b.el_s+i]
+  if alt.has_bind||alt.b_n!=1||stable&&reach.has_call(tree,alt.cond): return false
+  if !_value_arm(v,stmts[ids[alt.b_s]],stable): return false
+ true
+
+pkg value_arms(use v *View,b IfData,stable bool=false) bool:
+ _value_arms(v,b,stable)
+
+_value_expr(use v *View,st Stmt) uses alloc:
+ with tree
+ if st.kind==SK_EXPR: v.expr(st.a)
+ elif st.kind==SK_IF: inline_if(v,ifs[st.a])
+ else: v.raw=true
+
+pkg inline_if(use v *View,b IfData) uses alloc:
+ with tree
+ if b.bind=="$v"&&b.eb_n==1:
+  alt=stmts[ids[b.eb_s]]
+  if alt.kind==SK_EXPR:
+   if v.lang==JS {v.expr(b.cond,3);v.put(" ?? ");v.expr(alt.a,3);return}
+   fallback=exprs[alt.a]
+   if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0:
+    v.put("unwrap_or_trap(");v.expr(b.cond);v.put(")");return
+  if alt.kind==SK_FAIL:
+   v.put("require_some(");v.expr(b.cond);v.put(", ");v.put(alt.s);v.put(")");return
+  if alt.kind==SK_RETURN&&alt.a==NO {v.put("unwrap_or_return(");v.expr(b.cond);v.put(")");return}
+ if !_value_arms(v,b) {v.raw=true;return}
+ no=stmts[ids[b.eb_s]]
+ cond=b.cond;body=b.th_s
+ if v.lang==PY&&view_py.extremum(v,b): return
+ if v.lang==GO&&view_go.choose(v,b): return
+ if v.lang==GO: v.put("func() auto { ")
+ if v.lang==PY: v.hint(view_layout.CONDITION)
+ for i..b.el_n+1:
+  if i>0:
+   part=elifs[b.el_s+i-1]
+   cond=part.cond;body=part.b_s
+  yes=stmts[ids[body]]
+  if v.lang==PY:
+   _value_expr(v,yes);v.hint(view_layout.LOGIC);v.put(" if ");v.expr(cond,1);v.hint(view_layout.LOGIC);v.put(" else ")
+  elif v.lang==JS {v.expr(cond,1);v.put(" ? ");_value_expr(v,yes);v.put(" : ")}
+  else {v.put("if ");v.expr(cond);v.put(" { return ");_value_expr(v,yes);v.put(" }; ")}
+ if v.lang==GO {v.put("return ");_value_expr(v,no);v.put(" }()")} else: _value_expr(v,no)
+ if v.lang==PY: v.hint(view_layout.END)
+
 // A callback has its own infallible return context, even inside a fallible function.
 callback(use v *View,e Expr,sig uint=NO) uses alloc:
  with tree
@@ -161,7 +219,12 @@ callback(use v *View,e Expr,sig uint=NO) uses alloc:
  // A parsed call alone does not tell us whether a Go result type is required.
  if sig!=NO: result=!sigs.is_void_te(tree,tys[sig].c)
  elif lang==GO&&((last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL)||(last.kind==SK_IF&&!result&&ifs[last.a].eb_n>0)) {raw=true;return}
- mark=names.len
+ mark=names.len;capture=py_captures.len
+ if lang==PY:
+  for i..mark:
+   name=names[i].name;shadowed=false
+   for j..e.b: if lam_params[e.a+j].name==name: shadowed=true
+   if !shadowed&&!has_name(py_captures.as_slice(),name): py_captures.push(name)
  if lang==PY {v.put("def ");v.put(py_task)} elif lang==GO: v.put("func")
  v.put("(");v.hint(view_layout.ARGS)
  _params(v,e,sig=sig)
@@ -175,6 +238,7 @@ callback(use v *View,e Expr,sig uint=NO) uses alloc:
  v.begin();view_block.render(v,e.c,e.d,result);v.end_block()
  go_fallible=fall;optional_result=opt
  names.truncate(mark)
+ py_captures.truncate(capture)
 
 // Python needs a name for a multiline callback. Keep the move at its original use site.
 prepare_task(use v *View,st Stmt) uses alloc:
@@ -183,9 +247,15 @@ prepare_task(use v *View,st Stmt) uses alloc:
  if id==NO: return
  e=exprs[id]
  if e.kind in EK_CATCH,EK_TRY {id=e.a;e=exprs[id]}
- if e.kind==EK_CALL&&e.ival>0:
-  id=cargs[e.d+e.ival-1].val
-  e=exprs[id]
+ if e.kind==EK_CALL:
+  task=NO
+  for i..tree.explicit_args(&e):
+   arg=cargs[e.d+i].val
+   if exprs[arg].kind==EK_LAMBDA&&exprs[arg].flag:
+    if task!=NO {raw=true;return}
+    task=arg
+  if task==NO: return
+  id=task;e=exprs[id]
  if e.kind!=EK_LAMBDA||!e.flag: return
  callback(v,e);v.line(seen)
  py_closure=id+1

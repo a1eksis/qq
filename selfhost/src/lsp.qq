@@ -9,6 +9,7 @@ struct Docs:
  roots Vec<Buf>
  current uint
  sm tys.Sema
+ analysis lsp_analysis.Cache
  plan query_cache.Plan
  li sigs.LineIdx
  idents Vec<uint>
@@ -19,7 +20,7 @@ struct Docs:
 Docs._reset() uses alloc mem:
  if current==NO: return
  ctx=sm.ctx
- sm.reset()
+ analysis.clear();sm.reset()
  if ctx.editor_single_file: ctx.files.clear()
  ctx.editor_single_file=false
  ctx.editor_roots.clear()
@@ -30,7 +31,7 @@ Docs._reset() uses alloc mem:
 
 Docs.close() uses alloc mem:
  _reset()
- drop_val(&sm)
+ drop_val(&sm);analysis.close()
  plan.close(); li.close(); idents.close(); reply.close()
  idx.close(); entries.close(); roots.close()
 
@@ -213,7 +214,7 @@ Docs._load(i uint) uses io alloc mem:
  analyzed=parsed && sm.ctx.errs==0 && (!sm.ctx.editor_single_file || sm.ctx.mods[0].imp_n==0)
  if analyzed:
   sm.ctx.begin_rewrites()
-  chk.check_into(&sm,false,false,false,0)
+  chk.check_into(&sm,false,false,false,0,&analysis.flows)
   sm.ctx.end_rewrites()
   sm.ctx.swap_rewrites(true)
 
@@ -333,7 +334,7 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
   start=col
   word=_word_at(line,col,&start)
   if word.len==0 || !_identifier(ln,start,word) { lsp_wire.send_res(id_raw,"null"); return }
-  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word.len,&li)
+  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word.len,&li,&analysis)
   lsp_wire.send_res(id_raw,out.as_str())
 
 Docs.rename(id_raw,params str,prepare,enabled bool) uses io alloc mem:

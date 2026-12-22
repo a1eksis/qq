@@ -117,9 +117,8 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
  if ty==NO: return false
  address=off>=PTR_ADDRESS; is_p=sm.is_ptr(ty); view_leaf=false
  if is_p:
-  if sm.struct_of(ty)==NO: return true
-  view_leaf=!address && !sc.sum.is_owning_ty(sm,sm.tys[ty].a)
-  if view_leaf && !view_record_ptr(sc,id): return true
+  if !safety_pointee.alias_elem(sm,ty): return true
+  view_leaf=!address && sm.struct_of(ty)!=NO && !sc.sum.is_owning_ty(sm,sm.tys[ty].a)
  elif sm.tys[ty].kind==K_IFACE: is_p=true
  elif address || (sm.tys[ty].kind!=K_STRUCT && !(sm.tys[ty].kind==K_ARRAY && safety_pointee.alias_elem(sm,sm.tys[ty].a))): return true
  ex=sm.ctx.exprs[id]; k=ex.kind
@@ -167,6 +166,9 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
     if e.src==v && e.field<PTR_ADDRESS: out.push(PtrPath{e.own off+e.field e.via})
  elif call!=NO: return false
  elif k==EK_ADDROF:
+  if sm.einfo[ex.a].rk==RK_LOCAL:
+   out.push(PtrPath{sm.einfo[ex.a].r1 if address: PTR_ADDRESS else: off Projection{}})
+   return true
   use places=pointer_places(sc,st,ex.a); root=pointer_path(sm,ex.a).base
   for i..places.len:
    p=places[i]; via=p.via
@@ -174,7 +176,7 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
    pos=if address: PTR_ADDRESS+p.off else: off
    out.push(PtrPath{p.base pos via})
  elif is_p && k==EK_INDEX: safety_pointee.slot_inputs(sc,st,id,off,out)
- elif address && k==EK_FIELD:
+ elif address && (k in EK_FIELD,EK_DEREF):
   use values=pointer_values(sc,st,id)
   for i..values.len:
    item=values[i]
@@ -188,7 +190,9 @@ _inputs(sc *SCtx,st *State,id,call,off uint,out *Vec<PtrPath>) bool uses alloc:
     p=places[j]; hi=p.off+sm.ty_size(ty)
     for i..st.pointers.len:
      e=st.pointers[i]
-     if e.src==p.base && p.off<=e.field<hi: out.push(PtrPath{e.own off+(e.field-p.off) e.via})
+     if e.src!=p.base: continue
+     if is_p && k==EK_DEREF && p.off==0 && e.field>=PTR_ADDRESS: out.push(PtrPath{e.own off e.via})
+     elif p.off<=e.field<hi: out.push(PtrPath{e.own off+(e.field-p.off) e.via})
   elif path.base!=id && bt!=NO && sm.tys[bt].kind==K_STRUCT:
    use tmp=vec.new<PtrPath>(); hi=path.off+sm.ty_size(ty)
    _=_inputs(sc,st,path.base,NO,0,&tmp)
@@ -243,6 +247,7 @@ bind_pointers(sc *SCtx,st *State,vid,val uint) uses alloc:
  sm=sc.sm; ei=sm.einfo[val]
  if ei.rk==RK_LOCAL && ei.r1==vid: return
  t=sm.tys[ei.ty]; ty=if t.kind==K_PTR: t.a else: ei.ty
+ if t.kind==K_PTR && !safety_pointee.alias_elem(sm,ei.ty): return
  if t.kind==K_ARRAY || t.kind==K_SLICE:
   if !safety_pointee.alias_elem(sm,t.a): return
   if t.kind==K_SLICE:
@@ -250,7 +255,7 @@ bind_pointers(sc *SCtx,st *State,vid,val uint) uses alloc:
    for i..tables.len: tables[i].off+=PTR_ADDRESS
    _store(st,PtrPath{vid 0 Projection{}},NO,&tables,true)
    return
- elif t.kind!=K_IFACE && (sm.tys[ty].kind!=K_STRUCT || (t.kind!=K_PTR && ty<sm.ty_flags.len && (sm.ty_flags[ty]&safety_flags.ESCAPE)==0)): return
+ elif !(t.kind in K_PTR,K_IFACE) && (sm.tys[ty].kind!=K_STRUCT || (ty<sm.ty_flags.len && (sm.ty_flags[ty]&safety_flags.ESCAPE)==0)): return
  off=if t.kind in K_PTR,K_IFACE: PTR_ADDRESS else: 0
  use input=vec.new<PtrPath>()
  _=_inputs(sc,st,val,NO,off,&input)
@@ -261,7 +266,7 @@ bind_pointers(sc *SCtx,st *State,vid,val uint) uses alloc:
 _target(sm *Sema,id uint) bool:
  ei=sm.einfo[id]
  if ei.ty==NO: return false
- if sm.ctx.exprs[id].kind==EK_DEREF: return sm.tys[ei.ty].kind==K_STRUCT
+ if sm.ctx.exprs[id].kind==EK_DEREF: return (sm.tys[ei.ty].kind in K_STRUCT,K_ARRAY) || safety_pointee.alias_elem(sm,ei.ty)
  ei.rk==RK_FIELD && (sm.tys[ei.ty].kind in K_PTR,K_IFACE,K_STRUCT,K_ARRAY)
 
 // Two branches can take the same address at different source locations.

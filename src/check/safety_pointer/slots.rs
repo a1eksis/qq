@@ -62,11 +62,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn alias_elem(&self, ty: TyId) -> bool {
-        ty != NO_TY && match *self.types.get(ty) {
-            Ty::Iface(_) => true,
-            Ty::Ptr { inner, .. } => matches!(self.types.get(inner), Ty::Struct(_)),
-            _ => false,
-        }
+        if ty == NO_TY { return false; }
+        if matches!(self.types.get(ty), Ty::Iface(_)) { return true; }
+        if !matches!(self.types.get(ty), Ty::Ptr { .. }) { return false; }
+        let mut inner = ty;
+        while let Ty::Ptr { inner: t, .. } = self.types.get(inner) { inner = *t; }
+        matches!(self.types.get(inner), Ty::Struct(_) | Ty::Str | Ty::Bytes | Ty::Slice { .. } | Ty::Iface(_) | Ty::Opt(_))
     }
 
     // A slice denotes its backing table, not a copy of the pointer values.
@@ -130,7 +131,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn pointer_target(&self, arena: &Arena, id: ExprId) -> bool {
-        if matches!(arena.get_expr(id).0, Expr::Deref(_)) { return self.is_ty(id, |t| matches!(t, Ty::Struct(_))); }
+        if matches!(arena.get_expr(id).0, Expr::Deref(_)) { return self.is_ty(id, |t| matches!(t, Ty::Struct(_) | Ty::Array { .. })) || self.alias_elem(self.expr_ty[id.0 as usize]); }
         matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
             && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_) | Ty::Struct(_) | Ty::Array { .. }))
     }

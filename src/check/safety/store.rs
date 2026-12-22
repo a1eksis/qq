@@ -189,19 +189,19 @@ impl Checker<'_> {
 
     // A join can select multiple records. A field selects only the addresses
     // stored at its own offset, never the other borrows of its container.
-    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, sum: &SafetySummaries, st: &State) -> Vec<VarId> {
-        let Some(v) = root else { return Vec::new() };
+    pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<VarId> {
         let ptr = peel_casts(arena, actual);
-        if self.is_local_expr(ptr) && self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) {
-            return st.pointer_targets(v).filter_map(|(owner, whole)| whole.then_some(owner)).collect();
+        if !self.is_ty(ptr, |t| matches!(t, Ty::Ptr { is_const: false, .. })) { return Vec::new(); }
+        if self.is_local_expr(ptr) || matches!(arena.get_expr(ptr).0, Expr::Deref(_))
+            || root.is_none() && matches!(arena.get_expr(ptr).0, Expr::AddrOf(_)) {
+            return self.pointer_values(arena, ptr, sum, sc, st, false).into_iter().filter(|p| root.is_some() || !sc.params.contains_key(&p.0)).map(|p| p.0).collect();
         }
-        if !matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) || !self.view_record_ptr(sum, ptr) {
-            return Vec::new();
-        }
+        let Some(v) = root else { return Vec::new() };
+        if !matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) { return Vec::new(); }
+        if self.is_ty(ptr, |t| matches!(t, Ty::Ptr { inner, .. } if matches!(self.types.get(*inner), Ty::Struct(_)))) && !self.view_record_ptr(sum, ptr) { return Vec::new(); }
         let (base, off) = self.pointer_path(arena, ptr);
         if !self.is_local_expr(base) || !self.is_ty(base, |t| matches!(t, Ty::Struct(_))) { return Vec::new(); }
-        st.pointers.iter().filter_map(|&(src, k, owner, ref via)|
-            (src == v && k == off && owner != v && via.is_none()).then_some(owner)).collect()
+        st.pointers.iter().filter_map(|&(src, k, owner, _)| (src == v && k == off && owner != v).then_some(owner)).collect()
     }
 
     // Apply the union of all possible targets' store rows. Only direct pointees of a

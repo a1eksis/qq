@@ -423,7 +423,7 @@ impl Checker<'_> {
                 if self.is_wrapper_recv(rv_e) {
                     self.retain_wrapper(arena, rv_e, &arg_owns[ai], sum, sc, st);
                 } else {
-                    let through = self.store_pointees(arena, rv_e, rvid, sum, st);
+                    let through = self.store_pointees(arena, rv_e, rvid, sum, sc, st);
                     self.retain_through(arena, id, (rv_e, rvid, &through), (args[ai].value, &arg_owns[ai], None), sum, sc, st);
                 }
             }

@@ -80,14 +80,20 @@ pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) boo
  limit = dst.len; limit min= lhs.len; limit min= rhs.len
  if bound.ok && bound.v > limit: return false
  fixed = bound.ok && dst.header == NO && lhs.header == NO && rhs.header == NO
- if fixed && bound.v <= _WIDTH && bound.v % 4 == 0:
-  i32c(&g.b, 0); lset(&g.b, g.ti0)
-  _block(g, e, dst, lhs, rhs, bound.v)
-  return true
- if limit < _WIDTH || (bound.ok && bound.v < _WIDTH): return false
- // For a short source, fall back before any mutation so the original
- // partial writes and bounds trap occur in exactly the same order.
- if !fixed:
+ mask = if fixed: ~3 else: ~(_WIDTH - 1)
+ if fixed:
+  // Peel whole vectors first so the unrolled loop leaves at most three scalars.
+  lanes = bound.v & mask
+  lead = if lanes < 2 * _WIDTH: lanes else: lanes % _WIDTH
+  if lead != 0:
+   i32c(&g.b, 0); lset(&g.b, g.ti0)
+   _block(g, e, dst, lhs, rhs, lead)
+   if lead == bound.v: return true
+   i64c(&g.b, lead); w_lset(g, iw)
+   if lead == lanes: return false
+ else:
+  if limit < _WIDTH || (bound.ok && bound.v < _WIDTH): return false
+  // Fall back before mutation to preserve partial writes and trap order.
   begin_blk(g, VOID)
   if !bound.ok:
    w_lget(g, end); i64c(&g.b, _WIDTH); op(&g.b, I64_SUB)
@@ -98,10 +104,9 @@ pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) boo
  w_lget(g, iw); op(&g.b, I32_WRAP); i32c(&g.b, 2); op(&g.b, I32_SHL); lset(&g.b, g.ti0)
  _block(g, e, dst, lhs, rhs, _WIDTH)
  w_lget(g, iw); i64c(&g.b, _WIDTH); op(&g.b, I64_ADD); ltee(&g.b, iw)
- mask = ~(_WIDTH - 1)
  if bound.ok: i64c(&g.b, bound.v & mask)
  else { w_lget(g, end); i64c(&g.b, mask); op(&g.b, I64_AND) }
  op(&g.b, I64_LT_U); br_if(&g.b, 0)
  end_blk(g)
  if !fixed: end_blk(g)
- fixed && bound.v % _WIDTH == 0
+ fixed && bound.v % 4 == 0

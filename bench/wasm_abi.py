@@ -102,11 +102,14 @@ reset() uses state:
 mix(n word) uses state:
  for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
 fixed() uses state:
- for i..32: dst[i] = src[i] + ones[i]
+ for i..48: dst[i] = src[i] + ones[i]
  block f32[12]
  for i..block.len: block[i] = dst[i] - ones[i] * 2.0
  for i..block.len: dst[i] = block[i]
- dst[32] = 99.0
+ // In-place addition catches lanes skipped or processed twice at either boundary.
+ for i..29: dst[i] = dst[i] + ones[i]
+ for i..45: dst[i] = dst[i] + ones[i] * 2.0
+ dst[48] = 99.0
 prefix(a const []f32) uses state:
  for i..32: dst[i] = a[i] + ones[i]
 limited(n word) uses state: prefix(src[..(n as uint)])
@@ -143,8 +146,10 @@ const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[
 const api = new WebAssembly.Instance(mod, {env:{trap(code){throw Error('trap '+code)}}}).exports;
 api.reset();
 api.fixed();
-for (let i = 0; i < 66; ++i)
-  assert.equal(api.at(i), i < 12 ? i-1 : i < 32 ? i+1 : i === 32 ? 99 : -1);
+for (let i = 0; i < 66; ++i) {
+  const initial = i < 12 ? i-1 : i < 48 ? i+1 : i === 48 ? 99 : -1;
+  assert.equal(api.at(i), initial + (i < 29 ? 1 : 0) + (i < 45 ? 2 : 0));
+}
 api.reset();
 assert.throws(() => api.limited(31), /trap 5/);
 for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < 31 ? i+1 : -1);

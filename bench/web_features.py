@@ -113,9 +113,14 @@ def check_bindings(qq: Path, root: Path, env: dict) -> None:
     for api in ("webgl", "webaudio"):
         declarations = (ROOT / f"std/{api}_abi.qq").read_text() + (ROOT / f"std/{api}.qq").read_text()
         emitter = (ROOT / f"selfhost/src/wasm_{api}.qq").read_text()
-        imports = re.findall(r'^extern "(\w+)"', declarations, re.M)
-        bound = [f"{api}_{name}" for name in re.findall(r'^  "(\w+)": \(', emitter, re.M)]
-        assert sorted(imports) == sorted(bound) == sorted(set(imports)), api
+        imports = re.findall(r'^extern "(\w+)" \w+\((.*)\) (?:\w+ )?uses io mem$', declarations, re.M)
+        bindings = re.findall(r'^  "(\w+)": \((?:"\w*", )?"([\w,]+)", "', emitter, re.M)
+        args = {f"{api}_{name}": params for name, params in bindings}
+        assert len(imports) == declarations.count('extern "') == len(bindings) == len(args), api
+        for link, params in imports:
+            # Commas in a callback signature do not separate host arguments.
+            params = re.sub(r'fn\((?:[^()]|\([^()]*\))*\)', 'fn', params)
+            assert args.pop(link) == ",".join(p.split()[0] for p in params.split(",")), link
     source = root / "lifetime.qq"
     source.write_text("""import std/webaudio
 mut held str

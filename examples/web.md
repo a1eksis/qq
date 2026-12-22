@@ -20,7 +20,17 @@ The compiler emits the bindings reached by the program, including its exports. T
 
 Use a dedicated `web.node(web.body(), "canvas")` for WebGL2. The browser fixes its context type and attributes on first acquisition. Use a new canvas to change them. Keep one owner of the GL state.
 
-The blitter takes packed top-down RGBA8 rows, four bytes per pixel. It defaults to opaque. Call `web.gl_init(canvas, true)` before the first frame for transparency, or `web.gl_init(canvas)` to warm up the opaque path. A true result from a blit means submission succeeded. GPU completion is asynchronous. Retry after context restoration and call `web.gl_release(canvas)` when done.
+The blitter takes packed top-down RGBA8 rows, four bytes per pixel. Choose the alpha mode before the first frame.
+
+| Pixel data | Initialization |
+| --- | --- |
+| Opaque | Optional `web.gl_init(canvas)` |
+| Straight RGBA, such as half-opacity red `[255, 0, 0, 128]` | `web.gl_init(canvas, true)` |
+| Premultiplied RGBA, such as `[128, 0, 0, 128]` | `web.gl_init_premultiplied(canvas)` |
+
+Use premultiplied mode for a transparent layer drawn with `fb.clear(0)` and `fb.rasterize(&dl)`. Pass straight colors to the draw list. The rasterizer multiplies RGB by coverage and opacity as it draws. A clear writes the supplied bytes verbatim. Choosing straight mode for a premultiplied layer darkens translucent edges.
+
+A true result from a blit means submission succeeded. GPU completion is asynchronous. Retry after context restoration and call `web.gl_release(canvas)` when done.
 
 If only part of the image changed, call `web.gl_blit_rect(canvas, &fb, x, y, w, h)` or `web.gl_blit_rgba_rect(canvas, pixels, width, height, x, y, w, h)`. Always pass the **complete framebuffer**. The rectangle starts at the top left of the changed area and must be nonempty and inside the image. Include every change since the last successful submission, including the previous location of a moving object. Use a full blit if you lose track.
 

@@ -182,7 +182,7 @@ def main() -> None:
             assert "web_gl_blit_rgba(" in runtime and "web_tone(" in runtime and "SDF_WGSL" not in runtime
             for name in ("graphics", "sound"):
                 probe = ROOT / f"bench/web_{name}.qq"
-                lifecycle = ["--export", "abandon", "--export", "offsets", "--export", "region"] if name == "graphics" else []
+                lifecycle = ["--export", "abandon", "--export", "offsets", "--export", "region", "--export", "layer"] if name == "graphics" else []
                 subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "--export", "finished",
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)

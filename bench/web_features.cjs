@@ -60,6 +60,25 @@ async function checkMedia(page, base) {
     await page.evaluate(async () => { window.api = (await (await import('./qq_web.js')).ready).instance.exports; });
     await page.waitForFunction(() => api.finished() === 1);
     if (name === 'graphics') {
+      // Copy in the same task, before the browser discards the drawing buffer.
+      const layer = await page.evaluate(() => {
+        api.layer();
+        const layer = document.getElementById('layer');
+        const gl = layer.getContext('webgl2');
+        const raw = new Uint8Array(8);
+        gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.fillStyle = 'blue';
+        ctx.fillRect(0, 0, 2, 1);
+        ctx.drawImage(layer, 0, 0);
+        return {premultiplied:gl.getContextAttributes().premultipliedAlpha,
+                raw:[...raw], overBlue:[...ctx.getImageData(0, 0, 2, 1).data]};
+      });
+      assert.equal(layer.premultiplied, true);
+      assert.deepEqual(layer.raw, [128,0,0,128,0,0,0,0]);
+      // Canvas2D readback can vary by one code value under privacy protection.
+      const overBlue = [128,0,127,255,0,0,255,255];
+      assert(overBlue.every((v,i) => Math.abs(layer.overBlue[i]-v) <= 1), layer.overBlue);
       assert.deepEqual(await page.evaluate(() => {
         const gl = document.getElementById('handover').getContext('webgl2'), p = new Uint8Array(4);
         gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);

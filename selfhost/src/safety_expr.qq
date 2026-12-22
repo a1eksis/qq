@@ -55,7 +55,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
      esc = wr.is_local_esc || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)
   elif rk == RK_CAPTURE || rk == RK_GLOBAL:
    if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
-  if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
+  if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id))): _dangling(sc,id)
   return esc
  if k == EK_FIELD:
   ea = ex.a; drop_projection.plan_projection(sc, id, ea, dest); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
@@ -86,8 +86,8 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
   if !done: be = safety_expr(sc, ea, st, drop_live.DEST_READ, true)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
   if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
-  esc = (be && (is_ptr_f || (itf & 1) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id)))
-  if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
+  esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id)))
+  if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id))): _dangling(sc,id)
   return esc
  dfe = 0
  if k == EK_IF: return safety.safety_if(sc, ex.a, st, dest, &dfe)
@@ -127,7 +127,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
  elif k == EK_CAST:
   t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): drop_live.dest_nested(dest) else: drop_live.dest_value(dest)
   esc = safety_expr(sc, eb, st, nx, false, transient)
-  if !esc && ctx.exprs[eb].kind == EK_ARRAY && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
+  if !esc && (ctx.exprs[eb].kind == EK_ARRAY || safety_projection.temp_array_slice(sm, eb)) && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
  elif k == EK_TRY:
   esc = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
@@ -156,7 +156,9 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
   esc = safety_expr(sc, ea, st, drop_live.DEST_READ, false, transient)
   if !esc:
    bt = sm.einfo[ea].ty
-   if sm.vec_buf_elem(bt) != NO:
+   if bt != NO && sm.tys[bt].kind == K_ARRAY:
+    if local_root_vid(sm, ea) != NO || safety_projection.temp_array_root(sm, ea): esc = true
+   elif sm.vec_buf_elem(bt) != NO:
     is_ptr = sm.is_ptr(bt); r = local_root_vid(sm, ea)
     is_temp = r == NO && !is_ptr && safety_borrow.escape_store_target(sc, st, ea, true).len == 0
     if is_temp || (!is_ptr && r != NO && r < sc.is_param.len && sc.is_param[r] == 0) || (r != NO && r < st.flags.len && (st.flags[r] & (FL_ALIAS | FL_RD)) != 0): esc = true
@@ -198,7 +200,7 @@ safety_expr(sc *SCtx, id uint, st *State, dest byte, projected bool=false, trans
   return ie || ae
  elif k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
   esc = lambda.safety_lambda(sc, id, fi, ln, col, st)
- if ret_pos && esc && !st.diverged && sc.esc_ret: _dangling(sc,id)
+ if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id))): _dangling(sc,id)
  esc
 
 _dangling(sc *SCtx,id uint) uses alloc mem io:
@@ -333,12 +335,12 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE && !big_a && !need_own: continue
   if transient: safety_projection.array_arg(sm,av)
-  if ak==EK_ADDROF && rk==RK_FN && known==NO: drop_projection.plan_arg_address(sc,r1,safety_util.arg_to_param(sm,id,ai),ctx.exprs[av].a)
+  if ak==EK_ADDROF && (rk==RK_FN || (rk==RK_METHOD && r2==0)) && known==NO: drop_projection.plan_arg_address(sc,r1,safety_util.arg_to_param(sm,id,ai),ctx.exprs[av].a)
   if ak == EK_CALL && sm.einfo[av].ty == T_STR: drop_projection.plan_arg_view(sc, id, ai, av)
   view=safety_projection.named_array_arg(sm,id,ai,av)
   ae = if ak <= EK_NONE: false elif view: safety_expr(sc,av,st,drop_live.DEST_READ)
   else: _safety_operand(sc, av, st, ai + 1 < eival, transient)
-  if ae && safety_projection.array_call_storage(sm,av):
+  if ak==EK_ARRAY || (sm.einfo[av].ty!=NO && sm.tys[sm.einfo[av].ty].kind==K_ARRAY):
    pt=safety_alias.param_type(sm,ea,safety_util.arg_to_param(sm,id,ai))
    ae=safety_projection.stored_escape(sm,av,pt,ae)
   if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }

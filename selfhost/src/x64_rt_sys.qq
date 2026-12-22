@@ -201,7 +201,7 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
 
 /// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB `{ctid u32, pad u32, base u64, len u64}`,
 /// invokes `SYS_CLONE`, runs `fn_ptr(arg)` on 16B-aligned child stack, and exits thread via `SYS_EXIT`.
-_emit_th_spawn(a *Asm) uint uses alloc:
+_emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  p = prolog(a, 3, RBX, R12, R13, 0)
  a.mov_rr(R12, RDI); a.mov_rr(R13, RSI)
  a.test_(R12, R12); j_null = a.jcc_rel32(CC_E)
@@ -213,6 +213,11 @@ _emit_th_spawn(a *Asm) uint uses alloc:
  a.store(RBX, 8, RAX, 8) // stack_base
  a.mov_ri64(RCX, _TH_STACK); a.store(RBX, 16, RCX, 8) // stack_len
  a.store(RBX, -16, R12, 8); a.store(RBX, -8, R13, 8) // stash fn_ptr & arg on child stack
+ if mt_off != ast.NO:
+  lea_glob(a, RCX, mt_off)
+  a.load(RAX, RCX, 0, 4); a.test_(RAX, RAX); j_mt = a.jcc_rel32(CC_NE)
+  a.mov_ri64(RAX, 1); a.store(RCX, 0, RAX, 4)
+  a.patch_here(j_mt)
  a.mov_ri64(RDI, _CLONE_FLAGS); a.lea(RSI, RBX, -16) // child_sp (16B aligned)
  a.mov_rr(RDX, RBX); a.mov_rr(R10, RBX); a.mov_ri64(R8, 0)
  sys(a, _SYS_CLONE)
@@ -242,7 +247,7 @@ _emit_th_join(a *Asm) uint uses alloc:
  a.patch_here(j_null); a.mov_ri64(RAX, U64_MAX); a.ret_()
  p
 
-emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses alloc:
+emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint) uses alloc:
  need_new = rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
  new_pos = if need_new: _emit_sync_new(a, alloc_pos) else: 0
  if rt_bit(used, RT_MU_NEW): rpos[RT_MU_NEW] = new_pos
@@ -256,5 +261,5 @@ emit_sync_linux(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) us
  if rt_bit(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
  if rt_bit(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
  if rt_bit(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
- if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a)
+ if rt_bit(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off)
  if rt_bit(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)

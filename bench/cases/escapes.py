@@ -570,4 +570,55 @@ f() uint uses alloc:
  b2.push("two")
  b1.as_str().len
 """, selfhost_strict=True),
+    Case("temp_array_escape", "temporal", "check", "err:E122",
+         """struct Wrap: a uint[2]
+mut g = ""
+ret_lit(x uint) []uint: [x,x+1][..]
+out_lit(out *[]uint,x uint): *out=[x,x+1][..]
+glob_lit(c byte) uses state: g=[c,c,c,c][..] as str
+store_slice(out *[]uint,s []uint): *out=s
+call_lit(out *[]uint,x uint): store_slice(out,[x,x+1])
+field_lit(x uint) []uint: Wrap{a=[x,x+1]}.a[..]
+if_lit(x uint) []uint: (if x>0: [x,x+1] else: [0,0])[..]
+""", min_count=6, selfhost_strict=True),
+    Case("loop_var_pointer_escape", "temporal", "check", "err:E122",
+         """for_iter_esc(arr []uint) uint:
+ p ?const *uint=none
+ for x in arr:
+  if x==10: p=&x
+ if p as q: return *q
+ 0
+for_range_esc() uint:
+ p ?const *uint=none
+ for i..3: p=&i
+ if p as q: return *q
+ 0
+for_body_break_esc() uint:
+ p ?*uint=none
+ for i..3:
+  y=i+1
+  p=&y
+  break
+ if p as q: return *q
+ 0
+""", min_count=3, selfhost_strict=True),
+    Case("loop_var_pointer_ok", "temporal", "check", "pass",
+         """elem_addr_ok(arr []uint) uint:
+ p ?const *uint=none
+ for i..arr.len:
+  if arr[i]==10: p=&arr[i]
+ if p as q: return *q
+ 0
+local_use_ok(arr []uint) uint:
+ sum=0
+ for x in arr:
+  q=&x
+  sum+=*q
+ sum
+iter_view_ok(xs []str) str:
+ best=""
+ for s in xs:
+  if s.len>best.len: best=s
+ best
+""", selfhost_strict=True),
 ])

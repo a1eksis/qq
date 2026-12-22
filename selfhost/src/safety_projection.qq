@@ -27,12 +27,24 @@ push_elem(sc *SCtx,grp,e uint,outer bool,st *State,to_mut bool,dst uint=NO) uses
  safety_alias.push_arg_borrows(sc,grp,e,mutable,st,to_mut,transfer)
  if view: safety_alias.push_keys(sc,grp,e,mutable,st,to_mut)
 
+temp_array_root(sm *Sema, id uint) bool:
+ while id != NO:
+  ex = &sm.ctx.exprs[id]; ei = &sm.einfo[id]
+  if ex.kind == EK_FIELD && ei.rk == RK_FIELD { if ei.r3 != 0 { return false }; id = ex.a }
+  elif ex.kind == EK_INDEX && !ex.flag { if sm.tys[sm.einfo[ex.a].ty].kind != K_ARRAY { return false }; id = ex.a }
+  elif ex.kind == EK_TRY { id = ex.a }
+  elif ex.kind == EK_CAST { id = ex.b }
+  else: return ex.kind in EK_CALL, EK_ARRAY, EK_STRUCT, EK_IF, EK_MATCH, EK_COALESCE, EK_CATCH, EK_TRUST
+ false
+
+temp_array_slice(sm *Sema, id uint) bool:
+ ty = sm.einfo[id].ty
+ ty != NO && sm.tys[ty].kind == K_ARRAY && (local_root_vid(sm, id) != NO || temp_array_root(sm, id))
+
 // Views of inline array results borrow the caller's frame, even through a field.
 array_call_storage(sm *Sema, id uint) bool uses alloc:
  ty=sm.einfo[id].ty
- if ty==NO || sm.tys[ty].kind!=K_ARRAY || safety_util.is_escape_ty0(sm,ty): return false
- root=bk_util.rval_root(sm,id)
- root!=NO && sm.ctx.exprs[root].kind==EK_CALL
+ ty!=NO && sm.tys[ty].kind==K_ARRAY && !safety_util.is_escape_ty0(sm,ty) && temp_array_root(sm,id)
 
 // A copied pointer keeps its parameter origin.
 _path(sm *Sema,id uint) bool:
@@ -276,9 +288,10 @@ array_arg(sm *Sema,id uint):
 
 // Inline arrays copy their elements. A slice also borrows the storage itself.
 stored_escape(sm *Sema,id,dst uint,esc bool) bool uses alloc:
- if dst==NO || (!esc && sm.ctx.exprs[id].kind!=EK_ARRAY): return esc
+ if dst==NO: return esc
  inner=sm.unwrap_opts(dst)
- if sm.is_slice_like(inner): return true
+ if sm.is_slice_like(inner):
+  return esc || sm.ctx.exprs[id].kind==EK_ARRAY || (sm.einfo[id].ty!=NO && sm.tys[sm.einfo[id].ty].kind==K_ARRAY && temp_array_root(sm,id))
  esc && !(inner==sm.einfo[id].ty && sm.tys[inner].kind==K_ARRAY && !safety_util.is_escape_ty0(sm,inner))
 
 _descriptor(sc *SCtx, id uint) bool:

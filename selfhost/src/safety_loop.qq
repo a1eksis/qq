@@ -157,13 +157,26 @@ analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc b
   checks = if cond!=NO && v0!=NO: in_ else: 0
   safety_defer.finish_iteration(sc,&ed,&brk,&has_brk,&ls,mark,is_,checks,&lfe)
   sc.match_own.len=payloads
+  if !ls.diverged: _check_loop_escapes(sc, &ls, myl, w_fi, w_ln, w_col)
   chg = !ls.diverged && (_join(st,&ls,&sc.born,myl) || (iter==0 && proof!=sc.dl.proof_uses))
   safety_defer.state_put(sc, ls)
   if !chg { conv = true; break }
  sc.cloop = ploop; sc.warn_leaks = sw
  if cond!=NO { state_reset_copy(st,&post); safety_defer.state_put(sc,post) }
- if has_brk { _=_join(st,&brk,&sc.born,myl); safety_defer.state_put(sc,brk) }
+ if has_brk { _check_loop_escapes(sc, &brk, myl, w_fi, w_ln, w_col); _=_join(st,&brk,&sc.born,myl); safety_defer.state_put(sc,brk) }
  if !conv: saturate_state(sc,st)
+
+_check_loop_escapes(sc *SCtx, st *State, myl, fi, ln, col uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || st.borrows.len == 0: return
+ for e in st.borrows:
+  if e.src >= sc.born.len || sc.born[e.src] >= myl: continue
+  if (e.own & (SLICE_PARAM | ROW_TABLE)) != 0 || safety_glob.is_global_owner(e.own): continue
+  if e.own >= sc.born.len || sc.born[e.own] < myl: continue
+  ty = if e.own < sc.var_ty.len: sc.var_ty[e.own] else: 0
+  if ty != 0 && sc.sum.is_owning_ty(sc.sm, ty - 1): continue
+  msg = f"reference to loop-scoped variable '{lname(sc, e.own)}' cannot escape loop"
+  emit_e122(sc, fi, ln, col, sc.sm.ctx.sp.take(&msg))
+  return
 
 // Both merges update the destination, even when the first one reports a change.
 _join(dst,src *State,born const *Vec<uint>,myl uint) bool uses alloc:

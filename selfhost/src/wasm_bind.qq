@@ -1,0 +1,97 @@
+/// Optional scalar ABI metadata and dependency-free JavaScript and TypeScript bindings.
+import ast.*;import tys.*;import wasm_enc.*
+
+pkg struct Bindings: abi,js,ts Buf
+
+_qq_type(sm const *Sema,ty uint,out *Buf) uses alloc:
+ t=sm.tys[ty]
+ if t.kind==K_VOID: out.push("void")
+ elif t.kind==K_BOOL: out.push("bool")
+ elif t.kind==K_FLOAT: out.push(f"f{t.a}")
+ else {out.push(if t.flag: "i" else: "u");out.push_u64(t.a)}
+
+_type_json(sm const *Sema,ty uint,out *Buf) uses alloc:
+ t=sm.tys[ty]
+ out.push("{\"qq\":\"");_qq_type(sm,ty,out);out.push("\",\"wasm\":")
+ if t.kind==K_VOID: out.push("null")
+ else: json.push_str(out,if t.kind==K_FLOAT: (if t.a==32: "f32" else: "f64") elif t.kind==K_INT&&t.a>32: "i64" else: "i32")
+ out.push(",\"js\":")
+ json.push_str(out,if t.kind==K_VOID: "undefined" elif t.kind==K_BOOL: "boolean" elif t.kind==K_INT&&t.a>32: "bigint" else: "number")
+ out.push_byte('}')
+
+_ts_type(sm const *Sema,ty uint,input bool,out *Buf) uses alloc:
+ t=sm.tys[ty]
+ out.push(if t.kind==K_VOID: "void" elif t.kind==K_BOOL: "boolean" elif t.kind==K_INT&&t.a>32: (if input: "bigint | number" else: "bigint") else: "number")
+
+_manifest(sm const *Sema,items const *Vec<wasm_abi.Export>,init bool) Buf uses alloc mem:
+ out=str.buf_with_cap(256+items.len*128)
+ out.push("{\"schema\":1,\"target\":\"wasm32\",\"memory\":\"memory\",\"initialize\":")
+ if init: json.push_str(&out,"__qq_init") else: out.push("null")
+ out.push(",\"exports\":[")
+ for i..items.len:
+  f=sm.fns[items[i].fid]
+  if i>0: out.push_byte(',')
+  out.push("{\"name\":");json.push_str(&out,f.name);out.push(",\"params\":[")
+  for p..f.par_n:
+   if p>0: out.push_byte(',')
+   fp=sm.fparams[f.par_s+p]
+   out.push("{\"name\":");json.push_str(&out,fp.name);out.push(",\"type\":");_type_json(sm,fp.ty,&out);out.push_byte('}')
+  out.push("],\"result\":");_type_json(sm,f.ret,&out);out.push_byte('}')
+ out.push("]}");out
+
+_javascript(abi str) Buf uses alloc:
+ out=str.buf_with_cap(abi.len+2500)
+ out.push("// Generated scalar bindings. Bind after host initialization.\nexport const abi=");out.push(abi);out.push(";\n")
+ out.push("function input(v,t){\n")
+ out.push(" const q=t.qq;\n")
+ out.push(" if(q==='bool'){if(typeof v!=='boolean')throw new TypeError('expected boolean');return +v;}\n")
+ out.push(" if(q[0]==='f'){if(typeof v!=='number')throw new TypeError('expected number');return q==='f32'?Math.fround(v):v;}\n")
+ out.push(" const u=q[0]==='u',bits=+q.slice(1);\n")
+ out.push(" if(bits===64){\n")
+ out.push("  if(typeof v==='number'){if(!Number.isSafeInteger(v))throw new TypeError('expected BigInt or safe integer Number');v=BigInt(v);}\n")
+ out.push("  if(typeof v!=='bigint')throw new TypeError('expected BigInt or safe integer Number');\n")
+ out.push("  const lo=u?0n:-(1n<<63n),hi=u?(1n<<64n)-1n:(1n<<63n)-1n;\n")
+ out.push("  if(v<lo||v>hi)throw new RangeError('integer out of range');return v;\n }")
+ out.push("\n const lo=u?0:-(2**(bits-1)),hi=u?2**bits-1:2**(bits-1)-1;\n")
+ out.push(" if(typeof v!=='number'||!Number.isInteger(v))throw new TypeError('expected integer Number');\n")
+ out.push(" if(v<lo||v>hi)throw new RangeError('integer out of range');return v;\n}\n")
+ out.push("function output(v,t){\n")
+ out.push(" const q=t.qq;if(q==='void')return;if(q==='bool')return !!v;if(q==='f32')return Math.fround(v);if(q==='f64')return v;\n")
+ out.push(" const u=q[0]==='u',bits=+q.slice(1);if(bits===64)return u?BigInt.asUintN(64,v):BigInt.asIntN(64,v);\n")
+ out.push(" return u?(bits===32?v>>>0:v&((1<<bits)-1)):(bits===32?v|0:(v<<(32-bits))>>(32-bits));\n}\n")
+ out.push("export function bindExports(instance){\n")
+ out.push(" if(!instance||!instance.exports)throw new TypeError('expected WebAssembly.Instance');\n")
+ out.push(" const E=instance.exports,api=Object.create(null);\n")
+ out.push(" for(const f of abi.exports){\n")
+ out.push("  const raw=E[f.name];if(typeof raw!=='function')throw new TypeError('missing Wasm export '+f.name);\n")
+ out.push("  api[f.name]=(...args)=>{if(args.length!==f.params.length)throw new TypeError('wrong argument count for '+f.name);return output(raw(...args.map((v,i)=>input(v,f.params[i].type))),f.result);};\n }")
+ out.push("\n return Object.freeze(api);\n}\n");out
+
+_typescript(sm const *Sema,items const *Vec<wasm_abi.Export>) Buf uses alloc mem:
+ out=str.buf_with_cap(256+items.len*64)
+ out.push("/** Generated scalar bindings. Initialize the instance before binding. */\n")
+ out.push("/** 64-bit integer inputs accept BigInt or safe integer Numbers. Results use BigInt. */\n")
+ out.push("export interface QqExports {\n")
+ for e in *items:
+  f=sm.fns[e.fid]
+  out.push(" ");json.push_str(&out,f.name);out.push(": (")
+  for p..f.par_n:
+   if p>0: out.push(", ")
+   out.push(f"a{p}: ");_ts_type(sm,sm.fparams[f.par_s+p].ty,true,&out)
+  out.push(") => ");_ts_type(sm,f.ret,false,&out);out.push(";\n")
+ out.push("}\nexport declare const abi: Readonly<{schema: 1, target: 'wasm32', memory: 'memory', initialize: '__qq_init' | null, exports: readonly unknown[]}>;\n")
+ out.push("export declare function bindExports(instance: WebAssembly.Instance): Readonly<QqExports>;\n");out
+
+pkg generate(sm const *Sema,items const *Vec<wasm_abi.Export>,init bool) Bindings uses alloc mem:
+ if items.len==0: return Bindings{}
+ abi=_manifest(sm,items,init)
+ js=_javascript(abi.as_str());ts=_typescript(sm,items)
+ Bindings{abi js ts}
+
+pkg write_section(b const *Bindings,out,sec *Buf) uses alloc:
+ if b.abi.len==0: return
+ sec.clear();put_str(sec,"qq.abi");sec.push(b.abi.as_str());section(out,0,sec)
+
+pkg write_files(sp *pool.Pool,out str,b const *Bindings) bool uses io alloc mem:
+ if b.abi.len==0: return true
+ cli_aux.write_file_out(c_hdr.replace_ext(sp,out,".abi.json"),b.abi.as_str(),false)&&cli_aux.write_file_out(c_hdr.replace_ext(sp,out,".mjs"),b.js.as_str(),false)&&cli_aux.write_file_out(c_hdr.replace_ext(sp,out,".d.ts"),b.ts.as_str(),false)

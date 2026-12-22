@@ -1,7 +1,7 @@
 /// Direct AST-to-WASM32 binary module emitter, scanner, helpers, and entry point.
 
 import ast.*; import tys.*; import wasm_enc.*
-struct WasmOut: ok, has_gpu bool, err str, data Buf
+struct WasmOut: ok, has_gpu bool, err str, data Buf, bindings wasm_bind.Bindings
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_d, cnt_d, cbase, cont_base uint
 
@@ -237,18 +237,20 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
  use body = str.buf_new()
  for i..g.reach.len: _emit_fn(&g, g.reach[i], &sec, &body)
  if g.has_init: _emit_init(&g, &sec, &body)
- if is_test: _emit_test_run(&g, &tests, &sec)
- else { if need_mw: _emit_main_wrap(&g, entry, &sec); if need_sw: _emit_start_wrap(&g, entry, mw_fn, &sec) }
+ if is_test: wasm_entry.emit_test_run(&g, &tests, &sec)
+ else { if need_mw: wasm_entry.emit_main_wrap(&g, entry, &sec); if need_sw: wasm_entry.emit_start_wrap(&g, entry, mw_fn, &sec) }
  wasm_abi.emit_bodies(&g,&exports,&sec)
  section(&out, SEC_CODE, &sec); sec.len = 0
  if g.ro.len > 1:
   uleb(&sec, 1); sec.push_byte(0); i32c_u(&sec, RODATA_BASE); sec.push_byte(END)
   uleb(&sec, g.ro.len); sec.push(g.ro.as_str()); section(&out, SEC_DATA, &sec)
+ bindings=wasm_bind.generate(sm,&exports,g.has_init)
+ wasm_bind.write_section(&bindings,&out,&sec)
  if !is_test: wasm_abi.write_errors(sm, entry, &out, &sec)
  em = g.err; has_gpu=g.has_gpu
  sec.close(); fn_tids.close(); imp_nm.close(); imp_tid.close(); tests.close(); drop_val(&st); drop_val(&g)
- if em.len > 0 { out.close(); return WasmOut{ok=false err=em data=str.buf_new()} }
- WasmOut{ok=true =has_gpu data=out}
+ if em.len > 0 { out.close(); drop_val(&bindings); return WasmOut{ok=false err=em data=str.buf_new()} }
+ WasmOut{ok=true =has_gpu data=out =bindings}
 
 mark_fn(g *WGen, fid uint) uses alloc { if fid != NO && fid < g.sm.fns.len && g.fn_slot[fid] == NO { g.fn_slot[fid] = g.reach.len; g.reach.push(fid) } }
 
@@ -441,37 +443,6 @@ _emit_init(g *WGen, sec, body *Buf):
   reset_tmp(g, m); g.wcur = mw
  g._wrap_body(sec, body, true)
 
-_emit_sret_call(b *Buf, g *WGen, fid, tmp_loc uint):
- rsz = pool.align_u(g.sm.ty_size(g.sm.fns[fid].ret), 16)
- gget(b, GLOB_SP); ltee(b, tmp_loc); i32c_u(b, rsz); op(b, I32_SUB)
- gset(b, GLOB_SP); gget(b, GLOB_SP); op(b, I64_ZEXT32)
- call(b, g.fn_base + g.fn_slot[fid]); lget(b, tmp_loc); gset(b, GLOB_SP)
-
-_emit_main_wrap(g *WGen, entry uint, sec *Buf) { b = str.buf_with_cap(32); b.push_byte(1); b.push_byte(1); b.push_byte(I32); _emit_sret_call(&b, g, entry, 0); op(&b, END); put_body(sec, &b); b.close() }
-
-_emit_start_wrap(g *WGen, entry, mw_fn uint, sec *Buf):
- ef = g.sm.fns[entry]; b = str.buf_with_cap(24); b.push_byte(0)
- if g.has_init: call(&b, g.init_fn)
- call(&b, mw_fn)
- if is_scalar(g.sm, ef.ret) && ef.ret != T_VOID: op(&b, DROP)
- op(&b, END); put_body(sec, &b); b.close()
-
-_emit_test_run(g *WGen, tests *Vec<uint>, sec *Buf):
- b = str.buf_with_cap(tests.len * 36 + 32); b.push_byte(1); b.push_byte(1); b.push_byte(I32)
- for ti..tests.len:
-  fid = tests[ti]; tf = g.sm.fns[fid]
-  lget(&b, 0); i32c(&b, 0); op(&b, I32_LT_S)
-  lget(&b, 0); i32c_u(&b, ti); op(&b, I32_EQ); op(&b, I32_OR)
-  op(&b, IF); op(&b, VOID)
-  if g.glob_sz > 0 { i32c_u(&b, g.glob_base); i32c(&b, 0); i32c_u(&b, g.glob_sz); mem_fill(&b) }
-  if g.has_init: call(&b, g.init_fn)
-  i32c(&b, 0); gset(&b, GLOB_ERR)
-  if has_sret_ty(g.sm, tf.ret): _emit_sret_call(&b, g, fid, 1)
-  else { call(&b, g.fn_base + g.fn_slot[fid]); if tf.ret != T_VOID: op(&b, DROP) }
-  gget(&b, GLOB_ERR); op(&b, IF); op(&b, VOID); i32c(&b, 1); op(&b, RET); op(&b, END)
-  lget(&b, 0); i32c(&b, 0); op(&b, I32_GE_S); op(&b, IF); op(&b, VOID); i32c(&b, 0); op(&b, RET); op(&b, END); op(&b, END)
- lget(&b, 0); i32c(&b, 0); op(&b, I32_LT_S); op(&b, IF); op(&b, I32); i32c(&b, 0); op(&b, ELSE); i32c(&b, 3); op(&b, END); op(&b, END)
- put_body(sec, &b); b.close()
 set_drop_flag(g *WGen, fl, val uint) uses alloc { if fl < g.loc_wloc.len && g.loc_wloc[fl] != NO { i64c(&g.b, val); lset(&g.b, g.loc_wloc[fl]) } else { lget(&g.b, g.fp_loc); i64c(&g.b, val); mem_op(&g.b, I64_ST8, 0, g.loc_off[fl]) } }
 begin_flag_if(g *WGen, fl uint) uses alloc { if fl < g.loc_wloc.len && g.loc_wloc[fl] != NO { lget(&g.b, g.loc_wloc[fl]); op(&g.b, I32_WRAP) } else { lget(&g.b, g.fp_loc); mem_op(&g.b, I32_LD8_U, 0, g.loc_off[fl]) }; begin_if(g, VOID) }
 emit_acts(g *WGen, s, n uint) uses alloc { for i..n { ac = g.sm.drops.flag_acts[s + i]; set_drop_flag(g, ac.flag_lid, ac.val as uint) } }

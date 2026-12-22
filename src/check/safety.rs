@@ -333,8 +333,8 @@ impl Checker<'_> {
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
             else if op == AssignOp::Set { self.coercion_dest(value, tt) } else { Dest::Read };
-        if op == AssignOp::Set && dest != Dest::Discard {
-            self.check_const_value(arena, value, Some(tt), sum, sc);
+        if matches!(op, AssignOp::Set | AssignOp::QQ) && dest != Dest::Discard {
+            if op == AssignOp::Set { self.check_const_value(arena, value, Some(tt), sum, sc); }
             self.check_temporary_view(arena, value, sum, sc);
         }
         let mut val_esc = if reserved && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }

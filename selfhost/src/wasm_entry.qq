@@ -1,0 +1,34 @@
+/// Wasm entry, initialization and test-runner wrappers.
+import ast.*;import tys.*;import wasm_enc.*;import wasm_gen.*
+
+_sret_call(b *Buf,g *WGen,fid,tmp_loc uint):
+ rsz=pool.align_u(g.sm.ty_size(g.sm.fns[fid].ret),16)
+ gget(b,GLOB_SP);ltee(b,tmp_loc);i32c_u(b,rsz);op(b,I32_SUB)
+ gset(b,GLOB_SP);gget(b,GLOB_SP);op(b,I64_ZEXT32)
+ call(b,g.fn_base+g.fn_slot[fid]);lget(b,tmp_loc);gset(b,GLOB_SP)
+
+pkg emit_main_wrap(g *WGen,entry uint,sec *Buf) {b=str.buf_with_cap(32);b.push_byte(1);b.push_byte(1);b.push_byte(I32);_sret_call(&b,g,entry,0);op(&b,END);put_body(sec,&b);b.close()}
+
+pkg emit_start_wrap(g *WGen,entry,mw_fn uint,sec *Buf):
+ ef=g.sm.fns[entry];b=str.buf_with_cap(24);b.push_byte(0)
+ if g.has_init: call(&b,g.init_fn)
+ call(&b,mw_fn)
+ if is_scalar(g.sm,ef.ret)&&ef.ret!=T_VOID: op(&b,DROP)
+ op(&b,END);put_body(sec,&b);b.close()
+
+pkg emit_test_run(g *WGen,tests *Vec<uint>,sec *Buf):
+ b=str.buf_with_cap(tests.len * 36+32);b.push_byte(1);b.push_byte(1);b.push_byte(I32)
+ for ti..tests.len:
+  fid=tests[ti];tf=g.sm.fns[fid]
+  lget(&b,0);i32c(&b,0);op(&b,I32_LT_S)
+  lget(&b,0);i32c_u(&b,ti);op(&b,I32_EQ);op(&b,I32_OR)
+  op(&b,IF);op(&b,VOID)
+  if g.glob_sz > 0 {i32c_u(&b,g.glob_base);i32c(&b,0);i32c_u(&b,g.glob_sz);mem_fill(&b)}
+  if g.has_init: call(&b,g.init_fn)
+  i32c(&b,0);gset(&b,GLOB_ERR)
+  if has_sret_ty(g.sm,tf.ret): _sret_call(&b,g,fid,1)
+  else {call(&b,g.fn_base+g.fn_slot[fid]);if tf.ret!=T_VOID: op(&b,DROP)}
+  gget(&b,GLOB_ERR);op(&b,IF);op(&b,VOID);i32c(&b,1);op(&b,RET);op(&b,END)
+  lget(&b,0);i32c(&b,0);op(&b,I32_GE_S);op(&b,IF);op(&b,VOID);i32c(&b,0);op(&b,RET);op(&b,END);op(&b,END)
+ lget(&b,0);i32c(&b,0);op(&b,I32_LT_S);op(&b,IF);op(&b,I32);i32c(&b,0);op(&b,ELSE);i32c(&b,3);op(&b,END);op(&b,END)
+ put_body(sec,&b);b.close()

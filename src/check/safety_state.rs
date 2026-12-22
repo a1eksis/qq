@@ -204,6 +204,7 @@ impl SCtx {
         let v = self.vid_name.len() as VarId;
         self.vid_name.push(name.to_string());
         self.vid_ty.push(NO_TY);
+        self.auto.born.push(self.auto.cloop);
         self.decl_vids.insert(key, v);
         v
     }

@@ -66,9 +66,12 @@ impl Checker<'_> {
 
     // Inline arrays copy their elements. A slice also borrows the storage itself.
     pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool) -> bool {
-        if dst == NO_TY || (!escapes && !matches!(arena.get_expr(id).0, Expr::ArrayLit(_))) { return escapes; }
+        if dst == NO_TY { return escapes; }
         let inner = self.types.unwrap_opts(dst);
-        if self.types.is_slice_like(inner) { return true; }
+        if self.types.is_slice_like(inner) {
+            return escapes || matches!(arena.get_expr(id).0, Expr::ArrayLit(_))
+                || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.temp_array_root(arena, id);
+        }
         escapes && !(inner == self.expr_ty[id.0 as usize] && matches!(self.types.get(inner), Ty::Array { .. }) && !self.is_escape_expr_ty(id))
     }
 

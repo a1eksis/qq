@@ -19,29 +19,6 @@ clear_sum(s *SafetySum):
  s.cap_flows.wb.clear(); s.cap_flows.wa.clear(); s.cap_flows.ib.clear(); s.cap_flows.ia.clear()
  s.globals.clear(); s.has_any_ar = false
 
-capture_sum(src const *SafetySum, dst *SafetySum) uses alloc mem:
- clear_sum(dst)
- dst.owning.extend_slice(src.owning[..]); dst.non_copy.extend_slice(src.non_copy[..])
- dst.is_ar.extend_slice(src.is_ar[..]); dst.has_ar.extend_slice(src.has_ar[..])
- dst.mut_self.extend_slice(src.mut_self[..]); dst.rebound.extend_slice(src.rebound[..])
- dst.ret_b.extend_slice(src.ret_b[..]); dst.ret_a.extend_slice(src.ret_a[..])
- dst.stores_global.extend_slice(src.stores_global[..]); dst.closes_arg.extend_slice(src.closes_arg[..])
- dst.must_closes_arg.extend_slice(src.must_closes_arg[..]); dst.closes_ptr.extend_slice(src.closes_ptr[..])
- dst.mut_param.extend_slice(src.mut_param[..]); dst.arena_mut.extend_slice(src.arena_mut[..])
- dst.backing_mut.extend_slice(src.backing_mut[..])
- dst.iface_cl.extend_slice(src.iface_cl[..]); dst.iface_sg.extend_slice(src.iface_sg[..])
- dst.stores.spans.extend_slice(src.stores.spans[..]); dst.stores.rows.extend_slice(src.stores.rows[..])
- dst.stores_a.spans.extend_slice(src.stores_a.spans[..]); dst.stores_a.rows.extend_slice(src.stores_a.rows[..])
- dst.stores_only_a.spans.extend_slice(src.stores_only_a.spans[..]); dst.stores_only_a.rows.extend_slice(src.stores_only_a.rows[..])
- dst.indirect.spans.extend_slice(src.indirect.spans[..]); dst.indirect.rows.extend_slice(src.indirect.rows[..])
- dst.cap_flows.idx.extend_slice(src.cap_flows.idx[..]); dst.cap_flows.meta.extend_slice(src.cap_flows.meta[..])
- dst.cap_flows.wb.extend_slice(src.cap_flows.wb[..]); dst.cap_flows.wa.extend_slice(src.cap_flows.wa[..])
- dst.cap_flows.ib.extend_slice(src.cap_flows.ib[..]); dst.cap_flows.ia.extend_slice(src.cap_flows.ia[..])
- for ti..src.non_copy.len:
-  if v = src.fnptr_glob.get(ti): dst.fnptr_glob.set(ti, v)
- dst.globals.copy_from(&src.globals, src.non_copy.len)
- dst.has_any_ar = src.has_any_ar
-
 struct FnFlowRes: skip bool, rm, ra, rg, rc, rcp, rmp, ram, rbm uint
 
 is_esc_ret(sm *Sema, fi uint) bool uses alloc:
@@ -49,13 +26,23 @@ is_esc_ret(sm *Sema, fi uint) bool uses alloc:
  rt < sm.ty_flags.len && (sm.ty_flags[rt] & 1) != 0 && !_std_owned_result(sm, fi)
 
 extend_helpers(sm *Sema, out *SafetySum) uses alloc mem:
- nf = sm.fns.len
- if sm.ty_flags.len < sm.tys.len:
-  _ = init_ty_flags(sm)
-  if out.owning.len < sm.structs.len + sm.enums.len: out.owning.grow_zeros(sm.structs.len + sm.enums.len)
-  if out.has_ar.len < sm.structs.len: out.has_ar.grow_zeros(sm.structs.len)
-  safety_flags.propagate(sm, &out.owning, &out.has_ar, &out.non_copy)
- if out.non_copy.len < sm.tys.len: out.non_copy.grow_zeros(sm.tys.len)
+ nf = sm.fns.len; nt = sm.tys.len
+ if sm.ty_flags.len < nt:
+  only_ptr = out.owning.len == sm.structs.len + sm.enums.len && out.has_ar.len == sm.structs.len
+  if only_ptr:
+   for ti in sm.ty_flags.len..nt:
+    t = sm.tys[ti]
+    if t.kind != K_PTR || t.flag { only_ptr = false; break }
+  if only_ptr:
+   sm.ty_flags.grow_fill(nt, safety_flags.ESCAPE | safety_flags.MUT | safety_flags.NONNULL | safety_flags.EXTERNAL)
+  else:
+   _ = init_ty_flags(sm)
+   if out.owning.len < sm.structs.len + sm.enums.len: out.owning.grow_zeros(sm.structs.len + sm.enums.len)
+   if out.has_ar.len < sm.structs.len: out.has_ar.grow_zeros(sm.structs.len)
+   safety_flags.propagate(sm, &out.owning, &out.has_ar, &out.non_copy)
+ if out.non_copy.len < nt: out.non_copy.grow_zeros(nt)
+ if out.indirect.spans.len < sm.imethods.len + nt: out.indirect.spans.grow_fill(sm.imethods.len + nt, safety_store.Span{})
+ if out.iface_cl.len < sm.imethods.len { out.iface_cl.grow_zeros(sm.imethods.len); out.iface_sg.grow_zeros(sm.imethods.len) }
  if out.ret_b.len >= nf: return
  from = out.ret_b.len
  out.mut_self.grow_zeros(nf); out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
@@ -119,28 +106,161 @@ eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd
  rm = if is_esc: fl.ret else: 0; ra = if is_esc: fl.ret_a else: 0
  FnFlowRes{skip=false =rm ra rg=fl.glob rc=fl.close | fl.ret_close rcp=fl.close_p rmp=fl.mut_p ram=fl.ar_m rbm=fl.backing_m}
 
-compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
- sm=fc.sm
- ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
- out = SafetySum{owning=vec.with_cap<byte>(ns + ne) non_copy=vec.zeros<byte>(sm.tys.len) is_ar=vec.zeros<byte>(ns) has_ar=vec.zeros<byte>(ns) mut_self=vec.zeros<byte>(nf) rebound=vec.zeros<uint>(nf) ret_b=vec.zeros<uint>(nf) ret_a=vec.zeros<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) stores_only_a=safety_store.new(nf) indirect=safety_store.new(sm.imethods.len+sm.tys.len) stores_global=vec.zeros<uint>(nf) closes_arg=vec.zeros<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.zeros<uint>(nf) mut_param=vec.zeros<uint>(nf) arena_mut=vec.zeros<uint>(nf) backing_mut=vec.zeros<uint>(nf) iface_cl=vec.zeros<uint>(sm.imethods.len) iface_sg=vec.zeros<uint>(sm.imethods.len) fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() has_any_ar=false}
+compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
+ clear_sum(out)
+ sm = fc.sm; ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
+ out.owning.reserve(ns + ne); out.non_copy.grow_zeros(sm.tys.len)
+ out.is_ar.grow_zeros(ns); out.has_ar.grow_zeros(ns); out.mut_self.grow_zeros(nf)
+ out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
+ out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{})
+ out.stores_only_a.spans.grow_fill(nf, safety_store.Span{}); out.indirect.spans.grow_fill(sm.imethods.len + sm.tys.len, safety_store.Span{})
+ out.stores_global.grow_zeros(nf); out.closes_arg.grow_zeros(nf); out.must_closes_arg.reserve(nf)
+ out.closes_ptr.grow_zeros(nf); out.mut_param.grow_zeros(nf); out.arena_mut.grow_zeros(nf); out.backing_mut.grow_zeros(nf)
+ out.iface_cl.grow_zeros(sm.imethods.len); out.iface_sg.grow_zeros(sm.imethods.len)
  for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
  for i..ns: out.owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
  for i..ne: out.owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
  safety_flags.propagate(sm, &out.owning, &out.has_ar, &out.non_copy)
  ord = vec.zeros<uint>(nf); todo = vec.zeros<byte>(nf)
  call_graph.topo_order(&fc.cg_head, &fc.cg_edges, &ord, &todo)
- if !_flow_fp(fc, &out, from, &ord, &todo): fc.flow_failed=true
- drop_must.compute_must_closes(sm, &out, &fc.cg_head, &fc.cg_edges, &ord, &todo)
- safety_arena.compute_iface_summaries(sm, &out)
+ use er = vec.with_cap<byte>(nf); use fpc = safety_arena.init_fnptr_cache(sm)
+ if !_flow_fp(fc, out, from, &ord, &todo, &er, &fpc): fc.flow_failed = true
+ drop_must.compute_must_closes(sm, out, &fc.cg_head, &fc.cg_edges, &ord, &todo)
+ safety_arena.compute_iface_summaries(sm, out)
  for fi..nf:
   if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
   if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
-   out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
- if sm.globals.len > 0:
-  use er = vec.with_cap<byte>(nf); for fi..nf { er.push(if is_esc_ret(sm, fi): 1 else: 0) }
-  use fpc = safety_arena.init_fnptr_cache(sm)
-  safety_glob.compute(sm, &out, &er, &fpc)
- out
+   out.mut_self[fi]=if safety_cursor.scalar(sm,out,fi): SCALAR_WRITE else: 1
+ if sm.globals.len > 0: safety_glob.compute(fc, out, &er, &fpc, &ord)
+
+compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
+ out = empty_sum(); compute_summaries_into(fc, from, &out); out
+
+_wake_callers(fc *chk.FnCtx, fi uint, todo *Vec<byte>, wl *Vec<uint>, recheck *Vec<byte>, any_cap *bool) uses alloc:
+ if fi >= fc.cg_head.len: return
+ ei = fc.cg_head[fi]; nf = todo.len
+ while ei != NO:
+  e = fc.cg_edges[ei]; ei = e.next; c = e.caller
+  if c < nf:
+   recheck[c] = 1
+   if fc.sm.fns[c].cap_n > 0: *any_cap = true
+   if todo[c] == 0 { todo[c] = 1; wl.push(c) }
+
+// Incrementally propagate implicit cleanup inputs through the call graph.
+// Returns 0 when no indirect-close drops exist, 1 on incremental pass, 2 for full fallback.
+cleanup_update(fc *chk.FnCtx, out *SafetySum, recheck *Vec<byte>) int uses alloc mem:
+ sm = fc.sm; nf = sm.fns.len
+ if out.ret_b.len < nf:
+  for fi in out.ret_b.len..nf:
+   if drop_plan.helper_idx(sm, fi) == NO: return 2
+  extend_helpers(sm, out)
+ use wl = vec.new<uint>()
+ for fi..nf:
+  if !drop_plan.fn_has_drops(sm, fi): continue
+  cs = sm.drops.fn_cf_s[fi]; cn = sm.drops.fn_cf_n[fi]
+  for j..cn:
+   cf = sm.drops.fn_cfs[cs + j]
+   if cf < out.closes_ptr.len && (out.closes_ptr[cf] & 1) != 0 { wl.push(fi); break }
+ if wl.len == 0: return 0
+ recheck.reset_zeros(nf)
+ if fc.flow_failed:
+  for fi in wl: recheck[fi] = 1
+  return 1
+ if out.stores_a.rows.len > 0 || out.stores_only_a.rows.len > 0: return 2
+ seed_n = wl.len
+ use todo = vec.zeros<byte>(nf); use revs = vec.zeros<byte>(nf)
+ use chg_seen = vec.zeros<byte>(nf); use chg_fns = vec.new<uint>()
+ use any_m = vec.with_cap<uint>(nf)
+ for fi..nf:
+  any_m.push(out.ret_b[fi] | out.ret_a[fi] | out.stores_global[fi] | out.closes_arg[fi] | out.mut_param[fi] | out.arena_mut[fi] | out.backing_mut[fi])
+ any_cap = false
+ for fi in wl:
+  todo[fi] = 1; recheck[fi] = 1
+  if sm.fns[fi].cap_n > 0: any_cap = true
+ work = StoreScratch{}
+ fl = FlowCtx{scratch=&work =sm sum=out any_m=&any_m has_temps=sm.drops.pend_map.len!=0 env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
+ head = 0; need_za = false; need_zd = false; need_full = false; any_rg_st = false; any_iface = false
+ while head < wl.len:
+  fi = wl[head]; head++; todo[fi] = 0
+  if revs[fi] >= 64 { need_full = true; break }
+  revs[fi]++
+  hi = drop_plan.helper_idx(sm, fi)
+  if hi != NO:
+   cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; rg = 0; ram = 0; rbm = 0; rp = 0
+   for j..cn { c = sm.drops.h_cp[cs + j]; rp |= out.closes_ptr[c] & 1; rg |= out.stores_global[c] & 1; ram |= out.arena_mut[c] & 1; rbm |= out.backing_mut[c] & 1 }
+   if rp != out.closes_ptr[fi] || rg != out.stores_global[fi] || out.closes_arg[fi] != 1 || out.mut_param[fi] != 1 || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]:
+    if rg != out.stores_global[fi]: any_rg_st = true
+    out.closes_ptr[fi] = rp; out.stores_global[fi] = rg; out.closes_arg[fi] = 1; out.mut_param[fi] = 1; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
+    (*fl.any_m)[fi] = 1
+    if chg_seen[fi] == 0 { chg_seen[fi] = 1; chg_fns.push(fi) }
+    _wake_callers(fc, fi, &todo, &wl, recheck, &any_cap)
+   continue
+  res = eval_fn(true, &fl, fi, is_esc_ret(sm, fi), &need_za, &need_zd)
+  if res.skip: continue
+  if fl.rebound != 0: out.rebound[fi] = fl.rebound
+  rm = res.rm; ra = res.ra; rg = res.rg; rc = res.rc; rcp = res.rcp; rmp = res.rmp; ram = res.ram; rbm = res.rbm
+  st_c = (fl.store_n != 0 || out.stores.has(fi)) && out.stores.update(fi, fl.store[..fl.store_n])
+  sta_c = (fl.store_an != 0 || out.stores_a.has(fi)) && out.stores_a.update(fi, fl.store_a[..fl.store_an])
+  sd = st_c || sta_c || rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]
+  if sd:
+   if rg != out.stores_global[fi] || st_c || sta_c: any_rg_st = true
+   if sm.ifaces.len > 0 && sm.fns[fi].recv != NO: any_iface = true
+   if sm.fns[fi].cap_n > 0: any_cap = true
+   out.ret_b[fi] = rm; out.ret_a[fi] = ra; out.stores_global[fi] = rg; out.closes_arg[fi] = rc; out.closes_ptr[fi] = rcp; out.mut_param[fi] = rmp; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
+   (*fl.any_m)[fi] = rm | ra | rg | rc | rmp | ram | rbm
+   if chg_seen[fi] == 0 { chg_seen[fi] = 1; chg_fns.push(fi) }
+   _wake_callers(fc, fi, &todo, &wl, recheck, &any_cap)
+ drop_val(&fl)
+ if need_full || any_rg_st || any_cap || out.stores_a.rows.len > 0: return 2
+ if chg_fns.len > 0:
+  if sm.globals.len > 0: return 2
+  use mwl = vec.new<uint>(); use mtodo = vec.zeros<byte>(nf); use mrevs = vec.zeros<byte>(nf)
+  for fi in chg_fns:
+   if !drop_plan.is_helper(sm, fi) && out.closes_arg[fi] != 0 && mtodo[fi] == 0 { mtodo[fi] = 1; mwl.push(fi) }
+  if mwl.len > 0:
+   mc = drop_must.MustCtx{=sm sum=out direct=vec.with_cap<uint>(64) d_stk=vec.new<uint>()}
+   mh = 0
+   while mh < mwl.len:
+    fi = mwl[mh]; mh++; mtodo[fi] = 0
+    if mrevs[fi] >= 32: break
+    mrevs[fi]++
+    r = drop_must.must_closes_one(&mc, fi)
+    if r == out.must_closes_arg[fi]: continue
+    out.must_closes_arg[fi] = r
+    if fi < fc.cg_head.len:
+     ei = fc.cg_head[fi]
+     while ei != NO:
+      c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
+      if c < nf:
+       recheck[c] = 1
+       if !drop_plan.is_helper(sm, c) && out.closes_arg[c] != 0 && mtodo[c] == 0 { mtodo[c] = 1; mwl.push(c) }
+   drop_val(&mc)
+ use swl = vec.new<uint>(); use stodo = vec.zeros<byte>(nf)
+ for i..seed_n:
+  fi = wl[i]
+  if sm.fns[fi].recv != NO && (out.mut_param[fi] & 1) != 0 && stodo[fi] == 0 { stodo[fi] = 1; swl.push(fi) }
+ for fi in chg_fns:
+  if sm.fns[fi].recv != NO && (out.mut_param[fi] & 1) != 0 && stodo[fi] == 0 { stodo[fi] = 1; swl.push(fi) }
+ sh = 0
+ while sh < swl.len:
+  fi = swl[sh]; sh++; stodo[fi] = 0
+  ns = (if safety_cursor.scalar(sm, out, fi): SCALAR_WRITE else: 1) as byte
+  if ns == out.mut_self[fi]: continue
+  out.mut_self[fi] = ns
+  if fi < fc.cg_head.len:
+   ei = fc.cg_head[fi]
+   while ei != NO:
+    c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next
+    if c < nf:
+     recheck[c] = 1
+     if out.mut_self[c] == SCALAR_WRITE && stodo[c] == 0 { stodo[c] = 1; swl.push(c) }
+ if any_iface:
+  use old_cl = vec.with_cap<uint>(out.iface_cl.len); old_cl.extend_slice(out.iface_cl[..])
+  use old_sg = vec.with_cap<uint>(out.iface_sg.len); old_sg.extend_slice(out.iface_sg[..])
+  safety_arena.compute_iface_summaries(sm, out)
+  for k..old_cl.len:
+   if out.iface_cl[k] != old_cl[k] || out.iface_sg[k] != old_sg[k]: return 2
+ 1
 
 // A removed element owns its storage. A cloned handle owns a separate
 // reference. In both cases Send excludes borrowed payloads.
@@ -174,11 +294,10 @@ _std_owned_result(sm *Sema,fi uint) bool uses alloc:
  elif f.par_n!=1 || f.ret!=t: return false
  std_short_name(sm.ctx,s.module)=="vec" && is_send_ty0(sm,t)
 
-_flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byte>) bool uses alloc mem:
+_flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byte>, esc_ret *Vec<byte>, fpc *safety_arena.FnPtrCache) bool uses alloc mem:
  sm=fc.sm; cg_head=&fc.cg_head; cg_edges=&fc.cg_edges
  nf = sm.fns.len
- esc_ret = vec.with_cap<byte>(nf); uses_fp = vec.zeros<byte>(nf)
- fpc = safety_arena.init_fnptr_cache(sm)
+ uses_fp = vec.zeros<byte>(nf)
  limited = from>0 && !fc.flow_failed && sm.ifaces.len==0 && sm.ctx.errs==0
  for fi..nf:
   esc_ret.push(if is_esc_ret(sm, fi): 1 else: 0)
@@ -188,7 +307,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
  fl = FlowCtx{scratch=&work =sm sum=out any_m=&any_m has_temps=sm.drops.pend_map.len!=0 env_b=vec.with_cap<uint>(64) env_a=vec.with_cap<uint>(64) direct=vec.with_cap<uint>(64) read_stamp=vec.with_cap<uint>(64)}
  if limited: call_graph.limit_drop_order(cg_head,cg_edges,ord,todo)
  conv_f = false; need_za = false; need_zd = false
- _=safety_arena.update_fnptr_glob(sm, &fpc, out, false)
+ _=safety_arena.update_fnptr_glob(sm, fpc, out, false)
  for _p..64:
   ch = false; fp_sg_chg = false
   for fi in *ord:
@@ -204,7 +323,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
      (*fl.any_m)[fi] = 1; ch = true
      call_graph.mark_callers(fi, cg_head, cg_edges, todo)
     continue
-   res = eval_fn(fc.indirect_close, &fl, fi, esc_ret[fi] != 0, &need_za, &need_zd)
+   res = eval_fn(fc.indirect_close, &fl, fi, (*esc_ret)[fi] != 0, &need_za, &need_zd)
    if res.skip: continue
    if fl.rebound != 0: out.rebound[fi] = fl.rebound
    if fl.used_fp: uses_fp[fi] = 1
@@ -218,7 +337,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
     (*fl.any_m)[fi] = rm | ra | rg | rc | rmp | ram | rbm
     ch = true
     call_graph.mark_callers(fi, cg_head, cg_edges, todo)
-  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, &fpc, out, false) { ch = true; for fi..nf { if uses_fp[fi] != 0 { todo[fi] = 1 } } }
+  if fp_sg_chg && safety_arena.update_fnptr_glob(sm, fpc, out, false) { ch = true; for fi..nf { if uses_fp[fi] != 0 { todo[fi] = 1 } } }
   if !ch { conv_f = true; break }
  drop_val(&fl)
  if !conv_f:
@@ -238,8 +357,8 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
     buf[d] = v; if v != 0: n = d + 1
    if n > 0: _ = out.stores_only_a.update(fi, buf[..n])
   out.stores.merge_from(&out.stores_a)
- _=safety_arena.update_fnptr_glob(sm, &fpc, out, true)
- drop_val(&fpc); conv_f
+ _=safety_arena.update_fnptr_glob(sm, fpc, out, true)
+ conv_f
 
 INTERIOR_PTR = 4 as byte; NON_INTERIOR_PTR = 8 as byte
 

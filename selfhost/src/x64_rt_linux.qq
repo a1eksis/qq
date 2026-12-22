@@ -2,7 +2,7 @@
 
 import x64_asm.*
 _SYS_READ = 0; _SYS_WRITE = 1; _SYS_CLOSE = 3; _SYS_FSTAT = 5
-_SYS_MMAP = 9; _SYS_MUNMAP = 11; _SYS_ACCESS = 21; _SYS_MREMAP = 25; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
+_SYS_ACCESS = 21; _SYS_NANOSLEEP = 35; _SYS_GETPID = 39
 _SYS_CLOCK_GETTIME = 228; _SYS_EXIT_GROUP = 231; _SYS_OPENAT = 257
 _SYS_MKDIRAT = 258; _SYS_NEWFSTATAT = 262; _SYS_UNLINKAT = 263; _SYS_RENAMEAT = 264; _SYS_FCHMODAT = 268; _SYS_GETRANDOM = 318
 _AT_FDCWD = 0xffffffffffffff9c // -100
@@ -187,17 +187,23 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
  if (used & (1 | (U64_MAX << RT_COUNT))) != 0: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
  argc_off = pool.align_u(glob_sz, 16)
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR) || rt_bit(used, RT_READ_DIR) || rt_bit(used, RT_REALPATH)
- need_alloc = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || rt_bit(used, RT_REALLOC) || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
- need_free = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_FREE) || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE)
+ need_realloc = rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR)
+ need_alloc = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_ALLOC) || need_realloc || rt_bit(used, RT_MU_NEW) || rt_bit(used, RT_CV_NEW)
+ need_free = rt_bit(used, RT_RUN_PROC) || rt_bit(used, RT_POLL) || need_cstr || rt_bit(used, RT_FREE) || need_realloc || rt_bit(used, RT_MU_FREE) || rt_bit(used, RT_CV_FREE)
+ need_heap = need_alloc || need_free
+ has_threads = rt_bit(used, RT_TH_SPAWN)
+ heap_off = if need_heap: pool.align_u(argc_off + 16, 64) else: 0
+ mt_off = if need_heap && has_threads: heap_off + x64_linux_alloc.MT_OFF_REL else: ast.NO
  need_fmt = rt_bit(used, RT_REALPATH) || rt_bit(used, RT_PRINT_U) || rt_bit(used, RT_PRINT_I)
  trap_pos = if has_trap || need_alloc: _emit_trap(a,ro,need_alloc) else: 0
- alloc_pos = if need_alloc: _emit_alloc(a, trap_pos) else: 0
- free_pos = if need_free: _emit_free(a) else: 0
+ lock_slow = if need_heap && has_threads: x64_linux_alloc.emit_lock_slow(a) else: 0
+ alloc_pos = if need_alloc: x64_linux_alloc.emit_alloc(a, heap_off, trap_pos, lock_slow, has_threads) else: 0
+ free_pos = if need_free: x64_linux_alloc.emit_free(a, heap_off, lock_slow, has_threads) else: 0
  cstr_pos = if need_cstr: emit_cstr(a, RDI, RSI, alloc_pos, trap_pos, 0) else: 0
  fmt_pos = if need_fmt: emit_fmt_u64(a, RDI, RSI) else: 0
  if rt_bit(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
  if rt_bit(used, RT_FREE): rpos[RT_FREE] = free_pos
- if rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
+ if need_realloc: rpos[RT_REALLOC] = x64_linux_alloc.emit_realloc(a, alloc_pos, free_pos, trap_pos)
  if rt_bit(used, RT_GETENV) || rt_bit(used, RT_RUN_PROC): rpos[RT_GETENV] = x64_linux_fs.emit_getenv(a, argc_off)
  if rt_bit(used, RT_RUN_PROC): rpos[RT_RUN_PROC] = x64_linux_proc.emit_run(a, ro, argc_off, rpos[RT_GETENV], alloc_pos, free_pos)
  if rt_bit(used, RT_REALPATH): rpos[RT_REALPATH] = x64_linux_fs.emit_realpath(a, ro, cstr_pos, alloc_pos, free_pos, fmt_pos)
@@ -229,7 +235,7 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
  if rt_bit(used, RT_PRINT_U): rpos[RT_PRINT_U] = _emit_print_int(a, fmt_pos, false)
  if rt_bit(used, RT_PRINT_I): rpos[RT_PRINT_I] = _emit_print_int(a, fmt_pos, true)
  if rt_bit(used, RT_PRINT_F): rpos[RT_PRINT_F] = x64_rt_sys.emit_print_f_linux(a)
- x64_rt_sys.emit_sync_linux(a, used, &rpos, alloc_pos, free_pos)
+ x64_rt_sys.emit_sync_linux(a, used, &rpos, alloc_pos, free_pos, mt_off)
  if rt_bit(used, RT_ARGS_LEN) { p = a.pos(); lea_glob(a, RAX, argc_off); a.load(RAX, RAX, 0, 8); a.ret_(); rpos[RT_ARGS_LEN] = p }
  if rt_bit(used, RT_ARG): rpos[RT_ARG] = _emit_arg(a, argc_off)
  if rt_bit(used, RT_MEMMOVE): rpos[RT_MEMMOVE] = emit_memmove(a)
@@ -240,57 +246,14 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses allo
  x64_crc.emit_crc32_thunks(a, ro, used, &rpos)
  for id in 1..x64_asm.RT_COUNT:
   if rt_bit(used, id) && rpos[id] == ast.NO: return rt_err(rpos, "x86_64-linux does not support requested runtime op")
- RtOut{argc_off=argc_off data_sz=argc_off + 16 chkstk_pos=0 rt_pos=rpos err=""}
+ data_sz = if need_heap: heap_off + (if has_threads: x64_linux_alloc.HEAP_SZ else: x64_linux_alloc.BINS_SZ) else: argc_off + 16
+ RtOut{argc_off=argc_off data_sz=data_sz chkstk_pos=0 rt_pos=rpos err=""}
 
 _emit_trap(a *Asm,ro *Buf,allocates bool) uint uses alloc:
  p=a.pos()
  a.mov_ri64(RDI,2); a.mov_ri64(RDX,x64_trap.MSG_LEN); sys(a,_SYS_WRITE)
  a.mov_ri64(RDI,1); sys(a,_SYS_EXIT_GROUP); a.ud2()
  x64_trap.link(a,ro,p,RSI,allocates)
-
-_emit_alloc(a *Asm, trap_pos uint) uint:
- p = a.pos()
- a.push(R12)
- a.test_(RDI, RDI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RDI, 1); a.patch_here(j_nz)
- a.mov_rr(R12, RDI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
- a.add_i(R12, 4111); a.and_i(R12, -4096)
- a.mov_ri64(RDI, 0); a.mov_rr(RSI, R12); a.mov_ri64(RDX, 3)
- a.mov_ri64(R10, 0x22); a.mov_ri64(R8, U64_MAX); a.mov_ri64(R9, 0)
- sys(a, _SYS_MMAP); norm_sys(a, true); a.test_(RAX, RAX); j_o1 = a.jcc_rel32(CC_E)
- a.store(RAX, 0, R12, 8); a.add_i(RAX, 16); a.pop(R12); a.ret_()
- a.patch_here(j_o0); a.patch_here(j_o1); a.jmp_pos(trap_pos)
- p
-
-_emit_free(a *Asm) uint:
- p = a.pos()
- a.test_(RDI, RDI); jd = a.jcc_rel32(CC_E)
- a.sub_i(RDI, 16); a.load(RSI, RDI, 0, 8); sys(a, _SYS_MUNMAP)
- a.patch_here(jd); a.ret_()
- p
-
-_emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
- p = a.pos()
- a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
- _= prolog(a, 2, R12, R13, 0, 0)
- a.test_(RSI, RSI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RSI, 1); a.patch_here(j_nz)
- a.mov_rr(R12, RSI); a.test_(R12, R12); j_o0 = a.jcc_rel32(CC_S)
- a.sub_i(RDI, 16); a.load(R13, RDI, 0, 8)
- a.add_i(R12, 4111); a.and_i(R12, -4096)
- a.cmp(R12, R13); j_same = a.jcc_rel32(CC_E)
- a.mov_rr(RSI, R13); a.mov_rr(RDX, R12); a.mov_ri64(R10, 1)
- sys(a, _SYS_MREMAP); a.cmp_i(RAX, -4095); fallback = a.jcc_rel32(CC_AE)
- a.store(RAX, 0, R12, 8); a.add_i(RAX, 16); j_ok = a.jmp_rel32()
- // A kernel or ABI translator may support mmap but not relocating mremap.
- a.patch_here(fallback); a.cmp(R12, R13); shrinking = a.jcc_rel32(CC_B)
- a.mov_rr(RSI, RDI); a.lea(RDI, R12, -16); a.mov_rr(R12, RSI); a.call_pos(alloc_pos)
- a.lea(RSI, R12, 16); a.mov_rr(RDI, RAX); a.lea(RCX, R13, -16); a.rep_movsb()
- a.mov_rr(RDI, R12); a.mov_rr(R12, RAX); a.mov_rr(RSI, R13); sys(a, _SYS_MUNMAP)
- a.mov_rr(RAX, R12); copied = a.jmp_rel32()
- a.patch_here(shrinking); a.patch_here(j_same); a.lea(RAX, RDI, 16)
- a.patch_here(j_ok); a.patch_here(copied); epilog(a, 2, R12, R13, 0)
- a.patch_here(j_o0); a.jmp_pos(trap_pos)
- a.patch_here(j_null); a.mov_rr(RDI, RSI); a.jmp_pos(alloc_pos)
- p
 
 _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  p = a.pos(); a.cmp_i(RDX, 5); valid = a.jcc_rel32(CC_BE); a.mov_ri64(RAX, U64_MAX); a.ret_(); a.patch_here(valid)

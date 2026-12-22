@@ -126,6 +126,10 @@ impl Checker<'_> {
 
     pub(super) fn safety_loop(&mut self, arena: &Arena, lp: &LoopParts<'_>, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
         let mark = sc.match_owners.len();
+        sc.auto.lseq += 1;
+        let myl = sc.auto.lseq;
+        let ploop = sc.auto.cloop;
+        sc.auto.cloop = myl;
         let mut cur = st.clone();
         let mut brk = State::default();
         let mut post = None;
@@ -158,7 +162,7 @@ impl Checker<'_> {
                         ls.bind(v, esc, alias, owners);
                         v
                     };
-                    if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { self.note_const_view(vid, ty, &mut ls); }
+                    if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { sc.set_var_ty(vid, ty); self.note_const_view(vid, ty, &mut ls); }
                 }
             }
             let mut edges = LoopEdges { in_index: !sc.index_roots.is_empty(), ..Default::default() };
@@ -188,7 +192,8 @@ impl Checker<'_> {
                 if edges.has_brk { self.run_cleanups_to(arena, depth, sum, sc, &mut edges.brk, &mut lfe); }
                 sc.cleanups.pop();
             }
-            if edges.has_brk { brk.union_from(&edges.brk); }
+            if edges.has_cont { self.check_loop_escapes(arena, lp.sid, &edges.cont, sum, sc, myl); }
+            if edges.has_brk { self.check_loop_escapes(arena, lp.sid, &edges.brk, sum, sc, myl); brk.union_from(&edges.brk); }
             sc.scopes.pop();
             sc.match_owners.truncate(mark);
             if !edges.has_cont { converged = true; break; }
@@ -196,11 +201,29 @@ impl Checker<'_> {
             cur.union_from(&edges.cont);
             if cur == before && (iter != 0 || proof == sc.auto.proof_uses) { converged = true; break; }
         }
+        sc.auto.cloop = ploop;
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = post.unwrap_or(cur);
         st.union_from(&brk);
         if !converged { sc.saturate_state(st); }
         (st.raii, st.deferred) = (raii, deferred);
+    }
+
+    fn check_loop_escapes(&mut self, arena: &Arena, sid: StmtId, st: &State, sum: &SafetySummaries, sc: &mut SCtx, myl: u32) {
+        if sc.in_trust || sc.fn_has_mem || st.borrows.is_empty() { return; }
+        let span = arena.get_stmt(sid).1;
+        for (&v, owners) in &st.borrows {
+            if sc.auto.born.get(v as usize).copied().unwrap_or(0) >= myl || v >= sc.vid_name.len() as VarId { continue; }
+            for &o in owners {
+                if o & (SLICE_PARAM | ROW_TABLE) != 0 || super::globals::is_global_owner(o) { continue; }
+                if sc.auto.born.get(o as usize).copied().unwrap_or(0) < myl { continue; }
+                let ty = sc.var_ty(o);
+                if ty != NO_TY && sum.is_owning_ty(&self.types, ty) { continue; }
+                let msg = format!("reference to loop-scoped variable '{}' cannot escape loop", sc.name_of(o));
+                self.emit_e122(sc, span, msg);
+                return;
+            }
+        }
     }
 }
 

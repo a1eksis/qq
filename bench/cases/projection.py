@@ -412,7 +412,7 @@ make() Row:
     _check("pointer_argument", "f(p **uint) *uint: *p"),
     _check("str_argument", "f(p *str) str: *p"),
     # A saved view needs backing storage through its last use, including every branch.
-    *[_check("temp_" + name, "import std/str\nsample(a,b bool) uint uses alloc:\n " + bind + "\n s.len",
+    *[_check("temp_" + name, "import std/str\nfailer() str!err: fail err\nsample(a,b bool) uint uses alloc:\n " + bind + "\n s.len",
              "err:E122", must_contain=("bind the owner first",))
       for name, bind in (
           ("typed", f"s str={_TEMP_VIEW}"),
@@ -420,7 +420,15 @@ make() Row:
           ("reslice", f"s={_TEMP_VIEW}[..]"),
           ("branch", f's=if a: {_TEMP_VIEW} else: "ok"'),
           ("nested", 's=if a { match b { true: "ok", false: ' + _TEMP_VIEW + ' } } else: "ok"'),
+          ("coalesce", f'opt ?str=none\n s=opt ?? {_TEMP_VIEW}'),
+          ("catch", f's=failer() !err: {_TEMP_VIEW}'),
       )],
+    _check("temp_qq_assign", """import std/str
+sample() uint uses alloc:
+ s ?str=none
+ s ??= str.repeat("a",32).as_str()
+ if s as t: return t.len
+ 0""", "err:E122", must_contain=("bind the owner first",)),
     _check("temp_bound", """import std/str
 width(s str) uint: s.len
 sample() uint uses alloc:
@@ -496,4 +504,53 @@ main() uses alloc panic:
  assert(b.ids[2]==20 && b.ids[3]==30 && b.seq==30)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    Case(
+        "projection_method_storage_temp", "temporal", "run", "pass",
+        """import std/str; import std/vec
+struct Maker: seed uint
+Maker.nums(n uint) vec.Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ for i..n: v.push(seed+i)
+ v
+Maker.words(n uint) vec.Vec<str> uses alloc:
+ v=vec.new<str>()
+ for i..n: v.push("ok")
+ v
+Maker.build(n uint) str.Buf uses alloc:
+ b=str.buf_new()
+ for i..n: b.push("a")
+ b
+main() uses alloc panic:
+ m=Maker{10}
+ assert(m.nums(4).len==4 && m.nums(4)[2]==12)
+ assert(m.words(3).len==3)
+ assert(m.build(5).as_str()=="aaaaa")
+ b=str.buf_new()
+ b.push_buf(&str.repeat("x",8))
+ b.push_buf(&m.build(3))
+ assert(b.as_str()=="xxxxxxxxaaa")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    _check("method_storage_warning", """import std/str; import std/vec
+struct Maker: seed uint
+Maker.nums(n uint) vec.Vec<uint> uses alloc:
+ v=vec.new<uint>()
+ for i..n: v.push(seed+i)
+ v
+Maker.words(n uint) vec.Vec<str> uses alloc:
+ v=vec.new<str>()
+ for i..n: v.push("ok")
+ v
+Maker.build(n uint) str.Buf uses alloc:
+ b=str.buf_new()
+ for i..n: b.push("a")
+ b
+sample() uint uses alloc:
+ m=Maker{10}
+ b=str.buf_new()
+ b.push_buf(&str.repeat("x",8))
+ b.push_buf(&m.build(3))
+ eq=if m.build(5).as_str()=="aaaaa": 1 else: 0
+ m.nums(4).len+m.nums(4)[2]+m.words(3).len+m.build(5).len+eq+b.len""",
+           check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b"),
 ]

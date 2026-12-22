@@ -458,11 +458,13 @@ _view_match(sc *SCtx, s, n uint) uses alloc mem io:
 // Only a stored view outlives the statement. Reading through it immediately is fine.
 check_temp_view(sc *SCtx, id uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || id == NO: return
- sm = sc.sm; ty = sm.einfo[id].ty
+ sm = sc.sm; ty = sm.unwrap_opts(sm.einfo[id].ty)
  if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
  ctx = sm.ctx; ex = ctx.exprs[_projection_root(ctx, id, true)]; base = NO
  if ex.kind == EK_IF { _view_if(sc, ex.a); return }
  if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c); return }
+ if ex.kind == EK_COALESCE { check_temp_view(sc, ex.a); check_temp_view(sc, ex.b); return }
+ if ex.kind == EK_CATCH { check_temp_view(sc, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _view_tail(sc, ca.b_s, ca.b_n) }; return }
  if ex.kind == EK_CALL:
   ce = sm.einfo[ex.a]
   if ce.rk != RK_METHOD || ce.r2 != 0: return

@@ -219,7 +219,7 @@ impl Checker<'_> {
         let f = &self.fns[func.0 as usize];
         if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
             || !self.receiver_stores_static(arena, sum, func, call)
-            || !self.fresh_base(arena, recv, self.scalar_storage(recv)) {
+            || !self.fresh_base_with(arena, recv, self.scalar_storage(recv), sum) {
             return false;
         }
         if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {

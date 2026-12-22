@@ -12,11 +12,12 @@ mix_seed(s str) uint: trust { (s.ptr as uint)^((&s) as uint)^(s.len*0x517c_c1b7_
 
 /// Open-addressing string-to-uint map (stores borrowed `str` keys + cached 64-bit hashes).
 struct StrMap:
- ctrl,ents *uint
+ ctrl *uint
+ ents *map_iter.StrSlot
  len,cap,fill,seed,k1 uint
  keyed bool
 /// Creates an empty `StrMap` with default wyhash seeding.
-str_new() StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *uint seed=WY_SEED k1=WY_K1} }
+str_new() StrMap: trust { StrMap{ctrl=0 as *uint ents=0 as *map_iter.StrSlot seed=WY_SEED k1=WY_K1} }
 /// Alias for `str_new()`. Creates an empty `StrMap`.
 str_map() StrMap: str_new()
 /// Creates an empty `StrMap` using keyed SipHash-1-3 with `(k0, k1)`.
@@ -29,7 +30,7 @@ str_with_cap(cap uint) StrMap uses alloc { m=str_new(); m.reserve(cap); m }
 StrMap._grow(nc uint) uses alloc mem:
  if nc<16||nc>MAX_CAP: oom()
  raw=alloc(nc*33); memzero(raw,nc)
- nctrl=raw as *uint; ne=(raw+nc) as *uint; gmask=(nc>>3)-1; oc=ctrl; oe=ents; ocap=cap; ng=ocap>>3
+ nctrl=raw as *uint; ne=(raw+nc) as *uint; gmask=(nc>>3)-1; oc=ctrl; oe=ents as *uint; ocap=cap; ng=ocap>>3
  for gi..ng:
   w=oc[gi]; lm=w&SWAR_HIGH
   while lm!=0:
@@ -39,7 +40,7 @@ StrMap._grow(nc uint) uses alloc mem:
    ns=8-(clz(cw)>>3); nctrl[g]=cw|(((w>>(os<<3))&0xff)<<(ns<<3))
    nb=((g<<3)+ns)<<2; ne[nb]=kp; ne[nb+1]=kl; ne[nb+2]=v; ne[nb+3]=h
  if ocap>0: free(oc as *byte)
- ctrl=nctrl; ents=ne; cap=nc; fill=len
+ ctrl=nctrl; ents=ne as *map_iter.StrSlot; cap=nc; fill=len
 
 /// Minimum number of additional keys that fit without rehashing.
 StrMap.spare() uint: cap-(cap>>3)-fill
@@ -52,10 +53,12 @@ StrMap._rehash() uses alloc mem:
  if cap==0: _grow(16)
  elif len==0 { memzero(ctrl as *byte,cap); fill=0 }
  else: _grow(if len*2<cap: cap else: cap*2)
-StrMap._slot(kp const *byte,kl uint) uint uses alloc mem:
+StrMap._slot(key str) uint uses alloc mem:
+ // Keep the str descriptor typed at the store so safety summaries retain its owner.
+ kp=key.ptr; kl=key.len
  if fill>=cap-(cap>>3): _rehash()
  h=if keyed: sip13_raw(seed,k1,kp,kl) else: hash_bytes(kp,kl,seed)
- gmask=(cap>>3)-1; c=ctrl; e=ents; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
+ gmask=(cap>>3)-1; c=ctrl; e=ents as *uint; tag=0x80|(h>>57); tpat=tag*SWAR_ONES; g=h&gmask; ft=U64_MAX
  while true:
   w=c[g]; em=swar_eq(w,tpat)
   while em!=0:
@@ -65,16 +68,17 @@ StrMap._slot(kp const *byte,kl uint) uint uses alloc mem:
   em=swar_empty(w)
   if em!=0:
    idx=if ft!=U64_MAX: reuse_tomb(c,ft,tag) else { sh=ctz(em)&56; c[g]=w|(tag<<sh); fill++; (g<<3)+(sh>>3) }
-   nb=idx<<2; e[nb]=kp as uint; e[nb+1]=kl; e[nb+3]=h; len++; return (idx<<1)|1
+   nb=idx<<2; ents[idx].key=key; e[nb+3]=h; len++; return (idx<<1)|1
   if ft==U64_MAX&&((~w)&SWAR_HIGH)!=0: ft=g
   g=(g+1)&gmask
-/// Inserts or updates `key` with `val`. Keep the borrowed key bytes alive.
+/// Inserts or updates `key` with `val`, retaining the key's owner lifetime.
+/// Keep borrowed key bytes alive and unchanged while the map or derived key views are used.
 StrMap.set(key str,val uint) uses alloc:
  trust:
   kp=key.ptr; kl=key.len; cp=cap
-  if fill>=cp-(cp>>3)||keyed||kl<8||kl>16 { r=_slot(kp,kl); ents[((r>>1)<<2)+2]=val; return }
+  if fill>=cp-(cp>>3)||keyed||kl<8||kl>16 { r=_slot(key); (ents as *uint)[((r>>1)<<2)+2]=val; return }
   ha=u64_le(kp,0)^seed^kl; hb=u64_le(kp,kl-8)^WY_K1; hl=ha*hb; h=umulh(ha,hb)^hl
-  gmask=(cp>>3)-1; c=ctrl; e=ents; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
+  gmask=(cp>>3)-1; c=ctrl; e=ents as *uint; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=c[g]; em=swar_eq(w,tpat)
    while em!=0:
@@ -82,16 +86,16 @@ StrMap.set(key str,val uint) uses alloc:
     if ep[3]==h&&ep[1]==kl { ap=ep[0] as const *byte; if ap==kp||(u64_le(ap,0)==u64_le(kp,0)&&u64_le(ap,kl-8)==u64_le(kp,kl-8)) { ep[2]=val; return } }
     em&=em-1
    em=swar_empty(w)
-   if em!=0 { sh=ctz(em)&56; c[g]=w|((tpat&0xff)<<sh); nb=(g<<5)|(sh>>1); ku=kp as uint; e[nb]=ku; e[nb+1]=kl; e[nb+2]=val; e[nb+3]=h; fill++; len++; return }
+   if em!=0 { sh=ctz(em)&56; c[g]=w|((tpat&0xff)<<sh); nb=(g<<5)|(sh>>1); ents[nb>>2].key=key; e[nb+2]=val; e[nb+3]=h; fill++; len++; return }
    if ((~w)&SWAR_HIGH)!=0: break
    g=(g+1)&gmask
-  r=_slot(kp,kl); ents[((r>>1)<<2)+2]=val
+  r=_slot(key); (ents as *uint)[((r>>1)<<2)+2]=val
 /// Adds `delta` to `key`'s value (inserting `delta` if absent) and returns the new value.
 StrMap.inc(key str,delta uint) uint uses alloc:
- trust { r=_slot(key.ptr,key.len); nb=(r>>1)<<2; nv=if (r&1)!=0: delta else: ents[nb+2]+delta; ents[nb+2]=nv; nv }
+ trust { r=_slot(key); nb=(r>>1)<<2; nv=if (r&1)!=0: delta else: (ents as *uint)[nb+2]+delta; (ents as *uint)[nb+2]=nv; nv }
 StrMap._get_slow(kp const *byte,kl uint) ?uint uses mem:
  h=if keyed: sip13_raw(seed,k1,kp,kl) elif kl>16 { h1=seed^kl; h2=seed^WY_K1; i=0; while kl-i>16 { h1=(h1^u64_le(kp,i))*WY_M1; h2=(h2^u64_le(kp,i+8))*WY_M2; i+=16 }; wymix((h1^u64_le(kp,kl-16))^WY_M1,(h2^u64_le(kp,kl-8))^WY_M2) } elif kl>=8: wymix(u64_le(kp,0)^seed^kl,u64_le(kp,kl-8)^WY_K1) elif kl>=4: wymix((seed^kl)^((u32_le(kp,0)<<32)|u32_le(kp,kl-4)),WY_M1) elif kl>0: wymix((seed^kl)^(((kp[0] as uint)<<16)|((kp[kl>>1] as uint)<<8)|(kp[kl-1] as uint)),WY_M1) else: wymix(seed,WY_M1)
- gmask=(cap>>3)-1; c=ctrl; e=ents; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
+ gmask=(cap>>3)-1; c=ctrl; e=ents as *uint; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
  while true:
   w=c[g]; em=swar_eq(w,tpat)
   while em!=0:
@@ -111,7 +115,7 @@ StrMap.get(key str) ?uint:
   kp=key.ptr; kl=key.len
   if keyed||kl<8||kl>16: return _get_slow(kp,kl)
   ha=u64_le(kp,0)^seed^kl; hb=u64_le(kp,kl-8)^WY_K1; hl=ha*hb; h=umulh(ha,hb)^hl
-  gmask=(cap>>3)-1; c=ctrl; e=ents; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
+  gmask=(cap>>3)-1; c=ctrl; e=ents as *uint; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=c[g]; em=swar_eq(w,tpat)
    while em!=0:
@@ -123,12 +127,13 @@ StrMap.get(key str) ?uint:
 /// Returns `true` if `key` is present in the map.
 StrMap.has(key str) bool: get(key)!=none
 /// Removes `key` if present and returns whether an entry was removed.
+/// Removal does not retire the map's statically retained key lifetimes.
 StrMap.remove(key str) bool:
  if len==0: return false
  trust:
   kp=key.ptr; kl=key.len
   h=if keyed: sip13_raw(seed,k1,kp,kl) else: hash_bytes(kp,kl,seed)
-  gmask=(cap>>3)-1; c=ctrl; e=ents; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
+  gmask=(cap>>3)-1; c=ctrl; e=ents as *uint; tpat=(0x80|(h>>57))*SWAR_ONES; g=h&gmask
   while true:
    w=c[g]; em=swar_eq(w,tpat)
    while em!=0:
@@ -145,18 +150,19 @@ StrMap.clone() StrMap uses alloc:
  if cap==0: return StrMap{ctrl=ctrl ents=ents seed=seed k1=k1 keyed=keyed}
  trust:
   raw=alloc(cap*33); memcpy(raw,ctrl as const *byte,cap*33)
-  StrMap{ctrl=raw as *uint ents=(raw+cap) as *uint len=len cap=cap fill=fill seed=seed k1=k1 keyed=keyed}
+  StrMap{ctrl=raw as *uint ents=(raw+cap) as *map_iter.StrSlot len=len cap=cap fill=fill seed=seed k1=k1 keyed=keyed}
 /// Returns a zero-alloc iterator yielding `(key, val)` pairs.
 StrMap.iter() map_iter.StrMapIter: trust { map_iter.StrMapIter{ctrl=ctrl as const *uint ents=ents as const *uint ng=cap>>3} }
-/// Collects all `(key, val)` pairs into a `Vec<(str, uint)>`.
+/// Collects all `(key, val)` pairs into a `Vec<(str, uint)>` with borrowed key views.
+/// The vector owns its entry storage; key bytes still belong to the original key owners.
 StrMap.entries() Vec<(str,uint)> uses alloc:
  out=vec.with_cap<(str,uint)>(len); it=iter()
  while it.next() as p: out.push(p)
  out
-/// Removes all entries while retaining allocated capacity.
+/// Removes all entries while retaining allocated capacity and static key lifetimes.
 StrMap.clear(): if cap>0 { trust { memzero(ctrl as *byte,cap) }; len=0; fill=0 }
 /// Frees table storage and resets the map to empty.
-StrMap.close() uses alloc: if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; ents=0 as *uint }; cap=0; len=0; fill=0 }
+StrMap.close() uses alloc: if cap>0 { trust { free(ctrl as *byte); ctrl=0 as *uint; ents=0 as *map_iter.StrSlot }; cap=0; len=0; fill=0 }
 
 /// Open-addressing uint-to-uint map.
 struct U64Map:

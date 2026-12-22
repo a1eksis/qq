@@ -3,12 +3,15 @@ import ast.*; import tys.*
 
 const USAGE="usage: qq cost [--fn Name] [--json] [files...]"
 
+_labels(sp *pool.Pool,ctx const *Ctx) map.StrMap uses alloc:
+ labels=map.str_new()
+ for d in ctx.decls:
+  if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
+   labels.set(sp.dup(d.name),labels.has(d.name) as uint)
+ labels
+
 _types(sm *Sema, start, n uint, out *Buf,labels *map.StrMap):
  if n == 0: return
- if labels.len==0:
-  for d in sm.ctx.decls:
-   if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
-    labels.set(d.name,labels.has(d.name) as uint)
  out.push_byte('<')
  for j..n:
   if j > 0: out.push_byte(',')
@@ -45,7 +48,8 @@ resolve(sm *Sema,query str) (uint,uint,str) uses alloc mem:
  defer sm.ctx.sp.rewind(mark)
  id=NO
  label=str.buf_new()
- labels=map.str_new()
+ use names=pool.pool_new()
+ labels=_labels(&names,sm.ctx)
  for i..sm.fns.len:
   if !sm.fns[i].is_mono || sm.fns[i].decl==0: continue
   f=sm.fns[i]
@@ -107,7 +111,8 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
  mark=ctx.sp.mark()
  defer ctx.sp.rewind(mark)
  use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
- labels=map.str_new()
+ use names=pool.pool_new()
+ labels=_labels(&names,ctx)
  use label = str.buf_new()
  if json: out.push("{\"ok\":true,\"functions\":[")
  first = true

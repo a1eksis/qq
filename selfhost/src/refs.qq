@@ -155,14 +155,14 @@ _setup_imps(w *RW, mi uint, wsp *Pool) uses alloc:
     if it.name == w.q_name && (w.q_qual.len == 0 || (!w.q_is_type && st == w.q_qual)): _add_hit(w, m.file, it.line, it.col)
 
 // Match the separate namespaces used for T.size, NAME.len and bare N.
-_bare_names(w *RW,m Mod,receivers *map.StrMap) bool uses alloc:
+_bare_names(w *RW,m Mod,receivers *map.StrMap,wsp *Pool) bool uses alloc:
  w.bare_len=w.q_qual.len==0||w.bare_mod_ok
  w.bare_const=w.bare_len
  if !w.bare_mod_ok: return w.bare_len
  receivers.clear(); ty=true
  for i..m.decl_n:
   d=&w.ctx.decls[m.decl_s+i]
-  if (d.kind in DK_STRUCT,DK_ENUM) && _has_tp(w,d.a,d.b): receivers.set(d.name,1)
+  if (d.kind in DK_STRUCT,DK_ENUM) && _has_tp(w,d.a,d.b): receivers.set(wsp.dup(d.name),1)
   if m.name==w.q_qual || d.name!=w.q_name: continue
   if d.kind==DK_IFACE || ((d.kind in DK_STRUCT,DK_ENUM) && d.b==0): ty=false
   if d.kind in DK_GLOBAL,DK_CONST:
@@ -195,8 +195,6 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
  qm = ""; qq = ""; qn = ""; sym.parse_query(query, &qm, &qq, &qn)
  mods = map.str_new(); aliases = map.str_new(); scope = sym.ref_scope(ctx)
  avals = vec.new<str>(); cals = vec.new<CalRef>()
- w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases scope=&scope avals=&avals =hits cals=&cals}
- if w.q_is_type: for i,m in ctx.mods: w.mods.set(m.name,i)
  // Parser.def_uint creates implicit types, and dotted patterns may include spaces.
  literal=qn!="uint" && !str.contains(qn,".")
  // Visiting matching modules in path order keeps the resulting hit list nearly sorted.
@@ -207,12 +205,14 @@ collect_refs(wsp *Pool, ctx const *Ctx, query str, hits *Vec<RefHit>) uses alloc
   if src.len>0 && !sym.has_name(src,qn): continue
   visit.push(mi)
  visit.sort_by(|a,b| str.cmp(_mod_path(ctx,*a), _mod_path(ctx,*b)))
+ if is_upper(qq): for i,m in ctx.mods: mods.set(wsp.dup(m.name),i)
+ w=RW{=ctx q_mod=qm q_qual=qq q_name=qn q_is_type=is_upper(qq) mods=&mods aliases=&aliases scope=&scope avals=&avals =hits cals=&cals}
  receivers=map.str_new()
  for mi in visit:
   m=ctx.mods[mi]
   src=if literal && m.file<ctx.files.len: ctx.files[m.file].src else: ""
   w.cur_mod = m.name; w.cur_fi = m.file; w.encl = "top"; _setup_imps(&w, mi, wsp)
-  ty=_bare_names(&w,m,&receivers)
+  ty=_bare_names(&w,m,&receivers,wsp)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]; k = dl.kind; w.cur_fi = dl.file
    if src.len>0:
@@ -268,13 +268,13 @@ _render_refs(ctx const *Ctx, hits const *Vec<RefHit>, limit, budget uint, as_jso
 
 _set_uniq(mp *map.StrMap, k str, v uint) uses alloc { if _ = mp.get(k): mp.set(k, NO) else: mp.set(k, v) }
 
-_collect_callees(wsp *Pool, ctx *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
+_collect_callees(wsp *Pool, ctx const *Ctx, found const *Vec<sym.DeclId>, out *Vec<str>) uses alloc:
  mods = map.str_new(); qmap = map.str_new(); bmap = map.str_new(); mmap = map.str_new()
  slots=vec.new<sym.DeclId>()
  aliases = map.str_new(); scope = sym.ref_scope(ctx); avals = vec.new<str>()
  hits = vec.new<RefHit>(); cals = vec.new<CalRef>(); seen = map.str_new(); sb = str.buf_with_cap(128)
+ for i,m in ctx.mods: mods.set(wsp.dup(m.name),i)
  w=RW{=ctx mode=1 mods=&mods aliases=&aliases scope=&scope avals=&avals hits=&hits cals=&cals}
- for i,m in ctx.mods: w.mods.set(m.name,i)
  for id in found:
   mi=id.mi; gidx=id.di; dl=ctx.decls[gidx]
   if dl.kind!=DK_FN: continue

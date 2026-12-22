@@ -387,12 +387,14 @@ impl Checker<'_> {
                     || !through.is_empty() && matches!(self.types.get(pt), Ty::Ptr { inner, .. } if self.is_writable_field(*inner));
                 if let Some((rv, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
                     if rv_esc { self.taint_escape_arg(arena, pl, span, sum, sc, st); }
-                    self.retain_through(arena, id, (pl, pvid, &through), (rv, &arg_owns[args.len()], None), sum, sc, st);
-                    if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[rv.0 as usize])), &arg_owns[args.len()], sum, sc, st); }
+                    let own = sum.stored_owners(func, pi + 1, 0, &arg_owns[args.len()]);
+                    self.retain_through(arena, id, (pl, pvid, &through), (rv, &own, None), sum, sc, st);
+                    if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[rv.0 as usize])), &own, sum, sc, st); }
                 }
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
+                        let own = sum.stored_owners(func, pi + 1, pj + 1, &arg_owns[j]);
                         if e && !(self.view_setter(arena, func, pi, pj, false)
                             && self.view_store(arena, sum, st, sc, a.value, args[j].value)) {
                             self.taint_escape_arg(arena, pl, span, sum, sc, st);
@@ -406,20 +408,22 @@ impl Checker<'_> {
                         {
                             sc.lookup(name).filter(|v| st.borrows.get(v).is_none_or(|os| !os.contains(v)))
                         } else { None };
-                        self.retain_through(arena, id, (pl, pvid, &through), (src, &arg_owns[j], skip), sum, sc, st);
-                        if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[src.0 as usize])), &arg_owns[j], sum, sc, st); }
+                        self.retain_through(arena, id, (pl, pvid, &through), (src, &own, skip), sum, sc, st);
+                        if wrap_pl { self.retain_wrapper_at(arena, (pl, address_ty.is_some_and(|t| t != self.expr_ty[src.0 as usize])), &own, sum, sc, st); }
                     }
                 }
             } else if self.is_wrapper_target(pt) {
                 if let Some((_, rv_esc)) = recv && sum.stores_into(func, pi + 1, 0) {
                     if rv_esc { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
-                    self.retain_wrapper(arena, a.value, &arg_owns[args.len()], sum, sc, st);
+                    let own = sum.stored_owners(func, pi + 1, 0, &arg_owns[args.len()]);
+                    self.retain_wrapper(arena, a.value, &own, sum, sc, st);
                 }
                 for (j, &e) in arg_escs.iter().enumerate() {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
+                        let own = sum.stored_owners(func, pi + 1, pj + 1, &arg_owns[j]);
                         if e { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
-                        self.retain_wrapper(arena, a.value, &arg_owns[j], sum, sc, st);
+                        self.retain_wrapper(arena, a.value, &own, sum, sc, st);
                     }
                 }
             }

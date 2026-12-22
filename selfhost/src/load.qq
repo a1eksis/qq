@@ -20,8 +20,7 @@ struct ImpRes: st uint, item QMod
 struct Binding: slot uint, path str
 struct AccRes: st uint, canon str
 struct ScopeCfg: dirs,roots const *Vec<str>, win bool
-struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap, opened *load_overlay.Index
-Scope.close() uses alloc: err.close()
+struct Scope: err *Buf, dc *DirCache, ps *PkgState, seen *map.StrMap, opened *load_overlay.Index
 
 _empty_qm() QMod: QMod{pkg_idx=NO}
 _res_none() ImpRes: ImpRes{st=_ST_NONE item=_empty_qm()}
@@ -56,7 +55,10 @@ _has_dir(dirs const *Vec<str>, d str) bool:
 discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const *Manifest=none) Manifest uses alloc mem io:
  dir = sp.dup(start)
  while stop.len==0 || dir!=stop:
-  if mf=fresh { if mf.found && dir==mf.root: return *mf }
+  if mf=fresh:
+   if mf.found && dir==mf.root:
+    // Reused manifests have the same pool lifetime as newly parsed ones.
+    return Manifest{found=true err=sp.dup(mf.err) root=sp.dup(mf.root) entry=sp.dup(mf.entry) src_dir=sp.dup(mf.src_dir) std_dir=sp.dup(mf.std_dir)}
   cand = join_raw(sp, dir, "qq.toml")
   k = fs.path_kind(cand)
   if k == fs.PK_LINK: return Manifest{err=join2(sp,"qqc: symlinked manifest rejected: ", cand)}
@@ -339,18 +341,17 @@ _resolve_ref(sp *Pool, cfg ScopeCfg, sdir, sdir_c str, sc *Scope, cur QMod, cdir
  _res_none()
 
 // A cached plan must remember missing peers as files can appear later.
-_check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer_refs.Start) uses alloc mem io:
- active=false
+_missing_fields(sp *Pool, cfg ScopeCfg, sc *Scope, ra const *query_cache.RefAcc) Vec<str> uses alloc mem io:
+ missing=vec.new<str>()
  no_lock = ra.fm && !_pkg_has_lock(sc.ps) && sc.ps.err.len==0
+ if !no_lock: return missing
  for i..ra.out.len:
   r=ra.out[i]
   if (ra.rmap.get(r) ?? 0)<=ra.gen+1: continue
-  if no_lock:
-   found=false
-   for dir in *cfg.dirs { if _dc_has_qq(sc.dc,dir,r)>0 { found=true; break } }
-   if !found { ra.rmap.set(r,ra.gen); ra.miss.set(r,1); continue }
-  active=true
- if active: peer_refs.prune(ra,m,first)
+  found=false
+  for dir in *cfg.dirs { if _dc_has_qq(sc.dc,dir,r)>0 { found=true; break } }
+  if !found: missing.push(sp.dup(r))
+ missing
 
 struct Edit: path,before,after Buf
 Edit.close() uses alloc { path.close(); before.close(); after.close() }
@@ -393,7 +394,8 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
  tail=query_cache.Tail{copy=pool_new()}
  cfg = ScopeCfg{dirs=&dirs roots=&user_roots =win}
  opened=load_overlay.index(docs,peers!=none)
- sc = Scope{dc=&dc ps=&ps seen=&seen_p opened=&opened}
+ scope_err=str.buf_new()
+ sc = Scope{err=&scope_err dc=&dc ps=&ps seen=&seen_p opened=&opened}
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
   np0 = source_path.input(&lsp,f,win)
@@ -405,10 +407,11 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
  qi = 0
  while qi < q.len && ok:
   cur = q[qi]; qi++; np = cur.path
-  if sc.seen.has(np): continue
+  if seen_p.has(np): continue
   canon = cur.canon
-  if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
-  sc.seen.set(np,count); sc.seen.set(canon,count)
+  if prev=seen_p.get(canon) { seen_p.set(np,prev); continue }
+  seen_p.set(np,count); seen_p.set(canon,count)
+  sc=Scope{err=&scope_err dc=&dc ps=&ps seen=&seen_p opened=&opened}
   // An SDK module reached through a project path still resolves its own dependencies in the SDK.
   if !cur.in_std && cur.pkg_idx == NO: cur.in_std = path_within(canon, sdir_c)
   logical = if win: source_path.logical(&lsp,np,true) else: np
@@ -466,7 +469,12 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    refs.clear()
    ra = query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs gen=(mid+1)<<32 fm=fast_miss&&!plan.keep&&!opened.active}
    query_cache.collect(&ra,m,pe,first.stmts,first.pats)
-   if ctx.errs==0: _check_fields(cfg,&sc,&ra,m,first)
+   if ctx.errs==0:
+    missing=_missing_fields(&lsp,cfg,&sc,&ra)
+    gen=(mid+1)<<32
+    for key in missing { rmap.set(key,gen); miss.set(key,1) }
+    prune=query_cache.RefAcc{=ctx seen=&seen_n rmap=&rmap miss=&miss out=&refs =gen}
+    peer_refs.prune(&prune,m,first)
   if !replay && plan.keep && ctx.errs==0: plan.record(ctx,pm,&refs)
   rs = if replay { e=plan.edges[mid]; plan.names[e.first..e.first+e.n] } else: refs.as_slice()
   for r in rs:
@@ -474,14 +482,14 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    rr = _resolve_ref(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, r)
    if rr.st == _ST_ERR { ok = false; break }
    if rr.st == _ST_OK { if rr.item.path.len > 0: q.push(rr.item) }
-   elif fast_miss: miss.set(r, 1)
+   elif fast_miss: miss.set(lsp.dup(r), 1)
  if tail.end>ctx.mods.len: query_cache.trim_files(ctx,ctx.mods.len)
- if sc.err.len>0: ok=load_error(ctx,sc.err.as_str())
+ if scope_err.len>0: ok=load_error(ctx,scope_err.as_str())
  if ok && count<plan.edges.len: plan.rewind(ctx,count)
  // Bind the selected file, including aliases, after assigning module IDs in queue order.
  if ok:
   for b in bindings:
-   target=sc.seen.get(b.path) ?? NO
+   target=seen_p.get(b.path) ?? NO
    if ctx.imports[b.slot].target!=target { ctx.imports[b.slot].target=target; plan.changed=true }
  if ok && (ctx.errs==0 || docs.len>0): source_path.assign_origins(ctx,&lsp,&q,&seen_p,tstd_c,plan)
  if docs.len>0 && ps.declared: pkg_resolve.editor_roots(ctx,&ps)

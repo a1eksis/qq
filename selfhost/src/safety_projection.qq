@@ -355,8 +355,9 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
     wrap_pl=targets.len>0
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
-    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival)
-    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
+    own=safety_index.stored_owners(sc,fid,pi+1,0,om+eival)
+    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,own)
+    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,own,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
@@ -373,18 +374,21 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
         skip=base.r1
         for e in st.borrows:
          if e.src==skip && e.own==skip { skip=NO; break }
-      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip)
-      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty)
+      own=safety_index.stored_owners(sc,fid,pi+1,pj+1,om+j)
+      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,own,skip)
+      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,own,address_ty!=NO && address_ty!=sm.einfo[src].ty)
   elif safety_pointee.is_wrapper_target(sm, pty):
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-    safety_pointee.retain_wrapper(sc,st,arg,om+eival)
+    own=safety_index.stored_owners(sc,fid,pi+1,0,om+eival)
+    safety_pointee.retain_wrapper(sc,st,arg,own)
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
      if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-     safety_pointee.retain_wrapper(sc,st,arg,om+j)
+     own=safety_index.stored_owners(sc,fid,pi+1,pj+1,om+j)
+     safety_pointee.retain_wrapper(sc,st,arg,own)
 
 check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return

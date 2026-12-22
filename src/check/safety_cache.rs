@@ -151,6 +151,9 @@ impl Checker<'_> {
         let closure_cap_flows = if conv_f {
             self.compute_closure_cap_flows(arena, &owning, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
         } else { FxMap::default() };
+        let arena_only = st_ma.iter().zip(&st_m).map(|(a, b)| {
+            a.iter().enumerate().map(|(d, &bits)| if conv_f { bits & !b.get(d).copied().unwrap_or(0) } else { 0 }).collect::<Box<[_]>>()
+        }).collect();
         if !conv_f {
             for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
             ret_a.fill(0);
@@ -170,7 +173,7 @@ impl Checker<'_> {
         let mut sum = SafetySummaries {
             indirect_close,
             owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
-            fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
+            fn_stores_arg: st_m, fn_stores_arena_only: arena_only, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
         };
         if conv_f {

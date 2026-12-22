@@ -1,0 +1,26 @@
+import std/http
+import std/str
+
+bad_host(h str) uses alloc io net:
+ raw=f"GET / HTTP/1.1\r\nHost: {h}\r\n\r\n"
+ bad=false
+ _=http.parse_req_buf(raw,100) !badhttp { bad=true; http.Req{} }
+ assert(bad)
+ hdr=f"Host: {h}\r\n"
+ bad=false
+ _=http.request_ordered("GET","127.0.0.1",1,"/",hdr.as_str(),"",100,100) !badhttp { bad=true; http.Resp{} } !net { http.Resp{} }
+ assert(bad)
+ // Cover the small request fast path and the allocated request builder.
+ for body in ["","x"]:
+  bad=false
+  _=http.request_timeout("GET",h,1,"/","",body,100,100) !badhttp { bad=true; http.Resp{} } !net { http.Resp{} }
+  assert(bad)
+
+test "HTTP rejects malformed Host inbound and on both outbound paths":
+ for h in ["evil.com@trusted.com","a/b","[bad","a\\b","host#frag","host?q","host:abc","[::1]x"]: bad_host(h)?
+
+test "HTTP preserves empty Host and valid authority values":
+ for h in ["","example.com:80","[::1]:8080","[v1.a:b]","a%41.example"]:
+  raw=f"GET / HTTP/1.1\r\nHost: {h}\r\n\r\n"
+  r=http.parse_req_buf(raw,100)?
+  assert((r.header("Host") ?? "missing")==h)

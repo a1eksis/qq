@@ -1,0 +1,37 @@
+/// HTTP Host grammar, shared by inbound fields and outbound request builders.
+import std/url
+
+/// Validates uri-host [ ":" port ], preserving the RFC's empty Host case.
+pkg valid(s str) bool:
+ if s.len==0: return true
+ i=0
+ if s[0]=='[':
+  i=1
+  while i<s.len&&s[i]!=']': i++
+  if i==s.len||!url.valid_ip_literal(s[1..i]): return false
+  i++
+ else:
+  while i<s.len&&s[i]!=':': i++
+  if !url.valid_reg_name(s[..i]): return false
+ if i==s.len: return true
+ if s[i]!=':': return false
+ i++
+ while i<s.len { if s[i]<'0'||s[i]>'9': return false; i++ }
+ true
+
+/// Connection hosts are separate from the port and may contain bare IPv6.
+pkg endpoint(s str) bool:
+ if s.len==0: return false
+ if s[0]=='[': return s.len>=3&&s[s.len-1]==']'&&url.valid_ip_literal(s[1..s.len-1])
+ if url.valid_reg_name(s): return true
+ // IPvFuture is only valid in brackets; an unbracketed literal must be IPv6.
+ for c in s: if c==':': return url.valid_ip_literal(s)&&s[0]!='v'&&s[0]!='V'
+ false
+
+test "Host authority grammar preserves valid RFC spellings":
+ for s in ["","example.com","example.com:80","example.com:","example.com:0","example.com:65536","[::1]","[::1]:8080","[2001:db8::ffff:192.0.2.128]","[v1.a:b]","a%41.example","a!$&'()*+,;=._~-"]:
+  assert(valid(s))
+ for s in ["evil.com@trusted.com","a/b","[bad","a\\b","host#frag","host?q","a b","[::1]x","::1","host:abc","host:1:2","[1:2]","[v.a]","[v1.]","[v1.a%41]","a%","a%4x"]:
+  assert(!valid(s))
+ assert(endpoint("::1")&&endpoint("[::1]")&&endpoint("example.com"))
+ assert(!endpoint("example.com:80")&&!endpoint("")&&!endpoint("a/b"))

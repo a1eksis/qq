@@ -1,0 +1,109 @@
+/// Preview1 byte I/O, integer printing and file metadata adapters.
+import ast.*;import tys.*;import wasm_enc.*;import wasm_gen.*
+
+// Synchronous WASI calls use 0..127. Formatting uses 128..191.
+_cell(b *Buf,addr,loc uint):
+ i32c_u(b,addr);lget(b,loc);mem_op(b,I32_ST,2,0)
+
+_load(b *Buf,addr uint):
+ i32c_u(b,addr);mem_op(b,I32_LD,2,0)
+
+_byte(b *Buf,addr,val uint):
+ i32c_u(b,addr);i64c(b,val);mem_op(b,I64_ST8,0,0)
+
+_iovec(b *Buf):
+ _cell(b,0,1);_cell(b,4,2)
+ i32c(b,8);i32c(b,0);mem_op(b,I32_ST,2,0)
+
+_call_io(b *Buf,g *WGen,imp uint):
+ lget(b,0);i32c(b,0);i32c(b,1);i32c(b,8)
+ call(b,g.wasi.ids[imp])
+
+/// Emit the write-all helper. Failed or stalled output traps.
+pkg emit_write_all(g *WGen,sec *Buf):
+ b=str.buf_with_cap(160)
+ b.push_byte(1);b.push_byte(1);b.push_byte(I32)
+ lget(&b,2);op(&b,I32_EQZ);op(&b,IF);op(&b,VOID);op(&b,RET);op(&b,END)
+ op(&b,LOOP);op(&b,VOID)
+ _iovec(&b);_call_io(&b,g,wasm_wasi.W_WRITE)
+ op(&b,IF);op(&b,VOID);op(&b,UNREACHABLE);op(&b,END)
+ _load(&b,8);ltee(&b,3);op(&b,I32_EQZ)
+ lget(&b,3);lget(&b,2);op(&b,I32_GT_U);op(&b,I32_OR)
+ op(&b,IF);op(&b,VOID);op(&b,UNREACHABLE);op(&b,END)
+ lget(&b,1);lget(&b,3);op(&b,I32_ADD);lset(&b,1)
+ lget(&b,2);lget(&b,3);op(&b,I32_SUB);ltee(&b,2);br_if(&b,0)
+ op(&b,END);op(&b,END);put_body(sec,&b);b.close()
+
+_print(g *WGen,b *Buf,signed bool):
+ b.push_byte(1);b.push_byte(2);b.push_byte(I32)
+ i32c(b,191);lset(b,1);_byte(b,191,10)
+ if signed:
+  lget(b,0);i64c(b,0);op(b,I64_LT_S);lset(b,2)
+  lget(b,2);op(b,IF);op(b,VOID)
+  i64c(b,0);lget(b,0);op(b,I64_SUB);lset(b,0);op(b,END)
+ op(b,LOOP);op(b,VOID)
+ lget(b,1);i32c(b,1);op(b,I32_SUB);ltee(b,1)
+ lget(b,0);i64c(b,10);op(b,I64_REM_U);i64c(b,48);op(b,I64_ADD)
+ mem_op(b,I64_ST8,0,0)
+ lget(b,0);i64c(b,10);op(b,I64_DIV_U);ltee(b,0)
+ op(b,I64_EQZ);op(b,I32_EQZ);br_if(b,0);op(b,END)
+ if signed:
+  lget(b,2);op(b,IF);op(b,VOID)
+  lget(b,1);i32c(b,1);op(b,I32_SUB);ltee(b,1)
+  i64c(b,45);mem_op(b,I64_ST8,0,0);op(b,END)
+ i32c(b,1);lget(b,1);i32c(b,192);lget(b,1);op(b,I32_SUB)
+ call(b,g.wasi.write_all)
+
+_puts(g *WGen,b *Buf,fd uint):
+ b.push_byte(0)
+ i32c_u(b,fd);lget(b,0);lget(b,1);call(b,g.wasi.write_all)
+ _byte(b,128,10)
+ i32c_u(b,fd);i32c(b,128);i32c(b,1);call(b,g.wasi.write_all)
+
+_io(g *WGen,b *Buf,rt uint):
+ b.push_byte(1);b.push_byte(1);b.push_byte(I32)
+ // Results are sign-extended by the qq ABI, so expose at most INT32_MAX.
+ lget(b,2);i32c(b,0x7fff_ffff);lget(b,2);i32c(b,0x7fff_ffff)
+ op(b,I32_LT_U);op(b,SELECT);lset(b,2)
+ _iovec(b);_call_io(b,g,if rt==RT_WRITE_FD: wasm_wasi.W_WRITE else: wasm_wasi.W_READ)
+ op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
+ _load(b,8);ltee(b,3);lget(b,2);op(b,I32_GT_U)
+ op(b,IF);op(b,I32);i32c(b,-1);op(b,ELSE);lget(b,3);op(b,END)
+
+_size(g *WGen,b *Buf):
+ b.push_byte(1);b.push_byte(1);b.push_byte(I64)
+ lget(b,0);i32c(b,16);call(b,g.wasi.ids[wasm_wasi.W_STAT])
+ op(b,IF);op(b,VOID);i64c(b,0-1);op(b,RET);op(b,END)
+ i32c(b,32);mem_op(b,I32_LD8_U,0,0);i32c(b,4);op(b,I32_NE)
+ op(b,IF);op(b,VOID);i64c(b,0-1);op(b,RET);op(b,END)
+ i32c(b,48);mem_op(b,I64_LD,3,0);ltee(b,1);i64c(b,0);op(b,I64_LT_S)
+ op(b,IF);op(b,I64);i64c(b,0-1);op(b,ELSE);lget(b,1);op(b,END)
+
+/// Emit one adapter with the existing qq runtime signature.
+pkg emit(g *WGen,sec *Buf,rt uint):
+ b=str.buf_with_cap(192)
+ if rt==RT_PUTS||rt==RT_EPUTS: _puts(g,&b,if rt==RT_PUTS: 1 else: 2)
+ elif rt==RT_PRINT_U||rt==RT_PRINT_I: _print(g,&b,rt==RT_PRINT_I)
+ elif rt==RT_WRITE_FD||rt==RT_READ_FD: _io(g,&b,rt)
+ elif rt==RT_FILE_SIZE: _size(g,&b)
+ else:
+  b.push_byte(0);i32c(&b,0);i32c(&b,-1);lget(&b,0)
+  call(&b,g.wasi.ids[wasm_wasi.W_CLOSE]);op(&b,I32_EQZ);op(&b,SELECT)
+ op(&b,END);put_body(sec,&b);b.close()
+
+/// Emit eight lowercase hexadecimal digits and a newline on stderr.
+pkg emit_hex(g *WGen,sec *Buf):
+ b=str.buf_with_cap(128)
+ b.push_byte(1);b.push_byte(2);b.push_byte(I32)
+ i32c(&b,136);lset(&b,1);_byte(&b,136,10)
+ op(&b,LOOP);op(&b,VOID)
+ lget(&b,1);i32c(&b,1);op(&b,I32_SUB);ltee(&b,1)
+ lget(&b,0);i32c(&b,15);op(&b,I32_AND);ltee(&b,2)
+ i32c(&b,10);op(&b,I32_LT_U);op(&b,IF);op(&b,I32)
+ lget(&b,2);i32c(&b,48);op(&b,I32_ADD);op(&b,ELSE)
+ lget(&b,2);i32c(&b,87);op(&b,I32_ADD);op(&b,END)
+ op(&b,I64_ZEXT32);mem_op(&b,I64_ST8,0,0)
+ lget(&b,0);i32c(&b,4);op(&b,I32_SHR_U);lset(&b,0)
+ lget(&b,1);i32c(&b,128);op(&b,I32_GT_U);br_if(&b,0);op(&b,END)
+ i32c(&b,2);i32c(&b,128);i32c(&b,9);call(&b,g.wasi.write_all)
+ op(&b,END);put_body(sec,&b);b.close()

@@ -94,7 +94,7 @@ fn is_delegated_target(t: &str) -> bool {
         || matches!(
             t,
             "elf64" | "x86_64" | "pe" | "win64" | "windows-x64" | "aarch64-linux" | "arm64-linux"
-                | "wasm" | "wasm32" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
+                | "wasm" | "wasm32" | "wasm32-wasi" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
                 | "aarch64-raw" | "raw" | "dylib" | "so" | "dll" | "staticlib"
                 | "riscv64-linux" | "rv64-linux" | "riscv64-raw" | "rv64-raw" | "riscv32-raw" | "rv32-raw"
         )
@@ -127,7 +127,7 @@ fn has_delegated_target(args: &[String]) -> bool {
 fn delegate_riscv_builds() {
     for t in [
         "riscv64-linux", "rv64-linux", "riscv64-raw", "rv64-raw", "riscv32-raw", "rv32-raw",
-        "dylib", "so", "dll", "staticlib",
+        "dylib", "so", "dll", "staticlib", "wasm32-wasi",
     ] {
         assert!(has_delegated_target(&["-t".into(), t.into()]));
         assert!(has_delegated_target(&[format!("--target={t}")]));
@@ -199,7 +199,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq doc [-o out.md] [files...]\n  \
            qq fmt [--pretty|--dense|--write|--check] <files...>\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
            qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
            qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \

@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Run standalone WASI Preview1 commands and check their runtime contracts."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=60, **kwargs)
+
+
+def leb(data, pos):
+    value = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, pos
+        shift += 7
+
+
+def name(data, pos):
+    size, pos = leb(data, pos)
+    return data[pos:pos + size].decode(), pos + size
+
+
+def imports(data):
+    assert data[:8] == b"\0asm\1\0\0\0"
+    pos = 8
+    result = set()
+    while pos < len(data):
+        section = data[pos]
+        size, start = leb(data, pos + 1)
+        pos = start + size
+        if section != 2:
+            continue
+        count, cursor = leb(data, start)
+        for _ in range(count):
+            namespace, cursor = name(data, cursor)
+            symbol, cursor = name(data, cursor)
+            assert data[cursor] == 0, "only function imports are expected"
+            _, cursor = leb(data, cursor + 1)
+            assert namespace == "wasi_snapshot_preview1", (namespace, symbol)
+            result.add(symbol)
+        assert cursor == pos
+    return result
+
+
+def build(qq, root, stem, source, release, exports=()):
+    path = root / f"{stem}.qq"
+    path.write_text(source)
+    output = path.with_suffix(".wasm")
+    receipt = path.with_suffix(".json")
+    command = [str(qq), "build", "-t", "wasm32-wasi", "--verify-output",
+               "--receipt", str(receipt), "-o", str(output), str(path)]
+    if release:
+        command.append("--release")
+    for export in exports:
+        command += ["--export", export]
+    result = run(command)
+    assert result.returncode == 0, (stem, result.stderr.decode())
+    data = output.read_bytes()
+    metadata = json.loads(receipt.read_text())
+    assert metadata["target"] == "wasm32-wasi"
+    assert metadata["backend_verified"] is True
+    assert metadata["artifact_sha256"] == hashlib.sha256(data).hexdigest()
+    assert metadata["artifact_bytes"] == len(data)
+    imports(data)
+    return output, command
+
+
+def execute(wasmtime, wasm, arguments=(), environment=(), input=b"", status=0,
+            stdout=None, stderr=b"", stdin=None):
+    command = [wasmtime, "run"]
+    for value in environment:
+        command += ["--env", value]
+    command += [str(wasm), *arguments]
+    options = {"stdin": stdin} if stdin is not None else {"input": input}
+    result = run(command, **options)
+    assert result.returncode == status, (wasm.name, result.returncode, result.stderr)
+    if stdout is not None:
+        assert result.stdout == stdout, (wasm.name, result.stdout, stdout)
+    assert result.stderr == stderr, (wasm.name, result.stderr, stderr)
+    return result.stdout
+
+
+def check(qq, wasmtime, root, release):
+    plain, command = build(qq, root, "empty", "main() {}\n", release)
+    assert imports(plain.read_bytes()) == {"proc_exit"}
+    execute(wasmtime, plain, stdout=b"")
+    original = plain.read_bytes()
+    repeated = run(command)
+    assert repeated.returncode == 0 and plain.read_bytes() == original
+
+    hello, _ = build(qq, root, "hello", '''
+main() uses io:
+ puts("hello 雪")
+ puts("")
+ print_u(0)
+ print_u(0xffff_ffff_ffff_ffff)
+ print_i(-9223372036854775808)
+ print_i(9223372036854775807)
+ eputs("stderr")
+''', release)
+    assert imports(hello.read_bytes()) == {"fd_write", "proc_exit"}
+    execute(wasmtime, hello, stdout="hello 雪\n\n0\n18446744073709551615\n-9223372036854775808\n9223372036854775807\n".encode(), stderr=b"stderr\n")
+
+    args, _ = build(qq, root, "args", '''
+import std/os
+main() uses io:
+ print_u(os.argc())
+ for i in 1..os.argc(): puts(os.argv(i))
+ assert(os.argv(os.argc())==""&&os.arg_at(os.argc())==none)
+ assert(os.arg_at(0xffff_ffff_ffff_ffff)==none)
+ for key in ["QQ_WASI_VALUE","QQ_WASI_EMPTY","QQ_WASI_MISSING","QQ_WASI","QQ_WASI_VALUE_LONG","","QQ_WASI_VALUE=x","QQ\\0_WASI"]:
+  if value=os.env(key):
+   puts("present")
+   puts(value)
+  else: puts("absent")
+''', release)
+    execute(wasmtime, args, ("alpha", "", "雪"),
+            ("QQ_WASI_VALUE=value 雪", "QQ_WASI_EMPTY="),
+            stdout="4\nalpha\n\n雪\npresent\nvalue 雪\npresent\n\nabsent\nabsent\nabsent\nabsent\nabsent\nabsent\n".encode())
+
+    echo, _ = build(qq, root, "echo", '''
+import std/io
+main() uses io mem:
+ data byte[257]
+ while true:
+  n=read_fd(0,data.ptr,data.len)
+  assert(n>=0)
+  if n==0: break
+  assert(io.write_all_fd(1,data[..n as uint] as str))
+ assert(read_fd(0,data.ptr,0)==0)
+ assert(write_fd(0xffff_ffff,data.ptr,1)==-1)
+ assert(close_fd(0xffff_ffff)==-1)
+ assert(file_size(1)==-1)
+''', release)
+    data = bytes(range(256)) * 13 + "雪\0\n".encode()
+    execute(wasmtime, echo, input=data, stdout=data)
+
+    size, _ = build(qq, root, "size", '''
+main() uses io:
+ print_i(file_size(0))
+''', release)
+    input_file = root / "input.bin"
+    input_file.write_bytes(data)
+    # Wasmtime exposes stdin as a stream, including when its host input is a file.
+    with input_file.open("rb") as source:
+        execute(wasmtime, size, stdin=source, stdout=b"-1\n")
+    execute(wasmtime, size, input=data, stdout=b"-1\n")
+
+    clocks, _ = build(qq, root, "clocks", '''
+main() uses io mem:
+ before=clock_ns(); after=clock_ns()
+ assert(after>=before)
+ print_i(sys_unix_ms())
+ data byte[34]
+ data[0]=17; data[33]=29
+ assert(sys_random(&data[1],32)==0)
+ assert(data[0]==17&&data[33]==29)
+ assert(sys_random(&data[1],0)==0)
+''', release)
+    before = int(time.time() * 1000)
+    value = int(execute(wasmtime, clocks))
+    assert before <= value <= int(time.time() * 1000)
+
+    for stem, source, status, error in (
+        ("status", "main() int: 257\n", 1, b""),
+        ("exit", "main() uses io: exit(258)\n", 2, b""),
+        ("assert", "main(): assert(false)\n", 1, b"qq trap 0x00000001\n"),
+        ("fallible", "main()!oops: fail oops\n", 1, b"qq error 0x0bf0b26e\n"),
+        ("init", "mut _value int=40+2\nmain() int uses state: _value\n", 42, b""),
+    ):
+        wasm, _ = build(qq, root, stem, source, release)
+        execute(wasmtime, wasm, status=status, stdout=b"", stderr=error)
+
+    api, _ = build(qq, root, "exports", "twice(x uint) uint: x*2\nbyte_id(x u8) u8: x\nmain() {}\n",
+                   release, exports=("twice", "byte_id"))
+    manifest = json.loads(api.with_suffix(".abi.json").read_text())
+    assert [item["name"] for item in manifest["exports"]] == ["twice", "byte_id"]
+    execute(wasmtime, api, stdout=b"")
+    for function, argument in (("twice", "21"), ("byte_id", "298")):
+        result = run([wasmtime, "run", "--invoke", function, str(api), argument])
+        # Some Wasmtime versions warn that value-bearing invocation is experimental.
+        assert result.returncode == 0 and result.stdout == b"42\n", result
+
+    for stem, source, diagnostic in (
+        ("float", "main() uses io: print_f(1.5)\n", "print_f64"),
+        ("open", 'main() uses io: _=open_fd("missing",0,0)\n', "open_fd"),
+        ("pid", "main() uses io: _=sys_getpid()\n", "get_pid"),
+        ("sleep", "main() uses sync: sleep_ns(1)\n", "wasm32-wasi"),
+        ("host", 'extern "host_ping" ping() word uses io\nmain() uses io: trust { _=ping() }\n', "external host functions"),
+    ):
+        path = root / f"unsupported_{stem}.qq"
+        path.write_text(source)
+        output = path.with_suffix(".wasm")
+        command = [str(qq), "build", "-t", "wasm32-wasi", "-o", str(output), str(path)]
+        if release:
+            command.append("--release")
+        result = run(command)
+        assert result.returncode == 1 and diagnostic.encode() in result.stderr, (stem, result.stderr)
+        assert not output.exists()
+    for operation in ("run", "test"):
+        result = run([str(qq), operation, "-t", "wasm32-wasi", str(root / "empty.qq")])
+        assert result.returncode == 2 and b"unsupported target" in result.stderr, result
+    print("WASI", "release" if release else "dev", "runtime, capabilities, receipts and reproducibility passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--wasmtime", default=shutil.which("wasmtime"))
+    args = parser.parse_args()
+    if not args.wasmtime:
+        parser.error("wasmtime is required")
+    local = ROOT / ".local"
+    local.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="wasm_wasi_", dir=local) as temporary:
+        root = Path(temporary)
+        for release in (False, True):
+            profile = root / ("release" if release else "dev")
+            profile.mkdir()
+            check(args.qq.resolve(), args.wasmtime, profile, release)
+
+
+if __name__ == "__main__":
+    main()

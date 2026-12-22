@@ -1,0 +1,81 @@
+/// Stable argument and environment storage for WASI Preview1.
+import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
+
+_load(b *Buf, addr uint) { i32c_u(b,addr); mem_op(b,I32_LD,2,0) }
+_store(b *Buf, addr, loc uint) { i32c_u(b,addr); lget(b,loc); mem_op(b,I32_ST,2,0) }
+_fail(b *Buf) { op(b,IF); op(b,VOID); op(b,UNREACHABLE); op(b,END) }
+_return_zero(b *Buf) { op(b,IF); op(b,VOID); i32c(b,0); op(b,RET); op(b,END) }
+
+// Cells hold initialized, count, pointer table, byte storage and byte count.
+// They survive calls and stay separate from the transient I/O scratch region.
+pkg emit_init(g *WGen, sec *Buf, env bool):
+ cache=if env: wasm_wasi.ENV_CACHE else: wasm_wasi.ARGS_CACHE
+ sizes=if env: wasm_wasi.W_ENV_SIZE else: wasm_wasi.W_ARGS_SIZE
+ get=if env: wasm_wasi.W_ENV_GET else: wasm_wasi.W_ARGS_GET
+ b=str.buf_with_cap(192); op(&b,1); op(&b,2); op(&b,I32)
+ _load(&b,cache); op(&b,IF); op(&b,VOID); op(&b,RET); op(&b,END)
+ i32c_u(&b,cache+4); i32c_u(&b,cache+16); call(&b,g.wasi.ids[sizes]); _fail(&b)
+ _load(&b,cache+4); i32c_u(&b,0x1fff_fff0); op(&b,I32_GT_U); _fail(&b)
+ _load(&b,cache+16); i32c_u(&b,0x7fff_ffde); op(&b,I32_GT_U); _fail(&b)
+ _load(&b,cache+4); i32c(&b,2); op(&b,I32_SHL); call(&b,g.alloc_fn); lset(&b,0)
+ _store(&b,cache+8,0)
+ _load(&b,cache+16); i32c(&b,1); op(&b,I32_ADD); call(&b,g.alloc_fn); lset(&b,1)
+ _store(&b,cache+12,1)
+ lget(&b,0); lget(&b,1); call(&b,g.wasi.ids[get]); _fail(&b)
+ i32c_u(&b,cache); i32c(&b,1); mem_op(&b,I32_ST,2,0)
+ op(&b,END); put_body(sec,&b); b.close()
+
+_strlen(b *Buf, ptr, len uint):
+ i32c(b,0); lset(b,len)
+ op(b,BLOCK); op(b,VOID); op(b,LOOP); op(b,VOID)
+ lget(b,ptr); lget(b,len); op(b,I32_ADD); mem_op(b,I32_LD8_U,0,0)
+ op(b,I32_EQZ); br_if(b,1)
+ lget(b,len); i32c(b,1); op(b,I32_ADD); lset(b,len); br(b,0)
+ op(b,END); op(b,END)
+
+_arg(g *WGen, b *Buf, rt uint):
+ op(b,1); op(b,2); op(b,I32)
+ call(b,g.wasi.args_init)
+ if rt==RT_ARGS_LEN { _load(b,wasm_wasi.ARGS_CACHE+4); return }
+ lget(b,0); _load(b,wasm_wasi.ARGS_CACHE+4); op(b,I32_GE_U); _return_zero(b)
+ _load(b,wasm_wasi.ARGS_CACHE+8); lget(b,0); i32c(b,2); op(b,I32_SHL)
+ op(b,I32_ADD); mem_op(b,I32_LD,2,0); lset(b,1)
+ if rt==RT_ARG_LEN { _strlen(b,1,2); lget(b,2) }
+ else: lget(b,1)
+
+_env(g *WGen, b *Buf):
+ op(b,1); op(b,7); op(b,I32)
+ // Initialize the entire qq length slot even when the variable is absent.
+ lget(b,2); i64c(b,0); mem_op(b,I64_ST,0,0)
+ lget(b,1); op(b,I32_EQZ); _return_zero(b)
+ call(b,g.wasi.env_init)
+ op(b,BLOCK); op(b,VOID); op(b,LOOP); op(b,VOID)
+ lget(b,3); _load(b,wasm_wasi.ENV_CACHE+4); op(b,I32_GE_U); br_if(b,1)
+ _load(b,wasm_wasi.ENV_CACHE+8); lget(b,3); i32c(b,2); op(b,I32_SHL)
+ op(b,I32_ADD); mem_op(b,I32_LD,2,0); lset(b,4)
+ lget(b,3); i32c(b,1); op(b,I32_ADD); lset(b,3)
+ i32c(b,0); lset(b,5)
+ op(b,BLOCK); op(b,VOID) // Continue with the next entry on a mismatched key.
+ op(b,BLOCK); op(b,VOID); op(b,LOOP); op(b,VOID)
+ lget(b,5); lget(b,1); op(b,I32_GE_U); br_if(b,1)
+ lget(b,0); lget(b,5); op(b,I32_ADD); mem_op(b,I32_LD8_U,0,0); ltee(b,9)
+ op(b,I32_EQZ); lget(b,9); i32c(b,61); op(b,I32_EQ); op(b,I32_OR); _return_zero(b)
+ lget(b,4); lget(b,5); op(b,I32_ADD); mem_op(b,I32_LD8_U,0,0)
+ lget(b,9); op(b,I32_NE); br_if(b,2)
+ lget(b,5); i32c(b,1); op(b,I32_ADD); lset(b,5); br(b,0)
+ op(b,END); op(b,END)
+ lget(b,4); lget(b,1); op(b,I32_ADD); mem_op(b,I32_LD8_U,0,0)
+ i32c(b,61); op(b,I32_NE); br_if(b,0)
+ lget(b,4); lget(b,1); op(b,I32_ADD); i32c(b,1); op(b,I32_ADD); lset(b,6)
+ _strlen(b,6,7)
+ lget(b,7); i32c(b,1); op(b,I32_ADD); call(b,g.alloc_fn); lset(b,8)
+ lget(b,8); lget(b,6); lget(b,7); i32c(b,1); op(b,I32_ADD); mem_copy(b)
+ lget(b,2); lget(b,7); op(b,I64_ZEXT32); mem_op(b,I64_ST,0,0)
+ lget(b,8); op(b,RET)
+ op(b,END); br(b,0); op(b,END); op(b,END); i32c(b,0)
+
+pkg emit(g *WGen, sec *Buf, rt uint):
+ b=str.buf_with_cap(320)
+ if rt==RT_GETENV: _env(g,&b)
+ else: _arg(g,&b,rt)
+ op(&b,END); put_body(sec,&b); b.close()

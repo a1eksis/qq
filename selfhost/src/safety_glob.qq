@@ -370,8 +370,14 @@ compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, esc_ret const *Vec<byte>, fpc 
  nf = sm.fns.len; gs = &sum.globals
  gs.fn_mut.reset_zeros(nf); gs.fn_ret.reset_zeros(nf); gs.fn_out_d.reset_zeros(nf); gs.fn_out_g.reset_zeros(nf)
  use loc = vec.with_cap<uint>(64); use ags = vec.with_cap<uint>(32)
- use todo = vec.filled<byte>(nf, 1); use uses_ind = vec.zeros<byte>(nf)
- _ = _refresh_indirect(sm, fpc, gs); conv = false
+ use todo = vec.zeros<byte>(nf); use uses_ind = vec.zeros<byte>(nf)
+ ind0 = _refresh_indirect(sm, fpc, gs)
+ // Only functions that directly touch global state, helpers, or active indirect calls can seed non-zero summaries.
+ for fi..nf:
+  f = sm.fns[fi]
+  if f.has_ind_call: uses_ind[fi] = 1
+  if (fn_eff(f) & EFF_STATE) != 0 || (ind0 && f.has_ind_call) || (f.cap_n > 0 && f.recv == NO) || drop_plan.is_helper(sm, fi): todo[fi] = 1
+ conv = false; checked_close = false
  for _it..32:
   ch = false; ind_chg = false
   for fi in *ord:
@@ -384,7 +390,12 @@ compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, esc_ret const *Vec<byte>, fpc 
     gs.fn_mut[fi] = mg; gs.fn_ret[fi] = rg; gs.fn_out_d[fi] = od; gs.fn_out_g[fi] = og; ch = true
     call_graph.mark_callers(fi, &fc.cg_head, &fc.cg_edges, &todo)
   if ind_chg && _refresh_indirect(sm, fpc, gs) { ch = true; for fi..nf { if uses_ind[fi] != 0 { todo[fi] = 1 } } }
-  if !ch { conv = true; break }
+  if !ch:
+   if !checked_close:
+    checked_close = true
+    for fi..nf:
+     if gs.fn_mut[fi] != 0 && (sm.fns[fi].name == "close" || drop_plan.is_helper(sm, fi)) { for k..nf { todo[k] = 1 }; ch = true; break }
+   if !ch { conv = true; break }
  if !conv { for fi..nf { gs.fn_mut[fi] = GLOB_ANY_BIT; if esc_ret[fi] != 0 { gs.fn_ret[fi] = GLOB_ANY_BIT } }; _ = _refresh_indirect(sm, fpc, gs) }
 
 global_root(sm *Sema, id uint) uint:

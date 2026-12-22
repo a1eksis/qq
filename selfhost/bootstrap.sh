@@ -50,11 +50,11 @@ QQC0="${QQC0:-$ROOT/target/release/qqc}"
 STD="$ROOT/std"
 BOOT="$(mktemp -d "${TMPDIR:-/tmp}/qq_boot_XXXXXXXX")"
 STAGE=""
-BG_PID=""
+BG_PIDS=()
 cleanup() {
-  if [ -n "$BG_PID" ]; then
-    kill "$BG_PID" 2>/dev/null || true
-  fi
+  for p in "${BG_PIDS[@]:-}"; do
+    [ -n "$p" ] && kill "$p" 2>/dev/null || true
+  done
   rm -rf "$BOOT"
   if [ -n "$STAGE" ]; then
     rm -rf "$STAGE"
@@ -70,39 +70,49 @@ QQ_STD="$STD" "$QQC0" build -t native -O0 -o "$BOOT/stage1" "$SELF/src/main.qq"
 # Stage 2/3 link via `build -t native` (passes -Wl,-reproducible and stages via basename `qq` on macOS).
 echo "[2/8] Stage 1 -> Stage 2 (c11 + native -O2)"
 QQ_STD="$STD" "$BOOT/stage1" build -t c11 -o "$BOOT/stage2.c" "$SELF/src/main.qq" &
-BG_PID=$!
+pid_c2=$!
+BG_PIDS=("$pid_c2")
 rc_fg=0
 QQ_STD="$STD" "$BOOT/stage1" build -t native -O2 -o "$BOOT/s2/qq" "$SELF/src/main.qq" || rc_fg=$?
 rc_bg=0
-wait "$BG_PID" || rc_bg=$?
-BG_PID=""
+wait "$pid_c2" || rc_bg=$?
+BG_PIDS=()
 [ "$rc_fg" -eq 0 ] && [ "$rc_bg" -eq 0 ] || exit 1
 
 echo "[3/8] Stage 2 -> Stage 3 (c11 + native -O2)"
-# Overlap independent c11, direct fixed-point, and WASM32 builds with Stage 3's single-core clang -O2 compile (max 2 processes).
+# Overlap independent c11, direct fixed-point, and WASM32 cross-builds with Stage 3 native -O2.
+QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq" &
+pid_w2=$!
 (
   QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq"
   QQ_STD="$STD" "$BOOT/s2/qq" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1
   if [ "$OS" = "Darwin" ]; then
     codesign --verify --strict "$BOOT/stage3_direct" >>"$BOOT/direct.log" 2>&1
   fi
-  QQ_STD="$STD" "$BOOT/stage3_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage4_direct" "$SELF/src/main.qq" >>"$BOOT/direct.log" 2>&1
-  if [ "$OS" = "Darwin" ]; then
-    codesign --verify --strict "$BOOT/stage4_direct" >>"$BOOT/direct.log" 2>&1
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq" &
+  pid_w3=$!
+  rc_d4=0
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage4_direct" "$SELF/src/main.qq" >>"$BOOT/direct.log" 2>&1 || rc_d4=$?
+  if [ "$rc_d4" -eq 0 ] && [ "$OS" = "Darwin" ]; then
+    codesign --verify --strict "$BOOT/stage4_direct" >>"$BOOT/direct.log" 2>&1 || rc_d4=$?
   fi
-  QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq"
-  QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq"
+  rc_w3=0
+  wait "$pid_w3" || rc_w3=$?
+  [ "$rc_d4" -eq 0 ] && [ "$rc_w3" -eq 0 ]
 ) &
-BG_PID=$!
+pid_bg=$!
+BG_PIDS=("$pid_w2" "$pid_bg")
 rc_fg=0
 QQ_STD="$STD" "$BOOT/s2/qq" build -t native -O2 -o "$BOOT/s3/qq" "$SELF/src/main.qq" || rc_fg=$?
 rc_bg=0
-wait "$BG_PID" || rc_bg=$?
-BG_PID=""
+wait "$pid_bg" || rc_bg=$?
+rc_w2=0
+wait "$pid_w2" || rc_w2=$?
+BG_PIDS=()
 if [ "$rc_bg" -ne 0 ] && [ -f "$BOOT/direct.log" ]; then
   cat "$BOOT/direct.log" >&2
 fi
-[ "$rc_fg" -eq 0 ] && [ "$rc_bg" -eq 0 ] || exit 1
+[ "$rc_fg" -eq 0 ] && [ "$rc_bg" -eq 0 ] && [ "$rc_w2" -eq 0 ] || exit 1
 
 echo "[4/8] Verifying C11/native SHA-256 fixed point"
 H2C="$(sha256_file "$BOOT/stage2.c")"

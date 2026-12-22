@@ -1,0 +1,171 @@
+/// Deterministic parallel multi-TU C11 compilation for large native builds.
+import pool.*
+
+_MIN_SPLIT = 524288
+_NUM_UNITS = 8
+
+_line_end(s str, pos uint) uint:
+ i = pos; n = s.len
+ while i < n && s[i] != '\n': i++
+ if i < n: i + 1 else: n
+
+_is_fn_line(line str, is_def bool) bool:
+ if !str.starts_with(line, "static "): return false
+ if is_def:
+  if !str.ends_with(line, " {\n"): return false
+ elif !str.ends_with(line, ");\n"): return false
+ if i = str.find(line, " qqf_"):
+  j = i + 5; d = 0
+  while j < line.len && '0' <= line[j] <= '9' { j++; d++ }
+  return d > 0 && j < line.len && line[j] == '('
+ false
+
+_write_unit(path str, data str) bool uses io alloc:
+ fs.write_atomic(path, data) !_: return false
+ true
+
+struct _CompileJob:
+ cc, oflag, pfx_map, stage_dir str
+ is_win, need_pthread bool
+ n_units uint
+ c_paths, o_paths *Vec<str>
+ mu, next_idx, failed uint
+
+_worker(arg uint) uses io alloc mem sync:
+ job = trust { arg as *_CompileJob }
+ while true:
+  mutex_lock(job.mu)
+  if job.failed != 0 || job.next_idx >= job.n_units { mutex_unlock(job.mu); return }
+  idx = job.next_idx; job.next_idx++
+  mutex_unlock(job.mu)
+  use av = vec.with_cap<str>(22)
+  av.push(job.cc); av.push("-std=c11"); av.push(job.oflag)
+  av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
+  if !job.is_win && job.need_pthread: av.push("-pthread")
+  av.push(job.pfx_map)
+  av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
+  av.push("-Wno-incompatible-pointer-types"); av.push("-Wno-incompatible-pointer-types-discards-qualifiers")
+  av.push("-Wno-pointer-sign"); av.push("-Wno-address-of-packed-member"); av.push("-Wno-parentheses-equality")
+  av.push("-c"); av.push((*job.c_paths)[idx]); av.push("-o"); av.push((*job.o_paths)[idx])
+  rc = os.exec(av.as_slice())
+  if rc != 0:
+   mutex_lock(job.mu); job.failed = 1; mutex_unlock(job.mu); return
+
+/// Splits large self-contained C11 source into deterministic TUs and compiles them in parallel.
+/// Returns `1` on success, `-1` on compile/link error, or `0` to fall back to single-TU compilation.
+compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_win, need_pthread bool) int uses io alloc mem sync:
+ if c_src.len < _MIN_SPLIT: return 0
+ argc_pat = "\nstatic int qq_argc; static char **qq_argv;\n"
+ argc_pos = str.find(c_src, argc_pat) else return 0
+ init_pat = "\nstatic void qq_init(void) {\n"
+ init_pos = str.rfind(c_src, init_pat) else return 0
+ if init_pos <= argc_pos + argc_pat.len: return 0
+
+ use hdr = str.buf_with_cap(131072)
+ use u0_pre = str.buf_with_cap(4096)
+ use fn_s = vec.with_cap<uint>(512)
+ use fn_e = vec.with_cap<uint>(512)
+
+ hdr.push(c_src[..argc_pos + 1])
+ hdr.push("extern int qq_argc; extern char **qq_argv;\n")
+ u0_pre.push("int qq_argc; char **qq_argv;\n")
+
+ pos = argc_pos + argc_pat.len
+ defs_start = ast.NO
+ while pos < init_pos + 1:
+  le = _line_end(c_src, pos)
+  line = c_src[pos..le]
+  if _is_fn_line(line, true) { defs_start = pos; break }
+  if str.starts_with(line, "static ") && str.contains(line, " qqg_") && str.ends_with(line, ";\n"):
+   hdr.push("extern "); hdr.push(line[7..])
+   u0_pre.push(line[7..])
+  elif str.starts_with(line, "static const union {") && str.contains(line, "} qqc_"):
+   if eq = str.find(line, " = {"):
+    // Name the union tag so `extern` in qq_common.h and the definition in u0.c have identical C11 types.
+    qpos = str.find(line, "} qqc_") ?? 0
+    tag = line[qpos + 2..eq]
+    hdr.push("typedef "); hdr.push(line[13..qpos + 1]); hdr.push(" "); hdr.push(tag); hdr.push("_t;\nextern const "); hdr.push(tag); hdr.push("_t "); hdr.push(tag); hdr.push(";\n")
+    u0_pre.push("const "); u0_pre.push(tag); u0_pre.push("_t "); u0_pre.push(tag); u0_pre.push(line[eq..])
+   else: hdr.push(line)
+  elif str.starts_with(line, "static const qqi_slot qqiv_"):
+   if eq = str.find(line, "[] = "):
+    hdr.push("extern "); hdr.push(line[7..eq + 2]); hdr.push(";\n")
+    u0_pre.push(line[7..])
+   else: hdr.push(line)
+  elif str.starts_with(line, "static ") && str.contains(line, " qqit_"):
+   u0_pre.push(line)
+  elif _is_fn_line(line, false):
+   hdr.push("extern "); hdr.push(line[7..])
+  else:
+   hdr.push(line)
+  pos = le
+
+ if defs_start == ast.NO: return 0
+ pos = defs_start; defs_end = init_pos + 1
+ while pos < defs_end:
+  le = _line_end(c_src, pos)
+  if _is_fn_line(c_src[pos..le], true):
+   if fn_s.len > 0: fn_e.push(pos)
+   fn_s.push(pos)
+  pos = le
+ if fn_s.len < 16: return 0
+ fn_e.push(defs_end)
+
+ // Deterministic contiguous partition by source bytes keeps module-local functions together.
+ n_units = _NUM_UNITS
+ total_b = defs_end - defs_start
+ target = total_b / n_units
+ if target == 0: target = 1
+ use b_lo = vec.with_cap<uint>(n_units)
+ use b_hi = vec.with_cap<uint>(n_units)
+ fi = 0
+ for ui..n_units:
+  lo = fi; acc = 0
+  if ui + 1 == n_units: fi = fn_s.len
+  else:
+   while fi < fn_s.len && acc < target { acc += fn_e[fi] - fn_s[fi]; fi++ }
+  if fi > lo { b_lo.push(lo); b_hi.push(fi) }
+ n_units = b_lo.len
+ if n_units < 2: return 0
+
+ hdr_path = join2(sp, stage_dir, "/qq_common.h")
+ if !_write_unit(hdr_path, hdr.as_str()): return -1
+
+ use c_paths = vec.with_cap<str>(n_units)
+ use o_paths = vec.with_cap<str>(n_units)
+ use ubuf = str.buf_with_cap(target + 65536)
+ for ui..n_units:
+  ubuf.clear()
+  ubuf.push("#include \"qq_common.h\"\n")
+  if ui == 0: ubuf.push(u0_pre.as_str())
+  for k in b_lo[ui]..b_hi[ui]:
+   // Strip leading `static ` so functions have external linkage across the split units.
+   ubuf.push(c_src[fn_s[k] + 7..fn_e[k]])
+  if ui == 0: ubuf.push(c_src[defs_end..])
+  cp = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".c")
+  op = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".o")
+  if !_write_unit(cp, ubuf.as_str()): return -1
+  c_paths.push(cp); o_paths.push(op)
+
+ nc = cpu_count()
+ nw = if nc > 1: nc else: 1
+ if nw > n_units: nw = n_units
+ pfx_map = join3(sp, "-ffile-prefix-map=", stage_dir, "=.")
+ job = _CompileJob{cc=cc oflag=oflag pfx_map=pfx_map stage_dir=stage_dir is_win=is_win need_pthread=need_pthread n_units=n_units c_paths=&c_paths o_paths=&o_paths mu=mutex_new() next_idx=0 failed=0}
+ defer mutex_free(job.mu)
+ use tids = vec.with_cap<uint>(nw)
+ for _t..nw - 1:
+  h = thread_spawn(_worker, (&job) as uint)
+  if h != 0: tids.push(h)
+ _worker((&job) as uint)
+ for h in tids: _ = thread_join(h)
+ if job.failed != 0: return -1
+
+ use lav = vec.with_cap<str>(n_units + 10)
+ lav.push(cc)
+ if is_mac: lav.push("-Wl,-reproducible")
+ if !is_win && need_pthread: lav.push("-pthread")
+ for op in o_paths: lav.push(op)
+ lav.push("-o"); lav.push(link_out)
+ if !is_mac && !is_win: lav.push("-lm")
+ if os.exec(lav.as_slice()) == 0: 1 else: -1

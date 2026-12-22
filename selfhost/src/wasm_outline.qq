@@ -291,8 +291,9 @@ outline_module(m *ModIR) bool uses alloc mem:
    while sel_ht[sl] != ast.NO: sl = (sl + 1) & 1023
    sel_ht[sl] = k
 
-  // Pass A (dry run): measure actual non-overlapping gain of each candidate.
+  // Pass A (dry run) + cached match positions so Pass B rewrites directly without re-scanning.
   pip = pat_ins.ptr as const *WInsn; pkp = pair_ok.ptr
+  use m_pos = vec.with_cap<uint>(4096); use m_meta = vec.with_cap<uint>(4096); use m_loc = vec.with_cap<uint>(4096)
   for f..n_orig:
    if fn_ok[f] == 0: continue
    s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
@@ -305,7 +306,7 @@ outline_module(m *ModIR) bool uses alloc mem:
      if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; i++; continue }
      if ld > 0 { i++; continue }
     if i + 1 >= e0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { i++; continue }
-    _win_reset(&ws); lim = if i + max_sl < e0: i + max_sl else: e0; bk = ast.NO; bsv = 0; bln = 0
+    _win_reset(&ws); lim = if i + max_sl < e0: i + max_sl else: e0; bk = ast.NO; bsv = 0; bln = 0; bnl = 0; bl0 = 0; bl1 = 0; bl2 = 0; bl3 = 0
     for j in i..lim:
      if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
      ln = j - i + 1
@@ -320,10 +321,16 @@ outline_module(m *ModIR) bool uses alloc mem:
          if ws.nl > 1: cs_b += 1 + _uleb_len(ws.l1)
          if ws.nl > 2: cs_b += 1 + _uleb_len(ws.l2)
          if ws.nl > 3: cs_b += 1 + _uleb_len(ws.l3)
-         if ws.blen > cs_b && ws.blen - cs_b > bsv { bsv = ws.blen - cs_b; bk = k; bln = ln }
+         if ws.blen > cs_b && ws.blen - cs_b > bsv:
+          bsv = ws.blen - cs_b; bk = k; bln = ln; bnl = ws.nl; bl0 = ws.l0; bl1 = ws.l1; bl2 = ws.l2; bl3 = ws.l3
         break
        sl = (sl + 1) & 1023
-    if bk != ast.NO { sel_gain[bk] += bsv; i += bln } else { i++ }
+    if bk != ast.NO:
+     sel_gain[bk] += bsv
+     m_pos.push(i); m_meta.push(bk | (bln << 16) | (bnl << 24) | (bsv << 32))
+     if bnl > 0 { m_loc.push(bl0) }; if bnl > 1 { m_loc.push(bl1) }; if bnl > 2 { m_loc.push(bl2) }; if bnl > 3 { m_loc.push(bl3) }
+     i += bln
+    else { i++ }
 
   // Commit only genuinely profitable helpers into ModIR.
   n_kept = 0
@@ -339,51 +346,21 @@ outline_module(m *ModIR) bool uses alloc mem:
    h_ps.push(sel_ps[k]); h_len.push(sel_len[k]); h_nin.push(nin); sel_fid[k] = fid_new; n_kept++
   if n_kept == 0: break
 
-  // Pass B: actual greedy non-overlapping replacement for committed profitable helpers.
-  next_ins.clear(); rnd_sv = 0
+  // Pass B: apply cached non-overlapping replacements for committed profitable helpers.
+  next_ins.clear(); rnd_sv = 0; mi = 0; li = 0
   for f..n_orig:
    ns0 = next_ins.len
    if fn_ok[f] == 0 { fn_is[f] = ns0; fn_ie[f] = ns0; continue }
-   s0 = fn_is[f]; e0 = fn_ie[f]; ls = fn_ls[f]; nloc = fn_le[f] - ls
-   flv = trust { (lvp as uint + ls) as const *byte }
-   bstk.clear(); ld = 0; i = s0
-   while i < e0:
-    if cold_only:
-     op0 = trust { aip[i].op as uint }
-     if op0 == BLOCK || op0 == LOOP || op0 == IF { bstk.push(op0 as byte); if op0 == LOOP: ld++; next_ins.push(trust { aip[i] }); i++; continue }
-     if op0 == END { if bstk.len > 0 { if bstk[bstk.len - 1] == (LOOP as byte) && ld > 0: ld--; bstk.len-- }; next_ins.push(trust { aip[i] }); i++; continue }
-     if ld > 0 { next_ins.push(trust { aip[i] }); i++; continue }
-    if i + 1 >= e0 || trust { pkp[(((aip[i].op as uint) * 31) ^ ((aip[i + 1].op as uint) * 131)) & 2047] } == 0 { next_ins.push(trust { aip[i] }); i++; continue }
-    _win_reset(&ws)
-    lim = if i + max_sl < e0: i + max_sl else: e0
-    bk = ast.NO; bsv = 0; bln = 0; bnl = 0; bl0 = 0; bl1 = 0; bl2 = 0; bl3 = 0
-    for j in i..lim:
-     if !_win_step(&ws, trust { aip[j] }, m, flv, nloc): break
-     ln = j - i + 1
-     if ln >= 2 && ws.nstk <= 1:
-      sig = _win_sig(&ws); k1 = (ws.h1 ^ (sig * 0x9e3779b97f4a7c15)) | 1; k2 = ws.h2 ^ (sig * 0xbf58476d1ce4e5b9)
-      sl = k1 & 1023
-      while sel_ht[sl] != ast.NO:
-       k = sel_ht[sl]
-       if sel_h1[k] == k1 && sel_h2[k] == k2 && sel_sig[k] == sig && sel_len[k] == ln:
-        if sel_fid[k] != ast.NO && _pat_match(aip, i, pip, sel_ps[k], ln, ws.l0, ws.l1, ws.l2, ws.l3):
-         cs_b = 3
-         if ws.nl > 0: cs_b += 1 + _uleb_len(ws.l0)
-         if ws.nl > 1: cs_b += 1 + _uleb_len(ws.l1)
-         if ws.nl > 2: cs_b += 1 + _uleb_len(ws.l2)
-         if ws.nl > 3: cs_b += 1 + _uleb_len(ws.l3)
-         if ws.blen > cs_b && ws.blen - cs_b > bsv:
-          bsv = ws.blen - cs_b; bk = k; bln = ln; bnl = ws.nl; bl0 = ws.l0; bl1 = ws.l1; bl2 = ws.l2; bl3 = ws.l3
-        break
-       sl = (sl + 1) & 1023
-    if bk != ast.NO:
-     if bnl > 0: next_ins.push(WInsn{op=LGET as byte a=bl0 b=0})
-     if bnl > 1: next_ins.push(WInsn{op=LGET as byte a=bl1 b=0})
-     if bnl > 2: next_ins.push(WInsn{op=LGET as byte a=bl2 b=0})
-     if bnl > 3: next_ins.push(WInsn{op=LGET as byte a=bl3 b=0})
-     next_ins.push(WInsn{op=CALL as byte a=sel_fid[bk] b=0})
-     fn_dirty[f] = 1; rnd_sv += bsv; i += bln
-    else { next_ins.push(trust { aip[i] }); i++ }
+   s0 = fn_is[f]; e0 = fn_ie[f]; i = s0
+   while mi < m_pos.len && m_pos[mi] < e0:
+    mp = m_pos[mi]; mt = m_meta[mi]; mi++
+    bk = mt & 0xffff; bln = (mt >> 16) & 0xff; bnl = (mt >> 24) & 0xff; bsv = mt >> 32
+    if sel_fid[bk] == ast.NO { li += bnl; continue }
+    while i < mp { next_ins.push(trust { aip[i] }); i++ }
+    for _q..bnl { next_ins.push(WInsn{op=LGET as byte a=m_loc[li] b=0}); li++ }
+    next_ins.push(WInsn{op=CALL as byte a=sel_fid[bk] b=0})
+    fn_dirty[f] = 1; rnd_sv += bsv; i = mp + bln
+   while i < e0 { next_ins.push(trust { aip[i] }); i++ }
    fn_is[f] = ns0; fn_ie[f] = next_ins.len
   all_ins.clear(); all_ins.extend_slice(next_ins[..])
   if rnd_sv > 0: any_all = true

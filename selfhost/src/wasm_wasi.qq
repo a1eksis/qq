@@ -1,0 +1,148 @@
+/// Demand-driven WASI Preview1 imports and guest runtime adapters.
+import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
+
+W_WRITE=0; W_READ=1; W_CLOSE=2; W_STAT=3; W_EXIT=4
+W_ARGS_SIZE=5; W_ARGS_GET=6; W_ENV_SIZE=7; W_ENV_GET=8; W_CLOCK=9; W_RANDOM=10
+W_COUNT=11
+ARGS_CACHE=256; ENV_CACHE=288
+
+pkg struct State:
+ used, write_all, print_hex, args_init, env_init, trap_msg, error_msg uint
+ ids uint[W_COUNT]
+
+_uses(g const *WGen, rt uint) bool: (g.rt_used&(1<<rt))!=0
+_need(g *WGen, id uint): g.wasi.used|=1<<id
+
+pkg supported_builtin(bid uint) bool:
+ !(bid in BI_TH_SPAWN,BI_TH_JOIN,BI_SLEEP_NS,BI_ASM_U32) && !(bid>=BI_MU_NEW&&bid<=BI_POLL)
+
+pkg prepare(g *WGen):
+ if g.ext_list.len>0:
+  fail_err(g,"wasm32-wasi: external host functions are unsupported")
+  return
+ _need(g,W_EXIT)
+ for rt..RT_COUNT:
+  if !_uses(g,rt): continue
+  if rt in RT_PUTS,RT_EPUTS,RT_PRINT_U,RT_PRINT_I,RT_WRITE_FD: _need(g,W_WRITE)
+  elif rt==RT_READ_FD: _need(g,W_READ)
+  elif rt==RT_CLOSE_FD: _need(g,W_CLOSE)
+  elif rt==RT_FILE_SIZE: _need(g,W_STAT)
+  elif rt in RT_ARGS_LEN,RT_ARG_PTR,RT_ARG_LEN:
+   _need(g,W_ARGS_SIZE); _need(g,W_ARGS_GET); g.need_alloc=true
+  elif rt==RT_GETENV:
+   _need(g,W_ENV_SIZE); _need(g,W_ENV_GET); g.need_alloc=true
+  elif rt in RT_CLOCK_NS,RT_UNIX_MS: _need(g,W_CLOCK)
+  elif rt==RT_SYS_RANDOM: _need(g,W_RANDOM)
+  elif rt!=RT_EXIT:
+   msg=f"wasm32-wasi: unsupported runtime operation {rt_name(rt)}"
+   fail_err(g,g.sm.ctx.sp.take(&msg))
+ if g.need_alloc || g.need_realloc || g.need_u32: g.has_trap=true
+ if g.has_trap || g.sm.fns[g.sm.main_fn].fallible:
+  _need(g,W_WRITE)
+  g.wasi.trap_msg=RODATA_BASE+intern_ro(g,"qq trap 0x")
+  g.wasi.error_msg=RODATA_BASE+intern_ro(g,"qq error 0x")
+
+_import_name(id uint) str:
+ match id:
+  W_WRITE: "fd_write"
+  W_READ: "fd_read"
+  W_CLOSE: "fd_close"
+  W_STAT: "fd_filestat_get"
+  W_EXIT: "proc_exit"
+  W_ARGS_SIZE: "args_sizes_get"
+  W_ARGS_GET: "args_get"
+  W_ENV_SIZE: "environ_sizes_get"
+  W_ENV_GET: "environ_get"
+  W_CLOCK: "clock_time_get"
+  _: "random_get"
+
+_signature(st *SigTab, params str, result bool) uint:
+ b=str.buf_with_cap(10); op(&b,0x60); uleb(&b,params.len)
+ for c in params: op(&b,if c=='l': I64 else: I32)
+ op(&b,if result: 1 else: 0)
+ if result: op(&b,I32)
+ sig_intern(st,&b)
+
+pkg imports(g *WGen, st *SigTab, names *Vec<str>, tids *Vec<uint>):
+ for id..W_COUNT:
+  if (g.wasi.used&(1<<id))==0: continue
+  params=if id in W_WRITE,W_READ: "iiii" elif id==W_CLOCK: "ili" elif id in W_CLOSE,W_EXIT: "i" else: "ii"
+  g.wasi.ids[id]=tids.len
+  names.push(_import_name(id)); tids.push(_signature(st,params,id!=W_EXIT))
+
+_function(st *SigTab, tids *Vec<uint>, imports, sc uint) uint:
+ id=imports+tids.len; tids.push(sig_code(st,sc)); id
+
+pkg functions(g *WGen, st *SigTab, tids *Vec<uint>, imports uint):
+ if g.has_trap: g.imp_trap=_function(st,tids,imports,10)
+ for rt..RT_COUNT:
+  if _uses(g,rt): g.rt_imp[rt]=_function(st,tids,imports,rt_sc(rt))
+ if (g.wasi.used&(1<<W_WRITE))!=0:
+  g.wasi.write_all=_function(st,tids,imports,13)
+ if g.has_trap || g.sm.fns[g.sm.main_fn].fallible:
+  g.wasi.print_hex=_function(st,tids,imports,10)
+ if (g.wasi.used&(1<<W_ARGS_GET))!=0:
+  g.wasi.args_init=imports+tids.len; tids.push(sig_i64(st,0,false))
+ if (g.wasi.used&(1<<W_ENV_GET))!=0:
+  g.wasi.env_init=imports+tids.len; tids.push(sig_i64(st,0,false))
+
+pkg exit_code(g *WGen, b *Buf, code uint):
+ i32c_u(b,code); call(b,g.wasi.ids[W_EXIT]); op(b,UNREACHABLE)
+
+pkg message(g *WGen, b *Buf, off, len uint):
+ i32c(b,2); i32c_u(b,off); i32c_u(b,len); call(b,g.wasi.write_all)
+
+_emit_trap(g *WGen, sec *Buf):
+ b=str.buf_with_cap(48); op(&b,0)
+ message(g,&b,g.wasi.trap_msg,10)
+ lget(&b,0); call(&b,g.wasi.print_hex)
+ exit_code(g,&b,1); op(&b,END); put_body(sec,&b); b.close()
+
+_emit_clock(g *WGen, sec *Buf, rt uint):
+ b=str.buf_with_cap(64); op(&b,0)
+ i32c(&b,if rt==RT_CLOCK_NS: 1 else: 0); i64c(&b,1); i32c(&b,16)
+ call(&b,g.wasi.ids[W_CLOCK]); op(&b,IF); op(&b,I64)
+ i64c(&b,if rt==RT_UNIX_MS: 0xffff_ffff_ffff_ffff else: 0)
+ op(&b,ELSE); i32c(&b,16); mem_op(&b,I64_LD,0,0)
+ if rt==RT_UNIX_MS { i64c(&b,1000000); op(&b,I64_DIV_U) }
+ op(&b,END); op(&b,END); put_body(sec,&b); b.close()
+
+_emit_random(g *WGen, sec *Buf):
+ b=str.buf_with_cap(32); op(&b,0)
+ lget(&b,0); lget(&b,1); call(&b,g.wasi.ids[W_RANDOM]); op(&b,IF); op(&b,I32)
+ i32c(&b,-1); op(&b,ELSE); i32c(&b,0); op(&b,END)
+ op(&b,END); put_body(sec,&b); b.close()
+
+_emit_exit(g *WGen, sec *Buf):
+ b=str.buf_with_cap(24); op(&b,0)
+ lget(&b,0); op(&b,I32_WRAP); i32c(&b,255); op(&b,I32_AND)
+ call(&b,g.wasi.ids[W_EXIT]); op(&b,UNREACHABLE)
+ op(&b,END); put_body(sec,&b); b.close()
+
+pkg bodies(g *WGen, sec *Buf):
+ if g.has_trap: _emit_trap(g,sec)
+ for rt..RT_COUNT:
+  if !_uses(g,rt): continue
+  if rt in RT_ARGS_LEN,RT_ARG_PTR,RT_ARG_LEN,RT_GETENV: wasm_wasi_args.emit(g,sec,rt)
+  elif rt==RT_EXIT: _emit_exit(g,sec)
+  elif rt in RT_CLOCK_NS,RT_UNIX_MS: _emit_clock(g,sec,rt)
+  elif rt==RT_SYS_RANDOM: _emit_random(g,sec)
+  else: wasm_wasi_io.emit(g,sec,rt)
+ if (g.wasi.used&(1<<W_WRITE))!=0: wasm_wasi_io.emit_write_all(g,sec)
+ if g.has_trap || g.sm.fns[g.sm.main_fn].fallible: wasm_wasi_io.emit_hex(g,sec)
+ if (g.wasi.used&(1<<W_ARGS_GET))!=0: wasm_wasi_args.emit_init(g,sec,false)
+ if (g.wasi.used&(1<<W_ENV_GET))!=0: wasm_wasi_args.emit_init(g,sec,true)
+
+pkg entry(g *WGen, main uint, sec *Buf):
+ b=str.buf_with_cap(96); op(&b,1); op(&b,1); op(&b,I64)
+ if g.has_init: call(&b,g.init_fn)
+ call(&b,main)
+ if g.sm.fns[g.sm.main_fn].ret!=T_VOID: lset(&b,0)
+ if g.sm.fns[g.sm.main_fn].fallible:
+  gget(&b,GLOB_ERR); op(&b,IF); op(&b,VOID)
+  message(g,&b,g.wasi.error_msg,11)
+  gget(&b,GLOB_ERR); call(&b,g.wasi.print_hex)
+  exit_code(g,&b,1); op(&b,END)
+ lget(&b,0); op(&b,I32_WRAP); i32c(&b,255); op(&b,I32_AND)
+ call(&b,g.wasi.ids[W_EXIT]); op(&b,UNREACHABLE)
+ op(&b,END); put_body(sec,&b); b.close()

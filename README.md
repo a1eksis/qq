@@ -1,4 +1,4 @@
-<img src=".github/qq-quokka.svg" alt="qq" width="128"><br><sub>It’s a quokka.</sub>
+<img src=".github/qq-quokka.svg" alt="qq" width="128"><br><sub>Cocoa the quokka.</sub>
 
 ---
 

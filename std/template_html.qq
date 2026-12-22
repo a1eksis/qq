@@ -1,13 +1,22 @@
 /// Internal HTML5 context tokenizer and context-aware auto-escaper for `std/template`.
 /// Tracks rendered output bytes across HTML data, RCDATA, RAWTEXT, script/style, comments,
 /// declarations, and quoted/unquoted attributes to enforce fail-closed XSS protection.
+/// Foreign subtrees track namespaces and integration points to depth 32. Ambiguous
+/// encodings, mismatched tags, and unsupported HTML insertion modes fail closed.
 /// Zero `trust`, zero `uses mem`, zero heap allocations in tokenizer state.
 
 import std/str
 
-enum _State: data,tag_open,end_tag_open,tag_name,before_attr,attr_name,after_attr,before_value,attr_dq,attr_sq,attr_uq,markup,comment,decl,script_data,script_esc,script_double,style_data,rawtext,rcdata
+enum _State: data,tag_open,end_tag_open,tag_name,before_attr,attr_name,after_attr,before_value,attr_dq,attr_sq,attr_uq,self_close,markup,cdata_open,cdata,comment,decl,script_data,script_esc,script_double,style_data,rawtext,rcdata
 enum _RawTag: none_,script,style,xmp,iframe,noembed,noframes,noscript,plaintext,title,textarea
 enum _Mode: deny,text,uq,uq_req
+enum _Namespace: html,svg,math
+
+struct _Element:
+ ns _Namespace
+ html_children, math_text bool
+ len uint
+ name byte[32]
 
 pkg struct HtmlCtx:
  st _State
@@ -16,6 +25,13 @@ pkg struct HtmlCtx:
  tag_len, attr_len, sub, dashes, mlen uint
  tag byte[32]
  attr byte[32]
+ // Only foreign subtrees need a stack. Unmodelled tree recovery and overflow
+ // permanently deny interpolation for this render instead of guessing a context.
+ depth uint
+ elements _Element[32]
+ blocked, self_closing, font_breakout, encoding_seen, encoding_html, encoding_bad bool
+ encoding_len uint
+ encoding byte[32]
 
 pkg ctx_new() HtmlCtx: HtmlCtx{st=_State.data raw=_RawTag.none_}
 
@@ -86,19 +102,86 @@ HtmlCtx._is_dangerous_attr() bool:
     "iframe": a == "sandbox"
     "embed": a == "code" || a == "type"
     "applet": a == "code"
+    "annotation-xml": a == "encoding"
     _: false
  if attr_over: return false
  _is_dangerous_global(attr[..attr_len] as str)
 
 HtmlCtx._push_tag(c byte): if tag_len < 32 { tag[tag_len] = _lower(c); tag_len++ } else: tag_over = true
 HtmlCtx._push_attr(c byte): if attr_len < 32 { attr[attr_len] = _lower(c); attr_len++ } else: attr_over = true
-HtmlCtx._clear_attr() { attr_len = 0; attr_over = false }
-HtmlCtx._begin_attr(c byte) { attr[0] = _lower(c); attr_len = 1; attr_over = false; st = _State.attr_name }
+HtmlCtx._clear_attr():
+ if !attr_over:
+  a = attr[..attr_len] as str
+  enc = a == "encoding" && !encoding_seen
+  font = a == "color" || a == "face" || a == "size"
+  if font: font_breakout = true
+  if enc:
+   encoding_seen = true
+   e = encoding[..encoding_len] as str
+   encoding_html = e == "text/html" || e == "application/xhtml+xml"
+ attr_len = 0; attr_over = false
+HtmlCtx._begin_attr(c byte) { attr[0] = _lower(c); attr_len = 1; attr_over = false; encoding_len = 0; st = _State.attr_name }
+
+HtmlCtx._encoding_byte(c byte):
+ if encoding_seen || attr_over || (attr[..attr_len] as str) != "encoding": return
+ if c == '&' || c == 0 || encoding_len == 32 { encoding_bad = true; return }
+ encoding[encoding_len] = _lower(c); encoding_len++
+
+HtmlCtx._begin_tag():
+ is_end = false; tag_len = 0; tag_over = false; self_closing = false
+ font_breakout = false; encoding_seen = false; encoding_html = false; encoding_bad = false; encoding_len = 0
+
+HtmlCtx._html_start(t str) bool:
+ if depth == 0: return true
+ e = &elements[depth - 1]
+ if e.ns == _Namespace.html || e.html_children: return true
+ if e.math_text && t != "mglyph" && t != "malignmark": return true
+ e.ns == _Namespace.math && (e.name[..e.len] as str) == "annotation-xml" && t == "svg"
+
+_breaks_foreign(t str) bool:
+ match t:
+  "b","big","blockquote","body","br","center","code","dd","div","dl","dt","em","embed": true
+  "h1","h2","h3","h4","h5","h6","head","hr","i","img","li","listing","menu","meta": true
+  "nobr","ol","p","pre","ruby","s","small","span","strong","strike","sub","sup","table","tt","u","ul","var": true
+  _: false
+
+_void_html(t str) bool:
+ match t:
+  "area","base","basefont","bgsound","br","col","embed","frame","hr","img","input": true
+  "keygen","link","meta","param","source","track","wbr": true
+  _: false
+
+HtmlCtx._pop_element(t str):
+ if depth == 0: return
+ e = &elements[depth - 1]
+ if (e.name[..e.len] as str) != t { blocked = true; return }
+ depth--
+
+HtmlCtx._element_namespace() _Namespace:
+ name = tag; t = name[..tag_len] as str
+ if !_html_start(t) && (_breaks_foreign(t) || (t == "font" && font_breakout)):
+  while depth > 0 && !_html_start(t): depth--
+ ns = if _html_start(t): (if t == "svg": _Namespace.svg elif t == "math": _Namespace.math else: _Namespace.html) else: elements[depth - 1].ns
+ if depth == 0 && ns == _Namespace.html: return ns
+ // These HTML insertion modes need more than a namespace stack. Do not try
+ // to recover them inside a foreign subtree, or resume after mismatched tags.
+ if ns == _Namespace.html && (t == "table" || t == "select" || t == "template" || t == "frameset") { blocked = true; return ns }
+ if ns == _Namespace.math && t == "annotation-xml" && encoding_bad { blocked = true; return ns }
+ if (ns != _Namespace.html && self_closing) || (ns == _Namespace.html && _void_html(t)): return ns
+ if depth == 32 { blocked = true; return ns }
+ e = _Element{ns=ns len=tag_len}
+ for i..tag_len: e.name[i] = tag[i]
+ e.html_children = (ns == _Namespace.svg && (t == "title" || t == "desc" || t == "foreignobject")) || (ns == _Namespace.math && t == "annotation-xml" && encoding_html)
+ e.math_text = ns == _Namespace.math && (t == "mi" || t == "mo" || t == "mn" || t == "ms" || t == "mtext")
+ elements[depth] = e; depth++
+ ns
 
 HtmlCtx._finish_tag():
  _clear_attr(); sub = 0; dashes = 0; mlen = 0
- if is_end || tag_over { st = _State.data; raw = _RawTag.none_ }
- else:
+ st = _State.data; raw = _RawTag.none_
+ if tag_over { if depth > 0: blocked = true }
+ elif is_end { name = tag; _pop_element(name[..tag_len] as str) }
+ elif _element_namespace() == _Namespace.html:
   match tag[..tag_len] as str:
    "script" { st = _State.script_data; raw = _RawTag.script }
    "style" { st = _State.style_data; raw = _RawTag.style }
@@ -114,9 +197,12 @@ HtmlCtx._finish_tag():
  is_end = false; tag_len = 0; tag_over = false
 
 HtmlCtx._exit_raw(c byte):
+ want = _raw_name(raw)
+ tag_len = 0; tag_over = false
+ for ch in want: _push_tag(ch)
  sub = 0; dashes = 0; mlen = 0; raw = _RawTag.none_
- if c == '>': st = _State.data
- else { st = _State.before_attr; is_end = true; tag_len = 0; tag_over = false; _clear_attr() }
+ if c == '>' { _pop_element(want); st = _State.data }
+ else { st = _State.before_attr; is_end = true; _clear_attr() }
 
 HtmlCtx._step_raw(c byte):
  if raw == _RawTag.plaintext: return
@@ -170,11 +256,12 @@ HtmlCtx._step_comment(c byte):
   _: if c == '>' { st = _State.data; sub = 0 } elif c == '-': sub = 1 else: sub = 0
 
 HtmlCtx._step(c byte):
+ if blocked: return
  match st:
   .data: if c == '<': st = _State.tag_open
   .tag_open:
-   if _is_alpha(c) { is_end = false; tag_len = 0; tag_over = false; _push_tag(c); st = _State.tag_name }
-   elif c == '/' { is_end = true; tag_len = 0; tag_over = false; st = _State.end_tag_open }
+   if _is_alpha(c) { _begin_tag(); _push_tag(c); st = _State.tag_name }
+   elif c == '/' { _begin_tag(); is_end = true; st = _State.end_tag_open }
    elif c == '!' { st = _State.markup; sub = 0 }
    elif c == '?': st = _State.decl
    elif c != '<': st = _State.data
@@ -183,41 +270,59 @@ HtmlCtx._step(c byte):
    elif c == '>' { st = _State.data; is_end = false }
    else { st = _State.decl; is_end = false }
   .tag_name:
-   if _is_space(c) || c == '/': st = _State.before_attr
+   if _is_space(c): st = _State.before_attr
+   elif c == '/': st = _State.self_close
    elif c == '>': _finish_tag()
    else: _push_tag(c)
   .before_attr:
-   if _is_space(c) || c == '/': return
+   if _is_space(c): return
+   elif c == '/': st = _State.self_close
    elif c == '>': _finish_tag()
    else: _begin_attr(c)
   .attr_name:
    if _is_space(c): st = _State.after_attr
-   elif c == '/' { _clear_attr(); st = _State.before_attr }
+   elif c == '/' { _clear_attr(); st = _State.self_close }
    elif c == '=': st = _State.before_value
    elif c == '>': _finish_tag()
    else: _push_attr(c)
   .after_attr:
    if _is_space(c): return
-   elif c == '/' { _clear_attr(); st = _State.before_attr }
+   elif c == '/' { _clear_attr(); st = _State.self_close }
    elif c == '=': st = _State.before_value
    elif c == '>': _finish_tag()
-   else: _begin_attr(c)
+   else { _clear_attr(); _begin_attr(c) }
   .before_value:
    if _is_space(c): return
    elif c == '"': st = _State.attr_dq
    elif c == '\'': st = _State.attr_sq
    elif c == '>': _finish_tag()
-   else: st = _State.attr_uq
-  .attr_dq: if c == '"' { _clear_attr(); st = _State.before_attr }
-  .attr_sq: if c == '\'' { _clear_attr(); st = _State.before_attr }
+   else { _encoding_byte(c); st = _State.attr_uq }
+  .attr_dq: if c == '"' { _clear_attr(); st = _State.before_attr } else: _encoding_byte(c)
+  .attr_sq: if c == '\'' { _clear_attr(); st = _State.before_attr } else: _encoding_byte(c)
   .attr_uq:
    if _is_space(c) { _clear_attr(); st = _State.before_attr }
    elif c == '>': _finish_tag()
+   else: _encoding_byte(c)
+  .self_close:
+   if c == '>' { self_closing = true; _finish_tag() }
+   else { st = _State.before_attr; _step(c) }
   .markup:
-   if sub == 0 { if c == '-': sub = 1 elif c == '>': st = _State.data else: st = _State.decl }
+   if sub == 0:
+    if c == '-': sub = 1
+    elif c == '[' && depth > 0 && elements[depth - 1].ns != _Namespace.html { st = _State.cdata_open; mlen = 1 }
+    elif c == '>': st = _State.data
+    else: st = _State.decl
    elif c == '-' { st = _State.comment; sub = 3 }
    elif c == '>' { st = _State.data; sub = 0 }
    else { st = _State.decl; sub = 0 }
+  .cdata_open:
+   want = "[CDATA["
+   if c != want[mlen]: blocked = true
+   else { mlen++; if mlen == want.len { st = _State.cdata; sub = 0 } }
+  .cdata:
+   if c == ']' { if sub < 2: sub++ }
+   elif c == '>' && sub == 2 { st = _State.data; sub = 0 }
+   else: sub = 0
   .comment: _step_comment(c)
   .decl: if c == '>': st = _State.data
   .script_data, .script_esc, .script_double: _step_script(c)
@@ -226,6 +331,10 @@ HtmlCtx._step(c byte):
 pkg HtmlCtx.feed(s str): for c in s: _step(c)
 
 HtmlCtx._mode() _Mode:
+ if blocked: return _Mode.deny
+ for i..depth:
+  e = &elements[i]; t = e.name[..e.len] as str
+  if e.ns != _Namespace.html && (t == "script" || t == "style"): return _Mode.deny
  match st:
   .data: _Mode.text
   .rcdata: if sub == 0: _Mode.text else: _Mode.deny
@@ -271,3 +380,33 @@ test "HTML5 tokenizer chunk invariance, comments, script escape, and RCDATA/RAWT
  rc.feed(" "); assert(rc._mode() == _Mode.text)
  rc.feed("</tit"); assert(rc._mode() == _Mode.deny)
  rc.feed("le>"); assert(rc.st == _State.data && rc._mode() == _Mode.text)
+
+test "foreign namespace tracking is invariant across feed boundaries":
+ for s in [
+  "<svg><textarea/><title><svg onload=\"",
+  "<svg><foreignObject><textarea>text</textarea ></foreignObject><title>",
+  "<math><mtext><svg><desc><textarea>text</textarea></desc></svg></mtext></math>",
+  "<math><annotation-xml encoding='APPLICATION/XHTML+XML'><textarea>",
+  "<svg><![CDATA[</svg><textarea>]]><title>"
+ ]:
+  a = ctx_new(); a.feed(s)
+  for cut in 0..=s.len:
+   b = ctx_new(); b.feed(s[..cut]); b.feed(s[cut..])
+   assert(a.st == b.st && a.raw == b.raw && a.sub == b.sub && a.depth == b.depth && a.blocked == b.blocked && a._mode() == b._mode())
+  c = ctx_new(); for i..s.len: c.feed(s[i..i+1])
+  assert(a.st == c.st && a.depth == c.depth && a._mode() == c._mode())
+
+test "foreign stack limits and ambiguous recovery deny interpolation permanently":
+ for s in [
+  "<svg><g></svg>",
+  "<svg><foreignObject><select>",
+  "<svg><foreignObject><table>",
+  "<svg><foreignObject><template>",
+  "<math><annotation-xml encoding='text&#47;html'>",
+  "<svg><abcdefghijklmnopqrstuvwxyz123456789>"
+ ]:
+  c = ctx_new(); c.feed(s); assert(c.blocked && c._mode() == _Mode.deny)
+  c.feed("</svg></math><p>"); assert(c._mode() == _Mode.deny)
+ c = ctx_new(); c.feed("<svg>")
+ for i..32: c.feed("<g>")
+ assert(c.blocked && c._mode() == _Mode.deny)

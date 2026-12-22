@@ -472,3 +472,58 @@ test "template HTML context fail-closed rejection, streaming prefix, raw trackin
  assert(ok_raw.as_str()=="<script>var a=1;</script><p>1</p>")
  tx=render_text("<script>{{ x }}</script><img onerror=\"{{ x }}\">",&c)?
  assert(tx.as_str()=="<script>1</script><img onerror=\"1\">")
+
+test "template foreign content cannot disguise executable interpolation as RCDATA":
+ c=ctx_new(); c.set("x","window.__pwn=1"); c.set_int("n",7); c.set_bool("ok",true)
+ c.set("open","<svg><textarea>")
+ for bad in [
+  "<svg><textarea><svg onload=\"{{ x }}\">",
+  "<svg><title><svg onload=\"{{ x }}\">",
+  "<SVG><TEXTAREA/><svg onload='{{ x }}'>",
+  "<svg><title/><svg onload={{ x }}>",
+  "<math><textarea><svg onload=\"{{ x }}\">",
+  "<svg><desc><svg><title><svg onload=\"{{ x }}\">",
+  "<math><mtext><svg><textarea><svg onload=\"{{ x }}\">",
+  "<math><mtext><mglyph><title><svg onload=\"{{ x }}\">",
+  "<math><annotation-xml><svg><title><svg onload=\"{{ x }}\">",
+  "<math><annotation-xml encoding='other' encoding='text/html'><textarea><svg onload=\"{{ x }}\">",
+  "<math><annotation-xml encoding encoding='text/html'><textarea><svg onload=\"{{ x }}\">",
+  "<math><annotation-xml encoding=\"{{ x }}\"><textarea>",
+  "<svg><script>{{ x }}</script>","<svg><style>{{ x }}</style>",
+  "<svg><![CDATA[{{ x }}]]></svg>",
+  "<svg><title><svg onload='{{ n }}'>","<svg><title><svg onload='{{ ok }}'>",
+  "<svg><title><svg onload='{{ missing }}'>","{{ raw open }}<svg onload='{{ x }}'>"
+ ]:
+  out=str.buf_from("keep:"); failed=false
+  render_html_into(bad,&c,&out) !bad_tmpl {failed=true}
+  assert(failed&&out.as_str()=="keep:")
+ for pfx in ["<svg><textarea>","<svg><title>","<svg><textarea/>"]:
+  out=str.buf_from(pfx); failed=false
+  render_html_into("<svg onload=\"{{ x }}\">",&c,&out) !bad_tmpl {failed=true}
+  assert(failed&&out.as_str()==pfx)
+
+test "template foreign integration points preserve HTML RCDATA and escaped SVG text":
+ c=ctx_new(); c.set("x","a<&\"")
+ for parts in [
+  ["<title>","</title>"], ["<textarea/>","</textarea>"],
+  ["<svg><title>","</title></svg>"], ["<svg><desc>","</desc></svg>"],
+  ["<svg><foreignObject><textarea>","</textarea></foreignObject></svg>"],
+  ["<svg><title><textarea>","</textarea></title></svg>"],
+  ["<math><mtext><textarea>","</textarea></mtext></math>"],
+  ["<math><annotation-xml encoding='TEXT/HTML'><title>","</title></annotation-xml></math>"],
+  ["<math><annotation-xml encoding=application/xhtml+xml><textarea>","</textarea></annotation-xml></math>"],
+  ["<svg><g/><title>","</title></svg>"],
+  ["<svg><foreignObject><textarea>ok</textarea></foreignObject></svg><p>","</p>"],
+  ["<svg><g><p>","</p>"], ["<svg><font color=red><p>","</p>"],
+  ["<svg><![CDATA[</svg><textarea>]]><title>","</title></svg>"]
+ ]:
+  src=str.buf_new(); src.push(parts[0]); src.push("{{ x }}"); src.push(parts[1])
+  want=str.buf_new(); want.push(parts[0]); want.push("a&lt;&amp;&quot;"); want.push(parts[1])
+  h=render_html(src.as_str(),&c)?; assert(h.as_str()==want.as_str())
+ c.set("x","window.__pwn=1")
+ for src in [
+  "<textarea><svg onload=\"{{ x }}\"></textarea>",
+  "<svg><foreignObject><textarea><svg onload=\"{{ x }}\"></textarea></foreignObject></svg>",
+  "<math><annotation-xml encoding='text/html'><textarea><svg onload=\"{{ x }}\"></textarea></annotation-xml></math>"
+ ]:
+  _=render_html(src,&c)?

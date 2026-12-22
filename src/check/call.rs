@@ -191,8 +191,8 @@ impl Checker<'_> {
         let fid = if call.type_args.is_empty() && let Some(&fid) = self.method_map[sid.0 as usize].get(name) {
             fid
         } else if !call.type_args.is_empty() {
-            let extra: Vec<TyId> = call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect();
-            match self.lookup_method(sid, name, &extra, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
+            let extra: Vec<TyId> = call.type_args.iter().map(|te| self.resolve_type_ctx(call.arena, ctx, te, call.span)).collect();
+            match self.lookup_method(call.arena, sid, name, &extra, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         } else {
             if self.generic_methods.is_empty() { return None; }
             let (tmod, tname, rargs) = match &self.types.structs[sid.0 as usize].generic_origin {
@@ -206,7 +206,7 @@ impl Checker<'_> {
                 self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut preset)
             };
             let Some(inferred) = inferred else { return Some(self.types.void); };
-            match self.instantiate_method(sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
+            match self.instantiate_method(call.arena, sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         };
         self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
         if let Some(r) = recv { self.retire_local_fn(call.arena, ctx, r); self.check_std_field_write(call.arena, ctx, r); }
@@ -224,7 +224,7 @@ impl Checker<'_> {
         let mut map = FxMap::default();
         let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &tmpl.params), call, tmpl.ret.as_ref(), &mut map)
             else { self.note_void_call(ctx, call, &tmpl); return self.types.void; };
-        let Some(fid) = self.instantiate_fn(tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
+        let Some(fid) = self.instantiate_fn(call.arena, tmod, name, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         self.finish_direct_call(ctx, fid, call)
     }
 
@@ -253,7 +253,7 @@ impl Checker<'_> {
         let mut map = FxMap::default();
         let Some(targs) = self.infer_call_targs(ctx, &tmpl.type_params, (tmod, &vparams), call, None, &mut map)
             else { return self.types.void; };
-        let Some(eid) = self.instantiate_enum(tmod, ename, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
+        let Some(eid) = self.instantiate_enum(call.arena, tmod, ename, &targs, call.span, ctx.report) else { return self.check_args_untyped(ctx, call); };
         self.check_enum_ctor(ctx, eid, vidx, call)
     }
 
@@ -459,7 +459,7 @@ impl Checker<'_> {
 
     pub(super) fn non_generic(&mut self, ctx: &FnCtx, call: &CallSite<'_>) {
         if ctx.report && !call.type_args.is_empty() {
-            for t in call.type_args { self.resolve_type_ctx(ctx, t, call.span); }
+            for t in call.type_args { self.resolve_type_ctx(call.arena, ctx, t, call.span); }
             self.diags.error("E111", call.span, "non-generic call takes no type arguments");
         }
     }

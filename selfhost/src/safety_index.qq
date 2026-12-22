@@ -135,7 +135,9 @@ indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str use
  if rv != NO: cur_vids.push(rv)
  else:
   use ow = safety_borrow.expr_owners(sc, cur, st)
-  for v in ow.b { if (v & SLICE_PARAM) == 0: cur_vids.push(v) }
+  for v in ow.b:
+   if safety_glob.is_global_owner(v): esc = "global variable"
+   elif (v & SLICE_PARAM) == 0: cur_vids.push(v)
   si = 1
   if cur_vids.len == 0:
    if safety_borrow.is_param_alias_expr(sc, st, cur): esc = "dereferenced parameter"
@@ -148,7 +150,8 @@ indirect_store_targets(sc *SCtx, st *State, target uint, out *Vec<uint>) str use
    for bi..st.borrows.len:
     if st.borrows[bi].src == v && !st.borrows[bi].inherited:
      o = st.borrows[bi].own
-     if (o & SLICE_PARAM) == 0 { safety_util.push_u_uniq(&next, o); has_loc = true }
+     if safety_glob.is_global_owner(o): esc = "global variable"
+     elif (o & SLICE_PARAM) == 0 { safety_util.push_u_uniq(&next, o); has_loc = true }
    if !has_loc:
     if has_glob_alias(st, v): esc = "global variable"
     elif (v < sc.is_param.len && sc.is_param[v] == 2) || (v < st.flags.len && (st.flags[v] & FL_PAL) != 0): esc = "dereferenced parameter"
@@ -179,9 +182,9 @@ _mark_ptr_param_inh(sc *SCtx,st *State,v,idx uint,through *Vec<uint>):
   if o==v || safety_util.has_u(through,o): continue
   for k..st.borrows.len: if st.borrows[k].src==v && st.borrows[k].own==o { st.borrows[k].inherited=true; break }
 
-retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) uses alloc mem io:
- for k..through.len { v=through[k]; safety_pointee.add_flat_other(sc,st,v,idx,NO); _mark_ptr_param_inh(sc,st,v,idx,through) }
- safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
+retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>,ao bool=false) uses alloc mem io:
+ for k..through.len { v=through[k]; safety_pointee.add_flat_other(sc,st,v,idx,NO,ao); if !ao: _mark_ptr_param_inh(sc,st,v,idx,through) }
+ safety_pointer.retain_arg(sc,st,id,place,root,arg,idx,ao)
 
 // A join can select multiple records. A field selects only the addresses
 // stored at its own offset, never the other borrows of its container.
@@ -227,16 +230,16 @@ store_pointees(sc *SCtx,st *State,actual,root uint) Vec<uint> uses alloc:
   for o in ow.b: if o<st.flags.len: safety_util.push_u_uniq(&out,o)
  out
 
-retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint,skip uint=NO) uses alloc mem io:
+retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint,skip uint=NO,ao bool=false) uses alloc mem io:
  sm=sc.sm; slot=NO
  use through=if sc.c_obn[idx]>0 || sc.c_oan[idx]>0: store_pointees(sc,st,actual,root) else: vec.new<uint>()
  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
  if ei.rk==RK_FIELD: slot=0
  if through.len>0 && slot<safety_pointer.PTR_ADDRESS:
-  for j..through.len { v=through[j]; safety_pointee.add_flat_other(sc,st,v,idx,skip); _mark_ptr_param_inh(sc,st,v,idx,&through) }
-  safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
- else: retain_store(sc,st,id,place,root,arg,idx,&through)
- if through.len==0 || root==NO: return
+  for j..through.len { v=through[j]; safety_pointee.add_flat_other(sc,st,v,idx,skip,ao); if !ao: _mark_ptr_param_inh(sc,st,v,idx,&through) }
+  safety_pointer.retain_arg(sc,st,id,place,root,arg,idx,ao)
+ else: retain_store(sc,st,id,place,root,arg,idx,&through,ao)
+ if ao || through.len==0 || root==NO: return
  for i..sc.c_obn[idx]:
   owner=sc.c_bp[sc.c_obs[idx]+i]
   if safety_util.has_u(&through,owner): continue

@@ -151,11 +151,18 @@ impl Checker<'_> {
         let closure_cap_flows = if conv_f {
             self.compute_closure_cap_flows(arena, &owning, &ret_b, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map)
         } else { FxMap::default() };
+        let mut st_ao = vec![Box::<[u64]>::default(); nf];
         if !conv_f {
             for v in [&mut backing, &mut ret_b, &mut st_g, &mut cl_a, &mut mp_a, &mut am_a] { v.fill(u64::MAX); }
             ret_a.fill(0);
             st_m.fill(Box::new([u64::MAX; 64]));
         } else {
+            for (fi, (rm, ra)) in st_m.iter().zip(&st_ma).enumerate() {
+                if ra.is_empty() { continue; }
+                let mut rows: Vec<u64> = ra.iter().enumerate().map(|(d, &a)| a & !rm.get(d).copied().unwrap_or(0)).collect();
+                while rows.last() == Some(&0) { rows.pop(); }
+                if !rows.is_empty() { st_ao[fi] = rows.into_boxed_slice(); }
+            }
             super::safety::lambda_flow::merge_store_mats(&mut st_m, &st_ma);
         }
         let iface_summary = self.compute_iface_summaries(&cl_a, &st_g, &st_m);
@@ -170,13 +177,15 @@ impl Checker<'_> {
         let mut sum = SafetySummaries {
             indirect_close,
             owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
-            fn_stores_arg: st_m, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
+            fn_stores_arg: st_m, fn_stores_arena: st_ao, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
+            globals: Default::default(),
         };
         if conv_f {
             self.compute_must_close_args(arena, &mut sum);
             self.classify_receivers(arena, &mut sum);
         }
+        sum.globals = self.compute_global_summaries(arena, &sum, &esc_ret);
         sum
     }
 

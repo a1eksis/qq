@@ -1,0 +1,183 @@
+/// Structural equality (`==` and `!=`) for value structs, tuples, and fixed-size arrays.
+
+import std/math
+
+struct Vec3: x, y, z f32
+struct Color: r, g, b, a byte
+struct Point: x, y i32
+struct Rect: min, max Point, color Color
+
+struct Padded:
+ tag byte
+ val u64
+ tail byte
+ f f64
+
+packed struct PackedRec:
+ a byte
+ b u64
+ c half
+
+struct Empty:
+struct WrapEmpty: e Empty, arr byte[0], earr Empty[4]
+
+enum Mode: idle, active, done
+struct Named:
+ id u32
+ mode Mode
+ label str
+ ptr const *u32
+
+const CONST_BYTES byte[4] = [10, 20, 30, 40]
+const CONST_U32 u32[3] = [7, 8, 9]
+
+mut g_eval_count uint = 0
+
+_side_empty(step uint) Empty uses state:
+ g_eval_count += step
+ Empty{}
+
+_side_zero_arr(step uint) byte[0] uses state:
+ g_eval_count += step
+ []
+
+_side_point(x, y i32, step uint) Point uses state:
+ g_eval_count += step
+ Point{=x =y}
+
+_maybe_point(ok bool, x, y i32) Point!bad:
+ if !ok: fail bad
+ Point{=x =y}
+
+_same<T>(a, b T) bool: a == b
+_diff<T>(a, b T) bool: a != b
+
+_checked_eq(a, b Point) bool req a == a && b == b: a == b
+
+_helper_fn(x uint) uint: x + 1
+_helper_fn2(x uint) uint: x + 2
+struct FnHolder: f fn(uint) uint, k u32
+
+test "value structs, nested structs, and tuples":
+ p1 = Point{1, -2}; p2 = Point{1, -2}; p3 = Point{1, 3}
+ assert(p1 == p2 && !(p1 != p2))
+ assert(p1 != p3 && !(p1 == p3))
+ assert(Point{4, 5} == Point{4, 5} && Point{4, 5} != Point{4, 6})
+
+ r1 = Rect{Point{0, 0}, Point{10, 20}, Color{1, 2, 3, 255}}
+ r2 = Rect{Point{0, 0}, Point{10, 20}, Color{1, 2, 3, 255}}
+ r3 = Rect{Point{0, 0}, Point{10, 20}, Color{1, 2, 4, 255}}
+ assert(r1 == r2 && r1 != r3)
+ assert(_same(r1, r2) && _diff(r1, r3))
+ assert(_checked_eq(p1, p2))
+
+ t1 (i32, str, byte) = (-5, "ok", 9)
+ t2 (i32, str, byte) = (-5, "ok", 9)
+ t3 (i32, str, byte) = (-5, "no", 9)
+ assert(t1 == t2 && t1 != t3)
+
+test "IEEE-754 float semantics in structs and arrays (NaN != NaN, -0.0 == +0.0)":
+ nan32 = (0.0 as f32) / (0.0 as f32)
+ neg0_32 = -(0.0 as f32)
+ pos0_32 = 0.0 as f32
+ assert(Vec3{neg0_32, 1.5, -2.5} == Vec3{pos0_32, 1.5, -2.5})
+ assert(!(Vec3{neg0_32, 1.5, -2.5} != Vec3{pos0_32, 1.5, -2.5}))
+ assert(!(Vec3{nan32, 1.0, 2.0} == Vec3{nan32, 1.0, 2.0}))
+ assert(Vec3{nan32, 1.0, 2.0} != Vec3{nan32, 1.0, 2.0})
+
+ a32 f32[3] = [neg0_32, 2.0, 3.0]
+ b32 f32[3] = [pos0_32, 2.0, 3.0]
+ c32 f32[3] = [nan32, 2.0, 3.0]
+ assert(a32 == b32 && a32 != c32 && c32 != c32 && !(c32 == c32))
+
+ nan64 = 0.0 / 0.0
+ p1 = Padded{tag=1 val=99 tail=2 f=-0.0}
+ p2 = Padded{tag=1 val=99 tail=2 f=0.0}
+ p3 = Padded{tag=1 val=99 tail=2 f=nan64}
+ assert(p1 == p2 && p3 != p3 && !(p3 == p3))
+
+test "padding bytes are never compared on padded structs":
+ a Padded
+ b Padded
+ trust:
+  ap = (&a) as *byte
+  bp = (&b) as *byte
+  for i..Padded.size:
+   ap[i] = 0xAA
+   bp[i] = 0x55
+ a.tag = 7; a.val = 123456789; a.tail = 3; a.f = 2.5
+ b.tag = 7; b.val = 123456789; b.tail = 3; b.f = 2.5
+ assert(a == b && !(a != b))
+ b.tail = 4
+ assert(a != b && !(a == b))
+
+test "packed structs, str fields, pointers, fn pointers, and fieldless enums":
+ pk1 = PackedRec{a=1 b=0x1122334455667788 c=42}
+ pk2 = PackedRec{a=1 b=0x1122334455667788 c=42}
+ pk3 = PackedRec{a=1 b=0x1122334455667789 c=42}
+ assert(pk1 == pk2 && pk1 != pk3)
+
+ k1 u32 = 10; k2 u32 = 10
+ n1 = Named{id=1 mode=Mode.active label="alpha" ptr=&k1}
+ n2 = Named{id=1 mode=Mode.active label="alpha" ptr=&k1}
+ n3 = Named{id=1 mode=Mode.active label="beta" ptr=&k1}
+ n4 = Named{id=1 mode=Mode.active label="alpha" ptr=&k2}
+ n5 = Named{id=1 mode=Mode.done label="alpha" ptr=&k1}
+ assert(n1 == n2 && n1 != n3 && n1 != n4 && n1 != n5)
+
+ fh1 = FnHolder{f=_helper_fn k=1}
+ fh2 = FnHolder{f=_helper_fn k=1}
+ fh3 = FnHolder{f=_helper_fn2 k=1}
+ assert(fh1 == fh2 && fh1 != fh3)
+
+test "fixed arrays, nested arrays, arrays of structs, and const arrays":
+ ba byte[16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+ bb byte[16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+ bc byte[16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99]
+ assert(ba == bb && ba != bc)
+
+ ua u32[4] = [10, 20, 30, 40]
+ assert(ua == [10, 20, 30, 40] && ua != [10, 20, 30, 41])
+
+ pts1 Point[3] = [Point{1, 2}, Point{3, 4}, Point{5, 6}]
+ pts2 Point[3] = [Point{1, 2}, Point{3, 4}, Point{5, 6}]
+ pts3 Point[3] = [Point{1, 2}, Point{3, 9}, Point{5, 6}]
+ assert(pts1 == pts2 && pts1 != pts3)
+
+ m1 u32[3][2] = [[1, 2, 3], [4, 5, 6]]
+ m2 u32[3][2] = [[1, 2, 3], [4, 5, 6]]
+ m3 u32[3][2] = [[1, 2, 3], [4, 9, 6]]
+ assert(m1 == m2 && m1 != m3)
+
+ cb byte[4] = [10, 20, 30, 40]
+ assert(CONST_BYTES == cb && cb == CONST_BYTES && CONST_BYTES == CONST_BYTES)
+ cu u32[3] = [7, 8, 10]
+ assert(CONST_U32 != cu && CONST_U32 == [7, 8, 9])
+
+test "zero-sized structs and arrays always compare equal and evaluate both operands once":
+ g_eval_count = 0
+ assert(_side_empty(1) == _side_empty(10))
+ assert(g_eval_count == 11)
+ assert(!(_side_empty(100) != _side_empty(1000)))
+ assert(g_eval_count == 1111)
+
+ g_eval_count = 0
+ assert(_side_zero_arr(2) == _side_zero_arr(20))
+ assert(g_eval_count == 22)
+ assert(!(_side_zero_arr(3) != _side_zero_arr(30)))
+ assert(g_eval_count == 55)
+
+ w1 WrapEmpty; w2 WrapEmpty
+ assert(w1 == w2 && !(w1 != w2))
+
+ g_eval_count = 0
+ assert(_side_point(1, 2, 5) == _side_point(1, 2, 7))
+ assert(g_eval_count == 12)
+
+test "fallible operands in structural equality":
+ ok = _maybe_point(true, 3, 4)? == _maybe_point(true, 3, 4)?
+ assert(ok)
+ failed = false
+ _ = _maybe_point(false, 1, 2) !bad { failed = true; Point{} }
+ assert(failed)
+ _ = math.abs_i64(-1)

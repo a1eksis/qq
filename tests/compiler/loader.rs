@@ -318,3 +318,27 @@ fn interpreter_preserves_explicit_exit_status() {
         assert_eq!(result.status.code(), Some(status), "{source}: {result:?}");
     }
 }
+
+#[test]
+fn sdk_version_marker_rejects_mismatch_and_allows_minimal_stub() {
+    let dir = TempDir::new("sdk_ver");
+    dir.write("std_stub/amount.qq", "num() uint: 3\n");
+    let main = dir.write("main.qq", "import std/amount: num\nmain() uint: num()\n");
+    assert!(load_and_check_opts_std(std::slice::from_ref(&main), CheckOpts::default(), Some(&dir.0.join("std_stub"))).is_ok());
+
+    dir.write("std_bad/_sdk.qq", "const _SDK_VERSION str = \"0.0.1\"\n");
+    dir.write("std_bad/amount.qq", "num() uint: 3\n");
+    let bad = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .env("QQ_STD", dir.0.join("std_bad"))
+        .args(["check", "--json"]).arg(&main).output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&bad.stdout);
+    assert!(out.contains("incompatible stdlib") && out.contains("0.0.1") && out.contains(env!("CARGO_PKG_VERSION")), "{out}");
+
+    dir.write("std_ok/_sdk.qq", &format!("const _SDK_VERSION str = \"{}\"\n", env!("CARGO_PKG_VERSION")));
+    dir.write("std_ok/amount.qq", "num() uint: 3\n");
+    let ok = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .env("QQ_STD", dir.0.join("std_ok"))
+        .args(["check", "--json"]).arg(&main).output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+}

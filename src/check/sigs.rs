@@ -78,7 +78,7 @@ impl Checked {
                         }
                         if !variants.is_empty() { parts.push(format!("\"variants\":{vs}")); }
                         let payloads: Vec<_> = variants.iter().filter(|v| !v.fields.is_empty()).map(|v| {
-                            format!("{{{},\"fields\":[{}]}}", json_kv("name", &v.name), json_fields(&v.fields).join(","))
+                            format!("{{{},\"fields\":[{}]}}", json_kv("name", &v.name), json_fields(&self.program.arena, &v.fields).join(","))
                         }).collect();
                         if !payloads.is_empty() { parts.push(format!("\"payloads\":[{}]", payloads.join(","))); }
                         enums.push(self.json_item(mi, name, &parts.join(",")));
@@ -95,7 +95,7 @@ impl Checked {
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
-                            json_fields(fields.iter().filter(|f| show_member(opts, &f.name)))
+                            json_fields(&self.program.arena, fields.iter().filter(|f| show_member(opts, &f.name)))
                         };
                         if !fs.is_empty() { parts.push(format!("\"fields\":[{}]", fs.join(","))); }
                         structs.push(self.json_item(mi, name, &parts.join(",")));
@@ -123,10 +123,10 @@ impl Checked {
                     Decl::Fn(fd) if self.show_generic_fn(mi, fd, opts) => {
                         let tps = self.receiver_params(mi, fd).iter().chain(&fd.type_params).map(String::as_str);
                         let ps: Vec<_> = fd.params.iter().map(|p| {
-                            json_param(&p.name, &fmt_type_expr(&p.ty), p.use_fields, p.default.map(default))
+                            json_param(&p.name, &fmt_type_expr(&self.program.arena, &p.ty), p.use_fields, p.default.map(default))
                         }).collect();
                         let mut fp = vec![format!("\"type_params\":{}", json_str_arr(tps))];
-                        let ret = fd.ret.as_ref().map_or_else(|| "void".into(), fmt_type_expr);
+                        let ret = fd.ret.as_ref().map_or_else(|| "void".into(), |t| fmt_type_expr(&self.program.arena, t));
                         let errs = fd.err_set.iter().flat_map(|es| es.add.iter().map(String::as_str));
                         push_fn_tail(&mut fp, &ps, &ret, errs, fd.effects.iter().map(String::as_str), super::safety_util::stmts_trust_kind(&self.program.arena, &fd.body));
                         let name = fd.recv.as_ref().map_or_else(|| fd.name.clone(), |r| format!("{r}.{}", fd.name));
@@ -241,7 +241,7 @@ impl Checked {
             }
             Decl::Enum { name, type_params, variants, .. } => {
                 if !type_params.is_empty() {
-                    let vs: Vec<_> = variants.iter().map(fmt_ast_variant).collect();
+                    let vs: Vec<_> = variants.iter().map(|v| fmt_ast_variant(&self.program.arena, v)).collect();
                     return Some(format!("enum {name}<{}>: {}", type_params.join(", "), vs.join(" ")));
                 }
                 let ei = self.types.enums.iter().find(|e| e.module == mi && e.name == *name && !e.name.contains('$'))?;
@@ -258,7 +258,7 @@ impl Checked {
                 let pk = if *packed { "packed " } else { "" };
                 if !type_params.is_empty() {
                     let fs = fmt_names(fields.iter().filter(|f| show_member(opts, &f.name))
-                        .map(|f| named(&f.name, fmt_type_expr(&f.ty))), opts.layout, false);
+                        .map(|f| named(&f.name, fmt_type_expr(&self.program.arena, &f.ty))), opts.layout, false);
                     return Some(format!("{pk}struct {name}<{}> {{{}}}", type_params.join(", "), fs));
                 }
                 let si = self.types.structs.iter().find(|s| s.module == mi && s.name == *name && !s.name.contains('$'))?;
@@ -392,10 +392,10 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
     if !fd.type_params.is_empty() { head.push_str(&format!("<{}>", fd.type_params.join(", "))); }
     let ps = fmt_names(fd.params.iter().map(|p| Named {
         use_fields: p.use_fields, default: p.default.map(|d| super::defaults::fmt_default_expr(arena, d, sm)),
-        ..named(&p.name, fmt_type_expr(&p.ty))
+        ..named(&p.name, fmt_type_expr(arena, &p.ty))
     }), layout, true);
     let mut line = format!("{head}({ps})");
-    if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&fmt_type_expr(ret)); }
+    if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&fmt_type_expr(arena, ret)); }
     if let Some(es) = &fd.err_set {
         line.push('!'); line.push_str(&es.add.join("|"));
         for s in &es.sub { line.push('-'); line.push_str(s); }
@@ -407,39 +407,39 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
     line
 }
 
-fn fmt_ast_variant(v: &EnumVariant) -> String {
+fn fmt_ast_variant(arena: &Arena, v: &EnumVariant) -> String {
     if v.fields.is_empty() { return v.name.clone(); }
-    let fs = fmt_names(v.fields.iter().map(|f| named(&f.name, fmt_type_expr(&f.ty))), false, false);
+    let fs = fmt_names(v.fields.iter().map(|f| named(&f.name, fmt_type_expr(arena, &f.ty))), false, false);
     format!("{}({})", v.name, fs)
 }
 
-pub(super) fn fmt_type_expr(te: &TypeExpr) -> String {
+pub(super) fn fmt_type_expr(arena: &Arena, te: &TypeExpr) -> String {
     match te {
         TypeExpr::Void => "void".into(), TypeExpr::Named(n) => n.clone(), TypeExpr::Qual(m, n) => format!("{m}.{n}"),
         TypeExpr::Generic { module, name, args } => {
-            let a = args.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
+            let a = args.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
             module.as_ref().map_or_else(|| format!("{name}<{a}>"), |m| format!("{m}.{name}<{a}>"))
         }
-        TypeExpr::Ptr { is_const, inner } => format!("{}*{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
-        TypeExpr::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, fmt_type_expr(inner)),
+        TypeExpr::Ptr { is_const, inner } => format!("{}*{}", if *is_const { "const " } else { "" }, fmt_type_expr(arena, inner)),
+        TypeExpr::Slice { is_const, inner } => format!("{}[]{}", if *is_const { "const " } else { "" }, fmt_type_expr(arena, inner)),
         TypeExpr::Array { inner, len } => {
             let mut base = &**inner; while let TypeExpr::Array { inner, .. } = base { base = inner; }
-            let n = match len { ArrayLen::Lit(n) => n.to_string(), ArrayLen::Const(c) => c.clone(), ArrayLen::Prop(t, p) => format!("{t}.{p}") };
-            if matches!(base, TypeExpr::Named(_) | TypeExpr::Qual(..) | TypeExpr::Generic { .. }) { format!("{}[{n}]", fmt_type_expr(inner)) }
-            else { format!("[{n}]{}", fmt_type_expr(inner)) }
+            let n = match len { ArrayLen::Lit(n) => n.to_string(), ArrayLen::Const(c) => c.clone(), ArrayLen::Prop(t, p) => format!("{t}.{p}"), ArrayLen::Expr(e) => super::defaults::fmt_const_expr_ast(arena, *e) };
+            if matches!(base, TypeExpr::Named(_) | TypeExpr::Qual(..) | TypeExpr::Generic { .. }) { format!("{}[{n}]", fmt_type_expr(arena, inner)) }
+            else { format!("[{n}]{}", fmt_type_expr(arena, inner)) }
         }
-        TypeExpr::Opt(i) => format!("?{}", fmt_type_expr(i)),
+        TypeExpr::Opt(i) => format!("?{}", fmt_type_expr(arena, i)),
         TypeExpr::FnPtr { params, ret } => {
-            let ps = params.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
-            ret.as_ref().map_or_else(|| format!("fn({ps})"), |r| format!("fn({ps}) {}", fmt_type_expr(r)))
+            let ps = params.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
+            ret.as_ref().map_or_else(|| format!("fn({ps})"), |r| format!("fn({ps}) {}", fmt_type_expr(arena, r)))
         }
         TypeExpr::Closure { params, ret, effects } => {
-            let ps = params.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
-            let mut s = ret.as_ref().map_or_else(|| format!("Fn({ps})"), |r| format!("Fn({ps}) {}", fmt_type_expr(r)));
+            let ps = params.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
+            let mut s = ret.as_ref().map_or_else(|| format!("Fn({ps})"), |r| format!("Fn({ps}) {}", fmt_type_expr(arena, r)));
             if !effects.is_empty() { s.push_str(" uses "); s.push_str(&effects.join(" ")); }
             s
         }
-        TypeExpr::Tuple(es) => format!("({})", es.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ")),
+        TypeExpr::Tuple(es) => format!("({})", es.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -448,8 +448,8 @@ fn json_str_arr<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 fn json_kv(k: &str, v: &str) -> String { format!("\"{k}\":\"{}\"", json_esc(v)) }
-fn json_fields<'a>(fields: impl IntoIterator<Item = &'a FieldDecl>) -> Vec<String> {
-    fields.into_iter().map(|f| json_param(&f.name, &fmt_type_expr(&f.ty), false, None)).collect()
+fn json_fields<'a>(arena: &Arena, fields: impl IntoIterator<Item = &'a FieldDecl>) -> Vec<String> {
+    fields.into_iter().map(|f| json_param(&f.name, &fmt_type_expr(arena, &f.ty), false, None)).collect()
 }
 
 fn json_param(name: &str, ty: &str, uf: bool, default: Option<String>) -> String {

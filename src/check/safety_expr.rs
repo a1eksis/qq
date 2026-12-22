@@ -239,13 +239,15 @@ impl Checker<'_> {
             {
                 self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, true);
                 self.close_target(arena, id, *recv, span, sum, sc, st, "close");
+                self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*func), None, id.0 | (1 << 30), span);
                 if self.fns[func.0 as usize].params.is_empty() { self.note_param_close(*recv, sc, st); }
                 return false;
             }
-            Some(ExprRes::IfaceCall { recv, .. }) if args.is_empty()
+            Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
                 self.close_target(arena, id, *recv, span, sum, sc, st, "close");
+                self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;
             }
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free))) if args.len() == 1 => {
@@ -261,8 +263,9 @@ impl Checker<'_> {
             }
             Some(ExprRes::Builtin(Builtin::DropVal(cf))) if args.len() == 1 => {
                 let arg = args[0].value;
-                if cf.is_some() {
+                if let Some(f) = cf {
                     self.close_target(arena, id, arg, span, sum, sc, st, "close");
+                    self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*f), None, id.0 | (1 << 30), span);
                     self.note_param_close(arg, sc, st);
                 } else { self.safety_expr(arena, arg, sum, sc, st, Dest::Read); }
                 return false;
@@ -285,6 +288,7 @@ impl Checker<'_> {
                     }
                     let key = id.0 | (1 << 30);
                     self.invalidate_target(arena, sum, sc, st, r, key, span);
+                    self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*push_fn), None, key, span);
                     if self.in_ar_place(arena, &sum.is_ar, r) { self.invalidate_target_arena(arena, sum, sc, st, r, span); }
                 }
                 return false;
@@ -383,6 +387,11 @@ impl Checker<'_> {
                 let pl = if let Expr::AddrOf(p) = arena.get_expr(a0.value).0 { *p } else { a0.value };
                 self.invalidate_target(arena, sum, sc, st, pl, key, span);
             },
+            Some(ExprRes::ExternFn(eid)) => {
+                if self.externs[eid.0 as usize].effects.0 & Effects::STATE.0 != 0 {
+                    self.invalidate_globals(sc, st, super::safety::globals::GLOB_ANY_BIT, None, key, span);
+                }
+            }
             Some(ExprRes::Builtin(_)) => {}
             Some(ExprRes::EnumConstruct(..)) => return any_esc,
             _ => {
@@ -406,6 +415,7 @@ impl Checker<'_> {
             self.wrapper_rebind(arena, (id, func), arg_owns, sum, sc, st)
         } else { None };
         self.invalidate_mut_ptr_args(arena, id, func, args, ord, span, sum, sc, st, key);
+        self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(func), None, key, span);
         if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
         if recv.is_none() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, None, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
         // Keep ordinary invalidation and escape checks, then install the pre-call value.
@@ -432,16 +442,21 @@ impl Checker<'_> {
             }
             if ae && at == self.types.str_ && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
                 && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
-            if ae && sum.stores_to_global(func, pi + 1) {
-                self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into());
+            if sum.stores_to_global(func, pi + 1) {
+                if ae { self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into()); }
+                else if !self.globals.is_empty() {
+                    let own = arg_owns.get(ai).cloned().unwrap_or_else(|| self.expr_owners(arena, args[ai].value, sum, sc, st));
+                    self.check_global_view_escape(&own, span, sum, sc);
+                }
             }
             if let Some((rv_e, rvid, can_st, _, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
                 if ae { self.taint_escape_arg(arena, rv_e, span, sum, sc, st); }
+                let own = sum.stored_owners(func, 0, pi + 1, &arg_owns[ai]);
                 if self.is_wrapper_recv(rv_e) {
-                    self.retain_wrapper(arena, rv_e, &arg_owns[ai], sum, sc, st);
+                    self.retain_wrapper(arena, rv_e, &own, sum, sc, st);
                 } else {
                     let through = self.store_pointees(arena, rv_e, rvid, sum, sc, st);
-                    self.retain_through(arena, id, (rv_e, rvid, &through), (args[ai].value, &arg_owns[ai], None), sum, sc, st);
+                    self.retain_through(arena, id, (rv_e, rvid, &through), (args[ai].value, &own, None), sum, sc, st);
                 }
             }
             ret_esc |= ae && pi < 63 && fm & (1u64 << (pi + 1)) != 0;
@@ -449,6 +464,7 @@ impl Checker<'_> {
         if let Some((rv, _, _, _, rloc)) = recv && arg_owns.len() > args.len() {
             self.taint_mut_ptr_args(arena, id, func, Some((rv, rloc)), args, ord, arg_escs, arg_owns, span, sum, sc, st);
         }
+        self.apply_out_globals(arena, func, recv.map(|r| r.0), args, ord, sum, sc, st);
         ret_esc
     }
 

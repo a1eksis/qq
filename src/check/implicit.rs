@@ -176,21 +176,21 @@ impl Checker<'_> {
 
     pub(super) fn drop_temp(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool, when: Temp) {
         if self.drops.implicit.temps.contains_key(&id) { return; }
-        if let Some((_, method)) = self.temp_owner(sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
+        if let Some((_, method)) = self.temp_owner(arena, sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
             self.drops.implicit.temps.insert(id, (method, when));
         }
     }
 
-    pub(super) fn drop_ignored(&mut self, sc: &SCtx, site: Binding, ty: TyId, span: Span) {
+    pub(super) fn drop_ignored(&mut self, arena: &Arena, sc: &SCtx, site: Binding, ty: TyId, span: Span) {
         if self.drops.implicit.by_site.contains_key(&site) { return; }
-        if let Some((index, _)) = self.temp_owner(sc, ty, span, sc.in_trust) {
+        if let Some((index, _)) = self.temp_owner(arena, sc, ty, span, sc.in_trust) {
             self.drops.implicit.by_site.insert(site, index);
         }
     }
 
-    fn temp_owner(&mut self, sc: &SCtx, ty: TyId, span: Span, trusted: bool) -> Option<(usize, FnId)> {
+    fn temp_owner(&mut self, arena: &Arena, sc: &SCtx, ty: TyId, span: Span, trusted: bool) -> Option<(usize, FnId)> {
         let caller = sc.auto.caller?;
-        let method = self.lookup_close_fn(ty, span, true)?;
+        let method = self.lookup_close_fn(arena, ty, span, true)?;
         let owners = &mut self.drops.implicit.owners;
         let index = owners.len();
         owners.push(Owner { method: Some(method), exits: LIVE, trusted, ..Owner::new(caller, span, ty) });
@@ -304,7 +304,7 @@ impl Checker<'_> {
                 self.emit_e130(sc, target.0, span, "replacement value borrows from the record being updated".into(), None, None);
             }
             if self.drops.implicit.owners[idx].method.is_none() {
-                let method = self.lookup_close_fn(ty, span, true);
+                let method = self.lookup_close_fn(arena, ty, span, true);
                 self.drops.implicit.owners[idx].method = method;
                 self.drops.implicit.owners[idx].span = span;
             }
@@ -350,13 +350,14 @@ impl Checker<'_> {
         let (ty, span) = (owner.ty, owner.span);
         let id = ExprId(v | (1 << 28));
         if owner.method.is_none() {
-            let Some(method) = self.lookup_close_fn(ty, span, true) else { return };
+            let Some(method) = self.lookup_close_fn(arena, ty, span, true) else { return };
             self.drops.implicit.owners[idx].method = Some(method);
         }
         if self.partial_drop(st, v, "", ty) || (self.explicit_close(ty) && st.closed_paths.keys().any(|(p, _)| *p == v)) {
             self.emit_e123(sc, id, span, format!("cannot implicitly close '{}' with a closed field", sc.name_of(v)));
         }
         self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
+        if let Some(m) = self.drops.implicit.owners[idx].method { self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(m), None, id.0, span); }
         if replace.is_none() {
             let active = std::mem::take(&mut sc.iter_owners);
             // The declaration identifies the owner but does not perform the close.
@@ -366,9 +367,7 @@ impl Checker<'_> {
             st.closed.insert(v);
         }
     }
-}
 
-impl Checker<'_> {
     pub(super) fn check_exit(&mut self, arena: &Arena, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         if sc.cleanups.iter().any(|scope| !scope.is_empty()) {
             let mut fail = st.clone();

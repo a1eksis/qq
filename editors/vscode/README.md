@@ -1,6 +1,6 @@
 # qq for VS Code
 
-Open a `.qq` file for syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. Completion, signature help, Go to Definition, Find All References, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
+Open a `.qq` file for syntax highlighting, one-space indentation and doc comments. In a trusted workspace the extension starts `qq lsp`. Completion, signature help, Go to Definition, Find All References, Rename Symbol, hover and diagnostics see unsaved edits in open files, including imports. Use the Outline to jump between declarations and tests.
 
 ## Install
 
@@ -25,6 +25,8 @@ code --install-extension qq.vsix
 Open `examples/latency/main.qq`. Press F12 on `summarize` to jump into `report.qq`. Press Shift+F12 on the definition to find its callers in `main.qq`. Edit its `///` comment without saving. Hover over the call in `main.qq` or request completion after `report.` to see the new text. Undo the edit and try **qq: Run File** or **qq: Test File**. Both commands save the active file and run it in the workspace folder.
 
 For a quick fix, type `main(): puts("hello")` in a new qq buffer. Use Quick Fix to add `uses io`. Format Document uses the compiler formatter.
+
+Press F2 on a symbol to rename it. The server checks bindings and affected source files before returning versioned edits, including references in closed local files. Use VS Code's rename preview to review the changes. Some structural interface, generic member and implicit runtime names require a manual rename. String-based lookups remain unchanged. See the [refactoring contract](../../STABILITY.md#editor-refactoring-evolving) for scope and resource limits.
 
 ## Read beside the source
 

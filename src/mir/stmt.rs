@@ -428,9 +428,9 @@ impl Lowerer<'_> {
     pub(super) fn emit_cmp(&mut self, op: BinOp, lv: Val, lt: TyId, rv: Val, rt: TyId) -> Local {
         use MBinOp as B;
         let types = &self.c.types;
+        if matches!(op, BinOp::Eq | BinOp::Ne) && lt == rt && matches!(types.get(lt), Ty::Struct(_) | Ty::Array { .. }) { return self.emit_agg_eq(op, lv, rv, lt); }
         if matches!(op, BinOp::Eq | BinOp::Ne) && (types.is_slice_like(lt) || types.is_slice_like(rt)) {
-            let st = if types.is_slice_like(lt) { lt } else { rt };
-            let esz = types.layout(types.elem_ty(st).unwrap_or(types.u8_)).size;
+            let esz = types.layout(types.elem_ty(if types.is_slice_like(lt) { lt } else { rt }).unwrap_or(types.u8_)).size;
             let (ls, rs) = (self.val_to_slice_addr(lv, lt), self.val_to_slice_addr(rv, rt));
             let eq = self.emit_slice_eq(ls, rs, esz);
             return if op == BinOp::Ne { let z = self.const_u64(0); self.bin(B::Eq, eq, z) } else { eq };

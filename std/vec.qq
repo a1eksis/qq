@@ -1,10 +1,12 @@
 /// Generic dynamic array `Vec<T>` with overflow-checked growth.
 
 import std/sort
+import std/iter
 
 const _UMAX=0xffff_ffff_ffff_ffff
 const _IMAX=0x7fff_ffff_ffff_ffff
 
+/// Generic dynamic array with bounds-checked access and deterministic element drops.
 struct Vec<T>: ptr *T, len,cap uint
 
 _oom() uses alloc { p=trust { alloc(_UMAX) }; assert((p as uint)==0x10) }
@@ -123,6 +125,8 @@ Vec<T>.truncate(n uint):
 Vec<T>.clear(): truncate(0)
 /// Borrow all elements as a mutable slice. Finish using it before mutating the vector.
 Vec<T>.as_slice() []T: self[..]
+/// Borrow elements, including owners, as read-only pointers. Keep the vector unchanged while using the iterator or its pointers.
+Vec<T>.iter_ref() iter.Refs<T>: iter.refs<T>(self[..])
 /// Appends `s` for non-owning `T`. Self-aliasing is safe across reallocation.
 Vec<T>.extend_slice(s const []T) uses alloc:
  assert(!T.has_close); n=s.len
@@ -263,9 +267,11 @@ _cmp_key<K>(a,b K) int:
  else { assert(false); 0 }
 
 /// Sorts elements in ascending order by key (supports `str`, integers, floats, and `bool`).
+/// String keys are compared before moving elements, including keys borrowed from inline fields.
 Vec<T>.sort_by_key<K>(key Fn(const *T) K):
  if len<=1||T.size==0: return
- if !(K.kind=="str"||K.is_int||K.is_float||K.kind=="bool") { assert(false); return }
+ if K.kind=="str" { sort_by(|a,b| _cmp_key<K>(key(a),key(b))); return }
+ if !(K.is_int||K.is_float||K.kind=="bool") { assert(false); return }
  trust:
   p=ptr as const *T
   if len>16:
@@ -325,171 +331,3 @@ VecIntoIter<T>.close() uses alloc:
    else: drop_val(trust { ptr+i*T.size })
  trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
  idx=0; len=0
-
-test "zero-filled numeric vectors":
- for n in [0,1,7,8,17,257]:
-  v=zeros<uint>(n); assert(v.len==n && v.cap==n)
-  for x in v: assert(x==0)
-  v.push(7); v.grow_zeros(n)
-  assert(v.len==n+1 && v[n]==7)
-  m=v.cap+1; v.grow_zeros(m)
-  assert(v.len==m && v[n]==7 && v[m-1]==0)
-  v[0]=8; cap=v.cap; v.reset_zeros(n); assert(v.len==n)
-  v.grow_zeros(m); assert(v.cap==cap)
-  for x in v: assert(x==0)
- b=zeros<byte>(33); b[16]=9
- assert(b[15]==0 && b[16]==9 && b[17]==0)
- f=zeros<f64>(2); i=zeros<int>(2); flags=zeros<bool>(2)
- assert(f[1]==0.0 && i[1]==0 && !flags[1])
- flags[0]=true; flags.grow_zeros(3); assert(flags[0] && !flags[2])
- flags.reset_zeros(1); assert(!flags[0])
-
-struct _Fill12: a,b,c word
-test "grow_fill preserves values across reuse and growth":
- v=filled<uint>(3,7)
- assert(v.len==3 && v.cap==3)
- v.grow_fill(0,9); v[0]=5
- v.grow_fill(2,0); assert(v.len==3&&v[2]==7)
- v.grow_fill(17,11)
- assert(v.len==17&&v[0]==5&&v[1]==7&&v[2]==7)
- for i in 3..17: assert(v[i]==11)
- for sz in [1,3,4,7,8,15,16,31,32,65,131]:
-  vb=new<byte>(); vb.push(0xaa); vb.grow_fill(sz+1,0x5c); assert(vb[0]==0xaa)
-  for i in 1..sz+1: assert(vb[i]==0x5c)
-  vb.grow_fill(sz+35,0); assert(vb[sz]==0x5c&&vb[sz+1]==0&&vb[sz+34]==0)
-  vw=new<word>(); vw.push(1); vw.grow_fill(sz+1,0xdead_beef); assert(vw[0]==1)
-  for i in 1..sz+1: assert(vw[i]==0xdead_beef)
- vf=new<f32>(); vf.grow_fill(37,1.5 as f32); for i..37: assert(vf[i]==(1.5 as f32))
- vd=new<f64>(); vd.grow_fill(19,-2.25); for i..19: assert(vd[i]==-2.25)
- v12=new<_Fill12>(); v12.grow_fill(9,_Fill12{a=1 b=2 c=3})
- for i..9: assert(v12[i].a==1&&v12[i].b==2&&v12[i].c==3)
- z=filled(0,_Zst{}); assert(z.len==0&&z.cap==0)
- z.grow_fill(16,_Zst{}); assert(z.len==16)
-
-test "generic Vec<uint> and Vec<byte>":
- v=new<uint>(); assert(v.is_empty())
- if _=v.last(): assert(false)
- for i..20: v.push(i*3)
- assert(v.len==20&&!v.is_empty()&&v.get(10)==30&&(v.last()??999)==57&&(v.pop()??0)==57&&v.len==19)
- assert(v.swap_remove(1)==3&&v.len==18&&v.get(1)==54&&v.swap_remove(17)==51&&v.len==17)
- v.clear(); assert(v.is_empty()&&v.len==0)
- for x in [1,2,3,4,5]: v.push(x)
- v.reverse(); sl=v.as_slice()
- assert(sl.len==5&&sl[0]==5&&sl[1]==4&&sl[2]==3&&sl[3]==2&&sl[4]==1)
- b=with_cap<byte>(4); b.push('o'); b.push('k'); b.set(1,'!'); b.reverse()
- assert(b.len==2&&b.get(0)=='!'&&b.get(1)=='o')
- vv=new<Vec<uint>>(); assert(vv.as_slice().len==0)
- i0=new<uint>(); i0.push(42); i0.push(99); vv.push(i0)
- i1=new<uint>(); i1.push(7); vv.push(i1)
- assert(vv.len==2&&(&vv[0]).get(1)==99&&(&vv[1]).get(0)==7)
- nested=vv.as_slice()
- assert(nested.len==2&&nested[0][1]==99&&nested[1][0]==7)
- cv=new<uint>(); for i..40: cv.push((i*17+3)%40)
- tg=25; mv=10; dir=-1
- assert((cv.find_by(|p| *p==tg)??999)<40&&cv.any(|p| *p>30)&&cv.all(|p| *p<40)&&!cv.all(|p| *p<39))
- cv.retain(|p| *p>=mv); assert(cv.len==30&&cv.all(|p| *p>=mv))
- cv.sort_by(|a,b| if *a<*b: -dir elif *a>*b: dir else: 0)
- assert(cv.get(0)==39&&cv.get(29)==10)
- for k in 1..cv.len: assert(cv.get(k-1)>=cv.get(k))
- ov=new<Vec<uint>>(); for i..6 { iv=new<uint>(); iv.push(i); ov.push(iv) }
- ov.retain(|p| p.get(0)%2==0); assert(ov.len==3)
-
-struct _Probe: p,n uint
-_Probe.close() uses mem: (p as *uint)[0]+=n
-test "Vec transfers removed owners and closes discarded ones once":
- n=0; p=(&n) as uint; v=new<_Probe>()
- for i..4: v.push(_Probe{p 1<<i})
- v.truncate(5); v.reverse(); assert(n==0)
- b=v.swap_remove(1); assert(b.n==4&&n==0); b.close(); assert(n==4)
- a=v.pop() else trap(); assert(a.n==2&&n==4); a.close()
- v.set(1,_Probe{p 16}); assert(n==7); v.truncate(1); assert(n==23)
- v.clear(); v.clear(); assert(n==31)
- v.push(_Probe{p 32}); v.push(_Probe{p 64})
- v.retain(|x| x.n==64); assert(n==63); v.close(); assert(n==127)
-
-test "Vec borrows owners and compacts after the first rejection":
- n=0; seen=0; v=new<_Probe>()
- if _=v.at(0): assert(false)
- for i..5: v.push(_Probe{(&n) as uint 1<<i})
- if _=v.at(v.len): assert(false)
- p=v.at(3) else trap(); assert(p.n==8&&n==0)
- v.retain(|x| { seen+=x.n; (x.n&10)==0 }); assert(seen==31&&n==10&&v.len==3)
- q=v.at(1) else trap(); assert(q.n==4&&v[0].n==1&&v[2].n==16)
- v.close(); assert(n==31)
-
-struct _SortOwner: drops,key uint, tail byte[113]
-_SortOwner.close() uses mem: (drops as *uint)[key]++
-
-test "Vec sort preserves owners through insertion, heap and reverse":
- sum=0; sm=new<_Probe>()
- for i in [2,3,4,5,6,7,8,9,1]: sm.push(_Probe{(&sum) as uint i})
- sm.sort_by(|x,y| (x.n as int)-(y.n as int))
- for i..9: assert(sm[i].n==i+1)
- assert(sum==0); sm.close(); assert(sum==45)
- for n in [0,1,2,7,8,9,31,32,33,49]:
-  dr uint[49]; p=dr.ptr as uint; v=with_cap<_SortOwner>(n)
-  for i..n { k=(i*17)%n; x=_SortOwner{drops=p key=k}; x.tail[112]=k as byte; v.push(x) }
-  v.sort_by(|a,b| (a.key as int)-(b.key as int))
-  for i..n: assert(v[i].key==i&&v[i].tail[112]==i as byte)
-  v.sort_by(|a,b| (b.key as int)-(a.key as int))
-  for i..n: assert(v[i].key==n-1-i&&dr[i]==0)
-  v.close(); for i..n: assert(dr[i]==1)
-
-struct _Zst:
-test "Vec sorts zero-size elements, equal keys and inconsistent comparisons":
- zv=with_cap<_Zst>(4); zv.push(_Zst{}); zv.push(_Zst{}); zv.reserve(16)
- assert(zv.len==2&&zv.cap>=18)
- assert(zv.as_slice().len==2)
- zv.reverse(); zv.sort_by(|_a,_b| 0); zv.retain(|_x| true)
- if _=zv.pop(): assert(zv.len==1) else: assert(false)
- zv.extend_from_within(0,1); zs=zv[0..1]; zv.push(zs[0])
- assert(zv.len==3)
- eqv=with_cap<uint>(128); for _..128: eqv.push(7)
- eqv.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
- for i..128: assert(eqv[i]==7)
- op=with_cap<uint>(256); for i..128 { op.push(i) }; for i..128 { op.push(127-i) }
- op.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
- for i..256: assert(op[i]==(i>>1))
- // Non-SWO comparators must terminate in-bounds and preserve all elements.
- ns1=with_cap<uint>(96); ns2=with_cap<uint>(96)
- for i..96 { ns1.push(i+1); ns2.push(i+1) }
- ns1.sort_by(|_a,_b| -1); ns2.sort_by(|_a,_b| 1)
- s1=0; s2=0; for i..96 { s1+=ns1[i]; s2+=ns2[i] }
- assert(s1==4656&&s2==4656)
-
-test "Vec extends empty, full and partial ranges with and without growth":
- chars=with_cap<byte>(8); chars.extend_slice("view")
- chars.extend_from_within(0,4)
- assert(chars.len==8&&chars[0]=='v'&&chars[3]=='w'&&chars[4]=='v'&&chars[7]=='w')
- v=new<uint>()
- v.extend_from_within(0,0)
- assert(v.len==0&&v.cap==0)
- for i..8: v.push(i)
- v.extend_from_within(0,v.len)
- v.extend_from_within(6,10)
- v.extend_from_within(v.len,v.len)
- assert(v.len==20)
- for i..16: assert(v[i]==(i&7))
- for i..4: assert(v[i+16]==((i+6)&7))
-
-mut _zst_drops uint = 0
-struct _ZstOwn:
-_ZstOwn.close() uses state { _zst_drops++ }
-test "Vec.into_iter drains owned and zero-sized elements on full and early exit":
- drops=0
- if true:
-  v=with_cap<_Probe>(4)
-  for i..4: v.push(_Probe{(&drops) as uint 1<<i})
-  seen=0
-  for x in v.into_iter():
-   seen+=x.n
-   if x.n==2: break
-  assert(seen==3)
- assert(drops==15)
- _zst_drops=0
- if true:
-  zv=with_cap<_ZstOwn>(3); for _..3: zv.push(_ZstOwn{})
-  n=0
-  for _ in zv.into_iter() { n++; break }
-  assert(n==1)
- assert(_zst_drops==3)

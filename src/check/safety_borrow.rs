@@ -44,6 +44,9 @@ impl Checker<'_> {
             Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => {
                 if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); }
             }
+            Expr::Ident(_) if let Some(ExprRes::Global(gid)) = self.expr_res.get(&id) => {
+                out.insert(super::safety::globals::global_owner(gid.0));
+            }
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => { self.pointer_roots(arena, id, sum, sc, st, out); self.collect_place_owners(arena, *base, sum, sc, st, out); }
             Expr::Deref(inner) => {
                 let before = out.len();
@@ -184,10 +187,12 @@ impl Checker<'_> {
                     if let Some(f) = self.known_fn(*callee, args.len()) {
                         return self.collect_call_owners(arena, id, None, f, args, sum, sc, st, out);
                     }
-                    if let Some(ExprRes::IfaceCall { recv, .. }) = res {
+                    if let Some(ExprRes::IfaceCall { recv, iface, method }) = res {
                         self.collect_place_owners(arena, *recv, sum, sc, st, &mut out.0);
-                    } else if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) && self.is_escape_expr_ty(id) {
-                        self.collect_owners(arena, *callee, sum, sc, st, out);
+                        super::safety::globals::push_global_owners(sum.globals.iface_ret_mask(*iface, *method), &mut out.0);
+                    } else if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. }) | matches!(t, Ty::FnPtr { .. })) && self.is_escape_expr_ty(id) {
+                        if self.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) { self.collect_owners(arena, *callee, sum, sc, st, out); }
+                        super::safety::globals::push_global_owners(sum.globals.fnptr_ret_mask(self.expr_ty[callee.0 as usize]), &mut out.0);
                     }
                     for (i, a) in args.iter().enumerate() {
                         self.collect_owners_any(arena, a.value, sum, sc, st, &mut out.0);
@@ -231,7 +236,8 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn collect_call_owners(&self, arena: &Arena, id: ExprId, recv: Option<ExprId>, func: FnId, args: &[CallArg], sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
-        let (fm, fa) = (sum.fn_ret_borrows[func.0 as usize], sum.fn_ret_arena[func.0 as usize]);
+        let (fm, fa, fg) = (sum.fn_ret_borrows[func.0 as usize], sum.fn_ret_arena[func.0 as usize], sum.globals.fn_ret_mask(func));
+        if fg != 0 { super::safety::globals::push_global_owners(fg, &mut out.0); }
         if fm == 0 && fa == 0 { return; }
         if recv.is_none() && let Some(sv) = sc.self_vid {
             if fm & 1 != 0 { out.0.insert(sv); }
@@ -302,7 +308,7 @@ impl Checker<'_> {
         let push_borrows = |vid: VarId, out: &mut Vec<(String, String, String)>| {
             if let Some(bs) = st.borrows.get(&vid) {
                 let is_p = sc.params.contains_key(&vid);
-                for &o in bs { if !(is_p && st.inherited.contains(&(vid, o))) { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); } }
+                for &o in bs { if !(is_p && st.inherited.contains(&(vid, o))) { out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new())); } }
             }
         };
         match self.expr_res.get(&cur) {
@@ -340,7 +346,7 @@ impl Checker<'_> {
                 for (rk, dn, _) in tmp { out.push((rk, dn, String::new())); }
                 let mut bs = FxSet::default();
                 self.collect_ptr_borrows(arena, *inner, sc, st, &mut bs);
-                for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }
+                for o in bs { out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new())); }
             }
             _ => {}
         }

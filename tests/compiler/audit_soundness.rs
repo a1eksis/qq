@@ -318,3 +318,157 @@ f() uses alloc sync state panic:
  _ = ch.try_send(Racer{{x = 1}})
 "));
 }
+
+#[test]
+fn c6_strmap_key_lifetimes_and_arena_stores() {
+    let dir = TempDir::new("audit_c6");
+    rejects_any(&dir, "strmap_key_grow", "
+import std/map
+import std/str
+f() uses alloc:
+ use m = map.str_new(); use k = str.buf_from(\"a\")
+ m.set(k.as_str(), 1); k.push(\"b\"); _ = m.get(\"a\")
+", &["E130"]);
+    rejects_any(&dir, "strmap_key_inc", "
+import std/map
+import std/str
+f() uses alloc:
+ use m = map.str_new(); use k = str.buf_from(\"a\")
+ _ = m.inc(k.as_str(), 1); k.push(\"b\"); _ = m.get(\"a\")
+", &["E130"]);
+    rejects_any(&dir, "strmap_key_scope", "
+import std/map
+import std/str
+f() uses alloc:
+ use m = map.str_new()
+ if true { use k = str.buf_from(\"a\"); m.set(k.as_str(), 1) }
+ _ = m.get(\"a\")
+", &["E122", "E130"]);
+    rejects_any(&dir, "strmap_clone_key_owner", "
+import std/map
+import std/str
+f() uses alloc:
+ use m = map.str_new(); use k = str.buf_from(\"a\")
+ m.set(k.as_str(), 1); use c = m.clone(); k.push(\"b\"); _ = c.get(\"a\")
+", &["E130"]);
+    rejects_any(&dir, "strmap_entries_key_owner", "
+import std/map
+import std/str
+f() uses alloc:
+ use m = map.str_new(); use k = str.buf_from(\"a\")
+ m.set(k.as_str(), 1); use es = m.entries(); k.push(\"b\"); _ = es.len
+", &["E130"]);
+    accepts(&dir, "strmap_arena_dup_append_ok", "
+import std/map
+import std/mem
+f() uses alloc:
+ use a = mem.arena_new(256); use m = map.str_new()
+ m.set(a.dup(\"a\") ?? \"\", 1); m.set(a.dup(\"b\") ?? \"\", 2); _ = m.get(\"a\")
+");
+    rejects_any(&dir, "strmap_arena_reset_err", "
+import std/map
+import std/mem
+f() uses alloc:
+ use a = mem.arena_new(256); use m = map.str_new()
+ m.set(a.dup(\"a\") ?? \"\", 1); a.reset(); _ = m.get(\"a\")
+", &["E130"]);
+    rejects_any(&dir, "strmap_arena_mixed_err", "
+import std/map
+import std/mem
+import std/str
+pick(c bool, x, y str) str: if c: x else: y
+f() uses alloc:
+ use a = mem.arena_new(256); use b = str.buf_from(\"b\"); use m = map.str_new()
+ m.set(pick(true, a.dup(\"a\") ?? \"\", b.as_str()), 1); b.push(\"!\"); _ = m.get(\"a\")
+", &["E130"]);
+}
+
+#[test]
+fn c7_global_borrows_aliasing_and_escape() {
+    let dir = TempDir::new("audit_c7");
+    rejects_any(&dir, "glob_transitive_mut", "
+import std/str
+mut G = str.buf_new()
+bump() uses alloc state: G.push(\"!\")
+relay() uses alloc state: bump()
+f() uses alloc state:
+ G.push(\"hi\"); s = G.as_str(); relay(); _ = s.len
+", &["E130"]);
+    rejects_any(&dir, "glob_out_param", "
+import std/str
+mut G = str.buf_new()
+fill(d *str) uses state: *d = G.as_str()
+bump() uses alloc state: G.push(\"!\")
+f() uses alloc state:
+ G.push(\"hi\"); s = \"\"; fill(&s); bump(); _ = s.len
+", &["E130"]);
+    rejects_any(&dir, "glob_drop_mut", "
+import std/str
+mut G = str.buf_new()
+struct W: x uint
+W.close() uses alloc state: G.push(\"!\")
+f() uses alloc state:
+ G.push(\"hi\"); s = G.as_str()
+ if true { use w = W{x = 1}; _ = w.x }
+ _ = s.len
+", &["E130"]);
+    rejects_any(&dir, "glob_extern_state", "
+import std/str
+mut G = str.buf_new()
+extern \"C\" ext_mut() uses state
+f() uses alloc state mem:
+ G.push(\"hi\"); s = G.as_str(); ext_mut(); _ = s.len
+", &["E130"]);
+    accepts(&dir, "glob_close_reinit_ok", "
+import std/str
+mut G = str.buf_new()
+f() uses alloc state:
+ G.push(\"hi\"); G.close(); G.push(\"ok\"); _ = G.as_str().len
+");
+    rejects_any(&dir, "glob_call_alias", "
+import std/str
+mut G = str.buf_new()
+touch(s str) uses alloc state { G.push(\"!\"); _ = s.len }
+f() uses alloc state:
+ G.push(\"hi\"); touch(G.as_str())
+", &["E132"]);
+    accepts(&dir, "glob_seq_nested_ok", "
+import std/str
+mut G = str.buf_new()
+bump(x uint) uint uses alloc state { G.push(\"!\"); x + 1 }
+f() uses alloc state: _ = bump(bump(1))
+");
+    rejects_any(&dir, "glob_to_glob_escape", "
+import std/str
+mut G1 = str.buf_new()
+mut G2 str = \"\"
+f() uses alloc state:
+ G1.push(\"hi\"); G2 = G1.as_str()
+", &["E122"]);
+}
+
+#[test]
+fn c8_closure_direct_self_aliasing() {
+    let dir = TempDir::new("audit_c8");
+    rejects_any(&dir, "closure_direct_self", "
+import std/vec
+f() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ g = |s const []uint| { v.push(2); _ = s.len }
+ g(v[..])
+", &["E132"]);
+    rejects_any(&dir, "closure_iife_self", "
+import std/vec
+f() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ (|s const []uint| { v.push(2); _ = s.len })(v[..])
+", &["E132"]);
+    rejects_any(&dir, "closure_nested_mut", "
+import std/vec
+pair(s const []uint, n uint): _ = s.len + n
+f() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ g = |x uint| { v.push(x); v.len }
+ pair(v[..], g(9))
+", &["E132"]);
+}

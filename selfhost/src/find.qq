@@ -17,7 +17,7 @@ modules(sp *Pool,sdir str) Vec<str>!io uses alloc io mem:
  dl=fs.list_dir(sdir)?
  paths=vec.new<str>()
  for nm in dl.names:
-  if nm.len<=3 || !str.ends_with(nm,".qq"): continue
+  if nm.len<=3 || nm[0]=='_' || !str.ends_with(nm,".qq"): continue
   paths.push(pkg_cache.join_raw(sp,sdir,nm))
  sort_strs(&paths)
  paths
@@ -148,6 +148,7 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
  for fp in *paths:
   if !fs.is_file(fp): continue
   stem=str.path_stem(fp); nm=fp[fp.len-stem.len-3..]
+  if !finding && !as_json { sb.push(stem); sb.push_byte('\n'); continue }
   src=fs.read_all(fp) !_ {
    if finding: return (nm,"qq find: cannot read module")
    continue
@@ -167,16 +168,11 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
    continue
   loc=li.nlines; mdoc=if loc>0: doc.strip_doc(get_line(src,&li,1)) else: ""
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
-  if as_json:
-   if cnt > 0: sb.push_byte(',')
-   sb.push("{\"name\":"); push_jstr(sb, stem)
-   sb.push(f",\"loc\":{loc},\"types\":{nt},\"fns\":{nf}")
-   if mdoc.len > 0 { sb.push(",\"doc\":"); push_jstr(sb, mdoc) }
-   sb.push_byte('}')
-  else:
-   sb.push(stem); sb.push(f" {loc}L {nt}T {nf}F")
-   if mdoc.len > 0 { sb.push(" — "); sb.push(mdoc) }
-   sb.push_byte('\n')
+  if cnt > 0: sb.push_byte(',')
+  sb.push("{\"name\":"); push_jstr(sb, stem)
+  sb.push(f",\"loc\":{loc},\"types\":{nt},\"fns\":{nf}")
+  if mdoc.len > 0 { sb.push(",\"doc\":"); push_jstr(sb, mdoc) }
+  sb.push_byte('}')
   cnt++
  if keep: search(terms,sp,sb)
  elif finding: render(&hits,as_json,sb)

@@ -144,7 +144,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         c.propagate_effects();
         c.recompute_global_offsets(true);
         if c.types.structs.len() > pre_s || c.types.enums.len() > pre_e {
-            c.step_mono_types_from(pre_s, pre_e, true);
+            c.step_mono_types_from(&arena, pre_s, pre_e, true);
         }
         c.expr_err.clear();
         c.expr_has_err.fill(false);
@@ -315,24 +315,24 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn step_types(&mut self, modules: &[Module], report: bool) -> Option<Span> {
+    pub(super) fn step_types(&mut self, arena: &Arena, modules: &[Module], report: bool) -> Option<Span> {
         let mut changed = None;
         for (mi, m) in modules.iter().enumerate() {
             for (di, d) in m.decls.iter().enumerate() {
                 if self.is_dup(mi, di) { continue; }
                 match d {
                     Decl::Struct { name, type_params, fields, span, .. } if type_params.is_empty() => {
-                        if let Some(&sid) = self.struct_map[mi].get(name) && self.layout_struct(sid, mi, fields, None, report) { changed = Some(*span); }
+                        if let Some(&sid) = self.struct_map[mi].get(name) && self.layout_struct(arena, sid, mi, fields, None, report) { changed = Some(*span); }
                     }
                     Decl::Enum { name, type_params, variants, span, .. } if type_params.is_empty() => {
-                        if let Some(&eid) = self.enum_map[mi].get(name) && self.layout_enum(eid, mi, variants, None, report) { changed = Some(*span); }
+                        if let Some(&eid) = self.enum_map[mi].get(name) && self.layout_enum(arena, eid, mi, variants, None, report) { changed = Some(*span); }
                     }
                     Decl::Iface { name, methods, .. } => {
                         if let Some(&iid) = self.iface_map[mi].get(name) {
                             let ms = methods.iter().map(|im| IfaceMethodInfo {
                                 name: im.name.clone(),
-                                params: im.params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(mi, &p.ty, p.span, None, report))).collect(),
-                                ret: im.ret.as_ref().map_or(self.types.void, |t| self.resolve_type_impl(mi, t, im.span, None, report)),
+                                params: im.params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(arena, mi, &p.ty, p.span, None, report))).collect(),
+                                ret: im.ret.as_ref().map_or(self.types.void, |t| self.resolve_type_impl(arena, mi, t, im.span, None, report)),
                                 effects: self.parse_effects(&im.effects, im.span, report),
                             }).collect();
                             self.types.ifaces[iid.0 as usize].methods = ms;
@@ -345,11 +345,11 @@ impl Checker<'_> {
         changed
     }
 
-    pub(super) fn layout_struct(&mut self, sid: StructId, mi: usize, fields: &[FieldDecl], subst: Option<&FxMap<String, TyId>>, report: bool) -> bool {
+    pub(super) fn layout_struct(&mut self, arena: &Arena, sid: StructId, mi: usize, fields: &[FieldDecl], subst: Option<&FxMap<String, TyId>>, report: bool) -> bool {
         let packed = self.types.structs[sid.0 as usize].packed;
         let (mut off, mut max_align, mut infos, mut ovf) = (0u64, 1u64, Vec::with_capacity(fields.len()), false);
         for f in fields {
-            let ty = self.resolve_type_impl(mi, &f.ty, f.span, subst, report);
+            let ty = self.resolve_type_impl(arena, mi, &f.ty, f.span, subst, report);
             let fl = self.types.layout(ty);
             let fa = if packed { 1 } else { fl.align.max(1) };
             off = align_up(off, fa);
@@ -371,13 +371,13 @@ impl Checker<'_> {
         changed
     }
 
-    pub(super) fn layout_enum(&mut self, eid: EnumId, mi: usize, variants: &[EnumVariant], subst: Option<&FxMap<String, TyId>>, report: bool) -> bool {
+    pub(super) fn layout_enum(&mut self, arena: &Arena, eid: EnumId, mi: usize, variants: &[EnumVariant], subst: Option<&FxMap<String, TyId>>, report: bool) -> bool {
         let is_tagged = variants.iter().any(|v| !v.fields.is_empty());
         let (mut resolved, mut max_align) = (Vec::with_capacity(variants.len()), 1u64);
         for v in variants {
             let mut rfs = Vec::with_capacity(v.fields.len());
             for f in &v.fields {
-                let ty = self.resolve_type_impl(mi, &f.ty, f.span, subst, report);
+                let ty = self.resolve_type_impl(arena, mi, &f.ty, f.span, subst, report);
                 max_align = max_align.max(self.types.layout(ty).align.max(1));
                 rfs.push((f.name.clone(), ty));
             }
@@ -418,8 +418,8 @@ impl Checker<'_> {
                 match d {
                     Decl::ExternFn { name, link_name, params, ret, effects, reqs, ens, doc, span } => {
                         let id = ExternId(self.externs.len() as u32);
-                        let ps = params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(mi, &p.ty, p.span, None, true))).collect();
-                        let rty = ret.as_ref().map_or(self.types.void, |t| self.resolve_type_impl(mi, t, *span, None, true));
+                        let ps = params.iter().map(|p| (p.name.clone(), self.resolve_type_impl(arena, mi, &p.ty, p.span, None, true))).collect();
+                        let rty = ret.as_ref().map_or(self.types.void, |t| self.resolve_type_impl(arena, mi, t, *span, None, true));
                         let eff = self.parse_effects(effects, *span, true);
                         self.extern_map[mi].insert(name.clone(), id);
                         self.externs.push(ExternInfo {
@@ -431,7 +431,7 @@ impl Checker<'_> {
                     Decl::Global { name, ty, value, doc, span } => {
                         let id = GlobalId(self.globals.len() as u32);
                         let init_ty = if value.is_some() { self.types.void } else { self.types.u64_ };
-                        let (gty, inf) = ty.as_ref().map_or((init_ty, true), |t| (self.resolve_type_impl(mi, t, *span, None, true), false));
+                        let (gty, inf) = ty.as_ref().map_or((init_ty, true), |t| (self.resolve_type_impl(arena, mi, t, *span, None, true), false));
                         self.global_map[mi].insert(name.clone(), id);
                         self.globals.push(GlobalInfo {
                             id, module: mi, name: name.clone(), ty: gty, offset: 0, init: *value,
@@ -441,7 +441,7 @@ impl Checker<'_> {
                     }
                     Decl::Fn(f) => {
                         self.validate_fn_decl_defaults(arena, f);
-                        self.register_fn(mi, f);
+                        self.register_fn(arena, mi, f);
                     }
                     Decl::Test { name, body, span } => {
                         let id = FnId(self.fns.len() as u32);
@@ -459,11 +459,11 @@ impl Checker<'_> {
         }
     }
 
-    fn register_fn(&mut self, mi: usize, f: &FnDecl) {
-        if let Some(rn) = &f.recv { self.register_method_decl(mi, rn, f); return; }
+    fn register_fn(&mut self, arena: &Arena, mi: usize, f: &FnDecl) {
+        if let Some(rn) = &f.recv { self.register_method_decl(arena, mi, rn, f); return; }
         if !f.type_params.is_empty() { self.generic_fns[mi].insert(f.name.clone(), f.clone()); return; }
         let id = FnId(self.fns.len() as u32);
-        let sig = self.build_fn_sig(id, mi, None, f.name.clone(), f, None);
+        let sig = self.build_fn_sig(arena, id, mi, None, f.name.clone(), f, None);
         self.fn_map[mi].insert(f.name.clone(), id);
         self.fns.push(sig);
         self.fn_bodies.push((id, mi, f.reqs.clone(), f.ens.clone(), f.body.clone()));

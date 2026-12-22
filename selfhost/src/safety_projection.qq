@@ -23,7 +23,7 @@ push_elem(sc *SCtx,grp,e uint,outer bool,st *State,to_mut bool,dst uint=NO) uses
  named=dst!=NO && named_array(sm,e)
  view=named && safety.array_view(sm,src,dst)
  transfer=named && !view && sc.sum.is_move_expr(sm,e)
- mutable=outer || transfer || safety_util.contains_mut_ptr0(sm,if named: dst else: src)
+ mutable=outer || transfer || safety_util.contains_mut_ptr0(sm,if dst!=NO: dst else: src)
  safety_alias.push_arg_borrows(sc,grp,e,mutable,st,to_mut,transfer)
  if view: safety_alias.push_keys(sc,grp,e,mutable,st,to_mut)
 
@@ -355,8 +355,9 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
     wrap_pl=targets.len>0
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
-    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival)
-    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
+    ao = sc.sum.stores_only_arena(fid, pi + 1, 0)
+    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival,NO,ao)
+    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty,ao)
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
@@ -373,18 +374,19 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
         skip=base.r1
         for e in st.borrows:
          if e.src==skip && e.own==skip { skip=NO; break }
-      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip)
-      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty)
+      ao = sc.sum.stores_only_arena(fid, pi + 1, pj + 1)
+      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip,ao)
+      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty,ao)
   elif safety_pointee.is_wrapper_target(sm, pty):
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-    safety_pointee.retain_wrapper(sc,st,arg,om+eival)
+    safety_pointee.retain_wrapper(sc,st,arg,om+eival,false,sc.sum.stores_only_arena(fid, pi + 1, 0))
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
      if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-     safety_pointee.retain_wrapper(sc,st,arg,om+j)
+     safety_pointee.retain_wrapper(sc,st,arg,om+j,false,sc.sum.stores_only_arena(fid, pi + 1, pj + 1))
 
 check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return

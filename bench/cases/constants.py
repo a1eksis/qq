@@ -173,16 +173,25 @@ main():
     )],
     _check("bound_left", """f(x uint) byte: (x&0x8000_0000_0000_0000)<<1
 g(x int) byte: (x&15)<<4""", "err:E116", min_count=2),
+    _check("bound_division", """const NEG int=-3
+above(x uint) byte uses div: (x&768)/3
+unknown(x,d uint) byte uses div: (x&767)/d
+negative(x uint) byte uses div: (x&767)/NEG
+zero(x half) byte uses div: x/0
+signed(x i16) byte uses div: x/256
+wrapped(x half) byte uses div: (x+1)/256""", "err:E116", min_count=6),
     Case(
         "const_bounded_results", "arith", "run", "pass",
         """MASK=255
 const SHIFT uint=68
 struct Box: b byte
+struct Design: pixels word[23]
 take(x byte) byte: x
 low(x int) byte: x&MASK
 high(x uint) ?byte: x>>56
 mid(x word) byte: return x>>24
 rem(x uint) byte uses div: x%256
+level(x half) byte uses div: x/256
 pack(s int,x uint) byte uses div: ((s&64)|(x%65))+(x>>121)+1
 join(x,y uint) word: ((x&0xffff)<<16)|(y&0xffff)
 make(x uint) Box: Box{MASK&x}
@@ -192,6 +201,8 @@ calc(x uint) byte:
  b[0]
 main() uses div:
  x=0x80ab_cdef_1234_56ff
+ words word=Design.size/4
+ assert(words==23 && level(65535)==255 && take((x&767)/3)==255)
  y i8=x&127
  z byte=0
  z=x&word.size

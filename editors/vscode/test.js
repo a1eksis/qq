@@ -47,6 +47,56 @@ exports.checkReader = async function (bytes) {
   }
 }
 
+exports.checkRename = async function () {
+  const vscode = require('vscode')
+  const fs = require('node:fs/promises')
+  const path = require('node:path')
+  const base = vscode.workspace.workspaceFolders?.find(folder => folder.uri.scheme === 'file')?.uri.fsPath ?? require('node:os').tmpdir()
+  const root = await fs.mkdtemp(path.join(base, '.qq-rename-test-'))
+  const originals = {
+    'helper.qq': 'old(x uint) uint:x+1\n',
+    'main.qq': 'import helper\nmain() { _="🦘é"; _=helper.old(x=2) }\n'
+  }
+  const helperUri = vscode.Uri.file(path.join(root, 'helper.qq'))
+  const mainUri = vscode.Uri.file(path.join(root, 'main.qq'))
+  try {
+    for (const [name, text] of Object.entries(originals)) await fs.writeFile(path.join(root, name), text)
+    const helper = await vscode.workspace.openTextDocument(helperUri)
+    await vscode.window.showTextDocument(helper)
+    await vscode.extensions.getExtension('a1eksis.qq').activate()
+    const rename = () => vscode.commands.executeCommand('vscode.executeDocumentRenameProvider', helperUri, new vscode.Position(0, 1), 'renamed')
+    const check = (plan, mainText) => {
+      assert.ok(plan instanceof vscode.WorkspaceEdit)
+      assert.equal(plan.entries().length, 2)
+      assert.equal(plan.get(helperUri).length, 1)
+      const edits = plan.get(mainUri)
+      assert.equal(edits.length, 1)
+      assert.equal(edits[0].range.start.line, 1)
+      assert.equal(edits[0].range.start.character, mainText.split('\n')[1].indexOf('old'))
+    }
+    check(await rename(), originals['main.qq'])
+    const main = await vscode.workspace.openTextDocument(mainUri)
+    const unsaved = originals['main.qq'].replace('🦘é', '🚀🦘é').replace('x=2', 'x=4')
+    const change = new vscode.WorkspaceEdit()
+    change.replace(mainUri, new vscode.Range(main.positionAt(0), main.positionAt(main.getText().length)), unsaved)
+    assert.ok(await vscode.workspace.applyEdit(change))
+    const version = main.version
+    const plan = await rename()
+    check(plan, unsaved)
+    assert.ok(await vscode.workspace.applyEdit(plan))
+    assert.ok(main.version > version)
+    assert.equal(helper.getText(), originals['helper.qq'].replace('old', 'renamed'))
+    assert.equal(main.getText(), unsaved.replace('old', 'renamed'))
+    for (const [name, text] of Object.entries(originals)) assert.equal(await fs.readFile(path.join(root, name), 'utf8'), text)
+  } finally {
+    for (const doc of vscode.workspace.textDocuments.filter(doc => doc.uri.scheme === 'file' && doc.uri.fsPath.startsWith(root + path.sep))) {
+      await vscode.window.showTextDocument(doc)
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+    }
+    await fs.rm(root, { recursive: true, force: true })
+  }
+}
+
 exports.run = async function () {
   const vscode = require('vscode')
   const wasm = require('node:path').join(__dirname, 'dist/reader/app.wasm')
@@ -72,6 +122,7 @@ exports.run = async function () {
   await vscode.commands.executeCommand('editor.action.formatDocument')
   assert.match(doc.getText(), /uint: x\+1/)
   await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor')
+  await exports.checkRename()
 
   const uri = vscode.Uri.joinPath(vscode.Uri.file(__dirname), '../../examples/latency/main.qq')
   const source = await vscode.workspace.openTextDocument(uri)

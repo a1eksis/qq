@@ -88,19 +88,20 @@ fn publish_fix(path: &Path, before: &str, after: &str) -> std::io::Result<bool> 
     result
 }
 
-pub(super) fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], manifest: bool, batch: &mut Batch, json: bool) -> usize {
+pub(super) fn apply_fixes(sm: &SourceMap, diags: &DiagBag, files: &[PathBuf], manifest_src: Option<&Path>, batch: &mut Batch, json: bool) -> usize {
     let mut per_file = BTreeMap::new();
     for d in &diags.items {
         if let Some(fx) = &d.fix && fx.old != fx.new {
             per_file.entry(d.span.file).or_insert_with(Vec::new).push((d, fx));
         }
     }
-    let root = files.first().filter(|_| manifest).and_then(|p| p.parent()).and_then(|p| p.canonicalize().ok());
+    let entry = files.first().filter(|_| manifest_src.is_some()).and_then(|p| p.parent());
+    let roots = [entry, manifest_src].map(|dir| dir.and_then(|p| p.canonicalize().ok()));
     let mut applied = 0;
     for (id, fixes) in per_file {
         let f = sm.get(id);
         let Some(path) = &f.path else { continue };
-        if !files.contains(path) && !root.as_ref().is_some_and(|r| {
+        if !files.contains(path) && !roots.iter().flatten().any(|r| {
             path.starts_with(r) && !path.components().any(|c| c.as_os_str() == "std")
         }) { continue; }
         let mut seen = BTreeSet::new();

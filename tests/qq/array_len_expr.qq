@@ -1,0 +1,100 @@
+/// Compile-time arithmetic expressions in fixed-size array lengths across all type positions.
+
+import std/x25519
+
+const WIDE = 4
+const STRIDE = 3
+const SIZE = 32
+const A = 2
+const B = 5
+const SEED byte[3] = [1, 2, 3]
+
+// Forward constant reference inside an array-length expression.
+struct ForwardBuf: data byte[FWD_A * (FWD_B + 1)]
+const FWD_A = 3
+const FWD_B = 2
+
+struct Vertex: x, y, z f32
+
+struct Grid:
+ verts Vertex[STRIDE * (WIDE + 1)]
+ header byte[WIDE + 1]
+ cells u32[A * B]
+ mask f32[1 << 4]
+ chunks byte[SIZE / 4]
+ extra byte[SEED.len * 2 + 1]
+
+mut g_buf byte[STRIDE * (WIDE + 1)]
+
+_sum_arr(xs u32[A * B]) u32:
+ total u32 = 0
+ for i..xs.len: total += xs[i]
+ total
+
+_make_arr(v byte) byte[WIDE + 1]:
+ out byte[WIDE + 1]
+ for i..out.len: out[i] = v + (i as byte)
+ out
+
+struct PairBuf<T>: raw byte[T.size * 2 + 4]
+
+_generic_len<T>() uint:
+ buf byte[T.size * 2]
+ buf.len
+
+_generic_sizeof<T>() uint:
+ buf byte[sizeof(T) + 8]
+ buf.len
+
+// Zero-length computed expression and bitwise operators.
+struct EdgeExprs:
+ zero byte[4 - 4]
+ bits byte[(1 << 3) | (1 << 1)]
+ rem byte[17 % 5 + 2]
+ nested u32[2 + 1][1 << 2]
+
+test "fixed array lengths accept compile-time arithmetic in fields, locals, params, returns, and globals":
+ g Grid
+ assert(g.verts.len == 15)
+ assert(g.header.len == 5)
+ assert(g.cells.len == 10)
+ assert(g.mask.len == 16)
+ assert(g.chunks.len == 8)
+ assert(g.extra.len == 7)
+ assert(g_buf.len == 15)
+
+ fb ForwardBuf
+ assert(fb.data.len == 9)
+
+ loc byte[STRIDE * (WIDE + 1)]
+ assert(loc.len == 15)
+
+ nums u32[A * B]
+ for i..nums.len: nums[i] = (i + 1) as u32
+ assert(_sum_arr(nums) == 55)
+
+ made = _make_arr(10)
+ assert(made.len == 5 && made[0] == 10 && made[4] == 14)
+
+test "generic type size expressions, bitwise arithmetic, and nested arrays":
+ p32 PairBuf<u32>
+ p64 PairBuf<u64>
+ assert(p32.raw.len == 12)
+ assert(p64.raw.len == 20)
+ assert(_generic_len<u16>() == 4)
+ assert(_generic_len<Vertex>() == 24)
+ assert(_generic_sizeof<u64>() == 16)
+
+ e EdgeExprs
+ assert(e.zero.len == 0)
+ assert(e.bits.len == 10)
+ assert(e.rem.len == 4)
+ assert(e.nested.len == 4 && e.nested[0].len == 3)
+
+const CONST_GRID u32[A * B] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+struct KeyPairBuf: pub_key byte[x25519.KEY_BYTES], expanded byte[x25519.KEY_BYTES * 2 + 1]
+
+test "module constant in array-length expression and const array declaration":
+ assert(CONST_GRID.len == 10 && CONST_GRID[9] == 10)
+ kp KeyPairBuf
+ assert(kp.pub_key.len == 32 && kp.expanded.len == 65)

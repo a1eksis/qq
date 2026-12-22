@@ -41,6 +41,7 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    return
   if rk == RK_WITH_FIELD { v = with_vid(sc, ei.r1); safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return }
   if rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, ei.r1); if v != NO { safety_util.push_u_uniq(out, v) }; return }
+  if rk == RK_GLOBAL { safety_util.push_u_uniq(out, safety_glob.global_owner(ei.r1)); return }
   ex = sm.ctx.exprs[cur]; k = ex.kind
   if k==EK_FIELD: safety_pointer.pointer_roots(sc,st,cur,out)
   if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_ADDROF || k == EK_TRY: cur = ex.a
@@ -83,7 +84,8 @@ _collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair) uses alloc:
 
 _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnPair) uses alloc:
  sm=sc.sm; n=sm.fns[fid].par_n
- fm = sc.sum.ret_b[fid]; fa = sc.sum.ret_a[fid]
+ fm = sc.sum.ret_b[fid]; fa = sc.sum.ret_a[fid]; fg = sc.sum.globals.fn_ret_mask(fid)
+ if fg != 0: safety_glob.push_global_owners(fg, &out.b)
  if fm == 0 && fa == 0: return
  if recv == NO && sc.self_vid != NO:
   if (fm & 1) != 0: safety_util.push_u_uniq(&out.b, sc.self_vid)
@@ -206,8 +208,10 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   if rk == RK_METHOD { _collect_call_owners(sc, id, if cei.r2 == 1: NO else: ctx.exprs[ex.a].a, cei.r1, ex, st, out); return }
   fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
   if fid!=NO { _collect_call_owners(sc,id,NO,fid,ex,st,out); return }
-  if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b) }
-  elif cei.ty != NO && sm.tys[cei.ty].kind == K_CLOSURE && safety_util.is_escape_expr_ty(sm, id): collect_owners(sc, ex.a, st, out)
+  if rk == RK_IFACE_CALL { collect_place_owners(sc, ctx.exprs[ex.a].a, st, &out.b); safety_glob.push_global_owners(sc.sum.globals.iface_ret_mask(sm, cei.r1, cei.r2), &out.b) }
+  elif cei.ty != NO && (sm.tys[cei.ty].kind in K_CLOSURE, K_FNPTR) && safety_util.is_escape_expr_ty(sm, id):
+   if sm.tys[cei.ty].kind == K_CLOSURE: collect_owners(sc, ex.a, st, out)
+   safety_glob.push_global_owners(sc.sum.globals.fnptr_ret_mask(cei.ty), &out.b)
   for ai..ex.ival:
    av=ctx.cargs[ex.d + ai].val
    _collect_owners_any(sc,av,st,&out.b)

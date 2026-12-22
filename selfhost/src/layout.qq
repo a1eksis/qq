@@ -3,6 +3,24 @@ import ast.*; import tys.*
 
 // Both type declarations and typed constant arrays use the same bound rules.
 array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, decl bool=false) ?uint uses alloc mem io:
+ if te.c > 0:
+  eid = te.c - 1; ex = sm.ctx.exprs[eid]; prev_e = sm.ctx.errs
+  cv = consts.eval_const(sm, mi, eid, rep, NO, ss, sn)
+  if !cv.ok:
+   if rep && sm.ctx.errs == prev_e:
+    err_code(sm.ctx, "E124", ex.file, ex.line, ex.col, "array length must be a compile-time constant")
+   return none
+  if !sm.is_int(cv.ty):
+   if rep: err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "array length must be an integer")
+   return none
+  if cv.untyped:
+   if cv.ovf { if rep { err_code(sm.ctx, "E117", fi, ln, col, "array type exceeds maximum size of 1 GiB") }; return none }
+   if cv.is_neg && cv.mag != 0 { if rep { err_code(sm.ctx, "E015", ex.file, ex.line, ex.col, "array length cannot be negative") }; return none }
+   return cv.mag
+  if sm.is_signed(cv.ty) && (cv.val as int) < 0:
+   if rep: err_code(sm.ctx, "E015", ex.file, ex.line, ex.col, "array length cannot be negative")
+   return none
+  return cv.val
  name=te.s; prop=te.s2
  if prop in "size","align":
   ty=mono.resolve_named(sm,mi,name,ss,sn,fi,ln,col,rep)
@@ -31,6 +49,22 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
   if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length '",name,".len' requires a constant string or array"))
   return none
  if prop.len>0:
+  tmi=sm.lookup_mod(mi,name)
+  if tmi!=NO:
+   kb byte[128]
+   if cid=sm.const_map.get(pool.key_mi_buf(kb,tmi,prop,&sm.ctx.sp)):
+    if imports.hidden(sm.ctx,mi,tmi,prop) { mono.check_priv(sm,mi,tmi,prop,fi,ln,col,rep); return none }
+    ci=sm.consts[cid]
+    if !ci.ready: return none
+    if !sm.is_int(ci.ty):
+     if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"' must be an integer"))
+     return none
+    if sm.is_signed(ci.ty) && (ci.val as int) < 0:
+     if rep: err_code(sm.ctx,"E015",fi,ln,col,"array length cannot be negative")
+     return none
+    return ci.val
+   if rep: err_code(sm.ctx,"E108",fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length constant '",pool.join3(&sm.ctx.sp,name,".",prop),"'"))
+   return none
   if rep: err_code(sm.ctx,"E015",fi,ln,col,"expected T.size, T.align or NAME.len for array length")
   return none
  if name=="_":
@@ -42,7 +76,9 @@ array_len(sm *Sema, mi uint, te const *TyExpr, ss,sn,fi,ln,col uint, rep bool, d
   elif rep && id==NO: err(sm.ctx,fi,ln,col,pool.join3(&sm.ctx.sp,"unknown array length '",name,"'"))
   return none
  ci=sm.consts[id]
- if sm.is_int(ci.ty): return ci.val
+ if sm.is_int(ci.ty):
+  if sm.is_signed(ci.ty) && (ci.val as int) < 0 { if rep { err_code(sm.ctx,"E015",fi,ln,col,"array length cannot be negative") }; return none }
+  return ci.val
  if rep: err_code(sm.ctx,"E116",fi,ln,col,pool.join3(&sm.ctx.sp,"array length constant '",name,"' must be an integer"))
  none
 
@@ -156,7 +192,11 @@ _ref(sm *Sema, g *Graph, mi uint, name str) uses alloc mem:
 
 _lengths(sm *Sema, g *Graph, mi, tid uint) uses alloc mem:
  te = sm.ctx.tys[tid]
- if te.kind == TE_ARRAY && te.flag: _ref(sm, g, mi, te.s)
+ if te.kind == TE_ARRAY && te.flag:
+  if te.c > 0: _const_deps(sm, g, mi, te.c - 1)
+  else:
+   if te.s2.len > 0 { tmi = sm.lookup_mod(mi, te.s); if tmi != NO: _ref(sm, g, tmi, te.s2) }
+   _ref(sm, g, mi, te.s)
  if te.kind == TE_ARRAY || te.kind == TE_OPT: _lengths(sm, g, mi, te.a)
  elif te.kind == TE_TUPLE || te.kind == TE_GENERIC:
   for i..te.b: _lengths(sm, g, mi, sm.ctx.ids[te.a + i])
@@ -173,7 +213,8 @@ _const_deps(sm *Sema, g *Graph, mi, eid uint) uses alloc mem:
  elif ex.kind == EK_CAST || ex.kind == EK_UNARY: _const_deps(sm, g, mi, ex.b)
  elif ex.kind == EK_BINARY:
   _const_deps(sm, g, mi, ex.b); _const_deps(sm, g, mi, ex.c)
- elif ex.kind == EK_CALL && ex.ival == 1: _const_deps(sm, g, mi, sm.ctx.cargs[ex.d].val)
+ elif ex.kind == EK_CALL && (ex.ival == 1 || ex.ival == 2):
+  for i..ex.ival: _const_deps(sm, g, mi, sm.ctx.cargs[ex.d + i].val)
  elif ex.kind == EK_ARRAY:
   for i..ex.b: _const_deps(sm, g, mi, sm.ctx.ids[ex.a + i])
 
@@ -192,21 +233,22 @@ _deps(sm *Sema, g *Graph, j Job) uses alloc mem:
 
 _order(sm *Sema) bool uses alloc mem io:
  ns = sm.structs.len
+ use gsp = pool.pool_new()
  use g = Graph{jobs=vec.new<Job>() names=map.str_new() refs=vec.new<uint>() order=vec.new<uint>()}
  for i..ns:
   s = sm.structs[i]
-  if !s.is_mono && s.module != NO: g.names.set(pool.key_mi(&sm.ctx.sp, s.module, s.name), i)
+  if !s.is_mono && s.module != NO: g.names.set(pool.key_mi(&gsp, s.module, s.name), i)
   g.jobs.push(Job{mi=s.module idx=s.decl_idx})
  for i..sm.enums.len:
   e = sm.enums[i]
-  if !e.is_mono: g.names.set(pool.key_mi(&sm.ctx.sp, e.module, e.name), ns + i)
+  if !e.is_mono: g.names.set(pool.key_mi(&gsp, e.module, e.name), ns + i)
   g.jobs.push(Job{mi=e.module idx=e.decl_idx})
  for mi..sm.ctx.mods.len:
   m = sm.ctx.mods[mi]
   for di..m.decl_n:
    d = sm.ctx.decls[m.decl_s + di]
    if d.kind != DK_CONST: continue
-   g.names.set(pool.key_mi(&sm.ctx.sp, mi, d.name), g.jobs.len)
+   g.names.set(pool.key_mi(&gsp, mi, d.name), g.jobs.len)
    g.jobs.push(Job{mi=mi idx=m.decl_s + di})
  for i..g.jobs.len:
   start = g.refs.len

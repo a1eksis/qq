@@ -1,7 +1,7 @@
 /// Pure-qq streaming context-aware auto-escaping HTML and text template engine.
 /// Pre-compilable `Template` bytecode with fail-closed HTML5 context-aware auto-escaping,
 /// `{{ raw key }}`, `{# comment #}`, whitespace trimming, `if`/`elif`/`else`,
-/// nested `for` loops with `loop.index`/`first`/`last`, and strict anti-DoS caps.
+/// nested `for` loops with `loop.index`/`first`/`last`, structured `*_diag` errors, and anti-DoS caps.
 /// Zero `trust`, zero `uses mem`.
 
 import std/str
@@ -12,29 +12,35 @@ const _MAX_DEPTH uint=32
 const _MAX_STEPS uint=1_000_000
 const _MAX_OUTPUT uint=16_777_216
 
+/// Category of template compile or render failure.
+enum ErrorKind: none_,syntax,html_context,limit
+
+/// Structured diagnostic populated by `*_diag` APIs when a template fails with `bad_tmpl`.
+struct Error: kind ErrorKind,line,col,offset uint,reason,snippet Buf
+
+/// Creates an empty template diagnostic record.
+error_new() Error: Error{}
+/// Returns true when no diagnostic error has been recorded.
+Error.is_ok() bool: kind==ErrorKind.none_
+/// Resets all diagnostic fields.
+Error.clear() { kind=ErrorKind.none_; line=0; col=0; offset=0; reason.clear(); snippet.clear() }
+
 /// HTML-escapes `&`, `<`, `>`, `"`, and `'` (`&#39;`) into `out` for XSS safety.
 escape_html_into(s str,out *Buf) uses alloc: template_html.escape_html_into(s,out)
-
 /// HTML-escapes `s` into a newly allocated `Buf`.
 escape_html(s str) Buf uses alloc { out=str.buf_with_cap(s.len); escape_html_into(s,&out); out }
 
 enum _VKind: vstr,vint,vbool,vlist
-
 struct _Var: koff,klen uint,kind _VKind,a,b,tail uint
 struct _Item: voff,vlen,fhead,next uint
 // Each value immediately follows its key in the pool.
 struct _Field: koff,klen,vlen,next uint
 
 /// Template rendering context storing strings, integers, booleans, string lists, and row lists.
-struct Ctx:
- _pool Buf
- _vars Vec<_Var>
- _items Vec<_Item>
- _fields Vec<_Field>
+struct Ctx: _pool Buf,_vars Vec<_Var>,_items Vec<_Item>,_fields Vec<_Field>
 
 /// Creates an empty template rendering context.
-ctx_new() Ctx:
- Ctx{_vars=vec.new<_Var>() _items=vec.new<_Item>() _fields=vec.new<_Field>()}
+ctx_new() Ctx: Ctx{_vars=vec.new<_Var>() _items=vec.new<_Item>() _fields=vec.new<_Field>()}
 
 Ctx._find_var(k str) ?uint:
  ps=_pool.as_str()
@@ -50,13 +56,10 @@ Ctx._entry(k str) *_Var uses alloc:
  &_vars[_vars.len - 1]
 
 Ctx._set(k str,kind _VKind,a,b uint) uses alloc { v=_entry(k); v.kind=kind; v.a=a; v.b=b; v.tail=0 }
-
 /// Sets a string variable `k` in `Ctx`.
 Ctx.set(k,v str) uses alloc { vo,vl=_intern(&_pool,v); _set(k,_VKind.vstr,vo,vl) }
-
 /// Sets a signed integer variable `k` in `Ctx` (0 is falsy in `{% if %}`, non-zero truthy).
 Ctx.set_int(k str,v int) uses alloc: _set(k,_VKind.vint,v as uint,0)
-
 /// Sets a boolean variable `k` in `Ctx`.
 Ctx.set_bool(k str,v bool) uses alloc: _set(k,_VKind.vbool,if v: 1 else: 0,0)
 
@@ -69,36 +72,28 @@ Ctx._push_item(k str,item _Item) uint uses alloc:
 
 /// Appends a string `item` to the named list `k` (creating the list if absent).
 Ctx.push_list(k,item str) uses alloc { vo,vl=_intern(&_pool,item); _=_push_item(k,_Item{voff=vo vlen=vl}) }
-
 /// Appends an empty key-value row to list `k` and returns its row ID for `row_set`.
 Ctx.push_row(k str) uint uses alloc: _push_item(k,_Item{})
-
 /// Sets a field on a row from `push_row`. The last value for each field wins.
 Ctx.row_set(row_id uint,field,val str) uses alloc:
  if row_id==0||row_id > _items.len: return
- ko,kl=_intern(&_pool,field)
- _pool.push(val)
+ ko,kl=_intern(&_pool,field); _pool.push(val)
  row=&_items[row_id - 1]
  _fields.push(_Field{koff=ko klen=kl vlen=val.len next=row.fhead})
  row.fhead=_fields.len
 
 enum _OpKind: lit,var_,raw_var,if_,elif_,else_,end_if,for_,for_else,end_for
-
-struct _Op: kind _OpKind,a,b,c,d,jump uint
-struct _Frame: is_for bool,head_op,prev_br uint,has_else bool
+struct _Op: kind _OpKind,a,b,c,d,jump,line,col,off uint
+struct _Frame: is_for bool,head_op,prev_br,off uint,has_else bool
 
 /// Pre-compiled template ready for fast repeated HTML or text rendering.
-struct Template:
- _ops Vec<_Op>
- _pool Buf
+struct Template: _ops Vec<_Op>,_pool Buf
 
 _is_ident_start(c byte) bool: ('A' <=c <='Z')||('a' <=c <='z')||c=='_'
 _is_ident_ch(c byte) bool: _is_ident_start(c)||('0' <=c <='9')
-
 _valid_ident(s str) bool:
  if s.len==0||!_is_ident_start(s[0]): return false
- for i in 1..s.len:
-  if !_is_ident_ch(s[i]): return false
+ for i in 1..s.len: if !_is_ident_ch(s[i]): return false
  true
 
 _valid_expr(s str) bool:
@@ -108,26 +103,19 @@ _valid_expr(s str) bool:
   dot=str.index_of_byte(s[i..],'.') ??(s.len - i)
   if !_valid_ident(s[i..i+dot]): return false
   i+=dot
-  if i < s.len:
-   i++
-   if i==s.len: return false
+  if i < s.len { i++; if i==s.len: return false }
  true
 
-_intern(pool *Buf,s str) (uint,uint) uses alloc:
- off=pool.len
- pool.push(s)
- (off,s.len)
+_intern(pool *Buf,s str) (uint,uint) uses alloc { off=pool.len; pool.push(s); (off,s.len) }
+_view(pool const *Buf,off,len uint) str: if len==0: "" else: pool.as_str()[off..off+len]
 
 _trim_prev_lit(ops *Vec<_Op>,pool const *Buf):
  if ops.len==0||(*ops)[ops.len - 1].kind!=_OpKind.lit: return
  op=&(*ops)[ops.len - 1]
- s=_view(pool,op.a,op.b)
- t=str.trim_right(s)
- op.b=t.len
+ op.b=str.trim_right(_view(pool,op.a,op.b)).len
 
 _split_word(s str) (str,str):
- i=0
- while i<s.len&&!str.is_space(s[i]): i++
+ i=0; while i<s.len&&!str.is_space(s[i]): i++
  (s[..i],str.trim_left(s[i..]))
 
 _parse_expr(s,prefix str) (bool,str)!bad_tmpl:
@@ -136,15 +124,23 @@ _parse_expr(s,prefix str) (bool,str)!bad_tmpl:
  if !_valid_expr(k): fail bad_tmpl
  (tagged,k)
 
-/// Pre-compiles template source `src` into bytecode, strictly validating all tags,
-/// expressions, block nesting (`<= 32`), and delimiters.
-compile(src str) Template!bad_tmpl uses alloc:
- ops=vec.with_cap<_Op>(16)
- pool=str.buf_with_cap(src.len)
- stack _Frame[32];sp=0
- i=0;n=src.len;trim_next=false
+_adv_loc(src str,pos,ln,col *uint,to uint):
+ while *pos < to && *pos < src.len:
+  if src[*pos]=='\n' { *ln=*ln+1; *col=1 } else: *col=*col+1
+  *pos=*pos+1
+
+_set_syn(err ?*Error,src str,off uint,msg str) uses alloc:
+ if e=err:
+  e.clear(); e.kind=ErrorKind.syntax; e.offset=off
+  ln,col=template_html.loc_at(src,off); e.line=ln; e.col=col
+  e.reason.push(msg); template_html.snippet_at(src,off,&e.snippet)
+
+_compile_in(src str,err ?*Error) Template!bad_tmpl uses alloc:
+ if e=err: e.clear()
+ ops=vec.with_cap<_Op>(16); pool=str.buf_with_cap(src.len)
+ stack _Frame[32]; sp=0; i=0; n=src.len; trim_next=false
+ spos=0; sln=1; scol=1
  while i < n:
-  // Scan literal text up to next `{{`, `{%`, or `{#`
   ls=i
   while i < n:
    if src[i]=='{'&&i+1 < n&&(src[i+1] in '{','%','#'): break
@@ -152,93 +148,87 @@ compile(src str) Template!bad_tmpl uses alloc:
   if i > ls:
    lit=src[ls..i]
    if trim_next: lit=str.trim_left(lit)
-   if lit.len > 0 {lo,ll=_intern(&pool,lit);ops.push(_Op{kind=_OpKind.lit a=lo b=ll})}
+   if lit.len > 0 { _adv_loc(src,&spos,&sln,&scol,ls); lo,ll=_intern(&pool,lit); ops.push(_Op{kind=_OpKind.lit a=lo b=ll line=sln col=scol off=ls}) }
   trim_next=false
   if i>=n: break
+  tag_off=i; _adv_loc(src,&spos,&sln,&scol,tag_off); tln=sln; tcol=scol
   kind_ch=src[i+1]
   close_tok=if kind_ch=='{': "}}" elif kind_ch=='%': "%}" else: "#}"
   body_start=i+2
-  end_rel=str.find(src[body_start..],close_tok) else bad_tmpl
-  raw_body=src[body_start..body_start+end_rel]
-  i=body_start+end_rel+2
-  trim_l=raw_body.len > 0&&raw_body[0]=='-'
-  if trim_l {_trim_prev_lit(&ops,&pool);raw_body=raw_body[1..]}
-  trim_r=raw_body.len > 0&&raw_body[raw_body.len - 1]=='-'
-  if trim_r {trim_next=true;raw_body=raw_body[..raw_body.len - 1]}
+  end_rel=str.find(src[body_start..],close_tok) else {
+   msg=if kind_ch=='{': "unclosed '{{' expression tag, expected '}}'" elif kind_ch=='%': "unclosed '{%' block tag, expected '%}'" else: "unclosed '{#' comment tag, expected '#}'"
+   _set_syn(err,src,tag_off,msg); fail bad_tmpl
+  }
+  raw_body=src[body_start..body_start+end_rel]; i=body_start+end_rel+2
+  if raw_body.len > 0&&raw_body[0]=='-' { _trim_prev_lit(&ops,&pool); raw_body=raw_body[1..] }
+  if raw_body.len > 0&&raw_body[raw_body.len - 1]=='-' { trim_next=true; raw_body=raw_body[..raw_body.len - 1] }
   if kind_ch=='#': continue
   body=str.trim(raw_body)
-  if body.len==0: fail bad_tmpl
+  if body.len==0 { _set_syn(err,src,tag_off,"empty template tag"); fail bad_tmpl }
   if kind_ch=='{':
-   raw,k=_parse_expr(body,"raw")?
+   raw,k=_parse_expr(body,"raw") !bad_tmpl { _set_syn(err,src,tag_off,"invalid expression in '{{ ... }}' tag"); fail bad_tmpl }
    ko,kl=_intern(&pool,k)
-   kind=if raw: _OpKind.raw_var else: _OpKind.var_
-   ops.push(_Op{=kind a=ko b=kl})
+   ops.push(_Op{kind=if raw: _OpKind.raw_var else: _OpKind.var_ a=ko b=kl line=tln col=tcol off=tag_off})
    continue
-  kw,rest=_split_word(body)
-  first=kw=="if"
+  kw,rest=_split_word(body); first=kw=="if"
   if first||kw=="elif":
    idx=ops.len
    if first:
-    if sp>=_MAX_DEPTH: fail bad_tmpl
-    stack[sp]=_Frame{head_op=idx prev_br=idx}
-    sp++
+    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
+    stack[sp]=_Frame{head_op=idx prev_br=idx off=tag_off}; sp++
    else:
-    if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else: fail bad_tmpl
-    ops[stack[sp - 1].prev_br].jump=idx
-    stack[sp - 1].prev_br=idx
-   neg,k=_parse_expr(rest,"not")?
+    if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
+    ops[stack[sp - 1].prev_br].jump=idx; stack[sp - 1].prev_br=idx
+   neg,k=_parse_expr(rest,"not") !bad_tmpl { _set_syn(err,src,tag_off,"invalid condition in '{% if %}' or '{% elif %}' tag"); fail bad_tmpl }
    ko,kl=_intern(&pool,k)
-   kind=if first: _OpKind.if_ else: _OpKind.elif_
-   ops.push(_Op{=kind a=ko b=kl c=neg as uint})
+   ops.push(_Op{kind=if first: _OpKind.if_ else: _OpKind.elif_ a=ko b=kl c=neg as uint line=tln col=tcol off=tag_off})
   elif kw=="else":
-   if rest.len!=0||sp==0||stack[sp - 1].has_else: fail bad_tmpl
-   idx=ops.len
-   ops[stack[sp - 1].prev_br].jump=idx
-   ok=if stack[sp - 1].is_for: _OpKind.for_else else: _OpKind.else_
-   ops.push(_Op{kind=ok a=stack[sp - 1].head_op})
-   stack[sp - 1].prev_br=idx;stack[sp - 1].has_else=true
+   if rest.len!=0 { _set_syn(err,src,tag_off,"'{% else %}' does not take arguments"); fail bad_tmpl }
+   if sp==0||stack[sp - 1].has_else { _set_syn(err,src,tag_off,"unexpected or duplicate '{% else %}' tag"); fail bad_tmpl }
+   idx=ops.len; ops[stack[sp - 1].prev_br].jump=idx
+   ops.push(_Op{kind=if stack[sp - 1].is_for: _OpKind.for_else else: _OpKind.else_ a=stack[sp - 1].head_op line=tln col=tcol off=tag_off})
+   stack[sp - 1].prev_br=idx; stack[sp - 1].has_else=true
   elif kw=="for":
-   if sp>=_MAX_DEPTH: fail bad_tmpl
-   vname,r1=_split_word(rest)
-   in_kw,lname=_split_word(r1)
-   if !_valid_ident(vname)||vname=="loop"||in_kw!="in"||!_valid_expr(lname): fail bad_tmpl
-   vo,vl=_intern(&pool,vname);lo,ll=_intern(&pool,lname)
-   idx=ops.len
-   ops.push(_Op{kind=_OpKind.for_ a=vo b=vl c=lo d=ll})
-   stack[sp]=_Frame{is_for=true head_op=idx prev_br=idx has_else=false};sp++
+   if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
+   vname,r1=_split_word(rest); in_kw,lname=_split_word(r1)
+   if vname=="loop" { _set_syn(err,src,tag_off,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
+   if !_valid_ident(vname)||in_kw!="in"||!_valid_expr(lname) { _set_syn(err,src,tag_off,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
+   vo,vl=_intern(&pool,vname); lo,ll=_intern(&pool,lname); idx=ops.len
+   ops.push(_Op{kind=_OpKind.for_ a=vo b=vl c=lo d=ll line=tln col=tcol off=tag_off})
+   stack[sp]=_Frame{is_for=true head_op=idx prev_br=idx off=tag_off}; sp++
   elif kw=="end":
-   if rest.len!=0||sp==0: fail bad_tmpl
-   sp--;fr=stack[sp]
-   end_idx=ops.len
-   ops[fr.prev_br].jump=end_idx
-   if fr.is_for: ops.push(_Op{kind=_OpKind.end_for jump=fr.head_op})
+   if rest.len!=0 { _set_syn(err,src,tag_off,"'{% end %}' does not take arguments"); fail bad_tmpl }
+   if sp==0 { _set_syn(err,src,tag_off,"unexpected '{% end %}' with no matching open block"); fail bad_tmpl }
+   sp--; fr=stack[sp]; end_idx=ops.len; ops[fr.prev_br].jump=end_idx
+   if fr.is_for: ops.push(_Op{kind=_OpKind.end_for jump=fr.head_op line=tln col=tcol off=tag_off})
    else:
     // Follow this frame's branch links. A taken branch skips later elifs.
     k=ops[fr.head_op].jump
-    while k<end_idx&&ops[k].kind==_OpKind.elif_:
-     ops[k].d=end_idx
-     k=ops[k].jump
-    ops.push(_Op{kind=_OpKind.end_if})
-  else: fail bad_tmpl
- if sp!=0: fail bad_tmpl
+    while k<end_idx&&ops[k].kind==_OpKind.elif_ { ops[k].d=end_idx; k=ops[k].jump }
+    ops.push(_Op{kind=_OpKind.end_if line=tln col=tcol off=tag_off})
+  else { _set_syn(err,src,tag_off,"unknown template block tag"); fail bad_tmpl }
+ if sp!=0:
+  fr=stack[sp - 1]
+  _set_syn(err,src,fr.off,if fr.is_for: "unclosed '{% for %}' block, expected '{% end %}'" else: "unclosed '{% if %}' block, expected '{% end %}'")
+  fail bad_tmpl
  Template{_ops=ops _pool=pool}
 
+/// Pre-compiles template source `src` into bytecode, strictly validating all tags,
+/// expressions, block nesting (`<= 32`), and delimiters.
+compile(src str) Template!bad_tmpl uses alloc: _compile_in(src,none)?
+/// Pre-compiles `src` and fills `err` with line, column, reason, and snippet on `bad_tmpl`.
+compile_diag(src str,err *Error) Template!bad_tmpl uses alloc: _compile_in(src,err)?
+
 struct _Loop: for_op uint,name str,item_id,idx,count uint
-
-_view(pool const *Buf,off,len uint) str:
- if len==0: "" else: pool.as_str()[off..off+len]
-
 enum _ResKind: rnone,rstr,rint,rbool,rlist
 struct _Res: kind _ResKind,s str,iv int,bv bool,list_head,list_len uint
 
 _lookup_field(ctx const *Ctx,item_id uint,fld str) ?str:
  if item_id==0||item_id > ctx._items.len: return none
- ps=ctx._pool.as_str();cur=ctx._items[item_id - 1].fhead
+ ps=ctx._pool.as_str(); cur=ctx._items[item_id - 1].fhead
  while cur!=0:
   f=ctx._fields[cur - 1]
-  if f.klen==fld.len:
-   start=f.koff+f.klen
-   if ps[f.koff..start]==fld: return ps[start..start+f.vlen]
+  if f.klen==fld.len { start=f.koff+f.klen; if ps[f.koff..start]==fld: return ps[start..start+f.vlen] }
   cur=f.next
  none
 
@@ -252,17 +242,13 @@ _resolve(ctx const *Ctx,loops const []_Loop,expr str) _Res:
   if expr=="loop.last": return _Res{kind=_ResKind.rbool bv=(top.idx+1==top.count)}
   if expr=="loop.len": return _Res{kind=_ResKind.rint iv=top.count as int}
  while k > 0:
-  k--
-  lp=loops[k]
-  vn=lp.name
+  k--; lp=loops[k]; vn=lp.name
   if expr==vn:
    it=ctx._items[lp.item_id - 1]
    if it.fhead!=0: return _Res{kind=_ResKind.rbool bv=true}
-   s=_view(&ctx._pool,it.voff,it.vlen)
-   return _Res{kind=_ResKind.rstr =s}
+   return _Res{kind=_ResKind.rstr s=_view(&ctx._pool,it.voff,it.vlen)}
   if expr.len > vn.len+1&&expr[..vn.len]==vn&&expr[vn.len]=='.':
-   if fv=_lookup_field(ctx,lp.item_id,expr[vn.len+1..]):
-    return _Res{kind=_ResKind.rstr s=fv}
+   if fv=_lookup_field(ctx,lp.item_id,expr[vn.len+1..]): return _Res{kind=_ResKind.rstr s=fv}
    return _Res{kind=_ResKind.rnone}
  if i=ctx._find_var(expr):
   v=ctx._vars[i]
@@ -295,100 +281,106 @@ _emit_html(r _Res,hc *template_html.HtmlCtx,out *Buf) bool uses alloc:
   .rint: hc.emit_int(r.iv,out)
   .rbool: hc.emit_bool(r.bv,out)
 
-Template._render(ctx const *Ctx,out *Buf,html bool)!bad_tmpl uses alloc:
- saved=out.len
- hc=template_html.ctx_new()
+_set_rt(err ?*Error,kind ErrorKind,op _Op,msg,expr str) uses alloc:
+ if e=err:
+  e.clear(); e.kind=kind; e.line=op.line; e.col=op.col; e.offset=op.off
+  if msg.len > 0: e.reason.push(msg)
+  if expr.len > 0 { e.snippet.push("{{ "); e.snippet.push(expr); e.snippet.push(" }}") }
+
+Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error = none)!bad_tmpl uses alloc:
+ if e=err: e.clear()
+ saved=out.len; hc=template_html.ctx_new()
  if html&&saved > 0: hc.feed(out.as_str())
  source=_pool.as_str()
- loops _Loop[32];ldepth=0
- branch_taken bool[32];bdepth=0
- pc=0;steps=0;nops=_ops.len
+ loops _Loop[32]; ldepth=0; branch_taken bool[32]; bdepth=0
+ pc=0; steps=0; nops=_ops.len
  while pc < nops:
-  steps++
-  if steps > _MAX_STEPS||out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
-  op=_ops[pc]
+  op=_ops[pc]; steps++
+  if steps > _MAX_STEPS { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template execution step limit exceeded",""); fail bad_tmpl }
+  if out.len - saved > _MAX_OUTPUT { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
   match op.kind:
-   .lit {s=source[op.a..op.a+op.b];out.push(s);if html: hc.feed(s);pc++}
+   .lit { s=source[op.a..op.a+op.b]; out.push(s); if html: hc.feed(s); pc++ }
    .var_,.raw_var:
-    r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
+    expr=source[op.a..op.a+op.b]; r=_resolve(ctx,loops[..ldepth],expr)
     if html&&op.kind==_OpKind.var_:
-     if !_emit_html(r,&hc,out) {out.truncate(saved);fail bad_tmpl}
-    else:
-     st=out.len;_emit_raw(r,out)
-     if html&&out.len > st: hc.feed(out.as_str()[st..])
+     if !_emit_html(r,&hc,out):
+      out.truncate(saved)
+      if e=err { _set_rt(e,ErrorKind.html_context,op,"",expr); hc.deny_reason(&e.reason) }
+      fail bad_tmpl
+    else { st=out.len; _emit_raw(r,out); if html&&out.len > st: hc.feed(out.as_str()[st..]) }
     pc++
    .if_,.elif_:
     if op.kind==_OpKind.if_: bdepth++
-    elif branch_taken[bdepth - 1] {pc=op.d;continue}
-    r=_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b])
-    ok=_is_truthy(r)
+    elif branch_taken[bdepth - 1] { pc=op.d; continue }
+    ok=_is_truthy(_resolve(ctx,loops[..ldepth],source[op.a..op.a+op.b]))
     if op.c!=0: ok=!ok
-    branch_taken[bdepth - 1]=ok
-    pc=if ok: pc+1 else: op.jump
+    branch_taken[bdepth - 1]=ok; pc=if ok: pc+1 else: op.jump
    .else_:
-    if branch_taken[bdepth - 1] {pc=op.jump} else {branch_taken[bdepth - 1]=true;pc++}
-   .end_if {bdepth--;pc++}
+    if branch_taken[bdepth - 1] { pc=op.jump } else { branch_taken[bdepth - 1]=true; pc++ }
+   .end_if { bdepth--; pc++ }
    .for_:
     r=_resolve(ctx,loops[..ldepth],source[op.c..op.c+op.d])
     if r.kind==_ResKind.rlist&&r.list_len > 0&&r.list_head!=0:
-     name=source[op.a..op.a+op.b]
-     loops[ldepth]=_Loop{for_op=pc =name item_id=r.list_head count=r.list_len}
-     ldepth++;pc++
+     loops[ldepth]=_Loop{for_op=pc name=source[op.a..op.a+op.b] item_id=r.list_head count=r.list_len}
+     ldepth++; pc++
     else: pc=op.jump+1
    .for_else,.end_for:
     // A non-empty loop skips its else block when its last item is rendered.
     head=op.jump
-    if op.kind==_OpKind.for_else {head=op.a;pc=op.jump+1}
-    else: pc++
+    if op.kind==_OpKind.for_else { head=op.a; pc=op.jump+1 } else: pc++
     if ldepth>0&&loops[ldepth - 1].for_op==head:
-     last=ldepth - 1
-     loops[last].idx++
-     if loops[last].idx<loops[last].count:
-      cur=loops[last].item_id
-      loops[last].item_id=ctx._items[cur - 1].next
-      pc=head+1
+     last=ldepth - 1; loops[last].idx++
+     if loops[last].idx<loops[last].count { cur=loops[last].item_id; loops[last].item_id=ctx._items[cur - 1].next; pc=head+1 }
      else: ldepth--
- if out.len - saved > _MAX_OUTPUT {out.truncate(saved);fail bad_tmpl}
+ if out.len - saved > _MAX_OUTPUT:
+  out.truncate(saved)
+  _set_rt(err,ErrorKind.limit,if nops > 0: _ops[nops - 1] else: _Op{},"template output size limit exceeded","")
+  fail bad_tmpl
 
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape into `out`.
 Template.render_html_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,true)?
+/// Renders pre-compiled HTML template into `out`, filling `err` on `bad_tmpl`.
+Template.render_html_into_diag(ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc: _render(ctx,out,true,err)?
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape.
 Template.render_html(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true)?; out }
+/// Renders pre-compiled HTML template, filling `err` on `bad_tmpl`.
+Template.render_html_diag(ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err)?; out }
 /// Renders pre-compiled `Template` in unescaped plain text mode into `out`.
 Template.render_text_into(ctx const *Ctx,out *Buf)!bad_tmpl uses alloc: _render(ctx,out,false)?
+/// Renders pre-compiled `Template` in plain text mode into `out`, filling `err` on `bad_tmpl`.
+Template.render_text_into_diag(ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc: _render(ctx,out,false,err)?
 /// Renders pre-compiled `Template` in unescaped plain text mode.
 Template.render_text(ctx const *Ctx) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false)?; out }
+/// Renders pre-compiled `Template` in plain text mode, filling `err` on `bad_tmpl`.
+Template.render_text_diag(ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err)?; out }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape into `out`.
 render_html_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html_into(ctx,out)? }
+/// Compiles and renders HTML template `tmpl` into `out`, filling `err` on `bad_tmpl`.
+render_html_into_diag(tmpl str,ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_html_into_diag(ctx,out,err)? }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape by default.
 render_html(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_html(ctx)? }
+/// Compiles and renders HTML template `tmpl`, filling `err` on `bad_tmpl`.
+render_html_diag(tmpl str,ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_html_diag(ctx,err)? }
 /// Compiles and renders `tmpl` in unescaped text mode into `out`.
 render_text_into(tmpl str,ctx const *Ctx,out *Buf)!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text_into(ctx,out)? }
+/// Compiles and renders `tmpl` in unescaped text mode into `out`, filling `err` on `bad_tmpl`.
+render_text_into_diag(tmpl str,ctx const *Ctx,out *Buf,err *Error)!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_text_into_diag(ctx,out,err)? }
 /// Compiles and renders `tmpl` in unescaped text mode.
 render_text(tmpl str,ctx const *Ctx) Buf!bad_tmpl uses alloc { t=compile(tmpl)?; t.render_text(ctx)? }
+/// Compiles and renders `tmpl` in unescaped text mode, filling `err` on `bad_tmpl`.
+render_text_diag(tmpl str,ctx const *Ctx,err *Error) Buf!bad_tmpl uses alloc { t=compile_diag(tmpl,err)?; t.render_text_diag(ctx,err)? }
 
 test "template HTML escaping, raw values, text mode and comments":
- c=ctx_new()
- title="<b title=\"x'&\">"
- c.set("title",title)
- c.set("safe","<b>ok</b>")
+ c=ctx_new(); title="<b title=\"x'&\">"; c.set("title",title); c.set("safe","<b>ok</b>")
  h=render_html("<div>{{ title }}|{{ raw safe }}{# hidden #}</div>",&c)?
  assert(h.as_str()=="<div>&lt;b title=&quot;x&#39;&amp;&quot;&gt;|<b>ok</b></div>")
- tx=render_text("{{ title }}",&c)?
- assert(tx.as_str()==title)
+ tx=render_text("{{ title }}",&c)?; assert(tx.as_str()==title)
 
 test "template if/elif/else/not, whitespace trim, loops, nested loops, and rows":
- c=ctx_new()
- c.set_bool("admin",false);c.set_bool("staff",true);c.set_int("n",0)
- c.push_list("tags","a<b");c.push_list("tags","c")
- c.push_list("gs","G1");c.push_list("gs","G2")
- r0=c.push_row("users")
- c.row_set(r0,"role","intern")
- c.row_set(r0,"name","Ada")
- c.row_set(r0,"role","eng")
- r1=c.push_row("users")
- c.row_set(r1,"name","Bob")
- c.row_set(r1,"role","ops")
+ c=ctx_new(); c.set_bool("admin",false); c.set_bool("staff",true); c.set_int("n",0)
+ c.push_list("tags","a<b"); c.push_list("tags","c"); c.push_list("gs","G1"); c.push_list("gs","G2")
+ r0=c.push_row("users"); c.row_set(r0,"role","intern"); c.row_set(r0,"name","Ada"); c.row_set(r0,"role","eng")
+ r1=c.push_row("users"); c.row_set(r1,"name","Bob"); c.row_set(r1,"role","ops")
  for row in [
   ["{% if admin %}A{% elif staff %}S{% else %}U{% end %}-{% if not n %}Z{% end %}","S-Z"],
   ["hi  {{- tags -}}  end","hiend"],
@@ -398,19 +390,13 @@ test "template if/elif/else/not, whitespace trim, loops, nested loops, and rows"
   ["{% for g in gs %}{{ g }}({% for z in missing %}!{% else %}-{% end %}){% else %}NO{% end %}","G1(-)G2(-)"],
   ["{% if staff %}{% if admin %}1{% elif staff %}2{% elif staff %}3{% else %}4{% end %}X{% elif staff %}5{% else %}6{% end %}","2X"]
  ]:
-  got=render_html(row[0],&c)?
-  assert(got.as_str()==row[1])
+  got=render_html(row[0],&c)?; assert(got.as_str()==row[1])
  t=compile("{% for x in tags %}{{ loop.index }}:{{ x }}{% if loop.first %}(F){% end %}{% if not loop.last %},{% end %}{% end %}")?
- out=Buf{};t.render_html_into(&c,&out)?
- assert(out.as_str()=="1:a&lt;b(F),2:c")
- out.clear();t.render_text_into(&c,&out)?
- assert(out.as_str()=="1:a<b(F),2:c")
+ out=Buf{}; t.render_html_into(&c,&out)?; assert(out.as_str()=="1:a&lt;b(F),2:c")
+ out.clear(); t.render_text_into(&c,&out)?; assert(out.as_str()=="1:a<b(F),2:c")
  // Replacing a list with a scalar detaches its old items.
- c.set_int("tags",1)
- c.push_list("tags","new")
- out.clear()
- t.render_text_into(&c,&out)?
- assert(out.as_str()=="1:new(F)")
+ c.set_int("tags",1); c.push_list("tags","new"); out.clear()
+ t.render_text_into(&c,&out)?; assert(out.as_str()=="1:new(F)")
 
 test "template strict compile error rejection":
  for bad in [
@@ -420,9 +406,7 @@ test "template strict compile error rejection":
   "{% if a %}1{% else %}2{% elif b %}3{% end %}","{% for loop in xs %}{% end %}",
   "{% for x of xs %}{% end %}","{% bogus %}","{% if not %}{% end %}"
  ]:
-  failed=false
-  _=compile(bad) !bad_tmpl {failed=true}
-  assert(failed)
+  failed=false; _=compile(bad) !bad_tmpl {failed=true}; assert(failed)
 
 test "template context-aware HTML escaping, unquoted attrs, and RCDATA":
  c=ctx_new()
@@ -442,8 +426,7 @@ test "template context-aware HTML escaping, unquoted attrs, and RCDATA":
   h=render_html(row[0],&c)?; assert(h.as_str()==row[1])
 
 test "template HTML context fail-closed rejection, streaming prefix, raw tracking, and rollback":
- c=ctx_new()
- c.set("x","1"); c.set("empty",""); c.set_int("n",7)
+ c=ctx_new(); c.set("x","1"); c.set("empty",""); c.set_int("n",7)
  c.set("open","<script>"); c.set("trusted","var a=1;")
  for bad in [
   "<img onerror=\"{{ x }}\">","<img ONCLICK={{ x }}>","<div class=\"a\"onerror=\"{{ x }}\">",
@@ -463,8 +446,7 @@ test "template HTML context fail-closed rejection, streaming prefix, raw trackin
   failed=false; _=render_html(bad,&c) !bad_tmpl {failed=true}; assert(failed)
  for pfx in ["<script>","<img onerror=\""]:
   out=str.buf_new(); out.push(pfx); failed=false
-  render_html_into("ok{{ x }}",&c,&out) !bad_tmpl {failed=true}
-  assert(failed&&out.as_str()==pfx)
+  render_html_into("ok{{ x }}",&c,&out) !bad_tmpl {failed=true}; assert(failed&&out.as_str()==pfx)
  out=str.buf_new(); out.push("keep:"); failed=false
  render_html_into("<div>ok</div><script>{{ x }}</script>",&c,&out) !bad_tmpl {failed=true}
  assert(failed&&out.as_str()=="keep:")

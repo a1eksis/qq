@@ -58,6 +58,25 @@ _sum_generic<I>(it I) uint:
  for x in it: s+=x
  s
 
+struct _SortKeyItem: key byte[4], id uint
+_mk_sk(c byte, id uint) _SortKeyItem: _SortKeyItem{key=[c,c,c,c] id=id}
+
+test "StrMap typed key stores preserve layout, growth, clone, and entries":
+ short=str.buf_from("hello"); medium=str.buf_from("twelve-bytes"); long=str.buf_from("a borrowed key longer than sixteen bytes")
+ for keyed in [false,true]:
+  m=if keyed: map.str_new_keyed(1,2) else: map.str_with_cap(8)
+  m.set(short.as_str(),1); m.set(medium.as_str(),2); m.set(long.as_str(),3)
+  assert(m.inc(short.as_str(),4)==5)
+  m.reserve(128)
+  assert((m.get(short.as_str())??0)==5&&(m.get(medium.as_str())??0)==2&&(m.get(long.as_str())??0)==3)
+  c=m.clone(); es=m.entries(); m.close()
+  assert(c.len==3&&(c.get("hello")??0)==5)
+  assert(c.remove(medium.as_str())&&!c.has(medium.as_str()))
+  c.close()
+  n=0; for p in es { k=p.0; assert(k==short.as_str()||k==medium.as_str()||k==long.as_str()); n+=p.1 }
+  assert(n==10); es.close()
+ short.push(" world"); assert(short.as_str()=="hello world")
+
 test "StrMap, U64Map, clear, and keyed SipHash-1-3":
  sm=map.str_new(); sm.set("alpha",1); sm.set("beta",2); sm.set("alpha",10)
  assert((sm.get("alpha")??0)==10&&(sm.get("beta")??0)==2&&(sm.get("gamma")??99)==99&&sm.has("alpha")&&!sm.has("gamma")&&sm.len==2)
@@ -112,10 +131,12 @@ test "StrMap, U64Map, clear, and keyed SipHash-1-3":
   if l>0 { buf2[l>>1]^=1; assert(!st.has(buf2[..l] as str)); buf2[l>>1]^=1 }
  st.set(buf2[..16] as str,777); assert(st.len==36&&(st.get(buf[..16] as str)??0)==777)
  for l..24: assert(st.remove(buf[..l] as str))
- sc2=st.cap; kb byte[8]
+ sc2=st.cap; kb byte[2400]
  for r..300:
-  for j..8: kb[j]=('A' as uint+((r>>(j*2))&15)) as byte
-  ks=kb[..] as str; st.set(ks,r); assert((st.get(ks)??9999)==r&&st.remove(ks))
+  off=r*8
+  for j..8: kb[off+j]=('A' as uint+((r>>(j*2))&15)) as byte
+ for r..300:
+  ks=kb[r*8..r*8+8] as str; st.set(ks,r); assert((st.get(ks)??9999)==r&&st.remove(ks))
  assert(st.cap<=sc2*2&&st.len==12)
  for l in 24..36: assert((st.get(buf[..l] as str)??0)==l+100)
  ur2=map.u64_new(); ur2.reserve(0); assert(ur2.cap==0); ur2.reserve(100); assert(ur2.cap==256)
@@ -324,3 +345,8 @@ test "Structural for loops, tuple unpacking, shadowing, filters, owning drops, a
  pairs.push(("z",-1)); pairs.push(("a",10)); pairs.push(("m",0))
  pairs.sort_by_key(|p| p.0); assert(pairs[0].0=="a"&&pairs[1].0=="m"&&pairs[2].0=="z")
  pairs.sort_by_key(|p| p.1); assert(pairs[0].1==-1&&pairs[1].1==0&&pairs[2].1==10)
+ // Inline-borrowed key slices stay valid across element moves.
+ sk=vec.new<_SortKeyItem>()
+ for i..20 { k=20-i; sk.push(_mk_sk(('a' as uint+k) as byte,k)) }
+ sk.sort_by_key(|x| x.key[..] as str)
+ for i..20: assert(sk[i].id==i+1)

@@ -32,7 +32,7 @@ impl Checker<'_> {
             self.check_loop_body(arena, ctx, filter, invs, body);
             return;
         }
-        if let Some(res) = self.probe_structural_iter(ctx, it, idx_var.is_some(), span) {
+        if let Some(res) = self.probe_structural_iter(arena, ctx, it, idx_var.is_some(), span) {
             match res {
                 IterProbe::Pending => {
                     ctx.push_scope();
@@ -76,7 +76,7 @@ impl Checker<'_> {
         self.check_loop_body(arena, ctx, filter, invs, body);
     }
 
-    fn probe_structural_iter(&mut self, ctx: &FnCtx, it: TyId, want_pair: bool, span: Span) -> Option<IterProbe> {
+    fn probe_structural_iter(&mut self, arena: &Arena, ctx: &FnCtx, it: TyId, want_pair: bool, span: Span) -> Option<IterProbe> {
         let sid = match *self.types.get(it) {
             Ty::Struct(s) => s,
             Ty::Ptr { is_const: false, inner } => match *self.types.get(inner) {
@@ -85,7 +85,7 @@ impl Checker<'_> {
             },
             _ => return None,
         };
-        let fid = self.lookup_method(sid, "next", &[], span, false)?;
+        let fid = self.lookup_method(arena, sid, "next", &[], span, false)?;
         let f = &self.fns[fid.0 as usize];
         if !f.params.is_empty() || f.fallible || !f.errs.is_empty() { return None; }
         let (fmod, fname, ret, ret_inf) = (f.module, f.name.clone(), f.ret, f.ret_inferred);

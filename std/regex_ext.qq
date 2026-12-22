@@ -7,61 +7,61 @@ import std/vec
 
 const OP_CHAR = 1; const OP_ANY = 2; const OP_CLASS = 3; const OP_BOL = 4; const OP_EOL = 5; const OP_JMP = 6
 const OP_SPLIT = 7; const OP_MATCH = 8; const OP_SAVE = 9; const OP_WB = 10; const OP_NWB = 11
-const MAX_CAPS = 16; const MAX_SLOTS = 32; const NO_CAP = 0xffff_ffff_ffff_ffff; const _UNDO_BIT = 0x8000_0000_0000_0000
+const MAX_CAPS = 16; const MAX_SLOTS = 32; const NO_CAP = 0xffff_ffff_ffff_ffff; const _UNDO_BIT = 0x8000_0000_0000_0000; const CACHE_MAX_WORDS = 4_194_304
 
-/// Lazily-allocated dead-state cache preventing O(N^2) multi-match rescans.
-struct DeadCache: bits, tr vec.Vec<uint>, words uint
+/// Bounded, best-effort dead-state cache preventing O(N^2) multi-match rescans.
+/// Both the bit table and pending trace use at most 4,194,304 uints (32 MiB each).
+struct DeadCache: bits, tr vec.Vec<uint>, words, rows, budget uint
+/// Configures a dead-state cache for `n` states and input length `slen` without allocating.
+dead_cache_new(n,slen uint,budget uint=CACHE_MAX_WORDS) DeadCache:
+ budget min=CACHE_MAX_WORDS
+ if n==0||n>4096||budget==0: return DeadCache{}
+ w=(n+63)>>6
+ if w>budget||slen>=budget/w: return DeadCache{}
+ DeadCache{words=w rows=slen+1 budget=budget}
+/// Frees the dead-state bit table and pending trace buffer.
 DeadCache.close() uses alloc { bits.close(); tr.close() }
+/// Discards pending trace entries without freeing capacity.
 DeadCache.clear_tr() { tr.clear() }
+/// Prunes known dead bitmask states at `pos` and records active states within budget.
 DeadCache.step_bm(pos,be,cur uint) uint uses alloc:
+ if words!=1: return cur
  if pos<bits.len: cur&=~bits[pos]
- if cur!=0&&pos>be&&(bits.len>0||pos>be+32) { tr.push(pos); tr.push(cur) }
+ if cur!=0&&pos<rows&&pos>be&&(bits.len>0||pos-be>32)&&budget>=2&&tr.len<=budget-2 { tr.push(pos); tr.push(cur) }
  cur
-dead_has(dc *DeadCache,sp,pc uint) bool { idx=sp*dc.words+(pc>>6); idx<dc.bits.len&&(dc.bits[idx]&(1<<(pc&63)))!=0 }
-dead_commit_bm(dc *DeadCache,slen,be uint) uses alloc:
- if dc.tr.len<2 { dc.tr.clear(); return }
- if dc.bits.len==0 { if slen<4_194_304 { dc.words=1; dc.bits.reset_zeros(slen+1) } else { dc.tr.clear(); return } }
+/// Reports whether PikeVM state `(sp, pc)` is already marked dead.
+dead_has(dc const *DeadCache,sp,pc uint) bool:
+ if dc.words==0||sp>=dc.rows||pc>=dc.words*64: return false
+ idx=sp*dc.words+(pc>>6); idx<dc.bits.len&&(dc.bits[idx]&(1<<(pc&63)))!=0
+/// Records a pending PikeVM dead-state candidate when eligible and within trace budget.
+DeadCache.record_pike(sp,pc,be uint) uses alloc:
+ if words>0&&sp<rows&&pc<words*64&&sp>be&&(bits.len>0||sp-be>32)&&tr.len<budget: tr.push((sp<<12)|pc)
+/// Commits pending bitmask states past `be` into the dead-state table.
+DeadCache.commit_bm(be uint) uses alloc:
+ if words!=1||tr.len<2 { tr.clear(); return }
  i=0
- while i+1<dc.tr.len { p=dc.tr[i]; m=dc.tr[i+1]; if p>be&&p<dc.bits.len: dc.bits[p]|=m; i+=2 }
- dc.tr.clear()
-_dead_commit_pike(dc *DeadCache,n,slen,be uint) uses alloc:
- if dc.tr.len==0: return
- if dc.bits.len==0 { w=(n+63)>>6; tot=(slen+1)*w; if w>0&&slen+1<=4_194_304/w { dc.words=w; dc.bits.reset_zeros(tot) } else { dc.tr.clear(); return } }
- for e in dc.tr { p=e>>12; pc=e&0xfff; if p>be { idx=p*dc.words+(pc>>6); if idx<dc.bits.len: dc.bits[idx]|=1<<(pc&63) } }
- dc.tr.clear()
+ while i+1<tr.len { p=tr[i]; m=tr[i+1]; if p>be&&p<rows { if bits.len==0 { bits.close(); bits=vec.zeros<uint>(rows) }; bits[p]|=m }; i+=2 }
+ tr.clear()
+/// Commits pending PikeVM states past `be` into the dead-state table.
+DeadCache.commit_pike(be uint) uses alloc:
+ if words==0||tr.len==0 { tr.clear(); return }
+ for i..tr.len { e=tr[i]; p=e>>12; pc=e&0xfff; if p>be&&p<rows&&pc<words*64 { if bits.len==0 { bits.close(); bits=vec.zeros<uint>(rows*words) }; bits[p*words+(pc>>6)]|=1<<(pc&63) } }
+ tr.clear()
 
 /// Single compiled NFA instruction.
 struct Op: kind, a, b uint
-
 /// Recognizes ASCII letters, digits and underscore for word boundaries.
-is_word(b byte) bool:
- ('0'<=b<='9')||('A'<=b<='Z')||('a'<=b<='z')||b=='_'
-
+is_word(b byte) bool { ('0'<=b<='9')||('A'<=b<='Z')||('a'<=b<='z')||b=='_' }
 /// Converts ASCII `A` through `Z` to lowercase and leaves other values unchanged.
-lower_ascii(c uint) uint:
- if c>=65&&c<=90: c+32 else: c
-
+lower_ascii(c uint) uint { if c>=65&&c<=90: c+32 else: c }
 /// Appends an empty 256-bit byte class to `cs` and returns its zero-based index.
-cls_new(cs *vec.Vec<uint>) uint uses alloc:
- id=cs.len>>2
- for _i..4: cs.push(0)
- id
-
+cls_new(cs *vec.Vec<uint>) uint uses alloc { id=cs.len>>2; for _i..4: cs.push(0); id }
 /// Adds byte `b` to class `id`. Pass `b` in the range 0 through 255.
-cls_set(cs *vec.Vec<uint>,id,b uint):
- sl=cs.as_slice(); idx=(id<<2)+(b>>6)
- if idx<sl.len: sl[idx]|=1<<(b&63)
-
+cls_set(cs *vec.Vec<uint>,id,b uint) { sl=cs.as_slice(); idx=(id<<2)+(b>>6); if idx<sl.len: sl[idx]|=1<<(b&63) }
 /// Adds byte `b` to class `id`, including its opposite ASCII case when `ci` is true.
-cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool):
- cls_set(cs,id,b)
- if ci&&((b>=65&&b<=90)||(b>=97&&b<=122)): cls_set(cs,id,b^32)
-
+cls_set_ci(cs *vec.Vec<uint>,id,b uint,ci bool) { cls_set(cs,id,b); if ci&&((b>=65&&b<=90)||(b>=97&&b<=122)): cls_set(cs,id,b^32) }
 /// Tests whether byte `b` belongs to class `id`. Pass `b` in the range 0 through 255.
-cls_has(cs const *vec.Vec<uint>,id,b uint) bool:
- idx=(id<<2)+(b>>6)
- if idx>=cs.len: return false
- (cs[idx]&(1<<(b&63)))!=0
+cls_has(cs const *vec.Vec<uint>,id,b uint) bool { idx=(id<<2)+(b>>6); idx<cs.len&&(cs[idx]&(1<<(b&63)))!=0 }
 
 /// Inverts membership of all 256 bytes in class `id`.
 cls_inv(cs *vec.Vec<uint>,id uint):
@@ -390,7 +390,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
    if matched&&sp>out[1]:
-    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; d.record_pike(sp,p,out[1]) }
    o=ops[p]
    if o.kind==OP_MATCH:
     base=p*nslots
@@ -413,7 +413,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
- if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
+ if d=dc { if matched: d.commit_pike(out[1]) else: d.clear_tr() }
  matched
 
 _add_thread2(ops []Op,s str,sp,pc,gen,st uint,seen,lst,sl,stk []uint,ln *uint):
@@ -458,7 +458,7 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
    if matched&&sp>out[1]:
-    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; d.record_pike(sp,p,out[1]) }
    o=ops[p]
    if o.kind==OP_MATCH { out[0]=csl[p]; out[1]=sp; matched=true; break }
    if sp<slen:
@@ -471,7 +471,7 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
- if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
+ if d=dc { if matched: d.commit_pike(out[1]) else: d.clear_tr() }
  matched
 
 _pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,dc ?*DeadCache) bool uses alloc { cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]; _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],dc) }

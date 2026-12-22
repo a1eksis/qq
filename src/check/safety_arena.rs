@@ -30,11 +30,12 @@ pub(super) enum ReceiverWrite { None, Scalar, Other }
 pub(super) struct SafetySummaries {
     pub owning: Vec<bool>, pub non_copy: Vec<bool>, pub is_ar: Vec<bool>, pub has_ar: Vec<bool>,
     pub receiver_write: Vec<ReceiverWrite>,
-    pub fn_ret_borrows: Vec<u64>, pub fn_ret_arena: Vec<u64>, pub fn_stores_arg: Vec<Box<[u64]>>, pub fn_stores_global: Vec<u64>,
+    pub fn_ret_borrows: Vec<u64>, pub fn_ret_arena: Vec<u64>, pub fn_stores_arg: Vec<Box<[u64]>>, pub fn_stores_arena: Vec<Box<[u64]>>, pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>, pub fn_closes_ptr: Vec<u64>, pub indirect_close: bool, pub fn_must_close_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,
     pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>, pub fnptr_stores: FxMap<TyId, Vec<u64>>, pub fnptr_glob: FxMap<TyId, u64>,
     pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
+    pub globals: super::safety::globals::GlobalSummaries,
 }
 
 impl SafetySummaries {
@@ -42,6 +43,10 @@ impl SafetySummaries {
     pub(super) fn scalar_receiver(&self, fid: FnId) -> bool { self.receiver_write[fid.0 as usize] == ReceiverWrite::Scalar }
     #[inline] pub(super) fn must_close_slot(&self, fid: FnId, slot: usize) -> bool { slot < 64 && self.fn_must_close_arg[fid.0 as usize] & (1u64 << slot) != 0 }
     #[inline] pub(super) fn stores_into(&self, fid: FnId, dst: usize, src: usize) -> bool { dst >= 64 || src >= 64 || self.fn_stores_arg[fid.0 as usize].get(dst).is_some_and(|row| row & (1u64 << src) != 0) }
+    pub(super) fn stored_owners<'a>(&self, fid: FnId, dst: usize, src: usize, own: &'a OwnerPair) -> std::borrow::Cow<'a, OwnerPair> {
+        if src >= 64 || !self.fn_stores_arena[fid.0 as usize].get(dst).is_some_and(|r| r & (1u64 << src) != 0) { return std::borrow::Cow::Borrowed(own); }
+        let mut a = own.1.clone(); a.extend(own.0.iter().copied()); std::borrow::Cow::Owned((Default::default(), a))
+    }
     #[inline] pub(super) fn stores_to_global(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_stores_global[fid.0 as usize] & (1u64 << slot)) != 0 }
     #[inline] pub(super) fn closes_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_closes_arg[fid.0 as usize] & (1u64 << slot)) != 0 }
     #[inline] pub(super) fn mutates_slot(&self, fid: FnId, slot: usize) -> bool { slot >= 64 || (self.fn_mutates_param[fid.0 as usize] & (1u64 << slot)) != 0 }
@@ -226,7 +231,7 @@ impl Checker<'_> {
         m
     }
 
-    fn struct_impls_iface(&self, sid: StructId, iid: IfaceId) -> Option<Vec<FnId>> {
+    pub(super) fn struct_impls_iface(&self, sid: StructId, iid: IfaceId) -> Option<Vec<FnId>> {
         let methods = &self.types.ifaces[iid.0 as usize].methods;
         let mut fns = Vec::with_capacity(methods.len());
         for m in methods {
@@ -423,6 +428,7 @@ impl Checker<'_> {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into interface method storing it in a global".into());
             }
         }
+        self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(iface, method), None, key, span);
         self.indirect_stores(arena, id, Some(recv), args, ord, arg_owns, stores, sum, sc, st);
         any_esc || recv_esc || r_esc
     }
@@ -454,6 +460,7 @@ impl Checker<'_> {
                 self.emit_e122(sc, span, "cannot pass reference to local stack variable into function pointer call (may store in a global)".into());
             }
         }
+        self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);
         let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
         self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
         (any_esc || recv_esc) && self.is_escape_expr_ty(id)
@@ -481,13 +488,11 @@ pub(super) fn has_ext_mut_ptr(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen:
         Ty::Ptr { is_const: true, inner } | Ty::Slice { is_const: true, inner } => super::safety::thread::has_interior_mut(types, m, inner, &mut Vec::new()),
         Ty::Opt(i) | Ty::Array { inner: i, .. } => has_ext_mut_ptr(types, m, i, seen),
         Ty::Struct(s) => {
-            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) {
-                return has_ext_mut_ptr(types, m, et, seen);
-            }
+            if let Some((_, _, et)) = vec_buf_elem_with(types, ty, |i| &m[i].name, |i| m[i].is_std) { return has_ext_mut_ptr(types, m, et, seen); }
             if let Some(et) = chan_elem_ty(types, m, ty) { return has_ext_mut_ptr(types, m, et, seen); }
             let si = &types.structs[s.0 as usize];
-            if let Some(res) = super::safety_alias::std_container_ext_mut_ptr(types, m, si, seen) { return res; }
-            si.fields.iter().any(|f| has_ext_mut_ptr(types, m, f.ty, seen))
+            super::safety_alias::std_container_ext_mut_ptr(types, m, si, seen)
+                .unwrap_or_else(|| si.fields.iter().any(|f| has_ext_mut_ptr(types, m, f.ty, seen)))
         }
         Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| has_ext_mut_ptr(types, m, *ft, seen))),
         _ => false,

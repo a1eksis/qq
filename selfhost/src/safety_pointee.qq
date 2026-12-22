@@ -436,13 +436,14 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   use ow=safety_borrow.expr_owners(sc,id,st)
   for v in ow.b: _push_tgt(st,through,v)
 
-add_flat_other(sc *SCtx, st *State, vid, oidx uint, skip uint=NO) uses alloc:
+add_flat_other(sc *SCtx, st *State, vid, oidx uint, skip uint=NO, ao bool=false) uses alloc:
  if vid>=st.flags.len: return
  bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]; as_=sc.c_oas[oidx]; an=sc.c_oan[oidx]
- for i..bn { o=sc.c_bp[bs+i]; if o!=vid && o!=skip: state_add_borrow(st,vid,o) }
+ if ao { for i..bn { o=sc.c_bp[bs+i]; if o!=vid: state_add_arena(st,vid,o) } }
+ else { for i..bn { o=sc.c_bp[bs+i]; if o!=vid && o!=skip: state_add_borrow(st,vid,o) } }
  for i..an { o=sc.c_ap[as_+i]; if o!=vid: state_add_arena(st,vid,o) }
 
-retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false) uses alloc:
+retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false, ao bool=false) uses alloc:
  if oidx>=sc.c_obn.len || (sc.c_obn[oidx]==0 && sc.c_oan[oidx]==0): return
  use through=vec.new<uint>(); use roots=vec.new<uint>()
  _collect_wrapper(sc,st,target,&through,&roots)
@@ -456,10 +457,11 @@ retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false) use
    for e in st.borrows { if e.src==v && e.own==p.own && e.inherited { inherited=true; break } }
    if !inherited: _push_tgt(st,&through,p.own)
   i++
- for v in through: add_flat_other(sc,st,v,oidx)
+ for v in through: add_flat_other(sc,st,v,oidx,NO,ao)
  bs=sc.c_obs[oidx]; bn=sc.c_obn[oidx]
  for r in roots:
-  add_flat_other(sc,st,r,oidx)
+  add_flat_other(sc,st,r,oidx,NO,ao)
+  if ao: continue
   for i..bn:
    o=sc.c_bp[bs+i]
    if o==r || safety_util.has_u(&through,o): continue
@@ -467,6 +469,6 @@ retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false) use
     e=st.borrows[k]
     if e.src==r && e.own==o { st.borrows[k].inherited=true; break }
 
-retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint) uses alloc mem io:
- if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx)
- else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx)
+retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint, ao bool=false) uses alloc mem io:
+ if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx,false,ao)
+ else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx,NO,ao)

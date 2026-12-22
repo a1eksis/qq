@@ -103,7 +103,7 @@ Walk._block(s,n uint) uses alloc mem:
  for i..n:
   st=ctx.stmts[ctx.ids[s+i]]; k=st.kind
   if k in SK_EXPR,SK_WITH,SK_INCDEC,SK_RETURN: _expr(st.a)
-  elif k==SK_DECL { _expr(st.b); _bind(st.s) }
+  elif k==SK_DECL { _ty(st.a); _expr(st.b); _bind(st.s) }
   elif k==SK_USE { _expr(st.a); _bind(st.s) }
   elif k==SK_ASSIGN:
    _expr(st.c); target=ctx.exprs[st.a]
@@ -159,6 +159,27 @@ Walk._expr(id uint,ty_pos bool=false) uses alloc mem:
   for i..e.b: _bind(ctx.lam_params[e.a+i].name)
   _block(e.c,e.d); names.truncate(mark); in_lambda=prev
 
+Walk._ty(tid uint) uses alloc mem:
+ if tid==NO: return
+ t=ctx.tys[tid]; k=t.kind
+ if k in TE_PTR,TE_SLICE,TE_OPT: _ty(t.a)
+ elif k==TE_ARRAY:
+  _ty(t.a)
+  if t.c>0 { prev=in_const; in_const=true; _expr(t.c-1); in_const=prev }
+  elif t.flag && t.s2=="len": _field(t.s)
+ elif k in TE_GENERIC,TE_TUPLE,TE_FNPTR,TE_CLOSURE:
+  for i..t.b: _ty(ctx.ids[t.a+i])
+  if (k in TE_FNPTR,TE_CLOSURE) && t.c!=NO: _ty(t.c)
+
+Walk._decl_tys(d Decl) uses alloc mem:
+ k=d.kind
+ if k in DK_CONST,DK_GLOBAL: _ty(d.ty)
+ elif k==DK_STRUCT: for i..d.d: _ty(ctx.fields[d.c+i].ty)
+ elif k==DK_ENUM: for i..d.d { v=ctx.variants[d.c+i]; for j..v.f_n: _ty(ctx.fields[v.f_s+j].ty) }
+ elif k==DK_EXTERN { for i..d.b { _ty(ctx.params[d.a+i].ty) }; _ty(d.ty) }
+ elif k==DK_IFACE: for i..d.b { im=ctx.imethods[d.a+i]; for j..im.par_n { _ty(ctx.params[im.par_s+j].ty) }; _ty(im.ret) }
+ elif k==DK_FN { f=ctx.fndecls[d.a]; for i..f.par_n { _ty(ctx.params[f.par_s+i].ty) }; _ty(f.ret) }
+
 Walk._fn(ps,pn,ret,rs,rn,es,en,bs,bn uint) uses alloc mem:
  // Defaults are evaluated in module scope and keep their original counts.
  for i..pn: _bind(ctx.params[ps+i].name)
@@ -176,6 +197,7 @@ Walk._scan(m Mod) uses alloc mem:
   for i..m.decl_n:
    d=ctx.decls[m.decl_s+i]
    if d.kind==DK_CONST: _expr(d.val)
+   _decl_tys(d)
   in_const=false; names.clear()
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]

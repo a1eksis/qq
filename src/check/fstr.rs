@@ -40,7 +40,7 @@ impl<'a> Checker<'a> {
             if ty == super::fx::NO_TY { return; }
             let Ty::Struct(sid) = *self.types.get(ty) else { return };
             if !self.is_str_buf(sid) { return; }
-            if let Some(cf) = self.lookup_close_fn(ty, span, false) {
+            if let Some(cf) = self.lookup_close_fn(a, ty, span, false) {
                 self.record_call(ctx, cf);
                 if ctx.report && let Some(ExprRes::FStr { close_fn, mode, .. }) = self.expr_res.get_mut(&id) {
                     *close_fn = Some(cf);
@@ -178,7 +178,7 @@ impl<'a> Checker<'a> {
         let stack = fields.len() == 3 && si.layout.size == 24
             && fields[2].name == "cap" && fields[2].offset == 16 && fields[2].ty == self.types.u64_
             && self.consts[si.module].contains_key("_STACK_SCRATCH");
-        let Some(cf) = self.lookup_close_fn(ty, span, false) else { return false };
+        let Some(cf) = self.lookup_close_fn(arena, ty, span, false) else { return false };
         self.record_call(ctx, cf);
         if ctx.report {
             let Some(ExprRes::FStr { close_fn, mode, .. }) = self.expr_res.get_mut(&id) else { return false };
@@ -227,7 +227,7 @@ impl<'a> Checker<'a> {
         ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
         let (pfns, _) = self.check_fstr_parts(arena, ctx, buf_sid, buf_new, parts, span);
         let close_fn = if self.is_str_buf(buf_sid) && parts.iter().any(|p| matches!(p, FPart::Expr(x, _) if may_exit(arena, *x))) {
-            self.lookup_close_fn(buf_ty, span, false)
+            self.lookup_close_fn(arena, buf_ty, span, false)
         } else { None };
         if let Some(f) = close_fn { self.record_call(ctx, f); }
         if ctx.report { self.expr_res.insert(id, ExprRes::FStr { buf_new, parts: pfns, close_fn, mode: FStrMode::Owned }); }

@@ -445,3 +445,86 @@ f() uses alloc:
  _=x.len
 """, "err:E130"),
 ]
+
+
+_REF = """import std/str
+import std/vec
+import std/iter
+f() uses alloc:
+ v=vec.new<str.Buf>()
+ v.push(str.buf_from("abc"))
+ """
+
+CASES += [
+    _check("refs_escape", """import std/vec
+import std/iter
+bad() iter.Refs<uint> uses alloc:
+ v=vec.new<uint>()
+ v.push(1)
+ v.iter_ref()""", "err:E122"),
+    _check("refs_slice_escape", """import std/iter
+bad() const *uint uses panic:
+ a=[1,2]
+ it=iter.refs(a)
+ it.next() else trap()""", "err:E122"),
+    _check("refs_buffer_escape", """import std/str
+import std/iter
+bad() ?const *byte uses alloc:
+ b=str.buf_from("abc")
+ it=iter.refs(b.as_str())
+ it.next()""", "err:E122"),
+    _check("refs_const", _REF + 'it=v.iter_ref()\n p=it.next() else return\n p.push("x")', "err:E114"),
+    Case("iteration_refs_copy", "temporal", "check", "err:E123",
+         _REF + "for p in v.iter_ref():\n  q=*p\n  _=q.as_str().len\n",
+         allow_extra=("E114",), selfhost_strict=True),
+    *[
+        _check("refs_" + place + "_" + name, _REF + code, "err:E130")
+        for name, mutation in (("grow", "v.push(str.buf_new())"), ("close", "v.close()"), ("move", "use moved=v"))
+        for place, code in (
+            ("cursor", "it=v.iter_ref()\n " + mutation + "\n _=it.next()"),
+            ("pointer", "it=v.iter_ref()\n p=it.next() else return\n " + mutation + "\n _=p.as_str().len"),
+        )
+    ],
+]
+
+CASES.append(Case("iteration_refs_runtime", "temporal", "run", "pass", _TRACE + """import std/iter
+import std/str
+import std/vec
+struct Empty
+struct Row: text str.Buf, nested vec.Vec<str.Buf>
+collect(v const *vec.Vec<Row>) uint:
+ n=0
+ for p in v.iter_ref():
+  n+=p.text.as_str().len
+  for q in p.nested.iter_ref(): n+=q.as_str().len
+ n
+main() uses alloc panic state:
+ if true:
+  use owners=vec.new<Leaf>()
+  for n in [1,2,3]: owners.push(Leaf{n})
+  total=0
+  for p in owners.iter_ref(): total+=p.n
+  assert(total==6 && count==0)
+ assert(trace==123 && count==3)
+ use rows=vec.new<Row>()
+ nested=vec.new<str.Buf>(); nested.push(str.buf_from("def"))
+ rows.push(Row{text=str.buf_from("abc") =nested})
+ assert(collect(&rows)==6 && collect(&rows)==6 && rows.len==1)
+ use empty=vec.new<uint>()
+ it=empty.iter_ref(); assert(it.next()==none)
+ use zeros=vec.new<Empty>()
+ for _..4: zeros.push(Empty{})
+ n=0
+ for p in zeros.iter_ref() { _=*p; n++ }
+ assert(n==4)
+ zi=zeros.iter_ref()
+ for _..4: assert(zi.next()!=none)
+ assert(zi.next()==none && zi.next()==none)
+ a=[3,5,7]
+ n=0
+ for p in iter.refs(a): n+=*p
+ assert(n==15)
+ n=0
+ for p in iter.refs(str.repeat("xy",3).as_str()): n+=*p as uint
+ assert(n==723)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True))

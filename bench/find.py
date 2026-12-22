@@ -173,6 +173,8 @@ pkg Box.hidden() uint: HIDDEN
         assert hits and (hits[0]["mod"], hits[0]["name"]) == (mod, name), (query, hits)
     before = run("std", "--json")
     assert [r["name"] for r in before] == ["a", "z"]
+    assert run("std").splitlines() == [r["name"] for r in before]
+    assert run("std", "--all", "--lines").splitlines() == [r["name"] for r in before]
     # Discover the whole SDK even when project roots are missing or broken.
     root = wd / "app"
     root.mkdir()

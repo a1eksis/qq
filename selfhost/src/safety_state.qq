@@ -21,7 +21,7 @@ struct RetSnap: has bool, fi, ln, col, eid, field uint, own OwnPair, vids Vec<ui
 struct WithRoot: is_param_esc, is_local_esc, named bool, vid uint, place safety_borrow.VarPath, first,count,owner uint
 struct WithAlias: owner,pid uint
 struct PlaceKey: grp, rk, pid uint
-struct PlaceBorrow: grp, rk, pid uint, is_mut, transfer bool
+struct PlaceBorrow: grp, rk, pid uint, is_mut, transfer, call_global bool
 
 struct State:
  flags, live Vec<byte>
@@ -200,12 +200,12 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
    if k == EK_IDENT:
     ei = &sm.einfo[cur]; rk = ei.rk
     if rk == RK_LOCAL { if ei.iface_impl == NO && ei.r1 < st.flags.len && (st.flags[ei.r1] & FL_EDGED) == 0 { no_own = true } }
-    elif rk != RK_SELF && rk != RK_CAPTURE: no_own = true
+    elif rk != RK_SELF && rk != RK_CAPTURE && rk != RK_GLOBAL: no_own = true
     break
    if k == EK_FIELD { if st.pointers.len>0 || ex.s=="ptr" { break }; cur = ex.a; d++; continue }
    if k == EK_INDEX || k == EK_TRY { ea=ex.a; if k==EK_INDEX && safety_field.index_owns(sm,ea) { break }; cur=ea; d++; continue }
    if k == EK_CAST { cur = ex.b; d++; continue }
-   if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 { no_own = true } }
+   if k == EK_CALL { cei = &sm.einfo[ex.a]; if (cei.rk == RK_FN || cei.rk == RK_METHOD) && sc.sum.ret_b[cei.r1] == 0 && sc.sum.ret_a[cei.r1] == 0 && sc.sum.globals.fn_ret_mask(cei.r1) == 0 { no_own = true } }
    break
  if no_own && !view:
   fl = st.flags[vid]
@@ -307,6 +307,7 @@ new_sctx(fc *chk.FnCtx,sum *safety_sum.SafetySum,sp *pool.Pool,tmp_own *OwnPair)
   seen_e130=map.u64_new() seen_e131=map.u64_new() seen_e132=map.u64_new() seen_e134=map.u64_new()}
 
 lname(sc *SCtx, vid uint) str uses alloc:
+ if safety_glob.is_global_owner(vid) { return safety_glob.rk_glob_name(sc.sm, safety_glob.owner_rk(vid)) }
  if vid != NO && vid == sc.self_vid: return "self"
  vid &= ~(SLICE_PARAM|ROW_TABLE)
  if !sc.names_built && sc.fid != NO:
@@ -385,6 +386,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  projection=safety_cursor.write(sc,target,key)
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_GLOBAL { safety_rows.invalidate(sc,st,NO,fi,ln,col); safety_glob.invalidate_globals(sc,st,safety_glob.global_bit(ei.r1),NO,key,fi,ln,col); return }
   if rk == RK_SELF_FIELD || rk == RK_SELF:
    safety_rows.invalidate(sc,st,NO,fi,ln,col)
    if sc.self_vid != NO: _invalidate_field(sc,st,sc.self_vid,NO,key,fi,ln,col,projection,index=index)
@@ -476,10 +478,11 @@ bind_globals(sc *SCtx, vid, val uint, st *State) uses alloc:
  if sm.globals.len == 0 || !(vty < sm.ty_flags.len && (sm.ty_flags[vty] & 1) != 0):
   if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
   return
- if st.glob_alias.len == 0 && val < sm.ctx.exprs.len && sm.ctx.exprs[val].kind == EK_IDENT && sm.einfo[val].rk != RK_GLOBAL: return
+ if st.glob_alias.len == 0 && (st.flags[vid] & FL_EDGED) == 0 && val < sm.ctx.exprs.len && sm.ctx.exprs[val].kind == EK_IDENT && sm.einfo[val].rk != RK_GLOBAL: return
  gs = vec.new<uint>(); expr_globals(sc, val, st, &gs)
  if st.glob_alias.len > 0 && (st.flags[vid] & FL_EDGED) != 0: state_clear_edges(&st.glob_alias, vid)
  if gs.len > 0 { for i..gs.len { st.glob_alias.push(BEdge{src=vid own=gs[i]}) }; st.flags[vid] = st.flags[vid] | FL_EDGED }
+ safety_glob.sync_glob_alias(vid, st)
 
 local_root_vid(sm *Sema, id uint, owned bool=false) uint:
  cur = id

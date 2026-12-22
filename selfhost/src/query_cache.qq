@@ -104,11 +104,12 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
   root.imports[i].target=ctx.imports[i].target
  m=root.mods[0]; m.name=ctx.mods[0].name
  if imports.collect_prelude_refs(&root,m,0,0)!=e.prelude: return false
- seen=map.str_new(); seen.set(m.name,1)
+ seen=map.str_new(); seen.set(ctx.mods[0].name,1)
  marks=map.str_new(); miss=map.str_new(); refs=vec.new<str>()
  ra=RefAcc{ctx=&root seen=&seen rmap=&marks miss=&miss out=&refs gen=1<<32}
  collect(&ra,m,0,0,0)
  peer_refs.prune(&ra,root.mods[0],peer_refs.Start{})
+ seen.close()
  if refs.len!=e.n: return false
  for i..e.n: if names[i]!=refs[i]: return false
  same=true
@@ -152,7 +153,7 @@ Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch) bo
  for i..targets.len: ctx.imports[i].target=targets[i]
  true
 
-struct RefAcc { ctx *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
+struct RefAcc { ctx const *Ctx, seen *map.StrMap, rmap *map.StrMap, miss *map.StrMap, out *Vec<str>, gen uint, fm bool }
 
 collect(ra *RefAcc, m Mod, pe, ps_s, pp uint) uses alloc mem:
  en = ra.ctx.exprs.len; done1 = 0
@@ -255,7 +256,10 @@ _collect_te(ra *RefAcc, tid uint) uses alloc:
  elif k == TE_GENERIC:
   _add_ref(ra, te.s)
   for i..te.b: _collect_te(ra, ctx.ids[te.a + i])
- elif k in TE_PTR, TE_SLICE, TE_ARRAY, TE_OPT: _collect_te(ra, te.a)
+ elif k in TE_PTR, TE_SLICE, TE_OPT: _collect_te(ra, te.a)
+ elif k == TE_ARRAY:
+  _collect_te(ra, te.a)
+  if te.c == 0 && te.flag && te.s2.len > 0 && !(te.s2 in "size","align","len"): _add_ref(ra, te.s)
  elif k in TE_FNPTR, TE_CLOSURE, TE_TUPLE:
   for i..te.b: _collect_te(ra, ctx.ids[te.a + i])
   if (k in TE_FNPTR, TE_CLOSURE) && te.c != NO: _collect_te(ra, te.c)

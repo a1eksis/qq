@@ -249,6 +249,7 @@ impl Checker<'_> {
             if self.types.is_int(a) && self.types.is_int(b) { return; }
             if self.types.is_float(a) || self.types.is_float(b) { return self.check_float_pair(ctx, a, b, span); }
             if !self.types.is_scalar(a) || !self.types.is_scalar(b) {
+                if equality && pair.is_some() && a == b && self.supports_agg_eq(a) { return; }
                 "cannot compare aggregates, compare fields or elements or match variants"
             } else if a == self.types.void || b == self.types.void || !(self.types.can_widen(a, b) || self.types.can_widen(b, a)) {
                 "comparison requires compatible scalar values"
@@ -303,8 +304,7 @@ impl Checker<'_> {
         if matches!(op, BinOp::Div | BinOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
         let before = self.diags.items.len();
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-            let left = self.check_expr(arena, ctx, lhs, Some(self.types.bool_));
-            let right = self.check_expr(arena, ctx, rhs, Some(self.types.bool_));
+            let (left, right) = (self.check_expr(arena, ctx, lhs, Some(self.types.bool_)), self.check_expr(arena, ctx, rhs, Some(self.types.bool_)));
             self.check_operands(ctx, &[left, right], span, before, true);
             return self.types.bool_;
         }

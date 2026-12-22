@@ -3,19 +3,21 @@ import ast.*; import tys.*
 
 const USAGE="usage: qq cost [--fn Name] [--json] [files...]"
 
-_types(sm *Sema, start, n uint, out *Buf,labels *map.StrMap):
+_init_labels(ctx const *Ctx, lp *pool.Pool, labels *map.StrMap) uses alloc:
+ if labels.len > 0: return
+ for d in ctx.decls:
+  if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
+   labels.set(lp.dup(d.name), labels.has(d.name) as uint)
+
+_types(sm *Sema, start, n uint, out *Buf, labels *map.StrMap):
  if n == 0: return
- if labels.len==0:
-  for d in sm.ctx.decls:
-   if d.kind in DK_STRUCT,DK_ENUM,DK_IFACE:
-    labels.set(d.name,labels.has(d.name) as uint)
  out.push_byte('<')
  for j..n:
   if j > 0: out.push_byte(',')
   out.push(sm.fmt_ty(sm.substs[start + j].ty,labels))
  out.push_byte('>')
 
-_name(sm *Sema, f const *FnInfo, out *Buf,labels *map.StrMap):
+_name(sm *Sema, f const *FnInfo, out *Buf, labels *map.StrMap):
  if f.is_test { out.push(f.name); return }
  out.push(sm.ctx.mods[f.module].name); out.push_byte('.')
  if f.decl == 0:
@@ -45,7 +47,8 @@ resolve(sm *Sema,query str,exact *Buf) (uint,uint,str) uses alloc mem:
  defer sm.ctx.sp.rewind(mark)
  id=NO; target=NO
  label=str.buf_new()
- labels=map.str_new()
+ use lp=pool.pool_new(); labels=map.str_new()
+ _init_labels(sm.ctx,&lp,&labels)
  for pass..2:
   if pass==1:
    cut=str.index_of_byte(prefix,'.') ?? prefix.len
@@ -121,7 +124,8 @@ report(sm *Sema, files *Vec<str>, costs *Vec<safety_stack.Cost>, json bool, out 
  mark=ctx.sp.mark()
  defer ctx.sp.rewind(mark)
  use roots = if decl == 0: source_path.roots(&ctx.sp,files) else: map.str_new()
- labels=map.str_new()
+ use lp = pool.pool_new(); labels=map.str_new()
+ if id==NO: _init_labels(sm.ctx,&lp,&labels)
  if json: out.push("{\"ok\":true,\"functions\":[")
  first = true
  for i..sm.fns.len:

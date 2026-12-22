@@ -68,7 +68,11 @@ impl Checker<'_> {
                 if a > limit >> k { return None; }
                 a << k
             }
-            BinOp::Rem if !signed && !self.types.is_signed(lt) => number(rhs)?.checked_sub(1)?,
+            BinOp::Div | BinOp::Rem if !signed && !self.types.is_signed(lt) => {
+                let n = number(rhs)?;
+                if op == BinOp::Rem { n.checked_sub(1)? }
+                else { self.result_bound(arena, lhs, lt)?.checked_div(n)? }
+            }
             BinOp::Or | BinOp::Xor | BinOp::Add => {
                 let a = self.result_bound(arena, lhs, lt)?;
                 let b = self.result_bound(arena, rhs, rt)?;

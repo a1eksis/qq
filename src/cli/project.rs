@@ -153,17 +153,77 @@ pub fn ensure_no_locked_import(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn safe_owned_meta(m: &fs::Metadata, expected_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = m.mode();
+    if (mode & 0o002) != 0 || (mode & 0o6000) != 0 { return false; }
+    expected_uid.is_none_or(|uid| m.uid() == uid || m.uid() == 0)
+}
+
+#[cfg(not(unix))]
+fn safe_owned_meta(_m: &fs::Metadata, _expected_uid: Option<u32>) -> bool { true }
+
+pub(super) fn exe_owner_uid(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn trusted_real_dir(path: &Path, expected_uid: Option<u32>) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && safe_owned_meta(&m, expected_uid))
+}
+
+pub(super) fn trusted_real_file(path: &Path, expected_uid: Option<u32>) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && safe_owned_meta(&m, expected_uid))
+}
+
+pub(super) fn trusted_std_under(root: &Path, expected_uid: Option<u32>) -> Option<PathBuf> {
+    if !trusted_real_dir(root, expected_uid) { return None; }
+    let std = root.join("std");
+    if trusted_real_dir(&std, expected_uid) && trusted_real_file(&std.join("math.qq"), expected_uid) {
+        return Some(std);
+    }
+    let share = root.join("share");
+    let share_qq = share.join("qq");
+    let share_std = share_qq.join("std");
+    if trusted_real_dir(&share, expected_uid)
+        && trusted_real_dir(&share_qq, expected_uid)
+        && trusted_real_dir(&share_std, expected_uid)
+        && trusted_real_file(&share_std.join("math.qq"), expected_uid)
+    {
+        return Some(share_std);
+    }
+    None
+}
+
+fn find_trusted_std_dir_from(exe: &Path) -> Option<PathBuf> {
+    let seed = fs::canonicalize(exe).ok()?;
+    let uid = exe_owner_uid(&seed);
+    let dir = seed.parent()?;
+    for depth in [2usize, 1, 3] {
+        if let Some(root) = dir.ancestors().nth(depth)
+            && let Some(std_dir) = trusted_std_under(root, uid)
+        {
+            return Some(std_dir);
+        }
+    }
+    None
+}
+
 pub fn find_trusted_std_dir() -> Option<PathBuf> {
     if let Ok(p) = env::var("QQ_STD") {
         let pb = PathBuf::from(p);
         if pb.is_dir() { return Some(pb); }
     }
-    if let Some(exe) = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok()) {
-        for rel in ["../../std", "../std", "../../../std", "../share/qq/std"] {
-            if let Some(c) = exe.parent().map(|p| p.join(rel)) && c.is_dir() { return Some(c); }
-        }
-    }
-    None
+    env::current_exe().ok().and_then(|exe| find_trusted_std_dir_from(&exe))
 }
 
 pub fn find_std_dir(manifest: Option<&Manifest>) -> Option<PathBuf> {
@@ -177,6 +237,35 @@ pub fn find_std_dir(manifest: Option<&Manifest>) -> Option<PathBuf> {
         && fs::symlink_metadata(&local).is_ok_and(|m| m.file_type().is_dir())
     {
         return Some(local);
+    }
+    None
+}
+
+pub(super) fn check_sdk_version(std_dir: &Path) -> Result<(), String> {
+    let marker = std_dir.join("_sdk.qq");
+    let Ok(meta) = fs::symlink_metadata(&marker) else { return Ok(()); };
+    if !meta.is_file() { return Ok(()); }
+    let Ok(text) = fs::read_to_string(&marker) else { return Ok(()); };
+    let Some(ver) = parse_sdk_version(&text) else { return Ok(()); };
+    let want = env!("CARGO_PKG_VERSION");
+    if ver != want {
+        return Err(format!(
+            "qq: incompatible stdlib in '{}' (SDK version '{ver}', compiler version '{want}'), update QQ_STD or reinstall qq",
+            std_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_sdk_version(text: &str) -> Option<&str> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("const _SDK_VERSION") else { continue };
+        let Some((_, rhs)) = rest.split_once('=') else { continue };
+        let val = rhs.trim();
+        if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return Some(inner);
+        }
     }
     None
 }

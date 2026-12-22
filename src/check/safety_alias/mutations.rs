@@ -47,8 +47,15 @@ impl MutationWalk<'_, '_> {
                     Some(ExprRes::Builtin(Builtin::DropVal(Some(_)) | Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc))) => {
                         if let Some(a0) = args.first() { ck.push_arg_borrows(arena, peel_casts(arena, a0.value), true, sum, sc, st, &mut self.out.mutations); }
                     }
-                    _ => if !matches!(arena.get_expr(*callee).0, Expr::Ident(_)) { self.expr(*callee); },
+                    _ => {
+                        if ck.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) {
+                            ck.push_recv_borrows((arena, sum, st), *callee, true, sc, &mut self.out.mutations);
+                        }
+                        if !matches!(arena.get_expr(*callee).0, Expr::Ident(_)) { self.expr(*callee); }
+                    }
                 }
+                let gm = ck.call_mut_globals(*callee, args, res, sum);
+                if gm != 0 { ck.push_global_muts(gm, &mut self.out.mutations); }
                 for (ai, a) in args.iter().enumerate() {
                     let pi = ck.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
                     let (arena_arg, fn_muts) = match res {

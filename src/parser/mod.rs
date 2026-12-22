@@ -424,24 +424,29 @@ impl Parser<'_> {
     }
 
     fn parse_bracket_type(&mut self, named: bool) -> TypeExpr {
-        if self.eat(&TokKind::RBrack) {
-            return TypeExpr::Slice { is_const: false, inner: Box::new(self.parse_type_in(named)) };
-        }
+        if self.eat(&TokKind::RBrack) { return TypeExpr::Slice { is_const: false, inner: Box::new(self.parse_type_in(named)) }; }
         let len = self.parse_array_len();
         self.expect(&TokKind::RBrack, "`]`");
         TypeExpr::Array { inner: Box::new(self.parse_type_in(named)), len }
     }
 
     fn parse_array_len(&mut self) -> ArrayLen {
-        match &self.cur().kind {
-            TokKind::Int(v) => { let v = *v; self.bump(); ArrayLen::Lit(v) }
-            TokKind::Ident(_) => {
-                let base = self.expect_ident("array length").0;
-                if self.eat(&TokKind::Dot) { ArrayLen::Prop(base, self.expect_member_ident("array length property").0) }
-                else { ArrayLen::Const(base) }
-            }
-            _ => { self.diags.error("E015", self.cur().span, "expected array length integer or constant"); ArrayLen::Lit(0) }
+        if self.at(&TokKind::RBrack) || self.at_stmt_end() {
+            self.diags.error("E015", self.cur().span, "expected array length integer or constant");
+            return ArrayLen::Lit(0);
         }
+        if let TokKind::Int(v) = self.cur().kind && self.peek(1).kind == TokKind::RBrack { self.bump(); return ArrayLen::Lit(v); }
+        if matches!(self.cur().kind, TokKind::Ident(_)) {
+            if self.peek(1).kind == TokKind::RBrack { return ArrayLen::Const(self.expect_ident("array length").0); }
+            if self.peek(1).kind == TokKind::Dot && matches!(self.peek(2).kind, TokKind::Ident(_) | TokKind::Type) && self.peek(3).kind == TokKind::RBrack {
+                let base = self.expect_ident("array length").0; self.bump();
+                return ArrayLen::Prop(base, self.expect_member_ident("array length property").0);
+            }
+        }
+        let saved_td = self.tdepth(); self.set_tdepth(0);
+        let eid = self.with_delim(false, false, Self::parse_expr);
+        self.set_tdepth(saved_td);
+        ArrayLen::Expr(eid)
     }
 
     pub(super) fn parse_csv<T>(&mut self, close: &TokKind, mut f: impl FnMut(&mut Self) -> Option<T>) -> Vec<T> {

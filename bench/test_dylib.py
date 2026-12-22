@@ -943,7 +943,7 @@ def main() -> int:
 
     build_help = run([qq, "help", "build"])
     check_ok(build_help, "qq help build")
-    usage = build_help.stderr.splitlines()[0].translate(str.maketrans("[]|", "   ")).split()
+    usage = build_help.stdout.splitlines()[0].translate(str.maketrans("[]|", "   ")).split()
     for item in ("dylib", "so", "dll", "staticlib", "--emit-header", "--emit-def"):
         assert item in usage, f"qq help build omitted {item}"
 

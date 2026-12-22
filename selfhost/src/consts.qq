@@ -64,10 +64,11 @@ parse_f64(s str) f64:
  if v=json_ext.parse_f64_str(s): return v
  if s.len>0&&s[0]=='-': -1e308*10.0 else: 1e308*10.0
 
-pkg resolve_type_node(sm *Sema, mi uint, eid uint, rep bool) uint uses alloc mem io:
+pkg resolve_type_node(sm *Sema, mi uint, eid uint, rep bool, ss uint=0, sn uint=0) uint uses alloc mem io:
  ex = sm.ctx.exprs[eid]
  if ex.kind==EK_DEREF || (ex.kind==EK_STRUCT && ex.flag): return reflect.composite_type(reflect.TypeOperand{=sm mi report=rep},eid)
  if ex.kind == EK_IDENT:
+  if sn > 0 { st = mono.subst_lookup(sm, ss, sn, ex.s); if st != NO: return st }
   if reflect.has_non_fn_val(sm,mi,ex.s,true): return NO
   sc = scalar_by_name(ex.s)
   if sc != NO: return sc
@@ -80,13 +81,14 @@ pkg resolve_type_node(sm *Sema, mi uint, eid uint, rep bool) uint uses alloc mem
    if tmi != NO { if imports.hidden(sm.ctx,mi,tmi,ex.s) { mono.check_priv(sm, mi, tmi, ex.s, ex.file, ex.line, ex.col, rep); return NO }; return sm.lookup_user_ty(tmi, ex.s) }
  NO
 
-_eval_const_field(sm *Sema, mi uint, ex Expr, rep bool) CVal uses alloc mem io:
+_eval_const_field(sm *Sema, mi uint, ex Expr, rep bool, ss uint=0, sn uint=0) CVal uses alloc mem io:
  be = sm.ctx.exprs[ex.a]
  if reflect.is_any_ty_prop(ex.s):
-  t = resolve_type_node(sm, mi, ex.a, rep)
-  if t != NO { rv = reflect.eval_ty_prop_const(sm, t, ex.s); if rv.ok: return rv }
+  t = resolve_type_node(sm, mi, ex.a, rep, ss, sn)
+  is_ref = sn > 0 && be.kind == EK_IDENT && mono.subst_lookup(sm, ss, sn, be.s) != NO
+  if t != NO { rv = reflect.eval_ty_prop_const(sm, t, ex.s, is_ref); if rv.ok: return rv }
  if ex.s == "len":
-  sv = eval_const(sm, mi, ex.a, false)
+  sv = eval_const(sm, mi, ex.a, false, NO, ss, sn)
   if sv.ok && sv.ty == T_STR: return CVal{ok=true ty=T_U64 val=sv.ftxt.len}
   if be.kind == EK_IDENT:
    ca = imports.lookup_const_arr(sm, mi, be.s, be.file, be.line, be.col, rep)
@@ -172,7 +174,7 @@ _cast_const(sm *Sema, cv CVal, ty uint) CVal:
    txt = join_su(&sm.ctx.sp, if neg: "-" else: "", if neg: 0 - cv.val else: cv.val, ".0")
  CVal{ok=true ty=ty val=v ftxt=txt is_fl=sm.is_float(ty)}
 
-eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
+eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO,ss uint=0,sn uint=0) CVal uses alloc mem io:
  ex = sm.ctx.exprs[eid]
  k = ex.kind
  if k == EK_INT: return CVal{ok=true ty=T_U64 val=ex.ival mag=ex.ival ftxt="" untyped=true}
@@ -186,21 +188,21 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
    ci = sm.consts[cid]
    if ci.ready: return _cval_from_ci(ci)
   return _cbad()
- if k == EK_FIELD: return _eval_const_field(sm, mi, ex, rep)
+ if k == EK_FIELD: return _eval_const_field(sm, mi, ex, rep, ss, sn)
  if k == EK_CALL && ex.c == 0:
   ce = sm.ctx.exprs[ex.a]
   if ce.kind == EK_IDENT:
    if ex.ival == 1 && (ce.s == "sizeof" || ce.s == "alignof") && sm.ctx.cargs[ex.d].name.len == 0:
-    t = resolve_type_node(sm, mi, sm.ctx.cargs[ex.d].val, rep)
+    t = resolve_type_node(sm, mi, sm.ctx.cargs[ex.d].val, rep, ss, sn)
     if t != NO:
      return CVal{ok=true ty=T_U64 val=if ce.s == "sizeof": sm.ty_size(t) else: sm.ty_align(t) ftxt="" is_fl=false}
    elif ex.ival == 2 && ce.s == "umulh" && sm.ctx.cargs[ex.d].name.len == 0 && sm.ctx.cargs[ex.d + 1].name.len == 0:
-    a = eval_const(sm, mi, sm.ctx.cargs[ex.d].val, rep); b = eval_const(sm, mi, sm.ctx.cargs[ex.d + 1].val, rep)
+    a = eval_const(sm, mi, sm.ctx.cargs[ex.d].val, rep, NO, ss, sn); b = eval_const(sm, mi, sm.ctx.cargs[ex.d + 1].val, rep, NO, ss, sn)
     if a.ok && b.ok && !a.is_fl && !b.is_fl && sm.is_int(a.ty) && !sm.is_signed(a.ty) && sm.is_int(b.ty) && !sm.is_signed(b.ty):
      return CVal{ok=true ty=T_U64 val=umulh(a.val, b.val) ftxt="" is_fl=false}
   return _cbad()
  if k == EK_UNARY:
-  iv = eval_const(sm,mi,ex.b,rep,want)
+  iv = eval_const(sm,mi,ex.b,rep,want,ss,sn)
   if !iv.ok || iv.ty == T_STR: return _cbad()
   if ex.a == UO_NEG:
    if (want==T_F32 || want==T_F64) && iv.untyped && !iv.is_fl && !iv.ovf && numeric.fits_float(iv.mag,want):
@@ -215,9 +217,9 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
   if ex.a == UO_BNOT: return CVal{ok=true ty=iv.ty val=interp_rt.norm_val(sm, ~iv.val, iv.ty) ftxt="" is_fl=false}
   if ex.a == UO_NOT: return CVal{ok=true ty=T_BOOL val=if iv.val == 0: 1 else: 0 ftxt="" is_fl=false}
  if k == EK_CAST:
-  iv = eval_const(sm, mi, ex.b, rep)
+  iv = eval_const(sm, mi, ex.b, rep, NO, ss, sn)
   if !iv.ok: return iv
-  tt = mono.resolve_ty(sm, mi, ex.a, 0, 0, ex.file, ex.line, ex.col, rep)
+  tt = mono.resolve_ty(sm, mi, ex.a, ss, sn, ex.file, ex.line, ex.col, rep)
   if tt == T_ERR: return _cbad()
   if iv.ty == T_STR || tt == T_STR:
    if iv.ty == T_STR && tt == T_STR: return iv
@@ -229,8 +231,8 @@ eval_const(sm *Sema, mi,eid uint,rep bool,want uint=NO) CVal uses alloc mem io:
  if k == EK_BINARY:
   op=ex.a
   goal=if !is_cmp(op) && (want==T_F32 || want==T_F64): want else: NO
-  lv=eval_const(sm,mi,ex.b,rep,goal)
-  rv=eval_const(sm,mi,ex.c,rep,goal)
+  lv=eval_const(sm,mi,ex.b,rep,goal,ss,sn)
+  rv=eval_const(sm,mi,ex.c,rep,goal,ss,sn)
   if !lv.ok || !rv.ok: return _cbad()
   if lv.ty == T_STR || rv.ty == T_STR:
    if lv.ty == T_STR && rv.ty == T_STR && (op == BO_EQ || op == BO_NE): return CVal{ok=true ty=T_BOOL val=if (lv.ftxt == rv.ftxt) == (op == BO_EQ): 1 else: 0}

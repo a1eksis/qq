@@ -1,0 +1,68 @@
+import std/vec
+import std/str
+
+struct Row: b byte[8], value, id uint
+make(n,layout uint) Vec<Row> uses alloc:
+ v=vec.with_cap<Row>(n)
+ for i..n:
+  value=if layout==0: n-i elif layout==1: (i*37+11)%n else: i
+  r=Row{value=value id=i}
+  for j..8: r.b[j]=(value>>((7-j)*8)) as byte
+  v.push(r)
+ v
+
+test "sort_by_key preserves inline key ordering and every record":
+ for n in [3,8,16,17,64,257]:
+  for layout..3:
+   for method..3:
+    v=make(n,layout)
+    if method==0: v.sort_by_key(|p| p.b[..] as str)
+    elif method==1: v.sort_by(|a,b| str.cmp(a.b[..] as str,b.b[..] as str))
+    else: v.sort_by_key(|p| p.value)
+    inversions=0; corrupt=0
+    seen=vec.zeros<uint>(n)
+    for i..n:
+     if i>0&&str.cmp(v[i-1].b[..] as str,v[i].b[..] as str)>0: inversions++
+     if v[i].id<n: seen[v[i].id]+=1 else: corrupt++
+     for j..8:
+      if v[i].b[j]!=((v[i].value>>((7-j)*8)) as byte): corrupt++
+    for count in seen:
+     if count!=1: corrupt++
+    assert(inversions==0&&corrupt==0)
+
+test "inline string keys can be empty, duplicate, and read through a capturing callback":
+ v=vec.with_cap<Row>(6)
+ for i..6:
+  r=Row{value=i id=i}
+  r.b[0]=255; r.b[1]=(if i<3: 67-i else: 65) as byte
+  r.b[2]=0; r.b[3]=0xc3; r.b[4]=0xa9
+  v.push(r)
+ start=1
+ v.sort_by_key(|p| p.b[start..5] as str)
+ for i in 1..v.len: assert(str.cmp(v[i-1].b[start..5] as str,v[i].b[start..5] as str)<=0)
+ v.sort_by_key(|p| p.b[start..start] as str)
+ seen=vec.zeros<uint>(6)
+ for r in v: seen[r.id]+=1
+ for n in seen: assert(n==1)
+
+struct OwnRow: label str.Buf, b byte[8]
+test "sort_by_key preserves owning elements with inline string keys":
+ v=vec.new<OwnRow>()
+ for i..20:
+  ch=(84-i) as byte
+  r=OwnRow{label=str.repeat("x",i+1)}
+  for j..8: r.b[j]=ch
+  v.push(r)
+ v.sort_by_key(|p| p.b[..] as str)
+ for i..20: assert(v[i].b[0]==(65+i) as byte && v[i].label.len==20-i)
+
+test "sort_by_key keeps standalone strings and scalar keys supported":
+ v=vec.new<str>(); v.push("C"); v.push("A"); v.push("B")
+ v.sort_by_key(|p| *p)
+ assert(v[0]=="A"&&v[1]=="B"&&v[2]=="C")
+ ints=vec.new<int>(); ints.push(-1); ints.push(7); ints.push(-5)
+ ints.sort_by_key(|p| *p); assert(ints[0]==-5&&ints[1]==-1&&ints[2]==7)
+ flags=vec.new<bool>(); flags.push(true); flags.push(false)
+ flags.sort_by_key(|p| *p); assert(!flags[0]&&flags[1])
+ floats=vec.new<f64>(); floats.push(3.5); floats.push(-2); floats.push(0)
+ floats.sort_by_key(|p| *p); assert(floats[0]==-2&&floats[1]==0&&floats[2]==3.5)

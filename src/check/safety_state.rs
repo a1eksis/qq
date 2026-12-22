@@ -35,30 +35,20 @@ pub(super) struct Storage { pub mask: u64, pub isolated: bool }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct State {
-    pub closed: FxSet<VarId>,
-    pub freed: FxSet<VarId>,
+    pub closed: FxSet<VarId>, pub freed: FxSet<VarId>, pub moved: FxSet<VarId>,
     pub closed_paths: FxMap<(VarId, String), bool>, // true if only possibly closed
-    pub moved: FxSet<VarId>,
     pub live: FxMap<VarId, u8>,
     pub first: FxMap<VarId, (u64, u64)>, // raw owners: possibly / definitely written members
-    pub alias: FxSet<VarId>,
-    pub param_alias: FxSet<VarId>,
-    pub retained: FxSet<VarId>,
-    pub param_roots: u64,
-    pub raii: FxSet<VarId>,
-    pub deferred: FxSet<VarId>,
+    pub alias: FxSet<VarId>, pub param_alias: FxSet<VarId>, pub retained: FxSet<VarId>,
+    pub param_roots: u64, pub param_views: u64, pub diverged: bool,
+    pub raii: FxSet<VarId>, pub deferred: FxSet<VarId>,
     pub deferred_paths: FxMap<(VarId, String), usize>, // length through the last pointer
-    pub borrows: FxMap<VarId, FxSet<VarId>>,
-    pub inherited: FxSet<(VarId, VarId)>,
+    pub borrows: FxMap<VarId, FxSet<VarId>>, pub inherited: FxSet<(VarId, VarId)>,
     pub independent: FxMap<VarId, Storage>,
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
-    pub arena_borrows: FxMap<VarId, FxSet<VarId>>,
-    pub glob_alias: FxMap<VarId, FxSet<u32>>,
-    pub const_views: FxSet<VarId>,
-    pub invalidated: FxMap<VarId, (VarId, Option<Span>)>,
-    pub param_views: u64,
-    pub diverged: bool,
+    pub arena_borrows: FxMap<VarId, FxSet<VarId>>, pub glob_alias: FxMap<VarId, FxSet<u32>>,
+    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>,
 }
 
 impl State {
@@ -178,7 +168,7 @@ pub(super) struct WithRoot {
 
 pub(super) struct SCtx {
     pub decl_vids: FxMap<(u32, u32), VarId>,
-    pub vid_name: Vec<String>,
+    pub vid_name: Vec<String>, pub glob_names: Vec<String>,
     pub vid_ty: Vec<TyId>,
     pub scopes: Vec<FxMap<String, VarId>>,
     pub self_vid: Option<VarId>,
@@ -229,6 +219,9 @@ impl SCtx {
     }
 
     pub(super) fn name_of(&self, vid: VarId) -> &str {
+        if super::safety::globals::is_global_owner(vid) {
+            return self.glob_names.get((vid & !super::safety::globals::GLOBAL_OWNER) as usize).map_or("global state", String::as_str);
+        }
         self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", String::as_str)
     }
 
@@ -347,6 +340,10 @@ impl Checker<'_> {
         } else { arg };
         let (mut derefed, mut via_idx) = (false, false);
         loop {
+            if let Some(ExprRes::Global(gid)) = self.expr_res.get(&target) {
+                st.invalidate_param_views(None, Some(span));
+                return self.invalidate_globals(sc, st, super::safety::globals::global_bit(gid.0), None, key, span);
+            }
             if let Some(ExprRes::SelfField(..)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
                 if let Some(sv) = sc.self_vid { self.invalidate_field(sc, st, (sv, index), None, key, span, projection, false, None); }
@@ -496,5 +493,6 @@ impl Checker<'_> {
         let mut gs = FxSet::default();
         self.expr_globals(arena, val, sc, st, &mut gs);
         set_opt_map(&mut st.glob_alias, vid, gs);
+        self.sync_glob_alias(vid, st);
     }
 }

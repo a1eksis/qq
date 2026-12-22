@@ -230,10 +230,12 @@ _save_owners(sc *SCtx, st *State, av uint, view bool=false) uses alloc:
   sc.c_oas.push(sc.c_ap.len); sc.c_oan.push(ow.a.len); for k..ow.a.len { sc.c_ap.push(ow.a[k]) }
  else { sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(0); sc.c_oan.push(0) }
 
-add_flat_own(sc *SCtx, st *State, vid, oidx uint) uses alloc:
+add_flat_own(sc *SCtx, st *State, vid, oidx uint, ao bool=false) uses alloc:
  if vid >= st.flags.len: return
  bs = sc.c_obs[oidx]; bn = sc.c_obn[oidx]; as_ = sc.c_oas[oidx]; an = sc.c_oan[oidx]
- for i..bn { state_add_borrow(st, vid, sc.c_bp[bs + i]) }; for i..an { state_add_arena(st, vid, sc.c_ap[as_ + i]) }
+ if ao { for i..bn { state_add_arena(st, vid, sc.c_bp[bs + i]) } }
+ else { for i..bn { state_add_borrow(st, vid, sc.c_bp[bs + i]) } }
+ for i..an { state_add_arena(st, vid, sc.c_ap[as_ + i]) }
 
 // Packing a pointer into a fresh record behaves like the literal. Share
 // one budget across the tree so recursive and repeated calls stay bounded.
@@ -294,10 +296,12 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
  if rk == RK_METHOD && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
   if !sc.in_trust && !sc.fn_has_mem: safety_arena.check_const_method_call(sc, id, ce_a, r1, fi, ln, col, true)
   safety.close_target(sc, id, ce_a, fi, ln, col, st, "close")
+  safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(r1), NO, id | (1 << 30), fi, ln, col)
   if r2==0 && sm.fns[r1].par_n==0: drop_field.note_param_close(sc,st,ce_a)
   return false
  if rk == RK_IFACE_CALL && eival == 0 && ck == EK_FIELD && ce.s.len == 5 && ce.s == "close":
-  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close"); return false
+  safety.close_target(sc, id, ce_a, fi, ln, col, st, "close")
+  safety_glob.invalidate_globals(sc, st, sc.sum.globals.iface_mut_mask(sm, r1, r2), NO, id | (1 << 30), fi, ln, col); return false
  if rk == RK_BUILTIN:
   if r1 == BI_FREE && eival == 1 { safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "free"); return false }
   if r1 == BI_REALLOC && eival == 2 { _=safety_expr(sc, ctx.cargs[ed + 1].val, st, drop_live.DEST_READ); safety.close_target(sc, id, safety_util.peel_casts(ctx, ctx.cargs[ed].val), fi, ln, col, st, "realloc"); return false }
@@ -305,6 +309,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
    arg=ctx.cargs[ed].val
    if r2!=NO:
     safety.close_target(sc,id,arg,fi,ln,col,st,"close")
+    safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(r2), NO, id | (1 << 30), fi, ln, col)
     drop_field.note_param_close(sc,st,arg)
    else: _=safety_expr(sc,arg,st,drop_live.DEST_READ)
    return false
@@ -388,13 +393,17 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
     if sc.sum.arena_mutates_slot(fid, 0) || sc.sum.closes_slot(fid, 0) || (sc.sum.backing_mut[fid]&1)!=0: invalidate_arena_owner(st, sc.self_vid, fi, ln, col)
    if (fm & 1) != 0 && recv_is_local:
     ret=resc || rv==NO || !safety_cursor.input_view(sc,st,rv,fid,rvid)
+  safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(fid), NO, key, fi, ln, col)
+  if sm.einfo[id].rk == RK_PUSH_FSTR:
+   pf2 = sm.einfo[id].r2; pf3 = sm.einfo[id].r3
+   safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(pf2) | (if pf3 != NO: sc.sum.globals.fn_mut_mask(pf3) else: 0), NO, key, fi, ln, col)
   if eival > 0:
    update ?safety_projection.Rebind=none
    if outputs && rk==RK_FN && eival==2:
     update=safety_projection.rebind(sc,st,id,fid,om,am)
    _inval_mut_args(sc, id, fid, st)
    if eival>1 && rk==RK_FN && need_own: safety_pointer.apply_setter(sc,st,id,fid)
-   need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || eival >= 64 || sm.fns[fid].par_n >= 64 || (can_st && sc.sum.stores.has(fid))
+   need_loop = any_esc || (sc.sum.closes_arg[fid] & (~1)) != 0 || (sc.sum.stores_global[fid] & (~1)) != 0 || eival >= 64 || sm.fns[fid].par_n >= 64 || (can_st && sc.sum.stores.has(fid))
    if need_loop:
     for ai..eival:
      pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val
@@ -408,15 +417,20 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
       safety.close_target(sc, id, av, fi, ln, col, st, "close")
       if amb: sc.dl.in_ambig = false
      if ae && at == T_STR && ctx.exprs[av].kind == EK_FSTR && fstr.reject_format_view(sc, fid, pi + 1, rv, av): continue
-     if ae && sc.sum.stores_to_global(fid, pi + 1): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
+     if sc.sum.stores_to_global(fid, pi + 1):
+      if ae: emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
+      elif sm.globals.len > 0 { use gow = safety_borrow.expr_owners(sc, av, st); safety_glob.check_global_view_escape(sc, &gow, fi, ln, col) }
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_index.taint_escape_arg(sc, st, rv, fi, ln, col)
-      if need_own: safety_pointee.retain_recv(sc,st,id,rv,rvid,av,om+ai)
+      if need_own: safety_pointee.retain_recv(sc,st,id,rv,rvid,av,om+ai,sc.sum.stores_only_arena(fid,0,pi+1))
      if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
    if outputs: safety_projection.taint_mut_args(sc, id, fid, rv, recv_is_local, am, &aes, om, st)
    if binding=update: safety_projection.apply_rebind(sc,st,binding)
+  safety_glob.apply_out_globals(sc, id, fid, rv, ed, eival, st)
  elif rk == RK_IFACE_CALL:
   ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
+ elif rk == RK_EXTERN:
+  if (sm.externs[r1].eff & EFF_STATE) != 0: safety_glob.invalidate_globals(sc, st, safety_glob.GLOB_ANY_BIT, NO, key, fi, ln, col)
  elif rk == RK_BUILTIN:
   if drop_must.is_div_bi(ctx, r1, ed, eival): st.diverged = true
   elif r1 == BI_SHA256_BLOCK && eival > 0: invalidate_target(sc, st, safety_util.unwrap_addr(ctx, ctx.cargs[ed].val), key, fi, ln, col)

@@ -6,12 +6,13 @@ import ast.*
 struct Docs:
  idx map.StrMap
  entries Vec<lsp_workspace.Document>
+ roots Vec<Buf>
  current uint
  sm tys.Sema
  plan query_cache.Plan
  li sigs.LineIdx
  idents Vec<uint>
- parsed,win,related_info bool
+ parsed,analyzed,win,related_info bool
  reply Buf
 
 // A virtual root borrows its text. The loader owns every other file.
@@ -31,7 +32,7 @@ Docs.close() uses alloc mem:
  _reset()
  drop_val(&sm)
  plan.close(); li.close(); idents.close(); reply.close()
- idx.close(); entries.close()
+ idx.close(); entries.close(); roots.close()
 
 // LSP versions are signed 32-bit integers. NO lies outside that range.
 _version(td str) ?int:
@@ -209,11 +210,16 @@ Docs._load(i uint) uses io alloc mem:
  for d in sm.ctx.diags:
   if d.file==0 || d.file==NO: valid=false
  parsed=valid
- if parsed && sm.ctx.errs==0 && (!sm.ctx.editor_single_file || sm.ctx.mods[0].imp_n==0):
+ analyzed=parsed && sm.ctx.errs==0 && (!sm.ctx.editor_single_file || sm.ctx.mods[0].imp_n==0)
+ if analyzed:
   sm.ctx.begin_rewrites()
   chk.check_into(&sm,false,false,false,0)
   sm.ctx.end_rewrites()
   sm.ctx.swap_rewrites(true)
+
+Docs.checked(i uint) bool uses io alloc mem:
+ _load(i)
+ analyzed&&sm.ctx.errs==0
 
 Docs._ensure_diag() uses io alloc mem:
  if reply.len!=0: return
@@ -290,7 +296,7 @@ Docs._identifier(ln,off uint,word str) bool uses alloc mem io:
  false
 
 // Return the byte offset at a UTF-16 boundary, including the end of a line.
-_cursor(src str,col uint) uint:
+cursor(src str,col uint) uint:
  i=0; units=0
  while i<src.len && (units<col || (src[i]&192)==128):
   units+=_units(src[i]); i++
@@ -305,7 +311,7 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
  if ln>=li.offs.len { lsp_wire.send_res(id_raw,miss); return }
  text=sm.ctx.files[0].src
  line=sigs.get_line(text,&li,ln+1)
- col=_cursor(line,get_u64(po,"character"))
+ col=cursor(line,get_u64(po,"character"))
  if col==NO { lsp_wire.send_res(id_raw,miss); return }
  at=li.offs[ln]+col
  if complete:
@@ -330,6 +336,14 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
   out=lsp_hover.render(&sm,0,li.offs[ln]+start,word.len,&li)
   lsp_wire.send_res(id_raw,out.as_str())
 
+Docs.rename(id_raw,params str,prepare,enabled bool) uses io alloc mem:
+ if !enabled { lsp_wire.send_err(id_raw,-32601,"rename requires versioned document changes"); return }
+ if !_select(params)||!checked(current):
+  if prepare: lsp_wire.send_res(id_raw,"null")
+  else: lsp_wire.send_err(id_raw,-32803,"rename requires a checked document")
+  return
+ lsp_rename.reply(self,id_raw,params,prepare)
+
 Docs.symbols(id_raw,params str,opts lsp_symbols.Options) uses io alloc mem:
  if !_select(params) || sm.ctx.mods.len==0 { lsp_wire.send_res(id_raw,"[]"); return }
  out=lsp_symbols.outline(sm.ctx,0,entries[current].uri,opts,&li)
@@ -341,7 +355,7 @@ run_lsp() int uses io alloc mem:
  docs=Docs{idx=map.str_new() current=NO win=source_path.on_windows() sm=tys.sema_new(&ctx) plan=query_cache.new(false)}
  symbols=lsp_symbols.Options{}
  msg = str.buf_new(); meth = str.buf_new(); ub = str.buf_new(); tb = str.buf_new()
- shutdown = false; fixes=false; code int = 0
+ shutdown = false; fixes=false; renames=false; code int = 0
  while rd.read_msg(&msg):
   ms = msg.as_str()
   if !json.validate(ms) || !_get_str(ms, "method", &meth): continue
@@ -372,13 +386,17 @@ run_lsp() int uses io alloc mem:
      tb.push(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
      tb.push(",\"referencesProvider\":true,\"documentHighlightProvider\":true")
      symbols=lsp_symbols.options(params)
+     lsp_rename_graph.roots(params,&docs.roots,docs.win)
      docs.related_info=lsp_actions.supports_related(params)
      fixes=lsp_actions.supported(params)
+     renames=lsp_rename.supported(params)
+     if renames: tb.push(",\"renameProvider\":{\"prepareProvider\":true}")
      if fixes: tb.push(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
      tb.push("},\"serverInfo\":{\"name\":\"qqc-lsp\",\"version\":\"")
      tb.push(cli_aux.qq_version()); tb.push("\"}}")
      lsp_wire.send_res(id_raw,tb.as_str())
     elif m=="shutdown": lsp_wire.send_res(id_raw,"null")
+    elif m in "textDocument/prepareRename","textDocument/rename": docs.rename(id_raw,params,m=="textDocument/prepareRename",renames)
     elif m=="textDocument/codeAction": docs.actions(id_raw,params,fixes)
     elif m=="textDocument/formatting": docs.format(id_raw,params)
     elif m in "textDocument/hover","textDocument/definition","textDocument/completion","textDocument/signatureHelp","textDocument/references","textDocument/documentHighlight": docs.navigate(id_raw,params,m)

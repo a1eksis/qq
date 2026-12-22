@@ -1,0 +1,136 @@
+/// Structured diagnostic tests for `std/template` (`*_diag` APIs and fail-closed HTML context reasons).
+
+import std/str
+import std/template as tmpl
+
+test "template compile_diag reports exact line, col, kind, reason, and snippet":
+ err = tmpl.error_new()
+ assert(err.is_ok())
+
+ // Valid template clears any previous error.
+ ok_t = tmpl.compile_diag("hello {{ name }}", &err)?
+ assert(err.is_ok())
+ c = tmpl.ctx_new(); c.set("name", "world")
+ out = ok_t.render_html_diag(&c, &err)?
+ assert(out.as_str() == "hello world" && err.is_ok())
+
+ // Multiline unclosed expression tag.
+ bad_unclosed = "line1\n  {{ oops"
+ failed = false
+ _ = tmpl.compile_diag(bad_unclosed, &err) !bad_tmpl { failed = true }
+ assert(failed && !err.is_ok())
+ assert(err.kind == tmpl.ErrorKind.syntax)
+ assert(err.line == 2 && err.col == 3)
+ assert(str.contains(err.reason.as_str(), "unclosed"))
+ assert(str.contains(err.snippet.as_str(), "{{ oops"))
+
+ // Reserved loop variable.
+ failed = false
+ _ = tmpl.compile_diag("a\n{% for loop in items %}{% end %}", &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.syntax && err.line == 2 && err.col == 1)
+ assert(str.contains(err.reason.as_str(), "'loop' is reserved"))
+
+ // Unclosed block reports the opening block line and column.
+ failed = false
+ _ = tmpl.compile_diag("ok\n  {% if flag %}\nbody", &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.syntax && err.line == 2 && err.col == 3)
+ assert(str.contains(err.reason.as_str(), "unclosed '{% if %}'"))
+
+ // Unexpected else/end/unknown keyword.
+ failed = false
+ _ = tmpl.compile_diag("{% bogus %}", &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.syntax && err.line == 1 && err.col == 1)
+ assert(str.contains(err.reason.as_str(), "unknown"))
+
+test "template render_html_diag reports specific fail-closed HTML context reasons and locations":
+ c = tmpl.ctx_new()
+ c.set("url", "https://example.com")
+ c.set("x", "1")
+ c.set("empty", "")
+ err = tmpl.error_new()
+
+ // Dynamic URL in href attribute.
+ failed = false
+ _ = tmpl.render_html_diag("<div>\n  <a href=\"{{ url }}\">go</a>\n</div>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context)
+ assert(err.line == 2 && err.col == 12)
+ assert(str.contains(err.reason.as_str(), "href"))
+ assert(err.snippet.as_str() == "{{ url }}")
+
+ // Event handler attribute.
+ failed = false
+ _ = tmpl.render_html_diag("<img onerror=\"{{ x }}\">", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context && err.line == 1)
+ assert(str.contains(err.reason.as_str(), "event handler") && str.contains(err.reason.as_str(), "onerror"))
+
+ // Inside <script>.
+ failed = false
+ _ = tmpl.render_html_diag("<script>\nvar a = {{ x }}\n</script>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context && err.line == 2 && err.col == 9)
+ assert(str.contains(err.reason.as_str(), "<script>"))
+
+ // Inside <style>.
+ failed = false
+ _ = tmpl.render_html_diag("<style>a{color:{{ x }}}</style>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context)
+ assert(str.contains(err.reason.as_str(), "<style>"))
+
+ // Empty value in unquoted HTML attribute.
+ failed = false
+ _ = tmpl.render_html_diag("<div data-x={{ empty }} class=ok>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context)
+ assert(str.contains(err.reason.as_str(), "empty value") && str.contains(err.reason.as_str(), "data-x"))
+
+ // Inline style attribute, comment, tag name, attribute name, RCDATA partial close.
+ failed = false
+ _ = tmpl.render_html_diag("<div style=\"{{ x }}\">", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && str.contains(err.reason.as_str(), "style"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<!-- {{ x }} -->", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && str.contains(err.reason.as_str(), "comment"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<{{ x }}>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && str.contains(err.reason.as_str(), "tag name"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<div {{ x }}=1>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && str.contains(err.reason.as_str(), "attribute name"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<title></tit{{ x }}></title>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && str.contains(err.reason.as_str(), "title"))
+
+test "template render_html_into_diag preserves buffer rollback and render_text_diag succeeds":
+ c = tmpl.ctx_new(); c.set("x", "1")
+ err = tmpl.error_new()
+ buf = str.buf_new(); buf.push("prefix:")
+ failed = false
+ tmpl.render_html_into_diag("<p>ok</p><script>{{ x }}</script>", &c, &buf, &err) !bad_tmpl { failed = true }
+ assert(failed && buf.as_str() == "prefix:")
+ assert(err.kind == tmpl.ErrorKind.html_context && str.contains(err.reason.as_str(), "<script>"))
+
+ // Pre-compiled template also carries line/col diagnostics across renders.
+ compiled = tmpl.compile_diag("a\n<a href=\"{{ x }}\">", &err)?
+ assert(err.is_ok())
+ failed = false
+ _ = compiled.render_html_diag(&c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.line == 2 && err.col == 10 && str.contains(err.reason.as_str(), "href"))
+
+ // Text mode renders the same pre-compiled template cleanly and resets err.
+ txt = compiled.render_text_diag(&c, &err)?
+ assert(err.is_ok() && txt.as_str() == "a\n<a href=\"1\">")
+
+ // Foreign context diagnostics explain blocked foreign subtree, foreign script/style, and CDATA.
+ failed = false
+ _ = tmpl.render_html_diag("<svg><script>{{ x }}</script>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context && str.contains(err.reason.as_str(), "foreign <script>"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<svg><![CDATA[{{ x }}]]></svg>", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context && str.contains(err.reason.as_str(), "CDATA"))
+
+ failed = false
+ _ = tmpl.render_html_diag("<svg><g></svg>{{ x }}", &c, &err) !bad_tmpl { failed = true }
+ assert(failed && err.kind == tmpl.ErrorKind.html_context && str.contains(err.reason.as_str(), "foreign"))

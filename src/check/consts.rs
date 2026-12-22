@@ -70,8 +70,8 @@ impl Checker<'_> {
             return self.step_const_array(arena, mi, name, te, *value, *span, report);
         }
         let prev_d = self.diags.items.len();
-        let target = ty.as_ref().map(|t| self.resolve_type_impl(mi, t, *span, None, report));
-        if let Some((cv, inf_ty, exact, uf)) = self.eval_const_as(arena, mi, *value, report, target) {
+        let target = ty.as_ref().map(|t| self.resolve_type_impl(arena, mi, t, *span, None, report));
+        if let Some((cv, inf_ty, exact, uf)) = self.eval_const_as(arena, mi, *value, report, target, None) {
             let has_ty = target.is_some();
             let cty = target.unwrap_or(inf_ty);
             if cty == self.types.error { return false; }
@@ -113,14 +113,14 @@ impl Checker<'_> {
     fn step_const_array(&mut self, arena: &Arena, mi: usize, name: &str, te: &TypeExpr, value: ExprId, span: Span, report: bool) -> bool {
         if !report && self.const_array_map[mi].contains_key(name) { return false; }
         let TypeExpr::Array { inner, len } = te else { return false };
-        let inner_ty = self.resolve_type_impl(mi, inner, span, None, report);
+        let inner_ty = self.resolve_type_impl(arena, mi, inner, span, None, report);
         let (ve, vspan) = arena.get_expr(value);
         let Expr::ArrayLit(elems) = ve else {
             if report { self.diags.error("E124", vspan, format!("const array '{name}' initializer must be an array literal")); }
             return false;
         };
         let n = if matches!(len, ArrayLen::Const(cn) if cn == "_") { elems.len() as u64 }
-            else if let Some(n) = self.resolve_array_len(mi, len, span, None, report) { n }
+            else if let Some(n) = self.resolve_array_len(arena, mi, len, span, None, report) { n }
             else { return false };
         if inner_ty == self.types.error { return false; }
         let kind = match *self.types.get(inner_ty) {
@@ -146,7 +146,7 @@ impl Checker<'_> {
             let (ee, esp) = arena.get_expr(el);
             if !report && matches!(ee, Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Char(_)) { continue; }
             let ep = self.diags.items.len();
-            let Some((cv, et, exact, uf)) = self.eval_const_as(arena, mi, el, report, Some(inner_ty)) else {
+            let Some((cv, et, exact, uf)) = self.eval_const_as(arena, mi, el, report, Some(inner_ty), None) else {
                 if report && self.diags.items.len() == ep {
                     self.diags.error("E124", esp, "const array element must be a compile-time constant");
                 }
@@ -218,11 +218,9 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn eval_const(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<EvalRes> {
-        self.eval_const_as(arena, mi, id, report, None)
-    }
+    pub(super) fn eval_const(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<EvalRes> { self.eval_const_as(arena, mi, id, report, None, None) }
 
-    fn eval_const_as(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool, expected: Option<TyId>) -> Option<EvalRes> {
+    pub(super) fn eval_const_as(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool, expected: Option<TyId>, subst: Option<&super::fx::FxMap<String, TyId>>) -> Option<EvalRes> {
         let float = expected.filter(|&t| self.types.is_float(t));
         let (e, span) = arena.get_expr(id);
         match e {
@@ -236,17 +234,17 @@ impl Checker<'_> {
                 let ex = self.const_untyped[tmi].get(n).copied();
                 Some((ex.map_or_else(|| self.const_val_of(ct, raw), |e| ConstVal::Int(e.to_i128())), ct, ex, self.const_untyped_float[tmi].contains(n)))
             }
-            Expr::Field { base, name } => self.eval_const_field(arena, mi, *base, name, span, report),
+            Expr::Field { base, name } => self.eval_const_field(arena, mi, *base, name, span, report, subst),
             Expr::Call { callee, type_args, args } if type_args.is_empty() && (args.len() == 1 || args.len() == 2) => {
                 let (Expr::Ident(n), _) = arena.get_expr(*callee) else { return None };
                 if args.len() == 1 && (n == "sizeof" || n == "alignof") && args[0].name.is_none() {
-                    let ty = self.eval_const_type(arena, mi, args[0].value, report)?;
+                    let ty = self.eval_const_type(arena, mi, args[0].value, report, subst)?;
                     let l = self.types.layout(ty);
                     return Some((ConstVal::Int((if n == "sizeof" { l.size } else { l.align }) as i128), self.types.u64_, None, false));
                 }
                 if args.len() == 2 && n == "umulh" && args[0].name.is_none() && args[1].name.is_none() {
-                    let (ConstVal::Int(a), at, _, _) = self.eval_const(arena, mi, args[0].value, report)? else { return None };
-                    let (ConstVal::Int(b), bt, _, _) = self.eval_const(arena, mi, args[1].value, report)? else { return None };
+                    let (ConstVal::Int(a), at, _, _) = self.eval_const_as(arena, mi, args[0].value, report, None, subst)? else { return None };
+                    let (ConstVal::Int(b), bt, _, _) = self.eval_const_as(arena, mi, args[1].value, report, None, subst)? else { return None };
                     if self.types.is_int(at) && !self.types.is_signed(at) && self.types.is_int(bt) && !self.types.is_signed(bt) {
                         let hi = ((u128::from(a as u64) * u128::from(b as u64)) >> 64) as u64;
                         return Some((ConstVal::Int(i128::from(hi)), self.types.u64_, None, false));
@@ -255,8 +253,8 @@ impl Checker<'_> {
                 None
             }
             Expr::Cast { ty, inner } => {
-                let (cv, it, _, _) = self.eval_const(arena, mi, *inner, report)?;
-                let tt = self.resolve_type_impl(mi, ty, span, None, report);
+                let (cv, it, _, _) = self.eval_const_as(arena, mi, *inner, report, None, subst)?;
+                let tt = self.resolve_type_impl(arena, mi, ty, span, subst, report);
                 if tt == self.types.error { return None; }
                 if matches!(cv, ConstVal::Str(_)) || tt == self.types.str_ {
                     if it == self.types.str_ && tt == self.types.str_ { return Some((cv, tt, None, false)); }
@@ -270,7 +268,7 @@ impl Checker<'_> {
                 Some((self.cast_const(cv, tt), tt, None, false))
             }
             Expr::Unary { op, inner } => {
-                let (cv, ty, ex, uf) = self.eval_const_as(arena, mi, *inner, report, float)?;
+                let (cv, ty, ex, uf) = self.eval_const_as(arena, mi, *inner, report, float, subst)?;
                 if let (Some(t), UnOp::Neg, Some(e)) = (float, op, ex) && e.fits_float(t == self.types.f32_) {
                     return Some((ConstVal::Float(-(e.to_i128() as f64)), t, None, false));
                 }
@@ -289,8 +287,8 @@ impl Checker<'_> {
             }
             Expr::Binary { op, lhs, rhs } => {
                 let hint = if op.is_cmp() { None } else { float };
-                let left @ (lv, lt, le, _) = self.eval_const_as(arena, mi, *lhs, report, hint)?;
-                let right @ (rv, rt, re, _) = self.eval_const_as(arena, mi, *rhs, report, hint)?;
+                let left @ (lv, lt, le, _) = self.eval_const_as(arena, mi, *lhs, report, hint, subst)?;
+                let right @ (rv, rt, re, _) = self.eval_const_as(arena, mi, *rhs, report, hint, subst)?;
                 if matches!(lv, ConstVal::Str(_)) || matches!(rv, ConstVal::Str(_)) {
                     if let (ConstVal::Str(a), ConstVal::Str(b)) = (lv, rv) && matches!(op, BinOp::Eq | BinOp::Ne) {
                         return Some((ConstVal::Int(i128::from((a == b) == (*op == BinOp::Eq))), self.types.bool_, None, false));
@@ -316,9 +314,10 @@ impl Checker<'_> {
         Ok(None)
     }
 
-    fn eval_const_type(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool) -> Option<TyId> {
+    fn eval_const_type(&mut self, arena: &Arena, mi: usize, id: ExprId, report: bool, subst: Option<&super::fx::FxMap<String, TyId>>) -> Option<TyId> {
         let (e, span) = arena.get_expr(id);
         match e {
+            Expr::Ident(n) if subst.is_some_and(|s| s.contains_key(n)) => subst.and_then(|s| s.get(n).copied()),
             Expr::Ident(n) if !self.declared_value(mi, n) => self.resolve_unqual_type(mi, n, span, report).ok().flatten(),
             Expr::Field { base, name } => {
                 let (Expr::Ident(m), _) = arena.get_expr(*base) else { return None };
@@ -327,7 +326,7 @@ impl Checker<'_> {
                 if !self.check_privacy(mi, tmi, name, span, report) { return None; }
                 self.resolve_local_type(tmi, name)
             }
-            _ => self.compound_type_node(arena, id, |ck, child| ck.eval_const_type(arena, mi, child, report)),
+            _ => self.compound_type_node(arena, id, |ck, child| ck.eval_const_type(arena, mi, child, report, subst)),
         }
     }
 
@@ -338,14 +337,13 @@ impl Checker<'_> {
         } else { None }
     }
 
-    fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool) -> Option<EvalRes> {
-        if super::reflect::is_any_type_prop(name)
-            && let Some(ty) = self.eval_const_type(arena, mi, base, report)
-            && let Some((rty, cv)) = self.eval_type_prop(ty, name, super::reflect::PropSite::Const)
-        {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_const_field(&mut self, arena: &Arena, mi: usize, base: ExprId, name: &str, span: Span, report: bool, subst: Option<&super::fx::FxMap<String, TyId>>) -> Option<EvalRes> {
+        let site = if subst.is_some_and(|s| matches!(arena.get_expr(base).0, Expr::Ident(n) if s.contains_key(n))) { super::reflect::PropSite::Reflected } else { super::reflect::PropSite::Const };
+        if super::reflect::is_any_type_prop(name) && let Some(ty) = self.eval_const_type(arena, mi, base, report, subst) && let Some((rty, cv)) = self.eval_type_prop(ty, name, site) {
             return Some((cv, rty, None, false));
         }
-        if name == "len" && let Some((ConstVal::Str(idx), _, _, _)) = self.eval_const_as(arena, mi, base, false, None) {
+        if name == "len" && let Some((ConstVal::Str(idx), _, _, _)) = self.eval_const_as(arena, mi, base, false, None, subst) {
             return Some((ConstVal::Int(self.const_strs[idx as usize].len() as i128), self.types.u64_, None, false));
         }
         match arena.get_expr(base).0 {

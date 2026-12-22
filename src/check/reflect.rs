@@ -341,12 +341,12 @@ impl Checker<'_> {
                 };
                 let rargs: Vec<TyId> = type_args.iter().map(|ta| {
                     let expanded = self.rf_expand_te(ta, ec);
-                    self.resolve_type_impl(ec.mi, &expanded, span, Some(ec.subst), false)
+                    self.resolve_type_impl(arena, ec.mi, &expanded, span, Some(ec.subst), false)
                 }).collect();
                 if self.generic_structs[tmi].contains_key(&name) {
-                    self.instantiate_struct(tmi, &name, &rargs, span, false).map(|s| self.types.intern(Ty::Struct(s)))
+                    self.instantiate_struct(arena, tmi, &name, &rargs, span, false).map(|s| self.types.intern(Ty::Struct(s)))
                 } else if self.generic_enums[tmi].contains_key(&name) {
-                    self.instantiate_enum(tmi, &name, &rargs, span, false).map(|e| self.types.intern(Ty::Enum(e)))
+                    self.instantiate_enum(arena, tmi, &name, &rargs, span, false).map(|e| self.types.intern(Ty::Enum(e)))
                 } else { None }
             }
             _ => self.compound_type_node(arena, id, |ck, child| ck.rf_eval_type(arena, child, ec)),

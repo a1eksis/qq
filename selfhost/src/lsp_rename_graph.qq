@@ -1,0 +1,76 @@
+/// Bounded workspace discovery for semantic rename, including closed entry files.
+import ast.*
+
+_root(raw str,out *Vec<Buf>,win bool) uses alloc mem:
+ text=Buf{}
+ if !json.parser(raw).parse_str(&text): return
+ path=Buf{}
+ if !lsp_uri.decode(text.as_str(),&path,win): return
+ sp=pool.pool_new()
+ normalized=source_path.logical(&sp,path.as_str(),win)
+ for i..out.len: if out[i].as_str()==normalized: return
+ out.push(str.buf_from(normalized))
+
+roots(params str,out *Vec<Buf>,win bool) uses alloc mem:
+ out.clear()
+ folders=json.obj_get(params,"workspaceFolders") ??""
+ for i..(json.arr_len(folders) ??0):
+  folder=json.arr_get(folders,i) ??""
+  _root(json.obj_get(folder,"uri") ??"",out,win)
+ if out.len==0: _root(json.obj_get(params,"rootUri") ??"",out,win)
+
+struct Dir: path Buf,depth uint
+
+_file(path str,entries const *Vec<lsp_workspace.Document>,used *uint) bool uses alloc mem io:
+ size uint=0
+ opened=false
+ i=entries.len
+ while i>0:
+  i--
+  if entries[i].path!=path: continue
+  size=entries[i].text.len;opened=true;break
+ if !opened: size=fs.size(path) !_: return false
+ if size>load_overlay.EDITOR_MAX_FILE_BYTES||size>load_overlay.EDITOR_MAX_TOTAL_BYTES-*used: return false
+ *used+=size
+ true
+
+files(ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,workspace const *Vec<Buf>,win bool,out *Vec<Buf>,problem *str) bool uses alloc mem io:
+ dirs=vec.new<Dir>()
+ if workspace.len>0:
+  for i..workspace.len: dirs.push(Dir{str.buf_from(workspace[i].as_str()) 0})
+ else:
+  sp=pool.pool_new()
+  dir=source_path.parent(ctx.files[0].path,win)
+  mf=load.discover_manifest(&sp,dir,win)
+  if mf.err.len>0 { *problem="cannot discover the project source directory";return false}
+  dirs.push(Dir{str.buf_from(if mf.found: mf.src_dir else: dir) 0})
+ names=pool.pool_new();seen=map.str_new()
+ visited=0;count=0;used=0
+ while item=dirs.pop():
+  path=item.path.as_str()
+  if seen.has(path): continue
+  seen.set(names.dup(path),1)
+  visited++
+  if visited>load_overlay.EDITOR_MAX_MODULES*16:
+   *problem="workspace discovery exceeds the editor analysis limit";return false
+  if fs.path_kind(path)!=fs.PK_DIR:
+   *problem="workspace root is not a local directory";return false
+  listing=fs.list_dir(path) !_ { *problem="cannot list the workspace source directory";return false}
+  listing.sort_names()
+  for leaf in listing.names:
+   file=Buf{};file.push(path)
+   if path.len==0||path[path.len-1]!='/': file.push_byte('/')
+   file.push(leaf)
+   kind=fs.path_kind(file.as_str())
+   if kind==fs.PK_DIR:
+    if item.depth>=128||visited+dirs.len>=load_overlay.EDITOR_MAX_MODULES*16:
+     *problem="workspace discovery exceeds the editor analysis limit";return false
+    dirs.push(Dir{str.buf_from(file.as_str()) item.depth+1})
+   elif kind==fs.PK_FILE&&str.ends_with(leaf,".qq"):
+    count++
+    if count>load_overlay.EDITOR_MAX_MODULES*16:
+     *problem="workspace discovery exceeds the editor analysis limit";return false
+    if !_file(file.as_str(),entries,&used):
+     *problem="workspace source is unreadable or exceeds the editor analysis limit";return false
+    out.push(str.buf_from(file.as_str()))
+ true

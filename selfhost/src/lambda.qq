@@ -63,7 +63,7 @@ _thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>)
  if shared && k == K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return _sync_error(sc, ty, fi, ln, col)
  if shared && drop_plan.explicit_close(sm, ty): return _sync_error(sc, ty, fi, ln, col)
  if mode >= 2 && safety_flags.close_uses_state(sm, ty):
-  return _thread_error(sc, ty, fi, ln, col, "'", "' has a 'close()' method with 'uses state' and cannot run across threads (use par.SharedLock)")
+  return _thread_error(sc, ty, fi, ln, col, "'", "' has a 'close()' method with 'uses state' and cannot run across threads (synchronize global state with atomics or a mutex)")
  if mode > 0 && k == K_FNPTR && safety_flags.fnptr_uses_state(sm, ty):
   return _thread_error(sc, ty, fi, ln, col, "'", "' may access mutable global state ('uses state') across threads")
  if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sc, t.a, fi, ln, col, mode, seen)
@@ -480,7 +480,7 @@ safety_lambda(sc *safety_state.SCtx, id, fi, ln, col uint, st *safety_state.Stat
     dv = vids[di]
     if dv != NO:
      tgts.clear(); tgts.push(dv)
-     for bi..st.borrows.len { e = st.borrows[bi]; if e.src == dv && !e.inherited && (e.own & safety_state.SLICE_PARAM) == 0: safety_util.push_u_uniq(&tgts, e.own) }
+     for bi..st.borrows.len { e = st.borrows[bi]; if e.src == dv && !e.inherited && (e.own & safety_state.SLICE_PARAM) == 0 && !safety_glob.is_global_owner(e.own): safety_util.push_u_uniq(&tgts, e.own) }
      for ti..tgts.len:
       tv = tgts[ti]; _add_cap_own(st, tv, &ob, &oa)
       if ls:

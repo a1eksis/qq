@@ -1,5 +1,6 @@
 pub(super) mod closure_flow;
 pub(super) mod cursor;
+pub(super) mod globals;
 pub(super) mod lambda_flow;
 mod loops;
 mod projection;
@@ -59,6 +60,7 @@ impl Checker<'_> {
             };
             let esc_ret = is_escape_ty(&self.types, ret, &mut seen);
             let mut sc = new_sctx(esc_ret, fn_has_mem, skip_send);
+            if !self.globals.is_empty() { sc.glob_names = self.globals.iter().map(|g| g.name.clone()).collect(); }
             sc.auto.caller = Some(self.fns[fi].id);
             if has_recv {
                 let sv = sc.def_var((0, 0), "self");
@@ -387,6 +389,9 @@ impl Checker<'_> {
         if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
         if op == AssignOp::Set {
+            if self.is_escape_expr_ty(target) && self.escape_store_target(arena, target, sum, sc, st, false) == Some("global variable") {
+                self.check_global_view_escape(&own, arena.get_expr(value).1, sum, sc);
+            }
             let root = self.store_owners(arena, target, sum, sc, st, &own);
             if pa && let Some(v) = root { self.retain_vec_param(arena, target, v, value, sum, sc, st); }
             self.write_pointer(arena, target, value, sum, sc, st);

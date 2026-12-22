@@ -57,8 +57,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     if batch.atomic && (!fix || batch.dry_run) {
         return usage("qq check: --atomic requires --fix without --dry-run");
     }
-    let manifest = files.is_empty();
-    let files = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
+    let (files, manifest_src) = match loader::query_inputs(files, fix) { Ok(f) => f, Err(e) => return usage(&format!("qq check: {e}")) };
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
@@ -68,7 +67,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             Err((s, d)) => (false, s, d),
         };
         if fix && passes < 8 && !aborted {
-            let n = fix::apply_fixes(&sm, &diags, &files, manifest, &mut batch, json || jsonl);
+            let n = fix::apply_fixes(&sm, &diags, &files, manifest_src.as_deref(), &mut batch, json || jsonl);
             total_fixed += n;
             if n > 0 && !batch.dry_run { passes += 1; continue; }
         }
@@ -133,7 +132,7 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
             _ => files.push(PathBuf::from(a)),
         }
     }
-    let files = match loader::query_inputs(files, false) {
+    let (files, _) = match loader::query_inputs(files, false) {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("qq sigs: {e}");

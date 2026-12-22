@@ -1,3 +1,4 @@
+mod agg_eq;
 mod builtin;
 mod call;
 mod capture;

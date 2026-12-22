@@ -274,7 +274,7 @@ fn fmt_literal(bytes: &[u8], quote: char) -> String {
     s
 }
 
-fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
+pub(super) fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
     let operand = |e| {
         let v = fmt_const_expr_ast(arena, e);
         if matches!(arena.get_expr(e).0, Expr::Binary { .. }) { format!("({v})") } else { v }
@@ -298,7 +298,7 @@ fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
             format!("({args})")
         }
         Expr::GenericRef { base, type_args } => {
-            let args = type_args.iter().map(fmt_type_expr).collect::<Vec<_>>().join(", ");
+            let args = type_args.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
             format!("{}<{args}>", fmt_const_expr_ast(arena, *base))
         }
         Expr::Unary { op, inner } => {
@@ -315,7 +315,7 @@ fn fmt_const_expr_ast(arena: &Arena, id: ExprId) -> String {
             };
             format!("{} {o} {}", operand(*lhs), operand(*rhs))
         }
-        Expr::Cast { ty, inner } => format!("({} as {})", operand(*inner), fmt_type_expr(ty)),
+        Expr::Cast { ty, inner } => format!("({} as {})", operand(*inner), fmt_type_expr(arena, ty)),
         Expr::Call { callee, args, .. } => {
             let a = args.iter().map(|x| fmt_const_expr_ast(arena, x.value)).collect::<Vec<_>>().join(", ");
             format!("{}({a})", fmt_const_expr_ast(arena, *callee))

@@ -74,7 +74,7 @@ direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
    if fid!=NO: return _call_dm(fl,id,NO,fid,ex,wrap,d+1)
  0
 
-_struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem:
+struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem:
  fns.len = 0; ii = sm.ifaces[iid]
  for mi..ii.im_n:
   m = sm.imethods[ii.im_s + mi]; kb byte[128]
@@ -106,7 +106,7 @@ compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
   ms = sm.ifaces[iid].im_s
   for sid..sm.structs.len:
    if sm.iimpl_map.has((iid << 32) | sid): continue
-   if _struct_impls_iface(sm, sid, iid, &tmp):
+   if struct_impls_iface(sm, sid, iid, &tmp):
     cnt[iid]++
     for mi..tmp.len: _iface_target(sum,ms+mi,tmp[mi])
  tmp.close(); top = ~0
@@ -271,7 +271,7 @@ iface_receiver(sc *SCtx,iid,mi uint,returns bool) bool uses alloc mem:
    if _receiver_effect(sc,sm.tids[imp.fids_s+mi],returns): return true
  tmp=vec.new<uint>()
  for sid..sm.structs.len:
-  if _struct_impls_iface(sm,sid,iid,&tmp):
+  if struct_impls_iface(sm,sid,iid,&tmp):
    known=true
    if _receiver_effect(sc,tmp[mi],returns): return true
  !known
@@ -314,6 +314,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    safety_index.taint_escape_arg(sc, st, av0, fi, ln, col)
   if arg_escapes(am, aes, ai) && (pi >= 63 || (gm & (1 << (pi + 1))) != 0):
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
+ safety_glob.invalidate_globals(sc, st, sc.sum.globals.iface_mut_mask(sm, m.b, m.c), NO, key, fi, ln, col)
  safety_index.indirect_stores(sc, st, id, idx, rv, om)
  any_esc || resc || r_esc
 
@@ -339,6 +340,7 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
   if arg_escapes(am, aes, ai) && (ai >= 63 || (gm & (1 << (ai + 1))) != 0):
    if is_escape_expr_ty(sm,av0) || safety_projection.named_array_arg(sm,id,ai,av0):
     emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
+ safety_glob.invalidate_globals(sc, st, sc.sum.globals.fnptr_mut_mask(ct), NO, key, fi, ln, col)
  if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
  (any_esc || m.resc) && is_escape_expr_ty(sm, id)
 

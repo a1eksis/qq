@@ -1,0 +1,150 @@
+/// Structural equality eligibility and backend-independent helper lowering for value structs and fixed-size arrays.
+
+import ast.*; import tys.*
+
+_is_std_opaque(sm *Sema, sid uint) bool:
+ if sid >= sm.structs.len: return false
+ si = sm.structs[sid]
+ m = safety_util.std_short_name(sm.ctx, si.module)
+ nm = if si.is_mono: si.orig_name else: si.name
+ if m == "sync": nm == "Mutex" || nm == "Cond" || nm == "Thread" || nm == "Barrier" || nm == "RwLock" || nm == "Semaphore" || nm == "Pool" || nm == "MutexGuard" || nm == "RwReadGuard" || nm == "RwWriteGuard" || nm == "SemGuard"
+ elif m == "par": nm == "Future" || nm == "Scope" || nm == "LockGuard" || nm == "Locked" || nm == "Shared" || nm == "SharedLock" || nm == "OneShot"
+ elif m == "async": nm == "Waker"
+ elif m == "net": nm == "TcpStream" || nm == "TcpListener" || nm == "UdpSocket" || nm == "Poller"
+ elif m == "fs": nm == "File"
+ elif m == "http": nm == "Server"
+ elif m == "h2": nm == "H2Conn"
+ elif m == "cell": nm == "SyncCell"
+ else: false
+
+_supports_ty(sm *Sema, ty, depth uint) bool uses alloc mem:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len || depth > 64: return false
+ t = sm.tys[ty]; k = t.kind
+ if k in K_BOOL, K_INT, K_FLOAT, K_PTR, K_FNPTR, K_STR, K_BYTES: return true
+ if k == K_SLICE: return t.a == T_U8
+ if k == K_ENUM: return !sm.enums[t.a].is_tagged
+ if k == K_ARRAY: return _supports_ty(sm, t.a, depth + 1)
+ if k == K_STRUCT:
+  sid = t.a; si = sm.structs[sid]
+  if !si.is_mono && sm.vec_buf_elem(ty) == T_U8: return false
+  if si.invoke_plus_one != 0: return false
+  if drop_plan.explicit_close(sm, ty): return false
+  if safety_flags.is_uninit_struct(sm, sid) || safety_flags.is_interior_mut_struct(sm, sid): return false
+  if _is_std_opaque(sm, sid): return false
+  for i..si.f_n:
+   if !_supports_ty(sm, sm.sfields[si.f_s + i].ty, depth + 1): return false
+  return true
+ false
+
+pkg supports(sm *Sema, ty uint) bool uses alloc mem:
+ ty != NO && ty < sm.tys.len && (sm.tys[ty].kind in K_STRUCT, K_ARRAY) && _supports_ty(sm, ty, 0)
+
+_push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
+ id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
+
+_e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
+
+_e_int(sm *Sema, v, ty uint) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+
+_e_bin(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
+
+_s_ret_bool(sm *Sema, v bool) uint uses alloc:
+ be = sm.add_typed_expr(Expr{kind=EK_BOOL flag=v}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO})
+ _push_s(sm, Stmt{kind=SK_RETURN a=be}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+
+_s_if_ret_false(sm *Sema, cond uint) uint uses alloc:
+ use th = vec.with_cap<uint>(1); th.push(_s_ret_bool(sm, false))
+ bs = ast.push_ids(sm.ctx, &th)
+ ifid = sm.ctx.ifs.len
+ sm.ctx.ifs.push(IfData{=cond th_s=bs th_n=1})
+ sm.if_var.push(NO); sm.if_ty.push(T_VOID)
+ _push_s(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+
+_neq_expr(sm *Sema, helpers *map.U64Map, a, b, ty uint) uint uses alloc mem:
+ if sm.tys[ty].kind in K_STRUCT, K_ARRAY:
+  cfid = _ensure_helper(sm, helpers, ty)
+  cal = sm.add_typed_expr(Expr{kind=EK_IDENT s=sm.fns[cfid].name}, ExprInfo{ty=T_BOOL rk=RK_FN r1=cfid iface_impl=NO})
+  d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=a}); sm.ctx.cargs.push(CallArg{val=b})
+  cid = sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=2}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO ord_s=0 ord_n=2})
+  return sm.add_typed_expr(Expr{kind=EK_UNARY a=UO_NOT b=cid}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO})
+ _e_bin(sm, BO_NE, a, b, T_BOOL)
+
+_ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
+ if fid = helpers.get(ty): return fid
+ fid = sm.fns.len
+ ps = sm.fparams.len
+ sm.fparams.push(FnParam{name="a" ty=ty})
+ sm.fparams.push(FnParam{name="b" ty=ty})
+ nm = pool.join_u(&sm.ctx.sp, "__agg_eq$", ty)
+ sm.fns.push(FnInfo{
+  module=0 file=0 line=0 col=0 recv=NO name=nm par_s=ps par_n=2 ret=T_BOOL
+  is_priv=true is_mono=true decl=0 ret_lid=NO nlocals=2
+ })
+ helpers.set(ty, fid)
+ use body = vec.new<uint>()
+ t = sm.tys[ty]
+ if sm.ty_size(ty) == 0:
+  body.push(_s_ret_bool(sm, true))
+ elif t.kind == K_STRUCT:
+  sid = t.a; si = sm.structs[sid]
+  for fi..si.f_n:
+   sf = sm.sfields[si.f_s + fi]
+   if sm.ty_size(sf.ty) == 0: continue
+   la = _e_loc(sm, 0, ty, "a"); lb = _e_loc(sm, 1, ty, "b")
+   af = sm.add_typed_expr(Expr{kind=EK_FIELD a=la s=sf.name}, ExprInfo{ty=sf.ty rk=RK_FIELD r1=sid r2=fi r3=0 iface_impl=NO})
+   bf = sm.add_typed_expr(Expr{kind=EK_FIELD a=lb s=sf.name}, ExprInfo{ty=sf.ty rk=RK_FIELD r1=sid r2=fi r3=0 iface_impl=NO})
+   cond = _neq_expr(sm, helpers, af, bf, sf.ty)
+   body.push(_s_if_ret_false(sm, cond))
+  body.push(_s_ret_bool(sm, true))
+ else:
+  inn = t.a; n = t.b
+  if n == 0 || sm.ty_size(inn) == 0:
+   body.push(_s_ret_bool(sm, true))
+  else:
+   sm.fns[fid].nlocals = 3
+   ze = _e_int(sm, 0, T_U64)
+   body.push(_push_s(sm, Stmt{kind=SK_DECL a=NO b=ze s="i"}, StmtInfo{var_id=2 var2_id=NO var_ty=T_U64 extra=NO is_new=true}))
+   ie = _e_loc(sm, 2, T_U64, "i"); ne = _e_int(sm, n, T_U64)
+   wcond = _e_bin(sm, BO_LT, ie, ne, T_BOOL)
+   use wb = vec.new<uint>()
+   la = _e_loc(sm, 0, ty, "a"); ia = _e_loc(sm, 2, T_U64, "i")
+   ea = sm.add_typed_expr(Expr{kind=EK_INDEX a=la b=ia flag=false}, ExprInfo{ty=inn rk=RK_NONE iface_impl=NO})
+   lb = _e_loc(sm, 1, ty, "b"); ib = _e_loc(sm, 2, T_U64, "i")
+   eb = sm.add_typed_expr(Expr{kind=EK_INDEX a=lb b=ib flag=false}, ExprInfo{ty=inn rk=RK_NONE iface_impl=NO})
+   econd = _neq_expr(sm, helpers, ea, eb, inn)
+   wb.push(_s_if_ret_false(sm, econd))
+   inc_i = _e_loc(sm, 2, T_U64, "i")
+   wb.push(_push_s(sm, Stmt{kind=SK_INCDEC a=inc_i flag=true}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+   wbs = ast.push_ids(sm.ctx, &wb)
+   body.push(_push_s(sm, Stmt{kind=SK_WHILE a=wcond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+   body.push(_s_ret_bool(sm, true))
+ bds = ast.push_ids(sm.ctx, &body); sm.fns[fid].body_s = bds; sm.fns[fid].body_n = body.len
+ fid
+
+pkg materialize(sm *Sema) uses alloc mem:
+ n_before = sm.ctx.exprs.len
+ use helpers = map.u64_new()
+ for eid..n_before:
+  e = sm.ctx.exprs[eid]
+  if e.kind != EK_BINARY || (e.a != BO_EQ && e.a != BO_NE): continue
+  if eid >= sm.einfo.len || sm.einfo[eid].ty != T_BOOL: continue
+  if e.b >= sm.einfo.len || e.c >= sm.einfo.len: continue
+  lt = sm.einfo[e.b].ty; rt = sm.einfo[e.c].ty
+  if lt == NO || lt != rt || lt >= sm.tys.len: continue
+  k = sm.tys[lt].kind
+  if k != K_STRUCT && k != K_ARRAY: continue
+  fid = _ensure_helper(sm, &helpers, lt)
+  nm = sm.fns[fid].name
+  cal = sm.add_typed_expr(Expr{kind=EK_IDENT s=nm file=e.file line=e.line col=e.col}, ExprInfo{ty=T_BOOL rk=RK_FN r1=fid iface_impl=NO})
+  d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=e.b}); sm.ctx.cargs.push(CallArg{val=e.c})
+  cex = Expr{kind=EK_CALL a=cal d=d ival=2 file=e.file line=e.line col=e.col}
+  cei = ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO ord_s=0 ord_n=2}
+  if e.a == BO_EQ:
+   sm.ctx.exprs[eid] = cex; sm.einfo[eid] = cei
+  else:
+   cid = sm.add_typed_expr(cex, cei)
+   sm.ctx.exprs[eid] = Expr{kind=EK_UNARY a=UO_NOT b=cid file=e.file line=e.line col=e.col}
+   sm.einfo[eid] = ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO}

@@ -3,9 +3,9 @@ use super::fx::FnCtx;
 use super::*;
 
 impl Checker<'_> {
-    fn satisfies_iface(&mut self, sid: StructId, iid: IfaceId) -> Result<u32, String> {
+    fn satisfies_iface(&mut self, arena: &Arena, sid: StructId, iid: IfaceId) -> Result<u32, String> {
         if let Some(&idx) = self.vtable_map.get(&(iid, sid)) { return Ok(idx); }
-        self.ensure_iface_methods(sid, iid, self.struct_spans[sid.0 as usize]);
+        self.ensure_iface_methods(arena, sid, iid, self.struct_spans[sid.0 as usize]);
         let (sname, iname) = (&self.types.structs[sid.0 as usize].name, &self.types.ifaces[iid.0 as usize].name);
         let methods = &self.types.ifaces[iid.0 as usize].methods;
         let mut fns = Vec::with_capacity(methods.len());
@@ -46,7 +46,7 @@ impl Checker<'_> {
     pub(super) fn check_resolved_expr(&mut self, arena: &Arena, ctx: &FnCtx, eid: ExprId, from: TyId, to: TyId, span: Span) {
         let to_in = self.types.unwrap_opts(to);
         if !ctx.report {
-            if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(sid, iid, span); }
+            if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(arena, sid, iid, span); }
             return;
         }
         if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
@@ -59,7 +59,7 @@ impl Checker<'_> {
                 if is_const {
                     self.diags.error("E116", span, "cannot box const pointer into interface");
                 } else {
-                    match self.satisfies_iface(sid, iid) {
+                    match self.satisfies_iface(arena, sid, iid) {
                         Ok(vt) => {
                             // The vtable is shared, but visibility depends on the site that boxes the pointer.
                             for &fid in &self.vtables[vt as usize].2 {

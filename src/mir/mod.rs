@@ -1,4 +1,5 @@
 mod abi;
+mod agg_eq;
 mod call;
 mod ctrl;
 mod destruction;

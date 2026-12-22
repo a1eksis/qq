@@ -89,12 +89,12 @@ impl Checker<'_> {
                     let count = match *self.types.get(tty) {
                         Ty::Struct(s) if name == "fields" && self.types.source_record(tty).is_some() => {
                             let sid = s.0 as usize;
-                            if self.types.structs[sid].fields.is_empty() { self.step_mono_types_from(0, 0, false); }
+                            if self.types.structs[sid].fields.is_empty() { self.step_mono_types_from(arena, 0, 0, false); }
                             self.types.structs[sid].fields.len()
                         }
                         Ty::Enum(e) if name == "variants" => {
                             let eid = e.0 as usize;
-                            if self.types.enums[eid].variants.is_empty() { self.step_mono_types_from(0, 0, false); }
+                            if self.types.enums[eid].variants.is_empty() { self.step_mono_types_from(arena, 0, 0, false); }
                             self.types.enums[eid].variants.len()
                         }
                         _ => 0,

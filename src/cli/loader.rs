@@ -53,18 +53,25 @@ pub fn resolve_input_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     if !files.is_empty() {
         return Ok(files.to_vec());
     }
+    Ok(vec![entry_manifest()?.entry])
+}
+
+fn entry_manifest() -> Result<Manifest, String> {
     let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     if let Some(m) = Manifest::discover(&cwd)? {
-        if m.entry.is_file() { return Ok(vec![m.entry]); }
+        if m.entry.is_file() { return Ok(m); }
         return Err(format!("missing project entry: {}", m.entry.display()));
     }
     Err("missing input file(s) and no qq.toml found".into())
 }
 
 // Read-only queries share the SDK fallback of serve. Never redirect a repair or preview.
-pub(super) fn query_inputs(mut files: Vec<PathBuf>, fix: bool) -> Result<Vec<PathBuf>, String> {
-    if files.is_empty() { return resolve_input_files(&files); }
-    if fix { return Ok(files); }
+pub(super) fn query_inputs(mut files: Vec<PathBuf>, fix: bool) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    if files.is_empty() {
+        let m = entry_manifest()?;
+        return Ok((vec![m.entry], Some(m.src_dir)));
+    }
+    if fix { return Ok((files, None)); }
     let mut sdk = None;
     for path in &mut files {
         let Some(sub) = path.to_str().and_then(|s| s.strip_prefix("std/")) else { continue };
@@ -81,7 +88,7 @@ pub(super) fn query_inputs(mut files: Vec<PathBuf>, fix: bool) -> Result<Vec<Pat
             *path = p;
         }
     }
-    Ok(files)
+    Ok((files, None))
 }
 
 fn mod_name_of(path: &Path) -> String {
@@ -147,6 +154,9 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     let root_canon = manifest.as_ref().and_then(|m| fs::canonicalize(&m.root).ok());
     let trusted_dir = trusted_std.map(Path::to_path_buf).or_else(super::project::find_trusted_std_dir);
     let std_dir = trusted_std.map(Path::to_path_buf).or_else(|| find_std_dir(manifest.as_ref()));
+    if let Some(ref s) = std_dir && let Err(msg) = super::project::check_sdk_version(s) {
+        return Err(fail(sm, diags, msg));
+    }
     let std_canon = trusted_dir.as_ref().and_then(|d| fs::canonicalize(d).ok());
     let std_search_canon = std_dir.as_ref().and_then(|d| fs::canonicalize(d).ok());
 

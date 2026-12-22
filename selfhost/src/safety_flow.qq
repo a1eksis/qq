@@ -2,7 +2,7 @@
 import ast.*; import safety_util.*; import tys.*; import safety_sum.*
 
 empty_sum() SafetySum uses alloc mem:
- SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new()}
+ SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new()}
 
 clear_sum(s *SafetySum):
  s.owning.clear(); s.non_copy.clear(); s.is_ar.clear(); s.has_ar.clear(); s.mut_self.clear()
@@ -12,11 +12,12 @@ clear_sum(s *SafetySum):
  s.iface_cl.clear(); s.iface_sg.clear()
  s.stores.spans.clear(); s.stores.rows.clear()
  s.stores_a.spans.clear(); s.stores_a.rows.clear()
+ s.stores_only_a.spans.clear(); s.stores_only_a.rows.clear()
  s.indirect.spans.clear(); s.indirect.rows.clear()
  s.fnptr_glob.clear()
  s.cap_flows.idx.clear(); s.cap_flows.meta.clear()
  s.cap_flows.wb.clear(); s.cap_flows.wa.clear(); s.cap_flows.ib.clear(); s.cap_flows.ia.clear()
- s.has_any_ar = false
+ s.globals.clear(); s.has_any_ar = false
 
 capture_sum(src const *SafetySum, dst *SafetySum) uses alloc mem:
  clear_sum(dst)
@@ -31,12 +32,14 @@ capture_sum(src const *SafetySum, dst *SafetySum) uses alloc mem:
  dst.iface_cl.extend_slice(src.iface_cl[..]); dst.iface_sg.extend_slice(src.iface_sg[..])
  dst.stores.spans.extend_slice(src.stores.spans[..]); dst.stores.rows.extend_slice(src.stores.rows[..])
  dst.stores_a.spans.extend_slice(src.stores_a.spans[..]); dst.stores_a.rows.extend_slice(src.stores_a.rows[..])
+ dst.stores_only_a.spans.extend_slice(src.stores_only_a.spans[..]); dst.stores_only_a.rows.extend_slice(src.stores_only_a.rows[..])
  dst.indirect.spans.extend_slice(src.indirect.spans[..]); dst.indirect.rows.extend_slice(src.indirect.rows[..])
  dst.cap_flows.idx.extend_slice(src.cap_flows.idx[..]); dst.cap_flows.meta.extend_slice(src.cap_flows.meta[..])
  dst.cap_flows.wb.extend_slice(src.cap_flows.wb[..]); dst.cap_flows.wa.extend_slice(src.cap_flows.wa[..])
  dst.cap_flows.ib.extend_slice(src.cap_flows.ib[..]); dst.cap_flows.ia.extend_slice(src.cap_flows.ia[..])
  for ti..src.non_copy.len:
   if v = src.fnptr_glob.get(ti): dst.fnptr_glob.set(ti, v)
+ dst.globals.copy_from(&src.globals, src.non_copy.len)
  dst.has_any_ar = src.has_any_ar
 
 struct FnFlowRes: skip bool, rm, ra, rg, rc, rcp, rmp, ram, rbm uint
@@ -58,12 +61,14 @@ extend_helpers(sm *Sema, out *SafetySum) uses alloc mem:
  out.mut_self.grow_zeros(nf); out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
  out.stores_global.grow_zeros(nf); out.closes_arg.grow_zeros(nf); out.must_closes_arg.grow_zeros(nf)
  out.closes_ptr.grow_zeros(nf); out.mut_param.grow_zeros(nf); out.arena_mut.grow_zeros(nf); out.backing_mut.grow_zeros(nf)
- out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{})
+ out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{}); out.stores_only_a.spans.grow_fill(nf, safety_store.Span{})
+ if sm.globals.len > 0 { out.globals.fn_mut.grow_zeros(nf); out.globals.fn_ret.grow_zeros(nf); out.globals.fn_out_d.grow_zeros(nf); out.globals.fn_out_g.grow_zeros(nf) }
  for fi in from..nf:
   hi = drop_plan.helper_idx(sm, fi)
   if hi == NO: continue
-  cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; rg = 0; ram = 0; rbm = 0; rp = 0
-  for j..cn { c = sm.drops.h_cp[cs + j]; if c < fi { rp |= out.closes_ptr[c] & 1; rg |= out.stores_global[c] & 1; ram |= out.arena_mut[c] & 1; rbm |= out.backing_mut[c] & 1 } }
+  cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; rg = 0; ram = 0; rbm = 0; rp = 0; gm = 0
+  for j..cn { c = sm.drops.h_cp[cs + j]; if c < fi { rp |= out.closes_ptr[c] & 1; rg |= out.stores_global[c] & 1; ram |= out.arena_mut[c] & 1; rbm |= out.backing_mut[c] & 1; if c < out.globals.fn_mut.len { gm |= out.globals.fn_mut[c] } } }
+  if fi < out.globals.fn_mut.len: out.globals.fn_mut[fi] = gm
   out.closes_ptr[fi] = rp; out.stores_global[fi] = rg; out.closes_arg[fi] = 1; out.must_closes_arg[fi] = 1
   out.mut_param[fi] = 1; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
 
@@ -117,7 +122,7 @@ eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd
 compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
  sm=fc.sm
  ns = sm.structs.len; ne = sm.enums.len; nf = sm.fns.len
- out = SafetySum{owning=vec.with_cap<byte>(ns + ne) non_copy=vec.zeros<byte>(sm.tys.len) is_ar=vec.zeros<byte>(ns) has_ar=vec.zeros<byte>(ns) mut_self=vec.zeros<byte>(nf) rebound=vec.zeros<uint>(nf) ret_b=vec.zeros<uint>(nf) ret_a=vec.zeros<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) indirect=safety_store.new(sm.imethods.len+sm.tys.len) stores_global=vec.zeros<uint>(nf) closes_arg=vec.zeros<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.zeros<uint>(nf) mut_param=vec.zeros<uint>(nf) arena_mut=vec.zeros<uint>(nf) backing_mut=vec.zeros<uint>(nf) iface_cl=vec.zeros<uint>(sm.imethods.len) iface_sg=vec.zeros<uint>(sm.imethods.len) fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() has_any_ar=false}
+ out = SafetySum{owning=vec.with_cap<byte>(ns + ne) non_copy=vec.zeros<byte>(sm.tys.len) is_ar=vec.zeros<byte>(ns) has_ar=vec.zeros<byte>(ns) mut_self=vec.zeros<byte>(nf) rebound=vec.zeros<uint>(nf) ret_b=vec.zeros<uint>(nf) ret_a=vec.zeros<uint>(nf) stores=safety_store.new(nf) stores_a=safety_store.new(nf) stores_only_a=safety_store.new(nf) indirect=safety_store.new(sm.imethods.len+sm.tys.len) stores_global=vec.zeros<uint>(nf) closes_arg=vec.zeros<uint>(nf) must_closes_arg=vec.with_cap<uint>(nf) closes_ptr=vec.zeros<uint>(nf) mut_param=vec.zeros<uint>(nf) arena_mut=vec.zeros<uint>(nf) backing_mut=vec.zeros<uint>(nf) iface_cl=vec.zeros<uint>(sm.imethods.len) iface_sg=vec.zeros<uint>(sm.imethods.len) fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() has_any_ar=false}
  for fi..nf { rv = sm.fns[fi].recv; if rv != NO && sm.fns[fi].has_arena_trust && rv < ns { out.is_ar[rv] = 1; out.has_ar[rv] = 1; out.has_any_ar = true } }
  for i..ns: out.owning.push(if drop_plan.explicit_close_recv(sm, i): 1 else: 0)
  for i..ne: out.owning.push(if drop_plan.explicit_close_recv(sm, RECV_ENUM | i): 1 else: 0)
@@ -131,6 +136,10 @@ compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
   if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
   if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
    out.mut_self[fi]=if safety_cursor.scalar(sm,&out,fi): SCALAR_WRITE else: 1
+ if sm.globals.len > 0:
+  use er = vec.with_cap<byte>(nf); for fi..nf { er.push(if is_esc_ret(sm, fi): 1 else: 0) }
+  use fpc = safety_arena.init_fnptr_cache(sm)
+  safety_glob.compute(sm, &out, &er, &fpc)
  out
 
 // A removed element owns its storage. A cloned handle owns a separate
@@ -217,7 +226,18 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
   for fi..nf:
    out.ret_b[fi] = top; out.ret_a[fi] = 0; out.stores_global[fi] = top; out.closes_arg[fi] = top; out.closes_ptr[fi] = top; out.mut_param[fi] = top; out.arena_mut[fi] = top; out.backing_mut[fi]=top
   out.stores.unknown()
- else { safety_store.compute_closure_cap_flows(sm, out, &any_m); out.stores.merge_from(&out.stores_a) }
+ else:
+  safety_store.compute_closure_cap_flows(sm, out, &any_m)
+  for fi..nf:
+   spa = out.stores_a.spans[fi]
+   if spa.n == 0: continue
+   sp0 = out.stores.spans[fi]
+   buf uint[64]; n = 0
+   for d..spa.n:
+    v = out.stores_a.rows[spa.start + d] & ~(if d < sp0.n: out.stores.rows[sp0.start + d] else: 0)
+    buf[d] = v; if v != 0: n = d + 1
+   if n > 0: _ = out.stores_only_a.update(fi, buf[..n])
+  out.stores.merge_from(&out.stores_a)
  _=safety_arena.update_fnptr_glob(sm, &fpc, out, true)
  drop_val(&fpc); conv_f
 

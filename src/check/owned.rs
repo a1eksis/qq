@@ -79,7 +79,7 @@ impl Checker<'_> {
                                     params: &[LambdaParam], body: &[StmtId]) -> TyId {
         let span = arena.get_expr(id).1;
         // The generated method has its own receiver and no contextual signature.
-        let Some(ptys) = self.lambda_param_types(ctx, params, &[]) else { return self.types.error };
+        let Some(ptys) = self.lambda_param_types(arena, ctx, params, &[]) else { return self.types.error };
         let mut names = FxSet::default();
         for (p, &ty) in params.iter().zip(&ptys) {
             if p.name == "self" {

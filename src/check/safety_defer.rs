@@ -16,19 +16,13 @@ pub(super) enum Cleanup {
     Implicit(VarId),
     Pending(ExprId, bool),
     Raii { cid: ExprId, bind_vid: VarId, ty: TyId, targets: Vec<(VarId, String)>, span: Span },
-    Defer {
-        sid: StmtId,
-        depth: usize,
-        in_trust: bool,
-        managed: Vec<VarId>,
-        managed_paths: Vec<(VarId, String)>,
-    },
+    Defer { sid: StmtId, depth: usize, in_trust: bool, managed: Vec<VarId>, managed_paths: Vec<(VarId, String)> },
 }
 
 pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx {
     SCtx {
         splits: Default::default(),
-        auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), vid_ty: Vec::new(), scopes: vec![FxMap::default()],
+        auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), glob_names: Vec::new(), vid_ty: Vec::new(), scopes: vec![FxMap::default()],
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
@@ -164,6 +158,7 @@ impl Checker<'_> {
                     self.invalidate_arena_owner(st, *bind_vid, None, Some(*span));
                 }
                 for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30), None); }
+                if let Some(cf) = self.known_close_fn(inner) { self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(cf), None, cid.0 | (1 << 30), *span); }
             }
             Cleanup::Defer { sid, in_trust, managed, managed_paths, .. } => {
                 for v in managed { st.deferred.remove(v); }
@@ -473,6 +468,9 @@ impl Checker<'_> {
             }
             self.close_vid(call_id, vid, &path, span, sc, st, kind, key, None);
         } else {
+            if let Some(gid) = self.global_root(arena, target) {
+                return self.invalidate_globals(sc, st, super::safety::globals::global_bit(gid), None, key, span);
+            }
             match arena.get_expr(target).0 {
                 Expr::AddrOf(inner) | Expr::Deref(inner) | Expr::Try(inner) | Expr::Cast { inner, .. } => self.close_target(arena, call_id, *inner, span, sum, sc, st, kind),
                 Expr::Field { .. } | Expr::Index { .. } => self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind))),

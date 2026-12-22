@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check live queries against fresh processes. Add --bench for paired nanoseconds."""
+"""Run parity checks by default, paired timings with --bench, or both with --check --bench."""
 import argparse
 import json
 import os
@@ -1326,21 +1326,27 @@ def timings(qq, cwd, n):
                               "fresh_ns": statistics.median(cold)}), flush=True)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
-    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--bench", action="store_true", help="time paired live and fresh queries with result parity")
+    parser.add_argument("--check", action="store_true", help="run the full correctness suite, including with --bench")
     parser.add_argument("-n", type=int, default=9)
     args = parser.parse_args()
     if args.n < 1:
         parser.error("choose at least one pair")
     qq = args.qq.resolve()
-    for run in (check_specializations, check_sigs, check_cost, check, check_ref_order,
-                check_import_targets, check_link_targets, check_project_changes, check_root_edits,
-                check_incremental_adversarial):
-        with tempfile.TemporaryDirectory() as tmp:
-            run(qq, Path(tmp))
-    print("session checks passed", flush=True)
+    if args.check or not args.bench:
+        for run in (check_specializations, check_sigs, check_cost, check, check_ref_order,
+                    check_import_targets, check_link_targets, check_project_changes, check_root_edits,
+                    check_incremental_adversarial):
+            with tempfile.TemporaryDirectory() as tmp:
+                run(qq, Path(tmp))
+        print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:
             timings(qq, Path(tmp), args.n)
+
+
+if __name__ == "__main__":
+    main()

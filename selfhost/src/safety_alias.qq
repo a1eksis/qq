@@ -7,7 +7,7 @@ RK_TAG_SELF = 9223372036854775808 // 1 << 63
 _vid_rk(v uint) uint: if v == NO: RK_TAG_SELF else: v
 
 _rk_name(sc *SCtx, rk uint) str uses alloc:
- if rk == RK_TAG_SELF: "self" elif (rk & RK_TAG_GLOB) != 0: sc.sm.globals[rk & (~RK_TAG_GLOB)].name else: lname(sc, rk)
+ if rk == RK_TAG_SELF: "self" elif (rk & RK_TAG_GLOB) != 0: safety_glob.rk_glob_name(sc.sm, rk) else: lname(sc, rk)
 
 _push_pb(sc *SCtx, to_mut bool, pb PlaceBorrow) uses alloc { if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb) }
 _push_pk(sc *SCtx, to_ar bool, pk PlaceKey) uses alloc { if to_ar: sc.al_arena.push(pk) else: sc.al_reads.push(pk) }
@@ -56,16 +56,16 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
    v = with_vid(sc, ei.r1); pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid})
    if st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-    for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=st.borrows[i].own pid=0}) } }
+    for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
    return
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && rk == RK_LOCAL:
    v = ei.r1; ety = ei.ty; pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
    if sm.is_ptr(ety) && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
     if pid != 0 && st.borrows.len > 0:
-     for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=st.borrows[i].own pid=0}) } }
+     for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
     if st.glob_alias.len > 0:
-     for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pk(sc, to_ar, PlaceKey{grp=grp rk=RK_TAG_GLOB | gi pid=pid}) } }
+     for i..st.glob_alias.len { if st.glob_alias[i].src == v { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.glob_rk(st.glob_alias[i].own) pid=pid}) } }
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid}); return
   if k == EK_FIELD { sc.c_segs.push(ex.s); cur = ex.a }
   elif k == EK_INDEX:
@@ -80,7 +80,7 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
    else { for i in m..sc.al_reads.len { sc.al_reads[i].pid = 0 } }
    if st.borrows.len > 0:
     bs = vec.new<uint>(); safety_borrow.collect_ptr_borrows(sc, ea, st, &bs)
-    for i..bs.len: _push_pk(sc, to_ar, PlaceKey{grp=grp rk=bs[i] pid=0})
+    for i..bs.len: _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(bs[i]) pid=0})
     bs.close()
    return
   elif k == EK_CAST: cur = ex.b
@@ -103,15 +103,15 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
    ow = safety_borrow.scratch_owners(sc, r, st)
    for i..ow.b.len: bs.push(ow.b[i])
   shared=rm && bs.len>0 && safety_split.shared_backing(sc,r)
-  for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=bs[i] pid=0 is_mut=rm && !shared})
+  for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(bs[i]) pid=0 is_mut=rm && !shared})
   bs.close()
  elif cur_n == bef:
   ow = safety_borrow.scratch_owners(sc, r, st)
-  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=rm})
+  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=rm})
  if sc.sm.globals.len > 0:
   if !(st.glob_alias.len == 0 && sc.sm.ctx.exprs[r].kind == EK_IDENT && sc.sm.einfo[r].rk != RK_GLOBAL):
    gs = vec.new<uint>(); expr_globals(sc, r, st, &gs)
-   for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=rm}) }
+   for i..gs.len { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(gs[i]) pid=0 is_mut=rm}) }
    gs.close()
 
 _is_iface_or_clos(sm *Sema, t uint) bool: t != NO && (sm.tys[t].kind in K_IFACE,K_CLOSURE)
@@ -181,7 +181,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
    if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
     via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
     ow=safety_borrow.scratch_owners(sc,base,st)
-    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp o via em false})
+    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp safety_glob.owner_rk(o) via em false})
   return
  if k==EK_SLICE:
   base=ex.a; bt=sm.einfo[base].ty
@@ -211,14 +211,14 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
  if k == EK_IDENT && rk == RK_LOCAL:
   v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em transfer=transfer})
   if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=st.borrows[i].own pid=0 is_mut=em}) } }
-   for i..st.glob_alias.len { if st.glob_alias[i].src == v { gi = st.glob_alias[i].own; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) } }
+   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0 is_mut=em}) } }
+   for i..st.glob_alias.len { if st.glob_alias[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(st.glob_alias[i].own) pid=0 is_mut=em}) } }
   return
  ow = safety_borrow.scratch_owners(sc, arg, st)
- for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=ow.b[i] pid=0 is_mut=em})
+ for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=em})
  if sc.sm.globals.len > 0:
   gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
-  for i..gs.len { gi = gs[i]; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=RK_TAG_GLOB | gi pid=0 is_mut=em}) }
+  for i..gs.len { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(gs[i]) pid=0 is_mut=em}) }
   gs.close()
 
 _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
@@ -230,11 +230,11 @@ _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
   if st.arena.len > 0 && sm.einfo[id].rk == RK_LOCAL:
    v = sm.einfo[id].r1
    if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-    for i..st.arena.len { if st.arena[i].src == v { sc.al_arena.push(PlaceKey{grp=grp rk=st.arena[i].own pid=0}) } }
+    for i..st.arena.len { if st.arena[i].src == v { sc.al_arena.push(PlaceKey{grp=grp rk=safety_glob.owner_rk(st.arena[i].own) pid=0}) } }
   return
  if st.arena.len == 0 && k == EK_ADDROF && sm.ctx.exprs[sm.ctx.exprs[id].a].kind == EK_IDENT: return
  ow = safety_borrow.scratch_owners(sc, id, st)
- for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=ow.a[i] pid=0})
+ for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=safety_glob.owner_rk(ow.a[i]) pid=0})
 
 // Keep indexed reads visible when deciding whether to skip an argument.
 _is_no_mut(sm *Sema, id, depth uint, indexed bool=false) bool:
@@ -298,10 +298,10 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
    a = sc.al_grps[i]
    for j in (i + 1)..gn:
     b = sc.al_grps[j]
-    if a.grp != b.grp && (a.is_mut || b.is_mut) && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid):
+    if a.grp != b.grp && (a.is_mut || b.is_mut) && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid):
      // Two transfers report E123. A transfer and a borrow still conflict here.
      if a.transfer && b.transfer: continue
-     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=a.rk; break }
+     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain) { hit=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: a.rk; break }
    if hit != NO: break
   if hit == NO && an > am:
    for i in am..an:
@@ -309,22 +309,22 @@ report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot 
     for j in gm..gn:
      b = sc.al_grps[j]
      as_ = if b.grp < 64: (amask & (1 << b.grp)) != 0 else: b.grp < arena_slot.len && arena_slot[b.grp] != 0
-     if a.grp != b.grp && b.is_mut && !as_ && a.rk == b.rk && _ap_overlap(sc, a.pid, b.pid) { hit = a.rk; break }
+     if a.grp != b.grp && b.is_mut && !as_ && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid) { hit = if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: a.rk; break }
     if hit != NO: break
  if hit == NO:
   for i in mm..mn:
    m = sc.al_muts[i]
    for j in gm..gn:
     a = sc.al_grps[j]
-    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) && !reserve.allows(sc, st, id, a.grp, m.grp) { hit = m.rk; break }
+    if m.grp != a.grp && !a.call_global && safety_glob.rk_matches(m.rk, a.rk) && _ap_overlap(sc, m.pid, a.pid) && !reserve.allows(sc, st, id, a.grp, m.grp) { hit = if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk; break }
    if hit != NO: break
    for j in rm..rn:
     r = sc.al_reads[j]
-    if m.grp != r.grp && m.rk == r.rk && _ap_overlap(sc, m.pid, r.pid) { hit = m.rk; break }
+    if m.grp != r.grp && safety_glob.rk_matches(m.rk, r.rk) && _ap_overlap(sc, m.pid, r.pid) { hit = if m.rk==safety_glob.RK_GLOB_ANY: r.rk else: m.rk; break }
    if hit != NO: break
    for j in am..an:
     a = sc.al_arena[j]
-    if m.grp != a.grp && m.rk == a.rk && _ap_overlap(sc, m.pid, a.pid) { hit = m.rk; break }
+    if m.grp != a.grp && safety_glob.rk_matches(m.rk, a.rk) && _ap_overlap(sc, m.pid, a.pid) { hit = if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk; break }
    if hit != NO: break
  if hit != NO:
   msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot borrow '", _rk_name(sc, hit), "' as mutable while also borrowed in the same call") }
@@ -365,9 +365,11 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
  if sc.in_trust: return
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ea = ex.a; ed = ex.d; eival = ex.ival
  cei = &sm.einfo[ea]; rk = cei.rk; r1 = cei.r1; r2 = cei.r2
- ng = eival + (if rk == RK_METHOD || rk == RK_IFACE_CALL: 1 else: 0)
+ is_clos = !(rk in RK_FN, RK_METHOD, RK_IFACE_CALL, RK_BUILTIN, RK_ENUM_VAL, RK_EXTERN) && cei.ty != NO && sm.tys[cei.ty].kind == K_CLOSURE
+ call_mg = safety_glob.call_mut_globals(sc, id, ea, eival)
+ ng = eival + (if rk == RK_METHOD || rk == RK_IFACE_CALL || is_clos: 1 else: 0) + (if call_mg != 0: 1 else: 0)
  if ng <= 1: return
- if rk == RK_FN || rk == RK_METHOD || rk == RK_BUILTIN || rk == RK_ENUM_VAL:
+ if call_mg == 0 && (rk == RK_FN || rk == RK_METHOD || rk == RK_BUILTIN || rk == RK_ENUM_VAL):
   ne = 0; any_m = false; all_u = true; seen_v = 0
   if rk == RK_METHOD:
    ne = 1
@@ -388,11 +390,9 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
     if _arg_can_mut(sm, av, call_arg_is_mut(sm, ea, pi) || sc.sum.is_move_expr(sm, av)): any_m = true
    if ne >= 2 && any_m && !all_u: break
   if ne <= 1 || !any_m || all_u: return
- elif rk == RK_IFACE_CALL || rk == RK_EXTERN || (cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE)):
+ elif call_mg == 0 && (rk == RK_IFACE_CALL || rk == RK_EXTERN || (cei.ty != NO && (sm.tys[cei.ty].kind == K_FNPTR || sm.tys[cei.ty].kind == K_CLOSURE))):
   all_u = true; seen_v = 0
-  if rk == RK_IFACE_CALL:
-   rv0 = _unedged_vid(sc, st, ctx.exprs[ea].a)
-   if rv0 != NO: seen_v = 1 << rv0 else: all_u = false
+  if rk == RK_IFACE_CALL || is_clos { rv0 = _unedged_vid(sc, st, if is_clos: ea else: ctx.exprs[ea].a); if rv0 != NO: seen_v = 1 << rv0 else: all_u = false }
   if all_u:
    for ai..eival:
     av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
@@ -405,11 +405,11 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
  fi = ex.file; ln = ex.line; col = ex.col
  gm = sc.al_grps.len; mm = sc.al_muts.len; rm = sc.al_reads.len; am = sc.al_arena.len; pm = sc.al_paths.len
  g = 0
- if rk in RK_METHOD,RK_IFACE_CALL:
-  dynamic = rk == RK_IFACE_CALL
+ if (rk in RK_METHOD,RK_IFACE_CALL) || is_clos:
+  dynamic = rk == RK_IFACE_CALL || is_clos
   mutable = dynamic || sc.sum.mut_self[r1] != 0
   if dynamic || r2 == 0:
-   rv=ctx.exprs[ea].a; begin=sc.al_grps.len
+   rv=if is_clos: ea else: ctx.exprs[ea].a; begin=sc.al_grps.len
    push_recv_borrows(sc, g, rv, mutable, st, false)
    if mutable && !dynamic: safety_pointer.read_payloads(sc,st,rv,begin)
    if ctx.exprs[rv].kind != EK_IDENT: safety_mut.expr(sc, g, rv, st)
@@ -429,8 +429,8 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    push_call_borrows(sc,g,av,ea,pi,exclusive,st,false)
    if exclusive && known: safety_pointer.read_payloads(sc,st,av,begin)
   if ak != EK_IDENT: safety_mut.expr(sc, g, av, st)
-  _push_arena_own(sc, g, av, st)
-  g++
+  _push_arena_own(sc, g, av, st); g++
+ if call_mg != 0: safety_glob.push_global_muts(sc, g, call_mg, false, true)
  amask = 0; slots = vec.new<byte>()
  if sc.al_arena.len > am:
   is_fn_m = rk == RK_FN || rk == RK_METHOD; gg = 0
@@ -439,7 +439,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    if ar_r: amask |= 1
    if ng > 64: slots.push(if ar_r: 1 else: 0)
    gg++
-  elif rk == RK_IFACE_CALL { if ng > 64 { slots.push(0) }; gg++ }
+  elif rk == RK_IFACE_CALL || is_clos { if ng > 64 { slots.push(0) }; gg++ }
   for ai..eival:
    av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
    ar_a = false

@@ -28,7 +28,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
-| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
+| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/lsp_rename.py`, `bench/repro_check.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
 ## Exit-Code Contract (`Stable v0.7+`)
@@ -170,6 +170,16 @@ Treat a nonzero exit as failure. Reported errors use `{"ok":false,"err":str}`. D
   - `find TERMS...` returns `{"ok":true,"out":[...]}` with the same ranked rows as `qq find --json`. Send plain whitespace-separated terms, for example `find parse decimal`. The search covers the entire standard library even if the project fails to load. The session reuses the index only while module paths and file contents still match. Missing terms or flags return `{"ok":false,"err":"expected find TERMS..."}`.
 - **Error replies** for oversized lines use `{"ok":false,"err":"request exceeds 4096 bytes"}`. Invalid UTF-8 lines return `{"ok":false,"err":"invalid UTF-8 request"}`. Malformed commands return `{"ok":false,"err":"expected c | safety | cost [--fn Name] | s | x Name [-b N] | refs Name [--count] | impact Name [--tests] [--count] | ownership Name [--full] | find TERMS..."}`. Missing or ambiguous `impact` or `cost --fn` symbols return `{"ok":false,"err": str, "query"?: str}`. Check or parse failures return `{"ok":false,"errors":[...]}` matching `qq c --json`.
 - **Fresh-process equivalence** holds across file edits. After decoding a reply and accounting for the wrappers above, its result MUST match a fresh `qq` invocation. Compare the exact CLI text for `s` and `x`, and decoded JSON values for structured queries. `bench/query_session.py` checks same-mtime rewrites, symlink swaps, manifest edits and added or removed peer modules.
+
+## Editor Refactoring (`Evolving`)
+
+`qq lsp` advertises `prepareRename` and `rename` when the client supports `workspace.workspaceEdit.documentChanges`. A rename returns a `WorkspaceEdit` with `documentChanges`. Each open document carries its current signed 32-bit version. Closed files carry `null`. Positions and ranges use UTF-16 code units. The server returns edits without writing files. Application and version conflict checks depend on the client.
+
+Plans use unsaved open buffers, recheck affected roots and verify that the renamed declaration retains the same reference bindings. Workspace discovery visits local `.qq` files beneath `workspaceFolders`, falling back to `rootUri`, the manifest source directory or the active file's directory. It does not follow directory symlinks. Limits are 4,096 source files, 4,096 directories, depth 128, 1 MiB per source and 8 MiB of source in total. Unreadable or unparseable candidates reject the operation.
+
+Rename rejects captures, conflicting snapshots, unchecked bindings, dependency edits and changes requiring coordinated structural interface or generic member updates. It also rejects changes to the `main` entry point, automatic `close` cleanup, implicit `next` iteration and implicit extern linker names. Reflection strings and other string-based name lookups remain unchanged. These limits can reject a valid manual rename.
+
+Invalid positions return JSON-RPC error `-32602`. A rename that cannot be validated returns `-32803`. Clients without versioned edit support receive `-32601` for rename requests. The regression suites are `bench/lsp_rename.py` and `bench/lsp_rename_workspace.py`.
 
 ## Diagnostic Code Permanence (`Stable v0.7+`)
 

@@ -1,0 +1,125 @@
+/// Checked source edit plans shared by editor and command-line refactoring.
+import ast.*;import tok.*
+
+struct Mark: start,end uint
+struct File:
+ path,uri,before,after Buf
+ marks Vec<Mark>
+
+struct Plan:
+ files Vec<File>
+ replacement Buf
+ problem str
+
+Plan.close() uses alloc mem:
+ files.close();replacement.close()
+
+_key(path,uri str) str: if path.len>0: path else: uri
+
+Plan.index(path,uri str) uint:
+ key=_key(path,uri)
+ for i..files.len:
+  f=&files[i]
+  if _key(f.path.as_str(),f.uri.as_str())==key: return i
+ NO
+
+Plan.add(path,uri,text str,start,end uint) uses alloc mem:
+ if problem.len>0: return
+ if start>=end||end>text.len {problem="invalid source edit";return}
+ i=index(path,uri)
+ if i==NO:
+  i=files.len
+  files.push(File{path=str.buf_from(path) uri=str.buf_from(uri) before=str.buf_from(text)})
+ f=&files[i]
+ if f.before.as_str()!=text {problem="source changed during refactoring";return}
+ j=0
+ while j<f.marks.len:
+  if f.marks[j].start==start&&f.marks[j].end==end: return
+  j++
+ f.marks.push(Mark{start end})
+
+Plan.build(old str) bool uses alloc mem:
+ if problem.len>0: return false
+ if files.len==0 {problem="symbol has no editable source";return false}
+ for i..files.len:
+  files[i].marks.sort_by(|a,b|(a.start as int)-(b.start as int))
+  raw_buf=Buf{};raw_buf.push(files[i].before.as_str());raw=raw_buf.as_str()
+  replace_buf=Buf{};replace_buf.push(replacement.as_str())
+  files[i].after.clear()
+  at=0;j=0
+  while j<files[i].marks.len:
+   start=files[i].marks[j].start;end=files[i].marks[j].end
+   if start<at||end>raw.len||raw[start..end]!=old {problem="overlapping or stale source edits";return false}
+   files[i].after.push(raw[at..start])
+   files[i].after.push(replace_buf.as_str())
+   at=end;j++
+  files[i].after.push(raw[at..])
+ true
+
+Plan.mapped(path,uri str,off uint) uint:
+ i=index(path,uri)
+ if i==NO: return off
+ delta int=0
+ j=0
+ while j<files[i].marks.len:
+  m=&files[i].marks[j]
+  if m.start>=off: break
+  if off<m.end: return (m.start as int+delta) as uint
+  delta+=(replacement.len as int)-((m.end-m.start) as int)
+  j++
+ (off as int+delta) as uint
+
+// The renamed declaration must retain exactly its original reference set.
+// Extra references identify capture. Missing references identify shadowing.
+Plan.matches(other const *Plan) bool:
+ if other.problem.len>0||files.len!=other.files.len: return false
+ fi=0
+ while fi<files.len:
+  f=&files[fi]
+  i=other.index(f.path.as_str(),f.uri.as_str())
+  if i==NO||f.marks.len!=other.files[i].marks.len: return false
+  mi=0
+  while mi<f.marks.len:
+   m=&f.marks[mi]
+   at=mapped(f.path.as_str(),f.uri.as_str(),m.start)
+   found=false;ni=0
+   while ni<other.files[i].marks.len:
+    n=&other.files[i].marks[ni]
+    if n.start==at&&n.end==at+replacement.len {found=true;break}
+    ni++
+   if !found: return false
+   mi++
+  fi++
+ true
+
+Plan.preview(out *Buf) uses alloc:
+ out.push_byte('[');count=0;fi=0
+ while fi<files.len:
+  f=&files[fi]
+  i=f.marks.len
+  while i>0:
+   i--;start=f.marks[i].start;end=f.marks[i].end
+   if count>0: out.push_byte(',')
+   out.push("{\"file\":");json.push_str(out,f.path.as_str())
+   out.push(f",\"p\":[{start},{end}],\"s\":")
+   json.push_str(out,replacement.as_str());out.push_byte('}');count++
+  fi++
+ out.push_byte(']')
+
+Plan.staged(out *Vec<load.Edit>) uses alloc:
+ i=0
+ while i<files.len:
+  f=&files[i]
+  out.push(load.Edit{str.buf_from(f.path.as_str()) str.buf_from(f.before.as_str()) str.buf_from(f.after.as_str())})
+  i++
+
+valid_name(name str) bool uses alloc mem io:
+ if name.len==0||name=="_"||!str.is_alpha(name[0]): return false
+ for c in name: if !str.is_alnum(c): return false
+ ctx=ctx_new()
+ ctx.quiet=true
+ ctx.files.push(ast.File{path="<rename>" src=name})
+ toks=lex.lex_vec(&ctx,0,name)
+ ok=ctx.errs==0&&toks.len>0&&toks[0].kind==TK_IDENT&&toks[0].len==name.len
+ toks.close()
+ ok

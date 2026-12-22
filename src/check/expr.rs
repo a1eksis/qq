@@ -38,7 +38,7 @@ impl Checker<'_> {
                 expected.filter(|&t| self.types.is_opt(t)).unwrap_or_else(|| self.types.opt(self.types.u64_))
             }
             Expr::DotIdent(vname) => self.check_dot_ident(ctx, id, vname, exp_in, as_callee, span),
-            Expr::Ident(name) => self.check_ident(ctx, id, name, exp_in, mode, span),
+            Expr::Ident(name) => self.check_ident(arena, ctx, id, name, (exp_in, mode), span),
             Expr::ArrayLit(elems) => self.check_array_lit(arena, ctx, elems, exp_in),
             Expr::Unary { op, inner } if *op == UnOp::Neg && matches!(arena.get_expr(*inner).0, Expr::Int(_)) => {
                 let Expr::Int(v) = *arena.get_expr(*inner).0 else { unreachable!() };
@@ -103,7 +103,7 @@ impl Checker<'_> {
                 }
             }
             Expr::Cast { ty, inner } => {
-                let tt = self.resolve_type_ctx(ctx, ty, span);
+                let tt = self.resolve_type_ctx(arena, ctx, ty, span);
                 let is_if = self.types.is_iface(tt);
                 let it = self.check_expr(arena, ctx, *inner, (is_if || tt == self.types.str_).then_some(tt));
                 if is_if { self.check_compat_expr(arena, ctx, *inner, it, tt, span); }
@@ -276,7 +276,7 @@ impl Checker<'_> {
         None
     }
 
-    fn check_ident(&mut self, ctx: &mut FnCtx, id: ExprId, name: &str, exp_in: Option<TyId>, mode: u8, span: Span) -> TyId {
+    fn check_ident(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, name: &str, (exp_in, mode): (Option<TyId>, u8), span: Span) -> TyId {
         let as_callee = mode & MODE_CALLEE != 0;
         if let Some(t) = ctx.lookup(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Local(name.to_string())); } return t; }
         if let Some((ci, t, is_s)) = ctx.lookup_capture(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Capture(ci, is_s)); } return t; }
@@ -286,7 +286,7 @@ impl Checker<'_> {
             if ctx.report { self.expr_res.insert(id, self.implicit_to_res(ctx, im)); }
             return t;
         }
-        if as_callee && let Some(sid) = ctx.recv && let Some(fid) = self.lookup_method(sid, name, &[], span, ctx.report) {
+        if as_callee && let Some(sid) = ctx.recv && let Some(fid) = self.lookup_method(arena, sid, name, &[], span, ctx.report) {
             self.record_caller(ctx, fid);
             if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
             return self.fns[fid.0 as usize].ret;
@@ -362,7 +362,7 @@ impl Checker<'_> {
                 if ctx.report { self.expr_res.insert(id, ExprRes::FieldAccess(s, idx)); }
                 return ft;
             }
-            if let Some(fid) = self.lookup_method(s, name, &[], span, ctx.report) {
+            if let Some(fid) = self.lookup_method(arena, s, name, &[], span, ctx.report) {
                 self.check_method_privacy(ctx.module, fid, name, span, ctx.report);
                 if !as_callee {
                     if ctx.report { self.diags.error("E116", span, format!("method '{name}' must be called")); }
@@ -390,7 +390,7 @@ impl Checker<'_> {
             return self.check_tuple_lit(arena, ctx, fields, expected, span);
         }
         let st = match ty {
-            Some(te) => self.resolve_type_ctx(ctx, te, span),
+            Some(te) => self.resolve_type_ctx(arena, ctx, te, span),
             None => self.unwrap_exp(expected).unwrap_or(self.types.error),
         };
         let Some((sid, false)) = self.types.source_record(st) else {

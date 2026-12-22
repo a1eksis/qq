@@ -240,6 +240,7 @@ pub enum ArrayLen {
     Lit(u64),
     Const(String),
     Prop(String, String),
+    Expr(ExprId),
 }
 
 #[derive(Debug, Clone)]

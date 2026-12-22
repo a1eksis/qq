@@ -420,20 +420,19 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
 
 Parser.finish_arr_ty(inner uint,named bool=false) uint uses alloc mem io:
  te=TyExpr{kind=TE_ARRAY a=inner}
- if at(TK_INT):
-  te.b=toks[pos].ival
-  pos++
- elif at_id():
-  te.s=bump_str()
-  te.flag=true
-  if eat(TK_DOT): te.s2=expect_member_id("array length property")
- elif inner==NO:
-  perr("expected array length or `]`")
-  return add_te(ctx,TyExpr{kind=TE_VOID})
+ if at(TK_RBRACK) || at_stmt_end():
+  perr(if inner==NO: "expected array length or `]`" else: "expected array length")
+  if inner==NO: return add_te(ctx,TyExpr{kind=TE_VOID})
+  _=eat(TK_RBRACK); return add_te(ctx,te)
+ if at(TK_INT) && peek_kind(1)==TK_RBRACK { te.b=toks[pos].ival; pos++ }
+ elif at_id() && peek_kind(1)==TK_RBRACK { te.s=bump_str(); te.flag=true }
+ elif at_id() && peek_kind(1)==TK_DOT && (peek_kind(2) in TK_IDENT,TK_TYPE) && peek_kind(3)==TK_RBRACK:
+  te.s=bump_str(); pos++; te.s2=expect_member_id("array length property"); te.flag=true
  else:
-  perr("expected array length")
-  _=eat(TK_RBRACK)
-  return add_te(ctx,te)
+  std=tdepth; tdepth=0; sf=enter_sub(false)
+  eid=pexpr.parse_expr(self)
+  leave_sub(sf); tdepth=std
+  te.c=eid+1; te.flag=true
  _=expect(TK_RBRACK,"`]`")
  if inner==NO: te.a=parse_ty(named)
  add_te(ctx,te)

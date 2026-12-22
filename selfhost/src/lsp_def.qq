@@ -3,6 +3,7 @@ import ast.*
 import tys.*
 
 struct Location: file,start,end,fid uint
+Location.same(other Location) bool: file==other.file&&start==other.start
 
 _loc(ctx const *Ctx,fi uint,name str,fid uint=NO) ?Location:
  if name.len==0: return none
@@ -104,11 +105,17 @@ _expr(sm *Sema,root,key uint) ?Location:
 struct Search:
  word str
  target,hit Location
- ambiguous bool
+ ambiguous,conflict,dependent,editing,structural bool
  seen map.U64Map
  positions Vec<uint>
 
 Search.wants(name str) bool uses mem: if target.file==NO: name.ptr==word.ptr else: name==word
+
+Search.unknown(ctx const *Ctx,fi uint,name str) uses alloc mem:
+ if !editing: return
+ pos=suggest.name_start(ctx,Expr{file=fi s=name}) else return
+ if !seen.has(pos):
+  seen.set(pos,3); positions.push(pos)
 
 Search.record(ctx const *Ctx,fi uint,name str,loc Location) uses alloc mem:
  if target.file==NO:
@@ -119,8 +126,33 @@ Search.record(ctx const *Ctx,fi uint,name str,loc Location) uses alloc mem:
   hit=loc
   return
  pos=suggest.name_start(ctx,Expr{file=fi s=name}) else return
- if loc.file!=target.file||loc.start!=target.start {seen.set(pos,2);return}
- if !seen.has(pos) {seen.set(pos,1);positions.push(pos)}
+ if structural&&loc.same(target)&&_generic_at(ctx,fi,pos): dependent=true
+ state=seen.get(pos) ??0
+ if !loc.same(target):
+  if state==1: conflict=true
+  seen.set(pos,2); return
+ if state==2 {conflict=true;return}
+ if state==0: positions.push(pos)
+ if state!=1: seen.set(pos,1)
+
+member(ctx const *Ctx,loc Location) bool uses mem:
+ token=ctx.files[loc.file].src[loc.start..].ptr
+ for f in ctx.fields: if f.name.ptr==token: return true
+ for v in ctx.variants: if v.name.ptr==token: return true
+ for im in ctx.imethods: if im.name.ptr==token: return true
+ for f in ctx.fndecls: if f.name.ptr==token&&f.recv.len>0: return true
+ false
+
+_generic_at(ctx const *Ctx,fi,off uint) bool:
+ m=ctx.mods[fi]
+ for i..m.decl_n:
+  d=ctx.decls[m.decl_s+i]
+  if d.kind!=DK_FN||off>=d.end_at: continue
+  f=ctx.fndecls[d.a]
+  if f.tp_n==0&&f.rtp_n==0: continue
+  start=suggest.name_start(ctx,Expr{file=fi s=f.name}) else continue
+  if off>=start: return true
+ false
 
 _label(sm *Sema,root,callee uint,name str) ?Location:
  if callee>=sm.einfo.len: return none
@@ -159,19 +191,23 @@ _field(sm *Sema,root,id uint,name str) ?Location:
   if f.name==name: return _member(sm.ctx,root,ty.module,f.name)
  none
 
+_generic_source(ctx const *Ctx,m Mod,e Expr) bool:
+ di=_enclosing(ctx,m,e.line,e.col)
+ if di==NO||ctx.decls[di].kind!=DK_FN: return false
+ f=ctx.fndecls[ctx.decls[di].a]
+ f.tp_n>0||f.rtp_n>0
+
 Search._patterns(sm *Sema,mi,scrut,start,n uint):
- if scrut>=sm.einfo.len: return
  ctx=sm.ctx
  fi=ctx.mods[mi].file
  src=ctx.files[fi].src
- ty=sm.einfo[scrut].ty
+ ty=if scrut<sm.einfo.len: sm.einfo[scrut].ty else: T_VOID
  for a..n:
   arm=ctx.arms[start+a]
   for j..arm.p_n:
    id=arm.p_s+j
    pat=ctx.pats[id]
-   if id>=sm.pinfo.len||pat.kind!=PK_VAR: continue
-   pi=sm.pinfo[id]
+   if pat.kind!=PK_VAR: continue
    nm=pat.s
    qual=""
    if pat.ival2!=0:
@@ -181,6 +217,11 @@ Search._patterns(sm *Sema,mi,scrut,start,n uint):
     qual=src[pat.ival..pat.ival+dot]
     nm=src[pat.ival2..end]
    if !wants(nm)&&!(qual.len>0&&wants(qual)): continue
+   if ty==T_VOID||id>=sm.pinfo.len:
+    if wants(nm): unknown(ctx,fi,nm)
+    if qual.len>0&&wants(qual): unknown(ctx,fi,qual)
+    continue
+   pi=sm.pinfo[id]
    if pi.is_const:
     if wants(nm):
      if loc=_named(sm,mi,qual,nm,imports.PK_CONST): record(ctx,fi,nm,loc)
@@ -200,22 +241,25 @@ Search._statement(sm *Sema,root,i uint):
  st=&ctx.stmts[i]
  fi=st.file
  if st.kind==SK_MATCH: _patterns(sm,root,st.a,st.b,st.c)
- elif st.kind==SK_UNPACK&&i<sm.sinfo.len:
-  si=sm.sinfo[i]
-  if si.extra!=st.b||st.c>=ctx.exprs.len: return
+ elif st.kind==SK_UNPACK:
   for j..st.b:
    nm=ctx.strs[st.a+j]
    if !wants(nm)||nm=="_": continue
+   if i>=sm.sinfo.len||sm.sinfo[i].extra!=st.b||st.c>=ctx.exprs.len:
+    unknown(ctx,fi,nm);continue
+   si=sm.sinfo[i]
    if sm.unpack_new(si,j):
     if loc=_loc(ctx,fi,nm): record(ctx,fi,nm,loc)
    elif at=lsp_complete.local_start(sm,root,st.c,nm):
     record(ctx,fi,nm,Location{fi at at+nm.len NO})
+   else: unknown(ctx,fi,nm)
 
 Search._type_name(sm *Sema,root uint,name str):
  ctx=sm.ctx; m=ctx.mods[root]
  if tp=_type_param(ctx,m,name): record(ctx,m.file,name,tp)
  elif scalar_by_name(name)==NO:
   if loc=_named(sm,root,"",name,imports.PK_TYPE): record(ctx,m.file,name,loc)
+  else: unknown(ctx,m.file,name)
 
 // A type operand stays untyped. A value tuple can also have a constant .size.
 Search._type_operand(sm *Sema,root,id uint,generic bool=false):
@@ -243,9 +287,12 @@ Search._expression(sm *Sema,root,i uint):
   if i>=sm.einfo.len||sm.einfo[i].rk==RK_NONE:
    if e.kind==EK_FIELD&&sm.mod_map.len==0&&!pool.is_priv(e.s):
     mod=lsp_complete.qualifier(sm,root,e.a)
-    if mod!=NO: if loc=_decl(ctx,root,mod,e.s,imports.PK_ANY): record(ctx,m.file,e.s,loc)
+    if mod!=NO: if loc=_decl(ctx,root,mod,e.s,imports.PK_ANY):
+     record(ctx,m.file,e.s,loc); return
+   unknown(ctx,m.file,e.s)
    return
   if loc=_expr(sm,root,i): record(ctx,m.file,e.s,loc)
+  else: unknown(ctx,m.file,e.s)
  elif e.kind==EK_CALL:
   if ctx.errs>0&&sm.mod_map.len==0&&e.a<ctx.exprs.len:
    cal=ctx.exprs[e.a]
@@ -254,14 +301,27 @@ Search._expression(sm *Sema,root,i uint):
   for j..e.ival:
    a=ctx.cargs[e.d+j]
    if !a.has_name||a.is_def||!wants(a.name): continue
-   if loc=_label(sm,root,e.a,a.name): record(ctx,m.file,a.name,loc)
+   if loc=_label(sm,root,e.a,a.name):
+    if editing&&loc.same(target)&&_generic_source(ctx,m,*e): dependent=true
+    record(ctx,m.file,a.name,loc)
+   else: unknown(ctx,m.file,a.name)
  elif e.kind==EK_STRUCT:
   for j..e.c:
    f=ctx.lfields[e.b+j]
    if !f.has_name||!wants(f.name): continue
-   // In Point{=x} the one spelled token also refers to the local x.
-   if f.val>=ctx.exprs.len||ctx.exprs[f.val].s.ptr==f.name.ptr: continue
+   if f.val>=ctx.exprs.len: continue
+   // A shorthand token names both a field and its value. Renaming just one
+   // binding must preserve the other even when the new field also exists.
+   if ctx.exprs[f.val].s.ptr==f.name.ptr:
+    if field=_field(sm,root,i,f.name):
+     if value=_expr(sm,root,f.val):
+      if !field.same(value):
+       if target.file==NO: ambiguous=true
+       elif target.same(field)||target.same(value): conflict=true
+    unknown(ctx,m.file,f.name)
+    continue
    if loc=_field(sm,root,i,f.name): record(ctx,m.file,f.name,loc)
+   else: unknown(ctx,m.file,f.name)
 
 Search.scan(sm *Sema,root uint) uses alloc mem io:
  ctx=sm.ctx

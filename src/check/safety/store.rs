@@ -119,7 +119,10 @@ impl Checker<'_> {
             cur_vids.push(v);
         } else {
             let own = self.expr_owners(arena, cur, sum, sc, st).0;
-            cur_vids.extend(own.into_iter().filter(|v| v & SLICE_PARAM == 0));
+            for v in own {
+                if super::globals::is_global_owner(v) { esc_kind = Some("global variable"); }
+                else if v & SLICE_PARAM == 0 { cur_vids.push(v); }
+            }
             // Already resolved one level via expr_owners of the non-local expression (e.g. v.as_slice()).
             steps.remove(0);
             if cur_vids.is_empty() && matches!(first_step, Step::Deref | Step::Slice) {
@@ -135,7 +138,8 @@ impl Checker<'_> {
                 let mut has_local = false;
                 if let Some(bs) = st.borrows.get(&v) {
                     for &o in bs {
-                        if o & SLICE_PARAM == 0 && !st.inherited.contains(&(v, o)) {
+                        if super::globals::is_global_owner(o) { esc_kind = Some("global variable"); }
+                        else if o & SLICE_PARAM == 0 && !st.inherited.contains(&(v, o)) {
                             next.insert(o);
                             has_local = true;
                         }
@@ -222,7 +226,7 @@ impl Checker<'_> {
             let root = self.local_root_vid(arena, place, sc);
             let mut through = Vec::new();
             if place == base || root.is_none() {
-                through.extend(origins.0.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !root.is_some_and(|r| st.inherited.contains(&(r, v)))));
+                through.extend(origins.0.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !super::globals::is_global_owner(v) && !root.is_some_and(|r| st.inherited.contains(&(r, v)))));
             }
             let wrap_pl = self.is_wrapper_target(self.expr_ty[place.0 as usize])
                 || !through.is_empty() && self.is_ty(target, |t| matches!(t, Ty::Ptr { inner, .. } if self.is_writable_field(*inner)));
@@ -299,7 +303,7 @@ impl Checker<'_> {
             if tt != NO_TY && (matches!(self.types.get(tt), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes) || contains_mut_ptr(&self.types, tt, &mut Vec::new()))
                 && let Some(bs) = st.borrows.get(&r)
             {
-                st.alias.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !st.inherited.contains(&(r, v))));
+                st.alias.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !super::globals::is_global_owner(v) && !st.inherited.contains(&(r, v))));
             }
             return;
         }

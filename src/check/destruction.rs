@@ -6,13 +6,7 @@ use super::safety_state::{SCtx, State, VarId, paths_overlap};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Cleanup {
-    Trivial,
-    Needed,
-    Call(FnId),
-    Unbound,
-    Limit,
-}
+enum Cleanup { Trivial, Needed, Call(FnId), Unbound, Limit }
 
 #[derive(Default)]
 pub(crate) struct Destructors {
@@ -27,10 +21,7 @@ impl Destructors {
     }
 
     pub(crate) fn call(&self, ty: TyId) -> Option<FnId> {
-        match self.by_type[&ty] {
-            Cleanup::Call(f) => Some(f),
-            _ => None,
-        }
+        match self.by_type[&ty] { Cleanup::Call(f) => Some(f), _ => None }
     }
 }
 
@@ -65,6 +56,13 @@ impl Checker<'_> {
         if !sum.indirect_close || ty == super::fx::NO_TY { return false; }
         let how = self.drops.by_type.get(&ty).copied().unwrap_or_else(|| self.declared_close(self.types.get(ty)));
         matches!(how, Cleanup::Call(f) if sum.fn_closes_ptr.get(f.0 as usize).is_some_and(|bits| bits & 1 != 0))
+    }
+
+    pub(super) fn known_close_fn(&self, ty: TyId) -> Option<FnId> {
+        if ty == super::fx::NO_TY { return None; }
+        match self.drops.by_type.get(&ty).copied().unwrap_or_else(|| self.declared_close(self.types.get(ty))) {
+            Cleanup::Call(f) => Some(f), _ => None,
+        }
     }
 
     pub(super) fn explicit_close(&self, ty: TyId) -> bool {
@@ -105,11 +103,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn has_close(&mut self, ty: TyId) -> bool {
-        self.resolve_cleanup(ty, None) != Cleanup::Trivial
+        self.resolve_cleanup(None, ty, None) != Cleanup::Trivial
     }
 
-    pub(super) fn lookup_close_fn(&mut self, ty: TyId, span: Span, report: bool) -> Option<FnId> {
-        match self.resolve_cleanup(ty, Some(span)) {
+    pub(super) fn lookup_close_fn(&mut self, arena: &Arena, ty: TyId, span: Span, report: bool) -> Option<FnId> {
+        match self.resolve_cleanup(Some(arena), ty, Some(span)) {
             Cleanup::Call(fid) => return Some(fid),
             Cleanup::Unbound if report => {
                 self.diags.error("E116", span, "automatic cleanup cannot infer type arguments for 'close()'");
@@ -120,7 +118,7 @@ impl Checker<'_> {
         None
     }
 
-    fn resolve_cleanup(&mut self, ty: TyId, site: Option<Span>) -> Cleanup {
+    fn resolve_cleanup(&mut self, arena: Option<&Arena>, ty: TyId, site: Option<Span>) -> Cleanup {
         let resolved = |known| site.is_none() || known != Cleanup::Needed;
         if let Some(&known) = self.drops.by_type.get(&ty) && resolved(known) { return known; }
         // Postorder traversal. A provisional Trivial entry breaks invalid cycles.
@@ -134,9 +132,10 @@ impl Checker<'_> {
             if let Some(&known) = self.drops.by_type.get(&current) && resolved(known) { continue; }
             let mut cleanup = self.declared_close(self.types.get(current));
             if cleanup == Cleanup::Needed && let Some(span) = site {
+                let a = arena.expect("arena required when materializing cleanup");
                 let method = match *self.types.get(current) {
-                    Ty::Struct(s) => self.lookup_method(s, "close", &[], span, false),
-                    Ty::Enum(e) => self.lookup_enum_method(e, "close", &[], span, false),
+                    Ty::Struct(s) => self.lookup_method(a, s, "close", &[], span, false),
+                    Ty::Enum(e) => self.lookup_enum_method(a, e, "close", &[], span, false),
                     _ => unreachable!(),
                 };
                 cleanup = method.map_or(Cleanup::Limit, Cleanup::Call);
@@ -473,6 +472,10 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn close_vid(&mut self, call_id: ExprId, vid: VarId, path: &str, span: Span, sc: &mut SCtx, st: &mut State, kind: &str, key: u32, skip: Option<VarId>) {
+        if super::safety::globals::is_global_owner(vid) {
+            self.invalidate_owner(sc, st, vid, skip, key, span);
+            return self.invalidate_arena_owner(st, vid, None, Some(span));
+        }
         if self.close_captured_owner(sc, vid, call_id, span) { return; }
         let nm = sc.name_of(vid).to_string();
         if sc.cap_vids.contains(&vid) { self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{nm}' inside closure")); return; }

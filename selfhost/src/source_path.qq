@@ -198,3 +198,29 @@ run_static_ar(sp *Pool, is_mac, is_win bool, link_out, tmp_o str) int uses io al
  if rc > 0 { ar_d[1] = "rcs"; rc = os.exec(ar_d[..]) }
  if (is_win || rw) && rc == -1: io.eprintln("qq build: -t staticlib requires ar or llvm-ar on PATH outside current directory")
  rc
+
+_parse_sdk_version(text str) str:
+ i = 0
+ while i < text.len:
+  st = i
+  while i < text.len && text[i] != '\n': i++
+  line = str.trim(text[st..i])
+  if i < text.len: i++
+  if !str.starts_with(line, "const _SDK_VERSION"): continue
+  if eq = str.index_of_byte(line, '='):
+   val = str.trim(line[eq + 1..])
+   if val.len >= 2 && val[0] == '"' && val[val.len - 1] == '"': return val[1..val.len - 1]
+ ""
+
+/// Reject an explicit mismatched `_sdk.qq` version marker while keeping minimal test stubs valid.
+check_sdk_version(sp *Pool, sdir str) str uses io alloc mem:
+ if sdir.len == 0: return ""
+ marker = pkg_cache.join_raw(sp, sdir, "_sdk.qq")
+ if fs.path_kind(marker) != fs.PK_FILE: return ""
+ text = fs.read_all(marker) !_: return ""
+ defer pkg_cache.free_str(text)
+ ver = _parse_sdk_version(text)
+ want = cli_aux.qq_version()
+ if ver.len == 0 || ver == want: return ""
+ b = f"qq: incompatible stdlib in '{sdir}' (SDK version '{ver}', compiler version '{want}'), update QQ_STD or reinstall qq"
+ sp.take(&b)

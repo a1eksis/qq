@@ -152,7 +152,19 @@ impl<'a> Visit<'a> for Peers<'a> {
                 else { self.prelude(name); }
                 for a in args { self.ty(a); }
             }
-            TypeExpr::Ptr { inner, .. } | TypeExpr::Array { inner, .. } | TypeExpr::Slice { inner, .. } | TypeExpr::Opt(inner) => self.ty(inner),
+            TypeExpr::Array { inner, len } => {
+                self.ty(inner);
+                match len {
+                    crate::ast::ArrayLen::Prop(base, prop) if !matches!(prop.as_str(), "size" | "align" | "len") => { self.refs.insert(base); }
+                    crate::ast::ArrayLen::Expr(eid) => {
+                        let prev = std::mem::replace(&mut self.in_const, true);
+                        self.expr(*eid);
+                        self.in_const = prev;
+                    }
+                    _ => {}
+                }
+            }
+            TypeExpr::Ptr { inner, .. } | TypeExpr::Slice { inner, .. } | TypeExpr::Opt(inner) => self.ty(inner),
             TypeExpr::FnPtr { params, ret } | TypeExpr::Closure { params, ret, .. } => {
                 for p in params { self.ty(p); }
                 if let Some(t) = ret { self.ty(t); }

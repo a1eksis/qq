@@ -231,7 +231,7 @@ impl Checker<'_> {
 
     pub(super) fn infer_call_targs(&mut self, ctx: &mut FnCtx, tparams: &[String], (module, params): (usize, &[Param]), call: &CallSite<'_>, ret: Option<&TypeExpr>, preset: &mut FxMap<String, TyId>) -> Option<Vec<TyId>> {
         if !call.type_args.is_empty() {
-            return Some(call.type_args.iter().map(|te| self.resolve_type_ctx(ctx, te, call.span)).collect());
+            return Some(call.type_args.iter().map(|te| self.resolve_type_ctx(call.arena, ctx, te, call.span)).collect());
         }
         let (sr, sp, se, ser) = (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs.clone());
         let sec = ctx.fn_id.map(|f| self.eff_callees[f.0 as usize].len());
@@ -254,7 +254,7 @@ impl Checker<'_> {
             for (i, a) in call.args.iter().enumerate() {
                 if !deferred(a.value) { continue; }
                 let pidx = a.name.as_ref().and_then(|an| params.iter().position(|p| p.name == *an)).unwrap_or(i);
-                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint((module, tparams), &p.ty, preset, call.span));
+                let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint(call.arena, (module, tparams), &p.ty, preset, call.span));
                 arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
                 pending |= self.contains_void(arg_tys[i]);
             }

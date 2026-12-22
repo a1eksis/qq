@@ -195,7 +195,7 @@ impl Checker<'_> {
                 return t;
             }
             Stmt::DeclVar { name, ty, value } => {
-                let vt = self.resolve_type_ctx(ctx, ty, span);
+                let vt = self.resolve_type_ctx(arena, ctx, ty, span);
                 if ctx.report && vt == self.types.void { self.diags.error("E116", span, "local cannot have type void"); }
                 if let Some(v) = value {
                     self.check_initializer(arena, ctx, *v, Some(vt), span);
@@ -285,7 +285,7 @@ impl Checker<'_> {
                 ctx.define(name, vt);
                 if ctx.report { self.stmt_var_ty.insert(sid, vt); }
                 let inn = match *self.types.get(vt) { Ty::Ptr { inner, .. } => inner, _ => vt };
-                if let Some(cf) = self.lookup_close_fn(inn, span, ctx.report) {
+                if let Some(cf) = self.lookup_close_fn(arena, inn, span, ctx.report) {
                     if ctx.report {
                         if matches!(self.types.get(vt), Ty::Ptr { is_const: true, .. }) {
                             self.diags.error("E114", span, "'use' cannot close through a const pointer");

@@ -72,7 +72,7 @@ impl Checker<'_> {
         }
         if shared && self.explicit_close(ty) { return Some(sync_error()); }
         if mode >= 2 && self.close_uses_state(ty) {
-            return Some(format!("'{}' has a 'close()' method with 'uses state' and cannot run across threads (use par.SharedLock)", self.diagnostic_type(ty)));
+            return Some(format!("'{}' has a 'close()' method with 'uses state' and cannot run across threads (synchronize global state with atomics or a mutex)", self.diagnostic_type(ty)));
         }
         match *self.types.get(ty) {
             Ty::FnPtr { .. } if mode > 0 && self.fnptr_uses_state(ty) => Some(format!(

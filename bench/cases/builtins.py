@@ -1,5 +1,5 @@
 """Checked calls only. No runtime or host capabilities are needed."""
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 
 
 def _check(name, calls, code="", **options):
@@ -61,4 +61,10 @@ CASES = [
         'tcp_connect("x",u)', 'tcp_connect("x",u,true)', 'tcp_connect("x",u,false,i)',
         "thread_spawn(u,u)", "fd_set_nonblock(i,true)", "align_up(u,8)",
     )),
+    Case("builtin_ct_zero_val_nonpod_trap", "spatial", "run", "trap:0x01",
+         """import std/crypto
+main():
+ s = "secret"
+ crypto.ct_zero_val(&s)
+""", profiles=ALL_RT_INTERP_PROFILES),
 ]

@@ -29,7 +29,7 @@ impl Checker<'_> {
         self.expr_ty.resize(arena.exprs.len(), NO_TY); self.expr_has_err.resize(arena.exprs.len(), false);
     }
 
-    pub(super) fn step_mono_types_from(&mut self, min_s: usize, min_e: usize, report: bool) -> bool {
+    pub(super) fn step_mono_types_from(&mut self, arena: &Arena, min_s: usize, min_e: usize, report: bool) -> bool {
         if self.mono_structs.is_empty() && self.mono_enums.is_empty() { return false; }
         let mut changed = false;
         let mut slist: Vec<_> = self.mono_structs.iter().filter(|(_, v)| v.0 as usize >= min_s).map(|(k, &v)| (v, k.clone())).collect();
@@ -40,7 +40,7 @@ impl Checker<'_> {
                 self.mono_depth = u32::from(self.ty_mono_depth.get(&TypeNode::Struct(sid)).copied().unwrap_or(0));
                 let s = Self::make_subst(&t.type_params, &args);
                 let rep = report && self.reported_gen_sigs.insert((mi, format!("s:{}", sid.0)));
-                changed |= self.layout_struct(sid, mi, &t.fields, Some(&s), rep);
+                changed |= self.layout_struct(arena, sid, mi, &t.fields, Some(&s), rep);
             }
         }
         let mut elist: Vec<_> = self.mono_enums.iter().filter(|(_, v)| v.0 as usize >= min_e).map(|(k, &v)| (v, k.clone())).collect();
@@ -50,7 +50,7 @@ impl Checker<'_> {
                 self.mono_depth = u32::from(self.ty_mono_depth.get(&TypeNode::Enum(eid)).copied().unwrap_or(0));
                 let s = Self::make_subst(&t.type_params, &args);
                 let rep = report && self.reported_gen_sigs.insert((mi, format!("e:{}", eid.0)));
-                changed |= self.layout_enum(eid, mi, &t.variants, Some(&s), rep);
+                changed |= self.layout_enum(arena, eid, mi, &t.variants, Some(&s), rep);
             }
         }
         self.mono_depth = prev;
@@ -83,10 +83,11 @@ impl Checker<'_> {
         id
     }
 
-    pub(super) fn build_fn_sig(&mut self, id: FnId, mi: usize, recv: Option<StructId>, name: String, f: &FnDecl, subst: Option<&FxMap<String, TyId>>) -> FnSig {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_fn_sig(&mut self, arena: &Arena, id: FnId, mi: usize, recv: Option<StructId>, name: String, f: &FnDecl, subst: Option<&FxMap<String, TyId>>) -> FnSig {
         let report = subst.is_none() || self.reported_gen_sigs.insert((mi, format!("f:{}", id.0)));
         let params = f.params.iter().enumerate().map(|(i, p)| {
-            let ty = self.resolve_type_impl(mi, &p.ty, p.span, subst, report);
+            let ty = self.resolve_type_impl(arena, mi, &p.ty, p.span, subst, report);
             // Bare T slots carry their own effects unless a Box<T>-like slot fixes T.
             if subst.is_some() && matches!(self.types.get(ty), Ty::Closure { .. })
                 && let TypeExpr::Named(n) = &p.ty && f.type_params.contains(n)
@@ -98,7 +99,7 @@ impl Checker<'_> {
             }
             (p.name.clone(), ty, p.use_fields)
         }).collect();
-        let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(mi, t, f.span, subst, report), false));
+        let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(arena, mi, t, f.span, subst, report), false));
         self.record_header(id, mi, f);
         let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(mi, e, f.span, true, report));
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
@@ -107,9 +108,9 @@ impl Checker<'_> {
         FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
     }
 
-    pub(super) fn resolve_type_ctx(&mut self, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {
+    pub(super) fn resolve_type_ctx(&mut self, arena: &Arena, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {
         let subst = (!ctx.type_subst.is_empty()).then_some(&ctx.type_subst);
-        self.resolve_type_impl(ctx.module, te, span, subst, ctx.report)
+        self.resolve_type_impl(arena, ctx.module, te, span, subst, ctx.report)
     }
 
     #[inline]
@@ -134,7 +135,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn resolve_type_impl(&mut self, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
+    pub(super) fn resolve_type_impl(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
         match te {
             TypeExpr::Void => self.types.void,
             TypeExpr::Named(n) => self.resolve_named_type(mi, n, span, subst, report),
@@ -161,24 +162,24 @@ impl Checker<'_> {
                         }
                     },
                 };
-                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_impl(mi, a, span, subst, report)).collect();
+                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_impl(arena, mi, a, span, subst, report)).collect();
                 if self.generic_structs[tmi].contains_key(name) {
                     self.check_privacy(mi, tmi, name, span, report);
-                    self.instantiate_struct(tmi, name, &rargs, span, report).map_or(self.types.error, |sid| self.types.intern(Ty::Struct(sid)))
+                    self.instantiate_struct(arena, tmi, name, &rargs, span, report).map_or(self.types.error, |sid| self.types.intern(Ty::Struct(sid)))
                 } else if self.generic_enums[tmi].contains_key(name) {
                     self.check_privacy(mi, tmi, name, span, report);
-                    self.instantiate_enum(tmi, name, &rargs, span, report).map_or(self.types.error, |eid| self.types.intern(Ty::Enum(eid)))
+                    self.instantiate_enum(arena, tmi, name, &rargs, span, report).map_or(self.types.error, |eid| self.types.intern(Ty::Enum(eid)))
                 } else {
                     if report { self.diags.error("E102", span, format!("unknown generic type '{name}'")); }
                     self.types.error
                 }
             }
-            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.ptr(*is_const, it) }
-            TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.slice(*is_const, it) }
-            TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(mi, inner, span, subst, report); self.types.opt(it) }
+            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.ptr(*is_const, it) }
+            TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.slice(*is_const, it) }
+            TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.opt(it) }
             TypeExpr::Array { inner, len } => {
-                let it = self.resolve_type_impl(mi, inner, span, subst, report);
-                let n = self.resolve_array_len(mi, len, span, subst, report).unwrap_or(0);
+                let it = self.resolve_type_impl(arena, mi, inner, span, subst, report);
+                let n = self.resolve_array_len(arena, mi, len, span, subst, report).unwrap_or(0);
                 let esz = self.types.layout(it).size;
                 if it != self.types.error && (n > MAX_TYPE_BYTES || esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES)) {
                     if report { self.diags.error("E117", span, "array type exceeds maximum size of 1 GiB"); }
@@ -186,14 +187,14 @@ impl Checker<'_> {
                 }
                 self.types.array(it, n)
             }
-            TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_impl(mi, p, span, subst, report)).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(mi, r, span, subst, report)); self.types.fn_ptr(ps, rt) }
+            TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report)); self.types.fn_ptr(ps, rt) }
             TypeExpr::Closure { params, ret, effects } => {
-                let ps = params.iter().map(|p| self.resolve_type_impl(mi, p, span, subst, report)).collect();
-                let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(mi, r, span, subst, report));
+                let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect();
+                let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report));
                 let ef = self.parse_effects(effects, span, report);
                 self.types.closure(ps, rt, ef)
             }
-            TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }
+            TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(arena, mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }
         }
     }
 
@@ -206,7 +207,7 @@ impl Checker<'_> {
         out
     }
 
-    pub(super) fn instantiate_struct(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<StructId> {
+    pub(super) fn instantiate_struct(&mut self, arena: &Arena, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<StructId> {
         let tmpl = self.generic_structs[tmpl_mod][name].clone();
         let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
         let key = (tmpl_mod, name.to_string(), args.clone());
@@ -218,12 +219,12 @@ impl Checker<'_> {
         self.mono_depth += 1;
         self.ty_mono_depth.insert(TypeNode::Struct(sid), self.mono_depth as u16);
         let subst = Self::make_subst(&tmpl.type_params, &args);
-        self.layout_struct(sid, tmpl_mod, &tmpl.fields, Some(&subst), report);
+        self.layout_struct(arena, sid, tmpl_mod, &tmpl.fields, Some(&subst), report);
         self.mono_depth -= 1;
         Some(sid)
     }
 
-    pub(super) fn instantiate_enum(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<EnumId> {
+    pub(super) fn instantiate_enum(&mut self, arena: &Arena, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<EnumId> {
         let tmpl = self.generic_enums[tmpl_mod][name].clone();
         let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
         let key = (tmpl_mod, name.to_string(), args.clone());
@@ -236,12 +237,12 @@ impl Checker<'_> {
         self.mono_depth += 1;
         self.ty_mono_depth.insert(TypeNode::Enum(eid), self.mono_depth as u16);
         let subst = Self::make_subst(&tmpl.type_params, &args);
-        self.layout_enum(eid, tmpl_mod, &tmpl.variants, Some(&subst), report);
+        self.layout_enum(arena, eid, tmpl_mod, &tmpl.variants, Some(&subst), report);
         self.mono_depth -= 1;
         Some(eid)
     }
 
-    pub(super) fn instantiate_fn(&mut self, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+    pub(super) fn instantiate_fn(&mut self, arena: &Arena, tmpl_mod: usize, name: &str, args: &[TyId], span: Span, report: bool) -> Option<FnId> {
         let tmpl = self.generic_fns[tmpl_mod][name].clone();
         let args = self.pad_type_args(name, &tmpl.type_params, args, span, report);
         let key = (tmpl_mod, name.to_string(), args.clone());
@@ -251,19 +252,19 @@ impl Checker<'_> {
         let subst = Self::make_subst(&tmpl.type_params, &args);
         let fid = FnId(self.fns.len() as u32);
         self.mono_fns.insert(key, fid);
-        self.push_mono_fn(fid, tmpl_mod, None, mangled, &tmpl, subst);
+        self.push_mono_fn(arena, fid, tmpl_mod, None, mangled, &tmpl, subst);
         Some(fid)
     }
 
     #[inline]
-    pub(super) fn lookup_method(&mut self, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+    pub(super) fn lookup_method(&mut self, arena: &Arena, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
         self.mono_limit_hit = false;
         if extra_args.is_empty() && let Some(&fid) = self.method_map[sid.0 as usize].get(method_name) { return Some(fid); }
         if self.generic_methods.is_empty() { return None; }
-        self.instantiate_method(sid, method_name, extra_args, span, report)
+        self.instantiate_method(arena, sid, method_name, extra_args, span, report)
     }
 
-    pub(super) fn instantiate_method(&mut self, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
+    pub(super) fn instantiate_method(&mut self, arena: &Arena, sid: StructId, method_name: &str, extra_args: &[TyId], span: Span, report: bool) -> Option<FnId> {
         self.mono_limit_hit = false;
         let (tmpl_mod, tmpl_name, recv_args) = match &self.types.structs[sid.0 as usize].generic_origin {
             Some(o) => o.clone(),
@@ -283,14 +284,15 @@ impl Checker<'_> {
         let fid = FnId(self.fns.len() as u32);
         self.mono_methods.insert(key, fid);
         if extra.is_empty() { self.method_map[sid.0 as usize].insert(method_name.to_string(), fid); }
-        self.push_mono_fn(fid, tmpl_mod, Some(sid), mangled, &tmpl, subst);
+        self.push_mono_fn(arena, fid, tmpl_mod, Some(sid), mangled, &tmpl, subst);
         Some(fid)
     }
 
-    pub(super) fn push_mono_fn(&mut self, fid: FnId, mi: usize, recv: Option<StructId>, name: String, tmpl: &FnDecl, subst: FxMap<String, TyId>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_mono_fn(&mut self, arena: &Arena, fid: FnId, mi: usize, recv: Option<StructId>, name: String, tmpl: &FnDecl, subst: FxMap<String, TyId>) {
         self.mono_depth += 1;
         self.fn_mono_depth.insert(fid, self.mono_depth as u16);
-        let sig = self.build_fn_sig(fid, mi, recv, name, tmpl, Some(&subst));
+        let sig = self.build_fn_sig(arena, fid, mi, recv, name, tmpl, Some(&subst));
         self.mono_depth -= 1;
         self.fns.push(sig);
         self.fn_bodies.push((fid, mi, Vec::new(), Vec::new(), Vec::new()));

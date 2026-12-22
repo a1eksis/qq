@@ -138,7 +138,7 @@ impl Checker<'_> {
                     if let Some(dv) = vids[di] {
                         let mut tgts = vec![dv];
                         if let Some(bs) = st.borrows.get(&dv) {
-                            tgts.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !st.inherited.contains(&(dv, v))));
+                            tgts.extend(bs.iter().copied().filter(|&v| v & SLICE_PARAM == 0 && !super::globals::is_global_owner(v) && !st.inherited.contains(&(dv, v))));
                         }
                         for tv in tgts {
                             let mut o = own.clone(); o.0.remove(&tv); o.1.remove(&tv);

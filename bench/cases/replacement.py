@@ -60,9 +60,10 @@ main() uses state:
 struct Slot: y ?Leaf
 check(want uint) uses state { assert(trace==want); trace=0 }
 mut total=1
+mut step=0
 counter(ok bool) *uint!bad uses state { record(6); ok else bad; &total }
-reset() uint uses state { record(7); total=4; 3 }
-update(ok bool) !bad uses state: *counter(ok)?+=reset()
+bump() uint uses state { record(7); step=4; 3 }
+update(ok bool) !bad uses state: *counter(ok)?+=bump()
 replace(i,v bool) !bad uses state:
  a=[Leaf{1},Leaf{2}]; a[index(i)?]=Leaf{value(v)?}
 move(ok bool) !bad uses state:
@@ -83,7 +84,8 @@ run() !bad uses state:
  record(c.v ?? 8); check(97978)
  update(false) !bad: record(8)
  update(true)?
- record(total); check(68677)
+ assert(step==4)
+ record(total); check(68674)
  if true:
   x=[Slot{},Slot{Leaf{2}}]; y=Leaf{3}; x[index(true)?].y??=y
  check(932)

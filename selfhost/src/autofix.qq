@@ -101,7 +101,7 @@ _preview(sb *Buf,ctx const *Ctx,fp str,v const []Mark):
   end=j
 
 /// Applies structured fixes in `ctx.diags` to requested writable regular files (never `std/` unless explicit).
-apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_json,atomic bool, touched *Vec<Buf>, edits *Vec<load.Edit>, preview *Buf) FixRes uses io alloc mem:
+apply_fixes(ctx const *Ctx, req_files const *Vec<str>, mf load.Manifest, dry_run,as_json,atomic bool, touched *Vec<Buf>, edits *Vec<load.Edit>, preview *Buf) FixRes uses io alloc mem:
  use scratch=pool_new(); sp=&scratch
  res = FixRes{}
  use exp = map.str_new()
@@ -110,7 +110,8 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
   if fs.path_kind(rf) == fs.PK_FILE:
    cr = pkg_cache.canon(sp, rf)
    if cr.len > 0: exp.set(cr, 1)
- mroot = if from_manifest && req_files.len > 0: pkg_cache.canon(sp, str.path_dir(norm_path(sp, req_files[0]))) else: ""
+ entry = if mf.found: pkg_cache.canon(sp, str.path_dir(mf.entry)) else: ""
+ src = pkg_cache.canon(sp, mf.src_dir)
  for fi..ctx.files.len:
   fp = ctx.files[fi].path
   has_fx = false
@@ -123,7 +124,7 @@ apply_fixes(ctx const *Ctx, req_files const *Vec<str>, from_manifest,dry_run,as_
   if np.len == 0: continue
   is_exp = exp.has(np)
   if sigs.is_std_path(np) && !is_exp: continue
-  if !is_exp && (!from_manifest || mroot.len == 0 || !pkg_cache.path_within(np, mroot)): continue
+  if !is_exp && !pkg_cache.path_within(np, entry) && !pkg_cache.path_within(np, src): continue
   raw=ctx.files[fi].src
   use li = sigs.build_lines(raw)
   use marks=vec.new<Mark>()

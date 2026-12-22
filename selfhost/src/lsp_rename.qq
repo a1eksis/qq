@@ -1,0 +1,171 @@
+/// Versioned semantic rename plans validated against a fresh editor snapshot.
+import ast.*
+
+supported(params str) bool:
+ caps=json.obj_get(params,"capabilities") else return false
+ ws=json.obj_get(caps,"workspace") else return false
+ edit=json.obj_get(ws,"workspaceEdit") else return false
+ (json.obj_get(edit,"documentChanges") ??"")=="true"
+
+offset(use docs *lsp.Docs,params str) ?uint:
+ po=json.obj_get(params,"position") else return none
+ ln=lsp.get_u64(po,"line")
+ if ln>=li.offs.len: return none
+ line=sigs.get_line(entries[current].text,&li,ln+1)
+ col=lsp.cursor(line,lsp.get_u64(po,"character"))
+ if col==NO: return none
+ li.offs[ln]+col
+
+_readonly(use docs *lsp.Docs,loc lsp_def.Location) bool:
+ if loc.file!=0&&(sm.ctx.mods[loc.file].is_std||sm.ctx.mods[loc.file].sdk_fallback): return true
+ sp=pool.pool_new()
+ source=lsp_workspace.source_name(&sp,sm.ctx,loc.file,&entries)
+ for r in sm.ctx.editor_roots:
+  if pkg_cache.path_within(source,r.cached): return true
+ false
+
+role(ctx const *Ctx,loc lsp_def.Location,name str) str uses mem:
+ token=ctx.files[loc.file].src[loc.start..].ptr
+ for im in ctx.imethods:
+  if im.name.ptr==token&&im.name!=name: return "interface method rename requires coordinated implementations"
+ for d in ctx.decls:
+  if d.file!=loc.file||d.name.ptr!=token||d.name==name: continue
+  if d.kind==DK_EXTERN&&d.link.len==0: return "rename would change an implicit linker symbol"
+  if d.kind!=DK_FN: continue
+  f=ctx.fndecls[d.a]
+  if f.recv.len==0&&(f.name=="main"||name=="main"): return "rename would change the program entry point"
+  if f.recv.len>0&&f.par_n==0&&(f.name=="close"||name=="close"): return "rename would change automatic cleanup"
+  if f.recv.len>0&&f.par_n==0&&(f.name=="next"||name=="next"): return "rename would change the iterator protocol"
+  if f.recv.len>0:
+   for im in ctx.imethods:
+    if im.name==f.name||im.name==name: return "rename would change a structural interface method"
+ ""
+
+_snapshot(use docs *lsp.Docs,plan const *refactor.Plan,out *lsp.Docs) uses alloc mem:
+ for i..roots.len: out.roots.push(str.buf_from(roots[i].as_str()))
+ di=0
+ while di<entries.len:
+  d=&entries[di]
+  i=plan.index(d.path,d.uri)
+  text=if i==NO: d.text else: plan.files[i].after.as_str()
+  out.entries.push(lsp_workspace.document(d.uri,text,d.version,win))
+  di++
+ fi=0
+ while fi<plan.files.len:
+  f=&plan.files[fi]
+  found=false;di=0
+  while di<out.entries.len:
+   d=&out.entries[di]
+   if d.path==f.path.as_str()&&d.uri==f.uri.as_str(): found=true
+   di++
+  if !found: out.entries.push(lsp_workspace.document(f.uri.as_str(),f.after.as_str(),NO,win))
+  fi++
+
+_version(entries const *Vec<lsp_workspace.Document>,path,uri str) int:
+ i=0
+ while i<entries.len:
+  d=&entries[i]
+  if d.uri==uri: return d.version
+  i++
+ i=0
+ while i<entries.len:
+  d=&entries[i]
+  if path.len>0&&d.path==path: return d.version
+  i++
+ NO
+
+workspace(plan const *refactor.Plan,entries const *Vec<lsp_workspace.Document>,out *Buf) uses alloc mem:
+ out.push("{\"documentChanges\":[")
+ for i..plan.files.len:
+  f=&plan.files[i]
+  if i>0: out.push_byte(',')
+  out.push("{\"textDocument\":{\"uri\":");json.push_str(out,f.uri.as_str())
+  out.push(",\"version\":")
+  v=_version(entries,f.path.as_str(),f.uri.as_str())
+  if v==NO: out.push("null") else: out.push_i64(v)
+  out.push("},\"edits\":[")
+  li=sigs.build_lines(f.before.as_str())
+  j=f.marks.len
+  while j>0:
+   j--;m=f.marks[j]
+   if j+1<f.marks.len: out.push_byte(',')
+   out.push("{\"range\":")
+   lsp_workspace.push_range(out,f.before.as_str(),&li,m.start,m.end)
+   out.push(",\"newText\":");json.push_str(out,plan.replacement.as_str());out.push_byte('}')
+  out.push("]}")
+ out.push("]}")
+
+_affected(d const *lsp_workspace.Document,plan const *refactor.Plan) bool:
+ if plan.index(d.path,d.uri)!=NO: return true
+ i=0
+ while i<plan.files.len:
+  f=&plan.files[i]
+  if d.depends(f.path.as_str()): return true
+  i++
+ false
+
+validate(use docs *lsp.Docs,at uint,plan *refactor.Plan) bool uses io alloc mem:
+ ctx=ctx_new()
+ next=lsp.Docs{idx=map.str_new() current=NO =win sm=tys.sema_new(&ctx) plan=query_cache.new(false)}
+ _snapshot(docs,plan,&next)
+ if !next.checked(current) {plan.problem="renamed source does not typecheck";return false}
+ off=plan.mapped(entries[current].path,entries[current].uri,at)
+ target=lsp_def.resolve(&next.sm,0,off) else {plan.problem="renamed symbol cannot be resolved";return false}
+ found=refactor.Plan{}
+ found.replacement.push(plan.replacement.as_str())
+ scratch=Buf{}
+ lsp_refs.render(&next,target,"{\"context\":{\"includeDeclaration\":true}}",false,&scratch,&found)
+ if !plan.matches(&found) {plan.problem="rename changes symbol binding or captures existing references";return false}
+ for i..next.entries.len:
+  if i==current: continue
+  affected=if i<entries.len: _affected(&entries[i],plan) else: true
+  if affected&&!next.checked(i) {plan.problem="an affected document does not typecheck after rename";return false}
+ true
+
+build_plan(use docs *lsp.Docs,at uint,name str,out *refactor.Plan) bool uses io alloc mem:
+ if !refactor.valid_name(name) {out.problem="newName must be a non-keyword identifier";return false}
+ loc=lsp_def.resolve(&sm,0,at) else {out.problem="position has no renameable symbol";return false}
+ if _readonly(docs,loc) {out.problem="dependency sources are read-only";return false}
+ issue=role(sm.ctx,loc,name)
+ if issue.len>0 {out.problem=issue;return false}
+ oldbuf=Buf{};oldbuf.push(sm.ctx.files[loc.file].src[loc.start..loc.end]);old=oldbuf.as_str()
+ out.replacement.push(name)
+ scratch=Buf{}
+ lsp_refs.render(docs,loc,"{\"context\":{\"includeDeclaration\":true}}",false,&scratch,out)
+ if !out.build(old): return false
+ for i..entries.len:
+  d=&entries[i]
+  fi=out.index(d.path,d.uri)
+  if fi!=NO&&out.files[fi].before.as_str()!=d.text:
+   out.problem="conflicting open snapshots refer to the same file";return false
+ validate(docs,at,out)
+
+reply(use docs *lsp.Docs,id_raw,params str,prepare bool) uses io alloc mem:
+ at=offset(docs,params)
+ if at==none:
+  if prepare: lsp_wire.send_res(id_raw,"null")
+  else: lsp_wire.send_err(id_raw,-32602,"invalid UTF-16 position")
+  return
+ off=at ??NO
+ loc=lsp_def.resolve(&sm,0,off)
+ if loc==none||_readonly(docs,loc ??lsp_def.Location{}):
+  if prepare: lsp_wire.send_res(id_raw,"null")
+  else: lsp_wire.send_err(id_raw,-32803,"position has no editable symbol")
+  return
+ out=Buf{}
+ if prepare:
+  src=entries[current].text
+  start=off;end=off
+  while start>0&&str.is_alnum(src[start-1]): start--
+  while end<src.len&&str.is_alnum(src[end]): end++
+  out.push("{\"range\":");lsp_workspace.push_range(&out,src,&li,start,end)
+  out.push(",\"placeholder\":");json.push_str(&out,src[start..end]);out.push_byte('}')
+ else:
+  nb=Buf{}
+  raw=json.obj_get(params,"newName") ??""
+  p=json.parser(raw)
+  if !p.parse_str(&nb) {lsp_wire.send_err(id_raw,-32602,"missing newName");return}
+  edits=refactor.Plan{}
+  if !build_plan(docs,off,nb.as_str(),&edits) {lsp_wire.send_err(id_raw,-32803,edits.problem);return}
+  workspace(&edits,&entries,&out)
+ lsp_wire.send_res(id_raw,out.as_str())

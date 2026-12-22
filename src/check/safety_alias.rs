@@ -109,12 +109,13 @@ impl Checker<'_> {
 pub(super) enum Access { Shared, Exclusive, Transfer }
 
 #[derive(Default)]
-struct Operand {
-    borrows: Vec<PlaceBorrow>,
+pub(super) struct Operand {
+    pub(super) borrows: Vec<PlaceBorrow>,
     mutations: Vec<PlaceBorrow>,
     reads: Vec<PlaceKey>,
     arenas: Vec<PlaceKey>,
     arena_slot: bool,
+    pub(super) call_global: bool,
 }
 
 // Matching '#descriptor' keys already have exact index paths. Different
@@ -127,7 +128,7 @@ impl Operand {
     fn conflicts(&self, root: &str, path: &str, access: Access) -> bool {
         // Two moves of the same local are already diagnosed as E123.
         self.borrows.iter().any(|(r, _, p, k)|
-            (*k != access || access == Access::Exclusive) && root == r && alias_overlap(path, p))
+            (*k != access || access == Access::Exclusive) && super::safety::globals::root_matches(root, r) && alias_overlap(path, p))
     }
 }
 
@@ -145,7 +146,7 @@ impl Checker<'_> {
             _ => None,
         };
         for o in self.expr_owners(arena, base, sum, sc, st).0 {
-            out.push((format!("#{o}"), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable.into()));
+            out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable.into()));
         }
     }
 
@@ -381,10 +382,10 @@ impl Checker<'_> {
         if !self.independent_receiver(arena, r, sc, st) { self.collect_ptr_borrows(arena, r, sc, st, &mut bs); }
         if out.len() == before && bs.is_empty() { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
         let shared = rm && !bs.is_empty() && self.shared_backing(arena, sum, r);
-        for o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), (rm && !shared).into())); }
+        for o in bs { out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), (rm && !shared).into())); }
         let mut gs = FxSet::default();
         self.expr_globals(arena, r, sc, st, &mut gs);
-        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), rm.into())); }
+        for g in gs { let (k, n) = self.glob_alias_entry(g); out.push((k, n, String::new(), rm.into())); }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,13 +399,13 @@ impl Checker<'_> {
             self.push_keys(arena, id, true, sc, st, &mut arg.borrows);
             for &o in owners {
                 let exclusive = o == v || !st.inherited.contains(&(v, o));
-                arg.borrows.push((format!("#{o}"), sc.name_of(o).into(), String::new(), exclusive.into()));
+                arg.borrows.push((super::safety::globals::owner_key(o), sc.name_of(o).into(), String::new(), exclusive.into()));
             }
         } else if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
         else { self.push_typed_borrows((arena, sum, st), sc, (id, dest), mutable, &mut arg.borrows); }
         arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {
-            arg.arenas.push((format!("#{o}"), sc.name_of(o).to_string(), String::new()));
+            arg.arenas.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new()));
         }
         arg
     }
@@ -414,11 +415,11 @@ impl Checker<'_> {
         let mut groups = Vec::new();
         for (i, e) in elems.enumerate() {
             if literal(ctx.0, e) { continue; }
-            let dest = match ctx.0.get_expr(id).0 {
-                Expr::StructLit { fields, .. } => self.array_field_dest(ctx.0, id, i, &fields[i]),
-                _ => NO_TY,
+            let (dest, mdest) = match ctx.0.get_expr(id).0 {
+                Expr::StructLit { fields, .. } => (self.array_field_dest(ctx.0, id, i, &fields[i]), self.struct_field_type(id, i, &fields[i])),
+                _ => (NO_TY, NO_TY),
             };
-            groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, dest), false, false, false));
+            groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, mdest), false, false, false));
         }
         self.report_aliasing(id, &groups, None, sc, span);
     }
@@ -430,19 +431,17 @@ impl Checker<'_> {
         let recv = match res {
             Some(ExprRes::MethodCall { recv, func }) => Some((*recv, sum.mutates_receiver(*func), !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
             Some(ExprRes::IfaceCall { recv, .. }) => Some((*recv, true, false)),
-            _ => None,
+            _ => self.is_ty(callee, |t| matches!(t, Ty::Closure { .. })).then_some((callee, true, false)),
         };
         let implicit = self.implicit_borrow(res, sum, sc);
-        let n = args.len() + usize::from(recv.is_some() || implicit.is_some());
+        let call_mg = self.call_mut_globals(callee, args, res, sum);
+        let n = args.len() + usize::from(recv.is_some() || implicit.is_some()) + usize::from(call_mg != 0);
         if n < 2 || (n == 2 && args.iter().any(|a| literal(arena, a.value))) { return; }
         let mut groups = Vec::with_capacity(n);
         let known = matches!(res, Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. }))
             || matches!(res, None | Some(ExprRes::Local(_))) && self.known_fn(callee, args.len()).is_some();
-        if let Some((r, rm, slot)) = recv {
-            groups.push(self.alias_operand(ctx, sc, (r, NO_TY), rm, true, slot, known));
-        } else if let Some((place, arena_slot)) = implicit {
-            groups.push(Operand { borrows: vec![place], arena_slot, ..Operand::default() });
-        }
+        if let Some((r, rm, slot)) = recv { groups.push(self.alias_operand(ctx, sc, (r, NO_TY), rm, true, slot, known)); }
+        else if let Some((place, arena_slot)) = implicit { groups.push(Operand { borrows: vec![place], arena_slot, ..Operand::default() }); }
         let order = self.call_arg_order.get(&id);
         for (ai, a) in args.iter().enumerate() {
             // Preserve positions for named argument and receiver checks.
@@ -456,6 +455,7 @@ impl Checker<'_> {
             let exclusive = self.call_arg_is_mut(callee, res, pi) || moved;
             groups.push(self.alias_operand(ctx, sc, (a.value, pt), exclusive, false, aslot, known));
         }
+        if call_mg != 0 { groups.push(self.global_operand(call_mg)); }
         self.report_aliasing(id, &groups, Some(ctx), sc, span);
     }
 
@@ -474,10 +474,10 @@ impl Checker<'_> {
                 if hit.is_none() && !b.arena_slot {
                     hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name));
                 }
-                if hit.is_none() {
+                if hit.is_none() && !a.call_global {
                     hit = b.mutations.iter().find_map(|(r, name, p, _)| {
                         let borrowed = a.conflicts(r, p, Access::Exclusive) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
-                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| root == r && alias_overlap(path, p))).then_some(name)
+                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| super::safety::globals::root_matches(root, r) && alias_overlap(path, p))).then_some(name)
                     });
                 }
                 if let Some(dn) = hit {

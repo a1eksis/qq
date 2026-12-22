@@ -1,0 +1,496 @@
+/// Mutable global borrow tracking and interprocedural global-mutation summaries.
+import ast.*; import safety_state.*; import safety_util.*; import tys.*
+
+// Distinct from SLICE_PARAM (1<<61), ROW_TABLE (1<<60), RK_TAG_GLOB (1<<62), RK_TAG_SELF (1<<63).
+GLOBAL_OWNER = 1 << 59
+GLOBAL_ANY = GLOBAL_OWNER | ((1 << 59) - 1)
+GLOB_ANY_BIT = 1 << 63
+RK_GLOB_ANY = (1 << 62) | ((1 << 59) - 1)
+
+global_owner(gid uint) uint: if gid < 63: GLOBAL_OWNER | gid else: GLOBAL_ANY
+is_global_owner(v uint) bool: (v >> 59) == 1
+global_bit(gid uint) uint: if gid < 63: 1 << gid else: GLOB_ANY_BIT
+
+owner_rk(v uint) uint:
+ if !is_global_owner(v): return v
+ if v == GLOBAL_ANY: RK_GLOB_ANY else: (1 << 62) | (v & (~GLOBAL_OWNER))
+
+glob_rk(gid uint) uint:
+ if gid >= 63 || gid == NO: RK_GLOB_ANY else: (1 << 62) | gid
+
+rk_matches(a, b uint) bool:
+ if a == b: return true
+ ga = (a & (1 << 62)) != 0; gb = (b & (1 << 62)) != 0
+ ga && gb && (a == RK_GLOB_ANY || b == RK_GLOB_ANY)
+
+rk_glob_name(sm const *Sema, rk uint) str:
+ gid = rk & (~(1 << 62))
+ if rk == RK_GLOB_ANY || gid >= sm.globals.len: "global state" else: sm.globals[gid].name
+
+push_global_owners(mask uint, out *Vec<uint>) uses alloc:
+ m = mask
+ if (m & GLOB_ANY_BIT) != 0 { push_u_uniq(out, GLOBAL_ANY); m &= ~GLOB_ANY_BIT }
+ while m != 0 { push_u_uniq(out, global_owner(ctz(m))); m &= m - 1 }
+
+struct GlobSum:
+ fn_mut, fn_ret, fn_out_d, fn_out_g, iface_mut, iface_ret Vec<uint>
+ fnptr_mut, fnptr_ret map.U64Map
+
+glob_sum_new() GlobSum uses alloc mem: GlobSum{fnptr_mut=map.u64_new() fnptr_ret=map.u64_new()}
+
+GlobSum.clear():
+ fn_mut.clear(); fn_ret.clear(); fn_out_d.clear(); fn_out_g.clear(); iface_mut.clear(); iface_ret.clear()
+ fnptr_mut.clear(); fnptr_ret.clear()
+
+GlobSum.copy_from(src const *GlobSum, ntys uint) uses alloc mem:
+ clear()
+ fn_mut.extend_slice(src.fn_mut[..]); fn_ret.extend_slice(src.fn_ret[..])
+ fn_out_d.extend_slice(src.fn_out_d[..]); fn_out_g.extend_slice(src.fn_out_g[..])
+ iface_mut.extend_slice(src.iface_mut[..]); iface_ret.extend_slice(src.iface_ret[..])
+ for ti..ntys:
+  if v = src.fnptr_mut.get(ti): fnptr_mut.set(ti, v)
+  if v = src.fnptr_ret.get(ti): fnptr_ret.set(ti, v)
+
+GlobSum.fn_mut_mask(f uint) uint: if f < fn_mut.len: fn_mut[f] else: 0
+GlobSum.fn_ret_mask(f uint) uint: if f < fn_ret.len: fn_ret[f] else: 0
+GlobSum.fn_out_mask(f uint) (uint, uint): if f < fn_out_d.len: (fn_out_d[f], fn_out_g[f]) else: (0, 0)
+GlobSum.iface_mut_mask(sm const *Sema, iid, mi uint) uint:
+ idx = sm.ifaces[iid].im_s + mi
+ if idx < iface_mut.len: iface_mut[idx] else: 0
+GlobSum.iface_ret_mask(sm const *Sema, iid, mi uint) uint:
+ idx = sm.ifaces[iid].im_s + mi
+ if idx < iface_ret.len: iface_ret[idx] else: 0
+GlobSum.fnptr_mut_mask(ty uint) uint: fnptr_mut.get(ty) ?? 0
+GlobSum.fnptr_ret_mask(ty uint) uint: fnptr_ret.get(ty) ?? 0
+
+struct _Walk:
+ sm *Sema; sum const *safety_sum.SafetySum; gs const *GlobSum
+ loc Vec<uint>; par_n uint
+ esc_ret bool
+ mut_g, ret_g, out_d, out_g uint
+
+_add_loc(w *_Walk, lid, g uint):
+ if g != 0 && lid < w.loc.len: w.loc[lid] |= g
+
+_note_drop_ty(w *_Walk, ty uint) uses alloc mem:
+ if ty == NO || ty == T_ERR || !w.sum.is_owning_ty(w.sm, ty): return
+ cf = drop_plan.known_close_fn(w.sm, ty)
+ if cf != NO: w.mut_g |= w.gs.fn_mut_mask(cf)
+
+_bind_arm(w *_Walk, a_idx, g uint):
+ if g == 0: return
+ sm = w.sm; ar = &sm.ctx.arms[a_idx]
+ for j..ar.p_n:
+  pi = &sm.pinfo[ar.p_s + j]
+  for bi..pi.b_n: _add_loc(w, sm.pbinds[pi.b_s + bi].var_id, g)
+
+_expr_val(w *_Walk, id uint) uint:
+ sm = w.sm; ctx = sm.ctx; cur = id; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]; rk = ei.rk
+  if rk == RK_GLOBAL: return global_bit(ei.r1)
+  ex = &ctx.exprs[cur]; k = ex.kind
+  if k == EK_IDENT && rk == RK_LOCAL: return if ei.r1 < w.loc.len: w.loc[ei.r1] else: 0
+  if k in EK_ADDROF, EK_DEREF, EK_FIELD, EK_INDEX, EK_SLICE, EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return 0
+  d++
+ 0
+
+_write_target(w *_Walk, target_in uint, is_set bool, vg uint):
+ sm = w.sm; ctx = sm.ctx; target = target_in
+ if is_set && ctx.exprs[target].kind == EK_IDENT && is_local_expr(sm, target):
+  _add_loc(w, sm.einfo[target].r1, vg); return
+ derefed = false; d = 0
+ while target != NO && target < ctx.exprs.len && d < 32:
+  ei = &sm.einfo[target]; rk = ei.rk
+  if rk == RK_GLOBAL { w.mut_g |= global_bit(ei.r1); return }
+  if rk == RK_SELF_FIELD { if vg != 0 { w.out_d |= 1; w.out_g |= vg }; return }
+  if rk == RK_LOCAL:
+   v = ei.r1; ty = ei.ty
+   is_ref = ty != NO && (sm.tys[ty].kind in K_PTR, K_SLICE, K_BYTES)
+   if derefed || (!is_set && is_ref):
+    if v < w.loc.len: w.mut_g |= w.loc[v]
+    if vg != 0 && v < w.par_n { s = if v < 62: v + 1 else: 63; w.out_d |= 1 << s; w.out_g |= vg }
+   else: _add_loc(w, v, vg)
+   return
+  ex = &ctx.exprs[target]; k = ex.kind
+  if k == EK_DEREF { derefed = true; target = ex.a }
+  elif k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { derefed = true }; target = ex.a }
+  elif k == EK_INDEX:
+   bt = sm.einfo[ex.a].ty
+   if !is_set || (bt != NO && ((sm.tys[bt].kind in K_PTR, K_SLICE, K_BYTES) || sm.vec_buf_elem(bt) != NO)): derefed = true
+   target = ex.a
+  elif k == EK_CAST: target = ex.b
+  elif k in EK_ADDROF, EK_TRY: target = ex.a
+  else { w.mut_g |= _expr_val(w, target); return }
+  d++
+
+_propagate_out(w *_Walk, arg, g uint):
+ if g == 0: return
+ sm = w.sm; p = peel_casts(sm.ctx, arg)
+ if sm.ctx.exprs[p].kind == EK_ADDROF: p = sm.ctx.exprs[p].a
+ else: p = arg
+ ei = &sm.einfo[p]
+ if ei.rk == RK_LOCAL:
+  v = ei.r1; _add_loc(w, v, g)
+  if v < w.par_n { s = if v < 62: v + 1 else: 63; w.out_d |= 1 << s; w.out_g |= g }
+ elif ei.rk == RK_SELF_FIELD { w.out_d |= 1; w.out_g |= g }
+
+_mut_ptr_args(w *_Walk, ed, n uint, ags const []uint) uint uses alloc:
+ sm = w.sm; all = 0
+ for ai..n:
+  g = ags[ai]; all |= g
+  at = sm.einfo[sm.ctx.cargs[ed + ai].val].ty
+  if at != NO && contains_mut_ptr0(sm, at): w.mut_g |= g
+ all
+
+_direct_call(w *_Walk, id, fid, rv, rg, ed, n uint, ags const []uint) uint:
+ sm = w.sm; sum = w.sum
+ w.mut_g |= w.gs.fn_mut_mask(fid)
+ dm, gm = w.gs.fn_out_mask(fid)
+ fm = sum.ret_b[fid] | sum.ret_a[fid]
+ ret = w.gs.fn_ret_mask(fid)
+ if rv != NO:
+  if sum.mut_self[fid] != 0 || sum.closes_slot(fid, 0): w.mut_g |= rg
+  if (fm & 1) != 0: ret |= rg
+  if gm != 0 && (dm & 1) != 0: _propagate_out(w, rv, gm)
+ for ai..n:
+  pi = arg_to_param(sm, id, ai); slot = pi + 1; ag = ags[ai]
+  av = sm.ctx.cargs[ed + ai].val
+  if sum.mutates_slot(fid, slot) || sum.closes_slot(fid, slot): w.mut_g |= ag
+  if pi < 63 && (fm & (1 << slot)) != 0: ret |= ag
+  if gm != 0 && pi < 63 && (dm & (1 << slot)) != 0: _propagate_out(w, av, gm)
+  if ag != 0:
+   if rv != NO && sum.stores_into(fid, 0, slot): _propagate_out(w, rv, ag)
+   for di..n:
+    if di == ai: continue
+    pd = arg_to_param(sm, id, di)
+    if sum.stores_into(fid, pd + 1, slot): _propagate_out(w, sm.ctx.cargs[ed + di].val, ag)
+ ret
+
+_call(w *_Walk, id uint) uint uses alloc mem:
+ sm = w.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ea = ex.a; ed = ex.d; n = ex.ival
+ use ags = vec.with_cap<uint>(n)
+ for ai..n: ags.push(_expr(w, ctx.cargs[ed + ai].val))
+ ei = &sm.einfo[id]; cei = &sm.einfo[ea]; rk = cei.rk
+ if ei.rk == RK_PUSH_FSTR:
+  w.mut_g |= w.gs.fn_mut_mask(ei.r2)
+  if ei.r3 != NO: w.mut_g |= w.gs.fn_mut_mask(ei.r3)
+  if rk == RK_METHOD && cei.r2 == 0: w.mut_g |= _expr(w, ctx.exprs[ea].a)
+  return 0
+ known = if rk in RK_NONE, RK_LOCAL, RK_FIELD: closure.exact_callee(sm, ea, n) else: NO
+ if known != NO: return _direct_call(w, id, known, NO, 0, ed, n, ags[..])
+ if rk == RK_METHOD:
+  rv = if cei.r2 == 1: NO else: ctx.exprs[ea].a
+  rg = if rv != NO: _expr(w, rv) else: 0
+  return _direct_call(w, id, cei.r1, rv, rg, ed, n, ags[..])
+ if rk == RK_FN: return _direct_call(w, id, cei.r1, NO, 0, ed, n, ags[..])
+ if rk == RK_IFACE_CALL:
+  rg = _expr(w, ctx.exprs[ea].a)
+  w.mut_g |= w.gs.iface_mut_mask(sm, cei.r1, cei.r2) | rg
+  return w.gs.iface_ret_mask(sm, cei.r1, cei.r2) | rg | _mut_ptr_args(w, ed, n, ags[..])
+ if rk == RK_EXTERN:
+  if (sm.externs[cei.r1].eff & EFF_STATE) != 0: w.mut_g |= GLOB_ANY_BIT
+  _ = _mut_ptr_args(w, ed, n, ags[..]); return 0
+ if rk == RK_BUILTIN:
+  b = cei.r1
+  if b == BI_DROP_VAL && cei.r2 != NO:
+   w.mut_g |= w.gs.fn_mut_mask(cei.r2) | (if n > 0: ags[0] else: 0); return 0
+  if b in BI_FREE, BI_REALLOC, BI_SHA256_BLOCK, BI_STORE, BI_MEMZERO, BI_MEMCPY { if n > 0: w.mut_g |= ags[0]; return 0 }
+  if b == BI_LOAD || b == BI_CAST: return if n > 0: ags[0] else: 0
+  return 0
+ if rk == RK_ENUM_VAL { acc = 0; for g in ags { acc |= g }; return acc }
+ cg = _expr(w, ea); ct = cei.ty
+ if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
+  w.mut_g |= w.gs.fnptr_mut_mask(ct) | cg
+  return w.gs.fnptr_ret_mask(ct) | cg | _mut_ptr_args(w, ed, n, ags[..])
+ 0
+
+_if_flow(w *_Walk, id uint, tail bool) uint uses alloc mem:
+ sm = w.sm; d = &sm.ctx.ifs[id]
+ cg = _expr(w, d.cond)
+ if d.has_bind && id < sm.if_var.len: _add_loc(w, sm.if_var[id], cg)
+ g = _stmts(w, d.th_s, d.th_n, tail)
+ for i..d.el_n:
+  eid = d.el_s + i; el = &sm.ctx.elifs[eid]
+  eg = _expr(w, el.cond)
+  if el.has_bind && eid < sm.elif_var.len: _add_loc(w, sm.elif_var[eid], eg)
+  g |= _stmts(w, el.b_s, el.b_n, tail)
+ g | _stmts(w, d.eb_s, d.eb_n, tail)
+
+_expr(w *_Walk, id uint) uint uses alloc mem:
+ if id == NO || id >= w.sm.ctx.exprs.len: return 0
+ sm = w.sm; ctx = sm.ctx; ei = &sm.einfo[id]
+ if ei.rk == RK_GLOBAL: return global_bit(ei.r1)
+ ex = &ctx.exprs[id]; k = ex.kind
+ if k <= EK_NONE: return 0
+ if k == EK_IDENT: return if ei.rk == RK_LOCAL && ei.r1 < w.loc.len: w.loc[ei.r1] else: 0
+ if k in EK_ADDROF, EK_DEREF, EK_TRY, EK_FIELD: return _expr(w, ex.a)
+ if k == EK_CAST: return _expr(w, ex.b)
+ if k == EK_INDEX { b = _expr(w, ex.a); _ = _expr(w, ex.b); return b }
+ if k == EK_SLICE { b = _expr(w, ex.a); _ = _expr(w, ex.b); _ = _expr(w, ex.c); return b }
+ if k == EK_UNARY { _ = _expr(w, ex.b); return 0 }
+ if k == EK_BINARY { l = _expr(w, ex.b); r = _expr(w, ex.c); return if ex.a == BO_ADD || ex.a == BO_SUB: l | r else: 0 }
+ if k == EK_COALESCE: return _expr(w, ex.a) | _expr(w, ex.b)
+ if k == EK_IN { _ = _expr(w, ex.a); for i..ex.c { _ = _expr(w, ctx.ids[ex.b + i]) }; return 0 }
+ if k == EK_CHAINED { for i..ex.b { _ = _expr(w, ctx.ids[ex.a + i]) }; return 0 }
+ if k == EK_FSTR { for i..ex.c { _ = _expr(w, ctx.ids[ex.a + i]) }; return 0 }
+ if k == EK_ARRAY { acc = 0; for i..ex.b { acc |= _expr(w, ctx.ids[ex.a + i]) }; return acc }
+ if k == EK_STRUCT { acc = 0; for i..ex.c { acc |= _expr(w, ctx.lfields[ex.b + i].val) }; return acc }
+ if k == EK_IF: return _if_flow(w, ex.a, false)
+ if k == EK_MATCH:
+  sg = _expr(w, ex.a); acc = 0
+  for i..ex.c { ai = ex.b + i; _bind_arm(w, ai, sg); acc |= _stmts(w, ctx.arms[ai].b_s, ctx.arms[ai].b_n, false) }
+  return acc
+ if k == EK_CATCH:
+  acc = _expr(w, ex.a)
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; acc |= _stmts(w, ca.b_s, ca.b_n, false) }
+  return acc
+ if k == EK_TRUST: return _stmts(w, ex.a, ex.b, false)
+ if k == EK_LAMBDA && ei.rk == RK_CLOSURE:
+  acc = 0
+  for ci..ei.r4:
+   cp = sm.caps[ei.r3 + ci]
+   if !cp.is_self && cp.outer_cap == NO && cp.outer_lid < w.loc.len: acc |= w.loc[cp.outer_lid]
+  return acc
+ if k == EK_CALL: return _call(w, id)
+ 0
+
+_stmts(w *_Walk, s, n uint, tail bool) uint uses alloc mem:
+ sm = w.sm; ctx = sm.ctx; last = 0
+ for i..n:
+  is_t = tail && i + 1 == n; sid = ctx.ids[s + i]; st = &ctx.stmts[sid]; k = st.kind; si = &sm.sinfo[sid]
+  if k == EK_NONE: last = 0
+  elif k == SK_EXPR { g = _expr(w, st.a); if is_t && w.esc_ret { w.ret_g |= g }; last = g }
+  elif k == SK_DECL:
+   g = if st.b != NO: _expr(w, st.b) else: 0
+   if st.s != "_": _add_loc(w, si.var_id, g)
+   _note_drop_ty(w, si.var_ty); last = 0
+  elif k == SK_USE:
+   g = _expr(w, st.a)
+   if st.s != "_": _add_loc(w, si.var_id, g)
+   if si.extra != NO:
+    w.mut_g |= w.gs.fn_mut_mask(si.extra)
+    if sm.is_ptr(sm.einfo[st.a].ty): w.mut_g |= g
+   last = 0
+  elif k == SK_WITH { _ = _expr(w, st.a); last = 0 }
+  elif k == SK_UNPACK:
+   g = _expr(w, st.c)
+   if si.var_id != NO: for j..si.extra { _add_loc(w, sm.tids[si.var_id + j], g) }
+   last = 0
+  elif k == SK_ASSIGN:
+   vg = _expr(w, st.c); _ = _expr(w, st.a)
+   _write_target(w, st.a, st.b == AO_SET, vg)
+   if si.is_new: _note_drop_ty(w, si.var_ty)
+   last = 0
+  elif k == SK_INCDEC { _ = _expr(w, st.a); _write_target(w, st.a, false, 0); last = 0 }
+  elif k == SK_RETURN { if st.a != NO { g = _expr(w, st.a); if w.esc_ret { w.ret_g |= g } }; last = 0 }
+  elif k == SK_GUARD { _ = _expr(w, st.a); if st.b == GK_RETURN && st.c != NO { g = _expr(w, st.c); if w.esc_ret { w.ret_g |= g } }; last = 0 }
+  elif k == SK_IF: last = _if_flow(w, st.a, is_t)
+  elif k == SK_MATCH:
+   sg = _expr(w, st.a); acc = 0
+   for j..st.c { ai = st.b + j; _bind_arm(w, ai, sg); acc |= _stmts(w, ctx.arms[ai].b_s, ctx.arms[ai].b_n, is_t) }
+   last = acc
+  elif k == SK_WHILE:
+   for _p..2 { cg = _expr(w, st.a); if st.flag { _add_loc(w, si.var_id, cg) }; _ = _stmts(w, st.b, st.c, false) }
+   last = 0
+  elif k == SK_FOR_RANGE:
+   _ = _expr(w, st.a); _ = _expr(w, st.b)
+   for _p..2 { if st.filter != NO { _ = _expr(w, st.filter) }; _ = _stmts(w, st.c, st.d, false) }
+   last = 0
+  elif k == SK_FOR_ITER:
+   ig = _expr(w, st.a); _add_loc(w, si.var_id, ig)
+   for _p..2 { if st.b != NO { _ = _expr(w, st.b) }; _ = _stmts(w, st.c, st.d, false) }
+   last = 0
+  elif k == SK_DEFER { _ = _stmts(w, st.a, st.b, false); last = 0 }
+  elif k == SK_TRUST: last = _stmts(w, st.a, st.b, is_t)
+  else: last = 0
+ last
+
+_refresh_indirect(sm *Sema, fpc const *safety_arena.FnPtrCache, gs *GlobSum) uses alloc mem:
+ gs.iface_mut.reset_zeros(sm.imethods.len); gs.iface_ret.reset_zeros(sm.imethods.len)
+ if sm.ifaces.len > 0:
+  use icnt = vec.zeros<uint>(sm.ifaces.len)
+  for imp in sm.iimpls:
+   icnt[imp.iid]++; ms = sm.ifaces[imp.iid].im_s
+   for mi..imp.fids_n:
+    f = sm.tids[imp.fids_s + mi]
+    gs.iface_mut[ms + mi] |= gs.fn_mut[f]; gs.iface_ret[ms + mi] |= gs.fn_ret[f]
+  use tmp = vec.new<uint>()
+  for iid..sm.ifaces.len:
+   ms = sm.ifaces[iid].im_s
+   for sid..sm.structs.len:
+    if sm.iimpl_map.has((iid << 32) | sid): continue
+    if safety_arena.struct_impls_iface(sm, sid, iid, &tmp):
+     icnt[iid]++
+     for mi..tmp.len { f = tmp[mi]; gs.iface_mut[ms + mi] |= gs.fn_mut[f]; gs.iface_ret[ms + mi] |= gs.fn_ret[f] }
+  for iid..sm.ifaces.len:
+   if icnt[iid] == 0:
+    ii = sm.ifaces[iid]
+    for mi..ii.im_n:
+     m = sm.imethods[ii.im_s + mi]
+     if (m.eff & (EFF_STATE | EFF_MEM)) != 0:
+      gs.iface_mut[ii.im_s + mi] = GLOB_ANY_BIT
+      if is_escape_ty0(sm, m.ret): gs.iface_ret[ii.im_s + mi] = GLOB_ANY_BIT
+ gs.fnptr_mut.clear(); gs.fnptr_ret.clear()
+ for idx..fpc.fp_tys.len:
+  ti = fpc.fp_tys[idx]; t = &sm.tys[ti]; is_cl = t.kind == K_CLOSURE; rt = if is_cl: clos_ret(*t) else: t.c
+  mm = 0; rm = 0; any = false
+  for k..fpc.taken.len:
+   fid = fpc.taken[k]; s = &sm.fns[fid]
+   if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b: continue
+   ok = true
+   for pi..t.b:
+    pt = sm.fparams[s.par_s + pi].ty; slot = sm.tids[t.a + pi]
+    if pt != slot && (is_cl || !closure.fn_param_accepts(sm, pt, slot)) { ok = false; break }
+   if ok { mm |= gs.fn_mut[fid]; rm |= gs.fn_ret[fid]; any = true }
+  if is_cl:
+   for k..fpc.clos.len:
+    fid = fpc.clos[k]; s = &sm.fns[fid]
+    if s.fallible || s.err_n > 0 || s.recv != NO || s.ret != rt || s.par_n != t.b + 1: continue
+    ok = true
+    for pi..t.b { if sm.fparams[s.par_s + 1 + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
+    if ok { mm |= gs.fn_mut[fid]; rm |= gs.fn_ret[fid]; any = true }
+  if !any && (!is_cl || (clos_eff(*t) & (EFF_STATE | EFF_MEM)) != 0):
+   mm = GLOB_ANY_BIT; if is_escape_ty0(sm, rt): rm = GLOB_ANY_BIT
+  if mm != 0: gs.fnptr_mut.set(ti, mm)
+  if rm != 0: gs.fnptr_ret.set(ti, rm)
+
+eval_one(sm *Sema, sum const *safety_sum.SafetySum, gs const *GlobSum, fi uint, esc_ret bool, loc *Vec<uint>) (uint, uint, uint, uint) uses alloc mem:
+ hi = drop_plan.helper_idx(sm, fi)
+ if hi != NO:
+  cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; m = 0
+  for j..cn { c = sm.drops.h_cp[cs + j]; if c < gs.fn_mut.len: m |= gs.fn_mut[c] }
+  return (m, 0, 0, 0)
+ f = &sm.fns[fi]
+ if f.body_n == 0: return (0, 0, 0, 0)
+ loc.reset_zeros(f.nlocals)
+ w = _Walk{=sm sum gs loc=vec.new<uint>() par_n=f.par_n esc_ret=esc_ret}
+ trust { memcpy(&w.loc as *byte, loc as const *byte, Vec<uint>.size); memzero(loc as *byte, Vec<uint>.size) }
+ _ = _stmts(&w, f.body_s, f.body_n, true)
+ trust { memcpy(loc as *byte, &w.loc as const *byte, Vec<uint>.size); memzero(&w.loc as *byte, Vec<uint>.size) }
+ (w.mut_g, if esc_ret: w.ret_g else: 0, w.out_d, w.out_g)
+
+compute(sm *Sema, sum *safety_sum.SafetySum, esc_ret const *Vec<byte>, fpc const *safety_arena.FnPtrCache) uses alloc mem:
+ sum.globals.clear()
+ if sm.globals.len == 0: return
+ nf = sm.fns.len
+ use gs = glob_sum_new()
+ gs.fn_mut.reset_zeros(nf); gs.fn_ret.reset_zeros(nf)
+ gs.fn_out_d.reset_zeros(nf); gs.fn_out_g.reset_zeros(nf)
+ use loc = vec.with_cap<uint>(64)
+ conv = false
+ for _it..32:
+  _refresh_indirect(sm, fpc, &gs)
+  ch = false
+  for fi..nf:
+   mg, rg, od, og = eval_one(sm, sum, &gs, fi, esc_ret[fi] != 0, &loc)
+   if mg != gs.fn_mut[fi] || rg != gs.fn_ret[fi] || od != gs.fn_out_d[fi] || og != gs.fn_out_g[fi]:
+    gs.fn_mut[fi] = mg; gs.fn_ret[fi] = rg; gs.fn_out_d[fi] = od; gs.fn_out_g[fi] = og; ch = true
+  if !ch { conv = true; break }
+ if !conv:
+  for fi..nf:
+   gs.fn_mut[fi] = GLOB_ANY_BIT
+   if esc_ret[fi] != 0: gs.fn_ret[fi] = GLOB_ANY_BIT
+ _refresh_indirect(sm, fpc, &gs)
+ sum.globals.copy_from(&gs, sm.tys.len)
+
+global_root(sm *Sema, id uint) uint:
+ cur = id
+ for _..32:
+  if cur == NO || cur >= sm.ctx.exprs.len: return NO
+  ei = &sm.einfo[cur]
+  if ei.rk == RK_GLOBAL: return ei.r1
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k in EK_FIELD, EK_INDEX, EK_SLICE, EK_DEREF, EK_ADDROF, EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return NO
+ NO
+
+invalidate_globals(sc *SCtx, st *State, mask, skip, key, fi, ln, col uint) uses alloc mem io:
+ if mask == 0: return
+ use owners = vec.new<uint>()
+ if (mask & GLOB_ANY_BIT) != 0:
+  for e in st.borrows: if is_global_owner(e.own): push_u_uniq(&owners, e.own)
+  for e in st.arena: if is_global_owner(e.own): push_u_uniq(&owners, e.own)
+  for r in sc.idx_own: if is_global_owner(r.root): push_u_uniq(&owners, r.root)
+  for r in sc.iter_own: if is_global_owner(r.root): push_u_uniq(&owners, r.root)
+  push_u_uniq(&owners, GLOBAL_ANY)
+ else:
+  m = mask
+  while m != 0 { owners.push(global_owner(ctz(m))); m &= m - 1 }
+  owners.push(GLOBAL_ANY)
+ for o in owners:
+  invalidate_owner(sc, st, o, skip, key, fi, ln, col)
+  if st.arena.len > 0: invalidate_arena_owner(st, o, fi, ln, col, skip)
+
+sync_glob_alias(vid uint, st *State) uses alloc:
+ if vid >= st.flags.len || (st.flags[vid] & FL_EDGED) == 0: return
+ n = st.borrows.len
+ for i..n:
+  e = st.borrows[i]
+  if e.src == vid && is_global_owner(e.own):
+   gid = if e.own == GLOBAL_ANY: NO else: e.own & (~GLOBAL_OWNER)
+   if state_add_edge(&st.glob_alias, vid, gid): st.flags[vid] |= FL_EDGED
+
+_store_out_glob(sc *SCtx, st *State, target uint, own *OwnPair) uses alloc:
+ sm = sc.sm; table = safety_field.store_table(sm, target)
+ rt = local_root_vid(sm, if table == NO: target else: table)
+ if table != NO:
+  use aliases = safety_alias.store_aliases(sc, st, rt, table)
+  for v in aliases { state_add_owners(st, v, own); sync_glob_alias(v, st) }
+ if rt != NO { state_add_owners(st, rt, own); sync_glob_alias(rt, st) }
+ safety_index.store_indirect_owners(sc, st, target, rt, own)
+
+apply_out_globals(sc *SCtx, id, fid, rv, ed, eival uint, st *State) uses alloc:
+ dm, gm = sc.sum.globals.fn_out_mask(fid)
+ if gm == 0 || dm == 0: return
+ use own = own_new(); push_global_owners(gm, &own.b)
+ if rv != NO && (dm & 1) != 0: _store_out_glob(sc, st, rv, &own)
+ sm = sc.sm; ctx = sm.ctx
+ for ai..eival:
+  pi = arg_to_param(sm, id, ai)
+  if pi < 63 && (dm & (1 << (pi + 1))) != 0:
+   av = ctx.cargs[ed + ai].val; pc = peel_casts(ctx, av)
+   pl = if ctx.exprs[pc].kind == EK_ADDROF: ctx.exprs[pc].a else: av
+   _store_out_glob(sc, st, pl, &own)
+
+call_mut_globals(sc *SCtx, id, ea, eival uint) uint:
+ sm = sc.sm
+ if sm.globals.len == 0: return 0
+ ei = &sm.einfo[id]; cei = &sm.einfo[ea]; rk = cei.rk
+ if ei.rk == RK_PUSH_FSTR:
+  return sc.sum.globals.fn_mut_mask(ei.r2) | (if ei.r3 != NO: sc.sum.globals.fn_mut_mask(ei.r3) else: 0)
+ known = if rk in RK_NONE, RK_LOCAL, RK_FIELD: closure.exact_callee(sm, ea, eival) else: NO
+ if known != NO: return sc.sum.globals.fn_mut_mask(known)
+ if rk == RK_FN || rk == RK_METHOD: return sc.sum.globals.fn_mut_mask(cei.r1)
+ if rk == RK_IFACE_CALL: return sc.sum.globals.iface_mut_mask(sm, cei.r1, cei.r2)
+ if rk == RK_EXTERN: return if (sm.externs[cei.r1].eff & EFF_STATE) != 0: GLOB_ANY_BIT else: 0
+ if rk == RK_BUILTIN && cei.r1 == BI_DROP_VAL && cei.r2 != NO: return sc.sum.globals.fn_mut_mask(cei.r2)
+ ct = cei.ty
+ if ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE): return sc.sum.globals.fnptr_mut_mask(ct)
+ 0
+
+push_global_muts(sc *SCtx, grp, mask uint, to_mut bool, call_global bool=false) uses alloc:
+ m = mask
+ if (m & GLOB_ANY_BIT) != 0:
+  pb = PlaceBorrow{grp=grp rk=RK_GLOB_ANY pid=0 is_mut=true call_global=call_global}
+  if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb)
+  m &= ~GLOB_ANY_BIT
+ while m != 0:
+  gid = ctz(m); m &= m - 1
+  pb = PlaceBorrow{grp=grp rk=(1 << 62) | gid pid=0 is_mut=true call_global=call_global}
+  if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb)
+
+check_global_view_escape(sc *SCtx, own const *OwnPair, fi, ln, col uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || sc.sm.globals.len == 0: return
+ sm = sc.sm; bad = false
+ for i..own.b.len:
+  v = own.b[i]
+  if is_global_owner(v) && (v == GLOBAL_ANY || ((v & (~GLOBAL_OWNER)) < sm.globals.len && sc.sum.is_owning_ty(sm, sm.globals[v & (~GLOBAL_OWNER)].ty))) { bad = true; break }
+ if !bad:
+  for i..own.a.len:
+   v = own.a[i]
+   if is_global_owner(v) && (v == GLOBAL_ANY || ((v & (~GLOBAL_OWNER)) < sm.globals.len && sc.sum.is_owning_ty(sm, sm.globals[v & (~GLOBAL_OWNER)].ty))) { bad = true; break }
+ if bad: emit_e122(sc, fi, ln, col, "cannot store a view of mutable owning global into a global variable (may dangle on mutation)")

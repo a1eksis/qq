@@ -201,4 +201,132 @@ forward(dst *str,v str):
               "set(p,b.as_str())\nb.close()\nputs(a.as_str())", "pass"),
     _outparam("read_only", "peek(p *str,s str): _=(*p).len+s.len",
               _BUF + "p=&s\npeek(p,b.as_str())\n" + _READ, "pass"),
+    Case("store_alias_same_global_mut_err", "temporal", "check", "err:E132",
+         """mut total=1
+counter() *uint uses state { &total }
+reset() uint uses state { total=4; 3 }
+main() uses state:
+ *counter()+=reset()
+""", selfhost_strict=True,
+         must_contain=("cannot mutate 'total' while its address is needed for indexing or assignment",)),
+    Case("store_alias_global_vec_mut_err", "temporal", "check", "err:E132",
+         """import std/vec
+mut G=vec.new<uint>()
+slot() *uint uses state { &G[0] }
+bump() uint uses alloc state { G.push(9); 3 }
+main() uses alloc state:
+ G.push(1)
+ *slot()+=bump()
+""", selfhost_strict=True,
+         must_contain=("cannot mutate 'G' while its address is needed for indexing or assignment",)),
+    Case("closure_direct_self_alias_err", "temporal", "check", "err:E132",
+         """import std/vec
+main() uses alloc:
+ use v=vec.new<uint>()
+ v.push(1)
+ f=|s const []uint| { v.push(2); _=s.len }
+ f(v[..])
+""", selfhost_strict=True),
+    Case("closure_iife_self_alias_err", "temporal", "check", "err:E132",
+         """import std/vec
+main() uses alloc:
+ use v=vec.new<uint>()
+ v.push(1)
+ (|s const []uint| { v.push(2); _=s.len })(v[..])
+""", selfhost_strict=True),
+    Case("closure_nested_mut_alias_err", "temporal", "check", "err:E132",
+         """import std/vec
+pair(s const []uint, n uint): _=s.len+n
+main() uses alloc:
+ use v=vec.new<uint>()
+ v.push(1)
+ f=|x uint| { v.push(x); v.len }
+ pair(v[..], f(9))
+""", selfhost_strict=True),
+    Case("glob_transitive_mut_err", "temporal", "check", "err:E130",
+         """import std/str
+mut G = str.buf_new()
+bump() uses alloc state: G.push("!")
+relay() uses alloc state: bump()
+main() uses alloc state:
+ G.push("hi")
+ s = G.as_str()
+ relay()
+ _ = s.len
+""", selfhost_strict=True),
+    Case("glob_call_alias_err", "temporal", "check", "err:E132",
+         """import std/str
+mut G = str.buf_new()
+touch(s str) uses alloc state { G.push("!"); _ = s.len }
+main() uses alloc state:
+ G.push("hi")
+ touch(G.as_str())
+""", selfhost_strict=True),
+    Case("glob_seq_nested_ok", "temporal", "check", "pass",
+         """import std/str
+mut G = str.buf_new()
+bump(x uint) uint uses alloc state { G.push("!"); x + 1 }
+main() uses alloc state:
+ _ = bump(bump(1))
+""", selfhost_strict=True),
+    Case("glob_to_glob_escape_err", "temporal", "check", "err:E122",
+         """import std/str
+mut G1 = str.buf_new()
+mut G2 str = ""
+main() uses alloc state:
+ G1.push("hi")
+ G2 = G1.as_str()
+""", selfhost_strict=True),
+    Case("strmap_key_grow_err", "temporal", "check", "err:E130",
+         """import std/map
+import std/str
+main() uses alloc:
+ use m = map.str_new()
+ use k = str.buf_from("abc")
+ m.set(k.as_str(), 1)
+ k.push("def")
+ _ = m.get("abc")
+""", selfhost_strict=True),
+    Case("strmap_arena_append_ok", "temporal", "check", "pass",
+         """import std/map
+import std/mem
+main() uses alloc:
+ use a = mem.arena_new(256)
+ use m = map.str_new()
+ m.set(a.dup("k1") ?? "", 1)
+ m.set(a.dup("k2") ?? "", 2)
+ _ = m.get("k1")
+""", selfhost_strict=True),
+    Case("strmap_arena_reset_err", "temporal", "check", "err:E130",
+         """import std/map
+import std/mem
+main() uses alloc:
+ use a = mem.arena_new(256)
+ use m = map.str_new()
+ m.set(a.dup("k1") ?? "", 1)
+ a.reset()
+ _ = m.get("k1")
+""", selfhost_strict=True),
+    Case("struct_const_ptr_field_ok", "temporal", "check", "pass",
+         """import std/str
+struct Ctx { buf str.Buf }
+struct Acc { ctx const *Ctx, s str }
+f(ctx *Ctx) uint:
+ a = Acc{=ctx s=ctx.buf.as_str()}
+ a.s.len
+main() uses alloc:
+ use c = Ctx{buf=str.buf_from("hi")}
+ _ = f(&c)
+""", selfhost_strict=True),
+    Case("struct_mut_ptr_field_err", "temporal", "check", "err:E132",
+         """import std/str
+struct Ctx { buf str.Buf }
+struct Acc { ctx *Ctx, s str }
+f(ctx *Ctx) uint:
+ a = Acc{=ctx s=ctx.buf.as_str()}
+ a.s.len
+main() uses alloc:
+ use c = Ctx{buf=str.buf_from("hi")}
+ _ = f(&c)
+""", selfhost_strict=True),
 ])

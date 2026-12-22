@@ -9,9 +9,7 @@ def _reject(name, hint, count, code):
 
 
 CASES = [
-    _reject("records", "cannot compare aggregates", 5, """struct S: x,y uint
-same() bool { a=S{1,2}; b=S{1,2}; a==b }
-fresh() bool: S{1,2}!=S{1,2}
+    _reject("records", "cannot compare aggregates", 3, """struct S: x,y uint
 mixed() bool: S{1,2}==1
 chain(a,b,c S) bool: a<b<c
 """),
@@ -30,11 +28,13 @@ either(a S): _=false || a
 objects(a,b I) bool: a==b
 closures(a,b Fn() uint) bool: a!=b
 """),
-    _reject("containers", "cannot compare aggregates", 5, """arrays() bool: [1,2]==[1,2]
+    _reject("containers", "cannot compare aggregates", 6, """import mem; import cell
 mixed() bool: [1,2]==1
 pair() bool: (1,2)==1
-named(a,b (uint,uint)) bool: a!=b
 member(a,b byte[2]) bool: a in b
+vecs(a,b Vec<uint>) bool uses alloc: a==b
+uninits(a,b mem.Uninit<uint>) bool: a==b
+cells(a,b cell.Cell<uint>) bool: a==b
 """),
     _reject("tagged", "cannot compare aggregates", 3, """enum E:
  A
@@ -76,5 +76,9 @@ main():
  assert(cb==step && (true in false,true))
  opt ?S=S{1,2}
  assert(opt!=none && none!=opt)
+ assert(S{1,2}==S{1,2} && S{1,2}!=S{1,3})
+ assert([1,2]==[1,2] && [1,2]!=[1,3])
+ t1 (uint,uint)=(1,2); t2 (uint,uint)=(1,3)
+ assert(t1==(1,2) && t1!=t2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

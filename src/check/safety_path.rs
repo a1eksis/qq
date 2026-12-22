@@ -39,16 +39,20 @@ impl Checker<'_> {
         self.coercion_dest(id, self.array_param_type(id, callee, res, pi)) == Dest::Read
     }
 
-    // Named field order can differ from the declaration. Plain array literals
-    // sometimes already have slice type but still need the storage escape check.
-    pub(super) fn array_field_type(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
-        if !self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && !matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) { return NO_TY; }
+    // Named field order can differ from the declaration.
+    pub(super) fn struct_field_type(&self, id: ExprId, i: usize, f: &LitField) -> TyId {
         let ty = self.expr_ty[id.0 as usize];
         if ty == NO_TY { return NO_TY; }
         let Ty::Struct(sid) = *self.types.get(ty) else { return NO_TY };
         let si = &self.types.structs[sid.0 as usize];
         let k = f.name.as_ref().and_then(|n| si.field_index(n)).unwrap_or(i);
         si.fields.get(k).map_or(NO_TY, |fd| fd.ty)
+    }
+
+    // Plain array literals sometimes already have slice type but still need the storage escape check.
+    pub(super) fn array_field_type(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
+        if !self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && !matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) { return NO_TY; }
+        self.struct_field_type(id, i, f)
     }
 
     // Recover the declaration only on a diagnostic. Reassignment may change

@@ -329,7 +329,7 @@ impl Checker<'_> {
         self.closure_bounds.bind(src, dst, *effects);
     }
 
-    pub(super) fn resolve_fnptr_hint(&mut self, ctx: (usize, &[String]), pat: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> Option<TyId> {
+    pub(super) fn resolve_fnptr_hint(&mut self, arena: &Arena, ctx: (usize, &[String]), pat: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> Option<TyId> {
         use crate::ast::TypeExpr;
         let (params, ret, effs) = match pat {
             TypeExpr::FnPtr { params, ret } => (params, ret, None),
@@ -337,8 +337,8 @@ impl Checker<'_> {
             _ => return None,
         };
         let mut ps = Vec::with_capacity(params.len());
-        for p in params { ps.push(self.try_subst_hint(ctx, p, subst, span)); }
-        let r = ret.as_ref().map_or(self.types.void, |rt| self.try_subst_hint(ctx, rt, subst, span));
+        for p in params { ps.push(self.try_subst_hint(arena, ctx, p, subst, span)); }
+        let r = ret.as_ref().map_or(self.types.void, |rt| self.try_subst_hint(arena, ctx, rt, subst, span));
         if let Some(es) = effs {
             let mut ef = Effects::EMPTY;
             for e in es { if let Some(b) = Effects::from_name(e) { ef = ef.union(b); } }
@@ -346,30 +346,30 @@ impl Checker<'_> {
         } else { Some(self.types.fn_ptr(ps, r)) }
     }
 
-    fn try_subst_hint(&mut self, ctx: (usize, &[String]), te: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> TyId {
+    fn try_subst_hint(&mut self, arena: &Arena, ctx: (usize, &[String]), te: &crate::ast::TypeExpr, subst: &super::fx::FxMap<String, TyId>, span: Span) -> TyId {
         use crate::ast::TypeExpr;
         let (module, tparams) = ctx;
         match te {
             // A callee's unbound parameter shadows any same-named type in scope.
             TypeExpr::Named(n) if tparams.contains(n) => subst.get(n).copied().unwrap_or(self.types.error),
             TypeExpr::Ptr { is_const, inner } => {
-                let it = self.try_subst_hint(ctx, inner, subst, span);
+                let it = self.try_subst_hint(arena, ctx, inner, subst, span);
                 if it == self.types.error { self.types.error } else { self.types.ptr(*is_const, it) }
             }
             TypeExpr::Slice { is_const, inner: i } => {
-                let it = self.try_subst_hint(ctx, i, subst, span);
+                let it = self.try_subst_hint(arena, ctx, i, subst, span);
                 if it == self.types.error { self.types.error } else { self.types.slice(*is_const, it) }
             }
             TypeExpr::Opt(i) => {
-                let it = self.try_subst_hint(ctx, i, subst, span);
+                let it = self.try_subst_hint(arena, ctx, i, subst, span);
                 if it == self.types.error { self.types.error } else { self.types.opt(it) }
             }
             TypeExpr::Tuple(es) => {
                 let mut ts = Vec::with_capacity(es.len());
-                for e in es { let t = self.try_subst_hint(ctx, e, subst, span); if t == self.types.error { return self.types.error; } ts.push(t); }
+                for e in es { let t = self.try_subst_hint(arena, ctx, e, subst, span); if t == self.types.error { return self.types.error; } ts.push(t); }
                 self.intern_tuple(&ts, span)
             }
-            _ => self.resolve_type_impl(module, te, span, Some(subst), false),
+            _ => self.resolve_type_impl(arena, module, te, span, Some(subst), false),
         }
     }
 }

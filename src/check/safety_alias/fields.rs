@@ -60,8 +60,8 @@ impl Checker<'_> {
     pub(super) fn push_arg_borrows(&self, arena: &Arena, arg: ExprId, is_mut: bool, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
         let is_boxed_iface = self.expr_iface_box.contains_key(&arg) || self.is_ty(arg, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }));
         let eff_mut = is_mut || is_boxed_iface;
-        let push_elem = |e: ExprId, dst: TyId, out: &mut Vec<PlaceBorrow>| {
-            let mutable = eff_mut || self.element_mutable(e, dst);
+        let push_elem = |e: ExprId, dst: TyId, mdst: TyId, out: &mut Vec<PlaceBorrow>| {
+            let mutable = eff_mut || self.element_mutable(e, mdst);
             self.push_typed_borrows((arena, sum, st), sc, (e, dst), mutable, out);
         };
         match arena.get_expr(arg).0 {
@@ -89,13 +89,13 @@ impl Checker<'_> {
                     if shared && self.expr_ty[f.value.0 as usize] == self.types.str_ && self.is_local_expr(f.value) {
                         self.push_arg_borrows(arena, f.value, false, sum, sc, st, out);
                     } else {
-                        push_elem(f.value, self.array_field_dest(arena, arg, i, f), out);
+                        push_elem(f.value, self.array_field_dest(arena, arg, i, f), self.struct_field_type(arg, i, f), out);
                     }
                 }
                 return;
             }
-            Expr::ArrayLit(es) => { for &e in es { push_elem(e, NO_TY, out); } return; }
-            Expr::Call { args, .. } if matches!(self.expr_res.get(&arg), Some(ExprRes::EnumConstruct(..))) => { for a in args { push_elem(a.value, NO_TY, out); } return; }
+            Expr::ArrayLit(es) => { for &e in es { push_elem(e, NO_TY, NO_TY, out); } return; }
+            Expr::Call { args, .. } if matches!(self.expr_res.get(&arg), Some(ExprRes::EnumConstruct(..))) => { for a in args { push_elem(a.value, NO_TY, NO_TY, out); } return; }
             _ => {}
         }
         let t = self.expr_ty[arg.0 as usize];
@@ -104,19 +104,19 @@ impl Checker<'_> {
         if let Expr::Ident(n) = arena.get_expr(arg).0 && self.is_local_expr(arg) && let Some(vid) = sc.lookup(n) {
             out.push((format!("#{vid}"), n.clone(), String::new(), mut_t.into()));
             if let Some(bs) = st.borrows.get(&vid) {
-                for &o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), mut_t.into())); }
+                for &o in bs { out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_t.into())); }
             }
             if let Some(gs) = st.glob_alias.get(&vid) {
-                for &g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), mut_t.into())); }
+                for &g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }
             }
             return;
         }
         for o in self.expr_owners(arena, arg, sum, sc, st).0 {
-            out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new(), mut_t.into()));
+            out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_t.into()));
         }
         let mut gs = FxSet::default();
         self.expr_globals(arena, arg, sc, st, &mut gs);
-        for g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), String::new(), mut_t.into())); }
+        for g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }
     }
 
     // The receiver stays exclusive. Its stored views can only read their backing data.

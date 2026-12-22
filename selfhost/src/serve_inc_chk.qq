@@ -167,11 +167,16 @@ _check_fn_sum(sm *Sema, sum *safety_sum.SafetySum, any_m *Vec<uint>, indirect_cl
   if ok && reb != sum.rebound[fid]: ok = false
   if ok && !_same_store_row(&sum.stores_a, fid, sta[..], san): ok = false
   if ok:
-   merged uint[64]
+   merged uint[64]; aonly uint[64]
    mn = if sn > san: sn else: san
    for k..mn: merged[k] = (if k < sn: st0[k] else: 0) | (if k < san: sta[k] else: 0)
    while mn > 0 && merged[mn - 1] == 0: mn--
    if !_same_store_row(&sum.stores, fid, merged[..], mn): ok = false
+   if ok:
+    an = san
+    for k..san: aonly[k] = sta[k] & ~(if k < sn: st0[k] else: 0)
+    while an > 0 && aonly[an - 1] == 0: an--
+    if !_same_store_row(&sum.stores_only_a, fid, aonly[..], an): ok = false
  if !ok: return false
  // Verify must_closes_arg and scalar_receiver (mut_self).
  mc_res = 0
@@ -183,7 +188,13 @@ _check_fn_sum(sm *Sema, sum *safety_sum.SafetySum, any_m *Vec<uint>, indirect_cl
  ms = 0 as byte
  if sm.fns[fid].recv != NO && (sum.mut_param[fid] & 1) != 0:
   ms = if safety_cursor.scalar(sm, sum, fid): safety_sum.SCALAR_WRITE else: 1
- ms == sum.mut_self[fid]
+ if ms != sum.mut_self[fid]: return false
+ if sm.globals.len > 0:
+  use gloc = vec.with_cap<uint>(32)
+  mg, rg, od, og = safety_glob.eval_one(sm, sum, &sum.globals, fid, esc, &gloc)
+  dm0, gm0 = sum.globals.fn_out_mask(fid)
+  if mg != sum.globals.fn_mut_mask(fid) || rg != sum.globals.fn_ret_mask(fid) || od != dm0 || og != gm0: return false
+ true
 
 _local_prop_eff(fc *chk.FnCtx, fids const *Vec<uint>):
  // Converge effects across the changed subset using baseline callee effects.

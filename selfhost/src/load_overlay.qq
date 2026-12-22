@@ -1,6 +1,24 @@
 /// The caller keeps normalized local paths and text alive throughout load.editor.
 import pool.*
 
+EDITOR_MAX_FILE_BYTES = 1024 * 1024
+EDITOR_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+EDITOR_MAX_MODULES = 256
+
+struct Budget: files,bytes uint
+
+editor_budget() Budget: Budget{}
+
+Budget.room() ?uint:
+ if files>=EDITOR_MAX_MODULES: return none
+ rem=EDITOR_MAX_TOTAL_BYTES-bytes
+ if rem>EDITOR_MAX_FILE_BYTES: rem=EDITOR_MAX_FILE_BYTES
+ rem
+
+Budget.commit(n uint):
+ assert(files<EDITOR_MAX_MODULES&&n<=EDITOR_MAX_FILE_BYTES&&n<=EDITOR_MAX_TOTAL_BYTES-bytes)
+ files++; bytes+=n
+
 struct Source: path,text str
 struct Index: names map.StrMap, missed Vec<str>, paths Pool, active,watch bool
 Index.close() uses alloc { names.close(); missed.close(); paths.close() }
@@ -33,25 +51,53 @@ missing_path(sp *Pool, path str, win bool) str uses alloc mem io:
  pkg_cache.join_raw(sp,dir,path_base(path))
 
 // An open SDK root keeps its ordinary compiler identity only while its bytes match disk.
-matches_disk(path,src str) bool uses alloc io:
- if !fs.is_file(path): return false
- disk=fs.read_buf(path) !_: return false
- disk.as_str()==src
+matches_disk(path,src str) bool uses io:
+ f=fs.open(path) !_: return false
+ sz=f.size() !_: return false
+ if sz!=src.len: return false
+ off=0; tmp byte[16384]
+ while true:
+  n=f.read(tmp[..]) !_: return false
+  if n==0: return off==src.len
+  if n>src.len-off || (tmp[..n] as str)!=src[off..off+n]: return false
+  off+=n
+
+_read_capped(path str,max_bytes uint) str!read|limit uses alloc mem io:
+ f=fs.open(path) !_: fail read
+ sz=f.size() !_: fail read
+ if sz>max_bytes: fail limit
+ b=str.buf_with_cap(sz+1); tmp byte[16384]
+ while true:
+  n=f.read(tmp[..]) !_: fail read
+  if n==0: break
+  if n>max_bytes-b.len: fail limit
+  b.push(tmp[..n])
+ b.reserve(1)
+ trust { b.ptr[b.len]=0; p=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (p as const *byte)[..n] as str }
 
 // Both editor reads and proposed CLI edits must produce an independently
 // owned source, including for an empty document.
-read(path str, edits const []load.Edit, docs const []Source, slot uint) str!read uses alloc mem io:
+read(path str, edits const []load.Edit, docs const []Source, slot uint,budget ?*Budget=none) str!read|limit uses alloc mem io:
+ max_bytes=ast.NO
+ if b=budget { max_bytes=b.room() else fail limit }
  if slot!=ast.NO:
   text=docs[slot].text
+  if text.len>max_bytes: fail limit
   p=alloc(text.len+1)
   if text.len!=0: memcpy(p,text.ptr,text.len)
   p[text.len]=0
+  if b=budget: b.commit(text.len)
   return p[..text.len] as str
- src=fs.read_all(path) !_: fail read
+ src=if budget!=none: _read_capped(path,max_bytes)? else: fs.read_all(path) !_: fail read
  for i..edits.len:
   e=&edits[i]
   if e.path.as_str()!=path: continue
-  text=e.after.as_str(); p=realloc(src.ptr as *byte,text.len+1)
+  text=e.after.as_str()
+  if text.len>max_bytes { free(src.ptr as *byte); fail limit }
+  p=realloc(src.ptr as *byte,text.len+1)
   if text.len!=0: memcpy(p,text.ptr,text.len)
-  p[text.len]=0; return p[..text.len] as str
+  p[text.len]=0
+  if b=budget: b.commit(text.len)
+  return p[..text.len] as str
+ if b=budget: b.commit(src.len)
  src

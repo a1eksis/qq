@@ -492,6 +492,39 @@ def check_imports(c):
         _check_sdk_roots(c, root)
 
 
+def check_analysis_limits(c):
+    with tempfile.TemporaryDirectory(prefix="qq lsp limits ") as folder:
+        root = Path(folder)
+
+        def expect_limit(name, source):
+            uri = (root / (name + ".qq")).as_uri()
+            errors = c.edit("Open", source, 1, uri)
+            assert len(errors) == 1 and errors[0]["code"] == "E001", errors
+            assert "editor analysis limit exceeded" in errors[0]["message"], errors
+            assert not c.edit("Close", uri=uri)
+
+        (root / "huge.qq").write_text("//" + "x" * 1_048_576, encoding="utf-8")
+        expect_limit("large_root", "import huge\nmain(): _=0\n")
+
+        for i in range(256):
+            source = f"import graph_{i + 1}\n" if i < 255 else "value() uint: 1\n"
+            (root / f"graph_{i}.qq").write_text(source, encoding="utf-8")
+        expect_limit("wide_root", "import graph_0\nmain(): _=0\n")
+
+        for i in range(10):
+            next_import = f"import bytes_{i + 1}\n" if i < 9 else ""
+            (root / f"bytes_{i}.qq").write_text(next_import + "//" + "x" * 900_000, encoding="utf-8")
+        expect_limit("bytes_root", "import bytes_0\nmain(): _=0\n")
+
+        helper = root / "small.qq"
+        helper.write_text("value() uint: 7\n", encoding="utf-8")
+        uri = (root / "normal_root.qq").as_uri()
+        prefix = "main() uint: small."
+        assert not c.edit("Open", "import small\n" + prefix + "value()\n", 1, uri)
+        assert c.definition(1, len(prefix) + 1, uri) == {"uri": helper.as_uri(), "range": span(0, 0, 5)}
+        assert not c.edit("Close", uri=uri)
+
+
 def check_borrow(c, related):
     def where(line, prefix, token):
         return span(line, units(prefix), units(prefix + token))
@@ -634,6 +667,7 @@ def run(qq, version, client=None, quickfix=False, n=0):
             assert caps["referencesProvider"] and caps["documentHighlightProvider"], caps
             assert isinstance(caps["completionProvider"], dict), caps
             check(c)
+            check_analysis_limits(c)
             check_imports(c)
             check_bindings(c)
             assert {"(", ","} <= set(caps["signatureHelpProvider"]["triggerCharacters"]), caps

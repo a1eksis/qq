@@ -374,9 +374,10 @@ load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan) bo
 
 editor(ctx *Ctx,files *Vec<str>,docs const []load_overlay.Source,peers ?*Vec<str> = none) bool uses alloc mem io:
  plan=query_cache.new(false)
- _load(ctx,files,[],&plan,docs,peers)
+ budget=load_overlay.editor_budget()
+ _load(ctx,files,[],&plan,docs,peers,&budget)
 
-_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>) bool uses alloc mem io:
+_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,budget ?*load_overlay.Budget=none) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
  win = source_path.windows(files)
@@ -431,7 +432,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
   slot=if docs.len>0 && (count==0 || (!cur.in_std && cur.pkg_idx==NO)): opened.names.get(logical) ?? NO else: NO
-  src=load_overlay.read(np,edits,docs,slot) !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
+  src=load_overlay.read(np,edits,docs,slot,budget) !limit { ok=load_error(ctx,join2(&lsp,"qqc: editor analysis limit exceeded: ",np)); break; "" } !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
   mid=count; count++
   trusted=path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))
   fallback=cur.in_std && tstd.len==0

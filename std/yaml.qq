@@ -2,19 +2,47 @@
 /// Arena-indexed value tree (`Doc`) with zero `trust`, zero `uses mem`,
 /// bounded nesting depth, duplicate-key rejection, and alias-bomb protection.
 
-import std/json_ext as jx;import std/math;import std/str;import std/unicode;import std/vec
+import std/json_ext as jx;import std/map;import std/math;import std/str;import std/unicode;import std/vec
 
-const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096
+// Keep attacker-chosen hash clusters from turning duplicate checks back into an unbounded scan.
+const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_KEY_PROBES uint=64
+const _KEY_K0 uint=0x736f_6d65_7073_6575;const _KEY_K1 uint=0x646f_7261_6e64_6f6d
 
 /// YAML 1.2 Core Schema value kind.
 enum Kind: null,bool_,int_,float_,str_,seq,map
 
 struct _Node: kind Kind,a,b,c uint
-struct _Entry: koff,klen,val,next uint
+struct _Entry: koff,klen,val,next,hash uint
 struct _Anchor: off,len,node uint,done bool
+struct _KeyIndex: slots Vec<uint>,len uint
 
 /// Arena-backed parsed YAML 1.2 document. All values are addressed by node ID.
 struct Doc: _nodes Vec<_Node>,_entries Vec<_Entry>,_pool Buf,_root uint
+
+_KeyIndex._grow(d const *Doc)!bad_yaml uses alloc:
+ nc=if slots.len==0: 16 else: slots.len*2
+ ns=vec.zeros<uint>(nc);mask=nc - 1
+ for i..slots.len:
+  eid=slots[i]
+  if eid==0: continue
+  p=d._entries[eid - 1].hash&mask;placed=false
+  for _.._MAX_KEY_PROBES:
+   if ns[p]==0 {ns[p]=eid;placed=true;break}
+   p=(p+1)&mask
+  if !placed: fail bad_yaml
+ slots.close();slots=ns
+
+_KeyIndex.add(d const *Doc,koff,klen,eid uint) uint!bad_yaml uses alloc:
+ if slots.len==0||(len+1)*4>=slots.len*3: _grow(d)?
+ ps=d._pool.as_str();key=if klen==0: "" else: ps[koff..koff+klen]
+ h=map.siphash13(_KEY_K0,_KEY_K1,key);p=h&(slots.len - 1)
+ for _.._MAX_KEY_PROBES:
+  cur=slots[p]
+  if cur==0 {slots[p]=eid;len++;return h}
+  e=d._entries[cur - 1]
+  if e.hash==h&&e.klen==klen&&(klen==0||ps[e.koff..e.koff+e.klen]==key): fail bad_yaml
+  p=(p+1)&(slots.len - 1)
+ fail bad_yaml
 
 /// Returns the root node ID of the document.
 Doc.root() uint: _root
@@ -68,19 +96,18 @@ Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
  if _nodes.len>=_MAX_NODES: fail bad_yaml
  id=_nodes.len;_nodes.push(_Node{=kind a b});id
 Doc._intern(s str) (uint,uint) uses alloc {off=_pool.len;if s.len > 0 {_pool.push(s)};(off,s.len)}
-Doc._append(id,koff,klen,val uint,is_map bool)!bad_yaml uses alloc:
- if is_map:
-  ps=_pool.as_str();key=if klen==0: "" else: ps[koff..koff+klen];cur=_nodes[id].a
-  while cur!=0:
-   e=_entries[cur - 1]
-   if e.klen==klen&&(klen==0||ps[e.koff..e.koff+e.klen]==key): fail bad_yaml
-   cur=e.next
- eid=_entries.len+1;_entries.push(_Entry{=koff klen val})
+Doc._append(id,koff,klen,val uint,hash uint=0) uses alloc:
+ eid=_entries.len+1;_entries.push(_Entry{=koff klen val hash})
  tail=_nodes[id].c
  if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
  _nodes[id].c=eid;_nodes[id].b++
 
-struct _P: src str,pos,max_depth,expanded uint,ended bool,anchors Vec<_Anchor>
+Doc._append_map(id,koff,klen,val uint,keys *_KeyIndex,max_entries uint)!bad_yaml uses alloc:
+ if _nodes[id].b>=max_entries: fail bad_yaml
+ h=keys.add(self,koff,klen,_entries.len+1)?
+ _append(id,koff,klen,val,h)
+
+struct _P: src str,pos,max_depth,max_map_entries,expanded uint,ended bool,anchors Vec<_Anchor>
 
 _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
@@ -88,10 +115,14 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  is_coll=n.kind==Kind.seq||n.kind==Kind.map
  id=d._new_node(n.kind,if is_coll: 0 else: n.a,if n.kind==Kind.str_: n.b else: 0)?
  if is_coll:
+  keys=_KeyIndex{slots=vec.new()}
   cur=n.a
   while cur!=0:
+   if n.kind==Kind.map&&d._nodes[id].b>=max_map_entries: fail bad_yaml
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
-   d._append(id,e.koff,e.klen,cv,n.kind==Kind.map)?;cur=e.next
+   if n.kind==Kind.map: d._append_map(id,e.koff,e.klen,cv,&keys,max_map_entries)?
+   else: d._append(id,0,0,cv)
+   cur=e.next
  id
 
 _P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
@@ -285,18 +316,20 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  if c=='['||c=='{':
   is_map=c=='{';close=if is_map: '}' else: ']'
   pos++;id=d._new_node(if is_map: Kind.map else: Kind.seq)?
+  keys=_KeyIndex{slots=vec.new()}
   if idx=aidx {anchors[idx].node=id}
   while true:
    _flow_ws();if pos>=src.len: fail bad_yaml
    if src[pos]==close {pos++;break}
    if is_map:
+    if d._nodes[id].b>=max_map_entries: fail bad_yaml
     ko,kl=_flow_key(d)?;_flow_ws()
     v=if pos < src.len&&src[pos]==':':
      pos++;_flow_ws()
      if pos < src.len&&(src[pos]==','||src[pos]=='}'): d._new_node(Kind.null)? else: _flow(d,depth+1)?
     else: d._new_node(Kind.null)?
-    d._append(id,ko,kl,v,true)?
-   else {v=_flow(d,depth+1)?;d._append(id,0,0,v,false)? }
+    d._append_map(id,ko,kl,v,&keys,max_map_entries)?
+   else {v=_flow(d,depth+1)?;d._append(id,0,0,v) }
    _flow_ws();if pos>=src.len: fail bad_yaml
    if src[pos]==',' {pos++} elif src[pos]==close {pos++;break} else: fail bad_yaml
   _end_anchor(aidx,id);return id
@@ -366,21 +399,23 @@ _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
   elif _dash(pos): _block_seq(d,_col(),depth+1,none)?
   elif _has_colon(): _block_map(d,_col(),depth+1,none)?
   else: _inline(d,col,depth+1,col+1)?
-  d._append(id,0,0,item,false)?
+  d._append(id,0,0,item)
  _end_anchor(aidx,id);id
 
 _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
  id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
+ keys=_KeyIndex{slots=vec.new()}
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len: break
   c=_col();if c < col: break
   if c > col||!_has_colon(): fail bad_yaml
+  if d._nodes[id].b>=max_map_entries: fail bad_yaml
   kc=src[pos]
   ko,kl=if kc=='"': _dq(d)? elif kc=='\'': _sq(d)?
   else {st=pos;while pos < src.len&&!(src[pos]==':'&&_ws_eol(pos+1)): pos++;d._intern(str.trim_right(src[st..pos]))}
   _hws();if pos>=src.len||src[pos]!=':': fail bad_yaml
   pos++;val=_inline(d,col,depth+1,col+1)?
-  d._append(id,ko,kl,val,true)?
+  d._append_map(id,ko,kl,val,&keys,max_map_entries)?
  _end_anchor(aidx,id);id
 
 _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
@@ -390,11 +425,12 @@ _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  _inline(d,col,depth,0,aidx)?
 
 /// YAML 1.2 config parser: parses a strict YAML 1.2 Core Schema document into an arena-backed `Doc`.
-/// Rejects tabs in indentation, bad dedent, duplicate keys, cyclic/bomb aliases, and depth > `max_depth`.
-parse(src str,max_depth uint=64) Doc!bad_yaml uses alloc:
+/// Rejects tabs in indentation, bad dedent, duplicate keys, cyclic/bomb aliases, depth > `max_depth`,
+/// and maps wider than `max_map_entries`.
+parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml uses alloc:
  str.is_utf8(src) else bad_yaml
  d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64)}
- p=_P{=src max_depth anchors=vec.new<_Anchor>()}
+ p=_P{=src max_depth max_map_entries anchors=vec.new<_Anchor>()}
  p._skip_blanks()?
  if p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
   p.pos+=3;p._hws()
@@ -494,3 +530,10 @@ test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs
  for idx,s in bad_cases:
   md=if idx==11: 3 else: 64
   failed=false;_=parse(s,md) !bad_yaml {failed=true};assert(failed)
+
+test "yaml wide maps use indexed duplicate checks and enforce entry limits":
+ wide=Buf{}
+ for i..2048 {wide.push("k");wide.push_u64(i);wide.push(": ");wide.push_u64(i);wide.push_byte('\n')}
+ d=parse(wide.as_str(),64,2048)?
+ assert(d.len(d.root())==2048&&(d.as_int(d.get(d.root(),"k2047") ??0) ??0)==2047)
+ failed=false;_=parse(wide.as_str(),64,2047) !bad_yaml {failed=true};assert(failed)

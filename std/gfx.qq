@@ -210,28 +210,20 @@ Framebuffer.as_bytes() []byte: px.as_slice()
 /// Releases the backing pixel buffer.
 Framebuffer.close() uses alloc: px.close()
 
-_fill_span(buf []byte, off, px_cnt uint, tile []byte):
- rem = px_cnt * 4
- o = off
- while rem > 0:
-  n = if rem > 256: 256 else: rem
-  _ = bytes.copy_slice(buf[o..o + n], tile[..n])
-  o += n; rem -= n
-
-_make_tile(tile []byte, r, g, b, a byte):
- for k..64:
-  o = k * 4
-  tile[o] = r; tile[o + 1] = g; tile[o + 2] = b; tile[o + 3] = a
-
-_clear_buf(s []byte, color word):
- if s.len == 0: return
- tile byte[256]
- _make_tile(tile[..], (color & 0xff) as byte, ((color >> 8) & 0xff) as byte, ((color >> 16) & 0xff) as byte, ((color >> 24) & 0xff) as byte)
- _fill_span(s, 0, s.len >> 2, tile[..])
-
 /// Fills every pixel with the packed RGBA color.
-Framebuffer.clear(color word):
- _clear_buf(px.as_slice(), color)
+Framebuffer.clear(color word): _clear_buf(px.as_slice(), color)
+
+// Copy a hot prefix instead of rebuilding a tile or doubling the working set.
+const _FILL_BLOCK = 112 * 1024
+_clear_buf(data []byte, color word):
+ if color == 0 || data.len <= _FILL_BLOCK { vec.fill_u32_le(data, color); return }
+ vec.fill_u32_le(data[.._FILL_BLOCK], color)
+ i = _FILL_BLOCK
+ n = data.len - data.len % 4
+ while i < n:
+  count = if n - i < _FILL_BLOCK: n - i else: _FILL_BLOCK
+  bytes.copy_within(data, i, 0, count)
+  i += count
 
 _rast_glyph(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  gidx = rec.glyph as uint
@@ -279,10 +271,7 @@ _shadow_alpha(d, soft_q int, sa uint) uint:
 _shadow_span(buf []byte, sr, sg, sb byte, a uint):
  if a >= 255 || (buf.len >= 64 && (buf[..buf.len - 4] as str) == (buf[4..] as str)):
   _blend(buf, 0, sr, sg, sb, a)
-  n = 4
-  while n < buf.len:
-   bytes.copy_within(buf, n, 0, if n < buf.len - n: n else: buf.len - n)
-   n += n
+  vec.fill_u32_le(buf[4..], bytes.read_u32_le(buf[..4], 0) as word)
   return
  inv = 255 - a
  sr_a = (sr as uint) * a + 127; sg_a = (sg as uint) * a + 127; sb_a = (sb as uint) * a + 127
@@ -374,7 +363,6 @@ _rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
  if bw_q < 0: bw_q = 0
  has_bdr = bw_q > 0 && ba > 0
  if fa == 0 && !has_bdr: return
- tile byte[256]
  // Fast path: integer-aligned sharp opaque rectangle.
  if r_q == 0 && !has_bdr && fa == 255 && (rx_q & 255) == 0 && (ry_q & 255) == 0 && (rw_q & 255) == 0 && (rh_q & 255) == 0:
   sx0_i = rx_q >> 8; sy0_i = ry_q >> 8
@@ -386,16 +374,15 @@ _rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
   if sy1_i > by1_i: sy1_i = by1_i
   if sx0_i >= sx1_i || sy0_i >= sy1_i: return
   sx0 = sx0_i as uint; cnt = (sx1_i - sx0_i) as uint
-  _make_tile(tile[..], fr, fg, fb, 255)
   for py in (sy0_i as uint)..(sy1_i as uint):
-   _fill_span(buf, (py * w + sx0) * 4, cnt, tile[..])
+   start = (py * w + sx0) * 4
+   vec.fill_u32_le(buf[start..start + cnt * 4], rec.fill)
   return
  ix_q = hx_q - r_q; iy_q = hy_q - r_q
  // With ax <= 0, d = max(ax, ay) - r. Only x needs the extra clamp to zero.
  lim = r_q - (if has_bdr: bw_q else: 0) - 128
  span_x = ix_q + (if lim < 0: lim else: 0)
  in_x0, in_x1 = _interior(cx_q, if fa == 255: span_x else: 0, bx0, bx1)
- if in_x0 < in_x1: _make_tile(tile[..], fr, fg, fb, 255)
  for py in by0..by1:
   ay = _abs_i((((py as int) << 8) + 128) - cy_q) - iy_q
   row_off = py * w * 4
@@ -403,7 +390,7 @@ _rast_rect(buf []byte, w uint, rec SdfRect, bx0, bx1, by0, by1 uint):
    for px_i in bx0..in_x0:
     ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
     _rast_rect_px(buf, row_off + px_i * 4, ax, ay, r_q, bw_q, has_bdr, fr, fg, fb, fa, br, bg, bb, ba)
-   _fill_span(buf, row_off + in_x0 * 4, in_x1 - in_x0, tile[..])
+   vec.fill_u32_le(buf[row_off + in_x0 * 4..row_off + in_x1 * 4], rec.fill)
    for px_i in in_x1..bx1:
     ax = _abs_i((((px_i as int) << 8) + 128) - cx_q) - ix_q
     _rast_rect_px(buf, row_off + px_i * 4, ax, ay, r_q, bw_q, has_bdr, fr, fg, fb, fa, br, bg, bb, ba)
@@ -498,3 +485,16 @@ test "gfx clipped shadow covers uniform rows and one distinct last pixel":
  dl.shadow(-8, 1, 50, 11, 3, 2.5, rgba(217, 124, 39, 109))
  fb = fb_new(35, 12); fb.clear(rgba(10, 30, 90, 47)); fb.rasterize(&dl)
  assert(fb.checksum() == 0x42c46cf5)
+
+test "RGBA fill handles unaligned spans and preserves trailing bytes":
+ buf byte[138]
+ for n..137:
+  bytes.fill(buf[..], 19)
+  _clear_buf(buf[1..1+n], rgba(1,2,3,4))
+  assert(buf[0] == 19)
+  for i..137: assert(buf[i+1] == (if i < n-n%4: (i%4 + 1) as byte else: 19))
+ fb = fb_new(257, 225)
+ fb.clear(rgba(1,2,3,4))
+ for i, b in fb.as_bytes(): assert(b == (i%4 + 1) as byte)
+ fb.clear(0)
+ for b in fb.as_bytes(): assert(b == 0)

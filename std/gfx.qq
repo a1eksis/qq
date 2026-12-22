@@ -213,15 +213,14 @@ Framebuffer.close() uses alloc: px.close()
 /// Fills every pixel with the packed RGBA color.
 Framebuffer.clear(color word): _clear_buf(px.as_slice(), color)
 
-// Copy a hot prefix instead of rebuilding a tile or doubling the working set.
-const _FILL_BLOCK = 112 * 1024
+// Double a 4 KiB seed, then reuse a bounded prefix to keep the source hot.
 _clear_buf(data []byte, color word):
- if color == 0 || data.len <= _FILL_BLOCK { vec.fill_u32_le(data, color); return }
- vec.fill_u32_le(data[.._FILL_BLOCK], color)
- i = _FILL_BLOCK
+ i uint = 4 * 1024
+ if color == 0 || data.len <= i { vec.fill_u32_le(data, color); return }
+ vec.fill_u32_le(data[..i], color)
  n = data.len - data.len % 4
  while i < n:
-  count = if n - i < _FILL_BLOCK: n - i else: _FILL_BLOCK
+  count = n - i; count min= i; count min= 96 * 1024
   bytes.copy_within(data, i, 0, count)
   i += count
 
@@ -493,8 +492,9 @@ test "RGBA fill handles unaligned spans and preserves trailing bytes":
   _clear_buf(buf[1..1+n], rgba(1,2,3,4))
   assert(buf[0] == 19)
   for i..137: assert(buf[i+1] == (if i < n-n%4: (i%4 + 1) as byte else: 19))
- fb = fb_new(257, 225)
- fb.clear(rgba(1,2,3,4))
+ fb = fb_new(257, 225); fb.clear(rgba(1,2,3,4))
  for i, b in fb.as_bytes(): assert(b == (i%4 + 1) as byte)
  fb.clear(0)
  for b in fb.as_bytes(): assert(b == 0)
+ _clear_buf(fb.as_bytes()[1..], 0xffffffff); s = fb.as_bytes()
+ for i, b in s: assert(b == (if i > 0 && i < s.len - 3: 255 else: 0) as byte)

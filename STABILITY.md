@@ -28,7 +28,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq init`, `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
-| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/lsp_rename.py`, `bench/repro_check.py` |
+| `qq lsp`, `qq doc`, `qq audit --json`, `qq sym --json`, human text layouts | `Evolving` | `bench/lsp_session.py`, `bench/repro_check.py` |
 | `x86_64-windows` execution, `aarch64-raw`/`x86_64-raw`, SMT `.smt2` export format | `Experimental` | `bench/x64_runtime.py`, `bench/validate_bins.py` |
 
 ## Exit-Code Contract (`Stable v0.7+`)
@@ -183,7 +183,7 @@ Plans use unsaved open buffers, recheck affected roots and verify that the renam
 
 Rename rejects captures, conflicting snapshots, unchecked bindings, dependency edits and changes requiring coordinated structural interface or generic member updates. It also rejects changes to the `main` entry point, automatic `close` cleanup, implicit `next` iteration and implicit extern linker names. Reflection strings and other string-based name lookups remain unchanged. These limits can reject a valid manual rename.
 
-Invalid positions return JSON-RPC error `-32602`. A rename that cannot be validated returns `-32803`. Clients without versioned edit support receive `-32601` for rename requests. The regression suites are `bench/lsp_rename.py` and `bench/lsp_rename_workspace.py`.
+Invalid positions return JSON-RPC error `-32602`. A rename that cannot be validated returns `-32803`. Clients without versioned edit support receive `-32601` for rename requests. The regression suite is `bench/lsp_session.py`.
 
 ## Diagnostic Code Permanence (`Stable v0.7+`)
 

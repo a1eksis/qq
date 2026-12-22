@@ -10,8 +10,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from verify_rv64 import check_fp_rtz, check_sync_atomic, mutate_rv64
-
 ROOT = Path(__file__).resolve().parents[1]
 
 # Program with non-trivial frame, callee-saved regs across calls, proved bounds, and 0 trust blocks.
@@ -90,6 +88,22 @@ def parse_elf64_text(data: bytes):
     raise AssertionError("ELF64 .text not found")
 
 
+def text_entry_word(raw: bytes) -> int:
+    entry = struct.unpack_from("<Q", raw, 24)[0]
+    shoff = struct.unpack_from("<Q", raw, 40)[0]
+    shent, shnum, shstr = struct.unpack_from("<HHH", raw, 58)
+    shstr_off, shstr_size = struct.unpack_from("<QQ", raw, shoff + shstr * shent + 24)
+    for i in range(shnum):
+        sh = shoff + i * shent
+        name_off = struct.unpack_from("<I", raw, sh)[0]
+        if name_off < shstr_size and raw[shstr_off + name_off:shstr_off + shstr_size].split(b"\0", 1)[0] == b".text":
+            text_va = struct.unpack_from("<Q", raw, sh + 16)[0]
+            text_size = struct.unpack_from("<Q", raw, sh + 32)[0]
+            assert text_va <= entry < text_va + text_size and (entry - text_va) % 4 == 0
+            return (entry - text_va) // 4
+    raise AssertionError("ELF64 .text section not found")
+
+
 def parse_pe_text(data: bytes):
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
     nsect = struct.unpack_from("<H", data, pe_off + 6)[0]
@@ -121,6 +135,280 @@ def run_probe(probe_exe: Path, tgt: str, data: bytes, td: Path, name: str, expec
 
 def rv32_words(*words: int) -> bytes:
     return struct.pack("<" + "I" * len(words), *words)
+
+
+def rv64_test_elf(code: list[int]) -> bytes:
+    text_off = 0x100
+    base_va = 0x10000
+    text_va = base_va + text_off
+    text = struct.pack("<" + "I" * len(code), *code)
+    shstr = b"\0.text\0.shstrtab\0"
+    shstr_off = text_off + len(text)
+    shoff = (shstr_off + len(shstr) + 7) & ~7
+    total = shoff + 3 * 64
+    raw = bytearray(total)
+    raw[:16] = b"\x7fELF" + bytes((2, 1, 1, 0)) + bytes(8)
+    struct.pack_into("<HHIQQQIHHHHHH", raw, 16, 2, 243, 1, text_va, 64, shoff,
+                     0, 64, 56, 1, 64, 3, 2)
+    struct.pack_into("<IIQQQQQQ", raw, 64, 1, 5, 0, base_va, base_va, total, total, 0x1000)
+    raw[text_off:text_off + len(text)] = text
+    raw[shstr_off:shstr_off + len(shstr)] = shstr
+    struct.pack_into("<IIQQQQIIQQ", raw, shoff + 64, 1, 1, 6, text_va, text_off,
+                     len(text), 0, 0, 4, 0)
+    struct.pack_into("<IIQQQQIIQQ", raw, shoff + 128, 7, 3, 0, 0, shstr_off,
+                     len(shstr), 0, 0, 1, 0)
+    return bytes(raw)
+
+
+def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
+    words = [struct.unpack_from("<I", raw, foff + i * 4)[0] for i in range(fsz // 4)]
+    entry_idx = text_entry_word(raw)
+
+    def with_patch(patches):
+        b = bytearray(raw)
+        for idx, w in patches:
+            struct.pack_into("<I", b, foff + idx * 4, w)
+        return bytes(b)
+
+    def addi(rd, rs1, imm):
+        return ((imm & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+
+    def addiw(rd, rs1, imm):
+        return ((imm & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x1B
+
+    def ld(rd, rs1, imm):
+        return ((imm & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x03
+
+    def sd(rs2, rs1, imm):
+        u = imm & 0xFFF
+        return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((u & 31) << 7) | 0x23
+
+    def beq(rs1, rs2, imm):
+        u = imm & 0x1FFF
+        return (((u >> 12) & 1) << 31) | (((u >> 5) & 63) << 25) | (rs2 << 20) | (rs1 << 15) | (((u >> 1) & 15) << 8) | (((u >> 11) & 1) << 7) | 0x63
+
+    def jal(rd, imm):
+        u = imm & 0x1FFFFF
+        return (((u >> 20) & 1) << 31) | (((u >> 1) & 1023) << 21) | (((u >> 11) & 1) << 20) | (((u >> 12) & 255) << 12) | (rd << 7) | 0x6F
+
+    def valid_merge(name, code):
+        assert entry_idx + len(code) <= len(words), (name, entry_idx, len(code), len(words))
+        patches = [(entry_idx + i, word) for i, word in enumerate(code)]
+        run_probe(probe_exe, "riscv64-linux", with_patch(patches), td, name, None)
+
+    # A conditional branch reaches the same return with t6 unknown on both paths.
+    # The stale values are 12 and 0, so the verifier must merge using t6_ok.
+    valid_merge("merge_with_invalid_t6",
+                [0x00050863, 0x00C10F93, 0x00000F93, 0x0080006F, 0x00000F93, 0x00008067])
+
+    # Save s0 before branching, then restore it on each path. The restores clear
+    # the frame-pointer validity flag while leaving stale values 0 and 12.
+    valid_merge("merge_with_invalid_s0",
+                [0xFF010113, 0x00813423, 0x00050863, 0x01010413, 0x00813403,
+                 0x00C0006F, 0x01C10413, 0x00813403, 0x01010113, 0x00008067])
+
+    # Reject a reserved FMV.W.X rs2 field and writes to unsupported callee-saved FP registers.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0xF01000D3)]), td,
+              "reserved_fmv_rs2", "illegal")
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0x02B50453)]), td,
+              "callee_saved_fp_write", "illegal")
+    br_idx = next(i for i, w in enumerate(words) if (w & 0x7F) in (0x63, 0x6F))
+    run_probe(probe_exe, "riscv64-linux", with_patch([(br_idx, 0x7FFFF06F)]), td,
+              "branch_oob", "branch target out of bounds")
+
+    # A .text section needs an executable load mapping and an executable file type.
+    b = bytearray(raw)
+    phoff = struct.unpack_from("<Q", b, 32)[0]
+    phent, phnum = struct.unpack_from("<HH", b, 54)
+    for i in range(phnum):
+        ph = phoff + i * phent
+        p_type, flags = struct.unpack_from("<II", b, ph)
+        if p_type == 1:
+            struct.pack_into("<I", b, ph + 4, flags & ~1)
+    run_probe(probe_exe, "riscv64-linux", bytes(b), td, "no_exec_load", "executable PT_LOAD")
+
+    b = bytearray(raw)
+    struct.pack_into("<H", b, 16, 1)
+    run_probe(probe_exe, "riscv64-linux", bytes(b), td, "relocatable_elf", "not an executable")
+    call_idx = next(i for i, w in enumerate(words[:-1])
+                    if (w & 0x7F) == 0x17
+                    and (words[i + 1] & 0x707F) == 0x67
+                    and ((words[i + 1] >> 15) & 31) == ((w >> 7) & 31)
+                    and ((words[i + 1] >> 7) & 31) == 1)
+    run_probe(probe_exe, "riscv64-linux", with_patch([(call_idx, (words[call_idx] & 0xFFF) | 0x1000)]),
+              td, "call_oob", "direct JALR target out of bounds")
+    # Both direct call and no-link JALR targets must remain inside .text.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0x00001297), (1, 0x00028067)]),
+              td, "no_link_jalr_oob", "direct JALR target out of bounds")
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0x00000017), (1, 0x00000067)]),
+              td, "discarded_auipc_target", "direct JALR target out of bounds")
+    # Absolute target and tail-to-root paths must not bypass range or frame checks.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0x000000E7 | (0x100 << 20))]),
+              td, "absolute_jalr_oob", "direct JALR target out of bounds")
+    # Writes through a stack-pointer alias must still be checked against live save slots.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0xFF010113), (1, 0x00113423), (2, 0x00810293),
+                                                       (3, 0x0002B023), (4, 0x00813083), (5, 0x01010113),
+                                                       (6, 0x00008067)]),
+              td, "stack_alias_overwrite", "overwrites a saved register")
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0xFE013C23), (1, 0x00008067)]),
+              td, "store_outside_frame", "outside allocated stack frame")
+    # A direct tail transfer to a discovered function must validate the caller frame first.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(0, 0xFF010113), (1, 0x00113423), (2, 0x00C000EF),
+                                                       (3, 0x0080006F), (4, 0x00100073), (5, 0x00008067)]),
+              td, "tail_root_skips_restore", "unrestored RV64 frame at tail call")
+
+    # Large aligned frames use a LUI constant for both allocation and restoration.
+    valid_merge("wide_frame_alloc_restore",
+                [0xFFFFFFB7, 0x01F10133, 0x00001FB7, 0x01F10133, 0x00008067])
+    wide_frame_base = [0x00001FB7, 0x000F8F9B, 0x41F10133, 0x01F10FB3,
+                       addi(10, 31, 0), 0x00001FB7, 0x01F10133, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(wide_frame_base), td,
+              "wide_frame_addiw_and_base_setup", None)
+    wide_frame_saved_ra = [0x00001FB7, 0x000F8F9B, 0x41F10133, 0x01F10FB3,
+                           sd(1, 31, -8), ld(1, 31, -8), 0x00001FB7,
+                           0x01F10133, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(wide_frame_saved_ra), td,
+              "wide_frame_t6_base_save_restore", None)
+    stale_t6_after_addw = [addi(2, 2, -16), 0x00000FB7, addiw(31, 31, 16),
+                           0x00000FBB, 0x01F10133, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(stale_t6_after_addw), td,
+              "addw_invalidates_wide_frame_fact", "untracked RV64 stack pointer modification")
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx, 0x00001FB7), (entry_idx + 1, 0x01F10133)]),
+              td, "wide_frame_positive_alloc", "invalid wide RV64 frame size")
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx, 0xFFFFFF37), (entry_idx + 1, 0x01F10133)]),
+              td, "wide_frame_wrong_lui_register", "untracked RV64 stack pointer modification")
+    skipped_lui_frame = [0x00001FB7, 0x00100513, 0x00051463, 0xFFFFFFB7,
+                         0x01F10133, 0x00001FB7, 0x01F10133, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
+                                                        for i, word in enumerate(skipped_lui_frame)]),
+              td, "wide_frame_skips_lui", "untracked RV64 stack pointer modification")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(skipped_lui_frame),
+              td, "minimal_wide_frame_skips_lui", "untracked RV64 stack pointer modification")
+
+    # Pointer aliases stored in a stack local can later be used as store bases.
+    saved_alias_roundtrip = [0xFF010113, 0x00913423, 0x00810293, 0x00513023, 0x00013303,
+                             0x00033023, 0x00813483, 0x01010113, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
+                                                        for i, word in enumerate(saved_alias_roundtrip)]),
+              td, "saved_alias_stack_roundtrip", "overwrites a saved register")
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(saved_alias_roundtrip),
+              td, "minimal_saved_alias_stack_roundtrip", "overwrites a saved register")
+    escaped_slot = [addi(2, 2, -16), sd(9, 2, 8), addi(5, 2, 8), sd(5, 2, 0),
+                    addi(10, 2, 0), jal(1, 24), ld(6, 2, 0), sd(10, 6, 0),
+                    ld(9, 2, 8), addi(2, 2, 16), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(escaped_slot),
+              td, "call_escapes_saved_pointer_slot", "untracked store may overwrite RV64 saved register")
+
+    # Floating-point stores must be checked against integer callee-save slots too.
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
+                                                        for i, word in enumerate([0xFF010113, 0x00913423,
+                                                                                  0x00013427, 0x00813483,
+                                                                                  0x01010113, 0x00008067])]),
+              td, "floating_store_saved_slot", "overwrites a saved register")
+    floating_saved = [0xFF010113, 0x00913423, 0x00013427, 0x00813483,
+                      0x01010113, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(floating_saved),
+              td, "minimal_floating_store_saved_slot", "overwrites a saved register")
+
+    # At a join, a register may point at a saved slot on one path and local data on the other.
+    join_saved_alias = [0xFF010113, 0x00113423, 0x00050663, 0x00010293, 0x00C0006F,
+                        0x00810293, 0x0040006F, 0x00B2B023, 0x00813083, 0x01010113, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
+                                                        for i, word in enumerate(join_saved_alias)]),
+              td, "join_saved_slot_alias", "untracked store may overwrite RV64 saved register")
+
+    # Disjoint full alias sets at a join must retain uncertainty when their union exceeds capacity.
+    alias_union = [addi(2, 2, -512), sd(8, 2, 504), addi(5, 2, 504), beq(10, 0, 72)]
+    alias_union += [sd(5, 2, off) for off in range(0, 128, 8)]
+    alias_union.append(jal(0, 72))
+    alias_union += [sd(5, 2, off) for off in range(0, 120, 8)]
+    alias_union += [sd(5, 2, 128), jal(0, 4), ld(6, 2, 128), sd(10, 6, 0),
+                    ld(8, 2, 504), addi(2, 2, 512), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(alias_union),
+              td, "joined_alias_union_overflow", "untracked store may overwrite RV64 saved register")
+
+    # Catch a 24-byte frame and a missing s0 restore.
+    frame_idx = next(i for i, w in enumerate(words)
+                     if (w & 0x707F) == 0x0013 and ((w >> 7) & 31) == 2
+                     and ((w >> 15) & 31) == 2 and (w >> 31) != 0)
+    frame_imm = (words[frame_idx] >> 20) & 0xFFF
+    frame_imm = frame_imm - 0x1000 if frame_imm & 0x800 else frame_imm
+    bad_frame = (words[frame_idx] & 0x000FFFFF) | (((frame_imm + 8) & 0xFFF) << 20)
+    run_probe(probe_exe, "riscv64-linux", with_patch([(frame_idx, bad_frame)]),
+              td, "misaligned_stack", "misaligned RV64 stack pointer")
+    restore_idx = next(i for i, w in enumerate(words)
+                       if (w & 0x707F) == 0x3003 and ((w >> 7) & 31) == 8
+                       and ((w >> 15) & 31) == 8 and ((w >> 20) & 0x800) != 0)
+    run_probe(probe_exe, "riscv64-linux", with_patch([(restore_idx, 0x00000413)]),
+              td, "missing_saved_s0_restore", "unrestored RV64 callee-saved register")
+    write_a0 = next(i for i, w in enumerate(words)
+                    if (w & 0x7F) in (0x13, 0x17, 0x33, 0x37, 0x03) and ((w >> 7) & 31) == 10)
+    bad_s1 = (words[write_a0] & ~(31 << 7)) | (9 << 7)
+    run_probe(probe_exe, "riscv64-linux", with_patch([(write_a0, bad_s1)]), td,
+              "unsaved_s1_clobber", "clobbered unsaved RV64 callee-saved register")
+
+
+def check_rv64_fp_rtz(qq, env, td):
+    # Exercise FCVT.L.S with RTZ and a dynamically dispatched scoped closure.
+    rv_fp = td / "rv64_fcvt.qq"
+    rv_fp.write_text(
+        "_apply(n int, f Fn(int) int) int: f(n)\n"
+        "_to_int(x f32) int: x as int\n"
+        "main() int uses io alloc:\n"
+        " x f32 = 3.75\n"
+        " y = _to_int(x)\n"
+        " z = _apply(2, |n| n + 1)\n"
+        " io.println(f\"{y + z}\")\n"
+        " 0\n"
+    )
+    rv_fp_out = td / "rv64_fcvt"
+    rv_fp_rcp = td / "rv64_fcvt.json"
+    subprocess.run(
+        [qq, "build", "--release", "-t", "riscv64-linux", "--verify-output", "--receipt", str(rv_fp_rcp), "-o", str(rv_fp_out), str(rv_fp)],
+        env=env, check=True,
+    )
+    rv_fp_receipt = json.loads(rv_fp_rcp.read_text())
+    check_receipt_schema(rv_fp_receipt, rv_fp_out, "riscv64-linux", True)
+    assert rv_fp_receipt["verified_indirect_calls"] > 0, rv_fp_receipt
+    fp_raw = rv_fp_out.read_bytes()
+    fp_off, fp_size = parse_elf64_text(fp_raw)
+    fp_words = [struct.unpack_from("<I", fp_raw, fp_off + i * 4)[0] for i in range(fp_size // 4)]
+    assert any((w & 0x7F) == 0x53 and (w >> 25) == 0x60 and ((w >> 12) & 7) == 1
+               and ((w >> 20) & 31) == 2 for w in fp_words), "missing FCVT.L.S with RTZ rounding"
+
+
+def check_rv64_sync_atomic(qq, env, td, probe_exe):
+    src = td / "rv64_sync.qq"
+    src.write_text(
+        "import std/sync\n"
+        "_worker(raw uint): x = raw + 1\n"
+        "main() int uses io alloc mem sync:\n"
+        " t = sync.spawn(_worker, 41) !thread { return 1 }\n"
+        " _ = t.join()\n"
+        " io.println(\"ok\")\n"
+        " 0\n"
+    )
+    out = td / "rv64_sync"
+    receipt = td / "rv64_sync.json"
+    subprocess.run(
+        [qq, "build", "--release", "-t", "riscv64-linux", "--verify-output", "--receipt", str(receipt), "-o", str(out), str(src)],
+        env=env, check=True,
+    )
+    check_receipt_schema(json.loads(receipt.read_text()), out, "riscv64-linux", True)
+    raw = out.read_bytes()
+    off, size = parse_elf64_text(raw)
+    words = [struct.unpack_from("<I", raw, off + i * 4)[0] for i in range(size // 4)]
+    amo_idx = next((i for i, w in enumerate(words)
+                    if (w & 0x7F) == 0x2F and ((w >> 12) & 7) == 3
+                    and ((w >> 27) & 31) == 1 and ((w >> 25) & 3) == 3), None)
+    assert amo_idx is not None, "missing AMOSWAP.D.AQRL from sync runtime"
+    bad = bytearray(raw)
+    amo = words[amo_idx]
+    struct.pack_into("<I", bad, off + amo_idx * 4, (amo & ~(31 << 27)) | (5 << 27))
+    run_probe(probe_exe, "riscv64-linux", bytes(bad), td, "reserved_amo", "illegal")
+    bad = bytearray(raw)
+    struct.pack_into("<I", bad, off, 0xFF810113)
+    run_probe(probe_exe, "riscv64-linux", bytes(bad), td, "indirect_worker_bad_frame", "misaligned RV64 stack pointer")
 
 
 def mutate_rv32(probe_exe: Path, raw: bytes, code_len: int, td: Path):
@@ -398,7 +686,7 @@ def main():
                 mutate_x64(probe_exe, tgt, raw, foff, fsz, td, is_pe=True)
             elif tgt == "riscv64-linux":
                 foff, fsz = parse_elf64_text(raw)
-                mutate_rv64(probe_exe, raw, foff, fsz, td, run_probe)
+                mutate_rv64(probe_exe, raw, foff, fsz, td)
             elif tgt == "riscv32-raw":
                 mutate_rv32(probe_exe, raw, d["verified_instructions"] * 4, td)
             elif tgt == "wasm32":
@@ -439,8 +727,8 @@ def main():
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 0x55, 0x0b]), td, "bad_valtype", "valtype")
             print(f"  PASS {tgt:15s}: verified + all adversarial mutations caught!")
 
-        check_fp_rtz(qq, env, td, check_receipt_schema, parse_elf64_text)
-        check_sync_atomic(qq, env, td, check_receipt_schema, parse_elf64_text, probe_exe, run_probe)
+        check_rv64_fp_rtz(qq, env, td)
+        check_rv64_sync_atomic(qq, env, td, probe_exe)
 
         # 3. Receipt determinism across two separate directories + zero absolute host path leaks + stdout `-`
         out_a = td / "det_a"; out_b = td / "det_b"

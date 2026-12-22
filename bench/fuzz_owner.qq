@@ -1,0 +1,294 @@
+/// Pure zero-trust metamorphic and ownership differential program generator for qq.
+/// Emits deterministic 0-trust .qq programs exercising OwnedFn, Cell, Uninit, Arena,
+/// generic slice/pointer structs, with blocks, iterators, enums, defer, catch, and ??.
+///
+/// Usage:
+///   qq run -t native bench/fuzz_owner.qq                       # self-check 64 seed pairs
+///   qq run -t native bench/fuzz_owner.qq -- emit <seed> <0|1>  # print base (0) or meta (1)
+///   qq run -t native bench/fuzz_owner.qq -- write <dir> <start> <count>
+
+import std/fs
+import std/io
+import std/os
+import std/rand
+import std/str
+
+_pick(r *rand.Rng, n uint) uint: r.below(n)
+
+_hdr(b *str.Buf, imports str, need_mark bool) uses alloc:
+ b.push(imports)
+ if need_mark:
+  b.push("mut tr = 0\nstruct Mark: d uint\nMark.close() uses state: tr = tr * 10 + d\n")
+  b.push("mk(d uint) (OwnedFn(uint) uint uses state) uses alloc:\n m = Mark{d}\n move |x| { m.d + x }\n")
+
+// Family 0: OwnedFn + Vec<OwnedFn> + ?OwnedFn + defer + early return/break/continue
+_gen_owned_fn(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/io\nimport std/vec\n", true)
+ k1 = 1 + _pick(r, 5); k2 = 1 + _pick(r, 5); lim = 3 + _pick(r, 4)
+ b.push("maybe(k uint) (?OwnedFn(uint) uint uses state) uses alloc state:\n")
+ if meta:
+  b.push(" res ?OwnedFn(uint) uint uses state = none\n if k != 0: res = mk(k)\n res\n")
+ else:
+  b.push(" if k == 0: return none\n mk(k)\n")
+ b.push("step(n uint) uint!stop uses alloc state:\n")
+ b.push(" defer { tr = tr * 10 + 9 }\n")
+ b.push(" v = vec.new<OwnedFn(uint) uint uses state>()\n")
+ b.push(f" for i..{lim}:\n  v.push(mk(i + 1))\n")
+ b.push(f" v[0] = mk({k1})\n")
+ b.push(" acc = 0\n")
+ b.push(f" for i..{lim}:\n")
+ if meta:
+  b.push(f"  mopt = maybe(i)\n  f = mopt ?? mk({k2})\n")
+ else:
+  b.push(f"  f = maybe(i) ?? mk({k2})\n")
+ b.push("  if i == 1: continue\n")
+ b.push("  acc += f(i) + v[i](n)\n")
+ b.push(f"  if i == {lim - 1} && n > 3: return acc\n")
+ b.push(" if n == 0: fail stop\n acc\n")
+ b.push("main() uses io alloc state:\n")
+ if meta:
+  b.push(" a = step(0) !stop: 7\n b0 = step(2) !stop: 8\n c = step(5) !stop: 9\n")
+  b.push(" print_u(a + b0 + c)\n print_u(tr)\n")
+ else:
+  b.push(" print_u((step(0) !stop: 7) + (step(2) !stop: 8) + (step(5) !stop: 9))\n print_u(tr)\n")
+
+// Family 1: enum payloads with OwnedFn & str.Buf + match + catch + defer
+_gen_enum_fn(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/io\nimport std/str\n", true)
+ base = 2 + _pick(r, 7); tag = 1 + _pick(r, 6)
+ b.push("enum Job: Empty, One(OwnedFn(uint) uint uses state), Pair(OwnedFn(uint) uint uses state, str.Buf)\n")
+ b.push("make_job(k uint) Job!bad uses alloc:\n")
+ b.push(" if k == 0: fail bad\n")
+ if meta:
+  b.push(" if k == 1 { return Job.Empty }\n elif k == 2 { f = mk(2); return Job.One(f) }\n")
+  b.push(f" f = mk({tag}); s = f\"j={{k}}\"; Job.Pair(f, s)\n")
+ else:
+  b.push(f" if k == 1: Job.Empty elif k == 2: Job.One(mk(2)) else: Job.Pair(mk({tag}), f\"j={{k}}\")\n")
+ b.push("run(k uint) uint!bad uses alloc state:\n")
+ b.push(" defer { tr = tr * 10 + 8 }\n")
+ b.push(" j = make_job(k)?\n")
+ if meta:
+  b.push(" out = 0\n match j:\n  .Empty: out = 11\n")
+  b.push(f"  .One(f): out = f({base})\n")
+  b.push(f"  .Pair(f, s): out = f({base}) + s.len\n out\n")
+ else:
+  b.push(f" match j {{ .Empty: 11, .One(f): f({base}), .Pair(f, s): f({base}) + s.len }}\n")
+ b.push("main() uses io alloc state:\n")
+ b.push(" sum = 0\n")
+ b.push(" for k..5:\n")
+ if meta:
+  b.push("  v = run(k) catch { bad: 3 }\n  sum += v\n")
+ else:
+  b.push("  sum += run(k) !bad: 3\n")
+ b.push(" print_u(sum)\n print_u(tr)\n")
+
+// Family 2: Cell<T> interior mutability + const *Cell aliasing + OwnedFn / str.Buf
+_gen_cell_fn(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/cell\nimport std/io\nimport std/str\n", true)
+ a0 = 10 + _pick(r, 20); b0 = 1 + _pick(r, 9)
+ b.push("struct Ctx: n cell.Cell<uint>, fn_c cell.Cell<OwnedFn(uint) uint uses state>\n")
+ b.push("bump(p const *Ctx, x uint) uint uses alloc state:\n")
+ b.push(" cur = p.n.get()\n p.n.set(cur + x)\n")
+ b.push(f" old = p.fn_c.replace(mk({b0}))\n")
+ b.push(" old(cur)\n")
+ b.push("main() uses io alloc state:\n")
+ b.push(f" c = Ctx{{n=cell.new({a0} as uint) fn_c=cell.new(mk(1))}}\n")
+ b.push(" p const *Ctx = &c\n q const *Ctx = &c\n")
+ if meta:
+  b.push(" r1 = bump(p, 3)\n r2 = bump(q, 4)\n")
+  b.push(" cb = cell.new(str.repeat(\"ab\", 4))\n")
+  b.push(" prev = cb.replace(str.repeat(\"cd\", 6))\n")
+  b.push(" ln = prev.len\n prev.close()\n")
+  b.push(" fin = cell.into_inner(cb)\n")
+  b.push(" print_u(r1 + r2 + q.n.get() + ln + fin.len)\n print_u(tr)\n")
+ else:
+  b.push(" r1 = bump(p, 3) + bump(q, 4)\n")
+  b.push(" cb = cell.new(str.repeat(\"ab\", 4))\n")
+  b.push(" prev = cb.replace(str.repeat(\"cd\", 6))\n")
+  b.push(" fin = cell.into_inner(cb)\n")
+  b.push(" print_u(r1 + q.n.get() + prev.len + fin.len)\n print_u(tr)\n")
+
+// Family 3: Uninit<uint> + Arena + defer + ?? + early return
+_gen_arena_uninit(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/io\nimport std/mem\nimport std/str\n", false)
+ cap = 32 + _pick(r, 64); n = 2 + _pick(r, 4)
+ b.push("work(seed uint) uint uses alloc:\n")
+ b.push(f" a = mem.arena_new({cap})\n")
+ b.push(" u = mem.uninit<uint>()\n")
+ b.push(" u.write(seed + 1)\n")
+ b.push(" arr mem.Uninit<uint>[3]\n")
+ b.push(" for i..3: arr[i].write(seed + i)\n")
+ b.push(" acc = 0\n")
+ b.push(f" for i..{n}:\n")
+ if meta:
+  b.push("  sopt = a.dup(\"hello\")\n  s = sopt ?? \"x\"\n  acc += s.len + i\n")
+ else:
+  b.push("  acc += (a.dup(\"hello\") ?? \"x\").len + i\n")
+ b.push(" a.reset()\n")
+ if meta:
+  b.push(" s2 = a.dup(\"world!\") ?? \"\"\n acc += s2.len\n")
+ else:
+  b.push(" acc += (a.dup(\"world!\") ?? \"\").len\n")
+ b.push(" acc\n")
+ b.push("main() uses io alloc:\n")
+ b.push(" print_u(work(5) + work(11))\n")
+
+// Family 4: Generic slice/pointer/array structs + with blocks + iter.chunks/windows/refs
+_gen_generic_iter(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/io\nimport std/iter\n", false)
+ w = 1 + _pick(r, 3); v0 = 3 + _pick(r, 10)
+ b.push("struct ViewBox<T>: s const []T, tag uint\n")
+ b.push("ViewBox<T>.count_chunks(w uint) uint:\n")
+ b.push(" with(self)\n c = iter.chunks(s, w)\n tot = 0\n while c.next() as part: tot += part.len + tag\n tot\n")
+ b.push("struct ArrBox<T>: xs T[4], bias uint\n")
+ b.push("ArrBox<T>.sum_win() uint:\n")
+ b.push(" with(self)\n win = iter.windows(xs[..], 2)\n acc = 0\n while win.next() as p: acc += p.len + bias\n acc\n")
+ b.push("sum_refs(xs const []uint) uint:\n")
+ b.push(" it = iter.refs(xs)\n s = 0\n while it.next() as p: s += *p\n s\n")
+ b.push("main() uses io:\n")
+ b.push(f" a uint[5] = [{v0}, {v0 + 1}, {v0 + 2}, {v0 + 3}, {v0 + 4}]\n")
+ b.push(" vb = ViewBox<uint>{s=a[..] tag=2}\n")
+ b.push(f" ab = ArrBox<uint>{{xs=[{v0}, {v0 + 2}, {v0 + 4}, {v0 + 6}] bias=1}}\n")
+ if meta:
+  b.push(f" c1 = vb.count_chunks({w})\n c2 = ab.sum_win()\n c3 = sum_refs(a[1..4])\n")
+  b.push(" print_u(c1 + c2 + c3)\n")
+ else:
+  b.push(f" print_u(vb.count_chunks({w}) + ab.sum_win() + sum_refs(a[1..4]))\n")
+
+// Family 5: Computed aggregate receivers & projection cleanups
+_gen_proj_recv(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/io\nimport std/str\n", true)
+ k1 = 1 + _pick(r, 4); k2 = 5 + _pick(r, 4); arg = 3 + _pick(r, 10)
+ b.push("struct Holder: f OwnedFn(uint) uint uses state\n")
+ b.push("res_h(bad bool) Holder!e1 uses alloc:\n if bad: fail e1\n Holder{f=mk(1)}\n")
+ b.push("opt_h(bad bool) ?Holder uses alloc:\n if bad: return none\n Holder{f=mk(2)}\n")
+ b.push("main() uses io alloc state:\n")
+ b.push(" sum = 0\n")
+ b.push(" for i..2:\n  bad = i == 1\n")
+ if meta:
+  b.push(f"  h1 = if bad: Holder{{f=mk({k1})}} else: Holder{{f=mk({k2})}}\n  sum += h1.f({arg})\n")
+  b.push(f"  h2 = res_h(bad) !e1: Holder{{f=mk(3)}}\n  sum += h2.f({arg})\n")
+  b.push(f"  h3 = opt_h(bad) ?? Holder{{f=mk(4)}}\n  sum += h3.f({arg})\n")
+  b.push("  s1 = f\"k={i}\"\n  if s1.as_str() == \"k=1\": sum += 10\n")
+ else:
+  b.push(f"  sum += (if bad: Holder{{f=mk({k1})}} else: Holder{{f=mk({k2})}}).f({arg})\n")
+  b.push(f"  sum += (res_h(bad) !e1: Holder{{f=mk(3)}}).f({arg})\n")
+  b.push(f"  sum += (opt_h(bad) ?? Holder{{f=mk(4)}}).f({arg})\n")
+  b.push("  if f\"k={i}\" == \"k=1\": sum += 10\n")
+ b.push(" print_u(sum)\n print_u(tr)\n")
+
+// Family 6: Adversarial ownership/lifetime probes (parity + soundness stress)
+_gen_adversarial(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ kind = _pick(r, 6)
+ if kind == 0:
+  // OwnedFn capturing a str view from a local Buf, then mutating Buf
+  _hdr(b, "import std/io\nimport std/str\n", false)
+  b.push("main() uses io alloc:\n b = str.repeat(\"AAAA\", 16)\n s = b.as_str()\n")
+  if meta:
+   b.push(" f OwnedFn() uint = move || { s[0] as uint }\n b.reserve(65536)\n print_u(f())\n")
+  else:
+   b.push(" b.reserve(65536)\n f OwnedFn() uint = move || { s[0] as uint }\n print_u(f())\n")
+ elif kind == 1:
+  // Cell<str.Buf> view invalidated by replace through aliased const *Cell
+  _hdr(b, "import std/cell\nimport std/io\nimport std/str\n", false)
+  b.push("main() uses io alloc:\n c = cell.new(str.repeat(\"AAAA\", 16))\n p const *cell.Cell<str.Buf> = &c\n")
+  b.push(" old = p.replace(str.repeat(\"BBBB\", 16))\n s = old.as_str()\n")
+  if meta:
+   b.push(" old.close()\n print_u(s[0] as uint)\n")
+  else:
+   b.push(" _ = old.len\n print_u(s[0] as uint)\n")
+ elif kind == 2:
+  // Generic struct with const *?OwnedFn read-only borrow vs move
+  _hdr(b, "import std/io\n", true)
+  b.push("peek(p const *?OwnedFn(uint) uint uses state) uint uses state:\n")
+  b.push(" if f = *p: f(1) else: 0\n")
+  b.push("main() uses io alloc state:\n o ?OwnedFn(uint) uint uses state = mk(3)\n print_u(peek(&o))\n")
+ elif kind == 3:
+  // with(s) + mutating or closing s inside with block
+  _hdr(b, "import std/io\nimport std/str\n", false)
+  b.push("struct W: b str.Buf, n uint\n")
+  b.push("main() uses io alloc:\n w = W{b=str.repeat(\"hi\", 8) n=3}\n")
+  b.push(" with(w):\n  v = b.as_str()\n")
+  if meta:
+   b.push("  b.reserve(4096)\n  print_u(v.len + n)\n")
+  else:
+   b.push("  print_u(v.len + n)\n")
+ elif kind == 4:
+  // Returning concrete move closure vs OwnedFn capturing local pointer
+  _hdr(b, "import std/io\n", false)
+  b.push("mk_bad() (OwnedFn() uint) uses alloc:\n x = 42\n p = &x\n move || { *p }\n")
+  b.push("main() uses io alloc:\n f = mk_bad()\n print_u(f())\n")
+ else:
+  // Reassigning OwnedFn in loop with break/continue + defer
+  _hdr(b, "import std/io\n", true)
+  b.push("main() uses io alloc state:\n f = mk(1)\n")
+  b.push(" for i..4:\n  if i == 1 { f = mk(2); continue }\n  if i == 3: break\n  tr += f(i)\n")
+  b.push(" print_u(tr)\n")
+
+// Family 7: Nested closures + OwnedFn capturing OwnedFn + Vec<Cell<uint>>
+_gen_nested_fn_cell(b *str.Buf, r *rand.Rng, meta bool) uses alloc:
+ _hdr(b, "import std/cell\nimport std/io\nimport std/vec\n", true)
+ d1 = 1 + _pick(r, 4); d2 = 5 + _pick(r, 4)
+ b.push("wrap(a, b uint) (OwnedFn(uint) uint uses state) uses alloc:\n")
+ b.push(" f1 = mk(a)\n f2 = mk(b)\n move |x| { f1(x) + f2(x + 1) }\n")
+ b.push("main() uses io alloc state:\n")
+ b.push(" vc = vec.new<cell.Cell<uint>>()\n")
+ b.push(" for i..4: vc.push(cell.new(i + 1))\n")
+ b.push(f" wf = wrap({d1}, {d2})\n")
+ b.push(" sum = 0\n")
+ if meta:
+  b.push(" for i..vc.len:\n  cur = vc[i].get()\n  vc[i].set(cur + 2)\n  sum += wf(vc[i].get())\n")
+ else:
+  b.push(" for i..vc.len { vc[i].set(vc[i].get() + 2); sum += wf(vc[i].get()) }\n")
+ b.push(" print_u(sum)\n print_u(tr)\n")
+
+/// Generate a deterministic 0-trust .qq program for (seed, meta).
+gen_program(seed uint, meta bool) str.Buf uses alloc:
+ b = str.buf_with_cap(1024)
+ r = rand.rng(seed * 0x9e3779b97f4a7c15 + 0x517cc1b727220a95)
+ fam = seed % 8
+ if fam == 0: _gen_owned_fn(&b, &r, meta)
+ elif fam == 1: _gen_enum_fn(&b, &r, meta)
+ elif fam == 2: _gen_cell_fn(&b, &r, meta)
+ elif fam == 3: _gen_arena_uninit(&b, &r, meta)
+ elif fam == 4: _gen_generic_iter(&b, &r, meta)
+ elif fam == 5: _gen_proj_recv(&b, &r, meta)
+ elif fam == 6: _gen_adversarial(&b, &r, meta)
+ else: _gen_nested_fn_cell(&b, &r, meta)
+ b
+
+_write_pair(dir str, seed uint) !open|write uses io alloc:
+ p0 = f"{dir}/s{seed}_a.qq"
+ p1 = f"{dir}/s{seed}_b.qq"
+ b0 = gen_program(seed, false)
+ b1 = gen_program(seed, true)
+ fs.write_all(p0.as_str(), b0.as_str())?
+ fs.write_all(p1.as_str(), b1.as_str())?
+
+main() uses io alloc panic:
+ argc = os.argc()
+ if argc >= 4 && os.argv(1) == "emit":
+  seed = str.parse_u64(os.argv(2)) !_: 0
+  meta = (str.parse_u64(os.argv(3)) !_: 0) != 0
+  b = gen_program(seed, meta)
+  io.print(b.as_str())
+  return
+ if argc >= 5 && os.argv(1) == "write":
+  dir = os.argv(2)
+  start = str.parse_u64(os.argv(3)) !_: 0
+  cnt = str.parse_u64(os.argv(4)) !_: 64
+  for i..cnt:
+   _write_pair(dir, start + i) !_: trap()
+  io.println(f"WROTE_{cnt}_PAIRS")
+  return
+ cnt = 64
+ if argc >= 2:
+  cnt = str.parse_u64(os.argv(1)) !_: 64
+  if cnt == 0: cnt = 64
+ for i..cnt:
+  b0 = gen_program(i, false)
+  b1 = gen_program(i, true)
+  assert(b0.len > 40 && b1.len > 40)
+  assert(!str.contains(b0.as_str(), "trust"))
+  assert(!str.contains(b1.as_str(), "trust"))
+ io.println(f"FUZZ_OWNER_{cnt}_OK")

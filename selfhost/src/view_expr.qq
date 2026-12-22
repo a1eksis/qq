@@ -25,10 +25,13 @@ struct View:
  comments Vec<uint>
  else_at Vec<uint>
  writes Vec<uint>
- tests,block_start,js_start,go_ret,py_suffix,go_prefix uint
+ tests,block_start,js_start,go_ret,go_expected,py_suffix,go_prefix uint
  names Vec<Binding>
- globals,py_writes,py_nonlocals,py_captures,result_names Vec<str>
+ globals,py_writes,py_nonlocals,py_captures,result_names,source_names Vec<str>
  receiver,fields_of,go_err,go_result,js_err str
+ replace_name str
+ replace_id uint
+ replace_optional bool
  go_enums Vec<str>
  modules Vec<Namespace>
 
@@ -115,7 +118,12 @@ View.ty(id uint) uses alloc:
  if id==NO: return
  t=tys[id]
  if t.kind in TE_QUAL,TE_GENERIC||(t.kind==TE_ARRAY&&t.c==0&&t.s2.len>0&&t.s2!="len"): qualify(t.s)
- if t.kind==TE_NAMED: put(t.s)
+ if t.kind==TE_NAMED:
+  if lang==JS&&t.s in "bool","str","byte","half","word","uint","int","u8","u16","u32","u64","i8","i16","i32","i64","f32","f64":
+   put(if t.s=="bool": "boolean" elif t.s=="str": "string" else: "number")
+  elif lang==JS&&t.s=="void": put("void")
+  elif lang==JS&&t.s=="bytes": put("Uint8Array")
+  else: put(t.s)
  elif t.kind==TE_QUAL {put(t.s);put(".");put(t.s2,true)}
  elif t.kind==TE_GENERIC:
   if t.s.len>0 {put(t.s);put(".")}
@@ -202,6 +210,9 @@ View._num_kind(id uint) uint:
   return if k==_LITERAL: _INT else: k
  if e.kind==EK_BINARY: return _both(e)
  if e.kind==EK_IDENT: if x=binding(e.s): return _numeric(x.ty)
+ if e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT&&!known(exprs[e.a].s):
+  for f in fndecls:
+   if f.name==exprs[e.a].s&&f.recv.len==0&&f.tp_n==0&&f.ret!=NO: return _numeric(f.ret)
  if e.kind==EK_FIELD&&e.s=="len": return _UINT
  if e.kind==EK_IDENT||e.kind==EK_FIELD:
   recv=receiver
@@ -230,6 +241,8 @@ View._both(e Expr) uint:
 
 View.integer_pair(e Expr) bool: _both(e) in _LITERAL,_UINT,_INT
 View.unsigned_pair(e Expr) bool: _both(e) in _LITERAL,_UINT
+View.signed_value(id uint) bool: _num_kind(id)==_INT
+View.unsigned_value(id uint) bool: _num_kind(id)==_UINT
 // Mixed and/or conditions are easier to scan with the tighter pair grouped.
 View._operand_prec(op,id,prec uint) uint:
  if lang==GO||!(op in BO_LAND,BO_LOR): return prec
@@ -240,6 +253,8 @@ View._operand_prec(op,id,prec uint) uint:
 
 View.binary(e Expr,outer uint,tight bool=false) uses alloc:
  with tree
+ if e.a==BO_LAND&&exprs[e.b].kind==EK_BOOL&&!exprs[e.b].flag {put(style("False","false","false"));return}
+ if e.a==BO_LOR&&exprs[e.b].kind==EK_BOOL&&exprs[e.b].flag {put(style("True","true","true"));return}
  p=if lang==PY: _PY_PREC[e.a] elif lang==JS: _JS_PREC[e.a] else: view_go.PREC[e.a]
  prec=p as uint
  division=lang!=GO&&e.a==BO_DIV
@@ -278,11 +293,29 @@ View.binding(name str) ?Binding:
   if x.name==name: return x
  none
 View.known(name str) bool: binding(name)!=none
-
 has_name(items const []str,name str) bool:
  for k in items: if k==name: return true
  false
 
+// A local declaration inside a projected closure shadows an outer capture.
+block_declared(ctx const *Ctx,start,count uint,name str) bool:
+ for i..count:
+  st=ctx.stmts[ctx.ids[start+i]]
+  if st.kind==SK_DECL&&st.s==name: return true
+  if st.kind==SK_ASSIGN&&st.b==AO_SET&&ctx.exprs[st.a].kind==EK_IDENT&&ctx.exprs[st.a].s==name&&ctx.exprs[st.c].kind==EK_LAMBDA: return true
+  if st.kind==SK_IF:
+   b=ctx.ifs[st.a]
+   if block_declared(ctx,b.th_s,b.th_n,name)||block_declared(ctx,b.eb_s,b.eb_n,name): return true
+   for j..b.el_n: if block_declared(ctx,ctx.elifs[b.el_s+j].b_s,ctx.elifs[b.el_s+j].b_n,name): return true
+  elif st.kind==SK_MATCH:
+   for j..st.c:
+    a=ctx.arms[st.b+j]
+    if block_declared(ctx,a.b_s,a.b_n,name): return true
+  elif st.kind in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
+   if block_declared(ctx,st.c,st.d,name): return true
+  elif st.kind in SK_TRUST,SK_DEFER:
+   if block_declared(ctx,st.a,st.b,name): return true
+ false
 View.field(name str) bool:
  with tree
  if receiver.len==0||known(name): return false
@@ -332,9 +365,11 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
   if lang==GO&&arg.kind==EK_LAMBDA&&!arg.flag:
    sig=view_names.parameter(self,e,i)
    if sig<tys.len&&tys[sig].kind in TE_FNPTR,TE_CLOSURE&&tys[sig].b==arg.b {view_lit.callback(self,arg,sig);continue}
+  expected=if lang==GO: view_names.parameter(self,e,i) else: NO
+  old_expected=go_expected;go_expected=expected
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
+  go_expected=old_expected
  hint(view_layout.END);put(")")
-
 View.value_arms(b IfData,stable bool=false) bool: view_lit.value_arms(self,b,stable)
 View.inline_if(b IfData) uses alloc: view_lit.inline_if(self,b)
 
@@ -357,6 +392,9 @@ View._recover(e Expr):
 View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  with tree
  if raw||id==NO: return
+ if id==replace_id:
+  if lang==GO&&replace_optional: put("*")
+  put(replace_name);return
  e=exprs[id];k=e.kind
  if k==EK_NONE: put(style("None","null","nil"))
  elif k in EK_INT,EK_BOOL,EK_STR:
@@ -431,12 +469,14 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  elif k==EK_ARRAY: view_lit.array(self,e)
  elif k==EK_LAMBDA&&e.flag: view_lit.moved(self,id,e)
  elif k==EK_LAMBDA&&lang==JS&&(e.d!=1||stmts[ids[e.c]].kind!=SK_EXPR||exprs[stmts[ids[e.c]].a].kind==EK_IF): view_lit.callback(self,e)
- elif k==EK_LAMBDA: view_lit.selector(self,e,outer)
+ elif k==EK_LAMBDA: view_lit.selector(self,id,e,outer)
  elif k==EK_IF:
   wrap=outer>0&&lang!=GO&&!(lang==PY&&ifs[e.a].bind=="$v")
   if wrap: put("(")
   view_lit.inline_if(self,ifs[e.a])
   if wrap: put(")")
+ elif k==EK_MATCH:
+  if !view_match.expression(self,e,outer): raw=true
  elif k==EK_TRY:
   if lang!=GO&&!optional_result: expr(e.a,outer)
   else {helper("propagate");expr(e.a);put(")")}
@@ -451,6 +491,7 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   st=stmts[ids[e.a]]
   if st.kind!=SK_EXPR {raw=true;return}
   put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")
+ elif k==EK_TRUST: view_trust.expression(self,e)
  elif k==EK_DOTIDENT: view_names.variant(self,e.s)
  elif k==EK_INDEX&&e.flag {helper("get_optional");expr(e.a);put(", ");expr(e.b);put(")")}
  elif k==EK_FSTR:

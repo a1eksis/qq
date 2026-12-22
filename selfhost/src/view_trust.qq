@@ -1,0 +1,157 @@
+/// Render block-valued trust expressions when their control flow can stay local.
+import ast.*
+import std/str
+import view_expr.*
+import view_block
+import view_layout
+
+_trust_expr_safe(ctx const *Ctx,id uint) bool:
+ if id==NO: return true
+ e=ctx.exprs[id]
+ if e.kind in EK_TRY,EK_CATCH: return false
+ // A callback keeps its own return and error context when projected.
+ if e.kind==EK_LAMBDA: return true
+ if e.kind in EK_UNARY,EK_ADDROF,EK_DEREF,EK_FIELD: return _trust_expr_safe(ctx,e.a)
+ if e.kind==EK_BINARY: return _trust_expr_safe(ctx,e.b)&&_trust_expr_safe(ctx,e.c)
+ if e.kind==EK_COALESCE: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)
+ if e.kind==EK_GENERIC_REF: return _trust_expr_safe(ctx,e.a)
+ if e.kind==EK_CAST: return _trust_expr_safe(ctx,e.b)
+ if e.kind==EK_CALL:
+  if !_trust_expr_safe(ctx,e.a): return false
+  for i..ctx.explicit_args(&e): if !_trust_expr_safe(ctx,ctx.cargs[e.d+i].val): return false
+  return true
+ if e.kind==EK_INDEX: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)
+ if e.kind==EK_SLICE: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)&&_trust_expr_safe(ctx,e.c)
+ if e.kind==EK_CHAINED:
+  for i..e.b: if !_trust_expr_safe(ctx,ctx.ids[e.a+i]): return false
+  return true
+ if e.kind==EK_IN:
+  if !_trust_expr_safe(ctx,e.a): return false
+  for i..e.c: if !_trust_expr_safe(ctx,ctx.ids[e.b+i]): return false
+  return true
+ if e.kind==EK_STRUCT:
+  for i..e.c: if !_trust_expr_safe(ctx,ctx.lfields[e.b+i].val): return false
+  return true
+ if e.kind==EK_ARRAY:
+  for i..e.b: if !_trust_expr_safe(ctx,ctx.ids[e.a+i]): return false
+  return true
+ if e.kind==EK_IF:
+  b=ctx.ifs[e.a]
+  if !_trust_expr_safe(ctx,b.cond)||!_trust_block_safe(ctx,b.th_s,b.th_n,0)||!_trust_block_safe(ctx,b.eb_s,b.eb_n,0): return false
+  for i..b.el_n:
+   part=ctx.elifs[b.el_s+i]
+   if !_trust_expr_safe(ctx,part.cond)||!_trust_block_safe(ctx,part.b_s,part.b_n,0): return false
+  return true
+ if e.kind==EK_MATCH:
+  if !_trust_expr_safe(ctx,e.a): return false
+  for i..e.c:
+   arm=ctx.arms[e.b+i]
+   if !_trust_block_safe(ctx,arm.b_s,arm.b_n,0): return false
+  return true
+ if e.kind==EK_TRUST: return _trust_block_safe(ctx,e.a,e.b,0)
+ if e.kind==EK_FSTR:
+  for i..e.c:
+   item=ctx.ids[e.a+i]
+   if !_trust_expr_safe(ctx,item): return false
+  return true
+ true
+
+_trust_block_safe(ctx const *Ctx,start,count,loops uint) bool:
+ for i..count:
+  st=ctx.stmts[ctx.ids[start+i]]
+  if st.kind in SK_RETURN,SK_FAIL,SK_WITH: return false
+  if st.kind==SK_BREAK||st.kind==SK_CONT:
+   if loops==0: return false
+  if st.kind==SK_EXPR:
+   if !_trust_expr_safe(ctx,st.a): return false
+  elif st.kind==SK_DECL:
+   if !_trust_expr_safe(ctx,st.b): return false
+  elif st.kind==SK_ASSIGN:
+   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
+  elif st.kind==SK_INCDEC:
+   if !_trust_expr_safe(ctx,st.a): return false
+  elif st.kind==SK_GUARD:
+   if st.b==GK_RETURN||st.b==GK_FAIL||((st.b==GK_BREAK||st.b==GK_CONT)&&loops==0): return false
+   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
+  elif st.kind==SK_IF:
+   b=ctx.ifs[st.a]
+   if !_trust_expr_safe(ctx,b.cond)||!_trust_block_safe(ctx,b.th_s,b.th_n,loops)||!_trust_block_safe(ctx,b.eb_s,b.eb_n,loops): return false
+   for j..b.el_n:
+    part=ctx.elifs[b.el_s+j]
+    if !_trust_expr_safe(ctx,part.cond)||!_trust_block_safe(ctx,part.b_s,part.b_n,loops): return false
+  elif st.kind==SK_MATCH:
+   if !_trust_expr_safe(ctx,st.a): return false
+   for j..st.c:
+    arm=ctx.arms[st.b+j]
+    if !_trust_block_safe(ctx,arm.b_s,arm.b_n,loops): return false
+  elif st.kind==SK_WHILE:
+   if !_trust_expr_safe(ctx,st.a)||!_trust_block_safe(ctx,st.b,st.c,loops+1): return false
+  elif st.kind==SK_FOR_RANGE:
+   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.b)||!_trust_expr_safe(ctx,st.filter)||!_trust_block_safe(ctx,st.c,st.d,loops+1): return false
+  elif st.kind==SK_FOR_ITER:
+   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.b)||!_trust_expr_safe(ctx,st.filter)||!_trust_block_safe(ctx,st.c,st.d,loops+1): return false
+  elif st.kind==SK_UNPACK:
+   if !_trust_expr_safe(ctx,st.c): return false
+  elif st.kind==SK_USE:
+   if !_trust_expr_safe(ctx,st.a): return false
+  elif st.kind in SK_TRUST,SK_DEFER:
+   // Nested trust keeps its surrounding loop context. A defer starts a new
+   // control context and can use only loops inside its own body.
+   if !_trust_block_safe(ctx,st.a,st.b,if st.kind==SK_TRUST: loops else: 0): return false
+  elif st.kind!=SK_BREAK&&st.kind!=SK_CONT: return false
+ true
+
+_trust_name_used(source str,line,salt uint) bool:
+ buf=Buf{};buf.push("_qq_trust_");buf.push_u64(line);buf.push_byte('_');buf.push_u64(salt)
+ str.contains(source,buf.as_str())
+
+expression(use v *View,e Expr) uses alloc:
+ with tree
+ if e.b==0||!_trust_block_safe(tree,e.a,e.b,0) {raw=true;return}
+ last=stmts[ids[e.a+e.b-1]]
+ if last.kind!=SK_EXPR {raw=true;return}
+ if lang==GO&&exprs[last.a].kind==EK_CALL {raw=true;return}
+ if lang==PY:
+  // A Python helper can only replace a whole statement value.
+  view_layout.flush(v)
+  start=row_start;finish=out.len;prefix=Buf{};prefix.push(out.as_str()[start..finish])
+  indent=depth*4
+  if prefix.len<indent {raw=true;return}
+  code=prefix.as_str()[indent..]
+  if code.len>0&&!str.ends_with(code," = ")&&!str.ends_with(code,"return ") {raw=true;return}
+  out.truncate(start);out.push(prefix.as_str()[..indent])
+  salt=source_names.len
+  while _trust_name_used(src,e.line,salt): salt++
+  name=Buf{};name.push("_qq_trust_");name.push_u64(e.line);name.push_byte('_');name.push_u64(salt)
+  helper=tree.sp.take(&name);slot=source_names.len;source_names.push(helper)
+  v.put("def ");v.put(source_names[slot]);v.put("()")
+  v.begin()
+  capture=py_captures.len;site_mark=sites.len
+  for i..names.len:
+   binding=names[i].name
+   if !block_declared(tree,e.a,e.b,binding)&&!has_name(py_captures.as_slice(),binding): py_captures.push(binding)
+  view_block.render(v,e.a,e.b,true)
+  v.end_block()
+  py_captures.truncate(capture)
+  v.line(seen)
+  call_start=out.len
+  out.push(prefix.as_str()[indent..])
+  v.put(if e.flag: "trust_arena(" else: "trust(")
+  v.put(source_names[slot]);v.put("())")
+  shift=call_start-(start+indent)
+  for i..site_mark:
+   if sites[i].view>=start+indent&&sites[i].view<finish: sites[i].view+=shift
+  return
+ if lang==GO:
+  v.put(if e.flag: "trust_arena(" else: "trust(")
+  v.put("func() auto");v.begin()
+  fall=go_fallible;opt=optional_result
+  go_fallible=false;optional_result=false
+  view_block.render(v,e.a,e.b,true)
+  go_fallible=fall;optional_result=opt
+  v.end_block();v.put("())")
+ else:
+  v.put(if e.flag: "trust_arena(" else: "trust(")
+  v.put("(() =>");v.begin()
+  view_block.render(v,e.a,e.b,true)
+ v.end_block();v.put(")())")

@@ -482,6 +482,13 @@ _run_joins(seed uint) uint uses mem:
  acc ^= _pt_scan("Q", x) + _pt_scan(hay, y)
  if sp = _my_split(hay, hay[3..5]): acc ^= sp.0.len * 13 + sp.1.len * 29
  if sp2 = _my_split(hay, "ZZZ"): acc ^= sp2.0.len else: acc ^= 777
+ // Exercise direct-x64 SROA fast-unpack guard against reversing `str.rsplit_once` to first-match.
+ rs_in = "select<T>(cb Fn(T) T uses io"
+ rl, rr = str.rsplit_once(rs_in, " ") else {{ acc ^= 9999; ("", "") }}
+ acc ^= rl.len * 17 + rr.len * 43 + (rl[rl.len - 1] as uint) * 3 + (rr[0] as uint)
+ if rpair = str.rsplit_once(rs_in, " "): acc ^= rpair.0.len * 19 + rpair.1.len * 53
+ rp_l, rp_r = str.rsplit_once("a/b/c", "/") else {{ acc ^= 8888; ("", "") }}
+ acc ^= rp_l.len * 23 + rp_r.len * 61 + (rp_l[rp_l.len - 1] as uint) + (rp_r[0] as uint)
  acc ^= _scan_all_bytes(hay, seed & 0xff)
  w_acc = acc
  w_arr uint[8] = [arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7]]

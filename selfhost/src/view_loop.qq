@@ -1,0 +1,224 @@
+/// Render loops and lower optional exits in loop conditions.
+import ast.*
+import view_expr.*
+import view_names
+import view_lit
+import view_place
+import view_block
+
+_optional_ret(use v *View,id uint) uint:
+ with tree
+ e=exprs[id]
+ if e.kind!=EK_CALL: return NO
+ di=view_names.declaration(v,e)
+ if di==NO: return NO
+ ret=fndecls[di].ret
+ if ret>=tys.len||tys[ret].kind!=TE_OPT: return NO
+ ret
+
+_option_expr(use v *View,id uint) uint:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_CATCH: return e.a
+ if e.kind==EK_IF&&ifs[e.a].bind=="$v": return ifs[e.a].cond
+ NO
+
+_fallback(use v *View,id uint) (uint,uint):
+ with tree
+ e=exprs[id]
+ if e.kind==EK_CATCH: return (carms[e.b].b_s,carms[e.b].b_n)
+ if e.kind==EK_IF&&ifs[e.a].bind=="$v": return (ifs[e.a].eb_s,ifs[e.a].eb_n)
+ (NO,0)
+
+_exit_kind(use v *View,id uint) uint:
+ with tree
+ e=exprs[id]
+ if _option_expr(v,id)==NO||_optional_ret(v,_option_expr(v,id))==NO: return NO
+ if e.kind==EK_CATCH&&(e.c!=1||carms[e.b].tag_n!=0): return NO
+ start,count=_fallback(v,id)
+ if count!=1: return NO
+ kind=stmts[ids[start]].kind
+ if kind in SK_CONT,SK_BREAK: return kind
+ NO
+
+_has_exit(use v *View,id uint,level uint=0) bool:
+ with tree
+ if id>=exprs.len||level>8: return false
+ if _exit_kind(v,id)!=NO: return true
+ e=exprs[id]
+ if e.kind==EK_BINARY:
+  return _has_exit(v,e.b,level+1)||_has_exit(v,e.c,level+1)
+ if e.kind==EK_UNARY: return _has_exit(v,e.b,level+1)
+ false
+
+_find_exit(use v *View,id uint,level uint=0) uint:
+ with tree
+ if id>=exprs.len||level>8: return NO
+ e=exprs[id]
+ if _exit_kind(v,id)!=NO: return id
+ if e.kind==EK_BINARY:
+  left=_has_exit(v,e.b,level+1);right=_has_exit(v,e.c,level+1)
+  if left&&right: return NO
+  if left: return _find_exit(v,e.b,level+1)
+  if !right||e.a in BO_LAND,BO_LOR: return NO
+  if exprs[e.b].kind in EK_INT,EK_FLOAT,EK_BOOL,EK_CHAR,EK_STR,EK_NONE: return _find_exit(v,e.c,level+1)
+  return NO
+ if e.kind==EK_UNARY: return _find_exit(v,e.b,level+1)
+ NO
+
+_generated(use v *View,prefix str,line uint) str uses alloc:
+ buf=Buf{};buf.push(prefix);buf.push_u64(line)
+ while !v.available(buf.as_str())||has_name(v.source_names.as_slice(),buf.as_str()): buf.push_byte('_')
+ name=tree.sp.take(&buf);v.source_names.push(name);name
+
+_temp(use v *View,id uint) str uses alloc:
+ _generated(v,"qq_option",tree.exprs[id].line)
+
+_signal(use v *View,s Stmt) str uses alloc:
+ _generated(v,"qq_exit",s.line)
+
+_none(use v *View,name str):
+ v.put(if lang==JS: "if (" else: "if ");v.put(name);v.put(v.style(" is None"," === null"," == nil"))
+ if lang==JS: v.put(")")
+ v.begin()
+
+_prepare_exit(use v *View,id uint,kind uint) str uses alloc:
+ with tree
+ e=exprs[id]
+ if _exit_kind(v,id)!=kind {raw=true;return ""}
+ name=_temp(v,id)
+ v.put(if lang==JS: "const " else: "");v.put(name)
+ v.put(if lang==GO: " := " else: " = ");v.expr(_option_expr(v,id));v.line(seen)
+ _none(v,name)
+ start,count=_fallback(v,id);view_block.emit_body(v,start,count);v.end_block();v.line(seen)
+ name
+
+_prepare_signal(use v *View,id uint,kind uint,signal str) str uses alloc:
+ with tree
+ e=exprs[id]
+ if _exit_kind(v,id)!=kind {raw=true;return ""}
+ name=_temp(v,id)
+ v.put(if lang==JS: "const " else: "");v.put(name)
+ v.put(if lang==GO: " := " else: " = ");v.expr(_option_expr(v,id));v.line(seen)
+ _none(v,name)
+ v.line(seen);v.put(signal);v.put(" = ");v.put(v.style("True","true","true"));v.line(seen);v.put("break");v.end_block();v.line(seen)
+ name
+
+_restore(v *View,id uint,name str,optional bool):
+ v.replace_id=id;v.replace_name=name;v.replace_optional=optional
+
+_while_exit(use v *View,s Stmt,id uint,kind uint) uses alloc:
+ with tree
+ skip=_generated(v,"qq_skip",s.line)
+ v.put(if lang==JS: "let " else: "");v.put(skip);v.put(if lang==GO: " := " else: " = ");v.put(v.style("False","false","false"));v.line(seen)
+ v.put(if lang==JS: "while (true)" elif lang==GO: "for" else: "while True");v.begin();v.line(seen)
+ name=_prepare_signal(v,id,kind,skip)
+ _restore(v,id,name,true)
+ view_block.emit_unless(v,s.a);v.line(seen);v.put("break");v.end_block()
+ view_block.emit_invariants(v,s)
+ view_block.emit_body(v,s.b,s.c,false,s.s)
+ v.end_block();v.line(seen)
+ v.replace_id=NO;v.replace_name="";v.replace_optional=false
+ v.put("if ")
+ if lang==JS {v.put("(");v.put(skip);v.put(")")} else: v.put(skip)
+ v.begin();v.line(seen);v.put(if kind==SK_CONT: "continue" else: "break");v.end_block()
+
+render(use v *View,s Stmt) uses alloc:
+ with tree
+ old_id=v.replace_id;old_name=v.replace_name;old_optional=v.replace_optional
+ if s.kind==SK_WHILE:
+  id=_find_exit(v,s.a)
+  if id!=NO:
+   kind=_exit_kind(v,id);_while_exit(v,s,id,kind)
+   v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return
+  cond=exprs[s.a]
+  if lang!=PY&&s.flag:
+   v.put(if lang==JS: "while (true)" else: "for");v.begin();v.line(seen)
+   view_place.missing(v,s.a,s.s);v.line(seen);v.put("break");v.end_block()
+  elif lang==GO&&cond.kind==EK_BOOL&&cond.flag {v.put("for");v.begin()}
+  else: view_block.emit_condition(v,if lang==GO: "for " else: "while ",s.a,s.s)
+  view_block.emit_invariants(v,s)
+  view_block.emit_body(v,s.b,s.c,false,s.s);v.end_block()
+  v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return
+ range=s.kind==SK_FOR_RANGE
+ guard=if range: s.filter else: s.b
+ lower_exit=NO;bound=NO
+ if range {lower_exit=_find_exit(v,s.a);bound=_find_exit(v,s.b)}
+ guard_exit=if guard!=NO: _find_exit(v,guard) else: NO
+ range_lo=""
+ if range&&(lower_exit!=NO||(bound!=NO&&exprs[s.a].kind!=EK_INT)):
+  range_lo=_generated(v,"qq_start",s.line)
+  if lower_exit!=NO:
+   lower_name=_prepare_exit(v,lower_exit,_exit_kind(v,lower_exit))
+   if raw {v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return}
+   _restore(v,lower_exit,lower_name,true)
+  v.put(if lang==JS: "const " else: "");v.put(range_lo);v.put(if lang==GO: " := " else: " = ");v.expr(s.a);v.line(seen)
+  v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional
+  if raw {v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return}
+ if bound!=NO:
+  bound_name=_prepare_exit(v,bound,_exit_kind(v,bound))
+  if raw {v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return}
+  _restore(v,bound,bound_name,true)
+ signal=""
+ if guard_exit!=NO:
+  signal=_signal(v,s)
+  v.put(if lang==JS: "let " else: "");v.put(signal);v.put(if lang==GO: " := " else: " = ");v.put(v.style("False","false","false"));v.line(seen)
+ structural=!range&&(s.flag||lang==GO)&&view_lit.structural(v,exprs[s.a])
+ v.put(if lang==JS: "for (" else: "for ")
+ if range:
+  lo=exprs[s.a]
+  zero=lo.kind==EK_INT&&lo.ival==0
+  if lang==GO&&zero&&!s.flag:
+   if s.s!="_" {v.put(s.s);v.put(" := ")}
+   v.put("range ");v.expr(s.b)
+  // qq evaluates both bounds once. Inclusive iteration stops even at uint.max.
+  elif lang==PY||s.flag||exprs[s.b].kind!=EK_INT||s.s=="_":
+   if lang==GO:
+    v.put(s.s);v.put(if s.s=="_": " = range " else: " := range ")
+   else:
+    if lang==JS: v.put("const ")
+    v.put(s.s);v.put(if lang==PY: " in " else: " of ")
+   if s.flag: v.helper(if lang==PY: "range_inclusive" else: "rangeInclusive")
+   else: v.helper(if lang==GO: "rangeFrom" else: "range")
+   v.hint(view_layout.ARGS)
+   if !zero||s.flag||lang==JS {if range_lo.len>0: v.put(range_lo) else: v.expr(s.a);v.comma()}
+   v.expr(s.b);v.hint(view_layout.END);v.put(")")
+  else:
+   if lang==JS: v.put("let ")
+   v.put(s.s);v.put(if lang==GO: " := " else: " = ");if range_lo.len>0: v.put(range_lo) else: v.expr(s.a)
+   v.put("; ");v.put(s.s);v.put(" < ");v.expr(s.b)
+   v.put("; ");v.put(s.s);v.put("++")
+ elif lang==GO:
+  if s.flag||!structural {v.put(if s.flag: s.s2 else: "_");v.put(", ")}
+  v.put(s.s);v.put(if s.s=="_"&&(!s.flag||s.s2=="_"): " = range " else: " := range ")
+  if exprs[s.a].kind==EK_STRUCT {v.put("(");v.expr(s.a);v.put(")")} else: v.expr(s.a)
+ else:
+  if lang==JS: v.put(if s.flag: "const [" else: "const ")
+  if s.flag {v.put(s.s2);v.put(", ")}
+  v.put(s.s)
+  if s.flag&&lang==JS: v.put("]")
+  v.put(if lang==PY: " in " else: " of ")
+  if s.flag&&!structural&&lang==PY: v.put("enumerate(")
+  v.expr(s.a)
+  if s.flag&&!structural: v.put(if lang==JS: ".entries()" else: ")")
+ if lang==JS: v.put(")")
+ v.begin()
+ mark=names.len
+ names.push(Binding{name=s.s ty=if lang!=JS&&range: NO-1 else: NO})
+ names.push(Binding{name=s.s2 ty=if lang==PY&&!range&&s.flag&&!structural: NO-1 else: NO})
+ if guard_exit!=NO:
+  v.line(seen)
+  kind=_exit_kind(v,guard_exit);name=_prepare_signal(v,guard_exit,kind,signal)
+  if raw {names.truncate(mark);v.end_block();v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional;return}
+  _restore(v,guard_exit,name,true)
+ if guard!=NO:
+  if guard_exit==NO: v.line(seen)
+  view_block.emit_unless(v,guard);v.line(seen);v.put("continue");v.end_block()
+ view_block.emit_invariants(v,s)
+ view_block.emit_body(v,s.c,s.d)
+ names.truncate(mark);v.end_block()
+ if guard_exit!=NO:
+  v.line(seen);v.put("if ")
+  if lang==JS {v.put("(");v.put(signal);v.put(")")} else: v.put(signal)
+  v.begin();v.line(seen);v.put(if _exit_kind(v,guard_exit)==SK_CONT: "continue" else: "break");v.end_block()
+ v.replace_id=old_id;v.replace_name=old_name;v.replace_optional=old_optional

@@ -1,0 +1,137 @@
+/// RV64 verifier state and transfer helpers.
+pkg rv_sext(v, bits uint) int { sh = 64 - bits; ((v << sh) as int) >> sh }
+
+pkg struct RvState:
+ pc uint
+ ra_pc uint
+ sp, fp, t6 int
+ t6_imm int
+ ra_ok, fp_ok, t6_ok, t6_imm_ok bool
+ sv, dirty uint
+ slots int[13]
+ addr_valid uint
+ addr_maybe uint
+ addr_off int[32]
+ addr_uncertain bool
+ mem_n uint
+ mem_addr int[16]
+ mem_value int[16]
+ mem_kind byte[16]
+
+pkg rv_cs_idx(r uint) uint:
+ if r == 1: 0
+ elif r == 8: 1
+ elif r == 9: 2
+ elif r >= 18 && r <= 27: r - 15
+ else: 32
+
+pkg rv_rd(w uint) uint:
+ op = w & 0x7f
+ if op in 0x13,0x17,0x1b,0x2f,0x33,0x37,0x3b,0x03,0x67,0x6f: return (w >> 7) & 31
+ if op == 0x53 && (w >> 25) in 0x60,0x61,0x70,0x71: return (w >> 7) & 31
+ 32
+
+pkg rv_write(st *RvState, rd uint):
+ if rd == 0: return
+ idx = rv_cs_idx(rd)
+ if idx < 13 && (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
+ if rd == 1: st.ra_ok = false
+ if rd == 8: st.fp_ok = false
+ if rd == 31: st.t6_ok = false
+
+pkg rv_addr(st *RvState, r uint) (bool, int):
+ if r == 2: return (true, st.sp)
+ if r == 8 && st.fp_ok: return (true, st.fp)
+ if r == 31 && st.t6_ok: return (true, st.t6)
+ if (st.addr_valid & (1 << r)) != 0: return (true, st.addr_off[r])
+ (false, 0)
+
+pkg rv_add_off(base, imm int) (bool, int):
+ min = -0x7fff_ffff_ffff_ffff - 1; max = 0x7fff_ffff_ffff_ffff as int
+ if imm > 0 && base > max - imm: return (false, 0)
+ if imm < 0 && base < min - imm: return (false, 0)
+ (true, base + imm)
+
+pkg rv_mem_store(st *RvState, addr, width int, kind byte, value int):
+ i = 0
+ while i < st.mem_n:
+  old = st.mem_addr[i]
+  if addr < old + 8 && old < addr + width:
+   if addr == old && width == 8:
+    if kind == 0 { st.mem_n--; st.mem_addr[i] = st.mem_addr[st.mem_n]; st.mem_value[i] = st.mem_value[st.mem_n]; st.mem_kind[i] = st.mem_kind[st.mem_n] }
+    else { st.mem_kind[i] = kind; st.mem_value[i] = value }
+    return
+   st.mem_kind[i] = 2
+  i++
+ if kind != 0:
+  if st.mem_n == 16 { st.addr_uncertain = true; return }
+  st.mem_addr[st.mem_n] = addr; st.mem_value[st.mem_n] = value; st.mem_kind[st.mem_n] = kind; st.mem_n++
+
+pkg rv_mem_load(st *RvState, addr, width int) (byte, int):
+ for i..st.mem_n:
+  old = st.mem_addr[i]
+  if addr < old + 8 && old < addr + width:
+   if addr == old && width == 8 && st.mem_kind[i] == 1: return (1, st.mem_value[i])
+   return (2, 0)
+ (0, 0)
+
+pkg rv_t6_step(st *RvState, w uint):
+ op = w & 0x7f
+ if op == 0x53 && !((w >> 25) in 0x60, 0x61, 0x70, 0x71): return
+ if op != 0x13 && op != 0x1b && op != 0x33 && op != 0x37 && op != 0x03 && op != 0x17 && op != 0x2f && op != 0x3b && op != 0x53 && op != 0x67 && op != 0x6f: return
+ if ((w >> 7) & 31) != 31: return
+ prev_imm_ok = st.t6_imm_ok
+ st.t6_imm_ok = false
+ if op == 0x37 { st.t6_imm = rv_sext(w & 0xfffff000, 32); st.t6_imm_ok = true; return }
+ if (op != 0x13 && op != 0x1b) || ((w >> 12) & 7) != 0: return
+ rs1 = (w >> 15) & 31; low = rv_sext(w >> 20, 12)
+ if rs1 == 0:
+  st.t6_imm = if op == 0x1b: rv_sext(low as uint, 32) else: low
+  st.t6_imm_ok = true
+ elif rs1 == 31 && prev_imm_ok:
+  if op == 0x1b { st.t6_imm = rv_sext((st.t6_imm + low) as uint, 32); st.t6_imm_ok = true }
+  else:
+   valid, next = rv_add_off(st.t6_imm, low)
+   st.t6_imm = next; st.t6_imm_ok = valid
+
+pkg rv_call(st *RvState):
+ st.addr_valid &= ~0xf003fce2
+ st.addr_maybe &= ~0xf003fce2
+
+pkg rv_escape_args(st *RvState):
+ if (st.addr_maybe & 0x3fc00) != 0: st.addr_uncertain = true
+
+pkg rv_mem_escape(st *RvState):
+ for i..st.mem_n:
+  for r..32:
+   arg = r >= 10 && r <= 17
+   if !arg: continue
+   if (st.addr_maybe & (1 << r)) != 0 { st.addr_uncertain = true; break }
+   known, addr = rv_addr(st, r)
+   if known && addr == st.mem_addr[i] { st.mem_kind[i] = 2; break }
+  if st.addr_uncertain: break
+ if st.addr_uncertain:
+  for i..st.mem_n: st.mem_kind[i] = 2
+
+pkg rv_save(st *RvState, idx uint, addr int) bool:
+ bit = 1 << idx
+ if st.sp >= 0 || (st.sv & bit) != 0 || (st.dirty & bit) != 0 || addr >= 0 || addr < st.sp || addr + 8 > 0: return false
+ for i..13:
+  if (st.sv & (1 << i)) != 0 && st.slots[i] == addr: return false
+ st.slots[idx] = addr; st.sv |= bit; true
+
+pkg rv_restore(st *RvState, idx uint, addr int):
+ bit = 1 << idx
+ if (st.sv & bit) != 0 && st.slots[idx] == addr:
+  st.sv &= ~bit; st.dirty &= ~bit
+  if idx == 0: st.ra_ok = false
+  if idx == 1: st.fp_ok = false
+ elif (st.sv & bit) == 0: st.dirty |= bit
+
+pkg rv_check_ret(st *RvState) (bool, str):
+ if st.sp != 0: return (false, "unbalanced RV64 stack pointer at return")
+ if st.sv != 0: return (false, "unrestored RV64 callee-saved register at return")
+ if st.dirty != 0: return (false, "clobbered unsaved RV64 callee-saved register at return")
+ (true, "")
+
+pkg rv_bget(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0

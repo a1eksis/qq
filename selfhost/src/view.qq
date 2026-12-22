@@ -223,7 +223,7 @@ _iface(use v *View,d Decl):
    for j..m.par_n:
     p=params[m.par_s+j];v.comma();v.typed(p.name,p.ty)
    v.put(")")
-   if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(" -> ");v.ty(m.ret)}
+   if m.ret==NO||sigs.is_void_te(tree,m.ret): v.put(" -> None") else {v.put(" -> ");v.ty(m.ret)}
    v.begin();v.line(m.line);v.put("pass");v.end_block()
   v.end_block();return
  if lang==JS:
@@ -235,7 +235,7 @@ _iface(use v *View,d Decl):
     if j>0: v.put(", ")
     p=params[m.par_s+j];v.typed(p.name,p.ty)
    v.put(")")
-   if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(": ");v.ty(m.ret)}
+   v.put(": ");if m.ret==NO||sigs.is_void_te(tree,m.ret): v.put("void") else: v.ty(m.ret)
    v.put(";")
   v.end_block();return
  v.put("type ");v.put(d.name);v.put(" interface");v.begin()
@@ -248,6 +248,20 @@ _iface(use v *View,d Decl):
   v.put(")")
   if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(" ");v.ty(m.ret)}
  v.end_block()
+
+_extern(use v *View,d Decl):
+ with tree
+ if lang==PY&&d.link.len>0 {v.put("# external ");doc.push_str_lit(d.link,&out);v.line(d.line)}
+ v.put(v.style("def ","declare function ","func "));v.put(d.name);v.put("(")
+ for i..d.b:
+  if i>0: v.comma()
+  p=params[d.a+i];v.typed(p.name,p.ty)
+ v.put(")")
+ if lang==JS {v.put(": ");if d.ty==NO||sigs.is_void_te(tree,d.ty): v.put("void") else: v.ty(d.ty)}
+ elif lang==PY&&(d.ty==NO||sigs.is_void_te(tree,d.ty)): v.put(" -> None")
+ elif d.ty!=NO&&!sigs.is_void_te(tree,d.ty) {v.put(if lang==PY: " -> " else: " ");v.ty(d.ty)}
+ if d.link.len>0&&lang!=PY {v.put(if lang==JS: " /* external " else: " // external ");doc.push_str_lit(d.link,&out);if lang==JS: v.put(" */")}
+ if lang==PY {v.begin();v.line(d.line);v.put("...");v.end_block()} elif lang==JS: v.put(";")
 
 // A selected import also binds its namespace. Track actual uses while rendering.
 _modules(use v *View):
@@ -270,7 +284,7 @@ _insert_modules(use v *View,data *Buf,rows *Vec<uint>):
  for i..modules.len:
   m=modules[i];if m.first_use==0: continue
   imp=tree.imports[m.slot]
-  extra=View{=tree =lang =py_suffix seen=imp.line}
+  extra=View{=tree =lang =py_suffix seen=imp.line go_expected=NO replace_id=NO}
   _import(&extra,Import{path=imp.path line=imp.line})
   data.push(out.as_str()[pos..m.pos]);data.push(extra.out.as_str());data.push_byte('\n')
   rows.extend_slice(lines[row..m.row]);rows.push(imp.line)
@@ -294,7 +308,7 @@ _render(use v *View):
    if d.kind==DK_STRUCT: owner=d.name
   while imp<imports.len&&imports[imp].line<=d.line: imp=_imports(v,imp,d.line)
   prev=if i>0: decls[i-1].kind else: 0
-  if (d.kind in DK_STRUCT,DK_ENUM,DK_FN,DK_TEST)||(prev in DK_STRUCT,DK_ENUM,DK_FN,DK_TEST): v.gap(if lang==PY&&depth==0: 2 else: 1)
+  if (d.kind in DK_STRUCT,DK_ENUM,DK_IFACE,DK_EXTERN,DK_FN,DK_TEST)||(prev in DK_STRUCT,DK_ENUM,DK_IFACE,DK_EXTERN,DK_FN,DK_TEST): v.gap(if lang==PY&&depth==0: 2 else: 1)
   elif i==0&&imp>0: v.gap(1)
   v.before(d.line)
   view_layout.flush(v)
@@ -305,6 +319,7 @@ _render(use v *View):
   if d.kind==DK_STRUCT: _record(v,d)
   elif d.kind==DK_ENUM: _enum(v,d)
   elif d.kind==DK_IFACE: _iface(v,d)
+  elif d.kind==DK_EXTERN: _extern(v,d)
   elif d.kind==DK_ERRALIAS:
    if lang!=PY: v.put("type ")
    v.put(d.name);v.put(if lang==GO: " = error  // " else: " = ")
@@ -364,8 +379,10 @@ _index_comments(use v *View,tokens const *Vec<tok.Tok>) uses alloc:
    t=tokens[i];i++
    if t.kind==tok.TK_ELSE: alt=t.line
    // A later declaration must not reuse an earlier result temporary.
-   if t.kind==tok.TK_IDENT&&t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6]):
-    result_names.push(src[t.start..t.start+t.len])
+   if t.kind==tok.TK_IDENT:
+    name=src[t.start..t.start+t.len]
+    if str.starts_with(name,"qq_")||(t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6])): source_names.push(name)
+    if t.len>6&&src[t.start..t.start+6]=="result"&&str.is_digit(src[t.start+6]): result_names.push(name)
    if t.kind>tok.TK_DOC: pos=t.start+t.len
   pos max=lo
   while pos<hi&&str.is_space(src[pos]): pos++
@@ -392,7 +409,7 @@ _next_writes(ctx const *Ctx) Vec<uint>:
  writes
 
 _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) int:
- v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang}
+ v=View{tree=ctx src=src idx=sigs.build_lines(src) lang=lang go_expected=NO replace_id=NO}
  _index_comments(&v,tokens)
  for d in ctx.decls: if d.kind==DK_GLOBAL: v.globals.push(d.name)
  if lang==JS:
@@ -405,7 +422,7 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) in
    v.go_result=view_names.local(&v,tokens,"result")
   for d in ctx.decls: if view_go.unit_enum(ctx,d): v.go_enums.push(d.name)
  if lang==PY:
-  for e in ctx.exprs: if e.kind==EK_LAMBDA&&e.flag {v.py_task=view_names.local(&v,tokens,"task");break}
+  for e in ctx.exprs: if view_lit.callback_needs_name(ctx,e) {v.py_task=view_names.local(&v,tokens,"task");break}
   v.py_suffix=view_names.py_suffix(src,tokens)
  _render(&v)
  data=Buf{};rows=vec.new<uint>()

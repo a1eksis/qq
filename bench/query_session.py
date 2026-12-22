@@ -1341,17 +1341,18 @@ def timings(qq, cwd, n):
                  "s", "x main -b 256", "x Pool.alloc_bytes -b 1024", "x main -b 16384")
     cases = [(cmd, cmd, None) for cmd in unchanged]
     with session(qq, cwd, ENTRY) as query:
+        # Setup uses the persistent process. Fresh checks are paired inside the timed loop.
         assert query("c")["ok"]
         entry.write_bytes(original.replace(b'"wasm"', b"  1234", 1))
-        assert same(query, "c")["errors"][0]["code"] == "E116"
+        assert query("c")["errors"][0]["code"] == "E116"
         entry.write_bytes(original)
-        baseline = same(query, "c")
+        baseline = query("c")
         assert baseline["ok"]
         for label, (target, before, after, probe) in edits.items():
-            clean = same(query, probe)
+            clean = query(probe)
             target.write_bytes(after)
-            assert same(query, "c")["ok"]
-            result = same(query, probe)
+            assert query("c")["ok"]
+            result = query(probe)
             assert result["ok"] and result != clean, probe
             target.write_bytes(before)
             assert query("c") == baseline and query(probe) == clean, probe

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise qq lsp over framed stdio. Add --bench for median request latency."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -76,11 +77,15 @@ class Client:
                 return msg
 
     def call(self, method, params):
+        reply = self.request_raw(method, params)
+        return reply["result"]
+
+    def request_raw(self, method, params):
         self.request += 1
         self.send(method, params, self.request)
         reply = self.receive()
         assert reply.get("id") == self.request, reply
-        return reply["result"]
+        return reply
 
     def edit(self, kind, text="", v=None, uri=URI, escaped=False):
         doc = {"uri": uri}
@@ -996,7 +1001,7 @@ def check_extraction(qq, root):
 
 def check_rename_and_rollback(qq, root):
     root.chmod(0o755)
-    case = root / "rename"
+    case = root / "cli_rename"
     case.mkdir()
     helper, entry = case / "helper.qq", case / "main.qq"
     originals = {
@@ -1052,20 +1057,350 @@ def check_rename_and_rollback(qq, root):
     helper.chmod(0o666)
     entry.chmod(0o444)
     user = None
+    run_qq = qq
     if os.name == "posix" and os.geteuid() == 0:
         import pwd
+        import shutil
         user = pwd.getpwnam("nobody").pw_uid
-    result = report(qq, blocked, "rename", helper.name, "1", "renamed", "--write",
+        if not all((p.stat().st_mode & 0o111) == 0o111 for p in [qq, *qq.parents]):
+            run_qq = root / "qq_nobody"
+            shutil.copy2(qq, run_qq)
+            run_qq.chmod(0o755)
+    result = report(run_qq, blocked, "rename", helper.name, "1", "renamed", "--write",
                     code=1, user=user)
     assert not result["ok"] and "write failed" in result["err"], result
     assert Path(result["file"]) == entry.resolve() and result["rollback_failed"] == [], result
     assert all(path.read_bytes() == text for path, text in before.items())
 
 
+RENAME_CAPABILITIES = {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+VIRTUAL_RENAME = "untitled:rename.qq"
+
+
+def _rename_position(text, needle, occurrence=0):
+    pos = -1
+    for _ in range(occurrence + 1):
+        pos = text.index(needle, pos + 1)
+    before = text[:pos]
+    return {"line": before.count("\n"), "character": units(before.rsplit("\n", 1)[-1])}
+
+
+def _rename_offset(text, pos):
+    lines = text.splitlines(keepends=True)
+    prefix = "".join(lines[:pos["line"]])
+    line = lines[pos["line"]] if pos["line"] < len(lines) else ""
+    encoded = line.encode("utf-16-le")
+    return len(prefix) + len(encoded[:pos["character"] * 2].decode("utf-16-le"))
+
+
+def _rename(c, text, needle, new_name, uri=VIRTUAL_RENAME, occurrence=0):
+    return c.request_raw("textDocument/rename", {
+        "textDocument": {"uri": uri}, "position": _rename_position(text, needle, occurrence), "newName": new_name,
+    })
+
+
+def _apply_rename_plan(reply, sources, versions):
+    assert "result" in reply, reply
+    plan = reply["result"]
+    assert set(plan) == {"documentChanges"}, plan
+    result = dict(sources)
+    seen = set()
+    for change in plan["documentChanges"]:
+        document = change["textDocument"]
+        uri = document["uri"]
+        assert uri in sources and uri not in seen, change
+        seen.add(uri)
+        assert document["version"] == versions[uri], document
+        text = sources[uri]
+        edits = [(_rename_offset(text, edit["range"]["start"]), _rename_offset(text, edit["range"]["end"]), edit["newText"])
+                 for edit in change["edits"]]
+        assert edits == sorted(edits, reverse=True), edits
+        last = len(text)
+        for start, end, replacement in edits:
+            assert 0 <= start < end <= last, edits
+            result[uri] = result[uri][:start] + replacement + result[uri][end:]
+            last = start
+    assert seen, plan
+    return result
+
+
+@contextmanager
+def _rename_client(qq, cache, capabilities=RENAME_CAPABILITIES, expected_stderr=b""):
+    options = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+    with stdio_process([str(qq), "lsp"], env=options, expected_stderr=expected_stderr) as proc:
+        c = Client(proc)
+        init = c.call("initialize", {"capabilities": capabilities})
+        assert bool(init["capabilities"].get("renameProvider")) == bool(capabilities), init
+        c.send("initialized", {})
+        yield c
+        assert c.call("shutdown", None) is None
+        c.send("exit", None)
+
+
+@contextmanager
+def _rename_workspace(qq, cache, files, mode="folders", expected_stderr=b""):
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rename-workspace-", dir=cache.parent) as tmp:
+        root = Path(tmp).resolve()
+        for name, text in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode())
+        params = {"capabilities": RENAME_CAPABILITIES}
+        if mode == "folders":
+            params["workspaceFolders"] = [{"uri": root.as_uri(), "name": "test"}]
+        elif mode == "uri":
+            params["rootUri"] = root.as_uri()
+        env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+        with stdio_process([str(qq), "lsp"], cwd=root, env=env, expected_stderr=expected_stderr) as proc:
+            c = Client(proc)
+            assert c.call("initialize", params)["capabilities"]["renameProvider"]
+            c.send("initialized", {})
+            yield root, c
+            assert c.call("shutdown", None) is None
+            c.send("exit", None)
+        assert all((root / name).read_bytes() == text.encode() for name, text in files.items())
+
+
+def _check_rename_local(c):
+    cases = (
+        ('f(x uint) uint { _="🦘é"; x+1 }\nmain(): assert(f(2)==3)\n', "x+1", "count", "x", "count"),
+        ("struct Box: value uint\nf(b Box) uint: b.value\n", "value uint", "item", "value", "item"),
+        ("enum Kind: one,two\nf() Kind: Kind.one\n", "one,two", "first", "one", "first"),
+        ("const LIMIT=3\nf() uint: LIMIT+1\n", "LIMIT=", "MAX", "LIMIT", "MAX"),
+        ("id<T>(x T) T: x\nf() uint: id(3)\n", "T>", "Item", "T", "Item"),
+        ("struct Box: value uint\nBox.get() uint: value\nf(b Box) uint: b.get()\n", "get() uint", "read", "get", "read"),
+        ("f(x uint) uint: x+1\ng() uint: f(x=2)\n", "x uint", "count", "x", "count"),
+        ("f(x uint) uint:\n y=3\n cb=|z uint| x+y+z\n cb(2)\n", "y=3", "amount", "y", "amount"),
+        ("f(long_name uint) uint: long_name\n", "ong_name uint", "x", "long_name", "x"),
+        ('extern "strlen" length(p const *byte) uint uses mem\nf(p const *byte) uint uses mem: length(p)\n',
+         "length(p const", "measure", "length", "measure"),
+        ("f(x uint) uint req x>0 ens ret>x: x+1\nmain():_=f(1)\n", "x uint", "count", "x", "count"),
+    )
+    for version, (source, needle, new_name, old, new) in enumerate(cases, 1):
+        assert not c.edit("Open", source, v=version, uri=VIRTUAL_RENAME)
+        at = _rename_position(source, needle)
+        prepared = c.call("textDocument/prepareRename", {"textDocument": {"uri": VIRTUAL_RENAME}, "position": at})
+        assert prepared["placeholder"] == old, prepared
+        assert source[_rename_offset(source, prepared["range"]["start"]):_rename_offset(source, prepared["range"]["end"])] == old
+        reply = _rename(c, source, needle, new_name)
+        changed = _apply_rename_plan(reply, {VIRTUAL_RENAME: source}, {VIRTUAL_RENAME: version})[VIRTUAL_RENAME]
+        expected = source.replace(old, new)
+        assert changed == expected, (source, reply, changed, expected)
+        assert not c.edit("Change", changed, v=version + 100, uri=VIRTUAL_RENAME)
+        after = _rename_position(changed, new)
+        assert c.call("textDocument/prepareRename", {"textDocument": {"uri": VIRTUAL_RENAME}, "position": after})["placeholder"] == new
+        c.edit("Close", uri=VIRTUAL_RENAME)
+
+
+def _check_rename_rejections(c):
+    cases = (
+        ("f(x,y uint) uint: x+y\n", "x+y", "y"),
+        ("const y=8\nf(x uint) uint: x+y\n", "x+y", "y"),
+        ("f(x uint) uint:\n if true:\n  y=1\n  _=x+y\n x\n", "x+y", "y"),
+        ("struct A: x uint\nstruct B: x uint\nget<T>(v T) uint: v.x\nmain(): _=get(A{1})+get(B{2})\n", "x uint", "item"),
+        ("struct R: old,fresh uint\nf() uint:\n old=7\n r=R{=old}\n r.old\n", "old=7", "fresh"),
+        ("struct R: old,fresh uint\nf() uint:\n old=7\n r=R{=old}\n r.old\n", "old,fresh", "other"),
+        ("struct R: n uint\nR.close(): _=n\nf(): _=R{7}\n", "close()", "dispose"),
+        ("struct R: n uint\nR.dispose(): _=n\nf(): _=R{7}\n", "dispose()", "close"),
+        ("main(): _=1\n", "main()", "start"),
+        ("f(): _=1\n", "f()", "main"),
+        ("extern strlen(p const *byte) uint uses mem\nf(p const *byte) uint uses mem: strlen(p)\n",
+         "strlen(p const", "length"),
+        ("identity<T>(x T) T: x\n", "x T", "y"),
+        ("struct A: value uint\nget<T>(v T) uint: v.value\n", "value uint", "item"),
+        ("enum E: old,new\nf<T>(x E) uint:\n match x { E.old:1,E.new:2 }\nmain():_=0\n",
+         "old,new", "fresh"),
+        ("const OLD=1\nf<T>(v uint) uint:\n match v { OLD:1,_:2 }\nmain():_=0\n", "OLD=", "FRESH"),
+        ("struct It: n uint\nIt.next() ?uint:\n if n==0:return none\n n--\n n\n"
+         "walk<T>(xs T):\n for item in xs: _=item\nmain():_=0\n", "next()", "advance"),
+    )
+    for source, needle, new_name in cases:
+        assert not c.edit("Open", source, v=1, uri=VIRTUAL_RENAME)
+        answer = _rename(c, source, needle, new_name)
+        assert answer.get("error", {}).get("code") == -32803, answer
+        assert c.call("textDocument/prepareRename", {"textDocument": {"uri": VIRTUAL_RENAME},
+                                                     "position": _rename_position(source, needle)}) is not None
+        c.edit("Close", uri=VIRTUAL_RENAME)
+    # Imported virtual roots support parsing but have no import-resolution base.
+    source = "import missing\nf() uint: 1\ng() uint: f()\n"
+    assert not c.edit("Open", source, v=1, uri=VIRTUAL_RENAME)
+    answer = _rename(c, source, "f() uint", "fresh")
+    assert answer.get("error", {}).get("code") == -32803, answer
+    assert c.call("textDocument/prepareRename", {"textDocument": {"uri": VIRTUAL_RENAME},
+                                                 "position": _rename_position(source, "f() uint")}) is None
+    assert c.fmt(uri=VIRTUAL_RENAME)
+    c.edit("Close", uri=VIRTUAL_RENAME)
+    source = 'f(x uint) uint { _="🦘"; x }\n'
+    assert not c.edit("Open", source, v=1, uri=VIRTUAL_RENAME)
+    for name in ("", "_", "if", "two words", "1x", "x-y", "🦘"):
+        answer = _rename(c, source, "x }", name)
+        assert answer.get("error", {}).get("code") == -32803, answer
+    inside_surrogate = _rename_position(source, "🦘")
+    inside_surrogate["character"] += 1
+    answer = c.request_raw("textDocument/rename", {"textDocument": {"uri": VIRTUAL_RENAME},
+                                                   "position": inside_surrogate, "newName": "name"})
+    assert answer.get("error", {}).get("code") == -32602, answer
+    c.edit("Close", uri=VIRTUAL_RENAME)
+
+
+def _check_rename_imports(c, cwd):
+    helper = cwd / "helper.qq"
+    entry = cwd / "main.qq"
+    original_helper = "leaf(n uint) uint: n+1\n"
+    original_entry = "import helper as h\nmain(): assert(h.leaf(n=2)==3)\n"
+    helper.write_text(original_helper)
+    entry.write_text(original_entry)
+    source = original_entry.replace("2", "4").replace("3", "5")
+    assert not c.edit("Open", source, v=7, uri=entry.as_uri())
+    reply = _rename(c, source, "leaf", "next", uri=entry.as_uri())
+    changed = _apply_rename_plan(reply, {entry.as_uri(): source, helper.as_uri(): original_helper},
+                                 {entry.as_uri(): 7, helper.as_uri(): None})
+    assert changed == {entry.as_uri(): source.replace("leaf", "next"),
+                       helper.as_uri(): original_helper.replace("leaf", "next")}, changed
+    assert helper.read_text() == original_helper and entry.read_text() == original_entry
+    # Opening a second snapshot gives every edited file a document version.
+    assert not c.edit("Open", original_helper, v=-4, uri=helper.as_uri())
+    reply = _rename(c, original_helper, "leaf", "next", uri=helper.as_uri())
+    _apply_rename_plan(reply, {entry.as_uri(): source, helper.as_uri(): original_helper},
+                       {entry.as_uri(): 7, helper.as_uri(): -4})
+    c.edit("Close", uri=helper.as_uri())
+    c.edit("Close", uri=entry.as_uri())
+    source = 'import std/str\nmain() uses alloc: _=str.repeat("x",2)\n'
+    assert not c.edit("Open", source, v=1, uri=entry.as_uri())
+    prepared = c.call("textDocument/prepareRename", {"textDocument": {"uri": entry.as_uri()},
+                                                     "position": _rename_position(source, "repeat")})
+    assert prepared is None, prepared
+    answer = _rename(c, source, "repeat", "other", uri=entry.as_uri())
+    assert answer.get("error", {}).get("code") == -32803, answer
+    c.edit("Close", uri=entry.as_uri())
+
+
+def _check_rename_workspaces(qq, cache, expected_stderr=b""):
+    def checked(root, entry):
+        env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+        result = subprocess.run([str(qq), "check", entry], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        assert result.returncode == 0 and result.stderr == expected_stderr, result.stderr
+
+    # Closed workspace references across workspaceFolders, rootUri, and fallback discovery.
+    files = {
+        "helper.qq": "old() uint:1\n",
+        "other.qq": 'import helper\nf() uint { _="🦘é"; helper.old() }\n',
+        "main.qq": "main():_=0\n",
+    }
+    for mode in ("folders", "uri", "fallback"):
+        with _rename_workspace(qq, cache, files, mode, expected_stderr) as (root, c):
+            helper, other = ((root / name).as_uri() for name in ("helper.qq", "other.qq"))
+            assert not c.edit("Open", files["helper.qq"], v=17, uri=helper)
+            reply = _rename(c, files["helper.qq"], "old", "renamed", uri=helper)
+            originals = {helper: files["helper.qq"], other: files["other.qq"]}
+            changed = _apply_rename_plan(reply, originals, {helper: 17, other: None})
+            assert changed == {uri: text.replace("old", "renamed") for uri, text in originals.items()}
+
+    # Signed 32-bit version extremes and stale didChange rejection.
+    crlf_files = {
+        "helper.qq": "old() uint:1\r\n",
+        "other.qq": 'import helper\r\nf() uint { _="🦘é"; helper.old() }\r\n',
+        "main.qq": "main():_=0\r\n",
+    }
+    with _rename_workspace(qq, cache, crlf_files, expected_stderr=expected_stderr) as (root, c):
+        helper, other = ((root / name).as_uri() for name in ("helper.qq", "other.qq"))
+        assert not c.edit("Open", crlf_files["helper.qq"], v=-2147483648, uri=helper)
+        assert not c.edit("Open", crlf_files["other.qq"], v=2147483647, uri=other)
+        c.send("textDocument/didChange", {
+            "textDocument": {"uri": other, "version": 2147483646},
+            "contentChanges": [{"text": "broken"}],
+        })
+        reply = _rename(c, crlf_files["helper.qq"], "old", "renamed", uri=helper)
+        originals = {helper: crlf_files["helper.qq"], other: crlf_files["other.qq"]}
+        changed = _apply_rename_plan(reply, originals, {helper: -2147483648, other: 2147483647})
+        assert changed == {uri: text.replace("old", "renamed") for uri, text in originals.items()}
+
+    # Workspace rejections: structural interface in generic peer and unparseable peer.
+    for extra, needle in (
+        ({"helper.qq": "struct S: n uint\nS.old() uint:n\n",
+          "other.qq": "import helper\niface I:old() uint\nf<T>(x T) uint:\n i I=&x\n i.old()\n"},
+         "old() uint"),
+        ({"helper.qq": "old() uint:1\n",
+          "other.qq": "import helper\nf() uint:helper.old()\nbad(\n"}, "old"),
+    ):
+        case_files = {**extra, "main.qq": "main():_=0\n"}
+        with _rename_workspace(qq, cache, case_files, expected_stderr=expected_stderr) as (root, c):
+            helper = (root / "helper.qq").as_uri()
+            assert not c.edit("Open", case_files["helper.qq"], v=5, uri=helper)
+            reply = _rename(c, case_files["helper.qq"], needle, "renamed", uri=helper)
+            assert reply.get("error", {}).get("code") == -32803, reply
+
+    # Large unrelated file count in workspace.
+    many = {"helper.qq": "old() uint:1\n", "main.qq": "main():_=0\n"}
+    many.update({f"unrelated_{i}.qq": f"f{i}() uint:{i}\n" for i in range(260)})
+    with _rename_workspace(qq, cache, many, expected_stderr=expected_stderr) as (root, c):
+        helper = (root / "helper.qq").as_uri()
+        assert not c.edit("Open", many["helper.qq"], v=7, uri=helper)
+        reply = _rename(c, many["helper.qq"], "old", "renamed", uri=helper)
+        changed = _apply_rename_plan(reply, {helper: many["helper.qq"]}, {helper: 7})
+        assert changed[helper] == many["helper.qq"].replace("old", "renamed")
+
+    # Structural interface roots across separate modules.
+    structural = {
+        "model.qq": "struct S:n uint\nS.old() uint:n\n",
+        "protocol.qq": "iface I:old() uint\ncall_it(i I) uint:i.old()\n",
+        "other.qq": "import model\nimport protocol as contract\nf() uint:\n s=model.S{1}\n contract.call_it(&s)\n",
+        "main.qq": "main():_=0\n",
+    }
+    with _rename_workspace(qq, cache, structural, expected_stderr=expected_stderr) as (root, c):
+        checked(root, "other.qq")
+        model = (root / "model.qq").as_uri()
+        assert not c.edit("Open", structural["model.qq"], v=5, uri=model)
+        reply = _rename(c, structural["model.qq"], "old", "renamed", uri=model)
+        assert reply.get("error", {}).get("code") == -32803, reply
+
+    # Generic member/variant roots across peer modules.
+    for kind, mention in (("field", False), ("field", True), ("pattern", False), ("value", False)):
+        arg_a = "model.A{1}" if kind == "field" else "model.A.old"
+        arg_b = "model.B{2}" if kind == "field" else "model.B.new"
+        call_a, call_b = (f"helper.get({arg})" for arg in (arg_a, arg_b))
+        helpers = {"field": "get<T>(v T) uint:v.old\n",
+                   "pattern": "get<T>(v T) uint:match v { .old:1,_:0 }\n",
+                   "value": "get<T>() T:.old\n"}
+        if kind == "value":
+            call_a, call_b = "helper.get<model.A>()", "helper.get<model.B>()"
+        body = f'{{ _="old"; {call_b} }}' if mention else f":{call_b}"
+        returns = "model.B" if kind == "value" else "uint"
+        generic = {
+            "helper.qq": helpers[kind],
+            "model.qq": "struct A: old uint\nstruct B: old uint\n" if kind == "field" else "enum A: old,new\nenum B: old,new\n",
+            "main.qq": f"import helper\nimport model\nmain():_={call_a}\n",
+            "other.qq": f"import helper\nimport model\nother() {returns}{body}\n",
+        }
+        with _rename_workspace(qq, cache, generic, expected_stderr=expected_stderr) as (root, c):
+            checked(root, "other.qq")
+            for name, version in (("main.qq", 7), ("model.qq", 11)):
+                assert not c.edit("Open", generic[name], v=version, uri=(root / name).as_uri())
+            reply = _rename(c, generic["model.qq"], "old", "item", uri=(root / "model.qq").as_uri())
+            assert reply.get("error", {}).get("code") == -32803, reply
+
+
+def check_lsp_rename(qq, cwd, expected_stderr=b""):
+    with _rename_client(qq, cwd / "cache", expected_stderr=expected_stderr) as c:
+        _check_rename_local(c)
+        _check_rename_rejections(c)
+        _check_rename_imports(c, cwd)
+    with _rename_client(qq, cwd / "cache", {}, expected_stderr) as c:
+        source = "f(x uint) uint: x\n"
+        assert not c.edit("Open", source, v=1, uri=VIRTUAL_RENAME)
+        answer = _rename(c, source, "x uint", "name")
+        assert answer.get("error", {}).get("code") == -32601, answer
+    _check_rename_workspaces(qq, cwd / "workspaces", expected_stderr)
+    print("LSP semantic rename checks passed", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--resources", action="store_true", help="also count outstanding CLI allocations on LSP rename")
     parser.add_argument("-n", type=int, default=15)
     args = parser.parse_args()
     if args.n < 1:
@@ -1085,7 +1420,20 @@ if __name__ == "__main__":
     run(qq, version, {**actions, **changes}, quickfix=True)
     run(qq, version, n=args.n if args.bench else 0)
     with tempfile.TemporaryDirectory(prefix="qq-refactor-") as temp:
-        root = Path(temp)
+        root = Path(temp).resolve()
+        rename_qq, expected_stderr = qq, b""
+        if args.resources:
+            if __package__:
+                from .cli_resources import build
+            else:
+                from cli_resources import build
+            res_dir = root / "res"
+            res_dir.mkdir()
+            rename_qq = build(qq, res_dir, dict(os.environ, QQ_STD=str(ROOT / "std")))
+            expected_stderr = b"\nlive=0\n"
+        rename_dir = root / "rename"
+        rename_dir.mkdir()
+        check_lsp_rename(rename_qq, rename_dir, expected_stderr)
         check_extraction(qq, root)
         check_rename_and_rollback(qq, root)
     print("CLI semantic refactoring checks passed")

@@ -1,0 +1,145 @@
+/// Match rendering shared by the Python, JavaScript and Go reading views.
+import ast.*
+import view_expr.*
+import view_lit
+import view_block
+
+render(use v *View,value,start,count uint,tail bool,dest uint) bool uses alloc:
+ with tree
+ has_range=false
+ for i..count:
+  a=arms[start+i]
+  for j..a.p_n: if pats[a.p_s+j].kind==PK_RANGE: has_range=true
+ if !has_range:
+  native(v,value,start,count,tail,dest);return true
+ for i..count:
+  a=arms[start+i]
+  for j..a.p_n:
+   p=pats[a.p_s+j]
+   if !(p.kind in PK_RANGE,PK_INT,PK_CHAR,PK_VAR,PK_WILD)||(p.kind==PK_VAR&&(p.dot||p.b_n>0)) {raw=true;return true}
+ base=names.len
+ signed=v.signed_value(value);unsigned=v.unsigned_value(value)
+ if !signed&&!unsigned:
+  negative=false;wide=false
+  for i..count:
+   a=arms[start+i]
+   for j..a.p_n:
+    p=pats[a.p_s+j]
+    if p.kind!=PK_RANGE: continue
+    negative=negative||p.neg||p.neg2
+    wide=wide||(!p.neg&&p.ival>(1<<63))||(!p.neg2&&(p.ival2>(1<<63)||(p.ival2==(1<<63)&&p.incl)))
+  signed=negative&&!wide
+ buf=Buf{};buf.push("qq_match");buf.push_u64(value)
+ while has_name(source_names.as_slice(),buf.as_str())||!v.available(buf.as_str()): buf.push_byte('_')
+ tmp=tree.sp.take(&buf)
+ if !v.available(tmp) {raw=true;return true}
+ slot=names.len;names.push(Binding{name=tmp ty=NO})
+ v.put(if lang==JS: "const " else: "");v.put(names[slot].name)
+ v.put(if lang==GO: " := " else: " = ");v.expr(value);v.line(seen)
+ for i..count:
+  a=arms[start+i]
+  wildcard=i>0&&i+1==count&&a.p_n==1&&pats[a.p_s].kind==PK_WILD
+  if i>0:
+   view_block.next_arm(v,a.line)
+   if wildcard: v.put("else") else: v.put(if lang==PY: "elif " else: "else if ")
+  else: v.put("if ")
+  if !wildcard:
+   if lang==JS: v.put("(")
+   for j..a.p_n:
+    if j>0: v.put(v.style(" or "," || "," || "))
+    if !view_lit.range_test(v,pats[a.p_s+j],slot,signed) {raw=true;return true}
+   if lang==JS: v.put(")")
+  v.begin();view_block.range_body(v,a.b_s,a.b_n,tail,dest);v.end_block()
+ names.truncate(base)
+ true
+
+expression(use v *View,e Expr,outer uint) bool uses alloc:
+ with tree
+ if e.kind!=EK_MATCH||!_repeatable(v,e.a)||e.c==0: return false
+ signed=v.signed_value(e.a);unsigned=v.unsigned_value(e.a)
+ if !signed&&!unsigned:
+  negative=false;wide=false
+  for i..e.c:
+   a=arms[e.b+i]
+   for j..a.p_n:
+    p=pats[a.p_s+j]
+    if p.kind!=PK_RANGE: continue
+    negative=negative||p.neg||p.neg2
+    wide=wide||(!p.neg&&p.ival>(1<<63))||(!p.neg2&&(p.ival2>(1<<63)||(p.ival2==(1<<63)&&p.incl)))
+  signed=negative&&!wide
+ for i..e.c:
+  a=arms[e.b+i]
+  if a.b_n!=1||stmts[ids[a.b_s]].kind!=SK_EXPR: return false
+  last=i+1==e.c;wild=false
+  for j..a.p_n:
+   p=pats[a.p_s+j]
+   wild=wild||p.kind==PK_WILD
+   if !(p.kind in PK_RANGE,PK_INT,PK_CHAR,PK_VAR,PK_WILD)||(p.kind==PK_VAR&&(p.dot||p.b_n>0)): return false
+  if last&&!wild: return false
+ if outer>0: v.put("(")
+ if lang==GO:
+  v.put("func() ")
+  if !view_go.match_type(v,e) {raw=true;return true}
+  v.begin()
+  for i..e.c-1:
+   a=arms[e.b+i];st=stmts[ids[a.b_s]]
+   v.line(v.seen);v.put("if ");_condition(v,e,a,signed);v.begin();v.line(v.seen)
+   v.put("return ");v.expr(st.a);v.end_block()
+  a=arms[e.b+e.c-1];v.line(v.seen);v.put("return ");v.expr(stmts[ids[a.b_s]].a);v.end_block();v.put("()")
+ else: _value_chain(v,e,0,signed)
+ if outer>0: v.put(")")
+ true
+
+_repeatable(use v *View,value uint) bool:
+ with tree
+ e=exprs[value]
+ if v.simple(value): return true
+ e.kind==EK_UNARY&&e.a==UO_NEG&&v.simple(e.b)
+
+_condition(use v *View,e Expr,a MatchArm,signed bool) uses alloc:
+ with tree
+ for j..a.p_n:
+  if j>0: v.put(v.style(" or "," || "," || "))
+  if !view_lit.range_test_value(v,pats[a.p_s+j],e.a,signed): raw=true
+
+_value_chain(use v *View,e Expr,index uint,signed bool) uses alloc:
+ with tree
+ a=arms[e.b+index];st=stmts[ids[a.b_s]]
+ if index+1==e.c {v.expr(st.a);return}
+ if lang!=PY: v.put("(")
+ if lang==PY {v.expr(st.a);v.put(" if ");_condition(v,e,a,signed);v.put(" else ")}
+ else {_condition(v,e,a,signed);v.put(" ? ");v.expr(st.a);v.put(" : ")}
+ _value_chain(v,e,index+1,signed)
+ if lang!=PY: v.put(")")
+
+native(use v *View,value,start,count uint,tail bool,dest uint) uses alloc:
+ with tree
+ v.put(v.style("match ","switch (","switch "));v.expr(value)
+ if lang==JS: v.put(")")
+ v.begin()
+ if lang==GO: depth--
+ for i..count:
+  a=arms[start+i];mark=names.len
+  v.before(a.line);v.line(seen)
+  if lang!=PY&&a.p_n==1&&pats[a.p_s].kind==PK_WILD: v.put("default")
+  else:
+   v.put("case ")
+   for j..a.p_n:
+    if j>0:
+     if lang==JS {v.put(":");v.line(seen);v.put("case ")}
+     else: v.put(if lang==PY: " | " else: ", ")
+    view_lit.pattern(v,pats[a.p_s+j],if a.p_n==1: value else: NO)
+  v.put(":");depth++
+  if lang!=GO:
+   // Keep the byte value for matching and the character for readers.
+   first=true
+   for j..a.p_n:
+    p=pats[a.p_s+j]
+    if p.kind!=PK_CHAR: continue
+    v.put(if !first: ", " elif lang==PY: "  # " else: " // ")
+    view_lit.quoted(v,p.ival as byte);first=false
+  view_block.range_body(v,a.b_s,a.b_n,tail,dest)
+  if lang==JS&&(!tail||dest!=NO)&&!view_block.exits(tree,a.b_s,a.b_n) {v.line(seen);v.put("break")}
+  names.truncate(mark);depth--
+ if lang==GO: depth++
+ v.end_block()

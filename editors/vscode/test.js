@@ -24,6 +24,170 @@ exports.checkReader = async function (bytes) {
       return view.text
     }
     const source = 'struct Triple: x,y,z uint\n_submit<F>(t Triple,job F) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n'
+    const ranges = project(`const TWENTY uint = 20
+_classify(x int) uint:
+ match x:
+  -10..=-1 => 1
+  0..10 => 2
+  TWENTY | 25..=30 => 3
+  100..=99 => 4
+  _ => 5
+_next(calls *uint) int { *calls += 1; 4 }
+_next_signed(calls *uint) int { *calls += 1; -4 }
+_select(calls *uint) uint:
+ match _next(calls) { 0..=10 => 1, _ => 2 }
+_select_signed(calls *uint) uint:
+ match _next_signed(calls) { -10..=-1 => 1, _ => 2 }
+`)
+    assert.match(ranges, style === 1 ? /qq_match\d+ >= -10 and qq_match\d+ <= -1/ : /qq_match\d+ >= -10 && qq_match\d+ <= -1/)
+    assert.match(ranges, style === 1 ? /qq_match\d+ >= 0 and qq_match\d+ <= 9/ : /qq_match\d+ >= 0 && qq_match\d+ <= 9/)
+    assert.match(ranges, style === 1 ? /qq_match\d+ == TWENTY or qq_match\d+ >= 25 and qq_match\d+ <= 30/ : style === 2 ? /qq_match\d+ === TWENTY \|\| qq_match\d+ >= 25 && qq_match\d+ <= 30/ : /qq_match\d+ == TWENTY \|\| qq_match\d+ >= 25 && qq_match\d+ <= 30/)
+    assert.match(ranges, style === 1 ? /elif False:/ : style === 2 ? /else if \(false\)/ : /else if false/)
+    assert.match(ranges, style === 1 ? /elif False:\s+return 4\s+else:\s+return 5/ : style === 2 ? /else if \(false\) \{\s+return 4\s+\} else \{\s+return 5/ : /else if false \{\s+return 4\s+\} else \{\s+return 5/)
+    assert.match(ranges, style === 1 ? /qq_match\d+ = _next\(calls\)/ : style === 2 ? /const qq_match\d+ = _next\(calls\)/ : /qq_match\d+ := _next\(calls\)/)
+    assert.equal((ranges.match(/_next\(/g) || []).length, 2)
+    assert.match(ranges, style === 1 ? /qq_match\d+ = _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 and qq_match\d+ <= -1/ : style === 2 ? /const qq_match\d+ = _next_signed\(calls\)\n[ \t]+if \(qq_match\d+ >= -10 && qq_match\d+ <= -1\)/ : /qq_match\d+ := _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 && qq_match\d+ <= -1/)
+    const matchExpression = project(`_range_value(n int) bool:
+ assert(match n { -3..=-1 => true, 0..2 => false, 3..=4 => true, _ => false } == (n>=-3&&n<=-1||n>=3&&n<=4))
+`)
+    assert.doesNotMatch(matchExpression, /qq \| /)
+    assert.match(matchExpression, /n >= -3/)
+    assert.match(matchExpression, style === 1 ? /True if / : style === 2 ? / \? true : / : /func\(\) bool/)
+    const trustedValue = project('_trusted() uint:\n value=trust:\n  n=1\n  n+1\n value')
+    assert.doesNotMatch(trustedValue, /trust:\s*$/m)
+    assert.match(trustedValue, style === 1 ? /def _qq_trust_\d+_\d+\(\):\n\s+n = 1\n\s+return n \+ 1/ : style === 2 ? /trust\(\(\(\) => \{\s+const n = 1\s+return n \+ 1/ : /trust\(func\(\) auto \{\s+n := 1\s+return n \+ 1/)
+    const trustWrite = project('effect() uint: 4\ncompute() uint:\n total=0\n value=trust:\n  total=effect()\n  total+1\n value+total')
+    assert.equal((trustWrite.match(/\beffect\(/g) || []).length, 2, trustWrite)
+    if (style === 1) assert.match(trustWrite, /def _qq_trust_\d+_\d+\(\):\n\s+nonlocal total\n\s+total = effect\(\)/)
+    else assert.match(trustWrite, /total = effect\(\)/)
+    const trustControl = project('compute(flag bool) uint:\n value=trust:\n  total=0\n  for i..2: total+=i\n  if flag: total+=3\n  total\n value')
+    assert.match(trustControl, style === 1 ? /for i in range\(2\):/ : style === 2 ? /for \(let i = 0; i < 2; i\+\+\)/ : /for i := range 2/)
+    const trustExit = read('compute(n uint) uint:\n value=trust:\n  if n>0: return n\n  0\n value\n', style)
+    assert.ok(trustExit.mixed)
+    assert.match(trustExit.text, /qq \|  value=trust:/)
+    const trustShadow = project('f() uint:\n x=1\n y=trust:\n  x uint=2\n  x=3\n  x\n y+x')
+    assert.doesNotMatch(trustShadow, /nonlocal x/)
+    if (style === 1) assert.match(trustShadow, /def _qq_trust_\d+_\d+\(\):\n\s+x: uint = 2/)
+    else assert.match(trustShadow, style === 2 ? /x: number = 2/ : /var x uint = 2/)
+    const callbackShadow = project('_apply<F>(f F) uint: f()\nf() uint:\n x=1\n _apply(|| { x uint=2; x+=1; x })\n x')
+    assert.doesNotMatch(callbackShadow, /nonlocal x/)
+    if (style === 1) assert.doesNotMatch(callbackShadow, /qq \| /)
+    const iface = project('iface Adder:\n add(x int) int\n tag()\niface Empty:')
+    assert.doesNotMatch(iface, /qq \| /)
+    assert.match(iface, style === 1 ? /class Adder:\s+def add\(self, x: int\) -> int:\s+(?:pass|\.\.\.)\s+def tag\(self\) -> None:/ : style === 2 ? /interface Adder \{\s+add\(x: number\): number;\s+tag\(\): void;\s+\}/ : /type Adder interface \{\s+add\(x int\) int\s+tag\(\)\s+\}/)
+    assert.match(iface, style === 1 ? /class Empty:\s+pass/ : /interface Empty \{|type Empty interface \{/)
+    const extern = project('extern "host_call" host_call(x int) int\nextern "host_stop" host_stop()\nextern "host_void" host_void() void')
+    assert.doesNotMatch(extern, /qq \| /)
+    assert.match(extern, style === 1 ? /# external "host_call"\ndef host_call\(x: int\) -> int:/ : style === 2 ? /declare function host_call\(x: number\): number \/\* external "host_call" \*\// : /func host_call\(x int\) int \/\/ external "host_call"/)
+    assert.match(extern, style === 1 ? /def host_stop\(\) -> None:/ : style === 2 ? /declare function host_stop\(\): void/ : /func host_stop\(\) \/\/ external "host_stop"/)
+    const loops = project(`_width(c byte) ?uint: if c=='b': none else: 2
+_ready(tries *uint) ?bool:
+ *tries+=1
+ if *tries==1: return none
+ true
+_probe() uint:
+ tries=0; total=0
+ for i..3:
+  while (_ready(&tries) else continue):
+   if i==1: break
+  while (_width('a') else continue)==0:
+   total+=1
+   break
+  for c in "abc":
+   for j..(_width(c) else continue): total+=j
+  for c in "abc" if (_width(c) else break)>0: total+=1
+  total+=10
+ total
+`)
+    assert.match(loops, style === 1 ? /qq_skip\d+ = False/ : style === 2 ? /let qq_skip\d+ = false/ : /qq_skip\d+ := false/)
+    assert.match(loops, style === 1 ? /qq_skip\d+ = True/ : /qq_skip\d+ = true/)
+    assert.match(loops, style === 1 ? /if qq_option\d+ is None:/ : style === 2 ? /if \(qq_option\d+ === null\)/ : /if qq_option\d+ == nil/)
+    assert.match(loops, style === 1 ? /if not qq_option\d+/ : style === 2 ? /if \(!qq_option\d+\)/ : /if !\*qq_option\d+/)
+    assert.match(loops, style === 1 ? /if qq_option\d+ != 0:/ : style === 2 ? /if \(qq_option\d+ !== 0\)/ : /if \*qq_option\d+ != 0/)
+    assert.match(loops, style === 1 ? /qq_exit\d+ = True/ : /qq_exit\d+ = true/)
+    assert.equal((loops.match(/_width\(c\)/g) || []).length, 2)
+    assert.doesNotMatch(loops, /qq \| /)
+    const shortCircuit = project(`mut calls uint = 0
+_probe() ?bool uses state:
+ calls++
+ none
+
+test "short circuit exits stay lazy":
+ seen=0; after=0
+ for outer in 0..2:
+  for c in "ab" if true || (_probe() else break): seen++
+  after++
+ for outer in 0..2:
+  while false && (_probe() else continue): seen++
+  after++
+ assert(calls==0 && seen==4 && after==4)
+`)
+    assert.equal((shortCircuit.match(/_probe\(\)/g) || []).length, 1)
+    assert.doesNotMatch(shortCircuit, /qq_(?:exit|option|skip)\d+/)
+    const rangeOrder = project(`_low(trace *uint) uint { *trace=*trace*10+1; 1 }
+_high(trace *uint) ?uint { *trace=*trace*10+2; 3 }
+_order(trace *uint) uint:
+ sum=0
+ for outer in 0..1:
+  for i in _low(trace)..(_high(trace) else continue): sum+=i
+ sum
+`)
+    const orderStart = rangeOrder.indexOf('_order(')
+    const lowCall = rangeOrder.indexOf('_low(trace)', orderStart)
+    const highCall = rangeOrder.indexOf('_high(trace)', orderStart)
+    assert.ok(lowCall >= 0 && highCall > lowCall, rangeOrder)
+    assert.equal((rangeOrder.match(/_low\(trace\)/g) || []).length, 1)
+    const optionalLower = project(`_low(trace *uint) ?uint { *trace=*trace*10+1; 2 }
+_optional_order(trace *uint) uint:
+ sum=0
+ for outer in 0..2:
+  for i in (_low(trace) else continue)..3: sum+=i
+  sum+=10
+ sum
+`)
+    const optionalStart = optionalLower.indexOf('_optional_order(')
+    const optionalCall = optionalLower.indexOf('_low(trace)', optionalStart)
+    const optionalLoop = optionalLower.indexOf(style === 1 ? 'for i in range(' : style === 2 ? 'for (let i = ' : 'for i := ', optionalStart)
+    assert.ok(optionalCall >= 0 && optionalLoop > optionalCall, optionalLower)
+    assert.equal((optionalLower.slice(optionalStart).match(/_low\(trace\)/g) || []).length, 1)
+    const caughtTuple = project(`_values() (uint,uint)!bad: fail bad
+_tuple_values() uint:
+ fallback_seen=false
+ a,b=_values() catch { bad: { fallback_seen=true; (1,2) } _: (0,0) }
+ a+b
+`)
+    const tupleCall = style === 1 ? /a, b = _values\(\)/ : style === 2 ? /\[a, b\] = _values\(\)/ : /a, b, err := _values\(\)/
+    assert.equal((caughtTuple.match(tupleCall) || []).length, 1)
+    assert.match(caughtTuple, style === 1 ? /except bad:\s+fallback_seen = True\s+a, b = \(1, 2\)\s+except Exception:\s+a, b = \(0, 0\)/ : style === 2 ? /if \(err\.tag === "bad"\) \{\s+fallback_seen = true\s+\[a, b\] = \[1, 2\]/ : /if err == bad \{\s+fallback_seen = true\s+a, b = 1, 2\s+\} else if err != nil \{\s+a, b = 0, 0/)
+    const collision = project(`_keep(c byte) ?bool: true
+
+test "generated signal collision":
+ after=0
+ for outer in 0..2:
+  for c in "ab" if (_keep(c) else break):
+   qq_exit6 = true
+  after++
+ assert(after==2)
+`)
+    assert.match(collision, style === 1 ? /qq_exit6_ = False/ : style === 2 ? /let qq_exit6_ = false/ : /qq_exit6_ := false/)
+    assert.match(collision, style === 1 ? /qq_exit6 = True/ : style === 2 ? /qq_exit6 = true/ : /qq_exit6 := true/)
+    const effectfulMatch = read(`_next(calls *uint) uint { *calls += 1; 2 }
+_check(calls *uint) bool:
+ assert(match _next(calls) { 0..2 => true, _ => false })
+`, style)
+    assert.ok(effectfulMatch.mixed, effectfulMatch.text)
+    if (style === 3) {
+      const typedMatch = project('use_int(x int) int: x\nchoose(n int) int: use_int(match n { 0..10 => 1, _ => 2 })')
+      assert.match(typedMatch, /func\(\) int \{/)
+      assert.doesNotMatch(typedMatch, /func\(\) uint \{/)
+      const genericCallback = project(`struct Vec<T>: ptr *T, len uint
+Vec<T>.sort_by(cmp Fn(const *T,const *T) int): return
+_cmp_key<K>(a,b K) int: return 0
+Vec<T>.f<K>(key Fn(const *T) K):
+ sort_by(|a,b| _cmp_key<K>(key(a),key(b)))`)
+      assert.doesNotMatch(genericCallback, /qq \| /)
+      assert.match(genericCallback, /func\(a \/\* readonly \*\/ \*T, b \/\* readonly \*\/ \*T\) int/)
+    }
     const { sites, ...task } = read(source, style)
     assert.deepEqual(preview(source, style), task)
     assert.ok(sites.length && !task.paused && !task.mixed && task.lines.every((n, i, lines) => !i || lines[i - 1] <= n), task.text)
@@ -49,6 +213,13 @@ exports.checkReader = async function (bytes) {
       assert.notEqual(work(call), work(call + '?'))
     const callback = project('sum(n uint) uint:\n total=0\n each(n, move || {\n  total+=1\n  total\n }, 0)\n total')
     if (style === 1) assert.match(callback, /def task\(\):\n\s+nonlocal total\n/)
+    if (style === 1) {
+      const capturedCallback = read('uint=int\n_apply_twice(f,n) { f(n); f(n) }\ntest "capture":\n rc=0; cells=0\n _apply_twice(|v| { rc+=1; cells+=v; if rc==2: cells+=3 },2)\n assert(rc==2&&cells==7)\n', style)
+      assert.ok(!capturedCallback.paused && !capturedCallback.mixed, capturedCallback.text)
+      assert.match(capturedCallback.text, /def task\(v\):\n\s+nonlocal rc, cells\n\s+rc \+= 1/)
+      assert.match(capturedCallback.text, /_apply_twice\(task, 2\)/)
+      assert.doesNotMatch(capturedCallback.text, /qq \| /)
+    }
     const unpack = project('take<F>(f F,n uint) uint: f(n)\nmain() uint:\n a=0\n b=0\n take(move |x uint| { a,b=(x,x+1); a+b },0)\n a+b')
     if (style === 1) assert.match(unpack, /nonlocal a, b\n/)
     }

@@ -218,13 +218,17 @@ callback(use v *View,e Expr,sig uint=NO) uses alloc:
  result=!infer.void_tail(tree,e.c,e.d)||(last.kind==SK_RETURN&&last.a!=NO)
  // A parsed call alone does not tell us whether a Go result type is required.
  if sig!=NO: result=!sigs.is_void_te(tree,tys[sig].c)
- elif lang==GO&&((last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL)||(last.kind==SK_IF&&!result&&ifs[last.a].eb_n>0)) {raw=true;return}
+ elif lang==GO&&last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL {
+  call=exprs[last.a];callee=exprs[call.a]
+  if !(callee.kind==EK_IDENT&&(v.known(callee.s)||block_declared(tree,e.c,e.d,callee.s))) {raw=true;return}
+ }
+ elif lang==GO&&last.kind==SK_IF&&!result&&ifs[last.a].eb_n>0 {raw=true;return}
  mark=names.len;capture=py_captures.len
  if lang==PY:
   for i..mark:
    name=names[i].name;shadowed=false
    for j..e.b: if lam_params[e.a+j].name==name: shadowed=true
-   if !shadowed&&!has_name(py_captures.as_slice(),name): py_captures.push(name)
+   if !shadowed&&!block_declared(tree,e.c,e.d,name)&&!has_name(py_captures.as_slice(),name): py_captures.push(name)
  if lang==PY {v.put("def ");v.put(py_task)} elif lang==GO: v.put("func")
  v.put("(");v.hint(view_layout.ARGS)
  _params(v,e,sig=sig)
@@ -240,7 +244,12 @@ callback(use v *View,e Expr,sig uint=NO) uses alloc:
  names.truncate(mark)
  py_captures.truncate(capture)
 
-// Python needs a name for a multiline callback. Keep the move at its original use site.
+callback_needs_name(ctx const *Ctx,e Expr) bool:
+ if e.kind!=EK_LAMBDA: return false
+ if e.flag||e.d!=1: return true
+ ctx.stmts[ctx.ids[e.c]].kind!=SK_EXPR
+
+// Python needs a name for a callback with a statement body. Keep it at its use site.
 prepare_task(use v *View,st Stmt) uses alloc:
  with tree
  id=if st.kind in SK_EXPR,SK_RETURN: st.a elif st.kind==SK_ASSIGN: st.c else: NO
@@ -251,12 +260,12 @@ prepare_task(use v *View,st Stmt) uses alloc:
   task=NO
   for i..tree.explicit_args(&e):
    arg=cargs[e.d+i].val
-   if exprs[arg].kind==EK_LAMBDA&&exprs[arg].flag:
+   if callback_needs_name(tree,exprs[arg]):
     if task!=NO {raw=true;return}
     task=arg
   if task==NO: return
   id=task;e=exprs[id]
- if e.kind!=EK_LAMBDA||!e.flag: return
+ if !callback_needs_name(tree,e): return
  callback(v,e);v.line(seen)
  py_closure=id+1
 
@@ -267,11 +276,15 @@ moved(use v *View,id uint,e Expr) uses alloc:
  v.put(")")
 
 // A scoped callback keeps its own parameters and does not transfer ownership.
-selector(use v *View,e Expr,outer uint) uses alloc:
+selector(use v *View,id uint,e Expr,outer uint) uses alloc:
  with tree
- if e.d!=1 {raw=true;return}
+ if lang==PY&&py_closure==id+1 {v.put(py_task);return}
+ if e.d!=1 {
+  if lang==GO {callback(v,e);return}
+  raw=true;return
+ }
  st=stmts[ids[e.c]]
- if st.kind!=SK_EXPR||(lang==GO&&exprs[st.a].kind==EK_CALL) {raw=true;return}
+ if st.kind!=SK_EXPR {raw=true;return}
  mark=names.len
  plain=lang==JS&&e.b==1&&lam_params[e.a].ty==NO
  if outer>0: v.put("(")
@@ -358,3 +371,41 @@ pattern(use v *View,p Pat,value uint) uses alloc:
     v.put(tree.strs[p.b_s+j])
    v.put(")")
  else: raw=true
+
+_range_number(use v *View,n uint,signed bool) uses alloc:
+ if signed&&(n&(1<<63))!=0 {v.put("-");out.push_u64((~n)+1)} else: out.push_u64(n)
+
+_range_source(use v *View,slot,value uint) uses alloc:
+ if slot==NO: v.expr(value)
+ else: v.put(names[slot].name)
+
+range_test(use v *View,p Pat,slot uint,signed bool) bool uses alloc:
+ _range_test(v,p,slot,NO,signed)
+
+range_test_value(use v *View,p Pat,value uint,signed bool) bool uses alloc:
+ _range_test(v,p,NO,value,signed)
+
+_range_test(use v *View,p Pat,slot,value uint,signed bool) bool uses alloc:
+ if p.kind==PK_WILD {v.put(v.style("True","true","true"));return true}
+ if p.kind in PK_INT,PK_CHAR:
+  _range_source(v,slot,value);v.put(v.style(" == "," === "," == "))
+  if p.is_bool: v.put(if p.ival==0: v.style("False","false","false") else: v.style("True","true","true"))
+  else {if p.neg: v.put("-");out.push_u64(p.ival)}
+  return true
+ if p.kind==PK_VAR&&!p.dot&&p.b_n==0:
+  _range_source(v,slot,value);v.put(v.style(" == "," === "," == "))
+  if dot=str.index_of_byte(p.s,'.'):
+   v.qualify(p.s[..dot])
+   if lang==PY {v.py_name(p.s[..dot]);v.put(".");v.py_name(p.s[dot+1..])} else: v.put(p.s)
+  elif lang==PY: v.py_name(p.s)
+  else: v.put(p.s)
+  return true
+ if p.kind!=PK_RANGE: return false
+ lo,span,mode=p.range_bounds(signed)
+ if mode==0 {v.put(v.style("False","false","false"));return true}
+ if mode==2 {v.put(v.style("True","true","true"));return true}
+ hi=lo+span
+ _range_source(v,slot,value);v.put(" >= ");_range_number(v,lo,signed)
+ v.put(v.style(" and "," && "," && "))
+ _range_source(v,slot,value);v.put(" <= ");_range_number(v,hi,signed)
+ true

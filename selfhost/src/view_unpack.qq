@@ -1,0 +1,143 @@
+/// Render tuple assignment from a fallible call with tuple-valued catch arms.
+import ast.*
+import std/json
+import view_expr.*
+
+_targets(use v *View,start,count uint) uses alloc:
+ with tree
+ if lang==JS: v.put("[")
+ for j..count:
+  if j>0: v.put(", ")
+  name=strs[start+j]
+  if lang!=JS||name!="_": v.put(name)
+ if lang==JS: v.put("]")
+
+_tuple(use v *View,id uint) uses alloc:
+ if lang==GO: view_go.tuple(v,id) else: v.expr(id)
+
+_supported(use v *View,e Expr,start,count uint) bool:
+ with tree
+ if e.kind!=EK_CATCH||e.flag||e.c==0||exprs[e.a].kind!=EK_CALL: return false
+ wildcard=false
+ for i..e.c:
+  arm=carms[e.b+i]
+  if arm.b_n==0: return false
+  for j..arm.b_n-1:
+   prefix=stmts[ids[arm.b_s+j]]
+   if prefix.kind!=SK_ASSIGN||prefix.b!=AO_SET||exprs[prefix.a].kind!=EK_IDENT: return false
+   name=exprs[prefix.a].s
+   if !v.known(name)||has_name(globals.as_slice(),name): return false
+   value=exprs[prefix.c]
+   if value.kind in EK_IF,EK_MATCH,EK_CATCH,EK_TRUST,EK_CALL,EK_LAMBDA: return false
+  st=stmts[ids[arm.b_s+arm.b_n-1]]
+  if st.kind!=SK_EXPR: return false
+  value=exprs[st.a]
+  if value.kind!=EK_STRUCT||value.a!=NO||!value.flag||value.c!=count: return false
+  if arm.tag_n==0:
+   if wildcard||i+1!=e.c: return false
+   wildcard=true
+ if lang==GO:
+  for i..count:
+   name=strs[start+i]
+   if name=="_": continue
+   if name==go_err: return false
+   for j..i: if strs[start+j]==name: return false
+ wildcard
+
+_next_arm(use v *View,at uint) uses alloc:
+ if lang==GO&&at>seen+1 {v.put(" ");return}
+ n=lines.len
+ v.before(at)
+ if lang==PY||n!=lines.len: v.line(seen)
+ else {lines[lines.len-1]=seen;v.put(" ")}
+
+_branch(use v *View,st Stmt,arm CatchArm) uses alloc:
+ with tree
+ for j..arm.b_n-1:
+  prefix=stmts[ids[arm.b_s+j]]
+  v.before(prefix.line)
+  if j>0: v.line(prefix.line)
+  v.expr(prefix.a);v.put(" = ");v.expr(prefix.c)
+  if lang==PY&&has_name(py_captures.as_slice(),exprs[prefix.a].s): py_nonlocals.push(exprs[prefix.a].s)
+ value=stmts[ids[arm.b_s+arm.b_n-1]]
+ if arm.b_n>1 {v.before(value.line);v.line(value.line)}
+ _targets(v,st.a,st.b);v.put(" = ")
+ _tuple(v,value.a)
+
+_render(use v *View,st Stmt,e Expr):
+ with tree
+ fresh=0
+ for j..st.b:
+  name=strs[st.a+j]
+  if name=="_"||v.known(name): continue
+  duplicate=false
+  for k..j: if strs[st.a+k]==name {duplicate=true;break}
+  if !duplicate: fresh++
+ if lang==JS&&fresh>0:
+  v.put("let ")
+  emitted=0
+  for j..st.b:
+   name=strs[st.a+j]
+   if name=="_"||v.known(name): continue
+   duplicate=false
+   for k..j: if strs[st.a+k]==name {duplicate=true;break}
+   if !duplicate {if emitted>0: v.put(", ");v.put(name);emitted++}
+  v.line(seen)
+ for j..st.b:
+  name=strs[st.a+j]
+  if name=="_": continue
+  if v.known(name):
+   if lang==PY&&has_name(py_captures.as_slice(),name): py_nonlocals.push(name)
+  else: names.push(Binding{name=name ty=NO})
+ known_err=v.known(go_err)
+ if lang==GO&&!known_err: names.push(Binding{name=go_err ty=NO})
+ if lang!=GO:
+  v.put("try");v.begin();v.line(seen)
+ _targets(v,st.a,st.b)
+ if lang==GO:
+  v.put(", ");v.put(go_err);v.put(if fresh>0||!known_err: " := " else: " = ")
+ else: v.put(" = ")
+ v.expr(e.a)
+ if lang!=GO: v.end_block()
+ if lang==JS:
+  v.put(" catch")
+  if e.c>1||carms[e.b].tag_n>0 {v.put(" (");v.put(js_err);v.put(")")}
+  v.begin()
+ for i..e.c:
+  arm=carms[e.b+i];at=stmts[ids[arm.b_s]].line
+  wildcard=arm.tag_n==0
+  branch_block=true
+  if lang==PY:
+   v.before(at);v.line(seen);v.put("except ")
+   if wildcard: v.put("Exception")
+   elif arm.tag_n>1: v.put("(")
+   for j..arm.tag_n {if j>0: v.put(", ");v.put(strs[arm.tag_s+j])}
+   if arm.tag_n>1: v.put(")")
+   v.begin();v.line(seen)
+  elif lang==JS:
+   if i>0: _next_arm(v,at)
+   else {v.before(at);v.line(seen)}
+   if !wildcard:
+    v.put(if i==0: "if (" else: "else if (")
+    for j..arm.tag_n:
+     if j>0: v.put(" || ")
+     v.put(js_err);v.put(".tag === ");json.push_str(&out,strs[arm.tag_s+j])
+    v.put(")");v.begin();v.line(seen)
+   elif i>0 {v.put("else");v.begin();v.line(seen)}
+   else: branch_block=false
+  else:
+   if i>0 {_next_arm(v,at);v.put("else if ")} else {v.before(at);v.line(seen);v.put("if ")}
+   if wildcard {v.put(go_err);v.put(" != nil")}
+   else:
+    for j..arm.tag_n:
+     if j>0: v.put(" || ")
+     v.put(go_err);v.put(" == ");v.put(strs[arm.tag_s+j])
+   v.begin();v.line(seen)
+  _branch(v,st,arm)
+  if branch_block: v.end_block()
+ if lang==JS: v.end_block()
+
+caught(use v *View,st Stmt,e Expr) bool uses alloc:
+ if !_supported(v,e,st.a,st.b): return false
+ _render(v,st,e)
+ true

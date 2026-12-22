@@ -65,6 +65,29 @@ async function checkMedia(page, base) {
         gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
         return [...p,gl.getError()];
       }), [7,24,51,127,0]);
+      const readRegion = () => {
+        const gl = document.getElementById('handover').getContext('webgl2'), p = new Uint8Array(36);
+        gl.readPixels(0,0,3,3,gl.RGBA,gl.UNSIGNED_BYTE,p);
+        return [...p, gl.getParameter(gl.UNPACK_ROW_LENGTH), gl.getError()];
+      };
+      const expected = Array.from({length:9}, () => [7,24,51,127]).flat();
+      assert.equal(await page.evaluate(() => api.region(0,1,1,1,2)), 1);
+      assert.deepEqual(await page.evaluate(readRegion), [...expected, 0, 0]);
+      assert.deepEqual(await page.evaluate(() => {
+        const gl = document.getElementById('handover').getContext('webgl2');
+        const calls = [], write = gl.texSubImage2D.bind(gl);
+        gl.texSubImage2D = (...args) => { calls.push(args.slice(2,6)); write(...args); };
+        api.memory.grow(1);
+        try {
+          if (api.region(1,0,0,0,1) || api.region(1,0xffffffff,0,2,1) || api.region(1,1,2,1,2))
+            throw Error('invalid update accepted');
+          if (!api.region(1,1,1,1,2)) throw Error('region update failed');
+        } finally { delete gl.texSubImage2D; }
+        return calls;
+      }), [[1,1,1,2]]);
+      expected[4] = 183;
+      expected[16] = 91;
+      assert.deepEqual(await page.evaluate(readRegion), [...expected, 0, 0]);
       assert.deepEqual(await page.evaluate(() => {
         const gl = document.getElementById('target').getContext('webgl2');
         let args;
@@ -95,6 +118,8 @@ async function checkMedia(page, base) {
         await restored;
         if (api.finished() !== 3) throw Error('callback fired after release');
       });
+      assert.equal(await page.evaluate(() => api.region(1,1,1,1,2)), 1);
+      assert.deepEqual(await page.evaluate(readRegion), [...expected, 0, 0]);
     } else {
       await page.evaluate(() => document.addEventListener('click', () => {
         // The stream is mutable. Release must stop exactly the track the host created.

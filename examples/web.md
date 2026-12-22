@@ -22,6 +22,10 @@ Use a dedicated `web.node(web.body(), "canvas")` for WebGL2. The browser fixes i
 
 The blitter takes packed top-down RGBA8 rows, four bytes per pixel. It defaults to opaque. Call `web.gl_init(canvas, true)` before the first frame for transparency, or `web.gl_init(canvas)` to warm up the opaque path. A true result from a blit means submission succeeded. GPU completion is asynchronous. Retry after context restoration and call `web.gl_release(canvas)` when done.
 
+If only part of the image changed, call `web.gl_blit_rect(canvas, &fb, x, y, w, h)` or `web.gl_blit_rgba_rect(canvas, pixels, width, height, x, y, w, h)`. Always pass the **complete framebuffer**. The rectangle starts at the top left of the changed area and must be nonempty and inside the image. Include every change since the last successful submission, including the previous location of a moving object. Use a full blit if you lose track.
+
+The first submission, a new image size, or recovery after context loss uploads the whole image. Subsequent updates transfer just those rows and columns using the original row stride. Each call draws the complete texture, so this works with the default nonpersistent drawing buffer. Measure on your target device. Software rendering can be faster with a full upload.
+
 ## Own a WebGL2 context
 
 Import `std/webgl` and `std/webgl_const as gl`. The latter contains the [WebGL constants](../std/webgl_const.qq). `open` requests alpha, depth, antialiasing and premultiplied alpha. With `open_with`, omitted boolean fields in `webgl.Options` are false. After resizing, set the viewport explicitly.

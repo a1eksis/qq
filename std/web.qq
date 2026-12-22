@@ -128,6 +128,7 @@ extern "web_gpu_present" _web_gpu_present(id, ptr, count, w, h, clear_rgba word)
 extern "web_gl_init" _web_gl_init(id word, transparent bool) word uses io
 extern "web_gl_release" _web_gl_release(id word) uses io
 extern "web_gl_blit_rgba" _web_gl_blit_rgba(id, ptr, len, w, h word) word uses io
+extern "web_gl_blit_rgba_rect" _web_gl_blit_rgba_rect(id, ptr, len, width, height, x, y, w, h word) word uses io
 extern "web_tone" _web_tone(hz, ms, volume f64) word uses io
 extern "web_stop_tones" _web_stop_tones() uses io
 extern "web_pointer_lock" _web_pointer_lock(id word) word uses io
@@ -262,11 +263,15 @@ fill_rect(c Ctx2d, x, y, w, h f64, rgba word) uses io:
 fill_text(c Ctx2d, s str, x, y f64, rgba word) uses io:
  trust { _web_fill_text(c.id, (s.ptr as uint) as word, s.len as word, x, y, rgba) }
 
+_rgba_bytes(w, h word, available uint) word:
+ pixels = (w as uint) * (h as uint)
+ if pixels > 0x3fff_ffff || pixels > available / 4: return 0
+ (pixels * 4) as word
+
 /// Copies an RGBA8 framebuffer (`w * h * 4` bytes) into the Canvas2D context.
 blit_rgba(c Ctx2d, px []byte, w, h word) uses io:
- pixels = (w as uint) * (h as uint)
- if pixels == 0 || pixels > 0x3fff_ffff || pixels > px.len / 4: return
- trust { _web_blit_rgba(c.id, (px.ptr as uint) as word, (pixels * 4) as word, w, h) }
+ n = _rgba_bytes(w, h, px.len)
+ if n != 0: trust { _web_blit_rgba(c.id, (px.ptr as uint) as word, n, w, h) }
 
 /// Blits a software framebuffer at its native dimensions.
 blit(c Ctx2d, fb *gfx.Framebuffer) uses io:
@@ -285,14 +290,27 @@ gl_release(e El) uses io: trust { _web_gl_release(e.id) }
 /// Presents top-down RGBA8 pixels through WebGL2 on a dedicated canvas. Returns false when unavailable.
 /// True means the upload and draw were submitted. GPU completion is asynchronous.
 gl_blit_rgba(e El, px []byte, w, h word) bool uses io:
- pixels = (w as uint) * (h as uint)
- if !e.valid() || pixels == 0 || pixels > 0x3fff_ffff || pixels > px.len / 4: return false
- trust { _web_gl_blit_rgba(e.id, (px.ptr as uint) as word, (pixels * 4) as word, w, h) != 0 }
+ n = _rgba_bytes(w, h, px.len)
+ if !e.valid() || n == 0: return false
+ trust { _web_gl_blit_rgba(e.id, (px.ptr as uint) as word, n, w, h) != 0 }
 
 /// Presents a software framebuffer through WebGL2 at its native dimensions.
 gl_blit(e El, fb *gfx.Framebuffer) bool uses io:
  if fb.w > 0xffff_ffff || fb.h > 0xffff_ffff: return false
  gl_blit_rgba(e, fb.as_bytes(), fb.w as word, fb.h as word)
+
+/// Presents a complete RGBA8 image with changes confined to a nonempty top-down rectangle.
+/// The first frame, a size change or a restored context requires a full upload.
+gl_blit_rgba_rect(e El, px const []byte, width, height, x, y, w, h word) bool uses io:
+ if w == 0 || h == 0 || w > width || h > height || x > width - w || y > height - h: return false
+ n = _rgba_bytes(width, height, px.len)
+ if !e.valid() || n == 0: return false
+ trust { _web_gl_blit_rgba_rect(e.id, (px.ptr as uint) as word, n, width, height, x, y, w, h) != 0 }
+
+/// Presents a framebuffer after changing only the indicated rectangle.
+gl_blit_rect(e El, fb *gfx.Framebuffer, x, y, w, h word) bool uses io:
+ if fb.w > 0xffff_ffff || fb.h > 0xffff_ffff: return false
+ gl_blit_rgba_rect(e, fb.as_bytes(), fb.w as word, fb.h as word, x, y, w, h)
 
 /// Plays a sine tone from a user gesture. Volume is clamped to `0..1`.
 /// The first gesture may only start audio. Call again once running. Missed tones never replay.

@@ -85,6 +85,7 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
     hosts = {
         "gpu": ("_ = web.gpu_ready(web.El{})", "SDF_WGSL"),
         "gl": ("px byte[4]; _ = web.gl_blit_rgba(web.El{}, px[..], 1, 1)", "web_gl_blit_rgba("),
+        "rect": ("px byte[4]; _ = web.gl_blit_rgba_rect(web.El{}, px[..], 1, 1, 0, 0, 1, 1)", "web_gl_blit_rgba_rect:"),
         "init": ("_ = web.gl_init(web.El{})", "web_gl_init("),
         "release_gl": ("web.gl_release(web.El{})", "web_gl_release("),
         "stop": ("web.stop_tones()", "web_stop_tones("),
@@ -179,7 +180,7 @@ def main() -> None:
             assert "web_gl_blit_rgba(" in runtime and "web_tone(" in runtime and "SDF_WGSL" not in runtime
             for name in ("graphics", "sound"):
                 probe = ROOT / f"bench/web_{name}.qq"
-                lifecycle = ["--export", "abandon", "--export", "offsets"] if name == "graphics" else []
+                lifecycle = ["--export", "abandon", "--export", "offsets", "--export", "region"] if name == "graphics" else []
                 subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "--export", "finished",
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
@@ -197,7 +198,7 @@ def main() -> None:
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)
         runtime = (lean / "qq_web.js").read_text()
-        for name in ("web_gl_blit_rgba(", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const onPointer=", "SDF_WGSL"):
+        for name in ("web_gl_blit_rgba(", "web_gl_blit_rgba_rect:", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const onPointer=", "SDF_WGSL"):
             assert name not in runtime, name
         print("unused optional browser hosts omitted")
         check_pruning(qq, td, env)

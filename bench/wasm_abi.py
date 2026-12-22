@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify generated scalar Wasm bindings and Wasm optimizer load/trap preservation."""
+from __future__ import annotations
 
 import argparse
 import json
@@ -32,6 +33,29 @@ def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports
         command += ["--export", name]
     command += ["-o", str(out), str(source)]
     subprocess.run(command, cwd=ROOT, check=True, timeout=60)
+
+
+def check_receipt(qq: Path, target: str):
+    # An exported entry is callable even when main does not reference it.
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        source = root / "probe.qq"
+        source.write_text("""import std/web
+read(i word) f64 uses io mem panic:
+ values f64[2] = [1.0,2.0]
+ values[i as uint] + web.now_ms()
+unused() uses io: web.log("dead")
+main() {}
+""")
+        for enabled in (False, True):
+            exports = ["--export", "read"] if enabled else []
+            raw = subprocess.check_output([qq, "build", "-t", target, "--release", "--verify-output",
+                                           "--receipt", "-", *exports, "-o", root / "app", source],
+                                          cwd=ROOT, timeout=60)
+            receipt = json.loads(raw)
+            assert receipt["reachable_extern_count"] == int(enabled), receipt
+            assert (receipt["reachable_trust_count"] > 0) == enabled, receipt
+            assert receipt["bounds_retained"] == int(enabled), receipt
 
 
 def node_check(wasm: Path):
@@ -297,6 +321,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     compiler = args.qq.resolve()
     for target in (["wasm32", "web"] if args.web else ["wasm32"]):
+        check_receipt(compiler, target)
         for release in (False, True):
             check(compiler, target, release, args.tsc.resolve() if args.tsc else None)
     if not args.skip_load_traps:

@@ -1,0 +1,207 @@
+/// x86-64 chained comparison, `in`, checked index, slice, catch, coalesce, and match emitters.
+
+import ast.*; import x64_asm.*; import x64_gen.*
+
+pkg emit_chained(g *XGen, ex Expr) uses alloc mem:
+ v0 = g.sm.ctx.ids[ex.a]; pt = bk_util.cmp_ty(g.sm.einfo[v0].ty)
+ x64_expr.emit_coerce(g, v0, pt, 0); ps = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ps)
+ fails = vec.new<uint>()
+ for i..ex.d:
+  vid = g.sm.ctx.ids[ex.a + i + 1]; op = g.sm.ctx.ids[ex.c + i]; ct = bk_util.cmp_ty(g.sm.einfo[vid].ty)
+  x64_expr.emit_coerce(g, vid, ct, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cs)
+  g.a.mov_rr(RCX, RAX); ld64_fp(g, RAX, ps)
+  x64_expr.emit_bin_op(g, op, g.sm.unify(pt, ct))
+  g.a.test_(RAX, RAX); fails.push(g.a.jcc_rel32(CC_E))
+  ps = cs; pt = ct
+ g.a.mov_ri64(RAX, 1); j_end = g.a.jmp_rel32()
+ for i..fails.len: g.a.patch_here(fails[i])
+ g.a.mov_ri64(RAX, 0); g.a.patch_here(j_end); fails.close()
+
+pkg emit_in(g *XGen, ex Expr) uses alloc mem:
+ vt = bk_util.cmp_ty(g.sm.einfo[ex.a].ty); vs = alloc_tmp_ty(g, vt)
+ x64_expr.emit_coerce(g, ex.a, vt, if is_scalar(g.sm, vt): 0 else: vs)
+ if is_scalar(g.sm, vt): st_fp_scalar(g, RAX, vs, vt)
+ hits = vec.new<uint>()
+ for i..ex.c:
+  it = g.sm.ctx.ids[ex.b + i]
+  if g.sm.is_str_like(vt):
+   x64_sroa.call_str_eq_slot_expr(g, vs, it)
+   g.a.test_(RAX, RAX); hits.push(g.a.jcc_rel32(CC_NE))
+  else:
+   x64_expr.emit_coerce(g, it, bk_util.fp_rhs(vt), 0); g.a.mov_rr(RCX, RAX)
+   ld_fp_scalar(g, RAX, vs, vt)
+   if vt == tys.T_F64 { x64_expr.emit_bin_op(g, BO_EQ, vt); g.a.test_(RAX, RAX); hits.push(g.a.jcc_rel32(CC_NE)) }
+   else { g.a.cmp(RAX, RCX); hits.push(g.a.jcc_rel32(CC_E)) }
+ g.a.mov_ri64(RAX, 0); j_end = g.a.jmp_rel32()
+ for i..hits.len: g.a.patch_here(hits[i])
+ g.a.mov_ri64(RAX, 1); g.a.patch_here(j_end); hits.close()
+
+pkg emit_chk_idx(g *XGen, ex Expr, ty, dst uint) uses alloc mem:
+ d = if dst != 0: dst else: alloc_tmp_ty(g, ty)
+ emit_zero_fp(g, d, g.sm.ty_size(ty))
+ bty = g.sm.tys[g.sm.einfo[ex.a].ty]
+ x64_expr.emit_val(g, ex.a, 0); bs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, bs)
+ x64_expr.emit_coerce(g, ex.b, tys.T_U64, 0)
+ ld64_fp(g, RCX, bs)
+ if bty.kind == tys.K_ARRAY: g.a.mov_ri64(R8, bty.b) else: g.a.load(R8, RCX, 8, 8)
+ g.a.cmp(RAX, R8); j_oob = g.a.jcc_rel32(CC_AE)
+ if bty.kind != tys.K_ARRAY: g.a.load(RCX, RCX, 0, 8)
+ esz = g.sm.ty_size(g.sm.unwrap_opt(ty))
+ if esz == 0: g.a.mov_rr(RAX, RCX)
+ elif esz == 1: g.a.add(RAX, RCX)
+ elif esz == 2 || esz == 4 || esz == 8: g.a.lea_idx(RAX, RCX, RAX, ctz64(esz), 0)
+ else { if (esz & (esz - 1)) == 0 { g.a.shl_i(RAX, ctz64(esz)) } else { g.a.mov_ri64(R8, esz); g.a.imul(RAX, R8) }; g.a.add(RAX, RCX) }
+ fp_addr(g, R10, d); emit_copy(g, RAX, esz)
+ g.a.mov_ri64(RCX, 1)
+ if esz <= 0x7fffffff: st_fp_scalar(g, RCX, d - esz, tys.T_U8)
+ else { fp_addr(g, R10, d); add_const(g, R10, R10, esz); g.a.store(R10, 0, RCX, 1) }
+ g.a.patch_here(j_oob); fp_addr(g, RAX, d)
+
+pkg emit_slice(g *XGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
+ d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
+ bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
+ whole = ex.b == NO && ex.c == NO
+ ps = if whole: d else: alloc_tmp(g, 8, 8)
+ ls = if whole: d - 8 else: alloc_tmp(g, 8, 8)
+ if g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == tys.RK_LOCAL && x64_sroa.is_sp_param(g, g.sm.einfo[ex.a].r1):
+  lid = g.sm.einfo[ex.a].r1; ld_loc(g, RCX, g.sp_ptr[lid], tys.T_U64); ld_loc(g, R8, g.sp_len[lid], tys.T_U64); st64_fp(g, RCX, ps); st64_fp(g, R8, ls)
+ else:
+  x64_expr.emit_val(g, ex.a, 0); if bty.kind == tys.K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
+  if bty.kind == tys.K_PTR && !is_vb { st64_fp(g, RAX, ps); g.a.mov_ri64(RCX, 0); st64_fp(g, RCX, ls) }
+  elif bty.kind == tys.K_ARRAY { st64_fp(g, RAX, ps); g.a.mov_ri64(RCX, bty.b); st64_fp(g, RCX, ls) }
+  else { g.a.load(RCX, RAX, 0, 8); g.a.load(R8, RAX, 8, 8); st64_fp(g, RCX, ps); st64_fp(g, R8, ls) }
+ if whole { fp_addr(g, RAX, d); return }
+ ss = if ex.b != NO && ex.c != NO: alloc_tmp(g, 8, 8) else: 0
+ if ex.b != NO:
+  x64_expr.emit_coerce(g, ex.b, tys.T_U64, 0)
+  if ex.c == NO: g.a.mov_rr(RCX, RAX) else: st64_fp(g, RAX, ss)
+ if ex.c != NO: x64_expr.emit_coerce(g, ex.c, tys.T_U64, 0) else: ld64_fp(g, RAX, ls)
+ if ss != 0: ld64_fp(g, RCX, ss)
+ if !g.unchecked && !is_elid(g, eid) && (bk_util.is_seq_kind(bty.kind) || is_vb):
+  if ex.c != NO: ld64_fp(g, R8, ls)
+  if ex.b != NO { g.a.cmp(RCX, RAX); trap_if(g, CC_A, 5) }
+  if ex.c != NO { g.a.cmp(RAX, R8); trap_if(g, CC_A, 5) }
+ ld64_fp(g, RDX, ps); g.a.mov_rr(R8, RAX)
+ if ex.b != NO:
+  g.a.sub(R8, RCX); esz = g.sm.ty_size(g.sm.elem_ty(ty))
+  if esz == 1: g.a.add(RDX, RCX)
+  elif esz in 2,4,8: g.a.lea_idx(RDX, RDX, RCX, ctz64(esz), 0)
+  elif esz != 0 { g.a.mov_rr(R9, RCX); if (esz & (esz - 1)) == 0 { g.a.shl_i(R9, ctz64(esz)) } else { g.a.mov_ri64(RAX, esz); g.a.imul(R9, RAX) }; g.a.add(RDX, R9) }
+ fp_addr(g, RAX, d); g.a.store(RAX, 0, RDX, 8); g.a.store(RAX, 8, R8, 8)
+
+pkg emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
+ ii = g.sm.einfo[ex.a]; if !ii.fallible { x64_expr.emit_val(g, ex.a, dst); return }
+ if x64_inl.try_inline_catch(g, ex, ei) || x64_opt3.try_fast_catch(g, ex, ei): return
+ rty = ii.ty; sc = is_scalar(g.sm, rty)
+ vs = if rty == tys.T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
+ if vs != 0: emit_zero_fp(g, vs, g.sm.ty_size(rty))
+ x64_expr.emit_val(g, ex.a, if sc: 0 else: vs); g.a.mov_rr32(RDX, RDX)
+ es = alloc_tmp(g, 8, 8); st64_fp(g, RDX, es)
+ if rty != tys.T_VOID && sc: st_fp_scalar(g, RAX, vs, rty)
+ g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+ dones = vec.new<uint>(); has_w = false; avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: tys.T_VOID
+ for i..ex.c:
+  ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
+  if !has_w:
+   ld64_fp(g, RDX, es); hb = dones.len
+   for j..ca.tag_n:
+    g.a.mov_ri64(RCX, g.sm.ctx.catch_hash(ca, j)); g.a.cmp(RDX, RCX)
+    if j + 1 < ca.tag_n: dones.push(g.a.jcc_rel32(CC_E)) else: j_nx = g.a.jcc_rel32(CC_NE)
+   for j in hb..dones.len { g.a.patch_here(dones[j]) }; dones.len = hb
+  g.a.mov_ri64(RAX, 0); st64_fp(g, RAX, es)
+  x64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty); dones.push(g.a.jmp_rel32())
+  if has_w { break }; g.a.patch_here(j_nx)
+ if !has_w { if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, RDX, es); x64_stmt.emit_fail_rdx(g) } elif !ei.fallible: call_trap(g, 0x11) }
+ g.a.patch_here(j_ok); for i..dones.len { g.a.patch_here(dones[i]) }; dones.close()
+ if rty != tys.T_VOID { if sc: ld_fp_scalar(g, RAX, vs, rty) else: fp_addr(g, RAX, vs) }
+ if ei.fallible && !ex.flag: ld64_fp(g, RDX, es)
+
+pkg emit_coalesce(g *XGen, ex Expr, ty, dst uint) uses alloc mem:
+ if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { x64_expr.emit_val(g, ex.a, dst); return }
+ isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty)
+ if sc { b0 = g.brs.len; if x64_inl.try_inline_ropt(g, ex.a, 0, true) { j_e = g.a.jmp_rel32(); x64_opt.patch_brs(g, b0); x64_expr.emit_coerce(g, ex.b, ty, 0); g.a.patch_here(j_e); return } }
+ d = if sc: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ty); x64_expr.emit_val(g, ex.a, 0)
+ if isz <= 0x7fffffff: g.a.load(RCX, RAX, isz as int, 1) else { add_const(g, R10, RAX, isz); g.a.load(RCX, R10, 0, 1) }
+ g.a.test_(RCX, RCX); j_no = g.a.jcc_rel32(CC_E)
+ if sc: ld_scalar(g, RAX, RAX, ty) else { fp_addr(g, R10, d); emit_copy(g, RAX, isz) }
+ j_end = g.a.jmp_rel32(); g.a.patch_here(j_no); x64_expr.emit_coerce(g, ex.b, ty, if sc: 0 else: d); g.a.patch_here(j_end); if !sc: fp_addr(g, RAX, d)
+
+pkg emit_match_val(g *XGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
+ sty0 = g.sm.einfo[scrut].ty; is_pe = g.sm.is_ptr(sty0) && g.sm.tys[g.sm.tys[sty0].a].kind == tys.K_ENUM
+ sty = if is_pe: g.sm.tys[sty0].a else: sty0; sc = is_scalar(g.sm, sty); has_clob = false
+ for i..a_n { ar = g.sm.ctx.arms[a_s + i]; for j..ar.p_n { pid = ar.p_s + j; pk = g.sm.ctx.pats[pid].kind; if pk == PK_RANGE || pk == PK_STR || g.sm.pinfo[pid].is_str: has_clob = true } }
+ in_rax = false; sslot = 0
+ if sc && !has_clob { in_rax = true; x64_expr.emit_val(g, scrut, 0); if is_pe: ld_scalar(g, RAX, RAX, sty) }
+ else:
+  sslot = alloc_tmp_ty(g, sty)
+  if is_pe { x64_expr.emit_val(g, scrut, 0); if sc { ld_scalar(g, RAX, RAX, sty); st_fp_scalar(g, RAX, sslot, sty) } else { fp_addr(g, R10, sslot); emit_copy(g, RAX, g.sm.ty_size(sty)) } }
+  else { x64_expr.emit_val(g, scrut, if sc: 0 else: sslot); if sc: st_fp_scalar(g, RAX, sslot, sty) }
+ // A failed tag/scalar comparison leaves RAX intact for the next alternative or arm.
+ tagged = g.sm.tys[sty].kind == tys.K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged
+ if tagged { ld_fp_scalar(g, RAX, sslot, tys.T_U32); in_rax = true }
+ ends = g.brs.len; last_miss = a_n == 0
+ for i..a_n:
+  ar = g.sm.ctx.arms[a_s + i]
+  if ar.p_n == 0 { if i + 1 == a_n: last_miss = true; continue }
+  hits = g.brs.len; miss = NO; bind = tagged && g.sm.pinfo[ar.p_s].b_n != 0
+  for j..ar.p_n:
+   pid = ar.p_s + j; more = j + 1 < ar.p_n
+   if more && !bind:
+    hit = _pat_branch(g, sslot, sty, pid, in_rax, true)
+    if hit != NO: g.brs.push(hit)
+    continue
+   miss = _pat_branch(g, sslot, sty, pid, in_rax, false)
+   if bind: _bind_match(g, sslot, sty, ar.p_s, pid)
+   if more:
+    g.brs.push(g.a.jmp_rel32())
+    if miss != NO: g.a.patch_here(miss)
+  x64_opt.patch_brs(g, hits)
+  mb = g.clean.len; ba = drop_plan.branch_act(g.sm, drop_plan.BR_MATCH, a_s + i); if ba != NO { set_drop_flag(g, ba, 0) }
+  if bind { bp = g.sm.pinfo[ar.p_s]; for bi..bp.b_n { pb = g.sm.pbinds[bp.b_s + bi]; if pb.var_id != NO { push_imp(g, pb.var_id, true) } } }
+  if tagged: x64_call.emit_match_drops(g, a_s + i, sslot, sty, ar.p_n)
+  x64_stmt.emit_block_val(g, ar.b_s, ar.b_n, rslot, rty, mb)
+  if i + 1 < a_n || (rslot == VAL_RAX && miss != NO): g.brs.push(g.a.jmp_rel32())
+  if miss != NO: g.a.patch_here(miss)
+  if i + 1 == a_n: last_miss = miss != NO
+ if rslot == VAL_RAX && last_miss: g.a.mov_ri64(RAX, 0)
+ x64_opt.patch_brs(g, ends)
+
+_bind_match(g *XGen, sslot, sty, first, pid uint):
+ sm = g.sm; pi = sm.pinfo[pid]; base = sm.pinfo[first]
+ if pi.vid == NO || pi.is_const: return
+ v = sm.evars[sm.enums[sm.tys[sty].a].v_s + pi.vid]
+ for bi..base.b_n:
+  pb = sm.pbinds[base.b_s + bi]
+  if pb.var_id == NO || sm.ty_size(pb.ty) == 0: continue
+  bj = patterns.bind_index(sm, first, pid, bi)
+  if bj == NO || bj >= v.f_n { set_err(g, "invalid x86_64 match binding"); return }
+  off = sslot - sm.vfields[v.f_s + bj].off
+  if is_scalar(sm, pb.ty) { ld_fp_scalar(g, RAX, off, pb.ty); st_loc(g, RAX, pb.var_id, pb.ty) }
+  else: emit_copy_fp(g, g.loc_off[pb.var_id], off, sm.ty_size(pb.ty))
+
+_pat_branch(g *XGen, sslot, sty, pid uint, in_rax, hit bool) uint:
+ pt = g.sm.ctx.pats[pid]; k = pt.kind
+ if k == PK_WILD: return if hit: g.a.jmp_rel32() else: NO
+ if k == PK_RANGE:
+  lo_u, span_u, md = pt.range_bounds(g.sm.is_signed(sty))
+  if md != 1: return if (md == 2) == hit: g.a.jmp_rel32() else: NO
+  ld_fp_scalar(g, RAX, sslot, sty)
+  if lo_u != 0 { if x64_opt.fits_i32(lo_u): g.a.sub_i(RAX, lo_u as int) else { g.a.mov_ri64(RCX, lo_u); g.a.sub(RAX, RCX) } }
+  if x64_opt.fits_i32(span_u): g.a.cmp_i(RAX, span_u as int) else { g.a.mov_ri64(RCX, span_u); g.a.cmp(RAX, RCX) }
+  return g.a.jcc_rel32(if hit: CC_BE else: CC_A)
+ ps = ""; if bk_util.pat_str(g.sm, pid, &ps):
+  ro = intern_ro(g, ps); w = g.is_win
+  ld64_fp(g, x64_rt_linux.arg_reg(w, 0), sslot); ld64_fp(g, x64_rt_linux.arg_reg(w, 1), sslot - 8)
+  x64_rt_linux.lea_ro(&g.a, x64_rt_linux.arg_reg(w, 2), ro)
+  g.a.mov_ri64(x64_rt_linux.arg_reg(w, 3), ps.len)
+  call_rt(g, RT_STR_EQ); g.a.test_(RAX, RAX)
+  return g.a.jcc_rel32(if hit: CC_NE else: CC_E)
+ want = 0
+ if k == PK_INT: want = if pt.neg: 0 - pt.ival else: pt.ival
+ elif k == PK_CHAR: want = pt.ival
+ else:
+  pi = g.sm.pinfo[pid]; want = pi.vid
+  if want == NO && !pi.is_const: return if hit: NO else: g.a.jmp_rel32()
+ if !in_rax: ld_fp_scalar(g, RAX, sslot, sty)
+ if x64_opt.fits_i32(want): g.a.cmp_i(RAX, want as int) else { g.a.mov_ri64(RCX, want); g.a.cmp(RAX, RCX) }
+ g.a.jcc_rel32(if hit: CC_E else: CC_NE)

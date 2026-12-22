@@ -6,10 +6,7 @@
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_fp.*
 
-struct F64Ref: ok bool, plid, blid uint
 struct U64Arg: ok, is_imm bool, val uint
-
-_not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
 
 _u64_arg(sm *Sema, eid uint) U64Arg:
  c = x64_opt.const_u64(sm, eid); if c.ok: return U64Arg{ok=true is_imm=true val=c.v}
@@ -19,18 +16,6 @@ _u64_arg(sm *Sema, eid uint) U64Arg:
 
 _emit_u64(g *XGen, rd uint, a U64Arg) uses alloc { if a.is_imm: g.a.mov_ri64(rd, a.val) else: ld_loc(g, rd, a.val, T_U64) }
 _ld_end(g *XGen, rd, bmode, bval uint) uses alloc { if bmode == 1: g.a.mov_ri64(rd, bval) elif bmode == 2: g.a.mov_rr(rd, bval) else: ld64_fp(g, rd, bval) }
-
-_parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
- ex = sm.ctx.exprs[eid]; if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
- ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
- if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
- if bk_util.is_local(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
- ie = sm.ctx.exprs[ex.b]
- if ie.kind == EK_BINARY && ie.a == BO_ADD:
-  be = if bk_util.is_local(sm, ie.c, ilid): ie.b elif bk_util.is_local(sm, ie.b, ilid): ie.c else: NO
-  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
-   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
- F64Ref{}
 
 _ld_f64_loc(g *XGen, xd, lid uint) uses alloc:
  xr = xreg_of(g, lid); if xr != 0 { mov_xx(&g.a, xd, xr); return }
@@ -122,14 +107,14 @@ try_sse2_axpy(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
  sm = g.sm; jlid = si.var_id
  bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
  if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
- cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
+ cr = bk_util.parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
  me = sm.ctx.exprs[bs.c]
  if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
  alid = NO; be = me.c
  if sm.ctx.exprs[me.b].kind == EK_IDENT && sm.einfo[me.b].rk == RK_LOCAL && sm.einfo[me.b].r1 != jlid: alid = sm.einfo[me.b].r1
  elif sm.ctx.exprs[me.c].kind == EK_IDENT && sm.einfo[me.c].rk == RK_LOCAL && sm.einfo[me.c].r1 != jlid { alid = sm.einfo[me.c].r1; be = me.b }
  else: return
- br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok: return
+ br = bk_util.parse_f64_ptr_idx(sm, be, jlid); if !br.ok: return
  if !_loc_unaliased(g, alid) || !_loc_unaliased(g, cr.plid) || !_loc_unaliased(g, cr.blid) || !_loc_unaliased(g, br.plid) || !_loc_unaliased(g, br.blid): return
  use sk = vec.with_cap<uint>(10)
  // RAX = j_cur, RCX = j_end, RDX = n = j_end - j_cur, R8 = c_ptr, R9 = b_ptr
@@ -200,7 +185,7 @@ try_sse2_gemm(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
  aik_lid = sia.var_id; brow_lid = sib.var_id; jlid = si2.var_id
  if g.loc_nopin[aik_lid] != 0 || g.loc_nopin[brow_lid] != 0: return
  if aik_lid == klid || brow_lid == klid || jlid == klid || aik_lid == brow_lid || aik_lid == jlid || brow_lid == jlid: return
- ar = _parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return
+ ar = bk_util.parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return
  bm = sm.ctx.exprs[sb.c]; if bm.kind != EK_BINARY || bm.a != BO_MUL || sm.einfo[sb.c].ty != T_U64: return
  se = if bk_util.is_local(sm, bm.b, klid): bm.c elif bk_util.is_local(sm, bm.c, klid): bm.b else: NO
  if se == NO: return
@@ -208,15 +193,15 @@ try_sse2_gemm(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) uses alloc mem:
  jlo = _u64_arg(sm, s2.a); jhi = _u64_arg(sm, s2.b); if !jlo.ok || !jhi.ok: return
  bs = sm.ctx.stmts[sm.ctx.ids[s2.c]]
  if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return
- cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
+ cr = bk_util.parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return
  me = sm.ctx.exprs[bs.c]
  if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return
  be = if bk_util.is_local(sm, me.b, aik_lid): me.c elif bk_util.is_local(sm, me.c, aik_lid): me.b else: NO
  if be == NO: return
- br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return
- if !_not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return
- if !_not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return
- if (!stride.is_imm && !_not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !_not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !_not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return
+ br = bk_util.parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return
+ if !bk_util.not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return
+ if !bk_util.not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return
+ if (!stride.is_imm && !bk_util.not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !bk_util.not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !bk_util.not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return
  if !_loc_unaliased(g, ar.plid) || !_loc_unaliased(g, ar.blid) || !_loc_unaliased(g, br.plid) || !_loc_unaliased(g, cr.plid) || !_loc_unaliased(g, cr.blid): return
  if (!stride.is_imm && !_loc_unaliased(g, stride.val)) || (!jlo.is_imm && !_loc_unaliased(g, jlo.val)) || (!jhi.is_imm && !_loc_unaliased(g, jhi.val)): return
  // Frame temps: slot (56B), xsv (192B for xmm4..15).

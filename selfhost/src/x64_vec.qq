@@ -11,27 +11,17 @@ import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_fp.*
 FAST_RT_MASK uint = (1 << RT_MEMMOVE) | (1 << RT_MEMZERO) | (1 << RT_STR_EQ)
 
 // --- 1. Baseline SSE2 integer vector encoders ---
-_vrex(a *Asm, w bool, r, x, b uint) uses alloc:
- v = (if w: 8 else: 0) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
- if v != 0: a.u8(0x40 | v)
-_vmrm(a *Asm, m, r, rm uint) uses alloc: a.u8((m << 6) | ((r & 7) << 3) | (rm & 7))
-_vmem(a *Asm, reg, base uint, disp int) uses alloc:
- if base == RBP: a.fn_raw_rbp = true
- b3 = base & 7
- if disp == 0 && b3 != 5 { _vmrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
- elif disp >= (0 - 128) && disp <= 127 { _vmrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
- else { _vmrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
-
-ld_dqu(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0xf3); _vrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x6f); _vmem(a, xd, base, disp) }
-movdqa(a *Asm, d, s uint) uses alloc { if d != s { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x6f); _vmrm(a, 3, d, s) } }
-pxor(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0xef); _vmrm(a, 3, d, s) }
-por(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0xeb); _vmrm(a, 3, d, s) }
-pcmpeqb(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x74); _vmrm(a, 3, d, s) }
-psubb(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0xf8); _vmrm(a, 3, d, s) }
-psubusb(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0xd8); _vmrm(a, 3, d, s) }
-psadbw(a *Asm, d, s uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0xf6); _vmrm(a, 3, d, s) }
-pmovmskb(a *Asm, rd, xs uint) uses alloc { a.u8(0x66); _vrex(a, false, rd, 0, xs); a.u8(0x0f); a.u8(0xd7); _vmrm(a, 3, rd, xs) }
-pshufd(a *Asm, d, s, imm uint) uses alloc { a.u8(0x66); _vrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x70); _vmrm(a, 3, d, s); a.u8(imm & 0xff) }
+_sse2_rr(a *Asm, op, d, s uint) uses alloc { a.u8(0x66); xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(op); xmodrm(a, 3, d, s) }
+ld_dqu(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0xf3); xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x6f); xmem(a, xd, base, disp) }
+movdqa(a *Asm, d, s uint) uses alloc { if d != s: _sse2_rr(a, 0x6f, d, s) }
+pxor(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0xef, d, s) }
+por(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0xeb, d, s) }
+pcmpeqb(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0x74, d, s) }
+psubb(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0xf8, d, s) }
+psubusb(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0xd8, d, s) }
+psadbw(a *Asm, d, s uint) uses alloc { _sse2_rr(a, 0xf6, d, s) }
+pmovmskb(a *Asm, rd, xs uint) uses alloc { _sse2_rr(a, 0xd7, rd, xs) }
+pshufd(a *Asm, d, s, imm uint) uses alloc { _sse2_rr(a, 0x70, d, s); a.u8(imm & 0xff) }
 
 splat_u8_const(a *Asm, xd, b, tmp uint) uses alloc:
  v = b & 0xff
@@ -353,28 +343,6 @@ try_sse2_count_byte(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses a
  reset_tmp(g, m0); true
 
 // --- 7. 32B/iter SSE2 multi-range/literal byte classifier (`byte_scan` `if/elif` chains) ---
-struct ByteRange: ok bool, lo, hi uint
-
-_parse_byte_cond(sm *Sema, eid, clid uint) ByteRange:
- ex = sm.ctx.exprs[eid]
- if ex.kind == EK_BINARY && ex.a == BO_EQ:
-  ce = if bk_util.is_local(sm, ex.b, clid): ex.c elif bk_util.is_local(sm, ex.c, clid): ex.b else: NO
-  if ce == NO: return ByteRange{}
-  c = x64_opt.const_u64(sm, ce); if !c.ok || c.v > 255: return ByteRange{}
-  return ByteRange{ok=true lo=c.v hi=c.v}
- if ex.kind == EK_CHAINED && ex.d == 2:
-  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
-  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
-  if (op0 == BO_GE || op0 == BO_GT) && (op1 == BO_GE || op1 == BO_GT) { t = v0; v0 = v2; v2 = t; o = op0; op0 = x64_opt.swap_cmp(op1); op1 = x64_opt.swap_cmp(o) }
-  if !((op0 == BO_LE || op0 == BO_LT) && (op1 == BO_LE || op1 == BO_LT)) || !bk_util.is_local(sm, v1, clid): return ByteRange{}
-  c0 = x64_opt.const_u64(sm, v0); c2 = x64_opt.const_u64(sm, v2); if !c0.ok || !c2.ok || c0.v > 255 || c2.v > 255: return ByteRange{}
-  lo = c0.v; hi = c2.v
-  if op0 == BO_LT { if lo == 255 { return ByteRange{} }; lo += 1 }
-  if op1 == BO_LT { if hi == 0 { return ByteRange{} }; hi -= 1 }
-  if lo > hi: return ByteRange{}
-  return ByteRange{ok=true lo=lo hi=hi}
- ByteRange{}
-
 _emit_arm_half(a *Asm, data_x, acc_x, lo, hi, x_lo, x_w uint) uses alloc:
  movdqa(a, 2, data_x)
  if lo == hi { pcmpeqb(a, 2, x_lo); psubb(a, acc_x, 2); return }
@@ -397,12 +365,12 @@ try_sse2_classify_bytes(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool us
  d = sm.ctx.ifs[s1.a]; if d.has_bind || d.eb_n != 0 || d.el_n > 3: return false
  na = 1 + d.el_n
  rlo uint[4]; rhi uint[4]; cnts uint[4]; xlo uint[4]; xw uint[4]
- br0 = _parse_byte_cond(sm, d.cond, clid); c0 = _inc_unaliased_loc(g, d.th_s, d.th_n)
+ br0 = bk_util.match_byte_rng(sm, d.cond, clid); c0 = _inc_unaliased_loc(g, d.th_s, d.th_n)
  if !br0.ok || c0 == NO || c0 == ilid || c0 == clid || c0 == ar.arr_lid || c0 == ar.blid: return false
  rlo[0] = br0.lo; rhi[0] = br0.hi; cnts[0] = c0
  for ei..d.el_n:
   el = sm.ctx.elifs[d.el_s + ei]; if el.has_bind: return false
-  bri = _parse_byte_cond(sm, el.cond, clid); ci = _inc_unaliased_loc(g, el.b_s, el.b_n)
+  bri = bk_util.match_byte_rng(sm, el.cond, clid); ci = _inc_unaliased_loc(g, el.b_s, el.b_n)
   if !bri.ok || ci == NO || ci == ilid || ci == clid || ci == ar.arr_lid || ci == ar.blid: return false
   for pj..(ei + 1) { if !(rhi[pj] < bri.lo || bri.hi < rlo[pj]): return false }
   rlo[ei + 1] = bri.lo; rhi[ei + 1] = bri.hi; cnts[ei + 1] = ci

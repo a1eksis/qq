@@ -430,21 +430,18 @@ pkg not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && 
 pkg struct ByteRng: ok bool, lo, hi uint
 
 pkg const_byte(sm *Sema, eid uint) uint:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind == EK_CHAR && ex.ival <= 255: return ex.ival
- if ex.kind == EK_INT && ex.ival <= 255 && !sm.is_signed(ei.ty): return ex.ival
- if ex.kind == EK_IDENT && ei.rk == RK_CONST && ei.r2 == 0 && ei.r1 <= 255 && !sm.is_signed(ei.ty): return ei.r1
- if ex.kind == EK_CAST && sm.tys[ei.ty].kind == K_INT && !sm.tys[ei.ty].flag && sm.tys[ei.ty].a == 8:
-  return const_byte(sm, ex.b)
- 0x1000
+ if eid == NO || eid >= sm.einfo.len || sm.tys[sm.einfo[eid].ty].kind != K_INT: return 0x1000
+ c = const_u64(sm, eid)
+ if c.ok && c.v <= 255: c.v else: 0x1000
 
 pkg match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
  ex = sm.ctx.exprs[cid]
  if ex.kind == EK_CHAINED && ex.d == 2:
-  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
-  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
   v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
-  if !is_local(sm, v1, clid): return ByteRng{}
+  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
+  if (op0 == BO_GE || op0 == BO_GT) && (op1 == BO_GE || op1 == BO_GT):
+   t = v0; v0 = v2; v2 = t; o = op0; op0 = if op1 == BO_GE: BO_LE else: BO_LT; op1 = if o == BO_GE: BO_LE else: BO_LT
+  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE) || !is_local(sm, v1, clid): return ByteRng{}
   lo = const_byte(sm, v0); hi = const_byte(sm, v2)
   if lo > 255 || hi > 255: return ByteRng{}
   if op0 == BO_LT: lo++

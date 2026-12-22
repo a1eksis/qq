@@ -467,34 +467,3 @@ _emit_coalesce(g *AGen, ex Expr, ty, dst uint):
  g.a.patch_b_here(j_end)
  if sc { fp_addr(g, 14, d); ld_scalar(g, 0, 14, ty) }
  elif dst == 0 { fp_addr(g, 0, d) }
-
-emit_rep_drop(g *AGen, ra drop_plan.RepAct) uses alloc:
- if ra.cfid == NO || ra.kind == drop_plan.REP_NONE: return
- j_sk = NO
- if ra.kind == drop_plan.REP_FLAG && ra.flag_lid != NO { ld_fp_scalar(g, 17, g.loc_off[ra.flag_lid], T_BOOL); j_sk = g.a.reserve() }
- fp_addr(g, 0, g.loc_off[ra.lid] + ra.off); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ra.cfid, 0, false)
- if j_sk != NO: g.a.patch_cbz_here(j_sk, 17)
-
-emit_rep_assign(g *AGen, ra drop_plan.RepAct, rhs, tt uint) uses alloc mem:
- ts = alloc_tmp_ty(g, tt); emit_coerce(g, rhs, tt, if is_scalar(g.sm, tt): 0 else: ts)
- if is_scalar(g.sm, tt): st_fp_scalar(g, 0, ts, tt)
- emit_rep_drop(g, ra)
- if is_scalar(g.sm, tt) { ld_fp_scalar(g, 0, ts, tt); st_fp_scalar(g, 0, g.loc_off[ra.lid] + ra.off, tt) }
- else { a64_opt4.emit_copy_fp_fp(g, g.loc_off[ra.lid] + ra.off, ts, g.sm.ty_size(tt)) }
- if ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)
-
-emit_unp_drops(g *AGen, sid, ts, sti_fs uint) uses alloc:
- us, un = drop_plan.unp_drops_of(g.sm, sid)
- for k..un:
-  ud = g.sm.drops.unp_drops[us + k]
-  if ud.cfid != NO { fp_addr(g, 0, ts + g.sm.sfields[sti_fs + ud.idx].off); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ud.cfid, 0, false) }
-
-emit_match_drops(g *AGen, arm_idx, sslot, sty, p_n uint) uses alloc:
- ms, mn = drop_plan.match_drops_of(g.sm, arm_idx)
- for k..mn:
-  ud = g.sm.drops.unp_drops[ms + k]; if ud.cfid == NO: continue
-  vid = ud.idx >> 16; foff = drop_plan.match_offset(g.sm, sty, ud.idx)
-  j_sk = NO
-  if p_n > 1 && ud.idx != NO { ld_fp_scalar(g, 16, sslot, T_U32); g.a.mov_imm64(17, vid); g.a.cmp(16, 17); j_sk = g.a.reserve() }
-  fp_addr(g, 0, sslot + foff); ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, ud.cfid, 0, false)
-  if j_sk != NO: g.a.patch_cc_here(j_sk, a64_asm.CC_NE)

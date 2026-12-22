@@ -220,7 +220,7 @@ impl Checker<'_> {
             Expr::Lambda { .. } => self.safety_lambda(arena, id, span, sum, sc, st),
             _ => false,
         };
-        if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.auto.caller.is_some_and(|f| self.types.is_slice_like(self.types.unwrap_opts(self.fns[f.0 as usize].ret))) && self.temp_array_slice(arena, id, sc))) {
+        if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.auto.caller.is_some_and(|f| self.types.is_slice_like(self.types.unwrap_opts(self.fns[f.0 as usize].ret))) && self.temp_array_slice(arena, id, sc)) || (!st.intra.is_empty() && self.intra_expr_escapes(arena, id, sc, st))) {
             self.emit_e122(sc, span, DANGLING_RETURN.into());
         }
         esc
@@ -462,7 +462,7 @@ impl Checker<'_> {
             self.taint_mut_ptr_args(arena, id, func, Some((rv, rloc)), args, ord, arg_escs, arg_owns, span, sum, sc, st);
         }
         self.apply_out_globals(arena, func, recv.map(|r| r.0), args, ord, sum, sc, st);
-        self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); self.apply_call_intra(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); ret_esc
+        self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); self.apply_call_intra(arena, id, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); ret_esc
     }
 
     #[allow(clippy::too_many_arguments)]

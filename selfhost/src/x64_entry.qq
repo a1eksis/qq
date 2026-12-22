@@ -1,0 +1,97 @@
+/// Hosted x86-64 global/vtable initializer and program/test entry points.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_rt_linux.*
+
+pkg emit_init(g *XGen, glive *Vec<bool>) uses alloc mem:
+ g.cur_fn = ast.NO; g.n_saved = 0; g.n_xsaved = 0; g.xsave_off = 0; g.self_reg = 0; g.sret_reg = 0; g.frameless = false; g.is_lf = false; g.uses_r89 = false; g.inl_depth = 0; g.hc_n = 0; g.tco_acc_reg = 0
+ g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear(); g.loc_xreg.clear()
+ g.gp_mask = 0; g.xreg_mask = 0
+ g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
+ has_gi = false
+ for gi..g.sm.globals.len:
+  if !glive[gi]: continue
+  gv = g.sm.globals[gi].val
+  if gv != ast.NO { has_gi = true; x64_reg.scan_init_expr(g, gv) }
+ g.tcur = 0; g.tmax = 0; g.tpin = 0; g.sret_off = 0; g.self_off = 0
+ for i..g.loc_ty.len { g.loc_reg.push(0); lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_off.push(lo) }
+ pin_tmp(g)
+ g.frameless = !has_gi
+ fp_p = if g.frameless: 0 else: begin_frame_pub(g)
+ for ii..g.sm.iimpls.len:
+  vo = g.vtbl_off[ii]
+  if vo == ast.NO: continue
+  imp = g.sm.iimpls[ii]
+  if imp.fids_n == 0: continue
+  lea_glob(&g.a, R10, vo)
+  for j..imp.fids_n:
+   p = g.a.lea_rip(RAX); g.a.add_fix(FX_FNADDR, p, g.sm.tids[imp.fids_s + j])
+   g.a.store(R10, (j * 8) as int, RAX, 8)
+ if has_gi:
+  for gi..g.sm.globals.len:
+   if !glive[gi]: continue
+   gl = g.sm.globals[gi]
+   if gl.val == ast.NO: continue
+   m = g.tcur
+   if is_scalar(g.sm, gl.ty):
+    x64_expr.emit_coerce(g, gl.val, gl.ty, 0)
+    lea_glob(&g.a, R10, g.glob_off[gi]); st_scalar(g, RAX, R10, gl.ty)
+   else:
+    x64_expr.emit_coerce(g, gl.val, gl.ty, 0)
+    ts = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ts)
+    lea_glob(&g.a, R10, g.glob_off[gi]); ld64_fp(g, R11, ts)
+    emit_copy(g, R11, g.sm.ty_size(gl.ty))
+   reset_tmp(g, m)
+ emit_epilog(g)
+ if !g.frameless: patch_frame_pub(g, fp_p)
+
+pkg emit_main(g *XGen, entry uint, is_test bool) uint uses alloc mem:
+ sh = if g.is_win: 32 else: 0
+ pos = prolog(&g.a, 1, R12, 0, 0, sh)
+ if !is_test:
+  g.a.call_pos(g.init_pos)
+  ef = g.sm.fns[entry]
+  if !is_scalar(g.sm, ef.ret) && ef.ret != T_VOID:
+   rsz = pool.align_u(g.sm.ty_size(ef.ret) + sh, 16)
+   if rsz > 0: g.a.sub_i(RSP, rsz as int)
+   g.a.lea(arg_reg(g.is_win, 0), RSP, sh as int)
+  ci = g.a.call_rel32(); g.a.add_fix(FX_FN, ci, entry)
+  j_err = ast.NO
+  if ef.fallible:
+   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+   use dones=vec.new<uint>()
+   for i..ef.err_n:
+    code,off=bk_util.error_literal(&g.ro,g.sm.strs[ef.err_s+i])
+    g.a.mov_ri64(RAX,code); g.a.cmp(RDX,RAX)
+    skip=g.a.jcc_rel32(CC_NE)
+    lea_ro(&g.a,arg_reg(g.is_win,0),off)
+    g.a.mov_ri64(arg_reg(g.is_win,1),g.ro.len-off)
+    call_rt(g,RT_EPUTS); dones.push(g.a.jmp_rel32())
+    g.a.patch_here(skip)
+   for done in dones: g.a.patch_here(done)
+   g.a.mov_ri64(RAX, 1); j_err = g.a.jmp_rel32(); g.a.patch_here(j_ok)
+  if g.sm.is_int(ef.ret): g.a.movzx8(RAX, RAX) else: g.a.mov_ri64(RAX, 0)
+  if j_err != ast.NO: g.a.patch_here(j_err)
+ else:
+  g.a.mov_ri64(R12, 0xffffffffffffffff)
+  call_rt(g, RT_ARGS_LEN); g.a.cmp_i(RAX, 2); j_all = g.a.jcc_rel32(CC_B)
+  g.a.mov_ri64(arg_reg(g.is_win, 0), 1); call_rt(g, RT_ARG)
+  g.a.mov_ri64(R12, 0); g.a.mov_ri64(RCX, 0)
+  lp = g.a.pos()
+  g.a.cmp(RCX, RDX); j_pe = g.a.jcc_rel32(CC_AE)
+  g.a.load_idx(R8, RAX, RCX, 0, 0, 1)
+  g.a.sub_i(R8, ('0' as uint) as int); g.a.imul_i(R12, R12, 10)
+  g.a.add(R12, R8); g.a.add_i(RCX, 1); g.a.jmp_pos(lp)
+  g.a.patch_here(j_pe); g.a.patch_here(j_all)
+  use dones = vec.new<uint>(); ti = 0
+  for fi..g.sm.fns.len:
+   if !g.sm.fns[fi].is_test: continue
+   g.a.test_(R12, R12); j_run = g.a.jcc_rel32(CC_L)
+   g.a.mov_ri64(RCX, ti); g.a.cmp(R12, RCX); j_skip = g.a.jcc_rel32(CC_NE)
+   g.a.patch_here(j_run); g.a.call_pos(g.init_pos); ci = g.a.call_rel32(); g.a.add_fix(FX_FN, ci, fi)
+   g.a.mov_rr32(RDX, RDX); g.a.test_(RDX, RDX); j_ok = g.a.jcc_rel32(CC_E)
+   g.a.mov_ri64(RAX, 1); dones.push(g.a.jmp_rel32()); g.a.patch_here(j_ok)
+   g.a.test_(R12, R12); j_cont = g.a.jcc_rel32(CC_L)
+   g.a.mov_ri64(RAX, 0); dones.push(g.a.jmp_rel32()); g.a.patch_here(j_cont); g.a.patch_here(j_skip); ti++
+  g.a.test_(R12, R12); j_z = g.a.jcc_rel32(CC_L); g.a.mov_ri64(RAX, 3); dones.push(g.a.jmp_rel32())
+  g.a.patch_here(j_z); g.a.mov_ri64(RAX, 0); for i..dones.len { g.a.patch_here(dones[i]) }
+ epilog(&g.a, 1, R12, 0, 0); pos

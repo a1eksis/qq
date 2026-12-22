@@ -203,6 +203,82 @@ main() uses alloc:
  _ = a.other[0]
 """, selfhost_strict=True),
 
+    # Gap 8b: Intra-aggregate hardening (whole-struct moves/assigns, Cell.swap, nested temps,
+    # sub-struct offset overlap, method/by-val/by-ptr calls, Vec elements, and return escape).
+    Case("intra_hardening_err", "temporal", "check", "err:E130", """import std/str
+import std/vec
+import std/cell
+struct S: b str.Buf, v str
+S.bind(): v = b.as_str()
+S.mutate() uses alloc: b.reserve(65536)
+S.show() uint: v.len
+use_val(s S) uses alloc { s.b.reserve(65536); _ = s.v[0] }
+use_ptr(s *S) uses alloc { s.b.reserve(65536); _ = s.v[0] }
+struct SC: b str.Buf, c1 cell.Cell<str>, c2 cell.Cell<str>
+struct InnerB: b str.Buf
+struct InnerPadB: pad uint, b str.Buf
+struct OuterC: inn InnerB, c cell.Cell<str>
+struct OuterPadC: inn InnerPadB, c cell.Cell<str>
+struct OuterV: inn InnerB, v str
+struct InnerPadV: pad uint, v str
+struct OuterRead: b str.Buf, inn InnerPadV
+f_move_decl() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); s2 = s; s2.b.reserve(65536); _ = s2.v[0] }
+f_move_assign() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); s2 = S{b=str.buf_new() v=""}; s2 = s; s2.b.reserve(65536); _ = s2.v[0] }
+f_cell_swap() uses alloc { s = SC{b=str.repeat("AAAA", 16) c1=cell.new("") c2=cell.new("")}; s.c1.set(s.b.as_str()); s.c2.swap(&s.c1); s.b.reserve(65536); _ = s.c2.get()[0] }
+f_temp_nested_cell() uses alloc { s = OuterC{inn=InnerB{b=str.repeat("AAAA", 16)} c=cell.new("")}; tmp = s.inn.b.as_str(); s.c.set(tmp); s.inn.b.reserve(65536); _ = s.c.get()[0] }
+f_temp_nested_pad_cell() uses alloc { s = OuterPadC{inn=InnerPadB{pad=0 b=str.repeat("AAAA", 16)} c=cell.new("")}; tmp = s.inn.b.as_str(); s.c.set(tmp); s.inn.b.reserve(65536); _ = s.c.get()[0] }
+f_temp_nested_field() uses alloc { s = OuterV{inn=InnerB{b=str.repeat("AAAA", 16)} v=""}; tmp = s.inn.b.as_str(); s.v = tmp; s.inn.b.reserve(65536); _ = s.v[0] }
+f_pass_by_val() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); use_val(s) }
+f_pass_by_ptr() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); use_ptr(&s) }
+f_read_substruct_pad() uses alloc { s = OuterRead{b=str.repeat("AAAA", 16) inn=InnerPadV{pad=0 v=""}}; s.inn.v = s.b.as_str(); s.b.reserve(65536); x = s.inn; _ = x.v[0] }
+f_read_whole_method() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.v = s.b.as_str(); s.b.reserve(65536); _ = s.show() }
+f_same_fn_method() uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.bind(); s.mutate(); _ = s.show() }
+f_vec_elem() uses alloc { xs = vec.new<S>(); xs.push(S{b=str.repeat("AAAA", 16) v=""}); xs[0].v = xs[0].b.as_str(); xs[0].b.reserve(65536); _ = xs[0].v[0] }
+f_vec_elem_ptr() uses alloc { xs = vec.new<S>(); xs.push(S{b=str.repeat("AAAA", 16) v=""}); xs[0].v = xs[0].b.as_str(); use_ptr(&xs[0]) }
+""", min_count=13, selfhost_strict=True),
+
+    Case("intra_hardening_return_err", "temporal", "check", "err:E122", """import std/str
+struct S: b str.Buf, v str
+struct W: pad uint, s S
+S.bind(): v = b.as_str()
+make_direct() S uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.bind(); s }
+make_wrapped() W uses alloc { s = S{b=str.repeat("AAAA", 16) v=""}; s.bind(); W{pad=0 s=s} }
+""", min_count=2, selfhost_strict=True),
+
+    Case("intra_hardening_ok", "temporal", "check", "pass", """import std/str
+import std/cell
+struct S: b str.Buf, v str, other str
+S.bind(): v = b.as_str()
+S.grow() uses alloc: b.reserve(65536)
+S.show() uint: v.len
+struct InnerPadB: pad uint, b str.Buf
+struct OuterV: inn InnerPadB, v str, other str
+struct SC: b str.Buf, c1 cell.Cell<str>, c2 cell.Cell<str>
+make_rebound() S uses alloc:
+ s = S{b=str.repeat("AAAA", 16) v="" other="ok"}
+ s.bind()
+ s.v = "safe"
+ s
+main() uses alloc:
+ s = make_rebound()
+ s.bind()
+ s.grow()
+ s.bind()
+ _ = s.show()
+ o = OuterV{inn=InnerPadB{pad=0 b=str.repeat("AAAA", 16)} v="" other="ok"}
+ tmp = o.inn.b.as_str()
+ o.v = tmp
+ o.inn.pad = 7
+ _ = o.v[0]
+ o.inn.b.reserve(65536)
+ _ = o.other[0]
+ c = SC{b=str.repeat("AAAA", 16) c1=cell.new("") c2=cell.new("ok")}
+ c.c1.set(c.b.as_str())
+ c.c2.swap(&c.c1)
+ c.b.reserve(65536)
+ _ = c.c1.get()[0]
+""", selfhost_strict=True),
+
     # Gap 9: const *Struct with interior-mutable Cell field compiles cleanly under C11.
     Case("const_struct_cell_field_ok", "temporal", "run", "pass", """import std/cell
 struct Ctx: n cell.Cell<uint>

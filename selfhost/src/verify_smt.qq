@@ -350,26 +350,26 @@ smt_emit(ctx *Ctx, sm *Sema, g SmtGoal, pc *Vec<uint>, pn *Vec<bool>, pv *Vec<bo
  _san(&pb, g.fn_name); pb.push(f"_{kind_name(g.kind)}_s{g.idx}.smt2")
  _write_ok(pb.as_str(), full.as_str())
 
-_hu(h *crypto.Sha256, v uint) { b byte[8]; for i..8 { b[i] = ((v >> (i * 8)) & 0xff) as byte }; h.update(b.ptr as const *byte, 8) }
-_hs(h *crypto.Sha256, s str) { _hu(h, s.len); if s.len > 0 { h.update(s.ptr, s.len) } }
-cert_hash_fn(h *crypto.Sha256, ctx *Ctx, f FnInfo, fn_name str) uses mem:
+_hu(h *crypto.Sha256, v uint) { b byte[8]; for i..8 { b[i] = ((v >> (i * 8)) & 0xff) as byte }; h.update_bytes(b[..]) }
+_hs(h *crypto.Sha256, s str) { _hu(h, s.len); if s.len > 0 { h.update_str(s) } }
+cert_hash_fn(h *crypto.Sha256, ctx *Ctx, f FnInfo, fn_name str):
  _hs(h, "fn"); _hs(h, fn_name); _hs(h, if f.file < ctx.files.len: ctx.files[f.file].path else: "")
  _hu(h, f.line); _hu(h, f.col); _hu(h, f.par_n); _hu(h, f.ret); _hu(h, f.req_n); _hu(h, f.ens_n); _hu(h, f.body_n)
  for i..f.req_n { ex = ctx.exprs[ctx.ids[f.req_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
  for i..f.ens_n { ex = ctx.exprs[ctx.ids[f.ens_s + i]]; _hu(h, ex.kind); _hu(h, ex.line); _hu(h, ex.col) }
  for i..f.body_n { st = ctx.stmts[ctx.ids[f.body_s + i]]; _hu(h, st.kind); _hu(h, st.line); _hu(h, st.col) }
-cert_hash_ext(h *crypto.Sha256, ctx *Ctx, ex ExtInfo) uses mem:
+cert_hash_ext(h *crypto.Sha256, ctx *Ctx, ex ExtInfo):
  _hs(h, "ext"); _hs(h, ex.name); _hs(h, ex.link); _hu(h, ex.par_n); _hu(h, ex.ret); _hu(h, ex.req_n); _hu(h, ex.ens_n)
  for i..ex.req_n { e = ctx.exprs[ctx.ids[ex.req_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
  for i..ex.ens_n { e = ctx.exprs[ctx.ids[ex.ens_s + i]]; _hu(h, e.kind); _hu(h, e.line); _hu(h, e.col) }
-cert_finish(h *crypto.Sha256, obs *Vec<Ob>, sp *pool.Pool) str uses alloc mem:
+cert_finish(h *crypto.Sha256, obs *Vec<Ob>, sp *pool.Pool) str uses alloc:
  lines=vec.with_cap<str>(obs.len); lb=str.buf_new()
  for o in *obs:
   lb.clear()
   lb.push(f"{o.fn_name}|{kind_name(o.kind)}|{o.line}|{status_name(o.status)}\n")
   lines.push(sp.dup(lb.as_str()))
  pool.sort_strs(&lines); _hs(h, "obs"); for s in lines { _hs(h, s) }
- dig byte[32]; h.finish(dig.ptr); hb = str.buf_with_cap(64); hb.push_hex_bytes(dig.ptr as const *byte, 32); sp.take(&hb)
+ dig byte[32]; h.finish_into(dig[..]); hb = str.buf_with_cap(64); hb.push_hex_slice(dig[..]); sp.take(&hb)
 _fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc:
  gsp = pool.pool_new(); gmap = map.str_new(); grps = vec.new<_BG>(); nxt = vec.with_cap<uint>(obs.len)
  for _..obs.len: nxt.push(NO)
@@ -389,7 +389,7 @@ _fmt_brief(obs *Vec<Ob>, sb *Buf) uses alloc:
   for k..lns.len { if k > 0 && lns[k] == lns[k - 1]: continue; if k > 0: sb.push_byte(','); sb.push_u64(lns[k]) }
   if g.det.len > 0: sb.push(f" {g.det}")
   sb.push_byte('\n')
-fmt_report(obs *Vec<Ob>, st RepStats, sp *pool.Pool) str uses alloc mem:
+fmt_report(obs *Vec<Ob>, st RepStats, sp *pool.Pool) str uses alloc:
  sb = str.buf_with_cap(if st.brief: 128 + (st.disproved + st.unknown) * 16 else: 192 + obs.len * 64)
  short = if st.cert.len > 12: st.cert[..12] else: st.cert
  if st.json:

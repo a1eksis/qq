@@ -51,10 +51,13 @@ _skip_ws(s str,i uint) uint:
  while i < s.len&&str.is_space(s[i]): i++
  i
 
-_check_xml_bytes(s str) bool:
- for c in s:
-  if !_is_xml_byte(c): return false
- true
+_check_xml_chars(s str) bool:
+ i=0
+ while true:
+  cp=unicode.next(s,&i) !badutf8: return false
+  if cp==none: return true
+  if !_is_xml_char(cp ?? 0): return false
+ false
 
 _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  i=_skip_ws(s,*pos)
@@ -101,6 +104,7 @@ AttrIter.next() ?Attr!bad_xml:
  a
 
 _validate_attrs(s str)!bad_xml:
+ _check_xml_chars(s) else bad_xml
  pos=0; count=0; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
  ns u32[512]; ne u32[512]; ht u16[1024]
  while true:
@@ -139,7 +143,7 @@ _skip_doctype(s str,i uint) uint!bad_xml:
   elif c=='<'&&i+3 < n&&s[i+1]=='!'&&s[i+2]=='-'&&s[i+3]=='-':
    end=str.find(s[i+4..],"-->") else bad_xml
    body=s[i+4..i+4+end]
-   if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_bytes(body): fail bad_xml
+   if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_chars(body): fail bad_xml
    i+=4+end+3
   elif c=='[':
    if bracket>=16: fail bad_xml
@@ -157,7 +161,7 @@ _skip_doctype(s str,i uint) uint!bad_xml:
 /// comments/CDATA/PI/tags, and nesting exceeding `max_depth`.
 Scanner.next() Tok!bad_xml:
  if !validated:
-  str.is_utf8(src) else bad_xml
+  _check_xml_chars(src) else bad_xml
   validated=true
  s=src;n=s.len
  while true:
@@ -181,7 +185,7 @@ Scanner.next() Tok!bad_xml:
    end=str.find(s[ne..],"?>") else bad_xml
    body=s[ne..ne+end]
    if body.len > 0&&!str.is_space(body[0]): fail bad_xml
-   if !_check_xml_bytes(body): fail bad_xml
+   if !_check_xml_chars(body): fail bad_xml
    bs=_skip_ws(body,0)
    pos=ne+end+2
    return Tok{kind=TokKind.pi name=s[ns..ne] raw=s[start..pos] attrs=body[bs..]}
@@ -190,14 +194,14 @@ Scanner.next() Tok!bad_xml:
     cs=pos+4
     end=str.find(s[cs..],"-->") else bad_xml
     body=s[cs..cs+end]
-    if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_bytes(body): fail bad_xml
+    if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_chars(body): fail bad_xml
     pos=cs+end+3
     return Tok{kind=TokKind.comment raw=body}
    if n - pos>=9&&s[pos..pos+9]=="<![CDATA[":
     cs=pos+9
     end=str.find(s[cs..],"]]>") else bad_xml
     body=s[cs..cs+end]
-    if !_check_xml_bytes(body): fail bad_xml
+    if !_check_xml_chars(body): fail bad_xml
     pos=cs+end+3
     return Tok{kind=TokKind.cdata raw=body}
    if n - pos>=10&&s[pos..pos+9]=="<!DOCTYPE"&&str.is_space(s[pos+9]):
@@ -349,7 +353,7 @@ test "xml strict error handling and anti-DoS enforcement":
   "<a>","</a>","<!-- unclosed","<!-- a -- b -->","<!-- a--->",
   "<![CDATA[unclosed","<?pi unclosed","<a x=\"1>","<a x=\"1\"y=\"2\"/>",
   "<a x=\"1\" x=\"2\"/>","<1bad/>","<a x=\"<\"/>","<a>]]></a>",
-  "<a><b><c><d></d></c></b></a>"
+  "<a><b><c><d></d></c></b></a>","<a>\xef\xbf\xbe</a>","<a x=\"\xef\xbf\xbf\"/>"
  ]
  for idx,s in bad_docs:
   md=if idx==13: 3 else: 128
@@ -359,6 +363,8 @@ test "xml strict error handling and anti-DoS enforcement":
    tok=sc.next() !bad_xml {failed=true;break}
    if tok.kind==TokKind.eof: break
   assert(failed)
+ bad_attr_chars=false; ai=attrs("x=\"\xef\xbf\xbe\""); _=ai.next() !bad_xml: bad_attr_chars=true
+ assert(bad_attr_chars)
  // Billion Laughs DOCTYPE entity is NOT expanded: `&lol;` fails unknown entity on unescape!
  bl="<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><x>&lol2;</x>"
  sc=scanner(bl)

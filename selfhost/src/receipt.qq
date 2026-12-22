@@ -128,17 +128,19 @@ _norm_key(sp *Pool, raw, root_dir str) str uses alloc:
  if _is_abs(s): return path_base(s)
  s
 
-_hash_u64_le(h *crypto.Sha256, v uint) uses mem:
+_hash_u64_le(h *crypto.Sha256, v uint):
  b byte[8]
  for i..8: b[i] = ((v >> (i * 8)) & 0xff) as byte
- h.update(b.ptr as const *byte, 8)
+ h.update_bytes(b[..])
 
-_finish_hex(sp *Pool, h *crypto.Sha256) str uses alloc mem:
- dig byte[32]; hex byte[64]
- h.finish(dig.ptr); crypto.hex_encode(dig.ptr, 32, hex.ptr)
- sp.dup(hex[..] as str)
+_finish_hex(sp *Pool, h *crypto.Sha256) str uses alloc:
+ dig byte[32]
+ h.finish_into(dig[..])
+ use hb = str.buf_with_cap(64)
+ hb.push_hex_slice(dig[..])
+ sp.dup(hb.as_str())
 
-_source_sha256(sp *Pool, ctx const *Ctx, files *Vec<str>) str uses alloc mem:
+_source_sha256(sp *Pool, ctx const *Ctx, files *Vec<str>) str uses alloc:
  win = source_path.windows(files)
  rd_raw = if files.len > 0: source_path.directory(sp, files[0], win) else: ""
  use rd_b = str.buf_with_cap(rd_raw.len)
@@ -152,17 +154,16 @@ _source_sha256(sp *Pool, ctx const *Ctx, files *Vec<str>) str uses alloc mem:
  if keys.len > 1:
   keys.sort_by(|a, b| { c = str.cmp(a.key, b.key); if c != 0: c else: str.cmp(ctx.files[a.idx].src, ctx.files[b.idx].src) })
  h = crypto.sha256_init()
- tag = "qq-src-v1\n"
- h.update(tag.ptr, tag.len)
+ h.update_str("qq-src-v1\n")
  for i..keys.len:
   k = keys[i].key; src = ctx.files[keys[i].idx].src
-  _hash_u64_le(&h, k.len); h.update(k.ptr, k.len)
-  _hash_u64_le(&h, src.len); h.update(src.ptr, src.len)
+  _hash_u64_le(&h, k.len); h.update_str(k)
+  _hash_u64_le(&h, src.len); h.update_str(src)
  _finish_hex(sp, &h)
 
-_bytes_sha256(sp *Pool, data str) str uses alloc mem:
+_bytes_sha256(sp *Pool, data str) str uses alloc:
  h = crypto.sha256_init()
- if data.len > 0: h.update(data.ptr, data.len)
+ h.update_str(data)
  _finish_hex(sp, &h)
 
 /// Writes canonical verification receipt JSON to `rpath` (or stdout when `rpath == "-"`).

@@ -5,38 +5,38 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 // --- 1. Baseline SSE2 encoders (100% SSE2, zero SSE3/SSE4/AVX; safe on Blink, Unicorn, Rosetta 2) ---
-_xrex(a *Asm, w bool, r, x, b uint) uses alloc:
+pkg xrex(a *Asm, w bool, r, x, b uint) uses alloc:
  v = (if w: 8 else: 0) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
  if v != 0: a.u8(0x40 | v)
-_xmodrm(a *Asm, m, r, rm uint) uses alloc: a.u8((m << 6) | ((r & 7) << 3) | (rm & 7))
-_xmem(a *Asm, reg, base uint, disp int) uses alloc:
+pkg xmodrm(a *Asm, m, r, rm uint) uses alloc: a.u8((m << 6) | ((r & 7) << 3) | (rm & 7))
+pkg xmem(a *Asm, reg, base uint, disp int) uses alloc:
  if base == RBP: a.fn_raw_rbp = true
  b3 = base & 7
- if disp == 0 && b3 != 5 { _xmodrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
- elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
- else { _xmodrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
+ if disp == 0 && b3 != 5 { xmodrm(a, 0, reg, base); if b3 == 4: a.u8(0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { xmodrm(a, 1, reg, base); if b3 == 4: a.u8(0x24); a.u8(disp as uint) }
+ else { xmodrm(a, 2, reg, base); if b3 == 4: a.u8(0x24); a.u32(disp as uint) }
 _xsib(a *Asm, reg, base, idx, sc uint, disp int) uses alloc:
  if base == RBP || idx == RBP: a.fn_raw_rbp = true
  sb = (sc << 6) | ((idx & 7) << 3) | (base & 7)
- if disp == 0 && (base & 7) != 5 { _xmodrm(a, 0, reg, 4); a.u8(sb) }
- elif disp >= (0 - 128) && disp <= 127 { _xmodrm(a, 1, reg, 4); a.u8(sb); a.u8(disp as uint) }
- else { _xmodrm(a, 2, reg, 4); a.u8(sb); a.u32(disp as uint) }
+ if disp == 0 && (base & 7) != 5 { xmodrm(a, 0, reg, 4); a.u8(sb) }
+ elif disp >= (0 - 128) && disp <= 127 { xmodrm(a, 1, reg, 4); a.u8(sb); a.u8(disp as uint) }
+ else { xmodrm(a, 2, reg, 4); a.u8(sb); a.u32(disp as uint) }
 
-mov_xx(a *Asm, d, s uint) uses alloc { if d != s { _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x28); _xmodrm(a, 3, d, s) } }
-ld_fp_ro(a *Asm, dbl bool, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(0x10); _xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
-fp_bin_ro(a *Asm, dbl bool, op, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(op); _xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
-ld_s_mem(a *Asm, dbl bool, xd, base uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
-st_s_mem(a *Asm, dbl bool, base uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
-ld_s_idx(a *Asm, dbl bool, xd, base, idx, sc uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xd, idx, base); a.u8(0x0f); a.u8(0x10); _xsib(a, xd, base, idx, sc, disp) }
-st_s_idx(a *Asm, dbl bool, base, idx, sc uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); _xrex(a, false, xs, idx, base); a.u8(0x0f); a.u8(0x11); _xsib(a, xs, base, idx, sc, disp) }
-ld_ups(a *Asm, xd, base uint, disp int) uses alloc { _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
-st_ups(a *Asm, base uint, disp int, xs uint) uses alloc { _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
-ld_upd(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0x66); _xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); _xmem(a, xd, base, disp) }
-st_upd(a *Asm, base uint, disp int, xs uint) uses alloc { a.u8(0x66); _xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); _xmem(a, xs, base, disp) }
-unpcklpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x14); _xmodrm(a, 3, d, s) }
-movhlps(a *Asm, d, s uint) uses alloc { _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x12); _xmodrm(a, 3, d, s) }
-mulpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x59); _xmodrm(a, 3, d, s) }
-addpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); _xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x58); _xmodrm(a, 3, d, s) }
+mov_xx(a *Asm, d, s uint) uses alloc { if d != s { xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x28); xmodrm(a, 3, d, s) } }
+ld_fp_ro(a *Asm, dbl bool, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(0x10); xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
+fp_bin_ro(a *Asm, dbl bool, op, xd, ro uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xd, 0, 0); a.u8(0x0f); a.u8(op); xmodrm(a, 0, xd, 5); p = a.rel32_slot(); a.add_fix(FX_RO, p, ro) }
+ld_s_mem(a *Asm, dbl bool, xd, base uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); xmem(a, xd, base, disp) }
+st_s_mem(a *Asm, dbl bool, base uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); xmem(a, xs, base, disp) }
+ld_s_idx(a *Asm, dbl bool, xd, base, idx, sc uint, disp int) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xd, idx, base); a.u8(0x0f); a.u8(0x10); _xsib(a, xd, base, idx, sc, disp) }
+st_s_idx(a *Asm, dbl bool, base, idx, sc uint, disp int, xs uint) uses alloc { a.u8(if dbl: 0xf2 else: 0xf3); xrex(a, false, xs, idx, base); a.u8(0x0f); a.u8(0x11); _xsib(a, xs, base, idx, sc, disp) }
+ld_ups(a *Asm, xd, base uint, disp int) uses alloc { xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); xmem(a, xd, base, disp) }
+st_ups(a *Asm, base uint, disp int, xs uint) uses alloc { xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); xmem(a, xs, base, disp) }
+ld_upd(a *Asm, xd, base uint, disp int) uses alloc { a.u8(0x66); xrex(a, false, xd, 0, base); a.u8(0x0f); a.u8(0x10); xmem(a, xd, base, disp) }
+st_upd(a *Asm, base uint, disp int, xs uint) uses alloc { a.u8(0x66); xrex(a, false, xs, 0, base); a.u8(0x0f); a.u8(0x11); xmem(a, xs, base, disp) }
+unpcklpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x14); xmodrm(a, 3, d, s) }
+movhlps(a *Asm, d, s uint) uses alloc { xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x12); xmodrm(a, 3, d, s) }
+mulpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x59); xmodrm(a, 3, d, s) }
+addpd(a *Asm, d, s uint) uses alloc { a.u8(0x66); xrex(a, false, d, 0, s); a.u8(0x0f); a.u8(0x58); xmodrm(a, 3, d, s) }
 
 emit_u64_to_fp_x(a *Asm, dbl bool, xd uint) uses alloc:
  a.test_(RAX, RAX); jb = a.jcc_rel32(CC_S); a.cvtsi2s(dbl, xd, RAX); jd = a.jmp_rel32()

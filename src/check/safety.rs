@@ -4,6 +4,7 @@ pub(super) mod globals;
 pub(super) mod lambda_flow;
 mod loops;
 pub(super) mod intra;
+pub(super) mod intra_sum;
 mod projection;
 pub(super) mod self_store;
 mod store;

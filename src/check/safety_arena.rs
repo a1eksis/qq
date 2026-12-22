@@ -430,7 +430,7 @@ impl Checker<'_> {
         }
         self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(iface, method), None, key, span);
         self.indirect_stores(arena, id, Some(recv), args, ord, arg_owns, stores, sum, sc, st);
-        self.apply_iface_self_stores(arena, iface, method, recv, args, ord, span, sum, sc, st); self.apply_iface_intra(arena, iface, method, recv, args, ord, span, sum, sc, st); any_esc || recv_esc || r_esc
+        self.apply_iface_self_stores(arena, iface, method, recv, args, ord, span, sum, sc, st); self.apply_iface_intra(arena, id, iface, method, recv, args, ord, span, sum, sc, st); any_esc || recv_esc || r_esc
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,7 +463,7 @@ impl Checker<'_> {
         self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);
         let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
         self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
-        self.apply_fnptr_self_stores(arena, ct, args, span, sum, sc, st); (any_esc || recv_esc) && self.is_escape_expr_ty(id)
+        self.apply_fnptr_self_stores(arena, ct, args, span, sum, sc, st); self.apply_fnptr_intra(arena, id, args, span, sc, st); (any_esc || recv_esc) && self.is_escape_expr_ty(id)
     }
 }
 

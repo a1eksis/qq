@@ -73,6 +73,15 @@ Rng.shuffle_u64(a *uint,n uint) uses mem:
  i=n-1
  while i>0 { j=below(i+1); t=a[i]; a[i]=a[j]; a[j]=t; i-- }
 
+/// Shuffles slice `s` uniformly in place (Fisher-Yates, safe for any element type, no `uses mem`).
+Rng.shuffle<T>(s []T):
+ if s.len<=1||T.size==0: return
+ i=s.len-1
+ while i>0:
+  j=below(i+1)
+  if i!=j: trust { pi=s.ptr+i*T.size; pj=s.ptr+j*T.size; t=load(pi); store(pi,load(pj)); store(pj,t) }
+  i--
+
 /// Fills `buf` with OS CSPRNG bytes (`getentropy` / `crypto.randomFillSync`).
 fill_random(buf []byte)!rand uses io:
  if buf.len==0: return
@@ -119,6 +128,13 @@ test "rand xoshiro256** determinism, Lemire ranges, and shuffle":
  r1.shuffle_u64(arr.ptr,32); sum_out=0; moved=0
  for i,v in arr { sum_out+=v; if v!=i*13+7: moved++ }
  assert(sum_in==sum_out&&moved>0)
+ r1.shuffle(arr[..0]); r1.shuffle(arr[..1]); r1.shuffle(arr[..])
+ sum_s=0; for v in arr: sum_s+=v
+ assert(sum_s==sum_in)
+ sarr str[4]=["a","b","c","d"]; r1.shuffle(sarr[..])
+ mask=0
+ for x in sarr { if x=="a": mask|=1 elif x=="b": mask|=2 elif x=="c": mask|=4 elif x=="d": mask|=8 }
+ assert(mask==15)
  ra byte[32]; rb byte[32]; fill_random(ra[..0])?; fill_random(ra[..])?; fill_random(rb[..])?
  rnz=0; rdiff=0
  for i..32 { if ra[i]!=0: rnz++; if ra[i]!=rb[i]: rdiff++ }

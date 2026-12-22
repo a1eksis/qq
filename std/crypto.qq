@@ -36,7 +36,8 @@ struct Sha256: h u32[8], buf byte[64], blen, total uint
 /// Initializes a new SHA-256 state.
 sha256_init() Sha256: Sha256{h=_SHA256_IV}
 
-Sha256._update_str(s str):
+/// Feeds immutable string bytes into the running SHA-256 digest (no `uses mem`).
+Sha256.update_str(s str) req s.len<=0x1fff_ffff_ffff_ffff-total:
  n=s.len; total+=n; i=0; if blen>=64: blen=0
  if blen>0:
   need=64-blen; take=if n<need: n else: need
@@ -48,8 +49,11 @@ Sha256._update_str(s str):
  if rem>0&&rem<64&&i<=n { src=s[i..n]; if src.len==rem: for j..rem: buf[j]=src[j] }
  blen=rem
 
+/// Feeds byte slice `data` into the running SHA-256 digest (no `uses mem`).
+Sha256.update_bytes(data const []byte) req data.len<=0x1fff_ffff_ffff_ffff-total: if data.len>0: update_str(data as str)
+
 /// Feeds `n` bytes from `data` into the running SHA-256 digest.
-Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total: if n>0: _update_str(data[..n] as str)
+Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total: if n>0: update_str(data[..n] as str)
 
 /// Resets the SHA-256 state to the initial IV and clears buffered bytes.
 Sha256.reset() { for i..8 { h[i]=_SHA256_IV[i] }; ct_zero_slice(buf[..]); blen=0; total=0 }
@@ -62,9 +66,12 @@ Sha256._finish_slice(out []byte):
  for k..8: buf[56+k]=(bits>>(56-(k<<3))) as byte
  tmp2=buf; _=_sha256_blocks(&h,tmp2[..] as str); _sha256_put(&h,out)
 
+/// Writes the 32-byte SHA-256 digest into `out[0..32]` and resets the hasher (no `uses mem`).
+Sha256.finish_into(out []byte) req out.len>=32 { _finish_slice(out); reset() }
+
 /// Writes the 32-byte SHA-256 digest into `out[0..32]` and resets the hasher.
 Sha256.finish(out *byte) uses mem { _finish_slice(out[..32]); reset() }
-_sha256_into(s str,out []byte) { st=sha256_init(); st._update_str(s); st._finish_slice(out) }
+_sha256_into(s str,out []byte) { st=sha256_init(); st.update_str(s); st._finish_slice(out) }
 
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data[0..n]` into `out[0..32]`.
 sha256(data const *byte,n uint,out *byte) uses mem: _sha256_into(if n>0: data[..n] as str else: "",out[..32])
@@ -140,9 +147,9 @@ hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
  obuf[32]=0x80; obuf[62]=0x03; pos=0; tlen=0; c=1; st=sha256_init()
  while pos<out.len:
   st.h=hip; st.blen=0; st.total=64
-  if tlen>0: st._update_str(t[..tlen] as str)
-  if info.len>0: st._update_str(info)
-  ctr[0]=c as byte; st._update_str(ctr[..] as str); st._finish_slice(obuf[..32])
+  if tlen>0: st.update_str(t[..tlen] as str)
+  if info.len>0: st.update_str(info)
+  ctr[0]=c as byte; st.update_str(ctr[..] as str); st._finish_slice(obuf[..32])
   st.h=hop; _=_sha256_blocks(&st.h,obuf[..] as str); _sha256_put(&st.h,t[..])
   rem=out.len-pos; take=if rem<32: rem else: 32
   dst=out[pos..pos+take]; if dst.len==take&&take<=32: for i..take: dst[i]=t[i]
@@ -263,6 +270,12 @@ test "sha256 NIST FIPS 180-4 vectors":
  assert(_check_sha(aa[..120] as str,"2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"))
  st.update(aa.ptr,1); st.update(aa.ptr,0); st.update(aa.ptr,63); st.update(aa.ptr,1); st.finish(dig.ptr); hex_encode(dig.ptr,32,hx.ptr)
  assert(hx[..] as str=="635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+ // Safe zero-mem streaming API: update_str / update_bytes / finish_into.
+ st2=sha256_init(); st2.update_str("a"); st2.update_bytes(aa[..0]); st2.update_bytes(aa[..63]); st2.update_str("a")
+ dig2 byte[32]; st2.finish_into(dig2[..]); hx2=hex_encode_str(dig2[..] as str)
+ assert(hx2.as_str()=="635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+ st2.update_str("abc"); st2.finish_into(dig2[..]); hx3=hex_encode_str(dig2[..] as str)
+ assert(hx3.as_str()=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
 test "hmac-sha256 RFC 4231 and hkdf RFC 5869":
  k1 byte[20]; for i..20: k1[i]=0x0b

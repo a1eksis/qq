@@ -938,13 +938,18 @@ def check_local_pkg_identity(qq, work):
         assert json.loads(result.stdout) == dict(ok=False, err="idx_bad_version"), result.stdout
         assert not (bad_app / "qq.lock").exists()
 
-    # The legacy v-prefix alias must not make equal versions row-order dependent.
-    for versions in (("1.0.0", "v1.0.0"), ("v1.0.0", "1.0.0")):
+    # Equal SemVer precedence must not make latest selection row-order dependent.
+    duplicate_versions = (
+        ("1.0.0", "v1.0.0"), ("v1.0.0", "1.0.0"),
+        ("1.0.0+build.1", "1.0.0+build.2"), ("v1.0.0+build.2", "1.0.0+build.1"),
+    )
+    for case_index, versions in enumerate(duplicate_versions):
         bad_index.write_text("".join(
-            f'[[version]]\nnum="{version}"\nsource="dir:dist/{i}"\ndeps=[]\n'
-            for i, version in enumerate(versions)))
-        alias_env = dict(env, QQ_REGISTRY=registry.as_uri(), QQ_CACHE=str(work / f"alias_cache_{versions[0][0]}"))
-        result = subprocess.run([qq, "sync", "--json"], cwd=bad_app, env=alias_env,
+            f'[[version]]\nnum="{version}"\nsource="dir:dist/{version_index}"\ndeps=[]\n'
+            for version_index, version in enumerate(versions)))
+        duplicate_env = dict(env, QQ_REGISTRY=registry.as_uri(),
+                             QQ_CACHE=str(work / f"duplicate_cache_{case_index}"))
+        result = subprocess.run([qq, "sync", "--json"], cwd=bad_app, env=duplicate_env,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 1 and not result.stderr, result
         assert json.loads(result.stdout) == dict(ok=False, err="idx_dup_ver:" + versions[1]), result.stdout

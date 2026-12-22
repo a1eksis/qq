@@ -2,7 +2,7 @@
 
 import a64_asm.*; import ast.*
 
-_fp_rw(w, d uint) uint:
+pkg fp_rw(w, d uint) uint:
  g5 = (w >> 25) & 15
  if g5 != 7 && g5 != 15 && !((g5 & 5) == 4 && (w & 0x04000000) != 0): return 0
  if (w & 0x7fbffc00) == 0x1e260000 || (w & 0x7fbefc00) == 0x1e380000 || (w & 0xffbffc1f) == 0x1e202008: return if ((w >> 5) & 31) == d: 2 else: 0
@@ -59,7 +59,7 @@ _fp_dead_d(wp *word, tp *uint, tot, start, d, dep uint) bool:
     if (w & 0xfc000000) == 0x14000000 { if dep < 3 { t = (k as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t >= 0 && (t as uint) < tot && (dep == 0 || (t as uint) > k): return _fp_dead_d(wp, tp, tot, t as uint, d, dep + 1) }; return false }
     bt = _fp_cbr_tgt(w, k); if bt >= 0 && (bt as uint) < tot && dep < 3 && (dep == 0 || (bt as uint) > k): return _fp_dead_d(wp, tp, tot, k + 1, d, dep + 1) && _fp_dead_d(wp, tp, tot, bt as uint, d, dep + 1)
     return false
-   rw = _fp_rw(w, d); if rw == 1 { return true }; if rw == 2 { return false }
+   rw = fp_rw(w, d); if rw == 1 { return true }; if rw == 2 { return false }
    steps++; k++
  false
 
@@ -102,7 +102,7 @@ _fp_safe_virt(wp *word, tp *uint, tot, idx, dt, db uint) bool:
   while k < tot && steps < 16:
    w = wp[k] as uint; if w == 0 { k++; continue }; if (tp[k >> 6] & (1 << (k & 63))) != 0: return false
    if w == 0xd503201f { k++; continue }; if w == 0xd65f03c0 || (w & 0x1c000000) == 0x14000000: return false
-   rw = _fp_rw(w, dt); if rw == 1: return true
+   rw = fp_rw(w, dt); if rw == 1: return true
    if rw == 2:
     if ((w & 0xffa00c00) == 0x1e200800 && ((w >> 12) & 15) <= 3) || (w & 0xffa00c00) == 0x1e200c00 || (w & 0xffa07c00) == 0x1e204000 { if ((w >> 22) & 1) != db: return false; if (w & 31) == dt: return true }
     elif (w & 0xffa0fc1f) == 0x1e202000 || (w & 0xffbffc1f) == 0x1e202008 || (w & 0x7fbffc00) == 0x1e260000 || (w & 0x7fbefc00) == 0x1e380000 { if ((w >> 22) & 1) != db: return false }
@@ -143,8 +143,8 @@ pkg peep_fp_opt(wp *word, tp *uint, tot, body, fp_bad uint, has_jtab, ret_x1 boo
      for c_i..2:
       kr = if c_i == 0: k1 else: k2
       if kr < 32 && (c_i == 0 || kr != k1) && d2d_i[kr] < i:
-       ci = d2d_i[kr]; ok_k = _fp_rw(w, kr) == 1 || _fp_dead(wp, tp, tot, i, kr)
-       if ok_k { for kk in (ci + 1)..i { if (tp[kk >> 6] & (1 << (kk & 63))) != 0 || (wp[kk] != 0 && wp[kk] != 0xd503201f && ((((wp[kk] as uint) & 0x1c000000) == 0x14000000) || _fp_rw(wp[kk] as uint, kr) != 0)) { ok_k = false; break } } }
+       ci = d2d_i[kr]; ok_k = fp_rw(w, kr) == 1 || _fp_dead(wp, tp, tot, i, kr)
+       if ok_k { for kk in (ci + 1)..i { if (tp[kk >> 6] & (1 << (kk & 63))) != 0 || (wp[kk] != 0 && wp[kk] != 0xd503201f && ((((wp[kk] as uint) & 0x1c000000) == 0x14000000) || fp_rw(wp[kk] as uint, kr) != 0)) { ok_k = false; break } } }
        if ok_k { wp[ci] = 0; has_del = true; dm &= ~(1 << kr) }
    if (w & 0xffbffc00) == 0x1e204000 { dt = w & 31; ds = (w >> 5) & 31; db = (w >> 22) & 1; if dt == ds || _fp_dead(wp, tp, tot, i, dt) { wp[i] = 0; has_del = true; i++; continue }; if (tp[i >> 6] & (1 << (i & 63))) == 0 && i > body { p = i - 1; hit_l = false; while p > body && wp[p] == 0 { if (tp[p >> 6] & (1 << (p & 63))) != 0 { hit_l = true; break }; p-- }; if !hit_l && wp[p] != 0 && _fp_retarget_ok(wp[p] as uint, ds, db) && _fp_dead(wp, tp, tot, i, ds) { wp[p] = (((wp[p] as uint) & 0xffffffe0) | dt) as word; wp[i] = 0; has_del = true; gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, ds); gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, dt); i++; continue } }; gm, dm = _fp_kill_d(g2d.ptr, gm, d2d.ptr, dm, dt); d2d[dt] = ((db << 5) | ds) as byte; d2d_i[dt] = i; dm |= 1 << dt; i++; continue }
    if (w & 0x7fbffc00) == 0x1e260000:

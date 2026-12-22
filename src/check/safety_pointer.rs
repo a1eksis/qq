@@ -319,7 +319,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn bind_checked_value(&self, arena: &Arena, vid: VarId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
-        self.bind_globals(arena, vid, value, sum, sc, st);
+        self.bind_globals(arena, vid, value, sum, sc, st); self.intra_record_local(arena, vid, value, sum, sc, st);
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&value) && sc.lookup(n) == Some(vid) { return; }
         let ty = self.expr_ty[value.0 as usize];
         if ty == NO_TY { return; }

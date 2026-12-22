@@ -3,37 +3,6 @@
 
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*
 
-_is_self_call(sm *Sema, eid, fid uint) bool:
- ex = sm.ctx.exprs[eid]
- if ex.kind != EK_CALL: return false
- ci = sm.einfo[ex.a]
- ci.rk == RK_FN && ci.r1 == fid
-
-_tco_expr_kind(sm *Sema, eid, fid uint) uint:
- if _is_self_call(sm, eid, fid): return 1
- ex = sm.ctx.exprs[eid]
- if ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(sm, ex.c, fid) && !bk_util.call_has_ctl(sm.ctx, ex.c): return 2
- 0
-
-_scan_tco(sm *Sema, s, n, fid uint) uint:
- // Bitmask: bit 0 = direct tail call, bit 1 = additive tail call, bit 2 = has defer/use.
- m = 0
- for i..n:
-  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
-  if k == SK_USE || k == SK_DEFER: m |= 4
-  elif k == SK_TRUST: m |= _scan_tco(sm, st.a, st.b, fid)
-  elif k == SK_RETURN && st.a != NO: m |= _tco_expr_kind(sm, st.a, fid)
-  elif k == SK_GUARD && st.b == GK_RETURN && st.c != NO: m |= _tco_expr_kind(sm, st.c, fid)
-  elif k == SK_IF:
-   d = sm.ctx.ifs[st.a]
-   m |= _scan_tco(sm, d.th_s, d.th_n, fid) | _scan_tco(sm, d.eb_s, d.eb_n, fid)
-   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; m |= _scan_tco(sm, el.b_s, el.b_n, fid) }
-  elif k == SK_WHILE: m |= _scan_tco(sm, st.b, st.c, fid)
-  elif k == SK_FOR_RANGE || k == SK_FOR_ITER: m |= _scan_tco(sm, st.c, st.d, fid)
-  elif k == SK_MATCH:
-   for j..st.c { ar = sm.ctx.arms[st.b + j]; m |= _scan_tco(sm, ar.b_s, ar.b_n, fid) }
- m
-
 _params_ok(g *XGen, f FnInfo) bool:
  for i..f.par_n: if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): return false
  // Reject if any local/param is address-taken, aggregate, or in a defer (prevents frame aliasing).
@@ -49,10 +18,10 @@ plan_tco(g *XGen, fid uint) uint:
  if drop_plan.fn_has_drops(g.sm, fid): return 0
  if f.ret != T_VOID && !is_scalar(g.sm, f.ret): return 0
  if !_params_ok(g, f): return 0
- m = _scan_tco(g.sm, f.body_s, f.body_n, fid)
+ m = bk_util.scan_tco(g.sm, f.body_s, f.body_n, fid)
  if f.body_n > 0:
   lst = g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]]
-  if lst.kind == SK_EXPR: m |= _tco_expr_kind(g.sm, lst.a, fid)
+  if lst.kind == SK_EXPR: m |= bk_util.tco_expr_kind(g.sm, lst.a, fid)
  if (m & 4) != 0 || (bk_util.blk_ctl_mask(g.sm.ctx, f.body_s, f.body_n) & 2) != 0: return 0
  if (m & 2) != 0 && f.ret != T_VOID && g.sm.tys[f.ret].kind == K_INT: return 2
  if (m & 1) != 0: return 1
@@ -236,9 +205,9 @@ try_emit_tco(g *XGen, eid uint) bool uses alloc mem:
  if g.clean.len != 0 || g.cur_fn == NO: return false
  if g.con.has_ens(g.cur_fn, g.sm.fns[g.cur_fn].ens_n, g.release, g.unchecked): return false
  if g.tco_pos != NO:
-  if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
+  if bk_util.is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
   ex = g.sm.ctx.exprs[eid]
-  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn) && !bk_util.call_has_ctl(g.sm.ctx, ex.c):
+  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && bk_util.is_self_call(g.sm, ex.c, g.cur_fn) && !bk_util.call_has_ctl(g.sm.ctx, ex.c):
    x64_expr.emit_val(g, ex.b, 0)
    g.a.add(g.tco_acc_reg, RAX)
    _store_call_args_loop(g, ex.c)
@@ -273,7 +242,7 @@ try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
  tail_e = if s1.kind == SK_EXPR: s1.a elif s1.kind == SK_RETURN && s1.a != NO: s1.a else: NO
  if tail_e == NO: return false
  te = sm.ctx.exprs[tail_e]
- if te.kind != EK_BINARY || te.a != BO_ADD || !_is_self_call(sm, te.c, fid): return false
+ if te.kind != EK_BINARY || te.a != BO_ADD || !bk_util.is_self_call(sm, te.c, fid): return false
  cex = sm.ctx.exprs[te.c]; cei = sm.einfo[te.c]
  ai = if cei.ord_n > 0: sm.tids[cei.ord_s] else: NO
  if ai >= cex.ival || bk_util.expr_ctl_mask(sm.ctx, te.b) != 0 || bk_util.call_has_ctl(sm.ctx, te.c): return false
@@ -293,7 +262,7 @@ try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
  g.a.ret_()
  g.a.patch_here(j_slow)
  slow_pos = g.a.pos()
- lhs_self = _is_self_call(sm, te.b, fid) && sm.einfo[te.b].ord_n > 0 && sm.tids[sm.einfo[te.b].ord_s] < sm.ctx.exprs[te.b].ival
+ lhs_self = bk_util.is_self_call(sm, te.b, fid) && sm.einfo[te.b].ord_n > 0 && sm.tids[sm.einfo[te.b].ord_s] < sm.ctx.exprs[te.b].ival
  a0_e = sm.ctx.cargs[cex.d + ai].val; a0ex = sm.ctx.exprs[a0_e]
  subc = if a0ex.kind == EK_BINARY && a0ex.a == BO_SUB && _is_p0(sm, a0ex.b): x64_opt.const_u64(sm, a0ex.c) else: bk_util.OptU{}
  if lhs_self:

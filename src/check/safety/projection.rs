@@ -411,6 +411,7 @@ impl Checker<'_> {
                         }
                         // A descriptor copy drops just the address added by &local.
                         let src = args[j].value;
+                        self.check_temporary_view(arena, src, sum, sc);
                         let skip = if !through.is_empty() && !self.is_local_expr(pl)
                             && let Expr::AddrOf(base) = arena.get_expr(src).0
                             && let Some(ExprRes::Local(name)) = self.expr_res.get(base)
@@ -433,6 +434,7 @@ impl Checker<'_> {
                     let pj = ord.and_then(|o| o.get(j).copied()).unwrap_or(j);
                     if j != ai && sum.stores_into(func, pi + 1, pj + 1) {
                         if e { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
+                        self.check_temporary_view(arena, args[j].value, sum, sc);
                         let own = sum.stored_owners(func, pi + 1, pj + 1, &arg_owns[j]);
                         self.retain_wrapper(arena, a.value, &own, sum, sc, st);
                     }

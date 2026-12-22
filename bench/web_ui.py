@@ -174,16 +174,11 @@ def check(qq: Path, release: bool, gpu: bool) -> None:
     assert p.returncode == 0 and "WEB_UI_OK" in p.stdout, (p.stdout, p.stderr)
     trace, = [json.loads(line[10:]) for line in p.stderr.splitlines() if line.startswith("WEB_TRACE ")]
     if gpu:
-        source, canvas = trace
-        draws = source["draws"]
-        copies = canvas["draws"]
-        assert source["id"] == "" and source["backend"] == "webgpu"
-        assert source["pipelines"] == 1 and source["submits"] == len(draws)
-        assert source["bitmapsCreated"] == source["bitmapsClosed"] == len(draws)
-        assert len(copies) == len(draws)
-        assert all(copy["op"] == "gpu_blit" and copy["w"] == 320 and copy["h"] == 240
-                   and copy["crc"] == draw["crc"] and copy["instances"] == draw["instances"]
-                   for copy, draw in zip(copies, draws))
+        canvas, = trace
+        draws = canvas["draws"]
+        assert canvas["backend"] == "webgpu"
+        assert canvas["pipelines"] == 1 and canvas["submits"] == len(draws)
+        assert canvas["bitmapsCreated"] == canvas["bitmapsClosed"] == 0
         assert all(d["op"] == "gpu_draw" and d["verts"] == 4 and d["bytes"] == 64 * d["instances"] for d in draws)
         assert draws[3]["instances"] == draws[0]["instances"] + 1
     else:

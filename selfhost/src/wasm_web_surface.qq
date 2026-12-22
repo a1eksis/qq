@@ -1,0 +1,23 @@
+/// Managed render containers keep one event target around two owned canvases.
+pkg push_helpers(sb *Buf) uses alloc:
+ sb.push(" const surfaces=new WeakMap(),surfaceContexts=new WeakMap(),deadSurfaces=new WeakSet();\n")
+ sb.push(" const resizeSurface=(e,s,w,h)=>{if(e.style.width===e.width+'px')e.style.width=w+'px';if(e.style.height===e.height+'px')e.style.height=h+'px';e.width=w;e.height=h;if(s.cpu.width!==w)s.cpu.width=w;if(s.cpu.height!==h)s.cpu.height=h;};\n")
+ sb.push(" const showCpu=(s)=>{s.gpu.style.visibility='hidden';s.cpu.style.visibility='visible';};\n")
+
+pkg push_lifecycle(sb *Buf, gpu bool) uses alloc:
+ if gpu:
+  sb.push(" const dropSurface=(id,e)=>{const s=surfaces.get(e);if(!s)return;const c=gpuCvs.get(id>>>0);if(c)dropGpuCanvas(id>>>0,c);if(s.ctx){const ci=ctxIds.get(s.ctx);surfaceContexts.delete(s.ctx);ctxIds.delete(s.ctx);if(ci!==undefined)ctxs[ci]=null;}s.ctx=null;s.gpu=null;s.cpu=null;surfaces.delete(e);deadSurfaces.add(e);};\n")
+ else:
+  sb.push(" const dropSurface=(id,e)=>{const s=surfaces.get(e);if(!s)return;if(s.ctx){const ci=ctxIds.get(s.ctx);surfaceContexts.delete(s.ctx);ctxIds.delete(s.ctx);if(ci!==undefined)ctxs[ci]=null;}s.ctx=null;s.gpu=null;s.cpu=null;surfaces.delete(e);deadSurfaces.add(e);};\n")
+
+pkg push_imports(sb *Buf) uses alloc:
+ sb.push("  web_surface(parent,w,h){const p=getEl(parent),ww=w>>>0,hh=h>>>0;if(!p||!ww||!hh)return 0;\n")
+ sb.push("   const e=doc.createElement('div'),box=doc.createElement('div'),gpu=doc.createElement('canvas'),cpu=doc.createElement('canvas');\n")
+ sb.push("   e.style.cssText='position:relative;display:block;overflow:hidden;width:'+ww+'px;height:'+hh+'px';e.style.width=ww+'px';e.style.height=hh+'px';e.width=ww;e.height=hh;\n")
+ sb.push("   box.style.cssText='position:relative;display:block;width:100%;height:100%;border:0;padding:0;margin:0;pointer-events:none';e.appendChild(box);\n")
+ sb.push("   for(const child of [gpu,cpu]){child.width=ww;child.height=hh;child.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:hidden;border:0;border-radius:0;padding:0;margin:0';box.appendChild(child);}\n")
+ sb.push("   surfaces.set(e,{gpu,cpu,ctx:null});p.appendChild(e);return regEl(e);\n  },\n")
+
+pkg push_canvas(sb *Buf) uses alloc:
+ sb.push("  web_canvas_ctx(id,w,h){const root=getEl(id);if(!root)return 0;const s=surfaces.get(root),e=s?s.cpu:root,c=e.getContext?e.getContext('2d'):null;if(!c)return 0;const ww=w>>>0,hh=h>>>0;\n")
+ sb.push("   if(s){resizeSurface(root,s,ww,hh);surfaceContexts.set(c,s);s.ctx=c;showCpu(s);}else{if(e.width!==ww)e.width=ww;if(e.height!==hh)e.height=hh;}const ci=regCtx(c);return ci;\n  },\n")

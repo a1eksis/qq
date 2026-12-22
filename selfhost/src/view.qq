@@ -210,6 +210,45 @@ _enum(use v *View,d Decl):
   v.put(")")
  v.end_block(if lang==GO: ")" else: "}")
 
+// Interfaces have declarations only, so each target can keep the method contract
+// without inventing a body or changing the source's call shape.
+_iface(use v *View,d Decl):
+ with tree
+ if lang==PY:
+  v.put("class ");v.put(d.name);v.begin()
+  if d.b==0 {v.line(d.line);v.put("pass")}
+  for i..d.b:
+   m=imethods[d.a+i]
+   v.before(m.line);v.line(m.line);v.put("def ");v.put(m.name);v.put("(");v.put("self")
+   for j..m.par_n:
+    p=params[m.par_s+j];v.comma();v.typed(p.name,p.ty)
+   v.put(")")
+   if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(" -> ");v.ty(m.ret)}
+   v.begin();v.line(m.line);v.put("pass");v.end_block()
+  v.end_block();return
+ if lang==JS:
+  v.put("interface ");v.put(d.name);v.begin()
+  for i..d.b:
+   m=imethods[d.a+i]
+   v.before(m.line);v.line(m.line);v.put(m.name);v.put("(")
+   for j..m.par_n:
+    if j>0: v.put(", ")
+    p=params[m.par_s+j];v.typed(p.name,p.ty)
+   v.put(")")
+   if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(": ");v.ty(m.ret)}
+   v.put(";")
+  v.end_block();return
+ v.put("type ");v.put(d.name);v.put(" interface");v.begin()
+ for i..d.b:
+  m=imethods[d.a+i]
+  v.before(m.line);v.line(m.line);v.put(m.name);v.put("(")
+  for j..m.par_n:
+   if j>0: v.put(", ")
+   p=params[m.par_s+j];v.typed(p.name,p.ty)
+  v.put(")")
+  if m.ret!=NO&&!sigs.is_void_te(tree,m.ret) {v.put(" ");v.ty(m.ret)}
+ v.end_block()
+
 // A selected import also binds its namespace. Track actual uses while rendering.
 _modules(use v *View):
  if lang==GO: return
@@ -265,6 +304,7 @@ _render(use v *View):
   if d.is_pkg {v.put(if lang==PY: "# package-private" else: "// package-private");v.line(d.line)}
   if d.kind==DK_STRUCT: _record(v,d)
   elif d.kind==DK_ENUM: _enum(v,d)
+  elif d.kind==DK_IFACE: _iface(v,d)
   elif d.kind==DK_ERRALIAS:
    if lang!=PY: v.put("type ")
    v.put(d.name);v.put(if lang==GO: " = error  // " else: " = ")

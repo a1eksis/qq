@@ -23,7 +23,7 @@ env:
 
 jobs:
   macos-bootstrap:
-    name: macOS ARM64 (Build, 8/8 DDC, Cross, Tests, Oracles, TSan)
+    name: macOS ARM64 (Build, 8/8 DDC, Tests, Oracles, TSan)
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -68,17 +68,6 @@ jobs:
 
       - name: Full 8/8 DDC self-host bootstrap
         run: ./selfhost/bootstrap.sh --install
-
-      - name: Cross-compile direct native CI binaries (win-x64, linux-x64, linux-a64)
-        run: QQ_STD=std python3 bench/ci_cross.py --build --qq ./bin/qq --out ci-bins
-
-      - name: Upload cross-compiled CI binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-bins
-          path: ci-bins/
-          retention-days: 1
-          if-no-files-found: error
 
       - name: Differential self-host tests (qq d)
         shell: bash
@@ -189,7 +178,7 @@ jobs:
   cross-verify:
     name: Cross-Compiled Binaries (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    needs: macos-bootstrap
+    needs: linux-x64
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -260,7 +249,7 @@ jobs:
   windows-arm64:
     name: Windows 11 ARM64 (x64 PE via Prism)
     runs-on: windows-11-arm
-    needs: macos-bootstrap
+    needs: linux-x64
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -276,20 +265,21 @@ jobs:
         run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
 
   linux-x64:
-    name: Linux x64 (8/8 DDC + Repro + .so + ASan + TSan)
+    name: Linux x64 (8/8 DDC + Cross + Repro + .so + ASan + TSan)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Ensure clang and node are installed
+      - name: Ensure clang, llvm-objdump, and node are installed
         run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+          if ! command -v clang >/dev/null 2>&1 || ! command -v llvm-objdump >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y clang nodejs
+            sudo apt-get install -y clang llvm nodejs
           fi
           clang --version
+          llvm-objdump --version | head -n 1
           node --version
 
       - name: Setup Rust stable + clippy
@@ -309,6 +299,17 @@ jobs:
 
       - name: Full 8/8 Linux x64 DDC self-host bootstrap
         run: ./selfhost/bootstrap.sh --install
+
+      - name: Cross-compile direct native CI binaries (win-x64, linux-x64, linux-a64)
+        run: QQ_STD=std python3 bench/ci_cross.py --build --qq ./bin/qq --out ci-bins
+
+      - name: Upload cross-compiled CI binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-bins
+          path: ci-bins/
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Strict bit-for-bit reproducibility suite
         run: QQ_STD=std python3 bench/repro_check.py --strict

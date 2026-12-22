@@ -52,7 +52,7 @@ def build_cases() -> list[Case]:
     from . import spatial, arithmetic, comparison, evaluation, constants, reflection, builtins, limits, types, effects
     from . import modules, declarations, initialization, parallel, moves, defer, escapes
     from . import aliasing, slices, splits, invalidation, views, fields, guards, mutability, indirect
-    from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor, wide_call
+    from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor, wide_call, borrow_gaps
     from . import closures, destruction, replacement, replace, implicit, pending, discard, wire
 
     return [
@@ -86,6 +86,7 @@ def build_cases() -> list[Case]:
         *transfer.CASES,
         *projection.CASES,
         *store_alias.CASES,
+        *borrow_gaps.CASES,
         *cursor.CASES,
         *wide_call.CASES,
         *cleanup_alias.CASES,

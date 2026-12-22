@@ -4,22 +4,28 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
 
+def _objdump_cmd() -> str:
+    return shutil.which("llvm-objdump") or shutil.which("objdump") or "objdump"
+
+
 def check_objdump(path: str, label: str) -> int:
-    r = subprocess.run(["objdump", "-d", "-h", path], capture_output=True, text=True)
+    tool = _objdump_cmd()
+    r = subprocess.run([tool, "-d", "-h", path], capture_output=True, text=True)
     if r.returncode != 0:
-        raise AssertionError(f"{label}: objdump failed ({r.returncode}):\n{r.stderr}")
+        raise AssertionError(f"{label}: {os.path.basename(tool)} failed ({r.returncode}):\n{r.stderr}")
     bad = [
         ln for ln in r.stdout.splitlines()
         if "<unknown>" in ln or "(bad)" in ln or "\t.byte\t" in ln or "\t.word\t" in ln
     ]
     if bad:
-        raise AssertionError(f"{label}: objdump decode errors:\n" + "\n".join(bad[:10]))
+        raise AssertionError(f"{label}: {os.path.basename(tool)} decode errors:\n" + "\n".join(bad[:10]))
     return sum(1 for ln in r.stdout.splitlines() if ":\t" in ln or (": " in ln and "\t" in ln))
 
 

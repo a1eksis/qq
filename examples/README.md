@@ -35,6 +35,28 @@ instance.exports.change(3n)
 instance.exports.on_reset()
 ```
 
+## Move 96 bodies under gravity
+
+[Orbit Lab](particle_field.qq) runs a fixed-step leapfrog simulation in WebAssembly. Choose one of three presets, drag to attract bodies, toggle repulsion or trails, and watch the energy drift. Space pauses, N advances one step and R resets the simulation.
+
+```sh
+qq build -t web --release -o target/orbit examples/particle_field.qq
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/orbit
+```
+
+Open [localhost:8000](http://127.0.0.1:8000/). WebGPU draws the scene when available. Canvas2D provides software rendering. A managed `web.surface` keeps the same event target while switching between them after device loss and recovery.
+
+## Edit controls generated from types
+
+[The reflected UI](web_ui.qq) generates controls from nested settings records with `std/ui` and draws their 64-byte SDF records with `std/gfx`. Change the values, apply them or reset to the saved settings. Its managed surface supports WebGPU and Canvas2D rendering.
+
+```sh
+qq build -t web --release -o target/ui examples/web_ui.qq
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/ui
+```
+
+Open [localhost:8000](http://127.0.0.1:8000/). The example also checks repeated idle frames and a changed checkbox before registering live pointer input.
+
 ## Audit a site offline
 
 [The CLI](site_audit/main.qq) takes a YAML policy, an XML sitemap and HTML pages. [The auditor](site_audit/audit.qq) checks the inputs and decodes DNS records. [The renderer](site_audit/report.qq) produces a summary, JSON, SVG or a standalone HTML report.

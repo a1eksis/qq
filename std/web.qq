@@ -1,5 +1,4 @@
-/// Browser DOM, Event, HTML5 Canvas2D, and WebGPU instanced-SDF bindings for `-t web`.
-/// All public functions require only `uses io` or `uses state` (zero `uses mem` leaked to callers).
+/// Browser DOM, Canvas2D, WebGL2, WebGPU, Web Audio and user-gesture actions for `-t web`.
 
 import std/gfx
 import std/math
@@ -117,6 +116,7 @@ extern "web_on_pointer" _web_on_pointer(id word, cb fn(word, f64, f64)) uses io
 extern "web_request_frame" _web_request_frame(cb fn(f64)) uses io
 extern "web_dispatch_click" _web_dispatch_click(id word) uses io
 extern "web_canvas_ctx" _web_canvas_ctx(id, w, h word) word uses io
+extern "web_surface" _web_surface(parent, w, h word) word uses io
 extern "web_clear_rect" _web_clear_rect(ctx word, x, y, w, h f64) uses io
 extern "web_fill_rect" _web_fill_rect(ctx word, x, y, w, h f64, rgba word) uses io
 extern "web_fill_text" _web_fill_text(ctx, sp, sl word, x, y f64, rgba word) uses io
@@ -124,6 +124,14 @@ extern "web_blit_rgba" _web_blit_rgba(ctx, ptr, len, w, h word) uses io
 extern "web_gpu_init" _web_gpu_init(id, w, h word) word uses io
 extern "web_gpu_ready" _web_gpu_ready(id word) word uses io
 extern "web_gpu_present" _web_gpu_present(id, ptr, count, w, h, clear_rgba word) word uses io
+extern "web_gl_blit_rgba" _web_gl_blit_rgba(id, ptr, len, w, h word) word uses io
+extern "web_tone" _web_tone(hz, ms, volume f64) word uses io
+extern "web_pointer_lock" _web_pointer_lock(id word) word uses io
+extern "web_pointer_locked" _web_pointer_locked(id word) word uses io
+extern "web_pointer_unlock" _web_pointer_unlock() uses io
+extern "web_on_motion" _web_on_motion(id word, cb fn(f64, f64)) uses io
+extern "web_copy_text" _web_copy_text(ptr, len word, cb fn(bool)) uses io
+extern "web_download" _web_download(np, nn, mp, mn, ptr, len word) word uses io
 extern "web_log" _web_log(sp, sl word) uses io
 extern "web_now_ms" _web_now_ms() f64 uses io
 
@@ -163,6 +171,17 @@ node(parent El, tag str, id str = "", label str = "") El uses io:
  if id != "": set_attr(e, "id", id)
  if label != "": set_text(e, label)
  append(parent, e)
+ e
+
+/// Appends a render container with owned GPU and Canvas2D canvases. Callbacks use the stable container.
+/// GPU presentation uses its own visible canvas. Software drawing switches to the other canvas without copying frames.
+/// Style and attach events to the returned element. Rendering and pointer coordinates follow its content box.
+/// Its child subtree belongs to the runtime. Replacing its text or children removes the render targets.
+/// WebGL2 framebuffer uploads require an ordinary canvas.
+surface(parent El, w, h word, id str = "") El uses io:
+ if !parent.valid() || w == 0 || h == 0: return El{}
+ e = El{id = trust { _web_surface(parent.id, w, h) }}
+ if id != "": set_attr(e, "id", id)
  e
 
 /// Appends a button with a click handler. The returned handle can be styled or disabled.
@@ -208,7 +227,8 @@ on_input<R>(e El, cb fn(str) R) uses io:
 on_keydown(e El, cb fn(word)) uses io:
  trust { _web_on_keydown(e.id, cb) }
 
-/// Registers a pointer callback receiving `(kind, x, y)` where `kind` is `PTR_MOVE`, `PTR_DOWN`, or `PTR_UP`.
+/// Registers a pointer callback receiving `(kind, x, y)` in canvas content pixels or element-local CSS pixels.
+/// Primary-pointer drags keep capture. Cancellation and lost capture deliver `PTR_UP` at the last position.
 on_pointer(e El, cb fn(word, f64, f64)) uses io:
  trust { _web_on_pointer(e.id, cb) }
 
@@ -249,12 +269,58 @@ blit(c Ctx2d, fb *gfx.Framebuffer) uses io:
  if fb.w <= 0xffff_ffff && fb.h <= 0xffff_ffff:
   blit_rgba(c, fb.as_bytes(), fb.w as word, fb.h as word)
 
+/// Presents RGBA8 pixels through WebGL2 on a dedicated canvas. Returns false when unavailable.
+/// True means the upload and draw were submitted. GPU completion is asynchronous.
+gl_blit_rgba(e El, px []byte, w, h word) bool uses io:
+ pixels = (w as uint) * (h as uint)
+ if !e.valid() || pixels == 0 || pixels > 0x3fff_ffff || pixels > px.len / 4: return false
+ trust { _web_gl_blit_rgba(e.id, (px.ptr as uint) as word, (pixels * 4) as word, w, h) != 0 }
+
+/// Presents a software framebuffer through WebGL2 at its native dimensions.
+gl_blit(e El, fb *gfx.Framebuffer) bool uses io:
+ if fb.w > 0xffff_ffff || fb.h > 0xffff_ffff: return false
+ gl_blit_rgba(e, fb.as_bytes(), fb.w as word, fb.h as word)
+
+/// Plays a sine tone from a user gesture. Volume is clamped to `0..1`.
+/// A suspended audio context starts resuming and returns false. Call again after it resumes.
+tone(hz, ms f64, volume f64 = 0.15) bool uses io:
+ trust { _web_tone(hz, ms, volume) != 0 }
+
+/// Requests pointer lock from a user gesture. True means the request was sent.
+pointer_lock(e El) bool uses io:
+ if !e.valid(): return false
+ trust { _web_pointer_lock(e.id) != 0 }
+
+/// Checks whether this element currently owns pointer lock.
+pointer_locked(e El) bool uses io:
+ if !e.valid(): return false
+ trust { _web_pointer_locked(e.id) != 0 }
+
+/// Releases pointer lock for this document.
+pointer_unlock() uses io:
+ trust { _web_pointer_unlock() }
+
+/// Receives relative pointer movement while this element owns pointer lock.
+on_motion(e El, cb fn(f64, f64)) uses io:
+ trust { _web_on_motion(e.id, cb) }
+
+/// Copies UTF-8 text from a user gesture. The callback receives the asynchronous result.
+/// Permission failures return false to the callback. This function never reads the clipboard.
+copy_text(text str, done fn(bool)) uses io:
+ trust { _web_copy_text((text.ptr as uint) as word, text.len as word, done) }
+
+/// Downloads a copy of bytes from a user gesture and releases the temporary URL after dispatch.
+download(name, mime str, data []byte) bool uses io:
+ if data.len > 0xffff_ffff: return false
+ trust { _web_download((name.ptr as uint) as word, name.len as word, (mime.ptr as uint) as word, mime.len as word, (data.ptr as uint) as word, data.len as word) != 0 }
+
 // --- WebGPU Instanced-SDF Presenter ---
 
-/// Initializes an internal WebGPU surface and a visible Canvas2D context at size `(w, h)`.
+/// Initializes a WebGPU presenter at size `(w, h)`. A managed surface renders directly to its GPU canvas.
+/// An ordinary canvas uses an internal GPU surface and copies complete frames into its visible Canvas2D context.
 /// Browser boot prepares the pipeline before main. Returns false for unsupported hosts, failed initialization or invalid limits.
 /// The original canvas remains available for software rasterization and Canvas2D blitting.
-/// Each GPU presentation resets this canvas's Canvas2D drawing state and replaces its full contents.
+/// GPU presentation on an ordinary canvas resets its Canvas2D drawing state and replaces its full contents.
 gpu_init(e El, w, h word) bool uses io:
  if !e.valid() || w == 0 || h == 0: return false
  trust { _web_gpu_init(e.id, w, h) != 0 }
@@ -265,14 +331,14 @@ gpu_ready(e El) bool uses io:
  if !e.valid(): return false
  trust { _web_gpu_ready(e.id) != 0 }
 
-/// Copies `count` 64-byte `SdfRect` records to WebGPU, then copies a rendered bitmap into the visible canvas.
+/// Copies `count` 64-byte `SdfRect` records to WebGPU. Managed surfaces present directly, ordinary canvases copy a rendered bitmap.
 /// Returns false for known initialization, resource or presentation failures so callers can use Canvas2D fallback.
 /// GPU validation completes asynchronously. A later device error clears readiness and allows software fallback.
 gpu_present_raw(e El, rects_ptr const *byte, count, w, h, clear_rgba word) bool uses io mem:
  if !e.valid() || w == 0 || h == 0: return false
  trust { _web_gpu_present(e.id, if count == 0: 0 else: (rects_ptr as uint) as word, count, w, h, clear_rgba) != 0 }
 
-/// Copies 64-byte SDF records to WebGPU and presents through an internal bitmap and visible Canvas2D context.
+/// Copies 64-byte SDF records to WebGPU. Managed surfaces avoid the rendered-bitmap presentation copy.
 /// Returns false when unavailable or still reacquiring a lost device. Callers can rasterize and blit on the same canvas.
 gpu_present(e El, rects []gfx.SdfRect, w, h, clear_rgba word) bool uses io:
  if !e.valid() || w == 0 || h == 0 || rects.len > 0xffff_ffff: return false

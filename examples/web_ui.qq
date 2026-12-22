@@ -18,6 +18,7 @@ struct Settings: controls Controls, audio Audio
 struct App:
  cv web.El
  ctx web.Ctx2d
+ gpu bool
  active word
  live, saved Settings
 
@@ -26,9 +27,9 @@ default_cfg() Settings:
 
 App.dashboard(u *ui.Ui, inp ui.Input) (bool, bool, bool) uses alloc:
  u.begin_frame(inp, 320, 240)
- u.begin_panel(if ctx.valid(): "Settings" else: "GPU Settings")
+ u.begin_panel(if gpu: "GPU Settings" else: "Settings")
  changed = u.edit(&live.controls)
- u.label_kv("title", if ctx.valid(): "qq-web-ui" else: "qq-webgpu")
+ u.label_kv("title", if gpu: "qq-webgpu" else: "qq-web-ui")
  u.begin_panel("audio")
  if u.edit(&live.audio): changed = true
  u.end_panel()
@@ -42,19 +43,25 @@ App.dashboard(u *ui.Ui, inp ui.Input) (bool, bool, bool) uses alloc:
 
 // Only Canvas2D needs pixel storage. Reuse it across a batch of frames.
 App.buffer() gfx.Framebuffer uses alloc:
- if ctx.valid(): gfx.fb_new(320, 240) else: gfx.fb_new(0, 0)
+ if gpu: gfx.fb_new(0, 0) else: gfx.fb_new(320, 240)
 
 App.present(u *ui.Ui, fb *gfx.Framebuffer, inp ui.Input) word uses io alloc:
+ gpu = web.gpu_init(cv, 320, 240)
  _, applied, reset = dashboard(u, inp)
  if applied: saved = live
  if reset:
   live = saved
   _ = dashboard(u, ui.input_new(mx = inp.mx, my = inp.my))
  dl = u.draw_list()
- if !ctx.valid():
-  assert(web.gpu_present(cv, dl.as_rects(), 320, 240, u.theme.bg))
-  return 0
- fb.clear(u.theme.bg)
+ if gpu && web.gpu_present(cv, dl.as_rects(), 320, 240, u.theme.bg): return 0
+ gpu = false
+ ctx = web.canvas_ctx(cv, 320, 240)
+ if fb.w == 320 && fb.h == 240: return raster(fb, dl, ctx, u.theme.bg)
+ fallback = gfx.fb_new(320, 240)
+ raster(&fallback, dl, ctx, u.theme.bg)
+
+raster(fb *gfx.Framebuffer, dl const *gfx.DrawList, ctx web.Ctx2d, bg word) word uses io:
+ fb.clear(bg)
  fb.rasterize(dl)
  web.blit(ctx, fb)
  fb.checksum()
@@ -71,7 +78,7 @@ on_ptr(kind word, x, y f64) uses io alloc state:
  app.active = u.active
  assert(web.save(&app))
  st = web.by_id("status")
- if app.ctx.valid(): web.set_text(st, f"live crc=0x{crc:08x}")
+ if !app.gpu: web.set_text(st, f"live crc=0x{crc:08x}")
  else: web.set_text(st, f"live mode=webgpu rects={u.rect_count()}")
 
 main() uses io alloc state:
@@ -80,12 +87,15 @@ main() uses io alloc state:
  web.set_style(wrap, "max-width", "360px")
  web.set_style(wrap, "margin", "24px auto")
  _ = web.node(wrap, "h2", label = "qq Reflected SDF UI (WASM)")
- cv = web.node(wrap, "canvas", "ui")
+ cv = web.surface(wrap, 320, 240, "ui")
  web.set_style(cv, "width", "320px")
  web.set_style(cv, "height", "240px")
  st = web.node(wrap, "pre", "status")
+ web.set_style(st, "white-space", "pre-wrap")
+ web.set_style(st, "overflow-wrap", "anywhere")
  app = App{=cv live = default_cfg()}
  gpu = web.gpu_init(cv, 320, 240)
+ app.gpu = gpu
  if !gpu: app.ctx = web.canvas_ctx(cv, 320, 240)
  u = ui.new()
  fb = app.buffer()

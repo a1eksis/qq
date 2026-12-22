@@ -40,9 +40,14 @@ impl Checker<'_> {
         {
             return;
         }
-        let mut view = projection_source(arena, id);
+        let start = projection_source(arena, id);
+        let mut view = start;
         while let Expr::Slice { base, .. } = arena.get_expr(view).0 {
             view = projection_source(arena, *base);
+        }
+        if view != start && self.temporary_owner(arena, view, sum).is_some() {
+            self.emit_e122(sc, arena.get_expr(id).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+            return;
         }
         let base = match arena.get_expr(view).0 {
             Expr::IfExpr { .. } | Expr::MatchExpr { .. } => {

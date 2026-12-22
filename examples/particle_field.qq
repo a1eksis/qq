@@ -177,17 +177,11 @@ _publish() uses io alloc state:
 _present() uses io alloc state:
  dl=gfx.draw_list_new(1200)
  _scene(&dl)
+ _lab.gpu=web.gpu_present(_lab.cv,dl.as_rects(),WIDTH,HEIGHT,BG)
  if _lab.gpu:
-  if web.gpu_present(_lab.cv,dl.as_rects(),WIDTH,HEIGHT,BG):
-   _publish()
-   return
-  // A canvas owns one context type. Replace it before creating the fallback.
-  web.remove(_lab.cv)
-  _lab.cv=_canvas(web.by_id("orbit-stage"))
-  _lab.ctx=web.canvas_ctx(_lab.cv,WIDTH,HEIGHT)
-  web.on_pointer(_lab.cv,on_pointer)
-  web.on_keydown(_lab.cv,on_key)
-  _lab.gpu=false
+  _publish()
+  return
+ if !_lab.ctx.valid(): _lab.ctx=web.canvas_ctx(_lab.cv,WIDTH,HEIGHT)
  fb=gfx.fb_new(WIDTH,HEIGHT)
  fb.clear(BG)
  fb.rasterize(&dl)
@@ -215,11 +209,6 @@ on_pointer(kind word,x,y f64) uses io alloc state:
  if kind==web.PTR_DOWN: _lab.down=true
  elif kind==web.PTR_UP: _lab.down=false
  if _lab.paused: _present()
-
-release_pointer(kind word,x,y f64) uses io alloc state:
- if kind==web.PTR_UP&&_lab.down:
-  _lab.down=false
-  if _lab.paused: _present()
 
 pause() uses io alloc state:
  _lab.paused=!_lab.paused
@@ -260,11 +249,13 @@ on_key(key word) uses io alloc state:
   reset()
 
 _canvas(parent web.El) web.El uses io:
- cv=web.node(parent,"canvas","particle-field")
+ cv=web.surface(parent,WIDTH,HEIGHT,"particle-field")
  web.set_attr(cv,"tabindex","0")
  web.set_attr(cv,"aria-label","Interactive gravity simulation. Space pauses, N steps, R resets.")
- web.set_style(cv,"width","840px")
- web.set_style(cv,"height","520px")
+ web.set_style(cv,"width","100%")
+ web.set_style(cv,"max-width","840px")
+ web.set_style(cv,"height","auto")
+ web.set_style(cv,"aspect-ratio","840 / 520")
  web.set_style(cv,"touch-action","none")
  cv
 
@@ -279,6 +270,7 @@ main() uses io alloc state:
  _=web.node(root,"p",label="96 bodies. Pairwise gravity. Drag the field to disturb the orbits.")
  bar=web.node(root,"div","orbit-toolbar")
  web.set_style(bar,"display","flex")
+ web.set_style(bar,"flex-wrap","wrap")
  web.set_style(bar,"gap","8px")
  web.set_style(bar,"margin-bottom","14px")
  for b in [web.button(bar,"pause","Pause",pause),web.button(bar,"step","Step",step),web.button(bar,"reset","Reset",reset),web.button(bar,"preset","Next preset",preset),web.button(bar,"trails","Trails on",trails),web.button(bar,"force","Attract",force)]:
@@ -287,12 +279,13 @@ main() uses io alloc state:
  _lab=Lab{cv=_canvas(stage) trails=true last=-1}
  _lab.gpu=web.gpu_init(_lab.cv,WIDTH,HEIGHT)
  if !_lab.gpu: _lab.ctx=web.canvas_ctx(_lab.cv,WIDTH,HEIGHT)
- _=web.node(root,"pre","orbit-status")
+ status=web.node(root,"pre","orbit-status")
+ web.set_style(status,"white-space","pre-wrap")
+ web.set_style(status,"overflow-wrap","anywhere")
  _=web.node(root,"p",label="Space pause · N single step · R reset · 1/2/3 presets · T trails · A attract/repel")
  _=web.node(root,"p",label="A fixed 1/120 s leapfrog step and softened gravity keep close encounters finite. Without pointer forces, energy drift measures integration error.")
  _reset(&_sim,0)
  web.on_pointer(_lab.cv,on_pointer)
- web.on_pointer(web.body(),release_pointer)
  web.on_keydown(_lab.cv,on_key)
  _present()
  web.request_frame(on_frame)

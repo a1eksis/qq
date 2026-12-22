@@ -1,10 +1,11 @@
 /// Checked source edit plans shared by editor and command-line refactoring.
 import ast.*;import tok.*
 
-struct Mark: start,end uint
+struct Mark: start,end,value uint
 struct File:
  path,uri,before,after Buf
  marks Vec<Mark>
+ values Vec<Buf>
 
 struct Plan:
  files Vec<File>
@@ -25,7 +26,7 @@ Plan.index(path,uri str) uint:
 
 Plan.add(path,uri,text str,start,end uint) uses alloc mem:
  if problem.len>0: return
- if start>=end||end>text.len {problem="invalid source edit";return}
+ if start>end||end>text.len {problem="invalid source edit";return}
  i=index(path,uri)
  if i==NO:
   i=files.len
@@ -36,7 +37,26 @@ Plan.add(path,uri,text str,start,end uint) uses alloc mem:
  while j<f.marks.len:
   if f.marks[j].start==start&&f.marks[j].end==end: return
   j++
- f.marks.push(Mark{start end})
+ f.marks.push(Mark{start end value=0})
+
+Plan.edit(path,uri,text str,start,end uint,replacement str) uses alloc mem:
+ add(path,uri,text,start,end)
+ if problem.len>0: return
+ fi=index(path,uri)
+ f=&files[fi]
+ for mi..f.marks.len:
+  if f.marks[mi].start!=start||f.marks[mi].end!=end: continue
+  v=f.marks[mi].value
+  if v!=0:
+   if f.values[v-1].as_str()!=replacement: problem="conflicting source edits"
+   return
+  f.values.push(str.buf_from(replacement))
+  f.marks[mi].value=f.values.len
+  return
+
+Plan.text(fi,mi uint) str:
+ m=files[fi].marks[mi]
+ if m.value==0: replacement.as_str() else: files[fi].values[m.value-1].as_str()
 
 Plan.build(old str) bool uses alloc mem:
  if problem.len>0: return false
@@ -49,9 +69,12 @@ Plan.build(old str) bool uses alloc mem:
   at=0;j=0
   while j<files[i].marks.len:
    start=files[i].marks[j].start;end=files[i].marks[j].end
-   if start<at||end>raw.len||raw[start..end]!=old {problem="overlapping or stale source edits";return false}
+   if start<at||end>raw.len||old.len>0&&raw[start..end]!=old {problem="overlapping or stale source edits";return false}
    files[i].after.push(raw[at..start])
-   files[i].after.push(replace_buf.as_str())
+   if files[i].marks[j].value==0: files[i].after.push(replace_buf.as_str())
+   else:
+    value=Buf{};value.push(text(i,j))
+    files[i].after.push(value.as_str())
    at=end;j++
   files[i].after.push(raw[at..])
  true
@@ -65,7 +88,7 @@ Plan.mapped(path,uri str,off uint) uint:
   m=&files[i].marks[j]
   if m.start>=off: break
   if off<m.end: return (m.start as int+delta) as uint
-  delta+=(replacement.len as int)-((m.end-m.start) as int)
+  delta+=(text(i,j).len as int)-((m.end-m.start) as int)
   j++
  (off as int+delta) as uint
 
@@ -91,6 +114,27 @@ Plan.matches(other const *Plan) bool:
    mi++
   fi++
  true
+
+Plan.preview(out *Buf) uses alloc:
+ out.push_byte('[');count=0;fi=0
+ while fi<files.len:
+  f=&files[fi]
+  i=f.marks.len
+  while i>0:
+   i--;start=f.marks[i].start;end=f.marks[i].end
+   if count>0: out.push_byte(',')
+   out.push("{\"file\":");json.push_str(out,f.path.as_str())
+   out.push(f",\"p\":[{start},{end}],\"s\":")
+   json.push_str(out,text(fi,i));out.push_byte('}');count++
+  fi++
+ out.push_byte(']')
+
+Plan.staged(out *Vec<load.Edit>) uses alloc:
+ i=0
+ while i<files.len:
+  f=&files[i]
+  out.push(load.Edit{str.buf_from(f.path.as_str()) str.buf_from(f.before.as_str()) str.buf_from(f.after.as_str())})
+  i++
 
 valid_name(name str) bool uses alloc mem io:
  if name.len==0||name=="_"||!str.is_alpha(name[0]): return false

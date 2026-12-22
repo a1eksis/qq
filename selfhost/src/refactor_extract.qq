@@ -1,0 +1,307 @@
+/// Scalar expression extraction with exact source-subtree and binding checks.
+import ast.*;import tok.*;import tys.*
+
+struct Capture: name Buf,ty,lid uint
+struct Stamp: at,kind,op,ty uint
+
+_scalar(ty uint) bool: T_BOOL<=ty<=T_F64
+
+_same(a const *Ctx,ai uint,b const *Ctx,bi uint,positions bool=true,depth uint=0) bool:
+ if ai>=a.exprs.len||bi>=b.exprs.len||depth>256: return false
+ x=a.exprs[ai];y=b.exprs[bi]
+ if x.kind!=y.kind: return false
+ if positions&&(x.file!=y.file||x.line!=y.line||x.col!=y.col): return false
+ k=x.kind;d=depth+1
+ if k in EK_INT,EK_CHAR: return x.ival==y.ival
+ if k==EK_BOOL: return x.flag==y.flag
+ if k in EK_IDENT,EK_FLOAT: return x.s==y.s
+ if k==EK_UNARY: return x.a==y.a&&_same(a,x.b,b,y.b,positions,d)
+ if k==EK_BINARY: return x.a==y.a&&_same(a,x.b,b,y.b,positions,d)&&_same(a,x.c,b,y.c,positions,d)
+ if k==EK_CAST:
+  if x.a>=a.tys.len||y.a>=b.tys.len: return false
+  xt=a.tys[x.a];yt=b.tys[y.a]
+  return xt.kind==TE_NAMED&&yt.kind==TE_NAMED&&xt.s==yt.s&&_same(a,x.b,b,y.b,positions,d)
+ if k in EK_CHAINED,EK_IN:
+  xs=if k==EK_IN: x.b else: x.a
+  ys=if k==EK_IN: y.b else: y.a
+  n=if k==EK_IN: x.c else: x.b
+  if n!=(if k==EK_IN: y.c else: y.b): return false
+  if k==EK_IN&&!_same(a,x.a,b,y.a,positions,d): return false
+  for i..n: if !_same(a,a.ids[xs+i],b,b.ids[ys+i],positions,d): return false
+  if k==EK_CHAINED:
+   if x.d!=y.d: return false
+   for i..x.d: if a.ids[x.c+i]!=b.ids[y.c+i]: return false
+  return true
+ false
+
+struct Search:
+ source,candidate const *Ctx
+ key,found,count uint
+ collecting bool
+ sema const *Sema
+ lines sigs.LineIdx
+ stamps *Vec<Stamp>
+
+Search._block(start,n,d uint) uses alloc mem:
+ if d>256: return
+ for i..n: _stmt(source.ids[start+i],d+1)
+
+Search._branch(id,d uint) uses alloc mem:
+ f=source.ifs[id]
+ _expr(f.cond,d);_block(f.th_s,f.th_n,d)
+ for i..f.el_n:
+  e=source.elifs[f.el_s+i]
+  _expr(e.cond,d);_block(e.b_s,e.b_n,d)
+ _block(f.eb_s,f.eb_n,d)
+
+Search._arms(id,start,n,d uint) uses alloc mem:
+ _expr(id,d)
+ for i..n:
+  a=source.arms[start+i];_block(a.b_s,a.b_n,d)
+
+Search._stmt(id,d uint) uses alloc mem:
+ s=source.stmts[id];k=s.kind
+ if k==SK_DECL: _expr(s.b,d)
+ elif k in SK_EXPR,SK_INCDEC,SK_WITH,SK_USE,SK_RETURN: _expr(s.a,d)
+ elif k in SK_UNPACK,SK_ASSIGN:
+  _expr(s.c,d)
+  if k==SK_ASSIGN: _expr(s.a,d)
+ elif k==SK_GUARD:
+  _expr(s.a,d)
+  if s.b==GK_RETURN: _expr(s.c,d)
+ elif k==SK_IF: _branch(s.a,d)
+ elif k==SK_MATCH: _arms(s.a,s.b,s.c,d)
+ elif k==SK_DEFER: _block(s.a,s.b,d)
+ elif k in SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER:
+  _expr(s.a,d)
+  if k==SK_FOR_RANGE: _expr(s.b,d)
+  if k==SK_WHILE: _block(s.b,s.c,d)
+  else:
+   _block(s.c,s.d,d)
+   _expr(if k==SK_FOR_ITER: s.b else: s.filter,d)
+  for i..s.f: _expr(source.ids[s.e+i],d)
+
+Search._expr(id,depth uint) uses alloc mem:
+ if id>=source.exprs.len||depth>256: return
+ e=source.exprs[id];k=e.kind;d=depth+1
+ if e.file!=0: return
+ if collecting:
+  if id==key: return
+  if id<sema.einfo.len&&_scalar(sema.einfo[id].ty):
+   if e.line==0||e.line>lines.offs.len||e.col==0: return
+   at=lines.offs[e.line-1]+e.col-1
+   op=if k in EK_UNARY,EK_BINARY: e.a else: 0
+   stamps.push(Stamp{at k op sema.einfo[id].ty})
+ elif _same(source,id,candidate,key) {found=id;count++}
+ // These bodies have separate transfer or source-token rules.
+ if k in EK_TRUST,EK_LAMBDA,EK_FSTR: return
+ if k==EK_IF: _branch(e.a,d)
+ elif k==EK_MATCH: _arms(e.a,e.b,e.c,d)
+ elif k==EK_CATCH:
+  _expr(e.a,d)
+  for i..e.c:
+   a=source.carms[e.b+i];_block(a.b_s,a.b_n,d)
+ elif k==EK_CALL:
+  _expr(e.a,d)
+  for i..e.ival:
+   arg=source.cargs[e.d+i]
+   if !arg.is_def: _expr(arg.val,d)
+ elif k in EK_ARRAY,EK_CHAINED,EK_IN:
+  if k==EK_IN: _expr(e.a,d)
+  s=if k==EK_IN: e.b else: e.a
+  n=if k==EK_IN: e.c else: e.b
+  for i..n: _expr(source.ids[s+i],d)
+ elif k==EK_STRUCT:
+  for i..e.c: _expr(source.lfields[e.b+i].val,d)
+ elif k==EK_BINARY {_expr(e.b,d);_expr(e.c,d)}
+ elif k in EK_UNARY,EK_CAST: _expr(e.b,d)
+ elif k in EK_ADDROF,EK_DEREF,EK_FIELD,EK_TRY,EK_GENERIC_REF: _expr(e.a,d)
+ elif k in EK_INDEX,EK_COALESCE,EK_SLICE:
+  _expr(e.a,d);_expr(e.b,d)
+  if k==EK_SLICE: _expr(e.c,d)
+
+_owner(ctx const *Ctx,candidate const *Ctx,key uint) (uint,uint) uses alloc mem:
+ search=Search{source=ctx =candidate key found=NO}
+ owner=NO
+ m=ctx.mods[0]
+ for i..m.decl_n:
+  dl=ctx.decls[m.decl_s+i]
+  if dl.kind!=DK_FN: continue
+  f=ctx.fndecls[dl.a]
+  if f.tp_n>0||f.rtp_n>0: continue
+  before=search.count
+  search._block(f.body_s,f.body_n,0)
+  if search.count>before: owner=dl.a
+ if search.count==1: (search.found,owner) else: (NO,NO)
+
+_pure(sm const *Sema,id uint,captures *Vec<Capture>,depth uint=0) bool uses alloc mem:
+ if id>=sm.einfo.len||depth>256: return false
+ e=sm.ctx.exprs[id];info=sm.einfo[id];k=e.kind;d=depth+1
+ if !_scalar(info.ty)||info.fallible: return false
+ if k in EK_INT,EK_FLOAT,EK_BOOL,EK_CHAR: return true
+ if k==EK_IDENT:
+  if info.rk==RK_CONST: return true
+  if info.rk!=RK_LOCAL: return false
+  for i..captures.len:
+   c=&captures[i]
+   if c.lid==info.r1: return c.name.as_str()==e.s&&c.ty==info.ty
+  captures.push(Capture{str.buf_from(e.s) info.ty info.r1});return true
+ if k in EK_UNARY,EK_CAST:
+  if k==EK_CAST:
+   t=sm.ctx.tys[e.a]
+   if t.kind!=TE_NAMED||!_scalar(scalar_by_name(t.s)): return false
+  return _pure(sm,e.b,captures,d)
+ if k==EK_BINARY:
+  if !_pure(sm,e.b,captures,d): return false
+  return _pure(sm,e.c,captures,d)
+ if k in EK_CHAINED,EK_IN:
+  if k==EK_IN&&!_pure(sm,e.a,captures,d): return false
+  s=if k==EK_IN: e.b else: e.a
+  n=if k==EK_IN: e.c else: e.b
+  for i..n:
+   child=sm.ctx.ids[s+i]
+   if !_pure(sm,child,captures,d): return false
+  return true
+ false
+
+_typed(a const *Sema,ai uint,b const *Sema,bi uint,depth uint=0) bool:
+ if depth>256||ai>=a.einfo.len||bi>=b.einfo.len: return false
+ if a.einfo[ai].ty!=b.einfo[bi].ty||!_same(a.ctx,ai,b.ctx,bi,false): return false
+ x=a.ctx.exprs[ai];y=b.ctx.exprs[bi];k=x.kind;d=depth+1
+ if k in EK_UNARY,EK_CAST: return _typed(a,x.b,b,y.b,d)
+ if k==EK_BINARY: return _typed(a,x.b,b,y.b,d)&&_typed(a,x.c,b,y.c,d)
+ if k in EK_CHAINED,EK_IN:
+  if k==EK_IN&&!_typed(a,x.a,b,y.a,d): return false
+  xs=if k==EK_IN: x.b else: x.a
+  ys=if k==EK_IN: y.b else: y.a
+  n=if k==EK_IN: x.c else: x.b
+  for i..n: if !_typed(a,a.ctx.ids[xs+i],b,b.ctx.ids[ys+i],d): return false
+ true
+
+_stamps(sm const *Sema,owner,skip uint,out *Vec<Stamp>) uses alloc mem:
+ scan=Search{source=sm.ctx candidate=sm.ctx key=skip collecting=true sema=sm lines=sigs.build_lines(sm.ctx.files[0].src) stamps=out}
+ f=sm.ctx.fndecls[owner]
+ scan._block(f.body_s,f.body_n,0)
+
+_surrounding(use docs *lsp.Docs,next *lsp.Docs,owner,selected,callee,start uint,plan const *refactor.Plan) bool uses alloc mem:
+ call=NO
+ for i..next.sm.ctx.exprs.len:
+  e=next.sm.ctx.exprs[i]
+  if e.file!=0||e.kind!=EK_CALL: continue
+  cal=next.sm.ctx.exprs[e.a]
+  if cal.kind!=EK_IDENT||next.sm.einfo[e.a].rk!=RK_FN||next.sm.einfo[e.a].r1!=callee: continue
+  at=suggest.name_start(next.sm.ctx,cal) else continue
+  if at==start:
+   if call!=NO: return false
+   call=i
+ if call==NO: return false
+ old=sm.ctx.fndecls[owner]
+ next_owner=NO
+ m=next.sm.ctx.mods[0]
+ for i..m.decl_n:
+  d=next.sm.ctx.decls[m.decl_s+i]
+  if d.kind!=DK_FN: continue
+  f=next.sm.ctx.fndecls[d.a]
+  if f.name==old.name&&f.recv==old.recv&&f.tp_n==0&&f.rtp_n==0: next_owner=d.a
+ if next_owner==NO: return false
+ before=vec.new<Stamp>();after=vec.new<Stamp>()
+ _stamps(&sm,owner,selected,&before)
+ _stamps(&next.sm,next_owner,call,&after)
+ if before.len!=after.len: return false
+ expected=map.u64_new()
+ doc=&entries[current]
+ for stamp in before:
+  at=plan.mapped(doc.path,doc.uri,stamp.at)
+  key=at*1024+stamp.kind*32+stamp.op
+  value=expected.get(key) ??stamp.ty
+  if (value&31)!=stamp.ty: return false
+  expected.set(key,value+32)
+ for stamp in after:
+  key=stamp.at*1024+stamp.kind*32+stamp.op
+  value=expected.get(key) else return false
+  if value<32||(value&31)!=stamp.ty: return false
+  expected.set(key,value-32)
+ true
+
+_selection(ctx *Ctx,source str,start,end uint) uint uses alloc mem io:
+ all=lex.lex_vec(ctx,0,source)
+ selected=vec.new<Tok>()
+ for t in all:
+  if t.kind in TK_INDENT,TK_DEDENT: continue
+  if t.start<start:
+   if t.start+t.len>start: return NO
+   continue
+  if t.start>=end: break
+  if t.start+t.len>end||t.kind in TK_EOF,TK_NL,TK_INDENT,TK_DEDENT,TK_DOC,TK_FSTR: return NO
+  selected.push(t)
+ if selected.len==0||selected[0].start!=start||selected[selected.len-1].start+selected[selected.len-1].len!=end: return NO
+ last=selected[selected.len-1]
+ selected.push(Tok{kind=TK_EOF start=end line=last.line col=last.col+last.len})
+ scratch=prs.scratch_new()
+ parser=prs.Parser{=ctx sc=&scratch file=0 toks=selected.as_slice()}
+ id=pexpr.parse_expr(&parser)
+ if ctx.errs>0||parser.pos!=selected.len-1: return NO
+ id
+
+_helper(sm *Sema,id uint,captures const *Vec<Capture>,name,text str,out,call *Buf) uses alloc mem:
+ out.push("\n\n");out.push(name);out.push_byte('(')
+ call.push(name);call.push_byte('(')
+ for i..captures.len:
+  c=&captures[i]
+  if i>0 {out.push(", ");call.push(", ")}
+  out.push(c.name.as_str());out.push_byte(' ');out.push(sm.fmt_ty(c.ty))
+  call.push(c.name.as_str())
+ call.push_byte(')')
+ out.push(") ");out.push(sm.fmt_ty(sm.einfo[id].ty))
+ out.push(" {\n return (\n");out.push(text);out.push("\n )\n}\n")
+
+_validate(use docs *lsp.Docs,original,owner,start,helper uint,name str,plan *refactor.Plan) bool uses alloc mem io:
+ ctx=ctx_new()
+ next=lsp.Docs{idx=map.str_new() current=NO =win sm=sema_new(&ctx) plan=query_cache.new(false)}
+ lsp_rename.snapshot(docs,plan,&next)
+ if !next.checked(current) {plan.problem="extracted source does not typecheck";return false}
+ target=lsp_def.resolve(&next.sm,0,start) else {plan.problem="extracted call cannot be resolved";return false}
+ if target.file!=0||target.start!=helper||target.fid>=next.sm.fns.len:
+  plan.problem="helper name changes symbol binding";return false
+ f=next.sm.fns[target.fid]
+ if f.body_n!=1 {plan.problem="helper body cannot be verified";return false}
+ st=ctx.stmts[ctx.ids[f.body_s]]
+ if st.kind!=SK_RETURN||!_typed(&sm,original,&next.sm,st.a):
+  plan.problem="extraction changes scalar expression types";return false
+ if !_surrounding(docs,&next,owner,original,target.fid,start,plan):
+  plan.problem="extraction changes or ambiguously identifies surrounding scalar types";return false
+ refs=refactor.Plan{};refs.replacement.push(name)
+ sink=Buf{}
+ lsp_refs.render(&next,target,"{\"context\":{\"includeDeclaration\":true}}",false,&sink,&refs)
+ if refs.problem.len>0 {plan.problem=refs.problem;return false}
+ if refs.files.len!=1||refs.files[0].marks.len!=2:
+  plan.problem="helper name captures existing workspace references";return false
+ call_seen=false;decl_seen=false
+ for m in refs.files[0].marks:
+  if m.start==start: call_seen=true
+  if m.start==helper: decl_seen=true
+ if !call_seen||!decl_seen {plan.problem="helper references cannot be verified";return false}
+ true
+
+build(use docs *lsp.Docs,start,end uint,name str,out *refactor.Plan) bool uses alloc mem io:
+ if !refactor.valid_name(name)||name=="main":
+  out.problem="helper name must be a non-keyword identifier other than main";return false
+ source=entries[current].text
+ if start>=end||end>source.len {out.problem="invalid expression selection";return false}
+ candidate=ctx_new();candidate.quiet=true
+ candidate.files.push(ast.File{path="<extract>" src=source})
+ key=_selection(&candidate,source,start,end)
+ if key==NO {out.problem="selection must contain one complete expression at token boundaries";return false}
+ original,owner=_owner(sm.ctx,&candidate,key)
+ if original==NO {out.problem="selection must be an exact expression in a nongeneric function body";return false}
+ captures=vec.new<Capture>()
+ if !_pure(&sm,original,&captures):
+  out.problem="extraction currently supports pure scalar expressions and scalar local captures";return false
+ helper=Buf{};call=Buf{}
+ _helper(&sm,original,&captures,name,source[start..end],&helper,&call)
+ doc=&entries[current]
+ out.edit(doc.path,doc.uri,source,start,end,call.as_str())
+ out.edit(doc.path,doc.uri,source,source.len,source.len,helper.as_str())
+ if !out.build(""): return false
+ decl_at=out.mapped(doc.path,doc.uri,source.len)+2
+ _validate(docs,original,owner,start,decl_at,name,out)

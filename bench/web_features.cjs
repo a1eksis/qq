@@ -1,0 +1,200 @@
+// Headless browser checks for the generated first-party host bindings.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const {chromium} = require(process.argv[3] || 'playwright');
+const directory = path.resolve(process.argv[2]);
+const files = new Set(['index.html', 'app.wasm', 'qq_web.js', 'app.mjs']);
+const server = http.createServer((req, res) => {
+  const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
+  if (!files.has(name)) { res.writeHead(404).end(); return; }
+  const mime = name.endsWith('.wasm') ? 'application/wasm' : /\.m?js$/.test(name) ? 'text/javascript' : 'text/html';
+  res.setHeader('Content-Type', mime);
+  res.end(fs.readFileSync(path.join(directory, name)));
+});
+
+async function main() {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({headless: true,
+    ...(process.argv[4] ? {executablePath: process.argv[4]} : {}),
+    args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
+  try {
+    const context = await browser.newContext({acceptDownloads: true, viewport: {width: 500, height: 400}});
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(async () => {
+      window.qq = await (await import('./qq_web.js')).ready;
+      window.api = qq.instance.exports;
+    });
+
+    const pixels = await page.evaluate(() => {
+      if (api.frame(0) !== 1) throw Error('WebGL2 unavailable');
+      const canvas = document.getElementById('probe'), gl = canvas.getContext('webgl2');
+      const read = () => { const p = new Uint8Array(canvas.width * canvas.height * 4); gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, p); return [...p]; };
+      const before = read();
+      let allocations = 0;
+      const allocate = gl.texImage2D.bind(gl);
+      gl.texImage2D = (...args) => { allocations++; return allocate(...args); };
+      if (api.frame(0) !== 1 || allocations !== 0) throw Error('steady upload reallocated texture storage');
+      if (api.try_2d() !== 0 || canvas.width !== 2 || canvas.height !== 2) throw Error('failed context acquisition resized canvas');
+      if (JSON.stringify(read()) !== JSON.stringify(before)) throw Error('failed context acquisition cleared pixels');
+      qq.instance.exports.memory.grow(1);
+      if (api.frame(1) !== 1 || canvas.width !== 3 || canvas.height !== 1) throw Error('resize after memory growth failed');
+      if (allocations !== 1) throw Error('resized upload did not replace texture storage once');
+      gl.texImage2D = allocate;
+      const after = read();
+      gl.texImage2D = (...args) => { args[3] = -1; return allocate(...args); };
+      if (api.frame(0) !== 0 || canvas.width !== 3 || canvas.height !== 1) throw Error('failed texture allocation reported success or resized visible canvas');
+      gl.texImage2D = allocate;
+      if (api.frame(0) !== 1) throw Error('texture allocation retry failed');
+      return {before, after};
+    });
+    assert.deepEqual(pixels.before, [0,0,255,255,255,255,255,255,255,0,0,255,0,255,0,255]);
+    assert.deepEqual(pixels.after, [255,0,0,255,0,255,0,255,0,0,255,255]);
+    await page.evaluate(async () => {
+      const c = document.getElementById('probe'), gl = c.getContext('webgl2'), ext = gl.getExtension('WEBGL_lose_context');
+      if (!ext) throw Error('context loss extension unavailable');
+      const lost = new Promise(resolve => c.addEventListener('webglcontextlost', resolve, {once:true}));
+      ext.loseContext(); await lost;
+      if (api.frame(0) !== 0) throw Error('lost context reported success');
+      const restored = new Promise(resolve => c.addEventListener('webglcontextrestored', resolve, {once:true}));
+      await new Promise(resolve => setTimeout(resolve, 50)); ext.restoreContext(); await restored;
+      if (api.frame(0) !== 1) throw Error('restored context failed');
+    });
+
+    const box = await page.locator('#probe').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    assert.equal(await page.evaluate(() => api.kind()), 1);
+    await page.mouse.move(box.x + box.width + 60, box.y + box.height + 60);
+    await page.mouse.up();
+    const pointer = await page.evaluate(() => ({kind: api.kind(), x: api.x(), y: api.y()}));
+    assert.equal(pointer.kind, 2);
+    assert(pointer.x > 2 && pointer.y > 2, JSON.stringify(pointer));
+    await page.evaluate(() => {
+      const e = document.getElementById('probe');
+      const n = api.pointer_count();
+      e.dispatchEvent(new PointerEvent('pointerdown', {pointerId: 9, isPrimary: false, button: 0}));
+      e.dispatchEvent(new PointerEvent('pointermove', {pointerId: 9, isPrimary: false}));
+      if (api.pointer_count() !== n) throw Error('secondary pointer affected primary drag');
+      e.dispatchEvent(new PointerEvent('pointerdown', {pointerId: 8, isPrimary: true, clientX: 50, clientY: 50, button: 0}));
+      if (api.kind() !== 1 || api.pointer_count() !== n + 1) throw Error('cancellation probe did not start a drag');
+      const x = api.x(), y = api.y();
+      e.dispatchEvent(new PointerEvent('pointercancel', {pointerId: 8}));
+      if (api.kind() !== 2 || api.pointer_count() !== n + 2 || api.x() !== x || api.y() !== y) throw Error('pointer cancellation lost state or position');
+      const originalStyle = e.getAttribute('style');
+      for (const sizing of ['content-box', 'border-box']) {
+        e.style.cssText = `box-sizing:${sizing};width:200px;height:200px;padding:10px;border:20px solid black;transform:scale(.75,1.25);transform-origin:0 0`;
+        const r = e.getBoundingClientRect(), left = r.left + 30 * .75, top = r.top + 30 * 1.25;
+        e.dispatchEvent(new PointerEvent('pointerdown', {pointerId: 8, isPrimary: true, clientX: left, clientY: top, button: 0}));
+        if (Math.abs(api.x()) > 1e-9 || Math.abs(api.y()) > 1e-9) throw Error('canvas content origin includes border or padding');
+        const content = sizing === 'content-box' ? 200 : 140;
+        e.dispatchEvent(new PointerEvent('pointermove', {pointerId: 8, isPrimary: true, clientX: left + content * .75 / 2, clientY: top + content * 1.25 / 2}));
+        if (Math.abs(api.x() - 1) > 1e-9 || Math.abs(api.y() - 1) > 1e-9) throw Error('scaled canvas content center mapped incorrectly');
+        e.dispatchEvent(new PointerEvent('lostpointercapture', {pointerId: 8}));
+        if (api.kind() !== 2 || Math.abs(api.x() - 1) > 1e-9 || Math.abs(api.y() - 1) > 1e-9) throw Error('lost capture changed the last position');
+      }
+      for (const transform of ['rotate(90deg)', 'scale(-.75,1.25)']) {
+        e.style.cssText = `box-sizing:content-box;width:200px;height:200px;padding:10px;border:20px solid black;transform:${transform};transform-origin:0 0`;
+        const matrix = new DOMMatrix(getComputedStyle(e).transform), center = matrix.transformPoint(new DOMPoint(130, 130));
+        e.dispatchEvent(new PointerEvent('pointermove', {isPrimary: true, clientX: e.offsetLeft + center.x, clientY: e.offsetTop + center.y}));
+        if (Math.abs(api.x() - 1) > 1e-9 || Math.abs(api.y() - 1) > 1e-9) throw Error('rotated or mirrored canvas content mapped incorrectly');
+      }
+      e.setAttribute('style', originalStyle);
+    });
+
+    await page.evaluate(async () => {
+      let resolve, reject, text;
+      Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{writeText(s) { text=s; return new Promise((a,b) => {resolve=a;reject=b;}); }}});
+      api.copy();
+      if (api.copy_called() !== 0 || text !== 'copy Ω🦊') throw Error('copy snapshot or completion timing failed');
+      qq.instance.exports.memory.grow(1);
+      resolve(); await new Promise(r => setTimeout(r));
+      if (api.copy_called() !== 1 || api.copy_ok() !== 1) throw Error('copy completion failed');
+      api.copy(); reject(Error('denied')); await new Promise(r => setTimeout(r));
+      if (api.copy_called() !== 1 || api.copy_ok() !== 0) throw Error('copy refusal failed');
+      const sent = [];
+      const old = document.getElementById('probe').requestPointerLock;
+      document.getElementById('probe').requestPointerLock = () => { sent.push(1); return Promise.reject(Error('denied')); };
+      if (api.lock() !== 1 || sent.length !== 1 || api.locked() !== 0) throw Error('pointer lock request failed');
+      document.getElementById('probe').requestPointerLock = old;
+      api.unlock(); await new Promise(r => setTimeout(r));
+      const e = document.getElementById('probe');
+      const n = api.motion_count();
+      e.dispatchEvent(new PointerEvent('pointermove', {movementX: 7, movementY: -11}));
+      if (api.motion_count() !== n) throw Error('unlocked relative motion callback');
+      Object.defineProperty(document, 'pointerLockElement', {configurable: true, value: e});
+      if (api.locked() !== 1) throw Error('lock ownership query failed');
+      e.dispatchEvent(new PointerEvent('pointermove', {movementX: 7, movementY: -11}));
+      if (api.motion_count() !== n + 1 || api.dx() !== 7 || api.dy() !== -11) throw Error('relative motion callback ABI failed');
+      delete document.pointerLockElement;
+    });
+
+    const downloadEvent = page.waitForEvent('download');
+    assert.equal(await page.evaluate(() => api.download()), 1);
+    const download = await downloadEvent;
+    assert.equal(download.suggestedFilename(), 'probe.bin');
+    const file = await download.path();
+    assert.deepEqual([...fs.readFileSync(file)], [0,1,2,127,128,255]);
+
+    const audio = await page.evaluate(async () => {
+      const Original = globalThis.AudioContext, events = [];
+      const param = {setValueAtTime(...a) { events.push(['set',...a]); }, linearRampToValueAtTime(...a) { events.push(['ramp',...a]); }};
+      let a;
+      globalThis.AudioContext = class {
+        constructor() { a=this; this.state='suspended'; this.currentTime=1; this.sampleRate=48000; this.destination={}; }
+        resume() { events.push(['resume']); this.state='running'; return Promise.resolve(); }
+        createOscillator() { const o={frequency:param,connect(){},disconnect(){events.push(['osc-disconnect']);},start(t){events.push(['start',t]);},stop(t){events.push(['stop',t]);queueMicrotask(()=>o.onended());}}; return o; }
+        createGain() { return {gain:param,connect(){},disconnect(){events.push(['gain-disconnect']);}}; }
+      };
+      delete qq.state.audio;
+      const first = api.sound(), second = api.sound(); await new Promise(r => setTimeout(r));
+      globalThis.AudioContext = Original;
+      delete qq.state.audio;
+      return {first,second,events};
+    });
+    assert.equal(audio.first, 0);
+    assert.equal(audio.second, 1);
+    assert(audio.events.some(e => e[0] === 'resume'));
+    assert(audio.events.some(e => e[0] === 'osc-disconnect'));
+    assert(audio.events.some(e => e[0] === 'gain-disconnect'));
+    await page.evaluate(() => {
+      document.getElementById('probe').addEventListener('click', () => { window.lockSent = api.lock(); }, {once: true});
+    });
+    await page.locator('#probe').click();
+    await page.waitForFunction(() => api.locked() === 1);
+    const motionBefore = await page.evaluate(() => api.motion_count());
+    await page.mouse.move(250, 210);
+    await page.waitForFunction(n => api.motion_count() > n, motionBefore);
+    await page.evaluate(() => api.unlock());
+    await page.waitForFunction(() => api.locked() === 0);
+    await page.evaluate(() => {
+      document.getElementById('probe').addEventListener('click', () => { window.soundResult = api.sound(); }, {once: true});
+    });
+    await page.locator('#probe').click();
+    await page.waitForFunction(() => qq.state.audio && qq.state.audio.state === 'running');
+    const realAudio = await page.evaluate(async () => {
+      const ok = api.sound();
+      await qq.state.audio.close();
+      delete qq.state.audio;
+      return ok;
+    });
+    assert.equal(realAudio, 1);
+    await page.reload();
+    await page.evaluate(async () => {
+      const {instance} = await (await import('./qq_web.js')).ready;
+      document.getElementById('probe').transferControlToOffscreen();
+      if (instance.exports.frame(0) !== 0) throw Error('transferred canvas accepted WebGL2 presentation');
+    });
+    assert.deepEqual(errors, []);
+    console.log('WebGL2 pixels, growth, resize and restore, pointer capture and motion, async copy, download and real audio scheduling passed');
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => server.close());

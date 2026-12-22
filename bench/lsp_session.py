@@ -864,6 +864,204 @@ def run(qq, version, client=None, quickfix=False, n=0):
         assert not c.pending, c.pending[:500]
 
 
+def invoke(qq, root, *args, code=0, user=None):
+    cache = root / "cache"
+    cache.mkdir(exist_ok=True)
+    env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+    options = {"cwd": root, "env": env, "capture_output": True, "text": True,
+               "stdin": subprocess.DEVNULL, "timeout": 60}
+    if user is not None:
+        options["user"] = user
+    result = subprocess.run([str(qq), *map(str, args)], **options)
+    assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+    assert result.stderr == "", (args, result.stderr)
+    return result.stdout
+
+
+def report(qq, root, *args, code=0, user=None):
+    return json.loads(invoke(qq, root, "refactor", *args, "--json", code=code, user=user))
+
+
+def apply(edits, originals):
+    changed = dict(originals)
+    last = {path: len(text) for path, text in originals.items()}
+    for edit in edits:
+        path = Path(edit["file"])
+        assert path in originals, edit
+        start, end = edit["p"]
+        assert 0 <= start <= end <= last[path], edit
+        changed[path] = changed[path][:start] + edit["s"].encode() + changed[path][end:]
+        last[path] = start
+    return changed
+
+
+def check_extraction(qq, root):
+    cases = (
+        ('main() uses io { _="🦘é"; a=3; b=4; print_u((b+a)*2) }\r\n',
+         "b+a", "14\n", b"calc(b, a)", b"calc(b uint, a uint) uint"),
+        ("main() uses io { n byte=255; print_u(n as uint) }\n", "255", "255\n",
+         b"calc()", b"calc() byte"),
+        ("main() uses io { x=0; _=false&&(10/x>0); print_u(x) }\n",
+         "10/x>0", "0\n", b"calc(x)", b"calc(x uint) bool"),
+        ("const K=2\nf(n word) word:n*K\nmain() uses io:print_u(f(7) as uint)\n",
+         "n*K", "14\n", b"calc(n)", b"calc(n word) word"),
+        ("f(x i16) bool:0<x<10\nmain():assert(f(5))\n",
+         "0<x<10", "", b"calc(x)", b"calc(x i16) bool"),
+        ("f(x byte) bool:x in (1,2,3)\nmain():assert(f(2))\n",
+         "x in (1,2,3)", "", b"calc(x)", b"calc(x byte)"),
+        ("f(x f32) f32:(x+1.5)*2.0\nmain():assert(f(2.0)==7.0)\n",
+         "x+1.5", "", b"calc(x)", b"calc(x f32) f32"),
+        ("f(a uint) uint:(a+2)*3\nmain() uses io:print_u(f(4))\n",
+         "(a+2)", "18\n", b"calc(a)", b"calc(a uint) uint"),
+        ("f(a uint) uint:(a+\n 2)*3\nmain() uses io:print_u(f(4))\n",
+         "a+\n 2", "18\n", b"calc(a)", b"calc(a uint) uint"),
+        ("f(n byte) uint:(n+1) as uint\nmain() uses io:print_u(f(255))\n",
+         "1", "0\n", b"calc()", b"calc() byte"),
+    )
+    for index, (text, needle, expected, call, signature) in enumerate(cases):
+        case = root / f"extract_{index}"
+        case.mkdir()
+        source = case / "main.qq"
+        original = text.encode()
+        source.write_bytes(original)
+        invoke(qq, case, "check", source.name)
+        before = invoke(qq, case, "run", "-t", "interp", source.name)
+        assert before == expected, (index, before, expected)
+        start = original.index(needle.encode())
+        end = start + len(needle.encode())
+        args = ("extract", source.name, str(start), str(end), "calc")
+        preview = report(qq, case, *args)
+        assert preview == report(qq, case, *args, "--dry-run")
+        assert not preview["written"] and len(preview["edits"]) == 2, preview
+        changed = apply(preview["edits"], {source: original})[source]
+        assert source.read_bytes() == original
+        assert changed[start:start + len(call)] == call, changed
+        assert signature in changed[start + len(call):], changed
+        invoke(qq, case, "check", source.name)
+        written = report(qq, case, *args, "--write")
+        assert written == dict(preview, written=True), written
+        assert source.read_bytes() == changed
+        invoke(qq, case, "check", source.name)
+        after = invoke(qq, case, "run", "-t", "interp", source.name)
+        assert after == before, (index, before, after)
+
+    rejected = (
+        ("f(a,b uint) uint:a+b*3\n", "a+b", "calc"),
+        ("f(value uint) uint:value+1\n", "alue", "calc"),
+        ('main() uses alloc {x=2;_=f"value={x+1}"}\n', "x+1", "calc"),
+        ("f(x uint=1+2) uint:x\nmain():_=f()\n", "1+2", "calc"),
+        ("f(x uint) uint req x>0:x\n", "x>0", "calc"),
+        ("f<T>(x T) T:x+1\nmain():_=f(2)\n", "x+1", "calc"),
+        ("f(x uint) uint:trust { x+1 }\n", "x+1", "calc"),
+        ("f(x uint) uint {cb=|y uint|x+y;cb(2)}\n", "x+y", "calc"),
+        ("mut hits uint=0\nf() uint uses state:hits+1\n", "hits+1", "calc"),
+        ("f() uint:1\ng() uint:f()+1\n", "f()+1", "calc"),
+        ("f(p *uint) uint uses mem:*p+1\n", "*p+1", "calc"),
+        ("f(xs []uint) uint:xs[0]+1\n", "xs[0]+1", "calc"),
+        ("struct R:n uint\nf(r R) uint:r.n+1\n", "r.n+1", "calc"),
+        ("f(calc uint) uint:calc+1\n", "calc+1", "calc"),
+        ("f(x uint) uint:x+1\n", "x+1", "if"),
+        ("f(x uint) uint:x+1\n", "x+1", "main"),
+        ("side(x uint) uint:x\nf() uint:side(1)+1\n", "side(1)+1", "calc"),
+        ("f(x uint) uint:x+1\n", "x+", "calc"),
+    )
+    for index, (text, needle, name) in enumerate(rejected):
+        case = root / f"reject_{index}"
+        case.mkdir()
+        source = case / "main.qq"
+        original = text.encode()
+        source.write_bytes(original)
+        invoke(qq, case, "check", source.name)
+        start = original.index(needle.encode())
+        result = report(qq, case, "extract", source.name, str(start),
+                        str(start + len(needle.encode())), name, "--write", code=1)
+        assert not result["ok"] and result["err"], (index, result)
+        assert source.read_bytes() == original
+
+    case = root / "workspace_capture"
+    case.mkdir()
+    helper, entry = case / "helper.qq", case / "main.qq"
+    before = {
+        helper: b"old(x uint) uint:x+1\n",
+        entry: b"import helper.*\nmain() uses io:print_u(1)\n",
+    }
+    for path, text in before.items():
+        path.write_bytes(text)
+    invoke(qq, case, "check", entry.name)
+    start = before[helper].index(b"x+1")
+    result = report(qq, case, "extract", helper.name, str(start), str(start + 3),
+                    "print_u", "--write", code=1)
+    assert not result["ok"] and result["err"], result
+    assert all(path.read_bytes() == text for path, text in before.items())
+
+def check_rename_and_rollback(qq, root):
+    root.chmod(0o755)
+    case = root / "rename"
+    case.mkdir()
+    helper, entry = case / "helper.qq", case / "main.qq"
+    originals = {
+        helper: b"old(x uint) uint:x+1\r\n",
+        entry: "import helper.*\r\nmain() uses io:print_u(old(2))\r\n".encode(),
+    }
+    for path, text in originals.items():
+        path.write_bytes(text)
+    assert invoke(qq, case, "run", "-t", "interp", entry.name) == "3\n"
+    args = ("rename", helper.name, "1", "renamed")
+    preview = report(qq, case, *args)
+    assert len(preview["edits"]) == 2, preview
+    changed = apply(preview["edits"], originals)
+    assert all(path.read_bytes() == text for path, text in originals.items())
+    assert changed[helper] == originals[helper].replace(b"old", b"renamed")
+    assert changed[entry] == originals[entry].replace(b"old", b"renamed")
+    for invalid, status in (
+        (("extract", helper.name, "-1", "2", "calc"), 2),
+        (("extract", helper.name, "0", "18446744073709551616", "calc"), 2),
+        (("rename", helper.name, "1", "bad name"), 1),
+        (("rename", helper.name, "1", "renamed", "--write", "--dry-run"), 2),
+        (("rename", helper.name, "1"), 2),
+    ):
+        result = report(qq, case, *invalid, code=status)
+        assert not result["ok"] and (result.get("err") or result.get("errors")), result
+        assert all(path.read_bytes() == text for path, text in originals.items())
+    if os.name == "posix":
+        link = case / "linked.qq"
+        link.symlink_to(helper.name)
+        result = report(qq, case, "rename", link.name, "1", "renamed", code=1)
+        assert not result["ok"] and result["err"], result
+        assert all(path.read_bytes() == text for path, text in originals.items())
+    written = report(qq, case, *args, "--write")
+    assert written == dict(preview, written=True), written
+    assert all(path.read_bytes() == text for path, text in changed.items())
+    invoke(qq, case, "check", entry.name)
+    assert invoke(qq, case, "run", "-t", "interp", entry.name) == "3\n"
+
+    if os.name != "posix":
+        return
+    blocked = root / "rollback"
+    blocked.mkdir(mode=0o777)
+    blocked.chmod(0o777)
+    (blocked / "cache").mkdir(mode=0o777)
+    (blocked / "cache").chmod(0o777)
+    helper, entry = blocked / "helper.qq", blocked / "main.qq"
+    before = {
+        helper: b"old(x uint) uint:x+1\n",
+        entry: b"import helper.*\nmain() uses io:print_u(old(2))\n",
+    }
+    for path, text in before.items():
+        path.write_bytes(text)
+    helper.chmod(0o666)
+    entry.chmod(0o444)
+    user = None
+    if os.name == "posix" and os.geteuid() == 0:
+        import pwd
+        user = pwd.getpwnam("nobody").pw_uid
+    result = report(qq, blocked, "rename", helper.name, "1", "renamed", "--write",
+                    code=1, user=user)
+    assert not result["ok"] and "write failed" in result["err"], result
+    assert Path(result["file"]) == entry.resolve() and result["rollback_failed"] == [], result
+    assert all(path.read_bytes() == text for path, text in before.items())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -886,3 +1084,8 @@ if __name__ == "__main__":
                                                 "documentSymbol": symbols}})
     run(qq, version, {**actions, **changes}, quickfix=True)
     run(qq, version, n=args.n if args.bench else 0)
+    with tempfile.TemporaryDirectory(prefix="qq-refactor-") as temp:
+        root = Path(temp)
+        check_extraction(qq, root)
+        check_rename_and_rollback(qq, root)
+    print("CLI semantic refactoring checks passed")

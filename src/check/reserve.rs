@@ -125,7 +125,7 @@ impl Checker<'_> {
         &self, ctx: (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, arg: ExprId, out: &mut FxSet<VarId>,
     ) {
         let (arena, sum, st) = ctx;
-        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) || !self.is_ty(arg, |t| matches!(t, Ty::Ptr { .. })) { return; }
+        if !self.is_escape_expr_ty(id) || !self.is_ty(arg, |t| matches!(t, Ty::Ptr { .. })) { return; }
         if !sc.reserving && self.vec_buf_elem(self.expr_ty[arg.0 as usize]).is_none() { return; }
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&arg) && let Some(v) = sc.lookup(n) {
             // Rebinding a local pointer does not change the address it already returned.

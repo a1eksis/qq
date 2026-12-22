@@ -192,6 +192,28 @@ main():
     assert run("fmt", entry, cwd=tmp) == canon
 
 
+def check_refactor(run, tmp):
+    case = tmp / "refactor"
+    case.mkdir()
+    source = case / "main.qq"
+    original = 'main() uses io { a=3; b=4; print_u((b+a)*2) }\n'
+    source.write_text(original)
+    run("check", source.name, cwd=case)
+    start = len(original[:original.index("b+a")].encode())
+    end = start + len("b+a")
+    args = ("extract", source.name, str(start), str(end), "calc", "--json")
+    preview = json.loads(run("refactor", *args, cwd=case))
+    assert preview["ok"] and not preview["written"] and len(preview["edits"]) == 2
+    assert source.read_text() == original
+    failed = json.loads(run("refactor", "extract", source.name, str(start),
+                            str(end + 1), "calc", "--json", cwd=case, code=1))
+    assert not failed["ok"] and failed["err"] and source.read_text() == original
+    written = json.loads(run("refactor", *args, "--write", cwd=case))
+    assert written["ok"] and written["written"] and written["edits"] == preview["edits"]
+    run("check", source.name, cwd=case)
+    assert run("run", "-t", "interp", source.name, cwd=case) == "14\n"
+
+
 def check_init(run, tmp):
     base = tmp / "init_json"
     base.mkdir()
@@ -251,6 +273,7 @@ def check(qq, tmp):
         return r.stdout
 
     check_init(run, tmp)
+    check_refactor(run, tmp)
     check_impact(run, tmp)
     # Escapes require decoded storage. Replace multiple pool chunks, drop the import and recover.
     src = 'import lib\nmain(): assert(lib.leaf("a\\n".len)=="a\\n!".len)\n'

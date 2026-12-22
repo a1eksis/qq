@@ -349,7 +349,7 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
             )
 
     validate_py = ROOT / "bench" / "validate_bins.py"
-    if validate_py.is_file() and shutil.which("objdump") and shutil.which("file"):
+    if validate_py.is_file() and (shutil.which("llvm-objdump") or shutil.which("objdump")) and shutil.which("file"):
         vcmd = [sys.executable, str(validate_py)]
         for p in pe_bins:
             vcmd.extend(["--pe-x64", str(p)])

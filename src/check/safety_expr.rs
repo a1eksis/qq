@@ -453,10 +453,10 @@ impl Checker<'_> {
             }
             if let Some((rv_e, rvid, can_st, _, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
                 if ae { self.taint_escape_arg(arena, rv_e, span, sum, sc, st); }
+                self.check_temporary_view(arena, args[ai].value, sum, sc);
                 let own = sum.stored_owners(func, 0, pi + 1, &arg_owns[ai]);
-                if self.is_wrapper_recv(rv_e) {
-                    self.retain_wrapper(arena, rv_e, &own, sum, sc, st);
-                } else {
+                if self.is_wrapper_recv(rv_e) { self.retain_wrapper(arena, rv_e, &own, sum, sc, st); }
+                else {
                     let through = self.store_pointees(arena, rv_e, rvid, sum, sc, st);
                     self.retain_through(arena, id, (rv_e, rvid, &through), (args[ai].value, &own, None), sum, sc, st);
                 }

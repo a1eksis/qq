@@ -1,0 +1,92 @@
+/// Checked refactoring previews and explicit source writes.
+import ast.*
+
+const USAGE="usage: qq refactor rename <file> <byte-offset> <name> | extract <file> <start> <end> <name> [--dry-run|--write] [--json]"
+
+_error(message str,as_json bool,status int=1) int uses io alloc:
+ out=Buf{}
+ if as_json:
+  out.push("{\"ok\":false,\"err\":");json.push_str(&out,message);out.push_byte('}')
+  io.println(out.as_str())
+ else:
+  io.eprint("qq refactor: ");io.eprintln(message)
+ status
+
+_write_error(edits const []load.Edit,res const *autofix.PublishRes,as_json bool) int uses io alloc mem:
+ out=Buf{}
+ if as_json:
+  out.push("{\"ok\":false,\"err\":\"source write failed\",\"file\":")
+  json.push_str(&out,edits[res.failed].path.as_str());out.push(",\"rollback_failed\":[")
+  for j..res.rollback_failed.len:
+   if j>0: out.push_byte(',')
+   json.push_str(&out,edits[res.rollback_failed[j]].path.as_str())
+  out.push("]}");io.println(out.as_str())
+ else:
+  out.push("qq refactor: source write failed for ");json.push_str(&out,edits[res.failed].path.as_str())
+  io.eprintln(out.as_str())
+  for i in res.rollback_failed:
+   out.clear();out.push("qq refactor: rollback failed for ");json.push_str(&out,edits[i].path.as_str())
+   io.eprintln(out.as_str())
+ 1
+
+_report(plan const *refactor.Plan,as_json,written bool) uses io alloc mem:
+ out=Buf{}
+ if as_json:
+  out.push("{\"ok\":true,\"written\":");out.push(if written: "true" else: "false")
+  out.push(",\"edits\":");plan.preview(&out);out.push_byte('}')
+ else:
+  for i..plan.files.len:
+   f=&plan.files[i]
+   for j..f.marks.len:
+    m=f.marks[j]
+    json.push_str(&out,f.path.as_str());out.push(f" [{m.start},{m.end}) ")
+    json.push_str(&out,plan.text(i,j));out.push_byte('\n')
+  out.push(if written: "Changes written." else: "Preview only. Use --write to apply.")
+ io.println(out.as_str())
+
+_execute(file str,at,end uint,name str,extract,as_json,write bool) int uses io alloc mem:
+ if fs.path_kind(file)!=fs.PK_FILE: return _error("source must be a regular local file",as_json)
+ sp=pool.pool_new()
+ path=pkg_cache.canon(&sp,file)
+ if path.len==0: return _error("cannot resolve the source path",as_json)
+ budget=load_overlay.editor_budget()
+ text=load_overlay.read(path,[],[],NO,&budget) !_ {return _error("source is unreadable or exceeds the editor analysis limit",as_json)}
+ defer pkg_cache.free_str(text)
+ if at>=text.len: return _error("byte offset is outside the source",as_json)
+ ctx=ctx_new()
+ win=source_path.on_windows()
+ uri=Buf{}
+ if !lsp_uri.encode(path,&uri,win): return _error("cannot encode the source path",as_json)
+ docs=lsp.Docs{idx=map.str_new() current=NO =win sm=tys.sema_new(&ctx) plan=query_cache.new(false)}
+ docs.entries.push(lsp_workspace.document(uri.as_str(),text,NO,win))
+ if !docs.checked(0):
+  autofix.render_check(docs.sm.ctx,false,as_json,true,0,0,false,"","")
+  return 1
+ plan=refactor.Plan{}
+ ok=if extract: refactor_extract.build(&docs,at,end,name,&plan) else: lsp_rename.build_plan(&docs,at,name,&plan)
+ if !ok: return _error(plan.problem,as_json)
+ if write:
+  edits=vec.new<load.Edit>()
+  plan.staged(&edits)
+  res=autofix.publish_result(edits.as_slice())
+  if res.failed!=edits.len: return _write_error(edits.as_slice(),&res,as_json)
+ _report(&plan,as_json,write)
+ 0
+
+run(st,n uint) int uses io alloc mem:
+ args=vec.new<str>()
+ as_json=false;write=false;dry=false;flags=true
+ for i in st..n:
+  a=os.argv(i)
+  if flags&&a=="--": flags=false
+  elif flags&&a=="--json": as_json=true
+  elif flags&&a=="--write": write=true
+  elif flags&&a=="--dry-run": dry=true
+  elif flags&&str.starts_with(a,"-"): return cli_aux.check_usage(st,n,USAGE)
+  else: args.push(a)
+ if args.len==0||write&&dry: return cli_aux.check_usage(st,n,USAGE)
+ extract=args[0]=="extract"
+ if args[0]!="rename"&&!extract||args.len!=(if extract: 5 else: 4): return cli_aux.check_usage(st,n,USAGE)
+ at=str.parse_u64(args[2]) !_ {return _error("expected an unsigned UTF-8 byte offset",as_json,2)}
+ end=if extract: str.parse_u64(args[3]) !_ {return _error("expected an unsigned UTF-8 byte offset",as_json,2)} else: at
+ _execute(args[1],at,end,args[if extract: 4 else: 3],extract,as_json,write)

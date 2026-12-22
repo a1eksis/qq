@@ -1,0 +1,289 @@
+/// flexjq: Fast jq-compatible JSON query, transform, parallel NDJSON, and safe template engine.
+/// Zero `trust`, zero `uses mem`.
+
+import std/fs
+import std/io
+import std/os
+import std/par
+import std/str
+import std/template as tmpl
+import std/vec
+import expr
+import eval
+import val
+
+const _HELP="flexjq 0.1.0\nFast jq-compatible JSON query, parallel NDJSON, and template engine\n\nUsage: flexjq [options] <QUERY> [FILE ...]\n\nOptions:\n  -c, --compact-output       Compact single-line JSON output\n  -r, --raw-output           Output raw strings without JSON quotes\n  -s, --slurp                Read all JSON inputs into a single array\n  -n, --null-input           Run query once with null input\n  -e, --exit-status          Exit 1 if last output is false/null, 4 if empty\n      --ndjson               Process newline-delimited JSON line by line\n      --par <N>              Process NDJSON in parallel across N workers\n      --template <FILE>      Render outputs with a std/template text template\n      --html-template <FILE> Render outputs with a fail-closed HTML5 template\n      --demo                 Run built-in pipeline, SHA-256, and HTML demo\n  -h, --help                 Show help\n  -V, --version              Show version\n"
+
+struct _Cli:
+ show_help,show_version,demo bool
+ compact,raw_out,slurp,null_in,exit_status,ndjson bool
+ par_workers uint
+ tmpl_path,html_tmpl_path,query str
+ files vec.Vec<str>
+
+struct _ChunkJob:
+ query,chunk str.Buf
+ compact,raw_out bool
+
+struct _ChunkRes:
+ out,err str.Buf
+ ok,last_truthy bool
+ count uint
+
+_parse_cli() _Cli!bad_cli uses io alloc:
+ c=_Cli{files=vec.new<str>()}
+ i uint=1
+ has_query=false
+ rest_pos=false
+ while os.arg_at(i) as a:
+  if rest_pos:
+   if !has_query {c.query=a;has_query=true} else: c.files.push(a)
+   i++;continue
+  if a=="--" {rest_pos=true;i++;continue}
+  if a=="-h"||a=="--help" {c.show_help=true;return c}
+  if a=="-V"||a=="--version" {c.show_version=true;return c}
+  if a=="--demo" {c.demo=true;return c}
+  if a=="-c"||a=="--compact-output" {c.compact=true;i++;continue}
+  if a=="-r"||a=="--raw-output" {c.raw_out=true;i++;continue}
+  if a=="-s"||a=="--slurp" {c.slurp=true;i++;continue}
+  if a=="-n"||a=="--null-input" {c.null_in=true;i++;continue}
+  if a=="-e"||a=="--exit-status" {c.exit_status=true;i++;continue}
+  if a=="--ndjson" {c.ndjson=true;i++;continue}
+  if a=="-cr"||a=="-rc" {c.compact=true;c.raw_out=true;i++;continue}
+  if a=="--par":
+   next_a=os.arg_at(i+1) else {eputs("flexjq: --par requires a worker count");fail bad_cli}
+   w=str.parse_u64(next_a) !badint {eputs("flexjq: invalid --par count");fail bad_cli}
+   if w==0||w > 64 {eputs("flexjq: --par must be between 1 and 64");fail bad_cli}
+   c.par_workers=w;c.ndjson=true;i+=2;continue
+  if a=="--template":
+   next_a=os.arg_at(i+1) else {eputs("flexjq: --template requires a file path");fail bad_cli}
+   c.tmpl_path=next_a;i+=2;continue
+  if a=="--html-template":
+   next_a=os.arg_at(i+1) else {eputs("flexjq: --html-template requires a file path");fail bad_cli}
+   c.html_tmpl_path=next_a;i+=2;continue
+  if !has_query&&a.len > 1&&a[0]=='-':
+   eputs(f"flexjq: unknown option `{a}` (run with --help)")
+   fail bad_cli
+  if !has_query {c.query=a;has_query=true} else: c.files.push(a)
+  i++
+ if !has_query {c.query="."}
+ c
+
+_emit_val(st const *val.Store,id uint,compact,raw_out bool,out *str.Buf) uses alloc:
+ if raw_out&&st.vals[id].kind==val.V_STR:
+  out.push(val.str_of(st,id))
+ elif compact:
+  val.stringify_into(st,id,out)
+ else:
+  val.pretty_into(st,id,2,out)
+ out.push_byte('\n')
+
+_emit_tmpl(st const *val.Store,id uint,t const *tmpl.Template,is_html bool,out *str.Buf,err_out *str.Buf) bool uses alloc:
+ ctx=val.to_tmpl_ctx(st,id)
+ derr=tmpl.error_new()
+ res=if is_html:
+  t.render_html(&ctx,&derr) !bad_tmpl:
+   err_out.push(f"flexjq: template error at {derr.line}:{derr.col}: {derr.reason_str()} (`{derr.snippet_str()}`)")
+   return false
+ else:
+  t.render_text(&ctx,&derr) !bad_tmpl:
+   err_out.push(f"flexjq: template error at {derr.line}:{derr.col}: {derr.reason_str()} (`{derr.snippet_str()}`)")
+   return false
+ out.push(res.as_str())
+ if res.len==0||res.as_str()[res.len - 1]!='\n': out.push_byte('\n')
+ true
+
+_par_worker(job _ChunkJob) _ChunkRes uses alloc:
+ res=_ChunkRes{out=str.buf_with_cap(job.chunk.len) err=str.buf_new() ok=true}
+ d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
+ prog=expr.compile(job.query.as_str(),&d) !bad_query:
+  res.ok=false
+  res.err.push(f"flexjq: query error at {d.span.line}:{d.span.col}: {d.msg}")
+  return res
+ st=val.store_new()
+ it=str.lines(job.chunk.as_str())
+ while it.next() as raw_line:
+  line=str.trim(raw_line)
+  if line.len==0: continue
+  st.clear()
+  doc=val.parse_json(&st,line) !bad_json:
+   res.ok=false
+   res.err.push("flexjq: invalid JSON line")
+   return res
+  vals=eval.eval(&st,&prog,doc) !eval_err:
+   res.ok=false
+   res.err.push("flexjq: evaluation error")
+   return res
+  for v in vals:
+   res.count++
+   res.last_truthy=val.truthy(&st,v)
+   _emit_val(&st,v,job.compact,job.raw_out,&res.out)
+ res
+
+_run_par_ndjson(query,raw str,compact,raw_out bool,workers uint,out *str.Buf,err_out *str.Buf,count *uint,last_truthy *bool) bool uses alloc sync panic:
+ w=if workers==0: 1 else: workers
+ if raw.len < 4096: w=1
+ futs=vec.with_cap<par.Future<_ChunkRes>>(w)
+ chunk_sz=raw.len/w
+ pos uint=0
+ for wi..w:
+  if pos >= raw.len: break
+  end=if wi+1==w: raw.len else: pos+chunk_sz
+  if end > raw.len: end=raw.len
+  while end < raw.len&&raw[end]!='\n': end++
+  if end < raw.len: end++
+  job=_ChunkJob{query=str.buf_from(query) chunk=str.buf_from(raw[pos..end]) compact=compact raw_out=raw_out}
+  fut=par.go(_par_worker,job) !thread:
+   err_out.push("flexjq: failed to spawn worker thread")
+   return false
+  futs.push(fut)
+  pos=end
+ for i..futs.len:
+  r=futs[i].join()
+  if !r.ok:
+   err_out.push(r.err.as_str())
+   return false
+  out.push(r.out.as_str())
+  if r.count > 0 {*count+=r.count;*last_truthy=r.last_truthy}
+ true
+
+_run_demo() int uses io alloc:
+ sample="{\"service\":\"edge-gw\",\"reqs\":[{\"path\":\"/health\",\"ms\":4,\"status\":200},{\"path\":\"/api/pay\",\"ms\":142,\"status\":502},{\"path\":\"/api/search\",\"ms\":26,\"status\":200},{\"path\":\"/api/checkout\",\"ms\":95,\"status\":500}]}"
+ q="{service, errors: [.reqs[] | select(.status >= 500) | {path, ms, hash: (.path | sha256)}] | sort_by(.path), avg_ms: ((.reqs | map(.ms) | add) / (.reqs | length))}"
+ st=val.store_new()
+ doc=val.parse_json(&st,sample) !bad_json: return 1
+ d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
+ prog=expr.compile(q,&d) !bad_query: return 1
+ res=eval.eval(&st,&prog,doc) !eval_err: return 1
+ out=str.buf_new()
+ _emit_val(&st,res[0],false,false,&out)
+ io.print(out.as_str())
+
+ ctx=val.to_tmpl_ctx(&st,res[0])
+ h=tmpl.render_html("<section><h2>{{ service }}</h2><ul>{% for e in errors %}<li>{{ e.path }} ({{ e.ms }}ms)</li>{% end %}</ul></section>",&ctx) !bad_tmpl: return 1
+ io.println(f"HTML report: {h.as_str()}")
+ 0
+
+_read_inputs(files const []str) str.Buf!io_read uses io alloc:
+ if files.len==0:
+  return fs.read_buf("/dev/stdin") !open|read: fail io_read
+ out=str.buf_new()
+ for p in files:
+  b=fs.read_buf(p) !open|read: fail io_read
+  out.push(b.as_str())
+  if b.len > 0&&b.as_str()[b.len - 1]!='\n': out.push_byte('\n')
+ out
+
+main() int uses io alloc sync panic:
+ c=_parse_cli() !bad_cli: return 2
+ if c.show_help {io.print(_HELP);return 0}
+ if c.show_version {io.println("flexjq 0.1.0");return 0}
+ if c.demo: return _run_demo()
+
+ d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
+ prog=expr.compile(c.query,&d) !bad_query:
+  eputs(f"flexjq: query error at {d.span.line}:{d.span.col}: {d.msg}")
+  return 3
+
+ use_tmpl=c.tmpl_path.len > 0||c.html_tmpl_path.len > 0
+ is_html=c.html_tmpl_path.len > 0
+ tsrc=str.buf_new()
+ if use_tmpl:
+  tp=if is_html: c.html_tmpl_path else: c.tmpl_path
+  tsrc=fs.read_buf(tp) !open|read:
+   eputs(f"flexjq: cannot read template `{tp}`")
+   return 2
+ derr=tmpl.error_new()
+ compiled_t=tmpl.compile(if use_tmpl: tsrc.as_str() else: "",&derr) !bad_tmpl:
+  eputs(f"flexjq: template syntax error at {derr.line}:{derr.col}: {derr.reason_str()} (`{derr.snippet_str()}`)")
+  return 3
+
+ out=str.buf_with_cap(4096)
+ count uint=0
+ last_truthy=false
+
+ if c.null_in:
+  st=val.store_new()
+  nid=st.add_null()
+  vals=eval.eval(&st,&prog,nid) !eval_err {eputs("flexjq: evaluation error");return 5}
+  for v in vals:
+   count++;last_truthy=val.truthy(&st,v)
+   if use_tmpl:
+    eb=str.buf_new()
+    if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+   else: _emit_val(&st,v,c.compact,c.raw_out,&out)
+ else:
+  raw=_read_inputs(c.files.as_slice()) !io_read {eputs("flexjq: failed to read input");return 2}
+  if c.par_workers > 0&&!c.slurp&&!use_tmpl:
+   eb=str.buf_new()
+   if !_run_par_ndjson(c.query,raw.as_str(),c.compact,c.raw_out,c.par_workers,&out,&eb,&count,&last_truthy):
+    eputs(eb.as_str());return 5
+  elif c.ndjson&&!c.slurp:
+   st=val.store_new()
+   it=str.lines(raw.as_str())
+   while it.next() as raw_line:
+    line=str.trim(raw_line)
+    if line.len==0: continue
+    st.clear()
+    doc=val.parse_json(&st,line) !bad_json {eputs("flexjq: invalid JSON input");return 4}
+    vals=eval.eval(&st,&prog,doc) !eval_err {eputs("flexjq: evaluation error");return 5}
+    for v in vals:
+     count++;last_truthy=val.truthy(&st,v)
+     if use_tmpl:
+      eb=str.buf_new()
+      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+     else: _emit_val(&st,v,c.compact,c.raw_out,&out)
+  else:
+   st=val.store_new()
+   docs=val.parse_stream(&st,raw.as_str()) !bad_json {eputs("flexjq: invalid JSON input");return 4}
+   if c.slurp:
+    arr=st.add_arr(docs.as_slice())
+    docs.clear()
+    docs.push(arr)
+   for doc in docs:
+    vals=eval.eval(&st,&prog,doc) !eval_err {eputs("flexjq: evaluation error");return 5}
+    for v in vals:
+     count++;last_truthy=val.truthy(&st,v)
+     if use_tmpl:
+      eb=str.buf_new()
+      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+     else: _emit_val(&st,v,c.compact,c.raw_out,&out)
+
+ io.print(out.as_str())
+ if c.exit_status:
+  if count==0: return 4
+  if !last_truthy: return 1
+ 0
+
+test "parallel NDJSON preserves deterministic order across workers":
+ raw=str.buf_new()
+ for i..200:
+  raw.push(f"{{\"id\":{i},\"v\":{i * 3},\"tag\":\"item-{i}\"}}\n")
+ out_par=str.buf_new()
+ err_par=str.buf_new()
+ cnt uint=0
+ lt=false
+ ok=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw.as_str(),true,false,4,&out_par,&err_par,&cnt,&lt)
+ assert(ok&&cnt==100&&lt)
+
+ out_seq=str.buf_new()
+ err_seq=str.buf_new()
+ cnt_seq uint=0
+ lt_seq=false
+ ok_seq=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw.as_str(),true,false,1,&out_seq,&err_seq,&cnt_seq,&lt_seq)
+ assert(ok_seq&&cnt_seq==100&&out_par.as_str()==out_seq.as_str())
+
+test "template bridge renders safe HTML and rejects unsafe HTML contexts with diagnostics":
+ st=val.store_new()
+ doc=val.parse_json(&st,"{\"name\":\"<b>Alice</b>\",\"url\":\"javascript:alert(1)\"}")?
+ ok_t=tmpl.compile("<p>{{ name }}</p>")?
+ out=str.buf_new()
+ eb=str.buf_new()
+ assert(_emit_tmpl(&st,doc,&ok_t,true,&out,&eb))
+ assert(out.as_str()=="<p>&lt;b&gt;Alice&lt;/b&gt;</p>\n")
+
+ bad_t=tmpl.compile("<a href=\"{{ url }}\">click</a>")?
+ out2=str.buf_new()
+ eb2=str.buf_new()
+ assert(!_emit_tmpl(&st,doc,&bad_t,true,&out2,&eb2))
+ assert(str.contains(eb2.as_str(),"1:10")&&str.contains(eb2.as_str(),"href"))

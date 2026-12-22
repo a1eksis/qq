@@ -1,0 +1,348 @@
+/// Built-in jq operators and value functions (collections, strings, math, regex, SHA-256).
+/// Zero `trust`, zero `uses mem`.
+
+import std/crypto
+import std/json_ext
+import std/math
+import std/regex
+import std/str
+import std/vec
+import expr
+import val
+
+_merge_obj(st *val.Store,a,b uint,deep bool) uint uses alloc:
+ va=st.vals[a]
+ vb=st.vals[b]
+ out=vec.with_cap<val.Pair>(va.b+vb.b)
+ for i..va.b:
+  pa=st.pairs[va.a+i]
+  ka=str.buf_from(val.pair_key(st,pa))
+  if bv=val.obj_get(st,b,ka.as_str()):
+   nv=if deep&&st.vals[pa.val].kind==val.V_OBJ&&st.vals[bv].kind==val.V_OBJ: _merge_obj(st,pa.val,bv,true) else: bv
+   out.push(val.Pair{k_off=pa.k_off k_len=pa.k_len val=nv})
+  else:
+   out.push(pa)
+ for i..vb.b:
+  pb=st.pairs[vb.a+i]
+  kb=val.pair_key(st,pb)
+  if val.obj_get(st,a,kb)==none: out.push(pb)
+ st.add_obj(out.as_slice())
+
+_repeat_str(st *val.Store,sid uint,n f64) uint uses alloc:
+ if n <=0.0||!math.is_finite(n): return st.add_null()
+ cnt=math.trunc(n) as uint
+ if cnt > 100000: return st.add_null()
+ rep=str.repeat(val.str_of(st,sid),cnt)
+ st.add_str(rep.as_str())
+
+_split_str(st *val.Store,sid,sepid uint) uint uses alloc:
+ s=str.buf_from(val.str_of(st,sid))
+ sep=str.buf_from(val.str_of(st,sepid))
+ elems=vec.new<uint>()
+ if sep.len==0:
+  for i..s.len: elems.push(st.add_str(s.as_str()[i..i+1]))
+ else:
+  it=str.split(s.as_str(),sep.as_str())
+  while it.next() as part: elems.push(st.add_str(part))
+ st.add_arr(elems.as_slice())
+
+/// Evaluate a binary jq operator on arena value IDs `a` and `b`.
+eval_binop(st *val.Store,op byte,a,b uint) uint!eval_err uses alloc:
+ if op==expr.OP_EQ: return st.add_bool(val.eq(st,a,b))
+ if op==expr.OP_NE: return st.add_bool(!val.eq(st,a,b))
+ if op==expr.OP_LT: return st.add_bool(val.cmp(st,a,b) < 0)
+ if op==expr.OP_LE: return st.add_bool(val.cmp(st,a,b) <=0)
+ if op==expr.OP_GT: return st.add_bool(val.cmp(st,a,b) > 0)
+ if op==expr.OP_GE: return st.add_bool(val.cmp(st,a,b)>=0)
+ va=st.vals[a]
+ vb=st.vals[b]
+ if op==expr.OP_ADD:
+  if va.kind==val.V_NULL: return b
+  if vb.kind==val.V_NULL: return a
+  if va.kind==val.V_NUM&&vb.kind==val.V_NUM: return st.add_num(va.fval+vb.fval)
+  if va.kind==val.V_STR&&vb.kind==val.V_STR:
+   buf=str.buf_with_cap(va.b+vb.b)
+   buf.push(val.str_of(st,a))
+   buf.push(val.str_of(st,b))
+   return st.add_str(buf.as_str())
+  if va.kind==val.V_ARR&&vb.kind==val.V_ARR:
+   elems=vec.with_cap<uint>(va.b+vb.b)
+   for i..va.b: elems.push(st.kids[va.a+i])
+   for i..vb.b: elems.push(st.kids[vb.a+i])
+   return st.add_arr(elems.as_slice())
+  if va.kind==val.V_OBJ&&vb.kind==val.V_OBJ: return _merge_obj(st,a,b,false)
+  fail eval_err
+ if op==expr.OP_SUB:
+  if va.kind==val.V_NUM&&vb.kind==val.V_NUM: return st.add_num(va.fval - vb.fval)
+  if va.kind==val.V_ARR&&vb.kind==val.V_ARR:
+   elems=vec.new<uint>()
+   for i..va.b:
+    ea=st.kids[va.a+i]
+    drop=false
+    for j..vb.b:
+     if val.eq(st,ea,st.kids[vb.a+j]) {drop=true;break}
+    if !drop: elems.push(ea)
+   return st.add_arr(elems.as_slice())
+  fail eval_err
+ if op==expr.OP_MUL:
+  if va.kind==val.V_NUM&&vb.kind==val.V_NUM: return st.add_num(va.fval * vb.fval)
+  if va.kind==val.V_STR&&vb.kind==val.V_NUM: return _repeat_str(st,a,vb.fval)
+  if va.kind==val.V_NUM&&vb.kind==val.V_STR: return _repeat_str(st,b,va.fval)
+  if va.kind==val.V_OBJ&&vb.kind==val.V_OBJ: return _merge_obj(st,a,b,true)
+  fail eval_err
+ if op==expr.OP_DIV:
+  if va.kind==val.V_NUM&&vb.kind==val.V_NUM:
+   if vb.fval==0.0: fail eval_err
+   return st.add_num(va.fval/vb.fval)
+  if va.kind==val.V_STR&&vb.kind==val.V_STR: return _split_str(st,a,b)
+  fail eval_err
+ if op==expr.OP_MOD:
+  if va.kind==val.V_NUM&&vb.kind==val.V_NUM:
+   bi=math.trunc(vb.fval) as int
+   if bi==0: fail eval_err
+   ai=math.trunc(va.fval) as int
+   return st.add_num((ai%bi) as f64)
+  fail eval_err
+ fail eval_err
+
+_flatten_into(st const *val.Store,id uint,out *vec.Vec<uint>) uses alloc:
+ v=st.vals[id]
+ if v.kind==val.V_ARR:
+  for i..v.b: _flatten_into(st,st.kids[v.a+i],out)
+ else: out.push(id)
+
+_keys_of(st *val.Store,cur uint,sorted bool) uint!eval_err uses alloc:
+ v=st.vals[cur]
+ if v.kind==val.V_OBJ:
+  ks=vec.with_cap<str.Buf>(v.b)
+  for i..v.b: ks.push(str.buf_from(val.pair_key(st,st.pairs[v.a+i])))
+  if sorted: ks.sort_by(|a,b|str.cmp(a.as_str(),b.as_str()))
+  elems=vec.with_cap<uint>(ks.len)
+  for i..ks.len: elems.push(st.add_str(ks[i].as_str()))
+  return st.add_arr(elems.as_slice())
+ if v.kind==val.V_ARR:
+  elems=vec.with_cap<uint>(v.b)
+  for i..v.b: elems.push(st.add_num(i as f64))
+  return st.add_arr(elems.as_slice())
+ fail eval_err
+
+_to_entries(st *val.Store,cur uint) uint!eval_err uses alloc:
+ v=st.vals[cur]
+ if v.kind!=val.V_OBJ: fail eval_err
+ kk_o,kk_l=st.intern_key("key")
+ vk_o,vk_l=st.intern_key("value")
+ elems=vec.with_cap<uint>(v.b)
+ for i..v.b:
+  p=st.pairs[v.a+i]
+  ks=str.buf_from(val.pair_key(st,p))
+  kid=st.add_str(ks.as_str())
+  ps=[val.Pair{k_off=kk_o k_len=kk_l val=kid},val.Pair{k_off=vk_o k_len=vk_l val=p.val}]
+  elems.push(st.add_obj(ps[..]))
+ st.add_arr(elems.as_slice())
+
+_from_entries(st *val.Store,cur uint) uint!eval_err uses alloc:
+ v=st.vals[cur]
+ if v.kind!=val.V_ARR: fail eval_err
+ pairs=vec.with_cap<val.Pair>(v.b)
+ for i..v.b:
+  eid=st.kids[v.a+i]
+  if st.vals[eid].kind!=val.V_OBJ: fail eval_err
+  kv=val.obj_get(st,eid,"key") ??(val.obj_get(st,eid,"name") ??(val.obj_get(st,eid,"k") else eval_err))
+  if st.vals[kv].kind!=val.V_STR: fail eval_err
+  vv=val.obj_get(st,eid,"value") ??(val.obj_get(st,eid,"v") ??st.add_null())
+  ks=str.buf_from(val.str_of(st,kv))
+  ko,kl=st.intern_key(ks.as_str())
+  pairs.push(val.Pair{k_off=ko k_len=kl val=vv})
+ st.add_obj(pairs.as_slice())
+
+/// Evaluate 0-argument jq builtins.
+unary_builtin(st *val.Store,name str,cur uint) uint!eval_err uses alloc:
+ v=st.vals[cur]
+ if name=="not": return st.add_bool(!val.truthy(st,cur))
+ if name=="type": return st.add_str(val.type_name(st,cur))
+ if name=="length":
+  match v.kind:
+   0: return st.add_num(0.0)
+   2: return st.add_num(math.abs_f(v.fval))
+   3: return st.add_num(v.b as f64)
+   4: return st.add_num(v.b as f64)
+   5: return st.add_num(v.b as f64)
+   _: fail eval_err
+ if name=="keys": return _keys_of(st,cur,true)?
+ if name=="keys_unsorted": return _keys_of(st,cur,false)?
+ if name=="values":
+  if v.kind==val.V_OBJ:
+   elems=vec.with_cap<uint>(v.b)
+   for i..v.b: elems.push(st.pairs[v.a+i].val)
+   return st.add_arr(elems.as_slice())
+  if v.kind==val.V_ARR: return cur
+  fail eval_err
+ if name=="to_entries": return _to_entries(st,cur)?
+ if name=="from_entries": return _from_entries(st,cur)?
+ if name=="reverse":
+  if v.kind==val.V_ARR:
+   elems=vec.with_cap<uint>(v.b)
+   i=v.b
+   while i > 0 {i--;elems.push(st.kids[v.a+i])}
+   return st.add_arr(elems.as_slice())
+  if v.kind==val.V_STR:
+   s=str.buf_from(val.str_of(st,cur))
+   out=str.buf_with_cap(s.len)
+   i=s.len
+   while i > 0 {i--;out.push_byte(s.as_str()[i])}
+   return st.add_str(out.as_str())
+  fail eval_err
+ if name=="flatten":
+  if v.kind!=val.V_ARR: fail eval_err
+  elems=vec.new<uint>()
+  _flatten_into(st,cur,&elems)
+  return st.add_arr(elems.as_slice())
+ if name=="add":
+  if v.kind!=val.V_ARR: fail eval_err
+  if v.b==0: return st.add_null()
+  acc=st.kids[v.a]
+  for i in 1..v.b: acc=eval_binop(st,expr.OP_ADD,acc,st.kids[v.a+i])?
+  return acc
+ if name=="first":
+  if v.kind!=val.V_ARR: fail eval_err
+  return if v.b==0: st.add_null() else: st.kids[v.a]
+ if name=="last":
+  if v.kind!=val.V_ARR: fail eval_err
+  return if v.b==0: st.add_null() else: st.kids[v.a+v.b - 1]
+ if name=="min"||name=="max":
+  if v.kind!=val.V_ARR: fail eval_err
+  if v.b==0: return st.add_null()
+  best=st.kids[v.a]
+  want_gt=name=="max"
+  for i in 1..v.b:
+   cand=st.kids[v.a+i]
+   c=val.cmp(st,cand,best)
+   if (want_gt&&c > 0)||(!want_gt&&c < 0): best=cand
+  return best
+ if name=="sort"||name=="unique":
+  if v.kind!=val.V_ARR: fail eval_err
+  si=vec.with_cap<val.SortItem>(v.b)
+  for i..v.b:
+   eid=st.kids[v.a+i]
+   si.push(val.make_sort_item(st,eid,eid))
+  val.sort_items(st,&si)
+  elems=vec.with_cap<uint>(si.len)
+  for i..si.len:
+   if name=="unique"&&elems.len > 0&&val.eq(st,elems[elems.len - 1],si[i].item): continue
+   elems.push(si[i].item)
+  return st.add_arr(elems.as_slice())
+ if name=="tostring":
+  out=str.buf_new()
+  val.to_display(st,cur,&out)
+  return st.add_str(out.as_str())
+ if name=="tonumber":
+  if v.kind==val.V_NUM: return cur
+  if v.kind==val.V_STR:
+   n=json_ext.parse_f64_str(val.str_of(st,cur)) else eval_err
+   return st.add_num(n)
+  fail eval_err
+ if name=="ascii_downcase":
+  if v.kind!=val.V_STR: fail eval_err
+  lo=str.to_lower(val.str_of(st,cur))
+  return st.add_str(lo.as_str())
+ if name=="ascii_upcase":
+  if v.kind!=val.V_STR: fail eval_err
+  up=str.to_upper(val.str_of(st,cur))
+  return st.add_str(up.as_str())
+ if name=="sha256":
+  raw=str.buf_new()
+  val.to_display(st,cur,&raw)
+  hex=crypto.sha256_hex_buf(raw.as_str())
+  return st.add_str(hex.as_str())
+ if name=="floor":
+  if v.kind!=val.V_NUM: fail eval_err
+  return st.add_num(math.floor(v.fval))
+ if name=="ceil":
+  if v.kind!=val.V_NUM: fail eval_err
+  return st.add_num(math.ceil(v.fval))
+ if name=="round":
+  if v.kind!=val.V_NUM: fail eval_err
+  return st.add_num(math.round(v.fval))
+ if name=="fabs":
+  if v.kind!=val.V_NUM: fail eval_err
+  return st.add_num(math.abs_f(v.fval))
+ fail eval_err
+
+/// Evaluate 1-argument value builtins.
+arg1_builtin(st *val.Store,name str,cur,arg uint) uint!eval_err uses alloc:
+ vc=st.vals[cur]
+ va=st.vals[arg]
+ if name=="has":
+  if vc.kind==val.V_OBJ&&va.kind==val.V_STR:
+   return st.add_bool(val.obj_get(st,cur,val.str_of(st,arg))!=none)
+  if vc.kind==val.V_ARR&&va.kind==val.V_NUM:
+   idx=math.trunc(va.fval) as int
+   return st.add_bool(idx>=0&&(idx as uint) < vc.b)
+  fail eval_err
+ if name=="contains": return st.add_bool(val.contains_val(st,cur,arg))
+ if name=="split":
+  if vc.kind!=val.V_STR||va.kind!=val.V_STR: fail eval_err
+  return _split_str(st,cur,arg)
+ if name=="join":
+  if vc.kind!=val.V_ARR||va.kind!=val.V_STR: fail eval_err
+  sep=str.buf_from(val.str_of(st,arg))
+  out=str.buf_new()
+  for i..vc.b:
+   if i > 0: out.push(sep.as_str())
+   eid=st.kids[vc.a+i]
+   if st.vals[eid].kind!=val.V_NULL: val.to_display(st,eid,&out)
+  return st.add_str(out.as_str())
+ if name=="startswith"||name=="endswith":
+  if vc.kind!=val.V_STR||va.kind!=val.V_STR: fail eval_err
+  ok=if name=="startswith": str.starts_with(val.str_of(st,cur),val.str_of(st,arg)) else: str.ends_with(val.str_of(st,cur),val.str_of(st,arg))
+  return st.add_bool(ok)
+ if name=="ltrimstr"||name=="rtrimstr":
+  if vc.kind!=val.V_STR||va.kind!=val.V_STR: fail eval_err
+  s=str.buf_from(val.str_of(st,cur))
+  a=str.buf_from(val.str_of(st,arg))
+  res=if name=="ltrimstr": str.strip_prefix(s.as_str(),a.as_str()) else: str.strip_suffix(s.as_str(),a.as_str())
+  return st.add_str(res)
+ fail eval_err
+
+/// Evaluate regex builtins (`test`, `match`, `sub`, `gsub`) using a compiled `std/regex.Regex`.
+regex_builtin(st *val.Store,re const *regex.Regex,name str,cur uint,rep str) ?uint!eval_err uses alloc:
+ if st.vals[cur].kind!=val.V_STR: fail eval_err
+ s=str.buf_from(val.str_of(st,cur))
+ if name=="test": return st.add_bool(re.is_match(s.as_str()))
+ if name=="match":
+  if m=re.find(s.as_str()):
+   ok_o,ok_l=st.intern_key("offset")
+   lk_o,lk_l=st.intern_key("length")
+   sk_o,sk_l=st.intern_key("string")
+   ov=st.add_num(m.start as f64)
+   lv=st.add_num((m.end - m.start) as f64)
+   sv=st.add_str(s.as_str()[m.start..m.end])
+   ps=[val.Pair{k_off=ok_o k_len=ok_l val=ov},val.Pair{k_off=lk_o k_len=lk_l val=lv},val.Pair{k_off=sk_o k_len=sk_l val=sv}]
+   return st.add_obj(ps[..])
+  return none
+ if name=="sub":
+  r=re.replace(s.as_str(),rep)
+  return st.add_str(r.as_str())
+ if name=="gsub":
+  r=re.replace_all(s.as_str(),rep)
+  return st.add_str(r.as_str())
+ fail eval_err
+
+test "builtins cover arithmetic, collections, strings, math, and regex":
+ st=val.store_new()
+ obj=val.parse_json(&st,"{\"b\":2,\"a\":1}")?
+ ks=unary_builtin(&st,"keys",obj)?
+ out=str.buf_new()
+ val.stringify_into(&st,ks,&out)
+ assert(out.as_str()=="[\"a\",\"b\"]")
+ ents=unary_builtin(&st,"to_entries",obj)?
+ back=unary_builtin(&st,"from_entries",ents)?
+ assert(val.eq(&st,obj,back))
+ arr=val.parse_json(&st,"[3,1,2,1]")?
+ uniq=unary_builtin(&st,"unique",arr)?
+ out.clear();val.stringify_into(&st,uniq,&out)
+ assert(out.as_str()=="[1,2,3]")
+ s=st.add_str("hello-world")
+ re=regex.compile("-[a-z]+")?
+ sub_v=regex_builtin(&st,&re,"sub",s,"!")?
+ assert(sub_v!=none&&val.str_of(&st,sub_v ?? 0)=="hello!")

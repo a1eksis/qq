@@ -1,0 +1,453 @@
+/// jq-compatible query lexer, precedence-climbing parser, and flat arena AST.
+/// Zero `trust`, zero `uses mem`.
+
+import std/json
+import std/json_ext
+import std/regex
+import std/str
+import std/vec
+
+const NONE_NODE uint=0xFFFFFFFF
+
+const NK_IDENT byte=0
+const NK_NULL byte=1
+const NK_BOOL byte=2
+const NK_NUM byte=3
+const NK_STR byte=4
+const NK_FIELD byte=5
+const NK_INDEX byte=6
+const NK_SLICE byte=7
+const NK_ITER byte=8
+const NK_PIPE byte=9
+const NK_COMMA byte=10
+const NK_ARR byte=11
+const NK_OBJ byte=12
+const NK_UNOP byte=13
+const NK_BINOP byte=14
+const NK_COND byte=15
+const NK_CALL byte=16
+
+const UN_NEG byte=1
+const UN_NOT byte=2
+
+const OP_ALT byte=1
+const OP_OR byte=2
+const OP_AND byte=3
+const OP_EQ byte=4
+const OP_NE byte=5
+const OP_LT byte=6
+const OP_LE byte=7
+const OP_GT byte=8
+const OP_GE byte=9
+const OP_ADD byte=10
+const OP_SUB byte=11
+const OP_MUL byte=12
+const OP_DIV byte=13
+const OP_MOD byte=14
+const OP_COUNT uint=14
+
+/// Compile-time arithmetic array-length expression for Pratt operator precedence.
+const BIN_PREC byte[OP_COUNT+1]=[0,1,2,3,4,4,4,4,4,4,5,5,6,6,6]
+
+const TK_EOF byte=0
+const TK_DOT byte=1
+const TK_PIPE byte=2
+const TK_COMMA byte=3
+const TK_SEMI byte=4
+const TK_COLON byte=5
+const TK_QUEST byte=6
+const TK_LBRACK byte=7
+const TK_RBRACK byte=8
+const TK_LBRACE byte=9
+const TK_RBRACE byte=10
+const TK_LPAREN byte=11
+const TK_RPAREN byte=12
+const TK_IDENT byte=13
+const TK_NUM byte=14
+const TK_STR byte=15
+const TK_OP byte=16
+
+/// Source position compared with structural `==` / `!=`.
+struct Span: line,col uint
+
+/// Structured parse diagnostic with exact line and column.
+struct ParseDiag: span Span,msg str
+
+struct Tok: kind byte,op byte,start,end uint,span Span
+struct Node: kind byte,op byte,opt bool,fval f64,a,b,c uint,sidx,ridx uint
+struct Program: nodes vec.Vec<Node>,kids vec.Vec<uint>,strs vec.Vec<str.Buf>,regexes vec.Vec<regex.Regex>,root uint
+
+Program.add_node(n Node) uint uses alloc { id=nodes.len; nodes.push(n); id }
+Program.add_str(s str) uint uses alloc { id=strs.len; strs.push(str.buf_from(s)); id }
+Program.add_str_buf(b str.Buf) uint uses alloc { id=strs.len; strs.push(b); id }
+
+struct _Lexer: src str,pos,line,col uint
+
+_is_id_start(c byte) bool: str.is_alpha(c)||c=='_'
+_is_id_cont(c byte) bool: str.is_alnum(c)||c=='_'
+
+_Lexer.peek() byte:
+ if pos >= src.len: 0 else: src[pos]
+
+_Lexer.adv() byte:
+ c=src[pos]
+ pos++
+ if c=='\n' {line++;col=1} else: col++
+ c
+
+_Lexer.skip_ws():
+ while pos < src.len:
+  c=src[pos]
+  if c==' '||c=='\t'||c=='\r'||c=='\n': _=adv()
+  elif c=='#':
+   while pos < src.len&&src[pos]!='\n': _=adv()
+  else: break
+
+_Lexer.next_tok() Tok!bad_query:
+ skip_ws()
+ sp=Span{line=line col=col}
+ if pos >= src.len: return Tok{kind=TK_EOF start=pos end=pos span=sp}
+ st=pos
+ c=adv()
+ if c=='.': return Tok{kind=TK_DOT start=st end=pos span=sp}
+ if c=='|': return Tok{kind=TK_PIPE start=st end=pos span=sp}
+ if c==',': return Tok{kind=TK_COMMA start=st end=pos span=sp}
+ if c==';': return Tok{kind=TK_SEMI start=st end=pos span=sp}
+ if c==':': return Tok{kind=TK_COLON start=st end=pos span=sp}
+ if c=='?': return Tok{kind=TK_QUEST start=st end=pos span=sp}
+ if c=='[': return Tok{kind=TK_LBRACK start=st end=pos span=sp}
+ if c==']': return Tok{kind=TK_RBRACK start=st end=pos span=sp}
+ if c=='{': return Tok{kind=TK_LBRACE start=st end=pos span=sp}
+ if c=='}': return Tok{kind=TK_RBRACE start=st end=pos span=sp}
+ if c=='(': return Tok{kind=TK_LPAREN start=st end=pos span=sp}
+ if c==')': return Tok{kind=TK_RPAREN start=st end=pos span=sp}
+ if c=='+': return Tok{kind=TK_OP op=OP_ADD start=st end=pos span=sp}
+ if c=='-': return Tok{kind=TK_OP op=OP_SUB start=st end=pos span=sp}
+ if c=='*': return Tok{kind=TK_OP op=OP_MUL start=st end=pos span=sp}
+ if c=='%': return Tok{kind=TK_OP op=OP_MOD start=st end=pos span=sp}
+ if c=='/':
+  if peek()=='/' {_=adv();return Tok{kind=TK_OP op=OP_ALT start=st end=pos span=sp}}
+  return Tok{kind=TK_OP op=OP_DIV start=st end=pos span=sp}
+ if c=='=':
+  if peek()=='=' {_=adv();return Tok{kind=TK_OP op=OP_EQ start=st end=pos span=sp}}
+  fail bad_query
+ if c=='!':
+  if peek()=='=' {_=adv();return Tok{kind=TK_OP op=OP_NE start=st end=pos span=sp}}
+  fail bad_query
+ if c=='<':
+  if peek()=='=' {_=adv();return Tok{kind=TK_OP op=OP_LE start=st end=pos span=sp}}
+  return Tok{kind=TK_OP op=OP_LT start=st end=pos span=sp}
+ if c=='>':
+  if peek()=='=' {_=adv();return Tok{kind=TK_OP op=OP_GE start=st end=pos span=sp}}
+  return Tok{kind=TK_OP op=OP_GT start=st end=pos span=sp}
+ if c=='"':
+  while pos < src.len:
+   ch=adv()
+   if ch=='\\':
+    if pos >= src.len: fail bad_query
+    _=adv()
+   elif ch=='"': return Tok{kind=TK_STR start=st end=pos span=sp}
+  fail bad_query
+ if str.is_digit(c):
+  while pos < src.len&&str.is_digit(src[pos]): _=adv()
+  if pos+1 < src.len&&src[pos]=='.'&&str.is_digit(src[pos+1]):
+   _=adv()
+   while pos < src.len&&str.is_digit(src[pos]): _=adv()
+  if pos < src.len&&(src[pos]=='e'||src[pos]=='E'):
+   _=adv()
+   if pos < src.len&&(src[pos]=='+'||src[pos]=='-'): _=adv()
+   if pos >= src.len||!str.is_digit(src[pos]): fail bad_query
+   while pos < src.len&&str.is_digit(src[pos]): _=adv()
+  return Tok{kind=TK_NUM start=st end=pos span=sp}
+ if _is_id_start(c):
+  while pos < src.len&&_is_id_cont(src[pos]): _=adv()
+  w=src[st..pos]
+  if w=="and": return Tok{kind=TK_OP op=OP_AND start=st end=pos span=sp}
+  if w=="or": return Tok{kind=TK_OP op=OP_OR start=st end=pos span=sp}
+  return Tok{kind=TK_IDENT start=st end=pos span=sp}
+ fail bad_query
+
+_unescape_str(raw str) str.Buf!bad_query uses alloc:
+ p=json.parser(raw)
+ out=str.buf_with_cap(raw.len)
+ if !p.parse_str(&out)||p.pos!=raw.len: fail bad_query
+ out
+
+struct _Parser:
+ src str
+ toks const []Tok
+ idx uint
+ diag *ParseDiag
+
+_Parser.cur() Tok: toks[idx]
+_Parser.tok_str(t Tok) str: src[t.start..t.end]
+
+_Parser.fail_at(sp Span,msg str) !bad_query:
+ diag.span=sp; diag.msg=msg
+ fail bad_query
+
+_Parser.is_kw(kw str) bool:
+ t=cur()
+ t.kind==TK_IDENT&&tok_str(t)==kw
+
+_Parser.expect_kind(k byte,msg str) Tok!bad_query:
+ t=cur()
+ if t.kind!=k: fail_at(t.span,msg)?
+ idx++
+ t
+
+_Parser.consume_opt() bool:
+ if cur().kind==TK_QUEST {idx++;return true}
+ false
+
+_Parser.parse_pipe(prog *Program) uint!bad_query uses alloc:
+ lhs=parse_comma(prog)?
+ while cur().kind==TK_PIPE:
+  idx++
+  rhs=parse_comma(prog)?
+  lhs=prog.add_node(Node{kind=NK_PIPE a=lhs b=rhs sidx=NONE_NODE ridx=NONE_NODE})
+ lhs
+
+_Parser.parse_pipe_no_comma(prog *Program) uint!bad_query uses alloc:
+ lhs=parse_binop(prog,1)?
+ while cur().kind==TK_PIPE:
+  idx++
+  rhs=parse_binop(prog,1)?
+  lhs=prog.add_node(Node{kind=NK_PIPE a=lhs b=rhs sidx=NONE_NODE ridx=NONE_NODE})
+ lhs
+
+_Parser.parse_comma(prog *Program) uint!bad_query uses alloc:
+ lhs=parse_binop(prog,1)?
+ while cur().kind==TK_COMMA:
+  idx++
+  rhs=parse_binop(prog,1)?
+  lhs=prog.add_node(Node{kind=NK_COMMA a=lhs b=rhs sidx=NONE_NODE ridx=NONE_NODE})
+ lhs
+
+_Parser.parse_binop(prog *Program,min_prec byte) uint!bad_query uses alloc:
+ lhs=parse_unary(prog)?
+ while cur().kind==TK_OP:
+  op=cur().op
+  prec=BIN_PREC[op as uint]
+  if prec < min_prec: break
+  idx++
+  rhs=parse_binop(prog,prec+1)?
+  lhs=prog.add_node(Node{kind=NK_BINOP op=op a=lhs b=rhs sidx=NONE_NODE ridx=NONE_NODE})
+ lhs
+
+_Parser.parse_unary(prog *Program) uint!bad_query uses alloc:
+ if cur().kind==TK_OP&&cur().op==OP_SUB:
+  idx++
+  sub=parse_unary(prog)?
+  return prog.add_node(Node{kind=NK_UNOP op=UN_NEG a=sub sidx=NONE_NODE ridx=NONE_NODE})
+ parse_postfix(prog)?
+
+/// Parse a field step after `.` (called when current token is `TK_IDENT` or `TK_STR`).
+_Parser.read_field(prog *Program) uint!bad_query uses alloc:
+ t=cur()
+ idx++
+ if t.kind==TK_IDENT:
+  si=prog.add_str(tok_str(t))
+  opt=consume_opt()
+  return prog.add_node(Node{kind=NK_FIELD opt=opt sidx=si ridx=NONE_NODE})
+ ub=_unescape_str(tok_str(t))?
+ si=prog.add_str_buf(ub)
+ opt=consume_opt()
+ prog.add_node(Node{kind=NK_FIELD opt=opt sidx=si ridx=NONE_NODE})
+
+_Parser.parse_bracket_step(prog *Program,base uint) uint!bad_query uses alloc:
+ idx++
+ step=NONE_NODE
+ if cur().kind==TK_RBRACK:
+  idx++
+  step=prog.add_node(Node{kind=NK_ITER sidx=NONE_NODE ridx=NONE_NODE})
+ elif cur().kind==TK_COLON:
+  idx++
+  e=if cur().kind==TK_RBRACK: NONE_NODE else: parse_pipe(prog)?
+  _=expect_kind(TK_RBRACK,"expected `]` after slice")?
+  step=prog.add_node(Node{kind=NK_SLICE a=NONE_NODE b=e sidx=NONE_NODE ridx=NONE_NODE})
+ else:
+  first=parse_pipe(prog)?
+  if cur().kind==TK_COLON:
+   idx++
+   e=if cur().kind==TK_RBRACK: NONE_NODE else: parse_pipe(prog)?
+   _=expect_kind(TK_RBRACK,"expected `]` after slice")?
+   step=prog.add_node(Node{kind=NK_SLICE a=first b=e sidx=NONE_NODE ridx=NONE_NODE})
+  else:
+   _=expect_kind(TK_RBRACK,"expected `]` after index")?
+   step=prog.add_node(Node{kind=NK_INDEX a=first sidx=NONE_NODE ridx=NONE_NODE})
+ opt=consume_opt()
+ prog.nodes[step].opt=opt
+ prog.add_node(Node{kind=NK_PIPE a=base b=step sidx=NONE_NODE ridx=NONE_NODE})
+
+_Parser.parse_postfix(prog *Program) uint!bad_query uses alloc:
+ base=parse_primary(prog)?
+ while true:
+  if cur().kind==TK_DOT:
+   idx++
+   if cur().kind!=TK_IDENT&&cur().kind!=TK_STR: fail_at(cur().span,"expected field name after `.`")?
+   step=read_field(prog)?
+   base=prog.add_node(Node{kind=NK_PIPE a=base b=step sidx=NONE_NODE ridx=NONE_NODE})
+  elif cur().kind==TK_LBRACK:
+   base=parse_bracket_step(prog,base)?
+  else: break
+ base
+
+_Parser.parse_cond(prog *Program) uint!bad_query uses alloc:
+ cond=parse_pipe(prog)?
+ if !is_kw("then"): fail_at(cur().span,"expected `then` in conditional")?
+ idx++
+ then_b=parse_pipe(prog)?
+ else_b=NONE_NODE
+ if is_kw("elif"):
+  idx++
+  else_b=parse_cond(prog)?
+ elif is_kw("else"):
+  idx++
+  else_b=parse_pipe(prog)?
+  if !is_kw("end"): fail_at(cur().span,"expected `end` to close conditional")?
+  idx++
+ elif is_kw("end"):
+  idx++
+  else_b=prog.add_node(Node{kind=NK_IDENT sidx=NONE_NODE ridx=NONE_NODE})
+ else:
+  fail_at(cur().span,"expected `elif`, `else`, or `end`")?
+ prog.add_node(Node{kind=NK_COND a=cond b=then_b c=else_b sidx=NONE_NODE ridx=NONE_NODE})
+
+_Parser.parse_obj(prog *Program) uint!bad_query uses alloc:
+ idx++
+ pairs=vec.new<uint>()
+ if cur().kind!=TK_RBRACE:
+  while true:
+   kn=NONE_NODE
+   vn=NONE_NODE
+   if cur().kind==TK_IDENT:
+    kt=cur();idx++
+    si=prog.add_str(tok_str(kt))
+    kn=prog.add_node(Node{kind=NK_STR sidx=si ridx=NONE_NODE})
+    if cur().kind==TK_COLON:
+     idx++
+     vn=parse_pipe_no_comma(prog)?
+    else:
+     vn=prog.add_node(Node{kind=NK_FIELD sidx=si ridx=NONE_NODE})
+   elif cur().kind==TK_STR:
+    kt=cur();idx++
+    ub=_unescape_str(tok_str(kt))?
+    si=prog.add_str_buf(ub)
+    kn=prog.add_node(Node{kind=NK_STR sidx=si ridx=NONE_NODE})
+    _=expect_kind(TK_COLON,"expected `:` after object key")?
+    vn=parse_pipe_no_comma(prog)?
+   elif cur().kind==TK_LPAREN:
+    idx++
+    kn=parse_pipe(prog)?
+    _=expect_kind(TK_RPAREN,"expected `)` after computed key")?
+    _=expect_kind(TK_COLON,"expected `:` after computed key")?
+    vn=parse_pipe_no_comma(prog)?
+   else:
+    fail_at(cur().span,"expected object key")?
+   pairs.push(kn)
+   pairs.push(vn)
+   if cur().kind==TK_COMMA:
+    idx++
+    if cur().kind==TK_RBRACE: break
+   else: break
+ _=expect_kind(TK_RBRACE,"expected `}` to close object")?
+ start=prog.kids.len
+ for x in pairs: prog.kids.push(x)
+ prog.add_node(Node{kind=NK_OBJ a=start b=pairs.len/2 sidx=NONE_NODE ridx=NONE_NODE})
+
+_is_regex_fn(name str) bool:
+ name=="test"||name=="match"||name=="sub"||name=="gsub"
+
+_Parser.parse_primary(prog *Program) uint!bad_query uses alloc:
+ t=cur()
+ if t.kind==TK_DOT:
+  idx++
+  if cur().kind==TK_IDENT||cur().kind==TK_STR: return read_field(prog)?
+  return prog.add_node(Node{kind=NK_IDENT sidx=NONE_NODE ridx=NONE_NODE})
+ if t.kind==TK_NUM:
+  idx++
+  fv=json_ext.parse_f64_str(tok_str(t)) else bad_query
+  return prog.add_node(Node{kind=NK_NUM fval=fv sidx=NONE_NODE ridx=NONE_NODE})
+ if t.kind==TK_STR:
+  idx++
+  ub=_unescape_str(tok_str(t))?
+  si=prog.add_str_buf(ub)
+  return prog.add_node(Node{kind=NK_STR sidx=si ridx=NONE_NODE})
+ if t.kind==TK_LPAREN:
+  idx++
+  inner=parse_pipe(prog)?
+  _=expect_kind(TK_RPAREN,"expected `)`")?
+  return inner
+ if t.kind==TK_LBRACK:
+  idx++
+  if cur().kind==TK_RBRACK:
+   idx++
+   return prog.add_node(Node{kind=NK_ARR a=NONE_NODE sidx=NONE_NODE ridx=NONE_NODE})
+  inner=parse_pipe(prog)?
+  _=expect_kind(TK_RBRACK,"expected `]`")?
+  return prog.add_node(Node{kind=NK_ARR a=inner sidx=NONE_NODE ridx=NONE_NODE})
+ if t.kind==TK_LBRACE: return parse_obj(prog)?
+ if t.kind==TK_IDENT:
+  idx++
+  w=tok_str(t)
+  if w=="null": return prog.add_node(Node{kind=NK_NULL sidx=NONE_NODE ridx=NONE_NODE})
+  if w=="true": return prog.add_node(Node{kind=NK_BOOL a=1 sidx=NONE_NODE ridx=NONE_NODE})
+  if w=="false": return prog.add_node(Node{kind=NK_BOOL a=0 sidx=NONE_NODE ridx=NONE_NODE})
+  if w=="if": return parse_cond(prog)?
+  is_re=_is_regex_fn(w)
+  si=prog.add_str(w)
+  args=vec.new<uint>()
+  if cur().kind==TK_LPAREN:
+   idx++
+   if cur().kind!=TK_RPAREN:
+    while true:
+     args.push(parse_pipe(prog)?)
+     if cur().kind==TK_SEMI: idx++
+     else: break
+   _=expect_kind(TK_RPAREN,"expected `)` after call arguments")?
+  start=prog.kids.len
+  for a in args: prog.kids.push(a)
+  ridx=NONE_NODE
+  if is_re&&args.len >= 1:
+   pat_node=prog.nodes[args[0]]
+   if pat_node.kind==NK_STR:
+    pat=prog.strs[pat_node.sidx].as_str()
+    re=regex.compile(pat) !badregex {diag.span=t.span; diag.msg="invalid regex pattern";fail bad_query}
+    ridx=prog.regexes.len
+    prog.regexes.push(re)
+  return prog.add_node(Node{kind=NK_CALL a=start b=args.len sidx=si ridx=ridx})
+ fail_at(t.span,"unexpected token in query")?
+ 0
+
+/// Compile a jq-style query string into a flat arena `Program`.
+compile(src str,diag_out *ParseDiag) Program!bad_query uses alloc:
+ lx=_Lexer{src=src pos=0 line=1 col=1}
+ toks=vec.with_cap<Tok>(32)
+ while true:
+  t=lx.next_tok() !bad_query:
+   diag_out.span=Span{line=lx.line col=lx.col}
+   diag_out.msg="invalid token"
+   fail bad_query
+  toks.push(t)
+  if t.kind==TK_EOF: break
+ prog=Program{nodes=vec.with_cap<Node>(32) kids=vec.new<uint>() strs=vec.new<str.Buf>() regexes=vec.new<regex.Regex>() root=NONE_NODE}
+ p=_Parser{src=src toks=toks.as_slice() idx=0 diag=diag_out}
+ root=p.parse_pipe(&prog) !bad_query: fail bad_query
+ if p.cur().kind!=TK_EOF:
+  diag_out.span=p.cur().span
+  diag_out.msg="unexpected trailing token"
+  fail bad_query
+ prog.root=root
+ prog
+
+test "expr parser compiles pipelines, precedence table, regexes, and structural diagnostics":
+ d=ParseDiag{span=Span{line=0 col=0} msg=""}
+ prog=compile(".items[] | select(.ms >= 50 and (.path | test(\"^/api/\"))) | {path, hi: .ms * 2}",&d)?
+ assert(prog.root!=NONE_NODE&&prog.regexes.len==1)
+ assert(BIN_PREC.len==OP_COUNT+1&&BIN_PREC[OP_MUL as uint] > BIN_PREC[OP_ADD as uint])
+
+ failed=false
+ _=compile(".a | [1, 2",&d) !bad_query {failed=true}
+ assert(failed&&d.span==Span{line=1 col=11})
+ assert(d.span!=Span{line=1 col=1})

@@ -130,13 +130,16 @@ def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str 
     return res
 
 
-def _host_profile(pname: str, flags: tuple[str, ...]) -> Optional[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+def _host_profile(pname: str, flags: tuple[str, ...], requires_extern: bool) -> Optional[tuple[str, tuple[str, ...], tuple[str, ...]]]:
     if flags[:2] != ("-t", "aarch64"):
         return pname, flags, ()
     root_path = Path(ROOT)
     runner = direct_runner("aarch64", root_path)
     if runner is not None:
         return pname, flags, runner
+    # The static Linux backends cannot link the Darwin profile's C imports.
+    if requires_extern:
+        return None
     for target, label in (("x86_64-linux", "x64"), ("aarch64-linux", "a64-linux")):
         alt = direct_runner(target, root_path)
         if alt is not None:
@@ -163,7 +166,7 @@ def eval_run(qq_bin: str, case: Case, src: str, out_dir: str, env: dict[str, str
     details: list[str] = []
     ran = 0
     for orig_pname, orig_flags in case.profiles:
-        resolved = _host_profile(orig_pname, orig_flags)
+        resolved = _host_profile(orig_pname, orig_flags, case.requires_extern)
         if resolved is None:
             continue
         pname, flags, runner = resolved
@@ -254,7 +257,7 @@ def fmt_expected(case: Case) -> str:
     if case.kind == "run":
         n = len(case.profiles)
         if case.profiles == ALL_RT_PROFILES:
-            scope = "a64/nat dev+rel"
+            scope = "Darwin arm64/nat dev+rel" if case.requires_extern else "direct/nat dev+rel"
         elif case.profiles == ALL_RT_INTERP_PROFILES:
             scope = "interp+a64/nat"
         elif case.profiles == DEV_RT_PROFILES:

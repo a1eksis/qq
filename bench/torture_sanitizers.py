@@ -5,7 +5,7 @@ Compiles and executes `qq` programs emitted via BOTH Selfhost (`./bin/qq`) and
 Stage 0 (`./target/release/qqc`) C11 backends under strict AddressSanitizer and
 UndefinedBehaviorSanitizer:
 
-  clang -std=c11 -O1 -g -fno-omit-frame-pointer -fno-strict-aliasing \
+  clang -std=c11 -O1 -gline-tables-only -fno-omit-frame-pointer -fno-strict-aliasing \
         -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all \
         <src.c> -lm -lpthread -o <bin>
 
@@ -40,7 +40,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -57,7 +57,7 @@ CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 CLANG_SAN_FLAGS = [
     "-std=c11",
     "-O1",
-    "-g",
+    "-gline-tables-only",
     "-fno-omit-frame-pointer",
     "-fno-strict-aliasing",
     "-ffp-contract=off",
@@ -119,34 +119,77 @@ def _uses_fixed_tmp(path: Path) -> bool:
         return False
 
 
-def _run_parallel(
-    tasks: Sequence[Callable[[], RunResult]],
+ALL_SUITES = ("stdlib", "examples", "tests", "oracle")
+STDLIB_BATCH_BUCKETS = (
+    {"sync_par", "http_net", "h2_hpack_ws"},
+    {"crypto_tls", "crypto_encodings_w2", "png_gzip_tar", "kv"},
+    {"parsers", "serde_containers", "text_formats_w2"},
+    {"core_data_gfx_ui", "fs_path_time", "wave3"},
+)
+_MAIN_DECL_RE = re.compile(r"^main\(", re.MULTILINE)
+_MAIN_RET_RE = re.compile(r"^main\([^)]*\)\s+(?!uses\b|[:{])", re.MULTILINE)
+_OS_GLOBAL_TOKENS = ("os.env", "os.args", "os.set_env", "os.chdir", "exit(", "os.exit")
+
+
+def _parse_suites(raw: str) -> List[str]:
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError("empty --suite")
+    selected: List[str] = []
+    for tok in tokens:
+        if tok == "all":
+            for s in ALL_SUITES:
+                if s not in selected:
+                    selected.append(s)
+        elif tok in ALL_SUITES:
+            if tok not in selected:
+                selected.append(tok)
+        else:
+            raise ValueError(f"unknown suite {tok!r}; choose from all, {', '.join(ALL_SUITES)}")
+    return selected
+
+
+def _fmt_result_line(res: RunResult) -> str:
+    extra = f"  {res.detail}" if res.detail else ""
+    if res.suite == "tests" or (res.suite == "examples" and res.case_name.endswith("[tests]")):
+        return f"  [{res.status:<9}] {res.suite:<8} {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s ({res.subtests}t){extra}"
+    return f"  [{res.status:<9}] {res.suite:<8} {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s{extra}"
+
+
+def _run_weighted_tasks(
+    tasks: Sequence[Tuple[float, Callable[[], List[RunResult]]]],
     jobs: int,
     verbose: bool,
-    fmt_line: Callable[[RunResult], str],
 ) -> List[RunResult]:
-    def emit(res: RunResult) -> None:
-        if verbose or res.status != "PASS":
-            with _PRINT_LOCK:
-                print(fmt_line(res), flush=True)
+    def emit_many(items: Sequence[RunResult]) -> None:
+        for res in items:
+            if verbose or res.status != "PASS":
+                with _PRINT_LOCK:
+                    print(_fmt_result_line(res), flush=True)
 
     if jobs <= 1 or len(tasks) <= 1:
         out: List[RunResult] = []
-        for fn in tasks:
-            res = fn()
-            out.append(res)
-            emit(res)
+        for _, fn in tasks:
+            chunk = fn()
+            out.extend(chunk)
+            emit_many(chunk)
         return out
 
-    results: List[Optional[RunResult]] = [None] * len(tasks)
+    # Launch heaviest tasks first (LPT) while keeping final output in exact canonical order.
+    order = sorted(range(len(tasks)), key=lambda i: -tasks[i][0])
+    chunks: List[Optional[List[RunResult]]] = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
-        futs = {pool.submit(fn): idx for idx, fn in enumerate(tasks)}
+        futs = {pool.submit(tasks[idx][1]): idx for idx in order}
         for fut in as_completed(futs):
             idx = futs[fut]
-            res = fut.result()
-            results[idx] = res
-            emit(res)
-    return [r for r in results if r is not None]
+            chunk = fut.result()
+            chunks[idx] = chunk
+            emit_many(chunk)
+    out = []
+    for chunk in chunks:
+        if chunk:
+            out.extend(chunk)
+    return out
 
 
 @dataclass
@@ -291,7 +334,7 @@ for a in raw:
     filtered.append(a)
 san = [
     "-O1",
-    "-g",
+    "-gline-tables-only",
     "-fno-omit-frame-pointer",
     "-fno-strict-aliasing",
     "-ffp-contract=off",
@@ -322,6 +365,7 @@ def _emit_compile_run_c11(
     cwd: str,
     check_output_fn,
     run_args: Sequence[str] = (),
+    run_lock: Optional[threading.Lock] = None,
 ) -> RunResult:
     t0 = time.monotonic()
     env = _base_env()
@@ -378,7 +422,8 @@ def _emit_compile_run_c11(
         )
 
     # 3. Execute sanitized binary under strict ASAN_OPTIONS + UBSAN_OPTIONS
-    rc, rout, rerr, to = _run_cmd([str(bin_path), *run_args], timeout_s=timeout_s, cwd=cwd, env=env)
+    with (run_lock or nullcontext()):
+        rc, rout, rerr, to = _run_cmd([str(bin_path), *run_args], timeout_s=timeout_s, cwd=cwd, env=env)
     elapsed = time.monotonic() - t0
 
     if to:
@@ -455,9 +500,9 @@ def _run_inline_tests_file(
     if compiler_name == "selfhost":
         cmd = [str(compiler_bin), "test", "-t", "native", rel_path]
     else:
-        # Stage 0 `--diff` compiles and runs the C11 test driver (via our sanitized clang wrapper)
-        # AND cross-checks against the Stage 0 interpreter.
-        cmd = [str(compiler_bin), "test", "--diff", rel_path]
+        # Stage 0 `qqc test` compiles and runs the C11 test driver via our sanitized clang wrapper
+        # without paying for the un-sanitized Rust interpreter (--diff is already checked by cargo/qq d).
+        cmd = [str(compiler_bin), "test", rel_path]
 
     rc, out, err, to = _run_cmd(cmd, timeout_s=timeout_s, cwd=str(ROOT), env=env)
     elapsed = time.monotonic() - t0
@@ -547,6 +592,185 @@ def _check_zero_exit(rc: int, out: str, err: str) -> Tuple[str, str]:
     return "PASS", ""
 
 
+def _is_stdlib_batchable(c: torture_stdlib.TortureCase, src: str) -> bool:
+    if c.args or any(tok in src for tok in _OS_GLOBAL_TOKENS):
+        return False
+    if len(_MAIN_DECL_RE.findall(src)) != 1 or _MAIN_RET_RE.search(src):
+        return False
+    return True
+
+
+def _check_batch_output(n_cases: int, rc: int, out: str, err: str) -> Tuple[str, str]:
+    if rc != 0:
+        sig = f"SIG{-rc}" if rc < 0 else f"rc={rc}"
+        return "CRASH", f"{sig}: {_first_meaningful_line(err, out)}"
+    cur = out
+    for idx in range(n_cases):
+        start_tok = f"__QQ_SAN_START__:{idx}\n"
+        end_tok = f"__QQ_SAN_END__:{idx}"
+        s_pos = cur.find(start_tok)
+        if s_pos < 0:
+            return "WRONG_OUT", f"missing start marker for batch case {idx}"
+        body_start = s_pos + len(start_tok)
+        e_pos = cur.find(end_tok, body_start)
+        if e_pos < 0:
+            return "WRONG_OUT", f"missing end marker for batch case {idx}"
+        seg = cur[body_start:e_pos].strip()
+        if seg != "OK":
+            return "WRONG_OUT", f"batch case {idx} expected 'OK', got {seg[:160]!r}"
+        cur = cur[e_pos + len(end_tok):]
+    return "PASS", ""
+
+
+def _build_stdlib_tasks(
+    compilers: List[Tuple[str, Path]],
+    workdir: Path,
+    timeout_s: float,
+    strict_warnings: bool,
+    keep_dir: Optional[Path],
+    filters: Sequence[str],
+    batch_stdlib: bool,
+) -> List[Tuple[float, Callable[[], List[RunResult]]]]:
+    cases: List[torture_stdlib.TortureCase] = []
+    for fn in torture_stdlib.ALL_GROUPS.values():
+        cases.extend(fn())
+
+    selected = [c for c in cases if _matches_filter(f"{c.group}/{c.name}", filters)]
+    sdir = workdir / "stdlib"
+    sdir.mkdir(parents=True, exist_ok=True)
+    tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
+
+    def _run_single(c: torture_stdlib.TortureCase, cname: str, cbin: Path) -> RunResult:
+        full_name = f"{c.group}/{c.name}"
+        case_dir = sdir / f"{c.name}_{cname}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        sandbox = case_dir / "sandbox"
+        src_qq = case_dir / f"{c.name}.qq"
+        src_qq.write_text(c.source(sandbox), encoding="utf-8")
+        eff_to = max(timeout_s, c.timeout_s * 3.0)
+        return _emit_compile_run_c11(
+            suite="stdlib",
+            case_name=full_name,
+            compiler_name=cname,
+            compiler_bin=cbin,
+            src_qq=src_qq,
+            workdir=case_dir,
+            timeout_s=eff_to,
+            strict_warnings=strict_warnings,
+            keep_dir=keep_dir,
+            cwd=str(ROOT),
+            check_output_fn=_check_stdlib_output,
+            run_args=c.args,
+        )
+
+    batchable: List[torture_stdlib.TortureCase] = []
+    standalone: List[torture_stdlib.TortureCase] = []
+    if batch_stdlib:
+        probe_sb = Path("/sb")
+        for c in selected:
+            if _is_stdlib_batchable(c, c.source(probe_sb)):
+                batchable.append(c)
+            else:
+                standalone.append(c)
+        if len(batchable) < 2:
+            standalone.extend(batchable)
+            batchable = []
+    else:
+        standalone = selected
+
+    if batchable:
+        buckets: List[List[torture_stdlib.TortureCase]] = [[] for _ in STDLIB_BATCH_BUCKETS]
+        for c in batchable:
+            placed = False
+            for bi, grp_set in enumerate(STDLIB_BATCH_BUCKETS):
+                if c.group in grp_set:
+                    buckets[bi].append(c)
+                    placed = True
+                    break
+            if not placed:
+                smallest = min(range(len(buckets)), key=lambda i: len(buckets[i]))
+                buckets[smallest].append(c)
+
+        for bi, bcases in enumerate(buckets):
+            if not bcases:
+                continue
+            if len(bcases) == 1:
+                standalone.append(bcases[0])
+                continue
+            for cname, cbin in compilers:
+                bdir = sdir / f"batch_{bi}_{cname}"
+                bdir.mkdir(parents=True, exist_ok=True)
+                imports: List[str] = []
+                calls: List[str] = []
+                max_case_to = timeout_s
+                for idx, c in enumerate(bcases):
+                    mod = f"c{idx}"
+                    sb = bdir / f"sb_{idx}"
+                    src = c.source(sb)
+                    rewritten = _MAIN_DECL_RE.sub("qq_san_run_case(", src, count=1)
+                    (bdir / f"{mod}.qq").write_text(rewritten, encoding="utf-8")
+                    imports.append(f"import {mod}")
+                    calls.append(f' puts("__QQ_SAN_START__:{idx}")')
+                    calls.append(f" {mod}.qq_san_run_case()")
+                    calls.append(f' puts("__QQ_SAN_END__:{idx}")')
+                    max_case_to = max(max_case_to, c.timeout_s * 3.0)
+                driver_qq = bdir / "driver.qq"
+                driver_src = (
+                    "\n".join(imports)
+                    + "\n\nmain() uses alloc io mem net panic state sync:\n"
+                    + "\n".join(calls)
+                    + "\n"
+                )
+                driver_qq.write_text(driver_src, encoding="utf-8")
+                batch_to = max(max_case_to, timeout_s + 5.0 * len(bcases))
+
+                def _run_batch(
+                    b_idx=bi,
+                    b_list=bcases,
+                    cn=cname,
+                    cb=cbin,
+                    dq=driver_qq,
+                    bd=bdir,
+                    bto=batch_to,
+                ) -> List[RunResult]:
+                    n_cases = len(b_list)
+                    res = _emit_compile_run_c11(
+                        suite="stdlib",
+                        case_name=f"batch_{b_idx}",
+                        compiler_name=cn,
+                        compiler_bin=cb,
+                        src_qq=dq,
+                        workdir=bd,
+                        timeout_s=bto,
+                        strict_warnings=strict_warnings,
+                        keep_dir=None,
+                        cwd=str(bd),
+                        check_output_fn=lambda rc, out, err, n=n_cases: _check_batch_output(n, rc, out, err),
+                    )
+                    if res.status == "PASS" and (not strict_warnings or res.warnings == 0):
+                        per_s = res.elapsed_s / len(b_list)
+                        return [
+                            RunResult(
+                                suite="stdlib",
+                                case_name=f"{c.group}/{c.name}",
+                                compiler=cn,
+                                status="PASS",
+                                elapsed_s=per_s,
+                                warnings=res.warnings if i == 0 else 0,
+                            )
+                            for i, c in enumerate(b_list)
+                        ]
+                    # Automatic per-case fallback preserves exact failure attribution & --keep-repros.
+                    return [_run_single(c, cn, cb) for c in b_list]
+
+                tasks.append((100_000.0 + 1000.0 * len(bcases), _run_batch))
+
+    for c in standalone:
+        for cname, cbin in compilers:
+            tasks.append((10_000.0, lambda case=c, cn=cname, cb=cbin: [_run_single(case, cn, cb)]))
+    return tasks
+
+
 def run_suite_stdlib(
     compilers: List[Tuple[str, Path]],
     workdir: Path,
@@ -556,53 +780,10 @@ def run_suite_stdlib(
     filters: Sequence[str],
     jobs: int,
     verbose: bool,
+    batch_stdlib: bool = True,
 ) -> List[RunResult]:
-    cases: List[torture_stdlib.TortureCase] = []
-    for fn in torture_stdlib.ALL_GROUPS.values():
-        cases.extend(fn())
-
-    sdir = workdir / "stdlib"
-    sdir.mkdir(parents=True, exist_ok=True)
-    tasks: List[Callable[[], RunResult]] = []
-
-    for c in cases:
-        full_name = f"{c.group}/{c.name}"
-        if not _matches_filter(full_name, filters):
-            continue
-        for cname, cbin in compilers:
-            case_dir = sdir / f"{c.name}_{cname}"
-            case_dir.mkdir(parents=True, exist_ok=True)
-            sandbox = case_dir / "sandbox"
-            src_qq = case_dir / f"{c.name}.qq"
-            src_qq.write_text(c.source(sandbox), encoding="utf-8")
-            # ASan+UBSan can be ~3x slower on tight crypto/kv loops
-            eff_to = max(timeout_s, c.timeout_s * 3.0)
-            tasks.append(
-                lambda fn_name=full_name, cn=cname, cb=cbin, sq=src_qq, cd=case_dir, et=eff_to, rargs=c.args: _emit_compile_run_c11(
-                    suite="stdlib",
-                    case_name=fn_name,
-                    compiler_name=cn,
-                    compiler_bin=cb,
-                    src_qq=sq,
-                    workdir=cd,
-                    timeout_s=et,
-                    strict_warnings=strict_warnings,
-                    keep_dir=keep_dir,
-                    cwd=str(ROOT),
-                    check_output_fn=_check_stdlib_output,
-                    run_args=rargs,
-                )
-            )
-
-    return _run_parallel(
-        tasks,
-        jobs,
-        verbose,
-        lambda res: (
-            f"  [{res.status:<9}] stdlib   {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
-            + (f"  {res.detail}" if res.detail else "")
-        ),
-    )
+    tasks = _build_stdlib_tasks(compilers, workdir, timeout_s, strict_warnings, keep_dir, filters, batch_stdlib)
+    return _run_weighted_tasks(tasks, jobs, verbose)
 
 
 def _discover_test_examples() -> List[str]:
@@ -618,7 +799,7 @@ def _discover_test_examples() -> List[str]:
     return found
 
 
-def run_suite_examples(
+def _build_examples_tasks(
     compilers: List[Tuple[str, Path]],
     workdir: Path,
     wrapper_dir: Path,
@@ -626,9 +807,7 @@ def run_suite_examples(
     strict_warnings: bool,
     keep_dir: Optional[Path],
     filters: Sequence[str],
-    jobs: int,
-    verbose: bool,
-) -> List[RunResult]:
+) -> List[Tuple[float, Callable[[], List[RunResult]]]]:
     edir = workdir / "examples"
     edir.mkdir(parents=True, exist_ok=True)
     file_locks: Dict[str, threading.Lock] = {}
@@ -638,7 +817,14 @@ def run_suite_examples(
             file_locks[rel] = threading.Lock()
         return file_locks.get(rel)
 
-    tasks: List[Callable[[], RunResult]] = []
+    def weight_for(rel: str, is_tests: bool) -> float:
+        try:
+            sz = float((ROOT / rel).stat().st_size)
+        except OSError:
+            sz = 1000.0
+        return sz * (1.2 if is_tests else 1.5)
+
+    tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
 
     # 1. Standalone `main()` examples compiled directly via `-t c11`
     for rel in RUNNABLE_MAIN_EXAMPLES:
@@ -647,14 +833,15 @@ def run_suite_examples(
             continue
         src_qq = ROOT / rel
         flk = lock_for(rel)
+        w = weight_for(rel, is_tests=False)
         for cname, cbin in compilers:
             safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{case_name}_{cname}")
             case_dir = edir / safe
             case_dir.mkdir(parents=True, exist_ok=True)
 
-            def _run_main(cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, cd=case_dir, lk=flk) -> RunResult:
-                with (lk or nullcontext()):
-                    return _emit_compile_run_c11(
+            def _run_main(cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, cd=case_dir, lk=flk) -> List[RunResult]:
+                return [
+                    _emit_compile_run_c11(
                         suite="examples",
                         case_name=cn,
                         compiler_name=cmp_n,
@@ -666,9 +853,11 @@ def run_suite_examples(
                         keep_dir=keep_dir,
                         cwd=str(ROOT),
                         check_output_fn=_check_zero_exit,
+                        run_lock=lk,
                     )
+                ]
 
-            tasks.append(_run_main)
+            tasks.append((w, _run_main))
 
     # 2. Inline tests in examples and language fixtures
     for rel in _discover_test_examples():
@@ -676,8 +865,9 @@ def run_suite_examples(
         if not _matches_filter(case_name, filters):
             continue
         flk = lock_for(rel)
+        w = weight_for(rel, is_tests=True)
         for cname, cbin in compilers:
-            def _run_inline(r=rel, cn=case_name, cmp_n=cname, cmp_b=cbin, lk=flk) -> RunResult:
+            def _run_inline(r=rel, cn=case_name, cmp_n=cname, cmp_b=cbin, lk=flk) -> List[RunResult]:
                 with (lk or nullcontext()):
                     res = _run_inline_tests_file(
                         suite="examples",
@@ -689,20 +879,26 @@ def run_suite_examples(
                         keep_dir=keep_dir,
                     )
                 res.case_name = cn
-                return res
+                return [res]
 
-            tasks.append(_run_inline)
+            tasks.append((w, _run_inline))
 
-    return _run_parallel(
-        tasks,
-        jobs,
-        verbose,
-        lambda res: (
-            f"  [{res.status:<9}] examples {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
-            + (f" ({res.subtests}t)" if res.case_name.endswith("[tests]") else "")
-            + (f"  {res.detail}" if res.detail else "")
-        ),
-    )
+    return tasks
+
+
+def run_suite_examples(
+    compilers: List[Tuple[str, Path]],
+    workdir: Path,
+    wrapper_dir: Path,
+    timeout_s: float,
+    strict_warnings: bool,
+    keep_dir: Optional[Path],
+    filters: Sequence[str],
+    jobs: int,
+    verbose: bool,
+) -> List[RunResult]:
+    tasks = _build_examples_tasks(compilers, workdir, wrapper_dir, timeout_s, strict_warnings, keep_dir, filters)
+    return _run_weighted_tasks(tasks, jobs, verbose)
 
 
 def _discover_std_tests() -> List[str]:
@@ -714,6 +910,46 @@ def _discover_std_tests() -> List[str]:
     return found
 
 
+def _build_std_tests_tasks(
+    compilers: List[Tuple[str, Path]],
+    wrapper_dir: Path,
+    timeout_s: float,
+    keep_dir: Optional[Path],
+    filters: Sequence[str],
+) -> List[Tuple[float, Callable[[], List[RunResult]]]]:
+    file_locks: Dict[str, threading.Lock] = {}
+    tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
+
+    for rel in _discover_std_tests():
+        if not _matches_filter(rel, filters):
+            continue
+        flk = None
+        if _uses_fixed_tmp(ROOT / rel):
+            flk = file_locks.setdefault(rel, threading.Lock())
+        try:
+            w = float((ROOT / rel).stat().st_size)
+        except OSError:
+            w = 1000.0
+        for cname, cbin in compilers:
+            def _run_std(r=rel, cmp_n=cname, cmp_b=cbin, lk=flk) -> List[RunResult]:
+                with (lk or nullcontext()):
+                    return [
+                        _run_inline_tests_file(
+                            suite="tests",
+                            rel_path=r,
+                            compiler_name=cmp_n,
+                            compiler_bin=cmp_b,
+                            wrapper_dir=wrapper_dir,
+                            timeout_s=max(timeout_s, 60.0),
+                            keep_dir=keep_dir,
+                        )
+                    ]
+
+            tasks.append((w, _run_std))
+
+    return tasks
+
+
 def run_suite_std_tests(
     compilers: List[Tuple[str, Path]],
     wrapper_dir: Path,
@@ -723,39 +959,8 @@ def run_suite_std_tests(
     jobs: int,
     verbose: bool,
 ) -> List[RunResult]:
-    file_locks: Dict[str, threading.Lock] = {}
-    tasks: List[Callable[[], RunResult]] = []
-
-    for rel in _discover_std_tests():
-        if not _matches_filter(rel, filters):
-            continue
-        flk = None
-        if _uses_fixed_tmp(ROOT / rel):
-            flk = file_locks.setdefault(rel, threading.Lock())
-        for cname, cbin in compilers:
-            def _run_std(r=rel, cmp_n=cname, cmp_b=cbin, lk=flk) -> RunResult:
-                with (lk or nullcontext()):
-                    return _run_inline_tests_file(
-                        suite="tests",
-                        rel_path=r,
-                        compiler_name=cmp_n,
-                        compiler_bin=cmp_b,
-                        wrapper_dir=wrapper_dir,
-                        timeout_s=max(timeout_s, 60.0),
-                        keep_dir=keep_dir,
-                    )
-
-            tasks.append(_run_std)
-
-    return _run_parallel(
-        tasks,
-        jobs,
-        verbose,
-        lambda res: (
-            f"  [{res.status:<9}] tests    {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s ({res.subtests}t)"
-            + (f"  {res.detail}" if res.detail else "")
-        ),
-    )
+    tasks = _build_std_tests_tasks(compilers, wrapper_dir, timeout_s, keep_dir, filters)
+    return _run_weighted_tasks(tasks, jobs, verbose)
 
 
 def _collect_accepted_oracle_cases(
@@ -815,7 +1020,7 @@ def _collect_accepted_oracle_cases(
     return collected
 
 
-def run_suite_oracle(
+def _build_oracle_tasks(
     compilers: List[Tuple[str, Path]],
     selfhost_bin: Path,
     stage0_bin: Path,
@@ -825,11 +1030,9 @@ def run_suite_oracle(
     strict_warnings: bool,
     keep_dir: Optional[Path],
     filters: Sequence[str],
-    jobs: int,
-    verbose: bool,
-) -> List[RunResult]:
+) -> List[Tuple[float, Callable[[], List[RunResult]]]]:
     cases = _collect_accepted_oracle_cases(oracle_seeds, selfhost_bin, stage0_bin, workdir, filters)
-    tasks: List[Callable[[], RunResult]] = []
+    tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
 
     def _make_checker(c: safety_oracle.GeneratedCase, comp: str):
         def _check(rc: int, out: str, err: str) -> Tuple[str, str]:
@@ -843,32 +1046,49 @@ def run_suite_oracle(
 
     for case, src_qq in cases:
         case_name = f"{case.category}/{case.template}#s{case.seed}"
+        w = float(len(case.code))
         for cname, cbin in compilers:
-            tasks.append(
-                lambda cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, chk=_make_checker(case, cname): _emit_compile_run_c11(
-                    suite="oracle",
-                    case_name=cn,
-                    compiler_name=cmp_n,
-                    compiler_bin=cmp_b,
-                    src_qq=sq,
-                    workdir=sq.parent,
-                    timeout_s=timeout_s,
-                    strict_warnings=strict_warnings,
-                    keep_dir=keep_dir,
-                    cwd=str(sq.parent),
-                    check_output_fn=chk,
-                )
-            )
+            chk_fn = _make_checker(case, cname)
 
-    return _run_parallel(
-        tasks,
-        jobs,
-        verbose,
-        lambda res: (
-            f"  [{res.status:<9}] oracle   {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
-            + (f"  {res.detail}" if res.detail else "")
-        ),
+            def _run_oracle(cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, chk=chk_fn) -> List[RunResult]:
+                return [
+                    _emit_compile_run_c11(
+                        suite="oracle",
+                        case_name=cn,
+                        compiler_name=cmp_n,
+                        compiler_bin=cmp_b,
+                        src_qq=sq,
+                        workdir=sq.parent,
+                        timeout_s=timeout_s,
+                        strict_warnings=strict_warnings,
+                        keep_dir=keep_dir,
+                        cwd=str(sq.parent),
+                        check_output_fn=chk,
+                    )
+                ]
+
+            tasks.append((w, _run_oracle))
+
+    return tasks
+
+
+def run_suite_oracle(
+    compilers: List[Tuple[str, Path]],
+    selfhost_bin: Path,
+    stage0_bin: Path,
+    oracle_seeds: int,
+    workdir: Path,
+    timeout_s: float,
+    strict_warnings: bool,
+    keep_dir: Optional[Path],
+    filters: Sequence[str],
+    jobs: int,
+    verbose: bool,
+) -> List[RunResult]:
+    tasks = _build_oracle_tasks(
+        compilers, selfhost_bin, stage0_bin, oracle_seeds, workdir, timeout_s, strict_warnings, keep_dir, filters
     )
+    return _run_weighted_tasks(tasks, jobs, verbose)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -878,8 +1098,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--suite",
         default="all",
-        choices=("all", "stdlib", "examples", "oracle", "tests"),
-        help="Suite to run (default: all)",
+        help="Suite(s) to run: all or comma-separated subset of stdlib,examples,tests,oracle (default: all)",
     )
     ap.add_argument(
         "--compiler",
@@ -893,7 +1112,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--filter",
         action="append",
         default=[],
-        help="Substring filter on case names (repeatable or comma-separated)",
+        help="Substring filter on case names across all selected suites (repeatable or comma-separated)",
+    )
+    ap.add_argument(
+        "--examples-filter",
+        action="append",
+        default=[],
+        help="Substring filter applied specifically to the examples suite (repeatable or comma-separated)",
+    )
+    ap.add_argument(
+        "--no-batch",
+        action="store_true",
+        help="Disable affinity batching for stdlib torture cases (compile and run each case separately)",
     )
     ap.add_argument(
         "-j",
@@ -914,7 +1144,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    try:
+        suites = _parse_suites(args.suite)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     filters = _parse_filters(args.filter)
+    examples_filters = _parse_filters(args.examples_filter) or filters
     selfhost_bin = (ROOT / args.qq).resolve() if not os.path.isabs(args.qq) else Path(args.qq).resolve()
     stage0_bin = (ROOT / args.qqc).resolve() if not os.path.isabs(args.qqc) else Path(args.qqc).resolve()
 
@@ -935,7 +1171,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     all_results: List[RunResult] = []
 
     print(
-        f"=== qq ASan+UBSan C11 Sanitizer Gate (suite={args.suite}, jobs={args.jobs}, strict_warnings={args.strict_warnings}) ===",
+        f"=== qq ASan+UBSan C11 Sanitizer Gate (suite={','.join(suites)}, jobs={args.jobs}, strict_warnings={args.strict_warnings}) ===",
         flush=True,
     )
     print(f"Compilers : selfhost={selfhost_bin}", flush=True)
@@ -947,27 +1183,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         wrapper_dir = workdir / "san_bin"
         _create_clang_wrapper(wrapper_dir, args.strict_warnings)
 
-        if args.suite in ("all", "stdlib"):
+        tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
+        if "stdlib" in suites:
             print("\n[Suite 1/4: stdlib — Adversarial Stdlib Torture Cases]", flush=True)
-            all_results.extend(
-                run_suite_stdlib(compilers, workdir, args.timeout, args.strict_warnings, keep_dir, filters, args.jobs, args.verbose)
-            )
-        if args.suite in ("all", "examples"):
-            print("\n[Suite 2/4: examples — Runnable main() + Inline Test Examples]", flush=True)
-            all_results.extend(
-                run_suite_examples(
-                    compilers, workdir, wrapper_dir, args.timeout, args.strict_warnings, keep_dir, filters, args.jobs, args.verbose
+            tasks.extend(
+                _build_stdlib_tasks(
+                    compilers, workdir, args.timeout, args.strict_warnings, keep_dir, filters, not args.no_batch
                 )
             )
-        if args.suite in ("all", "tests"):
-            print("\n[Suite 3/4: tests — All std/*.qq Inline Test Harnesses]", flush=True)
-            all_results.extend(
-                run_suite_std_tests(compilers, wrapper_dir, args.timeout, keep_dir, filters, args.jobs, args.verbose)
+        if "examples" in suites:
+            print("\n[Suite 2/4: examples — Runnable main() + Inline Test Examples]", flush=True)
+            tasks.extend(
+                _build_examples_tasks(
+                    compilers, workdir, wrapper_dir, args.timeout, args.strict_warnings, keep_dir, examples_filters
+                )
             )
-        if args.suite in ("all", "oracle"):
+        if "tests" in suites:
+            print("\n[Suite 3/4: tests — All std/*.qq Inline Test Harnesses]", flush=True)
+            tasks.extend(_build_std_tests_tasks(compilers, wrapper_dir, args.timeout, keep_dir, filters))
+        if "oracle" in suites:
             print(f"\n[Suite 4/4: oracle — {args.oracle_seeds} Accepted safety_oracle.py Cases (Waves 1-4)]", flush=True)
-            all_results.extend(
-                run_suite_oracle(
+            tasks.extend(
+                _build_oracle_tasks(
                     compilers,
                     selfhost_bin,
                     stage0_bin,
@@ -977,10 +1214,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.strict_warnings,
                     keep_dir,
                     filters,
-                    args.jobs,
-                    args.verbose,
                 )
             )
+        all_results = _run_weighted_tasks(tasks, args.jobs, args.verbose)
 
     elapsed = time.monotonic() - t_start
     suites_present = [s for s in ("stdlib", "examples", "tests", "oracle") if any(r.suite == s for r in all_results)]

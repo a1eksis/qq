@@ -369,6 +369,7 @@ main() uses mem:
  assert(pow(y=3.0 x=2.0)==8.0)
  assert(ldexp(n=3 as i32 x=5.0)==40.0)
 """,
+        requires_extern=True,
         selfhost_strict=True,
     ),
     Case(

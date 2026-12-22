@@ -1,4 +1,7 @@
-import ast; import lex; import prs; import chk; import verify; import tys
+import ast; import lex; import prs; import chk; import verify; import verify_contract; import tys
+
+_elid_into(sm *tys.Sema, live *Vec<bool>, div_only, assume bool, out *Vec<bool>) uses alloc { use con = verify_contract.ConElid{req=vec.new<uint>() ens=vec.new<uint>()}; verify.compute_elidable_ex(sm.ctx, sm, live, div_only, assume, out, &con) }
+_elid_live(sm *tys.Sema, live *Vec<bool>, div_only, assume bool) Vec<bool> uses alloc { out = vec.new<bool>(); _elid_into(sm, live, div_only, assume, &out); out }
 
 test "verifier keeps only proved checks marked when reusing the output":
  src="f(s str,i,d uint,ok bool) uint req i < s.len && ok:\n x=s[i] as uint\n for j..d inv ok: x+=j%(d|1)\n return (x / (popcnt(d) | 1)) % d\n"
@@ -25,14 +28,14 @@ _marks(sm *tys.Sema) uses alloc:
  use marks=vec.new<bool>()
  for pass..2:
   assume=pass==0
-  verify.compute_elidable_into(sm.ctx,sm,&live,false,assume,&marks)
+  _elid_into(sm,&live,false,assume,&marks)
   assert(marks.len==sm.ctx.exprs.len)
   // An unproved invariant cancels even an otherwise provable remainder.
   for i..marks.len:
    expected=i==div || (assume && (i==idx || i==loop_rem))
    assert(marks[i]==expected)
  live.reset_zeros(sm.fns.len)
- verify.compute_elidable_into(sm.ctx,sm,&live,false,true,&marks)
+ _elid_into(sm,&live,false,true,&marks)
  assert(marks.len==0)
 
 test "a range filter constrains the body and can mutate on a skipped iteration":
@@ -49,7 +52,7 @@ _filter_marks(sm *tys.Sema) uses alloc mem io:
  r=verify.run_verify(sm,verify.VerOpts{counts_only=true})
  assert(r.proved==2 && r.unknown==1 && r.disproved==0)
  use live=vec.new<bool>()
- use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ use marks=_elid_live(sm,&live,true,false)
  assert(marks.len==sm.ctx.exprs.len)
  for i..marks.len:
   ex=sm.ctx.exprs[i]
@@ -69,7 +72,7 @@ _branch_marks(sm *tys.Sema) uses alloc mem io:
  r=verify.run_verify(sm,verify.VerOpts{counts_only=true})
  assert(r.proved==3 && r.unknown==2 && r.disproved==0)
  use live=vec.new<bool>()
- use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ use marks=_elid_live(sm,&live,true,false)
  assert(marks.len==sm.ctx.exprs.len)
  // Lines 3 and 4 are dead. Only the elif knows n>0 and only the else keeps d>0.
  divs=0
@@ -96,7 +99,7 @@ _field_defer_marks(sm *tys.Sema) uses alloc mem io:
  r=verify.run_verify(sm,verify.VerOpts{counts_only=true})
  assert(r.proved==2 && r.unknown==2 && r.disproved==0)
  use live=vec.new<bool>()
- use marks=verify.compute_elidable_live(sm.ctx,sm,&live,true,false)
+ use marks=_elid_live(sm,&live,true,false)
  assert(marks.len==sm.ctx.exprs.len)
  for i..marks.len:
   ex=sm.ctx.exprs[i]
@@ -116,5 +119,5 @@ _exit_marks(sm *tys.Sema) uses alloc mem io:
  r=verify.run_verify(sm,verify.VerOpts{counts_only=true})
  assert(r.proved==0 && r.disproved==1 && r.unknown==3)
  use live=vec.new<bool>()
- use marks=verify.compute_elidable_live(sm.ctx,sm,&live,false,false)
+ use marks=_elid_live(sm,&live,false,false)
  assert(marks.len==0)

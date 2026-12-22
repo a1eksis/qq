@@ -1,0 +1,216 @@
+/// Zero-libc Linux AArch64 slab/freelist allocator with per-class ARMv8.0 LL/SC 3-state futex locks.
+///
+/// Layout (16B header immediately before every returned 16B-aligned user pointer `p`):
+/// - Small (`size <= 65536`): `cls in 0..13`, `usable = 16 << cls`, `slot = usable + 16`.
+///   `[p - 16]` holds `cls` (written once at slab carve time); `[p - 8]` holds freelist `next`.
+/// - Large (`size > 65536`): direct `mmap` with `[p - 16] = total_bytes` (4 KiB-aligned `>= 69632`).
+/// - `.bss` state at `heap_off` (64B-aligned): 13 cache-line-padded 64B bins
+///   `{lock u32, pad u32, freelist u64, bump_cur u64, bump_end u64}` + `mt_active u32` at `+832`.
+///   Single-threaded binaries (and multithreaded binaries before the first `clone`) run lock-free.
+
+import a64_asm.*; import a64_rt: emit_glob_addr; import a64_linux: svc
+import linux_abi.*
+
+_TRAP_OOM = 0x12
+_FUTEX_WAIT_PRIV = 128; _FUTEX_WAKE_PRIV = 129
+_NUM_CLASSES = 13
+BINS_SZ = 832 // 13 * 64B cache-line-aligned bins
+MT_OFF_REL = 832
+HEAP_SZ = 896 // 13 bins + dedicated 64B cache line for `mt_active`
+
+// ARMv8.0 LL/SC + spin-wait hint (zero LSE requirement).
+_yield(a *Asm) uses alloc: a.emit(0xd503203f)
+_ldaxr32(a *Asm, rt, rn uint) uses alloc: a.emit(0x885ffc00 | (rn << 5) | rt)
+_stlxr32(a *Asm, rs, rt, rn uint) uses alloc: a.emit(0x8800fc00 | (rs << 16) | (rn << 5) | rt)
+_clrex(a *Asm) uses alloc: a.emit(0xd5033f5f)
+
+_futex_sys(a *Asm, uaddr_r, op, val uint) uses alloc:
+ a.mov_reg(0, uaddr_r); a.movz(1, op, 0); a.movz(2, val, 0)
+ a.movz(3, 0, 0); a.movz(4, 0, 0); a.movz(5, 0, 0)
+ svc(a, SYS_FUTEX)
+
+/// Contended 3-state futex lock slow path (0=unlocked, 1=locked, 2=contended).
+/// Input: `X10 = &bin.lock`, `X12 = observed state (1 or 2)`. Preserves `X9, X10, X11, X16..X29`.
+emit_lock_slow(a *Asm) uint uses alloc:
+ p = a.pos()
+ _clrex(a)
+ a.cmp_imm(12, 2); j_wait = a.reserve()
+ a.movz(15, 32, 0)
+ spin = a.pos()
+ _yield(a)
+ a.ldr_uoff(12, 10, 4, 0); j_busy = a.reserve()
+ a.movz(14, 1, 0)
+ cas = a.pos()
+ _ldaxr32(a, 12, 10); j_cfail = a.reserve()
+ _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas as int) - (a.pos() as int))
+ a.ret()
+ a.patch_cbnz_here(j_cfail, 12); _clrex(a)
+ a.patch_cbnz_here(j_busy, 12)
+ a.cmp_imm(12, 2); j_w2 = a.reserve()
+ a.subs_imm(15, 15, 1); a.b_cc(CC_NE, (spin as int) - (a.pos() as int))
+ xchg = a.pos()
+ a.movz(14, 2, 0)
+ x_in = a.pos()
+ _ldaxr32(a, 12, 10); _stlxr32(a, 13, 14, 10)
+ a.cbnz(13, (x_in as int) - (a.pos() as int))
+ j_ok = a.reserve()
+ a.patch_cc_here(j_wait, CC_EQ); a.patch_cc_here(j_w2, CC_EQ)
+ _futex_sys(a, 10, _FUTEX_WAIT_PRIV, 2)
+ a.b((xchg as int) - (a.pos() as int))
+ a.patch_cbz_here(j_ok, 12); a.ret()
+ p
+
+/// `alloc(X0=size) -> X0`: 16B-aligned pointer (`0 -> 1`, `>= 2^63` or `mmap` failure -> `trap_pos`).
+emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint uses alloc:
+ p = a.pos()
+ a.movz(9, 1, 1); a.cmp(0, 9); j_large = a.reserve() // size > 65536
+ a.movz(12, 16, 0); a.cmp(0, 12); a.csel(12, 0, 12, CC_HI)
+ a.sub_imm(12, 12, 1); a.clz(12, 12); a.movz(9, 60, 0); a.sub(9, 9, 12) // X9 = cls (0..12)
+ emit_glob_addr(a, 10, heap_off); a.add_lsl(10, 10, 9, 6) // X10 = &bins[cls]
+ j_mt_lock = ast.NO
+ if has_threads:
+  emit_glob_addr(a, 11, heap_off + MT_OFF_REL); a.ldr_uoff(11, 11, 4, 0)
+  j_mt_lock = a.reserve()
+ acquired = a.pos()
+ a.ldr_uoff(0, 10, 8, 8); j_bump = a.reserve()
+ a.ldur(12, 0, -8); a.str_uoff(12, 10, 8, 8)
+ unlock = a.pos()
+ j_mt_unlock = ast.NO
+ if has_threads: j_mt_unlock = a.reserve()
+ a.ret()
+ // Fast lazy bump carve from active slab chunk
+ a.patch_cbz_here(j_bump, 0)
+ a.movz(12, 16, 0); a.lslv(12, 12, 9); a.add_imm(13, 12, 16)
+ a.ldp_off(0, 14, 10, 16); a.add(15, 0, 13); a.cmp(15, 14); j_chunk = a.reserve()
+ a.str_uoff(15, 10, 8, 16); a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16)
+ a.b((unlock as int) - (a.pos() as int))
+ // Cold: mmap a new slab chunk (`chunk_sz = max(65536, usable << 3)`)
+ a.patch_cc_here(j_chunk, CC_HI)
+ a.lsl_imm(14, 12, 3); a.movz(15, 1, 1); a.cmp(14, 15); a.csel(14, 15, 14, CC_LO)
+ a.movz(0, 0, 0); a.mov_reg(1, 14); a.movz(2, 3, 0)
+ a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0)
+ svc(a, SYS_MMAP)
+ a.adds_imm(31, 0, 4095); j_oom0 = a.reserve()
+ a.add(15, 0, 13); a.add(14, 0, 14)
+ a.stp_off(15, 14, 10, 16); a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16)
+ a.b((unlock as int) - (a.pos() as int))
+ // Cold: multithreaded per-class lock/unlock
+ if has_threads:
+  a.patch_cbnz_here(j_mt_lock, 11)
+  a.movz(14, 1, 0)
+  cas_lp = a.pos()
+  _ldaxr32(a, 12, 10); j_slow = a.reserve()
+  _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas_lp as int) - (a.pos() as int))
+  a.b((acquired as int) - (a.pos() as int))
+  a.patch_cbnz_here(j_slow, 12)
+  a.stp_pre(FP, LR, SP, -16); a.bl_pos(lock_slow); a.ldp_post(FP, LR, SP, 16)
+  a.b((acquired as int) - (a.pos() as int))
+  a.patch_cbnz_here(j_mt_unlock, 11)
+  u_lp = a.pos()
+  _ldaxr32(a, 12, 10); _stlxr32(a, 13, 31, 10); a.cbnz(13, (u_lp as int) - (a.pos() as int))
+  a.cmp_imm(12, 2); j_wake = a.reserve()
+  a.ret()
+  a.patch_cc_here(j_wake, CC_EQ)
+  a.mov_reg(9, 0); _futex_sys(a, 10, _FUTEX_WAKE_PRIV, 1); a.mov_reg(0, 9); a.ret()
+ // Large direct mmap (`size > 65536`) or OOM (`size >= 2^63`)
+ a.patch_cc_here(j_large, CC_HI)
+ a.cmp_imm(0, 0); j_hi = a.reserve()
+ a.add_imm(9, 0, 15); a.add_imm_lsl12(9, 9, 1)
+ a.movn(10, 4095, 0); a.and_(9, 9, 10)
+ a.movz(0, 0, 0); a.mov_reg(1, 9); a.movz(2, 3, 0)
+ a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0)
+ svc(a, SYS_MMAP)
+ a.adds_imm(31, 0, 4095); j_oom1 = a.reserve()
+ a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16); a.ret()
+ a.patch_cc_here(j_hi, CC_MI); a.patch_cc_here(j_oom0, CC_HS); a.patch_cc_here(j_oom1, CC_HS)
+ a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
+ p
+
+/// `free(X0=ptr)`: returns small blocks to per-class freelist, `munmap`s large blocks.
+emit_free(a *Asm, heap_off, lock_slow uint, has_threads bool) uint uses alloc:
+ p = a.pos()
+ j_null = a.reserve()
+ a.ldur(12, 0, -16); a.cmp_imm(12, _NUM_CLASSES); j_large = a.reserve()
+ a.mov_reg(9, 0) // X9 = ptr (preserved across lock_slow)
+ emit_glob_addr(a, 10, heap_off); a.add_lsl(10, 10, 12, 6)
+ j_mt_lock = ast.NO
+ if has_threads:
+  emit_glob_addr(a, 11, heap_off + MT_OFF_REL); a.ldr_uoff(11, 11, 4, 0)
+  j_mt_lock = a.reserve()
+ acquired = a.pos()
+ a.ldr_uoff(12, 10, 8, 8); a.stur(12, 9, -8); a.str_uoff(9, 10, 8, 8)
+ j_mt_unlock = ast.NO
+ if has_threads: j_mt_unlock = a.reserve()
+ a.patch_cbz_here(j_null, 0); a.ret()
+ if has_threads:
+  a.patch_cbnz_here(j_mt_lock, 11)
+  a.movz(14, 1, 0)
+  cas_lp = a.pos()
+  _ldaxr32(a, 12, 10); j_slow = a.reserve()
+  _stlxr32(a, 13, 14, 10); a.cbnz(13, (cas_lp as int) - (a.pos() as int))
+  a.b((acquired as int) - (a.pos() as int))
+  a.patch_cbnz_here(j_slow, 12)
+  a.stp_pre(FP, LR, SP, -16); a.bl_pos(lock_slow); a.ldp_post(FP, LR, SP, 16)
+  a.b((acquired as int) - (a.pos() as int))
+  a.patch_cbnz_here(j_mt_unlock, 11)
+  u_lp = a.pos()
+  _ldaxr32(a, 12, 10); _stlxr32(a, 13, 31, 10); a.cbnz(13, (u_lp as int) - (a.pos() as int))
+  a.cmp_imm(12, 2); j_wake = a.reserve()
+  a.ret()
+  a.patch_cc_here(j_wake, CC_EQ)
+  _futex_sys(a, 10, _FUTEX_WAKE_PRIV, 1); a.ret()
+ a.patch_cc_here(j_large, CC_HS)
+ a.sub_imm(0, 0, 16); a.mov_reg(1, 12); svc(a, SYS_MUNMAP); a.ret()
+ p
+
+/// `realloc(X0=ptr, X1=size) -> X0`: leaf in-place fast path for small fits, slab grow/shrink, `mremap` for large.
+emit_realloc(a *Asm, alloc_pos, free_pos, mm_pos, trap_pos uint) uint uses alloc:
+ p = a.pos()
+ j_null = a.reserve()
+ a.cbnz(1, 2); a.movz(1, 1, 0)
+ a.cmp_imm(1, 0); j_hi = a.reserve()
+ a.ldur(9, 0, -16); a.cmp_imm(9, _NUM_CLASSES); j_large = a.reserve()
+ a.movz(10, 16, 0); a.lslv(10, 10, 9); a.cmp(1, 10); j_grow = a.reserve()
+ a.ret()
+ // Non-leaf path: small grow or large realloc
+ a.patch_cc_here(j_grow, CC_HI); a.patch_cc_here(j_large, CC_HS)
+ a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
+ a.mov_reg(19, 0); a.mov_reg(20, 1); a.mov_reg(21, 9)
+ a.cmp_imm(21, _NUM_CLASSES); j_do_large = a.reserve()
+ // Small -> larger (small or large): alloc, copy `16 << old_cls`, free old
+ a.mov_reg(0, 20); a.bl_pos(alloc_pos); a.mov_reg(22, 0)
+ a.mov_reg(1, 19); a.movz(2, 16, 0); a.lslv(2, 2, 21); a.bl_pos(mm_pos)
+ a.mov_reg(0, 19); a.bl_pos(free_pos)
+ a.mov_reg(0, 22); j_done0 = a.reserve()
+ // Large realloc (`X21 = old_total >= 69632`)
+ a.patch_cc_here(j_do_large, CC_HS)
+ a.movz(9, 1, 1); a.cmp(20, 9); j_l2l = a.reserve()
+ // Large -> small shrink: alloc small, copy `min(old_total - 16, new_size)`, munmap old
+ a.mov_reg(0, 20); a.bl_pos(alloc_pos); a.mov_reg(22, 0)
+ a.sub_imm(2, 21, 16); a.cmp(2, 20); a.csel(2, 20, 2, CC_HI)
+ a.mov_reg(1, 19); a.bl_pos(mm_pos)
+ a.sub_imm(0, 19, 16); a.mov_reg(1, 21); svc(a, SYS_MUNMAP)
+ a.mov_reg(0, 22); j_done1 = a.reserve()
+ // Large -> large via mremap (with alloc+copy+munmap fallback)
+ a.patch_cc_here(j_l2l, CC_HI)
+ a.add_imm(20, 20, 15); a.add_imm_lsl12(20, 20, 1)
+ a.movn(9, 4095, 0); a.and_(20, 20, 9)
+ a.cmp(20, 21); j_same = a.reserve()
+ a.sub_imm(0, 19, 16); a.mov_reg(1, 21); a.mov_reg(2, 20); a.movz(3, 1, 0)
+ svc(a, SYS_MREMAP)
+ a.adds_imm(31, 0, 4095); j_fb = a.reserve()
+ a.str_uoff(20, 0, 8, 0); a.add_imm(0, 0, 16); j_done2 = a.reserve()
+ a.patch_cc_here(j_fb, CC_HS); a.cmp(20, 21); j_shrink = a.reserve()
+ a.sub_imm(0, 20, 16); a.bl_pos(alloc_pos); a.mov_reg(22, 0)
+ a.mov_reg(1, 19); a.sub_imm(2, 21, 16); a.bl_pos(mm_pos)
+ a.sub_imm(0, 19, 16); a.mov_reg(1, 21); svc(a, SYS_MUNMAP)
+ a.mov_reg(0, 22); j_done3 = a.reserve()
+ a.patch_cc_here(j_same, CC_EQ); a.patch_cc_here(j_shrink, CC_LO)
+ a.mov_reg(0, 19)
+ a.patch_b_here(j_done0); a.patch_b_here(j_done1); a.patch_b_here(j_done2); a.patch_b_here(j_done3)
+ a.ldp_off(21, 22, SP, 32); a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48); a.ret()
+ a.patch_cbz_here(j_null, 0)
+ a.mov_reg(0, 1); a.b((alloc_pos as int) - (a.pos() as int))
+ a.patch_cc_here(j_hi, CC_MI)
+ a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
+ p

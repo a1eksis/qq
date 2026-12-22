@@ -4,7 +4,7 @@ Inspired by ilo’s `JOURNEY.md`, the v0.7.4 survey covered 142 compiler files, 
 
 ## Blind Pilot: JSON Lines Aggregation
 
-Five isolated source histories used the same [JSON Lines task](jsonl/task.txt). Rust, Go, Python and the preserved qq solution passed the same six-case [replay](jsonl/replay.py). A fresh qq pilot used all three allowed submissions without producing compilable source. The [scored attempt record](pilots/20261222_jsonl.jsonl) keeps each source submission and uses `score.cjs` with `o200k_base` and `cl100k_base`.
+Five source histories were recorded against the same [JSON Lines task](jsonl/task.txt). Rust, Go, Python and the preserved qq solution pass the same six cases. A fresh qq pilot used all three allowed submissions without producing compilable source. The [scored attempt record](pilots/20261222_jsonl.jsonl) keeps each source submission and uses `score.cjs` with `o200k_base` and `cl100k_base`. The exact sources can be replayed with [replay_record.py](jsonl/replay_record.py) using `python3 -B bench/agent_cost/jsonl/replay_record.py --qq ./bin/qq`. This rebuilds the four passing final sources against all six cases and confirms that the three fresh qq submissions still fail to compile.
 
 | Pilot | Source attempts | Outcome | Source tokens (`o200k` / `cl100k`) |
 | --- | ---: | --- | ---: |
@@ -14,7 +14,7 @@ Five isolated source histories used the same [JSON Lines task](jsonl/task.txt). 
 | Go | 1 | 6/6 verified | 200 / 199 |
 | Python | 1 | 6/6 verified | 90 / 90 |
 
-These are source-attempt tokens only. The Rust count includes its required `Cargo.toml`. The task prompt, tool queries, compiler diagnostics and other input text are not included, so the table does not measure full interaction cost. The preserved qq run included library discovery and two compiler-feedback repairs. The other language pilots each submitted once. This single task records these pilot outcomes and does not establish a general language advantage.
+These are source-attempt tokens only. The Rust count includes its required `Cargo.toml`. The record does not include prompts or tool transcripts, so it cannot measure full interaction cost or independently verify pilot blindness. The preserved qq run included library discovery and two compiler-feedback repairs. The other language pilots each submitted once. This single task records these pilot outcomes and does not establish a general language advantage.
 
 ## Priorities for new reports
 

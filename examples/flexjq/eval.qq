@@ -1,0 +1,308 @@
+/// Streaming jq AST evaluator operating over flat-arena `val.Store` and `expr.Program`.
+/// Zero `trust`, zero `uses mem`.
+
+import std/math
+import std/regex
+import std/str
+import std/vec
+import builtins
+import expr
+import val
+
+_clamp_idx(raw int,n uint) uint:
+ i=if raw < 0: raw+(n as int) else: raw
+ if i < 0: 0
+ elif (i as uint) > n: n
+ else: i as uint
+
+_eval_one(st *val.Store,prog const *expr.Program,id,cur uint) uint!eval_err uses alloc:
+ tmp=vec.with_cap<uint>(1)
+ eval_into(st,prog,id,cur,&tmp)?
+ if tmp.len==0: return st.add_null()
+ tmp[0]
+
+_build_sort_items(st *val.Store,prog const *expr.Program,cur,key_expr uint) vec.Vec<val.SortItem>!eval_err uses alloc:
+ v=st.vals[cur]
+ if v.kind!=val.V_ARR: fail eval_err
+ si=vec.with_cap<val.SortItem>(v.b)
+ for i..v.b:
+  eid=st.kids[v.a+i]
+  kid=_eval_one(st,prog,key_expr,eid)?
+  si.push(val.make_sort_item(st,kid,eid))
+ val.sort_items(st,&si)
+ si
+
+_eval_regex_call(st *val.Store,prog const *expr.Program,n expr.Node,name str,cur uint,out *vec.Vec<uint>) !eval_err uses alloc:
+ if (name=="test"||name=="match")&&n.b!=1: fail eval_err
+ if (name=="sub"||name=="gsub")&&n.b!=2: fail eval_err
+ rep_buf=str.buf_new()
+ if n.b==2:
+  rv=_eval_one(st,prog,prog.kids[n.a+1],cur)?
+  if st.vals[rv].kind!=val.V_STR: fail eval_err
+  rep_buf.push(val.str_of(st,rv))
+ if n.ridx!=expr.NONE_NODE:
+  if res=builtins.regex_builtin(st,&prog.regexes[n.ridx],name,cur,rep_buf.as_str())?: out.push(res)
+  return
+ pv=_eval_one(st,prog,prog.kids[n.a],cur)?
+ if st.vals[pv].kind!=val.V_STR: fail eval_err
+ pat=str.buf_from(val.str_of(st,pv))
+ re=regex.compile(pat.as_str()) !badregex: fail eval_err
+ if res=builtins.regex_builtin(st,&re,name,cur,rep_buf.as_str())?: out.push(res)
+
+_eval_call(st *val.Store,prog const *expr.Program,n expr.Node,cur uint,out *vec.Vec<uint>) !eval_err uses alloc:
+ name=prog.strs[n.sidx].as_str()
+ if name=="empty"&&n.b==0: return
+ if name=="select"&&n.b==1:
+  preds=vec.with_cap<uint>(1)
+  eval_into(st,prog,prog.kids[n.a],cur,&preds)?
+  for p in preds:
+   if val.truthy(st,p): out.push(cur)
+  return
+ if name=="map"&&n.b==1:
+  v=st.vals[cur]
+  elems=vec.new<uint>()
+  if v.kind==val.V_ARR:
+   for i..v.b: eval_into(st,prog,prog.kids[n.a],st.kids[v.a+i],&elems)?
+  elif v.kind==val.V_OBJ:
+   for i..v.b: eval_into(st,prog,prog.kids[n.a],st.pairs[v.a+i].val,&elems)?
+  else: fail eval_err
+  out.push(st.add_arr(elems.as_slice()))
+  return
+ if name=="sort_by"&&n.b==1:
+  si=_build_sort_items(st,prog,cur,prog.kids[n.a])?
+  elems=vec.with_cap<uint>(si.len)
+  for i..si.len: elems.push(si[i].item)
+  out.push(st.add_arr(elems.as_slice()))
+  return
+ if name=="group_by"&&n.b==1:
+  si=_build_sort_items(st,prog,cur,prog.kids[n.a])?
+  groups=vec.new<uint>()
+  i uint=0
+  while i < si.len:
+   grp=vec.new<uint>()
+   k0=si[i].key
+   grp.push(si[i].item)
+   i++
+   while i < si.len&&val.eq(st,k0,si[i].key):
+    grp.push(si[i].item)
+    i++
+   groups.push(st.add_arr(grp.as_slice()))
+  out.push(st.add_arr(groups.as_slice()))
+  return
+ if name=="unique_by"&&n.b==1:
+  si=_build_sort_items(st,prog,cur,prog.kids[n.a])?
+  elems=vec.new<uint>()
+  for i..si.len:
+   if i > 0&&val.eq(st,si[i - 1].key,si[i].key): continue
+   elems.push(si[i].item)
+  out.push(st.add_arr(elems.as_slice()))
+  return
+ if (name=="min_by"||name=="max_by")&&n.b==1:
+  v=st.vals[cur]
+  if v.kind!=val.V_ARR: fail eval_err
+  if v.b==0 {out.push(st.add_null());return}
+  best=st.kids[v.a]
+  best_k=_eval_one(st,prog,prog.kids[n.a],best)?
+  want_gt=name=="max_by"
+  for i in 1..v.b:
+   cand=st.kids[v.a+i]
+   ck=_eval_one(st,prog,prog.kids[n.a],cand)?
+   c=val.cmp(st,ck,best_k)
+   if (want_gt&&c > 0)||(!want_gt&&c < 0) {best=cand;best_k=ck}
+  out.push(best)
+  return
+ if (name=="any"||name=="all")&&n.b <=1:
+  v=st.vals[cur]
+  if v.kind!=val.V_ARR: fail eval_err
+  want=name=="any"
+  for i..v.b:
+   eid=st.kids[v.a+i]
+   ok=if n.b==0: val.truthy(st,eid)
+   else:
+    ev=_eval_one(st,prog,prog.kids[n.a],eid)?
+    val.truthy(st,ev)
+   if ok==want {out.push(st.add_bool(want));return}
+  out.push(st.add_bool(!want))
+  return
+ if name=="test"||name=="match"||name=="sub"||name=="gsub":
+  _eval_regex_call(st,prog,n,name,cur,out)?
+  return
+ if n.b==0:
+  out.push(builtins.unary_builtin(st,name,cur)?)
+  return
+ if n.b==1:
+  args=vec.with_cap<uint>(1)
+  eval_into(st,prog,prog.kids[n.a],cur,&args)?
+  for a in args: out.push(builtins.arg1_builtin(st,name,cur,a)?)
+  return
+ fail eval_err
+
+_eval_obj_rec(st *val.Store,prog const *expr.Program,start,count,idx,cur uint,acc *vec.Vec<val.Pair>,out *vec.Vec<uint>) !eval_err uses alloc:
+ if idx>=count:
+  out.push(st.add_obj(acc.as_slice()))
+  return
+ kn=prog.kids[start+idx * 2]
+ vn=prog.kids[start+idx * 2+1]
+ ks=vec.with_cap<uint>(1)
+ eval_into(st,prog,kn,cur,&ks)?
+ vs=vec.with_cap<uint>(1)
+ eval_into(st,prog,vn,cur,&vs)?
+ for k in ks:
+  if st.vals[k].kind!=val.V_STR: fail eval_err
+  kv=st.vals[k]
+  for v in vs:
+   acc.push(val.Pair{k_off=kv.a k_len=kv.b val=v})
+   _eval_obj_rec(st,prog,start,count,idx+1,cur,acc,out)?
+   _=acc.pop()
+
+/// Evaluate AST node `id` on input value `cur`, appending 0..N result IDs to `out`.
+eval_into(st *val.Store,prog const *expr.Program,id,cur uint,out *vec.Vec<uint>) !eval_err uses alloc:
+ n=prog.nodes[id]
+ match n.kind:
+  0: out.push(cur)
+  1: out.push(st.add_null())
+  2: out.push(st.add_bool(n.a!=0))
+  3: out.push(st.add_num(n.fval))
+  4: out.push(st.add_str(prog.strs[n.sidx].as_str()))
+  5:
+   v=st.vals[cur]
+   if v.kind==val.V_OBJ:
+    if found=val.obj_get(st,cur,prog.strs[n.sidx].as_str()): out.push(found)
+    else: out.push(st.add_null())
+   elif v.kind==val.V_NULL: out.push(st.add_null())
+   elif !n.opt: fail eval_err
+  6:
+   idxs=vec.with_cap<uint>(1)
+   eval_into(st,prog,n.a,cur,&idxs)?
+   v=st.vals[cur]
+   for idx_id in idxs:
+    iv=st.vals[idx_id]
+    if v.kind==val.V_NULL: out.push(st.add_null())
+    elif v.kind==val.V_ARR&&iv.kind==val.V_NUM:
+     raw=math.trunc(iv.fval) as int
+     pos=if raw < 0: raw+(v.b as int) else: raw
+     if pos>=0&&(pos as uint) < v.b: out.push(st.kids[v.a+(pos as uint)])
+     else: out.push(st.add_null())
+    elif v.kind==val.V_OBJ&&iv.kind==val.V_STR:
+     if found=val.obj_get(st,cur,val.str_of(st,idx_id)): out.push(found)
+     else: out.push(st.add_null())
+    elif !n.opt: fail eval_err
+  7:
+   v=st.vals[cur]
+   if v.kind!=val.V_ARR&&v.kind!=val.V_STR:
+    if v.kind==val.V_NULL {out.push(st.add_null());return}
+    if !n.opt: fail eval_err
+    return
+   slen=v.b
+   lo uint=0
+   hi=slen
+   if n.a!=expr.NONE_NODE:
+    sid=_eval_one(st,prog,n.a,cur)?
+    sv=st.vals[sid]
+    if sv.kind==val.V_NUM: lo=_clamp_idx(math.trunc(sv.fval) as int,slen)
+    elif sv.kind!=val.V_NULL: fail eval_err
+   if n.b!=expr.NONE_NODE:
+    eid=_eval_one(st,prog,n.b,cur)?
+    ev=st.vals[eid]
+    if ev.kind==val.V_NUM: hi=_clamp_idx(math.trunc(ev.fval) as int,slen)
+    elif ev.kind!=val.V_NULL: fail eval_err
+   if hi < lo: hi=lo
+   if v.kind==val.V_ARR:
+    elems=vec.with_cap<uint>(hi - lo)
+    for i in lo..hi: elems.push(st.kids[v.a+i])
+    out.push(st.add_arr(elems.as_slice()))
+   else:
+    sub=str.buf_from(val.str_of(st,cur)[lo..hi])
+    out.push(st.add_str(sub.as_str()))
+  8:
+   v=st.vals[cur]
+   if v.kind==val.V_ARR:
+    for i..v.b: out.push(st.kids[v.a+i])
+   elif v.kind==val.V_OBJ:
+    for i..v.b: out.push(st.pairs[v.a+i].val)
+   elif !n.opt: fail eval_err
+  9:
+   mid=vec.with_cap<uint>(4)
+   eval_into(st,prog,n.a,cur,&mid)?
+   for m in mid: eval_into(st,prog,n.b,m,out)?
+  10:
+   eval_into(st,prog,n.a,cur,out)?
+   eval_into(st,prog,n.b,cur,out)?
+  11:
+   elems=vec.new<uint>()
+   if n.a!=expr.NONE_NODE: eval_into(st,prog,n.a,cur,&elems)?
+   out.push(st.add_arr(elems.as_slice()))
+  12:
+   acc=vec.with_cap<val.Pair>(n.b)
+   _eval_obj_rec(st,prog,n.a,n.b,0,cur,&acc,out)?
+  13:
+   subs=vec.with_cap<uint>(1)
+   eval_into(st,prog,n.a,cur,&subs)?
+   for s in subs:
+    sv=st.vals[s]
+    if sv.kind!=val.V_NUM: fail eval_err
+    out.push(st.add_num(-sv.fval))
+  14:
+   if n.op==expr.OP_ALT:
+    ls=vec.with_cap<uint>(2)
+    eval_into(st,prog,n.a,cur,&ls)?
+    emitted=false
+    for x in ls:
+     if val.truthy(st,x) {out.push(x);emitted=true}
+    if !emitted: eval_into(st,prog,n.b,cur,out)?
+    return
+   if n.op==expr.OP_AND||n.op==expr.OP_OR:
+    ls=vec.with_cap<uint>(1)
+    eval_into(st,prog,n.a,cur,&ls)?
+    short_val=n.op==expr.OP_OR
+    for x in ls:
+     if val.truthy(st,x)==short_val: out.push(st.add_bool(short_val))
+     else:
+      rs=vec.with_cap<uint>(1)
+      eval_into(st,prog,n.b,cur,&rs)?
+      for y in rs: out.push(st.add_bool(val.truthy(st,y)))
+    return
+   ls=vec.with_cap<uint>(1)
+   rs=vec.with_cap<uint>(1)
+   eval_into(st,prog,n.a,cur,&ls)?
+   eval_into(st,prog,n.b,cur,&rs)?
+   for y in rs:
+    for x in ls: out.push(builtins.eval_binop(st,n.op,x,y)?)
+  15:
+   cs=vec.with_cap<uint>(1)
+   eval_into(st,prog,n.a,cur,&cs)?
+   for c in cs:
+    if val.truthy(st,c): eval_into(st,prog,n.b,cur,out)?
+    else: eval_into(st,prog,n.c,cur,out)?
+  16: _eval_call(st,prog,n,cur,out)?
+  _: fail eval_err
+
+/// Evaluate compiled program `prog` on input value `input`.
+eval(st *val.Store,prog const *expr.Program,input uint) vec.Vec<uint>!eval_err uses alloc:
+ out=vec.with_cap<uint>(4)
+ eval_into(st,prog,prog.root,input,&out)?
+ out
+
+test "eval pipelines, sort_by, group_by, regex, sha256, and operators":
+ st=val.store_new()
+ doc=val.parse_json(&st,"{\"items\":[{\"name\":\"beta\",\"ms\":10,\"ok\":true},{\"name\":\"alpha\",\"ms\":12,\"ok\":true},{\"name\":\"gamma\",\"ms\":5,\"ok\":false}]}")?
+ d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
+ p1=expr.compile("[.items[] | select(.ok) | {name, total: .ms}] | sort_by(.name)",&d)?
+ r1=eval(&st,&p1,doc)?
+ out1=str.buf_new()
+ val.stringify_into(&st,r1[0],&out1)
+ assert(out1.as_str()=="[{\"name\":\"alpha\",\"total\":12},{\"name\":\"beta\",\"total\":10}]")
+
+ p2=expr.compile(".items | map(.name | gsub(\"a\"; \"A\")) | join(\",\")",&d)?
+ r2=eval(&st,&p2,doc)?
+ assert(val.str_of(&st,r2[0])=="betA,AlphA,gAmmA")
+
+ p3=expr.compile("\"hello\" | sha256",&d)?
+ r3=eval(&st,&p3,doc)?
+ assert(val.str_of(&st,r3[0])=="2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+ p4=expr.compile(".items | group_by(.ok) | map(length)",&d)?
+ r4=eval(&st,&p4,doc)?
+ out4=str.buf_new()
+ val.stringify_into(&st,r4[0],&out4)
+ assert(out4.as_str()=="[1,2]")

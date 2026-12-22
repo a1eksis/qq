@@ -5,7 +5,7 @@ Compiles focused concurrency, memory-ordering, and ABA stress programs emitted
 via BOTH Selfhost (`./bin/qq`) and Stage 0 (`./target/release/qqc`) C11 backends
 under Clang ThreadSanitizer:
 
-  clang -std=c11 -O1 -g -fno-omit-frame-pointer -fno-strict-aliasing \
+  clang -std=c11 -O1 -gline-tables-only -fno-omit-frame-pointer -fno-strict-aliasing \
         -ffp-contract=off -fsanitize=thread -fno-sanitize-recover=all -pthread \
         <src.c> -lm -o <bin>
 
@@ -41,7 +41,7 @@ CLANG_BIN = os.environ.get("CC") or shutil.which("clang") or "/usr/bin/clang"
 CLANG_TSAN_FLAGS = [
     "-std=c11",
     "-O1",
-    "-g",
+    "-gline-tables-only",
     "-fno-omit-frame-pointer",
     "-fno-strict-aliasing",
     "-ffp-contract=off",
@@ -1216,10 +1216,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _emit_row(res)
         else:
             ordered: List[Optional[RunResult]] = [None] * len(pairs)
+            # Submit largest cases first (LPT) while preserving canonical output ordering.
+            submit_order = sorted(range(len(pairs)), key=lambda i: (-len(pairs[i][0].code), i))
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(pairs))) as pool:
                 futs = {
-                    pool.submit(run_case, case, cname, cbin, workdir, args.timeout, keep_dir, run_sem): idx
-                    for idx, (case, cname, cbin) in enumerate(pairs)
+                    pool.submit(run_case, pairs[idx][0], pairs[idx][1], pairs[idx][2], workdir, args.timeout, keep_dir, run_sem): idx
+                    for idx in submit_order
                 }
                 for fut in as_completed(futs):
                     idx = futs[fut]

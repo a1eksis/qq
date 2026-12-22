@@ -442,7 +442,9 @@ impl Checker<'_> {
             }
             if ae && at == self.types.str_ && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
                 && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
-            if sum.stores_to_global(func, pi + 1) {
+            if pi >= 63 && self.wide_forward(arena, id, args[ai].value, &arg_owns[ai], sum, sc) {
+                ret_esc |= ae;
+            } else if sum.stores_to_global(func, pi + 1) {
                 if ae { self.emit_e122(sc, span, "cannot pass reference to local stack variable into function storing it in a global".into()); }
                 else if !self.globals.is_empty() {
                     let own = arg_owns.get(ai).cloned().unwrap_or_else(|| self.expr_owners(arena, args[ai].value, sum, sc, st));

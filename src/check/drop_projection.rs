@@ -1,4 +1,6 @@
 //! Cleanup after reading or borrowing a freshly constructed owner.
+mod forward;
+
 use super::{collect::Checker, fx::NO_TY, implicit::Temp, safety_state::{Dest, SCtx, State}, safety_sum::SafetySummaries, *};
 
 fn projection_source(arena: &Arena, mut id: ExprId) -> ExprId {

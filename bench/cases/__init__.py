@@ -44,6 +44,7 @@ class Case:
     src_rel: str = "main.qq"
     clear_qq_std: bool = False
     selfhost_strict: bool = False
+    requires_extern: bool = False
 
 
 def build_cases() -> list[Case]:
@@ -51,7 +52,7 @@ def build_cases() -> list[Case]:
     from . import spatial, arithmetic, comparison, evaluation, constants, reflection, builtins, limits, types, effects
     from . import modules, declarations, initialization, parallel, moves, defer, escapes
     from . import aliasing, slices, splits, invalidation, views, fields, guards, mutability, indirect
-    from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor
+    from . import cleanup_alias, iteration, transfer, projection, store_alias, cursor, wide_call
     from . import closures, destruction, replacement, replace, implicit, pending, discard, wire
 
     return [
@@ -85,6 +86,7 @@ def build_cases() -> list[Case]:
         *projection.CASES,
         *store_alias.CASES,
         *cursor.CASES,
+        *wide_call.CASES,
         *cleanup_alias.CASES,
         *invalidation.CASES,
         *views.CASES,

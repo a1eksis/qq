@@ -20,6 +20,7 @@ Tests:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import math
@@ -32,8 +33,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
+
+_CTYPES_LOCK = threading.Lock()
+WANT_DYLIB_MATH_EXPORTS = {
+    "vec2_add", "vec2_dist", "bbox_area", "bbox_from_points",
+    "dot_product", "l2_norm", "scale_all", "axpy", "ascii_checksum",
+}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
@@ -935,7 +943,16 @@ def coff_exports(obj: str) -> set[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", default=DEFAULT_QQ, help="Path to qq binary")
+    ap.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 8),
+        help="Parallel worker count (default: min(cpu_count, 8))",
+    )
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
     qq = os.path.abspath(args.qq)
     if not (os.path.isfile(qq) and os.access(qq, os.X_OK)):
         print(f"error: qq binary not found: {qq}", file=sys.stderr)
@@ -957,9 +974,9 @@ def main() -> int:
             open(os.path.join(d, "calc.qq"), "w", encoding="utf-8").write(LIBCALC_SRC)
             open(os.path.join(d, "withmain.qq"), "w", encoding="utf-8").write(LIBWITHMAIN_SRC)
             open(os.path.join(d, "noexp.qq"), "w", encoding="utf-8").write(NO_EXPORTS_SRC)
+        dm_src = os.path.join(ROOT, "examples", "dylib_math.qq")
 
-        # 1. Dev and --release builds of libcalc.dylib + --emit-header
-        for mode_lbl, extra in (("dev", []), ("release", ["--release"])):
+        def _sec_libcalc(mode_lbl: str, extra: list[str]) -> str:
             out_dir = os.path.join(tmp, f"out_{mode_lbl}")
             os.makedirs(out_dir)
             dylib = os.path.join(out_dir, "libcalc.dylib")
@@ -972,16 +989,14 @@ def main() -> int:
             hdr_txt = open(hdr_p, "r", encoding="utf-8").read()
             verify_header_text(hdr_txt)
 
-            # Symbol visibility check
             syms = exported_symbols(dylib)
             assert syms == EXPECTED_LIBCALC_EXPORTS, f"symbol mismatch ({mode_lbl}): diff={syms ^ EXPECTED_LIBCALC_EXPORTS}"
             for s in syms:
                 assert not s.startswith("qqf_") and not s.startswith("qqg_") and s != "main"
 
-            # Python ctypes live verification
-            verify_ctypes(dylib)
+            with _CTYPES_LOCK:
+                verify_ctypes(dylib)
 
-            # C11 consumer compiled with -Wall -Wextra -Werror -Wstrict-prototypes
             c_src = os.path.join(out_dir, "consumer.c")
             c_bin = os.path.join(out_dir, "consumer_c")
             open(c_src, "w", encoding="utf-8").write(C_CONSUMER_SRC)
@@ -994,7 +1009,6 @@ def main() -> int:
             check_ok(rr, f"run C11 consumer ({mode_lbl})")
             assert "C_CONSUMER_OK" in rr.stdout
 
-            # C++11 consumer check
             cpp_src = os.path.join(out_dir, "consumer.cpp")
             cpp_bin = os.path.join(out_dir, "consumer_cpp")
             open(cpp_src, "w", encoding="utf-8").write(CPP_CONSUMER_SRC)
@@ -1006,150 +1020,151 @@ def main() -> int:
             rr2 = run([cpp_bin])
             check_ok(rr2, f"run C++11 consumer ({mode_lbl})")
             assert "CPP_CONSUMER_OK" in rr2.stdout
-            print(f"  PASS  libcalc ({mode_lbl}): {len(syms)} exports, ctypes + C11 + C++11 + nm -gU")
+            return f"  PASS  libcalc ({mode_lbl}): {len(syms)} exports, ctypes + C11 + C++11 + nm -gU"
 
-        # 2. Reproducibility across distinct directories (both .h and .dylib!)
-        r_a = os.path.join(tmp, "repro_a")
-        r_b = os.path.join(tmp, "repro_b")
-        os.makedirs(r_a)
-        os.makedirs(r_b)
-        da, ha = os.path.join(r_a, "libcalc.dylib"), os.path.join(r_a, "libcalc.h")
-        db, hb = os.path.join(r_b, "libcalc.dylib"), os.path.join(r_b, "libcalc.h")
-        check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", da, "calc.qq"], cwd=src_a), "repro A")
-        check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", db, "calc.qq"], cwd=src_b), "repro B")
-        assert open(ha, "rb").read() == open(hb, "rb").read(), "header not reproducible"
-        if platform.system() == "Darwin":
-            assert open(da, "rb").read() == open(db, "rb").read(), "dylib not bit-for-bit reproducible"
-            r_id = run(["otool", "-D", da])
-            check_ok(r_id, "otool -D")
-            assert "@rpath/libcalc.dylib" in r_id.stdout
-            r_str = run(["strings", da])
-            check_ok(r_str, "strings")
-            leaks = [ln for ln in r_str.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln or "/var/folders/" in ln]
-            assert not leaks, f"path leak in dylib: {leaks[:3]}"
-        print("  PASS  reproducibility: bit-exact .h + .dylib, @rpath install_name, 0 path leaks")
+        def _sec_repro() -> str:
+            r_a = os.path.join(tmp, "repro_a")
+            r_b = os.path.join(tmp, "repro_b")
+            os.makedirs(r_a)
+            os.makedirs(r_b)
+            da, ha = os.path.join(r_a, "libcalc.dylib"), os.path.join(r_a, "libcalc.h")
+            db, hb = os.path.join(r_b, "libcalc.dylib"), os.path.join(r_b, "libcalc.h")
+            check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", da, "calc.qq"], cwd=src_a), "repro A")
+            check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", db, "calc.qq"], cwd=src_b), "repro B")
+            assert open(ha, "rb").read() == open(hb, "rb").read(), "header not reproducible"
+            if platform.system() == "Darwin":
+                assert open(da, "rb").read() == open(db, "rb").read(), "dylib not bit-for-bit reproducible"
+                r_id = run(["otool", "-D", da])
+                check_ok(r_id, "otool -D")
+                assert "@rpath/libcalc.dylib" in r_id.stdout
+                r_str = run(["strings", da])
+                check_ok(r_str, "strings")
+                leaks = [ln for ln in r_str.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln or "/var/folders/" in ln]
+                assert not leaks, f"path leak in dylib: {leaks[:3]}"
+            return "  PASS  reproducibility: bit-exact .h + .dylib, @rpath install_name, 0 path leaks"
 
-        # 3. Default output naming (-t dylib -> lib<stem>.dylib, -t so -> lib<stem>.so) + --emit-header=<p> + --header <p>
-        def_dir = os.path.join(tmp, "def_out")
-        os.makedirs(def_dir)
-        shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(def_dir, "calc.qq"))
-        check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "calc.qq"], cwd=def_dir), "default dylib out")
-        assert os.path.isfile(os.path.join(def_dir, "libcalc.dylib"))
-        assert os.path.isfile(os.path.join(def_dir, "libcalc.h"))
-        custom_h1 = os.path.join(def_dir, "custom_eq.h")
-        custom_h2 = os.path.join(def_dir, "custom_sp.h")
-        check_ok(run([qq, "build", "-t", "so", f"--emit-header={custom_h1}", "calc.qq"], cwd=def_dir), "default so out")
-        so_path = os.path.join(def_dir, "libcalc.so")
-        assert os.path.isfile(so_path) and os.path.isfile(custom_h1)
-        verify_ctypes(so_path)
-        assert open(custom_h1, "rb").read() == open(os.path.join(def_dir, "libcalc.h"), "rb").read()
-        check_ok(run([qq, "build", "-t", "so", "--header", custom_h2, "-o", os.path.join(def_dir, "alt.so"), "calc.qq"], cwd=def_dir), "--header <path>")
-        assert open(custom_h2, "rb").read() == open(custom_h1, "rb").read()
-        print("  PASS  -t so + default output names + --emit-header=<path> + --header <path>")
+        def _sec_default_so() -> str:
+            def_dir = os.path.join(tmp, "def_out")
+            os.makedirs(def_dir)
+            shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(def_dir, "calc.qq"))
+            check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "calc.qq"], cwd=def_dir), "default dylib out")
+            assert os.path.isfile(os.path.join(def_dir, "libcalc.dylib"))
+            assert os.path.isfile(os.path.join(def_dir, "libcalc.h"))
+            custom_h1 = os.path.join(def_dir, "custom_eq.h")
+            custom_h2 = os.path.join(def_dir, "custom_sp.h")
+            check_ok(run([qq, "build", "-t", "so", f"--emit-header={custom_h1}", "calc.qq"], cwd=def_dir), "default so out")
+            so_path = os.path.join(def_dir, "libcalc.so")
+            assert os.path.isfile(so_path) and os.path.isfile(custom_h1)
+            with _CTYPES_LOCK:
+                verify_ctypes(so_path)
+            assert open(custom_h1, "rb").read() == open(os.path.join(def_dir, "libcalc.h"), "rb").read()
+            check_ok(run([qq, "build", "-t", "so", "--header", custom_h2, "-o", os.path.join(def_dir, "alt.so"), "calc.qq"], cwd=def_dir), "--header <path>")
+            assert open(custom_h2, "rb").read() == open(custom_h1, "rb").read()
+            return "  PASS  -t so + default output names + --emit-header=<path> + --header <path>"
 
-        # 4. Library WITH main() and inline test blocks
-        wm_dir = os.path.join(tmp, "withmain")
-        os.makedirs(wm_dir)
-        wm_lib = os.path.join(wm_dir, "libwm.dylib")
-        wm_hdr = os.path.join(wm_dir, "libwm.h")
-        check_ok(run([qq, "test", "withmain.qq"], cwd=src_a), "qq test withmain.qq")
-        check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "-o", wm_lib, "withmain.qq"], cwd=src_a), "build withmain dylib")
-        wm_syms = exported_symbols(wm_lib)
-        assert wm_syms == {"triple"}, f"expected only triple, got {wm_syms}"
-        lib_wm = ctypes.CDLL(wm_lib)
-        lib_wm.triple.argtypes = [ctypes.c_int64]
-        lib_wm.triple.restype = ctypes.c_int64
-        assert lib_wm.triple(14) == 42
-        assert "extern int64_t triple(int64_t x);" in open(wm_hdr, "r", encoding="utf-8").read()
-        print("  PASS  withmain.qq (main + inline tests stripped, only `triple` exported)")
+        def _sec_withmain() -> str:
+            wm_dir = os.path.join(tmp, "withmain")
+            os.makedirs(wm_dir)
+            wm_lib = os.path.join(wm_dir, "libwm.dylib")
+            wm_hdr = os.path.join(wm_dir, "libwm.h")
+            check_ok(run([qq, "test", "withmain.qq"], cwd=src_a), "qq test withmain.qq")
+            check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "-o", wm_lib, "withmain.qq"], cwd=src_a), "build withmain dylib")
+            wm_syms = exported_symbols(wm_lib)
+            assert wm_syms == {"triple"}, f"expected only triple, got {wm_syms}"
+            with _CTYPES_LOCK:
+                lib_wm = ctypes.CDLL(wm_lib)
+                lib_wm.triple.argtypes = [ctypes.c_int64]
+                lib_wm.triple.restype = ctypes.c_int64
+                assert lib_wm.triple(14) == 42
+            assert "extern int64_t triple(int64_t x);" in open(wm_hdr, "r", encoding="utf-8").read()
+            return "  PASS  withmain.qq (main + inline tests stripped, only `triple` exported)"
 
-        # 5. Direct stdlib build (`std/crypto.qq`)
-        std_dir = os.path.join(tmp, "std_crypto")
-        os.makedirs(std_dir)
-        cr_lib = os.path.join(std_dir, "libcrypto.dylib")
-        cr_hdr = os.path.join(std_dir, "libcrypto.h")
-        check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", cr_lib, os.path.join(STD_DIR, "crypto.qq")]), "build std/crypto.qq dylib")
-        cr_syms = exported_symbols(cr_lib)
-        assert "sha256" in cr_syms and "sha256_init" in cr_syms
-        cr_c = os.path.join(std_dir, "check_hdr.c")
-        open(cr_c, "w", encoding="utf-8").write('#include "libcrypto.h"\nint main(void) { Sha256 s = sha256_init(); (void)s; return 0; }\n')
-        check_ok(run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{std_dir}", cr_c, cr_lib, f"-Wl,-rpath,{std_dir}", "-o", os.path.join(std_dir, "check_hdr")]), "compile std/crypto header consumer")
-        lib_cr = ctypes.CDLL(cr_lib)
-        lib_cr.sha256.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
-        lib_cr.sha256.restype = None
-        out32 = (ctypes.c_uint8 * 32)()
-        lib_cr.sha256(b"qq std/crypto dylib", 19, out32)
-        assert bytes(out32) == hashlib.sha256(b"qq std/crypto dylib").digest()
-        print(f"  PASS  direct std/crypto.qq -> libcrypto.dylib ({len(cr_syms)} exports, ctypes SHA-256 + C11 header)")
+        def _sec_std_crypto() -> str:
+            std_dir = os.path.join(tmp, "std_crypto")
+            os.makedirs(std_dir)
+            cr_lib = os.path.join(std_dir, "libcrypto.dylib")
+            check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", cr_lib, os.path.join(STD_DIR, "crypto.qq")]), "build std/crypto.qq dylib")
+            cr_syms = exported_symbols(cr_lib)
+            assert "sha256" in cr_syms and "sha256_init" in cr_syms
+            cr_c = os.path.join(std_dir, "check_hdr.c")
+            open(cr_c, "w", encoding="utf-8").write('#include "libcrypto.h"\nint main(void) { Sha256 s = sha256_init(); (void)s; return 0; }\n')
+            check_ok(run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{std_dir}", cr_c, cr_lib, f"-Wl,-rpath,{std_dir}", "-o", os.path.join(std_dir, "check_hdr")]), "compile std/crypto header consumer")
+            with _CTYPES_LOCK:
+                lib_cr = ctypes.CDLL(cr_lib)
+                lib_cr.sha256.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
+                lib_cr.sha256.restype = None
+                out32 = (ctypes.c_uint8 * 32)()
+                lib_cr.sha256(b"qq std/crypto dylib", 19, out32)
+                assert bytes(out32) == hashlib.sha256(b"qq std/crypto dylib").digest()
+            return f"  PASS  direct std/crypto.qq -> libcrypto.dylib ({len(cr_syms)} exports, ctypes SHA-256 + C11 header)"
 
-        # 6. Error checks
-        for tgt in ("dylib", "staticlib", "dll"):
-            r_noexp = run([qq, "build", "-t", tgt, "noexp.qq"], cwd=src_a)
-            assert r_noexp.returncode != 0 and "no C-ABI exportable" in r_noexp.stderr, f"expected export error ({tgt}), got rc={r_noexp.returncode} err={r_noexp.stderr}"
+        def _sec_errors() -> str:
+            for tgt in ("dylib", "staticlib", "dll"):
+                r_noexp = run([qq, "build", "-t", tgt, "noexp.qq"], cwd=src_a)
+                assert r_noexp.returncode != 0 and "no C-ABI exportable" in r_noexp.stderr, f"expected export error ({tgt}), got rc={r_noexp.returncode} err={r_noexp.stderr}"
 
-        r_badhdr = run([qq, "build", "-t", "native", "--emit-header", "withmain.qq"], cwd=src_a)
-        assert r_badhdr.returncode != 0 and "--emit-header requires" in r_badhdr.stderr
+            r_badhdr = run([qq, "build", "-t", "native", "--emit-header", "withmain.qq"], cwd=src_a)
+            assert r_badhdr.returncode != 0 and "--emit-header requires" in r_badhdr.stderr
 
-        for tgt in ("native", "dylib", "staticlib"):
-            r_baddef = run([qq, "build", "-t", tgt, "--emit-def", "withmain.qq"], cwd=src_a)
-            assert r_baddef.returncode != 0 and "--emit-def requires -t dll" in r_baddef.stderr
+            for tgt in ("native", "dylib", "staticlib"):
+                r_baddef = run([qq, "build", "-t", tgt, "--emit-def", "withmain.qq"], cwd=src_a)
+                assert r_baddef.returncode != 0 and "--emit-def requires -t dll" in r_baddef.stderr
 
-        for tgt in ("dylib", "so", "staticlib", "dll"):
-            r_badrun = run([qq, "run", "-t", tgt, "withmain.qq"], cwd=src_a)
-            assert r_badrun.returncode != 0 and "unsupported target" in r_badrun.stderr
-        print("  PASS  error checks (zero exports, --emit-header/--emit-def guards, run -t dylib|so|staticlib|dll)")
+            for tgt in ("dylib", "so", "staticlib", "dll"):
+                r_badrun = run([qq, "run", "-t", tgt, "withmain.qq"], cwd=src_a)
+                assert r_badrun.returncode != 0 and "unsupported target" in r_badrun.stderr
+            return "  PASS  error checks (zero exports, --emit-header/--emit-def guards, run -t dylib|so|staticlib|dll)"
 
-        # 7. C11/C++11/C++20/POSIX identifier collision hygiene regressions
-        hyg_dir = os.path.join(tmp, "hygiene")
-        os.makedirs(hyg_dir)
-        open(os.path.join(hyg_dir, "hygiene.qq"), "w", encoding="utf-8").write(HYGIENE_SRC)
-        open(os.path.join(hyg_dir, "all_colliding.qq"), "w", encoding="utf-8").write(ALL_COLLIDING_SRC)
-        hyg_lib = os.path.join(hyg_dir, "libhygiene.dylib")
-        hyg_hdr = os.path.join(hyg_dir, "libhygiene.h")
-        check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "-o", hyg_lib, "hygiene.qq"], cwd=hyg_dir), "build hygiene dylib")
-        hyg_syms = exported_symbols(hyg_lib)
-        assert hyg_syms == {"mix_reserved", "mix_pair"}, f"unexpected hygiene exports: {hyg_syms}"
-        hyg_hdr_txt = open(hyg_hdr, "r", encoding="utf-8").read()
-        for forbidden in (
-            "struct FILE", "struct EOF", "struct BoxE", "struct _ReservedLead",
-            "printf(", "malloc(", "errno(", "concept(", "_Atomic(", "take_file(", "take_eof(", "take_boxe(",
-        ):
-            assert forbidden not in hyg_hdr_txt, f"colliding symbol leaked into hygiene header: {forbidden}"
-        hyg_c = os.path.join(hyg_dir, "hyg_c.c")
-        hyg_c_bin = os.path.join(hyg_dir, "hyg_c")
-        open(hyg_c, "w", encoding="utf-8").write(HYGIENE_C_CONSUMER_SRC)
-        check_ok(
-            run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{hyg_dir}", hyg_c, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-lm", "-o", hyg_c_bin]),
-            "compile hygiene C11 consumer",
-        )
-        r_hc = run([hyg_c_bin])
-        check_ok(r_hc, "run hygiene C11 consumer")
-        assert "HYGIENE_C_OK" in r_hc.stdout
-        hyg_cpp = os.path.join(hyg_dir, "hyg_cpp.cpp")
-        hyg_cpp_bin = os.path.join(hyg_dir, "hyg_cpp")
-        open(hyg_cpp, "w", encoding="utf-8").write(HYGIENE_CPP_CONSUMER_SRC)
-        check_ok(
-            run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{hyg_dir}", hyg_cpp, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-o", hyg_cpp_bin]),
-            "compile hygiene C++11 consumer",
-        )
-        r_hcpp = run([hyg_cpp_bin])
-        check_ok(r_hcpp, "run hygiene C++11 consumer")
-        assert "HYGIENE_CPP_OK" in r_hcpp.stdout
-        r_allcol = run([qq, "build", "-t", "dylib", "all_colliding.qq"], cwd=hyg_dir)
-        assert r_allcol.returncode != 0 and "no C-ABI exportable" in r_allcol.stderr, f"expected zero-export error for all_colliding, got rc={r_allcol.returncode} err={r_allcol.stderr}"
-        print("  PASS  C11/C++11/C++20/POSIX hygiene regressions (reserved fns/structs skipped, params sanitized, C11+C++11 -Werror)")
+        def _sec_hygiene() -> str:
+            hyg_dir = os.path.join(tmp, "hygiene")
+            os.makedirs(hyg_dir)
+            open(os.path.join(hyg_dir, "hygiene.qq"), "w", encoding="utf-8").write(HYGIENE_SRC)
+            open(os.path.join(hyg_dir, "all_colliding.qq"), "w", encoding="utf-8").write(ALL_COLLIDING_SRC)
+            hyg_lib = os.path.join(hyg_dir, "libhygiene.dylib")
+            hyg_hdr = os.path.join(hyg_dir, "libhygiene.h")
+            check_ok(run([qq, "build", "-t", "dylib", "--emit-header", "-o", hyg_lib, "hygiene.qq"], cwd=hyg_dir), "build hygiene dylib")
+            hyg_syms = exported_symbols(hyg_lib)
+            assert hyg_syms == {"mix_reserved", "mix_pair"}, f"unexpected hygiene exports: {hyg_syms}"
+            hyg_hdr_txt = open(hyg_hdr, "r", encoding="utf-8").read()
+            for forbidden in (
+                "struct FILE", "struct EOF", "struct BoxE", "struct _ReservedLead",
+                "printf(", "malloc(", "errno(", "concept(", "_Atomic(", "take_file(", "take_eof(", "take_boxe(",
+            ):
+                assert forbidden not in hyg_hdr_txt, f"colliding symbol leaked into hygiene header: {forbidden}"
+            hyg_c = os.path.join(hyg_dir, "hyg_c.c")
+            hyg_c_bin = os.path.join(hyg_dir, "hyg_c")
+            open(hyg_c, "w", encoding="utf-8").write(HYGIENE_C_CONSUMER_SRC)
+            check_ok(
+                run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{hyg_dir}", hyg_c, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-lm", "-o", hyg_c_bin]),
+                "compile hygiene C11 consumer",
+            )
+            r_hc = run([hyg_c_bin])
+            check_ok(r_hc, "run hygiene C11 consumer")
+            assert "HYGIENE_C_OK" in r_hc.stdout
+            hyg_cpp = os.path.join(hyg_dir, "hyg_cpp.cpp")
+            hyg_cpp_bin = os.path.join(hyg_dir, "hyg_cpp")
+            open(hyg_cpp, "w", encoding="utf-8").write(HYGIENE_CPP_CONSUMER_SRC)
+            check_ok(
+                run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{hyg_dir}", hyg_cpp, hyg_lib, f"-Wl,-rpath,{hyg_dir}", "-o", hyg_cpp_bin]),
+                "compile hygiene C++11 consumer",
+            )
+            r_hcpp = run([hyg_cpp_bin])
+            check_ok(r_hcpp, "run hygiene C++11 consumer")
+            assert "HYGIENE_CPP_OK" in r_hcpp.stdout
+            r_allcol = run([qq, "build", "-t", "dylib", "all_colliding.qq"], cwd=hyg_dir)
+            assert r_allcol.returncode != 0 and "no C-ABI exportable" in r_allcol.stderr, f"expected zero-export error for all_colliding, got rc={r_allcol.returncode} err={r_allcol.stderr}"
+            return "  PASS  C11/C++11/C++20/POSIX hygiene regressions (reserved fns/structs skipped, params sanitized, C11+C++11 -Werror)"
 
-        # 8. Showcase example `examples/dylib_math.qq`
-        dm_src = os.path.join(ROOT, "examples", "dylib_math.qq")
-        if os.path.isfile(dm_src):
+        def _sec_dylib_math() -> str | None:
+            if not os.path.isfile(dm_src):
+                return None
             dm_dir = os.path.join(tmp, "dylib_math")
             os.makedirs(dm_dir)
             dm_lib = os.path.join(dm_dir, "libdylib_math.dylib")
             dm_hdr = os.path.join(dm_dir, "libdylib_math.h")
             check_ok(run([qq, "build", "-t", "dylib", "--release", "--emit-header", "-o", dm_lib, dm_src]), "build examples/dylib_math.qq")
             dm_syms = exported_symbols(dm_lib)
-            want_dm = {"vec2_add", "vec2_dist", "bbox_area", "bbox_from_points", "dot_product", "l2_norm", "scale_all", "axpy", "ascii_checksum"}
-            assert dm_syms == want_dm, f"dylib_math exports mismatch: {dm_syms ^ want_dm}"
+            assert dm_syms == WANT_DYLIB_MATH_EXPORTS, f"dylib_math exports mismatch: {dm_syms ^ WANT_DYLIB_MATH_EXPORTS}"
             assert os.path.isfile(dm_hdr)
             dm_c = os.path.join(dm_dir, "dm_consumer.c")
             dm_bin = os.path.join(dm_dir, "dm_consumer")
@@ -1161,245 +1176,244 @@ def main() -> int:
             r_dm = run([dm_bin])
             check_ok(r_dm, "run examples/dylib_math.qq C11 consumer")
             assert "DYLIB_MATH_C_OK" in r_dm.stdout
-            print(f"  PASS  examples/dylib_math.qq ({len(dm_syms)} exports, release dylib + C11 -Werror consumer)")
+            return f"  PASS  examples/dylib_math.qq ({len(dm_syms)} exports, release dylib + C11 -Werror consumer)"
 
-        # 9. Native static library (`-t staticlib --emit-header`): dev & release, default naming, C11/C++11, repro, -fPIC
-        for mode_lbl, extra in (("dev", []), ("release", ["--release"])):
-            st_dir = os.path.join(tmp, f"static_{mode_lbl}")
-            os.makedirs(st_dir)
-            st_lib = os.path.join(st_dir, "libcalc.a")
-            st_hdr = os.path.join(st_dir, "libcalc.h")
-            check_ok(run([qq, "build", "-t", "staticlib", *extra, "--emit-header", "-o", st_lib, "calc.qq"], cwd=src_a), f"build libcalc.a ({mode_lbl})")
-            assert os.path.isfile(st_lib) and os.path.isfile(st_hdr)
-            verify_header_text(open(st_hdr, "r", encoding="utf-8").read())
-            st_syms = exported_symbols(st_lib)
-            assert st_syms == EXPECTED_LIBCALC_EXPORTS, f"staticlib symbol mismatch ({mode_lbl}): diff={st_syms ^ EXPECTED_LIBCALC_EXPORTS}"
-            st_c = os.path.join(st_dir, "consumer.c")
-            st_c_bin = os.path.join(st_dir, "consumer_c")
-            open(st_c, "w", encoding="utf-8").write(C_CONSUMER_SRC)
+        def _sec_staticlib() -> str:
+            # Build static repro A first so the 1.1s timestamp separation overlaps with dev/release/dylib_math.
+            sr_a = os.path.join(tmp, "st_repro_a")
+            sr_b = os.path.join(tmp, "st_repro_b")
+            os.makedirs(sr_a)
+            os.makedirs(sr_b)
+            sa, sha = os.path.join(sr_a, "libcalc.a"), os.path.join(sr_a, "libcalc.h")
+            sb, shb = os.path.join(sr_b, "libcalc.a"), os.path.join(sr_b, "libcalc.h")
+            check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "-o", sa, "calc.qq"], cwd=src_a), "static repro A")
+            t_repro_a = time.monotonic()
+
+            for mode_lbl, extra in (("dev", []), ("release", ["--release"])):
+                st_dir = os.path.join(tmp, f"static_{mode_lbl}")
+                os.makedirs(st_dir)
+                st_lib = os.path.join(st_dir, "libcalc.a")
+                st_hdr = os.path.join(st_dir, "libcalc.h")
+                check_ok(run([qq, "build", "-t", "staticlib", *extra, "--emit-header", "-o", st_lib, "calc.qq"], cwd=src_a), f"build libcalc.a ({mode_lbl})")
+                assert os.path.isfile(st_lib) and os.path.isfile(st_hdr)
+                verify_header_text(open(st_hdr, "r", encoding="utf-8").read())
+                st_syms = exported_symbols(st_lib)
+                assert st_syms == EXPECTED_LIBCALC_EXPORTS, f"staticlib symbol mismatch ({mode_lbl}): diff={st_syms ^ EXPECTED_LIBCALC_EXPORTS}"
+                st_c = os.path.join(st_dir, "consumer.c")
+                st_c_bin = os.path.join(st_dir, "consumer_c")
+                open(st_c, "w", encoding="utf-8").write(C_CONSUMER_SRC)
+                check_ok(
+                    run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{st_dir}", st_c, st_lib, "-lm", "-o", st_c_bin]),
+                    f"link libcalc.a C11 ({mode_lbl})",
+                )
+                r_sc = run([st_c_bin])
+                check_ok(r_sc, f"run libcalc.a C11 ({mode_lbl})")
+                assert "C_CONSUMER_OK" in r_sc.stdout
+                st_cpp = os.path.join(st_dir, "consumer.cpp")
+                st_cpp_bin = os.path.join(st_dir, "consumer_cpp")
+                open(st_cpp, "w", encoding="utf-8").write(CPP_CONSUMER_SRC)
+                check_ok(
+                    run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{st_dir}", st_cpp, st_lib, "-lm", "-o", st_cpp_bin]),
+                    f"link libcalc.a C++11 ({mode_lbl})",
+                )
+                r_scpp = run([st_cpp_bin])
+                check_ok(r_scpp, f"run libcalc.a C++11 ({mode_lbl})")
+                assert "CPP_CONSUMER_OK" in r_scpp.stdout
+
+            if os.name == "posix":
+                win_nm_dir = os.path.join(tmp, "st_win_name")
+                os.makedirs(win_nm_dir)
+                for src, name in ((r"C:\src\st_name.qq", "st_name"), ("D:st_rel.qq", "st_rel")):
+                    with open(os.path.join(win_nm_dir, src), "w", encoding="utf-8") as f:
+                        f.write("square(x int) int: x*x\n")
+                    for host, stem in (("Windows_NT", name), ("POSIX", src[:-3])):
+                        cmd = [qq, "build", "-t", "staticlib", "--emit-header", src]
+                        check_ok(run(cmd, cwd=win_nm_dir, env=dict(os.environ, OS=host)), f"default name ({host})")
+                        assert all(os.path.isfile(os.path.join(win_nm_dir, f"lib{stem}.{ext}")) for ext in ("a", "h"))
+
+            if os.path.isfile(dm_src):
+                dm_st = os.path.join(tmp, "st_dylib_math")
+                os.makedirs(dm_st)
+                check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", dm_src], cwd=dm_st), "default staticlib dylib_math")
+                dm_a = os.path.join(dm_st, "libdylib_math.a")
+                dm_ah = os.path.join(dm_st, "libdylib_math.h")
+                assert os.path.isfile(dm_a) and os.path.isfile(dm_ah)
+                assert exported_symbols(dm_a) == WANT_DYLIB_MATH_EXPORTS
+                dm_sc = os.path.join(dm_st, "dm_st.c")
+                dm_sbin = os.path.join(dm_st, "dm_st")
+                open(dm_sc, "w", encoding="utf-8").write(DYLIB_MATH_C_CONSUMER_SRC)
+                check_ok(
+                    run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dm_st}", dm_sc, dm_a, "-lm", "-o", dm_sbin]),
+                    "link libdylib_math.a C11",
+                )
+                r_dms = run([dm_sbin])
+                check_ok(r_dms, "run libdylib_math.a C11")
+                assert "DYLIB_MATH_C_OK" in r_dms.stdout
+                ds_lib = os.path.join(dm_st, "libwrapped.dylib" if platform.system() == "Darwin" else "libwrapped.so")
+                link_flags = [f"-Wl,-force_load,{dm_a}"] if platform.system() == "Darwin" else ["-Wl,--whole-archive", dm_a, "-Wl,--no-whole-archive", "-lm"]
+                check_ok(run(["clang", "-shared", *link_flags, "-o", ds_lib]), "link staticlib into downstream shared lib")
+                with _CTYPES_LOCK:
+                    wlib = ctypes.CDLL(ds_lib)
+                    wlib.ascii_checksum.argtypes = [QqStr]
+                    wlib.ascii_checksum.restype = ctypes.c_uint64
+                    qfb, _kfb = make_qq_str(b"foobar")
+                    assert wlib.ascii_checksum(qfb) == 0x85944171F73967E8
+
+            rem = 1.1 - (time.monotonic() - t_repro_a)
+            if rem > 0:
+                time.sleep(rem)
+            check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "-o", sb, "calc.qq"], cwd=src_b), "static repro B")
+            assert open(sha, "rb").read() == open(shb, "rb").read(), "staticlib header not reproducible"
+            assert open(sa, "rb").read() == open(sb, "rb").read(), "staticlib .a not bit-for-bit reproducible"
+            r_sstr = run(["strings", sa])
+            check_ok(r_sstr, "strings libcalc.a")
+            st_leaks = [ln for ln in r_sstr.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln or "/var/folders/" in ln]
+            assert not st_leaks, f"path leak in staticlib: {st_leaks[:3]}"
+            return "  PASS  -t staticlib (dev & release libcalc + dylib_math, C11/C++11, bit-exact .a/.h, 0 path leaks, -fPIC)"
+
+        def _sec_two_static() -> str:
+            two_dir = os.path.join(tmp, "two_static")
+            os.makedirs(two_dir)
+            open(os.path.join(two_dir, "alpha.qq"), "w", encoding="utf-8").write(ALPHA_SRC)
+            open(os.path.join(two_dir, "beta.qq"), "w", encoding="utf-8").write(BETA_SRC)
+            check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "alpha.qq"], cwd=two_dir), "build libalpha.a")
+            check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "beta.qq"], cwd=two_dir), "build libbeta.a")
+            lib_a = os.path.join(two_dir, "libalpha.a")
+            lib_b = os.path.join(two_dir, "libbeta.a")
+            assert os.path.isfile(lib_a) and os.path.isfile(os.path.join(two_dir, "libalpha.h"))
+            assert os.path.isfile(lib_b) and os.path.isfile(os.path.join(two_dir, "libbeta.h"))
+            two_c = os.path.join(two_dir, "two.c")
+            two_c_bin = os.path.join(two_dir, "two_c")
+            open(two_c, "w", encoding="utf-8").write(TWO_STATIC_C_CONSUMER_SRC)
             check_ok(
-                run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{st_dir}", st_c, st_lib, "-lm", "-o", st_c_bin]),
-                f"link libcalc.a C11 ({mode_lbl})",
+                run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{two_dir}", two_c, lib_a, lib_b, "-lm", "-o", two_c_bin]),
+                "link two staticlibs C11",
             )
-            r_sc = run([st_c_bin])
-            check_ok(r_sc, f"run libcalc.a C11 ({mode_lbl})")
-            assert "C_CONSUMER_OK" in r_sc.stdout
-            st_cpp = os.path.join(st_dir, "consumer.cpp")
-            st_cpp_bin = os.path.join(st_dir, "consumer_cpp")
-            open(st_cpp, "w", encoding="utf-8").write(CPP_CONSUMER_SRC)
+            r_tc = run([two_c_bin])
+            check_ok(r_tc, "run two staticlibs C11")
+            assert "TWO_STATIC_C_OK" in r_tc.stdout
+            two_cpp = os.path.join(two_dir, "two.cpp")
+            two_cpp_bin = os.path.join(two_dir, "two_cpp")
+            open(two_cpp, "w", encoding="utf-8").write(TWO_STATIC_CPP_CONSUMER_SRC)
             check_ok(
-                run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{st_dir}", st_cpp, st_lib, "-lm", "-o", st_cpp_bin]),
-                f"link libcalc.a C++11 ({mode_lbl})",
+                run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{two_dir}", two_cpp, lib_a, lib_b, "-lm", "-o", two_cpp_bin]),
+                "link two staticlibs C++11",
             )
-            r_scpp = run([st_cpp_bin])
-            check_ok(r_scpp, f"run libcalc.a C++11 ({mode_lbl})")
-            assert "CPP_CONSUMER_OK" in r_scpp.stdout
+            r_tcpp = run([two_cpp_bin])
+            check_ok(r_tcpp, "run two staticlibs C++11")
+            assert "TWO_STATIC_CPP_OK" in r_tcpp.stdout
+            return "  PASS  two-staticlib link test (libalpha.a + libbeta.a in one C11 & C++11 exe, 0 duplicate symbols, both ctors)"
 
-        # Staticlib reproducibility across distinct dirs & 1s delay + 0 path leaks
-        sr_a = os.path.join(tmp, "st_repro_a")
-        sr_b = os.path.join(tmp, "st_repro_b")
-        os.makedirs(sr_a)
-        os.makedirs(sr_b)
-        sa, sha = os.path.join(sr_a, "libcalc.a"), os.path.join(sr_a, "libcalc.h")
-        sb, shb = os.path.join(sr_b, "libcalc.a"), os.path.join(sr_b, "libcalc.h")
-        check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "-o", sa, "calc.qq"], cwd=src_a), "static repro A")
-        time.sleep(1.1)
-        check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "-o", sb, "calc.qq"], cwd=src_b), "static repro B")
-        assert open(sha, "rb").read() == open(shb, "rb").read(), "staticlib header not reproducible"
-        assert open(sa, "rb").read() == open(sb, "rb").read(), "staticlib .a not bit-for-bit reproducible"
-        r_sstr = run(["strings", sa])
-        check_ok(r_sstr, "strings libcalc.a")
-        st_leaks = [ln for ln in r_sstr.stdout.splitlines() if "/Users/" in ln or "/tmp/" in ln or "/var/folders/" in ln]
-        assert not st_leaks, f"path leak in staticlib: {st_leaks[:3]}"
-
-        # A literal POSIX filename can exercise the Windows basename branch too.
-        if os.name == "posix":
-            for src, name in ((r"C:\src\st_name.qq", "st_name"), ("D:st_rel.qq", "st_rel")):
-                with open(os.path.join(tmp, src), "w", encoding="utf-8") as f:
-                    f.write("square(x int) int: x*x\n")
-                for host, stem in (("Windows_NT", name), ("POSIX", src[:-3])):
-                    cmd = [qq, "build", "-t", "staticlib", "--emit-header", src]
-                    check_ok(run(cmd, cwd=tmp, env=dict(os.environ, OS=host)), f"default name ({host})")
-                    assert all(os.path.isfile(os.path.join(tmp, f"lib{stem}.{ext}")) for ext in ("a", "h"))
-
-        # Staticlib default output naming (`lib<stem>.a`) + `examples/dylib_math.qq` + downstream shared lib (-fPIC)
-        if os.path.isfile(dm_src):
-            dm_st = os.path.join(tmp, "st_dylib_math")
-            os.makedirs(dm_st)
-            check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", dm_src], cwd=dm_st), "default staticlib dylib_math")
-            dm_a = os.path.join(dm_st, "libdylib_math.a")
-            dm_ah = os.path.join(dm_st, "libdylib_math.h")
-            assert os.path.isfile(dm_a) and os.path.isfile(dm_ah)
-            assert exported_symbols(dm_a) == want_dm
-            dm_sc = os.path.join(dm_st, "dm_st.c")
-            dm_sbin = os.path.join(dm_st, "dm_st")
-            open(dm_sc, "w", encoding="utf-8").write(DYLIB_MATH_C_CONSUMER_SRC)
-            check_ok(
-                run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dm_st}", dm_sc, dm_a, "-lm", "-o", dm_sbin]),
-                "link libdylib_math.a C11",
+        def _sec_dll() -> str:
+            dll_dir = os.path.join(tmp, "win_dll")
+            dll_inc = os.path.join(dll_dir, "stub_inc")
+            os.makedirs(dll_inc)
+            open(os.path.join(dll_inc, "stdio.h"), "w", encoding="utf-8").write(
+                "#pragma once\n#include <stddef.h>\ntypedef struct _iobuf FILE;\n"
+                "extern FILE *stdout, *stderr;\nint fflush(FILE *);\nint fprintf(FILE *, const char *, ...);\n"
             )
-            r_dms = run([dm_sbin])
-            check_ok(r_dms, "run libdylib_math.a C11")
-            assert "DYLIB_MATH_C_OK" in r_dms.stdout
-            # Verify -fPIC by linking libdylib_math.a into a downstream shared library and calling via ctypes
-            ds_lib = os.path.join(dm_st, "libwrapped.dylib" if platform.system() == "Darwin" else "libwrapped.so")
-            link_flags = [f"-Wl,-force_load,{dm_a}"] if platform.system() == "Darwin" else ["-Wl,--whole-archive", dm_a, "-Wl,--no-whole-archive", "-lm"]
-            check_ok(run(["clang", "-shared", *link_flags, "-o", ds_lib]), "link staticlib into downstream shared lib")
-            wlib = ctypes.CDLL(ds_lib)
-            wlib.ascii_checksum.argtypes = [QqStr]
-            wlib.ascii_checksum.restype = ctypes.c_uint64
-            qfb, _kfb = make_qq_str(b"foobar")
-            assert wlib.ascii_checksum(qfb) == 0x85944171F73967E8
-        print("  PASS  -t staticlib (dev & release libcalc + dylib_math, C11/C++11, bit-exact .a/.h, 0 path leaks, -fPIC)")
+            open(os.path.join(dll_inc, "string.h"), "w", encoding="utf-8").write(
+                "#pragma once\n#include <stddef.h>\n"
+                "void *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
+                "void *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nsize_t strlen(const char *);\n"
+            )
+            open(os.path.join(dll_inc, "stdlib.h"), "w", encoding="utf-8").write(
+                "#pragma once\n#include <stddef.h>\n"
+                "void *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"
+                "_Noreturn void exit(int);\nint atoi(const char *);\n"
+            )
+            dll_c = os.path.join(dll_dir, "calc.c")
+            dll_h = os.path.join(dll_dir, "calc.h")
+            dll_def = os.path.join(dll_dir, "calc.def")
+            check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dll_c, "calc.qq"], cwd=src_a), "build calc -t dll -o calc.c")
+            assert os.path.isfile(dll_c) and os.path.isfile(dll_h) and os.path.isfile(dll_def)
 
-        # 10. Two-staticlib simultaneous link test (`libalpha.a` + `libbeta.a` in ONE C11 & C++11 binary)
-        two_dir = os.path.join(tmp, "two_static")
-        os.makedirs(two_dir)
-        open(os.path.join(two_dir, "alpha.qq"), "w", encoding="utf-8").write(ALPHA_SRC)
-        open(os.path.join(two_dir, "beta.qq"), "w", encoding="utf-8").write(BETA_SRC)
-        check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "alpha.qq"], cwd=two_dir), "build libalpha.a")
-        check_ok(run([qq, "build", "-t", "staticlib", "--release", "--emit-header", "beta.qq"], cwd=two_dir), "build libbeta.a")
-        lib_a = os.path.join(two_dir, "libalpha.a")
-        lib_b = os.path.join(two_dir, "libbeta.a")
-        assert os.path.isfile(lib_a) and os.path.isfile(os.path.join(two_dir, "libalpha.h"))
-        assert os.path.isfile(lib_b) and os.path.isfile(os.path.join(two_dir, "libbeta.h"))
-        two_c = os.path.join(two_dir, "two.c")
-        two_c_bin = os.path.join(two_dir, "two_c")
-        open(two_c, "w", encoding="utf-8").write(TWO_STATIC_C_CONSUMER_SRC)
-        check_ok(
-            run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{two_dir}", two_c, lib_a, lib_b, "-lm", "-o", two_c_bin]),
-            "link two staticlibs C11",
-        )
-        r_tc = run([two_c_bin])
-        check_ok(r_tc, "run two staticlibs C11")
-        assert "TWO_STATIC_C_OK" in r_tc.stdout
-        two_cpp = os.path.join(two_dir, "two.cpp")
-        two_cpp_bin = os.path.join(two_dir, "two_cpp")
-        open(two_cpp, "w", encoding="utf-8").write(TWO_STATIC_CPP_CONSUMER_SRC)
-        check_ok(
-            run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{two_dir}", two_cpp, lib_a, lib_b, "-lm", "-o", two_cpp_bin]),
-            "link two staticlibs C++11",
-        )
-        r_tcpp = run([two_cpp_bin])
-        check_ok(r_tcpp, "run two staticlibs C++11")
-        assert "TWO_STATIC_CPP_OK" in r_tcpp.stdout
-        print("  PASS  two-staticlib link test (libalpha.a + libbeta.a in one C11 & C++11 exe, 0 duplicate symbols, both ctors)")
+            dll_dir2 = os.path.join(tmp, "win_dll_b")
+            os.makedirs(dll_dir2)
+            dll_c2 = os.path.join(dll_dir2, "calc.c")
+            check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dll_c2, "calc.qq"], cwd=src_b), "build calc -t dll repro B")
+            for ext in (".c", ".h", ".def"):
+                ba = open(os.path.join(dll_dir, "calc" + ext), "rb").read()
+                bb = open(os.path.join(dll_dir2, "calc" + ext), "rb").read()
+                assert ba == bb, f"-t dll {ext} not reproducible"
+                assert b"/Users/" not in ba and b"/tmp/" not in ba and b"/var/folders/" not in ba, f"path leak in -t dll {ext}"
 
-        # 11. Windows DLL target (`-t dll --emit-header` + `.def` + `_WIN32` C11/C++11 & COFF verification)
-        dll_dir = os.path.join(tmp, "win_dll")
-        dll_inc = os.path.join(dll_dir, "stub_inc")
-        os.makedirs(dll_inc)
-        open(os.path.join(dll_inc, "stdio.h"), "w", encoding="utf-8").write(
-            "#pragma once\n#include <stddef.h>\ntypedef struct _iobuf FILE;\n"
-            "extern FILE *stdout, *stderr;\nint fflush(FILE *);\nint fprintf(FILE *, const char *, ...);\n"
-        )
-        open(os.path.join(dll_inc, "string.h"), "w", encoding="utf-8").write(
-            "#pragma once\n#include <stddef.h>\n"
-            "void *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
-            "void *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nsize_t strlen(const char *);\n"
-        )
-        open(os.path.join(dll_inc, "stdlib.h"), "w", encoding="utf-8").write(
-            "#pragma once\n#include <stddef.h>\n"
-            "void *malloc(size_t);\nvoid *realloc(void *, size_t);\nvoid free(void *);\n"
-            "_Noreturn void exit(int);\nint atoi(const char *);\n"
-        )
-        dll_c = os.path.join(dll_dir, "calc.c")
-        dll_h = os.path.join(dll_dir, "calc.h")
-        dll_def = os.path.join(dll_dir, "calc.def")
-        check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dll_c, "calc.qq"], cwd=src_a), "build calc -t dll -o calc.c")
-        assert os.path.isfile(dll_c) and os.path.isfile(dll_h) and os.path.isfile(dll_def)
+            def_lib, def_syms = parse_def_exports(open(dll_def, "r", encoding="utf-8").read())
+            assert def_lib == "calc.dll", f"unexpected LIBRARY in .def: {def_lib}"
+            assert set(def_syms) == EXPECTED_LIBCALC_EXPORTS and len(def_syms) == len(EXPECTED_LIBCALC_EXPORTS)
+            custom_def = os.path.join(dll_dir, "custom_exports.def")
+            check_ok(run([qq, "build", "-t", "dll", f"--emit-def={custom_def}", "-o", os.path.join(dll_dir, "alt.c"), "calc.qq"], cwd=src_a), "--emit-def=<path>")
+            assert os.path.isfile(custom_def)
 
-        # Verify reproducibility of -t dll outputs across distinct dirs
-        dll_dir2 = os.path.join(tmp, "win_dll_b")
-        os.makedirs(dll_dir2)
-        dll_c2 = os.path.join(dll_dir2, "calc.c")
-        check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dll_c2, "calc.qq"], cwd=src_b), "build calc -t dll repro B")
-        for ext in (".c", ".h", ".def"):
-            ba = open(os.path.join(dll_dir, "calc" + ext), "rb").read()
-            bb = open(os.path.join(dll_dir2, "calc" + ext), "rb").read()
-            assert ba == bb, f"-t dll {ext} not reproducible"
-            assert b"/Users/" not in ba and b"/tmp/" not in ba and b"/var/folders/" not in ba, f"path leak in -t dll {ext}"
+            clash_dir = os.path.join(dll_dir, "clash_check")
+            os.makedirs(clash_dir)
+            shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(clash_dir, "calc.qq"))
+            for flag in ("--emit-def=./clash.c", "--header=clash.c", "--emit-def=clash.h"):
+                r = run([qq, "build", "-t", "dll", "--emit-header", flag, "-o", "clash.c", "calc.qq"], cwd=clash_dir)
+                assert r.returncode != 0 and "conflicting library output" in r.stderr, (flag, r.stderr)
+                assert not any(name.startswith("clash.") for name in os.listdir(clash_dir))
 
-        # Verify .def export table & custom --emit-def=<path>
-        def_lib, def_syms = parse_def_exports(open(dll_def, "r", encoding="utf-8").read())
-        assert def_lib == "calc.dll", f"unexpected LIBRARY in .def: {def_lib}"
-        assert set(def_syms) == EXPECTED_LIBCALC_EXPORTS and len(def_syms) == len(EXPECTED_LIBCALC_EXPORTS)
-        custom_def = os.path.join(dll_dir, "custom_exports.def")
-        check_ok(run([qq, "build", "-t", "dll", f"--emit-def={custom_def}", "-o", os.path.join(dll_dir, "alt.c"), "calc.qq"], cwd=src_a), "--emit-def=<path>")
-        assert os.path.isfile(custom_def)
+            dh_txt = open(dll_h, "r", encoding="utf-8").read()
+            verify_header_text(dh_txt)
+            assert "__declspec(dllimport)" in dh_txt and "QQ_API" in dh_txt and "#pragma pack(push, 1)" in dh_txt
+            dc_txt = open(dll_c, "r", encoding="utf-8").read()
+            for tok in ("__declspec(dllexport)", "DllMain", "reason == 1UL", "qq_init()", "_Static_assert"):
+                assert tok in dc_txt, f"missing {tok} in -t dll C source"
 
-        # Reject output aliases before writing any C, header or .def file.
-        for flag in ("--emit-def=./clash.c", "--header=clash.c", "--emit-def=clash.h"):
-            r = run([qq, "build", "-t", "dll", "--emit-header", flag, "-o", "clash.c", "calc.qq"], cwd=src_a)
-            assert r.returncode != 0 and "conflicting library output" in r.stderr, (flag, r.stderr)
-            assert not any(name.startswith("clash.") for name in os.listdir(src_a))
+            dll_use_c = os.path.join(dll_dir, "use_dll.c")
+            dll_use_cpp = os.path.join(dll_dir, "use_dll.cpp")
+            open(dll_use_c, "w", encoding="utf-8").write(
+                '#include "calc.h"\n_Static_assert(sizeof(PktHdr) == 6, "packed");\n'
+                'int64_t f(void) { Pt p = make_pt(1, 2); return dot_pt(p, p); }\n'
+            )
+            open(dll_use_cpp, "w", encoding="utf-8").write(
+                '#include "calc.h"\nstatic_assert(sizeof(PktHdr) == 6, "packed");\n'
+                'int64_t f() { Pt p = make_pt(1, 2); return dot_pt(p, p); }\n'
+            )
+            for wtgt in ("x86_64-pc-windows-msvc", "x86_64-w64-windows-gnu"):
+                check_ok(run(["clang", f"--target={wtgt}", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dll_dir}", "-fsyntax-only", dll_use_c]), f"dll header C11 ({wtgt})")
+                check_ok(run(["clang++", f"--target={wtgt}", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{dll_dir}", "-fsyntax-only", dll_use_cpp]), f"dll header C++11 ({wtgt})")
+            check_ok(run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dll_dir}", "-fsyntax-only", dll_use_c]), "dll header host C11")
 
-        # Verify header macros & DLL wrapper source contents
-        dh_txt = open(dll_h, "r", encoding="utf-8").read()
-        verify_header_text(dh_txt)
-        assert "__declspec(dllimport)" in dh_txt and "QQ_API" in dh_txt and "#pragma pack(push, 1)" in dh_txt
-        dc_txt = open(dll_c, "r", encoding="utf-8").read()
-        for tok in ("__declspec(dllexport)", "DllMain", "reason == 1UL", "qq_init()", "_Static_assert"):
-            assert tok in dc_txt, f"missing {tok} in -t dll C source"
+            win_c_flags = [
+                "-std=c11", "-O2", "-fno-strict-aliasing", "-ffp-contract=off",
+                "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-function",
+                "-Wno-incompatible-pointer-types", "-Wno-incompatible-pointer-types-discards-qualifiers",
+                "-Wno-pointer-sign", "-Wno-address-of-packed-member", "-Wno-parentheses-equality",
+            ]
+            inc_arg = [] if platform.system() == "Windows" else [f"-I{dll_inc}"]
+            msvc_obj = os.path.join(dll_dir, "calc_msvc.obj")
+            gnu_obj = os.path.join(dll_dir, "calc_gnu.obj")
+            check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dll_c, "-o", msvc_obj]), "compile calc.c to Windows MSVC COFF .obj")
+            check_ok(run(["clang", "--target=x86_64-w64-windows-gnu", *win_c_flags, *inc_arg, "-c", dll_c, "-o", gnu_obj]), "compile calc.c to Windows GNU COFF .obj")
+            check_ok(run(["clang", *win_c_flags, "-fsyntax-only", dll_c]), "syntax-check calc.c on host")
+            msvc_exps = coff_exports(msvc_obj)
+            assert msvc_exps == EXPECTED_LIBCALC_EXPORTS, f"MSVC COFF exports mismatch: diff={msvc_exps ^ EXPECTED_LIBCALC_EXPORTS}"
+            gnu_exps = coff_exports(gnu_obj)
+            assert gnu_exps == EXPECTED_LIBCALC_EXPORTS, f"GNU COFF exports mismatch: diff={gnu_exps ^ EXPECTED_LIBCALC_EXPORTS}"
 
-        # Syntax & COFF object verification under Windows MSVC + MinGW targets AND host clang
-        dll_use_c = os.path.join(dll_dir, "use_dll.c")
-        dll_use_cpp = os.path.join(dll_dir, "use_dll.cpp")
-        open(dll_use_c, "w", encoding="utf-8").write(
-            '#include "calc.h"\n_Static_assert(sizeof(PktHdr) == 6, "packed");\n'
-            'int64_t f(void) { Pt p = make_pt(1, 2); return dot_pt(p, p); }\n'
-        )
-        open(dll_use_cpp, "w", encoding="utf-8").write(
-            '#include "calc.h"\nstatic_assert(sizeof(PktHdr) == 6, "packed");\n'
-            'int64_t f() { Pt p = make_pt(1, 2); return dot_pt(p, p); }\n'
-        )
-        for wtgt in ("x86_64-pc-windows-msvc", "x86_64-w64-windows-gnu"):
-            check_ok(run(["clang", f"--target={wtgt}", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dll_dir}", "-fsyntax-only", dll_use_c]), f"dll header C11 ({wtgt})")
-            check_ok(run(["clang++", f"--target={wtgt}", "-std=c++11", "-Wall", "-Wextra", "-Werror", f"-I{dll_dir}", "-fsyntax-only", dll_use_cpp]), f"dll header C++11 ({wtgt})")
-        check_ok(run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", f"-I{dll_dir}", "-fsyntax-only", dll_use_c]), "dll header host C11")
+            if os.path.isfile(dm_src):
+                dm_dll_c = os.path.join(dll_dir, "dylib_math.c")
+                check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dm_dll_c, dm_src]), "build dylib_math -t dll -o .c")
+                dml, dms = parse_def_exports(open(os.path.join(dll_dir, "dylib_math.def"), "r", encoding="utf-8").read())
+                assert dml == "dylib_math.dll" and set(dms) == WANT_DYLIB_MATH_EXPORTS
+                dm_obj = os.path.join(dll_dir, "dylib_math.obj")
+                check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dm_dll_c, "-o", dm_obj]), "compile dylib_math.c to Windows MSVC COFF .obj")
+                dm_exps = coff_exports(dm_obj)
+                assert dm_exps == WANT_DYLIB_MATH_EXPORTS, f"dylib_math COFF exports mismatch: diff={dm_exps ^ WANT_DYLIB_MATH_EXPORTS}"
 
-        win_c_flags = [
-            "-std=c11", "-O2", "-fno-strict-aliasing", "-ffp-contract=off",
-            "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-function",
-            "-Wno-incompatible-pointer-types", "-Wno-incompatible-pointer-types-discards-qualifiers",
-            "-Wno-pointer-sign", "-Wno-address-of-packed-member", "-Wno-parentheses-equality",
-        ]
-        # Compile generated calc.c to real Windows x64 COFF .obj and verify /EXPORT:<sym> directives
-        inc_arg = [] if platform.system() == "Windows" else [f"-I{dll_inc}"]
-        msvc_obj = os.path.join(dll_dir, "calc_msvc.obj")
-        gnu_obj = os.path.join(dll_dir, "calc_gnu.obj")
-        check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dll_c, "-o", msvc_obj]), "compile calc.c to Windows MSVC COFF .obj")
-        check_ok(run(["clang", "--target=x86_64-w64-windows-gnu", *win_c_flags, *inc_arg, "-c", dll_c, "-o", gnu_obj]), "compile calc.c to Windows GNU COFF .obj")
-        check_ok(run(["clang", *win_c_flags, "-fsyntax-only", dll_c]), "syntax-check calc.c on host")
-        msvc_exps = coff_exports(msvc_obj)
-        assert msvc_exps == EXPECTED_LIBCALC_EXPORTS, f"MSVC COFF exports mismatch: diff={msvc_exps ^ EXPECTED_LIBCALC_EXPORTS}"
-        gnu_exps = coff_exports(gnu_obj)
-        assert gnu_exps == EXPECTED_LIBCALC_EXPORTS, f"GNU COFF exports mismatch: diff={gnu_exps ^ EXPECTED_LIBCALC_EXPORTS}"
-
-        # Also test examples/dylib_math.qq with -t dll
-        if os.path.isfile(dm_src):
-            dm_dll_c = os.path.join(dll_dir, "dylib_math.c")
-            check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "-o", dm_dll_c, dm_src]), "build dylib_math -t dll -o .c")
-            dml, dms = parse_def_exports(open(os.path.join(dll_dir, "dylib_math.def"), "r", encoding="utf-8").read())
-            assert dml == "dylib_math.dll" and set(dms) == want_dm
-            dm_obj = os.path.join(dll_dir, "dylib_math.obj")
-            check_ok(run(["clang", "--target=x86_64-pc-windows-msvc", *win_c_flags, *inc_arg, "-c", dm_dll_c, "-o", dm_obj]), "compile dylib_math.c to Windows MSVC COFF .obj")
-            dm_exps = coff_exports(dm_obj)
-            assert dm_exps == want_dm, f"dylib_math COFF exports mismatch: diff={dm_exps ^ want_dm}"
-
-        if platform.system() == "Windows":
-            win_live = os.path.join(tmp, "win_live")
-            os.makedirs(win_live)
-            shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(win_live, "calc.qq"))
-            check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "calc.qq"], cwd=win_live), "live Windows calc.dll")
-            assert (Path(win_live) / "calc.dll").stat().st_size > 0
-            assert (Path(win_live) / "calc.lib").stat().st_size > 0
-            assert os.path.isfile(os.path.join(win_live, "calc.def"))
-            assert os.path.isfile(os.path.join(win_live, "calc.h"))
-            verify_ctypes(os.path.join(win_live, "calc.dll"))
-            print("  PASS  -t dll (live Windows calc.dll + ctypes + .def + .h + MSVC/GNU COFF)")
-        else:
-            # A successful linker exit alone cannot justify replacing a working DLL pair.
+            if platform.system() == "Windows":
+                win_live = os.path.join(tmp, "win_live")
+                os.makedirs(win_live)
+                shutil.copyfile(os.path.join(src_a, "calc.qq"), os.path.join(win_live, "calc.qq"))
+                check_ok(run([qq, "build", "-t", "dll", "--release", "--emit-header", "calc.qq"], cwd=win_live), "live Windows calc.dll")
+                assert (Path(win_live) / "calc.dll").stat().st_size > 0
+                assert (Path(win_live) / "calc.lib").stat().st_size > 0
+                assert os.path.isfile(os.path.join(win_live, "calc.def"))
+                assert os.path.isfile(os.path.join(win_live, "calc.h"))
+                with _CTYPES_LOCK:
+                    verify_ctypes(os.path.join(win_live, "calc.dll"))
+                return "  PASS  -t dll (live Windows calc.dll + ctypes + .def + .h + MSVC/GNU COFF)"
             rec = Path(tmp) / "host output"
             rec.mkdir()
             compiler = rec / "clang"
@@ -1426,7 +1440,32 @@ if [ "$LIB" != missing ]; then printf '%s' "$LIB" > "${2%.*}.lib"; fi
                 r_nm = run([qq, "build", "-t", "dll", "--emit-header", os.path.join(src_a, "calc.qq")], cwd=no_mingw)
                 assert r_nm.returncode != 0 and "-o <name>.c" in r_nm.stderr, f"unexpected macOS/Linux -t dll error: rc={r_nm.returncode} err={r_nm.stderr}"
                 assert os.listdir(no_mingw) == [], f"stray files left after failed -t dll: {os.listdir(no_mingw)}"
-            print("  PASS  -t dll (.h/.def/C11 repro, MSVC+GNU COFF .obj + /EXPORT table, DllMain + packed _Static_assert)")
+            return "  PASS  -t dll (.h/.def/C11 repro, MSVC+GNU COFF .obj + /EXPORT table, DllMain + packed _Static_assert)"
+
+        sections = [
+            (1.4, lambda: _sec_libcalc("dev", [])),
+            (1.3, lambda: _sec_libcalc("release", ["--release"])),
+            (0.7, _sec_repro),
+            (0.8, _sec_default_so),
+            (0.5, _sec_withmain),
+            (0.4, _sec_std_crypto),
+            (0.1, _sec_errors),
+            (0.5, _sec_hygiene),
+            (0.5, _sec_dylib_math),
+            (3.2, _sec_staticlib),
+            (0.7, _sec_two_static),
+            (1.9, _sec_dll),
+        ]
+        if args.jobs <= 1:
+            lines = [fn() for _, fn in sections]
+        else:
+            order = sorted(range(len(sections)), key=lambda i: -sections[i][0])
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(sections))) as pool:
+                futs = {idx: pool.submit(sections[idx][1]) for idx in order}
+                lines = [futs[idx].result() for idx in range(len(sections))]
+        for ln in lines:
+            if ln:
+                print(ln)
 
         print("ALL DYLIB/SO/STATICLIB/DLL C-ABI TESTS PASSED!")
         return 0

@@ -9,6 +9,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1387,16 +1388,39 @@ def main():
     parser.add_argument("--bench", action="store_true", help="time paired live and fresh queries with result parity")
     parser.add_argument("--check", action="store_true", help="run the full correctness suite, including with --bench")
     parser.add_argument("-n", type=int, default=9)
+    parser.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 1, 8),
+                        help="Parallel worker count for correctness checks (default: min(cpu_count, 8))")
     args = parser.parse_args()
     if args.n < 1:
         parser.error("choose at least one pair")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     qq = args.qq.resolve()
     if args.check or not args.bench:
-        for run in (check_specializations, check_sigs, check_cost, check, check_ref_order,
-                    check_import_targets, check_link_targets, check_project_changes, check_root_edits,
-                    check_incremental_adversarial):
+        # Schedule slowest independent check suites first (LPT).
+        checks = (
+            check,
+            check_incremental_adversarial,
+            check_ref_order,
+            check_project_changes,
+            check_import_targets,
+            check_cost,
+            check_root_edits,
+            check_specializations,
+            check_link_targets,
+            check_sigs,
+        )
+        def _run_one(fn):
             with tempfile.TemporaryDirectory() as tmp:
-                run(qq, Path(tmp))
+                fn(qq, Path(tmp))
+        if args.jobs <= 1:
+            for fn in checks:
+                _run_one(fn)
+        else:
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(checks))) as pool:
+                futs = [pool.submit(_run_one, fn) for fn in checks]
+                for fut in futs:
+                    fut.result()
         print("session checks passed", flush=True)
     if args.bench:
         with tempfile.TemporaryDirectory() as tmp:

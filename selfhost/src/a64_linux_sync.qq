@@ -13,6 +13,7 @@ _CPU_BUF = 8192
 
 // ARMv8.0 32-bit acquire/release & LL/SC helpers (zero LSE requirement).
 _ldar32(a *Asm, rt, rn uint) uses alloc: a.emit(0x88dffc00 | (rn << 5) | rt)
+_stlr32(a *Asm, rt, rn uint) uses alloc: a.emit(0x889ffc00 | (rn << 5) | rt)
 _ldaxr32(a *Asm, rt, rn uint) uses alloc: a.emit(0x885ffc00 | (rn << 5) | rt)
 _stlxr32(a *Asm, rs, rt, rn uint) uses alloc: a.emit(0x8800fc00 | (rs << 16) | (rn << 5) | rt)
 _clrex(a *Asm) uses alloc: a.emit(0xd5033f5f)
@@ -93,7 +94,7 @@ _emit_cv_wake(a *Asm, cnt uint) uint uses alloc:
 
 /// `thread_spawn(fn_ptr, arg) -> handle`: mmaps 2 MiB stack + 64B TCB at top `{ctid u32, pad u32, base u64, len u64, fn u64, arg u64}`,
 /// calls ARM64 Linux `SYS_clone(flags, stack, ptid, tls=0, ctid)`, runs `fn_ptr(arg)` in child, and exits thread via `SYS_exit`.
-_emit_th_spawn(a *Asm) uint uses alloc:
+_emit_th_spawn(a *Asm, mt_off uint) uint uses alloc:
  p = a.pos()
  j_fn0 = a.reserve()
  a.stp_pre(FP, LR, SP, -48); a.stp_off(19, 20, SP, 16); a.stp_off(21, 22, SP, 32)
@@ -107,6 +108,11 @@ _emit_th_spawn(a *Asm) uint uses alloc:
  a.str_uoff(0, 21, 8, 8) // stack_base
  a.mov_imm64(10, _TH_STACK); a.str_uoff(10, 21, 8, 16) // stack_len
  a.stp_off(19, 20, 21, 24) // [tcb+24] = fn_ptr, [tcb+32] = arg
+ if mt_off != ast.NO:
+  emit_glob_addr(a, 9, mt_off)
+  a.ldr_uoff(10, 9, 4, 0); j_mt = a.reserve()
+  a.movz(10, 1, 0); _stlr32(a, 10, 9)
+  a.patch_cbnz_here(j_mt, 10)
  // ARM64 CONFIG_CLONE_BACKWARDS: clone(x0=flags, x1=child_stack, x2=ptid, x3=tls, x4=ctid).
  a.mov_imm64(0, _CLONE_FLAGS); a.mov_reg(1, 21); a.mov_reg(2, 21); a.movz(3, 0, 0); a.mov_reg(4, 21)
  svc(a, SYS_CLONE)
@@ -176,7 +182,7 @@ _emit_cpu_count(a *Asm) uint uses alloc:
  p
 
 /// Emits used zero-libc Linux AArch64 threading & sync runtime thunks into `rpos`.
-emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses alloc mem:
+emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos, mt_off uint) uses alloc mem:
  need_new = has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
  new_pos = if need_new: _emit_sync_new(a, alloc_pos) else: 0
  if has_rt(used, RT_MU_NEW): rpos[RT_MU_NEW] = new_pos
@@ -190,7 +196,7 @@ emit_sync(a *Asm, used uint, rpos *Vec<uint>, alloc_pos, free_pos uint) uses all
  if has_rt(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_cv_wait(a, mlock, munlock)
  if has_rt(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_cv_wake(a, 1)
  if has_rt(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_cv_wake(a, 0x7fffffff)
- if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a)
+ if has_rt(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_th_spawn(a, mt_off)
  if has_rt(used, RT_TH_JOIN): rpos[RT_TH_JOIN] = _emit_th_join(a)
  if has_rt(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a)
  if has_rt(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a)

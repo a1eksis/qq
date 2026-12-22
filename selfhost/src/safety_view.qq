@@ -1,0 +1,61 @@
+/// Check the backing storage on every path through a wide identity call.
+import ast.*; import safety_state.*; import tys.*
+
+_view(sm *Sema,id uint) bool:
+ ty=sm.einfo[id].ty
+ ty!=NO && (sm.tys[sm.unwrap_opts(ty)].kind in K_PTR,K_STR,K_BYTES,K_SLICE)
+
+wide_forward(sc *SCtx,id,av,slot uint) bool uses alloc mem io:
+ sm=sc.sm; ctx=sm.ctx
+ if sc.c_obn[slot]==0 && sc.c_oan[slot]==0 || !_view(sm,av): return false
+ ci=sm.einfo[ctx.exprs[id].a]
+ if ci.rk!=RK_FN || sm.fns[ci.r1].body_n!=1 || safety_util.forwarded_arg(sm,id)!=av: return false
+ if !sc.in_trust && !sc.fn_has_mem && !_stable(sc,av,0):
+  e=ctx.exprs[id]
+  emit_e122(sc,e.file,e.line,e.col,"cannot forward a view without a stable owner (bind the owner first)")
+ true
+
+// A union of tracked owners can hide a temporary on one branch.
+_stable(sc *SCtx,id,depth uint) bool uses alloc:
+ if depth>64 || id==NO: return false
+ sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]; k=ex.kind
+ if k in EK_IDENT,EK_STR,EK_NONE: return true
+ if k==EK_CAST: return _stable(sc,ex.b,depth+1)
+ if k==EK_TRY: return _stable(sc,ex.a,depth+1)
+ if sc.sum.is_owning_expr(sm,id) && drop_live.produces_owner(sm,id): return false
+ if k in EK_FIELD,EK_INDEX,EK_SLICE,EK_ADDROF: return _stable(sc,ex.a,depth+1)
+ if k==EK_BINARY && (ex.a in BO_ADD,BO_SUB): return _stable(sc,ex.b,depth+1)
+ if k==EK_IF: return _branches(sc,ex.a,depth+1)
+ if k==EK_MATCH: return _arms(sc,ex.b,ex.c,depth+1)
+ if k==EK_COALESCE: return _stable(sc,ex.a,depth+1) && _stable(sc,ex.b,depth+1)
+ if k==EK_CATCH:
+  if !_stable(sc,ex.a,depth+1): return false
+  for i..ex.c { a=ctx.carms[ex.b+i]; if !_tail(sc,a.b_s,a.b_n,depth+1): return false }
+  return true
+ if k!=EK_CALL || !_view(sm,id): return false
+ ci=sm.einfo[ex.a]
+ if !(ci.rk in RK_FN,RK_METHOD): return false
+ mask=sc.sum.ret_b[ci.r1]|sc.sum.ret_a[ci.r1]
+ if (mask&1)!=0 && (ci.rk!=RK_METHOD || ci.r2!=0 || !_stable(sc,ctx.exprs[ex.a].a,depth+1)): return false
+ for ai..ex.ival:
+  pi=safety_util.arg_to_param(sm,id,ai)
+  if pi>=63 || (mask&(1<<(pi+1)))!=0 && !_stable(sc,ctx.cargs[ex.d+ai].val,depth+1): return false
+ true
+
+_tail(sc *SCtx,s,n,depth uint) bool uses alloc:
+ if n==0 || safety_util.block_exits(sc.sm,s,n-1): return true
+ ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
+ if st.kind==SK_EXPR: return _stable(sc,st.a,depth)
+ if st.kind==SK_IF: return _branches(sc,st.a,depth)
+ if st.kind==SK_MATCH: return _arms(sc,st.b,st.c,depth)
+ safety_util.block_exits(sc.sm,s,n)
+
+_branches(sc *SCtx,id,depth uint) bool uses alloc:
+ ctx=sc.sm.ctx; d=ctx.ifs[id]
+ if !_tail(sc,d.th_s,d.th_n,depth): return false
+ for i..d.el_n { el=ctx.elifs[d.el_s+i]; if !_tail(sc,el.b_s,el.b_n,depth): return false }
+ _tail(sc,d.eb_s,d.eb_n,depth)
+
+_arms(sc *SCtx,s,n,depth uint) bool uses alloc:
+ for i..n { a=sc.sm.ctx.arms[s+i]; if !_tail(sc,a.b_s,a.b_n,depth): return false }
+ true

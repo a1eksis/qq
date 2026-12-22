@@ -4,7 +4,7 @@ import a64_asm.*; import a64_rt.*; import ast.*
 import std/bytes
 import linux_abi.*
 
-_X8 = 8; _TRAP_OOM = 0x12; _BRK0 word = 0xd4200000
+_X8 = 8; _BRK0 word = 0xd4200000
 pkg const AT_FDCWD_INV = 99 // ~99 == -100 (AT_FDCWD)
 
 struct LinuxRtOut: ok bool, err str, rt RtOut
@@ -32,22 +32,28 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
  need_cstr = need_cstr || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
- need_mm = path_buf || has_rt(used, RT_MEMMOVE)
- need_heap = path_buf || has_rt(used, RT_POLL) || has_rt(used, RT_RUN_PROC)
- need_alloc = need_heap || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
- need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
+ need_realloc = has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR)
+ need_mm = path_buf || need_realloc || has_rt(used, RT_MEMMOVE)
+ need_heap_ops = path_buf || has_rt(used, RT_POLL) || has_rt(used, RT_RUN_PROC)
+ need_alloc = need_heap_ops || has_rt(used, RT_ALLOC) || need_realloc || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
+ need_free = need_heap_ops || has_rt(used, RT_FREE) || need_realloc || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
+ need_heap = need_alloc || need_free
+ has_threads = has_rt(used, RT_TH_SPAWN)
+ heap_off = if need_heap: align_up(argc_off + 16, 64) else: 0
+ mt_off = if need_heap && has_threads: heap_off + a64_linux_alloc.MT_OFF_REL else: NO
  need_trap = has_trap || need_alloc
  need_fmt = need_fmt_extra || need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: NO
  trap_pos = if need_trap: _emit_trap(a, fmt_pos) else: NO
  mm_pos = if need_mm: _emit_memmove(a) else: NO
- alloc_pos = if need_alloc: _emit_alloc(a, trap_pos) else: NO
- free_pos = if need_free: _emit_free(a) else: NO
+ lock_slow = if need_heap && has_threads: a64_linux_alloc.emit_lock_slow(a) else: NO
+ alloc_pos = if need_alloc: a64_linux_alloc.emit_alloc(a, heap_off, trap_pos, lock_slow, has_threads) else: NO
+ free_pos = if need_free: a64_linux_alloc.emit_free(a, heap_off, lock_slow, has_threads) else: NO
  empty_imps = vec.new<str>()
  cstr_pos = if need_cstr: emit_cstr(a, trap_pos, false, &empty_imps, alloc_pos, mm_pos) else: NO
  empty_imps.close()
  if has_rt(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
- if has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
+ if need_realloc: rpos[RT_REALLOC] = a64_linux_alloc.emit_realloc(a, alloc_pos, free_pos, mm_pos, trap_pos)
  if has_rt(used, RT_FREE): rpos[RT_FREE] = free_pos
  if has_rt(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
  if has_rt(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
@@ -95,10 +101,11 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  if has_rt(used, RT_SYS_RANDOM): rpos[RT_SYS_RANDOM] = _emit_sys_random(a)
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = a64_sha2.emit_sha256_block(a, ro, hwc_off)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = a64_crc.emit_crc32_sw(a)
- a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
+ a64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos, mt_off)
  for id in 1..RT_COUNT:
   if has_rt(used, id) && rpos[id] == NO: return _rt_err(_UNSUPPORTED)
- rt = RtOut{argc_off=argc_off data_sz=argc_off + 16 fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=NO rt_pos=rpos rt_imp=rimp}
+ data_sz = if need_heap: heap_off + (if has_threads: a64_linux_alloc.HEAP_SZ else: a64_linux_alloc.BINS_SZ) else: argc_off + 16
+ rt = RtOut{argc_off=argc_off data_sz=data_sz fmt_pos=fmt_pos trap_pos=trap_pos init_hwc_pos=NO rt_pos=rpos rt_imp=rimp}
  LinuxRtOut{ok=true err="" rt=rt}
 
 /// Linux AArch64 `_start`: reads `argc=[sp]`, `argv=sp+8`, stores to `argc_off`, calls `main_pos`, exits via `exit_group`.
@@ -147,51 +154,6 @@ _emit_trap(a *Asm, fmt_pos uint) uint:
  emit_write_tag(a, fmt_pos, 80, 0x2070617274207171, 0) // "qq trap " in LE
  a.movz(1, 63, 0); a.and_(0, 19, 1); a.add_imm(0, 0, 128)
  svc(a, SYS_EXIT_GROUP); a.brk(0)
- p
-
-/// `alloc(size)` via `mmap` with 16-byte total-size header (`0 -> 1`, `> i64::MAX` -> trap OOM).
-/// Rounded to 4 KiB (divides 4/16/64 KiB Linux ARM64 kernel pages) so small `realloc`s avoid syscalls.
-_emit_alloc(a *Asm, trap_pos uint) uint:
- p = a.pos()
- a.cbnz(0, 2); a.movz(0, 1, 0)
- a.cmp_imm(0, 0); j_hi = a.reserve()
- a.add_imm(9, 0, 15); a.add_imm_lsl12(9, 9, 1) // size + 16 + 4095
- a.movn(10, 4095, 0); a.and_(9, 9, 10)
- a.movz(0, 0, 0); a.mov_reg(1, 9); a.movz(2, 3, 0) // PROT_READ | PROT_WRITE
- a.movz(3, 0x22, 0); a.movn(4, 0, 0); a.movz(5, 0, 0) // MAP_PRIVATE | MAP_ANON, fd=-1, off=0
- svc(a, SYS_MMAP)
- a.adds_imm(31, 0, 4095); j_oom = a.reserve()
- a.str_uoff(9, 0, 8, 0); a.add_imm(0, 0, 16); a.ret()
- a.patch_cc_here(j_hi, CC_MI); a.patch_cc_here(j_oom, CC_HS)
- a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
- p
-
-_emit_free(a *Asm) uint:
- p = a.pos()
- j_null = a.reserve()
- a.sub_imm(0, 0, 16); a.ldr_uoff(1, 0, 8, 0); svc(a, SYS_MUNMAP)
- a.patch_cbz_here(j_null, 0); a.ret()
- p
-
-_emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
- p = a.pos()
- j_null = a.reserve()
- a.cbnz(1, 2); a.movz(1, 1, 0)
- a.cmp_imm(1, 0); j_hi = a.reserve()
- a.add_imm(9, 1, 15); a.add_imm_lsl12(9, 9, 1)
- a.movn(10, 4095, 0); a.and_(9, 9, 10)
- a.sub_imm(0, 0, 16); a.ldr_uoff(1, 0, 8, 0)
- a.cmp(9, 1); j_same = a.reserve()
- a.mov_reg(2, 9); a.movz(3, 1, 0) // MREMAP_MAYMOVE
- svc(a, SYS_MREMAP)
- a.adds_imm(31, 0, 4095); j_oom = a.reserve()
- a.str_uoff(9, 0, 8, 0)
- a.patch_cc_here(j_same, CC_EQ)
- a.add_imm(0, 0, 16); a.ret()
- a.patch_cbz_here(j_null, 0)
- a.mov_reg(0, 1); a.b((alloc_pos as int) - (a.pos() as int))
- a.patch_cc_here(j_hi, CC_MI); a.patch_cc_here(j_oom, CC_HS)
- a.movz(0, _TRAP_OOM, 0); a.b((trap_pos as int) - (a.pos() as int))
  p
 
 _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:

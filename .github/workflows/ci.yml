@@ -115,13 +115,18 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(examples/dylib_math.qq examples/ledger.qq)
+          raw_files=(examples/dylib_math.qq examples/ledger.qq)
           if [ -f examples/frames.qq ]; then
-            files+=(examples/frames.qq)
+            raw_files+=(examples/frames.qq)
           fi
           for f in tests/qq/*.qq selfhost/tests/*.qq; do
-            files+=("$f")
+            raw_files+=("$f")
           done
+          # Schedule largest test files first (LPT) so stragglers like stdlib_ext.qq start at t=0.
+          files=()
+          while IFS= read -r f; do
+            files+=("$f")
+          done < <(python3 -c 'import os, sys; print("\n".join(sorted(sys.argv[1:], key=lambda p: (-os.path.getsize(p), p))))' "${raw_files[@]}")
           QQ_STD=std ./bin/qq d "${files[@]}"
           focus=(tests/qq/features.qq tests/qq/closures.qq)
           QQ_STD=std ./bin/qq d -t aarch64 --release "${focus[@]}"
@@ -324,10 +329,11 @@ jobs:
           QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
 
       - name: ASan + UBSan + LSan sanitizer gate (stdlib + portable examples + interfaces)
-        run: |
-          set -euo pipefail
-          QQ_STD=std python3 bench/torture_sanitizers.py --qq ./bin/qq --qqc ./target/release/qqc --suite stdlib
-          QQ_STD=std python3 bench/torture_sanitizers.py --qq ./bin/qq --qqc ./target/release/qqc --suite examples --filter hello,ui_demo,kv_demo,serde_demo,dylib_math,ledger,frames,multi/main,interfaces
+        run: >-
+          QQ_STD=std python3 bench/torture_sanitizers.py
+          --qq ./bin/qq --qqc ./target/release/qqc
+          --suite stdlib,examples
+          --examples-filter hello,ui_demo,kv_demo,serde_demo,dylib_math,ledger,frames,multi/main,interfaces
 
       - name: ThreadSanitizer concurrency & ABA gate (TSan)
         run: QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc

@@ -26,6 +26,13 @@ adjust(e int,p uint,neg bool) int:
  e
 // Promoting a 32-byte payload to ?Quad crosses the inline copy threshold.
 struct Quad: a,b,c,d uint
+// The indexed load stays live across the copy used by the branch.
+choose(a []Quad,i uint,limit Quad) uint:
+ n=a[i].a
+ spare=1
+ if n<limit.a: spare=n+5
+ else: spare=n-1
+ spare
 quad(x uint) ?Quad:
  y=x+1
  Quad{y,y+1,y+2,y+3}
@@ -48,6 +55,9 @@ main() uses io:
  for i..4:
   print_i(adjust(0,i*4,true))
   print_i(adjust(0,i*4,false))
+ items=[Quad{8},Quad{5}]
+ print_u(choose(items[..],1,Quad{7}))
+ print_u(choose(items[..],0,Quad{7}))
  q=quad(7) else return
  print_u(q.a+q.b+q.c+q.d)
  print_u((branch(7)!=none) as uint)
@@ -128,7 +138,7 @@ def expected_results():
     yield 0xBFFFFFFFFFFFFFFF
     yield 1
     yield from (-2, 2, -4, 4, -8, 8, -9, 9)
-    yield from (38, 1, 1)
+    yield from (10, 7, 38, 1, 1)
     yield from (71, 86, 10)
     yield 4974820708380858
 

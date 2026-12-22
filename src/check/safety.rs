@@ -41,6 +41,7 @@ impl Checker<'_> {
                 (g.ty, g.init, g.span, g.module, g.name.clone())
             };
             let mut sc = new_sctx(false, false, is_sync_mod(self.mod_meta(), gmod) || is_par_mod(self.mod_meta(), gmod) || thread::is_cell_mod(self.mod_meta(), gmod));
+            sc.cur_global = Some(gi);
             if init.is_none() {
                 if has_nonnull_default(&self.types, self.mod_meta(), gt, &mut Vec::new()) {
                     self.emit_e133(gspan, "global", &gname, gt);

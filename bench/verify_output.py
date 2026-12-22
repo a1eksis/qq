@@ -137,17 +137,20 @@ def rv32_words(*words: int) -> bytes:
 
 
 def rv64_test_elf(code: list[int]) -> bytes:
+    return elf64_test_image(struct.pack("<" + "I" * len(code), *code), 243)
+
+
+def elf64_test_image(text: bytes, machine: int) -> bytes:
     text_off = 0x100
     base_va = 0x10000
     text_va = base_va + text_off
-    text = struct.pack("<" + "I" * len(code), *code)
     shstr = b"\0.text\0.shstrtab\0"
     shstr_off = text_off + len(text)
     shoff = (shstr_off + len(shstr) + 7) & ~7
     total = shoff + 3 * 64
     raw = bytearray(total)
     raw[:16] = b"\x7fELF" + bytes((2, 1, 1, 0)) + bytes(8)
-    struct.pack_into("<HHIQQQIHHHHHH", raw, 16, 2, 243, 1, text_va, 64, shoff,
+    struct.pack_into("<HHIQQQIHHHHHH", raw, 16, 2, machine, 1, text_va, 64, shoff,
                      0, 64, 56, 1, 64, 3, 2)
     struct.pack_into("<IIQQQQQQ", raw, 64, 1, 5, 0, base_va, base_va, total, total, 0x1000)
     raw[text_off:text_off + len(text)] = text
@@ -410,6 +413,373 @@ def check_rv64_sync_atomic(qq, env, td, probe_exe):
     run_probe(probe_exe, "riscv64-linux", bytes(bad), td, "indirect_worker_bad_frame", "misaligned RV64 stack pointer")
 
 
+def pe64_text_image(code: bytes) -> bytes:
+    pe_off = 0x80
+    opt_off = pe_off + 24
+    sh_off = opt_off + 240
+    text_off = 0x200
+    image = bytearray(text_off + len(code))
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, pe_off)
+    image[pe_off:pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", image, pe_off + 4, 0x8664, 1, 0, 0, 0, 240, 0x2022)
+    struct.pack_into("<H", image, opt_off, 0x20B)
+    struct.pack_into("<I", image, opt_off + 16, 0x1000)
+    struct.pack_into("<I", image, opt_off + 108, 0)
+    image[sh_off:sh_off + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", image, sh_off + 8, len(code), 0x1000, len(code), text_off)
+    image[text_off:text_off + len(code)] = code
+    return bytes(image)
+
+
+def chkstk_code(helper: bytes, prefix: bytes | None = None, suffix: bytes | None = None) -> bytes:
+    if prefix is None:
+        prefix = bytes.fromhex("48 83 ec 28 b8 08 00 00 00 85 c0 e8")
+    if suffix is None:
+        suffix = bytes.fromhex("48 83 c4 30 c3")
+    return prefix + struct.pack("<i", len(suffix)) + suffix + helper
+
+
+def check_x64_frames(probe_exe: Path, td: Path) -> None:
+    def elf(name, code, err=None):
+        run_probe(probe_exe, "x86_64-linux", elf64_test_image(code, 62), td, name, err)
+
+    def pe(name, code, err=None):
+        run_probe(probe_exe, "x86_64-windows", pe64_text_image(code), td, name, err)
+
+    # Fallthrough reaches the store with a small index. A later predecessor
+    # must revisit the join when it has a wider or unknown index.
+    prefix = bytes.fromhex("53 48 83 ec 10 85 c0 74 07 b9 03 00 00 00 eb 05")
+    suffix = bytes.fromhex("c6 04 0c 01 48 83 c4 10 5b c3")
+    for limit, err in ((15, None), (16, "write overlaps saved register slot")):
+        second = b"\xb9" + struct.pack("<I", limit)
+        elf(f"merged_index_{limit}", prefix + second + suffix, err)
+    elf("merged_unknown_index", prefix + bytes.fromhex("48 89 f9 90 90") + suffix,
+        "untracked indexed stack write")
+
+    # Equal stack depth and push layout do not make saved-register facts equal.
+    saved_reg_join = bytes.fromhex(
+        "85 c0 74 02 eb 09 53 bb 00 00 00 00 59 eb 00 c3"
+    )
+    elf("merge_saved_register_facts", saved_reg_join,
+        "inconsistent RSP frame state at control-flow merge")
+    # The fallthrough reaches the join without an RBP base. The taken path sets
+    # one, so a later write through RBP must stay classified as an unknown alias.
+    bp_join = bytes.fromhex(
+        "55 85 c0 74 02 eb 05 48 89 e5 eb 00 c6 45 00 01 5d c3"
+    )
+    elf("merge_rbp_base_facts", bp_join, "write through unknown stack alias")
+    bp_join_set_first = bytes.fromhex(
+        "55 48 83 ec 08 85 c0 75 08 48 89 e5 eb 05 90 90 90 eb 00 "
+        "c6 45 00 01 48 83 c4 08 5d c3"
+    )
+    elf("merge_rbp_base_facts_set_first", bp_join_set_first,
+        "write through unknown stack alias")
+
+    bad_rbp = bytes.fromhex(
+        "e8 02 00 00 00 0f 0b 55 48 89 e5 85 c0 74 07 "
+        "48 c7 c5 00 00 00 00 c9 c3"
+    )
+    elf("rbp_clobber_before_leave", bad_rbp, "leave without active RBP frame")
+
+    overwrite_rbx = bytes.fromhex(
+        "e8 02 00 00 00 0f 0b 53 48 c7 04 24 01 00 00 00 5b c3"
+    )
+    elf("overwrite_pushed_rbx", overwrite_rbx, "write overlaps saved register slot")
+
+    overwrite_rbx_offset = bytes.fromhex(
+        "53 48 83 ec 08 48 c7 44 24 08 01 00 00 00 48 83 c4 08 5b c3"
+    )
+    elf("overwrite_pushed_rbx_nonzero_displacement", overwrite_rbx_offset, "write overlaps saved register slot")
+
+    overwrite_rbx_via_rax = bytes.fromhex(
+        "53 48 89 e0 48 c7 00 01 00 00 00 5b c3"
+    )
+    elf("overwrite_pushed_rbx_via_rsp_alias", overwrite_rbx_via_rax, "write overlaps saved register slot")
+
+    overwrite_rbx_via_sib = bytes.fromhex(
+        "53 48 c7 c0 f8 ff ff ff 48 c7 44 04 08 01 00 00 00 5b c3"
+    )
+    elf("overwrite_pushed_rbx_via_sib_index", overwrite_rbx_via_sib, "untracked indexed stack write")
+
+    overwrite_return = bytes.fromhex(
+        "53 48 c7 44 24 08 01 00 00 00 5b c3"
+    )
+    elf("overwrite_return_address", overwrite_return, "write overlaps return address")
+
+    elf("untracked_sub_rsp_register", bytes.fromhex("48 29 c4 c3"), "untracked RSP modification")
+
+    elf("swapped_nonvolatile_pops", bytes.fromhex("53 41 54 5b 41 5c c3"), "unrestored callee-saved")
+    elf("release_timespec", bytes.fromhex("52 50 48 89 e7 0f 05 48 83 c4 10 c3"))
+
+    cmov_bounded_index = bytes.fromhex(
+        "53 48 83 ec 10 48 89 e2 b8 08 00 00 00 48 83 ff 08 "
+        "48 0f 42 c7 31 c9 48 39 c1 73 09 88 0c 0a 48 83 c1 01 eb f2 "
+        "48 83 c4 10 5b c3"
+    )
+    elf("cmov_bounded_indexed_stack_write", cmov_bounded_index)
+
+    cmov_unknown_index = bytes.fromhex(
+        "53 48 83 ec 10 48 89 e2 48 89 f0 48 83 ff 08 48 0f 42 c6 "
+        "88 0c 02 48 83 c4 10 5b c3"
+    )
+    elf("cmov_unknown_indexed_stack_write", cmov_unknown_index, "untracked indexed stack write")
+
+    cmov_unknown_source = bytes.fromhex(
+        "53 48 83 ec 10 b8 00 00 00 00 48 85 ff 48 0f 45 c6 "
+        "c6 04 04 01 48 83 c4 10 5b c3"
+    )
+    elf("cmov_unknown_source_invalidates_bound", cmov_unknown_source, "untracked indexed stack write")
+
+    cmov_after_move = bytes.fromhex(
+        "53 48 83 ec 10 48 83 ff 08 b8 08 00 00 00 48 0f 42 c7 "
+        "c6 04 04 01 48 83 c4 10 5b c3"
+    )
+    elf("cmov_guard_survives_unrelated_move", cmov_after_move)
+    cmov_changed_operand = cmov_after_move[:9] + bytes.fromhex(
+        "48 bf 00 00 00 00 01 00 00 00"
+    ) + cmov_after_move[9:]
+    elf("cmov_guard_loses_overwritten_operand", cmov_changed_operand, "untracked indexed stack write")
+
+    # A byte spilled before the guard already has an upper bound of 255.
+    # Reloading it after the guard must recover the tighter bound as well.
+    frame = bytes.fromhex("55 48 89 e5 48 81 ec 40 01 00 00")
+    dead = b"".join(bytes.fromhex("48 8b 85") + struct.pack("<i", -40 - i * 8) for i in range(35))
+    spill = bytes.fromhex("40 0f b6 c7 48 89 45 f8 48 8b 45 f8 48 83 f8 10")
+    body = bytes.fromhex("48 8b 55 f8 31 c9 48 39 d1 73 0e 88 44 0d e0 48 83 c1 01 48 3b 4d f8 72 f2")
+    for name, update, err in (("tight", b"", None), ("partial_write", bytes.fromhex("c6 45 fe 01"), "write overlaps")):
+        code = frame + dead + spill + bytes((0x73, len(update + body))) + update + body + b"\xc9\xc3"
+        elf(f"spilled_loop_bound_{name}", code, err)
+    # Guard the length before copying a pointer/length pair via XMM0.
+    pair = bytes.fromhex("48 89 7d f8 48 83 7d f8 10 73 10 0f 10 45 f0 0f 11 45 e0 "
+                         "48 8b 55 e8 88 44 15 d0 c9 c3")
+    elf("checked_pair_copy", frame + pair)
+    elf("narrow_guard_before_dynamic", frame + bytes.fromhex(
+        "48 89 f9 40 0f b6 d6 48 83 f9 10 73 09 48 39 d1 73 04 88 44 0d e0 c9 c3"))
+    # A non-power-of-two trip count cannot be rounded past the guard.
+    elf("twenty_byte_loop", bytes.fromhex(
+        "53 48 83 ec 14 31 c9 88 0c 0c 48 83 c1 01 48 83 f9 14 72 f3 48 83 c4 14 5b c3"))
+
+    bounded_copy_index = bytes.fromhex(
+        "53 48 83 ec 20 48 89 f1 48 83 f9 04 73 04 "
+        "48 89 04 f4 48 83 c4 20 5b c3"
+    )
+    elf("bounded_copy_indexed_stack_write", bounded_copy_index)
+
+    bounded_backedge_range = bytes.fromhex(
+        "41 54 53 55 48 89 e5 48 83 ec 20 45 31 e4 49 83 c4 06 "
+        "31 db 48 83 fb 08 73 13 4d 8d 14 1c 42 88 44 15 e0 "
+        "48 83 c3 01 48 83 fb 08 72 ed 48 83 c4 20 5d 5b 41 5c c3"
+    )
+    elf("bounded_backedge_indexed_stack_write", bounded_backedge_range)
+
+    narrow_cmp_index = bytes.fromhex(
+        "53 48 83 ec 10 48 bb 00 00 00 00 01 00 00 00 "
+        "83 fb 08 73 04 c6 04 1c 01 48 83 c4 10 5b c3"
+    )
+    elf("32bit_cmp_does_not_bound_64bit_index", narrow_cmp_index, "untracked indexed stack write")
+
+    narrow_backedge_cmp_index = bytes.fromhex(
+        "53 48 83 ec 10 48 bb 00 00 00 00 01 00 00 00 eb 04 "
+        "c6 04 1c 01 83 fb 08 72 f7 48 83 c4 10 5b c3"
+    )
+    elf("32bit_backedge_cmp_does_not_bound_64bit_index", narrow_backedge_cmp_index, "untracked indexed stack write")
+
+    narrow_reverse_cmp_index = bytes.fromhex(
+        "53 48 83 ec 10 b9 08 00 00 00 48 ba 00 00 00 00 01 00 00 00 "
+        "39 d1 72 04 c6 04 14 01 48 83 c4 10 5b c3"
+    )
+    elf("32bit_reverse_cmp_does_not_bound_64bit_index", narrow_reverse_cmp_index, "untracked indexed stack write")
+
+    bounded_header_only_r13 = bytes.fromhex(
+        "55 48 89 e5 41 55 48 81 ec 80 00 00 00 45 31 ed "
+        "49 83 fd 03 73 10 90 90 90 90 90 4a 89 44 ed 80 "
+        "49 83 c5 01 eb ea 48 81 c4 80 00 00 00 41 5d 5d c3"
+    )
+    elf("bounded_header_only_r13_indexed_stack_write", bounded_header_only_r13)
+
+    bounded_copied_index = bytes.fromhex(
+        "41 55 48 83 ec 10 45 31 ed 4c 89 e8 48 83 f8 10 73 0a "
+        "42 88 14 2c 49 83 c5 01 eb ed 48 83 c4 10 41 5d c3"
+    )
+    elf("bounded_stack_index_after_loop_header_copy", bounded_copied_index)
+    unrelated_copied_index = bytearray(bounded_copied_index)
+    unrelated_copied_index[11] = 0xe0
+    elf("unrelated_guard_does_not_bound_stack_index", bytes(unrelated_copied_index), "write overlaps return address")
+
+    changed_copy_index = bytes.fromhex(
+        "53 48 83 ec 20 48 89 f1 48 83 f9 04 73 08 "
+        "48 83 c6 01 48 89 04 f4 48 83 c4 20 5b c3"
+    )
+    elf("changed_copy_indexed_stack_write", changed_copy_index, "write overlaps saved register slot")
+
+    decimal_digit_loop = bytes.fromhex(
+        "41 57 41 54 48 83 ec 20 49 89 e4 "
+        "49 bf cd cc cc cc cc cc cc cc "
+        "31 ff 4c 89 f6 48 85 f6 76 35 "
+        "48 89 f0 49 f7 e7 48 c1 ea 03 4c 6b d2 0a "
+        "48 89 f0 4c 29 d0 48 83 c0 30 0f b6 c0 41 88 04 3c "
+        "48 89 f0 49 f7 e7 48 c1 ea 03 48 89 d6 48 83 c7 01 "
+        "48 85 f6 77 cb 48 83 c4 20 41 5c 41 5f c3"
+    )
+    elf("bounded_decimal_digit_stack_loop", decimal_digit_loop)
+    # A jump bypassing the only multiplier load invalidates the division proof.
+    skip_divisor = decimal_digit_loop[:11] + bytes.fromhex("eb 0a") + decimal_digit_loop[11:]
+    elf("decimal_loop_skips_divisor", skip_divisor, "write overlaps return address")
+    wrong_decimal_divisor = bytearray(decimal_digit_loop)
+    wrong_decimal_divisor[13] ^= 1
+    elf("unproved_decimal_digit_stack_loop", bytes(wrong_decimal_divisor), "write overlaps return address")
+    wrong_decimal_shift = bytearray(decimal_digit_loop)
+    shift_at = wrong_decimal_shift.rfind(bytes.fromhex("48 c1 ea 03"))
+    assert shift_at >= 0
+    wrong_decimal_shift[shift_at + 3] = 2
+    elf("wrong_decimal_quotient_shift", bytes(wrong_decimal_shift), "write overlaps return address")
+    wrong_decimal_mul = bytearray(decimal_digit_loop)
+    mul_at = wrong_decimal_mul.rfind(bytes.fromhex("49 f7 e7"))
+    assert mul_at >= 0
+    wrong_decimal_mul[mul_at + 2] = 0xe6
+    elf("wrong_decimal_quotient_multiplier", bytes(wrong_decimal_mul), "write overlaps return address")
+    nonterminating_digit_loop = bytearray(decimal_digit_loop)
+    nonterminating_digit_loop[-11] = 0x73
+    elf("nonterminating_decimal_digit_stack_loop", bytes(nonterminating_digit_loop), "write overlaps return address")
+    init = bytes.fromhex("31 ff 4c 89 f6")
+    skip_index_init = (
+        decimal_digit_loop[:decimal_digit_loop.index(init)]
+        + bytes.fromhex("eb 02")
+        + decimal_digit_loop[decimal_digit_loop.index(init):]
+    )
+    elf("decimal_digit_loop_skips_index_init", skip_index_init, "untracked indexed stack write")
+    # A separate edge to the indexed store must not inherit the loop-header bound.
+    init_at = decimal_digit_loop.index(init)
+    store_at = decimal_digit_loop.index(bytes.fromhex("41 88 04 3c"))
+    bypass_size = 6
+    bypass_disp = store_at + bypass_size - (init_at + 2)
+    assert -128 <= bypass_disp < 128
+    alternate_body_entry = (
+        decimal_digit_loop[:init_at]
+        + bytes((0x74, bypass_disp, 0x90, 0x90, 0x90, 0x90))
+        + decimal_digit_loop[init_at:]
+    )
+    elf("decimal_digit_loop_alternate_body_entry", alternate_body_entry, "write overlaps return address")
+
+    bounded_indexed_zero = bytes.fromhex(
+        "53 48 83 ec 10 31 c9 88 0c 0c 48 83 c4 10 5b c3"
+    )
+    elf("bounded_indexed_zero", bounded_indexed_zero)
+
+    bounded_indexed_local = bytes.fromhex(
+        "53 48 83 ec 10 31 c9 ba 04 00 00 00 39 d1 73 09 "
+        "88 0c 0c 48 83 c1 01 eb f3 48 83 c4 10 5b c3"
+    )
+    elf("bounded_indexed_local_loop", bounded_indexed_local)
+
+    bounded_indexed_saved_slot = bytes.fromhex(
+        "53 48 83 ec 10 31 c9 ba 04 00 00 00 39 d1 73 0a "
+        "88 4c 0c 10 48 83 c1 01 eb f2 48 83 c4 10 5b c3"
+    )
+    elf("bounded_indexed_saved_overlap", bounded_indexed_saved_slot, "write overlaps saved register slot")
+
+    popped_index = bytes.fromhex(
+        "53 48 83 ec 10 31 ff 5f 88 14 3c 48 83 c4 08 5b c3"
+    )
+    elf("pop_invalidates_index_bound", popped_index, "untracked indexed stack write")
+
+    merge_alias = bytes.fromhex(
+        "53 48 83 ec 10 48 89 e0 85 c0 74 05 48 8d 44 24 08 "
+        "48 89 c1 c7 01 01 00 00 00 48 83 c4 10 5b c3"
+    )
+    elf("merged_unknown_stack_alias_write", merge_alias, "write through unknown stack alias")
+
+    merge_unused_alias = bytes.fromhex(
+        "53 48 83 ec 10 48 89 e0 85 c0 74 05 48 8d 44 24 08 "
+        "48 c7 44 24 08 01 00 00 00 48 83 c4 10 5b c3"
+    )
+    elf("merged_unused_stack_alias", merge_unused_alias)
+
+    and_rsp_fallthrough = bytes.fromhex(
+        "e8 06 00 00 00 e8 09 00 00 00 c3 48 31 db 48 83 e4 f0 90 c3"
+    )
+    elf("and_rsp_hides_rbx_at_fallthrough", and_rsp_fallthrough, "ret after unrecoverable and rsp alignment")
+
+    and_rsp_tail = bytes.fromhex(
+        "e8 06 00 00 00 e8 0d 00 00 00 c3 48 31 db 48 83 e4 f0 "
+        "e9 00 00 00 00 c3"
+    )
+    elf("and_rsp_hides_rbx_at_tail_call", and_rsp_tail, "ret after unrecoverable and rsp alignment")
+
+    and_rsp_indirect_tail = bytes.fromhex(
+        "e8 06 00 00 00 e8 0e 00 00 00 c3 48 83 e4 f0 "
+        "48 8d 05 02 00 00 00 ff e0 c3"
+    )
+    elf("and_rsp_hides_indirect_tail", and_rsp_indirect_tail, "unbalanced frame at indirect jmp")
+
+    and_rsp_saved_indirect_tail = bytes.fromhex(
+        "e8 02 00 00 00 0f 0b 53 48 83 e4 f0 ff e0"
+    )
+    elf("and_rsp_loses_saved_state_at_indirect_tail", and_rsp_saved_indirect_tail, "unbalanced frame at indirect jmp")
+
+    unmatched_saved_tail = bytes.fromhex("53 48 83 c4 08 ff e3")
+    elf("unmatched_saved_slot_at_indirect_tail", unmatched_saved_tail, "unbalanced frame at indirect jmp")
+
+    pe("no_indirect_shadow", bytes.fromhex("48 83 ec 08 ff d0 48 83 c4 08 c3"), "shadow space")
+    overlap_home = bytes.fromhex(
+        "53 50 48 83 ec 08 e8 07 00 00 00 48 83 c4 08 58 5b c3 "
+        "48 c7 44 24 20 00 00 00 00 c3"
+    )
+    pe("volatile_push_overlaps_home_space", overlap_home, "shadow space")
+
+    valid_chkstk = bytes.fromhex(
+        "41 5a 48 3d 00 10 00 00 0f 82 13 00 00 00 "
+        "48 81 ec 00 10 00 00 48 89 04 24 48 2d 00 10 00 00 "
+        "eb e1 48 29 c4 48 89 04 24 41 ff e2"
+    )
+    stale_prefix = bytes.fromhex("48 83 ec 28 b8 00 10 00 00 45 31 c0 41 90 e8")
+    stale_eax = chkstk_code(valid_chkstk, stale_prefix, bytes.fromhex("48 83 c4 28 c3"))
+    pe("xchg_invalidates_chkstk_size", stale_eax, "chkstk call with unknown frame size")
+
+    fake_chkstk = bytes.fromhex(
+        "b8 08 00 00 00 e8 05 00 00 00 48 83 c4 08 c3 41 5a 41 ff e2"
+    )
+    pe("chkstk_without_rsp_allocation", fake_chkstk, "misaligned RSP at call site")
+
+    unchecked_chkstk = bytes.fromhex("41 5a 75 03 48 29 c4 41 ff e2")
+    pe("chkstk_branch_skips_allocation", chkstk_code(unchecked_chkstk), "unbalanced RSP at ret")
+    pe("chkstk_helper_stack_effect", chkstk_code(valid_chkstk))
+
+    elf("lock_nop", b"\xf0\x90\xc3", "illegal or truncated")
+    valid_lock = bytes.fromhex("f0 48 0f b1 0b c3")
+    elf("lock_cmpxchg_memory", valid_lock)
+
+    clobber_xmm6 = bytes.fromhex("0f 10 f0 c3")
+    pe("unsaved_xmm6_clobber", clobber_xmm6, "clobbered unsaved XMM")
+    saved_xmm6 = bytes.fromhex(
+        "48 83 ec 28 f3 0f 7f 34 24 f3 0f 6f 34 24 48 83 c4 28 c3"
+    )
+    pe("saved_xmm6_restore", saved_xmm6)
+    saved_xmm6_partial_repeat = bytes.fromhex(
+        "48 83 ec 28 f3 0f 7f 34 24 f3 0f 11 34 24 f3 0f 6f 34 24 "
+        "48 83 c4 28 c3"
+    )
+    pe("saved_xmm6_partial_repeat", saved_xmm6_partial_repeat)
+    overwritten_xmm6 = bytes.fromhex(
+        "48 83 ec 28 f3 0f 7f 34 24 48 c7 04 24 01 00 00 00 "
+        "f3 0f 6f 34 24 48 83 c4 28 c3"
+    )
+    pe("overwrite_saved_xmm6", overwritten_xmm6, "write overlaps saved XMM register slot")
+
+    for name, store in (
+        ("movq", bytes.fromhex("66 0f d6 04 24")),
+        ("movlps", bytes.fromhex("0f 13 04 24")),
+        ("movhps", bytes.fromhex("0f 17 04 24")),
+        ("movntps", bytes.fromhex("0f 2b 04 24")),
+        ("pextrb", bytes.fromhex("66 0f 3a 14 04 24 00")),
+        ("stmxcsr", bytes.fromhex("0f ae 1c 24")),
+    ):
+        code = bytes.fromhex("48 83 ec 28 f3 0f 7f 34 24") + store
+        code += bytes.fromhex("f3 0f 6f 34 24 48 83 c4 28 c3")
+        pe(f"overwrite_saved_xmm6_{name}", code, "write overlaps saved XMM register slot")
+
+
 def mutate_rv32(probe_exe: Path, raw: bytes, code_len: int, td: Path):
     assert 0 < code_len <= len(raw) and code_len % 4 == 0
     # A raw image carries no section table. The exact linker-provided prefix is code.
@@ -545,11 +915,6 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
 
     # (e) Missing callee-saved register restore before `ret` while keeping RSP balanced:
     # Find `41 5c 5d c3` (`pop r12; pop rbp; ret`) or `5b 5d c3` (`pop rbx; pop rbp; ret`) or `41 5d 41 5c 5d c3`
-    cs_pat = None
-    for pat, repl in [
-        (b"\x41\x5c\x5d\xc3", b"\x48\x83\xc4\x08"),  # cannot fit in 2B; instead find `48 83 c4 XX 41 5c` or `48 8d 65 f0 41 5c 5b 5d c3`
-    ]:
-        pass
     # Look for `48 8d 65` (`lea rsp, [rbp+disp8]`) followed by `41 5c` or `5b` (`pop r12`/`pop rbx`) and `5d c3`:
     # Replace `48 8d 65 d8` + `pop rX` with `48 8d 65 (d8+8)` + NOPs -> RSP is balanced (0), RBP restored, rX unrestored!
     mut_e = None
@@ -669,7 +1034,6 @@ def main():
             assert d["reachable_extern_count"] == 0, d
             if tgt == "riscv64-linux":
                 assert d["verified_syscalls"] > 0, d
-
             raw = out.read_bytes()
             if tgt == "aarch64":
                 foff, fsz = parse_macho_text(raw)
@@ -726,6 +1090,7 @@ def main():
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 0x55, 0x0b]), td, "bad_valtype", "valtype")
             print(f"  PASS {tgt:15s}: verified + all adversarial mutations caught!")
 
+        check_x64_frames(probe_exe, td)
         check_rv64_fp_rtz(qq, env, td)
         check_rv64_sync_atomic(qq, env, td, probe_exe)
 

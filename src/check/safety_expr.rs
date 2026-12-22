@@ -245,6 +245,7 @@ impl Checker<'_> {
             Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
+                self.check_std_iface_recv_mem(arena, *recv, *iface, *method, sum, sc, true);
                 self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;

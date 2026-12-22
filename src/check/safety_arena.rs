@@ -365,14 +365,14 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
+        self.check_std_recv_mem(arena, recv, func, sum, sc, is_close);
         if sc.in_trust || sc.fn_has_mem || !self.is_const_rooted(arena, recv, sum, sc) { return; }
         if is_close || self.writes_receiver(sum, func) {
             let nm = if self.is_owned_invoke(func) { "closure" } else { &self.fns[func.0 as usize].name };
             self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
     }
-
-    fn writes_receiver(&self, sum: &SafetySummaries, func: FnId) -> bool {
+    pub(super) fn writes_receiver(&self, sum: &SafetySummaries, func: FnId) -> bool {
         let safe_swap = self.cell_method_elem(func, "Cell", "swap")
             .is_some_and(|et| !contains_mut_ptr(&self.types, et, &mut Vec::new()));
         sum.mutates_slot(func, 0) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
@@ -399,10 +399,8 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_iface_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, iface: IfaceId, method: usize, args: &[CallArg], ord: Option<&[usize]>, arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        if !sc.in_trust && !sc.fn_has_mem && self.is_const_rooted(arena, recv, sum, sc) && self.iface_receiver(sum, iface, method, false) {
-            let nm = &self.types.ifaces[iface.0 as usize].methods[method].name;
-            self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
-        }
+        self.check_std_iface_recv_mem(arena, recv, iface, method, sum, sc, false);
+        if !sc.in_trust && !sc.fn_has_mem && self.is_const_rooted(arena, recv, sum, sc) && self.iface_receiver(sum, iface, method, false) { self.emit_e114(id, span, format!("cannot call mutating method '{}' on 'const' receiver", self.types.ifaces[iface.0 as usize].methods[method].name)); }
         let (cm, gm, stores) = sum.iface_summary.get(&(iface, method))
             .map_or((u64::MAX, u64::MAX, &[u64::MAX; 64][..]), |e| (e.closes, e.global, e.stores.as_slice()));
         let r_esc = self.local_root_vid(arena, recv, sc).is_some_and(|v| st.alias.contains(&v));

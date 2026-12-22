@@ -1,0 +1,187 @@
+/// Narrow loop facts whose bound follows from the full-width unsigned instruction sequence.
+import verify_x64_decode.*
+import verify_x64_state: XSt, XMem, XJoin, XMEM_N, mem_find
+
+pkg struct XBr:
+ site, next uint
+ imm int
+ is_call bool
+
+pkg const X_TARGET = 1 << 59
+pkg const X_MULTI = 1 << 60
+pkg const X_DIVISOR = 1 << 61
+
+_kind(info uint) uint: (info>>4)&31
+_reg(info uint) uint: (info>>9)&31
+_move(m XMeta, dst, src uint) bool: m.val_equal && (m.val as uint)==(2|(dst<<3)|(src<<7))
+
+// Recognize the unsigned decimal loop by dataflow, independent of register
+// allocation. The last six instructions compute q = high(n * M) >> 3,
+// replace n by q, increment the digit index and test q for the backedge.
+// With M = ceil(2^67 / 10), q = floor(n / 10) and a uint has at most 20 digits.
+_digit_loop(head, end uint, ops *Vec<uint>, imm *Vec<i32>, meta *Vec<XMeta>) byte:
+ if head<3 || end<head+6 || end-head>32: return 0
+ if (ops[head]&X_MULTI)!=0 || _kind(ops[end])!=XK_JCC || _reg(ops[end])!=7: return 0
+ guard=meta[end-1].cmp as uint
+ if (guard&7)!=4: return 0
+ n=(guard>>3)&15
+ inc=meta[end-2].val as uint
+ if (inc&7)!=4 || imm[end-2]!=1: return 0
+ index=(inc>>3)&15
+ if !_move(meta[end-3],n,2): return 0
+ if _kind(ops[end-4])!=XK_SHR || _reg(ops[end-4])!=2 || imm[end-4]!=3: return 0
+ if _kind(ops[end-5])!=XK_MUL || !_move(meta[end-6],0,n): return 0
+ factor=_reg(ops[end-5])
+ keep=(1<<factor)|(1<<index)|(1<<n)
+ if popcnt(keep)!=3 || (keep&0x15)!=0: return 0
+ // Every path enters at the zeroing instruction. The body cannot change
+ // the index, numerator or multiplier before the quotient step.
+ if _kind(ops[head-1])!=XK_JCC || _reg(ops[head-1])!=6 || meta[head-2].cmp!=guard: return 0
+ init=head-3
+ if _move(meta[init],n,((meta[init].val as uint)>>7)&15) && init!=0: init--
+ if meta[init].val!=(3|(index<<3)): return 0
+ for i in (init+1)..(end+1):
+  if i!=head && (ops[i]&X_TARGET)!=0: return 0
+  if i>=head && i<end-6:
+   if !(_kind(ops[i]) in XK_OTHER, XK_MUL, XK_SHR) || ((ops[i]>>14)&keep)!=0: return 0
+ ((factor<<4)|index) as byte
+
+pkg mark_decimal_loops(brs *Vec<XBr>, idx_of *Vec<word>, ops *Vec<uint>, imm *Vec<i32>, meta *Vec<XMeta>):
+ for bi..brs.len:
+  br=brs[bi]
+  if br.imm>=0 || br.is_call: continue
+  target=((br.next as int)+br.imm) as uint
+  head=(idx_of[target] as uint)-1; end=(idx_of[br.site] as uint)-1
+  digits=_digit_loop(head,end,ops,imm,meta)
+  if digits!=0: meta[head].digits=digits
+
+_flow_bit(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0
+
+/// Classifies noreturn functions by following their decoded instruction graph.
+pkg is_noreturn_fn(f, text_sz uint, idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, is_fn *Vec<uint>, vgen *Vec<word>, gen word, q *Vec<uint>) bool uses alloc mem:
+ q.clear(); q.push(f); has_ud2 = false
+ while q.len > 0:
+  pc = q[q.len - 1]; q.len--
+  while pc < text_sz:
+   ix = (idx_of[pc] as uint) - 1
+   if vgen[ix] == gen: break
+   vgen[ix] = gen
+   info = op_info[ix] as uint; ln = info & 15; k = (info >> 4) & 31
+   if k == XK_RET: return false
+   if k == XK_UD2 { has_ud2 = true; break }
+   if k == XK_JMP:
+    t = ((pc + ln) as int + (op_imm[ix] as int)) as uint
+    if t != f && _flow_bit(is_fn, t): break
+    pc = t; continue
+   if k == XK_JCC: q.push(((pc + ln) as int + (op_imm[ix] as int)) as uint)
+   elif k == XK_JMP_IND: return false
+   pc += ln
+   if pc < text_sz && pc != f && _flow_bit(is_fn, pc): break
+ has_ud2
+
+// Only functions containing an indexed store need scalar and spill ranges.
+// Regardless of this fast path, every stack store is checked in the frame pass.
+pkg needs_ranges(f uint, idx_of *Vec<word>, ops, is_fn *Vec<uint>) bool:
+ pc=f; i=(idx_of[f] as uint)-1
+ while i<ops.len:
+  op=ops[i]
+  if ((op>>56)&3)==3: return true
+  pc+=op&15; i++
+  if i<ops.len && _flow_bit(is_fn,pc): break
+ false
+
+// Join only facts true on both paths. A changing induction variable widens on
+// a backward edge. The guard can then establish a fresh bound for the body.
+_join_mem(a *XMem, b const *XMem, back bool, growth *uint) bool:
+ changed=false
+ slots=a.valid
+ while slots!=0:
+  i=ctz(slots); slots&=slots-1; bit=1<<i
+  j=mem_find(b,a.addr[i])
+  if j==XMEM_N:
+   a.valid&=~bit; a.known&=~bit; changed=true; continue
+  peers=a.alias[i]&b.alias[j]
+  if peers!=a.alias[i] { a.alias[i]=peers; changed=true }
+  if (a.known&bit)!=0:
+   if (b.known&(1<<j))==0 { a.known&=~bit; changed=true }
+   elif b.hi[j]>a.hi[i]:
+    if back && (*growth&(bit<<16))!=0: a.known&=~bit
+    else:
+     a.hi[i]=b.hi[j]
+     if back: *growth|=bit<<16
+    changed=true
+  if peers==0 && (a.known&bit)==0: a.valid&=~bit
+ changed
+
+_same_frame(a, b const *XSt) bool:
+ if a.sp!=b.sp || a.layout!=b.layout || a.rem!=b.rem || a.did_and!=b.did_and || a.sv!=b.sv || a.xsv!=b.xsv: return false
+ bits=a.xsv
+ while bits!=0:
+  r=ctz(bits); bits&=bits-1
+  if a.xslot[r]!=b.xslot[r]: return false
+ true
+
+_merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
+ changed=false
+ if (b.dirty&~a.dirty)!=0 { a.dirty|=b.dirty; changed=true }
+ if (b.xdirty&~a.xdirty)!=0 { a.xdirty|=b.xdirty; changed=true }
+ if a.bp_ok && (!b.bp_ok || a.bp!=b.bp):
+  a.bp_ok=false; a.aliases&=~(1<<5); a.alias_unknown|=1<<5; changed=true
+ elif !a.bp_ok && b.bp_ok && ((a.aliases&(1<<5))!=0 || (a.alias_unknown&(1<<5))==0):
+  a.aliases&=~(1<<5); a.alias_unknown|=1<<5; changed=true
+ if a.eax_ok && (!b.eax_ok || a.eax!=b.eax) { a.eax_ok=false; changed=true }
+ if (a.divisors&~b.divisors)!=0 { a.divisors&=b.divisors; changed=true }
+ if a.cmp_kind!=0 && (a.cmp_kind!=b.cmp_kind || a.cmp_left!=b.cmp_left || a.cmp_right!=b.cmp_right || a.cmp_imm!=b.cmp_imm):
+  a.cmp_kind=0; changed=true
+ exact=a.aliases&b.aliases
+ bits=exact
+ while bits!=0:
+  r=ctz(bits); bits&=bits-1
+  if a.alias_off[r]!=b.alias_off[r]: exact&=~(1<<r)
+ unknown=a.alias_unknown|b.alias_unknown|((a.aliases|b.aliases)&~exact)
+ if exact!=a.aliases || unknown!=a.alias_unknown:
+  a.aliases=exact; a.alias_unknown=unknown; changed=true
+ for r..16:
+  peers=a.equal[r]&b.equal[r]
+  if peers!=a.equal[r] { a.equal[r]=peers; changed=true }
+ bits=a.range_valid
+ while bits!=0:
+  r=ctz(bits); bits&=bits-1; bit=1<<r
+  if (b.range_valid&bit)==0:
+   a.range_valid&=~bit; changed=true
+  elif b.range_hi[r]>a.range_hi[r]:
+   if back && (*growth&bit)!=0:
+    // Widen in at most one step per bit. A dominating loop condition
+    // still applies when its limit falls between powers of two.
+    hi=((1<<(64-clz(b.range_hi[r] as uint)))-1) as int
+    if (b.edge_mask&bit)!=0 && b.edge_hi<hi: hi=b.edge_hi
+    a.range_hi[r]=hi
+   else:
+    a.range_hi[r]=b.range_hi[r]
+    if back: *growth|=bit
+   changed=true
+ if _join_mem(&a.mem,&b.mem,back,growth): changed=true
+ changed
+
+// Cache only branch targets. Reuse the slots across functions and check the
+// PC before accepting an index from an earlier function. Return -1 for a
+// conflicting frame, 0 at a fixed point and 1 to propagate a changed state.
+pkg visit(st *XSt, pc, ix uint, join_idx *Vec<word>, joins *Vec<XJoin>) int uses alloc:
+ j=join_idx[ix] as uint
+ if j>joins.len || (j!=0 && joins[j-1].st.pc!=pc): j=0
+ first=j; variants=0
+ // Keep the small stack buffer and the larger heap allocation on distinct
+ // paths (e.g. poll). Merge additional alternatives conservatively.
+ while j!=0:
+  old=&joins[j-1].st
+  if !_same_frame(old,st): return -1
+  if (old.aliases|old.alias_unknown)==(st.aliases|st.alias_unknown) || variants>=3: break
+  j=joins[j-1].next; variants++
+ if j==0:
+  st.pc=pc; joins.push(XJoin{st=*st next=first}); join_idx[ix]=joins.len as word
+ else:
+  growth=joins[j-1].growth
+  if !_merge_state(&joins[j-1].st,st,st.backedge,&growth): return 0
+  joins[j-1].growth=growth
+  *st=joins[j-1].st
+ 1

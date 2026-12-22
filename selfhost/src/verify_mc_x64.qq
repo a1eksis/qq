@@ -1,35 +1,11 @@
 /// Independent post-codegen x86-64 binary verifier for ELF64 (`x86_64-linux`) and PE32+ (`x86_64-windows`).
 /// Parses raw container bytes and decodes variable-length x86-64 instructions without sharing emitter logic.
 import verify_mc_a64: McVerifyRes
-
-_XK_OTHER = 0; _XK_RET = 1; _XK_UD2 = 2; _XK_SYSCALL = 3; _XK_CALL = 4; _XK_JMP = 5; _XK_JCC = 6
-_XK_CALL_IND = 7; _XK_CALL_RIP = 8; _XK_JMP_IND = 9; _XK_PUSH = 10; _XK_POP = 11; _XK_LEAVE = 12
-_XK_SUB_SP = 13; _XK_ADD_SP = 14; _XK_AND_SP = 15; _XK_BP_SP = 16; _XK_SP_BP = 17
-_XK_LEA_BP = 18; _XK_LEA_SP = 19; _XK_ADJ_BP = 20; _XK_EAX_IMM = 21; _XK_LEA_RIP = 22
-
-struct _XDec:
- ok bool
- len, kind, reg, wmask uint
- imm int
-
-struct _XBr:
- site, next uint
- imm int
- is_call bool
-
-struct _XSt:
- pc uint
- sp, bp int
- bp_ok, eax_ok, did_and bool
- sv, dirty, rem uint
- eax int
+import verify_x64_decode.*
+import verify_x64_state.*
+import verify_x64_loops.*
 
 _fail(msg str, off uint) McVerifyRes: McVerifyRes{ok=false err=msg err_off=off}
-_u16(p const *byte, o uint) uint { trust { (p[o] as uint) | ((p[o + 1] as uint) << 8) } }
-_u32(p const *byte, o uint) uint { trust { (p[o] as uint) | ((p[o + 1] as uint) << 8) | ((p[o + 2] as uint) << 16) | ((p[o + 3] as uint) << 24) } }
-_u64(p const *byte, o uint) uint { _u32(p, o) | (_u32(p, o + 4) << 32) }
-_i8(p const *byte, o uint) int { trust { (p[o] as i8) as int } }
-_i32(p const *byte, o uint) int { (((_u32(p, o)) << 32) as int) >> 32 }
 
 _eq_cstr(p const *byte, o, cap uint, want str) bool:
  if want.len > cap: return false
@@ -40,352 +16,216 @@ _eq_cstr(p const *byte, o, cap uint, want str) bool:
 _bget(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0
 _bset(bs *Vec<uint>, i uint): bs[i >> 6] |= 1 << (i & 63)
 
-_popcnt16(m uint) uint:
- c = 0; x = m
- while x != 0 { c += x & 1; x >>= 1 }
- c
-
-struct _MRM: ok bool, next, md, reg, rm, base uint, has_sib, is_rip bool, disp int
-
-_dec_mrm(p const *byte, pos, end, rx uint) _MRM:
- if pos >= end: return _MRM{ok=false}
- m = trust { p[pos] as uint }; md = m >> 6
- rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); r3 = m & 7; rm = r3 | ((rx & 1) << 3)
- if md == 3: return _MRM{ok=true next=pos + 1 md=3 reg=rg rm=rm}
- cur = pos + 1; dl = 0; bs = rm; hs = false; rip = false
- if r3 == 4:
-  if cur >= end: return _MRM{ok=false}
-  sb = trust { p[cur] as uint }; cur++; hs = true
-  b3 = sb & 7; bs = b3 | ((rx & 1) << 3)
-  dl = if md == 0: (if b3 == 5: 4 else: 0) elif md == 1: 1 else: 4
- else:
-  if md == 0 && r3 == 5 { dl = 4; rip = true }
-  elif md == 1: dl = 1
-  elif md == 2: dl = 4
- if cur + dl > end: return _MRM{ok=false}
- dv = if dl == 1: _i8(p, cur) elif dl == 4: _i32(p, cur) else: 0
- _MRM{ok=true next=cur + dl md=md reg=rg rm=rm base=bs has_sib=hs is_rip=rip disp=dv}
-
-/// Independent x86-64 instruction decoder covering integer, branch, system, atomics, SSE2/SSE4.2.
-_dec_x64(p const *byte, off, end uint) _XDec:
- cur = off; has_lock = false; pfx = 0; rx = 0
- while cur < end && cur < off + 4:
-  b = trust { p[cur] as uint }
-  if b == 0xf0 && !has_lock { has_lock = true; cur++ }
-  elif (b == 0x66 || b == 0xf2 || b == 0xf3) && pfx == 0 { pfx = b; cur++ }
-  else: break
- if cur < end:
-  b = trust { p[cur] as uint }
-  if b >= 0x40 && b <= 0x4f { rx = b; cur++ }
- if cur >= end: return _XDec{ok=false}
- op = trust { p[cur] as uint }; cur++
- rex_w = (rx & 8) != 0; p66 = pfx == 0x66
- if op == 0x0f:
-  if cur >= end: return _XDec{ok=false}
-  op2 = trust { p[cur] as uint }; cur++
-  if op2 == 0x05: return _XDec{ok=true len=cur - off kind=_XK_SYSCALL wmask=(1 << 0) | (1 << 1) | (1 << 11)}
-  if op2 == 0x0b: return _XDec{ok=true len=cur - off kind=_XK_UD2}
-  if op2 >= 0x80 && op2 <= 0x8f:
-   if cur + 4 > end: return _XDec{ok=false}
-   return _XDec{ok=true len=cur + 4 - off kind=_XK_JCC imm=_i32(p, cur)}
-  if op2 >= 0xc8 && op2 <= 0xcf:
-   r = (op2 & 7) | ((rx & 1) << 3)
-   return _XDec{ok=true len=cur - off kind=_XK_OTHER wmask=1 << r}
-  if op2 == 0x38:
-   if cur >= end: return _XDec{ok=false}
-   op3 = trust { p[cur] as uint }; cur++
-   if !(op3 == 0x00 || op3 == 0x17 || op3 == 0xf0 || op3 == 0xf1 || (op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x3f)): return _XDec{ok=false}
-   m = _dec_mrm(p, cur, end, rx); if !m.ok: return _XDec{ok=false}
-   wm = if op3 == 0xf0 || op3 == 0xf1: (1 << m.reg) else: 0
-   return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=wm}
-  if op2 == 0x3a:
-   if cur >= end: return _XDec{ok=false}
-   op3 = trust { p[cur] as uint }; cur++
-   if !((op3 >= 0x08 && op3 <= 0x0f) || (op3 >= 0x14 && op3 <= 0x17) || (op3 >= 0x20 && op3 <= 0x22)): return _XDec{ok=false}
-   m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + 1 > end: return _XDec{ok=false}
-   wm = if (op3 >= 0x14 && op3 <= 0x17) && m.md == 3: (1 << m.rm) else: 0
-   return _XDec{ok=true len=m.next + 1 - off kind=_XK_OTHER wmask=wm}
-  // 0F ModRM + imm8 opcodes
-  if op2 == 0x70 || (op2 >= 0x71 && op2 <= 0x73) || op2 == 0xa4 || op2 == 0xac || op2 == 0xba || op2 == 0xc2 || (op2 >= 0xc4 && op2 <= 0xc6):
-   m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + 1 > end: return _XDec{ok=false}
-   wm = if op2 == 0xc5: (1 << m.reg) elif (op2 == 0xa4 || op2 == 0xac || op2 == 0xba) && m.md == 3: (1 << m.rm) else: 0
-   return _XDec{ok=true len=m.next + 1 - off kind=_XK_OTHER wmask=wm}
-  // 0F ModRM opcodes (no imm)
-  ok2 = (op2 >= 0x10 && op2 <= 0x17) || op2 == 0x1f || (op2 >= 0x28 && op2 <= 0x2f) || (op2 >= 0x40 && op2 <= 0x76) || op2 == 0x7e || op2 == 0x7f || (op2 >= 0x90 && op2 <= 0x9f) || op2 == 0xa3 || op2 == 0xa5 || op2 == 0xab || op2 == 0xad || op2 == 0xae || op2 == 0xaf || op2 == 0xb0 || op2 == 0xb1 || op2 == 0xb3 || (op2 >= 0xb6 && op2 <= 0xc1) || (op2 >= 0xd1 && op2 <= 0xfe)
-  if !ok2: return _XDec{ok=false}
-  m = _dec_mrm(p, cur, end, rx); if !m.ok: return _XDec{ok=false}
-  wm = 0
-  if (op2 >= 0x40 && op2 <= 0x4f) || op2 == 0xaf || op2 == 0xb6 || op2 == 0xb7 || op2 == 0xb8 || op2 == 0xbc || op2 == 0xbd || op2 == 0xbe || op2 == 0xbf || (op2 == 0x2c || op2 == 0x2d) || op2 == 0x50 || op2 == 0xd7: wm = 1 << m.reg
-  elif op2 >= 0x90 && op2 <= 0x9f: (if m.md == 3: wm = 1 << m.rm)
-  elif op2 == 0x7e && p66 && m.md == 3: wm = 1 << m.rm
-  elif op2 == 0xb0 || op2 == 0xb1: wm = (1 << 0) | (if m.md == 3: (1 << m.rm) else: 0)
-  elif op2 == 0xc0 || op2 == 0xc1: wm = (1 << m.reg) | (if m.md == 3: (1 << m.rm) else: 0)
-  elif (op2 == 0xa5 || op2 == 0xad || op2 == 0xab || op2 == 0xb3 || op2 == 0xbb) && m.md == 3: wm = 1 << m.rm
-  return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=wm}
- // 1-byte opcodes
- if op >= 0x50 && op <= 0x57: return _XDec{ok=true len=cur - off kind=_XK_PUSH reg=(op & 7) | ((rx & 1) << 3)}
- if op >= 0x58 && op <= 0x5f:
-  r = (op & 7) | ((rx & 1) << 3)
-  return _XDec{ok=true len=cur - off kind=_XK_POP reg=r wmask=1 << r}
- if op == 0x90: return _XDec{ok=true len=cur - off kind=_XK_OTHER}
- if op == 0x98: return _XDec{ok=true len=cur - off kind=_XK_OTHER wmask=1 << 0}
- if op == 0x99: return _XDec{ok=true len=cur - off kind=_XK_OTHER wmask=1 << 2}
- if op == 0xa4 || op == 0xa5: return _XDec{ok=true len=cur - off kind=_XK_OTHER wmask=(1 << 1) | (1 << 6) | (1 << 7)}
- if op == 0xaa || op == 0xab: return _XDec{ok=true len=cur - off kind=_XK_OTHER wmask=(1 << 1) | (1 << 7)}
- if op == 0xc3: return _XDec{ok=true len=cur - off kind=_XK_RET}
- if op == 0xc2:
-  if cur + 2 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 2 - off kind=_XK_RET imm=_u16(p, cur) as int}
- if op == 0xc9: return _XDec{ok=true len=cur - off kind=_XK_LEAVE}
- if op == 0xcc: return _XDec{ok=true len=cur - off kind=_XK_UD2}
- if op == 0x6a:
-  if cur + 1 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 1 - off kind=_XK_PUSH reg=16}
- if op == 0x68:
-  if cur + 4 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 4 - off kind=_XK_PUSH reg=16}
- if op >= 0x70 && op <= 0x7f:
-  if cur + 1 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 1 - off kind=_XK_JCC imm=_i8(p, cur)}
- if op == 0xeb:
-  if cur + 1 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 1 - off kind=_XK_JMP imm=_i8(p, cur)}
- if op == 0xe8 || op == 0xe9:
-  if cur + 4 > end: return _XDec{ok=false}
-  return _XDec{ok=true len=cur + 4 - off kind=if op == 0xe8: _XK_CALL else: _XK_JMP imm=_i32(p, cur)}
- if op >= 0xb0 && op <= 0xb7:
-  if cur + 1 > end: return _XDec{ok=false}
-  r = (op & 7) | ((rx & 1) << 3)
-  return _XDec{ok=true len=cur + 1 - off kind=_XK_OTHER wmask=1 << r}
- if op >= 0xb8 && op <= 0xbf:
-  il = if rex_w: 8 elif p66: 2 else: 4
-  if cur + il > end: return _XDec{ok=false}
-  r = (op & 7) | ((rx & 1) << 3)
-  if r == 0 && (il == 4 || il == 8):
-   v = if il == 4: _u32(p, cur) as int else: _u64(p, cur) as int
-   return _XDec{ok=true len=cur + il - off kind=_XK_EAX_IMM wmask=1 imm=v}
-  return _XDec{ok=true len=cur + il - off kind=_XK_OTHER wmask=1 << r}
- if (op & 0xc6) == 0x04 || op == 0xa8 || op == 0xa9:
-  il = if (op & 1) == 0: 1 elif p66 && !rex_w: 2 else: 4
-  if cur + il > end: return _XDec{ok=false}
-  wm = if op == 0x3c || op == 0x3d || op == 0xa8 || op == 0xa9: 0 else: 1
-  return _XDec{ok=true len=cur + il - off kind=_XK_OTHER wmask=wm}
- // Standard ModRM 1-byte opcodes
- if (op & 0xc4) == 0x00 || op == 0x63 || (op >= 0x84 && op <= 0x8b) || op == 0x8d:
-  m = _dec_mrm(p, cur, end, rx); if !m.ok: return _XDec{ok=false}
-  if op == 0x89 && rex_w && m.md == 3:
-   if m.reg == 4 && m.rm == 5: return _XDec{ok=true len=m.next - off kind=_XK_BP_SP}
-   if m.reg == 5 && m.rm == 4: return _XDec{ok=true len=m.next - off kind=_XK_SP_BP}
-  if op == 0x8b && rex_w && m.md == 3:
-   if m.reg == 5 && m.rm == 4: return _XDec{ok=true len=m.next - off kind=_XK_BP_SP}
-   if m.reg == 4 && m.rm == 5: return _XDec{ok=true len=m.next - off kind=_XK_SP_BP}
-  if op == 0x8d:
-   if m.is_rip: return _XDec{ok=true len=m.next - off kind=_XK_LEA_RIP reg=m.reg wmask=1 << m.reg imm=m.disp}
-   if rex_w && !m.has_sib && m.md != 3 && m.rm == 5:
-    if m.reg == 5: return _XDec{ok=true len=m.next - off kind=_XK_LEA_BP imm=m.disp}
-    if m.reg == 4: return _XDec{ok=true len=m.next - off kind=_XK_LEA_SP imm=m.disp}
-   return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=1 << m.reg}
-  wm = 0
-  if op == 0x84 || op == 0x85 || op == 0x38 || op == 0x39 || op == 0x3a || op == 0x3b: wm = 0
-  elif op == 0x86 || op == 0x87: wm = (1 << m.reg) | (if m.md == 3: (1 << m.rm) else: 0)
-  elif op == 0x63 || op == 0x8a || op == 0x8b || ((op & 0xc4) == 0x00 && (op & 2) != 0): wm = 1 << m.reg
-  elif m.md == 3: wm = 1 << m.rm
-  return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=wm}
- if op == 0x69 || op == 0x6b:
-  il = if op == 0x6b: 1 elif p66 && !rex_w: 2 else: 4
-  m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + il > end: return _XDec{ok=false}
-  return _XDec{ok=true len=m.next + il - off kind=_XK_OTHER wmask=1 << m.reg}
- if op == 0x80 || op == 0x81 || op == 0x83:
-  il = if op == 0x81: (if p66 && !rex_w: 2 else: 4) else: 1
-  m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + il > end: return _XDec{ok=false}
-  ext = m.reg & 7; iv = if il == 1: _i8(p, m.next) elif il == 4: _i32(p, m.next) else: (_u16(p, m.next) as int)
-  if rex_w && m.md == 3 && m.rm == 4:
-   if ext == 5: return _XDec{ok=true len=m.next + il - off kind=_XK_SUB_SP imm=iv}
-   if ext == 0: return _XDec{ok=true len=m.next + il - off kind=_XK_ADD_SP imm=iv}
-   if ext == 4: return _XDec{ok=true len=m.next + il - off kind=_XK_AND_SP imm=iv}
-  if rex_w && m.md == 3 && m.rm == 5 && (ext == 0 || ext == 5):
-   return _XDec{ok=true len=m.next + il - off kind=_XK_ADJ_BP imm=if ext == 0: iv else: 0 - iv}
-  wm = if ext != 7 && m.md == 3: (1 << m.rm) else: 0
-  return _XDec{ok=true len=m.next + il - off kind=_XK_OTHER wmask=wm}
- if op == 0xc0 || op == 0xc1 || (op >= 0xd0 && op <= 0xd3):
-  il = if op <= 0xc1: 1 else: 0
-  m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + il > end || (m.reg & 7) == 6: return _XDec{ok=false}
-  return _XDec{ok=true len=m.next + il - off kind=_XK_OTHER wmask=if m.md == 3: (1 << m.rm) else: 0}
- if op == 0xc6 || op == 0xc7:
-  il = if op == 0xc6: 1 elif p66 && !rex_w: 2 else: 4
-  m = _dec_mrm(p, cur, end, rx); if !m.ok || (m.reg & 7) != 0 || m.next + il > end: return _XDec{ok=false}
-  return _XDec{ok=true len=m.next + il - off kind=_XK_OTHER wmask=if m.md == 3: (1 << m.rm) else: 0}
- if op == 0xf6 || op == 0xf7:
-  m = _dec_mrm(p, cur, end, rx); if !m.ok: return _XDec{ok=false}
-  ext = m.reg & 7
-  il = if ext <= 1: (if op == 0xf6: 1 elif p66 && !rex_w: 2 else: 4) else: 0
-  if m.next + il > end: return _XDec{ok=false}
-  wm = if ext <= 1: 0 elif ext <= 3: (if m.md == 3: (1 << m.rm) else: 0) else: (1 << 0) | (1 << 2)
-  return _XDec{ok=true len=m.next + il - off kind=_XK_OTHER wmask=wm}
- if op == 0xfe:
-  m = _dec_mrm(p, cur, end, rx); if !m.ok || (m.reg & 7) > 1: return _XDec{ok=false}
-  return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=if m.md == 3: (1 << m.rm) else: 0}
- if op == 0xff:
-  m = _dec_mrm(p, cur, end, rx); if !m.ok: return _XDec{ok=false}
-  ext = m.reg & 7
-  if ext == 2:
-   if m.is_rip: return _XDec{ok=true len=m.next - off kind=_XK_CALL_RIP imm=m.disp}
-   return _XDec{ok=true len=m.next - off kind=_XK_CALL_IND}
-  if ext == 4: return _XDec{ok=true len=m.next - off kind=_XK_JMP_IND reg=if m.md == 3: m.rm else: 16}
-  if ext == 6: return _XDec{ok=true len=m.next - off kind=_XK_PUSH reg=16}
-  if ext <= 1: return _XDec{ok=true len=m.next - off kind=_XK_OTHER wmask=if m.md == 3: (1 << m.rm) else: 0}
-  return _XDec{ok=false}
- _XDec{ok=false}
-
-/// Checks if a function entry is a Win64 `__chkstk` stack probe (`pop r10; ...; jmp r10`).
-_is_chkstk_fn(f, text_sz uint, idx_of, op_info *Vec<word>) bool:
- ix0 = (idx_of[f] as uint) - 1; i0 = op_info[ix0] as uint
- if ((i0 >> 4) & 31) != _XK_POP || ((i0 >> 9) & 31) != 10: return false
- pc = f + (i0 & 15); steps = 0
- while pc < text_sz && steps < 32:
-  ix = (idx_of[pc] as uint) - 1; info = op_info[ix] as uint; k = (info >> 4) & 31
-  if k == _XK_RET: return false
-  if k == _XK_JMP_IND && ((info >> 9) & 31) == 10: return true
-  pc += info & 15; steps++
- false
-
-/// Independently identifies noreturn functions (reach UD2 and never reach RET).
-_is_nr_fn(f, text_sz uint, idx_of, op_info *Vec<word>, op_imm *Vec<i32>, is_fn *Vec<uint>, vgen *Vec<word>, gen word, q *Vec<uint>) bool uses alloc mem:
- q.clear(); q.push(f); has_ud2 = false
- while q.len > 0:
-  pc = q[q.len - 1]; q.len--
-  while pc < text_sz:
-   ix = (idx_of[pc] as uint) - 1
-   if vgen[ix] == gen: break
-   vgen[ix] = gen
-   info = op_info[ix] as uint; ln = info & 15; k = (info >> 4) & 31
-   if k == _XK_RET: return false
-   if k == _XK_UD2 { has_ud2 = true; break }
-   if k == _XK_JMP:
-    t = ((pc + ln) as int + (op_imm[ix] as int)) as uint
-    if t != f && _bget(is_fn, t): break
-    pc = t; continue
-   if k == _XK_JCC: q.push(((pc + ln) as int + (op_imm[ix] as int)) as uint)
-   elif k == _XK_JMP_IND: return false
-   pc += ln
-   if pc < text_sz && pc != f && _bget(is_fn, pc): break
- has_ud2
-
-_check_fn(text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint, idx_of, op_info *Vec<word>, op_imm *Vec<i32>, is_fn, is_nr, is_chk *Vec<uint>, vgen, vcnt, vsv, vdr *Vec<word>, vsp *Vec<i32>, gen word, wl *Vec<_XSt>) (bool, str, uint) uses alloc mem:
- wl.clear()
+_check_fn(
+ text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint,
+ idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, op_meta *Vec<XMeta>,
+ is_fn, is_nr, is_chk *Vec<uint>,
+ join_idx *Vec<word>, joins *Vec<XJoin>, wl *Vec<XSt>, saves *Vec<XSave>
+) (bool, str, uint) uses alloc mem:
+ wl.clear(); saves.clear(); joins.clear()
+ track=needs_ranges(f,idx_of,op_info,is_fn)
  rem0 = if !is_pe && f == entry_off: 0 else: 8
- wl.push(_XSt{pc=f rem=rem0})
+ wl.push(XSt{pc=f rem=rem0})
  while wl.len > 0:
   st = wl[wl.len - 1]; wl.len--; pc = st.pc
   while pc < text_sz:
    ix = (idx_of[pc] as uint) - 1
    info = op_info[ix] as uint; ln = info & 15; k = (info >> 4) & 31
-   reg = (info >> 9) & 31; wm = (info >> 14) & 0xffff; imm = op_imm[ix] as int
    nx = pc + ln
+   if k == XK_UD2: break
    // Shared trap stub (`lea r, [rip+ro]; jmp <handler>` where handler resets RSP or is noreturn).
-   if k == _XK_LEA_RIP && nx < text_sz:
+   if k == XK_LEA_RIP && nx < text_sz:
     ix2 = (idx_of[nx] as uint) - 1; info2 = op_info[ix2] as uint
-    if ((info2 >> 4) & 31) == _XK_JMP:
+    if ((info2 >> 4) & 31) == XK_JMP:
      ht = ((nx + (info2 & 15)) as int + (op_imm[ix2] as int)) as uint
      if _bget(is_nr, ht): break
-   if vgen[ix] == gen:
-    if (vsp[ix] as int) == st.sp && (vsv[ix] as uint) == st.sv { if (st.dirty & ~(vdr[ix] as uint)) == 0 { break }; vdr[ix] = ((vdr[ix] as uint) | st.dirty) as word }
-    else { if (vcnt[ix] as uint) >= 4 { return (false, "inconsistent RSP frame depth at control-flow merge", text_off + pc) }; vcnt[ix] = ((vcnt[ix] as uint) + 1) as word; vsp[ix] = st.sp as i32; vsv[ix] = st.sv as word; vdr[ix] = ((vdr[ix] as uint) | st.dirty) as word }
-   else { vgen[ix] = gen; vcnt[ix] = 1; vsp[ix] = st.sp as i32; vsv[ix] = st.sv as word; vdr[ix] = st.dirty as word }
-   if k == _XK_RET:
+   meta=op_meta[ix]
+   // A shared epilogue first restores RSP from RBP. Incoming local sizes are dead here.
+   if st.bp_ok && (k in XK_LEA_SP, XK_SP_BP, XK_LEAVE): st.sp=st.bp
+   if meta.digits!=0 && (st.divisors&(1<<(meta.digits>>4)))!=0:
+    range_set(&st,(meta.digits as uint)&15,19)
+   if (info&X_TARGET)!=0:
+    result=visit(&st,pc,ix,join_idx,joins)
+    if result<0: return (false,"inconsistent RSP frame state at control-flow merge",text_off+pc)
+    if result==0: break
+   st.backedge=false; st.edge_mask=0
+   reg = (info >> 9) & 31; wm = (info >> 14) & 0xffff; xmask=(info>>30)&0xffff
+   mb=(info>>46)&31; mw=(info>>51)&31; mem_write=((info>>56)&1)!=0; mem_indexed=((info>>57)&1)!=0; mem_wide=((info>>58)&1)!=0
+   if mem_wide: mw=0x7fffffff
+   imm = op_imm[ix] as int; ai=meta.alias as uint; ak=ai&3; ad=(ai>>2)&31; ab=(ai>>7)&31
+   if track:
+    st.divisors&=~wm
+    if (info&X_DIVISOR)!=0: st.divisors|=wm
+    mem_kill_mask(&st,wm)
+    if k!=XK_JCC && (meta.val&7)!=7 && (!meta.keep_flags || cmp_written(&st,wm)): st.cmp_kind=0
+    if st.cmp_kind==7 && mem_write: st.cmp_kind=0
+   if k == XK_RET:
     if st.did_and: return (false, "ret after unrecoverable and rsp alignment", text_off + pc)
     if imm != 0: return (false, "ret with non-zero immediate stack pop", text_off + pc)
     if st.sp != 0: return (false, "unbalanced RSP at ret", text_off + pc)
     if st.sv != 0: return (false, "unrestored callee-saved register at ret", text_off + pc)
     if st.dirty != 0: return (false, "clobbered unsaved callee-saved register at ret", text_off + pc)
+    if is_pe && (st.xdirty & 0xffc0) != 0: return (false, "clobbered unsaved XMM callee-saved register at ret", text_off + pc)
+    if st.layout != 0: return (false, "unbalanced pushed stack slots at ret", text_off + pc)
     break
-   if k == _XK_UD2: break
-   if k == _XK_PUSH:
+   if k == XK_PUSH:
+    eq_kill(&st,1<<4)
     st.sp -= 8
-    if reg < 16 && (cs_mask & (1 << reg)) != 0 && (st.sv & (1 << reg)) == 0 && (st.dirty & (1 << reg)) == 0: st.sv |= 1 << reg
+    save = reg < 16 && (cs_mask & (1 << reg)) != 0 && (st.sv & (1 << reg)) == 0 && (st.dirty & (1 << reg)) == 0
+    st.layout=save_slot(saves,st.layout,reg,st.sp,save)
+    if save: st.sv |= 1 << reg
     pc = nx; continue
-   if k == _XK_POP:
+   if k == XK_POP:
     if reg == 4: return (false, "untracked pop rsp", text_off + pc)
+    restored=false
+    if st.layout!=0 && saves[st.layout-1].off==st.sp:
+     slot=saves[st.layout-1]; st.layout=slot.parent
+     if reg<16 && slot.reg==reg && slot.saved:
+      st.sv &= ~(1 << reg); restored=true
+      if reg==5: st.bp_ok=false
+    if reg < 16 && (cs_mask & (1 << reg)) != 0 && !restored && (st.sv & (1 << reg))==0: st.dirty |= 1 << reg
     st.sp += 8
-    if reg < 16 && (cs_mask & (1 << reg)) != 0:
-     if (st.sv & (1 << reg)) != 0 { st.sv &= ~(1 << reg); if reg == 5: st.bp_ok = false }
-     else { st.dirty |= 1 << reg }
+    if reg < 16 { st.aliases &= ~(1 << reg); st.alias_unknown &= ~(1 << reg); st.range_valid &= ~(1 << reg) }
+    eq_kill(&st,(1<<4)|(if reg<16: 1<<reg else: 0))
     if reg == 0: st.eax_ok = false
     pc = nx; continue
-   if k == _XK_LEAVE:
+   if k == XK_LEAVE:
     if !st.bp_ok: return (false, "leave without active RBP frame", text_off + pc)
-    st.sp = st.bp + 8; st.sv &= ~(1 << 5); st.bp_ok = false; pc = nx; continue
-   if k == _XK_SUB_SP { st.sp -= imm; pc = nx; continue }
-   if k == _XK_ADD_SP { st.sp += imm; pc = nx; continue }
-   if k == _XK_AND_SP { st.sp = 0; st.rem = 0; st.sv = 0; st.dirty = 0; st.did_and = true; pc = nx; continue }
-   if k == _XK_BP_SP { if (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.bp = st.sp; st.bp_ok = true; pc = nx; continue }
-   if k == _XK_SP_BP { if !st.bp_ok { return (false, "mov rsp, rbp without active frame", text_off + pc) }; st.sp = st.bp; pc = nx; continue }
-   if k == _XK_LEA_BP { if !st.bp_ok { return (false, "lea rbp, [rbp+disp] without active frame", text_off + pc) }; st.bp += imm; pc = nx; continue }
-   if k == _XK_LEA_SP { if !st.bp_ok { return (false, "lea rsp, [rbp+disp] without active frame", text_off + pc) }; st.sp = st.bp + imm; pc = nx; continue }
-   if k == _XK_ADJ_BP { if st.bp_ok { st.bp += imm } elif (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; pc = nx; continue }
-   if k == _XK_EAX_IMM { st.eax = imm; st.eax_ok = true; pc = nx; continue }
-   if k == _XK_CALL:
+    if st.layout==0 || saves[st.layout-1].reg!=5 || saves[st.layout-1].off!=st.bp || !saves[st.layout-1].saved: return (false,"leave does not restore saved RBP slot",text_off+pc)
+    st.layout=saves[st.layout-1].parent
+    eq_kill(&st,(1<<4)|(1<<5))
+    st.sp = st.bp + 8; st.sv &= ~(1 << 5); st.bp_ok = false; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue
+   if k == XK_SUB_SP { eq_kill(&st,1<<4); st.sp -= imm; pc = nx; continue }
+   if k == XK_ADD_SP:
+    eq_kill(&st,1<<4); st.sp+=imm
+    // Temporaries such as the two timespec words can be released together.
+    while st.layout!=0:
+     slot=saves[st.layout-1]
+     if slot.saved || slot.off+8>st.sp: break
+     st.layout=slot.parent
+    pc=nx; continue
+   if k == XK_SUB_SP_REG: return (false, "untracked RSP modification", text_off + pc)
+   if k == XK_AND_SP { eq_kill(&st,1<<4); st.sp = 0; st.rem = 0; st.sv = 0; st.dirty = 0; st.did_and = true; pc = nx; continue }
+   if k == XK_BP_SP { eq_kill(&st,1<<5); if (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.bp = st.sp; st.bp_ok = true; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
+   if k == XK_SP_BP { if !st.bp_ok { return (false, "mov rsp, rbp without active frame", text_off + pc) }; eq_kill(&st,1<<4); st.sp = st.bp; pc = nx; continue }
+   if k == XK_LEA_BP { if !st.bp_ok { return (false, "lea rbp, [rbp+disp] without active frame", text_off + pc) }; eq_kill(&st,1<<5); st.bp += imm; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
+   if k == XK_LEA_SP { if !st.bp_ok { return (false, "lea rsp, [rbp+disp] without active frame", text_off + pc) }; eq_kill(&st,1<<4); st.sp = st.bp + imm; pc = nx; continue }
+   if k == XK_ADJ_BP { eq_kill(&st,1<<5); if st.bp_ok { st.bp += imm } elif (st.sv & (1 << 5)) == 0 { st.dirty |= 1 << 5 }; st.aliases &= ~(1 << 5); st.alias_unknown &= ~(1 << 5); st.range_valid &= ~(1 << 5); pc = nx; continue }
+   if k == XK_EAX_IMM { eq_kill(&st,1); st.eax = imm; st.eax_ok = true; st.aliases &= ~1; st.alias_unknown &= ~1; st.range_valid &= ~1; if track && (meta.val&7)==1: range_set(&st,0,imm); pc = nx; continue }
+   if mem_write:
+    stack_mem,addr=stack_addr(&st,mb,imm)
+    if mb<16 && !stack_mem && (st.alias_unknown&(1<<mb))!=0:
+     return (false,"write through unknown stack alias",text_off+pc)
+    if stack_mem:
+     xmm=if k==XK_XMM_STORE: reg else: 16
+     err=check_store(&st,saves,addr,mw,xmm,meta,mem_indexed,is_pe,track)
+     if err.len!=0: return (false,err,text_off+pc)
+     if track && xmm<16 && mw==16 && !mem_indexed && ix!=0 && (info&X_TARGET)==0:
+      copy_pair(&st,addr,op_info[ix-1],xmm,op_imm[ix-1] as int)
+   if k==XK_XMM_LOAD || k==XK_XMM_STORE:
+    if is_pe && k==XK_XMM_LOAD:
+     local,addr=stack_addr(&st,mb,imm)
+     restore_xmm(&st,reg,addr,local && !mem_indexed && mw==16)
+    pc=nx; continue
+   if k==XK_CALL || k==XK_CALL_RIP || k==XK_CALL_IND:
+    direct=k==XK_CALL
+    t=((nx as int)+imm) as uint
+    if direct && _bget(is_chk,t):
+     if !st.eax_ok: return (false,"chkstk call with unknown frame size",text_off+pc)
+     st.sp-=st.eax
+    else:
+     if (((st.rem as int)+st.sp)&15)!=0: return (false,"misaligned RSP at call site",text_off+pc)
+     if is_pe && !shadow_ok(&st,saves): return (false,"missing 32-byte Win64 shadow space at call",text_off+pc)
+     if direct && _bget(is_nr,t): break
+    volatile=0xffff&~cs_mask
+    if track { eq_kill(&st,volatile); mem_kill_mask(&st,volatile) }
+    st.eax_ok=false; st.divisors&=cs_mask; st.aliases&=cs_mask
+    st.alias_unknown&=cs_mask; st.range_valid&=cs_mask
+    pc=nx; continue
+   if k == XK_JMP:
     t = ((nx as int) + imm) as uint
-    if _bget(is_chk, t):
-     if !st.eax_ok: return (false, "chkstk call with unknown frame size", text_off + pc)
-     st.sp -= st.eax; st.eax_ok = false; pc = nx; continue
-    if (((st.rem as int) + st.sp) & 15) != 0: return (false, "misaligned RSP at call site", text_off + pc)
     if _bget(is_nr, t): break
-    st.eax_ok = false; pc = nx; continue
-   if k == _XK_CALL_RIP:
-    if (((st.rem as int) + st.sp) & 15) != 0: return (false, "misaligned RSP at Win64 IAT call", text_off + pc)
-    sv_b = (_popcnt16(st.sv) * 8) as int
-    if (0 - st.sp) < 32 + sv_b: return (false, "missing 32-byte Win64 shadow space at IAT call", text_off + pc)
-    st.eax_ok = false; pc = nx; continue
-   if k == _XK_CALL_IND:
-    if (((st.rem as int) + st.sp) & 15) != 0: return (false, "misaligned RSP at indirect call", text_off + pc)
-    st.eax_ok = false; pc = nx; continue
-   if k == _XK_JMP:
-    t = ((nx as int) + imm) as uint
-    if _bget(is_nr, t): break
-    if t != f && _bget(is_fn, t) && st.sp == 0 && st.sv == 0 && st.dirty == 0: break
+    if t != f && _bget(is_fn, t) && st.sp == 0 && st.sv == 0 && st.dirty == 0 && st.layout == 0 && !st.did_and && (st.xdirty&0xffc0)==0: break
+    if t<=pc: st.backedge=true
     pc = t; continue
-   if k == _XK_JCC:
+   if k == XK_JCC:
     t = ((nx as int) + imm) as uint
-    if !_bget(is_nr, t) { ns = st; ns.pc = t; wl.push(ns) }
-    pc = nx; continue
-   if k == _XK_JMP_IND:
-    if st.sp != 0 || st.sv != 0 || st.dirty != 0: return (false, "unbalanced frame at indirect jmp", text_off + pc)
+    if !_bget(is_nr, t) {
+     ns=st
+     ns.backedge=t<=pc
+     if !track || range_apply(&ns,reg,true) { ns.cmp_kind=0; ns.pc=t; wl.push(ns) }
+    }
+    if track && !range_apply(&st,reg,false): break
+    st.cmp_kind=0; pc=nx
+    continue
+   if k == XK_JMP_IND:
+    if st.did_and || st.sp != 0 || st.sv != 0 || st.dirty != 0 || st.layout != 0 || (reg < 16 && ((st.aliases|st.alias_unknown)&(1<<reg))!=0) || (is_pe && (st.xdirty&0xffc0)!=0): return (false, "unbalanced frame at indirect jmp", text_off + pc)
     break
    if (wm & (1 << 4)) != 0: return (false, "untracked RSP modification", text_off + pc)
+   if track: transfer(&st,meta,k,reg,wm,mb,imm,mem_indexed)
+   alias_ok=false; alias_unknown=false; alias_value=0 as int
+   if ak != 0:
+    if ab == 4 && !st.did_and { alias_ok=true; alias_value=st.sp }
+    elif ab == 5 && st.bp_ok { alias_ok=true; alias_value=st.bp }
+    elif ab < 16 && (st.aliases&(1<<ab))!=0 { alias_ok=true; alias_value=st.alias_off[ab] }
+    elif ab < 16 && (st.alias_unknown&(1<<ab))!=0: alias_unknown=true
+    if ak == 2: alias_value += imm
+   st.aliases&=~wm; st.alias_unknown&=~wm
+   if alias_ok && ad < 16 && ad != 4 { st.aliases |= 1<<ad; st.alias_off[ad]=alias_value }
+   elif alias_unknown && ad < 16 && ad != 4: st.alias_unknown |= 1<<ad
    if (wm & 1) != 0: st.eax_ok = false
+   if (wm & (1 << 5)) != 0: st.bp_ok = false
    clob = wm & cs_mask & ~st.sv
    if clob != 0: st.dirty |= clob
+   if is_pe: st.xdirty |= xmask & 0xffc0
    pc = nx
-   if pc < text_sz && pc != f && _bget(is_fn, pc) && st.sp == 0 && st.sv == 0 && st.dirty == 0: break
+   if pc < text_sz && pc != f && _bget(is_fn, pc) && st.sp == 0 && st.sv == 0 && st.dirty == 0 && st.layout == 0 && !st.did_and && (st.xdirty&0xffc0)==0: break
  (true, "", 0)
 
 _verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_pe bool, iat_rva, iat_sz uint) McVerifyRes uses alloc mem:
  idx_of = vec.zeros<word>(text_sz)
  bw = (text_sz + 63) / 64
  is_fn = vec.zeros<uint>(bw)
- brs = vec.with_cap<_XBr>(256)
+ brs = vec.with_cap<XBr>(256)
  leas = vec.with_cap<uint>(64)
- op_info = vec.with_cap<word>(text_sz / 4 + 16)
+ op_info = vec.with_cap<uint>(text_sz / 4 + 16)
  op_imm = vec.with_cap<i32>(text_sz / 4 + 16)
+ op_meta = vec.with_cap<XMeta>(text_sz / 4 + 16)
  off = 0; insns = 0; indirect_calls = 0; syscalls = 0; traps = 0
  while off < text_sz:
-  d = _dec_x64(p, text_off + off, text_off + text_sz)
+  d = decode(p, text_off + off, text_off + text_sz)
   if !d.ok || d.len == 0: return _fail("illegal or truncated x86-64 instruction", text_off + off)
   insns++; idx_of[off] = insns as word
-  op_info.push(((d.len & 15) | ((d.kind & 31) << 4) | ((d.reg & 31) << 9) | ((d.wmask & 0xffff) << 14)) as word)
+  op_info.push(
+   (d.len & 15) | ((d.kind & 31) << 4) | ((d.reg & 31) << 9)
+   | ((d.wmask & 0xffff) << 14) | ((d.xmask & 0xffff) << 30)
+   | ((d.mem_base & 31) << 46) | ((d.mem_width & 31) << 51)
+   | ((d.mem_write as uint) << 56) | ((d.mem_indexed as uint) << 57)
+   | ((d.mem_wide as uint) << 58)
+  )
+  if d.len==10 && d.imm==(0xcccccccccccccccd as int): op_info[insns-1]|=X_DIVISOR
   op_imm.push(d.imm as i32)
+  op_meta.push(XMeta{
+   alias=(d.alias_kind | (d.alias_dst << 2) | (d.alias_src << 7)) as u16
+   mem_index=d.mem_index as byte
+   mem_scale=d.mem_scale as byte
+   val=(d.val_kind | (d.val_dst << 3) | (d.val_src << 7)) as u16
+   val_equal=d.val_equal keep_flags=d.keep_flags
+   cmp=(d.cmp_kind | (d.cmp_left << 3) | (d.cmp_right << 7)) as u16
+   extra=(if d.cmp_kind==7: d.cmp_imm else: d.mem_value) as i32
+   mem_value_kind=d.mem_value_kind as byte mem_value_reg=d.mem_value_reg as byte
+  })
   k = d.kind; nx = off + d.len
-  if k == _XK_CALL || k == _XK_JMP || k == _XK_JCC: brs.push(_XBr{site=off next=nx imm=d.imm is_call=k == _XK_CALL})
-  elif k == _XK_SYSCALL: syscalls++
-  elif k == _XK_CALL_RIP:
+  if k == XK_CALL || k == XK_JMP || k == XK_JCC: brs.push(XBr{site=off next=nx imm=d.imm is_call=k == XK_CALL})
+  elif k == XK_SYSCALL: syscalls++
+  elif k == XK_CALL_RIP:
    if !is_pe || iat_sz == 0: return _fail("RIP-relative indirect call outside PE IAT", text_off + off)
    rva = ((text_va + nx) as int + d.imm) as uint
    if rva < iat_rva || iat_sz < 8 || rva - iat_rva > iat_sz - 8 || ((rva - iat_rva) & 7) != 0: return _fail("PE IAT call target outside IAT directory", text_off + off)
    syscalls++
-  elif k == _XK_CALL_IND || k == _XK_JMP_IND: indirect_calls++
-  elif k == _XK_UD2: traps++
-  elif k == _XK_LEA_RIP:
+  elif k == XK_CALL_IND || k == XK_JMP_IND: indirect_calls++
+  elif k == XK_UD2: traps++
+  elif k == XK_LEA_RIP:
    t = (nx as int) + d.imm
    if t >= 0 && (t as uint) < text_sz: leas.push(t as uint)
   off = nx
@@ -398,6 +238,9 @@ _verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_p
   if t < 0 || (t as uint) >= text_sz: return _fail("direct branch target out of bounds", text_off + br.site)
   tu = t as uint
   if idx_of[tu] == 0: return _fail("direct branch target lands mid-instruction", text_off + br.site)
+  ix=(idx_of[tu] as uint)-1
+  if (op_info[ix]&X_TARGET)!=0: op_info[ix]|=X_MULTI
+  op_info[ix]|=X_TARGET
   if br.is_call && !_bget(&is_fn, tu) { _bset(&is_fn, tu); fn_list.push(tu) }
  for li..leas.len:
   tu = leas[li]
@@ -408,23 +251,30 @@ _verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_p
  ng = 1
  for bi..brs.len:
   br = brs[bi]; ix = (idx_of[br.site] as uint) - 1
-  if !br.is_call && ix > 0 && (((op_info[ix] as uint) >> 4) & 31) == _XK_JMP && (((op_info[ix - 1] as uint) >> 4) & 31) == _XK_LEA_RIP:
+  if !br.is_call && ix > 0 && (((op_info[ix] as uint) >> 4) & 31) == XK_JMP && (((op_info[ix - 1] as uint) >> 4) & 31) == XK_LEA_RIP:
    ht = ((br.next as int) + br.imm) as uint
-   if !_bget(&is_nr, ht) && _is_nr_fn(ht, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, ng as word, &nq):
+   if !_bget(&is_nr, ht) && is_noreturn_fn(ht, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, ng as word, &nq):
     _bset(&is_nr, ht)
     if !_bget(&is_fn, ht) { _bset(&is_fn, ht); fn_list.push(ht) }
    ng++
  for fi..fn_list.len:
   f = fn_list[fi]
-  if is_pe && _is_chkstk_fn(f, text_sz, &idx_of, &op_info): _bset(&is_chk, f)
-  elif !_bget(&is_nr, f) && _is_nr_fn(f, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, (ng + fi) as word, &nq): _bset(&is_nr, f)
- vcnt = vec.zeros<word>(insns); vsv = vec.zeros<word>(insns); vdr = vec.zeros<word>(insns); vsp = vec.zeros<i32>(insns)
- wl = vec.with_cap<_XSt>(64); cs_mask = if is_pe: 0xf0e8 else: 0xf028
- bg = ng + fn_list.len + 2
+  if is_pe && is_chkstk_fn(p, text_off, f, text_sz): _bset(&is_chk, f)
+  elif !_bget(&is_nr, f) && is_noreturn_fn(f, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, (ng + fi) as word, &nq): _bset(&is_nr, f)
+ for fi..fn_list.len:
+  ix=(idx_of[fn_list[fi]] as uint)-1
+  op_info[ix]|=X_TARGET|X_MULTI
+ mark_decimal_loops(&brs,&idx_of,&op_info,&op_imm,&op_meta)
+ join_idx=vec.zeros<word>(insns); joins=vec.with_cap<XJoin>(64)
+ saves=vec.with_cap<XSave>(16); wl=vec.with_cap<XSt>(64)
+ cs_mask=if is_pe: 0xf0e8 else: 0xf028
  for fi..fn_list.len:
   f = fn_list[fi]
   if _bget(&is_chk, f): continue
-  ok, msg, eoff = _check_fn(text_off, text_sz, f, entry_off, is_pe, cs_mask, &idx_of, &op_info, &op_imm, &is_fn, &is_nr, &is_chk, &vgen, &vcnt, &vsv, &vdr, &vsp, (bg + fi) as word, &wl)
+  ok, msg, eoff = _check_fn(
+   text_off, text_sz, f, entry_off, is_pe, cs_mask, &idx_of, &op_info, &op_imm, &op_meta,
+   &is_fn, &is_nr, &is_chk, &join_idx, &joins, &wl, &saves
+  )
   if !ok: return _fail(msg, eoff)
  McVerifyRes{ok=true fns=fn_list.len insns=insns branches=brs.len indirect_calls=indirect_calls syscalls=syscalls traps=traps}
 
@@ -435,18 +285,18 @@ verify_elf64(data str) McVerifyRes uses alloc mem:
  trust:
   if p[0] != 0x7f || p[1] != 'E' || p[2] != 'L' || p[3] != 'F': return _fail("invalid ELF magic", 0)
   if p[4] != 2 || p[5] != 1: return _fail("ELF is not 64-bit little-endian", 4)
- if _u16(p, 18) != 62: return _fail("ELF e_machine is not EM_X86_64", 18)
- e_entry = _u64(p, 24); shoff = _u64(p, 40)
- shent = _u16(p, 58); shnum = _u16(p, 60); shstr = _u16(p, 62)
+ if read_u16(p, 18) != 62: return _fail("ELF e_machine is not EM_X86_64", 18)
+ e_entry = read_u64(p, 24); shoff = read_u64(p, 40)
+ shent = read_u16(p, 58); shnum = read_u16(p, 60); shstr = read_u16(p, 62)
  if shent < 64 || shnum == 0 || shstr >= shnum || shoff > data.len || shnum * shent > data.len - shoff: return _fail("invalid ELF64 section header table", shoff)
- st_hdr = shoff + shstr * shent; st_off = _u64(p, st_hdr + 24); st_sz = _u64(p, st_hdr + 32)
+ st_hdr = shoff + shstr * shent; st_off = read_u64(p, st_hdr + 24); st_sz = read_u64(p, st_hdr + 32)
  if st_off > data.len || st_sz > data.len - st_off: return _fail("ELF64 .shstrtab out of bounds", st_off)
  text_off = 0; text_sz = 0; text_va = 0; has_text = false
  for si..shnum:
-  sh = shoff + si * shent; nm = _u32(p, sh)
+  sh = shoff + si * shent; nm = read_u32(p, sh)
   if nm < st_sz && _eq_cstr(p, st_off + nm, st_sz - nm, ".text"):
-   if (_u64(p, sh + 8) & 6) != 6: return _fail("ELF64 .text missing ALLOC|EXEC flags", sh)
-   text_va = _u64(p, sh + 16); text_off = _u64(p, sh + 24); text_sz = _u64(p, sh + 32); has_text = true; break
+   if (read_u64(p, sh + 8) & 6) != 6: return _fail("ELF64 .text missing ALLOC|EXEC flags", sh)
+   text_va = read_u64(p, sh + 16); text_off = read_u64(p, sh + 24); text_sz = read_u64(p, sh + 32); has_text = true; break
  if !has_text || text_sz == 0 || text_off > data.len || text_sz > data.len - text_off: return _fail("invalid or missing ELF64 .text section", text_off)
  if e_entry < text_va || e_entry - text_va >= text_sz: return _fail("ELF64 entry point outside .text", 24)
  _verify_x64_text(p, text_off, text_sz, text_va, e_entry - text_va, false, 0, 0)
@@ -456,22 +306,22 @@ verify_pe(data str) McVerifyRes uses alloc mem:
  if data.len < 0x40: return _fail("PE32+ image truncated", 0)
  p = data.ptr
  trust { if p[0] != 'M' || p[1] != 'Z': return _fail("invalid PE DOS magic", 0) }
- pe_off = _u32(p, 0x3c)
+ pe_off = read_u32(p, 0x3c)
  if pe_off + 24 > data.len: return _fail("PE header offset out of bounds", 0x3c)
  trust { if p[pe_off] != 'P' || p[pe_off + 1] != 'E' || p[pe_off + 2] != 0 || p[pe_off + 3] != 0: return _fail("invalid PE signature", pe_off) }
  coff = pe_off + 4
- if _u16(p, coff) != 0x8664: return _fail("PE machine is not AMD64", coff)
- nsect = _u16(p, coff + 2); opt_sz = _u16(p, coff + 16); opt = coff + 20
+ if read_u16(p, coff) != 0x8664: return _fail("PE machine is not AMD64", coff)
+ nsect = read_u16(p, coff + 2); opt_sz = read_u16(p, coff + 16); opt = coff + 20
  if opt_sz < 240 || opt + opt_sz + nsect * 40 > data.len: return _fail("PE optional/section headers out of bounds", opt)
- if _u16(p, opt) != 0x020b: return _fail("PE optional magic is not PE32+", opt)
- entry_rva = _u32(p, opt + 16); ndirs = _u32(p, opt + 108)
- iat_rva = if ndirs > 12: _u32(p, opt + 208) else: 0
- iat_sz = if ndirs > 12: _u32(p, opt + 212) else: 0
+ if read_u16(p, opt) != 0x020b: return _fail("PE optional magic is not PE32+", opt)
+ entry_rva = read_u32(p, opt + 16); ndirs = read_u32(p, opt + 108)
+ iat_rva = if ndirs > 12: read_u32(p, opt + 208) else: 0
+ iat_sz = if ndirs > 12: read_u32(p, opt + 212) else: 0
  text_off = 0; text_sz = 0; text_rva = 0; has_text = false
  for si..nsect:
   sh = opt + opt_sz + si * 40
   if _eq_cstr(p, sh, 8, ".text"):
-   vsz = _u32(p, sh + 8); rva = _u32(p, sh + 12); rsz = _u32(p, sh + 16); roff = _u32(p, sh + 20)
+   vsz = read_u32(p, sh + 8); rva = read_u32(p, sh + 12); rsz = read_u32(p, sh + 16); roff = read_u32(p, sh + 20)
    text_sz = if vsz < rsz: vsz else: rsz; text_rva = rva; text_off = roff; has_text = true; break
  if !has_text || text_sz == 0 || text_off > data.len || text_sz > data.len - text_off: return _fail("invalid or missing PE32+ .text section", text_off)
  if entry_rva < text_rva || entry_rva - text_rva >= text_sz: return _fail("PE32+ entry point outside .text", opt + 16)

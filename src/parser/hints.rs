@@ -51,6 +51,23 @@ impl Parser<'_> {
                 self.diags.error("E010", sp, "functions in qq do not use 'def': write 'foo(...)'");
                 2
             }
+            "func" if matches!(self.peek(1).kind, TokKind::Ident(_))
+                && matches!(self.peek(2).kind, TokKind::LParen | TokKind::Lt) =>
+            {
+                let sp = self.cur().span;
+                let next = self.peek(1).span;
+                let msg = "functions in qq omit 'func': write 'name(...):'";
+                let mut old = String::from("func");
+                let tail = next.start.saturating_sub(sp.end) as usize;
+                for _ in 0..tail { old.push(' '); }
+                if next.start > sp.start && old.len() == (next.start - sp.start) as usize {
+                    self.diags.error_fix("E010", sp, msg, Fix { line: 0, at: sp.start as usize, old, new: String::new() });
+                } else {
+                    self.diags.error("E010", sp, msg);
+                }
+                self.bump();
+                2
+            }
             _ => 0,
         }
     }
@@ -157,5 +174,16 @@ impl Parser<'_> {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn eat_empty_wild_arm(&mut self, pat: &crate::ast::Pattern) -> bool {
+        if !matches!(pat, crate::ast::Pattern::Wild) || !self.at(&TokKind::Colon) { return false; }
+        let empty = (self.peek(1).kind == TokKind::Newline && self.peek(2).kind != TokKind::Indent)
+            || matches!(self.peek(1).kind, TokKind::Dedent | TokKind::RBrace | TokKind::Comma | TokKind::Eof);
+        if !empty { return false; }
+        let csp = self.bump().span;
+        self.diags.error_fix("E016", csp, "empty match arm requires '{}' (write '_: {}')",
+            Fix { line: 0, at: csp.start as usize, old: ":".into(), new: ": {}".into() });
+        true
     }
 }

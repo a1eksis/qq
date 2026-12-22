@@ -361,6 +361,72 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
    out.push(s[st..i])
  out
 
+const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
+const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
+
+_u64_le(p const *byte,o uint) uint:
+ (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
+
+_str_marks(w uint) uint:
+ (w-0x2020_2020_2020_2020)|((w^0x2222_2222_2222_2222)-_SWAR_ONES)|((w^0x5c5c_5c5c_5c5c_5c5c)-_SWAR_ONES)
+
+pkg push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:
+ n=s.len
+ trust:
+  sp=s.ptr as const *byte; bp=b.ptr; cap=b.cap; run=i
+  while i<n:
+   while n-i>=8 { w=_u64_le(sp,i); m=_str_marks(w)&(~w)&_SWAR_HIGH; if m!=0 { i+=ctz(m)>>3; break }; i+=8 }
+   if i>=n: break
+   c=sp[i]
+   if c=='"'||c=='\\'||c<0x20:
+    rl=i-run; if rl+7>cap-o { b.len=o; b.reserve(rl+7); bp=b.ptr; cap=b.cap }
+    if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
+    ec=if c>=0x20: c elif 8<=c<=13: "btn\x00fr"[c-8] else: 0; bp[o]='\\'
+    if ec!=0 { bp[o+1]=ec; o+=2 } else { hp="0123456789abcdef".ptr; bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
+    run=i+1
+   i++
+  rl=n-run; need=rl+(close_quote as uint); if need>cap-o { b.len=o; b.reserve(need); bp=b.ptr }
+  if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }; if close_quote { bp[o]='"'; o++ }; b.len=o
+
+pkg push_str(b *str.Buf,s str) uses alloc:
+ p=b.len; i=0; n=s.len; need=if n<=_I64_MAX_U-2: n+2 else: 2
+ if p>b.cap||b.cap-p<need: b.reserve(need)
+ o=p+1
+ trust:
+  bp=b.ptr; sp=s.ptr as const *byte; bp[p]='"'
+  if n==0 { bp[o]='"'; b.len=o+1; return }
+  if n<8 { while i<n { c=sp[i]; if c<0x20||c=='"'||c=='\\': break; bp[o+i]=c; i++ }; if i==n { bp[o+n]='"'; b.len=o+n+1; return } }
+  else:
+   while n-i>=8 { w=_u64_le(sp,i); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+i,sp+i,8); i+=8 }
+   if n-i<8:
+    if i==n { bp[o+n]='"'; b.len=o+n+1; return }
+    w=_u64_le(sp,n-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+n-8,sp+n-8,8); bp[o+n]='"'; b.len=o+n+1; return }
+ push_str_esc(b,s,i,o+i)
+
+pkg push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
+ kn=k.len; vn=v.len
+ if (kn|vn)<0x1000_0000:
+  need=kn+vn+6; p=b.len; if p>b.cap||b.cap-p<need: b.reserve(need)
+  ki=0; vi=0; o=p; k_esc=false
+  trust:
+   bp=b.ptr; if !first { bp[o]=','; o++ }; bp[o]='"'; o++; kp=k.ptr as const *byte
+   if kn<8 { while ki<kn { c=kp[ki]; if c<0x20||c=='"'||c=='\\': break; bp[o+ki]=c; ki++ } }
+   else:
+    while kn-ki>=8 { w=_u64_le(kp,ki); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+ki,kp+ki,8); ki+=8 }
+    if kn-ki<8&&ki<kn { w=_u64_le(kp,kn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+kn-8,kp+kn-8,8); ki=kn } }
+   o+=ki
+   if ki<kn: k_esc=true
+   else:
+    bp[o]='"'; bp[o+1]=':'; bp[o+2]='"'; o+=3; vp=v.ptr as const *byte
+    if vn<8 { while vi<vn { c=vp[vi]; if c<0x20||c=='"'||c=='\\': break; bp[o+vi]=c; vi++ } }
+    else:
+     while vn-vi>=8 { w=_u64_le(vp,vi); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+vi,vp+vi,8); vi+=8 }
+     if vn-vi<8&&vi<vn { w=_u64_le(vp,vn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+vn-8,vp+vn-8,8); vi=vn } }
+    o+=vi; if vi==vn { bp[o]='"'; b.len=o+1; return }
+  if k_esc { push_str_esc(b,k,ki,o); b.push_byte(':'); push_str(b,v) } else: push_str_esc(b,v,vi,o)
+  return
+ if !first { b.push_byte(',') }; push_str(b,k); b.push_byte(':'); push_str(b,v)
+
 _f64_eq(s str,want uint) bool:
  v=parse_f64_str(s) else { return false }
  math.f64_bits(v)==want

@@ -351,12 +351,23 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
         verify('g()@: puts("x")\n//'.ljust(size + 1, "x"), " uses io")
     verify('g()!other@ { puts("x"); fail yes }\n', "|yes uses io")
     verify('f() uint!bad: 7\nmain() { ' + '; '.join(['_=f()@+1'] * 80) + ' }\n')
-    # D3 transfer-habit --fix replacements (import dot, uses pipe, let/mut local prefixes).
+    # D3 transfer-habit --fix replacements (import dot, uses pipe, let/mut/func prefixes, empty wild arm).
     verify('import std@fs\nmain(): _=0\n', "/", old=".")
     verify('import std/str\nmain() uses io@alloc:\n puts("hi")\n _=str.buf_new().len\n', " ", old="|")
     verify('main():\n @x = 1\n _=x\n', "", old="let ")
     verify('main():\n @x = 1\n _=x\n', "", old="let mut ")
     verify('main():\n @x = 1\n _=x\n', "", old="mut ")
+    verify('@add(a, b uint) uint: a + b\nmain(): _=add(1, 2)\n', "", old="func ")
+    verify('f(x uint):\n match x:\n  1: _=x\n  _@\n', ": {}", old=":")
+    # Deduplicated single errors on fallible else and map["k"].
+    for src, code in (
+        ("g() uint!bad: fail bad\nf(): x = g() else return\n", "E116"),
+        ('import std/map\nf() uint uses alloc:\n m = map.str_new()\n m["k"]\n', "E116"),
+    ):
+        path.write_text(src)
+        for q in filter(None, (qq, stage0)):
+            errs = report(q, 1)["errors"]
+            assert len(errs) == 1 and errs[0]["code"] == code, (q, errs)
 
     (wd / "peer.qq").write_text("receive() uint: 1\n_secret() uint: 4\n")
     for src, code, miss, answer in (

@@ -144,7 +144,6 @@ impl Checker<'_> {
                 (ii.module, ii.methods[midx].effects, ii.methods[midx].ret)
             };
             if ctx.report && ctx.module != imod && name.starts_with('_') { self.privacy_error(imod, name, call.span); }
-            self.check_std_field_write(call.arena, ctx, base);
             ctx.used_effects = ctx.used_effects.union(ieff);
             if ctx.report {
                 let res = ExprRes::IfaceCall { recv: base, iface: iid, method: midx };
@@ -211,7 +210,7 @@ impl Checker<'_> {
             match self.instantiate_method(call.arena, sid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| self.check_args_untyped(ctx, call)) }
         };
         self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
-        if let Some(r) = recv { self.retire_local_fn(call.arena, ctx, r); self.check_std_field_write(call.arena, ctx, r); }
+        if let Some(r) = recv { self.retire_local_fn(call.arena, ctx, r); }
         if let Some(rt) = self.try_push_fstr(ctx, recv, sid, fid, name, call) { return Some(rt); }
         if ctx.report {
             let res = recv.map_or(ExprRes::Fn(fid), |r| ExprRes::MethodCall { recv: r, func: fid });

@@ -282,7 +282,20 @@ _const_error(sc *SCtx,id,fi,ln,col uint,name str) uses alloc mem io:
   msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot call mutating method '", name, "' on 'const' receiver") }
   err_code(sc.sm.ctx,"E114",fi,ln,col,msg)
 
+check_std_recv_mem(sc *SCtx, recv, fid uint, is_close bool) uses alloc mem io:
+ if sc.in_trust: return
+ sm = sc.sm; f = &sm.fns[fid]
+ if is_close || _receiver_effect(sc, fid, false) || safety_chk.std_recv_mut_or_eff(sm, recv, f.ret, f.decl_eff | f.inf_eff, ((sc.sum.ret_b[fid]|sc.sum.ret_a[fid])&1)!=0):
+  safety_chk.note_std_recv_mem(sm, sc.fid, sc.cur_glob, recv)
+
+check_std_iface_recv_mem(sc *SCtx, recv, iid, mi uint, is_close bool) uses alloc mem io:
+ if sc.in_trust: return
+ im = sc.sm.imethods[sc.sm.ifaces[iid].im_s + mi]
+ if is_close || iface_receiver(sc, iid, mi, false) || safety_chk.std_recv_mut_or_eff(sc.sm, recv, im.ret, im.eff, iface_receiver(sc, iid, mi, true)):
+  safety_chk.note_std_recv_mem(sc.sm, sc.fid, sc.cur_glob, recv)
+
 check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool) uses alloc mem io:
+ check_std_recv_mem(sc, recv, fid, is_close)
  if sc.in_trust || sc.fn_has_mem || !safety_index.const_rooted(sc,recv): return
  if is_close||_receiver_effect(sc,fid,false):
   name=if owned.is_invoke(sc.sm,fid): "closure" else: sc.sm.fns[fid].name
@@ -294,6 +307,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; rv = m.a; idx = sm.ifaces[m.b].im_s + m.c
  ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival
  fi = m.fi; ln = m.ln; col = m.col; key = m.key; any_esc = m.any_esc; resc = m.resc; am = m.am
+ check_std_iface_recv_mem(sc, rv, m.b, m.c, false)
  if !sc.in_trust && !sc.fn_has_mem && safety_index.const_rooted(sc,rv) && iface_receiver(sc,m.b,m.c,false):
   _const_error(sc,id,fi,ln,col,sm.imethods[idx].name)
  cm = if idx < sc.sum.iface_cl.len: sc.sum.iface_cl[idx] else: top

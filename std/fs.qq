@@ -144,10 +144,6 @@ _listing(raw str) DirList uses alloc:
   while i<raw.len&&raw[i]!=0: i++
   names.push(raw[start..i]);kinds.push(kind);if i<raw.len: i++
  DirList{=raw names kinds}
-_listing_plain(raw str) DirList uses alloc:
- if raw.len==0: return DirList{}
- names=str.split_byte(str.strip_suffix(raw,"\x00"),0);kinds=vec.zeros<byte>(names.len)
- DirList{=raw names kinds}
 
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
@@ -346,33 +342,37 @@ temp_dir_new(prefix str) str.Buf!io uses io alloc:
  fail io
 
 // The full and relative paths borrow the scratch buffer during visit.
-pkg walk_each(root str,limit uint,visit Fn(str,str) void uses alloc)!io uses io alloc:
+pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc:
  r=_trim_slash(root)
  is_dir(r) else io
  if limit==0: return
  stk=str.buf_new(); cur=str.buf_new()
  _push_join(&cur,r,"")
  base=cur.len
- todo=vec.new<(uint,uint)>()
- todo.push((0,0))
+ todo=vec.new<(uint,uint,byte)>()
+ todo.push((0,0,PK_DIR as byte))
  while todo.pop() as item:
-  off,dep=item
+  off,dep,kind=item
   cur.truncate(base); cur.push(stk.as_str()[off..])
   stk.truncate(off)
   cs=cur.as_str(); rel=cs[base..]
-  if dep>0: visit(cs,rel)
-  if dep>=limit||dep>0&&sys_path_kind(cs)!=PK_DIR: continue
+  k=if dep==0: PK_DIR as byte elif kind!=PK_OTHER as byte: kind else: sys_path_kind(cs) as byte
+  if dep>0: visit(cs,rel,k)
+  if dep>=limit||k!=PK_DIR as byte: continue
   dl=list_dir(if dep==0: r else: cs)?
   dl.sort_names()
-  while dl.names.pop() as name:
-   todo.push((stk.len,dep+1))
-   _push_join(&stk,rel,name)
+  i=dl.names.len
+  while i>0:
+   i--
+   dk=if i<dl.kinds.len: dl.kinds[i] else: PK_OTHER as byte
+   todo.push((stk.len,dep+1,dk))
+   _push_join(&stk,rel,dl.names[i])
 
 /// Owns joined paths in one buffer, in lexicographic pre-order without following symlinks (depth capped at 128).
 walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new()
- walk_each(root,128,|path,_| { pool.push(path); pool.push_byte(0) })?
- _listing_plain(_take_buf_str(pool))
+ walk_each(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
+ _listing(_take_buf_str(pool))
 
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
@@ -493,7 +493,8 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  remove_all(tr.as_str())?
  entries=walk_dir(root)?
  expect=["/a","/a/b","/a/b/x.txt","/a/b/y.txt","/f.txt"]
- assert(entries.names.len==expect.len)
- for i..expect.len: assert(entries.names[i][root.len..]==expect[i])
+ ekinds=[PK_DIR,PK_DIR,PK_FILE,PK_FILE,PK_FILE]
+ assert(entries.names.len==expect.len&&entries.kinds.len==expect.len)
+ for i..expect.len: assert(entries.names[i][root.len..]==expect[i]&&entries.kinds[i]==ekinds[i] as byte)
  remove_all(root)?
  assert(!exists(root))

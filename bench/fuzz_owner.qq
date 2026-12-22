@@ -3,7 +3,7 @@
 /// field transfers, partial moves, slice/pointer structs, iterators, enums, defer and catch.
 ///
 /// Usage:
-///   qq run -t native bench/fuzz_owner.qq                       # self-check 112 seed pairs
+///   qq run -t native bench/fuzz_owner.qq                       # self-check 144 seed pairs
 ///   qq run -t native bench/fuzz_owner.qq -- emit <seed> <0|1>  # print base (0) or meta (1)
 ///   qq run -t native bench/fuzz_owner.qq -- write <dir> <start> <count>
 ///   qq run -t native bench/fuzz_owner.qq -- verify <qqc> <qq> <start> <count> [targets...]
@@ -19,7 +19,7 @@ import std/str
 import std/vec
 
 _FAMILIES=8
-_DIAGNOSTICS=14
+_DIAGNOSTICS=18
 _DEFAULT=_FAMILIES*_DIAGNOSTICS
 
 _pick(r *rand.Rng, n uint) uint: r.below(n)
@@ -274,6 +274,32 @@ _gen_field(b *str.Buf,r *rand.Rng,kind uint,meta bool) str uses alloc:
   if meta: b.push(" x.m.val=&x.tag\n")
   b.push(f" x.m\nmain() uses io:\n n={a}\n v=take(Box{{{z},Inner{{&n}}}})\n print_u(*v.val)\n")
   return if meta: "E122" else: ""
+ if kind==14:
+  _hdr(b,"import std/io\n",false); _mark(b)
+  b.push(if meta: "struct Box<T>: tag byte,m T,other T\n" else: "struct Box<T>: tag byte,m T\n")
+  b.push("take(x,y Box<Mark>) ?Mark uses state: x.m as ?Mark\n")
+  b.push(if meta: f"main() uses io state:\n v=take(Box<Mark>{{0,Mark{{{a}}},Mark{{{z}}}}},Box<Mark>{{1,Mark{{{z}}},Mark{{{a}}}}}) else {{ assert(false); return }}\n print_u(v.d)\n".as_str() else: f"main() uses io state:\n v=take(Box<Mark>{{0,Mark{{{a}}}}},Box<Mark>{{1,Mark{{{z}}}}}) else {{ assert(false); return }}\n assert(v.d=={a}&&tr=={z})\n print_u(v.d)\n v.close()\n assert(tr=={z*10+a})\n".as_str())
+  return if meta: "E123" else: ""
+ if kind==15:
+  _hdr(b,"import std/io\nimport std/str\n",false)
+  b.push("struct Pair: a,b str.Buf\nread(p *Pair,flip bool) uint uses alloc:\n s=p.a.as_str()\n")
+  b.push(if meta: " if flip: p.a.reserve(64) else: p.a.reserve(128)\n" else: " if flip: p.b.reserve(64) else: p.b.reserve(128)\n")
+  b.push(" s.len\nmain() uses io alloc:\n p=Pair{str.repeat(\"a\",3),str.repeat(\"b\",4)}\n")
+  b.push(if meta: " print_u(read(&p,true))\n" else: " assert(read(&p,true)==3)\n print_u(p.a.len)\n")
+  return if meta: "E130" else: ""
+ if kind==16:
+  _hdr(b,"import std/io\n",false); _mark(b)
+  b.push(if meta: "struct Box<T>: tag byte,m T,other T\n" else: "struct Box<T>: tag byte,m T\n")
+  b.push("pick(x,y Box<Mark>,left bool) ?Mark uses state:\n if left: return x.m as ?Mark\n none\n")
+  b.push(if meta: f"main() uses io state:\n v=pick(Box<Mark>{{0,Mark{{{a}}},Mark{{{z}}}}},Box<Mark>{{1,Mark{{{z}}},Mark{{{a}}}}},true) else {{ assert(false); return }}\n print_u(v.d)\n".as_str() else: f"main() uses io state:\n v=pick(Box<Mark>{{0,Mark{{{a}}}}},Box<Mark>{{1,Mark{{{z}}}}},true) else {{ assert(false); return }}\n assert(v.d=={a}&&tr=={z})\n print_u(v.d)\n v.close()\n assert(tr=={z*10+a})\n".as_str())
+  return if meta: "E123" else: ""
+ if kind==17:
+  _hdr(b,"import std/io\nimport std/str\n",false)
+  b.push("struct Pair: a,b str.Buf\nread(p *Pair,flip bool) uint uses alloc:\n s=p.a.as_str()\n n=0\n")
+  b.push(if meta: " if flip { n=s.len } else { p.a.reserve(128); n=s.len }\n" else: " n=s.len\n if flip: p.b.reserve(64) else: p.b.reserve(128)\n")
+  b.push(" n\nmain() uses io alloc:\n p=Pair{str.repeat(\"a\",3),str.repeat(\"b\",4)}\n")
+  b.push(if meta: " print_u(read(&p,true))\n" else: " assert(read(&p,true)==3)\n print_u(p.a.len)\n")
+  return if meta: "E130" else: ""
  _hdr(b,"import std/io\n",false); _mark(b)
  b.push("struct Box: tag uint,m Mark\nread(p *Mark): _=p.d\ntake(x Box) Mark uses state:\n q=&x.m\n ")
  if meta: b.push("defer ")

@@ -159,7 +159,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         c.check_bodies_report(&mut arena, &mut ctx);
         if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
         if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
-        c.report_effects(&arena);
+        c.report_effects(&arena, &mut ctx);
         c.check_erased_effects();
         c.check_freestanding();
         c.check_stack_limit(&arena);

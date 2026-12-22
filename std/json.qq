@@ -1,5 +1,5 @@
-/// Strict RFC 8259 streaming/cursor JSON parser, validator, zero-copy key/array
-/// extractors (`obj_get`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
+/// Strict RFC 8259 streaming/cursor JSON parser, validator, zero-copy object/array
+/// helpers (`obj_get`, `obj_each`, `arr_get`, `arr_len`), encoder helpers, and `pretty`.
 
 import std/math; import std/str; import std/json_ext as jx
 
@@ -321,40 +321,50 @@ obj_get(json str,key str) ?str:
    else: return none
  none
 
-_push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:
- n=s.len
+/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object in one pass without allocating.
+/// `raw_key` is the unquoted key bytes (still escaped if it contains `\`). Return `false` from `visit` to stop early.
+/// Returns `true` when the object is valid (or stopped cleanly by `visit`), and `false` on malformed JSON.
+obj_each(json str,visit Fn(str,str) bool) bool:
+ p=0; n=json.len
  trust:
-  sp=s.ptr as const *byte; bp=b.ptr; cap=b.cap; run=i
-  while i<n:
-   while n-i>=8 { w=_u64_le(sp,i); m=_str_marks(w)&(~w)&_SWAR_HIGH; if m!=0 { i+=ctz(m)>>3; break }; i+=8 }
-   if i>=n: break
-   c=sp[i]
-   if c=='"'||c=='\\'||c<0x20:
-    rl=i-run; if rl+7>cap-o { b.len=o; b.reserve(rl+7); bp=b.ptr; cap=b.cap }
-    if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }
-    ec=if c>=0x20: c elif 8<=c<=13: "btn\x00fr"[c-8] else: 0; bp[o]='\\'
-    if ec!=0 { bp[o+1]=ec; o+=2 } else { hp="0123456789abcdef".ptr; bp[o+1]='u'; bp[o+2]='0'; bp[o+3]='0'; bp[o+4]=hp[c>>4]; bp[o+5]=hp[c&15]; o+=6 }
-    run=i+1
-   i++
-  rl=n-run; need=rl+(close_quote as uint); if need>cap-o { b.len=o; b.reserve(need); bp=b.ptr }
-  if rl>0 { memcpy(bp+o,sp+run,rl); o+=rl }; if close_quote { bp[o]='"'; o++ }; b.len=o
+  ptr=json.ptr as const *byte
+  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+  if p>=n||ptr[p]!='{': return false
+  p++
+  if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+  if p<n&&ptr[p]=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; return p==n }
+ while true:
+  kstart=0; kend=0; vstart=0; ve=0; done=false
+  trust:
+   ptr=json.ptr as const *byte
+   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p>=n||ptr[p]!='"': return false
+   p++; kstart=p; p=_scan_str(ptr,n,p,false)
+   if p>=n: return false
+   c=ptr[p]
+   if c=='"' { kend=p; p++ }
+   elif c<0x20: return false
+   else { p=_skip_str_slow(json,p); if p==0 { return false }; kend=p-1 }
+   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p>=n||ptr[p]!=':': return false
+   p++
+   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   vstart=p; p=_skip_val_u(json,p,1)
+   if p==0: return false
+   ve=p
+   if p<n&&ptr[p]<=0x20: p=_ws_slow(ptr,n,p)
+   if p>=n: return false
+   sep=ptr[p]
+   if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p>=n||ptr[p]!='"': return false }
+   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws_slow(ptr,n,p) }; if p!=n { return false }; done=true }
+   else: return false
+  if !visit(json[kstart..kend],json[vstart..ve]): return true
+  if done: return true
+
 /// Appends escaped UTF-8 text without enclosing quotes. Use `push_str` for a complete JSON string.
-push_escaped(b *str.Buf,s str) uses alloc: _push_str_esc(b,s,0,b.len,close_quote=false)
+push_escaped(b *str.Buf,s str) uses alloc: jx.push_str_esc(b,s,0,b.len,close_quote=false)
 /// Appends `s` as an RFC 8259 JSON string, including quotes. Pass valid UTF-8.
-push_str(b *str.Buf,s str) uses alloc:
- p=b.len; i=0; n=s.len; need=if n<=_I64_MAX_U-2: n+2 else: 2
- if p>b.cap||b.cap-p<need: b.reserve(need)
- o=p+1
- trust:
-  bp=b.ptr; sp=s.ptr as const *byte; bp[p]='"'
-  if n==0 { bp[o]='"'; b.len=o+1; return }
-  if n<8 { while i<n { c=sp[i]; if c<0x20||c=='"'||c=='\\': break; bp[o+i]=c; i++ }; if i==n { bp[o+n]='"'; b.len=o+n+1; return } }
-  else:
-   while n-i>=8 { w=_u64_le(sp,i); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+i,sp+i,8); i+=8 }
-   if n-i<8:
-    if i==n { bp[o+n]='"'; b.len=o+n+1; return }
-    w=_u64_le(sp,n-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+n-8,sp+n-8,8); bp[o+n]='"'; b.len=o+n+1; return }
- _push_str_esc(b,s,i,o+i)
+push_str(b *str.Buf,s str) uses alloc: jx.push_str(b,s)
 
 /// Returns the element count of a strictly valid top-level JSON array (or `none`).
 arr_len(json str) ?uint:
@@ -386,35 +396,18 @@ arr_get(json str,idx uint) ?str:
 push_f64(b *str.Buf,v f64) bool uses alloc: jx.write_f64(b,v)
 _push_kv_key(b *str.Buf,first bool,k str) uses alloc { if !first { b.push_byte(',') }; push_str(b,k); b.push_byte(':') }
 /// Appends a JSON object member with a string value, inserting a comma unless `first` is true.
-push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
- kn=k.len; vn=v.len
- if (kn|vn)<0x1000_0000:
-  need=kn+vn+6; p=b.len; if p>b.cap||b.cap-p<need: b.reserve(need)
-  ki=0; vi=0; o=p; k_esc=false
-  trust:
-   bp=b.ptr; if !first { bp[o]=','; o++ }; bp[o]='"'; o++; kp=k.ptr as const *byte
-   if kn<8 { while ki<kn { c=kp[ki]; if c<0x20||c=='"'||c=='\\': break; bp[o+ki]=c; ki++ } }
-   else:
-    while kn-ki>=8 { w=_u64_le(kp,ki); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+ki,kp+ki,8); ki+=8 }
-    if kn-ki<8&&ki<kn { w=_u64_le(kp,kn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+kn-8,kp+kn-8,8); ki=kn } }
-   o+=ki
-   if ki<kn: k_esc=true
-   else:
-    bp[o]='"'; bp[o+1]=':'; bp[o+2]='"'; o+=3; vp=v.ptr as const *byte
-    if vn<8 { while vi<vn { c=vp[vi]; if c<0x20||c=='"'||c=='\\': break; bp[o+vi]=c; vi++ } }
-    else:
-     while vn-vi>=8 { w=_u64_le(vp,vi); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+vi,vp+vi,8); vi+=8 }
-     if vn-vi<8&&vi<vn { w=_u64_le(vp,vn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+vn-8,vp+vn-8,8); vi=vn } }
-    o+=vi; if vi==vn { bp[o]='"'; b.len=o+1; return }
-  if k_esc { _push_str_esc(b,k,ki,o); b.push_byte(':'); push_str(b,v) } else: _push_str_esc(b,v,vi,o)
-  return
- _push_kv_key(b,first,k); push_str(b,v)
+push_kv_str(b *str.Buf,first bool,k,v str) uses alloc: jx.push_kv_str(b,first,k,v)
 /// Appends a JSON object member with an unsigned integer value, inserting a comma unless `first` is true.
 push_kv_u64(b *str.Buf,first bool,k str,v uint) uses alloc { _push_kv_key(b,first,k); b.push_u64(v) }
 /// Appends a JSON object member with a signed integer value, inserting a comma unless `first` is true.
 push_kv_i64(b *str.Buf,first bool,k str,v int) uses alloc { _push_kv_key(b,first,k); b.push_i64(v) }
 /// Appends a JSON object member with a boolean value, inserting a comma unless `first` is true.
 push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push_bool(v) }
+/// Appends a JSON object member with a finite float value, inserting a comma unless `first` is true.
+/// Returns `false` without modifying `b` for NaN or infinities.
+push_kv_f64(b *str.Buf,first bool,k str,v f64) bool uses alloc:
+ if ((math.f64_bits(v)>>52)&2047)==2047: return false
+ _push_kv_key(b,first,k); push_f64(b,v)
 
 /// Validates and pretty-prints `json` with `indent` spaces per nesting level (capped at 16).
 pretty(json str,indent uint) str.Buf!badjson uses alloc { if !validate(json) { fail badjson }; jx.pretty_valid(json,indent) }
@@ -439,8 +432,13 @@ test "json valid docs, escapes, surrogates, and obj_get":
  v3=pf2.parse_f64() ?? 0.0; assert(v3>0.000999&&v3<0.001001)
  pfo=parser("1e999"); pfo2=parser("-1e999"); assert(pfo.parse_f64()==none&&pfo.pos==0&&pfo2.parse_f64()==none&&pfo2.pos==0)
  pfu=parser("1e-999999 0e999999"); assert((pfu.parse_f64() ?? 1.0)==0.0&&(pfu.parse_f64() ?? 1.0)==0.0)
- kb=str.buf_new(); kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); kb.push_byte('}')
- assert(kb.as_str()=="{\"a\":\"x\\\"y\",\"u\":7,\"i\":-3,\"b\":true}"&&validate(kb.as_str()))
+ kb=str.buf_new(); kb.push_byte('{'); push_kv_str(&kb,true,"a","x\"y"); push_kv_u64(&kb,false,"u",7); push_kv_i64(&kb,false,"i",-3); push_kv_bool(&kb,false,"b",true); assert(push_kv_f64(&kb,false,"f",-1.25)); assert(!push_kv_f64(&kb,false,"bad",math.f64_from_bits(0x7ff8000000000000))); kb.push_byte('}')
+ assert(kb.as_str()=="{\"a\":\"x\\\"y\",\"u\":7,\"i\":-3,\"b\":true,\"f\":-1.25}"&&validate(kb.as_str()))
+ oc=0; sum_v=0; got_s=""
+ assert(obj_each("{\"id\":99,\"name\":\"qq\",\"nested\":[1,{\"x\":2}],\"a\\nb\":true}",|k,v| { oc++; if k=="id" { sum_v+=v.len } elif k=="name" { got_s=v }; true })&&oc==4&&sum_v==2&&got_s=="\"qq\"")
+ oc0=0; assert(obj_each(" { } ",|_,_| { oc0++; true })&&oc0==0)
+ oc1=0; assert(obj_each("{\"a\":1,\"b\":2,\"c\":3}",|k,_| { oc1++; k!="b" })&&oc1==2)
+ for bo in ["","[]","{\"a\":1","{\"a\":1,}","{\"a\":1} x","{\"a\":[1,]}","{\"a\nb\":1}"]: assert(!obj_each(bo,|_,_| true))
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
  pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)

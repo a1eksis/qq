@@ -35,6 +35,18 @@ pkg parse(p *Parser, ln, col uint, moved bool = false) uint:
  n = p.ctx.lam_params.len - lm
  bd = Span{}
  if p.at(TK_LBRACE) { pb = p.in_brace; p.in_brace = true; bd = pstmt.parse_block(p); p.in_brace = pb }
+ elif p.at(TK_COLON):
+  ct = p.bump()
+  err_code(p.ctx, "E010", p.file, ct.line, ct.col, "closures use '{ ... }' for multi-statement bodies, not ':'")
+  if p.at(TK_NL) && p.peek_kind(1) == TK_INDENT:
+   p.bump(); p.bump(); im = p.sc.ids.len
+   while !p.at(TK_DEDENT) && !p.at(TK_EOF):
+    p.skip_nl_doc()
+    if p.at(TK_DEDENT) || p.at(TK_EOF): break
+    bef = p.pos; s1 = pstmt.parse_stmt(p); p.sc.ids.push(s1); _=p.eat(TK_SEMI)
+    if p.pos == bef: p.recover_line()
+   _=p.eat(TK_DEDENT); bd = p.commit_ids(im)
+  else { e = pexpr.parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
  else { e = pexpr.parse_expr(p); ee = p.ctx.exprs[e]; st = mk_s(SK_EXPR, p.file, ee.line, ee.col); st.a = e; bd = p.one_id(add_s(p.ctx, st)) }
  ex = mk_e(EK_LAMBDA, p.file, ln, col)
  ex.a = lm; ex.b = n; ex.c = bd.s; ex.d = bd.n; ex.flag = moved

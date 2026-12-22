@@ -246,9 +246,12 @@ fn foreign_fields_and_methods() {
     dir.rejects("re_lit", "import std/regex\nimport std/vec\nf(): _ = regex.Regex{ops=vec.new<uint>()}\n", "E105");
     dir.rejects("re_mut", "import std/regex\nf(r *regex.Regex): r.ops.len = 9\n", "E105");
 
-    // method call on field of foreign std invariant struct requires MEM
+    // method call on field of foreign std invariant struct: mutating/mut-ret/handle-effect -> E105, read-only -> ok
     dir.rejects("hdr", "import std/http\nf(r *http.Resp) uses alloc: r.headers.push(\"x\")\n", "E105");
+    dir.rejects("hdr_sl", "import std/http\nf(r *http.Resp) []str: r.headers.as_slice()\n", "E105");
+    dir.rejects("hdr_cl", "import std/http\nf(r *http.Resp) uses alloc: r.raw.close()\n", "E105");
     dir.rejects("wg", "import std/sync\nf(wg *sync.WaitGroup) uses sync: wg.mu.lock()\n", "E105");
+    dir.accepts("ro_std_field", "import std/http\nf(r const *http.Resp) str: r.raw.as_str()\n");
     dir.accepts("buf_ok", "import std/str\nstruct Wrap: b str.Buf\nf() uses alloc:\n b = str.buf_new(); b.push(\"a\"); b.close()\n w = Wrap{b=str.buf_new()}; w.b.push(\"b\"); drop_val(&w)\n");
 }
 

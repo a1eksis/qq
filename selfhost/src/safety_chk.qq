@@ -229,6 +229,37 @@ check_std_field_write(fc *chk.FnCtx, target uint, op uint=0, rhs uint=NO) uses a
   ei = sm.einfo[target]
   if ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, fc.module, ei.r4): _std_write(fc,ei.r4,target,op,rhs)
 
+is_foreign_std_field_target(sm *Sema, from_m, target uint) bool uses alloc:
+ cur = target
+ for _..32:
+  if cur == NO || cur >= sm.ctx.exprs.len: return false
+  ex = sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD:
+   sid = sm.struct_of(sm.einfo[ex.a].ty)
+   if sid != NO && is_foreign_std_invariant(sm, from_m, sid): return true
+   cur = ex.a
+  elif k == EK_INDEX || k == EK_DEREF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_IDENT:
+   ei = sm.einfo[cur]
+   return ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, from_m, ei.r4)
+  else: return false
+ false
+
+note_std_recv_mem(sm *Sema, fid, cur_glob, recv uint) uses alloc mem io:
+ if fid != NO:
+  if is_foreign_std_field_target(sm, sm.fns[fid].module, recv): sm.fns[fid].inf_eff |= EFF_MEM
+ elif cur_glob != NO && cur_glob < sm.globals.len:
+  g = sm.globals[cur_glob]
+  if is_foreign_std_field_target(sm, g.module, recv):
+   err_code(sm.ctx, "E105", g.file, g.line, g.col, trust { pool.join3(&sm.ctx.sp, "global '", g.name, "' initializer performs disallowed effect(s): mem") })
+
+std_recv_mut_or_eff(sm *Sema, recv, ret, eff uint, ret_borrows bool) bool uses alloc:
+ if (eff & (EFF_IO | EFF_NET | EFF_SYNC)) != 0: return true
+ if ret_borrows && contains_mut_ptr0(sm, ret): return true
+ rsid = sm.struct_of(sm.einfo[recv].ty)
+ rsid != NO && is_foreign_std_no_empty(sm, NO, rsid)
+
 check_std_ptr_field(fc *chk.FnCtx, sid, fty uint):
  sm = fc.sm
  if sid >= sm.structs.len || (!sm.is_ptr(fty) && !safety_flags.is_uninit_struct(sm, sid) && !safety_flags.is_interior_mut_struct(sm, sid)): return

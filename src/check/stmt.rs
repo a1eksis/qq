@@ -154,8 +154,18 @@ impl Checker<'_> {
 
     pub(super) fn check_cond(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, bind: Option<&str>, exp: Option<TyId>) -> TyId {
         let hint = if bind == Some("$v") { exp.map(|t| self.types.opt(t)) } else { None };
-        let t = self.check_expr(arena, ctx, id, hint);
+        let t = if bind == Some("$v") {
+            self.check_expr_inner(arena, ctx, id, hint, super::fx::MODE_ALLOW_ERR)
+        } else {
+            self.check_expr(arena, ctx, id, hint)
+        };
         if !ctx.report || t == self.types.error { return t; }
+        if bind == Some("$v") && self.types.is_opt(t) && self.expr_has_err[id.0 as usize]
+            && let Some(errs) = self.expr_err.get(&id)
+        {
+            let (e, span) = arena.get_expr(id);
+            super::sigs::emit_e112(self.sm, self.diags, e, span, errs, false);
+        }
         let msg = match bind {
             None if t != self.types.bool_ => format!("condition must have type 'bool', got '{}'", self.types.display(t)),
             Some("$v") if !self.types.is_opt(t) => if self.expr_has_err[id.0 as usize] {

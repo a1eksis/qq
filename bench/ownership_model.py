@@ -180,6 +180,45 @@ dump() uses state io { print_u(trace); print_u(count); trace=0; count=0 }
 """
 
 
+FIELD_CASES = """struct Box<T>: tag byte,m T
+pick(x,y Box<Item>,left bool) ?Item uses state:
+ if left: x.m as ?Item else: y.m
+struct ViewPair: left str.Buf,right uint
+borrow_pair(p ViewPair) uint uses alloc:
+ s=p.left.as_str()
+ p.right+=1
+ s.len+p.right
+field_return() uses state:
+ defer mark(6)
+ v=pick(Box<Item>{0,Item{3}},Box<Item>{1,Item{4}},true) else { assert(false); return }
+ mark(v.n); v.close()
+field_borrow() uses alloc state:
+ defer mark(6)
+ p=ViewPair{str.repeat("a",4),2}
+ mark(borrow_pair(p))
+split_fields() (Item,Item) uses state:
+ a=pick(Box<Item>{0,Item{3}},Box<Item>{1,Item{4}},true) else { assert(false); return (Item{0},Item{0}) }
+ b=pick(Box<Item>{0,Item{5}},Box<Item>{1,Item{6}},false) else { assert(false); return (Item{0},Item{0}) }
+ (a,b)
+"""
+
+
+def field_program():
+    source = PRELUDE + FIELD_CASES + """main() uses io alloc state:
+ field_return(); dump()
+ field_borrow(); dump()
+ a,b=split_fields(); dump()
+ a.close(); b.close(); dump()
+"""
+    rows = [
+        ("field return", "4336"),
+        ("intra-struct field borrow", "76"),
+        ("multi-field partial move", "45"),
+        ("multi-field partial move cleanup", "36"),
+    ]
+    return source, rows
+
+
 def trials():
     states = [(1, 0), (1, 1), (0, 1), (1, 2), (0, 2)]
     for lhs in "xyz yxz zxy xzy yzw zwy xy_ x_y _xy _yx z_y yx_ _x_ __x x__ ___ __z".split():
@@ -488,6 +527,7 @@ def main():
 
     suites = (
         ("tuple", program),
+        ("fields", field_program),
         ("replacement", ownership_replacement.program),
         ("steps", ownership_steps.program),
         ("slots", ownership_slots.program),

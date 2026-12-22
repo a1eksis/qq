@@ -69,12 +69,14 @@ impl Checker<'_> {
             Expr::Call { .. } => self.check_call(arena, ctx, id, expected, peer == MODE_VAL),
             Expr::Index { base, idx, checked } => {
                 let bt = self.check_expr(arena, ctx, *base, None);
-                self.check_bound(arena, ctx, *idx, "index");
                 let vb = self.vec_buf_elem(bt);
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
                 }
-                let et = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt)).unwrap_or_else(|| {
+                let et_opt = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt));
+                if et_opt.is_some() { self.check_bound(arena, ctx, *idx, "index"); }
+                else { self.check_expr(arena, ctx, *idx, None); }
+                let et = et_opt.unwrap_or_else(|| {
                     if ctx.report && bt != self.types.error {
                         let hint = self.index_hint(bt);
                         self.diags.error("E116", span, format!("cannot index value of type '{}'{}", self.types.display(bt), hint));

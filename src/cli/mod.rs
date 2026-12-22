@@ -62,7 +62,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
-        "test" if delegate_tests(&args[1..]) => delegate_selfhost(&args),
+        "test" if test::should_delegate(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
@@ -75,33 +75,8 @@ fn dispatch(stdout: &mut Output) -> i32 {
     }
 }
 
-// A test filter may itself look like a flag.
-fn delegate_tests(args: &[String]) -> bool {
-    let mut flags = args.iter();
-    while let Some(arg) = flags.next() {
-        match arg.as_str() {
-            "--affected" => return true,
-            "--" => break,
-            "-k" | "--filter" => { flags.next(); }
-            "-t" | "--target" if flags.next().is_some_and(|t| is_wasm_test_target(t)) => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn is_wasm_test_target(t: &str) -> bool { matches!(t, "wasm32" | "wasm" | "web" | "wasm-web") }
-
-#[test]
-fn delegate_wasm_tests() {
-    for t in ["wasm32", "wasm", "web", "wasm-web"] {
-        assert!(delegate_tests(&["-t".into(), t.into()]));
-        assert!(delegate_tests(&["--filter".into(), "--affected".into(), "--target".into(), t.into()]));
-        assert!(!delegate_tests(&["-k".into(), "-t".into(), t.into()]));
-        assert!(!delegate_tests(&["--".into(), "-t".into(), t.into()]));
-    }
-    assert!(delegate_tests(&["--affected".into(), "func".into()]));
-    assert!(!delegate_tests(&["-k".into(), "--affected".into(), "-t".into(), "native".into()]));
+fn is_wasm_test_target(t: &str) -> bool {
+    matches!(t, "wasm32" | "wasm" | "web" | "wasm-web")
 }
 
 fn is_delegated_target(t: &str) -> bool {

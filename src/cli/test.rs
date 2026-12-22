@@ -46,6 +46,47 @@ fn test_failure(mir: &MirProgram, r: &interp::RunResult) -> Option<String> {
     (status != 0).then(|| format!("exit={status}"))
 }
 
+// A test filter may itself look like a flag.
+pub(super) fn should_delegate(args: &[String]) -> bool {
+    let mut flags = args.iter().map(String::as_str);
+    while let Some(arg) = flags.next() {
+        match arg {
+            "--affected" => return true,
+            "--" => break,
+            "-k" | "--filter" => {
+                flags.next();
+            }
+            "-t" | "--target" => {
+                let Some(target) = flags.next() else { break };
+                if super::is_wasm_test_target(target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn delegate_wasm_tests() {
+    for t in ["wasm32", "wasm", "web", "wasm-web"] {
+        assert!(should_delegate(&["-t".into(), t.into()]));
+        assert!(should_delegate(&["--target".into(), t.into()]));
+        assert!(!should_delegate(&["-k".into(), "-t".into(), t.into()]));
+        assert!(!should_delegate(&["--".into(), "-t".into(), t.into()]));
+    }
+    assert!(should_delegate(&["--affected".into(), "func".into()]));
+    assert!(!should_delegate(&["--filter".into(), "--affected".into()]));
+    assert!(!should_delegate(&["-t".into(), "native".into()]));
+    assert!(!should_delegate(&["-t".into(), "--affected".into()]));
+    assert!(should_delegate(&[
+        "-t".into(),
+        "native".into(),
+        "--affected".into()
+    ]));
+}
+
 pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
     let (mut diff, mut release, mut unchecked, mut warn_leaks, mut json, mut fail_only, mut files) = (false, false, false, false, false, false, Vec::new());
     let mut target = None;

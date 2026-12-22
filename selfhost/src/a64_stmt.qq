@@ -220,7 +220,13 @@ emit_stmt(g *AGen, sid uint) uses alloc mem:
  elif k == SK_UNPACK:
   if si.var_id == NO || si.var_ty == NO || g.sm.tys[si.var_ty].kind != tys.K_STRUCT { emit_val(g, st.c, 0) }
   elif !a64_scan.try_fast_unpack(g,sid) && !a64_opt8.try_direct_unpack(g, sid, st, si):
-   ts = alloc_tmp_ty(g, si.var_ty); emit_val(g, st.c, ts); sti = g.sm.structs[g.sm.tys[si.var_ty].a]
+   ce = g.sm.ctx.exprs[st.c]; cei = g.sm.einfo[st.c]; ts = 0
+   if ce.kind == EK_IDENT && cei.rk == tys.RK_LOCAL && cei.ty == si.var_ty && !is_sp_param(g, cei.r1) && !is_ptr_param(g, cei.r1) && !is_sroa_loc(g, cei.r1) && (g.loc_nopin[cei.r1] & 2) == 0 && !drop_plan.has_temp(g.sm, st.c) && drop_plan.expr_acts(g.sm, st.c).1 == 0 && drop_plan.unp_drops_of(g.sm, sid).1 == 0:
+    ok_d = true
+    for j..si.extra { if g.sm.tids[si.var_id + j] == cei.r1 { ok_d = false; break } }
+    if ok_d: ts = g.loc_off[cei.r1]
+   if ts == 0 { ts = alloc_tmp_ty(g, si.var_ty); emit_val(g, st.c, ts) }
+   sti = g.sm.structs[g.sm.tys[si.var_ty].a]
    for j..si.extra:
     ul = g.sm.tids[si.var_id + j]; if ul == NO: continue
     sf = g.sm.sfields[sti.f_s + j]; is_d = g.sm.unpack_new(si, j)
@@ -317,9 +323,15 @@ _emit_while(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
  elif a64_call.emit_reg_opt_call(g,st.a):
   g.brs.push((g.a.reserve()<<10)|(16<<5)|1); push_loop(g); emit_stmt_acts(g,sid); if si.var_id!=NO { st_loc(g,0,si.var_id,si.var_ty); push_imp(g,si.var_id,true) }
  else:
-  ct=g.sm.einfo[st.a].ty; emit_val(g,st.a,0); cslot=alloc_tmp(g,8,8); st64_fp(g,0,cslot)
-  _emit_truthy(g,ct); g.brs.push((g.a.reserve()<<10)|(16<<5)); push_loop(g); emit_stmt_acts(g,sid)
-  _bind_cond(g,ct,si.var_id,si.var_ty,cslot); push_imp(g,si.var_id,true)
+  ct=g.sm.einfo[st.a].ty
+  if g.sm.is_opt(ct) && !is_scalar(g.sm,si.var_ty) && (si.var_id==NO || (!is_sp_param(g,si.var_id) && !is_ptr_param(g,si.var_id) && !is_sroa_loc(g,si.var_id))):
+   opt_s=alloc_tmp_ty(g,ct); emit_val(g,st.a,opt_s); isz=g.sm.ty_size(si.var_ty)
+   ld_fp_scalar(g,0,opt_s+isz,tys.T_U8); g.brs.push((g.a.reserve()<<10)|(16<<5)); push_loop(g); emit_stmt_acts(g,sid)
+   if si.var_id!=NO { a64_opt4.emit_copy_fp_fp(g,g.loc_off[si.var_id],opt_s,isz); push_imp(g,si.var_id,true) }
+  else:
+   emit_val(g,st.a,0); cslot=alloc_tmp(g,8,8); st64_fp(g,0,cslot)
+   _emit_truthy(g,ct); g.brs.push((g.a.reserve()<<10)|(16<<5)); push_loop(g); emit_stmt_acts(g,sid)
+   _bind_cond(g,ct,si.var_id,si.var_ty,cslot); push_imp(g,si.var_id,true)
  reset_tmp(g,mc)
  g.loops[g.loops.len-1].cont_base=g.clean.len
  if has_inv: a64_chk.emit_invs(g,st)

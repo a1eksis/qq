@@ -42,9 +42,9 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
  // Imported tests need a static path, as in impact --tests. Only root tests
  // can additionally qualify through unresolved calls.
  if conservative:
-  start=ids.len
+  direct=ids.len
   ids.push(n)
-  _expand(sm,ids,depth,start)
+  _expand(sm,ids,depth,direct)
   // The ordinary fallback can itself reach a closure body. Include even
   // zero-capture literals and functions taken as values.
   if heads[n+1]!=NO:
@@ -55,6 +55,7 @@ Graph._collect(sm *Sema, decl uint, ids, depth *Vec<uint>, conservative bool=fal
      ids.push(n+1)
      _expand(sm,ids,depth,start)
      break
+  _startup_tests(sm,ids,depth,direct)
 
 Graph._expand(sm const *Sema,ids,depth *Vec<uint>,start uint):
  i = start
@@ -99,16 +100,26 @@ resolve_fn(ctx const *Ctx,query str) (uint,str):
  if decl==NO: return (0,"ambiguous function, qualify with module or receiver")
  (decl,if decl==0: "function not found" else: "")
 
-// Depth is indexed by function ID. A startup dependency adds every root test.
+// Every affected initializer keeps the root tests. Only a static path also
+// selects tests in the module declaring the initializer.
+_startup_tests(sm const *Sema,ids const *Vec<uint>,depth *Vec<uint>,direct uint):
+ nf=sm.fns.len
+ use modules=vec.new<bool>()
+ for i..ids.len:
+  id=ids[i]
+  if id<nf || id>=nf+sm.globals.len || !reach.startup(sm,id-nf): continue
+  if modules.len==0: modules.grow_zeros(sm.ctx.mods.len)
+  if i<direct: modules[sm.globals[id-nf].module]=true
+ if modules.len==0: return
+ for i..nf:
+  f=&sm.fns[i]
+  if f.is_test && (f.module==0 || modules[f.module]): depth[i]=0
+
 affected(sm *Sema,decl uint,depth *Vec<uint>) uses alloc mem:
  use graph=Graph{}
  use ids=vec.new<uint>()
  depth.reserve(sm.fns.len+sm.globals.len+2)
  graph._collect(sm,decl,&ids,depth,true)
- for i..sm.globals.len:
-  if depth[sm.fns.len+i]!=NO && reach.startup(sm,i):
-   for j..sm.fns.len: if sm.fns[j].is_test && sm.fns[j].module==0: depth[j]=0
-   break
 
 Graph.report(sm *Sema, query str, count, json, tests bool, b *Buf) str uses alloc mem:
  ctx = sm.ctx

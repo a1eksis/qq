@@ -2,7 +2,7 @@
 /// with out-of-line cold stub for `Vec.push`, `Buf.push_byte`, `Asm.emit`, `U64Map.set`, etc.)
 /// and targeted inner-loop super-optimizations.
 
-import a64_gen.*; import a64_asm.*; import a64_reg.*; import ast.*; import tys.*
+import a64_gen.*; import a64_asm.*; import a64_opt15; import a64_reg.*; import ast.*; import tys.*
 
 _cold_call_ok(sm *Sema, eid uint) bool uses mem:
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; if ex.kind != EK_CALL || ei.fallible || ei.ty != T_VOID: return false
@@ -381,13 +381,14 @@ can_ret_struct(sm *Sema, fid, eid uint) bool uses mem:
  for i..ex.c:
   fi = sm.tids[ei.ord_s + i]; if fi == NO: continue
   sf = sm.sfields[si.f_s + fi]; ve = sm.ctx.lfields[ex.b + i].val; sz = sm.ty_size(sf.ty)
+  if sf.ty == T_STR { if sf.off > 504 || (sf.off & 7) != 0 || !a64_opt4.is_simple_str(sm, ve) || drop_plan.has_temp(sm, ve) || drop_plan.expr_acts(sm, ve).1 != 0 { return false }; continue }
   if !is_scalar(sm, sf.ty) || !(sz == 1 || sz == 2 || sz == 4 || sz == 8) || sf.off > sz * 4095 || (sf.off & (sz - 1)) != 0: return false
   if sm.is_float(sf.ty) { if drop_plan.expr_acts(sm, ve).1 != 0 || drop_plan.has_temp(sm, ve): return false; if !a64_for.fp_const_bits(sm, ve, sf.ty).ok { vex = sm.ctx.exprs[ve]; vei = sm.einfo[ve]; if vei.ty != sf.ty || vex.kind != EK_IDENT || !(vei.rk == RK_LOCAL || vei.rk == RK_SELF_FIELD): return false } }
   elif !can_simple(sm, ve, sf.ty): return false
   if alias_ret && _reads_ptr(sm, ve): return false
  true
 try_ret_struct(g *AGen, eid uint) bool uses alloc mem:
- if g.clean.len != 0 || !can_ret_struct(g.sm, g.cur_fn, eid): return false
+ if g.clean.len != 0 || !can_ret_struct(g.sm, g.cur_fn, eid) || !a64_opt15.ret_struct_str_ok(g, eid): return false
  f = g.sm.fns[g.cur_fn]; sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 0, g.sret_off); 0 }
  _emit_struct_fields(g, sr, eid, g.sm.tys[f.ret].a)
  if sr != 0: g.a.mov_reg(0, sr)

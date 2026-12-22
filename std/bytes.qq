@@ -44,6 +44,8 @@ read_u32_le(s const []byte,o uint) uint { if o>s.len||s.len-o<4: return 0; (s[o]
 read_u64_le(s const []byte,o uint) uint { if o>s.len||s.len-o<8: return 0; (s[o] as uint)|((s[o+1] as uint)<<8)|((s[o+2] as uint)<<16)|((s[o+3] as uint)<<24)|((s[o+4] as uint)<<32)|((s[o+5] as uint)<<40)|((s[o+6] as uint)<<48)|((s[o+7] as uint)<<56) }
 /// Reads 2 big-endian bytes at offset `o`, returning zero if they do not fit.
 read_u16_be(s const []byte,o uint) uint { if o>s.len||s.len-o<2: return 0; ((s[o] as uint)<<8)|(s[o+1] as uint) }
+/// Reads 3 big-endian bytes at offset `o`, returning zero if they do not fit.
+read_u24_be(s const []byte,o uint) uint { if o>s.len||s.len-o<3: return 0; ((s[o] as uint)<<16)|((s[o+1] as uint)<<8)|(s[o+2] as uint) }
 /// Reads 4 big-endian bytes at offset `o`, returning zero if they do not fit.
 read_u32_be(s const []byte,o uint) uint: _swap32(read_u32_le(s,o))
 /// Reads 8 big-endian bytes at offset `o`, returning zero if they do not fit.
@@ -60,6 +62,19 @@ write_u16_be(s bytes,o,v uint): write_u16_le(s,o,((v&0xff)<<8)|((v>>8)&0xff))
 write_u32_be(s bytes,o,v uint): write_u32_le(s,o,_swap32(v))
 /// Writes `v` in big-endian order at `o` only if all 8 bytes fit.
 write_u64_be(s bytes,o,v uint): write_u64_le(s,o,bswap64(v))
+
+/// Appends the low 16 bits of `v` in big-endian order.
+push_u16_be(out *str.Buf,v uint) uses alloc:
+ t byte[2]=[(v>>8) as byte,v as byte]
+ out.push(t)
+/// Appends the low 24 bits of `v` in big-endian order.
+push_u24_be(out *str.Buf,v uint) uses alloc:
+ t byte[3]=[(v>>16) as byte,(v>>8) as byte,v as byte]
+ out.push(t)
+/// Appends the low 32 bits of `v` in big-endian order.
+push_u32_be(out *str.Buf,v uint) uses alloc:
+ t byte[4]=[(v>>24) as byte,(v>>16) as byte,(v>>8) as byte,v as byte]
+ out.push(t)
 
 const _Z64 byte[64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 
@@ -111,6 +126,7 @@ Reader.u64_be() uint!short:
  p=pos; q=p+8; q>p&&q<=src.len else short
  pos=q; read_u64_be(src,p)
 
+/// Growable binary output with checked capacity and deterministic cleanup.
 struct Writer: buf str.Buf
 
 /// Creates an empty writer that allocates on demand.
@@ -406,3 +422,16 @@ test "short reads at the end of uint do not commit":
   assert((r.u32_be() !short: 13)==13&&r.pos==p)
   assert((r.u64_le() !short: 14)==14&&r.pos==p)
   assert((r.u64_be() !short: 15)==15&&r.pos==p)
+
+
+test "24-bit fields reject short and wrapped offsets":
+ raw byte[5]=[0xa5,0x34,0x56,0x78,0xab]
+ expected uint[3]=[0xa53456,0x345678,0x5678ab]
+ for n..6:
+  for off in [0,1,2,3,4,5,6,0xffff_ffff_ffff_ffff]:
+   want=if off<n&&n-off>=3: expected[off] else: 0
+   assert(read_u24_be(raw[..n],off)==want)
+ out=str.buf_with_cap(1)
+ out.push_byte(0xa5)
+ push_u16_be(&out,0xdead_1234); push_u24_be(&out,0xdead_56789a); push_u32_be(&out,0xdead_bcdef012)
+ assert(out.as_str()=="\xa5\x12\x34\x56\x78\x9a\xbc\xde\xf0\x12")

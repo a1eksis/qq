@@ -3,6 +3,7 @@
 /// and `X25519` (`0x001d`) with `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
 /// Pure safe `.qq`: zero `trust`, zero `uses mem`, verified bit-exact against RFC 8448 §3.
 
+import std/bytes: push_u16_be, push_u24_be, read_u16_be, read_u24_be
 import std/aead; import std/crypto; import std/rand; import std/str; import std/tls; import std/x25519
 
 const CT_CHANGE_CIPHER byte = 0x14; const CT_ALERT byte = 0x15
@@ -19,10 +20,6 @@ const _MAX_SEQ uint = 0xffff_ffff_ffff_ffff; const STATE_FAILED byte = 255
 const _EMPTY_HASH byte[32] = [0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55]
 const _ZERO32 byte[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 const _TLS13_PFX = "tls13 "
-_u16_be(s str,o uint) uint { if o>s.len||s.len-o<2 { return 0 }; b=s[o..o+2]; if b.len<2 { return 0 }; ((b[0] as uint)<<8)|(b[1] as uint) }
-_u24_be(s str,o uint) uint { if o>s.len||s.len-o<3 { return 0 }; b=s[o..o+3]; if b.len<3 { return 0 }; ((b[0] as uint)<<16)|((b[1] as uint)<<8)|(b[2] as uint) }
-_pu16(b *str.Buf,v uint) uses alloc { b.push_byte((v>>8)&255); b.push_byte(v&255) }
-_pu24(b *str.Buf,v uint) uses alloc { b.push_byte((v>>16)&255); _pu16(b,v) }
 _hex_to_bytes(hx str,out []byte):
  if hx.len<out.len*2: return
  for i..out.len { k=i*2; if k+1>=hx.len { return }; h=hx[k]; l=hx[k+1]; out[i]=((((if h>='a': h-'a'+10 else: h-'0') as uint)<<4)|((if l>='a': l-'a'+10 else: l-'0') as uint)) as byte }
@@ -149,7 +146,7 @@ encrypt_record_str(st *TrafficState,ctype byte,plaintext str,out_record []byte) 
 decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen|badrec|badtag|seqovf:
  if st.seq==_MAX_SEQ: fail seqovf
  if record.len<REC_OVERHEAD||record[0]!=CT_APP_DATA||record[1]!=0x03||record[2]!=0x03: fail badrec
- enc_len=_u16_be(record,3)
+ enc_len=read_u16_be(record,3)
  if enc_len<1+TAG_BYTES||enc_len>MAX_CIPHERTEXT||REC_HDR_BYTES+enc_len!=record.len: fail badrec
  inner_len=enc_len-TAG_BYTES; nonce byte[12]; _record_nonce(&st.iv,st.seq,&nonce)
  aad=record[..5]; ct=record[5..5+inner_len]; tag=record[5+inner_len..]
@@ -187,21 +184,21 @@ decrypt_record(st *TrafficState,record []byte,out_pt []byte) (byte,uint)!badlen|
 
 /// Extracts `(session_id, key_exchange)` for `want_group` from a `ClientHello` handshake message.
 ch_extract(ch_hs str,want_group half) ?(str,str):
- if ch_hs.len<39||ch_hs[0]!=HS_CLIENT_HELLO||_u24_be(ch_hs,1)!=ch_hs.len-4: return none
+ if ch_hs.len<39||ch_hs[0]!=HS_CLIENT_HELLO||read_u24_be(ch_hs,1)!=ch_hs.len-4: return none
  o=38; sl=ch_hs[o] as uint; o+=1; if sl>32||ch_hs.len-o<sl+2: return none
  sid=if sl==0: "" else: ch_hs[o..o+sl]; o+=sl
- csl=_u16_be(ch_hs,o); o+=2; if csl==0||(csl&1)!=0||ch_hs.len-o<csl+1: return none
+ csl=read_u16_be(ch_hs,o); o+=2; if csl==0||(csl&1)!=0||ch_hs.len-o<csl+1: return none
  o+=csl; if o>=ch_hs.len { return none }; cml=ch_hs[o] as uint; o+=1; if cml==0||ch_hs.len-o<cml+2: return none
- o+=cml; el=_u16_be(ch_hs,o); o+=2; if el!=ch_hs.len-o: return none
+ o+=cml; el=read_u16_be(ch_hs,o); o+=2; if el!=ch_hs.len-o: return none
  while o<ch_hs.len:
   if ch_hs.len-o<4: return none
-  eid=_u16_be(ch_hs,o) as half; xn=_u16_be(ch_hs,o+2); o+=4; if xn>ch_hs.len-o: return none
+  eid=read_u16_be(ch_hs,o) as half; xn=read_u16_be(ch_hs,o+2); o+=4; if xn>ch_hs.len-o: return none
   if eid==tls.EXT_KEY_SHARE:
-   ed=ch_hs[o..o+xn]; if ed.len<2||_u16_be(ed,0)!=ed.len-2: return none
+   ed=ch_hs[o..o+xn]; if ed.len<2||read_u16_be(ed,0)!=ed.len-2: return none
    ko=2
    while ko<ed.len:
     if ed.len-ko<4: return none
-    g=_u16_be(ed,ko) as half; kl=_u16_be(ed,ko+2); ko+=4
+    g=read_u16_be(ed,ko) as half; kl=read_u16_be(ed,ko+2); ko+=4
     if kl==0||kl>ed.len-ko: return none
     if g==want_group: return (sid,ed[ko..ko+kl])
     ko+=kl
@@ -210,17 +207,17 @@ ch_extract(ch_hs str,want_group half) ?(str,str):
 
 /// Extracts `(session_id_echo, key_exchange)` for `want_group` from a `ServerHello` handshake message.
 sh_extract(sh_hs str,want_group half) ?(str,str):
- if sh_hs.len<42||sh_hs[0]!=HS_SERVER_HELLO||_u24_be(sh_hs,1)!=sh_hs.len-4: return none
+ if sh_hs.len<42||sh_hs[0]!=HS_SERVER_HELLO||read_u24_be(sh_hs,1)!=sh_hs.len-4: return none
  o=38; sl=sh_hs[o] as uint; o+=1; if sl>32||sh_hs.len-o<sl+5: return none
  sid=if sl==0: "" else: sh_hs[o..o+sl]; o+=sl+2
  if o>=sh_hs.len||sh_hs[o]!=0: return none
- o+=1; el=_u16_be(sh_hs,o); o+=2; if el!=sh_hs.len-o: return none
+ o+=1; el=read_u16_be(sh_hs,o); o+=2; if el!=sh_hs.len-o: return none
  while o<sh_hs.len:
   if sh_hs.len-o<4: return none
-  eid=_u16_be(sh_hs,o) as half; xn=_u16_be(sh_hs,o+2); o+=4; if xn>sh_hs.len-o: return none
+  eid=read_u16_be(sh_hs,o) as half; xn=read_u16_be(sh_hs,o+2); o+=4; if xn>sh_hs.len-o: return none
   if eid==tls.EXT_KEY_SHARE:
    if xn<5: return none
-   g=_u16_be(sh_hs,o) as half; kl=_u16_be(sh_hs,o+2)
+   g=read_u16_be(sh_hs,o) as half; kl=read_u16_be(sh_hs,o+2)
    if g!=want_group||kl==0||kl!=xn-4: return none
    return (sid,sh_hs[o+4..o+4+kl])
   o+=xn
@@ -231,13 +228,13 @@ encode_server_hello(rnd32,sid str,group half,server_ks str) str.Buf uses alloc:
  if rnd32.len!=32||sid.len>32||server_ks.len==0||server_ks.len>MAX_PLAINTEXT-58-sid.len: return str.buf_new()
  ext_len=14+server_ks.len; body_len=40+sid.len+ext_len; hs_len=4+body_len
  out=str.buf_with_cap(5+hs_len)
- out.push_byte(CT_HANDSHAKE); _pu16(&out,tls.VER_12 as uint); _pu16(&out,hs_len)
- out.push_byte(HS_SERVER_HELLO); _pu24(&out,body_len); _pu16(&out,tls.VER_12 as uint)
+ out.push_byte(CT_HANDSHAKE); push_u16_be(&out,tls.VER_12 as uint); push_u16_be(&out,hs_len)
+ out.push_byte(HS_SERVER_HELLO); push_u24_be(&out,body_len); push_u16_be(&out,tls.VER_12 as uint)
  out.push(rnd32); out.push_byte(sid.len as byte); if sid.len>0: out.push(sid)
- _pu16(&out,CS_CHACHA20_POLY1305_SHA256 as uint); out.push_byte(0); _pu16(&out,ext_len)
- _pu16(&out,tls.EXT_SUP_VERS as uint); _pu16(&out,2); _pu16(&out,tls.VER_13 as uint)
- _pu16(&out,tls.EXT_KEY_SHARE as uint); _pu16(&out,4+server_ks.len)
- _pu16(&out,group as uint); _pu16(&out,server_ks.len); out.push(server_ks); out
+ push_u16_be(&out,CS_CHACHA20_POLY1305_SHA256 as uint); out.push_byte(0); push_u16_be(&out,ext_len)
+ push_u16_be(&out,tls.EXT_SUP_VERS as uint); push_u16_be(&out,2); push_u16_be(&out,tls.VER_13 as uint)
+ push_u16_be(&out,tls.EXT_KEY_SHARE as uint); push_u16_be(&out,4+server_ks.len)
+ push_u16_be(&out,group as uint); push_u16_be(&out,server_ks.len); out.push(server_ks); out
 
 /// TLS 1.3 client handshake engine (`X25519MLKEM768` or `X25519` + `TLS_CHACHA20_POLY1305_SHA256`).
 struct ClientHand:
@@ -266,8 +263,8 @@ ClientHand.start() str.Buf!badtls|badstate|badlen|rand uses alloc io:
 
 /// Validates RFC 8446 §4.3.1 `EncryptedExtensions` framing.
 ee_ok(msg str) bool:
- if msg.len<6||msg[0]!=HS_ENC_EXTENSIONS||_u24_be(msg,1)!=msg.len-4||_u16_be(msg,4)!=msg.len-6: return false
- o=6; while o<msg.len { if msg.len-o<4 { return false }; xn=_u16_be(msg,o+2); o+=4; if xn>msg.len-o { return false }; o+=xn }; true
+ if msg.len<6||msg[0]!=HS_ENC_EXTENSIONS||read_u24_be(msg,1)!=msg.len-4||read_u16_be(msg,4)!=msg.len-6: return false
+ o=6; while o<msg.len { if msg.len-o<4 { return false }; xn=read_u16_be(msg,o+2); o+=4; if xn>msg.len-o { return false }; o+=xn }; true
 /// Server-side TLS 1.3 key encapsulation (`X25519MLKEM768` or `X25519`), returning `(srv_klen, ss_len)`.
 kx_encaps(group half,cli_ks str,srv_ks,ss []byte) (uint,uint)!badtls|badlen|rand uses io:
  ok=true; kl=0; sl=0
@@ -287,7 +284,7 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
  if state!=1: fail badstate
  state=STATE_FAILED
  if server_flight.len<5: fail badrec
- sh_rl=_u16_be(server_flight,3)
+ sh_rl=read_u16_be(server_flight,3)
  if server_flight[0]!=CT_HANDSHAKE||sh_rl>MAX_PLAINTEXT||sh_rl>server_flight.len-5: fail badrec
  sh_rec=server_flight[..5+sh_rl]; pos=5+sh_rl
  sh=tls.parse_server_hello(sh_rec)?
@@ -299,11 +296,11 @@ ClientHand.finish(server_flight str) str.Buf!badtls|badrec|badtag|badfin|badlen|
  ks=key_schedule_init("")?; ks.derive_handshake(ss[..ss_len] as str,tr_ch_sh[..] as str)?
  for i..64: ss[i]=0
  hs_r=traffic_state(ks.server_hs_secret[..] as str)?; hs_w=traffic_state(ks.client_hs_secret[..] as str)?
- if pos+6<=server_flight.len&&server_flight[pos]==CT_CHANGE_CIPHER&&server_flight[pos+1]==0x03&&(server_flight[pos+2]==0x03||server_flight[pos+2]==0x01)&&_u16_be(server_flight,pos+3)==1&&server_flight[pos+5]==1: pos+=6
+ if pos+6<=server_flight.len&&server_flight[pos]==CT_CHANGE_CIPHER&&server_flight[pos+1]==0x03&&(server_flight[pos+2]==0x03||server_flight[pos+2]==0x01)&&read_u16_be(server_flight,pos+3)==1&&server_flight[pos+5]==1: pos+=6
  got_ee=false; got_sf=false; pt byte[2048]
  while pos<server_flight.len&&!got_sf:
   if server_flight.len-pos<REC_OVERHEAD: fail badrec
-  rl=_u16_be(server_flight,pos+3); if rl>server_flight.len-pos-5: fail badrec
+  rl=read_u16_be(server_flight,pos+3); if rl>server_flight.len-pos-5: fail badrec
   ct,pn=decrypt_record_str(&hs_r,server_flight[pos..pos+5+rl],pt[..])?; pos+=5+rl
   if ct!=CT_HANDSHAKE||pn==0: fail badrec
   mo=0
@@ -372,7 +369,7 @@ ServerHand.accept(client_hello str) str.Buf!badtls|badrec|badlen|seqovf|badstate
 ServerHand.finish(client_fin str)!badtls|badrec|badtag|badfin|badlen|seqovf|badstate uses alloc:
  if state!=1: fail badstate
  state=STATE_FAILED
- cf=if client_fin.len>=6&&client_fin[0]==CT_CHANGE_CIPHER&&client_fin[1]==0x03&&(client_fin[2]==0x03||client_fin[2]==0x01)&&_u16_be(client_fin,3)==1&&client_fin[5]==1: client_fin[6..] else: client_fin
+ cf=if client_fin.len>=6&&client_fin[0]==CT_CHANGE_CIPHER&&client_fin[1]==0x03&&(client_fin[2]==0x03||client_fin[2]==0x01)&&read_u16_be(client_fin,3)==1&&client_fin[5]==1: client_fin[6..] else: client_fin
  pt byte[64]; ct,pn=decrypt_record_str(&hs_r,cf,pt[..])?
  if ct!=CT_HANDSHAKE||pn!=36||pt[0]!=HS_FINISHED||pt[1]!=0||pt[2]!=0||pt[3]!=HASH_BYTES as byte: fail badtls
  tr_sf byte[32]; tr.hash(tr_sf[..])?; exp_cf byte[32]; finished_verify(ks.client_hs_secret[..] as str,tr_sf[..] as str,exp_cf[..])?

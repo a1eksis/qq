@@ -5,6 +5,18 @@ exports.checkReader = async function (bytes) {
   const { makeReader } = require('./reading/reader')
   const read = await makeReader(bytes)
   const preview = await makeReader(bytes, { linesOnly: true })
+  const nativeInstance = WebAssembly.Instance
+  try {
+    WebAssembly.Instance = class {
+      constructor() {
+        return {exports:{memory:new WebAssembly.Memory({initial:1}),qq_alloc:()=>0,main:()=>0}}
+      }
+    }
+    const missingFree = await makeReader(bytes)
+    assert.equal(missingFree('main()', 1).text, 'Reading paused. Finish the qq expression to resume.')
+  } finally {
+    WebAssembly.Instance = nativeInstance
+  }
   for (const style of [1, 2, 3]) {
     const project = source => {
       const view = read(source + '\n', style)

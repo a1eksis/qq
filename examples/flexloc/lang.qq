@@ -1,0 +1,119 @@
+/// Language registry and extension detection for flexloc.
+
+import std/path
+import std/str
+
+/// Syntax classification rules for a source language.
+struct LangSpec:
+ id uint
+ name,line_c1,line_c2,blk_open,blk_close str
+ nested,dq_str,sq_str,bt_str,triple_doc bool
+
+_spec(id uint,name,c1,c2,bo,bc str,nested,dq,sq,bt,td bool) LangSpec:
+ LangSpec{=id name line_c1=c1 line_c2=c2 blk_open=bo blk_close=bc =nested dq_str=dq sq_str=sq bt_str=bt triple_doc=td}
+
+/// Return syntax specification for a language id.
+lang_spec(id uint) LangSpec:
+ match id:
+  0: _spec(0,"qq","//","","","",false,true,false,false,false)
+  1: _spec(1,"Rust","//","","/*","*/",true,true,false,false,false)
+  2: _spec(2,"C","//","","/*","*/",false,true,true,false,false)
+  3: _spec(3,"C++","//","","/*","*/",false,true,true,false,false)
+  4: _spec(4,"Go","//","","/*","*/",false,true,true,true,false)
+  5: _spec(5,"Zig","//","","","",false,true,true,false,false)
+  6: _spec(6,"Python","#","","","",false,true,true,false,true)
+  7: _spec(7,"JavaScript","//","","/*","*/",false,true,true,true,false)
+  8: _spec(8,"TypeScript","//","","/*","*/",false,true,true,true,false)
+  9: _spec(9,"JSX","//","","/*","*/",false,true,true,true,false)
+  10: _spec(10,"Shell","#","","","",false,true,true,true,false)
+  11: _spec(11,"TOML","#","","","",false,true,true,false,false)
+  12: _spec(12,"JSON","","","","",false,true,false,false,false)
+  13: _spec(13,"YAML","#","","","",false,true,true,false,false)
+  14: _spec(14,"Markdown","","","<!--","-->",false,false,false,false,false)
+  15: _spec(15,"HTML","","","<!--","-->",false,true,true,false,false)
+  16: _spec(16,"CSS","","","/*","*/",false,true,true,false,false)
+  17: _spec(17,"SQL","--","","/*","*/",false,true,true,false,false)
+  18: _spec(18,"Makefile","#","","","",false,true,true,false,false)
+  19: _spec(19,"Dockerfile","#","","","",false,true,true,false,false)
+  20: _spec(20,"Java","//","","/*","*/",false,true,true,false,false)
+  21: _spec(21,"Kotlin","//","","/*","*/",true,true,true,false,false)
+  22: _spec(22,"Swift","//","","/*","*/",true,true,false,false,false)
+  23: _spec(23,"Ruby","#","","=begin","=end",false,true,true,false,false)
+  24: _spec(24,"Lua","--","","--[[","]]",false,true,true,false,false)
+  25: _spec(25,"Assembly",";","#","/*","*/",false,true,true,false,false)
+  26: _spec(26,"WAT",";;","","(;",";)",true,true,false,false,false)
+  27: _spec(27,"XML","","","<!--","-->",false,true,true,false,false)
+  28: _spec(28,"CSV","","","","",false,true,false,false,false)
+  _: _spec(29,"Plain Text","","","","",false,false,false,false,false)
+
+/// Detect a language id from a file path by exact filename or extension.
+detect_lang(file_path str) ?uint:
+ name=path.base(file_path)
+ if str.eq_ignore_ascii(name,"Makefile")||str.eq_ignore_ascii(name,"GNUmakefile"): return 18
+ if str.eq_ignore_ascii(name,"Dockerfile"): return 19
+ e=path.ext(name)
+ if e.len<=1||e.len>12: return none
+ lo byte[12]
+ for i in 1..e.len:
+  c=e[i]
+  lo[i-1]=if 'A'<=c<='Z': c+32 else: c
+ match lo[..e.len-1] as str:
+  "qq": 0
+  "rs": 1
+  "c"|"h": 2
+  "cc"|"cpp"|"cxx"|"hpp"|"hh"|"hxx": 3
+  "go": 4
+  "zig": 5
+  "py"|"pyi": 6
+  "js"|"mjs"|"cjs": 7
+  "ts"|"mts"|"cts"|"tsx": 8
+  "jsx": 9
+  "sh"|"bash"|"zsh": 10
+  "toml": 11
+  "json": 12
+  "yml"|"yaml": 13
+  "md"|"markdown": 14
+  "html"|"htm": 15
+  "css": 16
+  "sql": 17
+  "mk": 18
+  "java": 20
+  "kt"|"kts": 21
+  "swift": 22
+  "rb": 23
+  "lua": 24
+  "s"|"asm": 25
+  "wat": 26
+  "xml"|"svg": 27
+  "csv": 28
+  "txt": 29
+  _: none
+
+/// Check whether a language id matches a comma-separated --types filter.
+lang_allowed(id uint,types_csv str) bool:
+ if types_csv.len==0: return true
+ spec=lang_spec(id)
+ pos uint=0
+ while pos<=types_csv.len:
+  end=pos
+  while end<types_csv.len&&types_csv[end]!=',': end++
+  tok=str.trim(types_csv[pos..end])
+  if tok.len>0&&str.eq_ignore_ascii(tok,spec.name): return true
+  if end>=types_csv.len: break
+  pos=end+1
+ false
+
+test "detect languages by ext and filename":
+ assert((detect_lang("src/main.qq") ??999)==0)
+ assert((detect_lang("src/lib.RS") ??999)==1)
+ assert((detect_lang("dir/Makefile") ??999)==18)
+ assert((detect_lang("Dockerfile") ??999)==19)
+ assert((detect_lang("a/b/init.S") ??999)==25)
+ assert(detect_lang("README")==none)
+ assert(detect_lang(".gitignore")==none)
+
+test "lang_allowed filter":
+ assert(lang_allowed(0,""))
+ assert(lang_allowed(0,"rust, qq"))
+ assert(lang_allowed(1,"RUST,Python"))
+ assert(!lang_allowed(2,"rust,qq"))

@@ -41,7 +41,8 @@ test "local": assert(leaf(1)==3)
         assert p.returncode == status, (name, p)
         obj = json.loads(p.stdout)
         assert obj["failed"] == status and len(obj.get("cases", [])) == obj["total"], obj
-        assert all(Path(c["file"]).name == source for c in obj.get("cases", [])), obj
+        sources = {source} if isinstance(source, str) else set(source)
+        assert all(Path(c["file"]).name in sources for c in obj.get("cases", [])), obj
         return [c["name"] for c in obj.get("cases", [])]
 
     assert selected("helper.leaf") == ["same", "known", "callback"]
@@ -52,9 +53,22 @@ test "local": assert(leaf(1)==3)
     assert selected("missing", "-k", "no-match", status=1) == ["<affected>"]
 
     # No root tests. Follow the imported caller, leaving helper's unrelated failing test out.
-    (wd / "via.qq").write_text('import helper\nrelay() uint: helper.leaf(0)\ntest "imported": assert(relay()==1)\n')
+    (wd / "via.qq").write_text('import helper\nrelay() uint: helper.leaf(0)\n'
+                               'boot() uint: 7\nmut N=boot()\ntest "imported": assert(relay()==1)\n')
     app.write_text("import via\nmain() uint: via.relay()\n")
     assert selected("helper.leaf", source="via.qq") == ["imported"]
+    assert selected("via.boot", source="via.qq") == ["imported"]
+
+    # Static initializer dependencies retain that module's tests and every root test.
+    # An unresolved callback may affect startup too, without selecting unrelated imported tests.
+    with (wd / "via.qq").open("a") as via:
+        via.write('apply(f fn(uint) uint) uint: f(0)\nmut M=apply(helper.leaf)\n'
+                  'test "initializer": assert(N==7&&M==1)\n')
+    app.write_text('import via\nuntouched() uint: 9\ntest "root": assert(true)\n')
+    for name in ("via.boot", "helper.leaf"):
+        assert selected(name, source=("app.qq", "via.qq")) == ["root", "imported", "initializer"]
+    assert selected("untouched") == ["root"]
+    assert selected("via.boot", "-k", "initializer", source="via.qq") == ["initializer"]
 
     app.write_text("""import std/vec
 seed() uint: 7

@@ -1,0 +1,93 @@
+/// flexloc: Fast multi-language code, comment, and blank line counter.
+/// Zero `trust`, zero `uses mem`.
+
+import std/fs
+import std/io
+import std/json
+import std/path
+import std/str
+import std/vec
+
+const _HELP="flexloc 0.1.0\nFast multi-language code, comment, and blank line counter\n\nUsage: flexloc [options] [paths...]\n\nOptions:\n  -f, --files          Show per-file statistics\n  -j, --json           Emit structured JSON output\n  -c, --compact        Emit single-line summary\n  -H, --hidden         Include hidden files and directories\n      --no-ignore      Do not apply .gitignore rules\n  -s, --sort <KEY>     Sort by code|lines|comments|blanks|files|name [default: code]\n  -e, --exclude <PAT>  Comma-separated glob patterns to exclude\n  -t, --types <LIST>   Comma-separated language names to include\n  -h, --help           Show help\n  -V, --version        Show version\n"
+
+struct _Cli:
+ show_help,show_version,json_out,compact bool
+ cfg walk.Config
+ targets vec.Vec<str>
+
+_valid_sort(s str) bool:
+ s=="code"||s=="lines"||s=="comments"||s=="blanks"||s=="files"||s=="name"
+
+_parse_cli() _Cli!bad_cli uses io alloc:
+ c=_Cli{cfg=walk.Config{sort_key="code" max_bytes=walk.DEFAULT_MAX_BYTES} targets=vec.new<str>()}
+ n=args_len()
+ i uint=1
+ rest_pos=false
+ while i<n:
+  a=arg(i)
+  if rest_pos {c.targets.push(a);i++;continue}
+  if a=="--" {rest_pos=true;i++;continue}
+  if a=="-h"||a=="--help" {c.show_help=true;return c}
+  if a=="-V"||a=="--version" {c.show_version=true;return c}
+  if a=="-f"||a=="--files" {c.cfg.show_files=true;i++;continue}
+  if a=="-j"||a=="--json" {c.json_out=true;i++;continue}
+  if a=="-c"||a=="--compact" {c.compact=true;i++;continue}
+  if a=="-H"||a=="--hidden" {c.cfg.hidden=true;i++;continue}
+  if a=="--no-ignore" {c.cfg.no_ignore=true;i++;continue}
+  if a=="-s"||a=="--sort":
+   if i+1>=n {eputs("flexloc: --sort requires a value");fail bad_cli}
+   c.cfg.sort_key=arg(i+1);i+=2;continue
+  if str.starts_with(a,"--sort=") {c.cfg.sort_key=a[7..];i++;continue}
+  if a=="-e"||a=="--exclude":
+   if i+1>=n {eputs("flexloc: --exclude requires a value");fail bad_cli}
+   c.cfg.excludes=arg(i+1);i+=2;continue
+  if str.starts_with(a,"--exclude=") {c.cfg.excludes=a[10..];i++;continue}
+  if a=="-t"||a=="--types":
+   if i+1>=n {eputs("flexloc: --types requires a value");fail bad_cli}
+   c.cfg.types=arg(i+1);i+=2;continue
+  if str.starts_with(a,"--types=") {c.cfg.types=a[8..];i++;continue}
+  if a.len>1&&a[0]=='-' {eputs(f"flexloc: unknown option `{a}` (run with --help)");fail bad_cli}
+  c.targets.push(a);i++
+ if !_valid_sort(c.cfg.sort_key):
+  eputs(f"flexloc: invalid --sort value `{c.cfg.sort_key}`")
+  fail bad_cli
+ if c.targets.len==0: c.targets.push(".")
+ c
+
+main() int uses io alloc:
+ c=_parse_cli() !bad_cli: return 2
+ if c.show_help {io.print(_HELP);return 0}
+ if c.show_version {io.println("flexloc 0.1.0");return 0}
+ rep=walk.scan_targets(c.targets.as_slice(),&c.cfg)
+ out=if c.json_out: format.format_json(&rep,c.cfg.show_files) elif c.compact: format.format_compact(&rep) else: format.format_table(&rep,c.cfg.show_files)
+ io.print(out.as_str())
+ 0
+
+test "end-to-end scan with gitignore, types, exclude, and json":
+ root=fs.temp_dir_new("flexloc_e2e")?
+ sub=path.join(root.as_str(),"src")
+ gen=path.join(root.as_str(),"build")
+ fs.mkdir_all(sub.as_str())?
+ fs.mkdir_all(gen.as_str())?
+ gi=path.join(root.as_str(),".gitignore")
+ fs.write_all(gi.as_str(),"build/\n*.skip.qq\n")?
+ f1=path.join(sub.as_str(),"app.qq")
+ fs.write_all(f1.as_str(),"// hello\nmain():\n puts(\"hi\")\n\n")?
+ f2=path.join(sub.as_str(),"skip.skip.qq")
+ fs.write_all(f2.as_str(),"x = 1\n")?
+ f3=path.join(gen.as_str(),"out.c")
+ fs.write_all(f3.as_str(),"int main() { return 0; }\n")?
+ f4=path.join(sub.as_str(),"lib.rs")
+ fs.write_all(f4.as_str(),"/* comment */\npub fn x() {}\n")?
+ cfg=walk.Config{show_files=true sort_key="code" max_bytes=walk.DEFAULT_MAX_BYTES}
+ t=[root.as_str()]
+ rep=walk.scan_targets(t[..],&cfg)
+ assert(rep.total_files==2&&rep.total_code==3&&rep.total_comments==2&&rep.total_blanks==1)
+ js=format.format_json(&rep,true)
+ assert(json.validate(js.as_str()))
+ langs=json.obj_get(js.as_str(),"languages") else trap()
+ assert((json.arr_len(langs) ??0)==2)
+ cfg_all=walk.Config{no_ignore=true sort_key="name" excludes="*.rs" max_bytes=walk.DEFAULT_MAX_BYTES}
+ rep_all=walk.scan_targets(t[..],&cfg_all)
+ assert(rep_all.total_files==3)
+ _=fs.remove_all(root.as_str())

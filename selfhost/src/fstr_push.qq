@@ -1,6 +1,6 @@
 /// Zero-alloc `buf.push(f"...")` append-fusion emitters for AArch64, x86-64, WASM32, and interpreter.
 
-import tys.*
+import tys.*; import a64_opt16
 
 fstr_est(ctx *ast.Ctx, fex ast.Expr) uint:
  est = 0
@@ -32,7 +32,7 @@ emit_a64(g *a64_gen.AGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
   base = g.sm.ctx.exprs[ex.a].a
   if g.sm.is_ptr(g.sm.einfo[base].ty): a64_expr.emit_val(g, base, 0) else: a64_expr.emit_addr(g, base)
  a64_gen.st64_fp(g, 0, recv_s)
- if ei.r4 == 2:
+ if ei.r4 == 2 && !a64_opt16.can_fstr_ro_downgrade(g.sm, arg_eid, bsid):
   tmp_s = a64_gen.alloc_tmp(g, 24, 8)
   a64_call.emit_fstr(g, fex, fei, tmp_s)
   a64_gen.ld64_fp(g, 0, recv_s); a64_gen.fp_addr(g, 1, tmp_s); bi1 = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, bi1, ei.r2, 0, false)
@@ -79,7 +79,9 @@ emit_a64(g *a64_gen.AGen, ex ast.Expr, ei, ci ExprInfo) uses alloc mem:
  for i..fex.c:
   pfid = g.sm.tids[fei.ord_s + i]; pe = g.sm.ctx.ids[fex.a + i]
   if pe == ast.NO:
-   ls = g.sm.ctx.strs[fex.b + i]; stmp = a64_gen.alloc_tmp(g, 16, 8); ro = a64_gen.intern_ro(g, ls)
+   ls = g.sm.ctx.strs[fex.b + i]
+   if a64_opt16.try_emit_fstr_lit_fast(g, ls, bsid, pfid, tgt_s): continue
+   stmp = a64_gen.alloc_tmp(g, 16, 8); ro = a64_gen.intern_ro(g, ls)
    a64_gen.fp_addr(g, 1, stmp); a64_rt.emit_ro_addr(&g.a, 2, ro); g.a.mov_imm64(3, ls.len)
    g.a.str_uoff(2, 1, 8, 0); g.a.str_uoff(3, 1, 8, 8)
   else:

@@ -1,0 +1,318 @@
+/// A two-dimensional N-body gravity lab with fixed-step leapfrog integration.
+/// Drag to attract bodies. Toggle repel, trails and three deterministic presets.
+/// Space pauses, N steps, R resets, T toggles trails and A changes the force.
+
+import std/web
+import std/gfx
+import std/math
+
+const WIDTH word = 840
+const HEIGHT word = 520
+const COUNT uint = 96
+const G = 2400.0
+const SOFT = 144.0
+const DT = 0.008333333333333333
+const BG word = 0xff1e1008
+
+struct Body:
+ x,y,vx,vy,ax,ay,m f64
+ hx,hy f64[8]
+
+struct Sim:
+ bodies Body[96]
+ ticks,head uint
+ time,energy0 f64
+ pointer,repel bool
+ px,py f64
+
+struct Lab:
+ cv web.El
+ ctx web.Ctx2d
+ preset uint
+ last,acc,px,py f64
+ paused,down,repel,trails,gpu bool
+
+mut _sim Sim
+mut _lab Lab
+
+_sim_name(p uint) str:
+ if p==0: "Accretion disc" elif p==1: "Cluster encounter" else: "Cold collapse"
+
+_forces(s *Sim, pointer bool = false, px f64 = 0, py f64 = 0, repel bool = false):
+ s.pointer=pointer; s.px=px; s.py=py; s.repel=repel
+ for i..COUNT:
+  s.bodies[i].ax=0
+  s.bodies[i].ay=0
+ for i..COUNT:
+  x=s.bodies[i].x; y=s.bodies[i].y; mi=s.bodies[i].m
+  for j in i+1..COUNT:
+   dx=s.bodies[j].x-x; dy=s.bodies[j].y-y
+   r2=dx*dx+dy*dy+SOFT
+   f=G/(r2*math.sqrt(r2))
+   s.bodies[i].ax+=dx*f*s.bodies[j].m
+   s.bodies[i].ay+=dy*f*s.bodies[j].m
+   s.bodies[j].ax-=dx*f*mi
+   s.bodies[j].ay-=dy*f*mi
+  if pointer:
+   dx=px-x; dy=py-y; r2=dx*dx+dy*dy+900.0
+   f=(if repel: -1.0 else: 1.0)*G*90.0/(r2*math.sqrt(r2))
+   s.bodies[i].ax+=dx*f
+   s.bodies[i].ay+=dy*f
+
+_energy(s const *Sim) f64:
+ e=0.0
+ for i..COUNT:
+  b=s.bodies[i]
+  e+=0.5*b.m*(b.vx*b.vx+b.vy*b.vy)
+  for j in i+1..COUNT:
+   dx=s.bodies[j].x-b.x; dy=s.bodies[j].y-b.y
+   e-=G*b.m*s.bodies[j].m/math.sqrt(dx*dx+dy*dy+SOFT)
+ e
+
+_momentum(s const *Sim) (f64,f64):
+ x=0.0; y=0.0
+ for b in s.bodies { x+=b.m*b.vx; y+=b.m*b.vy }
+ (x,y)
+
+_reset(s *Sim, preset uint):
+ *s=Sim{}
+ for i..COUNT:
+  group=if i<COUNT/2: 0 else: 1
+  k=if preset==1: i%(COUNT/2) else: i
+  phase=(k as f64)*2.399963229728653
+  r=32.0+math.sqrt(k as f64)*19.0
+  cx=if preset==1: 245.0+(group as f64)*350.0 else: 420.0
+  cy=260.0
+  if preset==1: r*=0.54
+  b=Body{x=cx+math.cos(phase)*r y=cy+math.sin(phase)*r m=0.45}
+  if k==0:
+   b.x=cx; b.y=cy; b.m=if preset==1: 100.0 else: 180.0
+  elif preset!=2:
+   star=if preset==1: 100.0 else: 180.0
+   v=math.sqrt(G*star*r*r/((r*r+SOFT)*math.sqrt(r*r+SOFT)))
+   b.vx=-math.sin(phase)*v
+   b.vy=math.cos(phase)*v
+  if preset==1:
+   b.vx+=if group==0: 14.0 else: -14.0
+   b.vy+=if group==0: -5.0 else: 5.0
+  for j..8 { b.hx[j]=b.x; b.hy[j]=b.y }
+  s.bodies[i]=b
+ // Remove centre-of-mass drift without changing relative velocities.
+ mx,my=_momentum(s); mass=0.0
+ for b in s.bodies: mass+=b.m
+ for i..COUNT { s.bodies[i].vx-=mx/mass; s.bodies[i].vy-=my/mass }
+ _forces(s)
+ s.energy0=_energy(s)
+
+_tick(s *Sim, pointer bool = false, px f64 = 0, py f64 = 0, repel bool = false):
+ // The previous second kick is reusable until the external force changes.
+ if s.pointer!=pointer||(pointer&&(s.px!=px||s.py!=py||s.repel!=repel)):
+  _forces(s,pointer,px,py,repel)
+ for i..COUNT:
+  s.bodies[i].vx+=s.bodies[i].ax*(DT*0.5)
+  s.bodies[i].vy+=s.bodies[i].ay*(DT*0.5)
+  s.bodies[i].x+=s.bodies[i].vx*DT
+  s.bodies[i].y+=s.bodies[i].vy*DT
+ _forces(s,pointer,px,py,repel)
+ for i..COUNT:
+  s.bodies[i].vx+=s.bodies[i].ax*(DT*0.5)
+  s.bodies[i].vy+=s.bodies[i].ay*(DT*0.5)
+ s.ticks++
+ s.time+=DT
+ if s.ticks%8==0:
+  s.head=(s.head+1)%8
+  for i..COUNT { s.bodies[i].hx[s.head]=s.bodies[i].x; s.bodies[i].hy[s.head]=s.bodies[i].y }
+
+_colour(i uint, alpha byte = 255) word:
+ if i==0||(_lab.preset==1&&i==COUNT/2): gfx.rgba(255,204,121,alpha)
+ elif i%3==0: gfx.rgba(133,211,255,alpha)
+ elif i%3==1: gfx.rgba(92,230,186,alpha)
+ else: gfx.rgba(150,159,245,alpha)
+
+_scene(dl *gfx.DrawList) uses alloc state:
+ dl.rect(0,0,WIDTH as f32,HEIGHT as f32,BG)
+ for x..15: dl.rect((x*60) as f32,0,1,HEIGHT as f32,gfx.rgba(45,72,99,48))
+ for y..9: dl.rect(0,(y*60+20) as f32,WIDTH as f32,1,gfx.rgba(45,72,99,48))
+ dl.push_clip(1,1,(WIDTH-2) as f32,(HEIGHT-2) as f32)
+ for i..COUNT:
+  b=_sim.bodies[i]
+  if _lab.trails:
+   for k..8:
+    j=(_sim.head+k+1)%8
+    c=_colour(i,(24+k*18) as byte)
+    dl.rrect((b.hx[j]-1) as f32,(b.hy[j]-1) as f32,2,2,1,c,0)
+  r=if b.m>2: 5.5 else: 2.2
+  if b.m>2: dl.shadow((b.x-12) as f32,(b.y-12) as f32,24,24,12,12,gfx.rgba(255,185,75,65))
+  dl.rrect((b.x-r) as f32,(b.y-r) as f32,(r*2) as f32,(r*2) as f32,r as f32,_colour(i),0)
+ if _lab.down:
+  c=if _lab.repel: gfx.rgba(255,119,135,190) else: gfx.rgba(109,232,192,190)
+  dl.rrect((_lab.px-15) as f32,(_lab.py-15) as f32,30,30,15,gfx.rgba(0,0,0,0),c,1)
+  dl.rect((_lab.px-5) as f32,_lab.py as f32,10,1,c)
+  if !_lab.repel: dl.rect(_lab.px as f32,(_lab.py-5) as f32,1,10,c)
+ dl.pop_clip()
+ dl.rrect(17,16,244,25,5,gfx.rgba(8,16,30,225),gfx.rgba(60,92,119,150),1)
+ dl.text(29,25,"ORBIT LAB / SOFTENED GRAVITY",gfx.rgba(173,223,215,255),1)
+ dl.text(18,(HEIGHT-22) as f32,_sim_name(_lab.preset),gfx.rgba(148,177,199,255),1)
+
+_publish() uses io alloc state:
+ status=web.by_id("orbit-status")
+ mode=if _lab.gpu: "WebGPU" else: "Canvas2D software rasteriser"
+ state=if _lab.paused: "paused" else: "running"
+ force=if _lab.repel: "repel" else: "attract"
+ drift=(_energy(&_sim)-_sim.energy0)/math.abs(_sim.energy0)*1000000.0
+ web.set_text(status,f"{mode} | {COUNT} bodies | {_sim.ticks} steps | {state} | drag to {force}\nEnergy drift {(drift as int)} ppm, external pointer forces can change it")
+ web.set_attr(status,"data-ticks",f"{_sim.ticks}")
+ web.set_attr(status,"data-paused",if _lab.paused: "1" else: "0")
+ web.set_attr(status,"data-preset",f"{_lab.preset}")
+ web.set_attr(status,"data-force",force)
+ web.set_attr(status,"data-trails",if _lab.trails: "1" else: "0")
+ web.set_attr(status,"data-down",if _lab.down: "1" else: "0")
+ web.set_attr(status,"data-drift",f"{drift as int}")
+ web.set_attr(status,"data-body-x",f"{(_sim.bodies[1].x*1000.0) as int}")
+ web.set_attr(status,"data-backend",if _lab.gpu: "webgpu" else: "canvas2d")
+ web.set_text(web.by_id("pause"),if _lab.paused: "Resume" else: "Pause")
+ web.set_text(web.by_id("trails"),if _lab.trails: "Trails on" else: "Trails off")
+ web.set_text(web.by_id("force"),if _lab.repel: "Repel" else: "Attract")
+
+_present() uses io alloc state:
+ dl=gfx.draw_list_new(1200)
+ _scene(&dl)
+ if _lab.gpu:
+  if web.gpu_present(_lab.cv,dl.as_rects(),WIDTH,HEIGHT,BG):
+   _publish()
+   return
+  // A canvas owns one context type. Replace it before creating the fallback.
+  web.remove(_lab.cv)
+  _lab.cv=_canvas(web.by_id("orbit-stage"))
+  _lab.ctx=web.canvas_ctx(_lab.cv,WIDTH,HEIGHT)
+  web.on_pointer(_lab.cv,on_pointer)
+  web.on_keydown(_lab.cv,on_key)
+  _lab.gpu=false
+ fb=gfx.fb_new(WIDTH,HEIGHT)
+ fb.clear(BG)
+ fb.rasterize(&dl)
+ web.blit(_lab.ctx,&fb)
+ _publish()
+
+on_frame(ts f64) uses io alloc state:
+ if !math.is_finite(ts)||ts<0||(_lab.last>=0&&ts<_lab.last):
+  web.request_frame(on_frame)
+  return
+ if _lab.last>=0&&!_lab.paused:
+  elapsed=(ts-_lab.last)/1000.0
+  elapsed max= 0.0
+  elapsed min= 0.1
+  _lab.acc+=elapsed
+  while _lab.acc>=DT:
+   _tick(&_sim,_lab.down,_lab.px,_lab.py,_lab.repel)
+   _lab.acc-=DT
+ _lab.last=ts
+ _present()
+ web.request_frame(on_frame)
+
+on_pointer(kind word,x,y f64) uses io alloc state:
+ _lab.px=x; _lab.py=y
+ if kind==web.PTR_DOWN: _lab.down=true
+ elif kind==web.PTR_UP: _lab.down=false
+ if _lab.paused: _present()
+
+release_pointer(kind word,x,y f64) uses io alloc state:
+ if kind==web.PTR_UP&&_lab.down:
+  _lab.down=false
+  if _lab.paused: _present()
+
+pause() uses io alloc state:
+ _lab.paused=!_lab.paused
+ _lab.acc=0; _lab.last=-1
+ _present()
+
+step() uses io alloc state:
+ _lab.paused=true
+ _lab.acc=0
+ _tick(&_sim,_lab.down,_lab.px,_lab.py,_lab.repel)
+ _present()
+
+reset() uses io alloc state:
+ _reset(&_sim,_lab.preset)
+ _lab.acc=0; _lab.last=-1; _lab.down=false
+ _present()
+
+trails() uses io alloc state:
+ _lab.trails=!_lab.trails
+ _present()
+
+force() uses io alloc state:
+ _lab.repel=!_lab.repel
+ _present()
+
+preset() uses io alloc state:
+ _lab.preset=(_lab.preset+1)%3
+ reset()
+
+on_key(key word) uses io alloc state:
+ if key==32: pause()
+ elif key==78||key==110: step()
+ elif key==82||key==114: reset()
+ elif key==84||key==116: trails()
+ elif key==65||key==97: force()
+ elif key==49||key==50||key==51:
+  _lab.preset=(key-49) as uint
+  reset()
+
+_canvas(parent web.El) web.El uses io:
+ cv=web.node(parent,"canvas","particle-field")
+ web.set_attr(cv,"tabindex","0")
+ web.set_attr(cv,"aria-label","Interactive gravity simulation. Space pauses, N steps, R resets.")
+ web.set_style(cv,"width","840px")
+ web.set_style(cv,"height","520px")
+ web.set_style(cv,"touch-action","none")
+ cv
+
+main() uses io alloc state:
+ web.set_style(web.body(),"padding","28px 0")
+ web.set_style(web.body(),"min-height","100vh")
+ root=web.node(web.body(),"main")
+ web.set_style(root,"max-width","840px")
+ web.set_style(root,"margin","0 auto")
+ web.set_style(root,"font-family","system-ui,sans-serif")
+ _=web.node(root,"h1",label="Orbit Lab")
+ _=web.node(root,"p",label="96 bodies. Pairwise gravity. Drag the field to disturb the orbits.")
+ bar=web.node(root,"div","orbit-toolbar")
+ web.set_style(bar,"display","flex")
+ web.set_style(bar,"gap","8px")
+ web.set_style(bar,"margin-bottom","14px")
+ for b in [web.button(bar,"pause","Pause",pause),web.button(bar,"step","Step",step),web.button(bar,"reset","Reset",reset),web.button(bar,"preset","Next preset",preset),web.button(bar,"trails","Trails on",trails),web.button(bar,"force","Attract",force)]:
+  web.set_style(b,"padding","9px 14px")
+ stage=web.node(root,"div","orbit-stage")
+ _lab=Lab{cv=_canvas(stage) trails=true last=-1}
+ _lab.gpu=web.gpu_init(_lab.cv,WIDTH,HEIGHT)
+ if !_lab.gpu: _lab.ctx=web.canvas_ctx(_lab.cv,WIDTH,HEIGHT)
+ _=web.node(root,"pre","orbit-status")
+ _=web.node(root,"p",label="Space pause · N single step · R reset · 1/2/3 presets · T trails · A attract/repel")
+ _=web.node(root,"p",label="A fixed 1/120 s leapfrog step and softened gravity keep close encounters finite. Without pointer forces, energy drift measures integration error.")
+ _reset(&_sim,0)
+ web.on_pointer(_lab.cv,on_pointer)
+ web.on_pointer(web.body(),release_pointer)
+ web.on_keydown(_lab.cv,on_key)
+ _present()
+ web.request_frame(on_frame)
+ web.log("ORBIT_LAB_READY")
+
+test "leapfrog keeps isolated momentum and converges to the same reset state":
+ s=Sim{}
+ _reset(&s,0)
+ initial=s.bodies[1].x
+ for _..24: _tick(&s)
+ mx,my=_momentum(&s)
+ assert(math.abs(mx)<0.000001&&math.abs(my)<0.000001)
+ assert(math.abs((_energy(&s)-s.energy0)/s.energy0)<0.0001)
+ assert(s.ticks==24&&s.bodies[1].x!=initial)
+ _reset(&s,0)
+ assert(s.ticks==0&&s.bodies[1].x==initial)
+
+test "alternate presets stay finite after a fixed step":
+ s=Sim{}
+ for p in [1,2]:
+  _reset(&s,p)
+  for _..4: _tick(&s)
+  for b in s.bodies: assert(math.is_finite(b.x)&&math.is_finite(b.y)&&math.is_finite(b.vx)&&math.is_finite(b.vy))

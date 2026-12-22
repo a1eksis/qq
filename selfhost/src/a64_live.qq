@@ -100,10 +100,14 @@ _scan_e(g *AGen, sc *_Scan, id, depth uint) uses alloc mem:
  if k == EK_BINARY:
   op = trust { g.sm.ctx.exprs.ptr[id].a }; eb = trust { g.sm.ctx.exprs.ptr[id].b }; ec = trust { g.sm.ctx.exprs.ptr[id].c }
   if (op == BO_EQ || op == BO_NE) && g.sm.is_str_like(trust { g.sm.einfo.ptr[eb].ty }):
+   if a64_opt.const_u64(g.sm, id).ok: return
    if !a64_opt5.is_short_str_eq(g.sm, op, eb, ec) { sc.not_leaf = true; _call_pt(g, sc) }
    if !_scan_sp(g, sc, eb, depth): _scan_e(g, sc, eb, depth)
    if !_scan_sp(g, sc, ec, depth): _scan_e(g, sc, ec, depth)
    return
+  if op == BO_LAND || op == BO_LOR:
+   ca = a64_opt.const_u64(g.sm, eb)
+   if ca.ok && ((op == BO_LAND && ca.v == 0) || (op == BO_LOR && ca.v != 0)): return
   if depth > 0 { if op == BO_LAND || op == BO_LOR { xl = a64_opt7.scan_char_mask(g, id); if xl != NO { _touch(g, sc, xl, _w_of(depth)); return } } else { ht = if is_cmp(op): g.sm.unify(trust { g.sm.einfo.ptr[eb].ty }, trust { g.sm.einfo.ptr[ec].ty }) else: ty0; a64_peep.scan_hoist_op(g, op, ec, ht); if g.sm.is_float(ht): a64_peep.scan_hoist_op(g, op, eb, ht) } }
   _scan_e(g, sc, eb, depth); _scan_e(g, sc, ec, depth); return
  ex = g.sm.ctx.exprs[id]; ei = g.sm.einfo[id]; w = _w_of(depth)
@@ -112,7 +116,9 @@ _scan_e(g *AGen, sc *_Scan, id, depth uint) uses alloc mem:
   elif g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, sc, ex.a)
   if ex.flag || !_scan_sp(g, sc, ex.a, depth): _scan_e(g, sc, ex.a, depth)
   _scan_e(g, sc, ex.b, depth); if ex.flag { _big_call(g, sc, ty0) }; if sc.has_cl && drop_plan.pending_cf(g.sm, ex.a) != NO { _call_pt(g, sc) }
- elif k == EK_COALESCE { _scan_e(g, sc, ex.a, depth); _big_call(g, sc, ty0); _scan_e(g, sc, ex.b, depth); _big_call(g, sc, ty0) }
+ elif k == EK_COALESCE:
+  if g.sm.is_opt(g.sm.einfo[ex.a].ty) && g.sm.unwrap_opt(g.sm.einfo[ex.a].ty) == ty0 && a64_scan.can_inline_idx_byte(g.sm, g.cur_fn, ex.a) { _scan_idx_byte(g, sc, ex.a, depth); _scan_e(g, sc, ex.b, depth) }
+  else { _scan_e(g, sc, ex.a, depth); _big_call(g, sc, ty0); _scan_e(g, sc, ex.b, depth); _big_call(g, sc, ty0) }
  elif k == EK_CHAINED { if ex.b > 0 && g.sm.is_str_like(g.sm.einfo[g.sm.ctx.ids[ex.a]].ty) { sc.not_leaf = true; _call_pt(g, sc) }; for i..ex.b: _scan_e(g, sc, g.sm.ctx.ids[ex.a + i], depth) }
  elif k == EK_IN:
   is_sl = g.sm.is_str_like(g.sm.einfo[ex.a].ty)
@@ -171,7 +177,9 @@ _scan_e(g *AGen, sc *_Scan, id, depth uint) uses alloc mem:
             BI_REALLOC, BI_ALIGN_UP, BI_SYS_RANDOM, BI_SHA256_BLOCK, BI_TH_SPAWN, BI_CV_WAIT, BI_FD_NB, BI_TCP_LISTEN, BI_TCP_CONN):
      sc.needs_fp = true
     arithmetic = BI_CRC32_U8 <= bid <= BI_BSWAP64 || bid == BI_UMULH
-    is_bi = arithmetic || BI_AT_LOAD <= bid <= BI_AT_CAS || (bid == BI_LOAD && is_scalar(g.sm, ty0)) || (bid == BI_STORE && ex.ival == 2 && is_scalar(g.sm, g.sm.tys[g.sm.einfo[g.sm.ctx.cargs[ex.d].val].ty].a))
+    b_st_sp = bid == BI_STORE && a64_opt15.is_bi_store_sp(g.sm, ex)
+    is_bi = arithmetic || BI_AT_LOAD <= bid <= BI_AT_CAS || (bid == BI_LOAD && is_scalar(g.sm, ty0)) || (bid == BI_STORE && ex.ival == 2 && is_scalar(g.sm, g.sm.tys[g.sm.einfo[g.sm.ctx.cargs[ex.d].val].ty].a)) || b_st_sp
+    if b_st_sp: inl_r = true
     if !is_bi { if bid == BI_MEMCPY && ex.ival == 3 { mc = a64_opt.const_u64(g.sm, g.sm.ctx.cargs[ex.d + 2].val); is_bi = mc.ok && mc.v <= 32 } elif bid == BI_MEMZERO && ex.ival == 2 { zc = a64_opt.const_u64(g.sm, g.sm.ctx.cargs[ex.d + 1].val); is_bi = zc.ok && zc.v <= 128 } }
     is_ro_bi = arithmetic || (bid in BI_CAST, BI_LOAD, BI_ALIGN_UP, BI_ASSERT, BI_TRAP)
    inl_f = false; inl_v = false; inl_t = false
@@ -257,10 +265,17 @@ _may_u4(sm *Sema, st Stmt) bool:
  true
 
 _scan_ret_e(g *AGen, sc *_Scan, eid, depth uint):
- if sc.track && !sc.has_cl && g.cur_fn != NO && a64_opt5.can_ret_struct(g.sm, g.cur_fn, eid):
-  ex = g.sm.ctx.exprs[eid]
-  for fi..ex.c: _scan_e(g, sc, g.sm.ctx.lfields[ex.b + fi].val, depth)
-  return
+ if sc.track && !sc.has_cl && g.cur_fn != NO:
+  if a64_opt5.can_ret_struct(g.sm, g.cur_fn, eid):
+   ex = g.sm.ctx.exprs[eid]
+   for fi..ex.c { ve = g.sm.ctx.lfields[ex.b + fi].val; if !_scan_sp(g, sc, ve, depth): _scan_e(g, sc, ve, depth) }
+   return
+  if a64_opt15.can_ret_slice(g.sm, g.cur_fn, eid):
+   ex = g.sm.ctx.exprs[eid]
+   if !_scan_sp(g, sc, ex.a, depth): _scan_e(g, sc, ex.a, depth)
+   if ex.b != NO: _scan_e(g, sc, ex.b, depth)
+   if ex.c != NO: _scan_e(g, sc, ex.c, depth)
+   return
  _scan_ro(g, sc, eid, depth, true)
 
 _is_fast_cont(sm *Sema, id uint) bool:
@@ -347,7 +362,7 @@ _scan_stmts(g *AGen, sc *_Scan, s, n, depth uint, tail bool=false):
   elif k == SK_WHILE:
    if !st.flag && st.c == 2: sc.keep_esp5 = true
    sc.pt++; lp_s = sc.pt; olc = sc.loop_cl; owc = sc.cl_depth
-   _scan_e(g, sc, st.a, depth + 1)
+   _scan_if_cond(g, sc, st.a, depth + 1, st.flag)
    if st.flag { _big_call(g, sc, si.var_ty); _rec(g, sc, si.var_id, si.var_ty, wi); _drop_push(g, sc, si.var_id) }
    if !g.release { for q..st.f: _scan_e(g, sc, g.sm.ctx.ids[st.e + q], depth + 1) }
    sc.loop_cl = sc.cl_depth; _scan_stmts(g, sc, st.b, st.c, depth + 1); sc.loop_cl = olc
@@ -387,14 +402,15 @@ _scan_stmts(g *AGen, sc *_Scan, s, n, depth uint, tail bool=false):
   elif k == SK_DEFER { sc.has_cl = true; sc.not_leaf = true; sc.cl_depth++; _wr_pt(g, sc, 0); sv = sc.in_defer; sc.in_defer = true; _scan_stmts(g, sc, st.a, st.b, depth); sc.in_defer = sv; _wr_pt(g, sc, 0) }
  if sc.cl_depth > base_cl { sc.pt++; _call_pt(g, sc); sc.cl_depth = base_cl }
 
+_scan_idx_byte(g *AGen, sc *_Scan, cond, depth uint):
+ a0 = g.sm.call_arg(cond,0); a1 = g.sm.call_arg(cond,1); a0e = g.sm.ctx.exprs[a0]
+ if a0e.kind == EK_SLICE { if !_scan_sp(g, sc, a0e.a, depth): _scan_e(g, sc, a0e.a, depth); _scan_e(g, sc, a0e.b, depth) } elif !_scan_sp(g, sc, a0, depth) { _scan_e(g, sc, a0, depth) }
+ _scan_e(g, sc, a1, depth)
+ if depth > 0 { cc = a64_opt.const_u64(g.sm, a1); a64_scan.hoist_byte(g, if cc.ok: cc.v & 255 else: 0) }
+
 _scan_if_cond(g *AGen, sc *_Scan, cond, depth uint, has_bind bool):
  if has_bind && sc.has_ptr && g.sm.is_opt(g.sm.einfo[cond].ty) && g.sm.ctx.exprs[cond].kind == EK_IDENT && g.sm.einfo[cond].rk == RK_LOCAL && is_ptr_param(g, g.sm.einfo[cond].r1) { _touch(g, sc, g.sp_ptr[g.sm.einfo[cond].r1], _w_of(depth)); return }
- if has_bind && a64_scan.can_inline_idx_byte(g.sm, g.cur_fn, cond):
-  a0 = g.sm.call_arg(cond,0); a1 = g.sm.call_arg(cond,1); a0e = g.sm.ctx.exprs[a0]
-  if a0e.kind == EK_SLICE { if !_scan_sp(g, sc, a0e.a, depth): _scan_e(g, sc, a0e.a, depth); _scan_e(g, sc, a0e.b, depth) } elif !_scan_sp(g, sc, a0, depth) { _scan_e(g, sc, a0, depth) }
-  _scan_e(g, sc, a1, depth)
-  if depth > 0 { cc = a64_opt.const_u64(g.sm, a1); a64_scan.hoist_byte(g, if cc.ok: cc.v & 255 else: 0) }
-  return
+ if has_bind && a64_scan.can_inline_idx_byte(g.sm, g.cur_fn, cond) { _scan_idx_byte(g, sc, cond, depth); return }
  _scan_e(g, sc, cond, depth)
 
 _scan_if(g *AGen, sc *_Scan, id, depth uint, tail bool=false):

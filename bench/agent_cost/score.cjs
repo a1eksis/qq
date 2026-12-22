@@ -5,22 +5,41 @@ const assert = require('node:assert/strict')
 const tokenizer = process.env.QQ_TIKTOKEN_PATH
 const { getEncoding } = require(tokenizer ? path.resolve(tokenizer) : 'js-tiktoken')
 const texts = xs => Array.isArray(xs) && xs.every(s => typeof s === 'string')
+const nonblank = s => typeof s === 'string' && s.trim().length > 0
+const fields = new Set(['run', 'task', 'result', 'attempts', 'inputs', 'acceptance', 'retry_budget'])
 
 function score(rows) {
+  if (!Array.isArray(rows) || !rows.length) throw new Error('No trials to score')
   const seen = new Set()
   const runs = new Map()
+  const tasks = new Map()
   const missingInputs = new Set()
-  for (const [i, { run, task, result, attempts, inputs }] of rows.entries()) {
+  for (const [i, row] of rows.entries()) {
+    if (!row || Array.isArray(row) || typeof row !== 'object' || Object.keys(row).some(k => !fields.has(k))) {
+      throw new Error('Invalid trial on line ' + (i + 1))
+    }
+    const { run, task, result, attempts, inputs, acceptance, retry_budget } = row
     const key = JSON.stringify([run, task])
-    const valid = [run, task].every(s => typeof s === 'string' && s.trim()) &&
+    const valid = [run, task].every(nonblank) &&
       ['pass', 'fail', 'unsupported'].includes(result) &&
       texts(attempts) && (inputs === undefined || texts(inputs) && inputs.length === attempts.length) &&
-      (result !== 'pass' || attempts.length > 0) &&
-      (result !== 'unsupported' || attempts.length === 0)
+      (result === 'unsupported' ? attempts.length === 0 : attempts.length > 0 && attempts.every(nonblank)) &&
+      (acceptance === undefined || nonblank(acceptance)) &&
+      (retry_budget === undefined || Number.isSafeInteger(retry_budget) && retry_budget >= 0 &&
+        attempts.length - 1 <= retry_budget)
     if (!valid || seen.has(key)) throw new Error('Invalid or duplicate trial on line ' + (i + 1))
     seen.add(key)
-    if (!runs.has(run)) runs.set(run, { run, tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0 })
+    if (tasks.has(task)) {
+      const prior = tasks.get(task)
+      if (prior.acceptance !== acceptance || prior.retry_budget !== retry_budget) {
+        throw new Error('Inconsistent acceptance or retry_budget for task ' + JSON.stringify(task))
+      }
+    } else tasks.set(task, { acceptance, retry_budget })
+    if (!runs.has(run)) runs.set(run, { run, tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0,
+      metadata_checked: { acceptance: true, retry_budget: true } })
     const group = runs.get(run)
+    group.metadata_checked.acceptance &&= acceptance !== undefined
+    group.metadata_checked.retry_budget &&= retry_budget !== undefined
     if (result === 'unsupported') {
       group.unsupported++
       continue
@@ -34,6 +53,7 @@ function score(rows) {
     }
   }
   for (const group of runs.values()) {
+    if (group.tasks + group.unsupported !== tasks.size) throw new Error('Mismatched task IDs for run ' + JSON.stringify(group.run))
     group.first_pass_rate = group.tasks ? group.first_pass / group.tasks : null
   }
   for (const name of ['cl100k_base', 'o200k_base']) {
@@ -66,11 +86,14 @@ function score(rows) {
 if (process.argv[2] === '--test') {
   const row = { run: 'qq', task: 'one', result: 'pass', attempts: ['x'] }
   const retry = { ...row, task: 'two', result: 'fail', attempts: ['x', 'y'], inputs: ['x', 'x y'] }
-  const [a, b, c, d] = score([row, { ...row, task: 'two', attempts: ['x', 'y'] },
-    { ...row, task: 'three', result: 'fail', attempts: ['x', 'y', 'x y'] }, { ...row, run: 'other', result: 'fail' },
-    { ...row, task: 'four', result: 'unsupported', attempts: [] },
-    { ...row, run: 'unavailable', result: 'unsupported', attempts: [] },
-    { ...retry, run: 'other' }, { ...row, run: 'logged', inputs: ['x'] }, { ...retry, run: 'logged' }])
+  const unsupported = task => ({ ...row, task, result: 'unsupported', attempts: [] })
+  const qq = [row, { ...row, task: 'two', attempts: ['x', 'y'] },
+    { ...row, task: 'three', result: 'fail', attempts: ['x', 'y', 'x y'] }, unsupported('four')]
+  const other = [{ ...row, result: 'fail' }, retry, unsupported('three'), unsupported('four')]
+  const logged = [{ ...row, inputs: ['x'] }, retry, unsupported('three'), unsupported('four')]
+  const [a, b, c, d] = score([...qq, ...other.map(r => ({ ...r, run: 'other' })),
+    ...qq.map(r => ({ ...unsupported(r.task), run: 'unavailable' })),
+    ...logged.map(r => ({ ...r, run: 'logged' }))])
   assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 6])
   assert.deepEqual([a.first_pass_rate, b.first_pass_rate, c.first_pass_rate], [1 / 3, 0, null])
   assert.deepEqual(a.cl100k_base, { initial: 3, repairs: 4, total: 7, source_per_verified: 3.5 })
@@ -80,6 +103,37 @@ if (process.argv[2] === '--test') {
   assert.deepEqual(d.o200k_base.inputs, { initial: 2, repairs: 2 })
   assert.equal(d.o200k_base.text_per_verified, 7)
   assert.deepEqual(d.cl100k_base, d.o200k_base)
+  assert.deepEqual(a.metadata_checked, { acceptance: false, retry_budget: false })
+  const recorded = { ...row, acceptance: 'square-suite-v1', retry_budget: 1 }
+  const recordedTwo = { ...recorded, task: 'two', acceptance: 'other-suite-v1', retry_budget: 0 }
+  const measured = score([recorded, recordedTwo,
+    { ...recordedTwo, run: 'rust' }, { ...recorded, run: 'rust', attempts: ['x', 'y'] }])
+  assert.deepEqual(measured.map(r => r.metadata_checked), [
+    { acceptance: true, retry_budget: true }, { acceptance: true, retry_budget: true }])
+  assert.throws(() => score([row, { ...row, run: 'rust', task: 'different' }]), /Mismatched task IDs/)
+  assert.throws(() => score([row, { ...row, task: 'two' }, { ...row, run: 'rust' }]), /Mismatched task IDs/)
+  for (const field of ['acceptance', 'retry_budget']) {
+    const missing = { ...recorded, run: 'rust' }
+    delete missing[field]
+    assert.throws(() => score([recorded, missing]), /Inconsistent/)
+    assert.throws(() => score([recorded, { ...recorded, run: 'rust', [field]: field === 'acceptance' ? 'other' : 2 }]), /Inconsistent/)
+  }
+  for (const value of [null, '', ' ', 1, [], {}]) {
+    assert.throws(() => score([{ ...row, acceptance: value }]), /Invalid/)
+  }
+  for (const value of [null, -1, 0.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => score([{ ...row, retry_budget: value }]), /Invalid/)
+  }
+  assert.throws(() => score([{ ...retry, retry_budget: 0 }]), /Invalid/)
+  for (const result of ['pass', 'fail']) {
+    for (const attempts of [[], [''], [' '], ['x', '']]) {
+      assert.throws(() => score([{ ...row, result, attempts }]), /Invalid/)
+    }
+  }
+  for (const invalid of [null, [], 'text', true, 3, { ...row, retryBudget: 1 }]) {
+    assert.throws(() => score([invalid]), /Invalid/)
+  }
+  assert.throws(() => score([]), /No trials/)
   assert.throws(() => score([{ ...retry, inputs: ['x'] }]), /Invalid/)
   assert.throws(() => score([row, row]), /duplicate/)
   assert.throws(() => score([{ ...row, attempts: [] }]), /Invalid/)

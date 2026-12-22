@@ -120,6 +120,7 @@ def _base_env(extra_path: Optional[str] = None) -> Dict[str, str]:
     env["QQ_STD"] = str(STD_DIR)
     env["ASAN_OPTIONS"] = ASAN_OPTIONS
     env["UBSAN_OPTIONS"] = UBSAN_OPTIONS
+    env["DEBUGINFOD_URLS"] = ""
     env["QQ_WINDOW_HEADLESS"] = "1"
     if extra_path:
         env["PATH"] = f"{extra_path}:{env.get('PATH', '')}"

@@ -1,6 +1,6 @@
 /// Wave-8J+ AArch64 post-emit Pass 2: structural peepholes, branchless diamond/triangle
 /// collapse (`csel`/`csneg`/`csinc`/`csinv`), `madd`/`msub` fusion, and producer retargeting.
-import a64_asm.*; import a64_opt9; import a64_opt12
+import a64_asm.*; import a64_opt9; import a64_opt12; import a64_opt16
 
 _dead7(wp *word, tp *uint, tot, idx, r uint, ret_x1 bool) bool: a64_opt9.gpr_dead9(wp, tp, tot, idx + 1, r, ret_x1)
 _p2_rw(w, r uint) uint:
@@ -214,15 +214,15 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
       j = i + 1; while j < tot && wp[j] == 0 { j++ }
       if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
        w2 = wp[j] as uint
-       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd) { nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd; if bt >= 0 && (bt as uint) < tot && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) && ((bt as uint) > 0 && peep_reg_dead(wp, tp, tot, (bt as uint) - 1, rd, ret_x1)) { cc = ((w1 >> 12) & 15) ^ 1; if (w2 & 0x01000000) == 0 { cc ^= 1 }; wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 5; i = j + 1; continue } }
+       if hi == 0x9a && (w2 & 0xfe00001f) == (0xb4000000 | rd) { nd = ((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45; bt = (j as int) + nd; if bt >= 0 && (bt as uint) < tot && _dead7(wp, tp, tot, j, rd, ret_x1) && a64_opt9.gpr_dead9(wp, tp, tot, bt as uint, rd, ret_x1) { cc = ((w1 >> 12) & 15) ^ 1; if (w2 & 0x01000000) == 0 { cc ^= 1 }; wp[j] = encode_b_cond(cc, nd); _del7(wp, tp, tot, moff, i); res |= 5; i = j + 1; continue } }
        if (w1 & 0xfffffc00) == 0x92407c00 { rn = (w1 >> 5) & 31; if rn < 31 && (w2 & 0xffe0ffe0) == 0x2a0003e0 && ((w2 >> 16) & 31) == rd && ((w2 & 31) == rd || peep_reg_dead(wp, tp, tot, j, rd, ret_x1)) { wp[j] = (0x2a0003e0 | (rn << 16) | (w2 & 31)) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j; continue }; if rn < 31 && (w2 & 31) == rd && (w2 >> 30) <= 2 && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && peep_reg_dead(wp, tp, tot, j, rd, ret_x1) { wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue } }
        if (w2 & 0xfffffc1f) == 0xf100001f && ((w2 >> 5) & 31) == rd:
         k = j + 1; while k < tot && wp[k] == 0 { k++ }
         if k < tot && (tp[k >> 6] & (1 << (k & 63))) == 0:
-         w3 = wp[k] as uint
-         if (w3 & 0xffffefe0) == 0x9a9f07e0 || (w3 & 0xff00001e) == 0x54000000:
+         w3 = wp[k] as uint; is_ccmp_ez = (w3 & 0xffe00410) == 0xfa400000 && ((w3 >> 12) & 14) == 0
+         if is_ccmp_ez || (w3 & 0xffffefe0) == 0x9a9f07e0 || (w3 & 0xff00001e) == 0x54000000:
           k2 = k + 1; while k2 < tot && wp[k2] == 0 { k2++ }
-          if k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00410) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
+          if is_ccmp_ez || k2 >= tot || !((wp[k2] as uint & 0xff000010) == 0x54000000 || (wp[k2] as uint & 0x7fe00800) == 0x1a800000 || (wp[k2] as uint & 0xffa00c00) == 0x1e200c00 || (wp[k2] as uint & 0xffe00410) == 0xfa400000 || (wp[k2] == 0xd503201f && (tp[k2 >> 6] & (1 << (k2 & 63))) == 0)):
            if ((w1 & 0xfffffc00) == 0x92400000 || hi == 0x9a) && (w3 & 0xffffffe0) == 0x9a9f07e0 && (w3 & 31) == rd:
             wp[j] = 0; wp[k] = 0; res |= 1; if rd != 0 { i = k + 1; continue }
            elif hi != 0x9a:
@@ -300,7 +300,7 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0 { wj = wp[j] as uint; if wj != 0xd503201f && wj != 0xd65f03c0 && (wj & 0x1c000000) != 0x14000000 { rwj = _p2_rw(wj, r); if rwj == 1 { wp[i] = 0; res |= 1 } elif no_dce && rwj == 0 && r < 19 && _p2_dead(wp, tp, tot, j + 1, r, 0, ret_x1) { wp[i] = 0; res |= 1 } } elif no_dce && r < 19 && _p2_dead(wp, tp, tot, j, r, 0, ret_x1) { wp[i] = 0; res |= 1 } }
      elif no_dce && r < 19 && _p2_dead(wp, tp, tot, i + 1, r, 0, ret_x1) { wp[i] = 0; res |= 1 }
    i++
- res
+ if a64_opt16.peep_mov_cbz_thread(wp, tp, tot, body, has_jtab, ret_x1) { res |= 5 }; res
 
 /// Post-tail branch cleanup: folds `b.cc/cbz/tbz +8; b target -> b.!cc/cbnz/tbnz target` and fallthrough `b`.
 peep_branch_fold(wp *word, tp *uint, tot, body uint, has_jtab bool) bool:

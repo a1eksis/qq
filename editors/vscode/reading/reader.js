@@ -29,7 +29,7 @@ async function makeReader(bytes, { linesOnly = false } = {}) {
       memory[ptr + size] = 0
       result = ''
       const status = app.main()
-      app.qq_free(ptr)
+      app.qq_free?.(ptr)
       if (status || !result) return paused('Finish the qq expression to resume.')
       const view = JSON.parse(result)
       view.mixed = /^(?:#|\/\/) qq \| /m.test(view.text)

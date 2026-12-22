@@ -1,0 +1,150 @@
+/// Recursive directory walker, language aggregation, and sorting.
+
+import std/fs
+import std/map
+import std/path
+import std/str
+import std/vec
+
+/// Default maximum file size scanned (64 MiB).
+const DEFAULT_MAX_BYTES uint=64*1024*1024
+
+/// Runtime configuration for a scan.
+struct Config:
+ show_files,no_ignore,hidden bool
+ sort_key,excludes,types str
+ max_bytes uint
+
+/// Per-file count record for --files output.
+struct FileEntry:
+ file_path str.Buf
+ stats count.FileStats
+
+/// Aggregated statistics for one programming language.
+struct LangRow:
+ lang_id uint
+ name str
+ files,lines,code,comments,blanks,nbytes uint
+ entries vec.Vec<FileEntry>
+
+/// Complete scan report across all targets.
+struct Report:
+ rows vec.Vec<LangRow>
+ total_files,total_lines,total_code,total_comments,total_blanks,total_bytes uint
+ skipped_binary,skipped_errors uint
+
+/// Create an empty scan report.
+report_new() Report:
+ Report{rows=vec.new<LangRow>()}
+
+_record_file(rep *Report,lang_map *map.U64Map,lid uint,file_path str,st count.FileStats,show_files bool) uses alloc:
+ if st.is_binary {rep.skipped_binary++;return}
+ row_idx=if idx=lang_map.get(lid): idx else:
+  n=rep.rows.len
+  spec=lang.lang_spec(lid)
+  rep.rows.push(LangRow{lang_id=lid name=spec.name entries=vec.new<FileEntry>()})
+  lang_map.set(lid,n)
+  n
+ r=&rep.rows[row_idx]
+ r.files++
+ r.lines+=st.lines
+ r.code+=st.code
+ r.comments+=st.comments
+ r.blanks+=st.blanks
+ r.nbytes+=st.nbytes
+ if show_files: r.entries.push(FileEntry{file_path=str.buf_from(file_path) stats=st})
+ rep.total_files++
+ rep.total_lines+=st.lines
+ rep.total_code+=st.code
+ rep.total_comments+=st.comments
+ rep.total_blanks+=st.blanks
+ rep.total_bytes+=st.nbytes
+
+_read_capped(abs_path str,max_bytes uint,out *str.Buf) bool uses io alloc:
+ out.clear()
+ f=fs.open(abs_path) !_: return false
+ sz=f.size() !_: return false
+ if sz>max_bytes: return false
+ if sz==0: return true
+ out.reserve(sz)
+ tmp byte[16384]
+ while true:
+  n=f.read(tmp[..]) !_: return false
+  if n==0: return true
+  out.push(tmp[..n] as str)
+
+_scan_file(abs_path,display_path str,cfg const *Config,rep *Report,lang_map *map.U64Map,scratch *str.Buf) uses io alloc:
+ lid=lang.detect_lang(abs_path) else return
+ if !lang.lang_allowed(lid,cfg.types): return
+ if !_read_capped(abs_path,cfg.max_bytes,scratch) {rep.skipped_errors++;return}
+ st=count.count_source(scratch.as_str(),lang.lang_spec(lid))
+ _record_file(rep,lang_map,lid,display_path,st,cfg.show_files)
+
+_join_rel(rel_dir,name str) str.Buf uses alloc:
+ if rel_dir.len==0: return str.buf_from(name)
+ b=str.buf_with_cap(rel_dir.len+1+name.len)
+ b.push(rel_dir);b.push_byte('/');b.push(name)
+ b
+
+_walk_dir(dir_path,rel_dir str,cfg const *Config,ign *ignore.IgnoreStack,rep *Report,lang_map *map.U64Map,scratch *str.Buf) uses io alloc:
+ if !cfg.no_ignore:
+  gi_path=path.join(dir_path,".gitignore")
+  ign.push_dir(rel_dir,gi_path.as_str())
+ entries=fs.list_dir(dir_path) !io:
+  rep.skipped_errors++
+  if !cfg.no_ignore: ign.pop_dir()
+  return
+ for i..entries.names.len:
+  name=entries.names[i]
+  if name.len==0||name=="."||name=="..": continue
+  if name==".git": continue
+  if !cfg.hidden&&name[0]=='.': continue
+  full=path.join(dir_path,name)
+  kind=fs.path_kind(full.as_str())
+  if kind==fs.PK_LINK: continue
+  is_dir=kind==fs.PK_DIR
+  rel=_join_rel(rel_dir,name)
+  if ign.is_ignored(rel.as_str(),name,is_dir): continue
+  if is_dir: _walk_dir(full.as_str(),rel.as_str(),cfg,ign,rep,lang_map,scratch)
+  elif kind==fs.PK_FILE: _scan_file(full.as_str(),full.as_str(),cfg,rep,lang_map,scratch)
+ if !cfg.no_ignore: ign.pop_dir()
+
+_cmp_u64_desc(a,b uint) int:
+ if a>b: -1
+ elif a<b: 1
+ else: 0
+
+_sort_report(rep *Report,sort_key str,show_files bool):
+ if sort_key=="lines":
+  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.lines,b.lines);if c!=0: c else: str.cmp(a.name,b.name)})
+ elif sort_key=="comments":
+  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.comments,b.comments);if c!=0: c else: str.cmp(a.name,b.name)})
+ elif sort_key=="blanks":
+  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.blanks,b.blanks);if c!=0: c else: str.cmp(a.name,b.name)})
+ elif sort_key=="files":
+  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.files,b.files);if c!=0: c else: str.cmp(a.name,b.name)})
+ elif sort_key=="name":
+  rep.rows.sort_by(|a,b|str.cmp(a.name,b.name))
+ else:
+  rep.rows.sort_by(|a,b| {c=_cmp_u64_desc(a.code,b.code);if c!=0: c else: str.cmp(a.name,b.name)})
+ if show_files:
+  for i..rep.rows.len:
+   if sort_key=="name":
+    rep.rows[i].entries.sort_by(|a,b|str.cmp(a.file_path.as_str(),b.file_path.as_str()))
+   else:
+    rep.rows[i].entries.sort_by(|a,b| {c=_cmp_u64_desc(a.stats.code,b.stats.code);if c!=0: c else: str.cmp(a.file_path.as_str(),b.file_path.as_str())})
+
+/// Scan one or more file or directory targets and return a sorted report.
+scan_targets(targets const []str,cfg const *Config) Report uses io alloc:
+ rep=report_new()
+ lang_map=map.u64_with_cap(32)
+ ign=ignore.stack_new()
+ ign.add_excludes(cfg.excludes)
+ scratch=str.buf_with_cap(65536)
+ for t in targets:
+  kind=fs.path_kind(t)
+  if kind==fs.PK_DIR: _walk_dir(t,"",cfg,&ign,&rep,&lang_map,&scratch)
+  elif kind==fs.PK_FILE: _scan_file(t,t,cfg,&rep,&lang_map,&scratch)
+  else: rep.skipped_errors++
+ _sort_report(&rep,cfg.sort_key,cfg.show_files)
+ rep

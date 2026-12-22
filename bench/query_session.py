@@ -1305,7 +1305,8 @@ def timings(qq, cwd, n):
                 cases.append((label + " x", probe, edit))
 
         for cmd, line, edit in cases:
-            assert same(query, line)["ok"]
+            # Warm the live cache once. Every timed pair checks the fresh answer.
+            assert query(line)["ok"]
             live, cold = [], []
             for i in range(n):
                 if edit:

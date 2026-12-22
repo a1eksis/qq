@@ -257,40 +257,15 @@ collect_sigs(sp *Pool, pkg_dir str, out *Vec<str>, err *str) bool uses io alloc 
   md = ctx.mods[mid]
   for di..md.decl_n:
    dl = ctx.decls[md.decl_s + di]
-   if dl.kind == DK_STRUCT && doc.pub_decl(dl):
-    sb = str.buf_new()
-    sb.push("struct "); sb.push(mnm); sb.push_byte('.'); sb.push(dl.name); sb.push_byte('{')
-    for j..dl.d:
-     if j > 0: sb.push_byte(',')
-     f = ctx.fields[dl.c + j]
-     sb.push(f.name); sb.push_byte(' '); sigs.fmt_te_ex(&ctx, f.ty, ",", "uint", &sb)
-    sb.push_byte('}'); out.push(sp.take(&sb))
-   elif dl.kind == DK_ENUM && doc.pub_decl(dl):
-    sb = str.buf_new()
-    sb.push("enum "); sb.push(mnm); sb.push_byte('.'); sb.push(dl.name)
-    if dl.d > 0 { sb.push(": "); for j..dl.d { if j > 0: sb.push_byte(' '); sb.push(ctx.variants[dl.c + j].name) } }
-    out.push(sp.take(&sb))
-   elif dl.kind == DK_FN:
+   sb = str.buf_new()
+   if dl.kind == DK_FN:
     fd = ctx.fndecls[dl.a]
-    if !doc.pub_fn(&ctx,ctx.mods[mid],fd,false): continue
-    sb = str.buf_new()
+    if !doc.pub_fn(&ctx,ctx.mods[mid],fd): continue
     sb.push(mnm); sb.push_byte('.')
-    if fd.recv.len > 0 { sb.push(fd.recv); sb.push_byte('.') }
-    sb.push(fd.name); sigs.fmt_ast_params_ex(&ctx, fd.par_s, fd.par_n, true, false, false, ",", "uint", &sb)
-    if fd.ret != NO { sb.push_byte(' '); sigs.fmt_te_ex(&ctx, fd.ret, ",", "uint", &sb) }
-    if fd.ea_n > 0:
-     sb.push_byte('!')
-     for j..fd.ea_n { if j > 0: sb.push_byte('|'); sb.push(ctx.strs[fd.ea_s + j]) }
-    elif fd.fallible: sb.push_byte('!')
-    if fd.eff_n > 0:
-     em = 0
-     for j..fd.eff_n: em |= eff_bit(ctx.strs[fd.eff_s + j])
-     if em > 0 { sb.push(" uses "); sb.push(eff_fmt(sp, em)) }
-    out.push(sp.take(&sb))
-   elif dl.kind == DK_EXTERN && doc.pub_decl(dl):
-    sb = str.buf_new()
-    sb.push("extern "); sb.push(mnm); sb.push_byte('.'); sb.push(dl.name)
-    sigs.fmt_ast_params_ex(&ctx, dl.a, dl.b, true, false, false, ",", "uint", &sb)
-    if dl.ty != NO { sb.push_byte(' '); sigs.fmt_te_ex(&ctx, dl.ty, ",", "uint", &sb) }
-    out.push(sp.take(&sb))
+    doc.fmt_ast_fn_to(&ctx,fd,&sb)
+   elif (dl.kind in DK_STRUCT,DK_ENUM,DK_EXTERN) && doc.pub_decl(dl):
+    dl.name=join3(sp,mnm,".",dl.name)
+    if !doc.fmt_ast_decl_to(&ctx,dl,true,&sb): continue
+   else: continue
+   out.push(sp.take(&sb))
  true

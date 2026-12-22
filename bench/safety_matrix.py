@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 import os
+from pathlib import Path
 import re
 import tempfile
 import signal
@@ -16,8 +17,10 @@ from typing import Optional
 
 if __package__:
     from .cases import Case, build_cases, ALL_RT_PROFILES, ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, NAT_O3_PROFILES
+    from .direct_host import direct_runner
 else:
     from cases import Case, build_cases, ALL_RT_PROFILES, ALL_RT_INTERP_PROFILES, DEV_RT_PROFILES, NAT_O3_PROFILES
+    from direct_host import direct_runner
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
@@ -127,6 +130,20 @@ def eval_check(qq_bin: str, case: Case, src: str, env: dict[str, str], cwd: str 
     return res
 
 
+def _host_profile(pname: str, flags: tuple[str, ...]) -> Optional[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    if flags[:2] != ("-t", "aarch64"):
+        return pname, flags, ()
+    root_path = Path(ROOT)
+    runner = direct_runner("aarch64", root_path)
+    if runner is not None:
+        return pname, flags, runner
+    for target, label in (("x86_64-linux", "x64"), ("aarch64-linux", "a64-linux")):
+        alt = direct_runner(target, root_path)
+        if alt is not None:
+            return pname.replace("a64", label, 1), ("-t", target, *flags[2:]), alt
+    return None
+
+
 def paired_seed_case(case: Case) -> Case:
     # qqc delegates direct ARM64 to its sibling bin/qq, which can differ from --selfhost.
     if case.kind != "run":
@@ -144,7 +161,13 @@ def eval_run(qq_bin: str, case: Case, src: str, out_dir: str, env: dict[str, str
 
     failures: list[str] = []
     details: list[str] = []
-    for pname, flags in case.profiles:
+    ran = 0
+    for orig_pname, orig_flags in case.profiles:
+        resolved = _host_profile(orig_pname, orig_flags)
+        if resolved is None:
+            continue
+        pname, flags, runner = resolved
+        ran += 1
         if pname == "interp":
             try:
                 rp = _run_cmd([qq_bin, "run", *flags, src], env, timeout=15.0, cwd=out_dir)
@@ -170,7 +193,7 @@ def eval_run(qq_bin: str, case: Case, src: str, out_dir: str, env: dict[str, str
                 continue
 
             try:
-                rp = _run_cmd([out_bin], env, timeout=10.0, cwd=out_dir)
+                rp = _run_cmd([*runner, out_bin], env, timeout=10.0, cwd=out_dir)
             except subprocess.TimeoutExpired:
                 failures.append(f"{pname}:r-timeout")
                 details.append(f"[{pname}] run timeout")
@@ -198,10 +221,9 @@ def eval_run(qq_bin: str, case: Case, src: str, out_dir: str, env: dict[str, str
                 failures.append(f"{pname}:got {tag}")
                 details.append(f"[{pname}] expected trap 0x{want_trap:02x}, got {tag}:\n{rout}")
 
-    n = len(case.profiles)
     if not failures:
         lbl = "ok" if want_trap is None else f"0x{want_trap:02x}"
-        return RunResult(True, f"{lbl} ({n}/{n})")
+        return RunResult(True, f"{lbl} ({ran}/{ran})")
     return RunResult(False, ", ".join(failures[:3]) + ("..." if len(failures) > 3 else ""), "\n".join(details))
 
 

@@ -1,5 +1,5 @@
 /// Direct-AArch64 leaf/cold/ropt/catch inlining, 4B/8B byte-OR load fusion, and branchless `csel` if-conversion.
-import a64_gen.*; import a64_inl_cold; import a64_opt15; import ast.*; import tys.*
+import a64_gen.*; import a64_inl_cold; import a64_opt15; import a64_opt16; import ast.*; import tys.*
 struct ByteLane: ok bool, brk, br1, br2, bkind, bty, ilid, delta, lane, ieid uint
 struct BitCopy: ok bool, dlid, slid, dty, sz uint
 struct InlSave: len, fn_id, self_off, self_reg, sp_n, tco, acc, keep, esp, tcur uint, ty, off, reg uint[8], np byte[8]
@@ -200,7 +200,7 @@ bind_inl_args(g *AGen, f FnInfo, ex Expr, ei ExprInfo, body_cf, allow_loc bool, 
   if !is_scalar(sm, pt):
    if allow_loc && ave.kind == EK_IDENT && avei.rk == RK_LOCAL && !is_sp_param(g, avei.r1) && !is_ptr_param(g, avei.r1) && avei.ty == pt && rest_cf && (body_cf || (g.loc_nopin[avei.r1] & 2) == 0) { (*b_reg)[pi] = 0; (*b_off)[pi] = g.loc_off[avei.r1]; continue }
    sl = alloc_tmp(g, 16, 8); a64_expr.emit_coerce(g, av, pt, sl); (*b_reg)[pi] = 0; (*b_off)[pi] = sl; continue
-  pr = a64_reg.pinned_of(g, av); is_loc = allow_loc && pr == 0 && ave.kind == EK_IDENT && avei.rk == RK_LOCAL && !is_sp_param(g, avei.r1) && !is_ptr_param(g, avei.r1) && (body_cf || (g.loc_nopin[avei.r1] & 2) == 0)
+  pr = a64_reg.pinned_read(g, av); is_loc = allow_loc && pr == 0 && ave.kind == EK_IDENT && avei.rk == RK_LOCAL && !is_sp_param(g, avei.r1) && !is_ptr_param(g, avei.r1) && (body_cf || (g.loc_nopin[avei.r1] & 2) == 0)
   if (pr >= 19 || (pr != 0 && body_cf) || is_loc) && (avei.ty == pt || (sm.is_ptr(avei.ty) && sm.is_ptr(pt)) || (pr != 0 && a64_reg.is_noop_cast(sm, avei.ty, pt))) && rest_cf { (*b_reg)[pi] = pr; (*b_off)[pi] = if pr != 0: 0 else: g.loc_off[avei.r1]; continue }
   a64_expr.emit_coerce(g, av, pt, 0)
   if body_cf && rest_cf && g.esp < g.esp_lim { xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt); (*b_reg)[pi] = xr; (*b_off)[pi] = 0; continue }
@@ -284,7 +284,7 @@ try_inline_ext(g *AGen, eid uint, ex Expr, ei ExprInfo, dst uint) bool uses allo
   ok = small && (try_inline_void(g, ex, ei, ci) || a64_inl_cold.try_inline_cold_void(g, eid, ex, ei, ci))
   if !ok && ((g.loops.len == 0 && n != 1) || (g.leaf_mask & 32768) != 0 || !a64_opt8.try_inline_void_wide(g, eid, ex, ei, ci)): return false
  else:
-  ok = small && ((n == 1 && _try_inline_cold_if(g, ex, ei, ci)) || try_inline_call(g, ex, ei, ci, dst))
+  ok = small && ((n == 1 && _try_inline_cold_if(g, ex, ei, ci)) || try_inline_call(g, ex, ei, ci, dst) || a64_opt16.try_inline_1call_wrap(g, ex, ei, ci))
   if !ok && !a64_opt13.try_inline_leaf_loop(g, ex, ei, ci) && !a64_opt8.try_inline_iter_reduce(g, eid, ex, ei, ci) && !a64_scan.try_inline_until(g, eid): return false
  if g.clean.len > cb: drop_temp.a64_finish_call(g, ex, cb, false)
  emit_expr_acts(g, eid); true
@@ -316,7 +316,8 @@ try_inline_ropt(g *AGen, eid uint, br_none bool = false) bool uses alloc mem:
  if ex.kind != EK_CALL || ei.fallible || ei.rk == RK_PUSH_FSTR || !is_ropt(g, ei.ty) || drop_plan.has_temp(sm, eid) || fstr.has_view(sm, ex) || (br_none && drop_plan.expr_acts(sm, eid).1 != 0): return false
  ci = sm.einfo[ex.a]; is_m = ci.rk == RK_METHOD; if ci.rk != RK_FN && !is_m: return false
  fid = ci.r1
- if !a64_opt.inline_args_ok(sm, fid, ex.ival, g.cur_fn) || !a64_leaf.can_inline_ropt(sm, g.cur_fn, fid, is_m): return false
+ if !a64_opt.inline_args_ok(sm, fid, ex.ival, g.cur_fn): return false
+ if !a64_leaf.can_inline_ropt(sm, g.cur_fn, fid, is_m): return a64_opt16.try_inline_ropt_1call(g, eid, br_none)
  f = sm.fns[fid]
  sv_tcur = g.tcur; sv_esp = g.esp; new_self = 0; new_sreg = 0
  if is_m: bind_inl_self(g, ex, ci, true, &new_self, &new_sreg)

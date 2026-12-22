@@ -327,7 +327,7 @@ def check(qq, tmp):
     info = json.loads(run("info", "alpha", "--json", cwd=tmp))
     sigs = info.pop("sigs")
     assert info == added and info["uses"] == "io", info
-    assert sigs == ["a.inc(x uint) uint", "b.say() uses io", "struct d.Data{n uint}"], sigs
+    assert sigs == ["a.inc(x) uint", "b.say() uses io", "struct d.Data {n}"], sigs
 
     before = lock.read_bytes(), lock.stat().st_mtime_ns
     assert json.loads(run("sync", "--locked", "--json", cwd=tmp)) == dict(ok=True, n=2, cached=2, fetched=0)

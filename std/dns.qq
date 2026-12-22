@@ -2,7 +2,7 @@
 /// Zero `trust`, zero `uses mem`. Protects against compression pointer cycles,
 /// compression bombs, forged RR counts, truncated packets, and malformed names.
 
-import std/bytes
+import std/bytes: push_u16_be, push_u32_be, read_u16_be, read_u32_be, writer
 import std/str
 import std/vec
 
@@ -115,13 +115,7 @@ record(name str,rtype,rclass,ttl uint,rdata const []byte) Record uses alloc:
  rb=Buf{};if rdata.len > 0: rb.push(rdata)
  Record{name=nb =rtype rclass ttl rdata=rb}
 
-_push_u16_be(out *Buf,v uint) uses alloc:
- t byte[2]=[(v>>8) as byte,v as byte]
- out.push(t)
 
-_push_u32_be(out *Buf,v uint) uses alloc:
- t byte[4]=[(v>>24) as byte,(v>>16) as byte,(v>>8) as byte,v as byte]
- out.push(t)
 
 /// Encodes a domain name into RFC 1035 wire label format inside `out`.
 /// Validates label lengths `1..=63`, total wire length `<= 255`, rejects empty
@@ -157,15 +151,15 @@ encode_query_into(id,qtype uint,name str,out *Buf,rd bool=true)!bad_name uses al
  if id > 0xffff||qtype > 0xffff: fail bad_name
  saved=out.len
  flags=if rd: 0x0100 else: 0
- _push_u16_be(out,id)
- _push_u16_be(out,flags)
- _push_u16_be(out,1)
- _push_u16_be(out,0)
- _push_u16_be(out,0)
- _push_u16_be(out,0)
+ push_u16_be(out,id)
+ push_u16_be(out,flags)
+ push_u16_be(out,1)
+ push_u16_be(out,0)
+ push_u16_be(out,0)
+ push_u16_be(out,0)
  encode_name_into(name,out) !bad_name {out.truncate(saved);fail bad_name}
- _push_u16_be(out,qtype)
- _push_u16_be(out,CLASS_IN)
+ push_u16_be(out,qtype)
+ push_u16_be(out,CLASS_IN)
 
 /// Encodes a single-question RFC 1035 DNS query wire packet.
 encode_query(id,qtype uint,name str,rd bool=true) Buf!bad_name uses alloc:
@@ -179,10 +173,10 @@ _encode_rrs(rrs const *Vec<Record>,out *Buf)!bad_name uses alloc:
   if r.rtype > 0xffff||r.rclass > 0xffff||r.ttl > 0xffff_ffff||r.rdata.len > 0xffff:
    fail bad_name
   encode_name_into(r.name.as_str(),out)?
-  _push_u16_be(out,r.rtype)
-  _push_u16_be(out,r.rclass)
-  _push_u32_be(out,r.ttl)
-  _push_u16_be(out,r.rdata.len)
+  push_u16_be(out,r.rtype)
+  push_u16_be(out,r.rclass)
+  push_u32_be(out,r.ttl)
+  push_u16_be(out,r.rdata.len)
   out.push(r.rdata.as_str())
 
 /// Appends a full RFC 1035 / EDNS0 wire DNS packet for `msg` into `out`.
@@ -191,18 +185,18 @@ encode_message_into(msg const *Message,out *Buf)!bad_name uses alloc:
  if msg.header.id > 0xffff||msg.header.flags > 0xffff||qn > 0xffff||an > 0xffff||nn > 0xffff||rn > 0xffff:
   fail bad_name
  saved=out.len
- _push_u16_be(out,msg.header.id)
- _push_u16_be(out,msg.header.flags)
- _push_u16_be(out,qn)
- _push_u16_be(out,an)
- _push_u16_be(out,nn)
- _push_u16_be(out,rn)
+ push_u16_be(out,msg.header.id)
+ push_u16_be(out,msg.header.flags)
+ push_u16_be(out,qn)
+ push_u16_be(out,an)
+ push_u16_be(out,nn)
+ push_u16_be(out,rn)
  for i..qn:
   q=&msg.questions[i]
   if q.qtype > 0xffff||q.qclass > 0xffff {out.truncate(saved);fail bad_name}
   encode_name_into(q.name.as_str(),out) !bad_name {out.truncate(saved);fail bad_name}
-  _push_u16_be(out,q.qtype)
-  _push_u16_be(out,q.qclass)
+  push_u16_be(out,q.qtype)
+  push_u16_be(out,q.qclass)
  _encode_rrs(&msg.answers,out) !bad_name {out.truncate(saved);fail bad_name}
  _encode_rrs(&msg.authorities,out) !bad_name {out.truncate(saved);fail bad_name}
  _encode_rrs(&msg.additionals,out) !bad_name {out.truncate(saved);fail bad_name}
@@ -257,10 +251,10 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>)!bad_dns uses a
   name=Buf{}
   p=decode_name(pkt,*off,&name)?
   if p > pkt.len||pkt.len - p < 10: fail bad_dns
-  rtype=bytes.read_u16_be(pkt,p)
-  rclass=bytes.read_u16_be(pkt,p+2)
-  ttl=bytes.read_u32_be(pkt,p+4)
-  rdlen=bytes.read_u16_be(pkt,p+8)
+  rtype=read_u16_be(pkt,p)
+  rclass=read_u16_be(pkt,p+2)
+  ttl=read_u32_be(pkt,p+4)
+  rdlen=read_u16_be(pkt,p+8)
   p+=10
   if rdlen > pkt.len - p: fail bad_dns
   rdata=str.buf_with_cap(rdlen)
@@ -273,12 +267,12 @@ _decode_rrs(pkt const []byte,off *uint,cnt uint,out *Vec<Record>)!bad_dns uses a
 decode(pkt const []byte) Message!bad_dns uses alloc:
  if pkt.len < 12: fail bad_dns
  hdr=Header{
-  id=bytes.read_u16_be(pkt,0)
-  flags=bytes.read_u16_be(pkt,2)
-  qdcount=bytes.read_u16_be(pkt,4)
-  ancount=bytes.read_u16_be(pkt,6)
-  nscount=bytes.read_u16_be(pkt,8)
-  arcount=bytes.read_u16_be(pkt,10)
+  id=read_u16_be(pkt,0)
+  flags=read_u16_be(pkt,2)
+  qdcount=read_u16_be(pkt,4)
+  ancount=read_u16_be(pkt,6)
+  nscount=read_u16_be(pkt,8)
+  arcount=read_u16_be(pkt,10)
  }
  total=hdr.qdcount+hdr.ancount+hdr.nscount+hdr.arcount
  if total > MAX_RECORDS: fail bad_dns
@@ -295,8 +289,8 @@ decode(pkt const []byte) Message!bad_dns uses alloc:
   qname=Buf{}
   p=decode_name(pkt,off,&qname)?
   if p > pkt.len||pkt.len - p < 4: fail bad_dns
-  qt=bytes.read_u16_be(pkt,p)
-  qc=bytes.read_u16_be(pkt,p+2)
+  qt=read_u16_be(pkt,p)
+  qc=read_u16_be(pkt,p+2)
   questions.push(Question{name=qname qtype=qt qclass=qc})
   off=p+4
  _decode_rrs(pkt,&off,hdr.ancount,&answers)?
@@ -326,7 +320,7 @@ _push_hex_u16(out *Buf,v uint) uses alloc:
 format_ipv6(rdata const []byte) Buf!bad_dns uses alloc:
  if rdata.len!=16: fail bad_dns
  g uint[8]
- for i..8: g[i]=bytes.read_u16_be(rdata,i * 2)
+ for i..8: g[i]=read_u16_be(rdata,i * 2)
  best_s=0;best_n=0;cur_s=0;cur_n=0
  for i..8:
   if g[i]==0:
@@ -371,7 +365,7 @@ decode_domain_rdata(pkt const []byte,rdata const []byte,rdata_off uint) Buf!bad_
 /// Decodes an RFC 1035 MX record RDATA into `(preference, exchange_name)`.
 decode_mx(pkt const []byte,rdata const []byte,rdata_off uint) (uint,Buf)!bad_dns uses alloc:
  if rdata.len < 3||rdata_off > pkt.len||rdata.len > pkt.len - rdata_off: fail bad_dns
- pref=bytes.read_u16_be(rdata,0)
+ pref=read_u16_be(rdata,0)
  name=Buf{}
  end=decode_name(pkt,rdata_off+2,&name)?
  if end!=rdata_off+rdata.len: fail bad_dns
@@ -380,9 +374,9 @@ decode_mx(pkt const []byte,rdata const []byte,rdata_off uint) (uint,Buf)!bad_dns
 /// Decodes an RFC 2782 SRV record RDATA into `Srv{priority, weight, port, target}`.
 decode_srv(pkt const []byte,rdata const []byte,rdata_off uint) Srv!bad_dns uses alloc:
  if rdata.len < 7||rdata_off > pkt.len||rdata.len > pkt.len - rdata_off: fail bad_dns
- priority=bytes.read_u16_be(rdata,0)
- weight=bytes.read_u16_be(rdata,2)
- port=bytes.read_u16_be(rdata,4)
+ priority=read_u16_be(rdata,0)
+ weight=read_u16_be(rdata,2)
+ port=read_u16_be(rdata,4)
  target=Buf{}
  end=decode_name(pkt,rdata_off+6,&target)?
  if end!=rdata_off+rdata.len: fail bad_dns
@@ -413,7 +407,7 @@ test "dns query and full message roundtrip with EDNS0":
 
 test "dns multi-hop compression, MX, SRV, TXT, and CNAME decoding":
  // Build a response with multi-hop compression pointers for answer, MX, and SRV.
- w=bytes.writer()
+ w=writer()
  w.u16_be(0xabcd);w.u16_be(0x8180);w.u16_be(1);w.u16_be(3);w.u16_be(0);w.u16_be(0)
  // QNAME at off 12: 3www 7example 3com 0 (off 16 = example.com, off 24 = com)
  w.str("\x03www\x07example\x03com\x00");w.u16_be(TYPE_MX);w.u16_be(CLASS_IN)
@@ -439,7 +433,7 @@ test "dns multi-hop compression, MX, SRV, TXT, and CNAME decoding":
  txt=decode_txt(a2.rdata.as_str())?
  assert(txt.as_str()=="v=spf1 all")
  // CNAME/domain RDATA pointer decompression check
- w2=bytes.writer()
+ w2=writer()
  w2.u16_be(0x0002);w2.u16_be(0x8180);w2.u16_be(1);w2.u16_be(1);w2.u16_be(0);w2.u16_be(0)
  w2.str("\x03cdn\x07example\x03com\x00");w2.u16_be(TYPE_CNAME);w2.u16_be(CLASS_IN)
  w2.u16_be(0xc00c);w2.u16_be(TYPE_CNAME);w2.u16_be(CLASS_IN);w2.u32_be(30);w2.u16_be(8)

@@ -1,7 +1,7 @@
 /// CRC-32, raw DEFLATE and gzip. Use `gzip_enc.encoder()` for streaming compression.
 /// Pure-qq IEEE 802.3 CRC-32 (hardware `crc32_u64/u32/u8`) and RFCs 1951 and 1952.
 
-import std/bytes
+import std/bytes: copy_within, crc32, crc32_bytes, fill, read_u16_le, read_u32_le
 import std/gzip_enc as enc
 import std/str
 
@@ -9,14 +9,12 @@ const _OK = 0; const _EBAD = 1; const _EBOMB = 2; const _ECRC = 3; const _MORE =
 const _FBITS = 10; const _FSIZE = 1024; const _FMASK = 1023; const _DBITS = 8; const _DSIZE = 256; const _DMASK = 255
 
 /// Computes or updates IEEE 802.3 CRC-32 checksums.
-crc32(data const []byte) uint: bytes.crc32_bytes(data) as uint
+crc32(data const []byte) uint: crc32_bytes(data) as uint
 /// Continues an IEEE CRC-32 checksum over the next chunk. Start with zero.
-crc32_update(crc uint,data const []byte) uint: bytes.crc32_bytes(data,crc as word) as uint
+crc32_update(crc uint,data const []byte) uint: crc32_bytes(data,crc as word) as uint
 /// Computes the IEEE CRC-32 of the string's bytes.
-crc32_str(s str) uint: bytes.crc32(s) as uint
+crc32_str(s str) uint: crc32(s) as uint
 
-_le16(s str,o uint) uint: if o<=s.len&&s.len-o>=2: (s[o] as uint)|((s[o+1] as uint)<<8) else: 0
-_le32(s str,o uint) uint: if o<=s.len&&s.len-o>=4: (s[o] as uint)|((s[o+1] as uint)<<8)|((s[o+2] as uint)<<16)|((s[o+3] as uint)<<24) else: 0
 
 struct BR: s str, pos, buf, bits uint
 
@@ -181,10 +179,10 @@ _copy_match(ob []byte,olen,dist,mlen uint):
  if end>ob.len: return
  if dist==1:
   b=ob[olen-1]
-  if mlen>=16: bytes.fill(ob[olen..end],b)
+  if mlen>=16: fill(ob[olen..end],b)
   else { while dp<end { ob[dp]=b; dp++ } }
   return
- if dist>=mlen&&mlen>=16 { bytes.copy_within(ob,olen,sp,mlen); return }
+ if dist>=mlen&&mlen>=16 { copy_within(ob,olen,sp,mlen); return }
  while dp<end&&sp<end { ob[dp]=ob[sp]; dp++; sp++ }
 
 _inflate_fast(src str,br *BR,ob []byte,olen_p *uint,out_start uint,lfast,dfast []u32,lit,dst *HT) uint:
@@ -335,7 +333,7 @@ _inflate_into(s str,pos_p *uint,out *str.Buf,olen_p *uint,max_out uint) uint use
   bfinal=br.buf&1; btype=(br.buf>>1)&3; br.buf>>=3; br.bits-=3
   if btype==0:
    br._rewind_bytes(); if br.pos>sn||sn-br.pos<4: return _EBAD
-   slen=_le16(s,br.pos); nlen=_le16(s,br.pos+2); br.pos+=4
+   slen=read_u16_le(s,br.pos); nlen=read_u16_le(s,br.pos+2); br.pos+=4
    if (slen^0xffff)!=nlen||slen>sn-br.pos: return _EBAD
    olen=*olen_p; if olen>max_out||slen>max_out-olen: return _EBOMB
    if slen>0 { out.truncate(olen); out.push(s[br.pos..br.pos+slen]); *olen_p=olen+slen; br.pos+=slen }
@@ -368,16 +366,16 @@ _decompress_into(s str,out *str.Buf,olen_p *uint,max_out uint) uint uses alloc:
   if s[pos]!=0x1f||s[pos+1]!=0x8b||s[pos+2]!=8: return _EBAD
   flg=s[pos+3] as uint; if (flg&0xe0)!=0: return _EBAD
   pos+=10
-  if (flg&0x04)!=0 { if n-pos<2: return _EBAD; xlen=_le16(s,pos); pos+=2; if xlen>n-pos: return _EBAD; pos+=xlen }
+  if (flg&0x04)!=0 { if n-pos<2: return _EBAD; xlen=read_u16_le(s,pos); pos+=2; if xlen>n-pos: return _EBAD; pos+=xlen }
   if (flg&0x08)!=0&&!_skip_z(s,&pos): return _EBAD
   if (flg&0x10)!=0&&!_skip_z(s,&pos): return _EBAD
-  if (flg&0x02)!=0 { if pos>n||n-pos<2: return _EBAD; if ((bytes.crc32(s[hdr_start..pos]) as uint)&0xffff)!=_le16(s,pos): return _ECRC; pos+=2 }
+  if (flg&0x02)!=0 { if pos>n||n-pos<2: return _EBAD; if ((crc32(s[hdr_start..pos]) as uint)&0xffff)!=read_u16_le(s,pos): return _ECRC; pos+=2 }
   out_start=*olen_p; rc=_inflate_into(s,&pos,out,olen_p,max_out)
   if rc!=_OK: return rc
   if pos>n||n-pos<8: return _EBAD
-  want_crc=_le32(s,pos); want_sz=_le32(s,pos+4); pos+=8; olen=*olen_p; mlen=olen-out_start
+  want_crc=read_u32_le(s,pos); want_sz=read_u32_le(s,pos+4); pos+=8; olen=*olen_p; mlen=olen-out_start
   if olen>out.len: return _EBAD
-  if (if mlen==0: 0 else: bytes.crc32(out.as_str()[out_start..olen]) as uint)!=want_crc: return _ECRC
+  if (if mlen==0: 0 else: crc32(out.as_str()[out_start..olen]) as uint)!=want_crc: return _ECRC
   if (mlen&0xffffffff)!=want_sz: return _EBAD
  _OK
 
@@ -385,7 +383,7 @@ _decompress_into(s str,out *str.Buf,olen_p *uint,max_out uint) uint uses alloc:
 /// The combined output may equal `max_out`. Exceeding it fails with `bomb`.
 decompress_str(s str,max_out uint) str.Buf!badgzip|bomb|crc uses alloc:
  n=s.len
- hint=if n>=18&&s[0]==0x1f&&s[1]==0x8b&&s[2]==8: _le32(s,n-4) else: 0
+ hint=if n>=18&&s[0]==0x1f&&s[1]==0x8b&&s[2]==8: read_u32_le(s,n-4) else: 0
  if hint>max_out: hint=max_out
  cap4=if n>16384: 65536 else: n*4
  if hint>cap4: hint=cap4

@@ -1,0 +1,106 @@
+/// Table, compact, and JSON report formatters for flexloc.
+
+import std/json
+import std/str
+import std/vec
+
+_push_rep(out *str.Buf,ch byte,n uint) uses alloc:
+ for _..n: out.push_byte(ch)
+
+_push_left(out *str.Buf,text str,width uint) uses alloc:
+ if text.len>=width: out.push(text[..width])
+ else {out.push(text);_push_rep(out,' ',width-text.len)}
+
+_push_row(out *str.Buf,label str,files,lines,code,comments,blanks uint) uses alloc:
+ out.push_byte(' ')
+ _push_left(out,label,18)
+ out.push(f"{files:8d}{lines:13d}{code:13d}{comments:13d}{blanks:13d}\n")
+
+_push_file_row(out *str.Buf,label str,lines,code,comments,blanks uint) uses alloc:
+ out.push("  ")
+ if label.len<=25: _push_left(out,label,25)
+ else {out.push("...");out.push(label[label.len-22..])}
+ out.push(f"{lines:13d}{code:13d}{comments:13d}{blanks:13d}\n")
+
+/// Render a tokei-style aligned ASCII summary table.
+format_table(rep const *walk.Report,show_files bool) str.Buf uses alloc:
+ out=str.buf_with_cap(1024)
+ _push_rep(&out,'=',79);out.push_byte('\n')
+ out.push(" Language            Files        Lines         Code     Comments       Blanks\n")
+ _push_rep(&out,'=',79);out.push_byte('\n')
+ for i..rep.rows.len:
+  r=&rep.rows[i]
+  _push_row(&out,r.name,r.files,r.lines,r.code,r.comments,r.blanks)
+  if show_files:
+   for j..r.entries.len:
+    e=&r.entries[j]
+    _push_file_row(&out,e.file_path.as_str(),e.stats.lines,e.stats.code,e.stats.comments,e.stats.blanks)
+ _push_rep(&out,'-',79);out.push_byte('\n')
+ _push_row(&out,"Total",rep.total_files,rep.total_lines,rep.total_code,rep.total_comments,rep.total_blanks)
+ _push_rep(&out,'=',79);out.push_byte('\n')
+ out
+
+/// Render a single-line compact summary.
+format_compact(rep const *walk.Report) str.Buf uses alloc:
+ out=Buf{}
+ out.push(f"languages={rep.rows.len} files={rep.total_files} lines={rep.total_lines} code={rep.total_code} comments={rep.total_comments} blanks={rep.total_blanks} bytes={rep.total_bytes}\n")
+ out
+
+/// Render a structured RFC 8259 JSON report.
+format_json(rep const *walk.Report,show_files bool) str.Buf uses alloc:
+ out=str.buf_with_cap(1024)
+ out.push("{\"total\":{")
+ json.push_kv_u64(&out,true,"files",rep.total_files)
+ json.push_kv_u64(&out,false,"lines",rep.total_lines)
+ json.push_kv_u64(&out,false,"code",rep.total_code)
+ json.push_kv_u64(&out,false,"comments",rep.total_comments)
+ json.push_kv_u64(&out,false,"blanks",rep.total_blanks)
+ json.push_kv_u64(&out,false,"bytes",rep.total_bytes)
+ out.push_byte('}')
+ json.push_kv_u64(&out,false,"skipped_binary",rep.skipped_binary)
+ json.push_kv_u64(&out,false,"skipped_errors",rep.skipped_errors)
+ out.push(",\"languages\":[")
+ for i..rep.rows.len:
+  r=&rep.rows[i]
+  if i>0: out.push_byte(',')
+  out.push_byte('{')
+  json.push_kv_str(&out,true,"name",r.name)
+  json.push_kv_u64(&out,false,"files",r.files)
+  json.push_kv_u64(&out,false,"lines",r.lines)
+  json.push_kv_u64(&out,false,"code",r.code)
+  json.push_kv_u64(&out,false,"comments",r.comments)
+  json.push_kv_u64(&out,false,"blanks",r.blanks)
+  json.push_kv_u64(&out,false,"bytes",r.nbytes)
+  if show_files:
+   out.push(",\"entries\":[")
+   for j..r.entries.len:
+    e=&r.entries[j]
+    if j>0: out.push_byte(',')
+    out.push_byte('{')
+    json.push_kv_str(&out,true,"path",e.file_path.as_str())
+    json.push_kv_u64(&out,false,"lines",e.stats.lines)
+    json.push_kv_u64(&out,false,"code",e.stats.code)
+    json.push_kv_u64(&out,false,"comments",e.stats.comments)
+    json.push_kv_u64(&out,false,"blanks",e.stats.blanks)
+    json.push_kv_u64(&out,false,"bytes",e.stats.nbytes)
+    out.push_byte('}')
+   out.push_byte(']')
+  out.push_byte('}')
+ out.push("]}\n")
+ out
+
+test "format table and json roundtrip":
+ rep=walk.report_new()
+ entries=vec.new<walk.FileEntry>()
+ entries.push(walk.FileEntry{file_path=str.buf_from("src/app.qq") stats=count.FileStats{lines=10 code=7 comments=2 blanks=1 nbytes=120}})
+ rep.rows.push(walk.LangRow{lang_id=0 name="qq" files=1 lines=10 code=7 comments=2 blanks=1 nbytes=120 =entries})
+ rep.total_files=1;rep.total_lines=10;rep.total_code=7;rep.total_comments=2;rep.total_blanks=1;rep.total_bytes=120
+ tbl=format_table(&rep,true)
+ assert(str.contains(tbl.as_str(),"Language")&&str.contains(tbl.as_str(),"src/app.qq")&&str.contains(tbl.as_str(),"Total"))
+ js=format_json(&rep,true)
+ assert(json.validate(js.as_str()))
+ tot=json.obj_get(js.as_str(),"total") else trap()
+ code_raw=json.obj_get(tot,"code") else trap()
+ assert(code_raw=="7")
+ langs=json.obj_get(js.as_str(),"languages") else trap()
+ assert((json.arr_len(langs) ??0)==1)

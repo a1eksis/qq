@@ -1,0 +1,110 @@
+/// Hierarchical .gitignore rule parser and scoped matcher.
+
+import std/fs
+import std/glob
+import std/str
+import std/vec
+
+/// Single parsed ignore pattern scoped to a base directory.
+struct IgnoreRule:
+ pattern,base_dir str.Buf
+ negated,dir_only,anchored bool
+
+/// Stack of ignore rules pushed and popped during recursive traversal.
+struct IgnoreStack:
+ rules vec.Vec<IgnoreRule>
+ marks vec.Vec<uint>
+
+/// Create an empty ignore stack.
+stack_new() IgnoreStack:
+ IgnoreStack{rules=vec.new<IgnoreRule>() marks=vec.new<uint>()}
+
+_parse_rule(raw_line,base_dir str) ?IgnoreRule uses alloc:
+ line=str.trim_right(raw_line)
+ if line.len==0||line[0]=='#': return none
+ negated=false
+ if line[0]=='!' {negated=true;line=line[1..]}
+ elif line.len>=2&&line[0]=='\\'&&(line[1]=='#'||line[1]=='!'): line=line[1..]
+ if line.len==0: return none
+ dir_only=false
+ if line[line.len-1]=='/' {dir_only=true;line=line[..line.len-1]}
+ if line.len==0: return none
+ anchored=false
+ if line[0]=='/' {anchored=true;line=line[1..]}
+ elif str.index_of_byte(line,'/')!=none: anchored=true
+ if line.len==0: return none
+ IgnoreRule{pattern=str.buf_from(line) base_dir=str.buf_from(base_dir) =negated dir_only anchored}
+
+/// Parse ignore lines belonging to base_dir and append them to the stack.
+IgnoreStack.add_lines(content,base_dir str) uses alloc:
+ pos uint=0
+ while pos<content.len:
+  start=pos
+  while pos<content.len&&content[pos]!='\n': pos++
+  end=pos
+  if end>start&&content[end-1]=='\r': end--
+  if pos<content.len&&content[pos]=='\n': pos++
+  if r=_parse_rule(content[start..end],base_dir): rules.push(r)
+
+/// Parse comma-separated --exclude glob patterns at root scope.
+IgnoreStack.add_excludes(csv str) uses alloc:
+ if csv.len==0: return
+ pos uint=0
+ while pos<=csv.len:
+  end=pos
+  while end<csv.len&&csv[end]!=',': end++
+  tok=str.trim(csv[pos..end])
+  if tok.len>0:
+   if r=_parse_rule(tok,""): rules.push(r)
+  if end>=csv.len: break
+  pos=end+1
+
+/// Push a directory checkpoint and load its .gitignore if present.
+IgnoreStack.push_dir(rel_dir,gitignore_path str) uses io alloc:
+ marks.push(rules.len)
+ if !fs.is_file(gitignore_path): return
+ content=fs.read_all(gitignore_path) !_: return
+ add_lines(content,rel_dir)
+
+/// Pop all ignore rules added since the matching push_dir.
+IgnoreStack.pop_dir() uses alloc:
+ if mark=marks.pop(): rules.truncate(mark)
+
+_rel_under_base(rel_path,base_dir str) ?str:
+ if base_dir.len==0: return rel_path
+ if !str.starts_with(rel_path,base_dir)||rel_path.len<=base_dir.len: return none
+ if rel_path[base_dir.len]!='/': return none
+ rel_path[base_dir.len+1..]
+
+/// Evaluate whether rel_path should be ignored.
+IgnoreStack.is_ignored(rel_path,base_name str,is_dir bool) bool:
+ ignored=false
+ for i..rules.len:
+  r=&rules[i]
+  if r.dir_only&&!is_dir: continue
+  sub=_rel_under_base(rel_path,r.base_dir.as_str()) else continue
+  pat=r.pattern.as_str()
+  matched=if r.anchored: glob.match_path(pat,sub) else: glob.is_match(pat,base_name)||glob.match_path(pat,sub)
+  if matched: ignored=!r.negated
+ ignored
+
+test "gitignore rules, negation, dir-only, and scoping":
+ st=stack_new()
+ st.add_lines("# comment\ntarget/\n*.log\n!keep.log\n/root_only.txt\ndocs/*.gen\n","")
+ assert(st.is_ignored("target","target",true))
+ assert(!st.is_ignored("target","target",false))
+ assert(st.is_ignored("a/b/app.log","app.log",false))
+ assert(!st.is_ignored("a/b/keep.log","keep.log",false))
+ assert(st.is_ignored("root_only.txt","root_only.txt",false))
+ assert(!st.is_ignored("sub/root_only.txt","root_only.txt",false))
+ assert(st.is_ignored("docs/out.gen","out.gen",false))
+ assert(!st.is_ignored("src/out.gen","out.gen",false))
+
+test "gitignore subdirectory scope push and pop":
+ st=stack_new()
+ st.marks.push(st.rules.len)
+ st.add_lines("*.tmp\n","sub")
+ assert(st.is_ignored("sub/a.tmp","a.tmp",false))
+ assert(!st.is_ignored("other/a.tmp","a.tmp",false))
+ st.pop_dir()
+ assert(!st.is_ignored("sub/a.tmp","a.tmp",false))

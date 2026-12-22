@@ -2,6 +2,7 @@
 /// overflow-safe integer codec, canonical Huffman codec, and header codec.
 /// Zero `trust`, zero `uses mem`.
 
+import std/bytes: read_u32_be, read_u64_be, write_u32_be
 import std/str
 import std/vec
 
@@ -134,7 +135,7 @@ enc_huf(b *str.Buf,s str) uses alloc:
   if bits>=32:
    if k>60 { b.push(tmp[..k] as str); k=0 }
    bits-=32; w=acc>>bits
-   tmp[k]=((w>>24)&0xff) as byte; tmp[k+1]=((w>>16)&0xff) as byte; tmp[k+2]=((w>>8)&0xff) as byte; tmp[k+3]=(w&0xff) as byte; k+=4
+   write_u32_be(tmp[..],k,w); k+=4
  if k>60 { b.push(tmp[..k] as str); k=0 }
  while bits>=8&&k<64 { bits-=8; tmp[k]=((acc>>bits)&0xff) as byte; k++ }
  if bits>0&&k<64 { tmp[k]=(((acc<<(8-bits))|((1<<(8-bits))-1))&0xff) as byte; k++ }
@@ -233,8 +234,7 @@ _huf_dec(raw str,out *str.Buf,max_rem uint,tmp *byte[80]) bool uses alloc:
  k=0; bp=0; rem=max_rem; bi=0
  while bi<=rn&&rn-bi>=8:
   if k>72 { if k>rem: return false; out.push((*tmp)[..k] as str); rem-=k; k=0 }
-  w=(raw[bi] as uint)|((raw[bi+1] as uint)<<8)|((raw[bi+2] as uint)<<16)|((raw[bi+3] as uint)<<24)|((raw[bi+4] as uint)<<32)|((raw[bi+5] as uint)<<40)|((raw[bi+6] as uint)<<48)|((raw[bi+7] as uint)<<56)
-  buf=bswap64(w)<<(bp&7)
+  buf=read_u64_be(raw,bi)<<(bp&7)
   x=buf>>56
   if x<254:
    nb=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; (*tmp)[k]=_HUF_B[x]; k++; buf<<=nb; bp+=nb; x=buf>>56
@@ -251,8 +251,7 @@ _huf_dec(raw str,out *str.Buf,max_rem uint,tmp *byte[80]) bool uses alloc:
         if x<254 { (*tmp)[k]=_HUF_B[x]; k++; bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }; bi=bp>>3; continue }
   bi=bp>>3
   if bi>rn||rn-bi<8: break
-  w2=(raw[bi] as uint)|((raw[bi+1] as uint)<<8)|((raw[bi+2] as uint)<<16)|((raw[bi+3] as uint)<<24)|((raw[bi+4] as uint)<<32)|((raw[bi+5] as uint)<<40)|((raw[bi+6] as uint)<<48)|((raw[bi+7] as uint)<<56)
-  buf=bswap64(w2)<<(bp&7)
+  buf=read_u64_be(raw,bi)<<(bp&7)
   n=10; first=1016; sym=74
   while n<=30:
    c=_HUF_CNT[n] as uint; code=buf>>(64-n)
@@ -263,8 +262,7 @@ _huf_dec(raw str,out *str.Buf,max_rem uint,tmp *byte[80]) bool uses alloc:
  // Tail (<8 input bytes remaining).
  i=bp>>3; sk=bp&7; buf=0; bits=0
  if i<=rn&&rn-i>=4:
-  w4=(raw[i] as uint)|((raw[i+1] as uint)<<8)|((raw[i+2] as uint)<<16)|((raw[i+3] as uint)<<24)
-  buf=(bswap32(w4 as u32) as uint)<<32; bits=32; i+=4
+  buf=read_u32_be(raw,i)<<32; bits=32; i+=4
  while i<rn&&bits<=56 { buf|=(raw[i] as uint)<<(56-bits); bits+=8; i++ }
  if sk>bits: return false
  buf<<=sk; bits-=sk

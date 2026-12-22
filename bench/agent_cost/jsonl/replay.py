@@ -1,6 +1,7 @@
 """Verify the JSON Lines submissions and emit JSONL for score.cjs."""
 import argparse
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,7 +52,8 @@ def cases():
 
 
 def run(cmd, cwd, data=None):
-    result = subprocess.run(cmd, cwd=cwd, input=data, capture_output=True, timeout=120)
+    result = subprocess.run(cmd, cwd=cwd, input=b"" if data is None else data,
+                            capture_output=True, timeout=120)
     if result.returncode:
         detail = (result.stdout + result.stderr).decode(errors="replace")
         raise SystemExit(f"{' '.join(map(str, cmd))} exited {result.returncode}\n{detail}")
@@ -122,8 +124,11 @@ def main():
         work = Path(directory).resolve()
         os.environ.update(QQ_STD=str(ROOT / "std"), GOPROXY="off", GOTOOLCHAIN="local")
         rows = control(work) if args.control else submissions(work, args.qq.resolve())
+    acceptance = "sha256:" + hashlib.sha256(
+        (HERE / "task.txt").read_bytes() + Path(__file__).read_bytes()).hexdigest()
     for name, attempts in rows.items():
         print(json.dumps(dict(run=name, task="jsonl-pilot", result="pass",
+                              acceptance=acceptance, retry_budget=1 if args.control else 0,
                               attempts=[source.decode() for source in attempts])))
 
 

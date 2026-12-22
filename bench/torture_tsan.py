@@ -871,6 +871,7 @@ def _base_env() -> Dict[str, str]:
     env = os.environ.copy()
     env.setdefault("QQ_STD", str(STD_DIR))
     env["TSAN_OPTIONS"] = TSAN_OPTIONS
+    env["DEBUGINFOD_URLS"] = ""
     return env
 
 

@@ -1,0 +1,157 @@
+/// Deterministic recursive text search, built as a small ripgrep-style flex port.
+///
+/// The default output is one record per matching line in `path:line:column:text`
+/// form. `--regex` selects qq's linear-time regex engine. Binary files are skipped
+/// after a NUL-byte check, and files above `--max-bytes` are skipped before reading.
+///
+/// Try:
+///   qq run examples/flexgrep/main.qq -- needle examples
+///   qq run examples/flexgrep/main.qq -- --regex 'fn .*main' examples
+///   qq run examples/flexgrep/main.qq -- --count --max-bytes 65536 qq std
+
+import std/fs
+import std/io
+import std/path
+import std/regex
+import std/str
+import std/vec
+
+const DEFAULT_MAX_BYTES uint = 16 * 1024 * 1024
+
+struct RunStats: files, matches, skipped_binary, skipped_large, errors uint
+
+usage() uses io:
+ puts("usage: flexgrep [--regex] [-i] [-c] [-l] [--max-bytes N] PATTERN [PATH ...]")
+ puts("  default output is path:line:column:text, with lexicographic recursive walking")
+
+_literal_column(line,needle str,ignore_case bool) ?uint uses alloc:
+ if !ignore_case: return str.find(line,needle)
+ lower_line=str.to_lower(line)
+ lower_needle=str.to_lower(needle)
+ str.find(lower_line.as_str(),lower_needle.as_str())
+
+_emit_line(out *str.Buf,display str,line_no,col uint,line str,count_mode,files_mode bool):
+ if count_mode || files_mode: return
+ out.push(f"{display}:{line_no}:{col}:{line}\n")
+
+_scan_literal(path_name,display,needle str,ignore_case,count_mode,files_mode bool,max_bytes uint,out *str.Buf,stats *RunStats) bool uses io alloc:
+ size=fs.size(path_name) !_: { stats.errors++; return false }
+ if size>max_bytes { stats.skipped_large++; return true }
+ lines=fs.read_lines(path_name) !_: { stats.errors++; return false }
+ if str.index_of_byte(lines.raw,0)!=none { stats.skipped_binary++; return true }
+ file_hits uint=0
+ for line_index,line in lines.items:
+  col=_literal_column(line,needle,ignore_case)
+  if col as hit:
+   file_hits++
+   stats.matches++
+   _emit_line(out,display,line_index+1,hit+1,line,count_mode,files_mode)
+ if count_mode && !files_mode: out.push(f"{display}:{file_hits}\n")
+ if files_mode && file_hits>0: out.push(f"{display}\n")
+ stats.files++
+ true
+
+_scan_regex(path_name,display str,rx *regex.Regex,count_mode,files_mode bool,max_bytes uint,out *str.Buf,stats *RunStats) bool uses io alloc:
+ size=fs.size(path_name) !_: { stats.errors++; return false }
+ if size>max_bytes { stats.skipped_large++; return true }
+ lines=fs.read_lines(path_name) !_: { stats.errors++; return false }
+ if str.index_of_byte(lines.raw,0)!=none { stats.skipped_binary++; return true }
+ file_hits uint=0
+ for line_index,line in lines.items:
+  m=rx.find(line)
+  if m as hit:
+   file_hits++
+   stats.matches++
+   _emit_line(out,display,line_index+1,hit.start+1,line,count_mode,files_mode)
+ if count_mode && !files_mode: out.push(f"{display}:{file_hits}\n")
+ if files_mode && file_hits>0: out.push(f"{display}\n")
+ stats.files++
+ true
+
+_run_literal(root,needle str,ignore_case,count_mode,files_mode bool,max_bytes uint,out *str.Buf,stats *RunStats)!io uses io alloc:
+ if fs.is_file(root):
+  _= _scan_literal(root,root,needle,ignore_case,count_mode,files_mode,max_bytes,out,stats)
+  return
+ if !fs.is_dir(root) { stats.errors++; return }
+ entries=fs.walk_dir(root)?
+ defer: entries.close()
+ base=path.clean(root)
+ for full in entries.names:
+  if !fs.is_file(full): continue
+  rel=if base.as_str()=="/": full[1..] else: full[base.len+1..]
+  _= _scan_literal(full,rel,needle,ignore_case,count_mode,files_mode,max_bytes,out,stats)
+
+_run_regex(root str,rx *regex.Regex,count_mode,files_mode bool,max_bytes uint,out *str.Buf,stats *RunStats)!io uses io alloc:
+ if fs.is_file(root):
+  _= _scan_regex(root,root,rx,count_mode,files_mode,max_bytes,out,stats)
+  return
+ if !fs.is_dir(root) { stats.errors++; return }
+ entries=fs.walk_dir(root)?
+ defer: entries.close()
+ base=path.clean(root)
+ for full in entries.names:
+  if !fs.is_file(full): continue
+  rel=if base.as_str()=="/": full[1..] else: full[base.len+1..]
+  _= _scan_regex(full,rel,rx,count_mode,files_mode,max_bytes,out,stats)
+
+main() int uses io alloc:
+ if args_len()<2 { usage(); return 2 }
+ regex_mode=false; ignore_case=false; count_mode=false; files_mode=false
+ max_bytes=DEFAULT_MAX_BYTES; pattern=""
+ paths=vec.new<str>()
+ i=1
+ while i<args_len():
+  a=arg(i)
+  if a=="--help" || a=="-h" { usage(); return 0 }
+  if a=="--regex" || a=="-E" { regex_mode=true; i++; continue }
+  if a=="--ignore-case" || a=="-i" { ignore_case=true; i++; continue }
+  if a=="--count" || a=="-c" { count_mode=true; i++; continue }
+  if a=="--files-with-matches" || a=="-l" { files_mode=true; i++; continue }
+  if a=="--max-bytes":
+   if i+1>=args_len() { eputs("flexgrep: --max-bytes requires N"); return 2 }
+   max_bytes=str.parse_u64(arg(i+1)) !_: { eputs("flexgrep: --max-bytes must be an unsigned integer"); return 2 }
+   i+=2; continue
+  if str.starts_with(a,"--max-bytes="):
+   max_bytes=str.parse_u64(a[12..]) !_: { eputs("flexgrep: --max-bytes must be an unsigned integer"); return 2 }
+   i++; continue
+  if pattern.len==0: pattern=a else: paths.push(a)
+  i++
+ if pattern.len==0 { eputs("flexgrep: PATTERN is required"); return 2 }
+ out=str.buf_new(); stats=RunStats{}
+ if paths.len==0: paths.push(".")
+ if regex_mode:
+  pat_buf=if ignore_case: str.buf_from(f"(?i){pattern}") else: str.buf_from(pattern)
+  rx=regex.compile(pat_buf.as_str()) !badregex: { eputs("flexgrep: invalid regular expression"); return 2 }
+  for root in paths: _run_regex(root,&rx,count_mode,files_mode,max_bytes,&out,&stats) !_: { stats.errors++ }
+ else:
+  for root in paths: _run_literal(root,pattern,ignore_case,count_mode,files_mode,max_bytes,&out,&stats) !_: { stats.errors++ }
+ if out.len>0: puts(str.strip_suffix(out.as_str(),"\n"))
+ eputs(f"flexgrep: files={stats.files} matches={stats.matches} skipped_binary={stats.skipped_binary} skipped_large={stats.skipped_large} errors={stats.errors}")
+ if stats.errors>0: return 1
+ if stats.matches==0: return 1
+ 0
+
+test "literal and regex search preserve line and column records":
+ td=fs.temp_dir_new("qq_flexgrep_")?
+ root=td.as_str()
+ defer: _=fs.remove_all(root)
+ p=path.join(root,"sample.txt")
+ fs.write_all(p.as_str(),"alpha\nbeta alpha\nnone\n")?
+ out=str.buf_new(); st=RunStats{}
+ _= _scan_literal(p.as_str(),"sample.txt","alpha",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&str.contains(out.as_str(),"sample.txt:1:1:alpha")&&str.contains(out.as_str(),"sample.txt:2:6:beta alpha"))
+ out.clear(); st=RunStats{}
+ rx=regex.compile("b.t.")?
+ _= _scan_regex(p.as_str(),"sample.txt",&rx,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==1&&str.contains(out.as_str(),"sample.txt:2:1:beta alpha"))
+
+test "binary and size guards skip before matching":
+ td=fs.temp_dir_new("qq_flexgrep_")?
+ root=td.as_str(); p=path.join(root,"binary.bin"); q=path.join(root,"large.txt")
+ defer: _=fs.remove_all(root)
+ raw byte[4]=['x',0,'a','\n']; fs.write_all(p.as_str(),raw[..] as str)?
+ fs.write_all(q.as_str(),"needle")?
+ out=str.buf_new(); st=RunStats{}
+ _= _scan_literal(p.as_str(),"binary.bin","needle",false,false,false,DEFAULT_MAX_BYTES,&out,&st)
+ _= _scan_literal(q.as_str(),"large.txt","needle",false,false,false,1,&out,&st)
+ assert(st.skipped_binary==1&&st.skipped_large==1&&st.matches==0)

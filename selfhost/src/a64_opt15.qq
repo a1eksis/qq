@@ -318,3 +318,157 @@ pkg try_emit_if_csel15(g *AGen, if_id uint) bool uses alloc mem:
   g.a.csel(dst, r_t, r_res, conds[i].cc)
   r_res = dst
  true
+
+/// Inlines `index_of_byte(...) ?? fallback` in expression position when `g.esp == 0`.
+pkg try_coalesce_idx_byte(g *AGen, ex Expr, lt, ty uint) bool uses alloc mem:
+ if g.esp != 0 || g.sm.unwrap_opt(lt) != ty || !a64_scan.can_inline_idx_byte(g.sm, g.cur_fn, ex.a): return false
+ b0 = g.brs.len
+ if !a64_scan.try_inline_idx_byte(g, ex.a): return false
+ j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b0)
+ a64_expr.emit_coerce(g, ex.b, ty, 0); g.a.patch_b_here(j_dn); true
+
+/// True if `eid` (`EK_SLICE`) can be materialized directly into `sret` without a stack temp.
+pkg can_ret_slice(sm *Sema, fid, eid uint) bool uses mem:
+ if fid == NO: return false
+ f = sm.fns[fid]
+ if f.ens_n != 0 || f.ret_lid != NO || !fn_has_sret(sm, f.ret, f.fallible): return false
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind != EK_SLICE || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return false
+ is_opt = sm.is_opt(f.ret)
+ if is_opt { if ei.ty != sm.unwrap_opt(f.ret): return false } elif ei.ty != f.ret { return false }
+ if sm.ty_size(ei.ty) != 16 || drop_plan.has_temp(sm, ex.a) || drop_plan.expr_acts(sm, ex.a).1 != 0: return false
+ bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
+ is_vb = sm.vec_buf_elem(bt) != NO; is_raw = bty.kind == K_PTR && !is_vb
+ is_seq = bk_util.is_seq_kind(bty.kind) && bty.kind != K_ARRAY
+ if !is_seq && !is_vb && !is_raw: return false
+ if is_raw:
+  if ex.c == NO || !can_simple(sm, ex.a, bt): return false
+ elif bty.kind == K_PTR:
+  if !can_simple(sm, ex.a, bt): return false
+ else:
+  ea = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+  if !(ea.kind == EK_IDENT && aei.rk == RK_LOCAL):
+   fc = a64_opt4.fold_field(sm, ex.a)
+   if fc.kind != 1 && !(fc.kind == 3 && can_simple(sm, fc.base, sm.einfo[fc.base].ty) && !drop_plan.has_temp(sm, fc.base) && drop_plan.expr_acts(sm, fc.base).1 == 0): return false
+ if ex.b != NO { tb = sm.einfo[ex.b].ty; if !can_simple(sm, ex.b, tb) || !is_noop_cast(sm, tb, T_U64): return false }
+ if ex.c != NO { tc = sm.einfo[ex.c].ty; if !can_simple(sm, ex.c, tc) || !is_noop_cast(sm, tc, T_U64): return false }
+ true
+
+/// Emits `return a[lo..hi]` directly into `sret` (non-optional or optional) with zero stack temps.
+pkg try_ret_slice(g *AGen, eid uint) bool uses alloc mem:
+ if g.clean.len != 0 || !can_ret_slice(g.sm, g.cur_fn, eid): return false
+ sm = g.sm; f = sm.fns[g.cur_fn]; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; is_raw = bty.kind == K_PTR && !is_vb
+ ea = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+ if !is_raw && bty.kind != K_PTR && ea.kind == EK_IDENT && aei.rk == RK_LOCAL && is_sroa_loc(g, aei.r1): return false
+ if is_raw:
+  p = pinned_read(g, ex.a); if p != 0: g.a.mov_reg(14, p) else: _= try_emit_simple(g, ex.a, 14)
+ elif bty.kind == K_PTR:
+  p = pinned_read(g, ex.a); if p == 0 { _= try_emit_simple(g, ex.a, 14); p = 14 }
+  g.a.ldp_off(14, 15, p, 0)
+ elif ea.kind == EK_IDENT && aei.rk == RK_LOCAL:
+  lid = aei.r1
+  if is_sp_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); ld_loc(g, 15, g.sp_len[lid], T_U64) }
+  elif is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); g.a.ldp_off(14, 15, 14, 0) }
+  else { off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, 29, off as int) } else { fp_addr(g, 14, off); g.a.ldp_off(14, 15, 14, 0) } }
+ else:
+  fc = a64_opt4.fold_field(sm, ex.a)
+  p = if fc.kind == 1: self_base(g, 16) else { r = pinned_read(g, fc.base); if r == 0 { _= try_emit_simple(g, fc.base, 14); 14 } else: r }
+  if fc.off <= 504 && (fc.off & 7) == 0: g.a.ldp_off(14, 15, p, fc.off as int)
+  else { g.a.add_sub_const(16, p, fc.off, 16, false); g.a.ldp_off(14, 15, 16, 0) }
+ z_lo = ex.b == NO || small_imm(sm, ex.b) == 0
+ br = 31
+ if !z_lo:
+  br = pinned_read(g, ex.b)
+  if br in 0, 14, 15 { _= try_emit_simple(g, ex.b, 0); br = 0 }
+ er = 15
+ if ex.c != NO:
+  er = pinned_read(g, ex.c)
+  if er in 0, 14, 15 || er == br { _= try_emit_simple(g, ex.c, 1); er = 1 }
+ if !g.unchecked && !is_elid(g, eid) && !is_raw:
+  if !z_lo { g.a.cmp(br, er); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
+  if ex.c != NO { g.a.cmp(er, 15); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
+ if z_lo { g.a.mov_reg(17, 14); if er != 15: g.a.mov_reg(15, er) }
+ else { g.a.sub(15, er, br); a64_chk.emit_scale_add(&g.a, 17, 14, br, 16, sm.ty_size(sm.elem_ty(ei.ty))) }
+ sr = if g.sret_reg != 0: g.sret_reg else { ld64_fp(g, 0, g.sret_off); 0 }
+ g.a.stp_off(17, 15, sr, 0)
+ if sm.is_opt(f.ret) { g.a.movz(1, 1, 0); g.a.str_uoff(1, sr, 1, 16) }
+ if sr != 0: g.a.mov_reg(0, sr)
+ if f.fallible: g.a.movz(1, 0, 0)
+ emit_epilog(g); true
+
+/// Checks that direct-to-sret struct return has no `ptr_param` string field that could alias `sret`.
+pkg ret_struct_str_ok(g *AGen, eid uint) bool:
+ sm = g.sm; f = sm.fns[g.cur_fn]; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; si = sm.structs[sm.tys[f.ret].a]
+ for i..ex.c:
+  fi = sm.tids[ei.ord_s + i]; if fi == NO: continue
+  if sm.sfields[si.f_s + fi].ty == T_STR:
+   ve = sm.ctx.lfields[ex.b + i].val
+   if sm.ctx.exprs[ve].kind == EK_IDENT && sm.einfo[ve].rk == RK_LOCAL && is_ptr_param(g, sm.einfo[ve].r1): return false
+ true
+
+/// True if `BI_STORE(dst, val)` stores a simple `str`/`bytes`/`slice` value directly via `stp`.
+pkg is_bi_store_sp(sm *Sema, ex Expr) bool uses mem:
+ if ex.ival != 2: return false
+ pe = sm.ctx.cargs[ex.d].val; ve = sm.ctx.cargs[ex.d + 1].val
+ pt = sm.tys[sm.einfo[pe].ty].a; pk = sm.tys[pt].kind
+ (pk == K_STR || pk == K_BYTES || pk == K_SLICE) && sm.einfo[ve].ty == pt && a64_opt4.is_simple_str(sm, ve) && !drop_plan.has_temp(sm, ve) && drop_plan.expr_acts(sm, ve).1 == 0
+
+/// Emits zero-spill `BI_STORE(dst, val)` for `str`/`bytes`/`slice` using `stp` directly.
+pkg try_bi_store_sp(g *AGen, ex Expr) bool uses alloc mem:
+ if !is_bi_store_sp(g.sm, ex): return false
+ pe = g.sm.ctx.cargs[ex.d].val; ve = g.sm.ctx.cargs[ex.d + 1].val
+ vex = g.sm.ctx.exprs[ve]
+ if vex.kind == EK_IDENT:
+  lid = g.sm.einfo[ve].r1
+  if is_sroa_loc(g, lid) || ((g.loc_nopin[lid] & 2) != 0 && !a64_opt.is_call_free(g.sm, g.cur_fn, pe)): return false
+ a64_expr.emit_coerce(g, pe, NO, 0)
+ _= a64_opt4.load_str_regs(g, ve, 15, 16)
+ g.a.stp_off(15, 16, 0, 0); emit_expr_acts(g, ve); true
+
+_const_str15(sm *Sema, eid uint) (bool, str) uses mem:
+ if eid == NO || eid >= sm.einfo.len || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return (false, "")
+ ei = sm.einfo[eid]
+ if ei.rk == RK_CONST_STR: return (true, sm.strs[ei.r1])
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_STR: return (true, ex.s)
+ (false, "")
+
+/// Extended compile-time constant folding for string eq/ne, int comparisons, short-circuit `&&`/`||`, `!`, and pure `if`.
+pkg const_u64_ext(sm *Sema, eid uint) bk_util.OptU uses mem:
+ ex = sm.ctx.exprs[eid]; k = ex.kind; tk = sm.tys[sm.einfo[eid].ty].kind
+ if k == EK_UNARY && ex.a == UO_NOT && tk == K_BOOL:
+  c = a64_opt.const_u64(sm, ex.b)
+  if c.ok: return bk_util.OptU{ok=true v=if c.v == 0: 1 else: 0}
+ if k == EK_BINARY && tk == K_BOOL:
+  op = ex.a
+  if op == BO_LAND || op == BO_LOR:
+   ca = a64_opt.const_u64(sm, ex.b)
+   if ca.ok:
+    if op == BO_LAND && ca.v == 0: return bk_util.OptU{ok=true v=0}
+    if op == BO_LOR && ca.v != 0: return bk_util.OptU{ok=true v=1}
+    cb = a64_opt.const_u64(sm, ex.c)
+    if cb.ok: return bk_util.OptU{ok=true v=if cb.v != 0: 1 else: 0}
+   return bk_util.OptU{}
+  if is_cmp(op):
+   lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+   if (op == BO_EQ || op == BO_NE) && sm.is_str_like(lt) && sm.is_str_like(rt):
+    ok1, s1 = _const_str15(sm, ex.b); ok2, s2 = _const_str15(sm, ex.c)
+    if ok1 && ok2: return bk_util.OptU{ok=true v=if (s1 == s2) == (op == BO_EQ): 1 else: 0}
+    return bk_util.OptU{}
+   if !sm.is_opt(lt) && !sm.is_opt(rt):
+    ut = sm.tys[sm.unify(lt, rt)]
+    if ut.kind == K_INT || ut.kind == K_BOOL || (ut.kind == K_ENUM && !sm.enums[ut.a].is_tagged):
+     ca = a64_opt.const_u64(sm, ex.b); cb = a64_opt.const_u64(sm, ex.c)
+     if ca.ok && cb.ok:
+      sg = ut.kind == K_INT && ut.flag
+      v = if op == BO_EQ: ca.v == cb.v elif op == BO_NE: ca.v != cb.v elif op == BO_LT: (if sg: (ca.v as int) < (cb.v as int) else: ca.v < cb.v) elif op == BO_LE: (if sg: (ca.v as int) <= (cb.v as int) else: ca.v <= cb.v) elif op == BO_GT: (if sg: (ca.v as int) > (cb.v as int) else: ca.v > cb.v) else: (if sg: (ca.v as int) >= (cb.v as int) else: ca.v >= cb.v)
+      return bk_util.OptU{ok=true v=if v: 1 else: 0}
+ if k == EK_IF && !drop_plan.has_temp(sm, eid) && drop_plan.expr_acts(sm, eid).1 == 0:
+  d = sm.ctx.ifs[ex.a]
+  if !d.has_bind && d.el_n == 0 && d.th_n == 1 && d.eb_n == 1:
+   cc = a64_opt.const_u64(sm, d.cond)
+   if cc.ok:
+    ts = sm.ctx.stmts[sm.ctx.ids[if cc.v != 0: d.th_s else: d.eb_s]]
+    if ts.kind == SK_EXPR: return a64_opt.const_u64(sm, ts.a)
+ bk_util.OptU{}

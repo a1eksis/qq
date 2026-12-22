@@ -260,7 +260,7 @@ jobs:
         run: python bench/ci_cross.py --verify-windows --dir ci-bins/win-x64
 
   linux-x64:
-    name: Linux x64 (Native ELF + Stage 1-3 C11 + .so + ASan + TSan)
+    name: Linux x64 (Native ELF + 8/8 DDC + Repro + .so + ASan + TSan)
     runs-on: ubuntu-latest
     needs: macos-bootstrap
     timeout-minutes: 25
@@ -277,10 +277,14 @@ jobs:
       - name: Execute & verify native x86_64-linux ELF64 binaries
         run: python3 bench/ci_cross.py --verify-linux --arch x64 --dir ci-bins/linux-x64
 
-      - name: Ensure clang is installed
+      - name: Ensure clang and node are installed
         run: |
-          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+          if ! command -v clang >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang nodejs
+          fi
           clang --version
+          node --version
 
       - name: Setup Rust stable + clippy
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -296,32 +300,28 @@ jobs:
           cargo build --release --bin qqc --bin qq
           cargo test
 
-      - name: Native Linux Stage 1 -> Stage 2 -> Stage 3 C11 fixed point
-        run: |
-          set -euo pipefail
-          QQ_STD=std ./target/release/qqc build -t native -O2 selfhost/src/main.qq -o /tmp/s1
-          QQ_STD=std /tmp/s1 build -t c11 selfhost/src/main.qq -o /tmp/s2.c
-          QQ_STD=std /tmp/s1 build -t native -O2 selfhost/src/main.qq -o /tmp/s2
-          QQ_STD=std /tmp/s2 build -t c11 selfhost/src/main.qq -o /tmp/s3.c
-          cmp /tmp/s2.c /tmp/s3.c
-          echo "OK: Linux x64 Stage 2 == Stage 3 C11 fixed point ($(wc -c < /tmp/s2.c) B)"
+      - name: Full 8/8 Linux x64 DDC self-host bootstrap
+        run: ./selfhost/bootstrap.sh --install
+
+      - name: Strict bit-for-bit reproducibility suite
+        run: QQ_STD=std python3 bench/repro_check.py --strict
 
       - name: Verify native Linux shared & static libraries (-t so / -t staticlib / -t dll)
         run: |
           set -euo pipefail
-          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s2
-          QQ_STD=std python3 bench/test_dylib.py --qq /tmp/s2
+          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq ./bin/qq
+          QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
 
       - name: ASan + UBSan + LSan sanitizer gate (stdlib + portable examples + interfaces)
         run: |
           set -euo pipefail
-          QQ_STD=std python3 bench/torture_sanitizers.py --qq /tmp/s2 --qqc ./target/release/qqc --suite stdlib
+          QQ_STD=std python3 bench/torture_sanitizers.py --qq ./bin/qq --qqc ./target/release/qqc --suite stdlib
           for ex in hello ui_demo kv_demo serde_demo dylib_math ledger frames multi/main interfaces; do
-            QQ_STD=std python3 bench/torture_sanitizers.py --qq /tmp/s2 --qqc ./target/release/qqc --suite examples --filter "$ex"
+            QQ_STD=std python3 bench/torture_sanitizers.py --qq ./bin/qq --qqc ./target/release/qqc --suite examples --filter "$ex"
           done
 
       - name: ThreadSanitizer concurrency & ABA gate (TSan)
-        run: QQ_STD=std python3 bench/torture_tsan.py --qq /tmp/s2 --qqc ./target/release/qqc
+        run: QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
 
   linux-arm64:
     name: Linux ARM64 (Native ELF + .so)
@@ -341,10 +341,14 @@ jobs:
       - name: Execute & verify native aarch64-linux ELF64 binaries
         run: python3 bench/ci_cross.py --verify-linux --arch arm64 --dir ci-bins/linux-a64
 
-      - name: Ensure clang is installed
+      - name: Ensure clang and node are installed
         run: |
-          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+          if ! command -v clang >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang nodejs
+          fi
           clang --version
+          node --version
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -352,21 +356,11 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build Stage 0 + Stage 1 native compiler on Linux ARM64
+      - name: Build Stage 0 and run 8/8 Linux ARM64 DDC bootstrap
         run: |
           set -euo pipefail
           cargo build --release --bin qqc
-          QQ_STD=std ./target/release/qqc build -t native -O2 selfhost/src/main.qq -o /tmp/s1
-
-      - name: Verify direct ARM64 Linux self-compilation
-        env:
-          QQ_STD: std
-        run: |
-          set -euo pipefail
-          args=(build -t aarch64-linux --release --verify-output selfhost/src/main.qq)
-          /tmp/s1 "${args[@]}" -o /tmp/arm-s2
-          /tmp/arm-s2 "${args[@]}" -o /tmp/arm-s3
-          cmp /tmp/arm-s2 /tmp/arm-s3
+          ./selfhost/bootstrap.sh --install
 
       - name: Verify native Linux ARM64 shared library (-t so --emit-header)
-        run: QQ_STD=std python3 bench/ci_cross.py --verify-so --qq /tmp/s1
+        run: QQ_STD=std python3 bench/ci_cross.py --verify-so --qq ./bin/qq

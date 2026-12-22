@@ -1,0 +1,135 @@
+/// Zero-allocation single-pass byte scanner for code, comment, and blank lines.
+
+import std/str
+
+/// Line and byte statistics for a single scanned file.
+struct FileStats:
+ lines,code,comments,blanks,nbytes uint
+ is_binary bool
+
+/// Detect binary content by checking the first 512 bytes for a NUL byte.
+is_binary(data str) bool:
+ limit=if data.len<512: data.len else: 512
+ for i..limit:
+  if data[i]==0: return true
+ false
+
+_at(s str,pos uint,tok str) bool:
+ if tok.len==0||pos+tok.len>s.len: return false
+ s[pos..pos+tok.len]==tok
+
+_at_triple(s str,pos uint,q byte) bool:
+ pos+3<=s.len&&s[pos]==q&&s[pos+1]==q&&s[pos+2]==q
+
+/// Count lines, code, comments, and blanks for a source buffer.
+count_source(data str,spec lang.LangSpec) FileStats:
+ if is_binary(data): return FileStats{nbytes=data.len is_binary=true}
+ st=FileStats{nbytes=data.len}
+ if data.len==0: return st
+ blk_depth uint=0
+ in_triple byte=0
+ triple_is_comment=false
+ in_bt=false
+ pos uint=0
+ while pos<data.len:
+  line_start=pos
+  line_end=data.len
+  if off=str.index_of_byte(data[pos..],'\n'):
+   line_end=pos+off
+   pos=line_end+1
+  else:
+   pos=data.len
+  if line_end>line_start&&data[line_end-1]=='\r': line_end--
+  line=data[line_start..line_end]
+  has_code=false
+  has_comment=false
+  i uint=0
+  while i<line.len:
+   b=line[i]
+   if in_triple!=0:
+    if b==' '||b=='\t' {i++;continue}
+    if triple_is_comment: has_comment=true
+    else: has_code=true
+    if b=='\\'&&i+1<line.len: i+=2
+    elif _at_triple(line,i,in_triple) {in_triple=0;i+=3}
+    else: i++
+    continue
+   if in_bt:
+    has_code=true
+    if b=='`': in_bt=false
+    i++
+    continue
+   if blk_depth>0:
+    if b==' '||b=='\t' {i++;continue}
+    has_comment=true
+    if spec.nested&&_at(line,i,spec.blk_open) {blk_depth++;i+=spec.blk_open.len}
+    elif _at(line,i,spec.blk_close) {blk_depth--;i+=spec.blk_close.len}
+    else: i++
+    continue
+   if b==' '||b=='\t' {i++;continue}
+   if spec.triple_doc&&(_at_triple(line,i,'"')||_at_triple(line,i,'\'')):
+    in_triple=b
+    triple_is_comment=!has_code
+    if triple_is_comment: has_comment=true
+    else: has_code=true
+    i+=3
+    continue
+   if _at(line,i,spec.line_c1)||_at(line,i,spec.line_c2) {has_comment=true;break}
+   if _at(line,i,spec.blk_open) {blk_depth=1;has_comment=true;i+=spec.blk_open.len;continue}
+   if spec.dq_str&&b=='"':
+    has_code=true;i++
+    while i<line.len:
+     if line[i]=='\\'&&i+1<line.len: i+=2
+     elif line[i]=='"' {i++;break}
+     else: i++
+    continue
+   if spec.sq_str&&b=='\'':
+    has_code=true;i++
+    while i<line.len:
+     if line[i]=='\\'&&i+1<line.len: i+=2
+     elif line[i]=='\'' {i++;break}
+     else: i++
+    continue
+   if spec.bt_str&&b=='`':
+    has_code=true;i++
+    closed=false
+    while i<line.len:
+     if line[i]=='`' {i++;closed=true;break}
+     i++
+    if !closed: in_bt=true
+    continue
+   has_code=true;i++
+  st.lines++
+  if has_code: st.code++
+  elif has_comment: st.comments++
+  else: st.blanks++
+ st
+
+test "count rust nested comments and lifetimes":
+ src="// top\n/* outer /* inner */ still comment */\nfn f<'a>(s: &'a str) -> &'a str {\n  let x = \"// not comment\"; // trailing\n\n  s\n}\n"
+ st=count_source(src,lang.lang_spec(1))
+ assert(st.lines==7&&st.code==4&&st.comments==2&&st.blanks==1)
+
+test "count c non-nested block comments":
+ src="/* outer /* not nested */ int x = 1;\nint y = 2;\n"
+ st=count_source(src,lang.lang_spec(2))
+ assert(st.lines==2&&st.code==2&&st.comments==0)
+
+test "count python docstrings vs string expressions":
+ src="# header\n\"\"\"\nmodule doc\n\"\"\"\nx = \"\"\"\nmulti line value\n\"\"\"\n"
+ st=count_source(src,lang.lang_spec(6))
+ assert(st.lines==7&&st.comments==4&&st.code==3&&st.blanks==0)
+
+test "count go multiline backtick strings":
+ src="package main\nconst s = `\n// inside raw string\n`\n// real comment\n"
+ st=count_source(src,lang.lang_spec(4))
+ assert(st.lines==5&&st.code==4&&st.comments==1)
+
+test "count crlf and binary detection":
+ src="a = 1\r\n\r\n// c"
+ st=count_source(src,lang.lang_spec(0))
+ assert(st.lines==3&&st.code==1&&st.comments==1&&st.blanks==1)
+ bin=Buf{}
+ bin.push("abc");bin.push_byte(0);bin.push("def")
+ bst=count_source(bin.as_str(),lang.lang_spec(0))
+ assert(bst.is_binary&&bst.lines==0)

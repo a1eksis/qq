@@ -37,10 +37,12 @@ The safety runner groups its fixtures by subject in [cases/](cases/). In `--both
 Record one JSON line per trial. Give each compiler, model and configuration its own `run` label and use the same task IDs, acceptance tests and retry budget for every run. Each `attempts` entry contains exactly the source or patch the agent emitted that turn. Stop at the first verified pass. Use `pass` for verified solutions, `fail` for unsuccessful trials and `unsupported` with an empty attempts list for unavailable capabilities. Use a distinct task ID for each repetition.
 
 ```json
-{"run":"qq","task":"square","result":"pass","attempts":["square(x) uint:x+x","square(x) uint:x*x"],"inputs":["Implement square(x uint) uint","square(3) expected 9, got 6"]}
+{"run":"qq","task":"square","result":"pass","acceptance":"square-suite-v1","retry_budget":1,"attempts":["square(x) uint:x+x","square(x) uint:x*x"],"inputs":["Implement square(x uint) uint","square(3) expected 9, got 6"]}
 ```
 
 Optionally record one `inputs` string per attempt with the text supplied to the agent, including prompts, source context and compiler feedback. Verify solutions independently. The scorer never executes submissions. Keep transcripts under `.local/`.
+
+Record an `acceptance` identity for the acceptance suite and a nonnegative integer `retry_budget` for the allowed repair turns after the first attempt. Use a version or content digest that identifies the actual suite. The scorer rejects different task-ID sets across runs, unknown fields, empty supported trials, blank source attempts and attempts beyond a recorded budget. For each task, recorded acceptance identities and budgets must match across all runs, including unsupported rows. Legacy rows can omit either metadata field if every run omits it for that task. Each run's `metadata_checked` reports whether every task supplied each field. A true value means the metadata passed these checks. It does not verify the submissions or the suite's quality.
 
 ```sh
 node bench/agent_cost/score.cjs --test
@@ -64,7 +66,7 @@ python3 bench/agent_cost/jsonl/replay.py | node bench/agent_cost/score.cjs
 python3 bench/agent_cost/jsonl/replay.py --control | node bench/agent_cost/score.cjs
 ```
 
-The first command counts submitted source, including the Rust manifest. It excludes generated files and prompt or tool text. The second uses Git to replay a synthetic repair in a temporary copy. It requires exactly two wrong answers from skipping accepted zero-cost records, then all six correct after the patch. Keep this control separate from submissions. One task cannot establish a language ranking.
+The first command counts submitted source, including the Rust manifest. It excludes generated files and prompt or tool text. The second uses Git to replay a synthetic repair in a temporary copy. It requires exactly two wrong answers from skipping accepted zero-cost records, then all six correct after the patch. Both record an acceptance identity derived from the replay script and task specification. Their retry budgets are zero and one respectively. Keep this control separate from submissions. One task cannot establish a language ranking.
 
 ## Performance
 

@@ -661,5 +661,10 @@ main() uses state alloc mem panic:
  mix(d[1..64], a[..63], b[2..], 0.25, 0.75)
  for i..63: assert(d[i+1] == (i as f32)*4.5 + 7.5)
  assert(d[0] == 0.0 && d[64] == 224.0 && seen == 65)
+ for n..65:
+  d[n] = -1.0
+  mix(d[..n], a[..n], b[..n], 0.25, 0.75)
+  for i..n: assert(d[i] == (i as f32)*4.5)
+  assert(d[n] == -1.0)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

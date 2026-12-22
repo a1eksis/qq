@@ -538,6 +538,11 @@ main():
  assert(1.0 / 3.0 == third && third == 1.0 / 3.0 && THIRD == third && 1 / 2 > t && 0.0 <= t <= 1.0 && 0.5 > t && t < 0.5)
  assert((0.5 + 0.25 in u, 1.0) && (u in 0.25, 0.75))
  assert(take_f32(0.5) == 0.5 && take_f32(-1.0) == -1.0 && take_f32(ret_lit()) == 0.5 && take_f32(ret_pi()) == math.PI)
+ assert(math.f64_bits(take_f32(-0.0) as f64) == 0x8000_0000_0000_0000)
+ assert(math.f64_bits(take_f32(0.1) as f64) == 0x3fb9_9999_a000_0000)
+ assert(math.f64_bits(take_f32(1e-45) as f64) == 0x36a0_0000_0000_0000)
+ assert(take_f32(1.000000059604644775390625) == 1.0)
+ assert(take_f32(1.000000059604645) as f64 == 1.00000011920928955078125)
  g1 f32 = id(1.0 + 0.5); g2 f32 = id(math.PI)
  assert(g1 == 1.5 && g2 == math.PI)
  p = Pt{0.5, -1.0}

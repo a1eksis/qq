@@ -19,13 +19,15 @@ encode_fp_imm8(bits uint, dbl bool) uint:
  if (bits & 0x0007ffff) != 0 { return NO }; e = (bits >> 23) & 0xff; if e < 124 || e > 131 { return NO }
  (((bits >> 31) & 1) << 7) | ((if e < 128: 1 else: 0) << 6) | ((e & 3) << 4) | ((bits >> 19) & 15)
 
+pkg fp_literal_bits(s str, dbl bool) uint { f = consts.parse_f64(s); if dbl: _f64_bits(f) else: _f32_bits(f as f32) }
+
 /// Compile-time exact IEEE-754 float constant folding (literals, consts, neg, cast, finite +-*/).
 fp_const_bits(sm *tys.Sema, eid, target_ty uint) FpConst uses mem:
  tdbl = sm.tys[target_ty].a == 64; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty; tk = sm.tys[et].kind
  if ei.rk == tys.RK_CONST:
   if ei.r2 != 0 && tk == tys.K_FLOAT: return FpConst{ok=true bits=_f_conv(ei.r1, sm.tys[et].a == 64, tdbl)}
   if ei.r2 == 0 && (tk == tys.K_INT || tk == tys.K_BOOL) { v = a64_chk.norm_const(ei.r1, sm.tys[et]); return FpConst{ok=true bits=if tdbl: _f64_bits(if sm.is_signed(et): (v as int) as f64 else: v as f64) else: _f32_bits(if sm.is_signed(et): (v as int) as f32 else: v as f32)} }
- if ex.kind == EK_FLOAT && tk == tys.K_FLOAT { f = consts.parse_f64(ex.s); return FpConst{ok=true bits=if tdbl: _f64_bits(f) else: _f32_bits(f as f32)} }
+ if ex.kind == EK_FLOAT && tk == tys.K_FLOAT: return FpConst{ok=true bits=fp_literal_bits(ex.s, tdbl)}
  if ex.kind == EK_INT && tk == tys.K_INT { v = a64_chk.norm_const(ex.ival, sm.tys[et]); return FpConst{ok=true bits=if tdbl: _f64_bits(if sm.is_signed(et): (v as int) as f64 else: v as f64) else: _f32_bits(if sm.is_signed(et): (v as int) as f32 else: v as f32)} }
  if ex.kind == EK_UNARY && ex.a == UO_NEG && tk == tys.K_FLOAT { c = fp_const_bits(sm, ex.b, et); if c.ok: return FpConst{ok=true bits=_f_conv(c.bits ^ (if sm.tys[et].a == 64: (1 << 63) else: (1 << 31)), sm.tys[et].a == 64, tdbl)} }
  if ex.kind == EK_CAST && tk == tys.K_FLOAT { c = fp_const_bits(sm, ex.b, et); if c.ok: return FpConst{ok=true bits=_f_conv(c.bits, sm.tys[et].a == 64, tdbl)} }

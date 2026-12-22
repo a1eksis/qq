@@ -316,6 +316,7 @@ impl Checker<'_> {
                 if self.partial_drop(st, v, "", self.expr_ty[id.0 as usize]) {
                     self.emit_e123(sc, id, sp, format!("cannot move '{n}' with a closed field"));
                 }
+                self.intra_check_move(arena, id, v, sc, st);
                 self.drops.implicit.take(sc, st, v, site);
                 st.moved.insert(v);
                 self.invalidate_owner(sc, st, v, None, id.0 | (1 << 30), sp);
@@ -464,7 +465,7 @@ impl Checker<'_> {
             }
             if !path.is_empty() {
                 self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
-                if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
+                if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
                 if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) {
                     self.invalidate_target_arena(arena, sum, sc, st, target, span);
                 }

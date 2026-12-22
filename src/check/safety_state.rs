@@ -322,7 +322,7 @@ impl Checker<'_> {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
-        if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sc, st, span); }
+        if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sum, sc, st, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
         let index = if !sc.index_roots.is_empty() {
             self.index_slot(arena, target, sc, st, false).map(|s| s.1)
@@ -435,7 +435,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {
-        if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
+        if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
         if st.arena_borrows.is_empty() { return; }
         let mut owns = FxSet::default();
         self.collect_place_owners(arena, target, sum, sc, st, &mut owns);

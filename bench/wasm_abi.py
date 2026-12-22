@@ -92,7 +92,27 @@ console.log('scalar ABI edge cases passed');
     subprocess.run(["node", "--input-type=module"], input=script, text=True, check=True, timeout=30)
 
 
-def check(qq: Path, target: str, release: bool):
+def typescript_check(wasm: Path, tsc: Path):
+    consumer = wasm.parent / "consumer.mts"
+    consumer.write_text("""import { bindExports } from BINDINGS;
+declare const instance: WebAssembly.Instance;
+const api = bindExports(instance);
+const wide: bigint = api.as_wide(9007199254740993n);
+const safe: bigint = api.as_wide(Number.MAX_SAFE_INTEGER);
+// @ts-expect-error uint parameters reject strings
+api.as_wide('1');
+// @ts-expect-error generated declarations reject missing exports
+api.missing_export();
+""".replace("BINDINGS", json.dumps("./" + wasm.with_suffix(".mjs").name)))
+    for resolution, module in (("NodeNext", "NodeNext"), ("Bundler", "ESNext")):
+        subprocess.run([str(tsc), "--strict", "--noEmit", "--target", "ES2022",
+                        "--module", module, "--moduleResolution", resolution,
+                        "--lib", "ES2022,DOM", str(consumer)],
+                       cwd=wasm.parent, check=True, timeout=30)
+        print(resolution, "strict TypeScript bindings passed")
+
+
+def check(qq: Path, target: str, release: bool, tsc: Path | None = None):
     with tempfile.TemporaryDirectory() as temp:
         roots = [Path(temp) / "first", Path(temp) / "second"]
         outputs = []
@@ -104,14 +124,16 @@ def check(qq: Path, target: str, release: bool):
             build(qq, target, release, out, source, verify=True)
             outputs.append(out / "app.wasm" if target == "web" else out)
         node_check(outputs[0])
-        for suffix in (".wasm", ".abi.json", ".mjs", ".d.ts"):
+        if tsc:
+            typescript_check(outputs[0], tsc)
+        for suffix in (".wasm", ".abi.json", ".mjs", ".d.mts", ".d.ts"):
             first, second = [out.with_suffix(suffix).read_bytes() for out in outputs]
             assert first == second, (target, release, suffix)
             assert b"/tmp/" not in first, (target, release, suffix)
         source = roots[0] / "app.qq"
         plain = roots[0] / "plain.wasm"
         build(qq, "wasm32", release, plain, source, exports=[])
-        assert not any(plain.with_suffix(suffix).exists() for suffix in (".abi.json", ".mjs", ".d.ts"))
+        assert not any(plain.with_suffix(suffix).exists() for suffix in (".abi.json", ".mjs", ".d.mts", ".d.ts"))
         subprocess.run(["node", "-e", "const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.customSections(m,'qq.abi').length)process.exit(1)", str(plain)], check=True)
     print(target, "release" if release else "dev", "metadata, bindings and reproducibility passed")
 
@@ -120,8 +142,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--web", action="store_true", help="also verify browser bundle sidecars")
+    parser.add_argument("--tsc", type=Path, help="also check declarations with this TypeScript compiler")
     args = parser.parse_args()
     compiler = args.qq.resolve()
     for target in (["wasm32", "web"] if args.web else ["wasm32"]):
         for release in (False, True):
-            check(compiler, target, release)
+            check(compiler, target, release, args.tsc.resolve() if args.tsc else None)

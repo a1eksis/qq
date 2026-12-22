@@ -22,8 +22,12 @@ _at_most(a,b _Bound) bool:
  a.n<=b.n
 
 // Only read local bounds when every intervening operand is side-effect-free.
-_slice_bounds(sm *Sema,id uint,dynamic bool) ?_Span:
+_part(sc *SCtx,id uint,dynamic bool) ?_Span:
+ sm=sc.sm; ei=sm.einfo[id]
+ if dynamic && ei.rk==RK_LOCAL: return sc.splits.get(ei.r1)
+ // An outer [..] preserves the inner range without evaluating any new bounds.
  e=sm.ctx.exprs[id]
+ while e.kind==EK_SLICE && e.b==NO && e.c==NO && sm.ctx.exprs[e.a].kind==EK_SLICE: e=sm.ctx.exprs[e.a]
  if e.kind!=EK_SLICE: return none
  base=sm.einfo[e.a]
  if base.rk!=RK_LOCAL || base.ty==NO: return none
@@ -37,13 +41,35 @@ _slice_bounds(sm *Sema,id uint,dynamic bool) ?_Span:
  if !lo.local && !hi.local && lo.n>hi.n: return none
  _Span{base.r1 lo hi}
 
-struct _Named: id uint, span _Span
-struct Facts: named Vec<_Named>, addressed Vec<uint>, string_input bool
+struct _Named: id,depth uint, span _Span
+struct Facts: named Vec<_Named>, addressed Vec<uint>, depth uint, string_input bool
 
-Facts.clear() { named.clear(); addressed.clear(); string_input=false }
+Facts.clear() { named.clear(); addressed.clear(); depth=0; string_input=false }
+
+// A replacement holds only along paths through this block. Retired facts
+// stay retired across the join, even if the block never executes.
+pkg Facts.leave_block():
+ i=named.len
+ while i>0 && named[i-1].depth==depth: i--
+ if i<named.len: named.truncate(i)
+ depth--
 
 _touches(x _Span,v uint) bool:
  x.root==v || (x.lo.local && x.lo.n==v) || (x.hi.local && x.hi.n==v)
+
+// A subslice lies inside its parent, but their bounds have different origins.
+// Visit children first and stop at the nearest common descriptor.
+_common(parts const []_Span) bool:
+ for i in 1..parts.len: if parts[i].root!=parts[0].root: return false
+ true
+
+Facts.align(parts []_Span) bool:
+ i=named.len
+ while !_common(parts):
+  if i==0: return false
+  i--; e=named[i]
+  for k..parts.len: if parts[k].root==e.id: parts[k]=e.span
+ true
 
 // Each slice checks lo <= hi before the call. A path orders even distant slices.
 // Cache the original argument slots. Scalar operands never share the proof.
@@ -55,12 +81,11 @@ _slice_chain(sc *SCtx,first,count uint) uint:
   id=sc.sm.ctx.cargs[first+i].val
   if reserve.scalar_leaf(sc.sm,id): continue
   part=_part(sc,id,true) else return 0
-  if n!=0 && spans[0].root!=part.root: return 0
   for v in sc.splits.addressed: if _touches(part,v): return 0
   spans[n]=part
   slots|=1<<safety_store.slot(i)
   n++
- if n<3: return 0
+ if n<3 || !sc.splits.align(spans[..n]): return 0
  before uint[64]
  for i..n:
   for j..n:
@@ -76,10 +101,7 @@ _slice_chain(sc *SCtx,first,count uint) uint:
 
 // A write on any path retires the proof, including changes to the split point.
 Facts.forget(v uint):
- i=named.len
- while i>0:
-  i--; e=named[i]
-  if e.id==v || _touches(e.span,v): _=named.swap_remove(i)
+ named.retain(|e| e.id!=v && !_touches(e.span,v))
 
 // An indirect write can replace an input string without adding a local owner.
 invalidate_records(sc *SCtx,st *State,v,writer,field uint):
@@ -105,17 +127,26 @@ address(sc *SCtx,v,ty uint) uses alloc:
  if ty==NO || (ty!=T_U64 && !(sc.sm.tys[ty].kind in K_SLICE,K_BYTES)): return
  if !safety_util.has_u(&sc.splits.addressed,v): sc.splits.addressed.push(v)
 
-bind(sc *SCtx,v,id uint) uses alloc:
- x=_slice_bounds(sc.sm,id,true) else return
- sc.splits.forget(v)
- for a in sc.splits.addressed:
+pkg Facts.remember(v uint,x _Span) uses alloc:
+ for a in addressed:
   if a==v || _touches(x,a): return
- sc.splits.named.push(_Named{v x})
+ named.push(_Named{v depth x})
 
-_part(sc *SCtx,id uint,dynamic bool) ?_Span:
- ei=sc.sm.einfo[id]
- if dynamic && ei.rk==RK_LOCAL: return sc.splits.get(ei.r1)
- _slice_bounds(sc.sm,id,dynamic)
+bind(sc *SCtx,v,id uint) uses alloc:
+ sc.splits.forget(v)
+ if x=_part(sc,id,true): sc.splits.remember(v,x)
+
+// Existing subslices still describe the old storage. Keep its enclosing
+// interval before resolving a replacement that may itself be a subslice.
+pkg replace_slice(sc *SCtx,v,ty,id uint) ?_Span:
+ if ty==NO || !(sc.sm.tys[ty].kind in K_SLICE,K_BYTES): return none
+ parent=sc.splits.get(v)
+ if p=parent:
+  for i..sc.splits.named.len:
+   if sc.splits.named[i].span.root==v: sc.splits.named[i].span=p
+ x=_part(sc,id,true) else return none
+ if x.root==v: return parent
+ x
 
 disjoint(sc *SCtx,lhs,rhs uint,pair bool,method bool=false) bool:
  x=_part(sc,lhs,pair) else return false
@@ -124,25 +155,33 @@ disjoint(sc *SCtx,lhs,rhs uint,pair bool,method bool=false) bool:
   for v in sc.splits.addressed:
    if _touches(x,v) || _touches(y,v): return false
  if method || sc.splits.named.len>0: sc.dl.proof_uses++
- _separate(x,y)
+ sc.splits.separate(x,y)
 
 Facts.get(v uint) ?_Span:
  for e in named:
   if e.id==v: return e.span
  none
 
-_separate(x,y _Span) bool:
+Facts.separate(x,y _Span) bool:
+ if x.root!=y.root:
+  parts=[x,y]
+  if !align(parts): return false
+  x=parts[0]; y=parts[1]
  // Bounds checks rule out reversed slices, so hi<=lo means empty.
- x.root==y.root && (_at_most(x.hi,y.lo) || _at_most(y.hi,x.lo) || _at_most(x.hi,x.lo) || _at_most(y.hi,y.lo))
+ _at_most(x.hi,y.lo) || _at_most(y.hi,x.lo) || _at_most(x.hi,x.lo) || _at_most(y.hi,y.lo)
 
-separate_named(sc *SCtx,st *State,a,b,key,via uint,chain *uint) bool uses alloc:
- if a==NO || sc.splits.named.len<2: return false
- x=sc.splits.get(a) else return false
+separate_writer(sc *SCtx,st *State,a,slice_id,b,key,via uint,chain *uint) bool uses alloc:
+ if (a==NO && slice_id==NO) || sc.splits.named.len==0: return false
  y=sc.splits.get(b) else return false
+ if slice_id!=NO:
+  part=_part(sc,slice_id,true) else return false
+  sc.dl.proof_uses++
+  return sc.splits.separate(part,y)
+ x=sc.splits.get(a) else return false
  sc.dl.proof_uses++
- if _separate(x,y): return true
+ if sc.splits.separate(x,y): return true
  // Only live views passed together in this call can witness a chain.
- if via==NO || sc.in_trust || x.root!=y.root || sc.splits.named.len<3: return false
+ if via==NO || sc.in_trust || sc.splits.named.len<3: return false
  sm=sc.sm; ctx=sm.ctx; id=key^(1<<30)
  if id>=ctx.exprs.len: return false
  call=ctx.exprs[id]
@@ -280,24 +319,54 @@ _ordered(sc *SCtx,first,n,params,i,j uint,chain *uint) bool:
  pair=(1<<safety_store.slot(i))|(1<<safety_store.slot(j))
  (*chain&pair)==pair
 
+_operand_call(sc *SCtx,callee uint) (uint,bool):
+ sm=sc.sm; fn_=sm.einfo[callee]; f=fn_.r1
+ if fn_.rk!=RK_FN && fn_.rk!=RK_METHOD: return (NO,false)
+ if sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return (NO,false)
+ (f,(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0)
+
+_split_receiver(sc *SCtx,f,recv uint) bool uses alloc:
+ sm=sc.sm; base=sm.einfo[recv]
+ if base.rk!=RK_LOCAL || !safety_field.isolated_storage(sm,base.ty) || sc.sum.is_owning_ty(sm,base.ty): return false
+ sig=&sm.fns[f]
+ !sig.has_trust && !sig.has_arena_trust && ((sig.decl_eff|sig.inf_eff)&EFF_MEM)==0
+
+// Use the actual writer. Other arguments may be disjoint from a live view
+// even when this inline slice overlaps it.
+pkg inline_slice(sc *SCtx,id,key,via uint) uint uses alloc:
+ if sc.in_trust || sc.splits.named.len==0 || via==NO: return NO
+ sm=sc.sm; ctx=sm.ctx; call=key^(1<<30)
+ if !(sm.tys[via].kind in K_SLICE,K_BYTES) || call>=ctx.exprs.len: return NO
+ ex=ctx.exprs[call]
+ if ex.kind!=EK_CALL: return NO
+ f,no_escape=_operand_call(sc,ex.a)
+ if !no_escape: return NO
+ fn_=sm.einfo[ex.a]
+ if fn_.rk==RK_METHOD:
+  if fn_.r2!=0 || !_split_receiver(sc,f,ctx.exprs[ex.a].a): return NO
+ elif sm.fns[f].recv!=NO: return NO
+ writer=NO
+ for i..ctx.explicit_args(&ex):
+  arg=ctx.cargs[ex.d+i].val
+  if ctx.exprs[arg].kind<=EK_NONE || reserve.scalar_leaf(sm,arg): continue
+  part=_part(sc,arg,true) else return NO
+  for v in sc.splits.addressed: if _touches(part,v): return NO
+  if arg==id: writer=id
+ writer
+
 // Only relax the conflict between these operands, never the mutation checks.
 sibling_args(sc *SCtx,st *State,id,i,j uint,chain *uint) bool uses alloc:
  sm=sc.sm; ctx=sm.ctx; ex=ctx.exprs[id]
  if ex.kind!=EK_CALL: return false
- fn_=sm.einfo[ex.a]; f=fn_.r1
- if fn_.rk!=RK_FN && fn_.rk!=RK_METHOD: return false
- if sm.fns[f].par_n>=64 || sc.sum.stores.has(f): return false
- no_escape=(sc.sum.ret_b[f]|sc.sum.ret_a[f]|sc.sum.stores_global[f])==0
+ fn_=sm.einfo[ex.a]; f,no_escape=_operand_call(sc,ex.a)
+ if f==NO: return false
  n=ctx.explicit_args(&ex)
  if fn_.rk==RK_METHOD:
   if !no_escape || fn_.r2!=0: return false
   recv=ctx.exprs[ex.a].a
   // Group zero is the receiver. Explicit operands stay in source order.
   if i>0 && j>0:
-   base=sm.einfo[recv]
-   if base.rk!=RK_LOCAL || !safety_field.isolated_storage(sm,base.ty) || sc.sum.is_owning_ty(sm,base.ty): return false
-   sig=&sm.fns[f]
-   if sig.has_trust || sig.has_arena_trust || ((sig.decl_eff|sig.inf_eff)&EFF_MEM)!=0: return false
+   if !_split_receiver(sc,f,recv): return false
    if !_pair(sm,ex.d,n,i-1,j-1): return _ordered(sc,ex.d,n,sm.fns[f].par_n,i-1,j-1,chain)
    return disjoint(sc,ctx.cargs[ex.d+i-1].val,ctx.cargs[ex.d+j-1].val,true,true)
   if i!=0 || j!=1 || n!=1: return false

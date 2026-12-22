@@ -38,6 +38,7 @@ struct FnCtx:
  eff_edges Vec<EffEdge>
  closure_pairs Vec<closure.Rebind>; forwards Vec<closure.Flow>
  edge_seen map.U64Map
+ len_sites Vec<suggest.LenSite>
 
 FnCtx.push_scope(): depth++
 FnCtx.pop_scope():
@@ -115,7 +116,7 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
      if fc.sm.globals[gi].val!=NO: _=_check_global(&fc,gi,true)
    drop_emit.materialize_bodies(fc.sm)
   closure.resolve_bounds(&fc)
-  for fi2..fc.sm.fns.len: report_miss_eff(fc.sm, fi2)
+  for fi2..fc.sm.fns.len: report_miss_eff(&fc, fi2)
   ccall.report_iface_effects(fc.sm)
   if valid:
    check_freestanding(fc.sm, freestanding); safety_stack.check_stack_limit(fc.sm, has_sl, stack_limit)
@@ -288,20 +289,20 @@ _check_global(fc *FnCtx, gi uint, rep bool) uint:
  elif rep && infer.contains_void(sm,t): _=infer.value_error(fc,g.val)
  if rep && (fc.eff & EFF_ENF) != 0 { g2 = sm.globals.ptr[gi]; err_code(sm.ctx, "E105", g2.file, g2.line, g2.col, trust { pool.join2(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "global '", g2.name, "' initializer performs disallowed effect(s): "), fmt_eff(&sm.ctx.sp, fc.eff & EFF_ENF)) }) }
  t
-pkg report_miss_eff(sm *Sema, fid uint) uses alloc mem io:
- fp = &sm.fns[fid]
- if fp.is_priv { closure.report_effects(sm.ctx, fp); return }
+pkg report_miss_eff(fc *FnCtx, fid uint) uses alloc mem io:
+ fp = &fc.sm.fns[fid]
+ if fp.is_priv { closure.report_effects(fc.sm.ctx, fp); return }
  if fp.is_test: return
  miss = (decl_required(fp) & (~fp.decl_eff)) & EFF_ENF
- if miss == 0: return
- f = *fp
- if drop_plan.is_helper(sm, fid): return
+ if miss==0 || drop_plan.is_helper(fc.sm,fid): return
+ hint,site=if (miss&EFF_MEM)!=0: suggest.len_hint(fc,fid) else: ("",SourceLoc{})
+ _emit_miss(fc.sm,fid,miss,hint,site)
+_emit_miss(sm *Sema,fid,miss uint,hint str,site SourceLoc) uses alloc mem io:
+ f=sm.fns[fid]
  if f.is_mono && f.decl!=0: f.name=sm.ctx.fndecls[(f.decl as uint)-1].name
  ms = fmt_eff(&sm.ctx.sp, miss)
- needs_mem = (miss & EFF_MEM) != 0
- hint = if needs_mem: suggest.truncate_hint(sm, f.module, f.body_s, f.body_n) else: ""
  msg = pool.join3(&sm.ctx.sp, pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' performs undeclared effect(s): "), ms, hint)
- if needs_mem || f.decl==0 { err_code(sm.ctx,"E105",f.file,f.line,f.col,msg); return }
+ if (miss&EFF_MEM)!=0 || f.decl==0 { err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,FX_NONE,0,"",mutation=site); return }
  fd=&sm.ctx.fndecls[(f.decl as uint)-1]; fk=if fd.eff_at==fd.err_at: FX_ADD_EFF else: FX_MORE_EFF
  err_fix_at(sm.ctx,"E105",f.file,f.line,f.col,msg,fk,fd.eff_at as uint,ms)
 pkg check_fn(fc *FnCtx, fid uint) bool:
@@ -309,6 +310,7 @@ pkg check_fn(fc *FnCtx, fid uint) bool:
  prev_md = sm.mono_depth; sm.mono_depth = sm.fn_mdepth.get(fid) ?? 0
  reflect_exp.maybe_expand_fn(fc, fid)
  if sm.einfo.len < sm.ctx.exprs.len || sm.sinfo.len < sm.ctx.stmts.len: sm.sync_tables()
+ if fid<fc.len_sites.len: fc.len_sites[fid]=suggest.LenSite{}
  f = sm.fns[fid]
  fc._reset(fid, f.module, f.recv, f.sub_s, f.sub_n, true); fc.decl_eff = f.decl_eff; fc.cap_s = f.cap_s; fc.cap_n = f.cap_n
  for i..f.par_n:
@@ -384,7 +386,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
  if k == SK_ASSIGN { safety_chk.check_assign(fc, sid, st); return T_VOID }
  if k == SK_INCDEC:
   before = ctx.errs
-  tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE); safety_chk.check_std_field_write(fc, st.a)
+  tt = cexpr.check_expr_m(fc, st.a, NO, cexpr.MODE_WRITE); safety_chk.check_std_field_write(fc, st.a, if st.flag: AO_ADD else: AO_SUB)
   if fc.sm.is_ptr(tt): fc.eff |= EFF_MEM
   if fc.report && is_const_lval(fc, st.a): safety_chk.report_const_write(fc, st, fc.sm.einfo[st.a].rk)
   _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)

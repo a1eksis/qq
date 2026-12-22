@@ -124,6 +124,29 @@ impl Checker<'_> {
         }
     }
 
+    // Follow only calls that pass a private implementation's mem effect to the caller.
+    fn len_hint(&self, root: usize) -> (&'static str, Option<Span>) {
+        if self.len_sites.is_empty() { return ("", None); }
+        let mut seen = super::fx::FxSet::default();
+        let mut pending = std::collections::VecDeque::from([root]);
+        seen.insert(root);
+        while let Some(fi) = pending.pop_front() {
+            if let Some(&(span, hint)) = self.len_sites.get(&fi) { return (hint, Some(span)); }
+            let caller = FnId(fi as u32);
+            // An adapter can pass a type-only effect to the caller that supplied
+            // the callback. Prefer ordinary edges when they already require mem.
+            let plain = self.fn_type_subst.contains_key(&caller)
+                && self.type_only.get(&fi).is_none_or(|m| m.0 & Effects::MEM.0 == 0);
+            for &(ci, trusted, kind) in self.eff_callees[fi].iter().rev() {
+                let f = &self.fns[ci];
+                if trusted || !f.is_private || f.inferred_effects.0 & Effects::MEM.0 == 0 { continue; }
+                if plain && (kind == EdgeKind::TypeDependent || self.forwarded_effects(Some(caller), ci).0 & Effects::MEM.0 != 0) { continue; }
+                if seen.insert(ci) { pending.push_back(ci); }
+            }
+        }
+        ("", None)
+    }
+
     pub(super) fn report_effects(&mut self, arena: &crate::ast::Arena) {
         // A closure may acquire effects through calls or implicit cleanup.
         let calls = self.closure_bounds.calls(&self.fns, |id| self.fn_captures.contains_key(&id));
@@ -154,7 +177,7 @@ impl Checker<'_> {
         for (span, miss) in invalid {
             self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", miss.format()));
         }
-        for (fid, mi, _, _, body) in &self.fn_bodies {
+        for (fid, ..) in &self.fn_bodies {
             let fi = fid.0 as usize;
             let f = &self.fns[fi];
             if f.is_private || f.is_test { continue; }
@@ -162,13 +185,14 @@ impl Checker<'_> {
             if !missing.is_empty() {
                 let effects = missing.format();
                 let needs_mem = missing.0 & Effects::MEM.0 != 0;
-                let hint = if needs_mem && self.stmts_mutate_vec_buf_len(arena, *mi, body) { " (use .truncate() or .clear())" } else { "" };
+                let (hint, site) = if needs_mem { self.len_hint(fi) } else { ("", None) };
                 let name = f.display_name(&self.types);
                 let suffix = f.name.find('$').map_or("", |i| &f.name[i..]);
                 let name = name.strip_suffix(suffix).unwrap_or(&name);
                 let msg = format!("function '{name}' performs undeclared effect(s): {effects}{hint}");
                 if needs_mem {
                     self.diags.error("E105", f.span, msg);
+                    self.diags.items.last_mut().unwrap().mutation = site;
                     continue;
                 }
                 let (start, at) = self.header_ends.get(fi).copied().unwrap_or_default();

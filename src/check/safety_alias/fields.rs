@@ -2,6 +2,50 @@
 use super::*;
 use super::super::{safety::cursor, safety_arena, safety_util};
 
+impl Splits {
+    pub(super) fn get(&self, v: VarId) -> Option<Range> {
+        self.named.iter().find(|(id, ..)| *id == v).map(|&(_, _, r)| r)
+    }
+
+    // A write on any path retires the proof, including changes to the split point.
+    pub fn forget(&mut self, v: VarId) {
+        self.named.retain(|&(id, _, range)| id != v && !range.touches(v));
+    }
+
+    // A new descriptor is known only on paths through this block. Never
+    // restore a fact retired by an assignment in a branch or loop.
+    pub fn leave_block(&mut self) {
+        while self.named.last().is_some_and(|e| e.1 == self.depth) { self.named.pop(); }
+        self.depth -= 1;
+    }
+
+    pub fn remember(&mut self, v: VarId, range: Range) {
+        if !self.addressed.iter().any(|&id| id == v || range.touches(id)) {
+            self.named.push((v, self.depth, range));
+        }
+    }
+
+    // A subslice lies inside its parent, but their bounds have different origins.
+    // Visit children first and stop at the nearest common descriptor.
+    pub(super) fn align(&self, spans: &mut [Range]) -> bool {
+        let mut parents = self.named.iter().rev();
+        while spans[1..].iter().any(|s| s.root != spans[0].root) {
+            let Some(&(id, _, parent)) = parents.next() else { return false };
+            for s in &mut *spans {
+                if s.root == id { *s = parent; }
+            }
+        }
+        true
+    }
+
+    pub(super) fn separate(&self, x: Range, y: Range) -> bool {
+        let mut pair = [x, y];
+        if !self.align(&mut pair) { return false; }
+        let [a, b] = pair;
+        a.lo == a.hi || b.lo == b.hi || a.hi.at_most(b.lo) || b.hi.at_most(a.lo)
+    }
+}
+
 pub(in super::super) fn std_container_ext_mut_ptr(types: &TypeArena, m: super::super::safety_util::ModMeta<'_>, si: &StructInfo, seen: &mut Vec<TyId>) -> Option<bool> {
     let mn = safety_util::std_short_name(m, si.module)?;
     if mn == "map" {
@@ -56,6 +100,70 @@ impl Checker<'_> {
         if transfer && let Some(root) = out.get_mut(start) { root.3 = Access::Transfer; }
     }
 
+    // Taking &place gives access to the place itself plus any transitive borrows held in its value.
+    // Mutable pointers grant exclusive access to transitive owners only when the pointee type holds
+    // an external mutable pointer/slice; `const *` is deeply const (except interior-mutable Cells).
+    fn push_address(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, out: &mut Vec<PlaceBorrow>) {
+        self.push_keys(arena, id, mutable, sc, st, out);
+        if let Expr::Index { base, .. } = *arena.get_expr(id).0
+            && self.is_ty(base, |t| matches!(t, Ty::Bytes | Ty::Slice { .. }))
+        {
+            let via = match self.expr_res.get(&base) {
+                Some(ExprRes::Local(n)) => sc.lookup(n).map(|v| format!("#{v}")),
+                _ => None,
+            };
+            let acc: Access = mutable.into();
+            for o in self.expr_owners(arena, base, sum, sc, st).0 {
+                out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), acc));
+            }
+            let mut gs = FxSet::default();
+            self.expr_globals(arena, base, sc, st, &mut gs);
+            for g in gs {
+                let (k, nm) = self.glob_alias_entry(g);
+                out.push((k, nm, via.clone().unwrap_or_default(), acc));
+            }
+            return;
+        }
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY || !safety_util::is_escape_ty(&self.types, ty, &mut Vec::new()) { return; }
+        let trans_mut = mutable && safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), ty, &mut Vec::new());
+        let mut cur = id;
+        while let Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base)
+            | Expr::Cast { inner: base, .. } | Expr::Try(base) = *arena.get_expr(cur).0
+        {
+            cur = base;
+        }
+        let mut bs = FxSet::default();
+        let mut inh = FxSet::default();
+        let mut gs = FxSet::default();
+        match self.expr_res.get(&cur) {
+            Some(ExprRes::Local(_) | ExprRes::SelfField(..) | ExprRes::WithField(..)) => {
+                let vid = match self.expr_res.get(&cur) {
+                    Some(ExprRes::Local(n)) => sc.lookup(n),
+                    Some(ExprRes::SelfField(..)) => sc.self_vid,
+                    Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)),
+                    _ => None,
+                };
+                if let Some(v) = vid {
+                    if let Some(os) = st.borrows.get(&v) {
+                        for &o in os {
+                            bs.insert(o);
+                            if st.inherited.contains(&(v, o)) { inh.insert(o); }
+                        }
+                    }
+                    if let Some(gl) = st.glob_alias.get(&v) { gs.extend(gl.iter().copied()); }
+                }
+            }
+            Some(ExprRes::Global(_) | ExprRes::Capture(..)) => {}
+            _ => {
+                bs.extend(self.expr_owners(arena, cur, sum, sc, st).0);
+                self.expr_globals(arena, cur, sc, st, &mut gs);
+            }
+        }
+        for o in bs { out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), (trans_mut && !inh.contains(&o)).into())); }
+        for g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), trans_mut.into())); }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_arg_borrows(&self, arena: &Arena, arg: ExprId, is_mut: bool, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<PlaceBorrow>) {
         let is_boxed_iface = self.expr_iface_box.contains_key(&arg) || self.is_ty(arg, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }));
@@ -80,7 +188,7 @@ impl Checker<'_> {
                 };
                 if keyed { return self.push_keys(arena, *base, eff_mut, sc, st, out); }
             }
-            Expr::Cast { inner, .. } => { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); return; }
+            Expr::Cast { inner, .. } => { if self.is_escape_expr_ty(arg) { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); } return; }
             Expr::StructLit { fields, .. } => {
                 // Moving a record copies its strings. Their bytes still conflict with writers.
                 let shared = eff_mut && !is_boxed_iface && sum.is_move_expr(&self.types, &self.expr_ty, arg)
@@ -231,18 +339,70 @@ impl Checker<'_> {
         }
     }
 
+    // Existing subslices still describe the old storage. Keep its enclosing
+    // interval before evaluating a replacement that may itself be a subslice.
+    pub(in super::super) fn replace_slice(&self, arena: &Arena, sc: &mut SCtx, v: VarId, ty: TyId, rhs: ExprId) -> Option<Range> {
+        if ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) { return None; }
+        let parent = sc.splits.get(v);
+        if let Some(p) = parent {
+            for (_, _, x) in &mut sc.splits.named {
+                if x.root == v { *x = p; }
+            }
+        }
+        let x = self.slice_arg(arena, sc, rhs, true)?;
+        if x.root == v { parent } else { Some(x) }
+    }
+
+    fn operand_call(&self, sum: &SafetySummaries, id: ExprId) -> Option<(usize, Option<ExprId>, bool)> {
+        let (f, recv) = match self.expr_res.get(&id)? {
+            ExprRes::Fn(f) => (f.0 as usize, None),
+            ExprRes::MethodCall { func, recv } => (func.0 as usize, Some(*recv)),
+            _ => return None,
+        };
+        if self.fns[f].params.len() >= 64 || !sum.fn_stores_arg[f].is_empty() { return None; }
+        Some((f, recv, sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0))
+    }
+
+    fn split_receiver(&self, sum: &SafetySummaries, f: usize, base: ExprId) -> bool {
+        let sig = &self.fns[f];
+        self.is_local_expr(base) && self.isolated_storage(self.expr_ty[base.0 as usize], &mut 32)
+            && !sum.is_owning_expr(&self.types, &self.expr_ty, base) && !sig.has_trust && !sig.has_arena_trust
+            && (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 == 0
+    }
+
+    // Preserve the actual inline writer's interval. A disjoint argument cannot
+    // stand in for it, since another live view may overlap only the writer.
+    pub(in super::super) fn computed_writer(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, key: u32,
+        (id, via, store): (ExprId, Option<TyId>, bool)) -> Option<Writer> {
+        if store || self.guard_update(sc, sum, id, key) {
+            return self.guard_receiver(sc, id).map(|v| Writer::Local(v, None));
+        }
+        if !matches!(arena.get_expr(id).0, Expr::Slice { .. }) {
+            return self.offset_local(arena, sc, id, via).map(|v| Writer::Local(v, None));
+        }
+        let ty = via?;
+        if sc.in_trust || sc.splits.named.is_empty() || ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) { return None; }
+        let call = ExprId(key ^ (1 << 30));
+        let (f, recv, true) = self.operand_call(sum, call)? else { return None };
+        if let Some(base) = recv {
+            if !self.split_receiver(sum, f, base) { return None; }
+        } else if self.fns[f].recv.is_some() || self.fns[f].recv_enum.is_some() { return None; }
+        let Expr::Call { args, .. } = arena.get_expr(call).0 else { return None };
+        let mut writer = None;
+        for arg in args {
+            if literal(arena, arg.value) || self.scalar_leaf(arena, arg.value, false) { continue; }
+            let part = self.slice_arg(arena, sc, arg.value, true)?;
+            if sc.splits.addressed.iter().any(|&v| part.touches(v)) { return None; }
+            if arg.value == id { writer = Some(Writer::Slice(part)); }
+        }
+        writer
+    }
+
     // Only relax the conflict between these operands, never the mutation checks.
     pub(super) fn sibling_args(&self, (arena, sum, st): Inputs<'_>, sc: &mut SCtx, id: ExprId, i: usize, j: usize, chain: &mut Option<u64>) -> bool {
         let Expr::Call { args, .. } = arena.get_expr(id).0 else { return false };
-        let (fid, recv) = match self.expr_res.get(&id) {
-            Some(ExprRes::Fn(f)) => (*f, None),
-            Some(ExprRes::MethodCall { func, recv }) => (*func, Some(*recv)),
-            _ => return false,
-        };
-        let sig = &self.fns[fid.0 as usize];
-        if sig.params.len() >= 64 || !sum.fn_stores_arg[fid.0 as usize].is_empty() { return false; }
-        let f = fid.0 as usize;
-        let no_escape = sum.fn_ret_borrows[f] | sum.fn_ret_arena[f] | sum.fn_stores_global[f] == 0;
+        let Some((f, recv, no_escape)) = self.operand_call(sum, id) else { return false };
+        let sig = &self.fns[f];
         // Evaluating other arguments cannot change the split point or either descriptor.
         let pair = |i: usize, j: usize| {
             i < args.len() && j < args.len() && i != j && args.iter().enumerate().all(|(k, arg)|
@@ -264,15 +424,13 @@ impl Checker<'_> {
             }
             // Group zero is the receiver. Explicit operands stay in source order.
             if i == 0 || j == 0 { return false; }
-            if !self.is_local_expr(base) || !self.isolated_storage(self.expr_ty[base.0 as usize], &mut 32)
-                || sum.is_owning_expr(&self.types, &self.expr_ty, base) || sig.has_trust || sig.has_arena_trust
-                || (sig.declared_effects.0 | sig.inferred_effects.0) & Effects::MEM.0 != 0 { return false; }
+            if !self.split_receiver(sum, f, base) { return false; }
             if !pair(i - 1, j - 1) { return ordered(sc, i - 1, j - 1); }
             let Some(x) = self.slice_arg(arena, sc, args[i - 1].value, true) else { return false };
             let Some(y) = self.slice_arg(arena, sc, args[j - 1].value, true) else { return false };
             if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v)) { return false; }
             sc.auto.proof_uses += 1;
-            return x.separate(y);
+            return sc.splits.separate(x, y);
         }
         if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
         let local = |k: usize| args.get(k).is_some_and(|p| self.is_local_expr(p.value));
@@ -286,7 +444,7 @@ impl Checker<'_> {
         let part = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, dynamic);
         if no_escape && let (Some(x), Some(y)) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
             if !sc.splits.named.is_empty() { sc.auto.proof_uses += 1; }
-            return x.separate(y);
+            return sc.splits.separate(x, y);
         }
         let field = |idx| {
             let arg: &CallArg = args.get(idx)?;

@@ -216,6 +216,46 @@ test "private": trust {_=unused()}
     d = report(OWNER + " x.close()\n x.close()\n", 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E123", d
     assert d["unchecked_operations"] is None and d["unresolved_obligations"] is None
+    # Follow private calls through a cycle and a locally supplied callback.
+    # A trusted call, a user field and a forwarded callback must not explain
+    # the unrelated cast in a generic function.
+    main.write_text("""import std/str
+import std/vec
+struct Row: len uint
+append(b *str.Buf):
+ trust { _shrink(b) }
+ _visit(b,2)
+_visit(b *str.Buf,n uint):
+ if n>0: _nested(b,n-1)
+_nested(b *str.Buf,n uint):
+ if n>0: _visit(b,n-1)
+ trust { b.len=0 }
+ b.len+=n
+_shrink(b *str.Buf): b.len--
+reset(v *vec.Vec<uint>):
+ with v
+ len=0
+_run<F>(f F): _=f()
+_work() uint { use v=str.buf_from("x"); _shrink(&v); 0 }
+local() uses alloc: _run(move || { _work() })
+unrelated<F>(r *Row,b *str.Buf,f F):
+ trust { _visit(b,2) }
+ r.len++
+ _=0 as *uint
+ _run(f)
+forward(r *Row,b *str.Buf) uses alloc mem: unrelated(r,b,move || { _work() })
+""")
+    for exe in filter(None, (qq, seed)):
+        errors = run("check", "--json", exe=exe, code=1)["errors"]
+        assert all(e["code"] == "E105" and "fix" not in e for e in errors), errors
+        grow, reset, shrink, other = errors
+        assert grow["mutation"] == {"file": "main.qq", "line": 12, "col": 2}, grow
+        assert ".push()" in grow["msg"] and ".truncate()" not in grow["msg"], grow
+        assert reset["mutation"] == {"file": "main.qq", "line": 16, "col": 2} and ".clear()" in reset["msg"], reset
+        assert shrink["mutation"] == {"file": "main.qq", "line": 13, "col": 22} and ".truncate()" in shrink["msg"], shrink
+        assert "mutation" not in other and other["msg"].endswith(": mem"), other
+        _, notes = run("check", exe=exe, code=1)
+        assert notes.count(b"note:") == 3 and b"main.qq:12:2: note: protected length access" in notes, notes
     d = report('f() uses alloc:\n use b=str.buf_new()\n s=b.as_str()\n b.push("abc")\n _=s.len\n', 1)
     assert d["ownership_errors"] == 1 and d["errors"][0]["code"] == "E130", d
     assert d["errors"][0]["mutation"] == {"file": "main.qq", "line": 4, "col": 2}

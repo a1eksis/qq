@@ -162,6 +162,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_block(&mut self, arena: &Arena, stmts: &[StmtId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
         let depth = sc.scopes.len();
+        sc.splits.depth += 1;
         sc.scopes.push(FxMap::default());
         sc.cleanups.push(std::mem::take(&mut sc.auto.bindings));
         let saved_rd = (!st.raii.is_empty() || !st.deferred.is_empty() || !st.deferred_paths.is_empty()
@@ -189,6 +190,7 @@ impl Checker<'_> {
         sc.cleanups.pop();
         if let Some((r, d, dp)) = saved_rd { (st.raii, st.deferred, st.deferred_paths) = (r, d, dp); }
         sc.scopes.truncate(depth);
+        sc.splits.leave_block();
         last && !st.diverged
     }
 
@@ -350,8 +352,10 @@ impl Checker<'_> {
                     if st.raii.contains(&v) || st.deferred.contains(&v) {
                         self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'"));
                     }
+                    let range = self.replace_slice(arena, sc, v, tt, value);
                     self.drop_local(arena, sc, st, sum, v, Some(Binding::Local(sid, 0)));
                     self.invalidate_owner(sc, st, v, Some(v), target.0 | (1 << 30), span);
+                    if let Some(r) = range { sc.splits.remember(v, r); }
                     v
                 }
                 None => {

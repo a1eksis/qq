@@ -30,9 +30,10 @@ _guard_update(sc *SCtx,id,key uint) bool:
  fid=ci.r1
  !sc.sum.closes_slot(fid,0) && !sc.sum.stores_to_global(fid,0)
 
-inline_writer(sc *SCtx,id,key,via uint,store bool) uint:
- if store || _guard_update(sc,id,key): return safety_defer.guard_receiver(sc.sm,id)
- safety_index.offset_local(sc.sm,id,via)
+inline_writer(sc *SCtx,id,key,via uint,store bool) (uint,uint) uses alloc:
+ if store || _guard_update(sc,id,key): return (safety_defer.guard_receiver(sc.sm,id),NO)
+ if sc.sm.ctx.exprs[id].kind==EK_SLICE: return (NO,safety_split.inline_slice(sc,id,key,via))
+ (safety_index.offset_local(sc.sm,id,via),NO)
 
 // This fact only exempts the guard. The pointer and its siblings retain
 // their ordinary borrow edges, including invalidation by close or mutation.
@@ -273,14 +274,14 @@ is_wrapper_recv(sm *Sema, id uint) bool uses alloc:
  is_wrapper_target(sm,inner) && sm.vec_buf_elem(inner)==NO
 
 pkg invalidate_computed(sc *SCtx,st *State,id,key,via uint,store bool,fi,ln,col uint) uses alloc mem io:
- guard=inline_writer(sc,id,key,via,store)
+ guard,slice_id=inline_writer(sc,id,key,via,store)
  safety_rows.invalidate(sc,st,NO,fi,ln,col)
  root=safety_split.returned_storage(sc,id)
  if root!=NO:
   invalidate_owner(sc,st,root,guard,key,fi,ln,col)
   return
  ow=safety_borrow.expr_owners(sc,id,st)
- for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col)
+ for i..ow.b.len: invalidate_owner(sc,st,ow.b[i],guard,key,fi,ln,col,slice_id=slice_id)
 
 // An index through *Vec can write the vector. Keep only previously inherited edges.
 _inherited_place(sm *Sema,st *State,id,root uint) bool:
@@ -306,8 +307,8 @@ inherited(sc *SCtx,st *State,id,root uint) bool uses alloc:
  if k==EK_STRUCT:
   eb=ex.b; ec=ex.c
   for i..ec:
-   fv=ctx.lfields[eb+i].val
-   if is_writable_field(sm,sm.einfo[fv].ty) && !inherited(sc,st,fv,root): return false
+   fv=ctx.lfields[eb+i].val; ft=safety_projection.literal_type(sm,id,i)
+   if is_writable_field(sm,if ft!=NO: ft else: sm.einfo[fv].ty) && !inherited(sc,st,fv,root): return false
   return true
  if k==EK_ARRAY:
   ea=ex.a; eb=ex.b

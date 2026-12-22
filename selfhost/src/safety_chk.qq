@@ -213,17 +213,21 @@ report_const_write(fc *chk.FnCtx, st Stmt, rk uint) uses alloc mem io:
   msg=pool.join3(&ctx.sp,pre,ctx.exprs[st.a].s,"'")
  err_code(ctx,"E114",st.file,st.line,st.col,msg)
 
-check_std_field_write(fc *chk.FnCtx, target uint) uses alloc:
+_std_write(fc *chk.FnCtx,sid,target,op,rhs uint) uses alloc:
+ fc.eff |= EFF_MEM
+ suggest.note_len(fc,sid,target,op,rhs)
+
+check_std_field_write(fc *chk.FnCtx, target uint, op uint=0, rhs uint=NO) uses alloc:
  sm = fc.sm; ex = sm.ctx.exprs[target]; k = ex.kind
  if k == EK_FIELD:
   sid = sm.struct_of(sm.einfo[ex.a].ty)
-  if sid != NO && is_foreign_std_invariant(sm, fc.module, sid): fc.eff |= EFF_MEM
+  if sid != NO && is_foreign_std_invariant(sm, fc.module, sid): _std_write(fc,sid,target,op,rhs)
   else: check_std_field_write(fc, ex.a)
  elif k == EK_INDEX || k == EK_DEREF: check_std_field_write(fc, ex.a)
  elif k == EK_CAST: check_std_field_write(fc, ex.b)
  elif k == EK_IDENT && fc.lookup(ex.s) == NO:
   ei = sm.einfo[target]
-  if ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, fc.module, ei.r4): fc.eff |= EFF_MEM
+  if ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, fc.module, ei.r4): _std_write(fc,ei.r4,target,op,rhs)
 
 is_packed_unaligned_field(sm *Sema, id uint) bool:
  ft = sm.einfo[id].ty
@@ -282,7 +286,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
     wv = fc.withs[wi]; fi = fc.sm.field_idx(wv.sid, te.s)
     tt = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
     check_std_ptr_field(fc, wv.sid, tt)
-    if is_foreign_std_invariant(fc.sm, fc.module, wv.sid): fc.eff |= EFF_MEM
+    if is_foreign_std_invariant(fc.sm, fc.module, wv.sid): _std_write(fc,wv.sid,st.a,st.b,st.c)
     fc.sm.einfo[st.a].rk = RK_WITH_FIELD; fc.sm.einfo[st.a].r1 = wv.lid
     fc.sm.einfo[st.a].r2 = fi; fc.sm.einfo[st.a].r3 = if wv.is_ptr: 1 else: 0
     fc.sm.einfo[st.a].r4 = wv.sid
@@ -314,7 +318,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
  else:
   closure.retire_place(fc,st.a)
   tt = cexpr.check_expr(fc, st.a, NO)
-  check_std_field_write(fc, st.a)
+  check_std_field_write(fc, st.a, st.b, st.c)
  check_ptr_assign(fc, tt, st.b, st.file, st.line, st.col)
  if fc.report && te.kind != EK_IDENT && is_const_lval(fc, st.a):
   report_const_write(fc, st, fc.sm.einfo[st.a].rk)

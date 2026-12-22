@@ -469,7 +469,9 @@ retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint,ao bool=false) uses alloc me
  if sc.c_obn[idx]>0 || sc.c_oan[idx]>0:
   use aliases=safety_alias.store_aliases(sc,st,v,dst)
   for alias in aliases: safety_expr.add_flat_own(sc,st,alias,idx,ao)
- if v!=NO { safety_expr.add_flat_own(sc,st,v,idx,ao); retain_vec_param(sc,st,dst,v,src) }
+ if v!=NO:
+  if !ao && sm.einfo[src].ty!=NO && !safety_pointee.is_writable_field(sm,sm.einfo[src].ty) { for i..sc.c_obn[idx]: safety_state.state_add_borrow_inh(st,v,sc.c_bp[sc.c_obs[idx]+i]); for i..sc.c_oan[idx]: safety_state.state_add_arena(st,v,sc.c_ap[sc.c_oas[idx]+i]) } else { safety_expr.add_flat_own(sc,st,v,idx,ao) }
+  retain_vec_param(sc,st,dst,v,src)
  ei=sm.einfo[src]
  if v!=NO && safety_pointee.alias_elem(sm,ei.ty) && sm.einfo[dst].ty!=NO:
   elem=sm.vec_buf_elem(sm.einfo[dst].ty)
@@ -492,9 +494,5 @@ retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint,ao bool=false) uses alloc me
   if owner.rk!=RK_LOCAL || owner.r1!=v: return
   for i..sc.c_obn[idx]:
    if sc.c_bp[sc.c_obs[idx]+i]==v:
-    e=sm.ctx.exprs[id]
-    msg=pool.join3(&sm.ctx.sp,"cannot store a borrow of '",lname(sc,v),"' into itself")
-    emit_e132(sc,id,e.file,e.line,e.col,msg)
-    break
- if ei.rk==RK_LOCAL && ei.r1<sc.is_param.len && sc.is_param[ei.r1]!=0 && ei.r1!=v:
-  state_add_borrow(st,v,ei.r1)
+    e=sm.ctx.exprs[id]; msg=pool.join3(&sm.ctx.sp,"cannot store a borrow of '",lname(sc,v),"' into itself"); emit_e132(sc,id,e.file,e.line,e.col,msg); break
+ if ei.rk==RK_LOCAL && ei.r1<sc.is_param.len && sc.is_param[ei.r1]!=0 && ei.r1!=v: state_add_borrow(st,v,ei.r1)

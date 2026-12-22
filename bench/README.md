@@ -34,7 +34,7 @@ The safety runner groups its fixtures by subject in [cases/](cases/). In `--both
 
 ## Source cost per verified solution
 
-Record one JSON line per trial. Give each compiler, model and configuration its own `run` label and use the same task IDs, acceptance tests and retry budget for every run. Each `attempts` entry contains exactly the source or patch the agent emitted that turn. Stop at the first verified pass. Use `pass` for verified solutions, `fail` for unsuccessful trials and `unsupported` with an empty attempts list for unavailable capabilities. Use a distinct task ID for each repetition.
+Record one JSON line per trial. Give each compiler, model and configuration its own `run` label and use the same task IDs, acceptance tests and retry budget for every run. Each `attempts` entry contains exactly the source or patch the agent emitted that turn. Stop at the first verified pass. If a preserved history contains later source changes, store them in `post_verification_attempts` so the scorer can report them separately. Use `pass` for verified solutions, `fail` for unsuccessful trials and `unsupported` with an empty attempts list for unavailable capabilities. Use a distinct task ID for each repetition.
 
 ```json
 {"run":"qq","task":"square","result":"pass","acceptance":"square-suite-v1","retry_budget":1,"attempts":["square(x) uint:x+x","square(x) uint:x*x"],"inputs":["Implement square(x uint) uint","square(3) expected 9, got 6"]}
@@ -51,7 +51,7 @@ node bench/agent_cost/score.cjs < .local/attempts.jsonl
 
 The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported.
 
-For each tokenizer, `total` counts source tokens across all attempts, including failures. `source_per_verified` divides this by verified successes. If every supported trial records inputs, `text_per_verified` also includes `inputs.initial` and `inputs.repairs` before division. Both ratios are `null` for zero successes. Report reasoning and billing data separately.
+For each tokenizer, `total` counts source tokens in `attempts`, including failures and excluding any later `post_verification_attempts`. The latter are reported separately under `post_verification`. `source_per_verified` divides `total` by verified successes. If every supported trial records inputs, `text_per_verified` also includes `inputs.initial` and `inputs.repairs` before division. Both ratios are `null` for zero successes. Report reasoning and billing data separately.
 
 ## Shared tasks
 

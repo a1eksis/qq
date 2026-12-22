@@ -88,9 +88,15 @@ main():
             ("descriptor", "s=a[1..]; x=s[..m]; s=a; write(x,s[m..])"),
             ("source_address", "s=a[1..]; r=&s; x=s[..m]; *r=a; write(x,s[m..])"),
             ("different_base", "s=a[1..]; x=s[..m]; y=a[m..]; write(x,y)"),
+            ("relative_bounds", "s=a[1..]; x=s[..m]; y=a[m..]; write(x,y[..])"),
+            ("rebound_overlap", "x=a[..m]; y=a[m..]; z=y[..]; y=x; y=z; write(y,z[..])"),
+            ("copy_loop", "x=a[..m]; y=a[m..]; for k..2 { z=y; write(x,z[..]); y=x }"),
+            ("reborrow_branch", "x=a[..m]; y=a[m..]; z=y[..]\n if b: z=x\n write(x,z[..])"),
             ("shift", "x=a[..m]; y=a[m-1..]; write(x,y)"),
             ("sequential", "x=a[..m]; y=a[m..]; m--; y=a[m..]; write(x,y)"),
             ("branch", "x=a[..m]; y=a[m..]\n if b: y=x\n write(x,y)"),
+            ("one_arm", "x=a[..m]; y=x\n if b: y=a[m..]\n write(x,y)"),
+            ("zero_trips", "x=a[..m]; y=x; n=if b: 0 else: 1\n for i..n: y=a[m..]\n write(x,y)"),
             ("loop", "x=a[..m]; y=a[m..]\n for i..2 { write(x,y); y=x }"),
             ("defer_rebind", "x=a[..m]; y=a[m..]; defer write(x,y); y=x"),
             ("defer_pivot", "x=a[..m]; defer write(x,a[m..]); m--"),
@@ -107,6 +113,31 @@ run(a bytes,m uint):
  y const []byte=a[m..]
  x[0]=99
  _=y[0]""", "err:E130"),
+    _check("inline_writer_overlap", _WRITE + _ARRAY + """live const []byte=a[..m]
+ write(y=a[m..],x=a[..m])
+ _=live[0]""", "err:E130"),
+    Case(
+        "slice_rebind_reuse", "temporal", "run", "pass",
+        """paint(x,y []uint) { x[0]=10; y[0]=20 }
+mix(dst []uint,src const []uint): dst[0]+=src[0]
+main():
+ a=[1,2,3,4,5,6]
+ m=3
+ lo=a[..m]
+ paint(lo,a[m..])
+ assert(lo[0]==10 && a[m]==20)
+ hi const []uint=lo
+ hi=a[m..]
+ tail=hi[1..]
+ copy=tail[..]
+ hi=copy
+ for i..2: mix(lo,hi[..])
+ assert(lo[0]==20 && hi[0]==5)
+ live const []uint=a[m..]
+ mix(src=a[m..],dst=a[..m])
+ assert(a[0]==40 && live[0]==20)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "slice_pair_defaults", "temporal", "run", "pass",
         """paint(x,y []uint,k uint=10,d uint=2) { x[0]+=k; y[0]+=d }
@@ -134,10 +165,16 @@ run(a bytes,m uint): paint(a[..m],a[..m])"""),
  c.mix(src=l,dst=r)
  c.mix(src=r,k=m,dst=l)
  assert(c.n==4 && l[0]==37 && r[0]==19)
+ // Rebinding tmp must keep the other views in declaration order.
+ tmp=a[..m]; src const []uint=r
+ tail=src[1..]; copy=tail[..]
+ tmp=l
+ for k..2: c.mix(l,copy[..])
+ assert(copy[0]==4)
 main():
  a=[1,2,3,4]
  run(a,2)
- assert(a[0]==37 && a[2]==19)
+ assert(a[0]==58 && a[2]==19)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -192,7 +229,8 @@ pair(x []uint,y const []uint): x[0]+=y[0]
 middle(a []uint,lo,m,hi uint):
  l=a[lo..m]; r const []uint=a[m..hi]
  pair(l,r)
- pair(l,a[m..hi])
+ pair(l,r[..])
+ pair(l,a[m..hi][..])
 main():
  a byte[4]=[1,2,3,4]
  for m in [0,1,4]:
@@ -205,7 +243,7 @@ main():
  assert(a[0]==9 && a[2]==7)
  v=[1,2,3,4]
  middle(v,1,2,4)
- assert(v[1]==8)
+ assert(v[1]==11)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
@@ -243,6 +281,8 @@ main():
     _check("dynamic_offset", _WRITE + "run(a bytes,m uint):\n b=a[1..]\n write(b[..m],a[m..])"),
     _check("dynamic_call", _WRITE + """next(v *uint) uint { *v+=1; *v }
 run(s bytes,m uint): write(s[..next(&m)],s[m..])"""),
+    _check("reborrow_bound_call", _WRITE + """shift(p *uint) uint { *p-=1; 0 }
+run(a bytes,m uint): write(a[..m][shift(&m)..],a[m..])"""),
     _check("dynamic_three", """three(x,y bytes,n uint): x[0]=y[n]
 run(m uint):
  a byte[4]
@@ -321,7 +361,7 @@ split(a bytes,i,j uint):
  paint(l,mid,h,3)
 mixed(a bytes,i,j uint):
  mid=a[i..j]
- paint(z=a[j..],ink=3,y=mid,x=a[..i])
+ paint(z=a[j..],ink=3,y=mid[..],x=a[..i])
 main():
  a byte[4]
  split(a,1,3)

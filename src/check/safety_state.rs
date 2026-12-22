@@ -1,4 +1,4 @@
-use super::{collect::Checker, fx::*};
+use super::{collect::Checker, fx::*, safety_alias::Writer};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::contains_mut_ptr;
 use super::*;
@@ -254,12 +254,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
-        self.invalidate_field(sc, st, (owner, None), skip.map(|v| (v, None)), key, span, None, false, None);
+        self.invalidate_field(sc, st, (owner, None), skip.map(|v| Writer::Local(v, None)), key, span, None, false, None);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot,
-        writer: Option<(VarId, Option<VarId>)>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
+        writer: Option<Writer>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
         let via = arg.map(|a| a.0);
         if let Some(&(_, readonly)) = sc.match_owners.iter().find(|(v, _)| *v == owner) {
             if readonly && self.seen_e114.contains(&(key & !(1 << 30))) { return; }
@@ -274,7 +274,7 @@ impl Checker<'_> {
             return self.emit_e132(sc, key, span, msg);
         }
         sc.forget_records(owner, field);
-        if writer.is_none_or(|(v, _)| v != owner) && self.string_param(sc, owner) {
+        if !matches!(writer, Some(Writer::Local(v, _)) if v == owner) && self.string_param(sc, owner) {
             st.alias.insert(owner);
         }
         if st.borrows.is_empty() { return; }
@@ -284,10 +284,10 @@ impl Checker<'_> {
         st.independent.remove(&owner);
         for (&s, owners) in &st.borrows {
             if s == owner || s == raw || !owners.contains(&owner) || (sp && !st.reads_const_view(s, owner)) { continue; }
-            if let Some((a, guard)) = writer {
-                if s == a || guard == Some(s) { continue; }
+            if let Some(w) = writer {
+                if let Writer::Local(a, guard) = w && (s == a || guard == Some(s) || st.separate_storage(a, s, true)) { continue; }
                 let ctx = arg.map(|(_, arena, sum)| (arena, sum, &*st));
-                if st.separate_storage(a, s, true) || self.separate_slices(sc, a, s, key, ctx, &mut chain) { continue; }
+                if self.separate_slices(sc, w, s, key, ctx, &mut chain) { continue; }
             }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
             record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
@@ -406,12 +406,12 @@ impl Checker<'_> {
                 Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
-                    let guard = if assignment || self.guard_update(sc, sum, target, key) { self.guard_receiver(sc, target) } else { self.offset_local(arena, sc, target, via) };
+                    let writer = self.computed_writer(arena, sum, sc, key, (target, via, assignment));
                     if let Some(root) = self.returned_storage(arena, sum, target, sc) {
-                        self.invalidate_owner(sc, st, root, guard, key, span);
+                        self.invalidate_field(sc, st, (root, None), writer, key, span, None, false, None);
                     } else {
                         for o in self.expr_owners(arena, target, sum, sc, st).0 {
-                            self.invalidate_owner(sc, st, o, guard, key, span);
+                            self.invalidate_field(sc, st, (o, None), writer, key, span, None, false, None);
                         }
                     }
                     return;
@@ -429,7 +429,7 @@ impl Checker<'_> {
         }
         if expand_borrows && let Some(mut bs) = st.borrows.get(&v).cloned() {
             if views { bs.retain(|&o| !st.inherited.contains(&(v, o))); }
-            for o in bs { self.invalidate_field(sc, st, (o, None), Some((v, guard)), key, span, None, false, via); }
+            for o in bs { self.invalidate_field(sc, st, (o, None), Some(Writer::Local(v, guard)), key, span, None, false, via); }
         }
         self.invalidate_field(sc, st, (v, index), None, key, span, field, false, None);
     }

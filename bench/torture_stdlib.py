@@ -3367,18 +3367,21 @@ main() uses alloc io:
 import std/sync
 import std/time
 
-chain(parent *context.Context, token *sync.Cancel, depth uint) bool uses io sync:
+chain(parent *context.Context, depth uint, expect_canceled bool) bool uses io sync:
  child = context.with_deadline(parent, time.Instant{ns=depth})
- if depth > 0: return chain(&child, token, depth-1)
+ if depth > 0: return chain(&child, depth-1, expect_canceled)
+ if expect_canceled:
+  child.err() !canceled: return true !deadline: return false
+  return false
  if child.is_canceled() || !child.is_expired(): return false
- token.trigger()
- child.err() !canceled: return true !deadline: return false
- false
+ true
 
 main() uses io sync:
  token = sync.cancel()
  root = context.with_cancel(none, &token)
- if !chain(&root, &token, 96) { puts("BUG:ancestor"); return }
+ if !chain(&root, 96, false) { puts("BUG:ancestor"); return }
+ root.cancel()
+ if !chain(&root, 96, true) { puts("BUG:cancel"); return }
  a = context.background()
  b = context.with_deadline(&a, time.Instant{ns=1})
  c = context.with_deadline(&b, time.Instant{ns=2})

@@ -209,8 +209,11 @@ impl Checker<'_> {
             } else {
                 self.inherited_place(arena, *base, sc, st, root)
             },
-            Expr::StructLit { fields, .. } => fields.iter().all(|f| !self.is_writable_field(self.expr_ty[f.value.0 as usize])
-                || self.inherited_owner(arena, f.value, sc, st, root)),
+            Expr::StructLit { fields, .. } => fields.iter().enumerate().all(|(i, f)| {
+                let ft = self.struct_field_type(id, i, f);
+                let ty = if ft != NO_TY { ft } else { self.expr_ty[f.value.0 as usize] };
+                !self.is_writable_field(ty) || self.inherited_owner(arena, f.value, sc, st, root)
+            }),
             Expr::ArrayLit(es) => es.iter().all(|&e| !self.is_writable_field(self.expr_ty[e.0 as usize])
                 || self.inherited_owner(arena, e, sc, st, root)),
             Expr::Call { args, .. } if matches!(self.expr_res.get(&id), Some(ExprRes::EnumConstruct(..))) =>

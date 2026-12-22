@@ -227,6 +227,7 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
    if f>0: st.borrows[st.borrows.len-o.b.len+i].field=f
 
 state_add_borrow(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.borrows, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
+state_add_borrow_inh(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if merge_edge(&st.borrows, BEdge{src=vid own=own inherited=true}) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
 state_add_arena(st *State, vid, own uint) uses alloc { safety_field.forget_storage(st,vid); if state_add_edge(&st.arena, vid, own) && vid < st.flags.len { st.flags[vid] = st.flags[vid] | FL_EDGED } }
 
 state_add_owners(st *State, vid uint, own *OwnPair) uses alloc:
@@ -332,10 +333,10 @@ emit_e130(sc *SCtx, key, fi, ln, col uint, msg str, mutation SourceLoc, view uin
  err_fix_at(sc.sm.ctx,"E130",fi,ln,col,msg,FX_NONE,0,"",mutation=mutation,binding=site)
 emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
 
-invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0) uses alloc mem io:
- _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit,index)
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0,slice_id uint=NO) uses alloc mem io:
+ _invalidate_field(sc,st,own,skip,key,fi,ln,col,0,implicit,index,slice_id=slice_id)
 
-_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO,guard_vid uint=NO) uses alloc mem io:
+_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO,guard_vid uint=NO,slice_id uint=NO) uses alloc mem io:
  safety_field.forget_storage(st,own)
  safety_split.invalidate_records(sc,st,own,skip,field)
  for i..sc.match_own.len:
@@ -354,7 +355,7 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
   e = st.borrows[i]
   if e.src == own || e.src == raw || e.src == skip || e.src == guard_vid || e.own != own || (sp && !safety_index.reads_const_view(sc,e.src,own)): continue
   if field!=0 && e.field!=0 && safety_rows.survives(sc,st,field,e): continue
-  if safety_field.separate_storage(st,skip,e.src,true) || safety_split.separate_named(sc,st,skip,e.src,key,via,&chain): continue
+  if safety_field.separate_storage(st,skip,e.src,true) || safety_split.separate_writer(sc,st,skip,slice_id,e.src,key,via,&chain): continue
   _=state_set_inv(st,e.src,if implicit: invalidated(own) else: invalidated(own,fi,ln,col),true)
 
 invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, skip uint=NO) uses alloc:

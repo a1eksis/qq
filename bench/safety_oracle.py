@@ -5997,7 +5997,8 @@ main() uses io:
   f(lo, hi)
  print_u(a[0] + a[1] + a[2] + a[3])
 """
-            want = 21
+            # Each side is nonempty at three of the four split points.
+            want = sum((1, 2, 3, 4)) + 3 * 1 + 3 * 2
         return GeneratedCase(seed, "slice_split", f"sp_accept_nonconflict_{mode}", code, "value", {"want": want}, expect_accept=True, check_c11=True)
 
     if variant == "sp_accept_deferred_reuse":
@@ -6887,15 +6888,16 @@ def _gen_num_cmp_exact(rng: random.Random, seed: int, slot: int = 0, wave: str =
         "nc_accept_nested_if_in_call_args",
         "nc_accept_nested_if_match_owning_arms",
         "nc_accept_byte_views_and_bounded_narrow",
-        # Must REJECT (8 templates)
+        # Must REJECT (5 templates)
         "nc_reject_narrow_lit_and_const",
         "nc_reject_narrow_arith_and_signedness",
         "nc_reject_signed_unsigned_cmp",
         "nc_reject_str_int_and_buf_cmp",
         "nc_reject_nonbyte_slice_cmp",
-        "nc_reject_float_int_and_opt_cmp",
-        "nc_reject_struct_vs_int_cmp",
-        "nc_reject_agg_or_ptr_vs_int_cmp",
+        # Same-type equality is valid for comparable values.
+        "nc_float_int_and_opt_cmp",
+        "nc_struct_cmp",
+        "nc_agg_or_ptr_cmp",
     ]
     variant = _pick_variant(variants, slot, 16)
 
@@ -7141,55 +7143,51 @@ main() uses div io:
             code = "main() uses io:\n a int[2] = [1, 2]\n b int[2] = [1, 2]\n x []int = a\n y []int = b\n print_u(if x == y: 1 else: 0)\n"
         return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_slice_{mode}", code, "value", {"want": 0}, expect_accept=False)
 
-    if variant == "nc_reject_float_int_and_opt_cmp":
+    def equal_pair(mode: str, code: str) -> GeneratedCase:
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_accept_{mode}", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
+
+    if variant == "nc_float_int_and_opt_cmp":
         mode = rng.choice(["f64_eq_uint", "opt_eq_opt", "opt_lt_none", "nonopt_eq_none"])
         if mode == "f64_eq_uint":
             code = "main() uses io:\n f f64 = 1.0\n n uint = 1\n print_u(if f == n: 1 else: 0)\n"
         elif mode == "opt_eq_opt":
             code = "main() uses io:\n a ?uint = 1\n b ?uint = 1\n print_u(if a == b: 1 else: 0)\n"
+            return equal_pair(mode, code)
         elif mode == "opt_lt_none":
             code = "main() uses io:\n a ?uint = 1\n print_u(if a < none: 1 else: 0)\n"
         else:
             code = "main() uses io:\n x uint = 1\n print_u(if x == none: 1 else: 0)\n"
         return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_fopt_{mode}", code, "value", {"want": 0}, expect_accept=False)
 
-    if variant == "nc_reject_struct_vs_int_cmp":
+    if variant == "nc_struct_cmp":
         mode = rng.choice(["struct_eq_int", "struct_lt_int", "struct_in_int", "struct_eq_other", "struct_eq_same"])
         if mode == "struct_eq_int":
             code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s == 1: 1 else: 0)\n"
-            want = 0
         elif mode == "struct_lt_int":
             code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s < 2: 1 else: 0)\n"
-            want = 0
         elif mode == "struct_in_int":
             code = "struct S: x uint\nmain() uses io:\n s = S{x=1}\n print_u(if s in 1, 2: 1 else: 0)\n"
-            want = 0
         elif mode == "struct_eq_other":
             code = "struct A: x uint\nstruct B: x uint\nmain() uses io:\n a = A{x=1}\n b = B{x=1}\n print_u(if a == b: 1 else: 0)\n"
-            want = 0
         else:
             code = "struct S: x uint, y uint\nmain() uses io:\n a = S{x=1, y=2}\n b = S{x=1, y=2}\n print_u(if a == b: 1 else: 0)\n"
-            want = 1
-        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": want}, expect_accept=False)
+            return equal_pair(mode, code)
+        return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": 0}, expect_accept=False)
 
-    # nc_reject_agg_or_ptr_vs_int_cmp
+    # nc_agg_or_ptr_cmp
     mode = rng.choice(["arr_eq_int", "arr_eq_arr", "tuple_eq_int", "enum_payload_eq_int", "ptr_eq_int"])
     if mode == "arr_eq_int":
         code = "main() uses io:\n a = [1, 2]\n print_u(if a == 1: 1 else: 0)\n"
-        want = 0
     elif mode == "arr_eq_arr":
         code = "main() uses io:\n a = [1, 2]\n b = [1, 2]\n print_u(if a == b: 1 else: 0)\n"
-        want = 1
+        return equal_pair(mode, code)
     elif mode == "tuple_eq_int":
         code = "main() uses io:\n t = (1, 2)\n print_u(if t == 1: 1 else: 0)\n"
-        want = 0
     elif mode == "enum_payload_eq_int":
         code = "enum E: A, B(uint)\nmain() uses io:\n e = E.B(1)\n print_u(if e == 1: 1 else: 0)\n"
-        want = 0
     else:
         code = "main() uses io:\n x = 1\n p = &x\n print_u(if p == 1: 1 else: 0)\n"
-        want = 0
-    return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": want}, expect_accept=False)
+    return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_{mode}", code, "value", {"want": 0}, expect_accept=False)
 
 
 def _gen_ownership_query(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:

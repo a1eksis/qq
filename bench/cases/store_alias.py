@@ -106,24 +106,28 @@ paint() uses alloc:
     *(_store("block_" + x, f"p=if flag {{ z=&{x}; z }} else: &c", x == "a") for x in "ac"),
     *(_store("match_" + x, f"p=match flag {{ true: &c; false: &{x} }}", x == "a") for x in "ac"),
     *(_store("twice_" + x, f"p=if flag: &c else: &{x}\n q=&p", x == "a", "(*q)") for x in "ac"),
-    Case("store_alias_defer_literal", "temporal", "check", "pass", _CTX + """struct Sema: ctx *Ctx, label str
+    Case("store_alias_defer_literal", "temporal", "check", "pass", _CTX + """struct Sema: label str
+struct Holder: ctx *Ctx
 Sema.close(): _=label.len
 save(dst *Ctx,sm *Sema): dst.text=sm.label
 f():
  ctx=Ctx{""}
  defer read(&ctx)
- sm=Sema{&ctx "ok"}
- save(sm.ctx,&sm)
+ h=Holder{&ctx}
+ sm=Sema{"ok"}
+ save(h.ctx,&sm)
 """, selfhost_strict=True),
-    Case("store_alias_defer_owned", "temporal", "check", "err:E130", _CTX + """struct Sema: ctx *Ctx, buf str.Buf
+    Case("store_alias_defer_owned", "temporal", "check", "err:E130", _CTX + """struct Sema: buf str.Buf
+struct Holder: ctx *Ctx
 Sema.close() uses alloc: buf.close()
 save(dst *Ctx,sm *Sema): dst.text=sm.buf.as_str()
 f() uses alloc:
  ctx=Ctx{""}
  defer read(&ctx)
- sm=Sema{&ctx str.buf_new()}
+ h=Holder{&ctx}
+ sm=Sema{str.buf_new()}
  sm.buf.push("ok")
- save(sm.ctx,&sm)
+ save(h.ctx,&sm)
 """, selfhost_strict=True, must_contain=("invalidated by mutation of 'sm'",)),
     Case("store_alias_project_sibling", "temporal", "check", "pass",
          _PROJECTION + " t.text.len\n", selfhost_strict=True),
@@ -328,5 +332,108 @@ f(ctx *Ctx) uint:
 main() uses alloc:
  use c = Ctx{buf=str.buf_from("hi")}
  _ = f(&c)
+""", selfhost_strict=True),
+    Case("const_ptr_transitive_vec_err", "temporal", "check", "err:E132",
+         """import std/vec
+struct View: p const *uint, tag uint
+struct Outer: w const *View
+bad2(pp const *const *uint, v *vec.Vec<uint>) uint uses alloc { v.push(2); **pp }
+bad3(ppp const *const *const *uint, v *vec.Vec<uint>) uint uses alloc { v.push(2); ***ppp }
+badv(w const *View, v *vec.Vec<uint>) uint uses alloc { v.push(2); *w.p }
+bado(o const *Outer, v *vec.Vec<uint>) uint uses alloc { v.push(2); *o.w.p }
+View.bad(v *vec.Vec<uint>) uint uses alloc { v.push(2); *p }
+f1() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ p const *uint = &v[0]
+ _ = bad2(&p, &v)
+f2() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ p const *uint = &v[0]; pp const *const *uint = &p
+ _ = bad3(&pp, &v)
+f3() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}
+ _ = badv(&w, &v)
+f4() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}; o = Outer{w=&w}
+ _ = bado(&o, &v)
+f5() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}
+ _ = bad2(&w.p, &v)
+f6() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}; wp const *View = &w
+ _ = badv(&(*wp), &v)
+f7() uses alloc:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}; wp const *View = &w
+ _ = wp.bad(&v)
+""", min_count=7, selfhost_strict=True),
+    Case("const_ptr_transitive_global_err", "temporal", "check", "err:E132",
+         """import std/str
+mut G uint = 1
+mut GB = str.buf_new()
+struct View: p const *uint
+struct SView: s str
+bad_g(w const *View, g *uint) uint { *g = 2; *w.p }
+bad_gs(w const *View) uint uses state { G = 2; *w.p }
+bad_b(w const *SView) uint uses alloc state { GB.push("!"); w.s.len }
+f1() uses state:
+ w = View{p=&G}
+ _ = bad_g(&w, &G)
+f2() uses state:
+ arr = [View{p=&G}]; s const []View = arr
+ _ = bad_g(&s[0], &G)
+f3() uses state:
+ w = View{p=&G}
+ _ = bad_gs(&w)
+f4() uses alloc state:
+ GB.push("hi")
+ arr = [SView{s=GB.as_str()}]; s const []SView = arr
+ _ = bad_b(&s[0])
+""", min_count=4, selfhost_strict=True),
+    Case("mut_ptr_wrap_transitive_err", "temporal", "check", "err:E132",
+         """import std/vec
+struct Wrap: p *uint
+struct Ctx: v vec.Vec<uint>
+struct Holder: ctx *Ctx
+bump2(w *Wrap, x const *uint) uint { *w.p = 2; *x }
+bump1(w *Wrap) uint { *w.p = 2; 1 }
+read_x(x const *uint, n uint) uint: *x + n
+boom(dst *Ctx, h *Holder) uint uses alloc { p = &dst.v[0]; h.ctx.v.push(99); *p }
+f1():
+ x = 1; w = Wrap{p=&x}
+ _ = bump2(&w, &x)
+f2():
+ x = 1; w = Wrap{p=&x}
+ _ = read_x(&x, bump1(&w))
+f3() uses alloc:
+ use c = Ctx{v=vec.new<uint>()}; c.v.push(1)
+ h = Holder{ctx=&c}
+ _ = boom(h.ctx, &h)
+""", min_count=3, selfhost_strict=True),
+    Case("const_ptr_transitive_disjoint_ok", "temporal", "check", "pass",
+         """import std/vec
+mut G uint = 1
+struct View: p const *uint, tag uint
+struct Wrap: p *uint
+ok_mut_view(w *View, v const *vec.Vec<uint>) uint { w.tag = 2; v.len }
+ok_tag(t const *uint, v *vec.Vec<uint>) uint uses alloc { v.push(2); *t }
+ok_const_wrap(w const *Wrap, x const *uint) uint: *w.p + *x
+ok_glob(w const *View, g const *uint) uint: *w.p + *g
+bump_tag(w *View) uint { w.tag = 2; 1 }
+read_v(v const *vec.Vec<uint>, n uint) uint: v.len + n
+main() uses alloc state:
+ use v = vec.new<uint>(); v.push(1)
+ w = View{p=&v[0] tag=1}
+ _ = ok_mut_view(&w, &v)
+ _ = read_v(&v, bump_tag(&w))
+ _ = ok_tag(&w.tag, &v)
+ x = 1; wr = Wrap{p=&x}
+ _ = ok_const_wrap(&wr, &x)
+ gw = View{p=&G tag=0}
+ _ = ok_glob(&gw, &G)
 """, selfhost_strict=True),
 ])

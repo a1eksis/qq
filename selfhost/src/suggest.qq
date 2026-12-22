@@ -181,86 +181,45 @@ ctor(fc *chk.FnCtx,ex Expr,dl Decl) uses io mem alloc:
  for i..dl.d: c=_add(c,ctx.variants[dl.c+i].name)
  _report(ctx,ex,c,"E107","unknown enum variant '")
 
-// E105 can suggest a safe alternative to writing a standard Vec or Buf length.
-struct _LenHint: sm *Sema, module uint
+// Record the first unmasked length access where the checker charges mem.
+// An expression index is one-based so zero-filled slots mean no access.
+struct LenSite: expr, op word
 
-truncate_hint(sm *Sema, module, s, n uint) str:
- h = _LenHint{sm module}
- if h.block(s,n): " (use .truncate() or .clear())" else: ""
+note_len(fc *chk.FnCtx,sid,id,op,rhs uint) uses alloc:
+ if fc.in_trust || fc.in_probe || !fc.report || fc.fn_id==NO: return
+ sm=fc.sm
+ if sm.ctx.exprs[id].s!="len" || ((fc.decl_eff&EFF_MEM)!=0 && !sm.fns[fc.fn_id].is_priv): return
+ si=sm.structs[sid]; md=safety_util.std_short_name(sm.ctx,si.module)
+ nm=if si.is_mono: si.orig_name else: si.name
+ if !(md=="vec" && nm=="Vec" || md=="str" && nm=="Buf"): return
+ if op==AO_SET && (rhs==NO || sm.ctx.exprs[rhs].kind!=EK_INT || sm.ctx.exprs[rhs].ival!=0): op=0
+ fc.len_sites.grow_fill(fc.fn_id+1,LenSite{})
+ if fc.len_sites[fc.fn_id].expr==0: fc.len_sites[fc.fn_id]=LenSite{(id+1) as word,op as word}
 
-_LenHint.container(sid uint) bool:
- if sid >= sm.structs.len: return false
- si = sm.structs[sid]
- if si.module == module: return false
- md = safety_util.std_short_name(sm.ctx,si.module)
- nm = if si.is_mono: si.orig_name else: si.name
- (md == "vec" && nm == "Vec") || (md == "str" && nm == "Buf")
-
-_LenHint.target(id uint) bool:
- if id >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[id]
- if ex.s != "len": return false
- if ex.kind == EK_FIELD && ex.a < sm.einfo.len:
-  ty = sm.einfo[ex.a].ty
-  return ty < sm.tys.len && container(sm.struct_of(ty))
- ex.kind == EK_IDENT && id < sm.einfo.len && sm.einfo[id].rk == RK_WITH_FIELD && container(sm.einfo[id].r4)
-
-_LenHint.branches(id uint) bool:
- d = sm.ctx.ifs[id]
- if expr(d.cond) || block(d.th_s,d.th_n) || block(d.eb_s,d.eb_n): return true
- for i..d.el_n:
-  el = sm.ctx.elifs[d.el_s+i]
-  if expr(el.cond) || block(el.b_s,el.b_n): return true
- false
-
-_LenHint.arms(scrut, s, n uint) bool:
- if expr(scrut): return true
- for i..n:
-  arm = sm.ctx.arms[s+i]
-  if block(arm.b_s,arm.b_n): return true
- false
-
-_LenHint.expr(id uint) bool:
- if id == NO || id >= sm.ctx.exprs.len: return false
- ex = sm.ctx.exprs[id]
- match ex.kind:
-  EK_ADDROF:
-   pt = if id < sm.einfo.len: sm.einfo[id].ty else: NO
-   (pt < sm.tys.len && !sm.is_const_ptr(pt) && target(ex.a)) || expr(ex.a)
-  EK_IF: branches(ex.a)
-  EK_MATCH: arms(ex.a,ex.b,ex.c)
-  EK_CATCH:
-   if expr(ex.a): return true
-   for i..ex.c:
-    ca = sm.ctx.carms[ex.b+i]
-    if block(ca.b_s,ca.b_n): return true
-   false
-  EK_CALL:
-   if expr(ex.a): return true
-   for i..ex.ival:
-    if expr(sm.ctx.cargs[ex.d+i].val): return true
-   false
-  EK_UNARY | EK_CAST: expr(ex.b)
-  EK_TRY | EK_DEREF | EK_FIELD: expr(ex.a)
-  EK_BINARY: expr(ex.b) || expr(ex.c)
-  EK_COALESCE | EK_INDEX: expr(ex.a) || expr(ex.b)
-  _: false
-
-_LenHint.block(s, n uint) bool:
- for i..n:
-  st = sm.ctx.stmts[sm.ctx.ids[s+i]]
-  hit = match st.kind:
-   SK_ASSIGN | SK_INCDEC: target(st.a) || expr(st.a) || (st.kind == SK_ASSIGN && expr(st.c))
-   SK_IF: branches(st.a)
-   SK_MATCH: arms(st.a,st.b,st.c)
-   SK_WHILE: expr(st.a) || block(st.b,st.c)
-   SK_FOR_RANGE: expr(st.a) || expr(st.b) || expr(st.filter) || block(st.c,st.d)
-   SK_FOR_ITER: expr(st.a) || block(st.c,st.d)
-   SK_DEFER: block(st.a,st.b)
-   SK_EXPR | SK_WITH | SK_USE | SK_RETURN: expr(st.a)
-   SK_DECL: expr(st.b)
-   SK_UNPACK: expr(st.c)
-   SK_GUARD: expr(st.a) || (st.b == GK_RETURN && expr(st.c))
-   _: false
-  if hit: return true
- false
+// Follow unmasked private calls. A generic helper can pass a type-only
+// effect to the caller that supplied the callback. Prefer ordinary edges
+// when they already require mem.
+len_hint(fc *chk.FnCtx,root uint) (str,SourceLoc) uses alloc mem:
+ if fc.len_sites.len==0: return ("",SourceLoc{})
+ use pending=vec.new<uint>(); use seen=map.u64_new()
+ pending.push(root); seen.set(root,1); head=0
+ while head<pending.len:
+  fid=pending[head]; head++
+  if fid<fc.len_sites.len && fc.len_sites[fid].expr!=0:
+   w=fc.len_sites[fid]; e=&fc.sm.ctx.exprs[(w.expr as uint)-1]
+   hint=if w.op==AO_ADD: " (use .push() to append initialized data)"
+   elif w.op==AO_SET: " (use .clear())"
+   elif w.op==AO_SUB: " (use .truncate() or .clear())"
+   else: " (use .push() to grow or .truncate() to shrink)"
+   return (hint,SourceLoc{e.file,e.line,e.col})
+  if fid>=fc.eff_head.len: continue
+  ei=fc.eff_head[fid]; f=&fc.sm.fns[fid]
+  plain=f.is_mono && f.sub_n>0 && (f.type_eff&EFF_MEM)==0
+  while ei!=NO:
+   ed=fc.eff_edges[ei]; ei=ed.next
+   if ed.in_trust: continue
+   cal=&fc.sm.fns[ed.callee]
+   if !cal.is_priv || (cal.inf_eff&EFF_MEM)==0: continue
+   if plain && (ed.by_type || (owned.forwarded_effects(fc.sm,fid,ed.callee)&EFF_MEM)!=0): continue
+   if safety_util.set_has_add(&seen,ed.callee): pending.push(ed.callee)
+ ("",SourceLoc{})

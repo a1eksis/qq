@@ -226,7 +226,8 @@ impl DiagBag {
             for (kind, site) in d.related() {
                 let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_col(site.start);
-                let note = if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
+                let note = if d.code == "E105" { "protected length access requires mem here" }
+                    else if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
                 out.push_str(&format!("{}:{line}:{col}: note: {note}\n", terminal_esc(&file.name)));
             }
             if let Some(ref fx) = d.fix {

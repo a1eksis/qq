@@ -244,14 +244,14 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   lok = load.load_edits(&ctx,&files,edits.as_slice())
   t1 = os.now_ns(); load_ns += t1 - t0
   has_err = !lok
-  ds = ""
+  use ds_b = str.buf_new()
   if lok:
    sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
    t2 = os.now_ns(); chk_ns += t2 - t1
    has_err = ctx.errs > 0
    if !has_err && dead && !aborted:
     use rr=reach.compute(&sm,sm.main_fn,false)
-    ds=reach.format_dead(sm.ctx,&sm,&rr)
+    reach.format_dead_to(&sm,&rr,&ds_b)
    drop_val(&sm)
   if fix && has_err && !aborted && remaining>0 && ctx.diags.len>0:
    fr=autofix.apply_fixes(&ctx,&files,mf,dry_run,as_json,atomic,&touched,&edits,&preview)
@@ -269,11 +269,11 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
     if failed<edits.len:
      for i..ctx.files.len:
       if ctx.files[i].path==edits[failed].path.as_str() { fi=i; break }
-    ctx.diags.clear(); ctx.warnings.clear(); ds=""
+    ctx.diags.clear(); ctx.warnings.clear(); ds_b.clear()
     ast.err_code(&ctx,"E001",fi,1,1,"fix aborted: source changed or output failed")
     has_err=true
   if atomic && has_err { tot_ed = 0; tot_fl = 0 }
-  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds,preview.as_str())
+  autofix.render_check(&ctx,compact,as_json,has_err,tot_ed,tot_fl,dry_run,ds_b.as_str(),preview.as_str())
   break
  if timings: print_timings(load_ns, chk_ns, "", 0, os.now_ns() - t_start)
  if has_err: 1 else: 0
@@ -413,19 +413,20 @@ cmd_map(st,n uint,summary bool) int uses io alloc mem:
  rc=refs.load_cli(&fsp,&files,&ctx,opts.json)
  if rc!=0: return rc
  t1 = os.now_ns()
- out = ""
- ds = ""
+ use out_b = str.buf_new()
+ use ds_b = str.buf_new()
  t2 = t1
  if opts.summary && !opts.json && !dead:
-  out = rmap.format_map(&ctx, 0 as *tys.Sema, opts)
+  rmap.format_map_to(&ctx, 0 as *tys.Sema, opts, &out_b)
  else:
   sm = chk.check(&ctx)
   t2 = os.now_ns()
   if ctx.errs > 0: return check_failed(sm.ctx)
   if dead:
    use rr=reach.compute(&sm,sm.main_fn,false)
-   ds = reach.format_dead(sm.ctx, &sm, &rr)
-  out = rmap.format_map(sm.ctx, &sm, opts)
+   reach.format_dead_to(&sm, &rr, &ds_b)
+  rmap.format_map_to(0 as *ast.Ctx, &sm, opts, &out_b)
+ out = out_b.as_str(); ds = ds_b.as_str()
  t3 = os.now_ns()
  if opts.json && ds.len > 0 && out.len >= 2 && out[out.len - 2] == '}':
   use sb=str.buf_with_cap(out.len+ds.len+16)

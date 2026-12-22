@@ -6,7 +6,7 @@ const tokenizer = process.env.QQ_TIKTOKEN_PATH
 const { getEncoding } = require(tokenizer ? path.resolve(tokenizer) : 'js-tiktoken')
 const texts = xs => Array.isArray(xs) && xs.every(s => typeof s === 'string')
 const nonblank = s => typeof s === 'string' && s.trim().length > 0
-const fields = new Set(['run', 'task', 'result', 'attempts', 'inputs', 'acceptance', 'retry_budget'])
+const fields = new Set(['run', 'task', 'result', 'attempts', 'post_verification_attempts', 'inputs', 'acceptance', 'retry_budget'])
 
 function score(rows) {
   if (!Array.isArray(rows) || !rows.length) throw new Error('No trials to score')
@@ -18,11 +18,14 @@ function score(rows) {
     if (!row || Array.isArray(row) || typeof row !== 'object' || Object.keys(row).some(k => !fields.has(k))) {
       throw new Error('Invalid trial on line ' + (i + 1))
     }
-    const { run, task, result, attempts, inputs, acceptance, retry_budget } = row
+    const { run, task, result, attempts, post_verification_attempts, inputs, acceptance, retry_budget } = row
     const key = JSON.stringify([run, task])
     const valid = [run, task].every(nonblank) &&
       ['pass', 'fail', 'unsupported'].includes(result) &&
-      texts(attempts) && (inputs === undefined || texts(inputs) && inputs.length === attempts.length) &&
+      texts(attempts) &&
+      (post_verification_attempts === undefined || texts(post_verification_attempts) &&
+        result === 'pass' && post_verification_attempts.every(nonblank)) &&
+      (inputs === undefined || texts(inputs) && inputs.length === attempts.length) &&
       (result === 'unsupported' ? attempts.length === 0 : attempts.length > 0 && attempts.every(nonblank)) &&
       (acceptance === undefined || nonblank(acceptance)) &&
       (retry_budget === undefined || Number.isSafeInteger(retry_budget) && retry_budget >= 0 &&
@@ -36,6 +39,7 @@ function score(rows) {
       }
     } else tasks.set(task, { acceptance, retry_budget })
     if (!runs.has(run)) runs.set(run, { run, tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0,
+      post_verification_attempts: 0,
       metadata_checked: { acceptance: true, retry_budget: true } })
     const group = runs.get(run)
     group.metadata_checked.acceptance &&= acceptance !== undefined
@@ -47,6 +51,7 @@ function score(rows) {
     if (!inputs) missingInputs.add(run)
     group.tasks++
     group.attempts += attempts.length
+    group.post_verification_attempts += post_verification_attempts?.length || 0
     if (result === 'pass') {
       group.verified++
       if (attempts.length === 1) group.first_pass++
@@ -59,16 +64,20 @@ function score(rows) {
   for (const name of ['cl100k_base', 'o200k_base']) {
     const enc = getEncoding(name)
     for (const group of runs.values()) {
-      group[name] = { initial: 0, repairs: 0 }
+      group[name] = { initial: 0, repairs: 0, post_verification: { attempts: 0, total: 0 } }
       if (group.tasks && !missingInputs.has(group.run)) group[name].inputs = { initial: 0, repairs: 0 }
     }
-    for (const { run, attempts, inputs } of rows) {
+    for (const { run, attempts, post_verification_attempts = [], inputs } of rows) {
       const counts = runs.get(run)[name]
       attempts.forEach((s, i) => {
         const phase = i ? 'repairs' : 'initial'
         counts[phase] += enc.encode(s, [], []).length
         if (counts.inputs) counts.inputs[phase] += enc.encode(inputs[i], [], []).length
       })
+      for (const source of post_verification_attempts) {
+        counts.post_verification.attempts++
+        counts.post_verification.total += enc.encode(source, [], []).length
+      }
     }
     for (const group of runs.values()) {
       const counts = group[name]
@@ -96,13 +105,25 @@ if (process.argv[2] === '--test') {
     ...logged.map(r => ({ ...r, run: 'logged' }))])
   assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 6])
   assert.deepEqual([a.first_pass_rate, b.first_pass_rate, c.first_pass_rate], [1 / 3, 0, null])
-  assert.deepEqual(a.cl100k_base, { initial: 3, repairs: 4, total: 7, source_per_verified: 3.5 })
+  assert.deepEqual(a.cl100k_base, {
+    initial: 3, repairs: 4, total: 7, post_verification: { attempts: 0, total: 0 }, source_per_verified: 3.5,
+  })
   assert.deepEqual(a.o200k_base, a.cl100k_base)
   assert.equal(b.o200k_base.source_per_verified, null)
   assert.equal(b.o200k_base.text_per_verified, undefined)
   assert.deepEqual(d.o200k_base.inputs, { initial: 2, repairs: 2 })
   assert.equal(d.o200k_base.text_per_verified, 7)
   assert.deepEqual(d.cl100k_base, d.o200k_base)
+  const repeated = score([{
+    run: 'rust_repeat', task: 'one', result: 'pass', attempts: ['x', 'y'],
+    post_verification_attempts: ['x y'],
+  }])[0]
+  assert.equal(repeated.attempts, 2)
+  assert.equal(repeated.post_verification_attempts, 1)
+  assert.deepEqual(repeated.o200k_base.post_verification, { attempts: 1, total: 2 })
+  assert.equal(repeated.o200k_base.source_per_verified, 2)
+  assert.throws(() => score([{ ...row, result: 'fail', post_verification_attempts: ['y'] }]), /Invalid/)
+  assert.throws(() => score([{ ...row, post_verification_attempts: [' '] }]), /Invalid/)
   assert.deepEqual(a.metadata_checked, { acceptance: false, retry_budget: false })
   const recorded = { ...row, acceptance: 'square-suite-v1', retry_budget: 1 }
   const recordedTwo = { ...recorded, task: 'two', acceptance: 'other-suite-v1', retry_budget: 0 }

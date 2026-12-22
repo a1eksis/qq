@@ -177,23 +177,23 @@ compute(sm *Sema, entry uint, is_test bool) Reach uses alloc mem:
  _run_walk(sm, entry, is_test, &fl, &gl, &cl)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
-_is_dead_user(ctx *Ctx, sm *Sema, r *Reach, fid uint) bool:
+_is_dead_user(sm *Sema, r *Reach, fid uint) bool:
+ ctx = sm.ctx
  if fid < r.fn_live.len && r.fn_live[fid]: return false
  f = sm.fns[fid]
  if f.is_test || f.is_mono || f.module >= ctx.mods.len || _is_std(ctx, f.module): return false
  f.recv == NO || !sm.recv_is_mono(f.recv)
 
-/// Formats unreachable user-module functions as one compact line (or `""` if none).
-format_dead(ctx *Ctx, sm *Sema, r *Reach) str uses alloc mem:
+/// Formats unreachable user-module functions into `sb` as one compact line (or empty if none).
+format_dead_to(sm *Sema, r *Reach, sb *Buf) uses alloc mem:
+ ctx = sm.ctx
  cnt = 0
- for fid..sm.fns.len { if _is_dead_user(ctx, sm, r, fid): cnt++ }
- if cnt == 0: return ""
- sb = str.buf_with_cap(cnt * 24 + 16)
+ for fid..sm.fns.len { if _is_dead_user(sm, r, fid): cnt++ }
+ if cnt == 0: return
  sb.push(f"dead({cnt}):")
  for fid..sm.fns.len:
-  if !_is_dead_user(ctx, sm, r, fid): continue
+  if !_is_dead_user(sm, r, fid): continue
   f = sm.fns[fid]
   if f.recv != NO: sb.push(f" {ctx.mods[f.module].name}.{sm.recv_name(f.recv)}.{f.name}")
   else: sb.push(f" {ctx.mods[f.module].name}.{f.name}")
  sb.push_byte('\n')
- ctx.sp.take(&sb)

@@ -43,6 +43,7 @@ impl Checker<'_> {
         let prev_mono = self.mono_depth;
         self.mono_depth = u32::from(self.fn_mono_depth.get(&fid).copied().unwrap_or(0));
         if !report { self.eff_callees[fi].clear(); }
+        else if !self.len_sites.is_empty() { self.len_sites.remove(&fi); }
         ctx.reset(Some(fid), mi, recv, report);
         ctx.recv_enum = recv_enum;
         ctx.declares_mem = decl_eff.0 & Effects::MEM.0 != 0;
@@ -206,10 +207,10 @@ impl Checker<'_> {
                 if ctx.report { self.stmt_var_ty.insert(sid, vt); }
             }
             Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, span),
-            Stmt::IncDec { target, .. } => {
+            Stmt::IncDec { target, inc } => {
                 let before = self.diags.items.len();
                 let tt = self.check_expr(arena, ctx, *target, None);
-                self.check_std_field_write(arena, ctx, *target);
+                self.check_std_assignment(arena, ctx, *target, if *inc { AssignOp::Add } else { AssignOp::Sub }, None);
                 if matches!(self.types.get(tt), Ty::Ptr { .. }) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 self.check_mutation(arena, ctx, *target, span);
                 self.check_operands(ctx, &[tt], span, before, false);
@@ -345,7 +346,7 @@ impl Checker<'_> {
         } else { Some(self.check_expr(arena, ctx, target, None)) };
         let Some(tt) = existing_ty else { return };
         self.expr_ty[target.0 as usize] = tt;
-        self.check_std_field_write(arena, ctx, target);
+        self.check_std_assignment(arena, ctx, target, op, Some(value));
         self.check_ptr_assign(ctx, tt, op, span);
         self.check_mutation(arena, ctx, target, span);
         let is_ptr_addsub = matches!(self.types.get(tt), Ty::Ptr { .. }) && matches!(op, AssignOp::Add | AssignOp::Sub);
@@ -425,29 +426,5 @@ impl Checker<'_> {
             }
         }
         false
-    }
-
-    pub(super) fn target_vb_len(&self, arena: &Arena, m: usize, t: ExprId) -> bool {
-        match arena.get_expr(t).0 {
-            Expr::Field { base, name } if name == "len" => { let bt = self.expr_ty[base.0 as usize]; bt != NO_TY && self.types.struct_id_of(bt).is_some_and(|(s, _)| self.is_foreign_vec_buf(m, s)) }
-            Expr::Ident(n) if n == "len" => matches!(self.expr_res.get(&t), Some(ExprRes::WithField(_, s, _)) if self.is_foreign_vec_buf(m, *s)),
-            _ => false,
-        }
-    }
-
-    pub(super) fn stmts_mutate_vec_buf_len(&self, arena: &Arena, m: usize, stmts: &[StmtId]) -> bool {
-        stmts.iter().any(|&sid| match arena.get_stmt(sid).0 {
-            Stmt::Assign { target, value, .. } => self.target_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *value),
-            Stmt::IncDec { target, .. } => self.target_vb_len(arena, m, *target) || self.expr_mut_vb_len(arena, m, *target),
-            Stmt::If { cond, then_body, elifs, else_body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, then_body) || elifs.iter().any(|(_, c, b)| self.expr_mut_vb_len(arena, m, *c) || self.stmts_mutate_vec_buf_len(arena, m, b)) || self.stmts_mutate_vec_buf_len(arena, m, else_body),
-            Stmt::Match { scrut, arms } => self.expr_mut_vb_len(arena, m, *scrut) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
-            Stmt::While { cond, body, .. } | Stmt::ForIter { iter: cond, body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, body),
-            Stmt::ForRange { start, end, filter, body, .. } => [start, end].into_iter().chain(filter)
-                .any(|&e| self.expr_mut_vb_len(arena, m, e)) || self.stmts_mutate_vec_buf_len(arena, m, body),
-            Stmt::Defer(b) => self.stmts_mutate_vec_buf_len(arena, m, b),
-            Stmt::Expr(e) | Stmt::With(e) | Stmt::UseBind { value: e, .. } | Stmt::Unpack { value: e, .. } | Stmt::DeclVar { value: Some(e), .. } | Stmt::Return(Some(e)) => self.expr_mut_vb_len(arena, m, *e),
-            Stmt::Guard { cond, action } => self.expr_mut_vb_len(arena, m, *cond) || matches!(action, GuardAction::Return(Some(e)) if self.expr_mut_vb_len(arena, m, *e)),
-            _ => false,
-        })
     }
 }

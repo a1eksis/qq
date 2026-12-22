@@ -460,7 +460,14 @@ impl Checker<'_> {
     pub(super) fn retain_arg(&mut self, arena: &Arena, id: ExprId, dst: ExprId, root: Option<VarId>, src: ExprId, owners: &OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         self.share_store((arena, sum), dst, root, sc, st, owners);
         if let Some(v) = root {
+            let ro = self.expr_ty[src.0 as usize] != NO_TY && !self.is_writable_field(self.expr_ty[src.0 as usize]);
+            let prev = ro.then(|| st.borrows.get(&v).cloned());
             st.add_owners(v, owners);
+            if let Some(prev) = prev {
+                for &o in &owners.0 {
+                    if o != v && !prev.as_ref().is_some_and(|bs| bs.contains(&o)) { st.inherited.insert((v, o)); }
+                }
+            }
             self.retain_slot(arena, dst, v, src, sum, sc, st);
             self.retain_vec_param(arena, dst, v, src, sum, sc, st);
         }

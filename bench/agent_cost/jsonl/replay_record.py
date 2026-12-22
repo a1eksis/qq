@@ -18,10 +18,11 @@ EXPECTED_RUNS = {
     "qq_fresh": 3,
     "qq_fresh_repeat": 3,
     "rust_fresh": 1,
-    "rust_fresh_repeat": 3,
+    "rust_fresh_repeat": 2,
     "go_fresh": 1,
     "python_fresh": 1,
 }
+EXPECTED_POST_VERIFICATION = {"rust_fresh_repeat": 1}
 
 
 def load_record(path: Path) -> dict[str, dict]:
@@ -33,12 +34,15 @@ def load_record(path: Path) -> dict[str, dict]:
             raise SystemExit(f"{path}:{line_number}: {error}") from error
         name = row.get("run") if isinstance(row, dict) else None
         attempts = row.get("attempts") if isinstance(row, dict) else None
+        post_verification = row.get("post_verification_attempts", []) if isinstance(row, dict) else None
         if (
             not isinstance(name, str)
             or name in rows
             or not isinstance(attempts, list)
             or not attempts
             or not all(isinstance(source, str) and source.strip() for source in attempts)
+            or not isinstance(post_verification, list)
+            or not all(isinstance(source, str) and source.strip() for source in post_verification)
         ):
             raise SystemExit(f"{path}:{line_number}: invalid or duplicate pilot row")
         rows[name] = row
@@ -55,6 +59,8 @@ def load_record(path: Path) -> dict[str, dict]:
             or row.get("acceptance") != acceptance
             or row.get("retry_budget") != 2
             or len(row["attempts"]) != EXPECTED_RUNS[name]
+            or len(row.get("post_verification_attempts", [])) != EXPECTED_POST_VERIFICATION.get(name, 0)
+            or row.get("post_verification_attempts") and row.get("result") != "pass"
         ):
             raise SystemExit(f"pilot record acceptance or retry metadata is invalid for {name}")
     return rows
@@ -73,6 +79,20 @@ def build_qq(work: Path, qq: Path, name: str, source: str, attempt: int):
         capture_output=True,
         timeout=120,
     ), output
+
+
+def replay_qq_history(work: Path, qq: Path, name: str, attempts: list[str], compile_failures: set[int]) -> None:
+    for attempt, source in enumerate(attempts, 1):
+        result, program = build_qq(work, qq, name, source, attempt)
+        should_fail = attempt in compile_failures
+        if should_fail:
+            if result.returncode == 0:
+                raise SystemExit(f"{name} attempt {attempt} unexpectedly compiled")
+            continue
+        if result.returncode:
+            detail = (result.stdout + result.stderr).decode(errors="replace")
+            raise SystemExit(f"recorded {name} source did not build\n{detail}")
+        verify(work, [program])
 
 
 def rust_files(name: str, text: str) -> tuple[str, str, str, str]:
@@ -149,35 +169,13 @@ def replay_rust(work: Path, name: str, attempts: list[str]) -> None:
 
 def replay_record(work: Path, qq: Path, path: Path) -> None:
     rows = load_record(path)
-    historical = rows["qq_historical"]
-    result, program = build_qq(
-        work, qq, "qq_historical", historical["attempts"][-1], len(historical["attempts"])
-    )
-    if result.returncode:
-        detail = (result.stdout + result.stderr).decode(errors="replace")
-        raise SystemExit(f"recorded qq source did not build\n{detail}")
-    verify(work, [program])
-
-    fresh = rows["qq_fresh"]
-    for attempt, source in enumerate(fresh["attempts"], 1):
-        result, _ = build_qq(work, qq, "qq_fresh", source, attempt)
-        if result.returncode == 0:
-            raise SystemExit(f"fresh qq attempt {attempt} unexpectedly compiled")
-
-    repeat = rows["qq_fresh_repeat"]
-    for attempt, source in enumerate(repeat["attempts"], 1):
-        result, program = build_qq(work, qq, "qq_fresh_repeat", source, attempt)
-        if attempt < len(repeat["attempts"]):
-            if result.returncode == 0:
-                raise SystemExit(f"repeat qq attempt {attempt} unexpectedly compiled")
-        elif result.returncode:
-            detail = (result.stdout + result.stderr).decode(errors="replace")
-            raise SystemExit(f"recorded repeat qq source did not build\n{detail}")
-        else:
-            verify(work, [program])
+    replay_qq_history(work, qq, "qq_historical", rows["qq_historical"]["attempts"], {1, 2})
+    replay_qq_history(work, qq, "qq_fresh", rows["qq_fresh"]["attempts"], {1, 2, 3})
+    replay_qq_history(work, qq, "qq_fresh_repeat", rows["qq_fresh_repeat"]["attempts"], {1, 2})
 
     for name in ("rust_fresh", "rust_fresh_repeat"):
         replay_rust(work, name, rows[name]["attempts"])
+    replay_rust(work, "rust_fresh_repeat_post", rows["rust_fresh_repeat"]["post_verification_attempts"])
 
     go_dir = work / "go_fresh"
     go_dir.mkdir()
@@ -192,7 +190,7 @@ def replay_record(work: Path, qq: Path, path: Path) -> None:
     python_source = python_dir / "main.py"
     python_source.write_text(rows["python_fresh"]["attempts"][0], encoding="utf-8")
     verify(work, [sys.executable, "-B", python_source])
-    print("pilot record: six final sources pass all six cases, Rust source checks replay, and the first fresh qq pilot fails to compile three times")
+    print("pilot record: all accepted sources pass six cases, qq failed-attempt histories replay, the Rust repeat is accepted at attempt two, and one post-verification Rust source is retained separately")
 
 
 def main() -> int:

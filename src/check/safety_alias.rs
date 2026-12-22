@@ -35,12 +35,13 @@ pub(super) struct Range {
     hi: Bound,
 }
 
-impl Range {
-    fn separate(self, other: Self) -> bool {
-        self.root == other.root && (self.lo == self.hi || other.lo == other.hi
-            || self.hi.at_most(other.lo) || other.hi.at_most(self.lo))
-    }
+#[derive(Clone, Copy)]
+pub(super) enum Writer {
+    Local(VarId, Option<VarId>),
+    Slice(Range),
+}
 
+impl Range {
     fn touches(self, v: VarId) -> bool {
         self.root == v || self.lo == Bound::Local(v) || self.hi == Bound::Local(v)
     }
@@ -48,7 +49,8 @@ impl Range {
 
 #[derive(Default)]
 pub(super) struct Splits {
-    named: Vec<(VarId, Range)>,
+    named: Vec<(VarId, u32, Range)>,
+    pub depth: u32,
     addressed: Vec<VarId>,
 }
 
@@ -60,33 +62,18 @@ impl SCtx {
     }
 }
 
-impl Splits {
-    fn get(&self, v: VarId) -> Option<Range> {
-        self.named.iter().find(|(id, _)| *id == v).map(|&(_, r)| r)
-    }
-
-    // A write on any path retires the proof, including changes to the split point.
-    pub fn forget(&mut self, v: VarId) {
-        self.named.retain(|&(id, range)| id != v && !range.touches(v));
-    }
-
-    pub fn bind(&mut self, v: VarId, range: Range) {
-        self.forget(v);
-        if !self.addressed.iter().any(|&id| id == v || range.touches(id)) {
-            self.named.push((v, range));
-        }
-    }
-}
-
 impl Checker<'_> {
-    pub(super) fn separate_slices(&self, sc: &mut SCtx, a: VarId, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<u64>) -> bool {
-        if sc.splits.named.len() < 2 { return false; }
-        let (Some(x), Some(y)) = (sc.splits.get(a), sc.splits.get(b)) else { return false };
+    pub(super) fn separate_slices(&self, sc: &mut SCtx, writer: Writer, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<u64>) -> bool {
+        let Some(y) = sc.splits.get(b) else { return false };
+        let x = match writer {
+            Writer::Slice(x) => x,
+            Writer::Local(a, _) => match sc.splits.get(a) { Some(x) => x, None => return false },
+        };
         sc.auto.proof_uses += 1;
-        if x.separate(y) { return true; }
+        if sc.splits.separate(x, y) { return true; }
         // Only live views passed together in this call can witness a chain.
-        let Some(ctx) = via else { return false };
-        if sc.in_trust || x.root != y.root || sc.splits.named.len() < 3 { return false; }
+        let (Writer::Local(a, _), Some(ctx)) = (writer, via) else { return false };
+        if sc.in_trust || sc.splits.named.len() < 3 { return false; }
         let call = ExprId(key ^ (1 << 30));
         let Some((Expr::Call { args, .. }, _)) = ctx.0.exprs.get(call.0 as usize) else { return false };
         let n = args.len();
@@ -137,19 +124,6 @@ fn literal(arena: &Arena, id: ExprId) -> bool {
 }
 
 impl Checker<'_> {
-    pub(super) fn push_address(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, mutable: bool, out: &mut Vec<PlaceBorrow>) {
-        self.push_keys(arena, id, mutable, sc, st, out);
-        let Expr::Index { base, .. } = *arena.get_expr(id).0 else { return };
-        if !self.is_ty(base, |t| matches!(t, Ty::Bytes | Ty::Slice { .. })) { return; }
-        let via = match self.expr_res.get(&base) {
-            Some(ExprRes::Local(n)) => sc.lookup(n).map(|v| format!("#{v}")),
-            _ => None,
-        };
-        for o in self.expr_owners(arena, base, sum, sc, st).0 {
-            out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), via.clone().unwrap_or_default(), mutable.into()));
-        }
-    }
-
     pub(super) fn store_base(arena: &Arena, mut id: ExprId) -> ExprId {
         while let Expr::Slice { base, .. } = *arena.get_expr(id).0 { id = base; }
         id
@@ -262,16 +236,16 @@ impl Checker<'_> {
     }
 
     pub(super) fn push_arg_mutations(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx, id: ExprId, (callee, res, pi): (ExprId, Option<&ExprRes>, usize), arena_arg: bool, muts: &mut Vec<PlaceBorrow>) {
+        let start = muts.len();
         if !arena_arg && self.call_arg_is_mut(callee, res, pi) {
             self.push_arg_borrows(arena, id, true, sum, sc, st, muts);
             let dest = self.array_param_type(id, callee, res, pi);
             if self.array_view(id, dest) { self.push_keys(arena, id, true, sc, st, muts); }
         } else if self.is_escape_expr_ty(id) {
-            let start = muts.len();
             self.push_arg_borrows(arena, id, false, sum, sc, st, muts);
-            let mut k = start;
-            while k < muts.len() { if muts[k].3 != Access::Shared { k += 1; } else { muts.swap_remove(k); } }
         }
+        let mut k = start;
+        while k < muts.len() { if muts[k].3 != Access::Shared { k += 1; } else { muts.swap_remove(k); } }
     }
 
     // Compound assignment and increment change the local. Passing a slice by value does not.
@@ -292,7 +266,13 @@ impl Checker<'_> {
     // Direct slices of one scalar array have a common origin. A slice descriptor
     // and a dynamic split point must stay fixed during argument evaluation.
     // Only read local bounds when every intervening operand is side-effect-free.
-    pub(super) fn slice_bounds(&self, arena: &Arena, sc: &SCtx, id: ExprId, dynamic: bool) -> Option<Range> {
+    pub(super) fn slice_arg(&self, arena: &Arena, sc: &SCtx, mut id: ExprId, dynamic: bool) -> Option<Range> {
+        if dynamic && let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
+            return sc.splits.get(sc.lookup(name)?);
+        }
+        // An outer [..] preserves the inner range without evaluating any new bounds.
+        while let Expr::Slice { base, start: None, end: None } = *arena.get_expr(id).0
+            && matches!(arena.get_expr(base).0, Expr::Slice { .. }) { id = base; }
         let Expr::Slice { base, start, end } = *arena.get_expr(id).0 else { return None };
         let ExprRes::Local(name) = self.expr_res.get(&base)? else { return None };
         let ty = self.expr_ty[base.0 as usize];
@@ -321,13 +301,6 @@ impl Checker<'_> {
         Some(Range { root: sc.lookup(name)?, lo, hi })
     }
 
-    fn slice_arg(&self, arena: &Arena, sc: &SCtx, id: ExprId, dynamic: bool) -> Option<Range> {
-        if dynamic && let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
-            return sc.splits.get(sc.lookup(name)?);
-        }
-        self.slice_bounds(arena, sc, id, dynamic)
-    }
-
     // Each slice checks lo <= hi before the call. A path therefore proves the
     // first slice ends before the last begins, regardless of argument order.
     // The mask uses source positions so intervening scalars never inherit the proof.
@@ -337,12 +310,12 @@ impl Checker<'_> {
         for (k, arg) in args.iter().enumerate() {
             if self.scalar_leaf(arena, arg.value, false) { continue; }
             let Some(r) = self.slice_arg(arena, sc, arg.value, true) else { return 0 };
-            if spans.first().is_some_and(|s| s.root != r.root) || sc.splits.addressed.iter().any(|&v| r.touches(v)) { return 0; }
+            if sc.splits.addressed.iter().any(|&v| r.touches(v)) { return 0; }
             mask |= 1 << k;
             spans.push(r);
         }
         let n = spans.len();
-        if n < 3 { return 0; }
+        if n < 3 || !sc.splits.align(&mut spans) { return 0; }
         let mut before = [0u64; 64];
         for (i, a) in spans.iter().enumerate() {
             for (j, b) in spans.iter().enumerate() {
@@ -380,7 +353,7 @@ impl Checker<'_> {
         self.push_keys(arena, r, rm, sc, st, out);
         let mut bs = FxSet::default();
         if !self.independent_receiver(arena, r, sc, st) { self.collect_ptr_borrows(arena, r, sc, st, &mut bs); }
-        if out.len() == before && bs.is_empty() { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
+        if out.len() == before { bs.extend(self.expr_owners(arena, r, sum, sc, st).0); }
         let shared = rm && !bs.is_empty() && self.shared_backing(arena, sum, r);
         for o in bs { out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), (rm && !shared).into())); }
         let mut gs = FxSet::default();

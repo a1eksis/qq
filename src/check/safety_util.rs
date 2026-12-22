@@ -395,43 +395,43 @@ impl Checker<'_> {
         false
     }
 
-    pub(super) fn check_std_field_write(&self, arena: &Arena, ctx: &mut FnCtx, target: ExprId) {
-        match arena.get_expr(target).0 {
-            Expr::Field { base, .. } => {
+    pub(super) fn check_std_field_write(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId) {
+        self.check_std_assignment(arena, ctx, target, AssignOp::Set, None);
+    }
+
+    pub(super) fn check_std_assignment(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId, op: AssignOp, rhs: Option<ExprId>) {
+        let (expr, span) = arena.get_expr(target);
+        let (sid, name) = match expr {
+            Expr::Field { base, name } => {
                 let bt = self.expr_ty[base.0 as usize];
                 if bt != NO_TY && let Some((sid, _)) = self.types.struct_id_of(bt) && self.is_foreign_std_invariant(ctx.module, sid) {
-                    ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                    (sid, name)
                 } else {
-                    self.check_std_field_write(arena, ctx, *base);
+                    return self.check_std_field_write(arena, ctx, *base);
                 }
             }
-            Expr::Index { base, .. } | Expr::Deref(base) | Expr::Cast { inner: base, .. } => self.check_std_field_write(arena, ctx, *base),
+            Expr::Index { base, .. } | Expr::Deref(base) | Expr::Cast { inner: base, .. } => return self.check_std_field_write(arena, ctx, *base),
             Expr::Ident(n) if ctx.lookup(n).is_none() => {
-                if let Some(ImplicitField::WithField(_, sid, _)) = self.lookup_implicit_field(ctx, n) && self.is_foreign_std_invariant(ctx.module, sid) {
-                    ctx.used_effects = ctx.used_effects.union(Effects::MEM);
-                }
+                let Some(ImplicitField::WithField(_, sid, _)) = self.lookup_implicit_field(ctx, n) else { return };
+                if !self.is_foreign_std_invariant(ctx.module, sid) { return; }
+                (sid, n)
             }
-            _ => {}
-        }
-    }
-
-    pub(super) fn is_foreign_vec_buf(&self, from_mod: usize, sid: StructId) -> bool {
+            _ => return,
+        };
+        ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+        if !ctx.report || ctx.in_trust || ctx.in_probe || name != "len" { return; }
+        let Some(fid) = ctx.fn_id else { return };
+        if ctx.declares_mem && !self.fns[fid.0 as usize].is_private { return; }
         let si = &self.types.structs[sid.0 as usize];
-        if si.module == from_mod || !self.modules[si.module].is_std { return false; }
         let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |o| o.1.as_str());
-        matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("str"), "Buf"))
-    }
-
-    pub(super) fn expr_mut_vb_len(&self, arena: &Arena, m: usize, id: ExprId) -> bool {
-        match arena.get_expr(id).0 {
-            Expr::AddrOf(i) => (self.expr_ty[id.0 as usize] != NO_TY && matches!(self.types.get(self.expr_ty[id.0 as usize]), Ty::Ptr { is_const: false, .. }) && self.target_vb_len(arena, m, *i)) || self.expr_mut_vb_len(arena, m, *i),
-            Expr::IfExpr { cond, then_body, elifs, else_body, .. } => self.expr_mut_vb_len(arena, m, *cond) || self.stmts_mutate_vec_buf_len(arena, m, then_body) || elifs.iter().any(|(_, c, b)| self.expr_mut_vb_len(arena, m, *c) || self.stmts_mutate_vec_buf_len(arena, m, b)) || self.stmts_mutate_vec_buf_len(arena, m, else_body),
-            Expr::MatchExpr { scrut, arms } => self.expr_mut_vb_len(arena, m, *scrut) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
-            Expr::Catch { inner, arms, .. } => self.expr_mut_vb_len(arena, m, *inner) || arms.iter().any(|a| self.stmts_mutate_vec_buf_len(arena, m, &a.body)),
-            Expr::Call { callee, args, .. } => self.expr_mut_vb_len(arena, m, *callee) || args.iter().any(|a| self.expr_mut_vb_len(arena, m, a.value)),
-            Expr::Unary { inner: i, .. } | Expr::Cast { inner: i, .. } | Expr::Try(i) | Expr::Deref(i) | Expr::Field { base: i, .. } => self.expr_mut_vb_len(arena, m, *i),
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => self.expr_mut_vb_len(arena, m, *lhs) || self.expr_mut_vb_len(arena, m, *rhs),
-            _ => false,
+        if matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("str"), "Buf")) {
+            let hint = match op {
+                AssignOp::Add => " (use .push() to append initialized data)",
+                AssignOp::Sub => " (use .truncate() or .clear())",
+                AssignOp::Set if rhs.is_some_and(|e| matches!(arena.get_expr(e).0, Expr::Int(0))) => " (use .clear())",
+                _ => " (use .push() to grow or .truncate() to shrink)",
+            };
+            self.len_sites.entry(fid.0 as usize).or_insert((span, hint));
         }
     }
 

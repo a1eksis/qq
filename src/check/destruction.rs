@@ -280,7 +280,9 @@ impl Checker<'_> {
             Some(Expr::AddrOf(place)) => self.descriptor_local(*place, sc),
             _ => None,
         };
-        let range = init.and_then(|e| self.slice_bounds(arena, sc, e, true));
+        let view = init.filter(|&e| matches!(arena.get_expr(e).0, Expr::Slice { .. })
+            || matches!(arena.get_expr(e).0, Expr::Ident(_)) && self.is_ty(e, |t| matches!(t, Ty::Bytes | Ty::Slice { .. })));
+        let range = view.and_then(|e| self.slice_arg(arena, sc, e, true));
         let guard = init.filter(|&e| matches!(arena.get_expr(e).0, Expr::Call { .. }))
             .and_then(|e| self.guard_receiver(sc, e));
         // A loop reuses the declaration ID even when the input proof no longer holds.
@@ -290,7 +292,8 @@ impl Checker<'_> {
         let v = sc.def_var(key, name);
         if strings { sc.auto.string_records.insert(v, v); }
         if let Some(target) = slot { sc.auto.wrapper_slots.insert(v, target); }
-        if let Some(r) = range { sc.splits.bind(v, r); }
+        if view.is_some() { sc.splits.forget(v); }
+        if let Some(r) = range { sc.splits.remember(v, r); }
         if let Some(root) = root { sc.auto.pointees.insert(v, root); }
         if let Some(g) = guard && !sc.auto.guard_views.contains(&(v, g)) { sc.auto.guard_views.push((v, g)); }
         v

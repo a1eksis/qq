@@ -194,7 +194,8 @@ _emit_kind_line(ctx *Ctx, m Mod, kind uint, tag str, lines bool, sb *Buf):
   else: sb.push(f" {dl.name}")
  if any: sb.push_byte('\n')
 
-_emit_fn_line(ctx *Ctx, sm *tys.Sema, mi uint, fd FnDecl, ln uint, lines bool, sb *Buf):
+_emit_fn_line(sm *tys.Sema, mi uint, fd FnDecl, ln uint, lines bool, sb *Buf):
+ ctx = sm.ctx
  if fd.recv.len > 0: sb.push(f" fn {fd.recv}.{fd.name}/")
  else: sb.push(f" fn {fd.name}/")
  fid = lookup_fn_id(sm, mi, fd)
@@ -229,7 +230,8 @@ _j_names(ctx *Ctx, m Mod, kind uint, key str, sb *Buf):
   push_jstr(sb, dl.name)
  if any: sb.push_byte(']')
 
-_j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
+_j_mod(sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
+ ctx = sm.ctx
  m = ctx.mods[mi]
  sb.push("{\"m\":"); push_jstr(sb, m.name)
  en = if opts.no_edges: 0 else: ed.len[mi]
@@ -303,45 +305,46 @@ _j_mod(ctx *Ctx, sm *tys.Sema, ed *Edges, mi uint, opts MapOpts, sb *Buf):
   if any_l: sb.push_byte('}')
  sb.push_byte('}')
 
-format_map(ctx *Ctx, sm *tys.Sema, opts MapOpts) str uses alloc mem:
+format_map_to(ctx0 *Ctx, sm *tys.Sema, opts MapOpts, sb *Buf) uses alloc mem:
+ ctx = if (sm as uint) != 0: sm.ctx else: ctx0
  nm = ctx.mods.len
  ed = if !opts.no_edges: _build_edges(ctx) else: Edges{off=vec.zeros<uint>(nm) len=vec.zeros<uint>(nm) dst=vec.new<uint>()}
- est = if opts.summary: nm * 40 + 64 else: sm.fns.len * 40 + nm * 64 + 128
- sb = str.buf_with_cap(est)
  if opts.json:
   sb.push("{\"mods\":[")
   first = true
-  for mi..ctx.mods.len:
-   if opts.no_std && is_std_mod(ctx, ctx.mods[mi]): continue
-   if opts.module.len > 0 && ctx.mods[mi].name != opts.module: continue
+  for mi..nm:
+   if opts.no_std && is_std_mod(sm.ctx, sm.ctx.mods[mi]): continue
+   if opts.module.len > 0 && sm.ctx.mods[mi].name != opts.module: continue
    if !first: sb.push_byte(',')
    first = false
-   _j_mod(ctx, sm, &ed, mi, opts, &sb)
+   _j_mod(sm, &ed, mi, opts, sb)
   sb.push("]}\n")
- else:
-  for mi..ctx.mods.len:
+ elif opts.summary:
+  for mi..nm:
    m = ctx.mods[mi]
    if opts.no_std && is_std_mod(ctx, m): continue
    if opts.module.len > 0 && m.name != opts.module: continue
-   if opts.summary:
-    nf = 0; ns = 0; ne = 0
-    _count_mod(ctx, m, &nf, &ns, &ne)
-    sb.push(f"{m.name}: ")
-    wrote = false
-    if nf > 0 || (ns == 0 && ne == 0) { sb.push(f"{nf}fns"); wrote = true }
-    if ns > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ns}structs"); wrote = true }
-    if ne > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ne}enums") }
-    _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, &sb)
-    sb.push_byte('\n')
-    continue
-   sb.push(f"m {m.name}"); _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, &sb); sb.push_byte('\n')
-   _emit_kind_line(ctx, m, DK_STRUCT, "S", opts.lines, &sb)
-   _emit_kind_line(ctx, m, DK_ENUM, "E", opts.lines, &sb)
-   _emit_kind_line(ctx, m, DK_CONST, "C", opts.lines, &sb)
+   nf = 0; ns = 0; ne = 0
+   _count_mod(ctx, m, &nf, &ns, &ne)
+   sb.push(f"{m.name}: ")
+   wrote = false
+   if nf > 0 || (ns == 0 && ne == 0) { sb.push(f"{nf}fns"); wrote = true }
+   if ns > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ns}structs"); wrote = true }
+   if ne > 0 { sp0 = if wrote: " " else: ""; sb.push(f"{sp0}{ne}enums") }
+   _push_deps(ctx, &ed, mi, opts.no_edges, opts.no_std, sb)
+   sb.push_byte('\n')
+ else:
+  for mi..nm:
+   m = sm.ctx.mods[mi]
+   if opts.no_std && is_std_mod(sm.ctx, m): continue
+   if opts.module.len > 0 && m.name != opts.module: continue
+   sb.push(f"m {m.name}"); _push_deps(sm.ctx, &ed, mi, opts.no_edges, opts.no_std, sb); sb.push_byte('\n')
+   _emit_kind_line(sm.ctx, m, DK_STRUCT, "S", opts.lines, sb)
+   _emit_kind_line(sm.ctx, m, DK_ENUM, "E", opts.lines, sb)
+   _emit_kind_line(sm.ctx, m, DK_CONST, "C", opts.lines, sb)
    for di..m.decl_n:
-    dl = ctx.decls[m.decl_s + di]
+    dl = sm.ctx.decls[m.decl_s + di]
     if dl.kind != DK_FN: continue
-    fd = ctx.fndecls[dl.a]
-    if !doc.pub_fn(ctx,m,fd): continue
-    _emit_fn_line(ctx, sm, mi, fd, dl.line, opts.lines, &sb)
- ctx.sp.take(&sb)
+    fd = sm.ctx.fndecls[dl.a]
+    if !doc.pub_fn(sm.ctx,m,fd): continue
+    _emit_fn_line(sm, mi, fd, dl.line, opts.lines, sb)

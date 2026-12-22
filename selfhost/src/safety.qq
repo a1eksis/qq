@@ -162,8 +162,8 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
   elif k == EK_CALL || k == EK_IF || k == EK_MATCH || k == EK_TRUST || k == EK_CATCH { ow = expr_owners(sc, target, st); for i..ow.b.len { close_vid(sc, cid, ow.b[i], "", fi, ln, col, st, kd, key) } }
 
 safety_block(sc *SCtx, s, n uint, st *State, dest byte, fe *uint, base_cm uint=NO) bool uses alloc mem io:
- had_rd = sc.has_rd
- saved = if had_rd: save_rd(sc, st) else: CleanupMark{}
+ sc.splits.depth++
+ had_rd=sc.has_rd; saved=if had_rd: save_rd(sc,st) else: CleanupMark{}
  om = sc.owned.len; cm = if base_cm != NO: base_cm else: sc.cleanups.len; pm = sc.cl_paths.len; vm = sc.cl_vids.len
  last = false; tail_sk = NO
  for i..n:
@@ -180,7 +180,7 @@ safety_block(sc *SCtx, s, n uint, st *State, dest byte, fe *uint, base_cm uint=N
   osk2 = sc.skip_ret_vid; sc.skip_ret_vid = tail_sk
   safety_defer.run_scope_cleanups(sc, cm, st, fe, s, n, dest)
   sc.skip_ret_vid = osk2
- sc.cleanups.truncate(cm); sc.cl_paths.truncate(pm); sc.cl_vids.truncate(vm)
+ sc.cleanups.truncate(cm); sc.cl_paths.truncate(pm); sc.cl_vids.truncate(vm); sc.splits.leave_block()
  if sc.warn_leaks { if !st.diverged { warn_unclosed_range(sc, st, om, sc.owned.len) }; for i in om..sc.owned.len { sc.seen_owned[sc.owned[i].lid] = 0 }; sc.owned.len = om }
  if had_rd: restore_rd(sc, st, saved)
  elif sc.has_rd { for i..st.flags.len { st.flags[i] = st.flags[i] & (~FL_RD) }; st.dpaths.clear(); sc.has_rd = false }
@@ -331,8 +331,10 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
   else:
    if vid < st.flags.len && (st.flags[vid] & FL_RD) != 0:
     emit_e123(sc, sa, fi, ln, col, trust { pool.join3(&ctx.sp, "cannot reassign '", ctx.exprs[sa].s, "' while managed by 'use'/'defer'") })
+   part=safety_split.replace_slice(sc,vid,tt,sc_)
    drop_live.note_replace(sc, sid, 0, vid, st)
    invalidate_owner(sc, st, vid, vid, sa | (1 << 30), fi, ln, col)
+   if x=part: sc.splits.remember(vid,x)
   if sc.warn_leaks: track_owned_local(sc, vid, ctx.exprs[sa].s, tt, fi, ln, col)
   if !view && !rhs_e && vid < st.flags.len && (st.flags[vid] & FL_EDGED) == 0 && st.cpaths.len == 0 && st.inv_own.len == 0:
    nf = st.flags[vid] & (~FL_FLOW); if vesc { nf = nf | FL_ALIAS }; st.flags[vid] = nf

@@ -99,9 +99,9 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
  if st.borrows.len > 0:
   bs = vec.new<uint>()
   if !safety_field.independent_receiver(sc,st,r): safety_borrow.collect_ptr_borrows(sc, r, st, &bs)
-  if cur_n == bef && bs.len == 0:
+  if cur_n == bef:
    ow = safety_borrow.scratch_owners(sc, r, st)
-   for i..ow.b.len: bs.push(ow.b[i])
+   for i..ow.b.len: safety_util.push_u_uniq(&bs, ow.b[i])
   shared=rm && bs.len>0 && safety_split.shared_backing(sc,r)
   for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(bs[i]) pid=0 is_mut=rm && !shared})
   bs.close()
@@ -174,15 +174,7 @@ push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mu
 push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, transfer bool=false) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
  em = is_mut || ei.iface_impl != NO || _is_iface_or_clos(sm, ty)
- if k==EK_ADDROF:
-  ea=ex.a; push_keys(sc,grp,ea,em,st,to_mut)
-  if ctx.exprs[ea].kind==EK_INDEX:
-   base=ctx.exprs[ea].a; b=&sm.einfo[base]
-   if b.ty!=NO && (sm.tys[b.ty].kind in K_SLICE,K_BYTES):
-    via=if b.rk==RK_LOCAL: SLICE_PARAM|b.r1 else: 0
-    ow=safety_borrow.scratch_owners(sc,base,st)
-    for o in ow.b: _push_pb(sc,to_mut,PlaceBorrow{grp safety_glob.owner_rk(o) via em false})
-  return
+ if k==EK_ADDROF { safety_projection.push_address(sc,grp,ex.a,em,st,to_mut); return }
  if k==EK_SLICE:
   base=ex.a; bt=sm.einfo[base].ty
   if bt!=NO && (sm.tys[bt].kind in K_SLICE,K_BYTES):
@@ -193,7 +185,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
   direct=(brk in RK_SELF_FIELD,RK_GLOBAL) && (sm.tys[bt].kind==K_ARRAY || sm.vec_buf_elem(bt)!=NO)
   fixed=rk==RK_SLICE_PTR && r1!=0 && brk!=RK_LOCAL && !safety_util.is_escape_ty0(sm,bt) && safety_store.inline_local(sm,ea)!=NO
   if direct || fixed { push_keys(sc,grp,ea,em,st,to_mut); return }
- if k == EK_CAST { eb = ex.b; push_arg_borrows(sc, grp, eb, em, st, to_mut); return }
+ if k == EK_CAST { if ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0 { push_arg_borrows(sc, grp, ex.b, em, st, to_mut) }; return }
  if k == EK_STRUCT:
   eb=ex.b; ec=ex.c
   share=em && !to_mut && sm.einfo[arg].iface_impl==NO && sc.sum.is_move_expr(sm,arg) && safety_split.stored_record(sc,ty)

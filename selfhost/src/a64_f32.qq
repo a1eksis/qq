@@ -1,0 +1,97 @@
+/// Strict IEEE-754, contiguous f32 slice expressions on AArch64.
+import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
+
+struct _Term: ptr, scale, bits uint, scaled, left bool
+
+// Only scalar-replaced, register-resident slice headers are invariant here.
+// Leave all still-required bounds checks to the ordinary scalar loop.
+_idx(g *AGen, eid, iv uint) uint uses mem:
+ sm = g.sm; e = sm.ctx.exprs[eid]
+ if e.kind != EK_INDEX || e.flag || sm.einfo[eid].ty != T_F32 || a64_chk.idx_needs_chk(g, eid, e): return 0
+ i = sm.einfo[e.b]; base = sm.einfo[e.a]
+ if sm.ctx.exprs[e.b].kind != EK_IDENT || i.rk != RK_LOCAL || i.r1 != iv || i.ty != T_U64: return 0
+ if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || sm.tys[base.ty].kind != K_SLICE: return 0
+ if sm.tys[base.ty].a != T_F32 || !is_sp_param(g, base.r1): return 0
+ g.loc_reg[g.sp_ptr[base.r1]]
+
+_term(g *AGen, eid, iv uint) _Term uses mem:
+ sm = g.sm; e = sm.ctx.exprs[eid]
+ if e.kind != EK_BINARY: return _Term{ptr=_idx(g, eid, iv)}
+ if e.a != BO_MUL || sm.einfo[eid].ty != T_F32 || sm.einfo[e.b].ty != T_F32 || sm.einfo[e.c].ty != T_F32: return _Term{}
+ p = _idx(g, e.b, iv); left = p == 0
+ if left: p = _idx(g, e.c, iv)
+ if p == 0: return _Term{}
+ scale = if left: e.b else: e.c
+ r = a64_reg.pinned_of(g, scale)
+ if r != 0: return _Term{ptr=p scale=r scaled=true =left}
+ c = a64_for.fp_const_bits(sm, scale, T_F32)
+ if !c.ok: return _Term{}
+ // Match the scalar FP tree, which puts constant multipliers on the right.
+ _Term{ptr=p bits=c.bits scaled=true}
+
+_splat(a *Asm, t _Term, v uint) uses alloc:
+ if !t.scaled: return
+ r = t.scale
+ if r == 0:
+  imm = a64_for.encode_fp_imm8(t.bits, false)
+  if imm != NO:
+   // FMOV Vd.4S, #imm8
+   a.emit(0x4f00f400 | ((imm >> 5) << 16) | ((imm & 31) << 5) | v); return
+  r = 14; a.mov_imm64(r, t.bits)
+ // DUP Vd.4S, Wn
+ a.emit(0x4e040c00 | (r << 5) | v)
+
+_load4(a *Asm, t _Term, p, v, weight uint) uses alloc:
+ a.ldp_q_off(v, v + 1, p, -32)
+ a.ldp_q_post(v + 2, v + 3, p, 64)
+ if t.scaled:
+  for i..4:
+   r = v + i; lhs = if t.left: weight else: r; rhs = if t.left: r else: weight
+   a.emit(0x6e20dc00 | (rhs << 16) | (lhs << 5) | r)
+
+// All 64 input bytes are read before any stores. Only a destination
+// starting 1..63 bytes above a source can change a later load in this
+// block. Exact aliases and cross-block dependencies retain scalar order.
+_hazard(a *Asm, dst, src uint) uint uses alloc:
+ if dst == src: return NO
+ a.sub(13, dst, src); a.sub_imm(13, 13, 1)
+ a.and_imm(13, 13, 1, 0, 55) // ignore AArch64 top-byte tags
+ a.cmp_imm(13, 63); a.reserve()
+
+/// Emit a multiple-of-16 prefix for dst[i] = (a[i] * x) +/- (b[i] * y).
+/// Either scale can be omitted. Keep the scalar rounding after each multiply.
+try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
+ if !g.release || st.d != 1 || st.flag || st.f != 0 || st.filter != NO: return
+ if g.esp != 0 || g.esp_lim < 5 || eimm < 16: return
+ sm = g.sm; iv = si.var_id; ir = g.loc_reg[iv]
+ if ir == 0 || ir == er || a64_reg.small_imm(sm, st.a) != 0: return
+ bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if bs.kind != SK_ASSIGN || bs.b != AO_SET || sm.einfo[bs.c].ty != T_F32: return
+ e = sm.ctx.exprs[bs.c]
+ if e.kind != EK_BINARY || (e.a != BO_ADD && e.a != BO_SUB): return
+ dst = _idx(g, bs.a, iv)
+ if dst == 0: return
+ l = _term(g, e.b, iv); r = _term(g, e.c, iv)
+ if l.ptr == 0 || r.ptr == 0: return
+ // emit_range already saved an unpinned upper bound in eslot.
+ if er == 0 && eimm > 0xfff { er = 12; ld64_fp(g, er, eslot) }
+ short = NO
+ if er != 0 { g.a.cmp_imm(er, 16); short = g.a.reserve() }
+ h1 = _hazard(&g.a, dst, l.ptr)
+ h2 = if l.ptr != r.ptr: _hazard(&g.a, dst, r.ptr) else: NO
+ _splat(&g.a, l, 0); _splat(&g.a, r, 1)
+ g.a.add_imm(9, dst, 32); g.a.add_imm(10, l.ptr, 32); g.a.add_imm(11, r.ptr, 32)
+ // Update the induction variable only after every guard succeeds.
+ if er != 0: g.a.and_imm(ir, er, 1, 60, 59) // er & ~15
+ else: g.a.movz(ir, eimm & ~15, 0)
+ g.a.mov_reg(13, ir)
+ g.a.align16(); top = g.a.pos()
+ _load4(&g.a, l, 10, 16, 0)
+ _load4(&g.a, r, 11, 20, 1)
+ op = if e.a == BO_ADD: 0x4e20d400 else: 0x4ea0d400
+ for i..4: g.a.emit(op | ((20 + i) << 16) | ((16 + i) << 5) | (16 + i))
+ g.a.stp_q_off(16, 17, 9, -32); g.a.stp_q_post(18, 19, 9, 64)
+ g.a.subs_imm(13, 13, 16); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))
+ if short != NO: g.a.patch_cc_here(short, CC_LO)
+ if h1 != NO: g.a.patch_cc_here(h1, CC_LO)
+ if h2 != NO: g.a.patch_cc_here(h2, CC_LO)

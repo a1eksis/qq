@@ -571,4 +571,51 @@ r5(y f64):
  z f32 = g
  _ = x + z
 """, min_count=9, selfhost_strict=True),
+    Case("f32_slice_mix", "arith", "run", "pass", """mix(d []f32, a,b const []f32):
+ assert(d.len == a.len && a.len == b.len)
+ for i..d.len: d[i] = a[i] * 0.75 + b[i] * 0.25
+scaled(d []f32, a,b const []f32, k f32):
+ assert(d.len == a.len && a.len == b.len)
+ for i..d.len: d[i] = k * a[i] - b[i]
+main() uses panic:
+ a f32[73]; b f32[73]; d f32[73]
+ for i..73 { a[i] = ((i*11+19)%31) as f32; b[i] = ((i*7+3)%37) as f32 }
+ for n..66:
+  if !(n in 0,1,15,16,17,31,32,33,65): continue
+  for i..73: d[i] = -1.0
+  mix(d[3..3+n],a[1..1+n],b[2..2+n])
+  for i..n: assert(d[3+i] == a[1+i]*0.75 + b[2+i]*0.25)
+  assert(d[2] == -1.0 && d[3+n] == -1.0)
+ // (1 + 2^-23)^2 rounds to 1 + 2^-22 before subtraction.
+ for i..73 { a[i] = 1.00000011920928955078125; b[i] = 1.0000002384185791015625 }
+ scaled(d[..],a[..],b[..],a[0])
+ for i..73: assert(d[i] == 0.0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f32_slice_mix_overlap", "arith", "run", "pass", """add(d []f32, a,b const []f32):
+ assert(d.len == a.len && a.len == b.len)
+ for i..d.len: d[i] = a[i] + b[i]
+large(d []f32, a,b const []f32):
+ assert(d.len == 4097 && a.len == 4097 && b.len == 4097)
+ for i..4097: d[i] = a[i] - b[i]
+main() uses panic mem:
+ x f32[4098]; y f32[4097]
+ for i..4097: y[i] = 1.0
+ // Each write feeds a subsequent read, including across block boundaries.
+ for gap in 1..18:
+  for i..67: x[i] = 0.0
+  trust { add(x[gap..gap+49], x[..49], y[..49]) }
+  for i..49: assert(x[gap+i] == (1+i/gap) as f32)
+ for i..4098: x[i] = 9.0
+ // A large immediate uses the saved range bound and a scalar tail.
+ trust { large(x[..4097], x[..4097], y[..]) }
+ for i..4097: assert(x[i] == 8.0)
+ assert(x[4097] == 9.0)
+""", selfhost_strict=True),
+    Case("f32_slice_mix_short", "arith", "run", "trap:0x05", """mix(d []f32, a,b const []f32):
+ for i..d.len: d[i] = a[i] * 0.75 + b[i] * 0.25
+main() uses io panic:
+ d f32[33]; a f32[33]; b f32[32]
+ mix(d[..],a[..],b[..])
+ print_u(d[32] as uint)
+""", selfhost_strict=True),
 ]

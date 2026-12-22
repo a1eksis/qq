@@ -18,6 +18,21 @@ Seven source histories use the same [JSON Lines task](jsonl/task.txt) and six-ca
 
 The extra Rust source after verification costs 229 tokens in each tokenizer and is reported separately from the 457-token cost through the first accepted source. All figures are source-attempt tokens. They exclude the task text, compiler diagnostics, tool queries, and the rest of each interaction. The original tool transcripts and pilot identities are not retained, so the record cannot establish full interaction cost, actual feedback timing, or independent pilot blindness. The preserved qq run included library discovery and two compiler-feedback repairs. The earlier Rust, Go, and Python runs each passed from one source submission. This is a small sample from one task and does not establish a general language advantage.
 
+## Fresh-Context Source Pilot
+
+The [record](pilots/20261222_jsonl_blind_fresh.jsonl) identifies four language-specific runs on one JSON Lines task. Each saved prompt instructed its recipient not to inspect checkout implementations or earlier pilot records. The prompts and source submissions are preserved. Platform session identifiers and complete tool transcripts are absent, so the record cannot independently establish that the contexts were blind to one another.
+
+The recorded pilot environment used qq 0.8.11 at 35c7c98, Rust and Cargo 1.100.1, Go 1.22.2 and Python 3.12.3. qq used `--release -O3`, Rust used `--release --offline`, Go used `go build` and Python used `python3 -B`. The first qq source failed with E112 and E116. Its one repair passed all six cases. The other three first submissions passed all six cases. The preserved source record was replayed again after rebase to d12f12a, where all four submissions passed the same six cases. Run `replay_record.py --fresh` to verify these submissions and the qq repair.
+
+| Language | Source attempts through first pass | Verified cases | Source tokens (o200k / cl100k) | Recorded-input and source tokens (o200k / cl100k) |
+| --- | ---: | ---: | ---: | ---: |
+| qq | 2 | 6/6 | 529 / 529 | 926 / 926 |
+| Rust | 1 | 6/6 | 871 / 865 | 1,144 / 1,138 |
+| Go | 1 | 6/6 | 248 / 243 | 519 / 514 |
+| Python | 1 | 6/6 | 95 / 95 | 361 / 361 |
+
+Source counts include all submitted attempts through acceptance and the Rust Cargo.toml included with its source. They exclude generated files such as Cargo.lock. Recorded-input totals add the saved prompt and repair-feedback strings. The saved checkout paths use the neutral `<workspace>` placeholder. They exclude system context, tool calls and any interaction text that was not saved in the record. Prompt wrappers vary by language, so recorded-input totals describe only the saved strings and are not a controlled prompt-cost comparison. Token counts use js-tiktoken 1.0.21 with resolved entrypoint SHA-256 `9ca95aad3c36db42d478b237d70a49a2b8693785a050d00407d3d586fde7c7a8`. The Rust submission uses a hand-written parser without crates. qq uses `std.json`, while Go and Python use their standard JSON libraries. The source-token result is therefore specific to these implementations and this task. One task and one submission per language do not establish a general language advantage.
+
 ## Priorities for new reports
 
 - **P0 · Ownership after a refactor.** Compare a [direct call and a local callback](../cases/callbacks.py) or an [inline loop and an extracted helper](../cases/iteration.py). Record the last valid use and the first invalidating operation.

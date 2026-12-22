@@ -1,15 +1,19 @@
 mod analyze;
 mod emit;
+mod link;
+mod ptr_params;
 mod rt;
 
+pub(crate) use link::compile_temp;
+pub use link::compile_c_to_bin;
+use ptr_params::compute_ptr_params;
+
 use crate::mir::{
-    ExternTy, Inst, Local, MBinOp, MUnOp, MirFn, MirProgram, RuntimeFn, Term, count_defs,
-    for_each_term_use, for_each_use, reachable_fns,
+    ExternTy, Inst, MBinOp, MUnOp, MirProgram, RuntimeFn, Term, reachable_fns,
 };
 use crate::types::FnId;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::Path;
 
 #[derive(Default)]
 pub(crate) struct Used {
@@ -323,106 +327,6 @@ fn emit_entry_call(s: &mut String, prog: &MirProgram, fid: FnId, report_mode: bo
     }
 }
 
-/// Identify non-address-taken parameters used exclusively as dereferenced pointer bases (keeps `uint8_t *` provenance).
-fn compute_ptr_params(prog: &MirProgram, live: &[bool]) -> Vec<Vec<bool>> {
-    let mut addr_taken = vec![false; prog.fns.len()];
-    for &fid in &prog.addr_taken_fns {
-        if let Some(slot) = addr_taken.get_mut(fid.0 as usize) { *slot = true; }
-    }
-    let mut out: Vec<Vec<bool>> = prog.fns.iter().map(|f| vec![false; f.params.len()]).collect();
-    let mut defs = Vec::new();
-    for _ in 0..4 {
-        let mut changed = false;
-        for (fi, f) in prog.fns.iter().enumerate() {
-            if !live[fi] || addr_taken[fi] || f.params.is_empty() { continue; }
-            count_defs(f, &mut defs);
-            for (pi, &p) in f.params.iter().enumerate() {
-                if !out[fi][pi] && defs[p.0 as usize] == 1 && is_ptr_param(f, fi, pi, p, &defs, &out) {
-                    out[fi][pi] = true;
-                    changed = true;
-                }
-            }
-        }
-        if !changed { break; }
-    }
-    out
-}
-
-fn is_ptr_param(f: &MirFn, fi: usize, pi: usize, p: Local, defs: &[u32], known: &[Vec<bool>]) -> bool {
-    let mut derived = vec![false; f.locals as usize];
-    derived[p.0 as usize] = true;
-    let mut bad = false;
-    let mut deref = false;
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            match inst {
-                Inst::Load { addr, .. } if *addr == p => deref = true,
-                Inst::Store { addr, val, .. } => {
-                    if *addr == p { deref = true; }
-                    if *val == p { bad = true; }
-                }
-                Inst::MemCopy { dst, src, len } => {
-                    if *dst == p || *src == p { deref = true; }
-                    if *len == p { bad = true; }
-                }
-                Inst::MemZero { dst, len } => {
-                    if *dst == p { deref = true; }
-                    if *len == p { bad = true; }
-                }
-                Inst::Runtime { func: RuntimeFn::Free | RuntimeFn::Realloc, args, .. } => {
-                    if args.first() == Some(&p) { deref = true; }
-                    if args.iter().skip(1).any(|&a| a == p) { bad = true; }
-                }
-                // MIR always puts the pointer base on the LHS of Add/Sub (avoids promoting byte indices).
-                Inst::Bin { dst, op: MBinOp::Add | MBinOp::Sub, a, b } if *a == p && *b != p => {
-                    derived[dst.0 as usize] = true;
-                }
-                Inst::Call { func, args, .. } if args.contains(&p) => {
-                    for (ai, &a) in args.iter().enumerate() {
-                        if a == p {
-                            if func.0 as usize == fi && ai == pi { continue; }
-                            if known.get(func.0 as usize).and_then(|v| v.get(ai)) == Some(&true) { deref = true; }
-                            else { bad = true; }
-                        }
-                    }
-                }
-                Inst::Copy(d, a) if *a == p && defs[d.0 as usize] == 1 => {
-                    derived[d.0 as usize] = true;
-                }
-                _ => for_each_use(inst, |u| if u == p { bad = true; }),
-            }
-            if bad { return false; }
-        }
-        for_each_term_use(&bb.term, |u| if u == p { bad = true; });
-        if bad { return false; }
-    }
-    if deref { return true; }
-    for _ in 0..3 {
-        let mut changed = false;
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            match inst {
-                Inst::Copy(d, a) | Inst::Bin { dst: d, op: MBinOp::Add | MBinOp::Sub, a, .. }
-                    if derived[a.0 as usize] && !derived[d.0 as usize] =>
-                {
-                    derived[d.0 as usize] = true;
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if !changed { break; }
-    }
-    f.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
-        Inst::Load { addr, .. } | Inst::Store { addr, .. } => derived[addr.0 as usize],
-        Inst::MemCopy { dst, src, .. } => derived[dst.0 as usize] || derived[src.0 as usize],
-        Inst::MemZero { dst, .. } => derived[dst.0 as usize],
-        Inst::Runtime { func: RuntimeFn::Free | RuntimeFn::Realloc, args, .. } => {
-            args.first().is_some_and(|a| derived[a.0 as usize])
-        }
-        _ => false,
-    })
-}
-
 pub(crate) fn u64_params(n: u32) -> String {
     if n == 0 { "void".into() } else { vec!["uint64_t"; n as usize].join(", ") }
 }
@@ -445,56 +349,4 @@ pub(crate) fn push_u64(s: &mut String, mut v: u64) {
     for &c in &buf[i..] {
         s.push(c as char);
     }
-}
-
-pub(crate) struct TempBin { pub(crate) path: std::path::PathBuf }
-
-impl Drop for TempBin {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        if let Some(dir) = self.path.parent() { let _ = std::fs::remove_dir(dir); }
-    }
-}
-
-// Reserve the directory before linking. A recycled PID can match an older run.
-pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<TempBin, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dirs = &mut std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(dirs, 0o700);
-    loop {
-        let d = parent.join(format!("qq_link_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        if let Err(e) = dirs.create(&d) {
-            if e.kind() == std::io::ErrorKind::AlreadyExists { continue; }
-            return Err(format!("mkdir {}: {e}", d.display()));
-        }
-        let bin = TempBin { path: d.join("qq").with_extension(std::env::consts::EXE_EXTENSION) };
-        link_c(c_src, &bin.path, opt)?;
-        return Ok(bin);
-    }
-}
-
-pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), String> {
-    let _ = out_path.to_str().ok_or_else(|| format!("non-UTF-8 output path: {}", out_path.display()))?;
-    // Stage beside the requested output so a failed link preserves the previous build.
-    let dir = out_path.parent().ok_or("missing output file name")?;
-    let bin = compile_temp(c_src, opt, dir)?;
-    crate::backend::publish_output(&bin.path, out_path)
-        .map_err(|e| format!("move {}: {e}", out_path.display()))
-}
-
-fn link_c(c_src: &str, link_path: &Path, opt: &str) -> Result<(), String> {
-    let opt_flag = format!("-O{opt}");
-    let mut args = vec![
-        "-std=c11", &opt_flag, "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label",
-        "-Wno-unused-variable", "-Wno-unused-function", "-Wno-incompatible-pointer-types",
-    ];
-    #[cfg(target_os = "linux")] args.push("-pthread");
-    #[cfg(target_os = "macos")] args.push("-Wl,-reproducible");
-    let link_str = link_path.to_str().ok_or_else(|| format!("non-UTF-8 stage path: {}", link_path.display()))?;
-    args.extend(["-x", "c", "-", "-o", link_str]);
-    #[cfg(target_os = "linux")] args.push("-lm");
-    let (ok, _, stderr) = crate::backend::run_cmd_with_stdin("clang", &args, c_src.as_bytes())?;
-    if ok { Ok(()) } else { Err(format!("clang failed:\n{}", String::from_utf8_lossy(&stderr))) }
 }

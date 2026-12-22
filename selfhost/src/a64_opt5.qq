@@ -210,39 +210,6 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
  true
 
 // --- 2. 32B/iter NEON multi-range / literal byte classifier (`byte_scan` & `match c:`) ---
-struct ByteRng: ok bool, lo, hi uint
-
-_is_loc_id(sm *Sema, eid, lid uint) bool:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
-
-_match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
- ex = sm.ctx.exprs[cid]
- if ex.kind == EK_CHAINED && ex.d == 2:
-  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
-  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
-  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
-  if !_is_loc_id(sm, v1, clid): return ByteRng{}
-  lo = small_imm(sm, v0); hi = small_imm(sm, v2)
-  if lo > 255 || hi > 255: return ByteRng{}
-  if op0 == BO_LT: lo++
-  if op1 == BO_LT { if hi == 0 { return ByteRng{} }; hi-- }
-  return if lo <= hi && hi <= 255: ByteRng{ok=true lo=lo hi=hi} else: ByteRng{}
- if ex.kind == EK_BINARY && ex.a == BO_EQ:
-  kc = small_imm(sm, ex.c); kb = small_imm(sm, ex.b)
-  if kc <= 255 && _is_loc_id(sm, ex.b, clid): return ByteRng{ok=true lo=kc hi=kc}
-  if kb <= 255 && _is_loc_id(sm, ex.c, clid): return ByteRng{ok=true lo=kb hi=kb}
- if ex.kind == EK_BINARY && ex.a == BO_LAND:
-  e0 = sm.ctx.exprs[ex.b]; e1 = sm.ctx.exprs[ex.c]
-  if e0.kind == EK_BINARY && e1.kind == EK_BINARY:
-   lo = 0x1000; hi = 0x1000
-   if (e0.a == BO_GE || e0.a == BO_GT) && _is_loc_id(sm, e0.b, clid) { lo = small_imm(sm, e0.c); if e0.a == BO_GT { lo++ } }
-   elif (e0.a == BO_LE || e0.a == BO_LT) && _is_loc_id(sm, e0.c, clid) { lo = small_imm(sm, e0.b); if e0.a == BO_LT { lo++ } }
-   if (e1.a == BO_LE || e1.a == BO_LT) && _is_loc_id(sm, e1.b, clid) { hi = small_imm(sm, e1.c); if e1.a == BO_LT { if hi == 0 { return ByteRng{} }; hi-- } }
-   elif (e1.a == BO_GE || e1.a == BO_GT) && _is_loc_id(sm, e1.c, clid) { hi = small_imm(sm, e1.b); if e1.a == BO_GT { if hi == 0 { return ByteRng{} }; hi-- } }
-   if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
- ByteRng{}
-
 _inc_cnt_reg(g *AGen, s, n, bad0, bad1, bad2 uint) uint:
  if n != 1: return 0
  st = g.sm.ctx.stmts[g.sm.ctx.ids[s]]; if st.kind != SK_INCDEC || !st.flag: return 0
@@ -262,21 +229,21 @@ try_neon_classify_bytes(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) use
  et = sm.tys[sm.einfo[s0.c].ty]; if et.kind != K_INT || et.flag || et.a != 8: return
  bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return
  pr = pinned_of(g, ix.a); plid = if pr != 0: sm.einfo[ix.a].r1 else: NO
- if pr == 0 || plid == ilid || plid == clid || !_is_loc_id(sm, ix.b, ilid): return
+ if pr == 0 || plid == ilid || plid == clid || !bk_util.is_local(sm, ix.b, ilid): return
  s1 = sm.ctx.stmts[sm.ctx.ids[st.c + 1]]; los uint[4]; his uint[4]; xrs uint[4]; na = 0
  if s1.kind == SK_IF:
   d = sm.ctx.ifs[s1.a]; if d.has_bind || d.eb_n != 0 || d.el_n > 3: return
-  r0 = _match_byte_rng(sm, d.cond, clid); xr0 = _inc_cnt_reg(g, d.th_s, d.th_n, ilid, clid, plid)
+  r0 = bk_util.match_byte_rng(sm, d.cond, clid); xr0 = _inc_cnt_reg(g, d.th_s, d.th_n, ilid, clid, plid)
   if !r0.ok || xr0 == 0 || xr0 == er: return
   los[0] = r0.lo; his[0] = r0.hi; xrs[0] = xr0; na = 1
   for q..d.el_n:
    el = sm.ctx.elifs[d.el_s + q]; if el.has_bind: return
-   rk = _match_byte_rng(sm, el.cond, clid); xrk = _inc_cnt_reg(g, el.b_s, el.b_n, ilid, clid, plid)
+   rk = bk_util.match_byte_rng(sm, el.cond, clid); xrk = _inc_cnt_reg(g, el.b_s, el.b_n, ilid, clid, plid)
    if !rk.ok || xrk == 0 || xrk == er: return
    for j..na { if !(his[j] < rk.lo || rk.hi < los[j]): return }
    los[na] = rk.lo; his[na] = rk.hi; xrs[na] = xrk; na++
  elif s1.kind == SK_MATCH:
-  if !_is_loc_id(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return
+  if !bk_util.is_local(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return
   for q..s1.c:
    ar = sm.ctx.arms[s1.b + q]
    if ar.p_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD { if ar.b_n == 0 { break }; return }
@@ -314,13 +281,13 @@ try_strided_byte_fill(g *AGen, st Stmt) bool uses alloc mem:
  jlid = sm.einfo[ce.b].r1; nlid = sm.einfo[ce.c].r1; if jlid == nlid: return false
  id0 = sm.ctx.ids[st.b]; id1 = sm.ctx.ids[st.b + 1]; s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]
  if s0.kind != SK_ASSIGN || sm.sinfo[id0].is_new || s0.b != AO_SET || s1.kind != SK_ASSIGN || sm.sinfo[id1].is_new || s1.b != AO_ADD: return false
- if !_is_loc_id(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
+ if !bk_util.is_local(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
  sr = pinned_of(g, s1.c); if sr == 0: return false
  slid = sm.einfo[s1.c].r1; if slid == jlid || slid == nlid: return false
  ix = sm.ctx.exprs[s0.a]; if ix.kind != EK_INDEX || ix.flag || a64_chk.idx_needs_chk(g, s0.a, ix): return false
  et = sm.tys[sm.einfo[s0.a].ty]; if et.kind != K_INT || et.flag || et.a != 8: return false
  bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
- pr = pinned_of(g, ix.a); if pr == 0 || !_is_loc_id(sm, ix.b, jlid): return false
+ pr = pinned_of(g, ix.a); if pr == 0 || !bk_util.is_local(sm, ix.b, jlid): return false
  plid = sm.einfo[ix.a].r1; if plid == jlid || plid == nlid || plid == slid: return false
  kv_imm = small_imm(sm, s0.c); if kv_imm > 255: return false
  is_lt = ce.a == BO_LT; g.a.cmp(jr, nr); j_done0 = g.a.reserve()

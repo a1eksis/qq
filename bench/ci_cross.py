@@ -27,6 +27,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import math
@@ -304,11 +305,36 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
             ("trap_oob", trap_src),
         ]
 
+        build_jobs: list[tuple[str, str, Path, list[str], Path, list[Path]]] = []
         for target, subdir, ext, collector in specs:
             for name, src in programs:
                 out_bin = subdir / f"{name}{ext}"
                 cmd = [str(qq), "build", "-t", target, "--release", str(src), "-o", str(out_bin)]
-                r = _run(cmd, cwd=ROOT, env=env, timeout=60.0)
+                build_jobs.append((target, name, out_bin, cmd, src, collector))
+
+        def _do_build(item: tuple[str, str, Path, list[str], Path, list[Path]]):
+            target, name, out_bin, cmd, _, collector = item
+            r = _run(cmd, cwd=ROOT, env=env, timeout=60.0)
+            return target, name, out_bin, collector, r
+
+        workers = max(1, min(os.cpu_count() or 1, 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_do_build, item) for item in build_jobs]
+            dll_src = ROOT / "examples" / "dylib_math.qq"
+            dll_fut = None
+            dll_dir = win_dir / "dll"
+            dll_c = dll_dir / "dylib_math.c"
+            if dll_src.is_file():
+                dll_dir.mkdir(parents=True, exist_ok=True)
+                dll_fut = pool.submit(
+                    _run,
+                    [str(qq), "build", "-t", "dll", "--release", "--emit-header", str(dll_src), "-o", str(dll_c)],
+                    cwd=ROOT,
+                    env=env,
+                    timeout=60.0,
+                )
+            for fut in futs:
+                target, name, out_bin, collector, r = fut.result()
                 if r.returncode != 0:
                     print(
                         f"FAIL build {target}/{name}: rc={r.returncode}\n"
@@ -323,33 +349,27 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
                 collector.append(out_bin)
                 print(f"  BUILT {target:<14} {out_bin.name:<18} ({sz:,} B)")
 
-        # Also emit Windows DLL C11/header/.def bundle for native Windows DLL verification
-        dll_src = ROOT / "examples" / "dylib_math.qq"
-        if dll_src.is_file():
-            dll_dir = win_dir / "dll"
-            dll_dir.mkdir(parents=True, exist_ok=True)
-            dll_c = dll_dir / "dylib_math.c"
-            dr = _run(
-                [str(qq), "build", "-t", "dll", "--release", "--emit-header", str(dll_src), "-o", str(dll_c)],
-                cwd=ROOT,
-                env=env,
-                timeout=60.0,
-            )
-            if dr.returncode != 0:
-                print(f"FAIL build -t dll:\n{dr.stdout}\n{dr.stderr}", file=sys.stderr)
-                return 1
-            for ext_name in ("dylib_math.c", "dylib_math.h", "dylib_math.def"):
-                p = dll_dir / ext_name
-                if not p.is_file() or p.stat().st_size == 0:
-                    print(f"FAIL build -t dll: missing {p}", file=sys.stderr)
+            if dll_fut is not None:
+                dr = dll_fut.result()
+                if dr.returncode != 0:
+                    print(f"FAIL build -t dll:\n{dr.stdout}\n{dr.stderr}", file=sys.stderr)
                     return 1
-            print(
-                f"  BUILT x86_64-windows dylib_math.{{c,h,def}} "
-                f"({dll_c.stat().st_size:,} B)"
-            )
+                for ext_name in ("dylib_math.c", "dylib_math.h", "dylib_math.def"):
+                    p = dll_dir / ext_name
+                    if not p.is_file() or p.stat().st_size == 0:
+                        print(f"FAIL build -t dll: missing {p}", file=sys.stderr)
+                        return 1
+                print(
+                    f"  BUILT x86_64-windows dylib_math.{{c,h,def}} "
+                    f"({dll_c.stat().st_size:,} B)"
+                )
 
     validate_py = ROOT / "bench" / "validate_bins.py"
-    if validate_py.is_file() and (shutil.which("llvm-objdump") or shutil.which("objdump")) and shutil.which("file"):
+    has_objdump = any(
+        shutil.which(t)
+        for t in ("llvm-objdump", "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17", "objdump")
+    )
+    if validate_py.is_file() and has_objdump and shutil.which("file"):
         vcmd = [sys.executable, str(validate_py)]
         for p in pe_bins:
             vcmd.extend(["--pe-x64", str(p)])

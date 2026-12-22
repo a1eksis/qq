@@ -1,9 +1,31 @@
 // Count the source and optional input texts for every attempt, including failed tasks.
 const fs = require('node:fs')
 const path = require('node:path')
+const crypto = require('node:crypto')
 const assert = require('node:assert/strict')
-const tokenizer = process.env.QQ_TIKTOKEN_PATH
-const { getEncoding } = require(tokenizer ? path.resolve(tokenizer) : 'js-tiktoken')
+const tokenizerRequest = process.env.QQ_TIKTOKEN_PATH
+  ? path.resolve(process.env.QQ_TIKTOKEN_PATH)
+  : 'js-tiktoken'
+const tokenizerEntry = require.resolve(tokenizerRequest)
+const { getEncoding } = require(tokenizerEntry)
+function tokenizerMetadata(entry) {
+  let directory = path.dirname(entry)
+  while (path.dirname(directory) !== directory) {
+    const packagePath = path.join(directory, 'package.json')
+    if (fs.existsSync(packagePath)) {
+      const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
+      if (pkg.name === 'js-tiktoken') {
+        const entrypointSha256 = crypto.createHash('sha256')
+          .update(fs.readFileSync(entry))
+          .digest('hex')
+        return { package: pkg.name, version: pkg.version, entrypoint_sha256: entrypointSha256 }
+      }
+    }
+    directory = path.dirname(directory)
+  }
+  throw new Error('Could not identify the js-tiktoken package for ' + entry)
+}
+const tokenizerInfo = tokenizerMetadata(tokenizerEntry)
 const texts = xs => Array.isArray(xs) && xs.every(s => typeof s === 'string')
 const nonblank = s => typeof s === 'string' && s.trim().length > 0
 const fields = new Set(['run', 'task', 'result', 'attempts', 'post_verification_attempts', 'inputs', 'acceptance', 'retry_budget'])
@@ -38,7 +60,8 @@ function score(rows) {
         throw new Error('Inconsistent acceptance or retry_budget for task ' + JSON.stringify(task))
       }
     } else tasks.set(task, { acceptance, retry_budget })
-    if (!runs.has(run)) runs.set(run, { run, tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0,
+    if (!runs.has(run)) runs.set(run, { run, tokenizer: tokenizerInfo,
+      tasks: 0, unsupported: 0, first_pass: 0, verified: 0, attempts: 0,
       post_verification_attempts: 0,
       metadata_checked: { acceptance: true, retry_budget: true } })
     const group = runs.get(run)
@@ -104,6 +127,9 @@ if (process.argv[2] === '--test') {
     ...qq.map(r => ({ ...unsupported(r.task), run: 'unavailable' })),
     ...logged.map(r => ({ ...r, run: 'logged' }))])
   assert.deepEqual([a.tasks, a.unsupported, a.first_pass, a.verified, a.attempts], [3, 1, 1, 2, 6])
+  assert.equal(a.tokenizer.package, 'js-tiktoken')
+  assert.ok(/^\d+\.\d+\.\d+$/.test(a.tokenizer.version))
+  assert.ok(/^[0-9a-f]{64}$/.test(a.tokenizer.entrypoint_sha256))
   assert.deepEqual([a.first_pass_rate, b.first_pass_rate, c.first_pass_rate], [1 / 3, 0, null])
   assert.deepEqual(a.cl100k_base, {
     initial: 3, repairs: 4, total: 7, post_verification: { attempts: 0, total: 0 }, source_per_verified: 3.5,

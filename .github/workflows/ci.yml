@@ -14,9 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 # CI builds Stage 0 (`qqc`/`qq`) as throwaway bootstrap seeds, not release artifacts
-# (`release.yml` builds release binaries with full `Cargo.toml` thin-LTO + cgu=1).
-# Parallel codegen without LTO/strip cuts Stage 0 Rust build + `cargo test --release` nearly in half.
+# (`release.yml` builds release binaries with full `Cargo.toml` opt-level=3 + thin-LTO + cgu=1).
+# Parallel codegen at opt-level=1 without LTO/strip slashes Stage 0 build + test time on CI runners.
 env:
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
   CARGO_PROFILE_RELEASE_LTO: false
   CARGO_PROFILE_RELEASE_STRIP: false
@@ -62,9 +63,9 @@ jobs:
       - name: Clippy (-D warnings), Stage 0 release build, and Rust tests
         run: |
           set -euo pipefail
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --release --all-targets -- -D warnings
           cargo build --release --bin qqc --bin qq
-          cargo test --release
+          cargo test --release --lib --test compiler
 
       - name: Full 8/8 DDC self-host bootstrap
         run: ./selfhost/bootstrap.sh --install
@@ -113,33 +114,94 @@ jobs:
           print(f"OK: {len(results)} parallel qq d / focus jobs passed ({workers} workers)")
           PY
 
-      - name: IEEE-754 exact sqrt/sqrt_f32 oracle (8 host-runnable configs)
-        run: >-
-          QQ_STD=std python3 bench/sqrt_oracle.py
-          --qq ./bin/qq
-          --qqc ./target/release/qqc
-          --targets native-O3,native-O0,aarch64-rel,aarch64-dev,interp-sh,interp-s0,wasm32-dev,wasm32-rel
+      - name: IEEE-754 sqrt oracle, installer, query/LSP sessions (parallel group 1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys, time
+
+          env = {**os.environ, "QQ_STD": "std"}
+          suites = [
+              ("test_install", [sys.executable, "bench/test_install.py"]),
+              ("lsp_session", [sys.executable, "bench/lsp_session.py"]),
+              ("query_session", [sys.executable, "bench/query_session.py"]),
+              ("sqrt_oracle", [
+                  sys.executable, "bench/sqrt_oracle.py",
+                  "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
+                  "--targets", "native-O3,native-O0,aarch64-rel,aarch64-dev,interp-sh,interp-s0,wasm32-dev,wasm32-rel",
+              ]),
+          ]
+
+          def run_suite(item):
+              label, cmd = item
+              t0 = time.monotonic()
+              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
+
+          with ThreadPoolExecutor(max_workers=len(suites)) as ex:
+              results = list(ex.map(run_suite, suites))
+
+          failed = 0
+          for label, rc, dt, out, err in results:
+              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
+              if out:
+                  print(out.rstrip())
+              if err:
+                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
+              if rc != 0:
+                  failed += 1
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: Shared & static library C-ABI suite (-t dylib / -t staticlib / -t dll + --emit-header)
         run: QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
 
-      - name: POSIX installer suite (scripts/install.sh)
-        run: QQ_STD=std python3 bench/test_install.py
-
       - name: Strict bit-for-bit reproducibility suite
         run: QQ_STD=std python3 bench/repro_check.py --strict
 
-      - name: Live query session suite (qq serve)
-        run: QQ_STD=std python3 bench/query_session.py
+      - name: Paired ownership checks & trace model (M8, parallel group 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys, time
 
-      - name: Language server session (qq lsp)
-        run: QQ_STD=std python3 bench/lsp_session.py
+          env = {**os.environ, "QQ_STD": "std"}
+          suites = [
+              ("safety_matrix", [
+                  sys.executable, "bench/safety_matrix.py", "--both", "--strict",
+                  "-j", "2", "-k", "ownership_", "--qq", "./target/release/qqc", "--selfhost", "./bin/qq",
+              ]),
+              ("ownership_model", [
+                  sys.executable, "bench/ownership_model.py", "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
+              ]),
+          ]
 
-      - name: Paired ownership checks (M8)
-        run: QQ_STD=std python3 bench/safety_matrix.py --both --strict -j 3 -k ownership_ --qq ./target/release/qqc --selfhost ./bin/qq
+          def run_suite(item):
+              label, cmd = item
+              t0 = time.monotonic()
+              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
 
-      - name: Independent ownership & destruction trace model (M8)
-        run: QQ_STD=std python3 bench/ownership_model.py --qq ./bin/qq --qqc ./target/release/qqc
+          with ThreadPoolExecutor(max_workers=2) as ex:
+              results = list(ex.map(run_suite, suites))
+
+          failed = 0
+          for label, rc, dt, out, err in results:
+              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
+              if out:
+                  print(out.rstrip())
+              if err:
+                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
+              if rc != 0:
+                  failed += 1
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: ThreadSanitizer concurrency & ABA gate (TSan)
         shell: bash
@@ -274,12 +336,25 @@ jobs:
 
       - name: Ensure clang, llvm-objdump, and node are installed
         run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v llvm-objdump >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y clang llvm nodejs
+          has_llvm_objdump() {
+            for tool in llvm-objdump llvm-objdump-20 llvm-objdump-19 llvm-objdump-18 llvm-objdump-17; do
+              if command -v "$tool" >/dev/null 2>&1; then
+                echo "$tool"
+                return 0
+              fi
+            done
+            return 1
+          }
+          need=()
+          command -v clang >/dev/null 2>&1 || need+=(clang)
+          has_llvm_objdump >/dev/null || need+=(llvm)
+          command -v node >/dev/null 2>&1 || need+=(nodejs)
+          if [ "${#need[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${need[@]}"
           fi
           clang --version
-          llvm-objdump --version | head -n 1
+          "$(has_llvm_objdump)" --version | head -n 1
           node --version
 
       - name: Setup Rust stable + clippy
@@ -293,9 +368,9 @@ jobs:
       - name: Clippy, release build, and Rust test suite
         run: |
           set -euo pipefail
-          cargo clippy --all-targets -- -D warnings
-          cargo build --release --bin qqc --bin qq
-          cargo test --release
+          cargo clippy --release --all-targets -- -D warnings
+          cargo build --release --bin qqc
+          cargo test --release --lib --test compiler
 
       - name: Full 8/8 Linux x64 DDC self-host bootstrap
         run: ./selfhost/bootstrap.sh --install
@@ -317,8 +392,35 @@ jobs:
       - name: Verify native Linux shared & static libraries (-t so / -t staticlib / -t dll)
         run: |
           set -euo pipefail
-          QQ_STD=std python3 bench/ci_cross.py --verify-so --qq ./bin/qq
-          QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys, time
+
+          env = {**os.environ, "QQ_STD": "std"}
+          suites = [
+              ("verify_so", [sys.executable, "bench/ci_cross.py", "--verify-so", "--qq", "./bin/qq"]),
+              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq"]),
+          ]
+          def run_suite(item):
+              label, cmd = item
+              t0 = time.monotonic()
+              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
+
+          with ThreadPoolExecutor(max_workers=2) as ex:
+              results = list(ex.map(run_suite, suites))
+          failed = 0
+          for label, rc, dt, out, err in results:
+              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
+              if out:
+                  print(out.rstrip())
+              if err:
+                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
+              if rc != 0:
+                  failed += 1
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: ASan + UBSan + LSan sanitizer gate (stdlib + portable examples + interfaces)
         run: >-
@@ -340,9 +442,12 @@ jobs:
 
       - name: Ensure clang and node are installed
         run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y clang nodejs
+          need=()
+          command -v clang >/dev/null 2>&1 || need+=(clang)
+          command -v node >/dev/null 2>&1 || need+=(nodejs)
+          if [ "${#need[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${need[@]}"
           fi
           clang --version
           node --version

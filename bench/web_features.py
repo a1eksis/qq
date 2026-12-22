@@ -14,6 +14,8 @@ mut pointer_kind word = 99
 mut pointer_x f64
 mut pointer_y f64
 mut pointer_calls word
+mut click_calls word
+mut last_body_kind word = 99
 mut motion_x f64
 mut motion_y f64
 mut motion_calls word
@@ -22,6 +24,9 @@ mut copied_called bool
 pointer(kind word, x, y f64) uses state:
  pointer_kind = kind; pointer_x = x; pointer_y = y
  pointer_calls++
+body_pointer(kind word, x, y f64) uses state:
+ last_body_kind = kind
+click_probe() uses state: click_calls++
 motion(x, y f64) uses state:
  motion_x = x; motion_y = y; motion_calls++
 copy_done(ok bool) uses state:
@@ -30,6 +35,8 @@ kind() word uses state: pointer_kind
 x() f64 uses state: pointer_x
 y() f64 uses state: pointer_y
 pointer_count() word uses state: pointer_calls
+click_count() word uses state: click_calls
+body_kind() word uses state: last_body_kind
 motion_count() word uses state: motion_calls
 dx() f64 uses state: motion_x
 dy() f64 uses state: motion_y
@@ -55,9 +62,11 @@ main() uses io state:
  web.set_style(cv, "width", "200px")
  web.set_style(cv, "height", "200px")
  web.on_pointer(cv, pointer)
+ web.on_pointer(web.body(), body_pointer)
+ web.button(web.body(), "pointer-child", "Click", click_probe)
  web.on_motion(cv, motion)
 """
-EXPORTS = ["kind", "x", "y", "pointer_count", "motion_count", "dx", "dy", "copy_ok", "copy_called", "frame", "try_2d", "sound", "lock", "locked", "unlock", "copy", "download"]
+EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motion_count", "dx", "dy", "copy_ok", "copy_called", "frame", "try_2d", "sound", "lock", "locked", "unlock", "copy", "download"]
 
 
 def check_pruning(qq: Path, root: Path, env: dict) -> None:

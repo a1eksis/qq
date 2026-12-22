@@ -444,7 +444,7 @@ peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<by
    if b_del { flags = (flags & 1) | a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
   fp_bad = if (flags & 2) != 0: 0xffffffff else: 0
   if (flags & 4) != 0 && fp_bad == 0 { trust { for fi in sf..fixups.len { fx = fixups.ptr[fi]; if fx.kind <= FX_IMP { if fx.kind == FX_FN && fx.tail { fp_bad |= 0xff } else { fp_bad = 0xffffffff; break } } elif fx.kind >= FX_RO { fp_bad |= 1 << (fx.b & 31) } }; if fp_bad != 0xffffffff { for ti in st_tr..trap_brs.len { tw = trap_brs.ptr[ti]; if ((tw >> 5) & 31) >= 16 { fp_bad |= 1 << (tw & 31) } } } } }
-  d0 = if (flags & 4) != 0: a64_opt2.peep_fp_opt(wp, tp, tot, body, fp_bad, (flags & 2) != 0, ret_x1) else: false
+  d0 = if (flags & 4) != 0: a64_fp_peep.peep_fp_opt(wp, tp, tot, body, fp_bad, (flags & 2) != 0, ret_x1) else: false
   if d0 && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
   d1f = _peep_p1(wp, tp, pb.ptr, fixups.ptr, trap_brs.ptr, sw | (sf << 32), body | (if ret_x1: 1 << 63 else: 0), tot | (fixups.len << 32), st_tr | (trap_brs.len << 32), &mn_esc); d1 = (d1f & 1) != 0
   if d1 && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
@@ -470,9 +470,9 @@ peep_and_compact(words *Vec<word>, fixups *Vec<Fixup>, ts *Vec<uint>, pb *Vec<by
   wp = trust { (words.ptr as uint + sw * 4) as *word }
   d3 = if has_br || fixups.len > sf: a64_macho.peep_tail(wp, tp, fixups.ptr, sw, body, tot, sf, fixups.len, (flags & 2) != 0, has_br) else: false
   if d3 { cfg_nb = 0xffffffff; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
-  d6 = peep_cold_call_sw(words, fixups, trap_brs, pmp, sw, body, sf, st_tr, (flags & 2) != 0, ret_x1, &cfg_nb, has_br, in_arg_m & 0xff, trust { (tp as uint + nw * 16) as *uint }); tp = ts.ptr
+  d6 = a64_sw.peep_cold_call_sw(words, fixups, trap_brs, pmp, sw, body, sf, st_tr, (flags & 2) != 0, ret_x1, &cfg_nb, has_br, in_arg_m & 0xff, trust { (tp as uint + nw * 16) as *uint }); tp = ts.ptr
   wp = trust { (words.ptr as uint + sw * 4) as *word }
-  if d6 { tot = words.len - sw; nw = (tot + 63) >> 6; need = nw * 6; if ts.cap < need { ts.reserve(need - ts.len) }; ts.len = need; tp = ts.ptr; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len); if (flags & 4) != 0 && a64_opt2.peep_fp_opt(wp, tp, tot, body, 0xffffffff, (flags & 2) != 0, ret_x1) && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) } }
+  if d6 { tot = words.len - sw; nw = (tot + 63) >> 6; need = nw * 6; if ts.cap < need { ts.reserve(need - ts.len) }; ts.len = need; tp = ts.ptr; flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len); if (flags & 4) != 0 && a64_fp_peep.peep_fp_opt(wp, tp, tot, body, 0xffffffff, (flags & 2) != 0, ret_x1) && repair_tp(wp, tp, tot, nw) { flags |= a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) } }
   if (flags & 16) != 0 && (d9a || d9b || dce2 || d3 || d6) && peep_branch_fold(wp, tp, tot, body, (flags & 2) != 0) { flags |= 1 | a64_for.peep_mark(wp, tp, tot); _mark_fx(tp, fixups.ptr, trap_brs.ptr, sw, tot, nw, sf, fixups.len, st_tr, trap_brs.len) }
   has_imp = false; if (flags & 4) != 0 { trust { for fi in sf..fixups.len { if fixups.ptr[fi].kind == FX_IMP || fixups.ptr[fi].kind == FX_EXT { has_imp = true; break } } } }
   orig_tot = tot; d4 = if (flags & 4) != 0: peep_sqrt_cold(words, tp, sw, body, tot, ret_x1, has_imp) else: false

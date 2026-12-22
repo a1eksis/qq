@@ -1,7 +1,7 @@
 /// Closed-world single-pass RPO interprocedural Pentagons + `Tnum` verifier and slice-elision engine.
 import ast.*; import tys.*; import verify_smt.*; import verify_rel.*; import verify_contract.*
 import verify_fields: is_sl_ty
-import verify: Ver, ver_eval, ver_len_of, ver_trunc, ver_pure, ver_havoc_mem, ver_mut_blk, ver_run_fn
+import verify: Ver, ver_eval, ver_len_of, ver_trunc, ver_pure, ver_havoc_mem, ver_mut_ex, ver_mut_blk, ver_run_fn
 
 IP_ACTIVE = 1; IP_TOP = 2; IP_CYCLE = 4; IP_ELIG = 8; IP_HAS_CHK = 16; IP_DO_RET = 32; IP_NEED_ARG = 64; IP_HAS_RET = 128
 MAX_IP_PAR = 16; MAX_IP_RELS = 16; MAX_IP_OFFS = 4; MAX_RET_RELS = 8; IP_RET_SL = 254
@@ -322,6 +322,7 @@ pkg ip_seed_entry(v *Ver, e *Env, fid, nloc, np uint) uses alloc:
 
 pkg ip_begin_ret(v *Ver, fid, np uint):
  f = v.sm.fns[fid]; w = Walk{want_mut=true}; ver_mut_blk(v, f.body_s, f.body_n, &w)
+ for qi..f.req_n { ver_mut_ex(v, v.ctx.ids[f.req_s + qi], &w) }; for ei..f.ens_n { ver_mut_ex(v, v.ctx.ids[f.ens_s + ei], &w) }
  iv = 0; il = 0; rm = umin(np, 12)
  for i..rm:
   if ((w.mask | v.addr_mask) & (1 << i)) != 0: continue
@@ -362,6 +363,7 @@ pkg ip_on_ret(v *Ver, e *Env, rv Ev, rex uint) uses alloc:
    if nr.op != 0 { v.ip.acc_rels[w] = nr; w++ }
   v.ip.acc_rel_n = w
 
+pkg ip_invalidate_ret(v *Ver) { v.ip.acc_has = true; v.ip.acc_val = v_top(); v.ip.acc_rlen = v_top(); v.ip.acc_rel_n = 0 }
 pkg ip_finish_ret(v *Ver, fid uint):
  ri = v.ip.ret_idx[fid]; if ri == NO: return
  rt = v.ip.rets[ri]; rt.done = true
@@ -466,7 +468,7 @@ pkg ip_exec(v *Ver, fn_live *Vec<bool>, no_tests bool, roots ?const *Vec<uint> =
    v.ip.flags[fid] |= IP_ELIG; v.ip.ent_idx[fid] = v.ip.ents.len; np = umin(f.par_n, MAX_IP_PAR); off = v.ip.pvals.len
    v.ip.pvals.grow_fill(off + np, v_empty()); v.ip.plens.grow_fill(off + np, v_empty()); v.ip.ents.push(IpEntry{par_off=off np=np})
  if v.ip.rets.len > 0:
-  v.want_obs = false; v.track_elid = false; v.has_smt = false; v.tail_ok = false; v.assume_req = oa; v.ip.active_pass = 1
+  v.want_obs = false; v.track_elid = false; v.has_smt = false; v.tail_ok = false; v.assume_req = false; v.ip.active_pass = 1
   for si..v.ip.scc_order.len { fid = v.ip.scc_order[si]; if (v.ip.flags[fid] & IP_DO_RET) != 0 { v.ip.cur_ret_fid = fid; ver_run_fn(v, fid); ip_finish_ret(v, fid); v.ip.cur_ret_fid = NO } }
  v.want_obs = ow; v.track_elid = ot; v.has_smt = os; v.assume_req = oa; v.ip.active_pass = 2
  use ret_ref = vec.zeros<bool>(nf); use defer_obs = vec.new<uint>(); use ref_u = vec.new<uint>(); use ref_s = vec.new<uint>(); use ref_e = vec.new<uint>(); any_ref = false
@@ -484,7 +486,7 @@ pkg ip_exec(v *Ver, fn_live *Vec<bool>, no_tests bool, roots ?const *Vec<uint> =
   do_r = (fl & IP_ELIG) != 0 && (fl & IP_TOP) == 0 && (fl & IP_DO_RET) != 0 && v.ip.ents[v.ip.ent_idx[fid]].seen > 0
   has_chk = (fl & IP_HAS_CHK) != 0; has_ec = _has_live_elig_edge(&v.ip, fid)
   if !has_chk && !has_ec && !do_r: continue
-  cer = has_chk && _calls_elig_ret(&v.ip, fid)
+  cer = (has_chk || has_ec) && _calls_elig_ret(&v.ip, fid)
   old_rt = if do_r: v.ip.rets[v.ip.ret_idx[fid]] else: IpRet{}
   if ow && cer { v.want_obs = false; v.has_smt = false }
   v.ip.cur_has_ec = has_ec; v.tail_ok = if do_r || sm.fns[fid].ens_n > 0: false else: !v.want_obs; t0 = v.elid_trail.len
@@ -495,4 +497,4 @@ pkg ip_exec(v *Ver, fn_live *Vec<bool>, no_tests bool, roots ?const *Vec<uint> =
   elif ot && cer { ref_u.push(fid); ref_s.push(t0); ref_e.push(v.elid_trail.len) }
  v.ip.active_pass = 3; v.ip.cur_ret_fid = NO; v.ip.cur_has_ec = false; v.want_obs = ow; v.track_elid = ot; v.has_smt = os; v.tail_ok = otk
  if ow { for fid in defer_obs: ver_run_fn(v, fid) }
- elif ot && any_ref { for i..ref_u.len { u = ref_u[i]; if _calls_any_ref(&v.ip, u, &ret_ref) { for j in ref_s[i]..ref_e[i] { v.elid[v.elid_trail[j]] = 0 }; ver_run_fn(v, u) } } }
+ elif ot && any_ref { for i..ref_u.len { u = ref_u[i]; if _calls_any_ref(&v.ip, u, &ret_ref) { for j in ref_s[i]..ref_e[i] { v.elid[v.elid_trail[j]] = 0 }; v.tail_ok = sm.fns[u].ens_n == 0; ver_run_fn(v, u) } } }

@@ -3,12 +3,7 @@
 /// - `peep_sink_cold_call`: moves short inline cold `bl` blocks (e.g. `Vec.push` `_grow`, `Buf.reserve`) out-of-line
 /// - `is_pure_ep_bb` / `emit_ex_ep14`: shared-epilogue exit-block support for `peep_cold_call_sw`
 /// - `peep_multi_guard_sw`: multi-branch entry-guard shrink-wrapping with safe scratch-reg renaming
-import a64_asm.*; import a64_gen.*; import a64_opt9.*; import a64_opt12; import ast.*; import tys.*
-
-_is_non_fp_store14(w uint) bool:
- g5 = (w >> 25) & 15; if (g5 & 5) != 4: return false
- if (w & 0x04000000) == 0: return if (w & 0x3f000000) == 0x39000000 || (w & 0x3f200c00) == 0x38200800 || (w & 0x3f200000) == 0x38000000: (w & 0x00c00000) == 0 elif (w & 0x3e000000) == 0x28000000: (w & 0x00400000) == 0 else: true
- if (w & 0x3f000000) == 0x3d000000 || (w & 0x3f200c00) == 0x3c200800 || (w & 0x3f200000) == 0x3c000000 || (w & 0x3e000000) == 0x2c000000: (w & 0x00400000) == 0 else: true
+import a64_asm.*; import a64_gen.*; import a64_opt9.*; import a64_opt10: is_non_fp_store10; import a64_opt12; import ast.*; import tys.*
 
 // --- 1. Post-emit `rev + rev + cmp + b.eq / b.ne` sinking ---
 /// Sinks `rev rA, sA; ...; rev rB, sB; cmp rA, rB; b.eq/b.ne tgt` onto the mismatch path,
@@ -207,7 +202,7 @@ peep_multi_guard_sw(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, s
       if nx == ex_s && tu > ex_s { cont = tu; br_idx[br_n] = gn; br_n++; g_w[gn] = w as word; gn++; break }
      g_ok = false; break
     br_idx[br_n] = gn; br_n++; g_w[gn] = w as word; gn++; continue
-   if (w & 0x1c000000) == 0x14000000 || _is_non_fp_store14(w) { g_ok = false; break }
+   if (w & 0x1c000000) == 0x14000000 || is_non_fp_store10(w) { g_ok = false; break }
    iug, idg, iuf, idf, _ = cls9(w, 0, ret_x1)
    if iug == 0xffffffff || (idg & 0x7ff80000) != 0 || (iug & (0x7ff80000 & ~mv_cs)) != 0 || ((iuf | idf) & 0x0000ff00) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31) { g_ok = false; break }
    g_rw |= iug | idg; g_w[gn] = w as word; gn++

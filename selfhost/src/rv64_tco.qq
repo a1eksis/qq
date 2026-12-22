@@ -5,33 +5,6 @@ import ast.*; import tys.*; import rv_common.*; import rv_reg.*; import rv64_mem
 import rv_int: cmp_br_f3
 
 // --- 1. Self Tail-Call Optimization (Direct & Additive-Accumulator) ---
-_is_self_call(sm *Sema, eid, fid uint) bool:
- ex = sm.ctx.exprs[eid]; if ex.kind != EK_CALL: return false
- ci = sm.einfo[ex.a]; ci.rk == RK_FN && ci.r1 == fid
-
-_tco_expr_kind(sm *Sema, eid, fid uint) uint:
- if _is_self_call(sm, eid, fid): return 1
- ex = sm.ctx.exprs[eid]
- if ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(sm, ex.c, fid) && !bk_util.call_has_ctl(sm.ctx, ex.c): return 2
- 0
-
-_scan_tco(sm *Sema, s, n, fid uint) uint:
- m = 0
- for i..n:
-  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
-  if k == SK_USE || k == SK_DEFER: m |= 4
-  elif k == SK_TRUST: m |= _scan_tco(sm, st.a, st.b, fid)
-  elif k == SK_RETURN && st.a != NO: m |= _tco_expr_kind(sm, st.a, fid)
-  elif k == SK_GUARD && st.b == GK_RETURN && st.c != NO: m |= _tco_expr_kind(sm, st.c, fid)
-  elif k == SK_IF:
-   d = sm.ctx.ifs[st.a]
-   m |= _scan_tco(sm, d.th_s, d.th_n, fid) | _scan_tco(sm, d.eb_s, d.eb_n, fid)
-   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; m |= _scan_tco(sm, el.b_s, el.b_n, fid) }
-  elif k == SK_WHILE: m |= _scan_tco(sm, st.b, st.c, fid)
-  elif k == SK_FOR_RANGE || k == SK_FOR_ITER: m |= _scan_tco(sm, st.c, st.d, fid)
-  elif k == SK_MATCH { for j..st.c { ar = sm.ctx.arms[st.b + j]; m |= _scan_tco(sm, ar.b_s, ar.b_n, fid) } }
- m
-
 plan_tco(g *RGen, fid uint) uint:
  f = g.sm.fns[fid]
  if f.recv != NO || f.fallible || f.ret_lid != NO || f.par_n > 8: return 0
@@ -40,10 +13,10 @@ plan_tco(g *RGen, fid uint) uint:
  if f.ret != T_VOID && !is_scalar(g.sm, f.ret): return 0
  for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty): return 0 }
  for i..g.loc_nopin.len { if g.loc_nopin[i] != 0: return 0 }
- m = _scan_tco(g.sm, f.body_s, f.body_n, fid)
+ m = bk_util.scan_tco(g.sm, f.body_s, f.body_n, fid)
  if f.body_n > 0:
   lst = g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]]
-  if lst.kind == SK_EXPR: m |= _tco_expr_kind(g.sm, lst.a, fid)
+  if lst.kind == SK_EXPR: m |= bk_util.tco_expr_kind(g.sm, lst.a, fid)
  if (m & 4) != 0 || (bk_util.blk_ctl_mask(g.sm.ctx, f.body_s, f.body_n) & 2) != 0: return 0
  if (m & 2) != 0 && f.ret != T_VOID && g.sm.tys[f.ret].kind == K_INT: return 2
  if (m & 1) != 0: return 1
@@ -87,19 +60,15 @@ _store_call_args_loop(g *RGen, call_eid uint) uses alloc mem:
 try_emit_tco(g *RGen, eid uint) bool uses alloc mem:
  if g.tco_pos == NO || g.clean.len != 0 || g.cur_fn == NO: return false
  if g.con.has_ens(g.cur_fn, g.sm.fns[g.cur_fn].ens_n, g.release, g.unchecked): return false
- if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
+ if bk_util.is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
  ex = g.sm.ctx.exprs[eid]
- if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn) && !bk_util.call_has_ctl(g.sm.ctx, ex.c):
+ if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && bk_util.is_self_call(g.sm, ex.c, g.cur_fn) && !bk_util.call_has_ctl(g.sm.ctx, ex.c):
   rv64_expr.emit_val(g, ex.b, 0)
   g.a.add(g.tco_acc_reg, g.tco_acc_reg, A0)
   _store_call_args_loop(g, ex.c); return true
  false
 
 // --- 2. Frameless Shrink-Wrapped Additive TCO (`fib`-style fast path) ---
-_is_p0(sm *Sema, eid uint) bool:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == 0
-
 _emit_sw_br(a *Asm, op uint, sg, on_true bool, lr, rr uint) uint uses alloc:
  f3, sw = cmp_br_f3(op, sg, on_true)
  a.b_fwd(f3, if sw: rr else: lr, if sw: lr else: rr)
@@ -120,17 +89,17 @@ try_emit_shrinkwrap(g *RGen, fid uint) bool uses alloc mem:
  d = sm.ctx.ifs[s0.a]
  if d.el_n != 0 || d.eb_n != 0 || d.has_bind || d.th_n != 1: return false
  ce = sm.ctx.exprs[d.cond]
- if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !_is_p0(sm, ce.b): return false
+ if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !bk_util.is_local(sm, ce.b, 0): return false
  ic = const_u64(sm, ce.c); if !ic.ok: return false
  ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
  if ts.kind != SK_RETURN || ts.a == NO: return false
- ret_p0 = _is_p0(sm, ts.a); rc_opt = if ret_p0: bk_util.OptU{ok=true v=0} else: const_u64(sm, ts.a)
+ ret_p0 = bk_util.is_local(sm, ts.a, 0); rc_opt = if ret_p0: bk_util.OptU{ok=true v=0} else: const_u64(sm, ts.a)
  if !ret_p0 && !rc_opt.ok: return false
  rc = rc_opt.v
  tail_e = if s1.kind == SK_EXPR: s1.a elif s1.kind == SK_RETURN && s1.a != NO: s1.a else: NO
  if tail_e == NO: return false
  te = sm.ctx.exprs[tail_e]
- if te.kind != EK_BINARY || te.a != BO_ADD || !_is_self_call(sm, te.c, fid): return false
+ if te.kind != EK_BINARY || te.a != BO_ADD || !bk_util.is_self_call(sm, te.c, fid): return false
  cex = sm.ctx.exprs[te.c]; cei = sm.einfo[te.c]
  ai = if cei.ord_s != 0: sm.tids[cei.ord_s] else: 0
  if ai >= cex.ival || bk_util.expr_ctl_mask(sm.ctx, te.b) != 0 || bk_util.call_has_ctl(sm.ctx, te.c): return false
@@ -149,12 +118,12 @@ try_emit_shrinkwrap(g *RGen, fid uint) bool uses alloc mem:
  g.a.patch_j_here(j_slow)
  slow_pos = g.a.pos()
  a0_e = sm.ctx.cargs[cex.d + ai].val; a0ex = sm.ctx.exprs[a0_e]
- subc = if a0ex.kind == EK_BINARY && a0ex.a == BO_SUB && _is_p0(sm, a0ex.b): const_u64(sm, a0ex.c) else: bk_util.OptU{}
- lhs_self = _is_self_call(sm, te.b, fid) && ((if sm.einfo[te.b].ord_s != 0: sm.tids[sm.einfo[te.b].ord_s] else: 0) < sm.ctx.exprs[te.b].ival)
+ subc = if a0ex.kind == EK_BINARY && a0ex.a == BO_SUB && bk_util.is_local(sm, a0ex.b, 0): const_u64(sm, a0ex.c) else: bk_util.OptU{}
+ lhs_self = bk_util.is_self_call(sm, te.b, fid) && ((if sm.einfo[te.b].ord_s != 0: sm.tids[sm.einfo[te.b].ord_s] else: 0) < sm.ctx.exprs[te.b].ival)
  if lhs_self:
   lex = sm.ctx.exprs[te.b]; lei = sm.einfo[te.b]; lai = if lei.ord_s != 0: sm.tids[lei.ord_s] else: 0
   la0 = sm.ctx.cargs[lex.d + lai].val; la0e = sm.ctx.exprs[la0]
-  lsubc = if la0e.kind == EK_BINARY && la0e.a == BO_SUB && _is_p0(sm, la0e.b): const_u64(sm, la0e.c) else: bk_util.OptU{}
+  lsubc = if la0e.kind == EK_BINARY && la0e.a == BO_SUB && bk_util.is_local(sm, la0e.b, 0): const_u64(sm, la0e.c) else: bk_util.OptU{}
   if lsubc.ok && lsubc.v <= 2048 && subc.ok && subc.v <= 2048:
    // Pure compact SP-only frame (slow_pos stays fixed)
    g.a.addi(SP, SP, -32); g.a.sd(RA, SP, 24); g.a.sd(S1, SP, 16); g.a.sd(S2, SP, 8)

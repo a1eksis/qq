@@ -90,13 +90,15 @@ exit 37
     assert run(cmd, cwd=WORK, env=env, expect_rc=37).stdout == "custom"
 
 
-def check_update(version: str, env: dict[str, str]) -> None:
+def check_update(version: str, env: dict[str, str]) -> Path:
     target = {("Darwin", "arm64"): "aarch64-macos", ("Linux", "x86_64"): "x86_64-linux",
               ("Linux", "aarch64"): "aarch64-linux"}[(platform.system(), platform.machine())]
     tag = "v" + version
     run([sys.executable, str(ROOT / "scripts/package.py"), tag, target, str(ROOT / "bin/qq")],
         cwd=WORK, env=env)
     archive = WORK / f"dist/qq-{tag}-{target}.tar.gz"
+    archive_copy = WORK / f"qq-{tag}-{target}.norm.tar.gz"
+    shutil.copy2(archive, archive_copy)
     sums = archive.parent / "SHA256SUMS.txt"
     # Use the actual release archive and installed dispatcher. Only the transport is local.
     stub = WORK / "curl"
@@ -126,19 +128,15 @@ esac
     assert not old.exists() and not (PREFIX / "bin/qq-a64").exists()
     archive.unlink()
     assert update() == dict(ok=True, version=version, changed=False)
+    return archive_copy
 
 
-def check_security_hardening(version: str, env: dict[str, str]) -> None:
+def check_security_hardening(version: str, env: dict[str, str], norm_arc: Path) -> None:
     target = {("Darwin", "arm64"): "aarch64-macos", ("Linux", "x86_64"): "x86_64-linux",
               ("Linux", "aarch64"): "aarch64-linux"}[(platform.system(), platform.machine())]
     tag = "v" + version
     top = f"qq-{tag}-{target}"
     # 1. Verify package.py produces normalized archives (uid/gid/mtime=0, no symlinks/setuid, single root).
-    pkg_dir = WORK / "pkg_norm"
-    pkg_dir.mkdir()
-    run([sys.executable, str(ROOT / "scripts/package.py"), tag, target, str(ROOT / "bin/qq")],
-        cwd=pkg_dir, env=env)
-    norm_arc = pkg_dir / f"dist/{top}.tar.gz"
     with tarfile.open(norm_arc, "r:gz") as tf:
         members = tf.getmembers()
         assert members, "empty release archive"
@@ -297,8 +295,8 @@ def main() -> None:
     cache = PREFIX / "pkg"
     cache.mkdir()
     (cache / "keep").write_text("cached")
-    check_update(version, env)
-    check_security_hardening(version, env)
+    norm_arc = check_update(version, env)
+    check_security_hardening(version, env, norm_arc)
     install("--uninstall", "--modify-path")
     install("--uninstall")
     assert rc.read_text() == "export FOO=bar\n"

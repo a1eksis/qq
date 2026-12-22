@@ -23,6 +23,12 @@ EXPECTED_RUNS = {
     "python_fresh": 1,
 }
 EXPECTED_POST_VERIFICATION = {"rust_fresh_repeat": 1}
+EXPECTED_FRESH_RUNS = {
+    "go_blind_fresh_20261222_01": ("go", 1),
+    "rust_blind_fresh_20261222_01": ("rust", 1),
+    "python_blind_fresh_20261222_01": ("python", 1),
+    "qq_blind_fresh_20261222_01": ("qq", 2),
+}
 
 
 def load_record(path: Path) -> dict[str, dict]:
@@ -193,12 +199,100 @@ def replay_record(work: Path, qq: Path, path: Path) -> None:
     print("pilot record: all accepted sources pass six cases, qq failed-attempt histories replay, the Rust repeat is accepted at attempt two, and one post-verification Rust source is retained separately")
 
 
+def load_fresh_record(path: Path) -> dict[str, dict]:
+    rows = {}
+    task_text = (HERE / "task.txt").read_text(encoding="utf-8").strip()
+    acceptance = "sha256:" + hashlib.sha256(
+        (HERE / "task.txt").read_bytes() + (HERE / "replay.py").read_bytes()
+    ).hexdigest()
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"{path}:{line_number}: {error}") from error
+        name = row.get("run") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name in rows or name not in EXPECTED_FRESH_RUNS:
+            raise SystemExit(f"{path}:{line_number}: unknown or duplicate fresh pilot run")
+        attempts = row.get("attempts")
+        inputs = row.get("inputs")
+        if (
+            not isinstance(attempts, list)
+            or not attempts
+            or not all(isinstance(source, str) and source.strip() for source in attempts)
+            or not isinstance(inputs, list)
+            or len(inputs) != len(attempts)
+            or not all(isinstance(text, str) and text.strip() for text in inputs)
+            or task_text not in inputs[0]
+            or any("/tmp/" in text for text in inputs)
+        ):
+            raise SystemExit(f"{path}:{line_number}: invalid attempts, inputs or checkout path")
+        _language, count = EXPECTED_FRESH_RUNS[name]
+        if (
+            row.get("task") != "jsonl-six-case-v1"
+            or row.get("result") != "pass"
+            or row.get("retry_budget") != 1
+            or row.get("acceptance") != acceptance
+            or len(attempts) != count
+        ):
+            raise SystemExit(f"{path}:{line_number}: mismatched task, acceptance or retry metadata")
+        rows[name] = row
+    if set(rows) != set(EXPECTED_FRESH_RUNS):
+        raise SystemExit(f"fresh pilot runs differ from expected set: {sorted(rows)}")
+    return rows
+
+
+def replay_fresh_record(work: Path, qq: Path, path: Path) -> None:
+    rows = load_fresh_record(path)
+    for name, (language, _) in EXPECTED_FRESH_RUNS.items():
+        attempts = rows[name]["attempts"]
+        if language == "qq":
+            for attempt, source in enumerate(attempts, 1):
+                result, program = build_qq(work, qq, name, source, attempt)
+                detail = (result.stdout + result.stderr).decode(errors="replace")
+                if attempt == 1:
+                    if result.returncode == 0 or "E112" not in detail or "E116" not in detail:
+                        raise SystemExit("qq first attempt no longer fails with the recorded diagnostics")
+                else:
+                    if result.returncode:
+                        raise SystemExit(f"qq repaired source did not build\n{detail}")
+                    verify(work, [program])
+            continue
+
+        directory = work / name
+        directory.mkdir()
+        source = attempts[0]
+        if language == "rust":
+            manifest, body, binary, relpath = rust_files(name, source)
+            source_path = directory / relpath
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            (directory / "Cargo.toml").write_text(manifest, encoding="utf-8")
+            source_path.write_text(body, encoding="utf-8")
+            target = work / f"{name}-target"
+            run(["cargo", "build", "--release", "--offline", "-j1", "--target-dir", target], directory)
+            verify(work, [target / "release" / binary])
+        elif language == "go":
+            source_path = directory / "main.go"
+            source_path.write_text(source, encoding="utf-8")
+            binary = directory / "program"
+            run(["go", "build", "-o", binary, source_path], directory)
+            verify(work, [binary])
+        else:
+            source_path = directory / "main.py"
+            source_path.write_text(source, encoding="utf-8")
+            verify(work, [sys.executable, "-B", source_path])
+    print("fresh pilot record: four submissions checked, all four accepted, qq repair replayed, six cases each")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="replay the fresh-context JSON Lines pilot",
+    )
+    parser.add_argument(
         "--record",
         type=Path,
-        default=HERE.parent / "pilots/20261222_jsonl.jsonl",
         help="source-history JSONL record",
     )
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq", metavar="PATH")
@@ -207,8 +301,18 @@ def main() -> int:
     if not qq.is_file():
         parser.error(f"qq compiler does not exist: {qq}")
     os.environ.update(QQ_STD=str(ROOT / "std"), GOPROXY="off", GOTOOLCHAIN="local")
+    default_record = (
+        HERE.parent / "pilots/20261222_jsonl_blind_fresh.jsonl"
+        if args.fresh
+        else HERE.parent / "pilots/20261222_jsonl.jsonl"
+    )
+    record = args.record.resolve() if args.record else default_record
     with tempfile.TemporaryDirectory() as directory:
-        replay_record(Path(directory).resolve(), qq, args.record.resolve())
+        work = Path(directory).resolve()
+        if args.fresh:
+            replay_fresh_record(work, qq, record)
+        else:
+            replay_record(work, qq, record)
     return 0
 
 

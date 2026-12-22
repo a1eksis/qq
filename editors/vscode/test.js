@@ -180,13 +180,14 @@ _check(calls *uint) bool:
       const typedMatch = project('use_int(x int) int: x\nchoose(n int) int: use_int(match n { 0..10 => 1, _ => 2 })')
       assert.match(typedMatch, /func\(\) int \{/)
       assert.doesNotMatch(typedMatch, /func\(\) uint \{/)
-      const genericCallback = project(`struct Vec<T>: ptr *T, len uint
+      const genericCallback = read(`struct Vec<T>: ptr *T, len uint
 Vec<T>.sort_by(cmp Fn(const *T,const *T) int): return
 _cmp_key<K>(a,b K) int: return 0
 Vec<T>.f<K>(key Fn(const *T) K):
- sort_by(|a,b| _cmp_key<K>(key(a),key(b)))`)
-      assert.doesNotMatch(genericCallback, /qq \| /)
-      assert.match(genericCallback, /func\(a \/\* readonly \*\/ \*T, b \/\* readonly \*\/ \*T\) int/)
+ sort_by(|a,b| _cmp_key<K>(key(a),key(b)))`, style)
+      assert.ok(!genericCallback.paused && genericCallback.mixed, genericCallback.text)
+      assert.match(genericCallback.text, /\/\/ qq \| Vec<T>\.f<K>/)
+      assert.doesNotMatch(genericCallback.text, /func \(self \*Vec\[T\]\) f\[K any\]/)
     }
     const { sites, ...task } = read(source, style)
     assert.deepEqual(preview(source, style), task)

@@ -120,7 +120,7 @@ def _uses_fixed_tmp(path: Path) -> bool:
 
 
 ALL_SUITES = ("stdlib", "examples", "tests", "oracle")
-# Cluster stdlib groups by shared heavy imports (e.g. tls13/ed25519/aead/pq, gzip/png,
+# Cluster stdlib groups by shared heavy imports (tls13/ed25519/aead/pq, gzip/png,
 # json/html/toml/regex) so clang compiles each stdlib cluster once instead of across buckets.
 STDLIB_BATCH_BUCKETS = (
     {"crypto_tls", "crypto_encodings_w2", "http_net"},
@@ -131,7 +131,10 @@ STDLIB_BATCH_BUCKETS = (
 )
 _MAIN_DECL_RE = re.compile(r"^main\(", re.MULTILINE)
 _MAIN_RET_RE = re.compile(r"^main\([^)]*\)\s+(?!uses\b|[:{])", re.MULTILINE)
-_OS_GLOBAL_TOKENS = ("os.env", "os.args", "os.set_env", "os.chdir", "exit(", "os.exit")
+_MAIN_INT_RE = re.compile(r"^main\(\s*\)\s+int\b", re.MULTILINE)
+_OS_GLOBAL_TOKENS = ("os.args", "os.set_env", "os.chdir", "exit(", "os.exit")
+_EX_UNSAFE_COMBINE_TOKENS = ("os.args", "args_len(", "arg(", "os.set_env", "os.chdir", "exit(", "os.exit")
+_TEST_DECL_RE = re.compile(r'^test\s+"[^"]*"\s*([:{])', re.MULTILINE)
 
 
 def _parse_suites(raw: str) -> List[str]:
@@ -545,10 +548,7 @@ def _run_inline_tests_file(
 
     if rc != 0:
         blob = f"{err}\n{out}"
-        if "clang failed" in blob or "[compile error]" in blob or ": error:" in blob:
-            st = "CLANG_ERR"
-        else:
-            st = "WRONG_OUT"
+        st = "CLANG_ERR" if ("clang failed" in blob or "[compile error]" in blob or ": error:" in blob) else "WRONG_OUT"
         log = f"CMD: {' '.join(cmd)}\nRC: {rc}\nSTDOUT:\n{out}\nSTDERR:\n{err}\n"
         rqq, _ = _save_repro(keep_dir, suite, rel_path, compiler_name, ROOT / rel_path, None, log)
         return RunResult(
@@ -802,6 +802,27 @@ def _discover_test_examples() -> List[str]:
     return found
 
 
+def _can_batch_example_main(rel: str, text: str) -> bool:
+    """Return True if a standalone single-file example's main() can run inside a batched test driver."""
+    # Keep multi-module sibling examples (e.g. examples/multi/main.qq) in their original directory.
+    if rel.count("/") != 1 or not rel.startswith("examples/"):
+        return False
+    if _uses_fixed_tmp(ROOT / rel):
+        return False
+    if any(tok in text for tok in _EX_UNSAFE_COMBINE_TOKENS):
+        return False
+    if len(_MAIN_DECL_RE.findall(text)) != 1:
+        return False
+    m = _MAIN_DECL_RE.search(text)
+    if not m:
+        return False
+    line_end = text.find("\n", m.start())
+    sig_line = text[m.start():line_end if line_end != -1 else len(text)]
+    if "!" in sig_line:
+        return False
+    return True
+
+
 def _build_examples_tasks(
     compilers: List[Tuple[str, Path]],
     workdir: Path,
@@ -810,6 +831,7 @@ def _build_examples_tasks(
     strict_warnings: bool,
     keep_dir: Optional[Path],
     filters: Sequence[str],
+    combine_examples: bool = True,
 ) -> List[Tuple[float, Callable[[], List[RunResult]]]]:
     edir = workdir / "examples"
     edir.mkdir(parents=True, exist_ok=True)
@@ -829,64 +851,216 @@ def _build_examples_tasks(
 
     tasks: List[Tuple[float, Callable[[], List[RunResult]]]] = []
 
-    # 1. Standalone `main()` examples compiled directly via `-t c11`
-    for rel in RUNNABLE_MAIN_EXAMPLES:
+    selected_mains = [rel for rel in RUNNABLE_MAIN_EXAMPLES if _matches_filter(f"{rel}[main]", filters)]
+    selected_tests = [rel for rel in _discover_test_examples() if _matches_filter(f"{rel}[tests]", filters)]
+    test_set = set(selected_tests)
+
+    def _run_main_single(rel: str, cname: str, cbin: Path) -> RunResult:
         case_name = f"{rel}[main]"
-        if not _matches_filter(case_name, filters):
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{case_name}_{cname}")
+        case_dir = edir / safe
+        case_dir.mkdir(parents=True, exist_ok=True)
+        return _emit_compile_run_c11(
+            suite="examples",
+            case_name=case_name,
+            compiler_name=cname,
+            compiler_bin=cbin,
+            src_qq=ROOT / rel,
+            workdir=case_dir,
+            timeout_s=max(timeout_s, 45.0),
+            strict_warnings=strict_warnings,
+            keep_dir=keep_dir,
+            cwd=str(ROOT),
+            check_output_fn=_check_zero_exit,
+            run_lock=lock_for(rel),
+        )
+
+    def _run_tests_single(rel: str, cname: str, cbin: Path) -> RunResult:
+        with (lock_for(rel) or nullcontext()):
+            res = _run_inline_tests_file(
+                suite="examples",
+                rel_path=rel,
+                compiler_name=cname,
+                compiler_bin=cbin,
+                wrapper_dir=wrapper_dir,
+                timeout_s=max(timeout_s, 45.0),
+                keep_dir=keep_dir,
+            )
+        res.case_name = f"{rel}[tests]"
+        return res
+
+    # Batch single-file examples (both [main] and [tests]) into ONE single-TU C11 driver
+    # per compiler (same architecture as stdlib batching) so clang compiles shared stdlib
+    # code ONCE instead of 20+ times. Automatic per-case fallback runs every item individually
+    # on any failure or warning for exact attribution and --keep-repros.
+    batched_mains: set[str] = set()
+    batched_tests: set[str] = set()
+    batch_items: List[Tuple[str, bool, bool, int]] = []  # (rel, has_main, has_tests, orig_test_count)
+    if combine_examples:
+        seen_rel: set[str] = set()
+        for rel in selected_mains:
+            text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+            if not _can_batch_example_main(rel, text):
+                continue
+            has_t = rel in test_set
+            nt = len(_TEST_DECL_RE.findall(text)) if has_t else 0
+            batched_mains.add(rel)
+            if has_t:
+                batched_tests.add(rel)
+            seen_rel.add(rel)
+            batch_items.append((rel, True, has_t, nt))
+        for rel in selected_tests:
+            if rel in seen_rel or _uses_fixed_tmp(ROOT / rel):
+                continue
+            # Keep multi-module sibling tests separate if they depend on sibling files.
+            if rel.startswith("examples/multi/"):
+                continue
+            text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+            if any(tok in text for tok in _EX_UNSAFE_COMBINE_TOKENS):
+                continue
+            nt = len(_TEST_DECL_RE.findall(text))
+            if nt == 0:
+                continue
+            batched_tests.add(rel)
+            batch_items.append((rel, False, True, nt))
+        if len(batch_items) < 2:
+            batched_mains.clear()
+            batched_tests.clear()
+            batch_items.clear()
+
+    if batch_items:
+        # Build one shared directory per compiler with rewritten modules + single driver.qq.
+        n_result_rows = sum((1 if hm else 0) + (1 if ht else 0) for _, hm, ht, _ in batch_items)
+        for cname, cbin in compilers:
+            bdir = edir / f"batch_{cname}"
+            bdir.mkdir(parents=True, exist_ok=True)
+            imports: List[str] = []
+            calls: List[str] = []
+            for idx, (rel, has_main, has_tests, _) in enumerate(batch_items):
+                mod = f"ex{idx}"
+                src = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+                is_int_main = has_main and bool(_MAIN_INT_RE.search(src))
+                if has_main:
+                    src = _MAIN_DECL_RE.sub("qq_san_main(", src, count=1)
+                t_count = [0]
+
+                def _repl_test(m: re.Match[str], tc=t_count) -> str:
+                    ti = tc[0]
+                    tc[0] += 1
+                    return f"!qq_san_t{ti}() uses alloc io mem net panic state sync{m.group(1)}"
+
+                if has_tests:
+                    src = _TEST_DECL_RE.sub(_repl_test, src)
+                (bdir / f"{mod}.qq").write_text(src, encoding="utf-8")
+                imports.append(f"import {mod}")
+                if has_main:
+                    if is_int_main:
+                        calls.append(f" assert({mod}.qq_san_main() == 0)")
+                    else:
+                        calls.append(f" {mod}.qq_san_main()")
+                for ti in range(t_count[0]):
+                    calls.append(f" {mod}.qq_san_t{ti}() !_: trap()")
+            driver_qq = bdir / "driver.qq"
+            marker = "__QQ_SAN_EXAMPLES_OK__"
+            driver_qq.write_text(
+                "\n".join(imports)
+                + "\n\nmain() uses alloc io mem net panic state sync:\n"
+                + "\n".join(calls)
+                + f'\n puts("{marker}")\n',
+                encoding="utf-8",
+            )
+            cmp_w = (120_000.0 + 4000.0 * len(batch_items)) * (1.6 if cname == "stage0" else 1.0)
+
+            def _check_ex_batch(rc: int, out: str, err: str, mk=marker) -> Tuple[str, str]:
+                if rc != 0:
+                    sig = f"SIG{-rc}" if rc < 0 else f"rc={rc}"
+                    return "CRASH", f"{sig}: {_first_meaningful_line(err, out)}"
+                if mk not in out.splitlines():
+                    return "WRONG_OUT", f"missing completion marker {mk!r}"
+                return "PASS", ""
+
+            def _run_examples_batch(
+                items=batch_items,
+                dq=driver_qq,
+                bd=bdir,
+                nrows=n_result_rows,
+                cmp_n=cname,
+                cmp_b=cbin,
+                chk=_check_ex_batch,
+            ) -> List[RunResult]:
+                res = _emit_compile_run_c11(
+                    suite="examples",
+                    case_name="examples_batch",
+                    compiler_name=cmp_n,
+                    compiler_bin=cmp_b,
+                    src_qq=dq,
+                    workdir=bd,
+                    timeout_s=max(timeout_s, 90.0),
+                    strict_warnings=strict_warnings,
+                    keep_dir=None,
+                    cwd=str(bd),
+                    check_output_fn=chk,
+                )
+                if res.status == "PASS" and (not strict_warnings or res.warnings == 0):
+                    per_s = res.elapsed_s / max(1, nrows)
+                    out: List[RunResult] = []
+                    first = True
+                    for rel, has_main, has_tests, nt in items:
+                        if has_main:
+                            out.append(
+                                RunResult(
+                                    suite="examples",
+                                    case_name=f"{rel}[main]",
+                                    compiler=cmp_n,
+                                    status="PASS",
+                                    elapsed_s=per_s,
+                                    warnings=res.warnings if first else 0,
+                                    subtests=1,
+                                )
+                            )
+                            first = False
+                        if has_tests:
+                            out.append(
+                                RunResult(
+                                    suite="examples",
+                                    case_name=f"{rel}[tests]",
+                                    compiler=cmp_n,
+                                    status="PASS",
+                                    elapsed_s=per_s,
+                                    warnings=res.warnings if first else 0,
+                                    subtests=nt,
+                                )
+                            )
+                            first = False
+                    return out
+                # Fallback to individual runs on failure for exact attribution and --keep-repros.
+                out = []
+                for rel, has_main, has_tests, _ in items:
+                    if has_main:
+                        out.append(_run_main_single(rel, cmp_n, cmp_b))
+                    if has_tests:
+                        out.append(_run_tests_single(rel, cmp_n, cmp_b))
+                return out
+
+            tasks.append((cmp_w, _run_examples_batch))
+
+    # 1. Standalone `main()` examples compiled directly via `-t c11`
+    for rel in selected_mains:
+        if rel in batched_mains:
             continue
-        src_qq = ROOT / rel
-        flk = lock_for(rel)
         w = weight_for(rel, is_tests=False)
         for cname, cbin in compilers:
             cmp_w = w * (1.6 if cname == "stage0" else 1.0)
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{case_name}_{cname}")
-            case_dir = edir / safe
-            case_dir.mkdir(parents=True, exist_ok=True)
-
-            def _run_main(cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, cd=case_dir, lk=flk) -> List[RunResult]:
-                return [
-                    _emit_compile_run_c11(
-                        suite="examples",
-                        case_name=cn,
-                        compiler_name=cmp_n,
-                        compiler_bin=cmp_b,
-                        src_qq=sq,
-                        workdir=cd,
-                        timeout_s=max(timeout_s, 45.0),
-                        strict_warnings=strict_warnings,
-                        keep_dir=keep_dir,
-                        cwd=str(ROOT),
-                        check_output_fn=_check_zero_exit,
-                        run_lock=lk,
-                    )
-                ]
-
-            tasks.append((cmp_w, _run_main))
+            tasks.append((cmp_w, lambda r=rel, cn=cname, cb=cbin: [_run_main_single(r, cn, cb)]))
 
     # 2. Inline tests in examples and language fixtures
-    for rel in _discover_test_examples():
-        case_name = f"{rel}[tests]"
-        if not _matches_filter(case_name, filters):
+    for rel in selected_tests:
+        if rel in batched_tests:
             continue
-        flk = lock_for(rel)
         w = weight_for(rel, is_tests=True)
         for cname, cbin in compilers:
             cmp_w = w * (1.6 if cname == "stage0" else 1.0)
-            def _run_inline(r=rel, cn=case_name, cmp_n=cname, cmp_b=cbin, lk=flk) -> List[RunResult]:
-                with (lk or nullcontext()):
-                    res = _run_inline_tests_file(
-                        suite="examples",
-                        rel_path=r,
-                        compiler_name=cmp_n,
-                        compiler_bin=cmp_b,
-                        wrapper_dir=wrapper_dir,
-                        timeout_s=max(timeout_s, 45.0),
-                        keep_dir=keep_dir,
-                    )
-                res.case_name = cn
-                return [res]
-
-            tasks.append((cmp_w, _run_inline))
+            tasks.append((cmp_w, lambda r=rel, cn=cname, cb=cbin: [_run_tests_single(r, cn, cb)]))
 
     return tasks
 
@@ -901,8 +1075,11 @@ def run_suite_examples(
     filters: Sequence[str],
     jobs: int,
     verbose: bool,
+    combine_examples: bool = True,
 ) -> List[RunResult]:
-    tasks = _build_examples_tasks(compilers, workdir, wrapper_dir, timeout_s, strict_warnings, keep_dir, filters)
+    tasks = _build_examples_tasks(
+        compilers, workdir, wrapper_dir, timeout_s, strict_warnings, keep_dir, filters, combine_examples
+    )
     return _run_weighted_tasks(tasks, jobs, verbose)
 
 
@@ -1200,7 +1377,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("\n[Suite 2/4: examples — Runnable main() + Inline Test Examples]", flush=True)
             tasks.extend(
                 _build_examples_tasks(
-                    compilers, workdir, wrapper_dir, args.timeout, args.strict_warnings, keep_dir, examples_filters
+                    compilers,
+                    workdir,
+                    wrapper_dir,
+                    args.timeout,
+                    args.strict_warnings,
+                    keep_dir,
+                    examples_filters,
+                    not args.no_batch,
                 )
             )
         if "tests" in suites:

@@ -9,7 +9,7 @@ test "template compile reports exact line, col, kind, reason, and snippet":
 
  // Valid template clears any previous error, and omitting `err` works identically.
  ok_t = tmpl.compile("hello {{ name }}", &err)?
- assert(err.is_ok())
+ assert(err.is_ok() && err.end_offset == 0)
  c = tmpl.ctx_new(); c.set("name", "world")
  out = ok_t.render_html(&c, &err)?
  assert(out.as_str() == "hello world" && err.is_ok())
@@ -21,6 +21,32 @@ test "template compile reports exact line, col, kind, reason, and snippet":
  _ = tmpl.compile("line1\n  {{ oops", &err) !bad_tmpl { failed = true }
  assert(failed && !err.is_ok() && err.kind == tmpl.ErrorKind.syntax)
  assert(err.line == 2 && err.col == 3 && str.contains(err.reason.as_str(), "unclosed") && str.contains(err.snippet.as_str(), "{{ oops"))
+
+test "template compile reports exact invalid expression byte spans":
+ err = tmpl.error_new()
+ for row in [
+  ("{{ user..name }}", "user..name"),
+  ("{{ raw\tuser.name +1 }}", "user.name +1"),
+  ("{{- raw\tuser.name +1 -}}", "user.name +1"),
+  ("x\n{% if not user..name %}{% end %}", "user..name"),
+  ("{% for row in\trows +more %}{% end %}", "rows +more"),
+  ("é\n  {{ user..name }}", "user..name"),
+ ]:
+  failed = false
+  _ = tmpl.compile(row.0, &err) !bad_tmpl { failed = true }
+  start = str.find(row.0, row.1) ?? 0
+  line = 1; col = 1
+  for i in 0..start:
+   if row.0[i] == '\n' { line++; col = 1 } else: col++
+  assert(failed && err.kind == tmpl.ErrorKind.syntax)
+  assert(err.offset == start && err.end_offset == start + row.1.len)
+  assert(err.line == line && err.col == col && err.snippet.as_str() == row.1)
+
+ // A missing operand points at the insertion position after `raw`.
+ failed = false
+ _ = tmpl.compile("{{ raw }}", &err) !bad_tmpl { failed = true }
+ pos = str.find("{{ raw }}", " }}") ?? 0
+ assert(failed && err.offset == pos && err.end_offset == pos && err.snippet.len == 0)
 
  // Reserved loop variable, unclosed block, unknown keyword.
  for row in [

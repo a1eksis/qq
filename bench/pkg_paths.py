@@ -146,10 +146,72 @@ def check(qq, work):
     assert pin == (lock.read_bytes(), lock.stat().st_mtime_ns)
     assert not (work / "guard.log").exists()
 
+    # A resolution must cap the aggregate bytes retained from separate indexes.
+    registry, indexed_app = work / "index_registry", work / "index_app"
+    (registry / "index").mkdir(parents=True)
+    indexed_app.mkdir()
+    names = [f"p{i:02d}" for i in range(17)]
+    manifest = ['name="indexed"', "[deps]"]
+    index_bytes = 4 * 1024 * 1024
+    for name in names:
+        manifest.append(f'{name}="1.0.0"')
+        package = registry / "dist" / name
+        package.mkdir(parents=True)
+        (package / "qq.toml").write_text(f'name="{name}"\nversion="1.0.0"\n')
+        (package / "lib.qq").write_text("value() uint: 1\n")
+        tail = (f'[[version]]\nnum="1.0.0"\nsource="dir:dist/{name}"\ndeps=[]\n').encode()
+        body = b"#" + b"x" * (index_bytes - len(tail) - 2) + b"\n" + tail
+        assert len(body) == index_bytes
+        (registry / "index" / f"{name}.toml").write_bytes(body)
+    (indexed_app / "qq.toml").write_text("\n".join(manifest) + "\n")
+    index_env = dict(env, QQ_REGISTRY=registry.as_uri(), QQ_CACHE=str(work / "index_cache"))
+    limited = subprocess.run([qq, "sync", "--json"], cwd=indexed_app, env=index_env,
+                             capture_output=True, text=True, timeout=30)
+    assert limited.returncode == 1 and not limited.stderr, limited
+    assert json.loads(limited.stdout) == dict(ok=False, err="resolve_limit_index_bytes"), limited.stdout
+
+    # Per-file manifest caps need a per-resolution retained-byte cap too.
+    registry, manifest_app = work / "manifest_registry", work / "manifest_app"
+    (registry / "index").mkdir(parents=True)
+    manifest_app.mkdir()
+    names = [f"m{i:02d}" for i in range(17)]
+    manifest = ['name="manifested"', "[deps]"]
+    metadata_bytes = 4 * 1024 * 1024
+    for name in names:
+        manifest.append(f'{name}="1.0.0"')
+        package = registry / "dist" / name
+        package.mkdir(parents=True)
+        tail = f'name="{name}"\nversion="1.0.0"\n'.encode()
+        body = b"#" + b"x" * (metadata_bytes - len(tail) - 2) + b"\n" + tail
+        assert len(body) == metadata_bytes
+        (package / "qq.toml").write_bytes(body)
+        (package / "lib.qq").write_text("value() uint: 1\n")
+        index = f'[[version]]\nnum="1.0.0"\nsource="dir:dist/{name}"\ndeps=[]\n'
+        (registry / "index" / f"{name}.toml").write_text(index)
+    (manifest_app / "qq.toml").write_text("\n".join(manifest) + "\n")
+    manifest_env = dict(env, QQ_REGISTRY=registry.as_uri(), QQ_CACHE=str(work / "manifest_cache"))
+    limited = subprocess.run([qq, "sync", "--json"], cwd=manifest_app, env=manifest_env,
+                             capture_output=True, text=True, timeout=30)
+    assert limited.returncode == 1 and not limited.stderr, limited
+    assert json.loads(limited.stdout) == dict(ok=False, err="resolve_limit_metadata_bytes"), limited.stdout
+
+    # The aggregate allowance must not widen the existing per-file limit.
+    name = names[0]
+    tail = f'name="{name}"\nversion="1.0.0"\n'.encode()
+    body = b"#" + b"x" * (metadata_bytes + 1 - len(tail) - 2) + b"\n" + tail
+    assert len(body) == metadata_bytes + 1
+    (registry / "dist" / name / "qq.toml").write_bytes(body)
+    (manifest_app / "qq.toml").write_text(f'name="single_manifest"\n[deps]\n{name}="1.0.0"\n')
+    single_env = dict(manifest_env, QQ_CACHE=str(work / "single_manifest_cache"))
+    limited = subprocess.run([qq, "sync", "--json"], cwd=manifest_app, env=single_env,
+                             capture_output=True, text=True, timeout=30)
+    assert limited.returncode == 1 and not limited.stderr, limited
+    assert json.loads(limited.stdout) == dict(ok=False, err="resolve_limit_metadata"), limited.stdout
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     with tempfile.TemporaryDirectory() as temporary:
         check(parser.parse_args().qq.resolve(), Path(temporary))
-    print("local package paths preserve identity, pins and drift checks")
+    print("local package paths and resolver byte limits pass")

@@ -1,0 +1,193 @@
+/// Pre-prologue shrink-wrapping of leading trap-free early-return guards for direct AArch64.
+
+import a64_gen.*; import ast.*; import tys.*
+
+_pre_uoff(sm *Sema, ty, off uint) bool { sz = sm.ty_size(ty); (sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= sz * 4095 && (off & (sz - 1)) == 0 }
+
+_pre_unwrap(sm *Sema, eid uint) uint:
+ cur = eid
+ while sm.ctx.exprs[cur].kind == EK_TRUST && sm.ctx.exprs[cur].b == 1:
+  st = sm.ctx.stmts[sm.ctx.ids[sm.ctx.exprs[cur].a]]
+  if st.kind == SK_EXPR { cur = st.a } else { break }
+ cur
+
+_pre_bind_idx(blid *uint[2], nb, lid uint) uint { for i..nb { if (*blid)[i] == lid: return i }; NO }
+
+_pre_val_ok(sm *Sema, f FnInfo, id uint, blid *uint[2], nb, d uint) bool:
+ if d > 3 || id == NO: return false
+ eid = _pre_unwrap(sm, id); ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty; k = ex.kind
+ if !is_scalar(sm, et) || sm.is_float(et): return false
+ if k == EK_INT || k == EK_CHAR || k == EK_BOOL: return true
+ if k == EK_IDENT:
+  rk = ei.rk
+  if (rk == RK_CONST && ei.r2 == 0) || (rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged): return true
+  if rk == RK_SELF: return f.recv != NO
+  if rk == RK_SELF_FIELD: return f.recv != NO && _pre_uoff(sm, et, sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off)
+  if rk == RK_LOCAL: return (ei.r1 < f.par_n && is_scalar(sm, sm.fparams[f.par_s + ei.r1].ty)) || _pre_bind_idx(blid, nb, ei.r1) != NO
+  return false
+ if k == EK_CAST: return !sm.is_float(sm.einfo[ex.b].ty) && _pre_val_ok(sm, f, ex.b, blid, nb, d)
+ if k == EK_UNARY: return (ex.a == UO_NOT || ex.a == UO_BNOT || ex.a == UO_NEG) && _pre_val_ok(sm, f, ex.b, blid, nb, d)
+ if k == EK_FIELD:
+  if ei.rk == RK_SLICE_LEN && ei.r1 != NO: return true
+  if (ei.rk == RK_SLICE_LEN && ei.r1 == NO) || (ei.rk == RK_SLICE_PTR && ei.r1 == 0):
+   ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+   if ae.kind == EK_IDENT && aei.rk == RK_SELF_FIELD && f.recv != NO: return sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + 8 <= 32760
+   if ae.kind == EK_IDENT && aei.rk == RK_LOCAL && aei.r1 < f.par_n && sm.tys[aei.ty].kind != K_PTR: return true
+   if ae.kind == EK_FIELD && aei.rk == RK_FIELD && aei.r3 != 0: return sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + 8 <= 32760 && _pre_val_ok(sm, f, ae.a, blid, nb, d)
+   return false
+  if ei.rk == RK_FIELD:
+   fc = a64_opt4.fold_field(sm, eid)
+   if fc.kind == 1 && f.recv != NO: return _pre_uoff(sm, et, fc.off)
+   if fc.kind == 3: return _pre_uoff(sm, et, fc.off) && _pre_val_ok(sm, f, fc.base, blid, nb, d)
+   off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
+   if !_pre_uoff(sm, et, off): return false
+   if ei.r3 == 0:
+    ae = sm.ctx.exprs[ex.a]
+    if ae.kind == EK_INDEX && !ae.flag { bt = sm.einfo[ae.a].ty; if sm.tys[bt].kind == K_PTR && sm.vec_buf_elem(bt) == NO && sm.einfo[ae.b].ty == T_U64: return _pre_val_ok(sm, f, ae.a, blid, nb, d + 1) && _pre_val_ok(sm, f, ae.b, blid, nb, d + 1) }
+  return false
+ if k == EK_BINARY:
+  op = ex.a; ct = sm.tys[et]
+  if ct.kind != K_INT || ct.a != 64: return false
+  if op == BO_SHL || op == BO_SHR: return a64_reg.small_imm(sm, ex.c) < 64 && _pre_val_ok(sm, f, ex.b, blid, nb, d + 1)
+  if op == BO_ADD || op == BO_SUB || op == BO_AND || op == BO_OR || op == BO_XOR: return _pre_val_ok(sm, f, ex.b, blid, nb, d + 1) && _pre_val_ok(sm, f, ex.c, blid, nb, d + 1)
+ false
+
+_pre_cond_ok(sm *Sema, f FnInfo, id uint, blid *uint[2], nb, d uint) bool:
+ if d > 4 || id == NO: return false
+ eid = _pre_unwrap(sm, id); ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_UNARY && ex.a == UO_NOT && sm.einfo[ex.b].ty == T_BOOL: return _pre_cond_ok(sm, f, ex.b, blid, nb, d + 1)
+ if k == EK_BINARY && (ex.a == BO_LAND || ex.a == BO_LOR): return _pre_cond_ok(sm, f, ex.b, blid, nb, d + 1) && _pre_cond_ok(sm, f, ex.c, blid, nb, d + 1)
+ if k == EK_BINARY && is_cmp(ex.a):
+  lt = sm.einfo[ex.b].ty; rt = sm.einfo[ex.c].ty
+  if sm.is_str_like(lt) || sm.is_str_like(rt) || sm.is_float(lt) || sm.is_float(rt): return false
+  return _pre_val_ok(sm, f, ex.b, blid, nb, 0) && _pre_val_ok(sm, f, ex.c, blid, nb, 0)
+ _pre_val_ok(sm, f, eid, blid, nb, 0)
+
+_pre_ret_ok(g *AGen, f FnInfo, ret_eid uint) bool:
+ sm = g.sm
+ if f.ret == T_VOID: return ret_eid == NO
+ if ret_eid == NO: return false
+ ex = sm.ctx.exprs[ret_eid]; ei = sm.einfo[ret_eid]
+ if is_ropt(g, f.ret): return ex.kind == EK_NONE
+ if !is_scalar(sm, f.ret) || sm.is_float(f.ret): return false
+ if a64_opt.const_u64(sm, ret_eid).ok: return true
+ if ei.rk == RK_ENUM_VAL && !sm.enums[ei.r1].is_tagged: return true
+ ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 < f.par_n && ei.ty == f.ret
+
+_pre_ld_uoff(g *AGen, rd, rn, off, ty uint) uses alloc:
+ sz = g.sm.ty_size(ty); g.a.ldr_uoff(rd, rn, sz, off)
+ if g.sm.is_signed(ty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
+
+_pre_eval(g *AGen, f FnInfo, id uint, blid *uint[2], nb, rd uint) uint uses alloc:
+ sm = g.sm; eid = _pre_unwrap(sm, id); ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; et = ei.ty; k = ex.kind
+ bs = if f.recv != NO: 1 else: 0
+ if k == EK_INT || k == EK_CHAR || (k == EK_IDENT && ei.rk == RK_CONST):
+  c = a64_opt.const_u64(sm, eid); g.a.mov_imm64(rd, c.v); return rd
+ if k == EK_BOOL { g.a.movz(rd, if ex.flag: 1 else: 0, 0); return rd }
+ if k == EK_IDENT:
+  if ei.rk == RK_ENUM_VAL { g.a.mov_imm64(rd, ei.r2); return rd }
+  if ei.rk == RK_SELF: return 0
+  if ei.rk == RK_SELF_FIELD { _pre_ld_uoff(g, rd, 0, sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off, et); return rd }
+  if ei.rk == RK_LOCAL:
+   if ei.r1 < f.par_n: return bs + ei.r1
+   return 9 + _pre_bind_idx(blid, nb, ei.r1)
+ if k == EK_CAST:
+  r = _pre_eval(g, f, ex.b, blid, nb, rd)
+  if a64_reg.is_noop_cast(sm, sm.einfo[ex.b].ty, et): return r
+  mov_norm(g, rd, r, et); return rd
+ if k == EK_UNARY:
+  r = _pre_eval(g, f, ex.b, blid, nb, rd)
+  if ex.a == UO_NOT { g.a.cmp_imm(r, 0); g.a.cset(rd, a64_asm.CC_EQ) }
+  elif ex.a == UO_BNOT { g.a.mvn(rd, r); norm_reg(g, rd, et) }
+  else { g.a.neg(rd, r); norm_reg(g, rd, et) }
+  return rd
+ if k == EK_FIELD:
+  if ei.rk == RK_SLICE_LEN && ei.r1 != NO { g.a.mov_imm64(rd, ei.r1); return rd }
+  if (ei.rk == RK_SLICE_LEN && ei.r1 == NO) || (ei.rk == RK_SLICE_PTR && ei.r1 == 0):
+   fo = if ei.rk == RK_SLICE_LEN: 8 else: 0
+   ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+   if ae.kind == EK_IDENT && aei.rk == RK_SELF_FIELD { g.a.ldr_uoff(rd, 0, 8, sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + fo); return rd }
+   if ae.kind == EK_IDENT && aei.rk == RK_LOCAL { g.a.ldr_uoff(rd, bs + aei.r1, 8, fo); return rd }
+   br = _pre_eval(g, f, ae.a, blid, nb, rd)
+   g.a.ldr_uoff(rd, br, 8, sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + fo); return rd
+  fc = a64_opt4.fold_field(sm, eid)
+  if fc.kind == 1 { _pre_ld_uoff(g, rd, 0, fc.off, et); return rd }
+  if fc.kind == 3 { br = _pre_eval(g, f, fc.base, blid, nb, rd); _pre_ld_uoff(g, rd, br, fc.off, et); return rd }
+  off = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off; ae = sm.ctx.exprs[ex.a]
+  br = _pre_eval(g, f, ae.a, blid, nb, rd); ir = _pre_eval(g, f, ae.b, blid, nb, rd + 1)
+  a64_chk.emit_scale_add(&g.a, rd, br, ir, 16, sm.ty_size(sm.einfo[ex.a].ty))
+  _pre_ld_uoff(g, rd, rd, off, et); return rd
+ op = ex.a; ra = _pre_eval(g, f, ex.b, blid, nb, rd)
+ if op == BO_SHL || op == BO_SHR:
+  imm = a64_reg.small_imm(sm, ex.c)
+  if op == BO_SHL: g.a.lsl_imm(rd, ra, imm) elif sm.tys[et].flag: g.a.asr_imm(rd, ra, imm) else: g.a.lsr_imm(rd, ra, imm)
+  return rd
+ imm = a64_reg.small_imm(sm, ex.c)
+ if (op == BO_ADD || op == BO_SUB) && imm <= 0xfff { if op == BO_ADD: g.a.add_imm(rd, ra, imm) else: g.a.sub_imm(rd, ra, imm); return rd }
+ rb = _pre_eval(g, f, ex.c, blid, nb, rd + 1)
+ enc = if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 else: 0xca000000
+ g.a.rrr(enc, rd, ra, rb); rd
+
+_pre_br(g *AGen, f FnInfo, id uint, blid *uint[2], nb uint, on_true bool) uses alloc mem:
+ sm = g.sm; eid = _pre_unwrap(sm, id); ex = sm.ctx.exprs[eid]; k = ex.kind
+ if k == EK_UNARY && ex.a == UO_NOT && sm.einfo[ex.b].ty == T_BOOL { _pre_br(g, f, ex.b, blid, nb, !on_true); return }
+ if k == EK_BINARY && (ex.a == BO_LAND || ex.a == BO_LOR):
+  is_and = ex.a == BO_LAND
+  if is_and != on_true { _pre_br(g, f, ex.b, blid, nb, on_true); _pre_br(g, f, ex.c, blid, nb, on_true); return }
+  sk = g.brs.len; _pre_br(g, f, ex.b, blid, nb, !on_true); mid = g.brs.len; _pre_br(g, f, ex.c, blid, nb, on_true)
+  here = g.a.words.len; for i in sk..mid: a64_opt.patch_br_word(&g.a, g.brs[i], here)
+  drop = mid - sk; if drop > 0 { for i in mid..g.brs.len { g.brs[i - drop] = g.brs[i] }; g.brs.len -= drop }
+  return
+ if k == EK_BINARY && is_cmp(ex.a):
+  cty = sm.unify(sm.einfo[ex.b].ty, sm.einfo[ex.c].ty); sg = sm.tys[cty].kind == K_INT && sm.tys[cty].flag
+  cc = a64_opt.int_cc(ex.a, sg); if !on_true: cc ^= 1
+  ra = _pre_eval(g, f, ex.b, blid, nb, 11)
+  imm = a64_reg.small_imm(sm, ex.c)
+  if imm == 0 && (ex.a == BO_EQ || ex.a == BO_NE || (!sg && (ex.a == BO_GT || ex.a == BO_LE))):
+   eo = if ex.a == BO_EQ || ex.a == BO_LE: BO_EQ else: BO_NE
+   g.brs.push((g.a.reserve() << 10) | ((if (eo == BO_EQ) == on_true: 16 else: 17) << 5) | ra); return
+  if imm <= 0xfff { g.a.cmp_imm(ra, imm); g.brs.push((g.a.reserve() << 10) | (cc << 5)); return }
+  rb = _pre_eval(g, f, ex.c, blid, nb, 12)
+  g.a.cmp(ra, rb); g.brs.push((g.a.reserve() << 10) | (cc << 5)); return
+ r = _pre_eval(g, f, eid, blid, nb, 11)
+ g.brs.push((g.a.reserve() << 10) | ((if on_true: 17 else: 16) << 5) | r)
+
+/// Emits pre-prologue shrink-wrapped fast-exit guards for non-frameless functions and returns # of leading stmts to skip in slow path.
+pkg try_emit_pre_guards(g *AGen, fid uint) uint uses alloc mem:
+ sm = g.sm; f = sm.fns[fid]
+ if f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || f.body_n == 0 || g.tco_pos != NO { return 0 }; if fn_has_sret(sm, f.ret, false): return a64_chk.try_sret_opt_guard(g, fid)
+ nslots = (if f.recv != NO: 1 else: 0) + f.par_n
+ if nslots > 8: return 0
+ blid uint[2]; beid uint[2]; nb = 0
+ if f.body_n == 1:
+  if f.ret == T_VOID { st0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; if st0.kind == SK_IF { d0 = sm.ctx.ifs[st0.a]; if !d0.has_bind && d0.el_n == 0 && d0.eb_n == 0 && _pre_cond_ok(sm, f, d0.cond, &blid, 0, 0) { b0 = g.brs.len; _pre_br(g, f, d0.cond, &blid, 0, true); g.a.ret(); a64_opt.patch_br_list_here(g, b0) } } }
+  return 0
+ gcond uint[3]; gret uint[3]; ginv bool[3]; ng = 0
+ scan_i = 0; pure_guards = true
+ while scan_i < f.body_n - 1 && ng < 3:
+  sid = sm.ctx.ids[f.body_s + scan_i]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+  if st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: break
+   ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+   if ts.kind != SK_RETURN || !_pre_ret_ok(g, f, ts.a) || !_pre_cond_ok(sm, f, d.cond, &blid, nb, 0): break
+   gcond[ng] = d.cond; gret[ng] = ts.a; ginv[ng] = false; ng++; scan_i++
+  elif st.kind == SK_GUARD && st.b == GK_RETURN:
+   if !_pre_ret_ok(g, f, st.c) || !_pre_cond_ok(sm, f, st.a, &blid, nb, 0): break
+   gcond[ng] = st.a; gret[ng] = st.c; ginv[ng] = true; ng++; scan_i++
+  elif ng == 0 && nb < 2 && ((st.kind == SK_ASSIGN && si.is_new) || (st.kind == SK_DECL && st.b != NO)):
+   rhs = if st.kind == SK_ASSIGN: st.c else: st.b
+   if !is_scalar(sm, si.var_ty) || sm.is_float(si.var_ty) || sm.einfo[rhs].ty != si.var_ty || !_pre_val_ok(sm, f, rhs, &blid, nb, 0): break
+   blid[nb] = si.var_id; beid[nb] = rhs; nb++; pure_guards = false; scan_i++
+  else: break
+ if ng == 0: return 0
+ for bi..nb { r = _pre_eval(g, f, beid[bi], &blid, bi, 9 + bi); if r != 9 + bi: g.a.mov_reg(9 + bi, r) }
+ bs = if f.recv != NO: 1 else: 0
+ for gi..ng:
+  b0 = g.brs.len; _pre_br(g, f, gcond[gi], &blid, nb, ginv[gi])
+  re = gret[gi]
+  if f.ret == T_VOID: g.a.ret()
+  elif is_ropt(g, f.ret) { g.a.movz(0, 0, 0); g.a.movz(1, 0, 0); g.a.ret() }
+  else { c = a64_opt.const_u64(sm, re); if c.ok { g.a.mov_imm64(0, a64_chk.norm_const(c.v, sm.tys[f.ret])) } elif sm.einfo[re].rk == RK_ENUM_VAL { g.a.mov_imm64(0, sm.einfo[re].r2) } else { g.a.mov_reg(0, bs + sm.einfo[re].r1) }; g.a.ret() }
+  a64_opt.patch_br_list_here(g, b0)
+ (nb << 8) | ng

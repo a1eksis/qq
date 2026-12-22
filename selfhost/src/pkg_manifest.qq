@@ -43,7 +43,7 @@ normalize_source(sp *Pool, src str) str uses alloc mem:
    return join3(sp, "registry:", b, rest[h..])
  sp.dup(src)
 
-read_text(sp *Pool, path str, err *str) str uses io alloc mem:
+read_text(sp *Pool, path str, err *str, max_bytes uint=MAX_METADATA_BYTES) str uses io alloc mem:
  if !pkg_cache.require_real_file(sp, path, err): return ""
  f = fs.open(path) !_:
   *err = join2(sp, "read:", path)
@@ -51,15 +51,17 @@ read_text(sp *Pool, path str, err *str) str uses io alloc mem:
  sz = f.size() !_:
   *err = join2(sp, "read:", path)
   return ""
- if sz > MAX_METADATA_BYTES { *err = "resolve_limit_metadata"; return "" }
+ limit = if max_bytes > MAX_METADATA_BYTES: MAX_METADATA_BYTES else: max_bytes
+ big_err = if limit < MAX_METADATA_BYTES: "resolve_limit_metadata_bytes" else: "resolve_limit_metadata"
+ if sz > limit { *err = big_err; return "" }
  out = str.buf_with_cap(sz + 1)
  tmp byte[16384]
  while true:
   n = f.read(tmp[..]) !_:
    out.close(); *err = join2(sp, "read:", path); return ""
   if n == 0: break
-  if n > MAX_METADATA_BYTES - out.len:
-   out.close(); *err = "resolve_limit_metadata"; return ""
+  if n > limit - out.len:
+   out.close(); *err = big_err; return ""
   out.push(tmp[..n] as str)
  sp.take(&out)
 
@@ -218,12 +220,14 @@ next_toml_line(text str, pos *uint) str:
   if ln.len > 0 { *pos = i; return ln }
  *pos = i; ""
 
-read_meta(sp *Pool, dir str, err *str) PkgMeta uses io alloc mem:
+read_meta(sp *Pool, dir str, err *str, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none) PkgMeta uses io alloc mem:
  m = PkgMeta{}
+ if used=retained: *used=0
  p = pkg_cache.join_raw(sp, dir, "qq.toml")
  if fs.path_kind(p) == fs.PK_MISSING: return m
- text = read_text(sp, p, err)
+ text = read_text(sp, p, err, max_bytes)
  if (*err).len > 0: return m
+ if used=retained: *used=text.len
  i = 0
  while true:
   ln = next_toml_line(text, &i)
@@ -281,11 +285,13 @@ _parse_dep_val(sp *Pool, name str, raw str) Dep uses alloc:
 
 sort_deps(v *Vec<Dep>): v.sort_by(|a, b| str.cmp(a.name, b.name))
 
-read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none) bool uses io alloc mem:
+read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes uint=MAX_METADATA_BYTES, retained ?*uint=none) bool uses io alloc mem:
+ if used=retained: *used=0
  p = pkg_cache.join_raw(sp, dir, "qq.toml")
  if fs.path_kind(p) == fs.PK_MISSING: return true
- text = read_text(sp, p, err)
+ text = read_text(sp, p, err, max_bytes)
  if (*err).len > 0: return false
+ if used=retained: *used=text.len
  if dest=raw: *dest=text
  parse_deps_str(sp, text, out, err)
 

@@ -2,7 +2,7 @@
 import ast.*; import tys.*; import verify_smt.*; import verify_rel.*
 import verify_fields: is_sl_ty
 import bk_util: is_scalar
-import verify: Ver, ver_eval, ver_trunc, ver_pure, ver_rec, ver_refine, ver_env_new, ver_env_put, ver_mut_blk, ver_cmp_sg, ver_cmp_ev
+import verify: Ver, ver_eval, ver_trunc, ver_pure, ver_rec, ver_refine, ver_env_new, ver_env_put, ver_mut_ex, ver_mut_blk, ver_cmp_sg, ver_cmp_ev
 import verify_ip: IpRet, IP_TOP, IP_CYCLE, IP_HAS_RET, IP_RET_SL, MAX_RET_RELS
 
 /// Per-function contract elision bitmasks (bit `i` set => clause `i` statically proved & trap-free pure).
@@ -26,14 +26,14 @@ pkg has_any_con(sm *Sema, live *Vec<bool>) bool:
  false
 
 struct ConState:
- req_seen, req_bad, ens_seen, ens_bad, ens_rdis, imm_val, imm_len Vec<uint>
+ req_seen, req_bad, ens_seen, ens_bad, imm_val, imm_len Vec<uint>
  has_req_edge, ens_checked, imm_done Vec<bool>
 
 pkg con_new() ConState uses alloc: ConState{}
 
 pkg con_init(c *ConState, nf uint) uses alloc:
  c.req_seen.grow_fill(nf, 0); c.req_bad.grow_fill(nf, 0)
- c.ens_seen.grow_fill(nf, 0); c.ens_bad.grow_fill(nf, 0); c.ens_rdis.grow_fill(nf, 0)
+ c.ens_seen.grow_fill(nf, 0); c.ens_bad.grow_fill(nf, 0)
  c.imm_val.grow_fill(nf, 0); c.imm_len.grow_fill(nf, 0)
  c.has_req_edge.grow_fill(nf, false); c.ens_checked.grow_fill(nf, false); c.imm_done.grow_fill(nf, false)
 
@@ -245,15 +245,32 @@ pkg con_req_is_proved(v *Ver, fid, qi uint) bool:
 
 pkg con_begin_fn_ens(v *Ver, fid uint):
  if v.ip.scc_only_self || v.ip.scc_verify || fid >= v.con.ens_seen.len: return
- if v.ip.active_pass >= 2:
+ if v.ip.active_pass >= 1:
   v.con.ens_seen[fid] = 0; v.con.ens_bad[fid] = 0; v.con.ens_checked[fid] = true
 
-pkg con_record_ens(v *Ver, fid, ei, raw_st, eff_st uint):
+pkg con_record_ens(v *Ver, fid, ei, eff_st uint):
  if v.peek || v.in_ind || fid >= v.con.ens_seen.len || ei >= 64: return
  bit = 1 << ei
  v.con.ens_seen[fid] |= bit
  if eff_st != ST_PROVED: v.con.ens_bad[fid] |= bit
- if raw_st == ST_DISPROVED: v.con.ens_rdis[fid] |= bit
+
+/// Invalidates `ens` of `fid` and all callee `req`/`IpEntry` summaries reachable from `fid` when an unproved loop invariant fails.
+pkg con_invalidate_inv(v *Ver, fid uint):
+ if fid < v.con.ens_bad.len: v.con.ens_bad[fid] = ~0
+ if fid >= v.ip.cg_head.len: return
+ ei = v.ip.cg_head[fid]
+ while ei != NO:
+  callee = v.ip.cg_to[ei]
+  if callee < v.ip.flags.len: v.ip.flags[callee] |= IP_TOP
+  if callee < v.con.req_bad.len: v.con.req_bad[callee] = ~0
+  ei = v.ip.cg_next[ei]
+
+/// True iff every `ens` clause of `fid` is trap-free pure (cannot mutate `ret`, params, or memory).
+pkg con_ens_all_pure(v *Ver, fid uint) bool:
+ f = v.sm.fns[fid]
+ for ei..f.ens_n:
+  if !is_trapfree_pure(v.ctx, v.sm, v.ctx.ids[f.ens_s + ei]): return false
+ true
 
 /// True iff clause `ei` of `fid`'s `ens` is statically proved on EVERY reachable return path.
 pkg con_ens_is_proved(v *Ver, fid, ei uint) bool:
@@ -266,7 +283,11 @@ _compute_imm(v *Ver, fid uint) uses alloc:
  v.con.imm_done[fid] = true
  f = v.sm.fns[fid]; rm = umin(f.par_n, 12)
  w = Walk{want_mut=true}; ver_mut_blk(v, f.body_s, f.body_n, &w)
+ for qi..f.req_n: ver_mut_ex(v, v.ctx.ids[f.req_s + qi], &w)
+ for ei..f.ens_n: ver_mut_ex(v, v.ctx.ids[f.ens_s + ei], &w)
  sc = Walk{}; sc.collect_fs = false
+ for qi..f.req_n: walk_ex(v.ctx, v.sm, &v.fn_pure, v.ctx.ids[f.req_s + qi], &sc, false, &v.fslots, umin(f.nlocals, MAX_LOC))
+ for ei..f.ens_n: walk_ex(v.ctx, v.sm, &v.fn_pure, v.ctx.ids[f.ens_s + ei], &sc, false, &v.fslots, umin(f.nlocals, MAX_LOC))
  walk_blk(v.ctx, v.sm, &v.fn_pure, f.body_s, f.body_n, &sc, false, &v.fslots, umin(f.nlocals, MAX_LOC))
  am = sc.addr
  iv = 0; il = 0
@@ -292,10 +313,10 @@ _extract_pair(env *Env, rt *IpRet, tsl, psl, pidx uint, sg bool):
  if env_check_only(env, psl, lt, tsl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=pidx op=lt b=IP_RET_SL})
  elif env_check_only(env, psl, le, tsl) == CM_TRUE: _ret_push_uniq(rt, Rel{a=pidx op=le b=IP_RET_SL})
 
-/// Merges sound `ens` postconditions of `fid` into its `IpRet` summary (only for pure, non-disproved clauses & immutable params).
+/// Merges statically-proved pure `ens` postconditions of `fid` into its `IpRet` summary (immutable params only).
 pkg con_extract_ens_ret(v *Ver, fid uint) uses alloc:
  f = v.sm.fns[fid]
- if f.ens_n == 0 || f.ret_lid == NO || f.ret_lid >= MAX_LOC: return
+ if f.ens_n == 0 || f.ret_lid == NO || f.ret_lid >= MAX_LOC || !con_ens_all_pure(v, fid): return
  ri = v.ip.ret_idx[fid]; if ri == NO: return
  is_sc = v.sm.is_int(f.ret) || f.ret == T_BOOL; is_sl = is_sl_ty(v.sm, f.ret)
  if !is_sc && !is_sl: return
@@ -307,9 +328,8 @@ pkg con_extract_ens_ret(v *Ver, fid uint) uses alloc:
  env.vals[f.ret_lid] = v_for_ty(v.sm, f.ret)
  any_ref = false
  for ei..f.ens_n:
-  if ei < 64 && (v.con.ens_rdis[fid] & (1 << ei)) != 0: continue
+  if !con_ens_is_proved(v, fid, ei): continue
   ee = v.ctx.ids[f.ens_s + ei]
-  if !is_trapfree_pure(v.ctx, v.sm, ee): continue
   ver_refine(v, &env, ee, true); any_ref = true
  if !any_ref || env.dead { ver_env_put(v, env); v.has_sl = o_sl; return }
  rt = v.ip.rets[ri]

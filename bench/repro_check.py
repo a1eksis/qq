@@ -333,12 +333,12 @@ def main(argv: list[str]) -> int:
                     file_result(f"{label}:diff", fa.result(), pa, fd.result(), pd),
                 ])
 
-            # Pre-launch the slowest independent tasks (selfhost wasm32 + consec-1s sleep) at t=0.
+            # Pre-launch the slowest independent tasks (selfhost builds + consec-1s sleep) at t=0.
             do_selfhost = args.include_selfhost or (not args.skip_selfhost)
             selfhost_resolvers: list[Callable[[], list[Row]]] = []
             if do_selfhost and os.path.isfile(SELFHOST_MAIN):
                 sh_map: dict[str, Callable[[], list[Row]]] = {}
-                for t in ("wasm32", "c11", "aarch64"):
+                for t in ("wasm32", "aarch64", "c11"):
                     pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
                     sh_map[t] = submit_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
                                              [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb)
@@ -354,17 +354,24 @@ def main(argv: list[str]) -> int:
             )
 
             def _run_consec() -> list[Row]:
+                first_futs = {}
                 for lbl, flags in consec_targets:
                     p = f"{oa}/con_{lbl}"
-                    run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+                    first_futs[lbl] = (p, pool.submit(run, [qq, "build", *flags, "hello.qq", "-o", p], da, ea))
+                for lbl, (p, fut) in first_futs.items():
+                    fut.result()
                     if os.path.isfile(p):
                         os.link(p, f"{p}.ref")  # Keep the old inode to catch in-place writes.
                 time.sleep(1.05)
-                out_rows: list[Row] = []
+                second_futs = {}
                 for lbl, flags in consec_targets:
                     p = f"{oa}/con_{lbl}"
+                    second_futs[lbl] = (p, pool.submit(run, [qq, "build", *flags, "hello.qq", "-o", p], da, ea))
+                out_rows: list[Row] = []
+                for lbl, _ in consec_targets:
+                    p, fut = second_futs[lbl]
                     ref = f"{p}.ref"
-                    r = run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+                    r = fut.result()
                     if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
                         out_rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", f"rc={r.returncode}"))
                     elif os.path.samefile(p, ref):
@@ -379,6 +386,32 @@ def main(argv: list[str]) -> int:
             f_consec = pool.submit(_run_consec)
 
             # 1. All 7 direct targets (hello/bare), same & diff basename
+            # Schedule native clang builds early (before small direct builds) so clang links overlap with selfhost.
+            native_resolvers: list[Callable[[], list[Row]]] = []
+            for lbl, flags in (
+                ("c11", ("-t", "c11")),
+                ("native-O0", ("-t", "native", "-O0")),
+                ("native-O2", ("-t", "native", "-O2")),
+                ("native-O3", ("-t", "native", "-O3", "--release")),
+            ):
+                _, _, res_fn = submit_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
+                native_resolvers.append(res_fn)
+
+            stage0_resolvers: list[Callable[[], list[Row]]] = []
+            if args.skip_stage0:
+                stage0_resolvers.append(lambda: [Row("stage0:*", "SKIP", "—", "—", "--skip-stage0")])
+            elif is_exec(stage0):
+                stage0_resolvers.append(submit_stdout("tool:version", [qq, "--version"], [stage0, "-V"], da, db, ea, eb))
+                for lbl, flags in (
+                    ("c11", ("-t", "c11")),
+                    ("native-O0", ("-t", "native", "-O0")),
+                    ("native-O3", ("-t", "native", "-O3", "--release")),
+                ):
+                    _, _, res_fn = submit_basenames(f"stage0:{lbl}", f"s0_{lbl}", [stage0, "build", *flags, "hello.qq"])
+                    stage0_resolvers.append(res_fn)
+            else:
+                stage0_resolvers.append(lambda: [Row("stage0:*", "FAIL" if args.strict else "SKIP", "—", "—", f"missing {stage0}")])
+
             pe_fut = None
             pe_path = f"{oa}/d_x86_64-windows_alpha"
             for t in DIRECT_TARGETS:
@@ -408,14 +441,7 @@ def main(argv: list[str]) -> int:
                                               [qq, "build", "-t", t, "rich.qq", "-o", pb], pb, da, db, ea, eb))
 
             # 2. c11 & native (-O0, -O2, -O3 --release) on bin/qq
-            for lbl, flags in (
-                ("c11", ("-t", "c11")),
-                ("native-O0", ("-t", "native", "-O0")),
-                ("native-O2", ("-t", "native", "-O2")),
-                ("native-O3", ("-t", "native", "-O3", "--release")),
-            ):
-                _, _, res_fn = submit_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
-                resolvers.append(res_fn)
+            resolvers.extend(native_resolvers)
 
             resolvers.append(submit_files(
                 "hello.qq:c11:abs-path",
@@ -438,19 +464,7 @@ def main(argv: list[str]) -> int:
                 add_skip(f"qq-vs-{DIRECT_TAG}:*", f"missing {qq_direct}")
 
             # 5. Stage 0 qqc (c11, native-O0, native-O3)
-            if args.skip_stage0:
-                add_row(Row("stage0:*", "SKIP", "—", "—", "--skip-stage0"))
-            elif is_exec(stage0):
-                resolvers.append(submit_stdout("tool:version", [qq, "--version"], [stage0, "-V"], da, db, ea, eb))
-                for lbl, flags in (
-                    ("c11", ("-t", "c11")),
-                    ("native-O0", ("-t", "native", "-O0")),
-                    ("native-O3", ("-t", "native", "-O3", "--release")),
-                ):
-                    _, _, res_fn = submit_basenames(f"stage0:{lbl}", f"s0_{lbl}", [stage0, "build", *flags, "hello.qq"])
-                    resolvers.append(res_fn)
-            else:
-                add_skip("stage0:*", f"missing {stage0}")
+            resolvers.extend(stage0_resolvers)
 
             # 6. Selfhost self-compile (c11, aarch64, wasm32)
             if not do_selfhost:

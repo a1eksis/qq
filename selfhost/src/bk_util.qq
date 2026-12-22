@@ -378,3 +378,88 @@ pkg call_has_ctl(ctx *Ctx, cid uint) bool:
  for i..ex.ival:
   if expr_ctl_mask(ctx, ctx.cargs[ex.d + i].val) != 0: return true
  false
+
+pkg is_self_call(sm *Sema, eid, fid uint) bool:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_CALL: return false
+ ci = sm.einfo[ex.a]
+ ci.rk == RK_FN && ci.r1 == fid
+
+pkg tco_expr_kind(sm *Sema, eid, fid uint) uint:
+ if is_self_call(sm, eid, fid): return 1
+ ex = sm.ctx.exprs[eid]
+ if ex.kind == EK_BINARY && ex.a == BO_ADD && is_self_call(sm, ex.c, fid) && !call_has_ctl(sm.ctx, ex.c): return 2
+ 0
+
+/// Bitmask for TCO scan: bit 0 = direct tail call, bit 1 = additive tail call, bit 2 = has defer/use.
+pkg scan_tco(sm *Sema, s, n, fid uint) uint:
+ m = 0
+ for i..n:
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]; k = st.kind
+  if k == SK_USE || k == SK_DEFER: m |= 4
+  elif k == SK_TRUST: m |= scan_tco(sm, st.a, st.b, fid)
+  elif k == SK_RETURN && st.a != NO: m |= tco_expr_kind(sm, st.a, fid)
+  elif k == SK_GUARD && st.b == GK_RETURN && st.c != NO: m |= tco_expr_kind(sm, st.c, fid)
+  elif k == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   m |= scan_tco(sm, d.th_s, d.th_n, fid) | scan_tco(sm, d.eb_s, d.eb_n, fid)
+   for j..d.el_n { el = sm.ctx.elifs[d.el_s + j]; m |= scan_tco(sm, el.b_s, el.b_n, fid) }
+  elif k == SK_WHILE: m |= scan_tco(sm, st.b, st.c, fid)
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER: m |= scan_tco(sm, st.c, st.d, fid)
+  elif k == SK_MATCH { for j..st.c { ar = sm.ctx.arms[st.b + j]; m |= scan_tco(sm, ar.b_s, ar.b_n, fid) } }
+ m
+
+pkg struct F64Ref: ok bool, plid, blid uint
+
+pkg parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
+ ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
+ ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
+ if is_local(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
+ ie = sm.ctx.exprs[ex.b]
+ if ie.kind == EK_BINARY && ie.a == BO_ADD:
+  be = if is_local(sm, ie.c, ilid): ie.b elif is_local(sm, ie.b, ilid): ie.c else: NO
+  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
+   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
+ F64Ref{}
+
+pkg not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
+
+pkg struct ByteRng: ok bool, lo, hi uint
+
+pkg const_byte(sm *Sema, eid uint) uint:
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_CHAR && ex.ival <= 255: return ex.ival
+ if ex.kind == EK_INT && ex.ival <= 255 && !sm.is_signed(ei.ty): return ex.ival
+ if ex.kind == EK_IDENT && ei.rk == RK_CONST && ei.r2 == 0 && ei.r1 <= 255 && !sm.is_signed(ei.ty): return ei.r1
+ if ex.kind == EK_CAST && sm.tys[ei.ty].kind == K_INT && !sm.tys[ei.ty].flag && sm.tys[ei.ty].a == 8:
+  return const_byte(sm, ex.b)
+ 0x1000
+
+pkg match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
+ ex = sm.ctx.exprs[cid]
+ if ex.kind == EK_CHAINED && ex.d == 2:
+  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
+  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
+  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
+  if !is_local(sm, v1, clid): return ByteRng{}
+  lo = const_byte(sm, v0); hi = const_byte(sm, v2)
+  if lo > 255 || hi > 255: return ByteRng{}
+  if op0 == BO_LT: lo++
+  if op1 == BO_LT { if hi == 0 { return ByteRng{} }; hi-- }
+  return if lo <= hi && hi <= 255: ByteRng{ok=true lo=lo hi=hi} else: ByteRng{}
+ if ex.kind == EK_BINARY && ex.a == BO_EQ:
+  kc = const_byte(sm, ex.c); kb = const_byte(sm, ex.b)
+  if kc <= 255 && is_local(sm, ex.b, clid): return ByteRng{ok=true lo=kc hi=kc}
+  if kb <= 255 && is_local(sm, ex.c, clid): return ByteRng{ok=true lo=kb hi=kb}
+ if ex.kind == EK_BINARY && ex.a == BO_LAND:
+  e0 = sm.ctx.exprs[ex.b]; e1 = sm.ctx.exprs[ex.c]
+  if e0.kind == EK_BINARY && e1.kind == EK_BINARY:
+   lo = 0x1000; hi = 0x1000
+   if (e0.a == BO_GE || e0.a == BO_GT) && is_local(sm, e0.b, clid) { lo = const_byte(sm, e0.c); if e0.a == BO_GT { lo++ } }
+   elif (e0.a == BO_LE || e0.a == BO_LT) && is_local(sm, e0.c, clid) { lo = const_byte(sm, e0.b); if e0.a == BO_LT { lo++ } }
+   if (e1.a == BO_LE || e1.a == BO_LT) && is_local(sm, e1.b, clid) { hi = const_byte(sm, e1.c); if e1.a == BO_LT { if hi == 0 { return ByteRng{} }; hi-- } }
+   elif (e1.a == BO_GE || e1.a == BO_GT) && is_local(sm, e1.c, clid) { hi = const_byte(sm, e1.b); if e1.a == BO_GT { if hi == 0 { return ByteRng{} }; hi-- } }
+   if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
+ ByteRng{}

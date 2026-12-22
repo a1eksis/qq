@@ -16,7 +16,8 @@ const _MAX_OUTPUT uint=16_777_216
 enum ErrorKind: none_,syntax,html_context,limit
 
 /// Structured diagnostic optionally populated when a template fails with `bad_tmpl`.
-struct Error: kind ErrorKind,line,col,offset uint,reason,snippet Buf
+/// `offset..end_offset` is a half-open UTF-8 byte span. Point diagnostics have equal offsets.
+struct Error: kind ErrorKind,line,col,offset,end_offset uint,reason,snippet Buf
 
 /// Creates an empty template diagnostic record.
 error_new() Error: Error{}
@@ -24,10 +25,10 @@ error_new() Error: Error{}
 Error.is_ok() bool: kind==ErrorKind.none_
 /// Returns the recorded diagnostic reason as a borrowed string.
 Error.reason_str() str: reason.as_str()
-/// Returns the recorded source snippet as a borrowed string.
+/// Returns the recorded source snippet as a borrowed string. Invalid compile expressions use the exact source range.
 Error.snippet_str() str: snippet.as_str()
 /// Resets all diagnostic fields.
-Error.clear() { kind=ErrorKind.none_; line=0; col=0; offset=0; reason.clear(); snippet.clear() }
+Error.clear() { kind=ErrorKind.none_; line=0; col=0; offset=0; end_offset=0; reason.clear(); snippet.clear() }
 
 /// HTML-escapes `&`, `<`, `>`, `"`, and `'` (`&#39;`) into `out` for XSS safety.
 escape_html_into(s str,out *Buf) uses alloc: template_html.escape_html_into(s,out)
@@ -122,10 +123,9 @@ _split_word(s str) (str,str):
  i=0; while i<s.len&&!str.is_space(s[i]): i++
  (s[..i],str.trim_left(s[i..]))
 
-_parse_expr(s,prefix str) (bool,str)!bad_tmpl:
+_parse_expr(s,prefix str) (bool,str):
  tagged=str.starts_with(s,prefix)&&(s.len==prefix.len||str.is_space(s[prefix.len]))
  k=if tagged: str.trim_left(s[prefix.len..]) else: s
- if !_valid_expr(k): fail bad_tmpl
  (tagged,k)
 
 _adv_loc(src str,pos,ln,col *uint,to uint):
@@ -135,8 +135,15 @@ _adv_loc(src str,pos,ln,col *uint,to uint):
 
 _set_syn(err ?*Error,src str,off,ln,col uint,msg str) uses alloc:
  if e=err:
-  e.clear(); e.kind=ErrorKind.syntax; e.offset=off; e.line=ln; e.col=col
+  e.clear(); e.kind=ErrorKind.syntax; e.offset=off; e.end_offset=off; e.line=ln; e.col=col
   e.reason.push(msg); template_html.snippet_at(src,off,&e.snippet)
+
+_set_syn_span(err ?*Error,src str,off,end uint,msg str) uses alloc:
+ if e=err:
+  e.clear(); e.kind=ErrorKind.syntax; e.offset=off; e.end_offset=end
+  pos=0; line=1; col=1; _adv_loc(src,&pos,&line,&col,off)
+  e.line=line; e.col=col; e.reason.push(msg)
+  if off<end: e.snippet.push(src[off..end])
 
 /// Pre-compiles template source `src` into bytecode, strictly validating all tags,
 /// expressions, block nesting (`<= 32`), and delimiters. Fills `err` on `bad_tmpl` when provided.
@@ -165,13 +172,19 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
    _set_syn(err,src,tag_off,tln,tcol,msg); fail bad_tmpl
   }
   raw_body=src[body_start..body_start+end_rel]; i=body_start+end_rel+2
-  if raw_body.len > 0&&raw_body[0]=='-' { _trim_prev_lit(&ops,&pool); raw_body=raw_body[1..] }
+  if raw_body.len > 0&&raw_body[0]=='-' { _trim_prev_lit(&ops,&pool); raw_body=raw_body[1..]; body_start++ }
   if raw_body.len > 0&&raw_body[raw_body.len - 1]=='-' { trim_next=true; raw_body=raw_body[..raw_body.len - 1] }
   if kind_ch=='#': continue
-  body=str.trim(raw_body)
+  body_lo=raw_body.len-str.trim_left(raw_body).len
+  body_off=body_start+body_lo
+  body=str.trim_right(raw_body[body_lo..])
   if body.len==0 { _set_syn(err,src,tag_off,tln,tcol,"empty template tag"); fail bad_tmpl }
   if kind_ch=='{':
-   raw,k=_parse_expr(body,"raw") !bad_tmpl { _set_syn(err,src,tag_off,tln,tcol,"invalid expression in '{{ ... }}' tag"); fail bad_tmpl }
+   raw,k=_parse_expr(body,"raw")
+   if !_valid_expr(k):
+    expr_off=body_off+body.len-k.len
+    _set_syn_span(err,src,expr_off,expr_off+k.len,"invalid expression in '{{ ... }}' tag")
+    fail bad_tmpl
    ko,kl=_intern(&pool,k)
    ops.push(_Op{kind=if raw: _OpKind.raw_var else: _OpKind.var_ a=ko b=kl line=tln col=tcol off=tag_off})
    continue
@@ -184,7 +197,11 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
    else:
     if sp==0||stack[sp - 1].is_for||stack[sp - 1].has_else { _set_syn(err,src,tag_off,tln,tcol,"unexpected '{% elif %}' outside open '{% if %}' block"); fail bad_tmpl }
     ops[stack[sp - 1].prev_br].jump=idx; stack[sp - 1].prev_br=idx
-   neg,k=_parse_expr(rest,"not") !bad_tmpl { _set_syn(err,src,tag_off,tln,tcol,"invalid condition in '{% if %}' or '{% elif %}' tag"); fail bad_tmpl }
+   neg,k=_parse_expr(rest,"not")
+   if !_valid_expr(k):
+    expr_off=body_off+body.len-k.len
+    _set_syn_span(err,src,expr_off,expr_off+k.len,"invalid condition in '{% if %}' or '{% elif %}' tag")
+    fail bad_tmpl
    ko,kl=_intern(&pool,k)
    ops.push(_Op{kind=if first: _OpKind.if_ else: _OpKind.elif_ a=ko b=kl c=neg as uint line=tln col=tcol off=tag_off})
   elif kw=="else":
@@ -197,7 +214,11 @@ compile(src str,err ?*Error = none) Template!bad_tmpl uses alloc:
    if sp>=_MAX_DEPTH { _set_syn(err,src,tag_off,tln,tcol,"template block nesting exceeds maximum depth (32)"); fail bad_tmpl }
    vname,r1=_split_word(rest); in_kw,lname=_split_word(r1)
    if vname=="loop" { _set_syn(err,src,tag_off,tln,tcol,"'loop' is reserved and cannot be used as a loop variable"); fail bad_tmpl }
-   if !_valid_ident(vname)||in_kw!="in"||!_valid_expr(lname) { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
+   if !_valid_ident(vname)||in_kw!="in" { _set_syn(err,src,tag_off,tln,tcol,"invalid '{% for %}' tag, expected '{% for name in list %}'"); fail bad_tmpl }
+   if !_valid_expr(lname):
+    expr_off=body_off+body.len-lname.len
+    _set_syn_span(err,src,expr_off,expr_off+lname.len,"invalid '{% for %}' tag, expected '{% for name in list %}'")
+    fail bad_tmpl
    vo,vl=_intern(&pool,vname); lo,ll=_intern(&pool,lname); idx=ops.len
    ops.push(_Op{kind=_OpKind.for_ a=vo b=vl c=lo d=ll line=tln col=tcol off=tag_off})
    stack[sp]=_Frame{is_for=true head_op=idx prev_br=idx}; sp++
@@ -282,7 +303,7 @@ _emit_html(r _Res,hc *template_html.HtmlCtx,out *Buf) bool uses alloc:
 
 _set_rt(err ?*Error,kind ErrorKind,op _Op,msg,expr str) uses alloc:
  if e=err:
-  e.clear(); e.kind=kind; e.line=op.line; e.col=op.col; e.offset=op.off
+  e.clear(); e.kind=kind; e.line=op.line; e.col=op.col; e.offset=op.off; e.end_offset=op.off
   if msg.len > 0: e.reason.push(msg)
   if expr.len > 0 { e.snippet.push("{{ "); e.snippet.push(expr); e.snippet.push(" }}") }
 

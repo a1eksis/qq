@@ -49,7 +49,7 @@ node bench/agent_cost/score.cjs --test
 node bench/agent_cost/score.cjs < .local/attempts.jsonl
 ```
 
-The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported.
+The scorer uses `js-tiktoken` with `cl100k_base` and `o200k_base`. Set `QQ_TIKTOKEN_PATH` to its package directory if installed outside this checkout. Each run reports the package version and SHA-256 of the resolved entrypoint. This fingerprints that file, not the full npm dependency tree. For each run, `tasks` counts supported trials. `first_pass` counts those verified in one attempt. `first_pass_rate` is `first_pass / tasks` or `null` when all trials are unsupported.
 
 For each tokenizer, `total` counts source tokens in `attempts`, including failures and excluding any later `post_verification_attempts`. The latter are reported separately under `post_verification`. `source_per_verified` divides `total` by verified successes. If every supported trial records inputs, `text_per_verified` also includes `inputs.initial` and `inputs.repairs` before division. Both ratios are `null` for zero successes. Report reasoning and billing data separately.
 
@@ -68,7 +68,7 @@ python3 bench/agent_cost/jsonl/replay.py --control | node bench/agent_cost/score
 
 The first command counts submitted source, including the Rust manifest. It excludes generated files and prompt or tool text. The second uses Git to replay a synthetic repair in a temporary copy. It requires exactly two wrong answers from skipping accepted zero-cost records, then all six correct after the patch. Both record an acceptance identity derived from the replay script and task specification. Their retry budgets are zero and one respectively. Keep this control separate from submissions. One task cannot establish a language ranking.
 
-An exploratory blind-pilot source history for this task is recorded in [pilots/20261222_jsonl.jsonl](agent_cost/pilots/20261222_jsonl.jsonl) and summarized in [friction.md](agent_cost/friction.md). It includes failed submissions and counts source-attempt tokens only. Prompt, tool and compiler-feedback tokens are incomplete, so it does not measure full interaction cost.
+Two source histories for this task are recorded in [the original pilot file](agent_cost/pilots/20261222_jsonl.jsonl) and [a fresh-context round](agent_cost/pilots/20261222_jsonl_blind_fresh.jsonl). They are summarized in [friction.md](agent_cost/friction.md). The fresh round records each supplied prompt and source attempt. Run `python3 bench/agent_cost/jsonl/replay_record.py --fresh` to check all four submissions against the same six-case suite. The scorer reports source-token counts separately from counts that add the recorded prompts and repair feedback. Those input totals exclude system context, tool calls and unsaved interaction text. Both rounds are exploratory, and one task cannot establish a language ranking.
 
 ## Performance
 

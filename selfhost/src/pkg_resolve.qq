@@ -22,10 +22,12 @@ ResOut.close() uses alloc: pkgs.close()
 
 MAX_RESOLVE_REQUESTS = MAX_RESOLVE_PACKAGES * 2
 MAX_RESOLVE_NS = 15 * 60 * 1_000_000_000
+MAX_RESOLVE_TEXT_BYTES = 64 * 1024 * 1024
 
 struct ResolveBudget:
  started uint
  requests uint
+ retained_bytes uint
 
 _budget_check(b *ResolveBudget, err *str) bool uses io:
  if clock_ns() - b.started >= MAX_RESOLVE_NS { *err = "resolve_limit_time"; return false }
@@ -248,8 +250,11 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
    if base.len == 0 { ro.err = "no_registry"; break }
    iu = join3(sp, base, "/index/", join2(sp, it.name, ".toml"))
    if !_budget_request(&budget, &ro.err): break
-   itxt = pkg_fetch.fetch_index_text(sp, iu, &ro.err)
+   remaining = MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes
+   if remaining == 0 { ro.err = "resolve_limit_index_bytes"; break }
+   itxt = pkg_fetch.fetch_index_text(sp, iu, remaining, &ro.err)
    if ro.err.len > 0: break
+   budget.retained_bytes += itxt.len
    vers = vec.new<IdxVer>()
    if !parse_index(sp, itxt, &vers, &ro.err): break
    if vers.len == 0 { ro.err = join2(sp, "no_versions:", it.name); break }
@@ -287,7 +292,9 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   if sha.len == 0: break
   cdir = pkg_cache.pkg_cache_dir(sp, sha)
   if !cached && it.kind != SPEC_VER:
-   mt = read_meta(sp, cdir, &ro.err)
+   retained = 0
+   mt = read_meta(sp, cdir, &ro.err, MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes, &retained)
+   budget.retained_bytes += retained
    if ro.err.len > 0: break
    if mt.ver.len > 0: ver_str = mt.ver
   if ver_str.len == 0: ver_str = "0.0.0"
@@ -296,7 +303,10 @@ resolve_all(sp *Pool, root str, deps *Vec<Dep>, pins *Vec<LockedPkg>, use_pins b
   if strict && pi != ast.NO && eff != pins[pi].effects { ro.err = join3(sp, "lock_effects_mismatch:", it.name, join2(sp, "=", eff)); break }
   // Check both index and manifest constraints. Deduplicate edges only after
   // queuing them, so a fresh resolution cannot hide a conflict on cache reuse.
-  if !read_deps(sp,cdir,&children,&ro.err): break
+  retained = 0
+  read_ok = read_deps(sp,cdir,&children,&ro.err,none,MAX_RESOLVE_TEXT_BYTES - budget.retained_bytes,&retained)
+  budget.retained_bytes += retained
+  if !read_ok: break
   it_name = sp.dup(it.name)
   cbase = if child_base.len > 0: sp.dup(child_base) else: cdir
   cnames = vec.new<str>()

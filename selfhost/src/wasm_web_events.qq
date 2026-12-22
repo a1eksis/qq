@@ -1,7 +1,7 @@
 /// Pointer events retain capture until release or cancellation.
-pkg push_helpers(sb *Buf, surface bool) uses alloc:
+pkg push_helpers(sb *Buf,surface bool) uses alloc:
  sb.push(" const onPointer=(id,cb)=>{\n")
- sb.push("  const e=getEl(id),ci=cb>>>0;if(!e)return;let active=null,x=0,y=0;\n")
+ sb.push("  const e=getEl(id),ci=cb>>>0;if(!e)return;let active=null,capture=null,tracked=false,captured=false,observer=null,x=0,y=0;\n")
  if surface: sb.push("  const point=(ev)=>{if(!ev)return;const canvas=surfaces.has(e)||String(e.tagName||e.tag||'').toLowerCase()==='canvas';\n")
  else: sb.push("  const point=(ev)=>{if(!ev)return;const canvas=String(e.tagName||e.tag||'').toLowerCase()==='canvas';\n")
  sb.push("   if(canvas&&ev.target===e&&Number.isFinite(ev.offsetX)&&Number.isFinite(ev.offsetY)&&doc.defaultView&&doc.defaultView.getComputedStyle){const s=doc.defaultView.getComputedStyle(e),n=(k)=>parseFloat(s[k])||0,pl=n('paddingLeft'),pt=n('paddingTop'),border=s.boxSizing==='border-box',w=n('width')-(border?pl+n('paddingRight')+n('borderLeftWidth')+n('borderRightWidth'):0),h=n('height')-(border?pt+n('paddingBottom')+n('borderTopWidth')+n('borderBottomWidth'):0);\n")
@@ -9,8 +9,9 @@ pkg push_helpers(sb *Buf, surface bool) uses alloc:
  sb.push("   }else if(e.getBoundingClientRect&&ev.clientX!==undefined){const r=e.getBoundingClientRect();x=(ev.clientX-r.left)*(canvas&&r.width>0?e.width/r.width:1);y=(ev.clientY-r.top)*(canvas&&r.height>0?e.height/r.height:1);\n")
  sb.push("   }else{x=+(ev.x??ev.offsetX??x);y=+(ev.y??ev.offsetY??y);}};\n")
  sb.push("  const fire=(kind)=>callCb(ci,BigInt(kind),f64Bits(x),f64Bits(y));\n")
- sb.push("  const end=(ev)=>{if(active===null||(ev&&ev.pointerId!==undefined&&ev.pointerId!==active))return;if(ev&&ev.type==='pointerup')point(ev);const pid=active;active=null;fire(2);try{if(e.releasePointerCapture)e.releasePointerCapture(pid);}catch(_){}};\n")
- sb.push("  e.addEventListener('pointerdown',(ev)=>{if(active!==null||ev.isPrimary===false||ev.button>0)return;active=ev.pointerId??0;point(ev);try{if(e.setPointerCapture)e.setPointerCapture(active);}catch(_){}fire(1);});\n")
- sb.push("  e.addEventListener('pointermove',(ev)=>{if(ev.isPrimary===false||(active!==null&&ev.pointerId!==undefined&&ev.pointerId!==active))return;point(ev);fire(0);});\n")
+ sb.push("  const move=(ev)=>{if(tracked&&active!==null&&ev.currentTarget===e)return;if(ev.isPrimary===false||(active!==null&&ev.pointerId!==undefined&&ev.pointerId!==active))return;point(ev);fire(0);};\n")
+ sb.push("  const end=(ev)=>{if(tracked&&ev&&ev.currentTarget===e)return;if(active===null||(ev&&ev.pointerId!==undefined&&ev.pointerId!==active))return;if(ev&&ev.type==='pointerup')point(ev);const pid=active,target=capture,own=tracked,held=captured,watch=observer;active=null;capture=null;tracked=false;captured=false;observer=null;if(watch)watch.disconnect();if(own){doc.removeEventListener('pointermove',move,true);doc.removeEventListener('pointerup',end,true);doc.removeEventListener('pointercancel',end,true);doc.removeEventListener('lostpointercapture',end,true);}fire(2);try{if(held&&target&&target.releasePointerCapture)target.releasePointerCapture(pid);}catch(_){}};\n")
+ sb.push("  e.addEventListener('pointerdown',(ev)=>{if(active!==null||ev.isPrimary===false||ev.button>0)return;active=ev.pointerId??0;capture=ev.target||e;point(ev);try{if(capture.setPointerCapture){capture.setPointerCapture(active);captured=true;}}catch(_){}tracked=typeof doc.addEventListener==='function';if(tracked){doc.addEventListener('pointermove',move,true);doc.addEventListener('pointerup',end,true);doc.addEventListener('pointercancel',end,true);doc.addEventListener('lostpointercapture',end,true);}if(typeof MutationObserver==='function'){const root=doc.documentElement||doc;if(root){try{observer=new MutationObserver(()=>{if(active!==null&&capture&&(!capture.isConnected||capture.ownerDocument!==doc))end();});observer.observe(root,{childList:true,subtree:true});}catch(_){observer=null;}}}fire(1);});\n")
+ sb.push("  e.addEventListener('pointermove',move);\n")
  sb.push("  e.addEventListener('pointerup',end);e.addEventListener('pointercancel',end);e.addEventListener('lostpointercapture',end);\n")
  sb.push("  if(doc.defaultView&&doc.defaultView.addEventListener)doc.defaultView.addEventListener('blur',()=>end());\n };\n")

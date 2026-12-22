@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -271,16 +272,54 @@ main() uint: always_zero()
         assert sd["ok"] is False and sd["disproved"] >= 1, (name, sd)
 
 
-def _assert_trap_3_backends(qq: str, td: Path, name: str, src: str, want_code: int) -> None:
+def _host_direct_target() -> str | None:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if sys_name == "Linux" and mach in ("x86_64", "amd64"):
+        return "x86_64-linux"
+    if sys_name == "Linux" and mach in ("aarch64", "arm64"):
+        return "aarch64-linux"
+    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
+        return "aarch64"
+    return None
+
+
+def _assert_trap_wasm(qq: str, td: Path, name: str, p: Path, want_code: int) -> None:
+    w = td / f"adv_{name}.wasm"
+    r = _run([qq, "build", "--release", "-t", "wasm32", str(p), "-o", str(w)], td)
+    assert r.returncode == 0, (name, "wasm32 build", r.stderr)
+    js = (
+        f"const fs=require('fs'); const b=fs.readFileSync({str(w)!r}); "
+        "if(!WebAssembly.validate(b)) process.exit(2); "
+        "let trapped=0; "
+        "const mod=new WebAssembly.Module(b); "
+        "const inst=new WebAssembly.Instance(mod,{env:{trap(c){trapped=c; throw new Error('trap '+c);}}}); "
+        f"try {{ inst.exports.main(); process.exit(4); }} catch(e) {{ if(trapped!=={want_code}) process.exit(5); }}"
+    )
+    wr = _run(["node", "-e", js], td)
+    assert wr.returncode == 0, (name, "wasm32", wr.returncode, wr.stdout, wr.stderr)
+
+
+def _assert_trap_3_backends(qq: str, td: Path, name: str, src: str, want_code: int, check_wasm: bool = False) -> None:
     p = td / f"adv_{name}.qq"
     p.write_text(src)
-    # 1. AArch64 --release
-    b_a64 = td / f"adv_{name}_a64"
-    r = _run([qq, "build", "--release", str(p), "-o", str(b_a64)], td)
-    assert r.returncode == 0, (name, "a64 build", r.stderr)
-    ra = _run([str(b_a64)], td)
+    # 1. Default --release target
+    b_def = td / f"adv_{name}_def"
+    r = _run([qq, "build", "--release", str(p), "-o", str(b_def)], td)
+    assert r.returncode == 0, (name, "default build", r.stderr)
+    ra = _run([str(b_def)], td)
     ca = _extract_trap_code(ra.stderr)
-    assert ra.returncode != 0 and ca == want_code, (name, "a64", ra.returncode, ca, want_code, ra.stderr)
+    assert ra.returncode != 0 and ca == want_code, (name, "default", ra.returncode, ca, want_code, ra.stderr)
+
+    # 1b. Direct native backend on host (x86_64-linux / aarch64-linux / aarch64)
+    dtgt = _host_direct_target()
+    if dtgt:
+        b_dir = td / f"adv_{name}_direct"
+        rd = _run([qq, "build", "--release", "-t", dtgt, str(p), "-o", str(b_dir)], td)
+        assert rd.returncode == 0, (name, dtgt, rd.stderr)
+        rx = _run([str(b_dir)], td)
+        cx = _extract_trap_code(rx.stderr)
+        assert rx.returncode != 0 and cx == want_code, (name, dtgt, rx.returncode, cx, want_code, rx.stderr)
 
     # 2. C11 (-t native --release)
     b_nat = td / f"adv_{name}_nat"
@@ -294,6 +333,10 @@ def _assert_trap_3_backends(qq: str, td: Path, name: str, src: str, want_code: i
     ri = _run([qq, "run", "--release", "-t", "interp", str(p)], td)
     ci = _extract_trap_code(ri.stderr)
     assert ri.returncode != 0 and ci == want_code, (name, "interp", ri.returncode, ci, want_code, ri.stderr)
+
+    # 4. Optional wasm32 --release
+    if check_wasm:
+        _assert_trap_wasm(qq, td, name, p, want_code)
 
 
 def check_adversarial_probes(qq: str, td: Path) -> int:
@@ -541,15 +584,192 @@ main() uint:
     for name, want_code, src in trap_probes:
         _assert_trap_3_backends(qq, td, name, src, want_code)
 
-    # Probe 13a: Public exported function (`wasm32 --export`) MUST keep TRAP_REQ!
+    # Proved-only contract elision & soundness regressions (all executed on default, direct, native/C11, interp, and wasm32)
+    proved_only_probes = [
+        # 19. Unproved `req` on reachable/address-taken fn MUST NOT elide downstream bounds check (and traps on bad arg)
+        (
+            "unproved_req_bounds_retained",
+            0x02,
+            True,
+            """read_at(xs const []uint, i uint) uint req i < xs.len:
+ xs[i]
+main() uint:
+ arr uint[4] = [10, 20, 30, 40]
+ fp = read_at
+ fp(arr[..], 9)
+""",
+        ),
+        # 20. Unproved loop `inv` returning early MUST NOT leak assumed loop facts into `IpRet` or elide caller bounds
+        (
+            "unproved_inv_ret_summary",
+            0x05,
+            True,
+            """bad_inv_ret(k uint) uint:
+ i = k
+ while i < 200 inv i < 4:
+  return i
+ 0
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ x = bad_inv_ret(100)
+ s[x]
+""",
+        ),
+        # 21. Unproved loop `inv` failing preservation (making branch look dead) MUST NOT elide caller bounds
+        (
+            "unproved_inv_not_preserved",
+            0x05,
+            True,
+            """bad_pres(k uint) uint:
+ i = k
+ while i < 200 inv i < 4:
+  if i >= 10: return i
+  i += 50
+ 0
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ x = bad_pres(0)
+ s[x]
+""",
+        ),
+        # 22. Unproved loop `inv` MUST NOT prove callee `req` or elide callee bounds check
+        (
+            "unproved_inv_callee_req",
+            0x02,
+            True,
+            """leaf(xs const []uint, i uint) uint req i < xs.len:
+ xs[i]
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ i = 100
+ acc = 0
+ while i < 101 inv i < s.len:
+  acc += leaf(s, i)
+  i += 1
+ acc
+""",
+        ),
+        # 23. Unproved loop `inv` MUST NOT allow `ens` clause to be elided on early return
+        (
+            "unproved_inv_ens_retained",
+            0x03,
+            True,
+            """bad_inv_ens(xs const []uint) uint ens ret < xs.len:
+ i = 100
+ while i < 101 inv i < xs.len:
+  return i
+ 0
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ k = bad_inv_ens(s)
+ s[k]
+""",
+        ),
+        # 24. Impure `ens` mutating `ret` via pointer MUST NOT feed return summary or elide caller bounds
+        (
+            "impure_ens_mut_ret_ptr",
+            0x05,
+            True,
+            """bump_u(p *uint) bool:
+ *p = 100
+ true
+sneaky_ret_ens(xs const []uint) uint ens ret < xs.len && bump_u(&ret):
+ 0
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ x = sneaky_ret_ens(s)
+ s[x]
+""",
+        ),
+        # 25. Impure `ens` mutating `ret` via closure MUST NOT feed return summary or elide caller bounds
+        (
+            "impure_ens_mut_ret_clos",
+            0x05,
+            True,
+            """sneaky_clos_ens(xs const []uint) uint ens (|| { ret = 100; true })():
+ 0
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ x = sneaky_clos_ens(s)
+ s[x]
+""",
+        ),
+        # 26. Impure `req` mutating parameter via pointer MUST havoc entry facts and retain bounds check
+        (
+            "impure_req_mut_param_ptr",
+            0x05,
+            True,
+            """bump_u(p *uint) bool:
+ *p = 100
+ true
+sneaky_req_ptr(xs const []uint, i uint) uint req bump_u(&i):
+ xs[i]
+main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ sneaky_req_ptr(arr[..], 0)
+""",
+        ),
+        # 27. Impure `req` mutating `*Vec<uint>` param MUST havoc length facts and retain bounds check
+        (
+            "impure_req_mut_vec",
+            0x05,
+            False,
+            """import std/vec
+clear_v(v *vec.Vec<uint>) bool uses alloc:
+ v.clear()
+ true
+sneaky_clear_req(v *vec.Vec<uint>) uint uses alloc req clear_v(v):
+ v[0]
+main() uint uses alloc:
+ use v = vec.new<uint>()
+ v.push(42)
+ sneaky_clear_req(&v)
+""",
+        ),
+    ]
+    for name, want_code, check_wasm, src in proved_only_probes:
+        _assert_trap_3_backends(qq, td, name, src, want_code, check_wasm=check_wasm)
+
+    # Verify statically in C11 + receipt that an unproved `req` on an address-taken/exported fn
+    # retains its downstream bounds check (`qq_idx == 1`, `bounds_proved == 0`, `bounds_retained == 1`)!
+    unp_req_qq = td / "adv_unproved_req_static.qq"
+    unp_req_qq.write_text(
+        """pub read_at(xs const []uint, i uint) uint req i < xs.len:
+ xs[i]
+main() uint:
+ arr uint[4] = [10, 20, 30, 40]
+ fp = read_at
+ fp(arr[..], 1)
+"""
+    )
+    unp_c = td / "adv_unproved_req_static.c"
+    unp_rcp = td / "adv_unproved_req_static.json"
+    unp_bin = td / "adv_unproved_req_static_bin"
+    assert _run([qq, "build", "--release", "-t", "c11", str(unp_req_qq), "-o", str(unp_c)], td).returncode == 0
+    unp_counts = _count_c11_user_traps(unp_c.read_text())
+    assert unp_counts["idx"] >= 1 and unp_counts["req"] >= 1, unp_counts
+    assert _run([qq, "build", "--release", "--receipt", str(unp_rcp), str(unp_req_qq), "-o", str(unp_bin)], td).returncode == 0
+    rcp_d = json.loads(unp_rcp.read_text())
+    assert rcp_d["bounds_proved"] == 0 and rcp_d["bounds_retained"] == 1, rcp_d
+
+    # Probe 13a: Public exported function (`wasm32 --export`) MUST keep TRAP_REQ and bounds check!
     exp_qq = td / "adv_export.qq"
     exp_qq.write_text(
         """pub guarded(n uint) uint req n > 0: 100 / n
-main() uint: guarded(5)
+pub read_at(n uint) uint req n < 4:
+ arr uint[4] = [10, 20, 30, 40]
+ arr[n]
+main() uint: guarded(5) + read_at(1)
 """
     )
     wasm_exp = td / "adv_export.wasm"
-    assert _run([qq, "build", "--release", "-t", "wasm32", "--export", "guarded", str(exp_qq), "-o", str(wasm_exp)], td).returncode == 0
+    assert _run([qq, "build", "--release", "-t", "wasm32", "--export", "guarded", "--export", "read_at", str(exp_qq), "-o", str(wasm_exp)], td).returncode == 0
     js_check = (
         f"const fs=require('fs'); const b=fs.readFileSync({str(wasm_exp)!r}); "
         "if(!WebAssembly.validate(b)) process.exit(2); "
@@ -557,7 +777,10 @@ main() uint: guarded(5)
         "const mod=new WebAssembly.Module(b); "
         "const inst=new WebAssembly.Instance(mod,{env:{trap(c){trapped=c; throw new Error('trap '+c);}}}); "
         "if(inst.exports.guarded(5n)!==20n) process.exit(3); "
-        "try { inst.exports.guarded(0n); process.exit(4); } catch(e) { if(trapped!==2) process.exit(5); }"
+        "if(inst.exports.read_at(1n)!==20n) process.exit(6); "
+        "try { inst.exports.guarded(0n); process.exit(4); } catch(e) { if(trapped!==2) process.exit(5); } "
+        "trapped=0; "
+        "try { inst.exports.read_at(9n); process.exit(7); } catch(e) { if(trapped!==2) process.exit(8); }"
     )
     wr = _run(["node", "-e", js_check], td)
     assert wr.returncode == 0, (wr.returncode, wr.stdout, wr.stderr)
@@ -600,7 +823,7 @@ main() uint uses state: work(10)
     assert _run([str(b_imp)], td).returncode == 11, "impure req was unsoundly elided in --release!"
     assert _run([str(b_unc)], td).returncode == 10, "--release --unchecked should preserve contract stripping!"
 
-    return len(trap_probes) + 3
+    return len(trap_probes) + len(proved_only_probes) + 4
 
 
 def main() -> int:
@@ -620,7 +843,7 @@ def main() -> int:
     print("verify_contracts: ALL PASS")
     print(f"  positive_elision : {json.dumps(stats, sort_keys=True)}")
     print(f"  static_disproved : 5/5 cases detected (qq verify + qq safety --json ok=false)")
-    print(f"  adversarial      : {n_probes}/{n_probes} soundness probes passed (AArch64 + C11 + interp + wasm32 export + dylib)")
+    print(f"  adversarial      : {n_probes}/{n_probes} soundness probes passed (default + host direct + C11 + interp + wasm32 + dylib)")
     return 0
 
 

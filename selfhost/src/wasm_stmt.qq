@@ -7,7 +7,7 @@ emit_fn_body(g *WGen, fid uint) uses alloc mem:
   for i..f.req_n:
    if !g.con.need_req(fid, i, g.release, g.unchecked): continue
    if g.trace { wasm_trace.emit_line(g, g.sm.ctx.exprs[g.sm.ctx.ids[f.req_s + i]].line) }
-   m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[f.req_s + i], true)
+   m = g.tcur; mw = g.wcur; wasm_cond.emit_cond_i32(g, g.sm.ctx.ids[f.req_s + i], true)
    begin_if(g, VOID); call_trap(g, 2); end_blk(g); reset_tmp(g, m); g.wcur = mw
  g.tco_kind = if g.trace: 0 else: wasm_tco.plan_tco(g, fid)
  if g.tco_kind != 0 { if g.tco_kind == 2 { g.tco_acc = wasm_reg.alloc_i64(g) }; begin_loop(g); g.tco_d = g.depth }
@@ -34,7 +34,7 @@ emit_fn_body(g *WGen, fid uint) uses alloc mem:
 
 _ret_slot(g *WGen, f tys.FnInfo) uint { if f.ret_lid != NO: (if wasm_reg.is_prom(g, f.ret_lid): wasm_reg.WLOC_TAG | g.loc_wloc[f.ret_lid] else: g.loc_off[f.ret_lid]) elif is_scalar(g.sm, f.ret): wasm_reg.WLOC_TAG | wasm_reg.alloc_i64(g) else: alloc_tmp_ty(g, f.ret) }
 _zero_slot(g *WGen, rs, ty uint) { if (rs & wasm_reg.WLOC_TAG) != 0 { i64c(&g.b, 0); w_lset(g, rs & wasm_reg.WLOC_MASK) } else: emit_zero_fp(g, rs, g.sm.ty_size(ty)) }
-_emit_ens(g *WGen) { f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return; for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; if g.trace { wasm_trace.emit_line(g, g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line) }; m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[f.ens_s + i], true); begin_if(g, VOID); call_trap(g, 3); end_blk(g); reset_tmp(g, m); g.wcur = mw } }
+_emit_ens(g *WGen) { f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return; for i..f.ens_n { if !g.con.need_ens(g.cur_fn, i, g.release, g.unchecked): continue; if g.trace { wasm_trace.emit_line(g, g.sm.ctx.exprs[g.sm.ctx.ids[f.ens_s + i]].line) }; m = g.tcur; mw = g.wcur; wasm_cond.emit_cond_i32(g, g.sm.ctx.ids[f.ens_s + i], true); begin_if(g, VOID); call_trap(g, 3); end_blk(g); reset_tmp(g, m); g.wcur = mw } }
 
 _finish_ret_slot(g *WGen, rs uint, skip_lid uint = NO):
  f = g.sm.fns[g.cur_fn]; sl = if g.trace: wasm_trace.emit_save_line(g) else: NO; _emit_ens(g); emit_cleanups(g, 0, skip_lid)
@@ -145,15 +145,15 @@ emit_stmt(g *WGen, sid uint) uses alloc mem:
  elif k == SK_RETURN: _emit_return(g, st.a)
  elif k == SK_FAIL { i32c_u(&g.b, pool.fnv1a_32(st.s)); emit_fail_i32(g) }
  elif k == SK_GUARD:
-  wasm_reg.emit_cond_i32(g, st.a, true); begin_if(g, VOID)
+  wasm_cond.emit_cond_i32(g, st.a, true); begin_if(g, VOID)
   if st.b == GK_FAIL { i32c_u(&g.b, pool.fnv1a_32(st.s)); emit_fail_i32(g) } elif st.b == GK_RETURN { _emit_return(g, st.c) } else { _emit_jump(g, st.b == GK_BREAK) }
   end_blk(g)
  elif k == SK_BREAK: _emit_jump(g, true)
  elif k == SK_CONT: _emit_jump(g, false)
  elif k == SK_IF: emit_if_val(g, st.a, NO, tys.T_VOID)
- elif k == SK_WHILE: _emit_while(g, sid, st, si)
- elif k == SK_FOR_RANGE: _emit_for_range(g, st, si)
- elif k == SK_FOR_ITER: _emit_for_iter(g, st, si)
+ elif k == SK_WHILE: wasm_loop.emit_while(g, sid, st, si)
+ elif k == SK_FOR_RANGE: wasm_loop.emit_for_range(g, st, si)
+ elif k == SK_FOR_ITER: wasm_loop.emit_for_iter(g, st, si)
  elif k == SK_TRUST: emit_block(g, st.a, st.b)
  elif k == SK_MATCH: emit_match_val(g, st.a, st.b, st.c, NO, tys.T_VOID)
  elif k == SK_DEFER { emit_stmt_acts(g, sid); g.clean.push(Cleanup{is_use=false is_ptr=false s=st.a n=st.b lid=0 cfid=NO}) }
@@ -167,7 +167,7 @@ emit_stmt(g *WGen, sid uint) uses alloc mem:
     ul = g.sm.tids[si.var_id + j]; if ul == NO: continue
     sf = g.sm.sfields[sti.f_s + j]; is_d = g.sm.unpack_new(si, j)
     ra = if is_d: drop_plan.RepAct{lid=NO cfid=NO flag_lid=NO} else: drop_plan.rep_act(g.sm, sid, j)
-    if ra.lid != NO: wasm_reg.emit_rep_drop(g, ra)
+    if ra.lid != NO: wasm_cond.emit_rep_drop(g, ra)
     wasm_iface.emit_unpack(g, ul, ts + sf.off, sf.ty)
     if is_d: push_imp(g, ul, true)
     elif ra.flag_lid != NO: set_drop_flag(g, ra.flag_lid, 1)
@@ -182,18 +182,18 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  if st.b == AO_SET:
   ra = drop_plan.rep_act(g.sm, sid, 0)
   if ra.kind == drop_plan.REP_ADDR { emit_addr_replace(g, st, tt, ra.cfid); return }
-  if ra.lid != NO { wasm_reg.emit_rep_assign(g, ra, st.c, tt); return }
+  if ra.lid != NO { wasm_cond.emit_rep_assign(g, ra, st.c, tt); return }
  if te.kind == EK_IDENT && tei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, tei.r1):
   wl = g.loc_wloc[tei.r1]
   if st.b == AO_SET { wasm_expr.emit_coerce(g, st.c, tt, NO); w_lset(g, wl); return }
   if st.b == AO_MAX || st.b == AO_MIN:
    wasm_expr.emit_coerce(g, st.c, tt, NO); w_lset(g, g.t0)
    w_lget(g, g.t0); lget(&g.b, wl); lget(&g.b, g.t0); lget(&g.b, wl)
-   wasm_reg.emit_cmp_i32(g, if st.b == AO_MAX: BO_GT else: BO_LT, tt)
+   wasm_cond.emit_cmp_i32(g, if st.b == AO_MAX: BO_GT else: BO_LT, tt)
    wasm_enc.op(&g.b, SELECT); w_lset(g, wl); return
   bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
   if g.sm.is_float(tt) { wasm_tco.emit_float_compound_loc(g, wl, bop, st.c, tt); return }
-  if (bop == BO_DIV || bop == BO_REM) && !g.sm.is_float(tt) { wasm_reg.emit_div_rem(g, NO, st.c, bop, tt, NO, true, wl); w_lset(g, wl); return }
+  if (bop == BO_DIV || bop == BO_REM) && !g.sm.is_float(tt) { wasm_cond.emit_div_rem(g, NO, st.c, bop, tt, NO, true, wl); w_lset(g, wl); return }
   w_lget(g, wl); wasm_expr.emit_coerce(g, st.c, tt, NO); wasm_expr.emit_bin_op(g, bop, tt); w_lset(g, wl); return
  if st.b == AO_SET && is_scalar(g.sm, tt):
   off = wasm_expr.emit_addr_i32_off(g, st.a)
@@ -227,7 +227,7 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
   lget(&g.b, aloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, tt, 0); lset(&g.b, g.t1)
   lget(&g.b, aloc); wasm_enc.op(&g.b, I32_WRAP)
   lget(&g.b, g.t0); lget(&g.b, g.t1); lget(&g.b, g.t0); lget(&g.b, g.t1)
-  wasm_reg.emit_cmp_i32(g, if st.b == AO_MAX: BO_GT else: BO_LT, tt)
+  wasm_cond.emit_cmp_i32(g, if st.b == AO_MAX: BO_GT else: BO_LT, tt)
   wasm_enc.op(&g.b, SELECT); st_scalar_at(g, tt, 0); return
  bop = ao_to_bo(st.b); if bop == 0: bop = BO_ADD
  if staged { wasm_expr.emit_coerce(g, st.c, tt, NO); lset(&g.b, g.t0) }
@@ -236,7 +236,7 @@ _emit_assign(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
  if staged: lget(&g.b, g.t0) else: wasm_expr.emit_coerce(g, st.c, tt, NO)
  wasm_expr.emit_bin_op(g, bop, tt); st_scalar_at(g, tt, 0)
 
-_bind_cond(g *WGen, ct, lid, vt, cloc uint):
+pkg bind_cond(g *WGen, ct, lid, vt, cloc uint) uses alloc:
  if g.sm.is_opt(ct):
   if wasm_reg.is_prom(g, lid) { lget(&g.b, cloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, vt, 0); lset(&g.b, g.loc_wloc[lid]) }
   elif is_scalar(g.sm, vt) { lget(&g.b, g.fp_loc); lget(&g.b, cloc); wasm_enc.op(&g.b, I32_WRAP); ld_scalar_at(g, vt, 0); st_scalar_at(g, vt, g.loc_off[lid]) }
@@ -244,150 +244,20 @@ _bind_cond(g *WGen, ct, lid, vt, cloc uint):
  elif wasm_reg.is_prom(g, lid) { lget(&g.b, cloc); lset(&g.b, g.loc_wloc[lid]) }
  else { lget(&g.b, g.fp_loc); lget(&g.b, cloc); st_scalar_at(g, vt, g.loc_off[lid]) }
 
-_emit_cond_bind(g *WGen, eid, ct uint) uint { cloc = wasm_reg.alloc_i64(g); wasm_expr.emit_val(g, eid, NO); ltee(&g.b, cloc); _emit_truthy_i32(g, ct); cloc }
-
-_emit_invs(g *WGen, st Stmt):
- if g.release || st.f == 0: return
- for q..st.f:
-  m = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, g.sm.ctx.ids[st.e + q], true)
-  begin_if(g, VOID); call_trap(g, 6); end_blk(g)
-  reset_tmp(g, m); g.wcur = mw
-
-_emit_while(g *WGen, sid uint, st Stmt, si tys.StmtInfo):
- hi = !g.release && st.f > 0
- if !hi && !st.flag && !wasm_iface.has_cont(g.sm, st.b, st.c) && wasm_reg.is_simple_cmp(g, st.a):
-  wasm_reg.emit_cond_i32(g, st.a, false); begin_if(g, VOID); bd = g.depth
-  begin_loop(g); ld = g.depth
-  g.loops.push(LoopCtx{brk_d=bd cnt_d=ld cbase=g.clean.len cont_base=g.clean.len})
-  emit_block(g, st.b, st.c); g.loops.len--
-  wasm_reg.emit_cond_i32(g, st.a, false); br_if(&g.b, 0)
-  end_blk(g); end_blk(g); return
- begin_blk(g, VOID); bd = g.depth
- begin_loop(g); ld = g.depth
- if !st.flag: _emit_invs(g, st)
- mc = g.tcur; mw = g.wcur; ct = g.sm.einfo[st.a].ty; wb = g.clean.len
- if st.flag:
-  cs = _emit_cond_bind(g, st.a, ct); wasm_enc.op(&g.b, I32_EQZ); br_if(&g.b, 1)
-  emit_stmt_acts(g, sid); _bind_cond(g, ct, si.var_id, si.var_ty, cs); push_imp(g, si.var_id, true)
- elif !(g.sm.ctx.exprs[st.a].kind == EK_BOOL && g.sm.ctx.exprs[st.a].flag) { wasm_reg.emit_cond_i32(g, st.a, true); br_if(&g.b, 1) }
- reset_tmp(g, mc); g.wcur = mw
- if st.flag && hi { _emit_invs(g, st); begin_blk(g, VOID) }
- cb=if st.flag && hi: g.clean.len else: wb
- g.loops.push(LoopCtx{brk_d=bd cnt_d=if st.flag && hi: g.depth else: ld cbase=wb cont_base=cb})
- emit_block(g, st.b, st.c, cb)
- g.loops.len--
- if st.flag && hi:
-  end_blk(g); _emit_invs(g, st)
-  emit_cleanups(g,wb); g.clean.len=wb
- br(&g.b, 0)
- end_blk(g); end_blk(g)
-
-_ld_iv(g *WGen, iprom bool, iw, ioff uint) { if iprom: w_lget(g, iw) else: ld_fp(g, ioff) }
-_ld_bnd(g *WGen, bc bk_util.OptU, eloc uint) { if bc.ok: i64c(&g.b, bc.v) else: w_lget(g, eloc) }
-_inc_iv(g *WGen, iprom bool, iw, ioff uint):
- if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); w_lset(g, iw) }
- else { lget(&g.b, g.fp_loc); ld_fp(g, ioff); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); mem_op(&g.b, I64_ST, 0, ioff) }
-
-_emit_for_range(g *WGen, st Stmt, si tys.StmtInfo):
- iprom = wasm_reg.is_prom(g, si.var_id)
- iw = if iprom: g.loc_wloc[si.var_id] else: 0; ioff = if iprom: 0 else: g.loc_off[si.var_id]
- bc = wasm_reg.const_u64(g.sm, st.b); be = g.sm.ctx.exprs[st.b]; bei = g.sm.einfo[st.b]
- imm_b = !bc.ok && be.kind == EK_IDENT && bei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, bei.r1) && bei.r1 != si.var_id && g.loc_wr[bei.r1] == 0 && bei.ty == tys.T_U64
- eloc = if bc.ok: NO elif imm_b: g.loc_wloc[bei.r1] else: wasm_reg.alloc_i64(g)
- if iprom { wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); w_lset(g, iw) }
- else { lget(&g.b, g.fp_loc); wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); mem_op(&g.b, I64_ST, 0, ioff) }
- if !bc.ok && !imm_b { wasm_expr.emit_coerce(g, st.b, tys.T_U64, NO); w_lset(g, eloc) }
- paired = st.flag || st.filter != NO
- head_inv = !paired && !g.release && st.f > 0
- begin_blk(g, VOID); bd = g.depth
- if head_inv { begin_loop(g); _emit_invs(g, st) }
- _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
- wasm_enc.op(&g.b, if st.flag: I64_GT_U else: I64_GE_U)
- br_if(&g.b, if head_inv: 1 else: 0)
- if !head_inv: begin_loop(g)
- // A false filter skips both invariants. Only the body binds break and continue.
- if st.filter != NO:
-  m = g.tcur; mw = g.wcur
-  wasm_reg.emit_cond_i32(g, st.filter, false); begin_if(g, VOID)
-  reset_tmp(g, m); g.wcur = mw
- if paired: _emit_invs(g, st)
- hc = wasm_iface.has_cont(g.sm, st.c, st.d)
- if hc: begin_blk(g, VOID)
- g.loops.push(LoopCtx{brk_d=bd cnt_d=g.depth cbase=g.clean.len cont_base=g.clean.len})
- emit_block(g, st.c, st.d); g.loops.len--
- if hc: end_blk(g)
- if paired: _emit_invs(g, st)
- if st.filter != NO: end_blk(g)
- if st.flag:
-  _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
-  wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
- if st.flag || head_inv { _inc_iv(g, iprom, iw, ioff); br(&g.b, 0) }
- else:
-  if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, iw) }
-  else { _inc_iv(g, false, 0, ioff); ld_fp(g, ioff) }
-  _ld_bnd(g, bc, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0)
- end_blk(g); end_blk(g)
-
-_emit_for_iter(g *WGen, st Stmt, si tys.StmtInfo):
- it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]; is_arr = ity.kind == tys.K_ARRAY
- islot = 0; ploc = wasm_reg.alloc_i64(g); lloc = 0
- if is_arr { islot = alloc_tmp_ty(g, it_ty); wasm_expr.emit_val(g, st.a, islot); lset(&g.b, ploc) }
- else:
-  lloc = wasm_reg.alloc_i64(g); ao = wasm_expr.emit_val_i32_off(g, st.a); ltee(&g.b, g.ti0)
-  mem_op(&g.b, I64_LD, 0, ao); lset(&g.b, ploc)
-  lget(&g.b, g.ti0); mem_op(&g.b, I64_LD, 0, ao + 8); lset(&g.b, lloc)
- vprom = wasm_reg.is_prom(g, si.var_id); voff = if vprom: 0 else: g.loc_off[si.var_id]; esz = g.sm.ty_size(si.var_ty)
- hi = !g.release && st.f > 0; hc = st.b != NO || wasm_iface.has_cont(g.sm, st.c, st.d)
- pbump = !st.flag && esz != 0 && !hi
- iprom = false; iw = 0; ioff = 0; eloc = 0
- if pbump:
-  eloc = wasm_reg.alloc_i64(g); w_lget(g, ploc)
-  if is_arr: i64c(&g.b, ity.b * esz)
-  else { w_lget(g, lloc); if esz != 1 { if (esz & (esz - 1)) == 0 { i64c(&g.b, wasm_reg.ctz_u64(esz)); wasm_enc.op(&g.b, I64_SHL) } else { i64c(&g.b, esz); wasm_enc.op(&g.b, I64_MUL) } } }
-  wasm_enc.op(&g.b, I64_ADD); w_lset(g, eloc)
- else:
-  iprom = !st.flag || wasm_reg.is_prom(g, si.var2_id)
-  iw = if !st.flag: wasm_reg.alloc_i64(g) elif iprom: g.loc_wloc[si.var2_id] else: 0
-  ioff = if iprom: 0 else: g.loc_off[si.var2_id]
-  if iprom { i64c(&g.b, 0); lset(&g.b, iw) } else { lget(&g.b, g.fp_loc); i64c(&g.b, 0); mem_op(&g.b, I64_ST, 0, ioff) }
- begin_blk(g, VOID); bd = g.depth
- if pbump { lget(&g.b, ploc); lget(&g.b, eloc); wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 0) }
- begin_loop(g)
- if !pbump { _ld_iv(g, iprom, iw, ioff); if is_arr: i64c(&g.b, ity.b) else: lget(&g.b, lloc); wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1) }
- if hc: begin_blk(g, VOID)
- cd = g.depth
- if !vprom { if is_scalar(g.sm, si.var_ty): lget(&g.b, g.fp_loc) else: fp_addr_i32(g, voff) }
- lget(&g.b, ploc); wasm_enc.op(&g.b, I32_WRAP)
- if !pbump && esz != 0:
-  _ld_iv(g, iprom, iw, ioff); wasm_enc.op(&g.b, I32_WRAP)
-  if esz != 1 { if (esz & (esz - 1)) == 0 { i32c(&g.b, wasm_reg.ctz_u64(esz) as int); wasm_enc.op(&g.b, I32_SHL) } else { i32c_u(&g.b, esz); wasm_enc.op(&g.b, I32_MUL) } }
-  wasm_enc.op(&g.b, I32_ADD)
- if vprom { ld_scalar_at(g, si.var_ty, 0); w_lset(g, g.loc_wloc[si.var_id]) }
- elif is_scalar(g.sm, si.var_ty) { ld_scalar_at(g, si.var_ty, 0); st_scalar_at(g, si.var_ty, voff) }
- else: emit_copy_n(g, esz)
- if st.b != NO { mf = g.tcur; mw = g.wcur; wasm_reg.emit_cond_i32(g, st.b, true); br_if(&g.b, 0); reset_tmp(g, mf); g.wcur = mw }
- if hi { _emit_invs(g, st); begin_blk(g, VOID) }
- g.loops.push(LoopCtx{brk_d=bd cnt_d=if hi: g.depth else: cd cbase=g.clean.len cont_base=g.clean.len})
- emit_block(g, st.c, st.d)
- g.loops.len--
- if hi { end_blk(g); _emit_invs(g, st) }
- if hc: end_blk(g)
- if pbump { lget(&g.b, ploc); i64c(&g.b, esz); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, ploc); lget(&g.b, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0) }
- else { _inc_iv(g, iprom, iw, ioff); br(&g.b, 0) }
- end_blk(g); end_blk(g)
+pkg emit_cond_bind(g *WGen, eid, ct uint) uint uses alloc mem { cloc = wasm_reg.alloc_i64(g); wasm_expr.emit_val(g, eid, NO); ltee(&g.b, cloc); _emit_truthy_i32(g, ct); cloc }
 
 _emit_land_ifs(g *WGen, eid uint) uint:
  ex = g.sm.ctx.exprs[eid]
- if ex.kind == EK_BINARY && ex.a == BO_LAND && !wasm_reg.is_pure_cond(g, ex.c):
+ if ex.kind == EK_BINARY && ex.a == BO_LAND && !wasm_cond.is_pure_cond(g, ex.c):
   n1 = _emit_land_ifs(g, ex.b)
-  wasm_reg.emit_cond_i32(g, ex.c, false); begin_if(g, VOID)
+  wasm_cond.emit_cond_i32(g, ex.c, false); begin_if(g, VOID)
   return n1 + 1
- wasm_reg.emit_cond_i32(g, eid, false); begin_if(g, VOID); 1
+ wasm_cond.emit_cond_i32(g, eid, false); begin_if(g, VOID); 1
 
 _emit_if_head(g *WGen, cond, vid, vty uint, hb bool, bk, bid uint) uint:
  b0 = g.clean.len
- if hb { ct = g.sm.einfo[cond].ty; cs = _emit_cond_bind(g, cond, ct); begin_if(g, VOID); ba = drop_plan.branch_act(g.sm, bk, bid); if ba != NO { set_drop_flag(g, ba, 0) }; _bind_cond(g, ct, vid, vty, cs); push_imp(g, vid, true) }
- else { wasm_reg.emit_cond_i32(g, cond, false); begin_if(g, VOID) }
+ if hb { ct = g.sm.einfo[cond].ty; cs = emit_cond_bind(g, cond, ct); begin_if(g, VOID); ba = drop_plan.branch_act(g.sm, bk, bid); if ba != NO { set_drop_flag(g, ba, 0) }; bind_cond(g, ct, vid, vty, cs); push_imp(g, vid, true) }
+ else { wasm_cond.emit_cond_i32(g, cond, false); begin_if(g, VOID) }
  b0
 
 emit_if_val(g *WGen, id, rslot, rty uint) uses alloc mem:

@@ -1,0 +1,96 @@
+/// Checked JSON formatter for `qq sigs --json`.
+
+import ast.*; import pool.*; import sigs.*; import tys.*
+
+pkg fmt_json(sm *Sema, opts SigsOpts, sb *Buf) uses alloc mem:
+ tmp = str.buf_new()
+ sb.push("{\"modules\":["); fm = true
+ for mi..opts.limit(sm.ctx.mods.len):
+  if opts.no_std && is_std_mod(sm.ctx, sm.ctx.mods[mi]): continue
+  if !fm: sb.push_byte(',')
+  fm = false; m = sm.ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
+  if opts.lines && m.file < sm.ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, sm.ctx.files[m.file].path) }
+  _j_decls(sm, mi, m, opts, sb, &tmp); _j_fns(sm, mi, opts, sb, &tmp); sb.push_byte('}')
+ sb.push("]}\n")
+
+_j_decls(sm *Sema, mi uint, m Mod, opts SigsOpts, sb, tmp *Buf):
+ sc = false; sg = false; se = false; ss = false
+ for di..m.decl_n:
+  dl = sm.ctx.decls[m.decl_s + di]
+  if dl.kind != DK_CONST || !doc.pub_decl(dl): continue
+  if cid = sm.const_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
+   j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.consts[cid].ty))
+   tmp.clear(); push_cval(sm, sm.consts[cid], tmp); sb.push(",\"val\":"); push_jstr(sb, tmp.as_str())
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+  elif caid = sm.const_arr_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
+   j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(sm.const_arrs[caid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
+ if sc: sb.push_byte(']')
+ for di..m.decl_n:
+  dl = sm.ctx.decls[m.decl_s + di]
+  if dl.kind != DK_GLOBAL || !doc.pub_decl(dl): continue
+  if gid = sm.glob_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
+   j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
+   push_jstr(sb, owned.fmt_result(sm, sm.globals[gid].ty)); jline(sb, dl.line, opts.lines); sb.push_byte('}')
+ if sg: sb.push_byte(']')
+ for di..m.decl_n:
+  dl = sm.ctx.decls[m.decl_s + di]
+  if dl.kind != DK_ENUM || !doc.pub_decl(dl): continue
+  if dl.b > 0 { j_open(sb, &se, "enums"); doc.j_enum(sm.ctx, dl, opts, sb); continue }
+  if eid = sm.enum_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
+   ei = sm.enums[eid]; j_open(sb, &se, "enums"); sb.push("{\"name\":"); push_jstr(sb, ei.name)
+   if ei.is_tagged: sb.push(",\"tagged\":true")
+   if opts.layout { sb.push(",\"size\":"); sb.push_u64(ei.size); sb.push(",\"align\":"); sb.push_u64(ei.align) }
+   if ei.v_n > 0 { sb.push(",\"variants\":["); for i..ei.v_n { if i > 0: sb.push_byte(','); push_jstr(sb, sm.evars[ei.v_s + i].name) }; sb.push_byte(']') }
+   if ei.is_tagged: doc.j_payloads(sm.ctx, dl, sb)
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+ if se: sb.push_byte(']')
+ use ifaces = vec.new<uint>()
+ for di..m.decl_n:
+  dl = sm.ctx.decls[m.decl_s + di]
+  if dl.kind == DK_IFACE && doc.pub_decl(dl): ifaces.push(m.decl_s + di)
+  if dl.kind != DK_STRUCT || !doc.pub_decl(dl): continue
+  if dl.b > 0 { j_open(sb, &ss, "structs"); doc.j_struct(sm.ctx, dl, opts, sb); continue }
+  if sid = sm.struct_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
+   si = sm.structs[sid]; j_open(sb, &ss, "structs"); sb.push("{\"name\":"); push_jstr(sb, si.name)
+   if si.is_packed: sb.push(",\"packed\":true")
+   if opts.layout { sb.push(",\"size\":"); sb.push_u64(si.size); sb.push(",\"align\":"); sb.push_u64(si.align) }
+   ff = false
+   for i..si.f_n:
+    f = sm.sfields[si.f_s + i]
+    if opts.only_pub && is_priv(f.name): continue
+    j_open(sb, &ff, "fields"); sb.push("{\"name\":"); push_jstr(sb, f.name)
+    if opts.layout { sb.push(",\"offset\":"); sb.push_u64(f.off) }
+    sb.push(",\"ty\":"); push_jstr(sb, sm.fmt_ty(f.ty)); sb.push_byte('}')
+   if ff: sb.push_byte(']')
+   jline(sb, dl.line, opts.lines); sb.push_byte('}')
+ if ss: sb.push_byte(']')
+ doc.j_ifaces(sm.ctx, mi, ifaces.as_slice(), opts, sb, tmp, sm)
+
+_j_fns(sm *Sema, mi uint, opts SigsOpts, sb, tmp *Buf):
+ sf = false; m = sm.ctx.mods[mi]
+ for di..m.decl_n:
+  dl = sm.ctx.decls[m.decl_s + di]
+  if dl.kind != DK_FN: continue
+  fd = sm.ctx.fndecls[dl.a]
+  if !doc.pub_fn(sm.ctx, m, fd, opts.only_pub): continue
+  fi = lookup_fn_id(sm, mi, fd)
+  if fi == NO:
+   if fd.recv.len > 0 && fd.rtp_n == 0:
+    k = key_mi(&sm.ctx.sp, mi, fd.recv); idx = NO
+    if t = sm.gstruct_map.get(k): idx = sm.gstructs[t].decl_idx
+    elif t = sm.genum_map.get(k): idx = sm.genums[t].decl_idx
+    if idx != NO { d = sm.ctx.decls[idx]; fd.rtp_s = d.a; fd.rtp_n = d.b }
+   j_open(sb, &sf, "fns"); doc.j_fn(sm.ctx, fd, opts, sb, tmp)
+   continue
+  f = sm.fns[fi]
+  if f.is_test || f.is_priv || f.is_mono: continue
+  j_open(sb, &sf, "fns"); sb.push("{\"name\":\"")
+  if f.recv != NO { push_json_esc(sb, sm.recv_name(f.recv)); sb.push_byte('.') }
+  push_json_esc(sb, f.name); sb.push_byte('"')
+  doc.j_fparams(sm, f.par_s, f.par_n, f.ret, sb, tmp)
+  doc.j_contracts(sm.ctx, fd.req_s, fd.req_n, fd.ens_s, fd.ens_n, sb, tmp)
+  if f.err_n > 0 { sb.push(",\"errs\":["); for i..f.err_n { if i > 0: sb.push_byte(','); push_jstr(sb, sm.strs[f.err_s + i]) }; sb.push_byte(']') }
+  elif f.fallible: sb.push(",\"errs\":[\"*\"]")
+  if f.has_trust: sb.push(if f.has_arena_trust: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
+  j_uses(sb, f.decl_eff); jline(sb, f.line, opts.lines); sb.push_byte('}')
+ if sf: sb.push_byte(']')

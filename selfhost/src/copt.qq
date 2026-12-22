@@ -10,21 +10,6 @@
 import ast.*; import cgen.*; import cval.*; import tys.*
 
 struct U64Arg: ok, is_imm bool, val uint
-struct F64Ref: ok bool, plid, blid uint
-struct ByteRng: ok bool, lo, hi uint
-
-_is_loc_id(sm *Sema, eid, lid uint) bool:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid
-
-_const_byte(sm *Sema, eid uint) uint:
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind == EK_CHAR && ex.ival <= 255: return ex.ival
- if ex.kind == EK_INT && ex.ival <= 255 && !sm.is_signed(ei.ty): return ex.ival
- if ex.kind == EK_IDENT && ei.rk == RK_CONST && ei.r2 == 0 && ei.r1 <= 255 && !sm.is_signed(ei.ty): return ei.r1
- if ex.kind == EK_CAST && sm.tys[ei.ty].kind == K_INT && !sm.tys[ei.ty].flag && sm.tys[ei.ty].a == 8:
-  return _const_byte(sm, ex.b)
- 0x1000
 
 _const_i64(sm *Sema, eid uint, sg bool) (bool, uint):
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
@@ -62,13 +47,13 @@ try_emit_acc_tco(g *CGen, fid uint) bool uses alloc mem:
  d = sm.ctx.ifs[s0.a]
  if d.el_n != 0 || d.eb_n != 0 || d.has_bind || d.th_n != 1: return false
  ce = sm.ctx.exprs[d.cond]
- if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !_is_loc_id(sm, ce.b, 0): return false
+ if ce.kind != EK_BINARY || (ce.a != BO_LT && ce.a != BO_LE) || !bk_util.is_local(sm, ce.b, 0): return false
  sg = rt.flag
  kok, kv = _const_i64(sm, ce.c, sg)
  if !kok: return false
  ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
  if ts.kind != SK_RETURN || ts.a == NO: return false
- ret_p0 = _is_loc_id(sm, ts.a, 0)
+ ret_p0 = bk_util.is_local(sm, ts.a, 0)
  cok = true; cv = 0
  if !ret_p0: cok, cv = _const_i64(sm, ts.a, sg)
  if !cok: return false
@@ -113,7 +98,7 @@ try_emit_strided_byte_fill(g *CGen, st Stmt) bool uses alloc mem:
  jlid = jei.r1; nlid = nei.r1; if jlid == nlid: return false
  id0 = sm.ctx.ids[st.b]; id1 = sm.ctx.ids[st.b + 1]; s0 = sm.ctx.stmts[id0]; s1 = sm.ctx.stmts[id1]
  if s0.kind != SK_ASSIGN || sm.sinfo[id0].is_new || s0.b != AO_SET || s1.kind != SK_ASSIGN || sm.sinfo[id1].is_new || s1.b != AO_ADD: return false
- if !_is_loc_id(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
+ if !bk_util.is_local(sm, s1.a, jlid) || sm.einfo[s1.c].ty != T_U64: return false
  se = sm.ctx.exprs[s1.c]; sei = sm.einfo[s1.c]
  if se.kind != EK_IDENT || sei.rk != RK_LOCAL: return false
  slid = sei.r1; if slid == jlid || slid == nlid: return false
@@ -121,9 +106,9 @@ try_emit_strided_byte_fill(g *CGen, st Stmt) bool uses alloc mem:
  et = sm.tys[sm.einfo[s0.a].ty]; if et.kind != K_INT || et.flag || et.a != 8: return false
  bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.is_const_ptr(bt) || sm.vec_buf_elem(bt) != NO: return false
  pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
- if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || !_is_loc_id(sm, ix.b, jlid): return false
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || !bk_util.is_local(sm, ix.b, jlid): return false
  plid = pei.r1; if plid == jlid || plid == nlid || plid == slid: return false
- kv = _const_byte(sm, s0.c); if kv > 255: return false
+ kv = bk_util.const_byte(sm, s0.c); if kv > 255: return false
  is_lt = ce.a == BO_LT
  lim = next_tmp(g); s2 = next_tmp(g); s3 = next_tmp(g); s4 = next_tmp(g); hi = next_tmp(g); qp = next_tmp(g)
  w(g, "{\nif("); w_lv(g, jlid); w(g, if is_lt: "<" else: "<="); w_lv(g, nlid)
@@ -150,21 +135,6 @@ _u64_arg(sm *Sema, eid uint) U64Arg:
 _w_u64_arg(g *CGen, a U64Arg) uses alloc mem:
  if a.is_imm { wu(g, a.val); w(g, "ULL") } else { w_lv(g, a.val) }
 
-_parse_f64_ptr_idx(sm *Sema, eid, ilid uint) F64Ref:
- ex = sm.ctx.exprs[eid]
- if ex.kind != EK_INDEX || ex.flag || sm.einfo[eid].ty != T_F64: return F64Ref{}
- ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
- if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || sm.tys[aei.ty].kind != K_PTR || sm.vec_buf_elem(aei.ty) != NO || aei.r1 == ilid: return F64Ref{}
- if _is_loc_id(sm, ex.b, ilid): return F64Ref{ok=true plid=aei.r1 blid=NO}
- ie = sm.ctx.exprs[ex.b]
- if ie.kind == EK_BINARY && ie.a == BO_ADD:
-  be = if _is_loc_id(sm, ie.c, ilid): ie.b elif _is_loc_id(sm, ie.b, ilid): ie.c else: NO
-  if be != NO && sm.ctx.exprs[be].kind == EK_IDENT && sm.einfo[be].rk == RK_LOCAL && sm.einfo[be].ty == T_U64 && sm.einfo[be].r1 != ilid:
-   return F64Ref{ok=true plid=aei.r1 blid=sm.einfo[be].r1}
- F64Ref{}
-
-_not_in4(v, a, b, c, d uint) bool: v == NO || (v != a && v != b && v != c && v != d)
-
 _try_gemm_kjam(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
  if st.d != 3: return false
  sm = g.sm; klid = si.var_id
@@ -178,25 +148,25 @@ _try_gemm_kjam(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
  if sia.var_ty != T_F64 || sib.var_ty != T_U64: return false
  aik_lid = sia.var_id; brow_lid = sib.var_id; jlid = si2.var_id
  if aik_lid == klid || brow_lid == klid || jlid == klid || aik_lid == brow_lid || aik_lid == jlid || brow_lid == jlid: return false
- ar = _parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return false
+ ar = bk_util.parse_f64_ptr_idx(sm, sa.c, klid); if !ar.ok: return false
  bm = sm.ctx.exprs[sb.c]
  if bm.kind != EK_BINARY || bm.a != BO_MUL || sm.einfo[sb.c].ty != T_U64: return false
- se = if _is_loc_id(sm, bm.b, klid): bm.c elif _is_loc_id(sm, bm.c, klid): bm.b else: NO
+ se = if bk_util.is_local(sm, bm.b, klid): bm.c elif bk_util.is_local(sm, bm.c, klid): bm.b else: NO
  if se == NO: return false
  stride = _u64_arg(sm, se); if !stride.ok: return false
  jlo = _u64_arg(sm, s2.a); jhi = _u64_arg(sm, s2.b); if !jlo.ok || !jhi.ok: return false
  bs = sm.ctx.stmts[sm.ctx.ids[s2.c]]
  if bs.kind != SK_ASSIGN || bs.b != AO_ADD || sm.einfo[bs.a].ty != T_F64: return false
- cr = _parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return false
+ cr = bk_util.parse_f64_ptr_idx(sm, bs.a, jlid); if !cr.ok: return false
  if sm.is_const_ptr(sm.einfo[sm.ctx.exprs[bs.a].a].ty): return false
  me = sm.ctx.exprs[bs.c]
  if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != T_F64 || sm.einfo[me.c].ty != T_F64: return false
- be = if _is_loc_id(sm, me.b, aik_lid): me.c elif _is_loc_id(sm, me.c, aik_lid): me.b else: NO
+ be = if bk_util.is_local(sm, me.b, aik_lid): me.c elif bk_util.is_local(sm, me.c, aik_lid): me.b else: NO
  if be == NO: return false
- br = _parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return false
- if !_not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return false
- if !_not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !_not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return false
- if (!stride.is_imm && !_not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !_not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !_not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return false
+ br = bk_util.parse_f64_ptr_idx(sm, be, jlid); if !br.ok || br.blid != brow_lid: return false
+ if !bk_util.not_in4(ar.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(ar.blid, klid, aik_lid, brow_lid, jlid): return false
+ if !bk_util.not_in4(br.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(cr.plid, klid, aik_lid, brow_lid, jlid) || !bk_util.not_in4(cr.blid, klid, aik_lid, brow_lid, jlid): return false
+ if (!stride.is_imm && !bk_util.not_in4(stride.val, klid, aik_lid, brow_lid, jlid)) || (!jlo.is_imm && !bk_util.not_in4(jlo.val, klid, aik_lid, brow_lid, jlid)) || (!jhi.is_imm && !bk_util.not_in4(jhi.val, klid, aik_lid, brow_lid, jlid)): return false
  t_jl = next_tmp(g); t_jh = next_tmp(g); t_st = next_tmp(g); t_nj = next_tmp(g); t_ke = next_tmp(g)
  t_cb = next_tmp(g); t_ce = next_tmp(g); t_bb = next_tmp(g); t_be = next_tmp(g); t_ab = next_tmp(g); t_ae = next_tmp(g)
  t_cp = next_tmp(g); t_ap = next_tmp(g); t_a0 = next_tmp(g); t_a1 = next_tmp(g); t_a2 = next_tmp(g); t_a3 = next_tmp(g)
@@ -253,13 +223,13 @@ _try_byte_count(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
  if te.kind != EK_IDENT || tei.rk != RK_LOCAL || tei.r1 == klid: return false
  cnt_lid = tei.r1
  ce = sm.ctx.exprs[d.cond]; if ce.kind != EK_BINARY || ce.a != BO_EQ: return false
- ieid = NO; kval = 0x1000; kc = _const_byte(sm, ce.c); kb = _const_byte(sm, ce.b)
+ ieid = NO; kval = 0x1000; kc = bk_util.const_byte(sm, ce.c); kb = bk_util.const_byte(sm, ce.b)
  if kc <= 255 { ieid = ce.b; kval = kc } elif kb <= 255 { ieid = ce.c; kval = kb } else: return false
  ix = sm.ctx.exprs[ieid]; if ix.kind != EK_INDEX || ix.flag || cgen_rt.idx_needs_chk(g, ieid, ix): return false
  ett = sm.tys[sm.einfo[ieid].ty]; if ett.kind != K_INT || ett.flag || ett.a != 8: return false
  bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
  pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
- if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == klid || pei.r1 == cnt_lid || !_is_loc_id(sm, ix.b, klid): return false
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == klid || pei.r1 == cnt_lid || !bk_util.is_local(sm, ix.b, klid): return false
  plid = pei.r1
  blks = next_tmp(g); qp = next_tmp(g); acc = next_tmp(g); bi = next_tmp(g); ui = next_tmp(g); smt = next_tmp(g)
  w(g, "while("); w_tm(g, et); wb(g, '>'); w_lv(g, klid); w(g, "&&("); w_tm(g, et); wb(g, '-'); w_lv(g, klid); w(g, ")>=64ULL){\n")
@@ -271,33 +241,6 @@ _try_byte_count(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem:
  _w_add_cnt(g, cnt_lid, cty_id, smt)
  w_lv(g, klid); w(g, "+="); w_tm(g, blks); w(g, "<<6;\n}\n")
  true
-
-_match_byte_rng(sm *Sema, cid, clid uint) ByteRng:
- ex = sm.ctx.exprs[cid]
- if ex.kind == EK_CHAINED && ex.d == 2:
-  op0 = sm.ctx.ids[ex.c]; op1 = sm.ctx.ids[ex.c + 1]
-  if (op0 != BO_LT && op0 != BO_LE) || (op1 != BO_LT && op1 != BO_LE): return ByteRng{}
-  v0 = sm.ctx.ids[ex.a]; v1 = sm.ctx.ids[ex.a + 1]; v2 = sm.ctx.ids[ex.a + 2]
-  if !_is_loc_id(sm, v1, clid): return ByteRng{}
-  lo = _const_byte(sm, v0); hi = _const_byte(sm, v2)
-  if lo > 255 || hi > 255: return ByteRng{}
-  if op0 == BO_LT: lo++
-  if op1 == BO_LT { if hi == 0 { return ByteRng{} }; hi-- }
-  return if lo <= hi && hi <= 255: ByteRng{ok=true lo=lo hi=hi} else: ByteRng{}
- if ex.kind == EK_BINARY && ex.a == BO_EQ:
-  kc = _const_byte(sm, ex.c); kb = _const_byte(sm, ex.b)
-  if kc <= 255 && _is_loc_id(sm, ex.b, clid): return ByteRng{ok=true lo=kc hi=kc}
-  if kb <= 255 && _is_loc_id(sm, ex.c, clid): return ByteRng{ok=true lo=kb hi=kb}
- if ex.kind == EK_BINARY && ex.a == BO_LAND:
-  e0 = sm.ctx.exprs[ex.b]; e1 = sm.ctx.exprs[ex.c]
-  if e0.kind == EK_BINARY && e1.kind == EK_BINARY:
-   lo = 0x1000; hi = 0x1000
-   if (e0.a == BO_GE || e0.a == BO_GT) && _is_loc_id(sm, e0.b, clid) { lo = _const_byte(sm, e0.c); if e0.a == BO_GT { lo++ } }
-   elif (e0.a == BO_LE || e0.a == BO_LT) && _is_loc_id(sm, e0.c, clid) { lo = _const_byte(sm, e0.b); if e0.a == BO_LT { lo++ } }
-   if (e1.a == BO_LE || e1.a == BO_LT) && _is_loc_id(sm, e1.b, clid) { hi = _const_byte(sm, e1.c); if e1.a == BO_LT { if hi == 0 { return ByteRng{} }; hi-- } }
-   elif (e1.a == BO_GE || e1.a == BO_GT) && _is_loc_id(sm, e1.c, clid) { hi = _const_byte(sm, e1.b); if e1.a == BO_GT { if hi == 0 { return ByteRng{} }; hi-- } }
-   if lo <= hi && hi <= 255: return ByteRng{ok=true lo=lo hi=hi}
- ByteRng{}
 
 _inc_cnt_lid(sm *Sema, s, n, bad0, bad1, bad2 uint) (uint, uint):
  if n != 1: return (NO, 0)
@@ -316,22 +259,22 @@ _try_byte_classify(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc m
  ett = sm.tys[sm.einfo[s0.c].ty]; if ett.kind != K_INT || ett.flag || ett.a != 8: return false
  bt = sm.einfo[ix.a].ty; if sm.tys[bt].kind != K_PTR || sm.vec_buf_elem(bt) != NO: return false
  pe = sm.ctx.exprs[ix.a]; pei = sm.einfo[ix.a]
- if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == ilid || pei.r1 == clid || !_is_loc_id(sm, ix.b, ilid): return false
+ if pe.kind != EK_IDENT || pei.rk != RK_LOCAL || pei.r1 == ilid || pei.r1 == clid || !bk_util.is_local(sm, ix.b, ilid): return false
  plid = pei.r1
  s1 = sm.ctx.stmts[sm.ctx.ids[st.c + 1]]; los uint[4]; his uint[4]; lids uint[4]; ctys uint[4]; na = 0
  if s1.kind == SK_IF:
   d = sm.ctx.ifs[s1.a]; if d.has_bind || d.eb_n != 0 || d.el_n > 3: return false
-  r0 = _match_byte_rng(sm, d.cond, clid); l0, t0 = _inc_cnt_lid(sm, d.th_s, d.th_n, ilid, clid, plid)
+  r0 = bk_util.match_byte_rng(sm, d.cond, clid); l0, t0 = _inc_cnt_lid(sm, d.th_s, d.th_n, ilid, clid, plid)
   if !r0.ok || l0 == NO: return false
   los[0] = r0.lo; his[0] = r0.hi; lids[0] = l0; ctys[0] = t0; na = 1
   for q..d.el_n:
    el = sm.ctx.elifs[d.el_s + q]; if el.has_bind: return false
-   rk = _match_byte_rng(sm, el.cond, clid); lk, tk = _inc_cnt_lid(sm, el.b_s, el.b_n, ilid, clid, plid)
+   rk = bk_util.match_byte_rng(sm, el.cond, clid); lk, tk = _inc_cnt_lid(sm, el.b_s, el.b_n, ilid, clid, plid)
    if !rk.ok || lk == NO: return false
    for j..na { if !(his[j] < rk.lo || rk.hi < los[j]): return false }
    los[na] = rk.lo; his[na] = rk.hi; lids[na] = lk; ctys[na] = tk; na++
  elif s1.kind == SK_MATCH:
-  if !_is_loc_id(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return false
+  if !bk_util.is_local(sm, s1.a, clid) || s1.c == 0 || s1.c > 8: return false
   for q..s1.c:
    ar = sm.ctx.arms[s1.b + q]
    if ar.p_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD { if ar.b_n == 0 { break }; return false }
@@ -404,16 +347,16 @@ _try_iv_rot_loop(g *CGen, st Stmt, si tys.StmtInfo, et uint) bool uses alloc mem
  ao = s0.b
  if !(ao == AO_XOR || ao == AO_ADD || ao == AO_OR || ao == AO_AND) || sl.b != ao: return false
  is_k1 = false; karg = U64Arg{}
- if _is_loc_id(sm, s0.c, ilid): is_k1 = true
+ if bk_util.is_local(sm, s0.c, ilid): is_k1 = true
  else:
   he = sm.ctx.exprs[s0.c]
   if he.kind != EK_BINARY || he.a != BO_MUL || sm.einfo[s0.c].ty != T_U64: return false
-  ke = if _is_loc_id(sm, he.b, ilid): he.c elif _is_loc_id(sm, he.c, ilid): he.b else: NO
+  ke = if bk_util.is_local(sm, he.b, ilid): he.c elif bk_util.is_local(sm, he.c, ilid): he.b else: NO
   if ke == NO: return false
   karg = _u64_arg(sm, ke)
   if !karg.ok || (!karg.is_imm && (karg.val == ilid || karg.val == acc_lid)): return false
  te = sm.ctx.exprs[sl.c]
- if te.kind != EK_BINARY || (te.a != BO_SHR && te.a != BO_SHL) || sm.einfo[sl.c].ty != T_U64 || !_is_loc_id(sm, te.b, acc_lid): return false
+ if te.kind != EK_BINARY || (te.a != BO_SHR && te.a != BO_SHL) || sm.einfo[sl.c].ty != T_U64 || !bk_util.is_local(sm, te.b, acc_lid): return false
  sok, sh = _const_i64(sm, te.c, false)
  if !sok || sh == 0 || sh >= 64: return false
  sh_s = if te.a == BO_SHL: "<<" else: ">>"

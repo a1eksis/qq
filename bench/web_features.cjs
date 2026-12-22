@@ -30,6 +30,43 @@ async function main() {
       window.api = qq.instance.exports;
     });
 
+    await page.locator('#pointer-child').click();
+    assert.equal(await page.evaluate(() => api.click_count()), 1,
+      'a body pointer listener captured the child button pointer');
+    assert.equal(await page.evaluate(() => api.body_kind()), 2);
+    const button = await page.locator('#pointer-child').boundingBox();
+    await page.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
+    await page.mouse.down();
+    assert.equal(await page.evaluate(() => api.body_kind()), 1);
+    await page.evaluate(() => document.documentElement.append(document.getElementById('pointer-child')));
+    await page.mouse.move(470, 350);
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => api.body_kind()), 2,
+      'reparenting the captured child stranded the parent pointer handler');
+    await page.evaluate(() => document.body.append(document.getElementById('pointer-child')));
+    const detached = await page.locator('#pointer-child').boundingBox();
+    await page.mouse.move(detached.x + detached.width / 2, detached.y + detached.height / 2);
+    await page.mouse.down();
+    assert.equal(await page.evaluate(() => api.body_kind()), 1);
+    await page.evaluate(() => {
+      window.detachedButton = document.getElementById('pointer-child');
+      window.detachedButton.remove();
+    });
+    await page.waitForFunction(() => api.body_kind() === 2);
+    await page.mouse.move(470, 350);
+    await page.mouse.up();
+    await page.evaluate(() => {
+      document.body.append(window.detachedButton);
+      delete window.detachedButton;
+    });
+    const restored = await page.locator('#pointer-child').boundingBox();
+    await page.mouse.move(restored.x + restored.width / 2, restored.y + restored.height / 2);
+    await page.mouse.down();
+    assert.equal(await page.evaluate(() => api.body_kind()), 1,
+      'removing the captured child stranded the parent pointer handler');
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => api.body_kind()), 2);
+
     const pixels = await page.evaluate(() => {
       if (api.frame(0) !== 1) throw Error('WebGL2 unavailable');
       const canvas = document.getElementById('probe'), gl = canvas.getContext('webgl2');

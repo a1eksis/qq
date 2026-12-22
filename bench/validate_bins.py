@@ -12,7 +12,18 @@ import tempfile
 
 
 def _objdump_cmd() -> str:
-    return shutil.which("llvm-objdump") or shutil.which("objdump") or "objdump"
+    for cand in (
+        "llvm-objdump",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump-17",
+        "objdump",
+    ):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return "objdump"
 
 
 def check_objdump(path: str, label: str) -> int:

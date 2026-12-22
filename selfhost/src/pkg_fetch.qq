@@ -143,12 +143,14 @@ _curl_download(url str, dst str, max_sz str, err *str) bool uses io alloc mem st
  if rc != 0 { *err = "curl_fail"; return false }
  true
 
-fetch_index_text(sp *Pool, url str, err *str) str uses io alloc mem state:
+fetch_index_text(sp *Pool, url str, max_bytes uint, err *str) str uses io alloc mem state:
+ limit = if max_bytes > MAX_INDEX_BYTES: MAX_INDEX_BYTES else: max_bytes
+ big_err = if limit < MAX_INDEX_BYTES: "resolve_limit_index_bytes" else: "index_too_big"
  fp = file_url_path(sp, url)
  if fp.len > 0:
   if !require_real_file(sp, fp, err): return ""
   rb = str.buf_new()
-  if !_read_capped(fp, MAX_INDEX_BYTES, "read_index", "index_too_big", &rb, err) { rb.close(); return "" }
+  if !_read_capped(fp, limit, "read_index", big_err, &rb, err) { rb.close(); return "" }
   return sp.take(&rb)
  if is_http_plain(url) { *err = "insecure_http"; return "" }
  if !is_https(url) { *err = "reg_scheme_denied"; return "" }
@@ -158,7 +160,7 @@ fetch_index_text(sp *Pool, url str, err *str) str uses io alloc mem state:
  if !_curl_download(url, dst, "4194304", err) || !require_real_file(sp, dst, err):
   _=fs.remove_all(td); return ""
  rb = str.buf_new()
- ok = _read_capped(dst, MAX_INDEX_BYTES, "read_index", "index_too_big", &rb, err)
+ ok = _read_capped(dst, limit, "read_index", big_err, &rb, err)
  _=fs.remove_all(td)
  if !ok { rb.close(); return "" }
  sp.take(&rb)

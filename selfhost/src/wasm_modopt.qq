@@ -38,6 +38,7 @@ _scan_body_calls(p const *byte, s, e uint, out *Vec<uint>) uses alloc mem:
   elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (p[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
   elif op == 0x43 { pos += 4 }
   elif op == 0x44 { pos += 8 }
+  elif op == 0xfd: _ = read_simd(p, &pos, e)
   elif op == 0xfc { sub = r_uleb(p, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
   else: return
 
@@ -82,6 +83,10 @@ _op_arity(op, a uint, m *ModIR, pop, push *uint) bool:
  if op >= 0x36 && op <= 0x3e { *pop = 2; *push = 0; return true }
  if (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x66) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) || (op >= 0x92 && op <= 0x95) || (op >= 0xa0 && op <= 0xa3) { *pop = 2; *push = 1; return true }
  if op == SELECT { *pop = 3; *push = 1; return true }
+ if op == 0xfd:
+  *pop = if a == V128_LOAD || a == F32X4_SPLAT: 1 else: 2
+  *push = if a == V128_STORE: 0 else: 1
+  return true
  if op == 0xfc { if a == 0x0a || a == 0x0b { *pop = 3; *push = 0; return true } elif a <= 0x07 { *pop = 1; *push = 1; return true }; return false }
  if op == CALL:
   tid = if a < m.n_imp: (if a < m.imp_tids.len: m.imp_tids[a] else: ast.NO) elif a - m.n_imp < m.fn_tid.len: m.fn_tid[a - m.n_imp] else: ast.NO
@@ -395,6 +400,7 @@ pass_global_consts(m *ModIR) bool uses alloc mem:
       s = (s + 1) & hmask
    elif op == 0x43 { pos += 4 }
    elif op == 0x44 { pos += 8 }
+   elif op == 0xfd: _ = read_simd(bp, &pos, e)
    elif op == 0xfc { sub = r_uleb(bp, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
    else: break
  use gmap = vec.filled<uint>(hcap, ast.NO)
@@ -435,6 +441,7 @@ pass_global_consts(m *ModIR) bool uses alloc mem:
      if gid != ast.NO { buf_copy(&nbuf, bp2, run_s, op_p); gget(&nbuf, gid); run_s = pos }
    elif op == 0x43 { pos += 4 }
    elif op == 0x44 { pos += 8 }
+   elif op == 0xfd: _ = read_simd(bp2, &pos, e)
    elif op == 0xfc { sub = r_uleb(bp2, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
    else: break
   buf_copy(&nbuf, bp2, run_s, e); nbs.push(s0); nbe.push(nbuf.len)

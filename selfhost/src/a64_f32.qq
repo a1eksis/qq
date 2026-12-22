@@ -5,26 +5,18 @@ struct _Term: ptr, scale, bits uint, scaled, left bool
 
 // Only scalar-replaced, register-resident slice headers are invariant here.
 // Leave all still-required bounds checks to the ordinary scalar loop.
-_idx(g *AGen, eid, iv uint) uint uses mem:
- sm = g.sm; e = sm.ctx.exprs[eid]
- if e.kind != EK_INDEX || e.flag || sm.einfo[eid].ty != T_F32 || a64_chk.idx_needs_chk(g, eid, e): return 0
- i = sm.einfo[e.b]; base = sm.einfo[e.a]
- if sm.ctx.exprs[e.b].kind != EK_IDENT || i.rk != RK_LOCAL || i.r1 != iv || i.ty != T_U64: return 0
- if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || sm.tys[base.ty].kind != K_SLICE: return 0
- if sm.tys[base.ty].a != T_F32 || !is_sp_param(g, base.r1): return 0
+_ptr(g *AGen, id uint) uint uses mem:
+ sm = g.sm; e = sm.ctx.exprs[id]; base = sm.einfo[e.a]
+ if base.rk != RK_LOCAL || sm.tys[base.ty].kind != K_SLICE || !is_sp_param(g, base.r1): return 0
+ if a64_chk.idx_needs_chk(g, id, e): return 0
  g.loc_reg[g.sp_ptr[base.r1]]
 
-_term(g *AGen, eid, iv uint) _Term uses mem:
- sm = g.sm; e = sm.ctx.exprs[eid]
- if e.kind != EK_BINARY: return _Term{ptr=_idx(g, eid, iv)}
- if e.a != BO_MUL || sm.einfo[eid].ty != T_F32 || sm.einfo[e.b].ty != T_F32 || sm.einfo[e.c].ty != T_F32: return _Term{}
- p = _idx(g, e.b, iv); left = p == 0
- if left: p = _idx(g, e.c, iv)
- if p == 0: return _Term{}
- scale = if left: e.b else: e.c
+_term(g *AGen, t f32_loop.Term) _Term uses mem:
+ p = _ptr(g, t.idx); scale = t.scale
+ if p == 0 || scale == NO: return _Term{ptr=p}
  r = a64_reg.pinned_of(g, scale)
- if r != 0: return _Term{ptr=p scale=r scaled=true =left}
- c = a64_for.fp_const_bits(sm, scale, T_F32)
+ if r != 0: return _Term{ptr=p scale=r scaled=true left=t.left}
+ c = a64_for.fp_const_bits(g.sm, scale, T_F32)
  if !c.ok: return _Term{}
  // Match the scalar FP tree, which puts constant multipliers on the right.
  _Term{ptr=p bits=c.bits scaled=true}
@@ -61,17 +53,14 @@ _hazard(a *Asm, dst, src uint) uint uses alloc:
 /// Emit a multiple-of-16 prefix for dst[i] = (a[i] * x) +/- (b[i] * y).
 /// Either scale can be omitted. Keep the scalar rounding after each multiply.
 try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
- if !g.release || st.d != 1 || st.flag || st.f != 0 || st.filter != NO: return
+ if !g.release: return
  if g.esp != 0 || g.esp_lim < 5 || eimm < 16: return
  sm = g.sm; iv = si.var_id; ir = g.loc_reg[iv]
  if ir == 0 || ir == er || a64_reg.small_imm(sm, st.a) != 0: return
- bs = sm.ctx.stmts[sm.ctx.ids[st.c]]
- if bs.kind != SK_ASSIGN || bs.b != AO_SET || sm.einfo[bs.c].ty != T_F32: return
- e = sm.ctx.exprs[bs.c]
- if e.kind != EK_BINARY || (e.a != BO_ADD && e.a != BO_SUB): return
- dst = _idx(g, bs.a, iv)
+ e = f32_loop.parse(sm, st, iv) else return
+ dst = _ptr(g, e.dst)
  if dst == 0: return
- l = _term(g, e.b, iv); r = _term(g, e.c, iv)
+ l = _term(g, e.lhs); r = _term(g, e.rhs)
  if l.ptr == 0 || r.ptr == 0: return
  // emit_range already saved an unpinned upper bound in eslot.
  if er == 0 && eimm > 0xfff { er = 12; ld64_fp(g, er, eslot) }
@@ -88,7 +77,7 @@ try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem
  g.a.align16(); top = g.a.pos()
  _load4(&g.a, l, 10, 16, 0)
  _load4(&g.a, r, 11, 20, 1)
- op = if e.a == BO_ADD: 0x4e20d400 else: 0x4ea0d400
+ op = if e.op == BO_ADD: 0x4e20d400 else: 0x4ea0d400
  for i..4: g.a.emit(op | ((20 + i) << 16) | ((16 + i) << 5) | (16 + i))
  g.a.stp_q_off(16, 17, 9, -32); g.a.stp_q_post(18, 19, 9, 64)
  g.a.subs_imm(13, 13, 16); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))

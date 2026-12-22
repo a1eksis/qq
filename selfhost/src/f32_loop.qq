@@ -1,0 +1,34 @@
+/// Pure contiguous f32 range assignments shared by vector backends.
+import ast.*; import tys.*
+
+pkg struct Term: idx, scale uint, left bool
+pkg struct Mix: dst, op uint, lhs, rhs Term
+
+_index(sm *Sema, id, iv uint) bool:
+ e = sm.ctx.exprs[id]
+ if e.kind != EK_INDEX || e.flag || sm.einfo[id].ty != T_F32: return false
+ i = sm.einfo[e.b]
+ if sm.ctx.exprs[e.b].kind != EK_IDENT || i.rk != RK_LOCAL || i.r1 != iv || i.ty != T_U64: return false
+ base = sm.einfo[e.a]; t = sm.tys[base.ty]
+ sm.ctx.exprs[e.a].kind == EK_IDENT && (t.kind == K_ARRAY || t.kind == K_SLICE) && t.a == T_F32
+
+_term(sm *Sema, id, iv uint) ?Term:
+ e = sm.ctx.exprs[id]
+ if e.kind != EK_BINARY:
+  if _index(sm, id, iv): return Term{idx=id scale=NO}
+  return none
+ if e.a != BO_MUL || sm.einfo[id].ty != T_F32 || sm.einfo[e.b].ty != T_F32 || sm.einfo[e.c].ty != T_F32: return none
+ if _index(sm, e.b, iv): return Term{idx=e.b scale=e.c}
+ if _index(sm, e.c, iv): return Term{idx=e.c scale=e.b left=true}
+ none
+
+// Backends check address stability, scale invariance, bounds and aliases.
+pkg parse(sm *Sema, st Stmt, iv uint) ?Mix:
+ if st.d != 1 || st.flag || st.f != 0 || st.filter != NO: return none
+ s = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if s.kind != SK_ASSIGN || s.b != AO_SET || sm.einfo[s.c].ty != T_F32: return none
+ e = sm.ctx.exprs[s.c]
+ if e.kind != EK_BINARY || (e.a != BO_ADD && e.a != BO_SUB) || !_index(sm, s.a, iv): return none
+ if lhs = _term(sm, e.b, iv):
+  if rhs = _term(sm, e.c, iv): return Mix{dst=s.a op=e.a =lhs =rhs}
+ none

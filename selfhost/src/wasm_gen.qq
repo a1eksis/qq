@@ -12,7 +12,7 @@ struct WGen:
  ro_map, sdesc_map map.StrMap
  glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ext_imp, ext_list, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln Vec<uint>
  glob_base, glob_sz, rt_used, imp_trap, tr_line_imp, tr_ev_imp, tr_str_imp, tr_sv_imp, fn_base, last_err_fn, chk_idx_fn, chk_u32_fn, chk_seq_ptr_fn, chk_seq_p8_fn, chk_seq_p1_fn, chk_seq_ld64_fn, chk_seq_ld8u_fn, chk_seq_copy_fn, trap5_fn, copy16_fn, zero16_fn, mcpy_fn, mzero_fn, alloc_fn, realloc_fn, free_fn, str_eq_fn, str_eq_lit_fn, str_eq_s_fn, crc32_fn, crc32_t_off, bswap64_fn, sha256_fn, sha2_k_off, umulh_fn, init_fn, sdesc_base, sdesc_pack, zero_ro, zero_ro_sz uint
- has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, trace, is_web, is_wasi, self_nopin, has_call, cur_has_ret bool
+ has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, trace, simd, is_web, is_wasi, self_nopin, has_call, cur_has_ret bool
  err str
  cur_fn, sret_loc, self_off, self_wloc, self_i32, self_rd, scan_d, tcur, tmax, tpin, fp_loc, psp_loc, ti0, t0, t1, depth, n_prom, n_pi32, wbase, wcur, wmax, last_ret_pos, last_fp_s, last_fp_e, last_zext_e, last_lset_pos, last_lset_e, last_lset_loc, tco_kind, tco_d, tco_acc uint
  loc_off, loc_ty, loc_wloc, loc_i32, loc_nopin, loc_used, loc_wr, loc_rd, ret_s, ret_e, ret_d Vec<uint>
@@ -96,7 +96,7 @@ intern_str_desc(g *WGen, s str) uint uses alloc mem:
 need_zero_ro(g *WGen, sz uint):
  if sz > g.zero_ro_sz && sz <= 32: g.zero_ro_sz = sz
 
-emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, names const []str, is_wasi bool=false, trace bool=false) WasmOut uses alloc mem:
+emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, names const []str, is_wasi bool=false, trace bool=false, simd bool=false) WasmOut uses alloc mem:
  if is_wasi && is_test: return WasmOut{ok=false err="wasm32-wasi: test commands are unsupported" data=str.buf_new()}
  if !is_test && (entry == NO || entry >= sm.fns.len):
   return WasmOut{ok=false err="wasm: missing entry function" data=str.buf_new()}
@@ -110,7 +110,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
   vtbl_off=vec.filled<uint>(sm.iimpls.len, NO) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
   imp_trap=NO tr_line_imp=NO tr_ev_imp=NO tr_str_imp=NO tr_sv_imp=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO chk_seq_ptr_fn=NO chk_seq_p8_fn=NO chk_seq_p1_fn=NO chk_seq_ld64_fn=NO chk_seq_ld8u_fn=NO chk_seq_copy_fn=NO trap5_fn=NO copy16_fn=NO zero16_fn=NO mcpy_fn=NO mzero_fn=NO
   alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO str_eq_lit_fn=NO str_eq_s_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
-  release=release unchecked=unchecked trace=trace is_web=is_web is_wasi=is_wasi
+  release=release unchecked=unchecked trace=trace simd=simd && release && !trace is_web=is_web is_wasi=is_wasi
   err="" cur_fn=NO sret_loc=NO self_wloc=NO self_i32=NO last_fp_s=NO last_fp_e=NO last_zext_e=NO last_lset_pos=NO last_lset_e=NO last_lset_loc=NO
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_wloc=vec.new<uint>() loc_i32=vec.new<uint>() loc_nopin=vec.new<uint>() loc_used=vec.new<uint>() loc_wr=vec.new<uint>() loc_rd=vec.new<uint>()
   ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>() con=verify_contract.con_elid_new()
@@ -120,6 +120,7 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
  goff = 0
  for gi..sm.globals.len:
   gt = sm.globals[gi].ty; al = sm.ty_align(gt)
+  if g.simd && sm.tys[gt].kind == K_ARRAY && sm.ty_size(gt) >= 16: al max= 16
   goff = pool.align_u(goff, if al < 1: 1 else: al); g.glob_off.push(goff); goff += sm.ty_size(gt)
  g.glob_sz = goff
  // 2. Reachability, demand-only import scan, rodata interning

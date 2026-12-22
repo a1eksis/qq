@@ -62,7 +62,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "build" | "run" if has_delegated_target(&args[1..]) => delegate_selfhost(&args),
         "build" => cmd_build(&args[1..], stdout),
         "run" => cmd_run(&args[1..], stdout),
-        "test" if has_affected(&args[1..]) => delegate_selfhost(&args),
+        "test" if delegate_tests(&args[1..]) => delegate_selfhost(&args),
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info"
@@ -75,26 +75,41 @@ fn dispatch(stdout: &mut Output) -> i32 {
     }
 }
 
-// A filter may itself be the literal string "--affected".
-fn has_affected(args: &[String]) -> bool {
+// A test filter may itself look like a flag.
+fn delegate_tests(args: &[String]) -> bool {
     let mut flags = args.iter();
     while let Some(arg) = flags.next() {
         match arg.as_str() {
             "--affected" => return true,
             "--" => break,
-            "-k" | "--filter" | "-t" | "--target" => { flags.next(); }
+            "-k" | "--filter" => { flags.next(); }
+            "-t" | "--target" if flags.next().is_some_and(|t| is_wasm_test_target(t)) => return true,
             _ => {}
         }
     }
     false
 }
 
+fn is_wasm_test_target(t: &str) -> bool { matches!(t, "wasm32" | "wasm" | "web" | "wasm-web") }
+
+#[test]
+fn delegate_wasm_tests() {
+    for t in ["wasm32", "wasm", "web", "wasm-web"] {
+        assert!(delegate_tests(&["-t".into(), t.into()]));
+        assert!(delegate_tests(&["--filter".into(), "--affected".into(), "--target".into(), t.into()]));
+        assert!(!delegate_tests(&["-k".into(), "-t".into(), t.into()]));
+        assert!(!delegate_tests(&["--".into(), "-t".into(), t.into()]));
+    }
+    assert!(delegate_tests(&["--affected".into(), "func".into()]));
+    assert!(!delegate_tests(&["-k".into(), "--affected".into(), "-t".into(), "native".into()]));
+}
+
 fn is_delegated_target(t: &str) -> bool {
-    t.starts_with("x86_64-") || t.starts_with("x64-") || t.starts_with("linux-")
+    is_wasm_test_target(t) || t.starts_with("x86_64-") || t.starts_with("x64-") || t.starts_with("linux-")
         || matches!(
             t,
             "elf64" | "x86_64" | "pe" | "win64" | "windows-x64" | "aarch64-linux" | "arm64-linux"
-                | "wasm" | "wasm32" | "wasm32-wasi" | "web" | "wasm-web" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
+                | "wasm32-wasi" | "aarch64" | "arm64" | "macho" | "fast" | "aarch64-macos"
                 | "aarch64-raw" | "raw" | "dylib" | "so" | "dll" | "staticlib"
                 | "riscv64-linux" | "rv64-linux" | "riscv64-raw" | "rv64-raw" | "riscv32-raw" | "rv32-raw"
         )
@@ -203,9 +218,9 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq refactor rename <file> <byte-offset> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq refactor extract <file> <start> <end> <name> [--dry-run|--write] [--json] (via bin/qq)\n  \
            qq ir [--no-opt] [--release] [--unchecked] [files...]\n  \
-           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
-           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
-           qq test [-t native|interp] [--diff] [--release] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
+           qq build [-t native|aarch64|aarch64-linux|aarch64-raw|x86_64-linux|x86_64-windows|x86_64-raw|riscv64-linux|riscv64-raw|riscv32-raw|wasm32|wasm32-wasi|web|c11|dylib|so|dll|staticlib] [--export Name] [--emit-header[=out.h]] [--emit-def[=out.def]] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--no-opt] [--timings] [--json] [-o out] [files...]\n  \
+           qq run [-t native|aarch64|wasm32|web|interp] [-O0..-O3] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--json] [files...] [-- args...]\n  \
+           qq test [-t native|wasm32|web|interp] [--diff] [--release] [--wasm-simd] [--unchecked] [--warn-leaks] [--json] [--fail-only] [-k|--filter substr] [files...]\n  \
            qq test --affected Name [...] (via bin/qq)\n  \
            qq get|add|rm|sync|tidy|list|pkg-verify|cache|info [...]\n  \
            qq help <cmd> | qq lsp | qq version"

@@ -409,6 +409,16 @@ r_uleb(p const *byte, pos *uint, end uint) uint uses mem:
  trust { while *pos < end { bt = p[*pos] as uint; *pos += 1; v |= (bt & 0x7f) << sh; if (bt & 0x80) == 0 { return v }; sh += 7 } }
  v
 
+// Every bytecode walker must skip the same immediates, including memory offsets.
+read_simd(p const *byte, pos *uint, end uint) WInsn uses mem:
+ sub = r_uleb(p, pos, end)
+ if sub == V128_LOAD || sub == V128_STORE:
+  if *pos >= end || r_uleb(p, pos, end) != 0 || *pos >= end: return WInsn{op=DEL}
+  off = r_uleb(p, pos, end)
+  return WInsn{op=0xfd a=sub b=off}
+ if sub in F32X4_SPLAT,F32X4_ADD,F32X4_SUB,F32X4_MUL: return WInsn{op=0xfd a=sub}
+ WInsn{op=DEL}
+
 r_sleb(p const *byte, pos *uint, end uint) int uses mem:
  v = 0 as int; sh = 0
  trust:
@@ -435,6 +445,7 @@ decode_body(p const *byte, s, e uint, ins *Vec<WInsn>, bt *Vec<uint>) bool uses 
   elif op == I32_CONST || op == I64_CONST { ins.push(WInsn{op=op as byte a=r_sleb(p, &pos, e) as uint b=0}) }
   elif op == 0x43 { if pos + 4 > e: return false; v = 0; trust { for k..4: v |= (p[pos + k] as uint) << (k * 8) }; pos += 4; ins.push(WInsn{op=op as byte a=v b=0}) }
   elif op == 0x44 { if pos + 8 > e: return false; v = 0; trust { for k..8: v |= (p[pos + k] as uint) << (k * 8) }; pos += 8; ins.push(WInsn{op=op as byte a=v b=0}) }
+  elif op == 0xfd { w = read_simd(p, &pos, e); if w.op == DEL: return false; ins.push(w) }
   elif op == 0xfc { sub = r_uleb(p, &pos, e); if sub == 0x0a { if pos + 2 > e: return false; pos += 2 } elif sub == 0x0b { if pos + 1 > e: return false; pos += 1 } elif sub > 0x07: return false; ins.push(WInsn{op=0xfc a=sub b=0}) }
   else: return false
  pos == e
@@ -454,6 +465,7 @@ encode_insns(out *Buf, ins *Vec<WInsn>, bt *Vec<uint>) uses alloc mem:
   elif op == I64_CONST { out.push_byte(w.op); sleb(out, w.a as int) }
   elif op == 0x43 { out.push_byte(w.op); f32(out, w.a) }
   elif op == 0x44 { out.push_byte(w.op); f64(out, w.a) }
+  elif op == 0xfd: simd(out, w.a, w.b)
   elif op == 0xfc { out.push_byte(0xfc); uleb(out, w.a); if w.a == 0x0a { out.push_byte(0); out.push_byte(0) } elif w.a == 0x0b { out.push_byte(0) } }
 
 rewrite_calls(p const *byte, s, e uint, remap *Vec<uint>, out *Buf) uses alloc mem:
@@ -472,6 +484,7 @@ rewrite_calls(p const *byte, s, e uint, remap *Vec<uint>, out *Buf) uses alloc m
   elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (p[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
   elif op == 0x43 { pos += 4 }
   elif op == 0x44 { pos += 8 }
+  elif op == 0xfd: _ = read_simd(p, &pos, e)
   elif op == 0xfc { sub = r_uleb(p, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
   else { buf_copy(out, p, run_s, e); return }
  buf_copy(out, p, run_s, e)

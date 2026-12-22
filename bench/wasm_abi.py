@@ -23,12 +23,14 @@ main() {}
 EXPORTS = [f"as_{name}" for name, _ in SCALARS] + ["seed", "set_seed"]
 
 
-def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports=EXPORTS, verify=False):
+def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports=EXPORTS, verify=False, simd=False):
     command = [str(qq), "build", "-t", target]
     if release:
         command.append("--release")
     if verify:
         command.append("--verify-output")
+    if simd:
+        command.append("--wasm-simd")
     for name in exports:
         command += ["--export", name]
     command += ["-o", str(out), str(source)]
@@ -66,6 +68,62 @@ main() {}
                                        "--receipt", "-", "-o", root / "callback", source], cwd=ROOT, timeout=60)
         receipt = json.loads(raw)
         assert receipt["reachable_extern_count"] == 1 and receipt["reachable_trust_count"] == 1, receipt
+
+
+def check_simd(qq: Path, node: str, target: str):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        source = root / "mix.qq"
+        source.write_text("""mut marker byte
+mut src f32[65]
+mut dst f32[66]
+mut ones f32[66]
+reset() uses state:
+ for i..65: src[i] = i as f32
+ for i..66 { dst[i] = -1.0; ones[i] = 1.0 }
+mix(n word) uses state:
+ for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
+scale(d []f32, a,b const []f32, k f32):
+ for i..d.len: d[i] = k * a[i] - b[i]
+shift(gap word) uses state mem:
+ g = gap as uint
+ trust { scale(dst[g..g+49], dst[..49], ones[..49], 1.0) }
+at(i word) f32 uses state: dst[i as uint]
+span() uint uses state mem: ((&src[0]) as uint) - ((&marker) as uint)
+main() uses state mem:
+ reset()
+ mix(65)
+ _ = span()
+""")
+        # Tracing must keep the interpreter's layout, including observable padding.
+        subprocess.run([qq, "test", "--trace", "--release", "--wasm-simd", "-t", target, source],
+                       cwd=ROOT, timeout=30, check=True)
+        p = subprocess.run([qq, "build", "--wasm-simd", "-t", target, "-o", root / "bad", source],
+                           cwd=ROOT, timeout=30, capture_output=True, text=True)
+        assert p.returncode == 2 and "--wasm-simd requires --release" in p.stderr, p
+        for enabled in (False, True):
+            out = root / "app"
+            build(qq, target, True, out, source, ["reset", "mix", "shift", "at"], verify=True, simd=enabled)
+            wasm = out / "app.wasm" if target == "web" else out
+            # f32x4.mul must be opt-in and survive the optimizer.
+            assert (b"\xfd\xe6\x01" in wasm.read_bytes()) == enabled
+            subprocess.run([node, "-e", r"""
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+const api = new WebAssembly.Instance(mod, {env:{trap(code){throw Error('trap '+code)}}}).exports;
+for (let n = 0; n <= 66; ++n) {
+  api.reset();
+  if (n === 66) assert.throws(() => api.mix(n), /trap 5/);
+  else api.mix(n);
+  for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < Math.min(n,65) ? i*.75+.25 : -1);
+}
+for (let gap = 1; gap <= 17; ++gap) {
+  api.reset();
+  api.shift(gap);
+  for (let i = 0; i < 49; ++i) assert.equal(api.at(i+gap), -2-Math.floor(i/gap));
+}
+""", str(wasm)], check=True, timeout=30)
+    print(target, "scalar and SIMD128 tails, bounds traps and forward overlap passed")
 
 
 def node_check(wasm: Path):
@@ -332,6 +390,7 @@ if __name__ == "__main__":
     compiler = args.qq.resolve()
     for target in (["wasm32", "web"] if args.web else ["wasm32"]):
         check_receipt(compiler, target)
+        check_simd(compiler, args.node, target)
         for release in (False, True):
             check(compiler, target, release, args.tsc.resolve() if args.tsc else None)
     if not args.skip_load_traps:

@@ -3,7 +3,7 @@
 import cli_aux.*; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected, receipt str
- release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out bool
+ release, unchecked, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd bool
  stack_limit, interleave uint
  files, pargs, exports Vec<str>
 
@@ -109,6 +109,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif is_test && (a in "-k","--filter"):
    if i + 1 >= n { _ = err_arg(sub, a); fl.target = "ERR"; return fl }
    i++; fl.filter = os.argv(i)
+  elif a == "--wasm-simd": fl.simd = true
   elif a == "--release": fl.release = true
   elif str.starts_with(a, "-O") && a.len >= 3: fl.opt = a[2..]
   elif a == "--unchecked": fl.unchecked = true
@@ -130,6 +131,9 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif str.starts_with(a, "-") { _ = err_flag(sub, a); fl.target = "ERR"; return fl }
   else: fl.files.push(a)
   i++
+ if fl.simd && (!fl.release || !(_is_wasm(fl.target) || _is_web(fl.target) || _is_wasi(fl.target))):
+  io.eprintln("qq: --wasm-simd requires --release and -t wasm32, wasm32-wasi or web")
+  fl.target = "ERR"
  if fl.opt.len == 0: fl.opt = if fl.release: "3" else: "2"
  fl
 
@@ -246,7 +250,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
   if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
-_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, trace bool = false, runner ?*str = none) int:
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, trace bool = false, runner ?*str = none, simd bool = false) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
@@ -275,7 +279,7 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   use r = rv32_gen.emit_raw_ex(sm, entry, release, unchecked)
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_wasm(tgt) || _is_web(tgt) || _is_wasi(tgt):
-  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt), exports, _is_wasi(tgt), trace)
+  use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt), exports, _is_wasi(tgt), trace, simd)
   if !write_buf_out(out,r.ok,r.err,&r.data,false) || !wasm_bind.write_files(sp,out,&r.bindings): return 1
   if path = runner:
    *path = _write_wasm_runner(sp,out,is_test,_is_web(tgt),trace,&r.web)
@@ -327,11 +331,11 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
   if ir.err_tag!=0 { io.eprintln(f"qq [interp]: returned error '{sm.tag_name(ir.err_tag)}' (0x{ir.err_tag:08x})"); return 1 }
   io.eprint("qq trap "); io.eprintln(fmt_u(&sm.ctx.sp,ir.code)); return 1
  rc=if cmd=="build" && (fl.verify_out || fl.receipt.len>0) && receipt.can_verify(fl.target):
-  receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..])
+  receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..],fl.simd)
  elif cmd=="build" && _is_web(fl.target):
-  wasm_web.bundle(paths,&sm,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]),fl.exports[..])
+  wasm_web.bundle(paths,&sm,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]),fl.exports[..],fl.simd)
  elif cmd=="build" && _is_clib(fl.target): _emit_clib(paths,&sm,fl,out)
- else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..],runner=runner)
+ else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..],runner=runner,simd=fl.simd)
  if cmd=="build" && rc==0 && fl.receipt.len>0 && !receipt.can_verify(fl.target):
   rc=receipt.emit_file_receipt(paths,&sm,fl.files[..],fl.target,fl.release,out,fl.receipt)
  t3=os.now_ns()
@@ -446,7 +450,7 @@ _cmd_test(st,n uint,cmd str) int:
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""; tr_p = if fl.trace: tmp_path(&sp, "trc", ".bin") else: ""
   entry_id = if run_main: sm.main_fn else: ast.NO
-  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.trace, &js_p) == 0
+  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.trace, &js_p, fl.simd) == 0
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
    if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, []) != 0: bok = false

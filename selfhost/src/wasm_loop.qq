@@ -39,7 +39,7 @@ pkg emit_while(g *WGen, sid uint, st Stmt, si tys.StmtInfo) uses alloc mem:
  end_blk(g); end_blk(g)
 
 _ld_iv(g *WGen, iprom bool, iw, ioff uint) { if iprom: w_lget(g, iw) else: ld_fp(g, ioff) }
-_ld_bnd(g *WGen, bc bk_util.OptU, eloc uint) { if bc.ok: i64c(&g.b, bc.v) else: w_lget(g, eloc) }
+pkg load_bound(g *WGen, bc bk_util.OptU, eloc uint) { if bc.ok: i64c(&g.b, bc.v) else: w_lget(g, eloc) }
 _inc_iv(g *WGen, iprom bool, iw, ioff uint):
  if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); w_lset(g, iw) }
  else { lget(&g.b, g.fp_loc); ld_fp(g, ioff); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); mem_op(&g.b, I64_ST, 0, ioff) }
@@ -53,11 +53,12 @@ pkg emit_for_range(g *WGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if iprom { wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); w_lset(g, iw) }
  else { lget(&g.b, g.fp_loc); wasm_expr.emit_coerce(g, st.a, tys.T_U64, NO); mem_op(&g.b, I64_ST, 0, ioff) }
  if !bc.ok && !imm_b { wasm_expr.emit_coerce(g, st.b, tys.T_U64, NO); w_lset(g, eloc) }
+ if g.simd && iprom: wasm_f32.emit_prefix(g, st, si.var_id, iw, bc, eloc)
  paired = st.flag || st.filter != NO
  head_inv = !paired && !g.release && st.f > 0
  begin_blk(g, VOID); bd = g.depth
  if head_inv { begin_loop(g); _emit_invs(g, st) }
- _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
+ _ld_iv(g, iprom, iw, ioff); load_bound(g, bc, eloc)
  wasm_enc.op(&g.b, if st.flag: I64_GT_U else: I64_GE_U)
  br_if(&g.b, if head_inv: 1 else: 0)
  if !head_inv: begin_loop(g)
@@ -75,13 +76,13 @@ pkg emit_for_range(g *WGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if paired: _emit_invs(g, st)
  if st.filter != NO: end_blk(g)
  if st.flag:
-  _ld_iv(g, iprom, iw, ioff); _ld_bnd(g, bc, eloc)
+  _ld_iv(g, iprom, iw, ioff); load_bound(g, bc, eloc)
   wasm_enc.op(&g.b, I64_GE_U); br_if(&g.b, 1)
  if st.flag || head_inv { _inc_iv(g, iprom, iw, ioff); br(&g.b, 0) }
  else:
   if iprom { w_lget(g, iw); i64c(&g.b, 1); wasm_enc.op(&g.b, I64_ADD); ltee(&g.b, iw) }
   else { _inc_iv(g, false, 0, ioff); ld_fp(g, ioff) }
-  _ld_bnd(g, bc, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0)
+  load_bound(g, bc, eloc); wasm_enc.op(&g.b, I64_LT_U); br_if(&g.b, 0)
  end_blk(g); end_blk(g)
 
 pkg emit_for_iter(g *WGen, st Stmt, si tys.StmtInfo) uses alloc mem:

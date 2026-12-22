@@ -75,6 +75,69 @@ fn init_quotes_the_manifest_name() {
 }
 
 #[test]
+#[cfg(unix)]
+fn init_rejects_linked_source_directories() {
+    use std::path::PathBuf;
+
+    for lib in [false, true] {
+        for target_kind in ["absolute", "relative", "nested", "dangling"] {
+            let base = TempDir::new("init_link_base");
+            let outside = TempDir::new("init_link_outside");
+            let name = format!("{target_kind}_{}", if lib { "lib" } else { "app" });
+            let project = base.0.join(&name);
+            std::fs::create_dir(&project).unwrap();
+
+            let external_dir = match target_kind {
+                "nested" => outside.0.join("deep/source"),
+                "dangling" => outside.0.join("missing/source"),
+                _ => outside.0.clone(),
+            };
+            if target_kind != "dangling" { std::fs::create_dir_all(&external_dir).unwrap(); }
+            let target = if target_kind == "relative" {
+                PathBuf::from("../..").join(outside.0.file_name().unwrap())
+            } else {
+                external_dir.clone()
+            };
+            std::os::unix::fs::symlink(target, project.join("src")).unwrap();
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_qqc"));
+            command.current_dir(&base.0).arg("init");
+            if lib { command.arg("--lib"); }
+            let result = command.arg(&name).output().unwrap();
+            assert!(!result.status.success(), "{target_kind} src link accepted for lib={lib}");
+            let source = if lib { "lib.qq" } else { "main.qq" };
+            assert!(!external_dir.join(source).exists(), "wrote through {target_kind} src link for lib={lib}");
+            assert!(!project.join("qq.toml").exists(), "created manifest after rejecting {target_kind} src link");
+        }
+    }
+}
+
+#[test]
+fn init_preserves_existing_project_files() {
+    let dir = TempDir::new("init_existing");
+    let manifest = dir.write("project/qq.toml", "name = \"custom\"\n");
+    let source = dir.write("project/src/main.qq", "main() uint: 7\n");
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0).args(["init", "project"]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(std::fs::read_to_string(manifest).unwrap(), "name = \"custom\"\n");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "main() uint: 7\n");
+}
+
+#[test]
+fn init_creates_library_template() {
+    let dir = TempDir::new("init_library");
+    let result = Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0).args(["init", "--lib", "sample_lib"]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let manifest = std::fs::read_to_string(dir.0.join("sample_lib/qq.toml")).unwrap();
+    let source = std::fs::read_to_string(dir.0.join("sample_lib/src/lib.qq")).unwrap();
+    assert!(manifest.contains("entry = \"src/lib.qq\""), "{manifest}");
+    assert!(source.starts_with("message(s str) str:"), "{source}");
+    assert!(!source.contains("main()"), "{source}");
+}
+
+#[test]
 fn quoted_manifest_paths_select_entry_and_imports() {
     let dir = TempDir::new("quoted_paths");
     dir.write("app#1/start.qq", "import leaf\nmain() uint: leaf.get()\n");

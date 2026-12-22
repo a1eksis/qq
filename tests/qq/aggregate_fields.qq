@@ -1,0 +1,55 @@
+import std/str
+
+struct StringFields: a str,b str,tail uint
+
+StringFields.set_b(v str): b=v
+StringFields.set_b_return(v str) uint {b=v;tail}
+StringFields.set_b_explicit(v str): self.b=v
+
+_target(p *StringFields) *StringFields: p
+_set_through_call(p *StringFields,v str): _target(p).b=v
+
+test "implicit aggregate field setter preserves the receiver and neighboring fields":
+ y=StringFields{a="AA" b="BB" tail=7}
+ y.set_b("x")
+ assert(y.a=="AA"&&y.b=="x"&&y.tail==7)
+
+test "value-returning aggregate field setter preserves its receiver":
+ y=StringFields{a="AA" b="BB" tail=7}
+ n=y.set_b_return("xyz")
+ assert(n==7&&y.a=="AA"&&y.b=="xyz"&&y.tail==7)
+
+struct WrappedFields: before uint,value StringFields,after uint
+
+test "aggregate field setter preserves nested receiver storage":
+ w=WrappedFields{before=11 value=StringFields{a="AA" b="BB" tail=7} after=13}
+ w.value.set_b("xyz")
+ assert(w.before==11&&w.after==13)
+ assert(w.value.a=="AA"&&w.value.b=="xyz"&&w.value.tail==7)
+
+struct ByteFields: a bytes,b bytes,tail uint
+ByteFields.set_b(v bytes): b=v
+
+test "implicit bytes field setter copies both descriptor words":
+ a byte[2]=[1,2];b byte[2]=[3,4];c byte[3]=[5,6,7]
+ y=ByteFields{a=a[..] b=b[..] tail=9}
+ y.set_b(c[..])
+ assert(y.a.len==2&&y.a[0]==1&&y.a[1]==2)
+ assert(y.b.len==3&&y.b[0]==5&&y.b[2]==7&&y.tail==9)
+
+struct SliceFields: a []uint,b []uint,tail uint
+SliceFields.set_b(v []uint): b=v
+
+test "implicit typed slice field setter copies both descriptor words":
+ a uint[2]=[10,20];b uint[2]=[30,40];c uint[3]=[50,60,70]
+ y=SliceFields{a=a[..] b=b[..] tail=9}
+ y.set_b(c[..])
+ assert(y.a.len==2&&y.a[0]==10&&y.a[1]==20)
+ assert(y.b.len==3&&y.b[0]==50&&y.b[2]==70&&y.tail==9)
+
+test "explicit and pointer-expression aggregate field stores preserve their bases":
+ y=StringFields{a="AA" b="BB" tail=7}
+ y.set_b_explicit("explicit")
+ assert(y.a=="AA"&&y.b=="explicit"&&y.tail==7)
+ _set_through_call(&y,"pointer")
+ assert(y.a=="AA"&&y.b=="pointer"&&y.tail==7)

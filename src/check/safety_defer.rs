@@ -330,10 +330,13 @@ impl Checker<'_> {
     }
 
     pub(super) fn loop_jump(&mut self, arena: &Arena, is_break: bool, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, fe: &mut u64) {
-        let Some(depth) = sc.loops.last().map(|l| l.cleanup_depth) else { return };
+        let Some((depth, split_depth)) = sc.loops.last().map(|l| (l.cleanup_depth, l.split_depth)) else { return };
         self.run_cleanups_to(arena, depth, sum, sc, st, fe);
+        sc.splits.leave_loop(&mut st.split_facts, split_depth);
         if let Some(l) = sc.loops.last_mut() {
-            if is_break { l.brk.union_from(st); l.has_brk = true; } else { l.cont.union_from(st); l.has_cont = true; }
+            if is_break {
+                if l.has_brk { l.brk.union_from(st); } else { l.brk = st.clone(); l.has_brk = true; }
+            } else if l.has_cont { l.cont.union_from(st); } else { l.cont = st.clone(); l.has_cont = true; }
         }
     }
     fn capture_root_name<'a>(&self, arena: &'a Arena, mut id: ExprId) -> Option<&'a str> {

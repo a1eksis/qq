@@ -83,7 +83,6 @@ _scan_literal(path_name,display,needle str,ignore_case,count_mode,files_mode boo
    col=_literal_column(line,needle,ignore_case)
    if col as hit:
     file_hits++
-    stats.matches++
     _emit_line(out,display,line_no,hit+1,line,count_mode,files_mode)
    line_no++; start=end+1
   if start<raw.len:
@@ -91,9 +90,8 @@ _scan_literal(path_name,display,needle str,ignore_case,count_mode,files_mode boo
    col=_literal_column(line,needle,ignore_case)
    if col as hit:
     file_hits++
-    stats.matches++
     _emit_line(out,display,line_no,hit+1,line,count_mode,files_mode)
- if count_mode||files_mode: stats.matches+=file_hits
+ stats.matches+=file_hits
  if count_mode && !files_mode: out.push(f"{display}:{file_hits}\n")
  if files_mode && file_hits>0: out.push(f"{display}\n")
  stats.files++
@@ -270,3 +268,15 @@ test "literal count mode counts each line once and stays line scoped":
  out.clear(); st=RunStats{}
  _= _scan_literal(p.as_str(),"count.txt","\r",false,true,false,DEFAULT_MAX_BYTES,&out,&st)
  assert(st.matches==1&&out.as_str()=="count.txt:1\n")
+
+test "fallback count and file-list summaries count matching lines once":
+ td=fs.temp_dir_new("qq_flexgrep_")?
+ p=path.join(td.as_str(),"count.txt")
+ defer: _=fs.remove_all(td.as_str())
+ fs.write_all(p.as_str(),"needle NEEDLE\nordinary needle\n")?
+ out=str.buf_new(); st=RunStats{}
+ _= _scan_literal(p.as_str(),"count.txt","needle",true,true,false,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&out.as_str()=="count.txt:2\n")
+ out.clear(); st=RunStats{}
+ _= _scan_literal(p.as_str(),"count.txt","needle",true,false,true,DEFAULT_MAX_BYTES,&out,&st)
+ assert(st.matches==2&&out.as_str()=="count.txt\n")

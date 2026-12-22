@@ -310,6 +310,7 @@ impl Checker<'_> {
         let mut bad_interior = false;
         bindings(first, en, &mut |i, b, ty| {
             let bv = sc.def_var((8 + i as u32, a.span.start), b);
+            sc.splits.set_depth(bv, sc.splits.depth + 1);
             if sum.is_move_ty(&self.types, ty) {
                 if borrowed {
                     if !sc.in_trust && !sc.fn_has_mem && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), ty, &mut Vec::new()) {

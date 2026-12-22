@@ -4,6 +4,9 @@ FL_CLOSED = 1 as byte; FL_MOVED = 2 as byte; FL_ALIAS = 4 as byte; FL_PAL = 8 as
 FL_RAII = 16 as byte; FL_DEFER = 32 as byte; FL_RD = 48 as byte; FL_EDGED = 64 as byte; FL_STORED = 128 as byte
 FL_FLOW = 0x8f as byte; FL_FLOW_WORD = (FL_FLOW as uint)*0x0101010101010101
 CK_RAII = 1; CK_DEFER = 2; CK_IMP = 3; CK_PENDING = 4
+struct SplitBound: n uint, local bool
+struct SplitSpan: root uint, lo,hi SplitBound
+struct SplitFact: vid, depth uint, span SplitSpan
 
 SLICE_PARAM = 1 << 61; ROW_TABLE = 1 << 60 // Tag incoming data separately from its descriptor.
 struct Storage: vid, mask uint, isolated bool
@@ -31,9 +34,10 @@ struct State:
  pointers Vec<Pointer>
  independent Vec<Storage>
  inv_own Vec<Invalidation>
+ split_facts Vec<SplitFact>
  param_views,param_roots uint, diverged bool
 
-struct LoopEdges: cleanup_depth uint, brk, cont State, has_brk, has_cont, in_index bool
+struct LoopEdges: cleanup_depth, split_depth uint, brk, cont State, has_brk, has_cont, in_index bool
 
 struct CleanupMark: flags, paths uint
 struct LocalName: name str, binding SourceLoc
@@ -79,7 +83,7 @@ OwnPair.close() uses alloc { b.close(); a.close() }
 RetSnap.close() uses alloc { own.close(); vids.close() }
 
 state_new(nloc uint) State uses alloc:
- State{flags=vec.zeros<byte>(nloc) live=vec.zeros<byte>(nloc) cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>()}
+ State{flags=vec.zeros<byte>(nloc) live=vec.zeros<byte>(nloc) cpaths=vec.new<CPath>() dpaths=vec.new<CPath>() borrows=vec.new<BEdge>() arena=vec.new<BEdge>() glob_alias=vec.new<BEdge>() inv_own=vec.new<Invalidation>() split_facts=vec.new<SplitFact>()}
 
 _copy_pod<T>(dst *Vec<T>, src *Vec<T>) uses alloc:
  assert(!T.has_close)
@@ -151,20 +155,12 @@ state_union_chg(dst *State, src *State, source_first bool=false) bool uses alloc
  if dst.cpaths.len>0 && drop_field.join_old(dst,src): ch=true
  for cp in src.cpaths { if drop_field.join_new(dst,cp): ch=true }
  if drop_live.union_live(dst, src): ch = true
- safety_arena.join_refs(dst,src,source_first) || ch
+ sf=safety_split.join_split_facts(dst,src); rf=safety_arena.join_refs(dst,src,source_first)
+ sf || rf || ch
 
 state_edge_union(dst *State, has *bool, src *State) uses alloc:
  if !*has { *has = true; state_reset_copy(dst, src) }
  else: _=state_union_chg(dst, src)
-
-loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
- if sc.loops.len == 0: return
- i = sc.loops.len - 1
- if is_brk:
-  if !sc.loops[i].has_brk { nb = safety_defer.state_take_clone(sc, st); safety_defer.move_empty(&sc.loops[i].brk,&nb); sc.loops[i].has_brk = true }
-  else: _=state_union_chg(&sc.loops[i].brk, st)
- elif !sc.loops[i].has_cont { nc = safety_defer.state_take_clone(sc, st); safety_defer.move_empty(&sc.loops[i].cont,&nc); sc.loops[i].has_cont = true }
- else: _=state_union_chg(&sc.loops[i].cont, st)
 
 _binding_flags(fl byte,esc,pa bool) byte:
  (fl & (~(FL_FLOW | FL_EDGED))) | (if esc: FL_ALIAS else: 0) | (if pa: FL_PAL else: 0)
@@ -374,7 +370,7 @@ invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col u
 
 invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=NO, view_slot bool=false) uses alloc mem io:
  sm=sc.sm; store=key==(target|(1<<30))
- if store && sm.einfo[target].rk==RK_LOCAL: safety_split.forget_views(sc,sm.einfo[target].r1)
+ if store && sm.einfo[target].rk==RK_LOCAL: safety_split.forget_views(sc,st,sm.einfo[target].r1)
  if store && st.dpaths.len>0: safety_defer.check_defer_write(sc,st,target,fi,ln,col)
  if !store && (sm.einfo[target].rk==RK_FIELD || safety_pointer.pointer_alias(sc,st,target)):
   safety_pointee.affect_pointers(sc,st,target,key,fi,ln,col,"")

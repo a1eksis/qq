@@ -229,8 +229,8 @@ _stlf_pass(cp const *byte, ip *XInsn, m, tu uint) uses mem:
    if (wm & (1 << RBP)) != 0: smask = 0
    elif wm != 0 { for j..8 { b = 1 << j; if (smask & b) != 0 && (wm & (1 << (sreg[j] as uint))) != 0: smask &= ~b } }
 
-_dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) uses mem:
- is_tgt = tu as const *byte; dd int[8]; di uint[8]; dmask = 0; dn = 0; zm = 0
+_dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
+ is_tgt = tu as const *byte; dd int[8]; di uint[8]; dmask = 0; dn = 0; zm = 0; chg = false
  for i..m:
   if is_tgt[i] != 0 { zm = 0; dmask = 0 }
   x = ip[i]; k = x.kind; if k == XI_DEAD: continue
@@ -238,7 +238,7 @@ _dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) uses mem:
   if k == XI_RAW { rd, wr, mem = x64_opt2.raw_rw(cp, x.off, x.len); if mem || rd == _ALL { dmask = 0; zm = 0 } else { zm &= ~wr }; continue }
   if k == XI_MOV_RI && x.sz == 1:
    bit = 1 << (x.r1 as uint)
-   if (zm & bit) != 0 && (lout[i] & _FL) == 0 { _kill(ip, i); continue }
+   if (zm & bit) != 0 && (lout[i] & _FL) == 0 { _kill(ip, i); chg = true; continue }
    zm |= bit; continue
   if k == XI_CALL || k == XI_PROLOG || k == XI_RET || k == XI_LEAVE || x64_is_j(k) { zm = 0; dmask = 0; continue }
   if (k == XI_LEA && x.r2 == (RBP as byte)) || (k == XI_LEA_IDX && (x.r2 == (RBP as byte) || x.sz == (RBP as byte))) || ((k == XI_LOAD || k == XI_LOAD_S) && x.r2 != (RBP as byte)) || (k == XI_CMP_M && x.r1 != (RBP as byte)):
@@ -249,9 +249,10 @@ _dse_pass(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) uses mem:
    d = x.aux; nb = if x.sz == 3: 1 as int else: 8; for j..8 { b = 1 << j; if (dmask & b) != 0 && dd[j] < d + nb && d < dd[j] + 8: dmask &= ~b }
   elif (k == XI_STORE || k == XI_STORE_I) && x.r1 == (RBP as byte):
    d = x.aux; nb = x.sz as int; hit = 8
-   if dmask != 0 { for j..8 { b = 1 << j; if (dmask & b) != 0 { if k == XI_STORE && x.sz == 8 && dd[j] == d { _kill(ip, di[j]); dmask &= ~b; hit = j } elif dd[j] < d + nb && d < dd[j] + 8 { dmask &= ~b } }; if hit == 8 && (dmask & b) == 0: hit = j } } else: hit = 0
+   if dmask != 0 { for j..8 { b = 1 << j; if (dmask & b) != 0 { if k == XI_STORE && x.sz == 8 && dd[j] == d { _kill(ip, di[j]); chg = true; dmask &= ~b; hit = j } elif dd[j] < d + nb && d < dd[j] + 8 { dmask &= ~b } }; if hit == 8 && (dmask & b) == 0: hit = j } } else: hit = 0
    if k == XI_STORE && x.sz == 8 { if hit == 8 { hit = dn & 7; dn++ }; dd[hit] = d; di[hit] = i; dmask |= 1 << hit }
   wm = xinsn_writes(x); if (wm & (1 << RBP)) != 0 { dmask = 0 }; zm &= ~wm
+ chg
 
 _fold_lea(ip *XInsn, m, i, n uint, is_tgt const *byte, lin const *uint, lout *uint) bool uses mem:
  x = ip[i]; r = x.r1; b = x.r2; d1 = x.aux; rb = 1 << (r as uint); bb = 1 << (b as uint)
@@ -433,8 +434,13 @@ _opt_fn_impl(a *Asm, pro_keep uint) uses alloc mem:
  tu = a.is_tgt.ptr as uint; iu = a.ins.ptr as uint; nu = a.noff.ptr as uint; cu = a.code.ptr as uint; ip = iu as *XInsn; np = nu as *uint; cp = cu as const *byte
  use lv_in = vec.with_cap<uint>(m + 1); use lv_out = vec.with_cap<uint>(m + 1); use lv_rd = vec.with_cap<uint>(m); use lv_wr = vec.with_cap<uint>(m)
  lv_in.len = m + 1; lv_out.len = m + 1; lv_rd.len = m; lv_wr.len = m; lip = lv_in.ptr; lop = lv_out.ptr; lrp = lv_rd.ptr; lwp = lv_wr.ptr
- has_j = _cfg_pass(ip, m, tu); _stlf_pass(cp, ip, m, tu); _liveness(cp, ip, m, tu, lip, lop, lrp, lwp); _dse_pass(cp, ip, m, tu, lop); _liveness(cp, ip, m, tu, lip, lop, lrp, lwp)
- if _peep_pass(ip, m, tu, lip, lop) || x64_opt2.peep_ext(cu as *byte, ip, m, tu, lop) { _stlf_pass(cp, ip, m, tu); _liveness(cp, ip, m, tu, lip, lop, lrp, lwp); _= _peep_pass(ip, m, tu, lip, lop); _= x64_opt2.peep_ext(cu as *byte, ip, m, tu, lop); if has_j { has_j = _cfg_pass(ip, m, tu) }; _liveness(cp, ip, m, tu, lip, lop, lrp, lwp) }
+ has_j = _cfg_pass(ip, m, tu); _stlf_pass(cp, ip, m, tu); _liveness(cp, ip, m, tu, lip, lop, lrp, lwp)
+ if _dse_pass(cp, ip, m, tu, lop): _liveness(cp, ip, m, tu, lip, lop, lrp, lwp)
+ if _peep_pass(ip, m, tu, lip, lop) || x64_opt2.peep_ext(cu as *byte, ip, m, tu, lop):
+  _stlf_pass(cp, ip, m, tu); _liveness(cp, ip, m, tu, lip, lop, lrp, lwp)
+  p2 = _peep_pass(ip, m, tu, lip, lop); e2 = x64_opt2.peep_ext(cu as *byte, ip, m, tu, lop)
+  if has_j && (p2 || e2): has_j = _cfg_pass(ip, m, tu)
+  if p2 || e2: _liveness(cp, ip, m, tu, lip, lop, lrp, lwp)
  biased = has_pro && !a.fn_raw_rbp && _rbp_bias_pass(ip, m)
  _store_imm_pass(ip, m, tu, biased, lip, lop)
  cur = 0

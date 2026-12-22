@@ -1,7 +1,9 @@
 //! E132 checks across independent operands of a call, record or array.
 mod fields;
 mod mutations;
+mod ranges;
 pub(super) use fields::std_container_ext_mut_ptr;
+pub(super) use ranges::{Bound, Range, SplitState, Splits, Writer};
 
 use super::collect::Checker;
 use super::fx::{FxSet, NO_TY};
@@ -13,67 +15,32 @@ use super::*;
 
 type Inputs<'a> = (&'a Arena, &'a SafetySummaries, &'a State);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    Constant(u64),
-    Local(VarId),
-}
-
-impl Bound {
-    fn strictly_before(self, other: Self) -> bool {
-        matches!((self, other), (Self::Constant(a), Self::Constant(b)) if a < b)
-    }
-    fn at_most(self, other: Self) -> bool {
-        self == other || self.strictly_before(other)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Range {
-    root: VarId,
-    lo: Bound,
-    hi: Bound,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Writer {
-    Local(VarId, Option<VarId>),
-    Slice(Range),
-}
-
-impl Range {
-    fn touches(self, v: VarId) -> bool {
-        self.root == v || self.lo == Bound::Local(v) || self.hi == Bound::Local(v)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Splits {
-    named: Vec<(VarId, u32, Range)>,
-    pub depth: u32,
-    addressed: Vec<VarId>,
-}
-
 impl SCtx {
-    pub(super) fn forget_views(&mut self, v: VarId) {
-        self.splits.forget(v);
+    pub(super) fn forget_views(&mut self, st: &mut State, v: VarId) {
+        st.split_facts.forget(v);
         self.forget_records(v, None);
         self.auto.guard_views.retain(|&(p, g)| p != v && g != v);
+    }
+
+    pub(super) fn remember_split(&self, st: &mut State, v: VarId, depth: u32, range: Range) {
+        if self.splits.addressed.iter().any(|&a| a == v || range.touches(a)) { return; }
+        st.split_facts.remember(v, depth, range);
     }
 }
 
 impl Checker<'_> {
-    pub(super) fn separate_slices(&self, sc: &mut SCtx, writer: Writer, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<u64>) -> bool {
-        let Some(y) = sc.splits.get(b) else { return false };
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn separate_slices(&self, sc: &mut SCtx, st: &State, writer: Writer, b: VarId, key: u32, via: Option<Inputs<'_>>, chain: &mut Option<u64>) -> bool {
+        let Some(y) = st.split_facts.get(b) else { return false };
         let x = match writer {
             Writer::Slice(x) => x,
-            Writer::Local(a, _) => match sc.splits.get(a) { Some(x) => x, None => return false },
+            Writer::Local(a, _) => match st.split_facts.get(a) { Some(x) => x, None => return false },
         };
         sc.auto.proof_uses += 1;
-        if sc.splits.separate(x, y) { return true; }
+        if st.split_facts.separate(x, y) { return true; }
         // Only live views passed together in this call can witness a chain.
         let (Writer::Local(a, _), Some(ctx)) = (writer, via) else { return false };
-        if sc.in_trust || sc.splits.named.len() < 3 { return false; }
+        if sc.in_trust || st.split_facts.named.len() < 3 { return false; }
         let call = ExprId(key ^ (1 << 30));
         let Some((Expr::Call { args, .. }, _)) = ctx.0.exprs.get(call.0 as usize) else { return false };
         let n = args.len();
@@ -249,16 +216,16 @@ impl Checker<'_> {
     }
 
     // Compound assignment and increment change the local. Passing a slice by value does not.
-    pub(super) fn retire_views(&self, sc: &mut SCtx, target: ExprId) {
-        if sc.splits.named.is_empty() && sc.auto.guard_views.is_empty()
+    pub(super) fn retire_views(&self, sc: &mut SCtx, st: &mut State, target: ExprId) {
+        if st.split_facts.is_empty() && sc.auto.guard_views.is_empty()
             && sc.auto.string_records.is_empty() && sc.auto.wrapper_slots.is_empty() { return; }
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&target)
-            && let Some(v) = sc.lookup(n) { sc.forget_views(v); }
+            && let Some(v) = sc.lookup(n) { sc.forget_views(st, v); }
     }
 
-    pub(super) fn take_local_address(&self, sc: &mut SCtx, v: VarId, ty: TyId) {
+    pub(super) fn take_local_address(&self, sc: &mut SCtx, st: &mut State, v: VarId, ty: TyId) {
         sc.auto.pointees.remove(&v);
-        sc.forget_views(v);
+        sc.forget_views(st, v);
         if ty != NO_TY && matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes | Ty::Int { bits: 64, signed: false })
             && !sc.splits.addressed.contains(&v) { sc.splits.addressed.push(v); }
     }
@@ -266,9 +233,9 @@ impl Checker<'_> {
     // Direct slices of one scalar array have a common origin. A slice descriptor
     // and a dynamic split point must stay fixed during argument evaluation.
     // Only read local bounds when every intervening operand is side-effect-free.
-    pub(super) fn slice_arg(&self, arena: &Arena, sc: &SCtx, mut id: ExprId, dynamic: bool) -> Option<Range> {
+    pub(super) fn slice_arg(&self, arena: &Arena, sc: &SCtx, st: &State, mut id: ExprId, dynamic: bool) -> Option<Range> {
         if dynamic && let Some(ExprRes::Local(name)) = self.expr_res.get(&id) {
-            return sc.splits.get(sc.lookup(name)?);
+            return st.split_facts.get(sc.lookup(name)?);
         }
         // An outer [..] preserves the inner range without evaluating any new bounds.
         while let Expr::Slice { base, start: None, end: None } = *arena.get_expr(id).0
@@ -304,18 +271,18 @@ impl Checker<'_> {
     // Each slice checks lo <= hi before the call. A path therefore proves the
     // first slice ends before the last begins, regardless of argument order.
     // The mask uses source positions so intervening scalars never inherit the proof.
-    fn slice_chain(&self, arena: &Arena, sc: &mut SCtx, args: &[CallArg]) -> u64 {
+    fn slice_chain(&self, arena: &Arena, sc: &mut SCtx, st: &State, args: &[CallArg]) -> u64 {
         let mut mask = 0;
         let mut spans: Vec<Range> = Vec::with_capacity(args.len());
         for (k, arg) in args.iter().enumerate() {
             if self.scalar_leaf(arena, arg.value, false) { continue; }
-            let Some(r) = self.slice_arg(arena, sc, arg.value, true) else { return 0 };
+            let Some(r) = self.slice_arg(arena, sc, st, arg.value, true) else { return 0 };
             if sc.splits.addressed.iter().any(|&v| r.touches(v)) { return 0; }
             mask |= 1 << k;
             spans.push(r);
         }
         let n = spans.len();
-        if n < 3 || !sc.splits.align(&mut spans) { return 0; }
+        if n < 3 || !st.split_facts.align(&mut spans) { return 0; }
         let mut before = [0u64; 64];
         for (i, a) in spans.iter().enumerate() {
             for (j, b) in spans.iter().enumerate() {

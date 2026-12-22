@@ -1,6 +1,6 @@
 /// Scoped `defer` (LIFO) and snapshotted `use` RAII cleanup execution for safety analysis.
 
-import ast.*; import safety_state.*; import safety_util.*; import tys.*
+import ast.*; import safety_state.*; import safety_split.*; import safety_util.*; import tys.*
 
 rsnap_new() RetSnap: RetSnap{has=false fi=0 ln=0 col=0 eid=0 own=own_new() vids=vec.new<uint>()}
 rsnap_clear(r *RetSnap) { r.has = false; r.field=0; r.own.b.clear(); r.own.a.clear(); r.vids.clear() }
@@ -416,6 +416,18 @@ run_block_cleanups_ret(sc *SCtx, from uint, st *State, fe *uint) uses alloc mem 
  sn = RetSnap{has=has fi=fi ln=ln col=col eid=eid field=sc.ret_snap.field own=OwnPair{b=ob a=oa} vids=vs}
  run_cleanups_checking_ret(sc, from, &sn, st, fe)
 
+loop_edge(sc *SCtx, is_brk bool, st *State) uses alloc:
+ if sc.loops.len == 0: return
+ i = sc.loops.len - 1; edge = state_take_clone(sc, st)
+ sc.splits.leave_loop(&edge,sc.loops[i].split_depth)
+ if is_brk:
+  if !sc.loops[i].has_brk { move_empty(&sc.loops[i].brk,&edge); sc.loops[i].has_brk = true }
+  else: _=state_union_chg(&sc.loops[i].brk,&edge)
+ else:
+  if !sc.loops[i].has_cont { move_empty(&sc.loops[i].cont,&edge); sc.loops[i].has_cont = true }
+  else: _=state_union_chg(&sc.loops[i].cont,&edge)
+ state_put(sc,edge)
+
 loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
  if sc.loops.len == 0: return
  d = sc.loops[sc.loops.len - 1].cleanup_depth
@@ -423,7 +435,7 @@ loop_jump(sc *SCtx, is_brk bool, st *State, fe *uint) uses alloc mem io:
  loop_edge(sc, is_brk, st)
 
 state_reset_n(st *State, nloc uint) uses alloc:
- st.flags.reset_zeros(nloc); st.live.reset_zeros(nloc)
+ st.flags.reset_zeros(nloc); st.live.reset_zeros(nloc); st.split_facts.clear()
  st.first.clear(); st.cpaths.clear(); st.dpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear()
  st.param_views=0; st.param_roots=0; st.diverged = false
 

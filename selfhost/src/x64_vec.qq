@@ -1,5 +1,5 @@
 /// Direct x86-64 Phase 3 baseline SSE2 SIMD kernels and fast memory/string primitives:
-/// 1) Baseline SSE2 128-bit integer encoders (100% SSE2; safe on Blink, Unicorn, Rosetta 2)
+/// 1) Baseline SSE2 128-bit integer encoders (100% SSE2, safe on Blink, Unicorn, Rosetta 2)
 /// 2) Fast SSE2 runtime thunks (`RT_MEMMOVE`, `RT_MEMZERO`, `RT_STR_EQ`) honoring exact ABI contracts
 /// 3) Inline overlap-safe 16..64B SSE2 copy/zero (`emit_copy_sse2`, `emit_zero_sse2`)
 /// 4) 32B/iter SSE2 byte search (`emit_find_byte_sse2`) for `str.split_once` & `str.index_of_byte`
@@ -67,15 +67,22 @@ emit_zero_sse2(a *Asm, n uint) uses alloc:
 emit_memmove_fast(a *Asm) uint uses alloc:
  p = a.pos()
  a.test_(RCX, RCX); j0 = a.jcc_rel32(CC_E)
- a.cmp(R10, R11); j1 = a.jcc_rel32(CC_E); jbwd = a.jcc_rel32(CC_A)
- lf32 = a.pos()
+ a.mov_rr(RAX, R10); a.sub(RAX, R11); j1 = a.jcc_rel32(CC_E)
+ a.cmp(RAX, RCX); jbwd = a.jcc_rel32(CC_B)
+ a.cmp_i(RCX, 64); jf32 = a.jcc_rel32(CC_B)
+ lf64 = a.pos()
+ ld_ups(a, 0, R11, 0); ld_ups(a, 1, R11, 16); st_ups(a, R10, 0, 0); st_ups(a, R10, 16, 1)
+ ld_ups(a, 0, R11, 32); ld_ups(a, 1, R11, 48); st_ups(a, R10, 32, 0); st_ups(a, R10, 48, 1)
+ a.add_i(R11, 64); a.add_i(R10, 64); a.sub_i(RCX, 64); a.cmp_i(RCX, 64); a.jcc_pos(CC_AE, lf64)
+ a.patch_here(jf32)
  a.cmp_i(RCX, 32); jf16 = a.jcc_rel32(CC_B)
  ld_ups(a, 0, R11, 0); ld_ups(a, 1, R11, 16); st_ups(a, R10, 0, 0); st_ups(a, R10, 16, 1)
- a.add_i(R11, 32); a.add_i(R10, 32); a.sub_i(RCX, 32); a.jmp_pos(lf32)
+ a.add_i(R11, 32); a.add_i(R10, 32); a.sub_i(RCX, 32)
  a.patch_here(jf16)
  a.cmp_i(RCX, 16); jf8 = a.jcc_rel32(CC_B)
  ld_ups(a, 0, R11, 0); st_ups(a, R10, 0, 0); a.add_i(R11, 16); a.add_i(R10, 16); a.sub_i(RCX, 16)
  a.patch_here(jf8)
+ a.test_(RCX, RCX); jfd = a.jcc_rel32(CC_E)
  a.cmp_i(RCX, 8); jf4 = a.jcc_rel32(CC_B)
  a.load(RAX, R11, 0, 8); a.store(R10, 0, RAX, 8); a.add_i(R11, 8); a.add_i(R10, 8); a.sub_i(RCX, 8)
  a.patch_here(jf4)
@@ -109,7 +116,7 @@ emit_memmove_fast(a *Asm) uint uses alloc:
  a.patch_here(jb1)
  a.test_(RCX, RCX); jb0 = a.jcc_rel32(CC_E)
  a.load(RAX, R11, -1, 1); a.store(R10, -1, RAX, 1)
- a.patch_here(j0); a.patch_here(j1); a.patch_here(jf0); a.patch_here(jdone); a.patch_here(jb0)
+ a.patch_here(j0); a.patch_here(j1); a.patch_here(jfd); a.patch_here(jf0); a.patch_here(jdone); a.patch_here(jb0)
  a.ret_(); p
 
 // Private ABI: R10=dst, RCX=n. Clobbers ONLY {RAX, R10, RCX, XMM0}.
@@ -437,7 +444,7 @@ try_sse2_classify_bytes(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool us
  reset_tmp(g, m0); true
 
 // --- 8. 4x SIB-unrolled strided constant byte fill (`while j <= n { p[j] = C; j += step }`) ---
-/// Emits a 4x-unrolled SIB prefix before the normal `while` loop; uses ONLY {RAX, RCX, RDX, R10, R11}.
+/// Emits a 4x-unrolled SIB prefix before the normal `while` loop, using ONLY {RAX, RCX, RDX, R10, R11}.
 try_strided_byte_fill(g *XGen, st Stmt) uses alloc mem:
  if st.flag || st.c != 2 || (!g.release && st.f > 0): return
  sm = g.sm; ce = sm.ctx.exprs[st.a]

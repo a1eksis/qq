@@ -152,8 +152,10 @@ fn selfhost_exe_from(exe: &Path) -> Option<PathBuf> {
         let mut cand = bin_dir.join("qq");
         cand.set_extension(env::consts::EXE_EXTENSION);
         if !project::trusted_real_file(&cand, uid) { continue; }
-        if let Ok(canon) = fs::canonicalize(&cand) && canon != seed && canon.starts_with(root) {
-            return Some(canon);
+        // `root`, `bin_dir`, and `cand` have all been canonicalized or rejected
+        // when symlinked above, so a second realpath lookup is redundant.
+        if cand != seed && cand.starts_with(root) {
+            return Some(cand);
         }
     }
     None

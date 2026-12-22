@@ -262,6 +262,7 @@ impl Checker<'_> {
         // Resolve the source before shadowing it in "if x=x".
         let mut owners = self.expr_owners(arena, id, sum, sc, st);
         let var = sc.intern_vid((4, id.0), name);
+        sc.splits.set_depth(var, sc.splits.depth + 1);
         self.bind_string_child(sum, sc, var, id);
         let inner_ty = if ty == NO_TY { None } else { self.types.unwrap_opt(ty) };
         let payload = inner_ty.filter(|&inner| sum.is_move_ty(&self.types, inner));
@@ -365,7 +366,7 @@ impl Checker<'_> {
                              v: VarId, replace: Option<Binding>) {
         if replace.is_some() {
             sc.auto.pointees.remove(&v);
-            sc.forget_views(v);
+            sc.forget_views(st, v);
         }
         let Some(bits) = st.live.remove(&v) else { return };
         let idx = sc.auto.ids[&v];

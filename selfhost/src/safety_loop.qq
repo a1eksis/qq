@@ -136,18 +136,19 @@ analyze(sc *SCtx, cond, v0, v1 uint, v0e_in, v0pa_in bool, v0o_in *OwnPair, cc b
    // The false edge has evaluated the condition but never enters the binding.
    state_reset_copy(&post,&ls)
    if v0 != NO:
+    sc.splits.register(v0,sc.splits.depth+1)
     owners = expr_owners(sc, cond, &ls)
     take = patterns.bind_cond(sc,&ls,cond,v0,cc,v0e,v0pa,drop_live.AK_STMT,w_sid,&owners)
-  elif v0 != NO: state_bind_ref(&ls,v0,v0e_in,v0pa_in,v0o_in)
+  elif v0 != NO { sc.splits.register(v0,sc.splits.depth+1); state_bind_ref(&ls,v0,v0e_in,v0pa_in,v0o_in) }
   if v0 != NO && w_ty != NO: safety_index.note_const_view(sc, v0, w_ty)
-  if v1 != NO: state_bind(&ls, v1, false, false, own_new())
+  if v1 != NO { sc.splits.register(v1,sc.splits.depth+1); state_bind(&ls, v1, false, false, own_new()) }
   if flt != NO: _=safety_expr.safety_expr(sc, flt, &ls, drop_live.DEST_READ)
   mark = sc.cleanups.len
   if take: drop_live.reg_elig(sc, &ls, v0, w_ty, w_fi, w_ln, w_col, false, false)
   lcm = if in_ > 0: sc.cleanups.len else: mark
-  sc.loops.push(LoopEdges{cleanup_depth=lcm brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
+  sc.loops.push(LoopEdges{cleanup_depth=lcm split_depth=sc.splits.depth+1 brk=state_new(0) cont=state_new(0) in_index=sc.idx_own.len>sc.idx_base})
   // A false filter goes straight to the next element, bypassing the body.
-  if flt!=NO: loop_edge(sc,false,&ls)
+  if flt!=NO: safety_defer.loop_edge(sc,false,&ls)
   for k..in_: _=safety_expr.safety_expr(sc, sc.sm.ctx.ids[is_ + k], &ls, drop_live.DEST_READ)
   lfe = *fe; _=safety.safety_block(sc, bs, bn, &ls, drop_live.DEST_STMT, if iter == 0: fe else: &lfe, lcm)
   ed = pop_loop(&sc.loops)

@@ -31,7 +31,7 @@ struct Vm:
  sm *Sema
  mem Vec<byte>
  sp, fp, stack_lim, stack_top, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, last_ci, quar_head uint
- tid, sched_seed, mt, borrows, last_prov, ret_prov, bi_p0, bi_p1 uint
+ tid, sched_seed, mt, borrows, trace, cur_line, tr_trap_fn, tr_trap_line, last_prov, ret_prov, bi_p0, bi_p1 uint
  allow_os,redirect,release,used_mt bool
  steps, max_steps uint
  flow, code, err_tag, ret_val uint
@@ -49,7 +49,7 @@ struct Vm:
 
 is_scalar(sm *Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
 has_sret(sm *Sema, ty uint) bool: bk_util.has_sret(sm, ty)
-trap(vm *Vm, c uint) { if vm.flow == FL_NONE { vm.flow = FL_TRAP; vm.code = c } }
+trap(vm *Vm, c uint) { if vm.flow == FL_NONE { if vm.trace != 0 { vm.tr_trap_fn = vm.cur_fn; vm.tr_trap_line = vm.cur_line }; vm.flow = FL_TRAP; vm.code = c } }
 step_n(vm *Vm, n uint) { if n > vm.max_steps || vm.steps > vm.max_steps - n { vm.steps = vm.max_steps; trap(vm, TRAP_LIMIT) } else { vm.steps += n } }
 step(vm *Vm) { step_n(vm, 1) }
 loc_addr(vm *Vm, lid uint) uint: vm.fp + vm.lay_offs[vm.lay_s + lid]
@@ -341,7 +341,7 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
  if bid == BI_MEMCPY { mem_copy(vm, a0, a1, a2, vm.bi_p0, vm.bi_p1); return 0 }
  if bid == BI_ASSERT { if a0 == 0: trap(vm, TRAP_ASSERT); return 0 }
  if bid == BI_TRAP { trap(vm, TRAP_TRAP); return 0 }
- if bid == BI_EXIT { vm.flow = FL_EXIT; vm.code = a0; return 0 }
+ if bid == BI_EXIT { if vm.trace != 0: diff_trace.vm_exit(vm, a0); vm.flow = FL_EXIT; vm.code = a0; return 0 }
  if bid == BI_ALIGN_UP: return if a1 <= 1: a0 else: (a0 + a1 - 1) & (0 - a1)
  if bid == BI_WRITE_FD:
   if a0 == 1 || a0 == 2:

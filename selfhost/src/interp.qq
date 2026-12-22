@@ -42,10 +42,13 @@ test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, s
  if !ok && !redirect && ir.stderr.len > 0: io.eprint(ir.stderr.as_str())
  ok
 
-_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false) RunRes uses alloc mem io sync net:
+run_traced(sm *tys.Sema, entry uint, argv const []str, release, redirect, strict_borrows bool, log *diff_trace.TraceLog) RunRes uses alloc mem io sync net:
+ _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, trust { log as uint })
+
+_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
   return RunRes{code=TRAP_MEM stdout=str.buf_new() stderr=str.buf_new()}
- vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed
+ vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr
  if vm.flow == FL_NONE && interp_borrows.resolve_strict(strict_borrows): interp_borrows.borrows_init(&vm)
  if vm.flow == FL_NONE: interp_layout.init_globals(&vm)
  sr = 0; ef = sm.fns[entry]; hs = has_sret(sm, ef.ret)
@@ -56,7 +59,7 @@ _run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sche
  if vm.flow == FL_NONE || vm.flow == FL_RET { ok = true; val = if hs: 0 else: vm.ret_val; code = if sm.is_int(ef.ret): (val & 0xff) else: 0 }
  elif vm.flow == FL_EXIT { ok = true; val = vm.code; code = vm.code & 0xff }
  elif vm.flow == FL_FAIL { code = 1; etag = vm.err_tag }
- elif vm.flow == FL_TRAP { code = vm.code; unsup = vm.code == TRAP_UNSUP }
+ elif vm.flow == FL_TRAP { if vm.trace != 0: diff_trace.vm_trap_ev(&vm, vm.tr_trap_fn, vm.tr_trap_line, vm.code); code = vm.code; unsup = vm.code == TRAP_UNSUP }
  so = str.buf_new(); se = str.buf_new()
  trust:
   memcpy((&so) as *byte, (&vm.stdout) as const *byte, Buf.size); memzero((&vm.stdout) as *byte, Buf.size)
@@ -75,11 +78,12 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
  if vm.fn_lay_s[fid] == NO: interp_layout.build_fn_lay(vm, fid)
  if vm.flow != FL_NONE { vm.call_depth--; return }
  f = vm.sm.fns[fid]; fsz = vm.fn_lay_sz[fid]
- osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; ocb = vm.clean.len; osk = vm.ret_skip_lid
+ osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; oline = vm.cur_line; ocb = vm.clean.len; osk = vm.ret_skip_lid
  nfp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
  if vm.flow != FL_NONE { vm.call_depth--; return }
  if fsz > 0: mem_zero(vm, nfp, fsz)
- vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid; vm.ret_skip_lid = NO
+ vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid; vm.cur_line = f.line; vm.ret_skip_lid = NO
+ if vm.trace != 0: diff_trace.vm_enter(vm, fid, f.line)
  vm.self_slot = if f.recv != NO: nfp else: 0
  if f.recv != NO: wr_u64(vm, vm.self_slot, self_v, 0, self_prov)
  elif arg_n == 0 && drop_plan.is_helper(vm.sm, fid): wr_u64(vm, loc_addr(vm, 0), self_v, 0, self_prov)
@@ -92,39 +96,47 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
  for pi..f.par_n: push_imp(vm, pi, true)
  for i..f.req_n:
   if vm.flow != FL_NONE: break
+  if vm.trace != 0: vm.cur_line = vm.sm.ctx.exprs[vm.sm.ctx.ids[f.req_s + i]].line
   msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.req_s + i], NO); vm.sp = msp
   if vm.flow == FL_NONE && v == 0: interp_rt.trap(vm, TRAP_REQ)
  rs = if f.ret != tys.T_VOID: _ret_slot_addr(vm, f) else: NO
+ is_tail = false
  if vm.flow == FL_NONE:
   if f.ret != tys.T_VOID && f.body_n > 0:
    for i..f.body_n - 1 { exec_stmt(vm, vm.sm.ctx.ids[f.body_s + i]); if vm.flow != FL_NONE: break }
    if vm.flow == FL_NONE:
     lsid = vm.sm.ctx.ids[f.body_s + f.body_n - 1]; lst = vm.sm.ctx.stmts[lsid]; msp = vm.sp
-    if lst.kind == SK_EXPR { eval_into(vm, lst.a, f.ret, rs); if vm.flow == FL_NONE: vm.ret_skip_lid = drop_plan.ret_skip_lid(vm.sm, fid, lst.a) }
-    elif lst.kind == SK_IF: exec_if_val(vm, lst.a, rs, f.ret)
-    elif lst.kind == SK_MATCH: exec_match_val(vm, lst.a, lst.b, lst.c, rs, f.ret)
-    elif lst.kind == SK_TRUST: exec_block_val(vm, lst.a, lst.b, rs, f.ret)
+    if vm.trace != 0: vm.cur_line = lst.line
+    if lst.kind == SK_EXPR { is_tail = true; eval_into(vm, lst.a, f.ret, rs); if vm.flow == FL_NONE: vm.ret_skip_lid = drop_plan.ret_skip_lid(vm.sm, fid, lst.a) }
+    elif lst.kind == SK_IF { is_tail = true; exec_if_val(vm, lst.a, rs, f.ret) }
+    elif lst.kind == SK_MATCH { is_tail = true; exec_match_val(vm, lst.a, lst.b, lst.c, rs, f.ret) }
+    elif lst.kind == SK_TRUST { is_tail = true; exec_block_val(vm, lst.a, lst.b, rs, f.ret) }
     else: exec_stmt(vm, lsid)
     vm.sp = msp
   else:
    for i..f.body_n { exec_stmt(vm, vm.sm.ctx.ids[f.body_s + i]); if vm.flow != FL_NONE: break }
+ rline = if vm.flow == FL_NONE && !is_tail: f.line else: vm.cur_line
  // A contract can propagate an error or return none, just like the body.
  if vm.flow == FL_NONE || vm.flow == FL_RET:
   vm.flow = FL_NONE
   for i..f.ens_n:
+   if vm.trace != 0: vm.cur_line = vm.sm.ctx.exprs[vm.sm.ctx.ids[f.ens_s + i]].line
    msp = vm.sp; v = eval_val(vm, vm.sm.ctx.ids[f.ens_s + i], NO); vm.sp = msp
    if vm.flow != FL_NONE: break
    if v == 0 { interp_rt.trap(vm, TRAP_ENS); break }
- if vm.flow == FL_FAIL: _exec_cleanups(vm, ocb, NO)
+ if vm.flow == FL_FAIL:
+  _exec_cleanups(vm, ocb, NO)
+  if vm.trace != 0 && vm.flow == FL_FAIL: diff_trace.vm_fail(vm, fid, rline, vm.err_tag)
  elif vm.flow == FL_NONE || vm.flow == FL_RET:
   vm.flow = FL_NONE; _exec_cleanups(vm, ocb, vm.ret_skip_lid)
   if vm.flow == FL_NONE && f.ret != tys.T_VOID:
+   if vm.trace != 0: diff_trace.vm_ret_slot(vm, fid, rline, f.ret, rs)
    if is_scalar(vm.sm, f.ret) { vm.ret_val = rd_scalar(vm, rs, f.ret); vm.ret_prov = vm.last_prov }
    else { mem_copy(vm, sret, rs, vm.sm.ty_size(f.ret)); vm.ret_val = sret; vm.ret_prov = 0 }
-  elif vm.flow == FL_NONE { vm.ret_val = 0; vm.ret_prov = 0 }
+  elif vm.flow == FL_NONE { if vm.trace != 0: diff_trace.vm_ret_zero(vm, fid, rline); vm.ret_val = 0; vm.ret_prov = 0 }
  if vm.flow == FL_NONE: interp_mem.uninit_call_post(vm, fid, self_v)
  if vm.borrows != 0: interp_borrows.exit_fn(vm, op, osa)
- vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.ret_skip_lid = osk; vm.call_depth--
+ vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.cur_line = oline; vm.ret_skip_lid = osk; vm.call_depth--
  if nfp < osp: interp_mem.poison_stack(vm, nfp, osp)
 
 push_pending(vm *Vm, eid, r uint) uses alloc mem io sync net:
@@ -192,6 +204,7 @@ exec_block_val(vm *Vm, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem io
   for i..n - 1 { exec_stmt(vm, vm.sm.ctx.ids[s + i]); if vm.flow != FL_NONE: break }
   if vm.flow == FL_NONE:
    lsid = vm.sm.ctx.ids[s + n - 1]; lst = vm.sm.ctx.stmts[lsid]; msp = vm.sp
+   if vm.trace != 0: vm.cur_line = lst.line
    if rty != tys.T_VOID && rslot != NO:
     if lst.kind == SK_EXPR { eval_into(vm, lst.a, rty, rslot); if vm.flow == FL_NONE: sk = drop_plan.ret_skip_lid(vm.sm, vm.cur_fn, lst.a) }
     elif lst.kind == SK_IF: exec_if_val(vm, lst.a, rslot, rty)
@@ -223,6 +236,7 @@ _exec_invs(vm *Vm, st Stmt):
 exec_stmt(vm *Vm, sid uint) uses alloc mem io sync net:
  step(vm); if vm.mt != 0 { interp_mt.maybe_yield_step(vm) }; if vm.flow != FL_NONE: return
  msp = vm.sp; ocb = vm.clean.len; st = vm.sm.ctx.stmts[sid]; si = vm.sm.sinfo[sid]; k = st.kind
+ if vm.trace != 0: vm.cur_line = st.line
  if k == SK_EXPR: _=eval_val(vm, st.a, NO)
  elif k == SK_DECL:
   la = loc_addr(vm, si.var_id)

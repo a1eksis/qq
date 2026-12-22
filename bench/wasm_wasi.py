@@ -179,7 +179,8 @@ main() uses io mem:
         ("status", "main() int: 257\n", 1, b""),
         ("exit", "main() uses io: exit(258)\n", 2, b""),
         ("assert", "main(): assert(false)\n", 1, b"qq trap 0x00000001\n"),
-        ("fallible", "main()!oops: fail oops\n", 1, b"qq error 0x0bf0b26e\n"),
+        ("fallible-first", "main()!oops|bad: fail oops\n", 1, b"qq error: oops\n"),
+        ("fallible-last", "main()!oops|bad: fail bad\n", 1, b"qq error: bad\n"),
         ("init", "mut _value int=40+2\nmain() int uses state: _value\n", 42, b""),
     ):
         wasm, _ = build(qq, root, stem, source, release)

@@ -2,29 +2,7 @@
 use super::*;
 use super::super::{safety::cursor, safety_arena, safety_util};
 
-impl Splits {
-    pub(super) fn get(&self, v: VarId) -> Option<Range> {
-        self.named.iter().find(|(id, ..)| *id == v).map(|&(_, _, r)| r)
-    }
-
-    // A write on any path retires the proof, including changes to the split point.
-    pub fn forget(&mut self, v: VarId) {
-        self.named.retain(|&(id, _, range)| id != v && !range.touches(v));
-    }
-
-    // A new descriptor is known only on paths through this block. Never
-    // restore a fact retired by an assignment in a branch or loop.
-    pub fn leave_block(&mut self) {
-        while self.named.last().is_some_and(|e| e.1 == self.depth) { self.named.pop(); }
-        self.depth -= 1;
-    }
-
-    pub fn remember(&mut self, v: VarId, range: Range) {
-        if !self.addressed.iter().any(|&id| id == v || range.touches(id)) {
-            self.named.push((v, self.depth, range));
-        }
-    }
-
+impl SplitState {
     // A subslice lies inside its parent, but their bounds have different origins.
     // Visit children first and stop at the nearest common descriptor.
     pub(super) fn align(&self, spans: &mut [Range]) -> bool {
@@ -341,15 +319,15 @@ impl Checker<'_> {
 
     // Existing subslices still describe the old storage. Keep its enclosing
     // interval before evaluating a replacement that may itself be a subslice.
-    pub(in super::super) fn replace_slice(&self, arena: &Arena, sc: &mut SCtx, v: VarId, ty: TyId, rhs: ExprId) -> Option<Range> {
+    pub(in super::super) fn replace_slice(&self, arena: &Arena, sc: &mut SCtx, st: &mut State, v: VarId, ty: TyId, rhs: ExprId) -> Option<Range> {
         if ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) { return None; }
-        let parent = sc.splits.get(v);
+        let parent = st.split_facts.get(v);
         if let Some(p) = parent {
-            for (_, _, x) in &mut sc.splits.named {
+            for (_, _, x) in &mut st.split_facts.named {
                 if x.root == v { *x = p; }
             }
         }
-        let x = self.slice_arg(arena, sc, rhs, true)?;
+        let x = self.slice_arg(arena, sc, st, rhs, true)?;
         if x.root == v { parent } else { Some(x) }
     }
 
@@ -372,7 +350,7 @@ impl Checker<'_> {
 
     // Preserve the actual inline writer's interval. A disjoint argument cannot
     // stand in for it, since another live view may overlap only the writer.
-    pub(in super::super) fn computed_writer(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, key: u32,
+    pub(in super::super) fn computed_writer(&self, arena: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &State, key: u32,
         (id, via, store): (ExprId, Option<TyId>, bool)) -> Option<Writer> {
         if store || self.guard_update(sc, sum, id, key) {
             return self.guard_receiver(sc, id).map(|v| Writer::Local(v, None));
@@ -381,7 +359,7 @@ impl Checker<'_> {
             return self.offset_local(arena, sc, id, via).map(|v| Writer::Local(v, None));
         }
         let ty = via?;
-        if sc.in_trust || sc.splits.named.is_empty() || ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) { return None; }
+        if sc.in_trust || st.split_facts.is_empty() || ty == NO_TY || !matches!(self.types.get(ty), Ty::Slice { .. } | Ty::Bytes) { return None; }
         let call = ExprId(key ^ (1 << 30));
         let (f, recv, true) = self.operand_call(sum, call)? else { return None };
         if let Some(base) = recv {
@@ -391,7 +369,7 @@ impl Checker<'_> {
         let mut writer = None;
         for arg in args {
             if literal(arena, arg.value) || self.scalar_leaf(arena, arg.value, false) { continue; }
-            let part = self.slice_arg(arena, sc, arg.value, true)?;
+            let part = self.slice_arg(arena, sc, st, arg.value, true)?;
             if sc.splits.addressed.iter().any(|&v| part.touches(v)) { return None; }
             if arg.value == id { writer = Some(Writer::Slice(part)); }
         }
@@ -410,7 +388,7 @@ impl Checker<'_> {
         };
         let mut ordered = |sc: &mut SCtx, i: usize, j: usize| {
             if args.len() < 3 || args.len() != sig.params.len() { return false; }
-            let mask = *chain.get_or_insert_with(|| self.slice_chain(arena, sc, args));
+            let mask = *chain.get_or_insert_with(|| self.slice_chain(arena, sc, st, args));
             mask & (1 << i) != 0 && mask & (1 << j) != 0
         };
         let inline = |k: usize| self.inline_arg((arena, sum, st), sc, args.get(k)?.value, false);
@@ -426,11 +404,11 @@ impl Checker<'_> {
             if i == 0 || j == 0 { return false; }
             if !self.split_receiver(sum, f, base) { return false; }
             if !pair(i - 1, j - 1) { return ordered(sc, i - 1, j - 1); }
-            let Some(x) = self.slice_arg(arena, sc, args[i - 1].value, true) else { return false };
-            let Some(y) = self.slice_arg(arena, sc, args[j - 1].value, true) else { return false };
+            let Some(x) = self.slice_arg(arena, sc, st, args[i - 1].value, true) else { return false };
+            let Some(y) = self.slice_arg(arena, sc, st, args[j - 1].value, true) else { return false };
             if sc.splits.addressed.iter().any(|&v| x.touches(v) || y.touches(v)) { return false; }
             sc.auto.proof_uses += 1;
-            return sc.splits.separate(x, y);
+            return st.split_facts.separate(x, y);
         }
         if sig.recv.is_some() || sig.recv_enum.is_some() { return false; }
         let local = |k: usize| args.get(k).is_some_and(|p| self.is_local_expr(p.value));
@@ -441,10 +419,10 @@ impl Checker<'_> {
         }
         if no_escape && ordered(sc, i, j) { return true; }
         let dynamic = pair(i, j);
-        let part = |arg: &CallArg| self.slice_arg(arena, sc, arg.value, dynamic);
+        let part = |arg: &CallArg| self.slice_arg(arena, sc, st, arg.value, dynamic);
         if no_escape && let (Some(x), Some(y)) = (args.get(i).and_then(part), args.get(j).and_then(part)) {
-            if !sc.splits.named.is_empty() { sc.auto.proof_uses += 1; }
-            return sc.splits.separate(x, y);
+            if !st.split_facts.is_empty() { sc.auto.proof_uses += 1; }
+            return st.split_facts.separate(x, y);
         }
         let field = |idx| {
             let arg: &CallArg = args.get(idx)?;

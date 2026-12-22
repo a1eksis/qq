@@ -1,4 +1,4 @@
-use super::{collect::Checker, fx::*, safety_alias::Writer};
+use super::{collect::Checker, fx::*, safety_alias::{SplitState, Writer}};
 use super::safety_sum::SafetySummaries;
 use super::safety_util::contains_mut_ptr;
 use super::*;
@@ -48,7 +48,7 @@ pub(super) struct State {
     pub pointers: Vec<(VarId, usize, VarId, super::safety_pointer::Origin)>,
     pub fields: FxMap<(VarId, VarId), usize>,
     pub arena_borrows: FxMap<VarId, FxSet<VarId>>, pub glob_alias: FxMap<VarId, FxSet<u32>>,
-    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>,
+    pub const_views: FxSet<VarId>, pub invalidated: FxMap<VarId, (VarId, Option<Span>)>, pub split_facts: SplitState,
 }
 
 impl State {
@@ -79,7 +79,7 @@ impl State {
         self.merge_fields(b);
         merge_borrows(&mut self.borrows, &b.borrows);
         merge_borrows(&mut self.arena_borrows, &b.arena_borrows);
-        merge_borrows(&mut self.glob_alias, &b.glob_alias);
+        merge_borrows(&mut self.glob_alias, &b.glob_alias); self.split_facts.join_from(&b.split_facts);
         for (&k, &v) in &b.invalidated { self.invalidated.entry(k).or_insert(v); }
     }
 
@@ -146,7 +146,7 @@ fn path_covers(sh: &str, lg: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct LoopEdges {
-    pub cleanup_depth: usize,
+    pub cleanup_depth: usize, pub split_depth: u32,
     pub brk: State,
     pub cont: State,
     pub has_brk: bool,
@@ -288,7 +288,7 @@ impl Checker<'_> {
             if let Some(w) = writer {
                 if let Writer::Local(a, guard) = w && (s == a || guard == Some(s) || st.separate_storage(a, s, true)) { continue; }
                 let ctx = arg.map(|(_, arena, sum)| (arena, sum, &*st));
-                if self.separate_slices(sc, w, s, key, ctx, &mut chain) { continue; }
+                if self.separate_slices(sc, st, w, s, key, ctx, &mut chain) { continue; }
             }
             if let Some(f) = field && let Some(&g) = st.fields.get(&(s, owner)) && super::safety_field::disjoint(f, g) { if owner < 64 && super::safety_field::param_vec(g) { st.param_views |= 1 << owner; } continue; }
             record_invalidation(&mut st.invalidated, s, owner, (!implicit).then_some(span));
@@ -318,7 +318,7 @@ impl Checker<'_> {
             if let Some(base) = indexed && !sc.iter_owners.is_empty() && !st.pointers.is_empty() {
                 self.check_iter_alias(arena, base, sc, st, key, span);
             }
-            self.retire_views(sc, target);
+            self.retire_views(sc, st, target);
             if !st.deferred_paths.is_empty() { self.check_defer_write(arena, target, sc, st, span); }
         } else if matches!(expr, Expr::Field { .. }) || self.pointer_alias(target, sc, st) {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
@@ -407,7 +407,7 @@ impl Checker<'_> {
                 Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
-                    let writer = self.computed_writer(arena, sum, sc, key, (target, via, assignment));
+                    let writer = self.computed_writer(arena, sum, sc, st, key, (target, via, assignment));
                     if let Some(root) = self.returned_storage(arena, sum, target, sc) {
                         self.invalidate_field(sc, st, (root, None), writer, key, span, None, false, None);
                     } else {

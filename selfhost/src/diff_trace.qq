@@ -1,0 +1,384 @@
+/// First-divergence differential tracer: binary trace format, interp recorder, C11 emitter, and comparator.
+
+import ast.*; import cgen.*; import pool.*; import tys.*
+
+TR_ENTER = 1
+TR_RET = 2
+TR_FAIL = 3
+TR_TRAP = 4
+TR_EXIT = 5
+TR_MAX_EVENTS = 262144
+TR_CTX_TAIL = 6
+
+TV_NONE = 0
+TV_UINT = 1
+TV_INT = 2
+TV_BOOL = 3
+TV_F32 = 4
+TV_F64 = 5
+TV_PTR = 6
+TV_STR = 7
+TV_TAG = 8
+TV_OPT = 9
+
+struct TraceEv:
+ kind, fid, line, val uint
+
+struct TraceLog:
+ evs Vec<TraceEv>
+ truncated bool
+
+TraceLog.close() uses alloc { evs.close() }
+
+log_new() TraceLog uses alloc:
+ TraceLog{evs=vec.with_cap<TraceEv>(256) truncated=false}
+
+struct DivInfo:
+ diverged, has_iev, has_bev bool
+ step, irc, brc uint
+ target, reason str
+ iev, bev TraceEv
+ ctx Vec<TraceEv>
+
+DivInfo.close() uses alloc { ctx.close() }
+
+val_kind(sm const *Sema, ty uint) uint:
+ if ty == NO || ty == T_ERR || ty == T_VOID: return TV_NONE
+ if sm.is_str_like(ty): return TV_STR
+ t = sm.tys[ty]
+ match t.kind:
+  K_BOOL: TV_BOOL
+  K_INT: if t.flag: TV_INT else: TV_UINT
+  K_FLOAT: if t.a == 32: TV_F32 else: TV_F64
+  K_PTR: TV_PTR
+  K_ENUM: if sm.enums[t.a].is_tagged: TV_TAG else: TV_UINT
+  K_OPT: TV_OPT
+  _: TV_NONE
+
+_canon_f32(v uint) uint:
+ u = v & 0xffffffff
+ if ((u >> 23) & 0xff) == 0xff && (u & 0x7fffff) != 0: 0x7fc00000 else: u
+
+_canon_f64(v uint) uint:
+ if ((v >> 52) & 0x7ff) == 0x7ff && (v & 0xfffffffffffff) != 0: 0x7ff8000000000000 else: v
+
+vals_equal(sm *Sema, kind, fid, a, b uint) bool:
+ if kind != TR_RET || fid >= sm.fns.len: return a == b
+ vk = val_kind(sm, sm.fns[fid].ret)
+ if vk == TV_F32: _canon_f32(a) == _canon_f32(b)
+ elif vk == TV_F64: _canon_f64(a) == _canon_f64(b)
+ else: a == b
+
+_log_push(log *TraceLog, kind, fid, line, val uint) uses alloc:
+ if log.evs.len >= TR_MAX_EVENTS { log.truncated = true; return }
+ log.evs.push(TraceEv{=kind =fid =line =val})
+
+vm_enter(vm *interp_rt.Vm, fid, line uint) uses alloc mem:
+ if vm.trace == 0: return
+ trust { _log_push(vm.trace as *TraceLog, TR_ENTER, fid, line, 0) }
+
+vm_fail(vm *interp_rt.Vm, fid, line, tag uint) uses alloc mem:
+ if vm.trace == 0: return
+ trust { _log_push(vm.trace as *TraceLog, TR_FAIL, fid, line, tag) }
+
+vm_trap_ev(vm *interp_rt.Vm, fid, line, code uint) uses alloc mem:
+ if vm.trace == 0: return
+ trust { _log_push(vm.trace as *TraceLog, TR_TRAP, fid, line, code) }
+
+vm_exit(vm *interp_rt.Vm, code uint) uses alloc mem:
+ if vm.trace == 0: return
+ trust { _log_push(vm.trace as *TraceLog, TR_EXIT, vm.cur_fn, vm.cur_line, code & 255) }
+
+vm_ret_slot(vm *interp_rt.Vm, fid, line, ty, rs uint) uses alloc mem:
+ if vm.trace == 0: return
+ vk = val_kind(vm.sm, ty)
+ v = 0
+ if vk == TV_UINT || vk == TV_INT || vk == TV_BOOL || vk == TV_F32 || vk == TV_F64:
+  v = interp_rt.rd_scalar(vm, rs, ty)
+ elif vk == TV_PTR:
+  v = if interp_rt.rd_scalar(vm, rs, ty) != 0: 1 else: 0
+ elif vk == TV_STR:
+  sp = interp_rt.rd_u64(vm, rs); sn = interp_rt.rd_u64(vm, rs + 8)
+  h = 0x811c9dc5
+  if sn > 0:
+   p = interp_rt.mem_r(vm, sp, sn)
+   if vm.flow == interp_rt.FL_NONE:
+    trust { h = pool.fnv1a_32(p[0..sn] as str) }
+  v = ((sn & 0xffffffff) << 32) | (h & 0xffffffff)
+ elif vk == TV_TAG:
+  v = interp_rt.rd_scalar(vm, rs, T_U32)
+ elif vk == TV_OPT:
+  inn = vm.sm.unwrap_opt(ty)
+  v = if interp_rt.rd_u8(vm, rs + vm.sm.ty_size(inn)) != 0: 1 else: 0
+ trust { _log_push(vm.trace as *TraceLog, TR_RET, fid, line, v) }
+
+vm_ret_zero(vm *interp_rt.Vm, fid, line uint) uses alloc mem:
+ if vm.trace == 0: return
+ trust { _log_push(vm.trace as *TraceLog, TR_RET, fid, line, 0) }
+
+read_trace(path str) TraceLog uses alloc io mem:
+ log = log_new()
+ raw = fs.read_buf(path) !_: return log
+ defer raw.close()
+ n = raw.len / 16
+ for i..n:
+  o = i * 16
+  w0 = (raw[o] as uint) | ((raw[o + 1] as uint) << 8) | ((raw[o + 2] as uint) << 16) | ((raw[o + 3] as uint) << 24)
+  ln = (raw[o + 4] as uint) | ((raw[o + 5] as uint) << 8) | ((raw[o + 6] as uint) << 16) | ((raw[o + 7] as uint) << 24)
+  vl = (raw[o + 8] as uint) | ((raw[o + 9] as uint) << 8) | ((raw[o + 10] as uint) << 16) | ((raw[o + 11] as uint) << 24) | ((raw[o + 12] as uint) << 32) | ((raw[o + 13] as uint) << 40) | ((raw[o + 14] as uint) << 48) | ((raw[o + 15] as uint) << 56)
+  _log_push(&log, w0 >> 24, w0 & 0xffffff, ln, vl)
+ log
+
+_copy_ctx(evs const *Vec<TraceEv>, idx uint) Vec<TraceEv> uses alloc:
+ start = if idx > TR_CTX_TAIL: idx - TR_CTX_TAIL else: 0
+ out = vec.with_cap<TraceEv>(idx - start)
+ for i in start..idx: out.push(evs[i])
+ out
+
+compare(sm *Sema, target str, itrace, btrace const *TraceLog, irc, brc uint) DivInfo uses alloc:
+ n = if itrace.evs.len < btrace.evs.len: itrace.evs.len else: btrace.evs.len
+ for i..n:
+  ie = itrace.evs[i]; be = btrace.evs[i]
+  if ie.kind != be.kind || ie.fid != be.fid || ie.line != be.line || !vals_equal(sm, ie.kind, ie.fid, ie.val, be.val):
+   rsn = if ie.kind != be.kind: "event kind mismatch" elif ie.fid != be.fid: "function mismatch" elif ie.line != be.line: "line mismatch" else: "value mismatch"
+   return DivInfo{diverged=true has_iev=true has_bev=true step=i =irc =brc =target reason=rsn iev=ie bev=be ctx=_copy_ctx(&itrace.evs, i)}
+ if itrace.evs.len != btrace.evs.len:
+  hi = itrace.evs.len > n; hb = btrace.evs.len > n
+  ie = if hi: itrace.evs[n] else: TraceEv{}
+  be = if hb: btrace.evs[n] else: TraceEv{}
+  rsn = if hi: "compiled target ended early" else: "interp ended early"
+  return DivInfo{diverged=true has_iev=hi has_bev=hb step=n =irc =brc =target reason=rsn iev=ie bev=be ctx=_copy_ctx(&itrace.evs, n)}
+ if irc != brc:
+  return DivInfo{diverged=true has_iev=false has_bev=false step=n =irc =brc =target reason="exit code mismatch" iev=TraceEv{} bev=TraceEv{} ctx=_copy_ctx(&itrace.evs, n)}
+ DivInfo{diverged=false has_iev=false has_bev=false step=n =irc =brc =target reason="" iev=TraceEv{} bev=TraceEv{} ctx=vec.new<TraceEv>()}
+
+trap_name(c uint) str:
+ match c:
+  1: "assert"
+  2: "req"
+  3: "ens"
+  4: "trap"
+  5: "bounds"
+  6: "inv"
+  0x10: "div0"
+  0x11: "unhandled_err"
+  0x12: "oom"
+  0x20: "mem"
+  0x21: "stack"
+  _: "trap"
+
+push_fn_name(sm const *Sema, fid uint, b *Buf) uses alloc:
+ if fid >= sm.fns.len { b.push("<unknown>"); return }
+ f = &sm.fns[fid]
+ if f.is_test { b.push("test \""); b.push(f.name); b.push_byte('"'); return }
+ if f.recv != NO { b.push(sm.recv_name(f.recv)); b.push_byte('.') }
+ b.push(f.name)
+
+push_loc(sm const *Sema, fid, line uint, b *Buf) uses alloc:
+ if fid < sm.fns.len && sm.fns[fid].file < sm.ctx.files.len:
+  b.push(sm.ctx.files[sm.fns[fid].file].path)
+ else: b.push("<unknown>")
+ b.push_byte(':'); b.push_u64(line)
+
+push_val(sm const *Sema, fid, val uint, b *Buf) uses alloc mem:
+ if fid >= sm.fns.len { b.push_u64(val); return }
+ vk = val_kind(sm, sm.fns[fid].ret)
+ if vk == TV_NONE: b.push("void")
+ elif vk == TV_UINT: b.push_u64(val)
+ elif vk == TV_INT: b.push_i64(val as int)
+ elif vk == TV_BOOL: b.push(if val != 0: "true" else: "false")
+ elif vk == TV_F32:
+  u = _canon_f32(val) as word
+  fv f32 = 0.0
+  trust { memcpy(&fv as *byte, &u as const *byte, 4) }
+  dv = fv as f64; db = 0
+  trust { memcpy(&db as *byte, &dv as const *byte, 8) }
+  interp_rt.push_f64_g15(b, db)
+ elif vk == TV_F64: interp_rt.push_f64_g15(b, _canon_f64(val))
+ elif vk == TV_PTR: b.push(if val != 0: "non-null" else: "null")
+ elif vk == TV_STR { b.push("str(len="); b.push_u64(val >> 32); b.push(f", hash=0x{val & 0xffffffff:08x})") }
+ elif vk == TV_TAG { b.push("tag("); b.push_u64(val); b.push_byte(')') }
+ elif vk == TV_OPT: b.push(if val != 0: "some" else: "none")
+ else: b.push_u64(val)
+
+push_ev(sm const *Sema, ev TraceEv, b *Buf) uses alloc mem:
+ if ev.kind == TR_ENTER { b.push("enter "); push_fn_name(sm, ev.fid, b) }
+ elif ev.kind == TR_RET { b.push("ret   "); push_fn_name(sm, ev.fid, b); b.push(" -> "); push_val(sm, ev.fid, ev.val, b) }
+ elif ev.kind == TR_FAIL { b.push("fail  "); push_fn_name(sm, ev.fid, b); b.push(" !"); b.push(sm.tag_name(ev.val)) }
+ elif ev.kind == TR_TRAP { b.push("trap  "); b.push(trap_name(ev.val)); b.push(f" (0x{ev.val:x})") }
+ elif ev.kind == TR_EXIT { b.push("exit  "); b.push_u64(ev.val) }
+ else { b.push("event "); b.push_u64(ev.kind) }
+ b.push("  @ "); push_loc(sm, ev.fid, ev.line, b)
+
+print_div(sm const *Sema, d const *DivInfo) uses alloc io mem:
+ use b = str.buf_with_cap(512)
+ b.push("  DIFF  first divergence at step "); b.push_u64(d.step); b.push(" ("); b.push(d.reason); b.push(")\n")
+ fid = if d.has_iev: d.iev.fid elif d.has_bev: d.bev.fid else: NO
+ line = if d.has_iev: d.iev.line elif d.has_bev: d.bev.line else: 0
+ if fid != NO:
+  b.push("        at "); push_loc(sm, fid, line, &b); b.push(" in "); push_fn_name(sm, fid, &b); b.push_byte('\n')
+ b.push("        interp : ")
+ if d.has_iev: push_ev(sm, d.iev, &b)
+ else { b.push("<ended, rc="); b.push_u64(d.irc); b.push_byte('>') }
+ b.push("\n        "); b.push(d.target); b.push(" : ")
+ if d.has_bev: push_ev(sm, d.bev, &b)
+ else { b.push("<ended, rc="); b.push_u64(d.brc); b.push_byte('>') }
+ b.push_byte('\n')
+ if d.ctx.len > 0:
+  b.push("        context:\n")
+  base = d.step - d.ctx.len
+  for i..d.ctx.len:
+   b.push("          #"); b.push_u64(base + i); b.push("  "); push_ev(sm, d.ctx[i], &b); b.push_byte('\n')
+ io.eprint(b.as_str())
+
+push_jdiv(sm const *Sema, jb *Buf, d const *DivInfo) uses alloc mem:
+ use tmp = str.buf_with_cap(128)
+ jb.push(",\"divergence\":{\"step\":"); jb.push_u64(d.step)
+ jb.push(",\"reason\":"); sigs.push_jstr(jb, d.reason)
+ jb.push(",\"target\":"); sigs.push_jstr(jb, d.target)
+ fid = if d.has_iev: d.iev.fid elif d.has_bev: d.bev.fid else: NO
+ line = if d.has_iev: d.iev.line elif d.has_bev: d.bev.line else: 0
+ if fid != NO && fid < sm.fns.len:
+  if sm.fns[fid].file < sm.ctx.files.len { jb.push(",\"file\":"); sigs.push_jstr(jb, sm.ctx.files[sm.fns[fid].file].path) }
+  jb.push(",\"line\":"); jb.push_u64(line)
+  tmp.clear(); push_fn_name(sm, fid, &tmp)
+  jb.push(",\"fn\":"); sigs.push_jstr(jb, tmp.as_str())
+ tmp.clear()
+ if d.has_iev: push_ev(sm, d.iev, &tmp)
+ else { tmp.push("<ended, rc="); tmp.push_u64(d.irc); tmp.push_byte('>') }
+ jb.push(",\"interp\":"); sigs.push_jstr(jb, tmp.as_str())
+ tmp.clear()
+ if d.has_bev: push_ev(sm, d.bev, &tmp)
+ else { tmp.push("<ended, rc="); tmp.push_u64(d.brc); tmp.push_byte('>') }
+ jb.push(",\"compiled\":"); sigs.push_jstr(jb, tmp.as_str())
+ jb.push(",\"context\":[")
+ for i..d.ctx.len:
+  if i > 0: jb.push_byte(',')
+  tmp.clear(); push_ev(sm, d.ctx[i], &tmp); sigs.push_jstr(jb, tmp.as_str())
+ jb.push("]}")
+
+c_emit_rt(g *CGen) uses alloc mem:
+ n_pth = has(g, BI_TH_SPAWN) || has(g, BI_TH_JOIN) || has(g, BI_MU_NEW) || has(g, BI_MU_FREE) || has(g, BI_MU_LOCK) || has(g, BI_MU_UNLOCK) || has(g, BI_CV_NEW) || has(g, BI_CV_FREE) || has(g, BI_CV_WAIT) || has(g, BI_CV_SIG) || has(g, BI_CV_BCAST)
+ w(g, "static FILE *qq_tr_fp=NULL; static uint8_t qq_tr_buf[4096]; static size_t qq_tr_n=0; static uint64_t qq_tr_cnt=0;\n")
+ if n_pth: w(g, "static pthread_mutex_t qq_tr_mu=PTHREAD_MUTEX_INITIALIZER; static _Thread_local uint32_t qq_tr_fn=0; static _Thread_local uint32_t qq_tr_line=0;\n")
+ else: w(g, "static uint32_t qq_tr_fn=0; static uint32_t qq_tr_line=0;\n")
+ w(g, "static void qq_tr_flush(void){if(qq_tr_fp&&qq_tr_n){fwrite(qq_tr_buf,1,qq_tr_n,qq_tr_fp);qq_tr_n=0;fflush(qq_tr_fp);}}\n")
+ w(g, "static void qq_tr_open(const char *p){if(p&&*p)qq_tr_fp=fopen(p,\"wb\");}\n")
+ w(g, "static void qq_tr_close(void){qq_tr_flush();if(qq_tr_fp){fclose(qq_tr_fp);qq_tr_fp=NULL;}}\n")
+ w(g, "static void qq_tr_ev(uint32_t k,uint32_t f,uint32_t l,uint64_t v){if(!qq_tr_fp)return;\n")
+ if n_pth: w(g, "pthread_mutex_lock(&qq_tr_mu);\n")
+ w(g, "if(qq_tr_cnt<262144ULL){qq_tr_cnt++;uint32_t w0=(k<<24)|(f&0xffffffu);uint8_t *p=qq_tr_buf+qq_tr_n;memcpy(p,&w0,4);memcpy(p+4,&l,4);memcpy(p+8,&v,8);qq_tr_n+=16;if(qq_tr_n>=4096)qq_tr_flush();}\n")
+ if n_pth: w(g, "pthread_mutex_unlock(&qq_tr_mu);\n")
+ w(g, "}\n")
+ w(g, "static inline uint64_t qq_tr_str(qqt_str s){uint32_t h=0x811c9dc5u;for(uint64_t i=0;i<s.len;i++){h^=s.ptr[i];h*=0x01000193u;}return((s.len&0xffffffffULL)<<32)|(uint64_t)h;}\n")
+ w(g, "static inline uint64_t qq_tr_f32(float x){uint32_t u=0;memcpy(&u,&x,4);return(uint64_t)u;}\n")
+ w(g, "static inline uint64_t qq_tr_f64(double x){uint64_t u=0;memcpy(&u,&x,8);return u;}\n")
+ w(g, "QQ_COLD static _Noreturn void qq_tr_exit(uint64_t c){qq_tr_ev(5u,qq_tr_fn,qq_tr_line,c&255ULL);qq_tr_close();exit((int)(c&255ULL));}\n")
+
+c_emit_enter(g *CGen, fid uint) uses alloc mem:
+ f = g.sm.fns[fid]
+ w(g, "uint32_t qq_pf=qq_tr_fn,qq_pl=qq_tr_line;qq_tr_fn="); wu(g, fid)
+ w(g, "u;qq_tr_line="); wu(g, f.line); w(g, "u;qq_tr_ev(1u,"); wu(g, fid); w(g, "u,"); wu(g, f.line); w(g, "u,0ULL);\n")
+
+c_emit_line(g *CGen, line uint) uses alloc mem:
+ w(g, "qq_tr_line="); wu(g, line); w(g, "u;\n")
+
+c_emit_ret(g *CGen, fid, rk, rid uint) uses alloc mem:
+ f = g.sm.fns[fid]; vk = val_kind(g.sm, f.ret)
+ w(g, "qq_tr_ev(2u,"); wu(g, fid); w(g, "u,qq_tl,")
+ if vk == TV_NONE { w(g, "0ULL") }
+ elif vk == TV_UINT { w(g, "(uint64_t)"); w_rvar(g, rk, rid) }
+ elif vk == TV_INT { w(g, "(uint64_t)(int64_t)"); w_rvar(g, rk, rid) }
+ elif vk == TV_BOOL { w(g, "(uint64_t)("); w_rvar(g, rk, rid); w(g, "!=0)") }
+ elif vk == TV_F32 { w(g, "qq_tr_f32("); w_rvar(g, rk, rid); wb(g, ')') }
+ elif vk == TV_F64 { w(g, "qq_tr_f64("); w_rvar(g, rk, rid); wb(g, ')') }
+ elif vk == TV_PTR { w(g, "(uint64_t)((uintptr_t)("); w_rvar(g, rk, rid); w(g, ")!=0)") }
+ elif vk == TV_STR { w(g, "qq_tr_str("); w_rvar(g, rk, rid); wb(g, ')') }
+ elif vk == TV_TAG { w(g, "(uint64_t)"); w_rvar(g, rk, rid); w(g, ".tag") }
+ elif vk == TV_OPT { w(g, "(uint64_t)("); w_rvar(g, rk, rid); w(g, ".ok!=0)") }
+ else { w(g, "0ULL") }
+ w(g, ");qq_tr_fn=qq_pf;qq_tr_line=qq_pl;\n")
+
+c_emit_ret_cur(g *CGen, fid uint) uses alloc mem:
+ w(g, "qq_tr_ev(2u,"); wu(g, fid); w(g, "u,qq_tl,0ULL);qq_tr_fn=qq_pf;qq_tr_line=qq_pl;\n")
+
+c_emit_ret_line(g *CGen, fid, line uint) uses alloc mem:
+ w(g, "qq_tr_ev(2u,"); wu(g, fid); w(g, "u,"); wu(g, line); w(g, "u,0ULL);qq_tr_fn=qq_pf;qq_tr_line=qq_pl;\n")
+
+c_emit_fail_u(g *CGen, fid, h uint) uses alloc mem:
+ w(g, "qq_tr_ev(3u,"); wu(g, fid); w(g, "u,qq_tl,"); wu(g, h); w(g, "ULL);qq_tr_fn=qq_pf;qq_tr_line=qq_pl;\n")
+
+c_emit_fail_rt(g *CGen, fid, rtid uint) uses alloc mem:
+ w(g, "qq_tr_ev(3u,"); wu(g, fid); w(g, "u,qq_tl,(uint64_t)"); w_tm(g, rtid); w(g, ".e);qq_tr_fn=qq_pf;qq_tr_line=qq_pl;\n")
+
+c_emit_main(g *CGen, entry uint, is_test bool) uses alloc mem:
+ w(g, "int main(int argc, char **argv) {\n")
+ if !is_test:
+  w(g, "if(argc>=2){qq_tr_open(argv[1]);argv[1]=argv[0];qq_argc=argc-1;qq_argv=argv+1;}else{qq_argc=argc;qq_argv=argv;}\nqq_init();\n")
+  f = g.sm.fns[entry]
+  if f.fallible:
+   w_retty(g, f.fallible, f.ret); w(g, " r=qqf_"); wu(g, entry); w(g, "();\nqq_tr_close();\n")
+   w(g, "if(r.e){fflush(stdout);switch(r.e){\n")
+   for i..f.err_n:
+    name = g.sm.strs[f.err_s + i]
+    w(g, "case "); wu(g, pool.fnv1a_32(name)); w(g, "u:fputs(\"qq error: ")
+    w(g, name); w(g, "\\n\",stderr);break;\n")
+   w(g, "default:fprintf(stderr,\"qq error 0x%08x\\n\",r.e);}return 1;}\n")
+   if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r.v&255);\n") else: w(g, "return 0;\n")
+  elif f.ret != T_VOID:
+   w(g, cty(g, f.ret)); w(g, " r=qqf_"); wu(g, entry); w(g, "();\nqq_tr_close();\n")
+   if g.sm.is_int(f.ret): w(g, "return (int)((uint64_t)r&255);\n") else: w(g, "return 0;\n")
+  else { w(g, "qqf_"); wu(g, entry); w(g, "();\nqq_tr_close();\nreturn 0;\n") }
+ else:
+  w(g, "int idx=argc>=2?atoi(argv[1]):-1; if(argc>=3)qq_tr_open(argv[2]); qq_argc=argc>=3?argc-3:0; qq_argv=argc>=3?argv+3:argv;\n")
+  ti = 0
+  for fi..g.sm.fns.len:
+   f = g.sm.fns[fi]
+   if !f.is_test: continue
+   w(g, "if(idx<0||idx=="); wu(g, ti); w(g, "){qq_init();qqr_"); wu(g, T_VOID)
+   w(g, " r=qqf_"); wu(g, fi); w(g, "();qq_tr_close();if(r.e){fflush(stdout);fprintf(stderr,\"error 0x%08x\\n\",r.e);return 1;}if(idx>=0)return 0;}\n")
+   ti++
+  w(g, "qq_tr_close();return idx>=0?3:0;\n")
+ w(g, "}\n")
+
+/// Runs one traced differential case (`interp` vs compiled binary) and reports first divergence.
+run_case(sm *Sema, fid uint, target str, wasm, is_test, redirect, release, strict_borrows bool, bin, js_p, idx_s, tr_p str, pargs const []str, div *DivInfo) ?bool uses alloc mem io sync net:
+ _ = remove_file(tr_p)
+ brc = 0
+ if is_test:
+  if wasm { av str[4] = ["node", js_p, idx_s, tr_p]; brc = interp_rt.exec_child(av, redirect) as uint }
+  else { av str[3] = [bin, idx_s, tr_p]; brc = interp_rt.exec_child(av, redirect) as uint }
+ else:
+  use av = vec.with_cap<str>(pargs.len + 3)
+  if wasm { av.push("node"); av.push(js_p) } else: av.push(bin)
+  av.push(tr_p)
+  for i..pargs.len: av.push(pargs[i])
+  brc = interp_rt.exec_child(av.as_slice(), redirect) as uint
+ use btr = read_trace(tr_p)
+ _ = remove_file(tr_p)
+ use itr = log_new()
+ use iargs = vec.with_cap<str>(if is_test: 0 else: pargs.len + 1)
+ if !is_test { iargs.push(bin); for i..pargs.len: iargs.push(pargs[i]) }
+ use ir = interp.run_traced(sm, fid, iargs.as_slice(), release, redirect, strict_borrows, &itr)
+ if ir.unsupported: return none
+ irc = if ir.ok: ir.code else: 1
+ d = compare(sm, target, &itr, &btr, irc, brc)
+ div.close()
+ *div = d
+ if div.diverged { return false }
+ if is_test:
+  ok = ir.ok && ir.code == 0 && brc == 0
+  if !ok && !redirect && ir.stderr.len > 0: io.eprint(ir.stderr.as_str())
+  return ok
+ true
+
+push_jcase(jb *Buf, cnt *uint, sm const *Sema, fpath, tname str, ok, skipped bool, div const *DivInfo) uses alloc mem:
+ if *cnt > 0: jb.push_byte(',')
+ *cnt = *cnt + 1
+ jb.push("{\"file\":"); sigs.push_jstr(jb, fpath)
+ jb.push(",\"name\":"); sigs.push_jstr(jb, tname)
+ if skipped: jb.push(",\"skipped\":true")
+ if div.diverged: push_jdiv(sm, jb, div)
+ jb.push(if ok && !skipped: ",\"ok\":true}" else: ",\"ok\":false}")
+
+trace_target_ok(t str) bool: t in "native","wasm32","wasm","web","wasm-web"

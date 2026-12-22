@@ -71,7 +71,7 @@ impl Checker<'_> {
             if !is_s && outer.is_none() && let Some(v) = sc.lookup(cn) {
                 // Captures share the local's address, including callbacks created before a split.
                 let ty = self.fn_captures.get(&thunk).and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
-                self.take_local_address(sc, v, ty);
+                self.take_local_address(sc, st, v, ty);
                 if st.closed.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures closed/freed variable '{cn}'")); }
                 else if st.moved.contains(&v) { self.emit_e123(sc, id, span, format!("closure captures moved owning value '{cn}'")); }
                 else if let Some(&(own, mutation)) = st.invalidated.get(&v) {

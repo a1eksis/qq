@@ -32,7 +32,7 @@ _merge_span(out *Vec<SelfPair>, all const *Vec<SelfPair>, sp SelfSpan) uses allo
 
 _is_ptr_slice(sm *Sema, ty uint) bool: ty != NO && (sm.tys[ty].kind in K_PTR, K_SLICE, K_BYTES)
 _is_slot_root(sm *Sema, id, slot, lid uint) bool:
- ei = sm.einfo[id]
+ ei = &sm.einfo[id]
  if slot == 0: ei.rk == RK_SELF else: ei.rk == RK_LOCAL && ei.r1 == lid
 
 _lf_ptr(lf const *_Flow, lid uint) uint:
@@ -62,7 +62,7 @@ _slot_access(sm *Sema, id_in, slot, lid uint, lf const *_Flow) _Acc:
  id = id_in; ptr_off = NO; derefed = false; off = 0; has_f = false; ctx = sm.ctx
  for _d..32:
   if id == NO: return _Acc{}
-  ei = sm.einfo[id]
+  ei = &sm.einfo[id]
   if ei.rk == RK_SELF_FIELD && slot == 0:
    sf = sm.sfields[sm.structs[ei.r1].f_s + ei.r2]
    if derefed:
@@ -82,7 +82,7 @@ _slot_access(sm *Sema, id_in, slot, lid uint, lf const *_Flow) _Acc:
     return if has_f: _Acc{ok=true off=off} else: _Acc{}
    po = _lf_ptr(lf, ei.r1)
    return if po != NO: _Acc{ok=true via_ptr=true off=po} else: _Acc{}
-  ex = ctx.exprs[id]; k = ex.kind
+  ex = &ctx.exprs[id]; k = ex.kind
   if k == EK_DEREF { derefed = true; ptr_off = NO; off = 0; has_f = false; id = ex.a }
   elif k == EK_FIELD:
    bt = sm.einfo[ex.a].ty; bp = bt != NO && sm.is_ptr(bt)
@@ -121,19 +121,19 @@ _collect_tail(sm *Sema, s, n, slot, lid uint, sum const *safety_sum.SafetySum, l
  if ls.kind == SK_EXPR: _collect_srcs(sm, ls.a, slot, lid, sum, lf, out, d + 1)
 
 _collect_call_args(sm *Sema, id, rb, ra, slot, lid uint, sum const *safety_sum.SafetySum, lf const *_Flow, out *Vec<_Src>, d uint) uses alloc:
- ex = sm.ctx.exprs[id]; fm = rb | ra
- for ai..ex.ival:
+ ex = &sm.ctx.exprs[id]; ed = ex.d; eival = ex.ival; fm = rb | ra
+ for ai..eival:
   pi = arg_to_param(sm, id, ai); bit = 1 << (if pi >= 63: 63 else: pi + 1)
   if pi >= 63 || (fm & bit) != 0:
    ao = pi < 63 && (rb & bit) == 0
    use sub = vec.new<_Src>()
-   _collect_srcs(sm, sm.ctx.cargs[ex.d + ai].val, slot, lid, sum, lf, &sub, d + 1)
+   _collect_srcs(sm, sm.ctx.cargs[ed + ai].val, slot, lid, sum, lf, &sub, d + 1)
    for s in sub: _push_src(out, _to_arena(s.kind, ao), s.off)
 
 _collect_srcs(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, lf const *_Flow, out *Vec<_Src>, d uint) uses alloc:
  if id == NO || !is_escape_expr_ty(sm, id): return
  if d > 16 { _push_src(out, SS_ANY, 0); return }
- ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
  if k == EK_ADDROF:
   ac = _slot_access(sm, ex.a, slot, lid, lf)
   if ac.ok { if ac.via_ptr: _push_fld(lf, ac.off, false, out) else: _push_src(out, SS_SELF, 0) }
@@ -147,10 +147,9 @@ _collect_srcs(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, lf 
    if own: _push_src(out, SS_SELF, 0) else: _push_fld(lf, ac.off, false, out)
   else: _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
  elif k == EK_IDENT:
-  ei = sm.einfo[id]
-  if ei.rk == RK_LOCAL:
+  ei = &sm.einfo[id]; rk = ei.rk; v = ei.r1
+  if rk == RK_LOCAL:
    if _is_slot_root(sm, id, slot, lid): return
-   v = ei.r1
    for i..lf.val_lid.len: if lf.val_lid[i] == v: _push_src(out, lf.val_k[i], lf.val_o[i])
    for i..lf.ptr_lid.len: if lf.ptr_lid[i] == v: _push_fld(lf, lf.ptr_off[i], false, out)
   else { ac = _slot_access(sm, id, slot, lid, lf); if ac.ok: _push_fld(lf, ac.off, false, out) }
@@ -177,7 +176,7 @@ _collect_srcs(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, lf 
   for i..ex.c { ca = ctx.carms[ex.b + i]; _collect_tail(sm, ca.b_s, ca.b_n, slot, lid, sum, lf, out, d) }
  elif k == EK_TRUST: _collect_tail(sm, ex.a, ex.b, slot, lid, sum, lf, out, d)
  elif k == EK_CALL:
-  cei = sm.einfo[ex.a]
+  cei = &sm.einfo[ex.a]
   if cei.rk == RK_METHOD:
    fid = cei.r1; rb = sum.ret_b[fid]; ra = sum.ret_a[fid]
    if cei.r2 == 0 && ((rb | ra) & 1) != 0:
@@ -227,7 +226,7 @@ _scan_fwd(sm *Sema, e, func, s, slot, lid uint, known const *SelfStoreSum, out *
 _scan_stmts(sm *Sema, st_s, st_n, slot, lid uint, sum const *safety_sum.SafetySum, known const *SelfStoreSum, lf *_Flow, out *Vec<SelfPair>) uses alloc:
  ctx = sm.ctx
  for i..st_n:
-  sid = ctx.ids[st_s + i]; st = ctx.stmts[sid]; k = st.kind
+  sid = ctx.ids[st_s + i]; st = &ctx.stmts[sid]; k = st.kind
   if k == SK_DECL { if st.b != NO { _scan_expr(sm, st.b, slot, lid, sum, known, lf, out); _rec_bind(sm, sm.sinfo[sid].var_id, st.b, slot, lid, sum, lf) } }
   elif k == SK_USE { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _rec_bind(sm, sm.sinfo[sid].var_id, st.a, slot, lid, sum, lf) }
   elif k == SK_WITH:
@@ -236,7 +235,7 @@ _scan_stmts(sm *Sema, st_s, st_n, slot, lid uint, sum const *safety_sum.SafetySu
   elif k == SK_ASSIGN:
    _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _scan_expr(sm, st.c, slot, lid, sum, known, lf, out)
    if st.b == AO_SET:
-    tei = sm.einfo[st.a]
+    tei = &sm.einfo[st.a]
     if tei.rk == RK_LOCAL: _rec_bind(sm, tei.r1, st.c, slot, lid, sum, lf)
     else:
      ac = _slot_access(sm, st.a, slot, lid, lf)
@@ -259,17 +258,20 @@ _scan_stmts(sm *Sema, st_s, st_n, slot, lid uint, sum const *safety_sum.SafetySu
 
 _scan_expr(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, known const *SelfStoreSum, lf *_Flow, out *Vec<SelfPair>) uses alloc:
  if id == NO: return
- ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ ctx = sm.ctx; ex = &ctx.exprs[id]; k = ex.kind
+ if k <= EK_NONE: return
  if k == EK_CALL:
   _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out)
   for ai..ex.ival: _scan_expr(sm, ctx.cargs[ex.d + ai].val, slot, lid, sum, known, lf, out)
-  cei = sm.einfo[ex.a]
+  cei = &sm.einfo[ex.a]
   if cei.rk != RK_FN && cei.rk != RK_METHOD: return
   func = cei.r1; rv = if cei.rk == RK_METHOD && cei.r2 == 0: ctx.exprs[ex.a].a else: NO
-  if rv == NO && slot == 0 && sm.fns[func].recv != NO:
-   if idx = known.fn_map.get(func << 8): _merge_span(out, &known.pairs, known.spans[idx])
-  if rv != NO: _scan_fwd(sm, rv, func, 0, slot, lid, known, out)
-  for ai..ex.ival: _scan_fwd(sm, ctx.cargs[ex.d + ai].val, func, arg_to_param(sm, id, ai) + 1, slot, lid, known, out)
+  if known.fn_map.len > 0:
+   if rv == NO && slot == 0 && sm.fns[func].recv != NO:
+    if idx = known.fn_map.get(func << 8): _merge_span(out, &known.pairs, known.spans[idx])
+   if rv != NO: _scan_fwd(sm, rv, func, 0, slot, lid, known, out)
+   for ai..ex.ival: _scan_fwd(sm, ctx.cargs[ex.d + ai].val, func, arg_to_param(sm, id, ai) + 1, slot, lid, known, out)
+  if !sum.stores.has(func): return
   if rv != NO:
    for ai..ex.ival:
     pi = arg_to_param(sm, id, ai); av = ctx.cargs[ex.d + ai].val
@@ -310,27 +312,33 @@ _add_union(out *SelfStoreSum, which, key, fid, slot uint) uses alloc:
  _merge_span(&buf, &out.pairs, sp)
  _put_span(out, which, key, &buf)
 
-compute(sm *Sema, fpc *safety_arena.FnPtrCache, sum *safety_sum.SafetySum) uses alloc mem:
- sum.self_stores.clear()
- use cands = vec.new<_Cand>()
- for fi..sm.fns.len:
-  f = sm.fns[fi]
-  if f.body_n == 0 || f.body_s == NO: continue
+compute(fc *chk.FnCtx, fpc *safety_arena.FnPtrCache, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses alloc mem:
+ sm = fc.sm; nf = sm.fns.len; sum.self_stores.clear()
+ use cands = vec.new<_Cand>(); use cs = vec.zeros<uint>(nf); use cn = vec.zeros<uint>(nf); use todo = vec.zeros<byte>(nf)
+ for fi..nf:
+  f = &sm.fns[fi]
+  if f.body_n == 0 || f.body_s == NO || !sum.stores.has(fi): continue
+  cs[fi] = cands.len
   if f.recv != NO && sum.stores_into(fi, 0, 0): cands.push(_Cand{fid=fi slot=0 lid=NO})
   pn = if f.par_n < 63: f.par_n else: 63
   for pi..pn: if sum.stores_into(fi, pi + 1, pi + 1): cands.push(_Cand{fid=fi slot=pi + 1 lid=pi})
+  cn[fi] = cands.len - cs[fi]
+  if cn[fi] > 0: todo[fi] = 1
  if cands.len == 0: return
  out = &sum.self_stores
  use cur = vec.new<SelfPair>(); use lf = _Flow{}
  for _it..16:
   ch = false
-  for ci..cands.len:
-   c = cands[ci]; cur.clear()
-   if oi = out.fn_map.get((c.fid << 8) | c.slot): _merge_span(&cur, &out.pairs, out.spans[oi])
-   bef = cur.len; lf.ptr_lid.clear(); lf.ptr_off.clear(); lf.val_lid.clear(); lf.val_k.clear(); lf.val_o.clear(); lf.fld_k_off.clear(); lf.fld_sk.clear(); lf.fld_so.clear()
-   f = sm.fns[c.fid]
-   _scan_stmts(sm, f.body_s, f.body_n, c.slot, c.lid, sum, out, &lf, &cur)
-   if cur.len != bef { _put_span(out, 0, (c.fid << 8) | c.slot, &cur); ch = true }
+  for fi in *ord:
+   if todo[fi] == 0 || cn[fi] == 0: continue
+   todo[fi] = 0; bs = sm.fns[fi].body_s; bn = sm.fns[fi].body_n; fch = false
+   for ci in cs[fi]..(cs[fi] + cn[fi]):
+    c = cands[ci]; cur.clear()
+    if oi = out.fn_map.get((c.fid << 8) | c.slot): _merge_span(&cur, &out.pairs, out.spans[oi])
+    bef = cur.len; lf.ptr_lid.clear(); lf.ptr_off.clear(); lf.val_lid.clear(); lf.val_k.clear(); lf.val_o.clear(); lf.fld_k_off.clear(); lf.fld_sk.clear(); lf.fld_so.clear()
+    _scan_stmts(sm, bs, bn, c.slot, c.lid, sum, out, &lf, &cur)
+    if cur.len != bef { _put_span(out, 0, (c.fid << 8) | c.slot, &cur); fch = true }
+   if fch { ch = true; call_graph.mark_callers(fi, &fc.cg_head, &fc.cg_edges, &todo) }
   if !ch: break
  // Union into iface_map and fnptr_map.
  use tmp_fids = vec.new<uint>()

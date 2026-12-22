@@ -382,7 +382,22 @@ def check(qq, tmp):
              "qq.toml": b'name="alpha"\nversion="0.1.0"\n"src_dir" = "v\\u00231" # public modules\n[deps]\nbeta={path="../beta"}\n',
              "v#1/a.qq": b'import beta\ninc(x uint) uint: x+beta.message("x").len\n',
              "v#1/b.qq": b"//" + b"x"*8192 + b'\nsay() uses io: puts("hi")\n',
-             "v#1/c.qq": b"", "v#1/d.qq": b"struct Data: n uint\n"}
+             "v#1/c.qq": b"", "v#1/d.qq": b"struct Data: n uint\n",
+             "v#1/api.qq": b'''struct Box<T>: value T,_hidden uint
+Box<T>.take() T: value
+identity<T>(x T) T: x
+empty<T>() ?T: none
+enum Choice<T>: one(T),empty
+struct _Private: value uint
+_Private.public() uint: value
+pkg struct Package: value uint
+Package.public() uint: value
+pkg package_helper() uint: 7
+_private_helper() uint: 9
+bounded(x uint) uint req x<8 ens ret<8: x
+checked(x uint) uint!zero: if x==0: fail zero else: x
+extern "qq_host_read" foreign(x uint) uint uses io req x<8 ens ret<8
+'''}
     digest = hashlib.sha256(b"qq-tree-v1\n")
     (tmp / "alpha/v#1").mkdir(parents=True)
     for name, data in sorted(files.items()):
@@ -400,8 +415,25 @@ def check(qq, tmp):
     run("check", "consumer.qq", cwd=tmp)
     info = json.loads(run("info", "alpha", "--json", cwd=tmp))
     sigs = info.pop("sigs")
-    assert info == added and info["uses"] == "io", info
-    assert sigs == ["a.inc(x) uint", "b.say() uses io", "struct d.Data {n}"], sigs
+    assert info == added and info["uses"] == "io mem", info
+    api_path = tmp / "alpha/v#1/api.qq"
+    canonical = run("sigs", "--pub", "--no-deps", str(api_path), cwd=tmp).splitlines()
+    assert canonical[0] == "api.qq", canonical
+    api_sigs = []
+    for signature in canonical[1:]:
+        if signature.startswith(("struct ", "enum ")):
+            kind, body = signature.split(" ", 1)
+            signature = kind + " api." + body
+        elif signature.startswith("extern "):
+            prefix, body = signature.split('\" ', 1)
+            signature = prefix + '\" api.' + body
+        else:
+            signature = "api." + signature
+        api_sigs.append(signature)
+    expected = ["a.inc(x) uint", "b.say() uses io", "struct d.Data {n}", *api_sigs]
+    assert sorted(sigs) == sorted(expected), (sigs, expected)
+    assert not any("_hidden" in signature or "Private" in signature or "Package" in signature
+                   for signature in sigs), sigs
 
     before = lock.read_bytes(), lock.stat().st_mtime_ns
     assert json.loads(run("sync", "--locked", "--json", cwd=tmp)) == dict(ok=True, n=2, cached=2, fetched=0)

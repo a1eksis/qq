@@ -47,16 +47,20 @@ logical(sp *Pool,p str,win bool) str uses alloc mem:
 standard_dir(sp *Pool,p str) str uses io alloc mem:
  logical(sp,p,_ambiguous(p)&&on_windows())
 
-_exe_hit(sp *Pool,cand str) str uses io alloc mem:
- k=fs.path_kind(cand)
- if k!=fs.PK_FILE && k!=fs.PK_LINK: return ""
- ec=pkg_cache.canon(sp,cand)
- if ec.len>0 && fs.is_file(ec): ec else: ""
+_exe_hit(sp *Pool,cand str,known_file bool=false) str uses io alloc mem:
+ // realpath both validates the path and resolves a final symlink. Keep the
+ // regular-file check for argv(0) values that name a directory.
+ ec=fs.real_path(cand) !_: return ""
+ if !known_file && !fs.is_file(ec) { pkg_cache.free_str(ec); return "" }
+ out=sp.dup(ec)
+ pkg_cache.free_str(ec)
+ out
 
 /// Resolve argv[0] to a canonical executable path using kernel /proc/self/exe first, then explicit paths.
 resolve_exe(sp *Pool,a0 str) str uses io alloc mem:
  if !on_windows():
-  pe=_exe_hit(sp,"/proc/self/exe")
+  // The kernel's per-process link always names this process's executable.
+  pe=_exe_hit(sp,"/proc/self/exe",true)
   if pe.len>0: return pe
  if a0.len==0: return ""
  slash=str.contains(a0,"/")

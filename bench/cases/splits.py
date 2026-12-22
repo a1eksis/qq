@@ -213,6 +213,45 @@ Counter.keep(x,y bytes) bytes: x
 run(a bytes,m uint):
  c=Counter{}
  _=c.keep(a[..m],a[m..])"""),
+    _check("named_rebind_branch_same", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint,b bool):
+ l=a[..m]; r=a[m..]
+ if b: r=a[m..]
+ mix(l,r)""", "pass"),
+    _check("named_rebind_branch_overlap", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint,b bool):
+ l=a[..m]; r=a[m..]
+ if b: r=a[..m]
+ mix(l,r)"""),
+    _check("named_rebind_loop_same", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m,n uint):
+ l=a[..m]; r=a[m..]
+ for k..n: r=a[m..]
+ mix(l,r)""", "pass"),
+    _check("named_rebind_loop_repair", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m,n uint):
+ l=a[..m]; r=a[m..]
+ for k..n { r=a[..m]; r=a[m..] }
+ mix(l,r)""", "pass"),
+    _check("named_rebind_loop_zero_trip", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m,n uint):
+ l=a[..m]; r=a[..m]
+ for k..n: r=a[m..]
+ mix(l,r)"""),
+    _check("named_rebind_deferred_break", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint):
+ l=a[..m]; r=a[m..]
+ for k..1 { defer { r=a[m..] }; break }
+ mix(l,r)""", "pass"),
+    _check("named_rebind_after_address", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint):
+ l=a[..m]; r=a[..m]; p=&r
+ r=a[m..]
+ mix(l,r)"""),
+    _check("named_full_reborrow", """mix(dst []uint,src const []uint): dst[0]=src[0]
+run(a []uint,m uint):
+ l=a[..m]; r=a[m..]
+ mix(l,r[..])""", "pass"),
     Case(
         "slice_named_pair", "temporal", "run", "pass",
         """write(x,y bytes):

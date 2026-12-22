@@ -136,7 +136,7 @@ impl Checker<'_> {
                 self.safety_expr(arena, id, sum, sc, st, Dest::Read);
                 match self.expr_res.get(&id) {
                     Some(ExprRes::Local(n)) => {
-                        if let Some(v) = sc.lookup(n) { self.take_local_address(sc, v, self.expr_ty[id.0 as usize]); }
+                        if let Some(v) = sc.lookup(n) { self.take_local_address(sc, st, v, self.expr_ty[id.0 as usize]); }
                         true
                     }
                     Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_local_esc),
@@ -197,7 +197,7 @@ impl Checker<'_> {
         sc.cleanups.pop();
         if let Some((r, d, dp)) = saved_rd { (st.raii, st.deferred, st.deferred_paths) = (r, d, dp); }
         sc.scopes.truncate(depth);
-        sc.splits.leave_block();
+        sc.splits.leave_block(&mut st.split_facts);
         last && !st.diverged
     }
 
@@ -359,10 +359,10 @@ impl Checker<'_> {
                     if st.raii.contains(&v) || st.deferred.contains(&v) {
                         self.emit_e123(sc, target, span, format!("cannot reassign '{n}' while managed by 'use'/'defer'"));
                     }
-                    let range = self.replace_slice(arena, sc, v, tt, value);
+                    let range = self.replace_slice(arena, sc, st, v, tt, value);
                     self.drop_local(arena, sc, st, sum, v, Some(Binding::Local(sid, 0)));
                     self.invalidate_owner(sc, st, v, Some(v), target.0 | (1 << 30), span);
-                    if let Some(r) = range { sc.splits.remember(v, r); }
+                    if let Some(r) = range { sc.remember_split(st, v, sc.splits.depth_of(v), r); }
                     v
                 }
                 None => {

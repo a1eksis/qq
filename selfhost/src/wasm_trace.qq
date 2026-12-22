@@ -1,0 +1,131 @@
+/// WebAssembly differential trace instrumentation (`qq d --trace -t wasm32`).
+
+import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
+
+emit_imports(g *WGen, st *SigTab, imp_nm *Vec<str>, imp_tid *Vec<uint>) uses alloc mem:
+ if !g.trace: return
+ g.tr_line_imp = imp_nm.len; imp_nm.push("tr_line"); imp_tid.push(sig_code(st, 10))
+ g.tr_ev_imp = imp_nm.len; imp_nm.push("tr_ev"); imp_tid.push(sig_code(st, 19))
+ g.tr_str_imp = imp_nm.len; imp_nm.push("tr_str"); imp_tid.push(sig_code(st, 20))
+ g.tr_sv_imp = imp_nm.len; imp_nm.push("tr_sv"); imp_tid.push(sig_code(st, 8))
+
+emit_save_line(g *WGen) uint uses alloc:
+ if !g.trace: return NO
+ l = wasm_reg.alloc_i64(g); call(&g.b, g.tr_sv_imp); op(&g.b, I64_ZEXT32); lset(&g.b, l); g.has_call = true; l
+
+emit_enter(g *WGen, fid uint) uses alloc:
+ if !g.trace: return
+ f = g.sm.fns[fid]
+ i32c_u(&g.b, (diff_trace.TR_ENTER << 24) | (fid & 0xffffff)); i32c_u(&g.b, f.line); i64c(&g.b, 0)
+ call(&g.b, g.tr_ev_imp); g.has_call = true
+
+emit_line(g *WGen, line uint) uses alloc:
+ if !g.trace: return
+ i32c_u(&g.b, line); call(&g.b, g.tr_line_imp); g.has_call = true
+
+_push_line(g *WGen, line, sloc uint) uses alloc:
+ if sloc != NO { lget(&g.b, sloc); op(&g.b, I32_WRAP) } else { i32c_u(&g.b, line) }
+
+emit_ret_i64(g *WGen, fid uint, line uint = 0, sloc uint = NO) uses alloc:
+ if !g.trace: return
+ f = g.sm.fns[fid]; vk = diff_trace.val_kind(g.sm, f.ret)
+ lset(&g.b, g.t0)
+ i32c_u(&g.b, (diff_trace.TR_RET << 24) | (fid & 0xffffff)); _push_line(g, line, sloc)
+ if vk == diff_trace.TV_NONE { i64c(&g.b, 0) }
+ elif vk == diff_trace.TV_PTR { lget(&g.b, g.t0); op(&g.b, I64_EQZ); op(&g.b, I32_EQZ); op(&g.b, I64_ZEXT32) }
+ else { lget(&g.b, g.t0) }
+ call(&g.b, g.tr_ev_imp); g.has_call = true
+ lget(&g.b, g.t0)
+
+emit_ret_sret(g *WGen, fid uint, line uint = 0, sloc uint = NO) uses alloc:
+ if !g.trace: return
+ f = g.sm.fns[fid]; vk = diff_trace.val_kind(g.sm, f.ret)
+ if vk == diff_trace.TV_STR:
+  i32c_u(&g.b, fid & 0xffffff); _push_line(g, line, sloc)
+  lget(&g.b, g.sret_loc); op(&g.b, I32_WRAP); mem_op(&g.b, I32_LD, 0, 0)
+  lget(&g.b, g.sret_loc); op(&g.b, I32_WRAP); mem_op(&g.b, I32_LD, 0, 8)
+  call(&g.b, g.tr_str_imp); g.has_call = true; return
+ i32c_u(&g.b, (diff_trace.TR_RET << 24) | (fid & 0xffffff)); _push_line(g, line, sloc)
+ if vk == diff_trace.TV_TAG { lget(&g.b, g.sret_loc); op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD32_U, 0, 0) }
+ elif vk == diff_trace.TV_OPT { lget(&g.b, g.sret_loc); op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD8_U, 0, g.sm.ty_size(g.sm.unwrap_opt(f.ret))) }
+ else { i64c(&g.b, 0) }
+ call(&g.b, g.tr_ev_imp); g.has_call = true
+
+emit_ret_void(g *WGen, fid uint, line uint = 0, sloc uint = NO) uses alloc:
+ if !g.trace: return
+ i32c_u(&g.b, (diff_trace.TR_RET << 24) | (fid & 0xffffff)); _push_line(g, line, sloc); i64c(&g.b, 0)
+ call(&g.b, g.tr_ev_imp); g.has_call = true
+
+emit_fail(g *WGen, fid, eloc uint, sloc uint = NO) uses alloc:
+ if !g.trace: return
+ i32c_u(&g.b, (diff_trace.TR_FAIL << 24) | (fid & 0xffffff)); _push_line(g, 0, sloc); lget(&g.b, eloc)
+ call(&g.b, g.tr_ev_imp); g.has_call = true
+
+/// Appends the trace host hooks to the generated Node.js runner when `--trace` is active.
+node_runner_traced(wasm_path str, is_test bool) Buf uses alloc mem:
+ sb = str.buf_with_cap(4600)
+ sb.push("const fs=require('fs'),cp=require('child_process'),crypto=require('crypto');\n")
+ sb.push("const wasmPath=\""); sb.push_esc_c(wasm_path)
+ sb.push("\";\nconst mod=new WebAssembly.Module(fs.readFileSync(wasmPath));\n")
+ if is_test:
+  sb.push("const testIdx=process.argv.length>2?parseInt(process.argv[2],10):-1;\n")
+  sb.push("const trPath=process.argv.length>3?process.argv[3]:'';\n")
+  sb.push("const progArgs=[wasmPath,...process.argv.slice(4)];\n")
+ else:
+  sb.push("const trPath=process.argv.length>2?process.argv[2]:'';\n")
+  sb.push("const progArgs=[wasmPath,...process.argv.slice(3)];\n")
+ sb.push("const dec=new TextDecoder('utf-8'),enc=new TextEncoder(),C=fs.constants;\n")
+ sb.push("const fMap=[C.O_RDONLY,C.O_WRONLY|C.O_CREAT|C.O_TRUNC,C.O_RDWR|C.O_CREAT,C.O_WRONLY|C.O_CREAT|C.O_APPEND,'wx',C.O_RDWR];\n")
+ sb.push("const t0=process.hrtime.bigint(),fds=new Map(),argCache=new Map();\n")
+ sb.push("let mem=null,inst=null,nextFd=3,code=0;\n")
+ sb.push("const trStack=[],trChunks=[]; let trCnt=0,trCurFn=0,trCurLine=0;\n")
+ sb.push("function trPush(w0,ln,v){if(!trPath||trCnt>=262144)return;trCnt++;const b=Buffer.allocUnsafe(16);b.writeUInt32LE(w0>>>0,0);b.writeUInt32LE(ln>>>0,4);b.writeBigUInt64LE(BigInt.asUintN(64,v),8);trChunks.push(b);}\n")
+ sb.push("function trFlush(){if(trPath)fs.writeFileSync(trPath,Buffer.concat(trChunks));}\n")
+ sb.push("function trLine(l){trCurLine=l>>>0;}\n")
+ sb.push("function trEv(w0,l,v){\n")
+ sb.push(" const k=(w0>>>24)&0xff,f=w0&0xffffff,ln=l>>>0;\n")
+ sb.push(" if(k===1){trStack.push([trCurFn,trCurLine]);trCurFn=f;trCurLine=ln;trPush(w0,ln,0n);}\n")
+ sb.push(" else if(k===2||k===3){const rln=ln||trCurLine;trPush(w0,rln,v);const p=trStack.pop();if(p){trCurFn=p[0];trCurLine=p[1];}}\n")
+ sb.push(" else trPush(w0,ln||trCurLine,v);\n}\n")
+ sb.push("function trStr(f,l,p,n){\n")
+ sb.push(" const s=sl(p,n);let h=0x811c9dc5>>>0;for(let i=0;i<s.length;i++)h=Math.imul(h^s[i],0x01000193)>>>0;\n")
+ sb.push(" const v=(BigInt(s.length>>>0)<<32n)|BigInt(h>>>0);trEv((2<<24)|(f&0xffffff),l,v);\n}\n")
+ sb.push("function fmtF64(v){\n")
+ sb.push(" if(Number.isNaN(v))return 'nan';if(!Number.isFinite(v))return v<0?'-inf':'inf';if(v===0)return Object.is(v,-0)?'-0':'0';\n")
+ sb.push(" const s=v<0?'-':'',p=Math.abs(v).toExponential(14).split('e'),e=parseInt(p[1],10),tr=p[0].replace(/0+$/,'').replace(/\\.$/,'');\n")
+ sb.push(" if(e<-4||e>=15)return s+tr+'e'+(e>=0?'+':'-')+String(Math.abs(e)).padStart(2,'0');\n")
+ sb.push(" const d=tr.replace('.','');if(e<0)return s+'0.'+'0'.repeat(-e-1)+d;const il=e+1;return s+(il>=d.length?d+'0'.repeat(il-d.length):d.slice(0,il)+'.'+d.slice(il));\n}\n")
+ sb.push("const sl=(p,n)=>{const l=n>>>0;return l===0?new Uint8Array(0):new Uint8Array(mem.buffer,p>>>0,l);};\n")
+ sb.push("const gs=(p,n)=>dec.decode(sl(p,n));\n")
+ sb.push(wasm_node.NODE_OUTPUT)
+ sb.push("const allocStr=(b)=>{const p=inst.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
+ sb.push("const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
+ wasm_node.push_math_imports(&sb)
+ sb.push("inst=new WebAssembly.Instance(mod,{env:{\n ...qqMath,\n tr_line:trLine,tr_ev:trEv,tr_str:trStr,tr_sv(){return trCurLine>>>0;},\n")
+ sb.push(" trap(c){const u=c>>>0;trPush((4<<24)|(trCurFn&0xffffff),trCurLine,BigInt(u));throw{qqTrap:u};},\n")
+ sb.push(" exit(c){const u=BigInt.asUintN(64,c);trPush((5<<24)|(trCurFn&0xffffff),trCurLine,u&255n);throw{qqExit:u};},\n")
+ sb.push(wasm_node.NODE_PRINT)
+ sb.push(" print_u64(v){process.stdout.write(BigInt.asUintN(64,v).toString()+'\\n');},\n print_i64(v){process.stdout.write(BigInt.asIntN(64,v).toString()+'\\n');},\n print_f64(v){process.stdout.write(fmtF64(v)+'\\n');},\n")
+ sb.push(" write_fd(fd,p,n){const k=fd|0,s=sl(p,n);if(k===1||k===2){output(k===1?process.stdout:process.stderr,s);return s.length;}const r=fds.get(k);if(r===undefined)return -1;try{return fs.writeSync(r,s,0,s.length);}catch(_){return -1;}},\n")
+ sb.push(" read_fd(fd,p,n){const k=fd|0,s=sl(p,n);if(s.length===0)return 0;const r=k===0?0:fds.get(k);if(r===undefined)return -1;try{return fs.readSync(r,s,0,s.length,null);}catch(_){return -1;}},\n")
+ sb.push(" open_fd(p,n,fl,m){const of=fMap[fl>>>0];if(of===undefined)return -1;try{const r=fs.openSync(gs(p,n),of,(m>>>0)||0o644),id=nextFd++;fds.set(id,r);return id;}catch(_){return -1;}},\n")
+ sb.push(" close_fd(fd){const k=fd|0,r=fds.get(k);if(r===undefined)return -1;fds.delete(k);try{fs.closeSync(r);return 0;}catch(_){return -1;}},\n")
+ sb.push(" file_size(fd){const r=fds.get(fd|0);if(r===undefined)return -1n;try{const st=fs.fstatSync(r);return st.isFile()?BigInt(st.size):-1n;}catch(_){return -1n;}},\n")
+ sb.push(" file_exists(p,n){try{return fs.existsSync(gs(p,n))?1:0;}catch(_){return 0;}},\n remove_file(p,n){try{fs.unlinkSync(gs(p,n));return 0;}catch(_){return -1;}},\n")
+ sb.push(" mkdir(p,n){try{fs.mkdirSync(gs(p,n),{recursive:true,mode:0o700});return 0;}catch(_){return -1;}},\n chmod_exec(p,n){try{fs.chmodSync(gs(p,n),0o755);return 0;}catch(_){return -1;}},\n")
+ sb.push(" path_kind(p,n){try{const st=fs.lstatSync(gs(p,n));return st.isFile()?1:st.isDirectory()?2:st.isSymbolicLink()?3:0;}catch(_){return -1;}},\n")
+ sb.push(" read_dir(p,n,ol){try{const ns=fs.readdirSync(gs(p,n),{withFileTypes:true});return retBytes(ns.length?enc.encode(ns.map(e=>String.fromCharCode(e.isFile()?1:e.isDirectory()?2:e.isSymbolicLink()?3:0)+e.name+'\\0').join('')):new Uint8Array(0),ol);}catch(_){return retBytes(null,ol);}},\n")
+ sb.push(" rename_path(op,on,np,nn){try{fs.renameSync(gs(op,on),gs(np,nn));return 0;}catch(_){return -1;}},\n remove_dir(p,n){try{fs.rmdirSync(gs(p,n));return 0;}catch(_){return -1;}},\n")
+ sb.push(" real_path(p,n,ol){try{return retBytes(enc.encode(fs.realpathSync(gs(p,n))),ol);}catch(_){return retBytes(null,ol);}},\n")
+ sb.push(" get_pid(){return process.pid>>>0;},\n args_len(){return progArgs.length;},\n")
+ sb.push(" arg_ptr(i){const k=i>>>0;if(k>=progArgs.length)return 0;if(!argCache.has(k))argCache.set(k,allocStr(enc.encode(progArgs[k])));return argCache.get(k);},\n")
+ sb.push(" arg_len(i){const k=i>>>0;return k>=progArgs.length?0:enc.encode(progArgs[k]).length;},\n")
+ sb.push(" run_proc(ptrs,lens,argc){const n=argc>>>0;if(n===0)return -1;const dv=new DataView(mem.buffer),av=[];for(let i=0;i<n;i++)av.push(gs(Number(dv.getBigUint64((ptrs>>>0)+i*8,true)),Number(dv.getBigUint64((lens>>>0)+i*8,true))));const r=cp.spawnSync(av[0],av.slice(1),{stdio:'inherit'});return(r.error||r.status===null)?-1:(r.status|0);},\n")
+ sb.push(" getenv(p,n,ol){const v=process.env[gs(p,n)];return retBytes(v===undefined?null:enc.encode(v),ol);},\n")
+ sb.push(" clock_ns(){return process.hrtime.bigint()-t0;},\n")
+ sb.push(wasm_node.UNIX_MS_IMPORT)
+ sb.push(" sys_random(p,n){try{const s=sl(p,n);if(s.length)crypto.randomFillSync(s);return 0;}catch(_){return -1;}},\n")
+ sb.push("}});\nconst E=inst.exports;mem=E.memory;\ntry{\n")
+ wasm_node.push_entry(&sb, is_test)
+ sb.push("}catch(e){\n if(e&&e.qqTrap!==undefined){process.stderr.write('qq trap 0x'+e.qqTrap.toString(16)+'\\n');code=1;}\n else if(e&&e.qqExit!==undefined)code=Number(e.qqExit&0xffn);\n else{console.error(e);code=2;}\n}finally{\n trFlush();\n for(const r of fds.values()){try{fs.closeSync(r);}catch(_){}}\n}\nprocess.exitCode=code;\n")
+ sb

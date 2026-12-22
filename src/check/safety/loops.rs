@@ -131,7 +131,7 @@ impl Checker<'_> {
         let ploop = sc.auto.cloop;
         sc.auto.cloop = myl;
         let mut cur = st.clone();
-        let mut brk = State::default();
+        let mut brk = None;
         let mut post = None;
         // Recheck writes after a back edge can retire an address proof.
         // Revisit a loop that relied on a binding the back edge may change.
@@ -158,6 +158,7 @@ impl Checker<'_> {
                         self.bind_condition(arena, c, (vn, esc, alias), sum, sc, &mut ls)
                     } else {
                         let v = sc.def_var((6 + k as u32, lp.sid.0), vn);
+                        sc.splits.set_depth(v, sc.splits.depth + 1);
                         let owners = if k == 0 { lp.v0_owners.clone() } else { Default::default() };
                         ls.bind(v, esc, alias, owners);
                         v
@@ -165,7 +166,7 @@ impl Checker<'_> {
                     if k == 0 && let Some(&ty) = self.stmt_var_ty.get(&lp.sid) { sc.set_var_ty(vid, ty); self.note_const_view(vid, ty, &mut ls); }
                 }
             }
-            let mut edges = LoopEdges { in_index: !sc.index_roots.is_empty(), ..Default::default() };
+            let mut edges = LoopEdges { split_depth: sc.splits.depth + 1, in_index: !sc.index_roots.is_empty(), ..Default::default() };
             if let Some(f) = lp.filter {
                 self.safety_expr(arena, f, sum, sc, &mut ls, Dest::Read);
                 // The rejected element skips the body and its invariants.
@@ -181,7 +182,10 @@ impl Checker<'_> {
             let mut lfe = *fe;
             self.safety_block(arena, lp.body, sum, sc, &mut ls, Dest::Statement, if iter == 0 { fe } else { &mut lfe });
             let mut edges = sc.loops.pop().unwrap();
-            if !ls.diverged { edges.cont.union_from(&ls); edges.has_cont = true; }
+            if !ls.diverged {
+                if edges.has_cont { edges.cont.union_from(&ls); }
+                else { edges.cont = ls.clone(); edges.has_cont = true; }
+            }
             // Check before the next condition replaces a moved or closed binding.
             if lp.cond.is_some() && lp.vars[0].is_some() && edges.has_cont {
                 for &iv in lp.invs { self.safety_expr(arena, iv, sum, sc, &mut edges.cont, Dest::Read); }
@@ -193,7 +197,10 @@ impl Checker<'_> {
                 sc.cleanups.pop();
             }
             if edges.has_cont { self.check_loop_escapes(arena, lp.sid, &edges.cont, sum, sc, myl); }
-            if edges.has_brk { self.check_loop_escapes(arena, lp.sid, &edges.brk, sum, sc, myl); brk.union_from(&edges.brk); }
+            if edges.has_brk {
+                self.check_loop_escapes(arena, lp.sid, &edges.brk, sum, sc, myl);
+                State::merge_into(&mut brk, edges.brk.clone());
+            }
             sc.scopes.pop();
             sc.match_owners.truncate(mark);
             if !edges.has_cont { converged = true; break; }
@@ -204,7 +211,7 @@ impl Checker<'_> {
         sc.auto.cloop = ploop;
         let (raii, deferred) = (std::mem::take(&mut st.raii), std::mem::take(&mut st.deferred));
         *st = post.unwrap_or(cur);
-        st.union_from(&brk);
+        if let Some(brk) = brk { st.union_from(&brk); }
         if !converged { sc.saturate_state(st); }
         (st.raii, st.deferred) = (raii, deferred);
     }

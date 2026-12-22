@@ -5,41 +5,38 @@ import std/map
 import std/math
 import std/vec
 
-const _MAX_PROBES uint = 64
 const _K0 uint = 0x736f_6d65_7073_6575
 const _K1 uint = 0x646f_7261_6e64_6f6d
 
 struct _Key: koff, klen, hash uint
 pkg struct KeyIdx: slots Vec<uint>, keys Vec<_Key>, k0, k1 uint
 
-pkg key_idx_new(src_len, map_id uint) KeyIdx:
- k0 = _K0 ^ (src_len * 0x9e37_79b9_7f4a_7c15)
- k1 = _K1 ^ ((map_id + 1) * 0xbf58_476d_1ce4_e5b9)
+pkg key_idx_new(src str, map_id uint) KeyIdx:
+ sd = map.mix_seed(src)
+ k0 = _K0 ^ sd
+ k1 = _K1 ^ ((sd ^ (map_id + 1)) * 0xbf58_476d_1ce4_e5b9)
  KeyIdx{slots=vec.new<uint>() keys=vec.new<_Key>() =k0 =k1}
 
-_grow(ki *KeyIdx)!bad_yaml uses alloc:
+_grow(ki *KeyIdx) uses alloc:
  nc = if ki.slots.len == 0: 16 else: ki.slots.len * 2
  ki.slots.clear(); ki.slots.reserve(nc)
  for _..nc: ki.slots.push(0)
  mask = nc - 1
  for i..ki.keys.len:
-  p = ki.keys[i].hash & mask; placed = false
-  for _.._MAX_PROBES:
-   if ki.slots[p] == 0 { ki.slots[p] = i + 1; placed = true; break }
-   p = (p + 1) & mask
-  if !placed: fail bad_yaml
+  p = ki.keys[i].hash & mask
+  while ki.slots[p] != 0: p = (p + 1) & mask
+  ki.slots[p] = i + 1
 
 pkg key_idx_add(ki *KeyIdx, ps str, koff, klen uint)!bad_yaml uses alloc:
- if ki.slots.len == 0 || (ki.keys.len + 1) * 4 >= ki.slots.len * 3: _grow(ki)?
+ if ki.slots.len == 0 || (ki.keys.len + 1) * 2 >= ki.slots.len: _grow(ki)
  key = if klen == 0: "" else: ps[koff..koff + klen]
  h = map.siphash13(ki.k0, ki.k1, key); mask = ki.slots.len - 1; p = h & mask
- for _.._MAX_PROBES:
+ while true:
   c = ki.slots[p]
   if c == 0 { ki.keys.push(_Key{=koff klen hash=h}); ki.slots[p] = ki.keys.len; return }
   e = ki.keys[c - 1]
   if e.hash == h && e.klen == klen && (klen == 0 || ps[e.koff..e.koff + e.klen] == key): fail bad_yaml
   p = (p + 1) & mask
- fail bad_yaml
 
 pkg hex_digit(c byte) ?uint:
  if '0' <= c <= '9': (c - '0') as uint

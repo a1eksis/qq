@@ -169,10 +169,13 @@ fn exclusive_file_creation() {
     let p_s = literal(if cfg!(windows) { "excl.txt" } else { r#"excl\".txt"# });
     let p_rec = literal("rec.txt");
 
-    // open_fd mode 4 (O_CREAT|O_EXCL): succeeds once, fails (-1) without truncating on second open; also recycle fds in 3..67
+    // File modes must neither create unexpectedly nor truncate existing contents.
     let excl_src = format!(
         "main() uint uses io mem:\n\
         \x20p = \"{p_s}\"\n\
+        \x20for flag in [5, 6, 4294967296, 18446744073709551615]:\n\
+        \x20\x20assert(open_fd(p, flag, 0) == (-1 as int))\n\
+        \x20assert(!file_exists(p))\n\
         \x20fd = open_fd(p, 4, 0)\n\
         \x20assert(fd >= (3 as int))\n\
         \x20msg = \"keep\"\n\
@@ -184,6 +187,13 @@ fn exclusive_file_creation() {
         \x20n = read_fd(rfd, &buf[0], 8)\n\
         \x20assert(close_fd(rfd) == (0 as int))\n\
         \x20assert(n == (4 as int) && buf[0] == 'k' && buf[3] == 'p')\n\
+        \x20for flag in [6, 4294967296, 18446744073709551615]:\n\
+        \x20\x20assert(open_fd(p, flag, 0) == (-1 as int))\n\
+        \x20rw = open_fd(p, 5, 0)\n\
+        \x20assert(rw >= (3 as int) && file_size(rw) == (4 as int))\n\
+        \x20assert(read_fd(rw, &buf[0], 1) == (1 as int) && buf[0] == 'k')\n\
+        \x20assert(write_fd(rw, msg.ptr, 1) == (1 as int))\n\
+        \x20assert(file_size(rw) == (4 as int) && close_fd(rw) == (0 as int))\n\
         \x20assert(remove_file(p) == (0 as int))\n\
         \x20for i..75:\n\
         \x20\x20_ = i\n\

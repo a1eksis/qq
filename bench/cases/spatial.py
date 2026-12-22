@@ -164,13 +164,17 @@ main() uses io:
         "a5_rt_open_fd_excl_ok", "spatial", "run", "pass",
         """main() uses io mem panic:
  ps = "exclusive.tmp"
+ assert(open_fd(ps, 5, 0o600) == (-1 as int))
  fd = open_fd(ps, 4, 0o600)
  assert(fd >= (3 as int))
  msg = "keep"
  assert(write_fd(fd, msg.ptr, msg.len) == (4 as int))
  assert(close_fd(fd) == (0 as int))
  assert(open_fd(ps, 4, 0o600) == (-1 as int))
- assert(open_fd(ps, 5, 0o600) == (-1 as int))
+ assert(open_fd(ps, 6, 0o600) == (-1 as int))
+ rw = open_fd(ps, 5, 0o600)
+ assert(rw >= (3 as int) && file_size(rw) == (4 as int))
+ assert(close_fd(rw) == (0 as int))
  rfd = open_fd(ps, 0, 0)
  assert(file_size(rfd) == (4 as int))
  assert(close_fd(rfd) == (0 as int))

@@ -272,3 +272,46 @@ test "preview draft sizes before taking the last draft to edit":
   text.push("!")
   assert(text.as_str()=="haha!")
  else: assert(false)
+
+struct _ZstUnit: _pad uint[0]
+struct _ZstWrap: head uint, unit _ZstUnit
+_ZstUnit.tag() uint: 17
+_ZstWrap.unit_addr() uint: (&unit) as uint
+_dyn_zero(x uint) uint: if x == 0x55aa: 1 else: 0
+
+test "empty slice slicing and ZST indexing, iteration, slicing, and addrof":
+ lo = _dyn_zero(0)
+ v = vec.new<uint>()
+ vs = v[lo..lo]
+ sv = vs[lo..lo]
+ assert(vs.len == 0 && sv.len == 0)
+ b = str.buf_new()
+ bs = b[lo..lo]
+ s0 str = b[lo..lo]
+ s1 = s0[lo..lo]
+ assert(bs.len == 0 && s0.len == 0 && s1.len == 0)
+ zv = vec.new<_ZstUnit>()
+ zempty = zv[lo..lo]
+ assert(zempty.len == 0)
+ zv.push(_ZstUnit{}); zv.push(_ZstUnit{})
+ z0 = zv[lo]
+ zp = &zv[lo]
+ za = zv.at(1) else trap()
+ assert(z0.tag() == 17 && zv[lo].tag() == 17 && (zp as uint) == 0 && (za as uint) == 0)
+ zcnt = 0; zidx = 0
+ for x in zv { zcnt += x.tag() }
+ for i, x in zv { zidx += i + x.tag() }
+ assert(zcnt == 34 && zidx == 35)
+ zsl = zv[lo..2]
+ zsp = &zsl[1]
+ zsc = 0
+ for i, y in zsl { zsc += i + y.tag() }
+ assert(zsl.len == 2 && (zsp as uint) == 0 && zsc == 35)
+ w = _ZstWrap{head=9, unit=_ZstUnit{}}
+ wp = &w
+ assert(((&w.unit) as uint) == ((&w) as uint) + 8)
+ assert(((&wp.unit) as uint) == ((wp as uint) + 8))
+ assert(w.unit_addr() == ((&w) as uint) + 8)
+ nzp = 0 as *_ZstWrap
+ assert(((&nzp.unit) as uint) == 8)
+ assert(((&(*((0 as *_ZstUnit)))) as uint) == 0)

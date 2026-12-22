@@ -321,6 +321,7 @@ def _emit_compile_run_c11(
     keep_dir: Optional[Path],
     cwd: str,
     check_output_fn,
+    run_args: Sequence[str] = (),
 ) -> RunResult:
     t0 = time.monotonic()
     env = _base_env()
@@ -377,7 +378,7 @@ def _emit_compile_run_c11(
         )
 
     # 3. Execute sanitized binary under strict ASAN_OPTIONS + UBSAN_OPTIONS
-    rc, rout, rerr, to = _run_cmd([str(bin_path)], timeout_s=timeout_s, cwd=cwd, env=env)
+    rc, rout, rerr, to = _run_cmd([str(bin_path), *run_args], timeout_s=timeout_s, cwd=cwd, env=env)
     elapsed = time.monotonic() - t0
 
     if to:
@@ -577,7 +578,7 @@ def run_suite_stdlib(
             # ASan+UBSan can be ~3x slower on tight crypto/kv loops
             eff_to = max(timeout_s, c.timeout_s * 3.0)
             tasks.append(
-                lambda fn_name=full_name, cn=cname, cb=cbin, sq=src_qq, cd=case_dir, et=eff_to: _emit_compile_run_c11(
+                lambda fn_name=full_name, cn=cname, cb=cbin, sq=src_qq, cd=case_dir, et=eff_to, rargs=c.args: _emit_compile_run_c11(
                     suite="stdlib",
                     case_name=fn_name,
                     compiler_name=cn,
@@ -589,6 +590,7 @@ def run_suite_stdlib(
                     keep_dir=keep_dir,
                     cwd=str(ROOT),
                     check_output_fn=_check_stdlib_output,
+                    run_args=rargs,
                 )
             )
 

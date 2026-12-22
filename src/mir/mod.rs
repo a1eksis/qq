@@ -115,7 +115,7 @@ pub enum RuntimeFn {
     Free,       // (ptr) -> void
     WriteFd,    // (fd, ptr, len) -> i64
     ReadFd,     // (fd, ptr, len) -> i64
-    OpenFd,     // (path_ptr, path_len, flags, mode) -> i64  [0=ro, 1=wo|creat|trunc, 2=rw|creat, 3=wo|creat|append]
+    OpenFd,     // (path_ptr, path_len, flags, mode) -> i64 [0=ro, 1=wo|creat|trunc, 2=rw|creat, 3=wo|creat|append, 4=wo|creat|excl, 5=rw]
     CloseFd,    // (fd) -> i64
     FileSize,   // (fd) -> i64
     FileExists, // (path_ptr, path_len) -> u64 (0/1)

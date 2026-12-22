@@ -245,7 +245,7 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  if c=='['||c=='{':
   is_map=c=='{';close=if is_map: '}' else: ']'
   pos++;id=d._new_node(if is_map: Kind.map else: Kind.seq)?
-  keys=yi.key_idx_new(src.len,id)
+  keys=yi.key_idx_new(src,id)
   if idx=aidx {anchors[idx].node=id}
   while true:
    _flow_ws();if pos>=src.len: fail bad_yaml
@@ -335,7 +335,7 @@ _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
 _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
  if depth > max_depth: fail bad_yaml
  id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
- keys=yi.key_idx_new(src.len,id)
+ keys=yi.key_idx_new(src,id)
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len: break
   c=_col();if c < col: break
@@ -461,8 +461,11 @@ test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs
  for idx,s in bad_cases:
   md=if idx in 11,13: 3 else: 64
   failed=false;_=parse(s,md) !bad_yaml {failed=true};assert(failed)
- // Wide unique map stays linear and max_map_entries rejects early.
+ // Wide unique map stays linear across load-factor peaks and max_map_entries rejects early.
  wide=str.buf_with_cap(24576)
+ for i..1500: wide.push(f"a{i}: v\n")
+ wd0=parse(wide.as_str())?; assert(wd0.len(wd0.root())==1500)
+ wide.clear()
  for i..2048: wide.push(f"k{i}: {i}\n")
  wd=parse(wide.as_str())?
  assert(wd.len(wd.root())==2048&&(wd.as_int(wd.get_path("k2047") ??999) ??0)==2047)

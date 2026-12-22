@@ -213,18 +213,19 @@ _emit_expr(g *CGen, eid uint) uses alloc mem:
  if k == EK_IN { _emit_in(g, ex); return }
  if k == EK_CAST { emit_coerce(g, ex.b, ei.ty); emit_expr_acts(g, eid); return }
  if k == EK_ADDROF:
-  aei = g.sm.einfo[ex.a]
+  aex = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
+  if aex.kind == EK_DEREF { emit_expr(g, aex.a); return }
   if (aei.rk == RK_FIELD || aei.rk == RK_SELF_FIELD || aei.rk == RK_WITH_FIELD) && g.sm.ty_size(aei.ty) == 0:
    asid = if aei.rk == RK_WITH_FIELD: aei.r4 else: aei.r1
    foff = g.sm.sfields[g.sm.structs[asid].f_s + aei.r2].off
-   ew(g, "(("); ew(g, cty(g, aei.ty)); ew(g, "*)((uint8_t*)(")
+   ew(g, "(("); ew(g, cty(g, aei.ty)); ew(g, if foff == 0: "*)(" else: "*)((uintptr_t)(")
    if aei.rk == RK_SELF_FIELD: ew(g, "qqv_self")
    elif aei.rk == RK_WITH_FIELD { if aei.r3 == 0: ewb(g, '&'); ew_lv(g, aei.r1) }
    else:
-    aex = g.sm.ctx.exprs[ex.a]
     if aei.r3 != 0: emit_expr(g, aex.a)
     else { ew(g, "&("); emit_base(g,aex.a,true); ewb(g,')') }
-   ew(g, ")+"); ewu(g, foff); ew(g, "ULL))"); return
+   if foff == 0 { ew(g, "))") } else { ew(g, ")+"); ewu(g, foff); ew(g, "ULL))") }
+   return
   ew(g, "(&("); emit_base(g,ex.a,true); ew(g, "))"); return
  if k == EK_DEREF { emit_lval(g, eid); return }
  if k == EK_FIELD:

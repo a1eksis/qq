@@ -1,0 +1,41 @@
+import ast; import lex; import tok
+
+test "keyword and comment word scans accept every source alignment and short tail":
+ words="in import struct trust catch match const as mut false for defer return while break uses type elif continue packed fn if enum extern none true else fail iface pub test"
+ kinds=[tok.TK_IN,tok.TK_IMPORT,tok.TK_STRUCT,tok.TK_TRUST,tok.TK_CATCH,tok.TK_MATCH,tok.TK_CONST,tok.TK_AS,tok.TK_MUT,tok.TK_FALSE,tok.TK_FOR,tok.TK_DEFER,tok.TK_RETURN,tok.TK_WHILE,tok.TK_BREAK,tok.TK_USES,tok.TK_TYPE,tok.TK_ELIF,tok.TK_CONTINUE,tok.TK_PACKED,tok.TK_FN,tok.TK_IF,tok.TK_ENUM,tok.TK_EXTERN,tok.TK_NONE,tok.TK_TRUE,tok.TK_ELSE,tok.TK_FAIL,tok.TK_IFACE,tok.TK_PUB,tok.TK_TEST]
+ use split=str.split_byte(words,' ')
+ for offset..8:
+  use source=str.buf_new()
+  for _..offset: source.push(" ")
+  source.push(words);source.push("        ")
+  _keywords(source.as_str()[offset..],kinds[..])
+  for i..split.len:
+   source.clear()
+   for _..offset: source.push(" ")
+   source.push(split[i])
+   _keywords(source.as_str()[offset..],kinds[i..i+1])
+  for tail..17:
+   source.clear()
+   for _..offset: source.push(" ")
+   source.push("aa//")
+   for _..tail: source.push("x")
+   _comment(source.as_str()[offset..],false)
+   source.push("\nmain   ")
+   _comment(source.as_str()[offset..],true)
+
+_keywords(src str,kinds const []uint) uses alloc mem io:
+ use ctx=ast.ctx_new()
+ use toks=lex.lex_vec(&ctx,0,src)
+ assert(ctx.errs==0&&toks.len==kinds.len+2)
+ for i..kinds.len: assert(toks[i].kind as uint==kinds[i])
+ assert(toks[kinds.len].kind==tok.TK_NL&&toks[kinds.len+1].kind==tok.TK_EOF)
+
+_comment(src str,has_next bool) uses alloc mem io:
+ use ctx=ast.ctx_new()
+ use toks=lex.lex_vec(&ctx,0,src)
+ assert(ctx.errs==0&&toks.len==(if has_next: 5 else: 3))
+ assert(toks[0].kind==tok.TK_IDENT&&toks[0].text=="aa"&&toks[1].kind==tok.TK_NL)
+ if has_next:
+  assert(toks[2].kind==tok.TK_IDENT&&toks[2].text=="main"&&toks[2].line==2&&toks[2].col==1)
+  assert(toks[3].kind==tok.TK_NL)
+ assert(toks[toks.len-1].kind==tok.TK_EOF)

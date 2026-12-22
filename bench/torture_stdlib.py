@@ -38,6 +38,7 @@ class TortureCase:
     expected_severity: str = "P1_CORRUPTION"
     skip_interp: bool = False  # True for heavy loops that are slow in interp
     wave: int = 1
+    args: Tuple[str, ...] = ()
 
     def source(self, sandbox: Path) -> str:
         path = str(sandbox).replace("\\", "\\\\").replace('"', '\\"')
@@ -2435,6 +2436,29 @@ def cases_fs_path_time() -> List[TortureCase]:
     return [
         TortureCase(
             group="fs_path_time",
+            name="os_argument_presence_w2",
+            wave=2,
+            args=("", "two words", 'quote"slash\\', "λ🚀", "--looks-like-flag", ""),
+            code='''import std/os
+
+check(i uint,s str) uses io:
+ if value=os.arg_at(i): assert(value==s)
+ else: assert(false)
+
+main() uses io:
+ expected=["", "two words", "quote\\"slash\\\\", "λ🚀", "--looks-like-flag", ""]
+ assert(os.argc()==expected.len+1)
+ check(0,arg(0))
+ for i,s in expected:
+  check(i+1,s)
+  assert(arg(i+1)==s&&os.argv(i+1)==s)
+ assert(os.arg_at(os.argc())==none&&os.arg_at(0xffff_ffff_ffff_ffff)==none)
+ assert(arg(os.argc())==""&&os.argv(os.argc())=="")
+ puts("OK")
+''',
+        ),
+        TortureCase(
+            group="fs_path_time",
             name="fs_path_os_io_adversarial_w2",
             wave=2,
             single_threaded=True,
@@ -3837,7 +3861,7 @@ def run_case(
                 report.results.append(BackendResult("aarch64", "BUILD_FAIL", "P1_PARITY", msg[:140], time.monotonic() - t0))
                 continue
             t1 = time.monotonic()
-            rc, out, err, to = run_cmd([str(bin_path)], timeout_s=timeout_s, cwd=repo_root)
+            rc, out, err, to = run_cmd([str(bin_path), *case.args], timeout_s=timeout_s, cwd=repo_root)
             report.results.append(classify_run("aarch64", rc, out, err, to, time.monotonic() - t1, case.expected_severity))
 
         elif be == "c11":
@@ -3852,13 +3876,13 @@ def run_case(
                 report.results.append(BackendResult("c11", "BUILD_FAIL", "P1_PARITY", msg[:140], time.monotonic() - t0))
                 continue
             t1 = time.monotonic()
-            rc, out, err, to = run_cmd([str(bin_path)], timeout_s=timeout_s, cwd=repo_root)
+            rc, out, err, to = run_cmd([str(bin_path), *case.args], timeout_s=timeout_s, cwd=repo_root)
             report.results.append(classify_run("c11", rc, out, err, to, time.monotonic() - t1, case.expected_severity))
 
         elif be == "interp":
             t1 = time.monotonic()
             rc, out, err, to = run_cmd(
-                [stage0, "run", "-t", "interp", str(src)],
+                [stage0, "run", "-t", "interp", str(src), "--", *case.args],
                 timeout_s=timeout_s,
                 cwd=repo_root,
             )

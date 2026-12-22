@@ -181,6 +181,61 @@ def check_import_targets(qq, cwd):
             (cwd / arg).unlink()
             assert same(query, "c", "impact remote")["ok"]
 
+    indexed = cwd / "membership"
+    indexed.mkdir()
+    check_import_membership(qq, indexed)
+
+
+def check_import_membership(qq, cwd):
+    (cwd / "types.qq").write_text("struct Shared: n uint\n")
+    calls, other, main = (cwd / name for name in ("calls.qq", "other.qq", "main.qq"))
+    calls.write_text("Shared() uint: 7\n")
+    other.write_text("unused() uint: 0\n")
+    prefixes = ("import types.*\nimport calls.*\n", "import calls.*\nimport types.*\n")
+    with session(qq, cwd, "main.qq") as query:
+        # Separate namespaces can supply a type and a function with the same spelling.
+        for prefix in prefixes:
+            main.write_text(prefix + "main():\n x=Shared{1}\n assert(x.n+Shared()==8)\n")
+            assert same(query, "c")["ok"]
+            for command in ("refs types.Shared --count", "refs calls.Shared --count"):
+                assert same(query, command)["out"] > 0
+        main.write_text(prefixes[0] + "import other.*\nmain(): _=Shared{1}\n")
+        for present in (True, False, True, False):
+            other.write_text("struct Shared: n uint\n" if present else "unused() uint: 0\n")
+            result = same(query, "c")
+            assert result["ok"] != present, result
+            if present:
+                assert any(error["code"] == "E118" for error in result["errors"]), result
+    sdk = cwd / "sdk"
+    sdk.mkdir()
+    (sdk / "hidden.qq").write_text("pkg struct Shared: n uint\npkg pick() uint: 9\n_private() uint: 1\n")
+    calls.write_text("pick() uint: 7\n")
+    with session(qq, cwd, "main.qq", std=sdk) as query:
+        for prefix in ("import std/hidden.*\nimport calls.*\nimport types.*\n",
+                       "import types.*\nimport calls.*\nimport std/hidden.*\n"):
+            main.write_text(prefix + "main():\n x=Shared{1}\n assert(x.n+pick()==8)\n")
+            assert same(query, "c")["ok"]
+            assert same(query, "refs hidden.Shared --count")["out"] == 0
+            assert same(query, "refs hidden.pick --count")["out"] == 0
+        main.write_text("import std/hidden: _private\nmain(): _=_private()\n")
+        result = same(query, "c")
+        assert not result["ok"] and any(error["code"] == "E113" for error in result["errors"]), result
+    (cwd / "helper.qq").write_text("struct Box<T>: item T\nid<T>(x T) T: x\n")
+    source = ("import helper.*\nwarm():\n _=Box<word>{1}\n _=Box<half>{2}\n _=id<word>(1)\n _=id<half>(2)\n"
+              "work():\n _=Box<word>{1}\n _=id<word>(1)\nmain(): work()\n")
+    body = "work():\n _=Box<word>{1}\n _=id<word>(1)"
+    variants = [source]
+    # Existing specializations permit overlays. Unseen types and errors require full resets.
+    for kind in ("half", "byte", "half", "word", "bool", "word", "half"):
+        variants.append(source.replace(body, body.replace("word", kind)))
+    assert all(len(text) == len(source) for text in variants)
+    with session(qq, cwd, "main.qq") as query:
+        for i, text in enumerate(variants):
+            main.write_text(text)
+            result = same(query, "c")
+            assert result["ok"] == (i != 5), (i, result)
+            same(query, "cost", "ownership helper.id<word> --full", "x work", "refs helper.id", "impact helper.id")
+
 
 def check_link_targets(qq, cwd):
     # Identical directory entries and source bytes can resolve to different roots.

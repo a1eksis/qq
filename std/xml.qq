@@ -18,7 +18,8 @@ struct Tok: kind TokKind,name str,raw str,attrs str
 struct Attr: name str,val str
 
 /// Zero-copy streaming XML attribute iterator enforcing XML 1.0 syntax and uniqueness.
-struct AttrIter: src str,pos,count uint
+/// Validates the attribute slice once in O(N) on the first `next()` call and caches `validated`.
+struct AttrIter: src str,pos,count uint,validated bool
 
 /// Zero-copy streaming XML 1.0 parser and scanner with bounded nesting depth.
 struct Scanner: src str,pos,depth,max_depth uint,validated bool
@@ -88,36 +89,14 @@ _attr_name_skip(s str,pos *uint) ?Attr:
  Attr{name=s[ns..ne]}
 
 _attr_step(s str,pos *uint) ?Attr!bad_xml:
- i=_skip_ws(s,*pos)
- if i>=s.len { *pos=i;return none}
- if *pos > 0&&i==*pos: fail bad_xml
- ns=i;ne=_scan_name(s,ns)
- if ne==ns: fail bad_xml
- i=_skip_ws(s,ne)
- if i>=s.len||s[i]!='=': fail bad_xml
- i=_skip_ws(s,i+1)
- if i>=s.len||!(s[i] in '"','\''): fail bad_xml
- q=s[i];i++;vs=i
- while i < s.len&&s[i]!=q:
-  c=s[i]
-  if c=='<'||!_is_xml_byte(c): fail bad_xml
-  i++
- if i>=s.len: fail bad_xml
- ve=i;i++
- if i < s.len&&!str.is_space(s[i]): fail bad_xml
- *pos=i
- Attr{name=s[ns..ne] val=s[vs..ve]}
+ a_ns,a_ne,a_vs,a_ve=_attr_step_span(s,pos)? else return none
+ Attr{name=s[a_ns..a_ne] val=s[a_vs..a_ve]}
 
 /// Returns the next attribute, rejecting malformed syntax and duplicate attribute names.
 AttrIter.next() ?Attr!bad_xml:
- start=pos
+ if !validated { _validate_attrs(src)?; validated=true }
  a=_attr_step(src,&pos)? else return none
  if count>=_MAX_ATTRS: fail bad_xml
- prev_pos=0
- while prev_pos < start:
-  p=_attr_name_skip(src,&prev_pos) else break
-  if prev_pos > start: break
-  if p.name==a.name: fail bad_xml
  count++
  a
 
@@ -400,6 +379,9 @@ test "xml linear duplicate-attribute check on many attrs":
  doc.push("/>")
  sc=scanner(doc.as_str())
  tok=sc.next()?; assert(tok.kind==TokKind.empty&&tok.name=="t")
+ it=tok.attr_iter(); cnt=0
+ while _=it.next()?: cnt++
+ assert(cnt==300)
  doc.truncate(doc.len-2); doc.push(" a150=\"dup\"/>")
  sc2=scanner(doc.as_str())
  dup=false; _=sc2.next() !bad_xml {dup=true}

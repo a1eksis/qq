@@ -90,7 +90,7 @@ _parse_head(s str,end uint,is_req bool,hs ?*vec.Vec<Header>) ?_Head:
    host=true
   if headers=hs: headers.push(f)
  if is_req { if !v10&&!host: return none }
- elif _no_framing(h.status)&&(h.has_cl||h.is_ch): return none
+ elif (_no_framing(h.status)&&(h.has_cl||h.is_ch))||(h.status==304&&h.is_ch): return none
  h
 
 _shift_buf(raw *str.Buf,off uint) { bytes.copy_within(raw[..],0,off,raw.len-off); raw.truncate(raw.len-off) }
@@ -141,7 +141,7 @@ _decode(raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_req,is_head bool) _Hea
  while true:
   s=raw.as_str(); end=_find_hdr_end_from(s,0) else badhttp
   hs.clear(); h=_parse_head(s,end,is_req,hs) else badhttp
-  if !is_req&&h.status<200&&h.status!=101&&raw.len>h.boff { if interim>=8: fail badhttp; interim++; _shift_buf(raw,h.boff); continue }
+  if !is_req&&h.status<200&&h.status!=101 { if interim>=8||raw.len<=h.boff: fail badhttp; interim++; _shift_buf(raw,h.boff); continue }
   break
  _finish(raw,h,max_body,is_req,is_head)?
 _finish(raw *str.Buf,h _Head,max_body uint,is_req,is_head bool) _Head!badhttp|limit uses alloc:
@@ -450,6 +450,7 @@ test "http parser, chunked TE, security, and loopback":
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
  hb=str.buf_new(); http_wire.push_host(&hb,"::1",8080); http_wire.push_host(&hb,"[::1]",80); http_wire.push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
  nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
+ assert(_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
  assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0)
  assert(_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD)
  assert(_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")

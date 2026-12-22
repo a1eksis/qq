@@ -17,6 +17,29 @@ PK_ERRALIAS = 11
 PK_ASSIGN = 12
 PK_GENUM = 13
 
+SYM_TYPE = 1; SYM_GTYPE = 2; SYM_ENUM = 4; SYM_CONST = 8; SYM_CONST_ARR = 16
+SYM_GLOBAL = 32; SYM_GFN = 64; SYM_ERRALIAS = 128; SYM_GENUM = 256; SYM_FN = 512
+const _SYM_MASK uint[14] = [NO, NO, SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR|SYM_FN,
+ SYM_GLOBAL|SYM_FN|SYM_GFN, SYM_TYPE|SYM_ENUM, SYM_GTYPE|SYM_GENUM, SYM_ENUM,
+ SYM_CONST, SYM_CONST_ARR, SYM_GLOBAL, SYM_GFN, SYM_ERRALIAS,
+ SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR, SYM_GENUM]
+
+struct SymbolIndex: mods Vec<map.StrMap>
+
+// Retain table storage across editor revisions, including modules no longer loaded.
+SymbolIndex.clear():
+ for i..mods.len: mods[i].clear()
+SymbolIndex.close() uses alloc: mods.close()
+SymbolIndex.prepare(n uint) uses alloc:
+ while mods.len < n: mods.push(map.str_new())
+
+// Names borrow stable declaration keys. Reset clears tables before the pool rewinds.
+record_sym(sm *Sema, mi uint, key str, kind uint) uses alloc mem:
+ name = key[8..]
+ tab = &sm.import_syms.mods[mi]
+ old = tab.get(name) ?? 0
+ tab.set(name, old | kind)
+
 outside(ctx const *Ctx, from, target uint) bool:
  if from==target: return false
  origin=ctx.mods[target].origin
@@ -75,28 +98,11 @@ reg_imports(sm *Sema) uses alloc mem:
      nh = _push_node(sm, cur, tmi); sm.sel_head.set(sk, nh)
     sm.has_imp[mi] = 1
 
-_has_sym_buf(sm *Sema, tmi uint, nm str, pk uint, kbuf []byte) bool uses alloc mem:
- mk = key_mi_buf(kbuf, tmi, nm, &sm.ctx.sp)
- if pk == PK_CONST: return sm.const_map.has(mk)
- if pk == PK_CONST_ARR: return sm.const_arr_map.has(mk)
- if pk == PK_GLOBAL: return sm.glob_map.has(mk)
- if pk == PK_ENUM: return sm.enum_map.has(mk)
- if pk == PK_GENUM: return sm.genum_map.has(mk)
- if pk == PK_GFN: return sm.gfn_map.has(mk)
- if pk == PK_ERRALIAS: return sm.ealias_map.has(mk)
- if pk == PK_TYPE: return sm.struct_map.has(mk) || sm.enum_map.has(mk) || sm.iface_map.has(mk)
- if pk == PK_GTYPE: return sm.gstruct_map.has(mk) || sm.genum_map.has(mk)
- if pk == PK_ASSIGN: return sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk)
- if pk == PK_VALUE: return sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk) || sm.fn_map.has(mk) || sm.ext_map.has(mk)
- if pk == PK_CALLABLE: return sm.glob_map.has(mk) || sm.fn_map.has(mk) || sm.gfn_map.has(mk) || sm.ext_map.has(mk)
- // PK_ANY
- if sm.struct_map.has(mk) || sm.enum_map.has(mk) || sm.iface_map.has(mk): return true
- if sm.gstruct_map.has(mk) || sm.genum_map.has(mk) || sm.ealias_map.has(mk): return true
- sm.glob_map.has(mk) || sm.const_map.has(mk) || sm.const_arr_map.has(mk) || sm.fn_map.has(mk) || sm.gfn_map.has(mk) || sm.ext_map.has(mk)
-
-has_sym(sm *Sema, tmi uint, nm str, pk uint) bool uses alloc mem:
- kbuf byte[128]
- _has_sym_buf(sm, tmi, nm, pk, kbuf)
+has_sym(sm const *Sema, tmi uint, nm str, pk uint) bool:
+ if tmi >= sm.import_syms.mods.len: return false
+ kinds = sm.import_syms.mods[tmi].get(nm) ?? 0
+ mask = if pk < _SYM_MASK.len: _SYM_MASK[pk] else: NO
+ (kinds & mask) != 0
 
 /// Validates explicit imports after all declarations are registered.
 validate_imports(sm *Sema) uses alloc mem io:
@@ -120,11 +126,10 @@ validate_imports(sm *Sema) uses alloc mem io:
      err_code(ctx, "E108", m.file, it.line, it.col, msg)
 
 _scan_ro(sm *Sema, mi, head uint, nm str, pk uint, out1 *uint) uint:
- kbuf byte[128]
  hit0 = NO; hit1 = NO; cur = head
  while cur != NO:
   nd = sm.imp_nodes[cur]
-  if _has_sym_buf(sm, nd.tmi, nm, pk, kbuf) && !hidden(sm.ctx,mi,nd.tmi,nm):
+  if has_sym(sm, nd.tmi, nm, pk) && !hidden(sm.ctx,mi,nd.tmi,nm):
    if hit0 == NO: hit0 = nd.tmi
    elif hit0 != nd.tmi && hit1 == NO: hit1 = nd.tmi
   cur = nd.next

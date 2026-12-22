@@ -136,6 +136,7 @@ impl Vm<'_> {
             2 => { opts.read(true).write(true).create(true); }
             3 => { opts.write(true).create(true).append(true); }
             4 => { opts.write(true).create_new(true); }
+            5 => { opts.read(true).write(true); }
             _ => return Some(u64::MAX),
         }
         #[cfg(unix)]

@@ -58,34 +58,50 @@ _term(g *WGen, v _View, t f32_loop.Term, off uint) uses alloc mem:
  if !t.left: _splat(g, t.scale)
  simd(&g.b, F32X4_MUL)
 
-pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) uses alloc mem:
- if bound.ok && bound.v < _WIDTH: return
- start = wasm_reg.const_u64(g.sm, st.a)
- if !start.ok || start.v != 0: return
- e = f32_loop.parse(g.sm, st, iv) else return
- if !_invariant(g, e.lhs.scale) || !_invariant(g, e.rhs.scale): return
- mw = g.wcur; defer { g.wcur = mw }
- dst = _view(g, e.dst) else return
- lhs = _view(g, e.lhs.idx) else return
- rhs = _view(g, e.rhs.idx) else return
- limit = dst.len; limit min= lhs.len; limit min= rhs.len
- if limit < _WIDTH || (bound.ok && bound.v > limit): return
- // For a short source, fall back before any mutation so the original
- // partial writes and bounds trap occur in exactly the same order.
- begin_blk(g, VOID)
- if !bound.ok:
-  w_lget(g, end); i64c(&g.b, _WIDTH); op(&g.b, I64_SUB)
-  i64c(&g.b, limit - _WIDTH); op(&g.b, I64_GT_U); br_if(&g.b, 0)
- _guard(g, dst, bound, end); _guard(g, lhs, bound, end); _guard(g, rhs, bound, end)
- _alias(g, dst, lhs); _alias(g, dst, rhs)
- begin_loop(g)
- w_lget(g, iw); op(&g.b, I32_WRAP); i32c(&g.b, 2); op(&g.b, I32_SHL); lset(&g.b, g.ti0)
- for j..(_WIDTH / 4):
+_block(g *WGen, e f32_loop.Mix, dst, lhs, rhs _View, width uint) uses alloc mem:
+ for j..(width / 4):
   _addr(g, dst)
   _term(g, lhs, e.lhs, j * 16); _term(g, rhs, e.rhs, j * 16)
   simd(&g.b, if e.op == BO_ADD: F32X4_ADD else: F32X4_SUB)
   simd(&g.b, V128_STORE, dst.off + j * 16)
+
+// The caller can omit its scalar loop only if every element was covered
+// and no run-time check could have skipped the vector code.
+pkg emit_prefix(g *WGen, st Stmt, iv, iw uint, bound bk_util.OptU, end uint) bool uses alloc mem:
+ if bound.ok && bound.v < 4: return false
+ start = wasm_reg.const_u64(g.sm, st.a)
+ if !start.ok || start.v != 0: return false
+ e = f32_loop.parse(g.sm, st, iv) else return false
+ if !_invariant(g, e.lhs.scale) || !_invariant(g, e.rhs.scale): return false
+ mw = g.wcur; defer { g.wcur = mw }
+ dst = _view(g, e.dst) else return false
+ lhs = _view(g, e.lhs.idx) else return false
+ rhs = _view(g, e.rhs.idx) else return false
+ limit = dst.len; limit min= lhs.len; limit min= rhs.len
+ if bound.ok && bound.v > limit: return false
+ fixed = bound.ok && dst.header == NO && lhs.header == NO && rhs.header == NO
+ if fixed && bound.v <= _WIDTH && bound.v % 4 == 0:
+  i32c(&g.b, 0); lset(&g.b, g.ti0)
+  _block(g, e, dst, lhs, rhs, bound.v)
+  return true
+ if limit < _WIDTH || (bound.ok && bound.v < _WIDTH): return false
+ // For a short source, fall back before any mutation so the original
+ // partial writes and bounds trap occur in exactly the same order.
+ if !fixed:
+  begin_blk(g, VOID)
+  if !bound.ok:
+   w_lget(g, end); i64c(&g.b, _WIDTH); op(&g.b, I64_SUB)
+   i64c(&g.b, limit - _WIDTH); op(&g.b, I64_GT_U); br_if(&g.b, 0)
+  _guard(g, dst, bound, end); _guard(g, lhs, bound, end); _guard(g, rhs, bound, end)
+  _alias(g, dst, lhs); _alias(g, dst, rhs)
+ begin_loop(g)
+ w_lget(g, iw); op(&g.b, I32_WRAP); i32c(&g.b, 2); op(&g.b, I32_SHL); lset(&g.b, g.ti0)
+ _block(g, e, dst, lhs, rhs, _WIDTH)
  w_lget(g, iw); i64c(&g.b, _WIDTH); op(&g.b, I64_ADD); ltee(&g.b, iw)
- wasm_loop.load_bound(g, bound, end); i64c(&g.b, 0 - _WIDTH); op(&g.b, I64_AND)
+ mask = ~(_WIDTH - 1)
+ if bound.ok: i64c(&g.b, bound.v & mask)
+ else { w_lget(g, end); i64c(&g.b, mask); op(&g.b, I64_AND) }
  op(&g.b, I64_LT_U); br_if(&g.b, 0)
- end_blk(g); end_blk(g)
+ end_blk(g)
+ if !fixed: end_blk(g)
+ fixed && bound.v % _WIDTH == 0

@@ -101,6 +101,13 @@ reset() uses state:
  for i..66 { dst[i] = -1.0; ones[i] = 1.0 }
 mix(n word) uses state:
  for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
+fixed() uses state:
+ for i..32: dst[i] = src[i] + ones[i]
+ for i..12: dst[i] = dst[i] - ones[i] * 2.0
+ dst[32] = 99.0
+prefix(a const []f32) uses state:
+ for i..32: dst[i] = a[i] + ones[i]
+limited(n word) uses state: prefix(src[..(n as uint)])
 scale(d []f32, a,b const []f32, k f32):
  for i..d.len: d[i] = k * a[i] - b[i]
 shift(gap word) uses state mem:
@@ -121,7 +128,8 @@ main() uses state mem:
         assert p.returncode == 2 and "--wasm-simd requires --release" in p.stderr, p
         for enabled in (False, True):
             out = root / "app"
-            build(qq, target, True, out, source, ["reset", "mix", "shift", "at"], verify=True, simd=enabled)
+            exports = ["reset", "mix", "fixed", "limited", "shift", "at"]
+            build(qq, target, True, out, source, exports, verify=True, simd=enabled)
             wasm = out / "app.wasm" if target == "web" else out
             # f32x4.mul must be opt-in and survive the optimizer.
             assert (b"\xfd\xe6\x01" in wasm.read_bytes()) == enabled
@@ -129,6 +137,13 @@ main() uses state mem:
 const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
 const api = new WebAssembly.Instance(mod, {env:{trap(code){throw Error('trap '+code)}}}).exports;
+api.reset();
+api.fixed();
+for (let i = 0; i < 66; ++i)
+  assert.equal(api.at(i), i < 12 ? i-1 : i < 32 ? i+1 : i === 32 ? 99 : -1);
+api.reset();
+assert.throws(() => api.limited(31), /trap 5/);
+for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < 31 ? i+1 : -1);
 for (let n = 0; n <= 66; ++n) {
   api.reset();
   if (n === 66) assert.throws(() => api.mix(n), /trap 5/);

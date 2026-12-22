@@ -7,7 +7,6 @@ struct LoopCtx: brk_d, cnt_d, cbase, cont_base uint
 
 struct WGen:
  sm *Sema
- web wasm_web_features.Features
  wasi wasm_wasi.State
  b, ro Buf
  ro_map, sdesc_map map.StrMap
@@ -254,8 +253,13 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
   uleb(&sec, g.ro.len); sec.push(g.ro.as_str()); section(&out, SEC_DATA, &sec)
  bindings=wasm_bind.generate(sm,&exports,g.has_init)
  wasm_bind.write_section(&bindings,&out,&sec)
+ // The exported callback table is also callable by the host.
+ for fid in g.table_fns: roots.push(fid)
  if !is_test: wasm_abi.write_errors(sm, entry, &out, &sec)
- em = g.err; web=g.web
+ em = g.err
+ web = wasm_web_features.Features{}
+ if is_web && em.len == 0:
+  for xid in g.ext_list: wasm_web_features.mark(&web, sm.externs[xid].link)
  sec.close(); fn_tids.close(); imp_nm.close(); imp_tid.close(); tests.close(); drop_val(&st); drop_val(&g)
  if em.len > 0 { out.close(); drop_val(&bindings); return WasmOut{ok=false err=em data=str.buf_new()} }
  WasmOut{ok=true data=out =bindings =web =roots}

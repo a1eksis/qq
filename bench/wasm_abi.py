@@ -56,6 +56,16 @@ main() {}
             assert receipt["reachable_extern_count"] == int(enabled), receipt
             assert (receipt["reachable_trust_count"] > 0) == enabled, receipt
             assert receipt["bounds_retained"] == int(enabled), receipt
+        # A global function value has a callable slot in the exported __qq_tbl.
+        source.write_text("""extern "web_now_ms" host() f64
+read() f64: trust { host() }
+mut entry fn() f64 = read
+main() {}
+""")
+        raw = subprocess.check_output([qq, "build", "-t", target, "--release", "--verify-output",
+                                       "--receipt", "-", "-o", root / "callback", source], cwd=ROOT, timeout=60)
+        receipt = json.loads(raw)
+        assert receipt["reachable_extern_count"] == 1 and receipt["reachable_trust_count"] == 1, receipt
 
 
 def node_check(wasm: Path):

@@ -1,0 +1,199 @@
+/// Browser regression for typed WebGL2 objects, draw and readback. Run via web_features.py.
+import std/web
+import std/webgl
+import std/webgl_const as gl
+
+mut current webgl.Context
+mut old webgl.Buffer
+mut pending_program webgl.Program
+mut status word
+
+shader(ctx webgl.Context, kind word, src str) webgl.Shader uses io alloc:
+ s = ctx.create_shader(kind)
+ assert(s.valid())
+ ctx.shader_source(s, src)
+ ctx.compile_shader(s)
+ if ctx.get_shader_parameter(s, gl.COMPILE_STATUS) == 0:
+  use log = ctx.get_shader_info_log(s)
+  web.log(log.as_str())
+  assert(false)
+ s
+
+lost() uses io state:
+ assert(current.is_context_lost())
+ status = 2
+
+restored() uses io state alloc:
+ assert(!current.is_context_lost() && !current.is_buffer(old))
+ b = current.create_buffer()
+ assert(b.valid() && b.id != old.id)
+ pending_program = current.create_program()
+ vs = shader(current, gl.VERTEX_SHADER, "#version 300 es\nvoid main(){gl_Position=vec4(0.);}")
+ fs = shader(current, gl.FRAGMENT_SHADER, FRAGMENT)
+ current.attach_shader(pending_program, vs)
+ current.attach_shader(pending_program, fs)
+ current.link_program(pending_program)
+ assert(current.get_uniform_location(pending_program, "tint").valid())
+ status = 3
+
+finished() word uses state: status
+
+// The harness intercepts this call before it reaches the driver.
+offsets() uses io state:
+ current.copy_buffer_sub_data(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0xfffffff8, 0x80000000, 0xffffffff)
+
+// Exercise the interval between loseContext() and delivery of the loss event.
+abandon() uses io state:
+ assert(current.is_context_lost() && !current.get_uniform_location(pending_program, "tint").valid())
+ current.release()
+ web.gl_release(web.by_id("handover"))
+
+handover() uses io:
+ e = web.node(web.body(), "canvas", "handover")
+ ctx = webgl.open_with(e, webgl.Options{alpha=true preserve_drawing_buffer=true})
+ // A stale enabled attribute on the default VAO must not poison the blitter.
+ ctx.enable_vertex_attrib_array(0)
+ ctx.enable(gl.SCISSOR_TEST)
+ ctx.pixel_storei(gl.UNPACK_ALIGNMENT, 8)
+ ctx.release()
+ px byte[4] = [7,24,51,127]
+ assert(web.gl_init(e, true) && web.gl_blit_rgba(e, px[..], 1, 1))
+ assert(!webgl.open(e).valid())
+ web.gl_release(e)
+ web.gl_release(e)
+ next = webgl.open(e)
+ assert(next.valid() && next.get_error() == gl.NO_ERROR)
+ next.release()
+ assert(web.gl_init(e, true) && web.gl_blit_rgba(e, px[..], 1, 1))
+
+check_texture_source(ctx webgl.Context) uses io:
+ // A missing element must never select the null or pixel-buffer offset overload.
+ ctx.tex_image_2d_element(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, web.El{})
+ assert(ctx.get_error() == gl.INVALID_OPERATION)
+ upload = ctx.create_buffer()
+ ctx.bind_buffer(gl.PIXEL_UNPACK_BUFFER, upload)
+ px byte[4] = [42,43,44,255]
+ ctx.buffer_data(gl.PIXEL_UNPACK_BUFFER, px[..], gl.STATIC_DRAW)
+ ctx.tex_sub_image_2d_element(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, web.body())
+ assert(ctx.get_error() == gl.INVALID_OPERATION)
+ ctx.delete_buffer(upload)
+ ctx.read_pixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ assert(px[0] == 0 && px[2] == 255 && ctx.get_error() == gl.NO_ERROR)
+ src = web.node(web.body(), "canvas", "source")
+ ctx.tex_image_2d_element(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, src)
+ assert(ctx.get_error() == gl.NO_ERROR)
+
+const FRAGMENT = "#version 300 es\nprecision highp float;uniform vec4 tint;out vec4 color;void main(){color=tint;}"
+
+main() uses io alloc state:
+ cv = web.node(web.body(), "canvas", "target")
+ ctx = webgl.open_with(cv, webgl.Options{alpha=true preserve_drawing_buffer=true})
+ if !ctx.valid():
+  web.log("UNAVAILABLE")
+  return
+ handover()
+ assert(webgl.open(cv).id == ctx.id && ctx.canvas().id == cv.id && !web.gl_init(cv))
+ assert(ctx.resize(16, 16) && !ctx.resize(0xffff_ffff, 1))
+ ctx.viewport(0, 0, 16, 16)
+ ctx.clear_color(0.0, 0.0, 1.0, 1.0)
+ ctx.clear(gl.COLOR_BUFFER_BIT)
+ bad = ctx.create_shader(gl.VERTEX_SHADER)
+ ctx.shader_source(bad, "invalid GLSL")
+ ctx.compile_shader(bad)
+ use log = ctx.get_shader_info_log(bad)
+ assert(log.len > 0 && ctx.get_shader_parameter(bad, gl.COMPILE_STATUS) == 0)
+ ctx.delete_shader(bad)
+ vs = shader(ctx, gl.VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 position;out vec2 pos;void main(){pos=position;gl_Position=vec4(position,0.,1.);}")
+ fs = shader(ctx, gl.FRAGMENT_SHADER, FRAGMENT)
+ program = ctx.create_program()
+ ctx.attach_shader(program, vs)
+ ctx.attach_shader(program, fs)
+ ctx.transform_feedback_varyings(program, "pos", gl.INTERLEAVED_ATTRIBS)
+ ctx.link_program(program)
+ assert(ctx.get_program_parameter(program, gl.LINK_STATUS) == 1)
+ shared = ctx.create_program()
+ ctx.attach_shader(shared, vs)
+ use attached = ctx.get_attached_shaders(program)
+ ctx.delete_shader(vs)
+ ctx.delete_shader(fs)
+ use pending = ctx.get_attached_shaders(program)
+ assert(attached.as_str() == pending.as_str() && ctx.get_shader_parameter(vs, gl.DELETE_STATUS) == 1)
+ ctx.detach_shader(program, vs)
+ assert(ctx.get_shader_parameter(vs, gl.DELETE_STATUS) == 1)
+ ctx.delete_program(shared)
+ assert(!ctx.is_shader(vs))
+ ctx.use_program(program)
+ assert(ctx.get_attrib_location(program, "position") == 0)
+ u = ctx.get_uniform_location(program, "tint")
+ assert(u.valid() && ctx.get_uniform_location(program, "tint").id == u.id)
+ assert(!ctx.get_uniform_location(program, "missing").valid())
+ tint f32[4] = [1.0,0.0,0.0,1.0]
+ ctx.uniform4fv(u, tint[..])
+ use uv = ctx.get_uniform_json(program, u)
+ assert(uv.as_str() == "[1,0,0,1]")
+ vao = ctx.create_vertex_array()
+ ctx.bind_vertex_array(vao)
+ buf = ctx.create_buffer()
+ if ctx.set_label(buf.id, "vertices"):
+  use label = ctx.label(buf.id)
+  assert(label.as_str() == "vertices")
+ ctx.bind_buffer(gl.ARRAY_BUFFER, buf)
+ points f32[6] = [-1.0,-1.0,1.0,-1.0,0.0,1.0]
+ ctx.buffer_data(gl.ARRAY_BUFFER, points[..], gl.STATIC_DRAW)
+ assert(ctx.get_buffer_parameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) == 24.0)
+ back f32[6]
+ ctx.get_buffer_sub_data(gl.ARRAY_BUFFER, 0, back[..])
+ for i..6: assert(back[i] == points[i])
+ ctx.enable_vertex_attrib_array(0)
+ ctx.vertex_attrib_pointer(0, 2, gl.FLOAT, false, 0, 0)
+ ctx.draw_arrays_instanced(gl.TRIANGLES, 0, 3, 1)
+ assert(ctx.get_error() == gl.NO_ERROR)
+ px byte[4]
+ ctx.read_pixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ assert(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255)
+ ctx.read_pixels(0, 15, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ assert(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255)
+ tex = ctx.create_texture()
+ ctx.bind_texture(gl.TEXTURE_2D, tex)
+ ctx.tex_image_2d(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ fb = ctx.create_framebuffer()
+ ctx.bind_framebuffer(gl.FRAMEBUFFER, fb)
+ ctx.framebuffer_texture_2d(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+ assert(ctx.check_framebuffer_status(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE)
+ px[2] = 0
+ ctx.read_pixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px[..])
+ assert(px[2] == 255)
+ check_texture_source(ctx)
+ ctx.delete_framebuffer(fb)
+ ctx.delete_texture(tex)
+ ctx.delete_vertex_array(vao)
+ ctx.delete_buffer(buf)
+ ctx.delete_buffer(buf)
+ assert(!ctx.is_buffer(buf) && ctx.get_error() == gl.NO_ERROR)
+ ctx.bind_buffer(gl.ARRAY_BUFFER, buf)
+ assert(ctx.get_error() == gl.INVALID_OPERATION)
+ fence = ctx.fence_sync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+ assert(ctx.client_wait_sync(fence, 0, 0xffff_ffff_ffff_ffff) == gl.WAIT_FAILED)
+ assert(ctx.get_error() == gl.INVALID_OPERATION)
+ ctx.wait_sync(fence, 0, gl.TIMEOUT_IGNORED)
+ ctx.delete_sync(fence)
+
+ // Releasing an active context must leave the canvas reusable.
+ t = ctx.create_transform_feedback()
+ ctx.bind_transform_feedback(gl.TRANSFORM_FEEDBACK, t)
+ dest = ctx.create_buffer()
+ ctx.bind_buffer(gl.TRANSFORM_FEEDBACK_BUFFER, dest)
+ ctx.buffer_data_size(gl.TRANSFORM_FEEDBACK_BUFFER, 64, gl.STREAM_DRAW)
+ ctx.bind_buffer_base(gl.TRANSFORM_FEEDBACK_BUFFER, 0, dest)
+ ctx.begin_transform_feedback(gl.POINTS)
+ assert(ctx.get_parameter(gl.TRANSFORM_FEEDBACK_ACTIVE) == 1.0 && ctx.get_error() == gl.NO_ERROR)
+ ctx.release()
+ current = webgl.open(cv)
+ assert(current.valid() && current.id != ctx.id && !ctx.create_buffer().valid())
+ assert(current.get_parameter(gl.TRANSFORM_FEEDBACK_ACTIVE) == 0.0 && current.get_error() == gl.NO_ERROR)
+ old = current.create_buffer()
+ current.bind_buffer(gl.ARRAY_BUFFER, old)
+ assert(current.is_buffer(old))
+ current.on_lost(lost)
+ current.on_restored(restored)
+ status = 1

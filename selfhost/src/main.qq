@@ -246,7 +246,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
   if !write_file_out(hdr_p, c_hdr.emit_header(sm, &plan, is_dll), false): return 1
  0
 
-_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, trace bool = false) int:
+_emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_test, unchecked bool, out str, exports const []str, trace bool = false, runner ?*str = none) int:
  if _is_a64(tgt):
   use b = a64_gen.emit_macho_ex(sm, entry, release, is_test, unchecked)
   return if write_buf_out(out, b.len > 0, "aarch64: frame/branch out of range", &b, true): 0 else: 1
@@ -276,7 +276,11 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
   return if write_buf_out(out, r.ok, r.err, &r.data, false): 0 else: 1
  if _is_wasm(tgt) || _is_web(tgt) || _is_wasi(tgt):
   use r = wasm_gen.emit_wasm_ex(sm, entry, release, is_test, unchecked, _is_web(tgt), exports, _is_wasi(tgt), trace)
-  return if write_buf_out(out, r.ok, r.err, &r.data, false)&&wasm_bind.write_files(sp,out,&r.bindings): 0 else: 1
+  if !write_buf_out(out,r.ok,r.err,&r.data,false) || !wasm_bind.write_files(sp,out,&r.bindings): return 1
+  if path = runner:
+   *path = _write_wasm_runner(sp,out,is_test,_is_web(tgt),trace,&r.web)
+   if (*path).len == 0: return 1
+  return 0
  if tgt in "c11","native":
   c_src = cgen.emit_c_ex(sm, entry, release, is_test, unchecked, trace)
   ok = if tgt == "c11": write_file_out(out, c_src, false) else: _compile_c(sp, c_src, out, opt, tgt, trace)
@@ -284,14 +288,14 @@ _emit_target(sp *Pool, sm *tys.Sema, entry uint, tgt str, opt str, release, is_t
  io.eprint("qq: unsupported target "); io.eprintln(tgt)
  2
 
-_write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web bool, trace bool = false) str:
- use js = if trace: wasm_trace.node_runner_traced(wasm_p, is_test) elif is_web: wasm_web.web_node_runner(wasm_p, is_test) else: wasm_node.node_runner(wasm_p, is_test)
+_write_wasm_runner(sp *Pool, wasm_p str, is_test, is_web, trace bool, features *wasm_web_features.Features) str:
+ use js = if trace: wasm_trace.node_runner_traced(wasm_p, is_test) elif is_web: wasm_web.web_node_runner(wasm_p, is_test, features) else: wasm_node.node_runner(wasm_p, is_test)
  js_p = tmp_path(sp, "wr", ".cjs")
  ok = write_file_out(js_p, js.as_str(), false)
  if !ok { _ = remove_file(js_p); return "" }
  js_p
 
-_compile(paths *Pool,fl *Flags,cmd,out str) int:
+_compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
  t0=os.now_ns()
  ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
  lok=load.load_files(&ctx,&fl.files)
@@ -327,7 +331,7 @@ _compile(paths *Pool,fl *Flags,cmd,out str) int:
  elif cmd=="build" && _is_web(fl.target):
   wasm_web.bundle(paths,&sm,fl.release,fl.unchecked,out,str.path_stem(fl.files[0]),fl.exports[..])
  elif cmd=="build" && _is_clib(fl.target): _emit_clib(paths,&sm,fl,out)
- else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..])
+ else: _emit_target(paths,&sm,sm.main_fn,fl.target,fl.opt,fl.release,false,fl.unchecked,out,fl.exports[..],runner=runner)
  if cmd=="build" && rc==0 && fl.receipt.len>0 && !receipt.can_verify(fl.target):
   rc=receipt.emit_file_receipt(paths,&sm,fl.files[..],fl.target,fl.release,out,fl.receipt)
  t3=os.now_ns()
@@ -353,18 +357,14 @@ _cmd_compile(cmd str,st,n uint) int:
   out=if fl.has_out: fl.out else: _def_out(&paths, fl.target, fl.files[0])
   return _compile(&paths,&fl,cmd,out)
  if fl.target=="interp": return _compile(&paths,&fl,cmd,"")
- web=_is_web(fl.target)
- wasm=_is_wasm(fl.target)||web
+ wasm=_is_wasm(fl.target)||_is_web(fl.target)
  art=tmp_path(&paths,"run",if wasm: ".wasm" elif _win_host(): ".exe" else: "")
  defer: _=remove_file(art)
- rc=_compile(&paths,&fl,cmd,art)
+ js_p=""
+ rc=_compile(&paths,&fl,cmd,art,&js_p)
  if rc!=0: return rc
  use av=vec.with_cap<str>(fl.pargs.len+2)
- js_p=""
- if wasm:
-  js_p=_write_wasm_runner(&paths,art,false,web)
-  if js_p.len==0: return 1
-  av.push("node"); av.push(js_p)
+ if wasm { av.push("node"); av.push(js_p) }
  else: av.push(art)
  for i..fl.pargs.len: av.push(fl.pargs[i])
  rc=os.exec(av.as_slice())
@@ -395,8 +395,7 @@ _cmd_test(st,n uint,cmd str) int:
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 }
  if fl.trace && !diff_trace.trace_target_ok(fl.target) { io.eprint("qq test --trace: unsupported target "); io.eprintln(fl.target); return 2 }
  if fl.files.len == 0 { ent = resolve_entry(&paths); if ent.len==0 { return 2 }; fl.files.push(ent) }
- web = _is_web(fl.target)
- wasm = _is_wasm(fl.target) || web
+ wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
  diff_tgt = if fl.trace: "" elif fl.target == "native": (if _mac_host(): "aarch64" else: "") else: "native"
  total = 0; failed = 0; skips=0; jcnt = 0
@@ -447,8 +446,7 @@ _cmd_test(st,n uint,cmd str) int:
   bin = tmp_path(&sp, "tst", if wasm: ".wasm" elif _win_host(): ".exe" else: "")
   js_p = ""; dbin = ""; tr_p = if fl.trace: tmp_path(&sp, "trc", ".bin") else: ""
   entry_id = if run_main: sm.main_fn else: ast.NO
-  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.trace) == 0
-  if bok && wasm { js_p = _write_wasm_runner(&sp, bin, !run_main, web, fl.trace); if js_p.len == 0: bok = false }
+  bok = if use_interp: true else: _emit_target(&sp, &sm, entry_id, fl.target, "0", fl.release, !run_main, fl.unchecked, bin, [], fl.trace, &js_p) == 0
   if bok && fl.diff && diff_tgt.len > 0:
    dbin = tmp_path(&sp, "tdf", if _win_host(): ".exe" else: "")
    if _emit_target(&sp, &sm, ast.NO, diff_tgt, "0", fl.release, true, fl.unchecked, dbin, []) != 0: bok = false

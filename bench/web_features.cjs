@@ -6,13 +6,88 @@ const path = require('node:path');
 const {chromium} = require(process.argv[3] || 'playwright');
 const directory = path.resolve(process.argv[2]);
 const files = new Set(['index.html', 'app.wasm', 'qq_web.js', 'app.mjs']);
+for (const name of [...files]) for (const sub of ['graphics','sound']) files.add(sub+'/'+name);
 const server = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
+  if (name === 'sound/echo.js') {
+    res.setHeader('Content-Type', 'text/javascript');
+    res.end(`registerProcessor('echo',class extends AudioWorkletProcessor {
+      static get parameterDescriptors(){return [{name:'gain'}];}
+      constructor(){super();this.port.onmessage=e=>this.port.postMessage("echo "+e.data);}
+      process(){return true;}
+    });`);
+    return;
+  }
   if (!files.has(name)) { res.writeHead(404).end(); return; }
   const mime = name.endsWith('.wasm') ? 'application/wasm' : /\.m?js$/.test(name) ? 'text/javascript' : 'text/html';
   res.setHeader('Content-Type', mime);
   res.end(fs.readFileSync(path.join(directory, name)));
 });
+
+async function checkMedia(page, base) {
+  for (const name of ['graphics', 'sound']) {
+    await page.goto(base+name+'/index.html');
+    await page.locator(name === 'graphics' ? '#target' : '#play').waitFor();
+    await page.evaluate(async () => { window.api = (await (await import('./qq_web.js')).ready).instance.exports; });
+    await page.waitForFunction(() => api.finished() === 1);
+    if (name === 'graphics') {
+      assert.deepEqual(await page.evaluate(() => {
+        const gl = document.getElementById('handover').getContext('webgl2'), p = new Uint8Array(4);
+        gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+        return [...p,gl.getError()];
+      }), [7,24,51,127,0]);
+      assert.deepEqual(await page.evaluate(() => {
+        const gl = document.getElementById('target').getContext('webgl2');
+        let args;
+        gl.copyBufferSubData = (src, dst, ...values) => { args = values; };
+        try { api.offsets(); } finally { delete gl.copyBufferSubData; }
+        return args;
+      }), [0xfffffff8, 0x80000000, 0xffffffff]);
+      await page.evaluate(() => {
+        const gl = document.getElementById('target').getContext('webgl2');
+        window.lose = gl.getExtension('WEBGL_lose_context');
+        lose.loseContext();
+      });
+      await page.waitForFunction(() => api.finished() === 2);
+      await page.evaluate(() => lose.restoreContext());
+      await page.waitForFunction(() => api.finished() === 3);
+      await page.evaluate(async () => {
+        const canvases = ['target','handover'].map(id => document.getElementById(id));
+        const extensions = canvases.map(e => e.getContext('webgl2').getExtension('WEBGL_lose_context'));
+        // A promise can resume between listeners. Inspect cancellation after dispatch.
+        const events = name => Promise.all(canvases.map(e => new Promise(resolve =>
+          e.addEventListener(name, ev => setTimeout(resolve, 0, ev), {once:true}))));
+        const lost = events('webglcontextlost');
+        for (const ext of extensions) ext.loseContext();
+        api.abandon();
+        if (!(await lost).every(e => e.defaultPrevented)) throw Error('release prevented context restoration');
+        const restored = events('webglcontextrestored');
+        for (const ext of extensions) ext.restoreContext();
+        await restored;
+        if (api.finished() !== 3) throw Error('callback fired after release');
+      });
+    } else {
+      await page.evaluate(() => document.addEventListener('click', () => {
+        // The stream is mutable. Release must stop exactly the track the host created.
+        const s = document.getElementById('stream').srcObject;
+        window.original = s.getAudioTracks()[0];
+        window.external = new AudioContext();
+        window.extra = external.createMediaStreamDestination().stream.getAudioTracks()[0];
+        s.removeTrack(original);
+        s.addTrack(extra);
+        api.memory.grow(1);
+      }, {once:true}));
+      await page.locator('#play').click();
+      await page.waitForFunction(() => api.finished() === 2);
+      assert.deepEqual(await page.evaluate(async () => {
+        const states = [original.readyState,extra.readyState];
+        extra.stop();
+        await external.close();
+        return states;
+      }), ['ended','live']);
+    }
+  }
+}
 
 async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -24,7 +99,9 @@ async function main() {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const base = `http://127.0.0.1:${server.address().port}/`;
+    await page.goto(base);
+    await page.locator('#probe').waitFor();
     await page.evaluate(async () => {
       window.qq = await (await import('./qq_web.js')).ready;
       window.api = qq.instance.exports;
@@ -72,10 +149,12 @@ async function main() {
       const canvas = document.getElementById('probe'), gl = canvas.getContext('webgl2');
       const read = () => { const p = new Uint8Array(canvas.width * canvas.height * 4); gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, p); return [...p]; };
       const before = read();
+      if (api.frame(2) !== 0 || canvas.width !== 2 || canvas.height !== 2) throw Error('short upload modified canvas');
       let allocations = 0;
       const allocate = gl.texImage2D.bind(gl);
       gl.texImage2D = (...args) => { allocations++; return allocate(...args); };
       if (api.frame(0) !== 1 || allocations !== 0) throw Error('steady upload reallocated texture storage');
+      if (!api.frame(3) || !api.frame(0) || allocations !== 0) throw Error('small resize discarded texture');
       if (api.try_2d() !== 0 || canvas.width !== 2 || canvas.height !== 2) throw Error('failed context acquisition resized canvas');
       if (JSON.stringify(read()) !== JSON.stringify(before)) throw Error('failed context acquisition cleared pixels');
       qq.instance.exports.memory.grow(1);
@@ -91,6 +170,27 @@ async function main() {
     });
     assert.deepEqual(pixels.before, [0,0,255,255,255,255,255,255,255,0,0,255,0,255,0,255]);
     assert.deepEqual(pixels.after, [255,0,0,255,0,255,0,255,0,0,255,255]);
+    assert.deepEqual(await page.evaluate(async () => {
+      const e = document.getElementById('alpha');
+      const g = e.getContext('webgl2', {alpha:true, premultipliedAlpha:false});
+      const create = g.createTexture;
+      const ext = g.getExtension('WEBGL_lose_context');
+      g.createTexture = () => { ext.loseContext(); return null; };
+      if (api.alpha()) throw Error('loss during initial setup reported success');
+      const lost = await new Promise(resolve => e.addEventListener('webglcontextlost', resolve, {once:true}));
+      if (!lost.defaultPrevented) throw Error('initial setup failed to enable restoration');
+      const restored = new Promise(resolve => e.addEventListener('webglcontextrestored', resolve, {once:true}));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      ext.restoreContext();
+      await restored;
+      g.createTexture = () => null;
+      if (api.alpha()) throw Error('failed GL initialization reported success');
+      g.createTexture = create;
+      if (!api.alpha()) throw Error('transparent GL initialization retry failed');
+      const p = new Uint8Array(4);
+      g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,p);
+      return [...p];
+    }), [217,33,0,128]);
     await page.evaluate(async () => {
       const c = document.getElementById('probe'), gl = c.getContext('webgl2'), ext = gl.getExtension('WEBGL_lose_context');
       if (!ext) throw Error('context loss extension unavailable');
@@ -179,16 +279,19 @@ async function main() {
 
     const audio = await page.evaluate(async () => {
       const Original = globalThis.AudioContext, events = [];
-      const param = {setValueAtTime(...a) { events.push(['set',...a]); }, linearRampToValueAtTime(...a) { events.push(['ramp',...a]); }};
+      const param = {setValueAtTime(...a) { events.push(['set',...a]); }, linearRampToValueAtTime(...a) { events.push(['ramp',...a]); },
+        cancelScheduledValues(t) { events.push(['cancel',t]); }};
       let a;
       globalThis.AudioContext = class {
         constructor() { a=this; this.state='suspended'; this.currentTime=1; this.sampleRate=48000; this.destination={}; }
         resume() { events.push(['resume']); this.state='running'; return Promise.resolve(); }
         createOscillator() { const o={frequency:param,connect(){},disconnect(){events.push(['osc-disconnect']);},start(t){events.push(['start',t]);},stop(t){events.push(['stop',t]);queueMicrotask(()=>o.onended());}}; return o; }
-        createGain() { return {gain:param,connect(){},disconnect(){events.push(['gain-disconnect']);}}; }
+        createGain() { events.push(['gain']); return {gain:param,connect(){},disconnect(){events.push(['gain-disconnect']);}}; }
       };
       delete qq.state.audio;
       const first = api.sound(), second = api.sound(); await new Promise(r => setTimeout(r));
+      if (!api.sound()) throw Error('second note failed');
+      await new Promise(r => setTimeout(r));
       globalThis.AudioContext = Original;
       delete qq.state.audio;
       return {first,second,events};
@@ -198,6 +301,8 @@ async function main() {
     assert(audio.events.some(e => e[0] === 'resume'));
     assert(audio.events.some(e => e[0] === 'osc-disconnect'));
     assert(audio.events.some(e => e[0] === 'gain-disconnect'));
+    assert.equal(audio.events.filter(e => e[0] === 'gain').length, 1);
+    assert.deepEqual(audio.events.filter(e => e[0] === 'cancel'), [['cancel',0], ['cancel',0]]);
     await page.evaluate(() => {
       document.getElementById('probe').addEventListener('click', () => { window.lockSent = api.lock(); }, {once: true});
     });
@@ -214,20 +319,43 @@ async function main() {
     await page.locator('#probe').click();
     await page.waitForFunction(() => qq.state.audio && qq.state.audio.state === 'running');
     const realAudio = await page.evaluate(async () => {
+      const ctx = qq.state.audio;
       const ok = api.sound();
-      await qq.state.audio.close();
-      delete qq.state.audio;
+      api.stop();
+      api.stop();
+      if (qq.state.audio || ctx.state !== 'closed') throw Error('tone context still active');
       return ok;
     });
     assert.equal(realAudio, 1);
+    const wave = await page.evaluate(async () => {
+      const ctx = new OfflineAudioContext(1, 1600, 48000);
+      // Exercise the real envelopes without audio output or a wall-clock assertion.
+      const Original = globalThis.AudioContext;
+      globalThis.AudioContext = class { constructor() {
+        return {state:'running', sampleRate:48000, currentTime:0, destination:ctx.destination,
+          createOscillator:()=>ctx.createOscillator(), createGain:()=>ctx.createGain()};
+      }};
+      const accepted = Array.from({length:9}, () => api.sound());
+      globalThis.AudioContext = Original;
+      let resumes = 0;
+      qq.state.audio.state = 'suspended';
+      qq.state.audio.resume = async () => { resumes++; };
+      if (api.sound() || api.sound() || resumes !== 1) throw Error('full voice pool blocked or duplicated resume');
+      const samples = (await ctx.startRendering()).getChannelData(0);
+      return {accepted, peak:Math.max(...samples), silent:samples.slice(1200).every(v=>v===0)};
+    });
+    assert.deepEqual(wave.accepted, [1,1,1,1,1,1,1,1,0]);
+    assert(wave.peak > 1.59 && wave.peak <= 1.601 && wave.silent, JSON.stringify(wave));
     await page.reload();
+    await page.locator('#probe').waitFor();
     await page.evaluate(async () => {
       const {instance} = await (await import('./qq_web.js')).ready;
       document.getElementById('probe').transferControlToOffscreen();
       if (instance.exports.frame(0) !== 0) throw Error('transferred canvas accepted WebGL2 presentation');
     });
+    await checkMedia(page, base);
     assert.deepEqual(errors, []);
-    console.log('WebGL2 pixels, growth, resize and restore, pointer capture and motion, async copy, download and real audio scheduling passed');
+    console.log('WebGL2 draw, readback and restore, pointer capture and motion, async copy, download, audio scheduling, decoding, rendering and worklet passed');
     await context.close();
   } finally {
     await browser.close();

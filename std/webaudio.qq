@@ -1,0 +1,299 @@
+/// Web Audio graphs for the web target. Handles are local to one running program.
+/// Release nodes and buffers when done. Releasing a context invalidates its whole graph.
+/// A zero handle, false or an empty result indicates unsupported or invalid operations.
+import std/web
+import std/webaudio_abi as host
+
+const UNAVAILABLE word = 0; const SUSPENDED word = 1; const RUNNING word = 2
+const CLOSED word = 3; const INTERRUPTED word = 4
+
+// The browser returns a fresh qq_alloc buffer, owned by the caller.
+_text(p word, n uint) Buf uses alloc mem: Buf{ptr=(p as uint) as *byte len=n cap=n}
+
+struct Context: id word
+Context.valid() bool: id != 0
+Context.release() uses io: trust { host.context_release(id) }
+struct Node: id word
+Node.valid() bool: id != 0
+Node.release() uses io: trust { host.node_release(id) }
+struct Param: id word
+Param.valid() bool: id != 0
+Param.release() uses io: trust { host.param_release(id) }
+struct Buffer: id word
+Buffer.valid() bool: id != 0
+Buffer.release() uses io: trust { host.buffer_release(id) }
+struct Wave: id word
+Wave.valid() bool: id != 0
+Wave.release() uses io: trust { host.wave_release(id) }
+struct Listener: id word
+Listener.valid() bool: id != 0
+Listener.release() uses io: trust { host.listener_release(id) }
+
+// Keep the handle constructors inside this module. Wasm callbacks receive scalar ids.
+extern "webaudio_context_render" _render(id word, cb fn(Buffer), invoke fn(fn(Buffer),word)) bool uses io mem
+extern "webaudio_context_decode" _decode(id, data, data_len word, cb fn(Buffer), invoke fn(fn(Buffer),word)) bool uses io mem
+extern "webaudio_node_on_audio_process" _process(id word, cb fn(Buffer,Buffer,f64), invoke fn(fn(Buffer,Buffer,f64),word,word,f64)) bool uses io mem
+
+_deliver(cb fn(Buffer), id word): cb(Buffer{=id})
+_block(cb fn(Buffer,Buffer,f64), src, dst word, when f64): cb(Buffer{id=src},Buffer{id=dst},when)
+
+// Context lifecycle
+
+/// Zero requests the default render quantum. A positive size is in sample frames.
+const HARDWARE i32 = -1
+struct Options:
+ sample_rate f32
+ latency_hint str
+ latency_seconds ?f64
+ render_size i32
+ sink_id str
+ silent bool
+
+/// Open during a click or key press. Zero requests the device sample rate. Observe state before starting playback.
+open(sample_rate f32 = 0.0, hint str = "interactive") Context uses io:
+ open_with(Options{=sample_rate latency_hint=hint})
+
+/// Choose a latency category or a nonnegative duration. Silent output never falls back to speakers.
+open_with(opts Options) Context uses io:
+ hint = opts.latency_hint
+ sink = opts.sink_id
+ if opts.silent && sink.len > 0: return Context{}
+ if t = opts.latency_seconds:
+  if !(t >= 0.0) || hint.len > 0: return Context{}
+ seconds = opts.latency_seconds ?? -1.0
+ Context{id=trust { host.open(opts.sample_rate,(hint.ptr as uint) as word,hint.len as word,seconds,opts.render_size,(sink.ptr as uint) as word,sink.len as word,opts.silent) }}
+
+/// Create a graph that renders into a buffer without a speaker or a user gesture.
+offline(channels, frames word, rate f32, render_size i32 = 0) Context uses io:
+ Context{id=trust { host.offline(channels,frames,rate,render_size) }}
+Context.state() word uses io: trust { host.context_state(id) }
+Context.on_state_change(cb fn(word)) bool uses io: trust { host.context_on_state_change(id,cb) }
+/// True means the browser accepted the request. Completion is asynchronous.
+Context.resume() bool uses io: trust { host.context_resume(id) }
+Context.suspend() bool uses io: trust { host.context_suspend(id) }
+Context.suspend_at(when f64) bool uses io: trust { host.context_suspend_at(id,when) }
+/// Render an offline graph once. The callback receives a buffer or a null handle on failure.
+Context.render(cb fn(Buffer)) bool uses io: trust { _render(id,cb,_deliver) }
+/// Decode a copy of the encoded bytes asynchronously. The callback receives a buffer or a null handle on failure.
+Context.decode(data const []byte, cb fn(Buffer)) bool uses io: trust { _decode(id,(data.ptr as uint) as word,data.len as word,cb,_deliver) }
+/// Request a close without discarding handles. The callback reports success.
+Context.request_close(cb fn(bool)) bool uses io: trust { host.context_request_close(id,cb) }
+Context.sample_rate() f32 uses io: trust { host.context_sample_rate(id) }
+Context.current_time() f64 uses io: trust { host.context_current_time(id) }
+Context.base_latency() f64 uses io: trust { host.context_base_latency(id) }
+Context.output_latency() f64 uses io: trust { host.context_output_latency(id) }
+Context.length() word uses io: trust { host.context_length(id) }
+Context.render_quantum_size() word uses io: trust { host.context_render_quantum_size(id) }
+Context.destination() Node uses io: Node{id=trust { host.context_destination(id) }}
+Context.listener() Listener uses io: Listener{id=trust { host.context_listener(id) }}
+Context.output_timestamp() Buf uses io alloc:
+ n = 0; p = trust { host.context_output_timestamp(id,&n) }; trust { _text(p,n) }
+Context.playback_stats() Buf uses io alloc:
+ n = 0; p = trust { host.context_playback_stats(id,&n) }; trust { _text(p,n) }
+Context.reset_latency() bool uses io: trust { host.context_reset_latency(id) }
+Context.sink_id() Buf uses io alloc:
+ n = 0; p = trust { host.context_sink_id(id,&n) }; trust { _text(p,n) }
+Context.set_sink_id(sink str, cb fn(bool)) bool uses io: trust { host.context_set_sink_id(id,(sink.ptr as uint) as word,sink.len as word,cb) }
+/// Switch to a silent output device during a gesture, when supported.
+Context.set_silent(cb fn(bool)) bool uses io: trust { host.context_set_silent(id,cb) }
+Context.on_error(cb fn()) bool uses io: trust { host.context_on_error(id,cb) }
+Context.on_sink_change(cb fn()) bool uses io: trust { host.context_on_sink_change(id,cb) }
+
+// Sources, effects and channel routing
+
+Context.create_analyser() Node uses io: Node{id=trust { host.context_create_analyser(id) }}
+Context.create_biquad_filter() Node uses io: Node{id=trust { host.context_create_biquad_filter(id) }}
+Context.create_buffer_source() Node uses io: Node{id=trust { host.context_create_buffer_source(id) }}
+Context.create_constant_source() Node uses io: Node{id=trust { host.context_create_constant_source(id) }}
+Context.create_convolver() Node uses io: Node{id=trust { host.context_create_convolver(id) }}
+Context.create_dynamics_compressor() Node uses io: Node{id=trust { host.context_create_dynamics_compressor(id) }}
+Context.create_gain() Node uses io: Node{id=trust { host.context_create_gain(id) }}
+Context.create_oscillator() Node uses io: Node{id=trust { host.context_create_oscillator(id) }}
+Context.create_panner() Node uses io: Node{id=trust { host.context_create_panner(id) }}
+/// Legacy main-thread processing. Prefer a worklet for low-latency audio.
+Context.create_script_processor(size word = 0, inputs word = 2, outputs word = 2) Node uses io: Node{id=trust { host.context_create_script_processor(id,size,inputs,outputs) }}
+Context.create_stereo_panner() Node uses io: Node{id=trust { host.context_create_stereo_panner(id) }}
+Context.create_wave_shaper() Node uses io: Node{id=trust { host.context_create_wave_shaper(id) }}
+Context.create_channel_merger(inputs word = 6) Node uses io: Node{id=trust { host.context_create_channel_merger(id,inputs) }}
+Context.create_channel_splitter(outputs word = 6) Node uses io: Node{id=trust { host.context_create_channel_splitter(id,outputs) }}
+Context.create_delay(max_seconds f64 = 1.0) Node uses io: Node{id=trust { host.context_create_delay(id,max_seconds) }}
+Context.create_iir_filter(feedforward, feedback const []f64) Node uses io: Node{id=trust { host.context_create_iir_filter(id,(feedforward.ptr as uint) as word,feedforward.len as word,(feedback.ptr as uint) as word,feedback.len as word) }}
+Context.create_periodic_wave(real, imag const []f32, disable_normalization bool = false) Wave uses io: Wave{id=trust { host.context_create_periodic_wave(id,(real.ptr as uint) as word,real.len as word,(imag.ptr as uint) as word,imag.len as word,disable_normalization) }}
+Context.create_buffer(channels, frames word, rate f32) Buffer uses io: Buffer{id=trust { host.context_create_buffer(id,channels,frames,rate) }}
+Context.create_media_element_source(element web.El) Node uses io: Node{id=trust { host.context_create_media_element_source(id,element.id) }}
+Context.create_media_stream_destination() Node uses io: Node{id=trust { host.context_create_media_stream_destination(id) }}
+Context.create_media_stream_source(element web.El) Node uses io: Node{id=trust { host.context_create_media_stream_source(id,element.id) }}
+Context.create_media_stream_track_source(element web.El, index word) Node uses io: Node{id=trust { host.context_create_media_stream_track_source(id,element.id,index) }}
+Node.media_element() web.El uses io: trust { web.El{id=host.node_media_element(id)} }
+Node.attach_stream(element web.El) bool uses io: trust { host.node_attach_stream(id,element.id) }
+
+// Connections and scheduled sources
+
+Node.context() Context uses io: Context{id=trust { host.node_context(id) }}
+Node.connect(node Node, output word = 0, input word = 0) bool uses io: trust { host.node_connect(id,node.id,output,input) }
+Node.connect_param(param Param, output word = 0) bool uses io: trust { host.node_connect_param(id,param.id,output) }
+Node.disconnect() bool uses io: trust { host.node_disconnect(id) }
+Node.disconnect_output(output word) bool uses io: trust { host.node_disconnect_output(id,output) }
+Node.disconnect_node(node Node) bool uses io: trust { host.node_disconnect_node(id,node.id) }
+Node.disconnect_node_output(node Node, output word) bool uses io: trust { host.node_disconnect_node_output(id,node.id,output) }
+Node.disconnect_from(node Node, output, input word) bool uses io: trust { host.node_disconnect_from(id,node.id,output,input) }
+Node.disconnect_param(param Param) bool uses io: trust { host.node_disconnect_param(id,param.id) }
+Node.disconnect_param_output(param Param, output word) bool uses io: trust { host.node_disconnect_param_output(id,param.id,output) }
+Node.start(when f64 = 0.0) bool uses io: trust { host.node_start(id,when) }
+Node.start_at(when, offset f64) bool uses io: trust { host.node_start_at(id,when,offset) }
+Node.start_slice(when, offset, duration f64) bool uses io: trust { host.node_start_slice(id,when,offset,duration) }
+Node.stop(when f64 = 0.0) bool uses io: trust { host.node_stop(id,when) }
+Node.set_periodic_wave(wave Wave) bool uses io: trust { host.node_set_periodic_wave(id,wave.id) }
+Node.buffer_size() word uses io: trust { host.node_buffer_size(id) }
+/// The input and output buffers are valid only during this callback. Time is in seconds.
+Node.on_audio_process(cb fn(Buffer,Buffer,f64)) bool uses io: trust { _process(id,cb,_block) }
+Node.on_ended(cb fn()) bool uses io: trust { host.node_on_ended(id,cb) }
+Node.set_buffer(buffer Buffer) bool uses io: trust { host.node_set_buffer(id,buffer.id) }
+Node.buffer() Buffer uses io: Buffer{id=trust { host.node_buffer(id) }}
+Node.curve_length() word uses io: trust { host.node_curve_length(id) }
+Node.copy_curve(data []f32) bool uses io: trust { host.node_copy_curve(id,(data.ptr as uint) as word,data.len as word) }
+Node.number_of_inputs() word uses io: trust { host.node_number_of_inputs(id) }
+Node.number_of_outputs() word uses io: trust { host.node_number_of_outputs(id) }
+Node.max_channel_count() word uses io: trust { host.node_max_channel_count(id) }
+Node.channel_count() word uses io: trust { host.node_channel_count(id) }
+Node.set_channel_count(value word) bool uses io: trust { host.node_set_channel_count(id,value) }
+Node.channel_count_mode() Buf uses io alloc:
+ n = 0; p = trust { host.node_channel_count_mode(id,&n) }; trust { _text(p,n) }
+Node.set_channel_count_mode(value str) bool uses io: trust { host.node_set_channel_count_mode(id,(value.ptr as uint) as word,value.len as word) }
+Node.channel_interpretation() Buf uses io alloc:
+ n = 0; p = trust { host.node_channel_interpretation(id,&n) }; trust { _text(p,n) }
+Node.set_channel_interpretation(value str) bool uses io: trust { host.node_set_channel_interpretation(id,(value.ptr as uint) as word,value.len as word) }
+Node.kind() Buf uses io alloc:
+ n = 0; p = trust { host.node_kind(id,&n) }; trust { _text(p,n) }
+Node.set_kind(value str) bool uses io: trust { host.node_set_kind(id,(value.ptr as uint) as word,value.len as word) }
+Node.loop() bool uses io: trust { host.node_loop(id) }
+Node.set_loop(value bool) bool uses io: trust { host.node_set_loop(id,value) }
+Node.loop_start() f64 uses io: trust { host.node_loop_start(id) }
+Node.set_loop_start(value f64) bool uses io: trust { host.node_set_loop_start(id,value) }
+Node.loop_end() f64 uses io: trust { host.node_loop_end(id) }
+Node.set_loop_end(value f64) bool uses io: trust { host.node_set_loop_end(id,value) }
+Node.normalize() bool uses io: trust { host.node_normalize(id) }
+Node.set_normalize(value bool) bool uses io: trust { host.node_set_normalize(id,value) }
+Node.reduction() f32 uses io: trust { host.node_reduction(id) }
+Node.oversample() Buf uses io alloc:
+ n = 0; p = trust { host.node_oversample(id,&n) }; trust { _text(p,n) }
+Node.set_oversample(value str) bool uses io: trust { host.node_set_oversample(id,(value.ptr as uint) as word,value.len as word) }
+Node.set_curve(curve const []f32) bool uses io: trust { host.node_set_curve(id,(curve.ptr as uint) as word,curve.len as word) }
+Node.frequency_response(hz const []f32, magnitude, phase []f32) bool uses io: trust { host.node_frequency_response(id,(hz.ptr as uint) as word,hz.len as word,(magnitude.ptr as uint) as word,magnitude.len as word,(phase.ptr as uint) as word,phase.len as word) }
+
+// Sample buffers
+
+Buffer.sample_rate() f32 uses io: trust { host.buffer_sample_rate(id) }
+Buffer.length() word uses io: trust { host.buffer_length(id) }
+Buffer.duration() f64 uses io: trust { host.buffer_duration(id) }
+Buffer.number_of_channels() word uses io: trust { host.buffer_number_of_channels(id) }
+Buffer.copy_to_channel(data const []f32, channel word = 0, offset word = 0) bool uses io: trust { host.buffer_copy_to_channel(id,(data.ptr as uint) as word,data.len as word,channel,offset) }
+Buffer.copy_from_channel(data []f32, channel word = 0, offset word = 0) bool uses io: trust { host.buffer_copy_from_channel(id,(data.ptr as uint) as word,data.len as word,channel,offset) }
+
+// Analysis
+
+Node.fft_size() word uses io: trust { host.node_fft_size(id) }
+Node.set_fft_size(value word) bool uses io: trust { host.node_set_fft_size(id,value) }
+Node.frequency_bin_count() word uses io: trust { host.node_frequency_bin_count(id) }
+Node.min_decibels() f64 uses io: trust { host.node_min_decibels(id) }
+Node.set_min_decibels(value f64) bool uses io: trust { host.node_set_min_decibels(id,value) }
+Node.max_decibels() f64 uses io: trust { host.node_max_decibels(id) }
+Node.set_max_decibels(value f64) bool uses io: trust { host.node_set_max_decibels(id,value) }
+Node.smoothing_time_constant() f64 uses io: trust { host.node_smoothing_time_constant(id) }
+Node.set_smoothing_time_constant(value f64) bool uses io: trust { host.node_set_smoothing_time_constant(id,value) }
+Node.get_float_frequency_data(data []f32) bool uses io: trust { host.node_get_float_frequency_data(id,(data.ptr as uint) as word,data.len as word) }
+Node.get_byte_frequency_data(data []byte) bool uses io: trust { host.node_get_byte_frequency_data(id,(data.ptr as uint) as word,data.len as word) }
+Node.get_float_time_domain_data(data []f32) bool uses io: trust { host.node_get_float_time_domain_data(id,(data.ptr as uint) as word,data.len as word) }
+Node.get_byte_time_domain_data(data []byte) bool uses io: trust { host.node_get_byte_time_domain_data(id,(data.ptr as uint) as word,data.len as word) }
+
+// Parameters and sample-accurate automation
+
+Node.frequency() Param uses io: Param{id=trust { host.node_frequency(id) }}
+Node.detune() Param uses io: Param{id=trust { host.node_detune(id) }}
+Node.q() Param uses io: Param{id=trust { host.node_q(id) }}
+Node.gain() Param uses io: Param{id=trust { host.node_gain(id) }}
+Node.delay_time() Param uses io: Param{id=trust { host.node_delay_time(id) }}
+Node.playback_rate() Param uses io: Param{id=trust { host.node_playback_rate(id) }}
+Node.offset() Param uses io: Param{id=trust { host.node_offset(id) }}
+Node.pan() Param uses io: Param{id=trust { host.node_pan(id) }}
+Node.threshold() Param uses io: Param{id=trust { host.node_threshold(id) }}
+Node.knee() Param uses io: Param{id=trust { host.node_knee(id) }}
+Node.ratio() Param uses io: Param{id=trust { host.node_ratio(id) }}
+Node.attack() Param uses io: Param{id=trust { host.node_attack(id) }}
+Node.release_time() Param uses io: Param{id=trust { host.node_release_time(id) }}
+Node.makeup_gain() Param uses io: Param{id=trust { host.node_makeup_gain(id) }}
+Param.value() f32 uses io: trust { host.param_value(id) }
+Param.set_value(value f32) bool uses io: trust { host.param_set_value(id,value) }
+Param.default_value() f32 uses io: trust { host.param_default_value(id) }
+Param.min_value() f32 uses io: trust { host.param_min_value(id) }
+Param.max_value() f32 uses io: trust { host.param_max_value(id) }
+Param.automation_rate() Buf uses io alloc:
+ n = 0; p = trust { host.param_automation_rate(id,&n) }; trust { _text(p,n) }
+Param.set_automation_rate(value str) bool uses io: trust { host.param_set_automation_rate(id,(value.ptr as uint) as word,value.len as word) }
+Param.set_value_at_time(value f32, when f64) bool uses io: trust { host.param_set_value_at_time(id,value,when) }
+Param.linear_ramp_to_value_at_time(value f32, when f64) bool uses io: trust { host.param_linear_ramp_to_value_at_time(id,value,when) }
+Param.exponential_ramp_to_value_at_time(value f32, when f64) bool uses io: trust { host.param_exponential_ramp_to_value_at_time(id,value,when) }
+Param.set_target_at_time(target f32, when, time_constant f64) bool uses io: trust { host.param_set_target_at_time(id,target,when,time_constant) }
+Param.set_value_curve_at_time(values const []f32, when, duration f64) bool uses io: trust { host.param_set_value_curve_at_time(id,(values.ptr as uint) as word,values.len as word,when,duration) }
+Param.cancel_scheduled_values(when f64) bool uses io: trust { host.param_cancel_scheduled_values(id,when) }
+Param.cancel_and_hold_at_time(when f64) bool uses io: trust { host.param_cancel_and_hold_at_time(id,when) }
+
+// Spatial audio
+
+Node.position_x() Param uses io: Param{id=trust { host.node_position_x(id) }}
+Node.position_y() Param uses io: Param{id=trust { host.node_position_y(id) }}
+Node.position_z() Param uses io: Param{id=trust { host.node_position_z(id) }}
+Node.orientation_x() Param uses io: Param{id=trust { host.node_orientation_x(id) }}
+Node.orientation_y() Param uses io: Param{id=trust { host.node_orientation_y(id) }}
+Node.orientation_z() Param uses io: Param{id=trust { host.node_orientation_z(id) }}
+Listener.position_x() Param uses io: Param{id=trust { host.listener_position_x(id) }}
+Listener.position_y() Param uses io: Param{id=trust { host.listener_position_y(id) }}
+Listener.position_z() Param uses io: Param{id=trust { host.listener_position_z(id) }}
+Listener.forward_x() Param uses io: Param{id=trust { host.listener_forward_x(id) }}
+Listener.forward_y() Param uses io: Param{id=trust { host.listener_forward_y(id) }}
+Listener.forward_z() Param uses io: Param{id=trust { host.listener_forward_z(id) }}
+Listener.up_x() Param uses io: Param{id=trust { host.listener_up_x(id) }}
+Listener.up_y() Param uses io: Param{id=trust { host.listener_up_y(id) }}
+Listener.up_z() Param uses io: Param{id=trust { host.listener_up_z(id) }}
+Node.panning_model() Buf uses io alloc:
+ n = 0; p = trust { host.node_panning_model(id,&n) }; trust { _text(p,n) }
+Node.set_panning_model(value str) bool uses io: trust { host.node_set_panning_model(id,(value.ptr as uint) as word,value.len as word) }
+Node.distance_model() Buf uses io alloc:
+ n = 0; p = trust { host.node_distance_model(id,&n) }; trust { _text(p,n) }
+Node.set_distance_model(value str) bool uses io: trust { host.node_set_distance_model(id,(value.ptr as uint) as word,value.len as word) }
+Node.ref_distance() f64 uses io: trust { host.node_ref_distance(id) }
+Node.set_ref_distance(value f64) bool uses io: trust { host.node_set_ref_distance(id,value) }
+Node.max_distance() f64 uses io: trust { host.node_max_distance(id) }
+Node.set_max_distance(value f64) bool uses io: trust { host.node_set_max_distance(id,value) }
+Node.rolloff_factor() f64 uses io: trust { host.node_rolloff_factor(id) }
+Node.set_rolloff_factor(value f64) bool uses io: trust { host.node_set_rolloff_factor(id,value) }
+Node.cone_inner_angle() f64 uses io: trust { host.node_cone_inner_angle(id) }
+Node.set_cone_inner_angle(value f64) bool uses io: trust { host.node_set_cone_inner_angle(id,value) }
+Node.cone_outer_angle() f64 uses io: trust { host.node_cone_outer_angle(id) }
+Node.set_cone_outer_angle(value f64) bool uses io: trust { host.node_set_cone_outer_angle(id,value) }
+Node.cone_outer_gain() f64 uses io: trust { host.node_cone_outer_gain(id) }
+Node.set_cone_outer_gain(value f64) bool uses io: trust { host.node_set_cone_outer_gain(id,value) }
+
+// Audio worklets
+
+/// Loads a processor module. The callback reports success.
+Context.add_module(url str, cb fn(bool)) bool uses io: trust { host.context_add_module(id,(url.ptr as uint) as word,url.len as word,cb) }
+/// Optional AudioWorkletNodeOptions as JSON, including channel layout and processorOptions.
+Context.create_worklet(name str, options str = "") Node uses io:
+ Node{id=trust { host.context_create_worklet(id,(name.ptr as uint) as word,name.len as word,(options.ptr as uint) as word,options.len as word) }}
+/// JSON array of registered worklet parameter names.
+Node.parameter_names() Buf uses io alloc:
+ n = 0; p = trust { host.node_parameter_names(id,&n) }; trust { _text(p,n) }
+Node.parameter(name str) Param uses io: Param{id=trust { host.node_parameter(id,(name.ptr as uint) as word,name.len as word) }}
+Node.post_message(message str) bool uses io: trust { host.node_post_message(id,(message.ptr as uint) as word,message.len as word) }
+/// Receives string messages from a worklet. Copy the text to keep it after the callback.
+Node.on_message<R>(cb fn(str) R) bool uses io:
+ invoke = |f fn(str), p const *byte, n word| {
+  input = _Message{p, n}
+  f(input.as_str())
+ }
+ trust { host.node_on_message(id,cb,invoke) }
+Node.on_processor_error(cb fn()) bool uses io: trust { host.node_on_processor_error(id,cb) }
+
+struct _Message: ptr const *byte, len word
+_Message.as_str() str: trust { ptr[..len as uint] as str }

@@ -1,0 +1,358 @@
+/// Typed WebGL2 bindings. Use a dedicated canvas, and delete resources when finished.
+/// A zero handle is null. Pair these methods with the constants in std/webgl_const.
+/// Recreate resources after context loss. Check get_error() at setup and diagnostic boundaries.
+import std/web
+import std/webgl_abi as host
+
+struct Options:
+ alpha, depth, stencil, antialias, premultiplied_alpha, preserve_drawing_buffer bool
+ fail_if_major_performance_caveat, desynchronized bool
+ power_preference word
+
+/// Requests a context once. Later calls on this canvas return the same handle.
+open(e web.El) Context uses io:
+ open_with(e, Options{alpha=true depth=true antialias=true premultiplied_alpha=true})
+
+/// Explicit context options. Power preference uses the constants in webgl_const.
+open_with(e web.El, opts Options) Context uses io:
+ flags = (opts.alpha as word) | ((opts.depth as word) << 1) | ((opts.stencil as word) << 2) | ((opts.antialias as word) << 3)
+ flags |= ((opts.premultiplied_alpha as word) << 4) | ((opts.preserve_drawing_buffer as word) << 5)
+ flags |= ((opts.fail_if_major_performance_caveat as word) << 6) | ((opts.desynchronized as word) << 7)
+ Context{id=trust { host.open(e.id,flags,opts.power_preference) }}
+
+// The browser returns a fresh qq_alloc buffer, owned by the caller.
+_text(p word, n uint) Buf uses alloc mem: Buf{ptr=(p as uint) as *byte len=n cap=n}
+
+struct Context: id word
+Context.valid() bool: id != 0
+struct Buffer: id word
+Buffer.valid() bool: id != 0
+struct Framebuffer: id word
+Framebuffer.valid() bool: id != 0
+struct Renderbuffer: id word
+Renderbuffer.valid() bool: id != 0
+struct Texture: id word
+Texture.valid() bool: id != 0
+struct Shader: id word
+Shader.valid() bool: id != 0
+struct Program: id word
+Program.valid() bool: id != 0
+struct Uniform: id word
+Uniform.valid() bool: id != 0
+struct VertexArray: id word
+VertexArray.valid() bool: id != 0
+struct TransformFeedback: id word
+TransformFeedback.valid() bool: id != 0
+struct Query: id word
+Query.valid() bool: id != 0
+struct Sampler: id word
+Sampler.valid() bool: id != 0
+struct Sync: id word
+Sync.valid() bool: id != 0
+
+/// Resizing does not change the viewport. Set it explicitly after a size change.
+Context.resize(w, h word) bool uses io: trust { host.resize(id,w,h) }
+Context.canvas() web.El uses io: trust { web.El{id=host.canvas(id)} }
+Context.width() word uses io: trust { host.width(id) }
+Context.height() word uses io: trust { host.height(id) }
+/// Deletes remaining objects and invalidates this context handle.
+Context.release() uses io: trust { host.release(id) }
+
+Context.on_lost(cb fn()) uses io: trust { host.on_lost(id,cb) }
+Context.on_restored(cb fn()) uses io: trust { host.on_restored(id,cb) }
+Context.drawing_buffer_format() word uses io: trust { host.drawing_buffer_format(id) }
+Context.drawing_buffer_color_space() Buf uses io alloc:
+ n = 0; p = trust { host.drawing_buffer_color_space(id,&n) }; trust { _text(p,n) }
+Context.set_drawing_buffer_color_space(space str) bool uses io: trust { host.set_drawing_buffer_color_space(id,(space.ptr as uint) as word,space.len as word) }
+Context.unpack_color_space() Buf uses io alloc:
+ n = 0; p = trust { host.unpack_color_space(id,&n) }; trust { _text(p,n) }
+Context.set_unpack_color_space(space str) bool uses io: trust { host.set_unpack_color_space(id,(space.ptr as uint) as word,space.len as word) }
+/// Optional WebGLObject label. Pass the object's id.
+Context.label(object_id word) Buf uses io alloc:
+ n = 0; p = trust { host.label(id,object_id,&n) }; trust { _text(p,n) }
+Context.set_label(object_id word, label str) bool uses io: trust { host.set_label(id,object_id,(label.ptr as uint) as word,label.len as word) }
+Context.get_context_attributes() Buf uses io alloc:
+ n = 0; p = trust { host.get_context_attributes(id,&n) }; trust { _text(p,n) }
+Context.is_context_lost() bool uses io: trust { host.is_context_lost(id) }
+Context.get_supported_extensions() Buf uses io alloc:
+ n = 0; p = trust { host.get_supported_extensions(id,&n) }; trust { _text(p,n) }
+Context.get_extension(name str) bool uses io: trust { host.get_extension(id,(name.ptr as uint) as word,name.len as word) }
+Context.drawing_buffer_storage(sized_format, width, height word) uses io: trust { host.drawing_buffer_storage(id,sized_format,width,height) }
+Context.active_texture(texture word) uses io: trust { host.active_texture(id,texture) }
+Context.attach_shader(program Program, shader Shader) uses io: trust { host.attach_shader(id,program.id,shader.id) }
+Context.bind_attrib_location(program Program, index word, name str) uses io: trust { host.bind_attrib_location(id,program.id,index,(name.ptr as uint) as word,name.len as word) }
+Context.bind_buffer(target word, buffer Buffer) uses io: trust { host.bind_buffer(id,target,buffer.id) }
+Context.bind_framebuffer(target word, framebuffer Framebuffer) uses io: trust { host.bind_framebuffer(id,target,framebuffer.id) }
+Context.bind_renderbuffer(target word, renderbuffer Renderbuffer) uses io: trust { host.bind_renderbuffer(id,target,renderbuffer.id) }
+Context.bind_texture(target word, texture Texture) uses io: trust { host.bind_texture(id,target,texture.id) }
+Context.blend_color(red, green, blue, alpha f32) uses io: trust { host.blend_color(id,red,green,blue,alpha) }
+Context.blend_equation(mode word) uses io: trust { host.blend_equation(id,mode) }
+Context.blend_equation_separate(mode_rgb, mode_alpha word) uses io: trust { host.blend_equation_separate(id,mode_rgb,mode_alpha) }
+Context.blend_func(sfactor, dfactor word) uses io: trust { host.blend_func(id,sfactor,dfactor) }
+Context.blend_func_separate(src_rgb, dst_rgb, src_alpha, dst_alpha word) uses io: trust { host.blend_func_separate(id,src_rgb,dst_rgb,src_alpha,dst_alpha) }
+Context.check_framebuffer_status(target word) word uses io: trust { host.check_framebuffer_status(id,target) }
+Context.clear(mask word) uses io: trust { host.clear(id,mask) }
+Context.clear_color(red, green, blue, alpha f32) uses io: trust { host.clear_color(id,red,green,blue,alpha) }
+Context.clear_depth(depth f32) uses io: trust { host.clear_depth(id,depth) }
+Context.clear_stencil(s i32) uses io: trust { host.clear_stencil(id,s) }
+Context.color_mask(red, green, blue, alpha bool) uses io: trust { host.color_mask(id,red,green,blue,alpha) }
+Context.compile_shader(shader Shader) uses io: trust { host.compile_shader(id,shader.id) }
+Context.copy_tex_image_2d(target word, level i32, internal_format word, x, y, width, height, border i32) uses io: trust { host.copy_tex_image_2d(id,target,level,internal_format,x,y,width,height,border) }
+Context.copy_tex_sub_image_2d(target word, level, xoffset, yoffset, x, y, width, height i32) uses io: trust { host.copy_tex_sub_image_2d(id,target,level,xoffset,yoffset,x,y,width,height) }
+Context.create_buffer() Buffer uses io: Buffer{id=trust { host.create_buffer(id) }}
+Context.create_framebuffer() Framebuffer uses io: Framebuffer{id=trust { host.create_framebuffer(id) }}
+Context.create_program() Program uses io: Program{id=trust { host.create_program(id) }}
+Context.create_renderbuffer() Renderbuffer uses io: Renderbuffer{id=trust { host.create_renderbuffer(id) }}
+Context.create_shader(kind word) Shader uses io: Shader{id=trust { host.create_shader(id,kind) }}
+Context.create_texture() Texture uses io: Texture{id=trust { host.create_texture(id) }}
+Context.cull_face(mode word) uses io: trust { host.cull_face(id,mode) }
+Context.delete_buffer(buffer Buffer) uses io: trust { host.delete_buffer(id,buffer.id) }
+Context.delete_framebuffer(framebuffer Framebuffer) uses io: trust { host.delete_framebuffer(id,framebuffer.id) }
+Context.delete_program(program Program) uses io: trust { host.delete_program(id,program.id) }
+Context.delete_renderbuffer(renderbuffer Renderbuffer) uses io: trust { host.delete_renderbuffer(id,renderbuffer.id) }
+Context.delete_shader(shader Shader) uses io: trust { host.delete_shader(id,shader.id) }
+Context.delete_texture(texture Texture) uses io: trust { host.delete_texture(id,texture.id) }
+Context.depth_func(comparison word) uses io: trust { host.depth_func(id,comparison) }
+Context.depth_mask(flag bool) uses io: trust { host.depth_mask(id,flag) }
+Context.depth_range(z_near, z_far f32) uses io: trust { host.depth_range(id,z_near,z_far) }
+Context.detach_shader(program Program, shader Shader) uses io: trust { host.detach_shader(id,program.id,shader.id) }
+Context.disable(cap word) uses io: trust { host.disable(id,cap) }
+Context.disable_vertex_attrib_array(index word) uses io: trust { host.disable_vertex_attrib_array(id,index) }
+Context.draw_arrays(mode word, first, count i32) uses io: trust { host.draw_arrays(id,mode,first,count) }
+Context.draw_elements(mode word, count i32, kind, offset word) uses io: trust { host.draw_elements(id,mode,count,kind,offset) }
+Context.enable(cap word) uses io: trust { host.enable(id,cap) }
+Context.enable_vertex_attrib_array(index word) uses io: trust { host.enable_vertex_attrib_array(id,index) }
+Context.finish() uses io: trust { host.finish(id) }
+Context.flush() uses io: trust { host.flush(id) }
+Context.framebuffer_renderbuffer(target, attachment, renderbuffer_target word, renderbuffer Renderbuffer) uses io: trust { host.framebuffer_renderbuffer(id,target,attachment,renderbuffer_target,renderbuffer.id) }
+Context.framebuffer_texture_2d(target, attachment, tex_target word, texture Texture, level i32) uses io: trust { host.framebuffer_texture_2d(id,target,attachment,tex_target,texture.id,level) }
+Context.front_face(mode word) uses io: trust { host.front_face(id,mode) }
+Context.generate_mipmap(target word) uses io: trust { host.generate_mipmap(id,target) }
+Context.get_active_attrib(program Program, index word) Buf uses io alloc:
+ n = 0; p = trust { host.get_active_attrib(id,program.id,index,&n) }; trust { _text(p,n) }
+Context.get_active_uniform(program Program, index word) Buf uses io alloc:
+ n = 0; p = trust { host.get_active_uniform(id,program.id,index,&n) }; trust { _text(p,n) }
+Context.get_attached_shaders(program Program) Buf uses io alloc:
+ n = 0; p = trust { host.get_attached_shaders(id,program.id,&n) }; trust { _text(p,n) }
+Context.get_attrib_location(program Program, name str) i32 uses io: trust { host.get_attrib_location(id,program.id,(name.ptr as uint) as word,name.len as word) }
+Context.get_buffer_parameter(target, pname word) f64 uses io: trust { host.get_buffer_parameter(id,target,pname) }
+Context.get_buffer_parameter_json(target, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_buffer_parameter_json(id,target,pname,&n) }; trust { _text(p,n) }
+Context.get_parameter(pname word) f64 uses io: trust { host.get_parameter(id,pname) }
+Context.get_parameter_json(pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_parameter_json(id,pname,&n) }; trust { _text(p,n) }
+Context.get_error() word uses io: trust { host.get_error(id) }
+Context.get_framebuffer_attachment_parameter(target, attachment, pname word) f64 uses io: trust { host.get_framebuffer_attachment_parameter(id,target,attachment,pname) }
+Context.get_framebuffer_attachment_parameter_json(target, attachment, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_framebuffer_attachment_parameter_json(id,target,attachment,pname,&n) }; trust { _text(p,n) }
+Context.get_program_parameter(program Program, pname word) word uses io: trust { host.get_program_parameter(id,program.id,pname) }
+Context.get_program_info_log(program Program) Buf uses io alloc:
+ n = 0; p = trust { host.get_program_info_log(id,program.id,&n) }; trust { _text(p,n) }
+Context.get_renderbuffer_parameter(target, pname word) f64 uses io: trust { host.get_renderbuffer_parameter(id,target,pname) }
+Context.get_renderbuffer_parameter_json(target, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_renderbuffer_parameter_json(id,target,pname,&n) }; trust { _text(p,n) }
+Context.get_shader_parameter(shader Shader, pname word) word uses io: trust { host.get_shader_parameter(id,shader.id,pname) }
+Context.get_shader_precision_format(shader_type, precision_type word) Buf uses io alloc:
+ n = 0; p = trust { host.get_shader_precision_format(id,shader_type,precision_type,&n) }; trust { _text(p,n) }
+Context.get_shader_info_log(shader Shader) Buf uses io alloc:
+ n = 0; p = trust { host.get_shader_info_log(id,shader.id,&n) }; trust { _text(p,n) }
+Context.get_shader_source(shader Shader) Buf uses io alloc:
+ n = 0; p = trust { host.get_shader_source(id,shader.id,&n) }; trust { _text(p,n) }
+Context.get_tex_parameter(target, pname word) f64 uses io: trust { host.get_tex_parameter(id,target,pname) }
+Context.get_tex_parameter_json(target, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_tex_parameter_json(id,target,pname,&n) }; trust { _text(p,n) }
+Context.get_uniform(program Program, location Uniform) f64 uses io: trust { host.get_uniform(id,program.id,location.id) }
+Context.get_uniform_json(program Program, location Uniform) Buf uses io alloc:
+ n = 0; p = trust { host.get_uniform_json(id,program.id,location.id,&n) }; trust { _text(p,n) }
+Context.get_uniform_location(program Program, name str) Uniform uses io: Uniform{id=trust { host.get_uniform_location(id,program.id,(name.ptr as uint) as word,name.len as word) }}
+Context.get_vertex_attrib(index, pname word) f64 uses io: trust { host.get_vertex_attrib(id,index,pname) }
+Context.get_vertex_attrib_json(index, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_vertex_attrib_json(id,index,pname,&n) }; trust { _text(p,n) }
+Context.get_vertex_attrib_offset(index, pname word) word uses io: trust { host.get_vertex_attrib_offset(id,index,pname) }
+Context.hint(target, mode word) uses io: trust { host.hint(id,target,mode) }
+Context.is_buffer(buffer Buffer) bool uses io: trust { host.is_buffer(id,buffer.id) }
+Context.is_enabled(cap word) bool uses io: trust { host.is_enabled(id,cap) }
+Context.is_framebuffer(framebuffer Framebuffer) bool uses io: trust { host.is_framebuffer(id,framebuffer.id) }
+Context.is_program(program Program) bool uses io: trust { host.is_program(id,program.id) }
+Context.is_renderbuffer(renderbuffer Renderbuffer) bool uses io: trust { host.is_renderbuffer(id,renderbuffer.id) }
+Context.is_shader(shader Shader) bool uses io: trust { host.is_shader(id,shader.id) }
+Context.is_texture(texture Texture) bool uses io: trust { host.is_texture(id,texture.id) }
+Context.line_width(width f32) uses io: trust { host.line_width(id,width) }
+Context.link_program(program Program) uses io: trust { host.link_program(id,program.id) }
+Context.pixel_storei(pname word, param i32) uses io: trust { host.pixel_storei(id,pname,param) }
+Context.polygon_offset(factor, units f32) uses io: trust { host.polygon_offset(id,factor,units) }
+Context.renderbuffer_storage(target, internal_format word, width, height i32) uses io: trust { host.renderbuffer_storage(id,target,internal_format,width,height) }
+Context.sample_coverage(value f32, invert bool) uses io: trust { host.sample_coverage(id,value,invert) }
+Context.scissor(x, y, width, height i32) uses io: trust { host.scissor(id,x,y,width,height) }
+Context.shader_source(shader Shader, source str) uses io: trust { host.shader_source(id,shader.id,(source.ptr as uint) as word,source.len as word) }
+Context.stencil_func(comparison word, reference i32, mask word) uses io: trust { host.stencil_func(id,comparison,reference,mask) }
+Context.stencil_func_separate(face, comparison word, reference i32, mask word) uses io: trust { host.stencil_func_separate(id,face,comparison,reference,mask) }
+Context.stencil_mask(mask word) uses io: trust { host.stencil_mask(id,mask) }
+Context.stencil_mask_separate(face, mask word) uses io: trust { host.stencil_mask_separate(id,face,mask) }
+Context.stencil_op(on_fail, zfail, zpass word) uses io: trust { host.stencil_op(id,on_fail,zfail,zpass) }
+Context.stencil_op_separate(face, on_fail, zfail, zpass word) uses io: trust { host.stencil_op_separate(id,face,on_fail,zfail,zpass) }
+Context.tex_parameterf(target, pname word, param f32) uses io: trust { host.tex_parameterf(id,target,pname,param) }
+Context.tex_parameteri(target, pname word, param i32) uses io: trust { host.tex_parameteri(id,target,pname,param) }
+Context.uniform1f(location Uniform, x f32) uses io: trust { host.uniform1f(id,location.id,x) }
+Context.uniform2f(location Uniform, x, y f32) uses io: trust { host.uniform2f(id,location.id,x,y) }
+Context.uniform3f(location Uniform, x, y, z f32) uses io: trust { host.uniform3f(id,location.id,x,y,z) }
+Context.uniform4f(location Uniform, x, y, z, w f32) uses io: trust { host.uniform4f(id,location.id,x,y,z,w) }
+Context.uniform1i(location Uniform, x i32) uses io: trust { host.uniform1i(id,location.id,x) }
+Context.uniform2i(location Uniform, x, y i32) uses io: trust { host.uniform2i(id,location.id,x,y) }
+Context.uniform3i(location Uniform, x, y, z i32) uses io: trust { host.uniform3i(id,location.id,x,y,z) }
+Context.uniform4i(location Uniform, x, y, z, w i32) uses io: trust { host.uniform4i(id,location.id,x,y,z,w) }
+Context.use_program(program Program) uses io: trust { host.use_program(id,program.id) }
+Context.validate_program(program Program) uses io: trust { host.validate_program(id,program.id) }
+Context.vertex_attrib1f(index word, x f32) uses io: trust { host.vertex_attrib1f(id,index,x) }
+Context.vertex_attrib2f(index word, x, y f32) uses io: trust { host.vertex_attrib2f(id,index,x,y) }
+Context.vertex_attrib3f(index word, x, y, z f32) uses io: trust { host.vertex_attrib3f(id,index,x,y,z) }
+Context.vertex_attrib4f(index word, x, y, z, w f32) uses io: trust { host.vertex_attrib4f(id,index,x,y,z,w) }
+Context.vertex_attrib1fv(index word, values const []f32) uses io: trust { host.vertex_attrib1fv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib2fv(index word, values const []f32) uses io: trust { host.vertex_attrib2fv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib3fv(index word, values const []f32) uses io: trust { host.vertex_attrib3fv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib4fv(index word, values const []f32) uses io: trust { host.vertex_attrib4fv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib_pointer(index word, size i32, kind word, normalized bool, stride i32, offset word) uses io: trust { host.vertex_attrib_pointer(id,index,size,kind,normalized,stride,offset) }
+Context.viewport(x, y, width, height i32) uses io: trust { host.viewport(id,x,y,width,height) }
+Context.buffer_data_size(target, size, usage word) uses io: trust { host.buffer_data_size(id,target,size,usage) }
+Context.buffer_data<T>(target word, data const []T, usage word) uses io:
+ if (T.is_int || T.is_float || T.kind == "uint") && data.len <= 0xffff_ffff / T.size:
+  trust { host.buffer_data(id,target,(data.ptr as uint) as word,(data.len * T.size) as word,usage) }
+Context.buffer_sub_data<T>(target, offset word, data const []T) uses io:
+ if (T.is_int || T.is_float || T.kind == "uint") && data.len <= 0xffff_ffff / T.size:
+  trust { host.buffer_sub_data(id,target,offset,(data.ptr as uint) as word,(data.len * T.size) as word) }
+Context.compressed_tex_image_2d_offset(target word, level i32, internal_format word, width, height, border, image_size i32, offset word) uses io: trust { host.compressed_tex_image_2d_offset(id,target,level,internal_format,width,height,border,image_size,offset) }
+Context.compressed_tex_image_2d(target word, level i32, internal_format word, width, height, border i32, data const []byte) uses io: trust { host.compressed_tex_image_2d(id,target,level,internal_format,width,height,border,(data.ptr as uint) as word,data.len as word) }
+Context.compressed_tex_sub_image_2d_offset(target word, level, xoffset, yoffset, width, height i32, format word, image_size i32, offset word) uses io: trust { host.compressed_tex_sub_image_2d_offset(id,target,level,xoffset,yoffset,width,height,format,image_size,offset) }
+Context.compressed_tex_sub_image_2d(target word, level, xoffset, yoffset, width, height i32, format word, data const []byte) uses io: trust { host.compressed_tex_sub_image_2d(id,target,level,xoffset,yoffset,width,height,format,(data.ptr as uint) as word,data.len as word) }
+Context.read_pixels_offset(x, y, width, height i32, format, kind, offset word) uses io: trust { host.read_pixels_offset(id,x,y,width,height,format,kind,offset) }
+Context.read_pixels(x, y, width, height i32, format, kind word, pixels []byte) uses io: trust { host.read_pixels(id,x,y,width,height,format,kind,(pixels.ptr as uint) as word,pixels.len as word) }
+Context.tex_image_2d_offset(target word, level i32, internal_format word, width, height, border i32, format, kind, pbo_offset word) uses io: trust { host.tex_image_2d_offset(id,target,level,internal_format,width,height,border,format,kind,pbo_offset) }
+Context.tex_image_2d_element(target word, level i32, internal_format word, width, height, border i32, format, kind word, source web.El) uses io: trust { host.tex_image_2d_element(id,target,level,internal_format,width,height,border,format,kind,source.id) }
+Context.tex_image_2d(target word, level i32, internal_format word, width, height, border i32, format, kind word, pixels const []byte) uses io: trust { host.tex_image_2d(id,target,level,internal_format,width,height,border,format,kind,(pixels.ptr as uint) as word,pixels.len as word) }
+Context.tex_sub_image_2d_offset(target word, level, xoffset, yoffset, width, height i32, format, kind, pbo_offset word) uses io: trust { host.tex_sub_image_2d_offset(id,target,level,xoffset,yoffset,width,height,format,kind,pbo_offset) }
+Context.tex_sub_image_2d_element(target word, level, xoffset, yoffset, width, height i32, format, kind word, source web.El) uses io: trust { host.tex_sub_image_2d_element(id,target,level,xoffset,yoffset,width,height,format,kind,source.id) }
+Context.tex_sub_image_2d(target word, level, xoffset, yoffset, width, height i32, format, kind word, pixels const []byte) uses io: trust { host.tex_sub_image_2d(id,target,level,xoffset,yoffset,width,height,format,kind,(pixels.ptr as uint) as word,pixels.len as word) }
+Context.uniform1fv(location Uniform, v const []f32) uses io: trust { host.uniform1fv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform2fv(location Uniform, v const []f32) uses io: trust { host.uniform2fv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform3fv(location Uniform, v const []f32) uses io: trust { host.uniform3fv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform4fv(location Uniform, v const []f32) uses io: trust { host.uniform4fv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform1iv(location Uniform, v const []i32) uses io: trust { host.uniform1iv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform2iv(location Uniform, v const []i32) uses io: trust { host.uniform2iv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform3iv(location Uniform, v const []i32) uses io: trust { host.uniform3iv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform4iv(location Uniform, v const []i32) uses io: trust { host.uniform4iv(id,location.id,(v.ptr as uint) as word,v.len as word) }
+Context.uniform_matrix2fv(location Uniform, transpose bool, value const []f32) uses io: trust { host.uniform_matrix2fv(id,location.id,transpose,(value.ptr as uint) as word,value.len as word) }
+Context.uniform_matrix3fv(location Uniform, transpose bool, value const []f32) uses io: trust { host.uniform_matrix3fv(id,location.id,transpose,(value.ptr as uint) as word,value.len as word) }
+Context.uniform_matrix4fv(location Uniform, transpose bool, value const []f32) uses io: trust { host.uniform_matrix4fv(id,location.id,transpose,(value.ptr as uint) as word,value.len as word) }
+Context.copy_buffer_sub_data(read_target, write_target, read_offset, write_offset, size word) uses io: trust { host.copy_buffer_sub_data(id,read_target,write_target,read_offset,write_offset,size) }
+Context.get_buffer_sub_data<T>(target, src_byte_offset word, dst []T) uses io:
+ if (T.is_int || T.is_float || T.kind == "uint") && dst.len <= 0xffff_ffff / T.size:
+  trust { host.get_buffer_sub_data(id,target,src_byte_offset,(dst.ptr as uint) as word,(dst.len * T.size) as word) }
+Context.blit_framebuffer(src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1 i32, mask, filter word) uses io: trust { host.blit_framebuffer(id,src_x0,src_y0,src_x1,src_y1,dst_x0,dst_y0,dst_x1,dst_y1,mask,filter) }
+Context.framebuffer_texture_layer(target, attachment word, texture Texture, level, layer i32) uses io: trust { host.framebuffer_texture_layer(id,target,attachment,texture.id,level,layer) }
+Context.invalidate_framebuffer(target word, attachments const []word) uses io: trust { host.invalidate_framebuffer(id,target,(attachments.ptr as uint) as word,attachments.len as word) }
+Context.invalidate_sub_framebuffer(target word, attachments const []word, x, y, width, height i32) uses io: trust { host.invalidate_sub_framebuffer(id,target,(attachments.ptr as uint) as word,attachments.len as word,x,y,width,height) }
+Context.read_buffer(data word) uses io: trust { host.read_buffer(id,data) }
+Context.get_internal_format_parameter(target, internal_format, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_internal_format_parameter(id,target,internal_format,pname,&n) }; trust { _text(p,n) }
+Context.renderbuffer_storage_multisample(target word, samples i32, internal_format word, width, height i32) uses io: trust { host.renderbuffer_storage_multisample(id,target,samples,internal_format,width,height) }
+Context.tex_storage_2d(target word, levels i32, internal_format word, width, height i32) uses io: trust { host.tex_storage_2d(id,target,levels,internal_format,width,height) }
+Context.tex_storage_3d(target word, levels i32, internal_format word, width, height, depth i32) uses io: trust { host.tex_storage_3d(id,target,levels,internal_format,width,height,depth) }
+Context.tex_image_3d_offset(target word, level i32, internal_format word, width, height, depth, border i32, format, kind, pbo_offset word) uses io: trust { host.tex_image_3d_offset(id,target,level,internal_format,width,height,depth,border,format,kind,pbo_offset) }
+Context.tex_image_3d_element(target word, level i32, internal_format word, width, height, depth, border i32, format, kind word, source web.El) uses io: trust { host.tex_image_3d_element(id,target,level,internal_format,width,height,depth,border,format,kind,source.id) }
+Context.tex_image_3d(target word, level i32, internal_format word, width, height, depth, border i32, format, kind word, data const []byte) uses io: trust { host.tex_image_3d(id,target,level,internal_format,width,height,depth,border,format,kind,(data.ptr as uint) as word,data.len as word) }
+Context.tex_sub_image_3d_offset(target word, level, xoffset, yoffset, zoffset, width, height, depth i32, format, kind, pbo_offset word) uses io: trust { host.tex_sub_image_3d_offset(id,target,level,xoffset,yoffset,zoffset,width,height,depth,format,kind,pbo_offset) }
+Context.tex_sub_image_3d_element(target word, level, xoffset, yoffset, zoffset, width, height, depth i32, format, kind word, source web.El) uses io: trust { host.tex_sub_image_3d_element(id,target,level,xoffset,yoffset,zoffset,width,height,depth,format,kind,source.id) }
+Context.tex_sub_image_3d(target word, level, xoffset, yoffset, zoffset, width, height, depth i32, format, kind word, data const []byte) uses io: trust { host.tex_sub_image_3d(id,target,level,xoffset,yoffset,zoffset,width,height,depth,format,kind,(data.ptr as uint) as word,data.len as word) }
+Context.copy_tex_sub_image_3d(target word, level, xoffset, yoffset, zoffset, x, y, width, height i32) uses io: trust { host.copy_tex_sub_image_3d(id,target,level,xoffset,yoffset,zoffset,x,y,width,height) }
+Context.compressed_tex_image_3d_offset(target word, level i32, internal_format word, width, height, depth, border, image_size i32, offset word) uses io: trust { host.compressed_tex_image_3d_offset(id,target,level,internal_format,width,height,depth,border,image_size,offset) }
+Context.compressed_tex_image_3d(target word, level i32, internal_format word, width, height, depth, border i32, data const []byte) uses io: trust { host.compressed_tex_image_3d(id,target,level,internal_format,width,height,depth,border,(data.ptr as uint) as word,data.len as word) }
+Context.compressed_tex_sub_image_3d_offset(target word, level, xoffset, yoffset, zoffset, width, height, depth i32, format word, image_size i32, offset word) uses io: trust { host.compressed_tex_sub_image_3d_offset(id,target,level,xoffset,yoffset,zoffset,width,height,depth,format,image_size,offset) }
+Context.compressed_tex_sub_image_3d(target word, level, xoffset, yoffset, zoffset, width, height, depth i32, format word, data const []byte) uses io: trust { host.compressed_tex_sub_image_3d(id,target,level,xoffset,yoffset,zoffset,width,height,depth,format,(data.ptr as uint) as word,data.len as word) }
+Context.get_frag_data_location(program Program, name str) i32 uses io: trust { host.get_frag_data_location(id,program.id,(name.ptr as uint) as word,name.len as word) }
+Context.uniform1ui(location Uniform, v0 word) uses io: trust { host.uniform1ui(id,location.id,v0) }
+Context.uniform2ui(location Uniform, v0, v1 word) uses io: trust { host.uniform2ui(id,location.id,v0,v1) }
+Context.uniform3ui(location Uniform, v0, v1, v2 word) uses io: trust { host.uniform3ui(id,location.id,v0,v1,v2) }
+Context.uniform4ui(location Uniform, v0, v1, v2, v3 word) uses io: trust { host.uniform4ui(id,location.id,v0,v1,v2,v3) }
+Context.uniform1uiv(location Uniform, data const []word) uses io: trust { host.uniform1uiv(id,location.id,(data.ptr as uint) as word,data.len as word) }
+Context.uniform2uiv(location Uniform, data const []word) uses io: trust { host.uniform2uiv(id,location.id,(data.ptr as uint) as word,data.len as word) }
+Context.uniform3uiv(location Uniform, data const []word) uses io: trust { host.uniform3uiv(id,location.id,(data.ptr as uint) as word,data.len as word) }
+Context.uniform4uiv(location Uniform, data const []word) uses io: trust { host.uniform4uiv(id,location.id,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix3x2fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix3x2fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix4x2fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix4x2fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix2x3fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix2x3fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix4x3fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix4x3fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix2x4fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix2x4fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.uniform_matrix3x4fv(location Uniform, transpose bool, data const []f32) uses io: trust { host.uniform_matrix3x4fv(id,location.id,transpose,(data.ptr as uint) as word,data.len as word) }
+Context.vertex_attrib_i4i(index word, x, y, z, w i32) uses io: trust { host.vertex_attrib_i4i(id,index,x,y,z,w) }
+Context.vertex_attrib_i4iv(index word, values const []i32) uses io: trust { host.vertex_attrib_i4iv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib_i4ui(index, x, y, z, w word) uses io: trust { host.vertex_attrib_i4ui(id,index,x,y,z,w) }
+Context.vertex_attrib_i4uiv(index word, values const []word) uses io: trust { host.vertex_attrib_i4uiv(id,index,(values.ptr as uint) as word,values.len as word) }
+Context.vertex_attrib_ipointer(index word, size i32, kind word, stride i32, offset word) uses io: trust { host.vertex_attrib_ipointer(id,index,size,kind,stride,offset) }
+Context.vertex_attrib_divisor(index, divisor word) uses io: trust { host.vertex_attrib_divisor(id,index,divisor) }
+Context.draw_arrays_instanced(mode word, first, count, instance_count i32) uses io: trust { host.draw_arrays_instanced(id,mode,first,count,instance_count) }
+Context.draw_elements_instanced(mode word, count i32, kind, offset word, instance_count i32) uses io: trust { host.draw_elements_instanced(id,mode,count,kind,offset,instance_count) }
+Context.draw_range_elements(mode, start, last word, count i32, kind, offset word) uses io: trust { host.draw_range_elements(id,mode,start,last,count,kind,offset) }
+Context.draw_buffers(buffers const []word) uses io: trust { host.draw_buffers(id,(buffers.ptr as uint) as word,buffers.len as word) }
+Context.clear_bufferfv(buffer word, draw_buffer i32, values const []f32) uses io: trust { host.clear_bufferfv(id,buffer,draw_buffer,(values.ptr as uint) as word,values.len as word) }
+Context.clear_bufferiv(buffer word, draw_buffer i32, values const []i32) uses io: trust { host.clear_bufferiv(id,buffer,draw_buffer,(values.ptr as uint) as word,values.len as word) }
+Context.clear_bufferuiv(buffer word, draw_buffer i32, values const []word) uses io: trust { host.clear_bufferuiv(id,buffer,draw_buffer,(values.ptr as uint) as word,values.len as word) }
+Context.clear_bufferfi(buffer word, draw_buffer i32, depth f32, stencil i32) uses io: trust { host.clear_bufferfi(id,buffer,draw_buffer,depth,stencil) }
+Context.create_query() Query uses io: Query{id=trust { host.create_query(id) }}
+Context.delete_query(query Query) uses io: trust { host.delete_query(id,query.id) }
+Context.is_query(query Query) bool uses io: trust { host.is_query(id,query.id) }
+Context.begin_query(target word, query Query) uses io: trust { host.begin_query(id,target,query.id) }
+Context.end_query(target word) uses io: trust { host.end_query(id,target) }
+Context.get_query(target, pname word) Query uses io: Query{id=trust { host.get_query(id,target,pname) }}
+Context.get_query_parameter(query Query, pname word) f64 uses io: trust { host.get_query_parameter(id,query.id,pname) }
+Context.get_query_parameter_json(query Query, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_query_parameter_json(id,query.id,pname,&n) }; trust { _text(p,n) }
+Context.create_sampler() Sampler uses io: Sampler{id=trust { host.create_sampler(id) }}
+Context.delete_sampler(sampler Sampler) uses io: trust { host.delete_sampler(id,sampler.id) }
+Context.is_sampler(sampler Sampler) bool uses io: trust { host.is_sampler(id,sampler.id) }
+Context.bind_sampler(unit word, sampler Sampler) uses io: trust { host.bind_sampler(id,unit,sampler.id) }
+Context.sampler_parameteri(sampler Sampler, pname word, param i32) uses io: trust { host.sampler_parameteri(id,sampler.id,pname,param) }
+Context.sampler_parameterf(sampler Sampler, pname word, param f32) uses io: trust { host.sampler_parameterf(id,sampler.id,pname,param) }
+Context.get_sampler_parameter(sampler Sampler, pname word) f64 uses io: trust { host.get_sampler_parameter(id,sampler.id,pname) }
+Context.get_sampler_parameter_json(sampler Sampler, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_sampler_parameter_json(id,sampler.id,pname,&n) }; trust { _text(p,n) }
+Context.fence_sync(condition, flags word) Sync uses io: Sync{id=trust { host.fence_sync(id,condition,flags) }}
+Context.is_sync(fence Sync) bool uses io: trust { host.is_sync(id,fence.id) }
+Context.delete_sync(fence Sync) uses io: trust { host.delete_sync(id,fence.id) }
+Context.client_wait_sync(fence Sync, flags word, timeout uint) word uses io: trust { host.client_wait_sync(id,fence.id,flags,timeout) }
+Context.wait_sync(fence Sync, flags word, timeout int) uses io: trust { host.wait_sync(id,fence.id,flags,timeout) }
+Context.get_sync_parameter(fence Sync, pname word) f64 uses io: trust { host.get_sync_parameter(id,fence.id,pname) }
+Context.get_sync_parameter_json(fence Sync, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_sync_parameter_json(id,fence.id,pname,&n) }; trust { _text(p,n) }
+Context.create_transform_feedback() TransformFeedback uses io: TransformFeedback{id=trust { host.create_transform_feedback(id) }}
+Context.delete_transform_feedback(feedback TransformFeedback) uses io: trust { host.delete_transform_feedback(id,feedback.id) }
+Context.is_transform_feedback(feedback TransformFeedback) bool uses io: trust { host.is_transform_feedback(id,feedback.id) }
+Context.bind_transform_feedback(target word, feedback TransformFeedback) uses io: trust { host.bind_transform_feedback(id,target,feedback.id) }
+Context.begin_transform_feedback(primitive_mode word) uses io: trust { host.begin_transform_feedback(id,primitive_mode) }
+Context.end_transform_feedback() uses io: trust { host.end_transform_feedback(id) }
+/// Separate names with a NUL byte.
+Context.transform_feedback_varyings(program Program, varyings str, buffer_mode word) uses io: trust { host.transform_feedback_varyings(id,program.id,(varyings.ptr as uint) as word,varyings.len as word,buffer_mode) }
+Context.get_transform_feedback_varying(program Program, index word) Buf uses io alloc:
+ n = 0; p = trust { host.get_transform_feedback_varying(id,program.id,index,&n) }; trust { _text(p,n) }
+Context.pause_transform_feedback() uses io: trust { host.pause_transform_feedback(id) }
+Context.resume_transform_feedback() uses io: trust { host.resume_transform_feedback(id) }
+Context.bind_buffer_base(target, index word, buffer Buffer) uses io: trust { host.bind_buffer_base(id,target,index,buffer.id) }
+Context.bind_buffer_range(target, index word, buffer Buffer, offset, size word) uses io: trust { host.bind_buffer_range(id,target,index,buffer.id,offset,size) }
+Context.get_indexed_parameter(target, index word) f64 uses io: trust { host.get_indexed_parameter(id,target,index) }
+Context.get_indexed_parameter_json(target, index word) Buf uses io alloc:
+ n = 0; p = trust { host.get_indexed_parameter_json(id,target,index,&n) }; trust { _text(p,n) }
+/// Separate names with a NUL byte.
+Context.get_uniform_indices(program Program, uniform_names str) Buf uses io alloc:
+ n = 0; p = trust { host.get_uniform_indices(id,program.id,(uniform_names.ptr as uint) as word,uniform_names.len as word,&n) }; trust { _text(p,n) }
+Context.get_active_uniforms(program Program, uniform_indices const []word, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_active_uniforms(id,program.id,(uniform_indices.ptr as uint) as word,uniform_indices.len as word,pname,&n) }; trust { _text(p,n) }
+Context.get_uniform_block_index(program Program, uniform_block_name str) word uses io: trust { host.get_uniform_block_index(id,program.id,(uniform_block_name.ptr as uint) as word,uniform_block_name.len as word) }
+Context.get_active_uniform_block_parameter(program Program, uniform_block_index, pname word) f64 uses io: trust { host.get_active_uniform_block_parameter(id,program.id,uniform_block_index,pname) }
+Context.get_active_uniform_block_parameter_json(program Program, uniform_block_index, pname word) Buf uses io alloc:
+ n = 0; p = trust { host.get_active_uniform_block_parameter_json(id,program.id,uniform_block_index,pname,&n) }; trust { _text(p,n) }
+Context.get_active_uniform_block_name(program Program, uniform_block_index word) Buf uses io alloc:
+ n = 0; p = trust { host.get_active_uniform_block_name(id,program.id,uniform_block_index,&n) }; trust { _text(p,n) }
+Context.uniform_block_binding(program Program, uniform_block_index, uniform_block_binding word) uses io: trust { host.uniform_block_binding(id,program.id,uniform_block_index,uniform_block_binding) }
+Context.create_vertex_array() VertexArray uses io: VertexArray{id=trust { host.create_vertex_array(id) }}
+Context.delete_vertex_array(vertex_array VertexArray) uses io: trust { host.delete_vertex_array(id,vertex_array.id) }
+Context.is_vertex_array(vertex_array VertexArray) bool uses io: trust { host.is_vertex_array(id,vertex_array.id) }
+Context.bind_vertex_array(array_obj VertexArray) uses io: trust { host.bind_vertex_array(id,array_obj.id) }

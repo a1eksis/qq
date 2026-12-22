@@ -1,0 +1,151 @@
+/// Sample-exact offline rendering plus a gesture-driven audio worklet. Run via web_features.py.
+import std/web
+import std/webaudio as audio
+
+mut ctx audio.Context
+mut live audio.Context
+mut status word
+mut previous audio.Buffer
+
+finished() word uses state: status
+
+process(input, output audio.Buffer, when f64) uses io state:
+ assert(when >= 0.0 && previous.length() == 0)
+ assert(input.length() == 256)
+ previous = output
+ block f32[256]
+ for i..256: block[i] = 0.5
+ assert(previous.copy_to_channel(block[..]))
+
+processed(rendered audio.Buffer) uses io state:
+ assert(previous.valid() && previous.length() == 0)
+ pcm f32[4096]
+ assert(rendered.copy_from_channel(pcm[..]))
+ assert(0.499 < pcm[2048] < 0.501)
+ ctx.release()
+ status = 1
+
+complete(buf audio.Buffer) uses io state:
+ assert(buf.valid() && buf.length() == 4000 && buf.sample_rate() == 32000.0)
+ assert(buf.number_of_channels() == 2 && buf.duration() == 0.125)
+ left f32[4000]
+ right f32[4000]
+ assert(buf.copy_from_channel(left[..], 0) && buf.copy_from_channel(right[..], 1))
+ assert(!buf.copy_from_channel(right[..], 2) && !buf.copy_from_channel(left[..], 0, 1))
+ crossings = 0
+ for i..4000:
+  if i > 0 && left[i] > 0.0 && left[i-1] <= 0.0: crossings++
+  if i >= 3200: assert(left[i] == 0.0)
+  // Some browsers perturb nonzero samples for fingerprinting protection.
+  if i == 32: assert(0.249 < right[i] < 0.251)
+  else: assert(right[i] == 0.0)
+ assert(crossings == 44)
+ buf.release()
+ assert(!buf.copy_from_channel(left[..]) && !ctx.suspend_at(0.0))
+ ctx.release()
+ assert(ctx.state() == audio.UNAVAILABLE && !ctx.destination().valid())
+ // Each legacy processor callback owns two short-lived buffer handles.
+ ctx = audio.offline(1, 4096, 32000.0)
+ script = ctx.create_script_processor(256, 1, 1)
+ assert(script.buffer_size() == 256 && script.on_audio_process(process))
+ osc = ctx.create_oscillator()
+ assert(osc.connect(script) && script.connect(ctx.destination()) && osc.start())
+ assert(ctx.render(processed))
+
+decoded(b audio.Buffer) uses io state:
+ data f32[4]
+ assert(b.valid() && b.length() == 16 && b.copy_from_channel(data[..]))
+ assert(data[0] == 0.0 && 0.499 < data[1] < 0.501 && -0.501 < data[2] < -0.499 && data[3] == 0.0)
+ b.release()
+ assert(ctx.render(complete) && !ctx.render(complete))
+
+closed(ok bool) uses io state:
+ assert(ok && live.state() == audio.CLOSED)
+ live.release()
+ assert(live.state() == audio.UNAVAILABLE)
+ status = 2
+
+reply(s str) uses io state:
+ assert(s == "echo Ω🦊" && live.request_close(closed))
+
+loaded(ok bool) uses io state alloc:
+ assert(ok)
+ assert(!live.create_worklet("echo", "bad JSON").valid())
+ processor = live.create_worklet("echo", "{\"parameterData\":{\"gain\":0.5}}")
+ assert(processor.valid() && processor.context().id == live.id)
+ use names = processor.parameter_names()
+ assert(names.as_str() == "[\"gain\"]" && processor.parameter("gain").value() == 0.5)
+ assert(processor.parameter("gain").set_value(0.25))
+ assert(!processor.parameter("missing").valid())
+ assert(processor.on_message(reply) && processor.post_message("Ω🦊"))
+
+activate() uses io state alloc:
+ assert(!audio.open_with(audio.Options{latency_seconds= -1.0}).valid())
+ assert(!audio.open_with(audio.Options{latency_seconds=0.1 latency_hint="balanced"}).valid())
+ assert(!audio.open_with(audio.Options{silent=true sink_id="other"}).valid())
+ silent = audio.open_with(audio.Options{silent=true})
+ if silent.valid():
+  use sink = silent.sink_id()
+  assert(sink.as_str() == "none")
+  silent.release()
+ live = audio.open_with(audio.Options{latency_seconds=0.01})
+ assert(live.valid() && live.resume())
+ stream = live.create_media_stream_destination()
+ assert(!stream.attach_stream(web.body()))
+ assert(stream.attach_stream(web.node(web.body(), "audio", "stream")))
+ assert(live.create_media_stream_source(web.by_id("stream")).valid())
+ el = web.node(web.body(), "audio", "element")
+ assert(live.create_media_element_source(el).media_element().id == el.id)
+ assert(live.add_module("echo.js", loaded))
+
+main() uses io alloc state:
+ ctx = audio.offline(2, 4000, 32000.0)
+ if !ctx.valid():
+  web.log("UNAVAILABLE")
+  return
+ assert(!audio.open().valid())
+ assert(!audio.offline(1, 16, 32000.0, -2).valid())
+ assert(ctx.state() == audio.SUSPENDED && !ctx.resume() && !ctx.suspend_at(0.125))
+ osc = ctx.create_oscillator()
+ gain = ctx.create_gain()
+ mix = ctx.create_channel_merger(2)
+ assert(!osc.set_kind("invalid") && osc.set_kind("sine"))
+ assert(!osc.start_slice(0.0, 0.0, 1.0))
+ use kind = osc.kind()
+ assert(kind.as_str() == "sine")
+ f = osc.frequency()
+ assert(f.valid() && osc.frequency().id == f.id && !f.set_automation_rate("invalid"))
+ assert(f.set_value(440.0) && f.value() == 440.0)
+ vol = gain.gain()
+ assert(vol.set_value_at_time(0.0, 0.0))
+ assert(vol.linear_ramp_to_value_at_time(0.05, 0.005))
+ assert(vol.linear_ramp_to_value_at_time(0.0, 0.1))
+ assert(osc.connect(gain) && gain.connect(mix, 0, 0))
+ pcm = ctx.create_buffer(1, 64, 32000.0)
+ impulse f32[64]
+ impulse[32] = 0.25
+ assert(pcm.copy_to_channel(impulse[..]))
+ source = ctx.create_buffer_source()
+ assert(source.set_buffer(pcm) && source.buffer().id == pcm.id)
+ assert(source.connect(mix, 0, 1) && mix.connect(ctx.destination()))
+ other = audio.offline(1, 64, 32000.0)
+ assert(!osc.connect(other.destination()) && !source.set_buffer(other.create_buffer(1, 4, 32000.0)))
+ other.release()
+ analyser = ctx.create_analyser()
+ assert(analyser.set_fft_size(32) && analyser.frequency_bin_count() == 16)
+ bins byte[16]
+ assert(analyser.get_byte_frequency_data(bins[..]))
+ filter = ctx.create_biquad_filter()
+ hz f32[2] = [0.0,16000.0]
+ mag f32[2]
+ phase f32[2]
+ assert(filter.frequency_response(hz[..], mag[..], phase[..]) && mag[0] > mag[1])
+ cutoff = filter.frequency()
+ filter.release()
+ assert(!cutoff.set_value(440.0))
+ assert(osc.start() && !osc.start() && osc.stop(0.1) && source.start())
+ // Sixteen 16-bit mono samples at 32 kHz. Decoding must take a snapshot.
+ wav byte[76] = [82,73,70,70,68,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,0,125,0,0,0,250,0,0,2,0,16,0,100,97,116,97,32,0,0,0,0,0,0,64,0,192,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+ assert(ctx.decode(wav[..], decoded))
+ wav[47] = 0
+ _ = web.button(web.body(), "play", "Start", activate)

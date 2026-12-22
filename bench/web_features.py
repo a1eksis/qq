@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -45,9 +46,16 @@ copy_called() bool uses state: copied_called
 frame(mode word) bool uses io state:
  pixels byte[16] = [255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]
  if mode == 1: return web.gl_blit_rgba(cv, pixels[..12], 3, 1)
+ if mode == 2: return web.gl_blit_rgba(cv, pixels[..11], 3, 1)
+ if mode == 3: return web.gl_blit_rgba(cv, pixels[..], 2, 1)
  web.gl_blit_rgba(cv, pixels[..], 2, 2)
+alpha() bool uses io:
+ e = web.by_id("alpha")
+ px byte[4] = [217,33,0,128]
+ web.gl_init(e, true) && !web.gl_init(e) && web.gl_blit_rgba(e, px[..], 1, 1)
 try_2d() bool uses io state: web.canvas_ctx(cv, 99, 77).valid()
 sound() bool uses io: web.tone(440, 25, 0.2)
+stop() uses io: web.stop_tones()
 lock() bool uses io state: web.pointer_lock(cv)
 locked() bool uses io state: web.pointer_locked(cv)
 unlock() uses io: web.pointer_unlock()
@@ -58,7 +66,9 @@ download() bool uses io:
  data byte[6] = [0,1,2,127,128,255]
  web.download("probe.bin", "application/octet-stream", data[..])
 main() uses io state:
+ assert(!sound())
  cv = web.node(web.body(), "canvas", "probe")
+ _ = web.node(web.body(), "canvas", "alpha")
  web.set_style(cv, "width", "200px")
  web.set_style(cv, "height", "200px")
  web.on_pointer(cv, pointer)
@@ -66,14 +76,20 @@ main() uses io state:
  web.button(web.body(), "pointer-child", "Click", click_probe)
  web.on_motion(cv, motion)
 """
-EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motion_count", "dx", "dy", "copy_ok", "copy_called", "frame", "try_2d", "sound", "lock", "locked", "unlock", "copy", "download"]
+EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motion_count", "dx", "dy",
+           "copy_ok", "copy_called", "frame", "alpha", "try_2d", "sound", "stop", "lock", "locked", "unlock", "copy", "download"]
 
 
 def check_pruning(qq: Path, root: Path, env: dict) -> None:
     hosts = {
         "gpu": ("_ = web.gpu_ready(web.El{})", "SDF_WGSL"),
         "gl": ("px byte[4]; _ = web.gl_blit_rgba(web.El{}, px[..], 1, 1)", "web_gl_blit_rgba("),
+        "init": ("_ = web.gl_init(web.El{})", "web_gl_init("),
+        "release_gl": ("web.gl_release(web.El{})", "web_gl_release("),
+        "stop": ("web.stop_tones()", "web_stop_tones("),
         "audio": ("_ = web.tone(440, 10)", "web_tone("),
+        "webgl": ("_ = webgl.open(web.El{})", "webgl_open("),
+        "webaudio": ("_ = webaudio.open()", "webaudio_open("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
         "lock": ("_ = web.pointer_locked(web.El{})", "web_pointer_locked("),
         "clipboard": ('web.copy_text("x", |ok| {})', "web_copy_text("),
@@ -81,13 +97,42 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
     }
     for feature, (body, marker) in hosts.items():
         source = root / f"{feature}.qq"
-        source.write_text(f"import std/web\nmain() uses io {{ {body} }}\n")
+        source.write_text(f"import std/web\nimport std/webgl\nimport std/webaudio\nmain() uses io {{ {body} }}\n")
         output = root / feature
         subprocess.run([qq, "build", "-t", "web", "--release", "-o", output, source], cwd=ROOT, env=env, check=True, timeout=60)
         runtime = (output / "qq_web.js").read_text()
         for other, (_, token) in hosts.items():
             assert (token in runtime) == (other == feature), (feature, other)
+        assert "const glRelease=" not in runtime and "const auRelease=" not in runtime
+        assert "webgl_create_buffer(" not in runtime and "webaudio_context_render(" not in runtime
     print("each optional browser host emitted only when reached")
+
+
+def check_bindings(qq: Path, root: Path, env: dict) -> None:
+    for api in ("webgl", "webaudio"):
+        declarations = (ROOT / f"std/{api}_abi.qq").read_text() + (ROOT / f"std/{api}.qq").read_text()
+        emitter = (ROOT / f"selfhost/src/wasm_{api}.qq").read_text()
+        imports = re.findall(r'^extern "(\w+)"', declarations, re.M)
+        bound = [f"{api}_{name}" for name in re.findall(r'^  "(\w+)": \(', emitter, re.M)]
+        assert sorted(imports) == sorted(bound) == sorted(set(imports)), api
+    source = root / "lifetime.qq"
+    source.write_text("""import std/webaudio
+mut held str
+remember(s str) uses state: held = s
+main() uses io state:
+ node = webaudio.Node{}
+ _ = node.on_message(remember)
+""")
+    p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode != 0 and "E122" in p.stderr, p.stderr
+    source.write_text("""import std/webgl
+import std/webaudio
+gl() webgl.Buffer: webgl.Buffer{id=7}
+au() webaudio.Context: webaudio.Context{id=3}
+main() {}
+""")
+    p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode != 0 and p.stderr.count("E105") == 2, p.stderr
 
 
 def main() -> None:
@@ -112,15 +157,23 @@ def main() -> None:
                 assert (plain / name).read_bytes() == (checked / name).read_bytes(), name
             runtime = (plain / "qq_web.js").read_text()
             assert "web_gl_blit_rgba(" in runtime and "web_tone(" in runtime and "SDF_WGSL" not in runtime
+            for name in ("graphics", "sound"):
+                probe = ROOT / f"bench/web_{name}.qq"
+                lifecycle = ["--export", "abandon", "--export", "offsets"] if name == "graphics" else []
+                subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "--export", "finished",
+                                *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
+                result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
+                assert result.strip() == b"UNAVAILABLE", result
             subprocess.run(["node", str(ROOT / "bench/web_features.cjs"), str(plain), args.playwright_module, args.browser], check=True, timeout=120)
             print("release" if release else "dev", "browser host lifecycle passed")
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)
         runtime = (lean / "qq_web.js").read_text()
-        for name in ("web_gl_blit_rgba(", "web_tone(", "web_copy_text(", "web_download(", "web_pointer_lock(", "const onPointer=", "SDF_WGSL"):
+        for name in ("web_gl_blit_rgba(", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const onPointer=", "SDF_WGSL"):
             assert name not in runtime, name
         print("unused optional browser hosts omitted")
         check_pruning(qq, td, env)
+        check_bindings(qq, td, env)
 
 
 if __name__ == "__main__":

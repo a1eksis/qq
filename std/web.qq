@@ -1,4 +1,5 @@
 /// Browser DOM, Canvas2D, WebGL2, WebGPU, Web Audio and user-gesture actions for `-t web`.
+/// Use std/webgl for programmable drawing and std/webaudio for graphs and offline rendering.
 
 import std/gfx
 import std/math
@@ -124,8 +125,11 @@ extern "web_blit_rgba" _web_blit_rgba(ctx, ptr, len, w, h word) uses io
 extern "web_gpu_init" _web_gpu_init(id, w, h word) word uses io
 extern "web_gpu_ready" _web_gpu_ready(id word) word uses io
 extern "web_gpu_present" _web_gpu_present(id, ptr, count, w, h, clear_rgba word) word uses io
+extern "web_gl_init" _web_gl_init(id word, transparent bool) word uses io
+extern "web_gl_release" _web_gl_release(id word) uses io
 extern "web_gl_blit_rgba" _web_gl_blit_rgba(id, ptr, len, w, h word) word uses io
 extern "web_tone" _web_tone(hz, ms, volume f64) word uses io
+extern "web_stop_tones" _web_stop_tones() uses io
 extern "web_pointer_lock" _web_pointer_lock(id word) word uses io
 extern "web_pointer_locked" _web_pointer_locked(id word) word uses io
 extern "web_pointer_unlock" _web_pointer_unlock() uses io
@@ -269,7 +273,16 @@ blit(c Ctx2d, fb *gfx.Framebuffer) uses io:
  if fb.w <= 0xffff_ffff && fb.h <= 0xffff_ffff:
   blit_rgba(c, fb.as_bytes(), fb.w as word, fb.h as word)
 
-/// Presents RGBA8 pixels through WebGL2 on a dedicated canvas. Returns false when unavailable.
+/// Prepares a dedicated WebGL2 canvas. Call before the first blit to preserve alpha.
+/// The first successful context acquisition fixes the alpha mode. The default is opaque.
+gl_init(e El, transparent bool = false) bool uses io:
+ if !e.valid(): return false
+ trust { _web_gl_init(e.id, transparent) != 0 }
+
+/// Free the blitter's GPU objects. The canvas retains its original WebGL context attributes.
+gl_release(e El) uses io: trust { _web_gl_release(e.id) }
+
+/// Presents top-down RGBA8 pixels through WebGL2 on a dedicated canvas. Returns false when unavailable.
 /// True means the upload and draw were submitted. GPU completion is asynchronous.
 gl_blit_rgba(e El, px []byte, w, h word) bool uses io:
  pixels = (w as uint) * (h as uint)
@@ -282,9 +295,13 @@ gl_blit(e El, fb *gfx.Framebuffer) bool uses io:
  gl_blit_rgba(e, fb.as_bytes(), fb.w as word, fb.h as word)
 
 /// Plays a sine tone from a user gesture. Volume is clamped to `0..1`.
-/// A suspended audio context starts resuming and returns false. Call again after it resumes.
+/// The first gesture may only start audio. Call again once running. Missed tones never replay.
+/// Returns false for unavailable audio, frequencies at or above half the sample rate or eight active tones.
 tone(hz, ms f64, volume f64 = 0.15) bool uses io:
  trust { _web_tone(hz, ms, volume) != 0 }
+
+/// Stop the shared tone context. A new gesture is required to start it again.
+stop_tones() uses io: trust { _web_stop_tones() }
 
 /// Requests pointer lock from a user gesture. True means the request was sent.
 pointer_lock(e El) bool uses io:

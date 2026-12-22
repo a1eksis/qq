@@ -411,6 +411,7 @@ impl Checker<'_> {
             self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{cn}' inside closure"));
             return;
         }
+        if self.check_opt_try_place(arena, target, sum, sc, true) { return; }
         if self.reject_indexed_close(arena, call_id, target, span, sum, sc, st, kind) { return; }
         let key = call_id.0 | (1 << 30);
         if let Some((vid, path)) = self.extract_var_path(arena, target, sc) {

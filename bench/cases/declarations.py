@@ -295,12 +295,37 @@ h(x **E) uint: match x { E.Red: 1, _: 2 }
 """, min_count=8, selfhost_strict=True,
     ),
     Case(
+        "enum_bare_call", "cap", "check", "err:E108",
+        """enum E: Empty, Pair(uint,uint)
+enum Box<T>: End, Item(T)
+f() E: Pair(1,2)
+g() ?E: Empty()
+h() Box<uint>: Item(7)
+""", min_count=3, must_contain=("undefined function 'Pair'", "undefined function 'Empty'", "undefined function 'Item'"),
+        selfhost_strict=True,
+    ),
+    Case(
         "w105_match_arity", "cap", "check", "err:E111",
         """enum E: Pair(a,b uint), End
 a(x E) uint: match x { .Pair(a): a, _: 0 }
 b(x E) uint: match x { E.Pair(a,b,c): c, _: 0 }
 c(x E) uint: match x { End(_): 1, _: 0 }
 """, min_count=3, selfhost_strict=True,
+    ),
+    Case(
+        "enum_payload_value_arity", "cap", "check", "err:E111",
+        """import helper as h
+enum E: Empty, Ref(*uint), Pair(uint,uint)
+enum Box<T>: End, Item(T)
+a() E: Ref
+b() E: .Pair
+c() ?E: E.Ref
+d() Box<uint>: Box<uint>.Item
+e() h.Event: h.Event.Data
+""", extra_files=(("helper.qq", "enum Event: Empty, Data(str)\n"),),
+        min_count=5, must_contain=("variant 'Ref' expects 1 argument(s)", "variant 'Pair' expects 2 argument(s)",
+                                   "variant 'Item' expects 1 argument(s)", "variant 'Data' expects 1 argument(s)"),
+        selfhost_strict=True,
     ),
     Case(
         "w105_match_exhaustive", "cap", "check", "pass",
@@ -324,9 +349,9 @@ partial(x E) uint: match x { E.Green: 2 }
 named(x E) bool: match x { ALT: true, _: false }
 qualified(x E) bool: match x { h.Red: true, _: false }
 main():
- p=Pair.Two(12,30)
+ p Pair=.Two(12,30)
  assert(sum(&p)==42 && value(Option<uint>.Some(7))==7)
- assert(partial(E.Red)==0 && partial(E.Green)==2)
+ assert(partial(Red)==0 && partial(.Green)==2)
  assert(named(E.Green) && !named(E.Red))
  assert(qualified(E.Green) && !qualified(E.Red))
 """, extra_files=(("helper.qq", "Red=1\n"),),

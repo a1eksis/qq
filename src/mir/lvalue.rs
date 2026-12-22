@@ -39,6 +39,7 @@ impl Lowerer<'_> {
             }
         }
         match c.program.arena.get_expr(id).0 {
+            Expr::Cast { inner, .. } if c.ty_of(id) == c.ty_of(*inner) => self.lower_lvalue(*inner),
             Expr::Deref(inner) => self.lower_scalar_ok(*inner).unwrap_or_else(|| self.const_u64(0)),
             Expr::Index { base, idx, .. } => {
                 let bt = c.ty_of(*base);

@@ -141,6 +141,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if !esc && (ctx.exprs[eb].kind == EK_ARRAY || safety_projection.temp_array_slice(sm, eb)) && sm.is_slice_like(sm.unwrap_opts(t)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
  elif k == EK_TRY:
+  if dest in drop_live.DEST_READ,drop_live.DEST_PLACE: _ = check_opt_try_place(sc, id, false)
   esc = safety_expr(sc, ea, st, drop_live.dest_nested(dest))
   if drop_live.try_can_exit(sm, id, ea): drop_live.on_try_exit(sc, st)
  elif k == EK_DEREF:
@@ -214,6 +215,19 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  if discard: drop_live.invalidate_temp(sc,st,id)
  if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id))): _dangling(sc,id)
  esc
+
+check_opt_try_place(sc *SCtx, id uint, walk bool) bool uses alloc mem io:
+ cur = id
+ while cur != NO:
+  ex = sc.sm.ctx.exprs[cur]
+  if ex.kind == EK_TRY && sc.sm.einfo[cur].rk == RK_OPT_TRY && sc.sum.is_move_expr(sc.sm, cur) && !drop_projection.computed_owner(sc.sm, ex.a):
+   emit_e123(sc, cur, ex.file, ex.line, ex.col, "cannot unwrap owning optional place without moving it (bind with 'if x = o' or 'x = o?')")
+   return true
+  if !walk: return false
+  if ex.kind in EK_FIELD, EK_INDEX, EK_ADDROF, EK_DEREF: cur = ex.a
+  elif ex.kind == EK_CAST: cur = ex.b
+  else: return false
+ false
 
 _dangling(sc *SCtx,id uint) uses alloc mem io:
  e=sc.sm.ctx.exprs[id]

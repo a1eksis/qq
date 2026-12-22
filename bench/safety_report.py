@@ -160,6 +160,9 @@ test "private": trust {_=unused()}
     assert d["ok"] and d["unsafe_blocks"] > 0 and d["root_unsafe_blocks"] == 0, d
     assert d["reachable_trust_count"] == 0 and d["reachable_extern_count"] == 0, d
     assert d["reachable_trust_sites"] == [] and d["reachable_externs"] == [], d
+    # Slot initialization and overwrite are checked even when the inner type has a destructor.
+    d = report('import std/mem\nstruct H: x uint\nH.close(): x=0\nmain():\n u=mem.uninit<H>()\n u.write(H{1})\n u.write(H{2})\n')
+    assert d["reachable_trust_count"] == 0, d
     # Transitive reachability: std/vec lists ONLY reachable trust/mem functions, excluding dead std/vec functions.
     d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d

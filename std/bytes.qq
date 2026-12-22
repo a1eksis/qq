@@ -135,12 +135,20 @@ writer() Writer: Writer{buf=str.buf_new()}
 writer_with_cap(cap uint) Writer uses alloc: Writer{buf=str.buf_with_cap(cap)}
 /// Appends one byte.
 Writer.u8(v byte) uses alloc: buf.push_byte(v)
+Writer._fixed_le(v,n uint) uses alloc:
+ assert(n==2||n==4||n==8)
+ o=buf.len; if buf.cap-o<n: buf.reserve(n)
+ trust:
+  if n==2: w_u16_le(buf.ptr,o,v)
+  elif n==4: w_u32_le(buf.ptr,o,v)
+  else: w_u64_le(buf.ptr,o,v)
+  buf.len=o+n
 /// Appends the low 16 bits of `v` in little-endian order.
-Writer.u16_le(v uint) uses alloc { t byte[2]=[v as byte,(v>>8) as byte]; buf.push(t) }
+Writer.u16_le(v uint) uses alloc: _fixed_le(v,2)
 /// Appends the low 32 bits of `v` in little-endian order.
-Writer.u32_le(v uint) uses alloc { t byte[4]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte]; buf.push(t) }
+Writer.u32_le(v uint) uses alloc: _fixed_le(v,4)
 /// Appends `v` in little-endian order.
-Writer.u64_le(v uint) uses alloc { t byte[8]=[v as byte,(v>>8) as byte,(v>>16) as byte,(v>>24) as byte,(v>>32) as byte,(v>>40) as byte,(v>>48) as byte,(v>>56) as byte]; buf.push(t) }
+Writer.u64_le(v uint) uses alloc: _fixed_le(v,8)
 /// Appends the low 16 bits of `v` in big-endian order.
 Writer.u16_be(v uint) uses alloc: u16_le(((v&0xff)<<8)|((v>>8)&0xff))
 /// Appends the low 32 bits of `v` in big-endian order.
@@ -201,7 +209,7 @@ copy_slice(dst bytes,src const []byte) uint:
  trust:
   du=dst.ptr as uint; su=src.ptr as uint
   if du==su: return n
-  if n<=64&&(du<su||du-su>=n) { dp=dst.ptr; sp=src.ptr; for i..n: dp[i]=sp[i] }
+  if n<=16&&(du<su||du-su>=n) { dp=dst.ptr; sp=src.ptr; for i..n: dp[i]=sp[i] }
   else: memcpy(dst.ptr,src.ptr,n)
  n
 

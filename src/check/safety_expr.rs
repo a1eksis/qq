@@ -116,13 +116,13 @@ impl Checker<'_> {
             }
             Expr::ChainedCmp { vals, .. } => { self.lazy_operands(arena, vals, 2, sum, sc, st, Dest::Read); false }
             Expr::Cast { inner, .. } => {
-                let t = self.expr_ty[id.0 as usize];
-                let from = self.expr_ty[inner.0 as usize];
+                let (t, from) = (self.expr_ty[id.0 as usize], self.expr_ty[inner.0 as usize]);
                 let next = if t == from || (t != NO_TY && self.types.unwrap_opt(t) == Some(from)) { dest.nested() } else { dest.value() };
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, next);
                 ie || ((matches!(arena.get_expr(*inner).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, *inner, sc)) && t != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(t)))
             }
             Expr::Try(inner) => {
+                if matches!(dest, Dest::Read | Dest::Place) { self.check_opt_try_place(arena, id, sum, sc, false); }
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, dest.nested());
                 if self.try_can_exit(id, *inner) { self.check_exit(arena, sum, sc, st); }
                 ie

@@ -17,7 +17,7 @@ emit_store_val(g *WGen, eid, ty uint) uses alloc mem:
   if ei.ty != ty && g.sm.tys[ei.ty].kind == tys.K_INT { emit_val(g, eid, NO); return }
  emit_coerce(g, eid, ty, NO)
 
-is_addr(g *WGen, eid uint) bool { k = g.sm.ctx.exprs[eid].kind; ei = g.sm.einfo[eid]; ei.rk != tys.RK_CONST_STR && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !g.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
+is_addr(g *WGen, eid uint) bool { ex = g.sm.ctx.exprs[eid]; k = ex.kind; ei = g.sm.einfo[eid]; if k == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty { return is_addr(g, ex.b) }; ei.rk != tys.RK_CONST_STR && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF) }
 
 emit_val_i32_off(g *WGen, eid uint) uint uses alloc mem:
  if is_addr(g, eid) && !is_scalar(g.sm, g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0 && !drop_plan.has_temp(g.sm, eid): return emit_addr_i32_off(g, eid)
@@ -50,12 +50,14 @@ emit_ptr_i32(g *WGen, eid uint) uses alloc mem:
 emit_addr_i32(g *WGen, eid uint) uses alloc mem { off = emit_addr_i32_off(g, eid); if off != 0 { i32c_u(&g.b, off); wasm_enc.op(&g.b, I32_ADD) } }
 emit_addr(g *WGen, eid uint) uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
+ if ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty { emit_addr(g, ex.b); return }
  if ei.rk == tys.RK_SELF_FIELD { wasm_reg.ld_self(g); fo = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].off; if fo != 0 { i64c(&g.b, fo); wasm_enc.op(&g.b, I64_ADD) }; return }
  if ex.kind == EK_FIELD && ei.rk == tys.RK_FIELD && ei.r3 != 0 { emit_val(g, ex.a, NO); fo = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].off; if fo != 0 { i64c(&g.b, fo); wasm_enc.op(&g.b, I64_ADD) }; return }
  emit_addr_i32(g, eid); emit_zext32(g)
 
 emit_addr_i32_off(g *WGen, eid uint) uint uses alloc mem:
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
+ if ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty: return emit_addr_i32_off(g, ex.b)
  if ei.rk == tys.RK_LOCAL { lget(&g.b, g.fp_loc); return g.loc_off[ei.r1] }
  if ei.rk == tys.RK_CAPTURE && ei.r2 == 0 { wasm_reg.ld_loc(g, 0, tys.T_U64); emit_wrap(g); mem_op(&g.b, I32_LD, 0, ei.r1 * 8); return 0 }
  if ei.rk == tys.RK_SELF { lget(&g.b, g.fp_loc); return g.self_off }

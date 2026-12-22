@@ -406,6 +406,16 @@ def expected_pair(events):
     return None
 
 
+def strict_check(qq, directory, name, source, output, trap):
+    src = directory / (name + ".qq")
+    src.write_text(source, encoding="utf-8")
+    cmd = [str(qq), "run", "-t", "interp", "--strict-borrows", "--interleave=4", str(src)]
+    rc, out, err = tb._subproc(cmd, timeout=30)
+    if out.splitlines() != output or rc != int(trap is not None) or tb.parse_trap_code(err) != trap:
+        return f"expected {output} trap={trap}, got rc={rc} {(out + err).strip()[:400]}"
+    return ""
+
+
 def main():
     from cases import ownership_map_uninit, ownership_slots, ownership_steps, parallel
     import ownership_replacement
@@ -452,18 +462,20 @@ def main():
             suite_inputs.append((suite, src, rows))
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            sched_fut = pool.submit(ownership_map_uninit.strict_schedule, qq_bin)
+            strict = [(case[0], pool.submit(strict_check, qq_bin, Path(tmp), *case))
+                      for case in ownership_map_uninit.strict_cases()]
             task_futs = [
                 (suite, name, rows, pool.submit(run, qq_bin, qqc_bin, targets[name], src))
                 for suite, src, rows in suite_inputs
                 for name in names
             ]
-            schedule_error = sched_fut.result()
-            if schedule_error:
-                failures += 1
-                print(f"FAIL map-uninit strict-schedule {schedule_error}", file=sys.stderr)
-            else:
-                print("PASS map-uninit strict-schedule (OneShot DPOR)")
+            for name, fut in strict:
+                error = fut.result()
+                if error:
+                    failures += 1
+                    print(f"FAIL map-uninit {name} {error}", file=sys.stderr)
+                else:
+                    print(f"PASS map-uninit {name} (strict interpreter)")
             for suite, name, rows, fut in task_futs:
                 error = compare(fut.result(), rows)
                 if error:

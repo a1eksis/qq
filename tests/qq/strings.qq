@@ -53,6 +53,45 @@ test "split boundaries and advancing while bindings":
   nonempty+=off
  assert(i==s.len&&hits==4&&nonempty==9)
 
+test "byte comparisons, trimming and borrowed substrings":
+ assert(cmp("abcdefgh","abcdefgh")==0 && cmp("abcdefgh","abcdefghi")==-1)
+ assert(cmp("a\x80bbbbbb","a\x7fzzzzzz")==1)
+ assert(trim_left("  hi \n")=="hi \n"&&trim_right("  hi \n")=="  hi"&&trim("  hi \n")=="hi")
+ assert(strip_prefix("pre_x","pre_")=="x"&&strip_prefix("x","pre_")=="x")
+ assert(strip_suffix("x.qq",".qq")=="x"&&strip_suffix("x",".qq")=="x")
+
+test "join and replace preserve empty fields":
+ fields=split_byte("a,,b,",',')
+ line=join(fields.as_slice(),"-")
+ line.push_line("end")
+ assert(line.as_str()=="a--b-end\n")
+ wide=replace_all(line.as_str(),"-","==")
+ same=replace_all(line.as_str(),"","x")
+ assert(wide.as_str()=="a====b==end\n" && same.as_str()==line.as_str())
+
+test "split cursor skips and parses fields without allocation":
+ fields=split("head|12|bad|18446744073709551615", "|")
+ assert(fields.nth(0)=="head")
+ assert(fields.next_u64()?==12)
+ _=fields.next_u64() !badint: assert(true)
+ assert(fields.next_u64()?==0xffff_ffff_ffff_ffff)
+ assert(fields.nth(1)==none)
+ assert(fields.next()==none)
+ empty=split("", "|")
+ assert(empty.nth(0)=="")
+ assert(empty.next()==none)
+ for _..2:
+  _=empty.next_u64() !badint: continue
+  trap()
+ whole=split("abc", "")
+ assert(whole.nth(0)=="abc" && whole.next()==none)
+ multi=split("a::b::::", "::")
+ assert(multi.nth(1)=="b" && multi.nth(1)=="" && multi.next()==none)
+ invalid=split("9|oops|18446744073709551616", "|")
+ assert(invalid.next_u64()?==9)
+ _=invalid.next_u64() !badint: assert(true)
+ _=invalid.next_u64() !badint: assert(true)
+
 test "decimal parsing, separators and exact limits":
  assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234&&parse_u64("123456789")?==123456789)
  assert(parse_u64("123456789012345")?==123456789012345&&parse_u64("_4_2_")?==42)

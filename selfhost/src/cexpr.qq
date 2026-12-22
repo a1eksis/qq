@@ -33,7 +33,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    return ty
  as_cal = (mode & 1) != 0; allow_err = (mode & 6) != 0
  ex = ctx.exprs[id]; ty = T_ERR
- if k == EK_DOTIDENT: ty = _check_dot_ident(fc, id, ex, ein)
+ if k == EK_DOTIDENT: ty = _check_dot_ident(fc, id, ex, ein, as_cal)
  elif k == EK_IDENT: ty = _check_ident(fc, id, ex, ein, mode)
  elif k == EK_UNARY:
   before = ctx.errs
@@ -240,9 +240,9 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  if itmi != NO:
   mv2 = check_mod_val(fc, id, itmi, ex.s, ein, mode, ex.file, ex.line, ex.col)
   if mv2 != NO: return mv2
- if ein != NO && fc.sm.tys[ein].kind == K_ENUM:
+ if !as_cal && ein != NO && fc.sm.tys[ein].kind == K_ENUM:
   eid = fc.sm.tys[ein].a; vi = fc.sm.var_idx(eid, ex.s)
-  if vi != NO { fc.sm.einfo[id].rk = RK_ENUM_VAL; fc.sm.einfo[id].r1 = eid; fc.sm.einfo[id].r2 = vi; return ein }
+  if vi != NO: return _variant(fc,id,eid,vi,as_cal)
  if as_cal:
   bid = builtin_id(ex.s)
   if bid != 0 { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = bid; return T_U64 }
@@ -251,27 +251,34 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  if fc.report && !(fc.sm.ctx.editor_single_file && ex.s=="std/str"): suggest.name(fc,ex,NO,as_cal)
  T_ERR
 
-_variant(sm *Sema,id,eid,vi uint) uint:
+_variant(fc *FnCtx,id,eid,vi uint,as_cal bool) uint:
+ sm=fc.sm
+ if fc.report && !as_cal:
+  v=sm.evars[sm.enums[eid].v_s+vi]
+  if v.f_n!=0:
+   ex=sm.ctx.exprs[id]
+   msg=f"variant '{v.name}' expects {v.f_n} argument(s)"
+   err_code(sm.ctx,"E111",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
  sm.einfo[id].rk=RK_ENUM_VAL
  sm.einfo[id].r1=eid; sm.einfo[id].r2=vi
  sm.mk_enum(eid)
 
-_check_dot_ident(fc *FnCtx, id uint, ex Expr, ein uint) uint:
+_check_dot_ident(fc *FnCtx, id uint, ex Expr, ein uint, as_cal bool) uint:
  sm=fc.sm
  expected=if ein!=NO&&sm.tys[ein].kind==K_ENUM: sm.tys[ein].a else: NO
  if expected!=NO:
   vi=sm.var_idx(expected,ex.s)
-  if vi!=NO: return _variant(sm,id,expected,vi)
+  if vi!=NO: return _variant(fc,id,expected,vi,as_cal)
  for eid..sm.enums.len:
   if sm.enums[eid].module!=fc.module: continue
   vi=sm.var_idx(eid,ex.s)
-  if vi!=NO: return _variant(sm,id,eid,vi)
+  if vi!=NO: return _variant(fc,id,eid,vi,as_cal)
  if fc.report: suggest.variant(fc,ex,expected)
  T_ERR
 
-_named_variant(fc *FnCtx,id uint,ex Expr,eid uint) uint:
+_named_variant(fc *FnCtx,id uint,ex Expr,eid uint,as_cal bool) uint:
  vi=fc.sm.var_idx(eid,ex.s)
- if vi!=NO: return _variant(fc.sm,id,eid,vi)
+ if vi!=NO: return _variant(fc,id,eid,vi,as_cal)
  if fc.report: suggest.variant(fc,ex,eid)
  T_ERR
 
@@ -314,7 +321,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  if be.kind == EK_IDENT:
   if be.s.len > 5 && be.s[0] == '_':
    ty = reflect.parse_rf_ty(be.s, 'v')
-   if ty < fc.sm.tys.len && fc.sm.tys[ty].kind == K_ENUM: return _named_variant(fc,id,ex,fc.sm.tys[ty].a)
+   if ty < fc.sm.tys.len && fc.sm.tys[ty].kind == K_ENUM: return _named_variant(fc,id,ex,fc.sm.tys[ty].a,as_cal)
   loc = fc.lookup(be.s)
   if loc != NO && (fc.module >= fc.sm.mod_has_enum.len || fc.sm.mod_has_enum[fc.module] == 0):
    sv = fc.scopes[loc]; fc.sm.einfo[ex.a].fallible = false; fc.sm.einfo[ex.a].err_n = 0; fc.sm.einfo[ex.a].is_const_arr = false
@@ -326,18 +333,18 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
    if enid==NO:
     etmi=imports.resolve_imported(fc.sm,fc.module,be.s,imports.PK_ENUM,be.file,be.line,be.col,false)
     if etmi<imports.IMP_AMBIG: enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,etmi,be.s,&fc.sm.ctx.sp)) ?? NO
-   if enid!=NO&&!shadows_type(fc,be.s): return _named_variant(fc,id,ex,enid)
+   if enid!=NO&&!shadows_type(fc,be.s): return _named_variant(fc,id,ex,enid,as_cal)
   elif fc.sm.enum_map.len>0&&be.kind==EK_FIELD:
    tmi=as_mod_prefix(fc,be.a)
    if tmi!=NO:
     kb byte[128]
     if enid=fc.sm.enum_map.get(pool.key_mi_buf(kb,tmi,be.s,&fc.sm.ctx.sp)):
      if imports.hidden(fc.sm.ctx,fc.module,tmi,be.s) { mono.check_priv(fc.sm,fc.module,tmi,be.s,be.file,be.line,be.col,fc.report); return T_ERR }
-     return _named_variant(fc,id,ex,enid)
+     return _named_variant(fc,id,ex,enid,as_cal)
   elif fc.sm.genum_map.len > 0 && be.kind == EK_GENERIC_REF:
    geid=infer.explicit_enum(fc,be)
    if geid==imports.IMP_AMBIG: return T_ERR
-   if geid!=NO: return _named_variant(fc,id,ex,geid)
+   if geid!=NO: return _named_variant(fc,id,ex,geid,as_cal)
   tmi = as_mod_prefix(fc, ex.a)
   if tmi != NO:
    mv = check_mod_val(fc, id, tmi, ex.s, ein, mode, ex.file, ex.line, ex.col)

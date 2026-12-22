@@ -7,11 +7,6 @@ iteration order. ``Uninit.write`` deliberately does not close an old value.
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
 _COMMON = """import std/map
 import std/mem
 mut closed=0
@@ -47,6 +42,7 @@ map_fail(ok bool)!stop uses alloc state:
 
 _UNINIT = """slots(ok bool) uses alloc mem state:
  arr mem.Uninit<Probe>[3]
+ arr[0].write(Probe{4})
  arr[0].write(Probe{1})
  if ok: arr[1].write(Probe{2})
  x=trust { arr[0].take() }
@@ -109,23 +105,54 @@ main() uses alloc sync io panic:
 """
 
 
-def strict_schedule(qq: Path) -> str:
-    """Run a tiny OneShot transfer through DPOR and Tree-Borrows checks."""
-    with tempfile.TemporaryDirectory(prefix="qq_ownership_schedule_") as tmp:
-        src = Path(tmp) / "schedule.qq"
-        src.write_text(_SCHEDULE, encoding="utf-8")
-        env = os.environ.copy()
-        env["QQ_STD"] = "std"
-        proc = subprocess.run(
-            [str(qq), "run", "-t", "interp", "--strict-borrows", "--interleave=4", str(src)],
-            cwd=qq.parent.parent,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    if proc.returncode != 0:
-        return f"rc={proc.returncode}: {(proc.stdout + proc.stderr).strip()[:400]}"
-    if proc.stdout.splitlines() != ["9"]:
-        return f"expected ['9'], got {proc.stdout.splitlines()}"
-    return ""
+def strict_cases():
+    """Selfhost interpreter checks for OneShot scheduling and initialization bits."""
+    yield "oneshot", _SCHEDULE, ["9"], None
+    yield "default-payload", """import std/mem
+enum Entry: Live(byte,mem.Uninit<uint>), Empty
+struct Row: count uint, data Entry[2]
+mut row Row
+main() uses mem state:
+ match row.data[1] { .Live(b,slot): slot.drop_in_place(), .Empty: return }
+""", [], 0x28
+    # Check an empty inner slot only after moving its initialized outer record.
+    yield "omitted-field", """import std/mem
+enum Entry: Live(mem.Uninit<uint>), Empty
+struct Row: count uint, data Entry
+main() uses mem io:
+ u=mem.init(Row{count=3})
+ row=u.take()
+ print_u(row.count)
+ match row.data { .Live(slot): _=slot.take(), .Empty: return }
+""", ["3"], 0x28
+    yield "unmatched", """import std/mem
+enum Key: Present, Absent
+get(k Key) mem.Uninit<uint>: match k { .Present: mem.init(9 as uint) }
+main() uses mem io:
+ a=get(Key.Present)
+ print_u(a.take())
+ b=get(Key.Absent)
+ print_u(b.take())
+""", ["9"], 0x28
+    depth = 40
+    wrappers = "".join(f"struct L{i}: x L{i-1}\n" for i in range(1, depth + 1))
+    for name, leaf, body in (
+        ("nested-slot", "mem.Uninit<uint>", f"s L{depth}\n _=s{'.x'*depth}.x.take()"),
+        ("nested-value", "uint", f"s=mem.uninit<L{depth}>()\n s.drop_in_place()"),
+    ):
+        yield name, f"import std/mem\nstruct L0: x {leaf}\n{wrappers}main() uses mem:\n {body}\n", [], 0x28
+    # Padding, an inactive payload and an empty inner slot may all be unwritten.
+    for tag, output, trap in ((0, ["7"], None), (1, [], 0x28)):
+        yield f"partial-{tag}", f"""import std/mem
+struct Row: tag byte, value uint, slot mem.Uninit<uint>, extra ?uint
+main() uses mem io:
+ u=mem.uninit<Row>()
+ p=u.as_ptr()
+ p.tag=1
+ p.value=7
+ q=(&p.extra) as *byte
+ q[uint.size]={tag}
+ row=u.take()
+ row.slot.write(row.value)
+ print_u(row.slot.take())
+""", output, trap

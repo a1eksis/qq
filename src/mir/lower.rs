@@ -457,17 +457,23 @@ fn collect_if_addr(c: &Checked, cond: ExprId, then_body: &[StmtId], elifs: &[(Op
     collect_addr_taken(c, else_body, out);
 }
 
+fn mark_place_addr(c: &Checked, mut id: ExprId, out: &mut HashSet<String>) {
+    let arena = &c.program.arena;
+    while let Expr::Cast { inner, .. } = arena.get_expr(id).0 && c.ty_of(id) == c.ty_of(*inner) { id = *inner; }
+    if let (Expr::Ident(n), _) = arena.get_expr(id) { out.insert(n.clone()); }
+}
+
 fn collect_expr_addr(c: &Checked, id: ExprId, out: &mut HashSet<String>) {
     let arena = &c.program.arena;
     match arena.get_expr(id).0 {
-        Expr::AddrOf(inner) => { if let (Expr::Ident(n), _) = arena.get_expr(*inner) { out.insert(n.clone()); } collect_expr_addr(c, *inner, out); }
+        Expr::AddrOf(inner) => { mark_place_addr(c, *inner, out); collect_expr_addr(c, *inner, out); }
         Expr::Unary { inner, .. } | Expr::Cast { inner, .. } | Expr::Try(inner) | Expr::Deref(inner) | Expr::Field { base: inner, .. } => collect_expr_addr(c, *inner, out),
         Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } | Expr::Index { base: lhs, idx: rhs, .. } => { collect_expr_addr(c, *lhs, out); collect_expr_addr(c, *rhs, out); }
-        Expr::FStr(ps) => for p in ps { if let crate::ast::FPart::Expr(e, _) = p { if let Expr::Ident(n) = arena.get_expr(*e).0 { out.insert(n.clone()); } collect_expr_addr(c, *e, out); } },
+        Expr::FStr(ps) => for p in ps { if let crate::ast::FPart::Expr(e, _) = p { mark_place_addr(c, *e, out); collect_expr_addr(c, *e, out); } },
         Expr::ChainedCmp { vals, .. } | Expr::ArrayLit(vals) => vals.iter().for_each(|&v| collect_expr_addr(c, v, out)),
         Expr::InList { val, items } => { collect_expr_addr(c, *val, out); items.iter().for_each(|&it| collect_expr_addr(c, it, out)); }
         Expr::Call { callee, args, .. } => {
-            if let Expr::Field { base, .. } = arena.get_expr(*callee).0 && let Expr::Ident(n) = arena.get_expr(*base).0 { out.insert(n.clone()); }
+            if let Expr::Field { base, .. } = arena.get_expr(*callee).0 { mark_place_addr(c, *base, out); }
             collect_expr_addr(c, *callee, out); args.iter().for_each(|a| collect_expr_addr(c, a.value, out));
         }
         Expr::Slice { base, start, end } => {

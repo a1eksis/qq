@@ -1,6 +1,6 @@
 /// Miri-grade dynamic memory, initialization shadow, provenance, quarantine, and sync checker for `interp`.
 
-import ast.*; import interp_rt.*; import tys.*
+import ast.*; import interp_rt.*; import tys.*; import std/bytes
 
 _find_chunk_le(vm *Vm, addr uint) uint:
  n = vm.chunks.len
@@ -244,66 +244,74 @@ vm_realloc(vm *Vm, p, sz uint, rprov uint = 0) uint uses alloc mem:
  vm.last_prov = np_prov
  np
 
-has_uninit_ty(sm *Sema, ty uint, d uint = 0) bool:
- if ty == NO || ty >= sm.tys.len || d > 16: return false
- t = sm.tys[ty]; k = t.kind
- if k == K_STRUCT:
-  if safety_flags.is_uninit_struct(sm, t.a): return true
-  si = sm.structs[t.a]
-  for i..si.f_n { if has_uninit_ty(sm, sm.sfields[si.f_s + i].ty, d + 1): return true }
-  return false
- if k == K_ARRAY && t.b > 0: return has_uninit_ty(sm, t.a, d + 1)
- false
+// Default values contain empty slots. Taking or dropping a value requires
+// initialized fields, but never padding or the contents of a nested slot.
+pkg struct InitPart: addr, ty, index, mark uint
 
-poison_uninit(vm *Vm, addr, len uint) uses alloc mem:
- if len == 0: return
- p = mem_r(vm, addr, len)
+_poison(vm *Vm, addr, n uint, p *byte) uses alloc mem:
  if vm.flow != FL_NONE: return
- mark_init(vm, addr, len, false)
- _fill_poison(p, len)
- if vm.borrows != 0: interp_borrows.shadow_clear(vm, addr, len)
+ mark_init(vm, addr, n, false)
+ _fill_poison(p, n)
+ if vm.borrows != 0: interp_borrows.shadow_clear(vm, addr, n)
 
-poison_uninit_ty(vm *Vm, addr, ty uint, d uint = 0) uses alloc mem:
- if ty == NO || ty >= vm.sm.tys.len || d > 16 || vm.flow != FL_NONE: return
- sm = vm.sm; t = sm.tys[ty]; k = t.kind
- if k == K_STRUCT:
-  if safety_flags.is_uninit_struct(sm, t.a) { poison_uninit(vm, addr, sm.ty_size(ty)); return }
-  si = sm.structs[t.a]
-  for i..si.f_n { sf = sm.sfields[si.f_s + i]; poison_uninit_ty(vm, addr + sf.off, sf.ty, d + 1) }
- elif k == K_ARRAY && t.b > 0:
-  esz = sm.ty_size(t.a)
-  if esz > 0: for i..t.b { poison_uninit_ty(vm, addr + i * esz, t.a, d + 1) }
-
-check_init_ty(vm *Vm, addr, ty uint, d uint = 0) uses mem:
- if ty == NO || ty >= vm.sm.tys.len || d > 32 || vm.flow != FL_NONE: return
- sm = vm.sm; sz = sm.ty_size(ty)
- if sz == 0: return
- _ = mem_r(vm, addr, sz)
- if vm.flow != FL_NONE: return
- t = sm.tys[ty]; k = t.kind
- if k == K_STRUCT:
-  if safety_flags.is_uninit_struct(sm, t.a): return
-  si = sm.structs[t.a]
-  for i..si.f_n { sf = sm.sfields[si.f_s + i]; check_init_ty(vm, addr + sf.off, sf.ty, d + 1); if vm.flow != FL_NONE: return }
-  return
- if k == K_ARRAY:
-  esz = sm.ty_size(t.a)
-  if esz > 0: for i..t.b { check_init_ty(vm, addr + i * esz, t.a, d + 1); if vm.flow != FL_NONE: return }
-  return
- if k == K_OPT:
-  isz = sm.ty_size(t.a); check_init(vm, addr + isz, 1)
-  if vm.flow == FL_NONE && vm.mem[addr + isz - MEM_BASE] != 0: check_init_ty(vm, addr, t.a, d + 1)
-  return
- if k == K_ENUM:
-  en = sm.enums[t.a]
-  if !en.is_tagged { check_init(vm, addr, en.size); return }
-  check_init(vm, addr, 4); if vm.flow != FL_NONE: return
-  tag = load((vm.mem.ptr + (addr - MEM_BASE)) as *word) as uint
-  if tag < en.v_n:
+_walk_init(vm *Vm, base, root uint, checking bool) uses alloc mem:
+ sm = vm.sm
+ if root >= sm.tys.len || vm.flow != FL_NONE: return
+ k = sm.tys[root].kind
+ if checking:
+  n = sm.ty_size(root)
+  _ = mem_r(vm, base, n)
+  if vm.flow != FL_NONE: return
+  if !(k in K_STRUCT,K_ARRAY,K_ENUM,K_OPT) { check_init(vm, base, n); return }
+ else:
+  if !(k in K_STRUCT,K_ARRAY,K_ENUM): return
+  if vm.slot_free.len == 0: vm.slot_free.grow_zeros(sm.tys.len)
+  if vm.slot_free[root] != 0: return
+ slots = 0
+ vm.init_work.push(InitPart{addr=base ty=root})
+ while part = vm.init_work.pop():
+  if vm.flow != FL_NONE: break
+  ty = part.ty; addr = part.addr; t = sm.tys[ty]; sz = sm.ty_size(ty)
+  if sz == 0: continue
+  if (t.kind == K_STRUCT && safety_flags.is_uninit_struct(sm, t.a)) || (t.kind == K_ARRAY && safety_flags.is_uninit_ty(sm, t.a)):
+   if !checking:
+    p = mem_r(vm, addr, sz)
+    _poison(vm, addr, sz, p); slots++
+  elif t.kind == K_STRUCT:
+   s = sm.structs[t.a]
+   for i..s.f_n:
+    f = sm.sfields[s.f_s + i]
+    vm.init_work.push(InitPart{addr=addr + f.off ty=f.ty})
+  elif t.kind == K_ARRAY:
+   // Default elements are identical. Skip the rest if the first had no slots.
+   i = part.index
+   if !checking && i > 0 && slots == part.mark: continue
+   if !(sm.tys[t.a].kind in K_STRUCT,K_ENUM,K_ARRAY,K_OPT):
+    if checking: check_init(vm, addr, sz)
+    continue
+   if i + 1 < t.b: vm.init_work.push(InitPart{addr ty i+1 slots})
+   vm.init_work.push(InitPart{addr=addr + i * sm.ty_size(t.a) ty=t.a})
+  elif t.kind == K_OPT:
+   if !checking: continue
+   tag = addr + sm.ty_size(t.a)
+   check_init(vm, tag, 1)
+   if vm.flow == FL_NONE && vm.mem[tag - MEM_BASE] != 0: vm.init_work.push(InitPart{=addr ty=t.a})
+  elif t.kind == K_ENUM && sm.enums[t.a].is_tagged:
+   // Zero initialization selects the first variant. On a read the tag can be unaligned.
+   en = sm.enums[t.a]; tag = 0
+   if checking:
+    check_init(vm, addr, 4)
+    if vm.flow != FL_NONE: break
+    tag = bytes.read_u32_le(vm.mem[..], addr - MEM_BASE)
+   if tag >= en.v_n: continue
    v = sm.evars[en.v_s + tag]
-   for j..v.f_n { vf = sm.vfields[v.f_s + j]; check_init_ty(vm, addr + vf.off, vf.ty, d + 1); if vm.flow != FL_NONE: return }
-  return
- check_init(vm, addr, sz)
+   for i..v.f_n:
+    f = sm.vfields[v.f_s + i]
+    vm.init_work.push(InitPart{addr=addr + f.off ty=f.ty})
+  elif checking: check_init(vm, addr, sz)
+ if !checking && slots == 0 && vm.flow == FL_NONE: vm.slot_free[root] = 1
+
+pkg poison_uninit_ty(vm *Vm, addr, ty uint) uses alloc mem: _walk_init(vm, addr, ty, false)
 
 _uninit_op_ty(sm *Sema, fid uint) uint:
  if fid >= sm.fns.len: return NO
@@ -313,9 +321,9 @@ _uninit_op_ty(sm *Sema, fid uint) uint:
  if s.module != f.module: return NO
  sm.tids[s.orig_s]
 
-uninit_call_pre(vm *Vm, fid, self_v uint) uses mem:
+uninit_call_pre(vm *Vm, fid, self_v uint) uses alloc mem:
  ty = _uninit_op_ty(vm.sm, fid)
- if ty != NO && vm.flow == FL_NONE: check_init_ty(vm, self_v, ty)
+ if ty != NO: _walk_init(vm, self_v, ty, true)
 
 uninit_call_post(vm *Vm, fid, self_v uint) uses alloc mem:
  ty = _uninit_op_ty(vm.sm, fid)
@@ -324,7 +332,4 @@ uninit_call_post(vm *Vm, fid, self_v uint) uses alloc mem:
  if sz == 0: return
  sp = if vm.borrows != 0: interp_borrows.shadow_get(vm, vm.self_slot) else: 0
  p = mem_w(vm, self_v, sz, sp)
- if vm.flow != FL_NONE: return
- mark_init(vm, self_v, sz, false)
- _fill_poison(p, sz)
- if vm.borrows != 0: interp_borrows.shadow_clear(vm, self_v, sz)
+ _poison(vm, self_v, sz, p)

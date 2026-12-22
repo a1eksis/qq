@@ -110,33 +110,64 @@ _matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool use
  if it.val == "latest": return str.starts_with(frag, pre)
  frag == join2(sp, pre, it.val)
 
+// Select `latest` with SemVer precedence and unbounded numeric identifiers.
+_is_digits(s str) bool:
+ if s.len == 0: return false
+ for b in s:
+  if !('0' <= b <= '9'): return false
+ true
+
+_cmp_digits(a, b str) int:
+ ai = 0; bi = 0
+ while ai + 1 < a.len && a[ai] == '0': ai++
+ while bi + 1 < b.len && b[bi] == '0': bi++
+ al = a.len - ai; bl = b.len - bi
+ if al < bl: return -1
+ if al > bl: return 1
+ str.cmp(a[ai..], b[bi..])
+
+_cmp_ident(a, b str, prerelease bool) int:
+ an = _is_digits(a); bn = _is_digits(b)
+ if an && bn: return _cmp_digits(a, b)
+ if prerelease:
+  if an: return -1
+  if bn: return 1
+ str.cmp(a, b)
+
+_cmp_parts(a, b str, prerelease bool) int:
+ ia = 0; ib = 0
+ while ia < a.len || ib < b.len:
+  if prerelease:
+   if ia >= a.len: return -1
+   if ib >= b.len: return 1
+  sa = ia
+  while ia < a.len && a[ia] != '.': ia++
+  pa = if ia > sa: a[sa..ia] else: "0"
+  if ia < a.len: ia++
+  sb = ib
+  while ib < b.len && b[ib] != '.': ib++
+  pb = if ib > sb: b[sb..ib] else: "0"
+  if ib < b.len: ib++
+  c = _cmp_ident(pa, pb, prerelease)
+  if c != 0: return c
+  if prerelease && ia >= a.len && ib >= b.len: return 0
+ 0
+
 _cmp_ver(a str, b str) int:
- ac = a; ap = ""
- if x = str.index_of_byte(a, '-') { ac = a[..x]; ap = a[x + 1..] }
- bc = b; bp = ""
- if x = str.index_of_byte(b, '-') { bc = b[..x]; bp = b[x + 1..] }
+ av = if x = str.index_of_byte(a, '+'): a[..x] else: a
+ bv = if x = str.index_of_byte(b, '+'): b[..x] else: b
+ ac = av; ap = ""; ah = false
+ if x = str.index_of_byte(av, '-') { ac = av[..x]; ap = av[x + 1..]; ah = ap.len > 0 }
+ bc = bv; bp = ""; bh = false
+ if x = str.index_of_byte(bv, '-') { bc = bv[..x]; bp = bv[x + 1..]; bh = bp.len > 0 }
  if ac.len > 0 && ac[0] == 'v': ac = ac[1..]
  if bc.len > 0 && bc[0] == 'v': bc = bc[1..]
- ia = 0; ib = 0
- while ia < ac.len || ib < bc.len:
-  sa = ia; while ia < ac.len && ac[ia] != '.': ia++
-  sb_ = ib; while ib < bc.len && bc[ib] != '.': ib++
-  pa = if ia > sa: ac[sa..ia] else: "0"
-  pb = if ib > sb_: bc[sb_..ib] else: "0"
-  if ia < ac.len: ia++
-  if ib < bc.len: ib++
-  oka = true; na = str.parse_u64(pa) !_ { oka = false; 0 }
-  okb = true; nb = str.parse_u64(pb) !_ { okb = false; 0 }
-  if oka && okb:
-   if na < nb: return -1
-   if na > nb: return 1
-  else:
-   c = str.cmp(pa, pb)
-   if c != 0: return c
- if ap.len == 0 && bp.len > 0: return 1
- if ap.len > 0 && bp.len == 0: return -1
- if ap.len > 0: return str.cmp(ap, bp)
- str.cmp(a, b)
+ c = _cmp_parts(ac, bc, false)
+ if c != 0: return c
+ if !ah && bh: return 1
+ if ah && !bh: return -1
+ if ah: return _cmp_parts(ap, bp, true)
+ 0
 
 _check_cycles(pkgs const *Vec<LockedPkg>, pm *map.StrMap, err *str) bool uses alloc:
  use col = vec.zeros<uint>(pkgs.len)

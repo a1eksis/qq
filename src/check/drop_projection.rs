@@ -25,6 +25,21 @@ impl Checker<'_> {
         (sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.computed_owner(arena, owner)).then_some(owner)
     }
 
+    pub(super) fn check_opt_try_place(&mut self, arena: &Arena, mut id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, walk: bool) -> bool {
+        loop {
+            if let Expr::Try(inner) = *arena.get_expr(id).0 && matches!(self.expr_res.get(&id), Some(ExprRes::OptTry))
+                && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.computed_owner(arena, inner) {
+                self.emit_e123(sc, id, arena.get_expr(id).1, "cannot unwrap owning optional place without moving it (bind with 'if x = o' or 'x = o?')".into());
+                return true;
+            }
+            if !walk { return false; }
+            id = match *arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::AddrOf(base) | Expr::Deref(base) | Expr::Cast { inner: base, .. } => base,
+                _ => return false,
+            };
+        }
+    }
+
     pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
         if self.closes_borrow(sum, self.expr_ty[id.0 as usize]) {
             let owners = self.expr_owners(arena, id, sum, sc, st).0;

@@ -12,7 +12,7 @@ eval_into(vm *Vm, eid, ty, addr uint, aprov uint = 0) uses alloc mem io sync net
    if r != addr: mem_copy(vm, addr, r, vm.sm.ty_size(ty), aprov, vm.last_prov)
    elif vm.borrows != 0 && aprov != 0: interp_borrows.on_write(vm, addr, vm.sm.ty_size(ty), aprov)
 
-_is_addr(vm *Vm, eid uint) bool { k = vm.sm.ctx.exprs[eid].kind; ei = vm.sm.einfo[eid]; ei.rk != RK_CONST_STR && !(ei.rk == RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !vm.sm.ctx.exprs[eid].flag) || k == EK_DEREF) }
+_is_addr(vm *Vm, eid uint) bool { ex = vm.sm.ctx.exprs[eid]; k = ex.kind; ei = vm.sm.einfo[eid]; if k == EK_CAST && ei.ty == vm.sm.einfo[ex.b].ty { return _is_addr(vm, ex.b) }; ei.rk != RK_CONST_STR && !(ei.rk == RK_CAPTURE && ei.r2 != 0) && (k == EK_IDENT || k == EK_FIELD || (k == EK_INDEX && !ex.flag) || k == EK_DEREF) }
 
 _rval_slot(vm *Vm, eid, ty uint) uint:
  if vm.cur_fn == NO: return interp_mem.vm_alloc(vm, vm.sm.ty_size(ty))
@@ -28,6 +28,7 @@ _eval_rval_addr(vm *Vm, eid uint) uint:
 
 eval_addr(vm *Vm, eid uint) uint uses alloc mem io sync net:
  ex = vm.sm.ctx.exprs[eid]; ei = vm.sm.einfo[eid]
+ if ex.kind == EK_CAST && ei.ty == vm.sm.einfo[ex.b].ty: return eval_addr(vm, ex.b)
  if ei.rk == RK_LOCAL { vm.last_prov = 0; return loc_addr(vm, ei.r1) }
  if ei.rk == RK_CAPTURE && ei.r2 == 0 { ea = rd_u64(vm, loc_addr(vm, 0)); return rd_u64(vm, ea + ei.r1 * 8) }
  if ei.rk == RK_SELF { vm.last_prov = 0; return vm.self_slot }
@@ -182,7 +183,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
   d = if dst != NO: dst else: sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
   msp = vm.sp; ts = sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
   mem_zero(vm, ts, si.size)
-  if interp_mem.has_uninit_ty(vm.sm, ei.ty): interp_mem.poison_uninit_ty(vm, ts, ei.ty)
+  if ex.c < si.f_n: interp_mem.poison_uninit_ty(vm, ts, ei.ty)
   cb = vm.clean.len
   for i..ex.c:
    fi = vm.sm.tids[ei.ord_s + i]; if fi == NO: continue

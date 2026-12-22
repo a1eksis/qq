@@ -199,36 +199,39 @@ impl DiagBag {
         let mut out = String::new();
         for d in &self.items {
             if (d.span.file.0 as usize) >= sm.files.len() {
-                out.push_str(&format!("{}[{}]: {}\n", d.level.as_str(), d.code, d.msg));
+                out.push_str(&format!("{}[{}]: {}\n", d.level.as_str(), d.code, terminal_esc(&d.msg)));
                 continue;
             }
             let f = sm.get(d.span.file);
             let (line, col) = f.line_col(d.span.start);
             out.push_str(&format!(
                 "{}:{line}:{col}: {}[{}]: {}\n",
-                f.name,
+                terminal_esc(&f.name),
                 d.level.as_str(),
                 d.code,
-                d.msg
+                terminal_esc(&d.msg)
             ));
             let text = f.line_text(line);
             if !text.is_empty() {
                 let gw = line.to_string().len().max(4);
                 let width = ((d.span.end.saturating_sub(d.span.start)) as usize).max(1);
-                let pad = " ".repeat(col.saturating_sub(1));
-                let max_w = text.chars().count().saturating_sub(col - 1).max(1);
+                let safe_text = terminal_esc(text);
+                let before = (d.span.start as usize).saturating_sub(f.line_start(line)).min(text.len());
+                let safe_col = text.get(..before).map_or(col, |s| terminal_esc(s).chars().count() + 1);
+                let pad = " ".repeat(safe_col.saturating_sub(1));
+                let max_w = safe_text.chars().count().saturating_sub(safe_col - 1).max(1);
                 let carets = "^".repeat(width.min(max_w));
-                out.push_str(&format!("{line:>gw$} | {text}\n{} | {pad}{carets}\n", " ".repeat(gw)));
+                out.push_str(&format!("{line:>gw$} | {safe_text}\n{} | {pad}{carets}\n", " ".repeat(gw)));
             }
             for (kind, site) in d.related() {
                 let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
                 let (line, col) = file.line_col(site.start);
                 let note = if kind == "mutation" { "borrow invalidated here" } else { "view declared here" };
-                out.push_str(&format!("{}:{line}:{col}: note: {note}\n", file.name));
+                out.push_str(&format!("{}:{line}:{col}: note: {note}\n", terminal_esc(&file.name)));
             }
             if let Some(ref fx) = d.fix {
-                let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", fx.old) };
-                out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", if fx.line == 0 { line } else { fx.line }, fx.at, fx.new));
+                let what = if fx.old.is_empty() { "insert".into() } else { format!("replace `{}` with", terminal_esc(&fx.old)) };
+                out.push_str(&format!("fix (line {}, byte {}): {what} `{}`\n", if fx.line == 0 { line } else { fx.line }, fx.at, terminal_esc(&fx.new)));
             }
         }
         out
@@ -290,6 +293,26 @@ impl DiagBag {
             out.push('}');
         }
     }
+}
+
+/// Escape characters that terminals can interpret or display with misleading directionality.
+pub(crate) fn terminal_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{9f}').contains(&c) => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if matches!(c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            ) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Shared string escaping for JSON and `qq` string/char literals.

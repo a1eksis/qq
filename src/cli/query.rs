@@ -2,7 +2,7 @@
 use super::loader::{self, Timings, load_and_check_timed};
 use super::{Output, fix, parse_stack_limit};
 use crate::check::CheckOpts;
-use crate::span::{DiagBag, SourceMap};
+use crate::span::{DiagBag, SourceMap, terminal_esc};
 use std::fs;
 use std::path::PathBuf;
 
@@ -167,12 +167,12 @@ fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
     for d in &diags.items {
         let sf = sm.get(d.span.file);
         let (l, c) = sf.line_byte_col(d.span.start);
-        let _ = write!(out, "{}:{l}:{c} {} {}", sf.name, d.code, d.msg);
+        let _ = write!(out, "{}:{l}:{c} {} {}", terminal_esc(&sf.name), d.code, terminal_esc(&d.msg));
         for (kind, site) in d.related() {
             let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
             let (line, col) = file.line_byte_col(site.start);
             let _ = write!(out, " ({kind} at ");
-            if site.file != d.span.file { let _ = write!(out, "{}:", file.name); }
+            if site.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
             let _ = write!(out, "{line}:{col})");
         }
         out.push('\n');

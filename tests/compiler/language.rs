@@ -3,6 +3,7 @@ use qq::backend::c11;
 use qq::cli::load_and_check;
 use qq::interp;
 use qq::mir::{TRAP_ASSERT, TRAP_BOUNDS};
+use qq::span::{DiagBag, Fix, SourceMap, Span};
 use std::path::PathBuf;
 
 #[test]
@@ -18,6 +19,69 @@ bad_err()!a:
     assert!(err.contains("uses io"), "missing effect fix: {err}");
     assert!(err.contains("\"code\":\"E104\""), "missing E104: {err}");
     assert!(err.contains("\"fix\":{"), "missing autofix: {err}");
+}
+
+#[test]
+fn human_diagnostics_escape_terminal_controls() {
+    let mut sm = SourceMap::new();
+    let source = "before\x1b[2J\u{202e}after\n";
+    let primary = sm.add("main\x1b]0;forged\x07\u{202e}.qq", None, source.into());
+    let related = sm.add("related\n\u{2066}.qq", None, "binding\n".into());
+    let mut diags = DiagBag::default();
+    diags.error_fix(
+        "E001",
+        Span::new(primary, 0, source.len() - 1),
+        "unknown\nmodule \x1b[31mred\x1b[0m \u{009b}31m \u{200f}",
+        Fix { line: 1, at: 0, old: "\x7f\u{0085}".into(), new: "\x08\u{202a}".into() },
+    );
+    diags.items[0].mutation = Some(Span::new(related, 0, 1));
+
+    let rendered = diags.render_human(&sm);
+    assert!(rendered.contains("main\\x1b]0;forged\\x07\\u{202e}.qq"));
+    assert!(rendered.contains("unknown\\nmodule \\x1b[31mred\\x1b[0m \\x9b31m \\u{200f}"));
+    assert!(rendered.contains("before\\x1b[2J\\u{202e}after"));
+    assert!(rendered.contains("related\\n\\u{2066}.qq"));
+    assert!(rendered.contains("replace `\\x7f\\x85` with `\\x08\\u{202a}`"));
+    for ch in ['\x1b', '\x07', '\x7f', '\u{0085}', '\u{009b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}'] {
+        assert!(!rendered.contains(ch), "unescaped terminal control {ch:?} in {rendered:?}");
+    }
+}
+
+#[test]
+fn human_import_diagnostic_escapes_decoded_controls() {
+    let source = "import \"missing\\x1b[2J\\x1b]0;owned\\x07\"\n";
+    let mut sm = SourceMap::new();
+    let mut diags = DiagBag::default();
+    let mut arena = qq::ast::Arena::default();
+    let file = sm.add("main.qq", None, source.into());
+    let tokens = qq::lexer::lex(file, source, &mut diags);
+    let module = qq::parser::parse_module("main".into(), file, &tokens, &mut arena, &mut diags);
+    let _ = qq::check::check_with_opts(
+        qq::ast::Program { arena, modules: vec![module] },
+        &sm,
+        &mut diags,
+        qq::check::CheckOpts::default(),
+    );
+
+    let rendered = diags.render_human(&sm);
+    assert!(rendered.contains("unknown module 'missing\\x1b[2J\\x1b]0;owned\\x07'"));
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains('\x07'));
+}
+
+#[test]
+fn human_diagnostics_preserve_plain_text() {
+    let mut sm = SourceMap::new();
+    let file = sm.add("main.qq", None, "value\n".into());
+    let mut diags = DiagBag::default();
+    diags.error_fix(
+        "E001",
+        Span::new(file, 0, 5),
+        "ordinary message",
+        Fix { line: 1, at: 0, old: "value".into(), new: "other".into() },
+    );
+
+    assert_eq!(diags.render_human(&sm), "main.qq:1:1: error[E001]: ordinary message\n   1 | value\n     | ^^^^^\nfix (line 1, byte 0): replace `value` with `other`\n");
 }
 
 #[test]

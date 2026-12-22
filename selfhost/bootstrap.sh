@@ -49,20 +49,60 @@ SELF="$ROOT/selfhost"
 QQC0="${QQC0:-$ROOT/target/release/qqc}"
 STD="$ROOT/std"
 BOOT="$(mktemp -d "${TMPDIR:-/tmp}/qq_boot_XXXXXXXX")"
-trap 'rm -rf "$BOOT"' EXIT
+STAGE=""
+BG_PID=""
+cleanup() {
+  if [ -n "$BG_PID" ]; then
+    kill "$BG_PID" 2>/dev/null || true
+  fi
+  rm -rf "$BOOT"
+  if [ -n "$STAGE" ]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup EXIT
 mkdir -p "$BOOT/s2" "$BOOT/s3"
 
-echo "[1/8] Stage 0 -> Stage 1 (native -O2)"
-QQ_STD="$STD" "$QQC0" build -t native -O2 -o "$BOOT/stage1" "$SELF/src/main.qq"
+# Stage 1 is a throwaway bootstrap compiler used once to build Stage 2 (-O2); -O0 cuts clang time ~7x with identical Stage 2/3 hashes.
+echo "[1/8] Stage 0 -> Stage 1 (native -O0)"
+QQ_STD="$STD" "$QQC0" build -t native -O0 -o "$BOOT/stage1" "$SELF/src/main.qq"
 
 # Stage 2/3 link via `build -t native` (passes -Wl,-reproducible and stages via basename `qq` on macOS).
 echo "[2/8] Stage 1 -> Stage 2 (c11 + native -O2)"
-QQ_STD="$STD" "$BOOT/stage1" build -t c11 -o "$BOOT/stage2.c" "$SELF/src/main.qq"
-QQ_STD="$STD" "$BOOT/stage1" build -t native -O2 -o "$BOOT/s2/qq" "$SELF/src/main.qq"
+QQ_STD="$STD" "$BOOT/stage1" build -t c11 -o "$BOOT/stage2.c" "$SELF/src/main.qq" &
+BG_PID=$!
+rc_fg=0
+QQ_STD="$STD" "$BOOT/stage1" build -t native -O2 -o "$BOOT/s2/qq" "$SELF/src/main.qq" || rc_fg=$?
+rc_bg=0
+wait "$BG_PID" || rc_bg=$?
+BG_PID=""
+[ "$rc_fg" -eq 0 ] && [ "$rc_bg" -eq 0 ] || exit 1
 
 echo "[3/8] Stage 2 -> Stage 3 (c11 + native -O2)"
-QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq"
-QQ_STD="$STD" "$BOOT/s2/qq" build -t native -O2 -o "$BOOT/s3/qq" "$SELF/src/main.qq"
+# Overlap independent c11, direct fixed-point, and WASM32 builds with Stage 3's single-core clang -O2 compile (max 2 processes).
+(
+  QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq"
+  QQ_STD="$STD" "$BOOT/s2/qq" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1
+  if [ "$OS" = "Darwin" ]; then
+    codesign --verify --strict "$BOOT/stage3_direct" >>"$BOOT/direct.log" 2>&1
+  fi
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage4_direct" "$SELF/src/main.qq" >>"$BOOT/direct.log" 2>&1
+  if [ "$OS" = "Darwin" ]; then
+    codesign --verify --strict "$BOOT/stage4_direct" >>"$BOOT/direct.log" 2>&1
+  fi
+  QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq"
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq"
+) &
+BG_PID=$!
+rc_fg=0
+QQ_STD="$STD" "$BOOT/s2/qq" build -t native -O2 -o "$BOOT/s3/qq" "$SELF/src/main.qq" || rc_fg=$?
+rc_bg=0
+wait "$BG_PID" || rc_bg=$?
+BG_PID=""
+if [ "$rc_bg" -ne 0 ] && [ -f "$BOOT/direct.log" ]; then
+  cat "$BOOT/direct.log" >&2
+fi
+[ "$rc_fg" -eq 0 ] && [ "$rc_bg" -eq 0 ] || exit 1
 
 echo "[4/8] Verifying C11/native SHA-256 fixed point"
 H2C="$(sha256_file "$BOOT/stage2.c")"
@@ -77,14 +117,7 @@ echo "  stage3:   $H3B"
 [ "$H2B" = "$H3B" ] || { echo "MISMATCH: stage2 != stage3" >&2; exit 1; }
 
 echo "[5/8] Stage 2 -> Stage 3 -> Stage 4 ($DIRECT_LABEL, $DIRECT_NOTE)"
-QQ_STD="$STD" "$BOOT/s2/qq" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq"
-if [ "$OS" = "Darwin" ]; then
-  codesign --verify --strict "$BOOT/stage3_direct"
-fi
-QQ_STD="$STD" "$BOOT/stage3_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage4_direct" "$SELF/src/main.qq"
-if [ "$OS" = "Darwin" ]; then
-  codesign --verify --strict "$BOOT/stage4_direct"
-fi
+cat "$BOOT/direct.log"
 
 echo "[6/8] Verifying $DIRECT_LABEL SHA-256 fixed point"
 H3D="$(sha256_file "$BOOT/stage3_direct")"
@@ -94,8 +127,6 @@ echo "  stage4_direct: $H4D"
 [ "$H3D" = "$H4D" ] || { echo "MISMATCH: stage3_direct != stage4_direct" >&2; exit 1; }
 
 echo "[7/8] Verifying pure-qq WASM32 cross-self-compile (Stage 2 == Stage 3_direct)"
-QQ_STD="$STD" "$BOOT/s2/qq" build -t wasm32 -o "$BOOT/s2.wasm" "$SELF/src/main.qq"
-QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq"
 H2W="$(sha256_file "$BOOT/s2.wasm")"
 H3W="$(sha256_file "$BOOT/s3.wasm")"
 echo "  s2.wasm: $H2W ($(wc -c < "$BOOT/s2.wasm" | tr -d ' ') B)"
@@ -114,7 +145,6 @@ if [ "${1:-}" = "--install" ]; then
   echo "[8/8] Installing verified self-hosted binaries to $ROOT/bin/{qq,$DIRECT_BIN}"
   mkdir -p "$ROOT/bin"
   STAGE="$(mktemp -d "$ROOT/bin/.qq_install_XXXXXXXX")"
-  trap 'rm -rf "$STAGE" "$BOOT"' EXIT
   cp "$BOOT/s2/qq" "$STAGE/qq"
   cp "$BOOT/stage3_direct" "$STAGE/$DIRECT_BIN"
   chmod +x "$STAGE/qq" "$STAGE/$DIRECT_BIN"

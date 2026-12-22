@@ -27,6 +27,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -36,10 +38,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = Path(__file__).resolve().parent
@@ -98,6 +101,52 @@ EXCLUDED_TEST_EXAMPLES = {
 }
 
 TEST_SUMMARY_RE = re.compile(r"(\d+)\s+tests,\s+(\d+)\s+passed,\s+(\d+)\s+failed")
+_PRINT_LOCK = threading.Lock()
+
+
+def _parse_filters(raw: Sequence[str]) -> List[str]:
+    return [tok.strip() for item in raw for tok in item.split(",") if tok.strip()]
+
+
+def _matches_filter(name: str, filters: Sequence[str]) -> bool:
+    return not filters or any(f in name for f in filters)
+
+
+def _uses_fixed_tmp(path: Path) -> bool:
+    try:
+        return '"/tmp/' in path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _run_parallel(
+    tasks: Sequence[Callable[[], RunResult]],
+    jobs: int,
+    verbose: bool,
+    fmt_line: Callable[[RunResult], str],
+) -> List[RunResult]:
+    def emit(res: RunResult) -> None:
+        if verbose or res.status != "PASS":
+            with _PRINT_LOCK:
+                print(fmt_line(res), flush=True)
+
+    if jobs <= 1 or len(tasks) <= 1:
+        out: List[RunResult] = []
+        for fn in tasks:
+            res = fn()
+            out.append(res)
+            emit(res)
+        return out
+
+    results: List[Optional[RunResult]] = [None] * len(tasks)
+    with ThreadPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+        futs = {pool.submit(fn): idx for idx, fn in enumerate(tasks)}
+        for fut in as_completed(futs):
+            idx = futs[fut]
+            res = fut.result()
+            results[idx] = res
+            emit(res)
+    return [r for r in results if r is not None]
 
 
 @dataclass
@@ -503,20 +552,21 @@ def run_suite_stdlib(
     timeout_s: float,
     strict_warnings: bool,
     keep_dir: Optional[Path],
-    name_filter: str,
+    filters: Sequence[str],
+    jobs: int,
     verbose: bool,
 ) -> List[RunResult]:
     cases: List[torture_stdlib.TortureCase] = []
     for fn in torture_stdlib.ALL_GROUPS.values():
         cases.extend(fn())
 
-    results: List[RunResult] = []
     sdir = workdir / "stdlib"
     sdir.mkdir(parents=True, exist_ok=True)
+    tasks: List[Callable[[], RunResult]] = []
 
     for c in cases:
         full_name = f"{c.group}/{c.name}"
-        if name_filter and name_filter not in full_name:
+        if not _matches_filter(full_name, filters):
             continue
         for cname, cbin in compilers:
             case_dir = sdir / f"{c.name}_{cname}"
@@ -526,27 +576,31 @@ def run_suite_stdlib(
             src_qq.write_text(c.source(sandbox), encoding="utf-8")
             # ASan+UBSan can be ~3x slower on tight crypto/kv loops
             eff_to = max(timeout_s, c.timeout_s * 3.0)
-            res = _emit_compile_run_c11(
-                suite="stdlib",
-                case_name=full_name,
-                compiler_name=cname,
-                compiler_bin=cbin,
-                src_qq=src_qq,
-                workdir=case_dir,
-                timeout_s=eff_to,
-                strict_warnings=strict_warnings,
-                keep_dir=keep_dir,
-                cwd=str(ROOT),
-                check_output_fn=_check_stdlib_output,
-            )
-            results.append(res)
-            if verbose or res.status != "PASS":
-                print(
-                    f"  [{res.status:<9}] stdlib   {full_name:<46} ({cname:<8}) {res.elapsed_s:5.2f}s"
-                    + (f"  {res.detail}" if res.detail else ""),
-                    flush=True,
+            tasks.append(
+                lambda fn_name=full_name, cn=cname, cb=cbin, sq=src_qq, cd=case_dir, et=eff_to: _emit_compile_run_c11(
+                    suite="stdlib",
+                    case_name=fn_name,
+                    compiler_name=cn,
+                    compiler_bin=cb,
+                    src_qq=sq,
+                    workdir=cd,
+                    timeout_s=et,
+                    strict_warnings=strict_warnings,
+                    keep_dir=keep_dir,
+                    cwd=str(ROOT),
+                    check_output_fn=_check_stdlib_output,
                 )
-    return results
+            )
+
+    return _run_parallel(
+        tasks,
+        jobs,
+        verbose,
+        lambda res: (
+            f"  [{res.status:<9}] stdlib   {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
+            + (f"  {res.detail}" if res.detail else "")
+        ),
+    )
 
 
 def _discover_test_examples() -> List[str]:
@@ -569,66 +623,84 @@ def run_suite_examples(
     timeout_s: float,
     strict_warnings: bool,
     keep_dir: Optional[Path],
-    name_filter: str,
+    filters: Sequence[str],
+    jobs: int,
     verbose: bool,
 ) -> List[RunResult]:
-    results: List[RunResult] = []
     edir = workdir / "examples"
     edir.mkdir(parents=True, exist_ok=True)
+    file_locks: Dict[str, threading.Lock] = {}
+
+    def lock_for(rel: str) -> Optional[threading.Lock]:
+        if rel not in file_locks and _uses_fixed_tmp(ROOT / rel):
+            file_locks[rel] = threading.Lock()
+        return file_locks.get(rel)
+
+    tasks: List[Callable[[], RunResult]] = []
 
     # 1. Standalone `main()` examples compiled directly via `-t c11`
     for rel in RUNNABLE_MAIN_EXAMPLES:
         case_name = f"{rel}[main]"
-        if name_filter and name_filter not in case_name:
+        if not _matches_filter(case_name, filters):
             continue
         src_qq = ROOT / rel
+        flk = lock_for(rel)
         for cname, cbin in compilers:
-            res = _emit_compile_run_c11(
-                suite="examples",
-                case_name=case_name,
-                compiler_name=cname,
-                compiler_bin=cbin,
-                src_qq=src_qq,
-                workdir=edir,
-                timeout_s=max(timeout_s, 45.0),
-                strict_warnings=strict_warnings,
-                keep_dir=keep_dir,
-                cwd=str(ROOT),
-                check_output_fn=_check_zero_exit,
-            )
-            results.append(res)
-            if verbose or res.status != "PASS":
-                print(
-                    f"  [{res.status:<9}] examples {case_name:<46} ({cname:<8}) {res.elapsed_s:5.2f}s"
-                    + (f"  {res.detail}" if res.detail else ""),
-                    flush=True,
-                )
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{case_name}_{cname}")
+            case_dir = edir / safe
+            case_dir.mkdir(parents=True, exist_ok=True)
+
+            def _run_main(cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, cd=case_dir, lk=flk) -> RunResult:
+                with (lk or nullcontext()):
+                    return _emit_compile_run_c11(
+                        suite="examples",
+                        case_name=cn,
+                        compiler_name=cmp_n,
+                        compiler_bin=cmp_b,
+                        src_qq=sq,
+                        workdir=cd,
+                        timeout_s=max(timeout_s, 45.0),
+                        strict_warnings=strict_warnings,
+                        keep_dir=keep_dir,
+                        cwd=str(ROOT),
+                        check_output_fn=_check_zero_exit,
+                    )
+
+            tasks.append(_run_main)
 
     # 2. Inline tests in examples and language fixtures
     for rel in _discover_test_examples():
         case_name = f"{rel}[tests]"
-        if name_filter and name_filter not in case_name:
+        if not _matches_filter(case_name, filters):
             continue
+        flk = lock_for(rel)
         for cname, cbin in compilers:
-            res = _run_inline_tests_file(
-                suite="examples",
-                rel_path=rel,
-                compiler_name=cname,
-                compiler_bin=cbin,
-                wrapper_dir=wrapper_dir,
-                timeout_s=max(timeout_s, 45.0),
-                keep_dir=keep_dir,
-            )
-            res.case_name = case_name
-            results.append(res)
-            if verbose or res.status != "PASS":
-                print(
-                    f"  [{res.status:<9}] examples {case_name:<46} ({cname:<8}) {res.elapsed_s:5.2f}s ({res.subtests}t)"
-                    + (f"  {res.detail}" if res.detail else ""),
-                    flush=True,
-                )
+            def _run_inline(r=rel, cn=case_name, cmp_n=cname, cmp_b=cbin, lk=flk) -> RunResult:
+                with (lk or nullcontext()):
+                    res = _run_inline_tests_file(
+                        suite="examples",
+                        rel_path=r,
+                        compiler_name=cmp_n,
+                        compiler_bin=cmp_b,
+                        wrapper_dir=wrapper_dir,
+                        timeout_s=max(timeout_s, 45.0),
+                        keep_dir=keep_dir,
+                    )
+                res.case_name = cn
+                return res
 
-    return results
+            tasks.append(_run_inline)
+
+    return _run_parallel(
+        tasks,
+        jobs,
+        verbose,
+        lambda res: (
+            f"  [{res.status:<9}] examples {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
+            + (f" ({res.subtests}t)" if res.case_name.endswith("[tests]") else "")
+            + (f"  {res.detail}" if res.detail else "")
+        ),
+    )
 
 
 def _discover_std_tests() -> List[str]:
@@ -645,31 +717,43 @@ def run_suite_std_tests(
     wrapper_dir: Path,
     timeout_s: float,
     keep_dir: Optional[Path],
-    name_filter: str,
+    filters: Sequence[str],
+    jobs: int,
     verbose: bool,
 ) -> List[RunResult]:
-    results: List[RunResult] = []
+    file_locks: Dict[str, threading.Lock] = {}
+    tasks: List[Callable[[], RunResult]] = []
+
     for rel in _discover_std_tests():
-        if name_filter and name_filter not in rel:
+        if not _matches_filter(rel, filters):
             continue
+        flk = None
+        if _uses_fixed_tmp(ROOT / rel):
+            flk = file_locks.setdefault(rel, threading.Lock())
         for cname, cbin in compilers:
-            res = _run_inline_tests_file(
-                suite="tests",
-                rel_path=rel,
-                compiler_name=cname,
-                compiler_bin=cbin,
-                wrapper_dir=wrapper_dir,
-                timeout_s=max(timeout_s, 60.0),
-                keep_dir=keep_dir,
-            )
-            results.append(res)
-            if verbose or res.status != "PASS":
-                print(
-                    f"  [{res.status:<9}] tests    {rel:<46} ({cname:<8}) {res.elapsed_s:5.2f}s ({res.subtests}t)"
-                    + (f"  {res.detail}" if res.detail else ""),
-                    flush=True,
-                )
-    return results
+            def _run_std(r=rel, cmp_n=cname, cmp_b=cbin, lk=flk) -> RunResult:
+                with (lk or nullcontext()):
+                    return _run_inline_tests_file(
+                        suite="tests",
+                        rel_path=r,
+                        compiler_name=cmp_n,
+                        compiler_bin=cmp_b,
+                        wrapper_dir=wrapper_dir,
+                        timeout_s=max(timeout_s, 60.0),
+                        keep_dir=keep_dir,
+                    )
+
+            tasks.append(_run_std)
+
+    return _run_parallel(
+        tasks,
+        jobs,
+        verbose,
+        lambda res: (
+            f"  [{res.status:<9}] tests    {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s ({res.subtests}t)"
+            + (f"  {res.detail}" if res.detail else "")
+        ),
+    )
 
 
 def _collect_accepted_oracle_cases(
@@ -677,7 +761,7 @@ def _collect_accepted_oracle_cases(
     selfhost_bin: Path,
     stage0_bin: Path,
     workdir: Path,
-    name_filter: str,
+    filters: Sequence[str],
 ) -> List[Tuple[safety_oracle.GeneratedCase, Path]]:
     """Collect stratified accepted `safety_oracle.py` cases across Waves 1, 2, 3, and 4."""
     exec_cats = [c for c in safety_oracle.CATEGORIES if c != "ownership_query"]
@@ -702,7 +786,7 @@ def _collect_accepted_oracle_cases(
             if case.expect_accept is False or "main(" not in case.code:
                 continue
             cname = f"{case.category}/{case.template}#s{case.seed}"
-            if name_filter and name_filter not in cname:
+            if not _matches_filter(cname, filters):
                 continue
             # Prefer distinct templates before repeating the same template
             tkey = f"{case.category}/{case.template}"
@@ -738,46 +822,51 @@ def run_suite_oracle(
     timeout_s: float,
     strict_warnings: bool,
     keep_dir: Optional[Path],
-    name_filter: str,
+    filters: Sequence[str],
+    jobs: int,
     verbose: bool,
 ) -> List[RunResult]:
-    cases = _collect_accepted_oracle_cases(oracle_seeds, selfhost_bin, stage0_bin, workdir, name_filter)
-    results: List[RunResult] = []
+    cases = _collect_accepted_oracle_cases(oracle_seeds, selfhost_bin, stage0_bin, workdir, filters)
+    tasks: List[Callable[[], RunResult]] = []
+
+    def _make_checker(c: safety_oracle.GeneratedCase, comp: str):
+        def _check(rc: int, out: str, err: str) -> Tuple[str, str]:
+            finding = safety_oracle.verify_runtime_output(c, f"c11-{comp}", rc, out, err, False)
+            if finding is None:
+                return "PASS", ""
+            if rc != 0:
+                return "CRASH", f"{finding.kind}: {finding.summary}"
+            return "WRONG_OUT", f"{finding.kind}: {finding.summary}"
+        return _check
+
     for case, src_qq in cases:
         case_name = f"{case.category}/{case.template}#s{case.seed}"
-
-        def _make_checker(c: safety_oracle.GeneratedCase, comp: str):
-            def _check(rc: int, out: str, err: str) -> Tuple[str, str]:
-                finding = safety_oracle.verify_runtime_output(c, f"c11-{comp}", rc, out, err, False)
-                if finding is None:
-                    return "PASS", ""
-                if rc != 0:
-                    return "CRASH", f"{finding.kind}: {finding.summary}"
-                return "WRONG_OUT", f"{finding.kind}: {finding.summary}"
-            return _check
-
         for cname, cbin in compilers:
-            res = _emit_compile_run_c11(
-                suite="oracle",
-                case_name=case_name,
-                compiler_name=cname,
-                compiler_bin=cbin,
-                src_qq=src_qq,
-                workdir=src_qq.parent,
-                timeout_s=timeout_s,
-                strict_warnings=strict_warnings,
-                keep_dir=keep_dir,
-                cwd=str(src_qq.parent),
-                check_output_fn=_make_checker(case, cname),
-            )
-            results.append(res)
-            if verbose or res.status != "PASS":
-                print(
-                    f"  [{res.status:<9}] oracle   {case_name:<46} ({cname:<8}) {res.elapsed_s:5.2f}s"
-                    + (f"  {res.detail}" if res.detail else ""),
-                    flush=True,
+            tasks.append(
+                lambda cn=case_name, cmp_n=cname, cmp_b=cbin, sq=src_qq, chk=_make_checker(case, cname): _emit_compile_run_c11(
+                    suite="oracle",
+                    case_name=cn,
+                    compiler_name=cmp_n,
+                    compiler_bin=cmp_b,
+                    src_qq=sq,
+                    workdir=sq.parent,
+                    timeout_s=timeout_s,
+                    strict_warnings=strict_warnings,
+                    keep_dir=keep_dir,
+                    cwd=str(sq.parent),
+                    check_output_fn=chk,
                 )
-    return results
+            )
+
+    return _run_parallel(
+        tasks,
+        jobs,
+        verbose,
+        lambda res: (
+            f"  [{res.status:<9}] oracle   {res.case_name:<46} ({res.compiler:<8}) {res.elapsed_s:5.2f}s"
+            + (f"  {res.detail}" if res.detail else "")
+        ),
+    )
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -798,16 +887,32 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument("--oracle-seeds", type=int, default=60, help="Number of accepted safety_oracle cases to sanitize (default: 60)")
     ap.add_argument("--strict-warnings", action="store_true", help="Pass -Werror and reject any clang warnings")
-    ap.add_argument("--filter", default="", help="Optional substring filter on case names")
+    ap.add_argument(
+        "--filter",
+        action="append",
+        default=[],
+        help="Substring filter on case names (repeatable or comma-separated)",
+    )
+    ap.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 8),
+        help="Parallel worker count (default: min(cpu_count, 8))",
+    )
     ap.add_argument("--timeout", type=float, default=30.0, help="Per-run timeout in seconds (default: 30)")
     ap.add_argument("--keep-repros", default="", help="Optional directory to preserve failing .qq/.c/log repros")
     ap.add_argument("--json-out", default="", help="Optional JSON report path")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print PASS runs as well as failures")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    filters = _parse_filters(args.filter)
     selfhost_bin = (ROOT / args.qq).resolve() if not os.path.isabs(args.qq) else Path(args.qq).resolve()
     stage0_bin = (ROOT / args.qqc).resolve() if not os.path.isabs(args.qqc) else Path(args.qqc).resolve()
 
@@ -827,7 +932,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_start = time.monotonic()
     all_results: List[RunResult] = []
 
-    print(f"=== qq ASan+UBSan C11 Sanitizer Gate (suite={args.suite}, strict_warnings={args.strict_warnings}) ===", flush=True)
+    print(
+        f"=== qq ASan+UBSan C11 Sanitizer Gate (suite={args.suite}, jobs={args.jobs}, strict_warnings={args.strict_warnings}) ===",
+        flush=True,
+    )
     print(f"Compilers : selfhost={selfhost_bin}", flush=True)
     print(f"            stage0={stage0_bin}", flush=True)
     print(f"Clang     : {CLANG_BIN} {' '.join(CLANG_SAN_FLAGS)}", flush=True)
@@ -840,17 +948,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.suite in ("all", "stdlib"):
             print("\n[Suite 1/4: stdlib — Adversarial Stdlib Torture Cases]", flush=True)
             all_results.extend(
-                run_suite_stdlib(compilers, workdir, args.timeout, args.strict_warnings, keep_dir, args.filter, args.verbose)
+                run_suite_stdlib(compilers, workdir, args.timeout, args.strict_warnings, keep_dir, filters, args.jobs, args.verbose)
             )
         if args.suite in ("all", "examples"):
             print("\n[Suite 2/4: examples — Runnable main() + Inline Test Examples]", flush=True)
             all_results.extend(
-                run_suite_examples(compilers, workdir, wrapper_dir, args.timeout, args.strict_warnings, keep_dir, args.filter, args.verbose)
+                run_suite_examples(
+                    compilers, workdir, wrapper_dir, args.timeout, args.strict_warnings, keep_dir, filters, args.jobs, args.verbose
+                )
             )
         if args.suite in ("all", "tests"):
             print("\n[Suite 3/4: tests — All std/*.qq Inline Test Harnesses]", flush=True)
             all_results.extend(
-                run_suite_std_tests(compilers, wrapper_dir, args.timeout, keep_dir, args.filter, args.verbose)
+                run_suite_std_tests(compilers, wrapper_dir, args.timeout, keep_dir, filters, args.jobs, args.verbose)
             )
         if args.suite in ("all", "oracle"):
             print(f"\n[Suite 4/4: oracle — {args.oracle_seeds} Accepted safety_oracle.py Cases (Waves 1-4)]", flush=True)
@@ -864,7 +974,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.timeout,
                     args.strict_warnings,
                     keep_dir,
-                    args.filter,
+                    filters,
+                    args.jobs,
                     args.verbose,
                 )
             )

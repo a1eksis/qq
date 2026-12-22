@@ -19,6 +19,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import os
 import re
 import shutil
@@ -26,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -973,6 +976,7 @@ def run_case(
     workdir: Path,
     timeout_s: float,
     keep_dir: Optional[Path],
+    run_sem: Optional[threading.Semaphore] = None,
 ) -> RunResult:
     t0 = time.monotonic()
     env = _base_env()
@@ -1021,9 +1025,10 @@ def run_case(
             repro_c=rc_p,
         )
 
-    # 3. Execute under strict TSAN_OPTIONS
+    # 3. Execute under strict TSAN_OPTIONS (bounded concurrency avoids thread oversubscription on small runners)
     eff_to = max(timeout_s, case.timeout_s)
-    rc, rout, rerr, to = _run_cmd([str(bin_path)], timeout_s=eff_to, cwd=str(ROOT), env=env)
+    with (run_sem or nullcontext()):
+        rc, rout, rerr, to = _run_cmd([str(bin_path)], timeout_s=eff_to, cwd=str(ROOT), env=env)
     elapsed = time.monotonic() - t0
 
     if to:
@@ -1133,6 +1138,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Which C11 emitter(s) to test (default: both)",
     )
     ap.add_argument("--filter", default="", help="Optional substring filter on case names")
+    ap.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 8),
+        help="Parallel worker count (default: min(cpu_count, 8))",
+    )
     ap.add_argument("--timeout", type=float, default=30.0, help="Per-run timeout in seconds (default: 30)")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print PASS runs as well as failures")
     ap.add_argument(
@@ -1142,7 +1154,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="",
         help="Directory to preserve failing .qq/.c/log repros (default if flag given without path: /tmp/qq_tsan_repros)",
     )
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1177,20 +1192,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     cv_line = (cv_out.splitlines()[0].strip() if cv_out.strip() else "unknown")
     print(f"Clang        : {CLANG_BIN} ({cv_line}) {' '.join(CLANG_TSAN_FLAGS)}", flush=True)
     print(f"TSAN_OPTIONS : {TSAN_OPTIONS}", flush=True)
-    print(f"Cases        : {len(selected)} ({', '.join(c.name for c in selected)})\n", flush=True)
+    print(f"Cases        : {len(selected)} ({', '.join(c.name for c in selected)}) [jobs={args.jobs}]\n", flush=True)
+
+    pairs = [(case, cname, cbin) for case in selected for cname, cbin in compilers]
+    print_lock = threading.Lock()
+    run_sem = threading.Semaphore(max(1, min(args.jobs, (os.cpu_count() or 2) // 2, 4)))
+
+    def _emit_row(res: RunResult) -> None:
+        if args.verbose or res.status != "PASS":
+            extra = f"  {res.detail}" if res.detail else ""
+            with print_lock:
+                print(
+                    f"  [{res.status:<15}] {res.case_name:<26} ({res.compiler:<8}) {res.elapsed_s:5.2f}s{extra}",
+                    flush=True,
+                )
 
     with tempfile.TemporaryDirectory(prefix="qq_tsan_gate_") as td:
         workdir = Path(td)
-        for case in selected:
-            for cname, cbin in compilers:
+        if args.jobs <= 1 or len(pairs) <= 1:
+            for case, cname, cbin in pairs:
                 res = run_case(case, cname, cbin, workdir, args.timeout, keep_dir)
                 results.append(res)
-                if args.verbose or res.status != "PASS":
-                    extra = f"  {res.detail}" if res.detail else ""
-                    print(
-                        f"  [{res.status:<15}] {case.name:<26} ({cname:<8}) {res.elapsed_s:5.2f}s{extra}",
-                        flush=True,
-                    )
+                _emit_row(res)
+        else:
+            ordered: List[Optional[RunResult]] = [None] * len(pairs)
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(pairs))) as pool:
+                futs = {
+                    pool.submit(run_case, case, cname, cbin, workdir, args.timeout, keep_dir, run_sem): idx
+                    for idx, (case, cname, cbin) in enumerate(pairs)
+                }
+                for fut in as_completed(futs):
+                    idx = futs[fut]
+                    res = fut.result()
+                    ordered[idx] = res
+                    _emit_row(res)
+            results.extend(r for r in ordered if r is not None)
 
     elapsed = time.monotonic() - t_start
     print(f"\n=== Summary ({len(results)} runs in {elapsed:.2f}s) ===")

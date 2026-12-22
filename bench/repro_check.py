@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STD_DIR = os.path.join(ROOT, "std")
@@ -201,11 +202,9 @@ def file_result(name: str, ra: subprocess.CompletedProcess[bytes], pa: str,
     return Row(name, "FAIL", ha, hb, diff_summary(da, db))
 
 
-def compare_stdout(name: str, cmd_a: list[str], cmd_b: list[str],
-                   cwd_a: str, cwd_b: str, ea: dict[str, str], eb: dict[str, str],
-                   expect_rc: Optional[int] = 0, expect_json: Optional[dict] = None) -> Row:
-    ra = run(cmd_a, cwd_a, ea)
-    rb = run(cmd_b, cwd_b, eb)
+def stdout_result(name: str, cmd_a: list[str], ra: subprocess.CompletedProcess[bytes],
+                  rb: subprocess.CompletedProcess[bytes],
+                  expect_rc: Optional[int] = 0, expect_json: Optional[dict] = None) -> Row:
     if expect_rc is not None and (ra.returncode != expect_rc or rb.returncode != expect_rc):
         return Row(name, "FAIL", "—", "—", f"rc={ra.returncode}/{rb.returncode} (want {expect_rc})")
     da, db = ra.stdout + b"\x00" + ra.stderr, rb.stdout + b"\x00" + rb.stderr
@@ -220,6 +219,14 @@ def compare_stdout(name: str, cmd_a: list[str], cmd_b: list[str],
         if expect_json and (not isinstance(data, dict) or any(data.get(k) != v for k, v in expect_json.items())):
             return Row(name, "FAIL", ha, hb, f"unexpected result: {str(data)[:240]}")
     return Row(name, "PASS", ha, hb, f"{len(ra.stdout):,} B")
+
+
+def compare_stdout(name: str, cmd_a: list[str], cmd_b: list[str],
+                   cwd_a: str, cwd_b: str, ea: dict[str, str], eb: dict[str, str],
+                   expect_rc: Optional[int] = 0, expect_json: Optional[dict] = None) -> Row:
+    ra = run(cmd_a, cwd_a, ea)
+    rb = run(cmd_b, cwd_b, eb)
+    return stdout_result(name, cmd_a, ra, rb, expect_rc=expect_rc, expect_json=expect_json)
 
 
 def check_strings_leak(path: str, label: str) -> Row:
@@ -261,7 +268,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--skip-selfhost", action="store_true", help="Skip selfhost/src/main.qq self-compile checks")
     ap.add_argument("--include-selfhost", action="store_true", help="Force-enable selfhost self-compile checks")
     ap.add_argument("--strict", action="store_true", help="Treat missing optional binaries/fixtures as FAIL")
-    return ap.parse_args(argv)
+    ap.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 1, 8),
+                    help="Parallel worker count (default: min(cpu_count, 8))")
+    args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    return args
 
 
 def main(argv: list[str]) -> int:
@@ -286,200 +298,278 @@ def main(argv: list[str]) -> int:
         ea = make_env(f"{tmp}/home_a", f"{tmp}/tmp_a", "UTC", "C", "alice", 1700000000)
         eb = make_env(f"{tmp}/home_b", f"{tmp}/tmp_b", "Asia/Tokyo", "en_US.UTF-8", "bob", 1800000000)
 
-        def add_skip(name: str, reason: str) -> None:
-            rows.append(Row(name, "FAIL" if args.strict else "SKIP", "—", "—", reason))
+        # Schedule heavy builds first (LPT) while keeping final table rows in exact canonical order.
+        resolvers: list[Callable[[], list[Row]]] = []
 
-        def compare_basenames(label: str, stem: str, cmd: list[str]) -> None:
-            pa = f"{oa}/{stem}_alpha"
-            ra = run([*cmd, "-o", pa], da, ea)
-            for case, suffix in (("same", "alpha"), ("diff", "beta")):
-                pb = f"{ob}/{stem}_{suffix}"
-                rb = run([*cmd, "-o", pb], db, eb)
-                rows.append(file_result(f"{label}:{case}", ra, pa, rb, pb))
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            def add_row(row: Row) -> None:
+                resolvers.append(lambda r=row: [r])
 
-        # 1. All 7 direct targets (hello/bare), same & diff basename
-        for t in DIRECT_TARGETS:
-            src = "bare.qq" if t.endswith("-raw") else "hello.qq"
-            compare_basenames(f"{src}:{t}", f"d_{t}", [qq, "build", "-t", t, src])
+            def add_skip(name: str, reason: str) -> None:
+                add_row(Row(name, "FAIL" if args.strict else "SKIP", "—", "—", reason))
 
-        # PE32+ TimeDateStamp == 0
-        pe_path = f"{oa}/d_x86_64-windows_alpha"
-        if os.path.isfile(pe_path):
-            rows.append(check_pe_timestamp(pe_path))
+            def submit_files(name: str, cmd_a: list[str], pa: str, cmd_b: list[str], pb: str,
+                             cwd_a: str, cwd_b: str, env_a: dict[str, str], env_b: dict[str, str]):
+                fa = pool.submit(run, cmd_a, cwd_a, env_a)
+                fb = pool.submit(run, cmd_b, cwd_b, env_b)
+                return lambda: [file_result(name, fa.result(), pa, fb.result(), pb)]
 
-        # 1b. Multi-module (const + assert) & rich (iface + std/crypto + req + trap) fixtures
-        for t in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "wasm32", "c11"):
-            pa, pb = f"{oa}/mm_{t}_alpha", f"{ob}/mm_{t}_beta"
-            rows.append(compare_files(f"mm.qq:{t}:diff", [qq, "build", "-t", t, "mm.qq", "-o", pa], pa,
-                                      [qq, "build", "-t", t, "mm.qq", "-o", pb], pb, da, db, ea, eb))
-        for t in ("aarch64", "aarch64-linux", "c11"):
-            pa, pb = f"{oa}/rich_{t}_alpha", f"{ob}/rich_{t}_beta"
-            rows.append(compare_files(f"rich.qq:{t}:diff", [qq, "build", "-t", t, "rich.qq", "-o", pa], pa,
-                                      [qq, "build", "-t", t, "rich.qq", "-o", pb], pb, da, db, ea, eb))
+            def submit_stdout(name: str, cmd_a: list[str], cmd_b: list[str],
+                              cwd_a: str, cwd_b: str, env_a: dict[str, str], env_b: dict[str, str],
+                              expect_rc: Optional[int] = 0, expect_json: Optional[dict] = None):
+                fa = pool.submit(run, cmd_a, cwd_a, env_a)
+                fb = pool.submit(run, cmd_b, cwd_b, env_b)
+                return lambda: [stdout_result(name, cmd_a, fa.result(), fb.result(), expect_rc=expect_rc, expect_json=expect_json)]
 
-        # 2. c11 & native (-O0, -O2, -O3 --release) on bin/qq
-        for lbl, flags in (
-            ("c11", ("-t", "c11")),
-            ("native-O0", ("-t", "native", "-O0")),
-            ("native-O2", ("-t", "native", "-O2")),
-            ("native-O3", ("-t", "native", "-O3", "--release")),
-        ):
-            compare_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
+            def submit_basenames(label: str, stem: str, cmd: list[str]):
+                pa = f"{oa}/{stem}_alpha"
+                ps = f"{ob}/{stem}_alpha"
+                pd = f"{ob}/{stem}_beta"
+                fa = pool.submit(run, [*cmd, "-o", pa], da, ea)
+                fs = pool.submit(run, [*cmd, "-o", ps], db, eb)
+                fd = pool.submit(run, [*cmd, "-o", pd], db, eb)
+                return fa, pa, (lambda: [
+                    file_result(f"{label}:same", fa.result(), pa, fs.result(), ps),
+                    file_result(f"{label}:diff", fa.result(), pa, fd.result(), pd),
+                ])
 
-        rows.append(compare_files("hello.qq:c11:abs-path", [qq, "build", "-t", "c11", f"{da}/hello.qq", "-o", f"{oa}/abs.c"], f"{oa}/abs.c",
-                                  [qq, "build", "-t", "c11", f"{db}/hello.qq", "-o", f"{ob}/abs.c"], f"{ob}/abs.c", da, db, ea, eb))
+            # Pre-launch the slowest independent tasks (selfhost wasm32 + consec-1s sleep) at t=0.
+            do_selfhost = args.include_selfhost or (not args.skip_selfhost)
+            selfhost_resolvers: list[Callable[[], list[Row]]] = []
+            if do_selfhost and os.path.isfile(SELFHOST_MAIN):
+                sh_map: dict[str, Callable[[], list[Row]]] = {}
+                for t in ("wasm32", "c11", "aarch64"):
+                    pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
+                    sh_map[t] = submit_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
+                                             [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb)
+                for t in ("c11", "aarch64", "wasm32"):
+                    selfhost_resolvers.append(sh_map[t])
 
-        # 3. Consecutive runs 1s apart in Env A (identical output path)
-        consec_targets = (
-            ("aarch64", ("-t", "aarch64")),
-            ("x86_64-windows", ("-t", "x86_64-windows")),
-            ("c11", ("-t", "c11")),
-            ("native-O0", ("-t", "native", "-O0")),
-            ("native-O3", ("-t", "native", "-O3", "--release")),
-        )
-        for lbl, flags in consec_targets:
-            p = f"{oa}/con_{lbl}"
-            run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
-            if os.path.isfile(p):
-                os.link(p, f"{p}.ref")  # Keep the old inode to catch in-place writes.
-        time.sleep(1.05)
-        for lbl, flags in consec_targets:
-            p = f"{oa}/con_{lbl}"
-            ref = f"{p}.ref"
-            r = run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
-            if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
-                rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", f"rc={r.returncode}"))
-            elif os.path.samefile(p, ref):
-                rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", "rewrote previous output in place"))
-            else:
-                d1, d2 = open(ref, "rb").read(), open(p, "rb").read()
-                h1, h2 = sha12(d1), sha12(d2)
-                rows.append(Row(f"consec-1s:{lbl}", "PASS" if d1 == d2 else "FAIL", h1, h2,
-                                f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
-
-        # 4. bin/qq vs direct-backend binary across all 7 direct targets + c11
-        if is_exec(qq_direct):
-            for t in (*DIRECT_TARGETS, "c11"):
-                src = "bare.qq" if t.endswith("-raw") else "hello.qq"
-                pa, pb = f"{oa}/vs_{t}", f"{ob}/vs_{t}"
-                rows.append(compare_files(f"qq-vs-{DIRECT_TAG}:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
-                                          [qq_direct, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
-        else:
-            add_skip(f"qq-vs-{DIRECT_TAG}:*", f"missing {qq_direct}")
-
-        # 5. Stage 0 qqc (c11, native-O0, native-O3)
-        if args.skip_stage0:
-            rows.append(Row("stage0:*", "SKIP", "—", "—", "--skip-stage0"))
-        elif is_exec(stage0):
-            rows.append(compare_stdout("tool:version", [qq, "--version"], [stage0, "-V"], da, db, ea, eb))
-            for lbl, flags in (
+            consec_targets = (
+                ("aarch64", ("-t", "aarch64")),
+                ("x86_64-windows", ("-t", "x86_64-windows")),
                 ("c11", ("-t", "c11")),
                 ("native-O0", ("-t", "native", "-O0")),
                 ("native-O3", ("-t", "native", "-O3", "--release")),
+            )
+
+            def _run_consec() -> list[Row]:
+                for lbl, flags in consec_targets:
+                    p = f"{oa}/con_{lbl}"
+                    run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+                    if os.path.isfile(p):
+                        os.link(p, f"{p}.ref")  # Keep the old inode to catch in-place writes.
+                time.sleep(1.05)
+                out_rows: list[Row] = []
+                for lbl, flags in consec_targets:
+                    p = f"{oa}/con_{lbl}"
+                    ref = f"{p}.ref"
+                    r = run([qq, "build", *flags, "hello.qq", "-o", p], da, ea)
+                    if r.returncode != 0 or not os.path.isfile(ref) or not os.path.isfile(p):
+                        out_rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", f"rc={r.returncode}"))
+                    elif os.path.samefile(p, ref):
+                        out_rows.append(Row(f"consec-1s:{lbl}", "FAIL", "—", "—", "rewrote previous output in place"))
+                    else:
+                        d1, d2 = open(ref, "rb").read(), open(p, "rb").read()
+                        h1, h2 = sha12(d1), sha12(d2)
+                        out_rows.append(Row(f"consec-1s:{lbl}", "PASS" if d1 == d2 else "FAIL", h1, h2,
+                                            f"{len(d1):,} B" if d1 == d2 else diff_summary(d1, d2)))
+                return out_rows
+
+            f_consec = pool.submit(_run_consec)
+
+            # 1. All 7 direct targets (hello/bare), same & diff basename
+            pe_fut = None
+            pe_path = f"{oa}/d_x86_64-windows_alpha"
+            for t in DIRECT_TARGETS:
+                src = "bare.qq" if t.endswith("-raw") else "hello.qq"
+                fa, pa, res_fn = submit_basenames(f"{src}:{t}", f"d_{t}", [qq, "build", "-t", t, src])
+                resolvers.append(res_fn)
+                if t == "x86_64-windows":
+                    pe_fut = fa
+                    pe_path = pa
+
+            # PE32+ TimeDateStamp == 0
+            def _resolve_pe(f=pe_fut, p=pe_path) -> list[Row]:
+                if f is not None:
+                    f.result()
+                return [check_pe_timestamp(p)] if os.path.isfile(p) else []
+
+            resolvers.append(_resolve_pe)
+
+            # 1b. Multi-module (const + assert) & rich (iface + std/crypto + req + trap) fixtures
+            for t in ("aarch64", "aarch64-linux", "x86_64-linux", "x86_64-windows", "wasm32", "c11"):
+                pa, pb = f"{oa}/mm_{t}_alpha", f"{ob}/mm_{t}_beta"
+                resolvers.append(submit_files(f"mm.qq:{t}:diff", [qq, "build", "-t", t, "mm.qq", "-o", pa], pa,
+                                              [qq, "build", "-t", t, "mm.qq", "-o", pb], pb, da, db, ea, eb))
+            for t in ("aarch64", "aarch64-linux", "c11"):
+                pa, pb = f"{oa}/rich_{t}_alpha", f"{ob}/rich_{t}_beta"
+                resolvers.append(submit_files(f"rich.qq:{t}:diff", [qq, "build", "-t", t, "rich.qq", "-o", pa], pa,
+                                              [qq, "build", "-t", t, "rich.qq", "-o", pb], pb, da, db, ea, eb))
+
+            # 2. c11 & native (-O0, -O2, -O3 --release) on bin/qq
+            for lbl, flags in (
+                ("c11", ("-t", "c11")),
+                ("native-O0", ("-t", "native", "-O0")),
+                ("native-O2", ("-t", "native", "-O2")),
+                ("native-O3", ("-t", "native", "-O3", "--release")),
             ):
-                compare_basenames(f"stage0:{lbl}", f"s0_{lbl}", [stage0, "build", *flags, "hello.qq"])
-        else:
-            add_skip("stage0:*", f"missing {stage0}")
+                _, _, res_fn = submit_basenames(f"hello.qq:{lbl}", f"h_{lbl}", [qq, "build", *flags, "hello.qq"])
+                resolvers.append(res_fn)
 
-        # 6. Selfhost self-compile (c11, aarch64, wasm32)
-        do_selfhost = args.include_selfhost or (not args.skip_selfhost)
-        if not do_selfhost:
-            rows.append(Row("selfhost:*", "SKIP", "—", "—", "--skip-selfhost"))
-        elif os.path.isfile(SELFHOST_MAIN):
-            for t in ("c11", "aarch64", "wasm32"):
-                pa, pb = f"{oa}/sh_{t}_alpha", f"{ob}/sh_{t}_beta"
-                rows.append(compare_files(f"selfhost:{t}:diff", [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pa], pa,
-                                          [qq, "build", "-t", t, SELFHOST_MAIN, "-o", pb], pb, da, db, ea, eb))
-        else:
-            add_skip("selfhost:*", f"missing {SELFHOST_MAIN}")
+            resolvers.append(submit_files(
+                "hello.qq:c11:abs-path",
+                [qq, "build", "-t", "c11", f"{da}/hello.qq", "-o", f"{oa}/abs.c"], f"{oa}/abs.c",
+                [qq, "build", "-t", "c11", f"{db}/hello.qq", "-o", f"{ob}/abs.c"], f"{ob}/abs.c",
+                da, db, ea, eb,
+            ))
 
-        # 7. Tooling outputs
-        for lbl, targs, erc in (
-            ("tool:sigs", ["sigs", "--no-deps", "rich.qq"], 0),
-            ("tool:sigs-lines-json", ["sigs", "--lines", "--json", "mm.qq"], 0),
-            ("tool:map", ["map", "rich.qq"], 0),
-            ("tool:map-summary", ["map", "--summary", "rich.qq"], 0),
-            ("tool:map-lines-json", ["map", "--lines", "--json", "mm.qq"], 0),
-            ("tool:fmt", ["fmt", "rich.qq"], 0),
-            ("tool:check-json-ok", ["check", "--json", "mm.qq"], 0),
-            ("tool:check-json-err", ["check", "--json", "err.qq"], 1),
-            ("tool:safety-json", ["safety", "--json", "rich.qq"], 0),
-        ):
-            rows.append(compare_stdout(lbl, [qq, *targs], [qq, *targs], da, db, ea, eb, expect_rc=erc))
+            # 3. Consecutive runs 1s apart in Env A (identical output path)
+            resolvers.append(lambda f=f_consec: f.result())
 
-        # Presets preserve status, stdout and stderr, including diagnostics.
-        for key, full, tail, rc in (
-            ("c", ["check", "--compact"], ["err.qq"], 1),
-            ("t", ["test", "--fail-only"], ["-t", "interp", "-k", "cli", "bare.qq", "suite.qq"], 0),
-            ("d", ["test", "--diff", "--fail-only"], ["-t", "interp", "-k", "cli", "--json", "suite.qq"], 0),
-            ("s", ["sigs", "--no-deps", "--lines"], ["mm.qq"], 0),
-            ("m", ["map", "--summary"], ["rich.qq"], 0),
-            ("x", ["context", "--dense"], ["helper", "rich.qq"], 0),
-            ("v", ["verify", "--brief"], ["bare.qq"], 0),
-        ):
-            rows.append(compare_stdout(f"tool:preset-{key}", [qq, key, *tail], [qq, *full, *tail],
-                                       da, db, ea, eb, expect_rc=rc))
-
-        cmd = [qq, "test", "-t", "interp", "--json", "suite.qq", "skip.qq", "err.qq"]
-        rows.append(compare_stdout("tool:test-json-mixed", cmd, cmd, da, db, ea, eb, expect_rc=1, expect_json={
-            "total": 4, "passed": 1, "failed": 2, "skipped": 1,
-            "cases": [{"file": "suite.qq", "name": "filtered", "ok": False},
-                      {"file": "suite.qq", "name": "cli", "ok": True},
-                      {"file": "skip.qq", "name": "foreign", "skipped": True, "ok": False},
-                      {"file": "err.qq", "name": "<check>", "ok": False}],
-        }))
-        cmd = [qq, "c", "--fix", "--dry-run", "--json", "fix.qq"]
-        rows.append(compare_stdout("tool:fix-json-preview", cmd, cmd, da, db, ea, eb, expect_rc=1,
-                                   expect_json={"ok": False, "fixed": 1,
-                                                "edits": [{"file": "fix.qq", "p": [6, 6], "s": " uses io"}]}))
-        for label, extra, rc, want in (
-            ("reject", ["bad.qq"], 1, b'main(): puts("preview")\n'),
-            ("accept", [], 0, b'main() uses io: puts("preview")\n'),
-        ):
-            cmd = [qq, "c", "--fix", "--atomic", "--json", "fix.qq", *extra]
-            row = compare_stdout(f"tool:fix-{label}", cmd, cmd, da, db, ea, eb, expect_rc=rc,
-                                 expect_json={"ok": False} if rc else {"ok": True, "fixed": 1})
-            if any((Path(d) / "fix.qq").read_bytes() != want for d in (da, db)):
-                row = Row(row.name, "FAIL", "—", "—", "unexpected source after repair")
-            rows.append(row)
-        cmd = [qq, "x", "helper", "-b", "32", "rich.qq"]
-        row = compare_stdout("tool:context-budget", cmd, cmd, da, db, ea, eb)
-        sample = run(cmd, da, ea).stdout
-        if len(sample) > 32 or not sample.endswith(b"...\n") or b"helper" not in sample:
-            row = Row(row.name, "FAIL", "—", "—", "unexpected bounded context")
-        rows.append(row)
-
-        rows.append(compare_files("tool:doc", [qq, "doc", "-o", f"{oa}/doc.md", "rich.qq"], f"{oa}/doc.md",
-                                  [qq, "doc", "-o", f"{ob}/doc.md", "rich.qq"], f"{ob}/doc.md", da, db, ea, eb))
-
-        if os.path.isfile(VERIFY_EX):
-            sa, sb = f"{oa}/smt", f"{ob}/smt"
-            os.makedirs(sa); os.makedirs(sb)
-            rva = run([qq, "verify", "--smt-dir", sa, VERIFY_EX], da, ea)
-            rvb = run([qq, "verify", "--smt-dir", sb, VERIFY_EX], db, eb)
-            fa, fb = sorted(os.listdir(sa)), sorted(os.listdir(sb))
-            if rva.returncode != 0 or rvb.returncode != 0:
-                rows.append(Row("tool:verify-smt", "FAIL", "—", "—", f"rc={rva.returncode}/{rvb.returncode}"))
+            # 4. bin/qq vs direct-backend binary across all 7 direct targets + c11
+            if is_exec(qq_direct):
+                for t in (*DIRECT_TARGETS, "c11"):
+                    src = "bare.qq" if t.endswith("-raw") else "hello.qq"
+                    pa, pb = f"{oa}/vs_{t}", f"{ob}/vs_{t}"
+                    resolvers.append(submit_files(f"qq-vs-{DIRECT_TAG}:{t}", [qq, "build", "-t", t, src, "-o", pa], pa,
+                                                  [qq_direct, "build", "-t", t, src, "-o", pb], pb, da, da, ea, ea))
             else:
-                ba = rva.stdout + b"".join(f.encode() + open(f"{sa}/{f}", "rb").read() for f in fa)
-                bb = rvb.stdout + b"".join(f.encode() + open(f"{sb}/{f}", "rb").read() for f in fb)
-                ha, hb = sha12(ba), sha12(bb)
-                if ba == bb and fa == fb:
-                    rows.append(Row("tool:verify-smt", "PASS", ha, hb, f"{len(fa)} .smt2 files"))
-                else:
-                    rows.append(Row("tool:verify-smt", "FAIL", ha, hb, f"files={len(fa)}/{len(fb)} {diff_summary(ba, bb)}"))
-        else:
-            add_skip("tool:verify-smt", f"missing {VERIFY_EX}")
+                add_skip(f"qq-vs-{DIRECT_TAG}:*", f"missing {qq_direct}")
 
-        rows.append(compare_files("tool:sync-lock", [qq, "sync"], f"{da}/qq.lock",
-                                  [qq, "sync"], f"{db}/qq.lock", da, db, ea, eb))
+            # 5. Stage 0 qqc (c11, native-O0, native-O3)
+            if args.skip_stage0:
+                add_row(Row("stage0:*", "SKIP", "—", "—", "--skip-stage0"))
+            elif is_exec(stage0):
+                resolvers.append(submit_stdout("tool:version", [qq, "--version"], [stage0, "-V"], da, db, ea, eb))
+                for lbl, flags in (
+                    ("c11", ("-t", "c11")),
+                    ("native-O0", ("-t", "native", "-O0")),
+                    ("native-O3", ("-t", "native", "-O3", "--release")),
+                ):
+                    _, _, res_fn = submit_basenames(f"stage0:{lbl}", f"s0_{lbl}", [stage0, "build", *flags, "hello.qq"])
+                    resolvers.append(res_fn)
+            else:
+                add_skip("stage0:*", f"missing {stage0}")
 
-        # 8. strings leak checks on bin/qq and direct-backend binary
-        rows.append(check_strings_leak(qq, "qq"))
-        if is_exec(qq_direct):
-            rows.append(check_strings_leak(qq_direct, DIRECT_NAME))
-        else:
-            add_skip(f"strings:{DIRECT_NAME}", f"missing {qq_direct}")
+            # 6. Selfhost self-compile (c11, aarch64, wasm32)
+            if not do_selfhost:
+                add_row(Row("selfhost:*", "SKIP", "—", "—", "--skip-selfhost"))
+            elif selfhost_resolvers:
+                resolvers.extend(selfhost_resolvers)
+            else:
+                add_skip("selfhost:*", f"missing {SELFHOST_MAIN}")
+
+            # 7. Tooling outputs
+            for lbl, targs, erc in (
+                ("tool:sigs", ["sigs", "--no-deps", "rich.qq"], 0),
+                ("tool:sigs-lines-json", ["sigs", "--lines", "--json", "mm.qq"], 0),
+                ("tool:map", ["map", "rich.qq"], 0),
+                ("tool:map-summary", ["map", "--summary", "rich.qq"], 0),
+                ("tool:map-lines-json", ["map", "--lines", "--json", "mm.qq"], 0),
+                ("tool:fmt", ["fmt", "rich.qq"], 0),
+                ("tool:check-json-ok", ["check", "--json", "mm.qq"], 0),
+                ("tool:check-json-err", ["check", "--json", "err.qq"], 1),
+                ("tool:safety-json", ["safety", "--json", "rich.qq"], 0),
+            ):
+                resolvers.append(submit_stdout(lbl, [qq, *targs], [qq, *targs], da, db, ea, eb, expect_rc=erc))
+
+            # Presets preserve status, stdout and stderr, including diagnostics.
+            for key, full, tail, rc in (
+                ("c", ["check", "--compact"], ["err.qq"], 1),
+                ("t", ["test", "--fail-only"], ["-t", "interp", "-k", "cli", "bare.qq", "suite.qq"], 0),
+                ("d", ["test", "--diff", "--fail-only"], ["-t", "interp", "-k", "cli", "--json", "suite.qq"], 0),
+                ("s", ["sigs", "--no-deps", "--lines"], ["mm.qq"], 0),
+                ("m", ["map", "--summary"], ["rich.qq"], 0),
+                ("x", ["context", "--dense"], ["helper", "rich.qq"], 0),
+                ("v", ["verify", "--brief"], ["bare.qq"], 0),
+            ):
+                resolvers.append(submit_stdout(f"tool:preset-{key}", [qq, key, *tail], [qq, *full, *tail],
+                                               da, db, ea, eb, expect_rc=rc))
+
+            cmd_mixed = [qq, "test", "-t", "interp", "--json", "suite.qq", "skip.qq", "err.qq"]
+            resolvers.append(submit_stdout("tool:test-json-mixed", cmd_mixed, cmd_mixed, da, db, ea, eb, expect_rc=1, expect_json={
+                "total": 4, "passed": 1, "failed": 2, "skipped": 1,
+                "cases": [{"file": "suite.qq", "name": "filtered", "ok": False},
+                          {"file": "suite.qq", "name": "cli", "ok": True},
+                          {"file": "skip.qq", "name": "foreign", "skipped": True, "ok": False},
+                          {"file": "err.qq", "name": "<check>", "ok": False}],
+            }))
+
+            def _run_fix_chain() -> list[Row]:
+                out_rows: list[Row] = []
+                cmd = [qq, "c", "--fix", "--dry-run", "--json", "fix.qq"]
+                out_rows.append(compare_stdout("tool:fix-json-preview", cmd, cmd, da, db, ea, eb, expect_rc=1,
+                                               expect_json={"ok": False, "fixed": 1,
+                                                            "edits": [{"file": "fix.qq", "p": [6, 6], "s": " uses io"}]}))
+                for label, extra, rc, want in (
+                    ("reject", ["bad.qq"], 1, b'main(): puts("preview")\n'),
+                    ("accept", [], 0, b'main() uses io: puts("preview")\n'),
+                ):
+                    cmd = [qq, "c", "--fix", "--atomic", "--json", "fix.qq", *extra]
+                    row = compare_stdout(f"tool:fix-{label}", cmd, cmd, da, db, ea, eb, expect_rc=rc,
+                                         expect_json={"ok": False} if rc else {"ok": True, "fixed": 1})
+                    if any((Path(d) / "fix.qq").read_bytes() != want for d in (da, db)):
+                        row = Row(row.name, "FAIL", "—", "—", "unexpected source after repair")
+                    out_rows.append(row)
+                return out_rows
+
+            f_fix = pool.submit(_run_fix_chain)
+            resolvers.append(lambda f=f_fix: f.result())
+
+            cmd_ctx = [qq, "x", "helper", "-b", "32", "rich.qq"]
+            f_ctx_a = pool.submit(run, cmd_ctx, da, ea)
+            f_ctx_b = pool.submit(run, cmd_ctx, db, eb)
+
+            def _resolve_ctx(fa=f_ctx_a, fb=f_ctx_b, c=cmd_ctx) -> list[Row]:
+                ra, rb = fa.result(), fb.result()
+                row = stdout_result("tool:context-budget", c, ra, rb)
+                sample = ra.stdout
+                if len(sample) > 32 or not sample.endswith(b"...\n") or b"helper" not in sample:
+                    row = Row(row.name, "FAIL", "—", "—", "unexpected bounded context")
+                return [row]
+
+            resolvers.append(_resolve_ctx)
+
+            resolvers.append(submit_files("tool:doc", [qq, "doc", "-o", f"{oa}/doc.md", "rich.qq"], f"{oa}/doc.md",
+                                          [qq, "doc", "-o", f"{ob}/doc.md", "rich.qq"], f"{ob}/doc.md", da, db, ea, eb))
+
+            if os.path.isfile(VERIFY_EX):
+                sa, sb = f"{oa}/smt", f"{ob}/smt"
+                os.makedirs(sa); os.makedirs(sb)
+                f_va = pool.submit(run, [qq, "verify", "--smt-dir", sa, VERIFY_EX], da, ea)
+                f_vb = pool.submit(run, [qq, "verify", "--smt-dir", sb, VERIFY_EX], db, eb)
+
+                def _resolve_smt(fa=f_va, fb=f_vb, d_a=sa, d_b=sb) -> list[Row]:
+                    rva, rvb = fa.result(), fb.result()
+                    fl_a, fl_b = sorted(os.listdir(d_a)), sorted(os.listdir(d_b))
+                    if rva.returncode != 0 or rvb.returncode != 0:
+                        return [Row("tool:verify-smt", "FAIL", "—", "—", f"rc={rva.returncode}/{rvb.returncode}")]
+                    ba = rva.stdout + b"".join(f.encode() + open(f"{d_a}/{f}", "rb").read() for f in fl_a)
+                    bb = rvb.stdout + b"".join(f.encode() + open(f"{d_b}/{f}", "rb").read() for f in fl_b)
+                    ha, hb = sha12(ba), sha12(bb)
+                    if ba == bb and fl_a == fl_b:
+                        return [Row("tool:verify-smt", "PASS", ha, hb, f"{len(fl_a)} .smt2 files")]
+                    return [Row("tool:verify-smt", "FAIL", ha, hb, f"files={len(fl_a)}/{len(fl_b)} {diff_summary(ba, bb)}")]
+
+                resolvers.append(_resolve_smt)
+            else:
+                add_skip("tool:verify-smt", f"missing {VERIFY_EX}")
+
+            resolvers.append(submit_files("tool:sync-lock", [qq, "sync"], f"{da}/qq.lock",
+                                          [qq, "sync"], f"{db}/qq.lock", da, db, ea, eb))
+
+            # 8. strings leak checks on bin/qq and direct-backend binary
+            f_str_qq = pool.submit(check_strings_leak, qq, "qq")
+            resolvers.append(lambda f=f_str_qq: [f.result()])
+            if is_exec(qq_direct):
+                f_str_dir = pool.submit(check_strings_leak, qq_direct, DIRECT_NAME)
+                resolvers.append(lambda f=f_str_dir: [f.result()])
+            else:
+                add_skip(f"strings:{DIRECT_NAME}", f"missing {qq_direct}")
+
+            for resolve in resolvers:
+                rows.extend(resolve())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

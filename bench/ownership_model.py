@@ -8,7 +8,9 @@ counts so an extra close on zeroed storage cannot disappear.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import platform
 import sys
@@ -415,7 +417,11 @@ def main():
     parser.add_argument("--qqc", type=Path, default=tb.DEFAULT_QQC)
     parser.add_argument("--targets", default=default_target_names(targets),
                         help="Comma-separated configs from " + ", ".join(targets))
+    parser.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 1, 8),
+                        help="Parallel worker count (default: min(cpu_count, 8))")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     names = list(dict.fromkeys(args.targets.split(",")))
     for name in names:
         if name not in targets:
@@ -431,22 +437,35 @@ def main():
         ("handles", parallel.program),
         ("map-uninit", ownership_map_uninit.program),
     )
+    qq_bin = args.qq.resolve()
+    qqc_bin = args.qqc.resolve()
     failures = 0
-    schedule_error = ownership_map_uninit.strict_schedule(args.qq.resolve())
-    if schedule_error:
-        failures += 1
-        print(f"FAIL map-uninit strict-schedule {schedule_error}", file=sys.stderr)
-    else:
-        print("PASS map-uninit strict-schedule (OneShot DPOR)")
     with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
+        suite_inputs = []
         for suite, generate in suites:
-            src = Path(tmp) / f"{suite}.qq"
+            sdir = Path(tmp) / suite
+            sdir.mkdir()
+            src = sdir / f"{suite}.qq"
             source, rows = generate()
             assert rows and all(expected_pair(expected) is not None for _, expected in rows)
             src.write_text(source, encoding="utf-8")
-            for name in names:
-                result = run(args.qq.resolve(), args.qqc.resolve(), targets[name], src)
-                error = compare(result, rows)
+            suite_inputs.append((suite, src, rows))
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            sched_fut = pool.submit(ownership_map_uninit.strict_schedule, qq_bin)
+            task_futs = [
+                (suite, name, rows, pool.submit(run, qq_bin, qqc_bin, targets[name], src))
+                for suite, src, rows in suite_inputs
+                for name in names
+            ]
+            schedule_error = sched_fut.result()
+            if schedule_error:
+                failures += 1
+                print(f"FAIL map-uninit strict-schedule {schedule_error}", file=sys.stderr)
+            else:
+                print("PASS map-uninit strict-schedule (OneShot DPOR)")
+            for suite, name, rows, fut in task_futs:
+                error = compare(fut.result(), rows)
                 if error:
                     failures += 1
                     print(f"FAIL {suite} {name} {error}", file=sys.stderr)

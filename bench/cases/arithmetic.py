@@ -633,4 +633,28 @@ main() uses state panic:
  n = mutate(v.data, &v)
  assert(n == 7 && v.data == "q" && calls == 1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("full_slice_arguments", "arith", "run", "pass", """import std/vec
+mut seen uint
+check_length(n uint) bool uses state:
+ seen += n
+ (n & 1) != 0
+mix(d []f32, a,b const []f32, x,y f32):
+ assert(d.len == a.len && a.len == b.len)
+ for i..d.len: d[i] = a[i] * x + b[i] * y
+copy(d []f32, a const []f32) uses state panic:
+ assert(d.len == a.len && check_length(a.len))
+ for i..d.len: d[i] = a[i]
+main() uses state alloc mem panic:
+ use a = vec.zeros<f32>(65)
+ use b = vec.zeros<f32>(65)
+ use d = vec.zeros<f32>(65)
+ for i..65 { a[i] = (i*3) as f32; b[i] = (i*5) as f32 }
+ copy(d[..], a[..])
+ for i..65: assert(d[i] == a[i])
+ mix(d[..], a[..], b[..], 0.75, 0.25)
+ for i..65: assert(d[i] == (i as f32) * 3.5)
+ mix(d[1..64], a[..63], b[2..], 0.25, 0.75)
+ for i..63: assert(d[i+1] == (i as f32)*4.5 + 7.5)
+ assert(d[0] == 0.0 && d[64] == 224.0 && seen == 65)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

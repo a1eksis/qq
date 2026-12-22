@@ -148,9 +148,18 @@ _args_ro_after13(sm *Sema, ex Expr, ai uint) bool uses mem:
  for j in (ai + 1)..ex.ival { if !_expr_no_wr13(sm, sm.ctx.cargs[ex.d + j].val, 0): return false }
  true
 
-/// Returns encoded `_emit_args` slot (`!= 0`) to pass non-scalar `s.field` / `p.field` by address without stack copy.
+/// Encodes an argument slot for a borrowed field or full local Vec/Buf view.
 try_zero_copy_field(g *AGen, ex Expr, ai, av, pt uint, cf_ro bool) uint uses alloc mem:
  sm = g.sm; av_e = sm.ctx.exprs[av]; av_ei = sm.einfo[av]
+ if av_e.kind == EK_SLICE:
+  // A full view shares the initial ptr,len fields. Its header must be read
+  // before any later argument or the callee can mutate the source.
+  if !g.release || !cf_ro || av_e.b != NO || av_e.c != NO || !(sm.tys[pt].kind in K_SLICE,K_BYTES): return 0
+  b = sm.einfo[av_e.a]; lid = b.r1
+  if sm.ctx.exprs[av_e.a].kind != EK_IDENT || b.rk != RK_LOCAL || sm.tys[b.ty].kind != K_STRUCT: return 0
+  if sm.vec_buf_elem(b.ty) != sm.elem_ty(pt) || is_sroa_loc(g, lid) || is_ptr_param(g, lid) || g.loc_off[lid] == 0: return 0
+  if drop_plan.has_temp(sm, av) || drop_plan.expr_acts(sm, av).1 != 0 || !_args_ro_after13(sm, ex, ai): return 0
+  return g.loc_off[lid] | (2 << 62)
  if av_e.kind != EK_FIELD || av_ei.rk != RK_FIELD || av_ei.ty != pt || ty_size_c(g, pt) > 128 || drop_plan.has_temp(sm, av) || drop_plan.expr_acts(sm, av).1 != 0: return 0
  off = sm.sfields[sm.structs[av_ei.r1].f_s + av_ei.r2].off
  if av_ei.r3 == 0:

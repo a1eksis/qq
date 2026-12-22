@@ -1,6 +1,18 @@
 //! A pointer copied into a fresh record still denotes the same parameter.
 use super::*;
 
+impl SafetySummaries {
+    // A stored allocation from an arena follows reset/close, not every write to
+    // the arena descriptor. Mixed ordinary/arena stores keep the stronger borrow.
+    pub(in super::super) fn stored_owners<'a>(&self, fid: FnId, dst: usize, src: usize, own: &'a OwnerPair) -> std::borrow::Cow<'a, OwnerPair> {
+        if src < 64 && self.fn_stores_arena_only[fid.0 as usize].get(dst).is_some_and(|r| r & (1u64 << src) != 0) {
+            let mut arena = own.1.clone();
+            arena.extend(own.0.iter().copied());
+            std::borrow::Cow::Owned((Default::default(), arena))
+        } else { std::borrow::Cow::Borrowed(own) }
+    }
+}
+
 fn atom(arena: &Arena, id: ExprId) -> bool {
     matches!(arena.get_expr(id).0, Expr::Ident(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Float(_) | Expr::None)
 }

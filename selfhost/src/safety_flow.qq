@@ -1,6 +1,14 @@
 /// Solve interprocedural summaries in call order, revisiting callers of changed functions.
 import ast.*; import safety_util.*; import tys.*; import safety_sum.*
 
+// Mixed ordinary/arena stores retain the stronger ordinary borrow.
+only_arena(out *safety_store.Table,ordinary const *safety_store.Table,arena const *safety_store.Table) uses alloc:
+ out.spans.clear(); out.spans.grow_fill(arena.spans.len,safety_store.Span{}); out.rows.clear()
+ for fid..arena.spans.len:
+  a=arena.spans[fid]; b=ordinary.spans[fid]; buf uint[64]
+  for d..a.n: buf[d]=arena.rows[a.start+d]&(~(if d<b.n: ordinary.rows[b.start+d] else: 0))
+  _=out.update(fid,buf[..a.n])
+
 empty_sum() SafetySum uses alloc mem:
  SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new()}
 
@@ -225,7 +233,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord, pos *Vec<uint>) bool use
   out.stores.unknown()
  else:
   safety_store.compute_closure_cap_flows(sm, out, &any_m)
-  out.stores_arena_only.only_arena(&out.stores,&out.stores_a)
+  only_arena(&out.stores_arena_only,&out.stores,&out.stores_a)
   out.stores.merge_from(&out.stores_a)
  _=safety_arena.update_fnptr_glob(sm, &fpc, out, true)
  drop_val(&fpc); conv_f

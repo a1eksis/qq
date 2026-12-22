@@ -39,15 +39,6 @@ pub(super) struct SafetySummaries {
 }
 
 impl SafetySummaries {
-    // A stored allocation from an arena follows reset/close, not every write to
-    // the arena descriptor. Mixed ordinary/arena stores keep the stronger borrow.
-    pub(super) fn stored_owners<'a>(&self, fid: FnId, dst: usize, src: usize, own: &'a OwnerPair) -> std::borrow::Cow<'a, OwnerPair> {
-        if src < 64 && self.fn_stores_arena_only[fid.0 as usize].get(dst).is_some_and(|r| r & (1u64 << src) != 0) {
-            let mut arena = own.1.clone();
-            arena.extend(own.0.iter().copied());
-            std::borrow::Cow::Owned((Default::default(), arena))
-        } else { std::borrow::Cow::Borrowed(own) }
-    }
     pub(super) fn mutates_receiver(&self, fid: FnId) -> bool { self.receiver_write[fid.0 as usize] != ReceiverWrite::None }
     pub(super) fn scalar_receiver(&self, fid: FnId) -> bool { self.receiver_write[fid.0 as usize] == ReceiverWrite::Scalar }
     #[inline] pub(super) fn must_close_slot(&self, fid: FnId, slot: usize) -> bool { slot < 64 && self.fn_must_close_arg[fid.0 as usize] & (1u64 << slot) != 0 }

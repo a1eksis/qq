@@ -1,5 +1,16 @@
 import ast.*; import safety_state.*; import tys.*
 
+// Preserve arena allocation lifetimes through interprocedural retained stores.
+// The call's normal cache truncation also discards this converted snapshot.
+stored_owners(sc *SCtx,fid,dst,src,idx uint) uint uses alloc:
+ if dst>=64 || src>=64 || fid>=sc.sum.stores_arena_only.spans.len || !sc.sum.stores_arena_only.contains(fid,dst,src): return idx
+ bs=sc.c_obs[idx]; bn=sc.c_obn[idx]; ast=sc.c_oas[idx]; an=sc.c_oan[idx]
+ result=sc.c_obn.len; start=sc.c_ap.len
+ for k..bn: sc.c_ap.push(sc.c_bp[bs+k])
+ for k..an: sc.c_ap.push(sc.c_ap[ast+k])
+ sc.c_obs.push(0); sc.c_obn.push(0); sc.c_oas.push(start); sc.c_oan.push(bn+an)
+ result
+
 named_array(sm *Sema,id uint) bool:
  e=&sm.einfo[id]
  e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_ARRAY
@@ -355,7 +366,7 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
     wrap_pl=targets.len>0
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
-    own=safety_index.stored_owners(sc,fid,pi+1,0,om+eival)
+    own=safety_projection.stored_owners(sc,fid,pi+1,0,om+eival)
     safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,own)
     if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,own,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
    for j..eival:
@@ -374,20 +385,20 @@ taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>,
         skip=base.r1
         for e in st.borrows:
          if e.src==skip && e.own==skip { skip=NO; break }
-      own=safety_index.stored_owners(sc,fid,pi+1,pj+1,om+j)
+      own=safety_projection.stored_owners(sc,fid,pi+1,pj+1,om+j)
       safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,own,skip)
       if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,own,address_ty!=NO && address_ty!=sm.einfo[src].ty)
   elif safety_pointee.is_wrapper_target(sm, pty):
    if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
     if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-    own=safety_index.stored_owners(sc,fid,pi+1,0,om+eival)
+    own=safety_projection.stored_owners(sc,fid,pi+1,0,om+eival)
     safety_pointee.retain_wrapper(sc,st,arg,own)
    for j..eival:
     if j == ai: continue
     pj = safety_util.arg_to_param(sm, id, j)
     if sc.sum.stores_into(fid, pi + 1, pj + 1):
      if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-     own=safety_index.stored_owners(sc,fid,pi+1,pj+1,om+j)
+     own=safety_projection.stored_owners(sc,fid,pi+1,pj+1,om+j)
      safety_pointee.retain_wrapper(sc,st,arg,own)
 
 check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:

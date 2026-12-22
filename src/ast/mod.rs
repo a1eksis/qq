@@ -233,6 +233,7 @@ pub enum TypeExpr {
         ret: Option<Box<TypeExpr>>,
     },
     Closure {
+        owned: bool,
         params: Vec<TypeExpr>,
         ret: Option<Box<TypeExpr>>,
         effects: Vec<String>,

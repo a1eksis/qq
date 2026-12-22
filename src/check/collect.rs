@@ -45,6 +45,7 @@ pub(super) struct Checker<'a> {
     pub mono_enum_methods: FxMap<(EnumId, String, Vec<TyId>), FnId>,
     pub lambda_fns: FxMap<super::closure::LambdaKey, (FnId, Effects)>,
     pub owned: super::owned::Owned,
+    pub erased: super::erased::Erased,
     pub fn_values: super::locals::FnValues,
     pub closure_bounds: super::closure::ClosureBounds,
     pub fn_captures: FxMap<FnId, Vec<ScopeBinding>>,
@@ -112,7 +113,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         generic_structs: vec_fx(nm), generic_enums: vec_fx(nm), generic_fns: vec_fx(nm),
         generic_methods: FxMap::default(), mono_structs: FxMap::default(), mono_enums: FxMap::default(),
         mono_fns: FxMap::default(), mono_methods: FxMap::default(), mono_enum_methods: FxMap::default(), lambda_fns: FxMap::default(), fn_captures: FxMap::default(), tuple_map: FxMap::default(), fn_type_subst: FxMap::default(),
-        owned: Default::default(), fn_values: Default::default(), closure_bounds: Default::default(), header_ends: Vec::new(), excluded: FxMap::default(),
+        owned: Default::default(), erased: Default::default(), fn_values: Default::default(), closure_bounds: Default::default(), header_ends: Vec::new(), excluded: FxMap::default(),
         pending_mono: Vec::new(), pending_iter_desugar: Vec::new(), callers: Vec::new(), callbacks: Default::default(), eff_callees: Vec::new(), type_only: FxMap::default(), dirty: Vec::new(),
         seen_e114: FxSet::default(), reported_cycles: FxSet::default(), reported_gen_sigs: FxSet::default(), mono_depth: 0, mono_limit_hit: false, fn_mono_depth: FxMap::default(), ty_mono_depth: FxMap::default(),
         expr_ty: Vec::new(), expr_has_err: Vec::new(), expr_err: FxMap::default(),
@@ -131,6 +132,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
     c.resolve_types_and_consts(&arena, &modules);
     let ntypes = c.types.structs.len() + c.types.enums.len();
     c.register_externs_globals_fns(&arena, &modules);
+    c.prepare_erased();
     c.validate_selective_imports(&modules);
     c.recompute_global_offsets(false);
     let (pre_s, pre_e) = (c.types.structs.len(), c.types.enums.len());
@@ -158,6 +160,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         if c.types.structs.len() + c.types.enums.len() > ntypes { c.check_type_cycles(); }
         if c.reported_cycles.is_empty() { c.complete_drops(&mut arena, &mut ctx); }
         c.report_effects(&arena);
+        c.check_erased_effects();
         c.check_freestanding();
         c.check_stack_limit(&arena);
     }

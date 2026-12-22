@@ -333,7 +333,7 @@ impl Checker<'_> {
         use crate::ast::TypeExpr;
         let (params, ret, effs) = match pat {
             TypeExpr::FnPtr { params, ret } => (params, ret, None),
-            TypeExpr::Closure { params, ret, effects } => (params, ret, Some(effects)),
+            TypeExpr::Closure { params, ret, effects, .. } => (params, ret, Some(effects)),
             _ => return None,
         };
         let mut ps = Vec::with_capacity(params.len());
@@ -342,6 +342,8 @@ impl Checker<'_> {
         if let Some(es) = effs {
             let mut ef = Effects::EMPTY;
             for e in es { if let Some(b) = Effects::from_name(e) { ef = ef.union(b); } }
+            // An OwnedFn hint may have an unresolved return type. The probe
+            // only supplies parameter types and does not allocate a wrapper.
             Some(self.types.closure(ps, r, ef))
         } else { Some(self.types.fn_ptr(ps, r)) }
     }

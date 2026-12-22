@@ -141,7 +141,10 @@ resolve_ty(sm *Sema, mi, te_id, ss, sn, fi, ln, col uint, rep bool) uint uses al
   if k == TE_TUPLE: return lambda.intern_tuple(sm, ps)
   p_s = sm.push_tids(&ps); p_n = ps.len; ps.close()
   rt = if te.c == NO: T_VOID else: resolve_ty(sm, mi, te.c, ss, sn, fi, ln, col, rep)
-  return if k == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, rep)) else: sm.mk_fnptr(p_s, p_n, rt)
+  if k == TE_FNPTR: return sm.mk_fnptr(p_s, p_n, rt)
+  ef = closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, rep)
+  if te.flag: return erased.intern(sm, p_s, p_n, rt, ef, fi, ln, col, rep)
+  return sm.mk_closure(p_s, p_n, rt, ef)
  T_ERR
 
 _bad_arity(sm *Sema,nm str,want,got,fi,ln,col uint,rep bool):
@@ -353,8 +356,9 @@ _parameter(sm *Sema, fd FnDecl, index uint, name str) word uses alloc:
 
 build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_mono bool) uint uses alloc mem io:
  fd = sm.ctx.fndecls[fdid]
- // Parameter resolution can instantiate types but never appends function parameters.
+ // Resolving OwnedFn can append the parameters of its dispatch method.
  ps = sm.fparams.len
+ sm.fparams.grow_fill(ps + fd.par_n, FnParam{})
  for i..fd.par_n:
   p = sm.ctx.params[fd.par_s + i]
   pt = resolve_ty(sm, mi, p.ty, ss, sn, fd.file, p.line, p.col, true)
@@ -364,8 +368,7 @@ build_fn(sm *Sema, mi uint, recv uint, nm str, fdid uint, ss uint, sn uint, is_m
   if is_mono && sm.tys[pt].kind==K_CLOSURE && sm.ctx.tys[p.ty].kind==TE_NAMED:
    tp=sm.ctx.tys[p.ty].s
    for j..fd.tp_n { if sm.ctx.strs[fd.tp_s+j]==tp: origin=_parameter(sm,fd,i,tp) }
-  sm.fparams.push(FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO origin=origin})
- assert(sm.fparams.len==ps+fd.par_n)
+  sm.fparams[ps+i] = FnParam{name=p.name ty=pt def_e=de use_fields=p.use_fields has_def=de != NO origin=origin}
  rt = T_VOID
  rinf = true
  if fd.ret != NO:

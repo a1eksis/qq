@@ -65,6 +65,7 @@ pub struct StructInfo {
     pub generic_origin: Option<(usize, String, Vec<TyId>)>,
     pub packed: bool,
     pub owned_invoke: Option<FnId>,
+    pub erased_signature: Option<TyId>,
     pub fields: Vec<StructFieldInfo>,
     pub layout: Layout,
 }
@@ -371,13 +372,18 @@ impl TypeArena {
         }
     }
 
+    pub fn erased_signature(&self, id: TyId) -> Option<TyId> {
+        let Ty::Struct(sid) = self.get(id) else { return None };
+        self.structs[sid.0 as usize].erased_signature
+    }
+
     pub fn owned_invoke(&self, sid: StructId) -> Option<FnId> {
         self.structs[sid.0 as usize].owned_invoke
     }
 
     /// Capture records have a physical layout, but no source-visible fields.
     pub fn source_record(&self, id: TyId) -> Option<(StructId, bool)> {
-        self.struct_id_of(id).filter(|&(s, _)| self.owned_invoke(s).is_none())
+        self.struct_id_of(id).filter(|&(s, _)| self.owned_invoke(s).is_none() && self.structs[s.0 as usize].erased_signature.is_none())
     }
 
     pub fn elem_ty(&self, id: TyId) -> Option<TyId> {

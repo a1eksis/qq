@@ -1,4 +1,5 @@
 /// Interned concrete type arena and semantic resolution tables.
+import erased: signature
 import ast.*
 T_ERR = 0; T_VOID = 1; T_BOOL = 2; T_U8 = 3; T_U16 = 4; T_U32 = 5; T_U64 = 6
 T_I8 = 7; T_I16 = 8; T_I32 = 9; T_I64 = 10; T_F32 = 11; T_F64 = 12; T_STR = 13; T_BYTES = 14
@@ -47,7 +48,7 @@ struct FnInfo:
  name str
  par_s, par_n, ret uint
  ret_inf, fallible, has_err_exp, is_test, is_priv, is_mono, has_trust, has_arena_trust, calls_extern bool
- deferred_callback, settled_void, pending_global, rf_done, sole_write, has_ind_call bool
+ deferred_callback, settled_void, pending_global, rf_done, sole_write, erased_helper, has_ind_call bool
  closure_forbid, closure_called half // Fn signature limits and invocation masks.
  decl word // one-based FnDecl index, zero for synthetic functions
  exp_e_s, exp_e_n, err_s, err_n, decl_eff, inf_eff, type_eff uint
@@ -74,6 +75,7 @@ struct Sema:
  ifaces Vec<IfaceInfo>; imethods Vec<ImInfo>; iimpls Vec<IfaceImpl>; iimpl_map map.U64Map
  fns Vec<FnInfo>; fparams Vec<FnParam>; substs Vec<Subst>; caps Vec<CapItem>
  moved owned.Registry
+ erased erased.Registry
  origins Vec<closure.Origin>; closure_tails Vec<closure.Arm>; fn_sources, fn_targets map.U64Map
  globals Vec<GlobInfo>; externs Vec<ExtInfo>; consts Vec<ConstInfo>
  const_arrs Vec<ConstArrInfo>; const_bytes Vec<byte>; const_arr_map map.StrMap
@@ -93,7 +95,7 @@ struct Sema:
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
-  ctx tcache=map.str_new() ucache=map.u64_new() iimpl_map=map.u64_new() const_arr_map=map.str_new() sel_head=map.str_new()
+  ctx erased=erased.Registry{by_site=map.u64_new()} tcache=map.str_new() ucache=map.u64_new() iimpl_map=map.u64_new() const_arr_map=map.str_new() sel_head=map.str_new()
   mod_map=map.str_new() alias_map=map.str_new() struct_map=map.str_new() enum_map=map.str_new() iface_map=map.str_new()
   fn_map=map.str_new() method_map=map.str_new() glob_map=map.str_new() ext_map=map.str_new()
   const_map=map.str_new() ealias_map=map.str_new() err_tags=map.u64_new() fn_sources=map.u64_new() fn_targets=map.u64_new()
@@ -405,7 +407,7 @@ Sema.prefix_array(id uint) bool:
  while tys[id].kind == K_ARRAY: id = tys[id].a
  t = &tys[id]
  if t.kind in K_VOID, K_PTR, K_SLICE, K_OPT, K_FNPTR, K_CLOSURE: return true
- t.kind == K_STRUCT && str.starts_with(structs[t.a].name, "__tup$")
+ t.kind == K_STRUCT && (str.starts_with(structs[t.a].name, "__tup$") || signature(self,id)!=NO)
 
 Sema.fmt_ty(id uint, labels ?*map.StrMap=none) str uses alloc mem: ty_text.format(self,id,labels,none)
 

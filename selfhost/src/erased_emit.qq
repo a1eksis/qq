@@ -1,0 +1,94 @@
+/// Private adapters use ordinary typed calls so reachability and mutation summaries
+/// see the concrete target and cleanup through each address-taken thunk.
+import ast.*; import tys.*
+
+_param(sm *Sema, f FnInfo, i uint) uint uses alloc:
+ p=sm.fparams[f.par_s+i]
+ typed.local(sm,i,p.ty,p.name)
+
+_field(sm *Sema, sid, slot uint) uint uses alloc:
+ f=sm.sfields[sm.structs[sid].f_s+slot]
+ sm.add_typed_expr(Expr{kind=EK_IDENT s=f.name},ExprInfo{ty=f.ty rk=RK_SELF_FIELD r1=sid r2=slot iface_impl=NO})
+
+_finish(sm *Sema, fid, start, tail uint) uses alloc:
+ sid=typed.expr_stmt(sm,tail); sm.ctx.ids.push(sid)
+ sm.fns[fid].body_s=start; sm.fns[fid].body_n=sm.ctx.ids.len-start
+
+_dispatch(sm *Sema, fid, slot uint) uses alloc:
+ f=sm.fns[fid]; cal=_field(sm,f.recv,slot); env=_field(sm,f.recv,0)
+ marker=sm.tids[sm.tys[sm.einfo[cal].ty].a]
+ first=sm.ctx.cargs.len
+ p=typed.cast(sm,env,marker); sm.ctx.cargs.push(CallArg{val=p})
+ for i..f.par_n { arg=_param(sm,f,i); sm.ctx.cargs.push(CallArg{val=arg}) }
+ tail=typed.call(sm,cal,first,f.ret)
+ _finish(sm,fid,sm.ctx.ids.len,tail)
+
+_invoke(sm *Sema, a erased.Adapter, ptr uint) uses alloc:
+ f=sm.fns[a.invoke]; method=sm.fns[a.target]
+ arg=_param(sm,f,0); recv=typed.cast(sm,arg,ptr)
+ cal=sm.add_typed_expr(Expr{kind=EK_FIELD a=recv s=method.name},
+  ExprInfo{ty=method.ret rk=RK_METHOD r1=a.target iface_impl=NO})
+ first=sm.ctx.cargs.len
+ for i in 1..f.par_n { arg=_param(sm,f,i); sm.ctx.cargs.push(CallArg{val=arg}) }
+ tail=typed.call(sm,cal,first,f.ret)
+ _finish(sm,a.invoke,sm.ctx.ids.len,tail)
+
+_destroy(sm *Sema, a erased.Adapter, ptr uint) uses alloc:
+ f=sm.fns[a.destroy]; start=sm.ctx.ids.len
+ if a.cleanup!=NO:
+  arg=_param(sm,f,0); recv=typed.cast(sm,arg,ptr)
+  drop=typed.drop(sm,recv,a.cleanup); sm.ctx.ids.push(drop)
+ env=_param(sm,f,0)
+ tail=typed.builtin(sm,BI_FREE,"free",[env])
+ _finish(sm,a.destroy,start,tail)
+
+_address(sm *Sema, fid, ty uint) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_IDENT s=sm.fns[fid].name},ExprInfo{ty=ty rk=RK_FNVAL r1=fid iface_impl=NO})
+
+// Move the concrete parameter into one allocation. The wrapper takes sole
+// ownership, even when a capture-free environment has zero logical size.
+_pack(sm *Sema, a erased.Adapter, ptr uint) uses alloc:
+ f=sm.fns[a.pack]; fs=sm.structs[sm.tys[a.dst].a].f_s
+ env=sm.sfields[fs].ty; size=sm.ty_size(a.src)
+ n=typed.integer(sm,if size==0: 1 else: size,T_U64)
+ alloc=typed.builtin(sm,BI_ALLOC,"alloc",[n],env)
+ start=sm.ctx.ids.len
+ init=typed.stmt(sm,Stmt{kind=SK_DECL s="env" a=NO b=alloc},StmtInfo{var_id=1 var2_id=NO var_ty=env extra=NO})
+ sm.fns[a.pack].nlocals=2
+ sm.ctx.ids.push(init)
+ check=typed.local(sm,1,env,"env")
+ assertion=typed.builtin(sm,BI_ASSERT,"assert",[check])
+ ensure=typed.expr_stmt(sm,assertion); sm.ctx.ids.push(ensure)
+ storage=typed.local(sm,1,env,"env"); dst=typed.cast(sm,storage,ptr)
+ val=_param(sm,f,0)
+ write=typed.builtin(sm,BI_STORE,"store",[dst,val])
+ store=typed.expr_stmt(sm,write); sm.ctx.ids.push(store)
+ first=sm.ctx.lfields.len
+ ref=typed.local(sm,1,env,"env"); sm.ctx.lfields.push(LitField{val=ref})
+ invoke=_address(sm,a.invoke,sm.sfields[fs+1].ty); sm.ctx.lfields.push(LitField{val=invoke})
+ destroy=_address(sm,a.destroy,sm.sfields[fs+2].ty); sm.ctx.lfields.push(LitField{val=destroy})
+ result=sm.add_typed_expr(Expr{kind=EK_STRUCT a=NO b=first c=3},ExprInfo{ty=a.dst ord_n=3 iface_impl=NO})
+ _finish(sm,a.pack,start,result)
+
+// Keep the original expression as an argument so capture, move and evaluation
+// order checks run on it exactly once. Save the rewrite for incremental rollback.
+_wrap(sm *Sema, site erased.Site) uses alloc:
+ id=site.id; a=sm.erased.adapters[site.adapter]
+ ctx=sm.ctx; ex=ctx.exprs[id]; ei=sm.einfo[id]; ei.ty=a.src
+ arg=sm.add_typed_expr(ex,ei)
+ cal=sm.add_typed_expr(Expr{kind=EK_IDENT s=sm.fns[a.pack].name file=ex.file line=ex.line col=ex.col},
+  ExprInfo{ty=a.dst rk=RK_FN r1=a.pack iface_impl=NO})
+ first=ctx.cargs.len; ctx.cargs.push(CallArg{val=arg})
+ ctx.save_expr(id)
+ ctx.exprs[id]=Expr{kind=EK_CALL a=cal d=first ival=1 file=ex.file line=ex.line col=ex.col}
+ sm.einfo[id]=ExprInfo{ty=a.dst ord_n=1 iface_impl=NO}
+
+pkg materialize(sm *Sema) uses alloc mem:
+ for i in sm.erased.dispatched..sm.erased.types.len:
+  t=sm.erased.types[i]
+  _dispatch(sm,t.invoke,1); _dispatch(sm,t.close,2)
+ for i in sm.erased.built..sm.erased.adapters.len:
+  a=sm.erased.adapters[i]; ptr=sm.mk_ptr(false,a.src)
+  _invoke(sm,a,ptr); _destroy(sm,a,ptr); _pack(sm,a,ptr)
+ for i in sm.erased.converted..sm.erased.sites.len: _wrap(sm,sm.erased.sites[i])
+ sm.erased.dispatched=sm.erased.types.len; sm.erased.built=sm.erased.adapters.len; sm.erased.converted=sm.erased.sites.len

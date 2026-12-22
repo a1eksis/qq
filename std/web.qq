@@ -111,7 +111,6 @@ extern "web_append" _web_append(parent, child word) uses io
 extern "web_remove" _web_remove(id word) uses io
 extern "web_clear" _web_clear(id word) uses io
 extern "web_on_click" _web_on_click(id word, cb fn()) uses io
-extern "web_on_input" _web_on_input(id word, cb fn(const *byte, word)) uses io
 extern "web_on_text" _web_on_text(id word, cb fn(str), invoke fn(fn(str), const *byte, word)) uses io
 extern "web_on_keydown" _web_on_keydown(id word, cb fn(word)) uses io
 extern "web_on_pointer" _web_on_pointer(id word, cb fn(word, f64, f64)) uses io
@@ -187,10 +186,6 @@ clear(e El) uses io:
 on_click(e El, cb fn()) uses io:
  trust { _web_on_click(e.id, cb) }
 
-/// Registers an input callback receiving a temporary UTF-8 buffer `(ptr, len)` freed after `cb` returns.
-on_input(e El, cb fn(const *byte, word)) uses io:
- trust { _web_on_input(e.id, cb) }
-
 // Borrow from an event-local view so E122 rejects callbacks that retain the text.
 struct _Input: ptr const *byte, len word
 _Input.as_str() str: trust { ptr[..len as uint] as str }
@@ -203,6 +198,11 @@ on_text<R>(e El, cb fn(str) R) uses io:
   f(input.as_str())
  }
  trust { _web_on_text(e.id, cb, invoke) }
+
+/// Registers an input callback receiving borrowed UTF-8 text.
+/// Copy the string to keep it beyond the callback. E122 rejects retained views.
+on_input<R>(e El, cb fn(str) R) uses io:
+ on_text(e, cb)
 
 /// Registers a keydown callback receiving the numeric key code.
 on_keydown(e El, cb fn(word)) uses io:
@@ -238,7 +238,7 @@ fill_rect(c Ctx2d, x, y, w, h f64, rgba word) uses io:
 fill_text(c Ctx2d, s str, x, y f64, rgba word) uses io:
  trust { _web_fill_text(c.id, (s.ptr as uint) as word, s.len as word, x, y, rgba) }
 
-/// Zero-copy blits an RGBA8 framebuffer (`w * h * 4` bytes, e.g. `std/gfx.Framebuffer.as_bytes()`) onto `<canvas>`.
+/// Copies an RGBA8 framebuffer (`w * h * 4` bytes) into the Canvas2D context.
 blit_rgba(c Ctx2d, px []byte, w, h word) uses io:
  pixels = (w as uint) * (h as uint)
  if pixels == 0 || pixels > 0x3fff_ffff || pixels > px.len / 4: return
@@ -251,27 +251,31 @@ blit(c Ctx2d, fb *gfx.Framebuffer) uses io:
 
 // --- WebGPU Instanced-SDF Presenter ---
 
-/// Initializes a WebGPU instanced-SDF pipeline on `<canvas>` `e` at size `(w, h)`.
-/// Returns `true` when the GPU device is active, `false` when unavailable or still initializing.
+/// Initializes an internal WebGPU surface and a visible Canvas2D context at size `(w, h)`.
+/// Browser boot prepares the pipeline before main. Returns false for unsupported hosts, failed initialization or invalid limits.
+/// The original canvas remains available for software rasterization and Canvas2D blitting.
+/// Each GPU presentation resets this canvas's Canvas2D drawing state and replaces its full contents.
 gpu_init(e El, w, h word) bool uses io:
  if !e.valid() || w == 0 || h == 0: return false
  trust { _web_gpu_init(e.id, w, h) != 0 }
 
-/// Returns `true` if WebGPU instanced-SDF presentation is active on `<canvas>` `e`.
+/// Returns true when this canvas has an initialized surface on the current GPU device.
+/// Device loss clears readiness. A later init or present starts asynchronous device reacquisition.
 gpu_ready(e El) bool uses io:
  if !e.valid(): return false
  trust { _web_gpu_ready(e.id) != 0 }
 
-/// Zero-copy submits `count` 64-byte `SdfRect` structs at `rects_ptr` to WebGPU in one instanced draw call.
-/// Returns `false` if WebGPU is unavailable so callers can fall back to Canvas2D.
+/// Copies `count` 64-byte `SdfRect` records to WebGPU, then copies a rendered bitmap into the visible canvas.
+/// Returns false for known initialization, resource or presentation failures so callers can use Canvas2D fallback.
+/// GPU validation completes asynchronously. A later device error clears readiness and allows software fallback.
 gpu_present_raw(e El, rects_ptr const *byte, count, w, h, clear_rgba word) bool uses io mem:
  if !e.valid() || w == 0 || h == 0: return false
  trust { _web_gpu_present(e.id, if count == 0: 0 else: (rects_ptr as uint) as word, count, w, h, clear_rgba) != 0 }
 
-/// Zero-copy submits `rects` (`[]gfx.SdfRect`, 64 B stride) to WebGPU in a single instanced draw call.
-/// Returns `false` when WebGPU is unavailable so callers can fall back to `Framebuffer.rasterize` + `blit_rgba`.
+/// Copies 64-byte SDF records to WebGPU and presents through an internal bitmap and visible Canvas2D context.
+/// Returns false when unavailable or still reacquiring a lost device. Callers can rasterize and blit on the same canvas.
 gpu_present(e El, rects []gfx.SdfRect, w, h, clear_rgba word) bool uses io:
- if !e.valid() || w == 0 || h == 0: return false
+ if !e.valid() || w == 0 || h == 0 || rects.len > 0xffff_ffff: return false
  trust { _web_gpu_present(e.id, if rects.len == 0: 0 else: (rects.ptr as uint) as word, rects.len as word, w, h, clear_rgba) != 0 }
 
 // --- Logging & Timing ---

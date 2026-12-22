@@ -393,8 +393,9 @@ Parser.parse_ty(named bool = false) uint uses alloc mem io:
      if sc.ids.len == m + 1 { r = sc.ids[m]; sc.ids.truncate(m) }
      else { sp = commit_ids(m); r = add_te(ctx, TyExpr{kind=TE_TUPLE a=sp.s b=sp.n}) }
     _: _ = 0
-  elif toks.ptr[pos].text == "Fn" && pos + 1 < toks.len && toks.ptr[pos + 1].kind == TK_LPAREN:
-   pos++; r = parse_fnptr_ty(true, named)
+  elif (toks.ptr[pos].text in "Fn", "OwnedFn") && pos + 1 < toks.len && toks.ptr[pos + 1].kind == TK_LPAREN:
+   owned = toks.ptr[pos].text == "OwnedFn"
+   pos++; r = parse_fnptr_ty(true, named, owned)
  if r == NO:
   first = expect_id("type name")
   md = ""; nm = first
@@ -441,7 +442,7 @@ Parser.parse_brack_ty(named bool) uint uses alloc mem io:
  if eat(TK_RBRACK): return add_te(ctx, TyExpr{kind=TE_SLICE a=parse_ty(named)})
  finish_arr_ty(NO,named)
 
-Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
+Parser.parse_fnptr_ty(is_clos, named bool, owned bool=false) uint uses alloc mem io:
  _=expect(TK_LPAREN, "`(`")
  m = sc.ids.len; std = tdepth; tdepth = 0
  while !at(TK_RPAREN) && !at_stmt_end():
@@ -470,7 +471,7 @@ Parser.parse_fnptr_ty(is_clos, named bool) uint uses alloc mem io:
    if at(TK_COMMA) && (peek_kind(1) != TK_IDENT || tys.eff_bit(peek(1).text) == 0 || starts_ty_at(pos + 1)): break
    _=eat(TK_COMMA)
   es = ctx.sp.take(&sb)
- add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es})
+ add_te(ctx, TyExpr{kind=TE_CLOSURE a=sp.s b=sp.n c=rt s=es flag=owned})
 
 Parser.parse_opt_ret(named bool = false) uint uses alloc mem io:
  if pending_gt || pending_eq: return NO

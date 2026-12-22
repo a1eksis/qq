@@ -436,4 +436,182 @@ main() uses alloc state:
  gw = View{p=&G tag=0}
  _ = ok_glob(&gw, &G)
 """, selfhost_strict=True),
+    Case("self_store_inline_buf_err", "temporal", "check", "err:E130",
+         """import std/str
+struct Ctx: text str
+struct Sema: ctx *Ctx, buf str.Buf
+f1() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ sm.ctx.text = sm.buf.as_str()
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+f2() uses alloc:
+ ctx = Ctx{text=""}
+ if true:
+  use sm = Sema{ctx=&ctx buf=str.buf_new()}
+  sm.buf.push("hello")
+  sm.ctx.text = sm.buf.as_str()
+ _ = ctx.text
+""", min_count=2, selfhost_strict=True),
+    Case("self_store_inline_addr_err", "temporal", "check", "err:E122",
+         """struct Ctx: p ?const *uint
+struct Sema: ctx *Ctx, x uint
+f_param(ctx *Ctx):
+ sm = Sema{=ctx x=1}
+ sm.ctx.p = &sm.x
+f_ret() Ctx:
+ ctx = Ctx{p=none}
+ sm = Sema{ctx=&ctx x=1}
+ sm.ctx.p = &sm.x
+ ctx
+""", min_count=2, selfhost_strict=True),
+    Case("self_store_call_buf_err", "temporal", "check", "err:E130",
+         """import std/str
+iface Saver: save()
+struct Ctx: text str
+struct Sema: ctx *Ctx, buf str.Buf
+struct Pair: left, right *Ctx
+Sema.save(): ctx.text = buf.as_str()
+Pair.copy(): left.text = right.text
+save_fn(sm *Sema): sm.ctx.text = sm.buf.as_str()
+save_multi(sm *Sema, n uint): if n > 0: sm.ctx.text = sm.buf.as_str()
+copy_val(p Pair): p.left.text = p.right.text
+f_method() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ sm.save()
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+f_pair() uses alloc:
+ use b = str.buf_from("hello")
+ a = Ctx{text=""}; c = Ctx{text=b.as_str()}
+ p = Pair{left=&a right=&c}
+ p.copy()
+ b.push("world_grow_capacity_12345678901234567890")
+ _ = a.text
+f_lit() uses alloc:
+ use b = str.buf_from("hello")
+ a = Ctx{text=""}; c = Ctx{text=b.as_str()}
+ Pair{left=&a right=&c}.copy()
+ b.push("world_grow_capacity_12345678901234567890")
+ _ = a.text
+f_fn() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ save_fn(&sm)
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+f_multi() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ save_multi(&sm, 1)
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+f_val() uses alloc:
+ use b = str.buf_from("hello")
+ a = Ctx{text=""}; c = Ctx{text=b.as_str()}
+ copy_val(Pair{left=&a right=&c})
+ b.push("world_grow_capacity_12345678901234567890")
+ _ = a.text
+f_iface() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ s Saver = &sm
+ s.save()
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+f_fnptr() uses alloc:
+ ctx = Ctx{text=""}
+ use sm = Sema{ctx=&ctx buf=str.buf_new()}
+ sm.buf.push("hello")
+ cb fn(*Sema) = save_fn
+ cb(&sm)
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ _ = ctx.text
+""", min_count=8, selfhost_strict=True),
+    Case("self_store_call_addr_err", "temporal", "check", "err:E122",
+         """iface Saver: save()
+struct Ctx: p ?const *uint
+struct Sema: ctx *Ctx, x uint
+Sema.save(): ctx.p = &x
+save_fn(sm *Sema): sm.ctx.p = &sm.x
+f_method_ret() Ctx:
+ ctx = Ctx{p=none}
+ sm = Sema{ctx=&ctx x=42}
+ sm.save()
+ ctx
+f_method_param(ctx *Ctx):
+ sm = Sema{=ctx x=42}
+ sm.save()
+f_fn_ret() Ctx:
+ ctx = Ctx{p=none}
+ sm = Sema{ctx=&ctx x=42}
+ save_fn(&sm)
+ ctx
+f_fn_param(ctx *Ctx):
+ sm = Sema{=ctx x=42}
+ save_fn(&sm)
+f_iface_ret() Ctx:
+ ctx = Ctx{p=none}
+ sm = Sema{ctx=&ctx x=42}
+ s Saver = &sm
+ s.save()
+ ctx
+f_fnptr_ret() Ctx:
+ ctx = Ctx{p=none}
+ sm = Sema{ctx=&ctx x=42}
+ cb fn(*Sema) = save_fn
+ cb(&sm)
+ ctx
+""", min_count=6, selfhost_strict=True),
+    Case("self_store_loop_escape_err", "temporal", "check", "err:E122",
+         """struct Ctx: p ?const *uint
+struct Sema: ctx *Ctx, x uint
+Sema.save(): ctx.p = &x
+save_fn(sm *Sema): sm.ctx.p = &sm.x
+f_inline():
+ ctx = Ctx{p=none}
+ for i..2:
+  sm = Sema{ctx=&ctx x=i}
+  sm.ctx.p = &sm.x
+  break
+ _ = ctx.p
+f_method():
+ ctx = Ctx{p=none}
+ for i..2:
+  sm = Sema{ctx=&ctx x=i}
+  sm.save()
+  break
+ _ = ctx.p
+f_fn():
+ ctx = Ctx{p=none}
+ for i..2:
+  sm = Sema{ctx=&ctx x=i}
+  save_fn(&sm)
+  break
+ _ = ctx.p
+""", min_count=3, selfhost_strict=True),
+    Case("self_store_disjoint_ok", "temporal", "check", "pass",
+         """import std/str
+struct Ctx: text str, tag uint
+struct Sema: ctx *Ctx, a str, buf str.Buf
+Sema.save(): ctx.text = buf.as_str()
+Sema.cache(): a = buf.as_str()
+main() uses alloc:
+ ctx = Ctx{text="" tag=1}
+ use sm = Sema{ctx=&ctx a="" buf=str.buf_new()}
+ sm.buf.push("hello")
+ sm.save()
+ _ = ctx.text.len
+ sm.buf.push("world_grow_capacity_12345678901234567890")
+ sm.cache()
+ sm.buf.push("more")
+ _ = ctx.tag
+""", selfhost_strict=True),
 ])

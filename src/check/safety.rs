@@ -4,6 +4,7 @@ pub(super) mod globals;
 pub(super) mod lambda_flow;
 mod loops;
 mod projection;
+pub(super) mod self_store;
 mod store;
 pub(super) mod thread;
 
@@ -29,7 +30,8 @@ struct LoopParts<'b> {
 }
 
 impl Checker<'_> {
-    pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) {
+    pub(super) fn check_safety(&mut self, arena: &Arena, start: usize, sum: SafetySummaries) -> bool {
+        if !self.diags.has_errors() { self.check_erased_retention(&sum); }
         let mut seen = Vec::new();
         for gi in 0..if start == 0 { self.globals.len() } else { 0 } {
             let (gt, init, gspan, gmod, gname) = {
@@ -51,6 +53,9 @@ impl Checker<'_> {
             }
         }
         for bi in start..self.fn_bodies.len() {
+            // Compiler-generated adapters transfer ownership with explicit operations.
+            // Their source arguments and each concrete closure body are checked normally.
+            if self.erased.generated.contains(&self.fn_bodies[bi].0) { continue; }
             let fi = self.fn_bodies[bi].0.0 as usize;
             seen.clear();
             let (ret, fn_has_mem, skip_send, sig_span, has_recv) = {
@@ -102,6 +107,8 @@ impl Checker<'_> {
             }
             self.fn_bodies[bi].4 = body;
         }
+        !self.globals.is_empty() && self.drops.implicit.owners.iter()
+            .any(|o| o.method.is_some_and(|f| sum.globals.fn_mut_mask(f) != 0))
     }
 
     // Join skipped paths only at the end. Later operands see every mutation

@@ -9,6 +9,7 @@ mod fstr;
 mod implicit;
 mod loops;
 mod lower;
+mod lvalue;
 mod opt;
 mod opt_loop;
 mod stmt;

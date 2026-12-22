@@ -63,11 +63,6 @@ struct _Walk:
 _add_loc(w *_Walk, lid, g uint):
  if g != 0 && lid < w.loc.len: (*w.loc)[lid] |= g
 
-_note_drop_ty(w *_Walk, ty uint) uses alloc mem:
- if ty == NO || ty == T_ERR || !w.sum.is_owning_ty(w.sm, ty): return
- cf = drop_plan.known_close_fn(w.sm, ty)
- if cf != NO: w.mut_g |= w.gs.fn_mut_mask(cf)
-
 _bind_arm(w *_Walk, a_idx, g uint):
  if g == 0: return
  sm = w.sm; ar = &sm.ctx.arms[a_idx]
@@ -258,7 +253,7 @@ _stmts(w *_Walk, s, n uint, tail bool) uint uses alloc mem:
   elif k == SK_DECL:
    g = if st.b != NO: _expr(w, st.b) else: 0
    if st.s != "_": _add_loc(w, si.var_id, g)
-   _note_drop_ty(w, si.var_ty); last = 0
+   last = 0
   elif k == SK_USE:
    g = _expr(w, st.a)
    if st.s != "_": _add_loc(w, si.var_id, g)
@@ -274,7 +269,6 @@ _stmts(w *_Walk, s, n uint, tail bool) uint uses alloc mem:
   elif k == SK_ASSIGN:
    vg = _expr(w, st.c); _ = _expr(w, st.a)
    _write_target(w, st.a, st.b == AO_SET, vg)
-   if si.is_new: _note_drop_ty(w, si.var_ty)
    last = 0
   elif k == SK_INCDEC { _ = _expr(w, st.a); _write_target(w, st.a, false, 0); last = 0 }
   elif k == SK_RETURN { if st.a != NO { g = _expr(w, st.a); if w.esc_ret { w.ret_g |= g } }; last = 0 }
@@ -346,7 +340,9 @@ _refresh_indirect(sm *Sema, fpc const *safety_arena.FnPtrCache, gs *GlobSum) boo
     ok = true
     for pi..t.b { if sm.fparams[s.par_s + 1 + pi].ty != sm.tids[t.a + pi] { ok = false; break } }
     if ok { mm |= gs.fn_mut[fid]; rm |= gs.fn_ret[fid]; any = true }
-  if !any && (!is_cl || (clos_eff(*t) & (EFF_STATE | EFF_MEM)) != 0):
+  if !any:
+   effects=if is_cl: clos_eff(*t) else: erased.target_effects(sm,ti)
+   if (effects & (EFF_STATE | EFF_MEM))==0: continue
    mm = GLOB_ANY_BIT; if is_escape_ty0(sm, rt): rm = GLOB_ANY_BIT
   om = gs.fnptr_mut.get(ti) ?? 0; or_ = gs.fnptr_ret.get(ti) ?? 0
   if mm != om { gs.fnptr_mut.set(ti, mm); ch = true }
@@ -356,10 +352,16 @@ _refresh_indirect(sm *Sema, fpc const *safety_arena.FnPtrCache, gs *GlobSum) boo
 _eval_fn(sm *Sema, sum const *safety_sum.SafetySum, gs const *GlobSum, fi uint, esc_ret bool, loc, ags *Vec<uint>, used_ind *bool) (uint, uint, uint, uint) uses alloc mem:
  hi = drop_plan.helper_idx(sm, fi)
  if hi != NO { cs = sm.drops.h_cs[hi]; cn = sm.drops.h_cn[hi]; m = 0; for j..cn { c = sm.drops.h_cp[cs + j]; if c < gs.fn_mut.len { m |= gs.fn_mut[c] } }; return (m, 0, 0, 0) }
- f = &sm.fns[fi]; if f.body_n == 0: return (0, 0, 0, 0)
+ if sm.fns[fi].body_n == 0 && !drop_plan.fn_has_drops(sm,fi): return (0, 0, 0, 0)
+ f = &sm.fns[fi]
  loc.reset_zeros(f.nlocals); ags.clear()
+ body_s=f.body_s; body_n=f.body_n
  w = _Walk{=sm sum gs loc ags par_n=f.par_n esc_ret=esc_ret}
- _ = _stmts(&w, f.body_s, f.body_n, true); if w.used_ind: *used_ind = true
+ // Resolved cleanup sites exclude transferred locals and include empty bodies.
+ if fi<sm.drops.fn_cf_n.len:
+  first=sm.drops.fn_cf_s[fi]
+  for i..sm.drops.fn_cf_n[fi]: w.mut_g|=gs.fn_mut_mask(sm.drops.fn_cfs[first+i])
+ _ = _stmts(&w, body_s, body_n, true); if w.used_ind: *used_ind = true
  (w.mut_g, if esc_ret: w.ret_g else: 0, w.out_d, w.out_g)
 
 eval_one(sm *Sema, sum const *safety_sum.SafetySum, gs const *GlobSum, fi uint, esc_ret bool, loc *Vec<uint>) (uint, uint, uint, uint) uses alloc mem:

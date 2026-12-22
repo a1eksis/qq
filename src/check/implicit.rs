@@ -67,6 +67,7 @@ pub(crate) struct Plans {
 #[derive(Default)]
 pub(super) struct Locals {
     pub caller: Option<FnId>,
+    pub callback: Option<ExprId>,
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
     pub pointees: FxMap<VarId, VarId>,
@@ -127,8 +128,9 @@ impl Checker<'_> {
     pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         // Plan at the producer. An optional test can select a fresh value on
         // one branch and a borrowed place on the other.
-        if dest.discards() && sum.is_owning_expr(&self.types, &self.expr_ty, id)
-            && (self.produces_owner(arena, id) || (dest == Dest::Discard && self.is_local_expr(id))) {
+        let discard = dest.discards() && sum.is_owning_expr(&self.types, &self.expr_ty, id)
+            && (self.produces_owner(arena, id) || (dest == Dest::Discard && self.is_local_expr(id)));
+        if discard {
             self.check_temp_cleanup(arena, sc, st, sum, id);
             self.drop_temp(arena, sc, id, sc.in_trust, Temp::Discard);
         }
@@ -138,7 +140,8 @@ impl Checker<'_> {
             Expr::ArrayLit(items) => items.len() > 1,
             _ => false,
         };
-        if !many { return self.read_expr(arena, id, sum, sc, st, dest, false); }
+        let pending = matches!(self.drops.implicit.temps.get(&id), Some((_, Temp::Pending)));
+        if !many && !discard && !pending { return self.read_expr(arena, id, sum, sc, st, dest, false); }
         let depth = sc.cleanups.last().map_or(0, Vec::len);
         let mark = sc.auto.pending.len();
         let result = self.read_expr(arena, id, sum, sc, st, dest, false);
@@ -147,6 +150,8 @@ impl Checker<'_> {
             self.drops.implicit.disarm(sc, st, v, id);
         }
         if let Some(scope) = sc.cleanups.last_mut() { scope.truncate(depth); }
+        if pending && !st.diverged { self.check_temp_cleanup(arena, sc, st, sum, id); }
+        if discard { self.invalidate_temp(arena, id, sum, sc, st); }
         result
     }
 
@@ -177,6 +182,23 @@ impl Checker<'_> {
             || matches!(self.expr_res.get(&id), Some(ExprRes::EnumVal(..)))
     }
 
+    // Until dispatch, a later operand can return through the receiver's
+    // cleanup. Its close may invalidate a global read by an outer defer.
+    pub(super) fn pending_receiver(&self, sc: &mut SCtx, owner: ExprId, sum: &SafetySummaries) -> Option<(ExprId, usize)> {
+        let &(method, Temp::Pending) = self.drops.implicit.temps.get(&owner)? else { return None };
+        if sum.globals.fn_mut_mask(method) == 0 { return None; }
+        let scope = sc.cleanups.last_mut()?;
+        let depth = scope.len();
+        scope.push(Cleanup::Pending(owner, sc.in_trust));
+        Some((owner, depth))
+    }
+
+    pub(super) fn invalidate_temp(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if let Some(&(method, _)) = self.drops.implicit.temps.get(&id) {
+            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, id.0 | (1 << 30), arena.get_expr(id).1);
+        }
+    }
+
     pub(super) fn drop_temp(&mut self, arena: &Arena, sc: &SCtx, id: ExprId, trusted: bool, when: Temp) {
         if self.drops.implicit.temps.contains_key(&id) { return; }
         if let Some((_, method)) = self.temp_owner(arena, sc, self.expr_ty[id.0 as usize], arena.get_expr(id).1, trusted) {
@@ -184,10 +206,20 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn drop_ignored(&mut self, arena: &Arena, sc: &SCtx, site: Binding, ty: TyId, span: Span) {
-        if self.drops.implicit.by_site.contains_key(&site) { return; }
-        if let Some((index, _)) = self.temp_owner(arena, sc, ty, span, sc.in_trust) {
-            self.drops.implicit.by_site.insert(site, index);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drop_ignored(&mut self, arena: &Arena, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries,
+                              site: Binding, ty: TyId, span: Span) {
+        let idx = if let Some(&i) = self.drops.implicit.by_site.get(&site) { i } else {
+            let Some((i, _)) = self.temp_owner(arena, sc, ty, span, sc.in_trust) else { return };
+            self.drops.implicit.by_site.insert(site, i);
+            i
+        };
+        self.invalidate_drop(sc, st, sum, idx, idx as u32 | (1 << 28), span);
+    }
+
+    fn invalidate_drop(&mut self, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, idx: usize, key: u32, span: Span) {
+        if let Some(method) = self.drops.implicit.owners[idx].method {
+            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, key, span);
         }
     }
 
@@ -312,6 +344,7 @@ impl Checker<'_> {
                 self.drops.implicit.owners[idx].span = span;
             }
             self.drops.implicit.owners[idx].trusted &= sc.in_trust;
+            self.invalidate_drop(sc, st, sum, idx, target.0, span);
         }
         let plan = &mut self.drops.implicit;
         let entry = plan.writes.entry(Binding::Local(sid, 0)).or_insert((idx, 0));
@@ -360,7 +393,7 @@ impl Checker<'_> {
             self.emit_e123(sc, id, span, format!("cannot implicitly close '{}' with a closed field", sc.name_of(v)));
         }
         self.check_cleanup_borrow(arena, sc, st, v, ty, id, span, sum, true);
-        if let Some(m) = self.drops.implicit.owners[idx].method { self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(m), None, id.0, span); }
+        self.invalidate_drop(sc, st, sum, idx, id.0, span);
         if replace.is_none() {
             let active = std::mem::take(&mut sc.iter_owners);
             // The declaration identifies the owner but does not perform the close.
@@ -411,7 +444,7 @@ impl Checker<'_> {
             self.materialize_owned(arena);
             let sum = self.compute_summaries(arena);
             indirect |= sum.indirect_close;
-            self.check_safety(arena, start, sum);
+            indirect |= self.check_safety(arena, start, sum);
             if end == self.fn_bodies.len() { break; }
             self.flush_pending_mono(arena);
             if let Err(span) = self.infer_bodies(arena, ctx, end) {
@@ -427,14 +460,14 @@ impl Checker<'_> {
             }
             start = end;
         }
-        // A custom cleanup can consume an owner's borrowed input. The active
-        // sites and any structural helpers are known only after planning drops.
+        // A custom cleanup can consume a borrow or mutate globals. Only the
+        // completed plan identifies the callers that actually run each close.
         if indirect && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
             let sum = self.compute_summaries(arena);
             self.drops.implicit = Plans::default();
             self.check_safety(arena, 0, sum);
         }
-        let mut needed = false;
+        let mut needed = self.has_erased_cleanup();
         for i in 0..self.drops.implicit.owners.len() {
             let owner = self.drops.implicit.owners[i];
             let Some(method) = owner.method else { continue };

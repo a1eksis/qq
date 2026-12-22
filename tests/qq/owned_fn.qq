@@ -1,0 +1,198 @@
+import std/vec
+
+test "scalar match projections borrow named vector branches at every arm offset":
+ v=_numbers()
+ n=(match 0 { 0: v, _: vec.new<uint>() }).len
+ assert(n==1 && v[0]==42)
+ n=(match 1 { 0: vec.new<uint>(), _: v }).len
+ assert(n==1 && v[0]==42)
+ n=(match 2 { 0: v, _: vec.new<uint>() }).len
+ assert(n==0 && v[0]==42)
+
+_choose(add bool) (OwnedFn(uint) uint) uses alloc:
+ if add:
+  n=40
+  move |step| {
+   n+=step
+   n
+  }
+ else: move |step| { 100-step }
+
+_apply<T>(x T, f OwnedFn(T) T) T uses alloc: f(x)
+
+test "OwnedFn keeps independent mutable environments across vector growth":
+ jobs=vec.new<OwnedFn(uint) uint>()
+ for i..33: jobs.push(_choose(i%2==0))
+ jobs.push(move |x| { 3*x })
+ assert(jobs[0](1)==41)
+ assert(jobs[1](3)==97)
+ assert(jobs[0](2)==43)
+ assert(jobs[2](2)==42)
+ last=jobs.pop() else { trap() }
+ assert(last(14)==42)
+ assert(_apply(1.5,move |x| { x+0.5 })==2.0)
+
+mut trace=0
+struct _Mark: digit uint
+_Mark.close() uses state: trace=10*trace+digit
+struct _Job: f OwnedFn(uint) uint uses state
+
+_wrap(digit uint) (OwnedFn() uint uses state) uses alloc:
+ m=_Mark{digit}
+ inner OwnedFn() uint uses state=move || { m.digit }
+ move || { inner()+10 }
+
+_maybe_wrap() (?OwnedFn() uint uses state) uses alloc: _wrap(5)
+_optional_call() ?uint uses alloc state: _maybe_wrap()?()
+
+_exit() void!done uses alloc state:
+ f=_wrap(1)
+ f=_wrap(2)
+ assert(trace==1 && f()==12)
+ maybe ?OwnedFn() uint uses state=_wrap(3)
+ if next=maybe:
+  assert(next()==13)
+  fail done
+ trap()
+
+test "replacement and early exit each destroy only the live environments":
+ trace=0
+ _exit() !done: assert(trace==132)
+ assert(trace==132)
+
+test "direct and optional temporary calls destroy their captures":
+ trace=0
+ assert(_wrap(4)()==14)
+ assert(trace==4)
+ trace=0
+ assert((_optional_call() ?? 0)==15)
+ assert(trace==5)
+
+_adder(digit uint) (OwnedFn(uint) uint uses state) uses alloc:
+ m=_Mark{digit}
+ move |x| { m.digit+x }
+
+struct _JobList: jobs Vec<OwnedFn(uint) uint uses state>
+_jobs() Vec<OwnedFn(uint) uint uses state> uses alloc:
+ v=vec.new<OwnedFn(uint) uint uses state>()
+ v.push(_adder(1)); v.push(_adder(2)); v
+
+_decline() uint!stop: fail stop
+_pending() uint!stop uses alloc state: [_adder(1),_adder(2)][0](_decline()?)
+_index_pending() uint!stop uses alloc state: [[_adder(1),_adder(2)]][0][_decline()?](0)
+_vec_pending() uint!stop uses alloc state: _JobList{jobs=_jobs()}.jobs[0](_decline()?)
+_vec_index_pending() uint!stop uses alloc state: _JobList{jobs=_jobs()}.jobs[_decline()?](0)
+
+_select(left bool) uint uses alloc state:
+ (if left { f=_adder(3); f } else { g=_adder(4); g })(10)
+
+test "temporary receivers keep their owners through dispatch and argument failure":
+ trace=0
+ _=_pending() !stop: 0
+ assert(trace==21)
+ trace=0
+ _=_index_pending() !stop: 0
+ assert(trace==21)
+ assert(_select(true)==13 && _select(false)==14)
+ assert(trace==2134)
+ m=_Mark{5}
+ assert((move |x uint| { m.digit+x })(1)==6)
+ assert(trace==21345)
+ trace=0
+ _=_vec_pending() !stop: 0
+ assert(trace==12)
+ trace=0
+ _=_vec_index_pending() !stop: 0
+ assert(trace==12)
+
+test "projected callbacks retain owners through nested dispatch and branches":
+ trace=0
+ value=[[_adder(1),_adder(2)],[_adder(3),_adder(4)]][0][1](5)
+ assert(value==7 && trace==4321)
+ trace=0
+ value=_JobList{jobs=_jobs()}.jobs[0](5)
+ assert(value==6 && trace==12)
+ trace=0
+ value=[_jobs(),_jobs()][0][1](5)
+ assert(value==7 && trace==1212)
+ trace=0
+ value=(if true: _Job{f=_adder(1)} else: _Job{f=_adder(20)}).f(5)
+ assert(value==6 && trace==1)
+ trace=0
+ value=(match true { true: _Job{f=_adder(2)}, _: _Job{f=_adder(20)} }).f(5)
+ assert(value==7 && trace==2)
+
+struct _Count: value uint
+_Count.get() uint: value
+
+_numbers() Vec<uint> uses alloc:
+ v=vec.new<uint>(); v.push(42); v
+
+test "receiver initializers finish their own projection cleanups":
+ trace=0
+ assert(_Count{value=_Mark{9}.digit}.get()==9)
+ assert(trace==9)
+ assert(_Count{value=[_Mark{1}.digit,_Mark{2}.digit][0]}.get()==1)
+ assert(trace==912)
+ assert(_Count{value=_numbers().len}.get()==1)
+
+_capture_branch(left bool) uses alloc state:
+ f=_adder(1)
+ value=(if left: _Job{f=f} else: _Job{f=_adder(2)}).f(5)
+ assert(value==(if left: 6 else: 7))
+ assert(trace==(if left: 1 else: 2))
+
+_owner_branch(left bool) uses alloc state:
+ s=_Job{f=_adder(3)}
+ value=(if left: s else: _Job{f=_adder(4)}).f(5)
+ assert(value==(if left: 8 else: 9))
+ assert(trace==(if left: 3 else: 4))
+
+test "computed aggregate receivers transfer only their selected branch":
+ trace=0; _capture_branch(true); assert(trace==1)
+ trace=0; _capture_branch(false); assert(trace==21)
+ trace=0; _owner_branch(true); assert(trace==3)
+ trace=0; _owner_branch(false); assert(trace==43)
+ for left in [true,false]:
+  trace=0
+  value=(if left { s=_Job{f=_adder(5)}; s } else { s=_Job{f=_adder(6)}; s }).f(5)
+  assert(value==(if left: 10 else: 11))
+  assert(trace==(if left: 5 else: 6))
+
+_job_result(bad bool) _Job!stop uses alloc:
+ if bad: fail stop
+ _Job{f=_adder(1)}
+_job_option(empty bool) ?_Job uses alloc:
+ if empty: return none
+ _Job{f=_adder(3)}
+_array_result(bad bool) [2]_Job!stop uses alloc:
+ if bad: fail stop
+ [_Job{f=_adder(1)},_Job{f=_adder(2)}]
+_array_option(empty bool) ?[2]_Job uses alloc:
+ if empty: return none
+ [_Job{f=_adder(3)},_Job{f=_adder(4)}]
+
+test "catch coalesce and trust keep computed aggregate receivers live":
+ for bad in [true,false]:
+  trace=0
+  value=(_job_result(bad) !stop: _Job{f=_adder(2)}).f(5)
+  assert(value==(if bad: 7 else: 6))
+  assert(trace==(if bad: 2 else: 1))
+  trace=0
+  value=(_job_option(bad) ?? _Job{f=_adder(4)}).f(5)
+  assert(value==(if bad: 9 else: 8))
+  assert(trace==(if bad: 4 else: 3))
+  trace=0
+  value=(_array_result(bad) !stop: [_Job{f=_adder(5)},_Job{f=_adder(6)}])[0].f(5)
+  assert(value==(if bad: 10 else: 6))
+  assert(trace==(if bad: 65 else: 21))
+  trace=0
+  value=(_array_option(bad) ?? [_Job{f=_adder(7)},_Job{f=_adder(8)}])[1].f(5)
+  assert(value==(if bad: 13 else: 9))
+  assert(trace==(if bad: 87 else: 43))
+ trace=0
+ value=(trust { s=_Job{f=_adder(9)}; s }).f(5)
+ assert(value==14 && trace==9)
+ trace=0
+ value=(trust { [_Job{f=_adder(1)},_Job{f=_adder(2)}] })[0].f(5)
+ assert(value==6 && trace==21)

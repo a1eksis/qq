@@ -217,6 +217,17 @@ impl Checker<'_> {
         self.bound_place(arena, id, sc).map(|p| (p.vid, p.path))
     }
 
+    // A receiver is borrowed before its arguments run. A by-value transfer
+    // inside a later argument is a move even when the callee never mutates it.
+    pub(super) fn check_receiver_live(&mut self, arena: &Arena, recv: ExprId, span: Span, sc: &mut SCtx, st: &State) {
+        let Some((v, path)) = self.extract_var_path(arena, recv, sc) else { return };
+        if st.closed.contains(&v) || (!path.is_empty() && st.is_path_closed(v, &path)) {
+            self.emit_e123(sc, recv, span, format!("use of closed/freed variable '{}'", sc.name_of(v)));
+        } else if st.moved.contains(&v) {
+            self.emit_e123(sc, recv, span, format!("use of moved owning value '{}'", sc.name_of(v)));
+        }
+    }
+
     pub(super) fn check_closed_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State) {
         if !st.closed_paths.is_empty() && let Some((v, path)) = self.extract_var_path(arena, id, sc)
             && !path.is_empty() && st.is_path_closed(v, &path) {

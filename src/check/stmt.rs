@@ -31,7 +31,7 @@ impl Checker<'_> {
     pub(super) fn check_fn(&mut self, arena: &Arena, ctx: &mut FnCtx, bi: usize, report: bool) -> bool {
         let (fid, mi) = (self.fn_bodies[bi].0, self.fn_bodies[bi].1);
         // Structural cleanup has resolved edges but no source body to re-check.
-        if self.drops.helpers.contains_key(&fid) { return false; }
+        if self.drops.helpers.contains_key(&fid) || self.erased.generated.contains(&fid) { return false; }
         let reqs = std::mem::take(&mut self.fn_bodies[bi].2);
         let ens = std::mem::take(&mut self.fn_bodies[bi].3);
         let body = std::mem::take(&mut self.fn_bodies[bi].4);

@@ -331,7 +331,7 @@ impl Checker<'_> {
         if !takes {
             if self.binding_dest(arena, arm.0, true, sum) == Dest::Move {
                 if self.closes_borrow(sum, sty) { self.check_live_borrow(sc, st, arm.0, a.span, own.0.iter().copied()); }
-                self.drop_ignored(arena, sc, Binding::Scrutinee(arm), sty, a.span);
+                self.drop_ignored(arena, sc, st, sum, Binding::Scrutinee(arm), sty, a.span);
             }
             return;
         }
@@ -342,7 +342,7 @@ impl Checker<'_> {
         });
         for (j, i, ty) in skipped {
             if self.closes_borrow(sum, ty) { self.check_live_borrow(sc, st, arm.0, a.span, own.0.iter().copied()); }
-            self.drop_ignored(arena, sc, Binding::Ignored(arm, j, i), ty, a.span);
+            self.drop_ignored(arena, sc, st, sum, Binding::Ignored(arm, j, i), ty, a.span);
         }
         for (i, v, ty) in owners_to_bind { self.track_local(sc, st, sum, Binding::Payload(arm, i), v, ty, a.span, true); }
     }

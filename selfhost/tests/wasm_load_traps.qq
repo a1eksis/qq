@@ -1,0 +1,27 @@
+import wasm_peep.*; import wasm_enc.*
+
+_push(ins *Vec<WInsn>,op uint,a uint=0,b uint=0) uses alloc:
+ ins.push(WInsn{op=op as byte =a =b})
+
+_check_load(load_op,alignment,shape uint) uses alloc mem:
+ use ins=vec.new<WInsn>(); use temporary=vec.new<WInsn>()
+ use flags=vec.new<byte>(); use locals=vec.new<byte>()
+ locals.push(I32 as byte); locals.push(I64 as byte)
+ _push(&ins,LGET)
+ _push(&ins,load_op,alignment,17)
+ if shape==1 { _push(&ins,LSET,1); _push(&ins,LGET,1) }
+ elif shape==2: _push(&ins,LTEE,1)
+ _push(&ins,I32_WRAP)
+ if shape==2 { _push(&ins,LGET,1); _push(&ins,I32_WRAP); _push(&ins,0x73) }
+ _push(&ins,END)
+ if shape==0: _=pass_peep(&ins,&temporary,&flags)
+ else: _=pass_spec_locals(&ins,1,&locals,&flags)
+ // Four readable bytes at memory end still trap when the source access is eight bytes.
+ assert(ins[1].op==(if load_op==I64_LD: I64_LD else: I32_LD) as byte)
+ assert(ins[1].a==alignment&&ins[1].b==17)
+ if shape!=0: assert(locals[1]==(if load_op==I64_LD: I64 else: I32) as byte)
+
+test "Wasm low-word loads keep their access width through direct and local narrowing":
+ for load_op in [I64_LD,I64_LD32_S,I64_LD32_U]:
+  for alignment..=(if load_op==I64_LD: 3 else: 2):
+   for shape..3: _check_load(load_op,alignment,shape)

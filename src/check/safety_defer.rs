@@ -141,6 +141,7 @@ impl Checker<'_> {
             Cleanup::Pending(id, trusted) => {
                 self.check_temp_cleanup(arena, sc, st, sum, *id);
                 self.drop_temp(arena, sc, *id, *trusted, super::implicit::Temp::ArgGuard);
+                self.invalidate_temp(arena, *id, sum, sc, st);
             }
             Cleanup::Implicit(v) => self.drop_local(arena, sc, st, sum, *v, None),
             Cleanup::Raii { cid, bind_vid, ty, targets, span } => {
@@ -298,14 +299,6 @@ impl Checker<'_> {
             Expr::Ident(_) => sum.is_move_expr(&self.types, &self.expr_ty, id),
             _ => true,
         }
-    }
-
-    pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
-        let mark = sc.index_roots.len();
-        if self.needs_index_reservation(arena, idx, sum) { self.reserve_address(arena, base, base, sum, sc, st); }
-        let escapes = self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
-        sc.index_roots.truncate(mark);
-        escapes
     }
 
     pub(super) fn consume_place(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {

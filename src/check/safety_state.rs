@@ -270,8 +270,9 @@ impl Checker<'_> {
         if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
         let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b);
         if sc.index_roots.iter().copied().any(conflict) {
-            let msg = format!("cannot mutate '{}' while its address is needed for indexing or assignment", sc.name_of(owner));
-            return self.emit_e132(sc, key, span, msg);
+            let context = if sc.auto.callback.is_some() { "a closure call" } else { "indexing or assignment" };
+            let msg = format!("cannot mutate '{}' while its address is needed for {context}", sc.name_of(owner));
+            return self.emit_e132(sc, sc.auto.callback.map_or(key, |c| c.0), span, msg);
         }
         sc.forget_records(owner, field);
         if !matches!(writer, Some(Writer::Local(v, _)) if v == owner) && self.string_param(sc, owner) {

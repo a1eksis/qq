@@ -386,8 +386,9 @@ impl Parser<'_> {
             return TypeExpr::Ptr { is_const, inner: Box::new(self.parse_type_in(named)) };
         }
         if self.eat(&TokKind::LBrack) { return self.parse_bracket_type(named); }
-        if self.eat(&TokKind::Fn) { return self.parse_fn_ptr_type(false, named); }
-        if matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn") && self.peek(1).kind == TokKind::LParen { self.bump(); return self.parse_fn_ptr_type(true, named); }
+        if self.at(&TokKind::Fn) || matches!(&self.cur().kind, TokKind::Ident(s) if s == "Fn" || s == "OwnedFn")
+            && self.peek(1).kind == TokKind::LParen
+        { return self.parse_fn_ptr_type(named); }
         if self.eat(&TokKind::LParen) {
             let saved_td = self.tdepth(); self.set_tdepth(0);
             let elems = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
@@ -458,18 +459,6 @@ impl Parser<'_> {
             if self.pos == before { self.bump(); }
         }
         out
-    }
-
-    fn parse_fn_ptr_type(&mut self, is_clos: bool, named: bool) -> TypeExpr {
-        self.expect(&TokKind::LParen, "`(`");
-        let saved_td = self.tdepth(); self.set_tdepth(0);
-        let params = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
-        self.set_tdepth(saved_td);
-        self.expect(&TokKind::RParen, "`)`");
-        let ret = self.parse_opt_ret(named).map(Box::new);
-        if !is_clos { return TypeExpr::FnPtr { params, ret }; }
-        let effects = if self.pending_gt || self.pending_eq() { Vec::new() } else { self.parse_effects(true, named) };
-        TypeExpr::Closure { params, ret, effects }
     }
 
     fn eat_type_gt(&mut self) -> bool {

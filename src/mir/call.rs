@@ -389,8 +389,9 @@ impl Lowerer<'_> {
 
     fn lower_indirect_call(&mut self, call_id: ExprId, callee: ExprId, params: &[TyId], ret: TyId, args: &[CallArg], is_clos: bool) -> Val {
         let (callee_loc, env_opt) = if is_clos {
-            let Some(v) = self.lower_expr_ok(callee) else { return Val::Void };
-            let a = v.as_addr(); let u64_ = self.c.types.u64_;
+            let a = self.lower_recv_ptr(callee);
+            if self.terminated { return Val::Void; }
+            let u64_ = self.c.types.u64_;
             let fp = self.load_scalar(a, u64_, false);
             let ea = self.add_imm(a, 8);
             (fp, Some(self.load_scalar(ea, u64_, false)))
@@ -464,6 +465,10 @@ impl Lowerer<'_> {
 
     pub(super) fn lower_slice_parts(&mut self, id: ExprId, ty: TyId) -> (Local, Local) {
         let Some(v) = self.lower_expr_ok(id) else { return (self.const_u64(0), self.const_u64(0)); };
+        self.slice_parts(v, ty)
+    }
+
+    pub(super) fn slice_parts(&mut self, v: Val, ty: TyId) -> (Local, Local) {
         if let Some((sid, is_ptr, _)) = self.c.vec_buf_elem(ty) {
             let a = if is_ptr { v.as_scalar() } else { v.as_addr() };
             let (pa, la) = (self.field_addr(a, sid, 0), self.field_addr(a, sid, 1));

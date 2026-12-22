@@ -1,0 +1,171 @@
+//! Contextual erasure of a move closure. Each public signature owns a private
+//! dispatch table shape. Only the pack site depends on the concrete environment.
+use super::collect::Checker;
+use super::fx::{FnCtx, FxMap, FxSet, MODE_CALLEE, MODE_DISCARD, MODE_STMT};
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Helper {
+    Dispatch(StructId, usize),
+    Invoke(FnId),
+    Destroy(TyId, Option<FnId>),
+    Pack(FnId, FnId),
+}
+
+#[derive(Default)]
+pub(super) struct Erased {
+    signatures: FxMap<TyId, TyId>,
+    pending: Vec<StructId>,
+    pub(super) private_targets: FxMap<TyId, Effects>,
+    adapters: FxMap<(TyId, TyId), FnId>,
+    sites: FxSet<ExprId>,
+    bounds: Vec<(Span, FnId, Option<FnId>, Effects)>,
+    pub(super) generated: FxSet<FnId>,
+    pub(super) bodies: Vec<(FnId, Helper)>,
+    pub(super) conversions: Vec<(ExprId, TyId, FnId)>,
+}
+
+impl Checker<'_> {
+    pub(super) fn erased_type(&mut self, mi: usize, sig: TyId, span: Span, report: bool) -> TyId {
+        if let Some(&ty) = self.erased.signatures.get(&sig) { return ty; }
+        let Ty::Closure { mut params, ret, effects } = self.types.get(sig).clone() else { unreachable!() };
+        if params.contains(&self.types.error) || ret == self.types.error { return self.types.error; }
+        if params.iter().any(|&t| !self.numeric_element(t, false))
+            || ret != self.types.void && !self.numeric_element(ret, false)
+        {
+            if report { self.diags.error("E116", span, "OwnedFn requires numeric or bool parameters and a scalar or void result"); }
+            return self.types.error;
+        }
+        // Indirect call summaries group targets by function pointer type. Keep
+        // different effect sets and zero-argument invokes distinct from cleanup.
+        let mut marker = |purpose| {
+            let s = self.push_struct_shell(mi, format!("__{purpose}${}", sig.0), false, None, span);
+            let ty = self.types.intern(Ty::Struct(s));
+            self.types.ptr(false, ty)
+        };
+        params.insert(0, marker("invoke"));
+        let destroy = marker("destroy");
+        let fields = [
+            ("env", self.types.ptr(false, self.types.u8_)),
+            ("invoke", self.types.fn_ptr(params, ret)),
+            ("destroy", self.types.fn_ptr(vec![destroy], self.types.void)),
+        ];
+        self.erased.private_targets.extend([(fields[1].1, effects), (fields[2].1, effects)]);
+        let sid = self.push_struct_shell(mi, format!("__erased${}", sig.0), false, None, span);
+        let info = &mut self.types.structs[sid.0 as usize];
+        info.erased_signature = Some(sig);
+        info.fields = fields.into_iter().map(|(name, ty)| StructFieldInfo { name: name.into(), ty, offset: 0 }).collect();
+        let ty = self.layout_inline_record(sid);
+        self.erased.signatures.insert(sig, ty);
+        self.erased.pending.push(sid);
+        ty
+    }
+
+    // Type resolution can run while the enclosing signature has a reserved ID.
+    // Register methods only once it is safe to append to the function table.
+    pub(super) fn prepare_erased(&mut self) {
+        for sid in std::mem::take(&mut self.erased.pending) {
+            let ty = self.types.intern(Ty::Struct(sid));
+            self.types.ptr(false, ty);
+            let sig = self.types.structs[sid.0 as usize].erased_signature.unwrap();
+            let Ty::Closure { params, ret, effects } = self.types.get(sig).clone() else { unreachable!() };
+            let invoke = self.erased_helper(sid, "__invoke$", params, ret, effects, Helper::Dispatch(sid, 1));
+            self.types.structs[sid.0 as usize].owned_invoke = Some(invoke);
+            let close = self.erased_helper(sid, "close", vec![], self.types.void,
+                effects.union(Effects::ALLOC), Helper::Dispatch(sid, 2));
+            self.method_map[sid.0 as usize].insert("close".into(), close);
+        }
+    }
+
+    fn erased_helper(&mut self, sid: StructId, name: &str, params: Vec<TyId>, ret: TyId,
+                     effects: Effects, helper: Helper) -> FnId {
+        let ctx = FnCtx { module: self.types.structs[sid.0 as usize].module, ..Default::default() };
+        let span = self.struct_spans[sid.0 as usize];
+        let params = params.into_iter().enumerate().map(|(i, t)| (format!("p${i}"), t, false)).collect();
+        let name = if matches!(helper, Helper::Dispatch(..)) { name.into() } else { format!("{name}{}", self.fns.len()) };
+        let id = self.register_lambda(&ctx, &[], span, name, params, Some(ret));
+        let f = &mut self.fns[id.0 as usize];
+        if matches!(helper, Helper::Dispatch(..)) { f.recv = Some(sid); }
+        f.inferred_effects = effects;
+        self.erased.generated.insert(id);
+        self.erased.bodies.push((id, helper));
+        id
+    }
+
+    pub(super) fn erase_value(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, from: TyId,
+                              expected: Option<TyId>, mode: u8) -> TyId {
+        if self.erased.signatures.is_empty() || mode & (MODE_CALLEE | MODE_DISCARD | MODE_STMT | super::expr::MODE_PEER) != 0
+            || self.expr_has_err[id.0 as usize]
+        { return from; }
+        let Some(to) = expected else { return from };
+        if from == to || self.types.erased_signature(to).is_none() || self.types.erased_signature(from).is_some() { return from; }
+        let (Ty::Struct(src), Ty::Struct(dst)) = (self.types.get(from), self.types.get(to)) else { return from };
+        let (src, dst) = (*src, *dst);
+        let Some(invoke) = self.types.owned_invoke(src) else { return from };
+        self.record_caller(ctx, invoke);
+        ctx.used_effects = ctx.used_effects.union(Effects::ALLOC);
+        if !ctx.report || !self.erased.sites.insert(id) { return to; }
+
+        self.prepare_erased();
+        let span = arena.get_expr(id).1;
+        let f = &self.fns[invoke.0 as usize];
+        let interface = &self.fns[self.types.owned_invoke(dst).unwrap().0 as usize];
+        if f.ret != interface.ret || f.params.iter().map(|p| p.1).ne(interface.params.iter().map(|p| p.1)) {
+            self.diags.error("E116", span, format!("move closure signature does not match '{}'", self.types.display(to)));
+            return self.types.error;
+        }
+        let effects = interface.effective_effects();
+        let close = self.lookup_close_fn(arena, from, span, true);
+        self.erased.bounds.push((span, invoke, close, effects));
+        let pack = if let Some(&fid) = self.erased.adapters.get(&(from, to)) { fid } else {
+            let thunk = |c: &mut Self, slot: usize, name: &str, ef, kind| {
+                let ty = c.types.structs[dst.0 as usize].fields[slot].ty;
+                let Ty::FnPtr { params, ret } = c.types.get(ty).clone() else { unreachable!() };
+                c.erased_helper(src, name, params, ret, ef, kind)
+            };
+            let call = thunk(self, 1, "__call$", effects, Helper::Invoke(invoke));
+            let drop = thunk(self, 2, "__free$", effects.union(Effects::ALLOC), Helper::Destroy(from, close));
+            let pack = self.erased_helper(src, "__pack$", vec![from], to, Effects::ALLOC, Helper::Pack(call, drop));
+            self.erased.adapters.insert((from, to), pack);
+            pack
+        };
+        self.erased.conversions.push((id, from, pack));
+        to
+    }
+
+    // The allocation dies with its erased owner, even when the caller only
+    // forwards that owner or the factory has no consumers in this compilation.
+    pub(super) fn check_erased_retention(&mut self, sum: &super::safety_sum::SafetySummaries) {
+        for &(span, invoke, close, _) in &self.erased.bounds {
+            for (phase, method) in [("invocation", Some(invoke)), ("cleanup", close)] {
+                if method.is_some_and(|f| sum.stores_to_global(f, 0)) {
+                    self.diags.error("E122", span, format!("OwnedFn {phase} cannot store a reference to its environment in a global"));
+                }
+            }
+        }
+    }
+
+    // A factory can be the only function in its module. A structural
+    // destructor created during packing still needs an effect propagation.
+    pub(super) fn has_erased_cleanup(&self) -> bool {
+        self.erased.bounds.iter().any(|b| b.2.is_some())
+    }
+
+    // Implicit cleanup and borrowed callback edges can both add effects late.
+    pub(super) fn check_erased_effects(&mut self) {
+        for &(span, invoke, close, effects) in &self.erased.bounds {
+            if let Some(msg) = close.and_then(|id| self.invalid_close(id)) {
+                self.diags.error("E116", span, msg);
+            }
+            let targets = [("invocation", Some(invoke), effects), ("cleanup", close, effects.union(Effects::ALLOC))];
+            for (phase, id, allowed) in targets {
+                let Some(id) = id else { continue };
+                let extra = self.fns[id.0 as usize].effective_effects().diff(allowed);
+                let missing = Effects(extra.0 & Effects::ENFORCED.0);
+                if !missing.is_empty() {
+                    self.diags.error("E105", span, format!("OwnedFn {phase} performs undeclared effect(s): {}", missing.format()));
+                }
+            }
+        }
+    }
+}

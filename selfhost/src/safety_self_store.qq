@@ -1,0 +1,478 @@
+/// Field-precise self-slot indirect store summaries (`sm.ctx.text = sm.buf.as_str()`, `sm.save()`, `save(&sm)`).
+import ast.*; import safety_state.*; import safety_util.*; import tys.*
+import safety_arena; import safety_index; import safety_pointer; import safety_borrow; import safety_glob; import closure
+
+SS_SELF = 0; SS_SELF_A = 1; SS_FIELD = 2; SS_FIELD_A = 3; SS_ANY = 4
+
+struct SelfPair: dst, kind, off uint
+struct SelfSpan: start, n uint
+struct SelfStoreSum: fn_map, iface_map, fnptr_map map.U64Map, spans Vec<SelfSpan>, pairs Vec<SelfPair>
+
+self_store_new() SelfStoreSum uses alloc: SelfStoreSum{fn_map=map.u64_new() iface_map=map.u64_new() fnptr_map=map.u64_new()}
+SelfStoreSum.clear() { fn_map.clear(); iface_map.clear(); fnptr_map.clear(); spans.clear(); pairs.clear() }
+
+struct _Src: kind, off uint
+struct _Cand: fid, slot, lid, start, n uint
+struct _Flow: ptr_lid, ptr_off, val_lid, val_k, val_o, fld_k_off, fld_sk, fld_so Vec<uint>
+
+_to_arena(k uint, ao bool) uint:
+ if !ao: return k
+ if k == SS_SELF: SS_SELF_A elif k == SS_FIELD: SS_FIELD_A else: k
+
+_push_src(out *Vec<_Src>, k, o uint) uses alloc:
+ for s in *out: if s.kind == k && s.off == o: return
+ out.push(_Src{k o})
+
+_push_pair(out *Vec<SelfPair>, d, k, o uint) uses alloc:
+ for p in *out: if p.dst == d && p.kind == k && p.off == o: return
+ out.push(SelfPair{d k o})
+
+_merge_span(out *Vec<SelfPair>, all const *Vec<SelfPair>, sp SelfSpan) uses alloc:
+ for i..sp.n { p = (*all)[sp.start + i]; _push_pair(out, p.dst, p.kind, p.off) }
+
+_is_ptr_slice(sm *Sema, ty uint) bool: ty != NO && (sm.tys[ty].kind in K_PTR, K_SLICE, K_BYTES)
+_is_slot_root(sm *Sema, id, slot, lid uint) bool:
+ ei = sm.einfo[id]
+ if slot == 0: ei.rk == RK_SELF else: ei.rk == RK_LOCAL && ei.r1 == lid
+
+_lf_ptr(lf const *_Flow, lid uint) uint:
+ for i..lf.ptr_lid.len: if lf.ptr_lid[i] == lid: return lf.ptr_off[i]
+ NO
+
+_lf_add_ptr(lf *_Flow, lid, off uint) uses alloc:
+ for i..lf.ptr_lid.len: if lf.ptr_lid[i] == lid && lf.ptr_off[i] == off: return
+ lf.ptr_lid.push(lid); lf.ptr_off.push(off)
+
+_lf_add_val(lf *_Flow, lid uint, srcs const *Vec<_Src>) uses alloc:
+ for s in *srcs:
+  dup = false
+  for i..lf.val_lid.len: if lf.val_lid[i] == lid && lf.val_k[i] == s.kind && lf.val_o[i] == s.off { dup = true; break }
+  if !dup { lf.val_lid.push(lid); lf.val_k.push(s.kind); lf.val_o.push(s.off) }
+
+_lf_add_fld(lf *_Flow, fo uint, srcs const *Vec<_Src>) uses alloc:
+ for s in *srcs:
+  if s.kind == SS_FIELD && s.off == fo: continue
+  dup = false
+  for i..lf.fld_k_off.len: if lf.fld_k_off[i] == fo && lf.fld_sk[i] == s.kind && lf.fld_so[i] == s.off { dup = true; break }
+  if !dup { lf.fld_k_off.push(fo); lf.fld_sk.push(s.kind); lf.fld_so.push(s.off) }
+
+struct _Acc: ok, via_ptr bool, off uint
+
+_slot_access(sm *Sema, id_in, slot, lid uint, lf const *_Flow) _Acc:
+ id = id_in; ptr_off = NO; derefed = false; off = 0; has_f = false; ctx = sm.ctx
+ for _d..32:
+  if id == NO: return _Acc{}
+  ei = sm.einfo[id]
+  if ei.rk == RK_SELF_FIELD && slot == 0:
+   sf = sm.sfields[sm.structs[ei.r1].f_s + ei.r2]
+   if derefed:
+    if _is_ptr_slice(sm, sf.ty): return _Acc{ok=true via_ptr=true off=sf.off}
+    if ptr_off != NO: return _Acc{ok=true via_ptr=true off=ptr_off}
+    return _Acc{}
+   return _Acc{ok=true off=sf.off + off}
+  if ei.rk == RK_WITH_FIELD:
+   po = _lf_ptr(lf, ei.r1)
+   return if po != NO: _Acc{ok=true via_ptr=true off=po} else: _Acc{}
+  if ei.rk == RK_SELF && slot == 0:
+   if ptr_off != NO: return _Acc{ok=true via_ptr=true off=ptr_off}
+   return if has_f: _Acc{ok=true off=off} else: _Acc{}
+  if ei.rk == RK_LOCAL:
+   if slot > 0 && ei.r1 == lid:
+    if ptr_off != NO: return _Acc{ok=true via_ptr=true off=ptr_off}
+    return if has_f: _Acc{ok=true off=off} else: _Acc{}
+   po = _lf_ptr(lf, ei.r1)
+   return if po != NO: _Acc{ok=true via_ptr=true off=po} else: _Acc{}
+  ex = ctx.exprs[id]; k = ex.kind
+  if k == EK_DEREF { derefed = true; ptr_off = NO; off = 0; has_f = false; id = ex.a }
+  elif k == EK_FIELD:
+   bt = sm.einfo[ex.a].ty; bp = bt != NO && sm.is_ptr(bt)
+   if ei.rk == RK_FIELD:
+    sf = sm.sfields[sm.structs[ei.r1].f_s + ei.r2]
+    if bp:
+     if _is_slot_root(sm, ex.a, slot, lid):
+      if derefed:
+       if _is_ptr_slice(sm, sf.ty): return _Acc{ok=true via_ptr=true off=sf.off}
+       if ptr_off != NO: return _Acc{ok=true via_ptr=true off=ptr_off}
+       return _Acc{}
+      return _Acc{ok=true off=sf.off + off}
+     derefed = true; ptr_off = NO; off = 0; has_f = false
+    elif derefed:
+     if ptr_off == NO && _is_ptr_slice(sm, sf.ty): ptr_off = sf.off
+     elif ptr_off != NO: ptr_off = sf.off + ptr_off
+     off = 0; has_f = false
+    else { off += sf.off; has_f = true }
+   elif bp { derefed = true; ptr_off = NO; off = 0; has_f = false }
+   id = ex.a
+  elif k == EK_INDEX:
+   if _is_ptr_slice(sm, sm.einfo[ex.a].ty) { derefed = true; ptr_off = NO; off = 0; has_f = false }
+   id = ex.a
+  elif k in EK_SLICE, EK_ADDROF, EK_TRY: id = ex.a
+  elif k == EK_CAST: id = ex.b
+  else: return _Acc{}
+ _Acc{}
+
+_push_fld(lf const *_Flow, fo uint, ao bool, out *Vec<_Src>) uses alloc:
+ _push_src(out, _to_arena(SS_FIELD, ao), fo)
+ for i..lf.fld_k_off.len: if lf.fld_k_off[i] == fo: _push_src(out, _to_arena(lf.fld_sk[i], ao), lf.fld_so[i])
+
+_collect_tail(sm *Sema, s, n, slot, lid uint, sum const *safety_sum.SafetySum, lf const *_Flow, out *Vec<_Src>, d uint) uses alloc:
+ if n == 0: return
+ ls = sm.ctx.stmts[sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR: _collect_srcs(sm, ls.a, slot, lid, sum, lf, out, d + 1)
+
+_collect_call_args(sm *Sema, id, rb, ra, slot, lid uint, sum const *safety_sum.SafetySum, lf const *_Flow, out *Vec<_Src>, d uint) uses alloc:
+ ex = sm.ctx.exprs[id]; fm = rb | ra
+ for ai..ex.ival:
+  pi = arg_to_param(sm, id, ai); bit = 1 << (if pi >= 63: 63 else: pi + 1)
+  if pi >= 63 || (fm & bit) != 0:
+   ao = pi < 63 && (rb & bit) == 0
+   use sub = vec.new<_Src>()
+   _collect_srcs(sm, sm.ctx.cargs[ex.d + ai].val, slot, lid, sum, lf, &sub, d + 1)
+   for s in sub: _push_src(out, _to_arena(s.kind, ao), s.off)
+
+_collect_srcs(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, lf const *_Flow, out *Vec<_Src>, d uint) uses alloc:
+ if id == NO || !is_escape_expr_ty(sm, id): return
+ if d > 16 { _push_src(out, SS_ANY, 0); return }
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_ADDROF:
+  ac = _slot_access(sm, ex.a, slot, lid, lf)
+  if ac.ok { if ac.via_ptr: _push_fld(lf, ac.off, false, out) else: _push_src(out, SS_SELF, 0) }
+  elif _is_slot_root(sm, ex.a, slot, lid): _push_src(out, SS_SELF, 0)
+  else: _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_SLICE:
+  ac = _slot_access(sm, ex.a, slot, lid, lf)
+  if ac.ok:
+   bt = sm.einfo[ex.a].ty
+   own = !ac.via_ptr && bt != NO && (sm.tys[bt].kind == K_ARRAY || sum.is_owning_ty(sm, bt))
+   if own: _push_src(out, SS_SELF, 0) else: _push_fld(lf, ac.off, false, out)
+  else: _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_IDENT:
+  ei = sm.einfo[id]
+  if ei.rk == RK_LOCAL:
+   if _is_slot_root(sm, id, slot, lid): return
+   v = ei.r1
+   for i..lf.val_lid.len: if lf.val_lid[i] == v: _push_src(out, lf.val_k[i], lf.val_o[i])
+   for i..lf.ptr_lid.len: if lf.ptr_lid[i] == v: _push_fld(lf, lf.ptr_off[i], false, out)
+  else { ac = _slot_access(sm, id, slot, lid, lf); if ac.ok: _push_fld(lf, ac.off, false, out) }
+ elif k in EK_FIELD, EK_INDEX, EK_DEREF:
+  ac = _slot_access(sm, id, slot, lid, lf)
+  if ac.ok:
+   if !ac.via_ptr && k == EK_FIELD && ex.s == "ptr": _push_src(out, SS_SELF, 0)
+   else: _push_fld(lf, ac.off, false, out)
+  elif _is_slot_root(sm, id, slot, lid): _push_src(out, SS_ANY, 0)
+  else: _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_CAST: _collect_srcs(sm, ex.b, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_TRY: _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_STRUCT: for i..ex.c: _collect_srcs(sm, ctx.lfields[ex.b + i].val, slot, lid, sum, lf, out, d + 1)
+ elif k == EK_ARRAY: for i..ex.b: _collect_srcs(sm, ctx.ids[ex.a + i], slot, lid, sum, lf, out, d + 1)
+ elif k == EK_COALESCE { _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1); _collect_srcs(sm, ex.b, slot, lid, sum, lf, out, d + 1) }
+ elif k == EK_BINARY && (ex.a in BO_ADD, BO_SUB) { _collect_srcs(sm, ex.b, slot, lid, sum, lf, out, d + 1); _collect_srcs(sm, ex.c, slot, lid, sum, lf, out, d + 1) }
+ elif k == EK_IF:
+  df = ctx.ifs[ex.a]; _collect_tail(sm, df.th_s, df.th_n, slot, lid, sum, lf, out, d)
+  for i..df.el_n { el = ctx.elifs[df.el_s + i]; _collect_tail(sm, el.b_s, el.b_n, slot, lid, sum, lf, out, d) }
+  _collect_tail(sm, df.eb_s, df.eb_n, slot, lid, sum, lf, out, d)
+ elif k == EK_MATCH: for i..ex.c { ar = ctx.arms[ex.b + i]; _collect_tail(sm, ar.b_s, ar.b_n, slot, lid, sum, lf, out, d) }
+ elif k == EK_CATCH:
+  _collect_srcs(sm, ex.a, slot, lid, sum, lf, out, d + 1)
+  for i..ex.c { ca = ctx.carms[ex.b + i]; _collect_tail(sm, ca.b_s, ca.b_n, slot, lid, sum, lf, out, d) }
+ elif k == EK_TRUST: _collect_tail(sm, ex.a, ex.b, slot, lid, sum, lf, out, d)
+ elif k == EK_CALL:
+  cei = sm.einfo[ex.a]
+  if cei.rk == RK_METHOD:
+   fid = cei.r1; rb = sum.ret_b[fid]; ra = sum.ret_a[fid]
+   if cei.r2 == 0 && ((rb | ra) & 1) != 0:
+    rv = ctx.exprs[ex.a].a; ao = (rb & 1) == 0; ac = _slot_access(sm, rv, slot, lid, lf)
+    if ac.ok:
+     rt = sm.einfo[rv].ty
+     if !ac.via_ptr && rt != NO && sum.is_owning_ty(sm, rt): _push_src(out, _to_arena(SS_SELF, ao), 0)
+     else: _push_fld(lf, ac.off, ao, out)
+    else:
+     use sub = vec.new<_Src>()
+     _collect_srcs(sm, rv, slot, lid, sum, lf, &sub, d + 1)
+     for s in sub: _push_src(out, _to_arena(s.kind, ao), s.off)
+   _collect_call_args(sm, id, rb, ra, slot, lid, sum, lf, out, d)
+  elif cei.rk == RK_FN: _collect_call_args(sm, id, sum.ret_b[cei.r1], sum.ret_a[cei.r1], slot, lid, sum, lf, out, d)
+  elif cei.rk == RK_ENUM_VAL: for ai..ex.ival: _collect_srcs(sm, ctx.cargs[ex.d + ai].val, slot, lid, sum, lf, out, d + 1)
+
+_rec_bind(sm *Sema, vid, val, slot, lid uint, sum const *safety_sum.SafetySum, lf *_Flow) uses alloc:
+ if vid == NO || val == NO: return
+ if _is_ptr_slice(sm, sm.einfo[val].ty) { ac = _slot_access(sm, val, slot, lid, lf); if ac.ok: _lf_add_ptr(lf, vid, ac.off) }
+ use srcs = vec.new<_Src>()
+ _collect_srcs(sm, val, slot, lid, sum, lf, &srcs, 0)
+ _lf_add_val(lf, vid, &srcs)
+
+_rec_store(dst_off uint, ao bool, srcs const *Vec<_Src>, out *Vec<SelfPair>) uses alloc:
+ for s in *srcs:
+  mk = _to_arena(s.kind, ao)
+  if (mk == SS_FIELD || mk == SS_FIELD_A) && s.off == dst_off: continue
+  _push_pair(out, dst_off, mk, s.off)
+
+_scan_edge(sm *Sema, func, dst_e, d_slot, src_e, s_slot, slot, lid uint, sum const *safety_sum.SafetySum, lf *_Flow, out *Vec<SelfPair>) uses alloc:
+ if d_slot == s_slot || !sum.stores_into(func, d_slot, s_slot): return
+ ac = _slot_access(sm, dst_e, slot, lid, lf)
+ if !ac.ok: return
+ ao = sum.stores_only_arena(func, d_slot, s_slot)
+ use srcs = vec.new<_Src>()
+ _collect_srcs(sm, src_e, slot, lid, sum, lf, &srcs, 0)
+ dp = peel_casts(sm.ctx, dst_e)
+ dty = sm.einfo[dst_e].ty
+ dst_ptr = ac.via_ptr || (sm.ctx.exprs[dp].kind != EK_ADDROF && dty != NO && sm.is_ptr(dty))
+ if dst_ptr: _rec_store(ac.off, ao, &srcs, out) else: _lf_add_fld(lf, ac.off, &srcs)
+
+_scan_fwd(sm *Sema, e, func, s, slot, lid uint, known const *SelfStoreSum, out *Vec<SelfPair>) uses alloc:
+ b = unwrap_addr(sm.ctx, peel_casts(sm.ctx, e))
+ if _is_slot_root(sm, b, slot, lid):
+  if idx = known.fn_map.get((func << 8) | s): _merge_span(out, &known.pairs, known.spans[idx])
+
+_scan_stmts(sm *Sema, st_s, st_n, slot, lid uint, sum const *safety_sum.SafetySum, known const *SelfStoreSum, lf *_Flow, out *Vec<SelfPair>) uses alloc:
+ ctx = sm.ctx
+ for i..st_n:
+  sid = ctx.ids[st_s + i]; st = ctx.stmts[sid]; k = st.kind
+  if k == SK_DECL { if st.b != NO { _scan_expr(sm, st.b, slot, lid, sum, known, lf, out); _rec_bind(sm, sm.sinfo[sid].var_id, st.b, slot, lid, sum, lf) } }
+  elif k == SK_USE { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _rec_bind(sm, sm.sinfo[sid].var_id, st.a, slot, lid, sum, lf) }
+  elif k == SK_WITH:
+   _scan_expr(sm, st.a, slot, lid, sum, known, lf, out)
+   if _is_ptr_slice(sm, sm.einfo[st.a].ty) { ac = _slot_access(sm, st.a, slot, lid, lf); if ac.ok: _lf_add_ptr(lf, sm.sinfo[sid].var_id, ac.off) }
+  elif k == SK_ASSIGN:
+   _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _scan_expr(sm, st.c, slot, lid, sum, known, lf, out)
+   if st.b == AO_SET:
+    tei = sm.einfo[st.a]
+    if tei.rk == RK_LOCAL: _rec_bind(sm, tei.r1, st.c, slot, lid, sum, lf)
+    else:
+     ac = _slot_access(sm, st.a, slot, lid, lf)
+     if ac.ok:
+      use srcs = vec.new<_Src>(); _collect_srcs(sm, st.c, slot, lid, sum, lf, &srcs, 0)
+      if ac.via_ptr: _rec_store(ac.off, false, &srcs, out) else: _lf_add_fld(lf, ac.off, &srcs)
+  elif k in SK_EXPR, SK_INCDEC: _scan_expr(sm, st.a, slot, lid, sum, known, lf, out)
+  elif k == SK_RETURN: if st.a != NO: _scan_expr(sm, st.a, slot, lid, sum, known, lf, out)
+  elif k == SK_UNPACK: _scan_expr(sm, st.c, slot, lid, sum, known, lf, out)
+  elif k == SK_GUARD { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); if st.b == GK_RETURN && st.c != NO: _scan_expr(sm, st.c, slot, lid, sum, known, lf, out) }
+  elif k == SK_IF:
+   df = ctx.ifs[st.a]; _scan_expr(sm, df.cond, slot, lid, sum, known, lf, out); _scan_stmts(sm, df.th_s, df.th_n, slot, lid, sum, known, lf, out)
+   for j..df.el_n { el = ctx.elifs[df.el_s + j]; _scan_expr(sm, el.cond, slot, lid, sum, known, lf, out); _scan_stmts(sm, el.b_s, el.b_n, slot, lid, sum, known, lf, out) }
+   _scan_stmts(sm, df.eb_s, df.eb_n, slot, lid, sum, known, lf, out)
+  elif k == SK_MATCH { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); for j..st.c { ar = ctx.arms[st.b + j]; _scan_stmts(sm, ar.b_s, ar.b_n, slot, lid, sum, known, lf, out) } }
+  elif k == SK_WHILE { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _scan_stmts(sm, st.b, st.c, slot, lid, sum, known, lf, out) }
+  elif k == SK_FOR_RANGE { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); _scan_expr(sm, st.b, slot, lid, sum, known, lf, out); if st.filter != NO { _scan_expr(sm, st.filter, slot, lid, sum, known, lf, out) }; _scan_stmts(sm, st.c, st.d, slot, lid, sum, known, lf, out) }
+  elif k == SK_FOR_ITER { _scan_expr(sm, st.a, slot, lid, sum, known, lf, out); if st.b != NO { _scan_expr(sm, st.b, slot, lid, sum, known, lf, out) }; _scan_stmts(sm, st.c, st.d, slot, lid, sum, known, lf, out) }
+  elif k in SK_DEFER, SK_TRUST: _scan_stmts(sm, st.a, st.b, slot, lid, sum, known, lf, out)
+
+_scan_expr(sm *Sema, id, slot, lid uint, sum const *safety_sum.SafetySum, known const *SelfStoreSum, lf *_Flow, out *Vec<SelfPair>) uses alloc:
+ if id == NO: return
+ ctx = sm.ctx; ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_CALL:
+  _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out)
+  for ai..ex.ival: _scan_expr(sm, ctx.cargs[ex.d + ai].val, slot, lid, sum, known, lf, out)
+  cei = sm.einfo[ex.a]
+  if cei.rk != RK_FN && cei.rk != RK_METHOD: return
+  func = cei.r1; rv = if cei.rk == RK_METHOD && cei.r2 == 0: ctx.exprs[ex.a].a else: NO
+  if rv == NO && slot == 0 && sm.fns[func].recv != NO:
+   if idx = known.fn_map.get(func << 8): _merge_span(out, &known.pairs, known.spans[idx])
+  if rv != NO: _scan_fwd(sm, rv, func, 0, slot, lid, known, out)
+  for ai..ex.ival: _scan_fwd(sm, ctx.cargs[ex.d + ai].val, func, arg_to_param(sm, id, ai) + 1, slot, lid, known, out)
+  if rv != NO:
+   for ai..ex.ival:
+    pi = arg_to_param(sm, id, ai); av = ctx.cargs[ex.d + ai].val
+    _scan_edge(sm, func, rv, 0, av, pi + 1, slot, lid, sum, lf, out)
+    _scan_edge(sm, func, av, pi + 1, rv, 0, slot, lid, sum, lf, out)
+  for di..ex.ival:
+   pd = arg_to_param(sm, id, di); da = ctx.cargs[ex.d + di].val
+   for si..ex.ival: _scan_edge(sm, func, da, pd + 1, ctx.cargs[ex.d + si].val, arg_to_param(sm, id, si) + 1, slot, lid, sum, lf, out)
+ elif k == EK_IF:
+  df = ctx.ifs[ex.a]; _scan_expr(sm, df.cond, slot, lid, sum, known, lf, out); _scan_stmts(sm, df.th_s, df.th_n, slot, lid, sum, known, lf, out)
+  for j..df.el_n { el = ctx.elifs[df.el_s + j]; _scan_expr(sm, el.cond, slot, lid, sum, known, lf, out); _scan_stmts(sm, el.b_s, el.b_n, slot, lid, sum, known, lf, out) }
+  _scan_stmts(sm, df.eb_s, df.eb_n, slot, lid, sum, known, lf, out)
+ elif k == EK_MATCH { _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out); for j..ex.c { ar = ctx.arms[ex.b + j]; _scan_stmts(sm, ar.b_s, ar.b_n, slot, lid, sum, known, lf, out) } }
+ elif k == EK_CATCH { _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out); for j..ex.c { ca = ctx.carms[ex.b + j]; _scan_stmts(sm, ca.b_s, ca.b_n, slot, lid, sum, known, lf, out) } }
+ elif k == EK_TRUST: _scan_stmts(sm, ex.a, ex.b, slot, lid, sum, known, lf, out)
+ elif k in EK_FIELD, EK_DEREF, EK_ADDROF, EK_TRY: _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out)
+ elif k in EK_CAST, EK_UNARY: _scan_expr(sm, ex.b, slot, lid, sum, known, lf, out)
+ elif k in EK_INDEX, EK_COALESCE { _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out); _scan_expr(sm, ex.b, slot, lid, sum, known, lf, out) }
+ elif k == EK_BINARY { _scan_expr(sm, ex.b, slot, lid, sum, known, lf, out); _scan_expr(sm, ex.c, slot, lid, sum, known, lf, out) }
+ elif k == EK_SLICE { _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out); if ex.b != NO { _scan_expr(sm, ex.b, slot, lid, sum, known, lf, out) }; if ex.c != NO { _scan_expr(sm, ex.c, slot, lid, sum, known, lf, out) } }
+ elif k == EK_STRUCT: for j..ex.c: _scan_expr(sm, ctx.lfields[ex.b + j].val, slot, lid, sum, known, lf, out)
+ elif k in EK_ARRAY, EK_CHAINED: for j..ex.b: _scan_expr(sm, ctx.ids[ex.a + j], slot, lid, sum, known, lf, out)
+ elif k == EK_IN { _scan_expr(sm, ex.a, slot, lid, sum, known, lf, out); for j..ex.c: _scan_expr(sm, ctx.ids[ex.b + j], slot, lid, sum, known, lf, out) }
+ elif k == EK_FSTR: for j..ex.c { pe = ctx.ids[ex.a + j]; if pe != NO: _scan_expr(sm, pe, slot, lid, sum, known, lf, out) }
+
+_put_span(out *SelfStoreSum, which, key uint, ps const *Vec<SelfPair>) uses alloc:
+ if ps.len == 0: return
+ st = out.pairs.len; for p in *ps: out.pairs.push(p)
+ idx = out.spans.len; out.spans.push(SelfSpan{st ps.len})
+ if which == 0: out.fn_map.set(key, idx)
+ elif which == 1: out.iface_map.set(key, idx)
+ else: out.fnptr_map.set(key, idx)
+
+_add_union(out *SelfStoreSum, which, key, fid, slot uint) uses alloc:
+ si = out.fn_map.get((fid << 8) | slot) else return
+ sp = out.spans[si]; use buf = vec.new<SelfPair>()
+ if oi = (if which == 1: out.iface_map.get(key) else: out.fnptr_map.get(key)): _merge_span(&buf, &out.pairs, out.spans[oi])
+ _merge_span(&buf, &out.pairs, sp)
+ _put_span(out, which, key, &buf)
+
+compute(sm *Sema, fpc *safety_arena.FnPtrCache, sum *safety_sum.SafetySum) uses alloc mem:
+ sum.self_stores.clear()
+ use cands = vec.new<_Cand>()
+ for fi..sm.fns.len:
+  f = sm.fns[fi]
+  if f.body_n == 0 || f.body_s == NO: continue
+  if f.recv != NO && sum.stores_into(fi, 0, 0): cands.push(_Cand{fid=fi slot=0 lid=NO})
+  pn = if f.par_n < 63: f.par_n else: 63
+  for pi..pn: if sum.stores_into(fi, pi + 1, pi + 1): cands.push(_Cand{fid=fi slot=pi + 1 lid=pi})
+ if cands.len == 0: return
+ out = &sum.self_stores
+ use cur = vec.new<SelfPair>(); use lf = _Flow{}
+ for _it..16:
+  ch = false
+  for ci..cands.len:
+   c = cands[ci]; cur.clear()
+   if oi = out.fn_map.get((c.fid << 8) | c.slot): _merge_span(&cur, &out.pairs, out.spans[oi])
+   bef = cur.len; lf.ptr_lid.clear(); lf.ptr_off.clear(); lf.val_lid.clear(); lf.val_k.clear(); lf.val_o.clear(); lf.fld_k_off.clear(); lf.fld_sk.clear(); lf.fld_so.clear()
+   f = sm.fns[c.fid]
+   _scan_stmts(sm, f.body_s, f.body_n, c.slot, c.lid, sum, out, &lf, &cur)
+   if cur.len != bef { _put_span(out, 0, (c.fid << 8) | c.slot, &cur); ch = true }
+  if !ch: break
+ // Union into iface_map and fnptr_map.
+ use tmp_fids = vec.new<uint>()
+ for imp in sm.iimpls:
+  im_s = sm.ifaces[imp.iid].im_s; im_n = sm.ifaces[imp.iid].im_n
+  for mi..im_n:
+   fid = sm.tids[imp.fids_s + mi]; pn = if sm.fns[fid].par_n < 63: sm.fns[fid].par_n else: 63
+   for sl..=pn: _add_union(out, 1, ((im_s + mi) << 8) | sl, fid, sl)
+ for iid..sm.ifaces.len:
+  im_s = sm.ifaces[iid].im_s; im_n = sm.ifaces[iid].im_n
+  for sid..sm.structs.len:
+   if sm.iimpl_map.has((iid << 32) | sid): continue
+   if safety_arena.struct_impls_iface(sm, sid, iid, &tmp_fids):
+    for mi..im_n:
+     fid = tmp_fids[mi]; pn = if sm.fns[fid].par_n < 63: sm.fns[fid].par_n else: 63
+     for sl..=pn: _add_union(out, 1, ((im_s + mi) << 8) | sl, fid, sl)
+ for t_i..fpc.fp_tys.len:
+  ti = fpc.fp_tys[t_i]; t = sm.tys[ti]; is_clos = t.kind == K_CLOSURE; ps = t.a; pn = t.b; rt = if is_clos: clos_ret(t) else: t.c
+  for f_i..fpc.taken.len:
+   fid = fpc.taken[f_i]; f = &sm.fns[fid]
+   if f.fallible || f.err_n > 0 || f.recv != NO || f.ret != rt || f.par_n != pn: continue
+   ok = true; for j..pn { pt = sm.fparams[f.par_s + j].ty; p = sm.tids[ps + j]; if pt != p && (is_clos || !closure.fn_param_accepts(sm, pt, p)) { ok = false; break } }
+   if !ok: continue
+   m = if pn < 63: pn else: 63
+   for pi..m: _add_union(out, 2, (ti << 8) | (pi + 1), fid, pi + 1)
+  if is_clos:
+   for f_i..fpc.clos.len:
+    fid = fpc.clos[f_i]; f = &sm.fns[fid]
+    if f.fallible || f.err_n > 0 || f.recv != NO || f.ret != rt || f.par_n != pn + 1: continue
+    ok = true; for j..pn { if sm.fparams[f.par_s + 1 + j].ty != sm.tids[ps + j] { ok = false; break } }
+    if !ok: continue
+    m = if pn < 62: pn else: 62
+    for pi..m: _add_union(out, 2, (ti << 8) | (pi + 1), fid, pi + 2)
+
+_is_inh(st const *State, src, own uint) bool:
+ for b in st.borrows: if b.src == src && b.own == own: return b.inherited
+ false
+
+_field_pointees(st const *State, bases const *Vec<uint>, off uint, out *Vec<uint>) uses alloc:
+ for b in *bases:
+  for p in st.pointers:
+   if p.src == b && p.field == off && p.own != b && !_is_inh(st, b, p.own) && (p.own & (SLICE_PARAM | ROW_TABLE)) == 0 && !safety_glob.is_global_owner(p.own): push_u_uniq(out, p.own)
+
+_add_field_src(sc *SCtx, st const *State, bases, src_ptrs, dsts *Vec<uint>, ao bool, add *OwnPair, is_loc *bool) uses alloc:
+ if src_ptrs.len > 0:
+  for sp in *src_ptrs:
+   for e in st.borrows: if e.src == sp { if ao: push_u_uniq(&add.a, e.own) else: push_u_uniq(&add.b, e.own) }
+   for e in st.arena: if e.src == sp: push_u_uniq(&add.a, e.own)
+   if sp < st.flags.len && (st.flags[sp] & FL_ALIAS) != 0: *is_loc = true
+  return
+ for b in *bases:
+  for e in st.borrows:
+   if e.src == b && e.own != b && e.inherited && !has_u(dsts, e.own):
+    if ao: push_u_uniq(&add.a, e.own) else: push_u_uniq(&add.b, e.own)
+    o = e.own
+    if (o & (SLICE_PARAM | ROW_TABLE)) == 0 && !safety_glob.is_global_owner(o) && (o >= sc.is_param.len || sc.is_param[o] == 0 || (o < st.flags.len && (st.flags[o] & FL_ALIAS) != 0)): *is_loc = true
+  for e in st.arena: if e.src == b: push_u_uniq(&add.a, e.own)
+
+_apply_lit(sc *SCtx, lit uint, sp SelfSpan, fi, ln, col uint, st *State) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; ex = ctx.exprs[lit]; ty = sm.einfo[lit].ty
+ if ty == NO || sm.tys[ty].kind != K_STRUCT: return
+ si = sm.structs[sm.tys[ty].a]
+ use offs = vec.with_cap<uint>(ex.c); use vals = vec.with_cap<uint>(ex.c)
+ for i..ex.c:
+  lf = ctx.lfields[ex.b + i]; k = if lf.has_name: sm.field_idx(sm.tys[ty].a, lf.name) else: i
+  if k < si.f_n { offs.push(sm.sfields[si.f_s + k].off); vals.push(lf.val) }
+ for pi..sp.n:
+  pr = sc.sum.self_stores.pairs[sp.start + pi]; de = NO
+  for j..offs.len: if offs[j] == pr.dst { de = vals[j]; break }
+  if de == NO: continue
+  use add = own_new(); is_loc = false
+  if pr.kind == SS_FIELD || pr.kind == SS_FIELD_A:
+   ao = pr.kind == SS_FIELD_A; se = NO
+   for j..offs.len: if offs[j] == pr.off { se = vals[j]; break }
+   if se != NO:
+    sep = unwrap_addr(ctx, peel_casts(ctx, se)); sv = local_root_vid(sm, sep); st_se = sm.einfo[se].ty
+    if st_se != NO && sm.is_ptr(st_se) && sv != NO:
+     for e in st.borrows: if e.src == sv { if ao: push_u_uniq(&add.a, e.own) else: push_u_uniq(&add.b, e.own) }
+     for e in st.arena: if e.src == sv: push_u_uniq(&add.a, e.own)
+     if sv < st.flags.len && (st.flags[sv] & FL_ALIAS) != 0: is_loc = true
+    else:
+     use so = safety_borrow.expr_owners(sc, se, st)
+     if ao { for o in so.b: push_u_uniq(&add.a, o); for o in so.a: push_u_uniq(&add.a, o) }
+     else { for o in so.b: push_u_uniq(&add.b, o); for o in so.a: push_u_uniq(&add.a, o) }
+  else: is_loc = true
+  dp = unwrap_addr(ctx, peel_casts(ctx, de)); dv = local_root_vid(sm, dp)
+  if dv != NO: safety_index.add_owners_other(st, dv, &add)
+  if is_loc: safety_index.taint_escape_arg(sc, st, de, fi, ln, col)
+
+_apply_span(sc *SCtx, target uint, sp SelfSpan, fi, ln, col uint, st *State) uses alloc mem io:
+ if sp.n == 0: return
+ sm = sc.sm; ctx = sm.ctx; pl = unwrap_addr(ctx, peel_casts(ctx, target))
+ if ctx.exprs[pl].kind == EK_STRUCT { _apply_lit(sc, pl, sp, fi, ln, col, st); return }
+ r = local_root_vid(sm, pl); if r == NO: return
+ use bases = vec.new<uint>()
+ pt = sm.einfo[pl].ty
+ if pt != NO && (sm.tys[pt].kind in K_PTR, K_IFACE):
+  for p in st.pointers: if p.src == r && p.field == safety_pointer.PTR_ADDRESS && p.own != r: push_u_uniq(&bases, p.own)
+ if bases.len == 0: bases.push(r)
+ for pi..sp.n:
+  pr = sc.sum.self_stores.pairs[sp.start + pi]
+  use dsts = vec.new<uint>(); _field_pointees(st, &bases, pr.dst, &dsts)
+  use add = own_new(); is_loc = false
+  if pr.kind == SS_FIELD || pr.kind == SS_FIELD_A:
+   use sptrs = vec.new<uint>(); _field_pointees(st, &bases, pr.off, &sptrs)
+   _add_field_src(sc, st, &bases, &sptrs, &dsts, pr.kind == SS_FIELD_A, &add, &is_loc)
+  else:
+   ao = pr.kind == SS_SELF_A
+   for b in bases:
+    if ao: push_u_uniq(&add.a, b) else: push_u_uniq(&add.b, b)
+    if b >= sc.is_param.len || sc.is_param[b] == 0 || (b < st.flags.len && (st.flags[b] & FL_ALIAS) != 0): is_loc = true
+  if dsts.len == 0:
+   if is_loc:
+    has_g = false; has_p = false
+    for b in bases:
+     if safety_index.has_glob_alias(st, b): has_g = true
+     if (b < sc.is_param.len && sc.is_param[b] == 2) || (b < st.flags.len && (st.flags[b] & FL_PAL) != 0): has_p = true
+    if has_g: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
+    elif has_p: emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
+   continue
+  for dv in dsts:
+   safety_index.add_owners_other(st, dv, &add)
+   if is_loc:
+    if (dv < sc.is_param.len && sc.is_param[dv] == 2) || (dv < st.flags.len && (st.flags[dv] & FL_PAL) != 0): emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into dereferenced parameter (dangling pointer)")
+    elif safety_index.has_glob_alias(st, dv): emit_e122(sc, fi, ln, col, "cannot store reference to local stack variable into global variable (dangling pointer)")
+    elif dv < st.flags.len: st.flags[dv] |= FL_ALIAS
+
+apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
+ if sc.sum.self_stores.fn_map.len == 0: return
+ if rv != NO { if si = sc.sum.self_stores.fn_map.get(fid << 8): _apply_span(sc, rv, sc.sum.self_stores.spans[si], fi, ln, col, st) }
+ for ai..eival:
+  pi = arg_to_param(sc.sm, id, ai)
+  if si = sc.sum.self_stores.fn_map.get((fid << 8) | (pi + 1)): _apply_span(sc, sc.sm.ctx.cargs[ed + ai].val, sc.sum.self_stores.spans[si], fi, ln, col, st)
+
+apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
+ if sc.sum.self_stores.iface_map.len == 0: return
+ if si = sc.sum.self_stores.iface_map.get(idx << 8): _apply_span(sc, rv, sc.sum.self_stores.spans[si], fi, ln, col, st)
+ for ai..eival:
+  pi = arg_to_param(sc.sm, id, ai)
+  if si = sc.sum.self_stores.iface_map.get((idx << 8) | (pi + 1)): _apply_span(sc, sc.sm.ctx.cargs[ed + ai].val, sc.sum.self_stores.spans[si], fi, ln, col, st)
+
+apply_fnptr(sc *SCtx, id, ct, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
+ if sc.sum.self_stores.fnptr_map.len == 0: return
+ for ai..eival:
+  if si = sc.sum.self_stores.fnptr_map.get((ct << 8) | (ai + 1)): _apply_span(sc, sc.sm.ctx.cargs[ed + ai].val, sc.sum.self_stores.spans[si], fi, ln, col, st)

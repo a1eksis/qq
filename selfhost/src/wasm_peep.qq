@@ -165,7 +165,8 @@ pass_peep(ins *Vec<WInsn>, tmp *Vec<WInsn>, stk *Vec<byte>) bool uses alloc mem:
    if op == I32_CONST && op2 == F32_REINT_I32 { ip[i].op = 0x43 as byte; ip[i].a = ip[i].a & 0xffffffff; ip[i + 1].op = DEL; ch = true; i += 2; continue }
    if (op == I64_LD8_U || op == I64_LD16_U || op == I64_LD32_U) && op2 == I32_WRAP && i + 2 < n && ip[i + 2].op == (I64_ZEXT32 as byte):
     ip[i + 1].op = DEL; ip[i + 2].op = DEL; ch = true; i += 3; continue
-   if (op == I64_LD || op == I64_LD32_U || op == I64_LD32_S) && ip[i].a <= 2 && op2 == I32_WRAP { ip[i].op = I32_LD as byte; ip[i + 1].op = DEL; ch = true; i += 2; continue }
+   // Keep access width unchanged so memory-boundary traps survive narrowing.
+   if (op == I64_LD32_U || op == I64_LD32_S) && ip[i].a <= 2 && op2 == I32_WRAP { ip[i].op = I32_LD as byte; ip[i + 1].op = DEL; ch = true; i += 2; continue }
    if op == I64_LD8_U && op2 == I32_WRAP { ip[i].op = I32_LD8_U as byte; ip[i + 1].op = DEL; ch = true; i += 2; continue }
    if op == 0x30 && op2 == I32_WRAP { ip[i].op = 0x2c as byte; ip[i + 1].op = DEL; ch = true; i += 2; continue }
    if op == 0x33 && op2 == I32_WRAP { ip[i].op = 0x2f as byte; ip[i + 1].op = DEL; ch = true; i += 2; continue }
@@ -279,13 +280,13 @@ pass_spec_locals(ins *Vec<WInsn>, np uint, lvt, flg *Vec<byte>) bool uses alloc 
     po = trust { ip[i - 1].op as uint }; pa = trust { ip[i - 1].a }
     if po == I64_REINT_F64 || po == I64_CONST || po == I64_LD: m |= 1
     if (i > 1 && trust { ip[i - 2].op } == (I32_REINT_F32 as byte) && po == I64_ZEXT32) || (po == I64_CONST && (pa >> 32) == 0) || po == I64_LD32_U: m |= 2
-    if po == I64_ZEXT32 || po == I64_SEXT32 || po == I64_CONST || ((po == I64_LD || po == I64_LD32_U || po == I64_LD32_S) && pa <= 2) || po == I64_LD8_U: m |= 4
+    if po == I64_ZEXT32 || po == I64_SEXT32 || po == I64_CONST || ((po == I64_LD32_U || po == I64_LD32_S) && pa <= 2) || po == I64_LD8_U: m |= 4
    flg[x] = ((flg[x] as uint) & (m | 8)) as byte | 16
   elif op == LTEE:
    m = 24 as uint
    if i > 0 && (trust { ip[i - 1].op } == (I64_REINT_F64 as byte) || trust { ip[i - 1].op } == (I64_LD as byte)) && i + 1 < n && trust { ip[i + 1].op } == (F64_REINT_I64 as byte): m |= 1
    if i > 0 && ((i > 1 && trust { ip[i - 2].op } == (I32_REINT_F32 as byte) && trust { ip[i - 1].op } == (I64_ZEXT32 as byte)) || trust { ip[i - 1].op } == (I64_LD32_U as byte)) && i + 2 < n && trust { ip[i + 1].op } == (I32_WRAP as byte) && trust { ip[i + 2].op } == (F32_REINT_I32 as byte): m |= 2
-   if i > 0 && (trust { ip[i - 1].op } == (I64_ZEXT32 as byte) || trust { ip[i - 1].op } == (I64_SEXT32 as byte) || ((trust { ip[i - 1].op } == (I64_LD as byte) || trust { ip[i - 1].op } == (I64_LD32_U as byte) || trust { ip[i - 1].op } == (I64_LD32_S as byte)) && trust { ip[i - 1].a } <= 2) || trust { ip[i - 1].op } == (I64_LD8_U as byte)) && i + 1 < n && trust { ip[i + 1].op } == (I32_WRAP as byte): m |= 4
+   if i > 0 && (trust { ip[i - 1].op } == (I64_ZEXT32 as byte) || trust { ip[i - 1].op } == (I64_SEXT32 as byte) || ((trust { ip[i - 1].op } == (I64_LD32_U as byte) || trust { ip[i - 1].op } == (I64_LD32_S as byte)) && trust { ip[i - 1].a } <= 2) || trust { ip[i - 1].op } == (I64_LD8_U as byte)) && i + 1 < n && trust { ip[i + 1].op } == (I32_WRAP as byte): m |= 4
    flg[x] = ((flg[x] as uint) & m) as byte | 24
  any = false
  for x in np..nloc:
@@ -307,7 +308,7 @@ pass_spec_locals(ins *Vec<WInsn>, np uint, lvt, flg *Vec<byte>) bool uses alloc 
     po = ip[i - 1].op as uint
     if k == 1 { if po == I64_CONST { ip[i - 1].op = 0x44 as byte } elif po == I64_LD { ip[i - 1].op = 0x2b as byte } else { ip[i - 1].op = DEL } }
     elif k == 2 { if po == I64_CONST { ip[i - 1].op = 0x43 as byte } elif po == I64_LD32_U { ip[i - 1].op = 0x2a as byte } else { ip[i - 2].op = DEL; ip[i - 1].op = DEL } }
-    else { if po == I64_CONST { ip[i - 1].op = I32_CONST as byte; ip[i - 1].a = ((ip[i - 1].a as i32) as int) as uint } elif po == I64_LD || po == I64_LD32_U || po == I64_LD32_S { ip[i - 1].op = I32_LD as byte } elif po == I64_LD8_U { ip[i - 1].op = I32_LD8_U as byte } else { ip[i - 1].op = DEL } }
+    else { if po == I64_CONST { ip[i - 1].op = I32_CONST as byte; ip[i - 1].a = ((ip[i - 1].a as i32) as int) as uint } elif po == I64_LD32_U || po == I64_LD32_S { ip[i - 1].op = I32_LD as byte } elif po == I64_LD8_U { ip[i - 1].op = I32_LD8_U as byte } else { ip[i - 1].op = DEL } }
  compact_insns(ins); true
 
 /// General unmodified `I32` base + const address hoisting (covers `fp`, `self_i32`, `sm_i32`, `ctx_i32`, `i32` params).

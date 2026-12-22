@@ -25,6 +25,14 @@ pkg result_label(sm *Sema, ty uint, required bool=false) ?str uses alloc mem:
  label=ty_text.format(sm,ty,none,&seen)
  if required || seen: label else: none
 
+// Parenthesize the callback result so its uses list cannot absorb the
+// effects or error set of the enclosing factory.
+pkg result_to(sb *Buf, label str) uses alloc:
+ group=str.contains(label,"OwnedFn(")
+ if group: sb.push_byte('(')
+ sb.push(label)
+ if group: sb.push_byte(')')
+
 pkg fmt_invoke(sm *Sema, fid uint) str uses alloc mem:
  f=sm.fns[fid]; f.recv=NO; f.name="closure"
  sb=str.buf_new()
@@ -42,7 +50,7 @@ pkg is_closure(sm const *Sema, ty uint) bool:
  ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && invoke(sm,sm.tys[ty].a)!=NO
 
 pkg diagnostic_type(sm *Sema, ty uint) str uses alloc mem:
- if is_closure(sm,ty): "owned closure" else: sm.fmt_ty(ty)
+ if is_closure(sm,ty) && erased.signature(sm,ty)==NO: "owned closure" else: sm.fmt_ty(ty)
 
 is_invoke(sm *Sema, fid uint) bool:
  fid<sm.fns.len && sm.fns[fid].recv!=NO && invoke(sm,sm.fns[fid].recv)==fid
@@ -202,9 +210,10 @@ _wrap(sm *Sema,id uint) uses alloc:
 // Append typed nodes only after inference. Late drop specializations may
 // add more functions, so each pass handles just the unprocessed suffix.
 materialize(sm *Sema) uses alloc mem io:
- if sm.moved.records.len==0: return
+ if sm.moved.records.len==0 && sm.erased.types.len==0: return
  sm.sync_tables()
  for i in sm.moved.placed..sm.moved.records.len: _literal(sm,sm.moved.records[i])
  for i in sm.moved.wrapped..sm.moved.calls.len: _wrap(sm,sm.moved.calls[i])
  sm.moved.placed=sm.moved.records.len
  sm.moved.wrapped=sm.moved.calls.len
+ if sm.erased.types.len!=0: erased_emit.materialize(sm)

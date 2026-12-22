@@ -135,7 +135,7 @@ impl Checker<'_> {
                 be && self.deref_escapes(arena, id, sc, st)
             }
             Expr::Field { base, name } => {
-                self.plan_projection(arena, sc, sum, id, *base, dest);
+                let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
                 let skip_e130 = !carries_ref && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.can_skip_e130(arena, *base);
                 // A scalar field still reads a borrowed owning payload.
@@ -154,7 +154,8 @@ impl Checker<'_> {
                     st.alias.contains(&v)
                 } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))) {
                     self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
-                } else { self.safety_expr(arena, *base, sum, sc, st, Dest::Read) };
+                } else { self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum)) };
+                if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
                 if !projected { self.check_closed_field(arena, id, sc, st); }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
@@ -175,9 +176,10 @@ impl Checker<'_> {
                 } else { be }
             }
             Expr::Index { base, idx, .. } => {
-                self.plan_projection(arena, sc, sum, id, *base, dest);
-                let be = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
+                let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
+                let be = self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum));
                 self.check_index_arg(arena, *base, *idx, sum, sc, st);
+                if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
                 if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
@@ -280,14 +282,7 @@ impl Checker<'_> {
                 }
                 for a in args { self.safety_expr(arena, a.value, sum, sc, st, Dest::Read); }
                 if let Some(r) = *recv {
-                    if let Some((v, p)) = self.extract_var_path(arena, r, sc) {
-                        let nm = sc.name_of(v).to_string();
-                        if st.closed.contains(&v) || (!p.is_empty() && st.is_path_closed(v, &p)) {
-                            self.emit_e123(sc, r, span, format!("use of closed/freed variable '{nm}'"));
-                        } else if st.moved.contains(&v) {
-                            self.emit_e123(sc, r, span, format!("use of moved owning value '{nm}'"));
-                        }
-                    }
+                    self.check_receiver_live(arena, r, span, sc, st);
                     let key = id.0 | (1 << 30);
                     self.invalidate_target(arena, sum, sc, st, r, key, span);
                     self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*push_fn), None, key, span);
@@ -300,14 +295,14 @@ impl Checker<'_> {
         }
         if sc.in_trust && matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3 { self.revive_trust_dst(arena, args[0].value, sc, st); }
         self.check_call_aliasing(arena, id, callee, args, res.as_ref(), sum, sc, st, span);
-        let pending_recv = matches!(res.as_ref(), Some(ExprRes::MethodCall { func, recv })
-            if self.plan_receiver(arena, sc, sum, *func, *recv, id));
+        let pending_recv = if let Some(&ExprRes::MethodCall { func, recv }) = res.as_ref() {
+            self.plan_receiver(arena, sc, sum, func, recv, id)
+        } else { None };
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
         let ord = self.call_arg_order.get(&id).cloned();
         self.check_const_call_args(arena, callee, args, res.as_ref(), ord.as_deref(), sum, sc);
-        // Keep the indirect callee read and alias checks. An exact target gives
-        // the same argument stores, mutations and closes as an ordinary call.
+        // A known indirect target has the same stores, mutations and closes as a direct call.
         let known = if matches!(res, None | Some(ExprRes::Local(_))) {
             self.known_fn(callee, args.len()).map(ExprRes::Fn)
         } else { None };
@@ -318,7 +313,7 @@ impl Checker<'_> {
             Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => wide || !sum.fn_stores_arg[f.0 as usize].is_empty(),
             _ => args.len() > 1 && self.is_ty(callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. })),
         };
-        // Row zero stores into self. Only later rows can pass its inputs to an argument.
+        // Only rows after self can pass its inputs to another argument.
         let extra_recv = match res.as_ref() {
             Some(ExprRes::IfaceCall { recv, .. }) => Some(*recv),
             Some(ExprRes::MethodCall { recv, func }) if wide || sum.fn_stores_arg[func.0 as usize].len() > 1 => Some(*recv),
@@ -326,6 +321,9 @@ impl Checker<'_> {
         };
         let mut arg_owns = Vec::with_capacity(if track { args.len() + usize::from(extra_recv.is_some()) } else { 0 });
         let (mut arg_escs, mut any_esc) = (Vec::with_capacity(args.len()), false);
+        let guard = pending_recv.and_then(|owner| self.pending_receiver(sc, owner, sum));
+        let mark = (sc.index_roots.len(), sc.auto.callback);
+        self.reserve_callback(arena, id, dispatch, args, sum, sc, st);
         for (i, a) in args.iter().enumerate() {
             let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
             if let Expr::AddrOf(place) = *arena.get_expr(a.value).0 {
@@ -342,10 +340,12 @@ impl Checker<'_> {
             any_esc |= ae;
             arg_escs.push(ae);
         }
+        sc.index_roots.truncate(mark.0); sc.auto.callback = mark.1;
         if let Some(recv) = extra_recv && !args.is_empty() {
             arg_owns.push(self.expr_owners(arena, recv, sum, sc, st));
         }
-        if pending_recv { self.check_receiver_args(arena, sc, sum, id, args); }
+        if pending_recv.is_some() { self.check_receiver_args(arena, sc, sum, id, args); }
+        self.finish_receiver(arena, guard, sum, sc, st);
         let key = id.0 | (1 << 30);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {
             st.invalidate_param_views(None, Some(span));
@@ -364,7 +364,7 @@ impl Checker<'_> {
                 let by_val = self.is_uninit_method(*func, "take") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
                 let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));
-                if recv_is_local && sum.stores_to_global(*func, 0) {
+                if recv_is_local && sum.stores_to_global(*func, 0) && !self.erased.generated.contains(func) {
                     self.emit_e122(sc, span, "cannot call method storing receiver reference to local stack variable in a global".into());
                 }
                 if sum.closes_slot(*func, 0) { self.close_argument(arena, id, *recv, *func, 0, span, sum, sc, st); }
@@ -467,7 +467,7 @@ impl Checker<'_> {
             self.taint_mut_ptr_args(arena, id, func, Some((rv, rloc)), args, ord, arg_escs, arg_owns, span, sum, sc, st);
         }
         self.apply_out_globals(arena, func, recv.map(|r| r.0), args, ord, sum, sc, st);
-        ret_esc
+        self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st); ret_esc
     }
 
     #[allow(clippy::too_many_arguments)]

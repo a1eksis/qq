@@ -239,8 +239,9 @@ impl Checker<'_> {
         let mut arg_tys = vec![self.types.error; call.args.len()];
         let mut has_lam = false;
         let mut pending = false;
-        // A moved lambda already has a concrete record type and can constrain other arguments.
-        let deferred = |id| matches!(call.arena.get_expr(id).0, Expr::Lambda { move_captures: false, .. });
+        // An explicitly typed move lambda can constrain its peers immediately.
+        let deferred = |id| matches!(call.arena.get_expr(id).0, Expr::Lambda { move_captures, params, .. }
+            if !*move_captures || params.iter().any(|p| p.ty.is_none()));
         for (i, a) in call.args.iter().enumerate() {
             if deferred(a.value) { has_lam = true; }
             else {
@@ -257,6 +258,17 @@ impl Checker<'_> {
                 let hint = params.get(pidx).and_then(|p| self.resolve_fnptr_hint(call.arena, (module, tparams), &p.ty, preset, call.span));
                 arg_tys[i] = self.check_expr(call.arena, ctx, a.value, hint);
                 pending |= self.contains_void(arg_tys[i]);
+            }
+        }
+        if !pending {
+            for (i, (arg, &ty)) in call.args.iter().zip(&arg_tys).enumerate() {
+                let Ty::Struct(sid) = *self.types.get(ty) else { continue };
+                let Some(invoke) = self.types.owned_invoke(sid) else { continue };
+                let slot = arg.name.as_ref().and_then(|n| params.iter().position(|p| p.name == *n)).unwrap_or(i);
+                if matches!(params.get(slot).map(|p| &p.ty), Some(TypeExpr::Closure { owned: true, ret: Some(_), .. })) {
+                    self.record_caller(ctx, invoke);
+                    pending |= self.pending_callback(invoke);
+                }
             }
         }
         (ctx.report, ctx.in_probe, ctx.used_effects, ctx.raised_errs) = (sr, sp, se, ser);
@@ -428,6 +440,16 @@ impl Checker<'_> {
 
     fn match_type_expr(&self, tparams: &[String], pat: &TypeExpr, actual: TyId, out: &mut FxMap<String, TyId>) {
         if actual == NO_TY || actual == self.types.error { return; }
+        let actual = if let TypeExpr::Closure { owned: true, params, ret, .. } = pat {
+            if let Some(sig) = self.types.erased_signature(actual) { sig } else {
+                let Ty::Struct(sid) = *self.types.get(actual) else { return };
+                let Some(id) = self.types.owned_invoke(sid) else { return };
+                let f = &self.fns[id.0 as usize];
+                for (p, &(_, t, _)) in params.iter().zip(&f.params) { self.match_type_expr(tparams, p, t, out); }
+                if let Some(r) = ret && f.ret != self.types.void { self.match_type_expr(tparams, r, f.ret, out); }
+                return;
+            }
+        } else { actual };
         match (pat, self.types.get(actual)) {
             (TypeExpr::Named(n), _) if tparams.iter().any(|p| p == n) => { out.entry(n.clone()).or_insert(actual); }
             (TypeExpr::Ptr { inner: pi, .. }, Ty::Ptr { inner: ai, .. })

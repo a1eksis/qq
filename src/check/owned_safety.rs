@@ -7,6 +7,17 @@ use super::safety_sum::SafetySummaries;
 use super::*;
 
 impl Checker<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reserve_callback(&mut self, arena: &Arena, id: ExprId, dispatch: Option<&ExprRes>, args: &[CallArg],
+                                   sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if let Some(ExprRes::MethodCall { recv, func }) = dispatch && self.is_owned_invoke(*func)
+            && args.iter().any(|a| self.needs_index_reservation(arena, a.value, sum))
+        {
+            self.reserve_address(arena, *recv, *recv, sum, sc, st);
+            sc.auto.callback = Some(id);
+        }
+    }
+
     // Check the whole capture set before the ordinary literal moves any source.
     // A view stays ineligible even if its backing owner is another capture.
     pub(super) fn check_owned_fields(&mut self, arena: &Arena, fields: &[LitField],
@@ -64,6 +75,8 @@ impl Checker<'_> {
             Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::FnPtr { .. } => true,
             Ty::Array { inner, .. } | Ty::Opt(inner) => self.capture_value(inner, seen),
             Ty::Struct(s) => {
+                if self.types.structs[s.0 as usize].erased_signature.is_some() { return true; }
+                if super::safety::thread::is_uninit_struct(&self.types, self.mod_meta(), s) { return false; }
                 if let Some((_, _, elem)) = self.vec_buf_elem(ty) {
                     return self.capture_value(elem, seen);
                 }

@@ -9,67 +9,13 @@ impl Lowerer<'_> {
         self.add_imm(base_ptr, self.c.types.structs[sid.0 as usize].fields[idx].offset)
     }
 
-    fn struct_base_ptr(&mut self, loc: VarLoc) -> Local {
+    pub(super) fn struct_base_ptr(&mut self, loc: VarLoc) -> Local {
         match loc {
             VarLoc::Reg(r, _) => r,
             other => { let a = self.var_addr(other); if matches!(self.c.types.get(other.ty()), Ty::Ptr { .. }) { self.load_scalar(a, other.ty(), false) } else { a } }
         }
     }
 
-    pub(super) fn lower_lvalue(&mut self, id: ExprId) -> Local {
-        let c = self.c;
-        if let Some(res) = c.expr_res.get(&id) {
-            match res {
-                ExprRes::Local(name) => if let Some(loc) = self.lookup_var(name) { return self.var_addr(loc); },
-                ExprRes::Capture(idx, false) => return self.capture_ptr(*idx),
-                ExprRes::Global(gid) => {
-                    let d = self.new_local();
-                    self.emit(Inst::GlobalDataAddr(d, c.globals[gid.0 as usize].offset));
-                    return d;
-                }
-                ExprRes::ConstArray(idx) => {
-                    let d = self.new_local();
-                    self.emit(Inst::GlobalAddr(d, self.ca_offsets[*idx as usize]));
-                    return d;
-                }
-                ExprRes::SelfField(sid, idx) => return self.field_addr(self.self_local.expect("self in method"), *sid, *idx),
-                ExprRes::WithField(wn, sid, idx) => {
-                    if let Some(loc) = self.lookup_var(wn) {
-                        let bp = self.struct_base_ptr(loc);
-                        return self.field_addr(bp, *sid, *idx);
-                    }
-                }
-                ExprRes::FieldAccess(sid, idx) => {
-                    if let (Expr::Field { base, .. }, _) = c.program.arena.get_expr(id) {
-                        let bp = self.lower_recv_ptr(*base);
-                        return if self.terminated { self.const_u64(0) } else { self.field_addr(bp, *sid, *idx) };
-                    }
-                }
-                _ => {}
-            }
-        }
-        match c.program.arena.get_expr(id).0 {
-            Expr::Deref(inner) => self.lower_scalar_ok(*inner).unwrap_or_else(|| self.const_u64(0)),
-            Expr::Index { base, idx, .. } => {
-                let bt = c.ty_of(*base);
-                let esz = c.types.layout(self.index_elem_ty(bt)).size;
-                let (ptr, len) = self.lower_slice_parts(*base, bt);
-                let Some(iv) = self.lower_scalar_ok(*idx) else { return self.const_u64(0) };
-                self.emit_bounds_check(bt, iv, len);
-                self.elem_addr(ptr, iv, esz)
-            }
-            _ => match self.lower_expr_ok(id) {
-                Some(Val::Addr(a)) => a,
-                Some(v @ Val::Scalar(_)) => { let ty = c.ty_of(id); let s = self.alloc_slot_ty(ty); let a = self.stack_addr(s); self.store_val(a, v, ty); a }
-                _ => self.const_u64(0),
-            },
-        }
-    }
-
-    pub(super) fn lower_recv_ptr(&mut self, recv: ExprId) -> Local {
-        if matches!(self.c.types.get(self.c.ty_of(recv)), Ty::Ptr { .. }) { self.lower_scalar_ok(recv).unwrap_or_else(|| self.const_u64(0)) }
-        else { self.lower_lvalue(recv) }
-    }
     pub(super) fn lower_expr(&mut self, id: ExprId) -> Val { self.lower_expr_fallible(id, false).0 }
     pub(super) fn lower_expr_discard(&mut self, id: ExprId) {
         let _ = self.lower_expr_inner(id, false, true);

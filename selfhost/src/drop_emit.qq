@@ -3,25 +3,19 @@
 import ast.*; import tys.*
 import drop_plan: call_of, pending_cf
 
-_push_stmt(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
- id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
-
 _push_if(sm *Sema, data IfData) uint uses alloc:
  id = sm.ctx.ifs.len
  sm.ctx.ifs.push(data)
  sm.if_var.push(NO); sm.if_ty.push(T_VOID)
  id
 
-_e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
-
 _bind_value(sm *Sema, fid, eid, cf uint) uint uses alloc:
  lid=sm.fns[fid].nlocals; sm.fns[fid].nlocals++
  ty=sm.einfo[eid].ty
  st=if cf==NO: Stmt{kind=SK_DECL a=NO b=eid} else: Stmt{kind=SK_USE a=eid}
- init=_push_stmt(sm,st,StmtInfo{var_id=lid var2_id=NO var_ty=ty extra=cf})
+ init=typed.stmt(sm,st,StmtInfo{var_id=lid var2_id=NO var_ty=ty extra=cf})
  sm.ctx.ids.push(init)
- _e_loc(sm,lid,ty,"")
+ typed.local(sm,lid,ty,"")
 
 // Both comparison operands are planned together, in evaluation order.
 _bind_views(sm *Sema, start, id uint) uses alloc mem:
@@ -54,45 +48,24 @@ pkg materialize_views(sm *Sema) uses alloc mem:
   id = if p.store: sm.ctx.stmts[site].a else: site
   start = sm.ctx.ids.len
   _bind_views(sm, i, id)
-  yes = sm.add_typed_expr(Expr{kind=EK_BOOL flag=true}, ExprInfo{ty=T_BOOL iface_impl=NO})
+  yes = typed.boolean(sm,true)
   block = _push_if(sm, IfData{cond=yes th_s=start th_n=sm.ctx.ids.len-start+1})
   if p.store:
-   inner = _push_stmt(sm, sm.ctx.stmts[site], sm.sinfo[site]); sm.ctx.ids.push(inner)
+   inner = typed.stmt(sm, sm.ctx.stmts[site], sm.sinfo[site]); sm.ctx.ids.push(inner)
    sm.ctx.stmts[site] = Stmt{kind=SK_IF a=block file=p.fi line=p.ln col=p.col}
   else:
    read = sm.add_typed_expr(sm.ctx.exprs[id], sm.einfo[id])
-   inner = _push_stmt(sm, Stmt{kind=SK_EXPR a=read}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+   inner = typed.expr_stmt(sm,read)
    sm.ctx.ids.push(inner); sm.ctx.exprs[id] = Expr{kind=EK_IF a=block file=p.fi line=p.ln col=p.col}
  agg_eq.materialize(sm)
 
-_e_int(sm *Sema, v, ty uint) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
-
-_e_cast(sm *Sema, inner, to uint) uint uses alloc:
- if sm.einfo[inner].ty == to: return inner
- sm.add_typed_expr(Expr{kind=EK_CAST a=NO b=inner}, ExprInfo{ty=to rk=RK_NONE iface_impl=NO})
-
-_e_bin(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
-
-_e_load(sm *Sema, ptr_eid, elem_ty uint) uint uses alloc:
- cal = sm.add_typed_expr(Expr{kind=EK_IDENT s="load"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_LOAD iface_impl=NO})
- d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
- sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=elem_ty rk=RK_NONE iface_impl=NO})
-
-_s_drop(sm *Sema, ptr_eid, child_cf uint) uint uses alloc:
- cal = sm.add_typed_expr(Expr{kind=EK_IDENT s="drop_val"}, ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=BI_DROP_VAL r2=child_cf iface_impl=NO})
- d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=ptr_eid})
- ce = sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=1}, ExprInfo{ty=T_VOID rk=RK_NONE r2=child_cf iface_impl=NO})
- _push_stmt(sm, Stmt{kind=SK_EXPR a=ce}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
-
 _addr_off(sm *Sema, base_ptr_ty, off, elem_ty uint) uint uses alloc mem:
- v = _e_loc(sm, 0, base_ptr_ty, "value")
+ v = typed.local(sm, 0, base_ptr_ty, "value")
  dst_ptr = sm.mk_ptr(false, elem_ty)
- if off == 0: return _e_cast(sm, v, dst_ptr)
- vu = _e_cast(sm, v, T_U64); oe = _e_int(sm, off, T_U64)
- sum = _e_bin(sm, BO_ADD, vu, oe, T_U64)
- _e_cast(sm, sum, dst_ptr)
+ if off == 0: return typed.cast(sm, v, dst_ptr)
+ vu = typed.cast(sm, v, T_U64); oe = typed.integer(sm, off, T_U64)
+ sum = typed.binary(sm, BO_ADD, vu, oe, T_U64)
+ typed.cast(sm, sum, dst_ptr)
 
 // Structural helpers use finalized field offsets and payload sizes.
 pkg materialize_bodies(sm *Sema) uses alloc mem:
@@ -107,11 +80,11 @@ pkg materialize_bodies(sm *Sema) uses alloc mem:
    si = sm.structs[t.a]; i = si.f_n
    while i > 0:
     i--; sf = sm.sfields[si.f_s + i]; cf = call_of(&sm.drops, sf.ty)
-    if cf != NO { ap = _addr_off(sm, ptr_ty, sf.off, sf.ty); body.push(_s_drop(sm, ap, cf)) }
+    if cf != NO { ap = _addr_off(sm, ptr_ty, sf.off, sf.ty); body.push(typed.drop(sm, ap, cf)) }
   elif k == K_ENUM:
    ei = sm.enums[t.a]
-   tp = _addr_off(sm, ptr_ty, 0, T_U32); tl = _e_load(sm, tp, T_U32)
-   body.push(_push_stmt(sm, Stmt{kind=SK_DECL a=NO b=tl s="t"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U32 extra=NO}))
+   tp = _addr_off(sm, ptr_ty, 0, T_U32); tl = typed.builtin(sm,BI_LOAD,"load",[tp],T_U32)
+   body.push(typed.stmt(sm, Stmt{kind=SK_DECL a=NO b=tl s="t"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U32 extra=NO}))
    sm.fns[fid].nlocals = 2
    first_cond = NO; first_bs = 0; first_bn = 0
    use elifs = vec.new<Elif>()
@@ -119,46 +92,46 @@ pkg materialize_bodies(sm *Sema) uses alloc mem:
     vr = sm.evars[ei.v_s + vi]; use arm = vec.new<uint>(); j = vr.f_n
     while j > 0:
      j--; vf = sm.vfields[vr.f_s + j]; cf = call_of(&sm.drops, vf.ty)
-     if cf != NO { ap = _addr_off(sm, ptr_ty, vf.off, vf.ty); arm.push(_s_drop(sm, ap, cf)) }
+     if cf != NO { ap = _addr_off(sm, ptr_ty, vf.off, vf.ty); arm.push(typed.drop(sm, ap, cf)) }
     if arm.len == 0: continue
     bs = ast.push_ids(sm.ctx, &arm); bn = arm.len
-    te = _e_loc(sm, 1, T_U32, "t"); ve = _e_int(sm, vi, T_U32)
-    cond = _e_bin(sm, BO_EQ, te, ve, T_BOOL)
+    te = typed.local(sm, 1, T_U32, "t"); ve = typed.integer(sm, vi, T_U32)
+    cond = typed.binary(sm, BO_EQ, te, ve, T_BOOL)
     if first_cond == NO { first_cond = cond; first_bs = bs; first_bn = bn }
     else: elifs.push(Elif{=cond b_s=bs b_n=bn})
    if first_cond != NO:
     els = sm.ctx.elifs.len; eln = elifs.len
     for j..eln { sm.ctx.elifs.push(elifs[j]); sm.elif_var.push(NO); sm.elif_ty.push(T_VOID) }
     ifid = _push_if(sm, IfData{cond=first_cond th_s=first_bs th_n=first_bn el_s=els el_n=eln})
-    body.push(_push_stmt(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+    body.push(typed.stmt(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
   elif k == K_OPT:
    inn = t.a; cf = call_of(&sm.drops, inn)
    if cf != NO:
-    tp = _addr_off(sm, ptr_ty, sm.ty_size(inn), T_U8); tv = _e_load(sm, tp, T_U8); z = _e_int(sm, 0, T_U8)
-    cond = _e_bin(sm, BO_NE, tv, z, T_BOOL)
-    ip = _addr_off(sm, ptr_ty, 0, inn); ds = _s_drop(sm, ip, cf)
+    tp = _addr_off(sm, ptr_ty, sm.ty_size(inn), T_U8); tv = typed.builtin(sm,BI_LOAD,"load",[tp],T_U8); z = typed.integer(sm, 0, T_U8)
+    cond = typed.binary(sm, BO_NE, tv, z, T_BOOL)
+    ip = _addr_off(sm, ptr_ty, 0, inn); ds = typed.drop(sm, ip, cf)
     use th = vec.new<uint>(); th.push(ds)
     bs = ast.push_ids(sm.ctx, &th)
     ifid = _push_if(sm, IfData{=cond th_s=bs th_n=1})
-    body.push(_push_stmt(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+    body.push(typed.stmt(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
   elif k == K_ARRAY && t.b > 0:
    inn = t.a; cf = call_of(&sm.drops, inn)
    if cf != NO:
-    ne = _e_int(sm, t.b, T_U64)
-    body.push(_push_stmt(sm, Stmt{kind=SK_DECL a=NO b=ne s="i"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U64 extra=NO}))
+    ne = typed.integer(sm, t.b, T_U64)
+    body.push(typed.stmt(sm, Stmt{kind=SK_DECL a=NO b=ne s="i"}, StmtInfo{var_id=1 var2_id=NO var_ty=T_U64 extra=NO}))
     sm.fns[fid].nlocals = 2
-    ie = _e_loc(sm, 1, T_U64, "i"); z = _e_int(sm, 0, T_U64)
-    cond = _e_bin(sm, BO_GT, ie, z, T_BOOL)
+    ie = typed.local(sm, 1, T_U64, "i"); z = typed.integer(sm, 0, T_U64)
+    cond = typed.binary(sm, BO_GT, ie, z, T_BOOL)
     use wb = vec.new<uint>()
-    id_e = _e_loc(sm, 1, T_U64, "i")
-    wb.push(_push_stmt(sm, Stmt{kind=SK_INCDEC a=id_e flag=false}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
-    stride = sm.ty_size(inn); dst_ptr = sm.mk_ptr(false, inn); vl = _e_loc(sm, 0, ptr_ty, "value"); ep = NO
-    if stride == 0: ep = _e_cast(sm, vl, dst_ptr)
+    id_e = typed.local(sm, 1, T_U64, "i")
+    wb.push(typed.stmt(sm, Stmt{kind=SK_INCDEC a=id_e flag=false}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+    stride = sm.ty_size(inn); dst_ptr = sm.mk_ptr(false, inn); vl = typed.local(sm, 0, ptr_ty, "value"); ep = NO
+    if stride == 0: ep = typed.cast(sm, vl, dst_ptr)
     else:
-     vu = _e_cast(sm, vl, T_U64); iv = _e_loc(sm, 1, T_U64, "i")
-     off_e = if stride == 1: iv else { se = _e_int(sm, stride, T_U64); _e_bin(sm, BO_MUL, iv, se, T_U64) }
-     sum = _e_bin(sm, BO_ADD, vu, off_e, T_U64); ep = _e_cast(sm, sum, dst_ptr)
-    wb.push(_s_drop(sm, ep, cf))
+     vu = typed.cast(sm, vl, T_U64); iv = typed.local(sm, 1, T_U64, "i")
+     off_e = if stride == 1: iv else { se = typed.integer(sm, stride, T_U64); typed.binary(sm, BO_MUL, iv, se, T_U64) }
+     sum = typed.binary(sm, BO_ADD, vu, off_e, T_U64); ep = typed.cast(sm, sum, dst_ptr)
+    wb.push(typed.drop(sm, ep, cf))
     wbs = ast.push_ids(sm.ctx, &wb)
-    body.push(_push_stmt(sm, Stmt{kind=SK_WHILE a=cond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+    body.push(typed.stmt(sm, Stmt{kind=SK_WHILE a=cond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
   bds = ast.push_ids(sm.ctx, &body); sm.fns[fid].body_s = bds; sm.fns[fid].body_n = body.len

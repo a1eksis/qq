@@ -1,0 +1,166 @@
+/// Erase a concrete move closure only when a binding, argument or result requests OwnedFn.
+import ast.*; import tys.*
+
+struct Signature: ty, sig, invoke, close uint
+struct Adapter: src, dst, target, cleanup, invoke, destroy, pack uint
+struct Site: id, adapter uint
+struct Registry:
+ types Vec<Signature>
+ adapters Vec<Adapter>
+ sites Vec<Site>
+ by_site map.U64Map
+ dispatched, built, converted uint
+
+Registry.clear():
+ types.clear(); adapters.clear(); sites.clear(); by_site.clear()
+ dispatched=0; built=0; converted=0
+
+pkg signature(sm const *Sema, ty uint) uint:
+ if sm.erased.types.len==0 || !owned.is_closure(sm,ty): return NO
+ for t in sm.erased.types: if t.ty==ty: return t.sig
+ NO
+
+// A private target without any packing site can only have the declared
+// effects. Its scalar arguments cannot refer to caller storage.
+pkg target_effects(sm const *Sema, ty uint) uint:
+ for t in sm.erased.types:
+  fs=sm.structs[sm.tys[t.ty].a].f_s
+  if sm.sfields[fs+1].ty==ty: return clos_eff(sm.tys[t.sig])
+  if sm.sfields[fs+2].ty==ty: return clos_eff(sm.tys[t.sig])|EFF_ALLOC
+ NO
+
+// Indirect summaries match targets by parameter and result types. Keep cleanup
+// distinct from a zero-argument void invocation and isolate effect envelopes.
+_marker(sm *Sema, sig uint, prefix str) uint uses alloc mem:
+ sid=sm.structs.len
+ name=pool.join_u(&sm.ctx.sp,prefix,sig)
+ sm.structs.push(SInfo{module=NO orig_mod=NO align=1 name=name})
+ ty=sm.mk_struct(sid)
+ sm.mk_ptr(false,ty)
+
+_helper(sm *Sema, name str, recv, ps, pn, ret, effects, fi, ln, col uint) uint uses alloc mem:
+ fid=sm.fns.len; start=sm.fparams.len
+ for i..pn:
+  nm=pool.join_u(&sm.ctx.sp,"p$",i)
+  sm.fparams.push(FnParam{name=nm ty=sm.tids[ps+i] def_e=NO})
+ nm=if recv==NO: pool.join_u(&sm.ctx.sp,name,fid) else: name
+ sm.fns.push(FnInfo{file=fi line=ln col=col recv=recv name=nm par_s=start par_n=pn
+  ret=ret is_priv=true inf_eff=effects erased_helper=true nlocals=pn ret_lid=NO})
+ fid
+
+pkg intern(sm *Sema, ps, pn, ret, effects, fi, ln, col uint, report bool) uint uses alloc mem io:
+ if ret==T_ERR || ret==NO: return T_ERR
+ valid=sm.tys[ret].kind in K_VOID,K_BOOL,K_INT,K_FLOAT
+ for i..pn:
+  ty=sm.tids[ps+i]
+  if ty==T_ERR || ty==NO: return T_ERR
+  if !(sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT): valid=false
+ if !valid:
+  if report: err_code(sm.ctx,"E116",fi,ln,col,"OwnedFn requires numeric or bool parameters and a scalar or void result")
+  return T_ERR
+ sig=sm.mk_closure(ps,pn,ret,effects)
+ for t in sm.erased.types: if t.sig==sig: return t.ty
+ ip=_marker(sm,sig,"__invoke$")
+ dp=_marker(sm,sig,"__destroy$")
+ env=sm.mk_ptr(false,T_U8)
+ start=sm.tids.len; sm.tids.push(ip)
+ for i..pn: sm.tids.push(sm.tids[ps+i])
+ sm.tids.push(dp)
+ it=sm.mk_fnptr(start,pn+1,ret)
+ dt=sm.mk_fnptr(start+pn+1,1,T_VOID)
+ sid=sm.structs.len; fs=sm.sfields.len
+ sm.sfields.push(SField{name="env" ty=env})
+ sm.sfields.push(SField{name="invoke" ty=it})
+ sm.sfields.push(SField{name="destroy" ty=dt})
+ name=pool.join_u(&sm.ctx.sp,"__erased$",sig)
+ sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=3 align=1 name=name})
+ lambda.layout_record(sm,sid)
+ ty=sm.mk_struct(sid)
+ invoke=_helper(sm,"__invoke$",sid,ps,pn,ret,effects,fi,ln,col)
+ close=_helper(sm,"close",sid,0,0,T_VOID,effects|EFF_ALLOC,fi,ln,col)
+ sm.structs[sid].invoke_plus_one=invoke+1
+ sm.method_map.set(pool.key_mi(&sm.ctx.sp,sid,"close"),close)
+ sm.erased.types.push(Signature{ty sig invoke close})
+ ty
+
+_thunk(sm *Sema, field uint, name str, effects uint, ex Expr) uint uses alloc mem:
+ t=sm.tys[sm.sfields[field].ty]
+ _helper(sm,name,NO,t.a,t.b,t.c,effects,ex.file,ex.line,ex.col)
+
+_adapter(sm *Sema, src, dst, target, cleanup, effects uint, ex Expr) uint uses alloc mem:
+ for i,a in sm.erased.adapters: if a.src==src && a.dst==dst: return i
+ fs=sm.structs[sm.tys[dst].a].f_s
+ invoke=_thunk(sm,fs+1,"__call$",effects,ex)
+ destroy=_thunk(sm,fs+2,"__free$",effects|EFF_ALLOC,ex)
+ ps=sm.tids.len; sm.tids.push(src)
+ pack=_helper(sm,"__pack$",NO,ps,1,dst,EFF_ALLOC,ex.file,ex.line,ex.col)
+ i=sm.erased.adapters.len
+ sm.erased.adapters.push(Adapter{src dst target cleanup invoke destroy pack})
+ i
+
+// Inference can revisit a site before the invocation's return type settles.
+// Record the adapter once and check the final signature after convergence.
+pkg convert(fc *chk.FnCtx, id, src, dst, mode uint) uint uses alloc mem io:
+ sm=fc.sm
+ if src==dst || dst==NO || (mode & (1 | 4 | 8 | cexpr.MODE_PEER | cexpr.MODE_WRITE))!=0 || sm.einfo[id].fallible: return src
+ if !owned.is_closure(sm,src) || signature(sm,src)!=NO: return src
+ sig=signature(sm,dst)
+ if sig==NO: return src
+ target=owned.invoke(sm,sm.tys[src].a)
+ fc.record_caller(target)
+ fc.eff|=EFF_ALLOC
+ if !fc.report || fc.in_probe: return dst
+ ex=sm.ctx.exprs[id]
+ cleanup=drop_plan.lookup_close_fn(fc,src,ex.file,ex.line,ex.col)
+ a=_adapter(sm,src,dst,target,cleanup,clos_eff(sm.tys[sig]),ex)
+ // The private calls feed ownership summaries. Only their validated
+ // bounds cross the erasure boundary into source effects.
+ adapter=sm.erased.adapters[a]
+ call_graph.record_edge(fc,adapter.invoke,target,false,false,true)
+ if cleanup!=NO: call_graph.record_edge(fc,adapter.destroy,cleanup,false,false,true)
+ if i=sm.erased.by_site.get(id): sm.erased.sites[i].adapter=a
+ else:
+  sm.erased.by_site.set(id,sm.erased.sites.len)
+  sm.erased.sites.push(Site{id a})
+ dst
+
+_matches(sm const *Sema, f FnInfo, sig Ty) bool:
+ if f.ret!=clos_ret(sig) || f.par_n!=sig.b: return false
+ for i..sig.b: if sm.fparams[f.par_s+i].ty!=sm.tids[sig.a+i]: return false
+ true
+
+_effects(sm *Sema, ex Expr, fid, allowed uint, phase str) uses alloc mem io:
+ extra=safety_util.fn_eff(sm.fns[fid]) & EFF_ENF & ~allowed
+ if extra==0: return
+ missing=safety_util.fmt_eff(&sm.ctx.sp,extra)
+ msg=f"OwnedFn {phase} performs undeclared effect(s): {missing}"
+ err_code(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+
+// Moving the wrapper removes the original local from the call site. Check
+// retention on the concrete methods before a caller can lose that identity.
+pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem io:
+ for i..sm.erased.sites.len:
+  site=sm.erased.sites[i]; a=sm.erased.adapters[site.adapter]
+  if a.pack<from: continue
+  ex=sm.ctx.exprs[site.id]
+  for phase,target in [a.target,a.cleanup]:
+   if target==NO || !sum.stores_to_global(target,0): continue
+   name=if phase==0: "invocation" else: "cleanup"
+   msg=f"OwnedFn {name} cannot store a reference to its environment in a global"
+   err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+
+// Both invocation and cleanup can acquire effects during late specialization.
+pkg check_bounds(sm *Sema) uses alloc mem io:
+ for i..sm.erased.sites.len:
+  site=sm.erased.sites[i]
+  ex=sm.ctx.exprs[site.id]; a=sm.erased.adapters[site.adapter]
+  sig=sm.tys[signature(sm,a.dst)]
+  if !_matches(sm,sm.fns[a.target],sig):
+   msg=f"move closure signature does not match '{sm.fmt_ty(a.dst)}'"
+   err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
+   continue
+  _effects(sm,ex,a.target,clos_eff(sig),"invocation")
+  if a.cleanup==NO: continue
+  msg=drop_plan.invalid_close(sm,a.cleanup)
+  if msg.len!=0: err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,msg)
+  _effects(sm,ex,a.cleanup,clos_eff(sig)|EFF_ALLOC,"cleanup")

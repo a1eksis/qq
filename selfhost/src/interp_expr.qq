@@ -46,7 +46,7 @@ eval_addr(vm *Vm, eid uint) uint uses alloc mem io sync net:
   bt = vm.sm.einfo[ex.a].ty; bty = vm.sm.tys[bt]; base = 0; bp = 0; ln = 0; has_ln = false
   if bty.kind == K_PTR && vm.sm.vec_buf_elem(bt) == NO { base = eval_val(vm, ex.a, NO); bp = vm.last_prov }
   elif bty.kind == K_ARRAY { base = if _is_addr(vm, ex.a): eval_addr(vm, ex.a) else: _eval_rval_addr(vm, ex.a); bp = vm.last_prov; ln = bty.b; has_ln = true }
-  else { sa = eval_val(vm, ex.a, NO); sap = vm.last_prov; if vm.flow != FL_NONE: return 0; base = rd_u64(vm, sa, sap); bp = vm.last_prov; ln = rd_u64(vm, sa + 8, sap); has_ln = true }
+  else { sa = if bty.kind==K_PTR: eval_val(vm,ex.a,NO) elif _is_addr(vm,ex.a): eval_addr(vm,ex.a) else: _eval_rval_addr(vm,ex.a); sap = vm.last_prov; if vm.flow != FL_NONE: return 0; base = rd_u64(vm, sa, sap); bp = vm.last_prov; ln = rd_u64(vm, sa + 8, sap); has_ln = true }
   if vm.flow != FL_NONE: return 0
   idx = eval_val(vm, ex.b, NO); if vm.flow != FL_NONE: return 0
   if has_ln && idx >= ln { interp_rt.trap(vm, TRAP_BOUNDS); return 0 }
@@ -176,7 +176,7 @@ _eval_val(vm *Vm, eid, dst uint) uint uses alloc mem io sync net:
   cb = vm.clean.len; value = if k == EK_INDEX && ex.flag: _eval_chk_idx(vm, ex, ei.ty, dst) else: _load_lval(vm, eid, ei.ty, dst)
   return interp.finish_projection(vm, cb, value)
  if k == EK_SLICE: return _eval_slice(vm, ex, ei.ty, dst)
- if k == EK_CALL: return _eval_call(vm, eid, ex, dst)
+ if k == EK_CALL { cb=vm.clean.len; r=_eval_call(vm,eid,ex,dst); if vm.flow!=FL_NONE && vm.clean.len>cb: interp.finish_args(vm,cb); return r }
  if k == EK_STRUCT:
   si = vm.sm.structs[vm.sm.tys[ei.ty].a]
   d = if dst != NO: dst else: sp_alloc(vm, si.size, si.align); if vm.flow != FL_NONE: return 0
@@ -453,7 +453,7 @@ _eval_call(vm *Vm, eid uint, ex Expr, dst uint) uint:
   if vm.flow != FL_NONE { vm.sp = msp; return 0 }
   mem_copy(vm, d, ts, en.size); vm.sp = msp; apply_expr_acts(vm, eid); return d
  is_cl = ci.ty != NO && vm.sm.tys[ci.ty].kind == K_CLOSURE
- fv = eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0
+ fv = if is_cl: eval_addr(vm, ex.a) else: eval_val(vm, ex.a, NO); if vm.flow != FL_NONE: return 0
  env = 0
  if is_cl { ca = fv; fv = rd_u64(vm, ca); env = rd_u64(vm, ca + 8); if vm.flow != FL_NONE: return 0 }
  if fv == 0 || fv - 1 >= vm.sm.fns.len { interp_rt.trap(vm, TRAP_CALL); return 0 }

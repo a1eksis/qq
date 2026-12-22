@@ -64,7 +64,7 @@ impl Checker<'_> {
     pub(super) fn push_struct_shell(&mut self, mi: usize, name: String, packed: bool, origin: Option<MonoKey>, span: Span) -> StructId {
         let id = StructId(self.types.structs.len() as u32);
         self.types.structs.push(StructInfo {
-            module: mi, name: name.clone(), generic_origin: origin, packed, owned_invoke: None,
+            module: mi, name: name.clone(), generic_origin: origin, packed, owned_invoke: None, erased_signature: None,
             fields: Vec::new(), layout: Layout { size: 0, align: 1 },
         });
         self.struct_map[mi].insert(name, id);
@@ -188,11 +188,12 @@ impl Checker<'_> {
                 self.types.array(it, n)
             }
             TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report)); self.types.fn_ptr(ps, rt) }
-            TypeExpr::Closure { params, ret, effects } => {
+            TypeExpr::Closure { params, ret, effects, owned } => {
                 let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect();
                 let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report));
                 let ef = self.parse_effects(effects, span, report);
-                self.types.closure(ps, rt, ef)
+                let sig = self.types.closure(ps, rt, ef);
+                if *owned { self.erased_type(mi, sig, span, report) } else { sig }
             }
             TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(arena, mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }
         }
@@ -395,7 +396,7 @@ impl Checker<'_> {
             Ty::Enum(eid) => { let ei = &self.types.enums[eid.0 as usize]; qual(ei.module, &ei.name) }
             Ty::Iface(iid) => { let ii = &self.types.ifaces[iid.0 as usize]; qual(ii.module, &ii.name) }
             Ty::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|&p| self.ty_to_te(p, from_mod, budget)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_te(*ret, from_mod, budget))) },
-            Ty::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|&p| self.ty_to_te(p, from_mod, budget)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_te(*ret, from_mod, budget))), effects: effects.names().into_iter().map(String::from).collect() },
+            Ty::Closure { params, ret, effects } => TypeExpr::Closure { owned: false, params: params.iter().map(|&p| self.ty_to_te(p, from_mod, budget)).collect(), ret: (*ret != self.types.void).then(|| Box::new(self.ty_to_te(*ret, from_mod, budget))), effects: effects.names().into_iter().map(String::from).collect() },
         }
     }
 
@@ -409,7 +410,7 @@ impl Checker<'_> {
             TypeExpr::Array { inner, len } => TypeExpr::Array { inner: Box::new(self.subst_te(inner, mi, s)), len: len.clone() },
             TypeExpr::Opt(i) => TypeExpr::Opt(Box::new(self.subst_te(i, mi, s))),
             TypeExpr::FnPtr { params, ret } => TypeExpr::FnPtr { params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))) },
-            TypeExpr::Closure { params, ret, effects } => TypeExpr::Closure { params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))), effects: effects.clone() },
+            TypeExpr::Closure { params, ret, effects, owned } => TypeExpr::Closure { owned: *owned, params: params.iter().map(|p| self.subst_te(p, mi, s)).collect(), ret: ret.as_ref().map(|r| Box::new(self.subst_te(r, mi, s))), effects: effects.clone() },
             TypeExpr::Tuple(es) => TypeExpr::Tuple(es.iter().map(|e| self.subst_te(e, mi, s)).collect()),
             TypeExpr::Void => TypeExpr::Void,
         }

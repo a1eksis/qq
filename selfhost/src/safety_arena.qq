@@ -168,8 +168,9 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final boo
     if ok:
      if final: sum.indirect.include(sm.imethods.len+ti,&sum.stores,fid,1)
      mask |= if sum.stores_global[fid] == top: top else: sum.stores_global[fid] >> 1; cnt++
-  if final && cnt==0: sum.indirect.include(sm.imethods.len+ti,&sum.stores,NO,0)
-  nv = if cnt == 0: top else: mask
+  unknown=cnt==0 && erased.target_effects(sm,ti)==NO
+  if final && unknown: sum.indirect.include(sm.imethods.len+ti,&sum.stores,NO,0)
+  nv = if unknown: top else: mask
   if ov = sum.fnptr_glob.get(ti) { if ov != nv { sum.fnptr_glob.set(ti, nv); ch = true } }
   else { sum.fnptr_glob.set(ti, nv); ch = true }
  ch
@@ -283,7 +284,9 @@ _const_error(sc *SCtx,id,fi,ln,col uint,name str) uses alloc mem io:
 
 check_const_method_call(sc *SCtx, id, recv, fid, fi, ln, col uint, is_close bool) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || !safety_index.const_rooted(sc,recv): return
- if is_close||_receiver_effect(sc,fid,false): _const_error(sc,id,fi,ln,col,sc.sm.fns[fid].name)
+ if is_close||_receiver_effect(sc,fid,false):
+  name=if owned.is_invoke(sc.sm,fid): "closure" else: sc.sm.fns[fid].name
+  _const_error(sc,id,fi,ln,col,name)
 
 struct ICallMeta: id, a, b, c, am, key, fi, ln, col uint, any_esc, resc bool
 
@@ -316,7 +319,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
    emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into interface method storing it in a global")
  safety_glob.invalidate_globals(sc, st, sc.sum.globals.iface_mut_mask(sm, m.b, m.c), NO, key, fi, ln, col)
  safety_index.indirect_stores(sc, st, id, idx, rv, om)
- any_esc || resc || r_esc
+ safety_self_store.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st); any_esc || resc || r_esc
 
 safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; top = ~0; id = m.id; ct = m.a; callee = m.b
@@ -342,7 +345,7 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
     emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function pointer call (may store in a global)")
  safety_glob.invalidate_globals(sc, st, sc.sum.globals.fnptr_mut_mask(ct), NO, key, fi, ln, col)
  if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
- (any_esc || m.resc) && is_escape_expr_ty(sm, id)
+ safety_self_store.apply_fnptr(sc, id, ct, ed, eival, fi, ln, col, st); (any_esc || m.resc) && is_escape_expr_ty(sm, id)
 
 is_mut_bi0(bid uint) bool:
  match bid:

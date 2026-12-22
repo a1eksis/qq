@@ -3,6 +3,7 @@
 import ast.*; import safety_borrow.*; import safety_state.*
 _run_safety(fc *chk.FnCtx, sum_addr, from, to uint, globals, verify, has_chan bool, recheck ?const *Vec<byte> = none) uses alloc mem io:
  sm=fc.sm; s=trust { sum_addr as *safety_sum.SafetySum }
+ if sm.erased.sites.len!=0: erased.check_escape(sm,s,from)
  sp=pool.pool_new(); scratch=own_new(); sc=new_sctx(fc,s,&sp,&scratch); st=state_new(0)
  for gi..(if globals: sm.globals.len else: 0):
   g = sm.globals[gi]
@@ -22,7 +23,7 @@ check_safety_cg(fc *chk.FnCtx, from,to uint, globals bool=false,flows ?*ownershi
  has_chan
 
 safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc mem io:
- sm = sc.sm; sum = sc.sum; if drop_plan.is_helper(sm, fi): return
+ sm = sc.sm; sum = sc.sum; if sm.fns[fi].erased_helper || drop_plan.is_helper(sm, fi): return
  fp = &sm.fns[fi]; f_recv = fp.recv; f_ret = fp.ret; f_deff = fp.decl_eff; f_mod = fp.module; f_nloc = fp.nlocals; f_cn = fp.cap_n; f_ps = fp.par_s; f_pn = fp.par_n; f_bs = fp.body_s; f_bn = fp.body_n; f_fi = fp.file; f_ln = fp.line; f_col = fp.col
  esc_ret = safety_util.is_escape_ty0(sm, f_ret); fn_mem = (f_deff & tys.EFF_MEM) != 0
  skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod) || safety_flags.is_cell_mod(sm.ctx, f_mod)
@@ -50,7 +51,7 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc 
  if fe > safety_util.MAX_TY_BYTES:
   err_code(sm.ctx, "E117", f_fi, f_ln, f_col, trust { pool.join3(&sm.ctx.sp, "function '", safety_util.fn_disp(sm, sm.fns[fi]), "' local stack size exceeds 1 GiB") })
 
-// Only cleanup through a borrowed input can change a caller's close set.
+// Cleanup can close borrowed inputs or mutate globals visible to a caller.
 verify_cleanup_inputs(fc *chk.FnCtx, flows ?*ownership.Flows, sum_out ?*safety_sum.SafetySum = none, has_ch bool = false) uses alloc mem io:
  if fc.sm.drops.fn_cfs.len==0: return
  if sum=sum_out:
@@ -88,12 +89,7 @@ safety_place(sc *SCtx, id uint, st *State) bool uses alloc mem io:
  _=safety_expr.safety_expr(sc, id, st, drop_live.DEST_READ)
  true
 
-check_index_arg(sc *SCtx, base, idx uint, st *State) bool uses alloc mem io:
- ik=sc.sm.ctx.exprs[idx].kind
- if ik<=EK_NONE: return false
- if ik==EK_IDENT: return safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ)
- m=sc.idx_own.len; reserve.address(sc,st,base,base)
- esc=safety_expr.safety_expr(sc,idx,st,drop_live.DEST_READ); sc.idx_own.len=m; esc
+check_index_arg(sc *SCtx, base, idx uint, st *State) bool uses alloc mem io: drop_projection.check_index_arg(sc,base,idx,st)
 
 consume_place(sc *SCtx, id uint, st *State) uses alloc mem io:
  sm = sc.sm; ex = &sm.ctx.exprs[id]; k = ex.kind; ei = &sm.einfo[id]; rk = ei.rk; fi = ex.file; ln = ex.line; col = ex.col

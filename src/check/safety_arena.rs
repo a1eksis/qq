@@ -35,7 +35,7 @@ pub(super) struct SafetySummaries {
     pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,
     pub iface_summary: FxMap<(IfaceId, usize), IfaceSummary>, pub fnptr_stores: FxMap<TyId, Vec<u64>>, pub fnptr_glob: FxMap<TyId, u64>,
     pub closure_cap_flows: FxMap<FnId, super::safety::closure_flow::ClosureCapFlow>,
-    pub globals: super::safety::globals::GlobalSummaries,
+    pub globals: super::safety::globals::GlobalSummaries, pub self_stores: super::safety::self_store::SelfStoreSummaries,
 }
 
 impl SafetySummaries {
@@ -358,7 +358,7 @@ impl Checker<'_> {
                     matched(ty, fid, shift);
                 }
             }
-            out.insert(ty, mask.unwrap_or(u64::MAX));
+            out.insert(ty, mask.unwrap_or_else(|| if self.erased.private_targets.contains_key(&ty) { 0 } else { u64::MAX }));
         }
         out
     }
@@ -367,7 +367,7 @@ impl Checker<'_> {
     pub(super) fn check_const_method_call(&mut self, arena: &Arena, id: ExprId, recv: ExprId, func: FnId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, is_close: bool) {
         if sc.in_trust || sc.fn_has_mem || !self.is_const_rooted(arena, recv, sum, sc) { return; }
         if is_close || self.writes_receiver(sum, func) {
-            let nm = self.fns[func.0 as usize].name.clone();
+            let nm = if self.is_owned_invoke(func) { "closure" } else { &self.fns[func.0 as usize].name };
             self.emit_e114(id, span, format!("cannot call mutating method '{nm}' on 'const' receiver"));
         }
     }
@@ -430,7 +430,7 @@ impl Checker<'_> {
         }
         self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(iface, method), None, key, span);
         self.indirect_stores(arena, id, Some(recv), args, ord, arg_owns, stores, sum, sc, st);
-        any_esc || recv_esc || r_esc
+        self.apply_iface_self_stores(arena, iface, method, recv, args, ord, span, sum, sc, st); any_esc || recv_esc || r_esc
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,7 +463,7 @@ impl Checker<'_> {
         self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);
         let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
         self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
-        (any_esc || recv_esc) && self.is_escape_expr_ty(id)
+        self.apply_fnptr_self_stores(arena, ct, args, span, sum, sc, st); (any_esc || recv_esc) && self.is_escape_expr_ty(id)
     }
 }
 

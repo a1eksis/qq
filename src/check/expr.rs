@@ -205,16 +205,16 @@ impl Checker<'_> {
             }
             Expr::GenericRef { base, type_args } => self.resolve_generic_ref(arena, ctx, id, *base, type_args)
                 .map_or(self.types.error, |fid| self.fn_value(ctx, id, fid, span)),
-            Expr::Lambda { params, body, move_captures: true } => self.check_owned_lambda(arena, ctx, id, params, body),
+            Expr::Lambda { params, body, move_captures: true } => self.check_owned_lambda(arena, ctx, id, params, body, exp_in),
             Expr::Lambda { params, body, .. } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
+        let ty = self.erase_value(arena, ctx, id, ty, exp_in, mode);
         if block && matches!(self.types.get(ty), Ty::Closure { .. }) { self.closure_value(arena, ctx, id); }
         if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.tail_mode) = saved_tail; }
         if block && ctx.report && disc == 0 && self.diags.items.len() == before { self.check_value_block(arena, id, ty); }
         self.expr_ty[id.0 as usize] = ty;
         if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
-        if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize]
-            && let Some(errs) = self.expr_err.get(&id)
+        if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize] && let Some(errs) = self.expr_err.get(&id)
         { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, mode & MODE_CAUGHT != 0); }
         ty
     }

@@ -32,13 +32,14 @@ impl TypeArena {
                 let mut base = self.get(*inner);
                 while let Ty::Array { inner, .. } = base { base = self.get(*inner); }
                 let prefix = matches!(base, Ty::Void | Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Opt(_) | Ty::FnPtr { .. } | Ty::Closure { .. })
-                    || matches!(base, Ty::Struct(sid) if self.structs[sid.0 as usize].name.starts_with("__tup$"));
+                    || matches!(base, Ty::Struct(sid) if self.structs[sid.0 as usize].name.starts_with("__tup$") || self.structs[sid.0 as usize].erased_signature.is_some());
                 if prefix { format!("[{len}]{}", display(*inner)) } else { format!("{}[{len}]", display(*inner)) }
             }
             Ty::Opt(inner) => format!("?{}", display(*inner)),
             Ty::Struct(sid) => {
-                if let Some(text) = label(*sid) { return text; }
                 let s = &self.structs[sid.0 as usize];
+                if let Some(sig) = s.erased_signature { return format!("Owned{}", display(sig)); }
+                if let Some(text) = label(*sid) { return text; }
                 if s.name.starts_with("__tup$") {
                     format!("({})", s.fields.iter().map(|f| display(f.ty)).collect::<Vec<_>>().join(", "))
                 } else { nominal(&s.name, &s.generic_origin) }

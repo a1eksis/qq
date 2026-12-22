@@ -103,6 +103,19 @@ note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool=false, sc
  lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col
   in_trust=in_trust is_discard=is_discard is_index=is_index is_guard=is_guard scope=scope as word store=store})
 
+pkg close_mask(sc *SCtx,ty uint) uint uses alloc mem:
+ if !sc.fc.global_close: return 0
+ cf=drop_plan.known_close_fn(sc.sm,ty)
+ if cf==NO: 0 else: sc.sum.globals.fn_mut_mask(cf)
+
+pkg invalidate_mask(sc *SCtx,st *State,ty,key,fi,ln,col uint) uses alloc mem io:
+ mask=close_mask(sc,ty)
+ if mask!=0: safety_glob.invalidate_globals(sc,st,mask,NO,key,fi,ln,col)
+
+pkg invalidate_temp(sc *SCtx,st *State,id uint) uses alloc mem io:
+ e=sc.sm.ctx.exprs[id]
+ invalidate_mask(sc,st,sc.sm.einfo[id].ty,id|(1<<30),e.file,e.line,e.col)
+
 note_no_skip(sc *SCtx, eid uint) uses alloc mem:
  lc = &sc.dl
  if lc.fid == NO || eid == NO || lc.pend_seen.has(eid): return
@@ -187,6 +200,7 @@ note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
   if st.cpaths.len>0: _check_whole(sc, st, lid)
   ld=sc.dl.loc_info[lid]
   _=safety_defer.check_cleanup_borrow(sc,st,lid,ld.ty,lid|(1<<26),ld.fi,ld.ln,ld.col,implicit=true)
+  invalidate_mask(sc,st,ld.ty,lid|(1<<30),ld.fi,ld.ln,ld.col)
  lc = &sc.dl
  k = (sid << 16) | slot
  if idx = lc.rep_idx.get(k) { lc.reps[idx].live |= lv; lv = lc.reps[idx].live }
@@ -200,6 +214,7 @@ note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
 note_unpack_ignore(sc *SCtx, st *State, src, sid, idx, ty, fi, ln, col uint) uses alloc mem io:
  if ty == NO || ty == T_ERR || !sc.sum.is_owning_ty(sc.sm, ty): return
  safety_pointee.check_temp(sc,st,src,ty)
+ invalidate_mask(sc,st,ty,src|(1<<30),fi,ln,col)
  k = ((sid & 0x7fffffff) << 32) | (idx & 0xffffffff) | ((sid >> 40) << 63)
  if sc.dl.unp_seen.has(k): return
  sc.dl.unp_seen.set(k, 1); sc.dl.active = true
@@ -236,8 +251,7 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  ty = sc.dl.loc_info[v].ty
  if st.cpaths.len>0: _check_whole(sc, st, v)
  _=safety_defer.check_cleanup_borrow(sc, st, v, ty, it.cid, it.fi, it.ln, it.col, implicit=true)
- cf = drop_plan.known_close_fn(sc.sm, ty)
- if cf != NO: safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(cf), NO, it.cid | (1 << 30), it.fi, it.ln, it.col)
+ invalidate_mask(sc,st,ty,it.cid|(1<<30),it.fi,it.ln,it.col)
  n = sc.iter_own.len; sc.iter_own.len = 0
  invalidate_owner(sc, st, v, NO, it.cid | (1 << 30), it.fi, it.ln, it.col, true)
  sc.iter_own.len = n
@@ -246,18 +260,11 @@ run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
 
 on_try_exit(sc *SCtx, st *State) uses alloc mem io:
  if sc.cleanups.len <= sc.defer_base: return
- i = sc.cleanups.len
- while i > sc.defer_base:
-  i--; it = sc.cleanups[i]
-  if it.kind == CK_PENDING:
-   safety_pointee.check_temp(sc,st,it.cid)
-   note_temp(sc,it.cid,it.in_trust,false,is_guard=true)
-   continue
-  if it.kind != CK_IMP || !sc.dl.active: continue
-  v = it.bind_vid
-  if v < st.live.len && v < sc.dl.nloc && sc.dl.elig[v] != 0 && st.live[v] != 0:
-   sc.dl.exit_live[v] |= st.live[v]
-   if st.cpaths.len>0 && (st.live[v] & LV_LIVE) != 0: _check_whole(sc, st, v)
+ // The exit path runs pending drops and user defers in reverse order.
+ // Their mutations must leave the successful path untouched.
+ failed=safety_defer.state_take_clone(sc,st); fe=0
+ safety_defer.function_exit(sc,NO,&failed,&fe)
+ safety_defer.state_put(sc,failed)
 
 ret_direct_vid(sc *SCtx, eid, exit_base uint) uint:
  if !sc.dl.active || eid == NO: return NO

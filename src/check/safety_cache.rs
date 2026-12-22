@@ -132,6 +132,9 @@ impl Checker<'_> {
                 let fi = fid.0 as usize;
                 let Some(rb) = cache.begin(fi, &ret_b, &owning, pass == 0) else { continue };
                 let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &mut seen);
+                // Even when no local packing site is visible, an erased call
+                // can mutate its environment and requires an exclusive receiver.
+                let mp = if self.fns[fi].recv.is_some_and(|s| self.types.structs[s.0 as usize].erased_signature.is_some()) { mp | 1 } else { mp };
                 let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
                 // The scratch matrix always has 64 rows. Most final summaries need none.
                 let n = sm.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
@@ -179,13 +182,14 @@ impl Checker<'_> {
             owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
             fn_stores_arg: st_m, fn_stores_arena: st_ao, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
-            globals: Default::default(),
+            globals: Default::default(), self_stores: Default::default(),
         };
         if conv_f {
             self.compute_must_close_args(arena, &mut sum);
             self.classify_receivers(arena, &mut sum);
         }
         sum.globals = self.compute_global_summaries(arena, &sum, &esc_ret);
+        sum.self_stores = self.compute_self_store_summaries(arena, &sum);
         sum
     }
 

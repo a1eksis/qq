@@ -2,7 +2,7 @@
 import ast.*; import safety_util.*; import tys.*; import safety_sum.*
 
 empty_sum() SafetySum uses alloc mem:
- SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new()}
+ SafetySum{fnptr_glob=map.u64_new() cap_flows=safety_store.cap_flows_new() globals=safety_glob.glob_sum_new() self_stores=safety_self_store.self_store_new()}
 
 clear_sum(s *SafetySum):
  s.owning.clear(); s.non_copy.clear(); s.is_ar.clear(); s.has_ar.clear(); s.mut_self.clear()
@@ -14,7 +14,7 @@ clear_sum(s *SafetySum):
  s.stores_a.spans.clear(); s.stores_a.rows.clear()
  s.stores_only_a.spans.clear(); s.stores_only_a.rows.clear()
  s.indirect.spans.clear(); s.indirect.rows.clear()
- s.fnptr_glob.clear()
+ s.fnptr_glob.clear(); s.self_stores.clear()
  s.cap_flows.idx.clear(); s.cap_flows.meta.clear()
  s.cap_flows.wb.clear(); s.cap_flows.wa.clear(); s.cap_flows.ib.clear(); s.cap_flows.ia.clear()
  s.globals.clear(); s.has_any_ar = false
@@ -87,6 +87,7 @@ eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd
  for k..fl.store_an: fl.store_a[k] = 0
  fl.store_n = 0; fl.store_an = 0; fl.rebound = 0
  _=stmts_flow(fl, f_bs, f_bn, true)
+ if sm.fns[fi].erased_helper && f_recv!=NO: fl.mut_p|=1
  if uninit_drop { fl.close &= ~1; fl.ret_close &= ~1 }
  csw = safety_flags.cell_method_elem(sm, fi, "Cell", "swap")
  cet = if csw != NO: csw elif safety_flags.is_cell_method(sm, fi, "set"): safety_flags.cell_method_elem(sm, fi, "Cell", "set") else: safety_flags.cell_method_elem(sm, fi, "Cell", "replace")
@@ -127,11 +128,15 @@ compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
  if !_flow_fp(fc, out, from, &ord, &todo, &er, &fpc): fc.flow_failed = true
  drop_must.compute_must_closes(sm, out, &fc.cg_head, &fc.cg_edges, &ord, &todo)
  safety_arena.compute_iface_summaries(sm, out)
+ safety_self_store.compute(sm, &fpc, out)
  for fi..nf:
   if (out.closes_ptr[fi]&1)!=0 && sm.fns[fi].name=="close": fc.indirect_close=true
   if sm.fns[fi].recv!=NO && (out.mut_param[fi]&1)!=0:
    out.mut_self[fi]=if safety_cursor.scalar(sm,out,fi): SCALAR_WRITE else: 1
- if sm.globals.len > 0: safety_glob.compute(fc, out, &er, &fpc, &ord)
+ if sm.globals.len > 0:
+  safety_glob.compute(fc, out, &er, &fpc, &ord)
+  for fi..nf:
+   if sm.fns[fi].name=="close" && out.globals.fn_mut_mask(fi)!=0 { fc.global_close=true; break }
 
 compute_summaries_cg(fc *chk.FnCtx, from uint) SafetySum uses alloc mem:
  out = empty_sum(); compute_summaries_into(fc, from, &out); out
@@ -149,6 +154,8 @@ _wake_callers(fc *chk.FnCtx, fi uint, todo *Vec<byte>, wl *Vec<uint>, recheck *V
 // Incrementally propagate implicit cleanup inputs through the call graph.
 // Returns 0 when no indirect-close drops exist, 1 on incremental pass, 2 for full fallback.
 cleanup_update(fc *chk.FnCtx, out *SafetySum, recheck *Vec<byte>) int uses alloc mem:
+ // Global mutation summaries require the full cleanup propagation.
+ if fc.global_close: return 2
  sm = fc.sm; nf = sm.fns.len
  if out.ret_b.len < nf:
   for fi in out.ret_b.len..nf:

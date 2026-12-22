@@ -53,7 +53,7 @@ _fresh_constructor(sm *Sema, id uint, inputs uint=NO) bool:
  if ex.kind == EK_CALL:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
-  return _plain(sm, value) || (safety_field.scalar_storage(sm, ty) && (_buf_result(sm, ci.r1, ty) || safety_field.fresh_storage(sm, ci.r1, ty)))
+  return _plain(sm, value) || owned.is_closure(sm,value) || (safety_field.scalar_storage(sm, ty) && (_buf_result(sm, ci.r1, ty) || safety_field.fresh_storage(sm, ci.r1, ty)))
  if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
@@ -104,16 +104,42 @@ _fresh_storage_fn(sc *SCtx, fid uint, seen *Vec<uint>) bool uses alloc:
     found = true
  _ = seen.pop(); found
 
+_fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc:
+ if n==0: return false
+ if safety_util.block_exits(sc.sm,s,n-1): return true
+ ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
+ if st.kind==SK_EXPR || st.kind==SK_RETURN: return st.a!=NO && _fresh_base(sc,st.a,storage,length)
+ if st.kind in SK_FAIL,SK_BREAK,SK_CONT: return true
+ if st.kind==SK_IF: return _fresh_if(sc,st.a,storage,length)
+ if st.kind==SK_MATCH: return _fresh_match(sc,st.b,st.c,storage,length)
+ if st.kind==SK_TRUST: return _fresh_tail(sc,st.a,st.b,storage,length)
+ false
+
+_fresh_if(sc *SCtx, id uint, storage, length bool) bool uses alloc:
+ d=sc.sm.ctx.ifs[id]
+ if !_fresh_tail(sc,d.th_s,d.th_n,storage,length): return false
+ for i..d.el_n { e=sc.sm.ctx.elifs[d.el_s+i]; if !_fresh_tail(sc,e.b_s,e.b_n,storage,length): return false }
+ _fresh_tail(sc,d.eb_s,d.eb_n,storage,length)
+
+_fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc:
+ for i..n { a=sc.sm.ctx.arms[s+i]; if !_fresh_tail(sc,a.b_s,a.b_n,storage,length): return false }
+ true
+
 _fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc:
  sm = sc.sm; id = base
  while true:
-  ex = &sm.ctx.exprs[id]
-  if ex.kind == EK_TRY { id = ex.a; continue }
-  if ex.kind == EK_CAST && sm.einfo[id].ty == sm.einfo[ex.b].ty { id = ex.b; continue }
-  if ex.kind == EK_FSTR: return true
-  if ex.kind in EK_STRUCT, EK_ARRAY: return length || _fresh_constructor(sm, id)
-  if ex.kind != EK_CALL: return false
-  ci = &sm.einfo[ex.a]
+  kind = sm.ctx.exprs[id].kind; ea = sm.ctx.exprs[id].a; eb = sm.ctx.exprs[id].b; ec = sm.ctx.exprs[id].c
+  if kind == EK_TRY { id = ea; continue }
+  if kind == EK_CAST && sm.einfo[id].ty == sm.einfo[eb].ty { id = eb; continue }
+  if kind == EK_FSTR: return true
+  // A move literal owns its captures. A by-value factory transfers them
+  // even when a try expression unwraps the callback.
+  if (kind in EK_STRUCT,EK_CALL,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE) && owned.is_closure(sm,sm.einfo[base].ty): return true
+  if kind==EK_IF && sc.sum.is_owning_ty(sm,sm.einfo[base].ty): return _fresh_if(sc,ea,storage,length)
+  if kind==EK_MATCH && sc.sum.is_owning_ty(sm,sm.einfo[base].ty): return _fresh_match(sc,eb,ec,storage,length)
+  if kind in EK_STRUCT, EK_ARRAY: return length || _fresh_constructor(sm, id)
+  if kind != EK_CALL: return false
+  ci = &sm.einfo[ea]
   if storage && ((ci.rk == RK_METHOD && ci.r2 == 0) || (ci.rk == RK_FN && sm.fns[ci.r1].recv == NO)):
    use seen = vec.new<uint>()
    if _fresh_storage_fn(sc, ci.r1, &seen): return true
@@ -130,6 +156,36 @@ _fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses allo
     if last.kind in SK_EXPR,SK_RETURN: v = last.a
   return v != NO && _fresh_constructor(sm, v, if length && n==1: fid else: NO)
  false
+
+// Computed receivers transfer the selected result, including a named branch.
+pkg computed_owner(sm *Sema,id uint) bool:
+ ex=sm.ctx.exprs[id]
+ if ex.kind==EK_TRY: return computed_owner(sm,ex.a)
+ if ex.kind==EK_CAST && sm.einfo[id].ty==sm.einfo[ex.b].ty: return computed_owner(sm,ex.b)
+ ex.kind in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE
+
+// Resolve only the acquired address chain, never an initializer or index.
+_pending_index(sc *SCtx,base uint) uses alloc mem:
+ while true:
+  if sc.dl.pend_seen.has(base) && close_mask(sc,sc.sm.einfo[base].ty)!=0:
+   sc.cleanups.push(Cleanup{kind=CK_PENDING cid=base bind_vid=NO sid=NO in_trust=sc.in_trust})
+   return
+  ex=sc.sm.ctx.exprs[base]
+  if ex.kind in EK_FIELD,EK_INDEX,EK_TRY: base=ex.a
+  elif ex.kind==EK_CAST && sc.sm.einfo[base].ty==sc.sm.einfo[ex.b].ty: base=ex.b
+  else: return
+
+pkg check_index_arg(sc *SCtx,base,idx uint,st *State) bool uses alloc mem io:
+ ik=sc.sm.ctx.exprs[idx].kind
+ if ik<=EK_NONE: return false
+ if ik==EK_IDENT: return safety_expr.safety_expr(sc,idx,st,DEST_READ)
+ m=sc.idx_own.len; reserve.address(sc,st,base,base)
+ cm=sc.cleanups.len; _pending_index(sc,base)
+ esc=safety_expr.safety_expr(sc,idx,st,DEST_READ)
+ sc.cleanups.len=cm; sc.idx_own.len=m; esc
+
+pkg receiver_dest(sc *SCtx,id uint) byte:
+ if sc.sum.is_owning_expr(sc.sm,id) && sc.dl.pend_seen.has(id): DEST_MOVE else: DEST_READ
 
 // These standard constructors own a reference or lock even though their
 // implementations use trust or a method call. A lock's parent must stay named.
@@ -174,44 +230,53 @@ plan_part(sc *SCtx, pe uint) uses alloc mem:
  if _fresh_base(sc, base, storage):
   note_temp(sc, base, sc.in_trust, false, true)
 
-_length_tail(sc *SCtx, s,n uint) uses alloc mem io:
+_projection_tail(sc *SCtx, s,n uint, warn bool) uses alloc mem io:
  if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
  ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
- if st.kind==SK_EXPR: _length_source(sc,st.a)
- elif st.kind==SK_IF: _length_if(sc,st.a)
- elif st.kind==SK_MATCH: _length_match(sc,st.b,st.c)
+ if st.kind==SK_EXPR: _projection_source(sc,st.a,warn)
+ elif st.kind==SK_IF: _projection_if(sc,st.a,warn)
+ elif st.kind==SK_MATCH: _projection_match(sc,st.b,st.c,warn)
 
-_length_if(sc *SCtx, id uint) uses alloc mem io:
+_projection_if(sc *SCtx, id uint, warn bool) uses alloc mem io:
  ctx=sc.sm.ctx; d=ctx.ifs[id]
- _length_tail(sc,d.th_s,d.th_n)
- for i..d.el_n { e=ctx.elifs[d.el_s+i]; _length_tail(sc,e.b_s,e.b_n) }
- _length_tail(sc,d.eb_s,d.eb_n)
+ _projection_tail(sc,d.th_s,d.th_n,warn)
+ for i..d.el_n { e=ctx.elifs[d.el_s+i]; _projection_tail(sc,e.b_s,e.b_n,warn) }
+ _projection_tail(sc,d.eb_s,d.eb_n,warn)
 
-_length_match(sc *SCtx, s,n uint) uses alloc mem io:
- for i..n { a=sc.sm.ctx.arms[s+i]; _length_tail(sc,a.b_s,a.b_n) }
+_projection_match(sc *SCtx, s,n uint, warn bool) uses alloc mem io:
+ for i..n { a=sc.sm.ctx.arms[s+i]; _projection_tail(sc,a.b_s,a.b_n,warn) }
 
-// Discard only the selected fresh producer. Named owners stay in their scopes.
-_length_source(sc *SCtx, id uint) uses alloc mem io:
+pkg warn_branches(sc *SCtx,id uint) bool uses alloc mem io:
+ ex=sc.sm.ctx.exprs[id]
+ if ex.kind==EK_IF { _projection_if(sc,ex.a,true); return true }
+ if ex.kind==EK_MATCH { _projection_match(sc,ex.b,ex.c,true); return true }
+ false
+
+// Inspect only result tails. Named owners stay in their scopes and planned
+// producers retain the same cleanup when a later field requests diagnostics.
+_projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
  sm=sc.sm
  if !sc.sum.is_owning_expr(sm,id): return
  ex=sm.ctx.exprs[id]
- if ex.kind==EK_IF: _length_if(sc,ex.a)
- elif ex.kind==EK_MATCH: _length_match(sc,ex.b,ex.c)
+ if ex.kind==EK_IF: _projection_if(sc,ex.a,warn)
+ elif ex.kind==EK_MATCH: _projection_match(sc,ex.b,ex.c,warn)
+ elif warn: safety_borrow.warn_projection(sc,id)
  elif ex.kind==EK_IDENT && sm.einfo[id].rk==RK_LOCAL: note_no_skip(sc,id)
  elif _fresh_base(sc,id,false,true): note_temp(sc,id,sc.in_trust,true)
  else: safety_borrow.warn_projection(sc,id)
 
-plan_projection(sc *SCtx, id, base uint, dest byte) uses alloc mem io:
+plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
  sm = sc.sm
  if dest != DEST_PLACE && sc.dl.fid != NO && sm.einfo[id].rk == RK_ARRAY_LEN:
-  _length_source(sc,sm.einfo[id].r2)
-  return
+  _projection_source(sc,sm.einfo[id].r2,false)
+  return false
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
   index = sm.ctx.exprs[id].kind == EK_INDEX
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[base].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && _fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return }
+  if copy && _fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return true }
  if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_borrow.warn_projection(sc, base)
+ false
 
 // Receiver identity must survive dispatch, and the result must outlive it independently.
 // A static literal stored into the receiver survives all argument cleanup.
@@ -220,6 +285,8 @@ _stores_static(sc *SCtx, fid, id uint) bool:
  if rows.n==0: return true
  if rows.n!=1: return false
  mask=sc.sum.stores.rows[rows.start]; call=sm.ctx.exprs[id]
+ // The only reference in an erased call is its private environment.
+ if mask==1 && sm.fns[fid].erased_helper && owned.is_invoke(sm,fid): return true
  for i..call.ival:
   arg=sm.ctx.cargs[call.d+i].val
   if sm.einfo[arg].ty!=T_STR || sm.ctx.exprs[arg].kind!=EK_STR: continue
@@ -227,19 +294,26 @@ _stores_static(sc *SCtx, fid, id uint) bool:
   if pi<63: mask&=~(1<<(pi+1))
  mask==0
 
-plan_receiver(sc *SCtx, fid, recv, id uint) bool uses alloc mem:
- sm = sc.sm
- if sc.dl.fid == NO || !sc.sum.is_owning_expr(sm, recv): return false
- f = sm.fns[fid]
- if !fstr.independent_result(sm, f.ret, f.fallible): return false
- if sc.sum.closes_slot(fid, 0) || sc.sum.stores_to_global(fid, 0) || !_stores_static(sc, fid, id): return false
- if sm.ctx.exprs[recv].kind == EK_FSTR && sm.einfo[recv].r3 != 0:
-  if sm.einfo[recv].r3 == 1: sm.einfo[recv].r3 = 2
-  return true
- storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
- if !_fresh_base(sc, recv, storage): return false
- note_temp(sc, recv, sc.in_trust, false)
- true
+// An invocation borrows an existing place. For a field of a fresh
+// record or array, retain the complete owner until dispatch finishes.
+plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
+ sm=sc.sm
+ if sc.dl.fid==NO || !sc.sum.is_owning_expr(sm,recv): return NO
+ f=sm.fns[fid]
+ if !fstr.independent_result(sm,f.ret,f.fallible): return NO
+ if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0) || !_stores_static(sc,fid,id): return NO
+ if sm.ctx.exprs[recv].kind==EK_FSTR && sm.einfo[recv].r3!=0:
+  if sm.einfo[recv].r3==1: sm.einfo[recv].r3=2
+  return recv
+ base=recv
+ if owned.is_invoke(sm,fid):
+  while sm.ctx.exprs[base].kind in EK_FIELD,EK_INDEX:
+   base=sm.ctx.exprs[base].a
+   if !sc.sum.is_owning_expr(sm,base): return NO
+ storage=safety_field.scalar_storage(sm,sm.einfo[base].ty)
+ if !computed_owner(sm,base) && !_fresh_base(sc,base,storage): return NO
+ note_temp(sc,base,sc.in_trust,false)
+ base
 
 // A const pointer may borrow the fresh record or one scalar field through dispatch.
 plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:

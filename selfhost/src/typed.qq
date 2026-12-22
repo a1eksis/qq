@@ -1,0 +1,40 @@
+/// Constructors for expressions and statements emitted after checking.
+import ast.*; import tys.*
+
+pkg stmt(sm *Sema, st Stmt, info StmtInfo) uint uses alloc:
+ id=sm.ctx.stmts.len
+ sm.ctx.stmts.push(st); sm.sinfo.push(info)
+ id
+
+pkg expr_stmt(sm *Sema, id uint) uint uses alloc:
+ stmt(sm,Stmt{kind=SK_EXPR a=id},StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+
+pkg local(sm *Sema, lid, ty uint, name str) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_IDENT s=name},ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
+
+pkg integer(sm *Sema, v, ty uint) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_INT ival=v},ExprInfo{ty=ty iface_impl=NO})
+
+pkg boolean(sm *Sema, v bool) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_BOOL flag=v},ExprInfo{ty=T_BOOL iface_impl=NO})
+
+pkg cast(sm *Sema, inner, to uint) uint uses alloc:
+ if sm.einfo[inner].ty==to: return inner
+ sm.add_typed_expr(Expr{kind=EK_CAST a=NO b=inner},ExprInfo{ty=to iface_impl=NO})
+
+pkg binary(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
+ sm.add_typed_expr(Expr{kind=EK_BINARY a=op b=lhs c=rhs},ExprInfo{ty=ty iface_impl=NO})
+
+pkg call(sm *Sema, callee, first, ty uint, child uint=NO) uint uses alloc:
+ n=sm.ctx.cargs.len-first
+ sm.add_typed_expr(Expr{kind=EK_CALL a=callee d=first ival=n},ExprInfo{ty=ty r2=child iface_impl=NO ord_n=n})
+
+pkg builtin(sm *Sema, op uint, name str, args const []uint, ty uint=T_VOID, child uint=NO) uint uses alloc:
+ cal=sm.add_typed_expr(Expr{kind=EK_IDENT s=name},ExprInfo{ty=T_U64 rk=RK_BUILTIN r1=op r2=child iface_impl=NO})
+ first=sm.ctx.cargs.len
+ for value in args: sm.ctx.cargs.push(CallArg{val=value})
+ call(sm,cal,first,ty,child)
+
+pkg drop(sm *Sema, ptr, child uint) uint uses alloc:
+ id=builtin(sm,BI_DROP_VAL,"drop_val",[ptr],child=child)
+ expr_stmt(sm,id)

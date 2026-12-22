@@ -27,7 +27,7 @@ pub(super) fn is_escape_ty(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) ->
     match *types.get(ty) {
         Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. } => true,
         Ty::Opt(i) | Ty::Array { inner: i, .. } => is_escape_ty(types, i, seen),
-        Ty::Struct(sid) => types.structs[sid.0 as usize].fields.iter().any(|f| is_escape_ty(types, f.ty, seen)),
+        Ty::Struct(sid) => types.erased_signature(ty).is_none() && types.structs[sid.0 as usize].fields.iter().any(|f| is_escape_ty(types, f.ty, seen)),
         Ty::Enum(eid) => types.enums[eid.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| is_escape_ty(types, *ft, seen))),
         _ => false,
     }
@@ -485,7 +485,7 @@ impl Checker<'_> {
     pub(super) fn check_freestanding(&mut self) {
         if !self.freestanding { return; }
         for f in &self.fns {
-            if self.drops.helpers.contains_key(&f.id) { continue; }
+            if self.drops.helpers.contains_key(&f.id) || self.erased.generated.contains(&f.id) { continue; }
             let eff = if f.is_test { f.inferred_effects } else { f.effective_effects() };
             let bad = Effects(eff.0 & FS_FORBID.0);
             if !bad.is_empty() {

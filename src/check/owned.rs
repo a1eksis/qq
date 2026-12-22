@@ -38,11 +38,11 @@ impl Owned {
 
 impl Checker<'_> {
     pub(super) fn is_owned_closure(&self, ty: TyId) -> bool {
-        matches!(*self.types.get(ty), Ty::Struct(s) if self.types.owned_invoke(s).is_some())
+        matches!(*self.types.get(ty), Ty::Struct(s) if self.types.owned_invoke(s).is_some() || self.types.erased_signature(ty).is_some())
     }
 
     pub(super) fn diagnostic_type(&self, ty: TyId) -> String {
-        if self.is_owned_closure(ty) { "owned closure".into() } else { self.types.display(ty) }
+        if self.is_owned_closure(ty) && self.types.erased_signature(ty).is_none() { "owned closure".into() } else { self.types.display(ty) }
     }
 
     pub(super) fn is_owned_invoke(&self, fid: FnId) -> bool {
@@ -76,10 +76,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_owned_lambda(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId,
-                                    params: &[LambdaParam], body: &[StmtId]) -> TyId {
+                                    params: &[LambdaParam], body: &[StmtId], expected: Option<TyId>) -> TyId {
         let span = arena.get_expr(id).1;
-        // The generated method has its own receiver and no contextual signature.
-        let Some(ptys) = self.lambda_param_types(arena, ctx, params, &[]) else { return self.types.error };
+        let hint = expected.and_then(|t| self.types.erased_signature(t).or_else(|| ctx.in_probe.then_some(t)));
+        let hints = match hint.map(|t| self.types.get(t)) {
+            Some(Ty::Closure { params, .. }) => params.clone(),
+            _ => Vec::new(),
+        };
+        let Some(ptys) = self.lambda_param_types(arena, ctx, params, &hints) else { return self.types.error };
         let mut names = FxSet::default();
         for (p, &ty) in params.iter().zip(&ptys) {
             if p.name == "self" {
@@ -145,6 +149,7 @@ impl Checker<'_> {
 
     pub(super) fn owned_call(&mut self, ctx: &mut FnCtx, ty: TyId, site: &CallSite<'_>) -> Option<TyId> {
         let Ty::Struct(sid) = *self.types.get(ty) else { return None };
+        self.prepare_erased();
         let fid = self.types.owned_invoke(sid)?;
         self.non_generic(ctx, site);
         if ctx.report { self.owned.calls.push((site.id, site.callee, fid)); }
@@ -186,5 +191,6 @@ impl Checker<'_> {
             self.expr_res.insert(field, res.clone());
             self.expr_res.insert(id, res);
         }
+        self.materialize_erased(arena);
     }
 }

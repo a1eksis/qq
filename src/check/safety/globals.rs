@@ -69,7 +69,6 @@ impl GlobWalk<'_, '_> {
                 Stmt::DeclVar { name, value, .. } => {
                     let g = value.map_or(0, |e| self.expr(e));
                     self.add_loc(name, g);
-                    if let Some(&ty) = self.ck.stmt_var_ty.get(&sid) { self.note_drop_ty(ty); }
                     0
                 }
                 Stmt::UseBind { name, value, .. } => {
@@ -136,12 +135,6 @@ impl GlobWalk<'_, '_> {
             Pattern::Variant { binds, .. } => for b in binds { self.add_loc(b, g); },
             Pattern::Or(ps) => for sub in ps { self.bind_pat(sub, g); },
             _ => {}
-        }
-    }
-
-    fn note_drop_ty(&mut self, ty: TyId) {
-        if ty != NO_TY && self.sum.is_owning_ty(&self.ck.types, ty) && let Some(cf) = self.ck.known_close_fn(ty) {
-            self.mut_g |= self.gs.fn_mut_mask(cf);
         }
     }
 
@@ -317,6 +310,11 @@ impl Checker<'_> {
         }
         taken.sort_by_key(|f| f.0); taken.dedup();
         closures.sort_by_key(|f| f.0); closures.dedup();
+        // Include only actual cleanup sites. Returning an owner transfers it.
+        let mut drops = FxMap::<FnId, Vec<FnId>>::default();
+        for o in &self.drops.implicit.owners {
+            if let Some(method) = o.method { drops.entry(o.caller).or_default().push(method); }
+        }
         let mut conv = false;
         for _ in 0..32 {
             self.refresh_indirect_globals(&mut gs, &taken, &closures);
@@ -328,6 +326,7 @@ impl Checker<'_> {
                 } else {
                     let pslot = self.fns[fi].params.iter().enumerate().map(|(pi, (pn, _, _))| (pn.clone(), pi + 1)).collect();
                     let mut w = GlobWalk { ck: self, arena, sum, gs: &gs, loc: FxMap::default(), param_slot: pslot, esc_ret: esc_ret[fi], mut_g: 0, ret_g: 0, out_slots: 0, out_globs: 0 };
+                    if let Some(closes) = drops.get(fid) { for &cf in closes { w.mut_g |= gs.fn_mut_mask(cf); } }
                     let _ = w.stmts(body, true);
                     (w.mut_g, if esc_ret[fi] { w.ret_g } else { 0 }, (w.out_slots, w.out_globs))
                 };
@@ -388,7 +387,8 @@ impl Checker<'_> {
                     mm |= gs.fn_mut[fid.0 as usize]; rm |= gs.fn_ret[fid.0 as usize]; any = true;
                 }
             }
-            if !any && match t { Ty::Closure { effects, .. } => effects.0 & (Effects::STATE.0 | Effects::MEM.0) != 0, _ => true } {
+            let effects = match t { Ty::Closure { effects, .. } => *effects, _ => self.erased.private_targets.get(&ty).copied().unwrap_or(Effects::ALL) };
+            if !any && effects.0 & (Effects::STATE.0 | Effects::MEM.0) != 0 {
                 mm = GLOB_ANY_BIT;
                 if is_escape_ty(&self.types, *ret, &mut Vec::new()) { rm = GLOB_ANY_BIT; }
             }

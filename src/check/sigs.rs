@@ -273,7 +273,7 @@ impl Checked {
                 let ms: Vec<_> = ii.methods.iter().map(|im| {
                     let ps = fmt_names(im.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
                     let mut s = if im.ret == self.types.void { format!("{}({})", im.name, ps) }
-                        else { format!("{}({}) {}", im.name, ps, self.types.display(im.ret)) };
+                        else { format!("{}({}) {}", im.name, ps, grouped_result(self.types.display(im.ret))) };
                     if !im.effects.is_empty() { s.push_str(&format!(" uses {}", im.effects.format())); }
                     s
                 }).collect();
@@ -284,7 +284,7 @@ impl Checked {
                 let ps = fmt_names(ex.params.iter().map(|(n, t)| named(n, self.types.display(*t))), false, true);
                 let mut line = if ex.link_name != ex.name { format!("extern \"{}\" {name}({})", ex.link_name, ps) }
                     else { format!("extern {name}({})", ps) };
-                if ex.ret != self.types.void { line.push_str(&format!(" {}", self.types.display(ex.ret))); }
+                if ex.ret != self.types.void { line.push_str(&format!(" {}", grouped_result(self.types.display(ex.ret)))); }
                 if !ex.effects.is_empty() { line.push_str(&format!(" uses {}", ex.effects.format())); }
                 append_contracts(&mut line, &self.program.arena, &ex.reqs, &ex.ens, sm);
                 Some(line)
@@ -299,7 +299,7 @@ impl Checked {
             ..named(n, self.types.display(*t))
         }), false, true);
         let mut line = format!("{}({})", f.display_name(&self.types), ps);
-        if f.ret != self.types.void { line.push(' '); line.push_str(&self.result_label(f.ret)); }
+        if f.ret != self.types.void { line.push(' '); line.push_str(&grouped_result(self.result_label(f.ret))); }
         if !f.errs.is_empty() {
             let tags: Vec<&str> = f.errs.iter().map(String::as_str).collect();
             line.push('!'); line.push_str(&tags.join("|"));
@@ -381,6 +381,9 @@ fn decl_span(d: &Decl) -> Span {
     }
 }
 
+fn grouped_result(label: String) -> String {
+    if label.contains("OwnedFn(") { format!("({label})") } else { label }
+}
 fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bool) -> String {
     let mut head = String::new();
     if let Some(r) = &fd.recv {
@@ -395,7 +398,7 @@ fn fmt_generic_fn(fd: &FnDecl, arena: &Arena, sm: Option<&SourceMap>, layout: bo
         ..named(&p.name, fmt_type_expr(arena, &p.ty))
     }), layout, true);
     let mut line = format!("{head}({ps})");
-    if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&fmt_type_expr(arena, ret)); }
+    if let Some(ret) = &fd.ret { line.push(' '); line.push_str(&grouped_result(fmt_type_expr(arena, ret))); }
     if let Some(es) = &fd.err_set {
         line.push('!'); line.push_str(&es.add.join("|"));
         for s in &es.sub { line.push('-'); line.push_str(s); }
@@ -433,9 +436,10 @@ pub(super) fn fmt_type_expr(arena: &Arena, te: &TypeExpr) -> String {
             let ps = params.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
             ret.as_ref().map_or_else(|| format!("fn({ps})"), |r| format!("fn({ps}) {}", fmt_type_expr(arena, r)))
         }
-        TypeExpr::Closure { params, ret, effects } => {
+        TypeExpr::Closure { params, ret, effects, owned } => {
             let ps = params.iter().map(|t| fmt_type_expr(arena, t)).collect::<Vec<_>>().join(", ");
-            let mut s = ret.as_ref().map_or_else(|| format!("Fn({ps})"), |r| format!("Fn({ps}) {}", fmt_type_expr(arena, r)));
+            let kind = if *owned { "OwnedFn" } else { "Fn" };
+            let mut s = ret.as_ref().map_or_else(|| format!("{kind}({ps})"), |r| format!("{kind}({ps}) {}", fmt_type_expr(arena, r)));
             if !effects.is_empty() { s.push_str(" uses "); s.push_str(&effects.join(" ")); }
             s
         }

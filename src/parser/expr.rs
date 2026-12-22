@@ -440,6 +440,7 @@ impl Parser<'_> {
         let mut i = 2;
         while matches!(self.peek(i).kind, TokKind::Ident(_)) {
             i += 1;
+            if self.peek(i).kind == TokKind::Pipe { return self.peek(i + 1).kind == TokKind::LBrace; }
             if self.peek(i).kind == TokKind::Comma { i += 1; continue; } // grouped names
             if self.peek(i).kind == TokKind::Colon { i += 1; }
             if !matches!(self.peek(i).kind, TokKind::Ident(_)) { return false; }

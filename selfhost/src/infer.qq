@@ -4,6 +4,19 @@ import ast.*; import chk.*; import tys.*
 _unify_tp(sm *Sema, te_id, at, tp_s, tp_n uint, out *Vec<uint>):
  if at == NO || at == T_ERR: return
  te = sm.ctx.tys[te_id]; ty = sm.tys[at]
+ if te.kind == TE_CLOSURE && te.flag:
+  sig = erased.signature(sm, at)
+  if sig==NO:
+   if ty.kind!=K_STRUCT: return
+   fid=owned.invoke(sm,ty.a)
+   if fid==NO: return
+   f=sm.fns[fid]
+   for i..te.b:
+    if i>=f.par_n: break
+    _unify_tp(sm,sm.ctx.ids[te.a+i],sm.fparams[f.par_s+i].ty,tp_s,tp_n,out)
+   if te.c!=NO && f.ret!=T_VOID: _unify_tp(sm,te.c,f.ret,tp_s,tp_n,out)
+   return
+  ty=sm.tys[sig]
  if te.kind == TE_NAMED:
   for i..tp_n { if sm.ctx.strs[tp_s + i] == te.s && out[i] == NO { out[i] = at } }
  elif te.kind == TE_PTR && ty.kind == K_PTR: _unify_tp(sm, te.a, ty.a, tp_s, tp_n, out)
@@ -62,7 +75,10 @@ _resolve_fnptr_hint(fc *FnCtx, te_id, tp_s, tp_n uint, targs *Vec<uint>, fi, ln,
  for i..te.b: ps.push(_try_subst_hint(fc, sm.ctx.ids[te.a + i], tp_s, tp_n, targs, fi, ln, col))
  p_s = sm.push_tids(&ps); p_n = ps.len; ps.close()
  rt = if te.c == NO: T_VOID else: _try_subst_hint(fc, te.c, tp_s, tp_n, targs, fi, ln, col)
- if te.kind == TE_CLOSURE: sm.mk_closure(p_s, p_n, rt, closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, false)) else: sm.mk_fnptr(p_s, p_n, rt)
+ if te.kind == TE_FNPTR: return sm.mk_fnptr(p_s, p_n, rt)
+ ef = closure.parse_eff_str(te.s, sm.ctx, fi, ln, col, false)
+ // A probe only needs parameter hints. Its result type may still be unknown.
+ sm.mk_closure(p_s, p_n, rt, ef)
 
 _param(ctx *Ctx,fd *FnDecl,ca CallArg,i uint,variant bool) uint:
  start=fd.par_s
@@ -190,7 +206,7 @@ _pending(fc *FnCtx, ex *Expr) uint:
    ca=fc.sm.ctx.cargs[ex.d+i]
    if ca.is_def: break
    a=ca.val
-   if fc.sm.ctx.exprs[a].kind!=EK_LAMBDA || fc.sm.ctx.exprs[a].flag: _=cexpr.check_expr(fc,a,NO)
+   if !_defer_lambda(fc.sm.ctx,a): _=cexpr.check_expr(fc,a,NO)
    elif fid=fc.sm.lam_map.get(a): fc.record_caller(fid)
  value_error(fc,ex.a)
 
@@ -270,6 +286,25 @@ _slot_default(sm *Sema,ex *Expr,fd *FnDecl,mi,slot,narg uint) uint uses alloc me
   if ty!=NO: return ty
  T_U64
 
+_defer_lambda(ctx const *Ctx,id uint) bool:
+ e=&ctx.exprs[id]
+ if e.kind!=EK_LAMBDA: return false
+ if !e.flag: return true
+ for i..e.b: if ctx.lam_params[e.a+i].ty==NO: return true
+ false
+
+// A concrete closure's result can bind a type parameter even when the
+// enclosing call returns void. Retry once the move method has settled.
+_pending_owned(fc *FnCtx,pt,at uint) bool uses alloc:
+ sm=fc.sm
+ if pt==NO || !owned.is_closure(sm,at): return false
+ te=sm.ctx.tys[pt]
+ if te.kind!=TE_CLOSURE || !te.flag || te.c==NO: return false
+ fid=owned.invoke(sm,sm.tys[at].a)
+ if !defer_callback(fc,fid): return false
+ if fc.fn_id!=NO: call_graph.record_edge(fc,fc.fn_id,fid,false,false,true)
+ true
+
 _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?Vec<uint> uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; ts = fd.tp_s; tn = fd.tp_n; variant=mi==NO
  narg=ctx.explicit_args(ex)
@@ -283,7 +318,7 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
   if lit_pass && !delayed: break
   for i..narg:
    ca=ctx.cargs[ex.d+i]; k=ctx.exprs[ca.val].kind
-   if k==EK_LAMBDA && !ctx.exprs[ca.val].flag { has_lam=true; continue }
+   if k==EK_LAMBDA && _defer_lambda(ctx,ca.val) { has_lam=true; continue }
    lit=k in EK_INT,EK_FLOAT,EK_NONE
    if lit && !lit_pass { delayed=true; continue }
    rk=if context && (k in EK_IDENT,EK_FIELD,EK_UNARY,EK_BINARY): numeric.rank(fc,ca.val) else: numeric.FIXED
@@ -297,17 +332,18 @@ _infer_targs(fc *FnCtx,ex *Expr,fd *FnDecl,exp,mi uint,literal_hint bool=true) ?
    if lit_pass && !lit && !hintable: continue
    pt=_param(ctx,fd,ca,i,variant)
    if pt==NO: continue
+   if !lit_pass && _pending_owned(fc,pt,at) { pending=true; continue }
    if context && (lit || hintable) && _infer_hint(sm,fd,pt,at,exp,&targs,lit_pass): delayed=true
    elif lit==lit_pass: _unify_tp(sm,pt,at,ts,tn,&targs)
  if fd.ret != NO && exp != NO: _unify_tp(sm, fd.ret, exp, ts, tn, &targs)
  if has_lam && !pending:
   for i..narg:
    ca = ctx.cargs[ex.d + i]
-   if ctx.exprs[ca.val].kind != EK_LAMBDA || ctx.exprs[ca.val].flag: continue
+   if !_defer_lambda(ctx,ca.val): continue
    pt=_param(ctx,fd,ca,i,variant)
    hint=if pt!=NO: _resolve_fnptr_hint(fc,pt,ts,tn,&targs,ex.file,ex.line,ex.col) else: NO
    at=cexpr.check_expr(fc,ca.val,hint)
-   if at==T_VOID { pending=true; continue }
+   if at==T_VOID || _pending_owned(fc,pt,at) { pending=true; continue }
    if pt!=NO: _unify_tp(sm,pt,at,ts,tn,&targs)
  fc.report = sr; fc.in_probe = sp; fc.eff = se; fc.raised.len = srl
  if fc.fn_id != NO && fc.fn_id < fc.eff_head.len: fc.eff_head[fc.fn_id] = seh

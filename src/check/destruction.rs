@@ -119,6 +119,7 @@ impl Checker<'_> {
     }
 
     fn resolve_cleanup(&mut self, arena: Option<&Arena>, ty: TyId, site: Option<Span>) -> Cleanup {
+        self.prepare_erased();
         let resolved = |known| site.is_none() || known != Cleanup::Needed;
         if let Some(&known) = self.drops.by_type.get(&ty) && resolved(known) { return known; }
         // Postorder traversal. A provisional Trivial entry breaks invalid cycles.
@@ -210,46 +211,6 @@ impl Checker<'_> {
             current = pending.pop();
         }
         None
-    }
-
-    // A method borrows its receiver until dispatch returns. Limit implicit cleanup
-    // to independent results, known constructors, and non-escaping callees.
-    pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId, call: ExprId) -> bool {
-        if sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return false; }
-        let f = &self.fns[func.0 as usize];
-        if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
-            || !self.receiver_stores_static(arena, sum, func, call)
-            || !self.fresh_base_with(arena, recv, self.scalar_storage(recv), sum) {
-            return false;
-        }
-        if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {
-            if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; return true; }
-            if *mode != FStrMode::Owned { return true; }
-        }
-        self.drop_temp(arena, sc, recv, sc.in_trust, super::implicit::Temp::Pending);
-        true
-    }
-
-    // plan_receiver excludes escaping results and stores through arguments.
-    // Keep &f"..." in the caller only for read-only, non-transferring calls.
-    pub(super) fn check_receiver_args(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId, args: &[CallArg]) {
-        let Some(&ExprRes::MethodCall { func, .. }) = self.expr_res.get(&id) else { return };
-        let mut borrowed = false;
-        let mut reject = false;
-        for (i, arg) in args.iter().enumerate() {
-            if let Some(src) = super::implicit::borrowed_format(arena, arg.value) {
-                borrowed = true;
-                let slot = 1 + self.call_arg_order.get(&id).and_then(|o| o.get(i)).copied().unwrap_or(i);
-                reject |= sum.closes_slot(func, slot) || sum.mutates_slot(func, slot) || sum.stores_to_global(func, slot);
-                if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&src) {
-                    if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; }
-                    else if *mode == FStrMode::Owned { self.drop_temp(arena, sc, src, sc.in_trust, super::implicit::Temp::Pending); }
-                }
-            } else { reject |= sum.is_owning_expr(&self.types, &self.expr_ty, arg.value); }
-        }
-        if borrowed && reject {
-            self.emit_e123(sc, id, arena.get_expr(id).1, "bind the formatted buffer before borrowing it as an argument".into());
-        }
     }
 
     // Only a mixed replacement needs a runtime flag. Keep its identity stable

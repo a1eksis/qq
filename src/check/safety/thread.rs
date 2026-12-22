@@ -130,7 +130,7 @@ impl Checker<'_> {
         tys.sort_by_key(|(k, _)| *k);
         let error = if let Some(&(_, bad)) = tys.iter().find(|&&(_, t)| !is_send_ty(&self.types, mm, t, &mut Vec::new())) {
             if let Ty::Struct(sid) = *self.types.get(bad)
-                && self.types.owned_invoke(sid).is_some()
+                && self.types.owned_invoke(sid).is_some() && self.types.erased_signature(bad).is_none()
                 && let Some(field) = self.types.structs[sid.0 as usize].fields.iter()
                     .find(|f| !is_send_ty(&self.types, mm, f.ty, &mut Vec::new()))
             {

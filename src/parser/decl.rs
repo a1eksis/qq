@@ -469,4 +469,17 @@ impl Parser<'_> {
         self.expect(&TokKind::RParen, "`)`");
         out
     }
+
+    pub(super) fn parse_fn_ptr_type(&mut self, named: bool) -> TypeExpr {
+        let token = self.bump();
+        self.expect(&TokKind::LParen, "`(`");
+        let saved_td = self.tdepth(); self.set_tdepth(0);
+        let params = self.parse_csv(&TokKind::RParen, |p| Some(p.parse_type()));
+        self.set_tdepth(saved_td);
+        self.expect(&TokKind::RParen, "`)`");
+        let ret = self.parse_opt_ret(named).map(Box::new);
+        let TokKind::Ident(kind) = token.kind else { return TypeExpr::FnPtr { params, ret } };
+        let effects = if self.pending_gt || self.pending_eq() { Vec::new() } else { self.parse_effects(true, named) };
+        TypeExpr::Closure { owned: kind == "OwnedFn", params, ret, effects }
+    }
 }

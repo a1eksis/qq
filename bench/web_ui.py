@@ -39,7 +39,7 @@ finish()!overflow: fail overflow
 def check_input(qq: Path, release: bool) -> None:
     source = """import std/web
 show(s str) uses io: web.log(s)
-raw(p const *byte,n word) uses io: print_u(n as uint)
+raw(s str) uses io: print_u(s.len as uint)
 main() uses io:
  assert(946684800000 <= sys_unix_ms() < 4102444800000)
  e=web.node(web.body(),"input","q")
@@ -77,6 +77,26 @@ for (const [t, result] of [[-2, -1n], [0, 0n], [1700000000123, 1700000000123n], 
             subprocess.run(["node", "--input-type=module"], input=js, text=True, check=True, timeout=30)
 
 
+def check_input_lifetime(qq: Path) -> None:
+    source = """import std/web
+mut held str
+remember(s str) uses state: held=s
+read_held() byte uses mem state:
+ if held.len == 0: return 0
+ held[0]
+main() uses io state:
+ e=web.node(web.body(),\"input\",\"q\")
+ web.on_input(e,remember)
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / "input_lifetime.qq"
+        app.write_text(source, encoding="utf-8")
+        p = subprocess.run([qq, "check", app], cwd=ROOT,
+                           env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+                           capture_output=True, text=True, timeout=30)
+        assert p.returncode != 0 and "E122" in p.stderr, p.stderr
+
+
 def check_boot(qq: Path) -> None:
     # The browser entry point starts once, even if WebGPU is present but unavailable.
     for app, gpu, marker in (("web_counter", False, "WEB_COUNTER_OK"), ("web_ui", True, "WEB_UI_OK crc1=")):
@@ -103,6 +123,7 @@ import {readFileSync} from "node:fs";
 const wasm = readFileSync("app.wasm");
 const fetch = async () => ({arrayBuffer: async () => wasm});
 let probes = 0;
+const OffscreenCanvas = class { transferToImageBitmap() {} };
 const navigator = {gpu: {requestAdapter() { probes++; return Promise.resolve(null) }}};
 const ids = new Map();
 function element() {
@@ -152,15 +173,24 @@ def check(qq: Path, release: bool, gpu: bool) -> None:
     p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert p.returncode == 0 and "WEB_UI_OK" in p.stdout, (p.stdout, p.stderr)
     trace, = [json.loads(line[10:]) for line in p.stderr.splitlines() if line.startswith("WEB_TRACE ")]
-    canvas, = trace
-    draws = canvas["draws"]
-    assert canvas["id"] == "ui" and len(draws) == 4 + len(events)
     if gpu:
-        assert canvas["backend"] == "webgpu" and canvas["pipelines"] == 1 and canvas["submits"] == len(draws)
+        source, canvas = trace
+        draws = source["draws"]
+        copies = canvas["draws"]
+        assert source["id"] == "" and source["backend"] == "webgpu"
+        assert source["pipelines"] == 1 and source["submits"] == len(draws)
+        assert source["bitmapsCreated"] == source["bitmapsClosed"] == len(draws)
+        assert len(copies) == len(draws)
+        assert all(copy["op"] == "gpu_blit" and copy["w"] == 320 and copy["h"] == 240
+                   and copy["crc"] == draw["crc"] and copy["instances"] == draw["instances"]
+                   for copy, draw in zip(copies, draws))
         assert all(d["op"] == "gpu_draw" and d["verts"] == 4 and d["bytes"] == 64 * d["instances"] for d in draws)
         assert draws[3]["instances"] == draws[0]["instances"] + 1
     else:
+        canvas, = trace
+        draws = canvas["draws"]
         assert all(d["op"] == "blit" and d["len"] == 320 * 240 * 4 for d in draws)
+    assert canvas["id"] == "ui" and len(draws) == 4 + len(events)
     # WebGPU hashes the submitted rectangles. Canvas2D hashes pixels.
     crc = [d["crc"] for d in draws]
     assert crc[0] == crc[1] != crc[3]
@@ -182,6 +212,7 @@ if __name__ == "__main__":
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     args = parser.parse_args()
     check_boot(args.qq.resolve())
+    check_input_lifetime(args.qq.resolve())
     for mode in (False, True):
         check_output(args.qq.resolve(), mode)
         check_input(args.qq.resolve(), mode)

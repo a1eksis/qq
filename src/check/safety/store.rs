@@ -174,8 +174,8 @@ impl Checker<'_> {
         if own.0.is_empty() && own.1.is_empty() { return; }
         let (targets, _) = self.indirect_store_targets(arena, target, sum, sc, st);
         for v in targets {
-            if Some(v) == dst || own.0.contains(&v) || own.1.contains(&v) { continue; }
-            st.add_owners(v, own);
+            if Some(v) == dst { continue; }
+            Self::add_owners_other(st, v, own, None);
         }
     }
 

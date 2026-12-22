@@ -300,7 +300,7 @@ impl Checker<'_> {
                         let own = self.expr_owners(arena, item, sum, sc, st);
                         self.check_live_borrow(sc, st, item, span, own.0.into_iter());
                     }
-                    self.drop_ignored(arena, sc, key, ft, span);
+                    self.drop_ignored(arena, sc, st, sum, key, ft, span);
                 }
                 continue;
             }

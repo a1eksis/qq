@@ -87,7 +87,17 @@ allows(sc *SCtx, st *State, id, i, j uint) bool:
 pkg target_first(sm *Sema, indirect uint) bool:
  indirect!=NO && (sm.ctx.exprs[indirect].kind in EK_INDEX,EK_CALL)
 
-pkg address(sc *SCtx,st *State,id,base uint) uses alloc:
+// The receiver address outlives all argument evaluations. An argument
+// may move the owner without borrowing it, including through an alias.
+pkg callback(sc *SCtx,st *State,id,recv uint) uses alloc:
+ sm=sc.sm; e=sm.ctx.exprs[id]
+ for i..e.ival:
+  arg=sm.ctx.cargs[e.d+i].val; k=sm.ctx.exprs[arg].kind
+  if k<=EK_NONE || (k==EK_IDENT && !sc.sum.is_move_expr(sm,arg)): continue
+  address(sc,st,recv,recv,id)
+  return
+
+pkg address(sc *SCtx,st *State,id,base uint,call uint=NO) uses alloc:
  // Copy roots into the reservation stack before checking any nested operand.
  o=sc.tmp_own; o.b.clear()
  sc.reserving=true
@@ -95,16 +105,17 @@ pkg address(sc *SCtx,st *State,id,base uint) uses alloc:
  sc.reserving=false
  if o.b.len==1:
   root,field=safety_index.index_slot(sc,st,base)
-  if root==o.b[0] { sc.idx_own.push(IndexRoot{root field}); return }
- for v in o.b: sc.idx_own.push(IndexRoot{v 0})
+  if root==o.b[0] { sc.idx_own.push(IndexRoot{root field call}); return }
+ for v in o.b: sc.idx_own.push(IndexRoot{v 0 call})
 
 pkg conflict(sc *SCtx,v,field,key,fi,ln,col uint) bool uses alloc mem io:
  for i in sc.idx_base..sc.idx_own.len:
   e=sc.idx_own[i]
   if e.root!=v || (e.field!=0 && field!=0 && e.field!=field): continue
   name=lname(sc,v)
-  msg=trust { pool.join3(&sc.sm.ctx.sp,"cannot mutate '",name,"' while its address is needed for indexing or assignment") }
-  emit_e132(sc,key,fi,ln,col,msg)
+  reason=if e.call==NO: "indexing or assignment" else: "a closure call"
+  msg=f"cannot mutate '{name}' while its address is needed for {reason}"
+  emit_e132(sc,if e.call==NO: key else: e.call,fi,ln,col,sc.sm.ctx.sp.take(&msg))
   return true
  false
 

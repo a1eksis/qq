@@ -83,21 +83,9 @@ pkg check_optional(sm *Sema, e Expr, lt, rt uint) uses alloc mem io:
    "optional equality requires the same comparable type or its exact payload, use '== none' or '!= none' for presence"
  err_code(sm.ctx, "E116", e.file, e.line, e.col, msg)
 
-_push_s(sm *Sema, st Stmt, si StmtInfo) uint uses alloc:
- id = sm.ctx.stmts.len; sm.ctx.stmts.push(st); sm.sinfo.push(si); id
-
-_e_loc(sm *Sema, lid, ty uint, nm str) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_IDENT s=nm}, ExprInfo{ty=ty rk=RK_LOCAL r1=lid iface_impl=NO})
-
-_e_int(sm *Sema, v, ty uint) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_INT ival=v}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
-
-_e_bin(sm *Sema, op, lhs, rhs, ty uint) uint uses alloc:
- sm.add_typed_expr(Expr{kind=EK_BINARY a=op b=lhs c=rhs}, ExprInfo{ty=ty rk=RK_NONE iface_impl=NO})
-
 _s_ret_bool(sm *Sema, v bool) uint uses alloc:
- be = sm.add_typed_expr(Expr{kind=EK_BOOL flag=v}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO})
- _push_s(sm, Stmt{kind=SK_RETURN a=be}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+ be = typed.boolean(sm,v)
+ typed.stmt(sm, Stmt{kind=SK_RETURN a=be}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
 
 _s_if(sm *Sema, cond, first uint, second uint=NO, bind str="", lid uint=NO, ty uint=T_VOID) uint uses alloc:
  bs = sm.ctx.ids.len
@@ -106,7 +94,7 @@ _s_if(sm *Sema, cond, first uint, second uint=NO, bind str="", lid uint=NO, ty u
  ifid = sm.ctx.ifs.len
  sm.ctx.ifs.push(IfData{=cond =bind has_bind=lid!=NO th_s=bs th_n=sm.ctx.ids.len-bs})
  sm.if_var.push(lid); sm.if_ty.push(ty)
- _push_s(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
+ typed.stmt(sm, Stmt{kind=SK_IF a=ifid}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO})
 
 _s_if_ret_false(sm *Sema, cond uint) uint uses alloc:
  no = _s_ret_bool(sm, false)
@@ -117,9 +105,9 @@ _neq_expr(sm *Sema, helpers *map.U64Map, a, b, ty uint) uint uses alloc mem:
   cfid = _ensure_helper(sm, helpers, ty)
   cal = sm.add_typed_expr(Expr{kind=EK_IDENT s=sm.fns[cfid].name}, ExprInfo{ty=T_BOOL rk=RK_FN r1=cfid iface_impl=NO})
   d = sm.ctx.cargs.len; sm.ctx.cargs.push(CallArg{val=a}); sm.ctx.cargs.push(CallArg{val=b})
-  cid = sm.add_typed_expr(Expr{kind=EK_CALL a=cal d=d ival=2}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO ord_s=0 ord_n=2})
+  cid = typed.call(sm,cal,d,T_BOOL)
   return sm.add_typed_expr(Expr{kind=EK_UNARY a=UO_NOT b=cid}, ExprInfo{ty=T_BOOL rk=RK_NONE iface_impl=NO})
- _e_bin(sm, BO_NE, a, b, T_BOOL)
+ typed.binary(sm, BO_NE, a, b, T_BOOL)
 
 _ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
  if fid = helpers.get(ty): return fid
@@ -140,14 +128,14 @@ _ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
  elif t.kind == K_OPT:
   // Ordinary call coercion supplies a present layer for a plain payload.
   sm.fns[fid].nlocals = 4
-  x = _e_loc(sm, 2, t.a, "x"); y = _e_loc(sm, 3, t.a, "y")
+  x = typed.local(sm, 2, t.a, "x"); y = typed.local(sm, 3, t.a, "y")
   neq = _neq_expr(sm, helpers, x, y, t.a)
   diff = _s_if_ret_false(sm, neq)
-  b = _e_loc(sm, 1, ty, "b"); yes = _s_ret_bool(sm, true)
+  b = typed.local(sm, 1, ty, "b"); yes = _s_ret_bool(sm, true)
   both = _s_if(sm, b, diff, yes, "y", 3, t.a)
-  a = _e_loc(sm, 0, ty, "a"); no = _s_ret_bool(sm, false)
+  a = typed.local(sm, 0, ty, "a"); no = _s_ret_bool(sm, false)
   body.push(_s_if(sm, a, both, no, "x", 2, t.a))
-  other = _e_loc(sm, 1, ty, "b")
+  other = typed.local(sm, 1, ty, "b")
   body.push(_s_if_ret_false(sm, other))
   body.push(_s_ret_bool(sm, true))
  elif t.kind == K_STRUCT:
@@ -155,7 +143,7 @@ _ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
   for fi..si.f_n:
    sf = sm.sfields[si.f_s + fi]
    if sm.ty_size(sf.ty) == 0: continue
-   la = _e_loc(sm, 0, ty, "a"); lb = _e_loc(sm, 1, ty, "b")
+   la = typed.local(sm, 0, ty, "a"); lb = typed.local(sm, 1, ty, "b")
    af = sm.add_typed_expr(Expr{kind=EK_FIELD a=la s=sf.name}, ExprInfo{ty=sf.ty rk=RK_FIELD r1=sid r2=fi r3=0 iface_impl=NO})
    bf = sm.add_typed_expr(Expr{kind=EK_FIELD a=lb s=sf.name}, ExprInfo{ty=sf.ty rk=RK_FIELD r1=sid r2=fi r3=0 iface_impl=NO})
    cond = _neq_expr(sm, helpers, af, bf, sf.ty)
@@ -167,21 +155,21 @@ _ensure_helper(sm *Sema, helpers *map.U64Map, ty uint) uint uses alloc mem:
    body.push(_s_ret_bool(sm, true))
   else:
    sm.fns[fid].nlocals = 3
-   ze = _e_int(sm, 0, T_U64)
-   body.push(_push_s(sm, Stmt{kind=SK_DECL a=NO b=ze s="i"}, StmtInfo{var_id=2 var2_id=NO var_ty=T_U64 extra=NO is_new=true}))
-   ie = _e_loc(sm, 2, T_U64, "i"); ne = _e_int(sm, n, T_U64)
-   wcond = _e_bin(sm, BO_LT, ie, ne, T_BOOL)
+   ze = typed.integer(sm, 0, T_U64)
+   body.push(typed.stmt(sm, Stmt{kind=SK_DECL a=NO b=ze s="i"}, StmtInfo{var_id=2 var2_id=NO var_ty=T_U64 extra=NO is_new=true}))
+   ie = typed.local(sm, 2, T_U64, "i"); ne = typed.integer(sm, n, T_U64)
+   wcond = typed.binary(sm, BO_LT, ie, ne, T_BOOL)
    use wb = vec.new<uint>()
-   la = _e_loc(sm, 0, ty, "a"); ia = _e_loc(sm, 2, T_U64, "i")
+   la = typed.local(sm, 0, ty, "a"); ia = typed.local(sm, 2, T_U64, "i")
    ea = sm.add_typed_expr(Expr{kind=EK_INDEX a=la b=ia flag=false}, ExprInfo{ty=inn rk=RK_NONE iface_impl=NO})
-   lb = _e_loc(sm, 1, ty, "b"); ib = _e_loc(sm, 2, T_U64, "i")
+   lb = typed.local(sm, 1, ty, "b"); ib = typed.local(sm, 2, T_U64, "i")
    eb = sm.add_typed_expr(Expr{kind=EK_INDEX a=lb b=ib flag=false}, ExprInfo{ty=inn rk=RK_NONE iface_impl=NO})
    econd = _neq_expr(sm, helpers, ea, eb, inn)
    wb.push(_s_if_ret_false(sm, econd))
-   inc_i = _e_loc(sm, 2, T_U64, "i")
-   wb.push(_push_s(sm, Stmt{kind=SK_INCDEC a=inc_i flag=true}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+   inc_i = typed.local(sm, 2, T_U64, "i")
+   wb.push(typed.stmt(sm, Stmt{kind=SK_INCDEC a=inc_i flag=true}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
    wbs = ast.push_ids(sm.ctx, &wb)
-   body.push(_push_s(sm, Stmt{kind=SK_WHILE a=wcond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
+   body.push(typed.stmt(sm, Stmt{kind=SK_WHILE a=wcond b=wbs c=wb.len}, StmtInfo{var_id=NO var2_id=NO var_ty=T_VOID extra=NO}))
    body.push(_s_ret_bool(sm, true))
  bds = ast.push_ids(sm.ctx, &body); sm.fns[fid].body_s = bds; sm.fns[fid].body_n = body.len
  fid

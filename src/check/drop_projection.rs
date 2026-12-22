@@ -11,9 +11,18 @@ fn projection_source(arena: &Arena, mut id: ExprId) -> ExprId {
 }
 
 impl Checker<'_> {
+    // These forms produce a by-value receiver. Taking the result moves
+    // selected locals, while ordinary projections keep borrowing named places.
+    pub(super) fn computed_owner(&self, arena: &Arena, id: ExprId) -> bool {
+        matches!(arena.get_expr(projection_source(arena, id)).0,
+            Expr::Call { .. } | Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::FStr(_)
+            | Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }
+            | Expr::Catch { .. } | Expr::Coalesce { .. })
+    }
+
     pub(super) fn temporary_owner(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> Option<ExprId> {
         let owner = projection_source(arena, id);
-        (sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.produces_owner(arena, owner)).then_some(owner)
+        (sum.is_owning_expr(&self.types, &self.expr_ty, owner) && self.computed_owner(arena, owner)).then_some(owner)
     }
 
     pub(super) fn check_temp_cleanup(&mut self, arena: &Arena, sc: &mut SCtx, st: &State, sum: &SafetySummaries, id: ExprId) {
@@ -99,203 +108,6 @@ impl Checker<'_> {
     // storage. Arrays carrying references already have their own escape flow.
     pub(super) fn array_call_storage(&self, arena: &Arena, id: ExprId) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !self.is_escape_expr_ty(id) && self.temp_array_root(arena, id)
-    }
-
-    fn independent_scalar(&self, ty: TyId) -> bool {
-        ty != NO_TY && matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
-    }
-
-    // A public standard builder returns its buffer by value, even across branches.
-    fn buf_result(&self, fid: FnId, sid: StructId, receiver: Option<StructId>) -> bool {
-        let f = &self.fns[fid.0 as usize];
-        f.recv == receiver && f.recv_enum.is_none() && !f.is_private && self.modules[f.module].is_std
-            && self.is_str_buf(sid) && f.params.iter().all(|&(_, t, _)| t == self.types.str_ || self.independent_scalar(t))
-    }
-
-    // A numeric handle can still own storage. Only accept a read-only formatter
-    // on a copyable numeric record in its defining standard module.
-    fn fresh_buf_method(&self, sum: &SafetySummaries, id: ExprId) -> bool {
-        let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&id) else { return false };
-        let i = func.0 as usize;
-        let f = &self.fns[i];
-        let ty = self.expr_ty[recv.0 as usize];
-        if ty == NO_TY || f.ret == NO_TY || f.ret != self.expr_ty[id.0 as usize] { return false; }
-        let Ty::Struct(sid) = *self.types.get(ty) else { return false };
-        let Some((buf, false, _)) = self.vec_buf_elem(f.ret) else { return false };
-        let effects = f.declared_effects.0 | f.inferred_effects.0;
-        f.params.is_empty() && !f.fallible && !f.has_trust && !f.has_arena_trust
-            && effects & Effects::ENFORCED.0 == Effects::ALLOC.0
-            && f.module == self.types.structs[sid.0 as usize].module && self.buf_result(func, buf, Some(sid))
-            && self.numeric_element(ty, true) && !sum.is_move_ty(&self.types, ty) && !sum.has_ar[sid.0 as usize]
-            && Self::slot_readonly(sum, func, 0) && (sum.fn_arena_mut[i] | sum.fn_backing_mut[i]) & 1 == 0
-    }
-
-    // A copied handle can contain no references at all, so an empty borrow
-    // summary is not proof of ownership. Require an actual constructor.
-    fn fresh_constructor(&self, arena: &Arena, id: ExprId, inputs: Option<(FnId, &SafetySummaries)>) -> bool {
-        let mut value = self.expr_ty[id.0 as usize];
-        if let Some((f, sum)) = inputs {
-            // Only direct single-expression factories. No intervening binding can shadow a parameter.
-            if let Some(ExprRes::Local(n)) = self.expr_res.get(&id)
-                && sum.is_owning_expr(&self.types, &self.expr_ty, id)
-                && self.fns[f.0 as usize].params.iter().any(|(p, t, _)| p == n && *t == value) { return true; }
-            while value != NO_TY && let Ty::Array { inner, .. } = *self.types.get(value) { value = inner; }
-        }
-        match arena.get_expr(id).0 {
-            Expr::ArrayLit(items) => self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
-                && items.iter().all(|&v| self.fresh_constructor(arena, v, inputs)),
-            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, inputs)),
-            Expr::Call { .. } => self.free_call(id).is_some_and(|f| {
-                Self::simple_call(arena, id) && (self.independent_scalar(value)
-                    || self.scalar_storage(id) && self.fresh_storage(arena, f))
-            }),
-            Expr::Str(_) => self.expr_ty[id.0 as usize] == self.types.str_,
-            Expr::FStr(parts) => !parts.iter().any(|p| matches!(p, FPart::Expr(e, _) if super::fstr::may_exit(arena, *e))),
-            _ => self.independent_scalar(value) && !super::fstr::may_exit(arena, id),
-        }
-    }
-
-    // An implicit receiver also resolves as ExprRes::Fn.
-    fn free_call(&self, id: ExprId) -> Option<FnId> {
-        let &ExprRes::Fn(f) = self.expr_res.get(&id)? else { return None };
-        let sig = &self.fns[f.0 as usize];
-        (sig.recv.is_none() && sig.recv_enum.is_none()).then_some(f)
-    }
-
-    pub(super) fn simple_call(arena: &Arena, id: ExprId) -> bool {
-        matches!(arena.get_expr(id).0, Expr::Call { callee, args, .. }
-            if !super::fstr::may_exit(arena, *callee) && !args.iter().any(|a| super::fstr::may_exit(arena, a.value)))
-    }
-
-    // Require a standard constructor, returned directly or via a local with
-    // only standard pushes. An early return in an argument can bypass it.
-    fn fresh_storage(&self, arena: &Arena, f: FnId) -> bool {
-        let fi = f.0 as usize;
-        let Some((sid, false, _)) = self.vec_buf_elem(self.fns[fi].ret) else { return false };
-        if self.buf_result(f, sid, None) || self.storage_constructor(sid, f) { return true; }
-        let [prefix @ .., last] = self.fn_bodies[fi].4.as_slice() else { return false };
-        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *arena.get_stmt(*last).0 else { return false };
-        let init = match prefix {
-            [] => self.getter_result(arena, f),
-            [first, ..] => self.local_init(arena, *first, ret),
-        };
-        let Some(init) = init else { return false };
-        let Some(ctor) = self.free_call(init) else { return false };
-        if self.fns[ctor.0 as usize].ret != self.fns[fi].ret
-            || !self.storage_constructor(sid, ctor) || !Self::simple_call(arena, init) {
-            return false;
-        }
-        let module = self.types.structs[sid.0 as usize].module;
-        prefix.iter().skip(1).all(|&stmt| {
-            let Stmt::Expr(call) = *arena.get_stmt(stmt).0 else { return false };
-            let Some(&ExprRes::MethodCall { func, recv }) = self.expr_res.get(&call) else { return false };
-            let method = &self.fns[func.0 as usize];
-            method.module == module && method.recv == Some(sid) && method.ret == self.types.void
-                && matches!(method.name.split('$').next(), Some("push" | "push_byte" | "push_u64"))
-                && matches!((self.expr_res.get(&recv), self.expr_res.get(&ret)),
-                    (Some(ExprRes::Local(a)), Some(ExprRes::Local(b))) if a == b) && Self::simple_call(arena, call)
-        })
-    }
-
-    // A straight-line factory may set scalar fields without replacing the local
-    // or handing it to another function. Resolve the returned binding first.
-    fn local_constructor(&self, arena: &Arena, f: FnId) -> Option<ExprId> {
-        let (fid, _, req, ens, body) = self.fn_bodies.get(f.0 as usize)?;
-        if *fid != f || !req.is_empty() || !ens.is_empty() { return None; }
-        let [first, updates @ .., tail] = body.as_slice() else { return None };
-        let (Stmt::Expr(ret) | Stmt::Return(Some(ret))) = *arena.get_stmt(*tail).0 else { return None };
-        let init = self.local_init(arena, *first, ret)?;
-        let ExprRes::Local(name) = self.expr_res.get(&ret)? else { return None };
-        for &stmt in updates {
-            let target = match *arena.get_stmt(stmt).0 {
-                Stmt::IncDec { target, .. } => target,
-                Stmt::Assign { target, value, .. } if self.scalar_leaf(arena, value, false) => target,
-                _ => return None,
-            };
-            let Expr::Field { base, .. } = *arena.get_expr(target).0 else { return None };
-            if !self.independent_scalar(self.expr_ty[target.0 as usize])
-                || !matches!(self.expr_res.get(&base), Some(ExprRes::Local(n)) if n == name) { return None; }
-        }
-        Some(init)
-    }
-
-    // A safe Vec/Buf producer with no trust/mem/state/extern and no aliasing inputs
-    // whose storage-returning callees all resolve to standard constructors returns a fresh owner.
-    fn fresh_storage_fn(&self, f: FnId, sum: &SafetySummaries, seen: &mut Vec<FnId>) -> bool {
-        let fi = f.0 as usize;
-        let sig = &self.fns[fi];
-        let Some((sid, false, _)) = self.vec_buf_elem(sig.ret) else { return false };
-        if self.buf_result(f, sid, None) || self.storage_constructor(sid, f) { return true; }
-        if seen.len() >= 16 || seen.contains(&f) { return false; }
-        let effects = sig.declared_effects.0 | sig.inferred_effects.0;
-        if sig.has_trust || sig.has_arena_trust || self.fn_calls_extern.contains(&f)
-            || effects & (Effects::MEM.0 | Effects::STATE.0) != 0
-        {
-            return false;
-        }
-        let ret_flow = sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi];
-        if (sig.recv.is_some() || sig.recv_enum.is_some()) && ret_flow & 1 != 0 { return false; }
-        for (pi, &(_, pt, _)) in sig.params.iter().enumerate() {
-            if pt == NO_TY || sum.is_owning_ty(&self.types, pt)
-                || matches!(self.types.get(pt), Ty::FnPtr { .. } | Ty::Closure { .. } | Ty::Iface(_))
-            {
-                return false;
-            }
-            if super::safety_util::contains_mut_ptr(&self.types, pt, &mut Vec::new())
-                && (pi >= 63 || ret_flow & (1u64 << (pi + 1)) != 0)
-            {
-                return false;
-            }
-        }
-        seen.push(f);
-        let mut found = false;
-        for &(ci, _, kind) in &self.eff_callees[fi] {
-            if matches!(kind, super::effects::EdgeKind::TypeDependent) { continue; }
-            if self.fns[ci].ret == sig.ret {
-                if !self.fresh_storage_fn(FnId(ci as u32), sum, seen) { seen.pop(); return false; }
-                found = true;
-            }
-        }
-        seen.pop();
-        found
-    }
-
-    pub(super) fn fresh_base(&self, arena: &Arena, id: ExprId, storage: bool) -> bool {
-        self.fresh_result(arena, id, storage, None, None)
-    }
-
-    pub(super) fn fresh_base_with(&self, arena: &Arena, id: ExprId, storage: bool, sum: &SafetySummaries) -> bool {
-        self.fresh_result(arena, id, storage, None, Some(sum))
-    }
-
-    fn fresh_result(&self, arena: &Arena, mut id: ExprId, storage: bool, length: Option<&SafetySummaries>, sum: Option<&SafetySummaries>) -> bool {
-        loop {
-            match arena.get_expr(id).0 {
-                Expr::Try(inner) => id = *inner,
-                Expr::Cast { inner, .. } if self.expr_ty[id.0 as usize] == self.expr_ty[inner.0 as usize] => id = *inner,
-                Expr::FStr(_) => return true,
-                Expr::StructLit { .. } | Expr::ArrayLit(_) => return length.is_some() || self.fresh_constructor(arena, id, None),
-                Expr::Call { .. } => break,
-                _ => return false,
-            }
-        }
-        if storage && let Some(sum) = sum {
-            let callee = match self.expr_res.get(&id) {
-                Some(&ExprRes::MethodCall { func, .. }) => Some(func),
-                _ => self.free_call(id),
-            };
-            if let Some(f) = callee && self.fresh_storage_fn(f, sum, &mut Vec::new()) { return true; }
-        }
-        let Some(f) = self.free_call(id) else { return false };
-        if storage && self.fresh_storage(arena, f) { return true; }
-        let result = self.getter_result(arena, f).or_else(|| self.local_constructor(arena, f)).or_else(|| {
-            let [guard, tail] = self.fn_bodies[f.0 as usize].4.as_slice() else { return None };
-            let Stmt::Guard { cond, action: GuardAction::Fail(_) } = *arena.get_stmt(*guard).0 else { return None };
-            let (Stmt::Expr(v) | Stmt::Return(Some(v))) = *arena.get_stmt(*tail).0 else { return None };
-            (!super::fstr::may_exit(arena, cond)).then_some(v)
-        });
-        let inputs = length.filter(|_| self.fn_bodies[f.0 as usize].4.len() == 1).map(|sum| (f, sum));
-        result.is_some_and(|v| self.fresh_constructor(arena, v, inputs))
     }
 
     // A temporary lock guard needs a named parent until the guard is released.
@@ -390,12 +202,101 @@ impl Checker<'_> {
         self.drop_temp(arena, sc, recv, sc.in_trust, Temp::Pending);
     }
 
+    // Return the live owner. Projected callbacks borrow their entire temporary
+    // record or array until dispatch, including returns from later arguments.
+    pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId, call: ExprId) -> Option<ExprId> {
+        if sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return None; }
+        let f = &self.fns[func.0 as usize];
+        if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
+            || !self.receiver_stores_static(arena, sum, func, call) {
+            return None;
+        }
+        let mut owner = recv;
+        if self.is_owned_invoke(func) {
+            while let Expr::Field { base, .. } | Expr::Index { base, .. } = *arena.get_expr(owner).0 {
+                if !sum.is_owning_expr(&self.types, &self.expr_ty, base) { return None; }
+                owner = base;
+            }
+        }
+        if !self.computed_owner(arena, owner)
+            && !self.fresh_base_with(arena, owner, self.scalar_storage(owner), sum) { return None; }
+        if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {
+            if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; return Some(owner); }
+            if *mode != FStrMode::Owned { return Some(owner); }
+        }
+        self.drop_temp(arena, sc, owner, sc.in_trust, Temp::Pending);
+        Some(owner)
+    }
+
+    // A value-producing branch materializes a single receiver. Its selected
+    // source must move before the branch-local cleanup runs.
+    // The base has been acquired before an index can return. Only walk its
+    // address chain, leaving initializer cleanups at their original boundaries.
+    fn pending_projection(&self, arena: &Arena, mut base: ExprId, sum: &SafetySummaries, sc: &mut SCtx) -> Option<(ExprId, usize)> {
+        loop {
+            if let Some(guard) = self.pending_receiver(sc, base, sum) { return Some(guard); }
+            base = match *arena.get_expr(base).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } => base,
+                Expr::Try(inner) => inner,
+                Expr::Cast { inner, .. } if self.expr_ty[base.0 as usize] == self.expr_ty[inner.0 as usize] => inner,
+                _ => return None,
+            };
+        }
+    }
+
+    pub(super) fn check_index_arg(&mut self, arena: &Arena, base: ExprId, idx: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
+        let mark = sc.index_roots.len();
+        if self.needs_index_reservation(arena, idx, sum) { self.reserve_address(arena, base, base, sum, sc, st); }
+        let guard = self.pending_projection(arena, base, sum, sc);
+        let escapes = self.safety_expr(arena, idx, sum, sc, st, Dest::Read);
+        if let Some((_, depth)) = guard { sc.cleanups.last_mut().unwrap().truncate(depth); }
+        sc.index_roots.truncate(mark);
+        escapes
+    }
+
+    pub(super) fn receiver_dest(&self, base: ExprId, sum: &SafetySummaries) -> Dest {
+        if matches!(self.drops.implicit.temps.get(&base), Some((_, Temp::Pending)))
+            && sum.is_owning_expr(&self.types, &self.expr_ty, base) { Dest::Move } else { Dest::Read }
+    }
+
+    pub(super) fn finish_receiver(&mut self, arena: &Arena, guard: Option<(ExprId, usize)>,
+                                  sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+        if let Some((owner, depth)) = guard {
+            sc.cleanups.last_mut().unwrap().truncate(depth);
+            self.invalidate_temp(arena, owner, sum, sc, st);
+        }
+    }
+
+    // Keep a formatted argument alive only for a read-only, non-transferring call.
+    pub(super) fn check_receiver_args(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId, args: &[CallArg]) {
+        let Some(&ExprRes::MethodCall { func, .. }) = self.expr_res.get(&id) else { return };
+        let mut borrowed = false;
+        let mut reject = false;
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(src) = super::implicit::borrowed_format(arena, arg.value) {
+                borrowed = true;
+                let slot = 1 + self.call_arg_order.get(&id).and_then(|o| o.get(i)).copied().unwrap_or(i);
+                reject |= sum.closes_slot(func, slot) || sum.mutates_slot(func, slot) || sum.stores_to_global(func, slot);
+                if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&src) {
+                    if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; }
+                    else if *mode == FStrMode::Owned { self.drop_temp(arena, sc, src, sc.in_trust, Temp::Pending); }
+                }
+            } else { reject |= sum.is_owning_expr(&self.types, &self.expr_ty, arg.value); }
+        }
+        if borrowed && reject {
+            self.emit_e123(sc, id, arena.get_expr(id).1, "bind the formatted buffer before borrowing it as an argument".into());
+        }
+    }
+
     // Only the receiver may retain anything, and only static string literals
     // may outlive evaluation of their argument at this call.
     pub(super) fn receiver_stores_static(&self, arena: &Arena, sum: &SafetySummaries, f: FnId, call: ExprId) -> bool {
         let rows = &sum.fn_stores_arg[f.0 as usize];
         if rows.is_empty() { return true; }
         let [mut mask] = **rows else { return false };
+        // Indirect dispatch conservatively stores all inputs in each other.
+        // Its environment is the only reference, so a self-store cannot escape.
+        if mask == 1 && self.erased.generated.contains(&f) { return true; }
         let Expr::Call { args, .. } = arena.get_expr(call).0 else { return false };
         let order = self.call_arg_order.get(&call);
         for (i, arg) in args.iter().enumerate() {
@@ -407,7 +308,12 @@ impl Checker<'_> {
     }
 
     fn warn_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, id: ExprId) {
-        if !self.warn_leaks { return; }
+        if !self.warn_leaks || self.drops.implicit.temps.contains_key(&id) { return; }
+        let source = projection_source(arena, id);
+        if matches!(arena.get_expr(source).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. }) {
+            self.projection_values(arena, &Stmt::Expr(source), &mut |this, tail| this.warn_projection(arena, sc, sum, tail));
+            return;
+        }
         if let Some(id) = self.temporary_owner(arena, id, sum)
             && sc.seen_e131.insert(id) {
             self.diags.warn("E131", arena.get_expr(id).1, "projecting from a temporary owner may leak, bind it for automatic cleanup");
@@ -449,7 +355,7 @@ impl Checker<'_> {
         });
     }
 
-    pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) {
+    pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) -> bool {
         // A fixed length needs no storage after evaluating its by-value receiver.
         if dest != Dest::Place && sc.auto.caller.is_some() && matches!(self.expr_res.get(&read), Some(ExprRes::SliceLen))
             && self.is_ty(base, |t| matches!(t, Ty::Array { .. })) {
@@ -462,7 +368,7 @@ impl Checker<'_> {
             if sum.is_owning_expr(&self.types, &self.expr_ty, root) {
                 self.length_source(arena, sc, sum, root);
             }
-            return;
+            return false;
         }
         let index = matches!(arena.get_expr(read).0, Expr::Index { .. });
         let independent = || if index { self.scalar_storage(base) } else {
@@ -476,8 +382,11 @@ impl Checker<'_> {
         if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
             && independent() && self.fresh_base_with(arena, base, storage, sum) {
             self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
-        } else if self.warn_leaks && !self.drops.implicit.temps.contains_key(&base) {
+            return true;
+        }
+        if self.warn_leaks && !self.drops.implicit.temps.contains_key(&base) {
             self.warn_projection(arena, sc, sum, base);
         }
+        false
     }
 }

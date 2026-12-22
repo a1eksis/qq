@@ -82,7 +82,7 @@ impl Checker<'_> {
                 return;
             }
         }
-        if self.is_owned_closure(to) && self.is_owned_closure(from) {
+        if self.is_owned_closure(to) && self.is_owned_closure(from) && self.types.erased_signature(to).is_none() && self.types.erased_signature(from).is_none() {
             self.diags.error("E116", span, "type mismatch: each 'move' closure expression has a distinct type");
         } else {
             self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'",

@@ -245,7 +245,11 @@ impl Checker<'_> {
         let projected = !through.is_empty() && matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. }))
             && matches!(self.expr_res.get(&peel_casts(arena, place)), Some(ExprRes::FieldAccess(..)));
         for &v in through {
-            if projected { Self::add_owners_other(st, v, own, skip); } else { st.add_owners(v, own); }
+            let ptr_param = sc.params.contains_key(&v);
+            Self::add_owners_other(st, v, own, if projected { skip } else { None });
+            if ptr_param {
+                for &o in &own.0 { if o != v && !through.contains(&o) { st.inherited.insert((v, o)); } }
+            }
         }
         self.retain_arg(arena, id, place, root, src, own, sum, sc, st);
         if !through.is_empty() && let Some(r) = root {

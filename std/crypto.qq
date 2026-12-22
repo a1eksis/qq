@@ -52,7 +52,7 @@ Sha256._update_str(s str):
 Sha256.update(data const *byte,n uint) uses mem req n<=0x1fff_ffff_ffff_ffff-total: if n>0: _update_str(data[..n] as str)
 
 /// Resets the SHA-256 state to the initial IV and clears buffered bytes.
-Sha256.reset() { for i..8 { h[i]=_SHA256_IV[i] }; for i..64 { buf[i]=0 }; blen=0; total=0 }
+Sha256.reset() { for i..8 { h[i]=_SHA256_IV[i] }; ct_zero_slice(buf[..]); blen=0; total=0 }
 
 Sha256._finish_slice(out []byte):
  bits=total<<3; if blen>=64: blen=0
@@ -86,7 +86,7 @@ hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses 
   kd byte[32]; sha256(key,klen,kd.ptr)
   kbuf[0]=_u64_le(kd.ptr,0)^ip; kbuf[1]=_u64_le(kd.ptr,8)^ip; kbuf[2]=_u64_le(kd.ptr,16)^ip; kbuf[3]=_u64_le(kd.ptr,24)^ip
   kbuf[4]=ip; kbuf[5]=ip; kbuf[6]=ip; kbuf[7]=ip
-  for k..32: kd[k]=0
+  ct_zero(kd.ptr,32)
  else:
   if klen>0: memcpy(kbuf.ptr as *byte,key,klen)
   kbuf[0]^=ip; kbuf[1]^=ip; kbuf[2]^=ip; kbuf[3]^=ip; kbuf[4]^=ip; kbuf[5]^=ip; kbuf[6]^=ip; kbuf[7]^=ip
@@ -109,15 +109,13 @@ hmac_sha256(key const *byte,klen uint,msg const *byte,mlen uint,out *byte) uses 
  kbuf[0]^=xr; kbuf[1]^=xr; kbuf[2]^=xr; kbuf[3]^=xr; kbuf[4]^=xr; kbuf[5]^=xr; kbuf[6]^=xr; kbuf[7]^=xr
  h=_SHA256_IV; sha256_block(h.ptr,kbuf.ptr as const *byte); sha256_block(h.ptr,blk.ptr as const *byte)
  for k..8 { v=h[k]; o=k<<2; out[o]=(v>>24) as byte; out[o+1]=(v>>16) as byte; out[o+2]=(v>>8) as byte; out[o+3]=v as byte }
- kbuf[0]=0; kbuf[1]=0; kbuf[2]=0; kbuf[3]=0; kbuf[4]=0; kbuf[5]=0; kbuf[6]=0; kbuf[7]=0
- blk[0]=0; blk[1]=0; blk[2]=0; blk[3]=0; blk[4]=0; blk[5]=0; blk[6]=0; blk[7]=0
- h[0]=0; h[1]=0; h[2]=0; h[3]=0; h[4]=0; h[5]=0; h[6]=0; h[7]=0
+ ct_zero(kbuf.ptr as *byte,64); ct_zero(blk.ptr as *byte,64); ct_zero(h.ptr as *byte,32)
 
 /// Returns an owned 32-byte HMAC-SHA256 tag for `(key, msg)`.
-hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(32); b.push(tag[..] as str); for i..32 { tag[i]=0 }; b }
+hmac_sha256_str(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(32); b.push(tag[..] as str); ct_zero_slice(tag[..]); b }
 
 /// Returns an owned 64-byte lowercase hex HMAC-SHA256 tag.
-hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(64); encoding.hex_encode_into(tag[..] as str,&b); for i..32 { tag[i]=0 }; b }
+hmac_sha256_hex_buf(key,msg str) str.Buf uses alloc { tag byte[32]; trust { hmac_sha256(key.ptr,key.len,msg.ptr,msg.len,tag.ptr) }; b=str.buf_with_cap(64); encoding.hex_encode_into(tag[..] as str,&b); ct_zero_slice(tag[..]); b }
 
 /// RFC 5869 HKDF-SHA256 (extract + expand, zero heap alloc). Fails `badlen` if `out.len > 8160`.
 hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
@@ -140,7 +138,7 @@ hkdf_sha256(ikm,salt,info str,out []byte)!badlen:
   rem=out.len-pos; take=if rem<32: rem else: 32
   dst=out[pos..pos+take]; if dst.len==take&&take<=32: for i..take: dst[i]=t[i]
   pos+=take; tlen=32; c++
- for i..32 { prk[i]=0; t[i]=0 }; for i..64 { obuf[i]=0 }; for i..8 { pad[i]=0; hip[i]=0; hop[i]=0 }; st.reset()
+ ct_zero_slice(prk[..]); ct_zero_slice(t[..]); ct_zero_slice(obuf[..]); ct_zero_slice(pad[..]); ct_zero_slice(hip[..]); ct_zero_slice(hop[..]); st.reset()
 
 /// Constant-time equality comparison of `a[0..n]` and `b[0..n]` (no early exit).
 ct_eq(a const *byte,b const *byte,n uint) bool uses mem:
@@ -172,6 +170,10 @@ ct_zero(p *byte,n uint) uses mem:
  while i<n&&((base+i)&7)!=0 { store((base+i) as *byte,0); i++ }
  while n-i>=8 { store((base+i) as *uint,0); i+=8 }
  while i<n { store((base+i) as *byte,0); i++ }
+/// Safe volatile wipe of a mutable slice of non-owning values (DSE-resistant).
+ct_zero_slice<T>(b []T) { if b.len>0&&T.size>0&&!T.has_close: trust { ct_zero(b.ptr as *byte,b.len*T.size) } }
+/// Safe volatile wipe of a non-owning value pointed to by `p` (DSE-resistant).
+ct_zero_val<T>(p *T) { if T.size>0&&!T.has_close: trust { ct_zero(p as *byte,T.size) } }
 
 const _HEX2 u16[256] = [0x3030,0x3130,0x3230,0x3330,0x3430,0x3530,0x3630,0x3730,0x3830,0x3930,0x6130,0x6230,0x6330,0x6430,0x6530,0x6630,0x3031,0x3131,0x3231,0x3331,0x3431,0x3531,0x3631,0x3731,0x3831,0x3931,0x6131,0x6231,0x6331,0x6431,0x6531,0x6631,0x3032,0x3132,0x3232,0x3332,0x3432,0x3532,0x3632,0x3732,0x3832,0x3932,0x6132,0x6232,0x6332,0x6432,0x6532,0x6632,0x3033,0x3133,0x3233,0x3333,0x3433,0x3533,0x3633,0x3733,0x3833,0x3933,0x6133,0x6233,0x6333,0x6433,0x6533,0x6633,0x3034,0x3134,0x3234,0x3334,0x3434,0x3534,0x3634,0x3734,0x3834,0x3934,0x6134,0x6234,0x6334,0x6434,0x6534,0x6634,0x3035,0x3135,0x3235,0x3335,0x3435,0x3535,0x3635,0x3735,0x3835,0x3935,0x6135,0x6235,0x6335,0x6435,0x6535,0x6635,0x3036,0x3136,0x3236,0x3336,0x3436,0x3536,0x3636,0x3736,0x3836,0x3936,0x6136,0x6236,0x6336,0x6436,0x6536,0x6636,0x3037,0x3137,0x3237,0x3337,0x3437,0x3537,0x3637,0x3737,0x3837,0x3937,0x6137,0x6237,0x6337,0x6437,0x6537,0x6637,0x3038,0x3138,0x3238,0x3338,0x3438,0x3538,0x3638,0x3738,0x3838,0x3938,0x6138,0x6238,0x6338,0x6438,0x6538,0x6638,0x3039,0x3139,0x3239,0x3339,0x3439,0x3539,0x3639,0x3739,0x3839,0x3939,0x6139,0x6239,0x6339,0x6439,0x6539,0x6639,0x3061,0x3161,0x3261,0x3361,0x3461,0x3561,0x3661,0x3761,0x3861,0x3961,0x6161,0x6261,0x6361,0x6461,0x6561,0x6661,0x3062,0x3162,0x3262,0x3362,0x3462,0x3562,0x3662,0x3762,0x3862,0x3962,0x6162,0x6262,0x6362,0x6462,0x6562,0x6662,0x3063,0x3163,0x3263,0x3363,0x3463,0x3563,0x3663,0x3763,0x3863,0x3963,0x6163,0x6263,0x6363,0x6463,0x6563,0x6663,0x3064,0x3164,0x3264,0x3364,0x3464,0x3564,0x3664,0x3764,0x3864,0x3964,0x6164,0x6264,0x6364,0x6464,0x6564,0x6664,0x3065,0x3165,0x3265,0x3365,0x3465,0x3565,0x3665,0x3765,0x3865,0x3965,0x6165,0x6265,0x6365,0x6465,0x6565,0x6665,0x3066,0x3166,0x3266,0x3366,0x3466,0x3566,0x3666,0x3766,0x3866,0x3966,0x6166,0x6266,0x6366,0x6466,0x6566,0x6666]
 
@@ -339,3 +341,11 @@ test "ct_eq, ct_zero, hex, and RFC 4648 base64/base64url":
  big_b64[4100]='!'; db.clear(); db.push_byte('?'); assert(!b64_decode(big_b64.as_str(),&db)&&db.len==1)
  big_hx=hex_encode_str(big_raw.as_str()); db.clear(); assert(hex_decode(big_hx.as_str(),&db)&&db.as_str()==big_raw.as_str())
  big_hx[4100]='g'; db.clear(); db.push_byte('?'); assert(!hex_decode(big_hx.as_str(),&db)&&db.len==1)
+
+test "safe ct_zero_slice and ct_zero_val wipe secrets without mem effect":
+ sec u64[4]=[0x1111,0x2222,0x3333,0x4444]
+ ct_zero_slice<u64>(sec[..])
+ assert(sec[0]==0&&sec[1]==0&&sec[2]==0&&sec[3]==0)
+ key byte[16]; for i..16: key[i]=(i+1) as byte
+ ct_zero_val(&key)
+ for i..16: assert(key[i]==0)

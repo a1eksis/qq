@@ -337,3 +337,70 @@ pkg copy_row(sc *SCtx, inner uint, st *State, out *OwnPair) bool uses alloc:
   safety_util.push_u_uniq(&out.a,root)
   safety_borrow.collect_place_arena(sc,inner,st,&out.a)
  true
+
+taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
+ sm = sc.sm; f_pn = sm.fns[fid].par_n
+ ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai)
+  if pi >= f_pn: continue
+  pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]; arg = ctx.cargs[ed + ai].val
+  if (pt.kind in K_SLICE,K_PTR) && safety_util.can_store_escape(sm,pty):
+   pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: safety_util.unwrap_addr(ctx,arg)
+   pvid = local_root_vid(sm, pl)
+   address_ty=if pt.kind==K_PTR && sm.is_ptr(pt.a): pt.a else: NO
+   wrap_pl = safety_pointee.is_wrapper_target(sm, sm.einfo[pl].ty)
+   if !wrap_pl && pt.kind==K_PTR && safety_pointee.is_writable_field(sm,pt.a):
+    use targets=safety_index.store_pointees(sc,st,arg,pvid)
+    wrap_pl=targets.len>0
+   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
+    if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
+    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival)
+    if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
+   for j..eival:
+    if j == ai: continue
+    pj = safety_util.arg_to_param(sm, id, j)
+    if sc.sum.stores_into(fid, pi + 1, pj + 1):
+     src=ctx.cargs[ed+j].val
+     if safety_util.arg_escapes(am,aes,j) && !(safety_pointer.view_setter(sm,fid,pi,pj) && safety_cursor.view_store(sc,st,arg,src)):
+      safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
+     if om+j<sc.c_obn.len:
+      // A descriptor copy drops just the address added by &local.
+      skip=NO
+      if sm.einfo[pl].rk!=RK_LOCAL && ctx.exprs[src].kind==EK_ADDROF && safety_pointer.view_setter(sm,fid,pi,pj,true):
+       base=sm.einfo[ctx.exprs[src].a]
+       if base.rk==RK_LOCAL:
+        skip=base.r1
+        for e in st.borrows:
+         if e.src==skip && e.own==skip { skip=NO; break }
+      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip)
+      if wrap_pl: safety_pointee.retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty)
+  elif safety_pointee.is_wrapper_target(sm, pty):
+   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
+    if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
+    safety_pointee.retain_wrapper(sc,st,arg,om+eival)
+   for j..eival:
+    if j == ai: continue
+    pj = safety_util.arg_to_param(sm, id, j)
+    if sc.sum.stores_into(fid, pi + 1, pj + 1):
+     if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
+     safety_pointee.retain_wrapper(sc,st,arg,om+j)
+
+check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return
+ sm = sc.sm; ctx = sm.ctx
+ // Fn passes the captured environment even with no explicit arguments.
+ ct = sm.einfo[ea].ty
+ if ct != NO && sm.tys[ct].kind == K_CLOSURE: safety_index.check_const_value(sc, ea, NO)
+ for ai..eival:
+  pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; pty = NO
+  if rk == RK_FN || rk == RK_METHOD:
+   if safety_index.slot_readonly(sc.sum, r1, pi + 1): continue
+   f = &sm.fns[r1]; if pi < f.par_n: pty = sm.fparams[f.par_s + pi].ty
+  elif rk == RK_IFACE_CALL:
+   im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.fparams[im.par_s + pi].ty
+  elif rk == RK_ENUM_VAL:
+   vi = &sm.evars[sm.enums[r1].v_s + r2]; if ai < vi.f_n: pty = sm.vfields[vi.f_s + ai].ty
+  elif ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
+   t = sm.tys[ct]; if pi < t.b: pty = sm.tids[t.a + pi]
+  safety_index.check_const_value(sc, av, pty)

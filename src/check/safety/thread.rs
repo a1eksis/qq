@@ -24,13 +24,35 @@ impl Checker<'_> {
         })
     }
 
+    fn close_uses_state(&self, ty: TyId) -> bool {
+        if self.globals.is_empty() || ty == NO_TY { return false; }
+        let (direct, origin, module, name) = match *self.types.get(ty) {
+            Ty::Struct(id) => {
+                let s = &self.types.structs[id.0 as usize];
+                (self.method_map[id.0 as usize].get("close"), &s.generic_origin, s.module, &s.name)
+            }
+            Ty::Enum(id) => {
+                let e = &self.types.enums[id.0 as usize];
+                (self.enum_method_map.get(&(id, "close".into())), &e.generic_origin, e.module, &e.name)
+            }
+            _ => return false,
+        };
+        if let Some(&fid) = direct {
+            let s = &self.fns[fid.0 as usize];
+            return s.params.is_empty() && (s.effective_effects().0 & Effects::STATE.0) != 0;
+        }
+        let (mi, nm) = origin.as_ref().map_or((module, name), |(mi, nm, _)| (*mi, nm));
+        self.generic_methods.get(&(mi, nm.clone(), "close".into()))
+            .is_some_and(|f| f.params.is_empty() && f.effects.iter().any(|e| e == "state"))
+    }
+
     // An ordinary value can contain a Shared even under another transfer handle.
     // The same payload can occur behind a lock and in a directly shared field.
-    // mode: 0 = ordinary, 1 = across thread boundary (Send), 2 = shared reads (Sync).
+    // mode: 0 = ordinary, 1 = local Chan, 2 = across thread boundary (Send), 3 = shared reads (Sync).
     fn thread_error(&self, ty: TyId, mode: u8, seen: &mut Vec<(TyId, u8)>) -> Option<String> {
         if ty == NO_TY || seen.contains(&(ty, mode)) { return None; }
         seen.push((ty, mode));
-        let shared = mode == 2;
+        let shared = mode == 3;
         let mm = self.mod_meta();
         let sync_error = || format!("'{}' does not support shared reads (requires Sync)", self.diagnostic_type(ty));
         if let Some((name, args)) = send_container_args(&self.types, mm, ty) {
@@ -39,7 +61,8 @@ impl Checker<'_> {
             }
             if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell") { return Some(sync_error()); }
             // The mutex protects SharedLock/OneShot; SyncCell is an audited Sync boundary.
-            return args.iter().find_map(|&t| self.thread_error(t, if name == "Shared" { 2 } else { 1 }, seen));
+            let next = if name == "Shared" { 3 } else if mode == 0 && name == "Chan" { 1 } else { 2 };
+            return args.iter().find_map(|&t| self.thread_error(t, next, seen));
         }
         if matches!(self.types.get(ty), Ty::Struct(_)) && let Some((_, _, elem)) = self.vec_buf_elem(ty) {
             return self.thread_error(elem, mode, seen);
@@ -48,6 +71,9 @@ impl Checker<'_> {
             return Some(sync_error());
         }
         if shared && self.explicit_close(ty) { return Some(sync_error()); }
+        if mode >= 2 && self.close_uses_state(ty) {
+            return Some(format!("'{}' has a 'close()' method with 'uses state' and cannot run across threads (use par.SharedLock)", self.diagnostic_type(ty)));
+        }
         match *self.types.get(ty) {
             Ty::FnPtr { .. } if mode > 0 && self.fnptr_uses_state(ty) => Some(format!(
                 "'{}' may access mutable global state ('uses state') across threads", self.diagnostic_type(ty)
@@ -116,12 +142,97 @@ impl Checker<'_> {
         } else {
             tys.into_iter().find_map(|(param, ty)| {
                 let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");
-                self.thread_error(ty, if shared { 2 } else { 1 }, &mut Vec::new())
+                self.thread_error(ty, if shared { 3 } else { 2 }, &mut Vec::new())
             }).or_else(|| self.par_worker_state_error(func, name, call))
         };
         if let Some(msg) = error && sc.seen_e134.insert((span.file.0, span.start)) {
             self.diags.error("E134", span, msg);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn reject_indexed_close(&mut self, arena: &Arena, call_id: ExprId, target: ExprId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &State, kind: &str) -> bool {
+        if sc.in_trust || sc.fn_has_mem || kind != "close" { return false; }
+        let mut cur = target;
+        while let Expr::AddrOf(i) | Expr::Cast { inner: i, .. } | Expr::Try(i) = *arena.get_expr(cur).0 { cur = i; }
+        let tt = self.expr_ty[cur.0 as usize];
+        let own_tgt = tt != NO_TY && (sum.is_owning_ty(&self.types, tt)
+            || matches!(*self.types.get(tt), Ty::Ptr { inner, .. } if sum.is_owning_ty(&self.types, inner)));
+        if !own_tgt { return false; }
+        let mut stepped = false;
+        loop {
+            match *arena.get_expr(cur).0 {
+                Expr::AddrOf(i) | Expr::Cast { inner: i, .. } | Expr::Try(i) => cur = i,
+                Expr::Deref(i) | Expr::Field { base: i, .. } => { stepped = true; cur = i; }
+                Expr::Index { base, idx, .. } => {
+                    if self.indirect_slot(arena, cur) || !sum.is_owning_expr(&self.types, &self.expr_ty, cur) { return false; }
+                    if self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) {
+                        self.emit_e123(sc, call_id, span, "cannot manually close element of borrowed slice".into());
+                        return true;
+                    }
+                    if !matches!(arena.get_expr(idx).0, Expr::Int(_)) {
+                        self.emit_e123(sc, call_id, span, "cannot manually close dynamically indexed owning element".into());
+                        return true;
+                    }
+                    return false;
+                }
+                Expr::Call { .. } if self.is_ty(cur, |t| matches!(t, Ty::Ptr { .. })) => {
+                    if stepped {
+                        self.emit_e123(sc, call_id, span, "cannot manually close value borrowed from call result".into());
+                        return true;
+                    }
+                    let ct = self.expr_ty[cur.0 as usize];
+                    let ow = self.expr_owners(arena, cur, sum, sc, st).0;
+                    if ow.is_empty() {
+                        self.emit_e123(sc, call_id, span, "cannot manually close value borrowed from call result".into());
+                        return true;
+                    }
+                    return ow.into_iter().any(|o| self.reject_container_elem_close(call_id, ct, o, span, sum, sc, kind, true));
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn reject_container_ptr_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, paths: &FxSet<String>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str) -> bool {
+        if !paths.iter().any(String::is_empty) { return false; }
+        self.reject_container_elem_close(call_id, tt, owner, span, sum, sc, kind, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn reject_container_elem_close(&mut self, call_id: ExprId, tt: TyId, owner: VarId, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str, all_vars: bool) -> bool {
+        if sc.in_trust || sc.fn_has_mem || kind != "close" { return false; }
+        let Ty::Ptr { inner, .. } = *self.types.get(tt) else { return false };
+        if !sum.is_owning_ty(&self.types, inner) { return false; }
+        let mismatch = if !all_vars {
+            sc.auto.ids.get(&owner).is_some_and(|&id| self.drops.implicit.owners[id].ty != inner)
+        } else {
+            let mut oty = sc.var_ty(owner);
+            if oty != NO_TY && sc.params.contains_key(&owner) && let Ty::Ptr { inner: p, .. } = *self.types.get(oty) { oty = p; }
+            if oty != NO_TY { sum.is_owning_ty(&self.types, oty) && oty != inner }
+            else if sc.self_vid == Some(owner) {
+                sc.auto.caller.and_then(|f| self.fns[f.0 as usize].recv)
+                    .is_some_and(|sid| !matches!(*self.types.get(inner), Ty::Struct(isid) if isid == sid))
+            } else { sc.auto.ids.get(&owner).is_some_and(|&id| self.drops.implicit.owners[id].ty != inner) }
+        };
+        if mismatch {
+            self.emit_e123(sc, call_id, span, format!("cannot manually close element borrowed from '{}'", sc.name_of(owner)));
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn reject_borrowed_elem_close(&mut self, call_id: ExprId, tt: TyId, root: &Option<(VarId, String)>, st: &State, span: Span, sum: &SafetySummaries, sc: &mut SCtx, kind: &str) -> bool {
+        let Some((rv, p)) = root else { return false };
+        if !p.is_empty() { return false; }
+        let Some(bs) = st.borrows.get(rv) else { return false };
+        for &o in bs {
+            if o != *rv && !(st.raii.contains(&o) && self.vec_buf_elem(sc.var_ty(o)).is_some())
+                && self.reject_container_elem_close(call_id, tt, o, span, sum, sc, kind, true) { return true; }
+        }
+        false
     }
 
     pub(in super::super) fn is_uninit_method(&self, func: FnId, name: &str) -> bool {

@@ -15,10 +15,6 @@ is_uninit_struct(sm *Sema, sid uint) bool:
 is_uninit_ty(sm *Sema, ty uint) bool:
  ty != NO && ty < sm.tys.len && sm.tys[ty].kind == K_STRUCT && is_uninit_struct(sm, sm.tys[ty].a)
 
-uninit_elem(sm *Sema, ty uint) uint:
- if !is_uninit_ty(sm, ty): return NO
- sm.tids[sm.structs[sm.tys[ty].a].orig_s]
-
 is_uninit_method(sm *Sema, fid uint, name str) bool:
  if fid >= sm.fns.len: return false
  f = sm.fns[fid]
@@ -186,4 +182,21 @@ pkg fnptr_uses_state(sm *Sema, ty uint) bool:
   for pi..t.b:
    if !closure.fn_param_accepts(sm, sm.fparams[s.par_s + pi].ty, sm.tids[t.a + pi]) { ok = false; break }
   if ok: return true
+ false
+
+pkg close_uses_state(sm *Sema, ty uint) bool uses alloc mem:
+ if sm.globals.len == 0 || ty == NO || ty == T_ERR || ty >= sm.tys.len: return false
+ t = sm.tys[ty]
+ rid = if t.kind == K_STRUCT: t.a elif t.kind == K_ENUM: RECV_ENUM | t.a else: NO
+ if rid == NO: return false
+ kb byte[128]
+ if fid = trust { sm.method_map.get(pool.key_mi_buf(kb, rid, "close", &sm.ctx.sp)) }:
+  f = sm.fns[fid]
+  return f.par_n == 0 && (safety_util.fn_eff(f) & EFF_STATE) != 0
+ if sm.gmethod_map.len == 0 || (rid < RECV_ENUM && sm.structs[rid].module == NO): return false
+ ti = mono.method_template(sm, rid, "close")
+ if ti == NO: return false
+ fd = &sm.ctx.fndecls[sm.ctx.decls[sm.gmethods[ti].decl_idx].a]
+ if fd.par_n != 0: return false
+ for i..fd.eff_n: if sm.ctx.strs[fd.eff_s + i] == "state": return true
  false

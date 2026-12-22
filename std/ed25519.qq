@@ -3,6 +3,7 @@
 /// 5x51-bit `umulh` GF(2^255 - 19), constant-time quad signed 4-comb base mul,
 /// and Strauss-Shamir wNAF strict verification.
 
+import std/crypto
 import std/sha512
 import std/rand
 
@@ -353,7 +354,7 @@ montgomery_base(sk str,out []byte)!badlen:
  num[0]=p.z[0]+p.y[0]; den[0]=p.z[0]+_P2_0-p.y[0]
  for i in 1..5 { num[i]=p.z[i]+p.y[i]; den[i]=p.z[i]+_P2_N-p.y[i] }
  fe_inv(&di,&den); fe_mul(&u,&num,&di); fe_to_bytes(&u,out)
- for i..32 { e[i]=0 }; for i..4 { a[i]=0 }
+ crypto.ct_zero_slice(e[..]); crypto.ct_zero_slice(a[..])
 
 /// Derives the 32-byte Ed25519 public key from a 32-byte secret `seed`.
 pk_from_seed(seed,pk []byte)!badlen:
@@ -362,7 +363,7 @@ pk_from_seed(seed,pk []byte)!badlen:
  h[0]&=248; h[31]=(h[31]&127)|64
  hs=h[..] as str; a uint[4]=[_u64_le(hs,0),_u64_le(hs,8),_u64_le(hs,16),_u64_le(hs,24)]
  p=_Pt{}; _scalarmult_base(&a,&p); _pt_encode(&p,pk)
- for i..64 { h[i]=0 }; for i..4 { a[i]=0 }
+ crypto.ct_zero_slice(h[..]); crypto.ct_zero_slice(a[..])
 
 /// Generates a random Ed25519 keypair via OS CSPRNG (`seed` = 32 B, `pk` = 32 B).
 keygen(seed,pk []byte)!badlen|rand uses io:
@@ -383,12 +384,12 @@ sign(seed,pk,msg,sig []byte)!badlen:
  fe_mul(&zz,&ap.z,&rp.z); fe_inv(&zzi,&zz); fe_mul(&azi,&zzi,&rp.z); fe_mul(&rzi,&zzi,&ap.z)
  _pt_encode_zi(&ap,&azi,dpk[..])
  diff byte=0; for i..32: diff|=dpk[i]^pk[i]
- if diff!=0 { for i..64 { h[i]=0; rh[i]=0 }; for i..4 { a[i]=0; r[i]=0 }; for i..32 { dpk[i]=0 }; fail badlen }
+ if diff!=0 { crypto.ct_zero_slice(h[..]); crypto.ct_zero_slice(rh[..]); crypto.ct_zero_slice(a[..]); crypto.ct_zero_slice(r[..]); crypto.ct_zero_slice(dpk[..]); fail badlen }
  _pt_encode_zi(&rp,&rzi,sig[..32])
  st.update(sig[..32]); st.update(dpk[..]); st.update(msg); st.finish(kh[..])?
  k uint[4]; _sc_reduce64(kh[..],&k); s uint[4]; _sc_muladd(&s,&k,&a,&r)
  for i..4: _put64_le(sig,32+(i<<3),s[i])
- for i..64 { h[i]=0; rh[i]=0; kh[i]=0 }; for i..4 { a[i]=0; r[i]=0 }; for i..32 { dpk[i]=0 }
+ crypto.ct_zero_slice(h[..]); crypto.ct_zero_slice(rh[..]); crypto.ct_zero_slice(kh[..]); crypto.ct_zero_slice(a[..]); crypto.ct_zero_slice(r[..]); crypto.ct_zero_slice(k[..]); crypto.ct_zero_slice(s[..]); crypto.ct_zero_slice(dpk[..])
 
 /// Strictly verifies a 64-byte RFC 8032 Ed25519 signature (rejects `S >= L`, non-canonical `y >= p`, small-order `A`, invalid points).
 verify(pk,msg,sig []byte) bool:

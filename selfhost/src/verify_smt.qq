@@ -184,45 +184,6 @@ fs_index(slots *Vec<FSlot>, fs FSlot) uint:
 add_fs(fs_v *Vec<FSlot>, fs FSlot) uses alloc:
  if fs.kind != 0 && fs_v.len < MAX_FSLOTS && fs_index(fs_v, fs) == NO: fs_v.push(fs)
 
-_fast_ex(ctx *Ctx, sm *Sema, id uint, div_only bool) bool:
- if id == NO { return false }
- ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c
- if k in EK_UNARY, EK_CAST { return _fast_ex(ctx, sm, eb, div_only) }
- if k in EK_DEREF, EK_TRY, EK_FIELD, EK_ADDROF { return _fast_ex(ctx, sm, ea, div_only) }
- if k == EK_BINARY { if ea in BO_DIV, BO_REM { ty = &sm.tys[sm.einfo[id].ty]; if ty.kind == K_INT { ce = &ctx.exprs[ec]; if div_only { if ce.kind != EK_INT { return true } } elif !(!ty.flag && ty.a == 64 && ce.kind == EK_INT && ce.ival != 0) { return true } } }; return _fast_ex(ctx, sm, eb, div_only) || _fast_ex(ctx, sm, ec, div_only) }
- if k == EK_INDEX { if !div_only && !ex.flag { bt = sm.einfo[ea].ty; bty = sm.tys[bt]; bek = ctx.exprs[ea].kind; bi = sm.einfo[ea]; has_b = bty.kind == K_ARRAY || bek == EK_STR || bek == EK_ARRAY || (bek == EK_IDENT && ((bi.rk == RK_LOCAL && bi.r1 < MAX_LOC) || bi.rk == RK_SELF_FIELD)) || (bek == EK_FIELD && bi.rk == RK_FIELD); if has_b && (bty.kind == K_ARRAY || sm.is_slice_like(bt) || sm.vec_buf_elem(bt) != NO) { ix = &ctx.exprs[eb]; if !(bty.kind == K_ARRAY && ix.kind == EK_INT && ix.ival < bty.b && !sm.is_signed(sm.einfo[eb].ty)) { return true } } }; return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) }
- if k == EK_SLICE { return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) || _fast_ex(ctx, sm, ec, div_only) }
- if k == EK_COALESCE { return _fast_ex(ctx, sm, ea, div_only) || _fast_ex(ctx, sm, eb, div_only) }
- if k == EK_FSTR { for i..ec { pe = ctx.ids[ea + i]; if pe != NO && _fast_ex(ctx, sm, pe, div_only) { return true } }; return false }
- if k in EK_CHAINED, EK_ARRAY { for i..eb { if _fast_ex(ctx, sm, ctx.ids[ea + i], div_only) { return true } }; return false }
- if k == EK_IN { if _fast_ex(ctx, sm, ea, div_only) { return true }; for i..ec { if _fast_ex(ctx, sm, ctx.ids[eb + i], div_only) { return true } }; return false }
- if k == EK_STRUCT { for i..ec { if _fast_ex(ctx, sm, ctx.lfields[eb + i].val, div_only) { return true } }; return false }
- if k == EK_CALL { ed = ex.d; eiv = ex.ival; ci = &sm.einfo[ea]; rk = ci.rk; if (rk in RK_METHOD, RK_IFACE_CALL) && ctx.exprs[ea].kind == EK_FIELD { if _fast_ex(ctx, sm, ctx.exprs[ea].a, div_only) { return true } } elif is_ind_cal(rk) { if _fast_ex(ctx, sm, ea, div_only) { return true } }; for i..eiv { if _fast_ex(ctx, sm, ctx.cargs[ed + i].val, div_only) { return true } }; return false }
- if k == EK_IF { return _fast_if(ctx, sm, ea, div_only) }
- if k == EK_MATCH { return _fast_match(ctx, sm, ea, eb, ec, div_only) }
- if k == EK_TRUST { return fast_blk(ctx, sm, ea, eb, div_only) }
- if k == EK_CATCH { if _fast_ex(ctx, sm, ea, div_only) { return true }; for i..ec { ca = ctx.carms[eb + i]; if fast_blk(ctx, sm, ca.b_s, ca.b_n, div_only) { return true } }; return false }
- false
-_fast_if(ctx *Ctx, sm *Sema, if_id uint, div_only bool) bool { ifd = ctx.ifs[if_id]; if _fast_ex(ctx, sm, ifd.cond, div_only) || fast_blk(ctx, sm, ifd.th_s, ifd.th_n, div_only) { return true }; for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; if _fast_ex(ctx, sm, el.cond, div_only) || fast_blk(ctx, sm, el.b_s, el.b_n, div_only) { return true } }; fast_blk(ctx, sm, ifd.eb_s, ifd.eb_n, div_only) }
-_fast_match(ctx *Ctx, sm *Sema, sc, a_s, a_n uint, div_only bool) bool { if _fast_ex(ctx, sm, sc, div_only) { return true }; for j..a_n { ar = ctx.arms[a_s + j]; if fast_blk(ctx, sm, ar.b_s, ar.b_n, div_only) { return true } }; false }
-fast_blk(ctx *Ctx, sm *Sema, s, n uint, div_only bool) bool:
- for i..n:
-  st = &ctx.stmts[ctx.ids[s + i]]; k = st.kind; sa = st.a; sb = st.b; sc = st.c
-  if k in SK_EXPR, SK_RETURN, SK_WITH, SK_USE, SK_INCDEC { if _fast_ex(ctx, sm, sa, div_only) { return true } }
-  elif k == SK_DECL { if _fast_ex(ctx, sm, sb, div_only) { return true } }
-  elif k == SK_UNPACK { if _fast_ex(ctx, sm, sc, div_only) { return true } }
-  elif k in SK_ASSIGN, SK_GUARD { if _fast_ex(ctx, sm, sa, div_only) || _fast_ex(ctx, sm, sc, div_only) { return true } }
-  elif k == SK_IF { if _fast_if(ctx, sm, sa, div_only) { return true } }
-  elif k == SK_MATCH { if _fast_match(ctx, sm, sa, sb, sc, div_only) { return true } }
-  elif k == SK_WHILE { se = st.e; sf = st.f; if _fast_ex(ctx, sm, sa, div_only) || fast_blk(ctx, sm, sb, sc, div_only) { return true }; for q..sf { if _fast_ex(ctx, sm, ctx.ids[se + q], div_only) { return true } } }
-  elif k in SK_FOR_RANGE, SK_FOR_ITER:
-   sd = st.d; se = st.e; sf = st.f; filter = st.filter
-   if _fast_ex(ctx, sm, sa, div_only) || _fast_ex(ctx, sm, sb, div_only): return true
-   if k == SK_FOR_RANGE && _fast_ex(ctx, sm, filter, div_only): return true
-   if fast_blk(ctx, sm, sc, sd, div_only): return true
-   for q..sf: if _fast_ex(ctx, sm, ctx.ids[se + q], div_only): return true
-  elif k == SK_TRUST { if fast_blk(ctx, sm, sa, sb, div_only) { return true } }
- false
 _pure_ex(ctx *Ctx, sm *Sema, pf *Vec<byte>, id, dep uint) bool:
  if id == NO { return true }
  ex = &ctx.exprs[id]; k = ex.kind; ea = ex.a; eb = ex.b; ec = ex.c

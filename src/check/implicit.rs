@@ -203,11 +203,7 @@ impl Checker<'_> {
         st.live.insert(var, if armed { LIVE } else { DEAD });
         if !armed { st.first.insert(var, (0, 0)); }
         let item = Cleanup::Implicit(var);
-        if matches!(site, Binding::Local(..)) {
-            sc.cleanups.last_mut().unwrap().push(item);
-        } else {
-            sc.auto.bindings.push(item);
-        }
+        if matches!(site, Binding::Local(..)) { sc.cleanups.last_mut().unwrap().push(item); } else { sc.auto.bindings.push(item); }
     }
 
     pub(super) fn bind_condition(
@@ -223,14 +219,13 @@ impl Checker<'_> {
             .filter(|&inner| sum.is_move_ty(&self.types, inner));
         let mut view = owners.0.iter().copied().find(|&root|
             owners.1.is_empty() && self.cursor_view(arena, id, root, sum, sc));
-        if payload.is_some() && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
+        if let Some(inner) = payload && let Expr::Deref(p) | Expr::Field { base: p, .. } = *arena.get_expr(id).0
             && self.is_ty(p, |t| matches!(t, Ty::Ptr { is_const: true, .. })) {
-            // The payload borrows its slot even when it owns just an integer handle.
-            let field = matches!(arena.get_expr(id).0, Expr::Field { .. });
-            if field || owners.0.is_empty() {
-                self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0);
+            if !sc.in_trust && !sc.fn_has_mem && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), inner, &mut Vec::new()) {
+                self.emit_e123(sc, id, arena.get_expr(id).1, "cannot borrow interior-mutable payload by value through pointer".into());
             }
-            // A direct scalar write to this exact row cannot replace its optional field.
+            let field = matches!(arena.get_expr(id).0, Expr::Field { .. });
+            if field || owners.0.is_empty() { self.collect_place_owners(arena, id, sum, sc, st, &mut owners.0); }
             if field && !self.is_escape_expr_ty(id)
                 && let Some(ExprRes::Local(n)) = self.expr_res.get(&p) && let Some(v) = sc.lookup(n)
                 && let Some((root, _)) = self.close_pointee(sc, st, v, self.expr_ty[p.0 as usize])
@@ -245,6 +240,10 @@ impl Checker<'_> {
         }
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
         st.bind(var, esc, alias, owners);
+        if payload.is_none() && let Some(inner) = (ty != NO_TY).then(|| self.types.unwrap_opt(ty)).flatten()
+            && (matches!(self.types.get(inner), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(inner)) {
+            self.mark_inherited(arena, var, id, sum, sc, st);
+        }
         if let Some(root) = view { st.fields.insert((var, root), super::safety::cursor::VIEW); }
         var
     }

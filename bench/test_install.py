@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -126,6 +128,93 @@ esac
     assert update() == dict(ok=True, version=version, changed=False)
 
 
+def check_security_hardening(version: str, env: dict[str, str]) -> None:
+    target = {("Darwin", "arm64"): "aarch64-macos", ("Linux", "x86_64"): "x86_64-linux",
+              ("Linux", "aarch64"): "aarch64-linux"}[(platform.system(), platform.machine())]
+    tag = "v" + version
+    top = f"qq-{tag}-{target}"
+    # 1. Verify package.py produces normalized archives (uid/gid/mtime=0, no symlinks/setuid, single root).
+    pkg_dir = WORK / "pkg_norm"
+    pkg_dir.mkdir()
+    run([sys.executable, str(ROOT / "scripts/package.py"), tag, target, str(ROOT / "bin/qq")],
+        cwd=pkg_dir, env=env)
+    norm_arc = pkg_dir / f"dist/{top}.tar.gz"
+    with tarfile.open(norm_arc, "r:gz") as tf:
+        members = tf.getmembers()
+        assert members, "empty release archive"
+        for m in members:
+            assert m.uid == 0 and m.gid == 0 and m.mtime == 0, m.name
+            assert m.isfile() or m.isdir(), m.name
+            assert (m.mode & 0o7000) == 0, oct(m.mode)
+            assert m.name == top or m.name.startswith(top + "/"), m.name
+    # 2. Reject unsafe --prefix values: colon/tilde injection, relative colon, symlink with trailing slash.
+    symlink_prefix = WORK / "sym_prefix"
+    real_dir = WORK / "sym_target"
+    real_dir.mkdir()
+    symlink_prefix.symlink_to(real_dir)
+    for bad_prefix in ["~/a:/tmp/evil:b", "rel:path", f"{symlink_prefix}/", f"{WORK}/sub/..", "/.qq"]:
+        run(["sh", str(INSTALL_SH), "--prefix", bad_prefix], cwd=WORK, env=base_env(), expect_rc=1)
+    # 3. Reject hostile release tarballs (symlink, .. traversal, out-of-root current/, setuid bit).
+    bad_dist = WORK / "bad_dist"
+    bad_dist.mkdir()
+    stub = WORK / "curl"
+    assert stub.exists()
+    arc_name = f"{top}.tar.gz"
+    offline = dict(env, DIST=str(bad_dist), TAG=tag, PATH=f"{WORK}:{env['PATH']}")
+    hostile_cases = [
+        ("symlink", lambda tf: _add_symlink(tf, f"{top}/bin/evil", "/etc/passwd")),
+        ("traversal", lambda tf: _add_file(tf, f"{top}/../escape", b"x")),
+        ("outside_root", lambda tf: _add_file(tf, "current/bin/qq", b"x")),
+        ("setuid", lambda tf: _add_file(tf, f"{top}/bin/qq", b"x", mode=0o4755)),
+    ]
+    old = (PREFIX / "current").resolve(strict=True)
+    for label, mutate in hostile_cases:
+        arc = bad_dist / arc_name
+        with tarfile.open(arc, "w:gz") as tf:
+            _add_file(tf, f"{top}/bin/qq", b"#!/bin/sh\n", mode=0o755)
+            mutate(tf)
+        (bad_dist / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(arc.read_bytes()).hexdigest()}  {arc_name}\n")
+        res = json.loads(run(["qq", "update", "--version", version, "--json"],
+                             cwd=WORK, env=offline, expect_rc=1).stdout)
+        assert res["ok"] is False, label
+        assert (PREFIX / "current").resolve(strict=True) == old, label
+    # 4. ZDOTDIR with '=' and fish profile escaping with backticks/spaces must install & uninstall cleanly.
+    zdot = WORK / "zdot=eq"
+    zdot.mkdir()
+    zrc = zdot / ".zshrc"
+    zrc.write_text("export KEEP=1\n")
+    zenv = dict(base_env(), SHELL="/bin/zsh", ZDOTDIR=str(zdot))
+    run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--modify-path"], cwd=WORK, env=zenv)
+    assert f'export PATH="{PREFIX}/bin:$PATH"' in zrc.read_text()
+    run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--uninstall", "--modify-path"], cwd=WORK, env=zenv)
+    assert zrc.read_text() == "export KEEP=1\n"
+    fish_cfg = WORK / "fish_xdg"
+    fish_prefix = WORK / "fish `id` dir"
+    fenv = dict(base_env(), SHELL="/usr/bin/fish", XDG_CONFIG_HOME=str(fish_cfg))
+    run(["sh", str(INSTALL_SH), "--prefix", str(fish_prefix), "--modify-path"], cwd=WORK, env=fenv)
+    fish_rc = fish_cfg / "fish/conf.d/qq.fish"
+    assert fish_rc.exists() and f'"{fish_prefix}/bin"' in fish_rc.read_text()
+    run(["sh", str(INSTALL_SH), "--prefix", str(fish_prefix), "--uninstall", "--modify-path"], cwd=WORK, env=fenv)
+    assert fish_rc.read_text() == ""
+    assert not fish_prefix.exists()
+    # Re-install default PREFIX so caller's final uninstall assertions remain intact.
+    run(["sh", str(INSTALL_SH), "--prefix", str(PREFIX), "--modify-path"], cwd=WORK, env=base_env())
+
+
+def _add_file(tf: tarfile.TarFile, name: str, data: bytes, mode: int = 0o644) -> None:
+    ti = tarfile.TarInfo(name)
+    ti.size = len(data)
+    ti.mode = mode
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def _add_symlink(tf: tarfile.TarFile, name: str, target: str) -> None:
+    ti = tarfile.TarInfo(name)
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = target
+    tf.addfile(ti)
+
+
 def check_project(env: dict[str, str]) -> None:
     run(["qq", "init", "app"], cwd=WORK, env=env)
     app = WORK / "app"
@@ -209,6 +298,7 @@ def main() -> None:
     cache.mkdir()
     (cache / "keep").write_text("cached")
     check_update(version, env)
+    check_security_hardening(version, env)
     install("--uninstall", "--modify-path")
     install("--uninstall")
     assert rc.read_text() == "export FOO=bar\n"

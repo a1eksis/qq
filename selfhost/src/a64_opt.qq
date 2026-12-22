@@ -1,7 +1,7 @@
 /// Direct-AArch64 optimization passes: magic div/rem, strength reduction, ror, cmp-branch fusion,
 /// loop inversion helpers, direct + additive tail-recursion elimination, indexed ldr/str, and (f)madd.
 
-import a64_gen.*; import a64_reg.*; import ast.*
+import a64_gen.*; import a64_opt15; import a64_reg.*; import ast.*
 struct BrFix: idx, cc, reg uint
 struct IdxRef: ok bool, br, ir uint
 
@@ -51,6 +51,7 @@ _addr_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
 /// Safe to evaluate while keeping caller-saved `X9..X13` live across it.
 is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
  if id == NO: return true
+ if drop_plan.has_temp(sm, id): return false
  k = sm.ctx.exprs[id].kind
  if k == EK_INT || k == EK_CHAR || k == EK_BOOL || k == EK_FLOAT || k == EK_STR || sm.einfo[id].rk == tys.RK_CONST: return true
  if k == EK_IDENT || k == EK_NONE: return is_scalar(sm, sm.einfo[id].ty) || sm.ty_size(sm.einfo[id].ty) <= 128
@@ -73,7 +74,7 @@ is_call_free(sm *tys.Sema, cur_fn, id uint) bool uses mem:
   if crk == tys.RK_BUILTIN && ((cr1 >= tys.BI_CRC32_U8 && cr1 <= tys.BI_BSWAP64) || cr1 == tys.BI_UMULH || (cr1 == tys.BI_LOAD && is_scalar(sm, sm.einfo[id].ty)) || (cr1 >= tys.BI_AT_LOAD && cr1 <= tys.BI_AT_CAS)) { for i..iv { if !is_call_free(sm, cur_fn, sm.ctx.cargs[ed + i].val): return false }; return true }
   if crk == tys.RK_FN && iv == 1 && a64_for.fp_unary_op(sm, cr1) != 0: return is_call_free(sm, cur_fn, sm.ctx.cargs[ed].val)
   if crk != tys.RK_FN && crk != tys.RK_METHOD: return false
-  if !inline_args_ok(sm, cr1, iv, cur_fn) || !a64_leaf.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false): return false
+  if !a64_opt15.inline_call_ok(sm, cur_fn, cr1, sm.ctx.exprs[id]) || !a64_leaf.can_inline_fn(sm, cur_fn, cr1, crk == tys.RK_METHOD, false) || a64_leaf.fn_has_mem_wr(sm, cr1): return false
   if crk == tys.RK_METHOD && sm.einfo[ea].r2 == 0:
    base = sm.ctx.exprs[ea].a
    if sm.is_ptr(sm.einfo[base].ty) && !is_call_free(sm, cur_fn, base): return false

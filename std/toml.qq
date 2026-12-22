@@ -182,9 +182,9 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
 
 const _IMPLICIT=0; const _DOTTED=4
 struct _Key: parent,off,len,kind uint
-struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn uint
+struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn, k0, k1 uint
 
-_keys() _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>()}
+_keys(seed uint=0) _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>() k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d}
 _Keys._count() uint: if parts.len>0: parts.len else: sn
 _Keys._get(idx uint) _Key: if parts.len>0: parts.get(idx) elif idx<8: small[idx] else: _Key{}
 
@@ -209,7 +209,7 @@ _Keys._add(ps str,off,parent,kind uint) ?uint uses alloc:
  if parts.len==0:
   parts.reserve(16); lim=if sn<8: sn else: 8
   for j..lim:
-   k=small[j]; parts.push(k); ks=ps[k.off..k.off+k.len]; kh=str.hash(ks)^k.parent
+   k=small[j]; parts.push(k); ks=ps[k.off..k.off+k.len]; kh=map.siphash13(k0,k1,ks)^k.parent
    while true:
     eid=ids.get(kh) else break
     if eid==0||eid>parts.len: return none
@@ -217,7 +217,7 @@ _Keys._add(ps str,off,parent,kind uint) ?uint uses alloc:
     if ek.parent==k.parent&&ek.len==k.len&&ps[ek.off..ek.off+ek.len]==ks: break
     kh++
    ids.set(kh,j+1)
- h=str.hash(seg)^parent
+ h=map.siphash13(k0,k1,seg)^parent
  while true:
   id=ids.get(h) else break
   if id==0||id>parts.len: return none
@@ -278,7 +278,7 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
  if depth>=64: return false
  cur=*p; n=s.len; if cur>=n: return false
  mode=if _=fields: _BORROW else: _SKIP
- saved=pool.len; *p=cur+1; keys=_keys()
+ saved=pool.len; *p=cur+1; keys=_keys(map.mix_seed(s)^cur)
  while true:
   cur=*p; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
   if cur>=n: return false
@@ -306,9 +306,10 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
 
 _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
  pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
- joined=str.buf_new()
+ joined=str.buf_new(); seed=map.mix_seed(src)
+ plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
  kest=sn>>5; if kest>4096: kest=4096
- keys=if kest>=16: _Keys{ids=map.u64_with_cap(kest) parts=vec.with_cap<_Key>(kest)} else: _keys()
+ keys=if kest>=16: _Keys{ids=map.u64_with_cap(kest) parts=vec.with_cap<_Key>(kest) k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d} else: _keys(seed)
  while true:
   before=ln
   if !_skip_ws_nl(src,&pos,&ln): return false
@@ -334,6 +335,7 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
     else:
      ps=pool.as_str(); joined.clear()
      joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
+     if joined.len>plim||pool.len>plim-joined.len: return false
      iso=pool.len; isl=joined.len; pool.push(joined.as_str())
    vo=pool.len
    if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else return false
@@ -492,3 +494,6 @@ test "toml compound syntax, nesting, and deferred text":
  a=vec.new<str>(); p=str.buf_with_cap(1); a.push("keep")
  parse_str_array("[\"\\t\", 'raw', \"0123456789012345678901234567890123456789012345678901234567890123456789\\n\"]",&a,&p)?
  assert(a.len==4&&a.get(0)=="keep"&&a.get(1)=="\t"&&a.get(2)=="raw"&&a.get(3).len==71&&a.get(3)[70]=='\n')
+ bomb=str.buf_new(); bomb.push("["); for _..2000 { bomb.push_byte('a') }; bomb.push("]\n")
+ for j..512 { bomb.push(f"b.k{j}=1\n") }
+ assert(_is_bad(bomb.as_str()))

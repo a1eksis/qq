@@ -63,7 +63,10 @@ impl Checker<'_> {
     pub(super) fn collect_ptr_borrows(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, out: &mut FxSet<VarId>) {
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => {
-                if let Some(v) = sc.lookup(n) && let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
+                if let Some(v) = sc.lookup(n) && let Some(bs) = st.borrows.get(&v) {
+                    let is_p = sc.params.contains_key(&v);
+                    out.extend(bs.iter().copied().filter(|&o| !(is_p && st.inherited.contains(&(v, o)))));
+                }
             }
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Deref(base) | Expr::Cast { inner: base, .. } => {
                 self.collect_ptr_borrows(arena, *base, sc, st, out);
@@ -299,7 +302,8 @@ impl Checker<'_> {
         let (cur, segs, _) = self.peel_place_segs(arena, id, true);
         let push_borrows = |vid: VarId, out: &mut Vec<(String, String, String)>| {
             if let Some(bs) = st.borrows.get(&vid) {
-                for &o in bs { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); }
+                let is_p = sc.params.contains_key(&vid);
+                for &o in bs { if !(is_p && st.inherited.contains(&(vid, o))) { out.push((format!("#{o}"), sc.name_of(o).to_string(), String::new())); } }
             }
         };
         match self.expr_res.get(&cur) {

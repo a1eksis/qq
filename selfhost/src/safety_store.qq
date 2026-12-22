@@ -70,18 +70,20 @@ slot(pi uint) uint: if pi<63: pi+1 else: 63
 
 // Ignore writes to an inline copy unless it contains external mutable storage.
 external(sm *Sema,id uint) bool uses alloc:
+ leaf=NO; proj=false
  while true:
   ex=&sm.ctx.exprs[id]; k=ex.kind
   if k in EK_ADDROF,EK_TRY { id=ex.a; continue }
   if k==EK_CAST:
    inner=ex.b; ty=sm.einfo[id].ty
    if ty!=NO && safety_arena.has_ext_mut_ptr0(sm,ty): return true
+   if !proj: leaf=NO
    id=inner; continue
   if k in EK_FIELD,EK_INDEX:
    ty=sm.einfo[ex.a].ty
-   if ty!=NO && (sm.tys[ty].kind in K_STRUCT,K_ARRAY) { id=ex.a; continue }
+   if ty!=NO && (sm.tys[ty].kind in K_STRUCT,K_ARRAY) { if !proj { leaf=sm.einfo[id].ty; proj=true }; id=ex.a; continue }
   if k!=EK_IDENT || sm.einfo[id].rk!=RK_LOCAL: return true
-  ty=sm.einfo[id].ty
+  ty=if proj: leaf else: sm.einfo[id].ty
   if ty==NO: return true
   return safety_arena.has_ext_mut_ptr0(sm,ty)
  true

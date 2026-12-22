@@ -141,6 +141,8 @@ impl Lowerer<'_> {
     pub(super) fn read_addr(&mut self, addr: Local, ty: TyId) -> Val {
         if ty == self.c.types.void || ty == self.c.types.error {
             Val::Void
+        } else if self.c.types.layout(ty).size == 0 {
+            Val::Addr(self.zero_slot(ty))
         } else if self.c.types.is_scalar(ty) {
             Val::Scalar(self.load_scalar(addr, ty, false))
         } else {

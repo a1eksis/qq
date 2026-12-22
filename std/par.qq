@@ -82,11 +82,11 @@ Scope.close() uses alloc sync: threads.close()
 /// RAII guard for `Locked<T>` / `SharedLock<T>`.
 struct LockGuard<T>: mu *sync.Mutex, ptr *T
 /// Borrow the protected value for mutation. Keep the guard live while using the pointer.
-LockGuard<T>.as_mut() *T: ptr
+LockGuard<T>.as_mut() *T { assert((mu as uint)!=0); ptr }
 /// Copy the protected value under the lock. Use `as_mut()` to borrow an owning value.
-LockGuard<T>.get() T: *ptr
+LockGuard<T>.get() T { assert((mu as uint)!=0); *ptr }
 /// Replace the protected value and drop the old value while the lock is held.
-LockGuard<T>.set(v T) { _replace(ptr,v) }
+LockGuard<T>.set(v T) { assert((mu as uint)!=0); _replace(ptr,v) }
 /// Release the lock and invalidate pointers borrowed through this guard.
 LockGuard<T>.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *sync.Mutex; ptr=0 as *T } } }
 
@@ -104,7 +104,7 @@ Locked<T>.set(v T) uses sync { if T.has_close { old=swap(v) } else { mu.lock(); 
 /// Replace the value under the lock and return ownership of the old value.
 Locked<T>.swap(v T) T uses sync { mu.lock(); old=_exchange(&val,v); mu.unlock(); old }
 /// Drop the protected value and release the mutex resources.
-Locked<T>.close() uses alloc sync { if T.has_close: drop_val(&val); mu.close() }
+Locked<T>.close() uses alloc sync { trust { mh=atomic_xchg(&mu.h,0); if mh==0: return; mutex_free(mh) }; if T.has_close: drop_val(&val) }
 
 struct ArcBox<T>: rc sync.Atomic, val mem.Uninit<T>
 /// Atomic reference-counted handle (`Arc<T>`).
@@ -112,7 +112,7 @@ struct Shared<T>: p *ArcBox<T>
 /// Share a value for read-only access. Clone the handle and read with `as_ref()`.
 shared<T>(v T) Shared<T> uses alloc sync: trust { b=alloc(ArcBox<T>.size) as *ArcBox<T>; b.rc=sync.atomic(1); b.val.write(v); Shared<T>{p=b} }
 /// Add a reference to the same value. Cloning a closed handle panics.
-Shared<T>.clone() Shared<T> uses sync panic { assert((p as uint)!=0); _=p.rc.inc(); Shared<T>{=p} }
+Shared<T>.clone() Shared<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); Shared<T>{=p} }
 /// Borrow the value read-only while this handle is live. A closed handle panics.
 Shared<T>.as_ref() const *T uses panic { assert((p as uint)!=0); trust { p.val.as_const_ptr() } }
 /// Read a copy of the value. Use `as_ref()` to borrow an owning value.
@@ -135,7 +135,7 @@ struct SharedLock<T>: p *ArcLockBox<T>
 /// Share a value for mutation under a lock. Keep the guard alive while using `as_mut()`.
 shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val.write(v); SharedLock<T>{p=b} }
 /// Add a handle to the same value and mutex. Cloning a closed handle panics.
-SharedLock<T>.clone() SharedLock<T> uses sync panic { assert((p as uint)!=0); _=p.rc.inc(); SharedLock<T>{=p} }
+SharedLock<T>.clone() SharedLock<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); SharedLock<T>{=p} }
 /// Lock the shared value until the returned guard closes. A closed handle panics.
 SharedLock<T>.lock() LockGuard<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); trust { LockGuard<T>{mu=&p.mu ptr=p.val.as_ptr()} } }
 /// Read a copy under the shared lock. For owning values, use `as_mut()` on a named guard.
@@ -160,7 +160,7 @@ struct OneShot<T>: p *OsBox<T>
 /// Create an empty promise that can deliver one value to one receiver.
 oneshot<T>() OneShot<T> uses alloc sync: trust { b=alloc(OsBox<T>.size) as *OsBox<T>; b.rc=1; b.mu=sync.mutex(); b.cv=sync.cond(); b.state=0; b.waiters=0; b.wake_gen=0; OneShot<T>{p=b} }
 /// Add a handle to the same promise. A sent value can be taken only once.
-OneShot<T>.clone() OneShot<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); p.rc++; p.mu.unlock(); OneShot<T>{=p} }
+OneShot<T>.clone() OneShot<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.rc>=0x7fff_ffff_ffff_ffff { p.mu.unlock(); trap() }; p.rc++; p.mu.unlock(); OneShot<T>{=p} }
 /// Store v and wake waiters if pending. Otherwise drop v and return false.
 OneShot<T>.send(v T) bool uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.val.write(v); p.state=1; if p.waiters>0: p.cv.broadcast(); p.mu.unlock(); return true }; p.mu.unlock(); false }
 /// Cancel a pending promise and wake all waiters. A sent value stays available.
@@ -206,7 +206,7 @@ struct MapJob<T,R>: src const []T, dst []R, f fn(T) R
 MapJob<T,R>.run(lo,hi uint) uses mem sync { for i in lo..hi: _init_slot(&dst[i],(f)(src[i])) }
 _drop_at_slice<R>(s []R,i uint):
  if R.size==0 { z uint=0; drop_val(trust { (&z) as *R }) }
- else: drop_val(&s[i])
+ else: trust { drop_val(&s[i]) }
 
 /// Map a read-only source into an equally sized destination. Pass each input by value. Input elements must be copyable.
 map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync panic:
@@ -428,3 +428,12 @@ test "par transfers a joined result to a scoped worker and closes an unclaimed r
  if true:
   _unclaimed=go(_prepare_add,_PrepareAdd{amount.clone(),total.clone()})?
  assert(amount.strong_count()==1 && total.strong_count()==1 && total.get()==5)
+
+test "Locked.close is idempotent and does not double-drop":
+ lk=locked(vec.new<uint>())
+ if true:
+  g=lk.lock()
+  g.as_mut().push(7)
+ a=trust { &lk as uint }; b=a
+ trust { (a as *Locked<vec.Vec<uint>>).close() }
+ trust { (b as *Locked<vec.Vec<uint>>).close() }

@@ -75,6 +75,7 @@ impl Checker<'_> {
             let plist: Vec<(String, TyId)> = self.fns[fi].params.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
             for (pi, (pn, pt)) in plist.iter().enumerate() {
                 let pv = sc.def_var((0, pi as u32 + 1), pn);
+                sc.set_var_ty(pv, *pt);
                 seen.clear();
                 let is_ref = is_escape_ty(&self.types, *pt, &mut seen) || sum.is_owning_ty(&self.types, *pt);
                 sc.params.insert(pv, is_ref);
@@ -218,6 +219,7 @@ impl Checker<'_> {
                 };
                 if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc); }
                 let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc, st);
+                sc.set_var_ty(vid, vt);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
                 st.raii.remove(&vid); st.deferred.remove(&vid);
                 st.bind(vid, esc, pa, own); self.note_const_view(vid, vt, st);
@@ -230,7 +232,7 @@ impl Checker<'_> {
                 self.check_const_value(arena, *value, self.stmt_var_ty.get(&sid).copied(), sum, sc); let esc = self.safety_expr(arena, *value, sum, sc, st, Dest::Move);
                 let own = self.expr_owners(arena, *value, sum, sc, st);
                 let vid = self.def_local(arena, (3, sid.0), name, Some(*value), sum, sc, st);
-                if let Some(&vt) = self.stmt_var_ty.get(&sid) { self.check_chan_send(vt, span, sc); }
+                if let Some(&vt) = self.stmt_var_ty.get(&sid) { sc.set_var_ty(vid, vt); self.check_chan_send(vt, span, sc); }
                 st.bind(vid, esc, pa, own);
                 self.bind_checked_value(arena, vid, *value, sum, sc, st);
                 st.raii.insert(vid);
@@ -357,7 +359,7 @@ impl Checker<'_> {
                     v
                 }
             };
-            st.bind(vid, val_esc, pa, own); self.note_const_view(vid, tt, st);
+            st.bind(vid, val_esc, pa, own); sc.set_var_ty(vid, tt); self.note_const_view(vid, tt, st);
             if !incoming.is_empty() { st.attach_moved_views(vid, incoming); }
             self.bind_checked_value(arena, vid, value, sum, sc, st);
             return;
@@ -410,6 +412,7 @@ impl Checker<'_> {
             sc.scopes.push(FxMap::default());
             if let Some(name) = bind {
                 let v = self.bind_condition(arena, cond, (name, escaped, alias), sum, sc, &mut arm);
+                sc.set_var_ty(v, self.types.unwrap_opt(self.expr_ty[cond.0 as usize]).unwrap_or(self.expr_ty[cond.0 as usize]));
                 self.note_const_view(v, self.expr_ty[cond.0 as usize], &mut arm);
             }
             sc.ret_snap = None;

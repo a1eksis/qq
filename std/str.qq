@@ -28,9 +28,9 @@ cmp(a,b str) int:
  n=if a.len<b.len: a.len else: b.len; i=0
  if n>0 && a[0]!=b[0]: return if a[0]<b[0]: -1 else: 1
  while i<=n&&n-i>=8:
-  wa=bswap64((a[i] as uint)|((a[i+1] as uint)<<8)|((a[i+2] as uint)<<16)|((a[i+3] as uint)<<24)|((a[i+4] as uint)<<32)|((a[i+5] as uint)<<40)|((a[i+6] as uint)<<48)|((a[i+7] as uint)<<56))
-  wb=bswap64((b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56))
-  if wa!=wb: return if wa<wb: -1 else: 1
+  va=(a[i] as uint)|((a[i+1] as uint)<<8)|((a[i+2] as uint)<<16)|((a[i+3] as uint)<<24)|((a[i+4] as uint)<<32)|((a[i+5] as uint)<<40)|((a[i+6] as uint)<<48)|((a[i+7] as uint)<<56)
+  vb=(b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56)
+  if va!=vb: return if bswap64(va)<bswap64(vb): -1 else: 1
   i+=8
  for j in i..n { x=a[j]; y=b[j]; if x!=y: return if x<y: -1 else: 1 }
  if a.len<b.len: -1 elif a.len>b.len: 1 else: 0
@@ -68,24 +68,26 @@ _hits(x uint) uint: ((x-_SWAR_ONES)&(~x))&_SWAR_HIGH
 _mismatch(h,q str,i uint) uint { d=1; while d+1<q.len&&(h[i+d]==q[d]||q[d]==q[0]) { d++ }; d }
 _skip_run(q str,pat uint) uint { i=q.len-1; while i>8&&trust { _u64_le(q.ptr,i-7) }==pat { i-=8 }; i }
 
-// After the first miss, advance 1..8 bytes so all remaining words fit.
 /// Returns the first byte offset of `ch`, or `none` if absent.
 index_of_byte(s str,ch byte) ?uint:
  n=s.len; if n<8 { for i..n { if s[i]==ch: return i }; return none }
- i=0; step=((n-1)&7)+1; pat=(ch as uint)*_SWAR_ONES
+ i=0; pat=(ch as uint)*_SWAR_ONES
  trust:
-  p=s.ptr; while i<n:
-   x=_u64_le(p,i)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0: return i+(ctz(m)>>3)
-   i+=step; step=8
+  p=s.ptr
+  while n-i>=8 { x=_u64_le(p,i)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0 { return i+(ctz(m)>>3) }; i+=8 }
+  if i<n { x=_u64_le(p,n-8)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0: return n-8+(ctz(m)>>3) }
  none
 /// Returns the last byte offset of `ch`, or `none` if absent.
 last_index_of_byte(s str,ch byte) ?uint:
  i=s.len; if i<8 { while i>0 { i--; if s[i]==ch: return i }; return none }
- step=((i-1)&7)+1; pat=(ch as uint)*_SWAR_ONES
+ pat=(ch as uint)*_SWAR_ONES
  trust:
-  p=s.ptr; while i>0:
-   x=bswap64(_u64_le(p,i-8))^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0: return i-1-(ctz(m)>>3)
-   i-=step; step=8
+  p=s.ptr
+  while i>=8:
+   x=_u64_le(p,i-8)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH
+   if m!=0 { r=bswap64(x); rm=((r-_SWAR_ONES)&(~r))&_SWAR_HIGH; return i-1-(ctz(rm)>>3) }
+   i-=8
+  if i>0 { x=_u64_le(p,0)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0 { r=bswap64(x); rm=((r-_SWAR_ONES)&(~r))&_SWAR_HIGH; return 7-(ctz(rm)>>3) } }
  none
 
 // Use Two-Way once failed long comparisons total more than hay.len bytes.
@@ -445,14 +447,11 @@ Split.next() ?str:
  src[lo..hi]
 /// Streams each `ch`-delimited slice of `s` to `f` without allocation.
 split_each(s str,ch byte,f Fn(str) void):
- i=0
- while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }
- f(s[i..])
+ i=0; while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }; f(s[i..])
 /// Splits `s` into borrowed lines and streams them to `f` without allocation, stripping `\r\n` or `\n` and omitting a trailing empty line.
 lines_each(s str,f Fn(str) void):
  i=0
- while index_of_byte(s[i..],'\n') as off:
-  end=i+off; f(if off>0&&s[end-1]=='\r': s[i..end-1] else: s[i..end]); i=end+1
+ while index_of_byte(s[i..],'\n') as off { end=i+off; f(if off>0&&s[end-1]=='\r': s[i..end-1] else: s[i..end]); i=end+1 }
  if i<s.len: f(s[i..])
 /// Copies `parts` into a new buffer with `sep` between adjacent parts.
 join(parts const []str,sep str) Buf uses alloc:

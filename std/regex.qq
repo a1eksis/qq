@@ -273,7 +273,7 @@ _bm_is_match(r *Regex,s str) bool:
   cur=nxt
  false
 
-_bm_find_full(r *Regex,s str,pos uint) ?Match:
+_bm_find_full(r *Regex,s str,pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
  n=r.ops.len; tm=r.tmask.as_slice(); ep=r.eps.as_slice(); ha=r.has_anchor
  if n==0||n>64||tm.len<256||ep.len<64||(ha&&ep.len<256): return none
  pl=if r.pfx_len<=32: r.pfx_len else: 0
@@ -286,8 +286,11 @@ _bm_find_full(r *Regex,s str,pos uint) ?Match:
     elif pos>0&&pos<slen { if s0==0 { if ep.len>=256&&ep[128]==0: break; pos=slen } elif (s0&mbit)==0 { pos=if pl>=2: (if off=str.find(s[pos..],pf): pos+off else: slen) else: _bm_skip_fc(fcc,f0,f1,f2,tm,s,pos,s0) } }
    eb=if ha&&ep.len>=256: ((if pos==0: 1 else: 0)|(if pos==slen: 2 else: 0))<<6 else: 0
    sm=(if eb<ep.len: ep[eb] else: 0)&(~cur); while sm!=0 { b=sm&(0-sm); q=ctz(sm)&63; cur|=b; cs[q]=pos; sm&=sm-1 }
+  elif d=dc: cur=d.step_bm(pos,be,cur)
   if cur==0 { if found||!ha||pos>=slen: break; pos++; continue }
-  if (cur&mbit)!=0 { st=cs[n-1]; if !found||st<bs||(st==bs&&pos>be) { found=true; bs=st; be=pos } }
+  if (cur&mbit)!=0:
+   st=cs[n-1]
+   if !found||st<bs||(st==bs&&pos>be) { found=true; bs=st; be=pos; tp=cur; while tp!=0 { q=ctz(tp)&63; tp&=tp-1; if cs[q]>bs: cur&=~(1<<q) } }
   if pos>=slen: break
   hit=cur&tm[s[pos] as uint]; pos++; neb=if ha&&ep.len>=256&&pos==slen: 128 else: 0; nxt=0
   while hit!=0:
@@ -295,15 +298,15 @@ _bm_find_full(r *Regex,s str,pos uint) ?Match:
    while em!=0 { qb=em&(0-em); q=ctz(em)&63; em&=em-1; if (nxt&qb)==0||st<ns[q] { nxt|=qb; ns[q]=st } }
   tmp=nxt; while tmp!=0 { q=ctz(tmp)&63; cs[q]=ns[q]; tmp&=tmp-1 }
   cur=nxt
+ if d=dc { if found: re.dead_commit_bm(d,slen,be) else: d.clear_tr() }
  if found: Match{start=bs end=be} else: none
 
-_bm_find(r *Regex,s str,start_pos uint) ?Match:
- pl=if r.pfx_len<=32: r.pfx_len else: 0
- pf=r.pfx[..pl] as str
+_bm_find(r *Regex,s str,start_pos uint,dc ?*re.DeadCache=none) ?Match uses alloc:
+ pl=if r.pfx_len<=32: r.pfx_len else: 0; pf=r.pfx[..pl] as str
  if r.pfx_exact { off=str.find(s[start_pos..],pf)?; st=start_pos+off; return Match{start=st end=st+pl} }
  tm=r.tmask.as_slice(); ep=r.eps.as_slice(); if tm.len<256||ep.len<64: return none
  s0=ep[0]; mbit=r.match_bit
- if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos)
+ if r.has_anchor||(s0&mbit)!=0: return _bm_find_full(r,s,start_pos,dc)
  fcc=r.fc_cnt; f0=r.fc[0]; f1=r.fc[1]; f2=r.fc[2]; slen=s.len; pos=start_pos
  while pos<slen:
   if pl>=2: pos+=str.find(s[pos..],pf)?
@@ -320,18 +323,23 @@ _bm_find(r *Regex,s str,start_pos uint) ?Match:
    nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
    cur=nxt; if (nxt&mbit)!=0 { found=true; be=pos; break }
   if found:
-   while pos<slen { hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { break }; nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }; if (nxt&mbit)!=0 { be=pos }; cur=nxt }
+   while pos<slen:
+    if d=dc { cur=d.step_bm(pos,be,cur); if cur==0: break }
+    hit=cur&tm[s[pos] as uint]; pos++; if hit==0 { break }
+    nxt=ep[(ctz(hit)+1)&63]; hit&=hit-1; while hit!=0 { nxt|=ep[(ctz(hit)+1)&63]; hit&=hit-1 }
+    if (nxt&mbit)!=0 { be=pos }; cur=nxt
+   if d=dc: re.dead_commit_bm(d,slen,be)
    return Match{start=st0 end=be}
-  if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt) }
+  if has_alt { if alt==pos-1 { pos=alt; continue }; return _bm_find_full(r,s,alt,dc) }
  none
 
-Regex._find_caps(s str,pos,n uint,sl []uint) bool uses alloc:
+Regex._find_caps(s str,pos,n uint,sl []uint,dc ?*re.DeadCache=none) bool uses alloc:
  if has_bm:
-  m=_bm_find(self,s,pos) else return false
+  m=_bm_find(self,s,pos,dc) else return false
   if n<=2 { if sl.len>=2 { sl[0]=m.start; sl[1]=m.end }; return true }
   return re.pike_run(&ops,&classes,s,m.start,n,sl,true)
  pl=if pfx_len<=32: pfx_len else: 0; fl=if fc_cnt==4: 2 elif fc_cnt<=3: fc_cnt else: 0
- re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pfx[..pl] as str,fc[..fl] as str,fc_cnt==4)
+ re.pike_run_pfx(&ops,&classes,s,pos,n,sl,pfx[..pl] as str,fc[..fl] as str,fc_cnt==4,false,dc)
 
 /// Finds the leftmost-first match and up to 16 capture groups in linear time (PikeVM).
 Regex.captures(s str) ?Captures uses alloc:
@@ -344,51 +352,47 @@ Regex.captures(s str) ?Captures uses alloc:
   if i<ng { c.starts[i]=sl[i*2]; c.ends[i]=sl[i*2+1] } else { c.starts[i]=NO_GROUP; c.ends[i]=NO_GROUP }
  c
 
-/// Finds the first match at or after byte `pos` (preserving anchor context of full `s`).
-Regex.find_from(s str,pos uint) ?Match uses alloc:
+Regex._find_dc(s str,pos uint,dc ?*re.DeadCache) ?Match uses alloc:
  if ops.len==0||pos>s.len: return none
- if has_bm: return _bm_find(self,s,pos)
- sl uint[2]; if _find_caps(s,pos,2,sl[..]): Match{start=sl[0] end=sl[1]} else: none
+ if has_bm: return _bm_find(self,s,pos,dc)
+ sl uint[2]; if _find_caps(s,pos,2,sl[..],dc): Match{start=sl[0] end=sl[1]} else: none
+/// Finds the first match at or after byte `pos` (preserving anchor context of full `s`).
+Regex.find_from(s str,pos uint) ?Match uses alloc: _find_dc(s,pos,none)
 /// Finds the first match of `self` in `s` in linear time.
-Regex.find(s str) ?Match uses alloc: find_from(s,0)
+Regex.find(s str) ?Match uses alloc: _find_dc(s,0,none)
 /// Returns true iff `self` matches anywhere in `s`.
 Regex.is_match(s str) bool uses alloc:
  if ops.len==0: return false
  if has_bm_match: return _bm_is_match(self,s)
- find_from(s,0)!=none
+ _find_dc(s,0,none)!=none
 /// Returns all non-overlapping matches in `s` (advances by 1 byte on zero-length matches).
 Regex.find_all(s str) vec.Vec<Match> uses alloc:
  out=vec.new<Match>(); pos=0
  if pfx_exact&&0<pfx_len<=32:
   needle=pfx[..pfx_len] as str
-  while (if pfx_len==1: str.index_of_byte(s[pos..],needle[0]) else: str.find(s[pos..],needle)) as off:
-   start=pos+off; pos=start+pfx_len
-   out.push(Match{=start end=pos})
+  while (if pfx_len==1: str.index_of_byte(s[pos..],needle[0]) else: str.find(s[pos..],needle)) as off { start=pos+off; pos=start+pfx_len; out.push(Match{=start end=pos}) }
   return out
- while pos<=s.len { m=find_from(s,pos) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
+ use dc=re.DeadCache{}
+ while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(m); if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out
 
 Regex._replace(s,rep str,all bool) str.Buf uses alloc:
  if ops.len==0: return str.buf_from(s)
  expand=rep.len>=2&&str.index_of_byte(rep,'$')!=none
- if all&&pfx_exact&&!expand&&pfx_len<=32&&(s.len<=65536||rep.len>=pfx_len):
-  return str.replace_all(s,pfx[..pfx_len] as str,rep)
- b=str.buf_with_cap(if s.len>65536: 256 else: s.len)
- last=0; pos=0
+ if all&&pfx_exact&&!expand&&pfx_len<=32&&(s.len<=65536||rep.len>=pfx_len): return str.replace_all(s,pfx[..pfx_len] as str,rep)
+ b=str.buf_with_cap(if s.len>65536: 256 else: s.len); last=0; pos=0; use dc=re.DeadCache{}
  if !expand&&has_bm:
   while pos<=s.len:
-   m=_bm_find(self,s,pos) else break
+   m=_bm_find(self,s,pos,if all: &dc else: none) else break
    if m.start>last: b.push(s[last..m.start])
-   b.push(rep); last=m.end; pos=last
-   if !all: break
+   b.push(rep); last=m.end; pos=last; if !all: break
    if m.start==last { if last==s.len: break; pos++ }
  else:
   sl uint[32]; ng=if ngroups>re.MAX_CAPS: re.MAX_CAPS else: ngroups; n=if expand: ng*2 else: 2
-  while pos<=s.len&&_find_caps(s,pos,n,sl[..]):
+  while pos<=s.len&&_find_caps(s,pos,n,sl[..],if all: &dc else: none):
    ms=sl[0]; if ms>last: b.push(s[last..ms])
    if expand: re.expand_rep(&b,s,rep,sl[..n]) else: b.push(rep)
-   last=sl[1]; pos=last
-   if !all: break
+   last=sl[1]; pos=last; if !all: break
    if ms==last { if last==s.len: break; pos++ }
  if last<s.len: b.push(s[last..])
  b
@@ -400,8 +404,8 @@ Regex.replace_all(s,rep str) str.Buf uses alloc: _replace(s,rep,true)
 /// Splits `s` around all non-overlapping matches (advances by 1 byte on zero-length matches).
 Regex.split(s str) vec.Vec<str> uses alloc:
  if pfx_exact&&0<pfx_len<=32: return re.split_literal(s,pfx[..pfx_len] as str)
- out=vec.new<str>(); last=0; pos=0
- while pos<=s.len { m=find_from(s,pos) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
+ out=vec.new<str>(); last=0; pos=0; use dc=re.DeadCache{}
+ while pos<=s.len { m=_find_dc(s,pos,&dc) else break; out.push(s[last..m.start]); last=m.end; if m.end==m.start { if m.end==s.len: break; pos=m.end+1 } else: pos=m.end }
  out.push(s[last..]); out
 /// Escapes all regex metacharacters in `s` with a leading backslash.
 escape(s str) str.Buf uses alloc: re.escape(s)
@@ -419,19 +423,15 @@ _check_par(pat,s str) bool:
  if m1=bm: pk&&m1.start==sl[0]&&m1.end==sl[1] else: !pk
 _chk_find(pat,s str,st,en uint) bool { r=compile(pat) !_: return false; m=r.find(s) else return false; m.start==st&&m.end==en }
 
-test "regex overlapping literal prefix in bitmask and PikeVM searches":
+test "regex overlapping literal prefix and starting byte classes":
  for pat in ["aba([0-9]+)","aba([0-9]+|x)"]:
-  rx=compile(pat)?
-  text="ababa7_aba90"
-  spans=rx.find_all(text); caps=rx.captures(text) else trap()
-  assert(spans.len==2&&spans[0].start==2&&spans[0].end==6&&spans[1].start==7&&spans[1].end==12)
-  assert((caps.get(1,text) ?? "")=="7")
-
-test "regex combines starting byte classes across alternatives":
- r=compile("([A-B]|[C-D])+")?
- text="xACD!"; parts=r.split(text); out=r.replace(text,"[$1]")
- assert(r.fc_cnt==4&&r.fc[0]=='A'&&r.fc[1]=='D')
- assert(parts.len==2&&parts[0]=="x"&&parts[1]=="!"&&out.as_str()=="x[D]!")
+  rx=compile(pat)?; text="ababa7_aba90"; spans=rx.find_all(text); caps=rx.captures(text) else trap()
+  assert(spans.len==2&&spans[0].start==2&&spans[0].end==6&&spans[1].start==7&&spans[1].end==12&&(caps.get(1,text) ?? "")=="7")
+ r=compile("([A-B]|[C-D])+")?; text="xACD!"; parts=r.split(text); out=r.replace(text,"[$1]")
+ assert(r.fc_cnt==4&&r.fc[0]=='A'&&r.fc[1]=='D'&&parts.len==2&&parts[0]=="x"&&parts[1]=="!"&&out.as_str()=="x[D]!")
+ r_pk=compile("a+x|a")?; r_bm=compile("(a+x)?")?; r_fb=compile("a(a+x)?")?
+ aa=str.repeat("a",2000); assert(r_pk.find_all(aa.as_str()).len==2000&&r_bm.find_all(aa.as_str()).len==2001&&r_fb.find_all(aa.as_str()).len==2000)
+ assert(r_pk.find_all("aaax").len==1&&r_pk.find_all("aaax")[0].end==4&&re.scan_range("abc",0,'z','a')==3&&re.scan_range("a\xff",0,0x80,0xff)==1)
 
 test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  wide=str.repeat("a",70)
@@ -448,16 +448,14 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(is_match("^a{2,}$","aaaaa")?&&is_match("^a{0,2}$","")?&&is_match("^a{0}$","")?&&is_match("^a{0,3}?b$","aaab")?)
  assert(_chk_find("<.*?>","<a><b>",0,3)&&_chk_find("a{2,4}?","aaaa",0,2)&&_chk_find("a+?","aaa",0,1)&&_chk_find("a??","aaa",0,0))
  r0g=compile("(a){0}(b)")?; c0=r0g.captures("b") else trap(); assert(c0.count==3&&(c0.get(1,"b") ?? "!")=="!"&&(c0.get(2,"b") ?? "")=="b")
- rc=compile("(?:id:)?(\\w+)=(\\d+)")?
- cp=rc.captures("  id:foo=42 ") else trap(); assert(cp.count==3&&(cp.get(0,"  id:foo=42 ") ?? "")=="id:foo=42"&&(cp.get(1,"  id:foo=42 ") ?? "")=="foo"&&(cp.get(2,"  id:foo=42 ") ?? "")=="42")
- ra=compile("\\d+")?; mf=ra.find_from("12 34 56",2) else trap(); assert(mf.start==3&&mf.end==5)
- ms=ra.find_all("12 34 56"); assert(ms.len==3&&ms[0].start==0&&ms[2].end==8)
- r1=rc.replace("a=1 b=2","$2:$1$$$9$x$"); assert(r1.as_str()=="1:a$$x$ b=2")
- r2=rc.replace_all("a=1 b=2","[$0->$1]"); assert(r2.as_str()=="[a=1->a] [b=2->b]")
- rz=compile("a*")?; rzr=rz.replace_all("b","X"); assert(rzr.as_str()=="XbX")
- rzm=compile("(?m)^")?; rzmr=rzm.replace_all("a\nb",">"); assert(rzmr.as_str()==">a\n>b")
- rs=compile(",")?; sp=rs.split("a,,b"); assert(sp.len==3&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b")
- esc=escape("a.b[0]+(c)?"); assert(esc.as_str()=="a\\.b\\[0\\]\\+\\(c\\)\\?")
+ rc=compile("(?:id:)?(\\w+)=(\\d+)")?; cp=rc.captures("  id:foo=42 ") else trap()
+ assert(cp.count==3&&(cp.get(0,"  id:foo=42 ") ?? "")=="id:foo=42"&&(cp.get(1,"  id:foo=42 ") ?? "")=="foo"&&(cp.get(2,"  id:foo=42 ") ?? "")=="42")
+ ra=compile("\\d+")?; mf=ra.find_from("12 34 56",2) else trap(); ms=ra.find_all("12 34 56")
+ assert(mf.start==3&&mf.end==5&&ms.len==3&&ms[0].start==0&&ms[2].end==8)
+ r1=rc.replace("a=1 b=2","$2:$1$$$9$x$"); r2=rc.replace_all("a=1 b=2","[$0->$1]"); rz=compile("a*")?; rzr=rz.replace_all("b","X")
+ assert(r1.as_str()=="1:a$$x$ b=2"&&r2.as_str()=="[a=1->a] [b=2->b]"&&rzr.as_str()=="XbX")
+ rzm=compile("(?m)^")?; rs=compile(",")?; sp=rs.split("a,,b"); esc=escape("a.b[0]+(c)?")
+ assert(rzm.replace_all("a\nb",">").as_str()==">a\n>b"&&sp.len==3&&sp[0]=="a"&&sp[1]==""&&sp[2]=="b"&&esc.as_str()=="a\\.b\\[0\\]\\+\\(c\\)\\?")
  assert(_check_par("","")&&_check_par("^$","")&&_check_par("^foo$","foo")&&_check_par("(a*)*b","aaaaab"))
  assert(_check_par("a*","aaab")&&_check_par("(?i)abc","xAbCy")&&_check_par("$","ab"))
  assert(is_match("^a?b?$","")?&&is_match("^a?b?$","a")?&&is_match("^a?b?$","b")?&&is_match("^a?b?$","ab")?&&!is_match("^a?b?$","ba")?)
@@ -483,11 +481,9 @@ test "regex NFA, PikeVM, captures, flags, repeats, and transforms":
  assert(!ralt.has_bm&&ralt.has_bm_match&&ralt.fc_cnt==3&&ralt.is_match("0123456789WARN_7")&&!ralt.is_match("0123456789INFO_7")&&ma.start==11&&ma.end==17)
  rpfx=compile("KEY_(\\w+)")?; cp2=rpfx.captures("0123456789KEY_! KEY_ok") else trap(); r16=compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)")?; c16=r16.captures("xxabcdefghijklmno") else trap()
  assert((cp2.get(1,"0123456789KEY_! KEY_ok") ?? "")=="ok"&&c16.count==16&&(c16.get(15,"xxabcdefghijklmno") ?? "")=="o")
- lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); assert(changed.as_str()=="XXa")
- hits=lit.find_all("ababa"); parts=lit.split("ababa")
- assert(hits.len==2&&hits[1].start==2&&hits[1].end==4&&parts.len==3&&parts[2]=="a")
- comma=compile("(,)")?; fields=comma.split(",a,,")
- assert(fields.len==4&&fields[0]==""&&fields[1]=="a"&&fields[2]==""&&fields[3]=="")
+ lit=compile("(ab)")?; changed=lit.replace_all("ababa","X"); hits=lit.find_all("ababa"); parts=lit.split("ababa")
+ assert(changed.as_str()=="XXa"&&hits.len==2&&hits[1].start==2&&hits[1].end==4&&parts.len==3&&parts[2]=="a")
+ comma=compile("(,)")?; fields=comma.split(",a,,"); assert(fields.len==4&&fields[0]==""&&fields[1]=="a"&&fields[2]==""&&fields[3]=="")
  assert(_chk_find("a?(ab)?","ab",0,1)&&_chk_find("za?(ab)?","zab",0,2)&&_chk_find("a+(ab)?","aaab",0,3)&&_chk_find("^a?(ab)?","ab",0,1)&&_chk_find("a?(^a*)?","aaa",0,1)&&_check_par("(a+)+a","aaa")&&_check_par("a?b(ca)?","abca")&&_check_par("(?:ab)+a?","aba"))
  pick=compile("za?(ab)?")?; pm=pick.find_all("zab-zab"); ps=pick.split("zab-zab"); cp3=pick.captures("zab") else trap(); pr=pick.replace_all("zab-zab","X")
  assert(pm.len==2&&pm[1].start==4&&pm[1].end==6&&ps.len==3&&ps[1]=="b-"&&cp3.ends[0]==2&&cp3.starts[1]==NO_GROUP&&pr.as_str()=="Xb-Xb")

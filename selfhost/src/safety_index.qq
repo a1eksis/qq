@@ -100,6 +100,7 @@ _has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses all
  false
 
 note_const_view(sc *SCtx, vid, ty uint) uses alloc:
+ if vid < sc.var_ty.len && ty != NO && ty != T_ERR: sc.var_ty[vid] = ty + 1
  if vid >= sc.const_views.len || ty == NO || ty == T_ERR || sc.const_views[vid] == 1: return
  t = sc.sm.tys[ty]; k = t.kind
  if k == K_STR || ((k in K_PTR,K_SLICE) && t.flag) { sc.const_views[vid] = 1; return }
@@ -186,8 +187,15 @@ store_targets(sc *SCtx,st *State,base,root,idx uint,through *Vec<uint>) uses all
   v=sc.c_bp[sc.c_obs[idx]+k]
   if v<st.flags.len && !safety_pointee.inherited(sc,st,base,v): through.push(v)
 
+_mark_ptr_param_inh(sc *SCtx,st *State,v,idx uint,through *Vec<uint>):
+ if v>=sc.is_param.len || sc.is_param[v]==0: return
+ for i..sc.c_obn[idx]:
+  o=sc.c_bp[sc.c_obs[idx]+i]
+  if o==v || safety_util.has_u(through,o): continue
+  for k..st.borrows.len: if st.borrows[k].src==v && st.borrows[k].own==o { st.borrows[k].inherited=true; break }
+
 retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) uses alloc mem io:
- for k..through.len: safety_expr.add_flat_own(sc,st,through[k],idx)
+ for k..through.len { v=through[k]; safety_pointee.add_flat_other(sc,st,v,idx,NO); _mark_ptr_param_inh(sc,st,v,idx,through) }
  safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
 
 // A join can select multiple records. A field selects only the addresses
@@ -195,30 +203,55 @@ retain_store(sc *SCtx,st *State,id,place,root,arg,idx uint,through *Vec<uint>) u
 store_pointees(sc *SCtx,st *State,actual,root uint) Vec<uint> uses alloc:
  sm=sc.sm; out=vec.new<uint>()
  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]; k=sm.ctx.exprs[ptr].kind
- if ei.ty==NO || !safety_flags.is_writable_ptr(sm,ei.ty): return out
- if ei.rk==RK_LOCAL || (k in EK_DEREF,EK_INDEX) || (root==NO && k==EK_ADDROF):
+ writable=ei.ty!=NO && safety_flags.is_writable_ptr(sm,ei.ty)
+ if writable && (ei.rk==RK_LOCAL || (k in EK_DEREF,EK_INDEX) || (root==NO && k==EK_ADDROF)):
   use values=safety_pointer.pointer_values(sc,st,ptr)
   for p in values:
    if root!=NO || p.base>=sc.is_param.len || sc.is_param[p.base]==0: safety_util.push_u_uniq(&out,p.base)
+  if out.len==0:
+   if root!=NO:
+    if ei.rk==RK_LOCAL: safety_pointee.push_direct_borrows(st,root,&out)
+    elif k==EK_INDEX:
+     bt=sm.einfo[sm.ctx.exprs[ptr].a].ty
+     if bt!=NO && sm.tys[bt].kind==K_SLICE:
+      use tgts=vec.new<uint>(); _=indirect_store_targets(sc,st,ptr,&tgts)
+      for o in tgts: if o!=root: safety_util.push_u_uniq(&out,o)
+   else:
+    use ow=safety_borrow.expr_owners(sc,ptr,st)
+    for o in ow.b: if o<st.flags.len: safety_util.push_u_uniq(&out,o)
   return out
- if root==NO || ei.rk!=RK_FIELD: return out
- if sm.tys[sm.tys[ei.ty].a].kind==K_STRUCT && !safety_pointer.view_record_ptr(sc,ptr): return out
- path=safety_pointer.pointer_path(sm,ptr); base=sm.einfo[path.base]
- if base.rk!=RK_LOCAL || base.ty==NO || sm.tys[base.ty].kind!=K_STRUCT: return out
- for p in st.pointers:
-  if p.src==root && p.field==path.off && p.own!=root: safety_util.push_u_uniq(&out,p.own)
+ if root!=NO:
+  if ei.rk==RK_FIELD && (safety_pointer.view_record_ptr(sc,ptr) || writable):
+   path=safety_pointer.pointer_path(sm,ptr); base=sm.einfo[path.base]
+   if base.rk==RK_LOCAL && base.ty!=NO && sm.tys[base.ty].kind==K_STRUCT:
+    for p in st.pointers:
+     if p.src==root && p.field==path.off && p.own!=root && (p.via.pid==0 || writable): safety_util.push_u_uniq(&out,p.own)
+    if out.len>0 || !writable: return out
+   if writable:
+    use ow=safety_borrow.expr_owners(sc,ptr,st)
+    for o in ow.b: if o<st.flags.len && o!=root && !safety_pointee.inherited(sc,st,ptr,o): safety_util.push_u_uniq(&out,o)
+    return out
+  if k==EK_INDEX:
+   bt=sm.einfo[sm.ctx.exprs[ptr].a].ty
+   if bt!=NO && sm.tys[bt].kind==K_SLICE:
+    use tgts=vec.new<uint>(); _=indirect_store_targets(sc,st,ptr,&tgts)
+    for o in tgts: if o!=root: safety_util.push_u_uniq(&out,o)
+  return out
+ if writable || (k in EK_INDEX,EK_DEREF):
+  use ow=safety_borrow.expr_owners(sc,ptr,st)
+  for o in ow.b: if o<st.flags.len: safety_util.push_u_uniq(&out,o)
  out
 
 retain_direct(sc *SCtx,st *State,id,actual,place,root,arg,idx uint,skip uint=NO) uses alloc mem io:
  sm=sc.sm; slot=NO
- use through=store_pointees(sc,st,actual,root)
+ use through=if sc.c_obn[idx]>0 || sc.c_oan[idx]>0: store_pointees(sc,st,actual,root) else: vec.new<uint>()
  ptr=safety_util.peel_casts(sm.ctx,actual); ei=sm.einfo[ptr]
  if ei.rk==RK_FIELD: slot=0
  if through.len>0 && slot<safety_pointer.PTR_ADDRESS:
-  for v in through: safety_pointee.add_flat_other(sc,st,v,idx,skip)
+  for j..through.len { v=through[j]; safety_pointee.add_flat_other(sc,st,v,idx,skip); _mark_ptr_param_inh(sc,st,v,idx,&through) }
   safety_pointer.retain_arg(sc,st,id,place,root,arg,idx)
  else: retain_store(sc,st,id,place,root,arg,idx,&through)
- if through.len==0: return
+ if through.len==0 || root==NO: return
  for i..sc.c_obn[idx]:
   owner=sc.c_bp[sc.c_obs[idx]+i]
   if safety_util.has_u(&through,owner): continue
@@ -456,22 +489,3 @@ slot_readonly(sum *safety_sum.SafetySum, fid, slot uint) bool:
   sp = sum.stores.spans[fid]
   for d..sp.n { if (sum.stores.rows[sp.start + d] & (1 << slot)) != 0: return false }
  true
-
-check_const_call_args(sc *SCtx, id, ea, rk, r1, r2, ed, eival uint) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || rk == RK_BUILTIN: return
- sm = sc.sm; ctx = sm.ctx
- // Fn passes the captured environment even with no explicit arguments.
- ct = sm.einfo[ea].ty
- if ct != NO && sm.tys[ct].kind == K_CLOSURE: check_const_value(sc, ea, NO)
- for ai..eival:
-  pi = safety_util.arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; pty = NO
-  if rk == RK_FN || rk == RK_METHOD:
-   if slot_readonly(sc.sum, r1, pi + 1): continue
-   f = &sm.fns[r1]; if pi < f.par_n: pty = sm.fparams[f.par_s + pi].ty
-  elif rk == RK_IFACE_CALL:
-   im = &sm.imethods[sm.ifaces[r1].im_s + r2]; if pi < im.par_n: pty = sm.fparams[im.par_s + pi].ty
-  elif rk == RK_ENUM_VAL:
-   vi = &sm.evars[sm.enums[r1].v_s + r2]; if ai < vi.f_n: pty = sm.vfields[vi.f_s + ai].ty
-  elif ct != NO && (sm.tys[ct].kind in K_FNPTR, K_CLOSURE):
-   t = sm.tys[ct]; if pi < t.b: pty = sm.tids[t.a + pi]
-  check_const_value(sc, av, pty)

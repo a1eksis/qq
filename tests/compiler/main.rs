@@ -1,4 +1,5 @@
 mod arenas;
+mod audit_soundness;
 mod borrows;
 mod builtins;
 mod cell;

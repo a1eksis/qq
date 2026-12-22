@@ -34,7 +34,7 @@ _thread_error(sc *safety_state.SCtx, ty, fi, ln, col uint, prefix, suffix str) b
  true
 
 // The same payload can occur behind a lock and in a directly shared field.
-// mode: 0 = ordinary, 1 = across thread boundary (Send), 2 = shared reads (Sync).
+// mode: 0 = ordinary, 1 = local Chan, 2 = across thread boundary (Send), 3 = shared reads (Sync).
 _thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>) bool uses alloc mem io:
  sm = sc.sm
  if ty == NO || ty == T_ERR: return false
@@ -42,7 +42,7 @@ _thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>)
  key = (ty << 2) | mode
  if safety_util.has_u(seen, key): return false
  seen.push(key)
- shared = mode == 2
+ shared = mode == 3
  t = sm.tys[ty]; k = t.kind
  if is_send_container(sm, ty):
   si = sm.structs[t.a]; name = si.orig_name
@@ -55,13 +55,15 @@ _thread_type(sc *safety_state.SCtx, ty, fi, ln, col, mode uint, seen *Vec<uint>)
    return _sync_error(sc, ty, fi, ln, col)
   // SharedLock and OneShot protect the payload with a mutex; SyncCell is an audited Sync boundary.
   for i..si.orig_n:
-   if _thread_type(sc, sm.tids[si.orig_s+i], fi, ln, col, if name=="Shared": 2 else: 1, seen): return true
+   if _thread_type(sc, sm.tids[si.orig_s+i], fi, ln, col, if name=="Shared": 3 elif mode==0 && name=="Chan": 1 else: 2, seen): return true
   return false
  if k == K_STRUCT:
   vb = sm.vec_buf_elem(ty)
   if vb != NO: return _thread_type(sc, vb, fi, ln, col, mode, seen)
  if shared && k == K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return _sync_error(sc, ty, fi, ln, col)
  if shared && drop_plan.explicit_close(sm, ty): return _sync_error(sc, ty, fi, ln, col)
+ if mode >= 2 && safety_flags.close_uses_state(sm, ty):
+  return _thread_error(sc, ty, fi, ln, col, "'", "' has a 'close()' method with 'uses state' and cannot run across threads (use par.SharedLock)")
  if mode > 0 && k == K_FNPTR && safety_flags.fnptr_uses_state(sm, ty):
   return _thread_error(sc, ty, fi, ln, col, "'", "' may access mutable global state ('uses state') across threads")
  if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sc, t.a, fi, ln, col, mode, seen)
@@ -137,7 +139,7 @@ check_par_call_send(sc *safety_state.SCtx, fid, call_id, fi, ln, col uint) uses 
  for i..f.sub_n:
   sub = sm.substs[f.sub_s+i]
   shared = (bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
-  if check_thread_type(sc, sub.ty, fi, ln, col, if shared: 2 else: 1): return
+  if check_thread_type(sc, sub.ty, fi, ln, col, if shared: 3 else: 2): return
  _par_worker_state(sc, fid, call_id, bn, fi, ln, col)
 
 ensure_iface_methods(sm *Sema, sid, iid, fi, ln, col uint) uses alloc mem io:

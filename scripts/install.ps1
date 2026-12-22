@@ -11,7 +11,7 @@ Install qq for the current user, or verify or remove an installation.
 param(
     [ValidateNotNullOrEmpty()][string]$Prefix = (Join-Path $HOME '.qq'),
     [Parameter(ParameterSetName='Install')][switch]$Update,
-    [Parameter(ParameterSetName='Install')][ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version,
+    [Parameter(ParameterSetName='Install')][ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+\z')][string]$Version,
     [Parameter(ParameterSetName='Check',Mandatory)][switch]$Check,
     [Parameter(ParameterSetName='Uninstall',Mandatory)][switch]$Uninstall,
     [switch]$ModifyPath,
@@ -33,6 +33,64 @@ if ($updater -and !$PSBoundParameters.ContainsKey('Prefix')) {
 }
 $docs = 'ai.txt','llms.txt','SPEC.md','STABILITY.md','LICENSE','skills/qq/SKILL.md'
 function Write-Note([string]$Message) { if (!$Quiet) { Write-Host $Message } }
+
+function Invoke-HttpsDownload([string]$Uri, [string]$OutFile) {
+    $proto = [Net.SecurityProtocolType]::Tls12
+    if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') { $proto = $proto -bor [Net.SecurityProtocolType]::Tls13 }
+    [Net.ServicePointManager]::SecurityProtocol = $proto
+    $cur = [Uri]$Uri
+    for ($hop = 0; $hop -lt 6; $hop++) {
+        if ($cur.Scheme -cne 'https') { throw "Refusing non-HTTPS URL: $cur" }
+        $req = [Net.HttpWebRequest]::Create($cur)
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'qq-installer'
+        $resp = $req.GetResponse()
+        try {
+            $code = [int]$resp.StatusCode
+            if ($code -in 301,302,303,307,308) {
+                $loc = $resp.Headers['Location']
+                if (!$loc) { throw 'Redirect missing Location header' }
+                $cur = [Uri]::new($cur, $loc)
+                continue
+            }
+            if ($code -lt 200 -or $code -ge 300) { throw "HTTP $code downloading $cur" }
+            $in = $resp.GetResponseStream()
+            $out = [IO.File]::Open($OutFile, 'Create', 'Write', 'None')
+            try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+            return
+        } finally { $resp.Dispose() }
+    }
+    throw 'Too many redirects'
+}
+
+function Expand-VerifiedZip([string]$ZipPath, [string]$ExpectedSha, [string]$TopName, [string]$DestDir) {
+    Add-Type -AssemblyName System.IO.Compression
+    $fs = [IO.File]::Open($ZipPath, 'Open', 'Read', 'None')
+    try {
+        $alg = [Security.Cryptography.SHA256]::Create()
+        try { $actual = ([BitConverter]::ToString($alg.ComputeHash($fs))).Replace('-','').ToLowerInvariant() }
+        finally { $alg.Dispose() }
+        if ($actual -cne $ExpectedSha) { throw 'Archive checksum mismatch' }
+        $fs.Position = 0
+        [void][IO.Directory]::CreateDirectory($DestDir)
+        $rootFull = [IO.Path]::GetFullPath((Join-Path $DestDir $TopName))
+        if (!$rootFull.EndsWith('\')) { $rootFull += '\' }
+        $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read, $true)
+        try {
+            foreach ($entry in $zip.Entries) {
+                if ($entry.FullName.Contains('..') -or $entry.FullName.StartsWith('/') -or $entry.FullName.StartsWith('\')) { throw "Unsafe archive entry: $($entry.FullName)" }
+                $dest = [IO.Path]::GetFullPath((Join-Path $DestDir $entry.FullName))
+                if (!$dest.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { throw "Archive entry outside root: $($entry.FullName)" }
+                if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { [void][IO.Directory]::CreateDirectory($dest); continue }
+                $parent = [IO.Path]::GetDirectoryName($dest)
+                if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
+                $es = $entry.Open()
+                $os = [IO.File]::Open($dest, 'CreateNew', 'Write', 'None')
+                try { $es.CopyTo($os) } finally { $os.Dispose(); $es.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
 
 function Get-ActiveSdk {
     $link = Get-Item -LiteralPath $bin -Force -ErrorAction SilentlyContinue
@@ -61,7 +119,7 @@ function Test-Sdk([string]$Dir) {
     try {
         $env:QQ_STD = $null
         $ver = & "$Dir/bin/qq.exe" --version
-        if ($LASTEXITCODE -ne 0 -or $ver -notmatch '^qq [0-9]+\.[0-9]+\.[0-9]+$') { throw 'Cannot run qq' }
+        if ($LASTEXITCODE -ne 0 -or ($ver -isnot [string]) -or $ver -cnotmatch '\Aqq [0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Cannot run qq' }
         $probe = & "$Dir/bin/qq.exe" find 'parse decimal' --json
         if ($LASTEXITCODE -ne 0 -or ($probe -join '') -notmatch 'parse_f64') { throw 'Cannot find the standard library' }
         $result.version = $ver.Substring(3)
@@ -121,10 +179,15 @@ function Remove-OldSdk([string]$Dir) {
                 Start-Sleep -Milliseconds 100
                 try { [IO.Directory]::Delete($env:QQ_RETIRED_SDK,$true); exit } catch {}
             }
-            [IO.File]::WriteAllText((Join-Path $env:QQ_RETIRED_SDK '.qq-retired'),[string]::Empty)
+            $it = Get-Item -LiteralPath $env:QQ_RETIRED_SDK -Force -ErrorAction SilentlyContinue
+            if ($it -and !($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $m = Join-Path $env:QQ_RETIRED_SDK '.qq-retired'
+                if (![IO.File]::Exists($m)) { [IO.File]::Open($m,'CreateNew','Write','None').Dispose() }
+            }
             [Console]::Error.WriteLine('qq: Close running qq processes and retry cleanup by running the installer again.')
         }
-        Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoNewWindow -ArgumentList '-NoProfile','-NonInteractive','-Command',$finish
+        $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        Start-Process $psExe -NoNewWindow -ArgumentList '-NoProfile','-NonInteractive','-Command',$finish
     } finally { Remove-Item Env:QQ_RETIRED_SDK }
 }
 
@@ -159,7 +222,7 @@ function Install-Sdk {
         ![IO.File]::Exists("$bundle/bin/qq.exe")) {
         $url = 'https://github.com/qq-core/qq/releases'
         $asset = if ($Version) { "download/v$Version" } else { 'latest/download' }
-        Invoke-WebRequest -UseBasicParsing "$url/$asset/SHA256SUMS.txt" -OutFile "$work/sums"
+        Invoke-HttpsDownload "$url/$asset/SHA256SUMS.txt" "$work/sums"
         $pattern = '^([0-9a-f]{64}) +qq-v([0-9]+\.[0-9]+\.[0-9]+)-x86_64-windows\.zip$'
         $rows = @(Get-Content -LiteralPath "$work/sums" | Where-Object { $_ -cmatch $pattern })
         if ($rows.Count -ne 1 -or $rows[0] -cnotmatch $pattern) { throw 'Expected one Windows x64 archive' }
@@ -183,11 +246,9 @@ function Install-Sdk {
         }
         $name = "qq-v$tag-x86_64-windows"
         Write-Note "Downloading qq $tag (Windows x64)"
-        Invoke-WebRequest -UseBasicParsing "$url/download/v$tag/$name.zip" -OutFile "$work/qq.zip"
-        if ((Get-FileHash -LiteralPath "$work/qq.zip" -Algorithm SHA256).Hash -ne $sha) { throw 'Archive checksum mismatch' }
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory("$work/qq.zip",$work)
-        $source = "$work/$name"
+        Invoke-HttpsDownload "$url/download/v$tag/$name.zip" "$work/qq.zip"
+        Expand-VerifiedZip "$work/qq.zip" $sha $name "$work/extract"
+        $source = "$work/extract/$name"
     }
 
     $stage = Join-Path $Prefix ('.sdk-' + [guid]::NewGuid().ToString('N'))
@@ -232,12 +293,17 @@ function Install-Sdk {
 }
 
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) { throw 'Requires 64-bit Windows' }
-$Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
-if ($Prefix -eq [IO.Path]::GetPathRoot($Prefix) -or $Prefix.TrimEnd('\') -eq $HOME -or $Prefix.Contains(';')) {
+$provider = $null; $drive = $null
+$Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix, [ref]$provider, [ref]$drive)
+if ($null -eq $provider -or $provider.Name -cne 'FileSystem' -or $Prefix.StartsWith('\\') -or
+    $Prefix -eq [IO.Path]::GetPathRoot($Prefix) -or $Prefix.TrimEnd('\') -eq $HOME -or
+    $Prefix.IndexOfAny(@(';', '%', "`r", "`n")) -ge 0) {
     throw 'Choose a dedicated local directory, such as ~/.qq'
 }
 $Prefix = $Prefix.TrimEnd('\')
 $bin = Join-Path $Prefix 'bin'
+$existing = Get-Item -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue
+if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected prefix link' }
 if (!$Check -and !$Uninstall) { [void][IO.Directory]::CreateDirectory($Prefix) }
 if (![IO.Directory]::Exists($Prefix)) {
     if ($Uninstall) {

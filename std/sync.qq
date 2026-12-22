@@ -233,7 +233,8 @@ Chan<T>._wait_empty(pos,want uint,sp *Atomic) uint uses sync:
 
 Chan<T>._send(val T,blk bool) bool uses sync:
  trust:
-  sbase=slots; pos=tail.load()
+  sbase=slots; if (sbase as uint)==0: return false
+  pos=tail.load()
   while true:
    if (pos&_CLOSED_BIT)!=0: return false
    i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
@@ -253,7 +254,8 @@ Chan<T>._send(val T,blk bool) bool uses sync:
 
 Chan<T>._recv(blk bool) ?T uses sync:
  trust:
-  sbase=slots; pos=head.load()
+  sbase=slots; if (sbase as uint)==0: return none
+  pos=head.load()
   while true:
    i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
    sl=&sbase[i]; want=(pos<<1)+1
@@ -344,14 +346,15 @@ pool_new(workers uint) Pool!thread uses alloc io sync panic:
   p.threads.push(th)
  Pool{state=p}
 
+Pool._st() *PoolState { assert((state as uint)!=0); state }
 /// Returns the number of worker threads in the pool.
-Pool.size() uint: state.nworkers
+Pool.size() uint: _st().nworkers
 /// Reports whether the pool has begun shutting down.
-Pool.is_closing() bool uses sync: state.closing_f.load()!=0
+Pool.is_closing() bool uses sync: _st().closing_f.load()!=0
 /// Wakes all threads waiting on the pool's condition variable.
 PoolState.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
 /// Wakes pool waiters so they can recheck their conditions.
-Pool.wake_all() uses sync: state.wake_all()
+Pool.wake_all() uses sync: _st().wake_all()
 pkg PoolState.begin_submit() bool uses sync:
  if (active.inc()&_CLOSED_BIT)==0: return true
  end_submit()
@@ -365,7 +368,7 @@ pkg PoolState.end_submit() uses sync:
 
 /// Sets `wait_set` to 1, then waits for `flag.load() == want`. Wake waiters with `wake_all()`.
 Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
- p=state; p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1)
+ assert((state as uint)!=0); p=state; p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1)
  while flag.load()!=want: p.pcv.wait(&p.pmu)
  _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
  p.pmu.unlock()
@@ -377,13 +380,13 @@ PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
  if !ok&&pending.sub(1)==1: wake_waiters()
  end_submit(); ok
 /// Queues `f(arg)`, waiting for space. Returns false if the pool is closing.
-Pool.submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,true)
+Pool.submit(f fn(uint),arg uint) bool uses mem sync: _st()._sub(f,arg,true)
 /// Queues `f(arg)` without waiting for space. Returns false on a full queue or closing pool.
-Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: state._sub(f,arg,false)
+Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: _st()._sub(f,arg,false)
 
 /// Waits for all pending jobs. A worker waiting on its own pool would wait for itself.
 Pool.wait() uses sync:
- p=state; if p.pending.load()==0: return
+ assert((state as uint)!=0); p=state; if p.pending.load()==0: return
  p.pmu.lock(); _=p.waiters.inc()
  while p.pending.load()>0: p.pcv.wait(&p.pmu)
  _=p.waiters.dec(); if p.closing_f.load()!=0: p.pcv.broadcast()
@@ -415,6 +418,7 @@ struct ParState:
 
 /// Splits `[0, n)` dynamically across `p` (zero heap allocation, nesting-safe).
 par_for(p *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
+ assert((p.state as uint)!=0)
  if n>0: sync_pool.run(p.state,n,f,ctx)
 
 _bo_worker(raw uint) uses mem sync panic:

@@ -125,7 +125,7 @@ impl Checker<'_> {
     /// Filter a store/mutation target mask: a by-value local with no external mutable pointers cannot write into a caller param.
     pub(super) fn dst_slot_mask(&self, arena: &Arena, mut id: ExprId, full: u64) -> u64 {
         if full == 0 { return 0; }
-        let mut seen = Vec::new();
+        let (mut seen, mut leaf_ty, mut projected) = (Vec::new(), NO_TY, false);
         loop {
             match arena.get_expr(id).0 {
                 Expr::AddrOf(i) | Expr::Try(i) => id = *i,
@@ -133,11 +133,15 @@ impl Checker<'_> {
                     let t = self.expr_ty[id.0 as usize];
                     seen.clear();
                     if t != NO_TY && has_ext_mut_ptr(&self.types, self.mod_meta(), t, &mut seen) { return full; }
+                    if !projected { leaf_ty = NO_TY; }
                     id = *inner;
                 }
-                Expr::Field { base, .. } | Expr::Index { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_) | Ty::Array { .. })) => id = *base,
+                Expr::Field { base, .. } | Expr::Index { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_) | Ty::Array { .. })) => {
+                    if !projected { leaf_ty = self.expr_ty[id.0 as usize]; projected = true; }
+                    id = *base;
+                }
                 Expr::Ident(_) if self.is_local_expr(id) => {
-                    let t = self.expr_ty[id.0 as usize];
+                    let t = if projected { leaf_ty } else { self.expr_ty[id.0 as usize] };
                     seen.clear();
                     return if t != NO_TY && !has_ext_mut_ptr(&self.types, self.mod_meta(), t, &mut seen) { 0 } else { full };
                 }

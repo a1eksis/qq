@@ -222,7 +222,18 @@ impl Checker<'_> {
     pub(in super::super) fn mark_inherited(&self, arena: &Arena, v: VarId, val: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
         let Some(owners) = st.borrows.get(&v) else { return };
         if owners.is_empty() { return; }
-        let receiver = self.returned_storage(arena, sum, val, sc).filter(|r| owners.contains(r));
+        let receiver = self.returned_storage(arena, sum, val, sc)
+            .or_else(|| {
+                let &ExprRes::MethodCall { recv, func } = self.expr_res.get(&val)? else { return None };
+                let i = func.0 as usize;
+                let vt = self.expr_ty[val.0 as usize];
+                let inner = (vt != NO_TY).then(|| self.types.unwrap_opt(vt).unwrap_or(vt))?;
+                let ok = super::thread::is_writable_ptr(&self.types, self.mod_meta(), self.types.get(inner))
+                    || matches!(self.types.get(inner), Ty::Slice { .. });
+                (ok && sum.fn_ret_borrows[i] == 1 && sum.fn_ret_arena[i] == 0)
+                    .then(|| self.place_root(arena, recv, sc, true))?
+            })
+            .filter(|r| owners.contains(r));
         for &root in owners {
             if receiver.is_some_and(|r| r != root) || self.inherited_owner(arena, val, sc, st, root) {
                 st.inherited.insert((v, root));
@@ -419,39 +430,53 @@ impl Checker<'_> {
     // stored at its own offset, never the other borrows of its container.
     pub(in super::super) fn store_pointees(&self, arena: &Arena, actual: ExprId, root: Option<VarId>, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Vec<VarId> {
         let ptr = peel_casts(arena, actual);
-        if !self.is_ty(ptr, |t| super::thread::is_writable_ptr(&self.types, self.mod_meta(), t)) { return Vec::new(); }
-        if self.is_local_expr(ptr) || matches!(arena.get_expr(ptr).0, Expr::Deref(_) | Expr::Index { .. })
-            || root.is_none() && matches!(arena.get_expr(ptr).0, Expr::AddrOf(_)) {
-            return self.pointer_values(arena, ptr, sum, sc, st, false).into_iter().filter(|p| root.is_some() || !sc.params.contains_key(&p.0)).map(|p| p.0).collect();
+        let writable = self.is_ty(ptr, |t| super::thread::is_writable_ptr(&self.types, self.mod_meta(), t));
+        let mut out = Vec::new();
+        if writable && (self.is_local_expr(ptr) || matches!(arena.get_expr(ptr).0, Expr::Deref(_) | Expr::Index { .. })
+            || root.is_none() && matches!(arena.get_expr(ptr).0, Expr::AddrOf(_))) {
+            for p in self.pointer_values(arena, ptr, sum, sc, st, false) {
+                if root.is_some() || !sc.params.contains_key(&p.0) { Self::push_target(&mut out, p.0); }
+            }
+            if out.is_empty() {
+                if let Some(v) = root {
+                    if self.is_local_expr(ptr) { Self::push_direct_borrows(st, v, &mut out); }
+                    else if let Expr::Index { base, .. } = *arena.get_expr(ptr).0
+                        && self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) {
+                        for o in self.indirect_store_targets(arena, ptr, sum, sc, st).0 { if o != v { Self::push_target(&mut out, o); } }
+                    }
+                } else {
+                    for o in self.expr_owners(arena, ptr, sum, sc, st).0 { Self::push_target(&mut out, o); }
+                }
+            }
+            return out;
         }
-        let Some(v) = root else { return Vec::new() };
-        if !matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..))) { return Vec::new(); }
-        if self.is_ty(ptr, |t| matches!(t, Ty::Ptr { inner, .. } if matches!(self.types.get(*inner), Ty::Struct(_)))) && !self.view_record_ptr(sum, ptr) { return Vec::new(); }
-        let (base, off) = self.pointer_path(arena, ptr);
-        if !self.is_local_expr(base) || !self.is_ty(base, |t| matches!(t, Ty::Struct(_))) { return Vec::new(); }
-        st.pointers.iter().filter_map(|&(src, k, owner, _)| (src == v && k == off && owner != v).then_some(owner)).collect()
+        if let Some(v) = root {
+            if matches!(self.expr_res.get(&ptr), Some(ExprRes::FieldAccess(..)))
+                && (self.view_record_ptr(sum, ptr) || writable) {
+                let (base, off) = self.pointer_path(arena, ptr);
+                if self.is_local_expr(base) && self.is_ty(base, |t| matches!(t, Ty::Struct(_))) {
+                    for &(src, k, owner, ref via) in &st.pointers {
+                        if src == v && k == off && owner != v && (via.is_none() || writable) { Self::push_target(&mut out, owner); }
+                    }
+                    if !out.is_empty() || !writable { return out; }
+                }
+                if writable {
+                    for o in self.expr_owners(arena, ptr, sum, sc, st).0 {
+                        if o != v && !st.inherited.contains(&(v, o)) { Self::push_target(&mut out, o); }
+                    }
+                    return out;
+                }
+            }
+            if let Expr::Index { base, .. } = *arena.get_expr(ptr).0
+                && self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) {
+                for o in self.indirect_store_targets(arena, ptr, sum, sc, st).0 { if o != v { Self::push_target(&mut out, o); } }
+            }
+            return out;
+        }
+        if writable || matches!(arena.get_expr(ptr).0, Expr::Index { .. } | Expr::Deref(_)) {
+            for o in self.expr_owners(arena, ptr, sum, sc, st).0 { Self::push_target(&mut out, o); }
+        }
+        out
     }
 
-    // Packing a pointer into a fresh record behaves like the literal. Share
-    // one budget across the tree so recursive and repeated calls stay bounded.
-    pub(in super::super) fn packs_record(&self, arena: &Arena, sum: &SafetySummaries, f: FnId, budget: &mut u8) -> bool {
-        let sig = &self.fns[f.0 as usize];
-        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.fallible || !sum.is_owning_ty(&self.types, sig.ret)
-            || sig.params.iter().any(|p| sum.is_owning_ty(&self.types, p.1)) { return false; }
-        self.getter_result(arena, f).is_some_and(|v| matches!(arena.get_expr(v).0, Expr::StructLit { .. })
-            && self.packed_value(arena, sum, v, budget))
-    }
-
-    fn packed_value(&self, arena: &Arena, sum: &SafetySummaries, v: ExprId, budget: &mut u8) -> bool {
-        if *budget == 0 { return false; }
-        *budget -= 1;
-        match arena.get_expr(v).0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
-            Expr::Ident(_) => self.is_local_expr(v),
-            Expr::StructLit { fields, .. } => fields.iter().all(|a| self.packed_value(arena, sum, a.value, budget)),
-            Expr::Call { args, .. } => matches!(self.expr_res.get(&v), Some(ExprRes::Fn(f))
-                if self.packs_record(arena, sum, *f, budget) && args.iter().all(|a| self.packed_value(arena, sum, a.value, budget))),
-            _ => false,
-        }
-    }
 }

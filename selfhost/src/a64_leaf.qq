@@ -1,13 +1,41 @@
 /// Shape checks for inlining small AArch64 callees. Caller-specific rules stay at the use site.
-import a64_gen.*; import ast.*; import tys.*
+import a64_gen.*; import a64_opt15; import ast.*; import tys.*
+
+pkg unwrap_body(sm *Sema, bs, bn uint) (uint, uint):
+ s = bs; n = bn
+ for _u..4:
+  if n != 1: break
+  st = sm.ctx.stmts[sm.ctx.ids[s]]
+  if st.kind == SK_TRUST { s = st.a; n = st.b }
+  elif st.kind == SK_MATCH && st.c == 1 && sm.ctx.exprs[st.a].kind == EK_INT:
+   ar = sm.ctx.arms[st.b]
+   if ar.p_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD && sm.pinfo[ar.p_s].b_n == 0 && drop_plan.match_drops_of(sm, st.b).1 == 0 { s = ar.b_s; n = ar.b_n }
+   else: break
+  else: break
+ (s, n)
 
 pkg body_expr(sm *Sema, sid uint) uint:
- st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+ st = sm.ctx.stmts[sid]
+ for _u..3:
+  if st.kind == SK_TRUST && st.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[st.a]] }
+  elif st.kind == SK_MATCH && st.c == 1 && sm.ctx.exprs[st.a].kind == EK_INT { ar = sm.ctx.arms[st.b]; if ar.p_n == 1 && ar.b_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD && sm.pinfo[ar.p_s].b_n == 0 && drop_plan.match_drops_of(sm, st.b).1 == 0 { st = sm.ctx.stmts[sm.ctx.ids[ar.b_s]] } else { break } }
+  else: break
  be = if st.kind == SK_EXPR: st.a elif st.kind == SK_RETURN && st.a != NO: st.a else: NO
- if be != NO { ex = sm.ctx.exprs[be]; if ex.kind == EK_TRUST && ex.b == 1 { st2 = sm.ctx.stmts[sm.ctx.ids[ex.a]]; be = if st2.kind == SK_EXPR: st2.a elif st2.kind == SK_RETURN && st2.a != NO: st2.a else: NO } }
+ for _u..3:
+  if be == NO: break
+  ex = sm.ctx.exprs[be]
+  if ex.kind == EK_TRUST && ex.b == 1 { st2 = sm.ctx.stmts[sm.ctx.ids[ex.a]]; be = if st2.kind == SK_EXPR: st2.a elif st2.kind == SK_RETURN && st2.a != NO: st2.a else: NO }
+  elif ex.kind == EK_MATCH && ex.c == 1 && sm.ctx.exprs[ex.a].kind == EK_INT { ar = sm.ctx.arms[ex.b]; if ar.p_n == 1 && ar.b_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD && sm.pinfo[ar.p_s].b_n == 0 && drop_plan.match_drops_of(sm, ex.b).1 == 0 { st2 = sm.ctx.stmts[sm.ctx.ids[ar.b_s]]; be = if st2.kind == SK_EXPR: st2.a elif st2.kind == SK_RETURN && st2.a != NO: st2.a else: NO } else { break } }
+  else: break
  be
 
-pkg tail_if(sm *Sema, sid uint) uint { st = sm.ctx.stmts[sid]; if st.kind == SK_TRUST && st.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[st.a]] }; if st.kind == SK_IF: st.a else: NO }
+pkg tail_if(sm *Sema, sid uint) uint:
+ st = sm.ctx.stmts[sid]
+ for _u..3:
+  if st.kind == SK_TRUST && st.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[st.a]] }
+  elif st.kind == SK_MATCH && st.c == 1 && sm.ctx.exprs[st.a].kind == EK_INT { ar = sm.ctx.arms[st.b]; if ar.p_n == 1 && ar.b_n == 1 && sm.ctx.pats[ar.p_s].kind == PK_WILD && sm.pinfo[ar.p_s].b_n == 0 && drop_plan.match_drops_of(sm, st.b).1 == 0 { st = sm.ctx.stmts[sm.ctx.ids[ar.b_s]] } else { break } }
+  else: break
+ if st.kind == SK_IF: st.a else: NO
 
 _is_pure_if_id(sm *Sema, if_id, rty, lim uint, nodes *uint) bool:
  d = sm.ctx.ifs[if_id]; if a64_inl.is_csel_if(sm, if_id, rty): return expr_ok(sm, d.cond, 0, lim, nodes, false)
@@ -35,9 +63,14 @@ pkg expr_ok(sm *Sema, id, depth, lim uint, nodes *uint, allow_if bool) bool uses
   if ci.rk == RK_FN && ex.ival == 1 && (a64_inl.is_bitcast_fn(sm, ci.r1) || a64_for.fp_unary_op(sm, ci.r1) != 0): return expr_ok(sm, sm.ctx.cargs[ex.d].val, depth + 1, lim, nodes, allow_if)
   if depth < 2 && ci.rk == RK_FN && ex.ival <= 4:
    cf = sm.fns[ci.r1]
-   if cf.body_n == 1 && cf.recv == NO && cf.par_n == ex.ival && cf.nlocals == cf.par_n && !cf.fallible && cf.req_n == 0 && cf.ens_n == 0 && cf.ret_lid == NO && cf.ret != T_VOID && is_scalar(sm, cf.ret) && a64_chk.inl_ro_ok(sm, ci.r1):
-    for pi..cf.par_n { if !is_scalar(sm, sm.fparams[cf.par_s + pi].ty) || !expr_ok(sm, sm.ctx.cargs[ex.d + pi].val, depth + 1, lim, nodes, false): return false }
-    cbe = body_expr(sm, sm.ctx.ids[cf.body_s]); return cbe != NO && expr_ok(sm, cbe, depth + 1, lim, nodes, false)
+   if cf.recv == NO && cf.par_n == ex.ival && !cf.fallible && cf.req_n == 0 && cf.ens_n == 0 && cf.ret_lid == NO && cf.ret != T_VOID && is_scalar(sm, cf.ret) && !drop_plan.fn_has_drops(sm, ci.r1) && a64_chk.inl_ro_ok(sm, ci.r1):
+    cbs, cbn = unwrap_body(sm, cf.body_s, cf.body_n)
+    if (cbn == 1 && cf.nlocals == cf.par_n) || (cbn == 2 && cf.nlocals == cf.par_n + 1):
+     for pi..cf.par_n { if !is_scalar(sm, sm.fparams[cf.par_s + pi].ty) || !expr_ok(sm, sm.ctx.cargs[ex.d + pi].val, depth + 1, lim, nodes, false): return false }
+     if cbn == 2:
+      s0 = sm.ctx.stmts[sm.ctx.ids[cbs]]; si0 = sm.sinfo[sm.ctx.ids[cbs]]
+      if s0.kind != SK_ASSIGN || !si0.is_new || s0.b != AO_SET || si0.var_id != cf.par_n || !is_scalar(sm, si0.var_ty) || !expr_ok(sm, s0.c, depth + 1, lim, nodes, false): return false
+     cbe = body_expr(sm, sm.ctx.ids[cbs + cbn - 1]); return cbe != NO && expr_ok(sm, cbe, depth + 1, lim, nodes, false)
   return false
  if k == EK_TRUST && ex.b == 1 { st = sm.ctx.stmts[sm.ctx.ids[ex.a]]; return st.kind == SK_EXPR && expr_ok(sm, st.a, depth + 1, lim, nodes, allow_if) }
  k == EK_IF && allow_if && _is_pure_if_id(sm, ex.a, sm.einfo[id].ty, lim, nodes)
@@ -58,18 +91,19 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem
  f = sm.fns[fid]
  if f.par_n == 3 && bk_util.is_run_proc_stderr(sm, &f): return false
  if f.body_n == 3 && !is_m && a64_inl.is_bitcast_fn(sm, fid): return true
- big_f64 = allow_if && f.body_n > 6 && f.body_n <= 14 && f.par_n == 1 && f.recv == NO && f.ret == T_F64 && f.nlocals <= 6
- if f.body_n < 1 || (f.body_n > 6 && !big_f64) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
- if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (f.body_n != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
+ bs, bn = unwrap_body(sm, f.body_s, f.body_n)
+ big_f64 = allow_if && bn > 6 && bn <= 14 && f.par_n == 1 && f.recv == NO && f.ret == T_F64 && f.nlocals <= 6
+ if bn < 1 || (bn > 6 && !big_f64) || f.par_n > 4 || f.nlocals > 8 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
+ if f.ret == T_VOID || is_reg_opt(sm, f.ret) || (!is_scalar(sm, f.ret) && (bn != 1 || sm.ty_size(f.ret) > 16)) || (is_m && f.recv == NO): return false
  if !params_ok(sm, f.par_s, f.par_n): return false
- if f.body_n == 1:
+ if bn == 1:
   if f.nlocals > f.par_n: return false
-  sid0 = sm.ctx.ids[f.body_s]; be = body_expr(sm, sid0)
+  sid0 = sm.ctx.ids[bs]; be = body_expr(sm, sid0)
   if be == NO { if !allow_if || !is_scalar(sm, f.ret): return false; iid = tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes) }
   bee = sm.ctx.exprs[be]; nodes = 0; return expr_ok(sm, be, 0, if bee.kind == EK_BINARY && bee.a == BO_OR: 72 else: 28, &nodes, allow_if)
- lim = if big_f64: 160 elif f.body_n <= 2: 28 elif f.ret == T_F64: 96 else: 48; nodes = 0; nl = f.par_n
- for k..(f.body_n - 1):
-  sid = sm.ctx.ids[f.body_s + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+ lim = if big_f64: 160 elif bn <= 2: 28 elif f.ret == T_F64: 96 else: 48; nodes = 0; nl = f.par_n
+ for k..(bn - 1):
+  sid = sm.ctx.ids[bs + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
   if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
   if st.kind == SK_IF:
    if !allow_if || !is_scalar(sm, f.ret): return false
@@ -79,15 +113,27 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem
    elif big_f64 && d.th_n <= 3 { for j..d.th_n { jid = sm.ctx.ids[d.th_s + j]; if !_is_inl_set(sm, sm.ctx.stmts[jid], sm.sinfo[jid], f.par_n, nl, lim, &nodes): return false } }
    else: return false
   elif big_f64 && !si.is_new && _is_inl_set(sm, st, si, f.par_n, nl, lim, &nodes): continue
+  elif !big_f64 && ((st.kind == SK_ASSIGN && !si.is_new) || st.kind == SK_INCDEC) && mut_stmt(sm, fid, sid, f.par_n, &nl, &nodes): continue
   else:
    rhs = if st.kind == SK_ASSIGN && si.is_new && st.b == AO_SET: st.c elif st.kind == SK_DECL && st.b != NO: st.b else: NO
    if rhs == NO || si.var_id != nl || nl >= 8 || !is_scalar(sm, si.var_ty) || !expr_ok(sm, rhs, 0, lim, &nodes, allow_if): return false
    nl++
  if nl != f.nlocals: return false
- lsid = sm.ctx.ids[f.body_s + f.body_n - 1]; be = body_expr(sm, lsid)
+ lsid = sm.ctx.ids[bs + bn - 1]; be = body_expr(sm, lsid)
  if be != NO: return expr_ok(sm, be, 0, lim, &nodes, allow_if)
  if !allow_if || !is_scalar(sm, f.ret): return false
  iid = tail_if(sm, lsid); iid != NO && _is_pure_if_id(sm, iid, f.ret, lim, &nodes)
+
+pkg fn_has_mem_wr(sm *Sema, fid uint) bool:
+ f = sm.fns[fid]
+ bs, bn = unwrap_body(sm, f.body_s, f.body_n)
+ for k..bn:
+  sid = sm.ctx.ids[bs + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+  if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
+  if (st.kind == SK_ASSIGN && !si.is_new) || st.kind == SK_INCDEC:
+   ae = sm.ctx.exprs[st.a]; aei = sm.einfo[st.a]
+   if ae.kind != EK_IDENT || aei.rk != RK_LOCAL: return true
+ false
 
 _is_mut_lhs(sm *Sema, eid, par_n uint, nodes *uint) bool:
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; if !is_scalar(sm, ei.ty): return false
@@ -132,10 +178,15 @@ _is_void_s(sm *Sema, fid, sid, depth uint, nodes *uint) bool:
  false
 
 pkg can_inline_void(sm *Sema, cur_fn, fid uint, is_m bool) bool uses mem:
- if fid == cur_fn { return false }; if !is_m && a64_inl_cold.match_scalar_store_fn(sm, fid).ok: return true
- f = sm.fns[fid]; if f.ret != T_VOID || f.body_n < 1 || f.body_n > 2 || f.par_n > 4 || f.nlocals != f.par_n || f.fallible || f.req_n != 0 || f.ens_n != 0 || (is_m && f.recv == NO): return false
+ if fid == cur_fn { return false }
+ if !is_m && a64_inl_cold.match_scalar_store_fn(sm, fid).ok: return true
+ if is_m && a64_opt15.match_direct_store(sm, fid, true).ok: return true
+ f = sm.fns[fid]; if f.ret != T_VOID || f.par_n > 4 || f.fallible || f.req_n != 0 || f.ens_n != 0 || (is_m && f.recv == NO): return false
+ bs, bn = unwrap_body(sm, f.body_s, f.body_n)
+ if bn == 0 && !drop_plan.fn_has_drops(sm, fid): return true
+ if bn < 1 || bn > 2 || f.nlocals != f.par_n: return false
  if !params_ok(sm, f.par_s, f.par_n): return false
- nodes = 0; for i..f.body_n { if !_is_void_s(sm, fid, sm.ctx.ids[f.body_s + i], 0, &nodes): return false }; true
+ nodes = 0; for i..bn { if !_is_void_s(sm, fid, sm.ctx.ids[bs + i], 0, &nodes): return false }; true
 
 // --- Pure-leaf loop-capable inliner eligibility (respects EFF_SYNC; rejects atomics) ---
 struct _LlScan: stmts, rets uint, has_loop bool, loc_tys uint[8]

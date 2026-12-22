@@ -641,9 +641,9 @@ def program():
     source = ["import std/par", _TRACE]
     calls, rows = ["main() uses alloc sync panic state mem io:"], []
 
-    def trial(name, body, events, extra_eff=""):
-        eff = "alloc sync panic state" + ((" " + extra_eff) if extra_eff else "")
-        source.extend((f"{name}() uses {eff}:", *body, " record(9)"))
+    def trial(name, body, events):
+        # Sequential trace harness: Leaf.close() mutates unsynchronized trace globals, so par.* handle trials opt into mem.
+        source.extend((f"{name}() uses alloc sync panic state mem:", *body, " record(9)"))
         calls.append(f" {name}(); print_u(trace); print_u(count); trace=0; count=0")
         rows.append((name, events))
 
@@ -658,9 +658,7 @@ def program():
                     body.append(" b.set(Leaf{2})")
                 if take:
                     body.append(" if v=b.take_last() { record(v.n+2) } else { trap() }")
-                # Leaf.close() mutates unsynchronized trace globals, so Shared<Leaf> needs an explicit mem opt-in here.
-                trial(f"{factory}_replace_{replace_at}_take_{int(take)}", body, _shared_events(replace_at, take),
-                      "mem" if factory == "shared" else "")
+                trial(f"{factory}_replace_{replace_at}_take_{int(take)}", body, _shared_events(replace_at, take))
 
     for take in (False, True):
         body = [

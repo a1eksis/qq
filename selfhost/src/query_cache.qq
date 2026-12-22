@@ -72,6 +72,11 @@ _overwrite<T>(a *Vec<T>,b const *Vec<T>) uses mem:
  assert(!T.has_close && b.len<=a.len)
  if b.len!=0: memcpy(a.ptr as *byte,b.ptr as const *byte,b.len*T.size)
 
+_append_raw<T>(a *Vec<T>,b const *Vec<T>) uses alloc mem:
+ assert(!T.has_close)
+ if b.len==0: return
+ a.reserve(b.len); memcpy((a.ptr+a.len*T.size) as *byte,b.ptr as const *byte,b.len*T.size); a.len+=b.len
+
 // Watch has verified every dependency, directory and requested root except
 // the first source. Reuse the load order only if its outgoing edges agree.
 Plan.reparse(ctx *Ctx) bool uses alloc mem io:
@@ -110,28 +115,29 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
  for f in Counts.fields: if f.ptr(&root).len!=f.get(e.end.counts): same=false
  if same:
   for f in Counts.fields: _overwrite(f.ptr(ctx),f.ptr(&root))
- elif !_reshape(ctx,&root,toks,ind,&psc,&refs): return false
+ elif !_reshape(ctx,&root,toks,ind,&psc): return false
  // Release the previous edit only after overwriting its last parsed views.
  ctx.edited.rewind(PoolMark{})
- ctx.edited.chunks.extend_slice(root.sp.chunks.as_slice())
+ _append_raw(&ctx.edited.chunks,&root.sp.chunks)
  root.sp.chunks.clear()
  true
 
 // A changed table boundary renumbers later nodes. Parse the verified source
 // bytes in the same order, retaining only file identities and import edges.
-Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch,refs *Vec<str>) bool uses alloc mem io:
+Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch) bool uses alloc mem io:
  tail=Tail{copy=pool_new()}
  tail.save(self,ctx,0)
  if tail.end==0: return false
  targets=vec.with_cap<uint>(ctx.imports.len)
  for imp in ctx.imports: targets.push(imp.target)
  rewind(ctx,0,true)
+ use r=vec.new<str>()
  for i..tail.end:
   p=tail.rows[tail.end-i-1]
   path=ctx.sp.dup(p.path); ctx.files[i].path=path
   name=ctx.sp.dup(p.name)
   if i==0:
-   for f in Counts.fields: f.ptr(ctx).extend_slice(f.ptr(root).as_slice())
+   for f in Counts.fields: _append_raw(f.ptr(ctx),f.ptr(root))
    ctx.mods.push(Mod{=name imp_n=ctx.imports.len decl_n=ctx.decls.len has_pkg=root.mods[0].has_pkg})
   else:
    lex.Lexer{=ctx file=i out=&toks indents=&ind}.scan()
@@ -140,8 +146,8 @@ Plan._reshape(ctx,root *Ctx,toks Vec<tok.Tok>,ind Vec<uint>,psc *prs.Scratch,ref
   ctx.mods[i].origin=p.origin
   ctx.mods[i].is_std=p.trusted
   ctx.mods[i].sdk_fallback=p.sdk_fallback
-  refs.clear(); refs.extend_slice(tail.names[p.first..p.first+p.n])
-  record(ctx,p.prelude,refs)
+  r.clear(); r.extend_slice(tail.names[p.first..p.first+p.n])
+  record(ctx,p.prelude,&r)
  if ctx.imports.len!=targets.len { rewind(ctx,0); return false }
  for i..targets.len: ctx.imports[i].target=targets[i]
  true

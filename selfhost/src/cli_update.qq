@@ -20,8 +20,11 @@ _valid_ver(s str) bool:
 _ps_exe(sp *Pool) str uses io alloc mem:
  if sr = os.env("SystemRoot"):
   if sr.len > 0:
-   cand = pkg_cache.join_raw(sp, sr, "System32/WindowsPowerShell/v1.0/powershell.exe")
-   if fs.path_kind(cand) == fs.PK_FILE: return cand
+   sc = pkg_cache.canon(sp, sr)
+   if sc.len >= 3 && source_path.volume(sc) == 2:
+    err = ""
+    cand = pkg_cache.require_under(sp, sc, "System32/WindowsPowerShell/v1.0/powershell.exe", false, &err)
+    if cand.len > 0 && err.len == 0 && fs.path_kind(cand) == fs.PK_FILE: return cand
  ""
 
 _fail(as_json bool, code, msg str, rc int) int uses io:
@@ -50,7 +53,10 @@ run(st, n uint) int uses io alloc mem:
  win = source_path.volume(ec) != 0 || source_path.on_windows()
  ed = source_path.parent(ec, win)
  root = source_path.parent(ed, win)
- if ed == root: return _fail(as_json, "unmanaged_install", "qq update: invalid install layout", 1)
+ ed_leaf = path_base(ed); root_leaf = path_base(root)
+ want_ed = if win: "bin" else: "libexec"
+ if ed == root || ed_leaf != want_ed || !str.starts_with(root_leaf, ".sdk-"):
+  return _fail(as_json, "unmanaged_install", "qq update: invalid install layout", 1)
  marker = pkg_cache.join_raw(&sp, root, ".qq-installed")
  if fs.path_kind(marker) != fs.PK_FILE: return _fail(as_json, "unmanaged_install", "qq update: this qq binary is not managed by the official installer", 1)
  bin_dir = pkg_cache.join_raw(&sp, root, "bin")

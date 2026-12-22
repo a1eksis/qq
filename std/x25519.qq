@@ -4,6 +4,7 @@
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
 /// 5x51-bit `umulh` field arithmetic and 100% branchless constant-time ladder.
 
+import std/crypto
 import std/ed25519 as ed
 import std/pq
 import std/rand
@@ -69,7 +70,7 @@ _ladder(sk,pk str,out []byte):
   dm=(z2[k]^z3[k])&m; z2[k]^=dm; z3[k]^=dm
  ed.fe_inv(&t0,&z2); ed.fe_mul(&t1,&x2,&t0)
  ed.fe_to_bytes(&t1,out)
- for i..32: e[i]=0
+ crypto.ct_zero_slice(e[..])
 
 /// Raw RFC 7748 `X25519(sk, pk)` scalar multiplication (permits all-zero output for RFC test vectors).
 x25519_raw(sk,pk,out []byte)!badlen:
@@ -113,8 +114,8 @@ hybrid_encaps_derand_str(ek,m,xsk str,ct,ss []byte)!badlen|badkey|loworder:
  ek_b byte[1184]; m_b byte[32]
  for i..1184 { ek_b[i]=ek[i] }; for i..32 { m_b[i]=m[i] }
  ek_ok=true
- pq.mlkem768_encaps_derand(ek_b[..],m_b[..],ct[..pq.CT_BYTES],ss[..pq.SS_BYTES]) catch { badlen: { for i..32 { m_b[i]=0 }; fail badlen } badkey: ek_ok=false }
- for i..32: m_b[i]=0
+ pq.mlkem768_encaps_derand(ek_b[..],m_b[..],ct[..pq.CT_BYTES],ss[..pq.SS_BYTES]) catch { badlen: { crypto.ct_zero_slice(m_b[..]); fail badlen } badkey: ek_ok=false }
+ crypto.ct_zero_slice(m_b[..])
  if !ek_ok: fail badkey
  ok=true
  x25519_str(xsk,ek[pq.EK_BYTES..HYBRID_EK_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
@@ -136,8 +137,8 @@ hybrid_decaps_str(dk,ct str,ss []byte)!badlen|badkey|loworder:
  dk_b byte[2400]; ct_b byte[1088]
  for i..2400 { dk_b[i]=dk[i] }; for i..1088 { ct_b[i]=ct[i] }
  dk_ok=true
- pq.mlkem768_decaps(dk_b[..],ct_b[..],ss[..pq.SS_BYTES]) catch { badlen: { for i..2400 { dk_b[i]=0 }; fail badlen } badkey: dk_ok=false }
- for i..2400: dk_b[i]=0
+ pq.mlkem768_decaps(dk_b[..],ct_b[..],ss[..pq.SS_BYTES]) catch { badlen: { crypto.ct_zero_slice(dk_b[..]); fail badlen } badkey: dk_ok=false }
+ crypto.ct_zero_slice(dk_b[..])
  if !dk_ok: fail badkey
  ok=true
  x25519_str(dk[pq.DK_BYTES..HYBRID_DK_BYTES],ct[pq.CT_BYTES..HYBRID_CT_BYTES],ss[pq.SS_BYTES..HYBRID_SS_BYTES]) catch { badlen: fail badlen loworder: ok=false }
@@ -155,27 +156,25 @@ hybrid_decaps(dk,ct,ss []byte)!badlen|badkey|loworder:
 hybrid_keygen(ek,dk []byte)!badlen|rand uses io:
  if ek.len!=HYBRID_EK_BYTES||dk.len!=HYBRID_DK_BYTES: fail badlen
  d byte[32]; z byte[32]; xsk byte[32]
+ defer { crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]); crypto.ct_zero_slice(xsk[..]) }
  rand.fill_random(d[..])?; rand.fill_random(z[..])?; rand.fill_random(xsk[..])?
  hybrid_keygen_derand(d[..],z[..],xsk[..],ek,dk)?
- for i..32 { d[i]=0; z[i]=0; xsk[i]=0 }
 
 /// Randomized TLS 1.3 `X25519MLKEM768` hybrid encapsulation with read-only `str` `ek` (no `E132`).
 hybrid_encaps_str(ek str,ct,ss []byte)!badlen|badkey|loworder|rand uses io:
  if ek.len!=HYBRID_EK_BYTES||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
  m byte[32]; xsk byte[32]
+ defer { crypto.ct_zero_slice(m[..]); crypto.ct_zero_slice(xsk[..]) }
  rand.fill_random(m[..])?; rand.fill_random(xsk[..])?
- r_ok=0; hybrid_encaps_derand_str(ek,m[..] as str,xsk[..] as str,ct,ss) catch { badlen: r_ok=1 badkey: r_ok=2 loworder: r_ok=3 }
- for i..32 { m[i]=0; xsk[i]=0 }
- match r_ok { 1: fail badlen, 2: fail badkey, 3: fail loworder, _: {} }
+ hybrid_encaps_derand_str(ek,m[..] as str,xsk[..] as str,ct,ss)?
 
 /// Randomized TLS 1.3 `X25519MLKEM768` hybrid encapsulation via OS CSPRNG.
 hybrid_encaps(ek,ct,ss []byte)!badlen|badkey|loworder|rand uses io:
  if ek.len!=HYBRID_EK_BYTES||ct.len!=HYBRID_CT_BYTES||ss.len!=HYBRID_SS_BYTES: fail badlen
  m byte[32]; xsk byte[32]
+ defer { crypto.ct_zero_slice(m[..]); crypto.ct_zero_slice(xsk[..]) }
  rand.fill_random(m[..])?; rand.fill_random(xsk[..])?
- r_ok=0; hybrid_encaps_derand(ek,m[..],xsk[..],ct,ss) catch { badlen: r_ok=1 badkey: r_ok=2 loworder: r_ok=3 }
- for i..32 { m[i]=0; xsk[i]=0 }
- match r_ok { 1: fail badlen, 2: fail badkey, 3: fail loworder, _: {} }
+ hybrid_encaps_derand(ek,m[..],xsk[..],ct,ss)?
 
 _from_hex(hx str,out []byte):
  if hx.len<out.len*2: return

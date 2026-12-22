@@ -307,10 +307,16 @@ impl Checker<'_> {
         }
         let en = &self.types.enums[eid.0 as usize];
         let mut owners_to_bind = Vec::new();
+        let mut bad_interior = false;
         bindings(first, en, &mut |i, b, ty| {
             let bv = sc.def_var((8 + i as u32, a.span.start), b);
             if sum.is_move_ty(&self.types, ty) {
-                if borrowed { sc.match_owners.push((bv, false)); } else if sum.is_owning_ty(&self.types, ty) { owners_to_bind.push((i, bv, ty)); }
+                if borrowed {
+                    if !sc.in_trust && !sc.fn_has_mem && super::safety::thread::has_interior_mut(&self.types, self.mod_meta(), ty, &mut Vec::new()) {
+                        bad_interior = true;
+                    }
+                    sc.match_owners.push((bv, false));
+                } else if sum.is_owning_ty(&self.types, ty) { owners_to_bind.push((i, bv, ty)); }
             } else if !is_escape_ty(&self.types, ty, &mut Vec::new()) {
                 st.bind(bv, false, false, OwnerPair::default());
                 return;
@@ -321,6 +327,7 @@ impl Checker<'_> {
             st.bind(bv, esc, pa, owners);
             self.note_const_view(bv, ty, st);
         });
+        if bad_interior { self.emit_e123(sc, arm.0, a.span, "cannot borrow interior-mutable payload by value through pointer".into()); }
         if !takes {
             if self.binding_dest(arena, arm.0, true, sum) == Dest::Move {
                 if self.closes_borrow(sum, sty) { self.check_live_borrow(sc, st, arm.0, a.span, own.0.iter().copied()); }
@@ -328,6 +335,7 @@ impl Checker<'_> {
             }
             return;
         }
+        let en = &self.types.enums[eid.0 as usize];
         let mut skipped = Vec::new();
         ignored(&a.pat, en, |j, i, t| {
             if sum.is_owning_ty(&self.types, t) { skipped.push((j, i, t)); }

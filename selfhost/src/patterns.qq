@@ -119,7 +119,7 @@ track_param(sc *safety_state.SCtx, st *safety_state.State, vid, ty uint) uses al
  st.flags[vid] = st.flags[vid] | safety_state.FL_EDGED
  st.borrows.push(safety_state.BEdge{src=vid own=vid})
 
-bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut uint, esc, pa bool, owners *safety_state.OwnPair) bool uses alloc:
+bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut uint, esc, pa bool, owners *safety_state.OwnPair) bool uses alloc mem io:
  sm = sc.sm; owned = sc.sum.is_move_ty(sm, pb.ty)
  if !owned && !safety_util.is_escape_ty0(sm, pb.ty):
   safety_state.state_bind(st, pb.var_id, false, false, safety_state.own_new())
@@ -132,6 +132,9 @@ bind_payload(sc *safety_state.SCtx, st *safety_state.State, pb PatBind, scrut ui
  safety_state.state_bind_ref(st, pb.var_id, esc, pa, owners)
  if !owned: return false
  if !sm.is_ptr(sm.einfo[scrut].ty): return true
+ if !sc.in_trust && !sc.fn_has_mem && safety_flags.has_interior_mut(sm, pb.ty):
+  ex = sm.ctx.exprs[scrut]
+  safety_state.emit_e123(sc, scrut, ex.file, ex.line, ex.col, "cannot borrow interior-mutable payload by value through pointer")
  // Reading through *Enum is safe. The shallow copy cannot take ownership.
  sc.match_own.push(safety_state.Payload{pb.var_id false})
  false
@@ -150,6 +153,9 @@ pkg guarded_input(sm *Sema,id uint) uint uses alloc:
 bind_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned,esc,pa bool,bk byte,key uint,owners *safety_state.OwnPair) bool uses alloc mem io:
  sm=sc.sm; e=sm.ctx.exprs[cond]
  if owned && (e.kind==EK_DEREF || e.kind==EK_FIELD) && sm.is_const_ptr(sm.einfo[e.a].ty):
+  inner = sm.unwrap_opt(sm.einfo[cond].ty)
+  if !sc.in_trust && !sc.fn_has_mem && safety_flags.has_interior_mut(sm, inner):
+   safety_state.emit_e123(sc, cond, e.file, e.line, e.col, "cannot borrow interior-mutable payload by value through pointer")
   // The payload borrows its slot even when it owns just an integer handle.
   if owners.b.len==0 || e.kind==EK_FIELD:
    safety_borrow.collect_place_owners(sc,cond,st,&owners.b)
@@ -170,6 +176,10 @@ bind_cond(sc *safety_state.SCtx,st *safety_state.State,cond,vid uint,owned,esc,p
   safety.consume_place(sc,cond,st)
   sc.dl.br_kind=prev; sc.dl.br_key=prev_key
  safety_state.state_bind_ref(st,vid,esc,pa,owners)
+ if !owned && owners.b.len>0:
+  inner = sm.unwrap_opt(sm.einfo[cond].ty)
+  if inner!=NO && ((sm.tys[inner].kind in K_PTR,K_SLICE,K_IFACE) || safety_pointee.is_wrapper_target(sm,inner)):
+   safety_pointee.mark_inherited(sc,st,cond,owners.b.len)
  if !owned && owners.a.len==0:
   for i..owners.b.len:
    if safety_cursor.view(sc,cond,owners.b[i]):

@@ -502,9 +502,10 @@ f() uses alloc:
             ("explicit", "err:E130", _GROW + "(*q).w.item.close()"),
             ("copy", "err:E130", "r=q; " + _GROW + "r.w.item.close()"),
             ("stored", "err:E130", "h=Link{q}; " + _GROW + "h.p.w.item.close()"),
-            ("fresh", "pass", "q.w.item.close()"),
-            ("fresh_drop", "pass", "drop_val(&q.w.item)"),
-            ("fresh_explicit", "pass", "(*q).w.item.close()"),
+            # Closing a field inside an owned Vec element double-closes when v drops at scope exit.
+            ("fresh", "err:E123", "q.w.item.close()"),
+            ("fresh_drop", "err:E123", "drop_val(&q.w.item)"),
+            ("fresh_explicit", "err:E123", "(*q).w.item.close()"),
             ("fresh_stored", "err:E123", "h=Link{q}; h.p.w.item.close()"),
         )
     ],

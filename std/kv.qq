@@ -16,6 +16,8 @@
 
 import std/bytes
 import std/fs
+import std/map
+import std/rand
 import std/str
 import std/vec
 
@@ -51,13 +53,9 @@ struct Db:
  slots vec.Vec<_Slot>
  buckets, free_slots vec.Vec<uint>
  wbuf str.Buf
- live_count, bucket_fill, wal_bytes, dead_bytes, recovered_frames, truncated_tail_bytes uint
+ live_count, bucket_fill, wal_bytes, dead_bytes, recovered_frames, truncated_tail_bytes, h0, h1 uint
 
-_hash_key(k str) uint:
- h = (bytes.crc32(k) as uint) ^ (k.len * 0x9e37_79b9_7f4a_7c15)
- h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
- h = (h ^ (h >> 27)) * 0x94d0_49bb_1331_11eb
- h ^ (h >> 31)
+Db._hash_key(k str) uint: map.siphash13(h0, h1, k)
 
 _validate_key(k str)!KvErr { if k.len == 0: fail badkey; if k.len > MAX_KEY_LEN: fail toolarge }
 _validate_kv(k, v str)!KvErr { _validate_key(k)?; if v.len > MAX_VAL_LEN: fail toolarge }
@@ -176,11 +174,15 @@ _init_empty_wal(path str) fs.File!KvErr uses io:
  f.close()
  fs.open_append(path) !open: fail io
 
-_new_db(path str, wal fs.File) Db uses alloc:
+_new_db(path str, wal fs.File) Db uses alloc io:
+ rb byte[16]; h0 uint = 0; h1 uint = 0
+ ok = true; rand.fill_random(rb[..]) !_: ok = false
+ if ok { h0 = bytes.read_u64_le(rb[..], 0); h1 = bytes.read_u64_le(rb[..], 8) }
+ else { s = map.mix_seed(path); h0 = s ^ 0x736f_6d65_7073_6575; h1 = (s * 0x9e37_79b9_7f4a_7c15) ^ 0x646f_7261_6e64_6f6d }
  Db{
   path = str.buf_from(path), =wal,
   slots = vec.new<_Slot>(), buckets = vec.new<uint>(), free_slots = vec.new<uint>(),
-  wbuf = str.buf_with_cap(256), wal_bytes = MAGIC.len
+  wbuf = str.buf_with_cap(256), wal_bytes = MAGIC.len, =h0, =h1
  }
 
 _open_impl(path str, strict bool) Db!KvErr uses alloc io:

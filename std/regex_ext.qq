@@ -5,22 +5,30 @@
 import std/str
 import std/vec
 
-const OP_CHAR = 1
-const OP_ANY = 2
-const OP_CLASS = 3
-const OP_BOL = 4
-const OP_EOL = 5
-const OP_JMP = 6
-const OP_SPLIT = 7
-const OP_MATCH = 8
-const OP_SAVE = 9
-const OP_WB = 10
-const OP_NWB = 11
+const OP_CHAR = 1; const OP_ANY = 2; const OP_CLASS = 3; const OP_BOL = 4; const OP_EOL = 5; const OP_JMP = 6
+const OP_SPLIT = 7; const OP_MATCH = 8; const OP_SAVE = 9; const OP_WB = 10; const OP_NWB = 11
+const MAX_CAPS = 16; const MAX_SLOTS = 32; const NO_CAP = 0xffff_ffff_ffff_ffff; const _UNDO_BIT = 0x8000_0000_0000_0000
 
-const MAX_CAPS = 16
-const MAX_SLOTS = 32
-const NO_CAP = 0xffff_ffff_ffff_ffff
-const _UNDO_BIT = 0x8000_0000_0000_0000
+/// Lazily-allocated dead-state cache preventing O(N^2) multi-match rescans.
+struct DeadCache: bits, tr vec.Vec<uint>, words uint
+DeadCache.close() uses alloc { bits.close(); tr.close() }
+DeadCache.clear_tr() { tr.clear() }
+DeadCache.step_bm(pos,be,cur uint) uint uses alloc:
+ if pos<bits.len: cur&=~bits[pos]
+ if cur!=0&&pos>be&&(bits.len>0||pos>be+32) { tr.push(pos); tr.push(cur) }
+ cur
+dead_has(dc *DeadCache,sp,pc uint) bool { idx=sp*dc.words+(pc>>6); idx<dc.bits.len&&(dc.bits[idx]&(1<<(pc&63)))!=0 }
+dead_commit_bm(dc *DeadCache,slen,be uint) uses alloc:
+ if dc.tr.len<2 { dc.tr.clear(); return }
+ if dc.bits.len==0 { if slen<4_194_304 { dc.words=1; dc.bits.reset_zeros(slen+1) } else { dc.tr.clear(); return } }
+ i=0
+ while i+1<dc.tr.len { p=dc.tr[i]; m=dc.tr[i+1]; if p>be&&p<dc.bits.len: dc.bits[p]|=m; i+=2 }
+ dc.tr.clear()
+_dead_commit_pike(dc *DeadCache,n,slen,be uint) uses alloc:
+ if dc.tr.len==0: return
+ if dc.bits.len==0 { w=(n+63)>>6; tot=(slen+1)*w; if w>0&&slen+1<=4_194_304/w { dc.words=w; dc.bits.reset_zeros(tot) } else { dc.tr.clear(); return } }
+ for e in dc.tr { p=e>>12; pc=e&0xfff; if p>be { idx=p*dc.words+(pc>>6); if idx<dc.bits.len: dc.bits[idx]|=1<<(pc&63) } }
+ dc.tr.clear()
 
 /// Single compiled NFA instruction.
 struct Op: kind, a, b uint
@@ -252,6 +260,7 @@ scan_fc(s str,pos uint,c str) uint:
 /// 8-byte SWAR scan for the first byte in contiguous ASCII range `lo..=hi` (`lo <= hi < 128`).
 scan_range(s str,pos uint,lo,hi byte) uint:
  n=s.len; if pos>=n: return n
+ if lo>hi||hi>=128 { while pos<n&&(s[pos]<lo||s[pos]>hi): pos++; return pos }
  if s[pos]>=lo&&s[pos]<=hi: return pos
  pos++
  ones=0x0101_0101_0101_0101; hb=0x8080_8080_8080_8080
@@ -355,7 +364,7 @@ _last_start(ops []Op,n uint) uint:
    n--
  n
 
-_pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,cur,nxt,seen,csl,nsl,stk,uv []uint) bool:
+_pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,cur,nxt,seen,csl,nsl,stk,uv []uint,dc ?*DeadCache) bool uses alloc:
  n=ops.len; slen=s.len; sp=start_pos
  if n==0||sp>slen||nslots<2||nslots>MAX_SLOTS||out.len<nslots||seen.len<n||cur.len<n||nxt.len<n: return false
  work uint[32]
@@ -380,6 +389,8 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
   for i..clen:
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
+   if matched&&sp>out[1]:
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
    o=ops[p]
    if o.kind==OP_MATCH:
     base=p*nslots
@@ -402,6 +413,7 @@ _pike_exec(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
+ if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
  matched
 
 _add_thread2(ops []Op,s str,sp,pc,gen,st uint,seen,lst,sl,stk []uint,ln *uint):
@@ -424,13 +436,11 @@ _add_thread2(ops []Op,s str,sp,pc,gen,st uint,seen,lst,sl,stk []uint,ln *uint):
   else { idx=*ln; if idx<lst.len { lst[idx]=p; *ln=idx+1 }; sl[p]=st }
 
 // Fast PikeVM specialization for `nslots == 2` (find/find_all/split/non-capture replace).
-_pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk []uint) bool:
+_pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,cur,nxt,seen,csl,nsl,stk []uint,dc ?*DeadCache) bool uses alloc:
  n=ops.len; slen=s.len; sp=start_pos
  if n==0||sp>slen||out.len<2||seen.len<n||cur.len<n||nxt.len<n||csl.len<n||nsl.len<n: return false
  clen=0; cgen=1; matched=false
- limit=_last_start(ops,slen)
- bol_only=ops[0].kind==OP_BOL&&ops[0].a==0
- bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
+ limit=_last_start(ops,slen); bol_only=ops[0].kind==OP_BOL&&ops[0].a==0; bol_ml=ops[0].kind==OP_BOL&&ops[0].a!=0
  while sp<=slen:
   if !matched&&sp<=limit:
    if clen==0:
@@ -447,6 +457,8 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
   for i..clen:
    if i>=cur.len: break
    p=cur[i]; if p>=n||p>=csl.len: continue
+   if matched&&sp>out[1]:
+    if d=dc { if d.bits.len>0&&dead_has(d,sp,p): continue; if p<4096&&(d.bits.len>0||sp>out[1]+32): d.tr.push((sp<<12)|p) }
    o=ops[p]
    if o.kind==OP_MATCH { out[0]=csl[p]; out[1]=sp; matched=true; break }
    if sp<slen:
@@ -459,42 +471,30 @@ _pike_exec2(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,i
   tc=cur; cur=nxt; nxt=tc; ts=csl; csl=nsl; nsl=ts; clen=nlen; cgen=ngen
   if sp==slen: break
   sp++
+ if d=dc { if matched: _dead_commit_pike(d,n,slen,out[1]) else: d.tr.clear() }
  matched
 
-_pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool) bool:
- cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]
- _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..])
-
-_pike_s16(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
- cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
-
-_pike_s64(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
- cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[512]; nsl uint[512]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
-
-_pike_s64_lg(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool) bool:
- cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[2048]; nsl uint[2048]; stk uint[130]; uv uint[65]
- _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..])
+_pike2_s64(ops []Op,classes []uint,s str,start_pos uint,out []uint,pfx,fc str,is_rng bool,dc ?*DeadCache) bool uses alloc { cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[64]; nsl uint[64]; stk uint[130]; _pike_exec2(ops,classes,s,start_pos,out,pfx,fc,is_rng,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],dc) }
+_pike_s16(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,dc ?*DeadCache) bool uses alloc { cur uint[16]; nxt uint[16]; seen uint[16]; csl uint[96]; nsl uint[96]; stk uint[34]; uv uint[17]; _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..],dc) }
+_pike_s64(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,dc ?*DeadCache) bool uses alloc { cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[512]; nsl uint[512]; stk uint[130]; uv uint[65]; _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..],dc) }
+_pike_s64_lg(ops []Op,classes []uint,s str,start_pos,nslots uint,out []uint,pfx,fc str,is_rng,anch bool,dc ?*DeadCache) bool uses alloc { cur uint[64]; nxt uint[64]; seen uint[64]; csl uint[2048]; nsl uint[2048]; stk uint[130]; uv uint[65]; _pike_exec(ops,classes,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur[..],nxt[..],seen[..],csl[..],nsl[..],stk[..],uv[..],dc) }
 
 /// Skip to the required literal or a possible first byte only when no threads remain.
-/// Uses zero-alloc stack buffers for `n <= 64` and safe `Vec` buffers for larger NFAs.
-pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,pfx str,fc str="",is_rng bool=false,anch bool=false) bool uses alloc:
+pike_run_pfx(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,pfx str,fc str="",is_rng bool=false,anch bool=false,dc ?*DeadCache=none) bool uses alloc:
  n=ops.len
  if n==0||start_pos>s.len||nslots<2||nslots>MAX_SLOTS||out.len<nslots: return false
  os=ops.as_slice(); cs=classes.as_slice()
  if nslots==2&&!anch:
-  if n<=64: return _pike2_s64(os,cs,s,start_pos,out,pfx,fc,is_rng)
+  if n<=64: return _pike2_s64(os,cs,s,start_pos,out,pfx,fc,is_rng,dc)
   cur=vec.zeros<uint>(n); nxt=vec.zeros<uint>(n); seen=vec.zeros<uint>(n); csl=vec.zeros<uint>(n); nsl=vec.zeros<uint>(n); stk=vec.zeros<uint>(n*2+2)
-  return _pike_exec2(os,cs,s,start_pos,out,pfx,fc,is_rng,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice())
+  return _pike_exec2(os,cs,s,start_pos,out,pfx,fc,is_rng,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice(),dc)
  nsl_sz=n*nslots
- if n<=16&&nsl_sz<=96: return _pike_s16(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
- if n<=64&&nsl_sz<=512: return _pike_s64(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
- if n<=64: return _pike_s64_lg(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch)
+ if n<=16&&nsl_sz<=96: return _pike_s16(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,dc)
+ if n<=64&&nsl_sz<=512: return _pike_s64(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,dc)
+ if n<=64: return _pike_s64_lg(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,dc)
  cur=vec.zeros<uint>(n); nxt=vec.zeros<uint>(n); seen=vec.zeros<uint>(n); csl=vec.zeros<uint>(nsl_sz); nsl=vec.zeros<uint>(nsl_sz); stk=vec.zeros<uint>(n*2+2); uv=vec.zeros<uint>(n+1)
- _pike_exec(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice(),uv.as_slice())
+ _pike_exec(os,cs,s,start_pos,nslots,out,pfx,fc,is_rng,anch,cur.as_slice(),nxt.as_slice(),seen.as_slice(),csl.as_slice(),nsl.as_slice(),stk.as_slice(),uv.as_slice(),dc)
 
-/// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets
-/// (`0,1` = full match, `2k,2k+1` = group `k`) in `out`. Returns `true` iff matched.
-pike_run(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,anch bool=false) bool uses alloc:
- pike_run_pfx(ops,classes,s,start_pos,nslots,out,"","",false,anch)
+/// Executes leftmost-first PikeVM from `start_pos`, storing `nslots` capture offsets in `out`.
+pike_run(ops *vec.Vec<Op>,classes *vec.Vec<uint>,s str,start_pos,nslots uint,out []uint,anch bool=false,dc ?*DeadCache=none) bool uses alloc:
+ pike_run_pfx(ops,classes,s,start_pos,nslots,out,"","",false,anch,dc)

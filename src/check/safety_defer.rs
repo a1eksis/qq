@@ -28,7 +28,7 @@ pub(super) enum Cleanup {
 pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx {
     SCtx {
         splits: Default::default(),
-        auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), scopes: vec![FxMap::default()],
+        auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), vid_ty: Vec::new(), scopes: vec![FxMap::default()],
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
@@ -385,10 +385,12 @@ impl Checker<'_> {
                     let mut seen = FxSet::default();
                     for (v, _, origin) in roots {
                         if root.as_ref().is_some_and(|p| p.0 == v) { continue; }
+                        if origin.is_none() && self.reject_container_elem_close(cid, self.expr_ty[id.0 as usize], v, span, sum, sc, kind, false) { return; }
                         let mut path = origin.map_or_else(String::new, |p| p.path.clone());
                         path.push_str(&suffix);
                         seen.insert((v, path));
                     }
+                    if seen.is_empty() && self.reject_borrowed_elem_close(cid, self.expr_ty[id.0 as usize], &root, st, span, sum, sc, kind) { return; }
                     if seen.len() > 1 && self.check_close_roots(sc, st, cid, span, seen.iter().map(|r| r.0)) { return; }
                     if seen.is_empty() && !sc.in_trust && self.indirect_slot(arena, id) {
                         self.emit_e123(sc, cid, span, "cannot determine the owner of this cleanup target".into());
@@ -407,7 +409,7 @@ impl Checker<'_> {
         }
     }
 
-    fn indirect_slot(&self, arena: &Arena, id: ExprId) -> bool {
+    pub(super) fn indirect_slot(&self, arena: &Arena, id: ExprId) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Iface(_))
             || (matches!(t, Ty::Ptr { .. }) && matches!(arena.get_expr(id).0, Expr::Index { .. })))
     }
@@ -418,6 +420,7 @@ impl Checker<'_> {
             self.emit_e123(sc, call_id, span, format!("cannot close captured variable '{cn}' inside closure"));
             return;
         }
+        if self.reject_indexed_close(arena, call_id, target, span, sum, sc, st, kind) { return; }
         let key = call_id.0 | (1 << 30);
         if let Some((vid, path)) = self.extract_var_path(arena, target, sc) {
             let nm = sc.name_of(vid).to_string();
@@ -454,6 +457,7 @@ impl Checker<'_> {
                 if let Some(bs) = st.borrows.get(&vid).cloned() && !bs.is_empty() {
                     for o in bs {
                         let paths = self.close_paths(st, vid, o);
+                        if self.reject_container_ptr_close(call_id, tt, o, &paths, span, sum, sc, kind) { return; }
                         if paths.len() > 1 && self.check_close_roots(sc, st, call_id, span, paths.iter().map(|_| o)) { return; }
                         for p in paths { self.close_vid(call_id, o, &p, span, sc, st, kind, key, Some(vid)); }
                         if o != vid { record_invalidation(&mut st.invalidated, vid, o, Some(span)); }

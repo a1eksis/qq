@@ -87,7 +87,7 @@ close_pointee(sc *SCtx,st *State,id uint) uint:
    return v
  NO
 
-close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str,owner uint) bool uses alloc mem io:
+close_aliases(sc *SCtx,st *State,vid,tt,cid,fi,ln,col uint,kd str,owner uint) bool uses alloc mem io:
  if owner!=NO:
   ty=sc.dl.loc_info[owner].ty
   _=safety_defer.check_cleanup_borrow(sc,st,owner,ty,cid,fi,ln,col)
@@ -98,11 +98,19 @@ close_aliases(sc *SCtx,st *State,vid,cid,fi,ln,col uint,kd str,owner uint) bool 
  for i..st.borrows.len:
   b=st.borrows[i]
   if b.src==vid:
-   _close_alias(sc,st,vid,b.own,cid,fi,ln,col,kd)
+   _close_alias(sc,st,vid,tt,b.own,cid,fi,ln,col,kd)
    any=true
  any
 
-_close_alias(sc *SCtx,st *State,vid,v,cid,fi,ln,col uint,kd str) uses alloc mem io:
+_reject_elem_close(sc *SCtx,cid,tt,v,fi,ln,col uint,kd str,all_vars bool=true) bool uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || kd!="close" || tt==NO || !sc.sm.is_ptr(tt): return false
+ inner=sc.sm.tys[tt].a; oty=if all_vars && v<sc.var_ty.len && sc.var_ty[v]>0: sc.var_ty[v]-1 else: NO
+ if oty!=NO && v<sc.is_param.len && sc.is_param[v]!=0 && sc.sm.is_ptr(oty): oty=sc.sm.tys[oty].a
+ bad=if !all_vars: v<sc.dl.nloc && sc.dl.elig[v]!=0 && sc.dl.loc_info[v].ty!=inner elif oty!=NO: sc.sum.is_owning_ty(sc.sm,oty) && oty!=inner elif v==sc.self_vid && sc.sm.fns[sc.fid].recv!=NO: sc.sm.tys[inner].kind!=K_STRUCT || sc.sm.tys[inner].a!=sc.sm.fns[sc.fid].recv else: v<sc.dl.nloc && sc.dl.elig[v]!=0 && sc.dl.loc_info[v].ty!=inner
+ if sc.sum.is_owning_ty(sc.sm,inner) && bad { msg=f"cannot manually close element borrowed from '{lname(sc,v)}'"; emit_e123(sc,cid,fi,ln,col,sc.sm.ctx.sp.take(&msg)); return true }
+ false
+
+_close_alias(sc *SCtx,st *State,vid,tt,v,cid,fi,ln,col uint,kd str) uses alloc mem io:
  use paths=vec.new<str>()
  for i..st.pointers.len:
   e=st.pointers[i]
@@ -111,9 +119,37 @@ _close_alias(sc *SCtx,st *State,vid,v,cid,fi,ln,col uint,kd str) uses alloc mem 
   for j..paths.len { if paths[j]==path { dup=true; break } }
   if !dup: paths.push(path)
  if paths.len==0: paths.push("")
+ for p in paths:
+  if p.len==0 && _reject_elem_close(sc,cid,tt,v,fi,ln,col,kd): return
  if paths.len>1 && v<st.live.len && st.live[v]!=0 { emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch"); return }
  for path in paths: safety.close_vid(sc,cid,v,path,fi,ln,col,st,kd,cid|(1<<30),vid)
  if v!=vid: _=state_set_inv(st,vid,invalidated(v,fi,ln,col),true)
+
+reject_indexed_close(sc *SCtx,st *State,cid,target,fi,ln,col uint,kd str) bool uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || kd!="close": return false
+ sm=sc.sm; cur=target
+ while true { e=sm.ctx.exprs[cur]; k=e.kind; if k in EK_ADDROF,EK_TRY { cur=e.a } elif k==EK_CAST { cur=e.b } else { break } }
+ tt=sm.einfo[cur].ty
+ if tt==NO || (!sc.sum.is_owning_ty(sm,tt) && !(sm.is_ptr(tt) && sc.sum.is_owning_ty(sm,sm.tys[tt].a))): return false
+ stepped=false
+ while true:
+  e=sm.ctx.exprs[cur]; k=e.kind
+  if k in EK_ADDROF,EK_TRY { cur=e.a; continue }
+  if k in EK_DEREF,EK_FIELD { stepped=true; cur=e.a; continue }
+  if k==EK_CAST { cur=e.b; continue }
+  if k==EK_CALL:
+   ct=sm.einfo[cur].ty
+   if ct==NO || !sm.is_ptr(ct): return false
+   if stepped { emit_e123(sc,cid,fi,ln,col,"cannot manually close value borrowed from call result"); return true }
+   use ow=safety_borrow.expr_owners(sc,cur,st)
+   if ow.b.len==0 { emit_e123(sc,cid,fi,ln,col,"cannot manually close value borrowed from call result"); return true }
+   for o in ow.b: if _reject_elem_close(sc,cid,ct,o,fi,ln,col,kd): return true
+   return false
+  if k!=EK_INDEX || indirect_slot(sm,cur) || !sc.sum.is_owning_expr(sm,cur): return false
+  bt=sm.einfo[e.a].ty
+  if bt!=NO && sm.tys[bt].kind==K_SLICE { emit_e123(sc,cid,fi,ln,col,"cannot manually close element of borrowed slice"); return true }
+  if sm.ctx.exprs[e.b].kind!=EK_INT { emit_e123(sc,cid,fi,ln,col,"cannot manually close dynamically indexed owning element"); return true }
+  return false
 
 // Only a plain pointer or a single-field wrapper cannot carry another borrowed view.
 _borrower(sm *Sema,cur uint) uint:
@@ -148,11 +184,15 @@ affect_pointers(sc *SCtx,st *State,target,cid,fi,ln,col uint,kd str) uses alloc 
     use unique=vec.new<PtrPath>(); live=false
     for r in roots:
      v=r.base; if v==root.vid: continue
+     if r.via.pid==0 && _reject_elem_close(sc,cid,ei.ty,v,fi,ln,col,kd,false): return
      dup=false
      for a in unique { if a.base==v && a.via.pid==r.via.pid { dup=true; break } }
      if dup: continue
      unique.push(r)
      if v<st.live.len && st.live[v]!=0: live=true
+    if unique.len==0 && root.ok && root.path.len==0:
+     for b in st.borrows:
+      if b.src==root.vid && b.own!=root.vid && !((st.flags[b.own]&FL_RAII)!=0 && b.own<sc.var_ty.len && sc.var_ty[b.own]>0 && sm.vec_buf_elem(sc.var_ty[b.own]-1)!=NO) && _reject_elem_close(sc,cid,ei.ty,b.own,fi,ln,col,kd): return
     if unique.len>1 && live:
      emit_e123(sc,cid,fi,ln,col,"ambiguous cleanup target, close each owner in its own branch")
      return
@@ -307,6 +347,13 @@ _inh_tail(sc *SCtx,st *State,s,n,root uint) bool uses alloc:
 mark_inherited(sc *SCtx,st *State,val,n uint) uses alloc:
  start=st.borrows.len-n
  receiver=safety_split.returned_storage(sc,val)
+ if receiver==NO:
+  sm=sc.sm; ex=sm.ctx.exprs[val]
+  if ex.kind==EK_CALL:
+   ci=sm.einfo[ex.a]; vt=sm.einfo[val].ty
+   inner=if vt!=NO: sm.unwrap_opt(vt) else: NO
+   if ci.rk==RK_METHOD && ci.r2==0 && sc.sum.ret_b[ci.r1]==1 && sc.sum.ret_a[ci.r1]==0 && inner!=NO && (safety_flags.is_writable_ptr(sm,inner) || sm.tys[inner].kind==K_SLICE):
+    receiver=local_root_vid(sm,sm.ctx.exprs[ex.a].a,owned=true)
  known=false
  if receiver!=NO:
   for i in start..st.borrows.len:
@@ -318,7 +365,7 @@ mark_inherited(sc *SCtx,st *State,val,n uint) uses alloc:
 _push_tgt(st const *State, out *Vec<uint>, v uint) uses alloc:
  if v<st.flags.len: safety_util.push_u_uniq(out,v)
 
-_push_direct_borrows(st const *State, v uint, out *Vec<uint>) uses alloc:
+push_direct_borrows(st const *State, v uint, out *Vec<uint>) uses alloc:
  for e in st.borrows:
   if e.src==v && !e.inherited && e.own!=v: _push_tgt(st,out,e.own)
 
@@ -334,7 +381,7 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   ea=ex.a; v=local_root_vid(sm,ea)
   if v!=NO:
    _push_tgt(st,through,v)
-   if is_writable_field(sm,sm.einfo[ea].ty): _push_direct_borrows(st,v,through)
+   if is_writable_field(sm,sm.einfo[ea].ty): push_direct_borrows(st,v,through)
   else: _collect_wrapper(sc,st,ea,through,roots)
   return
  if k==EK_CAST { _collect_wrapper(sc,st,ex.b,through,roots); return }
@@ -361,7 +408,7 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   b=safety_alias.store_base(ctx,ex.a); v=local_root_vid(sm,b)
   if v!=NO:
    bt=sm.einfo[b].ty
-   if bt!=NO && sm.tys[bt].kind==K_SLICE { _push_direct_borrows(st,v,through); _push_tgt(st,roots,v) }
+   if bt!=NO && sm.tys[bt].kind==K_SLICE { push_direct_borrows(st,v,through); _push_tgt(st,roots,v) }
    else: _push_tgt(st,through,v)
   else: _collect_wrapper(sc,st,b,through,roots)
   return
@@ -381,10 +428,10 @@ _collect_wrapper(sc *SCtx,st *State,id uint,through,roots *Vec<uint>) uses alloc
   for i..ec { ca=ctx.carms[eb+i]; _wrap_tail(sc,st,ca.b_s,ca.b_n,through,roots) }
   return
  r=local_root_vid(sm,id)
- if r!=NO { _push_direct_borrows(st,r,through); _push_tgt(st,roots,r); return }
+ if r!=NO { push_direct_borrows(st,r,through); _push_tgt(st,roots,r); return }
  use tgts=vec.new<uint>(); _=safety_index.indirect_store_targets(sc,st,id,&tgts)
  if tgts.len>0:
-  for v in tgts { _push_tgt(st,through,v); _push_direct_borrows(st,v,through) }
+  for v in tgts { _push_tgt(st,through,v); push_direct_borrows(st,v,through) }
  else:
   use ow=safety_borrow.expr_owners(sc,id,st)
   for v in ow.b: _push_tgt(st,through,v)
@@ -423,51 +470,3 @@ retain_wrapper(sc *SCtx, st *State, target, oidx uint, addresses bool=false) use
 retain_recv(sc *SCtx, st *State, id, rv, rvid, av, oidx uint) uses alloc mem io:
  if is_wrapper_recv(sc.sm,rv): retain_wrapper(sc,st,rv,oidx)
  else: safety_index.retain_direct(sc,st,id,rv,rv,rvid,av,oidx)
-
-taint_mut_args(sc *SCtx, id, fid, rv uint, rv_esc bool, am uint, aes *Vec<byte>, om uint, st *State) uses alloc mem io:
- sm = sc.sm; f_pn = sm.fns[fid].par_n
- ctx = sm.ctx; ex = &ctx.exprs[id]; ed = ex.d; eival = ex.ival; fi = ex.file; ln = ex.line; col = ex.col; f_ps = sm.fns[fid].par_s
- for ai..eival:
-  pi = safety_util.arg_to_param(sm, id, ai)
-  if pi >= f_pn: continue
-  pty = sm.fparams[f_ps + pi].ty; pt = sm.tys[pty]; arg = ctx.cargs[ed + ai].val
-  if (pt.kind in K_SLICE,K_PTR) && safety_util.can_store_escape(sm,pty):
-   pl = if pt.kind == K_SLICE: safety_alias.store_base(ctx,arg) else: safety_util.unwrap_addr(ctx,arg)
-   pvid = local_root_vid(sm, pl)
-   address_ty=if pt.kind==K_PTR && sm.is_ptr(pt.a): pt.a else: NO
-   wrap_pl = is_wrapper_target(sm, sm.einfo[pl].ty)
-   if !wrap_pl && pt.kind==K_PTR && is_writable_field(sm,pt.a):
-    use targets=safety_index.store_pointees(sc,st,arg,pvid)
-    wrap_pl=targets.len>0
-   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
-    if rv_esc: safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
-    safety_index.retain_direct(sc,st,id,arg,pl,pvid,rv,om+eival)
-    if wrap_pl: retain_wrapper(sc,st,pl,om+eival,address_ty!=NO && address_ty!=sm.einfo[rv].ty)
-   for j..eival:
-    if j == ai: continue
-    pj = safety_util.arg_to_param(sm, id, j)
-    if sc.sum.stores_into(fid, pi + 1, pj + 1):
-     src=ctx.cargs[ed+j].val
-     if safety_util.arg_escapes(am,aes,j) && !(safety_pointer.view_setter(sm,fid,pi,pj) && safety_cursor.view_store(sc,st,arg,src)):
-      safety_index.taint_escape_arg(sc,st,pl,fi,ln,col)
-     if om+j<sc.c_obn.len:
-      // A descriptor copy drops just the address added by &local.
-      skip=NO
-      if sm.einfo[pl].rk!=RK_LOCAL && ctx.exprs[src].kind==EK_ADDROF && safety_pointer.view_setter(sm,fid,pi,pj,true):
-       base=sm.einfo[ctx.exprs[src].a]
-       if base.rk==RK_LOCAL:
-        skip=base.r1
-        for e in st.borrows:
-         if e.src==skip && e.own==skip { skip=NO; break }
-      safety_index.retain_direct(sc,st,id,arg,pl,pvid,src,om+j,skip)
-      if wrap_pl: retain_wrapper(sc,st,pl,om+j,address_ty!=NO && address_ty!=sm.einfo[src].ty)
-  elif is_wrapper_target(sm, pty):
-   if rv != NO && sc.sum.stores_into(fid, pi + 1, 0):
-    if rv_esc: safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-    retain_wrapper(sc,st,arg,om+eival)
-   for j..eival:
-    if j == ai: continue
-    pj = safety_util.arg_to_param(sm, id, j)
-    if sc.sum.stores_into(fid, pi + 1, pj + 1):
-     if safety_util.arg_escapes(am,aes,j): safety_index.taint_escape_arg(sc,st,arg,fi,ln,col)
-     retain_wrapper(sc,st,arg,om+j)

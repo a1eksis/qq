@@ -30,7 +30,7 @@ safety_one(sc *SCtx, st *State, has_chan bool, fi uint, verify bool) uses alloc 
  skip_s = !has_chan || safety_util.is_sync_mod(sm.ctx, f_mod) || lambda.is_par_mod(sm.ctx, f_mod) || safety_flags.is_cell_mod(sm.ctx, f_mod)
  has_r = f_recv != NO; nloc = f_nloc + (if has_r: 1 else: 0) + f_cn; svid = if has_r: f_nloc else: NO
  safety_defer.reset_sctx(sc, nloc, svid, fi, esc_ret, fn_mem, skip_s, sc.fc.warn_leaks); sc.has_rd = false
- sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
+ sc.born.reset_zeros(nloc); sc.const_views.reset_zeros(nloc); sc.var_ty.reset_zeros(nloc); sc.lseq = 0; sc.cloop = 0
  drop_live.live_reset(&sc.dl, fi, nloc); safety_defer.state_reset_n(st, nloc); fe = 0
  if has_r: sc.is_param[svid] = 2
  for pi..f_pn:
@@ -130,6 +130,7 @@ close_vid(sc *SCtx, cid, vid uint, path str, fi, ln, col uint, st *State, kd str
  if st.arena.len > 0: invalidate_arena_owner(st, vid, fi, ln, col)
 
 close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses alloc mem io:
+ if safety_pointee.reject_indexed_close(sc, st, cid, target, fi, ln, col, kd): return
  owner=if kd=="close": safety_pointee.close_pointee(sc,st,target) else: NO
  if owner==NO && safety_defer.check_multi_owner(sc, cid, target, fi, ln, col, st): return
  key = cid | (1 << 30); vp = extract_var_path(sc, target)
@@ -144,7 +145,7 @@ close_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, kd str) uses al
     fl = st.flags[vid]
     if (fl & FL_MOVED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, "use of moved owning value '", nm, "'") }) }
     elif (fl & FL_CLOSED) != 0 { nm = lname(sc, vid); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sc.sm.ctx.sp, pool.join3(&sc.sm.ctx.sp, "double-", kd, " of already-closed variable '"), nm, "'") }) }
-   if safety_pointee.close_aliases(sc,st,vid,cid,fi,ln,col,kd,owner): return
+   if safety_pointee.close_aliases(sc,st,vid,tt,cid,fi,ln,col,kd,owner): return
   if p.len>0:
    safety_pointee.affect_pointers(sc,st,target,cid,fi,ln,col,kd)
    if st.arena.len>0 && safety_field.mutates_storage(sc.sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)

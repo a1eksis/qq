@@ -2,6 +2,7 @@
 /// XML entity decode/escape. Zero `trust`, zero `uses mem`.
 /// Performs zero DTD entity expansion (100% immune to Billion Laughs / XXE).
 
+import std/map
 import std/str
 import std/unicode
 
@@ -54,6 +55,38 @@ _check_xml_bytes(s str) bool:
   if !_is_xml_byte(c): return false
  true
 
+_attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
+ i=_skip_ws(s,*pos)
+ if i>=s.len { *pos=i;return none}
+ if *pos > 0&&i==*pos: fail bad_xml
+ ns=i;ne=_scan_name(s,ns)
+ if ne==ns: fail bad_xml
+ i=_skip_ws(s,ne)
+ if i>=s.len||s[i]!='=': fail bad_xml
+ i=_skip_ws(s,i+1)
+ if i>=s.len||!(s[i] in '"','\''): fail bad_xml
+ q=s[i];i++;vs=i
+ while i < s.len&&s[i]!=q:
+  c=s[i]
+  if c=='<'||!_is_xml_byte(c): fail bad_xml
+  i++
+ if i>=s.len: fail bad_xml
+ ve=i;i++
+ if i < s.len&&!str.is_space(s[i]): fail bad_xml
+ *pos=i
+ (ns,ne,vs,ve)
+
+_attr_name_skip(s str,pos *uint) ?Attr:
+ i=_skip_ws(s,*pos)
+ if i>=s.len { *pos=i; return none }
+ ns=i; ne=_scan_name(s,ns)
+ i=_skip_ws(s,ne); if i>=s.len||s[i]!='=': return none
+ i=_skip_ws(s,i+1); if i>=s.len||!(s[i] in '"','\''): return none
+ q=s[i]; i++
+ off=str.index_of_byte(s[i..],q) else return none
+ *pos=i+off+1
+ Attr{name=s[ns..ne]}
+
 _attr_step(s str,pos *uint) ?Attr!bad_xml:
  i=_skip_ws(s,*pos)
  if i>=s.len { *pos=i;return none}
@@ -80,19 +113,36 @@ AttrIter.next() ?Attr!bad_xml:
  start=pos
  a=_attr_step(src,&pos)? else return none
  if count>=_MAX_ATTRS: fail bad_xml
- // Verify uniqueness against earlier attributes in the same tag without allocating.
  prev_pos=0
  while prev_pos < start:
-  p=_attr_step(src,&prev_pos)? else break
+  p=_attr_name_skip(src,&prev_pos) else break
   if prev_pos > start: break
   if p.name==a.name: fail bad_xml
  count++
  a
 
 _validate_attrs(s str)!bad_xml:
- it=AttrIter{src=s}
+ pos=0; count=0; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
+ ns u32[512]; ne u32[512]; ht u16[1024]
  while true:
-  if it.next()? ==none: break
+  start=pos
+  a_ns,a_ne,_,_=_attr_step_span(s,&pos)? else break
+  if count>=_MAX_ATTRS: fail bad_xml
+  name=s[a_ns..a_ne]
+  if a_ne<=0xffff_ffff:
+   slot=map.siphash13(k0,k1,name)&1023
+   while ht[slot]!=0:
+    idx=(ht[slot] as uint)-1
+    if idx<count&&s[ns[idx] as uint..ne[idx] as uint]==name: fail bad_xml
+    slot=(slot+1)&1023
+   ns[count]=a_ns as u32; ne[count]=a_ne as u32; ht[slot]=(count+1) as u16
+  else:
+   prev_pos=0
+   while prev_pos < start:
+    p=_attr_name_skip(s,&prev_pos) else break
+    if prev_pos > start: break
+    if p.name==name: fail bad_xml
+  count++
 
 _skip_doctype(s str,i uint) uint!bad_xml:
  // Skip `<!DOCTYPE ...>` including optional `[...]` internal subset with ZERO expansion.
@@ -340,3 +390,17 @@ test "xml strict error handling and anti-DoS enforcement":
   failed=false
   _=unescape(bad_e) !bad_xml {failed=true}
   assert(failed)
+
+test "xml linear duplicate-attribute check on many attrs":
+ use doc=Buf{}
+ doc.push("<t a0=\"")
+ for i..4096: doc.push_byte('x')
+ doc.push("\"")
+ for i in 1..300: doc.push(f" a{i}=\"1\"")
+ doc.push("/>")
+ sc=scanner(doc.as_str())
+ tok=sc.next()?; assert(tok.kind==TokKind.empty&&tok.name=="t")
+ doc.truncate(doc.len-2); doc.push(" a150=\"dup\"/>")
+ sc2=scanner(doc.as_str())
+ dup=false; _=sc2.next() !bad_xml {dup=true}
+ assert(dup)

@@ -41,7 +41,7 @@ launcher() {
 set -e
 case $0 in */*) file=$0 ;; *) file=./$0 ;; esac
 while [ -L "$file" ]; do
-  dest=$(readlink "$file")
+  dest=$(readlink -- "$file")
   case $dest in /*) file=$dest ;; *) file=${file%/*}/$dest ;; esac
 done
 exec "${file%/*}/../libexec/${file##*/}" "$@"
@@ -60,10 +60,33 @@ verify() (
   if [ -n "$requested" ]; then
     [ "$version" = "qq $requested" ] || die "expected qq $requested, found $version"
   fi
-  probe=$(PATH="$1/bin:$PATH" command qq find 'parse decimal' --json)
+  probe=$(PATH="$1/bin${PATH+:$PATH}" command qq find 'parse decimal' --json)
   case "$probe" in *parse_f64*) ;; *) die "cannot find the installed standard library" ;; esac
   printf '%s\n' "$version"
 )
+
+verify_tar() {
+  arc=$1 top=$2
+  LC_ALL=C tar -tvzf "$arc" | awk '
+    {
+      m = $1
+      c = substr(m, 1, 1)
+      if (c != "-" && c != "d") exit 1
+      if (index(m, "s") > 0 || index(m, "S") > 0) exit 1
+      n++
+    }
+    END { if (n < 1) exit 1 }
+  ' || die 'archive contains unsafe entry type or permissions'
+  LC_ALL=C tar -tzf "$arc" | awk -v pfx="$top/" -v top="$top" '
+    {
+      if ($0 == "" || substr($0, 1, 1) == "/") exit 1
+      if ($0 != top && $0 != pfx && substr($0, 1, length(pfx)) != pfx) exit 1
+      if ($0 ~ /(^|\/)\.\.(\/|$)/) exit 1
+      n++
+    }
+    END { if (n < 1) exit 1 }
+  ' || die 'archive contains unexpected path'
+}
 
 fetch() {
   curl -q -fLsS --proto '=https' --proto-redir '=https' --retry 2 -o "$2" "$1"
@@ -109,8 +132,12 @@ release() {
     actual=$(shasum -a 256 < "$lock/$name")
   fi
   [ "${actual%% *}" = "$sha" ] || die 'archive checksum mismatch'
-  tar -xzf "$lock/$name" -C "$lock"
-  root=$lock/${name%.tar.gz}
+  top=${name%.tar.gz}
+  verify_tar "$lock/$name" "$top"
+  mkdir -m 700 "$lock/extract"
+  tar -xzf "$lock/$name" -C "$lock/extract" --no-same-owner --no-same-permissions
+  root=$lock/extract/$top
+  [ -d "$root" ] && [ ! -L "$root" ] || die 'invalid archive root'
 }
 
 source_build() {
@@ -175,6 +202,7 @@ activate() {
   printf '%s\n' "$sha" > "$stage/.qq-installed"
   version=$(verify "$stage")
   # BSD mv -h and GNU mv -T both replace a directory symlink without following it.
+  ! exists "$lock/current" || die 'unexpected staging entry'
   ln -s "${stage##*/}" "$lock/current"
   case "$(uname -s)" in
     Darwin) mv -fh "$lock/current" "$prefix/current" ;;
@@ -226,17 +254,18 @@ profile() {
     sh|dash|ksh) rc=$HOME/.profile ;;
     fish)
       rc=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/qq.fish
-      line="contains -- \"$escaped\" \$PATH; or set -gx PATH \"$escaped\" \$PATH # qq installer" ;;
+      fish_esc=$(printf '%s' "$prefix/bin" | sed 's/[\\"$]/\\&/g')
+      line="contains -- \"$fish_esc\" \$PATH; or set -gx PATH \"$fish_esc\" \$PATH # qq installer" ;;
     *) say "Add $prefix/bin to your shell's PATH manually"; return ;;
   esac
   if [ -f "$rc" ] && grep -Fqx -- "$line" "$rc"; then
     if [ "$mode" = uninstall ]; then
-      QQ_LINE=$line awk '$0!=ENVIRON["QQ_LINE"]' "$rc" > "$lock/profile"
+      QQ_LINE=$line awk '$0!=ENVIRON["QQ_LINE"]' < "$rc" > "$lock/profile"
       cat "$lock/profile" > "$rc"
       changed=true
     fi
   elif [ "$mode" = install ]; then
-    mkdir -p "$(dirname "$rc")"
+    mkdir -p -- "$(dirname -- "$rc")"
     if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then printf '\n' >> "$rc"; fi
     printf '%s\n' "$line" >> "$rc"
     changed=true
@@ -260,11 +289,15 @@ main() {
   stage='' root='' requested='' sha=local
   prefix=${HOME:-}/.qq
   case "$0" in
-    */qqup|qqup)
-      prefix=$(cd -P "$(dirname "$0")/../.." && pwd)
+    */qqup)
+      prefix=$(cd -P -- "$(dirname -- "$0")/../.." && pwd)
       updater=yes download=yes ;;
+    qqup)
+      self=$(command -v -- "$0" || :)
+      case "$self" in */qqup) prefix=$(cd -P -- "$(dirname -- "$self")/../.." && pwd); updater=yes download=yes ;;
+        *) die 'run qqup from its installed path' ;; esac ;;
     */install.sh|install.sh)
-      dir=$(cd -P "$(dirname "$0")" && pwd)
+      dir=$(cd -P -- "$(dirname -- "$0")" && pwd)
       if [ "${dir##*/}" = scripts ]; then root=${dir%/*}; fi ;;
   esac
   while [ "$#" -gt 0 ]; do
@@ -293,11 +326,16 @@ main() {
   if [ "$download" = yes ] && [ "$source" = yes ]; then die 'expected a checkout for --from-source'; fi
   if [ "$download" = yes ]; then root=''; fi
   case "$prefix" in
-    \~/*) prefix=${HOME:?}/${prefix#\~/} ;;
-    ''|/|/.qq|\~|*:*|*'
-'*) die 'invalid installation directory' ;;
+    \~/*)
+      case "${HOME:-}" in /*) prefix=$HOME/${prefix#\~/} ;; *) die 'invalid HOME directory' ;; esac ;;
+    ''|\~) die 'invalid installation directory' ;;
     /*) ;;
     *) prefix=$PWD/$prefix ;;
+  esac
+  while [ "$prefix" != / ] && [ "${prefix%/}" != "$prefix" ]; do prefix=${prefix%/}; done
+  case "$prefix" in
+    ''|/|/.qq|*/.|*/..|*:*|*'
+'*) die 'invalid installation directory' ;;
   esac
   if [ "$mode" = uninstall ] && ! exists "$prefix"; then return 0; fi
   if [ -f "$prefix/.qq-installed" ]; then
@@ -305,9 +343,18 @@ main() {
   fi
   if [ "$modify" = yes ] && [ -z "${HOME:-}" ]; then die '--modify-path requires HOME'; fi
   [ ! -L "$prefix" ] || die 'prefix must not be a symlink'
-  if [ "$mode" = install ]; then mkdir -p "$prefix"; fi
+  if [ "$mode" = install ]; then mkdir -p -- "$prefix"; fi
   [ -d "$prefix" ] || die "no installation at $prefix"
-  prefix=$(cd "$prefix" && pwd)
+  prefix=$(cd -- "$prefix" && pwd)
+  phys=$(cd -P -- "$prefix" && pwd)
+  case "$prefix" in
+    ''|/|/.qq|*:*|*'
+'*) die 'invalid installation directory' ;;
+  esac
+  case "$phys" in
+    ''|/|/.qq|*:*|*'
+'*) die 'invalid installation directory' ;;
+  esac
   [ ! "$prefix" -ef / ] || die 'refusing to install at /'
   if [ -n "${HOME:-}" ] && [ "$prefix" -ef "$HOME" ]; then die 'use a dedicated directory like ~/.qq'; fi
   if [ "$mode" = check ] && [ "$updater" = no ]; then

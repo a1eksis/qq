@@ -179,6 +179,7 @@ pub(super) struct WithRoot {
 pub(super) struct SCtx {
     pub decl_vids: FxMap<(u32, u32), VarId>,
     pub vid_name: Vec<String>,
+    pub vid_ty: Vec<TyId>,
     pub scopes: Vec<FxMap<String, VarId>>,
     pub self_vid: Option<VarId>,
     pub cap_vids: Vec<VarId>,
@@ -211,6 +212,7 @@ impl SCtx {
         if let Some(&v) = self.decl_vids.get(&key) { return v; }
         let v = self.vid_name.len() as VarId;
         self.vid_name.push(name.to_string());
+        self.vid_ty.push(NO_TY);
         self.decl_vids.insert(key, v);
         v
     }
@@ -228,6 +230,9 @@ impl SCtx {
     pub(super) fn name_of(&self, vid: VarId) -> &str {
         self.vid_name.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).map_or("?", String::as_str)
     }
+
+    pub(super) fn set_var_ty(&mut self, vid: VarId, ty: TyId) { if ty != NO_TY && let Some(s) = self.vid_ty.get_mut((vid & !(SLICE_PARAM | ROW_TABLE)) as usize) { *s = ty; } }
+    pub(super) fn var_ty(&self, vid: VarId) -> TyId { self.vid_ty.get((vid & !(SLICE_PARAM | ROW_TABLE)) as usize).copied().unwrap_or(NO_TY) }
 }
 
 impl Checker<'_> {

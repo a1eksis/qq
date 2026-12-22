@@ -3,8 +3,7 @@
 /// Pure safe `.qq`: zero heap allocations, zero `trust`, zero `uses mem`,
 /// exact Plantard 2-mul fused radix-4/8 NTT, constant-time `Compress_d`, and implicit rejection.
 
-import std/rand
-import std/sha3
+import std/crypto; import std/rand; import std/sha3
 
 const EK_BYTES = 1184
 const DK_BYTES = 2400
@@ -305,6 +304,7 @@ _kpke_keygen(d []byte,ek_pke []byte,dk_pke []byte):
   for k..256: a[k]=_bar32(acc[k]+(e[k] as word)) as half
   _encode12(a[..],ek_pke[i*384..(i+1)*384])
  for i..32: ek_pke[1152+i]=rho[i]
+ crypto.ct_zero_slice(dk_in[..]); crypto.ct_zero_val(&g); crypto.ct_zero_slice(s0[..]); crypto.ct_zero_slice(s1[..]); crypto.ct_zero_slice(s2[..]); crypto.ct_zero_slice(sc0[..]); crypto.ct_zero_slice(sc1[..]); crypto.ct_zero_slice(sc2[..]); crypto.ct_zero_slice(a[..]); crypto.ct_zero_slice(e[..]); crypto.ct_zero_slice(acc[..])
 
 // FIPS 203 Algorithm 14: K-PKE.Encrypt(ek_pke, m, r).
 _kpke_encrypt(ek_pke []byte,m []byte,r []byte,ct []byte):
@@ -334,6 +334,7 @@ _kpke_encrypt(ek_pke []byte,m []byte,r []byte,ct []byte):
  mu half[256]; _decode_d1(m,mu[..])
  for k..256: p0[k]=_bar((p0[k] as word)+(p1[k] as word)+(mu[k] as word)) as half
  _encode_c4(p0[..],ct[960..1088])
+ crypto.ct_zero_slice(y0[..]); crypto.ct_zero_slice(y1[..]); crypto.ct_zero_slice(y2[..]); crypto.ct_zero_slice(yc0[..]); crypto.ct_zero_slice(yc1[..]); crypto.ct_zero_slice(yc2[..]); crypto.ct_zero_slice(p0[..]); crypto.ct_zero_slice(p1[..]); crypto.ct_zero_slice(acc[..]); crypto.ct_zero_slice(mu[..])
 
 // FIPS 203 Algorithm 15: K-PKE.Decrypt(dk_pke, ct).
 _kpke_decrypt(dk_pke []byte,ct []byte,m []byte):
@@ -347,6 +348,7 @@ _kpke_decrypt(dk_pke []byte,ct []byte,m []byte):
  _decode_d4(ct[960..1088],p1[..])
  for k..256: p0[k]=_csub_q((p1[k] as word)+_Q-(p0[k] as word))
  _encode_c1(p0[..],m)
+ crypto.ct_zero_slice(p0[..]); crypto.ct_zero_slice(p1[..]); crypto.ct_zero_slice(acc[..])
 
 _keygen_raw(d []byte,z []byte,ek []byte,dk []byte):
  if d.len<32||z.len<32||ek.len<EK_BYTES||dk.len<DK_BYTES: return
@@ -372,6 +374,7 @@ mlkem768_encaps_derand(ek []byte,m []byte,ct []byte,ss []byte)!badlen|badkey:
  kr=sha3.sha3_512(mh[..])
  _kpke_encrypt(ek,m,kr[32..64],ct)
  for i..32: ss[i]=kr[i]
+ crypto.ct_zero_slice(mh[..]); crypto.ct_zero_val(&kr)
 
 /// FIPS 203 Algorithm 18 (`ML-KEM.Decaps_internal`): ML-KEM-768 decapsulation.
 /// Validates FIPS 203 §7.3 `H(ek) == dk[2336..2368]` and uses constant-time implicit rejection.
@@ -396,25 +399,25 @@ mlkem768_decaps(dk []byte,ct []byte,ss []byte)!badlen|badkey:
  for i..CT_BYTES: cdiff|=ct[i]^ct_prime[i]
  mask=0-(((0-(cdiff as uint))>>63) as byte)
  for i..32: ss[i]=kr[i]^((kr[i]^k_bar[i])&mask)
+ crypto.ct_zero_slice(m_prime[..]); crypto.ct_zero_slice(mh[..]); crypto.ct_zero_val(&kr); crypto.ct_zero_slice(k_bar[..]); crypto.ct_zero_val(&sp)
 
 /// FIPS 203 Algorithm 19 (`ML-KEM.KeyGen`): randomized ML-KEM-768 keypair generation via OS CSPRNG.
 mlkem768_keygen(ek []byte,dk []byte)!badlen|rand uses io:
  if ek.len!=EK_BYTES||dk.len!=DK_BYTES: fail badlen
- d byte[32]; z byte[32]; rand.fill_random(d[..])?; rand.fill_random(z[..])?
- _keygen_raw(d[..],z[..],ek,dk)
+ d byte[32]; z byte[32]; defer { crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]) }
+ rand.fill_random(d[..])?; rand.fill_random(z[..])?; _keygen_raw(d[..],z[..],ek,dk)
 
 /// Ergonomic stack-allocated ML-KEM-768 keypair generation via OS CSPRNG.
 mlkem768_keypair() KeyPair!rand uses io:
- d byte[32]; z byte[32]; rand.fill_random(d[..])?; rand.fill_random(z[..])?
- ek byte[1184]; dk byte[2400]
- _keygen_raw(d[..],z[..],ek[..],dk[..])
- KeyPair{=ek dk}
+ d byte[32]; z byte[32]; defer { crypto.ct_zero_slice(d[..]); crypto.ct_zero_slice(z[..]) }
+ rand.fill_random(d[..])?; rand.fill_random(z[..])?
+ ek byte[1184]; dk byte[2400]; _keygen_raw(d[..],z[..],ek[..],dk[..]); KeyPair{=ek dk}
 
 /// FIPS 203 Algorithm 20 (`ML-KEM.Encaps`): randomized ML-KEM-768 encapsulation via OS CSPRNG.
 mlkem768_encaps(ek []byte,ct []byte,ss []byte)!badlen|badkey|rand uses io:
  if ek.len!=EK_BYTES||ct.len!=CT_BYTES||ss.len!=SS_BYTES: fail badlen
- m byte[32]; rand.fill_random(m[..])?
- mlkem768_encaps_derand(ek,m[..],ct,ss)?
+ m byte[32]; defer crypto.ct_zero_slice(m[..])
+ rand.fill_random(m[..])?; mlkem768_encaps_derand(ek,m[..],ct,ss)?
 
 _hex_eq(b []byte,hx str) bool:
  if hx.len!=b.len*2: return false
@@ -471,29 +474,19 @@ test "mlkem768 FIPS 203 OpenSSL-verified KATs":
 
 test "mlkem768 malformed inputs and randomized OS CSPRNG round-trip":
  ek byte[1184]; dk byte[2400]; ct byte[1088]; ss1 byte[32]; ss2 byte[32]; m byte[32]; z byte[32]
- got_bl=false; mlkem768_keygen_derand(m[..31],z[..],ek[..],dk[..]) catch { badlen: got_bl=true }
- assert(got_bl)
- got_bl=false; mlkem768_encaps_derand(ek[..100],m[..],ct[..],ss1[..]) catch { badlen: got_bl=true badkey: {} }
- assert(got_bl)
- got_bl=false; mlkem768_decaps(dk[..],ct[..100],ss1[..]) catch { badlen: got_bl=true badkey: {} }
- assert(got_bl)
- kp=mlkem768_keypair()?
- mlkem768_encaps(kp.ek[..],ct[..],ss1[..])?
- mlkem768_decaps(kp.dk[..],ct[..],ss2[..])?
+ got_bl=false; mlkem768_keygen_derand(m[..31],z[..],ek[..],dk[..]) catch { badlen: got_bl=true }; assert(got_bl)
+ got_bl=false; mlkem768_encaps_derand(ek[..100],m[..],ct[..],ss1[..]) catch { badlen: got_bl=true badkey: {} }; assert(got_bl)
+ got_bl=false; mlkem768_decaps(dk[..],ct[..100],ss1[..]) catch { badlen: got_bl=true badkey: {} }; assert(got_bl)
+ kp=mlkem768_keypair()?; mlkem768_encaps(kp.ek[..],ct[..],ss1[..])?; mlkem768_decaps(kp.dk[..],ct[..],ss2[..])?
  for i..32: assert(ss1[i]==ss2[i])
  bad_ek=kp.ek; bad_ek[0]=0x01; bad_ek[1]=(bad_ek[1]&0xf0)|0x0d
- got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }
- assert(got_bk)
+ got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }; assert(got_bk)
  bad_ek=kp.ek; bad_ek[1150]=(bad_ek[1150]&0x0f)|0x10; bad_ek[1151]=0xd0
- got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }
- assert(got_bk)
+ got_bk=false; mlkem768_encaps_derand(bad_ek[..],m[..],ct[..],ss1[..]) catch { badkey: got_bk=true badlen: {} }; assert(got_bk)
  bad_dk=kp.dk; for i..1184: bad_dk[1152+i]=bad_ek[i]
  bh=sha3.sha3_256(bad_ek[..]); for i..32: bad_dk[2336+i]=bh[i]
- got_bk=false; mlkem768_decaps(bad_dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }
- assert(got_bk)
- kp.dk[2336]^=0x01
- got_bk=false; mlkem768_decaps(kp.dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }
- assert(got_bk)
+ got_bk=false; mlkem768_decaps(bad_dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }; assert(got_bk)
+ kp.dk[2336]^=0x01; got_bk=false; mlkem768_decaps(kp.dk[..],ct[..],ss2[..]) catch { badkey: got_bk=true badlen: {} }; assert(got_bk)
  kp.dk[2336]^=0x01
  for i..1152: kp.dk[i]=0xff
  mlkem768_decaps(kp.dk[..],ct[..],ss2[..])?

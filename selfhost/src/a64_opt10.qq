@@ -257,7 +257,7 @@ _licm10_run(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<
             if rf == 31 && free_m != 0 && ph_n + clen <= 16 { rf = ctz(free_m); free_m &= free_m - 1; for q in k..ke { wq = wp[q] as uint; ph[ph_n] = (if (wq & 0xff800000) == 0xb2000000 && q > k: (wq & ~0x3ff) | (rf << 5) | rf else: (wq & ~31) | rf) as word; ph_n++ }; if hc_n < 16 { hc_v[hc_n] = v; hc_r[hc_n] = rf as byte; hc_n++ } }
             if rf < 31 { if can_s { apply_sub_bb(wp, mp, ke, lm, rd, rf, ret_x1); for q in k..ke { wp[q] = 0 } } else { wp[k] = (0xaa0003e0 | (rf << 16) | rd) as word; for q in (k + 1)..ke { wp[q] = 0 }; res |= 2 }; k = ke; continue }
         k = ke; continue
-     if is_pure_inv_alu(w):
+     if dom_ok && is_pure_inv_alu(w):
       udw = cls9_gpr(w); iug = if udw != 0xffffffff: udw & 0xffffffff else: cls9(w, 0, ret_x1).0
       if (iug & l_wr) == 0:
        rd = w & 31; can_s, lm = can_sub_bb(wp, mp, k + 1, be, rd, lg_out, ret_x1)
@@ -343,10 +343,10 @@ _cold_sw_apply(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
      if iug == 0xffffffff || ((iug | idg) & (1 << 29)) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31) { sw_ok = false; break }
     if cf != 0 || !sw_ok { sw_ok = false; break }
  if !sw_ok: return false
- cb_a uint[8]; cbn = 0; used_cs = 0; nc_rw = 0; nc_frw = 0; interf uint[10]; init_i = if is_cs_only: 0 else: 3; for z..10: interf[z] = init_i
+ cb_a uint[8]; cbn = 0; used_cs = 0; nc_rw = 0; nc_frw = 0; any_call = false; n_stk_b = 0; stk_b0 = 0xffff; interf uint[10]; init_i = if is_cs_only: 0 else: 3; for z..10: interf[z] = init_i
  trust:
   for b..nb:
-   bm = mp[tot + b]; bs = bm & 0xffff; be = (bm >> 16) & 0xffff; lg = (mp[o_gi + b] >> 32) & 0x7fffffff; k = be
+   bm = mp[tot + b]; bs = bm & 0xffff; be = (bm >> 16) & 0xffff; lg = (mp[o_gi + b] >> 32) & 0x7fffffff; k = be; b_stk = false
    while k > bs:
     k--; w = wp[k] as uint; if w == 0 || (is_epi[k >> 6] & (1 << (k & 63))) != 0: continue
     if w == 0xd65f03c0 { lg |= if ret_x1: 3 else: 1; continue }
@@ -357,11 +357,11 @@ _cold_sw_apply(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
     if is_cs_only && is_call && ((lg | iug) & cs_m) != 0 { sw_ok = false; break }
     if !is_call { nc_rw |= iug | idg; nc_frw |= iuf | idf }; used_cs |= (iug | idg) & 0x1ff80000
     lc = ((lg | iug | idg) >> 19) & 0x3ff; cl_m = (if is_call: iug else: lg | iug | idg) & 0x3ffff; while lc != 0 { r = ctz(lc); lc &= lc - 1; interf[r] |= cl_m }
-    is_stk = !is_cs_only && (((iug | idg) & 0x60000000) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31))
+    is_stk = !is_cs_only && (((iug | idg) & 0x60000000) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31)); if !is_cs_only && is_call { any_call = true }; if is_stk { b_stk = true }
     if (!is_cs_only && is_call) || is_stk { seen_b = false; for q..cbn { if cb_a[q] == b { seen_b = true; break } }; if !seen_b { if cbn >= 8 { sw_ok = false; break }; cb_a[cbn] = b; cbn++ } }
     lg = (lg & ~idg) | iug
-   if !sw_ok: break
- if !sw_ok || (!is_cs_only && cbn == 0) || (used_cs & ~cs_m) != 0: return false
+   if b_stk { n_stk_b++; stk_b0 = b }; if !sw_ok: break
+ if !sw_ok || (!is_cs_only && cbn == 0) || (used_cs & ~cs_m) != 0 || (!is_cs_only && !any_call && (n_stk_b != 1 || in_cycle9(mp, tot, nb, stk_b0))): return false
  if !is_cs_only && !a64_opt14.has_hot_exit14(mp, tot, nb, cb_a.ptr, cbn): return false
  dead_am = (if is_cs_only && !ret_x1: 0xfe else: 0xfc) & ~(nc_rw | in_arg_m); for z..10 { interf[z] &= ~dead_am }
  for ci in 1..cbn { v = cb_a[ci]; j = ci; while j > 0 && (mp[tot + cb_a[j - 1]] & 0xffff) > (mp[tot + v] & 0xffff) { cb_a[j] = cb_a[j - 1]; j-- }; cb_a[j] = v }
@@ -387,15 +387,16 @@ _cold_sw_apply(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *V
   for cj..cbn { if cj != ci && (cs0b == cb_a[cj] || cs1b == cb_a[cj]) { return false } }
   lw_cb = trust { wp[lk_cb] as uint }; ins_post = if lw_cb != 0xd503201f && (lw_cb & 0x1c000000) == 0x14000000 && (lw_cb & 0xfc000000) != 0x94000000 && (lw_cb & 0xfffffc1f) != 0xd63f0000: lk_cb else: cbe
   if ci + 1 < cbn && ins_post >= (mp[tot + cb_a[ci + 1]] & 0xffff) { return false }
-  cb_lg = (mp[o_gi + cb] >> 32) & 0x7fffffff; cb_lf = (mp[o_fi + cb] >> 32) & 0xffffffff; cb_g_acr = 0; cb_f_acr = 0; wr_pre = 0; rw_post = 0; seen_c = false
+  cb_lg = (mp[o_gi + cb] >> 32) & 0x7fffffff; cb_lf = (mp[o_fi + cb] >> 32) & 0xffffffff; cb_g_acr = 0; cb_f_acr = 0; wr_pre = 0; rw_post = 0; seen_c = false; n_c = 0; k_bl = 0; stk_pre = false; stk_post = false
   trust:
    for k in cbs..cbe:
     w = wp[k] as uint; if w == 0: continue
     tag = mp[k] >> 32; tk = tag >> 24; if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || tk == 4 || tk == 6 || tk == 10 { return false }
     ud = mp[o_ud + k]; iug = 0; idg = 0; if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 } else { iug, idg, _, _, _ = cls9(w, tag, ret_x1) }; is_c = tk == 3 || tk == 5 || tk == 9 || (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000
-    if is_c { seen_c = true } elif !seen_c { wr_pre |= idg & used_cs } elif k < ins_post { rw_post |= (iug | idg) & used_cs }
+    is_sk = (((iug | idg) & 0x60000000) != 0 || ((w & 0x1f800000) == 0x11000000 && (((w >> 5) & 31) == 31 || ((w & 0x20000000) == 0 && (w & 31) == 31))) || ((((w >> 25) & 15) & 5) == 4 && ((w >> 5) & 31) == 31))
+    if is_c { seen_c = true; n_c++; k_bl = k } elif !seen_c { wr_pre |= idg & used_cs; if is_sk: stk_pre = true } else { if is_sk { stk_post = true }; if k < ins_post { rw_post |= (iug | idg) & used_cs } }
    k = cbe; while k > cbs { k--; w = wp[k] as uint; if w == 0 { continue }; tag = mp[k] >> 32; tk = tag >> 24; ud = mp[o_ud + k]; iug = 0; idg = 0; iuf = 0; idf = 0; if ud != 0xffffffff { iug = ud & 0xffffffff; idg = ud >> 32 } else { iug, idg, iuf, idf, _ = cls9(w, tag, ret_x1) }; is_c = tk == 3 || tk == 5 || tk == 9 || (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000; if is_c { cb_g_acr |= cb_lg & used_cs; cb_f_acr |= cb_lf & 0xffff00ff & nc_frw }; cb_lg = (cb_lg & ~idg) | iug; cb_lf = (cb_lf & ~idf) | iuf }
-  if cb_f_acr != 0 || (cb_g_acr & (wr_pre | rw_post)) != 0 { return false }
+  if cb_f_acr != 0 || (cb_g_acr & wr_pre) != 0 { return false }; if (cb_g_acr & rw_post) != 0 { if n_c == 1 && !stk_post && (!stk_pre || n_stk_b == 1) && k_bl + 1 <= ins_post { ins_post = k_bl + 1 } else { return false } }
   cbs_a[ci] = cbs; insp_a[ci] = ins_post; cbg_a[ci] = cb_g_acr
  rmap byte[10]; taken = 0; n_cs_avail = 0; pool_m = if is_cs_only: 0x3ffff else: 0x3fffc
  for r in 19..29 { if (cs_m & (1 << r)) != 0: n_cs_avail++ }
@@ -445,7 +446,7 @@ _peep_cold_sw_body(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pm
     if first_br == tot { if w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000 || (w != 0xd503201f && (w & 0x1c000000) == 0x14000000 && (w & 0xfc000000) != 0x94000000 && (w & 0xfffffc1f) != 0xd63f0000) { first_br = k } elif (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 || is_m { sw_ok = false; break } }
     elif is_m && w != ep_ldp { is_ce = false; for q..cs_n { if w == cs_w[q] { is_ce = true; break } }; if !is_ce { n_stk++; if n_stk > 16 { sw_ok = false; break } } }
     if (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000 { nc_all++; if nc_all > 10 { sw_ok = false; break } }
-  if !is_cs_only { if sw_ok { for fi in sf..fixups.len { fidx = fixups.ptr[fi].idx; if fidx >= sw + body && fidx < sw + tot { fk = fixups.ptr[fi].kind; if (fk == FX_FN || fk == FX_RT || fk == FX_IMP || fk == FX_EXT) && !fixups.ptr[fi].tail { if fidx < sw + first_br { sw_ok = false; break }; nc_all++; if nc_all > 10 { sw_ok = false; break } } } } }; if sw_ok && nc_all == 0 { if n_stk == 0 && tot <= 200 && cs_n <= 2 { is_cs_only = true } else { sw_ok = false } } elif sw_ok && first_br == tot { sw_ok = false } }
+  if !is_cs_only { if sw_ok { for fi in sf..fixups.len { fidx = fixups.ptr[fi].idx; if fidx >= sw + body && fidx < sw + tot { fk = fixups.ptr[fi].kind; if (fk == FX_FN || fk == FX_RT || fk == FX_IMP || fk == FX_EXT) && !fixups.ptr[fi].tail { if fidx < sw + first_br { sw_ok = false; break }; nc_all++; if nc_all > 10 { sw_ok = false; break } } } } }; if sw_ok && nc_all == 0 { if n_stk == 0 && tot <= 200 && cs_n <= 2 { is_cs_only = true } elif n_stk == 0 || first_br == tot { sw_ok = false } } elif sw_ok && first_br == tot { sw_ok = false } }
  if sw_ok && _cold_sw_apply(words, fixups, trap_brs, pmp, sw, body, tot, sf, st_tr, pb_r, cs0, cs_n, cs_m, ep_ldp, in_arg_m, p_w.ptr, cs_w.ptr, is_cs_only, has_fp, ret_x1, cfg_nb, tp_br): return true
  wp = trust { (words.ptr as uint + sw * 4) as *word }
  // 3. Fallback O(1) entry-guard shrink-wrapping (hoists leading pure arg-reg early exit/tail-call guard ahead of prologue)

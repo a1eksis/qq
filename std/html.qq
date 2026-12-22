@@ -216,15 +216,23 @@ Tag.attr(key str) ?str:
   if hit: return v
  none
 
-_attr_hash(k str) uint:
- h=0
- for c in k: h=h*131+((if c-'A'<26: c+32 else: c) as uint)
- h
+_attr_name_end(s str,i uint) uint:
+ n=s.len
+ while i<n { c=s[i]; if c<='>'&&(c=='='||c=='/'||_space(c)): break; i++ }
+ i
+
+_attr_hash(k0,k1 uint,k str) uint:
+ h=k0; buf byte[64]; i=0; n=k.len
+ while i<n:
+  m=n-i; if m>64: m=64
+  for j..m { c=k[i+j]; buf[j]=if c-'A'<26: c+32 else: c }
+  h=map.siphash13(h,k1,buf[..m] as str); i+=m
+ if n==0: map.siphash13(k0,k1,"") else: h
 
 /// Iterate unique names in source order, matching without ASCII case. Call it.clear() before switching tags.
 /// Pass optional `low`/`dec` scratch buffers to lowercase keys and decode values in the same scan.
 Tag.next_attr(it *Attrs,low ?*str.Buf=none,dec ?*str.Buf=none) ?Attr uses alloc:
- s=raw; n=s.len
+ s=raw; n=s.len; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
  while it.pos<n:
   i=it.pos
   while i<n { c=s[i]; if c>'='||!(_space(c)||c=='/'||c=='='): break; i++ }
@@ -273,9 +281,9 @@ Tag.next_attr(it *Attrs,low ?*str.Buf=none,dec ?*str.Buf=none) ?Attr uses alloc:
     else:
      for j..8:
       e=it._k[j]; ps=e&0xffff_ffff; pl=(e>>32)&0xff_ffff
-      sh=if ps+pl<=n: _attr_hash(s[ps..ps+pl]) else: 0
+      sh=if ps+pl<=n: _attr_hash(k0,k1,s[ps..ps+pl]) else: 0
       while it.names.get(sh)!=none { sh++ }; it.names.set(sh,ps)
-     sh=_attr_hash(key); while it.names.get(sh)!=none { sh++ }; it.names.set(sh,start)
+     sh=_attr_hash(k0,k1,key); while it.names.get(sh)!=none { sh++ }; it.names.set(sh,start)
    if has_up { if lb=low: key=lower(key,lb) }
    if has_amp { if db=dec: v=decode(v,db) }
    return Attr{key v}
@@ -283,13 +291,12 @@ Tag.next_attr(it *Attrs,low ?*str.Buf=none,dec ?*str.Buf=none) ?Attr uses alloc:
    cnt=it._n; if cnt>8: cnt=8
    for j..cnt:
     e=it._k[j]; ps=e&0xffff_ffff; pl=(e>>32)&0xff_ffff
-    sh=if ps+pl<=n: _attr_hash(s[ps..ps+pl]) else: 0
+    sh=if ps+pl<=n: _attr_hash(k0,k1,s[ps..ps+pl]) else: 0
     while it.names.get(sh)!=none { sh++ }; it.names.set(sh,ps)
    it._n=0
-  h=_attr_hash(key); dup=false
+  h=_attr_hash(k0,k1,key); dup=false
   while it.names.get(h) as p:
-   prev=_read(&p)?
-   if str.eq_ignore_ascii(prev.key,key) { dup=true; break }
+   if p<=n { pe=_attr_name_end(s,p); if str.eq_ignore_ascii(s[p..pe],key) { dup=true; break } }
    h++
   if !dup:
    if i<n: it.names.set(h,start)
@@ -436,3 +443,15 @@ test "quoted delimiters and entities across word boundaries":
  x=t.next_attr(&it,none,&b) else { assert(false); return }
  assert(x.value=="0123456789abcdef&")
  assert(h.text(&p,"a",&b)=="Hi!"&&p==h.src.len)
+
+test "keyed attr dedup handles large values and many distinct attrs":
+ use s=str.buf_new()
+ s.push("<div big=\"")
+ for _..8192: s.push_byte('x')
+ s.push("\"")
+ for i..256: s.push(f" a{i}=1")
+ s.push(" BIG=dup A42=dup>")
+ h=parse(s.as_str()); p=0; use it=attrs()
+ t=h.next(&p) else { assert(false); return }
+ n=0; while t.next_attr(&it) as _: n++
+ assert(n==257)

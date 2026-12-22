@@ -19,12 +19,7 @@ with_cap<T>(cap uint) Vec<T> uses alloc:
  Vec<T>{ptr=trust { alloc(cap*T.size) as *T } =cap}
 
 /// Creates n zero elements for integers, floats or bool. Other types fail the assertion.
-zeros<T>(n uint) Vec<T> uses alloc:
- if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return new<T>() }
- v=with_cap<T>(n)
- v._zero_from(0,n)
- v
-
+zeros<T>(n uint) Vec<T> uses alloc { if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return new<T>() }; v=with_cap<T>(n); v._zero_from(0,n); v }
 Vec<T>._zero_from(start,n uint) uses alloc:
  if !(T.is_int || T.is_float || T.kind=="bool") { assert(false); return }
  if n<start: return
@@ -32,13 +27,10 @@ Vec<T>._zero_from(start,n uint) uses alloc:
  // Capacity bounds n*T.size. Publish only fully initialized elements.
  if n>start: trust { memzero((ptr+start*T.size) as *byte,(n-start)*T.size) }
  len=n
-
 /// Replaces all elements with n zeros, reusing capacity. Integers, floats and bool only.
 Vec<T>.reset_zeros(n uint) uses alloc: _zero_from(0,n)
-
 /// Extends to at least n elements with zeros. Preserves the prefix. Integers, floats and bool only.
 Vec<T>.grow_zeros(n uint) uses alloc: _zero_from(len,n)
-
 _fill_w(dst *byte,nb,w uint) uses mem:
  if w==0&&nb>=32 { memzero(dst,nb); return }
  ww uint[4]=[w,w,w,w]; i=0
@@ -48,13 +40,8 @@ _fill_w(dst *byte,nb,w uint) uses mem:
  if nb-i>=8 { memcpy(dst+i,ww.ptr,8); i+=8 }
  if nb-i>=4 { memcpy(dst+i,ww.ptr,4); i+=4 }
  while i<nb { dst[i]=w as byte; i++ }
-
 /// Return n shallow copies of a non-owning value with capacity n. Views share their backing storage.
-filled<T>(n uint,val T) Vec<T> uses alloc:
- if T.has_close { assert(false); return new<T>() }
- v=with_cap<T>(n)
- v.grow_fill(n,val)
- v
+filled<T>(n uint,val T) Vec<T> uses alloc { if T.has_close { assert(false); return new<T>() }; v=with_cap<T>(n); v.grow_fill(n,val); v }
 
 /// Extends to at least n elements with copies of val. Preserves the prefix. Non-owning T only.
 Vec<T>.grow_fill(n uint,val T) uses alloc:
@@ -107,7 +94,7 @@ Vec<T>.at(i uint) ?const *T: if i<len: &self[i] else: none
 /// Copy non-owning element `i`, asserting `i<len`. Use `at(i)` to borrow an owner.
 Vec<T>.get(i uint) T { assert(i<len); trust { *(ptr+i*T.size) } }
 Vec<T>._elem_ptr(i uint,z *uint) *T: trust { (if T.size==0: z as *T else: ptr)+i*T.size }
-Vec<T>._drop_at(i uint) { z uint=0; drop_val(_elem_ptr(i,&z)) }
+Vec<T>._drop_at(i uint) { z uint=0; trust { drop_val(_elem_ptr(i,&z)) } }
 
 /// Replace element `i` with `val`, dropping the old owner first. Requires `i<len`.
 Vec<T>.set(i uint,val T) { assert(i<len); if T.has_close: _drop_at(i); trust { *(ptr+i*T.size)=val } }
@@ -125,24 +112,22 @@ Vec<T>.reverse():
   l=ptr; r=ptr+(len-1)*T.size
   for i..(len>>1) { t=load(l); *l=load(r); *r=t; l=l+T.size; r=r-T.size }
 
-/// Return `true` when the vector contains no elements.
+/// Returns `true` when the vector contains no elements.
 Vec<T>.is_empty() bool: len==0
-
 /// Drop elements from index `n` onward and keep capacity. Do nothing if `n>=len`.
 Vec<T>.truncate(n uint):
  if n>=len: return
  if T.has_close: for i in n..len: _drop_at(i)
  len=n
-
 /// Drop all elements and retain capacity for reuse.
 Vec<T>.clear(): truncate(0)
 /// Borrow all elements as a mutable slice. Finish using it before mutating the vector.
 Vec<T>.as_slice() []T: self[..]
-
 /// Appends `s` for non-owning `T`. Self-aliasing is safe across reallocation.
 Vec<T>.extend_slice(s const []T) uses alloc:
  assert(!T.has_close); n=s.len
  if n==0: return
+ if len>cap { if T.kind=="ptr"||T.kind=="slice" { push(trust { s[0] }) } else { push(s[0]) }; return }
  assert(len<=cap)
  trust:
   src=s.ptr as const *byte
@@ -154,35 +139,29 @@ Vec<T>.extend_slice(s const []T) uses alloc:
    if aliased: src=((ptr as uint)+off) as const *byte
   if T.size>0: memcpy((ptr+len*T.size) as *byte,src,n*T.size)
   len+=n
-
 /// Appends a copy of [start, end) from this vector. Non-owning T only.
 Vec<T>.extend_from_within(start,end uint) uses alloc:
  if T.has_close || start>end || end>len { assert(false); return }
  if start==end: return
  // extend_slice rebases its source before copying if reserve moved the buffer.
  trust { extend_slice(self[start..end]) }
-
 /// Drop remaining elements, free storage and reset length and capacity to zero.
 Vec<T>.close() uses alloc:
  if T.has_close: for i..len: _drop_at(i)
  trust { if (ptr as uint)!=0&&T.size>0: free(ptr as *byte); ptr=0 as *T }
  len=0; cap=0
-
 /// Borrow elements in order and return the first index matching `pred`, or `none`.
 Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
  z uint=0
  for i..len: if pred(_elem_ptr(i,&z) as const *T): return i
  none
-
 /// Stop at the first match for `pred`. An empty vector returns `false`.
 Vec<T>.any(pred Fn(const *T) bool) bool: find_by(pred)!=none
-
 /// Stop at the first element that fails `pred`. An empty vector returns `true`.
 Vec<T>.all(pred Fn(const *T) bool) bool:
  z uint=0
  for i..len: if !pred(_elem_ptr(i,&z) as const *T): return false
  true
-
 /// Keeps elements matching `pred(&elem)` in order. Drops removed owners.
 Vec<T>.retain(pred Fn(const *T) bool):
  z uint=0; w=0
@@ -277,13 +256,49 @@ Vec<T>.sort():
  elif T.kind=="bool": sort_by(|a,b| (*a as int)-(*b as int))
  else: assert(false)
 
+_cmp_key<K>(a,b K) int:
+ if K.kind=="str": sort.cmp_str(a,b)
+ elif K.is_int||K.is_float: if a<b: -1 elif a>b: 1 else: 0
+ elif K.kind=="bool": (a as int)-(b as int)
+ else { assert(false); 0 }
+
 /// Sorts elements in ascending order by key (supports `str`, integers, floats, and `bool`).
 Vec<T>.sort_by_key<K>(key Fn(const *T) K):
  if len<=1||T.size==0: return
- if K.kind=="str": sort_by(|a,b| sort.cmp_str(key(a),key(b)))
- elif K.is_int||K.is_float: sort_by(|a,b| { ka=key(a); kb=key(b); if ka<kb: -1 elif ka>kb: 1 else: 0 })
- elif K.kind=="bool": sort_by(|a,b| (key(a) as int)-(key(b) as int))
- else: assert(false)
+ if !(K.kind=="str"||K.is_int||K.is_float||K.kind=="bool") { assert(false); return }
+ trust:
+  p=ptr as const *T
+  if len>16:
+   slo uint[64]; shi uint[64]; sdep byte[64]
+   sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
+   while true:
+    n=hi-lo
+    if n<=16||dep==0:
+     if n>16: _heap_sort(lo,hi,|a,b| _cmp_key<K>(key(a),key(b)))
+     if sp==0: break
+     sp--; lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp]; continue
+    dep--
+    mid=lo+(n>>1); last=hi-1
+    k0=key(p+lo*T.size); km=key(p+mid*T.size); kl=key(p+last*T.size)
+    if _cmp_key<K>(km,k0)<0 { _swap(lo,mid); tk=k0; k0=km; km=tk }
+    if _cmp_key<K>(kl,k0)<0 { _swap(lo,last); tk=k0; k0=kl; kl=tk }
+    if _cmp_key<K>(kl,km)<0 { _swap(mid,last); km=kl }
+    _swap(lo,mid); i=lo+1; j=hi
+    while i<j:
+     while i<j&&_cmp_key<K>(key(p+i*T.size),km)<0: i++
+     while j>i&&_cmp_key<K>(key(p+(j-1)*T.size),km)>0: j--
+     if i>=j: break
+     j--; _swap(i,j); i++
+    k=i-1; _swap(lo,k)
+    if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
+    else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
+  pk=key(p)
+  for i in 1..len:
+   vk=key(p+i*T.size)
+   if _cmp_key<K>(pk,vk)<=0 { pk=vk; continue }
+   v=load(ptr+i*T.size); j=i
+   while j>0&&_cmp_key<K>(key(p+(j-1)*T.size),vk)>0 { *(ptr+j*T.size)=load(ptr+(j-1)*T.size); j-- }
+   *(ptr+j*T.size)=v
 
 /// Owning draining iterator over elements of a `Vec<T>`. Drops unconsumed elements on close.
 struct VecIntoIter<T>: ptr *T, idx,len uint
@@ -426,8 +441,8 @@ test "Vec sorts zero-size elements, equal keys and inconsistent comparisons":
  assert(zv.as_slice().len==2)
  zv.reverse(); zv.sort_by(|_a,_b| 0); zv.retain(|_x| true)
  if _=zv.pop(): assert(zv.len==1) else: assert(false)
- zv.extend_from_within(0,1)
- assert(zv.len==2)
+ zv.extend_from_within(0,1); zs=zv[0..1]; zv.push(zs[0])
+ assert(zv.len==3)
  eqv=with_cap<uint>(128); for _..128: eqv.push(7)
  eqv.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
  for i..128: assert(eqv[i]==7)

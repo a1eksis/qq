@@ -446,4 +446,27 @@ impl Checker<'_> {
             _ => false,
         })
     }
+
+    // Packing a pointer into a fresh record behaves like the literal. Share
+    // one budget across the tree so recursive and repeated calls stay bounded.
+    pub(in super::super) fn packs_record(&self, arena: &Arena, sum: &SafetySummaries, f: FnId, budget: &mut u8) -> bool {
+        let sig = &self.fns[f.0 as usize];
+        if sig.recv.is_some() || sig.recv_enum.is_some() || sig.fallible || !sum.is_owning_ty(&self.types, sig.ret)
+            || sig.params.iter().any(|p| sum.is_owning_ty(&self.types, p.1)) { return false; }
+        self.getter_result(arena, f).is_some_and(|v| matches!(arena.get_expr(v).0, Expr::StructLit { .. })
+            && self.packed_value(arena, sum, v, budget))
+    }
+
+    fn packed_value(&self, arena: &Arena, sum: &SafetySummaries, v: ExprId, budget: &mut u8) -> bool {
+        if *budget == 0 { return false; }
+        *budget -= 1;
+        match arena.get_expr(v).0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::None => true,
+            Expr::Ident(_) => self.is_local_expr(v),
+            Expr::StructLit { fields, .. } => fields.iter().all(|a| self.packed_value(arena, sum, a.value, budget)),
+            Expr::Call { args, .. } => matches!(self.expr_res.get(&v), Some(ExprRes::Fn(f))
+                if self.packs_record(arena, sum, *f, budget) && args.iter().all(|a| self.packed_value(arena, sum, a.value, budget))),
+            _ => false,
+        }
+    }
 }

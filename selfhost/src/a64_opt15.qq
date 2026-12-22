@@ -1,0 +1,320 @@
+/// Phase-11 Direct-AArch64 general-workload optimizations:
+/// - Zero-spill direct `BI_STORE` void method inlining (e.g. `Uninit<T>.write`)
+/// - Pure no-op void inlining helper
+/// - Statement-level branchless `csel` if-conversion for `if`/`elif`/`else` chains
+
+import a64_asm.*; import a64_gen.*; import a64_reg.*; import ast.*; import tys.*
+
+struct DirectStore: ok bool, off, pty, sz uint
+
+/// Matches a 1-statement void method whose unwrapped body is `store(&self.field, param0)` with `sz <= 32`.
+pkg match_direct_store(sm *Sema, fid uint, is_m bool) DirectStore uses mem:
+ if !is_m: return DirectStore{}
+ f = sm.fns[fid]
+ if f.recv == NO || f.ret != T_VOID || f.par_n != 1 || f.nlocals != 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || drop_plan.fn_has_drops(sm, fid): return DirectStore{}
+ bs, bn = a64_leaf.unwrap_body(sm, f.body_s, f.body_n)
+ if bn != 1: return DirectStore{}
+ st = sm.ctx.stmts[sm.ctx.ids[bs]]
+ if st.kind != SK_EXPR: return DirectStore{}
+ be = sm.ctx.exprs[st.a]
+ if be.kind != EK_CALL || be.ival != 2: return DirectStore{}
+ ci = sm.einfo[be.a]
+ if ci.rk != RK_BUILTIN || ci.r1 != BI_STORE: return DirectStore{}
+ a0 = sm.ctx.cargs[be.d].val; a1 = sm.ctx.cargs[be.d + 1].val
+ e0 = sm.ctx.exprs[a0]; e1 = sm.ctx.exprs[a1]
+ if e0.kind != EK_ADDROF || e1.kind != EK_IDENT || sm.einfo[a1].rk != RK_LOCAL || sm.einfo[a1].r1 != 0: return DirectStore{}
+ ae = sm.ctx.exprs[e0.a]; aei = sm.einfo[e0.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_SELF_FIELD: return DirectStore{}
+ pt = sm.fparams[f.par_s].ty; dty = sm.tys[sm.einfo[a0].ty].a
+ if dty != pt: return DirectStore{}
+ sz = sm.ty_size(pt)
+ if sz > 32: return DirectStore{}
+ off = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off
+ DirectStore{ok=true off=off pty=pt sz=sz}
+
+/// True when `fid` is a direct-store method accepting `str`/`bytes`/`slice` (safe for `sp_param` zero-spill).
+pkg is_direct_store_sp(sm *Sema, fid uint, is_m bool) bool uses mem:
+ ds = match_direct_store(sm, fid, is_m)
+ if !ds.ok: return false
+ pk = sm.tys[ds.pty].kind
+ pk == K_STR || pk == K_BYTES || pk == K_SLICE
+
+_emit_recv_addr(g *AGen, ex Expr, ci ExprInfo, off uint) uses alloc mem:
+ if ci.r2 != 0 { ld_self(g, 0) }
+ else:
+  base = g.sm.ctx.exprs[ex.a].a
+  if g.sm.is_ptr(g.sm.einfo[base].ty): a64_expr.emit_val(g, base, 0)
+  else: a64_expr.emit_addr(g, base)
+ if off > 0: g.a.add_sub_const(0, 0, off, 16, false)
+
+/// Inlines `recv.write(val)` directly as `str`/`stp`/`ldp+stp q` with zero stack spills.
+pkg try_inline_direct_store(g *AGen, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
+ is_m = ci.rk == RK_METHOD
+ if !is_m || ci.r1 == g.cur_fn || ex.ival != 1: return false
+ ds = match_direct_store(g.sm, ci.r1, true)
+ if !ds.ok: return false
+ sm = g.sm; av = sm.ctx.cargs[ex.d].val
+ if !a64_opt.is_call_free(sm, g.cur_fn, av): return false
+ if ci.r2 == 0 { base = sm.ctx.exprs[ex.a].a; if !a64_opt.is_call_free(sm, g.cur_fn, base): return false }
+ if ds.sz == 0:
+  if ci.r2 == 0 { base = sm.ctx.exprs[ex.a].a; if sm.ctx.exprs[base].kind != EK_IDENT { if sm.is_ptr(sm.einfo[base].ty): a64_expr.emit_val(g, base, 0) else: a64_expr.emit_addr(g, base) } }
+  if sm.ctx.exprs[av].kind != EK_IDENT { a64_expr.emit_val(g, av, 0) }
+  else { emit_expr_acts(g, av) }
+  return true
+ ave = sm.ctx.exprs[av]; avei = sm.einfo[av]
+ pk = sm.tys[ds.pty].kind
+ if (pk == K_STR || pk == K_BYTES || pk == K_SLICE) && ave.kind == EK_IDENT && avei.rk == RK_LOCAL && avei.ty == ds.pty && is_sp_param(g, avei.r1):
+  _emit_recv_addr(g, ex, ci, ds.off)
+  pl = g.sp_ptr[avei.r1]; ll = g.sp_len[avei.r1]
+  pr = g.loc_reg[pl]; lr = g.loc_reg[ll]
+  if pr == 0 { ld_loc(g, 14, pl, T_U64); pr = 14 }
+  if lr == 0 { ld_loc(g, 15, ll, T_U64); lr = 15 }
+  g.a.stp_off(pr, lr, 0, 0)
+  emit_expr_acts(g, av)
+  return true
+ if is_scalar(sm, ds.pty):
+  pr = pinned_read(g, av)
+  if pr != 0 && is_noop_cast(sm, avei.ty, ds.pty):
+   _emit_recv_addr(g, ex, ci, ds.off)
+   st_scalar(g, pr, 0, ds.pty)
+   emit_expr_acts(g, av)
+   return true
+  if g.esp < g.esp_lim:
+   p0 = g.a.pos(); _emit_recv_addr(g, ex, ci, ds.off)
+   sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+   a64_expr.emit_coerce(g, av, ds.pty, 0); g.esp--
+   st_scalar(g, 0, sr, ds.pty)
+   return true
+  return false
+ if g.esp < g.esp_lim:
+  p0 = g.a.pos(); _emit_recv_addr(g, ex, ci, ds.off)
+  sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0)
+  a64_expr.emit_coerce(g, av, ds.pty, 0); g.esp--
+  emit_copy(g, sr, 0, ds.sz)
+  return true
+ false
+
+/// Emits receiver and argument side effects for a 0-statement no-op void function.
+pkg emit_noop_void_args(g *AGen, ex Expr, ci ExprInfo) uses alloc mem:
+ sm = g.sm
+ if ci.rk == RK_METHOD && ci.r2 == 0:
+  base = sm.ctx.exprs[ex.a].a; bk = sm.ctx.exprs[base].kind
+  if bk != EK_IDENT && bk != EK_INT && bk != EK_BOOL && bk != EK_CHAR:
+   if sm.is_ptr(sm.einfo[base].ty): a64_expr.emit_val(g, base, 0) else: a64_expr.emit_addr(g, base)
+ for i..ex.ival:
+  av = sm.ctx.cargs[ex.d + i].val; ak = sm.ctx.exprs[av].kind
+  if ak == EK_IDENT || ak == EK_INT || ak == EK_BOOL || ak == EK_CHAR: emit_expr_acts(g, av)
+  else: a64_expr.emit_val(g, av, 0)
+
+/// True if inlining leaf call `ex` (`fid`) can consume `>= 3` `esp` temp slots (needs `esp_lim == 5`).
+pkg leaf_needs_esp5(sm *Sema, fid uint, ex Expr, ci ExprInfo, is_m bool) bool:
+ cf = &sm.fns[fid]
+ need = if cf.nlocals > cf.par_n: cf.nlocals - cf.par_n else: 0
+ if is_m && ci.r2 == 0 { base = sm.ctx.exprs[ex.a].a; if !(sm.ctx.exprs[base].kind == EK_IDENT && sm.einfo[base].rk == RK_LOCAL): need++ }
+ for i..ex.ival:
+  av = sm.ctx.cargs[ex.d + i].val
+  if !(sm.ctx.exprs[av].kind == EK_IDENT && sm.einfo[av].rk == RK_LOCAL): need++
+ need >= 3
+
+// --- Drop-free predicates for inline calls, post-call liveness, and `if` fast paths ---
+_no_drop_e(sm *Sema, id, d uint, chk_acts bool) bool uses mem:
+ if id == NO || d > 16: return false
+ if drop_plan.has_temp(sm, id) || (chk_acts && drop_plan.expr_acts(sm, id).1 != 0): return false
+ ex = sm.ctx.exprs[id]; k = ex.kind
+ if k <= EK_STR || k == EK_IDENT || k == EK_NONE || k == EK_DOTIDENT: return true
+ if k == EK_UNARY || k == EK_CAST: return _no_drop_e(sm, ex.b, d + 1, chk_acts)
+ if k == EK_DEREF || k == EK_ADDROF || k == EK_FIELD: return _no_drop_e(sm, ex.a, d + 1, chk_acts)
+ if k == EK_BINARY: return _no_drop_e(sm, ex.b, d + 1, chk_acts) && _no_drop_e(sm, ex.c, d + 1, chk_acts)
+ if k == EK_INDEX: return _no_drop_e(sm, ex.a, d + 1, chk_acts) && _no_drop_e(sm, ex.b, d + 1, chk_acts)
+ if k == EK_CHAINED:
+  for i..(ex.d + 1) { if !_no_drop_e(sm, sm.ctx.ids[ex.a + i], d + 1, chk_acts): return false }
+  return true
+ if k == EK_CALL:
+  if !_no_drop_e(sm, ex.a, d + 1, chk_acts): return false
+  for i..ex.ival { if !_no_drop_e(sm, sm.ctx.cargs[ex.d + i].val, d + 1, chk_acts): return false }
+  return true
+ false
+
+/// Per-call inlining check allowing `n >= 2` leaf inlining inside functions with drops when args are temp-free.
+pkg inline_call_ok(sm *Sema, cur_fn, fid uint, ex Expr) bool uses mem:
+ if ex.ival != sm.fns[fid].par_n || drop_plan.fn_has_drops(sm, fid): return false
+ if ex.ival <= 1 || sm.drops.pend_map.len == 0 || (cur_fn != NO && !drop_plan.fn_has_drops(sm, cur_fn)): return true
+ if sm.einfo[ex.a].rk == RK_METHOD && sm.einfo[ex.a].r2 == 0 && !_no_drop_e(sm, sm.ctx.exprs[ex.a].a, 0, false): return false
+ for i..ex.ival { if !_no_drop_e(sm, sm.ctx.cargs[ex.d + i].val, 0, false): return false }
+ true
+
+/// True if call `id` can place its call-point after arg evaluation (all args call-free, no big-ty copies, <= 6 slots).
+pkg can_post_call(g *AGen, id uint, ex Expr, ei, ci ExprInfo) bool uses mem:
+ if g.cur_fn == NO || (ci.rk != RK_FN && ci.rk != RK_METHOD): return false
+ sm = g.sm; is_m = ci.rk == RK_METHOD
+ nslots = (if fn_has_sret(sm, ei.ty, ei.fallible): 1 else: 0) + (if is_m: 1 else: 0) + sm.fns[ci.r1].par_n
+ if nslots > 6: return false
+ if is_m && ci.r2 == 0:
+  base = sm.ctx.exprs[ex.a].a
+  if !a64_opt.is_call_free(sm, g.cur_fn, base): return false
+ for ai..ex.ival:
+  av = sm.ctx.cargs[ex.d + ai].val; avt = sm.einfo[av].ty
+  if (avt < g.ty_sc.len && (trust { g.ty_sc.ptr[avt] } & 4) != 0) || !a64_opt.is_call_free(sm, g.cur_fn, av): return false
+ true
+
+_stmt_drop_free(sm *Sema, cur_fn, sid uint) bool uses mem:
+ if drop_plan.stmt_acts(sm, sid).1 != 0: return false
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+ if k == SK_BREAK || k == SK_CONT: return true
+ if k == SK_EXPR: return _no_drop_e(sm, st.a, 0, true)
+ if k == SK_INCDEC: return _no_drop_e(sm, st.a, 0, true)
+ if k == SK_ASSIGN:
+  if si.is_new: return false
+  if st.b == AO_SET && drop_plan.rep_act(sm, sid, 0).cfid != NO: return false
+  return _no_drop_e(sm, st.a, 0, true) && _no_drop_e(sm, st.c, 0, true)
+ false
+
+/// True if `if_id` (condition + single-stmt arms) has zero implicit drop or flag actions.
+pkg if_drop_free(sm *Sema, cur_fn, if_id uint) bool uses mem:
+ if cur_fn == NO || !drop_plan.fn_has_drops(sm, cur_fn): return true
+ d = sm.ctx.ifs[if_id]
+ if d.has_bind || d.th_n != 1 || d.el_n > 7 || d.eb_n > 1: return false
+ if drop_plan.branch_act(sm, drop_plan.BR_IF, if_id) != NO || !_no_drop_e(sm, d.cond, 0, true): return false
+ if !_stmt_drop_free(sm, cur_fn, sm.ctx.ids[d.th_s]): return false
+ for i..d.el_n:
+  eid = d.el_s + i; el = sm.ctx.elifs[eid]
+  if el.has_bind || el.b_n != 1 || drop_plan.branch_act(sm, drop_plan.BR_ELIF, eid) != NO || !_no_drop_e(sm, el.cond, 0, true) || !_stmt_drop_free(sm, cur_fn, sm.ctx.ids[el.b_s]): return false
+ if d.eb_n == 1 && !_stmt_drop_free(sm, cur_fn, sm.ctx.ids[d.eb_s]): return false
+ true
+
+// --- Statement-level branchless `csel` if-conversion for `if`/`elif`/`else` chains ---
+struct _CsCond: ok, is_fld, has_c bool, cc, base_r, off, fty, lhs_r, rhs_imm, rhs_c, rhs_r uint
+struct _CsArm: ok, is_inc, inc_up, has_c, is_sh, is_un, is_bin bool, ao, xr, tt, rhs_r, rhs_c, sh_op, sh_r, sh_k, un_op, b_op, b_l, b_r, b_c uint, b_has_c bool
+
+_parse_cs_cond(g *AGen, cid uint, c0 _CsCond, idx uint) _CsCond:
+ sm = g.sm; ce = sm.ctx.exprs[cid]
+ if ce.kind != EK_BINARY || !is_cmp(ce.a): return _CsCond{}
+ lt = sm.einfo[ce.b].ty; rt = sm.einfo[ce.c].ty
+ if sm.is_str_like(lt) || sm.is_str_like(rt) || sm.is_opt(lt) || sm.is_opt(rt): return _CsCond{}
+ cty = sm.unify(lt, rt); ct = sm.tys[cty]
+ if ct.kind != K_INT && ct.kind != K_PTR && ct.kind != K_BOOL && !(ct.kind == K_ENUM && !sm.enums[ct.a].is_tagged): return _CsCond{}
+ cc = a64_opt.int_cc(ce.a, ct.kind == K_INT && ct.flag)
+ res = _CsCond{ok=true cc=cc rhs_imm=0x1000}
+ pr = pinned_read(g, ce.b)
+ if pr != 0 && (lt == cty || is_noop_cast(sm, lt, cty)):
+  res.lhs_r = pr
+ else:
+  le = sm.ctx.exprs[ce.b]; lei = sm.einfo[ce.b]
+  if le.kind != EK_FIELD || lei.rk != RK_FIELD || lei.r3 == 0 || lt != cty || drop_plan.pending_cf(sm, le.a) != NO: return _CsCond{}
+  bp = pinned_read(g, le.a); if bp == 0: return _CsCond{}
+  sz = sm.ty_size(lt); off = sm.sfields[sm.structs[lei.r1].f_s + lei.r2].off
+  if !(sz == 1 || sz == 2 || sz == 4 || sz == 8) || off > sz * 4095 || (off & (sz - 1)) != 0: return _CsCond{}
+  if idx > 0 && (!c0.is_fld || c0.base_r != bp || c0.off != off || c0.fty != lt): return _CsCond{}
+  res.is_fld = true; res.base_r = bp; res.off = off; res.fty = lt
+ imm = small_imm(sm, ce.c)
+ if imm <= 0xfff: res.rhs_imm = imm
+ else:
+  rc = a64_opt.const_u64(sm, ce.c)
+  if rc.ok { res.has_c = true; res.rhs_c = a64_chk.norm_const(rc.v, ct) }
+  else:
+   qr = pinned_read(g, ce.c)
+   if qr == 0 || !(rt == cty || is_noop_cast(sm, rt, cty)): return _CsCond{}
+   res.rhs_r = qr
+ res
+
+_parse_cs_arm(g *AGen, sid, xr_want, tt_want uint) _CsArm:
+ sm = g.sm; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
+ if st.kind == SK_INCDEC:
+  xr = pinned_of(g, st.a); tt = sm.einfo[st.a].ty
+  if xr == 0 || sm.tys[tt].kind != K_INT || sm.tys[tt].a != 64 || (xr_want != 0 && (xr != xr_want || tt != tt_want)): return _CsArm{}
+  return _CsArm{ok=true is_inc=true inc_up=st.flag xr=xr tt=tt}
+ if st.kind != SK_ASSIGN || si.is_new: return _CsArm{}
+ xr = pinned_of(g, st.a); tt = sm.einfo[st.a].ty
+ if xr == 0 || sm.tys[tt].kind != K_INT || sm.tys[tt].a != 64 || (xr_want != 0 && (xr != xr_want || tt != tt_want)): return _CsArm{}
+ ao = st.b
+ if !(ao in AO_SET,AO_ADD,AO_SUB,AO_MUL,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR): return _CsArm{}
+ res = _CsArm{ok=true ao=ao xr=xr tt=tt}
+ if ao == AO_SHL || ao == AO_SHR:
+  k = small_imm(sm, st.c); if k >= 64: return _CsArm{}
+  res.has_c = true; res.rhs_c = k; return res
+ if sm.einfo[st.c].ty != tt: return _CsArm{}
+ rc = a64_opt.const_u64(sm, st.c)
+ if rc.ok { res.has_c = true; res.rhs_c = rc.v; return res }
+ pr = pinned_read(g, st.c)
+ if pr != 0 { res.rhs_r = pr; return res }
+ re = sm.ctx.exprs[st.c]
+ if re.kind == EK_UNARY && (re.a == UO_NEG || re.a == UO_BNOT):
+  ur = pinned_read(g, re.b); if ur != 0 && sm.einfo[re.b].ty == tt { res.is_un = true; res.un_op = re.a; res.rhs_r = ur; return res }
+ if re.kind == EK_BINARY:
+  op = re.a
+  if (op == BO_SHR || op == BO_SHL) && (ao in AO_SET,AO_ADD,AO_SUB,AO_AND,AO_OR,AO_XOR):
+   sr = pinned_read(g, re.b); sk = small_imm(sm, re.c)
+   if sr != 0 && sm.einfo[re.b].ty == tt && sk < 64 { res.is_sh = true; res.sh_op = op; res.sh_r = sr; res.sh_k = sk; return res }
+  if ao == AO_SET && (op in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR):
+   lr = pinned_read(g, re.b)
+   if lr != 0 && sm.einfo[re.b].ty == tt:
+    rr = pinned_read(g, re.c); bc = a64_opt.const_u64(sm, re.c)
+    if rr != 0 && sm.einfo[re.c].ty == tt { res.is_bin = true; res.b_op = op; res.b_l = lr; res.b_r = rr; return res }
+    if bc.ok { res.is_bin = true; res.b_op = op; res.b_l = lr; res.b_has_c = true; res.b_c = bc.v; return res }
+ _CsArm{}
+
+_emit_cs_arm(g *AGen, a *_CsArm, dst uint) uint uses alloc:
+ if a.is_inc { if a.inc_up: g.a.add_imm(dst, a.xr, 1) else: g.a.sub_imm(dst, a.xr, 1); return dst }
+ sg = g.sm.tys[a.tt].flag
+ if a.ao == AO_SHL || a.ao == AO_SHR:
+  if a.ao == AO_SHL: g.a.lsl_imm(dst, a.xr, a.rhs_c) elif sg: g.a.asr_imm(dst, a.xr, a.rhs_c) else: g.a.lsr_imm(dst, a.xr, a.rhs_c)
+  return dst
+ if a.is_sh:
+  sk = if a.sh_op == BO_SHL: 0 elif sg: 2 else: 1
+  if a.ao == AO_SET { if sk == 0: g.a.lsl_imm(dst, a.sh_r, a.sh_k) elif sk == 2: g.a.asr_imm(dst, a.sh_r, a.sh_k) else: g.a.lsr_imm(dst, a.sh_r, a.sh_k); return dst }
+  enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
+  g.a.rrr_shift(enc, dst, a.xr, a.sh_r, sk, a.sh_k); return dst
+ if a.is_un:
+  r_val = if a.ao == AO_SET: dst else: 17
+  if a.un_op == UO_NEG: g.a.neg(r_val, a.rhs_r) else: g.a.mvn(r_val, a.rhs_r)
+  if a.ao == AO_SET: return dst
+  enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_MUL: 0x9b007c00 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
+  g.a.rrr(enc, dst, a.xr, r_val); return dst
+ if a.is_bin:
+  if (a.b_op == BO_ADD || a.b_op == BO_SUB) && a.b_has_c && a.b_c <= 0xfff { if a.b_op == BO_ADD: g.a.add_imm(dst, a.b_l, a.b_c) else: g.a.sub_imm(dst, a.b_l, a.b_c); return dst }
+  rr = if a.b_has_c { hr = find_hoisted(g, a.b_c); if hr != 0: hr else { g.a.mov_imm64(17, a.b_c); 17 } } else: a.b_r
+  enc = if a.b_op == BO_ADD: 0x8b000000 elif a.b_op == BO_SUB: 0xcb000000 elif a.b_op == BO_MUL: 0x9b007c00 elif a.b_op == BO_AND: 0x8a000000 elif a.b_op == BO_OR: 0xaa000000 else: 0xca000000
+  g.a.rrr(enc, dst, a.b_l, rr); return dst
+ if a.ao == AO_SET:
+  if a.has_c { if a.rhs_c == 0: return 31; hr = find_hoisted(g, a.rhs_c); if hr != 0: return hr; g.a.mov_imm64(dst, a.rhs_c); return dst }
+  return a.rhs_r
+ if (a.ao == AO_ADD || a.ao == AO_SUB) && a.has_c && a.rhs_c <= 0xfff { if a.ao == AO_ADD: g.a.add_imm(dst, a.xr, a.rhs_c) else: g.a.sub_imm(dst, a.xr, a.rhs_c); return dst }
+ rr = if a.has_c { if a.rhs_c == 0: 31 else { hr = find_hoisted(g, a.rhs_c); if hr != 0: hr else { g.a.mov_imm64(17, a.rhs_c); 17 } } } else: a.rhs_r
+ enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_MUL: 0x9b007c00 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
+ g.a.rrr(enc, dst, a.xr, rr); dst
+
+/// Converts `if`/`elif`/`else` chains updating the same pinned 64-bit integer local into branchless `csel`.
+pkg try_emit_if_csel15(g *AGen, if_id uint) bool uses alloc mem:
+ sm = g.sm; d = sm.ctx.ifs[if_id]
+ if d.has_bind || d.th_n != 1 || d.el_n > 3 || d.eb_n > 1: return false
+ na = 1 + d.el_n
+ conds _CsCond[4]; arms _CsArm[4]; eb_arm = _CsArm{}
+ arms[0] = _parse_cs_arm(g, sm.ctx.ids[d.th_s], 0, 0)
+ if !arms[0].ok: return false
+ xr = arms[0].xr; tt = arms[0].tt
+ conds[0] = _parse_cs_cond(g, d.cond, _CsCond{}, 0)
+ if !conds[0].ok: return false
+ c0 = conds[0]
+ for i..d.el_n:
+  el = sm.ctx.elifs[d.el_s + i]
+  if el.has_bind || el.b_n != 1: return false
+  conds[i + 1] = _parse_cs_cond(g, el.cond, c0, i + 1)
+  arms[i + 1] = _parse_cs_arm(g, sm.ctx.ids[el.b_s], xr, tt)
+  if !conds[i + 1].ok || !arms[i + 1].ok: return false
+ if d.eb_n == 1 { eb_arm = _parse_cs_arm(g, sm.ctx.ids[d.eb_s], xr, tt); if !eb_arm.ok: return false }
+ if conds[0].is_fld:
+  sz = sm.ty_size(conds[0].fty); g.a.ldr_uoff(15, conds[0].base_r, sz, conds[0].off)
+  if sm.is_signed(conds[0].fty) { if sz == 1: g.a.sxtb(15, 15) elif sz == 2: g.a.sxth(15, 15) elif sz == 4: g.a.sxtw(15, 15) }
+ r_res = if d.eb_n == 1: _emit_cs_arm(g, &eb_arm, 14) else: xr
+ i = na
+ while i > 0:
+  i--
+  r_t = _emit_cs_arm(g, &arms[i], 16)
+  rl = if conds[i].is_fld: 15 else: conds[i].lhs_r
+  if conds[i].rhs_imm <= 0xfff: g.a.cmp_imm(rl, conds[i].rhs_imm)
+  elif conds[i].has_c { if conds[i].rhs_c == 0: g.a.cmp_imm(rl, 0) else { hr = find_hoisted(g, conds[i].rhs_c); rr = if hr != 0: hr else { g.a.mov_imm64(17, conds[i].rhs_c); 17 }; g.a.cmp(rl, rr) } }
+  else: g.a.cmp(rl, conds[i].rhs_r)
+  dst = if i == 0: xr else: 14
+  g.a.csel(dst, r_t, r_res, conds[i].cc)
+  r_res = dst
+ true

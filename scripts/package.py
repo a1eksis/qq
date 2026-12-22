@@ -41,6 +41,12 @@ def main():
     for path in files.values():
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             parser.error(f"expected a nonempty regular file: {path}")
+        if path.is_relative_to(ROOT):
+            for parent in path.parents:
+                if parent == ROOT:
+                    break
+                if parent.is_symlink():
+                    parser.error(f"unexpected symlink directory: {parent}")
 
     output.parent.mkdir(exist_ok=True)
     # Omit host paths, uid, gid and timestamps so the same inputs give the same archive.

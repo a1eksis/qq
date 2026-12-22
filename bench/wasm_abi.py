@@ -37,7 +37,7 @@ def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports
     subprocess.run(command, cwd=ROOT, check=True, timeout=60)
 
 
-def check_receipt(qq: Path, target: str):
+def check_receipt(qq: Path, node: str, target: str):
     # An exported entry is callable even when main does not reference it.
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -76,7 +76,7 @@ main(): assert(at(0)==11)
         wasm = root / "callback"
         if target == "web":
             wasm /= "app.wasm"
-        subprocess.run(["node", "-e", """
+        subprocess.run([node, "-e", """
 const assert = require("node:assert/strict");
 const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
 const env = {web_now_ms: () => 0, trap: c => { throw Error("qq trap " + c) }};
@@ -140,7 +140,7 @@ main() uses state mem:
             exports = ["reset", "mix", "short", "fixed", "limited", "shift", "at"]
             build(qq, target, True, out, source, exports, verify=True, simd=enabled)
             wasm = out / "app.wasm" if target == "web" else out
-            # Only the 12-element .len loop subtracts. A dynamic upper bound would miss SIMD.
+            # Only the 12-element .len loop subtracts.
             code = wasm.read_bytes()
             assert (b"\xfd\xe5\x01" in code) == enabled  # f32x4.sub
             assert (b"\xfd\xe6\x01" in code) == enabled  # f32x4.mul
@@ -178,10 +178,18 @@ for (const n of [4, 13, 16, 29, 45, 49]) for (let gap = 0; gap <= 17; ++gap) {
   for (let i = 0; i < n; ++i) assert.equal(api.at(i+gap), gap ? Math.floor(i/gap) : 0);
 }
 """, str(wasm)], check=True, timeout=30)
+            if enabled:
+                # Dynamic bounds also vectorize. Check folding against the equivalent literal.
+                literal = root / "literal.qq"
+                original = source.read_text()
+                assert "..block.len:" in original
+                literal.write_text(original.replace("..block.len:", "..12:"))
+                build(qq, target, True, out, literal, exports, verify=True, simd=True)
+                assert wasm.read_bytes() == code, "fixed array length did not fold to 12"
     print(target, "scalar and SIMD128 tails, bounds traps and forward overlap passed")
 
 
-def node_check(wasm: Path):
+def node_check(wasm: Path, node: str):
     script = r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -237,7 +245,7 @@ console.log('scalar ABI edge cases passed');
                     "WASM": json.dumps(str(wasm)), "EXPORTS": json.dumps(EXPORTS)}
     for token, value in replacements.items():
         script = script.replace(token, value)
-    subprocess.run(["node", "--input-type=module"], input=script, text=True, check=True, timeout=30)
+    subprocess.run([node, "--input-type=module"], input=script, text=True, check=True, timeout=30)
 
 
 def typescript_check(wasm: Path, tsc: Path):
@@ -260,7 +268,7 @@ api.missing_export();
         print(resolution, "strict TypeScript bindings passed")
 
 
-def check(qq: Path, target: str, release: bool, tsc: Path | None = None):
+def check(qq: Path, node: str, target: str, release: bool, tsc: Path | None = None):
     with tempfile.TemporaryDirectory() as temp:
         roots = [Path(temp) / "first", Path(temp) / "second"]
         outputs = []
@@ -271,7 +279,7 @@ def check(qq: Path, target: str, release: bool, tsc: Path | None = None):
             out = root / ("bundle" if target == "web" else "app.wasm")
             build(qq, target, release, out, source, verify=True)
             outputs.append(out / "app.wasm" if target == "web" else out)
-        node_check(outputs[0])
+        node_check(outputs[0], node)
         if tsc:
             typescript_check(outputs[0], tsc)
         for suffix in (".wasm", ".abi.json", ".mjs", ".d.mts", ".d.ts"):
@@ -282,7 +290,7 @@ def check(qq: Path, target: str, release: bool, tsc: Path | None = None):
         plain = roots[0] / "plain.wasm"
         build(qq, "wasm32", release, plain, source, exports=[])
         assert not any(plain.with_suffix(suffix).exists() for suffix in (".abi.json", ".mjs", ".d.mts", ".d.ts"))
-        subprocess.run(["node", "-e", "const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.customSections(m,'qq.abi').length)process.exit(1)", str(plain)], check=True)
+        subprocess.run([node, "-e", "const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.customSections(m,'qq.abi').length)process.exit(1)", str(plain)], check=True, timeout=30)
     print(target, "release" if release else "dev", "metadata, bindings and reproducibility passed")
 
 
@@ -438,16 +446,16 @@ if __name__ == "__main__":
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--web", action="store_true", help="also verify browser bundle sidecars")
     parser.add_argument("--tsc", type=Path, help="also check declarations with this TypeScript compiler")
-    parser.add_argument("--node", default="node", help="Node.js executable for load-trap verification")
+    parser.add_argument("--node", default="node", help="Node.js executable for verification")
     parser.add_argument("--target", default="native", help="driver build target for load-trap verification")
     parser.add_argument("--skip-load-traps", action="store_true", help="skip optimizer load-trap preservation checks")
     args = parser.parse_args()
     compiler = args.qq.resolve()
     for target in (["wasm32", "web"] if args.web else ["wasm32"]):
-        check_receipt(compiler, target)
+        check_receipt(compiler, args.node, target)
         check_simd(compiler, args.node, target)
         for release in (False, True):
-            check(compiler, target, release, args.tsc.resolve() if args.tsc else None)
+            check(compiler, args.node, target, release, args.tsc.resolve() if args.tsc else None)
     if not args.skip_load_traps:
         local = ROOT / ".local"
         local.mkdir(exist_ok=True)

@@ -160,7 +160,9 @@ def main() -> None:
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--playwright-module", default="playwright")
     parser.add_argument("--browser", default="")
-    parser.add_argument("--firefox", action="store_true", help="also check media in Playwright Firefox")
+    browser_mode = parser.add_mutually_exclusive_group()
+    browser_mode.add_argument("--firefox", action="store_true", help="also check media in Playwright Firefox")
+    browser_mode.add_argument("--node-only", action="store_true", help="run builds, Node and binding checks without Playwright")
     args = parser.parse_args()
     qq = args.qq.resolve()
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
@@ -191,6 +193,8 @@ def main() -> None:
                            cwd=ROOT, env=env, check=True, timeout=60)
             subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "-o", plain / "wave",
                             ROOT / "examples/web_wave.qq"], cwd=ROOT, env=env, check=True, timeout=60)
+            if args.node_only:
+                continue
             browsers = ["--firefox"] if args.firefox else []
             subprocess.run(["node", str(ROOT / "bench/web_features.cjs"), str(plain), args.playwright_module,
                             args.browser, *browsers], check=True, timeout=120)

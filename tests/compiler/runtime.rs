@@ -349,3 +349,65 @@ fn failed_native_link_preserves_output() {
     assert_eq!(std::fs::read_to_string(out).unwrap(), "previous build");
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn c11_build_replaces_output_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    for explicit in [false, true] {
+        for absolute in [false, true] {
+            for existing in [false, true] {
+                let project = TempDir::new("c11_output_link");
+                let outside = TempDir::new("c11_output_target");
+                project.write("main.qq", "main(): _=0\n");
+                let target = outside.0.join("target");
+                if existing { outside.write("target", "keep"); }
+                let link_target = if absolute {
+                    target.clone()
+                } else {
+                    std::path::PathBuf::from("..").join(outside.0.file_name().unwrap()).join("target")
+                };
+                let output_name = if explicit { "generated.c" } else { "a.c" };
+                let output = project.0.join(output_name);
+                symlink(link_target, &output).unwrap();
+
+                let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_qqc"));
+                cmd.current_dir(&project.0).args(["build", "-t", "c11"]);
+                if explicit { cmd.args(["-o", output_name]); }
+                let result = cmd.arg("main.qq").output().unwrap();
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+                if existing {
+                    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+                } else {
+                    assert!(!target.exists());
+                }
+                assert!(std::fs::symlink_metadata(&output).unwrap().file_type().is_file());
+                assert!(!std::fs::read(&output).unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn c11_build_overwrites_regular_output() {
+    let dir = TempDir::new("c11_regular_output");
+    dir.write("main.qq", "main(): _=0\n");
+    let output = dir.write("generated.c", "previous build");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .current_dir(&dir.0)
+        .args(["build", "-t", "c11", "-o", "generated.c", "main.qq"])
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_ne!(std::fs::read_to_string(&output).unwrap(), "previous build");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(output).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+}

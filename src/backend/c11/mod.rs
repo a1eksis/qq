@@ -475,12 +475,48 @@ pub(crate) fn compile_temp(c_src: &str, opt: &str, parent: &Path) -> Result<Temp
     }
 }
 
+fn publish_output(staged: &Path, out_path: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, out_path)
+}
+
+pub(crate) fn write_output(data: &[u8], out_path: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = out_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing output file name")
+    })?;
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(
+            ".qq-output-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(data)?;
+        if let Ok(meta) = std::fs::symlink_metadata(out_path) && meta.file_type().is_file() {
+            file.set_permissions(meta.permissions())?;
+        }
+        drop(file);
+        publish_output(&tmp, out_path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
+}
+
 pub fn compile_c_to_bin(c_src: &str, out_path: &Path, opt: &str) -> Result<(), String> {
     let _ = out_path.to_str().ok_or_else(|| format!("non-UTF-8 output path: {}", out_path.display()))?;
     // Stage beside the requested output so a failed link preserves the previous build.
     let dir = out_path.parent().ok_or("missing output file name")?;
     let bin = compile_temp(c_src, opt, dir)?;
-    std::fs::rename(&bin.path, out_path)
+    publish_output(&bin.path, out_path)
         .map_err(|e| format!("move {}: {e}", out_path.display()))
 }
 

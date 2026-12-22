@@ -268,7 +268,7 @@ fn load_entry(args: &[String], allow_out: bool, cmd: &str, want_tm: bool) -> Res
 }
 
 fn write_file(path: &PathBuf, data: &[u8], cmd: &str) -> i32 {
-    fs::write(path, data).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
+    c11::write_output(data, path).map_or_else(|e| { eprintln!("qqc {cmd}: write {}: {e}", path.display()); 1 }, |()| 0)
 }
 
 fn cmd_ir(args: &[String], stdout: &mut Output) -> i32 {

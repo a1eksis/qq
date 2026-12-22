@@ -328,6 +328,9 @@ main():
  c=rows[next(&n)].cells.len
  assert(a+b+c==12 && n==3)
  assert(make(&n).len==make(&n).len && n==5)
+ total=0
+ for i..row(&n).cells.len: total+=i
+ assert(total==6 && n==6)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

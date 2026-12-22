@@ -103,13 +103,15 @@ mix(n word) uses state:
  for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
 fixed() uses state:
  for i..32: dst[i] = src[i] + ones[i]
- for i..12: dst[i] = dst[i] - ones[i] * 2.0
+ block f32[12]
+ for i..block.len: block[i] = dst[i] - ones[i] * 2.0
+ for i..block.len: dst[i] = block[i]
  dst[32] = 99.0
 prefix(a const []f32) uses state:
  for i..32: dst[i] = a[i] + ones[i]
 limited(n word) uses state: prefix(src[..(n as uint)])
 scale(d []f32, a,b const []f32, k f32):
- for i..d.len: d[i] = k * a[i] - b[i]
+ for i..d.len: d[i] = k * a[i] + b[i]
 shift(gap word) uses state mem:
  g = gap as uint
  trust { scale(dst[g..g+49], dst[..49], ones[..49], 1.0) }
@@ -131,8 +133,10 @@ main() uses state mem:
             exports = ["reset", "mix", "fixed", "limited", "shift", "at"]
             build(qq, target, True, out, source, exports, verify=True, simd=enabled)
             wasm = out / "app.wasm" if target == "web" else out
-            # f32x4.mul must be opt-in and survive the optimizer.
-            assert (b"\xfd\xe6\x01" in wasm.read_bytes()) == enabled
+            # Only the 12-element .len loop subtracts. A dynamic upper bound would miss SIMD.
+            code = wasm.read_bytes()
+            assert (b"\xfd\xe5\x01" in code) == enabled  # f32x4.sub
+            assert (b"\xfd\xe6\x01" in code) == enabled  # f32x4.mul
             subprocess.run([node, "-e", r"""
 const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
@@ -153,7 +157,7 @@ for (let n = 0; n <= 66; ++n) {
 for (let gap = 1; gap <= 17; ++gap) {
   api.reset();
   api.shift(gap);
-  for (let i = 0; i < 49; ++i) assert.equal(api.at(i+gap), -2-Math.floor(i/gap));
+  for (let i = 0; i < 49; ++i) assert.equal(api.at(i+gap), Math.floor(i/gap));
 }
 """, str(wasm)], check=True, timeout=30)
     print(target, "scalar and SIMD128 tails, bounds traps and forward overlap passed")

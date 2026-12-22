@@ -136,12 +136,14 @@ main() uses io:
 import std/io
 main() uses io mem:
  data byte[257]
+ assert(read_fd(0,data.ptr,0)==0)
  while true:
   n=read_fd(0,data.ptr,data.len)
   assert(n>=0)
   if n==0: break
   assert(io.write_all_fd(1,data[..n as uint] as str))
  assert(read_fd(0,data.ptr,0)==0)
+ assert(read_fd(0xffff_ffff,data.ptr,1)==-1)
  assert(write_fd(0xffff_ffff,data.ptr,1)==-1)
  assert(close_fd(0xffff_ffff)==-1)
  assert(file_size(1)==-1)

@@ -90,12 +90,31 @@ declaration(use v *View,call Expr) uint:
    if b=v.binding(base.s): ty=b.ty
   if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
   if ty<tys.len&&tys[ty].kind==TE_NAMED: recv=tys[ty].s
+  elif ty<tys.len&&tys[ty].kind==TE_GENERIC&&tys[ty].s2.len>0: recv=tys[ty].s2
   if recv.len==0: return NO
  else: return NO
  for i..fndecls.len:
   f=&fndecls[i]
   if f.name==callee.s&&f.recv==recv: return i
  NO
+
+// Go has no generic methods. The reader lowers one to a free function whose
+// first argument is the receiver, so the generated code remains readable.
+go_generic_method(use v *View,di uint) bool:
+ with tree
+ lang==GO&&di<fndecls.len&&fndecls[di].recv.len>0&&fndecls[di].tp_n>0
+
+put_go_method_name(use v *View,di uint) uses alloc:
+ with tree
+ f=fndecls[di];out.push("qq_");out.push(f.recv);out.push_byte('_');out.push(f.name)
+
+go_method_receiver(use v *View,callee Expr) uses alloc:
+ with tree
+ if callee.kind!=EK_FIELD {v.put("self");return}
+ base=exprs[callee.a]
+ if base.kind==EK_IDENT&&base.s=="self" {v.expr(callee.a,11);return}
+ ty=v.bound_type(base)
+ if ty<tys.len&&tys[ty].kind==TE_PTR {v.expr(callee.a,11)} else {v.put("&");v.expr(callee.a,11)}
 
 // Only trust a concrete local parameter. Named arguments can occur out of order.
 parameter(use v *View,call Expr,index uint) uint:

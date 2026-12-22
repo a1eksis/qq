@@ -1276,6 +1276,48 @@ def _check_rename_imports(c, cwd):
     c.edit("Close", uri=entry.as_uri())
 
 
+def _check_path_dependency_rename(qq, cache, expected_stderr=b""):
+    with tempfile.TemporaryDirectory(prefix="rename-path-dep-", dir=cache.parent) as tmp:
+        root = Path(tmp).resolve()
+        app, beta = root / "app", root / "beta"
+        app.mkdir()
+        beta.mkdir()
+        (beta / "qq.toml").write_text('name="beta"\n', encoding="utf-8")
+        (beta / "lib.qq").write_text("old() uint:1\n", encoding="utf-8")
+        source = "import beta\nmain():_=beta.old()\n"
+        entry = app / "main.qq"
+        entry.write_text(source, encoding="utf-8")
+        (app / "qq.toml").write_text('name="app"\n[deps]\nbeta={path="../beta"}\n', encoding="utf-8")
+        env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
+        sync = subprocess.run([str(qq), "sync"], cwd=app, env=env, capture_output=True,
+                              timeout=20)
+        assert sync.returncode == 0 and sync.stderr == expected_stderr, sync.stderr
+        params = {"capabilities": RENAME_CAPABILITIES, "rootUri": app.as_uri(),
+                  "workspaceFolders": [{"uri": app.as_uri(), "name": "app"}]}
+        with stdio_process([str(qq), "lsp"], cwd=app, env=env, expected_stderr=expected_stderr) as proc:
+            c = Client(proc)
+            assert c.call("initialize", params)["capabilities"]["renameProvider"]
+            c.send("initialized", {})
+            uri = entry.as_uri()
+            assert not c.edit("Open", source, v=1, uri=uri)
+            position = _rename_position(source, "old")
+            target = (beta / "lib.qq").as_uri()
+            assert c.definition(position["line"], position["character"], uri) == {
+                "uri": target, "range": span(0, 0, 3),
+            }
+            prepared = c.call("textDocument/prepareRename", {"textDocument": {"uri": uri},
+                                                               "position": position})
+            assert prepared is None, prepared
+            reply = c.request_raw("textDocument/rename", {
+                "textDocument": {"uri": uri}, "position": position, "newName": "fresh",
+            })
+            assert reply.get("error", {}).get("code") == -32803, reply
+            assert reply["error"]["message"] == "position has no editable symbol", reply
+            c.edit("Close", uri=uri)
+            assert c.call("shutdown", None) is None
+            c.send("exit", None)
+
+
 def _check_rename_workspaces(qq, cache, expected_stderr=b""):
     def checked(root, entry):
         env = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_CACHE=str(cache))
@@ -1393,6 +1435,7 @@ def check_lsp_rename(qq, cwd, expected_stderr=b""):
         answer = _rename(c, source, "x uint", "name")
         assert answer.get("error", {}).get("code") == -32601, answer
     _check_rename_workspaces(qq, cwd / "workspaces", expected_stderr)
+    _check_path_dependency_rename(qq, cwd / "path-dep-cache", expected_stderr)
     print("LSP semantic rename checks passed", flush=True)
 
 

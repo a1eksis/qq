@@ -215,24 +215,14 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  as_cal = (mode & 1) != 0
  if ex.s == "self" && fc.recv != NO { fc.sm.einfo[id].rk = RK_SELF; rt_ = fc.sm.recv_ty(fc.recv); return fc.sm.mk_ptr(false, rt_) }
  if fc.cap_n > 0 { ci = closure.lookup_capture(fc, ex.s); if ci != NO { cp = fc.sm.caps[fc.cap_s + ci]; fc.sm.einfo[id].rk = RK_CAPTURE; fc.sm.einfo[id].r1 = ci; fc.sm.einfo[id].r2 = if cp.is_self: 1 else: 0; return cp.ty } }
- wi = find_with_field(fc, ex.s)
- if wi != NO:
-  wv = fc.withs[wi]
-  fi = fc.sm.field_idx(wv.sid, ex.s)
-  fc.sm.einfo[id].rk = RK_WITH_FIELD; fc.sm.einfo[id].r1 = wv.lid; fc.sm.einfo[id].r2 = fi
-  fc.sm.einfo[id].r3 = if wv.is_ptr: 1 else: 0; fc.sm.einfo[id].r4 = wv.sid
-  ft = fc.sm.sfields[fc.sm.structs[wv.sid].f_s + fi].ty
-  safety_chk.check_std_ptr_field(fc, wv.sid, ft)
-  return ft
- if fc.recv != NO:
-  if fc.recv < RECV_ENUM:
-   fi = fc.sm.field_idx(fc.recv, ex.s)
-   if fi != NO { fc.sm.einfo[id].rk = RK_SELF_FIELD; fc.sm.einfo[id].r1 = fc.recv; fc.sm.einfo[id].r2 = fi; return fc.sm.sfields[fc.sm.structs[fc.recv].f_s + fi].ty }
-  if as_cal:
-   kb byte[128]
-   mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, fc.recv, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, fc.recv, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
-   if mfid != NO { fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 1; return fc.sm.fns[mfid].ret }
-   if fc.sm.mono_limit_hit: return T_ERR
+ if fc.withs.len!=0 || fc.recv<RECV_ENUM:
+  ft=ccall.implicit_field(fc,ex.s,as_cal,id)
+  if ft!=NO: return ft
+ if fc.recv != NO && as_cal:
+  kb byte[128]
+  mfid = fc.sm.method_map.get(pool.key_mi_buf(kb, fc.recv, ex.s, &fc.sm.ctx.sp)) ?? ccall.lookup_method_c(fc, fc.recv, ex.s, vec.new<uint>(), ex.file, ex.line, ex.col)
+  if mfid != NO { fc.sm.einfo[id].rk = RK_METHOD; fc.sm.einfo[id].r1 = mfid; fc.sm.einfo[id].r2 = 1; return fc.sm.fns[mfid].ret }
+  if fc.sm.mono_limit_hit: return T_ERR
  mv = check_mod_val(fc, id, fc.module, ex.s, ein, mode, ex.file, ex.line, ex.col)
  if mv != NO: return mv
  itmi = imports.resolve_imported(fc.sm, fc.module, ex.s, if as_cal: imports.PK_CALLABLE else: imports.PK_VALUE, ex.file, ex.line, ex.col, fc.report)

@@ -10,10 +10,43 @@ lookup_method_c(fc *chk.FnCtx, sid uint, nm str, targs Vec<uint>, fi, ln, col ui
  os = fc.sm.ctx.silent; if fc.in_fp { fc.sm.ctx.silent = fc.old_sil }
  r = mono.lookup_method(fc.sm, sid, nm, targs, fi, ln, col, fc.report,tmpl); fc.sm.ctx.silent = os; r
 
-// A moved capture is still a local binding for generic call resolution.
+_callable_field(sm const *Sema,ty uint) bool:
+ (sm.tys[ty].kind in K_FNPTR,K_CLOSURE) || owned.is_closure(sm,ty)
+
+// The nearest field shadows outer fields. In call position a scalar still permits method and function lookup.
+// Probe without an expression id before inferring a generic call.
+pkg implicit_field(fc *chk.FnCtx,name str,as_cal bool,id uint=NO) uint:
+ wi=find_with_field(fc,name)
+ sid=if wi!=NO: fc.withs[wi].sid else: fc.recv
+ if sid>=RECV_ENUM: return NO
+ fi=fc.sm.field_idx(sid,name)
+ if fi==NO: return NO
+ ft=fc.sm.sfields[fc.sm.structs[sid].f_s+fi].ty
+ if as_cal && !_callable_field(fc.sm,ft) && (wi!=NO || owned.invoke(fc.sm,sid)==NO): return NO
+ if id!=NO:
+  ei=&fc.sm.einfo[id]; ei.r2=fi
+  if wi==NO { ei.rk=RK_SELF_FIELD; ei.r1=sid }
+  else:
+   w=fc.withs[wi]
+   ei.rk=RK_WITH_FIELD; ei.r1=w.lid; ei.r3=if w.is_ptr: 1 else: 0; ei.r4=sid
+   safety_chk.check_std_ptr_field(fc,sid,ft)
+ ft
+
 _local_callee(fc *chk.FnCtx,name str) bool:
- if fc.lookup(name)!=NO || (fc.cap_n!=0 && closure.lookup_capture(fc,name)!=NO): return true
- return owned.invoke(fc.sm,fc.recv)!=NO && fc.sm.field_idx(fc.recv,name)!=NO
+ fc.lookup(name)!=NO || (fc.cap_n!=0 && closure.lookup_capture(fc,name)!=NO) || implicit_field(fc,name,true)!=NO
+
+// An uninstantiated method of a generic receiver may have no type parameters of its own.
+_has_method(fc *chk.FnCtx,name str) bool:
+ if fc.recv==NO: return false
+ kb byte[128]
+ fc.sm.method_map.has(pool.key_mi_buf(kb,fc.recv,name,&fc.sm.ctx.sp)) || mono.method_template(fc.sm,fc.recv,name)!=NO
+
+// Resolve the callable first. Restricting import lookup to generics would skip a nearer
+// ordinary function or an ambiguity that check_expr_m must diagnose.
+_generic_module(fc *chk.FnCtx,ce Expr) uint:
+ sm=fc.sm
+ mi=if imports.has_sym(sm,fc.module,ce.s,imports.PK_CALLABLE): fc.module else: imports.resolve_imported(sm,fc.module,ce.s,imports.PK_CALLABLE,ce.file,ce.line,ce.col,false)
+ if mi<imports.IMP_AMBIG && imports.has_sym(sm,mi,ce.s,imports.PK_GFN): mi else: NO
 
 check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint uses alloc mem io:
  // Handle explicit generic calls (`f<T>(...)`, `mod.f<T>(...)`, `x.m<T>(...)`)
@@ -24,33 +57,29 @@ check_call(fc *chk.FnCtx, id uint, ex Expr, exp uint, literal_hint bool) uint us
  if ce.kind==EK_FIELD&&fc.sm.genums.len!=0:
   g=infer.enum_base(fc,ce.a)
   if g!=NO: return infer.enum_call(fc,id,ex,ce,g,exp,vec.new<uint>())
- if ce.kind == EK_IDENT || ce.kind == EK_FIELD:
+ if ce.kind==EK_IDENT:
+  gf=fc.sm.may_be_gfn(ce.s)
+  gm=fc.recv!=NO && fc.sm.may_be_poly_m(ce.s)
+  if (gf || gm) && !_local_callee(fc,ce.s):
+   if gm:
+    mt=infer.try_infer_method_call(fc,id,ex,fc.recv,true,ce.s,exp,literal_hint)
+    if mt!=NO: return mt
+   if gf && !_has_method(fc,ce.s):
+    mi=_generic_module(fc,ce)
+    if mi!=NO: return infer.infer_gen_call(fc,id,ex,mi,ce.s,exp,literal_hint)
+ elif ce.kind==EK_FIELD:
   if fc.sm.may_be_gfn(ce.s):
-   if ce.kind == EK_IDENT && !_local_callee(fc,ce.s) && find_with_field(fc, ce.s) == NO:
-    kb byte[128]
-    if fc.sm.gfn_map.has(pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)):
-     return infer.infer_gen_call(fc, id, ex, fc.module, ce.s, exp, literal_hint)
-    if fc.module < fc.sm.has_imp.len && fc.sm.has_imp[fc.module] != 0 && !imports.has_sym(fc.sm, fc.module, ce.s, imports.PK_VALUE) && (fc.recv == NO || fc.recv >= RECV_ENUM || fc.sm.field_idx(fc.recv, ce.s) == NO):
-     gtmi = imports.resolve_imported(fc.sm, fc.module, ce.s, imports.PK_CALLABLE, ce.file, ce.line, ce.col, false)
-     if gtmi < imports.IMP_AMBIG && fc.sm.gfn_map.has(pool.key_mi_buf(kb, gtmi, ce.s, &fc.sm.ctx.sp)):
-      return infer.infer_gen_call(fc, id, ex, gtmi, ce.s, exp, literal_hint)
-   elif ce.kind == EK_FIELD && fc.sm.ctx.exprs[ce.a].kind == EK_IDENT:
-    tmi = as_mod_prefix(fc, ce.a); kb byte[128]
-    if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
-     return infer.infer_gen_call(fc, id, ex, tmi, ce.s, exp, literal_hint)
-  if fc.sm.may_be_poly_m(ce.s):
-   if ce.kind == EK_IDENT && fc.recv != NO && fc.lookup(ce.s) == NO && find_with_field(fc, ce.s) == NO:
-    mt = infer.try_infer_method_call(fc, id, ex, fc.recv, true, ce.s, exp, literal_hint)
+   mi=as_mod_prefix(fc,ce.a)
+   if mi!=NO && imports.has_sym(fc.sm,mi,ce.s,imports.PK_GFN): return infer.infer_gen_call(fc,id,ex,mi,ce.s,exp,literal_hint)
+  if fc.sm.may_be_poly_m(ce.s) && as_mod_prefix(fc,ce.a)==NO:
+   sr = fc.report; se = fc.eff; srl = fc.raised.len; fc.report = false
+   bt0 = check_expr(fc, ce.a, NO)
+   fc.report = sr; fc.eff = se; fc.raised.len = srl
+   sid0 = fc.sm.source_record(bt0); eid0 = fc.sm.enum_of(bt0)
+   rid0 = if sid0 != NO: sid0 elif eid0 != NO: RECV_ENUM | eid0 else: NO
+   if rid0!=NO:
+    mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp, literal_hint)
     if mt != NO: return mt
-   elif ce.kind == EK_FIELD && as_mod_prefix(fc, ce.a) == NO:
-    sr = fc.report; se = fc.eff; srl = fc.raised.len; fc.report = false
-    bt0 = check_expr(fc, ce.a, NO)
-    fc.report = sr; fc.eff = se; fc.raised.len = srl
-    sid0 = fc.sm.source_record(bt0); eid0 = fc.sm.enum_of(bt0)
-    rid0 = if sid0 != NO: sid0 elif eid0 != NO: RECV_ENUM | eid0 else: NO
-    if rid0!=NO:
-     mt = infer.try_infer_method_call(fc, id, ex, rid0, false, ce.s, exp, literal_hint)
-     if mt != NO: return mt
  // Infer a function-producing call independently of the outer result type.
  ct = check_expr_m(fc, ex.a, if ce.kind == EK_CALL: NO else: exp, 1)
  ci = fc.sm.einfo[ex.a]
@@ -96,43 +125,21 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
  targs = vec.with_cap<uint>(ex.c)
  for i..ex.c:
   targs.push(mono.resolve_ty(fc.sm, fc.module, fc.sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
+ gtmi=NO
  ce = fc.sm.ctx.exprs[ex.a]
  if ce.kind==EK_IDENT && !_local_callee(fc,ce.s):
-  kb byte[128]; gk = pool.key_mi_buf(kb, fc.module, ce.s, &fc.sm.ctx.sp)
-  if _ = fc.sm.gfn_map.get(gk):
-   fid = inst_fn_c(fc, fc.module, ce.s, targs, ex.file, ex.line, ex.col)
-   if fid == NO: return check_args_err(fc, ex)
-   fc.sm.einfo[ex.a].rk = RK_FN
-   fc.sm.einfo[ex.a].r1 = fid
-   return finish_fn_call(fc, id, ex, fid)
-  if fc.recv != NO:
-   before=fc.sm.ctx.errs
-   mfid = lookup_method_c(fc, fc.recv, ce.s, targs, ex.file, ex.line, ex.col)
-   if mfid != NO:
-    fc.sm.einfo[ex.a].rk = RK_METHOD
-    fc.sm.einfo[ex.a].r1 = mfid
-    fc.sm.einfo[ex.a].r2 = 1
-    return finish_fn_call(fc, id, ex, mfid)
-   if fc.sm.mono_limit_hit||fc.sm.ctx.errs!=before: return check_args_err(fc,ex)
-   targs = vec.with_cap<uint>(ex.c)
-   for i..ex.c: targs.push(mono.resolve_ty(fc.sm, fc.module, fc.sm.ctx.ids[ex.b + i], fc.sub_s, fc.sub_n, ex.file, ex.line, ex.col, fc.report))
-  gtmi = imports.resolve_imported(fc.sm, fc.module, ce.s, imports.PK_GFN, ce.file, ce.line, ce.col, fc.report)
-  if gtmi==imports.IMP_AMBIG { targs.close(); return check_args_err(fc,ex) }
-  if gtmi < imports.IMP_AMBIG:
-   fid = inst_fn_c(fc, gtmi, ce.s, targs, ex.file, ex.line, ex.col)
-   if fid == NO: return check_args_err(fc, ex)
-   fc.sm.einfo[ex.a].rk = RK_FN
-   fc.sm.einfo[ex.a].r1 = fid
-   return finish_fn_call(fc, id, ex, fid)
- elif ce.kind == EK_FIELD:
-  tmi = as_mod_prefix(fc, ce.a); kb byte[128]
-  if tmi != NO && fc.sm.gfn_map.has(pool.key_mi_buf(kb, tmi, ce.s, &fc.sm.ctx.sp)):
-   fid = inst_fn_c(fc, tmi, ce.s, targs, ex.file, ex.line, ex.col)
-   if fid == NO: return check_args_err(fc, ex)
-   fc.sm.einfo[ex.a].rk = RK_FN
-   fc.sm.einfo[ex.a].r1 = fid
-   return finish_fn_call(fc, id, ex, fid)
-  if tmi==NO:
+  tmpl=if fc.recv!=NO: mono.method_template(fc.sm,fc.recv,ce.s) else: NO
+  if tmpl!=NO:
+   mfid=lookup_method_c(fc,fc.recv,ce.s,targs,ex.file,ex.line,ex.col,tmpl)
+   if mfid==NO: return check_args_err(fc,ex)
+   fc.sm.einfo[ex.a].rk=RK_METHOD; fc.sm.einfo[ex.a].r1=mfid; fc.sm.einfo[ex.a].r2=1
+   return finish_fn_call(fc,id,ex,mfid)
+  gtmi=_generic_module(fc,ce)
+ elif ce.kind==EK_FIELD:
+  tmi=as_mod_prefix(fc,ce.a)
+  if tmi!=NO:
+   if imports.has_sym(fc.sm,tmi,ce.s,imports.PK_GFN): gtmi=tmi
+  else:
    before=fc.sm.ctx.errs
    if fc.sm.genums.len!=0:
     g=infer.enum_base(fc,ce.a)
@@ -140,6 +147,13 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
    bt=check_expr(fc,ce.a,NO)
    sid=fc.sm.source_record(bt); eid=fc.sm.enum_of(bt)
    rid=if sid!=NO: sid elif eid!=NO: RECV_ENUM|eid else: NO
+   if sid!=NO:
+    fi=fc.sm.field_idx(sid,ce.s)
+    if fi!=NO:
+     targs.close()
+     ft=fc.sm.sfields[fc.sm.structs[sid].f_s+fi].ty
+     safety_chk.check_std_ptr_field(fc,sid,ft)
+     return _type_args_error(fc,ex,ft)
    if rid!=NO:
     mfid=lookup_method_c(fc,rid,ce.s,targs,ex.file,ex.line,ex.col)
     if mfid!=NO:
@@ -151,13 +165,20 @@ _check_gen_call(fc *chk.FnCtx, id uint, ex Expr) uint:
    if fc.report&&bt!=T_ERR&&fc.sm.ctx.errs==before: suggest.member(fc,ce,bt,true)
    _=check_args_err(fc,ex)
    return infer.projection(fc,bt)
+ if gtmi!=NO:
+  fid=inst_fn_c(fc,gtmi,ce.s,targs,ex.file,ex.line,ex.col)
+  if fid==NO: return check_args_err(fc,ex)
+  fc.sm.einfo[ex.a].rk=RK_FN; fc.sm.einfo[ex.a].r1=fid
+  return finish_fn_call(fc,id,ex,fid)
  targs.close()
  ct=check_expr_m(fc,ex.a,NO,1)
- if fc.report&&ct!=T_ERR:
-  k=fc.sm.einfo[ex.a].rk
-  if (k in RK_LOCAL,RK_CAPTURE,RK_GLOBAL,RK_FIELD,RK_SELF_FIELD)&&!(fc.sm.tys[ct].kind in K_FNPTR,K_CLOSURE):
-   suggest.typed(fc.sm,"E110",ce.file,ce.line,ce.col,"cannot call value of type",ct)
-  else: err_code(fc.sm.ctx,"E111",ce.file,ce.line,ce.col,"non-generic call takes no type arguments")
+ k=fc.sm.einfo[ex.a].rk
+ _type_args_error(fc,ex,ct,(k in RK_LOCAL,RK_CAPTURE,RK_GLOBAL,RK_FIELD,RK_SELF_FIELD,RK_WITH_FIELD))
+
+_type_args_error(fc *chk.FnCtx,ex Expr,ty uint,value bool=true) uint:
+ if fc.report && ty!=T_ERR:
+  if value && !_callable_field(fc.sm,ty): suggest.typed(fc.sm,"E110",ex.file,ex.line,ex.col,"cannot call value of type",ty)
+  else: err_code(fc.sm.ctx,"E111",ex.file,ex.line,ex.col,"non-generic call takes no type arguments")
  check_args_err(fc,ex)
 
 check_initializer(fc *chk.FnCtx, id, expected, fi, ln, col uint) uses alloc mem io:

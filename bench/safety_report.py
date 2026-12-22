@@ -163,6 +163,9 @@ test "private": trust {_=unused()}
     # Slot initialization and overwrite are checked even when the inner type has a destructor.
     d = report('import std/mem\nstruct H: x uint\nH.close(): x=0\nmain():\n u=mem.uninit<H>()\n u.write(H{1})\n u.write(H{2})\n')
     assert d["reachable_trust_count"] == 0, d
+    # A drop-free cell setter through a shared reference needs no raw memory operations.
+    d = report('import std/cell\nmain():\n c=cell.new(3 as uint)\n p const *cell.Cell<uint>=&c\n p.set(c.get()+2)\n assert(c.get()==5)\n')
+    assert d["reachable_trust_count"] == 0, d
     # Transitive reachability: std/vec lists ONLY reachable trust/mem functions, excluding dead std/vec functions.
     d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d

@@ -31,7 +31,7 @@ struct Vm:
  sm *Sema
  mem Vec<byte>
  sp, fp, stack_lim, stack_top, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, last_ci, quar_head uint
- tid, sched_seed, mt, borrows, trace, cur_line, tr_trap_fn, tr_trap_line, last_prov, ret_prov, bi_p0, bi_p1 uint
+ tid, sched_seed, mt, borrows, trace, cur_line, tr_trap_fn, tr_trap_line, last_prov, ret_prov uint
  allow_os,redirect,release,used_mt bool
  steps, max_steps uint
  flow, code, err_tag, ret_val uint
@@ -277,7 +277,7 @@ str_eq_g(vm *Vm, p1, n1, p2, n2 uint, pv1 uint = 0, pv2 uint = 0) bool uses allo
  for i..n1 { if a[i] != b[i]: return false }
  true
 
-rd_gstr(vm *Vm, sa uint) str uses alloc mem { p = rd_u64(vm, sa); pp = vm.last_prov; n = rd_u64(vm, sa + 8); if vm.flow != FL_NONE: return ""; mem_str(vm, p, n, pp) }
+rd_gstr(vm *Vm, sa, prov uint) str uses alloc mem { p = rd_u64(vm, sa, prov); pp = vm.last_prov; n = rd_u64(vm, sa + 8, prov); if vm.flow != FL_NONE: return ""; mem_str(vm, p, n, pp) }
 _get_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
 
 _ret_opt_str(vm *Vm, opt ?str, dst uint, free_host bool) uint:
@@ -300,15 +300,15 @@ _ret_opt_str(vm *Vm, opt ?str, dst uint, free_host bool) uint:
 exec_child(args []str,redirect bool) int uses alloc io:
  if redirect: os.exec_stderr(args) else: os.exec(args)
 
-_bi_run_proc(vm *Vm, ptrs, lens, argc uint) uint:
+_bi_run_proc(vm *Vm, ptrs, lens, argc, p0, p1 uint) uint:
  if argc == 0 || argc > 65536: return -1 as uint
  _=mem_r(vm, ptrs, argc * 8); _=mem_r(vm, lens, argc * 8)
  if vm.flow != FL_NONE: return 0
  args=vec.with_cap<str>(argc)
  for i..argc:
   step(vm); if vm.flow!=FL_NONE: return 0
-  gp=rd_u64(vm,ptrs+i*8); gn=rd_u64(vm,lens+i*8)
-  arg_s=mem_str(vm,gp,gn)
+  gp=rd_u64(vm,ptrs+i*8,p0); pp=vm.last_prov; gn=rd_u64(vm,lens+i*8,p1)
+  arg_s=mem_str(vm,gp,gn,pp)
   if vm.flow!=FL_NONE: return 0
   args.push(arg_s)
  exec_child(args.as_slice(),vm.redirect) as uint
@@ -324,9 +324,9 @@ req_os(vm *Vm) bool:
  if !vm.allow_os { trap(vm, TRAP_DENIED); return false }
  true
 
-call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync net:
+call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst, p0, p1 uint) uint uses alloc mem io sync net:
  if bid == BI_PUTS || bid == BI_EPUTS:
-  s = rd_gstr(vm, a0)
+  s = rd_gstr(vm, a0, p0)
   if vm.flow == FL_NONE: _push_out(vm, bid == BI_EPUTS, s, true)
   return 0
  if bid == BI_PRINT_U || bid == BI_PRINT_I || bid == BI_PRINT_F:
@@ -336,27 +336,27 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
   else: push_f64_g15(&vm.stdout, a0)
   vm.stdout.push_byte('\n'); return 0
  if bid == BI_ALLOC: return interp_mem.vm_alloc(vm, a0)
- if bid == BI_REALLOC: return interp_mem.vm_realloc(vm, a0, a1, vm.bi_p0)
- if bid == BI_FREE { interp_mem.vm_free(vm, a0, vm.bi_p0); return 0 }
- if bid == BI_MEMZERO { mem_zero(vm, a0, a1, vm.bi_p0); return 0 }
- if bid == BI_MEMCPY { mem_copy(vm, a0, a1, a2, vm.bi_p0, vm.bi_p1); return 0 }
+ if bid == BI_REALLOC: return interp_mem.vm_realloc(vm, a0, a1, p0)
+ if bid == BI_FREE { interp_mem.vm_free(vm, a0, p0); return 0 }
+ if bid == BI_MEMZERO { mem_zero(vm, a0, a1, p0); return 0 }
+ if bid == BI_MEMCPY { mem_copy(vm, a0, a1, a2, p0, p1); return 0 }
  if bid == BI_ASSERT { if a0 == 0: trap(vm, TRAP_ASSERT); return 0 }
  if bid == BI_TRAP { trap(vm, TRAP_TRAP); return 0 }
  if bid == BI_EXIT { if vm.trace != 0: diff_trace.vm_exit(vm, a0); vm.flow = FL_EXIT; vm.code = a0; return 0 }
  if bid == BI_ALIGN_UP: return if a1 <= 1: a0 else: (a0 + a1 - 1) & (0 - a1)
  if bid == BI_WRITE_FD:
   if a0 == 1 || a0 == 2:
-   s = mem_str(vm, a1, a2, vm.bi_p1)
+   s = mem_str(vm, a1, a2, p1)
    if vm.flow == FL_NONE: _push_out(vm, a0 == 2, s, false)
    return if vm.flow == FL_NONE: a2 else: 0
   if !req_os(vm): return 0
-  p = mem_r_init(vm, a1, a2, vm.bi_p1); if vm.flow != FL_NONE: return 0
+  p = mem_r_init(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
   if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_write(vm, a0, p, a2)
   hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
   return if a2 == 0: 0 else: (write_fd(hfd, p, a2) as uint)
  if bid == BI_READ_FD:
   if !req_os(vm): return 0
-  p = mem_w(vm, a1, a2, vm.bi_p1); if vm.flow != FL_NONE: return 0
+  p = mem_w(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
   got = -1 as uint
   if a0 >= interp_net.SOCK_FD_BASE: got = interp_net.sock_read(vm, a0, p, a2)
   else { hfd = _get_fd(vm, a0); if hfd >= 0: got = if a2 == 0: 0 else: (read_fd(hfd, p, a2) as uint) }
@@ -367,7 +367,7 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
   slot = NO
   for i..vm.fds.len { if vm.fds[i] < 0 { slot = i; break } }
   if slot == NO && vm.fds.len >= MAX_FDS { trap(vm, TRAP_LIMIT); return -1 as uint }
-  s = rd_gstr(vm, a0); if vm.flow != FL_NONE: return 0
+  s = rd_gstr(vm, a0, p0); if vm.flow != FL_NONE: return 0
   if a1 > 5: return -1 as uint
   hfd = open_fd(s, a1, a2); if hfd < 0: return -1 as uint
   if slot != NO { vm.fds[slot] = hfd; return 3 + slot }
@@ -378,16 +378,16 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
   hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
   vm.fds[a0 - 3] = -1; return close_fd(hfd) as uint
  if bid == BI_FILE_SIZE { if !req_os(vm) { return 0 }; hfd = _get_fd(vm, a0); return if hfd < 0: (-1 as uint) else: (file_size(hfd) as uint) }
- if bid == BI_FILE_EXISTS { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow == FL_NONE && file_exists(s): 1 else: 0 }
- if bid == BI_REMOVE_FILE { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (remove_file(s) as uint) }
- if bid == BI_MKDIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (mkdir(s) as uint) }
- if bid == BI_CHMOD_EXEC { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (chmod_exec(s) as uint) }
- if bid == BI_PATH_KIND { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (sys_path_kind(s) as uint) }
- if bid == BI_REMOVE_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: (sys_rmdir(s) as uint) }
- if bid == BI_RENAME { if !req_os(vm) { return 0 }; s0 = rd_gstr(vm, a0); s1 = rd_gstr(vm, a1); return if vm.flow != FL_NONE: 0 else: (sys_rename(s0, s1) as uint) }
- if bid == BI_GETENV { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, getenv(s), dst, false) }
- if bid == BI_READ_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_read_dir(s), dst, true) }
- if bid == BI_REALPATH { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_realpath(s), dst, true) }
+ if bid == BI_FILE_EXISTS { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow == FL_NONE && file_exists(s): 1 else: 0 }
+ if bid == BI_REMOVE_FILE { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (remove_file(s) as uint) }
+ if bid == BI_MKDIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (mkdir(s) as uint) }
+ if bid == BI_CHMOD_EXEC { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (chmod_exec(s) as uint) }
+ if bid == BI_PATH_KIND { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (sys_path_kind(s) as uint) }
+ if bid == BI_REMOVE_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (sys_rmdir(s) as uint) }
+ if bid == BI_RENAME { if !req_os(vm) { return 0 }; s0 = rd_gstr(vm, a0, p0); s1 = rd_gstr(vm, a1, p1); return if vm.flow != FL_NONE: 0 else: (sys_rename(s0, s1) as uint) }
+ if bid == BI_GETENV { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, getenv(s), dst, false) }
+ if bid == BI_READ_DIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_read_dir(s), dst, true) }
+ if bid == BI_REALPATH { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: _ret_opt_str(vm, sys_realpath(s), dst, true) }
  if bid == BI_ARGS_LEN: return vm.argv_p.len
  if bid == BI_ARG:
   d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
@@ -395,13 +395,13 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
   if a0 < vm.argv_p.len { wr_u64(vm, d, vm.argv_p[a0], 0, interp_borrows.ro_intern(vm, vm.argv_p[a0], vm.argv_n[a0] + 1)); wr_u64(vm, d + 8, vm.argv_n[a0]) }
   else { wr_u64(vm, d, 0); wr_u64(vm, d + 8, 0) }
   return d
- if bid == BI_RUN_PROC { if !req_os(vm) { return 0 }; return _bi_run_proc(vm, a0, a1, a2) }
+ if bid == BI_RUN_PROC { if !req_os(vm) { return 0 }; return _bi_run_proc(vm, a0, a1, a2, p0, p1) }
  if bid == BI_CLOCK_NS { if !req_os(vm) { return 0 }; return clock_ns() }
  if bid == BI_UNIX_MS { if !req_os(vm) { return 0 }; return sys_unix_ms() as uint }
  if bid == BI_GETPID { if !req_os(vm) { return 0 }; return sys_getpid() }
  if bid == BI_CPU_COUNT { if !req_os(vm) { return 0 }; return cpu_count() }
  if bid == BI_SLEEP_NS: return interp_mt.bi_sleep(vm, a0)
- if bid >= BI_AT_LOAD && bid <= BI_AT_CAS: return interp_mt.bi_atomic(vm, bid, a0, a1, a2)
+ if bid >= BI_AT_LOAD && bid <= BI_AT_CAS: return interp_mt.bi_atomic(vm, bid, a0, a1, a2, p0)
  if bid == BI_TH_SPAWN || bid == BI_TH_JOIN || (bid >= BI_MU_NEW && bid <= BI_CV_BCAST): return interp_mt.bi_sync(vm, bid, a0, a1)
  if bid == BI_CRC32_U8: return crc32_u8(a0 as word, a1 as byte) as uint
  if bid == BI_CRC32_U32: return crc32_u32(a0 as word, a1 as word) as uint
@@ -412,8 +412,8 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst uint) uint uses alloc mem io sync n
  if bid == BI_BSWAP32: return bswap32(a0 as word) as uint
  if bid == BI_BSWAP64: return bswap64(a0)
  if bid == BI_UMULH: return _umulh64(a0, a1)
- if bid == BI_SYS_RANDOM: return _bi_sys_random(vm, a0, a1)
- if bid == BI_SHA256_BLOCK { _bi_sha256(vm, a0, a1); return 0 }
+ if bid == BI_SYS_RANDOM: return _bi_sys_random(vm, a0, a1, p0)
+ if bid == BI_SHA256_BLOCK { _bi_sha256(vm, a0, a1, p0, p1); return 0 }
  trap(vm, TRAP_UNSUP); 0
 
 _umulh64(a, b uint) uint:
@@ -422,19 +422,19 @@ _umulh64(a, b uint) uint:
  mid = (ll >> 32) + (lh & 0xffffffff) + (hl & 0xffffffff)
  ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32)
 
-_bi_sys_random(vm *Vm, a0, a1 uint) uint uses alloc mem io:
+_bi_sys_random(vm *Vm, a0, a1, p0 uint) uint uses alloc mem io:
  if !req_os(vm) || a1 == 0: return 0
- dp = mem_w(vm, a0, a1, vm.bi_p0); if vm.flow != FL_NONE: return 0
+ dp = mem_w(vm, a0, a1, p0); if vm.flow != FL_NONE: return 0
  step_n(vm, 1 + (a1 >> 6)); if vm.flow != FL_NONE: return 0
  r = sys_random(dp, a1)
  if r >= 0 { interp_mem.mark_init(vm, a0, a1, true); if vm.borrows != 0: interp_borrows.shadow_clear(vm, a0, a1) }
  r as uint
 
-_bi_sha256(vm *Vm, a0, a1 uint) uses alloc mem:
+_bi_sha256(vm *Vm, a0, a1, p0, p1 uint) uses alloc mem:
  step_n(vm, 64); if vm.flow != FL_NONE: return
- sp = mem_w(vm, a0, 32, vm.bi_p0); if vm.flow != FL_NONE: return
+ sp = mem_w(vm, a0, 32, p0); if vm.flow != FL_NONE: return
  interp_mem.check_init(vm, a0, 32); if vm.flow != FL_NONE: return
- bp = mem_r_init(vm, a1, 64, vm.bi_p1); if vm.flow != FL_NONE: return
+ bp = mem_r_init(vm, a1, 64, p1); if vm.flow != FL_NONE: return
  sha256_block(sp as *word, bp as const *byte); if vm.borrows != 0: interp_borrows.shadow_clear(vm, a0, 32)
 
 set_drop_flag(vm *Vm, fl uint, val byte) uses alloc mem { if fl != NO && vm.flow == FL_NONE: wr_u8(vm, loc_addr(vm, fl), val as uint) }

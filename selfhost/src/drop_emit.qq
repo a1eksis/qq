@@ -60,20 +60,29 @@ pkg materialize_views(sm *Sema) uses alloc mem:
  _wrapper_stores(sm)
  agg_eq.materialize(sm)
 
-// A checked *self=Wrapper{value} needs no aggregate temporary for a layout-identical field.
+// A layout-identical field can use the same direct store for a setter or a whole wrapper replacement.
 _wrapper_stores(sm *Sema) uses alloc mem:
  for fid..sm.fns.len:
   f=&sm.fns[fid]
   if f.recv>=sm.structs.len || f.body_n!=1 || f.par_n!=1 || f.ret!=T_VOID: continue
   recv=f.recv; si=sm.structs[recv]
-  if si.f_n!=1 || si.is_packed: continue
+  if si.is_packed: continue
   sid=sm.ctx.ids[f.body_s]; st=sm.ctx.stmts[sid]
+  // Reflection leaves the selected arm in its own scope. Keep that scope intact.
+  if st.kind==SK_MATCH && st.c==1:
+   arm=sm.ctx.arms[st.b]
+   if arm.b_n!=1: continue
+   sid=sm.ctx.ids[arm.b_s]; st=sm.ctx.stmts[sid]
   if st.kind!=SK_ASSIGN || st.b!=AO_SET || drop_plan.fn_has_drops(sm,fid): continue
-  dst=sm.ctx.exprs[st.a]; src=sm.ctx.exprs[st.c]
-  if dst.kind!=EK_DEREF || sm.einfo[dst.a].rk!=RK_SELF || src.kind!=EK_STRUCT || src.c!=1 || sm.einfo[st.a].ty!=sm.einfo[st.c].ty: continue
-  sf=sm.sfields[si.f_s]; v=sm.ctx.lfields[src.b].val; vi=sm.einfo[v]
+  dest=sm.einfo[st.a]; whole=dest.rk!=RK_SELF_FIELD
+  v=st.c
+  if whole:
+   dst=sm.ctx.exprs[st.a]; src=sm.ctx.exprs[v]
+   if si.f_n!=1 || dst.kind!=EK_DEREF || sm.einfo[dst.a].rk!=RK_SELF || src.kind!=EK_STRUCT || src.c!=1 || dest.ty!=sm.einfo[v].ty: continue
+   v=sm.ctx.lfields[src.b].val
+  sf=sm.sfields[si.f_s+(if whole: 0 else: dest.r2)]; vi=sm.einfo[v]
   if vi.rk!=RK_LOCAL || vi.r1!=0 || vi.ty!=sf.ty || si.size!=sm.ty_size(sf.ty): continue
-  field=sm.add_typed_expr(Expr{kind=EK_IDENT s=sf.name},ExprInfo{ty=sf.ty rk=RK_SELF_FIELD r1=recv iface_impl=NO})
+  field=if whole: sm.add_typed_expr(Expr{kind=EK_IDENT s=sf.name},ExprInfo{ty=sf.ty rk=RK_SELF_FIELD r1=recv iface_impl=NO}) else: st.a
   pt=sm.mk_ptr(false,sf.ty)
   ptr=sm.add_typed_expr(Expr{kind=EK_ADDROF a=field},ExprInfo{ty=pt iface_impl=NO})
   call=typed.builtin(sm,BI_STORE,"store",[ptr,v])

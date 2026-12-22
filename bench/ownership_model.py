@@ -417,7 +417,7 @@ def strict_check(qq, directory, name, source, output, trap):
 
 
 def main():
-    from cases import ownership_map_uninit, ownership_slots, ownership_steps, parallel
+    from cases import interp_builtins, ownership_map_uninit, ownership_slots, ownership_steps, parallel
     import ownership_replacement
 
     targets = {t.name: t for t in tb.TARGETS}
@@ -463,7 +463,8 @@ def main():
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             strict = [(case[0], pool.submit(strict_check, qq_bin, Path(tmp), *case))
-                      for case in ownership_map_uninit.strict_cases()]
+                      for cases in (ownership_map_uninit.strict_cases(), interp_builtins.strict_cases())
+                      for case in cases]
             task_futs = [
                 (suite, name, rows, pool.submit(run, qq_bin, qqc_bin, targets[name], src))
                 for suite, src, rows in suite_inputs
@@ -473,9 +474,9 @@ def main():
                 error = fut.result()
                 if error:
                     failures += 1
-                    print(f"FAIL map-uninit {name} {error}", file=sys.stderr)
+                    print(f"FAIL strict-interpreter {name} {error}", file=sys.stderr)
                 else:
-                    print(f"PASS map-uninit {name} (strict interpreter)")
+                    print(f"PASS strict-interpreter {name}")
             for suite, name, rows, fut in task_futs:
                 error = compare(fut.result(), rows)
                 if error:

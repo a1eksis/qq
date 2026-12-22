@@ -10,15 +10,28 @@ _generics(use v *View,start,n uint,receiver bool=false) uses alloc:
  for i..n {if i>0: v.put(", ");v.put(tree.strs[start+i])}
  v.put(if lang==JS: ">" elif lang==GO&&!receiver: " any]" else: "]")
 
-_fn(use v *View,f FnDecl):
+_go_free_generics(use v *View,f FnDecl) uses alloc:
+ v.put("[");first=true
+ for i..f.rtp_n:
+  if !first: v.put(", ")
+  v.put(tree.strs[f.rtp_s+i]);v.put(" any");first=false
+ for i..f.tp_n:
+  if !first: v.put(", ")
+  v.put(tree.strs[f.tp_s+i]);v.put(" any");first=false
+ v.put("]")
+
+_fn(use v *View,f FnDecl,fi uint):
  with tree
  if lang==GO {go_fallible=f.fallible;go_ret=f.ret}
  receiver=f.recv
- if lang==GO&&receiver.len>0&&f.tp_n>0 {raw=true;return}
+ free_method=lang==GO&&receiver.len>0&&f.tp_n>0
  optional_result=f.ret!=NO&&tys[f.ret].kind==TE_OPT
  v.put(v.style("def ","function ","func "))
- if receiver.len>0&&lang==GO {v.put("(self *");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n,true);v.put(") ")}
- v.put(f.name);_generics(v,f.tp_s,f.tp_n);v.put("(");v.hint(view_layout.ARGS)
+ if free_method:
+  view_names.put_go_method_name(v,fi);_go_free_generics(v,f);v.put("(");v.put("self *");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n,true)
+ elif receiver.len>0&&lang==GO {v.put("(self *");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n,true);v.put(") ");v.put(f.name);_generics(v,f.tp_s,f.tp_n);v.put("(");v.hint(view_layout.ARGS)}
+ else {v.put(f.name);_generics(v,f.tp_s,f.tp_n);v.put("(");v.hint(view_layout.ARGS)}
+ if free_method&&f.par_n>0: v.comma()
  if receiver.len>0&&lang!=GO:
   if lang==PY&&depth>0: v.put("self")
   else {v.put(if lang==PY: "self: " else: "this: ");v.put(receiver);_generics(v,f.rtp_s,f.rtp_n)}
@@ -330,7 +343,7 @@ _render(use v *View):
     v.put(strs[d.a+j])
    for j..d.d {v.put(" - ");v.put(strs[d.c+j])}
    if lang==PY: v.hint(view_layout.END)
-  elif d.kind==DK_FN: _fn(v,fndecls[d.a])
+  elif d.kind==DK_FN: _fn(v,fndecls[d.a],d.a)
   elif d.kind==DK_TEST: _test(v,d)
   elif d.kind==DK_GLOBAL&&d.val==NO: view_lit.declaration(v,Stmt{s=d.name a=d.ty b=NO},true)
   elif d.kind in DK_CONST,DK_GLOBAL:

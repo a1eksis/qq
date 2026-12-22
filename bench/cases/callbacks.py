@@ -1,5 +1,5 @@
-"""Compile-only callback ownership checks. ownership_steps covers the drop traces."""
-from . import Case
+"""Callback ownership and callee resolution checks."""
+from . import Case, ALL_RT_INTERP_PROFILES
 
 
 # Two local callbacks of identical type can have different close effects.
@@ -210,3 +210,148 @@ run() uint:
  _=take(@)
  view[0].n
 """)
+
+
+_CALLEES = """struct Callback: pick fn(uint) uint
+struct Scalar: pick uint
+step(x uint) uint: x+42
+other(x uint) uint: x+86
+Callback.apply() uint: pick(2)
+Callback.local() uint { pick fn(uint) uint=other; pick(2) }
+Callback.capture() uint { pick fn(uint) uint=other; cb=move || { pick(2) }; cb() }
+Callback.shadow(s Scalar) uint:
+ with(s)
+ pick(pick)
+Scalar.apply() uint: pick(pick)
+value(c Callback) uint:
+ with(c)
+ pick(2)
+pointer(c *Callback) uint:
+ with(c)
+ pick(2)
+main():
+ c=Callback{step}
+ s=Scalar{7}
+ assert(c.apply()==44 && c.pick(2)==44)
+ assert(c.local()==88 && c.capture()==88)
+ assert(s.apply()==7 && c.shadow(s)==7)
+ assert(value(c)==44 && pointer(&c)==44)
+ with(c)
+ assert(pick(2)==44)
+ if true:
+  with(s)
+  assert(pick(pick)==7)
+ assert(pick(2)==44)
+"""
+
+CASES += [
+    Case("implicit_callee_" + name, "cap", "run", "pass", prefix + _CALLEES,
+         extra_files=files, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+    for name, prefix, files in (
+        ("functions", "pick<T>(x T) T: x\n", ()),
+        ("imports", "import helper: pick\n", (("helper.qq", "pick<T>(x T) T: x\n"),)),
+    )
+]
+CASES += [
+    Case("implicit_callee_methods", "cap", "run", "pass", """struct Runner: n uint
+struct Callback: pick fn(uint) uint
+struct Scalar: pick,plain uint
+step(x uint) uint: x+42
+Runner.pick<T>(x T) uint: n
+Runner.plain(x uint) uint: n+x
+Runner.apply(c Callback) uint:
+ with(c)
+ pick(2)
+Runner.fallback(s Scalar) uint:
+ with(s)
+ pick(pick)+plain(plain)
+main():
+ r=Runner{11}
+ assert(r.apply(Callback{step})==44)
+ assert(r.fallback(Scalar{2 3})==25)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("implicit_callee_owned", "cap", "run", "pass", """struct Job: pick OwnedFn(uint) uint
+pick<T>(x T) T: x
+Job.apply() uint: pick(2)
+with_job(j *Job) uint:
+ with(j)
+ pick(3)
+main() uses alloc:
+ base=42
+ j=Job{move |x| { base+x }}
+ assert(j.apply()==44 && with_job(&j)==45)
+ cb=move || { j.pick(4) }
+ assert(cb()==46)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("implicit_callee_lexical_scalar", "cap", "check", "err:E110", """pick<T>(x T) T: x
+local() { pick=4; pick(1) }
+capture() { pick=4; cb=move || { pick(1) }; cb() }
+""", min_count=2, selfhost_strict=True),
+    Case("implicit_callee_field_type_args", "cap", "check", "err:E111", """struct Callback: pick fn(uint) uint
+struct Job: pick OwnedFn(uint) uint
+pick<T>(x T) T: x
+Callback.apply() uint: pick<uint>(2)
+with_callback(c Callback) uint:
+ with(c)
+ pick<uint>(2)
+field(c Callback) uint: c.pick<uint>(2)
+Job.invoke() uint: pick<uint>(2)
+main() uses alloc:
+ j=Job{move |x| { x }}
+ _=j.invoke()
+""", min_count=4, selfhost_strict=True),
+    Case("implicit_method_receiver_effect", "cap", "check", "err:E105", """struct Receiver<T>: data T
+emit<T>(x T): _=x
+Receiver<T>.emit(x uint) uses io: print_u(x)
+Receiver<T>.run(): emit(7)
+main():
+ r=Receiver<uint>{3}
+ r.run()
+""", min_count=2, selfhost_strict=True),
+]
+
+
+_METHOD_FUNCTIONS = """plain(x uint) uint: 2
+mixed<T>(x T) uint: 2
+inferred(x uint) uint: 2
+generic<T>(x T) uint: 2
+"""
+_METHOD_RECEIVER = """R.plain(x uint) uint: 44
+R.mixed(x uint) uint: 44
+R.inferred<T>(x T) uint: 44
+R.generic<T>(x T) uint: 44
+R.run():
+ assert(plain(0)==44 && inferred(0)==44)
+ assert(mixed(0)==44 && generic(0)==44)
+ assert(inferred<uint>(0)==44 && generic<uint>(0)==44)
+ assert(mixed<uint>(0)==2)
+"""
+
+CASES += [
+    Case("implicit_method_" + receiver + "_" + origin, "cap", "run", "pass",
+         declaration + prefix + _METHOD_RECEIVER + "main() { r=" + value + "; r.run() }\n",
+         extra_files=files, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+    for receiver, declaration, value in (
+        ("struct", "struct R: n uint\n", "R{0}"),
+        ("enum", "enum R: A\n", "R.A"),
+    )
+    for origin, prefix, files in (
+        ("local", _METHOD_FUNCTIONS, ()),
+        ("imported", "import helper.*\n", (("helper.qq", _METHOD_FUNCTIONS),)),
+    )
+]
+# Resolve against all callable imports before choosing a generic candidate.
+_GENERIC = ("other.qq", "pick<T>(x T) T: x\n")
+CASES += [
+    Case("implicit_callee_" + name, "cap", "check", "err:" + code,
+         "import other.*\n" + declaration + "main() uses state: _=pick<uint>(1)\n",
+         extra_files=(_GENERIC,) + files, selfhost_strict=True)
+    for name, declaration, code, files in (
+        ("plain_shadow", "pick(x uint) uint: x+2\n", "E111", ()),
+        ("global_shadow", "mut pick uint=1\n", "E110", ()),
+        ("ambiguous", "import more.*\n", "E118", (("more.qq", "pick(x uint) uint: x+2\n"),)),
+    )
+]
+CASES.append(Case("implicit_callee_constant", "cap", "run", "pass",
+                  "import other.*\npick=2\nmain(): assert(pick(3)+pick<uint>(4)==7 && pick==2)\n",
+                  extra_files=(_GENERIC,), profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True))

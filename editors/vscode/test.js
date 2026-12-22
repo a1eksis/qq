@@ -185,9 +185,17 @@ Vec<T>.sort_by(cmp Fn(const *T,const *T) int): return
 _cmp_key<K>(a,b K) int: return 0
 Vec<T>.f<K>(key Fn(const *T) K):
  sort_by(|a,b| _cmp_key<K>(key(a),key(b)))`, style)
-      assert.ok(!genericCallback.paused && genericCallback.mixed, genericCallback.text)
-      assert.match(genericCallback.text, /\/\/ qq \| Vec<T>\.f<K>/)
+      assert.ok(!genericCallback.paused && !genericCallback.mixed, genericCallback.text)
+      assert.match(genericCallback.text, /func qq_Vec_f\[T any, K any\]\(self \*Vec\[T\]/)
       assert.doesNotMatch(genericCallback.text, /func \(self \*Vec\[T\]\) f\[K any\]/)
+      const genericMethod = project(`struct Box<T>: value T
+Box<T>.get<U>(x U) U: x
+main() uint:
+ b=Box<uint>{value=1}
+ b.get<uint>(2)
+`)
+      assert.match(genericMethod, /func qq_Box_get\[T any, U any\]\(self \*Box\[T\], x U\) U/)
+      assert.match(genericMethod, /qq_Box_get\[uint\]\(&b, 2\)/)
     }
     const { sites, ...task } = read(source, style)
     assert.deepEqual(preview(source, style), task)

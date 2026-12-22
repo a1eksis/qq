@@ -105,8 +105,8 @@ _is_only_nst(pt []byte) bool:
   if ml>pt.len-o-4: return false
   o+=4+ml
  true
-
 _is_user_canceled(desc byte) bool: desc==90
+_skip_hs_alert(ict byte,pn uint,pt []byte) bool!eof|badrec|badtls: if ict==tls13.CT_ALERT { if pn!=2 { fail badrec }; if pt[1]==ALERT_CLOSE_NOTIFY { fail eof }; if !_is_user_canceled(pt[1]) { fail badtls }; true } else { false }
 
 // Reads & decrypts one application-data record under one absolute deadline (spanning header,
 // payload, and skipped `NewSessionTicket`/empty records; returns `0` on authenticated `close_notify`).
@@ -247,11 +247,12 @@ _client_finish_deadline(conn net.TcpStream,hs *ClientHandshake,server_pk str,dl 
  hs_r=tls13.traffic_state(ks.server_hs_secret[..] as str)?; hs_w=tls13.traffic_state(ks.client_hs_secret[..] as str)?
  stage byte=0; got_ccs=false; hs_buf=str.buf_new(); pt byte[_REC_PT_CAP]; recs=0
  while stage<4:
-  recs+=1; if recs>32: fail badrec
+  recs+=1; if recs>32 { fail badrec }
   rct,rlen=_read_rec_buf(&conn,tls13.MAX_CIPHERTEXT,&rec,dl)?
   if rct==tls13.CT_CHANGE_CIPHER { if got_ccs||rlen!=1||rec.len<6||rec[1]!=0x03||(rec[2]!=0x03&&rec[2]!=0x01)||rec[5]!=1 { fail badrec }; got_ccs=true; continue }
   if rct!=tls13.CT_APP_DATA: fail badrec
   ict,pn=tls13.decrypt_record_str(&hs_r,rec.as_str(),pt[..])?
+  if _skip_hs_alert(ict,pn,pt[..])?: continue
   if ict!=tls13.CT_HANDSHAKE||pn==0||hs_buf.len+pn>65536: fail badrec
   hs_buf.push(pt[..pn] as str); mo=0
   while true:
@@ -347,13 +348,15 @@ server_start(conn *net.TcpStream,server_seed,server_pk str,want_group half) Serv
 server_start_timeout(conn *net.TcpStream,server_seed,server_pk str,want_group half,timeout_ms int) ServerHandshake!net|eof|badtls|badrec|badlen|seqovf|rand uses io alloc net: _server_start_deadline(conn,server_seed,server_pk,want_group,net.deadline_after(timeout_ms)?)?
 
 _server_finish_deadline(conn net.TcpStream,hs *ServerHandshake,dl uint) TlsStream!net|eof|badtls|badrec|badtag|badfin|badlen|seqovf uses io alloc net:
- rec=str.buf_new(); got_ccs=false
+ rec=str.buf_new(); got_ccs=false; recs=0; pt byte[_REC_PT_CAP]; ict byte; pn uint
  while true:
+  recs+=1; if recs>32 { fail badrec }
   rct,rlen=_read_rec_buf(&conn,tls13.MAX_CIPHERTEXT,&rec,dl)?
   if rct==tls13.CT_CHANGE_CIPHER { if got_ccs||rlen!=1||rec.len<6||rec[1]!=0x03||(rec[2]!=0x03&&rec[2]!=0x01)||rec[5]!=1 { fail badrec }; got_ccs=true; continue }
   if rct!=tls13.CT_APP_DATA: fail badrec
+  ict,pn=tls13.decrypt_record_str(&hs.hs_r,rec.as_str(),pt[..])?
+  if _skip_hs_alert(ict,pn,pt[..])?: continue
   break
- pt byte[_REC_PT_CAP]; ict,pn=tls13.decrypt_record_str(&hs.hs_r,rec.as_str(),pt[..])?
  if ict!=tls13.CT_HANDSHAKE||pn!=36||pt[0]!=tls13.HS_FINISHED||pt[1]!=0||pt[2]!=0||pt[3]!=(tls13.HASH_BYTES as byte): fail badtls
  tr_sf byte[32]; hs.tr.hash(tr_sf[..])?; exp_cf byte[32]; tls13.finished_verify(hs.ks.client_hs_secret[..] as str,tr_sf[..] as str,exp_cf[..])?
  if !crypto.ct_eq_str(exp_cf[..] as str,pt[4..36] as str): fail badfin

@@ -64,7 +64,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --release --all-targets -- -D warnings
-          cargo build --release --bin qqc --bin qq
           cargo test --release --lib --test compiler
 
       - name: Full 8/8 DDC self-host bootstrap
@@ -156,13 +155,43 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Shared & static library C-ABI suite (-t dylib / -t staticlib / -t dll + --emit-header)
-        run: QQ_STD=std python3 bench/test_dylib.py --qq ./bin/qq
+      - name: Shared/static C-ABI & bit-for-bit reproducibility (parallel group 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys, time
 
-      - name: Strict bit-for-bit reproducibility suite
-        run: QQ_STD=std python3 bench/repro_check.py --strict
+          env = {**os.environ, "QQ_STD": "std"}
+          suites = [
+              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq"]),
+              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict"]),
+          ]
 
-      - name: Paired ownership checks & trace model (M8, parallel group 2)
+          def run_suite(item):
+              label, cmd = item
+              t0 = time.monotonic()
+              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
+
+          with ThreadPoolExecutor(max_workers=2) as ex:
+              results = list(ex.map(run_suite, suites))
+
+          failed = 0
+          for label, rc, dt, out, err in results:
+              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
+              if out:
+                  print(out.rstrip())
+              if err:
+                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
+              if rc != 0:
+                  failed += 1
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Paired ownership checks & trace model (M8, parallel group 3)
         shell: bash
         run: |
           set -euo pipefail
@@ -298,7 +327,7 @@ jobs:
       - name: Rust pure-checker integration subset
         shell: bash
         run: >-
-          cargo test --test compiler -- --test-threads=1
+          cargo test --test compiler --
           arenas::
           borrows::
           resources::
@@ -369,7 +398,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --release --all-targets -- -D warnings
-          cargo build --release --bin qqc
           cargo test --release --lib --test compiler
 
       - name: Full 8/8 Linux x64 DDC self-host bootstrap
@@ -386,10 +414,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      - name: Strict bit-for-bit reproducibility suite
-        run: QQ_STD=std python3 bench/repro_check.py --strict
-
-      - name: Verify native Linux shared & static libraries (-t so / -t staticlib / -t dll)
+      - name: Repro, native shared/static libraries, and TSan (parallel group)
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -398,8 +423,10 @@ jobs:
 
           env = {**os.environ, "QQ_STD": "std"}
           suites = [
+              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict"]),
               ("verify_so", [sys.executable, "bench/ci_cross.py", "--verify-so", "--qq", "./bin/qq"]),
               ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq"]),
+              ("torture_tsan", [sys.executable, "bench/torture_tsan.py", "--qq", "./bin/qq", "--qqc", "./target/release/qqc"]),
           ]
           def run_suite(item):
               label, cmd = item
@@ -407,7 +434,7 @@ jobs:
               r = subprocess.run(cmd, env=env, capture_output=True, text=True)
               return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
 
-          with ThreadPoolExecutor(max_workers=2) as ex:
+          with ThreadPoolExecutor(max_workers=len(suites)) as ex:
               results = list(ex.map(run_suite, suites))
           failed = 0
           for label, rc, dt, out, err in results:
@@ -428,9 +455,6 @@ jobs:
           --qq ./bin/qq --qqc ./target/release/qqc
           --suite stdlib,examples
           --examples-filter hello,ui_demo,kv_demo,serde_demo,dylib_math,ledger,frames,multi/main,interfaces
-
-      - name: ThreadSanitizer concurrency & ABA gate (TSan)
-        run: QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
 
   linux-arm64:
     name: Linux ARM64 (8/8 DDC + .so)

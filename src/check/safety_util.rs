@@ -383,18 +383,6 @@ impl Checker<'_> {
         })
     }
 
-    pub(super) fn is_packed_unaligned_field(&self, arena: &Arena, mut id: ExprId) -> bool {
-        let ft = self.expr_ty[id.0 as usize];
-        if ft == NO_TY || self.types.layout(ft).align <= 1 { return false; }
-        while let Expr::Field { base, .. } = arena.get_expr(id).0 {
-            let bt = self.expr_ty[base.0 as usize];
-            if bt != NO_TY && let Some((sid, _)) = self.types.struct_id_of(bt) && self.types.structs[sid.0 as usize].packed { return true; }
-            if bt == NO_TY || !matches!(self.types.get(bt), Ty::Struct(_)) { break; }
-            id = *base;
-        }
-        false
-    }
-
     pub(super) fn check_std_field_write(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId) {
         self.check_std_assignment(arena, ctx, target, AssignOp::Set, None);
     }

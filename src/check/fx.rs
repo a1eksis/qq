@@ -310,32 +310,6 @@ impl Checker<'_> {
         else { a }
     }
 
-    fn is_deep_const(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> bool {
-        let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
-        loop {
-            match arena.get_expr(id).0 {
-                Expr::Ident(n) => return self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id)
-                    || (ctx.local(n).is_none() && ctx.withs.iter().rev().find(|(_, sid)| self.types.structs[sid.0 as usize].field_index(n).is_some())
-                        .is_some_and(|(wn, _)| ctx.lookup(wn).is_some_and(|t| matches!(self.types.get(t), Ty::Ptr { is_const: true, .. })))),
-                Expr::Deref(b) => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
-                Expr::Field { base: b, .. } => { if self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) || ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. })) { return true; } id = *b; }
-                Expr::Index { base: b, .. } => { if ty_at(*b).is_some_and(|t| matches!(t, Ty::Ptr { is_const: true, .. } | Ty::Slice { is_const: true, .. } | Ty::Str)) { return true; } id = *b; }
-                _ => return false,
-            }
-        }
-    }
-
-    pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
-        if self.is_deep_const(arena, ctx, id) { return true; }
-        let ty_at = |e: ExprId| (self.expr_ty[e.0 as usize] != NO_TY).then(|| self.types.get(self.expr_ty[e.0 as usize]));
-        match arena.get_expr(id).0 {
-            Expr::Ident(n) => ctx.binding(n).map_or_else(|| self.immutable_capture(ctx, n), |b| b.2.immutable()),
-            Expr::Field { base, .. } => matches!(ty_at(*base), Some(Ty::Struct(_))) && self.is_const_lvalue(arena, ctx, *base),
-            Expr::Index { base, .. } => matches!(ty_at(*base), Some(Ty::Array { .. })) && self.is_const_lvalue(arena, ctx, *base),
-            _ => false,
-        }
-    }
-
     pub(super) fn check_mutation(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId, span: Span) {
         self.retire_local_fn(arena, ctx, id);
         // Type checking and provenance analysis can reject the same write.

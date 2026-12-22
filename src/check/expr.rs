@@ -192,9 +192,9 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => {
                 let it = self.check_expr(arena, ctx, *inner, None);
                 self.retire_local_fn(arena, ctx, *inner);
-                let is_c = self.is_const_lvalue(arena, ctx, *inner);
+                let (is_c, packed) = self.place_qualifiers(arena, ctx, *inner);
                 if !is_c { self.check_std_field_write(arena, ctx, *inner); }
-                if self.is_packed_unaligned_field(arena, *inner) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
+                if packed && it != NO_TY && self.types.layout(it).align > 1 { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
                 if self.contains_void(it) { self.value_error(ctx, span) } else { self.types.ptr(is_c, it) }
             }
             Expr::Deref(inner) => {
@@ -277,6 +277,53 @@ impl Checker<'_> {
             return Some(self.externs[eid.0 as usize].ret);
         }
         None
+    }
+
+    // Binding immutability and packed layout follow inline storage. Deep const
+    // still applies after crossing a pointer or a view into separate storage.
+    fn place_qualifiers(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> (bool, bool) {
+        let (mut inline, mut packed) = (true, false);
+        let read_only = loop {
+            let base = match arena.get_expr(id).0 {
+                Expr::Ident(n) => {
+                    if let Some(b) = ctx.binding(n) { break inline && b.2.immutable(); }
+                    match self.lookup_implicit_field(ctx, n) {
+                        Some(ImplicitField::SelfField(s, i)) => {
+                            packed |= inline && self.types.structs[s.0 as usize].packed;
+                            break inline && self.immutable_capture(s, i);
+                        }
+                        Some(ImplicitField::WithField(w, s, _)) => {
+                            packed |= inline && self.types.structs[s.0 as usize].packed;
+                            break ctx.binding(&ctx.withs[w].0).is_some_and(|b| match self.types.get(b.1) {
+                                Ty::Ptr { is_const, .. } => *is_const, _ => inline && b.2.immutable(),
+                            });
+                        }
+                        None => break self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id),
+                    }
+                }
+                Expr::Field { base, .. } => {
+                    if self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) { break true; }
+                    let bt = self.expr_ty[base.0 as usize];
+                    if inline && bt != NO_TY && let Some((s, _)) = self.types.struct_id_of(bt) { packed |= self.types.structs[s.0 as usize].packed; }
+                    inline &= self.is_ty(*base, |t| matches!(t, Ty::Struct(_)));
+                    *base
+                }
+                Expr::Index { base, .. } => {
+                    if self.is_ty(*base, |t| matches!(t, Ty::Slice { is_const: true, .. } | Ty::Str)) { break true; }
+                    inline &= self.is_ty(*base, |t| matches!(t, Ty::Array { .. }));
+                    *base
+                }
+                Expr::Deref(b) => { inline = false; *b }
+                _ => break false,
+            };
+            if self.is_ty(base, |t| matches!(t, Ty::Ptr { is_const: true, .. })) { break true; }
+            id = base;
+        };
+        (read_only, packed)
+    }
+
+    pub(super) fn is_const_lvalue(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
+        self.place_qualifiers(arena, ctx, id).0
     }
 
     fn check_ident(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, name: &str, (exp_in, mode): (Option<TyId>, u8), span: Span) -> TyId {

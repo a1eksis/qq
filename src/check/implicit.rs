@@ -68,6 +68,7 @@ pub(crate) struct Plans {
 pub(super) struct Locals {
     pub caller: Option<FnId>,
     pub callback: Option<ExprId>,
+    pub allowed_addr: Option<ExprId>,
     pub bindings: Vec<Cleanup>,
     pub ids: FxMap<VarId, usize>,
     pub pointees: FxMap<VarId, VarId>,

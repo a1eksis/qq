@@ -430,11 +430,16 @@ discard<T>(x *T): drop_val(x)
     Case(
         "w102_chan_drop_effect", "cap", "check", "err:E105",
         """import std/sync
+import std/vec
 struct Hook: n uint
 Hook.close() uses mem: _=n
 bad(q *sync.Chan<Hook>) uses alloc sync: q.close()
+clear(v *vec.Vec<Hook>): v.clear()
+auto() uses alloc: v=vec.new<Hook>()
+guarded(v *vec.Vec<Hook>): trust { v.clear() }
 """,
-        must_contain=("function 'bad'", "mem"), selfhost_strict=True,
+        must_contain=("function 'bad'", "function 'clear'", "function 'auto'", "mem"),
+        must_not_contain_re="function 'guarded'", selfhost_strict=True,
     ),
     Case(
         "forward_cast_loses_provisional_mem", "cap", "check", "pass",

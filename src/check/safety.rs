@@ -259,6 +259,7 @@ impl Checker<'_> {
                 if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, *target) || self.ty_has_ar_expr(&sum.has_ar, *target)) { self.invalidate_target_arena(arena, sum, sc, st, *target, span); }
             }
             Stmt::With(target) => {
+                self.check_with_temp(arena, *target, sum, sc);
                 let is_p = self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
                 let vid = self.local_root_vid(arena, *target, sc);
                 let is_c = self.is_const_rooted(arena, *target, sum, sc);

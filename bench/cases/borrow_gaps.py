@@ -221,4 +221,91 @@ main() uses alloc:
  assert(ln == 8)
  assert(cell.into_inner(cb).len == 12)
 """, selfhost_strict=True),
+
+    # Gap 11: Address of unplanned owning temporary (struct literal, call, branch, field, mut-ptr arg, fallible close).
+    Case("temp_owner_addrof_err", "temporal", "check", "err:E123", """import std/vec
+import std/str
+struct S: b str.Buf, n uint
+grow(v *vec.Vec<uint>) uses alloc: v.push(1)
+peek(s const *S) uint: s.b.len
+finish(b *str.Buf, n uint) uses alloc { b.close(); _ = n }
+gate(ok bool) uint!bad { ok else bad; 1 }
+f1() uses alloc { b = str.buf_from("hi"); p = &S{b=b n=1}; _ = p.n }
+f2() uses alloc { p = &S{b=str.buf_from("hi") n=2}; _ = p.n }
+f3() uses alloc { p = &vec.new<uint>(); _ = p.len }
+f4() uses alloc { p = &S{b=str.buf_from("hi") n=3}.n; _ = *p }
+f5(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); p = &(if c: a else: b); p.push(1) }
+f6() uses alloc { grow(&vec.new<uint>()) }
+f7() uses alloc { b = str.buf_from("hi"); _ = peek(&S{b=b n=4}) }
+f8(ok bool)!bad uses alloc { finish(&str.buf_from("hi"), gate(ok)?) }
+""", min_count=8, selfhost_strict=True),
+
+    Case("temp_owner_addrof_planned_ok", "temporal", "run", "pass", """import std/str
+import std/vec
+mut CLOSES = 0
+struct Track: b str.Buf, tag uint
+Track.close() uses alloc state { b.close(); CLOSES += tag }
+peek_v(v const *vec.Vec<uint>) uint: v.len
+peek2(a, b const *Track) uint: a.b.len + b.b.len
+finish(t *Track) uses alloc state: t.close()
+main() uses alloc state panic:
+ assert(peek_v(&vec.new<uint>()) == 0)
+ assert(peek2(&Track{b=str.buf_from("ab") tag=1}, &Track{b=str.buf_from("cde") tag=2}) == 5)
+ assert(CLOSES == 3)
+ finish(&Track{b=str.buf_from("z") tag=10})
+ assert(CLOSES == 13)
+ b = str.buf_new()
+ b.push_buf(&f"n={42}")
+ assert(b.as_str() == "n=42")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    # Gap 12: Branch / fallback / projected temporary receivers, close, with, and PushFStr parity.
+    Case("temp_branch_recv_err", "temporal", "check", "err:E123", """import std/vec
+struct R: n uint
+struct W: v vec.Vec<uint>, n uint
+W.bump() R uses alloc { v.push(1); R{n=v.len} }
+mk_v(ok bool) vec.Vec<str>!bad uses alloc { ok else bad; vec.new<str>() }
+f1(c bool, s str) uses alloc { a = vec.new<str>(); b = vec.new<str>(); (if c: a else: b).push(s) }
+f2(ok bool, s str) uses alloc { a = vec.new<str>(); (mk_v(ok) !bad: a).push(s) }
+f3(c bool, s str) uses alloc { (if c: vec.new<str>() else: vec.new<str>()).push(s) }
+f4(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=0}; _ = (if c: a else: b).bump() }
+f5(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=0}; (if c: a else: b).v.push(1) }
+f6(c bool) uses alloc { a = [vec.new<uint>()]; b = [vec.new<uint>()]; (if c: a else: b)[0].push(1) }
+f7(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); (if c: a else: b).close() }
+f8(c bool) uses alloc { a = vec.new<uint>(); b = vec.new<uint>(); drop_val(&(if c: a else: b)) }
+f9(c bool) uses alloc { a = W{v=vec.new<uint>() n=0}; b = W{v=vec.new<uint>() n=0}; with (if c: a else: b); v.push(1) }
+""", min_count=9, selfhost_strict=True),
+
+    Case("temp_branch_push_fstr_use_after_err", "temporal", "check", "err:E123", """import std/str
+f(c bool, n uint) uint uses alloc:
+ a = str.buf_from("a"); b = str.buf_from("b")
+ (if c: a else: b).push(f"n={n}")
+ a.len
+""", selfhost_strict=True),
+
+    Case("temp_branch_recv_planned_ok", "temporal", "run", "pass", """import std/vec
+import std/str
+mut CLOSES = 0
+struct Box: v vec.Vec<uint>, tag uint
+Box.close() uses alloc state { v.close(); CLOSES += tag }
+Box.add(x uint) uses alloc: v.push(x)
+mk(ok bool) Box!bad uses alloc { ok else bad; b = Box{v=vec.new<uint>() tag=100}; b.v.push(1); b }
+run_if(c bool) uses alloc state:
+ a = Box{v=vec.new<uint>() tag=1}; a.v.push(10)
+ b = Box{v=vec.new<uint>() tag=2}; b.v.push(20)
+ (if c: a else: b).add(30)
+run_catch(ok bool) uses alloc state:
+ a = Box{v=vec.new<uint>() tag=10}; a.v.push(5)
+ (mk(ok) !bad: a).add(6)
+run_fstr(c bool, n uint) uses alloc:
+ a = str.buf_from("a"); b = str.buf_from("b")
+ (if c: a else: b).push(f"n={n}")
+main() uses alloc state panic:
+ run_if(true); run_if(false)
+ assert(CLOSES == 6)
+ run_catch(true); run_catch(false)
+ assert(CLOSES == 126)
+ (if true: vec.new<uint>() else: vec.new<uint>()).push(1)
+ run_fstr(true, 1); run_fstr(false, 2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

@@ -1,9 +1,9 @@
 /// Generate ownership programs, compare equivalent pairs and check borrow diagnostics.
 /// Emits deterministic 0-trust .qq programs exercising OwnedFn, Cell, Uninit, Arena,
-/// generic slice/pointer structs, with blocks, iterators, enums, defer, catch, and ??.
+/// field transfers, partial moves, slice/pointer structs, iterators, enums, defer and catch.
 ///
 /// Usage:
-///   qq run -t native bench/fuzz_owner.qq                       # self-check 72 seed pairs
+///   qq run -t native bench/fuzz_owner.qq                       # self-check 112 seed pairs
 ///   qq run -t native bench/fuzz_owner.qq -- emit <seed> <0|1>  # print base (0) or meta (1)
 ///   qq run -t native bench/fuzz_owner.qq -- write <dir> <start> <count>
 ///   qq run -t native bench/fuzz_owner.qq -- verify <qqc> <qq> <start> <count> [targets...]
@@ -19,7 +19,7 @@ import std/str
 import std/vec
 
 _FAMILIES=8
-_DIAGNOSTICS=9
+_DIAGNOSTICS=14
 _DEFAULT=_FAMILIES*_DIAGNOSTICS
 
 _pick(r *rand.Rng, n uint) uint: r.below(n)
@@ -237,6 +237,49 @@ _gen_loop(b *str.Buf,r *rand.Rng,kind uint,meta bool) str uses alloc:
  if !meta || !delayed: b.push(" _=o.right.n\n")
  "E123"
 
+// Field transfers, sibling borrows and owners left behind by partial moves.
+_gen_field(b *str.Buf,r *rand.Rng,kind uint,meta bool) str uses alloc:
+ a=1+_pick(r,4); z=5+_pick(r,5)
+ if kind==9:
+  // The unselected argument closes before pick returns. Each result closes at the back edge.
+  _hdr(b,"import std/io\n",false); _mark(b)
+  b.push("struct Box<T>: tag byte,m T\npick(x,y Box<Mark>,left bool) ?Mark uses state:\n")
+  early=_pick(r,2)==1
+  if meta && early: b.push(" if left: return x.m\n y.m as ?Mark\n")
+  elif meta: b.push(" match left { true: x.m, false: y.m as ?Mark }\n")
+  else: b.push(" if left: x.m as ?Mark else: y.m\n")
+  b.push(f"main() uses state io:\n for i..2:\n  v=pick(Box<Mark>{{0,Mark{{{a}}}}},Box<Mark>{{1,Mark{{{z}}}}},i==0) else {{ assert(false); return }}\n")
+  b.push(f"  assert(v.d==(if i==0: {a} else: {z}))\n  assert(tr==(if i==0: {z} else: {z*100+a*11}))\n assert(tr=={z*1001+a*110})\n print_u(tr)\n")
+  return ""
+ if kind==10:
+  _hdr(b,"import std/io\nimport std/str\n",false)
+  b.push("struct Pair: a,b str.Buf\nmain() uses io alloc:\n")
+  b.push(f" p=Pair{{str.repeat(\"a\",{a}),str.repeat(\"b\",{z})}}\n")
+  left=_pick(r,2)==1
+  read=if left: "a" else: "b"
+  write=if meta: read elif left: "b" else: "a"
+  b.push(f" v=p.{read}.as_str()\n p.{write}.reserve(4096)\n n=v.len\n assert(n=={if left: a else: z})\n print_u(n)\n")
+  return if meta: "E130" else: ""
+ if kind==11:
+  _hdr(b,"import std/io\n",false); _mark(b)
+  opt=_pick(r,2)==1
+  extra=if !meta: "uint" elif opt: "?Mark" else: "Mark"
+  init=if meta: "Mark{3}" else: "3"
+  b.push(f"struct Pair: extra {extra},m Mark\ntake(x Pair) Mark uses state: x.m\n")
+  b.push(f"main() uses io state:\n if true:\n  v=take(Pair{{{init},Mark{{{z}}}}})\n  assert(tr==0&&v.d=={z})\n assert(tr=={z})\n print_u(tr)\n")
+  return if meta: "E123" else: ""
+ if kind==12:
+  _hdr(b,"import std/io\n",false)
+  b.push("struct Inner: val *uint\nInner.close(): _=*val\nstruct Box: tag uint,m Inner\ntake(x Box) Inner:\n")
+  if meta: b.push(" x.m.val=&x.tag\n")
+  b.push(f" x.m\nmain() uses io:\n n={a}\n v=take(Box{{{z},Inner{{&n}}}})\n print_u(*v.val)\n")
+  return if meta: "E122" else: ""
+ _hdr(b,"import std/io\n",false); _mark(b)
+ b.push("struct Box: tag uint,m Mark\nread(p *Mark): _=p.d\ntake(x Box) Mark uses state:\n q=&x.m\n ")
+ if meta: b.push("defer ")
+ b.push(f"read(q)\n x.m\nmain() uses io state:\n v=take(Box{{{z},Mark{{{a}}}}})\n assert(v.d=={a}&&tr==0)\n print_u(v.d)\n")
+ if meta: "E130" else: ""
+
 // Family 6 exercises borrow diagnostics. Only accepted variants run.
 _gen_diagnostic(b *str.Buf, kind uint, meta bool) str uses alloc:
  if kind == 0:
@@ -323,7 +366,7 @@ _program(seed uint, meta bool) (str.Buf,str) uses alloc:
  elif fam == 5: _gen_proj_recv(&b, &r, meta)
  elif fam == 6:
   kind=seed/_FAMILIES%_DIAGNOSTICS
-  code=if kind<6: _gen_diagnostic(&b,kind,meta) else: _gen_loop(&b,&r,kind,meta)
+  code=if kind<6: _gen_diagnostic(&b,kind,meta) elif kind<9: _gen_loop(&b,&r,kind,meta) else: _gen_field(&b,&r,kind,meta)
  else: _gen_nested_fn_cell(&b, &r, meta)
  (b,code)
 

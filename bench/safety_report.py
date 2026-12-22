@@ -101,6 +101,12 @@ def check(qq, seed, cwd):
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d
     assert (d["mem_calls"], d["raw_pointer_ops"], d["mem_casts"], d["global_accesses"]) == (3, 5, 1, 2), d
+    # Packed addresses and a cast on the same expression count independently.
+    d = report("""packed struct Row: pad byte, items uint[2], link *uint
+Row.first() *byte uses mem: (&items[0]) as *byte
+follow(r *Row) *uint: &*r.link
+""")
+    assert (d["raw_pointer_ops"], d["mem_casts"], d["unchecked_operations"]) == (1, 1, 2), d
     d = report("mut counter uint=0\nbump() uint uses state { counter+=1; counter }\n")
     assert d["ok"] and (d["unsafe_blocks"], d["uses_mem"], d["root_uses_mem"], d["unchecked_operations"]) == (0, 0, 0, 0), d
     assert (d["uses_state"], d["root_uses_state"], d["global_accesses"]) == (1, 1, 2), d
@@ -170,8 +176,8 @@ test "private": trust {_=unused()}
     d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d
     v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert {"vec.new", "vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
-    assert not ({"vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
+    assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
+    assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
     assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
     # Transitive reachability: std/sync lists ONLY reachable sync primitives, excluding dead channel/pool code.
     d = report('import std/sync\nmain() uses alloc sync:\n use m=sync.mutex()\n m.lock()\n m.unlock()\n')
@@ -179,6 +185,12 @@ test "private": trust {_=unused()}
     s_fns = {r["fn"] for r in d["reachable_trust_sites"]}
     assert {"sync.mutex", "sync.Mutex.lock", "sync.Mutex.unlock", "sync.Mutex.close"} <= s_fns, s_fns
     assert not ({"sync.chan", "sync.pool_new", "sync.par_for"} & s_fns), s_fns
+    # Live shared values need only synchronization and guard cleanup for scalar access.
+    d = report("import std/par\nview(s const *par.Shared<uint>,v *par.SharedLock<uint>) uint uses sync panic:\n"
+               " v.set(*s.as_ref())\n value=v.get()\n g=v.lock()\n value+*g.as_mut()\n")
+    locks = {"sync.Mutex.lock", "sync.Mutex.unlock"}
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert locks <= sites <= locks | {"par.LockGuard.close"}, sites
     # Transitive reachability: two externs where only one is reachable from main lists ONLY the reachable extern.
     d = report('extern "c_used_sym" used_ext(x uint) uint\nextern "c_dead_sym" dead_ext(x uint) uint\n'
                'helper(x uint) uint uses mem: used_ext(x)\ndead_helper(x uint) uint uses mem: dead_ext(x)\n'

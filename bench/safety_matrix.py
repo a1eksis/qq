@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,9 @@ DEFAULT_SELFHOST = os.path.join(ROOT, "bin", "qq")
 
 TRAP_RE = re.compile(r"(?:qq trap\s+|QQ_TRAP\s+|trapped with code\s+)(0x[0-9a-fA-F]+|[0-9]+)")
 DIAG_RE = re.compile(r"\b(E\d{3})\b")
+_MAIN_DECL_RE = re.compile(r"^main\(", re.MULTILINE)
+_MAIN_RET_RE = re.compile(r"^main\([^)]*\)\s+(?!uses\b|[:{])", re.MULTILINE)
+_UNSAFE_BATCH_TOKENS = ("os.args", "args_len(", "arg(", "os.set_env", "os.chdir", "exit(", "os.exit")
 
 @dataclass
 class RunResult:
@@ -270,6 +274,152 @@ def fmt_expected(case: Case) -> str:
     return case.expected
 
 
+def _is_batchable_run(case: Case) -> bool:
+    if case.kind != "run" or case.expected != "pass":
+        return False
+    if case.extra_files or case.clear_qq_std or case.requires_extern:
+        return False
+    if any(tok in case.code for tok in _UNSAFE_BATCH_TOKENS):
+        return False
+    if len(_MAIN_DECL_RE.findall(case.code)) != 1 or _MAIN_RET_RE.search(case.code):
+        return False
+    m = _MAIN_DECL_RE.search(case.code)
+    if not m:
+        return False
+    line_end = case.code.find("\n", m.start())
+    sig_line = case.code[m.start():line_end if line_end != -1 else len(case.code)]
+    if "!" in sig_line:
+        return False
+    # Skip cases where `main()` implicitly propagates errors with `?` or `fail`.
+    body = case.code[m.start():]
+    lines = body.splitlines()
+    main_lines = [lines[0]]
+    for ln in lines[1:]:
+        if ln and not ln[0].isspace():
+            break
+        main_lines.append(ln)
+    main_text = "\n".join(main_lines)
+    if re.search(r"[\w)\]]\?(?!\?)", main_text) or "fail " in main_text:
+        return False
+    return True
+
+
+def _avail_cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 4
+
+
+def _is_batchable_check(case: Case) -> bool:
+    if case.kind != "check" or case.extra_files or case.clear_qq_std or case.check_flags or case.must_not_contain_re:
+        return False
+    # Parse/lex errors abort before semantic checking of sibling files, and deep nesting stress
+    # cases can trigger slow cross-module passes if paired with globals, so keep both solo.
+    if case.expected.startswith("err:E0") or case.name.startswith("depth_") or case.code.count("{") > 40:
+        return False
+    return case.expected == "pass" or case.expected.startswith("err:")
+
+
+def run_check_batch(
+    qq_bin: str,
+    tag: str,
+    batch_id: int,
+    cases: list[Case],
+    tmp_dir: str,
+    env: dict[str, str],
+    allow_xfail: bool,
+) -> dict[str, RunResult]:
+    bdir = os.path.join(tmp_dir, tag, f"_chkbatch_{batch_id}")
+    paths: list[tuple[Case, str]] = []
+    for idx, c in enumerate(cases):
+        sub = os.path.join(bdir, f"k{idx}")
+        os.makedirs(sub)
+        p = os.path.join(sub, f"{c.name}.qq")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(c.code)
+        paths.append((c, p))
+    cmd = [qq_bin, "check", "--json", *(p for _, p in paths)]
+    try:
+        cp = _run_cmd(cmd, env, timeout=10.0, cwd=ROOT)
+        data = json.loads(cp.stdout)
+    except (subprocess.TimeoutExpired, ValueError, TypeError):
+        return {c.name: run_case(qq_bin, tag, c, tmp_dir, env, allow_xfail) for c in cases}
+    if cp.returncode < 0 or not isinstance(data, dict):
+        return {c.name: run_case(qq_bin, tag, c, tmp_dir, env, allow_xfail) for c in cases}
+    by_file: dict[str, list[dict]] = {}
+    for item in data.get("errors", ()):
+        if isinstance(item, dict) and isinstance(item.get("file"), str):
+            by_file.setdefault(os.path.abspath(item["file"]), []).append(item)
+    out: dict[str, RunResult] = {}
+    for c, p in paths:
+        errs = by_file.get(os.path.abspath(p), [])
+        if c.expected == "pass":
+            if not errs and not c.must_not_contain_re:
+                out[c.name] = RunResult(True, "ok")
+                continue
+        else:
+            want = c.expected.split(":", 1)[1]
+            codes = sorted({e.get("code", "") for e in errs if e.get("code")})
+            extra = [x for x in codes if x != want and x not in c.allow_extra]
+            cnt = sum(1 for e in errs if e.get("code") == want)
+            blob = "\n".join(
+                f"error[{e.get('code', '')}]: {e.get('msg', '')}" for e in errs
+            )
+            sub_ok = all(s in blob for s in c.must_contain)
+            neg_ok = True if not c.must_not_contain_re else (re.search(c.must_not_contain_re, blob) is None)
+            if want in codes and not extra and cnt >= c.min_count and sub_ok and neg_ok:
+                out[c.name] = RunResult(True, want if c.min_count == 1 else f"{want}×{cnt}")
+                continue
+        # Per-case fallback preserves exact diagnostics, failure formatting, and xfail semantics.
+        out[c.name] = run_case(qq_bin, tag, c, tmp_dir, env, allow_xfail)
+    return out
+
+
+def run_batch(
+    qq_bin: str,
+    tag: str,
+    batch_id: int,
+    cases: list[Case],
+    tmp_dir: str,
+    env: dict[str, str],
+    allow_xfail: bool,
+) -> dict[str, RunResult]:
+    bdir = os.path.join(tmp_dir, tag, f"_batch_{batch_id}")
+    os.makedirs(bdir)
+    imports: list[str] = []
+    calls: list[str] = []
+    for idx, c in enumerate(cases):
+        mod = f"c{idx}"
+        rewritten = _MAIN_DECL_RE.sub("qq_smat_case(", c.code, count=1)
+        with open(os.path.join(bdir, f"{mod}.qq"), "w", encoding="utf-8") as fh:
+            fh.write(rewritten)
+        imports.append(f"import {mod}")
+        calls.append(f" {mod}.qq_smat_case()")
+    driver_src = (
+        "\n".join(imports)
+        + "\n\nmain() uses alloc io mem net panic state sync:\n"
+        + "\n".join(calls)
+        + "\n"
+    )
+    driver_path = os.path.join(bdir, "driver.qq")
+    with open(driver_path, "w", encoding="utf-8") as fh:
+        fh.write(driver_src)
+    driver_case = Case(
+        name=f"batch_{batch_id}",
+        category=cases[0].category,
+        kind="run",
+        expected="pass",
+        code=driver_src,
+        profiles=cases[0].profiles,
+    )
+    res = eval_run(qq_bin, driver_case, driver_path, bdir, env)
+    if res.ok:
+        return {c.name: RunResult(True, res.summary) for c in cases}
+    # Automatic per-case fallback preserves exact failure attribution and xfail semantics.
+    return {c.name: run_case(qq_bin, tag, c, tmp_dir, env, allow_xfail) for c in cases}
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="qq adversarial safety regression matrix")
     ap.add_argument("--mode", choices=("stage0", "selfhost", "both"), default="stage0")
@@ -280,7 +430,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                     help="Require E122-E135 (strict safety) to pass on selfhost")
     ap.add_argument("--category", choices=("spatial", "arith", "cap", "temporal"), default=None)
     ap.add_argument("-k", "--filter", action="append", help="Match any of these case name substrings (repeatable)")
-    ap.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4))
+    ap.add_argument("-j", "--jobs", type=int, default=min(8, _avail_cpus()))
+    ap.add_argument("--no-batch", action="store_true", help="Disable batching of passing runtime cases")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print failure details")
     args = ap.parse_args(argv)
     if args.jobs < 1:
@@ -327,18 +478,74 @@ def main(argv: list[str]) -> int:
 
     s0_res: dict[str, RunResult] = {}
     sh_res: dict[str, RunResult] = {}
+    batch_groups: dict[tuple, list[Case]] = {}
+    check_batchable: list[Case] = []
+    standalone: list[Case] = []
+    for c in cases:
+        if not args.no_batch and _is_batchable_run(c):
+            batch_groups.setdefault(c.profiles, []).append(c)
+        elif not args.no_batch and _is_batchable_check(c):
+            check_batchable.append(c)
+        else:
+            standalone.append(c)
+    chunks: list[list[Case]] = []
+    for grp in batch_groups.values():
+        if len(grp) < 2:
+            standalone.extend(grp)
+        else:
+            for i in range(0, len(grp), 32):
+                chunk = grp[i:i + 32]
+                if len(chunk) < 2:
+                    standalone.extend(chunk)
+                else:
+                    chunks.append(chunk)
+    chk_chunks: list[list[Case]] = []
+    if len(check_batchable) < 2:
+        standalone.extend(check_batchable)
+    else:
+        for i in range(0, len(check_batchable), 48):
+            chunk = check_batchable[i:i + 48]
+            if len(chunk) < 2:
+                standalone.extend(chunk)
+            else:
+                chk_chunks.append(chunk)
+
     with tempfile.TemporaryDirectory(prefix="qq_smat_") as tmp_dir:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = {}
-            for c in cases:
+            # Schedule heaviest native-compiling run batches first (LPT), then standalone runs,
+            # then check batches, then standalone checks.
+            for bid, chunk in enumerate(chunks):
+                if run_s0:
+                    s0_chunk = [paired_seed_case(c) if run_sh else c for c in chunk]
+                    futs[pool.submit(run_batch, stage0_bin, "s0", bid, s0_chunk, tmp_dir, env, False)] = ("s0", None)
+                if run_sh:
+                    futs[pool.submit(run_batch, selfhost_bin, "sh", bid, chunk, tmp_dir, env, not args.strict)] = ("sh", None)
+            standalone_runs = [c for c in standalone if c.kind == "run"]
+            standalone_chks = [c for c in standalone if c.kind != "run"]
+            for c in standalone_runs:
                 if run_s0:
                     seed = paired_seed_case(c) if run_sh else c
                     futs[pool.submit(run_case, stage0_bin, "s0", seed, tmp_dir, env, False)] = ("s0", c.name)
                 if run_sh:
                     futs[pool.submit(run_case, selfhost_bin, "sh", c, tmp_dir, env, not args.strict)] = ("sh", c.name)
+            for bid, chunk in enumerate(chk_chunks):
+                if run_s0:
+                    futs[pool.submit(run_check_batch, stage0_bin, "s0", bid, chunk, tmp_dir, env, False)] = ("s0", None)
+                if run_sh:
+                    futs[pool.submit(run_check_batch, selfhost_bin, "sh", bid, chunk, tmp_dir, env, not args.strict)] = ("sh", None)
+            for c in standalone_chks:
+                if run_s0:
+                    futs[pool.submit(run_case, stage0_bin, "s0", c, tmp_dir, env, False)] = ("s0", c.name)
+                if run_sh:
+                    futs[pool.submit(run_case, selfhost_bin, "sh", c, tmp_dir, env, not args.strict)] = ("sh", c.name)
             for fut in as_completed(futs):
                 tag, name = futs[fut]
-                (s0_res if tag == "s0" else sh_res)[name] = fut.result()
+                target = s0_res if tag == "s0" else sh_res
+                if name is None:
+                    target.update(fut.result())
+                else:
+                    target[name] = fut.result()
 
     elapsed = time.monotonic() - t0
     print("| Case | Category | Expected | Stage 0 | Selfhost | Status |")

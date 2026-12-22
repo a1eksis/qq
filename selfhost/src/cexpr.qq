@@ -59,9 +59,13 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   if is_if: _=ccall.check_iface_box(fc, ex.b, it, ty, ex.file, ex.line, ex.col)
   elif safety_chk.cast_needs_mem(fc, ex.b, it, ty): fc.eff |= EFF_MEM
  elif k == EK_ADDROF:
-  it = check_expr_m(fc, ex.a, NO, MODE_WRITE); ic = safety_util.is_const_lval(fc, ex.a)
+  it = check_expr_m(fc, ex.a, NO, MODE_WRITE)
+  flags=safety_util.place_flags(fc,ex.a); ic=(flags&safety_util.PLACE_CONST)!=0
   if !ic: safety_chk.check_std_field_write(fc, ex.a)
-  if safety_chk.is_packed_unaligned_field(fc.sm, ex.a): fc.eff |= EFF_MEM
+  fc.sm.einfo[id].mem_ops&=~MEM_UNALIGNED
+  if (flags&safety_util.PLACE_PACKED)!=0 && it!=NO && it!=T_ERR && fc.sm.ty_align(it)>1:
+   fc.sm.einfo[id].mem_ops|=MEM_UNALIGNED
+   fc.eff|=EFF_MEM
   ty = if infer.contains_void(fc.sm,it): infer.value_error(fc,id) else: fc.sm.mk_ptr(ic,it)
  elif k == EK_DEREF:
   it = check_expr(fc, ex.a, NO)

@@ -104,15 +104,17 @@ Locked<T>.swap(v T) T uses sync { mu.lock(); old=_exchange(&val,v); mu.unlock();
 /// Drop the protected value and release the mutex resources.
 Locked<T>.close() uses alloc sync { trust { mh=atomic_xchg(&mu.h,0); if mh==0: return; mutex_free(mh) }; if T.has_close: drop_val(&val) }
 
-struct ArcBox<T>: rc sync.Atomic, val mem.Uninit<T>
+// Both payloads stay initialized until the last handle takes them.
+// Uninit<T> has the same layout as T and suppresses automatic cleanup.
+struct ArcBox<T>: rc sync.Atomic, val T
 /// Atomic reference-counted handle (`Arc<T>`).
 struct Shared<T>: p *ArcBox<T>
 /// Share a value for read-only access. Clone the handle and read with `as_ref()`.
-shared<T>(v T) Shared<T> uses alloc sync: trust { b=alloc(ArcBox<T>.size) as *ArcBox<T>; b.rc=sync.atomic(1); b.val.write(v); Shared<T>{p=b} }
+shared<T>(v T) Shared<T> uses alloc sync: trust { b=alloc(ArcBox<T>.size) as *ArcBox<T>; b.rc=sync.atomic(1); b.val=v; Shared<T>{p=b} }
 /// Add a reference to the same value. Cloning a closed handle panics.
 Shared<T>.clone() Shared<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); Shared<T>{=p} }
 /// Borrow the value read-only while this handle is live. A closed handle panics.
-Shared<T>.as_ref() const *T uses panic { assert((p as uint)!=0); trust { p.val.as_const_ptr() } }
+Shared<T>.as_ref() const *T uses panic { assert((p as uint)!=0); &p.val }
 /// Read a copy of the value. Use `as_ref()` to borrow an owning value.
 Shared<T>.get() T uses panic: *as_ref()
 /// Read the current number of handles, or zero if this handle is closed.
@@ -122,28 +124,29 @@ Shared<T>.take_last() ?T uses alloc sync:
  trust:
   if (p as uint)==0: return none
   bp=p; p=0 as *ArcBox<T>
-  if bp.rc.sub(1)==1 { out=bp.val.take(); free(bp); return out }
+  if bp.rc.sub(1)==1 { out=(bp as *ArcBox<mem.Uninit<T>>).val.take(); free(bp); return out }
  none
 /// Release this handle. The last handle drops the shared value.
 Shared<T>.close() uses alloc sync { if _last=take_last() {} }
 
-struct ArcLockBox<T>: rc sync.Atomic, mu sync.Mutex, val mem.Uninit<T>
+struct ArcLockBox<T>: rc sync.Atomic, mu sync.Mutex, val T
 /// Fused `Arc<Mutex<T>>` in one allocation.
 struct SharedLock<T>: p *ArcLockBox<T>
 /// Share a value for mutation under a lock. Keep the guard alive while using `as_mut()`.
-shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val.write(v); SharedLock<T>{p=b} }
+shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val=v; SharedLock<T>{p=b} }
 /// Add a handle to the same value and mutex. Cloning a closed handle panics.
 SharedLock<T>.clone() SharedLock<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); SharedLock<T>{=p} }
 /// Lock the shared value until the returned guard closes. A closed handle panics.
-SharedLock<T>.lock() LockGuard<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); trust { LockGuard<T>{mu=&p.mu ptr=p.val.as_ptr()} } }
+SharedLock<T>.lock() LockGuard<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); LockGuard<T>{mu=&p.mu ptr=&p.val} }
 /// Read a copy under the shared lock. For owning values, use `as_mut()` on a named guard.
 SharedLock<T>.get() T uses sync panic:
  assert((p as uint)!=0)
- use g=p.mu.guard()
- slot=trust { p.val.as_const_ptr() }
- *slot
+ p.mu.lock(); out=p.val; p.mu.unlock(); out
 /// Replace the shared value under the lock and drop the old value after unlocking.
-SharedLock<T>.set(v T) uses sync panic { assert((p as uint)!=0); if T.has_close { p.mu.lock(); old=trust { p.val.take() }; p.val.write(v); p.mu.unlock() } else { p.mu.lock(); p.val.write(v); p.mu.unlock() } }
+SharedLock<T>.set(v T) uses sync panic:
+ assert((p as uint)!=0); p.mu.lock()
+ if T.has_close { old=_exchange(&p.val,v); p.mu.unlock() }
+ else { p.val=v; p.mu.unlock() }
 /// Read the current number of handles, or zero if this handle is closed.
 SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 /// Release this handle and take the value if it was the last reference, else none.
@@ -151,7 +154,7 @@ SharedLock<T>.take_last() ?T uses alloc sync:
  trust:
   if (p as uint)==0: return none
   bp=p; p=0 as *ArcLockBox<T>
-  if bp.rc.sub(1)==1 { out=bp.val.take(); bp.mu.close(); free(bp); return out }
+  if bp.rc.sub(1)==1 { out=(bp as *ArcLockBox<mem.Uninit<T>>).val.take(); bp.mu.close(); free(bp); return out }
  none
 /// Release this handle. The last handle frees the mutex and drops the value.
 SharedLock<T>.close() uses alloc sync { if _last=take_last() {} }

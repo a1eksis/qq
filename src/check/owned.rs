@@ -1,7 +1,7 @@
 //! Owned closures use an ordinary inline record and a private receiver method.
 use super::call::CallSite;
 use super::collect::Checker;
-use super::fx::{BindingKind, FnCtx, FxMap, FxSet, ImplicitField, NO_TY};
+use super::fx::{BindingKind, FnCtx, FxMap, FxSet, NO_TY};
 use super::*;
 
 const INVOKE: &str = "__invoke$";
@@ -69,10 +69,8 @@ impl Checker<'_> {
         changed
     }
 
-    pub(super) fn immutable_capture(&self, ctx: &FnCtx, name: &str) -> bool {
-        !self.owned.immutable.is_empty()
-            && matches!(self.lookup_implicit_field(ctx, name), Some(ImplicitField::SelfField(s, i))
-                if self.owned.immutable.contains(&(s, i)))
+    pub(super) fn immutable_capture(&self, sid: StructId, field: usize) -> bool {
+        self.owned.immutable.contains(&(sid, field))
     }
 
     pub(super) fn check_owned_lambda(&mut self, arena: &Arena, ctx: &FnCtx, id: ExprId,

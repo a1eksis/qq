@@ -160,6 +160,9 @@ encode_frame(fin bool, opcode byte, payload []byte, masked bool, mask byte[4], o
 _valid_opcode(op byte) bool:
  op <= 2 || (op >= 8 && op <= 10)
 
+_valid_close_code(code uint) bool:
+ (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+
 /// Decodes one RFC 6455 frame from `data`, returning `(frame, bytes_consumed)`.
 /// Rejects RSV bits, reserved opcodes, non-minimal/MSB lengths, bad control frames, and `> max_len`.
 decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses alloc:
@@ -205,13 +208,15 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
  if opcode == OP_CLOSE && plen >= 2:
   if fr.payload.len < 2: fail badctrl
   code = bytes.read_u16_be(fr.payload[..], 0)
-  if !((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)): fail badctrl
+  if !_valid_close_code(code): fail badctrl
   ps = fr.payload.as_str()
   if ps.len > 2 && !str.is_utf8(ps[2..]): fail badctrl
  (fr, pos + plen)
 
-/// Encodes an RFC 6455 §5.5.1 Close frame (2-byte BE status code + optional reason, capped at 123B without splitting UTF-8).
+/// Encodes an RFC 6455 §5.5.1 Close frame with a valid status code and UTF-8 reason, capped at 123B without splitting UTF-8.
+/// Appends nothing if the status code is invalid or `reason` is not valid UTF-8.
 build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses alloc:
+ if !_valid_close_code(code as uint) || !str.is_utf8(reason): return
  rlen = if reason.len > 123: 123 else: reason.len
  if rlen < reason.len:
   while rlen > 0 && rlen < reason.len && (reason[rlen] & 0xc0) == 0x80: rlen--
@@ -333,3 +338,17 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  inj = str.buf_new(); client_handshake_req("a.com\r\nX: 1", "/ws", key, &inj); assert(inj.len == 0)
  u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)
  fu, _ = decode_frame(ub[..])?; assert(fu.payload.len == 124 && str.is_utf8(fu.payload.as_str()[2..]))
+
+test "ws close status registry roundtrip":
+ z byte[4] = [0, 0, 0, 0]
+ for status in [1012, 1013, 1014]:
+  cw = str.buf_new(); build_close(status as half, "registered", false, z, &cw)
+  fcw, _ = decode_frame(cw[..])?
+  assert(bytes.read_u16_be(fcw.payload[..], 0) == status)
+
+test "ws close builder rejects invalid status and UTF-8":
+ z byte[4] = [0, 0, 0, 0]
+ for status in [1004, 1005, 1006, 1015, 2000, 5000]:
+  invalid = str.buf_new(); build_close(status as half, "", false, z, &invalid); assert(invalid.len == 0)
+ bad_reason byte[2] = [0xc3, 0x28]
+ invalid = str.buf_new(); build_close(1000, bad_reason[..] as str, false, z, &invalid); assert(invalid.len == 0)

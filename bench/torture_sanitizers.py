@@ -5,7 +5,7 @@ Compiles and executes `qq` programs emitted via BOTH Selfhost (`./bin/qq`) and
 Stage 0 (`./target/release/qqc`) C11 backends under strict AddressSanitizer and
 UndefinedBehaviorSanitizer:
 
-  clang -std=c11 -O1 -gline-tables-only -fno-omit-frame-pointer -fno-strict-aliasing \
+  clang -std=c11 -O0 -gline-tables-only -fno-omit-frame-pointer -fno-strict-aliasing \
         -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all \
         <src.c> -lm -lpthread -o <bin>
 
@@ -56,7 +56,7 @@ CLANG_BIN = shutil.which("clang") or "/usr/bin/clang"
 
 CLANG_SAN_FLAGS = [
     "-std=c11",
-    "-O1",
+    "-O0",
     "-gline-tables-only",
     "-fno-omit-frame-pointer",
     "-fno-strict-aliasing",
@@ -64,6 +64,20 @@ CLANG_SAN_FLAGS = [
     "-fsanitize=address,undefined",
     "-fno-sanitize-recover=all",
 ]
+
+# Compute-heavy examples whose inner benchmark loops run much faster at -O1 under ASan.
+O1_COMPUTE_EXAMPLES = {"examples/serde_demo.qq"}
+
+
+def _avail_cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def _clang_san_flags(opt: str = "0") -> List[str]:
+    return [f"-O{opt}" if f == "-O0" else f for f in CLANG_SAN_FLAGS]
 
 ASAN_OPTIONS = (
     "detect_stack_use_after_return=1:"
@@ -123,7 +137,8 @@ ALL_SUITES = ("stdlib", "examples", "tests", "oracle")
 # Cluster stdlib groups by shared heavy imports (tls13/ed25519/aead/pq, gzip/png,
 # json/html/toml/regex) so clang compiles each stdlib cluster once instead of across buckets.
 STDLIB_BATCH_BUCKETS = (
-    {"crypto_tls", "crypto_encodings_w2", "http_net"},
+    {"crypto_tls", "crypto_encodings_w2"},
+    {"http_net"},
     {"core_data_gfx_ui", "png_gzip_tar"},
     {"parsers", "serde_containers", "text_formats_w2"},
     {"wave3", "kv", "fs_path_time"},
@@ -323,7 +338,7 @@ def _save_repro(
     return qq_dst, c_dst
 
 
-def _create_clang_wrapper(bin_dir: Path, strict_warnings: bool) -> Path:
+def _create_clang_wrapper(bin_dir: Path, strict_warnings: bool, opt: str = "0") -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     wrapper = bin_dir / "clang"
     script = f"""#!/usr/bin/env python3
@@ -339,7 +354,7 @@ for a in raw:
         continue
     filtered.append(a)
 san = [
-    "-O1",
+    "-O{opt}",
     "-gline-tables-only",
     "-fno-omit-frame-pointer",
     "-fno-strict-aliasing",
@@ -372,6 +387,7 @@ def _emit_compile_run_c11(
     check_output_fn,
     run_args: Sequence[str] = (),
     run_lock: Optional[threading.Lock] = None,
+    opt: str = "0",
 ) -> RunResult:
     t0 = time.monotonic()
     env = _base_env()
@@ -403,7 +419,7 @@ def _emit_compile_run_c11(
         )
 
     # 2. Compile emitted C11 with strict ASan + UBSan flags
-    clang_cmd = [CLANG_BIN, *CLANG_SAN_FLAGS]
+    clang_cmd = [CLANG_BIN, *_clang_san_flags(opt)]
     if strict_warnings:
         clang_cmd.append("-Werror")
     clang_cmd.extend([str(c_path), "-lm", "-lpthread", "-o", str(bin_path)])
@@ -807,6 +823,8 @@ def _can_batch_example_main(rel: str, text: str) -> bool:
     # Keep multi-module sibling examples (e.g. examples/multi/main.qq) in their original directory.
     if rel.count("/") != 1 or not rel.startswith("examples/"):
         return False
+    if rel in O1_COMPUTE_EXAMPLES:
+        return False
     if _uses_fixed_tmp(ROOT / rel):
         return False
     if any(tok in text for tok in _EX_UNSAFE_COMBINE_TOKENS):
@@ -843,6 +861,8 @@ def _build_examples_tasks(
         return file_locks.get(rel)
 
     def weight_for(rel: str, is_tests: bool) -> float:
+        if not is_tests and rel in O1_COMPUTE_EXAMPLES:
+            return 250_000.0
         try:
             sz = float((ROOT / rel).stat().st_size)
         except OSError:
@@ -873,6 +893,7 @@ def _build_examples_tasks(
             cwd=str(ROOT),
             check_output_fn=_check_zero_exit,
             run_lock=lock_for(rel),
+            opt="1" if rel in O1_COMPUTE_EXAMPLES else "0",
         )
 
     def _run_tests_single(rel: str, cname: str, cbin: Path) -> RunResult:
@@ -1311,7 +1332,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "-j",
         "--jobs",
         type=int,
-        default=min(os.cpu_count() or 1, 8),
+        default=min(_avail_cpus(), 8),
         help="Parallel worker count (default: min(cpu_count, 8))",
     )
     ap.add_argument("--timeout", type=float, default=30.0, help="Per-run timeout in seconds (default: 30)")

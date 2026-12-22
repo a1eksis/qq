@@ -3,8 +3,8 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 // --- 1. 4B/8B consecutive LE/BE `BO_OR` byte-load fusion ---
-/// Fuses 4- or 8-byte consecutive LE/BE `BO_OR` byte-load trees into a single `mov eax/rax, [...]` (+ `bswap`).
-try_or_load(g *XGen, lhs, rhs, cty uint) bool uses alloc mem:
+/// Fuses 4- or 8-byte consecutive LE/BE `BO_OR` byte-load trees into a single `mov rd, [...]` (+ `bswap`).
+try_or_load_to(g *XGen, lhs, rhs, cty, rd uint) bool uses alloc mem:
  m = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked)
  if m.width == 0: return false
  l0 = m.first; min_d = l0.delta; nl = m.width
@@ -24,10 +24,12 @@ try_or_load(g *XGen, lhs, rhs, cty uint) bool uses alloc mem:
  if l0.ilid != NO:
   ir = if l0.ilid < g.loc_reg.len: g.loc_reg[l0.ilid] else: 0
   if ir == 0 { ld64_fp(g, R10, g.loc_off[l0.ilid]); ir = R10 }
-  g.a.load_idx(RAX, br, ir, 0, min_d as int, nl)
- else: g.a.load(RAX, br, min_d as int, nl)
- if m.big { if nl == 4: g.a.bswap32(RAX) else: g.a.bswap64(RAX) }
+  g.a.load_idx(rd, br, ir, 0, min_d as int, nl)
+ else: g.a.load(rd, br, min_d as int, nl)
+ if m.big { if nl == 4: g.a.bswap32(rd) else: g.a.bswap64(rd) }
  true
+
+try_or_load(g *XGen, lhs, rhs, cty uint) bool uses alloc mem: try_or_load_to(g, lhs, rhs, cty, RAX)
 
 // --- 2. Branchless `cmovcc` if-conversion for pure scalar `if c: a else: b` ---
 _is_pure_loc(sm *Sema, eid uint) bool:

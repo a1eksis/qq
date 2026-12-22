@@ -54,6 +54,7 @@ _fresh_constructor(sm *Sema, id uint, inputs uint=NO) bool:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
   return _plain(sm, value) || owned.is_closure(sm,value) || (safety_field.scalar_storage(sm, ty) && (_buf_result(sm, ci.r1, ty) || safety_field.fresh_storage(sm, ci.r1, ty)))
+ if ex.kind == EK_NONE: return true
  if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
@@ -211,6 +212,68 @@ pkg check_index_arg(sc *SCtx,base,idx uint,st *State) bool uses alloc mem io:
  esc=safety_expr.safety_expr(sc,idx,st,DEST_READ)
  sc.cleanups.len=cm; sc.idx_own.len=m; esc
 
+_peel_src(sm *Sema, id uint) uint:
+ while true:
+  ex = sm.ctx.exprs[id]
+  if ex.kind == EK_TRY: id = ex.a
+  elif ex.kind == EK_CAST && sm.einfo[id].ty == sm.einfo[ex.b].ty: id = ex.b
+  else: return id
+ id
+
+_temp_place_root(sc *SCtx, id uint, follow_vec bool) uint:
+ sm = sc.sm; cur = id
+ while true:
+  cur = _peel_src(sm, cur)
+  if sc.sum.is_owning_expr(sm, cur) && computed_owner(sm, cur): return cur
+  ex = sm.ctx.exprs[cur]
+  if ex.kind == EK_FIELD && sm.einfo[ex.a].ty != NO && sm.tys[sm.einfo[ex.a].ty].kind == K_STRUCT: cur = ex.a
+  elif ex.kind == EK_INDEX && sm.einfo[ex.a].ty != NO && (sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY || (follow_vec && sm.vec_buf_elem(sm.einfo[ex.a].ty) != NO)): cur = ex.a
+  else: return NO
+ NO
+
+_temp_planned(sc *SCtx, owner uint) bool:
+ sc.dl.pend_seen.has(owner) || (sc.sm.ctx.exprs[owner].kind == EK_FSTR && sc.sm.einfo[owner].r3 != 0)
+
+_is_branch_expr(k uint) bool: k in EK_IF,EK_MATCH,EK_CATCH,EK_COALESCE,EK_TRUST
+
+pkg check_addrof_temp(sc *SCtx, id, inner uint) uses alloc mem io:
+ if sc.in_trust || sc.dl.allowed_addr == id: return
+ owner = _temp_place_root(sc, inner, false)
+ if owner != NO && !_temp_planned(sc, owner):
+  ex = sc.sm.ctx.exprs[id]
+  emit_e123(sc, id, ex.file, ex.line, ex.col, "cannot take address of a temporary owner (bind it first)")
+
+pkg check_close_temp(sc *SCtx, cid, target uint) uses alloc mem io:
+ if sc.in_trust: return
+ sm = sc.sm; inner = if sm.ctx.exprs[target].kind == EK_ADDROF: sm.ctx.exprs[target].a else: target
+ src = _peel_src(sm, inner)
+ if !_is_branch_expr(sm.ctx.exprs[src].kind) && sc.sum.is_owning_expr(sm, src) && _fresh_base(sc, src, safety_field.scalar_storage(sm, sm.einfo[src].ty)): return
+ if _temp_place_root(sc, inner, true) != NO:
+  ex = sm.ctx.exprs[cid]
+  emit_e123(sc, cid, ex.file, ex.line, ex.col, "cannot close a temporary owner (bind it first)")
+
+pkg check_receiver_temp(sc *SCtx, fid, recv, call uint) uses alloc mem io:
+ if sc.in_trust: return
+ if sc.sum.mut_self[fid] == 0 && !sc.sum.closes_slot(fid, 0) && !sc.sum.stores.has(fid): return
+ owner = _temp_place_root(sc, recv, true)
+ if owner != NO && !_temp_planned(sc, owner):
+  ex = sc.sm.ctx.exprs[call]
+  emit_e123(sc, call, ex.file, ex.line, ex.col, "bind the temporary receiver before calling a mutating method")
+
+pkg check_with_temp(sc *SCtx, target uint) uses alloc mem io:
+ if sc.in_trust: return
+ if _temp_place_root(sc, target, true) != NO:
+  ex = sc.sm.ctx.exprs[target]
+  emit_e123(sc, target, ex.file, ex.line, ex.col, "cannot use 'with' on a temporary owner (bind it first)")
+
+pkg allow_close_addr(sc *SCtx, rk, fid, pi, arg, ed, ai, eival uint) uint uses alloc:
+ sm = sc.sm
+ if sm.ctx.exprs[arg].kind != EK_ADDROF || !(rk in RK_FN, RK_METHOD): return NO
+ for j in ai+1..eival: if fstr.expr_may_exit(sm.ctx, sm.ctx.cargs[ed + j].val): return NO
+ place = sm.ctx.exprs[arg].a; src = _peel_src(sm, place)
+ if _is_branch_expr(sm.ctx.exprs[src].kind) || !sc.sum.must_closes_slot(fid, pi + 1) || !sc.sum.is_owning_expr(sm, place): return NO
+ if _fresh_base(sc, place, safety_field.scalar_storage(sm, sm.einfo[place].ty)): arg else: NO
+
 pkg receiver_dest(sc *SCtx,id uint) byte:
  if sc.sum.is_owning_expr(sc.sm,id) && sc.dl.pend_seen.has(id): DEST_MOVE else: DEST_READ
 
@@ -349,13 +412,15 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
  if k==EK_FIELD:
   if sm.einfo[place].rk!=RK_FIELD || !_plain(sm,ty): return
   base=sm.ctx.exprs[place].a
- elif !(k in EK_STRUCT,EK_CALL,EK_TRY) || ty==NO || sm.tys[ty].kind!=K_STRUCT: return
+ elif !(k in EK_STRUCT,EK_CALL,EK_TRY,EK_FSTR) || ty==NO || sm.tys[ty].kind!=K_STRUCT: return
  if !sc.sum.is_owning_expr(sm,base) || !_fresh_base(sc,base,safety_field.scalar_storage(sm,sm.einfo[base].ty)): return
  f=sm.fns[fid]
  if f.calls_extern || f.par_n>=64 || pi>=f.par_n || !fstr.independent_result(sm,f.ret,f.fallible): return
  pt=sm.fparams[f.par_s+pi].ty
  if pt==NO || !sm.is_const_ptr(pt): return
- for i..f.par_n: if i!=pi && !_plain(sm,sm.fparams[f.par_s+i].ty): return
+ for i..f.par_n:
+  ot = sm.fparams[f.par_s+i].ty
+  if i!=pi && !_plain(sm,ot) && !(ot!=NO && sm.is_const_ptr(ot)): return
  if !sc.sum.closes_slot(fid,pi+1) && !fstr.may_keep_view(sc,fid,pi+1): note_temp(sc,base,sc.in_trust,false)
 
 // A view may borrow a temporary until its synchronous call or byte comparison finishes.

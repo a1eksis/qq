@@ -352,11 +352,16 @@ try_lea_bin(g *XGen, op, lhs, rhs, cty, dst uint) bool uses alloc:
   if rc.ok && fits_i32(0 - rc.v) && _emit_add_disp(g, lhs, dst, (0 - rc.v) as int): return true
  false
 
-/// Emits simple 3-address binary expr directly into pinned register `rd` (`x = a + imm`, `x = a + b`, `x = a * C`).
+/// Emits simple 3-address binary expr directly into pinned register `rd` (`x = a + imm`, `x = a + b`, `x = a * C`, rotates, shifts, ALU).
 try_emit_bin_to_reg(g *XGen, eid, tt, rd uint) bool uses alloc:
  sm = g.sm; ex = sm.ctx.exprs[eid]; t = sm.tys[tt]
- if ex.kind != EK_BINARY || sm.einfo[eid].ty != tt || t.kind != K_INT || t.a != 64: return false
+ if ex.kind != EK_BINARY || sm.einfo[eid].ty != tt || t.kind != K_INT: return false
  if drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return false
+ ve, rk, is32 = bk_util.match_rot(sm, ex.a, ex.b, ex.c, tt)
+ if ve != NO:
+  vr = pinned_read(g, ve)
+  if vr != 0 { if vr != rd: g.a.mov_rr(rd, vr); if is32: g.a.ror32_i(rd, rk) else: g.a.ror_i(rd, rk); return true }
+ if t.a != 64: return false
  if try_lea_bin(g, ex.a, ex.b, ex.c, tt, rd): return true
  if ex.a == BO_ADD || ex.a == BO_SUB:
   rc = const_u64(sm, ex.c); lr = pinned_read(g, ex.b)
@@ -364,6 +369,25 @@ try_emit_bin_to_reg(g *XGen, eid, tt, rd uint) bool uses alloc:
    dv = if ex.a == BO_ADD: rc.v else: 0 - rc.v
    if fits_i32(dv) { if dv == 0: g.a.mov_rr(rd, lr) else: g.a.lea(rd, lr, dv as int); return true }
   if ex.a == BO_ADD { lc = const_u64(sm, ex.b); rr = pinned_read(g, ex.c); if lc.ok && rr != 0 && fits_i32(lc.v) { if lc.v == 0: g.a.mov_rr(rd, rr) else: g.a.lea(rd, rr, lc.v as int); return true } }
+ if ex.a == BO_SHL || ex.a == BO_SHR:
+  rc = const_u64(sm, ex.c); lr = pinned_read(g, ex.b)
+  if rc.ok && lr != 0 { if lr != rd: g.a.mov_rr(rd, lr); if ex.a == BO_SHL: g.a.shl_i(rd, rc.v) elif t.flag: g.a.sar_i(rd, rc.v) else: g.a.shr_i(rd, rc.v); return true }
+ if ex.a == BO_SUB || ex.a == BO_AND || ex.a == BO_OR || ex.a == BO_XOR:
+  lr = pinned_read(g, ex.b); rr = pinned_read(g, ex.c)
+  if lr != 0 && rr != 0:
+   if lr == rd { if ex.a == BO_SUB: g.a.sub(rd, rr) elif ex.a == BO_AND: g.a.and_(rd, rr) elif ex.a == BO_OR: g.a.or_(rd, rr) else: g.a.xor_(rd, rr); return true }
+   if rr == rd && ex.a != BO_SUB { if ex.a == BO_AND: g.a.and_(rd, lr) elif ex.a == BO_OR: g.a.or_(rd, lr) else: g.a.xor_(rd, lr); return true }
+   if lr != rd && rr != rd { g.a.mov_rr(rd, lr); if ex.a == BO_SUB: g.a.sub(rd, rr) elif ex.a == BO_AND: g.a.and_(rd, rr) elif ex.a == BO_OR: g.a.or_(rd, rr) else: g.a.xor_(rd, rr); return true }
+  rc = const_u64(sm, ex.c)
+  if rc.ok && lr != 0 && (ex.a == BO_AND || ex.a == BO_OR || ex.a == BO_XOR):
+   if ex.a == BO_AND && rc.v == 0 { g.a.mov_ri64(rd, 0); return true }
+   if ex.a == BO_AND && rc.v == 0xff { g.a.movzx8(rd, lr); return true }
+   if ex.a == BO_AND && rc.v == 0xffff { g.a.movzx16(rd, lr); return true }
+   if ex.a == BO_AND && rc.v == 0xffffffff { g.a.mov_rr32(rd, lr); return true }
+   if fits_i32(rc.v) { if lr != rd: g.a.mov_rr(rd, lr); if rc.v != 0 { if ex.a == BO_AND: g.a.and_i(rd, rc.v as int) elif ex.a == BO_OR: g.a.or_i(rd, rc.v as int) else: g.a.xor_i(rd, rc.v as int) }; return true }
+   hr = x64_opt2.find_hc(g, rc.v)
+   if hr != 0 { if lr != rd: g.a.mov_rr(rd, lr); if ex.a == BO_AND: g.a.and_(rd, hr) elif ex.a == BO_OR: g.a.or_(rd, hr) else: g.a.xor_(rd, hr); return true }
+   if lr != rd { g.a.mov_ri64(rd, rc.v); if ex.a == BO_AND: g.a.and_(rd, lr) elif ex.a == BO_OR: g.a.or_(rd, lr) else: g.a.xor_(rd, lr); return true }
  if ex.a == BO_MUL:
   rc = const_u64(sm, ex.c); lr = pinned_read(g, ex.b)
   if rc.ok && lr != 0 && (rc.v == 0 || rc.v == 1 || rc.v == 2 || rc.v == 3 || rc.v == 5 || rc.v == 9 || (rc.v & (rc.v - 1)) == 0 || fits_i32(rc.v)):
@@ -372,6 +396,79 @@ try_emit_bin_to_reg(g *XGen, eid, tt, rd uint) bool uses alloc:
    else: g.a.imul_i(rd, lr, rc.v as int)
    return true
  false
+
+_match_or_load_fn(sm *Sema, f FnInfo) (uint, bool):
+ if f.body_n != 1 || f.par_n != 2 || f.nlocals != 2 || f.recv != NO || f.fallible || f.req_n != 0 || f.ens_n != 0: return (0, false)
+ if sm.tys[sm.fparams[f.par_s].ty].kind != K_PTR || sm.fparams[f.par_s + 1].ty != T_U64: return (0, false)
+ st = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; if st.kind == SK_TRUST && st.b == 1: st = sm.ctx.stmts[sm.ctx.ids[st.a]]
+ be = if st.kind == SK_EXPR: st.a elif st.kind == SK_RETURN && st.a != NO: st.a else: NO
+ if be == NO: return (0, false)
+ bx = sm.ctx.exprs[be]
+ if bx.kind == EK_TRUST && bx.b == 1 { s2 = sm.ctx.stmts[sm.ctx.ids[bx.a]]; be = if s2.kind == SK_EXPR: s2.a elif s2.kind == SK_RETURN && s2.a != NO: s2.a else: NO; if be == NO: return (0, false); bx = sm.ctx.exprs[be] }
+ if bx.kind != EK_BINARY || bx.a != BO_OR: return (0, false)
+ elid = vec.new<bool>()
+ bl = bk_util.or_load(sm, bx.b, bx.c, f.ret, &elid, true); elid.close()
+ if bl.width == 0 || bl.first.brk != RK_LOCAL || bl.first.br1 != 0 || bl.first.ilid != 1 || bl.first.delta != 0: return (0, false)
+ (bl.width, bl.big)
+
+_match_or_load_call(sm *Sema, eid uint) (uint, uint, uint, uint, bool):
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind != EK_CALL || ex.ival != 2 || ei.fallible || ei.rk == RK_PUSH_FSTR || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0 || fstr.has_view(sm, ex): return (0, 0, 0, 0, false)
+ ci = sm.einfo[ex.a]; if ci.rk != RK_FN || drop_plan.fn_has_drops(sm, ci.r1): return (0, 0, 0, 0, false)
+ f = sm.fns[ci.r1]; w, big = _match_or_load_fn(sm, f)
+ if w == 0: return (0, 0, 0, 0, false)
+ (sm.call_arg(eid, 0), sm.call_arg(eid, 1), w, f.ret, big)
+
+/// Inlines `u32_le`/`u64_le` leaf calls directly into `mov rd, [base + idx + disp]` with zero temp-reg/stack spills.
+try_inline_or_load_call(g *XGen, f FnInfo, ex Expr, ei ExprInfo, rd uint) bool uses alloc mem:
+ if ex.ival != 2 || ei.ord_s != 0: return false
+ w, big = _match_or_load_fn(g.sm, f)
+ if w == 0: return false
+ a0 = g.sm.ctx.cargs[ex.d].val; a1 = g.sm.ctx.cargs[ex.d + 1].val
+ if drop_plan.has_temp(g.sm, a0) || drop_plan.has_temp(g.sm, a1) || drop_plan.expr_acts(g.sm, a0).1 != 0 || drop_plan.expr_acts(g.sm, a1).1 != 0: return false
+ _emit_or_load_call_to(g, a0, a1, w, big, rd, R11, R10)
+
+_emit_or_load_call_to(g *XGen, ptr_e, off_e, w uint, big bool, rd, tbase, tidx uint) bool uses alloc:
+ sm = g.sm; bp = pinned_read(g, ptr_e)
+ if bp == 0 && !can_simple(sm, ptr_e, sm.einfo[ptr_e].ty): return false
+ oc = const_u64(sm, off_e); ir = pinned_read(g, off_e); oe = sm.ctx.exprs[off_e]
+ mode = 0; dv = 0 as int
+ if oc.ok && fits_i32(oc.v) { mode = 1; dv = oc.v as int }
+ elif ir != 0 { mode = 2 }
+ elif oe.kind == EK_BINARY && (oe.a == BO_ADD || oe.a == BO_SUB) && sm.ty_size(sm.einfo[off_e].ty) == 8:
+  ar = pinned_read(g, oe.b); c2 = const_u64(sm, oe.c)
+  if ar != 0 && c2.ok && fits_i32(c2.v) { cv = if oe.a == BO_SUB: 0 - c2.v else: c2.v; if fits_i32(cv) { mode = 3; ir = ar; dv = cv as int } }
+ if mode == 0 && can_simple(sm, off_e, T_U64) && bp != R10: mode = 4
+ if mode == 0: return false
+ if bp == 0 { _= try_emit_simple(g, ptr_e, tbase); bp = tbase }
+ if mode == 1: g.a.load(rd, bp, dv, w)
+ elif mode == 2: g.a.load_idx(rd, bp, ir, 0, 0, w)
+ elif mode == 3: g.a.load_idx(rd, bp, ir, 0, dv, w)
+ else { _= try_emit_simple(g, off_e, tidx); g.a.load_idx(rd, bp, tidx, 0, 0, w) }
+ if big { if w == 4: g.a.bswap32(rd) else: g.a.bswap64(rd) }
+ true
+
+_can_or_load_call(g *XGen, ptr_e, off_e uint) bool:
+ sm = g.sm; bp = pinned_read(g, ptr_e)
+ if bp == 0 && !can_simple(sm, ptr_e, sm.einfo[ptr_e].ty): return false
+ oc = const_u64(sm, off_e)
+ if (oc.ok && fits_i32(oc.v)) || pinned_read(g, off_e) != 0: return true
+ oe = sm.ctx.exprs[off_e]
+ if oe.kind == EK_BINARY && (oe.a == BO_ADD || oe.a == BO_SUB) && sm.ty_size(sm.einfo[off_e].ty) == 8:
+  ar = pinned_read(g, oe.b); c2 = const_u64(sm, oe.c)
+  if ar != 0 && c2.ok && fits_i32(c2.v) && fits_i32(if oe.a == BO_SUB: 0 - c2.v else: c2.v): return true
+ can_simple(sm, off_e, T_U64) && bp != R10
+
+/// Emits zero-spill comparison `u64_le(a, o1) ==/!= u64_le(b, o2)` directly into `cmp + jcc`.
+try_cmp_or_loads(g *XGen, lhs, rhs, ut, cc uint) bool uses alloc mem:
+ if ut != T_U64 && ut != T_U32: return false
+ lp, lo, lw, lret, lbig = _match_or_load_call(g.sm, lhs)
+ if lw == 0 || lret != ut || !_can_or_load_call(g, lp, lo): return false
+ rp, ro, rw, rret, rbig = _match_or_load_call(g.sm, rhs)
+ if rw == 0 || rret != ut || !_can_or_load_call(g, rp, ro): return false
+ _= _emit_or_load_call_to(g, lp, lo, lw, lbig, RAX, R11, R10)
+ _= _emit_or_load_call_to(g, rp, ro, rw, rbig, RCX, R11, R10)
+ g.a.cmp(RAX, RCX); g.brs.push(g.a.jcc_rel32(cc)); true
 
 /// Emits direct `load; add/sub 1; store` for `SK_INCDEC` on `RK_SELF_FIELD`, `RK_WITH_FIELD`, `RK_FIELD(local)`.
 try_field_incdec(g *XGen, st Stmt, tt uint) bool uses alloc:

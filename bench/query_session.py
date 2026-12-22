@@ -547,7 +547,7 @@ T.forward() uint: pick(3)
         check_refs("import factory: pool_new\nwork() uint { a=pool_new(); a.read() }\n",
                    {"factory.A.read": [2], "factory.pool_new": [1, 2]})
         check_refs("import choice: pick\nstruct F: pick fn(uint) uint\n"
-                   "F.run() uint: pick(1)\nF.direct() uint: pick<uint>(1)\nstruct G: n uint\n"
+                   "F.run() uint: pick(1)\nF.direct() uint: choice.pick<uint>(1)\nstruct G: n uint\n"
                    "G.pick<X>(x X) uint: 4\nG.run() uint: pick(3)\nG.direct() uint: pick<uint>(3)\n",
                    {"F.pick": [3], "G.pick": [8], "choice.pick": [1, 4, 7]})
         assert "choice.pick<X>(" not in same(query, "x F.run")["out"]

@@ -229,18 +229,6 @@ check_std_field_write(fc *chk.FnCtx, target uint, op uint=0, rhs uint=NO) uses a
   ei = sm.einfo[target]
   if ei.rk == RK_WITH_FIELD && is_foreign_std_invariant(sm, fc.module, ei.r4): _std_write(fc,ei.r4,target,op,rhs)
 
-is_packed_unaligned_field(sm *Sema, id uint) bool:
- ft = sm.einfo[id].ty
- if ft == NO || ft == T_ERR || sm.ty_align(ft) <= 1: return false
- cur = id; d = 0
- while cur != NO && d < 32 && sm.ctx.exprs[cur].kind == EK_FIELD:
-  base = sm.ctx.exprs[cur].a; bt = sm.einfo[base].ty
-  sid = sm.struct_of(bt)
-  if sid != NO && sm.structs[sid].is_packed: return true
-  if bt == NO || sm.tys[bt].kind != K_STRUCT: break
-  cur = base; d++
- false
-
 check_std_ptr_field(fc *chk.FnCtx, sid, fty uint):
  sm = fc.sm
  if sid >= sm.structs.len || (!sm.is_ptr(fty) && !safety_flags.is_uninit_struct(sm, sid) && !safety_flags.is_interior_mut_struct(sm, sid)): return
@@ -381,7 +369,7 @@ _is_plain_enum(sm *Sema, t Ty) bool: t.kind == K_ENUM && !sm.enums[t.a].is_tagge
 
 /// Strict whitelist of safe casts; all other casts require `EFF_MEM`.
 cast_needs_mem(fc *chk.FnCtx, inner, fr, to uint) bool:
- if inner!=NO: fc.sm.einfo[inner].mem_cast=false
+ if inner!=NO: fc.sm.einfo[inner].mem_ops&=~MEM_CAST
  if fr == NO || to == NO || fr == T_ERR || to == T_ERR || fr == to: return false
  sm = fc.sm; ft = sm.tys[fr]; tt = sm.tys[to]
  if (_is_num_cast(ft) || _is_plain_enum(sm, ft)) && _is_num_cast(tt): return false
@@ -394,5 +382,5 @@ cast_needs_mem(fc *chk.FnCtx, inner, fr, to uint) bool:
  if ft.kind == K_PTR && !ft.flag && tt.kind == K_PTR && tt.flag && ft.a == tt.a: return false
  if ft.kind == K_PTR && tt.kind == K_INT: return false
  if tt.kind == K_OPT && tt.a == fr: return false
- if inner!=NO: sm.einfo[inner].mem_cast=true
+ if inner!=NO: sm.einfo[inner].mem_ops|=MEM_CAST
  true

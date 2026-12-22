@@ -115,6 +115,7 @@ can_inline_fn_at(g *XGen, fid uint, is_m, allow_if, in_loop bool) bool uses mem:
    if !allow_if || !is_scalar(sm, f.ret): return false
    iid = _unwrap_tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes)
   bee = sm.ctx.exprs[be]; nodes = 0
+  if bee.kind == EK_BINARY && bee.a == BO_OR && bk_util.or_load(sm, bee.b, bee.c, f.ret, &g.elid, g.unchecked).width != 0: return true
   return _is_pure_leaf(sm, be, 0, if bee.kind == EK_BINARY && bee.a == BO_OR: 72 elif !in_loop: 18 else: 28, &nodes, allow_if)
  lim = if !in_loop: 20 elif f.body_n <= 2: 28 else: 48; nodes = 0; nl = f.par_n
  for k..(f.body_n - 1):
@@ -168,6 +169,21 @@ _is_umulh(sm *Sema, eid uint) (bool, uint, uint) { ex = sm.ctx.exprs[eid]; if ex
 /// Fuses `(a * b) ^ umulh(a, b)` and `lo = a * C; umulh(a, C) ^ lo` into one `mul` + `xor rax, rdx`.
 _try_wymix(g *XGen, f FnInfo, ex Expr, ei ExprInfo) bool uses alloc mem:
  sm = g.sm; if ei.ord_s != 0 || f.recv != NO || f.ret != T_U64: return false
+ if f.body_n == 1 && f.par_n == 1 && f.nlocals == 1 && sm.fparams[f.par_s].ty == T_U64:
+  be = _unwrap_body_expr(sm, sm.ctx.ids[f.body_s]); if be == NO: return false
+  bx = sm.ctx.exprs[be]; if bx.kind != EK_BINARY || bx.a != BO_XOR: return false
+  u1, ua1, ub1 = _is_umulh(sm, bx.c); u0, ua0, ub0 = _is_umulh(sm, bx.b)
+  me = if u1: bx.b elif u0: bx.c else: NO; ua = if u1: ua1 else: ua0; ub = if u1: ub1 else: ub0
+  if me == NO: return false
+  mx = sm.ctx.exprs[me]; if mx.kind != EK_BINARY || mx.a != BO_MUL: return false
+  mc0 = const_u64(sm, mx.c); mc1 = const_u64(sm, mx.b)
+  cv = if _is_u64_loc(sm, mx.b, 0) && mc0.ok: mc0.v elif _is_u64_loc(sm, mx.c, 0) && mc1.ok: mc1.v else: 0
+  if cv == 0: return false
+  uc0 = const_u64(sm, ub); uc1 = const_u64(sm, ua)
+  if !((_is_u64_loc(sm, ua, 0) && uc0.ok && uc0.v == cv) || (_is_u64_loc(sm, ub, 0) && uc1.ok && uc1.v == cv)): return false
+  x64_expr.emit_coerce(g, sm.ctx.cargs[ex.d].val, T_U64, 0)
+  hr = x64_opt2.find_hc(g, cv); if hr != 0: g.a.mul(hr) else { g.a.mov_ri64(R10, cv); g.a.mul(R10) }
+  g.a.xor_(RAX, RDX); return true
  if f.body_n == 2 && f.par_n == 1 && f.nlocals == 2 && sm.fparams[f.par_s].ty == T_U64:
   s0 = sm.ctx.stmts[sm.ctx.ids[f.body_s]]; if s0.kind == SK_TRUST && s0.b == 1: s0 = sm.ctx.stmts[sm.ctx.ids[s0.a]]
   rhs = if s0.kind == SK_ASSIGN && s0.b == AO_SET: s0.c elif s0.kind == SK_DECL: s0.b else: NO
@@ -254,6 +270,7 @@ try_inline_call(g *XGen, ex Expr, ei, ci ExprInfo, dst uint, fp_xd uint = NO) bo
  fid = ci.r1; is_m = ci.rk == RK_METHOD; sm = g.sm; f = sm.fns[fid]
  if !_args_inline_ok(sm, fid, ex.ival) || !can_inline_fn(g, fid, is_m, fp_xd == NO): return false
  if !is_m && fp_xd == NO && _try_wymix(g, f, ex, ei): return true
+ if !is_m && fp_xd == NO && x64_opt3.try_inline_or_load_call(g, f, ex, ei, RAX): return true
  lsid = sm.ctx.ids[f.body_s + f.body_n - 1]; be = _unwrap_body_expr(sm, lsid); be_if = if be == NO: _unwrap_tail_if(sm, lsid) else: NO
  if fp_xd != NO && (be == NO || !sm.is_float(f.ret) || sm.einfo[be].ty != f.ret): return false
  r_dst = if is_scalar(sm, f.ret): 0 elif dst != 0: dst else: alloc_tmp_ty(g, f.ret)

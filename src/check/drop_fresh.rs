@@ -51,6 +51,7 @@ impl Checker<'_> {
                     || Self::simple_call(arena, id) && (self.independent_scalar(value)
                         || self.scalar_storage(id) && self.fresh_storage(arena, f))
             }),
+            Expr::None => true,
             Expr::Str(_) => self.expr_ty[id.0 as usize] == self.types.str_,
             Expr::FStr(parts) => !parts.iter().any(|p| matches!(p, FPart::Expr(e, _) if super::fstr::may_exit(arena, *e))),
             _ => self.independent_scalar(value) && !super::fstr::may_exit(arena, id),

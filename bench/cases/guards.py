@@ -318,6 +318,30 @@ f():
 """, min_count=2, selfhost_strict=True,
     ),
     Case(
+        "deep_binding_write", "cap", "check", "err:E114",
+        deep_types + f"""struct S70: value uint
+f(rows []S0):
+ for x in rows: {deep_field}=2
+""", selfhost_strict=True,
+    ),
+    Case(
+        "deep_const_address", "cap", "check", "err:E116",
+        deep_types + f"""struct S70: value uint[2]
+f(x const *S0) *uint: &{deep_field}[1]
+""", must_contain=("const *uint",), selfhost_strict=True,
+    ),
+    Case(
+        "packed_inline_address", "cap", "check", "err:E105",
+        deep_types + f"""struct S70: value uint
+packed struct Row: tag byte, r S0, slots uint[2], link *S0
+deep(p *Row) *uint: &p.r{deep_field[1:]}
+indexed(x *Row) *uint: &x.slots[1]
+Row.implicit() *uint: &slots[0]
+via_with(p *Row) *uint {{ with(p); &slots[0] }}
+aligned(p *Row) *uint: &p.link{deep_field[1:]}
+""", min_count=4, must_not_contain_re="function 'aligned'", selfhost_strict=True,
+    ),
+    Case(
         "loop_binding_copy", "cap", "check", "pass",
         """write(p *uint): *p=2
 read(p const *uint) uint: *p

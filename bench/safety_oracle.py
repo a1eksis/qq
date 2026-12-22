@@ -8205,7 +8205,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--category", choices=("all", *CATEGORIES), default="all")
     ap.add_argument("--wave", choices=("all", "1", "2", "3", "4"), default="all", help="Template wave selection (default all)")
     ap.add_argument("--timeout", type=float, default=12.0, help="Per-subprocess timeout in seconds (default 12s)")
-    ap.add_argument("-j", "--jobs", type=int, default=2, help="Parallel worker count (default 2)")
+    ap.add_argument("-j", "--jobs", type=int, default=min(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2), 4), help="Parallel worker count (default min(cpus, 4))")
     ap.add_argument("--skip-interp", action="store_true", help="Skip interpreter differential execution")
     ap.add_argument("--skip-c11", action="store_true", help="Skip C11 (-t native) differential execution on Wave 3/4 accepted cases")
     ap.add_argument("--skip-leaks", action="store_true", help="Skip macOS `leaks --atExit` heap-leak verification")

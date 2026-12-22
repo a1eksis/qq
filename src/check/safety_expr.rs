@@ -66,6 +66,7 @@ impl Checker<'_> {
                 }
             }
             Expr::AddrOf(inner) => {
+                self.check_addrof_temp(arena, id, *inner, sum, sc);
                 if !sc.in_trust && !self.is_ty(id, |t| matches!(t, Ty::Ptr { is_const: true, .. })) && self.in_ar_place(arena, &sum.is_ar, *inner) { self.invalidate_target_arena(arena, sum, sc, st, *inner, span); }
                 self.safety_place(arena, *inner, sum, sc, st, &mut dfe)
             }
@@ -75,13 +76,8 @@ impl Checker<'_> {
                 for (i, p) in ps.iter().enumerate() {
                     let FPart::Expr(x, _) = p else { continue };
                     self.plan_arg_view(arena, sc, sum, id, i, *x);
+                    self.plan_fstr_part(arena, sc, sum, *x);
                     self.safety_expr(arena, *x, sum, sc, st, Dest::Read);
-                    let base = match arena.get_expr(*x).0 { Expr::AddrOf(b) => *b, _ => *x };
-                    if sum.is_owning_expr(&self.types, &self.expr_ty, base)
-                        && !matches!(self.expr_res.get(&base), Some(ExprRes::FStr { mode, .. }) if *mode != FStrMode::Owned)
-                        && self.fresh_base_with(arena, base, self.scalar_storage(base), sum) {
-                        self.drop_temp(arena, sc, base, sc.in_trust, super::implicit::Temp::Pending);
-                    }
                 }
                 self.expr_ty[id.0 as usize] == self.types.str_
             }
@@ -241,6 +237,7 @@ impl Checker<'_> {
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
                 self.check_const_method_call(arena, id, *recv, *func, span, sum, sc, true);
+                self.check_close_temp(arena, id, *recv, sum, sc);
                 self.close_target(arena, id, *recv, span, sum, sc, st, "close");
                 self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*func), None, id.0 | (1 << 30), span);
                 if self.fns[func.0 as usize].params.is_empty() { self.note_param_close(*recv, sc, st); }
@@ -249,6 +246,7 @@ impl Checker<'_> {
             Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
                 && matches!(ce, Expr::Field { name, .. } if name == "close") =>
             {
+                self.check_close_temp(arena, id, *recv, sum, sc);
                 self.close_target(arena, id, *recv, span, sum, sc, st, "close");
                 self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;
@@ -267,6 +265,7 @@ impl Checker<'_> {
             Some(ExprRes::Builtin(Builtin::DropVal(cf))) if args.len() == 1 => {
                 let arg = args[0].value;
                 if let Some(f) = cf {
+                    self.check_close_temp(arena, id, arg, sum, sc);
                     self.close_target(arena, id, arg, span, sum, sc, st, "close");
                     self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*f), None, id.0 | (1 << 30), span);
                     self.note_param_close(arg, sc, st);
@@ -274,11 +273,7 @@ impl Checker<'_> {
                 return false;
             }
             Some(ExprRes::PushFStr { recv, push_fn, .. }) => {
-                if let Some(r) = *recv {
-                    self.check_const_method_call(arena, id, r, *push_fn, span, sum, sc, false);
-                    self.plan_receiver(arena, sc, sum, *push_fn, r, id);
-                    self.safety_expr(arena, r, sum, sc, st, Dest::Read);
-                }
+                if let Some(r) = *recv { self.check_push_fstr_recv(arena, sc, st, sum, (*push_fn, r, id)); }
                 for a in args { self.safety_expr(arena, a.value, sum, sc, st, Dest::Read); }
                 if let Some(r) = *recv {
                     self.check_receiver_live(arena, r, span, sc, st);
@@ -295,7 +290,7 @@ impl Checker<'_> {
         if sc.in_trust && matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3 { self.revive_trust_dst(arena, args[0].value, sc, st); }
         self.check_call_aliasing(arena, id, callee, args, res.as_ref(), sum, sc, st, span);
         let pending_recv = if let Some(&ExprRes::MethodCall { func, recv }) = res.as_ref() {
-            self.plan_receiver(arena, sc, sum, func, recv, id)
+            self.plan_receiver_checked(arena, sc, sum, func, recv, id)
         } else { None };
         let mut recv_esc = false;
         if !matches!(ce, Expr::Ident(_)) || matches!(res, None | Some(ExprRes::Local(_))) { recv_esc = self.safety_expr(arena, callee, sum, sc, st, Dest::Read); }
@@ -323,6 +318,7 @@ impl Checker<'_> {
         let guard = pending_recv.and_then(|owner| self.pending_receiver(sc, owner, sum));
         let mark = (sc.index_roots.len(), sc.auto.callback);
         self.reserve_callback(arena, id, dispatch, args, sum, sc, st);
+        if pending_recv.is_some() { self.check_receiver_args(arena, sc, sum, id, args); }
         for (i, a) in args.iter().enumerate() {
             let pi = ord.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(i);
             if let Expr::AddrOf(place) = *arena.get_expr(a.value).0 {
@@ -331,9 +327,12 @@ impl Checker<'_> {
             self.plan_arg_view(arena, sc, sum, id, i, a.value);
             let pt = self.array_param_type(a.value, callee, res.as_ref(), pi);
             let view = self.coercion_dest(a.value, pt) == Dest::Read;
+            let later_exit = args[i + 1..].iter().any(|x| super::fstr::may_exit(arena, x.value));
+            let prev_aa = std::mem::replace(&mut sc.auto.allowed_addr, self.allow_close_addr(arena, res.as_ref(), pi, a.value, later_exit, sum));
             let mut ae = if view {
                 self.safety_expr(arena, a.value, sum, sc, st, Dest::Read)
             } else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
+            sc.auto.allowed_addr = prev_aa;
             if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae); }
             if track { arg_owns.push(self.binding_owners(arena, a.value, if view { pt } else { NO_TY }, sum, sc, st)); }
             any_esc |= ae;
@@ -343,7 +342,6 @@ impl Checker<'_> {
         if let Some(recv) = extra_recv && !args.is_empty() {
             arg_owns.push(self.expr_owners(arena, recv, sum, sc, st));
         }
-        if pending_recv.is_some() { self.check_receiver_args(arena, sc, sum, id, args); }
         self.finish_receiver(arena, guard, sum, sc, st);
         let key = id.0 | (1 << 30);
         if let Some(ExprRes::Fn(f)) = res.as_ref() && sum.mutates_receiver(*f) && let Some(sv) = sc.self_vid {

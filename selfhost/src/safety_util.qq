@@ -445,27 +445,49 @@ check_ptr_assign(fc *chk.FnCtx, tt, op, fi, ln, col uint) uses alloc mem io:
  if fc.report && (op == AO_MUL || op == AO_DIV || op == AO_REM || op == AO_AND || op == AO_OR || op == AO_XOR || op == AO_SHL || op == AO_SHR):
   err_code(fc.sm.ctx, "E116", fi, ln, col, "invalid compound assignment operator on pointer type")
 
-is_const_lval(fc *chk.FnCtx, eid uint) bool:
- if consts.is_const_lval(fc, eid): return true
- sm = fc.sm; ctx = sm.ctx; cur = eid; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
-  ex = ctx.exprs[cur]; k = ex.kind
-  if k == EK_IDENT:
-   idx = fc.lookup(ex.s)
-   if idx != NO: return fc.scopes[idx].is_const
-   ei = sm.einfo[cur]
-   if ei.rk == RK_SELF: return true
-   if ei.rk==RK_SELF_FIELD: return owned.immutable(sm,ei.r1,ei.r2)
-   if ei.rk == RK_CAPTURE: return fc.cap_n > 0 && ei.r1 < fc.cap_n && fc.sm.caps[fc.cap_s + ei.r1].is_const
-   if ei.rk == RK_WITH_FIELD:
-    j = fc.scopes.len
-    while j > 0 { j--; if fc.scopes[j].lid == ei.r1 { return sm.is_const_ptr(fc.scopes[j].ty) } }
-   return false
-  if k == EK_FIELD { if sm.is_ptr(sm.einfo[ex.a].ty) { return false }; cur = ex.a }
-  elif k == EK_INDEX { if sm.tys[sm.einfo[ex.a].ty].kind != K_ARRAY { return false }; cur = ex.a }
-  else: return false
-  d++
- false
+// Only inline fields and array elements share binding immutability and packed
+// layout. A const pointer or view also protects indirect projections.
+PLACE_CONST=1
+PLACE_PACKED=2
+place_flags(fc *chk.FnCtx,eid uint) uint:
+ sm=fc.sm; ctx=sm.ctx; cur=eid; inline=true; flags=0
+ while cur<ctx.exprs.len:
+  ex=&ctx.exprs[cur]; ei=&sm.einfo[cur]; k=ex.kind
+  if (ei.rk in RK_CONST_ARR,RK_CONST,RK_CONST_STR) || (cur==eid && (ei.rk in RK_SLICE_LEN,RK_SLICE_PTR)): return flags|PLACE_CONST
+  if k==EK_IDENT:
+   if ei.rk==RK_WITH_FIELD:
+    if inline && sm.structs[ei.r4].is_packed: flags|=PLACE_PACKED
+    j=fc.scopes.len
+    while j>0:
+     j--; v=&fc.scopes[j]
+     if v.lid!=ei.r1: continue
+     if sm.is_const_ptr(v.ty) || (inline && !sm.is_ptr(v.ty) && v.is_const): flags|=PLACE_CONST
+     break
+   elif inline:
+    idx=fc.lookup(ex.s)
+    if idx!=NO { if fc.scopes[idx].is_const: flags|=PLACE_CONST }
+    elif ei.rk==RK_SELF: flags|=PLACE_CONST
+    elif ei.rk==RK_SELF_FIELD:
+     if sm.structs[ei.r1].is_packed: flags|=PLACE_PACKED
+     if owned.immutable(sm,ei.r1,ei.r2): flags|=PLACE_CONST
+    elif ei.rk==RK_CAPTURE && ei.r1<fc.cap_n && sm.caps[fc.cap_s+ei.r1].is_const: flags|=PLACE_CONST
+   break
+  if !(k in EK_FIELD,EK_INDEX,EK_DEREF): break
+  cur=ex.a; bt=sm.einfo[cur].ty
+  if bt>=sm.tys.len: break
+  if k==EK_FIELD:
+   if inline:
+    sid=sm.struct_of(bt)
+    if sid!=NO && sm.structs[sid].is_packed: flags|=PLACE_PACKED
+    inline=sm.tys[bt].kind==K_STRUCT
+  elif k==EK_INDEX:
+   if sm.is_const_slice(bt) || bt==T_STR: return flags|PLACE_CONST
+   inline=inline && sm.tys[bt].kind==K_ARRAY
+  else: inline=false
+  if sm.is_const_ptr(bt): return flags|PLACE_CONST
+ flags
+
+is_const_lval(fc *chk.FnCtx,eid uint) bool: (place_flags(fc,eid)&PLACE_CONST)!=0
 
 // A generic can forward effects of a supplied callback or a type-dependent drop.
 apply_effects(fc *chk.FnCtx,fid uint,by_type bool):

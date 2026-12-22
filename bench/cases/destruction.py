@@ -121,11 +121,18 @@ main() uses state:
         _TRACE + """struct Log: n uint
 Log.close() uses io: print_u(n)
 struct Raw: n uint
-Raw.close() uses mem: _=*(0 as *uint)
+Raw.close() uses mem: n+=1
 struct Pair: a Leaf, b Log
 struct RawPair: a Raw, b Log
 put(p Pair) Pair uses state { p.a=Leaf{3}; p }
-trusted(p RawPair) RawPair { trust { p.a=Raw{3} }; p }
+trusted(p RawPair) RawPair:
+ trust:
+  p.a=Raw{3}
+  x=Raw{4}
+  x=Raw{5}
+  _,n=(Raw{6},7)
+  _=n
+ p
 """, selfhost_strict=True,
     ),
     Case("m3b_field_self_borrow", "temporal", "check", "err:E130",
@@ -141,7 +148,10 @@ f() uses alloc:
         "m3b_field_missing_effect", "cap", "check", "err:E105",
         _TRACE + """struct Pair: a,b Leaf
 put(p Pair) Pair { p.b=Leaf{3}; p }
-""", selfhost_strict=True,
+struct Raw: n uint
+Raw.close() uses mem: n+=1
+outside() { trust { x=Raw{1} }; y=Raw{2} }
+""", min_count=2, must_contain=("outside", "mem"), selfhost_strict=True,
     ),
     Case(
         "m3a_override", "temporal", "run", "pass",

@@ -182,11 +182,23 @@ jobs:
           python3 bench/validate_bins.py --pe-x64 "$WIN_TMP/qq.exe"
           python3 -B scripts/package.py "$REL_TAG" x86_64-windows "$WIN_TMP/qq.exe"
 
-      - name: Attest macOS ARM64 release archive
+      - name: Package the VS Code extension and check all three reading styles
+        working-directory: editors/vscode
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH" QQ_STD="$GITHUB_WORKSPACE/std"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run package
+          node -e 'require("./test").checkReader(require("node:fs").readFileSync("dist/reader/app.wasm"))'
+          mv qq.vsix "../../dist/qq-$REL_TAG.vsix"
+
+      - name: Attest macOS ARM64 archive and VS Code extension
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/qq-${{ env.REL_TAG }}-aarch64-macos.tar.gz
+          subject-path: |
+            dist/qq-${{ env.REL_TAG }}-aarch64-macos.tar.gz
+            dist/qq-${{ env.REL_TAG }}.vsix
 
       - name: Attest Windows x64 release archive
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -194,11 +206,13 @@ jobs:
         with:
           subject-path: dist/qq-${{ env.REL_TAG }}-x86_64-windows.zip
 
-      - name: Upload macOS ARM64 release archive
+      - name: Upload macOS ARM64 archive and VS Code extension
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-aarch64-macos
-          path: dist/qq-*-aarch64-macos.tar.gz
+          name: release-macos-and-editor
+          path: |
+            dist/qq-*-aarch64-macos.tar.gz
+            dist/qq-*.vsix
           retention-days: 7
           if-no-files-found: error
 
@@ -575,7 +589,8 @@ jobs:
           set -euo pipefail
           cd release-assets
           count="$(ls -1 qq-* | wc -l | tr -d ' ')"
-          test "$count" -eq 4
+          test "$count" -eq 5
+          test -s "qq-$GITHUB_REF_NAME.vsix"
           ls -lh qq-*
           LC_ALL=C sha256sum qq-* > SHA256SUMS.txt
           cat SHA256SUMS.txt

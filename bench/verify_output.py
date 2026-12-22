@@ -153,6 +153,13 @@ def mutate_a64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
         struct.pack_into("<Q", b, 40, (1 << 64) - shnum * shent)
         run_probe(probe_exe, tgt, bytes(b), td, "elf64_shoff_wrap", "section header table")
 
+    # (g) Untracked SP modifications (`sub sp, sp, x0, uxtx`, `add sp, x0, #0`, `and sp, sp, #imm`)
+    run_probe(probe_exe, tgt, with_patch([(bl_idx - 1, 0xCB2063FF)]), td, "untracked_sub_sp_ext", "untracked sp")
+    run_probe(probe_exe, tgt, with_patch([(bl_idx - 1, 0x9100001F)]), td, "untracked_add_sp_reg", "untracked sp")
+    run_probe(probe_exe, tgt, with_patch([(bl_idx - 1, 0x924003FF)]), td, "untracked_and_sp_imm", "untracked sp")
+    # (h) Unsaved callee-saved base writeback (`str x0, [x28], #8` = 0xF8008780) clobbering x28
+    run_probe(probe_exe, tgt, with_patch([(bl_idx - 1, 0xF8008780)]), td, "unsaved_wb_x28", "clobbered unsaved callee-saved")
+
 
 def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: Path, is_pe: bool):
     code = raw[foff:foff + fsz]
@@ -243,6 +250,14 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
         shent, shnum = struct.unpack_from("<HH", b, 58)
         struct.pack_into("<Q", b, 40, (1 << 64) - shnum * shent)
         run_probe(probe_exe, tgt, bytes(b), td, "elf64_shoff_wrap", "section header table")
+
+    # (h) Ret after `and rsp, -16`, `ret imm16` (`C2 08 00`), untracked `mov rsp, rax`, and `pop rsp`
+    fn_pos = tgt_off
+    assert fn_pos + 6 <= len(code), f"target function too short in {tgt}"
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\x48\x83\xe4\xf0\xc3"), td, "and_rsp_ret", "and rsp")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\xc2\x08\x00\x90\x90"), td, "ret_imm16", "non-zero immediate")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\x48\x89\xc4\xc3\x90"), td, "untracked_mov_rsp", "untracked rsp")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\x5c\xc3\x90\x90\x90"), td, "untracked_pop_rsp", "untracked pop rsp")
 
 
 def check_receipt_schema(d: dict, art_path: Path, expected_target: str, expected_verified: bool):
@@ -354,6 +369,11 @@ def main():
                         break
                     p += slen
                 run_probe(probe_exe, tgt, bytes(b_mut), td, "missing_end", "missing end")
+                # Structural Wasm bypass probes: orphan code sec, missing code sec, local eating 0x0b, invalid valtype
+                run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([10, 4, 1, 2, 0, 0x0b]), td, "orphan_code", "mismatch")
+                run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0]), td, "missing_code", "mismatch")
+                run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 5, 1, 3, 1, 1, 0x0b]), td, "local_eat_end", "valtype")
+                run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 0x55, 0x0b]), td, "bad_valtype", "valtype")
             print(f"  PASS {tgt:15s}: verified + all adversarial mutations caught!")
 
         # 3. Receipt determinism across two separate directories + zero absolute host path leaks + stdout `-`

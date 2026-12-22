@@ -12,7 +12,7 @@ _is_self_call(sm *Sema, eid, fid uint) bool:
 _tco_expr_kind(sm *Sema, eid, fid uint) uint:
  if _is_self_call(sm, eid, fid): return 1
  ex = sm.ctx.exprs[eid]
- if ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(sm, ex.c, fid): return 2
+ if ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(sm, ex.c, fid) && !bk_util.call_has_ctl(sm.ctx, ex.c): return 2
  0
 
 _scan_tco(sm *Sema, s, n, fid uint) uint:
@@ -53,7 +53,7 @@ plan_tco(g *XGen, fid uint) uint:
  if f.body_n > 0:
   lst = g.sm.ctx.stmts[g.sm.ctx.ids[f.body_s + f.body_n - 1]]
   if lst.kind == SK_EXPR: m |= _tco_expr_kind(g.sm, lst.a, fid)
- if (m & 4) != 0: return 0
+ if (m & 4) != 0 || (bk_util.blk_ctl_mask(g.sm.ctx, f.body_s, f.body_n) & 2) != 0: return 0
  if (m & 2) != 0 && f.ret != T_VOID && g.sm.tys[f.ret].kind == K_INT: return 2
  if (m & 1) != 0: return 1
  0
@@ -144,6 +144,8 @@ _simple_reg_mask(g *XGen, eid uint) uint:
 _can_sib_tail(g *XGen, eid uint) bool uses mem:
  sm = g.sm; f = sm.fns[g.cur_fn]
  if g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked) || f.ret_lid != NO || g.n_xsaved > 0: return false
+ if !g.frameless && g.tmax > g.n_saved * 8: return false
+ for i..g.loc_nopin.len { if g.loc_nopin[i] == 1 || g.loc_nopin[i] == 3: return false }
  if f.ret != T_VOID && !is_scalar(sm, f.ret): return false
  if drop_plan.fn_has_drops(sm, g.cur_fn): return false
  cid = eid; ex = sm.ctx.exprs[eid]; is_try = false
@@ -245,7 +247,7 @@ try_emit_tco(g *XGen, eid uint) bool uses alloc mem:
  if g.tco_pos != NO:
   if _is_self_call(g.sm, eid, g.cur_fn) { _store_call_args_loop(g, eid); return true }
   ex = g.sm.ctx.exprs[eid]
-  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn):
+  if g.tco_acc_reg != 0 && ex.kind == EK_BINARY && ex.a == BO_ADD && _is_self_call(g.sm, ex.c, g.cur_fn) && !bk_util.call_has_ctl(g.sm.ctx, ex.c):
    x64_expr.emit_val(g, ex.b, 0)
    g.a.add(g.tco_acc_reg, RAX)
    _store_call_args_loop(g, ex.c)
@@ -283,7 +285,7 @@ try_emit_shrinkwrap(g *XGen, fid uint) bool uses alloc mem:
  if te.kind != EK_BINARY || te.a != BO_ADD || !_is_self_call(sm, te.c, fid): return false
  cex = sm.ctx.exprs[te.c]; cei = sm.einfo[te.c]
  ai = if cei.ord_n > 0: sm.tids[cei.ord_s] else: NO
- if ai >= cex.ival: return false
+ if ai >= cex.ival || bk_util.expr_ctl_mask(sm.ctx, te.b) != 0 || bk_util.call_has_ctl(sm.ctx, te.c): return false
  x64_reg.plan_fn(g, fid)
  if g.loc_ty.len != 1 || g.loc_nopin[0] != 0: return false
  g.loc_off.clear(); g.loc_off.push(0)

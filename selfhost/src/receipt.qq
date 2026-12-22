@@ -68,21 +68,24 @@ verify_wasm(data str) McVerifyRes uses mem:
    has_fn_sec = true; fn_cnt = cnt
   elif sid == 10: // Code section
    q = pos; ok_c, bcnt = _uleb32(p, &q, sec_end)
-   if !ok_c || (has_fn_sec && bcnt != fn_cnt): return McVerifyRes{ok=false err="wasm code section count mismatch" err_off=pos}
+   if !ok_c || bcnt != fn_cnt: return McVerifyRes{ok=false err="wasm code section count mismatch" err_off=pos}
    for _i..bcnt:
     boff = q; ok_b, bsz = _uleb32(p, &q, sec_end)
     if !ok_b || bsz == 0 || bsz > sec_end - q: return McVerifyRes{ok=false err="invalid wasm function body size" err_off=boff}
     bend = q + bsz
-    if trust { p[bend - 1] } != 0x0b: return McVerifyRes{ok=false err="wasm function body missing END opcode" err_off=bend - 1}
     ok_ld, ld_n = _uleb32(p, &q, bend)
     if !ok_ld: return McVerifyRes{ok=false err="invalid wasm local decl count" err_off=boff}
+    loc_tot = 0
     for _j..ld_n:
-     ok_ln, _ = _uleb32(p, &q, bend)
-     if !ok_ln || q >= bend: return McVerifyRes{ok=false err="invalid wasm local decl entry" err_off=q}
-     q++
+     ok_ln, lcnt = _uleb32(p, &q, bend)
+     if !ok_ln || q >= bend || lcnt > 0xffffffff - loc_tot: return McVerifyRes{ok=false err="invalid wasm local decl entry" err_off=q}
+     loc_tot += lcnt; vt = trust { p[q] as uint }; q++
+     if !(vt in 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f): return McVerifyRes{ok=false err="invalid wasm local valtype" err_off=q - 1}
+    if q >= bend || trust { p[bend - 1] } != 0x0b: return McVerifyRes{ok=false err="wasm function body missing END opcode" err_off=bend - 1}
     code_bytes += bend - q; q = bend; code_fns++
    if q != sec_end: return McVerifyRes{ok=false err="trailing bytes in wasm code section" err_off=q}
   pos = sec_end
+ if fn_cnt != code_fns: return McVerifyRes{ok=false err="wasm function/code section count mismatch" err_off=pos}
  McVerifyRes{ok=true fns=code_fns insns=code_bytes syscalls=imps}
 
 verify_bytes(tgt, data str) McVerifyRes uses alloc mem:

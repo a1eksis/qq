@@ -449,6 +449,93 @@ main() uint uses alloc:
  s[idx]
 """,
         ),
+        # 13. Closure mutating captured index local -> `s[i]` MUST NOT be elided (BUG-V1)
+        (
+            "closure_capture_oob",
+            0x05,
+            """main() uint:
+ arr uint[4] = [1, 2, 3, 4]
+ s = arr[..]
+ i = 0
+ cb = || { i = 100 }
+ cb()
+ s[i]
+""",
+        ),
+        # 14. Closure mutating param slice inside callee with `ens ret < xs.len` -> MUST trap 0x05 (BUG-V1)
+        (
+            "closure_mut_ens_oob",
+            0x05,
+            """sneaky(xs const []uint, k uint) uint ens ret < xs.len:
+ big uint[16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+ cb = || { xs = big[..] }
+ cb()
+ k
+run(s const []uint, k uint) uint:
+ i = sneaky(s, k)
+ s[i]
+main() uint:
+ small uint[4] = [11, 22, 33, 44]
+ big uint[8] = [1,2,3,4,5,6,7,8]
+ run(big[..], 0) + run(small[..], 12)
+""",
+        ),
+        # 15. Unsigned wraparound in `if i + 1 < s.len: s[i..i+2]` -> MUST trap 0x05 (BUG-V2)
+        (
+            "slice_off_wrap_oob",
+            0x05,
+            """boom(s const []uint, i uint) uint:
+ if i + 1 < s.len:
+  sub = s[i..i + 2]
+  return sub[0]
+ 0
+main() uint:
+ arr uint[4] = [11, 22, 33, 44]
+ boom(arr[..], 0xffff_ffff_ffff_ffff)
+""",
+        ),
+        # 16. Interproc OffRel intersection upgrading wrapping call site to no_wrap -> MUST trap 0x05 (BUG-V3)
+        (
+            "ip_off_wrap_oob",
+            0x05,
+            """callee(s const []uint, i uint) uint: s[i + 1]
+main() uint:
+ arr uint[4] = [11, 22, 33, 44]
+ s = arr[..]
+ a = 0
+ r = 0
+ if a + 2 < s.len: r += callee(s, a)
+ b = 0xffff_ffff_ffff_fffe
+ if b + 2 < s.len: r += callee(s, b)
+ r
+""",
+        ),
+        # 17. `while` loop condition mutating index variable -> iter 2 `s[i]` MUST trap 0x05 (BUG-V4)
+        (
+            "while_cond_mut_oob",
+            0x05,
+            """bump(p *uint) bool { *p += 100; *p < 200 }
+main() uint:
+ arr uint[4] = [11, 22, 33, 44]
+ s = arr[..]
+ i = 0
+ while s[i] != 999 && bump(&i): _ = 0
+ 0
+""",
+        ),
+        # 18. Impure `in` RHS mutating LHS local -> MUST NOT refine/elide `s[i]` (BUG-V5)
+        (
+            "in_impure_rhs_oob",
+            0x05,
+            """mutate(p *uint) uint { *p = 100; 0 }
+boom(s const []uint, i uint) uint:
+ if i in (mutate(&i) & 1): return s[i]
+ 0
+main() uint:
+ arr uint[4] = [11, 22, 33, 44]
+ boom(arr[..], 0)
+""",
+        ),
     ]
 
     for name, want_code, src in trap_probes:

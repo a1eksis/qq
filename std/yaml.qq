@@ -2,7 +2,7 @@
 /// Arena-indexed value tree (`Doc`) with zero `trust`, zero `uses mem`,
 /// bounded nesting depth, duplicate-key rejection, and alias-bomb protection.
 
-import std/json_ext as jx;import std/math;import std/str;import std/unicode;import std/vec
+import std/json_ext as jx;import std/math;import std/str;import std/unicode;import std/vec;import std/yaml_idx as yi
 
 const _MAX_NODES uint=16384;const _MAX_ALIAS_NODES uint=4096
 
@@ -68,19 +68,18 @@ Doc._new_node(kind Kind,a uint=0,b uint=0) uint!bad_yaml uses alloc:
  if _nodes.len>=_MAX_NODES: fail bad_yaml
  id=_nodes.len;_nodes.push(_Node{=kind a b});id
 Doc._intern(s str) (uint,uint) uses alloc {off=_pool.len;if s.len > 0 {_pool.push(s)};(off,s.len)}
-Doc._append(id,koff,klen,val uint,check_key bool)!bad_yaml uses alloc:
- if check_key:
-  ps=_pool.as_str();key=if klen==0: "" else: ps[koff..koff+klen];cur=_nodes[id].a
-  while cur!=0:
-   e=_entries[cur - 1]
-   if e.klen==klen&&(klen==0||ps[e.koff..e.koff+e.klen]==key): fail bad_yaml
-   cur=e.next
+Doc._append(id,koff,klen,val uint) uses alloc:
  eid=_entries.len+1;_entries.push(_Entry{=koff klen val})
  tail=_nodes[id].c
  if tail==0 {_nodes[id].a=eid} else {_entries[tail - 1].next=eid}
  _nodes[id].c=eid;_nodes[id].b++
 
-struct _P: src str,pos,max_depth,expanded uint,ended bool,anchors Vec<_Anchor>
+Doc._append_map(id,koff,klen,val uint,keys *yi.KeyIdx,max_entries uint)!bad_yaml uses alloc:
+ if _nodes[id].b>=max_entries: fail bad_yaml
+ yi.key_idx_add(keys,_pool.as_str(),koff,klen)?
+ _append(id,koff,klen,val)
+
+struct _P: src str,pos,max_depth,max_map_entries,expanded uint,ended bool,anchors Vec<_Anchor>
 
 _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if depth > max_depth||expanded>=_MAX_ALIAS_NODES: fail bad_yaml
@@ -90,9 +89,10 @@ _P._clone(d *Doc,src_id,depth uint) uint!bad_yaml uses alloc:
  if is_coll:
   cur=n.a
   while cur!=0:
+   if n.kind==Kind.map&&d._nodes[id].b>=max_map_entries: fail bad_yaml
    e=d._entries[cur - 1];cv=_clone(d,e.val,depth+1)?
    // A completed anchor already has unique keys.
-   d._append(id,e.koff,e.klen,cv,false)?;cur=e.next
+   d._append(id,e.koff,e.klen,cv);cur=e.next
  id
 
 _P._col() uint {i=pos;while i > 0&&src[i - 1]!='\n': i--;pos - i}
@@ -139,12 +139,6 @@ _P._resolve_alias(d *Doc,aidx ?uint,depth uint) uint!bad_yaml uses alloc:
    return _clone(d,a.node,depth)?
  fail bad_yaml
 
-_hex(c byte) ?uint:
- if '0' <=c <='9': (c - '0') as uint
- elif 'a' <=c <='f': (c - 'a'+10) as uint
- elif 'A' <=c <='F': (c - 'A'+10) as uint
- else: none
-
 _P._dq(d *Doc) (uint,uint)!bad_yaml uses alloc:
  s=src;n=s.len;pos++;saved=d._pool.len
  while pos < n:
@@ -157,7 +151,7 @@ _P._dq(d *Doc) (uint,uint)!bad_yaml uses alloc:
    elif e in 'x','u','U':
     cnt=if e=='x': 2 elif e=='u': 4 else: 8
     if n - pos < cnt: fail bad_yaml
-    cp=0;for _..cnt {hv=_hex(s[pos]) else bad_yaml;cp=(cp <<4)|hv;pos++}
+    cp=0;for _..cnt {hv=yi.hex_digit(s[pos]) else bad_yaml;cp=(cp <<4)|hv;pos++}
     unicode.push(&d._pool,cp) !_: fail bad_yaml
    else:
     b=match e:
@@ -182,51 +176,16 @@ _P._sq(d *Doc) (uint,uint)!bad_yaml uses alloc:
   else {d._pool.push_byte(c);pos++}
  fail bad_yaml
 
-_parse_int(s str,base uint,signed bool) ?int:
- if s.len==0: return none
- neg=signed&&s[0]=='-';i=if signed&&(neg||s[0]=='+'): 1 else: 0
- if i>=s.len: return none
- lim=if neg: 0x8000_0000_0000_0000 else: 0x7fff_ffff_ffff_ffff
- lq=lim/base;lr=lim%base;u=0
- while i < s.len:
-  d=_hex(s[i])?;if d>=base||u > lq||(u==lq&&d > lr): return none
-  u=u * base+d;i++
- (if neg: 0 - u else: u) as int
-
-_parse_f64(s str) ?f64:
- if s in ".inf",".Inf",".INF","+.inf","+.Inf","+.INF": return math.inf()
- if s in "-.inf","-.Inf","-.INF": return -math.inf()
- if s in ".nan",".NaN",".NAN": return math.nan()
- if s.len==0||s.len > 120: return none
- neg=s[0]=='-';i=if neg||s[0]=='+': 1 else: 0
- if i>=s.len: return none
- tmp byte[128];k=0;has_de=false;idig=0;fdig=0
- if neg {tmp[k]='-';k++}
- if s[i]=='.' {tmp[k]='0';k++}
- while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;idig++}
- if i < s.len&&s[i]=='.':
-  has_de=true;tmp[k]='.';k++;i++
-  while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;fdig++}
-  if fdig==0 {tmp[k]='0';k++}
- if (idig==0&&fdig==0): return none
- if i < s.len&&(s[i]=='e'||s[i]=='E'):
-  has_de=true;tmp[k]=s[i];k++;i++
-  if i < s.len&&(s[i]=='+'||s[i]=='-') {tmp[k]=s[i];k++;i++}
-  ed=0;while i < s.len&&'0' <=s[i] <='9' {tmp[k]=s[i];k++;i++;ed++}
-  if ed==0: return none
- if i!=s.len||!has_de: return none
- jx.parse_f64_str(tmp[..k])
-
 _classify(d *Doc,s str) uint!bad_yaml uses alloc:
  if s.len==0||s in "~","null","Null","NULL": return d._new_node(Kind.null)?
  if s in "true","True","TRUE": return d._new_node(Kind.bool_,1)?
  if s in "false","False","FALSE": return d._new_node(Kind.bool_,0)?
  if s.len>=3&&s[0]=='0'&&s[1]=='x':
-  if iv=_parse_int(s[2..],16,false): return d._new_node(Kind.int_,iv as uint)?
+  if iv=yi.parse_int(s[2..],16,false): return d._new_node(Kind.int_,iv as uint)?
  if s.len>=3&&s[0]=='0'&&s[1]=='o':
-  if iv=_parse_int(s[2..],8,false): return d._new_node(Kind.int_,iv as uint)?
- if iv=_parse_int(s,10,true): return d._new_node(Kind.int_,iv as uint)?
- if fv=_parse_f64(s): return d._new_node(Kind.float_,math.f64_bits(fv))?
+  if iv=yi.parse_int(s[2..],8,false): return d._new_node(Kind.int_,iv as uint)?
+ if iv=yi.parse_int(s,10,true): return d._new_node(Kind.int_,iv as uint)?
+ if fv=yi.parse_f64(s): return d._new_node(Kind.float_,math.f64_bits(fv))?
  off,ln=d._intern(s);d._new_node(Kind.str_,off,ln)?
 
 _P._block_scalar(d *Doc,min_ind uint) uint!bad_yaml uses alloc:
@@ -286,18 +245,20 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
  if c=='['||c=='{':
   is_map=c=='{';close=if is_map: '}' else: ']'
   pos++;id=d._new_node(if is_map: Kind.map else: Kind.seq)?
+  keys=yi.key_idx_new(src.len,id)
   if idx=aidx {anchors[idx].node=id}
   while true:
    _flow_ws();if pos>=src.len: fail bad_yaml
    if src[pos]==close {pos++;break}
    if is_map:
+    if d._nodes[id].b>=max_map_entries: fail bad_yaml
     ko,kl=_flow_key(d)?;_flow_ws()
     v=if pos < src.len&&src[pos]==':':
      pos++;_flow_ws()
      if pos < src.len&&(src[pos]==','||src[pos]=='}'): d._new_node(Kind.null)? else: _flow(d,depth+1)?
     else: d._new_node(Kind.null)?
-    d._append(id,ko,kl,v,true)?
-   else {v=_flow(d,depth+1)?;d._append(id,0,0,v,false)? }
+    d._append_map(id,ko,kl,v,&keys,max_map_entries)?
+   else {v=_flow(d,depth+1)?;d._append(id,0,0,v) }
    _flow_ws();if pos>=src.len: fail bad_yaml
    if src[pos]==',' {pos++} elif src[pos]==close {pos++;break} else: fail bad_yaml
   _end_anchor(aidx,id);return id
@@ -368,22 +329,24 @@ _P._block_seq(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
   elif _dash(pos): _block_seq(d,_col(),depth+1,none)?
   elif _has_colon(): _block_map(d,_col(),depth+1,none)?
   else: _inline(d,col,depth+1,col+1)?
-  d._append(id,0,0,item,false)?
+  d._append(id,0,0,item)
  _end_anchor(aidx,id);id
 
 _P._block_map(d *Doc,col,depth uint,aidx ?uint) uint!bad_yaml uses alloc:
  if depth > max_depth: fail bad_yaml
  id=d._new_node(Kind.map)?;if idx=aidx {anchors[idx].node=id}
+ keys=yi.key_idx_new(src.len,id)
  while pos < src.len:
   _skip_blanks()?;if pos>=src.len: break
   c=_col();if c < col: break
   if c > col||!_has_colon(): fail bad_yaml
+  if d._nodes[id].b>=max_map_entries: fail bad_yaml
   kc=src[pos]
   ko,kl=if kc=='"': _dq(d)? elif kc=='\'': _sq(d)?
   else {st=pos;while pos < src.len&&!(src[pos]==':'&&_ws_eol(pos+1)): pos++;d._intern(str.trim_right(src[st..pos]))}
   _hws();if pos>=src.len||src[pos]!=':': fail bad_yaml
   pos++;val=_inline(d,col,depth+1,col+1)?
-  d._append(id,ko,kl,val,true)?
+  d._append_map(id,ko,kl,val,&keys,max_map_entries)?
  _end_anchor(aidx,id);id
 
 _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
@@ -394,10 +357,10 @@ _P._block(d *Doc,col,depth uint,aidx ?uint=none) uint!bad_yaml uses alloc:
 
 /// YAML 1.2 config parser: parses a strict YAML 1.2 Core Schema document into an arena-backed `Doc`.
 /// Rejects tabs in indentation, bad dedent, duplicate keys, cyclic/bomb aliases, and depth > `max_depth`.
-parse(src str,max_depth uint=64) Doc!bad_yaml uses alloc:
+parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml uses alloc:
  str.is_utf8(src) else bad_yaml
  d=Doc{_nodes=vec.with_cap<_Node>(16) _entries=vec.with_cap<_Entry>(16) _pool=str.buf_with_cap(64)}
- p=_P{=src max_depth anchors=vec.new<_Anchor>()}
+ p=_P{=src max_depth max_map_entries anchors=vec.new<_Anchor>()}
  p._skip_blanks()?
  if p.pos < src.len&&p._col()==0&&src.len - p.pos>=3&&src[p.pos..p.pos+3]=="---"&&p._ws_eol(p.pos+3):
   p.pos+=3;p._hws()
@@ -410,7 +373,7 @@ parse(src str,max_depth uint=64) Doc!bad_yaml uses alloc:
 _needs_quote(s str) bool:
  if s.len==0||s[0]==' '||s[s.len - 1]==' ': return true
  if s in "~","null","Null","NULL","true","True","TRUE","false","False","FALSE": return true
- if _parse_int(s,10,true)!=none||_parse_f64(s)!=none: return true
+ if yi.parse_int(s,10,true)!=none||yi.parse_f64(s)!=none: return true
  if s.len>=3&&s[0]=='0'&&(s[1]=='x'||s[1]=='o'): return true
  if s[0] in '-','[',']','{','}','#','&','*','!','|','>','\'','"','%','@','`','?',':': return true
  for i,c in s:
@@ -489,11 +452,18 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
 
 test "yaml hardened rejection of tabs, bad dedent, duplicates, cycles, and bombs":
  bomb="a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
+ deep_seq=str.repeat("- ",128)
  bad_cases=[
   "a:\n\tb: 1\n","a:\n  b: 1\n c: 2\n","a: 1\na: 2\n","{a: 1, a: 2}",
   "[1, 2","{a: 1","[,]","\"unclosed","'unclosed","a: *unknown\n",
-  "a: &x [*x]\n","[[[[[1]]]]]",bomb,"- - - - - 1",str.repeat("- ",128).as_str()
+  "a: &x [*x]\n","[[[[[1]]]]]",bomb,"- - - - - 1",deep_seq.as_str()
  ]
  for idx,s in bad_cases:
   md=if idx in 11,13: 3 else: 64
   failed=false;_=parse(s,md) !bad_yaml {failed=true};assert(failed)
+ // Wide unique map stays linear and max_map_entries rejects early.
+ wide=str.buf_with_cap(24576)
+ for i..2048: wide.push(f"k{i}: {i}\n")
+ wd=parse(wide.as_str())?
+ assert(wd.len(wd.root())==2048&&(wd.as_int(wd.get_path("k2047") ??999) ??0)==2047)
+ capped=false;_=parse("a: 1\nb: 2\nc: 3\n",64,2) !bad_yaml {capped=true};assert(capped)

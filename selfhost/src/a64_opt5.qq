@@ -154,10 +154,11 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
   sl = 0
   if f.recv != NO { st_self(g, 9 + sl); sl++ }
   for i..f.par_n { if is_ptr_param(g, i) { st_ptr_param(g, i, 9 + sl) } elif g.loc_reg[i] != 0 { st_param_loc(g, 9 + sl, i, sm.fparams[f.par_s + i].ty) }; sl++ }
+ sv_hc = g.hc_n; g.hc_n = 0
  if pre_n != 0: a64_stmt.emit_stmt(g, sm.ctx.ids[bs])
  j_cold = g.brs.len
  a64_opt2.emit_br_list(g, d.cond, true)
- after_cold = g.a.pos(); g.a.no_retarget = after_cold
+ after_cold = g.a.pos(); g.a.no_retarget = after_cold; g.hc_n = sv_hc
  for i..g.hc_n { if g.hc_r[i] != 0: g.a.mov_imm64(g.hc_r[i], g.hc_v[i]) }
  a64_stmt.emit_fn_tail(g, fid, bs + pre_n + 1, bn - pre_n - 1)
  if g.crc_stubs.len > 0: a64_crc.flush_crc_stubs(g)
@@ -185,6 +186,7 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
  ce = sm.ctx.exprs[ts0.a]; cei = sm.einfo[ts0.a]; ci = sm.einfo[ce.a]
  cf = sm.fns[ci.r1]; is_m = ci.rk == RK_METHOD; cslots = (if is_m: 1 else: 0) + cf.par_n
  has_clob = (cslots > 2 && (g.leaf_mask & 2048) != 0) || (cslots > 3 && (g.leaf_mask & ((1 << (cslots - 3)) - 1)) != 0)
+ g.hc_n = 0
  if !has_clob:
   for s..cslots: _emit_cold_slot(g, ce, cei, ci, is_m, s, s)
  else:
@@ -193,6 +195,7 @@ try_emit_cold_guard(g *AGen, fid uint) bool uses alloc mem:
   if cslots >= 1: _emit_cold_slot(g, ce, cei, ci, is_m, 0, 0)
   if cslots >= 2: _emit_cold_slot(g, ce, cei, ci, is_m, 1, 1)
   for s in 2..cslots: g.a.mov_reg(s, tmps[s - 2])
+ g.hc_n = sv_hc
  ci_w = g.a.reserve(); g.a.add_fix(FX_FN, ci_w, ci.r1, 0, false)
  pi = 0
  while pi < ns:

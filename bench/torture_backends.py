@@ -381,6 +381,8 @@ main() uses io:
  // Constant RHS >= 64 & negative shift count
  print_u(u64_v << 64); print_u(u64_v << 100); print_u(u64_v >> 64); print_u(u64_v >> 100)
  print_i(i64_v >> id_i(-1)); print_i((i32_v >> id_i32(-1)) as int)
+ // Truncate the shift result to 32 bits before widening for XOR.
+ print_u(u64_v ^ (w_v << 32)); print_i(i64_v ^ (i32_v << 63))
 
  // All 64 pairs of narrowing & widening casts across (byte, half, word, uint, i8, i16, i32, int)
  puts("casts_64pairs:")
@@ -500,6 +502,12 @@ main() uses io mem:
  print_u((id_u(0xc000000000000000) as f64) as uint)
  print_i(nan as int); print_i(pinf as int); print_i(ninf as int)
  print_u(nan as uint); print_u(pinf as uint); print_u(id_f64(-1.0) as uint)
+ // Each signed intermediate is -1 before conversion to uint.
+ s = id_i(-3) as i32; b = id_u(255) as byte
+ print_u(b2u((((s >> 32) as uint) as f64) > 1e19))
+ print_u(b2u((((s / 2) as uint) as f64) > 1e19))
+ print_u(b2u((((s % 2) as uint) as f64) > 1e19))
+ print_u(b2u((((b as i8) as uint) as f64) > 1e19))
 
  // 10-arg FP + 12-arg mixed + sret indirect ABI
  puts("fp_abi:")
@@ -669,6 +677,43 @@ keep_odd(i uint, bound, digits *uint) bool:
  *digits=*digits*10+i
  i%2!=0
 
+// Regression: shrink-wrapped additive TCO with early return in lhs (BUG-CG1)
+sw_tco_lhs_ret(n uint) uint:
+ if n < 2: return n
+ (if n == 3 { return 99 } else: 1) + sw_tco_lhs_ret(n - 1)
+
+// Regression: additive TCO with early return inside self-call arg (BUG-CG4)
+add_tco_arg_ret(n uint) uint:
+ if n == 0: return 100
+ 5 + add_tco_arg_ret(if n == 1 { return 99 } else: n - 1)
+
+// Regression: sibling tail call passing &local must not UAF caller stack (BUG-CG2)
+sib_clobber(p *uint, depth uint) uint:
+ arr uint[32]
+ for i..32: arr[i] = 0xdeadbeef + i
+ if depth > 0: return sib_clobber(p, depth - 1)
+ *p
+
+sib_caller(v uint) uint:
+ x uint = v
+ p = &x
+ sib_clobber(p, 4)
+
+// Regression: AArch64 cold-guard hoisted-constant init order (BUG-CG3)
+cg_clobber(a, b, c, d, e, f, g, h uint) uint:
+ ((a * 3 + b * 5 + c * 7 + d * 11) ^ (e * 13 + f * 17 + g * 19 + h * 23)) + 0x5555555555555555
+
+cg_cold(x uint) uses io:
+ puts("CG_COLD")
+ _ = x
+
+cg_hot(a, n uint) uint uses io:
+ pre = a ^ 0x123456789abcdef0
+ if pre == 0: cg_cold(a)
+ s uint = pre
+ for i..n: s = (s ^ 0x123456789abcdef0) + (s ^ 0x123456789abcdef0) + i
+ s
+
 main() uses io:
  assert(invariant_calls(2)==6)
  // Rejected candidates still run the predicate. The upper bound is a snapshot.
@@ -726,6 +771,14 @@ main() uses io:
 
  puts("nested_else:")
  print_u(nested_else_loops())
+
+ puts("audit_cg_regressions:")
+ print_u(sw_tco_lhs_ret(5))
+ print_u(add_tco_arg_ret(2))
+ print_u(sib_caller(77))
+ _ = cg_clobber(1, 2, 3, 4, 5, 6, 7, 8)
+ print_u(cg_hot(0x123456789abcdef0, 4))
+ print_u(cg_hot(0x123456789abcdef1, 4))
 '''
 
 
@@ -843,6 +896,7 @@ id_i(x int) int: x
 id_u(x uint) uint: x
 id_i32(x i32) i32: x
 compound(x uint, y word) word { n=x; n>>=32; (n as word)+y }
+narrow(x word) byte: x >> 32
 
 mk_big(k uint) Big40:
  Big40{v=[k, k * 3 + 1, k * 7 + 2, k * 11 + 3, k * 13 + 5]}
@@ -872,8 +926,14 @@ main() word uses mem:
  h = h * 31 + ((i32min % id_i32(-1)) as uint)
  shs = [id_u(0), id_u(1), id_u(31), id_u(32), id_u(33), id_u(63), id_u(64), id_u(65)]
  u = id_u(0xfedcba9876543211); si = id_i(-0x123456789abcdef)
+ w = u as word
+ if narrow(w) != 0 || (w << 63) != 0 || (i32min >> 32) != -1: return 0
  for s in shs:
-  h = h * 17 + (u << s); h = h * 17 + (u >> s)
+  wide = u << s
+  left word[1] = [w]; left[0] <<= s
+  if left[0] != (wide as word) || (w >> s) != ((w as uint) >> s): return 0
+  if (i32min >> s) != ((i32min as int) >> s): return 0
+  h = h * 17 + wide; h = h * 17 + (u >> s)
   h = h * 17 + ((si << (s as int)) as uint); h = h * 17 + ((si >> (s as int)) as uint)
  if imin < id_i(0): h += 1
  if imin < id_i(-1): h += 2

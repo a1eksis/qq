@@ -244,7 +244,7 @@ emit_cmp64(g *RGen, op uint, sg bool) uses alloc:
 /// 32-bit binary op: lhs in `A0`, rhs in `T0`, output in `A0`.
 emit_bin32(g *RGen, op, ty uint) uses alloc:
  if g.sm.tys[ty].kind == K_FLOAT { set_err(g, "riscv32-raw: floating-point not supported on RV32IM"); return }
- emit_int_bin(g, op, ty)
+ rv32_opt.emit_int32_rr(g, op, ty, A0, A0, T0)
 
 /// 64-bit binary op: lhs in `(A0, A1)`, rhs in `(T0, T1)`, output in `(A0, A1)` or `A0` (cmp).
 emit_bin64(g *RGen, op, ty uint) uses alloc:
@@ -262,24 +262,6 @@ emit_bin64(g *RGen, op, ty uint) uses alloc:
   g.a.or_(T2, T0, T1); trap_if(g, BR_EQ, T2, ZERO, 0x10)
   g.a.mv(A2, T0); g.a.mv(A3, T1); call_rt(g, if sg: RT_SDIV64 else: RT_UDIV64)
   if op == BO_REM { g.a.mv(A0, A2); g.a.mv(A1, A3) }
-
-emit_bin32_imm(g *RGen, op, cty, v32 uint) uses alloc:
- sv int = v32 as i32; f12 = fits12(sv)
- if op == BO_ADD && f12 { if sv != 0: g.a.addi(A0, A0, sv); norm_reg(g, A0, cty); return }
- if op == BO_SUB && sv >= -2047 && sv <= 2048 { if sv != 0: g.a.addi(A0, A0, 0 - sv); norm_reg(g, A0, cty); return }
- if op == BO_AND && f12 { g.a.andi(A0, A0, sv); if !(cty == T_U8 && sv >= 0 && sv <= 255): norm_reg(g, A0, cty); return }
- if op == BO_OR && f12 { g.a.emit(enc_i(0x13, A0, 6, A0, sv)); norm_reg(g, A0, cty); return }
- if op == BO_XOR && f12 { g.a.xori(A0, A0, sv); norm_reg(g, A0, cty); return }
- if op == BO_SHL { sh = v32 & 31; if sh != 0: g.a.slli(A0, A0, sh); norm_reg(g, A0, cty); return }
- if op == BO_SHR { sh = v32 & 31; sg = g.sm.is_signed(cty); if sh != 0 { if sg: g.a.srai(A0, A0, sh) else: g.a.srli(A0, A0, sh) }; if sg: norm_reg(g, A0, cty); return }
- if (op == BO_DIV || op == BO_REM) && v32 != 0:
-  g.a.li(T0, v32)
-  if g.sm.is_signed(cty): if op == BO_DIV { g.a.div(A0, A0, T0) } else { g.a.rem(A0, A0, T0) }
-  else: if op == BO_DIV { g.a.divu(A0, A0, T0) } else { g.a.remu(A0, A0, T0) }
-  norm_reg(g, A0, cty); return
- if op == BO_EQ && v32 == 0 { g.a.seqz(A0, A0); return }
- if op == BO_NE && v32 == 0 { g.a.snez(A0, A0); return }
- g.a.li(T0, v32); emit_bin32(g, op, cty)
 
 _emit_bin(g *RGen, ex Expr, ty uint):
  op = ex.a

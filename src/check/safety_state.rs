@@ -274,6 +274,9 @@ impl Checker<'_> {
         }
         if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
         sc.forget_records(owner);
+        if writer.is_none_or(|(v, _)| v != owner) && self.string_param(sc, owner) {
+            st.alias.insert(owner);
+        }
         if st.borrows.is_empty() { return; }
         let (sp, raw) = (owner & SLICE_PARAM != 0, owner & !(SLICE_PARAM | ROW_TABLE));
         if sp && via.is_some_and(|t| self.copied_pointer(t)) { return; }

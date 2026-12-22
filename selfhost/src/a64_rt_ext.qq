@@ -54,8 +54,12 @@ emit_ext(a *Asm, used, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>,
  if _has(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_thread_spawn(a, imps, trap_pos)
  if _has(used, RT_TH_JOIN):
   p = _save1(a, 16, 0)
+  j_null = a.reserve()
   a.movz(1, 0, 0); call_imp(a, imps, "_pthread_join")
   a.cmp32(0, 31); a.movz(1, 0, 0); a.movn(2, 0, 0); a.csel(0, 1, 2, CC_EQ)
+  j_done = a.reserve()
+  a.patch_cbz_here(j_null, 0); a.movn(0, 0, 0)
+  a.patch_b_here(j_done)
   _rest1(a, 16, 0)
   rpos[RT_TH_JOIN] = p
  if _has(used, RT_SLEEP_NS): rpos[RT_SLEEP_NS] = _emit_sleep_ns(a, imps)
@@ -68,13 +72,13 @@ emit_ext(a *Asm, used, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>,
   rpos[RT_CPU_COUNT] = p
  if _has(used, RT_MU_NEW): rpos[RT_MU_NEW] = _emit_sync_new(a, imps, trap_pos, "_pthread_mutex_init")
  if _has(used, RT_MU_FREE): rpos[RT_MU_FREE] = _emit_sync_free(a, imps, "_pthread_mutex_destroy")
- if _has(used, RT_MU_LOCK): rimp[RT_MU_LOCK] = intern_imp(imps, "_pthread_mutex_lock")
- if _has(used, RT_MU_UNLOCK): rimp[RT_MU_UNLOCK] = intern_imp(imps, "_pthread_mutex_unlock")
+ if _has(used, RT_MU_LOCK): rpos[RT_MU_LOCK] = _emit_sync_op(a, imps, "_pthread_mutex_lock", false)
+ if _has(used, RT_MU_UNLOCK): rpos[RT_MU_UNLOCK] = _emit_sync_op(a, imps, "_pthread_mutex_unlock", false)
  if _has(used, RT_CV_NEW): rpos[RT_CV_NEW] = _emit_sync_new(a, imps, trap_pos, "_pthread_cond_init")
  if _has(used, RT_CV_FREE): rpos[RT_CV_FREE] = _emit_sync_free(a, imps, "_pthread_cond_destroy")
- if _has(used, RT_CV_WAIT): rimp[RT_CV_WAIT] = intern_imp(imps, "_pthread_cond_wait")
- if _has(used, RT_CV_SIG): rimp[RT_CV_SIG] = intern_imp(imps, "_pthread_cond_signal")
- if _has(used, RT_CV_BCAST): rimp[RT_CV_BCAST] = intern_imp(imps, "_pthread_cond_broadcast")
+ if _has(used, RT_CV_WAIT): rpos[RT_CV_WAIT] = _emit_sync_op(a, imps, "_pthread_cond_wait", true)
+ if _has(used, RT_CV_SIG): rpos[RT_CV_SIG] = _emit_sync_op(a, imps, "_pthread_cond_signal", false)
+ if _has(used, RT_CV_BCAST): rpos[RT_CV_BCAST] = _emit_sync_op(a, imps, "_pthread_cond_broadcast", false)
  if _has(used, RT_TCP_LISTEN): rpos[RT_TCP_LISTEN] = _emit_tcp_listen(a, imps, cstr_pos)
  if _has(used, RT_TCP_PORT): rpos[RT_TCP_PORT] = _emit_tcp_local_port(a, imps)
  if _has(used, RT_TCP_ACCEPT): rpos[RT_TCP_ACCEPT] = _emit_tcp_accept(a, imps)
@@ -97,6 +101,7 @@ _emit_thread_spawn(a *Asm, imps *Vec<str>, trap_pos uint) uint:
  _rest2(a, 32, 0)
  p = _save3(a, 64, 16) // [0]=tid
  a.mov_reg(19, 0); a.mov_reg(20, 1)
+ j_null = a.reserve()
  a.movz(0, 16, 0); call_imp(a, imps, "_malloc"); a.mov_reg(21, 0)
  j_oom = a.reserve()
  a.stp_off(19, 20, 21, 0)
@@ -105,7 +110,8 @@ _emit_thread_spawn(a *Asm, imps *Vec<str>, trap_pos uint) uint:
  a.adr(2, ((tramp as int) - (a.pos() as int)) * 4)
  a.mov_reg(3, 21); call_imp(a, imps, "_pthread_create")
  a.cmp32(0, 31); j_ok = a.reserve()
- a.mov_reg(0, 21); call_imp(a, imps, "_free"); a.movz(0, 0, 0)
+ a.mov_reg(0, 21); call_imp(a, imps, "_free")
+ a.patch_cbz_here(j_null, 19); a.movz(0, 0, 0)
  j_done = a.reserve()
  a.patch_cc_here(j_ok, CC_EQ)
  a.ldr_uoff(0, 31, 8, 0)
@@ -144,6 +150,15 @@ _emit_sync_free(a *Asm, imps *Vec<str>, sym str) uint:
  call_imp(a, imps, sym); a.mov_reg(0, 19); call_imp(a, imps, "_free")
  a.patch_cbz_here(j_null, 19)
  _rest2(a, 32, 0)
+ p
+
+_emit_sync_op(a *Asm, imps *Vec<str>, sym str, two bool) uint:
+ p = _save1(a, 16, 0)
+ j0 = a.reserve(); j1 = if two: a.reserve() else: 0
+ call_imp(a, imps, sym)
+ a.patch_cbz_here(j0, 0)
+ if two: a.patch_cbz_here(j1, 1)
+ _rest1(a, 16, 0)
  p
 
 _emit_tcp_accept(a *Asm, imps *Vec<str>) uint:

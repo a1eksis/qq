@@ -110,55 +110,65 @@ _write_fp(st *_ASt, rd uint):
  if idx < 20 && (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
 
 /// Marks callee-saved register writes for instructions not handled as frame save/restore.
-_track_other_writes(st *_ASt, w uint):
+/// Returns `false` if the instruction performs an untracked write to SP (`r31`).
+_track_other_writes(st *_ASt, w uint) bool:
  op0 = (w >> 25) & 15
  if op0 == 8 || op0 == 9:
   op1 = (w >> 23) & 7
-  // ADDS/SUBS/ANDS with rd==31 write XZR, not SP; ADD/SUB imm rd==31 handled earlier.
+  // ADDS/SUBS/ANDS with rd==31 write XZR; non-S ADD/SUB/AND/ORR/EOR imm with rd==31 write SP!
   rd = w & 31
-  if op1 == 2 && ((w >> 29) & 1) != 0 && rd == 31: return
-  if op1 == 4 && ((w >> 29) & 3) == 3 && rd == 31: return
+  if op1 == 2 && rd == 31: return ((w >> 29) & 1) != 0
+  if op1 == 4 && rd == 31: return ((w >> 29) & 3) == 3
   if rd < 31: _write_gpr(st, rd)
-  return
+  return true
  if op0 == 5 || op0 == 13:
   rd = w & 31
-  if (w & 0x1fe00400) == 0x1a400000: return // CCMP/CCMN
+  if (w & 0x1fe00400) == 0x1a400000: return true // CCMP/CCMN
+  if (w & 0x1fe00000) == 0x0b200000 && ((w >> 29) & 1) == 0 && rd == 31: return false
   if rd < 31: _write_gpr(st, rd)
-  return
+  return true
  if op0 == 4 || op0 == 6 || op0 == 12 || op0 == 14:
-  // Loads write Rt (and Rt2 for LDP); stores do not write GPR/FP except post/pre base writeback.
+  // Loads write Rt (and Rt2 for LDP); pre/post-index writeback also writes Rn.
   if (w & 0x3b000000) == 0x18000000:
    if ((w >> 26) & 1) != 0: _write_fp(st, w & 31) else: _write_gpr(st, w & 31)
-   return
+   return true
   if (w & 0x3a000000) == 0x28000000:
+   md = (w >> 23) & 3; rn = (w >> 5) & 31
+   if md == 1 || md == 3 { if rn == 31 { return false }; _write_gpr(st, rn) }
    if ((w >> 22) & 1) != 0:
     if ((w >> 26) & 1) != 0 { _write_fp(st, w & 31); _write_fp(st, (w >> 10) & 31) }
     else { _write_gpr(st, w & 31); _write_gpr(st, (w >> 10) & 31) }
-   return
+   return true
   if (w & 0x3b000000) == 0x39000000 || (w & 0x3b200000) == 0x38000000 || (w & 0x3b200c00) == 0x38200800:
+   if (w & 0x3b200000) == 0x38000000 && (((w >> 10) & 3) == 1 || ((w >> 10) & 3) == 3):
+    rn = (w >> 5) & 31; if rn == 31 { return false }; _write_gpr(st, rn)
    opc = (w >> 22) & 3
    if opc != 0:
     if ((w >> 26) & 1) != 0: _write_fp(st, w & 31) else: _write_gpr(st, w & 31)
-   return
+   return true
   if (w & 0x3f200c00) == 0x38200000 || (w & 0x3f000000) == 0x08000000:
    rt = w & 31
    if rt < 31: _write_gpr(st, rt)
    if (w & 0x3f000000) == 0x08000000 && ((w >> 22) & 1) == 0:
     rs = (w >> 16) & 31
     if rs < 31: _write_gpr(st, rs)
-   return
+   return true
+  if (w & 0xbf800000) == 0x0c800000 || (w & 0xbf800000) == 0x0d800000:
+   rn = (w >> 5) & 31; if rn == 31 { return false }; _write_gpr(st, rn)
+  return true
  if op0 == 7 || op0 == 15:
   // FP compare writes NZCV only.
-  if (w & 0xff20fc1f) == 0x1e202000 || (w & 0xff20fc1f) == 0x1e202008: return
+  if (w & 0xff20fc1f) == 0x1e202000 || (w & 0xff20fc1f) == 0x1e202008: return true
   // FP-to-int conversions and FMOV GPR<-FP write GPR rd.
   if (w & 0x5f200000) == 0x1e200000 && ((w >> 16) & 0x1f) != 0 && ((w >> 10) & 63) == 0:
    op = (w >> 16) & 7; rm = (w >> 19) & 3
    if (rm == 0 && (op == 0 || op == 1 || op == 4 || op == 5 || op == 6)) || (rm == 1 && (op == 0 || op == 1 || op == 6)) || (rm == 2 && (op == 0 || op == 1)) || (rm == 3 && (op == 0 || op == 1)):
-    _write_gpr(st, w & 31); return
+    _write_gpr(st, w & 31); return true
   // UMOV/SMOV (SIMD to GPR)
   if (w & 0xbfe0fc00) == 0x0e003c00 || (w & 0xbfe0fc00) == 0x0e002c00:
-   _write_gpr(st, w & 31); return
+   _write_gpr(st, w & 31); return true
   _write_fp(st, w & 31)
+ true
 
 /// Checks frame/SP/callee-saved invariants for one discovered function entry.
 _check_fn(p const *byte, text_off, n, f_entry, stubs_s, stubs_e uint, has_stubs bool, is_fn, is_nr, lit *Vec<uint>, vgen, vcnt, vsv, vdr *Vec<uint>, vsp *Vec<int>, gen uint, wl *Vec<_ASt>) (bool, str, uint) uses alloc mem:
@@ -291,7 +301,7 @@ _check_fn(p const *byte, text_off, n, f_entry, stubs_s, stubs_e uint, has_stubs 
      if is_ld { _rest_reg(&st, i1, addr); if !is_fp && rt == 16: st.x16_ok = false }
      else { _save_reg(&st, i1, addr) }
      pc++; continue
-   _track_other_writes(&st, w)
+   if !_track_other_writes(&st, w): return (false, "untracked SP modification", text_off + pc * 4)
    pc++
    if pc < n && pc != f_entry && _bget(is_fn, pc) && st.sp == 0 && st.sv == 0 && st.dirty == 0: break
  (true, "", 0)
@@ -379,7 +389,7 @@ _verify_text(p const *byte, text_off, text_sz, text_va, entry_w, stubs_s, stubs_
     pages = _sext((immhi << 2) | immlo, 21)
     pc_page = (text_va + i * 4) & ~0xfff
     va = ((pc_page as int) + (pages << 12) + (((nw >> 10) & 0xfff) as int)) as uint
-    if va >= text_va && va < text_va + text_sz && ((va - text_va) & 3) == 0:
+    if va >= text_va && va - text_va < text_sz && ((va - text_va) & 3) == 0:
      tw = (va - text_va) / 4
      if !_bget(&lit, tw) && !_bget(&is_fn, tw) { _bset(&is_fn, tw); fn_list.push(tw) }
  // Pass 3: discover noreturn functions, then verify abstract SP/FP & callee-saved frames.

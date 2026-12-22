@@ -304,6 +304,15 @@ impl Checker<'_> {
         Some(arg.value)
     }
 
+    // An indirect store can replace an input string without adding a local owner.
+    pub(in super::super) fn string_param(&self, sc: &SCtx, v: VarId) -> bool {
+        if sc.params.get(&v) != Some(&true) { return false; }
+        // Ordinary parameters occupy consecutive IDs after the receiver and captures.
+        let (Some(fid), Some(&first)) = (sc.auto.caller, sc.decl_vids.get(&(0, 1))) else { return false };
+        v.checked_sub(first).and_then(|i| self.fns[fid.0 as usize].params.get(i as usize))
+            .is_some_and(|p| p.1 == self.types.str_)
+    }
+
     pub(in super::super) fn string_record_init(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, st: &State, id: ExprId) -> bool {
         if sc.in_trust || sc.fn_has_mem || sc.defer_base != 0 { return false; }
         let Some(count) = self.string_fields(sum, self.expr_ty[id.0 as usize]) else { return false };

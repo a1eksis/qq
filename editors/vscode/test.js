@@ -9,6 +9,8 @@ exports.checkReader = async function (bytes) {
       assert.ok(!view.paused && !view.mixed, view.text)
       return view.text
     }
+    const task = read('struct Triple: x,y,z uint\n_submit<F>(t Triple,job F) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n', style)
+    assert.ok(!task.paused && !task.mixed && task.lines.every((n, i, lines) => !i || lines[i - 1] <= n), task.text)
     const update = project('mut total = 0\nset(x uint) uses state: total=x')
     assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
     const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')

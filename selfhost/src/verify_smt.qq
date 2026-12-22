@@ -238,7 +238,7 @@ _pure_ex(ctx *Ctx, sm *Sema, pf *Vec<byte>, id, dep uint) bool:
  if k == EK_CALL { ed = ex.d; eiv = ex.ival; ci = &sm.einfo[ea]; ok = if ci.rk == RK_BUILTIN: is_pure_bi(ci.r1) elif ci.rk == RK_FN: fn_is_pure(ctx, sm, pf, ci.r1, dep + 1) else: false; if !ok { return false }; for i..eiv { if !_pure_ex(ctx, sm, pf, ctx.cargs[ed + i].val, dep) { return false } }; return true }
  if k == EK_IF { ifd = ctx.ifs[ea]; if !_pure_ex(ctx, sm, pf, ifd.cond, dep) || !_pure_blk(ctx, sm, pf, ifd.th_s, ifd.th_n, dep) { return false }; for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; if !_pure_ex(ctx, sm, pf, el.cond, dep) || !_pure_blk(ctx, sm, pf, el.b_s, el.b_n, dep) { return false } }; return _pure_blk(ctx, sm, pf, ifd.eb_s, ifd.eb_n, dep) }
  if k == EK_MATCH { if !_pure_ex(ctx, sm, pf, ea, dep) { return false }; for j..ec { ar = ctx.arms[eb + j]; if !_pure_blk(ctx, sm, pf, ar.b_s, ar.b_n, dep) { return false } }; return true }
- !(k in EK_TRUST, EK_CATCH)
+ !(k in EK_TRUST, EK_CATCH, EK_LAMBDA)
 _pure_blk(ctx *Ctx, sm *Sema, pf *Vec<byte>, s, n, dep uint) bool:
  for i..n:
   st = &ctx.stmts[ctx.ids[s + i]]; k = st.kind; sa = st.a; sb = st.b; sc = st.c
@@ -282,6 +282,7 @@ walk_ex(ctx *Ctx, sm *Sema, pf *Vec<byte>, id uint, w *Walk, dir bool, fsv *Vec<
  elif k == EK_MATCH { _walk_match(ctx, sm, pf, ea, eb, ec, w, dir, fsv, nloc) }
  elif k == EK_TRUST { walk_blk(ctx, sm, pf, ea, eb, w, dir, fsv, nloc) }
  elif k == EK_CATCH { walk_ex(ctx, sm, pf, ea, w, dir, fsv, nloc); for i..ec { ca = ctx.carms[eb + i]; walk_blk(ctx, sm, pf, ca.b_s, ca.b_n, w, dir, fsv, nloc) } }
+ elif k == EK_LAMBDA { ei = &sm.einfo[id]; if ei.rk == RK_CLOSURE { if w.want_mut { w.mem = true }; for ci..ei.r4 { ol = sm.caps[ei.r3 + ci].outer_lid; if ol < 64 { if w.want_mut { w.mask |= 1 << ol } else { w.addr |= 1 << ol } } } } }
 _walk_if(ctx *Ctx, sm *Sema, pf *Vec<byte>, if_id uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc { ifd = ctx.ifs[if_id]; walk_ex(ctx, sm, pf, ifd.cond, w, dir, fsv, nloc); if w.want_mut && ifd.has_bind && sm.if_var[if_id] < 64 { w.mask |= 1 << sm.if_var[if_id] }; walk_blk(ctx, sm, pf, ifd.th_s, ifd.th_n, w, dir, fsv, nloc); for i..ifd.el_n { el = ctx.elifs[ifd.el_s + i]; walk_ex(ctx, sm, pf, el.cond, w, dir, fsv, nloc); if w.want_mut && el.has_bind && sm.elif_var[ifd.el_s + i] < 64 { w.mask |= 1 << sm.elif_var[ifd.el_s + i] }; walk_blk(ctx, sm, pf, el.b_s, el.b_n, w, dir, fsv, nloc) }; walk_blk(ctx, sm, pf, ifd.eb_s, ifd.eb_n, w, dir, fsv, nloc) }
 _walk_match(ctx *Ctx, sm *Sema, pf *Vec<byte>, sc uint, a_s uint, a_n uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc { walk_ex(ctx, sm, pf, sc, w, dir, fsv, nloc); for j..a_n { ar = ctx.arms[a_s + j]; if w.want_mut { for q..ar.p_n { pi = &sm.pinfo[ar.p_s + q]; for r..pi.b_n { pb = sm.pbinds[pi.b_s + r]; if pb.var_id < 64 { w.mask |= 1 << pb.var_id } } } }; walk_blk(ctx, sm, pf, ar.b_s, ar.b_n, w, dir, fsv, nloc) } }
 walk_blk(ctx *Ctx, sm *Sema, pf *Vec<byte>, s uint, n uint, w *Walk, dir bool, fsv *Vec<FSlot>, nloc uint) uses alloc:

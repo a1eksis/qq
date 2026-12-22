@@ -4,10 +4,11 @@ import ast.*
 struct Walk:
  ctx const *Ctx
  counts *map.StrMap
+ structs map.StrMap
  gen uint
  names,fields Vec<str>
- in_const,in_lambda bool
-Walk.close() uses alloc { names.close(); fields.close() }
+ in_const,in_lambda,structs_ready bool
+Walk.close() uses alloc { structs.close(); names.close(); fields.close() }
 
 // Before walking bodies, rule out modules with no matching binding.
 struct Start: stmts,pats,params,fields,lam_params,strs,ifs,elifs uint
@@ -46,13 +47,16 @@ Walk._implicit(name str) bool:
  false
 
 Walk._fields(m Mod,name str) uses alloc mem:
- for i..m.decl_n:
-  d=ctx.decls[m.decl_s+i]
-  if d.kind!=DK_STRUCT || d.name!=name: continue
+ if !structs_ready:
+  structs_ready=true
+  for i..m.decl_n:
+   d=ctx.decls[m.decl_s+i]
+   if d.kind==DK_STRUCT && structs.get(d.name)==none: structs.set(d.name,m.decl_s+i)
+ if di=structs.get(name):
+  d=ctx.decls[di]
   for j..d.d:
    field=ctx.fields[d.c+j].name
    if _pending(field): fields.push(field)
-  return
 
 Walk._params(m Mod,f FnDecl) uses alloc mem:
  if f.recv.len>0: _fields(m,f.recv)

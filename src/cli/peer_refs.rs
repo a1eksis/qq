@@ -1,14 +1,20 @@
 //! A field access needs a peer file only when its base is not a bound value.
-use crate::ast::{Arena, Decl, Expr, ExprId, Module, Param, StmtId, TypeExpr, visit::Visit};
-use std::collections::BTreeSet;
+use crate::ast::{Arena, Decl, Expr, ExprId, FieldDecl, Module, Param, StmtId, TypeExpr, visit::Visit};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // Keep peer order deterministic and visit only expressions reachable from this module.
 pub(super) fn collect<'a>(arena: &'a Arena, module: &'a Module) -> BTreeSet<&'a str> {
-    let mut w = Peers { arena, module, refs: BTreeSet::new(), names: Vec::new(), fields: Vec::new(), in_const: false };
+    let mut top_names = HashSet::new();
+    let mut structs: HashMap<&'a str, &'a [FieldDecl]> = HashMap::new();
     for d in &module.decls {
-        if let Decl::Const { name, .. } | Decl::Global { name, .. } = d { w.bind(name); }
+        match d {
+            Decl::Const { name, .. } | Decl::Global { name, .. } => { top_names.insert(name.as_str()); }
+            Decl::Struct { name, fields, .. } => { structs.entry(name.as_str()).or_insert(fields.as_slice()); }
+            _ => {}
+        }
     }
-    let mark = w.names.len();
+    let mut w = Peers { arena, structs, top_names, refs: BTreeSet::new(), names: Vec::new(), fields: Vec::new(), in_const: false };
+    let mark = 0;
     for d in &module.decls {
         match d {
             Decl::Const { value, ty, .. } => {
@@ -49,7 +55,8 @@ pub(super) fn collect<'a>(arena: &'a Arena, module: &'a Module) -> BTreeSet<&'a 
 
 struct Peers<'a> {
     arena: &'a Arena,
-    module: &'a Module,
+    structs: HashMap<&'a str, &'a [FieldDecl]>,
+    top_names: HashSet<&'a str>,
     refs: BTreeSet<&'a str>,
     names: Vec<&'a str>,
     fields: Vec<&'a str>,
@@ -93,11 +100,8 @@ impl<'a> Peers<'a> {
     }
 
     fn members(&mut self, ty: &str) {
-        for d in &self.module.decls {
-            if let Decl::Struct { name, fields, .. } = d && name == ty {
-                for f in fields { self.fields.push(&f.name); }
-                break;
-            }
+        if let Some(fields) = self.structs.get(ty) {
+            for f in *fields { self.fields.push(&f.name); }
         }
     }
 }
@@ -109,7 +113,7 @@ impl<'a> Visit<'a> for Peers<'a> {
     fn qualified_pattern(&mut self, prefix: &'a str) { self.refs.insert(prefix); }
 
     fn assign(&mut self, name: &'a str) {
-        if !self.fields.contains(&name) { self.bind(name); }
+        if !self.fields.contains(&name) && !self.top_names.contains(name) { self.bind(name); }
     }
 
     fn expr(&mut self, id: ExprId) {
@@ -118,7 +122,7 @@ impl<'a> Visit<'a> for Peers<'a> {
             Expr::Ident(n) => self.prelude(n),
             Expr::Field { base, name } => {
                 if let Expr::Ident(n) = self.arena.get_expr(*base).0 {
-                    if (self.in_const && name != "len") || (!self.names.contains(&n.as_str()) && !self.fields.contains(&n.as_str())) {
+                    if (self.in_const && name != "len") || (!self.top_names.contains(n.as_str()) && !self.names.contains(&n.as_str()) && !self.fields.contains(&n.as_str())) {
                         self.refs.insert(n);
                     }
                 } else if crate::check::is_any_type_prop(name) || matches!(name.as_str(), "fields" | "variants") {

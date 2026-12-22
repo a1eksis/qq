@@ -103,7 +103,7 @@ _mut_ex(v *Ver, id uint, w *Walk, dir bool):
   if k == EK_MATCH { _mut_ex(v, ea, w, dir); for j..ec { ar = &v.ctx.arms[eb + j]; ps0 = ar.p_s; pn0 = ar.p_n; bs0 = ar.b_s; bn0 = ar.b_n; for q..pn0 { pi = &v.sm.pinfo[ps0 + q]; for r..pi.b_n { pb = v.sm.pbinds[pi.b_s + r]; if pb.var_id < 64 { w.mask |= 1 << pb.var_id } } }; _mut_blk(v, bs0, bn0, w, dir) }; return }
   if k == EK_TRUST { _mut_blk(v, ea, eb, w, dir); return }
   if k == EK_CATCH { _mut_ex(v, ea, w, dir); for i..ec { ca = &v.ctx.carms[eb + i]; cs0 = ca.b_s; cn0 = ca.b_n; _mut_blk(v, cs0, cn0, w, dir) }; return }
-  return
+  if k == EK_LAMBDA { ei = &v.sm.einfo[cur]; if ei.rk == RK_CLOSURE { w.mem = true; for ci..ei.r4 { ol = v.sm.caps[ei.r3 + ci].outer_lid; if ol < 64 { w.mask |= 1 << ol } } } }; return
 _mut_if(v *Ver, if_id uint, w *Walk, dir bool) { ifd = &v.ctx.ifs[if_id]; c0 = ifd.cond; hb = ifd.has_bind; ts = ifd.th_s; tn = ifd.th_n; els = ifd.el_s; eln = ifd.el_n; es = ifd.eb_s; en = ifd.eb_n; _mut_ex(v, c0, w, dir); if hb && v.sm.if_var[if_id] < 64 { w.mask |= 1 << v.sm.if_var[if_id] }; _mut_blk(v, ts, tn, w, dir); for i..eln { el = &v.ctx.elifs[els + i]; ec0 = el.cond; ehb = el.has_bind; bs0 = el.b_s; bn0 = el.b_n; _mut_ex(v, ec0, w, dir); if ehb && v.sm.elif_var[els + i] < 64 { w.mask |= 1 << v.sm.elif_var[els + i] }; _mut_blk(v, bs0, bn0, w, dir) }; _mut_blk(v, es, en, w, dir) }
 _mut_blk(v *Ver, s, n uint, w *Walk, dir bool):
  for i..n:
@@ -210,8 +210,8 @@ _refine(v *Ver, e *Env, id uint, tr bool) uses alloc:
  elif k == EK_UNARY && ea == UO_NOT { _refine(v, e, eb, !tr) }
  elif k == EK_BINARY && ((ea == BO_LAND && tr) || (ea == BO_LOR && !tr)) { _refine(v, e, eb, tr); if v.ctx.exprs[eb].kind > EK_DOTIDENT && !_expr_pure(v.ctx, eb) { mw = Walk{want_mut=true}; _mut_ex(v, eb, &mw, false); if mw.mem || mw.mask != 0 || mw.self_mask != 0 { _havoc_mut_force(v, e, mw) } }; _refine(v, e, ec, tr) }
  elif k == EK_BINARY && BO_EQ <= ea <= BO_GE { _refine_cmp(v, e, ea, eb, ec, tr) }
- elif k == EK_CHAINED && tr && ed > 0 && eb > ed { for i..ed { _refine_cmp(v, e, v.ctx.ids[ec + i], v.ctx.ids[ea + i], v.ctx.ids[ea + i + 1], true) } }
- elif k == EK_IN && ec > 0 { if !tr { for i..ec { _refine_cmp(v, e, BO_NE, ea, v.ctx.ids[eb + i], true) } } else { ae = _eval(v, e, ea); if ae.slot != NO { jv = v_empty(); for i..ec { jv = v_join(jv, _eval(v, e, v.ctx.ids[eb + i]).v) }; env_set(e, ae.slot, v_meet(e.vals[ae.slot], jv)) } } }
+ elif k == EK_CHAINED && tr && ed > 0 && eb > ed && _expr_pure(v.ctx, id) { for i..ed { _refine_cmp(v, e, v.ctx.ids[ec + i], v.ctx.ids[ea + i], v.ctx.ids[ea + i + 1], true) } }
+ elif k == EK_IN && ec > 0 && _expr_pure(v.ctx, id) { if !tr { for i..ec { _refine_cmp(v, e, BO_NE, ea, v.ctx.ids[eb + i], true) } } else { ae = _eval(v, e, ea); if ae.slot != NO { jv = v_empty(); for i..ec { jv = v_join(jv, _eval(v, e, v.ctx.ids[eb + i]).v) }; env_set(e, ae.slot, v_meet(e.vals[ae.slot], jv)) } } }
  elif k == EK_IDENT { ei = &v.sm.einfo[id]; erk = ei.rk; er1 = ei.r1; ety = ei.ty; if erk == RK_LOCAL && er1 < e.nloc { if ety == T_BOOL { env_set(e, er1, v_meet(e.vals[er1], v_exact(if tr: 1 else: 0))) } elif v.sm.is_int(ety) || v.sm.is_ptr(ety) { if tr { pr = refine_pair(R_NE, e.vals[er1], v_exact(0)); if pr.ok { env_set(e, er1, pr.a) } else { e.dead = true } } else { env_set(e, er1, v_meet(e.vals[er1], v_exact(0))) } } } }
  elif k > EK_DOTIDENT && !_expr_pure(v.ctx, id) { mw = Walk{want_mut=true}; _mut_ex(v, id, &mw, false); if mw.mem || mw.mask != 0 || mw.self_mask != 0 { _havoc_mut_force(v, e, mw) } }
  v.peek = op
@@ -346,7 +346,7 @@ _exec_stmt(v *Ver, e *Env, sid uint) uses alloc:
  elif k == SK_IF { v.in_tail = tail; _exec_if(v, e, sa, 0) }
  elif k == SK_MATCH { v.in_tail = tail; _exec_match(v, e, sa, sb, sc, 0) }
  elif k == SK_WHILE:
-  w = Walk{want_mut=true}; _mut_blk(v, sb, sc, &w, true); if sfl && svid < 64 { w.mask |= 1 << svid }; base = v.inv_st.len
+  w = Walk{want_mut=true}; _mut_ex(v, sa, &w, true); _mut_blk(v, sb, sc, &w, true); if sfl && svid < 64 { w.mask |= 1 << svid }; base = v.inv_st.len
   if sf > 0 { if sfl { ee = _env_clone(v, e); if svid < ee.nloc { env_assign(&ee, svid, v_for_ty(v.sm, svty)) }; base = _begin_invs(v, &ee, se, sf); _env_put(v, ee) } else { base = _begin_invs(v, e, se, sf) } }
   pre = _env_clone(v, e); spv = if v.has_smt: _pv_snap(v) else: 0; t0 = v.elid_trail.len; _havoc_mut(v, e, w); e.br = true; e.over = true
   cands Rel[8]; nc = 0; imask = 0; if !sfl { imask = _loop_ind(v, &pre, e, sa, sb, sc, w, cands[..], &nc); for j..nc { if (imask & (1 << j)) != 0 { _ = env_add_rel(e, cands[j].a, cands[j].op, cands[j].b) } } }
@@ -360,7 +360,7 @@ _exec_stmt(v *Ver, e *Env, sid uint) uses alloc:
   if !sfl && !w.brk { for j..nc { if (imask & (1 << j)) != 0 { _ = env_add_rel(e, cands[j].a, cands[j].op, cands[j].b) } }; if sf > 0 && ok { _ = _refine_invs(v, e, se, sf, true) }; _refine(v, e, sa, false); if v.has_smt { _ = _push_pc(v, sa, true) } }
  elif k == SK_FOR_RANGE || k == SK_FOR_ITER:
   ir = k == SK_FOR_RANGE; incl = ir && sfl; if !ir { _ = _eval(v, e, sa) }
-  lo = if ir: _eval(v, e, sa) else: _ev_x(0); hi = if ir: _eval(v, e, sb) else: _len_of(v, e, sa, v.sm.einfo[sa].ty)
+  lo = if ir: _eval(v, e, sa) else: _ev_x(0); hi = if ir: _eval(v, e, sb) else: _len_of(v, e, sa, v.sm.einfo[sa].ty); if ir && sb != NO && !_expr_pure(v.ctx, sb) { lo.slot = NO }
   if (if incl: lo.v.lo > hi.v.hi else: lo.v.lo >= hi.v.hi) || (lo.slot != NO && hi.slot != NO && env_check_rel(e, hi.slot, if incl: R_LTU else: R_LEU, lo.slot) == CM_TRUE) { return }
   iv = if ir: svid elif sfl: sv2 else: NO; filter = if ir: sflt as uint else: sb; stf = sf; base = v.inv_st.len
   if filter == NO && stf > 0 { ee = _env_clone(v, e); env_loop_entry(&ee, iv, lo, hi, incl); if !ir && svid < ee.nloc { env_assign(&ee, svid, v_for_ty(v.sm, svty)) }; base = _begin_invs(v, &ee, se, stf); _env_put(v, ee) }

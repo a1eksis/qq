@@ -6,15 +6,19 @@ Open a `.qq` file for syntax highlighting, one-space indentation and doc comment
 
 [Install qq](https://qq-lang.com/install/) for the language server. Restart VS Code after changing PATH or set `qq.executablePath` to the absolute path of `qq` in User Settings. If you built the compiler yourself, keep the matching `std/` alongside `bin/`.
 
-To build the extension, put that compiler on PATH. The build uses it to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js, Python 3, and the VS Code CLI installed, run
+Download the `.vsix` for your version of qq from [Releases](https://github.com/qq-core/qq/releases). In VS Code, open Extensions, choose **… → Install from VSIX…** and select the file. Repeat this step to update the extension.
+
+Use **qq: Restart Language Server** after changing the executable. Check **Output → qq** if the server fails to start.
+
+### Build from source
+
+Check out the [qq source](../../) at the tag matching `qq --version`. The build uses `qq` on PATH to compile the reading pane’s parser to WebAssembly. From `editors/vscode` with Node.js, Python 3 and the VS Code CLI installed, run
 
 ```sh
 npm ci
 npm run package
 code --install-extension qq.vsix
 ```
-
-Use **qq: Restart Language Server** after changing the executable. Check **Output → qq** if the server fails to start.
 
 ## Try it
 

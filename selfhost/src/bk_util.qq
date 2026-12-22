@@ -303,3 +303,78 @@ pkg split_plan(sm *Sema,sid uint,redirect uint=NO) ?Split:
  if sm.ctx.exprs[first].kind!=EK_STR:
   if sm.ctx.exprs[src].kind!=EK_IDENT || sm.einfo[src].rk!=RK_LOCAL || !is_local(sm,first,sm.einfo[src].r1): return none
  Split{=src =ch =left =right =first =last =rev}
+
+/// Bitmask of control/cleanup constructs inside an expression: bit 0 = early exit (`return`/`fail`/`?`), bit 1 = `defer`/`use`/`with`.
+pkg expr_ctl_mask(ctx *Ctx, id uint) uint:
+ if id == NO || id >= ctx.exprs.len: return 0
+ ex = ctx.exprs[id]; k = ex.kind
+ if k == EK_UNARY || k == EK_CAST: return expr_ctl_mask(ctx, ex.b)
+ if k == EK_BINARY: return expr_ctl_mask(ctx, ex.b) | expr_ctl_mask(ctx, ex.c)
+ if k == EK_INDEX || k == EK_COALESCE: return expr_ctl_mask(ctx, ex.a) | expr_ctl_mask(ctx, ex.b)
+ if k == EK_DEREF || k == EK_FIELD || k == EK_ADDROF: return expr_ctl_mask(ctx, ex.a)
+ if k == EK_TRY: return 1 | expr_ctl_mask(ctx, ex.a)
+ if k == EK_SLICE: return expr_ctl_mask(ctx, ex.a) | expr_ctl_mask(ctx, ex.b) | expr_ctl_mask(ctx, ex.c)
+ if k == EK_CALL:
+  m = expr_ctl_mask(ctx, ex.a)
+  for i..ex.ival: m |= expr_ctl_mask(ctx, ctx.cargs[ex.d + i].val)
+  return m
+ if k == EK_CHAINED || k == EK_ARRAY:
+  m = 0; for i..ex.b { m |= expr_ctl_mask(ctx, ctx.ids[ex.a + i]) }; return m
+ if k == EK_IN:
+  m = expr_ctl_mask(ctx, ex.a); for i..ex.c { m |= expr_ctl_mask(ctx, ctx.ids[ex.b + i]) }; return m
+ if k == EK_FSTR:
+  m = 0; for i..ex.c { m |= expr_ctl_mask(ctx, ctx.ids[ex.a + i]) }; return m
+ if k == EK_STRUCT:
+  m = 0; for i..ex.c { m |= expr_ctl_mask(ctx, ctx.lfields[ex.b + i].val) }; return m
+ if k == EK_IF:
+  d = ctx.ifs[ex.a]
+  m = expr_ctl_mask(ctx, d.cond) | blk_ctl_mask(ctx, d.th_s, d.th_n) | blk_ctl_mask(ctx, d.eb_s, d.eb_n)
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; m |= expr_ctl_mask(ctx, el.cond) | blk_ctl_mask(ctx, el.b_s, el.b_n) }
+  return m
+ if k == EK_MATCH:
+  m = expr_ctl_mask(ctx, ex.a)
+  for i..ex.c { ar = ctx.arms[ex.b + i]; m |= blk_ctl_mask(ctx, ar.b_s, ar.b_n) }
+  return m
+ if k == EK_TRUST: return blk_ctl_mask(ctx, ex.a, ex.b)
+ if k == EK_CATCH:
+  m = expr_ctl_mask(ctx, ex.a)
+  for i..ex.c { ca = ctx.carms[ex.b + i]; m |= blk_ctl_mask(ctx, ca.b_s, ca.b_n) }
+  return m
+ 0
+
+/// Bitmask of control/cleanup constructs inside a statement block (same bits as `expr_ctl_mask`).
+pkg blk_ctl_mask(ctx *Ctx, s, n uint) uint:
+ m = 0
+ for i..n:
+  st = ctx.stmts[ctx.ids[s + i]]; k = st.kind
+  if k == SK_RETURN: m |= 1 | expr_ctl_mask(ctx, st.a)
+  elif k == SK_FAIL: m |= 1 | expr_ctl_mask(ctx, st.a)
+  elif k == SK_DEFER: m |= 2 | blk_ctl_mask(ctx, st.a, st.b)
+  elif k == SK_USE || k == SK_WITH: m |= 2 | expr_ctl_mask(ctx, st.a)
+  elif k == SK_GUARD:
+   if st.b == GK_RETURN || st.b == GK_FAIL: m |= 1
+   m |= expr_ctl_mask(ctx, st.a) | expr_ctl_mask(ctx, st.c)
+  elif k == SK_EXPR || k == SK_INCDEC: m |= expr_ctl_mask(ctx, st.a)
+  elif k == SK_ASSIGN: m |= expr_ctl_mask(ctx, st.a) | expr_ctl_mask(ctx, st.c)
+  elif k == SK_DECL: m |= expr_ctl_mask(ctx, st.b)
+  elif k == SK_UNPACK: m |= expr_ctl_mask(ctx, st.c)
+  elif k == SK_TRUST: m |= blk_ctl_mask(ctx, st.a, st.b)
+  elif k == SK_IF:
+   d = ctx.ifs[st.a]
+   m |= expr_ctl_mask(ctx, d.cond) | blk_ctl_mask(ctx, d.th_s, d.th_n) | blk_ctl_mask(ctx, d.eb_s, d.eb_n)
+   for j..d.el_n { el = ctx.elifs[d.el_s + j]; m |= expr_ctl_mask(ctx, el.cond) | blk_ctl_mask(ctx, el.b_s, el.b_n) }
+  elif k == SK_MATCH:
+   m |= expr_ctl_mask(ctx, st.a)
+   for j..st.c { ar = ctx.arms[st.b + j]; m |= blk_ctl_mask(ctx, ar.b_s, ar.b_n) }
+  elif k == SK_WHILE: m |= expr_ctl_mask(ctx, st.a) | blk_ctl_mask(ctx, st.b, st.c)
+  elif k == SK_FOR_RANGE || k == SK_FOR_ITER:
+   m |= expr_ctl_mask(ctx, st.a) | expr_ctl_mask(ctx, st.b) | blk_ctl_mask(ctx, st.c, st.d)
+   if k == SK_FOR_RANGE: m |= expr_ctl_mask(ctx, st.filter)
+ m
+
+/// True if any argument of call `cid` contains an early exit or defer/use/with construct.
+pkg call_has_ctl(ctx *Ctx, cid uint) bool:
+ ex = ctx.exprs[cid]
+ for i..ex.ival:
+  if expr_ctl_mask(ctx, ctx.cargs[ex.d + i].val) != 0: return true
+ false

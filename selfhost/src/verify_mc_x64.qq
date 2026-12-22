@@ -287,12 +287,14 @@ _check_fn(text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint, idx_of
     ix2 = (idx_of[nx] as uint) - 1; info2 = op_info[ix2] as uint
     if ((info2 >> 4) & 31) == _XK_JMP:
      ht = ((nx + (info2 & 15)) as int + (op_imm[ix2] as int)) as uint
-     if _bget(is_nr, ht) || (((op_info[(idx_of[ht] as uint) - 1] as uint) >> 4) & 31) == _XK_AND_SP: break
+     if _bget(is_nr, ht): break
    if vgen[ix] == gen:
     if (vsp[ix] as int) == st.sp && (vsv[ix] as uint) == st.sv { if (st.dirty & ~(vdr[ix] as uint)) == 0 { break }; vdr[ix] = ((vdr[ix] as uint) | st.dirty) as word }
     else { if (vcnt[ix] as uint) >= 4 { return (false, "inconsistent RSP frame depth at control-flow merge", text_off + pc) }; vcnt[ix] = ((vcnt[ix] as uint) + 1) as word; vsp[ix] = st.sp as i32; vsv[ix] = st.sv as word; vdr[ix] = ((vdr[ix] as uint) | st.dirty) as word }
    else { vgen[ix] = gen; vcnt[ix] = 1; vsp[ix] = st.sp as i32; vsv[ix] = st.sv as word; vdr[ix] = st.dirty as word }
    if k == _XK_RET:
+    if st.did_and: return (false, "ret after unrecoverable and rsp alignment", text_off + pc)
+    if imm != 0: return (false, "ret with non-zero immediate stack pop", text_off + pc)
     if st.sp != 0: return (false, "unbalanced RSP at ret", text_off + pc)
     if st.sv != 0: return (false, "unrestored callee-saved register at ret", text_off + pc)
     if st.dirty != 0: return (false, "clobbered unsaved callee-saved register at ret", text_off + pc)
@@ -303,6 +305,7 @@ _check_fn(text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint, idx_of
     if reg < 16 && (cs_mask & (1 << reg)) != 0 && (st.sv & (1 << reg)) == 0 && (st.dirty & (1 << reg)) == 0: st.sv |= 1 << reg
     pc = nx; continue
    if k == _XK_POP:
+    if reg == 4: return (false, "untracked pop rsp", text_off + pc)
     st.sp += 8
     if reg < 16 && (cs_mask & (1 << reg)) != 0:
      if (st.sv & (1 << reg)) != 0 { st.sv &= ~(1 << reg); if reg == 5: st.bp_ok = false }
@@ -349,6 +352,7 @@ _check_fn(text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint, idx_of
    if k == _XK_JMP_IND:
     if st.sp != 0 || st.sv != 0 || st.dirty != 0: return (false, "unbalanced frame at indirect jmp", text_off + pc)
     break
+   if (wm & (1 << 4)) != 0: return (false, "untracked RSP modification", text_off + pc)
    if (wm & 1) != 0: st.eax_ok = false
    clob = wm & cs_mask & ~st.sv
    if clob != 0: st.dirty |= clob

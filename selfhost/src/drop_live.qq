@@ -253,7 +253,7 @@ reg_elig(sc *SCtx, st *State, lid, ty, fi, ln, col uint, is_param, no_init bool)
  if sc.dl.elig[lid] == 0:
   safety_projection.keep(sc, lid)
   sc.dl.active = true; sc.dl.elig[lid] = 1
-  sc.dl.loc_info[lid] = LocDrop{=ty cfid=NO flag_lid=NO fi ln col kind=DROP_NONE is_param no_init has_rep=false}
+  sc.dl.loc_info[lid] = LocDrop{=ty cfid=NO flag_lid=NO fi ln col kind=DROP_NONE is_param no_init in_trust=sc.in_trust}
  if lid < st.live.len: st.live[lid] = if no_init: LV_DEAD else: LV_LIVE
  if no_init:
   i=drop_field.find_first(st,lid)
@@ -370,7 +370,9 @@ note_replace(sc *SCtx, sid, slot, lid uint, st *State) uses alloc mem io:
  k = (sid << 16) | slot
  if idx = lc.rep_idx.get(k) { lc.reps[idx].live |= lv; lv = lc.reps[idx].live }
  else { lc.rep_idx.set(k, lc.reps.len); lc.reps.push(RawRep{=sid slot lid live=lv target=NO}) }
- if (lv & LV_LIVE) != 0: lc.has_rep[lid] = 1
+ if (lv & LV_LIVE) != 0:
+  lc.has_rep[lid] = 1
+  if !sc.in_trust: lc.loc_info[lid].in_trust = false
  if lv == LV_BOTH: lc.need_flag[lid] = 1
  st.live[lid] = LV_LIVE
 
@@ -380,7 +382,7 @@ note_unpack_ignore(sc *SCtx, st *State, src, sid, idx, ty, fi, ln, col uint) use
  k = ((sid & 0x7fffffff) << 32) | (idx & 0xffffffff) | ((sid >> 40) << 63)
  if sc.dl.unp_seen.has(k): return
  sc.dl.unp_seen.set(k, 1); sc.dl.active = true
- sc.dl.unps.push(UnpDrop{fid=sc.dl.fid idx=idx ty=ty cfid=NO fi=fi ln=ln col=col}); sc.dl.unp_sid.push(sid)
+ sc.dl.unps.push(UnpDrop{fid=sc.dl.fid =idx =ty cfid=NO fi ln col in_trust=sc.in_trust}); sc.dl.unp_sid.push(sid)
 
 note_match_ignores(sc *SCtx, st *State, src, arm_idx, ap_s, ap_n, fi, ln, col uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx

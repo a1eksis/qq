@@ -283,7 +283,14 @@ main(): assert(pick("qq")=="qq"&&fixed()=="abc")
  if local: s=buf[..] as str
  r=pack(s)
  r.get()
-""", selfhost_strict=True),
+mut saved="x"
+reset(p *str,s str): *p=s
+copy(a,b str,change bool) str uses state:
+ if change: reset(&a,saved)
+ b=a
+ r=pack(b)
+ r.get()
+""", min_count=2, selfhost_strict=True),
     Case("cursor_view_string_arena_reset", "temporal", "check", "err:E130", "import std/mem\n" + _PACK + """read(s str) uint uses alloc:
  a=mem.arena_new(64)
  s=a.dup(s) else return 0

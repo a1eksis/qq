@@ -5,6 +5,9 @@ import ast.*; import tys.*; import wasm_enc.*; import wasm_gen.*
 WLOC_TAG = (1 as uint) << 62
 WLOC_MASK = WLOC_TAG - 1
 
+// Only a slice parameter read exclusively through .ptr or .len can skip its stack copy.
+const _WHOLE = 1; const _PTR = 2; const _LEN = 4
+
 is_prom(g *WGen, lid uint) bool: lid < g.loc_wloc.len && g.loc_wloc[lid] != NO
 alloc_i64(g *WGen) uint { s = g.wbase + g.wcur; g.wcur++; if g.wcur > g.wmax { g.wmax = g.wcur }; s }
 ld_self(g *WGen) uses alloc { if g.self_wloc != NO: w_lget(g, g.self_wloc) else: ld_fp(g, g.self_off) }
@@ -32,9 +35,9 @@ is_nz_const(sm *Sema, eid, ty uint) bool:
  c.ok && norm_const(c.v, sm.tys[ty]) != 0
 
 _ensure(g *WGen, lid uint) { if g.loc_ty.len <= lid: grow_locals(g, lid + 1) }
-_rec(g *WGen, lid, ty uint) { if lid != NO { _ensure(g, lid); g.loc_ty[lid] = ty; g.loc_used[lid] = 1 } }
-_use(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_used[lid] = 1 } }
-_nopin(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_nopin[lid] = 1; g.loc_used[lid] = 1 } }
+_rec(g *WGen, lid, ty uint) { if lid != NO { _ensure(g, lid); g.loc_ty[lid] = ty; g.loc_used[lid] = _WHOLE } }
+_use(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_used[lid] = _WHOLE } }
+_nopin(g *WGen, lid uint) { if lid != NO { _ensure(g, lid); g.loc_nopin[lid] = 1; g.loc_used[lid] = _WHOLE } }
 _wr(g *WGen, lid, n uint) { if lid != NO { _ensure(g, lid); g.loc_wr[lid] += n } }
 _rd_ptr(g *WGen, id uint):
  aei = g.sm.einfo[id]; w = if g.scan_d > 0: 6 else: 1
@@ -124,6 +127,11 @@ _scan_e(g *WGen, id uint):
  elif k == EK_ADDROF { _mark_addr(g, ex.a); _scan_e(g, ex.a) }
  elif k == EK_DEREF || k == EK_TRY { if k == EK_DEREF { _rd_ptr(g, ex.a) }; _scan_e(g, ex.a) }
  elif k == EK_FIELD:
+  if (ei.rk == RK_SLICE_LEN && ei.r1 == NO) || (ei.rk == RK_SLICE_PTR && ei.r1 == 0):
+   a = g.sm.einfo[ex.a]
+   if a.rk == RK_LOCAL && a.r1 < g.loc_used.len && g.sm.is_slice_like(a.ty) && g.sm.ctx.exprs[ex.a].kind == EK_IDENT:
+    g.loc_used[a.r1] |= if ei.rk == RK_SLICE_LEN: _LEN else: _PTR
+    return
   if ei.rk == RK_SLICE_PTR && ei.r1 != 0: _mark_addr(g, ex.a)
   elif ei.rk == RK_FIELD { if ei.r3 == 0: _mark_addr(g, ex.a) else: _rd_ptr(g, ex.a) }
   _scan_e(g, ex.a)
@@ -162,7 +170,10 @@ _can_prom(g *WGen, lid uint) bool: g.loc_nopin[lid] == 0 && is_scalar(g.sm, g.lo
 plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  f = g.sm.fns[fid]
  grow_locals(g, f.nlocals)
- for i..f.par_n: _rec(g, i, g.sm.fparams[f.par_s + i].ty)
+ for i..f.par_n:
+  ty = g.sm.fparams[f.par_s + i].ty
+  _rec(g, i, ty)
+  if g.release && !g.trace && g.sm.is_slice_like(ty): g.loc_used[i] = 0
  if f.ret_lid != NO { _rec(g, f.ret_lid, f.ret); _wr(g, f.ret_lid, 2) }
  for i..f.req_n: _scan_e(g, g.sm.ctx.ids[f.req_s + i])
  for i..f.ens_n: _scan_e(g, g.sm.ctx.ids[f.ens_s + i])
@@ -192,8 +203,15 @@ plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
  base = g.t1 + 1
  for i..g.loc_ty.len:
   if i < f.par_n:
-   pt = g.sm.fparams[f.par_s + i].ty
+   pt = g.sm.fparams[f.par_s + i].ty; fields = g.loc_used[i]
    if _can_prom(g, i) { g.loc_wloc.push(sl); g.loc_off.push(NO) }
+   elif fields != 0 && (fields & _WHOLE) == 0 && g.loc_wr[i] == 0 && g.loc_nopin[i] == 0:
+    // Snapshot the by-value fields on entry, before aliases can change the caller's header.
+    g.loc_wloc.push(base + g.n_prom); g.loc_off.push(NO)
+    for j..2:
+     if (fields & (_PTR << j)) == 0: continue
+     lget(&g.b, sl); wasm_enc.op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD, 0, j * 8)
+     w_lset(g, base + g.n_prom); g.n_prom++
    else:
     lo = alloc_tmp_ty(g, pt); g.loc_wloc.push(NO); g.loc_off.push(lo)
     if is_scalar(g.sm, pt) { lget(&g.b, g.fp_loc); lget(&g.b, sl); st_scalar_at(g, pt, lo) }
@@ -203,6 +221,14 @@ plan_fn(g *WGen, fid, sl0 uint) uses alloc mem:
   elif _can_prom(g, i) { g.loc_wloc.push(base + g.n_prom); g.n_prom++; g.loc_off.push(NO) }
   else { lo = alloc_tmp_ty(g, g.loc_ty[i]); g.loc_wloc.push(NO); g.loc_off.push(lo) }
  g.wbase = base + g.n_prom
+
+pkg load_slice_field(g *WGen, eid, off uint) uses alloc mem:
+ a = g.sm.einfo[eid]
+ if a.rk == RK_LOCAL && is_prom(g, a.r1) && g.sm.is_slice_like(a.ty):
+  second = off != 0 && (g.loc_used[a.r1] & _PTR) != 0
+  w_lget(g, g.loc_wloc[a.r1] + (second as uint))
+ else:
+  ao = wasm_expr.emit_val_i32_off(g, eid); mem_op(&g.b, I64_LD, 0, ao + off)
 
 plan_init(g *WGen) uses alloc mem:
  for gi..g.sm.globals.len { gv = g.sm.globals[gi].val; if gv != NO: _scan_e(g, gv) }

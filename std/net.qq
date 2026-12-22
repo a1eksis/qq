@@ -3,6 +3,8 @@
 import std/vec
 
 POLL_IN=1; POLL_OUT=2; POLL_ERR=4; POLL_HUP=8
+const MAX_TIMEOUT_MS = 86_400_000
+const _U64_MAX = 0xffff_ffff_ffff_ffff
 
 _has_nul(s str) bool:
  for c in s: if c==0: return true
@@ -47,6 +49,33 @@ TcpStream.read_exact(buf bytes)!net|eof uses io:
   if r==0: fail eof
   off+=r
 
+/// Returns an absolute monotonic deadline `timeout_ms` from now (maximum one day).
+deadline_after_ms(timeout_ms int) uint!net uses io:
+ 1<=timeout_ms<=MAX_TIMEOUT_MS else net
+ now=clock_ns(); delta=(timeout_ms as uint)*1_000_000
+ if now>_U64_MAX-delta: _U64_MAX else: now+delta
+
+_deadline_rem_ms(deadline_ns uint) int uses io:
+ now=clock_ns()
+ if now>=deadline_ns: return 0
+ rem=deadline_ns-now; ms=rem/1_000_000
+ if rem%1_000_000!=0: ms++
+ if ms>0x7fff_ffff: 0x7fff_ffff else: ms as int
+
+/// Fills `buf` before the absolute monotonic `deadline_ns`; expiry closes the stream.
+/// A single deadline covers every short read rather than restarting for each fragment.
+TcpStream.read_exact_deadline(buf bytes,deadline_ns uint)!net|eof uses io net:
+ fd>=0 else net
+ off=0
+ while off<buf.len:
+  rem_ms=_deadline_rem_ms(deadline_ns)
+  if rem_ms==0 { close(); fail net }
+  rev=poll_events(POLL_IN,rem_ms)?
+  if rev==0||(rev&(POLL_IN|POLL_HUP|POLL_ERR))==0 { close(); fail net }
+  r=read_into(buf[off..])?
+  if r==0: fail eof
+  off+=r
+
 /// Writes up to `n` bytes and returns the count, which can be short.
 TcpStream.write(buf const *byte,n uint) uint!net uses io mem:
  fd>=0 else net
@@ -74,6 +103,21 @@ TcpStream.write_str(s str) uint!net uses io:
  fd>=0 else net
  off=0
  while off<s.len:
+  w=write_some(s[off..])?
+  w>0 else net
+  off+=w
+ s.len
+
+/// Sends `s` before the absolute monotonic `deadline_ns`; expiry closes the stream.
+/// A single deadline covers every short write rather than restarting for each fragment.
+TcpStream.write_str_deadline(s str,deadline_ns uint) uint!net uses io net:
+ fd>=0 else net
+ off=0
+ while off<s.len:
+  rem_ms=_deadline_rem_ms(deadline_ns)
+  if rem_ms==0 { close(); fail net }
+  rev=poll_events(POLL_OUT,rem_ms)?
+  if rev==0||(rev&(POLL_OUT|POLL_HUP|POLL_ERR))==0 { close(); fail net }
   w=write_some(s[off..])?
   w>0 else net
   off+=w
@@ -173,11 +217,14 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  assert(p>0&&ln.local_port()?==p)
  assert(_bad_listen("127.0.0.1\x00x",0)&&_bad_listen("not.an.ip",0)&&_bad_listen("127.0.0.1",70000))
  assert(_bad_conn("127.0.0.1\x00x",p)&&_bad_conn("",p)&&_bad_conn("127.0.0.1",0)&&_bad_conn("127.0.0.1",70000))
+ c0=connect("127.0.0.1",p)?; s0=ln.accept()?; timed_out=false; one byte[1]
+ s0.read_exact_deadline(one[..],clock_ns()) !net: timed_out=true !eof: {}
+ assert(timed_out&&s0.fd<0); c0.close()
  c=connect("127.0.0.1",p)?; s=ln.accept()?; assert(!s.poll_read(0))
  pl=poller(); assert(pl.len()==0&&pl.wait(0)?==0&&pl.revents(0)==0)
  fd0 int[1]=[0]; ev0 uint[1]=[0]; rv0 uint[1]=[0]; assert(poll_fds(fd0.ptr,ev0.ptr,rv0.ptr,0,0)==0)
  buf byte[5]=['[','_','_','!',']']
- assert(s.read_into(buf[..0])?==0); s.read_exact(buf[..0])?; assert(c.write_str("xy")?==2)
+ assert(s.read_into(buf[..0])?==0); s.read_exact(buf[..0])?; assert(c.write_str_deadline("xy",deadline_after_ms(1000)?)?==2)
  n=0
  while n<2 { r=s.read_into(buf[1+n..4])?; assert(r>0&&r<=2-n); n+=r }
  assert(buf[..] as str=="[xy!]")

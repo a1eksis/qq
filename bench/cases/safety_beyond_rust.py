@@ -14,6 +14,8 @@ probes `trust arena` provenance). Probes are organized into four axes:
 - ``C_BEYOND_RUST`` (``C_ADVANTAGE``): Safety guarantees ``qq v0.7.6`` already
   provides natively beyond Rust (0 ``'a`` lifetime ceremony, SMT ``verify``,
   static ``--stack-limit``, effect-gated ``--freestanding``).
+- ``P2_REGRESSION``: Runtime-checked owner-replacement cases retained to catch
+  regressions in close behavior.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ class SafetyProbe:
     name: str
     axis: str             # "A_SOUNDNESS" | "A_PARITY" | "B_EXPRESSIVENESS" | "C_BEYOND_RUST"
     cluster: str          # Grouping label for scorecard & roadmap
-    severity: str         # "P0_SOUNDNESS" | "P1_PARITY" | "P1_EXPRESSIVENESS" | "C_ADVANTAGE"
+    severity: str         # "P0_SOUNDNESS" | "P1_PARITY" | "P1_EXPRESSIVENESS" | "P2_REGRESSION" | "C_ADVANTAGE"
     rust_behavior: str    # Expected Rust compiler behavior
     qq_expected_now: str  # Observed qq v0.7.6 baseline ("PASS" | "ERR(E...)" | "DIFF(S0=...,SH=...)")
     qq_target_v08: str    # Target Wave 8H / v0.8 behavior
@@ -662,12 +664,12 @@ f() uses alloc:
         name="a5_nested_owner_field_replace_leak",
         axis="A_SOUNDNESS",
         cluster="A5_DROPS_DEFER",
-        severity="P0_SOUNDNESS",
-        rust_behavior="ACCEPT (drops old `o.inn.b` deterministically before overwrite)",
+        severity="P2_REGRESSION",
+        rust_behavior="ACCEPT (drops both overwritten and final owning values)",
         qq_expected_now="PASS",
-        qq_target_v08="DROP_OR_ERR(E123)",
-        summary="Overwriting nested owning field `o.inn.b = ...` silently leaks old `str.Buf` (destructor never called)",
-        root_cause="src/check/implicit.rs:322 (replace_field only handles top-level `ExprRes::Local` base); selfhost/src/drop_live.qq",
+        qq_target_v08="PASS",
+        summary="Nested owning-field replacement must close the overwritten value before the final value leaves scope",
+        root_cause="bench/audit_safety_gaps.py::_run_runtime_proof",
         code="""import std/str
 struct Inner: b str.Buf
 struct Outer: inn Inner
@@ -680,12 +682,12 @@ f() uses alloc:
         name="a5_deref_overwrite_owner_leak",
         axis="A_SOUNDNESS",
         cluster="A5_DROPS_DEFER",
-        severity="P0_SOUNDNESS",
-        rust_behavior="ACCEPT (drops old `*p` deterministically before overwrite)",
+        severity="P2_REGRESSION",
+        rust_behavior="ACCEPT (drops both overwritten and final owning values)",
         qq_expected_now="PASS",
-        qq_target_v08="DROP_OR_ERR(E123)",
-        summary="Overwriting owning value via `*p = str.repeat(...)` silently leaks old owner without calling `.close()`",
-        root_cause="src/check/safety.rs:396 & implicit.rs:320 (no drop emitted for Expr::Deref owner overwrite)",
+        qq_target_v08="PASS",
+        summary="Pointer-target replacement must close the overwritten value before the final value leaves scope",
+        root_cause="bench/audit_safety_gaps.py::_run_runtime_proof",
         code="""import std/str
 f() uses alloc:
  b = str.repeat("old", 4)
@@ -697,12 +699,12 @@ f() uses alloc:
         name="a5_array_elem_overwrite_owner_leak",
         axis="A_SOUNDNESS",
         cluster="A5_DROPS_DEFER",
-        severity="P0_SOUNDNESS",
-        rust_behavior="ACCEPT (drops old `a[0]` deterministically before overwrite)",
+        severity="P2_REGRESSION",
+        rust_behavior="ACCEPT (drops both overwritten and final owning values)",
         qq_expected_now="PASS",
-        qq_target_v08="DROP_OR_ERR(E123)",
-        summary="Overwriting array element `a[0] = str.repeat(...)` silently leaks old `str.Buf` without calling `.close()`",
-        root_cause="src/check/safety.rs:396 & implicit.rs:320 (no drop emitted for Expr::Index owner overwrite)",
+        qq_target_v08="PASS",
+        summary="Array-element replacement must close the overwritten value before the array leaves scope",
+        root_cause="bench/audit_safety_gaps.py::_run_runtime_proof",
         code="""import std/str
 f() uses alloc:
  a str.Buf[2] = [str.repeat("a", 4), str.repeat("b", 4)]
@@ -1195,6 +1197,45 @@ main() uses io:
  p = &a
  defer p.close()
  p = &b
+""",
+    ),
+    RuntimeProof(
+        name="rt_deref_owner_overwrite_leak",
+        probe_name="a5_deref_overwrite_owner_leak",
+        kind="OWNER_LEAK",
+        safe_expectation="2 (both old and new `Probe` instances closed)",
+        bug_predicate="Only 1 `Probe` closes because the overwritten pointee is leaked",
+        expected_bug_int=1,
+        code="""struct Probe: drops *uint
+Probe.close() { *(drops) += 1 }
+run(d *uint):
+ b = Probe{drops=d}
+ p = &b
+ *p = Probe{drops=d}
+main() uses io:
+ d = 0
+ run(&d)
+ print_u(d)
+""",
+    ),
+    RuntimeProof(
+        name="rt_array_owner_overwrite_leak",
+        probe_name="a5_array_elem_overwrite_owner_leak",
+        kind="OWNER_LEAK",
+        safe_expectation="3 (both original elements and the replacement close)",
+        bug_predicate="Only 2 `Probe` instances close because the overwritten element is leaked",
+        expected_bug_int=2,
+        code="""struct Probe: drops *uint
+Probe.close() { *(drops) += 1 }
+run(a_drop,b_drop,new_drop *uint):
+ a Probe[2] = [Probe{drops=a_drop}, Probe{drops=b_drop}]
+ a[0] = Probe{drops=new_drop}
+main() uses io:
+ a_drop = 0
+ b_drop = 0
+ new_drop = 0
+ run(&a_drop,&b_drop,&new_drop)
+ print_u(a_drop+b_drop+new_drop)
 """,
     ),
     RuntimeProof(

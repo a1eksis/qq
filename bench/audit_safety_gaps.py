@@ -15,8 +15,10 @@ from dataclasses import dataclass
 import glob
 import json
 import os
+import platform
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -129,9 +131,24 @@ def _run_runtime_proof(
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(proof.code)
 
+    system = platform.system()
+    machine = platform.machine().lower()
+    runner: list[str] = []
+    if system == "Linux":
+        target = "aarch64-linux"
+        if machine not in ("aarch64", "arm64"):
+            qemu = shutil.which("qemu-aarch64")
+            if qemu is None:
+                return proof.name, RuntimeOutcome(False, "SKIP_NO_AARCH64_RUNNER", "")
+            runner = [qemu]
+    elif system == "Darwin" and machine in ("aarch64", "arm64"):
+        target = "aarch64"
+    else:
+        return proof.name, RuntimeOutcome(False, "SKIP_NO_AARCH64_RUNNER", "")
+
     try:
         bp = subprocess.run(
-            [qq_bin, "build", "-t", "aarch64", "-o", out_bin, src],
+            [qq_bin, "build", "-t", target, "-o", out_bin, src],
             cwd=ROOT,
             env=env,
             stdout=subprocess.PIPE,
@@ -149,7 +166,7 @@ def _run_runtime_proof(
 
     try:
         rp = subprocess.run(
-            [out_bin],
+            [*runner, out_bin],
             cwd=sub,
             env=env,
             stdout=subprocess.PIPE,
@@ -159,6 +176,8 @@ def _run_runtime_proof(
         )
     except subprocess.TimeoutExpired:
         return proof.name, RuntimeOutcome(False, "RUN_TIMEOUT", "")
+    except OSError as exc:
+        return proof.name, RuntimeOutcome(False, f"RUN_UNAVAILABLE({exc.errno})", "")
     finally:
         try:
             os.unlink(out_bin)
@@ -167,7 +186,7 @@ def _run_runtime_proof(
 
     stdout = rp.stdout.strip()
     if rp.returncode != 0:
-        return proof.name, RuntimeOutcome(True, f"CRASH/TRAP(rc={rp.returncode})", stdout or rp.stderr.strip())
+        return proof.name, RuntimeOutcome(False, f"RUN_FAILED(rc={rp.returncode})", stdout or rp.stderr.strip())
 
     confirmed = False
     if proof.expected_bug_out is not None:
@@ -361,7 +380,23 @@ def main(argv: list[str]) -> int:
     elapsed = time.monotonic() - t0
     zero_trust_std, total_std = _measure_std_zero_trust()
 
-    confirmed_p0 = [p for p in probes if p.severity == "P0_SOUNDNESS" and _combined_obs(*results[p.name]) == "PASS"]
+    p0_probes = [p for p in probes if p.severity == "P0_SOUNDNESS"]
+    accepted_p0 = [p for p in p0_probes if _combined_obs(*results[p.name]) == "PASS"]
+    runtime_by_probe: dict[str, list[RuntimeOutcome]] = {}
+    for proof in RUNTIME_PROOFS:
+        if proof.name in rt_results:
+            runtime_by_probe.setdefault(proof.probe_name, []).append(rt_results[proof.name])
+    confirmed_p0 = [p for p in accepted_p0 if any(out.confirmed for out in runtime_by_probe.get(p.name, []))]
+    unverified_p0 = [
+        p for p in accepted_p0
+        if not runtime_by_probe.get(p.name)
+        or all(
+            out.status.startswith("SKIP_")
+            or out.status.startswith("RUN_")
+            or out.status == "BUILD_TIMEOUT"
+            for out in runtime_by_probe[p.name]
+        )
+    ]
     confirmed_parity = [p for p in probes if p.severity == "P1_PARITY" and results[p.name][0].tag != results[p.name][1].tag]
     unexpected_parity = [p for p in probes if p.severity != "P1_PARITY" and results[p.name][0].tag != results[p.name][1].tag]
     confirmed_expr = [p for p in probes if p.severity == "P1_EXPRESSIVENESS" and results[p.name][0].tag.startswith("ERR(")]
@@ -375,6 +410,8 @@ def main(argv: list[str]) -> int:
             "counts": {
                 "total_probes": len(probes),
                 "confirmed_p0_soundness": len(confirmed_p0),
+                "accepted_p0_candidates": len(accepted_p0),
+                "unverified_p0_candidates": len(unverified_p0),
                 "confirmed_p1_parity": len(confirmed_parity) + len(unexpected_parity),
                 "confirmed_p1_expressiveness": len(confirmed_expr),
                 "confirmed_beyond_rust": len(confirmed_adv),
@@ -420,7 +457,9 @@ def main(argv: list[str]) -> int:
     print(f"- **Stage 0**: `{os.path.relpath(s0_bin, ROOT)}`")
     print(f"- **Selfhost**: `{os.path.relpath(sh_bin, ROOT)}`")
     print(f"- **Elapsed**: `{elapsed:.2f}s` (serial-safe `jobs={args.jobs}`, zero leftover temp files)")
-    print(f"- **Confirmed P0 Soundness Holes (safe code compiling cleanly)**: **{len(confirmed_p0)} / {sum(1 for p in probes if p.severity == 'P0_SOUNDNESS')}**")
+    print(f"- **P0 probes accepted by both compilers**: **{len(accepted_p0)} / {len(p0_probes)}**")
+    print(f"- **Runtime-confirmed P0 soundness violations**: **{len(confirmed_p0)} / {len(accepted_p0)} accepted probes**")
+    print(f"- **Accepted P0 probes without usable runtime evidence**: **{len(unverified_p0)}**")
     print(f"- **Confirmed Stage 0 vs Selfhost Disagreements**: **{len(confirmed_parity) + len(unexpected_parity)}**")
     print(f"- **Confirmed Expressiveness Gaps vs Rust**: **{len(confirmed_expr)} / {sum(1 for p in probes if p.severity == 'P1_EXPRESSIVENESS')}**")
     if rt_results:
@@ -433,15 +472,15 @@ def main(argv: list[str]) -> int:
             f"`root_uses_mem={tcb_info['root_uses_mem']}` (stdlib internal `unsafe_blocks={tcb_info['unsafe_blocks']}`, SMT `proved={tcb_info['proved']}`)"
         )
 
-    p0_probes = [p for p in probes if p.severity == "P0_SOUNDNESS"]
     if p0_probes:
-        print("\n## 1. Confirmed P0 Soundness Holes (Safe Code, Zero `trust` / Zero `uses mem`)\n")
-        print("| Probe | Cluster | Stage 0 | Selfhost | Rust | Target v0.8 | Impact / Root Cause |")
-        print("|---|---|---|---|---|---|---|")
+        print("\n## 1. P0 Soundness Probes and Runtime Evidence\n")
+        print("| Probe | Cluster | Stage 0 | Selfhost | Runtime evidence | Rust | Target v0.8 | Impact / Root Cause |")
+        print("|---|---|---|---|---|---|---|---|")
         for p in p0_probes:
             r0, r1 = results[p.name]
+            runtime_status = ", ".join(out.status for out in runtime_by_probe.get(p.name, [])) or "NO_LINKED_PROOF"
             print(
-                f"| `{p.name}` | `{p.cluster}` | `{r0.tag}` | `{r1.tag}` | {p.rust_behavior} | `{p.qq_target_v08}` | {p.summary} (`{p.root_cause}`) |"
+                f"| `{p.name}` | `{p.cluster}` | `{r0.tag}` | `{r1.tag}` | `{runtime_status}` | {p.rust_behavior} | `{p.qq_target_v08}` | {p.summary} (`{p.root_cause}`) |"
             )
 
     if rt_results:

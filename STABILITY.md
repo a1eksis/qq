@@ -24,7 +24,7 @@ This document defines the stability tiers, machine-readable JSON schemas, persis
 | `qq serve` line-delimited JSON protocol (`c`, `s`, `x`, `safety`, `cost`, `refs`, `impact`) | `Stable v0.7+` | `bench/query_session.py`, `bench/safety_report.py` |
 | Diagnostic code permanence (`E001..E020`, `E100..E136`) | `Stable v0.7+` | `bench/safety_matrix.py`, `bench/fix_edits.py` |
 | Reserved vs contextual keyword split & core language semantics | `Stable v0.7+` | `cargo test`, `bench/safety_matrix.py` |
-| Reproducible build guarantees (`81/81` strict checks) | `Stable v0.7+` | `bench/repro_check.py --strict` |
+| Reproducible build guarantees | `Stable v0.7+` | `bench/repro_check.py --strict` |
 | `qq init`, `qq add`, `qq sync`, `qq list`, `qq info`, `qq pkg-verify` with `--json` | `Evolving` | `bench/cli_resources.py` |
 | `qq update --json`, `qq update --check --json` | `Evolving` | `bench/test_install.py` |
 | `qqc check --jsonl` legacy stream & compiler-specific diagnostic `fix`/`level` fields | `Evolving` | `bench/fix_edits.py` |
@@ -224,7 +224,7 @@ Single-letter presets are permanent aliases that forward all additional flags (i
 
 ## Reproducible Build Contract (`Stable v0.7+`)
 
-- Verified by `python3 bench/repro_check.py --strict` (`81/81` checks passing on `v0.7.2`: `81 PASS, 0 FAIL, 0 SKIP`).
+- Run `python3 bench/repro_check.py --strict` to check the reproducible build guarantees in this checkout.
 - **Bit-exact direct binaries:** `aarch64`, `aarch64-linux`, `x86_64-linux`, `x86_64-windows`, `wasm32`, `aarch64-raw`, `x86_64-raw`, and `c11` outputs are byte-identical across different working directories, consecutive builds separated by wall-clock time, `bin/qq` vs `bin/qq-a64`, and self-hosted bootstrap stages (`s2 == s3`).
 - **Zero environment leakage** — PE32+ binaries emit `TimeDateStamp == 0x00000000`. `bin/qq` and `bin/qq-a64` contain zero `/Users/` or `/tmp/` path strings (`strings` check enforced in `repro_check.py`). C11 output is identical for absolute and relative input paths.
 - **Deterministic tooling outputs:** `qq check --json`, `qq test --json`, `qq check --fix --dry-run --json`, `qq x ... -b N`, `qq doc`, `qq verify --smt-dir`, and `qq sync` (`qq.lock`) emit byte-identical output across repeated runs and directories.

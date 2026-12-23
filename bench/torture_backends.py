@@ -330,6 +330,28 @@ id_i(x int) int: x
 id_i32(x i32) i32: x
 id_i16(x i16) i16: x
 id_i8(x i8) i8: x
+divmod_i32(x i32) (i32,i32,i32,i32,i32,i32,i32,i32): (x / 7, x % 7, x / -7, x % -7, x / -1, x % -1, x / 1, x % 1)
+divmod_i16(x i16) (i16,i16,i16,i16,i16,i16,i16,i16): (x / 7, x % 7, x / -7, x % -7, x / -1, x % -1, x / 1, x % 1)
+divmod_i8(x i8) (i8,i8,i8,i8,i8,i8,i8,i8): (x / 7, x % 7, x / -7, x % -7, x / -1, x % -1, x / 1, x % 1)
+udivmod_u32(x u32) (u32,u32): (x / 10, x % 10)
+udivmod_u16(x u16) (u16,u16): (x / 10, x % 10)
+udivmod_u8(x u8) (u8,u8): (x / 10, x % 10)
+divmod_pow2_i32(x i32) (i32,i32): (x / 8, x % 8)
+divmod_pow2_i16(x i16) (i16,i16): (x / 8, x % 8)
+divmod_pow2_i8(x i8) (i8,i8): (x / 8, x % 8)
+divrem_i8_ref(x,d i8) (i8,i8):
+ nx=x<0; nd=d<0
+ ax=if nx: (0-(x as int)) as uint else: x as uint
+ ad=if nd: (0-(d as int)) as uint else: d as uint
+ q int=0
+ while ax>=ad { ax-=ad; q++ }
+ qv=if nx!=nd: 0-q else: q
+ rv=if nx: 0-(ax as int) else: ax as int
+ (qv as i8,rv as i8)
+divrem_u8_ref(x,d u8) (u8,u8):
+ r=x as uint; den=d as uint; q uint=0
+ while r>=den { r-=den; q++ }
+ (q as u8,r as u8)
 id_w(x word) word: x
 id_h(x half) half: x
 id_b(x byte) byte: x
@@ -354,6 +376,40 @@ main() uses io:
  print_i(i16_min as int); print_i(i16_max as int)
  print_i(i32_min as int); print_i(i32_max as int)
  print_i(i64_min); print_i(i64_max)
+
+ // Narrow fixed divisors must preserve signedness, width, and remainder sign.
+ q32,r32,nq32,nr32,mq32,mr32,oq32,or32 = divmod_i32(i32_min)
+ assert(q32 == -306783378 && r32 == -2 && nq32 == 306783378 && nr32 == -2 && mq32 == i32_min && mr32 == 0 && oq32 == i32_min && or32 == 0)
+ q32,r32,nq32,nr32,mq32,mr32,oq32,or32 = divmod_i32(i32_max)
+ assert(q32 == 306783378 && r32 == 1 && nq32 == -306783378 && nr32 == 1 && mq32 == -i32_max && mr32 == 0 && oq32 == i32_max && or32 == 0)
+ q16,r16,nq16,nr16,mq16,mr16,oq16,or16 = divmod_i16(i16_min)
+ assert(q16 == -4681 && r16 == -1 && nq16 == 4681 && nr16 == -1 && mq16 == i16_min && mr16 == 0 && oq16 == i16_min && or16 == 0)
+ q16,r16,nq16,nr16,mq16,mr16,oq16,or16 = divmod_i16(i16_max)
+ assert(q16 == 4681 && r16 == 0 && nq16 == -4681 && nr16 == 0 && mq16 == -i16_max && mr16 == 0 && oq16 == i16_max && or16 == 0)
+ q8,r8,nq8,nr8,mq8,mr8,oq8,or8 = divmod_i8(i8_min)
+ assert(q8 == -18 && r8 == -2 && nq8 == 18 && nr8 == -2 && mq8 == i8_min && mr8 == 0 && oq8 == i8_min && or8 == 0)
+ q8,r8,nq8,nr8,mq8,mr8,oq8,or8 = divmod_i8(i8_max)
+ assert(q8 == 18 && r8 == 1 && nq8 == -18 && nr8 == 1 && mq8 == -i8_max && mr8 == 0 && oq8 == i8_max && or8 == 0)
+ uq32,ur32 = udivmod_u32(0xffff_ffff)
+ assert(uq32 == 429496729 && ur32 == 5)
+ uq16,ur16 = udivmod_u16(0xffff)
+ assert(uq16 == 6553 && ur16 == 5)
+ uq8,ur8 = udivmod_u8(0xff)
+ assert(uq8 == 25 && ur8 == 5)
+ pq32,pr32 = divmod_pow2_i32(i32_min)
+ assert(pq32 == -268435456 && pr32 == 0)
+ pq16,pr16 = divmod_pow2_i16(i16_min); assert(pq16 == -4096 && pr16 == 0)
+ pq16,pr16 = divmod_pow2_i16(-32767); assert(pq16 == -4095 && pr16 == -7)
+ pq8,pr8 = divmod_pow2_i8(i8_min); assert(pq8 == -16 && pr8 == 0)
+ pq8,pr8 = divmod_pow2_i8(-127); assert(pq8 == -15 && pr8 == -7)
+ for k..256:
+  sx=(k-128) as i8; ux=k as u8
+  a,b,c,d,e,f,g,h=divmod_i8(sx)
+  q,r=divrem_i8_ref(sx,7); assert(a==q&&b==r)
+  q,r=divrem_i8_ref(sx,-7); assert(c==q&&d==r)
+  q,r=divrem_i8_ref(sx,-1); assert(e==q&&f==r)
+  q,r=divrem_i8_ref(sx,1); assert(g==q&&h==r)
+  uq,ur=udivmod_u8(ux); eq,er=divrem_u8_ref(ux,10); assert(uq==eq&&ur==er)
 
  // INT_MIN / -1 and INT_MIN % -1 (MUST NOT SIGFPE!)
  puts("min_div_neg1:")

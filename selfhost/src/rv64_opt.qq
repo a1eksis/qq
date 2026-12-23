@@ -34,10 +34,8 @@ _emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem
   if is_rem { mask = d - 1; if fits12(mask as int): g.a.andi(rd, lr, mask as int) else { g.a.li(T0, mask); g.a.and_(rd, lr, T0) } }
   else: g.a.srli(rd, lr, ctz(d))
   norm_reg(g, rd, cty); return true
- if g.sm.tys[cty].a != 64:
-  lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; norm_reg(g, rd, cty); return true
  m = magic.reciprocal(d)
- if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; return true }
+ if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, d); if is_rem { g.a.remu(rd, lr, T0) } else { g.a.divu(rd, lr, T0) }; norm_reg(g, rd, cty); return true }
  lr = _lhs_reg(g, lhs)
  g.a.li(T1, m.factor)
  if m.pre: g.a.srli(T0, lr, 1)
@@ -45,30 +43,32 @@ _emit_udiv_const(g *RGen, lhs, d, cty, rd uint, is_rem bool) bool uses alloc mem
  if m.add { g.a.sub(T1, lr, T0); g.a.srli(T1, T1, 1); g.a.add(T0, T0, T1) }
  if m.shift > 0: g.a.srli(T0, T0, m.shift)
  if is_rem { g.a.mul_imm(T1, T0, d, T2); g.a.sub(rd, lr, T1) } else: g.a.mv(rd, T0)
+ norm_reg(g, rd, cty)
  true
 
 _emit_sdiv_const(g *RGen, lhs, du, cty, rd uint, is_rem bool) bool uses alloc mem:
- if g.sm.tys[cty].a != 64 || du == (1 << 63):
+ if du == (1 << 63):
   lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; norm_reg(g, rd, cty); return true
  di = du as int
  if di == 1:
   if is_rem { if !is_trap_free(g.sm, lhs): rv64_expr.emit_val(g, lhs, 0); g.a.li(rd, 0) }
-  else { lr = _lhs_reg(g, lhs); g.a.mv(rd, lr) }
+  else { lr = _lhs_reg(g, lhs); g.a.mv(rd, lr); norm_reg(g, rd, cty) }
   return true
- if di == -1 { lr = _lhs_reg(g, lhs); if is_rem: g.a.li(rd, 0) else: g.a.neg(rd, lr); return true }
+ if di == -1 { lr = _lhs_reg(g, lhs); if is_rem: g.a.li(rd, 0) else { g.a.neg(rd, lr); norm_reg(g, rd, cty) }; return true }
  neg_d = di < 0; ad = if neg_d: 0 - du else: du
  if (ad & (ad - 1)) == 0:
   k = ctz(ad); lr = _lhs_reg(g, lhs)
   g.a.srai(T0, lr, 63); g.a.srli(T0, T0, 64 - k); g.a.add(T0, lr, T0); g.a.srai(T0, T0, k)
   if is_rem { g.a.slli(T1, T0, k); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
-  return true
+  norm_reg(g, rd, cty); return true
  m = magic.reciprocal(ad,true)
- if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; return true }
+ if !m.ok { lr = _lhs_reg(g, lhs); g.a.li(T0, du); if is_rem { g.a.rem(rd, lr, T0) } else { g.a.div(rd, lr, T0) }; norm_reg(g, rd, cty); return true }
  lr = _lhs_reg(g, lhs); g.a.li(T1, m.factor); g.a.mulh(T0, lr, T1)
  if m.add: g.a.add(T0, T0, lr)
  if m.shift > 0: g.a.srai(T0, T0, m.shift)
  g.a.srli(T1, T0, 63); g.a.add(T0, T0, T1)
  if is_rem { g.a.mul_imm(T1, T0, ad, T2); g.a.sub(rd, lr, T1) } elif neg_d: g.a.neg(rd, T0) else: g.a.mv(rd, T0)
+ norm_reg(g, rd, cty)
  true
 
 _emit_bin_imm(g *RGen, op, lhs, v, cty, rd uint) bool uses alloc mem:

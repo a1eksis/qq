@@ -76,6 +76,7 @@ if HAS_UNICORN:
 # =============================================================================
 
 SUITE_ABI_SRET = r'''
+import std/mem
 import std/vec
 
 // Exact sizes: 1, 3, 7, 8, 9, 15, 16, 17, 24, 32, 40, 48, 64, 128
@@ -291,6 +292,11 @@ main() uses alloc io:
  sb = upd_val64(sb)
  puts("sret_alias:")
  print_u(sb.v[0]); print_u(sb.v[3]); print_u(sb.v[7])
+
+ // A backward move must read the entire 32-byte block before overwriting its upper half.
+ words = [1, 2, 3, 4, 5]
+ mem.copy_within(words[..], 1, 0, 4)
+ for i..4: assert(words[i + 1] == i + 1)
 
  // Packed struct at odd offsets
  pk = pass_packed(mk_packed(1), mk_packed(2), mk_packed(3), mk_packed(4), mk_packed(5), mk_packed(6))

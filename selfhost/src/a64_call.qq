@@ -49,7 +49,7 @@ emit_reg_opt_call(g *AGen, eid uint) bool uses alloc mem:
  cb = g.clean.len; ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]; ci = g.sm.einfo[ex.a]
  if ci.rk == RK_FN || ci.rk == RK_METHOD: _emit_fn_call(g, ex, ei, ci, 0, true)
  elif ci.rk == RK_IFACE_CALL: _emit_iface_call(g, ex, ei, ci, 0, true)
- else: _emit_ind_call(g, ex, ci.ty, 0, true)
+ else: _emit_ind_call(g, ex, ei, ci.ty, 0, true)
  g.clean.len = cb; emit_expr_acts(g, eid); true
 
 emit_call(g *AGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
@@ -60,7 +60,7 @@ emit_call(g *AGen, eid uint, ex ast.Expr, dst uint) uses alloc mem:
  elif ci.rk == RK_EXTERN: _emit_ext_call(g, ex, ei, ci.r1)
  elif ci.rk == RK_BUILTIN: _emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst)
  elif ci.rk == RK_ENUM_VAL: _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst)
- else: _emit_ind_call(g, ex, ci.ty, dst, false)
+ else: _emit_ind_call(g, ex, ei, ci.ty, dst, false)
  if g.clean.len > cb: drop_temp.a64_finish_call(g, ex, cb, ei.fallible)
  emit_expr_acts(g, eid)
 
@@ -293,7 +293,15 @@ _emit_iface_call(g *AGen, ex ast.Expr, ei, ci ExprInfo, dst uint, raw_opt bool):
  _dispatch_slots(g, sb, g.scr.len - sb, true, last_p0, fns, 0, 0)
  g.scr.len = sb; g.esp = old_esp; if reg_opt && !raw_opt { _spill_reg_opt(g, im.ret, dst) }
 
-_emit_ind_call(g *AGen, ex ast.Expr, cty_id, dst uint, raw_opt bool):
+_emit_ind_call(g *AGen, ex ast.Expr, ei ExprInfo, cty_id, dst uint, raw_opt bool):
+ if g.release:
+  fid = closure.exact_callee(g.sm, ex.a, ex.ival)
+  if fid != ast.NO:
+   // Function pointers have positional arguments. Use the same identity map as a direct call.
+   ei.ord_s = 0; ei.ord_n = ex.ival
+   ci = ExprInfo{rk=RK_FN r1=fid}
+   if !raw_opt && g.sm.fns[fid].body_n > 2 && a64_opt15.inline_call_ok(g.sm, g.cur_fn, fid, ex) && a64_inl.try_inline_call(g, ex, ei, ci, dst): return
+   _emit_fn_call(g, ex, ei, ci, dst, raw_opt); return
  cty = g.sm.tys[cty_id]; is_cl = cty.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty) else: cty.c
  reg_opt = is_ropt(g, rt)
  if a64_opt13.try_emit_fast_ind_call(g, ex, cty_id) { if reg_opt && !raw_opt { _spill_reg_opt(g, rt, dst) }; return }

@@ -1,0 +1,485 @@
+/// General multi-statement counted-loop SSE2 DAG vectorizer for `f32`/`f64`/`i32`/`u32`:
+/// - Affine indexed loads `arr[base + i +/- k]` with hoisted single-guard bounds + anti-aliasing checks
+/// - Pure arithmetic DAG (`+`, `-`, `*`, `/` for FP; `+`, `-`, `&`, `|`, `^`, `<< k`, `>> k`, `* const` for 32-bit int)
+/// - Exact signed `i32` division by positive power-of-two constants (`x / 2^k` via `psrad 31` + `psrld 32-k` + `paddd` + `psrad k`)
+/// - Branchless IEEE-754-exact FP min/max clamp (`maxps`/`minps`/`maxpd`/`minpd` with `dst=bnd, src=val`)
+/// - Branchless signed 32-bit int clamp (`pcmpgtd` + `pand` + `pandn` + `por`)
+/// - Optional pure side-effect-free post-store scalar histogram increment (`hist[(v >> k) as uint]++`) unrolled 4x
+/// Always emits a vector prefix before the scalar loop (preserving exact tail, alias, and trap `0x05` semantics).
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_fp.*; import x64_simd_enc.*
+
+const _OP_LOAD = 1
+const _OP_BIN = 2
+const _OP_MULC = 3
+const _OP_SHC = 4
+const _OP_FCLAMP = 5
+const _OP_ICLAMP = 6
+const _OP_SDIVP2 = 7
+
+struct _DNode:
+ op byte
+ sub byte
+ a, b uint
+ aux int
+
+struct _HistInc:
+ ok bool
+ seq SeqRef
+ val_node uint
+ shift uint
+
+struct _Dag:
+ ety, esz uint
+ is_fp, is_signed bool
+ dst SeqRef
+ hist _HistInc
+ n_nodes, n_streams, n_splats, n_vars uint
+ nodes _DNode[24]
+ st_arr, st_blid uint[8]
+ st_ck byte[8]
+ st_bt, st_alen uint[8]
+ st_min_d, st_max_d int[8]
+ st_chk bool[8]
+ sp_eid uint[8]
+ var_lid, var_node uint[12]
+
+_dag_find_var(d *_Dag, lid uint) uint:
+ for i..d.n_vars { if d.var_lid[i] == lid: return i }
+ NO
+
+_dag_add_stream(d *_Dag, sr SeqRef) uint:
+ for i..d.n_streams:
+  if d.st_arr[i] == sr.arr_lid && d.st_blid[i] == sr.blid && d.st_ck[i] == sr.ckind:
+   if sr.delta < d.st_min_d[i]: d.st_min_d[i] = sr.delta
+   if sr.delta > d.st_max_d[i]: d.st_max_d[i] = sr.delta
+   if sr.need_chk: d.st_chk[i] = true
+   return i
+ if d.n_streams >= 8: return NO
+ idx = d.n_streams; d.n_streams++
+ d.st_arr[idx] = sr.arr_lid; d.st_blid[idx] = sr.blid; d.st_ck[idx] = sr.ckind
+ d.st_bt[idx] = sr.bt; d.st_alen[idx] = sr.alen
+ d.st_min_d[idx] = sr.delta; d.st_max_d[idx] = sr.delta; d.st_chk[idx] = sr.need_chk
+ idx
+
+_dag_add_splat(d *_Dag, eid uint) uint:
+ for i..d.n_splats { if d.sp_eid[i] == eid: return i }
+ if d.n_splats >= 8: return NO
+ idx = d.n_splats; d.n_splats++; d.sp_eid[idx] = eid
+ idx
+
+_dag_push(d *_Dag, n _DNode) uint:
+ if d.n_nodes >= 24: return NO
+ idx = d.n_nodes; d.n_nodes++; d.nodes[idx] = n
+ idx
+
+_dag_parse_expr(g *XGen, d *_Dag, eid, ilid uint) uint:
+ sm = g.sm
+ if sm.einfo[eid].ty != d.ety || drop_plan.expr_acts(sm, eid).1 > 0 || drop_plan.has_temp(sm, eid): return NO
+ ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ex.kind == EK_IDENT && ei.rk == RK_LOCAL:
+  vi = _dag_find_var(d, ei.r1)
+  if vi != NO: return d.var_node[vi]
+  if can_splat(g, eid, d.ety, ilid):
+   si = _dag_add_splat(d, eid); if si == NO: return NO
+   return 0x100 + si
+  return NO
+ if ex.kind == EK_INDEX:
+  sr = parse_seq_idx(g, eid, ilid, true)
+  if !sr.ok || sr.ety != d.ety: return NO
+  if sr.arr_lid == d.dst.arr_lid && sr.blid == d.dst.blid && sr.ckind == d.dst.ckind && sr.delta != d.dst.delta: return NO
+  sti = _dag_add_stream(d, sr); if sti == NO: return NO
+  return _dag_push(d, _DNode{op=_OP_LOAD a=sti aux=sr.delta})
+ if can_splat(g, eid, d.ety, ilid):
+  si = _dag_add_splat(d, eid); if si == NO: return NO
+  return 0x100 + si
+ if ex.kind == EK_BINARY && sm.einfo[ex.b].ty == d.ety && sm.einfo[ex.c].ty == d.ety:
+  op = ex.a
+  if !d.is_fp && d.esz == 4:
+   if op == BO_MUL:
+    rc = x64_opt.const_u64(sm, ex.c); lc = x64_opt.const_u64(sm, ex.b)
+    if rc.ok && can_pmuld_const((rc.v as i32) as int):
+     na = _dag_parse_expr(g, d, ex.b, ilid); if na == NO: return NO
+     return _dag_push(d, _DNode{op=_OP_MULC a=na aux=(rc.v as i32) as int})
+    if lc.ok && can_pmuld_const((lc.v as i32) as int):
+     na = _dag_parse_expr(g, d, ex.c, ilid); if na == NO: return NO
+     return _dag_push(d, _DNode{op=_OP_MULC a=na aux=(lc.v as i32) as int})
+    return NO
+   if op == BO_DIV && d.is_signed:
+    rc = x64_opt.const_u64(sm, ex.c)
+    if rc.ok:
+     kv = (rc.v as i32) as int
+     if kv > 1 && ((kv as uint) & ((kv as uint) - 1)) == 0 && (kv as uint) < (1 << 31):
+      na = _dag_parse_expr(g, d, ex.b, ilid); if na == NO: return NO
+      return _dag_push(d, _DNode{op=_OP_SDIVP2 a=na aux=ctz64(kv as uint) as int})
+    return NO
+   if op == BO_SHL || op == BO_SHR:
+    rc = x64_opt.const_u64(sm, ex.c)
+    if rc.ok && rc.v < 32:
+     na = _dag_parse_expr(g, d, ex.b, ilid); if na == NO: return NO
+     sub byte = if op == BO_SHL: 0 elif d.is_signed: 1 else: 2
+     return _dag_push(d, _DNode{op=_OP_SHC sub=sub a=na aux=rc.v as int})
+    return NO
+  if ok_vec_op(d.is_fp, op):
+   na = _dag_parse_expr(g, d, ex.b, ilid); if na == NO: return NO
+   nb = _dag_parse_expr(g, d, ex.c, ilid); if nb == NO: return NO
+   return _dag_push(d, _DNode{op=_OP_BIN sub=op as byte a=na b=nb})
+ NO
+
+// Matches `if v < bnd: v = bnd` (is_lo=true) or `if v > bnd: v = bnd` (is_lo=false) on DAG local `v`.
+_dag_try_clamp_if(g *XGen, d *_Dag, st Stmt, ilid uint) bool:
+ sm = g.sm; ifd = sm.ctx.ifs[st.a]
+ if ifd.has_bind || ifd.el_n != 0 || ifd.eb_n != 0 || ifd.th_n != 1: return false
+ tsid = sm.ctx.ids[ifd.th_s]; ts = sm.ctx.stmts[tsid]
+ if ts.kind != SK_ASSIGN || sm.sinfo[tsid].is_new || ts.b != AO_SET: return false
+ if drop_plan.stmt_acts(sm, tsid).1 > 0 || drop_plan.has_temp(sm, ts.c): return false
+ ta = sm.ctx.exprs[ts.a]; tai = sm.einfo[ts.a]
+ if ta.kind != EK_IDENT || tai.rk != RK_LOCAL: return false
+ vi = _dag_find_var(d, tai.r1); if vi == NO: return false
+ ce = sm.ctx.exprs[ifd.cond]
+ if ce.kind != EK_BINARY || !(ce.a in BO_LT,BO_GT): return false
+ if sm.einfo[ce.b].ty != d.ety || sm.einfo[ce.c].ty != d.ety: return false
+ is_lo = false; bnd_e = NO
+ if bk_util.is_local(sm, ce.b, tai.r1) { is_lo = ce.a == BO_LT; bnd_e = ce.c }
+ elif bk_util.is_local(sm, ce.c, tai.r1) { is_lo = ce.a == BO_GT; bnd_e = ce.b }
+ else: return false
+ b1 = sm.ctx.exprs[bnd_e]; b2 = sm.ctx.exprs[ts.c]
+ same_bnd = false
+ if b1.kind == EK_IDENT && b2.kind == EK_IDENT && sm.einfo[bnd_e].rk == RK_LOCAL && sm.einfo[ts.c].rk == RK_LOCAL && sm.einfo[bnd_e].r1 == sm.einfo[ts.c].r1: same_bnd = true
+ elif !d.is_fp:
+  c1 = x64_opt.const_u64(sm, bnd_e); c2 = x64_opt.const_u64(sm, ts.c)
+  if c1.ok && c2.ok && c1.v == c2.v: same_bnd = true
+ else:
+  ok1, k1 = fp_const_bits(sm, bnd_e, d.ety); ok2, k2 = fp_const_bits(sm, ts.c, d.ety)
+  if ok1 && ok2 && k1 == k2: same_bnd = true
+ if !same_bnd || !can_splat(g, bnd_e, d.ety, ilid): return false
+ if d.is_fp:
+  si = _dag_add_splat(d, bnd_e); if si == NO: return false
+  ni = _dag_push(d, _DNode{op=_OP_FCLAMP sub=(if is_lo: 1 else: 0) as byte a=d.var_node[vi] b=0x100 + si})
+  if ni == NO: return false
+  d.var_node[vi] = ni; return true
+ if d.esz == 4 && d.is_signed:
+  si = _dag_add_splat(d, bnd_e); if si == NO: return false
+  ni = _dag_push(d, _DNode{op=_OP_ICLAMP sub=(if is_lo: 1 else: 0) as byte a=d.var_node[vi] b=0x100 + si})
+  if ni == NO: return false
+  d.var_node[vi] = ni; return true
+ false
+
+// Matches optional trailing `hist[(v >> k) as uint]++` or `hist[v as uint]++` where `v` is a signed/unsigned 32-bit DAG local.
+_dag_try_hist_inc(g *XGen, d *_Dag, sid, ilid uint) bool:
+ if d.is_fp || d.esz != 4: return false
+ sm = g.sm; st = sm.ctx.stmts[sid]
+ if st.kind != SK_INCDEC || !st.flag || drop_plan.stmt_acts(sm, sid).1 > 0: return false
+ ix = sm.ctx.exprs[st.a]; ixi = sm.einfo[st.a]
+ if ix.kind != EK_INDEX || ix.flag: return false
+ et = sm.tys[ixi.ty]; if et.kind != K_INT || (et.a != 32 && et.a != 64): return false
+ he = sm.ctx.exprs[ix.a]; hei = sm.einfo[ix.a]
+ if he.kind != EK_IDENT || hei.rk != RK_LOCAL || hei.r1 == ilid || hei.r1 == d.dst.arr_lid: return false
+ bt = hei.ty; bty = sm.tys[bt]; vbe = sm.vec_buf_elem(bt)
+ ck byte = 0; alen = 0
+ if bty.kind == K_SLICE: ck = 1
+ elif bty.kind == K_ARRAY { ck = 2; alen = bty.b }
+ elif vbe == ixi.ty: ck = if bty.kind == K_PTR: 4 else: 3
+ else: return false
+ ie = ix.b
+ if sm.ctx.exprs[ie].kind == EK_CAST && sm.einfo[ie].ty == T_U64: ie = sm.ctx.exprs[ie].b
+ shift = 0 as uint
+ iex = sm.ctx.exprs[ie]
+ if iex.kind == EK_BINARY && iex.a == BO_SHR && sm.einfo[ie].ty == d.ety:
+  sc = x64_opt.const_u64(sm, iex.c)
+  if !sc.ok || sc.v >= 32: return false
+  shift = sc.v; ie = iex.b; iex = sm.ctx.exprs[ie]
+ if iex.kind != EK_IDENT || sm.einfo[ie].rk != RK_LOCAL: return false
+ vi = _dag_find_var(d, sm.einfo[ie].r1); if vi == NO: return false
+ // Require `hist` to be provably unaliased with `dst` and all read streams; we check disjointness dynamically!
+ sr = SeqRef{ok=true ckind=ck arr_lid=hei.r1 blid=NO bt=bt ety=ixi.ty esz=sm.ty_size(ixi.ty) alen=alen delta=0 need_chk=!g.unchecked && ck != 0 && !is_elid(g, st.a)}
+ // If `hist[idx]` requires a bounds check, only allow when the DAG clamps `v` into `[0, hi]` (checked below!).
+ d.hist = _HistInc{ok=true seq=sr val_node=d.var_node[vi] shift=shift}
+ true
+
+// Extracts static non-negative clamp bounds `[lo, hi]` from `_OP_ICLAMP` chain ending at `nid`.
+_dag_iclamp_bounds(g *XGen, d *_Dag, nid uint) (bool, int, int):
+ has_lo = false; has_hi = false; lo = 0 as int; hi = 0 as int; cur = nid
+ for _step..4:
+  if cur >= d.n_nodes: break
+  nd = d.nodes[cur]
+  if nd.op != _OP_ICLAMP: break
+  c = x64_opt.const_u64(g.sm, d.sp_eid[nd.b - 0x100])
+  if !c.ok: break
+  kv = (c.v as i32) as int
+  if nd.sub == 1 && !has_lo { has_lo = true; lo = kv }
+  elif nd.sub == 0 && !has_hi { has_hi = true; hi = kv }
+  cur = nd.a
+ (has_lo && has_hi && lo >= 0 && hi >= lo, lo, hi)
+
+pkg try_dag_vec(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc mem:
+ if st.d < 1 || st.d > 14: return false
+ sm = g.sm; ilid = si.var_id
+ // Check for optional trailing `hist[...]++` statement right after `dst[affine(i)] = expr`.
+ store_idx = st.d - 1
+ has_hist_tail = false
+ last_sid = sm.ctx.ids[st.c + store_idx]; last = sm.ctx.stmts[last_sid]
+ if last.kind == SK_INCDEC && st.d >= 2:
+  store_idx = st.d - 2; has_hist_tail = true
+  last_sid = sm.ctx.ids[st.c + store_idx]; last = sm.ctx.stmts[last_sid]
+ if last.kind != SK_ASSIGN || sm.sinfo[last_sid].is_new || last.b != AO_SET: return false
+ if drop_plan.stmt_acts(sm, last_sid).1 > 0 || drop_plan.has_temp(sm, last.c): return false
+ dst = parse_seq_idx(g, last.a, ilid, true)
+ if !dst.ok: return false
+ is_fp = sm.is_float(dst.ety)
+ if !is_fp && dst.esz != 4: return false
+ d = _Dag{ety=dst.ety esz=dst.esz is_fp=is_fp is_signed=sm.is_signed(dst.ety) dst=dst}
+ for k..store_idx:
+  sid = sm.ctx.ids[st.c + k]; s = sm.ctx.stmts[sid]; ssi = sm.sinfo[sid]
+  if drop_plan.stmt_acts(sm, sid).1 > 0: return false
+  if s.kind == SK_ASSIGN && s.b == AO_SET:
+   ae = sm.ctx.exprs[s.a]; aei = sm.einfo[s.a]
+   if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.ty != d.ety || aei.r1 == ilid || !loc_unaliased(g, aei.r1): return false
+   if ssi.is_new:
+    if d.n_vars >= 12 || _dag_find_var(&d, aei.r1) != NO: return false
+    nid = _dag_parse_expr(g, &d, s.c, ilid); if nid == NO: return false
+    d.var_lid[d.n_vars] = aei.r1; d.var_node[d.n_vars] = nid; d.n_vars++
+   else:
+    vi = _dag_find_var(&d, aei.r1); if vi == NO: return false
+    nid = _dag_parse_expr(g, &d, s.c, ilid); if nid == NO: return false
+    d.var_node[vi] = nid
+  elif s.kind == SK_DECL && s.b != NO:
+   if ssi.var_ty != d.ety || ssi.var_id == ilid || !loc_unaliased(g, ssi.var_id) || d.n_vars >= 12 || _dag_find_var(&d, ssi.var_id) != NO: return false
+   nid = _dag_parse_expr(g, &d, s.b, ilid); if nid == NO: return false
+   d.var_lid[d.n_vars] = ssi.var_id; d.var_node[d.n_vars] = nid; d.n_vars++
+  elif s.kind == SK_IF:
+   if !_dag_try_clamp_if(g, &d, s, ilid): return false
+  else: return false
+ root = _dag_parse_expr(g, &d, last.c, ilid)
+ if root == NO || d.n_nodes == 0 || d.n_streams == 0: return false
+ hist_max_idx = 0 as uint
+ if has_hist_tail:
+  if !_dag_try_hist_inc(g, &d, sm.ctx.ids[st.c + st.d - 1], ilid): return false
+  if d.hist.seq.need_chk:
+   ok_b, _, hi_b = _dag_iclamp_bounds(g, &d, d.hist.val_node)
+   if !ok_b: return false
+   hist_max_idx = (hi_b as uint) >> d.hist.shift
+  // Ensure `hist` is not the same local as any stream array (unless proven disjoint dynamically below).
+  if d.hist.val_node != root: return false
+ for si_i..d.n_splats:
+  se = sm.ctx.exprs[d.sp_eid[si_i]]; sei = sm.einfo[d.sp_eid[si_i]]
+  if se.kind == EK_IDENT && sei.rk == RK_LOCAL && _dag_find_var(&d, sei.r1) != NO: return false
+
+ // Liveness and XMM register allocation across xmm0..xmm15.
+ last_use uint[24]
+ for i..d.n_nodes: last_use[i] = NO
+ for i..d.n_nodes:
+  nd = d.nodes[i]
+  if nd.op in _OP_BIN,_OP_FCLAMP,_OP_ICLAMP:
+   if nd.a < d.n_nodes: last_use[nd.a] = i
+   if nd.b < d.n_nodes: last_use[nd.b] = i
+  elif nd.op in _OP_MULC,_OP_SHC,_OP_SDIVP2:
+   if nd.a < d.n_nodes: last_use[nd.a] = i
+ if root < d.n_nodes: last_use[root] = d.n_nodes
+ need_tmp2 = false
+ for i..d.n_nodes { if d.nodes[i].op == _OP_ICLAMP: need_tmp2 = true }
+ n_res_tmp = if need_tmp2: 2 else: 1
+ if d.n_splats + n_res_tmp + 2 > 16: return false
+ sp_reg uint[8]
+ next_top = 15
+ for i..d.n_splats { sp_reg[i] = next_top; next_top-- }
+ tmp0 = next_top; next_top--
+ tmp1 = if need_tmp2: next_top else: tmp0
+ if need_tmp2: next_top--
+ avail_mask = ((1 as uint) << (next_top + 1)) - 1
+ node_reg uint[24]
+ live_mask = 0 as uint
+ for i..d.n_nodes:
+  nd = d.nodes[i]
+  chosen = NO
+  if (nd.op in _OP_BIN,_OP_MULC,_OP_SHC,_OP_SDIVP2,_OP_ICLAMP) && nd.a < d.n_nodes && last_use[nd.a] == i && (nd.op != _OP_BIN || nd.b != nd.a):
+   chosen = node_reg[nd.a]
+  if chosen == NO:
+   free = avail_mask & ~live_mask
+   if free == 0: return false
+   chosen = ctz(free)
+  node_reg[i] = chosen
+  live_mask |= (1 as uint) << chosen
+  if (nd.op in _OP_BIN,_OP_FCLAMP,_OP_ICLAMP) && nd.a < d.n_nodes && last_use[nd.a] == i && node_reg[nd.a] != chosen:
+   live_mask &= ~((1 as uint) << node_reg[nd.a])
+  if (nd.op in _OP_BIN,_OP_FCLAMP,_OP_ICLAMP) && nd.b < d.n_nodes && last_use[nd.b] == i && node_reg[nd.b] != chosen:
+   live_mask &= ~((1 as uint) << node_reg[nd.b])
+  if (nd.op in _OP_MULC,_OP_SHC,_OP_SDIVP2) && nd.a < d.n_nodes && last_use[nd.a] == i && node_reg[nd.a] != chosen:
+   live_mask &= ~((1 as uint) << node_reg[nd.a])
+ xused = (1 as uint) << tmp0
+ for i..d.n_nodes: xused |= (1 as uint) << node_reg[i]
+ for i..d.n_splats: xused |= (1 as uint) << sp_reg[i]
+ if need_tmp2: xused |= (1 as uint) << tmp1
+ live_x = if g.is_win: 0xffc0 | used_xmask(g) else: used_xmask(g)
+ xsave_mask = xused & live_x & 0xfff0
+ n_xsave = 0 as uint; xsave_list uint[12]
+ tm = xsave_mask
+ while tm != 0 { r = ctz(tm); tm &= tm - 1; xsave_list[n_xsave] = r; n_xsave++ }
+
+ // Frame slots: 0=i_cur, -8=i_end, -16=n_vec_elems, -24=n_vec_bytes, -32=i_new, -40=dst_ptr,
+ // -48=hist_ptr (if has_hist_tail), then stream_ptrs[0..n_streams-1].
+ lanes = 16 / d.esz; m0 = g.tcur
+ st_base_off = if has_hist_tail: 56 else: 48
+ slot = alloc_tmp(g, st_base_off + d.n_streams * 8, 8)
+ xsv = if n_xsave > 0: alloc_tmp(g, n_xsave * 16, 16) else: 0
+ htmp = if has_hist_tail: alloc_tmp(g, 16, 16) else: 0
+ use sk = vec.with_cap<uint>(20 + d.n_streams * 12)
+ emit_range_setup(g, ilid, bmode, bval, d.esz, lanes, slot, &sk)
+ emit_seq_ptr(g, d.dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ if has_hist_tail:
+  g.a.mov_ri64(RDX, hist_max_idx + 1)
+  emit_seq_base_chk(g, d.hist.seq, d.hist.seq.need_chk, &sk)
+  st64_fp(g, RAX, slot - 48)
+  if d.hist.seq.ckind == 1:
+   if x64_sroa.is_sp_param(g, d.hist.seq.arr_lid): ld_loc(g, RDX, g.sp_len[d.hist.seq.arr_lid], T_U64)
+   else: ld64_fp(g, RDX, g.loc_off[d.hist.seq.arr_lid] - 8)
+  elif d.hist.seq.ckind == 2: g.a.mov_ri64(RDX, d.hist.seq.alen)
+  elif d.hist.seq.ckind == 3: ld64_fp(g, RDX, g.loc_off[d.hist.seq.arr_lid] - 8)
+  else { ld_loc(g, R11, d.hist.seq.arr_lid, d.hist.seq.bt); g.a.load(RDX, R11, 8, 8) }
+  hsc = ctz64(d.hist.seq.esz)
+  g.a.mov_ri64(R11, (1 as uint) << (63 - hsc)); g.a.cmp(RDX, R11); sk.push(g.a.jcc_rel32(CC_AE))
+  g.a.shl_i(RDX, hsc)
+  g.a.mov_rr(R11, RAX); g.a.add(R11, RDX); sk.push(g.a.jcc_rel32(CC_B))
+  // Check `[RAX, R11)` disjoint from `[dst_ptr, dst_ptr + n_vec_bytes)`.
+  ld64_fp(g, RCX, slot - 40); ld64_fp(g, RDX, slot - 24)
+  g.a.cmp(R11, RCX); j_hd = g.a.jcc_rel32(CC_BE)
+  g.a.add(RCX, RDX); sk.push(g.a.jcc_rel32(CC_B))
+  g.a.cmp(RCX, RAX); sk.push(g.a.jcc_rel32(CC_A))
+  g.a.patch_here(j_hd)
+ for si_i..d.n_streams:
+  sc = ctz64(d.esz); min_d = d.st_min_d[si_i]; max_d = d.st_max_d[si_i]
+  ld64_fp(g, RCX, slot); ld64_fp(g, RDX, slot - 32)
+  if d.st_blid[si_i] != NO:
+   ld_loc(g, RAX, d.st_blid[si_i], T_U64)
+   g.a.add(RDX, RAX); sk.push(g.a.jcc_rel32(CC_B))
+   g.a.add(RCX, RAX); sk.push(g.a.jcc_rel32(CC_B))
+  if min_d < 0 { g.a.sub_i(RCX, (0 - min_d) as int); sk.push(g.a.jcc_rel32(CC_B)) }
+  elif min_d > 0 { g.a.add_i(RCX, min_d); sk.push(g.a.jcc_rel32(CC_B)) }
+  if max_d > 0 { g.a.add_i(RDX, max_d); sk.push(g.a.jcc_rel32(CC_B)) }
+  elif max_d < 0 { g.a.sub_i(RDX, (0 - max_d) as int); sk.push(g.a.jcc_rel32(CC_B)) }
+  sr_tmp = SeqRef{ok=true ckind=d.st_ck[si_i] arr_lid=d.st_arr[si_i] blid=d.st_blid[si_i] bt=d.st_bt[si_i] ety=d.ety esz=d.esz alen=d.st_alen[si_i] need_chk=d.st_chk[si_i]}
+  emit_seq_base_chk(g, sr_tmp, d.st_chk[si_i], &sk)
+  g.a.mov_ri64(R11, (1 as uint) << (63 - sc)); g.a.cmp(RDX, R11); sk.push(g.a.jcc_rel32(CC_AE))
+  g.a.shl_i(RCX, sc); g.a.shl_i(RDX, sc)
+  g.a.mov_rr(R11, RAX); g.a.add(R11, RDX); sk.push(g.a.jcc_rel32(CC_B))
+  g.a.add(RAX, RCX); sk.push(g.a.jcc_rel32(CC_B))
+  st64_fp(g, RAX, slot - st_base_off - si_i * 8)
+  ld64_fp(g, RCX, slot - 40); ld64_fp(g, RDX, slot - 24)
+  j_eq = NO
+  if min_d == max_d { g.a.cmp(RAX, RCX); j_eq = g.a.jcc_rel32(CC_E) }
+  g.a.cmp(R11, RCX); j_ok = g.a.jcc_rel32(CC_BE)
+  g.a.add(RCX, RDX); sk.push(g.a.jcc_rel32(CC_B))
+  g.a.cmp(RCX, RAX); sk.push(g.a.jcc_rel32(CC_A))
+  if j_eq != NO: g.a.patch_here(j_eq)
+  g.a.patch_here(j_ok)
+  if has_hist_tail:
+   // Also verify stream `[RAX, R11)` disjoint from `[hist_ptr, hist_ptr + (hist_max_idx+1)*esz)`? Use actual hist len!
+   ld64_fp(g, RCX, slot - 48)
+   if d.hist.seq.ckind == 1:
+    if x64_sroa.is_sp_param(g, d.hist.seq.arr_lid): ld_loc(g, RDX, g.sp_len[d.hist.seq.arr_lid], T_U64)
+    else: ld64_fp(g, RDX, g.loc_off[d.hist.seq.arr_lid] - 8)
+   elif d.hist.seq.ckind == 2: g.a.mov_ri64(RDX, d.hist.seq.alen)
+   elif d.hist.seq.ckind == 3: ld64_fp(g, RDX, g.loc_off[d.hist.seq.arr_lid] - 8)
+   else { ld_loc(g, RDX, d.hist.seq.arr_lid, d.hist.seq.bt); g.a.load(RDX, RDX, 8, 8) }
+   g.a.shl_i(RDX, ctz64(d.hist.seq.esz))
+   g.a.cmp(R11, RCX); j_hs = g.a.jcc_rel32(CC_BE)
+   g.a.add(RCX, RDX); sk.push(g.a.jcc_rel32(CC_B))
+   g.a.cmp(RCX, RAX); sk.push(g.a.jcc_rel32(CC_A))
+   g.a.patch_here(j_hs)
+
+ if n_xsave > 0:
+  fp_addr(g, R11, xsv)
+  for xi..n_xsave: st_ups(&g.a, R11, (xi * 16) as int, xsave_list[xi])
+ for si_i..d.n_splats:
+  emit_splat(g, sp_reg[si_i], d.sp_eid[si_i], d.ety, d.esz)
+
+ // Use negative-offset indexing (`base_end = base_start + n_vec_bytes`, `RCX = -n_vec_bytes .. 0` step +16)
+ // so loop latch is `add rcx, 16; jnz lp` (no `cmp`), freeing `RDX` for an extra stream pointer!
+ ld64_fp(g, RCX, slot - 24)
+ ld64_fp(g, R10, slot - 40); g.a.add(R10, RCX)
+ ld64_fp(g, R11, slot - st_base_off); g.a.add(R11, RCX)
+ s1_reg = 0 as uint; s2_reg = 0 as uint; s3_reg = 0 as uint; s4_reg = 0 as uint
+ if !has_hist_tail:
+  if d.n_streams >= 2 { s1_reg = RDX; ld64_fp(g, RDX, slot - st_base_off - 8); g.a.add(RDX, RCX) }
+  if d.n_streams >= 3 && g.inl_depth == 0:
+   if (g.gp_mask & (1 << R8)) == 0 && !(bmode == 2 && bval == R8) { s2_reg = R8; ld64_fp(g, R8, slot - st_base_off - 16); g.a.add(R8, RCX) }
+   if (g.gp_mask & (1 << R9)) == 0 && !(bmode == 2 && bval == R9):
+    if s2_reg == 0 { s2_reg = R9; ld64_fp(g, R9, slot - st_base_off - 16); g.a.add(R9, RCX) }
+    elif d.n_streams >= 4 { s3_reg = R9; ld64_fp(g, R9, slot - st_base_off - 24); g.a.add(R9, RCX) }
+  if d.n_streams == 3 && s2_reg == 0 { s2_reg = RAX; ld64_fp(g, RAX, slot - st_base_off - 16); g.a.add(RAX, RCX) }
+  elif d.n_streams == 4 && s2_reg != 0 && s3_reg == 0 { s3_reg = RAX; ld64_fp(g, RAX, slot - st_base_off - 24); g.a.add(RAX, RCX) }
+  elif d.n_streams == 5 && s3_reg != 0 { s4_reg = RAX; ld64_fp(g, RAX, slot - st_base_off - 32); g.a.add(RAX, RCX) }
+ // For any remaining spilled stream slots, store `ptr_end = ptr_start + n_vec_bytes` once before the loop.
+ for si_i in 1..d.n_streams:
+  if !(si_i == 1 && s1_reg != 0) && !(si_i == 2 && s2_reg != 0) && !(si_i == 3 && s3_reg != 0) && !(si_i == 4 && s4_reg != 0):
+   ld64_fp(g, RAX, slot - st_base_off - si_i * 8); g.a.add(RAX, RCX); st64_fp(g, RAX, slot - st_base_off - si_i * 8)
+ g.a.neg(RCX)
+ lp = g.a.pos()
+ cur_rax_st = if s2_reg == RAX: 2 elif s3_reg == RAX: 3 elif s4_reg == RAX: 4 else: NO
+ for i..d.n_nodes:
+  nd = d.nodes[i]; dst_x = node_reg[i]
+  if nd.op == _OP_LOAD:
+   sti = nd.a; byte_disp = (nd.aux - d.st_min_d[sti]) * (d.esz as int)
+   base_r = if sti == 0: R11 elif sti == 1 && s1_reg != 0: s1_reg elif sti == 2 && s2_reg != 0: s2_reg elif sti == 3 && s3_reg != 0: s3_reg elif sti == 4 && s4_reg != 0: s4_reg elif sti == cur_rax_st: RAX else { ld64_fp(g, RAX, slot - st_base_off - sti * 8); cur_rax_st = sti; RAX }
+   ld_ups_idx(&g.a, dst_x, base_r, RCX, 0, byte_disp)
+  elif nd.op == _OP_BIN:
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   rb = if nd.b >= 0x100: sp_reg[nd.b - 0x100] else: node_reg[nd.b]
+   bop = nd.sub as uint
+   if dst_x == ra: vec_alu(&g.a, d.is_fp, d.esz, bop, dst_x, rb)
+   elif dst_x == rb && (bop in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR): vec_alu(&g.a, d.is_fp, d.esz, bop, dst_x, ra)
+   elif dst_x == rb { mov_xx(&g.a, tmp0, ra); vec_alu(&g.a, d.is_fp, d.esz, bop, tmp0, rb); mov_xx(&g.a, dst_x, tmp0) }
+   else { mov_xx(&g.a, dst_x, ra); vec_alu(&g.a, d.is_fp, d.esz, bop, dst_x, rb) }
+  elif nd.op == _OP_MULC:
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   if dst_x != ra: mov_xx(&g.a, dst_x, ra)
+   pmuld_const(&g.a, dst_x, tmp0, nd.aux)
+  elif nd.op == _OP_SDIVP2:
+   // Exact signed truncation-toward-zero division by 2^k (1 <= k <= 30):
+   // bias = (x >>s 31) >>u (32 - k); res = (x + bias) >>s k.
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   if dst_x != ra: mov_xx(&g.a, dst_x, ra)
+   mov_xx(&g.a, tmp0, dst_x); psrad_i(&g.a, tmp0, 31); psrld_i(&g.a, tmp0, (32 - nd.aux) as uint)
+   padd(&g.a, 4, dst_x, tmp0); psrad_i(&g.a, dst_x, nd.aux as uint)
+  elif nd.op == _OP_SHC:
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   if dst_x != ra: mov_xx(&g.a, dst_x, ra)
+   if nd.sub == 0: pslld_i(&g.a, dst_x, nd.aux as uint)
+   elif nd.sub == 1: psrad_i(&g.a, dst_x, nd.aux as uint)
+   else: psrld_i(&g.a, dst_x, nd.aux as uint)
+  elif nd.op == _OP_FCLAMP:
+   // `dst=bnd, src=val` for 100% IEEE-754 bit-exact NaN and -0.0 parity!
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   rb = sp_reg[nd.b - 0x100]; sop = if nd.sub == 1: SSE_MAX else: SSE_MIN
+   if dst_x != ra { mov_xx(&g.a, dst_x, rb); fp_vec_op(&g.a, d.esz == 8, sop, dst_x, ra) }
+   else { mov_xx(&g.a, tmp0, rb); fp_vec_op(&g.a, d.esz == 8, sop, tmp0, ra); mov_xx(&g.a, dst_x, tmp0) }
+  elif nd.op == _OP_ICLAMP:
+   ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
+   rb = sp_reg[nd.b - 0x100]
+   if nd.sub == 1 { mov_xx(&g.a, tmp0, rb); pcmpgtd_v(&g.a, tmp0, ra) }
+   else { mov_xx(&g.a, tmp0, ra); pcmpgtd_v(&g.a, tmp0, rb) }
+   mov_xx(&g.a, tmp1, tmp0); pand_v(&g.a, tmp1, rb)
+   pandn_v(&g.a, tmp0, ra); por_v(&g.a, tmp1, tmp0); mov_xx(&g.a, dst_x, tmp1)
+ res_x = if root >= 0x100: sp_reg[root - 0x100] else: node_reg[root]
+ st_ups_idx(&g.a, R10, RCX, 0, 0, res_x)
+ if has_hist_tail:
+  mov_xx(&g.a, tmp0, res_x)
+  if d.hist.shift > 0:
+   if d.is_signed: psrad_i(&g.a, tmp0, d.hist.shift) else: psrld_i(&g.a, tmp0, d.hist.shift)
+  fp_addr(g, RAX, htmp); st_ups(&g.a, RAX, 0, tmp0)
+  ld64_fp(g, RAX, slot - 48)
+  hsc = ctz64(d.hist.seq.esz)
+  for ln..4:
+   if d.is_signed: g.a.load_s(RDX, RBP, 0 - ((htmp - ln * 4) as int), 4)
+   else: g.a.load(RDX, RBP, 0 - ((htmp - ln * 4) as int), 4)
+   g.a.lea_idx(RDX, RAX, RDX, hsc, 0)
+   if d.hist.seq.esz == 4 { g.a.u8(0xff); g.a.u8(0x02) }
+   else { g.a.u8(0x48); g.a.u8(0xff); g.a.u8(0x02) }
+ g.a.add_i(RCX, 16); g.a.jcc_pos(CC_NE, lp)
+
+ if n_xsave > 0:
+  fp_addr(g, R11, xsv)
+  for xi..n_xsave: ld_ups(&g.a, xsave_list[xi], R11, (xi * 16) as int)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true

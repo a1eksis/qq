@@ -1,0 +1,255 @@
+/// General direct x86-64 baseline SSE2 auto-vectorization pass (`try_sse2_loop`).
+/// Vectorizes pure counted `for i in lo..hi:` loops over pointers, slices, `Vec<T>`, and arrays:
+/// 1) Integer reductions (`+`, `^`, `&`, `|` for 1/2/4/8B ints + widening `u8 -> u64/i64` sum)
+/// 2) Constant/scalar fill (`dst[i] = val` for 1/2/4/8B ints & floats)
+/// 3) Copy (`dst[i] = src[i]` for 1/2/4/8B ints & floats)
+/// 4) Elementwise binary & in-place map (`+`, `-`, `&`, `|`, `^` ints; `+`, `-`, `*`, `/` f32/f64)
+/// 5) General `f32`/`f64` AXPY (`y[i] += alpha * x[i]` / `y[i] -= alpha * x[i]`)
+/// 6) General multi-statement affine stencil/DSP DAG vectorization (`x64_simd_dag.try_dag_vec`)
+/// Always emits a vector prefix before the scalar loop (preserving exact tail, alias, and trap `0x05` semantics).
+/// Uses ONLY scratch regs `{RAX, RCX, RDX, R10, R11}` + `{XMM0..XMM3}` (100% SysV & Win64 safe).
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_fp.*; import x64_simd_enc.*
+
+// --- 1. Integer reductions (`acc op= a[i]` and widening `u8 -> u64/i64` sum) ---
+_try_int_reduce(g *XGen, bs Stmt, ilid, bmode, bval uint) bool uses alloc mem:
+ sm = g.sm; if !(bs.b in AO_ADD,AO_XOR,AO_AND,AO_OR): return false
+ ae = sm.ctx.exprs[bs.a]; aei = sm.einfo[bs.a]
+ if ae.kind != EK_IDENT || aei.rk != RK_LOCAL || aei.r1 == ilid || !loc_unaliased(g, aei.r1): return false
+ acc_lid = aei.r1; acc_ty = aei.ty; at = sm.tys[acc_ty]
+ if at.kind != K_INT: return false
+ rhs = bs.c; widen_u8 = false
+ if bs.b == AO_ADD && at.a == 64 && sm.ctx.exprs[rhs].kind == EK_CAST:
+  inner = sm.ctx.exprs[rhs].b
+  if sm.einfo[inner].ty == T_U8 { rhs = inner; widen_u8 = true }
+ sr = parse_seq_idx(g, rhs, ilid); if !sr.ok: return false
+ if acc_lid == sr.arr_lid || acc_lid == sr.blid: return false
+ if !widen_u8 && (sr.ety != acc_ty || sm.is_float(sr.ety)): return false
+ esz = sr.esz; lanes = 16 / esz; min_e = lanes * 2
+ m0 = g.tcur; slot = alloc_tmp(g, 40, 8)
+ use sk = vec.with_cap<uint>(8)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, sr, slot, slot - 32, &sk)
+ g.a.mov_rr(R10, RAX)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ if widen_u8:
+  pxor_v(&g.a, 2, 2); pxor_v(&g.a, 3, 3)
+  lp_w = g.a.pos()
+  ld_ups(&g.a, 0, R10, 0); ld_ups(&g.a, 1, R10, 16)
+  psadbw_v(&g.a, 0, 2); psadbw_v(&g.a, 1, 2); padd(&g.a, 8, 3, 0); padd(&g.a, 8, 3, 1)
+  g.a.add_i(R10, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp_w)
+  ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j_w1 = g.a.jcc_rel32(CC_E)
+  ld_ups(&g.a, 0, R10, 0); psadbw_v(&g.a, 0, 2); padd(&g.a, 8, 3, 0)
+  g.a.patch_here(j_w1)
+  mov_xx(&g.a, 0, 3); psrldq(&g.a, 3, 8); padd(&g.a, 8, 0, 3); g.a.mov_rx(true, RAX, 0)
+ else:
+  bop = ao_to_bo(bs.b)
+  if bop == BO_AND { g.a.mov_ri64(RAX, 0xffffffffffffffff); splat_gpr(&g.a, 0, RAX, 8); mov_xx(&g.a, 1, 0) }
+  else { pxor_v(&g.a, 0, 0); pxor_v(&g.a, 1, 1) }
+  lp_r = g.a.pos()
+  ld_ups(&g.a, 2, R10, 0); ld_ups(&g.a, 3, R10, 16)
+  vec_alu(&g.a, false, esz, bop, 0, 2); vec_alu(&g.a, false, esz, bop, 1, 3)
+  g.a.add_i(R10, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp_r)
+  vec_alu(&g.a, false, esz, bop, 0, 1)
+  ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j_r1 = g.a.jcc_rel32(CC_E)
+  ld_ups(&g.a, 2, R10, 0); vec_alu(&g.a, false, esz, bop, 0, 2)
+  g.a.patch_here(j_r1)
+  mov_xx(&g.a, 1, 0); psrldq(&g.a, 1, 8); vec_alu(&g.a, false, esz, bop, 0, 1)
+  if esz <= 4 { mov_xx(&g.a, 1, 0); psrldq(&g.a, 1, 4); vec_alu(&g.a, false, esz, bop, 0, 1) }
+  if esz <= 2 { mov_xx(&g.a, 1, 0); psrldq(&g.a, 1, 2); vec_alu(&g.a, false, esz, bop, 0, 1) }
+  if esz == 1 { mov_xx(&g.a, 1, 0); psrldq(&g.a, 1, 1); vec_alu(&g.a, false, esz, bop, 0, 1) }
+  g.a.mov_rx(esz == 8, RAX, 0)
+ ld_loc(g, RDX, acc_lid, acc_ty)
+ if bs.b == AO_ADD: g.a.add(RDX, RAX)
+ elif bs.b == AO_XOR: g.a.xor_(RDX, RAX)
+ elif bs.b == AO_AND: g.a.and_(RDX, RAX)
+ else: g.a.or_(RDX, RAX)
+ st_loc(g, RDX, acc_lid, acc_ty)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+// --- 2. Fill (`dst[i] = val`) ---
+_try_fill(g *XGen, dst SeqRef, val_eid, ilid, bmode, bval uint) bool uses alloc mem:
+ if !can_splat(g, val_eid, dst.ety, ilid): return false
+ esz = dst.esz; lanes = 16 / esz; min_e = lanes * 2
+ m0 = g.tcur; slot = alloc_tmp(g, 40, 8)
+ use sk = vec.with_cap<uint>(8)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk)
+ g.a.mov_rr(R10, RAX)
+ emit_splat(g, 0, val_eid, dst.ety, esz)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ st_ups(&g.a, R10, 0, 0); st_ups(&g.a, R10, 16, 0)
+ g.a.add_i(R10, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j1 = g.a.jcc_rel32(CC_E)
+ st_ups(&g.a, R10, 0, 0)
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+// --- 3. Copy (`dst[i] = src[i]`) ---
+_try_copy(g *XGen, dst, src SeqRef, ilid, bmode, bval uint) bool uses alloc mem:
+ if dst.ety != src.ety: return false
+ esz = dst.esz; lanes = 16 / esz; min_e = lanes * 2
+ m0 = g.tcur; slot = alloc_tmp(g, 56, 8)
+ use sk = vec.with_cap<uint>(14)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ emit_seq_ptr(g, src, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 48)
+ emit_disjoint_chk(g, slot - 40, slot - 48, slot - 24, true, &sk)
+ ld64_fp(g, R10, slot - 40); ld64_fp(g, R11, slot - 48)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ ld_ups(&g.a, 0, R11, 0); ld_ups(&g.a, 1, R11, 16)
+ st_ups(&g.a, R10, 0, 0); st_ups(&g.a, R10, 16, 1)
+ g.a.add_i(R11, 32); g.a.add_i(R10, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j1 = g.a.jcc_rel32(CC_E)
+ ld_ups(&g.a, 0, R11, 0); st_ups(&g.a, R10, 0, 0)
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+// --- 4. Elementwise map (`dst[i] = a[i] op b[i]`, `dst[i] = a[i] op s`, `dst[i] = s op a[i]`, `dst[i] op= ...`) ---
+_emit_map_2arr(g *XGen, dst, src SeqRef, bop, ilid, bmode, bval uint) bool uses alloc mem:
+ esz = dst.esz; is_fp = g.sm.is_float(dst.ety); lanes = 16 / esz; min_e = lanes * 2
+ m0 = g.tcur; slot = alloc_tmp(g, 56, 8)
+ use sk = vec.with_cap<uint>(14)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ emit_seq_ptr(g, src, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 48)
+ emit_disjoint_chk(g, slot - 40, slot - 48, slot - 24, true, &sk)
+ ld64_fp(g, R10, slot - 40); ld64_fp(g, R11, slot - 48)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ ld_ups(&g.a, 0, R10, 0); ld_ups(&g.a, 1, R10, 16)
+ ld_ups(&g.a, 2, R11, 0); ld_ups(&g.a, 3, R11, 16)
+ vec_alu(&g.a, is_fp, esz, bop, 0, 2); vec_alu(&g.a, is_fp, esz, bop, 1, 3)
+ st_ups(&g.a, R10, 0, 0); st_ups(&g.a, R10, 16, 1)
+ g.a.add_i(R10, 32); g.a.add_i(R11, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j1 = g.a.jcc_rel32(CC_E)
+ ld_ups(&g.a, 0, R10, 0); ld_ups(&g.a, 2, R11, 0); vec_alu(&g.a, is_fp, esz, bop, 0, 2); st_ups(&g.a, R10, 0, 0)
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+_emit_map_scalar(g *XGen, dst, src SeqRef, s_eid, bop, ilid, bmode, bval uint, s_left bool) bool uses alloc mem:
+ esz = dst.esz; is_fp = g.sm.is_float(dst.ety); lanes = 16 / esz; min_e = lanes * 2
+ same = seq_same(dst, src)
+ m0 = g.tcur; slot = alloc_tmp(g, 56, 8)
+ use sk = vec.with_cap<uint>(14)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ if !same:
+  emit_seq_ptr(g, src, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 48)
+  emit_disjoint_chk(g, slot - 40, slot - 48, slot - 24, true, &sk)
+ emit_splat(g, 2, s_eid, dst.ety, esz)
+ ld64_fp(g, R10, slot - 40)
+ if same: g.a.mov_rr(R11, R10) else: ld64_fp(g, R11, slot - 48)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ ld_ups(&g.a, 0, R11, 0); ld_ups(&g.a, 1, R11, 16)
+ if s_left { mov_xx(&g.a, 3, 2); vec_alu(&g.a, is_fp, esz, bop, 3, 0); st_ups(&g.a, R10, 0, 3); mov_xx(&g.a, 3, 2); vec_alu(&g.a, is_fp, esz, bop, 3, 1); st_ups(&g.a, R10, 16, 3) }
+ else { vec_alu(&g.a, is_fp, esz, bop, 0, 2); vec_alu(&g.a, is_fp, esz, bop, 1, 2); st_ups(&g.a, R10, 0, 0); st_ups(&g.a, R10, 16, 1) }
+ g.a.add_i(R10, 32); g.a.add_i(R11, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j1 = g.a.jcc_rel32(CC_E)
+ ld_ups(&g.a, 0, R11, 0)
+ if s_left { mov_xx(&g.a, 3, 2); vec_alu(&g.a, is_fp, esz, bop, 3, 0); st_ups(&g.a, R10, 0, 3) }
+ else { vec_alu(&g.a, is_fp, esz, bop, 0, 2); st_ups(&g.a, R10, 0, 0) }
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+_emit_map_3arr(g *XGen, dst, a, b SeqRef, bop, ilid, bmode, bval uint) bool uses alloc mem:
+ esz = dst.esz; is_fp = g.sm.is_float(dst.ety); lanes = 16 / esz; min_e = lanes * 2
+ m0 = g.tcur; slot = alloc_tmp(g, 64, 8)
+ use sk = vec.with_cap<uint>(20)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ emit_seq_ptr(g, a, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 48)
+ emit_seq_ptr(g, b, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 56)
+ emit_disjoint_chk(g, slot - 40, slot - 48, slot - 24, true, &sk)
+ emit_disjoint_chk(g, slot - 40, slot - 56, slot - 24, true, &sk)
+ ld64_fp(g, R10, slot - 40); ld64_fp(g, R11, slot - 48); ld64_fp(g, RDX, slot - 56)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ ld_ups(&g.a, 0, R11, 0); ld_ups(&g.a, 1, R11, 16)
+ ld_ups(&g.a, 2, RDX, 0); ld_ups(&g.a, 3, RDX, 16)
+ vec_alu(&g.a, is_fp, esz, bop, 0, 2); vec_alu(&g.a, is_fp, esz, bop, 1, 3)
+ st_ups(&g.a, R10, 0, 0); st_ups(&g.a, R10, 16, 1)
+ g.a.add_i(R10, 32); g.a.add_i(R11, 32); g.a.add_i(RDX, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RAX, slot - 24); g.a.test32_i(RAX, 16); j1 = g.a.jcc_rel32(CC_E)
+ ld_ups(&g.a, 0, R11, 0); ld_ups(&g.a, 2, RDX, 0); vec_alu(&g.a, is_fp, esz, bop, 0, 2); st_ups(&g.a, R10, 0, 0)
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+// --- 5. General `f32`/`f64` AXPY (`y[i] += alpha * x[i]` / `y[i] -= alpha * x[i]`) ---
+_try_axpy(g *XGen, dst SeqRef, is_sub bool, rhs, ilid, bmode, bval uint) bool uses alloc mem:
+ sm = g.sm; if !sm.is_float(dst.ety): return false
+ me = sm.ctx.exprs[rhs]
+ if me.kind != EK_BINARY || me.a != BO_MUL || sm.einfo[me.b].ty != dst.ety || sm.einfo[me.c].ty != dst.ety: return false
+ s_eid = NO; x_eid = NO
+ if can_splat(g, me.b, dst.ety, ilid) { s_eid = me.b; x_eid = me.c }
+ elif can_splat(g, me.c, dst.ety, ilid) { s_eid = me.c; x_eid = me.b }
+ else: return false
+ src = parse_seq_idx(g, x_eid, ilid); if !src.ok || src.ety != dst.ety: return false
+ esz = dst.esz; dbl = esz == 8; lanes = 16 / esz; min_e = lanes * 2
+ aop = if is_sub: SSE_SUB else: SSE_ADD
+ m0 = g.tcur; slot = alloc_tmp(g, 56, 8)
+ use sk = vec.with_cap<uint>(14)
+ emit_range_setup(g, ilid, bmode, bval, esz, min_e, slot, &sk)
+ emit_seq_ptr(g, dst, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 40)
+ emit_seq_ptr(g, src, slot, slot - 32, &sk); st64_fp(g, RAX, slot - 48)
+ emit_disjoint_chk(g, slot - 40, slot - 48, slot - 24, true, &sk)
+ emit_splat(g, 0, s_eid, dst.ety, esz)
+ ld64_fp(g, R10, slot - 40); ld64_fp(g, R11, slot - 48)
+ ld64_fp(g, RCX, slot - 24); g.a.shr_i(RCX, 5)
+ lp = g.a.pos()
+ ld_ups(&g.a, 1, R11, 0); ld_ups(&g.a, 2, R11, 16)
+ fp_vec_op(&g.a, dbl, SSE_MUL, 1, 0); fp_vec_op(&g.a, dbl, SSE_MUL, 2, 0)
+ ld_ups(&g.a, 3, R10, 0); fp_vec_op(&g.a, dbl, aop, 3, 1); st_ups(&g.a, R10, 0, 3)
+ ld_ups(&g.a, 3, R10, 16); fp_vec_op(&g.a, dbl, aop, 3, 2); st_ups(&g.a, R10, 16, 3)
+ g.a.add_i(R10, 32); g.a.add_i(R11, 32); g.a.sub_i(RCX, 1); g.a.jcc_pos(CC_NE, lp)
+ ld64_fp(g, RDX, slot - 24); g.a.test32_i(RDX, 16); j1 = g.a.jcc_rel32(CC_E)
+ ld_ups(&g.a, 1, R11, 0); fp_vec_op(&g.a, dbl, SSE_MUL, 1, 0)
+ ld_ups(&g.a, 3, R10, 0); fp_vec_op(&g.a, dbl, aop, 3, 1); st_ups(&g.a, R10, 0, 3)
+ g.a.patch_here(j1)
+ ld64_fp(g, RAX, slot - 32); st_loc(g, RAX, ilid, T_U64)
+ for qi..sk.len: g.a.patch_here(sk[qi])
+ reset_tmp(g, m0); true
+
+/// Entry point from `x64_stmt._emit_for_range` for general SSE2 loop vectorization.
+try_sse2_loop(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc mem:
+ sm = g.sm; ilid = si.var_id
+ if !loc_unaliased(g, ilid): return false
+ if st.d == 1:
+  sid = sm.ctx.ids[st.c]; bs = sm.ctx.stmts[sid]
+  if bs.kind == SK_ASSIGN && !sm.sinfo[sid].is_new && drop_plan.stmt_acts(sm, sid).1 == 0 && !drop_plan.has_temp(sm, bs.c):
+   if _try_int_reduce(g, bs, ilid, bmode, bval): return true
+   dst = parse_seq_idx(g, bs.a, ilid)
+   if dst.ok:
+    if bs.b == AO_SET:
+     if _try_fill(g, dst, bs.c, ilid, bmode, bval): return true
+     sr = parse_seq_idx(g, bs.c, ilid)
+     if sr.ok: return _try_copy(g, dst, sr, ilid, bmode, bval)
+     re = sm.ctx.exprs[bs.c]
+     if re.kind == EK_BINARY && ok_vec_op(sm.is_float(dst.ety), re.a) && sm.einfo[re.b].ty == dst.ety && sm.einfo[re.c].ty == dst.ety:
+      sa = parse_seq_idx(g, re.b, ilid); sb = parse_seq_idx(g, re.c, ilid)
+      if sa.ok && sb.ok && sa.ety == dst.ety && sb.ety == dst.ety: return _emit_map_3arr(g, dst, sa, sb, re.a, ilid, bmode, bval)
+      if sa.ok && sa.ety == dst.ety && can_splat(g, re.c, dst.ety, ilid): return _emit_map_scalar(g, dst, sa, re.c, re.a, ilid, bmode, bval, false)
+      if sb.ok && sb.ety == dst.ety && can_splat(g, re.b, dst.ety, ilid): return _emit_map_scalar(g, dst, sb, re.b, re.a, ilid, bmode, bval, true)
+    else:
+     if (bs.b == AO_ADD || bs.b == AO_SUB) && _try_axpy(g, dst, bs.b == AO_SUB, bs.c, ilid, bmode, bval): return true
+     bop = ao_to_bo(bs.b)
+     if bop != 0 && ok_vec_op(sm.is_float(dst.ety), bop):
+      sr = parse_seq_idx(g, bs.c, ilid)
+      if sr.ok && sr.ety == dst.ety: return _emit_map_2arr(g, dst, sr, bop, ilid, bmode, bval)
+      if can_splat(g, bs.c, dst.ety, ilid): return _emit_map_scalar(g, dst, dst, bs.c, bop, ilid, bmode, bval, false)
+ x64_simd_dag.try_dag_vec(g, st, si, bmode, bval)

@@ -1,0 +1,45 @@
+/// String scanning helpers for `std/str`.
+
+const _U64_MAX = 0xffff_ffff_ffff_ffff
+
+pkg u64_at(s str, i uint) uint:
+ (s[i] as uint) | ((s[i + 1] as uint) << 8) | ((s[i + 2] as uint) << 16) | ((s[i + 3] as uint) << 24) | ((s[i + 4] as uint) << 32) | ((s[i + 5] as uint) << 40) | ((s[i + 6] as uint) << 48) | ((s[i + 7] as uint) << 56)
+
+pkg swar_u64_word(d, sh uint) uint:
+ x = d << (64 - sh)
+ a = ((x * 0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff
+ b = ((a * 0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff
+ (b * 0x0000_2710_0000_0001) >> 32
+
+pkg cmp(a, b str) int:
+ n = if a.len < b.len: a.len else: b.len; i = 0
+ if n > 0 && a[0] != b[0]: return if a[0] < b[0]: -1 else: 1
+ while i <= n && n - i >= 8:
+  va = u64_at(a, i); vb = u64_at(b, i)
+  if va != vb: return if bswap64(va) < bswap64(vb): -1 else: 1
+  i += 8
+ for j in i..n { x = a[j]; y = b[j]; if x != y: return if x < y: -1 else: 1 }
+ if a.len < b.len: -1 elif a.len > b.len: 1 else: 0
+
+// Use Two-Way once failed long comparisons total more than hay.len bytes.
+pkg two_way(h, q str, start uint, back bool) ?uint:
+ n = q.len; cut = 0; period = 1; step = 1; h0 = 0; q0 = 0
+ if back { step = _U64_MAX; h0 = h.len - 1; q0 = n - 1 }
+ for rev..2:
+  a = 0; b = 0; k = 1; p = 1
+  while b + k < n:
+   x = q[q0 + (b + k) * step]; y = q[q0 + (a + k - 1) * step]
+   if x == y { if k == p { b += p; k = 1 } else: k++ }
+   elif (x < y) == (rev == 0) { b += k; k = 1; p = b + 1 - a }
+   else { b++; a = b; k = 1; p = 1 }
+  if a >= cut { cut = a; period = p }
+ keep = 0; known = 0; i = start; left = if back: n - period - cut else: 0
+ if q[left..left + cut] == q[left + period..left + period + cut]: keep = n - period
+ else { period = n - cut + 1; period max= cut }
+ while i <= h.len - n:
+  k = if cut > known: cut else: known; while k < n && h[h0 + (i + k) * step] == q[q0 + k * step]: k++
+  if k < n { i += k + 1 - cut; known = 0; continue }
+  k = cut; while k > known && h[h0 + (i + k - 1) * step] == q[q0 + (k - 1) * step]: k--
+  if k <= known: return if back: h.len - n - i else: i
+  known = keep; i += period
+ none

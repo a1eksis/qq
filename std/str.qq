@@ -1,6 +1,6 @@
 /// String inspection, RFC 3629 UTF-8 validation, overflow-checked parsing, hashing and a growable `Buf`.
 
-import std/vec; import std/str_float; import std/str_hex; import std/str_int
+import std/vec; import std/str_float; import std/str_hex; import std/str_int; import std/str_scan
 
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
 const _I64_MIN_MAG = 0x8000_0000_0000_0000
@@ -23,16 +23,7 @@ is_hex(b byte) bool: is_digit(b)||('a'<=b<='f')||('A'<=b<='F')
 /// Compares lengths and byte contents.
 eq(a,b str) bool: a==b
 /// Lexicographic unsigned-byte comparison returning `-1`, `0`, or `1`.
-cmp(a,b str) int:
- n=if a.len<b.len: a.len else: b.len; i=0
- if n>0 && a[0]!=b[0]: return if a[0]<b[0]: -1 else: 1
- while i<=n&&n-i>=8:
-  va=(a[i] as uint)|((a[i+1] as uint)<<8)|((a[i+2] as uint)<<16)|((a[i+3] as uint)<<24)|((a[i+4] as uint)<<32)|((a[i+5] as uint)<<40)|((a[i+6] as uint)<<48)|((a[i+7] as uint)<<56)
-  vb=(b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56)
-  if va!=vb: return if bswap64(va)<bswap64(vb): -1 else: 1
-  i+=8
- for j in i..n { x=a[j]; y=b[j]; if x!=y: return if x<y: -1 else: 1 }
- if a.len<b.len: -1 elif a.len>b.len: 1 else: 0
+cmp(a,b str) int: str_scan.cmp(a,b)
 /// Tests for a byte prefix. An empty prefix always matches.
 starts_with(s,pre str) bool: pre.len<=s.len&&s[..pre.len]==pre
 /// Tests for a byte suffix. An empty suffix always matches.
@@ -89,29 +80,6 @@ last_index_of_byte(s str,ch byte) ?uint:
   if i>0 { x=_u64_le(p,0)^pat; m=((x-_SWAR_ONES)&(~x))&_SWAR_HIGH; if m!=0 { r=bswap64(x); rm=((r-_SWAR_ONES)&(~r))&_SWAR_HIGH; return 7-(ctz(rm)>>3) } }
  none
 
-// Use Two-Way once failed long comparisons total more than hay.len bytes.
-_two_way(h,q str,start uint,back bool) ?uint:
- n=q.len; cut=0; period=1; step=1; h0=0; q0=0
- if back { step=_U64_MAX; h0=h.len-1; q0=n-1 } // -1 stride in wrapping uint
- // Maximal suffix in each lexicographic order. cut is the right half's start.
- for rev..2:
-  a=0; b=0; k=1; p=1
-  while b+k<n:
-   x=q[q0+(b+k)*step]; y=q[q0+(a+k-1)*step]
-   if x==y { if k==p { b+=p; k=1 } else: k++ }
-   elif (x<y)==(rev==0) { b+=k; k=1; p=b+1-a }
-   else { b++; a=b; k=1; p=1 }
-  if a>=cut { cut=a; period=p }
- keep=0; known=0; i=start; left=if back: n-period-cut else: 0
- if q[left..left+cut]==q[left+period..left+period+cut]: keep=n-period
- else { period=n-cut+1; period max=cut }
- while i<=h.len-n:
-  k=if cut>known: cut else: known; while k<n&&h[h0+(i+k)*step]==q[q0+k*step]: k++
-  if k<n { i+=k+1-cut; known=0; continue }
-  k=cut; while k>known&&h[h0+(i+k-1)*step]==q[q0+(k-1)*step]: k--
-  if k<=known: return if back: h.len-n-i else: i
-  known=keep; i+=period
- none
 /// Returns byte index of first occurrence of `needle` in `hay` (or `none`).
 find(hay,needle str) ?uint:
  nl=needle.len; if nl==1: return index_of_byte(hay,needle[0])
@@ -123,7 +91,7 @@ find(hay,needle str) ?uint:
    x=(_u64_le(hp,i)^p0)|(_u64_le(hp,i+span)^p1); m=_hits(x)
    if m==0 { i+=8; continue }
    i+=ctz(m)>>3; if nl==2||hay[i..i+nl]==needle: return i
-   if nl>=64&&cost>=lim: return _two_way(hay,needle,i+1,false)
+   if nl>=64&&cost>=lim: return str_scan.two_way(hay,needle,i+1,false)
    span=if cost==0: _mismatch(hay,needle,i) else: orig; p1=_splat(needle[span])
    cost+=nl; i++
   while i<lim { if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i; i++ }
@@ -146,7 +114,7 @@ rfind(hay,needle str) ?uint:
    x=(_u64_le(hp,i-8)^p0)|(_u64_le(hp,i-8+span)^p1); m=_hits(bswap64(x))
    if m==0 { i-=8; continue }
    i-=1+(ctz(m)>>3); if nl==2||hay[i..i+nl]==needle: return i
-   if nl>=64&&cost>hay.len-nl: return _two_way(hay,needle,hay.len-nl+1-i,true)
+   if nl>=64&&cost>hay.len-nl: return str_scan.two_way(hay,needle,hay.len-nl+1-i,true)
    span=if cost==0: _mismatch(hay,needle,i) else: orig; p1=_splat(needle[span])
    cost+=nl
   while i>0 { i--; if hp[i]==first&&hp[i+span]==needle[span]&&(nl==2||hay[i..i+nl]==needle): return i }
@@ -444,6 +412,19 @@ SplitByte.next() ?str:
  lo=pos; n=index_of_byte(src[lo..],sep)??(src.len-lo); hi=lo+n
  if hi<src.len: pos=hi+1 else { pos=src.len; done=true }
  src[lo..hi]
+/// Parses and advances one field as an unsigned decimal, or returns `badint` at end or on invalid input.
+SplitByte.next_u64() uint!badint:
+ if !done&&pos<src.len&&src.len>=8&&(sep-'0')>9:
+  lo=pos; n=src.len; rem=n-lo
+  w=if rem>=8: str_scan.u64_at(src,lo) else: str_scan.u64_at(src,n-8)>>((8-rem)<<3)
+  d=w^_EIGHT_ZEROS; nd=(d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0
+  if nd!=0:
+   sh=ctz(nd)&~7
+   if sh>0:
+    k=sh>>3
+    if k==rem { pos=n; done=true; return str_scan.swar_u64_word(d,sh) }
+    if ((w>>sh)&0xff)==(sep as uint) { pos=lo+k+1; return str_scan.swar_u64_word(d,sh) }
+ parse_u64(next() ?? "")?
 /// Zero-alloc substring delimiter iterator (SWAR fast path when `sep.len == 1`).
 struct Split: src,sep str, pos uint, done bool
 /// Returns a zero-alloc iterator over `sep`-delimited borrowed slices of `s`.
@@ -452,14 +433,32 @@ split(s,sep str) Split: Split{src=s sep=sep}
 Split.next() ?str:
  if done: return none
  lo=pos; hi=src.len
- if sep.len==1 { c=sep[0]; n=index_of_byte(src[lo..],c)??(src.len-lo); hi=lo+n }
- elif sep.len>0 { n=find(src[lo..],sep)??(src.len-lo); hi=lo+n }
+ if sep.len==1 { if off=index_of_byte(src[lo..],sep[0]): hi=lo+off }
+ elif sep.len>0 { if off=find(src[lo..],sep): hi=lo+off }
  if hi<src.len: pos=hi+sep.len else { pos=src.len; done=true }
  src[lo..hi]
 /// Skips `n` fields and borrows the following field, or returns `none` at end.
 Split.nth(n uint) ?str { for _..n { _=next() else return none }; next() }
+Split._next_u64_slow() uint!badint:
+ if done: fail badint
+ lo=pos; hi=src.len
+ if sep.len==1 { if off=index_of_byte(src[lo..],sep[0]): hi=lo+off }
+ elif sep.len>0 { if off=find(src[lo..],sep): hi=lo+off }
+ if hi<src.len: pos=hi+sep.len else { pos=src.len; done=true }
+ parse_u64(src[lo..hi])?
 /// Parses and advances one field as an unsigned decimal, or returns `badint` at end or on invalid input.
-Split.next_u64() uint!badint: parse_u64(next() ?? "")?
+Split.next_u64() uint!badint:
+ if !done&&sep.len==1&&pos<src.len&&src.len>=8&&(sep[0]-'0')>9:
+  c=sep[0]; lo=pos; n=src.len; rem=n-lo
+  w=if rem>=8: str_scan.u64_at(src,lo) else: str_scan.u64_at(src,n-8)>>((8-rem)<<3)
+  d=w^_EIGHT_ZEROS; nd=(d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0
+  if nd!=0:
+   sh=ctz(nd)&~7
+   if sh>0:
+    k=sh>>3
+    if k==rem { pos=n; done=true; return str_scan.swar_u64_word(d,sh) }
+    if ((w>>sh)&0xff)==(c as uint) { pos=lo+k+1; return str_scan.swar_u64_word(d,sh) }
+ _next_u64_slow()?
 /// Streams each `ch`-delimited slice of `s` to `f` without allocation.
 split_each(s str,ch byte,f Fn(str) void):
  i=0; while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }; f(s[i..])

@@ -322,13 +322,27 @@ _self_root_fld(sm *Sema, eid uint) (uint, uint):
   if ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0 { cur = ex.a; continue }
   if ex.kind == EK_IDENT && ei.rk == RK_SELF_FIELD { return (ei.r1, ei.r2) }
   return (NO, NO)
-_emit_struct_fields(g *AGen, sr, eid, sid uint) uses alloc mem:
+// The store already discards high bits when an integer is narrowed to the field width.
+_store_input(sm *Sema, id, ty uint) uint:
+ ex = sm.ctx.exprs[id]
+ if ex.kind == EK_CAST && sm.einfo[id].ty == ty && sm.tys[ty].kind == K_INT:
+  fr = sm.einfo[ex.b].ty
+  if fr < sm.tys.len && sm.tys[fr].kind == K_INT && sm.tys[fr].a >= sm.tys[ty].a && !drop_plan.has_temp(sm, ex.b) && drop_plan.expr_acts(sm, ex.b).1 == 0: return ex.b
+ id
+
+_emit_struct_fields(g *AGen, sr, eid, sid uint, saved uint = 0, last uint = NO) uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; si = sm.structs[sid]
  ninit = 0; for i..ex.c { if sm.tids[ei.ord_s + i] != NO: ninit++ }
  zeroed = ninit < si.f_n; if zeroed: emit_zero(g, sr, si.size)
+ if last != NO:
+  sf = sm.sfields[si.f_s + sm.tids[ei.ord_s + last]]
+  g.a.str_uoff(0, sr, ty_size_c(g, sf.ty), sf.off)
+ next = sr + 1
  for i..ex.c:
-  fi = sm.tids[ei.ord_s + i]; if fi == NO: continue
-  sf = sm.sfields[si.f_s + fi]; ve = sm.ctx.lfields[ex.b + i].val; sz = ty_size_c(g, sf.ty)
+  fi = sm.tids[ei.ord_s + i]; if fi == NO || i == last: continue
+  sf = sm.sfields[si.f_s + fi]; sz = ty_size_c(g, sf.ty)
+  if saved != 0 && (saved & (1 << i)) != 0 { g.a.str_uoff(next, sr, sz, sf.off); next++; continue }
+  ve = _store_input(sm, sm.ctx.lfields[ex.b + i].val, sf.ty)
   if sf.ty == T_STR:
    _= a64_opt4.load_str_regs(g, ve, 15, 16); g.a.stp_off(15, 16, sr, sf.off as int)
   elif sm.is_float(sf.ty):
@@ -382,7 +396,7 @@ try_assign_struct(g *AGen, dst_e, val_e, tt uint) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[val_e]; ei = sm.einfo[val_e]
  if ex.kind != EK_STRUCT || ei.ty != tt || ex.c == 0 || sm.tys[tt].kind != K_STRUCT || drop_plan.has_temp(sm, val_e) || drop_plan.expr_acts(sm, val_e).1 != 0: return false
  sid = sm.tys[tt].a; si = sm.structs[sid]; if si.size == 0 || si.size > 128: return false
- dsid, dfi = _self_root_fld(sm, dst_e)
+ dsid, dfi = _self_root_fld(sm, dst_e); saved = 0; last = NO; need = 0
  for i..ex.c:
   fi = sm.tids[ei.ord_s + i]; if fi == NO: continue
   sf = sm.sfields[si.f_s + fi]; ve = sm.ctx.lfields[ex.b + i].val; sz = sm.ty_size(sf.ty)
@@ -395,10 +409,23 @@ try_assign_struct(g *AGen, dst_e, val_e, tt uint) bool uses alloc mem:
    if dsid != NO { vs, vf = _self_root_fld(sm, ve); if vs == dsid && vf != dfi && a64_opt4.fold_field(sm, ve).kind == 1: continue }
    return false
   if a64_opt.const_u64(sm, ve).ok && can_simple(sm, ve, sf.ty): continue
-  if vex.kind == EK_IDENT && vei.rk == RK_LOCAL && (g.loc_nopin[vei.r1] & 2) == 0 && !is_sp_param(g, vei.r1) && !is_ptr_param(g, vei.r1) && can_simple(sm, ve, sf.ty): continue
+  src = _store_input(sm, ve, sf.ty); se = sm.einfo[src]
+  if sm.ctx.exprs[src].kind == EK_IDENT && se.rk == RK_LOCAL && (g.loc_nopin[se.r1] & 2) == 0 && !is_sp_param(g, se.r1) && !is_ptr_param(g, se.r1) && vei.ty == sf.ty && can_simple(sm, src, se.ty): continue
   if dsid != NO && vei.ty == sf.ty { vs, vf = _self_root_fld(sm, ve); if vs == dsid && vf != dfi && a64_opt4.fold_field(sm, ve).kind == 1: continue }
-  return false
- a64_expr.emit_addr(g, dst_e); _emit_struct_fields(g, 0, val_e, sid); true
+  if ex.c > 64 || g.esp + need >= g.esp_lim || vei.ty != sf.ty || reach.has_call(sm.ctx, ve) || !a64_opt.is_call_free(sm, g.cur_fn, ve): return false
+  saved |= 1 << i; last = i; need++
+ p = g.a.pos(); a64_expr.emit_addr(g, dst_e)
+ if saved == 0 { _emit_struct_fields(g, 0, val_e, sid); return true }
+ // Keep initializer order when registers allow. Otherwise consume the last result in X0 first.
+ if g.esp + need < g.esp_lim: last = NO
+ // Keep the address and evaluate all possible alias reads and traps before the first store.
+ sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p)
+ for i..ex.c:
+  if (saved & (1 << i)) == 0: continue
+  raw = sm.ctx.lfields[ex.b + i].val; src = _store_input(sm, raw, sm.einfo[raw].ty)
+  p = g.a.pos(); a64_expr.emit_val(g, src, 0)
+  if i != last { a64_opt3.mov_from_x0(&g.a, 9 + g.esp, p); g.esp++ }
+ _emit_struct_fields(g, sr, val_e, sid, saved, last); g.esp = sr - 9; true
 
 // --- 5. Match payload binding (zero-overhead single/same-offset + per-tag OR-pattern dispatch) ---
 emit_bind_one(g *AGen, sslot, foff uint, pb PatBind) uses alloc mem:

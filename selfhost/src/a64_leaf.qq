@@ -91,7 +91,7 @@ _tail_limit(sm *Sema, id, used, limit uint) uint:
  if e.kind == EK_BINARY && e.a == BO_OR: used + 72 else: limit
 
 /// Up to six statements, or fourteen for a single f64 argument.
-pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem:
+pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool, available uint = 0) bool uses mem:
  if fid == cur_fn: return false
  f = sm.fns[fid]
  if f.par_n == 3 && bk_util.is_run_proc_stderr(sm, &f): return false
@@ -112,7 +112,15 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem
   if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
   if st.kind == SK_IF:
    if !allow_if || !is_scalar(sm, f.ret): return false
-   d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n == 0 || !expr_ok(sm, d.cond, 0, lim, &nodes, false): return false
+   d = sm.ctx.ifs[st.a]; if d.has_bind || d.el_n != 0 || d.th_n == 0 || !expr_ok(sm, d.cond, 0, lim, &nodes, false): return false
+   if d.eb_n != 0:
+    // A spilled result would turn a conditional select back into a branch.
+    if f.nlocals + (is_m as uint) > available: return false
+    if d.th_n != 1 || d.eb_n != 1 || !a64_opt.is_call_free(sm, fid, d.cond): return false
+    for arm in [d.th_s,d.eb_s]:
+     id = sm.ctx.ids[arm]; update = sm.ctx.stmts[id]
+     if !_is_inl_set(sm, update, sm.sinfo[id], f.par_n, nl, lim, &nodes) || !a64_opt.is_call_free(sm, fid, update.c): return false
+    continue
    ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
    if d.th_n == 1 && ts.kind == SK_RETURN && ts.a != NO { if !expr_ok(sm, ts.a, 0, lim, &nodes, big_f64): return false }
    elif big_f64 && d.th_n <= 3 { for j..d.th_n { jid = sm.ctx.ids[d.th_s + j]; if !_is_inl_set(sm, sm.ctx.stmts[jid], sm.sinfo[jid], f.par_n, nl, lim, &nodes): return false } }

@@ -1,6 +1,6 @@
 //! Propagate call summaries through receiver and argument slots.
 use super::*;
-use super::super::summary::{call_store_edges, call_summary, direct_call_id, resolved_call};
+use super::super::summary::{call_store_edges, call_summary, closes_value, direct_call_id, resolved_call};
 use super::super::args::actual_args;
 
 impl Walk<'_> {
@@ -39,7 +39,6 @@ impl Walk<'_> {
         self.has_calls = true;
         let c = self.c;
         let ce = c.program.arena.get_expr(callee).0;
-        let name = match ce { Expr::Field { name, .. } | Expr::Ident(name) => name.as_str(), _ => "" };
         let mut recv = EMPTY;
         if let Expr::Field { base, .. } = ce
             && !matches!(self.c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
@@ -48,24 +47,29 @@ impl Walk<'_> {
         {
             recv = self.expr(*base);
         }
-        if matches!(ce, Expr::Ident(_)) && direct_call_id(self.c, id.0).is_some_and(|f| {
+        let implicit_receiver = matches!(ce, Expr::Ident(_)) && direct_call_id(self.c, id.0).is_some_and(|f| {
             let sig = &self.c.fns[f as usize]; sig.recv.is_some() || sig.recv_enum.is_some()
-        }) { recv = SELF; }
-        let recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base));
+        });
+        if implicit_receiver { recv = SELF; }
+        let recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base))
+            || implicit_receiver;
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
         let cs = call_summary(self.c, self.sum, id.0);
         self.cur.glob_mut |= cs.glob_mut;
-        let noop_drop = matches!(self.c.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::DropVal(None))));
-        if matches!(name, "close" | "drop_val") && !noop_drop {
+        if closes_value(self.c, id.0) {
+            let mut arg = None;
+            let mut argument = EMPTY;
+            for actual in actual_args(c, id.0) {
+                let value = self.expr(actual.expr);
+                if arg.is_none() { arg = Some(actual); argument = value; }
+            }
             if let Expr::Field { base, .. } = ce {
                 self.cur.mut_p |= recv.0 | recv.1;
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }
             }
             self.cur.glob_mut |= recv_global;
-            let m = match ce {
-                Expr::Field { .. } if recv_param => recv,
-                Expr::Ident(_) => actual_args(self.c, id.0).next().filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |a| self.expr(a.expr)),
-                _ => EMPTY,
+            let m = if recv_param { recv } else {
+                arg.filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |_| argument)
             };
             self.cur.close_p |= m.0 | m.1;
             self.cur.mut_p |= m.0 | m.1;

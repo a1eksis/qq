@@ -357,7 +357,7 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
     if facts.escape(sig.ret) || facts.owns(sig.ret) {
         w.returned(m);
     }
-    if w.receiver() && sig.name == "close" && sig.params.is_empty() {
+    if super::summary::is_close(sig) {
         w.cur.close_p |= 1;
         w.cur.mut_p |= 1;
         w.cur.mut_self_fmask |= 1 << 63;

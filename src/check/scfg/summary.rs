@@ -114,6 +114,20 @@ pub(crate) fn direct_call_id(c: &Checked, eid: u32) -> Option<u32> {
     call_target(c, eid).and_then(|(fid, _, _)| (fid != u32::MAX).then_some(fid))
 }
 
+pub(super) fn is_close(f: &crate::check::FnSig) -> bool {
+    f.name.split('$').next() == Some("close") && f.params.is_empty() && (f.recv.is_some() || f.recv_enum.is_some())
+}
+
+pub(super) fn closes_value(c: &Checked, eid: u32) -> bool {
+    let resolved = c.expr_res.get(&crate::ast::ExprId(eid)).or_else(|| resolved_call(c, eid));
+    match resolved {
+        Some(ExprRes::Builtin(Builtin::DropVal(close))) => close.is_some(),
+        Some(ExprRes::IfaceCall { iface, method, .. }) => c.types.ifaces.get(iface.0 as usize)
+            .and_then(|i| i.methods.get(*method)).is_some_and(|m| m.name == "close" && m.params.is_empty()),
+        _ => direct_call_id(c, eid).and_then(|f| c.fns.get(f as usize)).is_some_and(is_close),
+    }
+}
+
 pub(crate) fn call_store_edges<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &'a [StoreEdge] {
     let Some((fid, iid, mid)) = call_target(c, eid) else { return &[] };
     if fid != u32::MAX {

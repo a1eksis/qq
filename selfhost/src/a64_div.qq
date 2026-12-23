@@ -1,4 +1,4 @@
-/// Exact division and remainder by nonzero 64-bit constants.
+/// Exact division and remainder by nonzero integer constants.
 import a64_gen.*; import a64_reg.*; import a64_asm.*; import ast.*
 
 // Compute base - q*d. For d = 2^k ± 1 or (2^s+1)<<t the shifted subtract saves a multiply.
@@ -50,18 +50,28 @@ _power(g *AGen, lr,d uint, signed,neg,rem bool):
  elif neg: g.a.rrr_shift(0xcb000000,0,31,15,2,k)
  else: g.a.asr_imm(0,15,k)
 
+// For widths up to 32, |x|*d < 2^64. Rounding up cannot cross a quotient boundary.
+pkg multiplier(raw uint, t tys.Ty) magic.Multiplier:
+ if t.a == 64: return magic.reciprocal(raw,t.flag)
+ d=if t.flag && (raw as int)<0: 0-raw else: raw
+ if (d & (d-1))==0: return magic.Multiplier{}
+ magic.Multiplier{ok=true factor=0xffffffffffffffff/d+1}
+
 // Resolve the divisor before emitting a possibly effectful left operand.
-pkg emit(g *AGen, d uint, signed,rem bool, lhs uint=NO, reg uint=0) bool:
+pkg emit(g *AGen, d,ty uint, rem bool, lhs uint=NO, reg uint=0) bool:
+ t=g.sm.tys[ty]; signed=t.flag
  if d==0 || (signed && d==(1<<63)): return false
  neg=signed && (d as int)<0
  ad=if neg: 0-d else: d
  if (ad & (ad-1))==0:
   lr=a64_opt.lhs_reg(g,lhs,reg)
   _power(g,lr,ad,signed,neg,rem)
- elif signed:
-  m=magic.reciprocal(ad,true)
-  if !m.ok: return false
-  lr=a64_opt.lhs_reg(g,lhs,reg)
+  if neg && ad==1 && !rem: norm_reg(g,0,ty)
+  return true
+ m=multiplier(ad,t)
+ if !m.ok: return false
+ lr=a64_opt.lhs_reg(g,lhs,reg)
+ if signed:
   mr=load_imm64(g,17,m.factor)
   g.a.smulh(15,lr,mr)
   if m.add: g.a.add(15,15,lr)
@@ -73,9 +83,6 @@ pkg emit(g *AGen, d uint, signed,rem bool, lhs uint=NO, reg uint=0) bool:
    g.a.rrr_shift(0x8b000000,if rem: 15 else: 0,15,15,1,63)
    if rem: _sub_product(g,0,lr,15,ad)
  else:
-  m=magic.reciprocal(d)
-  if !m.ok: return false
-  lr=a64_opt.lhs_reg(g,lhs,reg)
   _quotient(g,if rem: 15 else: 0,lr,m)
   if rem: _sub_product(g,0,lr,15,d)
  true

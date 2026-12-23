@@ -24,12 +24,12 @@ _slot(g *AGen, ty, w, start, end uint, fixed byte=0):
 pkg plan_iter(g *AGen, lid, start, end, w uint, indexed, pair bool) uses alloc:
  if indexed && !pair: return
  while g.iter_locals.len <= lid: g.iter_locals.push(IterLocals{index=NO pair=NO})
- if !indexed:
-  g.iter_locals[lid].index = g.loc_ty.len
-  _slot(g, tys.T_U64, w * 2, start, end)
  if pair:
   g.iter_locals[lid].pair = g.loc_ty.len
   for _..2: _slot(g, tys.T_U64, w, start, end)
+ else:
+  g.iter_locals[lid].index = g.loc_ty.len
+  _slot(g, tys.T_U64, w * 2, start, end)
 
 /// Track a read-only local initialized from a stable address.
 pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
@@ -108,19 +108,19 @@ pkg field_local(g *AGen, lid, fidx uint) uint:
  for k..sl.n { if (sl.fidx_off[k] >> 32) == fidx: return sl.ty_flid[k] & 0xffffffff }
  NO
 
-// Snapshot fields from the address in x0 before any use of the item.
-pkg emit_fields(g *AGen, lid uint) uses alloc mem:
+// Snapshot fields before the cursor advances or the body can change the source.
+pkg emit_fields(g *AGen, lid uint, base uint=0) uses alloc mem:
  sidx = g.sp_len[lid]; n = g.sroa[sidx].n
  for k..n:
   foff = g.sroa[sidx].fidx_off[k] & 0xffffffff; tf = g.sroa[sidx].ty_flid[k]
   fty = tf >> 32; fl = tf & 0xffffffff; sz = ty_size_c(g, fty)
   if !is_sc(g, fty):
-   g.a.ldp_off(1, 15, 0, foff as int); lo = g.loc_off[fl]
+   g.a.ldp_off(1, 15, base, foff as int); lo = g.loc_off[fl]
    if lo <= 504 && (lo & 7) == 0 { g.used_fp = true; g.a.stp_off(1, 15, 29, lo as int) }
    else { fp_addr(g, 14, lo); g.a.stp_off(1, 15, 14, 0) }
    continue
   fr = g.loc_reg[fl]; rd = if fr != 0: fr else: 1
-  g.a.ldr_uoff(rd, 0, sz, foff)
+  g.a.ldr_uoff(rd, base, sz, foff)
   if g.sm.is_signed(fty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
   if fr == 0: st_fp_scalar(g, 1, g.loc_off[fl], fty)
 

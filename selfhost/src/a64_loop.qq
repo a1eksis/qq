@@ -138,10 +138,15 @@ _try_unroll_lit_arr(g *AGen, st Stmt, si tys.StmtInfo) bool uses alloc mem:
   emit_block(g, st.c, st.d); patch_cont(g)
  pop_loop(g); reset_tmp(g, m); true
 
-_iter_len(g *AGen, ity tys.Ty, lid, slot uint):
- if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b)
- elif lid != NO: ld_loc(g, 1, g.sp_len[lid], tys.T_U64)
- else: ld64_fp(g, 1, slot + 8)
+_iter_ptr(g *AGen, ity tys.Ty, lid, slot, rd uint):
+ if ity.kind == tys.K_ARRAY: fp_addr(g, rd, slot)
+ elif lid != NO: ld_loc(g, rd, g.sp_ptr[lid], tys.T_U64)
+ else: ld64_fp(g, rd, slot)
+
+_iter_len(g *AGen, ity tys.Ty, lid, slot, rd uint):
+ if ity.kind == tys.K_ARRAY: g.a.mov_imm64(rd, ity.b)
+ elif lid != NO: ld_loc(g, rd, g.sp_len[lid], tys.T_U64)
+ else: ld64_fp(g, rd, slot + 8)
 
 emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if _try_unroll_lit_arr(g, st, si) || a64_inl_cold.try_fast_append_iter(g, st, si) || a64_fp.try_fast_for_iter(g, st, si): return
@@ -158,32 +163,46 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  lr = if plan.pair != NO: g.loc_reg[plan.pair + 1] else: 0
  scalar = is_sc(g, si.var_ty)
  ir = if ilid != NO: g.loc_reg[ilid] else: 0
+ // Without a visible index, the length register doubles as a countdown.
+ if !st.flag && plan.pair != NO { ir = lr; lr = 0 }
  ioff = if ir != 0: 0 elif ilid != NO: g.loc_off[ilid] else: alloc_tmp(g, 8)
- if ir != 0: g.a.movz(ir, 0, 0) else: st64_fp(g, 31, ioff)
  esz = g.sm.ty_size(si.var_ty); has_inv = !g.release && st.f > 0
- if pr != 0: ld64_fp(g, pr, islot)
- if lr != 0: ld64_fp(g, lr, islot + 8) else: _iter_len(g, ity, sp_lid, islot)
- j_empty = g.a.reserve(); if g.release { g.a.align16() }; body = g.a.pos()
+ walk = pr != 0 && ir != 0
+ countdown = walk && !st.flag
+ initial = if sp_lid != NO: g.loc_reg[g.sp_len[sp_lid]] else: 0
+ if initial != 0 && !countdown: lr = initial
+ bound = if countdown: ir elif lr != 0: lr else: 1
+ if initial == 0 { _iter_len(g, ity, sp_lid, islot, bound); initial = bound }
+ j_empty = g.a.reserve()
+ if countdown: g.a.mov_reg(ir, initial)
+ elif ir != 0: g.a.movz(ir, 0, 0)
+ else: st64_fp(g, 31, ioff)
+ if pr != 0: _iter_ptr(g, ity, sp_lid, islot, pr)
+ if g.release { g.a.align16() }; body = g.a.pos()
  idx_r = if ir != 0: ir else { ld64_fp(g, 0, ioff); 0 }
- if pr == 0:
-  if ity.kind == tys.K_ARRAY: fp_addr(g, 1, islot) elif sp_lid != NO: ld_loc(g, 1, g.sp_ptr[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot)
+ if pr == 0: _iter_ptr(g, ity, sp_lid, islot, 1)
  if scalar && (esz == 1 || esz == 2 || esz == 4 || esz == 8):
   vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0; g.a.ldr_reg(dst, 1, idx_r, esz)
   if g.sm.is_signed(si.var_ty) { if esz == 1: g.a.sxtb(dst, dst) elif esz == 2: g.a.sxth(dst, dst) elif esz == 4: g.a.sxtw(dst, dst) }
   elif g.sm.tys[si.var_ty].kind == tys.K_BOOL { g.a.cmp_imm(dst, 0); g.a.cset(dst, a64_asm.CC_NE) }
   if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
  else:
-  a64_chk.emit_scale_add(&g.a, 0, if pr != 0: pr else: 1, idx_r, 16, esz)
+  addr = if walk: pr else: 0
+  if !walk: a64_chk.emit_scale_add(&g.a, 0, if pr != 0: pr else: 1, idx_r, 16, esz)
   if scalar { ld_scalar(g, 0, 0, si.var_ty); st_loc(g, 0, si.var_id, si.var_ty) }
-  elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, 0)
-  elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id)
-  else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], 0, esz)
+  elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, addr)
+  elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id, addr)
+  else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], addr, esz)
+ if walk: g.a.add_sub_const(pr, pr, esz, 16, false)
  emit_body(g, st, st.b, has_inv)
- cr = if ir != 0 { g.a.add_imm(ir, ir, 1); ir } else { ld64_fp(g, 0, ioff); g.a.add_imm(0, 0, 1); st64_fp(g, 0, ioff); 0 }
- if lr == 0: _iter_len(g, ity, sp_lid, islot)
- bound = if lr != 0: lr else: 1
- g.a.cmp(cr, bound); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
- g.a.patch_cbz_here(j_empty, bound); pop_loop(g)
+ if countdown:
+  g.a.sub_imm(ir, ir, 1)
+  g.a.cbnz(ir, (body as int) - (g.a.pos() as int))
+ else:
+  _inc_u64(g, ir, ioff)
+  if lr == 0: _iter_len(g, ity, sp_lid, islot, bound)
+  g.a.cmp(ir, bound); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
+ g.a.patch_cbz_here(j_empty, initial); pop_loop(g)
 
 // Header jumps still target the enclosing loop. A rejected item skips both invariant checks.
 pkg emit_body(g *AGen, st Stmt, filter uint, has_inv bool) uses alloc mem:

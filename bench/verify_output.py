@@ -1197,6 +1197,8 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 0b c0 01 c3")),
               td, "missing_f2_roundsd", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 3a 08 c0 04 c3")),
+              td, "valid_roundps_sae", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 3a 08 c0 08 c3")),
               td, "reserved_roundps_imm", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f c2 c0 08 c3")),
               td, "reserved_sse_cmp_imm", "illegal")

@@ -91,15 +91,22 @@ emit_memset(a *Asm) uint uses alloc:
  a.patch_j_here(jdone); a.ret(); p
 
 emit_str_eq(a *Asm) uint uses alloc:
- p = a.pos(); j_ne0 = a.b_fwd(BR_NE, A1, A3); j_eq0 = a.b_fwd(BR_EQ, A1, ZERO)
- a.li(T0, 8); j_l1 = a.b_fwd(BR_LTU, A1, T0)
- l8 = a.pos(); a.ld(T1, A0, 0); a.ld(T2, A2, 0); j_ne1 = a.b_fwd(BR_NE, T1, T2)
- a.addi(A0, A0, 8); a.addi(A2, A2, 8); a.addi(A1, A1, -8); a.b_pos(BR_GEU, A1, T0, l8)
- a.patch_j_here(j_l1); j_eq1 = a.b_fwd(BR_EQ, A1, ZERO)
+ p = a.pos(); j_ne0 = a.b_fwd(BR_NE, A1, A3)
+ // T0 bounds full words after both equal-residue pointers reach alignment.
+ a.add(A3, A0, A1); a.andi(T0, A3, -8); j_short = a.b_fwd(BR_GEU, A0, T0)
+ a.or_(T2, A0, A2); a.andi(T2, T2, 7); j_aligned = a.b_fwd(BR_EQ, T2, ZERO)
+ a.xor_(T2, A0, A2); a.andi(T2, T2, 7); j_diff = a.b_fwd(BR_NE, T2, ZERO)
+ lpre = a.pos(); a.lbu(T1, A0, 0); a.lbu(T2, A2, 0); j_nepre = a.b_fwd(BR_NE, T1, T2)
+ a.addi(A0, A0, 1); a.addi(A2, A2, 1); a.andi(T2, A0, 7); a.b_pos(BR_NE, T2, ZERO, lpre)
+ j_pre_done = a.b_fwd(BR_EQ, A0, T0)
+ l8 = a.pos(); a.patch_j_here(j_aligned)
+ a.ld(T1, A0, 0); a.ld(T2, A2, 0); j_newide = a.b_fwd(BR_NE, T1, T2)
+ a.addi(A0, A0, 8); a.addi(A2, A2, 8); a.b_pos(BR_NE, A0, T0, l8)
+ a.patch_j_here(j_short); a.patch_j_here(j_diff); a.patch_j_here(j_pre_done); j_eq = a.b_fwd(BR_EQ, A0, A3)
  l1 = a.pos(); a.lbu(T1, A0, 0); a.lbu(T2, A2, 0); j_ne2 = a.b_fwd(BR_NE, T1, T2)
- a.addi(A0, A0, 1); a.addi(A2, A2, 1); a.addi(A1, A1, -1); a.b_pos(BR_NE, A1, ZERO, l1)
- a.patch_j_here(j_eq0); a.patch_j_here(j_eq1); a.li(A0, 1); a.ret()
- a.patch_j_here(j_ne0); a.patch_j_here(j_ne1); a.patch_j_here(j_ne2); a.li(A0, 0); a.ret(); p
+ a.addi(A0, A0, 1); a.addi(A2, A2, 1); a.b_pos(BR_NE, A0, A3, l1)
+ a.patch_j_here(j_eq); a.li(A0, 1); a.ret()
+ a.patch_j_here(j_ne0); a.patch_j_here(j_nepre); a.patch_j_here(j_newide); a.patch_j_here(j_ne2); a.li(A0, 0); a.ret(); p
 
 /// Fast 4-bit nibble-table IEEE 802.3 CRC-32 (`0xedb88320`, 64B `.rodata`, `A2` = 8/32/64 bits).
 emit_crc32_rv64(a *Asm, ro *Buf) uint uses alloc:

@@ -49,6 +49,7 @@ if HAS_UNICORN:
         UC_ARCH_X86,
         UC_HOOK_CODE,
         UC_HOOK_INTR,
+        UC_HOOK_MEM_READ,
         UC_HOOK_MEM_WRITE,
         UC_MODE_ARM,
         UC_MODE_64,
@@ -1202,9 +1203,13 @@ main() int uses io alloc:
 def run_elf_rv64(
     binary: Path, argv: list[bytes] | None = None, *, env: tuple[bytes, ...] = (),
     fd_step: Callable | None = None, fs_step: Callable | None = None,
-    affinity: bytes | None = None, slice_insns: int = 1500,
+    affinity: bytes | None = None, slice_insns: int = 1500, aligned_reads: bool = False,
 ) -> tuple[int, bytes, bytes]:
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
+    if aligned_reads:
+        def check_load(_uc: Uc, _access: int, address: int, size: int, _value: int, _user: object) -> None:
+            assert address % size == 0, f"{binary.name}: misaligned {size}-byte read at {address:#x}"
+        mu.hook_add(UC_HOOK_MEM_READ, check_load)
     # Enable RV64F/D hardware FPU (MSTATUS.FS = Dirty = 0x6000), matching Linux kernel startup.
     mu.reg_write(rvc.UC_RISCV_REG_MSTATUS, mu.reg_read(rvc.UC_RISCV_REG_MSTATUS) | 0x6000)
     e_entry, sp, map_range = _map_linux64(mu, binary, "EM_RISCV", argv or [b"qq_rv64"], env)
@@ -1384,7 +1389,7 @@ def run_elf_rv64(
     return int(state["exit"]), bytes(stdout), bytes(stderr)
 
 
-def run_raw_rv64_kernel(binary: Path, *, require_return: bool = False) -> bytes:
+def run_raw_rv64_kernel(binary: Path, *, require_return: bool = False, aligned_reads: bool = False) -> bytes:
     img = binary.read_bytes()
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
     base = 0x8000_0000
@@ -1417,12 +1422,40 @@ def run_raw_rv64_kernel(binary: Path, *, require_return: bool = False) -> bytes:
         if insn in (0x10500073, 0x00100073):  # wfi / ebreak
             uc.emu_stop()
 
+    if aligned_reads:
+        # Unicorn permits unaligned reads that may trap on a raw RV64 target.
+        def check_load(_uc: Uc, _access: int, address: int, size: int, _value: int, _user: object) -> None:
+            assert address % size == 0, f"{binary.name}: misaligned {size}-byte read at {address:#x}"
+        mu.hook_add(UC_HOOK_MEM_READ, check_load)
     mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
     mu.hook_add(UC_HOOK_CODE, on_code)
     mu.emu_start(base, sentinel, timeout=5_000_000)
     if require_return and mu.reg_read(rvc.UC_RISCV_REG_PC) != sentinel:
         raise AssertionError(f"{binary.name}: kernel stopped before returning")
     return bytes(uart_tx)
+
+
+def check_rv64_str_eq(qq: str, tmp: Path) -> None:
+    src = tmp / "str_eq.qq"
+    src.write_text("""
+main():
+ a byte[32]; b byte[32]
+ for i..8:
+  for j..8:
+   for n in [0,1,7,8,9,15,16,17,23,24]:
+    assert((a[i..i+n] as str)==(b[j..j+n] as str))
+    if n>0:
+     b[j+n-1]=1
+     assert((a[i..i+n] as str)!=(b[j..j+n] as str))
+     b[j+n-1]=0
+""")
+    raw = tmp / "rv64_str_eq.raw"
+    build_target(qq, "riscv64-raw", src, raw, ["--freestanding", "--stack-limit", "4096", "--release"])
+    run_raw_rv64_kernel(raw, require_return=True, aligned_reads=True)
+    linux = tmp / "rv64_str_eq.elf"
+    build_target(qq, "riscv64-linux", src, linux, ["--release"])
+    rc, out, err = run_elf_rv64(linux, aligned_reads=True)
+    assert (rc, out, err) == (0, b"", b""), (rc, out, err)
 
 
 def run_raw_rv32_kernel(binary: Path) -> tuple[bytes, int]:
@@ -1685,6 +1718,7 @@ def main() -> int:
             uart_rv = run_raw_rv64_kernel(b_rv_kern)
             assert uart_rv == b"qq-os: hello NS16550A rv64\r\n", f"riscv64-raw UART mismatch: {uart_rv!r}"
             check_wide_unpack(qq, "riscv64-raw", tmp)
+            check_rv64_str_eq(qq, tmp)
             results.append(("riscv64-raw (Unicorn)", f"PASS (NS16550A UART: {uart_rv.decode().strip()!r})", (time.perf_counter() - t1) * 1e3))
             kernel_rv32 = ROOT / "examples" / "kernel_rv32.qq"
             b_rv32_kern = tmp / "kernel_rv32.bin"

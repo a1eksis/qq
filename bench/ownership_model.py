@@ -197,6 +197,14 @@ field_borrow() uses alloc state:
  defer mark(6)
  p=ViewPair{str.repeat("a",4),2}
  mark(borrow_pair(p))
+struct Bundle: first Item,second ?Item
+transfer(x Box<Bundle>,ok bool) Bundle!stop uses state:
+ defer mark(6)
+ ok else stop
+ x.m
+bundle(ok bool) uses state:
+ pair=transfer(Box<Bundle>{0,Bundle{Item{2},Item{3}}},ok) !stop: { mark(8); return }
+ mark(pair.first.n+5)
 split_fields() (Item,Item) uses state:
  a=pick(Box<Item>{0,Item{3}},Box<Item>{1,Item{4}},true) else { assert(false); return (Item{0},Item{0}) }
  b=pick(Box<Item>{0,Item{5}},Box<Item>{1,Item{6}},false) else { assert(false); return (Item{0},Item{0}) }
@@ -216,14 +224,20 @@ def field_program():
     source = PRELUDE + FIELD_CASES + """main() uses io alloc state:
  field_return(); dump()
  field_borrow(); dump()
+ bundle(true); dump()
+ bundle(false); dump()
  a,b=split_fields(); dump()
  a.close(); b.close(); dump()
 """
     rows = [
         ("field return", "4336"),
         ("intra-struct field borrow", "76"),
-        ("multi-field partial move", "45"),
-        ("multi-field partial move cleanup", "36"),
+        # The defer runs first. Success transfers both children to the caller,
+        # while failure closes them in reverse order before the catch.
+        ("owning field transferred", "6732"),
+        ("owning field retained on failure", "6328"),
+        ("paired field returns", "45"),
+        ("paired field cleanup", "36"),
     ]
     return source, rows
 

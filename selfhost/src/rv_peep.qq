@@ -8,6 +8,10 @@ _is_scratch(r uint) bool: r == A0 || (r >= T0 && r <= T5)
 _is_fix_pair(fx Fixup, rv64 bool) bool:
  (fx.kind in FX_RO,FX_GLOB,FX_FNADDR) || (rv64 && (fx.kind in FX_FN,FX_RT,FX_TRAP))
 
+// Address fixups define one register. Preserve the kind of other control transfers.
+_fix_mark(fx Fixup) byte:
+ if fx.kind in FX_RO,FX_GLOB,FX_FNADDR: (32 + (fx.b & 31)) as byte else: fx.kind as byte
+
 _retarget(ws *word, tgt *uint, is_tgt *byte, is_fix const *byte, n uint) uses mem:
  memzero(is_tgt, n + 1)
  for i..n:
@@ -267,7 +271,7 @@ _opt_core(a *Asm, start, fx_start uint) uses alloc mem:
   fp = is_fix.ptr; tp = is_tgt.ptr; tgp = tgt.ptr
   for fi in fx_start..a.fixups.len:
    fx = a.fixups[fi]; ri = fx.idx - start
-   fk byte = if fx.kind in FX_RO,FX_GLOB,FX_FNADDR: (32 + (fx.b & 31)) as byte else: 2
+   fk = _fix_mark(fx)
    if ri < n: fp[ri] = fk
    if _is_fix_pair(fx, a.rv64) && ri + 1 < n: fp[ri + 1] = fk
   for i..n:
@@ -327,7 +331,7 @@ _lp_opt_one(a *Asm, start, fx_start, min_back uint) (bool, uint) uses alloc mem:
   ws = wbuf.ptr
   for fi in fx_start..a.fixups.len:
    fx = a.fixups[fi]; ri = fx.idx - start
-   fk byte = if fx.kind in FX_RO,FX_GLOB,FX_FNADDR: (32 + (fx.b & 31)) as byte else: 2
+   fk = _fix_mark(fx)
    if ri < n { fp[ri] = fk; if fx.kind == FX_RO: fmp[ri] = fi }
    if _is_fix_pair(fx, a.rv64) && ri + 1 < n: fp[ri + 1] = fk
   fn_u uint = 0; fn_fu uint = 0; has_call = false

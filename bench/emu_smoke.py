@@ -1131,19 +1131,36 @@ def probe_riscv() -> tuple[int, int]:
     return res[0], res[1]
 
 
+def check_rv64_trap(binary: Path) -> None:
+    assert run_elf_rv64(binary) == (129, b"", b"qq trap 1\n")
+    writes = []
+
+    def step(nr: int, fd: int, ptr: int, count: int) -> int:
+        assert (nr, fd) == (64, 2)
+        writes.append((ptr, count))
+        return (-4, 3, 7)[len(writes) - 1] & 0xffff_ffff_ffff_ffff
+
+    # Retry EINTR at the same address, then resume after the three bytes written.
+    assert run_elf_rv64(binary, fd_step=step) == (129, b"", b"")
+    start = writes[0][0]
+    assert writes == [(start, 10), (start, 10), (start + 3, 7)]
+
+
 def check_rv64_paths(qq: str, tmp: Path) -> None:
     src, binary = tmp / "paths.qq", tmp / "paths_rv64"
     src.write_text(r'''
 main() int uses io alloc:
  p = sys_realpath("link/../f") else return 1
  assert(p == "/d/f")
+ fd = open_fd(p, 0, 0)
+ assert(fd == 13 && close_fd(fd) == 0)
  trust { free(p.ptr as *byte) }
  d = sys_read_dir("/d") else return 2
  assert(d.len==26&&d[0]==1&&d[1..4]==".a\0"&&d[4]==1&&d[5..10]=="file\0"&&d[10]==2&&d[11..15]=="dir\0"&&d[15]==3&&d[16..21]=="link\0"&&d[21]==0&&d[22..26]=="unk\0")
  trust { free(d.ptr as *byte) }
  0
 ''')
-    build_target(qq, "riscv64-linux", src, binary)
+    build_target(qq, "riscv64-linux", src, binary, ["--verify-output"])
     for proc in (True, False):
         entries = ((b".", 8), (b"..", 4), (b".a", 8), (b"file", 8), (b"dir", 4), (b"link", 10), (b"unk", 0))
         records = b"".join(struct.pack("<QqHB5s", i, i, 24, kind, name) for i, (name, kind) in enumerate(entries, 1))
@@ -1167,7 +1184,7 @@ main() int uses io alloc:
             assert a0 == (1 << 64) - 100  # AT_FDCWD
             path = bytes(uc.mem_read(a1, 20)).split(b"\0")[0]
             if nr == 56:
-                assert (path, a2) in ((b"link/../f", 0x280000), (b"/d", 0x90000))
+                assert (path, a2) in ((b"link/../f", 0x280000), (b"/d/f", 0), (b"/d", 0x90000))
                 return 13
             assert nr == 78 and uc.reg_read(rvc.UC_RISCV_REG_A3) == 4096
             if path == b"/proc/self/fd/13" and not proc:
@@ -1179,7 +1196,7 @@ main() int uses io alloc:
             return len(target)
 
         assert run_elf_rv64(binary, fs_step=step) == (0, b"", b"")
-        assert closes == [13, 13] and not batches
+        assert closes == [13, 13, 13] and not batches
 
 
 def run_elf_rv64(
@@ -1654,8 +1671,7 @@ def main() -> int:
             build_target(qq, "riscv64-linux", par_src, b_rv_par_rel, ["--release"])
             rc, out, err = run_elf_rv64(b_rv_smoke)
             assert rc == 0 and b"EMU_FULL_OK" in out, f"riscv64-linux smoke failed: rc={rc} out={out!r} err={err!r}"
-            rc_t, _, err_t = run_elf_rv64(b_rv_trap)
-            assert rc_t == 129 and b"qq trap 1" in err_t, f"riscv64-linux trap failed: rc={rc_t} err={err_t!r}"
+            check_rv64_trap(b_rv_trap)
             rc_u, out_u, err_u = run_elf_rv64(b_rv_ui)
             assert rc_u == 0 and args.ui_crc.encode() in out_u, f"riscv64-linux ui_demo failed: rc={rc_u} out={out_u!r} err={err_u!r}"
             for pb in (b_rv_par, b_rv_par_rel):

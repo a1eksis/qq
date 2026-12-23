@@ -38,7 +38,7 @@ struct RGen:
  glob_off, fn_pos, fn_end, fn_fxs, fn_fxe, ca_off, vtbl_off, loc_off, loc_ty, loc_reg, loc_wt, sc_s, sc_e, sc_cpts, brks, cnts Vec<uint>
  loc_nopin, fn_inl Vec<byte>
  saved_regs uint[12]
- glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, self_reg, sret_reg, n_saved, max_saved, tcur, tmax, tpin, fn_nodes, epilog_n, empty_ro, tco_pos, tco_acc_reg uint
+ glob_sz, init_pos, rt_used, fn_fx_start, cur_fn, sret_off, self_off, self_reg, sret_reg, n_saved, max_saved, tcur, tmax, tpin, fn_nodes, epilog_n, empty_ro, tco_pos, tco_acc_reg uint
  has_trap, release, unchecked, is_raw, is_leaf, frameless, used_fp bool; err str
  clean Vec<Cleanup>; loops Vec<LoopCtx>; elid Vec<bool>; con verify_contract.ConElid
 
@@ -304,8 +304,21 @@ ld_sret(g *RGen, rd uint) uses alloc { if g.sret_reg != 0: g.a.mv(rd, g.sret_reg
 st_sret(g *RGen, rs uint) uses alloc { if g.sret_reg != 0: g.a.mv(g.sret_reg, rs) else: st_w_fp(g, rs, g.sret_off) }
 call_rt(g *RGen, rtid uint) uses alloc { g.rt_used |= (1 << rtid); emit_call_fix(&g.a, FX_RT, rtid, false) }
 call_fn(g *RGen, fid uint) uses alloc: emit_call_fix(&g.a, FX_FN, fid, false)
-call_trap(g *RGen, code uint) uses alloc { if !g.a.rv64 { g.a.li(A0, code); g.a.ebreak(); return }; if g.is_raw { g.a.ebreak(); return }; g.has_trap = true; g.a.li(A0, code); emit_call_fix(&g.a, FX_TRAP, 0, true) }
-trap_if(g *RGen, f3, rs1, rs2, code uint) uses alloc { if !g.a.rv64 { g.a.bcc(f3 ^ 1, rs1, rs2, 3); g.a.li(A0, code); g.a.ebreak(); return }; g.a.bcc(f3 ^ 1, rs1, rs2, if g.is_raw: 2 else: 4); call_trap(g, code) }
+call_trap(g *RGen, code uint) uses alloc:
+ if !g.a.rv64: g.a.li(A0, code)
+ if !g.a.rv64 || g.is_raw { g.a.ebreak(); return }
+ g.has_trap = true; emit_call_fix(&g.a, FX_TRAP, code, true)
+
+trap_if(g *RGen, f3, rs1, rs2, code uint) uses alloc:
+ // A backward branch reaches 1024 words. Only share within this function.
+ if g.a.rv64 && !g.is_raw:
+  i = g.a.fixups.len
+  while i > g.fn_fx_start:
+   i--; f = g.a.fixups[i]
+   if g.a.words.len - f.idx > 1024: break
+   if f.kind == FX_TRAP && f.a == code { g.a.b_pos(f3, rs1, rs2, f.idx); return }
+ g.a.bcc(f3 ^ 1, rs1, rs2, if g.a.rv64 && g.is_raw: 2 else: 3)
+ call_trap(g, code)
 
 // Register allocation must account for the same implicit calls as emission.
 pkg inline_bytes(g *RGen) uint: if g.a.rv64: 32 else: 24
@@ -347,7 +360,7 @@ emit_str_eq_lit_a0(g *RGen, lit str) uses alloc mem { ld_fat_pair(&g.a, A0, A1, 
 emit_pat_str(g *RGen, sslot uint, ps str, hit bool) uint uses alloc mem { ro = intern_ro(g, ps); ld_w_fp(g, A0, sslot); ld_w_fp(g, A1, sslot - 8); emit_ro_addr(&g.a, A2, ro); g.a.li(A3, ps.len); call_rt(g, RT_STR_EQ); g.a.b_fwd(if hit: BR_NE else: BR_EQ, A0, ZERO) }
 
 reset_fn(g *RGen, fid uint):
- g.cur_fn = fid; g.fn_nodes = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
+ g.cur_fn = fid; g.fn_fx_start = g.a.fixups.len; g.fn_nodes = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear()
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
  g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.is_leaf = false; g.frameless = false; g.used_fp = false; g.tco_pos = NO; g.tco_acc_reg = 0
 

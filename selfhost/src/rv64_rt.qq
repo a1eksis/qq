@@ -9,11 +9,11 @@ _SYS_RENAMEAT2 = 276 // RV64 omits legacy renameat.
 
 _TRAP_OOM = 0x12; _AT_FDCWD = -100 as int
 
-struct RtOut: ok bool, err str, argc_off, data_sz, trap_pos uint, rt_pos Vec<uint>
+struct RtOut: ok bool, err str, argc_off, data_sz uint, rt_pos Vec<uint>
 
 pkg syscall(a *Asm, nr uint) uses alloc { a.li(A7, nr); a.ecall() }
 _norm_err(a *Asm) { a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint) }
-_rt_err(msg str) RtOut: RtOut{ok=false err=msg trap_pos=NO rt_pos=vec.new<uint>()}
+_rt_err(msg str) RtOut: RtOut{ok=false err=msg rt_pos=vec.new<uint>()}
 
 _save_s(a *Asm, sz, ns uint):
  a.addi(SP, SP, 0 - (sz as int)); a.sd(RA, SP, (sz - 8) as int)
@@ -39,16 +39,15 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  need_heap = path_buf || run || has_rt(used, RT_POLL)
  need_alloc = need_heap || has_rt(used, RT_ALLOC) || has_rt(used, RT_REALLOC) || has_rt(used, RT_MU_NEW) || has_rt(used, RT_CV_NEW)
  need_free = need_heap || has_rt(used, RT_FREE) || has_rt(used, RT_MU_FREE) || has_rt(used, RT_CV_FREE)
- need_trap = has_trap || need_alloc || need_cstr
- need_fmt = need_trap || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
+ need_fmt = has_rt(used, RT_REALPATH) || has_rt(used, RT_PRINT_U) || has_rt(used, RT_PRINT_I)
  fmt_pos = if need_fmt: _emit_fmt_u64(a) else: NO
- trap_pos = if need_trap: _emit_trap(a, fmt_pos) else: NO
+ oom_pos = if has_trap || need_alloc: _emit_traps(a, ro, need_alloc) else: NO
  mm_pos = if need_mm: rv64_sha2.emit_memmove(a) else: NO
- alloc_pos = if need_alloc: _emit_alloc(a, trap_pos) else: NO
+ alloc_pos = if need_alloc: _emit_alloc(a, oom_pos) else: NO
  free_pos = if need_free: _emit_free(a) else: NO
- cstr_pos = if need_cstr: _emit_cstr(a, alloc_pos, mm_pos, trap_pos) else: NO
+ cstr_pos = if need_cstr: _emit_cstr(a, alloc_pos, mm_pos, oom_pos) else: NO
  if has_rt(used, RT_ALLOC): rpos[RT_ALLOC] = alloc_pos
- if has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, trap_pos)
+ if has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR): rpos[RT_REALLOC] = _emit_realloc(a, alloc_pos, oom_pos)
  if has_rt(used, RT_FREE): rpos[RT_FREE] = free_pos
  if has_rt(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
  if has_rt(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
@@ -92,7 +91,7 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = rv64_sha2.emit_sha256_block(a, ro)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = rv64_sha2.emit_crc32_rv64(a, ro)
  rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
- RtOut{ok=true err="" =argc_off data_sz=argc_off + 16 =trap_pos rt_pos=rpos}
+ RtOut{ok=true err="" =argc_off data_sz=argc_off + 16 rt_pos=rpos}
 
 _emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
  timed = has_rt(used, RT_TCP_TIMED); clock = pos[RT_CLOCK_NS]; wait = NO
@@ -140,12 +139,32 @@ _emit_fmt_u64(a *Asm) uint:
  a.addi(T0, T0, -1); a.sb(T3, T0, 0); a.mv(A0, T2); a.b_pos(BR_NE, A0, ZERO, lp)
  a.sub(A1, A1, T0); a.mv(A0, T0); a.ret(); p
 
-_emit_trap(a *Asm, fmt_pos uint) uint:
- p = a.pos(); a.addi(SP, SP, -80); a.mv(S1, A0)
- a.li(T0, '\n' as uint); a.sb(T0, SP, 63); a.addi(A1, SP, 63); a.call_pos(fmt_pos)
- a.addi(A0, A0, -8); a.li(T0, 0x2070617274207171); a.sd(T0, A0, 0)
- a.addi(A2, SP, 64); a.sub(A2, A2, A0); a.mv(A1, A0); a.li(A0, 2); syscall(a, SYS_WRITE)
- a.andi(A0, S1, 63); a.addi(A0, A0, 128); syscall(a, SYS_EXIT_GROUP); a.ebreak(); p
+// Only used codes need messages. Keep the error path off the user stack.
+_trap_stub(a *Asm, ro *Buf, handler, code uint) uint:
+ p = a.pos(); off = ro.len
+ ro.push(f"qq trap {code}\n")
+ emit_ro_addr(a, A1, off); a.li(A2, ro.len - off); a.li(A3, 128 + (code & 63))
+ a.j_pos(handler); p
+
+_emit_traps(a *Asm, ro *Buf, allocates bool) uint:
+ handler = a.pos()
+ a.li(A0, 2); syscall(a, SYS_WRITE)
+ a.bcc(BR_NE, A0, A2, 5)
+ done = a.pos(); a.mv(A0, A3); syscall(a, SYS_EXIT_GROUP); a.ebreak()
+ // EINTR retries the full request. Only a positive short write advances the slice.
+ a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, handler)
+ a.b_pos(BR_GEU, A0, A2, done); a.b_pos(BR_EQ, A0, ZERO, done)
+ a.add(A1, A1, A0); a.sub(A2, A2, A0); a.j_pos(handler)
+ target uint[256]
+ if allocates: target[_TRAP_OOM] = _trap_stub(a, ro, handler, _TRAP_OOM)
+ // Keep the code in fx.a through folding and record its final target in fx.b.
+ n = a.fixups.len
+ for i..n:
+  fx = a.fixups[i]
+  if fx.kind != FX_TRAP: continue
+  if target[fx.a] == 0: target[fx.a] = _trap_stub(a, ro, handler, fx.a)
+  a.fixups[i].b = target[fx.a]
+ target[_TRAP_OOM]
 
 pkg retry(a *Asm, nr uint) uses alloc:
  a.mv(T1, A0); lp = a.pos(); a.mv(A0, T1); syscall(a, nr)
@@ -157,19 +176,19 @@ _emit_sys_leaf(a *Asm, nr uint) uint:
  else: syscall(a, nr)
  _norm_err(a); a.ret(); p
 
-_emit_alloc(a *Asm, trap_pos uint) uint:
+_emit_alloc(a *Asm, oom_pos uint) uint:
  p = a.pos(); a.bcc(BR_NE, A0, ZERO, 2); a.li(A0, 1); j_hi = a.b_fwd(BR_LT, A0, ZERO)
  a.li(T1, 4111); a.add(T1, A0, T1); a.li(T2, -4096 as uint); a.and_(T1, T1, T2)
  a.li(A0, 0); a.mv(A1, T1); a.li(A2, 3); a.li(A3, 0x22); a.li(A4, -1 as uint); a.li(A5, 0)
  syscall(a, SYS_MMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
  a.sd(A1, A0, 0); a.addi(A0, A0, 16); a.ret()
- a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.li(A0, _TRAP_OOM); a.j_pos(trap_pos); p
+ a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.j_pos(oom_pos); p
 
 _emit_free(a *Asm) uint:
  p = a.pos(); j_null = a.b_fwd(BR_EQ, A0, ZERO)
  a.addi(A0, A0, -16); a.ld(A1, A0, 0); syscall(a, SYS_MUNMAP); a.patch_j_here(j_null); a.ret(); p
 
-_emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
+_emit_realloc(a *Asm, alloc_pos, oom_pos uint) uint:
  p = a.pos(); j_null = a.b_fwd(BR_EQ, A0, ZERO)
  a.bcc(BR_NE, A1, ZERO, 2); a.li(A1, 1); j_hi = a.b_fwd(BR_LT, A1, ZERO)
  a.li(T1, 4111); a.add(T1, A1, T1); a.li(T2, -4096 as uint); a.and_(T1, T1, T2)
@@ -177,15 +196,15 @@ _emit_realloc(a *Asm, alloc_pos, trap_pos uint) uint:
  a.mv(A2, T1); a.li(A3, 1); syscall(a, SYS_MREMAP); a.li(T0, -4095 as uint); j_oom = a.b_fwd(BR_GEU, A0, T0)
  a.sd(A2, A0, 0); a.patch_j_here(j_same); a.addi(A0, A0, 16); a.ret()
  a.patch_j_here(j_null); a.mv(A0, A1); a.j_pos(alloc_pos)
- a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.li(A0, _TRAP_OOM); a.j_pos(trap_pos); p
+ a.patch_j_here(j_hi); a.patch_j_here(j_oom); a.j_pos(oom_pos); p
 
-_emit_cstr(a *Asm, alloc_pos, mm_pos, trap_pos uint) uint:
+_emit_cstr(a *Asm, alloc_pos, mm_pos, oom_pos uint) uint:
  p = a.pos(); _save_s(a, 32, 3); a.mv(S1, A0); a.mv(S2, A1)
  a.li(T0, -1 as uint); j_ovf = a.b_fwd(BR_EQ, S2, T0)
  a.addi(A0, S2, 1); a.call_pos(alloc_pos); a.mv(S3, A0)
  j_z = a.b_fwd(BR_EQ, S2, ZERO); a.mv(A0, S3); a.mv(A1, S1); a.mv(A2, S2); a.call_pos(mm_pos); a.patch_j_here(j_z)
  a.add(T0, S3, S2); a.sb(ZERO, T0, 0); a.mv(A0, S3); _rest_s(a, 32, 3)
- a.patch_j_here(j_ovf); a.li(A0, _TRAP_OOM); a.j_pos(trap_pos); p
+ a.patch_j_here(j_ovf); a.j_pos(oom_pos); p
 
 _emit_open_fd(a *Asm, cstr_pos, free_pos uint) uint:
  p = a.pos(); a.li(T0, 5); j_okm = a.b_fwd(BR_GEU, T0, A2); a.li(A0, -1 as uint); a.ret()
@@ -406,7 +425,7 @@ _emit_print_int(a *Asm, fmt_pos uint, signed bool) uint:
  a.addi(A2, A1, 1); a.mv(A1, A0); a.li(A0, 1); syscall(a, SYS_WRITE)
  a.ld(S1, SP, 0); a.ld(RA, SP, 8); a.addi(SP, SP, 48); a.ret(); p
 
-_patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va, trap_pos uint, is_raw bool, err *str) bool:
+_patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va uint, is_raw bool, err *str) bool:
  a = &g.a
  for fi..a.fixups.len:
   fx = a.fixups[fi]; pc = text_va + fx.idx * 4
@@ -416,8 +435,8 @@ _patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va, trap_pos ui
    patch_auipc_jalr(a, fx.idx, pc, text_va + rt_pos[fx.a] * 4, fx.tail)
   elif fx.kind == FX_TRAP:
    if is_raw { a.words[fx.idx] = EBREAK_W; a.words[fx.idx + 1] = NOP }
-   elif trap_pos == NO { *err = "riscv64-linux missing trap thunk"; return false }
-   else: patch_auipc_jalr(a, fx.idx, pc, text_va + trap_pos * 4, fx.tail)
+   elif fx.b == 0 { *err = "riscv64-linux missing trap thunk"; return false }
+   else: patch_auipc_jalr(a, fx.idx, pc, text_va + fx.b * 4, fx.tail)
   elif fx.kind == FX_RO: a.patch_auipc_addi(fx.idx, fx.b, pc, ro_va + fx.a)
   elif fx.kind == FX_GLOB: a.patch_auipc_addi(fx.idx, fx.b, pc, glob_va + fx.a)
   elif fx.kind == FX_FNADDR: a.patch_auipc_addi(fx.idx, fx.b, pc, text_va + g.fn_pos[fx.a] * 4)
@@ -429,7 +448,7 @@ _patch_fixups(g *RGen, rt_pos const []uint, text_va, ro_va, glob_va, trap_pos ui
 link_elf64(g *RGen, rt *RtOut, entry_off uint, err *str) Buf uses alloc mem:
  code_len = g.a.words.len * 4
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, code_len, g.ro.len, 0)
- if !_patch_fixups(g, rt.rt_pos.as_slice(), lay.text_va, lay.ro_va, lay.bss_va, rt.trap_pos, false, err): return str.buf_new()
+ if !_patch_fixups(g, rt.rt_pos.as_slice(), lay.text_va, lay.ro_va, lay.bss_va, false, err): return str.buf_new()
  code = bytes.u32_le_view(g.a.words[..])
  elf64.emit_elf64(EM_RISCV, elf64.BASE_VA, elf64.PAGE_X64, entry_off, code, g.ro.as_str(), "", if rt.data_sz < 16: 16 else: rt.data_sz)
 
@@ -448,5 +467,5 @@ link_raw(g *RGen, err *str) Buf uses alloc mem:
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = rv64_sha2.emit_crc32_rv64(&g.a, &g.ro)
  while (g.a.words.len & 3) != 0: g.a.nop()
  ro_off = g.a.words.len * 4; glob_off = elf64.align_up(ro_off + g.ro.len, 16)
- if !_patch_fixups(g, rpos.as_slice(), 0, ro_off, glob_off, NO, true, err): return str.buf_new()
+ if !_patch_fixups(g, rpos.as_slice(), 0, ro_off, glob_off, true, err): return str.buf_new()
  emit_raw_bytes(&g.a, &g.ro, glob_off, g.glob_sz)

@@ -1,0 +1,193 @@
+/// x86-64 direct memory read-modify-write (`inc/dec/add/sub/and/or/xor [mem]`) encoder and peephole pass.
+
+import x64_asm.*
+
+RMW_INC byte = 0; RMW_DEC byte = 1
+RMW_ADD_I byte = 2; RMW_SUB_I byte = 3; RMW_AND_I byte = 4; RMW_OR_I byte = 5; RMW_XOR_I byte = 6
+RMW_ADD_R byte = 7; RMW_SUB_R byte = 8; RMW_AND_R byte = 9; RMW_OR_R byte = 10; RMW_XOR_R byte = 11
+
+_nb_code(nb uint) uint: if nb == 1: 0 elif nb == 2: 1 elif nb == 4: 2 else: 3
+_code_nb(c uint) uint: if c == 0: 1 elif c == 1: 2 elif c == 2: 4 else: 8
+_alu_g(op uint) uint: if op == 2 || op == 7: 0 elif op == 3 || op == 8: 5 elif op == 4 || op == 9: 4 elif op == 5 || op == 10: 1 else: 6
+
+_alu_to_rmw_i(g uint) byte: if g == ALU_ADD: RMW_ADD_I elif g == ALU_SUB: RMW_SUB_I elif g == ALU_AND: RMW_AND_I elif g == ALU_OR: RMW_OR_I elif g == ALU_XOR: RMW_XOR_I else: 255
+_alu_to_rmw_r(g uint) byte: if g == ALU_ADD: RMW_ADD_R elif g == ALU_SUB: RMW_SUB_R elif g == ALU_AND: RMW_AND_R elif g == ALU_OR: RMW_OR_R elif g == ALU_XOR: RMW_XOR_R else: 255
+
+_u8(b *Buf, v uint) uses alloc { if b.len >= b.cap { b.reserve(1) }; trust { b.ptr[b.len] = (v & 0xff) as byte; b.len++ } }
+_u32(b *Buf, v uint) uses alloc { if b.len + 4 > b.cap { b.reserve(4) }; trust { p = b.ptr; n = b.len; p[n] = (v & 0xff) as byte; p[n + 1] = ((v >> 8) & 0xff) as byte; p[n + 2] = ((v >> 16) & 0xff) as byte; p[n + 3] = ((v >> 24) & 0xff) as byte; b.len = n + 4 } }
+_rex(b *Buf, w bool, r, x, bb uint, force bool) uses alloc:
+ v = (if w: 8 else: 0) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((bb >> 3) & 1)
+ if v != 0 || force: _u8(b, 0x40 | v)
+_modrm(b *Buf, m, reg, rm uint) uses alloc: _u8(b, (m << 6) | ((reg & 7) << 3) | (rm & 7))
+_mem_rm(b *Buf, reg, base uint, disp int) uses alloc:
+ b3 = base & 7
+ if disp == 0 && b3 != 5 { _modrm(b, 0, reg, base); if b3 == 4: _u8(b, 0x24) }
+ elif disp >= (0 - 128) && disp <= 127 { _modrm(b, 1, reg, base); if b3 == 4: _u8(b, 0x24); _u8(b, disp as uint) }
+ else { _modrm(b, 2, reg, base); if b3 == 4: _u8(b, 0x24); _u32(b, disp as uint) }
+_mem_rm_l(base uint, disp int) uint:
+ b3 = base & 7; sib = if b3 == 4: 1 else: 0
+ if disp == 0 && b3 != 5: 1 + sib
+ elif disp >= (0 - 128) && disp <= 127: 2 + sib
+ else: 5 + sib
+
+_rmw_rm_len(base uint, has_idx bool, disp int) uint:
+ if !has_idx: return _mem_rm_l(base, disp)
+ if disp == 0 && (base & 7) != 5: 2
+ elif disp >= (0 - 128) && disp <= 127: 3
+ else: 6
+
+_rmw_rm_emit(b *Buf, reg, base uint, has_idx bool, idx, sc uint, disp int) uses alloc:
+ if !has_idx { _mem_rm(b, reg, base, disp); return }
+ if disp == 0 && (base & 7) != 5 { _modrm(b, 0, reg, 4); _u8(b, (sc << 6) | ((idx & 7) << 3) | (base & 7)) }
+ elif disp >= (0 - 128) && disp <= 127 { _modrm(b, 1, reg, 4); _u8(b, (sc << 6) | ((idx & 7) << 3) | (base & 7)); _u8(b, disp as uint) }
+ else { _modrm(b, 2, reg, 4); _u8(b, (sc << 6) | ((idx & 7) << 3) | (base & 7)); _u32(b, disp as uint) }
+
+_rex_len3(w bool, r, x, bb uint, force bool) uint: if w || r >= 8 || x >= 8 || bb >= 8 || force: 1 else: 0
+
+rmw_len(x const *XInsn) uint:
+ r1 = x.r1 as uint; r2 = x.r2 as uint; sz = x.sz as uint
+ base = r1 & 15; has_idx = (r1 & 64) != 0; idx = if has_idx: r2 & 15 else: 0
+ nb = _code_nb(sz & 3); op = sz >> 2
+ if op <= 1:
+  rm = _rmw_rm_len(base, has_idx, x.aux)
+  if nb == 2: return 1 + _rex_len3(false, 0, idx, base, false) + 1 + rm + 1
+  return _rex_len3(nb == 8, 0, idx, base, false) + 1 + rm
+ if op <= 6:
+  rm = _rmw_rm_len(base, has_idx, 0)
+  if nb == 1: return _rex_len3(false, 0, idx, base, false) + 1 + rm + 1
+  pfx = if nb == 2: 1 else: 0
+  imm_l = if x.aux >= (0 - 128) && x.aux <= 127: 1 elif nb == 2: 2 else: 4
+  return pfx + _rex_len3(nb == 8, 0, idx, base, false) + 1 + rm + imm_l
+ src = (r2 >> 4) & 15; rm = _rmw_rm_len(base, has_idx, x.aux)
+ pfx = if nb == 2: 1 else: 0
+ pfx + _rex_len3(nb == 8, src, idx, base, nb == 1 && src >= 4) + 1 + rm
+
+rmw_emit(b *Buf, x const *XInsn) uses alloc:
+ r1 = x.r1 as uint; r2 = x.r2 as uint; sz = x.sz as uint
+ base = r1 & 15; sc = (r1 >> 4) & 3; has_idx = (r1 & 64) != 0; idx = if has_idx: r2 & 15 else: 0
+ nb = _code_nb(sz & 3); op = sz >> 2
+ if op <= 1:
+  if nb == 2:
+   _u8(b, 0x66); _rex(b, false, 0, idx, base, false); _u8(b, 0x83)
+   _rmw_rm_emit(b, if op == 0: 0 else: 5, base, has_idx, idx, sc, x.aux); _u8(b, 1); return
+  _rex(b, nb == 8, 0, idx, base, false); _u8(b, if nb == 1: 0xfe else: 0xff)
+  _rmw_rm_emit(b, op, base, has_idx, idx, sc, x.aux); return
+ g = _alu_g(op)
+ if op <= 6:
+  if nb == 1:
+   _rex(b, false, 0, idx, base, false); _u8(b, 0x80)
+   _rmw_rm_emit(b, g, base, has_idx, idx, sc, 0); _u8(b, x.aux as uint); return
+  if nb == 2: _u8(b, 0x66)
+  _rex(b, nb == 8, 0, idx, base, false)
+  if x.aux >= (0 - 128) && x.aux <= 127:
+   _u8(b, 0x83); _rmw_rm_emit(b, g, base, has_idx, idx, sc, 0); _u8(b, x.aux as uint); return
+  _u8(b, 0x81); _rmw_rm_emit(b, g, base, has_idx, idx, sc, 0)
+  if nb == 2 { _u8(b, x.aux as uint); _u8(b, (x.aux as uint) >> 8) } else: _u32(b, x.aux as uint)
+  return
+ src = (r2 >> 4) & 15
+ if nb == 2: _u8(b, 0x66)
+ _rex(b, nb == 8, src, idx, base, nb == 1 && src >= 4)
+ _u8(b, (g << 3) | (if nb == 1: 0 else: 1))
+ _rmw_rm_emit(b, src, base, has_idx, idx, sc, x.aux)
+
+/// Direct emission helper for `x64_opt.try_idx_store` compound assignments.
+emit_rmw_reg(a *Asm, g, base, idx, sc uint, has_idx bool, disp int, src, nb uint) uses alloc:
+ if base == RBP || (has_idx && idx == RBP): a.fn_raw_rbp = true
+ x = XInsn{kind=XI_RMW r1=(base | (sc << 4) | (if has_idx: 64 else: 0)) as byte r2=((if has_idx: idx else: 0) | (src << 4)) as byte sz=(_nb_code(nb) | ((_alu_to_rmw_r(g) as uint) << 2)) as byte mod=1 aux=disp}
+ rmw_emit(&a.code, &x)
+
+emit_rmw_imm(a *Asm, g, base, idx, sc uint, has_idx bool, disp, imm int, nb uint) uses alloc:
+ if base == RBP || (has_idx && idx == RBP): a.fn_raw_rbp = true
+ op = _alu_to_rmw_i(g)
+ if (g == ALU_ADD && imm == 1) || (g == ALU_SUB && imm == -1) { op = RMW_INC }
+ elif (g == ALU_SUB && imm == 1) || (g == ALU_ADD && imm == -1) { op = RMW_DEC }
+ x = XInsn{kind=XI_RMW r1=(base | (sc << 4) | (if has_idx: 64 else: 0)) as byte r2=(if has_idx: idx else: 0) as byte sz=(_nb_code(nb) | ((op as uint) << 2)) as byte mod=1 aux=if op <= 1: disp else: imm}
+ rmw_emit(&a.code, &x)
+
+_next_blk(ip const *XInsn, m, i uint, is_tgt const *byte) uint:
+ k = i + 1; while k < m && is_tgt[k] == 0 { if ip[k].kind != XI_DEAD: return k; k++ }
+ m
+
+_prev_blk(ip const *XInsn, i uint, is_tgt const *byte) uint:
+ if i == 0 || is_tgt[i] != 0: return 0xffffffffffffffff
+ k = i
+ while k > 0:
+  k--
+  if ip[k].kind != XI_DEAD: return k
+  if is_tgt[k] != 0: return 0xffffffffffffffff
+ 0xffffffffffffffff
+
+_is_norm_for(x const *XInsn, rv byte, nb uint) bool:
+ if x.r1 != rv || x.r2 != rv: return false
+ if x.kind == XI_MOVZX8: return nb == 1
+ if x.kind == XI_MOV32:
+  if nb == 1: return x.sz == 1
+  if nb == 2: return x.sz == 2 || x.sz == 4
+  if nb == 4: return x.sz == 0 || x.sz == 3
+ false
+
+has_rmw_cand(ip const *XInsn, m uint) bool uses mem:
+ for i..m:
+  k = ip[i].kind
+  if k == XI_LOAD || k == XI_LOAD_S:
+   j = i + 1; while j < m && ip[j].kind == XI_DEAD: j++
+   if j < m && (ip[j].kind == XI_ALU_RI || ip[j].kind == XI_ALU_RR) && ip[j].r1 == ip[i].r1: return true
+ false
+
+/// Post-emit peephole: fuse `[lea_idx] + load + alu + [norm] + store` into single `XI_RMW`.
+peep_rmw(cp const *byte, ip *XInsn, m, tu uint, lout const *uint) uses mem:
+ is_tgt = tu as const *byte; fl_bit = (1 as uint) << 16
+ rbp_al = 0
+ for i..m:
+  p = &ip[i]; k = p.kind
+  if k != XI_LOAD && k != XI_LOAD_S: continue
+  rv = p.r1; ra = p.r2; nb = p.sz as uint; disp = p.aux
+  if rv == ra || !(nb == 1 || nb == 2 || nb == 4 || nb == 8): continue
+  n1 = _next_blk(ip, m, i, is_tgt); if n1 >= m: continue
+  a = &ip[n1]; ak = a.kind
+  if (ak != XI_ALU_RI && ak != XI_ALU_RR) || a.r1 != rv: continue
+  if ak == XI_ALU_RR && a.r2 == rv: continue
+  op = if ak == XI_ALU_RI: _alu_to_rmw_i(a.sz as uint) else: _alu_to_rmw_r(a.sz as uint)
+  if op == 255: continue
+  if ak == XI_ALU_RI:
+   if (a.sz as uint == ALU_ADD && a.aux == 1) || (a.sz as uint == ALU_SUB && a.aux == -1) { op = RMW_INC }
+   elif (a.sz as uint == ALU_SUB && a.aux == 1) || (a.sz as uint == ALU_ADD && a.aux == -1) { op = RMW_DEC }
+  n2 = _next_blk(ip, m, n1, is_tgt); if n2 >= m: continue
+  norm_i = m; n3 = n2
+  if _is_norm_for(&ip[n2], rv, nb) { norm_i = n2; n3 = _next_blk(ip, m, n2, is_tgt); if n3 >= m: continue }
+  st = &ip[n3]
+  if st.kind != XI_STORE || st.r1 != ra || st.r2 != rv || (st.sz as uint) != nb || st.aux != disp: continue
+  if (lout[n3] & ((1 << (rv as uint)) | fl_bit)) != 0: continue
+  base = ra as uint; idx = 0; sc = 0; has_idx = false; fdisp = disp; kill_prev = m
+  if disp == 0 && (lout[n3] & (1 << (ra as uint))) == 0 && (ak != XI_ALU_RR || a.r2 != ra):
+   pi = _prev_blk(ip, i, is_tgt)
+   if pi < m && ((ip[pi].kind == XI_LEA_IDX && ip[pi].r1 == ra && ip[pi].mod == 0 && ip[pi].len >= 4 && cp[(ip[pi].off as uint) + 1] == 0x8d) || (ip[pi].kind == XI_ALU_RR && (ip[pi].sz as uint) == ALU_ADD && ip[pi].r1 == ra && ip[pi].r2 != ra)):
+    if rbp_al == 0:
+     rbp_al = (1 << RBP) | (1 << RSP)
+     for _it..3:
+      prev_al = rbp_al
+      for j..m:
+       jk = ip[j].kind
+       if (jk == XI_LEA || jk == XI_MOV_RR) && (rbp_al & (1 << (ip[j].r2 as uint))) != 0: rbp_al |= 1 << (ip[j].r1 as uint)
+       elif jk == XI_LEA_IDX && (rbp_al & ((1 << (ip[j].r2 as uint)) | (1 << (ip[j].sz as uint)))) != 0: rbp_al |= 1 << (ip[j].r1 as uint)
+       elif jk == XI_ALU_RR && ((ip[j].sz as uint) == ALU_ADD || (ip[j].sz as uint) == ALU_SUB) && (rbp_al & ((1 << (ip[j].r1 as uint)) | (1 << (ip[j].r2 as uint)))) != 0: rbp_al |= 1 << (ip[j].r1 as uint)
+      if rbp_al == prev_al: break
+    if ip[pi].kind == XI_LEA_IDX:
+     pb = ip[pi].r2 as uint; px = ip[pi].sz as uint; pd = ip[pi].aux
+     if pb != RBP && pb != RSP && px != RSP && (rbp_al & ((1 << pb) | (1 << px))) == 0 && (op <= 1 || op >= 7 || pd == 0):
+      base = pb; idx = px; sc = ((cp[(ip[pi].off as uint) + 3] as uint) >> 6) & 3; has_idx = true; fdisp = pd; kill_prev = pi
+    else:
+     pb = ip[pi].r2 as uint; px = ra as uint
+     if pb != RBP && pb != RSP && px != RSP && (rbp_al & ((1 << pb) | (1 << px))) == 0 && (op <= 1 || op >= 7 || disp == 0):
+      base = pb; idx = px; sc = 0; has_idx = true; fdisp = 0; kill_prev = pi
+  if op >= 2 && op <= 6 && fdisp != 0: continue
+  src = if op >= 7: a.r2 as uint else: 0
+  nx = XInsn{off=p.off kind=XI_RMW r1=(base | (sc << 4) | (if has_idx: 64 else: 0)) as byte r2=(idx | (src << 4)) as byte sz=(_nb_code(nb) | ((op as uint) << 2)) as byte mod=1 aux=if op >= 2 && op <= 6: a.aux else: fdisp}
+  nl = rmw_len(&nx)
+  old_l = (p.len as uint) + (a.len as uint) + (st.len as uint) + (if norm_i < m: ip[norm_i].len as uint else: 0) + (if kill_prev < m: ip[kill_prev].len as uint else: 0)
+  if nl > old_l: continue
+  nx.len = nl as word; *p = nx
+  ip[n1].kind = XI_DEAD; ip[n1].len = 0; ip[n1].mod = 1
+  if norm_i < m { ip[norm_i].kind = XI_DEAD; ip[norm_i].len = 0; ip[norm_i].mod = 1 }
+  ip[n3].kind = XI_DEAD; ip[n3].len = 0; ip[n3].mod = 1
+  if kill_prev < m { ip[kill_prev].kind = XI_DEAD; ip[kill_prev].len = 0; ip[kill_prev].mod = 1 }

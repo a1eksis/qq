@@ -389,10 +389,11 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
     return true
    ie = g.sm.ctx.exprs[idx_e]
    is_pp = ie.kind == EK_BINARY && ie.a == BO_ADD && pinned_read(g, ie.b) != 0 && pinned_read(g, ie.c) != 0
-   if sp.ir == RAX && (!is_pp || sp.chk): return false
+   is_sm = !is_pp && can_simple(g.sm, idx_e, g.sm.einfo[idx_e].ty) && !has_blk_expr(g.sm, st.c)
+   if sp.ir == RAX && ((!is_pp && !is_sm) || sp.chk): return false
    if sp.ir != RAX: emit_seq_chk(g, sp, sp.ir)
    if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, RAX) } else { x64_expr.emit_coerce(g, st.c, tt, 0) }
-   ir = sp.ir; if ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+   ir = sp.ir; if ir == RAX { if is_pp: g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0) else: _= try_emit_simple(g, idx_e, R10); ir = R10 }
    pb = ld_seq_ptr(g, sp)
    if ir == NO: g.a.store(pb, sp.disp * (sp.esz as int), RAX, sp.esz) else: g.a.store_idx(pb, ir, sp.sc, bd, RAX, sp.esz)
    return true
@@ -418,19 +419,27 @@ try_idx_store(g *XGen, st Stmt, tt uint) bool uses alloc mem:
    g.a.store_idx(sp.br, ir, sp.sc, sp.disp, rr, sp.esz); return true
   ie = g.sm.ctx.exprs[idx_e]
   is_pp = ie.kind == EK_BINARY && ie.a == BO_ADD && pinned_read(g, ie.b) != 0 && pinned_read(g, ie.c) != 0
-  if sp.ir == RAX && !is_pp: return false
+  is_sm = !is_pp && can_simple(g.sm, idx_e, g.sm.einfo[idx_e].ty) && !has_blk_expr(g.sm, st.c)
+  if sp.ir == RAX && !is_pp && !is_sm: return false
   x64_expr.emit_coerce(g, st.c, tt, 0)
   if sp.ir == NO { g.a.store(sp.br, sp.disp, RAX, sp.esz); return true }
-  ir = sp.ir; if ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+  ir = sp.ir; if ir == RAX { if is_pp: g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0) else: _= try_emit_simple(g, idx_e, R10); ir = R10 }
   g.a.store_idx(sp.br, ir, sp.sc, sp.disp, RAX, sp.esz); return true
  if st.b == AO_ADD || st.b == AO_SUB || st.b == AO_MUL || st.b == AO_AND || st.b == AO_OR || st.b == AO_XOR:
-  if sp.ir == RAX && !(g.sm.ctx.exprs[idx_e].kind == EK_BINARY && g.sm.ctx.exprs[idx_e].a == BO_ADD && pinned_read(g, g.sm.ctx.exprs[idx_e].b) != 0 && pinned_read(g, g.sm.ctx.exprs[idx_e].c) != 0): return false
+  ie = g.sm.ctx.exprs[idx_e]; is_pp = ie.kind == EK_BINARY && ie.a == BO_ADD && pinned_read(g, ie.b) != 0 && pinned_read(g, ie.c) != 0
+  if sp.ir == RAX && !is_pp: return false
+  if st.b != AO_MUL && !g.sm.is_float(tt) && sp.br != RBP:
+   ag = if st.b == AO_ADD: ALU_ADD elif st.b == AO_SUB: ALU_SUB elif st.b == AO_AND: ALU_AND elif st.b == AO_OR: ALU_OR else: ALU_XOR
+   ir = sp.ir; if ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+   rc = const_u64(g.sm, st.c)
+   if rc.ok && fits_i32(rc.v) && (sp.disp == 0 || ((ag == ALU_ADD || ag == ALU_SUB) && (rc.v == 1 || rc.v == 0xffffffffffffffff))) { x64_rmw.emit_rmw_imm(&g.a, ag, sp.br, ir, sp.sc, sp.ir != NO, sp.disp, rc.v as int, sp.esz); return true }
+   sr = if g.sm.einfo[st.c].ty == tt: pinned_read(g, st.c) else: 0; if sr == 0 { x64_expr.emit_coerce(g, st.c, tt, 0); sr = RAX; if sp.ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 } }
+   x64_rmw.emit_rmw_reg(&g.a, ag, sp.br, ir, sp.sc, sp.ir != NO, sp.disp, sr, sp.esz); return true
   x64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_rr(RCX, RAX); bop = ao_to_bo(st.b); sg = g.sm.is_signed(tt)
   if sp.ir == NO { if sg: g.a.load_s(RAX, sp.br, sp.disp, sp.esz) else: g.a.load(RAX, sp.br, sp.disp, sp.esz); x64_expr.emit_bin_op(g, bop, tt); g.a.store(sp.br, sp.disp, RAX, sp.esz); return true }
-  ir = sp.ir; if ir == RAX { ie = g.sm.ctx.exprs[idx_e]; g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+  ir = sp.ir; if ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
   if sg: g.a.load_s_idx(RAX, sp.br, ir, sp.sc, sp.disp, sp.esz) else: g.a.load_idx(RAX, sp.br, ir, sp.sc, sp.disp, sp.esz)
-  x64_expr.emit_bin_op(g, bop, tt)
-  if sp.ir == RAX { ie = g.sm.ctx.exprs[idx_e]; g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
+  x64_expr.emit_bin_op(g, bop, tt); if sp.ir == RAX { g.a.lea_idx(R10, pinned_read(g, ie.b), pinned_read(g, ie.c), 0, 0); ir = R10 }
   g.a.store_idx(sp.br, ir, sp.sc, sp.disp, RAX, sp.esz); return true
  false
 

@@ -49,8 +49,13 @@ emit_addr(g *XGen, eid uint) uses alloc mem:
 pkg emit_index(g *XGen, eid uint, ex Expr, esz uint) (uint,uint,uint) uses alloc mem:
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
  chk = ex.flag || (!g.unchecked && (is_vb || bk_util.is_seq_kind(bty.kind)) && !is_elid(g, eid) && !(bty.kind == tys.K_ARRAY && x64_opt.idx_const_ok(g.sm, ex.b, bty.b)))
- base = RCX
- if bty.kind == tys.K_PTR && !is_vb { emit_val(g, ex.a, 0); g.a.mov_rr(RCX, RAX) }
+ base = RCX; defer_a = false; no_blk = !x64_reg.has_blk_expr(g.sm, ex.b); cf = no_blk && x64_opt.is_call_free(g.sm, ex.b)
+ a_clean = cf && drop_plan.expr_acts(g.sm, ex.a).1 == 0 && !drop_plan.has_temp(g.sm, ex.a)
+ if bty.kind == tys.K_PTR && !is_vb:
+  pr = x64_reg.pinned_read(g, ex.a)
+  if pr != 0 && no_blk && (cf || pr == RBX || (pr >= R12 && pr <= R15) || (g.is_win && (pr == RDI || pr == RSI))) { base = pr }
+  elif a_clean && g.sm.ctx.exprs[ex.a].kind == EK_IDENT && g.sm.einfo[ex.a].rk == tys.RK_LOCAL { defer_a = true }
+  else { emit_val(g, ex.a, 0); g.a.mov_rr(RCX, RAX) }
  elif bty.kind == tys.K_PTR:
   br = x64_reg.pinned_read(g, ex.a); if br == 0 { emit_val(g, ex.a, 0); br = RAX }
   if chk { g.a.load(R8, br, 8, 8) }; g.a.load(RCX, br, 0, 8)
@@ -58,14 +63,16 @@ pkg emit_index(g *XGen, eid uint, ex Expr, esz uint) (uint,uint,uint) uses alloc
   // A pinned array pointer stays live across a call-free index expression.
   obj = g.sm.ctx.exprs[ex.a]
   pr = if obj.kind == EK_DEREF: x64_reg.pinned_read(g, obj.a) else: 0
-  if pr != 0 && x64_opt.is_call_free(g.sm, ex.b): base = pr
+  if pr != 0 && cf: base = pr
+  elif a_clean && obj.kind == EK_IDENT && g.sm.einfo[ex.a].rk == tys.RK_LOCAL: defer_a = true
   else:
    if _is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
    g.a.mov_rr(RCX, RAX)
  else:
   aex = g.sm.ctx.exprs[ex.a]; aei = g.sm.einfo[ex.a]
   if aex.kind == EK_IDENT && aei.rk == tys.RK_LOCAL:
-   if x64_sroa.is_sp_param(g, aei.r1) { if chk { ld_loc(g, R8, g.sp_len[aei.r1], tys.T_U64) }; ld_loc(g, RCX, g.sp_ptr[aei.r1], tys.T_U64) }
+   if a_clean: defer_a = true
+   elif x64_sroa.is_sp_param(g, aei.r1) { if chk { ld_loc(g, R8, g.sp_len[aei.r1], tys.T_U64) }; ld_loc(g, RCX, g.sp_ptr[aei.r1], tys.T_U64) }
    else { lo = g.loc_off[aei.r1]; if chk { ld64_fp(g, R8, lo - 8) }; ld64_fp(g, RCX, lo) }
   elif aex.kind == EK_IDENT && aei.rk == tys.RK_SELF_FIELD && g.sm.sfields[g.sm.structs[aei.r1].f_s + aei.r2].off + 8 <= 0x7fffffff:
    off = g.sm.sfields[g.sm.structs[aei.r1].f_s + aei.r2].off
@@ -77,7 +84,14 @@ pkg emit_index(g *XGen, eid uint, ex Expr, esz uint) (uint,uint,uint) uses alloc
    if br == 0 { if aei.r3 != 0 { emit_val(g, aex.a, 0) } elif _is_addr(g, aex.a) { emit_addr(g, aex.a) } else { emit_val(g, aex.a, 0) }; br = RAX }
    if chk { g.a.load(R8, br, (off + 8) as int, 8) }; g.a.load(RCX, br, off as int, 8)
   else { if _is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0); if chk { g.a.load(R8, RAX, 8, 8) }; g.a.load(RCX, RAX, 0, 8) }
- if x64_reg.can_simple(g.sm, ex.b, g.sm.einfo[ex.b].ty): _=x64_reg.try_emit_simple(g, ex.b, RAX)
+ if defer_a:
+  if x64_reg.can_simple(g.sm, ex.b, g.sm.einfo[ex.b].ty): _=x64_reg.try_emit_simple(g, ex.b, RAX) else: emit_val(g, ex.b, 0)
+  aei = g.sm.einfo[ex.a]
+  if bty.kind == tys.K_PTR: ld_loc(g, RCX, aei.r1, bt)
+  elif bty.kind == tys.K_ARRAY: fp_addr(g, RCX, g.loc_off[aei.r1])
+  elif x64_sroa.is_sp_param(g, aei.r1) { if chk { ld_loc(g, R8, g.sp_len[aei.r1], tys.T_U64) }; ld_loc(g, RCX, g.sp_ptr[aei.r1], tys.T_U64) }
+  else { lo = g.loc_off[aei.r1]; if chk { ld64_fp(g, R8, lo - 8) }; ld64_fp(g, RCX, lo) }
+ elif x64_reg.can_simple(g.sm, ex.b, g.sm.einfo[ex.b].ty): _=x64_reg.try_emit_simple(g, ex.b, RAX)
  elif base != RCX: emit_val(g, ex.b, 0)
  else:
   bs = alloc_tmp(g, 8, 8); st64_fp(g, RCX, bs)

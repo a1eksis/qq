@@ -34,7 +34,7 @@ XI_LOAD byte = 10; XI_LOAD_S byte = 11; XI_STORE byte = 12; XI_STORE_I byte = 13
 XI_ALU_RR byte = 14; XI_ALU_RI byte = 15; XI_TEST byte = 16; XI_CMP_M byte = 17
 XI_CALL byte = 18; XI_RET byte = 19; XI_LEAVE byte = 20; XI_PUSH byte = 21; XI_POP byte = 22
 XI_SETCC byte = 23; XI_MOVZX8 byte = 24; XI_DEAD byte = 25
-XI_MOV32 byte = 26; XI_UNARY byte = 27; XI_IMUL byte = 28; XI_LEA_IDX byte = 29; XI_JTRAP byte = 30
+XI_MOV32 byte = 26; XI_UNARY byte = 27; XI_IMUL byte = 28; XI_LEA_IDX byte = 29; XI_JTRAP byte = 30; XI_RMW byte = 31
 
 struct Fix: kind, off, a uint
 struct XInsn: off, len word, kind, r1, r2, sz, mod byte, aux int
@@ -410,6 +410,7 @@ xinsn_len(x const *XInsn) uint:
  if k == XI_IMUL && sz == 1: return if x.aux >= (0 - 128) && x.aux <= 127: 4 else: 7
  if k == XI_LEAVE: return if x.aux == 0: 1 elif x.aux == 128: 5 else: 8
  if k == XI_RET: return 1
+ if k == XI_RMW: return x64_rmw.rmw_len(x)
  x.len as uint
 
 xinsn_emit(b *Buf, x const *XInsn, rel int) uses alloc:
@@ -465,6 +466,7 @@ xinsn_emit(b *Buf, x const *XInsn, rel int) uses alloc:
  if k == XI_MOVZX8 { _b_rex(b, false, r1, 0, r2, r2 >= 4); _b_u8(b, 0x0f); _b_u8(b, 0xb6); _b_modrm(b, 3, r1, r2); return }
  if k == XI_IMUL && sz == 1 { _b_rex(b, true, r1, 0, r2, false); if x.aux >= (0 - 128) && x.aux <= 127 { _b_u8(b, 0x6b); _b_modrm(b, 3, r1, r2); _b_u8(b, x.aux as uint) } else { _b_u8(b, 0x69); _b_modrm(b, 3, r1, r2); _b_u32(b, x.aux as uint) }; return }
  if k == XI_RET { _b_u8(b, 0xc3); return }
+ if k == XI_RMW { x64_rmw.rmw_emit(b, x); return }
  if k == XI_LEAVE:
   if x.aux == 0 { _b_u8(b, 0xc9) }
   elif x.aux == 128 { _b_u8(b, 0x48); _b_u8(b, 0x83); _b_u8(b, 0xed); _b_u8(b, 0x80); _b_u8(b, 0xc9) }

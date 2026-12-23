@@ -1,4 +1,4 @@
-/// Reusable JSON object writer with typed members and no per-member flag.
+/// Reusable JSON object and array writers with typed members and no per-item flag.
 import std/json_ext as jx
 import std/math
 import std/str
@@ -50,6 +50,51 @@ Obj.into_buf() str.Buf uses alloc:
  if !done { buf.push_byte('}'); done=true }
  first=true; buf.take()
 
+/// Incrementally encoded JSON array. The writer owns its storage.
+struct Arr: buf str.Buf, first bool, done bool
+
+/// Creates an array writer with an optional initial capacity.
+array(cap uint = 128) Arr uses alloc:
+ b = str.buf_with_cap(cap); b.push_byte('['); Arr{buf=b first=true done=false}
+
+Arr._sep() bool uses alloc:
+ if done: return false
+ if !first: buf.push_byte(',')
+ first=false; true
+
+/// Appends a string element, escaping it per RFC 8259.
+Arr.add_str(v str) uses alloc { if _sep(): jx.push_str(&buf,v) }
+/// Appends an unsigned integer element.
+Arr.add_u64(v uint) uses alloc { if _sep(): buf.push_u64(v) }
+/// Appends a signed integer element.
+Arr.add_i64(v int) uses alloc { if _sep(): buf.push_i64(v) }
+/// Appends a boolean element.
+Arr.add_bool(v bool) uses alloc { if _sep(): buf.push(if v: "true" else: "false") }
+/// Appends a finite floating-point element. Returns false for NaN and infinity.
+Arr.add_f64(v f64) bool uses alloc:
+ if ((math.f64_bits(v)>>52)&2047)==2047: return false
+ if !_sep(): return false
+ jx.write_f64(&buf,v)
+/// Appends a JSON null element.
+Arr.add_null() uses alloc { if _sep(): buf.push("null") }
+/// Appends a pre-encoded JSON element without validation.
+Arr.add_raw(raw str) uses alloc { if _sep(): buf.push(raw) }
+
+/// Resets the writer to an empty array while retaining its capacity.
+Arr.reset() uses alloc { buf.clear(); buf.push_byte('['); first=true; done=false }
+/// Closes the writer and releases its storage.
+Arr.close() uses alloc { buf.close(); first=true; done=true }
+/// Appends the closing bracket once and returns a borrowed complete JSON view.
+/// Call `reset` before adding more elements after `finish`.
+Arr.finish() str uses alloc:
+ if !done { buf.push_byte(']'); done=true }
+ buf.as_str()
+/// Returns an owned buffer in O(1) without copying and empties this writer (call `reset` to reuse).
+/// The returned buffer remains valid after this writer is dropped.
+Arr.into_buf() str.Buf uses alloc:
+ if !done { buf.push_byte(']'); done=true }
+ first=true; buf.take()
+
 _make_json() str.Buf uses alloc:
  o=new(0); o.add_str("name","qq"); o.add_null("missing"); o.add_raw("items","[1,2]"); o.into_buf()
 
@@ -64,3 +109,14 @@ test "json object writer composes and reuses storage":
  o2=new(32); o2.add_str("k","v"); p0=o2.buf.ptr as uint; b2=o2.into_buf()
  assert((b2.ptr as uint)==p0&&b2.as_str()=="{\"k\":\"v\"}"&&o2.buf.len==0)
  o2.reset(); o2.add_u64("n",1); assert(o2.finish()=="{\"n\":1}")
+
+test "json array writer composes and transfers storage":
+ a=array(32)
+ a.add_str("a\"b"); a.add_u64(7); a.add_i64(-3); a.add_bool(true)
+ assert(a.add_f64(1.25)&&a.finish()=="[\"a\\\"b\",7,-3,true,1.25]")
+ assert(a.finish()=="[\"a\\\"b\",7,-3,true,1.25]")
+ a.reset(); a.add_null(); a.add_raw("{\"k\":1}"); assert(a.finish()=="[null,{\"k\":1}]"); a.close()
+ z=array(0); assert(!z.add_f64(math.f64_from_bits(0x7ff0_0000_0000_0000))&&z.finish()=="[]"); z.close()
+ a2=array(32); a2.add_u64(1); a2.add_u64(2); p0=a2.buf.ptr as uint; b2=a2.into_buf()
+ assert((b2.ptr as uint)==p0&&b2.as_str()=="[1,2]"&&a2.buf.len==0)
+ a2.reset(); a2.add_bool(false); assert(a2.finish()=="[false]")

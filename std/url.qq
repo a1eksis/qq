@@ -282,14 +282,18 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  decode(raw)?
 
 /// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
-/// Keys and values are percent-encoded. Existing text is separated with `&`.
+/// Keys and values are percent-encoded. Paths without `?` start with `?`, and later pairs use `&`.
 struct Query: _out *str.Buf
 
 /// Starts a query builder over `out`. The buffer remains caller-owned and is not cleared.
 query(out *str.Buf) Query: Query{_out=out}
 
 Query._start() uses alloc:
- if _out.len>0&&_out[_out.len-1]!='&'&&_out[_out.len-1]!='?': _out.push_byte('&')
+ if _out.len==0: return
+ last=_out[_out.len-1]
+ if last=='&'||last=='?': return
+ s=_out.as_str()
+ _out.push_byte(if str.index_of_byte(s,'?')==none&&str.index_of_byte(s,'/')!=none: '?' else: '&')
 
 Query._key(key str) uses alloc { _start(); encode_into(key,_out); _out.push_byte('=') }
 
@@ -410,6 +414,10 @@ test "url query builder encodes pairs and typed values in one buffer":
  assert(tail=="a=1&next=yes")
  base=str.buf_from("/search?"); qb=query(&base); qb.add("q","a b"); qb.add_u64("p",2)
  assert(base=="/search?q=a%20b&p=2")
+ path_only=str.buf_from("/alerts"); qp=query(&path_only); qp.add("a","1"); qp.add("b","2")
+ assert(path_only=="/alerts?a=1&b=2")
+ raw_q=str.buf_from("a=1"); qr=query(&raw_q); qr.add("b","2")
+ assert(raw_q=="a=1&b=2")
  escaped=str.buf_new(); qe=query(&escaped); qe.add("a&b","x=y"); qe.flag("sp ace")
  qe.add_f64("scale",1e16); qe.add_f64("step",1e-6)
  assert(escaped=="a%26b=x%3Dy&sp%20ace&scale=1e%2B16&step=1e-6")

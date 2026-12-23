@@ -198,7 +198,7 @@ main() int uses io alloc mem:
  ]
  use fin = vec.zeros<f32>(16); use fout = vec.zeros<f32>(16)
  for i..16: fin[i] = from_f32_bits(f32_edges[i])
- // Test with lo = +0.0, hi = 100.0; then lo = -0.0, hi = 100.0; then lo = NaN, hi = 100.0; then lo = +0.0, hi = NaN!
+ // Test with lo = +0.0, hi = 100.0, then lo = -0.0, hi = 100.0, then lo = NaN, hi = 100.0, then lo = +0.0, hi = NaN.
  pz = from_f32_bits(0x00000000); nz = from_f32_bits(0x80000000)
  nan_b = from_f32_bits(0x7fc05555); h100 f32 = 100.0
  clamp_f32_vec(fin[..], fout[..], pz, h100)

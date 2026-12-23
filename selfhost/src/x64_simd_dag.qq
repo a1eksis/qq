@@ -1,6 +1,6 @@
 /// General multi-statement counted-loop SSE2 DAG vectorizer for `f32`/`f64`/`i32`/`u32`:
 /// - Affine indexed loads `arr[base + i +/- k]` with hoisted single-guard bounds + anti-aliasing checks
-/// - Pure arithmetic DAG (`+`, `-`, `*`, `/` for FP; `+`, `-`, `&`, `|`, `^`, `<< k`, `>> k`, `* const` for 32-bit int)
+/// - Pure arithmetic DAG (`+`, `-`, `*`, `/` for FP, `+`, `-`, `&`, `|`, `^`, `<< k`, `>> k`, `* const` for 32-bit int)
 /// - Exact signed `i32` division by positive power-of-two constants (`x / 2^k` via `psrad 31` + `psrld 32-k` + `paddd` + `psrad k`)
 /// - Branchless IEEE-754-exact FP min/max clamp (`maxps`/`minps`/`maxpd`/`minpd` with `dst=bnd, src=val`)
 /// - Branchless signed 32-bit int clamp (`pcmpgtd` + `pand` + `pandn` + `por`)
@@ -191,7 +191,7 @@ _dag_try_hist_inc(g *XGen, d *_Dag, sid, ilid uint) bool:
   shift = sc.v; ie = iex.b; iex = sm.ctx.exprs[ie]
  if iex.kind != EK_IDENT || sm.einfo[ie].rk != RK_LOCAL: return false
  vi = _dag_find_var(d, sm.einfo[ie].r1); if vi == NO: return false
- // Require `hist` to be provably unaliased with `dst` and all read streams; we check disjointness dynamically!
+ // Require `hist` to be provably unaliased with `dst` and all read streams, checking disjointness dynamically.
  sr = SeqRef{ok=true ckind=ck arr_lid=hei.r1 blid=NO bt=bt ety=ixi.ty esz=sm.ty_size(ixi.ty) alen=alen delta=0 need_chk=!g.unchecked && ck != 0 && !is_elid(g, st.a)}
  // If `hist[idx]` requires a bounds check, only allow when the DAG clamps `v` into `[0, hi]` (checked below!).
  d.hist = _HistInc{ok=true seq=sr val_node=d.var_node[vi] shift=shift}
@@ -394,7 +394,7 @@ pkg try_dag_vec(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc
   emit_splat(g, sp_reg[si_i], d.sp_eid[si_i], d.ety, d.esz)
 
  // Use negative-offset indexing (`base_end = base_start + n_vec_bytes`, `RCX = -n_vec_bytes .. 0` step +16)
- // so loop latch is `add rcx, 16; jnz lp` (no `cmp`), freeing `RDX` for an extra stream pointer!
+ // so loop latch is `add rcx, 16` + `jnz lp` (no `cmp`), freeing `RDX` for an extra stream pointer.
  ld64_fp(g, RCX, slot - 24)
  ld64_fp(g, R10, slot - 40); g.a.add(R10, RCX)
  ld64_fp(g, R11, slot - st_base_off); g.a.add(R11, RCX)
@@ -436,7 +436,7 @@ pkg try_dag_vec(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc
    pmuld_const(&g.a, dst_x, tmp0, nd.aux)
   elif nd.op == _OP_SDIVP2:
    // Exact signed truncation-toward-zero division by 2^k (1 <= k <= 30):
-   // bias = (x >>s 31) >>u (32 - k); res = (x + bias) >>s k.
+   // bias = (x >>s 31) >>u (32 - k), res = (x + bias) >>s k.
    ra = if nd.a >= 0x100: sp_reg[nd.a - 0x100] else: node_reg[nd.a]
    if dst_x != ra: mov_xx(&g.a, dst_x, ra)
    mov_xx(&g.a, tmp0, dst_x); psrad_i(&g.a, tmp0, 31); psrld_i(&g.a, tmp0, (32 - nd.aux) as uint)

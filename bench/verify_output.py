@@ -1208,6 +1208,8 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
               td, "reserved_nop_modrm", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f ba c0 01 c3")),
               td, "reserved_bt_imm_modrm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f ae f0 c3")),
+              td, "valid_mfence", None)
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f ae c0 c3")),
               td, "reserved_0fae_register", "illegal")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f6 c8 c3")),

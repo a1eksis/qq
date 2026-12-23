@@ -50,7 +50,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
      msg = safety_names.invalidation_msg(sc,inv.reported,nm)
      emit_e130(sc, id, fi, ln, col, msg, inv.mutation, v)
    if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
-   esc = (ety < sm.ty_flags.len && (sm.ty_flags[ety] & 64) != 0) || (fl & FL_ALIAS) != 0
+   esc = (fl & FL_ALIAS)!=0 || (ety<sm.ty_flags.len && (sm.ty_flags[ety]&64)!=0 && !(ret_pos && safety_projection.returns_array(sc,id)))
   elif rk == RK_SELF_FIELD || rk == RK_WITH_FIELD:
    r1 = ei.r1; etf = if ety < sm.ty_flags.len: sm.ty_flags[ety] else: 0
    if rk == RK_WITH_FIELD: safety_path.read_with(sc, id, r1, st, projected)
@@ -63,7 +63,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   elif rk == RK_CAPTURE || rk == RK_GLOBAL:
    if consume && sc.sum.is_move_ty(sm, ety): safety.consume_place(sc, id, st)
   if discard: drop_live.invalidate_temp(sc,st,id)
-  if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id)) || (st.intra_e.len > 0 && safety_intra.expr_escapes(sc, id, st))): _dangling(sc,id)
+  if ret_pos: safety_projection.check_return(sc,st,id,esc)
   return esc
  if k == EK_FIELD:
   ea = ex.a; temporary=drop_projection.plan_projection(sc,id,ea,dest); is_ptr_f = ex.s.len == 3 && ex.s == "ptr"; id_ty = sm.einfo[id].ty
@@ -99,7 +99,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if st.intra_i.len > 0 && dest != drop_live.DEST_PLACE: safety_intra.check_read(sc, id, st)
   if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st, ret_pos)
   esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id))) || (sm.einfo[id].rk == RK_FIELD && safety_borrow.owning_field_view(sc, id, sm.einfo[id].r1) && !sm.is_ptr(sm.einfo[ea].ty) && safety_borrow.local_owning_root(sc, ea))
-  if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id)) || (st.intra_e.len > 0 && safety_intra.expr_escapes(sc, id, st))): _dangling(sc,id)
+  if ret_pos: safety_projection.check_return(sc,st,id,esc)
   return esc
  dfe = 0
  if k == EK_IF: return safety.safety_if(sc, ex.a, st, dest, &dfe)
@@ -137,7 +137,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
     emit_e123(sc, id, fi, ln, col, msg)
   id_ty = sm.einfo[id].ty; itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
   if consume && sc.sum.is_move_ty(sm, id_ty): safety.consume_place(sc, id, st)
-  esc = be && (itf & 1) != 0 || safety_projection.array_call_storage(sm,id)
+  esc = be && ((itf&64)!=0 || (itf&1)!=0 && (!consume || safety_projection.array_contents_escape(sm,st,ea))) || safety_projection.array_call_storage(sm,id)
  elif k == EK_CAST:
   t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): dest else: drop_live.dest_value(dest)
   esc = safety_expr(sc, eb, st, nx, false, transient)
@@ -165,7 +165,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    ft=if array: safety_projection.literal_type(sm,id,i) else: NO
    view=safety.array_view(sm,src,ft) && safety_util.is_local_expr(sm,lv)
    escapes=if view: safety_expr(sc,lv,st,drop_live.DEST_READ) else: _safety_operand(sc,lv,st,i+1<ec)
-   if !esc: esc=safety_projection.stored_escape(sm,lv,ft,escapes)
+   if !esc: esc=safety_projection.stored_escape(sm,st,lv,ft,escapes)
   drop_live.end_late(sc, id, pm, cm, st)
  elif k == EK_SLICE:
   esc = safety_expr(sc, ea, st, drop_live.DEST_READ, false, transient)
@@ -182,9 +182,12 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  elif k == EK_ARRAY:
   safety_index.check_const_array_lit(sc, id); if eb >= 2: safety_alias.check_sibling_list_aliasing(sc, id, false, st)
   cm = sc.cleanups.len; pm = sc.dl.pend_vid.len
-  for i..eb { if _safety_operand(sc, ctx.ids[ea + i], st, i + 1 < eb): esc = true }
+  et=safety_projection.literal_type(sm,id,0)
+  for i..eb:
+   x=ctx.ids[ea+i]; a=_safety_operand(sc,x,st,i+1<eb)
+   if !esc: esc=safety_projection.stored_escape(sm,st,x,et,a)
   drop_live.end_late(sc, id, pm, cm, st)
-  if (ret_pos && sc.esc_ret) || sm.is_slice_like(sm.einfo[id].ty): esc = true
+  if (ret_pos && sc.esc_ret && !safety_projection.returns_array(sc,id)) || sm.is_slice_like(sm.einfo[id].ty): esc = true
  elif k == EK_COALESCE:
   nd = drop_live.dest_nested(dest); le = safety_expr(sc, ea, st, nd); re = lazy_expr(sc, eb, st, nd); esc = le || re
  elif k == EK_FSTR:
@@ -211,12 +214,12 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    safety_defer.state_put(sc, ast_)
   if sm.einfo[id].r3 != 0: drop_live.on_try_exit(sc, &bst)
   safety_defer.state_put(sc, bst)
-  if ret_pos && ie && !st.diverged && sc.esc_ret: _dangling(sc,id)
+  if ret_pos && ie: safety_projection.check_return(sc,st,id,true)
   return ie || ae
  elif k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
   esc = lambda.safety_lambda(sc, id, fi, ln, col, st)
  if discard: drop_live.invalidate_temp(sc,st,id)
- if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.fid != NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && safety_projection.temp_array_slice(sm, id)) || (st.intra_e.len > 0 && safety_intra.expr_escapes(sc, id, st))): _dangling(sc,id)
+ if ret_pos: safety_projection.check_return(sc,st,id,esc)
  esc
 
 check_opt_try_place(sc *SCtx, id uint, walk bool) bool uses alloc mem io:
@@ -231,10 +234,6 @@ check_opt_try_place(sc *SCtx, id uint, walk bool) bool uses alloc mem io:
   elif ex.kind == EK_CAST: cur = ex.b
   else: return false
  false
-
-_dangling(sc *SCtx,id uint) uses alloc mem io:
- e=sc.sm.ctx.exprs[id]
- emit_e122(sc,e.file,e.line,e.col,"cannot return a reference or view of local or temporary storage (dangling pointer)")
 
 can_skip_e130(sm *Sema, id uint) bool:
  cur = id; d = 0
@@ -375,7 +374,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   view=safety_projection.named_array_arg(sm,id,ai,av)
   ae = if ak <= EK_NONE: false elif view: safety_expr(sc,av,st,drop_live.DEST_READ) else: _safety_operand(sc, av, st, ai + 1 < eival, transient)
   sc.dl.allowed_addr = prev_aa
-  if ak==EK_ARRAY || (sm.einfo[av].ty!=NO && sm.tys[sm.einfo[av].ty].kind==K_ARRAY): ae=safety_projection.stored_escape(sm,av,safety_alias.param_type(sm,ea,pi_a),ae)
+  if ak==EK_ARRAY || (sm.einfo[av].ty!=NO && sm.tys[sm.einfo[av].ty].kind==K_ARRAY): ae=safety_projection.stored_escape(sm,st,av,safety_alias.param_type(sm,ea,pi_a),ae)
   if ae { any_esc = true; if ai < 64 { am |= 1 << ai } }
   if big_a: aes.push(if ae: 1 else: 0)
   if need_own: _save_owners(sc,st,av,view)

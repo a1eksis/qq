@@ -355,10 +355,12 @@ impl Checker<'_> {
         let mut groups = Vec::new();
         for (i, e) in elems.enumerate() {
             if literal(ctx.0, e) { continue; }
-            let (dest, mdest) = match ctx.0.get_expr(id).0 {
-                Expr::StructLit { fields, .. } => (self.array_field_dest(ctx.0, id, i, &fields[i]), self.struct_field_type(id, i, &fields[i])),
-                _ => (NO_TY, NO_TY),
+            let mdest = match ctx.0.get_expr(id).0 {
+                Expr::StructLit { fields, .. } => self.struct_field_type(id, i, &fields[i]),
+                Expr::ArrayLit(_) => self.array_element_type(id),
+                _ => NO_TY,
             };
+            let dest = self.array_dest(e, mdest);
             groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, mdest), false, false, false));
         }
         self.report_aliasing(id, &groups, None, sc, span);

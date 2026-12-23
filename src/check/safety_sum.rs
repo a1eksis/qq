@@ -272,8 +272,9 @@ impl Checker<'_> {
                 r
             }
             Expr::Cast { inner: i, .. } => {
-                let m = self.expr_flow(arena, *i, fl);
-                if m != (0, 0) && self.expr_ty[id.0 as usize] != NO_TY && contains_mut_ptr(&self.types, self.expr_ty[id.0 as usize], &mut Vec::new()) { fl.mut_slots |= m.0 | m.1; }
+                let ty = self.expr_ty[id.0 as usize];
+                let m = if self.array_view(*i, ty) { self.addr_flow(arena, *i, fl, true) } else { self.expr_flow(arena, *i, fl) };
+                if m != (0, 0) && ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new()) { fl.mut_slots |= m.0 | m.1; }
                 m
             }
             Expr::Deref(i) | Expr::Field { base: i, .. } => {
@@ -289,10 +290,13 @@ impl Checker<'_> {
             Expr::Binary { lhs, rhs, .. } => { let _ = self.expr_flow(arena, *lhs, fl); let _ = self.expr_flow(arena, *rhs, fl); (0, 0) }
             Expr::Unary { inner, .. } => { let _ = self.expr_flow(arena, *inner, fl); (0, 0) }
             Expr::FStr(ps) => { for p in ps { if let FPart::Expr(e, _) = p { let _ = self.expr_flow(arena, *e, fl); } } (0, 0) }
-            Expr::ArrayLit(es) => es.iter().fold((0, 0), |a, &e| or_pair(a, self.expr_flow(arena, e, fl))),
-            Expr::StructLit { fields, .. } => fields.iter().fold((0, 0), |a, f| {
-                let value = self.expr_flow(arena, f.value, fl);
-                if self.is_escape_expr_ty(f.value) || self.expr_iface_box.contains_key(&f.value) { or_pair(a, value) } else { a }
+            Expr::ArrayLit(es) => {
+                let ty = self.array_element_type(id);
+                es.iter().fold((0, 0), |a, &e| or_pair(a, self.binding_flow(arena, e, ty, true, fl)))
+            }
+            Expr::StructLit { fields, .. } => fields.iter().enumerate().fold((0, 0), |a, (i, f)| {
+                let dst = self.array_field_type(arena, id, i, f);
+                or_pair(a, self.binding_flow(arena, f.value, dst, self.expr_iface_box.contains_key(&f.value), fl))
             }),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => self.if_flow(arena, cond_bind.as_deref(), *cond, then_body, elifs, else_body, fl, false),
             Expr::MatchExpr { scrut, arms } => self.match_flow(arena, *scrut, arms, fl, false),

@@ -14,21 +14,24 @@ pkg struct VerifyPool:
  tids uint[_MAX_WORKERS]
 
 struct _WatchedDir: path,resolved,entries str
+struct _ManifestDir: path,resolved,src str, kind int
 
 pkg struct Watch:
  ready bool
  wp pool.Pool
  req_files Vec<str>
  dirs Vec<_WatchedDir>
+ manifest_dirs Vec<_ManifestDir>
  project load.Manifest
  sdir,trusted str
+ manifest_entry_kind,manifest_src_kind,manifest_std_kind int
 
 Watch.clear() uses alloc:
  ready=false; req_files.clear(); dirs.clear()
- project=load.Manifest{}; sdir=""; trusted=""; wp.rewind(pool.PoolMark{})
+ project=load.Manifest{}; sdir=""; trusted=""; manifest_entry_kind=fs.PK_MISSING; manifest_src_kind=fs.PK_MISSING; manifest_std_kind=fs.PK_MISSING; manifest_dirs.clear(); wp.rewind(pool.PoolMark{})
 
 Watch.close() uses alloc:
- req_files.close(); dirs.close(); wp.close()
+ req_files.close(); dirs.close(); manifest_dirs.close(); wp.close()
 
 // Let workers cover files while the main thread resolves directories and the manifest.
 VerifyPool.check_files(scratch bytes) bool uses io mem sync:
@@ -121,6 +124,18 @@ Watch._add_dir(d str) uses alloc:
  for x in dirs { if x.path==d: return }
  dirs.push(_WatchedDir{path=wp.dup(d)})
 
+Watch._add_manifest_dir(d str) uses alloc mem io:
+ if d.len==0: return
+ for x in manifest_dirs { if x.path==d: return }
+ resolved=pkg_cache.canon(&wp,d)
+ if resolved.len==0: return
+ mp=pkg_cache.join_raw(&wp,d,"qq.toml")
+ kind=fs.path_kind(mp); src=""
+ if kind==fs.PK_FILE:
+  raw=pkg_cache.read_src(mp) !_ : return
+  src=wp.dup(raw); pkg_cache.free_str(raw)
+ manifest_dirs.push(_ManifestDir{path=wp.dup(d),resolved=resolved,src=src,kind=kind})
+
 Watch._resolved(d str) str:
  for x in dirs: if x.path==d: return x.resolved
  ""
@@ -146,6 +161,22 @@ Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
  project=load.discover_manifest(&wp,source_path.directory(sp,files[0],win),win)
  if project.err.len>0: return
  if project.found && fs.path_kind(pkg_cache.join_raw(sp,project.root,"qq.lock"))!=fs.PK_MISSING: return
+ if project.found:
+  manifest_entry_kind=fs.path_kind(project.entry)
+  manifest_src_kind=fs.path_kind(project.src_dir)
+  manifest_std_kind=if project.std_dir.len>0: fs.path_kind(project.std_dir) else: fs.PK_MISSING
+ if project.found:
+  md=source_path.directory(sp,files[0],win); mwin=win
+  while true:
+   _add_manifest_dir(md)
+   if md==project.root: break
+   if md in ".",".." || str.ends_with(md,"/..") || (mwin && md.len==3 && source_path.has_drive(md) && md[2]=='.'):
+    md=pkg_cache.canon(&wp,md)
+    if md.len==0: break
+    mwin=source_path.volume(md)!=0
+   nd=source_path.parent(md,mwin)
+   if nd==md: break
+   md=nd
  for i..files.len: _add_dir(source_path.directory(sp,files[i],win))
  if project.found { _add_dir(project.src_dir); _add_dir(project.root) }
  trusted=load.find_trusted_std_dir(&wp)
@@ -169,9 +200,35 @@ Watch.capture(ctx const *Ctx,files *Vec<str>,sp *pool.Pool) uses alloc mem io:
   if resolved.len==0: return
   raw=sys_read_dir(d) else return
   entries=wp.dup(raw)
-  dirs[i]=_WatchedDir{d resolved entries}
+  dirs[i]=_WatchedDir{path=d,resolved=resolved,entries=entries}
   pkg_cache.free_str(raw)
  ready=true
+
+Watch._watch_same(sp *pool.Pool) bool uses alloc mem io:
+ for dir in dirs:
+  d=dir.path
+  if fs.path_kind(d)!=fs.PK_DIR || pkg_cache.canon(sp,d)!=dir.resolved: return false
+  raw=sys_read_dir(d) else { return false }
+  same=raw==dir.entries; pkg_cache.free_str(raw)
+  if !same: return false
+ true
+
+Watch._manifests_same(sp *pool.Pool,bytes bool) bool uses alloc mem io:
+ for dir in manifest_dirs:
+  if pkg_cache.canon(sp,dir.path)!=dir.resolved: return false
+  mp=pkg_cache.join_raw(sp,dir.path,"qq.toml")
+  if fs.path_kind(mp)!=dir.kind: return false
+  if bytes && dir.kind==fs.PK_FILE:
+   raw=pkg_cache.read_src(mp) !_ { return false }
+   same=raw==dir.src; pkg_cache.free_str(raw)
+   if !same: return false
+ true
+
+Watch._manifest_targets_same() bool:
+ if !project.found: return true
+ if fs.path_kind(project.entry)!=manifest_entry_kind || fs.path_kind(project.src_dir)!=manifest_src_kind: return false
+ if project.std_dir.len>0 && fs.path_kind(project.std_dir)!=manifest_std_kind: return false
+ true
 
 // Compare all watched files in parallel. Returns WATCH_SAME, a single changed file index, or WATCH_RELOAD.
 Watch.diff(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,fresh const *load.Manifest,scoped bool) uint uses alloc mem io sync:
@@ -185,20 +242,18 @@ Watch.diff(ctx *Ctx,files *Vec<str>,sp *pool.Pool,vp *VerifyPool,fresh const *lo
  if !project.found && start=="." && dirs.len>0 && dirs[0].path==".":
   start=dirs[0].resolved
   win=source_path.volume(start)!=0
- mf=load.discover_manifest(sp,start,win,fresh=fresh)
- ok=mf.err.len==0 && mf.root==project.root && mf.src_dir==project.src_dir
+ dirs_checked=project.found
+ dirs_same=if project.found: _watch_same(sp) else: true
+ manifests_same=project.found && dirs_same && _manifests_same(sp,true) && _manifest_targets_same()
+ mf=load.Manifest{}
+ if project.found && dirs_same && manifests_same: mf=project
+ else: mf=load.discover_manifest(sp,start,win,fresh=fresh)
+ ok=dirs_same && mf.err.len==0 && mf.root==project.root && mf.src_dir==project.src_dir
  if ok && mf.found && fs.path_kind(pkg_cache.join_raw(sp,mf.root,"qq.lock"))!=fs.PK_MISSING: ok=false
  if ok && load.find_trusted_std_dir(sp)!=trusted: ok=false
  if ok && trusted.len==0 && load.find_std_dir(sp,mf)!=sdir: ok=false
- if ok:
-  for dir in dirs:
-   d=dir.path
-   // Equal names and bytes can still resolve to a different module or trusted root.
-   if fs.path_kind(d)!=fs.PK_DIR || pkg_cache.canon(sp,d)!=dir.resolved { ok=false; break }
-   raw=sys_read_dir(d) else { ok=false; break }
-   same=raw==dir.entries
-   pkg_cache.free_str(raw)
-   if !same { ok=false; break }
+ if ok && !dirs_checked:
+  ok=_watch_same(sp)
  if ok && scoped: ok=same_origins(ctx,sp,source_path.windows(files))
  scratch byte[VERIFY_BYTES]
  if par: return vp.finish_diff(ok,scratch[..])

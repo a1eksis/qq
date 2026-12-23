@@ -185,7 +185,11 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
   direct=(brk in RK_SELF_FIELD,RK_GLOBAL) && (sm.tys[bt].kind==K_ARRAY || sm.vec_buf_elem(bt)!=NO)
   fixed=rk==RK_SLICE_PTR && r1!=0 && brk!=RK_LOCAL && !safety_util.is_escape_ty0(sm,bt) && safety_store.inline_local(sm,ea)!=NO
   if direct || fixed { push_keys(sc,grp,ea,em,st,to_mut); return }
- if k == EK_CAST { if ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0 { push_arg_borrows(sc, grp, ex.b, em, st, to_mut) }; return }
+ if k==EK_CAST:
+  if ty<sm.ty_flags.len && (sm.ty_flags[ty]&1)!=0:
+   push_arg_borrows(sc,grp,ex.b,em,st,to_mut)
+   if safety.array_view(sm,sm.einfo[ex.b].ty,ty): push_keys(sc,grp,ex.b,em,st,to_mut)
+  return
  if k == EK_STRUCT:
   eb=ex.b; ec=ex.c
   share=em && !to_mut && sm.einfo[arg].iface_impl==NO && sc.sum.is_move_expr(sm,arg) && safety_split.stored_record(sc,ty)
@@ -194,7 +198,10 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
    outer=em && !(share && sm.einfo[v].rk==RK_LOCAL && sm.einfo[v].ty==T_STR)
    safety_projection.push_elem(sc,grp,v,outer,st,to_mut,safety_projection.literal_type(sm,arg,i))
   return
- if k == EK_ARRAY { ea = ex.a; eb = ex.b; for i..eb { safety_projection.push_elem(sc, grp, ctx.ids[ea + i], em, st, to_mut) }; return }
+ if k==EK_ARRAY:
+  et=safety_projection.literal_type(sm,arg,0)
+  for i..ex.b: safety_projection.push_elem(sc,grp,ctx.ids[ex.a+i],em,st,to_mut,et)
+  return
  if k == EK_CALL && sm.einfo[ex.a].rk == RK_ENUM_VAL:
   ed = ex.d; iv = ex.ival
   for i..iv: safety_projection.push_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
@@ -334,7 +341,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   e = if is_st: ctx.lfields[eb + i].val else: ctx.ids[ea + i]
   ek = ctx.exprs[e].kind
   if ek <= EK_NONE: continue
-  safety_projection.push_elem(sc,i,e,false,st,false,if is_st: safety_projection.literal_type(sm,id,i) else: NO)
+  safety_projection.push_elem(sc,i,e,false,st,false,safety_projection.literal_type(sm,id,i))
   if ek != EK_IDENT: safety_mut.expr(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
  report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, fi, ln, col)

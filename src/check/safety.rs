@@ -231,7 +231,7 @@ impl Checker<'_> {
                     }
                     (false, false, Default::default())
                 };
-                if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc); }
+                if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc, sc, st); }
                 let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc, st);
                 sc.set_var_ty(vid, vt);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
@@ -355,7 +355,7 @@ impl Checker<'_> {
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
 
-        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc); }
+        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc, sc, st); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {

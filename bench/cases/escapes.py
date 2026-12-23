@@ -1,4 +1,4 @@
-from . import Case
+from . import ALL_RT_INTERP_PROFILES, Case
 from .fields import deep_field, deep_types
 
 CASES = [
@@ -22,6 +22,73 @@ run(g fn(byte[3]) str) str: g(one())
 read(s str) uint: s.len
 local() uint { a str=one(); a.len+read(one()) }
 """, selfhost_strict=True),
+    Case("array_views_copy", "temporal", "run", "pass", """import std/vec
+import std/str
+struct Row: labels str[2]
+pair(s str) str[2]: [s,"end"]
+copy(a str[2]) str[2]: a
+save(p *Row,a str[2]) { b str[2]=a; *p=Row{b} }
+main() uses alloc:
+ b=str.buf_from("start")
+ a=pair(b.as_str())
+ r=Row{copy(a)}
+ save(&r,[a[1],a[0]])
+ v=vec.new<str[2]>()
+ v.push(r.labels)
+ assert(v[0][0]=="end"&&v[0][1]=="start")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("array_views_invalidation", "temporal", "check", "err:E130", """import std/vec
+import std/str
+copy(a str[1]) str[1]: a
+f() uses alloc:
+ b=str.buf_from("x")
+ a=[b.as_str()]
+ v=vec.new<str[1]>()
+ v.push(copy(a))
+ b.push("y")
+ _=v[0]
+""", must_not_contain_re="E122", selfhost_strict=True),
+    Case("array_views_storage", "temporal", "check", "err:E122", """import std/str
+slice(xs str[1]) const []str: xs
+temporary() str[1]: [[65 as byte,66 as byte]]
+save(p *str[1],xs str[1],cond bool) uses alloc:
+ b=str.buf_from("x")
+ if cond: xs[0]=b.as_str()
+ *p=xs
+""", min_count=3, selfhost_strict=True),
+    Case("array_views_projected", "temporal", "check", "err:E122", """struct Row: data byte[3]
+struct View: s str
+field(p *Row) View: View{p.data}
+keep() View { r=Row{}; field(&r) }
+row() str[1] { a byte[3][2]; [a[0]] }
+ptr() str[1] { a byte[3]; p=&a; [*p] }
+rows() str[1] { a byte[3][2]; p=a[..]; [p[0][..]] }
+""", min_count=4, selfhost_strict=True),
+    *[
+        Case("array_views_" + name, "temporal", "check", "err:E130",
+             f"""read(p *byte[3][2]) str[1]: [{expr}]
+f() byte:
+ a byte[3][2]
+ b=read(&a)
+ a[0][1]=7
+ b[0][0]
+""", must_not_contain_re="E122", selfhost_strict=True)
+        for name, expr in (("implicit", "(*p)[0]"), ("cast", "(*p)[0] as str"), ("slice", "(*p)[0][..]"))
+    ],
+    Case("array_views_return", "temporal", "check", "err:E130", """import std/vec
+view(x []byte[3]) str[1]: [x[0]]
+f() uses alloc:
+ v=vec.new<byte[3]>()
+ v.push([1,2,3])
+ borrowed=view(v[..])
+ v[0][0]=9
+ _=borrowed[0][0]
+""", must_not_contain_re="E122", selfhost_strict=True),
+    Case("array_views_alias", "temporal", "check", "err:E132", """use_both(s str[1],p *byte): *p=s[0][0]
+shared() { x byte[3]; a str[2]=[x,x]; _=a }
+conflict() { x byte[3]; use_both([x],&x[0]) }
+mutable() { x byte[3]; a bytes[2]=[x,x as bytes]; _=a }
+""", min_count=2, selfhost_strict=True),
     *[
         Case("receiver_format_cursor_" + name, "temporal", "check", expected,
              f"""struct Cursor: src str

@@ -56,10 +56,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn array_field_dest(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
-        if self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && self.is_local_expr(f.value) {
-            self.array_field_type(arena, id, i, f)
-        } else { NO_TY }
+    pub(super) fn array_dest(&self, id: ExprId, dst: TyId) -> TyId {
+        if self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { dst } else { NO_TY }
     }
 
     pub(super) fn element_mutable(&self, id: ExprId, dest: TyId) -> bool {
@@ -176,7 +174,12 @@ impl Checker<'_> {
                 };
                 if keyed { return self.push_keys(arena, *base, eff_mut, sc, st, out); }
             }
-            Expr::Cast { inner, .. } => { if self.is_escape_expr_ty(arg) { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); } return; }
+            Expr::Cast { inner, .. } => {
+                let dst = self.expr_ty[arg.0 as usize];
+                if self.array_view(*inner, dst) { self.push_typed_borrows((arena, sum, st), sc, (*inner, dst), eff_mut, out); }
+                else if self.is_escape_expr_ty(arg) { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); }
+                return;
+            }
             Expr::StructLit { fields, .. } => {
                 // Moving a record copies its strings. Their bytes still conflict with writers.
                 let shared = eff_mut && !is_boxed_iface && sum.is_move_expr(&self.types, &self.expr_ty, arg)
@@ -185,12 +188,17 @@ impl Checker<'_> {
                     if shared && self.expr_ty[f.value.0 as usize] == self.types.str_ && self.is_local_expr(f.value) {
                         self.push_arg_borrows(arena, f.value, false, sum, sc, st, out);
                     } else {
-                        push_elem(f.value, self.array_field_dest(arena, arg, i, f), self.struct_field_type(arg, i, f), out);
+                        let ft = self.struct_field_type(arg, i, f);
+                        push_elem(f.value, self.array_dest(f.value, ft), ft, out);
                     }
                 }
                 return;
             }
-            Expr::ArrayLit(es) => { for &e in es { push_elem(e, NO_TY, NO_TY, out); } return; }
+            Expr::ArrayLit(es) => {
+                let et = self.array_element_type(arg);
+                for &e in es { push_elem(e, self.array_dest(e, et), et, out); }
+                return;
+            }
             Expr::Call { args, .. } if matches!(self.expr_res.get(&arg), Some(ExprRes::EnumConstruct(..))) => { for a in args { push_elem(a.value, NO_TY, NO_TY, out); } return; }
             _ => {}
         }

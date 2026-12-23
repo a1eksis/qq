@@ -49,6 +49,11 @@ impl Checker<'_> {
         si.fields.get(k).map_or(NO_TY, |fd| fd.ty)
     }
 
+    pub(super) fn array_element_type(&self, id: ExprId) -> TyId {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { NO_TY } else { self.types.elem_ty(ty).unwrap_or(NO_TY) }
+    }
+
     // Plain array literals sometimes already have slice type but still need the storage escape check.
     pub(super) fn array_field_type(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
         if !self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && !matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) { return NO_TY; }

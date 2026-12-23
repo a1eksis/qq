@@ -65,14 +65,29 @@ impl Checker<'_> {
     }
 
     // Inline arrays copy their elements. A slice also borrows the storage itself.
-    pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool) -> bool {
+    pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool, sc: &SCtx, st: &State) -> bool {
         if dst == NO_TY { return escapes; }
         let inner = self.types.unwrap_opts(dst);
         if self.types.is_slice_like(inner) {
-            return escapes || matches!(arena.get_expr(id).0, Expr::ArrayLit(_))
-                || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.temp_array_root(arena, id);
+            return escapes || matches!(arena.get_expr(id).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, id, sc);
         }
-        escapes && !(inner == self.expr_ty[id.0 as usize] && matches!(self.types.get(inner), Ty::Array { .. }) && !self.is_escape_expr_ty(id))
+        escapes && (inner != self.expr_ty[id.0 as usize] || self.array_contents_escape(id, sc, st))
+    }
+
+    // A named array also reports the address of its own slot. Only the elements travel with a copy.
+    pub(in super::super) fn array_contents_escape(&self, id: ExprId, sc: &SCtx, st: &State) -> bool {
+        if !self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { return true; }
+        if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) && let Some(v) = sc.lookup(n) {
+            return st.alias.contains(&v);
+        }
+        self.is_escape_expr_ty(id)
+    }
+
+    pub(in super::super) fn returns_array(&self, id: ExprId, sc: &SCtx) -> bool {
+        sc.auto.caller.is_some_and(|f| {
+            let ret = self.fns[f.0 as usize].ret;
+            ret != NO_TY && self.types.unwrap_opts(ret) == self.expr_ty[id.0 as usize] && self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
+        })
     }
 
     fn descriptor(&self, id: ExprId) -> bool {
@@ -104,7 +119,7 @@ impl Checker<'_> {
     pub(in super::super) fn deref_escapes(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State) -> bool {
         // A proven slot load has the same escape bit as reading the local directly.
         // Borrow and arena dependencies are collected independently.
-        self.is_escape_expr_ty(id) && self.view_source(arena, id, sc).is_none_or(|v| st.alias.contains(&v))
+        self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) && self.view_source(arena, id, sc).is_none_or(|v| st.alias.contains(&v))
     }
 
     // Require a single proven origin. Other payloads keep all mutable dependencies.

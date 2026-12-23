@@ -177,17 +177,16 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
  if k == EK_INDEX:
   if safety_util.is_escape_expr_ty(sm,id): safety_field.index_owners(sc,ex.a,st,out)
   return
- if k == EK_CAST { collect_owners(sc, ex.b, st, out); return }
+ if k==EK_CAST { safety_projection.stored_owners(sc,st,out,ex.b,sm.einfo[id].ty); return }
  if k == EK_TRY { collect_owners(sc, ex.a, st, out); return }
  if k == EK_COALESCE { collect_owners(sc, ex.a, st, out); collect_owners(sc, ex.b, st, out); return }
  if k == EK_BINARY { if ex.a == BO_ADD || ex.a == BO_SUB { collect_owners(sc, ex.b, st, out); collect_owners(sc, ex.c, st, out) }; return }
- if k == EK_ARRAY { for i..ex.b { collect_owners(sc, ctx.ids[ex.a + i], st, out) }; return }
- if k == EK_STRUCT:
-  for i..ex.c:
-   av=ctx.lfields[ex.b+i].val
-   collect_owners(sc,av,st,out)
-   if safety_projection.named_array(sm,av) && safety.array_view(sm,sm.einfo[av].ty,safety_projection.literal_type(sm,id,i)):
-    collect_place_owners(sc,av,st,&out.b)
+ if k in EK_ARRAY,EK_STRUCT:
+  n=if k==EK_ARRAY: ex.b else: ex.c
+  for i..n:
+   av=if k==EK_ARRAY: ctx.ids[ex.a+i] else: ctx.lfields[ex.b+i].val
+   dst=if sm.einfo[av].ty!=NO && sm.tys[sm.einfo[av].ty].kind==K_ARRAY: safety_projection.literal_type(sm,id,i) else: NO
+   safety_projection.stored_owners(sc,st,out,av,dst)
   return
  if k == EK_IF:
   d = ctx.ifs[ex.a]

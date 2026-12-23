@@ -57,7 +57,7 @@ impl Checker<'_> {
                         self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                     }
                     if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
-                    self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || st.alias.contains(&v)
+                    st.alias.contains(&v) || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc))
                 } else {
                     let esc = self.read_with_field(arena, id, sc, st, projected);
                     if !st.intra.is_empty() && dest != Dest::Place && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) { self.intra_check_read(arena, id, sc, st); }
@@ -83,11 +83,13 @@ impl Checker<'_> {
             }
             Expr::ArrayLit(es) => {
                 self.check_const_array_lit(arena, id, es, sum, sc); self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
+                let et = self.array_element_type(id);
                 let mut a = false;
                 for (i, &x) in es.iter().enumerate() {
-                    a |= self.operand(arena, x, sum, sc, st, i + 1 < es.len());
+                    let escapes = self.operand(arena, x, sum, sc, st, i + 1 < es.len());
+                    a |= self.stored_escape(arena, x, et, escapes, sc, st);
                 }
-                a || (ret_pos && sc.esc_ret) || self.is_ty(id, |t| matches!(t, Ty::Slice { .. } | Ty::Str | Ty::Bytes))
+                a || (ret_pos && sc.esc_ret && !self.returns_array(id, sc)) || self.is_ty(id, |t| matches!(t, Ty::Slice { .. } | Ty::Str | Ty::Bytes))
             }
             Expr::StructLit { fields, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
@@ -104,7 +106,7 @@ impl Checker<'_> {
                     let escapes = if self.coercion_dest(f.value, ft) == Dest::Read {
                         self.safety_expr(arena, f.value, sum, sc, st, Dest::Read)
                     } else { self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len()) };
-                    a |= self.stored_escape(arena, f.value, ft, escapes);
+                    a |= self.stored_escape(arena, f.value, ft, escapes, sc, st);
                 }
                 a
             }
@@ -180,7 +182,8 @@ impl Checker<'_> {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
-                be && self.is_escape_expr_ty(id) || self.array_call_storage(arena, id)
+                be && (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) && (!consume || self.array_contents_escape(*base, sc, st)))
+                    || self.array_call_storage(arena, id)
             }
             Expr::Coalesce { lhs, rhs } => self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, dest.nested()),
             Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, lhs, rhs } => {
@@ -332,7 +335,7 @@ impl Checker<'_> {
                 self.safety_expr(arena, a.value, sum, sc, st, Dest::Read)
             } else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
             sc.auto.allowed_addr = prev_aa;
-            if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae); }
+            if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae, sc, st); }
             if track { arg_owns.push(self.binding_owners(arena, a.value, if view { pt } else { NO_TY }, sum, sc, st)); }
             any_esc |= ae;
             arg_escs.push(ae);

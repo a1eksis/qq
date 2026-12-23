@@ -192,6 +192,11 @@ test "private": trust {_=unused()}
     # A drop-free cell setter through a shared reference needs no raw memory operations.
     d = report('import std/cell\nmain():\n c=cell.new(3 as uint)\n p const *cell.Cell<uint>=&c\n p.set(c.get()+2)\n assert(c.get()==5)\n')
     assert d["reachable_trust_count"] == 0, d
+    # An internal append can keep indices across growth without borrowing a slice through reserve.
+    d = report("import std/vec\ngrow(v *vec.Vec<uint>,lo,hi uint) uses alloc: v.extend_from_within(lo,hi)\n")
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert d["root_uses_mem"] == d["root_unsafe_blocks"] == 0, d
+    assert "vec.Vec._grow" in sites and not ({"vec.Vec.extend_slice", "vec.Vec.push"} & sites), sites
     # Transitive reachability: std/vec lists ONLY reachable trust/mem functions, excluding dead std/vec functions.
     d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n assert(v.len==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d

@@ -454,20 +454,26 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
    v = expr_flow(fl, ex.a, place, ad,false)
    if drop_live.try_can_exit(sm, id, ex.a): fl.ret_close |= fl.close
    return v
-  if k == EK_CAST { mb = expr_flow(fl, ex.b); ma = fl.last_a; if (mb | ma) != 0 && contains_mut_ptr0(sm, sm.einfo[id].ty) { fl.mut_slots |= mb | ma }; fl.last_a = ma; return mb }
+  if k==EK_CAST:
+   ty=sm.einfo[id].ty; view=safety.array_view(sm,sm.einfo[ex.b].ty,ty)
+   mb=expr_flow(fl,ex.b,view,view,!view); ma=fl.last_a
+   if (mb|ma)!=0 && contains_mut_ptr0(sm,ty): fl.mut_slots|=mb|ma
+   fl.last_a=ma; return mb
   if k == EK_UNARY { if ctx.exprs[ex.b].kind > EK_DOTIDENT { expr_eff(fl, ex.b) }; fl.last_a = 0; return 0 }
   if k == EK_SLICE { place=true; ad=true; ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { expr_eff(fl, ec) }; id = ea; continue }
   if k == EK_COALESCE { ab = expr_flow(fl, ex.a); aa = fl.last_a; bb = expr_flow(fl, ex.b); fl.last_a |= aa; return ab | bb }
-  if k==EK_STRUCT:
-   ab=0; aa=0
-   for j..ex.c:
-    lv=ctx.lfields[ex.b+j].val
+  if k in EK_STRUCT,EK_ARRAY:
+   ab=0; aa=0; array=k==EK_ARRAY; n=if array: ex.b else: ex.c
+   for j..n:
+    lv=if array: ctx.ids[ex.a+j] else: ctx.lfields[ex.b+j].val
     if ctx.exprs[lv].kind<=EK_NONE: continue
-    if is_escape_expr_ty(sm,lv) || sm.einfo[lv].iface_impl!=NO { ab|=expr_flow(fl,lv); aa|=fl.last_a }
+    ty=sm.einfo[lv].ty
+    if ty!=NO && sm.tys[ty].kind==K_ARRAY || array || is_escape_expr_ty(sm,lv) || sm.einfo[lv].iface_impl!=NO:
+     dst=if ty!=NO && sm.tys[ty].kind==K_ARRAY: safety_projection.literal_type(sm,id,j) else: NO
+     ab|=_binding_flow(fl,lv,dst,array || sm.einfo[lv].iface_impl!=NO); aa|=fl.last_a
     elif ctx.exprs[lv].kind>EK_DOTIDENT: expr_eff(fl,lv)
    fl.last_a=aa; return ab
   if k == EK_FSTR { for j..ex.c { pe = ctx.ids[ex.a + j]; if pe != NO && ctx.exprs[pe].kind > EK_DOTIDENT { expr_eff(fl, pe) } }; fl.last_a = 0; return 0 }
-  if k == EK_ARRAY { ab = 0; aa = 0; for j..ex.b { ev = ctx.ids[ex.a + j]; if ctx.exprs[ev].kind > EK_NONE { ab |= expr_flow(fl, ev); aa |= fl.last_a } }; fl.last_a = aa; return ab }
   if k == EK_CHAINED { for j..ex.b { ce = ctx.ids[ex.a + j]; if ctx.exprs[ce].kind > EK_DOTIDENT { expr_eff(fl, ce) } }; fl.last_a = 0; return 0 }
   if k == EK_IN { if ctx.exprs[ex.a].kind > EK_DOTIDENT { expr_eff(fl, ex.a) }; for j..ex.c { ie = ctx.ids[ex.b + j]; if ctx.exprs[ie].kind > EK_DOTIDENT { expr_eff(fl, ie) } }; fl.last_a = 0; return 0 }
   if k == EK_IF: return _if_flow(fl, ex.a, false)

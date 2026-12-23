@@ -157,10 +157,14 @@ Vec<T>.extend_slice(s const []T) uses alloc:
   len+=n
 /// Appends a copy of [start, end) from this vector. Non-owning T only.
 Vec<T>.extend_from_within(start,end uint) uses alloc:
- if T.has_close || start>end || end>len { assert(false); return }
+ l=len; assert(!T.has_close&&start<=end&&end<=l&&l<=cap)
  if start==end: return
- // extend_slice rebases its source before copying if reserve moved the buffer.
- trust { extend_slice(self[start..end]) }
+ // Retain the index across growth. The source ends at or before the destination.
+ n=end-start; reserve(n)
+ if n==1&&T.size<=16&&T.size>0:
+  dst=trust { ptr+l*T.size }; *dst=self[start]
+ elif T.size>0: trust { memcpy(ptr+l*T.size,ptr+start*T.size,n*T.size) }
+ len=l+n
 /// Drop remaining elements, free storage and reset length and capacity to zero.
 Vec<T>.close() uses alloc:
  if T.has_close: for i..len: _drop_at(i)

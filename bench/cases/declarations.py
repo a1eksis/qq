@@ -538,6 +538,44 @@ main() uses alloc panic:
     Case("vec_from_borrow_invalidated", "temporal", "check", "err:E130",
          'import std/str\nimport std/vec\nf() uses alloc:\n b = str.buf_from("hi")\n xs = vec.from([b.as_str()])\n b.push("!")\n _ = xs[0]\n',
          selfhost_strict=True),
+    Case("vec_extend_array_views", "temporal", "run", "pass",
+         """import std/vec
+import std/str
+copy() vec.Vec<uint> uses alloc:
+ src=[2,5]
+ dst=vec.new<uint>()
+ dst.extend_slice(src[..])
+ dst
+main() uses alloc:
+ b=str.buf_from("alpha")
+ v=vec.new<str[1]>()
+ v.extend_slice([[b.as_str()]])
+ v.extend_from_within(0,1)
+ ns=copy()
+ assert(v.len==ns[0]&&v[0][0]=="alpha"&&v[1][0].len==ns[1])
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("vec_extend_bulk_borrow", "temporal", "check", "err:E130",
+         """import std/vec
+import std/str
+store<T>(v *vec.Vec<T>,s const []T) uses alloc: v.extend_slice(s)
+f() uses alloc:
+ b=str.buf_from("hi")
+ v=vec.new<str[2]>()
+ store(&v,[[b.as_str(),"ok"],["x","y"]])
+ b.push("!")
+ _=v[0][0]
+""", must_not_contain_re="E122", selfhost_strict=True),
+    Case("vec_extend_const_field", "temporal", "check", "err:E114",
+         "import std/vec\nstruct Row: data []byte\nf(s const []Row) vec.Vec<Row> uses alloc: vec.from(s)\n",
+         selfhost_strict=True),
+    *[
+        Case("vec_extend_move_only_" + name, "temporal", "check", "err:E123",
+             "import std/vec\nimport std/cell\nstruct Z {}\n" + src + "\n", selfhost_strict=True)
+        for name, src in (
+            ("within", "f(v *vec.Vec<cell.Cell<Z>>) uses alloc: v.extend_from_within(0,1)"),
+            ("slice", "f(v *vec.Vec<cell.Cell<uint[4]>>,s const []cell.Cell<uint[4]>) uses alloc: v.extend_slice(s)"),
+        )
+    ],
     # D3: transfer-habit diagnostics and zero false positives on valid identifiers.
     Case("d3_valid_contextual_names", "cap", "run", "pass",
          """import std/str

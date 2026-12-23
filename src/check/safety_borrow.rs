@@ -106,6 +106,11 @@ impl Checker<'_> {
         if let Some(prev) = prior { out.0.retain(|v| v & ROW_TABLE == 0); out.0.extend(prev); }
     }
 
+    fn stored_owners(&self, arena: &Arena, (id, dst): (ExprId, TyId), sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
+        self.collect_owners(arena, id, sum, sc, st, out);
+        if self.array_view(id, dst) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.0); }
+    }
+
     fn all_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         use RuntimeFn as R;
         match arena.get_expr(id).0 {
@@ -155,18 +160,18 @@ impl Checker<'_> {
                     self.collect_place_arena(arena, *ptr, sum, sc, st, &mut out.1);
                 }
             }
-            Expr::Cast { inner: base, .. } | Expr::Try(base) => self.collect_owners(arena, *base, sum, sc, st, out),
+            Expr::Cast { inner, .. } => self.stored_owners(arena, (*inner, self.expr_ty[id.0 as usize]), sum, sc, st, out),
+            Expr::Try(base) => self.collect_owners(arena, *base, sum, sc, st, out),
             Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } | Expr::Coalesce { lhs, rhs } => {
                 self.collect_owners(arena, *lhs, sum, sc, st, out);
                 self.collect_owners(arena, *rhs, sum, sc, st, out);
             }
-            Expr::ArrayLit(es) => for &e in es { self.collect_owners(arena, e, sum, sc, st, out); },
+            Expr::ArrayLit(es) => {
+                let et = self.array_element_type(id);
+                for &e in es { self.stored_owners(arena, (e, et), sum, sc, st, out); }
+            }
             Expr::StructLit { fields, .. } => for (i, f) in fields.iter().enumerate() {
-                self.collect_owners(arena, f.value, sum, sc, st, out);
-                let ft = self.array_field_type(arena, id, i, f);
-                if self.coercion_dest(f.value, ft) == Dest::Read {
-                    self.collect_place_owners(arena, f.value, sum, sc, st, &mut out.0);
-                }
+                self.stored_owners(arena, (f.value, self.array_field_type(arena, id, i, f)), sum, sc, st, out);
             },
             Expr::IfExpr { then_body, elifs, else_body, .. } => {
                 for b in [then_body.as_slice(), else_body.as_slice()] { self.collect_tail_owners(arena, b, sum, sc, st, out); }

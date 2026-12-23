@@ -125,18 +125,27 @@ emit_idx_base(g *RGen, eid uint) (uint, int) uses alloc mem:
    _emit_vf(g, ex.b, T0)
    if chk { g.a.li(T1, bty.b); trap_if(g, BR_GEU, T0, T1, 5) }
    fp_addr(g, T1, ao); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
- // Fast path 4: Local K_SLICE / K_STR / K_BYTES with pinned/simple index (zero stack spills)
+ // A pure index cannot change the local slice descriptor. Load it after the index.
  if (bty.kind in K_SLICE,K_STR,K_BYTES) && !is_vb && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == RK_LOCAL && !has_blk_expr(sm, ex.b):
   so = g.loc_off[sm.einfo[ex.a].r1]; ir = pinned_read(g, ex.b)
-  if ir != 0:
+  if ir != 0 || can_simple(g, ex.b, sm.einfo[ex.b].ty) || rv64_opt.is_trap_free(sm, ex.b):
+   if ir == 0 { _emit_vf(g, ex.b, T0); ir = T0 }
    if chk { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, ir, T1, 5) }
    ld_w_fp(g, T1, so); g.a.mv(T0, ir); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
-  if can_simple(g, ex.b, sm.einfo[ex.b].ty):
-   _ = try_emit_simple(g, ex.b, T0)
-   if chk { ld_w_fp(g, T1, so - 8); trap_if(g, BR_GEU, T0, T1, 5) }
-   ld_w_fp(g, T1, so); emit_scale_add(&g.a, T0, T1, esz); return (T0, 0)
- // Fallback
- rv64_expr.emit_addr(g, eid); (A0, 0)
+ // Capture the base and length before evaluating an index that can change them.
+ if bty.kind == K_PTR && !is_vb { rv64_expr.emit_val(g, ex.a, 0); g.a.mv(T0, A0) }
+ elif bty.kind == K_ARRAY { if is_addr(g, ex.a) { rv64_expr.emit_addr(g, ex.a) } else { rv64_expr.emit_val(g, ex.a, 0) }; g.a.mv(T0, A0) }
+ else { if bty.kind != K_PTR && is_addr(g, ex.a): rv64_expr.emit_addr(g, ex.a) else: rv64_expr.emit_val(g, ex.a, 0); if chk { g.a.ld(T1, A0, 8) }; g.a.ld(T0, A0, 0) }
+ // Simple indices use only A0/T5/T6, preserving the captured T0 base and T1 length.
+ if can_simple(g, ex.b, sm.einfo[ex.b].ty):
+  _ = try_emit_simple(g, ex.b, A0)
+  if chk { if bty.kind == K_ARRAY: g.a.li(T1, bty.b); trap_if(g, BR_GEU, A0, T1, 5) }
+  emit_scale_add(&g.a, A0, T0, esz); return (A0, 0)
+ bs = alloc_tmp(g, 8, 8); st_w_fp(g, T0, bs); ls = 0
+ if chk && bty.kind != K_ARRAY { ls = alloc_tmp(g, 8, 8); st_w_fp(g, T1, ls) }
+ rv64_expr.emit_val(g, ex.b, 0)
+ if chk { if bty.kind == K_ARRAY: g.a.li(T1, bty.b) else: ld_w_fp(g, T1, ls); trap_if(g, BR_GEU, A0, T1, 5) }
+ ld_w_fp(g, T0, bs); emit_scale_add(&g.a, A0, T0, esz); return (A0, 0)
 
 try_load_lval_to(g *RGen, eid, ty, rd uint) bool uses alloc mem:
  if !is_scalar(g.sm, ty): return false

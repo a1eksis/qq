@@ -267,6 +267,37 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  raw=query_get(query,key) else badurl
  decode(raw)?
 
+_push_encoded(out *str.Buf,s str) uses alloc:
+ for c in s:
+  if _CLS[c as uint]<='@': out.push_byte(c)
+  else:
+   v=c as uint; out.push_byte('%'); out.push_byte(_HEX[v>>4]); out.push_byte(_HEX[v&15])
+
+/// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
+/// Keys and values are percent-encoded. Existing text is separated with `&`.
+struct Query: _out *str.Buf
+
+/// Starts a query builder over `out`. The buffer remains caller-owned and is not cleared.
+query(out *str.Buf) Query: Query{_out=out}
+
+Query._start() uses alloc:
+ if _out.len>0&&_out[_out.len-1]!='&'&&_out[_out.len-1]!='?': _out.push_byte('&')
+
+Query._key(key str) uses alloc { _start(); _push_encoded(_out,key); _out.push_byte('=') }
+
+/// Appends one percent-encoded `key=value` pair.
+Query.add(key,val str) uses alloc { _key(key); _push_encoded(_out,val) }
+/// Appends one percent-encoded flag without an equals sign.
+Query.flag(key str) uses alloc { _start(); _push_encoded(_out,key) }
+/// Appends an unsigned decimal query value without a temporary buffer.
+Query.add_u64(key str,val uint) uses alloc { _key(key); _out.push_u64(val) }
+/// Appends a signed decimal query value without a temporary buffer.
+Query.add_i64(key str,val int) uses alloc { _key(key); _out.push_i64(val) }
+/// Appends `true` or `false` as a query value.
+Query.add_bool(key str,val bool) uses alloc { _key(key); _out.push_bool(val) }
+/// Appends the same shortest decimal form as `Buf.push_f64`.
+Query.add_f64(key str,val f64) uses alloc { _key(key); _out.push_f64(val) }
+
 _bad_url(s str) bool { _=parse(s) !badurl: return true; false }
 _bad_dec(s str) bool { b=decode(s) !badurl: return true; false }
 _bad_qd(q,k str) bool uses alloc { b=query_get_dec(q,k) !badurl: return true; false }
@@ -350,3 +381,18 @@ test "preserve absent and empty queries in request targets":
  d=parse("http://example.test/items?#note")?
  assert(a.query==""&&b.query==""&&x=="/items"&&y=="/items?")
  assert(c.path=="/"&&z=="?"&&d.path=="/items"&&d.query=="")
+
+test "url query builder encodes pairs and typed values in one buffer":
+ out=str.buf_new(); q=query(&out)
+ q.add("name","Ada Lovelace"); q.add("path","a/b?x")
+ q.add_u64("page",3); q.add_i64("delta",-2); q.add_bool("ready",true)
+ q.add_f64("ratio",1.5); q.flag("debug")
+ assert(out=="name=Ada%20Lovelace&path=a%2Fb%3Fx&page=3&delta=-2&ready=true&ratio=1.5&debug")
+ assert((query_get(out,"name") ?? "") == "Ada%20Lovelace")
+ name=query_get_dec(out,"name")?; assert(name=="Ada Lovelace")
+ tail=str.buf_from("a=1&"); qt=query(&tail); qt.add("next","yes")
+ assert(tail=="a=1&next=yes")
+ base=str.buf_from("/search?"); qb=query(&base); qb.add("q","a b"); qb.add_u64("p",2)
+ assert(base=="/search?q=a%20b&p=2")
+ escaped=str.buf_new(); qe=query(&escaped); qe.add("a&b","x=y"); qe.flag("sp ace")
+ assert(escaped=="a%26b=x%3Dy&sp%20ace")

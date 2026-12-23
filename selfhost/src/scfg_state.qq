@@ -91,13 +91,17 @@ ScfgState.clone() ScfgState uses alloc:
 place_key(c const *Scfg, pid uint) uint:
  if pid==NO || pid>=c.places.len: return NO
  p=c.places[pid]
- // Pack root_kind (3 bits) | root (29 bits) | first-field tag when projected
+ // Pack root_kind (3 bits) | root (24 bits) | folded field path tag (28 bits) | deref bit (52)
  base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
  if p.projection_n==0: return base
- pr=c.projections[p.projection_s]
- if pr.kind==SC_PROJ_FIELD: return base | ((pr.value + 1) << 24)
- if pr.kind==SC_PROJ_DEREF: return base | (1 << 52)
- base
+ tag=0; deref=0
+ for i in p.projection_s..p.projection_s+p.projection_n:
+  pr=c.projections[i]
+  if pr.kind==SC_PROJ_FIELD: tag=((tag * 31) + pr.value + 1) & 0x0fffffff
+  elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
+  elif pr.kind==SC_PROJ_INDEX:
+   tag=((tag * 31) + (pr.value & 0xffff) + 0x7fff) & 0x0fffffff
+ base | (tag << 24) | deref
 
 /// Root slot key stripping all field/index/deref projections.
 root_key(c const *Scfg, pid uint) uint:
@@ -203,6 +207,17 @@ ScfgState.invalidate_deps_on(target uint, sp ScfgSpan, include_arena bool = fals
   if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
  if had: record_inval(key_root_only(target), sp)
 
+/// Invalidate all deps overlapping `target` EXCEPT the mutating handle `except_place` itself
+/// (mutating `*p` via `p.push(...)` invalidates views of `*p`'s heap buffer, not `p` itself).
+ScfgState.invalidate_deps_on_except(target, except_place uint, sp ScfgSpan, include_arena bool = false) uses alloc:
+ if target==NO: return
+ had=false
+ for i..deps.len:
+  d=deps[i]
+  if d.place==except_place || (!include_arena && d.kind==3): continue
+  if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
+ if had: record_inval(key_root_only(target), sp)
+
 /// Transfer heap-allocation field borrows (`x.a`) from `old_root` to `new_root` on struct move (`z = x`).
 ScfgState.reparent_field_deps(old_root, new_root uint) uses alloc:
  if old_root==NO || new_root==NO || old_root==new_root: return
@@ -212,7 +227,7 @@ ScfgState.reparent_field_deps(old_root, new_root uint) uses alloc:
    deps[i].target=nro | (deps[i].target & 0x00ffffff00000000) | (deps[i].target & 0x00000000ff000000)
 
 ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte) bool uses alloc:
- if place==NO || target==NO: return false
+ if place==NO || target==NO || place==target: return false
  for i..deps.len:
   d=deps[i]
   if d.place==place && d.target==target:

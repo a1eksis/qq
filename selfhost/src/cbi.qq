@@ -39,9 +39,10 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
  // Indirect call via fn pointer or closure
  eb_m = g.eb.len; cval.emit_expr(g, ex.a)
  cty_ = g.sm.tys[ci.ty]; is_cl = cty_.kind == K_CLOSURE; rt = if is_cl: clos_ret(cty_) else: cty_.c
+ target = reach.candidate(&g.callbacks, ci.ty)
  ctm = ast.NO
  if is_cl { ctm = next_tmp(g); w(g, "qqt_clos "); w_tm(g, ctm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n") }
- elif ex.ival > 0 { ctm = next_tmp(g); w(g, cgen.cty(g, ci.ty)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n") }
+ elif ex.ival > 0 || target != ast.NO { ctm = next_tmp(g); w(g, cgen.cty(g, ci.ty)); wb(g, ' '); w_tm(g, ctm); wb(g, '='); eb_flush(g, eb_m); w(g, ";\n") }
  cv_n = g.eb.len - eb_m
  ab = _eval_ord(g, ex, ei, cty_.a, true)
  rtm = ast.NO
@@ -52,8 +53,11 @@ _emit_call(g *CGen, eid uint, ex ast.Expr):
   w(g, "))(uintptr_t)"); w_tm(g, ctm); w(g, ".code)("); w_tm(g, ctm); w(g, ".env")
   for i..ex.ival { wb(g, ','); eb_span_w(g, g.aoff[ab + i], g.alen[ab + i]) }
  else:
-  wb(g, '('); if ctm != ast.NO: w_tm(g, ctm) else: eb_span_w(g, eb_m, cv_n)
-  w(g, ")(")
+  if target != ast.NO:
+   w(g, "QQ_DISPATCH(qqf_"); wu(g, target); wb(g, ','); w_tm(g, ctm); wb(g, ',')
+  else:
+   wb(g, '('); if ctm != ast.NO: w_tm(g, ctm) else: eb_span_w(g, eb_m, cv_n)
+   w(g, ")(")
   for i..ex.ival { if i > 0: wb(g, ','); eb_span_w(g, g.aoff[ab + i], g.alen[ab + i]) }
  w(g, ");\n")
  g.aoff.len = ab; g.alen.len = ab; g.eb.len = eb_m

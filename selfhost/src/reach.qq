@@ -12,7 +12,13 @@ Reach.close() uses alloc:
  ca_live.close()
 
 // Impact assigns globals IDs after the functions. Tree shaking follows their initializers directly.
-struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint
+struct Walk: sm *Sema, fn_live, glob_live, ca_live *Vec<bool>, wl *Vec<uint>, for_impact, watch_calls, indirect, scoped bool, limit uint, callbacks ?*Vec<uint>
+
+// A single reachable function value is a dispatch hint. Foreign pointers still need a fallback.
+pkg candidate(callbacks const *Vec<uint>, ty uint) uint:
+ if ty >= callbacks.len: return NO
+ id = (*callbacks)[ty]
+ if id == 0 || id == NO: NO else: id - 1
 
 _is_std(ctx *Ctx, mi uint) bool:
  if mi >= ctx.mods.len: return false
@@ -94,6 +100,13 @@ _walk_e(w *Walk, id uint):
   elif rk == RK_BUILTIN && ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
   elif rk == RK_GLOBAL: _mark_glob(w, ei.r1)
   elif rk == RK_CONST_ARR: if ei.r1 < w.ca_live.len: w.ca_live[ei.r1] = true
+  if (rk in RK_FNVAL, RK_EXTERN) && ei.ty < sm.tys.len && sm.tys[ei.ty].kind == K_FNPTR:
+   if cb = w.callbacks:
+    if cb.len == 0: cb.grow_zeros(sm.tys.len)
+    old = (*cb)[ei.ty]
+    // Imported functions can produce arbitrary callbacks of their return type.
+    encoded = if rk == RK_EXTERN || ei.r1 >= sm.fns.len: NO else: ei.r1 + 1
+    (*cb)[ei.ty] = if old == 0 || old == encoded: encoded else: NO
   if ei.iface_impl != NO && ei.iface_impl < sm.iimpls.len:
    ii = sm.iimpls[ei.iface_impl]
    for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
@@ -131,10 +144,10 @@ startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && has_call(sm.ctx,id)
 
-_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>) uses alloc:
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
- w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl}
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
@@ -170,12 +183,12 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  w.limit != 0
 
 /// Computes reachable functions and globals via deterministic BFS (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none) Reach uses alloc mem:
+compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)
  gl = vec.zeros<bool>(ng)
  cl = vec.zeros<bool>(nc)
- _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 _is_dead_user(sm *Sema, r *Reach, fid uint) bool:

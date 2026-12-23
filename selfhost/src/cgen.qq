@@ -11,6 +11,7 @@ struct CGen:
  release, unchecked, trace, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
  clean Vec<Cleanup>
  ctys Vec<str>
+ callbacks Vec<uint>
  elid, const_self Vec<bool>; con verify_contract.ConElid
  aoff, alen, clos_lids Vec<uint>
 
@@ -145,8 +146,9 @@ emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trac
  if cap < 8192: cap = 8192
  ctys = vec.with_cap<str>(sm.tys.len)
  for _i..sm.tys.len: ctys.push("")
- r = reach.compute(sm, entry, is_test)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace clean=vec.new<Cleanup>() ctys=ctys elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ callbacks = vec.new<uint>()
+ r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
@@ -324,6 +326,8 @@ w_cstr(g *CGen, s str) uses alloc mem:
 
 _emit_runtime(g *CGen):
  if g.trace: diff_trace.c_emit_rt(g)
+ if g.callbacks.len != 0:
+  w(g, "#define QQ_DISPATCH(target,fp,...) (((fp)!=(target))?(fp)(__VA_ARGS__):(target)(__VA_ARGS__))\n")
  if g.need_trap: w(g, if g.trace: "QQ_COLD static _Noreturn void qq_trap(uint32_t c){qq_tr_ev(4u,qq_tr_fn,qq_tr_line,(uint64_t)c);qq_tr_close();fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n" else: "QQ_COLD static _Noreturn void qq_trap(uint32_t c){fflush(stdout);fprintf(stderr,\"qq trap 0x%x\\n\",c);exit(1);}\n")
  if g.need_idx: w(g, "static inline uint64_t qq_idx(uint64_t i,uint64_t n){if(QQ_UNLIKELY(i>=n))qq_trap(5);return i;}\n")
  if g.need_slice: w(g, "static inline uint64_t qq_sl_len(uint64_t lo,uint64_t hi,uint64_t n){if(QQ_UNLIKELY(lo>hi||hi>n))qq_trap(5);return hi-lo;}\n")

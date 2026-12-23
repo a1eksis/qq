@@ -8,6 +8,11 @@ const PTR_MOVE word = 0
 const PTR_DOWN word = 1
 const PTR_UP word = 2
 const PTR_CANCEL word = 3
+const GAMEPAD_BUTTONS word = 17
+const GAMEPAD_AXES word = 8
+
+/// Fixed-shape Gamepad API snapshot. Button values are in `0..1` and axes are `-1..1`.
+struct GamepadState: buttons f64[17], axes f64[8]
 
 /// Opaque DOM element handle (`id == 0` represents a null/missing element).
 struct El: id word
@@ -114,6 +119,10 @@ extern "web_clear" _web_clear(id word) uses io
 extern "web_on_click" _web_on_click(id word, cb fn()) uses io
 extern "web_on_text" _web_on_text(id word, cb fn(str), invoke fn(fn(str), const *byte, word)) uses io
 extern "web_on_keydown" _web_on_keydown(id word, cb fn(word)) uses io
+extern "web_on_keyup" _web_on_keyup(id word, cb fn(word)) uses io
+extern "web_key_held" _web_key_held(code word) word uses io
+extern "web_gamepad_count" _web_gamepad_count() word uses io
+extern "web_gamepad" _web_gamepad(index word, out *GamepadState) word uses io mem
 extern "web_on_pointer" _web_on_pointer(id word, cb fn(word, f64, f64)) uses io
 extern "web_on_pointer_multi" _web_on_pointer_multi(id word, cb fn(word, word, f64, f64, f64, f64, f64)) uses io
 extern "web_request_frame" _web_request_frame(cb fn(f64)) uses io
@@ -235,6 +244,21 @@ on_input<R>(e El, cb fn(str) R) uses io:
 /// Registers a keydown callback receiving the numeric key code.
 on_keydown(e El, cb fn(word)) uses io:
  trust { _web_on_keydown(e.id, cb) }
+
+/// Registers a keyup callback receiving the numeric key code.
+on_keyup(e El, cb fn(word)) uses io:
+ trust { _web_on_keyup(e.id, cb) }
+
+/// Returns whether the browser currently reports `code` as held. Window blur clears all keys.
+key_held(code word) bool uses io:
+ trust { _web_key_held(code) != 0 }
+
+/// Returns the current browser gamepad slot count, or zero when unavailable.
+gamepad_count() word uses io: trust { _web_gamepad_count() }
+
+/// Polls one connected gamepad into `out`. Returns false for an unavailable slot or short memory.
+gamepad(index word, out *GamepadState) bool uses io:
+ trust { _web_gamepad(index, out) != 0 }
 
 /// Registers a pointer callback receiving `(kind, x, y)` in canvas content pixels or element-local CSS pixels.
 /// Primary-pointer drags keep capture. Cancellation and lost capture deliver `PTR_UP` at the last position.
@@ -411,6 +435,7 @@ test "web handles, pointer constants, and rgba packing":
  assert(!e0.valid() && e1.valid())
  assert(!c0.valid() && c1.valid())
  assert(PTR_MOVE == 0 && PTR_DOWN == 1 && PTR_UP == 2 && PTR_CANCEL == 3)
+ assert(GAMEPAD_BUTTONS == 17 && GAMEPAD_AXES == 8 && GamepadState.size == 200)
  assert(rgba(0x12, 0x34, 0x56, 0x78) == 0x78563412)
  assert(rgb(79, 140, 255) == rgba(79, 140, 255, 255))
  slot_set(0, 42); assert(slot_get(0) == 42)

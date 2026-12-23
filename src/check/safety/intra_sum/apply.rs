@@ -13,7 +13,7 @@ pub(in super::super::super) struct IntraSumSwap { pub a: usize, pub a_sz: usize,
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(in super::super::super) struct IntraSummary {
-    pub edges: Vec<IntraSumEdge>, pub muts: Vec<IntraSumMut>, pub reads: Vec<IntraSumRead>, pub swaps: Vec<IntraSumSwap>,
+    pub edges: Vec<IntraSumEdge>, pub muts: Vec<IntraSumMut>, pub reads: Vec<IntraSumRead>, pub swaps: Vec<IntraSumSwap>, pub clears: Vec<IntraSumRead>,
     pub mut_all: bool, pub mut_all_arena: bool, pub read_all: bool,
 }
 
@@ -25,7 +25,7 @@ pub(super) fn push_edge_vec(edges: &mut Vec<IntraSumEdge>, e: IntraSumEdge) {
 }
 
 impl IntraSummary {
-    pub(super) fn is_empty(&self) -> bool { self.edges.is_empty() && self.muts.is_empty() && self.reads.is_empty() && self.swaps.is_empty() && !self.mut_all && !self.read_all }
+    pub(super) fn is_empty(&self) -> bool { self.edges.is_empty() && self.muts.is_empty() && self.reads.is_empty() && self.swaps.is_empty() && self.clears.is_empty() && !self.mut_all && !self.read_all }
     pub(super) fn push_edge(&mut self, e: IntraSumEdge) { push_edge_vec(&mut self.edges, e); }
     pub(super) fn inv_edges(&mut self, off: usize, sz: usize, arena: bool) {
         for e in &mut self.edges { if (!e.arena || arena) && ranges_overlap(e.src, e.src_sz, off, sz) { e.invalid = true; } }
@@ -33,6 +33,10 @@ impl IntraSummary {
     pub(super) fn clear_dst(&mut self, off: usize, sz: usize) {
         let end = off.saturating_add(sz);
         self.edges.retain(|e| !(e.dst >= off && e.dst.saturating_add(e.dst_sz) <= end));
+    }
+    pub(super) fn push_clear(&mut self, off: usize, sz: usize) {
+        self.clear_dst(off, sz);
+        if !self.clears.iter().any(|c| c.off == off && c.sz >= sz) { self.clears.push(IntraSumRead { off, sz }); }
     }
     pub(super) fn push_mut(&mut self, off: usize, sz: usize, arena: bool, inv: bool) {
         if inv && !self.edges.is_empty() { self.inv_edges(off, sz, arena); }
@@ -58,6 +62,7 @@ impl IntraSummary {
         if !self.swaps.contains(&s) { self.swaps.push(s); }
     }
     pub(super) fn merge_from(&mut self, other: &Self, seq: bool, branch: bool) {
+        if seq && !branch { for &c in &other.clears { self.push_clear(c.off, c.sz); } }
         if seq && other.mut_all && !self.edges.is_empty() { self.inv_edges(ANY_OFF, 0, other.mut_all_arena); }
         if !(self.mut_all && self.mut_all_arena) || (seq && !self.edges.is_empty()) {
             for &m in &other.muts { self.push_mut(m.off, m.sz, m.arena, seq); }
@@ -143,12 +148,57 @@ impl SlotScan<'_> {
 
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn merge_iface_intra(&self, iid: IfaceId, fns: &[FnId], cands: &[(FnId, usize)], cs: &[usize], cn: &[usize], sums: &[IntraSummary], ifaces: &mut FxMap<(IfaceId, usize, usize), IntraSummary>) {
+        for (mi, &fid) in fns.iter().enumerate() {
+            let fi = fid.0 as usize;
+            for k in 0..cn[fi] {
+                let ci = cs[fi] + k;
+                if !sums[ci].is_empty() { ifaces.entry((iid, mi, cands[ci].1)).or_default().merge_from(&sums[ci], false, true); }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_intra_field_call(&self, arena: &Arena, id: ExprId, rv: ExprId, func: FnId, args: &[CallArg], sl: usize, o: usize, sz: usize, pnames: &[&str], sum: &SafetySummaries, sc: &mut SlotScan<'_>) {
+        if sum.mutates_receiver(func) || sum.closes_slot(func, 0) {
+            let af = self.in_ar_place(arena, &sum.is_ar, rv) || self.ty_has_ar_expr(&sum.has_ar, rv);
+            let ar = sum.arena_mutates_slot(func, 0) || self.in_ar_place(arena, &sum.is_ar, rv);
+            if !af || ar { sc.sum_mut(sl).push_mut(o, sz, ar, true); }
+        }
+        let is_cell = self.is_cell_method(func, "set") || self.is_cell_method(func, "replace");
+        if self.is_std_clear_method(func) && sc.branch == 0 { sc.sum_mut(sl).push_clear(o, sz); }
+        if is_cell || !sum.fn_stores_arg[func.0 as usize].is_empty() {
+            for (ai, a) in args.iter().enumerate() {
+                let pi = self.call_arg_order.get(&id).and_then(|od| od.get(ai).copied()).unwrap_or(ai);
+                if sum.stores_into(func, 0, pi + 1) {
+                    let mut srcs = Vec::new();
+                    self.collect_slot_srcs(arena, a.value, sl, pnames, sum, sc, &mut srcs, 0);
+                    let br = sc.branch > 0;
+                    let ao = !is_cell && sum.fn_stores_arena[func.0 as usize].first().is_some_and(|r| r & (1u64 << (pi + 1).min(63)) != 0);
+                    let s = sc.sum_mut(sl);
+                    if is_cell && !br { s.clear_dst(o, sz); }
+                    for (src, src_sz, arena) in srcs {
+                        if !is_cell && !arena { continue; }
+                        s.push_edge(IntraSumEdge { dst: o, dst_sz: sz, src, src_sz, arena: arena || ao, invalid: false });
+                    }
+                }
+            }
+        }
+        if self.is_cell_method(func, "swap") && let Some(a0) = args.first() {
+            let ob = if let Expr::AddrOf(p) = *arena.get_expr(peel_casts(arena, a0.value)).0 { p } else { peel_casts(arena, a0.value) };
+            if let Some((sl2, o2, sz2)) = self.slot_inline_field_m(arena, ob, pnames, sc.mask, sc) && sl2 == sl {
+                let br = sc.branch > 0; sc.sum_mut(sl).push_swap(o, sz, o2, sz2, !br);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_intra_summary(&mut self, arena: &Arena, id: ExprId, target: ExprId, s: &IntraSummary, span: Span, sc: &mut SCtx, st: &mut State) {
         if s.is_empty() { return; }
         let base_e = peel_casts(arena, target);
         let place = if let Expr::AddrOf(p) = *arena.get_expr(base_e).0 { p } else { base_e };
         let (root, prefix, psize, elem) = if let Some(pl) = self.intra_elem_place(arena, place, sc) { (pl.vid, pl.off, pl.sz, pl.elem) }
-            else if let Some(v) = self.local_root_vid(arena, place, sc) { (v, 0, self.intra_ty_size(self.expr_ty[place.0 as usize]), 0) }
+            else if let Some(v) = self.local_root_vid(arena, place, sc) { (v, 0, self.intra_ty_size(self.peel_ptr_ty(self.expr_ty[place.0 as usize])), 0) }
             else { return };
         for b in self.intra_bases(root, st) {
             if let Some(ib) = st.intra.get(&b) && !ib.invalid.is_empty() {
@@ -163,6 +213,7 @@ impl Checker<'_> {
                 }
             }
             for sw in &s.swaps { self.intra_swap_fields(st, b, prefix + sw.a, sw.a_sz, prefix + sw.b, sw.b_sz, elem); }
+            for c in &s.clears { if let Some(ib) = st.intra.get_mut(&b) { ib.clear_dst_range(prefix + c.off, c.sz, elem); } }
             let mut newly = Vec::new();
             if s.mut_all { newly.extend(self.intra_invalidate_off(st, b, if elem == 0 && prefix == 0 { ANY_OFF } else { prefix }, psize, elem, s.mut_all_arena, Some(span))); }
             for m in &s.muts { newly.extend(self.intra_invalidate_off(st, b, prefix + m.off, m.sz, elem, m.arena, Some(span))); }
@@ -197,6 +248,9 @@ impl Checker<'_> {
     pub(in super::super::super) fn apply_call_intra(&mut self, arena: &Arena, id: ExprId, func: FnId, recv: Option<ExprId>, args: &[CallArg], ord: Option<&[usize]>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if let Some(rv) = recv {
             if self.is_cell_method(func, "swap") && let Some(a0) = args.first() { self.intra_record_swap(arena, rv, a0.value, sum, sc, st); }
+            if self.is_std_clear_method(func) && !st.intra.is_empty() && let Some(pl) = self.intra_field_place(arena, rv, sc) {
+                for b in self.intra_bases(pl.vid, st) { if let Some(ib) = st.intra.get_mut(&b) { ib.clear_dst_range(pl.off, pl.sz, pl.elem); } }
+            }
             if sum.stores_to_global(func, 0) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, rv, span, sc, st); }
             if let Some(s) = sum.intra.fn_slot.get(&(func, 0)) { self.apply_intra_summary(arena, id, rv, s, span, sc, st); }
         }
@@ -204,6 +258,10 @@ impl Checker<'_> {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             if sum.stores_to_global(func, pi + 1) && !self.erased.generated.contains(&func) { self.check_intra_global_escape(arena, a.value, span, sc, st); }
             if let Some(s) = sum.intra.fn_slot.get(&(func, pi + 1)) { self.apply_intra_summary(arena, id, a.value, s, span, sc, st); }
+            if !st.intra.is_empty() && self.has_closure_ty(self.expr_ty[a.value.0 as usize]) {
+                let c_own = self.expr_owners(arena, a.value, sum, sc, st);
+                for o in c_own.0.into_iter().chain(c_own.1) { self.intra_invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, Some(span)); }
+            }
             if let Some(rv) = recv && sum.stores_into(func, 0, pi + 1) && !self.is_cell_method(func, "set") && !self.is_cell_method(func, "replace")
                 && !st.intra.is_empty() && let Some(v) = self.local_root_vid(arena, rv, sc) {
                 let mut xfer = IntraBorrow::default();
@@ -219,12 +277,36 @@ impl Checker<'_> {
         }
     }
 
+    fn has_closure_ty(&self, ty: TyId) -> bool {
+        fn rec(types: &TypeArena, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+            if ty == NO_TY || seen.contains(&ty) { return false; }
+            seen.push(ty);
+            match *types.get(ty) {
+                Ty::Closure { .. } => true,
+                Ty::Ptr { inner: i, .. } | Ty::Slice { inner: i, .. } | Ty::Opt(i) | Ty::Array { inner: i, .. } => rec(types, i, seen),
+                Ty::Struct(s) => types.structs[s.0 as usize].fields.iter().any(|f| rec(types, f.ty, seen)),
+                Ty::Enum(e) => types.enums[e.0 as usize].variants.iter().any(|v| v.fields.iter().any(|(_, ft, _)| rec(types, *ft, seen))),
+                _ => false,
+            }
+        }
+        rec(&self.types, ty, &mut Vec::new())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in super::super::super) fn apply_iface_intra(&mut self, arena: &Arena, id: ExprId, iface: IfaceId, method: usize, recv: ExprId, args: &[CallArg], ord: Option<&[usize]>, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
-        if let Some(s) = sum.intra.iface_slot.get(&(iface, method, 0)) { self.apply_intra_summary(arena, id, recv, s, span, sc, st); }
+        let mut any_slot = false;
+        if let Some(s) = sum.intra.iface_slot.get(&(iface, method, 0)) { any_slot = true; self.apply_intra_summary(arena, id, recv, s, span, sc, st); }
         for (ai, a) in args.iter().enumerate() {
             let pi = ord.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
-            if let Some(s) = sum.intra.iface_slot.get(&(iface, method, pi + 1)) { self.apply_intra_summary(arena, id, a.value, s, span, sc, st); }
+            if let Some(s) = sum.intra.iface_slot.get(&(iface, method, pi + 1)) { any_slot = true; self.apply_intra_summary(arena, id, a.value, s, span, sc, st); }
+        }
+        if !any_slot && !st.intra.is_empty() && sum.iface_summary.get(&(iface, method)).is_none_or(|e| e.closes == u64::MAX) {
+            self.apply_fnptr_intra(arena, id, args, span, sc, st);
+            if let Some(pl) = self.intra_field_place(arena, recv, sc) {
+                for b in self.intra_bases(pl.vid, st) {
+                    self.intra_invalidate_off(st, b, ANY_OFF, 0, pl.elem, true, Some(span));
+                }
+            }
         }
     }
 
@@ -236,7 +318,7 @@ impl Checker<'_> {
             let is_const = self.is_ty(a.value, |t| matches!(t, Ty::Ptr { is_const: true, .. }));
             let place = if let Expr::AddrOf(p) = *arena.get_expr(base_e).0 { p } else { base_e };
             let (root, prefix, psize, elem) = if let Some(pl) = self.intra_elem_place(arena, place, sc) { (pl.vid, pl.off, pl.sz, pl.elem) }
-                else if let Some(v) = self.local_root_vid(arena, place, sc) { (v, 0, self.intra_ty_size(self.expr_ty[place.0 as usize]), 0) }
+                else if let Some(v) = self.local_root_vid(arena, place, sc) { (v, 0, self.intra_ty_size(self.peel_ptr_ty(self.expr_ty[place.0 as usize])), 0) }
                 else { continue };
             for b in self.intra_bases(root, st) {
                 let hit = st.intra.get(&b).and_then(|ib| {

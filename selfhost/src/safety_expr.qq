@@ -94,9 +94,9 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if !done:
    // A computed callback joins branches by moving the selected owner.
    be=safety_expr(sc,ea,st,drop_projection.receiver_dest(sc,ea),true)
-  if temporary: drop_live.invalidate_temp(sc,st,ea)
+  if temporary != NO: drop_live.invalidate_temp(sc,st,temporary)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
-  if st.intra_i.len > 0 && dest != drop_live.DEST_PLACE: safety_intra.check_read(sc, id, st)
+  if st.intra_i.len > 0 && dest != drop_live.DEST_PLACE && !(sm.einfo[id].rk == RK_FIELD && !is_ptr_f && (itf & 1) == 0 && sm.vec_buf_elem(sm.einfo[ea].ty) != NO) && !(projected && sm.vec_buf_elem(id_ty) != NO): safety_intra.check_read(sc, id, st)
   if consume && sc.sum.is_move_ty(sm, id_ty) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st, ret_pos)
   esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id))) || (sm.einfo[id].rk == RK_FIELD && safety_borrow.owning_field_view(sc, id, sm.einfo[id].r1) && !sm.is_ptr(sm.einfo[ea].ty) && safety_borrow.local_owning_root(sc, ea))
   if ret_pos: safety_projection.check_return(sc,st,id,esc)
@@ -109,14 +109,14 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
  elif k==EK_CALL: esc=_safety_call(sc,id,st,!transient && !drop_live.dest_discards(dest)) || safety_projection.array_call_storage(sm,id)
  elif k == EK_ADDROF:
   drop_projection.check_addrof_temp(sc, id, ea)
-  if !sc.in_trust && st.arena.len > 0 && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea, ex.file, ex.line, ex.col)
+  if !sc.in_trust && (st.arena.len > 0 || st.intra_e.len > 0) && !sm.is_const_ptr(sm.einfo[id].ty) && safety_sum.in_ar_place(sm, &sc.sum.is_ar, ea): invalidate_target_arena(sc, st, ea, ex.file, ex.line, ex.col)
   esc = safety.safety_place(sc, ea, st)
  elif k == EK_INDEX:
   // A scalar read only borrows its base until indexing. Address-taking uses safety_place.
   scalar = !projected && dest!=drop_live.DEST_PLACE && sm.einfo[id].ty<=T_F64
   temporary=drop_projection.plan_projection(sc,id,ea,dest); be = safety_expr(sc, ea, st, drop_projection.receiver_dest(sc,ea), false, scalar)
   _=safety.check_index_arg(sc, ea, eb, st)
-  if temporary: drop_live.invalidate_temp(sc,st,ea)
+  if temporary != NO: drop_live.invalidate_temp(sc,st,temporary)
   if st.cpaths.len > 0:
    ip = safety_borrow.extract_var_path(sc, id)
    if ip.ok && ip.path.len > 0 && state_is_path_closed(sc, st, ip.vid, ip.path):
@@ -447,7 +447,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
       if ae: safety_index.taint_escape_arg(sc, st, rv, fi, ln, col)
       safety_borrow.check_temp_view(sc, av)
-      if safety_flags.is_cell_method(sm, fid, "set") || safety_flags.is_cell_method(sm, fid, "replace"): safety_intra.record_store(sc, rv, av, false, st)
+      is_c = safety_flags.is_cell_method(sm, fid, "set") || safety_flags.is_cell_method(sm, fid, "replace"); safety_intra.record_store(sc, rv, av, !is_c && sc.sum.stores_only_arena(fid, 0, pi + 1), !is_c, st)
       if need_own: safety_pointee.retain_recv(sc,st,id,rv,rvid,av,om+ai,sc.sum.stores_only_arena(fid,0,pi+1))
      if ae && pi < 63 && (fm & (1 << (pi + 1))) != 0: ret = true
    if outputs: safety_projection.taint_mut_args(sc, id, fid, rv, recv_is_local, am, &aes, om, st)

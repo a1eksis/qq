@@ -42,19 +42,21 @@ impl Checker<'_> {
 
     // Building an aggregate consumes its owning locals. A pointer load
     // can copy a handle even when the borrow summary is empty.
-    fn fresh_constructor(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries) -> bool {
+    fn fresh_constructor(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, depth: u8) -> bool {
+        if depth >= 8 { return false; }
         let mut value = self.expr_ty[id.0 as usize];
         if self.is_local_expr(id) && sum.is_owning_expr(&self.types, &self.expr_ty, id) { return true; }
         while value != NO_TY && let Ty::Array { inner, .. } = *self.types.get(value) { value = inner; }
         match arena.get_expr(id).0 {
             Expr::ArrayLit(items) => self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
-                && items.iter().all(|&v| self.fresh_constructor(arena, v, sum)),
-            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, sum)),
+                && items.iter().all(|&v| self.fresh_constructor(arena, v, sum, depth + 1)),
+            Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, sum, depth + 1)),
             Expr::Call { .. } => self.free_call(id).is_some_and(|f| {
                 (value != NO_TY && self.is_owned_closure(value))
                     || Self::simple_call(arena, id) && (self.independent_scalar(value)
                         || self.scalar_storage(id) && self.fresh_storage(arena, f)
-                        || self.getter_result(arena, f).is_some_and(|v| self.returns_owner(arena, f, v, sum)))
+                        || self.getter_result(arena, f).is_some_and(|v| self.returns_owner(arena, f, v, sum)
+                            || (sum.is_owning_ty(&self.types, value) && self.fresh_constructor(arena, v, sum, depth + 1))))
             }),
             Expr::None => true,
             Expr::Str(_) => self.expr_ty[id.0 as usize] == self.types.str_,
@@ -127,8 +129,8 @@ impl Checker<'_> {
         Some(init)
     }
 
-    // A safe Vec/Buf producer with no trust/mem/state/extern and no aliasing inputs
-    // whose storage-returning callees all resolve to standard constructors returns a fresh owner.
+    // A safe owning-value producer with no trust/mem/state/extern and no aliasing inputs
+    // whose same-type callees resolve to fresh constructors returns a fresh owner.
     fn fresh_storage_fn(&self, f: FnId, sum: &SafetySummaries, seen: &mut Vec<FnId>) -> bool {
         let fi = f.0 as usize;
         let sig = &self.fns[fi];
@@ -252,7 +254,7 @@ impl Checker<'_> {
                     if value != NO_TY && sum.is_owning_ty(&self.types, value) => {
                     return self.fresh_branches(arena, arms.iter().map(|arm| arm.body.as_slice()), storage, length, sum);
                 }
-                Expr::StructLit { .. } | Expr::ArrayLit(_) => return length || self.fresh_constructor(arena, id, sum),
+                Expr::StructLit { .. } | Expr::ArrayLit(_) => return length || self.fresh_constructor(arena, id, sum, 0),
                 Expr::Call { .. } => break,
                 _ => return false,
             }
@@ -273,6 +275,6 @@ impl Checker<'_> {
             let (Stmt::Expr(v) | Stmt::Return(Some(v))) = *arena.get_stmt(*tail).0 else { return None };
             (!super::fstr::may_exit(arena, cond)).then_some(v)
         });
-        result.is_some_and(|v| self.fresh_constructor(arena, v, sum) || self.returns_owner(arena, f, v, sum))
+        result.is_some_and(|v| self.fresh_constructor(arena, v, sum, 0) || self.returns_owner(arena, f, v, sum))
     }
 }

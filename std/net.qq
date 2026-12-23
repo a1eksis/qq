@@ -15,7 +15,7 @@ _has_nul(s str) bool:
  false
 
 /// Owned TCP stream handle.
-struct TcpStream: fd int; nonblock bool
+struct TcpStream: fd int; nonblock bool; open bool
 
 /// Opens a TCP stream with no explicit handshake timeout.
 connect(host str,port uint) TcpStream!net uses net: _connect(host,port,false,0)?
@@ -32,11 +32,11 @@ _connect(host str,port uint,write_first bool,timeout_ms int) TcpStream!net uses 
  host.len>0&&!_has_nul(host)&&port>0&&port<=65535 else net
  fd=tcp_connect(host,port,write_first,timeout_ms)
  fd>=0 else net
- TcpStream{=fd}
+ TcpStream{=fd open=true}
 
 /// Reads up to `n` bytes and returns the count, including zero at EOF.
 TcpStream.read(buf *byte,n uint) uint!net uses io mem:
- fd>=0 else net
+ open&&fd>=0 else net
  if n==0: return 0
  r=read_fd(fd as uint,buf,n)
  r>=0&&(r as uint)<=n else net
@@ -50,7 +50,7 @@ TcpStream.read_exact(buf bytes)!net|eof uses io net: read_exact_timeout(buf,DEFA
 
 /// Writes up to `n` bytes and returns the count, which can be short.
 TcpStream.write(buf const *byte,n uint) uint!net uses io mem:
- fd>=0 else net
+ open&&fd>=0 else net
  if n==0: return 0
  r=write_fd(fd as uint,buf,n)
  r>=0&&(r as uint)<=n else net
@@ -72,13 +72,13 @@ TcpStream.write_bytes(buf bytes) uint!net uses io net: write_str(buf as str)?
 
 /// Enables or disables nonblocking I/O on the stream.
 TcpStream.set_nonblock(nb bool)!net uses net:
- fd>=0 else net
+ open&&fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
  nonblock=nb
 
 /// Polls this stream for `events` up to `timeout_ms` ms, returning the revents bitmask (0 on timeout).
 TcpStream.poll_events(events uint,timeout_ms int) uint!net uses net:
- fd>=0 else net
+ open&&fd>=0 else net
  fds int[1]=[fd]; ev uint[1]=[events]; rev uint[1]=[0]
  r=trust { poll_fds(fds.ptr,ev.ptr,rev.ptr,1,_clamp_ms(timeout_ms)) }
  r>=0 else net
@@ -104,7 +104,7 @@ deadline_remaining(deadline_ns uint) int uses io:
 
 /// Reads once before an absolute deadline. Deadline or I/O failure closes the stream.
 TcpStream.read_into_deadline(buf bytes,deadline_ns uint) uint!net uses io net:
- fd>=0 else net
+ open&&fd>=0 else net
  if buf.len==0: return 0
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
@@ -123,7 +123,7 @@ TcpStream.read_into_deadline(buf bytes,deadline_ns uint) uint!net uses io net:
 
 /// Fills `buf` before one absolute deadline. A timeout closes the stream to prevent partial reads from being reused.
 TcpStream.read_exact_deadline(buf bytes,deadline_ns uint)!net|eof uses io net:
- fd>=0 else net
+ open&&fd>=0 else net
  if buf.len==0: return
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
@@ -140,7 +140,7 @@ TcpStream.read_exact_timeout(buf bytes,timeout_ms int)!net|eof uses io net:
 
 /// Sends `n` bytes before one absolute deadline. Deadline or I/O failure closes the stream.
 TcpStream.write_all_deadline(buf const *byte,n uint,deadline_ns uint)!net uses io mem net:
- fd>=0 else net
+ open&&fd>=0 else net
  if n==0: return
  restore=!nonblock
  if restore: set_nonblock(true) !net { _reset(); fail net }
@@ -166,24 +166,24 @@ TcpStream.write_str_deadline(s str,deadline_ns uint) uint!net uses io net:
 TcpStream.write_str_timeout(s str,timeout_ms int) uint!net uses io net:
  dl=deadline_after(timeout_ms)?; write_str_deadline(s,dl)?
 
-TcpStream._reset() uses io { if fd>=0 { _=close_fd(fd as uint); fd=-1 }; nonblock=false }
+TcpStream._reset() uses io { if open&&fd>=0 { _=close_fd(fd as uint); fd=-1 }; open=false; nonblock=false }
 
 /// Closes the stream once and marks its descriptor invalid.
 TcpStream.close() uses io: _reset()
 
 /// Owned TCP listening socket handle.
-struct TcpListener: fd int
+struct TcpListener: fd int, open bool
 
 /// Starts a TCP listener, letting the OS choose a port when `port` is zero.
 listen(host str,port uint) TcpListener!net uses net:
  !_has_nul(host)&&port<=65535 else net
  fd=tcp_listen(host,port)
  fd>=0 else net
- TcpListener{=fd}
+ TcpListener{=fd open=true}
 
 /// Returns the bound port, including one chosen by the OS.
 TcpListener.port() uint!net uses net:
- fd>=0 else net
+ open&&fd>=0 else net
  p=tcp_local_port(fd)
  p>=0 else net
  p as uint
@@ -193,19 +193,19 @@ TcpListener.local_port() uint!net uses net: port()?
 
 /// Accepts one connection and returns a separately owned stream.
 TcpListener.accept() TcpStream!net uses net:
- fd>=0 else net
+ open&&fd>=0 else net
  c=tcp_accept(fd)
  c>=0 else net
- TcpStream{fd=c}
+ TcpStream{fd=c open=true}
 
 /// Controls whether `accept` waits for a connection.
 TcpListener.set_nonblock(nb bool)!net uses net:
- fd>=0 else net
+ open&&fd>=0 else net
  fd_set_nonblock(fd,nb)>=0 else net
 
 /// Stops accepting connections and marks the descriptor invalid.
 TcpListener.close() uses io:
- if fd>=0 { _=close_fd(fd as uint); fd=-1 }
+ if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
 
 /// Reusable `poll`-based event multiplexer.
 struct Poller:
@@ -281,6 +281,13 @@ test "net loopback, guards, Poller, timeout clamp, and short-read":
  e=false; _la=lc.accept() !net { e=true; TcpStream{fd=-1} }; assert(e)
  e=false; lc.set_nonblock(true) !net { e=true }; assert(e)
  sc.close(); lc.close()
+ // Default-initialized TcpStream{} and TcpListener{} must reject I/O and drop without closing fd 0.
+ sd=TcpStream{}; ld=TcpListener{}; assert(!sd.open&&!ld.open&&!sd.poll_read(0))
+ e=false; _=sd.write_str("a") !net { e=true; 0 }; assert(e)
+ e=false; _=sd.read_into(buf[..1]) !net { e=true; 0 }; assert(e)
+ e=false; _=ld.port() !net { e=true; 0 }; assert(e)
+ e=false; _la2=ld.accept() !net { e=true; TcpStream{} }; assert(e)
+ sd.close(); ld.close()
 
 test "tcp_connect eager default and first write":
  h="127.0.0.1"
@@ -291,7 +298,7 @@ test "tcp_connect eager default and first write":
   first=i==2||i==4
   fd=if i==0: tcp_connect(h,p) elif i<=2: tcp_connect(h,p,first) else: tcp_connect(h,p,first,1000)
   assert(fd>=0)
-  c=TcpStream{=fd}
+  c=TcpStream{=fd open=true}
   if first: _=c.write_str("q")?
   pl.wait(1000)?==1 else net
   s=l.accept()?

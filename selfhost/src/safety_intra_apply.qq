@@ -1,10 +1,10 @@
 /// Call-site intra-aggregate summary application, interface/fnptr dispatch, and summary buffer helpers.
 import ast.*; import safety_state.*; import safety_util.*; import tys.*
-import safety_flags; import safety_sum; import safety_intra.*
+import safety_flags; import safety_sum; import safety_intra.*; import safety_borrow
 
-pkg struct SlotBuf: es Vec<IntraSumEdge>, ms Vec<IntraSumMut>, rs Vec<IntraSumRead>, sws Vec<IntraSumSwap>, fl byte
+pkg struct SlotBuf: es Vec<IntraSumEdge>, ms Vec<IntraSumMut>, rs Vec<IntraSumRead>, sws Vec<IntraSumSwap>, cls Vec<IntraSumRead>, fl byte
 pkg slot_buf_new() SlotBuf uses alloc: SlotBuf{}
-pkg SlotBuf.clear() { es.clear(); ms.clear(); rs.clear(); sws.clear(); fl = 0 }
+pkg SlotBuf.clear() { es.clear(); ms.clear(); rs.clear(); sws.clear(); cls.clear(); fl = 0 }
 
 pkg push_e(es *Vec<IntraSumEdge>, e IntraSumEdge) uses alloc:
  if e.dst == e.src: return
@@ -36,7 +36,10 @@ pkg push_sw(b *SlotBuf, a, a_sz, bb, b_sz uint, seq bool) uses alloc:
  for x in b.sws { if x.a == ns.a && x.b == ns.b && x.a_sz == ns.a_sz && x.b_sz == ns.b_sz: return }
  b.sws.push(ns)
 
+pkg push_c(b *SlotBuf, off, sz uint) uses alloc { clear_dst(&b.es, off, sz); for i..b.cls.len { if b.cls[i].off == off && b.cls[i].sz >= sz: return }; b.cls.push(IntraSumRead{off sz}) }
+
 pkg merge_span(dst *SlotBuf, known const *IntraSum, sp IntraSumSpan, seq, branch bool) uses alloc:
+ if seq && !branch: for i..sp.cn { c = known.clears[sp.cs + i]; push_c(dst, c.off, c.sz) }
  if seq && sp.mut_all && dst.es.len > 0: inv_edges(&dst.es, ANY_OFF, 0, sp.mut_all_ar)
  if !((dst.fl & 1) != 0 && (dst.fl & 2) != 0) || (seq && dst.es.len > 0):
   for i..sp.mn { m = known.muts[sp.ms + i]; push_m(dst, m.off, m.sz, m.arena, seq) }
@@ -51,13 +54,14 @@ pkg merge_span(dst *SlotBuf, known const *IntraSum, sp IntraSumSpan, seq, branch
  dst.fl = nf
 
 pkg span_eq(known const *IntraSum, sp IntraSumSpan, b const *SlotBuf) bool:
- if sp.en != b.es.len || sp.mn != b.ms.len || sp.rn != b.rs.len || sp.swn != b.sws.len: return false
+ if sp.en != b.es.len || sp.mn != b.ms.len || sp.rn != b.rs.len || sp.swn != b.sws.len || sp.cn != b.cls.len: return false
  fl byte = (if sp.mut_all: 1 else: 0) | (if sp.mut_all_ar: 2 else: 0) | (if sp.read_all: 4 else: 0)
  if fl != b.fl: return false
  for i..b.es.len { x = known.edges[sp.es + i]; y = b.es[i]; if x.dst != y.dst || x.dst_sz != y.dst_sz || x.src != y.src || x.src_sz != y.src_sz || x.arena != y.arena || x.invalid != y.invalid: return false }
  for i..b.ms.len { x = known.muts[sp.ms + i]; y = b.ms[i]; if x.off != y.off || x.sz != y.sz || x.arena != y.arena: return false }
  for i..b.rs.len { x = known.reads[sp.rs + i]; y = b.rs[i]; if x.off != y.off || x.sz != y.sz: return false }
  for i..b.sws.len { x = known.swaps[sp.sws + i]; y = b.sws[i]; if x.a != y.a || x.a_sz != y.a_sz || x.b != y.b || x.b_sz != y.b_sz: return false }
+ for i..b.cls.len { x = known.clears[sp.cs + i]; y = b.cls[i]; if x.off != y.off || x.sz != y.sz: return false }
  true
 
 pkg put_span(out *IntraSum, b const *SlotBuf) uint uses alloc:
@@ -65,16 +69,21 @@ pkg put_span(out *IntraSum, b const *SlotBuf) uint uses alloc:
  ms0 = out.muts.len; for m in b.ms: out.muts.push(m)
  rs0 = out.reads.len; for r in b.rs: out.reads.push(r)
  sw0 = out.swaps.len; for s in b.sws: out.swaps.push(s)
+ cs0 = out.clears.len; for c in b.cls: out.clears.push(c)
  idx = out.spans.len
- out.spans.push(IntraSumSpan{es=es0 en=b.es.len ms=ms0 mn=b.ms.len rs=rs0 rn=b.rs.len sws=sw0 swn=b.sws.len mut_all=(b.fl & 1) != 0 mut_all_ar=(b.fl & 2) != 0 read_all=(b.fl & 4) != 0})
+ out.spans.push(IntraSumSpan{es=es0 en=b.es.len ms=ms0 mn=b.ms.len rs=rs0 rn=b.rs.len sws=sw0 swn=b.sws.len cs=cs0 cn=b.cls.len mut_all=(b.fl & 1) != 0 mut_all_ar=(b.fl & 2) != 0 read_all=(b.fl & 4) != 0})
  if b.es.len > 0: out.has_edges = true
  idx
 
+_peel_ptr_ty(sm *Sema, ty uint) uint:
+ while ty != NO && sm.tys[ty].kind == K_PTR: ty = sm.tys[ty].a
+ ty
+
 _apply_span(sc *SCtx, id, target uint, sp IntraSumSpan, fi, ln, col uint, st *State) uses alloc mem io:
- if sp.en == 0 && sp.mn == 0 && sp.rn == 0 && sp.swn == 0 && !sp.mut_all && !sp.read_all: return
+ if sp.en == 0 && sp.mn == 0 && sp.rn == 0 && sp.swn == 0 && sp.cn == 0 && !sp.mut_all && !sp.read_all: return
  sm = sc.sm; pl = unwrap_addr(sm.ctx, peel_casts(sm.ctx, target)); fp = elem_place(sc, pl)
  root = if fp.ok: fp.vid else: local_root_vid(sm, pl); if root == NO: return
- prefix = if fp.ok: fp.off else: 0; psize = if fp.ok: fp.sz else: ty_size(sm, sm.einfo[pl].ty); elem = if fp.ok: fp.elem else: 0
+ prefix = if fp.ok: fp.off else: 0; psize = if fp.ok: fp.sz else: ty_size(sm, _peel_ptr_ty(sm, sm.einfo[pl].ty)); elem = if fp.ok: fp.elem else: 0
  loc = SourceLoc{fi ln col}; use bs = vec.new<uint>(); bases(root, st, &bs)
  for b in bs:
   if st.intra_i.len > 0 && (sp.read_all || sp.rn > 0):
@@ -84,6 +93,7 @@ _apply_span(sc *SCtx, id, target uint, sp IntraSumSpan, fi, ln, col uint, st *St
     for i..sp.rn { r = sc.sum.intra.reads[sp.rs + i]; h, ml = find_inv_overlap(st, b, prefix + r.off, r.sz, elem); if h { hit = true; mloc = ml; break } }
    if hit: emit_field_e130(sc, id, b, fi, ln, col, mloc)
   for i..sp.swn { sw = sc.sum.intra.swaps[sp.sws + i]; swap_fields(st, b, prefix + sw.a, sw.a_sz, prefix + sw.b, sw.b_sz, elem) }
+  for i..sp.cn { c = sc.sum.intra.clears[sp.cs + i]; clear_dst_range(st, b, prefix + c.off, c.sz, elem) }
   use nd = vec.new<uint>(); use nsz = vec.new<uint>()
   if sp.mut_all: invalidate_off(st, b, if elem == 0 && prefix == 0: ANY_OFF else: prefix, psize, elem, sp.mut_all_ar, loc, &nd, &nsz)
   for i..sp.mn { m = sc.sum.intra.muts[sp.ms + i]; invalidate_off(st, b, prefix + m.off, m.sz, elem, m.arena, loc, &nd, &nsz) }
@@ -105,12 +115,32 @@ _check_glob_esc(sc *SCtx, target, fi, ln, col uint, st const *State) uses alloc 
  pl = unwrap_addr(sc.sm.ctx, peel_casts(sc.sm.ctx, target))
  if expr_escapes(sc, pl, st): emit_e122(sc, fi, ln, col, "cannot pass reference to local stack variable into function storing it in a global")
 
+_has_closure_ty(sm *Sema, ty uint, d uint = 0) bool:
+ if ty == NO || ty >= sm.tys.len || d > 16: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_CLOSURE: return true
+ if k in K_PTR, K_SLICE, K_OPT, K_ARRAY: return _has_closure_ty(sm, t.a, d + 1)
+ if k == K_STRUCT { si = sm.structs[t.a]; for i..si.f_n { if _has_closure_ty(sm, sm.sfields[si.f_s + i].ty, d + 1): return true }; return false }
+ if k == K_ENUM { ei = sm.enums[t.a]; for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _has_closure_ty(sm, sm.vfields[vi.f_s + j].ty, d + 1): return true } }; return false }
+ false
+
 pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
  sm = sc.sm; has_st = st.intra_e.len > 0 || st.intra_i.len > 0 || st.intra_l.len > 0
  if rv != NO && safety_flags.is_cell_method(sm, fid, "swap") && eival > 0: record_swap(sc, rv, sm.ctx.cargs[ed].val, st)
+ if rv != NO && st.intra_e.len > 0 && safety_flags.is_std_clear_method(sm, fid):
+  pl = field_place(sc, rv)
+  if pl.ok { use bs = vec.new<uint>(); bases(pl.vid, st, &bs); for b in bs: clear_dst_range(st, b, pl.off, pl.sz, pl.elem) }
  if st.intra_e.len > 0 && !sm.fns[fid].erased_helper:
   if rv != NO && sc.sum.stores_to_global(fid, 0): _check_glob_esc(sc, rv, fi, ln, col, st)
   for ai..eival { pi = arg_to_param(sm, id, ai); if sc.sum.stores_to_global(fid, pi + 1): _check_glob_esc(sc, sm.ctx.cargs[ed + ai].val, fi, ln, col, st) }
+ if st.intra_e.len > 0:
+  loc = SourceLoc{fi ln col}
+  for ai..eival:
+   av = sm.ctx.cargs[ed + ai].val
+   if _has_closure_ty(sm, sm.einfo[av].ty):
+    use ow = safety_borrow.expr_owners(sc, av, st)
+    for o in ow.b: invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, loc)
+    for o in ow.a: invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, loc)
  if !has_st && !sc.sum.intra.has_edges: return
  m = if fid < sc.sum.intra.fn_slots.len { if !has_st: sc.sum.intra.fn_eslots[fid] else: sc.sum.intra.fn_slots[fid] } else: 0
  if rv != NO && (m & 1) != 0 { if si = sc.sum.intra.fn_map.get(fid << 8): _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st) }
@@ -131,11 +161,16 @@ pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) us
       for b in bs { for e in es { add_edge(st, IntraEdge{vid=b dst=e.dst dst_sz=e.dst_sz src=e.src src_sz=e.src_sz elem=e.elem arena=e.arena}) }; for iv in ivs { _=add_inv(st, IntraInv{vid=b dst=iv.dst dst_sz=iv.dst_sz elem=iv.elem loc=iv.loc}) } }
 
 pkg apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
- if (st.intra_e.len == 0 && st.intra_i.len == 0 && !sc.sum.intra.has_edges) || sc.sum.intra.iface_map.len == 0: return
- if si = sc.sum.intra.iface_map.get(idx << 8): _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st)
+ if st.intra_e.len == 0 && st.intra_i.len == 0 && !sc.sum.intra.has_edges: return
+ any_sl = false
+ if si = sc.sum.intra.iface_map.get(idx << 8) { any_sl = true; _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st) }
  for ai..eival:
   pi = arg_to_param(sc.sm, id, ai)
-  if si = sc.sum.intra.iface_map.get((idx << 8) | (pi + 1)): _apply_span(sc, id, sc.sm.ctx.cargs[ed + ai].val, sc.sum.intra.spans[si], fi, ln, col, st)
+  if si = sc.sum.intra.iface_map.get((idx << 8) | (pi + 1)) { any_sl = true; _apply_span(sc, id, sc.sm.ctx.cargs[ed + ai].val, sc.sum.intra.spans[si], fi, ln, col, st) }
+ if !any_sl && (st.intra_e.len > 0 || st.intra_i.len > 0) && (idx >= sc.sum.iface_cl.len || sc.sum.iface_cl[idx] == ~0):
+  apply_fnptr(sc, id, ed, eival, fi, ln, col, st)
+  pl = field_place(sc, rv)
+  if pl.ok { use bs = vec.new<uint>(); bases(pl.vid, st, &bs); for b in bs: invalidate_off(st, b, ANY_OFF, 0, pl.elem, true, SourceLoc{fi ln col}) }
 
 pkg apply_fnptr(sc *SCtx, id, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
  if st.intra_e.len == 0 && st.intra_i.len == 0: return
@@ -144,7 +179,7 @@ pkg apply_fnptr(sc *SCtx, id, ed, eival, fi, ln, col uint, st *State) uses alloc
   av = ctx.cargs[ed + ai].val; is_c = sm.is_const_ptr(sm.einfo[av].ty)
   pl = unwrap_addr(ctx, peel_casts(ctx, av)); fp = elem_place(sc, pl)
   root = if fp.ok: fp.vid else: local_root_vid(sm, pl); if root == NO: continue
-  prefix = if fp.ok: fp.off else: 0; psize = if fp.ok: fp.sz else: ty_size(sm, sm.einfo[pl].ty); elem = if fp.ok: fp.elem else: 0
+  prefix = if fp.ok: fp.off else: 0; psize = if fp.ok: fp.sz else: ty_size(sm, _peel_ptr_ty(sm, sm.einfo[pl].ty)); elem = if fp.ok: fp.elem else: 0
   use bs = vec.new<uint>(); bases(root, st, &bs)
   for b in bs:
    hit, mloc = find_inv_overlap(st, b, prefix, psize, elem)

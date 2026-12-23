@@ -262,6 +262,16 @@ impl Checker<'_> {
         self.cell_method_elem(func, "Cell", name).is_some()
     }
 
+    pub(in super::super) fn is_std_clear_method(&self, func: FnId) -> bool {
+        let sig = &self.fns[func.0 as usize];
+        if sig.name != "clear" || !sig.params.is_empty() { return false; }
+        let Some(sid) = sig.recv else { return false };
+        let si = &self.types.structs[sid.0 as usize];
+        if si.module != sig.module { return false; }
+        let base = si.generic_origin.as_ref().map_or(si.name.as_str(), |(_, n, _)| n.as_str());
+        matches!((std_short_name(self.mod_meta(), si.module), base), (Some("vec"), "Vec") | (Some("map"), "Map" | "StrMap" | "U64Map") | (Some("str"), "Buf"))
+    }
+
     pub(in super::super) fn is_sync_cell_method(&self, func: FnId, name: &str) -> bool {
         self.cell_method_elem(func, "SyncCell", name).is_some()
     }

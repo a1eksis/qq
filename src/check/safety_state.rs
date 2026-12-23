@@ -251,7 +251,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
-        if !st.intra.is_empty() && skip.is_some() && skip != Some(owner) { self.intra_invalidate_off(st, owner, usize::MAX, 0, usize::MAX, true, Some(span)); }
+        if !st.intra.is_empty() && skip.is_some() && skip != Some(owner) { self.intra_invalidate_off(st, owner, usize::MAX, 0, usize::MAX, false, Some(span)); }
         self.invalidate_field(sc, st, (owner, None), skip.map(|v| Writer::Local(v, None)), key, span, None, false, None);
     }
 
@@ -425,7 +425,10 @@ impl Checker<'_> {
         }
         if expand_borrows && let Some(mut bs) = st.borrows.get(&v).cloned() {
             if views { bs.retain(|&o| !st.inherited.contains(&(v, o))); }
-            for o in bs { self.invalidate_field(sc, st, (o, None), Some(Writer::Local(v, guard)), key, span, None, false, via); }
+            for o in bs {
+                if !st.intra.is_empty() && o != v { self.intra_invalidate_off(st, o, usize::MAX, 0, usize::MAX, false, Some(span)); }
+                self.invalidate_field(sc, st, (o, None), Some(Writer::Local(v, guard)), key, span, None, false, via);
+            }
         }
         self.invalidate_field(sc, st, (v, index), None, key, span, field, false, None);
     }

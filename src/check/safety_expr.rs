@@ -143,9 +143,10 @@ impl Checker<'_> {
                 } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..))) {
                     self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
                 } else { self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum)) };
-                if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
+                if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 if !projected { self.check_closed_field(arena, id, sc, st); }
-                if !st.intra.is_empty() && dest != Dest::Place { self.intra_check_read(arena, id, sc, st); }
+                let is_skip_scalar = matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && !carries_ref && { let bt = self.expr_ty[base.0 as usize]; bt != NO_TY && self.vec_buf_elem(bt).is_some() };
+                if !st.intra.is_empty() && dest != Dest::Place && !is_skip_scalar && !(projected && { let it = self.expr_ty[id.0 as usize]; it != NO_TY && self.vec_buf_elem(it).is_some() }) { self.intra_check_read(arena, id, sc, st); }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
@@ -169,7 +170,7 @@ impl Checker<'_> {
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let be = self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum));
                 self.check_index_arg(arena, *base, *idx, sum, sc, st);
-                if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
+                if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
@@ -445,7 +446,9 @@ impl Checker<'_> {
             if let Some((rv_e, rvid, can_st, _, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
                 if ae { self.taint_escape_arg(arena, rv_e, span, sum, sc, st); }
                 self.check_temporary_view(arena, args[ai].value, sum, sc);
-                if self.is_cell_method(func, "set") || self.is_cell_method(func, "replace") { self.intra_record_store(arena, rv_e, args[ai].value, false, sum, sc, st); }
+                let is_cell = self.is_cell_method(func, "set") || self.is_cell_method(func, "replace");
+                let ao = !is_cell && sum.fn_stores_arena[func.0 as usize].first().is_some_and(|r| r & (1u64 << (pi + 1).min(63)) != 0);
+                self.intra_record_store(arena, rv_e, args[ai].value, ao, !is_cell, sum, sc, st);
                 let own = sum.stored_owners(func, 0, pi + 1, &arg_owns[ai]);
                 if self.is_wrapper_recv(rv_e) { self.retain_wrapper(arena, rv_e, &own, sum, sc, st); }
                 else {

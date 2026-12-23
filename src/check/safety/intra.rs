@@ -125,7 +125,7 @@ impl Checker<'_> {
 
     pub(super) fn intra_src_owns(&self, ty: TyId, sum: &SafetySummaries) -> bool {
         ty != NO_TY && (sum.is_owning_ty(&self.types, ty) || matches!(self.types.get(ty), Ty::Array { .. })
-            || self.types.struct_id_of(ty).is_some_and(|(s, _)| sum.is_ar[s.0 as usize] || sum.has_ar[s.0 as usize]))
+            || matches!(self.types.get(ty), Ty::Struct(s) if sum.is_ar[s.0 as usize] || sum.has_ar[s.0 as usize]))
     }
 
     pub(super) fn intra_bases(&self, root: VarId, st: &State) -> Vec<VarId> {
@@ -329,10 +329,11 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn intra_record_store(&self, arena: &Arena, dst_place: ExprId, src_val: ExprId, arena_only: bool, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
+    pub(in super::super) fn intra_record_store(&self, arena: &Arena, dst_place: ExprId, src_val: ExprId, arena_only: bool, only_arena_srcs: bool, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
         if let Some(pl) = self.intra_field_place(arena, dst_place, sc) {
             let bases = self.intra_bases(pl.vid, st);
-            let srcs = self.intra_collect_for(arena, src_val, &bases, pl.elem, sum, sc, st);
+            let mut srcs = self.intra_collect_for(arena, src_val, &bases, pl.elem, sum, sc, st);
+            if only_arena_srcs { srcs.retain(|s| s.2); }
             let mut xfer = IntraBorrow::default();
             self.collect_transferred_intra(arena, src_val, if pl.elem == 0 { pl.off } else { 0 }, (pl.elem > 0).then_some(pl.elem), sum, sc, st, &mut xfer, 0);
             self.apply_intra_write(&bases, pl, &srcs, &xfer, arena_only, st);
@@ -350,8 +351,8 @@ impl Checker<'_> {
                 return;
             }
         }
-        if p1.is_some() { self.intra_record_store(arena, recv, other, false, sum, sc, st); }
-        if p2.is_some() { self.intra_record_store(arena, other, recv, false, sum, sc, st); }
+        if p1.is_some() { self.intra_record_store(arena, recv, other, false, false, sum, sc, st); }
+        if p2.is_some() { self.intra_record_store(arena, other, recv, false, false, sum, sc, st); }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,6 +399,11 @@ impl Checker<'_> {
         }
         if arena_mut && let Some(v) = self.local_root_vid(arena, target, sc) {
             for b in self.intra_bases(v, st) { self.intra_invalidate_off(st, b, ANY_OFF, 0, 0, true, Some(span)); }
+            if self.is_ty(target, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }))
+                && let Some(bs) = st.borrows.get(&v).cloned()
+            {
+                for o in bs { if o != v { self.intra_invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, Some(span)); } }
+            }
         }
     }
 

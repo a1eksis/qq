@@ -507,4 +507,135 @@ f1(r const *http.Req) str: r.method()
 f2(w const *Wrap) str: w.r.method()
 f3() uses alloc io { x = Box{b=str.buf_from("hi") tag="ok" n=0}; t = x.tag; x.n = 1; puts(t) }
 """, selfhost_strict=True),
+
+    # Gap 14 (F-016): Arena field self-reference invalidation across direct/method/container stores.
+    Case("arena_field_self_ref_inval_err", "temporal", "check", "err:E130", """import std/mem
+import std/vec
+import std/map
+struct Cache: ar mem.Arena, names vec.Vec<str>, idx map.StrMap, view str
+Cache.add(s str) uses alloc { if d = ar.dup(s): names.push(d) }
+Cache.wipe() uses alloc: ar.reset()
+f_replace() byte uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>() idx=map.str_new() view=""}
+ c.names.push(c.ar.dup("hello") ?? "")
+ c.ar = mem.arena_new(64)
+ c.names[0][0]
+f_reset() byte uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>() idx=map.str_new() view=""}
+ if s = c.ar.dup("hello"): c.names.push(s)
+ c.ar.reset()
+ c.names[0][0]
+f_method() byte uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>() idx=map.str_new() view=""}
+ c.add("hello")
+ c.wipe()
+ c.names[0][0]
+f_map() bool uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>() idx=map.str_new() view=""}
+ if s = c.ar.dup("key"): c.idx.set(s, 1)
+ c.ar.reset()
+ c.idx.has("key")
+f_field_view() byte uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>() idx=map.str_new() view=""}
+ c.view = c.ar.dup("hi") ?? ""
+ c.ar.reset()
+ c.view[0]
+""", min_count=5, selfhost_strict=True),
+
+    Case("arena_field_clear_before_reset_ok", "temporal", "check", "pass", """import std/mem
+import std/vec
+struct Cache: ar mem.Arena, names vec.Vec<str>
+Cache.add(s str) uses alloc { if d = ar.dup(s): names.push(d) }
+Cache.clear_and_reset() uses alloc { names.clear(); ar.reset() }
+main() uses alloc:
+ c = Cache{ar=mem.arena_new(64) names=vec.new<str>()}
+ c.add("hello")
+ c.clear_and_reset()
+ c.add("world")
+ assert(c.names.len == 1 && c.names[0] == "world")
+""", selfhost_strict=True),
+
+    # Gap 15 (F-005): Chained temporary-owner scalar/optional field projections drop root owner cleanly.
+    Case("chained_temp_projection_ok", "temporal", "run", "pass", """import std/str
+mut closed_inner = 0
+mut closed_outer = 0
+struct Inner: a str.Buf, b str.Buf, tag uint, opt_tag ?uint
+Inner.close() uses alloc state { closed_inner++; a.close(); b.close() }
+struct Outer: inner Inner, extra str.Buf, id uint
+Outer.close() uses alloc state { closed_outer++; inner.close(); extra.close() }
+mk_inner() Inner uses alloc: Inner{a=str.buf_from("alpha") b=str.buf_from("beta") tag=42 opt_tag=77}
+mk_outer() Outer uses alloc: Outer{inner=mk_inner() extra=str.buf_from("gamma") id=99}
+main() uses alloc state:
+ assert(mk_outer().inner.tag == 42)
+ assert(mk_outer().inner.opt_tag != none)
+ assert(mk_outer().inner.a.len == 5)
+ assert(mk_outer().inner.b.len == 4)
+ assert(Outer{inner=Inner{a=str.buf_from("x") b=str.buf_from("yy") tag=7 opt_tag=none} extra=str.buf_from("zzz") id=1}.inner.b.len == 2)
+ assert(closed_outer == 5 && closed_inner == 5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    Case("chained_temp_projection_no_warn", "temporal", "check", "pass", """import std/str
+struct Inner: a str.Buf, tag uint
+struct Outer: inner Inner, extra str.Buf
+mk_inner() Inner uses alloc: Inner{a=str.buf_from("alpha") tag=42}
+mk_outer() Outer uses alloc: Outer{inner=mk_inner() extra=str.buf_from("gamma")}
+read() uint uses alloc: mk_outer().inner.tag + mk_outer().inner.a.len
+""", check_flags=("--warn-leaks",), must_not_contain_re=r"\bE131\b", selfhost_strict=True),
+
+    # Gap 16: Indirect-call boundaries (iface dispatch, zero-impl iface, unboxed iface, Fn/OwnedFn closures).
+    Case("indirect_call_intra_inval_err", "temporal", "check", "err:E130", """import std/str
+struct Pair: b str.Buf, view str
+iface Mutator:
+ poke() void uses alloc
+struct RealMut: target *Pair
+RealMut.poke() uses alloc: target.b.push("0123456789abcdef0123456789abcdef")
+iface Zero:
+ read(p const *Pair) byte
+iface ZeroMut:
+ touch() void uses alloc
+struct ZPair: b str.Buf, view str, z ZeroMut
+run_cb(f Fn() void uses alloc) void uses alloc: f()
+struct CbWrap: cb Fn() void uses alloc
+run_wrap(w CbWrap) void uses alloc: w.cb()
+f_iface_ptr() byte uses alloc:
+ p = Pair{b=str.buf_from("hi") view=""}
+ p.view = p.b.as_str()
+ rm = RealMut{target=&p}
+ z Mutator = &rm
+ z.poke()
+ p.view[0]
+f_zero_read(z Zero, p *Pair) byte uses alloc:
+ p.view = p.b.as_str()
+ p.b.push("0123456789abcdef0123456789abcdef")
+ z.read(p)
+f_zero_mut(z ZeroMut) byte uses alloc:
+ p = ZPair{b=str.buf_from("hi") view="" z=z}
+ p.view = p.b.as_str()
+ p.z.touch()
+ p.view[0]
+f_fn_closure() byte uses alloc:
+ p = Pair{b=str.buf_from("hi") view=""}
+ p.view = p.b.as_str()
+ cb = || { p.b.push("0123456789abcdef0123456789abcdef") }
+ run_cb(cb)
+ p.view[0]
+f_wrap_closure() byte uses alloc:
+ p = Pair{b=str.buf_from("hi") view=""}
+ p.view = p.b.as_str()
+ w = CbWrap{cb=|| { p.b.push("0123456789abcdef0123456789abcdef") }}
+ run_wrap(w)
+ p.view[0]
+""", min_count=5, selfhost_strict=True),
+
+    Case("indirect_call_unboxed_iface_err", "temporal", "check", "err:E130", """import std/str
+struct Pair: b str.Buf, view str
+iface Worker:
+ work(p *Pair) void uses alloc
+struct Impl: tag uint
+Impl.work(p *Pair) uses alloc: p.b.push("0123456789abcdef0123456789abcdef")
+f(w Worker, p *Pair) byte uses alloc:
+ p.view = p.b.as_str()
+ w.work(p)
+ p.view[0]
+""", selfhost_strict=True),
 ]

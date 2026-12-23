@@ -350,7 +350,7 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
    func = if has_f: cei.r1 else: NO; idx = if is_if: sm.ifaces[cei.r1].im_s + cei.r2 else: NO
    rv = if (cei.rk == RK_METHOD && cei.r2 == 0) || is_if: ctx.exprs[ea].a else: NO
    if rv != NO:
-    is_cset = has_f && safety_flags.is_cell_method(sm, func, "set")
+    is_cset = has_f && (safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_std_clear_method(sm, func))
     b = unwrap_addr(ctx, peel_casts(ctx, rv)); rsl = _root_slot(sc, b)
     if rsl != NO:
      if is_if { if !_apply_iface(sc, rsl, idx, 0): _set_flag(sc, rsl, 5) }
@@ -362,8 +362,10 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
       if !is_cset && (sb.fl & 4) == 0: push_r(&sb.rs, o, sz)
       if has_f:
        if sum.mut_self[func] != 0 || sum.closes_slot(func, 0) { af = _in_ar_place(sm, &sum.is_ar, rv) || _ty_has_ar(sm, &sum.has_ar, rv); ar = sum.arena_mutates_slot(func, 0) || _in_ar_place(sm, &sum.is_ar, rv); if !af || ar: push_m(sb, o, sz, ar, true) }
-       if safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_cell_method(sm, func, "replace"):
-        for ai..eival { pi = arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; if sum.stores_into(func, 0, pi + 1) && is_escape_expr_ty(sm, av) { use srcs = vec.new<IntraSrc>(); _collect_slot_srcs(sc, av, sl, &srcs, 0); sb2 = &(*sc.cur)[sc.ci_of[sl]]; if sc.branch == 0 { clear_dst(&sb2.es, o, sz) }; for s in srcs { push_e(&sb2.es, IntraSumEdge{o sz s.off s.sz s.ar false}) } } }
+       if safety_flags.is_std_clear_method(sm, func) && sc.branch == 0: push_c(sb, o, sz)
+       is_cell = safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_cell_method(sm, func, "replace")
+       if is_cell || sum.stores.has(func):
+        for ai..eival { pi = arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; if sum.stores_into(func, 0, pi + 1) && is_escape_expr_ty(sm, av) { use srcs = vec.new<IntraSrc>(); _collect_slot_srcs(sc, av, sl, &srcs, 0); sb2 = &(*sc.cur)[sc.ci_of[sl]]; ao = !is_cell && sum.stores_only_arena(func, 0, pi + 1); if is_cell && sc.branch == 0 { clear_dst(&sb2.es, o, sz) }; for s in srcs { if is_cell || s.ar: push_e(&sb2.es, IntraSumEdge{o sz s.off s.sz s.ar || ao false}) } } }
        if safety_flags.is_cell_method(sm, func, "swap") && eival > 0:
         ob = unwrap_addr(ctx, peel_casts(ctx, ctx.cargs[ed].val)); sl2, o2, sz2 = _slot_inline_m(sc, ob, sc.mask)
         if sl2 == sl: push_sw(&(*sc.cur)[sc.ci_of[sl]], o, sz, o2, sz2, sc.branch == 0)
@@ -415,11 +417,11 @@ pkg compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses
   f_bs = sm.fns[fi].body_s; f_bn = sm.fns[fi].body_n; f_rv = sm.fns[fi].recv; f_ps = sm.fns[fi].par_s; f_pn = sm.fns[fi].par_n
   if f_bn == 0 || f_bs == NO: continue
   cs[fi] = cands.len
-  if f_rv != NO && f_rv < sum.is_ar.len && sum.is_ar[f_rv] == 0 && _struct_has_esc(sm, f_rv): cands.push(_Cand{fi 0})
+  if f_rv != NO && f_rv < sum.is_ar.len && (sum.is_ar[f_rv] == 0 || !sm.fns[fi].has_arena_trust) && _struct_has_esc(sm, f_rv): cands.push(_Cand{fi 0})
   pn = if f_pn < 63: f_pn else: 63
   for pi..pn:
    pt = sm.fparams[f_ps + pi].ty; psid = struct_id(sm, pt)
-   if (pt != NO && sm.tys[pt].kind == K_IFACE) || (psid != NO && psid < sum.is_ar.len && sum.is_ar[psid] == 0 && _struct_has_esc(sm, psid)): cands.push(_Cand{fi pi + 1})
+   if (pt != NO && sm.tys[pt].kind == K_IFACE) || (psid != NO && psid < sum.is_ar.len && (sum.is_ar[psid] == 0 || !sm.fns[fi].has_arena_trust) && _struct_has_esc(sm, psid)): cands.push(_Cand{fi pi + 1})
   cn[fi] = cands.len - cs[fi]
  if cands.len == 0: return
  nc = cands.len
@@ -442,12 +444,12 @@ pkg compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses
    fch = false
    for k..n:
     for j..bufs.ret_acc[k].len: push_e(&bufs.cur[k].es, bufs.ret_acc[k][j])
-    ci = s0 + k; b = &bufs.cur[k]; empty = b.es.len == 0 && b.ms.len == 0 && b.rs.len == 0 && b.sws.len == 0 && b.fl == 0
+    ci = s0 + k; b = &bufs.cur[k]; empty = b.es.len == 0 && b.ms.len == 0 && b.rs.len == 0 && b.sws.len == 0 && b.cls.len == 0 && b.fl == 0
     old_sp = csp[ci]
     same = if old_sp == NO: empty else: span_eq(&sum.intra, sum.intra.spans[old_sp], b)
     if !same { csp[ci] = if empty: NO else: put_span(&sum.intra, b); fch = true }
    if fch { ch = true; call_graph.mark_callers(fi, &fc.cg_head, &fc.cg_edges, &todo) }
-  ich = false
+  ich = false; use tmp_fids = vec.new<uint>()
   for imp in sm.iimpls:
    im_s = sm.ifaces[imp.iid].im_s; im_n = sm.ifaces[imp.iid].im_n
    for mi..im_n:
@@ -459,6 +461,20 @@ pkg compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses
      merge_span(&ibuf, &sum.intra, sum.intra.spans[sp_i], false, true)
      same = if oi = sum.intra.iface_map.get(key): span_eq(&sum.intra, sum.intra.spans[oi], &ibuf) else: false
      if !same { nsp = put_span(&sum.intra, &ibuf); sum.intra.iface_map.set(key, nsp); ch = true; ich = true }
+  for iid..sm.ifaces.len:
+   im_s = sm.ifaces[iid].im_s; im_n = sm.ifaces[iid].im_n
+   for sid..sm.structs.len:
+    if sm.iimpl_map.has((iid << 32) | sid): continue
+    if safety_arena.struct_impls_iface(sm, sid, iid, &tmp_fids):
+     for mi..im_n:
+      fid = tmp_fids[mi]; s0 = cs[fid]; n = cn[fid]
+      for k..n:
+       ci = s0 + k; sp_i = csp[ci]; if sp_i == NO: continue
+       key = ((im_s + mi) << 8) | cands[ci].slot; ibuf.clear()
+       if oi = sum.intra.iface_map.get(key): merge_span(&ibuf, &sum.intra, sum.intra.spans[oi], false, true)
+       merge_span(&ibuf, &sum.intra, sum.intra.spans[sp_i], false, true)
+       same = if oi = sum.intra.iface_map.get(key): span_eq(&sum.intra, sum.intra.spans[oi], &ibuf) else: false
+       if !same { nsp = put_span(&sum.intra, &ibuf); sum.intra.iface_map.set(key, nsp); ch = true; ich = true }
   if ich { for fi..nf { if fifc[fi] != 0: todo[fi] = 1 } }
   if !ch || (!sum.intra.has_edges && !ich && it >= 1): break
  sum.intra.fn_slots.grow_zeros(nf); sum.intra.fn_eslots.grow_zeros(nf)

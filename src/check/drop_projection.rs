@@ -458,38 +458,30 @@ impl Checker<'_> {
         });
     }
 
-    pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) -> bool {
+    pub(super) fn plan_projection(&mut self, arena: &Arena, sc: &mut SCtx, sum: &SafetySummaries, read: ExprId, base: ExprId, dest: Dest) -> Option<ExprId> {
+        let mut root = base;
+        let mut chained = false;
+        while let Expr::Field { base: parent, .. } = *arena.get_expr(root).0
+            && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..)))
+            && self.is_ty(parent, |t| matches!(t, Ty::Struct(_))) { root = parent; chained = true; }
         // A fixed length needs no storage after evaluating its by-value receiver.
         if dest != Dest::Place && sc.auto.caller.is_some() && matches!(self.expr_res.get(&read), Some(ExprRes::SliceLen))
             && self.is_ty(base, |t| matches!(t, Ty::Array { .. })) {
-            let mut root = base;
-            while let Expr::Field { base: parent, .. } = *arena.get_expr(root).0
-                && matches!(self.expr_res.get(&root), Some(ExprRes::FieldAccess(..)))
-                && self.is_ty(parent, |t| matches!(t, Ty::Struct(_))) {
-                root = parent;
-            }
-            if sum.is_owning_expr(&self.types, &self.expr_ty, root) {
-                self.length_source(arena, sc, sum, root);
-            }
-            return false;
+            if sum.is_owning_expr(&self.types, &self.expr_ty, root) { self.length_source(arena, sc, sum, root); }
+            return None;
         }
         let index = matches!(arena.get_expr(read).0, Expr::Index { .. });
-        let independent = || if index { self.scalar_storage(base) } else {
-            self.independent_scalar(self.expr_ty[read.0 as usize])
-                && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)))
+        let independent = if index { self.scalar_storage(base) } else {
+            self.independent_scalar(self.expr_ty[read.0 as usize]) && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)))
         };
-        let storage = if index { self.scalar_storage(base) } else {
-            let bt = self.expr_ty[base.0 as usize];
-            bt != NO_TY && self.vec_buf_elem(bt).is_some()
-        };
-        if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, base)
-            && independent() && self.fresh_base(arena, base, storage, sum) {
-            self.drop_temp(arena, sc, base, sc.in_trust, Temp::Pending);
-            return true;
+        let storage = if index { self.scalar_storage(base) } else { let rt = self.expr_ty[root.0 as usize]; rt != NO_TY && self.vec_buf_elem(rt).is_some() };
+        if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, root)
+            && independent && self.fresh_base(arena, root, storage, sum) {
+            self.drop_temp(arena, sc, root, sc.in_trust, Temp::Pending);
+            return Some(root);
         }
-        if self.warn_leaks && !self.drops.implicit.temps.contains_key(&base) {
-            self.warn_projection(arena, sc, sum, base);
-        }
-        false
+        let warn_id = if chained && !index { root } else { base };
+        if self.warn_leaks && !self.drops.implicit.temps.contains_key(&warn_id) { self.warn_projection(arena, sc, sum, warn_id); }
+        None
     }
 }

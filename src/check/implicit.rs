@@ -306,6 +306,7 @@ impl Checker<'_> {
             self.mark_inherited(arena, var, id, sum, sc, st);
         }
         if let Some(root) = view { st.fields.insert((var, root), super::safety::cursor::VIEW); }
+        self.intra_record_local(arena, var, id, sum, sc, st);
         var
     }
 

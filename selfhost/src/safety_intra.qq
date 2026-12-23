@@ -12,17 +12,17 @@ struct IntraSumEdge: dst, dst_sz, src, src_sz uint, arena, invalid bool
 struct IntraSumMut: off, sz uint, arena bool
 struct IntraSumRead: off, sz uint
 struct IntraSumSwap: a, a_sz, b, b_sz uint
-struct IntraSumSpan: es, en, ms, mn, rs, rn, sws, swn uint, mut_all, mut_all_ar, read_all bool
-struct IntraSum: fn_map, iface_map map.U64Map, spans Vec<IntraSumSpan>, edges Vec<IntraSumEdge>, muts Vec<IntraSumMut>, reads Vec<IntraSumRead>, swaps Vec<IntraSumSwap>, fn_slots, fn_eslots Vec<uint>, has_edges bool
+struct IntraSumSpan: es, en, ms, mn, rs, rn, sws, swn, cs, cn uint, mut_all, mut_all_ar, read_all bool
+struct IntraSum: fn_map, iface_map map.U64Map, spans Vec<IntraSumSpan>, edges Vec<IntraSumEdge>, muts Vec<IntraSumMut>, reads Vec<IntraSumRead>, swaps Vec<IntraSumSwap>, clears Vec<IntraSumRead>, fn_slots, fn_eslots Vec<uint>, has_edges bool
 struct IntraSrc: off, sz uint, ar bool
 
 intra_sum_new() IntraSum uses alloc: IntraSum{fn_map=map.u64_new() iface_map=map.u64_new()}
-IntraSum.clear() { fn_map.clear(); iface_map.clear(); spans.clear(); edges.clear(); muts.clear(); reads.clear(); swaps.clear(); fn_slots.clear(); fn_eslots.clear(); has_edges=false }
+IntraSum.clear() { fn_map.clear(); iface_map.clear(); spans.clear(); edges.clear(); muts.clear(); reads.clear(); swaps.clear(); clears.clear(); fn_slots.clear(); fn_eslots.clear(); has_edges=false }
 
 pkg ranges_overlap(a, a_sz, b, b_sz uint) bool: a == ANY_OFF || b == ANY_OFF || (a < b + b_sz && b < a + a_sz)
 pkg ty_size(sm *Sema, ty uint) uint { if ty == NO: return 1; sz = sm.ty_size(ty); if sz == 0: 1 else: sz }
 pkg struct_id(sm *Sema, ty uint) uint { if ty == NO: return NO; t = sm.tys[ty]; if t.kind == K_STRUCT: return t.a; if t.kind == K_PTR && t.a != NO && sm.tys[t.a].kind == K_STRUCT: return sm.tys[t.a].a; NO }
-pkg src_owns(sm *Sema, sum const *safety_sum.SafetySum, ty uint) bool { if ty == NO: return false; if sum.is_owning_ty(sm, ty) || sm.tys[ty].kind == K_ARRAY: return true; sid = struct_id(sm, ty); sid != NO && sid < sum.is_ar.len && (sum.is_ar[sid] != 0 || sum.has_ar[sid] != 0) }
+pkg src_owns(sm *Sema, sum const *safety_sum.SafetySum, ty uint) bool { if ty == NO: return false; if sum.is_owning_ty(sm, ty) || sm.tys[ty].kind == K_ARRAY: return true; sm.tys[ty].kind == K_STRUCT && sm.tys[ty].a < sum.is_ar.len && (sum.is_ar[sm.tys[ty].a] != 0 || sum.has_ar[sm.tys[ty].a] != 0) }
 pkg push_src(out *Vec<IntraSrc>, off, sz uint, ar bool) uses alloc { for i..out.len { if (*out)[i].off == off && (*out)[i].ar == ar { if sz > (*out)[i].sz: (*out)[i].sz = sz; return } }; out.push(IntraSrc{off sz ar}) }
 
 _push_loc(out *Vec<IntraLocal>, l IntraLocal) uses alloc:
@@ -315,12 +315,13 @@ record_assign(sc *SCtx, target, value uint, st *State) uses alloc:
  for b in bs: clear_dst_range(st, b, pl.off, pl.sz, pl.elem)
  _apply_write(&bs, pl, &srcs, &es, &ivs, false, st)
 
-record_store(sc *SCtx, dst_place, src_val uint, arena_only bool, st *State) uses alloc:
+record_store(sc *SCtx, dst_place, src_val uint, arena_only bool, only_ar_srcs bool, st *State) uses alloc:
  pl = field_place(sc, dst_place); if !pl.ok: return
  use bs = vec.new<uint>(); bases(pl.vid, st, &bs)
  use es = vec.new<IntraEdge>(); use ivs = vec.new<IntraInv>(); use srcs = vec.new<IntraSrc>()
  collect_transferred(sc, src_val, if pl.elem == 0: pl.off else: 0, if pl.elem > 0: pl.elem else: NO, st, &es, &ivs, 0)
  _collect_for(sc, src_val, &bs, pl.elem, st, &srcs)
+ if only_ar_srcs { w = 0; for i..srcs.len { if srcs[i].ar { srcs[w] = srcs[i]; w++ } }; srcs.truncate(w) }
  _apply_write(&bs, pl, &srcs, &es, &ivs, arena_only, st)
 
 pkg find_inv_overlap(st const *State, v, off, sz, elem uint) (bool, SourceLoc):
@@ -355,8 +356,8 @@ pkg record_swap(sc *SCtx, recv, arg uint, st *State) uses alloc:
   shared = false
   for r in ba: if _has_u(&bb, r) { swap_fields(st, r, p1.off, p1.sz, p2.off, p2.sz, p1.elem); shared = true }
   if shared: return
- if p1.ok: record_store(sc, recv, other, false, st)
- if p2.ok: record_store(sc, other, recv, false, st)
+ if p1.ok: record_store(sc, recv, other, false, false, st)
+ if p2.ok: record_store(sc, other, recv, false, false, st)
 
 pkg invalidate_off(st *State, v, off, sz, elem uint, arena_mut bool, loc SourceLoc, out_d ?*Vec<uint>=none, out_sz ?*Vec<uint>=none) uses alloc:
  use hd = vec.new<uint>(); use hsz = vec.new<uint>(); use hem = vec.new<uint>()
@@ -389,6 +390,11 @@ invalidate_target(sc *SCtx, target uint, arena_mut bool, st *State, fi, ln, col 
   if v != NO:
    use bs = vec.new<uint>(); bases(v, st, &bs)
    for b in bs: invalidate_off(st, b, ANY_OFF, 0, 0, true, loc)
+   tt = sc.sm.einfo[target].ty
+   if tt != NO && (sc.sm.tys[tt].kind in K_IFACE, K_CLOSURE):
+    use ow = vec.new<uint>()
+    for e in st.borrows: if e.src == v && e.own != v: ow.push(e.own)
+    for o in ow: invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, loc)
 
 pkg emit_field_e130(sc *SCtx, id, b, fi, ln, col uint, loc SourceLoc) uses alloc mem io:
  nm = lname(sc, b)

@@ -142,7 +142,7 @@ try_load_lval_to(g *RGen, eid, ty, rd uint) bool uses alloc mem:
  if !is_scalar(g.sm, ty): return false
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
  if can_simple(g, eid, ty): return try_emit_simple(g, eid, rd)
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(g.sm, ex.a) == NO:
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_temp.field_pending(g.sm, ex.a).1 == NO:
   br, off = emit_field_base(g, eid); sz = g.sm.ty_size(ty)
   if sz == 0: g.a.li(rd, 0) else: g.a.load_sz(rd, br, off, sz, g.sm.is_signed(ty))
   return true
@@ -154,7 +154,7 @@ try_load_lval_to(g *RGen, eid, ty, rd uint) bool uses alloc mem:
 
 is_pure_lval_addr(g *RGen, eid uint) bool:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO:
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_temp.field_pending(sm, ex.a).1 == NO:
   return is_call_free(sm, ex.a) && !has_blk_expr(sm, ex.a)
  if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO:
   bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
@@ -165,7 +165,7 @@ is_pure_lval_addr(g *RGen, eid uint) bool:
 
 is_simple_lval_addr(g *RGen, eid uint) bool:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO:
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_temp.field_pending(sm, ex.a).1 == NO:
   return is_call_free(sm, ex.a) && !has_blk_expr(sm, ex.a)
  if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO:
   return is_call_free(sm, ex.a) && is_call_free(sm, ex.b) && !has_blk_expr(sm, ex.a) && !has_blk_expr(sm, ex.b)
@@ -195,7 +195,7 @@ _no_fp_int(sm *Sema, id, d uint) bool:
  if k == EK_IDENT: return sm.einfo[id].rk != RK_CAPTURE
  if k == EK_UNARY || k == EK_CAST: return _no_fp_int(sm, ex.b, d + 1)
  if k == EK_BINARY: return !((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) && _no_fp_int(sm, ex.b, d + 1) && _no_fp_int(sm, ex.c, d + 1)
- if k == EK_FIELD: return drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, d + 1)
+ if k == EK_FIELD: return drop_temp.field_pending(sm, ex.a).1 == NO && _no_fp_int(sm, ex.a, d + 1)
  if k == EK_INDEX: return !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, d + 1) && _no_fp_int(sm, ex.b, d + 1)
  if k == EK_DEREF: return _no_fp_int(sm, ex.a, d + 1)
  false
@@ -208,7 +208,7 @@ can_fp_tree(g *RGen, eid, tty, depth uint) bool:
  if tk == K_INT || tk == K_BOOL || tk == K_ENUM: return _no_fp_int(sm, eid, 0)
  if tk != K_FLOAT: return false
  if ex.kind == EK_IDENT && (ei.rk in RK_LOCAL,RK_SELF_FIELD): return true
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, 0): return true
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD && drop_temp.field_pending(sm, ex.a).1 == NO && _no_fp_int(sm, ex.a, 0): return true
  if ex.kind == EK_INDEX && !ex.flag && drop_plan.pending_cf(sm, ex.a) == NO && _no_fp_int(sm, ex.a, 0) && _no_fp_int(sm, ex.b, 0): return true
  if ex.kind == EK_UNARY && ex.a == UO_NEG: return can_fp_tree(g, ex.b, et, depth)
  if ex.kind == EK_CAST: return can_fp_tree(g, ex.b, et, depth)

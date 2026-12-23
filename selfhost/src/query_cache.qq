@@ -55,6 +55,9 @@ trim_files(ctx *Ctx,n uint) uses alloc mem:
  for i in n..ctx.files.len: pkg_cache.free_str(ctx.files[i].src)
  ctx.files.truncate(n)
 
+pkg rewind_checked(p *pool.Pool, m pool.PoolMark) uses alloc mem:
+ trust arena { p.rewind(m) }
+
 // Keep only the unchanged prefix. Parsed modules and checker clones append to the same arenas.
 Plan.rewind(ctx *Ctx,n uint,keep_src bool=false) uses alloc mem:
  if !keep_src: trim_files(ctx,n)
@@ -65,8 +68,9 @@ Plan.rewind(ctx *Ctx,n uint,keep_src bool=false) uses alloc mem:
  mods.truncate(n)
  for f in Counts.fields: f.ptr(ctx).truncate(f.get(p.counts))
  diags.clear(); warnings.clear(); fix_index.clear(); errs=0; silent=false; sdk_hint=false
- if n==0: edited.rewind(PoolMark{})
- sp.rewind(p.strings); keys.rewind(p.keys)
+ if n==0: rewind_checked(&edited, PoolMark{})
+ // Prefix entries were truncated above to match the saved checkpoint marks.
+ rewind_checked(&sp, p.strings); rewind_checked(&keys, p.keys)
 
 _overwrite<T>(a *Vec<T>,b const *Vec<T>) uses mem:
  assert(!T.has_close && b.len<=a.len)
@@ -118,7 +122,7 @@ Plan._replace(ctx *Ctx,src str) bool uses alloc mem io:
   for f in Counts.fields: _overwrite(f.ptr(ctx),f.ptr(&root))
  elif !_reshape(ctx,&root,toks,ind,&psc): return false
  // Release the previous edit only after overwriting its last parsed views.
- ctx.edited.rewind(PoolMark{})
+ rewind_checked(&ctx.edited, PoolMark{})
  _append_raw(&ctx.edited.chunks,&root.sp.chunks)
  root.sp.chunks.clear()
  true

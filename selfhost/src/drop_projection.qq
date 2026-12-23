@@ -44,23 +44,25 @@ _returns_owner(sc *SCtx,fid,id uint) bool uses alloc mem:
 
 // Building an aggregate consumes its owning locals. A pointer load
 // can copy a handle even when the borrow summary is empty.
-_fresh_constructor(sc *SCtx, id uint) bool uses alloc mem:
+_fresh_constructor(sc *SCtx, id uint, depth uint = 0) bool uses alloc mem:
+ if depth >= 8: return false
  sm=sc.sm; ex=sm.ctx.exprs[id]; value=sm.einfo[id].ty
  if sm.einfo[id].rk==RK_LOCAL && sc.sum.is_owning_ty(sm,value): return true
  while value!=NO && sm.tys[value].kind==K_ARRAY: value=sm.tys[value].a
  if ex.kind == EK_ARRAY:
   if sm.tys[sm.einfo[id].ty].kind != K_ARRAY: return false
-  for i..ex.b { if !_fresh_constructor(sc,sm.ctx.ids[ex.a+i]): return false }
+  for i..ex.b { if !_fresh_constructor(sc,sm.ctx.ids[ex.a+i],depth+1): return false }
   return true
  if ex.kind == EK_STRUCT:
-  for i..ex.c { if !_fresh_constructor(sc,sm.ctx.lfields[ex.b+i].val): return false }
+  for i..ex.c { if !_fresh_constructor(sc,sm.ctx.lfields[ex.b+i].val,depth+1): return false }
   return true
  if ex.kind == EK_CALL:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
   if _plain(sm,value) || owned.is_closure(sm,value): return true
   if safety_field.scalar_storage(sm,ty) && (_buf_result(sm,ci.r1,ty) || safety_field.fresh_storage(sm,ci.r1,ty)): return true
-  return _returns_owner(sc,ci.r1,safety_util.getter_result(sm,ci.r1))
+  gv = safety_util.getter_result(sm,ci.r1)
+  return gv != NO && (_returns_owner(sc,ci.r1,gv) || (sc.sum.is_owning_ty(sm,value) && _fresh_constructor(sc,gv,depth+1)))
  if ex.kind == EK_NONE: return true
  if ex.kind == EK_STR: return sm.einfo[id].ty == T_STR
  if ex.kind == EK_FSTR:
@@ -329,11 +331,8 @@ plan_deref(sc *SCtx, id uint, sid uint=NO) uses alloc mem:
 plan_part(sc *SCtx, pe uint) uses alloc mem:
  sm = sc.sm; ex = sm.ctx.exprs[pe]
  base = if ex.kind == EK_ADDROF: ex.a else: pe
- if !sc.sum.is_owning_expr(sm, base): return
- if sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 != 0: return
- storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
- if fresh_base(sc, base, storage):
-  note_temp(sc, base, sc.in_trust, false, true)
+ if !sc.sum.is_owning_expr(sm, base) || (sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 != 0): return
+ if fresh_base(sc, base, safety_field.scalar_storage(sm, sm.einfo[base].ty)): note_temp(sc, base, sc.in_trust, false, true)
 
 _projection_tail(sc *SCtx, s,n uint, warn bool) uses alloc mem io:
  if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
@@ -370,18 +369,20 @@ _projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
  elif fresh_base(sc,id,false,true): note_temp(sc,id,sc.in_trust,true)
  else: safety_view.warn_projection(sc,id)
 
-plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
+plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  sm = sc.sm
- if dest != DEST_PLACE && sc.dl.fid != NO && sm.einfo[id].rk == RK_ARRAY_LEN:
-  _projection_source(sc,sm.einfo[id].r2,false)
-  return false
- if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, base):
-  index = sm.ctx.exprs[id].kind == EK_INDEX
-  storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[base].ty) != NO
+ if dest != DEST_PLACE && sc.dl.fid != NO && sm.einfo[id].rk == RK_ARRAY_LEN { _projection_source(sc,sm.einfo[id].r2,false); return NO }
+ index = sm.ctx.exprs[id].kind == EK_INDEX; root = base; ch = false
+ while sm.ctx.exprs[root].kind == EK_FIELD && sm.einfo[root].rk == RK_FIELD:
+  p = sm.ctx.exprs[root].a; if sm.einfo[p].ty == NO || sm.tys[sm.einfo[p].ty].kind != K_STRUCT: break
+  root = p; ch = true
+ if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, root):
+  storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[root].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return true }
- if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_view.warn_projection(sc, base)
- false
+  if copy && fresh_base(sc, root, storage) { note_temp(sc, root, sc.in_trust, false, index); return root }
+ wid = if ch && !index: root else: base
+ if sc.warn_leaks && !sc.dl.pend_seen.has(wid): safety_view.warn_projection(sc, wid)
+ NO
 
 // Receiver identity must survive dispatch, and the result must outlive it independently.
 // A static literal stored into the receiver survives all argument cleanup.

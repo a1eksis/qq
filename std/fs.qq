@@ -12,7 +12,7 @@ PK_DIR = 2 as int
 PK_LINK = 3 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
-struct File: fd int
+struct File: fd int, open bool
 
 struct _DirEnt: off, len uint, kind byte
 /// Directory listing owning its raw buffer and entry spans.
@@ -65,7 +65,7 @@ _open_mode(path str,flags,mode uint) File!open uses io:
  fs_ops.ok_path(path) else open
  fd=open_fd(path,flags,mode)
  fd>=0 else open
- File{=fd}
+ File{=fd open=true}
 /// Opens an existing file for reading.
 open(path str) File!open uses io: _open_mode(path,0,0)?
 /// Opens an existing file for reading and writing without truncating it.
@@ -78,7 +78,7 @@ open_append(path str) File!open uses io: _open_mode(path,3,0o644)?
 create_excl(path str) File!open uses io: _open_mode(path,4,0o600)?
 /// Reads up to `buf.len` bytes into `buf` (`0` indicates EOF).
 File.read_into(buf bytes) uint!read uses io:
- fd>=0 else read
+ open&&fd>=0 else read
  if buf.len==0: return 0
  r=trust { read_fd(fd as uint,buf.ptr,buf.len) }
  r>=0&&(r as uint)<=buf.len else read
@@ -87,22 +87,24 @@ File.read_into(buf bytes) uint!read uses io:
 File.read(buf bytes) uint!read uses io: self.read_into(buf)?
 /// Writes a non-empty prefix of `data`, returning bytes written.
 File.write(data str) uint!write uses io:
- fd>=0 else write
+ open&&fd>=0 else write
  if data.len==0: return 0
  r=trust { write_fd(fd as uint,data.ptr,data.len) }
  r>0&&(r as uint)<=data.len else write
  r as uint
 /// Writes all bytes of `data`, looping on short writes.
-File.write_all(data str)!write uses io: io.write_all_fd(fd,data) else write
+File.write_all(data str)!write uses io:
+ open&&fd>=0 else write
+ io.write_all_fd(fd,data) else write
 /// Returns the file's byte length without changing the current offset.
 File.size() uint!io uses io:
- fd>=0 else io
+ open&&fd>=0 else io
  sz=file_size(fd as uint)
  sz>=0 else io
  sz as uint
 /// Closes the file descriptor if open (safe to call multiple times).
 File.close() uses io:
- if fd>=0 { _=close_fd(fd as uint); fd=-1 }
+ if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
 /// Returns file kind without following symlinks (`PK_*` constants).
 path_kind(path str) int uses io: if !fs_ops.ok_path(path): PK_MISSING else: sys_path_kind(path)
 /// Tests for a regular file without following the final symlink.
@@ -127,7 +129,7 @@ read_into(path str,out *str.Buf)!open|read uses io alloc:
  f=open(path)?
  f._read_to(out,whole=true)?
 File._read_to(out *str.Buf,whole bool)!read uses io alloc:
- fd>=0 else read
+ open&&fd>=0 else read
  // file_size reports the whole file even when a caller has consumed the prefix.
  if whole && out.cap==0:
   sz=file_size(fd as uint)
@@ -380,3 +382,10 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  assert(dups.len()==4&&dups.name(0)=="a"&&dups.kind(0)==PK_DIR&&dups.name(1)=="b"&&dups.kind(1)==PK_OTHER&&dups.name(2)=="dup"&&dups.name(3)=="dup"&&dups.kind(2)+dups.kind(3)==PK_FILE+PK_LINK)
  remove_all(root)?
  assert(!exists(root))
+ // Default-initialized File{} must reject I/O and drop without closing fd 0.
+ df=File{}; assert(!df.open)
+ dr=false; db byte[1]; _=df.read_into(db[..]) !read { dr=true; 0 }; assert(dr)
+ dw=false; _=df.write("x") !write { dw=true; 0 }; assert(dw)
+ dwa=false; df.write_all("x") !write { dwa=true }; assert(dwa)
+ ds=false; _=df.size() !io { ds=true; 0 }; assert(ds)
+ df.close()

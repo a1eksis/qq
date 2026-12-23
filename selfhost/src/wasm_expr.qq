@@ -203,7 +203,7 @@ emit_fval(g *WGen, eid uint, dbl bool) uses alloc mem:
     m = g.tcur; mw = g.wcur
     if wasm_cond.is_pure_cheap(g, ts.a) && wasm_cond.is_pure_cheap(g, es.a) { emit_fval(g, ts.a, dbl); emit_fval(g, es.a, dbl); wasm_cond.emit_cond_i32(g, d.cond, false); wasm_enc.op(&g.b, SELECT); reset_tmp(g, m); g.wcur = mw; return }
     wasm_cond.emit_cond_i32(g, d.cond, false); begin_if(g, if dbl: F64 else: F32); emit_fval(g, ts.a, dbl); reset_tmp(g, m); g.wcur = mw; wasm_enc.op(&g.b, ELSE); emit_fval(g, es.a, dbl); end_blk(g); reset_tmp(g, m); g.wcur = mw; return
- if is_addr(g, eid) && !(ei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ei.r1)) && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && !(k == EK_FIELD && drop_plan.pending_cf(g.sm, ex.a) != NO) && !(k == EK_INDEX && drop_plan.has_temp(g.sm, eid)):
+ if is_addr(g, eid) && !(ei.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ei.r1)) && !(ei.rk == tys.RK_CAPTURE && ei.r2 != 0) && !(k == EK_FIELD && drop_temp.field_pending(g.sm, ex.a).1 != NO) && !(k == EK_INDEX && drop_plan.has_temp(g.sm, eid)):
   off = emit_addr_i32_off(g, eid); mem_op(&g.b, if dbl: _F64_LD else: _F32_LD, 0, off); return
  emit_val(g, eid, NO); unbox_fval(g, dbl)
 
@@ -272,9 +272,10 @@ _emit_val(g *WGen, eid, dst uint) uses alloc mem:
    if ei.r1 != 0 { emit_addr(g, ex.a); if bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g) }
    else: wasm_reg.load_slice_field(g, ex.a, 0)
    return
-  cf = drop_plan.pending_cf(g.sm, ex.a); if cf == NO { _load_lval(g, eid, ei.ty, dst); return }
-  owner = alloc_tmp_ty(g, g.sm.einfo[ex.a].ty)
-  _emit_val(g, ex.a, owner); drop_temp.wasm_field(g, owner, ei, cf, dst); return
+  root, cf, extra = drop_temp.field_pending(g.sm, ex.a)
+  if cf == NO || !drop_temp.is_plain_scalar(g.sm, ei.ty) { _load_lval(g, eid, ei.ty, dst); return }
+  owner = alloc_tmp_ty(g, g.sm.einfo[root].ty)
+  _emit_val(g, root, owner); drop_temp.wasm_field(g, owner, ei, cf, dst, extra); return
  if k == EK_INDEX:
   cb = g.clean.len; if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: wasm_iface.emit_chk_idx(g, ex, ei.ty, dst)
   if g.clean.len > cb { wasm_stmt.emit_cleanups(g, cb); g.clean.len = cb }; return

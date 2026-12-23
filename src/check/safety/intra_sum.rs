@@ -19,11 +19,11 @@ impl Checker<'_> {
             if body.is_empty() { continue; }
             cs[fi] = cands.len();
             let sig = &self.fns[fi];
-            if let Some(rsid) = sig.recv && !sum.is_ar[rsid.0 as usize]
+            if let Some(rsid) = sig.recv && (!sum.is_ar[rsid.0 as usize] || !self.fns[fi].has_arena_trust)
                 && self.types.structs[rsid.0 as usize].fields.iter().any(|f| { seen.clear(); is_escape_ty(&self.types, f.ty, &mut seen) }) { cands.push((*fid, 0)); }
             for (pi, (_, pt, _)) in sig.params.iter().enumerate() {
                 if pi < 63 && (matches!(self.types.get(*pt), Ty::Iface(_)) || self.types.struct_id_of(*pt).is_some_and(|(sid, _)| {
-                    !sum.is_ar[sid.0 as usize] && self.types.structs[sid.0 as usize].fields.iter().any(|f| { seen.clear(); is_escape_ty(&self.types, f.ty, &mut seen) })
+                    (!sum.is_ar[sid.0 as usize] || !self.fns[fi].has_arena_trust) && self.types.structs[sid.0 as usize].fields.iter().any(|f| { seen.clear(); is_escape_ty(&self.types, f.ty, &mut seen) })
                 })) { cands.push((*fid, pi + 1)); }
             }
             cn[fi] = cands.len() - cs[fi];
@@ -66,9 +66,14 @@ impl Checker<'_> {
             let ich = vch && {
                 ifaces.clear();
                 for (iid, _, fns) in &self.vtables {
-                    for (mi, &fid) in fns.iter().enumerate() {
-                        let fi = fid.0 as usize;
-                        for k in 0..cn[fi] { let ci = cs[fi] + k; if !sums[ci].is_empty() { ifaces.entry((*iid, mi, cands[ci].1)).or_default().merge_from(&sums[ci], false, true); } }
+                    self.merge_iface_intra(*iid, fns, &cands, &cs, &cn, &sums, &mut ifaces);
+                }
+                for i in 0..self.types.ifaces.len() {
+                    let iid = IfaceId(i as u32);
+                    for s in 0..self.types.structs.len() {
+                        if !self.vtable_map.contains_key(&(iid, StructId(s as u32))) && let Some(fns) = self.struct_impls_iface(StructId(s as u32), iid) {
+                            self.merge_iface_intra(iid, &fns, &cands, &cs, &cn, &sums, &mut ifaces);
+                        }
                     }
                 }
                 ifaces != iface_snap
@@ -101,7 +106,7 @@ impl Checker<'_> {
         self.root_slot_off(id, pnames, sc).and_then(|(sl, o)| (o == 0).then_some(sl))
     }
 
-    fn slot_inline_field_m(&self, arena: &Arena, mut id: ExprId, pnames: &[&str], mask: u64, sc: &SlotScan<'_>) -> Option<(usize, usize, usize)> {
+    pub(in super::super::safety::intra_sum) fn slot_inline_field_m(&self, arena: &Arena, mut id: ExprId, pnames: &[&str], mask: u64, sc: &SlotScan<'_>) -> Option<(usize, usize, usize)> {
         let (mut off, mut has, mut leaf_ty) = (0usize, false, self.expr_ty[id.0 as usize]);
         loop {
             match self.expr_res.get(&id) {
@@ -139,7 +144,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_slot_srcs(&self, arena: &Arena, id: ExprId, slot: usize, pnames: &[&str], sum: &SafetySummaries, sc: &SlotScan<'_>, out: &mut Vec<(usize, usize, bool)>, d: u32) {
+    pub(in super::super::safety::intra_sum) fn collect_slot_srcs(&self, arena: &Arena, id: ExprId, slot: usize, pnames: &[&str], sum: &SafetySummaries, sc: &SlotScan<'_>, out: &mut Vec<(usize, usize, bool)>, d: u32) {
         if d > 16 { return; }
         let ty = self.expr_ty[id.0 as usize];
         if ty == NO_TY || !is_escape_ty(&self.types, ty, &mut Vec::new()) { return; }
@@ -238,7 +243,7 @@ impl Checker<'_> {
         }
     }
 
-    fn peel_ptr_ty(&self, mut ty: TyId) -> TyId {
+    pub(in super::super::safety::intra_sum) fn peel_ptr_ty(&self, mut ty: TyId) -> TyId {
         while ty != NO_TY { if let Ty::Ptr { inner, .. } = *self.types.get(ty) { ty = inner; } else { break; } }
         ty
     }
@@ -395,7 +400,7 @@ impl Checker<'_> {
                     _ => (None, None, None),
                 };
                 if let Some(rv) = recv_opt {
-                    let is_cset = func_opt.is_some_and(|f| self.is_cell_method(f, "set"));
+                    let is_cset = func_opt.is_some_and(|f| self.is_cell_method(f, "set") || self.is_std_clear_method(f));
                     let b = if let Expr::AddrOf(p) = *arena.get_expr(peel_casts(arena, rv)).0 { p } else { peel_casts(arena, rv) };
                     if let Some(sl) = self.root_slot(b, pnames, sc) {
                         if let Some((iid, mi)) = iface_opt { if !sc.apply_iface(sl, iid, mi, 0) { sc.set_flag(sl, 5); } }
@@ -403,30 +408,7 @@ impl Checker<'_> {
                     } else if let Some((sl, o, sz)) = self.slot_inline_field_m(arena, rv, pnames, sc.mask, sc) {
                         if !is_cset { sc.sum_mut(sl).push_read(o, sz); }
                         if let Some(func) = func_opt {
-                            if sum.mutates_receiver(func) || sum.closes_slot(func, 0) {
-                                let af = self.in_ar_place(arena, &sum.is_ar, rv) || self.ty_has_ar_expr(&sum.has_ar, rv);
-                                let ar = sum.arena_mutates_slot(func, 0) || self.in_ar_place(arena, &sum.is_ar, rv);
-                                if !af || ar { sc.sum_mut(sl).push_mut(o, sz, ar, true); }
-                            }
-                            if self.is_cell_method(func, "set") || self.is_cell_method(func, "replace") {
-                                for (ai, a) in args.iter().enumerate() {
-                                    let pi = self.call_arg_order.get(&id).and_then(|od| od.get(ai).copied()).unwrap_or(ai);
-                                    if sum.stores_into(func, 0, pi + 1) {
-                                        let mut srcs = Vec::new();
-                                        self.collect_slot_srcs(arena, a.value, sl, pnames, sum, sc, &mut srcs, 0);
-                                        let br = sc.branch > 0;
-                                        let s = sc.sum_mut(sl);
-                                        if !br { s.clear_dst(o, sz); }
-                                        for (src, src_sz, arena) in srcs { s.push_edge(IntraSumEdge { dst: o, dst_sz: sz, src, src_sz, arena, invalid: false }); }
-                                    }
-                                }
-                            }
-                            if self.is_cell_method(func, "swap") && let Some(a0) = args.first() {
-                                let ob = if let Expr::AddrOf(p) = *arena.get_expr(peel_casts(arena, a0.value)).0 { p } else { peel_casts(arena, a0.value) };
-                                if let Some((sl2, o2, sz2)) = self.slot_inline_field_m(arena, ob, pnames, sc.mask, sc) && sl2 == sl {
-                                    let br = sc.branch > 0; sc.sum_mut(sl).push_swap(o, sz, o2, sz2, !br);
-                                }
-                            }
+                            self.scan_intra_field_call(arena, id, rv, func, args, sl, o, sz, pnames, sum, sc);
                         }
                     } else {
                         self.scan_intra_expr_m(arena, rv, pnames, sum, sc);

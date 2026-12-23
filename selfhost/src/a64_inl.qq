@@ -240,6 +240,28 @@ pkg loop_callback(g *AGen, fid uint) ?Callback uses mem:
   if a64_leaf.can_inline_fn(sm, fid, target, false, false): return Callback{fid,i,target}
  none
 
+_len_local(sm *Sema, id uint) uint:
+ e = sm.ctx.exprs[id]
+ if e.kind != EK_FIELD || sm.einfo[id].rk != RK_SLICE_LEN || sm.einfo[id].r1 != NO: return NO
+ if sm.ctx.exprs[e.a].kind == EK_IDENT && sm.einfo[e.a].rk == RK_LOCAL: sm.einfo[e.a].r1 else: NO
+
+// For a literal offset with a small end, off > len || len-off < width is just len < end.
+_fixed_range(g *AGen, ex Expr, ei ExprInfo, id uint) bool uses alloc mem:
+ sm = g.sm; cond = sm.ctx.exprs[id]
+ if cond.kind != EK_BINARY || cond.a != BO_LOR: return false
+ a = sm.ctx.exprs[cond.b]; b = sm.ctx.exprs[cond.c]
+ if a.kind != EK_BINARY || a.a != BO_GT || b.kind != EK_BINARY || b.a != BO_LT: return false
+ src = _len_local(sm, a.c); sub = sm.ctx.exprs[b.b]; n = sm.ctx.exprs[b.c]; off = sm.einfo[a.b]
+ if src == NO || sub.kind != EK_BINARY || sub.a != BO_SUB || _len_local(sm, sub.b) != src: return false
+ if off.ty != T_U64 || off.rk != RK_LOCAL || sm.ctx.exprs[a.b].kind != EK_IDENT || !bk_util.is_local(sm, sub.c, off.r1): return false
+ if n.kind != EK_INT || n.ival > 4095 || sm.einfo[b.c].ty != T_U64: return false
+ for i..ex.ival:
+  if sm.arg_slot(ei.ord_s, ei.ord_n, i) != off.r1: continue
+  val = sm.ctx.cargs[ex.d + i].val; o = sm.ctx.exprs[val]
+  if o.kind != EK_INT || sm.einfo[val].ty != T_U64 || o.ival > 4095 - n.ival: return false
+  a64_expr.emit_val(g, a.c, 0); g.a.cmp_imm(0, o.ival + n.ival); return true
+ false
+
 /// Inlines a non-recursive 1–6 statement pure leaf call directly into the caller's frame.
 try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem:
  fid = ci.r1; is_m = ci.rk == RK_METHOD; sm = g.sm
@@ -259,14 +281,28 @@ try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem
  new_self = 0; new_sreg = 0; if is_m: bind_inl_self(g, ex, ci, body_cf, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; bind_inl_args(g, f, ex, ei, body_cf, a64_chk.inl_ro_ok(sm, fid), &b_reg, &b_off)
  sv = inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg); eb = g.scr.len
+ short = NO
  for k..(bn - 1):
   sid = sm.ctx.ids[bs + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
   if st.kind == SK_TRUST && st.b == 1 { sid = sm.ctx.ids[st.a]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid] }
-  if st.kind == SK_IF { d = sm.ctx.ifs[st.a]; b0 = g.brs.len; a64_opt2.emit_br_list(g, d.cond, false); ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]; if d.th_n == 1 && ts.kind == SK_RETURN { a64_expr.emit_coerce(g, ts.a, f.ret, 0); g.scr.push(g.a.reserve()) } else { a64_stmt.emit_block(g, d.th_s, d.th_n) }; a64_opt.patch_br_list_here(g, b0) }
+  if st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]; b0 = g.brs.len
+   ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+   if k == 0 && _fixed_range(g, ex, ei, d.cond):
+    // Share the exit only when the early result fits in one flag-preserving MOVZ.
+    if d.th_n == 1 && ts.kind == SK_RETURN && f.ret == T_U64 && sm.einfo[ts.a].ty == T_U64:
+     v = sm.ctx.exprs[ts.a]
+     if v.kind == EK_INT && v.ival <= 0xffff { g.a.movz(0, v.ival, 0); short = g.a.reserve(); continue }
+    g.brs.push((g.a.reserve() << 10) | (a64_asm.CC_HS << 5))
+   else: a64_opt2.emit_br_list(g, d.cond, false)
+   if d.th_n == 1 && ts.kind == SK_RETURN { a64_expr.emit_coerce(g, ts.a, f.ret, 0); g.scr.push(g.a.reserve()) }
+   else: a64_stmt.emit_block(g, d.th_s, d.th_n)
+   a64_opt.patch_br_list_here(g, b0)
   elif st.kind == SK_INCDEC || (st.kind == SK_ASSIGN && !si.is_new) { a64_stmt.emit_stmt(g, sid) }
   else { emit_inl_loc(g, si.var_id, if st.kind == SK_ASSIGN: st.c else: st.b, si.var_ty, body_cf) }
  if be != NO { a64_expr.emit_coerce(g, be, f.ret, r_dst); if !is_scalar(sm, f.ret) && dst == 0: fp_addr(g, 0, r_dst) }
  else: a64_stmt.emit_if_val(g, be_if, NO, f.ret)
+ if short != NO: g.a.patch_cc_here(short, a64_asm.CC_LO)
  for q in eb..g.scr.len { g.a.patch_b_here(g.scr[q]) }; g.scr.len = eb; inl_pop(g, &sv); true
 
 _is_cold_e(sm *Sema, cur_fn, fid, id, depth uint, nodes *uint, calls *uint) bool:

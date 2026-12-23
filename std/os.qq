@@ -1,5 +1,6 @@
 /// OS process, argument, environment, and monotonic clock helpers.
 
+import std/fs
 import std/str
 import std/vec
 
@@ -39,14 +40,36 @@ cwd() str.Buf!io uses io alloc:
  if s.len==0 { trust { if s.ptr as uint!=0: free(s.ptr as *byte) }; return str.buf_new() }
  trust { str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len} }
 
+/// Returns true when running on Windows (`OS == "Windows_NT"`).
+is_windows() bool uses io: env_or("OS","")=="Windows_NT"
+
+/// Returns the current user's home directory, or `none` if unset or empty.
+home_dir() ?str uses io:
+ if is_windows():
+  if d=env("USERPROFILE"): if d.len>0: return d
+ if d=env("HOME"): if d.len>0: return d
+ none
+
 /// Prefer TMPDIR. On Windows also try TMP, TEMP, then USERPROFILE.
 temp_dir() str uses io:
  if d=getenv("TMPDIR"): if d.len>0: return d
- if env_or("OS","")=="Windows_NT":
+ if is_windows():
   if d=getenv("TMP"): if d.len>0: return d
   if d=getenv("TEMP"): if d.len>0: return d
   if d=getenv("USERPROFILE"): if d.len>0: return d
  "/tmp"
+
+/// Captured subprocess exit code and output streams.
+struct Output:
+ code int
+ stdout str.Buf
+ stderr str.Buf
+
+/// Returns true iff the subprocess exited with status `0`.
+Output.ok() bool: code==0
+
+/// Releases captured output buffers.
+Output.close() uses alloc { stdout.close(); stderr.close() }
 
 /// Spawns a subprocess with explicit arguments (no shell). Returns its exit code or -1.
 exec(argv_s const []str) int uses io alloc: _exec(argv_s,false)
@@ -83,6 +106,55 @@ _launch(argv_s const []str,redirect bool,words []uint) int uses io:
   lens=&words[n]
   if redirect: _run_proc_stderr(ptrs,lens,n) else: run_proc(ptrs,lens,n)
 
+// Reject cmd.exe metacharacters, expansion tokens, and trailing backslashes that escape quotes.
+_win_arg_safe(s str) bool:
+ if s.len>0&&s[s.len-1]=='\\': return false
+ for c in s:
+  if c in 0,'\r','\n','"','%','&','|','<','>','^','!','(',')',';',',','=': return false
+ true
+
+_capture_win(argv_s const []str,out_p,err_p str) int!exec uses io alloc:
+ if !_win_arg_safe(out_p)||!_win_arg_safe(err_p): fail exec
+ for a in argv_s: if !_win_arg_safe(a): fail exec
+ use av=vec.with_cap<str>(argv_s.len+10)
+ av.push("cmd.exe"); av.push("/D"); av.push("/V:OFF"); av.push("/C")
+ av.push("if"); av.push("1==1")
+ for a in argv_s: av.push(a)
+ av.push(">"); av.push(out_p); av.push("2>"); av.push(err_p)
+ rc=exec(av.as_slice())
+ if rc<0: fail exec
+ rc
+
+/// Runs `argv_s` with explicit arguments (no shell expansion) and captures `stdout`, `stderr`, and exit code.
+/// The program name cannot start with `-`. Fails `exec` on invalid arguments or spawn failure, `limit` if either stream exceeds `max_bytes`, or `io` on capture setup failure.
+/// On Windows, arguments containing cmd.exe metacharacters or trailing backslashes fail with `exec`.
+capture(argv_s const []str,max_bytes uint=16*1024*1024) Output!io|exec|limit uses io alloc:
+ n=argv_s.len
+ if n==0||argv_s[0].len==0||argv_s[0][0]=='-'||n>0x7fff_ffff_ffff_ffff/(2*uint.size)-10: fail exec
+ for s in argv_s: if _has_nul(s): fail exec
+ of,out_p=fs.temp_file_new("qq_cap_o_")?
+ of.close(); defer _=fs.remove(out_p.as_str())
+ ef,err_p=fs.temp_file_new("qq_cap_e_")?
+ ef.close(); defer _=fs.remove(err_p.as_str())
+ rc=if is_windows(): _capture_win(argv_s,out_p.as_str(),err_p.as_str())? else:
+  use av=vec.with_cap<str>(n+6)
+  av.push("/bin/sh"); av.push("-c")
+  av.push("o=$1; e=$2; shift 2; exec >\"$o\" 2>\"$e\"; exec \"$@\"")
+  av.push("qq-cap"); av.push(out_p.as_str()); av.push(err_p.as_str())
+  for a in argv_s: av.push(a)
+  r=exec(av.as_slice())
+  if r<0: fail exec
+  r
+ out=fs.read_limit(out_p.as_str(),max_bytes) !limit { fail limit } !_ { fail io }
+ err=fs.read_limit(err_p.as_str(),max_bytes) !limit { fail limit } !_ { fail io }
+ Output{code=rc stdout=out stderr=err}
+
+/// Runs `argv_s`, requires exit status `0` (else fails `exec`), and returns captured `stdout`.
+exec_output(argv_s const []str,max_bytes uint=16*1024*1024) str.Buf!io|exec|limit uses io alloc:
+ res=capture(argv_s,max_bytes)?
+ res.code==0 else exec
+ res.stdout.take()
+
 test "thread marker adds no storage or alignment":
  assert(ThreadBound.size==0&&ThreadBound.align==1)
 
@@ -109,3 +181,41 @@ test "os clock, args, env NUL guard, and exec NUL guard":
  assert(arg_at(av.len)==none&&arg_at(0xffff_ffff_ffff_ffff)==none)
  for i in [0x1_0000_0000,0x1_0000_0001,0xffff_ffff_ffff_ffff]:
   assert(argv(i)==""&&arg_at(i)==none)
+
+test "os home_dir, capture, and exec_output":
+ if h=home_dir(): assert(h.len>0)
+ assert(_win_arg_safe("hello world")&&_win_arg_safe("C:\\Temp\\f.txt")&&_win_arg_safe(""))
+ for bad in ["%PATH%","a&b","a|b","a\"b","a\\","a\nb","a=b"]: assert(!_win_arg_safe(bad))
+ a0=[""]
+ c_emp=false; _=capture(a0[..0]) !exec { c_emp=true; Output{} } !_ { assert(false); Output{} }; assert(c_emp)
+ c_z0=false; _=capture(a0) !exec { c_z0=true; Output{} } !_ { assert(false); Output{} }; assert(c_z0)
+ c_nul=false; _=capture(["echo","x\x00y"]) !exec { c_nul=true; Output{} } !_ { assert(false); Output{} }; assert(c_nul)
+ e_nul=false; _=exec_output(["echo\x00bad"]) !exec { e_nul=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(e_nul)
+ if is_windows():
+  wres=capture(["cmd.exe","/c","echo","hello"])?
+  assert(wres.ok()&&str.contains(wres.stdout.as_str(),"hello"))
+  wout=exec_output(["cmd.exe","/c","echo","world"])?
+  assert(str.contains(wout.as_str(),"world"))
+  wbad=false; _=capture(["cmd.exe","/c","echo","%PATH%"]) !exec { wbad=true; Output{} } !_ { assert(false); Output{} }; assert(wbad)
+ else:
+  res=capture(["/bin/sh","-c","printf out_data; printf err_data >&2; exit 7"])?
+  assert(res.code==7&&!res.ok()&&res.stdout.as_str()=="out_data"&&res.stderr.as_str()=="err_data")
+  res.close()
+  // Explicit argv must preserve empty strings and shell metacharacters literally.
+  meta=exec_output(["printf","%s|%s|%s","a","","$(id) ' \" $HOME"])?
+  assert(meta.as_str()=="a||$(id) ' \" $HOME")
+  // Binary stdout with embedded NUL survives untouched.
+  bin=exec_output(["/bin/sh","-c","printf 'a\\0b'"])?
+  assert(bin.len==3&&bin[0]=='a'&&bin[1]==0&&bin[2]=='b')
+  // Leading dash in argv[0] is rejected cleanly before invoking the shell wrapper.
+  c_dash=false; _=capture(["-c"]) !exec { c_dash=true; Output{} } !_ { assert(false); Output{} }; assert(c_dash)
+  // Missing executable exits 127 without polluting parent stderr.
+  miss=capture(["/nonexistent_qq_cmd_xyz"])?
+  assert(!miss.ok()&&miss.code==127&&miss.stdout.len==0)
+  // Non-zero exit fails exec_output with `exec`.
+  nz=false; _=exec_output(["/bin/sh","-c","printf nope; exit 3"]) !exec { nz=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(nz)
+  // max_bytes bounds both stdout and stderr cleanly.
+  ok4=capture(["/bin/sh","-c","printf 1234; printf abcd >&2"],4)?
+  assert(ok4.ok()&&ok4.stdout.as_str()=="1234"&&ok4.stderr.as_str()=="abcd")
+  lim_o=false; _=capture(["/bin/sh","-c","printf 12345"],4) !limit { lim_o=true; Output{} } !_ { assert(false); Output{} }; assert(lim_o)
+  lim_e=false; _=capture(["/bin/sh","-c","printf ok; printf 12345 >&2"],4) !limit { lim_e=true; Output{} } !_ { assert(false); Output{} }; assert(lim_e)

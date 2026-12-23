@@ -85,7 +85,7 @@ pkg copy_file_impl(src,dst str,exec_bit bool,mode uint,replace_link bool)!io use
  if sys_path_kind(src)!=fs.PK_FILE||!_can_replace(dst,replace_link): fail io
  if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
  // The allocation-free copy API uses OS only to choose the staging prefix.
- dir=paths.sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
+ dir=paths.sibling_prefix(dst,os.is_windows())
  if dir.len>4033||dir.len==dst.len: fail io
  sf=fs.open(src) !open: fail io
  tbuf byte[4096]
@@ -142,6 +142,70 @@ pkg temp_file_path_impl(prefix str) str.Buf!io uses io alloc:
  push_join(&b,os.temp_dir(),prefix)
  _push_rand_hex(&b,8)?
  b
+
+pkg temp_file_new_impl(prefix str) (fs.File,str.Buf)!io uses io alloc:
+ _valid_prefix(prefix) else io
+ base=os.temp_dir()
+ b=str.buf_new()
+ for _..16:
+  b.clear(); push_join(&b,base,prefix)
+  _push_rand_hex(&b,8)?
+  fp=b.as_str()
+  f=fs.create_excl(fp) !open { if sys_path_kind(fp)==fs.PK_MISSING { fail io }; continue }
+  return (f,b)
+ fail io
+
+_trim_sep(p str,win bool) str:
+ e=p.len
+ while e>1&&(p[e-1]=='/'||(win&&p[e-1]=='\\')):
+  if win&&e==3&&p[1]==':': break
+  if win&&e==2&&p[0]=='\\'&&p[1]=='\\': break
+  e--
+ p[..e]
+
+_is_same_or_inside(base,cand str) bool:
+ if cand==base: return true
+ if cand.len<=base.len||!str.starts_with(cand,base): return false
+ last=base[base.len-1]
+ last=='/'||last=='\\'||cand[base.len]=='/'||cand[base.len]=='\\'
+
+_nearest_real_path(dst str,win bool) str.Buf!io uses io alloc:
+ cur=_trim_sep(dst,win)
+ for _..128:
+  if sys_path_kind(cur)!=fs.PK_MISSING: return fs.real_path(cur)?
+  pfx=paths.sibling_prefix(cur,win)
+  if pfx.len==0: return os.cwd()?
+  nxt=_trim_sep(pfx,win)
+  if nxt.len>=cur.len: fail io
+  cur=nxt
+ fail io
+
+_copy_dir_d(src,dst str,depth uint)!io uses io alloc:
+ if depth>128: fail io
+ mkdir_all_d(dst,0)?
+ d=fs.list_dir(src)?
+ d.sort_names()
+ for nm, kind in d.iter():
+  sb=str.buf_with_cap(if src.len>65536||nm.len>65536: 256 else: src.len+1+nm.len)
+  push_join(&sb,src,nm)
+  db=str.buf_with_cap(if dst.len>65536||nm.len>65536: 256 else: dst.len+1+nm.len)
+  push_join(&db,dst,nm)
+  k=if kind!=fs.PK_OTHER: kind else: sys_path_kind(sb.as_str())
+  if k==fs.PK_DIR: _copy_dir_d(sb.as_str(),db.as_str(),depth+1)?
+  elif k==fs.PK_FILE: copy_file_impl(sb.as_str(),db.as_str(),false,0o644,false)?
+  else: fail io
+
+pkg copy_dir_impl(src,dst str)!io uses io alloc:
+ if !ok_path(src)||!ok_path(dst): fail io
+ win=_windows_path(src)?||_windows_path(dst)?
+ s=_trim_sep(src,win); d=_trim_sep(dst,win)
+ if !fs.is_dir(s): fail io
+ dk=sys_path_kind(d)
+ if dk!=fs.PK_MISSING&&dk!=fs.PK_DIR: fail io
+ src_rp=fs.real_path(s)?
+ anc_rp=_nearest_real_path(d,win)?
+ if _is_same_or_inside(src_rp.as_str(),anc_rp.as_str()): fail io
+ _copy_dir_d(s,d,0)?
 
 pkg temp_dir_new_impl(prefix str) str.Buf!io uses io alloc:
  _valid_prefix(prefix) else io

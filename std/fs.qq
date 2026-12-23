@@ -85,6 +85,14 @@ File.read_into(buf bytes) uint!read uses io:
  r as uint
 /// Compatibility alias for `read_into`.
 File.read(buf bytes) uint!read uses io: self.read_into(buf)?
+/// Reads exactly `buf.len` bytes into `buf`, looping on short reads. Fails `eof` if fewer remain.
+File.read_exact(buf bytes)!read|eof uses io:
+ open&&fd>=0 else read
+ off=0
+ while off<buf.len:
+  n=self.read_into(buf[off..])?
+  if n==0: fail eof
+  off+=n
 /// Writes a non-empty prefix of `data`, returning bytes written.
 File.write(data str) uint!write uses io:
  open&&fd>=0 else write
@@ -155,6 +163,27 @@ File._read_buf(whole bool) str.Buf!read uses io alloc:
  b
 /// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
 File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
+File._read_limit(max_bytes,hint uint) str.Buf!read|limit uses io alloc:
+ open&&fd>=0 else read
+ b=if hint>0: str.buf_with_cap(hint) else: str.buf_new()
+ tmp byte[4096]
+ while true:
+  rem=max_bytes-b.len
+  want=if rem<tmp.len-1: rem+1 else: tmp.len
+  n=self.read_into(tmp[..want])?
+  if n==0: return b
+  if n>rem: fail limit
+  b.push(tmp[..n] as str)
+ b
+/// Reads remaining bytes into an owned buffer up to `max_bytes`, failing `limit` if more remain.
+File.read_limit(max_bytes uint) str.Buf!read|limit uses io alloc: _read_limit(max_bytes,0)?
+/// Reads up to `max_bytes` bytes from `path` into an owned buffer, failing `limit` if larger.
+read_limit(path str,max_bytes uint) str.Buf!open|read|limit uses io alloc:
+ f=open(path)?
+ sz=file_size(f.fd as uint)
+ if sz>=0&&(sz as uint)>max_bytes: fail limit
+ hint=if sz>0: (if (sz as uint)<67_108_864: sz as uint else: 67_108_864) else: 0
+ f._read_limit(max_bytes,hint)?
 _listing(_raw str.Buf) DirList uses alloc:
  if _raw.len==0: return DirList{}
  s=_raw.as_str(); _entries=vec.new<_DirEnt>(); i=0
@@ -223,8 +252,12 @@ write_atomic(path,data str)!open|write|io uses io alloc: fs_ops.write_atomic_imp
 write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,mode,exec_bit,replace_link)?
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
 temp_file_path(prefix str) str.Buf!io uses io alloc: fs_ops.temp_file_path_impl(prefix)?
+/// Atomically creates a private temporary file (`O_EXCL`, mode `0600`) under `os.temp_dir()`, returning its writable handle and path.
+temp_file_new(prefix str) (File,str.Buf)!io uses io alloc: fs_ops.temp_file_new_impl(prefix)?
 /// Creates and returns a fresh directory under `os.temp_dir()` (`<prefix><16hex>`).
 temp_dir_new(prefix str) str.Buf!io uses io alloc: fs_ops.temp_dir_new_impl(prefix)?
+/// Recursively copies a directory tree (depth capped at 128), refusing symlinks and self-containment.
+copy_dir(src,dst str)!io uses io alloc: fs_ops.copy_dir_impl(src,dst)?
 // The full and relative paths borrow the scratch buffer during visit.
 pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc: fs_ops.walk_each_impl(root,limit,visit)?
 /// Owns joined paths in one buffer, in lexicographic pre-order without following symlinks (depth capped at 128).
@@ -389,3 +422,53 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  dwa=false; df.write_all("x") !write { dwa=true }; assert(dwa)
  ds=false; _=df.size() !io { ds=true; 0 }; assert(ds)
  df.close()
+
+test "fs read_exact, read_limit, temp_file_new, and copy_dir":
+ td=temp_dir_new("qq_fs_sys_")?
+ defer _=remove_all(td.as_str())
+ root=td.as_str()
+ // temp_file_new atomic creation, write/read round-trip, and prefix validation.
+ tf,tp=temp_file_new("qq_tfn_")?
+ defer _=remove(tp.as_str())
+ assert(is_file(tp.as_str())&&str.contains(tp.as_str(),"qq_tfn_"))
+ tf.write_all("0123456789")?; tf.close()
+ assert(read_all(tp.as_str())?.as_str()=="0123456789")
+ bad_tf=false; _bf,_bp=temp_file_new("a/b") !io { bad_tf=true; (File{fd=-1},str.buf_new()) }; assert(bad_tf)
+ // File.read_exact exact fit, zero-byte read, premature EOF, and closed handle.
+ if true:
+  rf=open(tp.as_str())?
+  hdr byte[4]; rf.read_exact(hdr[..])?; assert((hdr[..] as str)=="0123")
+  rf.read_exact(hdr[..0])?
+  rest byte[6]; rf.read_exact(rest[..])?; assert((rest[..] as str)=="456789")
+  eof_hit=false; one byte[1]; rf.read_exact(one[..]) !eof { eof_hit=true } !_ { assert(false) }; assert(eof_hit)
+ df=File{}; bad_re=false; b0 byte[1]; df.read_exact(b0[..0]) !read { bad_re=true } !_ { assert(false) }; assert(bad_re)
+ // read_limit and File.read_limit across empty, exact, over-limit, and >4 KiB files.
+ ep=f"{root}/empty"; write_all(ep.as_str(),"")?
+ rl0=read_limit(ep.as_str(),0)?; assert(rl0.len==0)
+ lim0=false; _=read_limit(tp.as_str(),0) !limit { lim0=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim0)
+ assert(read_limit(tp.as_str(),10)?.as_str()=="0123456789")
+ lim9=false; _=read_limit(tp.as_str(),9) !limit { lim9=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim9)
+ big_p=f"{root}/big"; big=str.repeat("abcd",1100); write_all(big_p.as_str(),big.as_str())?
+ assert(read_limit(big_p.as_str(),4400)?.as_str()==big.as_str())
+ lim_big=false; _=read_limit(big_p.as_str(),4399) !limit { lim_big=true; str.buf_new() } !_ { assert(false); str.buf_new() }; assert(lim_big)
+ if true:
+  pf=open(tp.as_str())?
+  p2 byte[2]; pf.read_exact(p2[..])?
+  assert(pf.read_limit(8)?.as_str()=="23456789")
+ // copy_dir nested tree, self/descendant rejection, and non-dir rejection.
+ src=f"{root}/src"; sub=f"{root}/src/nested"
+ mkdir_all(sub.as_str())?
+ write_all(f"{root}/src/a.txt".as_str(),"alpha")?
+ write_all(f"{root}/src/nested/b.txt".as_str(),"beta")?
+ dst=f"{root}/dst"
+ copy_dir(src.as_str(),dst.as_str())?
+ assert(read_all(f"{root}/dst/a.txt".as_str())?.as_str()=="alpha")
+ assert(read_all(f"{root}/dst/nested/b.txt".as_str())?.as_str()=="beta")
+ self_err=false; copy_dir(src.as_str(),src.as_str()) !io { self_err=true }; assert(self_err)
+ child_dst=f"{root}/src/nested/inside"
+ desc_err=false; copy_dir(src.as_str(),child_dst.as_str()) !io { desc_err=true }
+ assert(desc_err&&!exists(child_dst.as_str()))
+ fdst=f"{root}/file_dst"; write_all(fdst.as_str(),"x")?
+ f_err=false; copy_dir(src.as_str(),fdst.as_str()) !io { f_err=true }; assert(f_err)
+ out_p=f"{root}/out"
+ s_err=false; copy_dir(fdst.as_str(),out_p.as_str()) !io { s_err=true }; assert(s_err)

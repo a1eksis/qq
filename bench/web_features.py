@@ -84,7 +84,8 @@ EXPORTS = ["kind", "x", "y", "pointer_count", "click_count", "body_kind", "motio
 def check_pruning(qq: Path, root: Path, env: dict) -> None:
     hosts = {
         "gpu": ("_ = web.gpu_ready(web.El{})", "SDF_WGSL"),
-        "gl": ("px byte[4]; _ = web.gl_blit_rgba(web.El{}, px[..], 1, 1)", "web_gl_blit_rgba("),
+        "gl": ("data byte[4]; px const []byte = data[..]; "
+               "if !web.gl_blit_rgba(web.El{}, px, 1, 1): web.blit_rgba(web.Ctx2d{}, px, 1, 1)", "web_gl_blit_rgba("),
         "rect": ("px byte[4]; _ = web.gl_blit_rgba_rect(web.El{}, px[..], 1, 1, 0, 0, 1, 1)", "web_gl_blit_rgba_rect:"),
         "init": ("_ = web.gl_init(web.El{})", "web_gl_init("),
         "release_gl": ("web.gl_release(web.El{})", "web_gl_release("),

@@ -86,6 +86,20 @@ _mk_csel(ka, ra, kb, rb, rd, cc uint) uint:
  if ka == 4 && kb == 1 { return 0xda800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 1 && kb == 4 { return 0xda800000 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd }
  0
 
+// The selects keep NZCV and execute in order, even when a later move reads an earlier result.
+_select_tail(wp *word, tp *uint, start, stop, cc uint) bool:
+ if stop <= start || stop - start > 2: return false
+ picks word[2]
+ trust:
+  for p in start..stop:
+   if (tp[p >> 6] & (1 << (p & 63))) != 0: return false
+   k, rd, r = _cval(wp[p] as uint)
+   sel = _mk_csel(k, r, 1, rd, rd, cc)
+   if sel == 0: return false
+   picks[p - start] = sel as word
+  for p in start..stop: wp[p] = picks[p - start]
+ true
+
 _try_madd(wp *word, tp *uint, tot, moff, i, j, rd, rn, rm uint, ret_x1 bool) bool:
  w2 = trust { wp[j] as uint }; if (w2 & 0xbfe0fc00) != 0x8b000000: return false
  rd2 = w2 & 31; rn2 = (w2 >> 5) & 31; rm2 = (w2 >> 16) & 31; is_sub = (w2 & 0x40000000) != 0
@@ -129,16 +143,16 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
           wp[i] = (if is_tb: (inv & 0xfff8001f) | (((nd as uint) & 0x3fff) << 5) else: (inv & 0xff00001f) | (((nd as uint) & 0x7ffff) << 5)) as word
           wp[j] = 0; tp[nt >> 6] |= 1 << (nt & 63); if moff != 0: tp[moff + (nt >> 6)] |= 1 << (nt & 63)
           res |= if nj < tot && (((wp[nj] as uint) & 0xffe0fc1f) == 0xeb00001f || ((wp[nj] as uint) & 0xff80001f) == 0xf100001f): 13 else: 5; i = j + 1; continue
-      // 2b2. `b.cc` 1-insn triangle (`if !cc: rd = op`) and diamond (`if !cc: a else: b`) -> csel/csneg/csinc/csinv
+      // 2b2. `b.cc` short triangle (`if !cc: rd = op`) and diamond (`if !cc: a else: b`) -> csel/csneg/csinc/csinv
       if is_bc && j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
        ka, rda, ra = _cval(wp[j] as uint)
        if ka != 0:
         cc = w1 & 15
         if cc < 14:
          j2 = j + 1; while j2 < tot && wp[j2] == 0 { j2++ }
-         if tu == j2:
-          cs = _mk_csel(ka, ra, 1, rda, rda, cc)
-          if cs != 0 { wp[i] = cs as word; wp[j] = 0; res |= 5; i = j + 1; continue }
+         cs = _mk_csel(ka, ra, 1, rda, rda, cc)
+         if cs != 0 && (tu == j2 || (!has_jtab && tu < tot && _select_tail(wp, tp, j2, tu, cc))):
+          wp[i] = cs as word; wp[j] = 0; res |= 5; i = j + 1; continue
          elif !has_jtab && j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (((wp[j2] as uint) & 0xfc000000) == 0x14000000 || wp[j2] == 0xd65f03c0):
           j3 = j2 + 1; while j3 < tot && wp[j3] == 0 { j3++ }
           if tu == j3 && j3 < tot && (if moff != 0: (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 else { peep_mark_multi(wp, tp, tot, nw); moff = nw * 4; (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 }):

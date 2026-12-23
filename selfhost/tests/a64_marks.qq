@@ -1,6 +1,6 @@
 import ast; import tys; import a64_gen
 import a64_opt16; import a64_asm
-import a64_for
+import a64_for; import a64_opt7
 
 max_branch(op word, live uint) uses alloc mem:
  use code=vec.zeros<word>(live+1)
@@ -73,3 +73,14 @@ _slots(sm *tys.Sema) uses alloc mem:
  g.tcur=(1<<28)-24
  _=a64_gen.alloc_tmp(&g,16)
  assert(g.has_err)
+
+test "A64 keeps dependent conditional updates ordered and refuses an interior entry":
+ // b.ge skips neg x1,x1, mov x2,x1 and add x3,x2,#1. The join returns x1+x3.
+ code word[6]=[0x5400008a,0xcb0103e1,0xaa0103e2,0x91000443,0x8b030020,0xd65f03c0]
+ targets uint[6]
+ targets[0]=24
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0x5400008a&&code[2]==0xaa0103e2)
+ targets[0]=16
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0xda81a421&&code[1]==0&&code[2]==0x9a81a042&&code[3]==0x9a82a463)

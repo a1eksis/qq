@@ -28,7 +28,7 @@ processed(rendered audio.Buffer) uses io state:
  ctx = audio.offline(1, FRAMES, 32000.0)
  assert(ctx.add_module("mix.js", mix_ready))
 
-// Change gain at frame 2048 and finish partway through a render quantum.
+// Schedule the k-rate gain change at frame 2048 and finish inside a quantum.
 const FRAMES = 4109
 left_at(i uint) f32: (i%37) as f32 / 64.0
 right_at(i uint) f32: (i%23) as f32 / 32.0
@@ -50,12 +50,19 @@ mix_ready(ok bool) uses io state:
 mixed(buf audio.Buffer) uses io state:
  out f32[FRAMES]
  assert(buf.length() == FRAMES && buf.copy_from_channel(out[..]))
+ quantum = ctx.render_quantum_size()
+ change = if quantum == 4096: 4096 else: 2048
  for i..out.len:
-  gain f32 = if i < 2048: 0.75 else: 0.25
+  gain f32 = if i < change: 0.75 else: 0.25
   delta = out[i] - (left_at(i)*gain + right_at(i)*(1.0-gain))
   // Readback can be perturbed. Keep every sample within half a 1/256 step.
   assert(-1.0/512.0 < delta < 1.0/512.0)
  ctx.release()
+ if quantum == 128:
+  ctx = audio.offline(1, FRAMES, 32000.0, 4096)
+  if ctx.valid():
+   assert(ctx.render_quantum_size() == 4096 && ctx.add_module("mix.js", mix_ready))
+   return
  status = 1
 
 complete(buf audio.Buffer) uses io state:

@@ -10,7 +10,7 @@ for (const name of [...files]) for (const sub of ['graphics','sound','wave']) fi
 const server = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
   if (name === 'sound/mix.js') {
-    // Compile once at module load. Only a quantum size change needs new views.
+    // Compile once. Allocate per processor, before the first quantum.
     const bytes = fs.readFileSync(path.join(directory, 'mix.wasm'));
     res.setHeader('Content-Type', 'text/javascript');
     res.end(`const code = new WebAssembly.Module(new Uint8Array([${bytes.join(',')}]));
@@ -19,18 +19,21 @@ const server = http.createServer((req, res) => {
         constructor(){
           super();
           this.api = new WebAssembly.Instance(code, {env:{trap(n){throw Error('trap '+n)}}}).exports;
+          this.prepare(globalThis.renderQuantumSize || 128);
+        }
+        prepare(n){
+          const start = this.api.prepare(n) >>> 0;
+          const buffer = this.api.memory.buffer;
+          this.left = new Float32Array(buffer, start, n);
+          this.right = new Float32Array(buffer, start + 4*n, n);
         }
         process(inputs, outputs, params){
           const src = inputs[0], out = outputs[0][0], n = out.length;
           if (src.length !== 2) return true;
-          if (this.left?.length !== n) {
-            const view = i => new Float32Array(this.api.memory.buffer, this.api.channel(i,n), n);
-            this.left = view(0);
-            this.right = view(1);
-          }
+          if (n !== this.left.length) this.prepare(n);
           this.left.set(src[0]);
           this.right.set(src[1]);
-          this.api.mix(n, params.gain[0]);
+          this.api.mix(params.gain[0]);
           out.set(this.left);
           return true;
         }

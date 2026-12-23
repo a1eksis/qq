@@ -155,6 +155,28 @@ main() uses io:
         assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
+def check_mixer(wasm: Path) -> None:
+    subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const code = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+const {exports: api} = new WebAssembly.Instance(code, {env:{trap(n){throw Error('trap '+n)}}});
+for (const n of [128, 4097, 288000, 117]) {
+  const start = api.prepare(n) >>> 0;
+  const data = new Float32Array(api.memory.buffer, start, 2*n);
+  for (let i=0; i<n; i++) {
+    data[i] = i%37;
+    data[n+i] = i%23;
+  }
+  api.mix(0.75);
+  assert.equal(api.memory.buffer, data.buffer);
+  for (let i=0; i<n; i++) {
+    assert.equal(data[i], (i%37)*0.75 + (i%23)*0.25);
+    assert.equal(data[n+i], i%23);
+  }
+}
+""", wasm], check=True, timeout=30)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -188,9 +210,10 @@ def main() -> None:
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
             simd = ["--wasm-simd"] if release else []
-            subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "channel",
+            subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "prepare",
                             "--export", "mix", "-o", plain / "mix.wasm", ROOT / "bench/web_mixer.qq"],
                            cwd=ROOT, env=env, check=True, timeout=60)
+            check_mixer(plain / "mix.wasm")
             subprocess.run([qq, "build", "-t", "web", *mode, "--verify-output", "-o", plain / "wave",
                             ROOT / "examples/web_wave.qq"], cwd=ROOT, env=env, check=True, timeout=60)
             if args.node_only:

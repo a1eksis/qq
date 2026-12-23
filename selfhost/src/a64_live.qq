@@ -10,7 +10,7 @@ _VOID byte = 4
 _TAIL byte = 5
 _LEAF_LOOP byte = 6
 
-struct _Scan: pt, self_s, self_e, self_wt, cold_sid, cl_depth, loop_cl uint, track, in_defer, has_cl, self_nopin, keep_esp5, has_nc, in_sib, not_leaf, needs_fp, has_ptr bool
+struct _Scan: pt, self_s, self_e, self_wt, cold_sid, cl_depth, loop_cl uint, track, in_defer, has_cl, self_nopin, keep_esp5, has_nc, in_sib, not_leaf, needs_fp, has_ptr, has_frame_temp bool
 
 _scan_new(g *AGen, cap, cold_sid uint, track bool) _Scan:
  if track:
@@ -58,7 +58,7 @@ _mark_addr(g *AGen, sc *_Scan, eid uint, taken bool=true):
  elif ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty: _mark_addr(g, sc, ex.b, taken)
  elif ex.kind == EK_INDEX && !ex.flag && g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, sc, ex.a, taken)
  elif taken && ei.rk == RK_SELF: sc.self_nopin = true
- elif taken && ex.kind == EK_STRUCT: sc.needs_fp = true
+ elif taken && bk_util.frame_temp_root(g.sm, eid) != NO { sc.needs_fp = true; sc.has_frame_temp = true }
 
 _ptr_root(g *AGen, eid uint) uint:
  cur = eid
@@ -460,9 +460,8 @@ _scan_match(g *AGen, sc *_Scan, scrut, a_s, a_n, depth uint):
   if sc.cl_depth > mcl { sc.pt++; _call_pt(g, sc); sc.cl_depth = mcl }
 
 _big_ty(g *AGen, ty uint) bool { ty < g.ty_sc.len && (trust { g.ty_sc.ptr[ty] } & 4) != 0 }
-
 /// Scans function `fid` locals, `self`, and read-only `str`/`slice` params, then colors registers via `a64_opt3.color_fn`.
-pkg plan_fn(g *AGen, fid uint, cold_sid uint=NO) uses alloc mem:
+pkg plan_fn(g *AGen, fid uint, cold_sid uint=NO) bool uses alloc mem:
  f = g.sm.fns[fid]
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  g.hc_n = 0; g.n_saved = 0; g.leaf_mask = 0; g.sret_reg = 0; g.self_reg = 0; g.esp_lim = 5
@@ -498,3 +497,4 @@ pkg plan_fn(g *AGen, fid uint, cold_sid uint=NO) uses alloc mem:
  a64_opt3.color_fn(g, sc.self_s, sc.self_e, sc.self_wt, f.recv != NO, sc.self_nopin, has_sret, is_lf, sc.has_cl, sc.keep_esp5)
  if an > 0: a64_bmask.coalesce_apply(g, an, al.ptr, asrc.ptr)
  if sc.needs_fp: g.leaf_mask |= 4096
+ sc.has_frame_temp

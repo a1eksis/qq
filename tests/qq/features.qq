@@ -1,11 +1,17 @@
 enum State: empty occupied dead
 
 State._address() const *State: self
+_enum_frame(p const *State,n uint) bool:
+ q=State.empty._address()
+ if n>0: return _enum_frame(q,n-1)
+ p==q
 
 test "enum method receivers keep distinct storage":
  a = State.empty._address()
  b = State.occupied._address()
  assert(*a == State.empty && *b == State.occupied)
+ x=State.dead
+ assert(!_enum_frame(&x,2))
 
 struct Point: x,y uint
 
@@ -388,10 +394,25 @@ _previous_argument(p *uint, n, prev uint) uint:
  if n > 0: return _previous_argument(&[n][0], n-1, *p)
  prev
 
+_previous_argument_add(p *uint, n, prev uint) uint:
+ if n > 0: return 1 + _previous_argument_add(&[n][0], n-1, *p)
+ prev
+
 Point._slot() *uint: &x
 _reused_frame(p *uint, n uint) bool:
  q = Point{}._slot()
  if n > 0: return _reused_frame(q, n-1)
+ p == q
+
+_made_point() Point: Point{}
+_returned_frame(p *uint, n uint) bool:
+ q = _made_point()._slot()
+ if n > 0: return _returned_frame(q, n-1)
+ p == q
+
+_scalar_frame(p *uint, n uint) bool:
+ q = &(n+1)
+ if n > 0: return _scalar_frame(q, n-1)
  p == q
 
 test "recursive calls keep borrowed objects alive":
@@ -399,6 +420,27 @@ test "recursive calls keep borrowed objects alive":
  assert(_previous_frame(&x, 2) == 1)
  assert(_previous_argument(&x, 2, 0) == 2)
  assert(!_reused_frame(&x, 2))
+ assert(_previous_argument_add(&x, 2, 0) == 4)
+ assert(!_returned_frame(&x, 2))
+ assert(!_scalar_frame(&x, 2))
+
+struct TcoCell: x uint
+_tco_cell(n uint) TcoCell: TcoCell{x=n}
+mut _last_temp_addr uint = 0
+mut _temp_addr_reused bool = false
+_note_temp_addr(p uint) uint uses state:
+ if p == _last_temp_addr && p != 0: _temp_addr_reused = true
+ _last_temp_addr = p
+ p
+_tail_addr_walk(n uint) uint uses state:
+ if n <= 0: return 0
+ return _note_temp_addr(((&_tco_cell(n).x) as uint)) + _tail_addr_walk(n - 1)
+
+test "shrinkwrap preserves recursive temporary addresses":
+ _last_temp_addr = 0
+ _temp_addr_reused = false
+ _tail_addr_walk(4)
+ assert(!_temp_addr_reused)
 
 test "a view follows a buffer into a reused local":
  for i..2:

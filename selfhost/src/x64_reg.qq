@@ -17,7 +17,7 @@ emit_unpack(g *XGen, lid, src, fr uint) uses alloc:
   st_loc(g, RAX, lid, to)
  else: emit_copy_fp(g, g.loc_off[lid], src, g.sm.ty_size(fr))
 
-struct Scan: pt, self_s, self_e, self_wt uint, track, in_defer, has_cl, self_nopin, has_nc, uses_r89 bool
+struct Scan: pt, self_s, self_e, self_wt uint, track, in_defer, has_cl, self_nopin, has_nc, uses_r89, has_frame_temp bool
 
 _scan_new(g *XGen, cap uint, track bool) Scan { if track { g.sc_s.clear(); g.sc_e.clear(); g.sc_cpts.clear(); g.sc_r89.clear(); for _i..cap { g.sc_s.push(NO); g.sc_e.push(0) } }; Scan{pt=0 self_s=NO self_e=0 self_wt=0 track=track in_defer=false has_cl=false self_nopin=false has_nc=false uses_r89=false} }
 _w_of(depth uint) uint { d = if depth > 6: 6 else: depth; 1 << (d * 3) }
@@ -38,6 +38,7 @@ _mark_addr(g *XGen, sc *Scan, eid uint):
  elif ex.kind == EK_FIELD && ei.rk == RK_FIELD && ei.r3 == 0: _mark_addr(g, sc, ex.a)
  elif ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty: _mark_addr(g, sc, ex.b)
  elif ex.kind == EK_INDEX && !ex.flag && g.sm.tys[g.sm.einfo[ex.a].ty].kind == K_ARRAY: _mark_addr(g, sc, ex.a)
+ elif bk_util.frame_temp_root(g.sm, eid) != NO: sc.has_frame_temp = true
 
 // The memory helpers use only scratch registers. No size-dependent calls cross local live ranges.
 _is_leaf_bi(bid uint) bool:
@@ -90,7 +91,7 @@ _scan_e(g *XGen, sc *Scan, id, depth uint):
   if sm.is_str_like(sm.einfo[ea].ty): _call_pt(g, sc)
   _scan_e(g, sc, ea, depth)
   for i..ec: _scan_e(g, sc, sm.ctx.ids[eb + i], depth)
- elif k == EK_ADDROF { _mark_addr(g, sc, ea); _scan_e(g, sc, ea, depth) }
+ elif k == EK_ADDROF { if bk_util.frame_temp_root(sm, ea) != NO { sc.has_frame_temp = true }; _mark_addr(g, sc, ea); _scan_e(g, sc, ea, depth) }
  elif k == EK_DEREF || k == EK_TRY: _scan_e(g, sc, ea, depth)
  elif k == EK_FIELD:
   if ((erk == RK_SLICE_PTR && er1 == 0) || (erk == RK_SLICE_LEN && er1 == NO)) && sm.ctx.exprs[ea].kind == EK_IDENT && sm.einfo[ea].rk == RK_LOCAL && x64_sroa.is_sp_param(g, sm.einfo[ea].r1):
@@ -286,7 +287,7 @@ _color_fn(g *XGen, f *FnInfo, sc *Scan, has_sret bool):
 plan_fn(g *XGen, fid uint) uses alloc mem:
  f = g.sm.fns[fid]
  g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear()
- g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.hc_n = 0; g.is_lf = false; g.uses_r89 = false
+ g.n_saved = 0; g.self_reg = 0; g.sret_reg = 0; g.hc_n = 0; g.is_lf = false; g.uses_r89 = false; g.has_frame_temp = false
  sc = _scan_new(g, f.nlocals, true)
  if !is_scalar(g.sm, f.ret): _r89_pt(g, &sc)
  for _i..f.nlocals { g.loc_ty.push(T_U64); g.loc_wt.push(0); g.loc_nopin.push(0) }
@@ -302,6 +303,7 @@ plan_fn(g *XGen, fid uint) uses alloc mem:
  if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked): sc.has_cl = true
  _scan_stmts(g, &sc, f.body_s, f.body_n, 0)
  if g.con.has_ens(fid, f.ens_n, g.release, g.unchecked) { sc.pt++; for i..f.ens_n { if g.con.need_ens(fid, i, g.release, g.unchecked): _scan_e(g, &sc, g.sm.ctx.ids[f.ens_s + i], 0) } }
+ g.has_frame_temp = sc.has_frame_temp
  x64_sroa.finalize_sroa_pre(g, f.par_n)
  for i..g.loc_ty.len:
   g.loc_reg.push(0); ty = g.loc_ty[i]

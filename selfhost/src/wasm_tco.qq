@@ -18,6 +18,7 @@ _tco_expr_kind(sm *Sema, eid, fid uint, allow_add bool) uint:
 
 _scan_e_bad(sm *Sema, id uint) bool:
  ex = sm.ctx.exprs[id]; ei = sm.einfo[id]; k = ex.kind
+ if !is_scalar(sm, ei.ty) && bk_util.frame_temp_root(sm, id) != NO: return true
  if k == EK_ADDROF || k == EK_LAMBDA || k == EK_ARRAY || k == EK_STRUCT: return true
  if k == EK_FIELD && ei.rk == RK_SLICE_PTR && ei.r1 != 0: return true
  if k == EK_SLICE && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY: return true
@@ -27,6 +28,11 @@ _scan_e_bad(sm *Sema, id uint) bool:
  if k == EK_DEREF || k == EK_FIELD || k == EK_TRY: return _scan_e_bad(sm, ex.a)
  if k == EK_SLICE: return _scan_e_bad(sm, ex.a) || (ex.b != NO && _scan_e_bad(sm, ex.b)) || (ex.c != NO && _scan_e_bad(sm, ex.c))
  if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  // A non-pointer receiver may borrow temporary backing in this activation.
+  if ci.rk == RK_METHOD && ci.r2 == 0:
+   base = sm.ctx.exprs[ex.a].a
+   if !sm.is_ptr(sm.einfo[base].ty) && bk_util.frame_temp_root(sm, base) != NO: return true
   if _scan_e_bad(sm, ex.a): return true
   for i..ex.ival { if _scan_e_bad(sm, sm.ctx.cargs[ex.d + i].val): return true }
   return false

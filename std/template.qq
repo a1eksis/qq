@@ -294,12 +294,28 @@ _emit_raw(r _Res,out *Buf) uses alloc:
   .rint: out.push_i64(r.iv)
   .rbool: out.push(if r.bv: "true" else: "false")
 
-_emit_html(r _Res,hc *template_html.HtmlCtx,out *Buf) bool uses alloc:
- match r.kind:
-  .rnone,.rlist: hc.emit_empty()
-  .rstr: hc.emit_str(r.s,out)
-  .rint: hc.emit_int(r.iv,out)
-  .rbool: hc.emit_bool(r.bv,out)
+_push_render(out *Buf,s str) uses alloc:
+ p=0; while p<s.len:
+  room=if out.cap==0: 64 elif out.cap>out.len: out.cap-out.len else: out.cap
+  n=if s.len-p<room: s.len-p else: room; out.push(s[p..p+n]); p+=n
+
+_emit_html_bounded(r _Res,hc *template_html.HtmlCtx,out,tmp *Buf,rem uint) uint uses alloc:
+ if r.kind in _ResKind.rnone,_ResKind.rlist: return if hc.emit_empty(): 1 else: 0
+ if r.kind==_ResKind.rstr:
+  if r.s.len==0 { tmp.clear(); return if hc.emit_str("",tmp): 1 else: 0 }
+  p=0
+  while p<r.s.len:
+   e=if r.s.len-p>1024: p+1024 else: r.s.len
+   next=*hc; tmp.clear()
+   if !next.emit_str(r.s[p..e],tmp): return 0
+   if tmp.len>rem: return 2
+   _push_render(out,tmp.as_str()); *hc=next; rem-=tmp.len; p=e
+  return 1
+ tmp.clear(); next=*hc
+ ok=if r.kind==_ResKind.rint: next.emit_int(r.iv,tmp) else: next.emit_bool(r.bv,tmp)
+ if !ok: return 0
+ if tmp.len>rem: return 2
+ _push_render(out,tmp.as_str()); *hc=next; 1
 
 _set_rt(err ?*Error,kind ErrorKind,op _Op,msg,expr str) uses alloc:
  if e=err:
@@ -307,9 +323,9 @@ _set_rt(err ?*Error,kind ErrorKind,op _Op,msg,expr str) uses alloc:
   if msg.len > 0: e.reason.push(msg)
   if expr.len > 0 { e.snippet.push("{{ "); e.snippet.push(expr); e.snippet.push(" }}") }
 
-Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error = none)!bad_tmpl uses alloc:
+Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error,max_output uint)!bad_tmpl uses alloc:
  if e=err: e.clear()
- saved=out.len; hc=template_html.ctx_new()
+ saved=out.len; hc=template_html.ctx_new(); tmp=str.buf_new()
  if html&&saved > 0: hc.feed(out.as_str())
  source=_pool.as_str()
  loops _Loop[32]; ldepth=0; branch_taken bool[32]; bdepth=0
@@ -317,17 +333,33 @@ Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error = none)!bad_tmpl 
  while pc < nops:
   op=_ops[pc]; steps++
   if steps > _MAX_STEPS { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template execution step limit exceeded",""); fail bad_tmpl }
-  if out.len - saved > _MAX_OUTPUT { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
+  if out.len - saved > max_output { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
   match op.kind:
-   .lit { s=source[op.a..op.a+op.b]; out.push(s); if html: hc.feed(s); pc++ }
+   .lit:
+    if op.b>max_output-(out.len-saved) { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
+    s=source[op.a..op.a+op.b]; _push_render(out,s)
+    if html: hc.feed(s)
+    pc++
    .var_,.raw_var:
     expr=source[op.a..op.a+op.b]; r=_resolve(ctx,loops[..ldepth],expr)
     if html&&op.kind==_OpKind.var_:
-     if !_emit_html(r,&hc,out):
+     status=_emit_html_bounded(r,&hc,out,&tmp,max_output-(out.len-saved))
+     if status==2:
+      out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl
+     if status==0:
       out.truncate(saved)
       if e=err { _set_rt(e,ErrorKind.html_context,op,"",expr); hc.deny_reason(&e.reason) }
       fail bad_tmpl
-    else { st=out.len; _emit_raw(r,out); if html&&out.len > st: hc.feed(out.as_str()[st..]) }
+    else:
+     st=out.len; rem=max_output-(st-saved)
+     if r.kind==_ResKind.rstr:
+      if r.s.len>rem { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
+      _push_render(out,r.s)
+     else:
+      tmp.clear(); _emit_raw(r,&tmp)
+      if tmp.len>rem { out.truncate(saved); _set_rt(err,ErrorKind.limit,op,"template output size limit exceeded",""); fail bad_tmpl }
+      _push_render(out,tmp.as_str())
+     if html&&out.len>st: hc.feed(out.as_str()[st..])
     pc++
    .if_,.elif_:
     if op.kind==_OpKind.if_: bdepth++
@@ -352,19 +384,19 @@ Template._render(ctx const *Ctx,out *Buf,html bool,err ?*Error = none)!bad_tmpl 
      last=ldepth - 1; loops[last].idx++
      if loops[last].idx<loops[last].count { cur=loops[last].item_id; loops[last].item_id=ctx._items[cur - 1].next; pc=head+1 }
      else: ldepth--
- if out.len - saved > _MAX_OUTPUT:
+ if out.len - saved > max_output:
   out.truncate(saved)
   _set_rt(err,ErrorKind.limit,if nops > 0: _ops[nops - 1] else: _Op{},"template output size limit exceeded","")
   fail bad_tmpl
 
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape into `out`.
-Template.render_html_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,true,err)?
+Template.render_html_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,true,err,_MAX_OUTPUT)?
 /// Renders pre-compiled HTML template with context-aware XSS-safe auto-escape.
-Template.render_html(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err)?; out }
+Template.render_html(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,true,err,_MAX_OUTPUT)?; out }
 /// Renders pre-compiled `Template` in unescaped plain text mode into `out`.
-Template.render_text_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,false,err)?
+Template.render_text_into(ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc: _render(ctx,out,false,err,_MAX_OUTPUT)?
 /// Renders pre-compiled `Template` in unescaped plain text mode.
-Template.render_text(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err)?; out }
+Template.render_text(ctx const *Ctx,err ?*Error = none) Buf!bad_tmpl uses alloc { out=str.buf_with_cap(128); _render(ctx,&out,false,err,_MAX_OUTPUT)?; out }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape into `out`.
 render_html_into(tmpl str,ctx const *Ctx,out *Buf,err ?*Error = none)!bad_tmpl uses alloc { t=compile(tmpl,err)?; t.render_html_into(ctx,out,err)? }
 /// Compiles and renders HTML template `tmpl` with context-aware XSS-safe auto-escape by default.
@@ -458,3 +490,11 @@ test "template HTML context fail-closed rejection, streaming prefix, raw trackin
  assert(ok_raw.as_str()=="<script>var a=1;</script><p>1</p>")
  tx=render_text("<script>{{ x }}</script><img onerror=\"{{ x }}\">",&c)?
  assert(tx.as_str()=="<script>1</script><img onerror=\"1\">")
+
+test "template output cap bounds escaped values and preserves prefixes":
+ c=ctx_new(); x=str.repeat("&",50); x.push("xxxxxx"); c.set("x",x.as_str()); t=compile("{{ x }}")?
+ out=Buf{}; t._render(&c,&out,true,none,256)?; assert(out.len==256&&out.cap<=256)
+ x=str.repeat("&",50); x.push("xx"); c.set("x",x.as_str()); out=str.buf_from("keep"); t._render(&c,&out,true,none,252)?
+ assert(out.len==256&&out.as_str()[..4]=="keep"&&out.cap<=256)
+ x=str.repeat("&",2048); c.set("x",x.as_str()); out=str.buf_from("keep"); failed=false
+ t._render(&c,&out,true,none,8188) !bad_tmpl { failed=true }; assert(failed&&out.as_str()=="keep"&&out.cap<=8192)

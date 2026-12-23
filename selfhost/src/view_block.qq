@@ -33,7 +33,7 @@ _unless(use v *View,id uint):
  elif e.kind==EK_BINARY&&(e.a in BO_EQ,BO_NE||(BO_LT<=e.a<=BO_GE&&v.integer_pair(e))):
   op=if e.a<=BO_NE: BO_EQ+BO_NE-e.a else: BO_LT+BO_GE-e.a
   v.binary(Expr{kind=EK_BINARY a=op b=e.b c=e.c},0)
- elif lang==PY&&e.kind==EK_IN: view_lit.membership(v,id,0,true)
+ elif lang==PY&&e.kind==EK_IN: view_chain.membership(v,id,0,true)
  elif lang==PY {v.put("not ");v.expr(id,4)}
  else {v.put("!");v.expr(id,if lang==JS: 11 else: 6)}
  v.hint(view_layout.END)
@@ -211,11 +211,11 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   replacement=saved
  fresh=st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&!v.known(target.s)&&!v.field(target.s)&&!has_name(globals.as_slice(),target.s)
  vec_elem=view_names.go_vec_element_expr(v,st.c)
- if fresh: names.push(Binding{name=target.s ty=_local_type(v,e) iterator=view_lit.iter_call(tree,e) lambda=st.c has_lambda=e.kind==EK_LAMBDA vec_elem=vec_elem has_vec_elem=vec_elem!=NO})
+ if fresh: names.push(Binding{name=target.s ty=_local_type(v,e) iteration=view_loop.iteration(v,st.c) initial=st.c has_initial=true vec_elem=vec_elem has_vec_elem=vec_elem!=NO})
  elif st.b==AO_SET&&target.kind==EK_IDENT:
   for i..names.len:
    j=names.len-1-i
-   if names[j].name==target.s {names[j].lambda=if e.kind==EK_LAMBDA: st.c else: NO;names[j].has_lambda=e.kind==EK_LAMBDA;names[j].vec_elem=vec_elem;names[j].has_vec_elem=vec_elem!=NO;break}
+   if names[j].name==target.s {names[j].initial=st.c;names[j].has_initial=true;names[j].vec_elem=vec_elem;names[j].has_vec_elem=vec_elem!=NO;break}
  if st.b==AO_SET&&target.kind==EK_IDENT&&target.s=="_":
   if e.kind==EK_CALL: return view_discard.render(v,st.c)
   if e.kind==EK_TRY&&(lang==JS||(lang==PY&&exprs[e.a].kind==EK_CALL)) {v.expr(st.c);return}
@@ -255,9 +255,9 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   else: _branch(v,ifs[e.a],true,st.a)
   return
  if st.b in AO_ADD,AO_SUB&&target.kind==EK_IDENT&&(e.kind==EK_CATCH||e.kind==EK_IF&&ifs[e.a].bind=="$v"&&v.known(target.s)):
-  tmp=_operand(v,st.c)
-  if tmp==NO {raw=true;return}
-  place(v,st.a);v.put(if st.b==AO_ADD: " += " else: " -= ");v.put(names[tmp].name)
+  tmp=_operand(v,st.c,allow_inline=true)
+  place(v,st.a);v.put(if st.b==AO_ADD: " += " else: " -= ")
+  if tmp!=NO: v.put(names[tmp].name) else: v.expr(st.c)
   return
  if st.b==AO_SET&&fresh&&lang==PY&&e.kind==EK_IF&&ifs[e.a].bind=="$v":
   b=ifs[e.a]
@@ -270,6 +270,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
  elif st.b==AO_SET:
   if lang==PY&&!view_lit.constant(tree,st.c)&&reach.has_call(tree,st.a): return view_place.through(v,st)
   bind_to(v,st.a,fresh,written)
+  if lang==GO&&e.kind==EK_ARRAY: return view_lit.array(v,e,view_names.expr_type(v,st.a))
  elif (st.b==AO_DIV&&lang!=GO)||(lang==PY&&st.b==AO_REM):
   op=Expr{kind=EK_BINARY a=ao_to_bo(st.b) b=st.a c=st.c}
   if lang==PY&&v.unsigned_pair(op):
@@ -299,8 +300,6 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   v.put(v.style(" is None"," === null)"," == nil"))
   v.begin();_block(v,b.eb_s,b.eb_n,true,"",st.a);v.end_block()
  else: v.expr(st.c)
-_tuple_value(use v *View,start,count,value uint) uses alloc:
- view_unpack.targets(v,start,count);v.put(" = ");view_unpack.tuple_value(v,value)
 _tuple_if_body(use v *View,start,count,targets,n uint):
  with tree
  if count==0 {raw=true;return}
@@ -456,7 +455,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    if st.a!=NO {v.put(" ");v.expr(st.a)}
    replacement=saved
   elif k==SK_ASSIGN: _assign(v,st,written)
-  elif k==SK_DECL {names.push(Binding{name=st.s ty=st.a lambda=st.b has_lambda=st.b!=NO&&exprs[st.b].kind==EK_LAMBDA});view_lit.declaration(v,st,written)}
+  elif k==SK_DECL {names.push(Binding{name=st.s ty=st.a initial=st.b has_initial=st.b!=NO});view_lit.declaration(v,st,written)}
   elif k==SK_IF: _branch(v,ifs[st.a],last,dest)
   elif k==SK_MATCH: _match(v,st.a,st.b,st.c,last,dest)
   elif k in SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE: view_loop.render(v,st)

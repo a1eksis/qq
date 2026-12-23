@@ -4,7 +4,7 @@ import ast.*
 const PY=1
 const JS=2
 const GO=3
-struct Binding: name str,ty uint,iterator bool,lambda uint,has_lambda bool,vec_elem uint,has_vec_elem bool
+struct Binding: name str,ty,iteration,initial uint,has_initial bool,vec_elem uint,has_vec_elem bool
 // Catch temporaries live in names and optional loop temporaries in source_names.
 struct Replacement: id,slot uint,optional bool
 struct Site: view,source,size uint
@@ -23,7 +23,7 @@ struct View:
  py_task str
  py_closure uint
  lang,depth,seen uint
- raw,go_fallible,optional_result,go_errors,go_errors_imported bool
+ raw,go_fallible,optional_result,go_errors,go_errors_imported,in_test bool
  comments Vec<uint>
  else_at Vec<uint>
  writes Vec<uint>
@@ -141,16 +141,7 @@ View.ty(id uint) uses alloc:
  elif t.kind==TE_SLICE:
   if t.flag: put(style("ReadOnly","readonly ","/* readonly */ "))
   put(style("Slice[","","[]"));ty(t.a);put(style("]","[]",""))
- elif t.kind==TE_ARRAY:
-  if lang==GO {put("[");size(t);put("]");ty(t.a)}
-  elif t.flag&&t.s=="_":
-   if lang==PY {put("list[");ty(t.a);put("]")}
-   else {ty(t.a);put("[]")}
-  else:
-   put(if lang==PY: "Array[" else: "FixedArray<");ty(t.a);put(", ")
-   if lang==JS&&t.flag: put("typeof ")
-   if lang==JS&&t.s2=="len" {put(t.s);put("[\"length\"]")} else: size(t)
-   put(if lang==PY: "]" else: ">")
+ elif t.kind==TE_ARRAY: view_lit.array_type(self,t)
  elif t.kind==TE_PTR&&lang==GO:
   if t.flag: put("/* readonly */ ")
   put("*");ty(t.a)
@@ -361,6 +352,7 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
      view_lit.callback(self,arg,NO,elem,true)
      continue
   expected=if lang==GO: view_names.parameter(self,e,i) else: NO
+  if lang==GO&&arg.kind==EK_ARRAY {view_lit.array(self,arg,expected);continue}
   old_expected=go_expected;go_expected=expected
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
   go_expected=old_expected
@@ -409,7 +401,7 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   helper("byte");out.push_u64(e.ival);put(")")
  elif k in EK_CHAR,EK_FLOAT: doc_expr.write(tree,id,0,&out)
  elif k==EK_BINARY: binary(e,outer,tight)
- elif k==EK_IN: view_lit.membership(self,id,outer)
+ elif k==EK_IN: view_chain.membership(self,id,outer)
  elif k==EK_CHAINED&&lang==GO&&!view_chain.go_simple(tree,id): raw=true
  elif k==EK_CHAINED&&lang!=PY&&view_chain.effectful(tree,e,lang): view_chain.render(self,e)
  elif k==EK_CHAINED:
@@ -451,6 +443,8 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    put(if e.a==UO_NEG: "-" elif e.a==UO_BNOT: "^" elif lang==PY: "not " else: "!")
    expr(e.b,11)
    if group: put(")")
+ elif k==EK_CAST&&lang==JS&&tys[e.a].kind in TE_ARRAY,TE_SLICE,TE_OPT,TE_CLOSURE,TE_FNPTR:
+  put("(");expr(e.b,11);put(" as ");ty(e.a);put(")")
  elif k==EK_CAST {ty(e.a);put("(");expr(e.b,0,tight);put(")")}
  elif k in EK_ADDROF,EK_DEREF:
   if lang==GO:
@@ -476,7 +470,8 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  elif k==EK_MATCH:
   if !view_match.expression(self,e,outer): raw=true
  elif k==EK_TRY:
-  if lang!=GO&&!optional_result: expr(e.a,outer)
+  if in_test {helper("require_value");expr(e.a);put(")")}
+  elif lang!=GO&&!optional_result: expr(e.a,outer)
   else {helper("propagate");expr(e.a);put(")")}
  elif k==EK_CATCH: _recover(e)
  elif k==EK_COALESCE:

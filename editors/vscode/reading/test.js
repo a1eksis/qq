@@ -1,0 +1,104 @@
+const assert = require('node:assert/strict')
+
+// Keep the same two-name syntax distinct for indexed sequences and pair iterators.
+module.exports = function checkIterationAndTrust(read, style) {
+  function project(source) {
+    const view = read(source + '\n', style)
+    assert.ok(!view.paused && !view.mixed, view.text)
+    return view.text
+  }
+  const loop = (text, py, js, go) => {
+    const header = ['', 'for ' + py + ':', 'for (const ' + js + ')', 'for ' + go + ' {'][style]
+    assert.ok(text.includes(header), text)
+  }
+  const demo = project(`import std/owned_map as keys
+_sum(xs const []uint) uint: xs[0]
+test "reuse the key":
+ m=keys.new<uint>()
+ key=Buf{}
+ key.push("qq")
+ xs Vec<uint>=[1,2,3]
+ m.set(key,_sum(xs))
+ key.clear()
+ assert(m.get("qq")?==1)
+ for i,x in xs: assert(i+1==x)
+ for k,v in m: assert(*v==1)
+ for pair in m: assert(pair.0=="qq")
+ it=m.iter()
+ for k,v in it: assert(k=="qq")`)
+  assert.match(demo, /m\.set\(key, _sum\(xs\)\)/)
+  assert.match(demo, /require_value\(m\.get\("qq"\)\)/)
+  if (style === 3) assert.match(demo, /Vec\[uint\]\{1, 2, 3\}/)
+  loop(demo, 'i, x in enumerate(xs)', '[i, x] of xs.entries()', 'i, x := range xs')
+  loop(demo, 'k, v in m.items()', '[k, v] of m.entries()', 'k, v := range m')
+  loop(demo, 'pair in m.items()', 'pair of m.entries()', 'pair := range m.iter()')
+  loop(demo, 'k, v in it', '[k, v] of it', 'k, v := range it')
+  const typed = project('import std/owned_map: OwnedStrMap\n_scan(m OwnedStrMap<uint>):\n for k,v in m: _=*v')
+  loop(typed, 'k, v in m.items()', '[k, v] of m.entries()', 'k, v := range m')
+  const local = project(`struct It: pos uint
+It.next() ?(str,uint): none
+struct OwnedStrMap<T>: pos uint
+OwnedStrMap<T>.iter() It: It{}
+_scan(m OwnedStrMap<uint>):
+ for k,v in m: _=k`)
+  loop(local, 'k, v in m', '[k, v] of m', 'k, v := range m')
+  const files = project('import std/fs\n_scan() void!io uses io alloc:\n entries=fs.walk_dir(".")?\n for name,kind in entries: _=name')
+  loop(files, 'name, kind in entries', '[name, kind] of entries', 'name, kind := range entries')
+  const refs = project('import std/iter as it\n_scan(xs const []uint):\n for x in it.refs(xs): _=*x')
+  loop(refs, 'x in it.refs(xs)', 'x of it.refs(xs)', 'x := range it.refs(xs)')
+
+  const contextual = project(`_vec() Vec<uint> uses alloc: [1,2]
+_first(xs Vec<uint>) uint uses alloc: xs[0]
+test "array and vector":
+ xs Vec<uint>=[]
+ xs=[3]
+ a=[4,5]
+ assert(_first([6])==6&&xs[0]==3&&a[0]==4)`)
+  if (style === 3) {
+    assert.match(contextual, /return Vec\[uint\]\{1, 2\}/)
+    assert.match(contextual, /xs = Vec\[uint\]\{3\}/)
+    assert.match(contextual, /_first\(Vec\[uint\]\{6\}\)/)
+    assert.match(contextual, /a := \[\.\.\.\]uint\{4, 5\}/)
+  }
+  const fields = project(`import std/html
+import std/json
+const N=2
+type Full=bad|missing
+type Part=Full-missing
+_name(s str) str: s
+test "borrow a slice and skip a call":
+ xs Vec<uint>=[1,2,3]
+ nums=xs as const []uint
+ ys uint[N+1]=[1,2,3]
+ assert(nums.len==ys.len)
+ s="qq"
+ assert((s in "qq",_name("z")))
+ qq_unused1=true
+ assert(json.obj_each("{}",|_,_| qq_unused1))
+ tag=html.Tag{name=s "data"}
+ assert(tag.raw=="data")`)
+  assert.match(fields, /qq_slot1(?:=|: )"data"/)
+  if (style !== 3) assert.match(fields, /_, qq_unused1_/)
+  if (style === 2) {
+    assert.match(fields, /xs as readonly number\[\]/)
+    assert.match(fields, /FixedArray<number, number \/\* N \+ 1 \*\/>/)
+    assert.match(fields, /Exclude<Full, missing>/)
+  }
+  assert.match(fields, [/lambda: _name/, /\(\) => _name/, /func\(\) auto \{ return _name/][style - 1])
+  const range = project('import std/html.*\n_f(n uint) uint:\n match n:\n  1..4: 2\n  _: 0')
+  assert.match(range, /qq_match\d+ >= 1/)
+
+  const moved = read(`_step(n int) int: n+1
+_use(n int) int:
+ value=trust:
+  local=_step(n)
+  -local
+ value
+`, style)
+  assert.ok(!moved.paused && !moved.mixed, moved.text)
+  assert.match(moved.text, /return -local/)
+  assert.ok(moved.sites.every((s,i,a) => !i || a[i-1].at + a[i-1].value.length <= s.at))
+  for (const name of ['local', '_step', 'value']) {
+    assert.equal(moved.sites.filter(s => s.symbol && s.value === name).length, 2, moved.text)
+  }
+}

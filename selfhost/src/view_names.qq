@@ -35,6 +35,12 @@ py_suffix(src str,tokens const *Vec<tok.Tok>) uint:
   if py_reserved(id[..i]): n max=id.len-i+1
  n
 
+// The lexer index includes every qq_ name, even with a wildcard import.
+pkg generated(use v *View,prefix str,id uint) str uses alloc:
+ buf=Buf{};buf.push(prefix);buf.push_u64(id)
+ while has_name(source_names.as_slice(),buf.as_str())||v.known(buf.as_str()): buf.push_byte('_')
+ tree.sp.take(&buf)
+
 // Keep generated locals distinct from source names.
 local(use v *View,tokens const *Vec<tok.Tok>,name str) str uses alloc mem:
  key=name;i=0
@@ -133,8 +139,8 @@ parameter(use v *View,call Expr,index uint) uint:
   callee=exprs[call.a]
   if callee.kind==EK_IDENT:
    if b=v.binding(callee.s):
-    if b.has_lambda&&b.lambda<exprs.len:
-     lam=exprs[b.lambda]
+    if b.has_initial:
+     lam=exprs[b.initial]
      if lam.kind==EK_LAMBDA:
       if index>=lam.b: return NO
       arg=cargs[call.d+index]
@@ -174,6 +180,43 @@ parameter(use v *View,call Expr,index uint) uint:
   for j..index: if cargs[call.d+j].has_name: return NO
  params[f.par_s+index].ty
 
+pkg std_module(use v *View,ns,name str) str:
+ with tree
+ if ns.len>0:
+  if v.known(ns)||v.field(ns): return ""
+  for m in imports:
+   if import_alias(m)==ns: return if str.starts_with(m.path,"std/"): m.path[4..] else: ""
+  if ns in "iter","map","str","fs","collections","owned_map","map_iter","vec":
+   for d in decls: if d.name==ns&&d.kind in DK_GLOBAL,DK_CONST,DK_STRUCT,DK_ENUM: return ""
+   return ns
+  return ""
+ if v.known(name)||v.field(name): return ""
+ for m in imports if m.kind==IK_LIST:
+  for i..m.item_n:
+   if imp_items[m.item_s+i].name==name: return if str.starts_with(m.path,"std/"): m.path[4..] else: ""
+ ""
+
+_buf_append(use v *View,callee Expr) bool:
+ with tree
+ if !(callee.s in "push","push_byte"): return false
+ base=exprs[callee.a]
+ if base.kind!=EK_IDENT: return false
+ b=v.binding(base.s) else return false
+ if b.ty<tys.len:
+  t=tys[b.ty]
+  if t.kind==TE_PTR: t=tys[t.a]
+  if t.kind==TE_QUAL: return t.s2=="Buf"&&std_module(v,t.s,t.s2)=="str"
+  if t.kind==TE_NAMED&&t.s=="Buf":
+   for d in decls: if d.kind==DK_STRUCT&&d.name=="Buf": return false
+   return true
+ if !b.has_initial: return false
+ e=exprs[b.initial]
+ if e.kind!=EK_CALL: return false
+ f=exprs[e.a]
+ if f.kind!=EK_FIELD||!(f.s in "buf_new","buf_from","buf_with_cap"): return false
+ m=exprs[f.a]
+ m.kind==EK_IDENT&&std_module(v,m.s,f.s)=="str"
+
 // Recover a callback parameter's return type when the callee is a local fn value.
 go_call_result(use v *View,e Expr) ?uint:
  with tree
@@ -185,6 +228,7 @@ go_call_result(use v *View,e Expr) ?uint:
    return go_result_type(tys[b.ty].c)
   return none
  if callee.kind!=EK_FIELD: return none
+ if _buf_append(v,callee): return GO_VOID_RESULT
  base=exprs[callee.a];ty=v.bound_type(base)
  if base.kind==EK_IDENT:
   if b=v.binding(base.s): ty=b.ty
@@ -216,6 +260,9 @@ _vec_namespace(ctx const *Ctx,name str) bool:
   if m.path=="std/vec"&&import_alias(m)==name: return true
  false
 
+pkg go_vector(ctx const *Ctx,id uint) bool:
+ id<ctx.tys.len&&ctx.tys[id].kind==TE_GENERIC&&go_vec_type_element(ctx,id)!=NO
+
 go_vec_type_element(ctx const *Ctx,id uint) uint:
  if id>=ctx.tys.len: return NO
  t=ctx.tys[id]
@@ -223,7 +270,7 @@ go_vec_type_element(ctx const *Ctx,id uint) uint:
  if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(ctx,t.s): return ctx.ids[t.a]
  NO
 
-_go_expr_type(use v *View,id uint) uint:
+pkg expr_type(use v *View,id uint) uint:
  with tree
  if id==NO||id>=exprs.len: return NO
  e=exprs[id]
@@ -235,7 +282,7 @@ _go_expr_type(use v *View,id uint) uint:
     if d.kind!=DK_STRUCT||d.name!=receiver: continue
     for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
  if e.kind==EK_FIELD:
-  ty=_go_expr_type(v,e.a)
+  ty=expr_type(v,e.a)
   if ty>=tys.len: return NO
   t=tys[ty]
   if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return NO;t=tys[ty]}
@@ -244,7 +291,7 @@ _go_expr_type(use v *View,id uint) uint:
    if d.kind!=DK_STRUCT||d.name!=owner: continue
    for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
  if e.kind==EK_INDEX:
-  ty=_go_expr_type(v,e.a)
+  ty=expr_type(v,e.a)
   if ty<tys.len:
    t=tys[ty]
    if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return NO;t=tys[ty]}
@@ -271,7 +318,7 @@ pkg go_vec_element_expr(use v *View,id uint) uint:
     if module.s=="vec"&&!v.known(module.s)&&!v.field(module.s): return ids[e.b]
     for m in imports:
      if m.path=="std/vec"&&import_alias(m)==module.s: return ids[e.b]
- ty=_go_expr_type(v,id)
+ ty=expr_type(v,id)
  go_vec_type_element(tree,ty)
 
 pkg go_sort_by_element(use v *View,call Expr) uint:

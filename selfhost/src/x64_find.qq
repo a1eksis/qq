@@ -1,0 +1,79 @@
+/// Pair filtering for the SWAR loop in std/str.find.
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_vec.*
+
+_local(sm *Sema, id uint) ?uint:
+ ei = sm.einfo[id]
+ if sm.ctx.exprs[id].kind == EK_IDENT && ei.rk == RK_LOCAL && ei.ty == T_U64: ei.r1 else: none
+
+_call(sm *Sema, id, n uint, name str) bool:
+ ex = sm.ctx.exprs[id]
+ if ex.kind != EK_CALL || ex.ival != n: return false
+ ci = sm.einfo[ex.a]
+ ci.rk == RK_FN && bk_util.str_fn(sm, ci.r1, n) == name
+
+_imm(sm *Sema, id, v uint) bool:
+ ex = sm.ctx.exprs[id]
+ ex.kind == EK_INT && ex.ival == v
+
+pkg struct Plan: idx_reg, ptr_reg, lim, span, p0, p1 uint
+
+// Match the two word loads, the zero-byte check and the exact miss continuation.
+pkg plan(g *XGen, st Stmt) ?Plan:
+ sm = g.sm
+ if !g.release || st.c < 3 || st.f != 0 || g.cnts.len != g.loops[g.loops.len - 1].cnt_s + 1: return none
+ if g.cur_fn >= sm.fns.len || bk_util.str_fn(sm, g.cur_fn, 2) != "find": return none
+ c = sm.ctx.exprs[st.a]
+ if c.kind != EK_BINARY || c.a != BO_GE || !_imm(sm, c.c, 8): return none
+ sub = sm.ctx.exprs[c.b]
+ if sub.kind != EK_BINARY || sub.a != BO_SUB: return none
+ lim = _local(sm, sub.b) else return none
+ i = _local(sm, sub.c) else return none
+ ir = g.loc_reg[i]
+ if ir == 0 || i == lim: return none
+ xs = sm.ctx.ids[st.b]; ms = sm.ctx.ids[st.b + 1]
+ x = sm.ctx.stmts[xs]; m = sm.ctx.stmts[ms]; check = sm.ctx.stmts[sm.ctx.ids[st.b + 2]]
+ if x.kind != SK_ASSIGN || !sm.sinfo[xs].is_new || m.kind != SK_ASSIGN || !sm.sinfo[ms].is_new || check.kind != SK_IF: return none
+ if !_call(sm, m.c, 1, "_hits") || !bk_util.is_local(sm, sm.call_arg(m.c, 0), sm.sinfo[xs].var_id): return none
+ d = sm.ctx.ifs[check.a]
+ if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 2: return none
+ eq = sm.ctx.exprs[d.cond]
+ if eq.kind != EK_BINARY || eq.a != BO_EQ || !bk_util.is_local(sm, eq.b, sm.sinfo[ms].var_id) || !_imm(sm, eq.c, 0): return none
+ inc = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
+ if inc.kind != SK_ASSIGN || inc.b != AO_ADD || !bk_util.is_local(sm, inc.a, i) || !_imm(sm, inc.c, 8): return none
+ if sm.ctx.stmts[sm.ctx.ids[d.th_s + 1]].kind != SK_CONT: return none
+ pair = sm.ctx.exprs[x.c]
+ if pair.kind != EK_BINARY || pair.a != BO_OR: return none
+ a = sm.ctx.exprs[pair.b]; b = sm.ctx.exprs[pair.c]
+ if a.kind != EK_BINARY || a.a != BO_XOR || b.kind != EK_BINARY || b.a != BO_XOR: return none
+ if !_call(sm, a.b, 2, "_u64_le") || !_call(sm, b.b, 2, "_u64_le"): return none
+ ptr = sm.call_arg(a.b, 0); base = x64_reg.pinned_of(g, ptr)
+ if base == 0 || base == ir || !bk_util.is_local(sm, sm.call_arg(b.b, 0), sm.einfo[ptr].r1): return none
+ if !bk_util.is_local(sm, sm.call_arg(a.b, 1), i): return none
+ offset = sm.ctx.exprs[sm.call_arg(b.b, 1)]
+ if offset.kind != EK_BINARY || offset.a != BO_ADD || !bk_util.is_local(sm, offset.b, i): return none
+ span = _local(sm, offset.c) else return none
+ p0 = _local(sm, a.c) else return none
+ p1 = _local(sm, b.c) else return none
+ if i in span,p0,p1: return none
+ Plan{idx_reg=ir ptr_reg=base lim=lim span=span p0=p0 p1=p1}
+
+_repeat_word(g *XGen, xd, lid uint) uses alloc:
+ ld_loc(g, RAX, lid, T_U64); g.a.mov_xr(true, xd, RAX); pshufd(&g.a, xd, xd, 0x44)
+
+// Only run after an eight-byte miss. Reload the probe that a false candidate may have changed.
+pkg skip(g *XGen, p Plan, body uint) uses alloc:
+ // Both loads cover exactly the candidates of two complete scalar iterations.
+ ld_loc(g, RDX, p.lim, T_U64); g.a.sub(RDX, p.idx_reg); g.a.sub_i(RDX, 16); short = g.a.jcc_rel32(CC_B)
+ ld_loc(g, R11, p.span, T_U64); g.a.add(R11, p.ptr_reg)
+ _repeat_word(g, 2, p.p0); _repeat_word(g, 3, p.p1)
+ loop = g.a.pos()
+ x64_fp.ld_dqu_idx(&g.a, 0, p.ptr_reg, p.idx_reg); x64_fp.ld_dqu_idx(&g.a, 1, R11, p.idx_reg)
+ pcmpeqb(&g.a, 0, 2); pcmpeqb(&g.a, 1, 3); pand(&g.a, 0, 1); pmovmskb(&g.a, RAX, 0)
+ g.a.test_(RAX, RAX); hit = g.a.jcc_rel32(CC_NE)
+ g.a.add_i(p.idx_reg, 16); g.a.sub_i(RDX, 16); g.a.jcc_pos(CC_AE, loop)
+ // RDX holds lim-i-16 on both short paths. One scalar word fits if lim-i >= 8.
+ g.a.patch_here(short); g.a.cmp_i(RDX, 0 - 8); g.brs.push(g.a.jcc_rel32(CC_B)); g.a.jmp_pos(body)
+ g.a.patch_here(hit)
+ // Recheck the first nonempty half in the original loop, preserving leftmost matches.
+ g.a.test32_i(RAX, 255); g.a.jcc_pos(CC_NE, body)
+ g.a.add_i(p.idx_reg, 8); g.a.jmp_pos(body)

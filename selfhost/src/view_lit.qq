@@ -44,6 +44,8 @@ formatted(use v *View,e Expr) uses alloc:
 declaration(use v *View,st Stmt,written bool) uses alloc:
  with tree
  if lang==GO:
+  if st.b!=NO&&exprs[st.b].kind==EK_ARRAY&&view_names.go_vector(tree,st.a):
+   v.put("var ");v.put(st.s);v.put(" = ");array(v,exprs[st.b],st.a);return
   v.put("var ");v.typed(st.s,st.a)
   if st.b!=NO&&!view_go.typed_choice(v,st.s,exprs[st.b]) {v.put(" = ");v.expr(st.b)}
   return
@@ -58,28 +60,50 @@ declaration(use v *View,st Stmt,written bool) uses alloc:
   v.size(t);v.put(", ");v.ty(t.a);v.put(")")
  else {v.ty(st.a);v.put("()")}
 
-array(use v *View,e Expr) uses alloc:
+array_type(use v *View,t TyExpr) uses alloc:
+ if lang==GO {v.put("[");v.size(t);v.put("]");v.ty(t.a);return}
+ if t.flag&&t.s=="_":
+  if lang==PY {v.put("list[");v.ty(t.a);v.put("]")}
+  else {v.ty(t.a);v.put("[]")}
+  return
+ v.put(if lang==PY: "Array[" else: "FixedArray<");v.ty(t.a);v.put(", ")
+ if lang==JS&&t.c>0:
+  // TypeScript cannot use arithmetic in a type argument. Keep the formula visible.
+  v.put("number /* ");start=out.len;v.size(t)
+  if str.contains(out.as_str()[start..],"*/") {raw=true;return}
+  v.put(" */")
+ else:
+  if lang==JS&&t.flag: v.put("typeof ")
+  if lang==JS&&t.s2=="len" {v.put(t.s);v.put("[\"length\"]")} else: v.size(t)
+ v.put(if lang==PY: "]" else: ">")
+
+array(use v *View,e Expr,expected uint=NO) uses alloc:
  with tree
- if lang==GO: v.put(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: "[...]uint{" else: "[...]auto{")
+ elem=NO
+ if lang==GO&&view_names.go_vector(tree,expected):
+  v.ty(expected);v.put("{");elem=ids[tys[expected].a]
+ elif lang==GO: v.put(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: "[...]uint{" else: "[...]auto{")
  else: v.put("[")
  wide=lang==PY&&e.b>0&&exprs[ids[e.a+e.b-1]].line>e.line
  if wide: depth++
  else {v.hint(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: view_layout.VALUES else: view_layout.ARGS)}
  for i..e.b:
   if wide {v.before(exprs[ids[e.a+i]].line);v.line(seen)} elif i>0: v.comma()
-  v.expr(ids[e.a+i]);if wide: v.put(",")
+  id=ids[e.a+i]
+  if elem!=NO&&exprs[id].kind==EK_ARRAY: array(v,exprs[id],elem) else: v.expr(id)
+  if wide: v.put(",")
  if wide {depth--;v.line(seen)} else: v.hint(view_layout.END)
  v.put(if lang==GO: "}" else: "]")
 
-_record_field(ctx const *Ctx,e Expr,i uint,f LitField) str:
- t=ctx.tys[e.a]
- name=if t.kind==TE_NAMED: t.s elif t.kind in TE_GENERIC,TE_QUAL: t.s2 else: ""
- for d in ctx.decls:
-  if d.kind!=DK_STRUCT||d.name!=name: continue
-  if !f.has_name {if i<d.d: return ctx.fields[d.c+i].name;return ""}
-  if i<d.d&&ctx.fields[d.c+i].name==f.name: return f.name
-  for j..d.d: if ctx.fields[d.c+j].name==f.name: return f.name
- return f.name
+// A positional field refers to its zero-based slot, even after a named field.
+// Mark the slot explicitly when an imported record has no local declaration.
+_record_field(use v *View,e Expr,i uint,f LitField) str uses alloc:
+ if f.has_name: return f.name
+ t=tree.tys[e.a]
+ name=if t.kind==TE_NAMED: t.s elif t.kind==TE_GENERIC&&t.s.len==0: t.s2 else: ""
+ for d in tree.decls:
+  if d.kind==DK_STRUCT&&d.name==name&&i<d.d: return tree.fields[d.c+i].name
+ view_names.generated(v,"qq_slot",i)
 
 record(use v *View,e Expr,outer uint) uses alloc:
  with tree
@@ -99,8 +123,6 @@ record(use v *View,e Expr,outer uint) uses alloc:
   first=lfields[e.b].has_name
   for i..e.c: if lfields[e.b+i].has_name!=first {mixed=true;break}
  if mixed: positional=false
- else:
-  for i..e.c: if positional==lfields[e.b+i].has_name {raw=true;return}
  if lang==JS&&positional: v.put("new ")
  if lang!=JS||positional: v.ty(e.a)
  elif e.c==0 {v.put("zero<");v.ty(e.a);v.put(">()");return}
@@ -115,7 +137,7 @@ record(use v *View,e Expr,outer uint) uses alloc:
   f=lfields[e.b+i]
   if wide {v.before(f.line);v.line(seen)} elif i>0: v.put(", ")
   value=exprs[f.val]
-  field_name=if mixed: _record_field(tree,e,i,f) else: f.name
+  field_name=if mixed: _record_field(v,e,i,f) else: f.name
   shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)&&!view_names.js_reserved(value.s)&&(!mixed||value.s==field_name)
   field_len=field_name.len
   if (f.has_name||mixed)&&!shorthand {v.put(field_name,true);v.put(if lang==PY: "=" else: ": ");v.align(field_len,align)}
@@ -125,22 +147,19 @@ record(use v *View,e Expr,outer uint) uses alloc:
  v.put(if ctor: ")" else: "}")
  if lang==JS&&!positional {v.put(" as ");v.ty(e.a);if outer>0: v.put(")")}
 
-membership(use v *View,id,outer uint,negative bool=false) uses alloc:
+pkg error_alias(use v *View,d Decl) uses alloc:
  with tree
- e=exprs[id]
- if lang==PY:
-  if outer>=3: v.put("(")
-  v.expr(e.a,4);v.put(if negative: " not in (" else: " in (")
- else {v.put("oneOf(");v.expr(e.a)}
- for i..e.c:
-  item=ids[e.b+i]
-  // Membership can skip later candidates, so keep calls and other effects in qq.
-  if !view_chain.simple(v,item) {raw=true;return}
-  if i>0||lang!=PY: v.put(", ")
-  v.expr(item)
- if e.c==1&&lang==PY: v.put(",")
- v.put(")")
- if lang==PY&&outer>=3: v.put(")")
+ if lang!=PY: v.put("type ")
+ v.put(d.name);v.put(if lang==GO: " = error  // " else: " = ")
+ if lang==PY: v.hint(view_layout.CONDITION)
+ if lang==JS&&d.d>0: v.put("Exclude<")
+ for j..d.b:
+  if j>0 {if lang==PY: v.hint(view_layout.LOGIC);v.put(" | ")}
+  v.put(strs[d.a+j])
+ for j..d.d:
+  v.put(if lang!=JS: " - " elif j==0: ", " else: " | ");v.put(strs[d.c+j])
+ if lang==JS&&d.d>0: v.put(">")
+ if lang==PY: v.hint(view_layout.END)
 
 fn_type(use v *View,t TyExpr) uses alloc:
  with tree
@@ -164,6 +183,7 @@ _params(use v *View,e Expr,inline_py bool=false,sig uint=NO,elem uint=NO,compara
  with tree
  for i..e.b:
   p=lam_params[e.a+i]
+  if lang!=GO&&p.name=="_"&&i>0&&v.known("_"): p.name=view_names.generated(v,"qq_unused",i)
   if sig!=NO&&p.ty==NO: p.ty=ids[tys[sig].a+i]
   if comparator&&i<2: p.ty=elem
   if i>0: v.comma()
@@ -290,10 +310,10 @@ callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false) uses
   elif result_ty==NO {raw=true;return}
   else {v.put(" ");view_go.result_type(v,result_ty)}
  if lang==JS: v.put(" =>")
- fall=go_fallible;opt=optional_result
- go_fallible=false;optional_result=false
+ fall=go_fallible;opt=optional_result;was_test=in_test;ret=go_ret
+ go_fallible=false;optional_result=false;in_test=false;go_ret=result_ty
  v.begin();view_block.render(v,e.c,e.d,result);v.end_block()
- go_fallible=fall;optional_result=opt
+ go_fallible=fall;optional_result=opt;in_test=was_test;go_ret=ret
  names.truncate(mark)
  py_captures.truncate(capture)
 
@@ -380,35 +400,10 @@ selector(use v *View,id uint,e Expr,outer uint) uses alloc:
  elif !plain: v.put(if lang==GO: "func(" else: "(")
  _params(v,e,lang==PY)
  v.put(if lang==PY: ": " elif lang==GO: ") auto { return " elif plain: " => " else: ") => ")
- v.expr(st.a,if lang==JS: 1 else: 0);names.truncate(mark)
+ was_test=in_test;in_test=false
+ v.expr(st.a,if lang==JS: 1 else: 0);names.truncate(mark);in_test=was_test
  if lang==GO: v.put(" }")
  if outer>0: v.put(")")
-
-// The parser records two names for both indexed containers and tuple-yielding iterators.
-// Only skip the synthetic index for explicit iterators and local next() implementations.
-iter_call(ctx *Ctx,e Expr) bool:
- if e.kind!=EK_CALL: return false
- callee=ctx.exprs[e.a]
- if callee.kind!=EK_FIELD: return false
- if e.ival==0&&callee.s in "iter","iter_ref","into_iter": return true
- base=ctx.exprs[callee.a]
- base.kind==EK_IDENT&&((base.s=="str"&&callee.s in "lines","split","split_by")||(base.s=="iter"&&callee.s in "chunks","windows"))
-
-structural(use v *View,e Expr) bool:
- with tree
- if e.kind==EK_CALL: return iter_call(tree,e)
- ty=v.bound_type(e)
- if e.kind==EK_IDENT:
-  if b=v.binding(e.s):
-   if b.iterator: return true
-   ty=b.ty
- if ty>=tys.len: return false
- t=tys[ty]
- if t.kind==TE_PTR: t=tys[t.a]
- if t.kind!=TE_NAMED: return false
- for f in fndecls:
-  if f.recv==t.s&&f.name=="next"&&f.par_n==0&&!f.fallible&&f.ret!=NO&&tys[f.ret].kind==TE_OPT: return true
- false
 
 _same(ctx const *Ctx,x,y uint) bool:
  a=ctx.exprs[x];b=ctx.exprs[y]

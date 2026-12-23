@@ -12,11 +12,11 @@ _trust_expr_safe(ctx const *Ctx,id uint) bool:
  if e.kind==EK_TRY: return false
  // A callback keeps its own return and error context when projected.
  if e.kind==EK_LAMBDA: return true
- if e.kind in EK_UNARY,EK_ADDROF,EK_DEREF,EK_FIELD: return _trust_expr_safe(ctx,e.a)
+ if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD: return _trust_expr_safe(ctx,e.a)
  if e.kind==EK_BINARY: return _trust_expr_safe(ctx,e.b)&&_trust_expr_safe(ctx,e.c)
  if e.kind==EK_COALESCE: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)
  if e.kind==EK_GENERIC_REF: return _trust_expr_safe(ctx,e.a)
- if e.kind==EK_CAST: return _trust_expr_safe(ctx,e.b)
+ if e.kind in EK_CAST,EK_UNARY: return _trust_expr_safe(ctx,e.b)
  if e.kind==EK_CALL:
   if !_trust_expr_safe(ctx,e.a): return false
   for i..ctx.explicit_args(&e): if !_trust_expr_safe(ctx,ctx.cargs[e.d+i].val): return false
@@ -150,7 +150,10 @@ expression(use v *View,e Expr) uses alloc:
   helper=tree.sp.take(&name);slot=source_names.len;source_names.push(helper)
   v.put("def ");v.put(source_names[slot]);v.put("()")
   v.begin()
-  capture=py_captures.len;site_mark=sites.len
+  first=sites.len
+  while first>0&&sites[first-1].view>=start+indent: first--
+  moved=Vec<Site>{};moved.extend_slice(sites[first..]);sites.truncate(first)
+  capture=py_captures.len
   for i..names.len:
    binding=names[i].name
    if !block_declared(tree,e.a,e.b,binding)&&!has_name(py_captures.as_slice(),binding): py_captures.push(binding)
@@ -163,16 +166,15 @@ expression(use v *View,e Expr) uses alloc:
   v.put(if e.flag: "trust_arena(" else: "trust(")
   v.put(source_names[slot]);v.put("())")
   shift=call_start-(start+indent)
-  for i..site_mark:
-   if sites[i].view>=start+indent&&sites[i].view<finish: sites[i].view+=shift
+  for site in moved: sites.push(Site{site.view+shift site.source site.size})
   return
  if lang==GO:
   v.put(if e.flag: "trust_arena(" else: "trust(")
   v.put("func() auto");v.begin()
-  fall=go_fallible;opt=optional_result
-  go_fallible=false;optional_result=false
+  fall=go_fallible;opt=optional_result;ret=go_ret
+  go_fallible=false;optional_result=false;go_ret=NO
   view_block.render(v,e.a,e.b,true)
-  go_fallible=fall;optional_result=opt
+  go_fallible=fall;optional_result=opt;go_ret=ret
   v.end_block();v.put("())")
   return
  else:

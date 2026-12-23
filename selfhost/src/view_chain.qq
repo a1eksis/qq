@@ -1,4 +1,4 @@
-/// Render effectful comparison chains without repeating an operand.
+/// Render comparison chains and membership without repeating or forcing operands.
 import ast.*
 import view_expr.*
 
@@ -94,3 +94,26 @@ render(use v *View,e Expr) uses alloc:
  v.end_block()
  if lang==JS: v.put(")()") else: v.put("()")
  names.truncate(mark)
+
+// Keep later candidates lazy if evaluating them can call a function or trap.
+pkg membership(use v *View,id,outer uint,negative bool=false) uses alloc:
+ with tree
+ e=exprs[id];lazy=false
+ for i..e.c:
+  item=ids[e.b+i]
+  if !go_simple(tree,item) {raw=true;return}
+  if !simple(v,item)||exprs[item].kind==EK_INDEX: lazy=true
+ if lang==PY&&outer>=3: v.put("(")
+ if lang==PY&&!lazy {v.expr(e.a,4);v.put(if negative: " not in (" else: " in (")}
+ else:
+  if negative: v.put("not ")
+  v.helper(if lazy: v.style("one_of_lazy","oneOfLazy","oneOfLazy") else: "oneOf");v.hint(view_layout.ARGS);v.expr(e.a)
+ for i..e.c:
+  if i>0||lang!=PY||lazy: v.comma()
+  if lazy: v.put(v.style("lambda: ","() => ","func() auto { return "))
+  v.expr(ids[e.b+i])
+  if lazy&&lang==GO: v.put(" }")
+ if lang!=PY||lazy: v.hint(view_layout.END)
+ elif e.c==1: v.put(",")
+ v.put(")")
+ if lang==PY&&outer>=3: v.put(")")

@@ -90,7 +90,7 @@ _select_signed(calls *uint) uint:
  else:
   (5,6)
  a+b`)
-    assert.match(tupleIf, style === 1 ? /seen = flag \+ 1\s+a, b = \(seen, 2\)\s+elif flag == 1:/ : style === 2 ? /const seen = flag \+ 1\s+\[a, b\] = \[seen, 2\]\s+\} else if \(flag === 1\)/ : /var a uint\s+var b uint\s+if flag == 0 \{\s+seen := flag \+ 1\s+a, b = seen, 2\s+\} else if flag == 1/)
+    assert.match(tupleIf, style === 1 ? /seen = flag \+ 1\s+a, b = \(seen, 2\)\s+elif flag == 1:/ : style === 2 ? /const seen = flag \+ 1\s+;\[a, b\] = \[seen, 2\]\s+\} else if \(flag === 1\)/ : /var a uint\s+var b uint\s+if flag == 0 \{\s+seen := flag \+ 1\s+a, b = seen, 2\s+\} else if flag == 1/)
     const duplicateTuple = read(`_pair(flag bool) (uint,uint):
  a,a=if flag: (1,2) else: (3,4)
  (a,a)`, style)
@@ -304,7 +304,7 @@ _tuple_values() uint:
 `)
     const tupleCall = style === 1 ? /a, b = _values\(\)/ : style === 2 ? /\[a, b\] = _values\(\)/ : /a, b, err := _values\(\)/
     assert.equal((caughtTuple.match(tupleCall) || []).length, 1)
-    assert.match(caughtTuple, style === 1 ? /except bad:\s+fallback_seen = True\s+a, b = \(1, 2\)\s+except Exception:\s+a, b = \(0, 0\)/ : style === 2 ? /if \(err\.tag === "bad"\) \{\s+fallback_seen = true\s+\[a, b\] = \[1, 2\]/ : /if err != nil && \(err\.Error\(\) == "bad"\) \{\s+fallback_seen = true\s+a, b = 1, 2\s+\} else if err != nil \{\s+a, b = 0, 0/)
+    assert.match(caughtTuple, style === 1 ? /except bad:\s+fallback_seen = True\s+a, b = \(1, 2\)\s+except Exception:\s+a, b = \(0, 0\)/ : style === 2 ? /if \(err\.tag === "bad"\) \{\s+fallback_seen = true\s+;\[a, b\] = \[1, 2\]/ : /if err != nil && \(err\.Error\(\) == "bad"\) \{\s+fallback_seen = true\s+a, b = 1, 2\s+\} else if err != nil \{\s+a, b = 0, 0/)
     const collision = project(`_keep(c byte) ?bool: true
 
 test "generated signal collision":
@@ -348,6 +348,7 @@ main() uint:
     assert.ok(sites.length && !task.paused && !task.mixed && task.lines.every((n, i, lines) => !i || lines[i - 1] <= n), task.text)
     const update = project('mut total = 0\nset(x uint) uses state: total=x')
     assert.match(update, style === 1 ? /global total\n +total = x/ : /^\s+total = x$/m)
+    require('./reading/test')(read, style)
     const pairs = project('import std/map\nscan(m map.Map<str,uint>) uses io alloc:\n for _,v in m.iter(): print_u(v)')
     assert.doesNotMatch(pairs, /enumerate\(|\.entries\(\)/)
     const nestedChoice = project('f(x uint,bp uint) uint:\n bp+=if x<184 { if x<80: 5 else: 6 } else { if x<248: 7 else: 8 }\n bp')

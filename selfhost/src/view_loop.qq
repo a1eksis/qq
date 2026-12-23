@@ -2,9 +2,66 @@
 import ast.*
 import view_expr.*
 import view_names
-import view_lit
 import view_place
 import view_block
+
+// In a two-name loop the first name is a sequence index or part of the yielded pair.
+_INDEXED=0
+_ITERATOR=1
+_MAP=2
+
+_typed(use v *View,ty uint) uint:
+ with tree
+ if ty>=tys.len: return _INDEXED
+ t=tys[ty]
+ if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return _INDEXED;t=tys[ty]}
+ if !(t.kind in TE_NAMED,TE_QUAL,TE_GENERIC): return _INDEXED
+ name=if t.kind==TE_NAMED: t.s else: t.s2
+ ns=if t.kind==TE_NAMED: "" else: t.s
+ if ns.len==0:
+  for f in fndecls if f.recv==name&&f.par_n==0&&!f.fallible&&f.ret<tys.len:
+   if f.name=="iter"||f.name=="next"&&tys[f.ret].kind==TE_OPT: return _ITERATOR
+ mod=view_names.std_module(v,ns,name)
+ if (mod=="map"&&name in "Map","StrMap","U64Map")||(mod=="owned_map"&&name=="OwnedStrMap"): return _MAP
+ if mod=="collections"&&name in "Deque","DequeIter","StrSet","U64Set": return _ITERATOR
+ if mod=="fs"&&name in "DirList","DirIter","Lines","LinesIter": return _ITERATOR
+ if mod=="iter"&&name in "Items","Refs","Slices"||mod=="vec"&&name=="VecIntoIter": return _ITERATOR
+ if mod=="str"&&name in "Lines","Split","SplitByte": return _ITERATOR
+ if mod=="owned_map"&&name=="Iter"||mod=="map_iter"&&name in "StrMapIter","U64MapIter","MapIter","MapRefIter","MapIntoIter": return _ITERATOR
+ _INDEXED
+
+_factory(use v *View,e Expr) uint:
+ with tree
+ callee=exprs[e.a];ns="";name=callee.s
+ if callee.kind==EK_FIELD:
+  if e.ival==0&&name in "iter","iter_ref","into_iter": return _ITERATOR
+  base=exprs[callee.a]
+  if base.kind!=EK_IDENT: return _INDEXED
+  ns=base.s
+ elif callee.kind!=EK_IDENT: return _INDEXED
+ mod=view_names.std_module(v,ns,name)
+ if mod=="map":
+  if name in "str_map","u64_map": return _MAP
+  if str.starts_with(name,"str_")||str.starts_with(name,"u64_"): name=name[4..]
+ if mod in "map","owned_map"&&name in "new","with_cap","new_keyed","new_random": return _MAP
+ if mod=="str"&&name in "lines","split","split_by": return _ITERATOR
+ if mod=="iter"&&name in "items","refs","chunks","windows": return _ITERATOR
+ if mod=="fs"&&name in "list_dir","walk_dir","read_lines": return _ITERATOR
+ if mod=="collections"&&name in "deque_new","deque_with_cap","str_set","u64_set","str_set_with_cap","u64_set_with_cap": return _ITERATOR
+ _INDEXED
+
+pkg iteration(use v *View,id uint) uint:
+ with tree
+ e=exprs[id]
+ if e.kind in EK_TRY,EK_CATCH: return iteration(v,e.a)
+ if e.kind==EK_IDENT:
+  if b=v.binding(e.s):
+   if b.iteration!=_INDEXED: return b.iteration
+   return _typed(v,b.ty)
+ if e.kind==EK_CALL:
+  kind=_factory(v,e)
+  if kind!=_INDEXED: return kind
+ _typed(v,view_names.expr_type(v,id))
 
 _optional_ret(use v *View,id uint) uint:
  with tree
@@ -67,9 +124,7 @@ _find_exit(use v *View,id uint,level uint=0) uint:
  NO
 
 _generated(use v *View,prefix str,line uint) str uses alloc:
- buf=Buf{};buf.push(prefix);buf.push_u64(line)
- while !v.available(buf.as_str())||has_name(v.source_names.as_slice(),buf.as_str()): buf.push_byte('_')
- name=tree.sp.take(&buf);v.source_names.push(name);name
+ name=view_names.generated(v,prefix,line);source_names.push(name);name
 
 _signal(use v *View,s Stmt) str uses alloc:
  _generated(v,"qq_exit",s.line)
@@ -146,7 +201,8 @@ render(use v *View,s Stmt) uses alloc:
  if guard_exit!=NO:
   signal=_signal(v,s)
   v.put(if lang==JS: "let " else: "");v.put(signal);v.put(if lang==GO: " := " else: " = ");v.put(v.style("False","false","false"));v.line(seen)
- structural=!range&&(s.flag||lang==GO)&&view_lit.structural(v,exprs[s.a])
+ kind=if range: _INDEXED else: iteration(v,s.a)
+ structural=kind!=_INDEXED
  v.put(if lang==JS: "for (" else: "for ")
  if range:
   lo=exprs[s.a]
@@ -175,6 +231,7 @@ render(use v *View,s Stmt) uses alloc:
   if s.flag||!structural {v.put(if s.flag: s.s2 else: "_");v.put(", ")}
   v.put(s.s);v.put(if s.s=="_"&&(!s.flag||s.s2=="_"): " = range " else: " := range ")
   if exprs[s.a].kind==EK_STRUCT {v.put("(");v.expr(s.a);v.put(")")} else: v.expr(s.a)
+  if kind==_MAP&&!s.flag: v.put(".iter()")
  else:
   if lang==JS: v.put(if s.flag: "const [" else: "const ")
   if s.flag {v.put(s.s2);v.put(", ")}
@@ -183,7 +240,8 @@ render(use v *View,s Stmt) uses alloc:
   v.put(if lang==PY: " in " else: " of ")
   if s.flag&&!structural&&lang==PY: v.put("enumerate(")
   v.expr(s.a)
-  if s.flag&&!structural: v.put(if lang==JS: ".entries()" else: ")")
+  if kind==_MAP: v.put(if lang==PY: ".items()" else: ".entries()")
+  elif s.flag&&!structural: v.put(if lang==JS: ".entries()" else: ")")
  if lang==JS: v.put(")")
  v.begin()
  mark=names.len
@@ -191,7 +249,7 @@ render(use v *View,s Stmt) uses alloc:
  names.push(Binding{name=s.s2 ty=if lang==PY&&!range&&s.flag&&!structural: NO-1 else: NO})
  if guard_exit!=NO:
   v.line(seen)
-  kind=_exit_kind(v,guard_exit);_prepare_exit(v,guard_exit,kind,signal)
+  _prepare_exit(v,guard_exit,_exit_kind(v,guard_exit),signal)
   if raw {names.truncate(mark);v.end_block();replacement=saved;return}
  if guard!=NO:
   if guard_exit==NO: v.line(seen)

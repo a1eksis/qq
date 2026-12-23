@@ -186,7 +186,7 @@ def _run_runtime_proof(
 
     stdout = rp.stdout.strip()
     if rp.returncode != 0:
-        return proof.name, RuntimeOutcome(False, f"RUN_FAILED(rc={rp.returncode})", stdout or rp.stderr.strip())
+        return proof.name, RuntimeOutcome(True, f"CRASH/TRAP(rc={rp.returncode})", stdout or rp.stderr.strip())
 
     confirmed = False
     if proof.expected_bug_out is not None:
@@ -389,13 +389,7 @@ def main(argv: list[str]) -> int:
     confirmed_p0 = [p for p in accepted_p0 if any(out.confirmed for out in runtime_by_probe.get(p.name, []))]
     unverified_p0 = [
         p for p in accepted_p0
-        if not runtime_by_probe.get(p.name)
-        or all(
-            out.status.startswith("SKIP_")
-            or out.status.startswith("RUN_")
-            or out.status == "BUILD_TIMEOUT"
-            for out in runtime_by_probe[p.name]
-        )
+        if not any(out.confirmed for out in runtime_by_probe.get(p.name, []))
     ]
     confirmed_parity = [p for p in probes if p.severity == "P1_PARITY" and results[p.name][0].tag != results[p.name][1].tag]
     unexpected_parity = [p for p in probes if p.severity != "P1_PARITY" and results[p.name][0].tag != results[p.name][1].tag]

@@ -576,6 +576,38 @@ r5(y f64):
  z f32 = g
  _ = x + z
 """, min_count=9, selfhost_strict=True),
+    Case("float_minmax", "arith", "run", "pass", """import std/math
+
+struct Range: lo f32, hi f64
+extend(r *Range, x f32):
+ r.lo min= x
+ r.hi max= x as f64
+levels(xs const []f32) (f32,f64):
+ low f32=0.0; high=0.0
+ for x in xs:
+  low min= x
+  high max= x as f64
+ (low,high)
+select(r *Range,a,b const []uint,i,j uint,x,y f64):
+ r.hi min= if a[i] < b[j+1]: x else: y
+main():
+ neg=math.f64_from_bits(1<<63)
+ r=Range{neg as f32 neg}
+ extend(&r,0.0)
+ extend(&r,math.nan() as f32)
+ assert(math.f64_bits(r.lo as f64)==1<<63 && math.f64_bits(r.hi)==1<<63)
+ xs f32[5]=[2.0,-0.5,math.nan() as f32,4.0,-0.25]
+ for x in xs: extend(&r,x)
+ lo,hi=levels(xs[..])
+ assert(lo == -0.5 && hi == 4.0 && lo == r.lo && hi == r.hi)
+ a uint[3]=[13,2,3]; b uint[3]=[2,3,4]
+ select(&r,a[..],b[..],0,0,1.0,2.0)
+ assert(r.hi==2.0)
+ r.hi=math.f64_from_bits(0x7ff8_0000_0000_0123)
+ extend(&r,8.0)
+ assert(math.f64_bits(r.hi)==0x7ff8_0000_0000_0123)
+
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("f32_slice_mix", "arith", "run", "pass", """mix(d []f32, a,b const []f32):
  assert(d.len == a.len && a.len == b.len)
  for i..d.len: d[i] = a[i] * 0.75 + b[i] * 0.25

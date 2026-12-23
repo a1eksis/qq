@@ -174,9 +174,15 @@ _emit_jmp_loop(g *AGen, is_brk bool):
 
 _store_val_slot(g *AGen, eid, lid, ty uint) { lo = g.loc_off[lid]; emit_val(g, eid, if is_scalar(g.sm, ty): 0 else: lo); if is_scalar(g.sm, ty): st_fp_scalar(g, 0, lo, ty) }
 
-_emit_minmax(g *AGen, dst, tt uint, is_max bool):
- if g.sm.is_float(tt) { dbl = g.sm.tys[tt].a == 64; g.a.fmov_to(dbl, 0, 0); g.a.fmov_to(dbl, 1, 1); g.a.fcmp(dbl, 0, 1); g.a.csel(dst, 0, 1, if is_max: a64_asm.CC_GT else: a64_asm.CC_MI) }
- else { g.a.cmp(0, 1); g.a.csel(dst, 0, 1, if g.sm.is_signed(tt): (if is_max: a64_asm.CC_GT else: a64_asm.CC_LT) else: (if is_max: a64_asm.CC_HI else: a64_asm.CC_LO)) }
+_emit_minmax(g *AGen, dst, old, tt, ao uint):
+ if g.sm.is_float(tt):
+  dbl = g.sm.tys[tt].a == 64
+  g.a.fmov_to(dbl, 1, 0); g.a.fmov_to(dbl, 0, old)
+  a64_for.emit_fp_update(g, ao, dbl)
+  g.a.fmov_from(dbl, dst, 0)
+ else:
+  is_max = ao == AO_MAX; g.a.cmp(0, old)
+  g.a.csel(dst, 0, old, if g.sm.is_signed(tt): (if is_max: a64_asm.CC_GT else: a64_asm.CC_LT) else: (if is_max: a64_asm.CC_HI else: a64_asm.CC_LO))
 
 _store_coerced_at(g *AGen, eid, tt, aslot uint):
  if is_scalar(g.sm, tt) { emit_coerce(g, eid, tt, 0); ld64_fp(g, 14, aslot); st_scalar(g, 0, 14, tt) }
@@ -267,7 +273,7 @@ _emit_assign(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
  if pr != 0:
   lid = g.sm.einfo[st.a].r1
   if st.b == AO_SET { if !_no_rhs_acts(g.sm, g.cur_fn, st.c, true) || !a64_peep.try_emit_to(g, st.c, pr, tt) { p0 = g.a.pos(); emit_coerce(g, st.c, tt, 0); a64_opt3.st_loc_from_x0(g, lid, tt, p0) }; return }
-  if st.b == AO_MAX || st.b == AO_MIN { emit_coerce(g, st.c, tt, 0); g.a.mov_reg(1, pr); _emit_minmax(g, pr, tt, st.b == AO_MAX); return }
+  if (st.b == AO_MAX || st.b == AO_MIN) && !g.sm.is_float(tt) { emit_coerce(g, st.c, tt, 0); _emit_minmax(g, pr, pr, tt, st.b); return }
   if (st.b == AO_ADD || st.b == AO_SUB) && !g.sm.is_float(tt) { imm = a64_reg.small_imm(g.sm, st.c); if imm <= 0xfff { if st.b == AO_ADD { g.a.add_imm(pr, pr, imm) } else { g.a.sub_imm(pr, pr, imm) }; norm_reg(g, pr, tt); return } }
   if a64_opt.try_pinned_ao(g, pr, st.b, st.c, tt): return
   emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_reg(1, 0); g.a.mov_reg(0, pr)
@@ -290,7 +296,7 @@ _emit_assign(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
   inn = g.sm.unwrap_opt(tt); isz = g.sm.ty_size(inn); ld64_fp(g, 14, aslot); g.a.add_sub_const(15, 14, isz, 16, false)
   g.a.ldr_uoff(0, 15, 1, 0); j_ok = g.a.reserve(); _store_coerced_at(g, st.c, inn, aslot)
   ld64_fp(g, 14, aslot); g.a.add_sub_const(15, 14, isz, 16, false); g.a.movz(0, 1, 0); g.a.str_uoff(0, 15, 1, 0); g.a.patch_cbnz_here(j_ok, 0); return
- if st.b == AO_MAX || st.b == AO_MIN { emit_coerce(g, st.c, tt, 0); ld64_fp(g, 14, aslot); ld_scalar(g, 1, 14, tt); _emit_minmax(g, 0, tt, st.b == AO_MAX); st_scalar(g, 0, 14, tt); return }
+ if st.b == AO_MAX || st.b == AO_MIN { emit_coerce(g, st.c, tt, 0); ld64_fp(g, 14, aslot); ld_scalar(g, 1, 14, tt); _emit_minmax(g, 0, 1, tt, st.b); st_scalar(g, 0, 14, tt); return }
  bop = ao_to_bo(st.b); if bop == 0 { bop = BO_ADD }
  emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_reg(1, 0); ld64_fp(g, 14, aslot); ld_scalar(g, 0, 14, tt)
  emit_bin_op(g, bop, tt); ld64_fp(g, 14, aslot); st_scalar(g, 0, 14, tt)

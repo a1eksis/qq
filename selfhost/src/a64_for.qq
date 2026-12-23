@@ -112,7 +112,7 @@ fp_unary_op(sm *tys.Sema, fid uint) uint:
 
 _emit_fp1(g *AGen, op, fd, fs uint) uses alloc:
  g.a.fp1(op, fd, fd); if op != 0x1e61c000 && op != 0x1e21c000 { return }
- dbl = op == 0x1e61c000; g.a.movz(16, if dbl: 0x7ff8 else: 0x7fc0, if dbl: 3 else: 1); g.a.fmov_to(dbl, fs, 16); g.a.fcmp(dbl, fd, fd); g.a.emit((if dbl: 0x1e600c00 else: 0x1e200c00) | (fs << 16) | (a64_asm.CC_VC << 12) | (fd << 5) | fd)
+ dbl = op == 0x1e61c000; g.a.movz(16, if dbl: 0x7ff8 else: 0x7fc0, if dbl: 3 else: 1); g.a.fmov_to(dbl, fs, 16); g.a.fcmp(dbl, fd, fd); g.a.fcsel(dbl, fd, fd, fs, a64_asm.CC_VC)
 
 try_fp_intrinsic(g *AGen, eid uint) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[eid]; ci = sm.einfo[ex.a]; if ci.rk != tys.RK_FN || ex.ival != 1: return false
@@ -200,12 +200,10 @@ emit_fp_to(g *AGen, eid, target_ty, depth uint) uses alloc mem:
    if cz.ok && _f_zero(cz.bits, cdbl): g.a.emit((if cdbl: 0x1e602008 else: 0x1e202008) | (_freg(depth + 2) << 5))
    else { emit_fp_to(g, ce.c, cty, depth + 3); g.a.fcmp(cdbl, _freg(depth + 2), _freg(depth + 3)) }
   else:
-   cc = a64_opt.int_cc(ce.a, sm.tys[cty].flag); ra = a64_reg.pinned_read(g, ce.b)
-   if ra == 0 { emit_val(g, ce.b, 0); ra = 0 }
-   imm = a64_reg.small_imm(sm, ce.c)
-   if imm <= 0xfff: g.a.cmp_imm(ra, imm)
-   else { rb = a64_reg.pinned_read(g, ce.c); if rb == 0 { if a64_reg.try_emit_simple(g, ce.c, 1) { rb = 1 } else { g.a.mov_reg(15, ra); ra = 15; emit_val(g, ce.c, 0); rb = 0 } }; g.a.cmp(ra, rb) }
-  g.a.emit((if edbl: 0x1e600c00 else: 0x1e200c00) | (fd1 << 16) | ((cc & 15) << 12) | (fd << 5) | fd)
+   cc = a64_opt.int_cc(ce.a, sm.tys[cty].flag); imm = a64_reg.small_imm(sm, ce.c)
+   if imm <= 0xfff { ra = a64_opt.lhs_reg(g, ce.b); g.a.cmp_imm(ra, imm) }
+   else: a64_opt.emit_cmp_regs(g, ce, sm.tys[cty])
+  g.a.fcsel(edbl, fd, fd, fd1, cc)
  else:
   op = ex.a
   if op == BO_MUL && edbl:
@@ -286,39 +284,57 @@ try_fp_to_reg(g *AGen, eid, pr, tt uint) bool uses alloc mem:
    norm_reg(g, pr, tt); return true
  false
 
-/// Direct FP compound assignment `pr op= rhs` for `a64_opt.try_pinned_ao`.
+_can_update(ao uint) bool: ao in AO_ADD,AO_SUB,AO_MUL,AO_DIV,AO_MIN,AO_MAX
+
+// Keep the old value (including its bits) on ties and unordered comparisons.
+pkg emit_fp_update(g *AGen, ao uint, dbl bool) uses alloc:
+ if ao == AO_MIN || ao == AO_MAX:
+  g.a.fcmp(dbl, 1, 0)
+  g.a.fcsel(dbl, 0, 1, 0, if ao == AO_MAX: a64_asm.CC_GT else: a64_asm.CC_MI)
+ else: _emit_fop(g, ao_to_bo(ao), dbl, 0, 0, 1)
+
+/// Direct FP compound assignment for a64_opt.try_pinned_ao.
 try_fp_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:
- op = if ao == AO_ADD: BO_ADD elif ao == AO_SUB: BO_SUB elif ao == AO_MUL: BO_MUL elif ao == AO_DIV: BO_DIV else: 0
- if op == 0: return false
+ if !_can_update(ao): return false
  dbl = g.sm.tys[tt].a == 64
  if can_fp_tree(g, rhs, tt, 1):
-  g.a.fmov_to(dbl, 0, pr); emit_fp_to(g, rhs, tt, 1); _emit_fop(g, op, dbl, 0, 0, 1); g.a.fmov_from(dbl, pr, 0); return true
- emit_coerce(g, rhs, tt, 0); g.a.fmov_to(dbl, 1, 0); g.a.fmov_to(dbl, 0, pr); _emit_fop(g, op, dbl, 0, 0, 1); g.a.fmov_from(dbl, pr, 0); true
+  g.a.fmov_to(dbl, 0, pr); emit_fp_to(g, rhs, tt, 1)
+ else:
+  emit_coerce(g, rhs, tt, 0); g.a.fmov_to(dbl, 1, 0); g.a.fmov_to(dbl, 0, pr)
+ emit_fp_update(g, ao, dbl); g.a.fmov_from(dbl, pr, 0); true
 
-/// Direct FP field/index assignment & compound-assign (`bs[i].vx -= dx * mj`, `p.f = expr`) without GPR ping-pong.
+/// Direct FP field/index assignment and compound assignment.
 try_fp_mem_assign(g *AGen, st Stmt, tt uint) bool uses alloc mem:
- if !g.sm.is_float(tt): return false
- op = if st.b == AO_SET: 0 elif st.b == AO_ADD: BO_ADD elif st.b == AO_SUB: BO_SUB elif st.b == AO_MUL: BO_MUL elif st.b == AO_DIV: BO_DIV else: NO
- if op == NO || !can_fp_tree(g, st.c, tt, 1): return false
- sm = g.sm; dbl = sm.tys[tt].a == 64; fc = a64_opt4.fold_field(sm, st.a)
+ sm = g.sm
+ if !sm.is_float(tt) || (st.b != AO_SET && !_can_update(st.b)) || !can_fp_tree(g, st.c, tt, 1): return false
+ dbl = sm.tys[tt].a == 64; fc = a64_opt4.fold_field(sm, st.a)
  if fc.kind == 0: return false
  br = 0; off = fc.off
- if fc.kind == 1 { br = self_base(g, 14) }
- elif fc.kind == 2 { if is_sp_param(g, fc.base) || is_ptr_param(g, fc.base) || is_sroa_loc(g, fc.base) || g.loc_reg[fc.base] != 0 { return false }; g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; br = 29; off = g.loc_off[fc.base] + fc.off }
- elif fc.kind == 3 { br = a64_reg.pinned_read(g, fc.base); if br == 0 { if !_no_fp_int_e(sm, g.cur_fn, fc.base, 0) || g.esp >= g.esp_lim { return false }; p0 = g.a.pos(); emit_val(g, fc.base, 0); br = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, br, p0); emit_fp_to(g, st.c, tt, 1); g.esp--; if op != 0 { _ldr_fp_uoff(g, dbl, 0, br, off); _emit_fop(g, op, dbl, 0, 0, 1); _str_fp_uoff(g, dbl, 0, br, off) } else { _str_fp_uoff(g, dbl, 1, br, off) }; return true } }
+ if fc.kind == 1: br = self_base(g, 14)
+ elif fc.kind == 2:
+  if is_sp_param(g, fc.base) || is_ptr_param(g, fc.base) || is_sroa_loc(g, fc.base) || g.loc_reg[fc.base] != 0: return false
+  g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }
+  br = 29; off += g.loc_off[fc.base]
+ elif fc.kind == 3: br = a64_reg.pinned_read(g, fc.base)
+ // Preserve a computed address across evaluation of the right-hand side.
+ save = br == 0 || br == 14
+ if save:
+  if g.esp >= g.esp_lim: return false
+  sr = 9 + g.esp
+  if br == 14: g.a.mov_reg(sr, br)
+  else:
+   if !_no_fp_int_e(sm, g.cur_fn, fc.base, 0): return false
+   p0 = g.a.pos()
+   if fc.kind != 3 && is_addr(g, fc.base): emit_addr(g, fc.base) else: emit_val(g, fc.base, 0)
+   a64_opt3.mov_from_x0(&g.a, sr, p0)
+  br = sr; g.esp++
+ emit_fp_to(g, st.c, tt, 1)
+ if save: g.esp--
+ if st.b == AO_SET: _str_fp_uoff(g, dbl, 1, br, off)
  else:
-  if !_no_fp_int_e(sm, g.cur_fn, fc.base, 0) || g.esp >= g.esp_lim: return false
-  p0 = g.a.pos(); if is_addr(g, fc.base): emit_addr(g, fc.base) else: emit_val(g, fc.base, 0)
-  br = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, br, p0)
-  emit_fp_to(g, st.c, tt, 1); g.esp--
-  if op != 0 { _ldr_fp_uoff(g, dbl, 0, br, off); _emit_fop(g, op, dbl, 0, 0, 1); _str_fp_uoff(g, dbl, 0, br, off) }
-  else { _str_fp_uoff(g, dbl, 1, br, off) }
-  return true
- if br == 14 && g.esp < g.esp_lim { g.a.mov_reg(9 + g.esp, 14); br = 9 + g.esp; g.esp++; emit_fp_to(g, st.c, tt, 1); g.esp-- }
- elif br == 14 { return false }
- else { emit_fp_to(g, st.c, tt, 1) }
- if op != 0 { _ldr_fp_uoff(g, dbl, 0, br, off); _emit_fop(g, op, dbl, 0, 0, 1); _str_fp_uoff(g, dbl, 0, br, off) }
- else { _str_fp_uoff(g, dbl, 1, br, off) }
+  _ldr_fp_uoff(g, dbl, 0, br, off)
+  emit_fp_update(g, st.b, dbl)
+  _str_fp_uoff(g, dbl, 0, br, off)
  true
 
 /// Post-emit Pass 0: frameless-leaf branch threading + target marking. Bit 0 = has_del, bit 1 = has_jtab.
@@ -365,6 +381,7 @@ _is_ep_tail(wp *word, tot, idx uint) bool { k = idx; trust { while k < tot { w =
 peep_fp_prom(wp *word, tp *uint, tot, body, pool_d, fp_bad uint, ret_x1 bool) (uint, bool):
  if fp_bad == 0xffffffff || pool_d == 0: return (pool_d, false)
  cand = 0x1ff8fffe & ~fp_bad; if ret_x1 { cand &= ~2 }; if cand == 0: return (pool_d, false)
+ stored = 0; copied = 0
  nw = (tot + 63) >> 6; rmode byte[31]; w_cnt uint[31]; r_cnt uint[31]; entry_def = 0; in_entry = true; i = body; pd = pool_d
  trust:
   while i < tot:
@@ -377,18 +394,36 @@ peep_fp_prom(wp *word, tp *uint, tot, body, pool_d, fp_bad uint, ret_x1 bool) (u
     if (w & 0xfc000000) == 0x14000000 { t = (i as int) + ((((w & 0x03ffffff) << 38) as int) >> 38); if t < 0 || (t as uint) >= tot: return (pool_d, false) }
     elif (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000 { r = w & 31; if r < 31: cand &= ~(1 << r) }
     i++; continue
+   // Only retarget STR after a matching FMOV establishes the width. The address stays in a GPR.
+   if (w & 0xbfc00000) == 0xb9000000:
+    cand &= ~(1 << ((w >> 5) & 31)); r = w & 31
+    if r < 31 && ((cand >> r) & 1) != 0:
+     if (rmode[r] as uint) != 1 + ((w >> 30) & 1): cand &= ~(1 << r)
+     else { stored |= 1 << r; r_cnt[r]++ }
+    i++; continue
    if (w & 0x7fbffc00) == 0x1e260000 { r = w & 31; if r < 31 && ((cand >> r) & 1) != 0 { rmode[r] |= ((w >> 31) + 1) as byte; w_cnt[r]++; if in_entry && r_cnt[r] == 0: entry_def |= 1 << r }; i++; continue }
    if (w & 0x7fbffc00) == 0x1e270000 { r = (w >> 5) & 31; if r < 31 && ((cand >> r) & 1) != 0 { rmode[r] |= ((w >> 31) + 1) as byte; r_cnt[r]++ }; i++; continue }
    if (w & 0xffffffe0) == 0xd2800000 { r = w & 31; if r < 31 && ((cand >> r) & 1) != 0 { w_cnt[r]++; if in_entry && r_cnt[r] == 0: entry_def |= 1 << r }; i++; continue }
-   if (w & 0xffe0ffe0) == 0xaa0003e0 { rd = w & 31; rm = (w >> 16) & 31; if rd == 0 && rm < 31 && ((cand >> rm) & 1) != 0 { r_cnt[rm]++ } elif rd >= 1 && rd < 31 && rm <= 7 && rd != rm { cand &= ~(1 << rm); if ((cand >> rd) & 1) != 0 { w_cnt[rd]++; if in_entry && r_cnt[rd] == 0: entry_def |= 1 << rd } } else { if rd < 31: cand &= ~(1 << rd); if rm < 31: cand &= ~(1 << rm) }; i++; continue }
+   if (w & 0xffe0ffe0) == 0xaa0003e0:
+    rd = w & 31; rm = (w >> 16) & 31
+    if rd == 0 && rm < 31 && ((cand >> rm) & 1) != 0: r_cnt[rm]++
+    elif rd >= 1 && rd < 31 && rm <= 7 && rd != rm:
+     cand &= ~(1 << rm); copied |= 1 << rd
+     if ((cand >> rd) & 1) != 0 { w_cnt[rd]++; if in_entry && r_cnt[rd] == 0: entry_def |= 1 << rd }
+    else { cand &= ~((1 << rd) | (1 << rm)) }
+    i++; continue
    if a64_macho.is_ep_insn(w) && _is_ep_tail(wp, tot, i) { i++; continue }
    m = cand; while m != 0 { r = ctz(m); m &= m - 1; if a64_asm.peep_rw_reg(w, r) != 0: cand ^= 1 << r }; i++
-  r2d byte[31]; prom = 0; m = cand
+  // An incoming argument copy may carry bits outside the stored width.
+  r2d byte[31]; prom = 0; m = cand & ~(stored & copied)
   while m != 0 && pd != 0 { r = ctz(m); m &= m - 1; rm = rmode[r] as uint; if (rm == 1 || rm == 2) && w_cnt[r] > 0 && r_cnt[r] > 0 && (r >= 8 || ((entry_def >> r) & 1) != 0 || a64_opt8.fp_not_live_in(wp, tp, tot, body, r)) { dk = ctz(pd); pd ^= 1 << dk; r2d[r] = dk as byte; prom |= 1 << r } }
   if prom == 0: return (pool_d, false)
   for k in body..tot:
    w = wp[k] as uint; if w == 0 || w == 0xd503201f: continue
-   if (w & 0x7fbffc00) == 0x1e260000 { r = w & 31; if r < 31 && ((prom >> r) & 1) != 0: wp[k] = ((if rmode[r] == 2: 0x1e604000 else: 0x1e204000) | (w & 0x3e0) | (r2d[r] as uint)) as word }
+   if (w & 0xbfc00000) == 0xb9000000:
+    r = w & 31
+    if ((prom >> r) & 1) != 0: wp[k] = ((w & 0xffffffe0) | 0x04000000 | (r2d[r] as uint)) as word
+   elif (w & 0x7fbffc00) == 0x1e260000 { r = w & 31; if r < 31 && ((prom >> r) & 1) != 0: wp[k] = ((if rmode[r] == 2: 0x1e604000 else: 0x1e204000) | (w & 0x3e0) | (r2d[r] as uint)) as word }
    elif (w & 0x7fbffc00) == 0x1e270000 { r = (w >> 5) & 31; if r < 31 && ((prom >> r) & 1) != 0: wp[k] = ((if rmode[r] == 2: 0x1e604000 else: 0x1e204000) | ((r2d[r] as uint) << 5) | (w & 31)) as word }
    elif (w & 0xffffffe0) == 0xd2800000 { r = w & 31; if r < 31 && ((prom >> r) & 1) != 0: wp[k] = (0x4f00e400 | (r2d[r] as uint)) as word }
    elif (w & 0xffe0ffe0) == 0xaa0003e0 { rd = w & 31; rm = (w >> 16) & 31; if rd == 0 && rm < 31 && ((prom >> rm) & 1) != 0 { wp[k] = ((if rmode[rm] == 2: 0x9e660000 else: 0x1e260000) | ((r2d[rm] as uint) << 5)) as word } elif rd >= 1 && rd < 31 && rm <= 7 && rd != rm && ((prom >> rd) & 1) != 0 { wp[k] = ((if rmode[rd] == 2: 0x9e670000 else: 0x1e270000) | (rm << 5) | (r2d[rd] as uint)) as word } }

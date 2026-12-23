@@ -211,6 +211,21 @@ emit_int_rr(g *AGen, op, cty, lr, rr uint) bool uses alloc:
  enc = if op == BO_MUL: 0x9b007c00 else: _alu_enc(op)
  g.a.rrr(if !ct.flag && ct.a == 32: enc & 0x7fffffff else: enc, 0, lr, rr); true
 
+// A computed right operand may use any scratch register. Protect the left one across it.
+pkg emit_cmp_regs(g *AGen, ex Expr, ct tys.Ty) uses alloc mem:
+ start = g.a.pos(); left = lhs_reg(g, ex.b); right = pinned_read(g, ex.c)
+ if right != 0 { g.a.cmp(left, right); return }
+ c = const_u64(g.sm, ex.c)
+ if c.ok { r = load_imm64(g, 1, a64_chk.norm_const(c.v, ct)); g.a.cmp(left, r); return }
+ if try_emit_simple(g, ex.c, 1) { g.a.cmp(left, 1); return }
+ if is_call_free(g.sm, g.cur_fn, ex.c):
+  if left != 0 { a64_expr.emit_val(g, ex.c, 0); g.a.cmp(left, 0); return }
+  if g.esp < g.esp_lim:
+   sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, start)
+   a64_expr.emit_val(g, ex.c, 0); g.esp--; g.a.cmp(sr, 0); return
+ slot = alloc_tmp(g, 8, 8); st64_fp(g, left, slot)
+ a64_expr.emit_val(g, ex.c, 0); ld64_fp(g, 1, slot); g.a.cmp(1, 0)
+
 /// Emits a fused compare/test + conditional branch; jumps when `cond` equals `on_true`.
 emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
  ex = g.sm.ctx.exprs[cond]; ei = g.sm.einfo[cond]
@@ -233,19 +248,7 @@ emit_br_if(g *AGen, cond uint, on_true bool) BrFix uses alloc mem:
    if sg && ct.a == 64 { nc = const_u64(g.sm, ex.c); if nc.ok && nc.v >= 0xfffffffffffff001 { lr = lhs_reg(g, ex.b); g.a.adds_imm(31, lr, 0 - nc.v); return BrFix{idx=g.a.reserve() cc=cc reg=0} } }
    il = small_imm(g.sm, ex.b)
    if il <= 0xfff { fop = if ex.a == BO_LT: BO_GT elif ex.a == BO_LE: BO_GE elif ex.a == BO_GT: BO_LT elif ex.a == BO_GE: BO_LE else: ex.a; rr = lhs_reg(g, ex.c); if il == 0 && (fop == BO_EQ || fop == BO_NE || (!sg && (fop == BO_GT || fop == BO_LE))) { return BrFix{idx=g.a.reserve() cc=if (fop == BO_EQ || fop == BO_LE) == on_true: 16 else: 17 reg=rr} }; fcc = int_cc(fop, sg); if !on_true { fcc ^= 1 }; g.a.cmp_imm(rr, il); return BrFix{idx=g.a.reserve() cc=fcc reg=0} }
-   pr = pinned_read(g, ex.b)
-   if pr != 0:
-    qr = pinned_read(g, ex.c)
-    if qr != 0 { g.a.cmp(pr, qr); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-    hc = const_u64(g.sm, ex.c); if hc.ok { r1 = load_imm64(g, 1, a64_chk.norm_const(hc.v, ct)); g.a.cmp(pr, r1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-    if try_emit_simple(g, ex.c, 1) { g.a.cmp(pr, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-    if is_call_free(g.sm, g.cur_fn, ex.c) { a64_expr.emit_val(g, ex.c, 0); g.a.cmp(pr, 0); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   p0 = g.a.pos(); a64_expr.emit_val(g, ex.b, 0)
-   qr2 = pinned_read(g, ex.c); if qr2 != 0 { g.a.cmp(0, qr2); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   hc2 = const_u64(g.sm, ex.c); if hc2.ok { r1 = load_imm64(g, 1, a64_chk.norm_const(hc2.v, ct)); g.a.cmp(0, r1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   if try_emit_simple(g, ex.c, 1) { g.a.cmp(0, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   if g.esp < g.esp_lim && is_call_free(g.sm, g.cur_fn, ex.c) { sr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, sr, p0); a64_expr.emit_val(g, ex.c, 0); g.esp--; g.a.cmp(sr, 0); return BrFix{idx=g.a.reserve() cc=cc reg=0} }
-   ls = alloc_tmp(g, 8, 8); st64_fp(g, 0, ls); a64_expr.emit_val(g, ex.c, 0); g.a.mov_reg(1, 0); ld64_fp(g, 0, ls); g.a.cmp(0, 1); return BrFix{idx=g.a.reserve() cc=cc reg=0}
+   emit_cmp_regs(g, ex, ct); return BrFix{idx=g.a.reserve() cc=cc reg=0}
  pr = pinned_of(g, cond)
  if pr != 0 && !g.sm.is_opt(ei.ty): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=pr}
  if a64_inl.try_inline_ropt(g, cond) || a64_call.emit_reg_opt_call(g, cond): return BrFix{idx=g.a.reserve() cc=if on_true: 17 else: 16 reg=1}

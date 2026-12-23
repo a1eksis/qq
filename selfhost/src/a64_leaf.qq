@@ -85,6 +85,11 @@ pkg params_ok(sm *Sema, start, n uint) bool:
   if !is_scalar(sm,pt) && !(sm.tys[pt].kind in K_STR,K_BYTES,K_SLICE): return false
  true
 
+// Byte packing can collapse into a single load. Give an OR tail the same budget after a guard.
+_tail_limit(sm *Sema, id, used, limit uint) uint:
+ e = sm.ctx.exprs[id]
+ if e.kind == EK_BINARY && e.a == BO_OR: used + 72 else: limit
+
 /// Up to six statements, or fourteen for a single f64 argument.
 pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem:
  if fid == cur_fn: return false
@@ -100,7 +105,7 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem
   if f.nlocals > f.par_n: return false
   sid0 = sm.ctx.ids[bs]; be = body_expr(sm, sid0)
   if be == NO { if !allow_if || !is_scalar(sm, f.ret): return false; iid = tail_if(sm, sid0); nodes = 0; return iid != NO && _is_pure_if_id(sm, iid, f.ret, 22, &nodes) }
-  bee = sm.ctx.exprs[be]; nodes = 0; return expr_ok(sm, be, 0, if bee.kind == EK_BINARY && bee.a == BO_OR: 72 else: 28, &nodes, allow_if)
+  nodes = 0; return expr_ok(sm, be, 0, _tail_limit(sm, be, 0, 28), &nodes, allow_if)
  lim = if big_f64: 160 elif bn <= 2: 28 elif f.ret == T_F64: 96 else: 48; nodes = 0; nl = f.par_n
  for k..(bn - 1):
   sid = sm.ctx.ids[bs + k]; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
@@ -120,7 +125,9 @@ pkg can_inline_fn(sm *Sema, cur_fn, fid uint, is_m, allow_if bool) bool uses mem
    nl++
  if nl != f.nlocals: return false
  lsid = sm.ctx.ids[bs + bn - 1]; be = body_expr(sm, lsid)
- if be != NO: return expr_ok(sm, be, 0, lim, &nodes, allow_if)
+ if be != NO:
+  if bn == 2 && sm.ctx.stmts[sm.ctx.ids[bs]].kind == SK_IF: lim = _tail_limit(sm, be, nodes, lim)
+  return expr_ok(sm, be, 0, lim, &nodes, allow_if)
  if !allow_if || !is_scalar(sm, f.ret): return false
  iid = tail_if(sm, lsid); iid != NO && _is_pure_if_id(sm, iid, f.ret, lim, &nodes)
 

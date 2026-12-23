@@ -33,8 +33,22 @@ rgba(r, g, b, a byte) word:
 rgb(r, g, b byte) word: rgba(r, g, b, 255)
 
 // A snapshot belongs to this page. Keep it separate from numbered slots used by older apps.
-struct _State: name str, size, n uint, data uint[64]
+struct _State: name str, size, n uint, data uint[64], shape uint[4]
 mut _state _State
+
+_leaf_code<T>(unused const *T) byte:
+ if T.kind == "bool": 1
+ elif T.kind == "uint": (2 + (T.size >> 1)) as byte
+ elif T.kind == "int": (7 + (T.size >> 1)) as byte
+ elif T.kind == "float": (12 + (T.size >> 2)) as byte
+ else: 0
+
+_shape_set(s *_State, i uint, code byte) uses state:
+ slot = i >> 4; shift = (i & 15) << 2; mask = 0xf << shift
+ s.shape[slot] = (s.shape[slot] & ~mask) | ((code as uint) << shift)
+
+_shape_get(s const *_State, i uint) byte uses state:
+ ((s.shape[i >> 4] >> ((i & 15) << 2)) & 0xf) as byte
 
 _put<T>(s *_State, v const *T) bool:
  if T.has_close: return false
@@ -44,6 +58,9 @@ _put<T>(s *_State, v const *T) bool:
   for i..(*v).len: if !_put(s, &(*v)[i]): return false
  else:
   if s.n == s.data.len: return false
+  code = _leaf_code<T>(v)
+  if code == 0: return false
+  _shape_set(s, s.n, code)
   if T.kind == "bool" || T.kind == "uint" || T.kind == "int": s.data[s.n] = *v as uint
   elif T.kind == "float": s.data[s.n] = math.f64_bits(*v as f64)
   else: return false
@@ -58,6 +75,7 @@ _get<T>(s const *_State, i *uint, v *T) bool:
   for j..(*v).len: if !_get(s, i, &(*v)[j]): return false
  else:
   if *i >= s.n: return false
+  if _shape_get(s, *i) != _leaf_code<T>(v): return false
   x = s.data[*i]
   if T.kind == "bool": *v = x != 0
   elif T.kind == "uint" || T.kind == "int": *v = x as T

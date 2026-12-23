@@ -1,0 +1,102 @@
+/// Dynamic AArch64 memmove. Constant sizes stay in the normal builtin path.
+import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
+
+_args(g *AGen, dst, src, n uint) uses alloc mem:
+ sm = g.sm
+ if a64_reg.can_simple(sm, src, sm.einfo[src].ty) && a64_reg.can_simple(sm, n, sm.einfo[n].ty) && a64_reg.pinned_read(g, src) != 0 && a64_reg.pinned_read(g, n) > 1:
+  a64_expr.emit_val(g, dst, 0)
+  _= a64_reg.try_emit_simple(g, src, 1); _= a64_reg.try_emit_simple(g, n, 2)
+ elif g.esp + 2 <= g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, src) && a64_opt.is_call_free(sm, g.cur_fn, n):
+  r = 9 + g.esp
+  p = g.a.pos(); a64_expr.emit_val(g, dst, 0); g.esp++; a64_opt3.mov_from_x0(&g.a, r, p)
+  p = g.a.pos(); a64_expr.emit_val(g, src, 0); g.esp++; a64_opt3.mov_from_x0(&g.a, r+1, p)
+  p = g.a.pos(); a64_expr.emit_val(g, n, 0); g.esp -= 2; a64_opt3.mov_from_x0(&g.a, 2, p)
+  g.a.mov_reg(0, r); g.a.mov_reg(1, r+1)
+ else:
+  d = alloc_tmp(g, 8); a64_expr.emit_val(g, dst, 0); st64_fp(g, 0, d)
+  s = alloc_tmp(g, 8); a64_expr.emit_val(g, src, 0); st64_fp(g, 0, s)
+  a64_expr.emit_val(g, n, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, d); ld64_fp(g, 1, s)
+
+// Each 64-byte step advances one end. The last step leaves 193..256 bytes.
+_blocks(a *Asm, back bool) uses alloc:
+ src = if back: 14 else: 1
+ dst = if back: 15 else: 0
+ off int = if back: -64 else: 0
+ top = a.pos()
+ a.ldp_q_off(16, 17, src, off); a.ldp_q_off(18, 19, src, off+32)
+ a.stp_q_off(16, 17, dst, off); a.stp_q_off(18, 19, dst, off+32)
+ if back { a.sub_imm(src, src, 64); a.sub_imm(dst, dst, 64) }
+ else { a.add_imm(src, src, 64); a.add_imm(dst, dst, 64) }
+ a.subs_imm(16, 16, 64); a.b_cc(CC_HI, (top as int) - (a.pos() as int))
+
+// Emit up to four pairs of 32-byte ends. All loads precede all stores.
+_pairs(a *Asm, i uint) uses alloc:
+ q = 16 + 4*i; off = (i * 32) as int
+ a.ldp_q_off(q, q+1, 1, off); a.ldp_q_off(q+2, q+3, 14, -32-off)
+ if i < 3:
+  a.cmp_imm(2, 64*(i+1)); done = a.reserve()
+  _pairs(a, i+1)
+  a.patch_cc_here(done, CC_LS)
+ a.stp_q_off(q, q+1, 0, off); a.stp_q_off(q+2, q+3, 15, -32-off)
+
+_vectors(a *Asm) uses alloc:
+ a.subs_imm(16, 2, 256); small = a.reserve()
+ a.cmp(17, 2); back = a.reserve() // unsigned dst-src < n
+ _blocks(a, false); next = a.reserve()
+ a.patch_cc_here(back, CC_LO); _blocks(a, true)
+ a.patch_b_here(next); a.patch_cc_here(small, CC_LS)
+ // After the loop we need all four pairs, so the original length in x2 still works.
+ _pairs(a, 0)
+
+_ends(a *Asm, width uint) uses alloc:
+ off = -(width as int)
+ a.ldr_uoff(16, 1, width, 0); a.ldur_w(17, 14, width, off)
+ a.str_uoff(16, 0, width, 0); a.stur_w(17, 15, width, off)
+
+// On entry x0,x1 are the starts, x15,x14 are the ends, x2 is in 1..31.
+_small(a *Asm) uses alloc:
+ lt16 = a.reserve()
+ a.ldp_off(16, 17, 1, 0); a.ldp_off(1, 2, 14, -16)
+ a.stp_off(1, 2, 15, -16); a.stp_off(16, 17, 0, 0); d16 = a.reserve()
+ a.patch_tbz_here(lt16, 2, 4); lt8 = a.reserve(); _ends(a, 8); d8 = a.reserve()
+ a.patch_tbz_here(lt8, 2, 3); lt4 = a.reserve(); _ends(a, 4); d4 = a.reserve()
+ a.patch_tbz_here(lt4, 2, 2)
+ a.ldr_uoff(16, 1, 1, 0); a.ldur_w(17, 14, 1, -1)
+ a.lsr_imm(14, 2, 1); a.ldr_reg_u(2, 1, 14, 1)
+ a.str_uoff(16, 0, 1, 0); a.stur_w(17, 15, 1, -1); a.str_reg(2, 0, 14, 1)
+ a.patch_b_here(d16); a.patch_b_here(d8); a.patch_b_here(d4)
+
+_emit(g *AGen) uses alloc:
+ raw = g.is_raw; linux = g.is_linux; a = &g.a
+ a.subs(17, 0, 1); a.ccmp(2, 31, 4, CC_NE); noop = a.reserve() // dst == src or n == 0
+ large = NO; back = NO; done = NO
+ if raw:
+  // Freestanding code stays scalar. Its runtime handles backward copies.
+  a.cmp_imm(2, 512); large = a.reserve(); a.cmp(17, 2); back = a.reserve()
+  a.cmp_imm(2, 32); skip = a.reserve(); top = a.pos()
+  a.ldp_off(16, 17, 1, 16); a.ldp_post(14, 15, 1, 32)
+  a.stp_off(14, 15, 0, 0); a.stp_off(16, 17, 0, 16); a.add_imm(0, 0, 32)
+  a.sub_imm(2, 2, 32); a.cmp_imm(2, 32); a.b_cc(CC_HS, (top as int) - (a.pos() as int))
+  done = a.reserve(); a.patch_cc_here(skip, CC_LO)
+ a.add(14, 1, 2); a.add(15, 0, 2)
+ if !raw:
+  a.cmp_imm(2, 32); tail = a.reserve()
+  if !linux { a.cmp_imm(2, 1024); large = a.reserve() }
+  _vectors(a); done = a.reserve(); a.patch_cc_here(tail, CC_LO)
+ _small(a)
+ if large != NO:
+  skip = a.reserve(); a.patch_cc_here(large, CC_HI)
+  if raw: a.patch_cc_here(back, CC_LO)
+  call_rt(g, a64_rt.RT_MEMMOVE); g.a.patch_b_here(skip)
+ g.a.patch_cc_here(noop, CC_EQ)
+ if raw: g.a.patch_cbz_here(done, 2)
+ else: g.a.patch_b_here(done)
+
+pkg try_emit(g *AGen, eid uint) bool uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]
+ if ex.kind != EK_CALL || ex.ival != 3 || sm.einfo[eid].fallible || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return false
+ ci = sm.einfo[ex.a]; if ci.rk != RK_BUILTIN || ci.r1 != BI_MEMCPY: return false
+ n = sm.ctx.cargs[ex.d+2].val
+ if a64_opt.const_u64(sm, n).ok: return false
+ _args(g, sm.ctx.cargs[ex.d].val, sm.ctx.cargs[ex.d+1].val, n)
+ _emit(g); true

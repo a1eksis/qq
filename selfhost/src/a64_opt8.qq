@@ -248,27 +248,6 @@ writes_reg8(w, r uint) bool:
 
 _str_u(a *Asm, rt, rn, rm, w uint) uses alloc { s = if w == 8: 3 elif w == 4: 2 else: 0; a.emit((s << 30) | 0x38206800 | (rm << 16) | (rn << 5) | rt) }
 
-/// Emits fast inline overlap-safe `memmove` for `n <= 512` (32B ldp/stp loop + 1..31B head/tail) with `RT_MEMMOVE` fallback.
-try_fast_memcpy(g *AGen, eid uint) bool uses alloc mem:
- sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind != EK_CALL || ex.ival != 3 || ei.fallible || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return false
- ci = sm.einfo[ex.a]; if ci.rk != RK_BUILTIN || ci.r1 != BI_MEMCPY: return false
- a0 = sm.ctx.cargs[ex.d].val; a1 = sm.ctx.cargs[ex.d + 1].val; a2 = sm.ctx.cargs[ex.d + 2].val
- if a64_opt.const_u64(sm, a2).ok: return false
- t1 = sm.einfo[a1].ty; t2 = sm.einfo[a2].ty
- if a64_reg.can_simple(sm, a1, t1) && a64_reg.can_simple(sm, a2, t2) && a64_reg.pinned_read(g, a1) != 0 && a64_reg.pinned_read(g, a2) != 0 && a64_reg.pinned_read(g, a2) != 1:
-  a64_expr.emit_val(g, a0, 0); _= a64_reg.try_emit_simple(g, a1, 1); _= a64_reg.try_emit_simple(g, a2, 2)
- else { s0 = alloc_tmp(g, 8); a64_expr.emit_val(g, a0, 0); st64_fp(g, 0, s0); s1 = alloc_tmp(g, 8); a64_expr.emit_val(g, a1, 0); st64_fp(g, 0, s1); a64_expr.emit_val(g, a2, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, s0); ld64_fp(g, 1, s1) }
- a = &g.a; j_z = a.reserve(); a.cmp(0, 1); j_eq = a.reserve(); a.cmp_imm(2, 512); j_hi = a.reserve(); a.sub(16, 0, 1); a.cmp(16, 2); j_ov = a.reserve(); a.cmp_imm(2, 32); j_lt32 = a.reserve()
- lp32 = a.pos(); a.ldp_off(14, 15, 1, 0); a.ldp_off(16, 17, 1, 16); a.stp_off(14, 15, 0, 0); a.stp_off(16, 17, 0, 16); a.add_imm(1, 1, 32); a.add_imm(0, 0, 32); a.sub_imm(2, 2, 32); a.cmp_imm(2, 32); a.b_cc(CC_HS, (lp32 as int) - (a.pos() as int))
- j_z2 = a.reserve(); a.patch_cc_here(j_lt32, CC_LO); a.cmp_imm(2, 16); j_lt16 = a.reserve()
- a.ldp_off(14, 15, 1, 0); a.sub_imm(16, 2, 16); a.add(17, 1, 16); a.ldp_off(1, 2, 17, 0); a.stp_off(14, 15, 0, 0); a.add(17, 0, 16); a.stp_off(1, 2, 17, 0); j_d16 = a.reserve()
- a.patch_cc_here(j_lt16, CC_LO); a.cmp_imm(2, 8); j_lt8 = a.reserve(); a.ldr_uoff(14, 1, 8, 0); a.sub_imm(16, 2, 8); a.ldr_reg_u(15, 1, 16, 8); a.str_uoff(14, 0, 8, 0); _str_u(a, 15, 0, 16, 8); j_d8 = a.reserve()
- a.patch_cc_here(j_lt8, CC_LO); a.cmp_imm(2, 4); j_lt4 = a.reserve(); a.ldr_uoff(14, 1, 4, 0); a.sub_imm(16, 2, 4); a.ldr_reg_u(15, 1, 16, 4); a.str_uoff(14, 0, 4, 0); _str_u(a, 15, 0, 16, 4); j_d4 = a.reserve()
- a.patch_cc_here(j_lt4, CC_LO); a.ldr_uoff(14, 1, 1, 0); a.sub_imm(16, 2, 1); a.ldr_reg_u(15, 1, 16, 1); a.lsr_imm(17, 2, 1); a.ldr_reg_u(2, 1, 17, 1); a.str_uoff(14, 0, 1, 0); _str_u(a, 15, 0, 16, 1); _str_u(a, 2, 0, 17, 1); j_d1 = a.reserve()
- a.patch_cc_here(j_hi, CC_HI); a.patch_cc_here(j_ov, CC_LO); call_rt(g, a64_rt.RT_MEMMOVE)
- a2p = &g.a; a2p.patch_cbz_here(j_z, 2); a2p.patch_cc_here(j_eq, CC_EQ); a2p.patch_cbz_here(j_z2, 2); a2p.patch_b_here(j_d16); a2p.patch_b_here(j_d8); a2p.patch_b_here(j_d4); a2p.patch_b_here(j_d1); true
-
 /// 16B/8B overlap-safe word-copy prefix for `for i..n: dp[i] = sp[i]` (`*byte` pointers), leaving `0..7` tail bytes.
 try_word_copy_for(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses alloc mem:
  sm = g.sm; if st.flag || st.d != 1 || a64_reg.small_imm(sm, st.a) != 0: return

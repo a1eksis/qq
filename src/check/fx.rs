@@ -113,6 +113,8 @@ pub(super) struct FnCtx {
     pub recv: Option<StructId>,
     pub recv_enum: Option<EnumId>,
     pub scopes: super::locals::Locals,
+    // Inference also needs read-only places, before the final ExprRes table exists.
+    pub read_only: FxSet<ExprId>,
     pub captures: Vec<ScopeBinding>,
     pub withs: Vec<(String, StructId)>,
     pub type_subst: FxMap<String, TyId>,
@@ -148,7 +150,7 @@ impl FnCtx {
         self.empty_return = None;
         self.discard_tail = false;
         self.tail_mode = MODE_VAL;
-        self.scopes.clear(); self.captures.clear(); self.withs.clear();
+        self.scopes.clear(); self.read_only.clear(); self.captures.clear(); self.withs.clear();
         if !self.type_subst.is_empty() { self.type_subst.clear(); }
         (self.used_effects, self.type_effects) = (Effects::EMPTY, Effects::EMPTY);
         if !self.raised_errs.is_empty() { self.raised_errs.clear(); }

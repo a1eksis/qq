@@ -1,5 +1,5 @@
 use super::collect::Checker;
-use super::fx::{ConstVal, FnCtx, FxMap};
+use super::fx::{ConstVal, FxMap};
 use super::*;
 
 pub(super) fn parse_rf_ty(name: &str) -> Option<TyId> {
@@ -286,20 +286,6 @@ impl Checker<'_> {
             "is_float" => (self.types.bool_, ConstVal::Int(i128::from(self.types.is_float(ty)))),
             _ => return None,
         })
-    }
-
-    pub(super) fn is_const_str_expr(&self, arena: &Arena, ctx: &FnCtx, id: ExprId) -> bool {
-        if matches!(self.expr_res.get(&id), Some(ExprRes::ConstStr(_))) { return true; }
-        match arena.get_expr(id).0 {
-            Expr::Ident(n) if ctx.lookup(n).is_none() && ctx.lookup_capture(n).is_none() && self.lookup_implicit_field(ctx, n).is_none() => {
-                self.consts[ctx.module].get(n).is_some_and(|&(t, _, _)| t == self.types.str_)
-                    || matches!(self.find_imported_mod_ro(ctx.module, n, Self::has_const),
-                        Ok(Some(tmi)) if self.consts[tmi].get(n).is_some_and(|&(t, _, _)| t == self.types.str_))
-            }
-            Expr::Field { base, name } => self.as_mod_prefix(arena, ctx, *base)
-                .is_some_and(|(tmi, _)| self.consts[tmi].get(name).is_some_and(|&(t, _, _)| t == self.types.str_)),
-            _ => false,
-        }
     }
 
     pub(super) fn rf_eval_type(&mut self, arena: &Arena, id: ExprId, ec: &ExpCtx) -> Option<TyId> {

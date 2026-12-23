@@ -318,6 +318,45 @@ f():
 """, min_count=2, selfhost_strict=True,
     ),
     Case(
+        "computed_place_write", "cap", "check", "err:E114",
+        """row() uint[2]: [1,2]
+f(s []uint,b bytes,t str) uses mem:
+ s.ptr=s.ptr
+ b.len++
+ t.len=1
+ row().len+=1
+ p=&s.len
+ *p=0
+""", min_count=5, selfhost_strict=True,
+    ),
+    Case(
+        "computed_place_address", "cap", "check", "err:E116",
+        """const K uint=2
+row() uint[2]: [1,2]
+write(p *uint): *p=0
+bind(p **uint): _=p
+f(a uint[2],s []uint) uses mem:
+ bind(&a.ptr)
+ write(&s.len)
+ write(&row().len)
+ write(&K)
+ write(&uint.size)
+ write(&alignof(K))
+""", min_count=6, must_contain=("got 'const **uint'", "got 'const *uint'"), selfhost_strict=True,
+    ),
+    Case(
+        "computed_place_pointee", "cap", "check", "pass",
+        """struct Row: ptr *uint, len,size uint
+bump(p *uint): *p+=1
+f(r *Row,s []uint) uses mem:
+ r.len++
+ bump(&r.size)
+ r.ptr=s.ptr
+ *s.ptr=1
+ bump(&s.ptr[0])
+""", selfhost_strict=True,
+    ),
+    Case(
         "deep_binding_write", "cap", "check", "err:E114",
         deep_types + f"""struct S70: value uint
 f(rows []S0):

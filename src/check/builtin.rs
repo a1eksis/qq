@@ -21,6 +21,7 @@ impl Checker<'_> {
             let ty = call.args.first().map_or(self.types.error, |a| {
                 self.resolve_type_expr_node(call.arena, ctx, a.value).unwrap_or_else(|| self.check_expr(call.arena, ctx, a.value, None))
             });
+            ctx.read_only.insert(call.id);
             if ctx.report { let r = self.size_align_res(ty, b == Builtin::SizeOf); self.expr_res.insert(call.id, r); }
             return self.types.u64_;
         }

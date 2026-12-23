@@ -13,6 +13,7 @@ impl Checker<'_> {
             && let Some(ty) = self.resolve_type_expr_node(arena, ctx, base)
             && let Some((rty, cv)) = self.eval_type_prop(ty, name, crate::check::reflect::PropSite::of(arena, base, &ctx.type_subst))
         {
+            ctx.read_only.insert(id);
             if ctx.report {
                 let res = match (name, cv) {
                     ("size", crate::check::fx::ConstVal::Int(v)) => ExprRes::TypeSize(v as u64),
@@ -37,6 +38,7 @@ impl Checker<'_> {
         }
         let bt = self.check_expr(arena, ctx, base, None);
         if (name == "len" || name == "ptr") && (self.types.is_slice_like(bt) || matches!(self.types.get(bt), Ty::Array { .. })) {
+            ctx.read_only.insert(id);
             if name == "len" {
                 if ctx.report {
                     let res = match self.expr_res.get(&base) {
@@ -71,6 +73,7 @@ impl Checker<'_> {
             }
         }
         if (name == "size" || name == "align" || name == "has_close") && bt != self.types.error {
+            ctx.read_only.insert(id);
             if name == "has_close" { let h = u64::from(self.has_close(bt)); if ctx.report { self.expr_res.insert(id, ExprRes::Const(h)); } return self.types.bool_; }
             if ctx.report { let r = self.size_align_res(bt, name == "size"); self.expr_res.insert(id, r); }
             return self.types.u64_;

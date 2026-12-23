@@ -278,10 +278,12 @@ impl Checker<'_> {
             return Some(self.global_ty(ctx, gid));
         }
         if let Some(&(ct, cv, _)) = self.consts[tmi].get(name) {
+            ctx.read_only.insert(id);
             return Some(self.check_const_ref(ctx, id, tmi, name, ct, cv, exp, span));
         }
         if let Some(&idx) = self.const_array_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);
+            ctx.read_only.insert(id);
             if ctx.report { self.expr_res.insert(id, ExprRes::ConstArray(idx)); }
             return Some(self.const_arrays[idx as usize].ty);
         }
@@ -309,8 +311,11 @@ impl Checker<'_> {
     // Binding immutability and packed layout follow inline storage. Deep const
     // still applies after crossing a pointer or a view into separate storage.
     fn place_qualifiers(&self, arena: &Arena, ctx: &FnCtx, mut id: ExprId) -> (bool, bool) {
+        let root = id;
         let (mut inline, mut packed) = (true, false);
         let read_only = loop {
+            // A slice's .ptr is read-only. Its pointee follows the pointer type.
+            if ctx.read_only.contains(&id) && (id == root || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }))) { break true; }
             let base = match arena.get_expr(id).0 {
                 Expr::Ident(n) => {
                     if let Some(b) = ctx.binding(n) { break inline && b.2.immutable(); }
@@ -325,11 +330,10 @@ impl Checker<'_> {
                                 Ty::Ptr { is_const, .. } => *is_const, _ => inline && b.2.immutable(),
                             });
                         }
-                        None => break self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id),
+                        None => break false,
                     }
                 }
                 Expr::Field { base, .. } => {
-                    if self.is_const_array_expr(arena, ctx, id) || self.is_const_str_expr(arena, ctx, id) { break true; }
                     let bt = self.expr_ty[base.0 as usize];
                     if inline && bt != NO_TY && let Some((s, _)) = self.types.struct_id_of(bt) { packed |= self.types.structs[s.0 as usize].packed; }
                     inline &= self.is_ty(*base, |t| matches!(t, Ty::Struct(_)));

@@ -160,7 +160,7 @@ main() uses io:
         assert p.returncode == 1 and "qq trap 0x1" in p.stderr, p
 
 
-def check_uniforms(runtime: Path) -> None:
+def check_gl_views(runtime: Path) -> None:
     subprocess.run(["node", "--input-type=module", "-e", r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -169,6 +169,7 @@ const {createWebImports} = await import('data:text/javascript;base64,' + js);
 const mem = new WebAssembly.Memory({initial:1});
 const calls = [];
 const gl = {uniform4fv: (_, ...args) => calls.push(args), getError: () => 0};
+gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
 const body = {getContext: () => gl, addEventListener() {}};
 const {env} = createWebImports({body}, {mem});
 const id = env.webgl_open(env.web_body(), 0, 0);
@@ -182,6 +183,10 @@ for (const pages of [0, 1, 0]) {
   const [[view, start, n], [next, last], [empty, offset]] = calls.splice(0);
   assert(view instanceof Float32Array && view.buffer === mem.buffer && view === next);
   assert.deepEqual([start, n, last, empty.length, offset], [3, 4, end/4-4, 0, 0]);
+  env.webgl_get_buffer_sub_data(id, 0, 0, end-13, 13);
+  const [dst, dstOffset] = calls.pop();
+  assert.equal(dst.buffer, mem.buffer);
+  assert.deepEqual([dst.byteOffset, dst.byteLength, dstOffset], [end-13, 13, 0]);
   for (const [p, count] of [[5, 0], [5, 4], [end-12, 4], [0, -1]]) {
     send(p, count);
     assert.equal(env.webgl_get_error(id), 0x0501);
@@ -245,7 +250,7 @@ def main() -> None:
                                 *lifecycle, "-o", plain / name, probe], cwd=ROOT, env=env, check=True, timeout=60)
                 result = subprocess.check_output([qq, "run", "-t", "web", *mode, probe], cwd=ROOT, env=env, timeout=60)
                 assert result.strip() == b"UNAVAILABLE", result
-            check_uniforms(plain / "graphics/qq_web.js")
+            check_gl_views(plain / "graphics/qq_web.js")
             simd = ["--wasm-simd"] if release else []
             subprocess.run([qq, "build", "-t", "wasm32", *mode, *simd, "--verify-output", "--export", "prepare",
                             "--export", "mix", "-o", plain / "mix.wasm", ROOT / "bench/web_mixer.qq"],

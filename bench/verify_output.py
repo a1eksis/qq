@@ -226,19 +226,18 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
         u = imm & 0x1FFFFF
         return (((u >> 20) & 1) << 31) | (((u >> 1) & 1023) << 21) | (((u >> 11) & 1) << 20) | (((u >> 12) & 255) << 12) | (rd << 7) | 0x6F
 
-    def valid_merge(name, code):
-        assert entry_idx + len(code) <= len(words), (name, entry_idx, len(code), len(words))
-        patches = [(entry_idx + i, word) for i, word in enumerate(code)]
-        run_probe(probe_exe, "riscv64-linux", with_patch(patches), td, name, None)
+    def check_entry(name, code, expected=None):
+        # Prepend the test entry. Overwriting a short _start can span two functions.
+        run_probe(probe_exe, "riscv64-linux", rv64_test_elf(code + words), td, name, expected)
 
     # A conditional branch reaches the same return with t6 unknown on both paths.
     # The stale values are 12 and 0, so the verifier must merge using t6_ok.
-    valid_merge("merge_with_invalid_t6",
+    check_entry("merge_with_invalid_t6",
                 [0x00050863, 0x00C10F93, 0x00000F93, 0x0080006F, 0x00000F93, 0x00008067])
 
     # Save s0 before branching, then restore it on each path. The restores clear
     # the frame-pointer validity flag while leaving stale values 0 and 12.
-    valid_merge("merge_with_invalid_s0",
+    check_entry("merge_with_invalid_s0",
                 [0xFF010113, 0x00813423, 0x00050863, 0x01010413, 0x00813403,
                  0x00C0006F, 0x01C10413, 0x00813403, 0x01010113, 0x00008067])
 
@@ -293,7 +292,7 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
               td, "tail_root_skips_restore", "unrestored RV64 frame at tail call")
 
     # Large aligned frames use a LUI constant for both allocation and restoration.
-    valid_merge("wide_frame_alloc_restore",
+    check_entry("wide_frame_alloc_restore",
                 [0xFFFFFFB7, 0x01F10133, 0x00001FB7, 0x01F10133, 0x00008067])
     wide_frame_base = [0x00001FB7, 0x000F8F9B, 0x41F10133, 0x01F10FB3,
                        addi(10, 31, 0), 0x00001FB7, 0x01F10133, 0x00008067]
@@ -314,18 +313,14 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
               td, "wide_frame_wrong_lui_register", "untracked RV64 stack pointer modification")
     skipped_lui_frame = [0x00001FB7, 0x00100513, 0x00051463, 0xFFFFFFB7,
                          0x01F10133, 0x00001FB7, 0x01F10133, 0x00008067]
-    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
-                                                        for i, word in enumerate(skipped_lui_frame)]),
-              td, "wide_frame_skips_lui", "untracked RV64 stack pointer modification")
+    check_entry("wide_frame_skips_lui", skipped_lui_frame, "untracked RV64 stack pointer modification")
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(skipped_lui_frame),
               td, "minimal_wide_frame_skips_lui", "untracked RV64 stack pointer modification")
 
     # Pointer aliases stored in a stack local can later be used as store bases.
     saved_alias_roundtrip = [0xFF010113, 0x00913423, 0x00810293, 0x00513023, 0x00013303,
                              0x00033023, 0x00813483, 0x01010113, 0x00008067]
-    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
-                                                        for i, word in enumerate(saved_alias_roundtrip)]),
-              td, "saved_alias_stack_roundtrip", "overwrites a saved register")
+    check_entry("saved_alias_stack_roundtrip", saved_alias_roundtrip, "overwrites a saved register")
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(saved_alias_roundtrip),
               td, "minimal_saved_alias_stack_roundtrip", "overwrites a saved register")
     escaped_slot = [addi(2, 2, -16), sd(9, 2, 8), addi(5, 2, 8), sd(5, 2, 0),
@@ -335,22 +330,16 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
               td, "call_escapes_saved_pointer_slot", "untracked store may overwrite RV64 saved register")
 
     # Floating-point stores must be checked against integer callee-save slots too.
-    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
-                                                        for i, word in enumerate([0xFF010113, 0x00913423,
-                                                                                  0x00013427, 0x00813483,
-                                                                                  0x01010113, 0x00008067])]),
-              td, "floating_store_saved_slot", "overwrites a saved register")
     floating_saved = [0xFF010113, 0x00913423, 0x00013427, 0x00813483,
                       0x01010113, 0x00008067]
+    check_entry("floating_store_saved_slot", floating_saved, "overwrites a saved register")
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(floating_saved),
               td, "minimal_floating_store_saved_slot", "overwrites a saved register")
 
     # At a join, a register may point at a saved slot on one path and local data on the other.
     join_saved_alias = [0xFF010113, 0x00113423, 0x00050663, 0x00010293, 0x00C0006F,
                         0x00810293, 0x0040006F, 0x00B2B023, 0x00813083, 0x01010113, 0x00008067]
-    run_probe(probe_exe, "riscv64-linux", with_patch([(entry_idx + i, word)
-                                                        for i, word in enumerate(join_saved_alias)]),
-              td, "join_saved_slot_alias", "untracked store may overwrite RV64 saved register")
+    check_entry("join_saved_slot_alias", join_saved_alias, "untracked store may overwrite RV64 saved register")
 
     # Disjoint full alias sets at a join must retain uncertainty when their union exceeds capacity.
     alias_union = [addi(2, 2, -512), sd(8, 2, 504), addi(5, 2, 504), beq(10, 0, 72)]

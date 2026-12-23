@@ -14,10 +14,12 @@ emit_linux_elf_ex(sm *Sema, entry uint, release, is_test, unchecked bool) RvOut 
  g = init_gen(sm, true, release, false, unchecked)
  _emit_reach_fns(&g, entry, is_test)
  if g.err.len > 0 { em = g.err; return err_out(em) }
- main_pos = _emit_main(&g, entry, is_test)
- rt = emit_linux_runtime(&g.a, g.glob_sz, g.rt_used, g.has_trap, &g.ro)
+ args = is_test || has_rt(g.rt_used, RT_ARG) || has_rt(g.rt_used, RT_ARGS_LEN) || has_rt(g.rt_used, RT_GETENV) || has_rt(g.rt_used, RT_RUN_PROC)
+ argc_off = if args: elf64.align_up(g.glob_sz, 16) else: NO
+ if args: g.glob_sz = argc_off + 16
+ start_pos = _emit_start(&g, entry, is_test, argc_off)
+ rt = emit_linux_runtime(&g.a, argc_off, g.rt_used, g.has_trap, &g.ro)
  if !rt.ok { em = rt.err; return err_out(em) }
- start_pos = emit_start(&g.a, rt.argc_off, main_pos)
  err = ""
  out = link_elf64(&g, &rt, start_pos * 4, &err)
  if err.len > 0: return err_out(err)
@@ -42,7 +44,7 @@ _emit_reach_fns(g *RGen, entry uint, is_test bool):
  if !is_test && entry >= g.sm.fns.len { set_err(g, "riscv64 entry function not found"); return }
  r = reach.compute(g.sm, entry, is_test)
  if !g.unchecked && (bk_util.has_seq_idx(g.sm) || (g.release && verify_contract.has_any_con(g.sm, &r.fn_live))) { verify.compute_elidable_ex(g.sm.ctx, g.sm, &r.fn_live, false, false, &g.elid, &g.con) }
- _ = layout_module(g, &r)
+ need_init = layout_module(g, &r) || g.is_raw // The raw entry reserves an init call.
  raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len
  for fid..g.sm.fns.len:
   fp_cur = g.a.pos(); fxs = g.a.fixups.len; g.fn_pos[fid] = fp_cur; g.fn_fxs[fid] = fxs
@@ -50,10 +52,12 @@ _emit_reach_fns(g *RGen, entry uint, is_test bool):
   ep_cur = g.a.pos(); fxe = g.a.fixups.len; g.fn_end[fid] = ep_cur; g.fn_fxe[fid] = fxe
   if g.err.len > 0: return
  init_s = g.a.pos(); init_fxs = g.a.fixups.len
- _emit_init(g, r.glob_live.as_slice())
- rv_peep.opt_fn(&g.a, init_s, init_fxs)
+ if need_init:
+  _emit_init(g, r.glob_live.as_slice())
+  rv_peep.opt_fn(&g.a, init_s, init_fxs)
  init_e = g.a.pos(); init_fxe = g.a.fixups.len
  g.init_pos = rv_peep.icf_compact(&g.a, &g.fn_pos, &g.fn_end, &g.fn_fxs, &g.fn_fxe, g.sm.fns.len, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe)
+ if !need_init: g.init_pos = NO
 
 _ld_arg(g *RGen, rd, sl uint) uint:
  if sl < 8: return A0 + sl
@@ -139,16 +143,31 @@ _emit_init(g *RGen, glive const []bool):
  emit_epilog(g)
  patch_frame(g, fp_p, true)
 
-_emit_main(g *RGen, entry uint, is_test bool) uint:
- pos = g.a.pos()
- g.a.addi(SP, SP, -32); g.a.sd(RA, SP, 24); g.a.sd(FP, SP, 16); g.a.sd(S1, SP, 8); g.a.addi(FP, SP, 32)
+// Entry code only targets earlier positions. JAL reaches back one MiB.
+_entry_transfer(a *Asm, pos uint, tail bool=false):
+ if pos == NO: return
+ if a.pos() - pos > 262144:
+  p = a.reserve_pair(); patch_auipc_jalr(a, p, p * 4, pos * 4, tail)
+ elif tail: a.j_pos(pos)
+ else: a.call_pos(pos)
+
+// Linux supplies argc at sp followed by argv. Exit directly from this entry point.
+_emit_start(g *RGen, entry uint, is_test bool, argc_off uint) uint:
+ // Give the test dispatcher's many exits one known backward target.
+ exit_pos = g.a.pos()
+ if is_test: emit_exit(&g.a)
+ pos = g.a.pos(); g.a.li(FP, 0)
+ if argc_off != NO:
+  g.a.ld(A0, SP, 0); g.a.addi(A1, SP, 8)
+  emit_glob_addr(&g.a, T0, argc_off); g.a.sd(A0, T0, 0); g.a.sd(A1, T0, 8)
  if !is_test:
-  g.a.call_pos(g.init_pos); ef = g.sm.fns[entry]
+  _entry_transfer(&g.a, g.init_pos)
+  ef = g.sm.fns[entry]
   if has_sret(g.sm, ef.ret):
    rsz = pool.align_u(g.sm.ty_size(ef.ret), 16)
    if rsz > 0: g.a.add_imm(SP, SP, 0 - (rsz as int))
    g.a.mv(A0, SP)
-  call_fn(g, entry); j_err = NO
+  _entry_transfer(&g.a, g.fn_pos[entry]); j_err = NO
   if ef.fallible:
    g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32)
    j_ok = g.a.b_fwd(BR_EQ, A1, ZERO)
@@ -164,24 +183,24 @@ _emit_main(g *RGen, entry uint, is_test bool) uint:
    g.a.li(A0, 1); j_err = g.a.j_fwd(); g.a.patch_j_here(j_ok)
   if g.sm.is_int(ef.ret): g.a.andi(A0, A0, 0xff) else: g.a.li(A0, 0)
   if j_err != NO: g.a.patch_j_here(j_err)
+  emit_exit(&g.a)
  else:
+  g.a.short_br = true
   g.a.li(S1, -1 as uint); call_rt(g, RT_ARGS_LEN); g.a.li(T0, 2); j_all = g.a.b_fwd(BR_LTU, A0, T0)
   g.a.li(A0, 1); call_rt(g, RT_ARG); g.a.li(S1, 0); g.a.li(T0, 0); g.a.li(T3, 10)
-  lp = g.a.pos(); j_pe = g.a.b_fwd(BR_GEU, T0, A1)
+  j_pe = g.a.b_fwd(BR_EQ, A1, ZERO); lp = g.a.pos()
   g.a.add(T1, A0, T0); g.a.lbu(T2, T1, 0); g.a.addi(T2, T2, -48)
-  g.a.mul(S1, S1, T3); g.a.add(S1, S1, T2); g.a.addi(T0, T0, 1); g.a.j_pos(lp)
+  g.a.mul(S1, S1, T3); g.a.add(S1, S1, T2); g.a.addi(T0, T0, 1); g.a.b_pos(BR_LTU, T0, A1, lp)
   g.a.patch_j_here(j_pe); g.a.patch_j_here(j_all)
-  dones = vec.new<uint>(); ti = 0
+  ti = 0
   for fi..g.sm.fns.len:
    if !g.sm.fns[fi].is_test: continue
    j_run = g.a.b_fwd(BR_LT, S1, ZERO); g.a.li(T0, ti); j_skip = g.a.b_fwd(BR_NE, S1, T0)
-   g.a.patch_j_here(j_run); g.a.call_pos(g.init_pos); call_fn(g, fi)
+   g.a.patch_j_here(j_run); _entry_transfer(&g.a, g.init_pos); _entry_transfer(&g.a, g.fn_pos[fi])
    g.a.slli(A1, A1, 32); g.a.srli(A1, A1, 32); j_ok = g.a.b_fwd(BR_EQ, A1, ZERO)
-   g.a.li(A0, 1); dones.push(g.a.j_fwd()); g.a.patch_j_here(j_ok)
-   j_cont = g.a.b_fwd(BR_LT, S1, ZERO); g.a.li(A0, 0); dones.push(g.a.j_fwd())
+   g.a.li(A0, 1); _entry_transfer(&g.a, exit_pos, true); g.a.patch_j_here(j_ok)
+   j_cont = g.a.b_fwd(BR_LT, S1, ZERO); g.a.li(A0, 0); _entry_transfer(&g.a, exit_pos, true)
    g.a.patch_j_here(j_cont); g.a.patch_j_here(j_skip); ti++
-  j_z = g.a.b_fwd(BR_LT, S1, ZERO); g.a.li(A0, 3); dones.push(g.a.j_fwd())
-  g.a.patch_j_here(j_z); g.a.li(A0, 0)
-  for d in dones: g.a.patch_j_here(d)
- g.a.addi(SP, FP, -32); g.a.ld(S1, SP, 8); g.a.ld(FP, SP, 16); g.a.ld(RA, SP, 24); g.a.addi(SP, SP, 32); g.a.ret()
+  g.a.li(A0, 3); g.a.bcc(BR_GE, S1, ZERO, 2); g.a.li(A0, 0); _entry_transfer(&g.a, exit_pos, true)
+  g.a.short_br = false
  pos

@@ -1,4 +1,4 @@
-/// Zero-libc static `riscv64-linux` (`ecall`) runtime thunks, `_start`, and ELF64/raw linkers.
+/// Zero-libc static `riscv64-linux` (`ecall`) runtime thunks and ELF64/raw linkers.
 
 import rv_common.*; import rv64_asm.*; import ast.*
 import std/bytes
@@ -9,9 +9,10 @@ _SYS_RENAMEAT2 = 276 // RV64 omits legacy renameat.
 
 _TRAP_OOM = 0x12; _AT_FDCWD = -100 as int
 
-struct RtOut: ok bool, err str, argc_off, data_sz uint, rt_pos Vec<uint>
+struct RtOut: ok bool, err str, rt_pos Vec<uint>
 
 pkg syscall(a *Asm, nr uint) uses alloc { a.li(A7, nr); a.ecall() }
+pkg emit_exit(a *Asm) uses alloc { syscall(a, SYS_EXIT_GROUP); a.ebreak() }
 _norm_err(a *Asm) { a.li(T0, -4095 as uint); a.bcc(BR_LTU, A0, T0, 2); a.li(A0, -1 as uint) }
 _rt_err(msg str) RtOut: RtOut{ok=false err=msg rt_pos=vec.new<uint>()}
 
@@ -28,9 +29,10 @@ _rest_s(a *Asm, sz, ns uint):
  a.ld(RA, SP, (sz - 8) as int); a.addi(SP, SP, sz as int); a.ret()
 
 /// Emits used zero-libc Linux RISC-V 64 runtime thunks.
-emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
+emit_linux_runtime(a *Asm, argc_off, used uint, has_trap bool, ro *Buf) RtOut uses alloc mem:
  if (used & ~(((1 as uint) << RT_COUNT) - 1)) != 0: return _rt_err("riscv64-linux does not support requested runtime operation")
- argc_off = elf64.align_up(glob_sz, 16)
+ // Each forward branch stays within one fixed-size runtime routine.
+ saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
  need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  run = has_rt(used, RT_RUN_PROC)
@@ -52,7 +54,7 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_sys_leaf(a, SYS_WRITE)
  if has_rt(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_sys_leaf(a, SYS_READ)
  if has_rt(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_sys_leaf(a, SYS_CLOSE)
- if has_rt(used, RT_EXIT) { p = a.pos(); syscall(a, SYS_EXIT_GROUP); a.ebreak(); rpos[RT_EXIT] = p }
+ if has_rt(used, RT_EXIT) { p = a.pos(); emit_exit(a); rpos[RT_EXIT] = p }
  if has_rt(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
  if has_rt(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
  if has_rt(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
@@ -91,7 +93,8 @@ emit_linux_runtime(a *Asm, glob_sz, used uint, has_trap bool, ro *Buf) RtOut use
  if has_rt(used, RT_SHA256_BLOCK): rpos[RT_SHA256_BLOCK] = rv64_sha2.emit_sha256_block(a, ro)
  if has_rt(used, RT_CRC32_SW): rpos[RT_CRC32_SW] = rv64_sha2.emit_crc32_rv64(a, ro)
  rv64_linux_sync.emit_sync(a, used, &rpos, alloc_pos, free_pos)
- RtOut{ok=true err="" =argc_off data_sz=argc_off + 16 rt_pos=rpos}
+ a.short_br = saved_short
+ RtOut{ok=true err="" rt_pos=rpos}
 
 _emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
  timed = has_rt(used, RT_TCP_TIMED); clock = pos[RT_CLOCK_NS]; wait = NO
@@ -117,12 +120,6 @@ _emit_net(a *Asm, ro *Buf, used uint, pos *Vec<uint>, alloc_pos, free_pos uint):
  if has_rt(used, RT_POLL):
   pos[RT_POLL] = a.pos(); _save_s(a, 176, 3)
   rv64_net.poll(a, alloc_pos, free_pos, wait); _rest_s(a, 176, 3)
-
-/// Linux RISC-V 64 `_start`: reads `argc=[sp]`, `argv=sp+8`, stores to `argc_off`, calls `main_pos`, exits.
-emit_start(a *Asm, argc_off, main_pos uint) uint uses alloc:
- p = a.pos(); a.li(FP, 0); a.ld(A0, SP, 0); a.addi(A1, SP, 8)
- emit_glob_addr(a, T0, argc_off); a.sd(A0, T0, 0); a.sd(A1, T0, 8)
- a.call_pos(main_pos); syscall(a, SYS_EXIT_GROUP); a.ebreak(); p
 
 /// Offset-0 stub for flat `riscv64-raw`: saves `ra`/`fp`, calls `init` (returned pair idx), calls `entry`, returns.
 emit_raw_entry(a *Asm, entry, sret_sz uint) uint uses alloc:
@@ -150,7 +147,7 @@ _emit_traps(a *Asm, ro *Buf, allocates bool) uint:
  handler = a.pos()
  a.li(A0, 2); syscall(a, SYS_WRITE)
  a.bcc(BR_NE, A0, A2, 5)
- done = a.pos(); a.mv(A0, A3); syscall(a, SYS_EXIT_GROUP); a.ebreak()
+ done = a.pos(); a.mv(A0, A3); emit_exit(a)
  // EINTR retries the full request. Only a positive short write advances the slice.
  a.li(T0, -4 as uint); a.b_pos(BR_EQ, A0, T0, handler)
  a.b_pos(BR_GEU, A0, A2, done); a.b_pos(BR_EQ, A0, ZERO, done)
@@ -372,9 +369,15 @@ _emit_stack_str(a *Asm, argc_off uint, env bool) uint:
  else:
   miss = a.b_fwd(BR_GEU, A0, T1)
   a.slli(A0, A0, 3); a.add(T2, T2, A0); a.ld(A0, T2, 0)
- a.mv(A1, A0)
- lp = a.pos(); a.lbu(T3, A1, 0); j_end = a.b_fwd(BR_EQ, T3, ZERO); a.addi(A1, A1, 1); a.j_pos(lp)
- a.patch_j_here(j_end); a.sub(A1, A1, A0); a.ret()
+ // Check each byte before reading the next, even at the end of a page.
+ a.mv(A1, A0); lp = a.pos(); end uint[3]
+ for i..3 { a.lbu(T3, A1, i as int); end[i] = a.b_fwd(BR_EQ, T3, ZERO) }
+ a.lbu(T3, A1, 3); a.addi(A1, A1, 4); a.b_pos(BR_NE, T3, ZERO, lp)
+ // Fall through at offset 3. Earlier terminators enter the suffix at +2, +1 or +0.
+ a.addi(A1, A1, -3)
+ a.patch_j_here(end[2]); a.addi(A1, A1, 1)
+ a.patch_j_here(end[1]); a.addi(A1, A1, 1)
+ a.patch_j_here(end[0]); a.sub(A1, A1, A0); a.ret()
  if env: a.patch_j_here(empty)
  a.patch_j_here(miss); a.li(A0, 0); a.li(A1, 0); a.ret(); p
 
@@ -450,7 +453,7 @@ link_elf64(g *RGen, rt *RtOut, entry_off uint, err *str) Buf uses alloc mem:
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, code_len, g.ro.len, 0)
  if !_patch_fixups(g, rt.rt_pos.as_slice(), lay.text_va, lay.ro_va, lay.bss_va, false, err): return str.buf_new()
  code = bytes.u32_le_view(g.a.words[..])
- elf64.emit_elf64(EM_RISCV, elf64.BASE_VA, elf64.PAGE_X64, entry_off, code, g.ro.as_str(), "", if rt.data_sz < 16: 16 else: rt.data_sz)
+ elf64.emit_elf64(EM_RISCV, elf64.BASE_VA, elf64.PAGE_X64, entry_off, code, g.ro.as_str(), "", if g.glob_sz < 16: 16 else: g.glob_sz)
 
 /// Emits a position-independent flat freestanding `riscv64-raw` image (`auipc+addi`, `ebreak` traps).
 link_raw(g *RGen, err *str) Buf uses alloc mem:

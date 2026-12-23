@@ -1,3 +1,4 @@
+import a64_opt16
 import a64_for
 
 max_branch(op word, live uint) uses alloc mem:
@@ -17,3 +18,23 @@ test "A64 backedge through a deleted slot marks the self-loop":
  targets uint[1]
  _=a64_for.peep_mark(code.ptr,targets.ptr,4)
  assert(targets[0]&6==6)
+
+test "A64 threads an unshifted constant through W and X zero tests":
+ for sf in [0,0x80000000]:
+  for width in [0,0x80000000]:
+   code word[6]=[(sf|0x52800003) as word,0x14000002,0xd65f03c0,(width|0x34000043) as word,0xd65f03c0,0xd65f03c0]
+   targets uint[4]
+   _=a64_for.peep_mark(code.ptr,targets.ptr,6)
+   assert(a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,6,0,false,false))
+   assert(code[0]==0&&code[1]==0x14000004&&targets[0]&32!=0)
+
+test "A64 keeps a live error tag and ignores shifted MOVZ":
+ code word[4]=[0xd2800021,0x35000041,0xd65f03c0,0xd65f03c0]
+ targets uint[4]
+ _=a64_for.peep_mark(code.ptr,targets.ptr,4)
+ assert(!a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,4,0,false,true))
+ code[0]=0xd2c00021
+ assert(!a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,4,0,false,false))
+ code[0]=0x52800001
+ assert(a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,4,0,false,false))
+ assert(code[0]==0&&code[1]==0)

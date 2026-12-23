@@ -367,40 +367,39 @@ callee_eager_sp(sm *Sema, fid, pi uint) bool uses mem:
  if pk != K_STR && pk != K_BYTES && pk != K_SLICE: return false
  _has_sp_field_blk(sm, f.body_s, f.body_n, pi, 0)
 
-// --- 4. Jump-threading `mov r, #imm` + `b L` into `L: cbz/cbnz r, tgt` ---
+// MOVZ without a shift produces the same 16-bit value for W and X tests.
+// Fold either a following CBZ/CBNZ or a direct branch to one.
 peep_mov_cbz_thread(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) bool:
- chg = false; i = body
+ chg = false
  trust:
-  while i < tot:
-   w1 = wp[i] as uint
-   if (w1 & 0xffe00000) != 0xd2800000 || (has_jtab && (tp[i >> 6] & (1 << (i & 63))) != 0) { i++; continue }
-   r = w1 & 31; if r >= 31 { i++; continue }
-   j = i + 1; while j < tot && wp[j] == 0 { j++ }
-   if j >= tot || (tp[j >> 6] & (1 << (j & 63))) != 0 { i++; continue }
-   w2 = wp[j] as uint
-   if (w2 & 0xfe00001f) == (0xb4000000 | r):
-    imm = (w1 >> 5) & 0xffff; is_nz = (w2 & 0x01000000) != 0
-    taken = if is_nz: imm != 0 else: imm == 0
-    dest = tot
-    if taken { dt = (j as int) + (((((w2 >> 5) & 0x7ffff) << 45) as int) >> 45); if dt >= (body as int) && (dt as uint) < tot { dest = dt as uint; while dest < tot && wp[dest] == 0 { dest++ } } }
-    else { dest = j + 1; while dest < tot && wp[dest] == 0 { dest++ } }
-    if dest < tot && a64_opt9.gpr_dead9(wp, tp, tot, dest, r, ret_x1):
-     if taken { nd = (dest as int) - (j as int); if nd >= -33554432 && nd < 33554432 { wp[i] = 0; wp[j] = encode_b(nd); if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[j >> 6] |= 1 << (j & 63) }; tp[dest >> 6] |= 1 << (dest & 63); chg = true; i = j + 1; continue } }
-     else { wp[i] = 0; wp[j] = 0; if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[dest >> 6] |= 1 << (dest & 63) }; chg = true; i = j + 1; continue }
-   if (w2 & 0xfc000000) != 0x14000000 { i++; continue }
-   t = (j as int) + ((((w2 & 0x03ffffff) << 38) as int) >> 38)
-   if t < (body as int) || (t as uint) >= tot { i++; continue }
-   tu = t as uint; while tu < tot && wp[tu] == 0 { tu++ }
-   if tu >= tot { i++; continue }
-   wt = wp[tu] as uint
-   if (wt & 0xfe00001f) == (0xb4000000 | r):
-    imm = (w1 >> 5) & 0xffff; is_nz = (wt & 0x01000000) != 0
-    taken = if is_nz: imm != 0 else: imm == 0
-    dest = tot
-    if taken { dt = (tu as int) + (((((wt >> 5) & 0x7ffff) << 45) as int) >> 45); if dt >= (body as int) && (dt as uint) < tot { dest = dt as uint; while dest < tot && wp[dest] == 0 { dest++ } } }
-    else { dest = tu + 1; while dest < tot && wp[dest] == 0 { dest++ } }
-    if dest < tot && a64_opt9.gpr_dead9(wp, tp, tot, dest, r, ret_x1):
-     nd = (dest as int) - (j as int)
-     if nd >= -33554432 && nd < 33554432 { wp[i] = 0; wp[j] = encode_b(nd); if (tp[i >> 6] & (1 << (i & 63))) != 0 { tp[j >> 6] |= 1 << (j & 63) }; tp[dest >> 6] |= 1 << (dest & 63); chg = true; i = j + 1; continue }
-   i++
+  for i in body..tot:
+   mov = wp[i] as uint; r = mov & 31
+   if (mov & 0x7fe00000) != 0x52800000 || r == 31: continue
+   target = (tp[i >> 6] & (1 << (i & 63))) != 0
+   if has_jtab && target: continue
+   j = i + 1; while j < tot && wp[j] == 0: j++
+   if j >= tot || (tp[j >> 6] & (1 << (j & 63))) != 0: continue
+   k = j
+   if (wp[j] as uint & 0xfc000000) == 0x14000000:
+    t = a64_opt9.br_tgt9(j, wp[j] as uint)
+    if t < (body as int) || (t as uint) >= tot: continue
+    k = t as uint; while k < tot && wp[k] == 0: k++
+    if k >= tot: continue
+   test_op = wp[k] as uint
+   if (test_op & 0x7e00001f) != (0x34000000 | r): continue
+   taken = (((mov >> 5) & 0xffff) != 0) == ((test_op & 0x01000000) != 0)
+   t = if taken: a64_opt9.br_tgt9(k, test_op) else: (k as int) + 1
+   if t < (body as int) || (t as uint) >= tot: continue
+   dest = t as uint; while dest < tot && wp[dest] == 0: dest++
+   if dest >= tot || !a64_opt9.gpr_dead9(wp, tp, tot, dest, r, ret_x1): continue
+   if !taken && k == j:
+    wp[j] = 0
+    if target: tp[dest >> 6] |= 1 << (dest & 63)
+   else:
+    off = (dest as int) - (j as int)
+    if off < -33554432 || off >= 33554432: continue
+    wp[j] = encode_b(off)
+    if target: tp[j >> 6] |= 1 << (j & 63)
+    tp[dest >> 6] |= 1 << (dest & 63)
+   wp[i] = 0; chg = true
  chg

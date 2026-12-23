@@ -393,41 +393,37 @@ _emit_chk_idx(g *AGen, ex Expr, ty, dst uint):
 _emit_catch(g *AGen, ex Expr, ei ExprInfo, dst uint):
  ii = g.sm.einfo[ex.a]
  if !ii.fallible { emit_val(g, ex.a, dst); return }
+ if a64_inl.try_inline_catch(g, ex, ei): return
  rty = ii.ty; sc = is_scalar(g.sm, rty)
- if a64_inl.try_inline_catch(g, ex, ei) || a64_opt3.try_fast_catch(g, ex, ei, rty): return
- vs = if rty == T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
- if vs != 0 { fp_addr(g, 14, vs); emit_zero(g, 14, g.sm.ty_size(rty)) }
+ // Scalar arms return in x0. emit_block_val preserves it across any cleanups.
+ vs = if rty == T_VOID: 0 elif sc: NO elif dst != 0: dst else: alloc_tmp_ty(g, rty)
+ if vs != 0 && vs != NO { fp_addr(g, 14, vs); emit_zero(g, 14, g.sm.ty_size(rty)) }
  emit_val(g, ex.a, if sc: 0 else: vs)
- g.a.mov32(1, 1)
- es = alloc_tmp(g, 8, 8); st64_fp(g, 1, es)
- if rty != T_VOID && sc { fp_addr(g, 14, vs); st_scalar(g, 0, 14, rty) }
- j_ok = g.a.reserve()
- db = g.scr.len
+ j_ok = g.a.reserve(); db = g.scr.len
+ keep_err = ei.fallible && !ex.flag
  has_w = false; avs = if ei.r4 == 0: vs else: 0; arty = if ei.r4 == 0: rty else: T_VOID
  for i..ex.c:
   ca = g.sm.ctx.carms[ex.b + i]; has_w = ca.tag_n == 0; j_nx = NO
   if !has_w:
-   ld64_fp(g, 1, es); hb = g.scr.len
+   // A failed comparison leaves the original error in w1 for the next arm.
+   hb = g.scr.len
    for j..ca.tag_n:
-    g.a.mov_imm64(16, g.sm.ctx.catch_hash(ca, j)); g.a.cmp(1, 16)
+    g.a.mov_imm64(16, g.sm.ctx.catch_hash(ca, j)); g.a.cmp32(1, 16)
     if j + 1 < ca.tag_n: g.scr.push(g.a.reserve()) else: j_nx = g.a.reserve()
    for j in hb..g.scr.len: g.a.patch_cc_here(g.scr[j], a64_asm.CC_EQ)
    g.scr.len = hb
-  st64_fp(g, 31, es)
   a64_stmt.emit_block_val(g, ca.b_s, ca.b_n, avs, arty)
-  g.scr.push(g.a.reserve())
+  if keep_err: g.a.movz(1, 0, 0)
   if has_w: break
-  g.a.patch_cc_here(j_nx, a64_asm.CC_NE)
+  g.scr.push(g.a.reserve()); g.a.patch_cc_here(j_nx, a64_asm.CC_NE)
  if !has_w:
-  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible { ld64_fp(g, 1, es); a64_stmt.emit_fail_x1(g) }
+  if ex.flag && g.cur_fn != NO && g.sm.fns[g.cur_fn].fallible: a64_stmt.emit_fail_x1(g)
   elif !ei.fallible: call_trap(g, 0x11)
- g.a.patch_cbz_here(j_ok, 1)
+ g.a.patch_cbz_w_here(j_ok, 1)
  for i in db..g.scr.len: g.a.patch_b_here(g.scr[i])
  g.scr.len = db
- if rty != T_VOID:
-  if sc { fp_addr(g, 14, vs); ld_scalar(g, 0, 14, rty) }
-  elif dst == 0 { fp_addr(g, 0, vs) }
- if ei.fallible && !ex.flag: ld64_fp(g, 1, es)
+ if !sc && rty != T_VOID && dst == 0: fp_addr(g, 0, vs)
+ if keep_err: g.a.mov32(1, 1)
 
 _emit_coalesce(g *AGen, ex Expr, ty, dst uint):
  lt = g.sm.einfo[ex.a].ty

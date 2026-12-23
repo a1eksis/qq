@@ -6,15 +6,18 @@ struct ScfgShadowReport:
  ok, replay_ok bool
  fns_total, fns_lowered, fns_failed, fns_solved, fns_converged, fns_widened uint
  blocks_total, ops_total, iters_total, elapsed_ns uint
+ replay_digest uint
+ group_digest, group_ops Vec<uint>
  diags Vec<ScfgDiag>
 
-ScfgShadowReport.close() uses alloc: diags.close()
+ScfgShadowReport.close() uses alloc:
+ group_digest.close(); group_ops.close(); diags.close()
 
 _digest(c const *Scfg) uint:
  h=2166136261
  for i..c.ops.len:
   o=c.ops[i]; h=(h^o.kind)*16777619; h=(h^o.subkind)*16777619
-  h=(h^o.origin_expr)*16777619; h=(h^o.span.file)*16777619
+  h=(h^o.span.file)*16777619
   h=(h^o.span.line)*16777619; h=(h^o.span.col)*16777619
   h=(h^o.target)*16777619; h=(h^o.target2)*16777619
  h
@@ -26,7 +29,7 @@ _is_replay_group(mn str) uint:
 /// and the monotone shadow Safety CFG solver across target functions.
 shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
  t0=os.now_ns()
- rep=ScfgShadowReport{ok=true replay_ok=true diags=vec.new<ScfgDiag>()}
+ rep=ScfgShadowReport{ok=true replay_ok=true replay_digest=2166136261 group_digest=vec.zeros<uint>(4) group_ops=vec.zeros<uint>(4) diags=vec.new<ScfgDiag>()}
  use sum=build_summaries(sm)
  has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
@@ -41,7 +44,8 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
   if f.body_n==0 || f.module>=sm.ctx.mods.len: continue
   m=sm.ctx.mods[f.module]
   grp=_is_replay_group(m.name)
-  if m.is_std && (!full_selfhost || grp==NO): continue
+  if full_selfhost && grp==NO: continue
+  if !full_selfhost && m.is_std: continue
   rep.fns_total++
   a=lower_fn(sm, fid)
   if a.failed:
@@ -53,7 +57,16 @@ shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
    b=lower_fn(sm, fid)
    same=!b.failed && _digest(&a)==_digest(&b) && a.blocks.len==b.blocks.len
    if !same { rep.replay_ok=false; rep.ok=false }
-   else { if grp!=NO { seen[grp]=1 }; replay_checked++ }
+   else {
+    if grp!=NO && seen[grp]==0: {
+     d=_digest(&a); rep.group_digest[grp]=d; rep.group_ops[grp]=a.ops.len
+     rep.replay_digest=(rep.replay_digest^d)*16777619
+     rep.replay_digest=(rep.replay_digest^a.ops.len)*16777619
+     rep.replay_digest=(rep.replay_digest^a.blocks.len)*16777619
+     seen[grp]=1
+    }
+    replay_checked++
+   }
    b.close()
   sr=solve_cfg(sm, &a, &sum)
   rep.fns_solved++
@@ -82,6 +95,14 @@ _push_span_json(sb *Buf, ctx const *Ctx, sp ScfgSpan) uses alloc:
 format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses alloc:
  sb.push("{\"ok\":"); sb.push(if rep.ok: "true" else: "false")
  sb.push(",\"replay_ok\":"); sb.push(if rep.replay_ok: "true" else: "false")
+ sb.push(",\"digest\":\""); sb.push_hex(rep.replay_digest); sb.push_byte('"')
+ sb.push(",\"groups\":[")
+ for i..4:
+  if i>0: sb.push_byte(',')
+  sb.push("{\"name\":"); sigs.push_jstr(sb,if i==0: "prs" elif i==1: "load" elif i==2: "lsp" else: "arena")
+  sb.push(",\"digest\":\""); sb.push_hex(rep.group_digest[i]); sb.push_byte('"')
+  sb.push(",\"ops\":"); sb.push_u64(rep.group_ops[i]); sb.push_byte('}')
+ sb.push_byte(']')
  sb.push(",\"fns_total\":"); sb.push_u64(rep.fns_total)
  sb.push(",\"fns_lowered\":"); sb.push_u64(rep.fns_lowered)
  sb.push(",\"fns_failed\":"); sb.push_u64(rep.fns_failed)

@@ -174,7 +174,7 @@ fn print_usage(stdout: Option<&mut Output>) {
            qq init [dir] [--json] | qq init --lib <name> [--json]\n  \
            qq c|d|m|s|t|v|x|serve [...] (via bin/qq)\n  \
            qq explain E### [--json] (via bin/qq)\n  \
-           qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--stack-limit <bytes>] [--timings] [files...]\n  \
+           qq check [--json|--jsonl|--compact] [--fix [--dry-run|--atomic]] [--dead] [--warn-leaks] [--freestanding] [--safety-cfg-shadow] [--stack-limit <bytes>] [--timings] [files...]\n  \
            qq sigs [--pub] [--json] [--no-deps] [--layout] [--lines] [files...]\n  \
            qq sym <Name> [--dense] [--json] [files...]\n  \
            qq refs <Name> [--json] [files...]\n  \

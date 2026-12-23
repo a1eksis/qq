@@ -52,6 +52,7 @@ mod safety_util;
 mod sigs;
 mod stmt;
 mod suggest;
+pub(crate) mod scfg;
 
 use crate::ast::*;
 use crate::mir::RuntimeFn;

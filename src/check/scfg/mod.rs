@@ -1,0 +1,373 @@
+//! Typed inputs, places and call operands for the shadow Safety CFG.
+mod ir;
+mod lower;
+pub(crate) mod smoke;
+
+use super::{Checked, ExprRes, FnSig, lambda::send_container_args, safety::thread::is_uninit_struct};
+use crate::ast::{AssignOp, BinOp, CallArg, Expr, ExprId, Stmt, StmtId};
+use crate::span::{SourceMap, Span};
+use crate::types::{Ty, TyId};
+use ir::*;
+
+// Propagate both facts once per program. Only Send crosses pointer and slice edges.
+const OWN: u8 = 8;
+const SEND: u8 = 32;
+
+struct Facts(Vec<u8>);
+
+impl Facts {
+    fn new(c: &Checked) -> Self {
+        let types = &c.types;
+        let modules = &c.program.modules;
+        let mut closes = vec![false; types.structs.len() + types.enums.len()];
+        for f in &c.fns {
+            if f.name == "close" && f.params.is_empty() {
+                if let Some(s) = f.recv { closes[s.0 as usize] = true; }
+                if let Some(e) = f.recv_enum { closes[types.structs.len() + e.0 as usize] = true; }
+            }
+        }
+        let mut flags = vec![0; types.tys.len()];
+        let mut parents = vec![Vec::new(); flags.len()];
+        let mut queue = Vec::new();
+        for (i, ty) in types.tys.iter().enumerate() {
+            let id = TyId(i as u32);
+            let mut edge = |child: TyId, mask| parents[child.0 as usize].push((i, mask));
+            if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN; }
+            if send_container_args(types, modules, id).is_some() { flags[i] |= SEND; }
+            match *ty {
+                Ty::Struct(s) => {
+                    let mask = if is_uninit_struct(types, modules, s) { SEND } else { OWN | SEND };
+                    for field in &types.structs[s.0 as usize].fields { edge(field.ty, mask); }
+                }
+                Ty::Enum(e) => {
+                    for variant in &types.enums[e.0 as usize].variants {
+                        for (_, t, _) in &variant.fields { edge(*t, OWN | SEND); }
+                    }
+                }
+                Ty::Opt(t) | Ty::Array { inner: t, len: 1.. } => edge(t, OWN | SEND),
+                Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, len: 0 } => edge(inner, SEND),
+                _ => {}
+            }
+            if flags[i] != 0 { queue.push(i); }
+        }
+        while let Some(child) = queue.pop() {
+            for &(parent, mask) in &parents[child] {
+                let added = flags[child] & mask & !flags[parent];
+                if added != 0 { flags[parent] |= added; queue.push(parent); }
+            }
+        }
+        Self(flags)
+    }
+
+    fn owns(&self, ty: TyId) -> bool { self.0[ty.0 as usize] & OWN != 0 }
+    fn send(&self, ty: TyId) -> bool { self.0[ty.0 as usize] & SEND != 0 }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mark { defers: usize, locals: usize, bindings: usize }
+
+#[derive(Clone, Copy)]
+struct LoopMark { brk: u32, cont: u32, mark: Mark }
+
+struct Local { place: u32, ty: TyId, stmt: StmtId, managed: bool }
+
+struct Walker<'a> {
+    c: &'a Checked,
+    sm: &'a SourceMap,
+    facts: &'a Facts,
+    sig: &'a FnSig,
+    cfg: Scfg,
+    block: u32,
+    depth: u32,
+    next_temp: u32,
+    defers: Vec<(StmtId, &'a [StmtId])>,
+    loops: Vec<LoopMark>,
+    locals: Vec<Local>,
+    bindings: Vec<(&'a str, u32)>,
+    generations: Vec<u32>,
+    temp_drops: Vec<u32>,
+}
+
+impl<'a> Walker<'a> {
+    fn expr(&self, id: ExprId) -> &'a Expr { self.c.program.arena.get_expr(id).0 }
+    fn span(&self, id: ExprId) -> Span { self.c.program.arena.get_expr(id).1 }
+    fn stmt_ref(&self, id: StmtId) -> (&'a Stmt, Span) { self.c.program.arena.get_stmt(id) }
+    fn closed(&self) -> bool { self.cfg.failed || self.cfg.blocks[self.block as usize].closed }
+    fn mark(&self) -> Mark {
+        Mark { defers: self.defers.len(), locals: self.locals.len(), bindings: self.bindings.len() }
+    }
+    fn record(&mut self, origin: Option<ExprId>, span: Span, mut op: ScfgOp) {
+        if self.cfg.ops.len() >= SC_MAX_OPS { self.cfg.failed = true; return; }
+        let (line, col) = self.sm.get(span.file).line_byte_col(span.start);
+        op.block = self.block;
+        op.origin_expr = origin.map_or(SC_NO, |id| id.0);
+        op.span = ScfgSpan::from_span(span, line, col);
+        self.cfg.record(op);
+    }
+    fn point(&mut self, origin: Option<ExprId>, span: Span, op: ScfgOp) {
+        self.record(origin, Span { end: 0, ..span }, op);
+    }
+    fn expr_op(&mut self, id: ExprId, op: ScfgOp) {
+        let span = self.span(id);
+        // Selfhost stores an end for parsed calls. Synthesized nodes carry a start only.
+        if matches!(self.expr(id), Expr::Call { .. }) {
+            self.record(Some(id), span, op);
+        } else {
+            self.point(Some(id), span, op);
+        }
+    }
+    fn stmt_op(&mut self, id: StmtId, op: ScfgOp) {
+        let (st, span) = self.stmt_ref(id);
+        let origin = match st {
+            Stmt::Expr(e) | Stmt::Guard { cond: e, .. } | Stmt::While { cond: e, .. }
+            | Stmt::Match { scrut: e, .. } | Stmt::With(e) | Stmt::UseBind { value: e, .. }
+            | Stmt::If { cond: e, .. } | Stmt::Assign { value: e, .. } | Stmt::IncDec { target: e, .. }
+            | Stmt::ForRange { start: e, .. } | Stmt::ForIter { iter: e, .. }
+            | Stmt::Unpack { value: e, .. } => Some(*e),
+            Stmt::Return(v) | Stmt::DeclVar { value: v, .. } => *v,
+            _ => None,
+        };
+        self.point(origin, span, op);
+    }
+    fn goto(&mut self, target: u32, origin: Option<ExprId>, span: Span) {
+        self.point(origin, span, jump(target, target).aux(SC_NO));
+    }
+    fn expr_goto(&mut self, target: u32, id: ExprId) {
+        if !self.closed() { self.goto(target, Some(id), self.span(id)); }
+    }
+    fn root(&mut self, root_kind: u8, root: u32) -> u32 {
+        let generation = if root_kind == SC_ROOT_LOCAL { self.generations[root as usize] } else { 0 };
+        self.cfg.add_place(ScfgPlace { root_kind, root, generation, ..ScfgPlace::default() })
+    }
+    fn temp(&mut self) -> u32 {
+        let id = self.next_temp;
+        self.next_temp += 1;
+        self.root(SC_ROOT_TEMP, id)
+    }
+    fn bind(&mut self, name: &'a str) -> u32 {
+        let id = self.generations.len() as u32;
+        self.generations.push(0);
+        self.bindings.push((name, id));
+        self.root(SC_ROOT_LOCAL, id)
+    }
+    fn local(&mut self, name: &'a str) -> u32 {
+        if name == "self" { return self.root(SC_ROOT_PARAM, 0); }
+        if let Some(&(_, id)) = self.bindings.iter().rev().find(|(n, _)| *n == name) {
+            return self.root(SC_ROOT_LOCAL, id);
+        }
+        if let Some(i) = self.sig.params.iter().position(|p| p.0 == name) {
+            return self.root(SC_ROOT_PARAM, i as u32 + 1);
+        }
+        self.bind(name)
+    }
+    fn next_generation(&mut self, place: u32, src: u32, moved: bool) -> u32 {
+        let Some(p) = self.cfg.places.get(place as usize).copied() else { return place };
+        if p.root_kind != SC_ROOT_LOCAL { return place; }
+        let generation = &mut self.generations[p.root as usize];
+        *generation = match self.cfg.places.get(src as usize) {
+            Some(src) if moved => src.generation,
+            _ => generation.wrapping_add(1),
+        };
+        self.cfg.add_place(ScfgPlace { generation: *generation, ..p })
+    }
+    fn project(&mut self, base: u32, kind: u8, value: u32, id: ExprId) -> u32 {
+        self.cfg.project(base, ScfgProjection { kind, value, origin_expr: id.0 })
+    }
+    fn place(&mut self, id: ExprId) -> u32 {
+        let res = self.c.expr_res.get(&id);
+        match self.expr(id) {
+            Expr::Ident(_) => match res {
+                Some(ExprRes::Global(g)) => self.root(SC_ROOT_GLOBAL, g.0),
+                Some(ExprRes::Local(name)) => self.local(name),
+                Some(ExprRes::Capture(i, _)) => self.root(SC_ROOT_PARAM, 100_000 + *i as u32),
+                Some(ExprRes::SelfField(_, f)) => {
+                    let base = self.root(SC_ROOT_PARAM, 0);
+                    self.project(base, SC_PROJ_FIELD, *f as u32, id)
+                }
+                Some(ExprRes::WithField(name, _, f)) => {
+                    let base = self.local(name);
+                    self.project(base, SC_PROJ_FIELD, *f as u32, id)
+                }
+                _ => self.root(SC_ROOT_TEMP, id.0),
+            },
+            Expr::Field { base, .. } => {
+                let p = self.place(*base);
+                let field = match res { Some(ExprRes::FieldAccess(_, i)) => *i as u32, _ => 0 };
+                self.project(p, SC_PROJ_FIELD, field, id)
+            }
+            Expr::Deref(base) => {
+                let p = self.place(*base);
+                self.project(p, SC_PROJ_DEREF, 0, id)
+            }
+            Expr::Index { base, idx, .. } => {
+                let p = self.place(*base);
+                self.project(p, SC_PROJ_INDEX, idx.0, id)
+            }
+            _ => self.root(SC_ROOT_TEMP, id.0),
+        }
+    }
+    fn source_place(&mut self, id: ExprId, value: u32) -> u32 {
+        match self.expr(id) {
+            Expr::Ident(_) | Expr::Field { .. } | Expr::Deref(_) | Expr::Index { .. } => self.place(id),
+            _ => value,
+        }
+    }
+    fn view_target(&self, source: ExprId, target: TyId) -> bool {
+        let from = self.c.ty_of(source);
+        let types = &self.c.types;
+        if from == types.error || target == types.error { return false; }
+        let to = types.unwrap_opts(target);
+        let owner = match types.get(to) {
+            Ty::Str => Some(types.u8_),
+            Ty::Slice { is_const: true, inner } => Some(*inner),
+            _ => None,
+        };
+        owner.is_some_and(|elem| self.c.vec_buf_elem(from).is_some_and(|(_, _, e)| e == elem))
+            || matches!(types.get(from), Ty::Array { len: 1.., .. }) && types.is_slice_like(to) && types.can_widen(from, target)
+    }
+    fn uninit(&self, ty: TyId) -> bool {
+        matches!(*self.c.types.get(ty), Ty::Struct(s) if is_uninit_struct(&self.c.types, &self.c.program.modules, s))
+    }
+    fn add_temp_drop(&mut self, id: ExprId, dst: u32) {
+        if self.facts.owns(self.c.ty_of(id)) { self.temp_drops.push(dst); }
+    }
+    fn flush(&mut self, span: Span, keep: u32) {
+        while let Some(p) = self.temp_drops.pop() {
+            if p != keep { self.point(None, span, op(SC_DROP).sub(2).data(SC_NO, SC_NO, p).aux(SC_NO)); }
+        }
+    }
+}
+
+fn is_send_call(name: &str) -> bool {
+    matches!(name, "go" | "go_void" | "send" | "spawn" | "pool_spawn" | "pool_submit" | "for_each"
+        | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot")
+}
+
+impl Walker<'_> {
+    fn argument(&mut self, id: ExprId, pi: usize, ty: Option<TyId>) -> u32 {
+        let val = self.expr_value(id);
+        let Some(t) = ty else { return val };
+        if self.view_target(id, t) {
+            let dst = self.temp();
+            let p = self.place(id);
+            self.expr_op(id, op(SC_BORROW).data(dst, val, p).aux(pi as u32).flag(true));
+            return dst;
+        }
+        if self.facts.owns(t) {
+            let p = self.source_place(id, val);
+            if self.cfg.places.get(p as usize).is_some_and(|p| p.root_kind != SC_ROOT_TEMP) {
+                let dst = self.temp();
+                self.expr_op(id, op(SC_MOVE).data(dst, p, SC_NO).aux(pi as u32));
+                return dst;
+            }
+            if let Some(i) = self.temp_drops.iter().position(|&p| p == val) { self.temp_drops.swap_remove(i); }
+        }
+        val
+    }
+
+    fn arguments(&mut self, id: ExprId, args: &[CallArg]) -> (u32, u32) {
+        let sig = match self.c.expr_res.get(&id) {
+            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => self.c.fns.get(f.0 as usize),
+            _ => None,
+        };
+        let order = self.c.call_arg_order.get(&id);
+        let n = sig.map_or(args.len(), |f| f.params.len().max(args.len()));
+        let start = self.cfg.values.len();
+        self.cfg.values.resize(start + n, SC_NO);
+        for (i, a) in args.iter().enumerate() {
+            let pi = order.map_or(i, |v| v[i]);
+            let ty = sig.and_then(|f| f.params.get(pi)).map(|p| p.1);
+            self.cfg.values[start + i] = self.argument(a.value, pi, ty);
+        }
+        // Selfhost materializes missing defaults in declaration order after explicit arguments.
+        let mut count = args.len();
+        if let Some(f) = sig && count < n {
+            for (pi, param) in f.params.iter().enumerate() {
+                if order.map_or(pi < args.len(), |v| v.contains(&pi)) { continue; }
+                if let Some(e) = f.default_of(pi) {
+                    self.cfg.values[start + count] = self.argument(e, pi, Some(param.1));
+                    count += 1;
+                }
+            }
+        }
+        (start as u32, count as u32)
+    }
+
+    fn receiver(&mut self, base: ExprId) -> u32 {
+        match self.c.expr_res.get(&base) {
+            None | Some(ExprRes::None | ExprRes::Fn(_) | ExprRes::MethodCall { .. } | ExprRes::Builtin(_)
+                | ExprRes::ExternFn(_) | ExprRes::EnumVal(..) | ExprRes::Const(_) | ExprRes::FloatConst(_)
+                | ExprRes::ConstStr(_) | ExprRes::ConstArray(_)) => SC_NO,
+            _ => self.place(base),
+        }
+    }
+
+    fn call(&mut self, id: ExprId, callee: ExprId, args: &[CallArg]) -> u32 {
+        let (name, recv) = match self.expr(callee) {
+            Expr::Ident(n) => (n.as_str(), None),
+            Expr::Field { base, name } => (name.as_str(), Some(*base)),
+            _ => ("", None),
+        };
+        let mut place = recv.map_or(SC_NO, |r| self.receiver(r));
+        let cal = self.expr_value(callee);
+        let (start, n) = self.arguments(id, args);
+        let dst = self.temp();
+        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP) { place = cal; }
+        let call = match name {
+            "close" | "drop_val" => {
+                let p = if let Some(base) = recv {
+                    self.place(base)
+                } else if let Some(a) = args.first() {
+                    match self.expr(a.value) {
+                        Expr::AddrOf(x) => self.place(*x),
+                        _ => self.source_place(a.value, self.cfg.values[start as usize]),
+                    }
+                } else { cal };
+                op(SC_CLOSE).data(dst, p, p).aux(SC_NO)
+            }
+            "swap" if args.len() >= 2 => {
+                let a = self.place(args[0].value);
+                let b = self.place(args[1].value);
+                op(SC_SWAP).data(dst, a, b)
+            }
+            "write" | "take" | "take_live" | "drop_in_place" | "drop_live"
+                if recv.is_some_and(|r| self.uninit(self.c.ty_of(r))) => {
+                let sub = if name == "write" { SC_UNINIT_WRITE } else { SC_UNINIT_TAKE };
+                let p = self.place(recv.unwrap());
+                op(SC_UNINIT).sub(sub).data(dst, cal, p).aux(start).targets(n, 0)
+            }
+            _ => {
+                if is_send_call(name) { self.expr_op(id, op(SC_CHECK_SEND).sub(1).aux(id.0)); }
+                op(SC_CALL).data(dst, cal, place).aux(start).targets(n, 0)
+            }
+        };
+        self.expr_op(id, call);
+        self.add_temp_drop(id, dst);
+        dst
+    }
+
+    fn init_value(&mut self, id: ExprId, parent: u32, index: usize, value: ExprId, ty: Option<TyId>) {
+        let dst = self.project(parent, SC_PROJ_FIELD, index as u32, id);
+        let val = self.expr_value(value);
+        let src = self.source_place(value, val);
+        if ty.is_some_and(|t| self.view_target(value, t)) {
+            let p = self.place(value);
+            let d = self.next_generation(dst, p, false);
+            self.expr_op(value, op(SC_BORROW).data(d, val, p).flag(true));
+        } else {
+            let moved = ty.is_some_and(|t| self.facts.owns(t));
+            let d = self.next_generation(dst, src, moved);
+            self.expr_op(value, op(if moved { SC_MOVE } else { SC_COPY }).data(d, src, SC_NO));
+        }
+    }
+}
+
+fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[StmtId]) -> Scfg {
+    let mut w = Walker {
+        c, sm, sig, facts, cfg: Scfg::new(sig.id.0), block: 0, depth: 0, next_temp: 0,
+        defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
+        generations: vec![0; sig.params.len()], temp_drops: Vec::new(),
+    };
+    w.body(body);
+    w.cfg
+}

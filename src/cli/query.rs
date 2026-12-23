@@ -28,7 +28,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         2
     };
     let (mut json, mut jsonl, mut compact, mut dead) = (false, false, false, false);
-    let (mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false);
+    let (mut fix, mut show_t, mut warn_leaks, mut freestanding, mut safety_shadow) = (false, false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
     while i < args.len() {
@@ -42,6 +42,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             "--dead" => dead = true,
             "--warn-leaks" => warn_leaks = true,
             "--freestanding" => freestanding = true,
+            "--safety-cfg-shadow" => safety_shadow = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
                 Ok(n) => stack_limit = Some(n),
                 Err(e) => return usage(&e),
@@ -62,8 +63,8 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
-    let (ok, sm, diags, dead_out) = loop {
-        let (ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
+    let (ok, sm, diags, dead_out, shadow_report) = loop {
+        let (mut ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
             Ok((s, c, d)) => (true, s, Some(c), d),
             Err((s, d)) => (false, s, None, d),
         };
@@ -79,6 +80,17 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             aborted = true;
             continue;
         }
+        let mut shadow_report = None;
+        if ok && safety_shadow && let Some(c) = checked.as_ref() {
+            let report = crate::check::scfg::smoke::run(c, &sm);
+            if report.ok {
+                eprintln!("Safety CFG shadow passed");
+            } else {
+                eprintln!("Safety CFG shadow failed");
+                ok = false;
+            }
+            shadow_report = Some(report);
+        }
         if ok {
             let failed = if aborted { Some(files[0].as_path()) } else { batch.publish().err() };
             if let Some(path) = failed {
@@ -87,7 +99,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
                 diags.items.clear();
                 diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
                 total_fixed = 0;
-                break (false, sm, diags, String::new());
+                break (false, sm, diags, String::new(), shadow_report);
             }
         }
         let dead_out = if ok && dead && !aborted {
@@ -95,7 +107,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         } else {
             String::new()
         };
-        break (ok, sm, diags, dead_out);
+        break (ok, sm, diags, dead_out, shadow_report);
     };
     if json || jsonl {
         use std::fmt::Write;
@@ -103,6 +115,11 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
         if json { diags.append_json_groups(&sm, &mut out); }
         let mut extra = false;
+        if json && let Some(report) = &shadow_report {
+            out.push_str(",\"safety_cfg_shadow\":");
+            out.push_str(&report.json());
+            extra = true;
+        }
         if total_fixed > 0 {
             out.push(if json { ',' } else { '{' });
             let _ = write!(out, "\"fixed\":{total_fixed}");

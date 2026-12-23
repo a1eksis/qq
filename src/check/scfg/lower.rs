@@ -1,0 +1,475 @@
+//! AST evaluation order and exit edges. Every operation has a source site.
+use super::*;
+use crate::ast::{FPart, GuardAction};
+use crate::check::stmt::IfParts;
+
+impl<'a> Walker<'a> {
+    fn scalar(&self, id: ExprId) -> u8 {
+        matches!(self.c.types.get(self.c.ty_of(id)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Str | Ty::Bytes) as u8
+    }
+
+    pub(super) fn expr_value(&mut self, id: ExprId) -> u32 {
+        if self.cfg.failed || self.depth >= 512 { self.cfg.failed = true; return SC_NO; }
+        self.depth += 1;
+        let e = self.expr(id);
+        self.cfg.expr_seen |= 1 << expr_kind(e);
+        let dst = self.temp();
+        let val = self.eval(id, e, dst);
+        self.depth -= 1;
+        val
+    }
+
+    fn eval(&mut self, id: ExprId, e: &'a Expr, dst: u32) -> u32 {
+        let assign = op(SC_ASSIGN).data(dst, SC_NO, SC_NO);
+        let operation = match *e {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_)
+            | Expr::None | Expr::DotIdent(_) => assign,
+            Expr::Ident(_) => {
+                let src = self.place(id);
+                op(SC_COPY).data(dst, src, src)
+            }
+            Expr::Unary { inner, .. } | Expr::Deref(inner) | Expr::Field { base: inner, .. }
+            | Expr::GenericRef { base: inner, .. } => {
+                let a = self.expr_value(inner);
+                let p = if matches!(e, Expr::Deref(_) | Expr::Field { .. }) { self.place(id) } else { SC_NO };
+                op(SC_COPY).sub(self.scalar(id)).data(dst, a, p)
+            }
+            Expr::Binary { op: bin, lhs, rhs } => {
+                let a = self.expr_value(lhs);
+                let b = if matches!(bin, BinOp::LogAnd | BinOp::LogOr) {
+                    let rhs_block = self.cfg.new_block();
+                    let join = self.cfg.new_block();
+                    self.expr_op(id, jump(rhs_block, join).data(SC_NO, a, SC_NO));
+                    self.block = rhs_block;
+                    let v = self.expr_value(rhs);
+                    self.expr_goto(join, id);
+                    self.block = join;
+                    v
+                } else { self.expr_value(rhs) };
+                assign.sub(bin_code(bin)).data(dst, a, b)
+            }
+            Expr::ChainedCmp { ref vals, ref ops } => {
+                let mut last = SC_NO;
+                for &x in vals { last = self.expr_value(x); }
+                assign.data(dst, last, SC_NO).targets(ops.len() as u32, 0)
+            }
+            Expr::InList { val, ref items } => {
+                let a = self.expr_value(val);
+                let mut b = SC_NO;
+                for &x in items { b = self.expr_value(x); }
+                assign.data(dst, a, b).targets(items.len() as u32, 0)
+            }
+            Expr::Call { callee, ref args, .. } => return self.call(id, callee, args),
+            Expr::Index { base, idx, .. } => {
+                let a = self.expr_value(base);
+                let b = self.expr_value(idx);
+                op(SC_COPY).sub(self.scalar(id)).data(dst, a, b)
+            }
+            Expr::Slice { base, start, end } => {
+                let a = self.expr_value(base);
+                for x in [start, end].into_iter().flatten() { self.expr_value(x); }
+                op(SC_BORROW).data(dst, a, self.place(base)).aux(start.map_or(SC_NO, |x| x.0))
+                    .targets(end.map_or(SC_NO, |x| x.0), 0).flag(true)
+            }
+            Expr::AddrOf(inner) | Expr::Cast { inner, .. } => {
+                let a = self.expr_value(inner);
+                if matches!(e, Expr::AddrOf(_)) || self.view_target(inner, self.c.ty_of(id)) {
+                    op(SC_BORROW).data(dst, a, self.place(inner)).flag(true)
+                } else { assign.data(dst, a, SC_NO) }
+            }
+            Expr::StructLit { ref fields, .. } => {
+                let ty = self.c.ty_of(id);
+                let fs = match self.c.types.get(ty) {
+                    Ty::Struct(s) => self.c.types.structs[s.0 as usize].fields.as_slice(),
+                    _ => &[],
+                };
+                for (i, f) in fields.iter().enumerate() {
+                    let field = match &f.name { Some(n) => fs.iter().find(|v| v.name == *n), None => fs.get(i) };
+                    self.init_value(id, dst, i, f.value, field.map(|f| f.ty));
+                }
+                if self.facts.send(ty) {
+                    self.expr_op(id, op(SC_CHECK_SEND).sub(2).data(SC_NO, dst, SC_NO).aux(ty.0));
+                }
+                assign.targets(fields.len() as u32, 0)
+            }
+            Expr::ArrayLit(ref items) => {
+                let elem = match *self.c.types.get(self.c.ty_of(id)) {
+                    Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(inner),
+                    _ => None,
+                };
+                for (i, &v) in items.iter().enumerate() { self.init_value(id, dst, i, v, elem); }
+                assign.targets(items.len() as u32, 0)
+            }
+            Expr::IfExpr { ref cond_bind, cond, ref then_body, ref elifs, ref else_body } => {
+                return self.if_else(id, IfParts { cond_bind, cond, then_body, elifs, else_body }, true);
+            }
+            Expr::MatchExpr { scrut, ref arms } => {
+                return self.arms(Ok(id), scrut, arms.iter().map(|a| a.body.as_slice()), false);
+            }
+            Expr::Catch { inner, ref arms, .. } => {
+                return self.arms(Ok(id), inner, arms.iter().map(|a| a.body.as_slice()), true);
+            }
+            Expr::Try(inner) | Expr::Coalesce { lhs: inner, .. } => {
+                let a = self.expr_value(inner);
+                let yes = self.cfg.new_block();
+                let no = self.cfg.new_block();
+                let join = self.cfg.new_block();
+                self.expr_op(id, jump(yes, no).data(SC_NO, a, SC_NO).flag(matches!(e, Expr::Try(_))));
+                if matches!(e, Expr::Try(_)) {
+                    self.block = no;
+                    self.cleanup(Mark::default(), Some(id), self.span(id), SC_NO);
+                    self.expr_op(id, op(SC_EXIT).sub(SC_RETURN).data(SC_NO, a, SC_NO).targets(SC_NO, 0).flag(true));
+                }
+                self.block = yes;
+                self.expr_op(id, op(SC_COPY).data(dst, a, SC_NO));
+                self.expr_goto(join, id);
+                if let Expr::Coalesce { rhs, .. } = *e {
+                    self.block = no;
+                    let b = self.expr_value(rhs);
+                    self.expr_op(id, op(SC_COPY).data(dst, b, SC_NO));
+                    self.expr_goto(join, id);
+                }
+                self.block = join;
+                return dst;
+            }
+            Expr::Trust { ref body, .. } => {
+                self.expr_op(id, op(SC_TRUST).sub(SC_TRUST_ENTER).targets(body.len() as u32, 0));
+                self.tail(body, dst, id);
+                if !self.closed() { self.expr_op(id, op(SC_TRUST).sub(SC_TRUST_EXIT)); }
+                return dst;
+            }
+            Expr::Lambda { ref params, .. } => assign.targets(params.len() as u32, 0),
+            Expr::FStr(ref parts) => {
+                for part in parts { if let FPart::Expr(x, _) = part { self.expr_value(*x); } }
+                // Formatting materializes an owning buffer even when the call consumes a read-only view.
+                self.temp_drops.push(dst);
+                op(SC_CALL).data(dst, SC_NO, SC_NO).targets(parts.len() as u32, 0).flag(true)
+            }
+        };
+        self.expr_op(id, operation);
+        dst
+    }
+
+    fn tail(&mut self, body: &'a [StmtId], dst: u32, id: ExprId) {
+        if dst != SC_NO && let Some((&last, head)) = body.split_last()
+            && let Stmt::Expr(e) = *self.stmt_ref(last).0
+        {
+            let mark = self.mark();
+            self.sequence(head);
+            if !self.closed() {
+                let val = self.expr_value(e);
+                self.expr_op(id, op(SC_COPY).data(dst, val, SC_NO));
+                self.flush(self.sig.span, val);
+                self.cleanup(mark, None, self.sig.span, SC_NO);
+            }
+        } else { self.stmts(body); }
+    }
+
+    fn if_else(&mut self, origin: ExprId, parts: IfParts<'a>, value: bool) -> u32 {
+        let cond = self.expr_value(parts.cond);
+        let yes = self.cfg.new_block();
+        let mut no = self.cfg.new_block();
+        let join = self.cfg.new_block();
+        let dst = if value { self.temp() } else { SC_NO };
+        self.expr_op(origin, jump(yes, no).data(SC_NO, cond, SC_NO));
+        self.block = yes;
+        self.bind_opt(parts.cond_bind.as_deref(), parts.cond, cond);
+        self.tail(parts.then_body, dst, origin);
+        self.expr_goto(join, origin);
+        for (i, (bind, c, body)) in parts.elifs.iter().enumerate() {
+            self.block = no;
+            no = if i + 1 < parts.elifs.len() || !parts.else_body.is_empty() { self.cfg.new_block() } else { join };
+            let val = self.expr_value(*c);
+            let yes = self.cfg.new_block();
+            self.expr_op(origin, jump(yes, no).data(SC_NO, val, SC_NO));
+            self.block = yes;
+            self.bind_opt(bind.as_deref(), *c, val);
+            self.tail(body, dst, origin);
+            self.expr_goto(join, origin);
+        }
+        self.block = no;
+        self.tail(parts.else_body, dst, origin);
+        self.expr_goto(join, origin);
+        self.block = join;
+        dst
+    }
+
+    fn bind_opt(&mut self, name: Option<&'a str>, id: ExprId, val: u32) {
+        if let Some(name) = name {
+            let p = self.bind(name);
+            self.expr_op(id, op(SC_COPY).data(p, val, p));
+        }
+    }
+
+    fn arms(&mut self, site: Result<ExprId, StmtId>, scrut: ExprId,
+            mut arms: impl ExactSizeIterator<Item = &'a [StmtId]>, catch: bool) -> u32 {
+        let val = self.expr_value(scrut);
+        let join = self.cfg.new_block();
+        let dst = if site.is_ok() { self.temp() } else { SC_NO };
+        while let Some(body) = arms.next() {
+            let yes = self.cfg.new_block();
+            let no = if arms.len() == 0 { join } else { self.cfg.new_block() };
+            let branch = jump(yes, no).data(SC_NO, val, SC_NO).flag(catch);
+            match site {
+                Ok(e) => self.expr_op(e, branch),
+                Err(s) => self.stmt_op(s, branch),
+            }
+            self.block = yes;
+            match site {
+                Ok(e) => { self.tail(body, dst, e); self.expr_goto(join, e); }
+                Err(s) => {
+                    self.stmts(body);
+                    if !self.closed() { self.goto(join, None, self.stmt_ref(s).1); }
+                }
+            }
+            self.block = no;
+        }
+        self.block = join;
+        dst
+    }
+
+    fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32) {
+        while self.defers.len() > mark.defers {
+            let (stmt, body) = self.defers.pop().unwrap();
+            self.stmt_op(stmt, op(SC_DROP).sub(1).targets(body.len() as u32, 0));
+            self.stmts(body);
+        }
+        while self.locals.len() > mark.locals {
+            let v = self.locals.pop().unwrap();
+            let moved = self.cfg.places.get(skip as usize).zip(self.cfg.places.get(v.place as usize))
+                .is_some_and(|(a, b)| a.root_kind == b.root_kind && a.root == b.root);
+            if !moved && self.facts.owns(v.ty) {
+                self.point(origin, span, op(SC_DROP).data(SC_NO, SC_NO, v.place).aux(v.stmt.0).flag(v.managed));
+            }
+        }
+        self.bindings.truncate(mark.bindings);
+    }
+
+    fn lvalue(&mut self, id: ExprId) -> u32 {
+        match *self.expr(id) {
+            Expr::Field { base, .. } | Expr::Deref(base) => { self.expr_value(base); }
+            Expr::Index { base, idx, .. } => { self.expr_value(base); self.expr_value(idx); }
+            _ => {}
+        }
+        self.place(id)
+    }
+    fn check_send(&mut self, sid: StmtId, dst: u32, ty: TyId) {
+        if self.facts.send(ty) { self.stmt_op(sid, op(SC_CHECK_SEND).sub(2).data(SC_NO, dst, SC_NO).aux(ty.0)); }
+    }
+    fn assign(&mut self, sid: StmtId, lhs: ExprId, rhs: ExprId, mode: AssignOp) -> u32 {
+        let dst = self.lvalue(lhs);
+        let val = self.expr_value(rhs);
+        let ty = self.c.ty_of(lhs);
+        let view = self.view_target(rhs, ty);
+        let moved = !view && mode == AssignOp::Set && self.facts.owns(self.c.ty_of(rhs));
+        let p = if view { self.place(rhs) } else { self.source_place(rhs, val) };
+        let d = self.next_generation(dst, p, moved);
+        let k = if view { SC_BORROW } else if moved { SC_MOVE } else { SC_ASSIGN };
+        self.stmt_op(sid, op(k).sub(op_code(mode)).data(d, if view { val } else { p }, if view { p } else { d }).flag(view));
+        self.check_send(sid, d, ty);
+        if moved { val } else { SC_NO }
+    }
+
+    fn declare(&mut self, sid: StmtId, name: &'a str, value: Option<ExprId>, managed: bool) -> u32 {
+        let val = value.map_or(SC_NO, |e| self.expr_value(e));
+        let ty = self.var_ty(sid);
+        let mut p = self.bind(name);
+        self.locals.push(Local { place: p, ty, stmt: sid, managed });
+        let mut keep = SC_NO;
+        if let Some(v) = value {
+            if !managed && self.view_target(v, ty) {
+                let source = self.place(v);
+                p = self.next_generation(p, source, false);
+                self.stmt_op(sid, op(SC_BORROW).data(p, val, source).flag(true));
+            } else {
+                let moved = managed || self.facts.owns(ty);
+                let source = self.source_place(v, val);
+                p = self.next_generation(p, source, moved);
+                if moved { keep = val; }
+                self.stmt_op(sid, op(if moved { SC_MOVE } else { SC_COPY }).data(p, source, p));
+            }
+        } else if self.uninit(ty) { self.stmt_op(sid, op(SC_UNINIT).data(p, SC_NO, p)); }
+        self.check_send(sid, p, ty);
+        keep
+    }
+
+    fn var_ty(&self, sid: StmtId) -> TyId {
+        self.c.stmt_var_ty.get(&sid).copied().unwrap_or(self.c.types.error)
+    }
+
+    fn loop_stmt(&mut self, sid: StmtId, body: &'a [StmtId], filter: Option<ExprId>, kind: Loop<'a>) {
+        let span = self.stmt_ref(sid).1;
+        let head = self.cfg.new_block();
+        let body_bb = self.cfg.new_block();
+        let done = self.cfg.new_block();
+        self.stmt_op(sid, jump(head, head));
+        let mark = self.mark();
+        self.block = head;
+        let cond = match kind {
+            Loop::While(e, _) => self.expr_value(e),
+            Loop::Range(..) | Loop::Iter(_) => {
+                let (sub, lo, hi) = match kind {
+                    Loop::Range(lo, hi) => (5, lo, hi),
+                    Loop::Iter(iter) => (4, iter, SC_NO),
+                    _ => unreachable!(),
+                };
+                let dst = self.temp();
+                self.stmt_op(sid, op(SC_CALL).sub(sub).data(dst, lo, SC_NO).aux(hi));
+                dst
+            }
+        };
+        self.stmt_op(sid, jump(body_bb, done).data(SC_NO, cond, SC_NO));
+        self.loops.push(LoopMark { brk: done, cont: head, mark });
+        self.block = body_bb;
+        if let Loop::While(_, Some(name)) = kind {
+            let ty = self.var_ty(sid);
+            let p = self.bind(name);
+            self.locals.push(Local { place: p, ty, stmt: sid, managed: false });
+            let moved = self.facts.owns(ty);
+            self.stmt_op(sid, op(if moved { SC_MOVE } else { SC_COPY }).data(p, cond, p));
+            if moved { self.temp_drops.clear(); }
+        }
+        self.flush(span, cond);
+        if let Some(f) = filter {
+            let v = self.expr_value(f);
+            let pass = self.cfg.new_block();
+            let skip = self.cfg.new_block();
+            self.stmt_op(sid, jump(pass, skip).data(SC_NO, v, SC_NO));
+            self.block = skip;
+            self.goto(head, None, span);
+            self.block = pass;
+        }
+        self.stmts(body);
+        if !self.closed() {
+            self.cleanup(mark, None, span, SC_NO);
+            self.goto(head, None, span);
+        }
+        self.loops.pop();
+        self.block = done;
+    }
+
+    fn jump_loop(&mut self, id: StmtId, brk: bool) {
+        let Some(lp) = self.loops.last().copied() else { self.cfg.failed = true; return };
+        self.cleanup(lp.mark, None, self.stmt_ref(id).1, SC_NO);
+        let target = if brk { lp.brk } else { lp.cont };
+        self.stmt_op(id, jump(target, target));
+    }
+
+    fn finish(&mut self, sid: Option<StmtId>, value: Option<ExprId>, failed: bool) {
+        let mut v = value.map_or(SC_NO, |e| self.expr_value(e));
+        let mut skip = SC_NO;
+        if let Some(e) = value {
+            if self.view_target(e, self.sig.ret) {
+                let dst = self.temp();
+                let p = self.place(e);
+                self.expr_op(e, op(SC_BORROW).data(dst, v, p).flag(true));
+                v = dst;
+            } else if matches!(self.expr(e), Expr::Ident(_)) { skip = self.place(e); }
+        }
+        let span = sid.map_or(self.sig.span, |s| self.stmt_ref(s).1);
+        self.flush(span, v);
+        self.cleanup(Mark::default(), None, span, skip);
+        let ret = op(SC_EXIT).sub(SC_RETURN).data(SC_NO, v, SC_NO).flag(failed);
+        if let Some(id) = sid { self.stmt_op(id, ret); }
+        else if !self.closed() { self.point(None, span, ret.aux(SC_NO)); }
+    }
+
+    fn stmt(&mut self, id: StmtId) {
+        let (st, span) = self.stmt_ref(id);
+        self.cfg.stmt_seen |= 1 << stmt_kind(st);
+        let mut keep = SC_NO;
+        match *st {
+            Stmt::Assign { target, op, value } => keep = self.assign(id, target, value, op),
+            Stmt::IncDec { target, inc } => {
+                let p = self.lvalue(target);
+                self.stmt_op(id, op(SC_ASSIGN).sub(if inc { 2 } else { 3 }).data(p, p, p).aux(1));
+                self.next_generation(p, p, false);
+            }
+            Stmt::DeclVar { ref name, value, .. } => keep = self.declare(id, name, value, false),
+            Stmt::UseBind { ref name, value } => keep = self.declare(id, name, Some(value), true),
+            Stmt::Expr(e) => { self.expr_value(e); }
+            Stmt::Return(e) => self.finish(Some(id), e, false),
+            Stmt::Fail(_) => self.finish(Some(id), None, true),
+            Stmt::Guard { cond, ref action } => {
+                let v = self.expr_value(cond);
+                let pass = self.cfg.new_block();
+                let exit = self.cfg.new_block();
+                self.stmt_op(id, jump(pass, exit).data(SC_NO, v, SC_NO));
+                self.block = exit;
+                match *action {
+                    GuardAction::Return(e) => self.finish(Some(id), e, false),
+                    GuardAction::Break => self.jump_loop(id, true),
+                    GuardAction::Continue => self.jump_loop(id, false),
+                    GuardAction::Fail(_) => self.finish(Some(id), None, true),
+                }
+                self.block = pass;
+            }
+            Stmt::Break | Stmt::Continue => self.jump_loop(id, matches!(st, Stmt::Break)),
+            Stmt::If { ref cond_bind, cond, ref then_body, ref elifs, ref else_body } => {
+                self.if_else(cond, IfParts { cond_bind, cond, then_body, elifs, else_body }, false);
+            }
+            Stmt::While { ref bind, cond, ref body, .. } => self.loop_stmt(id, body, None, Loop::While(cond, bind.as_deref())),
+            Stmt::ForRange { start, end, ref body, filter, .. } => {
+                let lo = self.expr_value(start);
+                let hi = self.expr_value(end);
+                self.loop_stmt(id, body, filter, Loop::Range(lo, hi));
+            }
+            Stmt::ForIter { iter, ref body, filter, .. } => {
+                let iv = self.expr_value(iter);
+                let it = self.temp();
+                self.stmt_op(id, op(SC_CALL).sub(3).data(it, iv, SC_NO));
+                self.loop_stmt(id, body, filter, Loop::Iter(it));
+            }
+            Stmt::Match { scrut, ref arms } => { self.arms(Err(id), scrut, arms.iter().map(|a| a.body.as_slice()), false); }
+            Stmt::Defer(ref body) => self.defers.push((id, body)),
+            Stmt::Trust { ref body, .. } => {
+                self.stmt_op(id, op(SC_TRUST).sub(SC_TRUST_ENTER).targets(body.len() as u32, 0));
+                self.stmts(body);
+                if !self.closed() { self.stmt_op(id, op(SC_TRUST).sub(SC_TRUST_EXIT)); }
+            }
+            Stmt::With(e) => {
+                let v = self.expr_value(e);
+                let p = self.place(e);
+                let dst = self.c.stmt_with_key.get(&id).map_or(SC_NO, |(key, _)| self.bind(key));
+                if dst != SC_NO { self.locals.push(Local { place: dst, ty: self.var_ty(id), stmt: id, managed: false }); }
+                self.stmt_op(id, op(SC_BORROW).sub(2).data(dst, v, p));
+            }
+            Stmt::Unpack { ref names, value, .. } => {
+                keep = self.expr_value(value);
+                for (i, name) in names.iter().enumerate() {
+                    if name == "_" { continue; }
+                    let p = self.bind(name);
+                    self.stmt_op(id, op(SC_MOVE).sub(1).data(p, keep, p).aux(i as u32));
+                }
+            }
+        }
+        if self.closed() { self.temp_drops.clear(); } else { self.flush(span, keep); }
+    }
+
+    fn sequence(&mut self, body: &'a [StmtId]) {
+        for &id in body { if self.closed() { break; } self.stmt(id); }
+    }
+
+    fn stmts(&mut self, body: &'a [StmtId]) {
+        let mark = self.mark();
+        self.sequence(body);
+        if !self.closed() { self.cleanup(mark, None, self.sig.span, SC_NO); }
+    }
+
+    pub(super) fn body(&mut self, body: &'a [StmtId]) {
+        let sig = self.sig;
+        for ty in sig.params.iter().map(|p| p.1).chain([sig.ret]) {
+            if self.facts.send(ty) { self.point(None, sig.span, op(SC_CHECK_SEND).sub(2).aux(ty.0)); }
+        }
+        if sig.ret != self.c.types.void && let Some((&last, head)) = body.split_last()
+            && let Stmt::Expr(e) = *self.stmt_ref(last).0 {
+            self.sequence(head);
+            if !self.closed() { self.finish(None, Some(e), false); }
+        } else {
+            self.stmts(body);
+            if !self.closed() { self.finish(None, None, false); }
+        }
+    }
+}
+
+enum Loop<'a> { While(ExprId, Option<&'a str>), Range(u32, u32), Iter(u32) }

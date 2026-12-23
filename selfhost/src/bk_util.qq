@@ -114,6 +114,19 @@ idx_const_ok(sm *Sema, ieid, len uint) bool:
  if t.kind != K_INT || t.a == 0: return false
  if t.flag: ix.ival < (1 << (t.a - 1)) elif t.a < 64: ix.ival < (1 << t.a) else: true
 
+/// True when sequence bounds in the program may benefit from verifier elision.
+has_seq_idx(sm *Sema) bool uses mem:
+ for i..sm.ctx.exprs.len:
+  ex = &sm.ctx.exprs[i]
+  exk = ex.kind; exb = ex.b; exa = ex.a
+  if ((exk == EK_INDEX && !ex.flag) || (exk == EK_SLICE && (exb != NO || ex.c != NO))) && exa < sm.einfo.len:
+   bt = sm.einfo[exa].ty
+   if bt < sm.tys.len:
+    bty = sm.tys[bt]
+    if sm.vec_buf_elem(bt) != NO: return true
+    if is_seq_kind(bty.kind) && !(exk == EK_INDEX && bty.kind == K_ARRAY && exb < sm.einfo.len && sm.einfo[exb].ty < sm.tys.len && idx_const_ok(sm, exb, bty.b)): return true
+ false
+
 // Two large counts can sum to the width by wrapping.
 rotation_counts(right,left OptU,bits uint) bool:
  right.ok && left.ok && right.v>0 && right.v<bits && left.v==bits-right.v

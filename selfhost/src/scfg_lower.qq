@@ -20,16 +20,14 @@ _flush_temp_drops(w *_Walk, file, line, col uint, keep uint=NO) uses alloc:
  while i>0 { i--; p=w.temp_drops[i]; if p!=keep: _record(w,SC_DROP,2,NO,file,line,col,0,NO,NO,p,NO,0,0,0) }
  w.temp_drops.clear()
 _Walk.close() uses alloc { lines.close(); defers.close(); loops.close(); locals.close(); generations.close(); temp_drops.close() }
-_span(w *_Walk,file,line,col,end uint) ScfgSpan:
- start=if line>0 && line<=w.lines.offs.len: w.lines.offs[line-1]+col-1 else: 0
+_span(w *_Walk,file,line,col,end uint) ScfgSpan uses alloc:
+ start=span_offset(w.sm,w.cfg.fn_id,&w.lines,file,line,col)
  ScfgSpan{=file =line =col =start =end has_end=end!=0}
 _record(w *_Walk,kind byte,sub,origin,file,line,col,end uint,
  dst,src,place,aux,target,target2 uint,flags byte) uses alloc:
  op=ScfgOp{=kind subkind=sub block=w.block origin_expr=origin
   span=_span(w,file,line,col,end) =dst =src =place =aux =target =target2 =flags}
  w.cfg.record(op)
- if kind==SC_EXIT && sub==SC_BRANCH && w.block<w.cfg.blocks.len:
-  w.cfg.blocks[w.block].closed=true
 _expr_op(w *_Walk,kind byte,sub,eid,dst,src,place,aux,target,target2 uint,flags byte) uses alloc:
  ex=w.sm.ctx.exprs[eid]
  _record(w,kind,sub,eid,ex.file,ex.line,ex.col,ex.end,dst,src,place,aux,target,target2,flags)
@@ -92,10 +90,15 @@ _init_value(w *_Walk,origin,dst,target_ty uint,move bool) uses alloc mem io:
  else:
   dst=_next_generation(w,dst,source,move)
   _expr_op(w,if move: SC_MOVE else: SC_COPY,0,origin,dst,source,NO,0,0,0,0)
+
+_scalar(sm *Sema, eid, ty uint) bool:
+ if eid>=sm.einfo.len || sm.einfo[eid].rk in RK_FN,RK_FNVAL,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_IFACE_CALL,RK_CLOSURE: return false
+ ty<sm.tys.len && sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT,K_STR,K_BYTES
 _args(w *_Walk,eid uint) uint uses alloc mem io:
  ex=w.sm.ctx.exprs[eid]; call=w.sm.einfo[eid]
  fid=if call.rk in RK_FN,RK_METHOD: call.r1 else: NO
- st=w.cfg.values.len
+ // Reserve this call before nested arguments append their own operands.
+ st=w.cfg.values.len; w.cfg.values.grow_fill(st+ex.ival,NO)
  for i in 0..ex.ival:
   ca=w.sm.ctx.cargs[ex.d+i]; pi=param_index(w.sm,fid,ca,i); formal=NO
   if pi!=NO: formal=w.sm.fparams[w.sm.fns[fid].par_s+pi].ty
@@ -112,7 +115,7 @@ _args(w *_Walk,eid uint) uint uses alloc mem io:
     while j<w.temp_drops.len:
      if w.temp_drops[j]==val { last=w.temp_drops.len-1; w.temp_drops[j]=w.temp_drops[last]; w.temp_drops.truncate(last) }
      else: j++
-  w.cfg.values.push(val)
+  w.cfg.values[st+i]=val
  st
 _close_target(w *_Walk,eid,arg_s,cal uint) uint uses alloc:
  ex=w.sm.ctx.exprs[eid]; ce=w.sm.ctx.exprs[ex.a]
@@ -212,8 +215,8 @@ _expr(w *_Walk,eid uint) uint uses alloc mem io:
   EK_IDENT:
    src=_place(w,eid); _expr_op(w,SC_COPY,0,eid,dst,src,src,0,0,0,0)
   EK_UNARY,EK_DEREF,EK_FIELD,EK_GENERIC_REF:
-   a=_expr(w,ex.a); pl=if k in EK_DEREF,EK_FIELD: _place(w,eid) else: NO
-   is_sc=eid<w.sm.einfo.len && w.sm.einfo[eid].ty>=T_BOOL && w.sm.einfo[eid].ty<=T_F64
+   a=_expr(w,if k==EK_UNARY: ex.b else: ex.a); pl=if k in EK_DEREF,EK_FIELD: _place(w,eid) else: NO
+   is_sc=eid<w.sm.einfo.len && _scalar(w.sm,eid,w.sm.einfo[eid].ty)
    _expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,pl,0,0,0,0)
   EK_BINARY:
    if ex.a in BO_LAND,BO_LOR:
@@ -225,7 +228,7 @@ _expr(w *_Walk,eid uint) uint uses alloc mem io:
     a=_expr(w,ex.b); b=_expr(w,ex.c); _expr_op(w,SC_ASSIGN,ex.a,eid,dst,a,b,0,0,0,0)
   EK_CHAINED:
    for i..ex.b: a=_expr(w,w.sm.ctx.ids[ex.a+i])
-   _expr_op(w,SC_ASSIGN,0,eid,dst,a,NO,ex.d,ex.c,0,0)
+   _expr_op(w,SC_ASSIGN,0,eid,dst,a,NO,ex.c,ex.d,0,0)
   EK_IN:
    a=_expr(w,ex.a); for i..ex.c: b=_expr(w,w.sm.ctx.ids[ex.b+i])
    _expr_op(w,SC_ASSIGN,0,eid,dst,a,b,ex.b,ex.c,0,0)
@@ -240,7 +243,7 @@ _expr(w *_Walk,eid uint) uint uses alloc mem io:
   EK_CALL: dst=_call(w,eid)
   EK_INDEX:
    a=_expr(w,ex.a); b=_expr(w,ex.b)
-   is_sc=eid<w.sm.einfo.len && w.sm.einfo[eid].ty>=T_BOOL && w.sm.einfo[eid].ty<=T_F64
+   is_sc=eid<w.sm.einfo.len && _scalar(w.sm,eid,w.sm.einfo[eid].ty)
    _expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,b,0,0,0,0)
   EK_SLICE:
    a=_expr(w,ex.a); if ex.b!=NO { _= _expr(w,ex.b) }; if ex.c!=NO { _= _expr(w,ex.c) }
@@ -308,8 +311,8 @@ _return(w *_Walk,sid,eid,mode uint) uses alloc mem io:
  _cleanup(w,0,0,NO,st.file,st.line,st.col,skip_p)
  _stmt_op(w,SC_EXIT,SC_RETURN,sid,NO,v,NO,0,0,0,mode as byte)
  w.cfg.blocks[w.block].closed=true
-_if_stmt(w *_Walk,id,origin uint) uses alloc mem io:
- d=w.sm.ctx.ifs[id]; cond=_expr(w,d.cond)
+_if_stmt(w *_Walk,id uint) uses alloc mem io:
+ d=w.sm.ctx.ifs[id]; origin=d.cond; cond=_expr(w,origin)
  yes=_new_block(w); no=_new_block(w); join=_new_block(w)
  _expr_op(w,SC_EXIT,SC_BRANCH,origin,NO,cond,NO,0,yes,no,0)
  w.block=yes
@@ -430,7 +433,7 @@ _stmt(w *_Walk,sid uint) uses alloc mem io:
     tgt=if k==SK_BREAK: lp.brk else: lp.cont
     _stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,NO,NO,0,tgt,tgt,0)
     w.cfg.blocks[w.block].closed=true
-  SK_IF: _if_stmt(w,st.a,sid)
+  SK_IF: _if_stmt(w,st.a)
   SK_WHILE: _loop(w,sid,st.a,NO,NO,st.b,st.c,NO,0)
   SK_FOR_RANGE:
    lo=_expr(w,st.a); hi=_expr(w,st.b); _loop(w,sid,NO,lo,hi,st.c,st.d,st.filter,1)
@@ -469,7 +472,6 @@ _stmts(w *_Walk,s,n uint) uses alloc mem io:
  for i..n { if w.cfg.blocks[w.block].closed: break; _stmt(w,w.sm.ctx.ids[s+i]) }
  if !w.cfg.blocks[w.block].closed:
   fi=w.sm.fns[w.cfg.fn_id]; _cleanup(w,dm,lm,NO,fi.file,fi.line,fi.col)
-/// IDs only, leaving display names to the diagnostic renderer.
 lower_fn(sm *Sema,fid uint) Scfg uses alloc mem io:
  cfg=scfg_ir.new()
  if fid>=sm.fns.len { cfg.failed=true; return cfg }

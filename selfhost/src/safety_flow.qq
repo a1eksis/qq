@@ -270,41 +270,8 @@ cleanup_update(fc *chk.FnCtx, out *SafetySum, recheck *Vec<byte>) int uses alloc
    if out.iface_cl[k] != old_cl[k] || out.iface_sg[k] != old_sg[k]: return 2
  1
 
-// A removed element owns its storage. A cloned handle owns a separate
-// reference. In both cases Send excludes borrowed payloads.
 _std_owned_result(sm *Sema,fi uint) bool uses alloc:
- f=sm.fns[fi]
- if f.recv==NO:
-  bn=f.name
-  if p=str.index_of_byte(bn,'$'): bn=bn[0..p]
-  if !(bn in "into_inner","sync_into_inner") || f.par_n!=1 || f.ret==NO || f.ret==T_ERR || std_short_name(sm.ctx,f.module)!="cell": return false
-  pt=sm.fparams[f.par_s].ty
-  if pt>=sm.tys.len || sm.tys[pt].kind!=K_STRUCT: return false
-  want=if bn=="sync_into_inner": "SyncCell" else: "Cell"
-  return safety_flags.cell_generic_elem(sm,sm.tys[pt].a,want)==f.ret && is_send_ty0(sm,f.ret)
- if f.recv>=sm.structs.len || !(f.name in "pop","swap_remove","clone","take","get","replace"): return false
- s=sm.structs[f.recv]
- if f.name=="take" && f.par_n==0 && s.module==f.module && s.name=="Buf" && std_short_name(sm.ctx,s.module)=="str":
-  return f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
- if s.module!=f.module || !s.is_mono || s.orig_n!=1: return false
- t=sm.tids[s.orig_s]
- if t==NO || t==T_ERR: return false
- if f.name in "get","replace":
-  return s.orig_name=="Cell" && f.par_n==(if f.name=="replace": 1 else: 0) && f.ret==t && std_short_name(sm.ctx,s.module)=="cell" && is_send_ty0(sm,t)
- if f.name=="take":
-  if s.orig_name=="Vec" && std_short_name(sm.ctx,s.module)=="vec":
-   return f.par_n==0 && f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv && is_send_ty0(sm,t)
-  return s.orig_name=="Uninit" && f.par_n==0 && f.ret==t && std_short_name(sm.ctx,s.module)=="mem" && is_send_ty0(sm,t)
- if f.name=="clone":
-  if !(s.orig_name in "Shared","SharedLock","OneShot"): return false
-  if f.par_n!=0 || f.fallible || f.err_n!=0 || f.ret>=sm.tys.len: return false
-  rt=sm.tys[f.ret]
-  return rt.kind==K_STRUCT && rt.a==f.recv && std_short_name(sm.ctx,s.module)=="par" && is_send_ty0(sm,t)
- if s.orig_name!="Vec": return false
- if f.name=="pop":
-  if f.par_n!=0 || !sm.is_opt(f.ret) || sm.unwrap_opt(f.ret)!=t: return false
- elif f.par_n!=1 || f.ret!=t: return false
- std_short_name(sm.ctx,s.module)=="vec" && is_send_ty0(sm,t)
+ safety_flags.std_owned_transfer(sm,fi,true)
 
 _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byte>, esc_ret *Vec<byte>, fpc *safety_arena.FnPtrCache) bool uses alloc mem:
  sm=fc.sm; cg_head=&fc.cg_head; cg_edges=&fc.cg_edges

@@ -4,16 +4,22 @@ import ast.*; import tys.*
 struct Signature: ty, sig, invoke, close uint
 struct Adapter: src, dst, target, cleanup, invoke, destroy, pack uint
 struct Site: id, adapter uint
+struct FnThunk: target, sig_key, thunk uint
+struct FnSite: id, target, thunk, allowed uint
 struct Registry:
  types Vec<Signature>
  adapters Vec<Adapter>
  sites Vec<Site>
  by_site map.U64Map
- dispatched, built, converted uint
+ fn_thunks Vec<FnThunk>
+ fn_sites Vec<FnSite>
+ fn_by_site map.U64Map
+ dispatched, built, converted, fn_built, fn_converted uint
 
 Registry.clear():
  types.clear(); adapters.clear(); sites.clear(); by_site.clear()
- dispatched=0; built=0; converted=0
+ fn_thunks.clear(); fn_sites.clear(); fn_by_site.clear()
+ dispatched=0; built=0; converted=0; fn_built=0; fn_converted=0
 
 pkg signature(sm const *Sema, ty uint) uint:
  if sm.erased.types.len==0 || !owned.is_closure(sm,ty): return NO
@@ -38,13 +44,13 @@ _marker(sm *Sema, sig uint, prefix str) uint uses alloc mem:
  ty=sm.mk_struct(sid)
  sm.mk_ptr(false,ty)
 
-_helper(sm *Sema, name str, recv, ps, pn, ret, effects, fi, ln, col uint) uint uses alloc mem:
+_helper(sm *Sema, name str, recv, ps, pn, ret, effects, fi, ln, col uint, mod uint=0) uint uses alloc mem:
  fid=sm.fns.len; start=sm.fparams.len
  for i..pn:
   nm=pool.join_u(&sm.ctx.sp,"p$",i)
   sm.fparams.push(FnParam{name=nm ty=sm.tids[ps+i] def_e=NO})
  nm=if recv==NO: pool.join_u(&sm.ctx.sp,name,fid) else: name
- sm.fns.push(FnInfo{file=fi line=ln col=col recv=recv name=nm par_s=start par_n=pn
+ sm.fns.push(FnInfo{module=mod file=fi line=ln col=col recv=recv name=nm par_s=start par_n=pn
   ret=ret is_priv=true inf_eff=effects erased_helper=true nlocals=pn ret_lid=NO})
  fid
 
@@ -149,8 +155,49 @@ pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem 
    msg=f"OwnedFn {name} cannot store a reference to its environment in a global"
    err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
 
+// Coerce a top-level function value `fn(...)` to a non-capturing `Fn(...)` closure.
+pkg fn_as_closure(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem:
+ sm=fc.sm
+ if ein==NO || ein>=sm.tys.len || sm.tys[ein].kind!=K_CLOSURE: return NO
+ fc.record_caller(fid)
+ if infer.defer_callback(fc,fid): return T_VOID
+ f=sm.fns[fid]
+ if f.fallible || f.err_n>0 || f.recv!=NO: return NO
+ et=sm.tys[ein]; er=clos_ret(et); ee=clos_eff(et)
+ if f.ret!=er || f.par_n!=et.b: return NO
+ for i..et.b:
+  if !closure.fn_param_accepts(sm,sm.fparams[f.par_s+i].ty,sm.tids[et.a+i]): return NO
+ if fc.in_probe || !fc.report: return ein
+ sig_key=sm.mk_fnptr(et.a,et.b,er)
+ tid=NO
+ for ft in sm.erased.fn_thunks:
+  if ft.target==fid && ft.sig_key==sig_key { tid=ft.thunk; break }
+ if tid==NO:
+  env_ty=sm.mk_ptr(false,T_U8)
+  ps=sm.tids.len; sm.tids.push(env_ty)
+  for i..et.b: sm.tids.push(sm.tids[et.a+i])
+  tid=_helper(sm,"__fnclos_",NO,ps,et.b+1,er,safety_util.fn_eff(f),f.file,f.line,f.col,f.module)
+  call_graph.record_edge(fc,tid,fid,false,false)
+  sm.erased.fn_thunks.push(FnThunk{fid sig_key tid})
+ if i=sm.erased.fn_by_site.get(id): sm.erased.fn_sites[i]=FnSite{id fid tid ee}
+ else:
+  sm.erased.fn_by_site.set(id,sm.erased.fn_sites.len)
+  sm.erased.fn_sites.push(FnSite{id fid tid ee})
+ sm.einfo[id].rk=RK_CLOSURE; sm.einfo[id].r1=tid; sm.einfo[id].r2=NO
+ sm.einfo[id].r3=0; sm.einfo[id].r4=0; sm.einfo[id].ord_s=NO
+ ein
+
 // Both invocation and cleanup can acquire effects during late specialization.
 pkg check_bounds(sm *Sema) uses alloc mem io:
+ for i..sm.erased.fn_sites.len:
+  site=sm.erased.fn_sites[i]
+  if sm.einfo[site.id].rk!=RK_CLOSURE || sm.einfo[site.id].r1!=site.thunk: continue
+  extra=safety_util.fn_eff(sm.fns[site.target]) & EFF_ENF & ~site.allowed
+  if extra==0: continue
+  ex=sm.ctx.exprs[site.id]
+  missing=safety_util.fmt_eff(&sm.ctx.sp,extra)
+  msg=f"closure performs undeclared effect(s): {missing}"
+  err_code(sm.ctx,"E105",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
  for i..sm.erased.sites.len:
   site=sm.erased.sites[i]
   ex=sm.ctx.exprs[site.id]; a=sm.erased.adapters[site.adapter]

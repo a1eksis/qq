@@ -17,7 +17,12 @@ impl Checker<'_> {
                 Helper::Invoke(target) => b.invoke(target),
                 Helper::Destroy(ty, close) => b.destroy(ty, close),
                 Helper::Pack(invoke, destroy) => b.pack(invoke, destroy),
+                Helper::FnThunk(target) => b.fn_thunk(target),
             }
+        }
+        for (id, thunk) in std::mem::take(&mut self.erased.fn_sites) {
+            arena.exprs[id.0 as usize].0 = Expr::Lambda { params: Vec::new(), body: Vec::new(), move_captures: false };
+            self.expr_res.insert(id, ExprRes::Closure { thunk, captures: Vec::new() });
         }
         for (id, concrete, pack) in std::mem::take(&mut self.erased.conversions) {
             // Leave source ownership checks on the original, concrete argument.
@@ -118,6 +123,15 @@ impl Body<'_, '_> {
         let callee = self.expr(Expr::Field { base: recv, name }, NO_TY, Some(method.clone()));
         let args = (1..=n).map(|i| self.param(i)).collect();
         let call = self.call(callee, args, ret, Some(method));
+        self.stmt(Stmt::Expr(call));
+    }
+
+    fn fn_thunk(&mut self, target: FnId) {
+        let f = &self.ck.fns[target.0 as usize];
+        let (name, ret, n) = (f.name.clone(), f.ret, f.params.len());
+        let callee = self.expr(Expr::Ident(name), NO_TY, Some(ExprRes::Fn(target)));
+        let args = (1..=n).map(|i| self.param(i)).collect();
+        let call = self.call(callee, args, ret, Some(ExprRes::Fn(target)));
         self.stmt(Stmt::Expr(call));
     }
 

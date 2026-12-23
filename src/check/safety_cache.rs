@@ -66,54 +66,69 @@ impl FlowInputs<'_> {
 }
 
 impl Checker<'_> {
-    // A removed element owns its storage. A cloned handle owns a separate
-    // reference. In both cases Send excludes borrowed payloads.
-    fn std_owned_result(&self, s: &FnSig) -> bool {
+    // Standard ownership-transferring calls return a fresh owned value. When
+    // `require_send` is true, Send excludes borrowed payloads so the result
+    // carries no borrows from the receiver.
+    pub(super) fn std_owned_transfer(&self, s: &FnSig, require_send: bool) -> bool {
+        if s.ret == NO_TY || s.ret == self.types.error { return false; }
+        let m = self.mod_meta();
+        let send_ok = |ty: TyId| !require_send || is_send_ty(&self.types, m, ty, &mut Vec::new());
         if s.recv.is_none() {
             if !matches!(s.name.split('$').next(), Some("into_inner" | "sync_into_inner"))
-                || s.params.len() != 1 || s.ret == NO_TY || s.ret == self.types.error
-                || std_short_name(self.mod_meta(), s.module) != Some("cell") { return false; }
+                || s.params.len() != 1 || std_short_name(m, s.module) != Some("cell") { return false; }
             let Ty::Struct(sid) = *self.types.get(s.params[0].1) else { return false };
             let want = if s.name.starts_with("sync_") { "SyncCell" } else { "Cell" };
-            return super::safety::thread::cell_generic_elem(&self.types, self.mod_meta(), sid, want) == Some(s.ret)
-                && is_send_ty(&self.types, self.mod_meta(), s.ret, &mut Vec::new());
+            return super::safety::thread::cell_generic_elem(&self.types, m, sid, want) == Some(s.ret) && send_ok(s.ret);
         }
         let Some(sid) = s.recv else { return false };
-        if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone" | "take" | "get" | "replace") || s.ret == NO_TY { return false; }
+        if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone" | "take" | "take_live" | "get" | "replace" | "into_iter" | "next") { return false; }
         if s.name == "take" && s.params.is_empty() && self.is_str_buf(sid) && self.types.structs[sid.0 as usize].module == s.module {
             return self.types.get(s.ret) == &Ty::Struct(sid);
         }
         let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
-        let [elem] = args.as_slice() else { return false };
-        if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
-        if matches!(s.name.as_str(), "get" | "replace") {
-            return name == "Cell" && std_short_name(self.mod_meta(), *module) == Some("cell")
-                && s.params.len() == usize::from(s.name == "replace") && s.ret == *elem
-                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
-        }
-        if s.name == "take" {
-            if name == "Vec" && std_short_name(self.mod_meta(), *module) == Some("vec") {
-                return s.params.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid)
-                    && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+        if *module != s.module { return false; }
+        let sm = std_short_name(m, *module);
+        if sm == Some("map") && name == "Map" && s.name == "into_iter" && s.params.is_empty() {
+            if let [k, v] = args.as_slice() && let Ty::Struct(rsid) = *self.types.get(s.ret)
+                && let Some((rm, rn, rargs)) = &self.types.structs[rsid.0 as usize].generic_origin
+                && rn == "MapIntoIter" && std_short_name(m, *rm) == Some("map_iter") && rargs.as_slice() == [*k, *v]
+            {
+                return send_ok(*k) && send_ok(*v);
             }
-            return name == "Uninit" && std_short_name(self.mod_meta(), *module) == Some("mem")
-                && s.params.is_empty() && s.ret == *elem
-                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+            return false;
         }
-        if s.name == "clone" {
-            return matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot")
-                && std_short_name(self.mod_meta(), *module) == Some("par")
-                && s.params.is_empty() && !s.fallible && s.errs.is_empty()
-                && self.types.get(s.ret) == &Ty::Struct(sid)
-                && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+        if sm == Some("map_iter") && name == "MapIntoIter" && s.name == "next" && s.params.is_empty() {
+            if let [k, v] = args.as_slice() && let Ty::Opt(inner) = *self.types.get(s.ret)
+                && let Ty::Struct(tsid) = *self.types.get(inner)
+            {
+                let ts = &self.types.structs[tsid.0 as usize];
+                if ts.name.starts_with("__tup$") && ts.fields.len() == 2
+                    && ts.fields[0].ty == *k && ts.fields[1].ty == *v
+                {
+                    return send_ok(*k) && send_ok(*v);
+                }
+            }
+            return false;
         }
-        if name != "Vec" || std_short_name(self.mod_meta(), *module) != Some("vec") { return false; }
-        let result = match (s.name.as_str(), s.params.len(), self.types.get(s.ret)) {
-            ("pop", 0, Ty::Opt(inner)) => *inner,
-            ("swap_remove", 1, _) => s.ret,
-            _ => return false,
+        let [elem] = args.as_slice() else { return false };
+        if *elem == NO_TY || *elem == self.types.error { return false; }
+        let ok = match s.name.as_str() {
+            "get" => require_send && name == "Cell" && sm == Some("cell") && s.params.is_empty() && s.ret == *elem,
+            "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
+            "take" => s.params.is_empty() && ((name == "Uninit" && sm == Some("mem") && s.ret == *elem)
+                || (name == "Vec" && sm == Some("vec") && self.types.get(s.ret) == &Ty::Struct(sid))),
+            "take_live" => !require_send && name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
+                && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
+            "next" => name == "VecIntoIter" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),
+            "into_iter" => name == "Vec" && sm == Some("vec") && s.params.is_empty()
+                && matches!(self.types.get(s.ret), Ty::Struct(rsid) if self.types.structs[rsid.0 as usize].generic_origin.as_ref().is_some_and(|(rm, rn, ra)|
+                    *rm == *module && rn == "VecIntoIter" && ra.as_slice() == [*elem])),
+            "pop" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),
+            "swap_remove" => name == "Vec" && sm == Some("vec") && s.params.len() == 1 && s.ret == *elem,
+            _ => false,
         };
-        result == *elem && is_send_ty(&self.types, self.mod_meta(), result, &mut Vec::new())
+        ok && send_ok(*elem)
     }
 
     pub(super) fn compute_summaries(&self, arena: &Arena) -> SafetySummaries {
@@ -124,7 +139,7 @@ impl Checker<'_> {
         let mut seen = Vec::new();
         let esc_ret: Vec<bool> = self.fns.iter().map(|s| {
             seen.clear();
-            is_escape_ty(&self.types, s.ret, &mut seen) && !self.std_owned_result(s)
+            is_escape_ty(&self.types, s.ret, &mut seen) && !self.std_owned_transfer(s, true)
         }).collect();
         let (mut ret_b, mut ret_a, mut st_m, mut st_ma) = (vec![0u64; nf], vec![0u64; nf], vec![Box::<[u64]>::default(); nf], vec![Box::<[u64]>::default(); nf]);
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);

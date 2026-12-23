@@ -178,4 +178,78 @@ main() uses alloc:
          _HDR + "id(s str) str: s\nrun(fp fn(str) str) uint uses alloc { r = fp(str.buf_from(\"tmp\")); r.len }\nf() uint uses alloc: run(id)\n", selfhost_strict=True),
     Case("d1_fnptr_store_temp_buf_e122", "temporal", "check", "err:E122",
          _HDR + "put(p *str, s str): *p = s\nrun(fp fn(*str, str) void, p *str) uses alloc: fp(p, str.buf_from(\"tmp\"))\nf() uint uses alloc { saved = \"\"; run(put, &saved); saved.len }\n", selfhost_strict=True),
+    # F-032: Vec/Map into_iter draining owned elements while keeping borrowed-element soundness
+    Case(
+        "f032_into_iter_drain_runtime", "temporal", "run", "pass",
+        "import std/map\n" + _HDR + """struct Item: v str.Buf
+drain_vec(raw vec.Vec<Item>) vec.Vec<Item> uses alloc:
+ out = vec.new<Item>()
+ for x in raw.into_iter(): out.push(x)
+ out
+drain_map(raw map.Map<uint, str.Buf>) vec.Vec<str.Buf> uses alloc:
+ out = vec.new<str.Buf>()
+ for _, v in raw.into_iter(): out.push(v)
+ out
+main() uses alloc:
+ raw = vec.new<Item>()
+ raw.push(Item{str.buf_from("a")}); raw.push(Item{str.buf_from("bb")})
+ got = drain_vec(raw)
+ assert(got.len == 2 && got[0].v == "a" && got[1].v == "bb")
+ m = map.new<uint, str.Buf>()
+ m.set(1, str.buf_from("x")); m.set(2, str.buf_from("yy"))
+ mv = drain_map(m)
+ assert(mv.len == 2 && mv[0].len + mv[1].len == 3)
+ m2 = map.new<uint, str.Buf>(); m2.set(7, str.buf_from("drop"))
+ it = m2.into_iter(); drop_val(&it.next())
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("f032_vec_str_into_iter_ret_e122", "temporal", "check", "err:E122",
+         _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); v = vec.new<str>(); v.push(b.as_str()); for s in v.into_iter() { return s }; \"\" }\n", selfhost_strict=True),
+    Case("f032_map_str_into_iter_ret_e122", "temporal", "check", "err:E122",
+         "import std/map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = map.new<uint, str>(); m.set(1, b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n", selfhost_strict=True),
+    Case("f032_vec_str_into_iter_uaf_e130", "temporal", "check", "err:E130",
+         _HDR + "first(v vec.Vec<str>) ?str uses alloc { it = v.into_iter(); it.next() }\n", selfhost_strict=True),
+    # F-035: fn -> Fn non-capturing closure coercion with full effect and safety parity
+    Case(
+        "f035_fn_to_closure_runtime", "temporal", "run", "pass",
+        _HDR + """_cmp_buf(a, b const *str.Buf) int: str.cmp(*a, *b)
+_id<T>(x T) T: x
+_inc(x uint) uint: x + 1
+_add(a uint, b uint = 1) uint: a + b
+_sum(s const []uint) uint { t = 0; for x in s { t += x }; t }
+_apply<T>(x T, f Fn(T) T) T: f(x)
+_apply2(f Fn(uint, uint) uint) uint: f(2, 3)
+_apply_slice(f Fn([]uint) uint) uint { a uint[2] = [3, 4]; f(a[..]) }
+_apply_cmp(f Fn(str, str) int) int: f("a", "b")
+_opt_call(f ?Fn(uint) uint) uint: if g = f: g(4) else: 0
+main() uses alloc:
+ ks = vec.new<str.Buf>()
+ ks.push(str.buf_from("c")); ks.push(str.buf_from("a")); ks.push(str.buf_from("b"))
+ ks.sort_by(_cmp_buf)
+ assert(ks[0] == "a" && ks[1] == "b" && ks[2] == "c")
+ assert(_apply(7, _id<uint>) == 7 && _apply2(_add) == 5 && _apply_slice(_sum) == 7)
+ assert(_apply_cmp(str.cmp) < 0 && _opt_call(_id<uint>) == 4)
+ k uint = 10
+ cl Fn(uint) uint = if false: _inc else: |x| x + k
+ assert(cl(3) == 13)
+ cl2 Fn(uint) uint = if true { _id<uint> } else: |x| x + k
+ assert(cl2(3) == 3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("f035_fn_to_closure_eff_e105", "temporal", "check", "err:E105",
+         _HDR + "_mk(s str) uint uses alloc { b = str.buf_from(s); b.len }\nrun(f Fn(str) uint) uint: f(\"hi\")\nf() uint: run(_mk)\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_drop_eff_e105", "temporal", "check", "err:E105",
+         _HDR + "_drop(b str.Buf) uint: b.len\nrun(f Fn(str.Buf) uint) uint uses alloc: f(str.buf_from(\"a\"))\nf() uint uses alloc: run(_drop)\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_ret_temp_e122", "temporal", "check", "err:E122",
+         _HDR + "_id(s str) str: s\nf() uint uses alloc { cl Fn(str) str = _id; r = cl(str.buf_from(\"tmp\")); r.len }\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_store_local_e122", "temporal", "check", "err:E122",
+         _HDR + "_put(p *str, s str): *p = s\nf() str uses alloc { out = \"\"; cl Fn(*str, str) = _put; b = str.buf_from(\"tmp\"); cl(&out, b.as_str()); out }\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_store_temp_e122", "temporal", "check", "err:E122",
+         _HDR + "_put(p *str, s str): *p = s\nf() uint uses alloc { out = \"\"; cl Fn(*str, str) = _put; cl(&out, str.buf_from(\"tmp\")); out.len }\n", selfhost_strict=True),
+    Case("f035_fn_to_owned_fn_e116", "temporal", "check", "err:E116",
+         "_inc(x uint) uint: x + 1\ntake(f OwnedFn(uint) uint) uint uses alloc: f(2)\nf() uint uses alloc: take(_inc)\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_fallible_e116", "temporal", "check", "err:E116",
+         "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n", selfhost_strict=True),
+    Case("f035_fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
+         "_add(a uint, b uint = 1) uint: a + b\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_add)\n", selfhost_strict=True),
 ]

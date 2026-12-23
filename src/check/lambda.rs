@@ -68,7 +68,8 @@ impl Checker<'_> {
         self.instantiate_fn(arena, tmi, &name, &resolved, span, ctx.report)
     }
 
-    pub(super) fn fn_value(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, span: Span) -> TyId {
+    pub(super) fn fn_value(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, exp_in: Option<TyId>, span: Span) -> TyId {
+        if let Some(cty) = self.fn_as_closure(ctx, id, fid, exp_in, span) { return cty; }
         self.apply_call(ctx, fid, super::effects::EdgeKind::Call);
         if ctx.report {
             let sig = &self.fns[fid.0 as usize];

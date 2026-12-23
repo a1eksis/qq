@@ -1,5 +1,6 @@
 import std/str
 import std/vec
+import std/map
 import std/encoding
 
 struct ViewPair:
@@ -218,3 +219,62 @@ test "view coercion: Buf in f-strings, push(f-str), and const []byte format view
  assert((_fstr_early_bytes(false) catch { _: 99 }) == 99)
  assert((_fstr_early_part(true) catch { _: 0 }) == 303)
  assert((_fstr_early_part(false) catch { _: 99 }) == 99)
+
+struct _DrainItem: v str.Buf
+_drain_vec_items(raw vec.Vec<_DrainItem>) vec.Vec<_DrainItem> uses alloc:
+ out = vec.new<_DrainItem>()
+ for x in raw.into_iter(): out.push(x)
+ out
+_drain_map_bufs(raw map.Map<uint, str.Buf>) vec.Vec<str.Buf> uses alloc:
+ out = vec.new<str.Buf>()
+ for _, v in raw.into_iter(): out.push(v)
+ out
+
+test "into_iter: draining Vec and Map of owned values in for-loops":
+ raw = vec.new<_DrainItem>()
+ raw.push(_DrainItem{str.buf_from("first")})
+ raw.push(_DrainItem{str.buf_from("second")})
+ got = _drain_vec_items(raw)
+ assert(got.len == 2 && got[0].v == "first" && got[1].v == "second")
+ m = map.new<uint, str.Buf>()
+ m.set(1, str.buf_from("alpha"))
+ m.set(2, str.buf_from("beta"))
+ mv = _drain_map_bufs(m)
+ assert(mv.len == 2 && mv[0].len + mv[1].len == 9)
+ m2 = map.new<uint, str.Buf>()
+ m2.set(3, str.buf_from("tmp"))
+ it = m2.into_iter()
+ drop_val(&it.next())
+
+_cmp_buf_keys(a, b const *str.Buf) int: str.cmp(*a, *b)
+_id_val<T>(x T) T: x
+_inc_u(x uint) uint: x + 1
+_add_def(a uint, b uint = 5) uint: a + b
+_apply_fn<T>(x T, f Fn(T) T) T: f(x)
+_map_fn<A, B>(x A, f Fn(A) B) B: f(x)
+_apply_pair(f Fn(uint, uint) uint) uint: f(3, 4)
+_apply_mut_slice(f Fn([]uint) uint) uint:
+ a uint[3] = [2, 3, 5]
+ f(a[..])
+_apply_cmp_str(f Fn(str, str) int) int: f("a", "b")
+_apply_opt_fn(f ?Fn(uint) uint) uint: if g = f: g(6) else: 0
+
+test "fn to Fn coercion: sort_by, generics, slice variance, and branches":
+ ks = vec.new<str.Buf>()
+ ks.push(str.buf_from("c"))
+ ks.push(str.buf_from("a"))
+ ks.push(str.buf_from("b"))
+ ks.sort_by(_cmp_buf_keys)
+ assert(ks[0] == "a" && ks[1] == "b" && ks[2] == "c")
+ assert(_apply_fn(7, _inc_u) == 8)
+ assert(_apply_fn(9, _id_val<uint>) == 9)
+ assert(_map_fn("hello", _str_len) == 5)
+ assert(_apply_pair(_add_def) == 7)
+ assert(_apply_mut_slice(_sum_u64) == 10)
+ assert(_apply_cmp_str(str.cmp) < 0)
+ assert(_apply_opt_fn(_inc_u) == 7)
+ k uint = 10
+ cl Fn(uint) uint = if true: _inc_u else: |x| x + k
+ assert(cl(4) == 5)
+ cl2 Fn(uint) uint = if false: _inc_u else: |x| x + k
+ assert(cl2(4) == 14)

@@ -83,6 +83,22 @@ _wrap(sm *Sema, site erased.Site) uses alloc:
  ctx.exprs[id]=Expr{kind=EK_CALL a=cal d=first ival=1 file=ex.file line=ex.line col=ex.col}
  sm.einfo[id]=ExprInfo{ty=a.dst ord_n=1 iface_impl=NO}
 
+_fn_thunk(sm *Sema, ft erased.FnThunk) uses alloc:
+ f=sm.fns[ft.thunk]; target=sm.fns[ft.target]
+ cal=sm.add_typed_expr(Expr{kind=EK_IDENT s=target.name file=target.file line=target.line col=target.col},
+  ExprInfo{ty=target.ret rk=RK_FN r1=ft.target iface_impl=NO})
+ first=sm.ctx.cargs.len
+ for i in 1..f.par_n { arg=_param(sm,f,i); sm.ctx.cargs.push(CallArg{val=arg}) }
+ tail=typed.call(sm,cal,first,f.ret)
+ _finish(sm,ft.thunk,sm.ctx.ids.len,tail)
+
+_fn_site(sm *Sema, site erased.FnSite) uses alloc:
+ id=site.id
+ if sm.einfo[id].rk!=RK_CLOSURE || sm.einfo[id].r1!=site.thunk: return
+ ctx=sm.ctx; ctx.save_expr(id)
+ ex=&ctx.exprs[id]
+ ex.kind=EK_LAMBDA; ex.a=0; ex.b=0; ex.c=0; ex.d=0; ex.ival=0; ex.flag=false
+
 pkg materialize(sm *Sema) uses alloc mem:
  for i in sm.erased.dispatched..sm.erased.types.len:
   t=sm.erased.types[i]
@@ -91,4 +107,7 @@ pkg materialize(sm *Sema) uses alloc mem:
   a=sm.erased.adapters[i]; ptr=sm.mk_ptr(false,a.src)
   _invoke(sm,a,ptr); _destroy(sm,a,ptr); _pack(sm,a,ptr)
  for i in sm.erased.converted..sm.erased.sites.len: _wrap(sm,sm.erased.sites[i])
+ for i in sm.erased.fn_built..sm.erased.fn_thunks.len: _fn_thunk(sm,sm.erased.fn_thunks[i])
+ for i in sm.erased.fn_converted..sm.erased.fn_sites.len: _fn_site(sm,sm.erased.fn_sites[i])
  sm.erased.dispatched=sm.erased.types.len; sm.erased.built=sm.erased.adapters.len; sm.erased.converted=sm.erased.sites.len
+ sm.erased.fn_built=sm.erased.fn_thunks.len; sm.erased.fn_converted=sm.erased.fn_sites.len

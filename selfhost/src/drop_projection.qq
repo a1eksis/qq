@@ -135,32 +135,8 @@ _fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  for i..n { a=sc.sm.ctx.arms[s+i]; if !_fresh_tail(sc,a.b_s,a.b_n,storage,length): return false }
  true
 
-_fresh_std_owner(sm *Sema, fi uint) bool:
- f=sm.fns[fi]
- if f.ret==NO || f.ret==T_ERR: return false
- if f.recv==NO:
-  bn=f.name
-  if p=str.index_of_byte(bn,'$'): bn=bn[0..p]
-  if !(bn in "into_inner","sync_into_inner") || f.par_n!=1 || safety_util.std_short_name(sm.ctx,f.module)!="cell": return false
-  pt=sm.fparams[f.par_s].ty
-  if pt>=sm.tys.len || sm.tys[pt].kind!=K_STRUCT: return false
-  want=if bn=="sync_into_inner": "SyncCell" else: "Cell"
-  return safety_flags.cell_generic_elem(sm,sm.tys[pt].a,want)==f.ret
- if f.recv>=sm.structs.len || !(f.name in "replace","take","take_live","pop","swap_remove","clone"): return false
- s=sm.structs[f.recv]; sn=safety_util.std_short_name(sm.ctx,s.module)
- if f.name=="take" && f.par_n==0 && s.module==f.module && s.name=="Buf" && sn=="str": return f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
- if s.module!=f.module || !s.is_mono || s.orig_n!=1: return false
- t=sm.tids[s.orig_s]; if t==NO || t==T_ERR: return false
- if f.name=="replace": return s.orig_name=="Cell" && sn=="cell" && f.par_n==1 && f.ret==t
- if f.name in "take","take_live":
-  if f.name=="take" && s.orig_name=="Vec" && sn=="vec": return f.par_n==0 && f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
-  return s.orig_name=="Uninit" && sn=="mem" && f.par_n==0 && f.ret==t
- if f.name=="clone":
-  if !(s.orig_name in "Shared","SharedLock","OneShot") || sn!="par" || f.par_n!=0 || f.fallible || f.err_n!=0 || f.ret>=sm.tys.len: return false
-  rt=sm.tys[f.ret]; return rt.kind==K_STRUCT && rt.a==f.recv
- if s.orig_name!="Vec" || sn!="vec": return false
- if f.name=="pop": f.par_n==0 && sm.is_opt(f.ret) && sm.unwrap_opt(f.ret)==t
- else: f.par_n==1 && f.ret==t
+_fresh_std_owner(sm *Sema, fi uint) bool uses alloc:
+ safety_flags.std_owned_transfer(sm,fi,false)
 
 pkg fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc mem:
  sm = sc.sm; id = base

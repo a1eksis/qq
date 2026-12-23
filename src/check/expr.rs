@@ -230,7 +230,7 @@ impl Checker<'_> {
                 }
             }
             Expr::GenericRef { base, type_args } => self.resolve_generic_ref(arena, ctx, id, *base, type_args)
-                .map_or(self.types.error, |fid| self.fn_value(ctx, id, fid, span)),
+                .map_or(self.types.error, |fid| self.fn_value(ctx, id, fid, exp_in, span)),
             Expr::Lambda { params, body, move_captures: true } => self.check_owned_lambda(arena, ctx, id, params, body, exp_in),
             Expr::Lambda { params, body, .. } => self.check_lambda(arena, ctx, id, params, body, expected),
         };
@@ -292,7 +292,7 @@ impl Checker<'_> {
                 if ctx.report { self.expr_res.insert(id, ExprRes::Fn(fid)); }
                 return Some(self.fns[fid.0 as usize].ret);
             }
-            return Some(self.fn_value(ctx, id, fid, span));
+            return Some(self.fn_value(ctx, id, fid, exp.0, span));
         }
         if let Some(&eid) = self.extern_map[tmi].get(name) {
             self.check_privacy(ctx.module, tmi, name, span, ctx.report);

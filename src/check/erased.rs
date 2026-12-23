@@ -10,6 +10,7 @@ pub(super) enum Helper {
     Invoke(FnId),
     Destroy(TyId, Option<FnId>),
     Pack(FnId, FnId),
+    FnThunk(FnId),
 }
 
 #[derive(Default)]
@@ -23,6 +24,9 @@ pub(super) struct Erased {
     pub(super) generated: FxSet<FnId>,
     pub(super) bodies: Vec<(FnId, Helper)>,
     pub(super) conversions: Vec<(ExprId, TyId, FnId)>,
+    fn_thunks: FxMap<(FnId, TyId), FnId>,
+    pub(super) fn_sites: FxMap<ExprId, FnId>,
+    pub(super) fn_bounds: FxMap<ExprId, (Span, FnId, Effects)>,
 }
 
 impl Checker<'_> {
@@ -151,8 +155,58 @@ impl Checker<'_> {
         self.erased.bounds.iter().any(|b| b.2.is_some())
     }
 
+    // Coerce a top-level function value `fn(...)` to a non-capturing `Fn(...)` closure.
+    pub(super) fn fn_as_closure(&mut self, ctx: &mut FnCtx, id: ExprId, fid: FnId, exp_in: Option<TyId>, span: Span) -> Option<TyId> {
+        let to = exp_in?;
+        let Ty::Closure { params: ep, ret: er, effects: ee } = self.types.get(to).clone() else { return None };
+        self.record_caller(ctx, fid);
+        if self.pending_callback(fid) { return Some(self.types.void); }
+        let (eff, smod, sspan) = {
+            let s = &self.fns[fid.0 as usize];
+            if s.fallible || !s.errs.is_empty() || s.recv.is_some() || s.recv_enum.is_some() { return None; }
+            if s.ret != er || s.params.len() != ep.len()
+                || !s.params.iter().zip(&ep).all(|((_, pt, _), &slot)| self.types.fn_param_accepts(*pt, slot))
+            {
+                return None;
+            }
+            (s.effective_effects(), s.module, s.span)
+        };
+        if ctx.in_probe || !ctx.report {
+            return Some(self.types.closure(ep, er, ee));
+        }
+        let sig_key = self.types.fn_ptr(ep.clone(), er);
+        let thunk = if let Some(&t) = self.erased.fn_thunks.get(&(fid, sig_key)) { t } else {
+            let env_ty = self.types.ptr(false, self.types.u8_);
+            let mut params = Vec::with_capacity(ep.len() + 1);
+            params.push(("__env".to_string(), env_ty, false));
+            for (i, &pt) in ep.iter().enumerate() { params.push((format!("p${i}"), pt, false)); }
+            let tctx = FnCtx { module: smod, ..Default::default() };
+            let tname = format!("__fnclos_{}", self.fns.len());
+            let tid = self.register_lambda(&tctx, &[], sspan, tname, params, Some(er));
+            self.fns[tid.0 as usize].inferred_effects = eff;
+            self.eff_callees[tid.0 as usize].push((fid.0 as usize, false, super::effects::EdgeKind::Call));
+            self.erased.generated.insert(tid);
+            self.erased.bodies.push((tid, Helper::FnThunk(fid)));
+            self.erased.fn_thunks.insert((fid, sig_key), tid);
+            tid
+        };
+        self.erased.fn_sites.insert(id, thunk);
+        self.erased.fn_bounds.insert(id, (span, fid, ee));
+        self.expr_res.insert(id, ExprRes::Closure { thunk, captures: Vec::new() });
+        Some(self.types.closure(ep, er, ee))
+    }
+
     // Implicit cleanup and borrowed callback edges can both add effects late.
     pub(super) fn check_erased_effects(&mut self) {
+        let mut fn_bounds: Vec<_> = self.erased.fn_bounds.iter().map(|(id, &b)| (id.0, b)).collect();
+        fn_bounds.sort_by_key(|&(id, _)| id);
+        for (_, (span, fid, allowed)) in fn_bounds {
+            let extra = self.fns[fid.0 as usize].effective_effects().diff(allowed);
+            let missing = Effects(extra.0 & Effects::ENFORCED.0);
+            if !missing.is_empty() {
+                self.diags.error("E105", span, format!("closure performs undeclared effect(s): {}", missing.format()));
+            }
+        }
         for &(span, invoke, close, effects) in &self.erased.bounds {
             if let Some(msg) = close.and_then(|id| self.invalid_close(id)) {
                 self.diags.error("E116", span, msg);

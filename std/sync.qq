@@ -230,47 +230,45 @@ Chan<T>._wait_empty(pos,want uint,sp *Atomic) uint uses sync:
  mu.unlock(); res
 
 Chan<T>._send(val T,blk bool) bool uses sync:
- trust:
-  sbase=slots; if (sbase as uint)==0: return false
-  pos=tail.load()
-  while true:
-   if (pos&_CLOSED_BIT)!=0: return false
-   i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
-   sl=&sbase[i]; want=pos<<1
-   dif=(sl.seq.load() as int)-(want as int)
-   if dif==0:
-    old=tail.cas(pos,pos+1)
-    if old==pos:
-     sl.val.write(val)
-     sl.seq.store(want+1)
-     if _aload(&wait_empty)>0: _wake_r()
-     return true
-    pos=old
-   elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
-   else: pos=tail.load()
+ sbase=slots; if (sbase as uint)==0: return false
+ pos=tail.load()
+ while true:
+  if (pos&_CLOSED_BIT)!=0: return false
+  i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
+  sl=trust { &sbase[i] }; want=pos<<1
+  dif=(sl.seq.load() as int)-(want as int)
+  if dif==0:
+   old=tail.cas(pos,pos+1)
+   if old==pos:
+    sl.val.write(val)
+    sl.seq.store(want+1)
+    if _aload(&wait_empty)>0: _wake_r()
+    return true
+   pos=old
+  elif dif<0 { if !blk: return false; pos=_wait_full(pos,want,&sl.seq) }
+  else: pos=tail.load()
  false
 
 Chan<T>._recv(blk bool) ?T uses sync:
- trust:
-  sbase=slots; if (sbase as uint)==0: return none
-  pos=head.load()
-  while true:
-   i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
-   sl=&sbase[i]; want=(pos<<1)+1
-   dif=(sl.seq.load() as int)-(want as int)
-   if dif==0:
-    old=head.cas(pos,pos+1)
-    if old==pos:
-     val=sl.val.take()
-     sl.seq.store((pos+cap)<<1)
-     if _aload(&wait_full)>0: _wake_s()
-     return val
-    pos=old
-   elif dif<0:
-    if !blk: return none
-    pos=_wait_empty(pos,want,&sl.seq)
-    if pos==_NO_MASK: return none
-   else: pos=head.load()
+ sbase=slots; if (sbase as uint)==0: return none
+ pos=head.load()
+ while true:
+  i=pos&mask; if mask==_NO_MASK&&cap>0: i=pos%cap
+  sl=trust { &sbase[i] }; want=(pos<<1)+1
+  dif=(sl.seq.load() as int)-(want as int)
+  if dif==0:
+   old=head.cas(pos,pos+1)
+   if old==pos:
+    val=sl.val.take_live()
+    sl.seq.store((pos+cap)<<1)
+    if _aload(&wait_full)>0: _wake_s()
+    return val
+   pos=old
+  elif dif<0:
+   if !blk: return none
+   pos=_wait_empty(pos,want,&sl.seq)
+   if pos==_NO_MASK: return none
+  else: pos=head.load()
  none
 
 /// Consumes `val` without waiting for space. A full or closed channel drops it and returns false.

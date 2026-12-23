@@ -143,6 +143,18 @@ run() uses alloc sync panic: _=sync.chan<Handle>(1)""", "err:E134"),
 run() uses alloc sync: _=par.shared(Wrap{})""", "err:E134"),
     _check("thread_bound_vector", _BOUND + """import std/vec
 run() uses alloc sync: _=par.shared(vec.new<Handle>())""", "err:E134"),
+    _check("slot_owners", """import std/vec
+take(o *par.OneShot<vec.Vec<uint>>,s *par.Shared<vec.Vec<uint>>,l *par.SharedLock<vec.Vec<uint>>) uint uses alloc sync panic:
+ a=o.try_recv() else trap()
+ b=s.take_last() else trap()
+ c=l.take_last() else trap()
+ o.close(); s.close(); l.close()
+ a[0]+b[0]+c[0]"""),
+    _check("slot_view", """take(o *par.OneShot<str>) str uses alloc sync panic:
+ a=o.try_recv() else trap()
+ o.close()
+ a""", "err:E130", allow_extra=("E134",),
+           must_contain=("requires a Send element type", "use of 'a' invalidated by mutation of 'o'")),
     _check("fresh_clone", """share() par.Shared<uint> uses alloc sync panic:
  a=par.shared(1)
  a.clone()

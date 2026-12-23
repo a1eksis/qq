@@ -14,11 +14,11 @@ _run_rwork(lo,hi,raw uint) uses mem sync { s=raw as *RangeSlot; s.w.run(lo,hi) }
 
 struct VoidJob<A>: f fn(A), arg mem.Uninit<A>, slot WorkSlot
 /// Move the argument into the worker function, then free this heap job.
-VoidJob<A>.exec() uses alloc mem sync { (f)(arg.take()); free(self) }
+VoidJob<A>.exec() uses alloc mem sync { (f)(arg.take_live()); free(self) }
 
 struct FnJob<A,R>: f fn(A) R, arg mem.Uninit<A>, res mem.Uninit<R>, slot WorkSlot
 /// Move the argument into the worker function and store its result for the future.
-FnJob<A,R>.exec() uses alloc mem sync { res.write((f)(arg.take())) }
+FnJob<A,R>.exec() uses alloc mem sync { res.write((f)(arg.take_live())) }
 
 // Keep rejection outside trust so the caller sees the argument's cleanup effects.
 _start(slot *WorkSlot) sync.Thread!thread uses sync:
@@ -43,7 +43,9 @@ go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
 /// Wait for the worker and take its result exactly once. A second join panics.
 Future<R>.join() R uses alloc sync panic:
  assert((box as uint)!=0); _=th.join()
- trust { out=res_ptr.take(); free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R>; out }
+ out=res_ptr.take_live()
+ trust { free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
+ out
 
 /// Join the worker and drop any unclaimed result.
 Future<R>.close() uses alloc sync:
@@ -261,7 +263,7 @@ struct JoinBox<A,R>: rc,state,waiter sync.Atomic, pool *sync.PoolState, f fn(A) 
 /// Run the first branch if still unclaimed, then release the worker's reference.
 JoinBox<A,R>.exec() uses alloc mem sync:
  if state.cas(0,1)==0:
-  res.write((f)(arg.take())); state.store(2)
+  res.write((f)(arg.take_live())); state.store(2)
   if waiter.load()!=0: pool.wake_all()
  if rc.sub(1)==1: free(self)
 
@@ -269,17 +271,16 @@ _replace<R>(dst *R,val R) { if R.has_close { _old=_exchange(dst,val) } else { *d
 
 _join_uninit<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *mem.Uninit<R1>,r2 *mem.Uninit<R2>) uses alloc sync:
  if p.is_closing() { r1.write(f1(a1)); r2.write(f2(a2)); return }
- trust:
-  jb=alloc(JoinBox<A,R1>.size) as *JoinBox<A,R1>
-  jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); jb.pool=p.state; jb.f=f1; jb.arg.write(a1); jb.slot.w=jb
-  p.try_submit(_run_work,(&jb.slot) as uint) else { a=jb.arg.take(); free(jb); r1.write(f1(a)); r2.write(f2(a2)); return }
-  r2.write(f2(a2))
-  if jb.state.cas(0,1)==0 { r1.write(f1(jb.arg.take())) }
-  else:
-   if jb.state.load()!=2: for _..1024 { if jb.state.load()==2: break }
-   if jb.state.load()!=2: p.wait_flag(&jb.state,2,&jb.waiter)
-   r1.write(jb.res.take())
-  if jb.rc.sub(1)==1: free(jb)
+ jb=trust { alloc(JoinBox<A,R1>.size) as *JoinBox<A,R1> }
+ jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); trust { jb.pool=p.state }; jb.f=f1; jb.arg.write(a1); jb.slot.w=jb
+ trust { p.try_submit(_run_work,(&jb.slot) as uint) } else { a=jb.arg.take_live(); trust { free(jb) }; r1.write(f1(a)); r2.write(f2(a2)); return }
+ r2.write(f2(a2))
+ if jb.state.cas(0,1)==0 { r1.write(f1(jb.arg.take_live())) }
+ else:
+  if jb.state.load()!=2: for _..1024 { if jb.state.load()==2: break }
+  if jb.state.load()!=2: p.wait_flag(&jb.state,2,&jb.waiter)
+  r1.write(jb.res.take_live())
+ if jb.rc.sub(1)==1: trust { free(jb) }
 
 /// Deadlock-free work-stealing fork-join on `p`.
 join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) uses alloc sync:
@@ -289,7 +290,7 @@ join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) u
 join<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B) (R1,R2) uses alloc sync:
  r1=mem.uninit<R1>(); r2=mem.uninit<R2>()
  _join_uninit(p,f1,a1,f2,a2,&r1,&r2)
- trust { (r1.take(),r2.take()) }
+ (r1.take_live(),r2.take_live())
 
 struct AddArg: lk SharedLock<uint>, n uint
 struct SumCtx: scale uint

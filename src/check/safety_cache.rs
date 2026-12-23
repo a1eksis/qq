@@ -115,9 +115,8 @@ impl Checker<'_> {
         let ok = match s.name.as_str() {
             "get" => require_send && name == "Cell" && sm == Some("cell") && s.params.is_empty() && s.ret == *elem,
             "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
-            "take" => s.params.is_empty() && ((name == "Uninit" && sm == Some("mem") && s.ret == *elem)
-                || (name == "Vec" && sm == Some("vec") && self.types.get(s.ret) == &Ty::Struct(sid))),
-            "take_live" => !require_send && name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "take" | "take_live" if name == "Uninit" => sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "take" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
             "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
                 && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
             "next" => name == "VecIntoIter" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),

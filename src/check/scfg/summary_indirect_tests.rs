@@ -112,3 +112,28 @@ fn known_indirect_targets_keep_their_precise_summaries() {
         if name == "finish" { assert_ne!(expected.close_p, 0); }
     }
 }
+
+#[test]
+fn cached_leaf_scans_preserve_late_cleanup_mutations() {
+    let (mut c, sm) = checked(concat!(
+        "mut touched=0\nstruct Leaf: n uint\nstruct Outer: leaf Leaf\n",
+        "finish(p *Leaf) uses state: p.close()\n",
+        "Leaf.close() uses state: mark()\nmark() uses state: touched=1\n",
+        "cleanup(p *Outer) uses state: drop_val(p)\nempty(): _=0\n",
+    ));
+    let finish = c.fns.iter().find(|f| f.name == "finish").unwrap().id;
+    let empty = c.fns.iter().find(|f| f.name == "empty").unwrap().id;
+    let mut duplicate = c.fn_bodies.iter().find(|body| body.0 == empty).unwrap().clone();
+    // The later body must not clear the earlier call marker for finish.
+    duplicate.0 = finish;
+    c.fn_bodies.push(duplicate);
+    let sum = build_summaries(&c, &sm, &super::super::Facts::new(&c));
+    let helper = c.drops.helpers.iter().find_map(|(&fid, &ty)| match *c.types.get(ty) {
+        Ty::Struct(sid) if c.types.structs[sid.0 as usize].name == "Outer" => Some(fid),
+        _ => None,
+    }).expect("Outer cleanup helper");
+    let cleanup = c.fns.iter().find(|f| f.name == "cleanup").unwrap().id;
+    for fid in [finish, helper, cleanup] {
+        assert_ne!(sum.fns[fid.0 as usize].glob_mut, 0, "{}", c.fns[fid.0 as usize].name);
+    }
+}

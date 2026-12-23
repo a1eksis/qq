@@ -31,6 +31,7 @@ struct Walk<'a> {
     fid: u32,
     locals: Vec<(String, Mask, bool)>,
     cur: FnSummary,
+    has_calls: bool,
 }
 
 impl Walk<'_> {
@@ -67,7 +68,7 @@ impl Walk<'_> {
     }
 
     fn view(&self, id: ExprId) -> bool {
-        super::super::safety_util::is_escape_ty(&self.c.types, self.c.ty_of(id), &mut Vec::new())
+        self.facts.escape(self.c.ty_of(id))
     }
 
     fn global_root(&self, mut id: ExprId) -> u64 {
@@ -94,8 +95,9 @@ impl Walk<'_> {
     }
 
     fn expr(&mut self, id: ExprId) -> Mask {
-        let e = self.c.program.arena.get_expr(id).0.clone();
-        match e {
+        let c = self.c;
+        let e = c.program.arena.get_expr(id).0;
+        match *e {
             Expr::Ident(_) => self.ident(id),
             Expr::Field { base, .. } => {
                 let value = self.expr(base);
@@ -105,8 +107,8 @@ impl Walk<'_> {
                 };
                 if value.0 & 2 != 0 && let Some(fields) = self.param0_fields(id) {
                     let ty = self.c.ty_of(id);
-                    if !super::summary::is_view(self.c, ty) || self.c.vec_buf_elem(ty)
-                        .is_some_and(|(_, pointer, element)| !pointer && !super::summary::is_view(self.c, element)) {
+                    if !self.facts.escape(ty) || self.c.vec_buf_elem(ty)
+                        .is_some_and(|(_, pointer, element)| !pointer && !self.facts.escape(element)) {
                         value.4 = fields;
                     }
                 }
@@ -146,31 +148,30 @@ impl Walk<'_> {
                 } else { value }
             }
             Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => join(self.expr(lhs), self.expr(rhs)),
-            Expr::ArrayLit(vals) => {
+            Expr::ArrayLit(ref vals) => {
                 let elem = match self.c.types.get(self.c.ty_of(id)) { Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(*inner), _ => None };
-                vals.into_iter().fold(EMPTY, |m, v| join(m, self.payload(v, elem)))
+                vals.iter().copied().fold(EMPTY, |m, v| join(m, self.payload(v, elem)))
             }
-            Expr::StructLit { fields, .. } => {
-                let c = self.c;
+            Expr::StructLit { ref fields, .. } => {
                 let fs = match c.types.get(c.ty_of(id)) { Ty::Struct(s) => c.types.structs[s.0 as usize].fields.as_slice(), _ => &[] };
-                fields.into_iter().enumerate().fold(EMPTY, |m, (i, f)| {
-                    let ty = match f.name { Some(ref name) => fs.iter().find(|v| v.name == *name), None => fs.get(i) }.map(|f| f.ty);
+                fields.iter().enumerate().fold(EMPTY, |m, (i, f)| {
+                    let ty = match &f.name { Some(name) => fs.iter().find(|v| v.name == *name), None => fs.get(i) }.map(|f| f.ty);
                     join(m, self.payload(f.value, ty))
                 })
             }
-            Expr::Call { callee, args, .. } => self.call(id, callee, &args),
+            Expr::Call { callee, ref args, .. } => self.call(id, callee, args),
             Expr::IfExpr {
-                cond_bind, cond, then_body, elifs, else_body,
+                ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
             } => {
                 let _ = self.expr(cond);
-                let mut m = self.scoped(&then_body, Some(self.c.ty_of(id)), cond_bind);
-                for (bind, c, b) in elifs {
-                    let _ = self.expr(c);
-                    m = join(m, self.scoped(&b, Some(self.c.ty_of(id)), bind));
+                let mut m = self.scoped(then_body, Some(c.ty_of(id)), cond_bind.clone());
+                for (bind, condition, body) in elifs {
+                    let _ = self.expr(*condition);
+                    m = join(m, self.scoped(body, Some(c.ty_of(id)), bind.clone()));
                 }
-                join(m, self.stmts(&else_body, Some(self.c.ty_of(id))))
+                join(m, self.stmts(else_body, Some(c.ty_of(id))))
             }
-            Expr::MatchExpr { scrut, arms } => {
+            Expr::MatchExpr { scrut, ref arms } => {
                 let _ = self.expr(scrut);
                 let mut m = EMPTY;
                 for arm in arms {
@@ -178,18 +179,18 @@ impl Walk<'_> {
                 }
                 m
             }
-            Expr::Catch { inner, arms, .. } => {
+            Expr::Catch { inner, ref arms, .. } => {
                 let mut m = self.expr(inner);
                 for arm in arms {
                     m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))));
                 }
                 m
             }
-            Expr::Trust { body, .. } => self.stmts(&body, Some(self.c.ty_of(id))),
-            Expr::FStr(parts) => {
+            Expr::Trust { ref body, .. } => self.stmts(body, Some(c.ty_of(id))),
+            Expr::FStr(ref parts) => {
                 for p in parts {
                     if let FPart::Expr(e, _) = p {
-                        let _ = self.expr(e);
+                        let _ = self.expr(*e);
                     }
                 }
                 EMPTY
@@ -205,7 +206,7 @@ impl Walk<'_> {
             && self.c.types.is_slice_like(self.c.types.unwrap_opts(ty)) {
             m = self.anchor_receiver(id, m, false);
         }
-        if super::summary::is_view(self.c, ty) || self.facts.owns(ty) { m } else { EMPTY }
+        if self.facts.escape(ty) || self.facts.owns(ty) { m } else { EMPTY }
     }
 
     fn returned(&mut self, m: Mask) {
@@ -222,22 +223,23 @@ impl Walk<'_> {
     }
 
     fn stmts(&mut self, body: &[StmtId], result: Option<TyId>) -> Mask {
+        let c = self.c;
         let scope = self.locals.len();
         let mut last = EMPTY;
         for (i, sid) in body.iter().copied().enumerate() {
-            let st = self.c.program.arena.get_stmt(sid).0.clone();
+            let st = c.program.arena.get_stmt(sid).0;
             let is_tail = result.is_some() && i + 1 == body.len();
-            last = match st {
+            last = match *st {
                 Stmt::Expr(e) => {
                     let m = if is_tail { self.payload(e, result) } else { self.expr(e) };
                     if is_tail { m } else { EMPTY }
                 }
-                Stmt::DeclVar { name, value: Some(e), .. } | Stmt::UseBind { name, value: e } => {
+                Stmt::DeclVar { ref name, value: Some(e), .. } | Stmt::UseBind { ref name, value: e } => {
                     let m = self.payload(e, self.c.stmt_var_ty.get(&sid).copied());
-                    self.locals.push((name, m, false));
+                    self.locals.push((name.clone(), m, false));
                     EMPTY
                 }
-                Stmt::DeclVar { name, .. } => { self.locals.push((name, EMPTY, false)); EMPTY },
+                Stmt::DeclVar { ref name, .. } => { self.locals.push((name.clone(), EMPTY, false)); EMPTY },
                 Stmt::Assign { target, value, .. } => {
                     self.assign(target, value);
                     EMPTY
@@ -261,44 +263,44 @@ impl Walk<'_> {
                     EMPTY
                 }
                 Stmt::Return(None) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => EMPTY,
-                Stmt::Guard { cond, action } => {
+                Stmt::Guard { cond, ref action } => {
                     let _ = self.expr(cond);
-                    if let GuardAction::Return(Some(e)) = action {
+                    if let GuardAction::Return(Some(e)) = *action {
                         let m = self.payload(e, Some(self.sig.ret));
                         self.returned(m);
                     }
                     EMPTY
                 }
                 Stmt::If {
-                    cond_bind, cond, then_body, elifs, else_body,
+                    ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
                 } => {
                     let _ = self.expr(cond);
                     let expected = result.filter(|_| is_tail);
-                    let mut m = self.scoped(&then_body, expected, cond_bind);
-                    for (bind, c, b) in elifs {
-                        let _ = self.expr(c);
-                        m = join(m, self.scoped(&b, expected, bind));
+                    let mut m = self.scoped(then_body, expected, cond_bind.clone());
+                    for (bind, condition, body) in elifs {
+                        let _ = self.expr(*condition);
+                        m = join(m, self.scoped(body, expected, bind.clone()));
                     }
-                    m = join(m, self.stmts(&else_body, expected));
+                    m = join(m, self.stmts(else_body, expected));
                     if is_tail { m } else { EMPTY }
                 }
-                Stmt::While { bind, cond, body, .. } => {
+                Stmt::While { ref bind, cond, ref body, .. } => {
                     let _ = self.expr(cond);
-                    let _ = self.scoped(&body, None, bind);
+                    let _ = self.scoped(body, None, bind.clone());
                     EMPTY
                 }
-                Stmt::ForRange { var, start, end, body, .. } => {
+                Stmt::ForRange { ref var, start, end, ref body, .. } => {
                     let _ = self.expr(start);
                     let _ = self.expr(end);
-                    let _ = self.scoped(&body, None, Some(var));
+                    let _ = self.scoped(body, None, Some(var.clone()));
                     EMPTY
                 }
-                Stmt::ForIter { iter, body, var, idx_var, .. } => {
+                Stmt::ForIter { iter, ref body, ref var, ref idx_var, .. } => {
                     let _ = self.expr(iter);
-                    let _ = self.scoped(&body, None, idx_var.into_iter().chain(Some(var)));
+                    let _ = self.scoped(body, None, idx_var.iter().chain(Some(var)).cloned());
                     EMPTY
                 }
-                Stmt::Match { scrut, arms } => {
+                Stmt::Match { scrut, ref arms } => {
                     let _ = self.expr(scrut);
                     let mut m = EMPTY;
                     for arm in arms {
@@ -307,8 +309,8 @@ impl Walk<'_> {
                     if is_tail { m } else { EMPTY }
                 }
                 Stmt::Defer(_) => EMPTY,
-                Stmt::Trust { body, .. } => {
-                    let m = self.stmts(&body, result.filter(|_| is_tail));
+                Stmt::Trust { ref body, .. } => {
+                    let m = self.stmts(body, result.filter(|_| is_tail));
                     if is_tail { m } else { EMPTY }
                 }
                 Stmt::With(e) => {
@@ -318,10 +320,10 @@ impl Walk<'_> {
                     }
                     EMPTY
                 }
-                Stmt::Unpack { names, value, shadow } => {
+                Stmt::Unpack { ref names, value, shadow } => {
                     let m = self.expr(value);
                     for n in names {
-                        if shadow { self.locals.push((n, m, false)); } else { self.bind(n, m); }
+                        if shadow { self.locals.push((n.clone(), m, false)); } else { self.bind(n.clone(), m); }
                     }
                     EMPTY
                 }
@@ -336,7 +338,7 @@ fn is_scalar(c: &Checked, ty: TyId) -> bool {
     matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
 }
 
-pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig: &FnSig, body: &[StmtId]) -> FnSummary {
+pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig: &FnSig, body: &[StmtId]) -> (FnSummary, bool) {
     let cur = sum.fns[sig.id.0 as usize];
     let mut w = Walk {
         c,
@@ -346,12 +348,13 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         fid: sig.id.0,
         locals: Vec::new(),
         cur,
+        has_calls: false,
     };
     for (i, (name, _, _)) in sig.params.iter().enumerate() {
         w.locals.push((name.clone(), Mask(1 << (i + 1).min(63), 0, 0, 0, if i == 0 { 1 << 63 } else { 0 }), true));
     }
     let m = w.stmts(body, Some(sig.ret));
-    if super::summary::is_view(c, sig.ret) || facts.owns(sig.ret) {
+    if facts.escape(sig.ret) || facts.owns(sig.ret) {
         w.returned(m);
     }
     if w.receiver() && sig.name == "close" && sig.params.is_empty() {
@@ -359,5 +362,5 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         w.cur.mut_p |= 1;
         w.cur.mut_self_fmask |= 1 << 63;
     }
-    w.cur
+    (w.cur, w.has_calls)
 }

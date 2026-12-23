@@ -10,7 +10,7 @@ impl Walk<'_> {
                 Expr::Binary { lhs, .. } => id = *lhs,
                 Expr::Cast { inner, .. } => id = *inner,
                 Expr::Field { base, name } if name == "ptr" => return self.c.vec_buf_elem(self.c.ty_of(*base))
-                    .is_some_and(|(_, _, elem)| !super::super::super::safety_util::is_escape_ty(&self.c.types, elem, &mut Vec::new())),
+                    .is_some_and(|(_, _, elem)| !self.facts.escape(elem)),
                 Expr::Ident(_) => {
                     let Some(ExprRes::SelfField(sid, 0)) = self.c.expr_res.get(&id) else { return false };
                     let record = &self.c.types.structs[sid.0 as usize];
@@ -18,7 +18,7 @@ impl Walk<'_> {
                     let container = standard == Some("str") && record.name == "Buf"
                         || standard == Some("vec") && record.generic_origin.as_ref().is_some_and(|(_, name, args)| name == "Vec" && args.len() == 1);
                     return container && matches!(self.c.types.get(self.c.ty_of(id)), Ty::Ptr { inner, .. }
-                        if !super::super::summary::is_view(self.c, *inner));
+                        if !self.facts.escape(*inner));
                 }
                 _ => return false,
             }
@@ -30,31 +30,33 @@ impl Walk<'_> {
         if !self.scalar_storage(destination) { return true; }
         let source = super::super::super::safety_util::peel_casts(&self.c.program.arena, source);
         match *self.c.types.get(self.c.ty_of(source)) {
-            Ty::Ptr { inner, .. } => super::super::super::safety_util::is_escape_ty(&self.c.types, inner, &mut Vec::new()),
+            Ty::Ptr { inner, .. } => self.facts.escape(inner),
             _ => true,
         }
     }
 
     pub(super) fn call(&mut self, id: ExprId, callee: ExprId, args: &[crate::ast::CallArg]) -> Mask {
-        let ce = self.c.program.arena.get_expr(callee).0.clone();
-        let name = match &ce { Expr::Field { name, .. } | Expr::Ident(name) => name.as_str(), _ => "" };
+        self.has_calls = true;
+        let c = self.c;
+        let ce = c.program.arena.get_expr(callee).0;
+        let name = match ce { Expr::Field { name, .. } | Expr::Ident(name) => name.as_str(), _ => "" };
         let mut recv = EMPTY;
-        if let Expr::Field { base, .. } = &ce
+        if let Expr::Field { base, .. } = ce
             && !matches!(self.c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
                 | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..)
                 | ExprRes::EnumVal(..) | ExprRes::Const(..) | ExprRes::ConstStr(..) | ExprRes::ConstArray(..)))
         {
             recv = self.expr(*base);
         }
-        if matches!(&ce, Expr::Ident(_)) && direct_call_id(self.c, id.0).is_some_and(|f| {
+        if matches!(ce, Expr::Ident(_)) && direct_call_id(self.c, id.0).is_some_and(|f| {
             let sig = &self.c.fns[f as usize]; sig.recv.is_some() || sig.recv_enum.is_some()
         }) { recv = SELF; }
-        let recv_param = matches!(&ce, Expr::Field { base, .. } if self.direct_param(*base));
-        let recv_global = match &ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
+        let recv_param = matches!(ce, Expr::Field { base, .. } if self.direct_param(*base));
+        let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
         let cs = call_summary(self.c, self.sum, id.0);
         self.cur.glob_mut |= cs.glob_mut;
         if matches!(name, "close" | "drop_val") {
-            if let Expr::Field { base, .. } = &ce {
+            if let Expr::Field { base, .. } = ce {
                 self.cur.mut_p |= recv.0 | recv.1;
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }
             }
@@ -91,18 +93,18 @@ impl Walk<'_> {
             self.cur.mut_p |= rm;
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
-                if let Expr::Field { base, .. } = &ce { self.mark_self_mut(*base); }
+                if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
                 else { self.cur.mut_self_fmask |= if cs.mut_self_fmask != 0 { cs.mut_self_fmask } else { 1 << 63 }; }
             }
             if rm & 2 != 0 {
-                if let Expr::Field { base, .. } = &ce { self.mark_param0_mut(*base); }
+                if let Expr::Field { base, .. } = ce { self.mark_param0_mut(*base); }
                 else { self.cur.mut_p0_fmask |= 1 << 63; }
             }
         }
         if cs.scalar_mut & 1 != 0 {
             self.cur.scalar_mut |= rm; self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
-                if let Expr::Field { base, .. } = &ce {
+                if let Expr::Field { base, .. } = ce {
                     if self.receiver_ident(*base) { self.cur.scalar_self_fmask |= cs.scalar_self_fmask; }
                     else { self.mark_self_scalar(*base); }
                 } else { self.cur.scalar_self_fmask |= cs.scalar_self_fmask; }
@@ -113,11 +115,11 @@ impl Walk<'_> {
             self.cur.mut_p |= rm;
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
-                if let Expr::Field { base, .. } = &ce { self.mark_self_mut(*base); }
+                if let Expr::Field { base, .. } = ce { self.mark_self_mut(*base); }
                 else { self.cur.mut_self_fmask |= 1 << 63; }
             }
             if rm & 2 != 0 {
-                if let Expr::Field { base, .. } = &ce { self.mark_param0_mut(*base); }
+                if let Expr::Field { base, .. } = ce { self.mark_param0_mut(*base); }
                 else { self.cur.mut_p0_fmask |= 1 << 63; }
             }
         }
@@ -130,7 +132,7 @@ impl Walk<'_> {
                 returned.3 = cs.ret_self_anchor;
             } else {
                 returned.3 = 0;
-                if cs.ret_self_anchor != 0 && let Expr::Field { base, .. } = &ce {
+                if cs.ret_self_anchor != 0 && let Expr::Field { base, .. } = ce {
                     returned = self.anchor_receiver(*base, returned, matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Ptr { .. }));
                 }
             }
@@ -177,7 +179,7 @@ impl Walk<'_> {
         }
         if !edges.is_empty() {
             let slot = |wanted: u8| {
-                if wanted == 0 { return (recv, recv_global, match ce { Expr::Field { base, .. } => Some(base), _ => None }) }
+                if wanted == 0 { return (recv, recv_global, match ce { Expr::Field { base, .. } => Some(*base), _ => None }) }
                 actuals.iter().filter(|(slot, ..)| *slot == wanted as usize || (wanted == 63 && *slot >= 63))
                     .fold((EMPTY, 0, None), |(m, g, _), (_, value, global, expr)| (join(m, *value), g | *global, Some(*expr)))
             };

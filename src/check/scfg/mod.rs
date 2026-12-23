@@ -7,6 +7,8 @@ mod summary;
 mod summary_ast;
 mod solve;
 pub(crate) mod smoke;
+#[cfg(test)]
+mod facts_tests;
 
 use super::{Checked, ExprRes, FnSig, lambda::send_container_args, safety::thread::is_uninit_struct};
 use crate::ast::{AssignOp, BinOp, CallArg, Expr, ExprId, Stmt, StmtId};
@@ -14,9 +16,10 @@ use crate::span::{SourceMap, Span};
 use crate::types::{Ty, TyId};
 use ir::*;
 
-// Propagate both facts once per program. Only Send crosses pointer and slice edges.
+// Propagate ownership, Send and view facts once per program.
 const OWN: u8 = 8;
 const SEND: u8 = 32;
+const ESCAPE: u8 = 64;
 
 struct Facts {
     flags: Vec<u8>,
@@ -53,18 +56,23 @@ impl Facts {
             let mut edge = |child: TyId, mask| parents[child.0 as usize].push((i, mask));
             if super::layout::value_node(types, id, false).is_some_and(|n| closes[n]) { flags[i] |= OWN; }
             if send_container_args(types, modules, id).is_some() { flags[i] |= SEND; }
+            if matches!(ty, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes | Ty::Iface(_) | Ty::Closure { .. }) {
+                flags[i] |= ESCAPE;
+            }
             match *ty {
                 Ty::Struct(s) => {
-                    let mask = if is_uninit_struct(types, modules, s) { SEND } else { OWN | SEND };
+                    let mut mask = if is_uninit_struct(types, modules, s) { SEND } else { OWN | SEND };
+                    if types.erased_signature(id).is_none() { mask |= ESCAPE; }
                     for field in &types.structs[s.0 as usize].fields { edge(field.ty, mask); }
                 }
                 Ty::Enum(e) => {
                     for variant in &types.enums[e.0 as usize].variants {
-                        for (_, t, _) in &variant.fields { edge(*t, OWN | SEND); }
+                        for (_, t, _) in &variant.fields { edge(*t, OWN | SEND | ESCAPE); }
                     }
                 }
-                Ty::Opt(t) | Ty::Array { inner: t, len: 1.. } => edge(t, OWN | SEND),
-                Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, len: 0 } => edge(inner, SEND),
+                Ty::Opt(t) | Ty::Array { inner: t, len: 1.. } => edge(t, OWN | SEND | ESCAPE),
+                Ty::Array { inner, len: 0 } => edge(inner, SEND | ESCAPE),
+                Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } => edge(inner, SEND),
                 _ => {}
             }
             if flags[i] != 0 { queue.push(i); }
@@ -84,6 +92,7 @@ impl Facts {
 
     fn owns(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & OWN != 0 }
     fn send(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & SEND != 0 }
+    fn escape(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & ESCAPE != 0 }
 }
 
 #[derive(Clone, Copy, Default)]

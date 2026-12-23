@@ -95,6 +95,7 @@ impl Walk<'_> {
             Expr::Slice { base, .. } if matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Array { .. }) => (*base, true),
             Expr::Call { callee, .. } if suffix == 0 => {
                 let Expr::Field { base, .. } = self.c.program.arena.get_expr(*callee).0 else { return None };
+                // The preceding RHS walk or enclosing call has marked this summary dependency.
                 let cs = super::super::summary::call_summary(self.c, self.sum, id.0);
                 if cs.ret_b != 1 || cs.ret_a != 0 || cs.ret_all || !(self.facts.owns(self.c.ty_of(*base)) || cs.ret_self_anchor != 0) {
                     return None;
@@ -170,7 +171,7 @@ mod tests {
         let sig = c.fns.iter().find(|f| f.name == "f").unwrap();
         let mask = Mask(2, 0, 0, 0, 0);
         let mut walk = Walk { c: &c, sum: &mut sum, facts: &facts, sig, fid: sig.id.0,
-            locals: vec![("out".into(), mask, true)], cur: FnSummary::default() };
+            locals: vec![("out".into(), mask, true)], cur: FnSummary::default(), has_calls: false };
         let mut paths = Vec::new();
         for (stmt, _) in &c.program.arena.stmts {
             if let Stmt::Assign { target, .. } = stmt {

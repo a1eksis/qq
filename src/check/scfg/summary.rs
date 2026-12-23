@@ -48,7 +48,7 @@ pub(crate) struct IntraEdge {
     pub kind: u8,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub fns: Vec<FnSummary>,
     pub iface: Vec<Vec<FnSummary>>,
@@ -87,10 +87,6 @@ fn is_arena_receiver(c: &Checked, sig: &crate::check::FnSig) -> bool {
     let Some(s) = c.types.structs.get(sid.0 as usize) else { return false };
     if s.name == "Pool" && c.program.modules.get(s.module).is_some_and(|m| m.name == "pool") { return true; }
     s.name == "Arena" && super::super::safety_util::std_short_name(&c.program.modules, s.module) == Some("mem")
-}
-
-pub(super) fn is_view(c: &Checked, ty: TyId) -> bool {
-    ty != c.types.error && super::super::safety_util::is_escape_ty(&c.types, ty, &mut Vec::new())
 }
 
 pub(crate) fn resolved_call(c: &Checked, eid: u32) -> Option<&ExprRes> {
@@ -243,6 +239,13 @@ fn update_indirect(c: &Checked, sum: &mut Summary, impls: &[(usize, Vec<FnId>)],
 }
 
 pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts) -> Summary {
+    let sum = build_summaries_impl::<true>(c, facts);
+    #[cfg(test)]
+    assert_eq!(sum, build_summaries_impl::<false>(c, facts));
+    sum
+}
+
+fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Facts) -> Summary {
     let mut sum = Summary {
         fns: c.fns.iter().map(|f| FnSummary { is_arena: is_arena_receiver(c, f), ..FnSummary::default() }).collect(),
         iface: c.types.ifaces.iter().map(|i| vec![FnSummary::default(); i.methods.len()]).collect(),
@@ -259,15 +262,22 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap, facts: &super::Facts
     fnvals.dedup();
     let mut bodies: Vec<_> = c.fn_bodies.iter().collect();
     bodies.sort_by_key(|(f, ..)| f.0);
-    for _ in 0..6 {
+    let mut has_calls = vec![false; c.fns.len()];
+    for round in 0..6 {
         let mut changed = false;
         for (fid, _, _, _, body) in &bodies {
             let helper = c.drops.helpers.get(fid);
             if body.is_empty() && helper.is_none() { continue; }
+            // No-call scans add fixed facts and idempotent edges. Cleanup helpers read child summaries.
+            if CACHE_LEAVES && round != 0 && helper.is_none() && !has_calls[fid.0 as usize] { continue; }
             let sig = &c.fns[fid.0 as usize];
             let old_len = (sum.stores.len(), sum.intra_edges.len());
             let ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
-                else { super::summary_ast::scan_ast(c, &mut sum, facts, sig, body) };
+                else {
+                    let (ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
+                    has_calls[fid.0 as usize] |= calls;
+                    ast
+                };
             changed |= merge(&mut sum.fns[fid.0 as usize], ast) || (sum.stores.len(), sum.intra_edges.len()) != old_len;
         }
         sum.stores.sort_by_key(|e| e.fid);

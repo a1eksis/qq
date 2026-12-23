@@ -121,11 +121,14 @@ _gt_i64(a, b int) bool: a > b
 heap_new<T>(less fn(T, T) bool) Heap<T> { if T.has_close: comptime_error("Heap does not support owning element types") else: Heap<T>{_data=vec.new() _less=less} }
 /// Creates an empty generic `Heap<T>` pre-sized to `cap`.
 heap_with_cap<T>(cap uint, less fn(T, T) bool) Heap<T> uses alloc { if T.has_close: comptime_error("Heap does not support owning element types") else: Heap<T>{_data=vec.with_cap(cap) _less=less} }
-_heap_sift_down<T>(s []T, idx uint, v T, less fn(T, T) bool):
- i = idx; half = s.len >> 1
+_heap_sift_down<T>(s []T, idx uint, less fn(T, T) bool, pop bool = false):
+ // On removal, save the old root outside the active prefix and sift the last value.
+ stop = s.len - pop as uint; v = s[if pop: stop else: idx]
+ if pop: s[stop] = s[0]
+ i = idx; half = stop >> 1
  while i < half:
   c = (i << 1) + 1
-  if c + 1 < s.len: c += less(s[c + 1], s[c]) as uint
+  if c + 1 < stop: c += less(s[c + 1], s[c]) as uint
   child = s[c]
   if !less(child, v): break
   s[i] = child; i = c
@@ -137,8 +140,7 @@ heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
  d.extend_slice(xs)
  sl = d.as_slice()
  i = sl.len >> 1
- // Earlier sifts only touched indices above i.
- while i > 0 { i--; _heap_sift_down(sl, i, xs[i], less) }
+ while i > 0 { i--; _heap_sift_down(sl, i, less) }
  Heap<T>{_data=d _less=less}
 /// Convenience min/max heaps for `uint` and `int`.
 min_heap_u64() Heap<uint>: heap_new(_lt_u64)
@@ -162,20 +164,18 @@ Heap<T>.close() uses alloc: _data.close()
 Heap<T>.push(v T) uses alloc:
  if T.has_close: comptime_error("Heap does not support owning element types")
  _data.push(v)
- i = _data.len - 1
+ if _data.len > 1: _heap_sift_up(_data.as_slice(), v, _less)
+_heap_sift_up<T>(s []T, v T, less fn(T, T) bool):
+ i = s.len - 1
  while i > 0:
   p = (i - 1) >> 1
-  if !_less(v, _data[p]): break
-  _data[i] = _data[p]; i = p
- if i != _data.len - 1: _data[i] = v
+  if !less(v, s[p]): break
+  s[i] = s[p]; i = p
+ if i != s.len - 1: s[i] = v
 /// Removes and returns the root element in O(log n), or `none` if empty.
 Heap<T>.pop() ?T:
- if _data.len > 1: _heap_pop_to_end(_data.as_slice(), _less)
+ if _data.len > 1: _heap_sift_down(_data.as_slice(), 0, _less, pop=true)
  _data.pop()
-_heap_pop_to_end<T>(s []T, less fn(T, T) bool):
- last = s.len - 1
- v = s[last]; s[last] = s[0]
- _heap_sift_down(s[..last], 0, v, less)
 
 /// Hash set of borrowed `str` keys with O(1) lookup, backward-shift delete, and dense iteration.
 struct StrSet:

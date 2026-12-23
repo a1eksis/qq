@@ -6898,7 +6898,7 @@ main() uses alloc io:
 
 def _gen_num_cmp_exact(rng: random.Random, seed: int, slot: int = 0, wave: str = "all") -> GeneratedCase:
     variants = [
-        # Must ACCEPT (8 templates, AArch64 == C11 == Interp parity)
+        # Must ACCEPT (9 templates, AArch64 == C11 == Interp parity)
         "nc_accept_mixed_const_byte_i8",
         "nc_accept_signed_unsigned_edges",
         "nc_accept_chained_exact_bounds",
@@ -6907,6 +6907,7 @@ def _gen_num_cmp_exact(rng: random.Random, seed: int, slot: int = 0, wave: str =
         "nc_accept_nested_if_in_call_args",
         "nc_accept_nested_if_match_owning_arms",
         "nc_accept_byte_views_and_bounded_narrow",
+        "nc_accept_buf_content_eq",
         # Must REJECT (5 templates)
         "nc_reject_narrow_lit_and_const",
         "nc_reject_narrow_arith_and_signedness",
@@ -6918,7 +6919,7 @@ def _gen_num_cmp_exact(rng: random.Random, seed: int, slot: int = 0, wave: str =
         "nc_struct_cmp",
         "nc_agg_or_ptr_cmp",
     ]
-    variant = _pick_variant(variants, slot, 16)
+    variant = _pick_variant(variants, slot, 17)
 
     if variant == "nc_accept_mixed_const_byte_i8":
         bx = rng.choice([0, 1, 127, 255])
@@ -7087,7 +7088,21 @@ main() uses div io:
 """
         return GeneratedCase(seed, "num_cmp_exact", "nc_accept_views_bounded", code, "value", {"want": 1}, expect_accept=True, check_c11=True)
 
-    # --- Must REJECT (8 templates) ---
+    if variant == "nc_accept_buf_content_eq":
+        code = '''import std/str
+main() uses alloc io:
+ use a = str.repeat("a", 2)
+ use same = str.repeat("aa", 1)
+ use other = str.repeat("ab", 1)
+ ok = a == "aa" && "aa" == a && a == same && same == a
+ ok = ok && a != "ab" && "ab" != a && a != other && other != a && a != "a"
+ a.push("b")
+ ok = ok && a == "aab" && "aab" == a
+ print_u(if ok: 1 else: 0)
+'''
+        return GeneratedCase(seed, "num_cmp_exact", "nc_accept_buf_content_eq", code, "value", {"want": 1}, expect_accept=True, check_c11=True, check_leaks=True)
+
+    # --- Must REJECT (5 templates) ---
     if variant == "nc_reject_narrow_lit_and_const":
         mode = rng.choice(["byte_256", "const_256", "const_folded_256", "i8_neg129", "typed_const_u64"])
         if mode == "byte_256":
@@ -7135,15 +7150,11 @@ main() uses div io:
         return GeneratedCase(seed, "num_cmp_exact", f"nc_reject_sign_{mode}", code, "value", {"want": 0}, expect_accept=False)
 
     if variant == "nc_reject_str_int_and_buf_cmp":
-        mode = rng.choice(["str_eq_int", "int_ne_bytes", "buf_eq_str", "buf_eq_buf", "str_lt_str", "str_chain"])
+        mode = rng.choice(["str_eq_int", "int_ne_bytes", "str_lt_str", "str_chain"])
         if mode == "str_eq_int":
             code = 'main() uses io:\n s = "a"\n print_u(if s == 1: 1 else: 0)\n'
         elif mode == "int_ne_bytes":
             code = "main() uses io:\n a byte[1] = [65]\n b bytes = a\n print_u(if 0 != b: 1 else: 0)\n"
-        elif mode == "buf_eq_str":
-            code = 'import std/str\nmain() uses alloc io:\n use b = str.repeat("a", 2)\n print_u(if b == "aa": 1 else: 0)\n'
-        elif mode == "buf_eq_buf":
-            code = 'import std/str\nmain() uses alloc io:\n use a = str.repeat("a", 2)\n use b = str.repeat("a", 2)\n print_u(if a == b: 1 else: 0)\n'
         elif mode == "str_lt_str":
             code = 'main() uses io:\n s = "a"\n print_u(if s < "z": 1 else: 0)\n'
         else:

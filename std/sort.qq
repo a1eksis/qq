@@ -33,11 +33,11 @@ lower_bound_u64(a const *uint,n,key uint) uint uses mem:
 /// Return the first index with a value greater than key in sorted input, or n.
 upper_bound_u64(a const *uint,n,key uint) uint uses mem: if key==0xffff_ffff_ffff_ffff: n else: lower_bound_u64(a,n,key+1)
 
-/// Sorts `n` signed 64-bit integers in place using signed networks up to 8 elements and an MSB flip for larger unsorted inputs.
+/// Sorts `n` signed 64-bit integers in ascending order in place.
 sort_i64(a *int,n uint) uses mem:
  if n<=8 { sort_radix.sort_le8(a,0,n); return }
  if n>32&&sort_radix.sort_run(a,n): return
- u=a as *uint; sort_radix.flip_sign(u,n); sort_radix.sort_u64_unsorted(u,n); sort_radix.flip_sign(u,n)
+ sort_radix.sort_u64_unsorted(a as *uint,n,true)
 
 /// Safe slice wrapper over `sort_u64` (no `uses mem`).
 slice_u64(s []uint): if s.len>1: trust { sort_u64(s.ptr,s.len) }
@@ -166,7 +166,7 @@ test "sort u64 adversarial sizes and patterns":
  one uint[1] = [5]; sort_u64(one.ptr,1); assert(one[0]==5&&is_sorted_u64(one.ptr,1))
  two uint[2] = [9,2]; sort_u64(two.ptr,2); assert(two[0]==2&&two[1]==9)
  three uint[3] = [3,1,2]; sort_u64(three.ptr,3); assert(three[0]==1&&three[1]==2&&three[2]==3)
- lens uint[17] = [4,5,6,7,8,15,16,17,31,32,33,63,64,65,192,193,600]
+ lens uint[17] = [4,5,6,7,8,15,16,17,31,32,33,63,64,65,96,97,600]
  big uint[600]; x=123456789
  for n in lens:
   sum_in=0
@@ -176,12 +176,17 @@ test "sort u64 adversarial sizes and patterns":
  for i..192: big[i]=if i==17: 3 elif i==183: 9 else: 7
  slice_u64(big[..192])
  assert(is_sorted_u64(big.ptr,192)&&big[0]==3&&big[1]==7&&big[190]==7&&big[191]==9)
- a uint[2100]
+ // Only the tail is constant. The scan and the lower partition initially coincide.
+ for i..193: big[i]=if i<2: 1-i elif i<185: 2 else: 9
+ slice_u64(big[..193])
+ for i..193: assert(big[i]==(if i<2: i elif i<185: 2 else: 9))
+ a uint[4097]
  for i..1000: a[i]=77
  sort_u64(a.ptr,1000); assert(is_sorted_u64(a.ptr,1000)&&a[0]==77&&a[999]==77)
  for i..1000: a[i]=1000-i
  sort_u64(a.ptr,1000); assert(is_sorted_u64(a.ptr,1000)&&a[0]==1&&a[999]==1000)
- sort_u64(a.ptr,1000); assert(is_sorted_u64(a.ptr,1000)&&a[0]==1&&a[999]==1000)
+ for i..1000: a[i]=(i+333)%1000
+ sort_u64(a.ptr,1000); for i..1000: assert(a[i]==i)
  for i..500: a[i]=i
  for i in 500..1000: a[i]=999-i
  sort_u64(a.ptr,1000); assert(is_sorted_u64(a.ptr,1000)&&a[0]==0&&a[999]==499)
@@ -190,9 +195,23 @@ test "sort u64 adversarial sizes and patterns":
  for i..2049 { a[i]=if i<1500: 0x1000_0000|(i%13) else: ((2049-i)*7777)&0xffff_ffff }
  sort_u64(a.ptr,2049); assert(is_sorted_u64(a.ptr,2049))
  for lane..8:
-  sh=lane*8
-  for i..300 { a[i]=0x5555_5555_5555_5555^((((i*173+29)&255))<<sh) }
-  sort_u64(a.ptr,300); assert(is_sorted_u64(a.ptr,300))
+  sh=lane*8; fixed=0x5555_5555_5555_5555&~(255<<sh)
+  for i..512: a[i]=fixed|(((i*173+29)&255)<<sh)
+  sort_u64(a.ptr,512)
+  for i..512: assert(a[i]==(fixed|((i>>1)<<sh)))
+ // Cross zero twice to check signed order and full sign extension.
+ for i..512: a[i]=(i&255)-128
+ sort_i64(a.ptr as *int,512)
+ for i..512: assert(a[i]==(i>>1)-128)
+ // The sparse gather pads with a low bit that is set in every key.
+ sparse uint[4]=[(1<<63)|1,(1<<63)|257,1,257]
+ for i..512: a[i]=sparse[i&3]
+ sort_i64(a.ptr as *int,512)
+ for i..512: assert(a[i]==sparse[i>>7])
+ // One more key than fits in scratch. The signed split must keep every key.
+ for i..4097: a[i]=(i*256%4097)-2048
+ sort_i64(a.ptr as *int,4097)
+ for i..4097: assert(a[i]==i-2048)
  mx=0xffff_ffff_ffff_ffff
  ext uint[6] = [mx,0,1,mx-1,0,mx]
  slice_u64(ext[..]); assert(ext[0]==0&&ext[1]==0&&ext[2]==1&&ext[3]==mx-1&&ext[4]==mx&&ext[5]==mx)

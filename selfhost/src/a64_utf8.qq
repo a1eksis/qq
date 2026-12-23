@@ -1,0 +1,108 @@
+/// Hosted AArch64 UTF-8 validation. Short non-ASCII views use the ordinary function.
+import a64_asm.*; import a64_gen.*; import tys.*
+
+// Intersect high and low nibbles of the predecessor with the current high nibble.
+// Bits 0,1 flag a missing or stray continuation. Bits 2..6 reject C0/C1,
+// E0 80..9F, ED A0..BF, F0/F5..FF 80..8F and F4..FF 90..BF, respectively.
+// Bit 7 pairs two continuations. The last row limits starters at end of input.
+const _TABLES byte[64] = [
+ 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x80,0x05,0x01,0x19,0x61,
+ 0xaf,0x87,0x83,0x83,0xc3,0xe3,0xe3,0xe3,0xe3,0xe3,0xe3,0xe3,0xe3,0xf3,0xe3,0xe3,
+ 0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0xae,0xce,0xd6,0xd6,0x01,0x01,0x01,0x01,
+ 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xef,0xdf,0xbf,
+]
+_OR=0x4ea01c00; _AND=0x4e201c00; _EOR=0x6e201c00
+_TBL=0x4e000000; _UMAX=0x6e206400; _USHR4=0x6f0c0400
+
+_movi(a *Asm,v,x uint): a.emit(0x4f00e400|((x&0xe0)<<11)|((x&31)<<5)|v)
+_max(a *Asm,v uint) { a.fp1(0x6e30a800,2,v); a.fmov_from(false,5,2) } // umaxv b, v.16b
+_max4(a *Asm):
+ a.rrr(_UMAX,2,1,25); a.rrr(_UMAX,3,26,27); a.rrr(_UMAX,2,2,3)
+
+// Keep the high nibble in v7 for the third lookup.
+_class(a *Asm,c,d uint):
+ a.fp1(_USHR4,7,c); a.rrr(_AND,6,c,20)
+ a.rrr(_TBL,5,16,7); a.rrr(_TBL,6,17,6); a.rrr(_AND,d,5,6)
+
+// p,c are adjacent vectors. Carry their classes across the same boundary.
+_check(a *Asm,p,c,prev,next uint):
+ a.rrr(0x6e007000,3,p,c); a.rrr(0x6e006800,4,p,c) // ext by 14,13
+ _class(a,c,next); a.rrr(_TBL,7,18,7)
+ a.rrr(0x6e007800,2,prev,next); a.rrr(_AND,5,2,7)
+ // Only third and fourth bytes of a scalar need two consecutive continuations.
+ a.cmhs_16b(3,3,21); a.cmhs_16b(4,4,22)
+ a.rrr(_OR,3,3,4); a.rrr(_AND,3,3,23)
+ a.rrr(_EOR,3,3,5); a.rrr(_OR,24,24,3)
+
+// x1 advances to x3. v0 and v28 hold the preceding vector and its classes.
+_tail(a *Asm):
+ a.sub_imm(4,3,16); a.cmp(1,4); final=a.reserve()
+ loop=a.pos()
+ a.emit(0x3cc10421); _check(a,0,1,28,29) // ldr q1,[x1],#16
+ a.rrr(_OR,0,1,1); a.rrr(_OR,28,29,29); a.cmp(1,4)
+ a.b_cc(CC_LS,(loop as int)-(a.pos() as int))
+ a.patch_cc_here(final,CC_HI)
+ a.cmp(1,3); exact=a.reserve()
+ // Recheck the final partial vector with its actual predecessors.
+ a.ldp_q_off(0,1,3,-32); _class(a,0,28); _check(a,0,1,28,29); a.rrr(_OR,0,1,1)
+ a.patch_cc_here(exact,CC_EQ)
+ a.rrr(0x6e203400,1,0,19); a.rrr(_OR,1,1,24) // cmhi flags truncation
+ _max(a,1); a.cmp_imm(5,0); a.cset(0,CC_EQ); a.ret()
+
+pkg prefix(g *AGen,fid uint):
+ sm=g.sm; f=sm.fns[fid]
+ if bk_util.str_fn(sm,fid,1)!="is_utf8"||f.inf_eff!=0||f.decl_eff!=0||f.calls_extern||f.cap_n!=0: return
+ if f.ret!=T_BOOL||sm.fparams[f.par_s].ty!=T_STR: return
+ ro=intern_ro(g,_TABLES[..] as str); a=&g.a
+ a.ldp_off(1,2,0,0); a.add(3,1,2)
+ // Check overlapping endpoints for ASCII, preserving x0 for the scalar fallback.
+ a.cmp_imm(2,8); eight=a.reserve()
+ a.cmp_imm(2,4); four=a.reserve()
+ empty=a.reserve()
+ a.ldr_uoff(5,1,1,0); a.ldur_w(6,3,1,-1); a.lsr_imm(7,2,1); a.ldr_reg_u(7,1,7,1)
+ a.orr(5,5,6); a.orr(5,5,7); tiny=a.reserve()
+ a.patch_cbz_here(empty,2); a.movz(0,1,0); a.ret()
+ a.patch_cc_here(four,CC_HS)
+ a.ldr_uoff(5,1,4,0); a.ldur_w(6,3,4,-4); combine=a.reserve()
+ a.patch_cc_here(eight,CC_HS); a.cmp_imm(2,16); sixteen=a.reserve()
+ a.ldr_uoff(5,1,8,0); a.ldur_w(6,3,8,-8)
+ a.patch_b_here(combine); a.orr(5,5,6)
+ a.log_imm(0xf2000000,31,5,encode_logical_imm(0x8080808080808080)); high=a.reserve()
+ a.movz(0,1,0); a.ret()
+ a.patch_cc_here(sixteen,CC_HS); a.cmp_imm(2,32); vectors=a.reserve()
+ a.ldur_q(0,1,0); a.ldur_q(1,3,-16); a.rrr(_UMAX,1,0,1); _max(a,1)
+ a.cmp_imm(5,0xf4); bad16=a.reserve(); small=a.reserve()
+ a.movz(0,1,0); a.ret()
+ a.patch_cc_here(vectors,CC_HS)
+ // At 32..63 bytes two pairs cover the entire view.
+ a.cmp_imm(2,64); large=a.reserve()
+ a.ldp_q_off(1,25,1,0); a.ldp_q_off(26,27,3,-32); _max4(a); _max(a,2)
+ medium=a.reserve(); a.movz(0,1,0); a.ret()
+ a.patch_tbnz_here(medium,5,7); a.cmp_imm(5,0xf4); bad32=a.reserve()
+ a.patch_cc_here(large,CC_HS)
+
+ a64_rt.emit_ro_addr(a,4,ro)
+ a.ldp_q_off(16,17,4,0); a.ldp_q_off(18,19,4,32)
+ _movi(a,20,15); _movi(a,21,0xe0); _movi(a,22,0xf0); _movi(a,23,0x80)
+ a.movi_16b_0(0); _movi(a,28,2); a.movi_16b_0(24) // ASCII predecessor, class, accumulated errors
+ a.cmp_imm(2,64); short=a.reserve()
+ a.sub_imm(4,3,64); chunk=a.pos()
+ a.ldp_q_off(26,27,1,32); a.ldp_q_post(1,25,1,64); _max4(a)
+ // A trailing starter in the previous vector still requires validation.
+ a.rrr(_UMAX,2,2,0); _max(a,2); check=a.reserve()
+ a.rrr(_OR,0,27,27); a.cmp(1,4); a.b_cc(CC_LS,(chunk as int)-(a.pos() as int))
+ // Only overlap a known ASCII block, whose predecessor class is unchanged.
+ a.cmp(1,3); done=a.reserve()
+ a.mov_reg(1,4); a.b((chunk as int)-(a.pos() as int))
+ a.patch_cc_here(done,CC_EQ); a.movz(0,1,0); a.ret()
+
+ a.patch_tbnz_here(check,5,7); a.cmp_imm(5,0xf4); bad64=a.reserve()
+ _check(a,0,1,28,29); _check(a,1,25,29,28)
+ _check(a,25,26,28,29); _check(a,26,27,29,28)
+ _max(a,24); invalid=a.reserve()
+ a.rrr(_OR,0,27,27); a.cmp(1,4); a.b_cc(CC_LS,(chunk as int)-(a.pos() as int))
+ a.patch_cc_here(short,CC_LO)
+ _tail(a)
+ a.patch_cc_here(bad16,CC_HI); a.patch_cc_here(bad32,CC_HI); a.patch_cc_here(bad64,CC_HI)
+ a.patch_cbnz_here(invalid,5); a.movz(0,0,0); a.ret()
+ a.patch_tbnz_here(tiny,5,7); a.patch_cc_here(high,CC_NE); a.patch_tbnz_here(small,5,7)

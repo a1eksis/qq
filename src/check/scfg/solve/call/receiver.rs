@@ -1,6 +1,28 @@
 //! Separate receiver backing lifetimes from field mutation epochs.
 use super::*;
 
+// Incoming pointer roots have no self-dependency to follow in effect().
+pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, arena: bool) {
+    let Some(expression) = receiver(c, op) else { return };
+    let Ty::Ptr { inner, .. } = *c.types.get(c.ty_of(expression)) else { return };
+    let Ty::Struct(sid) = *c.types.get(inner) else { return };
+    if !direct_call_id(c, op.origin_expr).is_some_and(|fid| c.fns[fid as usize].recv == Some(sid)) { return; }
+    let key = expr_key(c, cfg, expression, 0);
+    let except = if key == u64::MAX { place_key(cfg, op.place) } else { key };
+    for key in receiver_keys(c, cfg, st, op) {
+        if root_kind(key) != SC_ROOT_PARAM { continue; }
+        let root = root_only(key);
+        let exact = key != root && st.deps.iter().any(|d| d.place == key);
+        // Existing selectors describe the current pointer after a replacement.
+        if st.deps.iter().any(|d| d.physical() && (d.place == key || (!exact && d.place == root))) { continue; }
+        // Exact field keys preserve ancestor address loans. Wider loans overlap these fields.
+        for i in 0..c.types.structs[sid.0 as usize].fields.len().min(31) {
+            let field = compose_field(key, i as u64);
+            if field & (1 << 52) == 0 { st.inval_except(field, except, op.span, arena); }
+        }
+    }
+}
+
 pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, summary: super::super::super::summary::FnSummary, op: ScfgOp, dst: u64) -> bool {
     if summary.ret_self_fmask == 0 || summary.ret_self_fmask & (1 << 63) != 0 { return false; }
     let Some(expression) = receiver(c, op) else { return false; };
@@ -120,3 +142,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "receiver/incoming_tests.rs"]
+mod incoming_tests;

@@ -247,6 +247,13 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let arg_place = |i: usize| cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
     let view_arg = |arg: super::super::args::ActualArg| is_view_expr(c, arg.expr.0)
         || super::super::args::parameter_ty(c, op.origin_expr, arg.param).is_some_and(|ty| is_view_ty(c, ty));
+    let inc_ar = call_is_arena_reset(c, op);
+    let mut_recv = op.place != SC_NO && (cs.mut_p | cs.close_p) & 1 != 0;
+    if mut_recv && cs.close_p & 1 == 0 && cs.mut_self_fmask & (1 << 63) != 0
+        && (inc_ar || !(cs.is_arena || recv.is_some_and(|id| arena_ty(c, c.ty_of(id))))) {
+        // Invalidate existing loans before installing the call's fresh result.
+        receiver::mutate_incoming_fields(c, cfg, st, op, inc_ar);
+    }
     if dk != u64::MAX {
         st.clear_moved_closed(dk);
         st.clear_deps(dk);
@@ -292,8 +299,6 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             }
         }
     }
-    let inc_ar = call_is_arena_reset(c, op);
-    let mut_recv = op.place != SC_NO && (cs.mut_p | cs.close_p) & 1 != 0;
     if mut_recv {
         let is_arena = !inc_ar && cs.close_p & 1 == 0 && (cs.is_arena || recv.is_some_and(|id| arena_ty(c, c.ty_of(id))));
         if !is_arena {

@@ -4,6 +4,38 @@ const _UMAX=0xffff_ffff_ffff_ffff
 /// Round `x` up to the power-of-two alignment `a`. Unsigned overflow wraps.
 align(x,a): align_up(x,a)
 
+// The period of w (1, 2, 4 or 8 bytes) divides nb, so overlapping tail stores stay in phase.
+pkg fill_pattern64(dst *byte,nb,w uint) uses mem:
+ if nb>=32:
+  if w==0&&nb>=64 { memzero(dst,nb); return }
+  ww uint[4]=[w,w,w,w]; i=0
+  while nb-i>=64 { memcpy(dst+i,ww.ptr,32); memcpy(dst+i+32,ww.ptr,32); i+=64 }
+  if nb-i>32: memcpy(dst+i,ww.ptr,32)
+  memcpy(dst+(nb-32),ww.ptr,32); return
+ if nb>=16 { ww uint[2]=[w,w]; memcpy(dst,ww.ptr,16); memcpy(dst+(nb-16),ww.ptr,16); return }
+ if nb>=8 { memcpy(dst,&w,8); memcpy(dst+(nb-8),&w,8); return }
+ if nb>=4 { memcpy(dst,&w,4); memcpy(dst+(nb-4),&w,4); return }
+ if nb>=2 { memcpy(dst,&w,2); memcpy(dst+(nb-2),&w,2); return }
+ if nb>0: dst[0]=w as byte
+
+// dst is disjoint from s and has room for nb bytes, a positive multiple of s.len.
+pkg repeat_into(dst *byte,s str,nb uint) uses mem:
+ width=s.len
+ if width==nb { memcpy(dst,s.ptr,nb); return }
+ if width==2 { w half=0; memcpy(&w as *byte,s.ptr,2); fill_pattern64(dst,nb,(w as uint)*0x0001_0001_0001_0001); return }
+ if width==4 { w word=0; memcpy(&w as *byte,s.ptr,4); fill_pattern64(dst,nb,(w as uint)*0x1_0000_0001); return }
+ if width==8 { w uint=0; memcpy(&w as *byte,s.ptr,8); fill_pattern64(dst,nb,w); return }
+ if width==16:
+  pat uint[4]; memcpy(pat.ptr,s.ptr,16); memcpy(pat.ptr+16,s.ptr,16); i=0
+  while nb-i>=32 { memcpy(dst+i,pat.ptr,32); i+=32 }
+  if i<nb: memcpy(dst+i,pat.ptr,16)
+  return
+ // Each copy reads only the initialized prefix.
+ memcpy(dst,s.ptr,width)
+ i=width; half=nb>>1
+ while i<=half { memcpy(dst+i,dst,i); i+=i }
+ if i<nb: memcpy(dst+i,dst,nb-i)
+
 /// Copy n numeric or boolean elements within a slice. Both ranges must fit and may overlap.
 copy_within<T>(a []T,dst,src,n uint):
  if !(T.is_int || T.is_float || T.kind=="bool"): comptime_error("mem.copy_within requires an integer, float, or bool element type")

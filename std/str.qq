@@ -1,6 +1,6 @@
 /// String inspection, RFC 3629 UTF-8 validation, overflow-checked parsing, hashing and a growable `Buf`.
 
-import std/vec; import std/str_float; import std/str_hex; import std/str_int; import std/str_scan
+import std/vec; import std/mem; import std/str_float; import std/str_hex; import std/str_int; import std/str_scan
 
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
 const _I64_MIN_MAG = 0x8000_0000_0000_0000
@@ -491,10 +491,8 @@ replace_all(s,from,to str) Buf uses alloc:
 repeat(s str,n uint) Buf uses alloc:
  if s.len==0||n==0: return buf_new()
  if n>_I64_MAX_U/s.len: vec.oom()
- total=s.len*n; out=buf_with_cap(total); out.push(s)
- // Disjoint prefix copies fit the reserved capacity.
- while out.len<total:
-  rem=total-out.len; take=if rem<out.len: rem else: out.len
-  trust { memcpy(out.ptr+out.len,out.ptr,take) }
-  out.len+=take
- out
+ total=s.len*n; p=trust { alloc(total) }
+ trust:
+  if s.len==1: mem.fill_pattern64(p,total,_splat(s[0]))
+  else: mem.repeat_into(p,s,total)
+ Buf{ptr=p len=total cap=total}

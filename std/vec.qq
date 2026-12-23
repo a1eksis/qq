@@ -1,5 +1,6 @@
 /// Generic dynamic array `Vec<T>` with overflow-checked growth.
 
+import std/mem
 import std/sort
 import std/iter
 
@@ -44,19 +45,9 @@ Vec<T>._zero_from(start,n uint) uses alloc:
 Vec<T>.reset_zeros(n uint) uses alloc: _zero_from(0,n)
 /// Extends to at least n elements with zeros. Preserves the prefix. Integers, floats and bool only.
 Vec<T>.grow_zeros(n uint) uses alloc: _zero_from(len,n)
-_fill_w(dst *byte,nb,w uint) uses mem:
- if w==0&&nb>=32 { memzero(dst,nb); return }
- ww uint[4]=[w,w,w,w]; i=0
- while nb-i>=64 { memcpy(dst+i,ww.ptr,32); memcpy(dst+i+32,ww.ptr,32); i+=64 }
- if nb-i>=32 { memcpy(dst+i,ww.ptr,32); i+=32 }
- if nb-i>=16 { memcpy(dst+i,ww.ptr,16); i+=16 }
- if nb-i>=8 { memcpy(dst+i,ww.ptr,8); i+=8 }
- if nb-i>=4 { memcpy(dst+i,ww.ptr,4); i+=4 }
- while i<nb { dst[i]=w as byte; i++ }
-
 // Framebuffer spans may be unaligned. Leave incomplete pixels untouched.
 pkg fill_u32_le(dst bytes,v word):
- if dst.len>=4: trust { _fill_w(dst.ptr,dst.len-dst.len%4,(v as uint)*0x1_0000_0001) }
+ if dst.len>=4: trust { mem.fill_pattern64(dst.ptr,dst.len-dst.len%4,(v as uint)*0x1_0000_0001) }
 
 /// Return n shallow copies of a non-owning value with capacity n. Views share their backing storage.
 filled<T>(n uint,val T) Vec<T> uses alloc:
@@ -73,13 +64,13 @@ Vec<T>.grow_fill(n uint,val T) uses alloc:
    cnt=n-len
    if T.size==1&&cnt>=8:
     b byte=0; memcpy(&b,&val as const *byte,1)
-    _fill_w((ptr+len) as *byte,cnt,(b as uint)*0x0101_0101_0101_0101)
+    mem.fill_pattern64((ptr+len) as *byte,cnt,(b as uint)*0x0101_0101_0101_0101)
    elif T.size==4&&cnt>=4:
     v word=0; memcpy(&v as *byte,&val as const *byte,4)
-    _fill_w((ptr+len*4) as *byte,cnt*4,(v as uint)|((v as uint)<<32))
+    mem.fill_pattern64((ptr+len*4) as *byte,cnt*4,(v as uint)|((v as uint)<<32))
    elif T.size==8&&cnt>=4:
     w uint=0; memcpy(&w as *byte,&val as const *byte,8)
-    _fill_w((ptr+len*8) as *byte,cnt*8,w)
+    mem.fill_pattern64((ptr+len*8) as *byte,cnt*8,w)
    else:
     for i in len..n: ptr[i]=val
  len=n

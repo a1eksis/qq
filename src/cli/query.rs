@@ -64,8 +64,8 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
     let (ok, sm, diags, dead_out, shadow_report) = loop {
-        let (mut ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
-            Ok((s, c, d)) => (true, s, Some(c), d),
+        let (mut ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl, safety_shadow) {
+            Ok((s, c, d)) => (!d.has_errors(), s, Some(c), d),
             Err((s, d)) => (false, s, None, d),
         };
         if fix && passes < 8 && !aborted {
@@ -81,7 +81,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             continue;
         }
         let mut shadow_report = None;
-        if ok && safety_shadow && let Some(c) = checked.as_ref() {
+        if safety_shadow && let Some(c) = checked.as_ref() {
             let report = crate::check::scfg::smoke::run(c, &sm);
             if report.ok {
                 eprintln!("Safety CFG shadow passed");
@@ -174,7 +174,7 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
             return 2;
         }
     };
-    match load_and_check_timed(&files, CheckOpts::default(), None, &[], json) {
+    match load_and_check_timed(&files, CheckOpts::default(), None, &[], json, false) {
         Ok((sm, checked, _)) => {
             if no_deps {
                 let wants: std::collections::HashSet<_> = files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();

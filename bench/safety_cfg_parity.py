@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Compare Safety CFG structure and three-location diagnostics across both compilers."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORT_KEYS = {
+    "ok", "replay_ok", "digest", "groups", "fns_total", "fns_lowered", "fns_failed",
+    "fns_solved", "fns_converged", "fns_widened", "blocks", "ops", "iterations",
+    "elapsed_ms", "findings_count", "findings",
+}
+FINDING_KEYS = {"code", "fn_id", "primary", "origin", "invalidation", "msg"}
+CASES = {
+    "declaration_only": ('''struct Item: n uint
+''', True, ()),
+    "named_swap_alias": ('''swap(a,b *int):
+ t=*a
+ *a=*b
+ *b=t
+f():
+ x int=1
+ swap(&x,&x)
+''', False, ("E132",)),
+    "named_swap_distinct": ('''swap(a,b *int):
+ t=*a
+ *a=*b
+ *b=t
+f():
+ x int=1
+ y int=2
+ swap(&x,&y)
+''', True, ()),
+    "match_payload_shadow": ('''import std/str
+enum E: A(str.Buf), N
+f(e E) byte uses alloc mem:
+ use x=str.repeat("a",1)
+ match e { .A(x): x.close(), .N: {} }
+ x.as_str()[0]
+''', True, ()),
+    "parameter_shadow_alias": ('''touch(a,b *uint) uses mem:
+ *a+=1
+ *b+=1
+shadow(p *uint) uses mem:
+ q=&p
+ if true:
+  value uint=0
+  p *uint=&value
+  touch(p,*q)
+main() uses mem:
+ value uint=0
+ shadow(&value)
+''', True, ()),
+    "tuple_parameter_invalidation": ('''f(x uint) uint:
+ p=&x
+ x,n=(2,3)
+ *p
+''', False, ("E130",)),
+    "tuple_parameter_escape": ('''import std/str
+f(x str) str uses alloc mem:
+ b=str.repeat("a",1)
+ x,n=(b.as_str(),0)
+ x
+''', False, ("E122",)),
+    "formatting_call_operands": ('''consume(x str) uint: x.len
+f() uint uses alloc:
+ a=consume(f"first {1}")
+ consume(f"next {2}")+a
+''', True, ()),
+    "formatting_temporary_roots": ('''import std/web
+label(h uint) uses io alloc:
+ e=web.by_id("v")
+ web.set_text(e,f"{h}%")
+ web.set_attr(e,f"data-{h}",f"{h}")
+ web.set_style(e,"height",f"{h}px")
+ web.fill_text(web.canvas_ctx(e,64,64),f"{h}",0.0,0.0,0)
+''', True, ()),
+    "fresh_loop_captures": ('''gate(keep Fn() bool) bool: keep()
+f() uint:
+ n=0
+ j=1
+ for i in [0,1,2] if gate(|| i>0 && j>0): n+=i
+ n
+''', True, ()),
+    "invalidated_capture": ('''import std/str
+gate(keep Fn() uint,n uint) uint: keep()
+f() uint uses alloc mem:
+ b=str.buf_from("a")
+ gate(|| b.len, trust { b.close(); 0 })
+''', False, ("E130",)),
+    "escaping_capture": ('''f() Fn() uint:
+ x=1
+ || x
+''', False, ("E122",)),
+    "deferred_shadow_bindings": ('''struct Item: n uint
+Item.close(): n=0
+f():
+ a=Item{1}
+ b=Item{2}
+ p=&a
+ defer p.close()
+ p *Item=&b
+ defer p.close()
+''', True, ()),
+    "tuple_component_swap": ('''import std/vec
+main() uses alloc panic:
+ a=vec.new<uint>(); a.push(1)
+ b=vec.new<uint>(); b.push(2)
+ x,n=(&a[0],a.len)
+ p,q=(&a[0],&b[0])
+ assert(*x==*p)
+ p,q=(q,p)
+ assert(*q==1)
+ a.push(3)
+ assert(n==1 && *p==2)
+''', True, ()),
+    "bound_tuple_components": ('''import std/vec
+f() uint uses alloc:
+ a=vec.new<uint>(); a.push(1)
+ b=vec.new<uint>(); b.push(2)
+ pair=(&a[0],a.len)
+ p,n=pair
+ x,y=(a.as_slice(),b.as_slice())
+ a.push(3)
+ n+y[0]
+''', True, ()),
+    "tuple_component_invalidation": ('''import std/vec
+f() uint uses alloc:
+ a=vec.new<uint>(); a.push(1)
+ p,n=(&a[0],a.len)
+ a.push(3)
+ *p+n
+''', False, ("E130",)),
+}
+MALFORMED_INPUTS = {
+    "duplicate_named_defaults": '''f(a uint=1,b uint=2,c uint=3) uint: a+b+c
+g() uint: f(a=1,a=2)
+''',
+}
+
+
+def validate(report):
+    assert set(report) == REPORT_KEYS, ("report keys", sorted(report))
+    assert report["ok"] and report["replay_ok"], report
+    assert report["fns_failed"] == 0, report
+    assert report["fns_total"] == report["fns_lowered"] == report["fns_solved"], report
+    assert report["fns_solved"] == report["fns_converged"] + report["fns_widened"], report
+    assert report["findings_count"] == len(report["findings"]), report
+    for group in report["groups"]:
+        assert set(group) == {"name", "digest", "ops"}, group
+    for finding in report["findings"]:
+        assert set(finding) == FINDING_KEYS, finding
+        for key in ("primary", "origin", "invalidation"):
+            span = finding[key]
+            assert set(span) == {"file", "line", "col"}, span
+            assert isinstance(span["file"], str), span
+            assert isinstance(span["line"], int) and isinstance(span["col"], int), span
+            assert not span["file"].startswith(str(ROOT) + os.sep), span
+
+
+def diagnostics(report):
+    return Counter(json.dumps(row, sort_keys=True) for row in report["findings"])
+
+
+def compare(stage0, selfhost):
+    for report in (stage0, selfhost):
+        validate(report)
+    for key in sorted(REPORT_KEYS - {"elapsed_ms", "findings"}):
+        assert stage0[key] == selfhost[key], (key, stage0[key], selfhost[key])
+    left, right = diagnostics(stage0), diagnostics(selfhost)
+    assert left == right, {
+        "stage0_only": list((left - right).elements()),
+        "selfhost_only": list((right - left).elements()),
+    }
+
+
+def run(binary, entry, expected_ok=True):
+    started = time.perf_counter_ns()
+    proc = subprocess.run([str(binary), "check", "--safety-cfg-shadow", "--json", entry],
+                          cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+                          capture_output=True, text=True, timeout=120)
+    wall_ms = (time.perf_counter_ns() - started) / 1_000_000
+    assert proc.returncode == int(not expected_ok), (str(binary), proc.returncode, proc.stdout, proc.stderr)
+    data = json.loads(proc.stdout)
+    assert data["ok"] == expected_ok and "safety_cfg_shadow" in data, data
+    if not expected_ok:
+        plain = subprocess.run([str(binary), "check", "--json", entry], cwd=ROOT,
+                               env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+                               capture_output=True, text=True, timeout=120)
+        without_shadow = {key: value for key, value in data.items() if key != "safety_cfg_shadow"}
+        assert plain.returncode == proc.returncode and json.loads(plain.stdout) == without_shadow, (
+            str(binary), "legacy diagnostic or exit status changed", plain.stdout, data)
+    report = data["safety_cfg_shadow"]
+    validate(report)
+    return report, wall_ms
+
+
+def check_cases(binaries):
+    (ROOT / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="scfg_parity_", dir=ROOT / "target") as folder:
+        # The module name includes the first function in the span and branch digest.
+        path = Path(folder) / "lsp.qq"
+        entry = str(path.relative_to(ROOT))
+        for name, (source, expected_ok, codes) in CASES.items():
+            path.write_text(source)
+            reports = [run(binary, entry, expected_ok)[0] for binary in binaries]
+            try:
+                compare(*reports)
+            except AssertionError as error:
+                raise AssertionError(name, *error.args) from error
+            actual = Counter(row["code"] for row in reports[0]["findings"])
+            assert actual == Counter(codes), (name, actual, codes)
+        for name, source in MALFORMED_INPUTS.items():
+            path.write_text(source)
+            # Recovery from a malformed call must preserve legacy errors and defined shadow output.
+            reports = [run(binary, entry, False)[0] for binary in binaries]
+            assert diagnostics(reports[0]) == diagnostics(reports[1]), name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--selfhost", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--entry", default="selfhost/src/main.qq")
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--warmups", type=int, default=0)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    if args.warmups < 0:
+        parser.error("--warmups must be nonnegative")
+    binaries = [args.stage0.resolve(), args.selfhost.resolve()]
+    check_cases(binaries)
+    samples = [[], []]
+    reference = None
+    for turn in range(args.warmups + args.rounds):
+        pair = [None, None]
+        for index in (range(2) if turn % 2 == 0 else reversed(range(2))):
+            report, elapsed = run(binaries[index], args.entry)
+            pair[index] = report
+            if turn >= args.warmups:
+                samples[index].append({"wall_ms": elapsed, "shadow_ms": report["elapsed_ms"]})
+        compare(*pair)
+        if reference is not None:
+            compare(reference, pair[0])
+        reference = pair[0]
+    output = {"ok": True, "entry": args.entry, "cases": list(CASES),
+              "rejected_inputs": list(MALFORMED_INPUTS), "warmups": args.warmups,
+              **{key: reference[key] for key in ("fns_solved", "ops", "blocks", "iterations",
+                                                 "fns_widened", "findings_count")}}
+    for name, binary, rows in zip(("stage0", "selfhost"), binaries, samples):
+        output[name] = {"binary": str(binary), "samples": rows,
+                        **{key + "_median": statistics.median(row[key] for row in rows)
+                           for key in ("wall_ms", "shadow_ms")}}
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()

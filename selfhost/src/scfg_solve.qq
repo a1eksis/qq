@@ -39,6 +39,13 @@ _is_slice_or_str_expr(sm *Sema, eid uint) bool:
  eid!=NO && eid<sm.einfo.len && sm.einfo[eid].ty!=NO && sm.einfo[eid].ty<sm.tys.len && (sm.tys[sm.einfo[eid].ty].kind in K_STR,K_BYTES,K_SLICE)
 _is_owning_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_owning_ty(sm, sm.einfo[eid].ty)
 _is_view_expr(sm *Sema, eid uint) bool: eid!=NO && eid<sm.einfo.len && _is_view_ty(sm, sm.einfo[eid].ty)
+_unpack_scalar(sm *Sema, op ScfgOp) bool:
+ if op.origin_expr>=sm.einfo.len: return false
+ ty=sm.einfo[op.origin_expr].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[ty].a]
+ if op.aux>=si.f_n: return false
+ ft=sm.sfields[si.f_s+op.aux].ty; !_is_view_ty(sm,ft) && !_is_owning_ty(sm,ft)
 
 _transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if !emit || op.src==NO || op.src>=cfg.places.len || st.trust_depth>0: return
@@ -177,7 +184,7 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op Sc
    dst_own=p_dst.projection_n>0 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_FIELD
    check_self_borrow(sm, cfg, st, dk, sk, dst_own, op.span, emit, out)
    if dk!=NO:
-    is_sc_mv=op.subkind==1 && op.aux<sm.ctx.exprs.len && op.aux<sm.einfo.len && !_is_view_expr(sm, op.aux) && !_is_owning_expr(sm, op.aux)
+    is_sc_mv=op.subkind==1 && _unpack_scalar(sm,op)
     if key_root_kind(drk)!=SC_ROOT_TEMP:
      st.clear_moved_closed(dk)
      if dk==drk || (p_dst.projection_n==1 && cfg.projections[p_dst.projection_s].kind==SC_PROJ_DEREF): st.clear_moved_closed(drk)
@@ -221,6 +228,8 @@ _transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op Sc
      if cfg.projections[cfg.places[op.place].projection_s].kind==SC_PROJ_DEREF: is_view_base=true
     if is_view_base: st.reborrow_or_anchor(dk, trk, tk, op.span, op.flags)
     elif op.subkind==3 || (op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_LAMBDA):
+     if op.subkind==3:
+      for di..st.deps.len { if st.deps[di].place==dk && st.deps[di].target==tk: st.deps[di].gen=0 }
      _=st.add_dep(dk, tk, 0, op.span, op.flags)
     else { st.clear_deps_of(dk); _=st.add_dep(dk, tk, 0, op.span, op.flags) }
     if key_root_kind(drk)==SC_ROOT_TEMP && dk!=drk: _=st.add_dep(drk, tk, 0, op.span, op.flags)

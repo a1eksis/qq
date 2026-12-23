@@ -23,7 +23,10 @@ pub(crate) fn solve_cfg(c: &Checked, cfg: &Scfg, sum: &Summary, facts: &Facts) -
         }
     }
     res.converged = head == queue.len(); res.widened = !res.converged;
-    for (b, state) in states.iter().enumerate().filter(|(_, s)| s.reached) { let mut st = state.clone(); for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], facts, true, &mut res.diags); } }
+    for (b, state) in states.iter().enumerate().filter(|(_, s)| s.reached) {
+        let mut st = state.clone();
+        for &i in &by_block[b] { transfer(c, cfg, &mut st, sum, cfg.ops[i], facts, true, &mut res.diags); }
+    }
     res
 }
 

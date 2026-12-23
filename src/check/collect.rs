@@ -167,6 +167,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         c.check_stack_limit(&arena);
     }
 
+    let thread_substs = c.fn_type_subst.into_iter().filter(|(f, _)| matches!(safety_util::std_short_name(&modules, c.fns[f.0 as usize].module), Some("par" | "sync"))).collect();
     Checked {
         types: c.types, fns: c.fns, fn_bodies: c.fn_bodies, globals: c.globals,
         globals_size: c.globals_size, externs: c.externs, consts: mod_maps_to_std(c.consts), const_strs: c.const_strs, const_arrays: c.const_arrays,
@@ -174,6 +175,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         mod_aliases: mod_maps_to_std(c.mod_aliases), expr_ty: ty_vec_to_std(c.expr_ty, ExprId),
         expr_err: fx_to_std(c.expr_err), expr_res: c.expr_res, call_arg_order: c.call_arg_order,
         drops: c.drops,
+        thread_substs,
         stmt_var_ty: c.stmt_var_ty, stmt_close: c.stmt_close, stmt_with_key: c.stmt_with_key, vtables: c.vtables,
         expr_iface_box: c.expr_iface_box, docs: c.docs,
         program: Program { arena, modules },

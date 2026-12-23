@@ -73,6 +73,7 @@ struct Mark { defers: usize, locals: usize, bindings: usize }
 struct LoopMark { brk: u32, cont: u32, mark: Mark }
 
 struct Local { place: u32, ty: TyId, stmt: StmtId, managed: bool }
+struct Defer<'a> { stmt: StmtId, body: &'a [StmtId], bindings: Vec<(&'a str, u32)> }
 
 struct Walker<'a> {
     c: &'a Checked,
@@ -83,7 +84,7 @@ struct Walker<'a> {
     block: u32,
     depth: u32,
     next_temp: u32,
-    defers: Vec<(StmtId, &'a [StmtId])>,
+    defers: Vec<Defer<'a>>,
     loops: Vec<LoopMark>,
     locals: Vec<Local>,
     bindings: Vec<(&'a str, u32)>,
@@ -144,6 +145,7 @@ impl<'a> Walker<'a> {
     }
     fn temp(&mut self) -> u32 {
         let id = self.next_temp;
+        if id > 0x00ff_ffff { self.cfg.failed = true; return SC_NO; }
         self.next_temp += 1;
         self.root(SC_ROOT_TEMP, id)
     }
@@ -178,7 +180,7 @@ impl<'a> Walker<'a> {
     }
     fn place(&mut self, id: ExprId) -> u32 {
         let res = self.c.expr_res.get(&id);
-        match self.expr(id) {
+        let place = match self.expr(id) {
             Expr::Ident(_) => match res {
                 Some(ExprRes::Global(g)) => self.root(SC_ROOT_GLOBAL, g.0),
                 Some(ExprRes::Local(name)) => self.local(name),
@@ -207,7 +209,14 @@ impl<'a> Walker<'a> {
                 self.project(p, SC_PROJ_INDEX, idx.0, id)
             }
             _ => self.root(SC_ROOT_TEMP, id.0),
-        }
+        };
+        self.cfg.expr_places.insert(id.0, place);
+        place
+    }
+    fn bind_temp(&mut self, id: ExprId, value: u32) -> u32 {
+        let place = self.place(id);
+        if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
+            && value != SC_NO { value } else { place }
     }
     fn source_place(&mut self, id: ExprId, value: u32) -> u32 {
         match self.expr(id) {
@@ -225,8 +234,9 @@ impl<'a> Walker<'a> {
             Ty::Slice { is_const: true, inner } => Some(*inner),
             _ => None,
         };
-        owner.is_some_and(|elem| self.c.vec_buf_elem(from).is_some_and(|(_, _, e)| e == elem))
-            || matches!(types.get(from), Ty::Array { len: 1.., .. }) && types.is_slice_like(to) && types.can_widen(from, target)
+        owner.is_some_and(|elem| self.c.vec_buf_elem(from).is_some_and(|(_, _, e)| e == elem)
+            || elem == types.u8_ && matches!(self.expr(source), Expr::FStr(_)))
+            || matches!(types.get(from), Ty::Array { .. }) && types.is_slice_like(to) && types.can_widen(from, target)
     }
     fn uninit(&self, ty: TyId) -> bool {
         matches!(*self.c.types.get(ty), Ty::Struct(s) if is_uninit_struct(&self.c.types, &self.c.program.modules, s))
@@ -243,7 +253,7 @@ impl<'a> Walker<'a> {
 
 fn is_send_call(name: &str) -> bool {
     matches!(name, "go" | "go_void" | "send" | "spawn" | "pool_spawn" | "pool_submit" | "for_each"
-        | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot")
+        | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot" | "chan")
 }
 
 impl Walker<'_> {
@@ -252,7 +262,7 @@ impl Walker<'_> {
         let Some(t) = ty else { return val };
         if self.view_target(id, t) {
             let dst = self.temp();
-            let p = self.place(id);
+            let p = self.bind_temp(id, val);
             self.expr_op(id, op(SC_BORROW).data(dst, val, p).aux(pi as u32).flag(true));
             return dst;
         }
@@ -269,16 +279,19 @@ impl Walker<'_> {
     }
 
     fn arguments(&mut self, id: ExprId, args: &[CallArg]) -> (u32, u32) {
-        let sig = match self.c.expr_res.get(&id) {
-            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => self.c.fns.get(f.0 as usize),
+        let sig = match summary::resolved_call(self.c, id.0) {
+            Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }
+                | ExprRes::PushFStr { push_fn: f, .. }) => self.c.fns.get(f.0 as usize),
             _ => None,
         };
         let order = self.c.call_arg_order.get(&id);
-        let n = sig.map_or(args.len(), |f| f.params.len().max(args.len()));
+        let supplied = |pi| order.map_or(pi < args.len(), |v| v.contains(&pi));
+        let defaults = sig.map_or(0, |f| (0..f.params.len()).filter(|&pi| !supplied(pi) && f.default_of(pi).is_some()).count());
+        let n = args.len() + defaults;
         let start = self.cfg.values.len();
         self.cfg.values.resize(start + n, SC_NO);
         for (i, a) in args.iter().enumerate() {
-            let pi = order.map_or(i, |v| v[i]);
+            let pi = order.and_then(|v| v.get(i)).copied().unwrap_or(i);
             let ty = sig.and_then(|f| f.params.get(pi)).map(|p| p.1);
             self.cfg.values[start + i] = self.argument(a.value, pi, ty);
         }
@@ -286,7 +299,7 @@ impl Walker<'_> {
         let mut count = args.len();
         if let Some(f) = sig && count < n {
             for (pi, param) in f.params.iter().enumerate() {
-                if order.map_or(pi < args.len(), |v| v.contains(&pi)) { continue; }
+                if supplied(pi) { continue; }
                 if let Some(e) = f.default_of(pi) {
                     self.cfg.values[start + count] = self.argument(e, pi, Some(param.1));
                     count += 1;
@@ -312,6 +325,9 @@ impl Walker<'_> {
             _ => ("", None),
         };
         let mut place = recv.map_or(SC_NO, |r| self.receiver(r));
+        if recv.is_none() && let Some(ExprRes::Fn(f)) = self.c.expr_res.get(&callee)
+            && self.c.fns.get(f.0 as usize).is_some_and(|f| f.recv.is_some() || f.recv_enum.is_some())
+        { place = self.root(SC_ROOT_PARAM, 0); }
         let cal = self.expr_value(callee);
         let (start, n) = self.arguments(id, args);
         let dst = self.temp();
@@ -328,11 +344,6 @@ impl Walker<'_> {
                 } else { cal };
                 op(SC_CLOSE).data(dst, p, p).aux(SC_NO)
             }
-            "swap" if args.len() >= 2 => {
-                let a = self.place(args[0].value);
-                let b = self.place(args[1].value);
-                op(SC_SWAP).data(dst, a, b)
-            }
             "write" | "take" | "take_live" | "drop_in_place" | "drop_live"
                 if recv.is_some_and(|r| self.uninit(self.c.ty_of(r))) => {
                 let sub = if name == "write" { SC_UNINIT_WRITE } else { SC_UNINIT_TAKE };
@@ -345,7 +356,15 @@ impl Walker<'_> {
             }
         };
         self.expr_op(id, call);
-        self.add_temp_drop(id, dst);
+        let diverges = match summary::resolved_call(self.c, id.0) {
+            Some(ExprRes::Builtin(super::Builtin::Trap | super::Builtin::Rt(crate::mir::RuntimeFn::Exit))) => true,
+            Some(ExprRes::Builtin(super::Builtin::Assert)) => args.len() == 1
+                && args[0].name.is_none() && matches!(self.expr(args[0].value), Expr::Bool(false)),
+            _ => false,
+        };
+        if diverges {
+            self.expr_op(id, op(SC_EXIT).sub(SC_RETURN).flag(true));
+        } else { self.add_temp_drop(id, dst); }
         dst
     }
 
@@ -354,7 +373,7 @@ impl Walker<'_> {
         let val = self.expr_value(value);
         let src = self.source_place(value, val);
         if ty.is_some_and(|t| self.view_target(value, t)) {
-            let p = self.place(value);
+            let p = self.bind_temp(value, val);
             let d = self.next_generation(dst, p, false);
             self.expr_op(value, op(SC_BORROW).data(d, val, p).flag(true));
         } else {
@@ -367,7 +386,7 @@ impl Walker<'_> {
 
 fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[StmtId]) -> Scfg {
     let mut w = Walker {
-        c, sm, sig, facts, cfg: Scfg::new(sig.id.0), block: 0, depth: 0, next_temp: 0,
+        c, sm, sig, facts, cfg: Scfg::new(sig.id.0), block: 0, depth: 0, next_temp: c.program.arena.exprs.len() as u32,
         defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
         generations: vec![0; sig.params.len()], temp_drops: Vec::new(),
     };

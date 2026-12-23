@@ -99,15 +99,15 @@ fn mod_name_of(path: &Path) -> String {
 }
 
 pub fn load_and_check(files: &[PathBuf]) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, CheckOpts::default(), None, None, &[], false)
+    load_inner(files, CheckOpts::default(), None, None, &[], false, false)
 }
 
 pub fn load_and_check_opts_std(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, trusted_std, None, &[], false)
+    load_inner(files, opts, trusted_std, None, &[], false, false)
 }
 
-pub(super) fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
-    load_inner(files, opts, None, timings, edits, json)
+pub(super) fn load_and_check_timed(files: &[PathBuf], opts: CheckOpts, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool, shadow: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+    load_inner(files, opts, None, timings, edits, json, shadow)
 }
 
 // Invocation and input failures have no source span.
@@ -116,7 +116,7 @@ pub(super) fn input_error(sm: &mut SourceMap, diags: &mut DiagBag, msg: impl Int
     diags.error("E001", crate::span::Span::new(file, 0, 0), msg);
 }
 
-fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
+fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, timings: Option<&mut Timings>, edits: &[super::fix::Edit], json: bool, shadow: bool) -> Result<(SourceMap, Checked, DiagBag), (SourceMap, DiagBag)> {
     let fail = |mut sm: SourceMap, mut diags: DiagBag, msg: String| {
         if json {
             input_error(&mut sm, &mut diags, msg);
@@ -333,7 +333,8 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         t.check = t_ck.elapsed();
     }
     match checked {
-        Some(c) if !diags.has_errors() => Ok((sm, c, diags)),
+        // Shadow reports retain typed inputs alongside legacy diagnostics and a failing exit.
+        Some(c) if shadow || !diags.has_errors() => Ok((sm, c, diags)),
         _ => Err((sm, diags)),
     }
 }
@@ -405,7 +406,7 @@ pub struct CompileOpts {
 }
 
 pub fn compile_mir(files: &[PathBuf], co: CompileOpts, mut timings: Option<&mut Timings>) -> Result<(Checked, MirProgram), i32> {
-    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[], false) {
+    match load_and_check_timed(files, CheckOpts { warn_leaks: co.warn_leaks, freestanding: co.freestanding, stack_limit: co.stack_limit }, timings.as_deref_mut(), &[], false, false) {
         Ok((sm, checked, diags)) => {
             if !diags.items.is_empty() { eprint!("{}", diags.render_human(&sm)); }
             let tl = Instant::now();

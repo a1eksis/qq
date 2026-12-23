@@ -1,6 +1,7 @@
 //! Flat records and stable operation codes shared with selfhost/src/scfg_ir.qq.
 use crate::ast::{AssignOp, BinOp, Expr, Stmt};
 use crate::span::Span;
+use super::super::fx::FxMap;
 
 pub const SC_ASSIGN: u8 = 1;
 pub const SC_MOVE: u8 = 2;
@@ -97,6 +98,7 @@ pub struct Scfg {
     pub places: Vec<ScfgPlace>,
     pub projections: Vec<ScfgProjection>,
     pub values: Vec<u32>,
+    pub expr_places: FxMap<u32, u32>,
     pub expr_seen: u32,
     pub stmt_seen: u32,
     pub failed: bool,

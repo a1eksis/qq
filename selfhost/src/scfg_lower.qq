@@ -33,7 +33,7 @@ _new_block(w *_Walk) uint uses alloc: w.cfg.new_block()
 _goto(w *_Walk,target uint,origin,file,line,col uint) uses alloc:
  _record(w,SC_EXIT,SC_BRANCH,origin,file,line,col,0,NO,NO,NO,NO,target,target,0)
 _expr_goto(w *_Walk,target uint,eid uint) uses alloc { ex=w.sm.ctx.exprs[eid]; _goto(w,target,eid,ex.file,ex.line,ex.col) }
-_temp(w *_Walk) uint uses alloc { id=w.cfg.add_place(ScfgPlace{root_kind=SC_ROOT_TEMP root=w.next_temp}); w.next_temp++; id }
+_temp(w *_Walk) uint uses alloc { if w.next_temp>0x00ffffff { w.cfg.failed=true; return NO }; id=w.cfg.add_place(ScfgPlace{root_kind=SC_ROOT_TEMP root=w.next_temp}); w.next_temp++; id }
 _root(w *_Walk,k byte,id,gen uint) uint uses alloc:
  if k==SC_ROOT_LOCAL { while w.generations.len<=id: w.generations.push(0); gen=w.generations[id] }
  w.cfg.add_place(ScfgPlace{root_kind=k root=id generation=gen})
@@ -79,7 +79,7 @@ _init_value(w *_Walk,origin,dst,target_ty uint,move bool) uses alloc mem io:
  else { dst=_next_generation(w,dst,source,move); _expr_op(w,if move: SC_MOVE else: SC_COPY,0,origin,dst,source,NO,0,0,0,0) }
 
 _args(w *_Walk,eid uint) uint uses alloc mem io:
- ex=w.sm.ctx.exprs[eid]; call=w.sm.einfo[eid]
+ ex=w.sm.ctx.exprs[eid]; call=w.sm.einfo[ex.a]
  fid=if call.rk in RK_FN,RK_METHOD: call.r1 else: NO
  st=w.cfg.values.len; w.cfg.values.grow_fill(st+ex.ival,NO)
  for i in 0..ex.ival:
@@ -279,8 +279,9 @@ _expr(w *_Walk,eid uint) uint uses alloc mem io:
    _expr_op(w,SC_ASSIGN,0,eid,dst,NO,NO,ex.a,ex.b,0,0)
   EK_FSTR:
    for i..ex.c { if w.sm.ctx.ids[ex.a+i]!=NO: _= _expr(w,w.sm.ctx.ids[ex.a+i]) }
-   _expr_op(w,SC_CALL,0,eid,dst,NO,NO,ex.a,ex.c,0,1)
-   if eid<w.sm.einfo.len: _add_temp_drop(w, dst, w.sm.einfo[eid].ty)
+   // Interpolations are evaluated above and do not occupy call operand slots.
+   _expr_op(w,SC_CALL,0,eid,dst,NO,NO,0,0,0,1)
+   w.temp_drops.push(dst)
   _: w.cfg.failed=true
  w.depth--; dst
 _drop_locals(w *_Walk,mark uint,origin,file,line,col,skip_p uint) uses alloc:
@@ -461,7 +462,7 @@ _stmt(w *_Walk,sid uint) uses alloc mem io:
    for i..si.extra:
     lid=if si.var_id!=NO && si.var_id+i<w.sm.tids.len: w.sm.tids[si.var_id+i] else: NO
     if lid==NO: continue
-    p=_root(w,SC_ROOT_LOCAL,lid,0); _stmt_op(w,SC_MOVE,1,sid,p,v,p,st.a+i,0,0,0)
+    p=_root(w,local_root_kind(w.sm,w.cfg.fn_id,lid),local_root_id(w.sm,w.cfg.fn_id,lid),0); src=_proj_place(w,v,SC_PROJ_FIELD,i,st.c); _stmt_op(w,SC_MOVE,1,sid,p,src,p,i,0,0,0)
   _: w.cfg.failed=true
  if w.temp_drops.len>0 && !w.cfg.blocks[w.block].closed: _flush_temp_drops(w,st.file,st.line,st.col,keep_temp)
  else: w.temp_drops.clear()
@@ -475,7 +476,7 @@ lower_fn(sm *Sema,fid uint) Scfg uses alloc mem io:
  if fid>=sm.fns.len { cfg.failed=true; return cfg }
  cfg.fn_id=fid; f=sm.fns[fid]
  src=if f.file<sm.ctx.files.len: sm.ctx.files[f.file].src else: ""
- w=_Walk{=sm cfg=&cfg lines=sigs.build_lines(src) block=0
+ w=_Walk{=sm cfg=&cfg lines=sigs.build_lines(src) block=0 next_temp=sm.ctx.exprs.len
   defers=vec.new<_Defer>() loops=vec.new<_Loop>() locals=vec.new<_Local>() generations=vec.new<uint>() temp_drops=vec.new<uint>()}
  for pi..f.par_n { pt=sm.fparams[f.par_s+pi].ty; if check_send_decl(sm, pt): _record(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,pt,0,0,0) }
  if check_send_decl(sm, f.ret): _record(&w,SC_CHECK_SEND,2,NO,f.file,f.line,f.col,0,NO,NO,NO,f.ret,0,0,0)

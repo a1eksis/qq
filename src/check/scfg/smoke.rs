@@ -3,12 +3,17 @@ use super::solve::{diag_code, diag_msg, solve_cfg, Diag};
 use super::summary::build_summaries;
 use crate::check::Checked;
 use crate::span::SourceMap;
+use std::path::Path;
+use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
     pub ok: bool,
+    pub replay_ok: bool,
     pub digest: u64,
-    pub functions: u32,
+    pub fns_total: u32,
+    pub fns_lowered: u32,
+    pub fns_failed: u32,
     pub ops: u32,
     pub group_digest: [u64; 4],
     pub group_ops: [u32; 4],
@@ -18,14 +23,15 @@ pub(crate) struct Report {
     pub fns_solved: u32,
     pub fns_converged: u32,
     pub fns_widened: u32,
+    pub elapsed_ms: u64,
     pub findings: Vec<Diag>,
     pub file_names: Vec<String>,
 }
 
 fn group(name: &str) -> Option<usize> {
     match name {
-        "prs" | "parser" => Some(0),
-        "load" | "loader" => Some(1),
+        "prs" => Some(0),
+        "load" => Some(1),
         "lsp" => Some(2),
         "mem" | "arena" => Some(3),
         _ => None,
@@ -51,14 +57,27 @@ fn cfg_digest(cfg: &Scfg) -> u64 {
 }
 
 pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
+    let started = Instant::now();
     let facts = Facts::new(c);
-    let full = c.program.modules.iter().any(|m| m.name == "lsp");
+    let mut has_group = [false; 4];
+    for (fid, _, _, _, body) in &c.fn_bodies {
+        if !body.is_empty() && let Some(g) = group(&c.program.modules[c.fns[fid.0 as usize].module].name) {
+            has_group[g] = true;
+        }
+    }
+    let full = has_group.into_iter().all(|seen| seen);
     let names = ["prs", "load", "lsp", "arena"];
+    let cwd = std::env::current_dir().ok();
     let mut report = Report {
         ok: true,
+        replay_ok: true,
         digest: 2_166_136_261,
         group_names: names.map(str::to_owned),
-        file_names: sm.files.iter().map(|f| f.path.as_ref().map_or_else(|| f.name.clone(), |p| p.display().to_string())).collect(),
+        file_names: sm.files.iter().map(|f| {
+            let path = Path::new(&f.name);
+            cwd.as_deref().and_then(|dir| path.strip_prefix(dir).ok())
+                .map_or_else(|| f.name.clone(), |relative| relative.to_string_lossy().into_owned())
+        }).collect(),
         ..Report::default()
     };
     let mut seen = [false; 4];
@@ -74,7 +93,13 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         if (full && grp.is_none()) || (!full && module.is_std) {
             continue;
         }
+        report.fns_total += 1;
         let cfg = lower_fn(c, sm, &facts, sig, body);
+        if cfg.failed {
+            report.fns_failed += 1;
+            report.ok = false;
+            continue;
+        }
         let replay = lower_fn(c, sm, &facts, sig, body);
         let same = !cfg.failed
             && !replay.failed
@@ -82,6 +107,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
             && cfg.blocks.len() == replay.blocks.len();
         if !same {
             report.ok = false;
+            report.replay_ok = false;
             eprintln!("Safety CFG replay mismatch: {}.{}", module.name, sig.name);
             for (i, (a, b)) in cfg.ops.iter().zip(replay.ops.iter()).enumerate().take(8) {
                 if a != b {
@@ -89,10 +115,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
                 }
             }
         }
-        if cfg.failed {
-            report.ok = false;
-        }
-        report.functions += 1;
+        report.fns_lowered += 1;
         report.ops += cfg.ops.len() as u32;
         report.blocks += cfg.blocks.len() as u32;
         let solved = solve_cfg(c, &cfg, &sums, &facts);
@@ -102,6 +125,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
         report.fns_widened += u32::from(solved.widened);
         for d in solved.diags { if findings.len() < 256 { findings.push(d); } }
         if let Some(g) = grp
+            && same
             && !seen[g]
         {
             let digest = cfg_digest(&cfg);
@@ -113,8 +137,14 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
             seen[g] = true;
         }
     }
-    report.ok &= report.functions > 0;
+    if (full && seen.into_iter().any(|group| !group))
+        || (!full && report.fns_total > 0 && report.fns_lowered == 0)
+    {
+        report.ok = false;
+        report.replay_ok = false;
+    }
     report.findings = findings;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
     report
 }
 
@@ -124,32 +154,52 @@ impl Report {
         let mut out = String::from("{\"ok\":");
         out.push_str(if self.ok { "true" } else { "false" });
         out.push_str(",\"replay_ok\":");
-        out.push_str(if self.ok { "true" } else { "false" });
-        let _ = write!(
-            out,
-            ",\"digest\":\"{:016x}\",\"functions\":{},\"ops\":{}",
-            self.digest, self.functions, self.ops
-        );
+        out.push_str(if self.replay_ok { "true" } else { "false" });
+        let _ = write!(out, ",\"digest\":\"{:x}\"", self.digest);
         out.push_str(",\"groups\":[");
         for i in 0..self.group_digest.len() {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"name\":\"{}\",\"digest\":\"{:016x}\",\"ops\":{}}}",
-                self.group_names[i], self.group_digest[i], self.group_ops[i]
-            );
+            out.push_str("{\"name\":");
+            push_json_string(&mut out, &self.group_names[i]);
+            let _ = write!(out, ",\"digest\":\"{:x}\",\"ops\":{}}}", self.group_digest[i], self.group_ops[i]);
         }
         out.push(']');
-        let _ = write!(out, ",\"fns_total\":{},\"fns_lowered\":{},\"fns_failed\":0,\"fns_solved\":{},\"fns_converged\":{},\"fns_widened\":{},\"blocks\":{},\"ops\":{},\"iterations\":{},\"elapsed_ms\":0,\"findings_count\":{}", self.functions, self.functions, self.fns_solved, self.fns_converged, self.fns_widened, self.blocks, self.ops, self.iterations, self.findings.len());
+        let _ = write!(out, ",\"fns_total\":{},\"fns_lowered\":{},\"fns_failed\":{},\"fns_solved\":{},\"fns_converged\":{},\"fns_widened\":{},\"blocks\":{},\"ops\":{},\"iterations\":{},\"elapsed_ms\":{},\"findings_count\":{}", self.fns_total, self.fns_lowered, self.fns_failed, self.fns_solved, self.fns_converged, self.fns_widened, self.blocks, self.ops, self.iterations, self.elapsed_ms, self.findings.len());
         out.push_str(",\"findings\":[");
         for (i, d) in self.findings.iter().enumerate() {
             if i > 0 { out.push(','); }
             let file = |id: u32| self.file_names.get(id as usize).map_or("", String::as_str);
-            let _ = write!(out, "{{\"code\":\"{}\",\"fn_id\":{},\"primary\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"origin\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"invalidation\":{{\"file\":\"{}\",\"line\":{},\"col\":{}}},\"msg\":\"{}\"}}", diag_code(d.kind), d.fn_id, file(d.primary.file), d.primary.line, d.primary.col, file(d.origin.file), d.origin.line, d.origin.col, file(d.invalidation.file), d.invalidation.line, d.invalidation.col, diag_msg(d.kind));
+            out.push_str("{\"code\":");
+            push_json_string(&mut out, diag_code(d.kind));
+            let _ = write!(out, ",\"fn_id\":{},\"primary\":{{\"file\":", d.fn_id);
+            push_json_string(&mut out, file(d.primary.file));
+            let _ = write!(out, ",\"line\":{},\"col\":{}}},\"origin\":{{\"file\":", d.primary.line, d.primary.col);
+            push_json_string(&mut out, file(d.origin.file));
+            let _ = write!(out, ",\"line\":{},\"col\":{}}},\"invalidation\":{{\"file\":", d.origin.line, d.origin.col);
+            push_json_string(&mut out, file(d.invalidation.file));
+            let _ = write!(out, ",\"line\":{},\"col\":{}}},\"msg\":", d.invalidation.line, d.invalidation.col);
+            push_json_string(&mut out, diag_msg(d.kind));
+            out.push('}');
         }
         out.push_str("]}");
         out
     }
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch < ' ' => { use std::fmt::Write; let _ = write!(out, "\\u{:04x}", ch as u32); }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
 }

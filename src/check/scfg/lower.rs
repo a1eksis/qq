@@ -2,10 +2,14 @@
 use super::*;
 use crate::ast::{FPart, GuardAction};
 use crate::check::stmt::IfParts;
+mod control;
 
 impl<'a> Walker<'a> {
     fn scalar(&self, id: ExprId) -> u8 {
-        matches!(self.c.types.get(self.c.ty_of(id)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Str | Ty::Bytes) as u8
+        (!matches!(self.c.expr_res.get(&id), Some(ExprRes::Fn(_) | ExprRes::FnVal(_)
+            | ExprRes::MethodCall { .. } | ExprRes::Builtin(_) | ExprRes::ExternFn(_)
+            | ExprRes::IfaceCall { .. } | ExprRes::Closure { .. }))
+            && matches!(self.c.types.get(self.c.ty_of(id)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Str | Ty::Bytes)) as u8
     }
 
     pub(super) fn expr_value(&mut self, id: ExprId) -> u32 {
@@ -68,7 +72,7 @@ impl<'a> Walker<'a> {
             Expr::Slice { base, start, end } => {
                 let a = self.expr_value(base);
                 for x in [start, end].into_iter().flatten() { self.expr_value(x); }
-                op(SC_BORROW).data(dst, a, self.place(base)).aux(start.map_or(SC_NO, |x| x.0))
+                op(SC_BORROW).data(dst, a, self.bind_temp(base, a)).aux(start.map_or(SC_NO, |x| x.0))
                     .targets(end.map_or(SC_NO, |x| x.0), 0).flag(true)
             }
             Expr::AddrOf(inner) | Expr::Cast { inner, .. } => {
@@ -104,10 +108,10 @@ impl<'a> Walker<'a> {
                 return self.if_else(id, IfParts { cond_bind, cond, then_body, elifs, else_body }, true);
             }
             Expr::MatchExpr { scrut, ref arms } => {
-                return self.arms(Ok(id), scrut, arms.iter().map(|a| a.body.as_slice()), false);
+                return self.arms(Ok(id), scrut, arms.iter().map(|a| (a.body.as_slice(), Some((&a.pat, a.span)))), false);
             }
             Expr::Catch { inner, ref arms, .. } => {
-                return self.arms(Ok(id), inner, arms.iter().map(|a| a.body.as_slice()), true);
+                return self.arms(Ok(id), inner, arms.iter().map(|a| (a.body.as_slice(), None)), true);
             }
             Expr::Try(inner) | Expr::Coalesce { lhs: inner, .. } => {
                 let a = self.expr_value(inner);
@@ -138,15 +142,24 @@ impl<'a> Walker<'a> {
                 if !self.closed() { self.expr_op(id, op(SC_TRUST).sub(SC_TRUST_EXIT)); }
                 return dst;
             }
-            Expr::Lambda { ref params, .. } => assign.targets(params.len() as u32, 0),
+            Expr::Lambda { ref params, .. } => {
+                self.lambda_captures(id, dst);
+                assign.targets(params.len() as u32, 0)
+            }
             Expr::FStr(ref parts) => {
                 for part in parts { if let FPart::Expr(x, _) = part { self.expr_value(*x); } }
                 // Formatting materializes an owning buffer even when the call consumes a read-only view.
                 self.temp_drops.push(dst);
-                op(SC_CALL).data(dst, SC_NO, SC_NO).targets(parts.len() as u32, 0).flag(true)
+                // Interpolations are evaluated above and do not occupy call operand slots.
+                op(SC_CALL).data(dst, SC_NO, SC_NO).flag(true)
             }
         };
         self.expr_op(id, operation);
+        if matches!(e, Expr::Ident(_) | Expr::Field { .. } | Expr::GenericRef { .. })
+            && matches!(self.c.expr_res.get(&id), Some(ExprRes::FnVal(_)))
+        {
+            self.expr_op(id, op(SC_CHECK_SEND).sub(1).aux(id.0));
+        }
         dst
     }
 
@@ -162,10 +175,12 @@ impl<'a> Walker<'a> {
                 self.flush(self.sig.span, val);
                 self.cleanup(mark, None, self.sig.span, SC_NO);
             }
+            self.bindings.truncate(mark.bindings);
         } else { self.stmts(body); }
     }
 
     fn if_else(&mut self, origin: ExprId, parts: IfParts<'a>, value: bool) -> u32 {
+        let scope = self.bindings.len();
         let cond = self.expr_value(parts.cond);
         let yes = self.cfg.new_block();
         let mut no = self.cfg.new_block();
@@ -176,6 +191,7 @@ impl<'a> Walker<'a> {
         self.bind_opt(parts.cond_bind.as_deref(), parts.cond, cond);
         self.tail(parts.then_body, dst, origin);
         self.expr_goto(join, origin);
+        self.bindings.truncate(scope);
         for (i, (bind, c, body)) in parts.elifs.iter().enumerate() {
             self.block = no;
             no = if i + 1 < parts.elifs.len() || !parts.else_body.is_empty() { self.cfg.new_block() } else { join };
@@ -186,6 +202,7 @@ impl<'a> Walker<'a> {
             self.bind_opt(bind.as_deref(), *c, val);
             self.tail(body, dst, origin);
             self.expr_goto(join, origin);
+            self.bindings.truncate(scope);
         }
         self.block = no;
         self.tail(parts.else_body, dst, origin);
@@ -201,38 +218,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn arms(&mut self, site: Result<ExprId, StmtId>, scrut: ExprId,
-            mut arms: impl ExactSizeIterator<Item = &'a [StmtId]>, catch: bool) -> u32 {
-        let val = self.expr_value(scrut);
-        let join = self.cfg.new_block();
-        let dst = if site.is_ok() { self.temp() } else { SC_NO };
-        while let Some(body) = arms.next() {
-            let yes = self.cfg.new_block();
-            let no = if arms.len() == 0 { join } else { self.cfg.new_block() };
-            let branch = jump(yes, no).data(SC_NO, val, SC_NO).flag(catch);
-            match site {
-                Ok(e) => self.expr_op(e, branch),
-                Err(s) => self.stmt_op(s, branch),
-            }
-            self.block = yes;
-            match site {
-                Ok(e) => { self.tail(body, dst, e); self.expr_goto(join, e); }
-                Err(s) => {
-                    self.stmts(body);
-                    if !self.closed() { self.goto(join, None, self.stmt_ref(s).1); }
-                }
-            }
-            self.block = no;
-        }
-        self.block = join;
-        dst
-    }
-
     fn cleanup(&mut self, mark: Mark, origin: Option<ExprId>, span: Span, skip: u32) {
         while self.defers.len() > mark.defers {
-            let (stmt, body) = self.defers.pop().unwrap();
-            self.stmt_op(stmt, op(SC_DROP).sub(1).targets(body.len() as u32, 0));
-            self.stmts(body);
+            let d = self.defers.pop().unwrap();
+            let bindings = std::mem::replace(&mut self.bindings, d.bindings);
+            self.stmt_op(d.stmt, op(SC_DROP).sub(1).targets(d.body.len() as u32, 0));
+            self.stmts(d.body);
+            self.bindings = bindings;
         }
         while self.locals.len() > mark.locals {
             let v = self.locals.pop().unwrap();
@@ -242,12 +234,12 @@ impl<'a> Walker<'a> {
                 self.point(origin, span, op(SC_DROP).data(SC_NO, SC_NO, v.place).aux(v.stmt.0).flag(v.managed));
             }
         }
-        self.bindings.truncate(mark.bindings);
     }
 
     fn lvalue(&mut self, id: ExprId) -> u32 {
         match *self.expr(id) {
-            Expr::Field { base, .. } | Expr::Deref(base) => { self.expr_value(base); }
+            Expr::Field { base, .. } => { self.expr_value(base); }
+            Expr::Deref(base) if !matches!(self.expr(base), Expr::Ident(_)) => { self.expr_value(base); }
             Expr::Index { base, idx, .. } => { self.expr_value(base); self.expr_value(idx); }
             _ => {}
         }
@@ -262,7 +254,7 @@ impl<'a> Walker<'a> {
         let ty = self.c.ty_of(lhs);
         let view = self.view_target(rhs, ty);
         let moved = !view && mode == AssignOp::Set && self.facts.owns(self.c.ty_of(rhs));
-        let p = if view { self.place(rhs) } else { self.source_place(rhs, val) };
+        let p = if view { self.bind_temp(rhs, val) } else { self.source_place(rhs, val) };
         let d = self.next_generation(dst, p, moved);
         let k = if view { SC_BORROW } else if moved { SC_MOVE } else { SC_ASSIGN };
         self.stmt_op(sid, op(k).sub(op_code(mode)).data(d, if view { val } else { p }, if view { p } else { d }).flag(view));
@@ -278,7 +270,7 @@ impl<'a> Walker<'a> {
         let mut keep = SC_NO;
         if let Some(v) = value {
             if !managed && self.view_target(v, ty) {
-                let source = self.place(v);
+                let source = self.bind_temp(v, val);
                 p = self.next_generation(p, source, false);
                 self.stmt_op(sid, op(SC_BORROW).data(p, val, source).flag(true));
             } else {
@@ -307,10 +299,10 @@ impl<'a> Walker<'a> {
         self.block = head;
         let cond = match kind {
             Loop::While(e, _) => self.expr_value(e),
-            Loop::Range(..) | Loop::Iter(_) => {
+            Loop::Range(..) | Loop::Iter(..) => {
                 let (sub, lo, hi) = match kind {
-                    Loop::Range(lo, hi) => (5, lo, hi),
-                    Loop::Iter(iter) => (4, iter, SC_NO),
+                    Loop::Range(lo, hi, _) => (5, lo, hi),
+                    Loop::Iter(iter, _, _) => (4, iter, SC_NO),
                     _ => unreachable!(),
                 };
                 let dst = self.temp();
@@ -321,6 +313,8 @@ impl<'a> Walker<'a> {
         self.stmt_op(sid, jump(body_bb, done).data(SC_NO, cond, SC_NO));
         self.loops.push(LoopMark { brk: done, cont: head, mark });
         self.block = body_bb;
+        if let Loop::Range(_, _, name) = kind { self.bind(name); }
+        if let Loop::Iter(_, _, Some(index)) = kind { self.bind(index); }
         if let Loop::While(_, Some(name)) = kind {
             let ty = self.var_ty(sid);
             let p = self.bind(name);
@@ -328,12 +322,18 @@ impl<'a> Walker<'a> {
             let moved = self.facts.owns(ty);
             self.stmt_op(sid, op(if moved { SC_MOVE } else { SC_COPY }).data(p, cond, p));
             if moved { self.temp_drops.clear(); }
+        } else if let Loop::Iter(_, name, _) = kind {
+            let ty = self.var_ty(sid);
+            let p = self.bind(name);
+            self.locals.push(Local { place: p, ty, stmt: sid, managed: false });
+            self.stmt_op(sid, op(SC_COPY).data(p, cond, p));
         }
         self.flush(span, cond);
         if let Some(f) = filter {
             let v = self.expr_value(f);
             let pass = self.cfg.new_block();
             let skip = self.cfg.new_block();
+            self.flush(span, SC_NO);
             self.stmt_op(sid, jump(pass, skip).data(SC_NO, v, SC_NO));
             self.block = skip;
             self.goto(head, None, span);
@@ -345,6 +345,7 @@ impl<'a> Walker<'a> {
             self.goto(head, None, span);
         }
         self.loops.pop();
+        self.bindings.truncate(mark.bindings);
         self.block = done;
     }
 
@@ -409,19 +410,19 @@ impl<'a> Walker<'a> {
                 self.if_else(cond, IfParts { cond_bind, cond, then_body, elifs, else_body }, false);
             }
             Stmt::While { ref bind, cond, ref body, .. } => self.loop_stmt(id, body, None, Loop::While(cond, bind.as_deref())),
-            Stmt::ForRange { start, end, ref body, filter, .. } => {
+            Stmt::ForRange { ref var, start, end, ref body, filter, .. } => {
                 let lo = self.expr_value(start);
                 let hi = self.expr_value(end);
-                self.loop_stmt(id, body, filter, Loop::Range(lo, hi));
+                self.loop_stmt(id, body, filter, Loop::Range(lo, hi, var));
             }
-            Stmt::ForIter { iter, ref body, filter, .. } => {
+            Stmt::ForIter { iter, ref idx_var, ref var, ref body, filter, .. } => {
                 let iv = self.expr_value(iter);
                 let it = self.temp();
                 self.stmt_op(id, op(SC_CALL).sub(3).data(it, iv, SC_NO));
-                self.loop_stmt(id, body, filter, Loop::Iter(it));
+                self.loop_stmt(id, body, filter, Loop::Iter(it, var, idx_var.as_deref()));
             }
-            Stmt::Match { scrut, ref arms } => { self.arms(Err(id), scrut, arms.iter().map(|a| a.body.as_slice()), false); }
-            Stmt::Defer(ref body) => self.defers.push((id, body)),
+            Stmt::Match { scrut, ref arms } => { self.arms(Err(id), scrut, arms.iter().map(|a| (a.body.as_slice(), Some((&a.pat, a.span)))), false); }
+            Stmt::Defer(ref body) => self.defers.push(Defer { stmt: id, body, bindings: self.bindings.clone() }),
             Stmt::Trust { ref body, .. } => {
                 self.stmt_op(id, op(SC_TRUST).sub(SC_TRUST_ENTER).targets(body.len() as u32, 0));
                 self.stmts(body);
@@ -434,12 +435,13 @@ impl<'a> Walker<'a> {
                 if dst != SC_NO { self.locals.push(Local { place: dst, ty: self.var_ty(id), stmt: id, managed: false }); }
                 self.stmt_op(id, op(SC_BORROW).sub(2).data(dst, v, p));
             }
-            Stmt::Unpack { ref names, value, .. } => {
+            Stmt::Unpack { ref names, value, shadow } => {
                 keep = self.expr_value(value);
                 for (i, name) in names.iter().enumerate() {
                     if name == "_" { continue; }
-                    let p = self.bind(name);
-                    self.stmt_op(id, op(SC_MOVE).sub(1).data(p, keep, p).aux(i as u32));
+                    let p = if shadow { self.bind(name) } else { self.local(name) };
+                    let src = self.project(keep, SC_PROJ_FIELD, i as u32, value);
+                    self.stmt_op(id, op(SC_MOVE).sub(1).data(p, src, p).aux(i as u32));
                 }
             }
         }
@@ -454,6 +456,7 @@ impl<'a> Walker<'a> {
         let mark = self.mark();
         self.sequence(body);
         if !self.closed() { self.cleanup(mark, None, self.sig.span, SC_NO); }
+        self.bindings.truncate(mark.bindings);
     }
 
     pub(super) fn body(&mut self, body: &'a [StmtId]) {
@@ -472,4 +475,4 @@ impl<'a> Walker<'a> {
     }
 }
 
-enum Loop<'a> { While(ExprId, Option<&'a str>), Range(u32, u32), Iter(u32) }
+enum Loop<'a> { While(ExprId, Option<&'a str>), Range(u32, u32, &'a str), Iter(u32, &'a str, Option<&'a str>) }

@@ -1,0 +1,99 @@
+//! Send and Sync requirements at thread transfer and channel boundaries.
+use super::*;
+use crate::ast::Decl;
+use crate::types::{Effects, FnId, TyId};
+use super::super::super::{lambda, safety::thread, safety_util};
+
+fn uses_state(c: &Checked, fid: FnId) -> bool { c.fns[fid.0 as usize].effective_effects().0 & Effects::STATE.0 != 0 }
+fn fnptr_state(c: &Checked, ty: TyId) -> bool {
+    if c.globals.is_empty() { return false; }
+    let Ty::FnPtr { params, ret } = c.types.get(ty) else { return false };
+    c.expr_res.values().any(|res| {
+        let ExprRes::FnVal(fid) = res else { return false };
+        let f = &c.fns[fid.0 as usize];
+        uses_state(c, *fid) && !f.fallible && f.errs.is_empty() && f.recv.is_none() && f.ret == *ret
+            && f.params.len() == params.len() && f.params.iter().zip(params).all(|((_, t, _), p)| c.types.fn_param_accepts(*t, *p))
+    })
+}
+fn closer(c: &Checked, ty: TyId) -> (bool, bool) {
+    let (sid, eid, origin, module, name) = match c.types.get(ty) {
+        Ty::Struct(sid) => { let s = &c.types.structs[sid.0 as usize]; (Some(*sid), None, &s.generic_origin, s.module, &s.name) }
+        Ty::Enum(eid) => { let e = &c.types.enums[eid.0 as usize]; (None, Some(*eid), &e.generic_origin, e.module, &e.name) }
+        _ => return (false, false),
+    };
+    if let Some(f) = c.fns.iter().find(|f| f.name == "close" && f.params.is_empty() && ((sid.is_some() && f.recv == sid) || (eid.is_some() && f.recv_enum == eid))) {
+        return (true, !c.globals.is_empty() && uses_state(c, f.id));
+    }
+    let (module, name) = origin.as_ref().map_or((module, name.as_str()), |(m, n, _)| (*m, n.as_str()));
+    c.program.modules[module].decls.iter().find_map(|d| {
+        let Decl::Fn(f) = d else { return None };
+        (f.name == "close" && f.params.is_empty() && f.recv.as_deref() == Some(name)).then(|| (true, !c.globals.is_empty() && f.effects.iter().any(|e| e == "state")))
+    }).unwrap_or((false, false))
+}
+fn send_ty(c: &Checked, ty: TyId) -> bool { safety_util::is_send_ty(&c.types, &c.program.modules, ty, &mut Vec::new()) }
+fn check_ty(c: &Checked, facts: &Facts, ty: TyId, mode: u8, seen: &mut Vec<(TyId, u8)>) -> bool {
+    if ty == c.types.error || ty.0 == SC_NO || (mode == 0 && !facts.send(ty)) || seen.contains(&(ty, mode)) { return false; }
+    seen.push((ty, mode));
+    let shared = mode == 3;
+    if let Some((name, args)) = lambda::send_container_args(&c.types, &c.program.modules, ty) {
+        if args.iter().any(|t| !send_ty(c, *t)) { return true; }
+        if shared && !matches!(name, "Shared" | "SharedLock" | "OneShot" | "SyncCell") { return true; }
+        let next = if name == "Shared" { 3 } else if mode == 0 && name == "Chan" { 1 } else { 2 };
+        return args.iter().any(|t| check_ty(c, facts, *t, next, seen));
+    }
+    if matches!(c.types.get(ty), Ty::Struct(_)) && let Some((_, _, elem)) = c.vec_buf_elem(ty) { return check_ty(c, facts, elem, mode, seen); }
+    if shared && matches!(c.types.get(ty), Ty::Struct(s) if thread::is_no_sync_struct(&c.types, &c.program.modules, *s) || thread::is_cell_struct(&c.types, &c.program.modules, *s)) { return true; }
+    let (close, state) = closer(c, ty);
+    if (shared && close) || (mode >= 2 && state) { return true; }
+    match c.types.get(ty) {
+        Ty::FnPtr { ret, .. } => (mode > 0 && fnptr_state(c, ty)) || (mode >= 2 && check_ty(c, facts, *ret, 2, seen)),
+        Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => check_ty(c, facts, *inner, mode, seen),
+        Ty::Struct(s) => {
+            if mode > 0 && c.types.owned_invoke(*s).is_some_and(|fid| uses_state(c, fid)) { return true; }
+            c.types.structs[s.0 as usize].fields.iter().any(|f| check_ty(c, facts, f.ty, mode, seen))
+        }
+        Ty::Enum(e) => c.types.enums[e.0 as usize].variants.iter().flat_map(|v| &v.fields).any(|(_, t, _)| check_ty(c, facts, *t, mode, seen)),
+        _ => false,
+    }
+}
+fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
+    let f = &c.fns[fid.0 as usize];
+    let module = safety_util::std_short_name(&c.program.modules, f.module);
+    let name = f.name.split('$').next().unwrap_or(&f.name);
+    let args = call.and_then(|eid| match c.program.arena.get_expr(eid).0 { Expr::Call { args, .. } => Some(args.as_slice()), _ => None });
+    let subst = c.thread_substs.get(&fid);
+    if module == Some("sync") {
+        if name == "chan" && let Some(subst) = subst {
+            return subst.values().any(|t| !send_ty(c, *t) || check_ty(c, facts, *t, 1, &mut Vec::new()));
+        }
+        return matches!(name, "send" | "try_send") && args.is_some_and(|args| args.iter().any(|a| !send_ty(c, c.ty_of(a.value))));
+    }
+    if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot") { return false; }
+    let Some(subst) = subst else { return false };
+    if subst.iter().any(|(param, ty)| {
+        let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");
+        !send_ty(c, *ty) || check_ty(c, facts, *ty, if shared { 3 } else { 2 }, &mut Vec::new())
+    }) { return true; }
+    if c.globals.is_empty() || !matches!(name, "go" | "go_void" | "pool_submit" | "for_each" | "map" | "reduce" | "join" | "join2") { return false; }
+    if let (Some(eid), Some(args)) = (call, args) {
+        args.iter().enumerate().any(|(i, a)| {
+            let pi = c.call_arg_order.get(&eid).and_then(|v| v.get(i)).copied().unwrap_or(i);
+            let Some((_, pt, _)) = f.params.get(pi) else { return false };
+            if !matches!(c.types.get(*pt), Ty::FnPtr { .. }) { return false; }
+            match c.expr_res.get(&a.value) { Some(ExprRes::FnVal(fid)) => uses_state(c, *fid), _ => fnptr_state(c, *pt) }
+        })
+    } else { f.params.iter().any(|(_, t, _)| matches!(c.types.get(*t), Ty::FnPtr { .. }) && fnptr_state(c, *t)) }
+}
+pub(super) fn check(c: &Checked, facts: &Facts, op: ScfgOp) -> bool {
+    if op.subkind == 2 { return check_ty(c, facts, TyId(op.aux), 0, &mut Vec::new()); }
+    if op.aux == SC_NO { return false; }
+    let eid = ExprId(op.aux);
+    if op.subkind != 1 { return c.expr_ty.get(&eid).is_some_and(|ty| !send_ty(c, *ty)); }
+    match c.program.arena.get_expr(eid).0 {
+        Expr::Call { .. } => match super::super::summary::resolved_call(c, eid.0) {
+            Some(ExprRes::Fn(fid) | ExprRes::MethodCall { func: fid, .. }) => par_fn(c, facts, *fid, Some(eid)),
+            _ => false,
+        },
+        _ => match c.expr_res.get(&eid) { Some(ExprRes::FnVal(fid)) => par_fn(c, facts, *fid, None), _ => false },
+    }
+}

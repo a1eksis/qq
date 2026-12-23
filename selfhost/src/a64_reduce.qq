@@ -1,7 +1,9 @@
 /// Widening integer sums and products on contiguous views.
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
-struct _Input: ptr, check, elem uint
+struct _Input: lid, elem uint, check bool
+
+_width(bits uint) uint: if bits == 32: 64 else: bits*4
 
 _input(g *AGen, id, iv, ty uint) ?_Input uses mem:
  sm = g.sm; cast = sm.ctx.exprs[id]
@@ -9,24 +11,40 @@ _input(g *AGen, id, iv, ty uint) ?_Input uses mem:
  idx = sm.ctx.exprs[cast.b]
  if idx.kind != EK_INDEX || idx.flag || !bk_util.is_local(sm, idx.b, iv): return none
  elem = sm.einfo[cast.b].ty; el = sm.tys[elem]
- if el.kind != K_INT || el.a * 4 != sm.tys[ty].a: return none
+ if el.kind != K_INT || _width(el.a) != sm.tys[ty].a: return none
  base = sm.einfo[idx.a]
- if sm.ctx.exprs[idx.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES) || !is_sp_param(g, base.r1): return none
- pr = g.loc_reg[g.sp_ptr[base.r1]]; if pr == 0: return none
- check = 0
- if a64_chk.idx_needs_chk(g, cast.b, idx):
-  check = g.loc_reg[g.sp_len[base.r1]]
-  if check == 0: return none
- _Input{pr, check, elem}
+ if sm.ctx.exprs[idx.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES): return none
+ lid = base.r1
+ if !is_sp_param(g, lid) && (is_ptr_param(g, lid) || g.loc_off[lid] == 0 || (g.loc_nopin[lid]&2) != 0): return none
+ _Input{lid, elem, a64_chk.idx_needs_chk(g, cast.b, idx)}
+
+// Load each view once. Reuse an existing length register when checking the trip count.
+_source(g *AGen, lid, ptr, len uint, check bool) uint uses alloc:
+ if is_sp_param(g, lid):
+  ld_loc(g, ptr, g.sp_ptr[lid], T_U64)
+  if !check: return 0
+  sl = g.sp_len[lid]
+  if g.loc_reg[sl] != 0: return g.loc_reg[sl]
+  ld_loc(g, len, sl, T_U64)
+ else:
+  ld64_fp(g, ptr, g.loc_off[lid])
+  if !check: return 0
+  ld64_fp(g, len, g.loc_off[lid]+8)
+ len
 
 _load(a *Asm, v, p, n uint) uses alloc:
  if n <= 16:
   // Post-indexed scalar loads zero all higher lanes in the vector.
   op = if n == 16: 0x3cc00400 else: 0x3c400400|(ctz(n) << 30)
   a.emit(op|(n << 12)|(p << 5)|v)
- else { for i..n/32: a.ldp_q_post(v + i*2, v + i*2 + 1, p, 32) }
+ else:
+  if n == 64: a.ldp_q_off(v+2, v+3, p, 32)
+  a.ldp_q_post(v, v+1, p, n as int)
 
-struct _Fold: prod, sum uint, wide, dot, same, signed bool
+struct _Fold: prod, sum uint, wide, dot, same, signed, words, once bool
+
+// Log2 of the number of input elements in a 64-byte block.
+_shift(sm *Sema, elem uint) uint: if sm.tys[elem].a == 32: 4 elif sm.tys[elem].a == 16: 5 else: 6
 
 _block(a *Asm, f _Fold, n uint) uses alloc:
  _load(a, 16, 9, n)
@@ -35,6 +53,14 @@ _block(a *Asm, f _Fold, n uint) uses alloc:
  add = (if f.wide: 0x4ea06800 else: 0x4e606800)|u
  for i..(n + 15)/16:
   x = 16 + i; y = if f.same: x else: x + 4
+  if f.words:
+   if f.sum != 0: a.emit(add|(x << 5)|(4+i))
+   if f.prod != 0:
+    // For a single known block start with MULL instead of clearing the accumulators.
+    init = n == 64 && f.once
+    a.rrr((if init: 0x0ea0c000 else: 0x0ea08000)|u, i, x, y)
+    if n > 8: a.rrr(0x4ea08000|u, if n == 64 && !init: 24+i else: i, x, y)
+   continue
   if f.sum != 0:
    if f.dot: a.rrr(0x4e809400|u, 4 + i, x, 26)
    else:
@@ -60,25 +86,26 @@ try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
  l = _input(g, mul.b, iv, ty) else return false
  r = _input(g, mul.c, iv, ty) else return false
  if l.elem != r.elem: return false
- wide = sm.tys[ty].a == 64; shift = if wide: 5 else: 6
+ shift = _shift(sm, l.elem)
  if ecv != 0: end = ecv
  if end < (1 << shift): return false
  dynamic = end > 0xfff && ecv == 0
+ same = l.lid == r.lid
+ ll = _source(g, l.lid, 9, 14, l.check || (same && r.check))
+ rl = if same: 0 else: _source(g, r.lid, 10, 15, r.check)
  if er == 0:
   er = 16
   if end > 0xfff: ld64_fp(g, er, eslot) else: g.a.movz(er, end, 0)
  // Carry stays set only when a vector fits and both views cover the full range.
  pending = dynamic
- if pending: g.a.cmp_imm(er, if wide: 4 else: 8)
+ if pending: g.a.cmp_imm(er, if shift == 6: 8 else: 4)
  for i..2:
-  bound = if i == 0: l.check else: r.check
-  if bound == 0 || bound == er || (i == 1 && bound == l.check): continue
+  bound = if i == 0: ll else: rl
+  if bound == 0 || bound == er || (i == 1 && bound == ll): continue
   if pending: g.a.ccmp(bound, er, 0, CC_HS) else: g.a.cmp(bound, er)
   pending = true
  slow = if pending: g.a.reserve() else: NO
- g.a.mov_reg(9, l.ptr)
- if l.ptr != r.ptr: g.a.mov_reg(10, r.ptr)
- _vectors(g, ty, l.elem, ir, er, if dynamic: NO else: end, ar, 0, l.ptr == r.ptr)
+ _vectors(g, ty, l.elem, ir, er, if dynamic: NO else: end, ar, 0, same)
  g.a.mov_reg(ir, er)
  if slow != NO: g.a.patch_cc_here(slow, CC_LO)
  true
@@ -91,9 +118,17 @@ _term(sm *Sema, id, iv, tmp, ty uint) bool:
 
 /// X9 and X10 hold the view pointer and count. Return the jump past the scalar loop.
 try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
- if !g.release || g.is_raw || g.esp != 0 || st.flag || st.b != NO || st.d == 0 || st.d > 3: return NO
+ if !g.release || g.is_raw || g.esp != 0 || st.flag || st.b != NO || st.d == 0: return NO
  sm = g.sm; el = sm.tys[si.var_ty]
- if el.kind != K_INT || (el.a != 8 && el.a != 16): return NO
+ if el.kind != K_INT || !(el.a in 8, 16, 32): return NO
+ if st.d <= 3:
+  done = _totals(g, st, si, _width(el.a))
+  if done != NO: return done
+ if si.var_ty in T_I32, T_U32: return _try32(g, st, si)
+ NO
+
+_totals(g *AGen, st Stmt, si StmtInfo, bits uint) uint uses alloc mem:
+ sm = g.sm
  tmp = NO; ty = NO; sum = 0; prod = 0
  for i..st.d:
   sid = sm.ctx.ids[st.c + i]; s = sm.ctx.stmts[sid]; v = sm.sinfo[sid]
@@ -104,7 +139,7 @@ try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
    continue
   if s.kind != SK_ASSIGN || s.b != AO_ADD: return NO
   if ty == NO: ty = sm.einfo[s.a].ty
-  if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.tys[ty].a != el.a * 4 || sm.einfo[s.a].ty != ty || sm.einfo[s.c].ty != ty: return NO
+  if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.tys[ty].a != bits || sm.einfo[s.a].ty != ty || sm.einfo[s.c].ty != ty: return NO
   r = a64_reg.pinned_of(g, s.a)
   if r == 0 || r == sum || r == prod || sm.einfo[s.a].r1 == tmp || g.loc_nopin[sm.einfo[s.a].r1] != 0: return NO
   e = sm.ctx.exprs[s.c]
@@ -119,25 +154,29 @@ try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
  done
 
 _vectors(g *AGen, ty, elem, ir, er, end, prod, sum uint, same bool) uses alloc:
- wide = g.sm.tys[ty].a == 64; shift = if wide: 5 else: 6
+ wide = g.sm.tys[ty].a == 64; shift = _shift(g.sm, elem)
  dynamic = end == NO
  // macOS arm64 includes DotProd. Generic Linux uses baseline Advanced SIMD.
- f = _Fold{prod, sum, wide, !wide && !g.is_linux, same, g.sm.is_signed(elem)}
- g.a.lsr_imm(ir, er, shift)
- if prod != 0 { for i..4: g.a.movi_16b_0(i) }
+ f = _Fold{prod, sum, wide, !wide && !g.is_linux, same, g.sm.is_signed(elem), shift == 4, (end >> shift) == 1}
+ split = f.words && prod != 0 && !f.once
+ if !f.once: g.a.lsr_imm(ir, er, shift)
+ if prod != 0 && !(f.words && f.once) { for i..4: g.a.movi_16b_0(i) }
  if sum != 0:
   if f.dot: g.a.emit(0x4f00e43a) // MOVI V26.16B, #1
   for i..4: g.a.movi_16b_0(4 + i)
  skip = if dynamic: g.a.reserve() else: NO
- g.a.align16(); top = g.a.pos()
+ if split { for i..4: g.a.movi_16b_0(24+i) }
+ if !f.once: g.a.align16()
+ top = g.a.pos()
  _block(&g.a, f, 64)
- g.a.subs_imm(ir, ir, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))
+ if !f.once { g.a.subs_imm(ir, ir, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int)) }
+ if split { for i..4: g.a.rrr(0x4ee08400, i, i, 24+i) }
  if skip != NO: g.a.patch_cbz_here(skip, ir)
  done = NO; aligned = NO
  if dynamic { g.a.tst_imm(er, 0x1000 | (shift - 1)); done = g.a.reserve() }
  for k in 1..=shift:
   if !dynamic && (end & (1 << (shift - k))) == 0: continue
-  if dynamic && k == 4 { g.a.tst_imm(er, 0x1000 | (shift - 4)); aligned = g.a.reserve() }
+  if dynamic && k == 4 && shift > 4 { g.a.tst_imm(er, 0x1000 | (shift - 4)); aligned = g.a.reserve() }
   next = if dynamic: g.a.reserve() else: NO
   _block(&g.a, f, 64 >> k)
   if next != NO: g.a.patch_tbz_here(next, er, shift - k)
@@ -156,3 +195,152 @@ _finish(g *AGen, ty, ar, b uint) uses alloc:
  else:
   g.a.rrr(0x0b000000, ar, ar, 14)
   if g.sm.is_signed(ty): g.a.sxtw(ar, ar)
+
+// Independent 64-bit reductions over a contiguous stream of 32-bit measurements.
+struct _Scalar: reg, value uint, neg bool
+struct _Update: dst, op, cmp, bound, bias uint, reverse, count, square bool
+struct _Stats:
+ iv, tmp, ty, n, k uint
+ updates _Update[4]
+ scalars _Scalar[8]
+
+_value(sm *Sema, p const *_Stats, id uint) bool: _term(sm, id, p.iv, p.tmp, p.ty)
+
+// Broadcast only integer constants and invariant registers. Check disjointness with all destinations later.
+_broadcast(g *AGen, p *_Stats, id uint, neg bool = false) uint:
+ sm = g.sm; c = bk_util.const_u64(sm, id)
+ r = 0; v = 0
+ if c.ok:
+  v = if neg: 0-c.v else: c.v
+  neg = false
+ else:
+  e = sm.ctx.exprs[id]
+  if e.kind == EK_UNARY && e.a == UO_NEG && sm.einfo[id].ty == T_I64:
+   id = e.b; neg = !neg
+  info = sm.einfo[id]; r = a64_reg.pinned_of(g, id)
+  if r == 0 || info.ty != p.ty || info.r1 == p.iv || info.r1 == p.tmp || (g.loc_nopin[info.r1]&2) != 0: return 0
+ for i..p.k:
+  a = p.scalars[i]
+  if a.reg == r && a.value == v && a.neg == neg: return 24+i
+ if p.k == p.scalars.len: return 0
+ p.scalars[p.k] = _Scalar{r,v,neg}
+ p.k++; 23+p.k
+
+_update(g *AGen, p *_Stats, sid uint, u *_Update) bool:
+ sm = g.sm; st = sm.ctx.stmts[sid]
+ if st.kind == SK_IF:
+  d = sm.ctx.ifs[st.a]
+  if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return false
+  ce = sm.ctx.exprs[d.cond]
+  if ce.kind != EK_BINARY || !is_cmp(ce.a) || !_value(sm, p, ce.b) || sm.unify(p.ty, sm.einfo[ce.c].ty) != p.ty: return false
+  u.cmp = ce.a; u.bound = _broadcast(g, p, ce.c)
+  if u.bound == 0: return false
+  sid = sm.ctx.ids[d.th_s]; st = sm.ctx.stmts[sid]
+ if st.kind != SK_ASSIGN && st.kind != SK_INCDEC: return false
+ info = sm.einfo[st.a]; r = a64_reg.pinned_of(g, st.a)
+ if r == 0 || info.r1 == p.iv || info.r1 == p.tmp || g.loc_nopin[info.r1] != 0: return false
+ for j..p.n { if p.updates[j].dst == r: return false }
+ u.dst = r
+ if st.kind == SK_INCDEC:
+  u.count = true; u.op = if st.flag: AO_ADD else: AO_SUB
+  return u.cmp != 0 && (info.ty in T_U64,T_I64)
+ u.op = st.b
+ if sm.sinfo[sid].is_new || !(u.op in AO_ADD,AO_SUB,AO_MIN,AO_MAX): return false
+ if u.cmp != 0 && (u.op in AO_ADD, AO_SUB) && (info.ty in T_U64,T_I64) && a64_reg.small_imm(sm, st.c) == 1:
+  u.count = true; return true
+ if info.ty != p.ty || sm.einfo[st.c].ty != p.ty: return false
+ if _value(sm, p, st.c): return u.cmp == 0 || (u.op in AO_ADD, AO_SUB)
+ if u.cmp == 0:
+  e = sm.ctx.exprs[st.c]
+  u.square = (u.op in AO_ADD, AO_SUB) && e.kind == EK_BINARY && e.a == BO_MUL && _value(sm, p, e.b) && _value(sm, p, e.c)
+  return u.square
+ if !(u.op in AO_ADD, AO_SUB): return false
+ e = sm.ctx.exprs[st.c]
+ if e.kind != EK_BINARY || !(e.a in BO_ADD, BO_SUB): return false
+ lhs = sm.ctx.exprs[e.b]
+ if _value(sm, p, e.b): u.bias = _broadcast(g, p, e.c, e.a == BO_SUB)
+ elif _value(sm, p, e.c) { u.reverse = e.a == BO_SUB; u.bias = _broadcast(g, p, e.b) }
+ elif lhs.kind == EK_UNARY && lhs.a == UO_NEG && sm.einfo[e.b].ty == T_I64 && _value(sm, p, lhs.b):
+  u.reverse = true; u.bias = _broadcast(g, p, e.c, e.a == BO_SUB)
+ u.bias != 0
+
+// V0 contains four inputs. Each widened half uses its own accumulator so the two halves are independent.
+_block32(a *Asm, p const *_Stats, us uint) uses alloc:
+ a.emit(0x3cc10520) // LDR Q0, [X9], #16
+ for j..p.n:
+  s = p.updates[j]; r = 16+j
+  if s.cmp != 0: continue
+  if s.op in AO_MIN, AO_MAX: a.rrr((if s.op == AO_MIN: 0x4ea06c00 else: 0x4ea06400)|us, r, r, 0)
+  elif s.square { a.rrr(0x0ea08000|us, r, 0, 0); a.rrr(0x4ea08000|us, r+4, 0, 0) }
+  else: a.emit(0x4ea06800|us|r) // SADALP or UADALP
+ for h..2:
+  widened = false
+  for j..p.n:
+   s = p.updates[j]; cmp = s.cmp
+   if cmp == 0: continue
+   if !widened { a.emit(0x0f20a401|us|(h << 30)); widened = true }
+   r = 16+j+4*h
+   enc = if cmp in BO_EQ, BO_NE: 0x6ee08c00 elif cmp in BO_GT, BO_LT: 0x4ee03400|us else: 0x4ee03c00|us
+   if cmp in BO_LT, BO_LE: a.rrr(enc, 2, s.bound, 1) else: a.rrr(enc, 2, 1, s.bound)
+   if cmp == BO_NE: a.emit(0x6e205842)
+   if s.count:
+    a.rrr(0x6ee08400, r, r, 2) // A matching comparison produces -1.
+   else:
+    v = 1
+    if s.bias != 0 { a.rrr(if s.reverse: 0x6ee08400 else: 0x4ee08400, 3, s.bias, 1); v = 3 }
+    a.rrr(0x4e201c00, 3, 2, v)
+    a.rrr(0x4ee08400, r, r, 3)
+
+_finish32(a *Asm, p const *_Stats, us uint) uses alloc:
+ for j..p.n:
+  s = p.updates[j]; r = 16+j; dst = s.dst
+  if s.op in AO_MIN, AO_MAX:
+   low = s.op == AO_MIN
+   a.emit((if low: 0x4eb1a800 else: 0x4eb0a800)|us|(r << 5)|6)
+   a.fmov_from(false, 14, 6)
+   if us == 0: a.sxtw(14, 14)
+   a.cmp(dst, 14); a.csel(dst, dst, 14, a64_opt.int_cc(if low: BO_LT else: BO_GT, us == 0))
+  else:
+   if s.square || s.cmp != 0: a.rrr(0x4ee08400, r, r, r+4)
+   a.rrr(0x4ee0bc00, 6, r, r) // ADDP.2D
+   a.fmov_from(true, 14, 6)
+   if s.op == AO_ADD: a.add(dst, dst, 14) else: a.sub(dst, dst, 14)
+
+_try32(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
+ if st.f != 0 || st.d > 5: return NO
+ sm = g.sm; us = if si.var_ty == T_U32: 0x20000000 else: 0
+ p = _Stats{iv=si.var_id tmp=NO ty=if us == 0: T_I64 else: T_U64}
+ for i..st.d:
+  sid = sm.ctx.ids[st.c+i]; s = sm.ctx.stmts[sid]; v = sm.sinfo[sid]
+  if i == 0 && (s.kind == SK_DECL || (s.kind == SK_ASSIGN && s.b == AO_SET && v.is_new)):
+   rhs = if s.kind == SK_DECL: s.b else: s.c
+   if st.d == 1 || rhs == NO || v.var_ty != p.ty || !_value(sm, &p, rhs): return NO
+   p.tmp = v.var_id; continue
+  u = _Update{}
+  if p.n == p.updates.len || !_update(g, &p, sid, &u): return NO
+  p.updates[p.n] = u; p.n++
+ for i..p.k:
+  for j..p.n { if p.scalars[i].reg == p.updates[j].dst: return NO }
+ g.a.cmp_imm(10, 4); small = g.a.reserve()
+ for i..p.k:
+  s = p.scalars[i]; r = s.reg
+  if r == 0: r = a64_reg.load_imm64(g, 14, s.value)
+  elif s.neg { g.a.neg(14, r); r = 14 }
+  g.a.emit(0x4e080c00|(r << 5)|(24+i))
+ for j..p.n:
+  s = p.updates[j]; r = 16+j
+  if s.op in AO_MIN, AO_MAX: g.a.emit(0x3dc00120|r)
+  else:
+   g.a.movi_16b_0(r)
+   if s.square || s.cmp != 0: g.a.movi_16b_0(r+4)
+ g.a.lsr_imm(15, 10, 2)
+ g.a.align16(); top = g.a.pos()
+ _block32(&g.a, &p, us)
+ g.a.subs_imm(15, 15, 1)
+ g.a.b_cc(CC_NE, (top as int)-(g.a.pos() as int))
+ _finish32(&g.a, &p, us)
+ // Let the original scalar loop consume the remaining zero to three samples.
+ g.a.and_imm(10, 10, 1, 0, 1)
+ more = g.a.reserve(); done = g.a.reserve()
+ g.a.patch_cbnz_here(more, 10); g.a.patch_cc_here(small, CC_LO)
+ done

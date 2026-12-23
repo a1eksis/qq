@@ -2,11 +2,95 @@
 import ast.*; import cli_aux.*; import pool.*; import sigs.*
 
 const LIMIT=5
-struct Hit: score,line uint, mod,name,sig str
+struct Hit: score,line uint, mod,name,sig,errs str
 
 // Keep one qualified spelling. Its middle slice includes any method receiver.
-struct Row: line,mod_n,leaf_n uint, full,sig,docs str, prefixes uint
+struct Row: line,mod_n,leaf_n uint, full,sig,docs,errs str, prefixes uint
 struct Index: files Vec<File>, rows Vec<Row>, wp Pool
+pkg struct ErrAliases: names map.StrMap, decls,starts,lens,tags Vec<uint>
+
+ErrAliases.close() uses alloc:
+ names.close(); decls.close(); starts.close(); lens.close(); tags.close()
+
+_append_err_tags(ctx const *Ctx, ea ?const *ErrAliases, s, n uint, out *Vec<str>) uses alloc:
+ for i..n:
+  tg = ctx.strs[s + i]
+  if al = ea:
+   if aid = al.names.get(tg):
+    st = al.starts[aid]
+    if st != NO:
+     ln = al.lens[aid]
+     for j..ln: out.push(ctx.strs[al.tags[st + j]])
+     continue
+  out.push(tg)
+
+_resolve_err_set(ctx const *Ctx, ea ?const *ErrAliases, ea_s, ea_n, es_s, es_n uint, out *Vec<str>) uses alloc:
+ _append_err_tags(ctx, ea, ea_s, ea_n, out)
+ sort_strs(out); dedup_strs(out)
+ if es_n == 0: return
+ use rem = vec.new<str>()
+ _append_err_tags(ctx, ea, es_s, es_n, &rem)
+ w = 0
+ for i..out.len:
+  cur = (*out)[i]; drop = false
+  for j..rem.len { if rem[j] == cur { drop = true; break } }
+  if !drop { (*out)[w] = cur; w++ }
+ out.truncate(w)
+
+_empty_err_aliases() ErrAliases:
+ ErrAliases{names=map.str_new() decls=vec.new<uint>() starts=vec.new<uint>() lens=vec.new<uint>() tags=vec.new<uint>()}
+
+pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
+ ea = _empty_err_aliases()
+ for i..m.decl_n:
+  idx = m.decl_s + i; dl = ctx.decls[idx]
+  if dl.kind != DK_ERRALIAS || ea.names.has(dl.name): continue
+  ea.names.set(dl.name, ea.decls.len); ea.decls.push(idx)
+ na = ea.decls.len
+ if na == 0: return ea
+ ea.starts = vec.filled<uint>(na, NO); ea.lens = vec.zeros<uint>(na)
+ use tag_id = map.str_new()
+ for u..na:
+  dl = ctx.decls[ea.decls[u]]
+  for j..dl.b: tag_id.set(ctx.strs[dl.a + j], dl.a + j)
+ use color = vec.zeros<byte>(na); use cyclic = vec.zeros<byte>(na)
+ use in_pos = vec.zeros<uint>(na)
+ use stk_u = vec.new<uint>(); use stk_i = vec.new<uint>(); use order = vec.with_cap<uint>(na)
+ for root..na:
+  if color[root] != 0: continue
+  color[root] = 1; in_pos[root] = 0; stk_u.push(root); stk_i.push(0)
+  while stk_u.len > 0:
+   top = stk_u.len - 1; u = stk_u[top]; ti = stk_i[top]
+   dl = ctx.decls[ea.decls[u]]; tot = dl.b + dl.d
+   if ti >= tot { stk_u.truncate(top); stk_i.truncate(top); color[u] = 2; order.push(u); continue }
+   stk_i[top] = ti + 1
+   tg = if ti < dl.b: ctx.strs[dl.a + ti] else: ctx.strs[dl.c + (ti - dl.b)]
+   v = ea.names.get(tg) ?? NO
+   if v == NO: continue
+   if color[v] == 0 { color[v] = 1; in_pos[v] = stk_u.len; stk_u.push(v); stk_i.push(0) }
+   elif color[v] == 1 { for k in in_pos[v]..stk_u.len: cyclic[stk_u[k]] = 1 }
+ use ev = vec.new<str>()
+ for u in order:
+  if cyclic[u] != 0: continue
+  dl = ctx.decls[ea.decls[u]]; ev.clear()
+  _resolve_err_set(ctx, &ea, dl.a, dl.b, dl.c, dl.d, &ev)
+  ea.starts[u] = ea.tags.len
+  for t in ev:
+   if tid = tag_id.get(t): ea.tags.push(tid)
+  ea.lens[u] = ea.tags.len - ea.starts[u]
+ ea
+
+pkg push_ast_errs_json(ctx const *Ctx, ea ?const *ErrAliases, fd FnDecl, sb *Buf) uses alloc:
+ if fd.ea_n > 0:
+  has_al = if al = ea: al.decls.len > 0 else: false
+  if !has_al && fd.ea_n == 1 && fd.es_n == 0:
+   sb.push(",\"errs\":["); push_jstr(sb, ctx.strs[fd.ea_s]); sb.push_byte(']')
+   return
+  use ev = vec.new<str>()
+  _resolve_err_set(ctx, ea, fd.ea_s, fd.ea_n, fd.es_s, fd.es_n, &ev)
+  if ev.len > 0 { sb.push(",\"errs\":["); for i..ev.len { if i > 0: sb.push_byte(','); push_jstr(sb, ev[i]) }; sb.push_byte(']') }
+  elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
+ elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
 
 new_index() Index: Index{wp=pool_new()}
 
@@ -91,7 +175,7 @@ _offer(r Row,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool) uses alloc:
  if hits.len<LIMIT: hits.push(Hit{})
  j=hits.len-1
  while j>0&&hits[j-1].score<score { hits[j]=hits[j-1]; j-- }
- hits[j]=Hit{score r.line sp.dup(mod) sp.dup(name) sp.dup(r.sig)}
+ hits[j]=Hit{score r.line sp.dup(mod) sp.dup(name) sp.dup(r.sig) sp.dup(r.errs)}
 
 Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
  hits=vec.new<Hit>()
@@ -105,25 +189,28 @@ Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
   if (rows[i].prefixes&needed)==needed: _offer(rows[i],terms,&hits,sp)
  render(&hits,true,out)
 
-Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool,keep bool) uses alloc mem:
+Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool,as_json,keep bool) uses alloc mem:
  m=ctx.mods[mid]; src=ctx.files[m.file].src
- sig=str.buf_new(); docs=str.buf_new()
+ sig=str.buf_new(); docs=str.buf_new(); errs=str.buf_new()
+ need_errs=as_json||keep
+ use aliases=if need_errs: resolve_err_aliases(ctx,m) else: _empty_err_aliases()
  for i..m.decl_n:
   dl=ctx.decls[m.decl_s+i]; name=dl.name
-  sig.clear()
+  sig.clear(); errs.clear()
   if dl.kind==DK_FN:
    f=ctx.fndecls[dl.a]
    if !doc.pub_fn(ctx,m,f): continue
    name=if f.recv.len==0: f.name else: join3(&ctx.sp,f.recv,".",f.name)
    doc.fmt_ast_fn_to(ctx,f,&sig)
+   if need_errs: push_ast_errs_json(ctx,&aliases,f,&errs)
   elif dl.kind==DK_TEST || !doc.pub_decl(dl) || !doc.fmt_ast_decl_to(ctx,dl,true,&sig): continue
   docs.clear(); _=doc.emit_doc_above(src,li,dl.line,&docs)
   full=join3(&ctx.sp,m.name,".",name)
   // Parser scratch and the signature buffers are reused before the next request.
   if keep:
    mask=_prefixes(full)|_prefixes(sig.as_str())|_prefixes(docs.as_str())
-   rows.push(Row{dl.line m.name.len dl.name.len wp.dup(full) wp.dup(sig.as_str()) wp.dup(docs.as_str()) mask})
-  else: _offer(Row{dl.line m.name.len dl.name.len full sig.as_str() docs.as_str()},terms,hits,sp)
+   rows.push(Row{dl.line m.name.len dl.name.len wp.dup(full) wp.dup(sig.as_str()) wp.dup(docs.as_str()) wp.dup(errs.as_str()) mask})
+  else: _offer(Row{dl.line m.name.len dl.name.len full sig.as_str() docs.as_str() errs.as_str()},terms,hits,sp)
 
 render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
  if json: sb.push_byte('[')
@@ -133,7 +220,7 @@ render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
   if json:
    if i!=0: sb.push_byte(',')
    sb.push("{\"mod\":"); push_jstr(sb,h.mod); sb.push(",\"name\":"); push_jstr(sb,h.name)
-   sb.push(f",\"line\":{h.line},\"sig\":"); push_jstr(sb,h.sig); sb.push_byte('}')
+   sb.push(f",\"line\":{h.line},\"sig\":"); push_jstr(sb,h.sig); sb.push(h.errs); sb.push_byte('}')
   else:
    sb.push("std/"); sb.push(h.mod); sb.push(f".qq:{h.line} ")
    sb.push(h.sig); sb.push_byte('\n')
@@ -164,7 +251,7 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
   if finding:
    if ctx.errs!=0: return (nm,"qq find: cannot parse module")
    if keep: files.push(File{wp.dup(fp) wp.dup(src)})
-   collect(&ctx,mid,&li,terms,&hits,sp,keep)
+   collect(&ctx,mid,&li,terms,&hits,sp,as_json,keep)
    continue
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
   if nt == 0 && nf == 0: continue

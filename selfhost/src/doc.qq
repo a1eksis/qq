@@ -353,7 +353,7 @@ j_ifaces(ctx *Ctx, mi uint, ids []uint, opts SigsOpts, sb,tmp *Buf, checked ?*ty
   jline(sb, dl.line, opts.lines); sb.push_byte('}')
  if opened: sb.push_byte(']')
 
-j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb,tmp *Buf) uses alloc:
+j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb,tmp *Buf,al ?const *find.ErrAliases=none) uses alloc:
  sb.push("{\"name\":\"")
  if fd.recv.len > 0 { push_json_esc(sb, fd.recv); sb.push_byte('.') }
  push_json_esc(sb, fd.name); sb.push_byte('"')
@@ -367,8 +367,7 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb,tmp *Buf) uses alloc:
    j_param_end(ctx,sb,tmp,p.use_fields,p.def_e)
   sb.push_byte(']')
  if !is_void_te(ctx, fd.ret) { sb.push(",\"ret\":"); _j_te(ctx, fd.ret, sb) }
- if fd.ea_n > 0 { sb.push(",\"errs\":["); for i..fd.ea_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.ea_s + i]) }; sb.push_byte(']') }
- elif fd.fallible: sb.push(",\"errs\":[\"*\"]")
+ find.push_ast_errs_json(ctx, al, fd, sb)
  tm = scan_trust(ctx, fd.body_s, fd.body_n)
  if (tm & 1) != 0: sb.push(if (tm & 2) != 0: ",\"trust\":true,\"arena\":true" else: ",\"trust\":true")
  if fd.eff_n > 0 { sb.push(",\"uses\":["); for i..fd.eff_n { if i > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[fd.eff_s + i]) }; sb.push_byte(']') }
@@ -384,7 +383,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
   if opts.lines && m.file < ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
   sc = false; sg = false; se = false; ss = false; sf = false
-  templates = map.str_new()
+  use templates = map.str_new(); use aliases = find.resolve_err_aliases(ctx, m)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_CONST || (opts.only_pub && !pub_decl(dl)): continue
@@ -422,7 +421,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if opts.only_pub && !pub_fn(ctx,m,fd): continue
    if fd.recv.len>0&&fd.rtp_n==0:
     if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
-   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp)
+   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp,&aliases)
   if sf: sb.push_byte(']')
   sb.push_byte('}')
  sb.push("]}\n")

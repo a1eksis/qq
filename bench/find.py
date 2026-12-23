@@ -371,6 +371,46 @@ pkg Box.hidden() uint: HIDDEN
             assert [x["line"] for x in (task, call, reset, empty)] == [1, 2, 3, 4]
     assert run("s", "--json", api)["modules"][0]["ifaces"][-1]["name"] == "_Hidden"
 
+    # Fallible find hits expose resolved errs while infallible hits omit errs.
+    png_hits = run("find", "png.decode", "--json", std=std)
+    png_want = ["badpng", "badsize", "crc", "deflate", "oom"]
+    assert png_hits and png_hits[0]["name"] == "decode" and png_hits[0]["errs"] == png_want, png_hits
+    assert all("errs" not in r for r in real), real
+    png_mod = run("std", "png", "--json", std=std)["modules"][0]["fns"]
+    assert {f["name"]: f.get("errs") for f in png_mod}["decode"] == png_want, png_mod
+    assert "errs" not in {f["name"]: f for f in png_mod}["Image.as_bytes"], png_mod
+    err_sdk = wd / "err_sdk"
+    err_sdk.mkdir()
+    (err_sdk / "errs.qq").write_text(
+        "type BaseErr = zeta | alpha | alpha\n"
+        "type NetErr = BaseErr | net | timeout\n"
+        "type FastErr = NetErr - timeout\n"
+        "type CycleA = CycleB | c1\n"
+        "type CycleB = CycleA | c2\n"
+        "plain(x uint) uint: x\n"
+        "fast(x uint) uint!FastErr: x\n"
+        "trimmed(x uint) uint!FastErr|io-alpha: x\n"
+        "wild(x uint)!: fail boom\n"
+        "cyclic(x uint) uint!CycleA: x\n"
+        "gen_fast<T>(x T) T!FastErr: x\n"
+    )
+    want_errs = {
+        "plain": None,
+        "fast": ["alpha", "net", "zeta"],
+        "trimmed": ["io", "net", "zeta"],
+        "wild": ["*"],
+        "cyclic": ["CycleA"],
+        "gen_fast": ["alpha", "net", "zeta"],
+    }
+    for cmd in (("std", "errs", "--json"), ("s", "--json", err_sdk / "errs.qq")):
+        got = {f["name"]: f.get("errs") for f in run(*cmd, std=err_sdk)["modules"][0]["fns"]}
+        assert got == want_errs, (cmd, got)
+    with session(qq, wd, std=err_sdk) as query:
+        for fn_name, exp in want_errs.items():
+            hit = same(query, f"find errs.{fn_name}")["out"][0]
+            assert hit["name"] == fn_name and hit.get("errs") == exp, (fn_name, hit)
+            assert ("errs" in hit) == (exp is not None), (fn_name, hit)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -84,3 +84,30 @@ test "A64 keeps dependent conditional updates ordered and refuses an interior en
  targets[0]=16
  _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
  assert(code[0]==0xda81a421&&code[1]==0&&code[2]==0x9a81a042&&code[3]==0x9a82a463)
+
+test "A64 keeps the unsigned load when its value is also returned":
+ // ldrh w1,[x0] / sxth x0,w1 / ret
+ code word[3]=[0x79400001,0x93403c20,0xd65f03c0]
+ targets uint[6]
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,true)
+ assert(code[0]==0x79400001&&code[1]==0x93403c20)
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0x79800000&&code[1]==0)
+
+test "A64 collapses a shift beyond a signed field to its sign bit":
+ // sxtw x1,w0 / asr x0,x1,#45 / ret
+ code word[3]=[0x93407c01,0x936dfc20,0xd65f03c0]
+ targets uint[6]
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0x935f7c00&&code[1]==0)
+
+test "A64 selects a signed second arm without overwriting the first input":
+ // b.ge neg / neg x0,x0 / b end / neg x0,x1 / sxtw x0,w0 / ret
+ code word[6]=[0x5400006a,0xcb0003e0,0x14000003,0xcb0103e0,0x93407c00,0xd65f03c0]
+ targets uint[6]
+ _=a64_for.peep_mark(code.ptr,targets.ptr,code.len)
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0x5400006a)
+ code[1]=0xaa0103e0 // mov x0,x1 no longer depends on the old x0.
+ _=a64_opt7.peep_p2(code.ptr,targets.ptr,code.len,1,0,false,false)
+ assert(code[0]==0xcb0103e0&&code[1]==0x93407c00&&code[4]==0x9a80b020)

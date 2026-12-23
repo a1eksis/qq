@@ -86,6 +86,15 @@ _mk_csel(ka, ra, kb, rb, rd, cc uint) uint:
  if ka == 4 && kb == 1 { return 0xda800000 | (ra << 16) | (cc << 12) | (rb << 5) | rd }; if ka == 1 && kb == 4 { return 0xda800000 | (rb << 16) | ((cc ^ 1) << 12) | (ra << 5) | rd }
  0
 
+_sign_ext(w uint) bool: (w & 0xfffffc00) in 0x93401c00, 0x93403c00, 0x93407c00
+
+// A diamond arm may sign-extend its own result if no other edge enters the extension.
+_arm_sx(wp *word, tp *uint, tot, at, rd uint) bool:
+ trust:
+  if at >= tot || (tp[at >> 6] & (1 << (at & 63))) != 0: return false
+  op = wp[at] as uint
+  (op & 0x3ff) == ((rd << 5) | rd) && _sign_ext(op)
+
 // The selects keep NZCV and execute in order, even when a later move reads an earlier result.
 _select_tail(wp *word, tp *uint, start, stop, cc uint) bool:
  if stop <= start || stop - start > 2: return false
@@ -153,10 +162,15 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
          cs = _mk_csel(ka, ra, 1, rda, rda, cc)
          if cs != 0 && (tu == j2 || (!has_jtab && tu < tot && _select_tail(wp, tp, j2, tu, cc))):
           wp[i] = cs as word; wp[j] = 0; res |= 5; i = j + 1; continue
-         elif !has_jtab && j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (((wp[j2] as uint) & 0xfc000000) == 0x14000000 || wp[j2] == 0xd65f03c0):
+         sx = 0
+         if !has_jtab && _arm_sx(wp, tp, tot, j2, rda):
+          sx = j2; j2++; while j2 < tot && wp[j2] == 0: j2++
+         if !has_jtab && j2 < tot && (tp[j2 >> 6] & (1 << (j2 & 63))) == 0 && (((wp[j2] as uint) & 0xfc000000) == 0x14000000 || wp[j2] == 0xd65f03c0):
           j3 = j2 + 1; while j3 < tot && wp[j3] == 0 { j3++ }
           if tu == j3 && j3 < tot && (if moff != 0: (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 else { peep_mark_multi(wp, tp, tot, nw); moff = nw * 4; (tp[moff + (j3 >> 6)] & (1 << (j3 & 63))) == 0 }):
            j4 = j3 + 1; while j4 < tot && wp[j4] == 0 { j4++ }
+           reverse = sx == 0 && _arm_sx(wp, tp, tot, j4, rda)
+           if reverse { sx = j4; j4++; while j4 < tot && wp[j4] == 0: j4++ }
            is_ret_d = wp[j2] == 0xd65f03c0 && j4 < tot && wp[j4] == 0xd65f03c0
            ok_join = is_ret_d
            if !ok_join && wp[j2] != 0xd65f03c0:
@@ -165,10 +179,26 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
            if ok_join:
             kb, rdb, rb = _cval(wp[j3] as uint)
             if kb != 0 && rdb == rda:
-             cs = _mk_csel(ka, ra, kb, rb, rda, cc)
-             if cs != 0 { wp[i] = cs as word; wp[j] = 0; wp[j2] = 0; wp[j3] = 0; res |= 5; i = j3 + 1; continue }
+             // Evaluate the extended arm first without clobbering the other input or NZCV.
+             if reverse { cc ^= 1; kb = ka; rb = ra }
+             cs = if sx == 0: _mk_csel(ka, ra, kb, rb, rda, cc) elif rb != rda: _mk_csel(1, rda, kb, rb, rda, cc) else: 0
+             if cs != 0:
+              if sx != 0 { wp[i] = if reverse: wp[j3] else: wp[j]; wp[j] = wp[sx]; wp[sx] = cs as word }
+              else { wp[i] = cs as word; wp[j] = 0 }
+              wp[j2] = 0; wp[j3] = 0; res |= 5; i = j3 + 1; continue
      i++; continue
    hi = w1 >> 24
+   // A signed extract followed by another signed extract reads their overlapping bit range.
+   if (w1 & 0xffc00000) == 0x93400000 && !has_jtab && (w1 & 31) != 31:
+    j = i + 1; while j < tot && wp[j] == 0: j++
+    if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
+     w2 = wp[j] as uint; rd = w1 & 31
+     if (w2 & 0xffc003e0) == (0x93400000 | (rd << 5)):
+      lo = (w1 >> 16) & 63; top = (w1 >> 10) & 63; skip = (w2 >> 16) & 63; last = (w2 >> 10) & 63
+      if lo <= top && skip <= last && (rd == (w2 & 31) || _dead7(wp, tp, tot, j, rd, ret_x1)):
+       top min=lo + last; lo += skip; lo min=top
+       wp[i] = (0x93400000 | (lo << 16) | (top << 10) | (w1 & 0x3e0) | (w2 & 31)) as word
+       wp[j] = 0; res |= 1; continue
    if hi >= 0x8a && ((0x0f06 >> (hi & 15)) & 1) != 0:
     // 2c/2d. Adjacent (and 1-separated) 32/64-bit ldr+ldr -> ldp, str+str -> stp (+ fold preceding add!)
     if (hi == 0xf9 || hi == 0xb9) && ((w1 & 0xbfc00000) == 0xb9400000 || (w1 & 0xbfc00000) == 0xb9000000) { np = _p2_pair(wp, tp, tot, body, moff, i, w1, ret_x1); if np != 0 { res |= 1; i = np; continue }; i++; continue }
@@ -291,21 +321,25 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
         wp[j] = ((if (w2 & 1) != 0: 0xb5000000 else: 0xb4000000) | (w2 & 0x00ffffe0) | rn) as word; _del7(wp, tp, tot, moff, i)
         res |= 5; i = j + 1; continue
      i++; continue
-   // 2g4. Fold narrowing into a following store or MOV W into a preceding MUL/MADD/MSUB.
-   elif (hi == 0x53 && ((w1 & 0xfffffc00) == 0x53001c00 || (w1 & 0xfffffc00) == 0x53003c00)) || (hi == 0x2a && (w1 & 0xffe0ffe0) == 0x2a0003e0):
+   // 2g4. Fold extensions into a following store or preceding load or multiply.
+   elif (hi == 0x53 && ((w1 & 0xfffffc00) in 0x53001c00, 0x53003c00)) || (hi == 0x2a && (w1 & 0xffe0ffe0) == 0x2a0003e0) || (hi == 0x93 && !has_jtab && _sign_ext(w1)):
     rd = w1 & 31
     rn = if hi == 0x2a: (w1 >> 16) & 31 else: (w1 >> 5) & 31
-    msz = if hi == 0x2a: 2 elif (w1 & 0x2000) != 0: 1 else: 0
+    msz = if hi == 0x2a || (w1 & 0x4000) != 0: 2 elif (w1 & 0x2000) != 0: 1 else: 0
     if rd < 31 && (rn < 31 || hi == 0x2a):
      j = i + 1; while j < tot && wp[j] == 0 { j++ }
      if j < tot && (tp[j >> 6] & (1 << (j & 63))) == 0:
       w2 = wp[j] as uint
       if (w2 & 31) == rd && (w2 >> 30) <= msz && (((w2 & 0x3fc00000) == 0x39000000 && ((w2 >> 5) & 31) != rd) || ((w2 & 0x3fe00c00) == 0x38200800 && ((w2 >> 5) & 31) != rd && ((w2 >> 16) & 31) != rd)) && _dead7(wp, tp, tot, j, rd, ret_x1):
        wp[j] = ((w2 & 0xffffffe0) | rn) as word; _del7(wp, tp, tot, moff, i); res |= 1; i = j + 1; continue
-     if hi == 0x2a && rn < 31 && i > body && (tp[i >> 6] & (1 << (i & 63))) == 0:
+     if hi != 0x53 && rn < 31 && i > body && (tp[i >> 6] & (1 << (i & 63))) == 0:
       p = i - 1; while p > body && wp[p] == 0 && (tp[p >> 6] & (1 << (p & 63))) == 0 { p-- }
-      if (wp[p] as uint & 0xffe0001f) == (0x9b000000 | rn) && (rd == rn || _dead7(wp, tp, tot, i, rn, ret_x1)):
-       wp[p] = ((wp[p] as uint & 0x7fffffe0) | rd) as word; wp[i] = 0; res |= 1; i++; continue
+      ld = wp[p] as uint
+      if hi == 0x93 && (ld & 31) == rn && (ld >> 30) == msz:
+       if ((ld & 0x3fc00000) == 0x39400000 || (ld & 0x3fe00c00) == 0x38600800 || (ld & 0x3fe00c00) == 0x38400000) && (rd == rn || _dead7(wp, tp, tot, i, rn, ret_x1)):
+        wp[p] = (ld ^ 0x00c00000 ^ rn ^ rd) as word; wp[i] = 0; res |= 1; i++; continue
+      elif hi == 0x2a && (ld & 0xffe0001f) == (0x9b000000 | rn) && (rd == rn || _dead7(wp, tp, tot, i, rn, ret_x1)):
+       wp[p] = ((ld & 0x7fffffe0) | rd) as word; wp[i] = 0; res |= 1; i++; continue
    is_p2_ex = hi == 0xd3 || (hi == 0xf2 && (w1 & 0xfffffc00) == 0xf2400000) || (hi == 0xaa && (w1 & 0xffe0ffe0) == 0xaa2003e0) || (hi == 0xd2 && (w1 & 0xffffffe0) == 0xd2800000)
    if !is_p2_ex && hi == 0x91 && (w1 & 0xffc00000) == 0x91000000 && ((w1 >> 5) & 31) < 31:
     is_p2_ex = ((w1 & 31) < 19 && (w1 & 31) != ((w1 >> 5) & 31)) || (i + 1 < tot && (wp[i + 1] as uint) == (0x2a0003e0 | ((w1 & 31) << 16) | (w1 & 31)))

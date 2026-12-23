@@ -55,7 +55,8 @@ impl Walk<'_> {
         let recv_global = match ce { Expr::Field { base, .. } => self.global_root(*base), _ => 0 };
         let cs = call_summary(self.c, self.sum, id.0);
         self.cur.glob_mut |= cs.glob_mut;
-        if matches!(name, "close" | "drop_val") {
+        let noop_drop = matches!(self.c.expr_res.get(&id), Some(ExprRes::Builtin(Builtin::DropVal(None))));
+        if matches!(name, "close" | "drop_val") && !noop_drop {
             if let Expr::Field { base, .. } = ce {
                 self.cur.mut_p |= recv.0 | recv.1;
                 if (recv.0 | recv.1) & 1 != 0 { self.mark_self_mut(*base); }

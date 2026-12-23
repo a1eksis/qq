@@ -2,6 +2,8 @@
 mod ir;
 mod args;
 mod lower;
+#[cfg(test)]
+mod dropval_tests;
 mod cleanup;
 mod summary;
 mod summary_ast;
@@ -366,8 +368,9 @@ impl Walker<'_> {
         if self.cfg.places.get(place as usize).is_some_and(|p| p.root_kind == SC_ROOT_TEMP)
             || (place == SC_NO && recv.is_some() && matches!(summary::resolved_call(self.c, id.0),
                 Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))) { place = cal; }
+        let noop_drop = matches!(self.c.expr_res.get(&id), Some(ExprRes::Builtin(super::Builtin::DropVal(None))));
         let call = match name {
-            "close" | "drop_val" => {
+            "close" | "drop_val" if !noop_drop => {
                 let p = if let Some(base) = recv {
                     self.bind_temp(base, cal)
                 } else if let Some(a) = args::actual_args(self.c, id.0).next() {

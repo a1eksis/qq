@@ -80,6 +80,9 @@ impl Checker<'_> {
         }
         let Some(sid) = s.recv else { return false };
         if !matches!(s.name.as_str(), "pop" | "swap_remove" | "clone" | "take" | "get" | "replace") || s.ret == NO_TY { return false; }
+        if s.name == "take" && s.params.is_empty() && self.is_str_buf(sid) && self.types.structs[sid.0 as usize].module == s.module {
+            return self.types.get(s.ret) == &Ty::Struct(sid);
+        }
         let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
         let [elem] = args.as_slice() else { return false };
         if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
@@ -89,6 +92,10 @@ impl Checker<'_> {
                 && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
         }
         if s.name == "take" {
+            if name == "Vec" && std_short_name(self.mod_meta(), *module) == Some("vec") {
+                return s.params.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid)
+                    && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());
+            }
             return name == "Uninit" && std_short_name(self.mod_meta(), *module) == Some("mem")
                 && s.params.is_empty() && s.ret == *elem
                 && is_send_ty(&self.types, self.mod_meta(), *elem, &mut Vec::new());

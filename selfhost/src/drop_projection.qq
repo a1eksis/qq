@@ -147,13 +147,14 @@ _fresh_std_owner(sm *Sema, fi uint) bool:
   want=if bn=="sync_into_inner": "SyncCell" else: "Cell"
   return safety_flags.cell_generic_elem(sm,sm.tys[pt].a,want)==f.ret
  if f.recv>=sm.structs.len || !(f.name in "replace","take","take_live","pop","swap_remove","clone"): return false
- s=sm.structs[f.recv]
+ s=sm.structs[f.recv]; sn=safety_util.std_short_name(sm.ctx,s.module)
+ if f.name=="take" && f.par_n==0 && s.module==f.module && s.name=="Buf" && sn=="str": return f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
  if s.module!=f.module || !s.is_mono || s.orig_n!=1: return false
- t=sm.tids[s.orig_s]
- if t==NO || t==T_ERR: return false
- sn=safety_util.std_short_name(sm.ctx,s.module)
+ t=sm.tids[s.orig_s]; if t==NO || t==T_ERR: return false
  if f.name=="replace": return s.orig_name=="Cell" && sn=="cell" && f.par_n==1 && f.ret==t
- if f.name in "take","take_live": return s.orig_name=="Uninit" && sn=="mem" && f.par_n==0 && f.ret==t
+ if f.name in "take","take_live":
+  if f.name=="take" && s.orig_name=="Vec" && sn=="vec": return f.par_n==0 && f.ret<sm.tys.len && sm.tys[f.ret].kind==K_STRUCT && sm.tys[f.ret].a==f.recv
+  return s.orig_name=="Uninit" && sn=="mem" && f.par_n==0 && f.ret==t
  if f.name=="clone":
   if !(s.orig_name in "Shared","SharedLock","OneShot") || sn!="par" || f.par_n!=0 || f.fallible || f.err_n!=0 || f.ret>=sm.tys.len: return false
   rt=sm.tys[f.ret]; return rt.kind==K_STRUCT && rt.a==f.recv

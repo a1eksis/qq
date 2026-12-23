@@ -409,6 +409,8 @@ Buf.truncate(n uint): if n<len: len=n
 Buf.clear(): len=0
 /// Releases storage and invalidates borrowed views.
 Buf.close() uses alloc { if (ptr as uint)!=0 { trust { if ((ptr as uint)&1)==0 { free(ptr) }; ptr=0 as *byte }; len=0; cap=0 } }
+/// Moves the buffer's storage out in O(1) without copying, leaving `self` empty.
+Buf.take() Buf { assert(((ptr as uint)&1)==0); out=Buf{=ptr len cap}; trust { ptr=0 as *byte }; len=0; cap=0; out }
 _ascii_case(s str,low byte) Buf uses alloc:
  out=buf_with_cap(s.len); out.len=s.len
  for i,c in s: out[i]=c^(((c-low<26) as byte)<<5)
@@ -456,13 +458,9 @@ Split.next() ?str:
  if hi<src.len: pos=hi+sep.len else { pos=src.len; done=true }
  src[lo..hi]
 /// Skips `n` fields and borrows the following field, or returns `none` at end.
-Split.nth(n uint) ?str:
- for _..n:
-  _=next() else return none
- next()
+Split.nth(n uint) ?str { for _..n { _=next() else return none }; next() }
 /// Parses and advances one field as an unsigned decimal, or returns `badint` at end or on invalid input.
-Split.next_u64() uint!badint:
- parse_u64(next() ?? "")?
+Split.next_u64() uint!badint: parse_u64(next() ?? "")?
 /// Streams each `ch`-delimited slice of `s` to `f` without allocation.
 split_each(s str,ch byte,f Fn(str) void):
  i=0; while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }; f(s[i..])

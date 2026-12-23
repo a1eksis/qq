@@ -44,11 +44,11 @@ Obj.close() uses alloc { buf.close(); first=true; done=true }
 Obj.finish() str uses alloc:
  if !done { buf.push_byte('}'); done=true }
  buf.as_str()
-/// Returns an owned buffer and invalidates this writer.
+/// Returns an owned buffer in O(1) without copying and empties this writer (call `reset` to reuse).
 /// The returned buffer remains valid after this writer is dropped.
 Obj.into_buf() str.Buf uses alloc:
  if !done { buf.push_byte('}'); done=true }
- out=str.buf_from(buf.as_str()); buf.close(); first=true; out
+ first=true; buf.take()
 
 _make_json() str.Buf uses alloc:
  o=new(0); o.add_str("name","qq"); o.add_null("missing"); o.add_raw("items","[1,2]"); o.into_buf()
@@ -61,3 +61,6 @@ test "json object writer composes and reuses storage":
  o.reset(); o.add_null("n"); o.add_raw("a","[1,2]"); assert(o.finish()=="{\"n\":null,\"a\":[1,2]}"); o.close()
  z=new(0); assert(!z.add_f64("bad",math.f64_from_bits(0x7ff0_0000_0000_0000))&&z.finish()=="{}"); z.close()
  b=_make_json(); assert(b.as_str()=="{\"name\":\"qq\",\"missing\":null,\"items\":[1,2]}"); b.close()
+ o2=new(32); o2.add_str("k","v"); p0=o2.buf.ptr as uint; b2=o2.into_buf()
+ assert((b2.ptr as uint)==p0&&b2.as_str()=="{\"k\":\"v\"}"&&o2.buf.len==0)
+ o2.reset(); o2.add_u64("n",1); assert(o2.finish()=="{\"n\":1}")

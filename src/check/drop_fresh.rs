@@ -216,13 +216,17 @@ impl Checker<'_> {
         }
         let Some(sid) = s.recv else { return false };
         if !matches!(s.name.as_str(), "replace" | "take" | "pop" | "swap_remove" | "clone") { return false; }
+        if s.name == "take" && s.params.is_empty() && self.is_str_buf(sid) && self.types.structs[sid.0 as usize].module == s.module {
+            return self.types.get(s.ret) == &Ty::Struct(sid);
+        }
         let Some((module, name, args)) = &self.types.structs[sid.0 as usize].generic_origin else { return false };
         let [elem] = args.as_slice() else { return false };
         if *module != s.module || *elem == NO_TY || *elem == self.types.error { return false; }
         let sm = super::safety_util::std_short_name(m, *module);
         match s.name.as_str() {
             "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
-            "take" | "take_live" => name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "take" | "take_live" => s.params.is_empty() && ((name == "Uninit" && sm == Some("mem") && s.ret == *elem)
+                || (s.name == "take" && name == "Vec" && sm == Some("vec") && self.types.get(s.ret) == &Ty::Struct(sid))),
             "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
                 && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
             "pop" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),

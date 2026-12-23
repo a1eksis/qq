@@ -139,7 +139,17 @@ _bounded_idx_ub(wp *word, mp *uint, tr_p *uint, sw, bs, k, st_tr, tr_n, rb uint)
  if (wc & 0xff80001f) != 0xf100001f || ((wc >> 5) & 31) != ri: return 0
  lim = ((wc >> 10) & 0xfff) << (if (wc & 0x00400000) != 0: 12 else: 0)
  ub = if cc == 2: lim else: lim + 1
- if ub == 0 || ub > 16384: 0 else: ub << sc
+ // An unscaled index names the first byte of a wider load or store.
+ if ub == 0 || ub > 16384: 0 else: ((ub - 1) << sc) + (1 << sz)
+
+// A promoted store keeps the low bits. Each load still applies its own extension.
+_slot_op(w, rf uint) word:
+ rt = w & 31; sh = w >> 30; op = (w >> 22) & 3
+ if op == 0: return (0xaa0003e0 | (rt << 16) | rf) as word
+ if sh == 3: return (0xaa0003e0 | (rf << 16) | rt) as word
+ if sh == 2 && op == 1: return (0x2a0003e0 | (rf << 16) | rt) as word
+ base = if op == 2: 0x93400000 else: 0x53000000
+ (base | (((8 << sh) - 1) << 10) | (rf << 5) | rt) as word
 
 _fp_prom_run(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<uint>, sw, body, tot, sf, st_tr, ln uint, l_top, l_bak *uint, ret_x1 bool, cfg_nb *uint) bool uses alloc mem:
  wp = trust { (words.ptr as uint + sw * 4) as *word }
@@ -231,50 +241,62 @@ _fp_prom_run(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec
       if bo + ub > max_hi: max_hi = bo + ub
     if ok_b && arr_n < 8 { arr_lo[arr_n] = bo; arr_hi[arr_n] = max_hi; arr_n++ }
     elif bo < esc_cut: esc_cut = bo
-  cand_o uint[16]; cand_ld uint[16]; cand_st uint[16]; cn = 0; bad_s uint[4] = [0, 0, 0, 0]
+  // Same-width accesses to distinct fields cannot overlap. Reject mixed widths within an 8-byte lane.
+  cand_o uint[16]; cand_sh uint[16]; score uint[16]; written bool[16]; cn = 0; bad_s uint[4] = [0, 0, 0, 0]
   trust:
    for k in top..(back + 1):
     w = wp[k] as uint; if w == 0 || w == 0xd503201f: continue
     p = fp_acc9_pack(w); if p == 0: continue
     kd = p & 3; off = (p >> 8) & 0xffff; sz = p >> 24
     if kd == 3 || off >= 2048 { for z..4 { bad_s[z] = 0xffffffffffffffff }; break }
-    is_x64 = ((w & 0xffc00000) == 0xf9400000 || (w & 0xffc00000) == 0xf9000000) && (off & 7) == 0 && (w & 31) != 29 && ((w & 0x00400000) == 0 || (w & 31) < 31)
+    sh = w >> 30; op = (w >> 22) & 3
+    scalar = (w & 0x3f000000) == 0x39000000 && op != 3 && !(op == 2 && sh == 3) && (w & 31) != 29 && (op == 0 || (w & 31) < 31)
     s0 = off >> 3; s1 = (off + sz - 1) >> 3; if s1 >= 256: s1 = 255
-    if !is_x64 || off < 16 { for s in s0..(s1 + 1) { bad_s[s >> 6] |= 1 << (s & 63) }; continue }
-    fd = 16; for q..cn { if cand_o[q] == off { fd = q; break } }
-    if fd == 16 && cn < 16 { fd = cn; cand_o[cn] = off; cand_ld[cn] = 0; cand_st[cn] = 0; cn++ }
-    if fd < 16 { if kd == 1 { cand_ld[fd]++ } else { cand_st[fd]++ } }
-  po uint[8]; pr byte[8]; pwb bool[8]; pn = 0
+    if !scalar || off < 16 { for s in s0..(s1 + 1) { bad_s[s >> 6] |= 1 << (s & 63) }; continue }
+    fd = 16
+    for q..cn:
+     if (cand_o[q] >> 3) == s0 && cand_sh[q] != sh: bad_s[s0 >> 6] |= 1 << (s0 & 63)
+     if cand_o[q] == off { fd = q; break }
+    if fd == 16 && cn < 16 { fd = cn; cand_o[cn] = off; cand_sh[cn] = sh; score[cn] = 0; written[cn] = false; cn++ }
+    if fd < 16:
+     score[fd]++
+     if kd == 2:
+      written[fd] = true
+      // An adjacent store can turn a two-field conditional update into two selects.
+      if k > top && is_frame_store10(wp[k - 1] as uint): score[fd]++
+  po uint[8]; psh uint[8]; pr byte[8]; pwb bool[8]; pn = 0
   for q..cn:
-   o = cand_o[q]; s = o >> 3
-   if cand_st[q] == 0 || cand_ld[q] + cand_st[q] < 2 || (bad_s[s >> 6] & (1 << (s & 63))) != 0 || o + 8 > esc_cut: continue
+   o = cand_o[q]; s = o >> 3; width = 1 << cand_sh[q]
+   if !written[q] || score[q] < 2 || (bad_s[s >> 6] & (1 << (s & 63))) != 0 || o + width > esc_cut: continue
    ov = false
    for a..arr_n:
-    if o < arr_hi[a] && o + 8 > arr_lo[a] { ov = true; break }
+    if o < arr_hi[a] && o + width > arr_lo[a] { ov = true; break }
    if ov || free_m == 0 || pn >= 8: continue
+   // Keep one scratch register for address hoisting before promoting a narrow field.
+   if width < 8 && (free_m & (free_m - 1)) == 0: continue
    rf = ctz(free_m); free_m &= free_m - 1; need_wb = false
    trust:
     for k in body..tot:
      if k >= top && k <= back: continue
      w = wp[k] as uint; if w == 0 || w == 0xd503201f: continue
      p = fp_acc9_pack(w); kd = p & 3; off = (p >> 8) & 0xffff; sz = p >> 24
-     if kd == 3 || (kd == 1 && off < o + 8 && off + sz > o) { need_wb = true; break }
-   po[pn] = o; pr[pn] = rf as byte; pwb[pn] = need_wb; pn++
+     if kd == 3 || (kd == 1 && off < o + width && off + sz > o) { need_wb = true; break }
+   po[pn] = o; psh[pn] = cand_sh[q]; pr[pn] = rf as byte; pwb[pn] = need_wb; pn++
   if pn == 0: continue
   ph word[8]; wb word[8]; wb_n = 0
   trust:
    for q..pn:
-    o = po[q]; rf = pr[q] as uint; imm = (o >> 3) << 10
-    ph[q] = (0xf94003a0 | imm | rf) as word
-    if pwb[q] { wb[wb_n] = (0xf90003a0 | imm | rf) as word; wb_n++ }
+    o = po[q]; rf = pr[q] as uint; sh = psh[q]
+    st = 0x390003a0 | (sh << 30) | ((o >> sh) << 10) | rf
+    ph[q] = (st | 0x00400000) as word
+    if pwb[q] { wb[wb_n] = st as word; wb_n++ }
    for k in top..(back + 1):
     w = wp[k] as uint
-    if (w & 0xffc003e0) != 0xf94003a0 && (w & 0xffc003e0) != 0xf90003a0: continue
-    o = ((w >> 10) & 0xfff) << 3; rt = w & 31
+    if (w & 0x3f0003e0) != 0x390003a0: continue
+    o = ((w >> 10) & 0xfff) << (w >> 30)
     for q..pn:
      if po[q] == o:
-      rf = pr[q] as uint
-      wp[k] = (if (w & 0x00400000) != 0: 0xaa0003e0 | (rf << 16) | rt else: 0xaa0003e0 | (rt << 16) | rf) as word
+      wp[k] = _slot_op(w, pr[q] as uint)
       break
   if wb_n > 0: splice_ph(words, fixups, trap_brs, sw, tot, sf, st_tr, back + 1, 0, wb.ptr, wb_n)
   splice_ph(words, fixups, trap_brs, sw, words.len - sw, sf, st_tr, top, back, ph.ptr, pn)

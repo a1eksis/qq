@@ -422,6 +422,7 @@ impl Checker<'_> {
             match self.lookup_enum_method(call.arena, eid, name, &inferred, call.span, ctx.report) { Some(f) => f, None => return self.mono_limit_hit.then(|| { self.check_args_untyped(ctx, call); self.types.error }) }
         };
         self.check_method_privacy(ctx.module, fid, name, call.span, ctx.report);
+        if let Some(r) = recv { self.check_packed_recv(call.arena, ctx, r, call.span); }
         if ctx.report {
             let res = recv.map_or(ExprRes::Fn(fid), |r| ExprRes::MethodCall { recv: r, func: fid });
             self.expr_res.insert(call.callee, res.clone());

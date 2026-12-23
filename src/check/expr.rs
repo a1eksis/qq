@@ -353,6 +353,15 @@ impl Checker<'_> {
         self.place_qualifiers(arena, ctx, id).0
     }
 
+    pub(super) fn check_packed_recv(&mut self, arena: &Arena, ctx: &FnCtx, recv: ExprId, span: Span) {
+        if !ctx.report { return; }
+        let rt = self.expr_ty[recv.0 as usize];
+        if rt == NO_TY || matches!(self.types.get(rt), Ty::Ptr { .. }) { return; }
+        if self.place_qualifiers(arena, ctx, recv).1 && self.types.layout(rt).align > 1 {
+            self.diags.error("E116", span, "cannot call method on unaligned packed struct field");
+        }
+    }
+
     fn check_ident(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, name: &str, (exp_in, mode): (Option<TyId>, u8), span: Span) -> TyId {
         let as_callee = mode & MODE_CALLEE != 0;
         if let Some(t) = ctx.lookup(name) { if ctx.report { self.expr_res.insert(id, ExprRes::Local(name.to_string())); } return t; }

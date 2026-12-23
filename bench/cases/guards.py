@@ -396,6 +396,63 @@ direct_idx(p *Row) int: p.arr[0] + p.arr[1]
 """, selfhost_strict=True,
     ),
     Case(
+        "packed_method_recv_err", "cap", "check", "err:E116",
+        """import std/str
+struct S: x int
+S.bump(): x += 1
+S.get() int: x
+S.id<T>(v T) T: v
+enum E: A(x int), B
+E.get() int:
+ match self:
+  .A(x): x
+  .B: 0
+packed struct Inner: tag byte, s S
+packed struct Q: tag byte, s S, e E, inner Inner, items S[2]
+packed struct P: tag byte, b str.Buf, v Vec<uint>
+mut_call(q *Q): q.s.bump()
+read_call(q *Q) int: q.s.get()
+gen_expl(q *Q) int: q.s.id<int>(5)
+gen_inf(q *Q) int: q.s.id(5)
+enum_call(q *Q) int: q.e.get()
+buf_call(p *P) uint: p.b.as_str().len
+vec_call(p *P) uses alloc: p.v.push(1)
+via_with(q *Q) { with(q); s.bump() }
+Q.via_self(): s.bump()
+nested(q *Q): q.inner.s.bump()
+indexed(q *Q): q.items[0].bump()
+in_trust(q *Q): trust { q.s.bump() }
+""", min_count=12, must_contain=("cannot call method on unaligned packed struct field",), selfhost_strict=True,
+    ),
+    Case(
+        "packed_method_recv_align1_and_copy_ok", "cap", "check", "pass",
+        """import std/str
+struct S: x int
+S.bump(): x += 1
+packed struct Inner: a byte, b int
+Inner.bump(): b += 1
+Inner.get() int: b
+packed struct Outer: tag byte, inner Inner, s S, link *S
+packed struct P: tag byte, b str.Buf, v Vec<uint>
+take_str(s str) uint: s.len
+take_slice(xs const []uint) uint: xs.len
+Outer.run() int:
+ inner.bump()
+ inner.get()
+align1(o *Outer) int:
+ o.inner.bump()
+ o.run()
+via_ptr(o *Outer): o.link.bump()
+via_copy(o *Outer) int:
+ tmp = o.s
+ tmp.bump()
+ tmp.x
+via_view(p *P) uint:
+ n = take_str(p.b) + take_slice(p.v) + p.v.len
+ n + (if p.b == "hi": 1 else: 0)
+""", selfhost_strict=True,
+    ),
+    Case(
         "loop_binding_copy", "cap", "check", "pass",
         """write(p *uint): *p=2
 read(p const *uint) uint: *p

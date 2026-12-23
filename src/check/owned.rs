@@ -150,6 +150,7 @@ impl Checker<'_> {
         self.prepare_erased();
         let fid = self.types.owned_invoke(sid)?;
         self.non_generic(ctx, site);
+        self.check_packed_recv(site.arena, ctx, site.callee, site.span);
         if ctx.report { self.owned.calls.push((site.id, site.callee, fid)); }
         Some(self.finish_fn_call(ctx, fid, site))
     }

@@ -244,7 +244,10 @@ finish_fn_call(fc *chk.FnCtx, id uint, ex Expr, fid uint, exp uint=NO, by_type b
  ev = safety_flags.map_entry_val(fc.sm, fid)
  if ev != NO && safety_chk.has_no_empty_std(fc.sm, fc.module, ev, 0): fc.eff |= EFF_MEM
  if fc.sm.einfo[ex.a].rk == RK_METHOD:
-  if fc.sm.einfo[ex.a].r2 == 0: closure.retire_place(fc,fc.sm.ctx.exprs[ex.a].a)
+  if fc.sm.einfo[ex.a].r2 == 0 {
+   check_packed_recv(fc, fc.sm.ctx.exprs[ex.a].a, ex)
+   closure.retire_place(fc,fc.sm.ctx.exprs[ex.a].a)
+  }
   if ex.ival != 0 && fc.sm.einfo[ex.a].r2 == 0: fstr.guard_arg(fc, fc.sm.ctx.exprs[ex.a].a, ex.d, ex.d + ex.ival)
   if fstr.can_fuse_push(fc.sm, fid, ex): return fstr.check_push_fstr(fc, id, ex, fid)
  _check_args(fc, id, ex, f.par_s, f.par_n, f.name, exp)
@@ -272,6 +275,13 @@ check_method(fc *chk.FnCtx,fid uint,name str,at Expr) uses alloc mem io:
  if fc.report && imports.hidden_fn(fc.sm,fc.module,fid,name):
   sm=fc.sm
   err_code(sm.ctx,"E113",at.file,at.line,at.col,pool.join3(&sm.ctx.sp,"'",name,"' is private"))
+
+check_packed_recv(fc *chk.FnCtx, recv uint, ex Expr) uses alloc mem io:
+ if !fc.report || recv == NO: return
+ rt = fc.sm.einfo[recv].ty
+ if rt >= fc.sm.tys.len || fc.sm.is_ptr(rt): return
+ if (safety_util.place_flags(fc, recv) & safety_util.PLACE_PACKED) != 0 && fc.sm.ty_align(rt) > 1:
+  err_code(fc.sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot call method on unaligned packed struct field")
 
 check_iface_box(fc *chk.FnCtx, eid uint, fr uint, to uint, fi uint, ln uint, col uint) uint uses alloc mem io:
  if fc.report && fr==T_U64 && to!=fr && to!=NO && eid!=NO:

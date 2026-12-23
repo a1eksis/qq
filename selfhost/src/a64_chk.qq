@@ -203,34 +203,59 @@ pkg store_slice(g *AGen, d, dst, ptr, count uint) uses alloc:
 
 // The fast path reads the header after both bounds. Even a call-free atomic can change it.
 _read_only_bound(sm *tys.Sema, id uint) bool uses mem:
- id == NO || a64_reg.can_simple(sm, id, sm.einfo[id].ty) || bk_util.pure_drop(sm, id)
+ if id == NO || a64_reg.can_simple(sm, id, sm.einfo[id].ty) || bk_util.pure_drop(sm, id): return true
+ // A variable window end such as i + window.len can also be evaluated before the header.
+ e = sm.ctx.exprs[id]
+ e.kind == EK_BINARY && (e.a in BO_ADD, BO_SUB, BO_MUL) && a64_reg.can_simple(sm, e.b, tys.T_U64) && a64_reg.can_simple(sm, e.c, tys.T_U64)
 
 _bound_reg(g *AGen, id uint) uint:
  if id == NO: 31 elif a64_reg.is_noop_cast(g.sm, g.sm.einfo[id].ty, tys.T_U64): a64_reg.pinned_read(g, id) else: 0
 
-/// Return the registers for a local subview. With no element size, emit only the checks.
-pkg local_slice_pair(g *AGen, eid uint, ex Expr, esz ?uint) ?(uint,uint) uses alloc mem:
- sm = g.sm; base = sm.einfo[ex.a]
- if sm.ctx.exprs[ex.a].kind != EK_IDENT || base.rk != tys.RK_LOCAL: return none
+struct _View: id, ptr, len, off, lo, hi, width uint
+
+// Decide eligibility without emitting anything. A second argument can still decline.
+_plan(g *AGen, id uint, ex Expr, esp uint) ?_View uses mem:
+ sm = g.sm
+ if !(ex.kind in EK_IDENT, EK_SLICE): return none
+ root = if ex.kind == EK_IDENT: id else: ex.a
+ base = sm.einfo[root]
+ if sm.ctx.exprs[root].kind != EK_IDENT || base.rk != tys.RK_LOCAL: return none
  if !sm.is_slice_like(base.ty) && (sm.tys[base.ty].kind != tys.K_STRUCT || sm.vec_buf_elem(base.ty) == NO): return none
  lid = base.r1; ptr = 14; len = 16; off = g.loc_off[lid]
  split = is_sp_param(g, lid)
  if split:
   ptr = g.loc_reg[g.sp_ptr[lid]]; len = g.loc_reg[g.sp_len[lid]]
-  if ptr == 0 || len == 0: return none
+  if ptr == 0 && g.loc_off[g.sp_ptr[lid]] == 0 || len == 0 && g.loc_off[g.sp_len[lid]] == 0: return none
  elif off == 0 || off > 504 || (off & 7) != 0 || is_ptr_param(g, lid) || is_sroa_loc(g, lid) || g.loc_reg[lid] != 0: return none
+ if split: off = 0
+ if ex.kind == EK_IDENT: return _View{id,ptr,len,off,31,31,0}
  if !_read_only_bound(sm, ex.b) || !_read_only_bound(sm, ex.c): return none
  lo = _bound_reg(g, ex.b); hi = _bound_reg(g, ex.c)
- save = lo == 0 && hi == 0
- if save && g.esp >= g.esp_lim: return none
+ width = 0
+ if lo != 0 && lo != 31 && hi == 0:
+  delta = bk_util.slice_addend(sm, ex)
+  if delta != NO: width = _bound_reg(g, delta)
+ if lo == 0 && hi == 0 && esp >= g.esp_lim: return none
+ _View{id,ptr,len,off,lo,hi,width}
+
+_emit(g *AGen, v _View, esz ?uint, addr uint) (uint,uint) uses alloc mem:
+ eid = v.id; ex = g.sm.ctx.exprs[eid]
+ ptr = v.ptr; len = v.len; off = v.off; split = off == 0
+ lo = v.lo; hi = v.hi; width = v.width; save = lo == 0 && hi == 0
  if lo == 0:
   p0 = g.a.pos(); emit_coerce(g, ex.b, tys.T_U64, 0)
   lo = if save: 9 + g.esp else: 17; a64_opt3.mov_from_x0(&g.a, lo, p0)
  if save: g.esp++
- if hi == 0: emit_coerce(g, ex.c, tys.T_U64, 0)
+ if hi == 0 && width == 0: emit_coerce(g, ex.c, tys.T_U64, 0)
  if save: g.esp--
- check = !g.unchecked && !is_elid(g, eid)
- if esz == none:
+ check = ex.kind == EK_SLICE && !g.unchecked && !is_elid(g, eid)
+ if split && (ptr == 0 || len == 0):
+  lid = g.sm.einfo[if ex.kind == EK_IDENT: eid else: ex.a].r1
+  if ptr == 0 && esz != none { ptr = 14; ld_loc(g,ptr,g.sp_ptr[lid],tys.T_U64) }
+  if len == 0 && (check || hi == 31 && esz != none):
+   len = if hi == 31: 15 else: 16
+   ld_loc(g,len,g.sp_len[lid],tys.T_U64)
+ elif esz == none:
   if !split && check && (lo != 31 || hi != 31): ld64_fp(g, len, off + 8)
  elif !split:
   g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }
@@ -238,16 +263,42 @@ pkg local_slice_pair(g *AGen, eid uint, ex Expr, esz ?uint) ?(uint,uint) uses al
   g.a.ldp_off(ptr, len, a64_asm.FP, off as int)
  count = if hi == 31: len else: hi
  if lo != 31:
-  // SUBS also checks hi >= lo. Keep carry set only when len >= hi as well.
+  // For lo..lo+width check the carry from addition and keep width in its original register.
   if check:
-   g.a.subs(15, count, lo)
-   if hi != 31: g.a.ccmp(len, hi, 0, a64_asm.CC_HS)
+   if width != 0 { g.a.adds(0, lo, width); g.a.ccmp(len, 0, 0, a64_asm.CC_LO) }
+   else:
+    g.a.subs(15, count, lo)
+    if hi != 31: g.a.ccmp(len, hi, 0, a64_asm.CC_HS)
    emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LO, 0)
   if scale = esz:
-   if !check: g.a.sub(15, count, lo)
-   emit_scale_add(&g.a, 14, ptr, lo, 16, scale); ptr = 14; count = 15
+   if !check && width == 0: g.a.sub(15, count, lo)
+   emit_scale_add(&g.a, addr, ptr, lo, 16, scale); ptr = addr
+   count = if width != 0: width else: 15
  elif check && hi != 31 { g.a.cmp(hi, len); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
  (ptr, count)
+
+/// Return the registers for a local subview. With no element size, emit only the checks.
+pkg local_slice_pair(g *AGen, eid uint, ex Expr, esz ?uint) ?(uint,uint) uses alloc mem:
+ plan = _plan(g, eid, ex, g.esp) else return none
+ _emit(g, plan, esz, 14)
+
+// Evaluate both views in source order. X9 and X10 become the vector cursors.
+pkg windows(g *AGen, eid, elem, axis uint) ?uint uses alloc mem:
+ sm = g.sm; call = sm.ctx.exprs[eid]; ci = sm.einfo[eid]
+ a = sm.ctx.cargs[call.d].val; b = sm.ctx.cargs[call.d+1].val
+ x = sm.ctx.exprs[a]; y = sm.ctx.exprs[b]
+ if g.esp_lim < 3 || !(x.kind == EK_SLICE || y.kind == EK_SLICE): return none
+ l = _plan(g, a, x, 0) else return none
+ r = _plan(g, b, y, 3) else return none
+ left = sm.arg_slot(ci.ord_s, ci.ord_n, 0) == axis; size = sm.ty_size(elem)
+ p, n = _emit(g, l, size, 9); g.a.mov_reg(9, p)
+ if n == 0 || n >= 14 && n <= 17 { g.a.mov_reg(11,n); n = 11 }
+ g.esp = 3
+ q, m = _emit(g, r, size, 10); g.a.mov_reg(10, q)
+ g.esp = 0
+ count = if left: n else: m
+ if !g.unchecked && n != m { g.a.cmp(if left: m else: n, count); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LO, 0) }
+ count
 
 /// Emits `EK_SLICE` (`a[lo..hi]`) into `dst` (or a new 16B stack slot), returning its address in `X0`.
 /// For non-pointer sequences when `!g.unchecked`, enforces `lo <=u hi && hi <=u len` (`TRAP_BOUNDS`).

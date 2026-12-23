@@ -1,22 +1,36 @@
 /// Widening integer sums and products on contiguous views.
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
-struct _Input: lid, elem uint, check bool
+struct _Input: lid, elem, access uint
+struct _Dot: acc, ty uint, x, y _Input
 
 _width(bits uint) uint: if bits == 32: 64 else: bits*4
 
-_input(g *AGen, id, iv, ty uint) ?_Input uses mem:
- sm = g.sm; cast = sm.ctx.exprs[id]
+_input(sm *Sema, id, iv, ty uint) ?_Input uses mem:
+ cast = sm.ctx.exprs[id]
  if cast.kind != EK_CAST || sm.einfo[id].ty != ty: return none
  idx = sm.ctx.exprs[cast.b]
  if idx.kind != EK_INDEX || idx.flag || !bk_util.is_local(sm, idx.b, iv): return none
  elem = sm.einfo[cast.b].ty; el = sm.tys[elem]
  if el.kind != K_INT || _width(el.a) != sm.tys[ty].a: return none
  base = sm.einfo[idx.a]
- if sm.ctx.exprs[idx.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES): return none
- lid = base.r1
- if !is_sp_param(g, lid) && (is_ptr_param(g, lid) || g.loc_off[lid] == 0 || (g.loc_nopin[lid]&2) != 0): return none
- _Input{lid, elem, a64_chk.idx_needs_chk(g, cast.b, idx)}
+ if sm.ctx.exprs[idx.a].kind != EK_IDENT || base.rk != RK_LOCAL || !sm.is_slice_like(base.ty): return none
+ _Input{base.r1, elem, cast.b}
+
+_stable(g *AGen, lid uint) bool:
+ is_sp_param(g, lid) || (!is_ptr_param(g, lid) && g.loc_off[lid] != 0 && (g.loc_nopin[lid]&2) == 0)
+
+_dot(sm *Sema, st Stmt, iv uint) ?_Dot uses mem:
+ if st.flag || st.d != 1 || st.filter != NO || a64_reg.small_imm(sm, st.a) != 0: return none
+ s = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if s.kind != SK_ASSIGN || s.b != AO_ADD: return none
+ acc = sm.einfo[s.a]; ty = acc.ty; mul = sm.ctx.exprs[s.c]
+ if sm.ctx.exprs[s.a].kind != EK_IDENT || acc.rk != RK_LOCAL || acc.r1 == iv: return none
+ if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.einfo[s.c].ty != ty || mul.kind != EK_BINARY || mul.a != BO_MUL: return none
+ l = _input(sm, mul.b, iv, ty) else return none
+ r = _input(sm, mul.c, iv, ty) else return none
+ if l.elem != r.elem: return none
+ _Dot{acc.r1,ty,l,r}
 
 // Load each view once. Reuse an existing length register when checking the trip count.
 _source(g *AGen, lid, ptr, len uint, check bool) uint uses alloc:
@@ -37,9 +51,11 @@ _load(a *Asm, v, p, n uint) uses alloc:
   // Post-indexed scalar loads zero all higher lanes in the vector.
   op = if n == 16: 0x3cc00400 else: 0x3c400400|(ctz(n) << 30)
   a.emit(op|(n << 12)|(p << 5)|v)
- else:
-  if n == 64: a.ldp_q_off(v+2, v+3, p, 32)
-  a.ldp_q_post(v, v+1, p, n as int)
+ elif n == 64:
+  a.ldp_q_off(v, v+1, p, 0)
+  a.ldp_q_off(v+2, v+3, p, 32)
+  a.add_imm(p,p,64)
+ else: a.ldp_q_post(v, v+1, p, n as int)
 
 struct _Fold: prod, sum uint, wide, dot, same, signed, words, once bool
 
@@ -74,25 +90,22 @@ _block(a *Asm, f _Fold, n uint) uses alloc:
    a.rrr(mul, 24, x, y); a.emit(add|(24 << 5)|i)
    if n > 8 { a.rrr(mul|0x40000000, 25, x, y); a.emit(add|(25 << 5)|i) }
 
-/// Run complete blocks and partial vectors. Failed size or length checks use the original loop.
-try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
- if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || st.flag || st.d != 1 || ir == 0 || ir == er: return false
- sm = g.sm; s = sm.ctx.stmts[sm.ctx.ids[st.c]]
- if s.kind != SK_ASSIGN || s.b != AO_ADD || a64_reg.small_imm(sm, st.a) != 0: return false
- acc = sm.einfo[s.a]; ty = acc.ty; mul = sm.ctx.exprs[s.c]
- if sm.ctx.exprs[s.a].kind != EK_IDENT || acc.rk != RK_LOCAL || acc.r1 == iv || g.loc_nopin[acc.r1] != 0: return false
- if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.einfo[s.c].ty != ty || mul.kind != EK_BINARY || mul.a != BO_MUL: return false
- ar = g.loc_reg[acc.r1]; if ar == 0 || ar == er || ar == ir: return false
- l = _input(g, mul.b, iv, ty) else return false
- r = _input(g, mul.c, iv, ty) else return false
- if l.elem != r.elem: return false
+// A complete reduction bypasses the scalar loop. NO means no fallback is needed.
+try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) ?uint uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || ir == 0 || ir == er: return none
+ sm = g.sm; d = _dot(sm, st, iv) else return none
+ l = d.x; r = d.y; ty = d.ty
+ if g.loc_nopin[d.acc] != 0 || !_stable(g,l.lid) || !_stable(g,r.lid): return none
+ ar = g.loc_reg[d.acc]; if ar == 0 || ar == er || ar == ir: return none
  shift = _shift(sm, l.elem)
  if ecv != 0: end = ecv
- if end < (1 << shift): return false
+ if end < (1 << shift): return none
  dynamic = end > 0xfff && ecv == 0
  same = l.lid == r.lid
- ll = _source(g, l.lid, 9, 14, l.check || (same && r.check))
- rl = if same: 0 else: _source(g, r.lid, 10, 15, r.check)
+ lc = a64_chk.idx_needs_chk(g, l.access, sm.ctx.exprs[l.access])
+ rc = a64_chk.idx_needs_chk(g, r.access, sm.ctx.exprs[r.access])
+ ll = _source(g, l.lid, 9, 14, lc || (same && rc))
+ rl = if same: 0 else: _source(g, r.lid, 10, 15, rc)
  if er == 0:
   er = 16
   if end > 0xfff: ld64_fp(g, er, eslot) else: g.a.movz(er, end, 0)
@@ -106,8 +119,37 @@ try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
   pending = true
  slow = if pending: g.a.reserve() else: NO
  _vectors(g, ty, l.elem, ir, er, if dynamic: NO else: end, ar, 0, same)
- g.a.mov_reg(ir, er)
- if slow != NO: g.a.patch_cc_here(slow, CC_LO)
+ if slow == NO: return NO
+ done = g.a.reserve()
+ g.a.patch_cc_here(slow, CC_LO)
+ done
+
+_RESULT = 31 // No incoming accumulator. Return the reduced value directly.
+
+// Fuse a local window with a pure reduction, avoiding two transient slice headers per call.
+pkg inline_dot(g *AGen, eid, fid uint) bool uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || g.loops.len == 0: return false
+ sm = g.sm; f = &sm.fns[fid]
+ if f.recv != NO || f.par_n != 2 || f.nlocals != 4 || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO: return false
+ body = f.body_s; params = f.par_s; ret = f.ret
+ first = sm.ctx.ids[body]; init = sm.ctx.stmts[first]; info = sm.sinfo[first]
+ seed = if init.kind == SK_DECL: init.b elif init.kind == SK_ASSIGN && init.b == AO_SET && info.is_new: init.c else: NO
+ if seed == NO || info.var_id != 2 || a64_reg.small_imm(sm, seed) != 0: return false
+ last = a64_leaf.body_expr(sm, sm.ctx.ids[body+2])
+ if last == NO || !bk_util.is_local(sm, last, 2): return false
+ mid = sm.ctx.ids[body+1]; st = sm.ctx.stmts[mid]
+ if st.kind != SK_FOR_RANGE || st.f != 0 || sm.sinfo[mid].var_id != 3: return false
+ d = _dot(sm, st, 3) else return false
+ if d.acc != 2 || d.ty != ret || d.x.lid+d.y.lid != 1: return false
+ k = a64_inl.len_local(sm, st.b)
+ if k >= 2: return false
+ for j..2:
+  arg = sm.call_arg(eid,j)
+  if sm.einfo[arg].ty != sm.fparams[params+j].ty || drop_plan.has_temp(sm,arg) || drop_plan.expr_acts(sm,arg).1 != 0: return false
+ count = a64_chk.windows(g, eid, d.x.elem, k) else return false
+ view = sm.ctx.exprs[sm.call_arg(eid,k)]
+ end = if view.kind == EK_SLICE: a64_opt3.small_slice_len(sm,view) else: NO
+ _vectors(g, d.ty, d.x.elem, 16, count, end, _RESULT, 0, false)
  true
 
 _term(sm *Sema, id, iv, tmp, ty uint) bool:
@@ -163,22 +205,16 @@ _vectors(g *AGen, ty, elem, ir, er, end, prod, sum uint, same bool) uses alloc:
  dynamic = end == NO
  // macOS arm64 includes DotProd. Generic Linux uses baseline Advanced SIMD.
  f = _Fold{prod, sum, wide, !wide && !g.is_linux, same, g.sm.is_signed(elem), shift == 4, (end >> shift) == 1}
- split = f.words && prod != 0 && !f.once
- if !f.once: g.a.lsr_imm(ir, er, shift)
- if prod != 0 && !(f.words && f.once) { for i..4: g.a.movi_16b_0(i) }
+ if (end >> shift) > 1: g.a.lsr_imm(ir, er, shift)
+ init = prod != 0 && !(f.words && f.once)
+ if init { for i..2: g.a.movi_16b_0(i) }
  if sum != 0:
   if f.dot: g.a.emit(0x4f00e43a) // MOVI V26.16B, #1
-  for i..4: g.a.movi_16b_0(4 + i)
+  for i..2: g.a.movi_16b_0(4 + i)
  skip = if dynamic: g.a.reserve() else: NO
- if split { for i..4: g.a.movi_16b_0(24+i) }
- if !f.once: g.a.align16()
- top = g.a.pos()
- _block(&g.a, f, 64)
- if !f.once { g.a.subs_imm(ir, ir, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int)) }
- if split { for i..4: g.a.rrr(0x4ee08400, i, i, 24+i) }
- if skip != NO: g.a.patch_cbz_here(skip, ir)
+ if end >= (1 << shift): _blocks(&g.a, f, ir, dynamic, init)
  done = NO; aligned = NO
- if dynamic { g.a.tst_imm(er, 0x1000 | (shift - 1)); done = g.a.reserve() }
+ if dynamic { g.a.tst_imm(er, 0x1000 | (shift - 1)); done = g.a.reserve(); g.a.patch_cbz_here(skip, ir) }
  for k in 1..=shift:
   if !dynamic && (end & (1 << (shift - k))) == 0: continue
   if dynamic && k == 4 && shift > 4 { g.a.tst_imm(er, 0x1000 | (shift - 4)); aligned = g.a.reserve() }
@@ -190,11 +226,36 @@ _vectors(g *AGen, ty, elem, ir, er, end, prod, sum uint, same bool) uses alloc:
  if prod != 0: _finish(g, ty, prod, 0)
  if sum != 0: _finish(g, ty, sum, 4)
 
+_blocks(a *Asm, f _Fold, ir uint, dynamic, init bool) uses alloc:
+ split = f.words && f.prod != 0 && !f.once
+ last = NO
+ if dynamic && split && f.sum == 0:
+  f.once = true; _block(a, f, 64); f.once = false
+  a.subs_imm(ir, ir, 1); last = a.reserve()
+ elif init { for i in 2..4: a.movi_16b_0(i) }
+ if f.sum != 0 { for i in 2..4: a.movi_16b_0(4+i) }
+ if split { for i..4: a.movi_16b_0(24+i) }
+ if !f.once: a.align16()
+ top = a.pos()
+ _block(a, f, 64)
+ if !f.once { a.subs_imm(ir, ir, 1); a.b_cc(CC_NE, (top as int) - (a.pos() as int)) }
+ if split { for i..4: a.rrr(0x4ee08400, i, i, 24+i) }
+ if last != NO: a.patch_cc_here(last, CC_EQ)
+ // Only whole blocks need four accumulators. Fold into the tail pair before rejoining.
+ add = if f.wide: 0x4ee08400 else: 0x4ea08400
+ for i..2:
+  if f.prod != 0: a.rrr(add, i, i, i+2)
+  if f.sum != 0: a.rrr(add, 4+i, 4+i, 6+i)
+
 _finish(g *AGen, ty, ar, b uint) uses alloc:
  wide = g.sm.tys[ty].a == 64
  add = if wide: 0x4ee08400 else: 0x4ea08400
- g.a.rrr(add, b, b, b + 1); g.a.rrr(add, b + 2, b + 2, b + 3); g.a.rrr(add, b, b, b + 2)
+ g.a.rrr(add, b, b, b + 1)
  g.a.emit((if wide: 0x4ee0bc00 else: 0x4eb1b800)|(b << 5)|b) // ADDP.2D or ADDV.4S
+ if ar == _RESULT:
+  g.a.fmov_from(wide, 0, b)
+  if !wide && g.sm.is_signed(ty): g.a.sxtw(0, 0)
+  return
  g.a.fmov_from(wide, 14, b)
  if wide: g.a.add(ar, ar, 14)
  else:

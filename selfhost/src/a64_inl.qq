@@ -247,7 +247,7 @@ pkg loop_callback(g *AGen, fid uint) ?Callback uses mem:
   if a64_leaf.can_inline_fn(sm, fid, target, false, false): return Callback{fid,i,target}
  none
 
-_len_local(sm *Sema, id uint) uint:
+pkg len_local(sm *Sema, id uint) uint:
  e = sm.ctx.exprs[id]
  if e.kind != EK_FIELD || sm.einfo[id].rk != RK_SLICE_LEN || sm.einfo[id].r1 != NO: return NO
  if sm.ctx.exprs[e.a].kind == EK_IDENT && sm.einfo[e.a].rk == RK_LOCAL: sm.einfo[e.a].r1 else: NO
@@ -258,8 +258,8 @@ _fixed_range(g *AGen, ex Expr, ei ExprInfo, id uint) bool uses alloc mem:
  if cond.kind != EK_BINARY || cond.a != BO_LOR: return false
  a = sm.ctx.exprs[cond.b]; b = sm.ctx.exprs[cond.c]
  if a.kind != EK_BINARY || a.a != BO_GT || b.kind != EK_BINARY || b.a != BO_LT: return false
- src = _len_local(sm, a.c); sub = sm.ctx.exprs[b.b]; n = sm.ctx.exprs[b.c]; off = sm.einfo[a.b]
- if src == NO || sub.kind != EK_BINARY || sub.a != BO_SUB || _len_local(sm, sub.b) != src: return false
+ src = len_local(sm, a.c); sub = sm.ctx.exprs[b.b]; n = sm.ctx.exprs[b.c]; off = sm.einfo[a.b]
+ if src == NO || sub.kind != EK_BINARY || sub.a != BO_SUB || len_local(sm, sub.b) != src: return false
  if off.ty != T_U64 || off.rk != RK_LOCAL || sm.ctx.exprs[a.b].kind != EK_IDENT || !bk_util.is_local(sm, sub.c, off.r1): return false
  if n.kind != EK_INT || n.ival > 4095 || sm.einfo[b.c].ty != T_U64: return false
  for i..ex.ival:
@@ -368,6 +368,7 @@ try_inline_ext(g *AGen, eid uint, ex Expr, ei ExprInfo, dst uint) bool uses allo
   if !ok && ((g.loops.len == 0 && n != 1) || (g.leaf_mask & 32768) != 0 || !a64_opt8.try_inline_void_wide(g, eid, ex, ei, ci)): return false
  else:
   ok = small && ((n == 1 && _try_inline_cold_if(g, ex, ei, ci)) || try_inline_call(g, ex, ei, ci, dst) || a64_opt16.try_inline_1call_wrap(g, ex, ei, ci))
+  if !ok && n == 3 && ci.rk == RK_FN && ex.ival == 2: ok = a64_reduce.inline_dot(g, eid, fid)
   if !ok && !a64_opt13.try_inline_leaf_loop(g, ex, ei, ci) && !a64_opt8.try_inline_iter_reduce(g, eid, ex, ei, ci) && !a64_scan.try_inline_until(g, eid): return false
  if g.clean.len > cb: drop_temp.a64_finish_call(g, ex, cb, false)
  emit_expr_acts(g, eid); true

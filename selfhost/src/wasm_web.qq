@@ -166,7 +166,8 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features) uses 
  if features.gamepad:
   sb.push(" const gamepads=()=>{const n=doc.defaultView&&doc.defaultView.navigator;try{return n&&typeof n.getGamepads==='function'?(n.getGamepads()||[]):[]}catch(_){return[]}};\n")
   sb.push(" const padNum=(v)=>{v=+v;return Number.isFinite(v)?v:0};\n")
- sb.push(" const rgbaCss=(c)=>{const u=c>>>0;return 'rgba('+(u&255)+','+((u>>>8)&255)+','+((u>>>16)&255)+','+(((u>>>24)&255)/255)+')';};\n")
+ if wasm_web_features.has(features, "web_fill_rect") || wasm_web_features.has(features, "web_fill_text"):
+  sb.push(" const rgbaCss=(c)=>{const u=c>>>0;return 'rgba('+(u&255)+','+((u>>>8)&255)+','+((u>>>16)&255)+','+(((u>>>24)&255)/255)+')';};\n")
  sb.push(" const els=[null],elIds=new Map(),ctxs=[null],ctxIds=new Map();\n")
  sb.push(" const regEl=(e)=>{if(!e)return 0;const k=elIds.get(e);if(k!==undefined)return k;const id=els.length;els.push(e);elIds.set(e,id);return id;};\n")
  sb.push(" const getEl=(id)=>els[id>>>0]||null;\n")
@@ -204,7 +205,8 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features) uses 
  sb.push("   const b=enc.encode(v),p=allocStr(b);try{\n")
  sb.push("    if(invoke===undefined)callCb(ci,BigInt(p),BigInt(b.length));else callCb(invoke,BigInt(ci),BigInt(p),BigInt(b.length));\n")
  sb.push("   }finally{state.exports.qq_free(p);}\n };\n")
- sb.push(" const onInput=(id,cb,invoke)=>{const e=getEl(id);e?.addEventListener('input',ev=>sendText(cb>>>0,invoke,String(ev?.target?.value??e.value??'')));};\n")
+ if wasm_web_features.has(features, "web_on_text"):
+  sb.push(" const onInput=(id,cb,invoke)=>{const e=getEl(id);e?.addEventListener('input',ev=>sendText(cb>>>0,invoke,String(ev?.target?.value??e.value??'')));};\n")
  sb.push(" const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(state.mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(state.mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
  if features.webgl: wasm_webgl.helpers(sb, features.calls.as_str())
  if features.webaudio: wasm_webaudio.helpers(sb, features.calls.as_str())
@@ -273,23 +275,23 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features) uses 
   sb.push("  getenv(p,n,ol){return retBytes(null,ol);},\n")
   sb.push("  clock_ns(){return BigInt(Math.round((typeof performance!=='undefined'&&performance.now?performance.now():Date.now())*1e6));},\n")
   sb.push("  sys_random(p,n){try{const s=sl(p,n);if(s.length)crypto.getRandomValues(s);return 0;}catch(_){return -1;}},\n")
- sb.push("  web_body(){return regEl(doc.body);},\n")
- sb.push("  web_el(p,n){return regEl(doc.createElement(gs(p,n)));},\n")
- sb.push("  web_by_id(p,n){return regEl(doc.getElementById(gs(p,n)));},\n")
- if features.surface:
-  sb.push("  web_set_text(id,p,n){const key=id>>>0,e=getEl(key);if(e){dropSurface(key,e);e.textContent=gs(p,n);}},\n")
- else:
-  sb.push("  web_set_text(id,p,n){const e=getEl(id);if(e)e.textContent=gs(p,n);},\n")
- sb.push("  web_set_attr(id,kp,kl,vp,vl){const e=getEl(id);if(e)e.setAttribute(gs(kp,kl),gs(vp,vl));},\n")
- sb.push("  web_set_style(id,kp,kl,vp,vl){const e=getEl(id);if(e&&e.style){const k=gs(kp,kl),v=gs(vp,vl);if(e.style.setProperty)e.style.setProperty(k,v);else e.style[k]=v;}},\n")
- sb.push("  web_append(pid,cid){const p=getEl(pid),c=getEl(cid);if(p&&c)p.appendChild(c);},\n")
- sb.push("  web_remove(id){const e=getEl(id);if(e){if(e.remove)e.remove();else if(e.parentNode)e.parentNode.removeChild(e);}},\n")
- if features.surface:
-  sb.push("  web_clear(id){const key=id>>>0,e=getEl(key);if(e){dropSurface(key,e);if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
- else:
-  sb.push("  web_clear(id){const e=getEl(id);if(e){if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
- sb.push("  web_on_click(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('click',()=>callCb(ci));},\n")
- sb.push("  web_on_text:onInput,\n")
+ if wasm_web_features.has(features, "web_body"): sb.push("  web_body(){return regEl(doc.body);},\n")
+ if wasm_web_features.has(features, "web_el"): sb.push("  web_el(p,n){return regEl(doc.createElement(gs(p,n)));},\n")
+ if wasm_web_features.has(features, "web_by_id"): sb.push("  web_by_id(p,n){return regEl(doc.getElementById(gs(p,n)));},\n")
+ if wasm_web_features.has(features, "web_set_text"):
+  if features.surface:
+   sb.push("  web_set_text(id,p,n){const key=id>>>0,e=getEl(key);if(e){dropSurface(key,e);e.textContent=gs(p,n);}},\n")
+  else: sb.push("  web_set_text(id,p,n){const e=getEl(id);if(e)e.textContent=gs(p,n);},\n")
+ if wasm_web_features.has(features, "web_set_attr"): sb.push("  web_set_attr(id,kp,kl,vp,vl){const e=getEl(id);if(e)e.setAttribute(gs(kp,kl),gs(vp,vl));},\n")
+ if wasm_web_features.has(features, "web_set_style"): sb.push("  web_set_style(id,kp,kl,vp,vl){const e=getEl(id);if(e&&e.style){const k=gs(kp,kl),v=gs(vp,vl);if(e.style.setProperty)e.style.setProperty(k,v);else e.style[k]=v;}},\n")
+ if wasm_web_features.has(features, "web_append"): sb.push("  web_append(pid,cid){const p=getEl(pid),c=getEl(cid);if(p&&c)p.appendChild(c);},\n")
+ if wasm_web_features.has(features, "web_remove"): sb.push("  web_remove(id){const e=getEl(id);if(e){if(e.remove)e.remove();else if(e.parentNode)e.parentNode.removeChild(e);}},\n")
+ if wasm_web_features.has(features, "web_clear"):
+  if features.surface:
+   sb.push("  web_clear(id){const key=id>>>0,e=getEl(key);if(e){dropSurface(key,e);if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
+  else: sb.push("  web_clear(id){const e=getEl(id);if(e){if(e.replaceChildren)e.replaceChildren();else e.textContent='';}},\n")
+ if wasm_web_features.has(features, "web_on_click"): sb.push("  web_on_click(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('click',()=>callCb(ci));},\n")
+ if wasm_web_features.has(features, "web_on_text"): sb.push("  web_on_text:onInput,\n")
  if features.keyboard:
   sb.push("  web_on_keydown(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('keydown',(ev)=>{const k=keyCode(ev);keys.add(k);callCb(ci,BigInt(k));});},\n")
   sb.push("  web_on_keyup(id,cb){const e=getEl(id),ci=cb>>>0;if(e)e.addEventListener('keyup',(ev)=>{const k=keyCode(ev);keys.delete(k);callCb(ci,BigInt(k));});},\n")
@@ -301,16 +303,18 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features) uses 
  if features.pointer_multi: sb.push("  web_on_pointer_multi:onPointerMulti,\n")
  if features.worker_data:
   sb.push("  web_worker_data(p,n){const src=workerBytes(),cap=n>>>0,o=p>>>0,u=state.mem&&state.mem.buffer;if(!src||!u||src.byteLength>cap||o>u.byteLength-src.byteLength)return 0;new Uint8Array(u,o,src.byteLength).set(src);state.workerData=null;return src.byteLength;},\n")
- sb.push("  web_request_frame(cb){const ci=cb>>>0,raf=state.raf||(typeof requestAnimationFrame==='function'?requestAnimationFrame:(f)=>setTimeout(()=>f(Date.now()),16));raf((ts)=>callCb(ci,f64Bits(ts)));},\n")
- sb.push("  web_dispatch_click(id){const e=getEl(id);if(e){if(e.dispatchEvent)e.dispatchEvent(typeof Event==='function'?new Event('click'):{type:'click'});else if(e.click)e.click();}},\n")
- if features.surface: wasm_web_surface.push_canvas(sb)
- else: sb.push("  web_canvas_ctx(id,w,h){const e=getEl(id);if(!e)return 0;const c=e.getContext?e.getContext('2d'):null;if(!c)return 0;const ww=w>>>0,hh=h>>>0;if(e.width!==ww)e.width=ww;if(e.height!==hh)e.height=hh;return regCtx(c);},\n")
- sb.push("  web_clear_rect(cid,x,y,w,h){const c=getCtx(cid);if(c)c.clearRect(x,y,w,h);},\n")
- sb.push("  web_fill_rect(cid,x,y,w,h,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillRect(x,y,w,h);}},\n")
- sb.push("  web_fill_text(cid,p,n,x,y,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillText(gs(p,n),x,y);}},\n")
- sb.push("  web_blit_rgba(cid,p,n,w,h){const c=getCtx(cid);if(!c)return;const ww=w>>>0,hh=h>>>0,need=ww*hh*4;if(!need||(n>>>0)<need||(p>>>0)+need>state.mem.buffer.byteLength)return;\n")
- sb.push("   const view=new Uint8ClampedArray(state.mem.buffer,p>>>0,need);\n")
- sb.push("   const img=typeof ImageData==='function'?new ImageData(view,ww,hh):{data:view,width:ww,height:hh};c.putImageData(img,0,0);},\n")
+ if wasm_web_features.has(features, "web_request_frame"): sb.push("  web_request_frame(cb){const ci=cb>>>0,raf=state.raf||(typeof requestAnimationFrame==='function'?requestAnimationFrame:(f)=>setTimeout(()=>f(Date.now()),16));raf((ts)=>callCb(ci,f64Bits(ts)));},\n")
+ if wasm_web_features.has(features, "web_dispatch_click"): sb.push("  web_dispatch_click(id){const e=getEl(id);if(e){if(e.dispatchEvent)e.dispatchEvent(typeof Event==='function'?new Event('click'):{type:'click'});else if(e.click)e.click();}},\n")
+ if wasm_web_features.has(features, "web_canvas_ctx"):
+  if features.surface: wasm_web_surface.push_canvas(sb)
+  else: sb.push("  web_canvas_ctx(id,w,h){const e=getEl(id);if(!e)return 0;const c=e.getContext?e.getContext('2d'):null;if(!c)return 0;const ww=w>>>0,hh=h>>>0;if(e.width!==ww)e.width=ww;if(e.height!==hh)e.height=hh;return regCtx(c);},\n")
+ if wasm_web_features.has(features, "web_clear_rect"): sb.push("  web_clear_rect(cid,x,y,w,h){const c=getCtx(cid);if(c)c.clearRect(x,y,w,h);},\n")
+ if wasm_web_features.has(features, "web_fill_rect"): sb.push("  web_fill_rect(cid,x,y,w,h,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillRect(x,y,w,h);}},\n")
+ if wasm_web_features.has(features, "web_fill_text"): sb.push("  web_fill_text(cid,p,n,x,y,rgba){const c=getCtx(cid);if(c){c.fillStyle=rgbaCss(rgba);c.fillText(gs(p,n),x,y);}},\n")
+ if wasm_web_features.has(features, "web_blit_rgba"):
+  sb.push("  web_blit_rgba(cid,p,n,w,h){const c=getCtx(cid);if(!c)return;const ww=w>>>0,hh=h>>>0,need=ww*hh*4;if(!need||(n>>>0)<need||(p>>>0)+need>state.mem.buffer.byteLength)return;\n")
+  sb.push("   const view=new Uint8ClampedArray(state.mem.buffer,p>>>0,need);\n")
+  sb.push("   const img=typeof ImageData==='function'?new ImageData(view,ww,hh):{data:view,width:ww,height:hh};c.putImageData(img,0,0);},\n")
  if features.gpu:
   sb.push("  web_gpu_init(id,w,h){return ensureGpu(id>>>0,w,h)?1:0;},\n")
   sb.push("  web_gpu_ready(id){const G=state.gpu,c=gpuCvs.get(id>>>0);return G&&!G.lost&&c&&c.dev===G.dev?1:0;},\n")
@@ -334,8 +338,8 @@ _push_web_env(sb *Buf, is_node bool, features *wasm_web_features.Features) uses 
  if features.surface: wasm_web_surface.push_imports(sb)
  wasm_web_actions.push_imports(sb, features)
  if features.calls.len > 0: sb.push(features.calls.as_str())
- sb.push("  web_log(p,n){outLn(gs(p,n));},\n")
- sb.push("  web_now_ms(){return typeof performance!=='undefined'&&performance.now?performance.now():Date.now();},\n")
+ if wasm_web_features.has(features, "web_log"): sb.push("  web_log(p,n){outLn(gs(p,n));},\n")
+ if wasm_web_features.has(features, "web_now_ms"): sb.push("  web_now_ms(){return typeof performance!=='undefined'&&performance.now?performance.now():Date.now();},\n")
  sb.push(" }};\n}\n")
 
 web_js_runtime(wasm_name str, features *wasm_web_features.Features) Buf uses alloc mem:

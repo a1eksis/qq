@@ -145,6 +145,14 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         assert ("const auRelease=" in runtime) == (feature in ("process", "pcm"))
         assert "webgl_create_buffer(" not in runtime and "webaudio_context_render(" not in runtime
     print("each optional browser host emitted only when reached")
+    source = root / "core.qq"
+    source.write_text("import std/web\nmain() uses io: _ = web.gpu_ready(web.El{})\n")
+    output = root / "core"
+    subprocess.run([qq, "build", "-t", "web", "--release", "-o", output, source], cwd=ROOT, env=env, check=True, timeout=60)
+    runtime = (output / "qq_web.js").read_text()
+    for marker in ("web_body(", "web_set_attr(", "web_on_text:", "web_fill_text(", "web_log(", "web_now_ms("):
+        assert marker not in runtime, marker
+    print("unused core browser helpers omitted")
 
 
 def check_bindings(qq: Path, root: Path, env: dict) -> None:

@@ -182,7 +182,8 @@ _check_fn(
    if pc < text_sz && pc != f && _bget(is_fn, pc) && st.sp == 0 && st.sv == 0 && st.dirty == 0 && st.layout == 0 && !st.did_and && (st.xdirty&0xffc0)==0: break
  (true, "", 0)
 
-_verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_pe bool, iat_rva, iat_sz uint) McVerifyRes uses alloc mem:
+_verify_x64_text(data str, text_off, text_sz, text_va, entry_off uint, is_pe bool, iat_rva, iat_sz uint) McVerifyRes uses alloc mem:
+ p=data.ptr; muls=vec.new<uint>()
  idx_of = vec.zeros<word>(text_sz)
  bw = (text_sz + 63) / 64
  is_fn = vec.zeros<uint>(bw)
@@ -217,6 +218,7 @@ _verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_p
   })
   k = d.kind; nx = off + d.len
   if k == XK_CALL || k == XK_JMP || k == XK_JCC: brs.push(XBr{site=off next=nx imm=d.imm is_call=k == XK_CALL})
+  elif k==XK_MUL && d.reg==11: muls.push(off)
   elif k == XK_SYSCALL: syscalls++
   elif k == XK_CALL_RIP:
    if !is_pe || iat_sz == 0: return _fail("RIP-relative indirect call outside PE IAT", text_off + off)
@@ -264,6 +266,8 @@ _verify_x64_text(p const *byte, text_off, text_sz, text_va, entry_off uint, is_p
  for fi..fn_list.len:
   ix=(idx_of[fn_list[fi]] as uint)-1
   op_info[ix]|=X_TARGET|X_MULTI
+ text=data[text_off..text_off+text_sz]
+ for pc in muls: mark_remainder(text,pc,(idx_of[pc] as uint)-1,&op_info,&op_imm,&op_meta)
  mark_decimal_loops(&brs,&idx_of,&op_info,&op_imm,&op_meta)
  join_idx=vec.zeros<word>(insns); joins=vec.with_cap<XJoin>(64)
  saves=vec.with_cap<XSave>(16); wl=vec.with_cap<XSt>(64)
@@ -299,7 +303,7 @@ verify_elf64(data str) McVerifyRes uses alloc mem:
    text_va = read_u64(p, sh + 16); text_off = read_u64(p, sh + 24); text_sz = read_u64(p, sh + 32); has_text = true; break
  if !has_text || text_sz == 0 || text_off > data.len || text_sz > data.len - text_off: return _fail("invalid or missing ELF64 .text section", text_off)
  if e_entry < text_va || e_entry - text_va >= text_sz: return _fail("ELF64 entry point outside .text", 24)
- _verify_x64_text(p, text_off, text_sz, text_va, e_entry - text_va, false, 0, 0)
+ _verify_x64_text(data, text_off, text_sz, text_va, e_entry - text_va, false, 0, 0)
 
 /// Independently verifies a PE32+ x86-64 (`x86_64-windows`) binary from raw artifact bytes.
 verify_pe(data str) McVerifyRes uses alloc mem:
@@ -325,4 +329,4 @@ verify_pe(data str) McVerifyRes uses alloc mem:
    text_sz = if vsz < rsz: vsz else: rsz; text_rva = rva; text_off = roff; has_text = true; break
  if !has_text || text_sz == 0 || text_off > data.len || text_sz > data.len - text_off: return _fail("invalid or missing PE32+ .text section", text_off)
  if entry_rva < text_rva || entry_rva - text_rva >= text_sz: return _fail("PE32+ entry point outside .text", opt + 16)
- _verify_x64_text(p, text_off, text_sz, text_rva, entry_rva - text_rva, true, iat_rva, iat_sz)
+ _verify_x64_text(data, text_off, text_sz, text_rva, entry_rva - text_rva, true, iat_rva, iat_sz)

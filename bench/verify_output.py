@@ -613,6 +613,39 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     )
     elf("changed_copy_indexed_stack_write", changed_copy_index, "write overlaps saved register slot")
 
+    # Each frame fits exactly one byte for each possible unsigned remainder.
+    # Exercise the LEA, shift/add, shift/sub and IMUL forms of q*d.
+    def rem_index(d, shift, product, pre=False, add=False):
+        power = 1 << (64 + shift + int(add))
+        divisor = d // 2 if pre else d
+        factor = ((power + divisor - 1) // divisor) & ((1 << 64) - 1)
+        frame_size = struct.pack("<I", d)
+        code = bytes.fromhex("48 81 ec") + frame_size + bytes.fromhex("48 89 c1")
+        if pre:
+            code += bytes.fromhex("48 d1 e8")
+        code += bytes.fromhex("49 bb") + struct.pack("<Q", factor) + bytes.fromhex("49 f7 e3")
+        if add:
+            code += bytes.fromhex("49 89 ca 49 29 d2 49 d1 ea 4c 01 d2")
+        code += bytes.fromhex("48 d1 ea") if shift == 1 else bytes.fromhex("48 c1 ea") + bytes([shift])
+        code += bytes.fromhex(product + " 48 89 c8 4c 29 d0 88 04 04 48 81 c4") + frame_size + b"\xc3"
+        elf(f"remainder_{d}", code)
+        return code
+
+    rem_index(3, 1, "4c 8d 14 52")
+    mod7 = rem_index(7, 2, "49 89 d2 49 c1 e2 03 49 29 d2", add=True)
+    rem_index(10, 3, "4c 6b d2 0a")
+    mod1000 = rem_index(1000, 8, "4c 69 d2 e8 03 00 00", pre=True)
+    mod17 = rem_index(17, 4, "49 89 d2 49 c1 e2 04 49 01 d2")
+    pe("remainder_17", mod17)
+    for name, code in (
+        ("factor", mod17.replace(b"\x49\xbb\xf1", b"\x49\xbb\xf2")),
+        ("correction", mod7.replace(b"\x49\x89\xca", b"\x49\x89\xda")),
+        ("preshift", mod1000.replace(b"\x48\xd1\xe8", b"")),
+        ("numerator", mod17.replace(b"\x48\x89\xc8", b"\x48\x89\xd8")),
+        ("join", mod17[:7] + bytes.fromhex("74 03") + mod17[7:]),
+    ):
+        elf(f"remainder_mismatch_{name}", code, "untracked indexed stack write")
+
     decimal_digit_loop = bytes.fromhex(
         "41 57 41 54 48 83 ec 20 49 89 e4 "
         "49 bf cd cc cc cc cc cc cc cc "

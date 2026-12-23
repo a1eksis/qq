@@ -1,0 +1,260 @@
+/// Lattice state, dependency edges, and monotone joins for the Safety CFG solver.
+import ast.*; import tys.*; import scfg_ir.*; import std/vec
+
+/// Structured shadow diagnostic with 3-location spans (use, borrow/init origin, invalidation/move).
+/// Uses numeric code/msg IDs (`SC_DIAG_*`) so `ScfgDiag` is pure value data without view fields.
+SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
+SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
+SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
+SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12
+
+struct ScfgDiag:
+ kind byte
+ fn_id, place uint
+ primary ScfgSpan
+ origin ScfgSpan
+ invalidation ScfgSpan
+
+diag_code(kind byte) str:
+ match kind:
+  SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE: "E123"
+  SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_ESCAPE: "E122"
+  SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
+  SC_DIAG_NON_SEND: "E134"
+  _: "E122"
+
+diag_msg(kind byte) str:
+ match kind:
+  SC_DIAG_CLOSED: "use of closed/freed value"
+  SC_DIAG_MOVED: "use of moved owning value"
+  SC_DIAG_VIEW_CLOSED: "use of view after owner was closed"
+  SC_DIAG_VIEW_MOVED: "use of view after owner was moved"
+  SC_DIAG_VIEW_MUT: "use of view invalidated by owner mutation"
+  SC_DIAG_SELF_BORROW: "self-borrowing view stored into its own owner"
+  SC_DIAG_SELF_ALIAS: "self-borrowing view stored through alias into its owner"
+  SC_DIAG_ESCAPE: "returned view escapes local or temporary storage"
+  SC_DIAG_DBL_CLOSE: "double close of owning value"
+  SC_DIAG_CLOSE_MOVED: "close of moved owning value"
+  SC_DIAG_UNINIT_TAKE: "take/drop of uninitialized mem.Uninit slot"
+  SC_DIAG_NON_SEND: "non-Send value transferred across thread boundary"
+  _: "safety CFG violation"
+
+/// Borrow/provenance dependency: `place` depends on `target` (at `gen`), created at `origin`.
+struct ScfgDep:
+ place, target, gen uint
+ origin ScfgSpan
+ kind byte // 0 = shared borrow, 1 = mut/view borrow, 2 = with-alias
+
+/// Per-place invalidation/move/close provenance span.
+struct ScfgEvent:
+ place uint
+ span ScfgSpan
+
+struct ScfgState:
+ reached bool
+ trust_depth uint
+ moved Vec<ScfgEvent>
+ closed Vec<ScfgEvent>
+ uninit_tracked Vec<uint>
+ uninit_init Vec<uint>
+ deps Vec<ScfgDep>
+ inval_spans Vec<ScfgEvent>
+
+state_new() ScfgState uses alloc:
+ ScfgState{
+  moved=vec.new<ScfgEvent>()
+  closed=vec.new<ScfgEvent>()
+  uninit_tracked=vec.new<uint>()
+  uninit_init=vec.new<uint>()
+  deps=vec.new<ScfgDep>()
+  inval_spans=vec.new<ScfgEvent>()
+ }
+
+ScfgState.close() uses alloc:
+ moved.close(); closed.close(); uninit_tracked.close()
+ uninit_init.close(); deps.close(); inval_spans.close()
+
+ScfgState.clone() ScfgState uses alloc:
+ out=state_new()
+ out.reached=reached; out.trust_depth=trust_depth
+ for i..moved.len: out.moved.push(moved[i])
+ for i..closed.len: out.closed.push(closed[i])
+ for i..uninit_tracked.len: out.uninit_tracked.push(uninit_tracked[i])
+ for i..uninit_init.len: out.uninit_init.push(uninit_init[i])
+ for i..deps.len: out.deps.push(deps[i])
+ for i..inval_spans.len: out.inval_spans.push(inval_spans[i])
+ out
+
+/// Canonical place key ignoring generation so two references to the same root slot compare equal.
+place_key(c const *Scfg, pid uint) uint:
+ if pid==NO || pid>=c.places.len: return NO
+ p=c.places[pid]
+ // Pack root_kind (3 bits) | root (29 bits) | first-field tag when projected
+ base=((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
+ if p.projection_n==0: return base
+ pr=c.projections[p.projection_s]
+ if pr.kind==SC_PROJ_FIELD: return base | ((pr.value + 1) << 24)
+ if pr.kind==SC_PROJ_DEREF: return base | (1 << 52)
+ base
+
+/// Root slot key stripping all field/index/deref projections.
+root_key(c const *Scfg, pid uint) uint:
+ if pid==NO || pid>=c.places.len: return NO
+ p=c.places[pid]
+ ((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
+
+key_root_kind(k uint) byte: ((k >> 56) & 0xff) as byte
+key_is_local_or_temp(k uint) bool:
+ rk=key_root_kind(k)
+ rk==SC_ROOT_LOCAL || rk==SC_ROOT_TEMP
+
+_find_event(xs const *Vec<ScfgEvent>, key uint) uint:
+ for i..xs.len:
+  if xs[i].place==key: return i
+ NO
+
+_find_uint(xs const *Vec<uint>, key uint) uint:
+ for i..xs.len:
+  if xs[i]==key: return i
+ NO
+
+_add_event(xs *Vec<ScfgEvent>, key uint, sp ScfgSpan) bool uses alloc:
+ if key==NO: return false
+ if _find_event(xs, key)!=NO: return false
+ xs.push(ScfgEvent{place=key span=sp})
+ true
+
+_remove_event(xs *Vec<ScfgEvent>, key uint):
+ i=0
+ while i<xs.len:
+  if xs[i].place==key:
+   last=xs.len-1; xs[i]=xs[last]; xs.truncate(last)
+  else: i++
+
+ScfgState.find_moved(key uint) uint: _find_event(&moved, key)
+ScfgState.find_closed(key uint) uint: _find_event(&closed, key)
+ScfgState.find_inval(key uint) uint: _find_event(&inval_spans, key)
+
+ScfgState.mark_moved(key uint, sp ScfgSpan) uses alloc:
+ _=_add_event(&moved, key, sp)
+
+ScfgState.mark_closed(key uint, sp ScfgSpan) uses alloc:
+ _=_add_event(&closed, key, sp)
+
+ScfgState.clear_moved_closed(key uint):
+ _remove_event(&moved, key)
+ _remove_event(&closed, key)
+
+ScfgState.record_inval(key uint, sp ScfgSpan) uses alloc:
+ if key==NO: return
+ // Preserve first mutation span across joins (RFC Section 4.2 rule 7).
+ if _find_event(&inval_spans, key)==NO:
+  inval_spans.push(ScfgEvent{place=key span=sp})
+
+ScfgState.track_uninit(key uint) uses alloc:
+ if key==NO: return
+ if _find_uint(&uninit_tracked, key)==NO: uninit_tracked.push(key)
+
+ScfgState.is_uninit_tracked(key uint) bool: _find_uint(&uninit_tracked, key)!=NO
+ScfgState.is_uninit_ready(key uint) bool: _find_uint(&uninit_init, key)!=NO
+
+ScfgState.mark_uninit_write(key uint) uses alloc:
+ if key==NO: return
+ track_uninit(key)
+ if _find_uint(&uninit_init, key)==NO: uninit_init.push(key)
+
+ScfgState.mark_uninit_take(key uint):
+ i=0
+ while i<uninit_init.len:
+  if uninit_init[i]==key:
+   last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last)
+  else: i++
+
+ScfgState.clear_deps_of(place uint):
+ i=0
+ while i<deps.len:
+  if deps[i].place==place:
+   last=deps.len-1; deps[i]=deps[last]; deps.truncate(last)
+  else: i++
+
+/// Record invalidation span for `target` (preserving the first mutation site after a dep is anchored).
+ScfgState.invalidate_deps_on(target uint, sp ScfgSpan) uses alloc:
+ if target==NO: return
+ had=false
+ for i..deps.len:
+  if deps[i].target==target { deps[i].gen=1; had=true }
+ if had: record_inval(target, sp)
+
+ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte) bool uses alloc:
+ if place==NO || target==NO: return false
+ for i..deps.len:
+  d=deps[i]
+  if d.place==place && d.target==target:
+   // Monotone upgrade: invalid (1) dominates valid (0).
+   if gen>d.gen { deps[i].gen=gen; return true }
+   return false
+ if deps.len>=256: return false
+ deps.push(ScfgDep{=place target gen origin kind})
+ true
+
+/// Copy all transitive dependencies of `src` onto `dst` (for `dst = src` view propagation).
+ScfgState.copy_deps(dst, src uint) uses alloc:
+ if dst==NO || src==NO || dst==src: return
+ clear_deps_of(dst)
+ n=deps.len
+ for i..n:
+  d=deps[i]
+  if d.place==src: _=add_dep(dst, d.target, d.gen, d.origin, d.kind)
+
+/// Copy all transitive dependencies of `src` onto `dst` while stripping self-loops (`d.target == dst`).
+/// Used when slicing/re-borrowing a view variable into itself (`pref = pref[..k]`).
+ScfgState.reborrow_deps(dst, src uint) uses alloc:
+ if dst==NO || src==NO || dst==src: return
+ // Snapshot `src`'s deps first in case `dst` shares root.
+ tmp=vec.new<ScfgDep>()
+ for i..deps.len:
+  d=deps[i]
+  if d.place==src && d.target!=dst: tmp.push(d)
+ clear_deps_of(dst)
+ for i..tmp.len:
+  d=tmp[i]; _=add_dep(dst, d.target, d.gen, d.origin, d.kind)
+ tmp.close()
+
+/// Monotone join of `other` into `self`. Returns true iff `self` changed.
+/// - `moved`, `closed`, `uninit_tracked`, `deps`, `inval_spans`: set union
+/// - `uninit_init`: set intersection (must-init across all incoming paths!)
+/// - `gens`: pointwise max (capped at 64)
+/// - `trust_depth`: pointwise min (fail-closed if any path is outside `trust`)
+ScfgState.join_from(other const *ScfgState) bool uses alloc:
+ if !other.reached: return false
+ if !reached:
+  reached=true; trust_depth=other.trust_depth
+  for i..other.moved.len: moved.push(other.moved[i])
+  for i..other.closed.len: closed.push(other.closed[i])
+  for i..other.uninit_tracked.len: uninit_tracked.push(other.uninit_tracked[i])
+  for i..other.uninit_init.len: uninit_init.push(other.uninit_init[i])
+  for i..other.deps.len: deps.push(other.deps[i])
+  for i..other.inval_spans.len: inval_spans.push(other.inval_spans[i])
+  return true
+ chg=false
+ if other.trust_depth<trust_depth { trust_depth=other.trust_depth; chg=true }
+ for i..other.moved.len:
+  if _add_event(&moved, other.moved[i].place, other.moved[i].span): chg=true
+ for i..other.closed.len:
+  if _add_event(&closed, other.closed[i].place, other.closed[i].span): chg=true
+ for i..other.uninit_tracked.len:
+  k=other.uninit_tracked[i]
+  if _find_uint(&uninit_tracked, k)==NO { uninit_tracked.push(k); chg=true }
+ // Must-init intersection: drop any slot not initialized along `other`.
+ i=0
+ while i<uninit_init.len:
+  k=uninit_init[i]
+  if _find_uint(&other.uninit_init, k)==NO:
+   last=uninit_init.len-1; uninit_init[i]=uninit_init[last]; uninit_init.truncate(last); chg=true
+  else: i++
+ for i..other.deps.len:
+  d=other.deps[i]
+  if add_dep(d.place, d.target, d.gen, d.origin, d.kind): chg=true
+ for i..other.inval_spans.len:
+  if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true
+ chg

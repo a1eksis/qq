@@ -1,5 +1,14 @@
-/// Deterministic replay smoke coverage for the Selfhost Safety CFG prototype.
-import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import std/vec
+/// Deterministic replay smoke gate and shadow Safety CFG solver runner.
+import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import scfg_state.*; import scfg_solve.*
+import sigs; import std/vec; import std/str; import std/os; import std/io
+
+struct ScfgShadowReport:
+ ok, replay_ok bool
+ fns_total, fns_lowered, fns_failed, fns_solved, fns_converged, fns_widened uint
+ blocks_total, ops_total, iters_total, elapsed_ns uint
+ diags Vec<ScfgDiag>
+
+ScfgShadowReport.close() uses alloc: diags.close()
 
 _digest(c const *Scfg) uint:
  h=2166136261
@@ -10,19 +19,95 @@ _digest(c const *Scfg) uint:
   h=(h^o.target)*16777619; h=(h^o.target2)*16777619
  h
 
-/// Repeated lowering smoke gate for parser, loader, LSP, and arena functions.
-/// The parity check is deterministic Selfhost shadow replay, not Stage 0 parity.
-shadow_smoke(sm *Sema) bool uses alloc mem io:
- seen=vec.zeros<byte>(4); checked=0; ok=true
+_is_replay_group(mn str) uint:
+ if mn=="prs": 0 elif mn=="load": 1 elif mn=="lsp": 2 elif mn=="mem" || mn=="arena": 3 else: NO
+
+/// Run both deterministic replay verification (on compiler/arena modules when present, else all fns)
+/// and the monotone shadow Safety CFG solver across target functions.
+shadow_run(sm *Sema) ScfgShadowReport uses alloc mem io:
+ t0=os.now_ns()
+ rep=ScfgShadowReport{ok=true replay_ok=true diags=vec.new<ScfgDiag>()}
+ has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
-  f=sm.fns[fid]; mn=sm.ctx.mods[f.module].name
-  group=if mn=="prs": 0 elif mn=="load": 1 elif mn=="lsp": 2 elif mn=="mem" || mn=="arena": 3 else: NO
-  if group==NO: continue
-  a=lower_fn(sm,fid); b=lower_fn(sm,fid)
-  same=!a.failed && !b.failed && _digest(&a)==_digest(&b) && a.blocks.len==b.blocks.len
-  if !same: ok=false
-  else { seen[group]=1; checked++ }
-  a.close(); b.close()
- if checked==0: return false
- result=seen[0]!=0 && seen[1]!=0 && seen[2]!=0 && seen[3]!=0 && ok
- seen.close(); result
+  f=sm.fns[fid]
+  if f.body_n==0 || f.module>=sm.ctx.mods.len: continue
+  g=_is_replay_group(sm.ctx.mods[f.module].name)
+  if g!=NO: has_grp[g]=1
+ full_selfhost=has_grp[0]!=0 && has_grp[1]!=0 && has_grp[2]!=0 && has_grp[3]!=0
+ seen=vec.zeros<byte>(4); replay_checked=0
+ for fid in 0..sm.fns.len:
+  f=sm.fns[fid]
+  if f.body_n==0 || f.module>=sm.ctx.mods.len: continue
+  m=sm.ctx.mods[f.module]
+  grp=_is_replay_group(m.name)
+  if m.is_std && (!full_selfhost || grp==NO): continue
+  rep.fns_total++
+  a=lower_fn(sm, fid)
+  if a.failed:
+   rep.fns_failed++; rep.ok=false; a.close(); continue
+  rep.fns_lowered++
+  rep.blocks_total+=a.blocks.len
+  rep.ops_total+=a.ops.len
+  if !full_selfhost || grp!=NO:
+   b=lower_fn(sm, fid)
+   same=!b.failed && _digest(&a)==_digest(&b) && a.blocks.len==b.blocks.len
+   if !same { rep.replay_ok=false; rep.ok=false }
+   else { if grp!=NO { seen[grp]=1 }; replay_checked++ }
+   b.close()
+  sr=solve_cfg(sm, &a)
+  rep.fns_solved++
+  rep.iters_total+=sr.iterations
+  if sr.converged: rep.fns_converged++
+  if sr.widened: rep.fns_widened++
+  for i..sr.diags.len:
+   if rep.diags.len<256: rep.diags.push(sr.diags[i])
+  sr.close(); a.close()
+ if full_selfhost && (replay_checked==0 || seen[0]==0 || seen[1]==0 || seen[2]==0 || seen[3]==0):
+  rep.replay_ok=false; rep.ok=false
+ elif !full_selfhost && rep.fns_total>0 && replay_checked==0:
+  rep.replay_ok=false; rep.ok=false
+ has_grp.close(); seen.close()
+ rep.elapsed_ns=os.now_ns()-t0
+ rep
+
+_push_span_json(sb *Buf, ctx const *Ctx, sp ScfgSpan) uses alloc:
+ sb.push("{\"file\":")
+ fp=if sp.file<ctx.files.len: ctx.files[sp.file].path else: ""
+ sigs.push_jstr(sb, fp)
+ sb.push(",\"line\":"); sb.push_u64(sp.line)
+ sb.push(",\"col\":"); sb.push_u64(sp.col)
+ sb.push_byte('}')
+
+format_shadow_json(ctx const *Ctx, rep const *ScfgShadowReport, sb *Buf) uses alloc:
+ sb.push("{\"ok\":"); sb.push(if rep.ok: "true" else: "false")
+ sb.push(",\"replay_ok\":"); sb.push(if rep.replay_ok: "true" else: "false")
+ sb.push(",\"fns_total\":"); sb.push_u64(rep.fns_total)
+ sb.push(",\"fns_lowered\":"); sb.push_u64(rep.fns_lowered)
+ sb.push(",\"fns_failed\":"); sb.push_u64(rep.fns_failed)
+ sb.push(",\"fns_solved\":"); sb.push_u64(rep.fns_solved)
+ sb.push(",\"fns_converged\":"); sb.push_u64(rep.fns_converged)
+ sb.push(",\"fns_widened\":"); sb.push_u64(rep.fns_widened)
+ sb.push(",\"blocks\":"); sb.push_u64(rep.blocks_total)
+ sb.push(",\"ops\":"); sb.push_u64(rep.ops_total)
+ sb.push(",\"iterations\":"); sb.push_u64(rep.iters_total)
+ sb.push(",\"elapsed_ms\":"); sb.push_u64(rep.elapsed_ns / 1000000)
+ sb.push(",\"findings_count\":"); sb.push_u64(rep.diags.len)
+ sb.push(",\"findings\":[")
+ for i..rep.diags.len:
+  if i>0: sb.push_byte(',')
+  d=rep.diags[i]
+  sb.push("{\"code\":"); sigs.push_jstr(sb, diag_code(d.kind))
+  sb.push(",\"fn_id\":"); sb.push_u64(d.fn_id)
+  sb.push(",\"primary\":"); _push_span_json(sb, ctx, d.primary)
+  sb.push(",\"origin\":"); _push_span_json(sb, ctx, d.origin)
+  sb.push(",\"invalidation\":"); _push_span_json(sb, ctx, d.invalidation)
+  sb.push(",\"msg\":"); sigs.push_jstr(sb, diag_msg(d.kind))
+  sb.push_byte('}')
+ sb.push("]}")
+
+shadow_emit(sm *Sema, as_json bool, sb *Buf) bool uses alloc mem io:
+ use sr=shadow_run(sm)
+ if as_json: format_shadow_json(sm.ctx, &sr, sb)
+ elif sr.ok: io.eprintln("Safety CFG shadow passed")
+ else: io.eprintln("Safety CFG shadow failed")
+ sr.ok

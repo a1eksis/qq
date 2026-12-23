@@ -1,0 +1,410 @@
+/// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import safety_flags; import safety_util
+import std/vec
+
+/// Per-function solve result with bounded worklist iteration stats and shadow findings.
+struct ScfgSolveRes:
+ fn_id, blocks, ops, iterations uint
+ converged, widened bool
+ diags Vec<ScfgDiag>
+
+ScfgSolveRes.close() uses alloc: diags.close()
+
+struct _BlockIndex:
+ op_starts Vec<uint>
+ op_ids Vec<uint>
+
+_BlockIndex.close() uses alloc:
+ op_starts.close(); op_ids.close()
+
+/// Group flat `cfg.ops` by `op.block` in O(ops + blocks) so each worklist step visits only its block.
+_index_blocks(cfg const *Scfg) _BlockIndex uses alloc:
+ nb=cfg.blocks.len
+ counts=vec.zeros<uint>(nb)
+ for i..cfg.ops.len:
+  b=cfg.ops[i].block
+  if b<nb: counts[b]++
+ starts=vec.with_cap<uint>(nb+1)
+ cur=0
+ for b..nb { starts.push(cur); cur+=counts[b] }
+ starts.push(cur)
+ ids=vec.zeros<uint>(cur)
+ cursors=vec.with_cap<uint>(nb)
+ for b..nb: cursors.push(starts[b])
+ for i..cfg.ops.len:
+  b=cfg.ops[i].block
+  if b<nb { ids[cursors[b]]=i; cursors[b]++ }
+ counts.close(); cursors.close()
+ _BlockIndex{op_starts=starts op_ids=ids}
+
+_emit(out *Vec<ScfgDiag>, kind byte, fn_id, place uint, primary, origin, inval ScfgSpan) uses alloc:
+ // Deduplicate by (kind, primary.file, primary.line) so a single expression never emits duplicate shadow findings.
+ for i..out.len:
+  d=out[i]
+  if d.kind==kind && d.primary.file==primary.file && d.primary.line==primary.line: return
+ out.push(ScfgDiag{=kind fn_id place primary origin invalidation=inval})
+
+_in_trust(sm *Sema, fn_id uint, st const *ScfgState) bool:
+ if st.trust_depth>0: return true
+ // Only bypass inside explicit `trust` blocks; `uses mem` functions still check non-trust regions unless inside `trust`.
+ false
+
+_is_owning_ty(sm *Sema, ty uint) bool:
+ ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
+
+_is_view_ty(sm *Sema, ty uint) bool:
+ ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
+
+_is_slice_or_str_expr(sm *Sema, eid uint) bool:
+ if eid==NO || eid>=sm.einfo.len: return false
+ ty=sm.einfo[eid].ty
+ if ty==NO || ty>=sm.tys.len: return false
+ sm.tys[ty].kind in K_STR,K_BYTES,K_SLICE
+
+/// Check if expression `eid` is an owning container/struct with a `close()` destructor or heap storage.
+_is_owning_expr(sm *Sema, eid uint) bool:
+ eid!=NO && eid<sm.einfo.len && _is_owning_ty(sm, sm.einfo[eid].ty)
+
+/// Check if expression `eid` is a module/struct/type/function name (not a value place).
+_is_namespace_expr(sm *Sema, eid uint) bool:
+ if eid==NO || eid>=sm.einfo.len: return false
+ rk=sm.einfo[eid].rk
+ rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR
+
+_call_is_constructor(sm *Sema, op ScfgOp) bool:
+ eid=op.origin_expr
+ if eid==NO || eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return false
+ // Functions returning an owning value (e.g. `vec.with_cap`, `str.buf_new`) produce a fresh owner, not a view!
+ if _is_owning_ty(sm, sm.einfo[eid].ty): return true
+ false
+
+_is_mut_ptr_expr(sm *Sema, eid uint) bool:
+ if eid==NO || eid>=sm.einfo.len: return false
+ ty=sm.einfo[eid].ty
+ if ty==NO || ty>=sm.tys.len: return false
+ t=sm.tys[ty]
+ t.kind==K_PTR && !t.flag
+
+/// Check whether `pid` (or its root) is moved, closed, or depends on an invalidated target.
+_check_read(sm *Sema, cfg const *Scfg, st const *ScfgState, pid uint, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || pid==NO || pid>=cfg.places.len || _in_trust(sm, cfg.fn_id, st): return
+ k=place_key(cfg, pid); rk=root_key(cfg, pid)
+ ci=st.find_closed(k); if ci==NO && rk!=k: ci=st.find_closed(rk)
+ if ci!=NO:
+  _emit(out, SC_DIAG_CLOSED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.closed[ci].span)
+  return
+ mi=st.find_moved(k); if mi==NO && rk!=k: mi=st.find_moved(rk)
+ if mi!=NO:
+  _emit(out, SC_DIAG_MOVED as byte, cfg.fn_id, rk, sp, ScfgSpan{}, st.moved[mi].span)
+  return
+ // Check whether any dependency edge anchored to `k` or `rk` was invalidated (gen==1, close, or move).
+ for i..st.deps.len:
+  d=st.deps[i]
+  if d.place!=k && d.place!=rk: continue
+  tci=st.find_closed(d.target)
+  if tci!=NO:
+   _emit(out, SC_DIAG_VIEW_CLOSED as byte, cfg.fn_id, d.place, sp, d.origin, st.closed[tci].span)
+   return
+  tmi=st.find_moved(d.target)
+  if tmi!=NO:
+   _emit(out, SC_DIAG_VIEW_MOVED as byte, cfg.fn_id, d.place, sp, d.origin, st.moved[tmi].span)
+   return
+  if d.gen!=0:
+   inv_i=st.find_inval(d.target)
+   inv_sp=if inv_i!=NO: st.inval_spans[inv_i].span else: sp
+   _emit(out, SC_DIAG_VIEW_MUT as byte, cfg.fn_id, d.place, sp, d.origin, inv_sp)
+   return
+
+/// Check whether an owning container `dst_key` receives a view originating from `dst_key` itself (E130).
+/// Only flags true self-borrows into owning aggregates (not re-slicing a pure view like `s = s[1..]`).
+_check_self_borrow(sm *Sema, cfg const *Scfg, st const *ScfgState, dst_key, src_key uint, dst_is_owner bool, sp ScfgSpan, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || !dst_is_owner || dst_key==NO || src_key==NO || _in_trust(sm, cfg.fn_id, st): return
+ if key_root_kind(dst_key)==SC_ROOT_TEMP: return
+ for i..st.deps.len:
+  d=st.deps[i]
+  if d.place!=src_key: continue
+  if d.target==dst_key:
+   _emit(out, SC_DIAG_SELF_BORROW as byte, cfg.fn_id, dst_key, sp, d.origin, sp)
+   return
+  for j..st.deps.len:
+   a=st.deps[j]
+   if a.place==dst_key && a.target==d.target:
+    _emit(out, SC_DIAG_SELF_ALIAS as byte, cfg.fn_id, dst_key, sp, d.origin, sp)
+    return
+
+/// Determine whether a call mutates its receiver (Phase 2a heuristic before interprocedural summaries).
+_call_mutates_recv(sm *Sema, op ScfgOp) bool:
+ eid=op.origin_expr
+ if eid==NO || eid>=sm.ctx.exprs.len || eid>=sm.einfo.len: return false
+ ex=sm.ctx.exprs[eid]; ce=sm.ctx.exprs[ex.a]
+ if ce.kind!=EK_FIELD: return false
+ nm=ce.s
+ if nm in "push","push_byte","push_u64","push_str","pop","clear","truncate","set","remove","insert","swap","reserve","grow_zeros","grow_fill","reset","rewind","extend","extend_slice","append","write","write_byte","sort","reverse","resize","drain","retain","fill": return true
+ ei=sm.einfo[eid]
+ if ei.rk==RK_METHOD && ei.r1<sm.fns.len:
+  f=sm.fns[ei.r1]
+  if f.name in "as_str","as_slice","as_bytes","as_const_ptr","len","is_empty","get","peek","clone","cap","has","contains","find","index_of","dup","take","adopt_buf","alloc_bytes": return false
+  if (f.inf_eff & (EFF_ALLOC | EFF_MEM))!=0 && f.ret==T_VOID: return true
+ false
+
+_call_returns_view(sm *Sema, op ScfgOp) bool:
+ eid=op.origin_expr
+ eid!=NO && eid<sm.einfo.len && _is_view_ty(sm, sm.einfo[eid].ty)
+
+_call_is_arena_alloc(sm *Sema, op ScfgOp) bool:
+ eid=op.origin_expr
+ if eid==NO || eid>=sm.ctx.exprs.len: return false
+ ex=sm.ctx.exprs[eid]; ce=sm.ctx.exprs[ex.a]
+ if ce.kind!=EK_FIELD: return false
+ ce.s in "dup","take","adopt_buf","alloc_bytes","intern"
+
+_transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ dst_k=place_key(cfg, op.dst)
+ // `for x in iter` init (`subkind == 3`) and step (`subkind == 4`) propagate & check iterator borrow deps.
+ if op.subkind==3 && op.src!=NO:
+  if dst_k!=NO: st.copy_deps(dst_k, place_key(cfg, op.src))
+  return
+ if op.subkind==4 && op.src!=NO:
+  _check_read(sm, cfg, st, op.src, op.span, emit, out)
+  if dst_k!=NO: st.copy_deps(dst_k, place_key(cfg, op.src))
+  return
+ // 1. Validate call arguments are live/unmoved/valid views.
+ arg_s=op.aux; arg_n=op.target
+ for i..arg_n:
+  if arg_s+i<cfg.values.len:
+   _check_read(sm, cfg, st, cfg.values[arg_s+i], op.span, emit, out)
+ // 2. Validate receiver if present.
+ if op.place!=NO: _check_read(sm, cfg, st, op.place, op.span, emit, out)
+ // 3. If the call returns a view, propagate borrow dependencies from receiver or view arguments.
+ if dst_k!=NO:
+  st.clear_deps_of(dst_k)
+  if _call_returns_view(sm, op):
+   is_arena=_call_is_arena_alloc(sm, op)
+   if op.place!=NO:
+    rk=root_key(cfg, op.place)
+    eid0=op.origin_expr
+    is_ns=eid0!=NO && eid0<sm.ctx.exprs.len && sm.ctx.exprs[eid0].kind==EK_CALL && sm.ctx.exprs[sm.ctx.exprs[eid0].a].kind==EK_FIELD && _is_namespace_expr(sm, sm.ctx.exprs[sm.ctx.exprs[eid0].a].a)
+    if !is_ns && !_call_is_constructor(sm, op):
+     had_dep=false
+     for i..st.deps.len:
+      if st.deps[i].place==rk { had_dep=true; break }
+     if had_dep: st.copy_deps(dst_k, rk)
+     else: _=st.add_dep(dst_k, rk, 0, op.span, 0)
+   if !is_arena && !_call_is_constructor(sm, op):
+    for i..arg_n:
+     if arg_s+i>=cfg.values.len: continue
+     av=cfg.values[arg_s+i]; ak=place_key(cfg, av)
+     if ak==NO: continue
+     n=st.deps.len
+     for j..n:
+      d=st.deps[j]
+      if d.place==ak: _=st.add_dep(dst_k, d.target, d.gen, d.origin, d.kind)
+ // 4. If the call mutates its receiver (e.g., Vec.push, Buf.push, Arena.reset), invalidate deps on receiver.
+ mut_recv=op.place!=NO && _call_mutates_recv(sm, op)
+ if mut_recv:
+  rk=root_key(cfg, op.place)
+  st.invalidate_deps_on(rk, op.span)
+ // 5. Check self-borrows on mutating container calls and mutable pointer arguments.
+ eid=op.origin_expr
+ if eid!=NO && eid<sm.ctx.exprs.len && sm.ctx.exprs[eid].kind==EK_CALL:
+  ex=sm.ctx.exprs[eid]; ce=sm.ctx.exprs[ex.a]
+  // Check if receiver itself is an owning struct before flagging self-borrow store.
+  recv_own=ce.kind==EK_FIELD && _is_owning_expr(sm, ce.a)
+  if mut_recv && recv_own:
+   rk=root_key(cfg, op.place)
+   for i..arg_n:
+    if arg_s+i<cfg.values.len:
+     _check_self_borrow(sm, cfg, st, rk, place_key(cfg, cfg.values[arg_s+i]), true, op.span, emit, out)
+  // Mutable pointer argument (`&v`) passed to a non-arena helper may mutate the target.
+  if !_call_is_arena_alloc(sm, op):
+   for i..arg_n:
+    if i>=ex.ival || arg_s+i>=cfg.values.len: break
+    ae=sm.ctx.cargs[ex.d+i].val
+    if _is_mut_ptr_expr(sm, ae):
+     ak=place_key(cfg, cfg.values[arg_s+i])
+     // Invalidate targets referenced by `ak` (skipping `SC_ROOT_PARAM` arena/context pointers when returning view).
+     n=st.deps.len
+     for j..n:
+      if st.deps[j].place==ak && st.deps[j].target!=ak:
+       st.invalidate_deps_on(st.deps[j].target, op.span)
+
+_transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ if !emit || op.src==NO || op.src>=cfg.places.len || _in_trust(sm, cfg.fn_id, st): return
+ if cfg.fn_id<sm.fns.len:
+  rt=sm.fns[cfg.fn_id].ret
+  // Owning return types (`Vec<T>`, `str.Buf`) move heap ownership out, not local stack views.
+  if rt==T_VOID || !_is_view_ty(sm, rt) || _is_owning_ty(sm, rt): return
+ _check_read(sm, cfg, st, op.src, op.span, emit, out)
+ sk=place_key(cfg, op.src); srk=root_key(cfg, op.src)
+ for i..st.deps.len:
+  d=st.deps[i]
+  if d.place!=sk && d.place!=srk: continue
+  if key_is_local_or_temp(d.target):
+   _emit(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span)
+   return
+
+_transfer_op(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ match op.kind:
+  SC_TRUST:
+   if op.subkind==SC_TRUST_ENTER: st.trust_depth++
+   elif op.subkind==SC_TRUST_EXIT && st.trust_depth>0: st.trust_depth--
+  SC_ASSIGN:
+   if op.src!=NO: _check_read(sm, cfg, st, op.src, op.span, emit, out)
+   if op.dst!=NO && op.dst<cfg.places.len:
+    dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
+    sk=place_key(cfg, op.src)
+    dst_own=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0
+    _check_self_borrow(sm, cfg, st, drk, sk, dst_own, op.span, emit, out)
+    if key_root_kind(drk)!=SC_ROOT_TEMP:
+     // Only invalidate existing views pointing at `drk` when mutating storage (not self-reslicing `s = s[..]`).
+     if op.subkind==AO_SET || op.subkind==0:
+      st.reborrow_deps(dk, sk)
+      st.invalidate_deps_on(drk, op.span)
+      if dk==drk: st.clear_moved_closed(drk)
+     else:
+      st.invalidate_deps_on(drk, op.span)
+    else:
+     st.copy_deps(dk, sk)
+  SC_COPY:
+   if op.src!=NO: _check_read(sm, cfg, st, op.src, op.span, emit, out)
+   if op.place!=NO && op.place!=op.src: _check_read(sm, cfg, st, op.place, op.span, emit, out)
+   dk=place_key(cfg, op.dst); sk=place_key(cfg, op.src); drk=root_key(cfg, op.dst)
+   if dk!=NO:
+    if key_root_kind(drk)!=SC_ROOT_TEMP:
+     if dk==drk: st.clear_moved_closed(drk)
+     st.reborrow_deps(dk, sk)
+     st.invalidate_deps_on(drk, op.span)
+    else:
+     st.copy_deps(dk, sk)
+  SC_MOVE:
+   if op.src!=NO: _check_read(sm, cfg, st, op.src, op.span, emit, out)
+   dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
+   sk=place_key(cfg, op.src); srk=root_key(cfg, op.src)
+   dst_own=op.dst<cfg.places.len && cfg.places[op.dst].projection_n>0
+   _check_self_borrow(sm, cfg, st, drk, sk, dst_own, op.span, emit, out)
+   if dk!=NO:
+    if key_root_kind(drk)!=SC_ROOT_TEMP:
+     if dk==drk: st.clear_moved_closed(drk)
+     st.reborrow_deps(dk, sk)
+     st.invalidate_deps_on(drk, op.span)
+    else:
+     st.copy_deps(dk, sk)
+   if srk!=NO && srk!=drk && key_root_kind(srk)!=SC_ROOT_TEMP:
+    st.mark_moved(sk, op.span)
+    if sk==srk: st.invalidate_deps_on(srk, op.span)
+  SC_BORROW:
+   if op.place!=NO: _check_read(sm, cfg, st, op.place, op.span, emit, out)
+   dk=place_key(cfg, op.dst); drk=root_key(cfg, op.dst)
+   tk=root_key(cfg, op.place)
+   if dk!=NO && tk!=NO:
+    if key_root_kind(drk)!=SC_ROOT_TEMP && dk==drk: st.clear_moved_closed(drk)
+    // Check if borrowing/slicing an existing view/slice/str (e.g. `p[..k]` or `*ptr`):
+    // propagate its underlying owner deps rather than anchoring to the view variable itself!
+    is_view_base=false
+    if op.origin_expr!=NO && op.origin_expr<sm.ctx.exprs.len:
+     oex=sm.ctx.exprs[op.origin_expr]
+     if oex.kind==EK_SLICE && _is_slice_or_str_expr(sm, oex.a): is_view_base=true
+    if !is_view_base && op.place<cfg.places.len && cfg.places[op.place].projection_n>0:
+     if cfg.projections[cfg.places[op.place].projection_s].kind==SC_PROJ_DEREF: is_view_base=true
+    if is_view_base:
+     st.reborrow_deps(dk, tk)
+    else:
+     st.clear_deps_of(dk)
+     _=st.add_dep(dk, tk, 0, op.span, op.flags)
+  SC_SWAP:
+   if op.src!=NO: _check_read(sm, cfg, st, op.src, op.span, emit, out)
+   if op.place!=NO: _check_read(sm, cfg, st, op.place, op.span, emit, out)
+   ak=root_key(cfg, op.src); bk=root_key(cfg, op.place)
+   if ak!=NO: st.invalidate_deps_on(ak, op.span)
+   if bk!=NO: st.invalidate_deps_on(bk, op.span)
+  SC_CALL: _transfer_call(sm, cfg, st, op, emit, out)
+  SC_CLOSE:
+   tk=place_key(cfg, op.place); trk=root_key(cfg, op.place)
+   if tk!=NO && key_root_kind(trk)!=SC_ROOT_TEMP:
+    if emit && !_in_trust(sm, cfg.fn_id, st):
+     ci=st.find_closed(tk); if ci==NO && trk!=tk: ci=st.find_closed(trk)
+     if ci!=NO:
+      _emit(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.closed[ci].span)
+     else:
+      mi=st.find_moved(tk); if mi==NO && trk!=tk: mi=st.find_moved(trk)
+      if mi!=NO:
+       _emit(out, SC_DIAG_CLOSE_MOVED as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.moved[mi].span)
+    st.mark_closed(tk, op.span)
+    st.invalidate_deps_on(trk, op.span)
+  SC_DROP:
+   if op.subkind==0 && op.place!=NO:
+    trk=root_key(cfg, op.place)
+    if key_root_kind(trk)!=SC_ROOT_TEMP:
+     // Manual close on a `use`-managed local triggers E123 at scope exit (`flags == 1`).
+     if op.flags!=0 && emit && !_in_trust(sm, cfg.fn_id, st):
+      ci=st.find_closed(trk)
+      if ci!=NO:
+       _emit(out, SC_DIAG_DBL_CLOSE as byte, cfg.fn_id, trk, op.span, ScfgSpan{}, st.closed[ci].span)
+     st.mark_closed(trk, op.span)
+     st.invalidate_deps_on(trk, op.span)
+  SC_UNINIT:
+   tk=place_key(cfg, op.place)
+   if op.subkind==0:
+    st.track_uninit(tk)
+   elif op.subkind==SC_UNINIT_WRITE:
+    if op.aux<cfg.values.len && op.target>0: _check_read(sm, cfg, st, cfg.values[op.aux], op.span, emit, out)
+    st.mark_uninit_write(tk)
+   elif op.subkind==SC_UNINIT_TAKE:
+    if emit && !_in_trust(sm, cfg.fn_id, st) && st.is_uninit_tracked(tk) && !st.is_uninit_ready(tk):
+     _emit(out, SC_DIAG_UNINIT_TAKE as byte, cfg.fn_id, tk, op.span, ScfgSpan{}, op.span)
+    st.mark_uninit_take(tk)
+    st.invalidate_deps_on(root_key(cfg, op.place), op.span)
+  SC_CHECK_SEND:
+   if emit && !_in_trust(sm, cfg.fn_id, st) && op.aux!=NO && op.aux<sm.einfo.len:
+    ty=sm.einfo[op.aux].ty
+    if ty!=NO && !safety_util.is_send_ty0(sm, ty):
+     _emit(out, SC_DIAG_NON_SEND as byte, cfg.fn_id, place_key(cfg, op.src), op.span, op.span, op.span)
+  SC_EXIT:
+   if op.subkind==SC_RETURN: _transfer_return(sm, cfg, st, op, emit, out)
+   elif op.subkind==SC_BRANCH && op.src!=NO: _check_read(sm, cfg, st, op.src, op.span, emit, out)
+  _: _=0
+
+/// Solve a lowered `Scfg` using a bounded forward worklist fixed-point algorithm.
+solve_cfg(sm *Sema, cfg const *Scfg) ScfgSolveRes uses alloc:
+ res=ScfgSolveRes{fn_id=cfg.fn_id blocks=cfg.blocks.len ops=cfg.ops.len diags=vec.new<ScfgDiag>()}
+ if cfg.failed || cfg.blocks.len==0 { res.converged=true; return res }
+ nb=cfg.blocks.len
+ idx=_index_blocks(cfg)
+ entries=vec.with_cap<ScfgState>(nb)
+ for _..nb: entries.push(state_new())
+ entries[cfg.entry].reached=true
+ in_q=vec.zeros<byte>(nb)
+ wl=vec.with_cap<uint>(nb*2)
+ wl.push(cfg.entry); in_q[cfg.entry]=1
+ max_iters=if nb<16: 256 else: nb*16
+ if max_iters>4096: max_iters=4096
+ head=0; iters=0
+ while head<wl.len && iters<max_iters:
+  b=wl[head]; head++; in_q[b]=0; iters++
+  st=entries[b].clone()
+  s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
+  for k in s0..s1:
+   _transfer_op(sm, cfg, &st, cfg.ops[idx.op_ids[k]], false, &res.diags)
+  term=cfg.blocks[b].terminator_op
+  if term!=~0 && term<cfg.ops.len:
+   top=cfg.ops[term]
+   if top.kind==SC_EXIT && top.subkind==SC_BRANCH:
+    if top.target<nb:
+     if entries[top.target].join_from(&st) && in_q[top.target]==0:
+      wl.push(top.target); in_q[top.target]=1
+    if top.target2<nb && top.target2!=top.target:
+     if entries[top.target2].join_from(&st) && in_q[top.target2]==0:
+      wl.push(top.target2); in_q[top.target2]=1
+  st.close()
+ res.iterations=iters
+ res.converged=head>=wl.len
+ res.widened=!res.converged
+ for b..nb:
+  if !entries[b].reached: continue
+  st=entries[b].clone()
+  s0=idx.op_starts[b]; s1=idx.op_starts[b+1]
+  for k in s0..s1:
+   _transfer_op(sm, cfg, &st, cfg.ops[idx.op_ids[k]], true, &res.diags)
+  st.close()
+ entries.close(); in_q.close(); wl.close(); idx.close()
+ res

@@ -185,3 +185,55 @@ pkg visit(st *XSt, pc, ix uint, join_idx *Vec<word>, joins *Vec<XJoin>) int uses
   joins[j-1].growth=growth
   *st=joins[j-1].st
  1
+
+// Return d and the instruction count for R10 = RDX*d via IMUL, LEA or a shift and add/subtract.
+_remainder_product(code str) (uint,uint):
+ if code.len<4: return (0,0)
+ if code[..3]=="\x4c\x6b\xd2" && code[3]<128: return (code[3] as uint,1)
+ if code[..3]=="\x4c\x69\xd2" && code.len>=7: return (read_u32(code.ptr,3),1)
+ if code[..3]=="\x4c\x8d\x14" && (code[3]&63)==18: return (1+(1<<(code[3]>>6)),1)
+ if code.len<10 || code[..6]!="\x49\x89\xd2\x49\xc1\xe2" || code[6]>31: return (0,0)
+ scale=1<<(code[6] as uint)
+ if code[7..10]=="\x49\x01\xd2": return (scale+1,3)
+ if code[7..10]=="\x49\x29\xd2": return (scale-1,3)
+ (0,0)
+
+// For q = high(n*M) >> s, check M*d = 2^(64+s)+e with 0 <= e <= 2^s.
+// Then n*e < 2^(64+s), so q is exactly floor(n/d). A pre-shift halves
+// the numerator and an even divisor, doubling the allowed error.
+_valid_reciprocal(m,d,s uint, pre,add bool) bool:
+ if d<2 || d>0x7fff_ffff || s>31 || (pre && (add || (d&1)!=0)): return false
+ div=if pre: d>>1 else: d
+ scale=1<<(s+(add as uint))
+ umulh(m,div)+(if add: div else: 0)==scale && m*div<=(scale<<(pre as uint))
+
+// Check one uninterrupted unsigned remainder sequence around MUL R11.
+pkg mark_remainder(text str, pc, mul uint, ops *Vec<uint>, imm *Vec<i32>, meta *Vec<XMeta>):
+ if mul<2 || mul+4>=ops.len || (ops[mul-1]&15)!=10 || text[pc-10..pc-8]!="\x49\xbb": return
+ save=mul-2; pre=_kind(ops[save])==XK_SHR
+ if pre:
+  if save==0 || _reg(ops[save])!=0 || imm[save]!=1: return
+  save--
+ // The saved numerator and RAX must agree before the pre-shift or MOVABS.
+ dst=((meta[save].val as uint)>>3)&15; src=((meta[save].val as uint)>>7)&15
+ n=if dst==0: src else: dst
+ if n in 0,2,10,11 || (!_move(meta[save],0,n) && !_move(meta[save],n,0)): return
+ shift=mul+1; at=pc+(ops[mul]&15)
+ add=_move(meta[shift],10,n)
+ if add:
+  // With t=high(n*M), t+((n-t)>>1) supplies the implicit 65th bit of M.
+  at+=ops[shift]&15
+  if at+9>text.len || text[at..at+9]!="\x49\x29\xd2\x49\xd1\xea\x4c\x01\xd2": return
+  shift+=4; at+=9
+ if shift+3>=ops.len || _kind(ops[shift])!=XK_SHR || _reg(ops[shift])!=2: return
+ at+=ops[shift]&15
+ d,steps=_remainder_product(text[at..])
+ end=shift+2+steps
+ if steps==0 || end>=ops.len || !_move(meta[end-1],0,n): return
+ for i in (save+1)..(end+1):
+  if (ops[i]&X_TARGET)!=0: return
+ for i in (shift+1)..end: at+=ops[i]&15
+ if (ops[end]&15)!=3 || text[at..at+3]!="\x4c\x29\xd0": return
+ if !_valid_reciprocal(read_u64(text.ptr,pc-8),d,imm[shift] as uint,pre,add): return
+ // SUB RAX, R10 leaves a remainder in [0,d). Record the upper bound for RAX.
+ meta[end].val=1; imm[end]=(d-1) as i32

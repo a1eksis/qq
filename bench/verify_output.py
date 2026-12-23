@@ -577,6 +577,16 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     def pe(name, code, err=None):
         run_probe(probe_exe, "x86_64-windows", pe64_text_image(code), td, name, err)
 
+    max_text = bytearray(elf64_test_image(b"\xc3", 62))
+    shoff = struct.unpack_from("<Q", max_text, 40)[0]
+    struct.pack_into("<Q", max_text, shoff + 64 + 32, 0xffff_ffff)
+    run_probe(probe_exe, "x86_64-linux", bytes(max_text), td, "elf64_text_at_u32_index_limit",
+              "invalid or missing ELF64 .text section")
+    oversized_text = bytearray(max_text)
+    struct.pack_into("<Q", oversized_text, shoff + 64 + 32, 0x1_0000_0000)
+    run_probe(probe_exe, "x86_64-linux", bytes(oversized_text), td, "elf64_text_over_u32_index",
+              "ELF64 .text exceeds 32-bit instruction-index capacity")
+
     # Fallthrough reaches the store with a small index. A later predecessor
     # must revisit the join when it has a wider or unknown index.
     prefix = bytes.fromhex("53 48 83 ec 10 85 c0 74 07 b9 03 00 00 00 eb 05")

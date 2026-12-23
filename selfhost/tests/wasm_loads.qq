@@ -11,16 +11,20 @@ _read_le(n uint,fixed bool) uses alloc mem io:
  hi=if fixed: (if n==4: "o+4" else: "o+8") else: "last"
  use src=f"read(s const []byte,o,last uint) uint:\n if o>s.len||s.len-o<{n}: return 0\n b=s[o..{hi}]\n b[0]"
  for i in 1..n: src.push(f"|((b[{i}] as uint)<<{i*8})")
- _parse(src.as_str(),n,fixed)
+ _read_case(src.as_str(),n,fixed)
 
-_parse(src str,n uint,fixed bool) uses alloc mem io:
- use ctx=ast.ctx_new()
- ctx.files.push(ast.File{path="read.qq" src=src})
- toks=lex.lex_vec(&ctx,0,src)
- _=prs.parse_module(&ctx,"read",0,toks)
- sm=chk.check(&ctx)
- assert(ctx.errs==0)
+_read_case(src str,n uint,fixed bool) uses alloc mem io:
+ ctx=ast.ctx_new()
+ sm=_parse(&ctx,src)
  _check(&sm,n,fixed)
+
+_parse(ctx *ast.Ctx,src str) tys.Sema uses alloc mem io:
+ ctx.files.push(ast.File{path="read.qq" src=src})
+ toks=lex.lex_vec(ctx,0,src)
+ _=prs.parse_module(ctx,"read",0,toks)
+ sm=chk.check(ctx)
+ assert(ctx.errs==0)
+ sm
 
 _check(sm *tys.Sema,n uint,fixed bool) uses alloc mem io:
  use live=vec.new<bool>()
@@ -42,3 +46,21 @@ _check(sm *tys.Sema,n uint,fixed bool) uses alloc mem io:
   elif compact: assert(helper==n&&inline==0)
   else: assert(inline==n&&helper==0&&str.count(code,"\x31\x00")==n) // i64.load8_u
  drop_val(&g)
+
+test "Wasm inlines a lone index check but shares repeated checks":
+ for extra in ["", "+(\"test\"[i] as uint)"]:
+  src=f"main() uint uses io:\n i=args_len()\n (\"ok\"[i] as uint){extra}\n"
+  _index_case(src.as_str(),extra.len!=0)
+ // One deferred read is emitted at each return.
+ _index_case("mut sink uint\nmain() uint uses io state:\n i=args_len()\n defer sink=\"ok\"[i] as uint\n if i==0: return 1\n 0\n",true)
+
+_index_case(src str,shared bool) uses alloc mem io:
+ ctx=ast.ctx_new()
+ sm=_parse(&ctx,src)
+ names=vec.new<str>()
+ out=wasm_gen.emit_wasm_ex(&sm,sm.main_fn,true,false,false,false,names)
+ assert(out.ok)
+ code=out.data.as_str()
+ // Both forms compare the full index and send trap 5. Only repeated checks need (i64,i64) -> i32.
+ assert(str.count(code,"\x5a\x04\x40\x41\x05\x10\x00\x00\x0b")==1)
+ assert(str.contains(code,"\x60\x02\x7e\x7e\x01\x7f")==shared)

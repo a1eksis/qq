@@ -116,12 +116,22 @@ _emit_idx_i32_off(g *WGen, eid uint, ex Expr, ei tys.ExprInfo) uint:
  if !chk && esz != 0 { ic = wasm_reg.const_u64(g.sm, ex.b); if ic.ok && ic.v <= 0x1fffffff && boff + ic.v * esz <= 0x3fffffff: return boff + ic.v * esz }
  emit_val(g, ex.b, NO)
  if chk:
+  idx = g.t0
+  if g.chk_idx_fn == NO && esz != 0:
+   ie = g.sm.einfo[ex.b]
+   if ie.rk == tys.RK_LOCAL && wasm_reg.is_prom(g, ie.r1): idx = g.loc_wloc[ie.r1]
+   else: ltee(&g.b, idx)
   if bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
   elif fast_lo != NO { lget(&g.b, g.fp_loc); mem_op(&g.b, I64_LD, 0, fast_lo + 8) }
   elif fast_ti { lget(&g.b, g.ti0); mem_op(&g.b, I64_LD, 0, fast_ao + 8) }
   else: lget(&g.b, lloc)
-  call(&g.b, g.chk_idx_fn)
-  if esz == 0 { wasm_enc.op(&g.b, DROP); return boff }
+  if g.chk_idx_fn == NO:
+   wasm_enc.op(&g.b, I64_GE_U); begin_if(g, VOID); call_trap(g, 5); end_blk(g)
+   if esz == 0: return boff
+   lget(&g.b, idx); emit_wrap(g)
+  else:
+   call(&g.b, g.chk_idx_fn)
+   if esz == 0 { wasm_enc.op(&g.b, DROP); return boff }
  else:
   if esz == 0 { wasm_enc.op(&g.b, DROP); return boff }
   emit_wrap(g)

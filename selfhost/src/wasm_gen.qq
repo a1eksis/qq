@@ -10,9 +10,9 @@ struct WGen:
  wasi wasm_wasi.State
  b, ro Buf
  ro_map, sdesc_map map.StrMap
- glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ext_imp, ext_list, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln Vec<uint>
+ glob_off, fn_slot, ca_off, reach, table_fns, table_idx, rt_imp, ext_imp, ext_list, ind_sigs, ind_tid, vtbl_off, sdesc_ro, sdesc_ln, idx_sites Vec<uint>
  glob_base, glob_sz, rt_used, imp_trap, tr_line_imp, tr_ev_imp, tr_str_imp, tr_sv_imp, fn_base, last_err_fn, chk_idx_fn, chk_u32_fn, chk_seq_ptr_fn, chk_seq_p8_fn, chk_seq_p1_fn, chk_seq_ld64_fn, chk_seq_ld8u_fn, chk_seq_copy_fn, trap5_fn, copy16_fn, zero16_fn, mcpy_fn, mzero_fn, alloc_fn, realloc_fn, free_fn, str_eq_fn, str_eq_lit_fn, str_eq_s_fn, crc32_fn, crc32_t_off, bswap64_fn, sha256_fn, sha2_k_off, umulh_fn, init_fn, sdesc_base, sdesc_pack, zero_ro, zero_ro_sz uint
- has_trap, has_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, trace, simd, is_web, is_wasi, self_nopin, has_call, cur_has_ret bool
+ has_trap, has_idx, share_idx, has_div, has_str_eq, has_crc32, has_bswap, has_sha2, has_umulh, has_init, has_ind, need_alloc, need_realloc, need_free, need_u32, release, unchecked, trace, simd, is_web, is_wasi, self_nopin, has_call, cur_has_ret bool
  err str
  cur_fn, sret_loc, self_off, self_wloc, self_i32, self_rd, scan_d, tcur, tmax, tpin, fp_loc, psp_loc, ti0, t0, t1, depth, n_prom, n_pi32, wbase, wcur, wmax, last_ret_pos, last_fp_s, last_fp_e, last_zext_e, last_lset_pos, last_lset_e, last_lset_loc, tco_kind, tco_d, tco_acc uint
  loc_off, loc_ty, loc_wloc, loc_i32, loc_nopin, loc_used, loc_wr, loc_rd, ret_s, ret_e, ret_d Vec<uint>
@@ -20,7 +20,7 @@ struct WGen:
  loops Vec<LoopCtx>
  elid Vec<bool>; con verify_contract.ConElid
 
-is_elid(g *WGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
+is_elid(g const *WGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
 is_seq_kind(k uint) bool: bk_util.is_seq_kind(k)
 idx_const_ok(sm *Sema, ieid, len uint) bool: bk_util.idx_const_ok(sm, ieid, len)
 is_scalar(sm *Sema, ty uint) bool: bk_util.is_scalar(sm, ty)
@@ -113,10 +113,10 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
   vtbl_off=vec.filled<uint>(sm.iimpls.len, NO) sdesc_ro=vec.new<uint>() sdesc_ln=vec.new<uint>()
   imp_trap=NO tr_line_imp=NO tr_ev_imp=NO tr_str_imp=NO tr_sv_imp=NO last_err_fn=NO chk_idx_fn=NO chk_u32_fn=NO chk_seq_ptr_fn=NO chk_seq_p8_fn=NO chk_seq_p1_fn=NO chk_seq_ld64_fn=NO chk_seq_ld8u_fn=NO chk_seq_copy_fn=NO trap5_fn=NO copy16_fn=NO zero16_fn=NO mcpy_fn=NO mzero_fn=NO
   alloc_fn=NO realloc_fn=NO free_fn=NO str_eq_fn=NO str_eq_lit_fn=NO str_eq_s_fn=NO crc32_fn=NO bswap64_fn=NO sha256_fn=NO umulh_fn=NO init_fn=NO
-  release=release unchecked=unchecked trace=trace simd=simd && release && !trace is_web=is_web is_wasi=is_wasi
+  release=release share_idx=!release || trace unchecked=unchecked trace=trace simd=simd && release && !trace is_web=is_web is_wasi=is_wasi
   err="" cur_fn=NO sret_loc=NO self_wloc=NO self_i32=NO last_fp_s=NO last_fp_e=NO last_zext_e=NO last_lset_pos=NO last_lset_e=NO last_lset_loc=NO
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_wloc=vec.new<uint>() loc_i32=vec.new<uint>() loc_nopin=vec.new<uint>() loc_used=vec.new<uint>() loc_wr=vec.new<uint>() loc_rd=vec.new<uint>()
-  ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>() con=verify_contract.con_elid_new()
+  idx_sites=vec.new<uint>() ret_s=vec.new<uint>() ret_e=vec.new<uint>() ret_d=vec.new<uint>() clean=vec.new<Cleanup>() loops=vec.new<LoopCtx>() elid=vec.new<bool>() con=verify_contract.con_elid_new()
  }
  g.ro.push_byte(0)
  // 1. Global layout
@@ -142,7 +142,10 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
   if fid < sm.drops.fn_cf_n.len { cs = sm.drops.fn_cf_s[fid]; for ci..sm.drops.fn_cf_n[fid]: mark_fn(&g, sm.drops.fn_cfs[cs + ci]) }
   if !(release && unchecked) && (f.req_n > 0 || f.ens_n > 0): g.has_trap = true
   for i..f.req_n: _walk_e(&g, sm.ctx.ids[f.req_s + i])
+  // Postconditions and deferred bodies can be emitted at several exits.
+  before = g.idx_sites.len
   for i..f.ens_n: _walk_e(&g, sm.ctx.ids[f.ens_s + i])
+  if g.idx_sites.len != before: g.share_idx = true
   _walk_s(&g, f.body_s, f.body_n)
  if is_wasi: wasm_wasi.prepare(&g)
  if g.err.len > 0 { em = g.err; tests.close(); drop_val(&g); return WasmOut{ok=false err=em data=str.buf_new()} }
@@ -175,7 +178,12 @@ emit_wasm_ex(sm *Sema, entry uint, release, is_test, unchecked, is_web bool, nam
  wasm_abi.emit_ext_imports(sm, &g.ext_list, &g.ext_imp, &st, &imp_tid)
  h0 = imp_tid.len
  g.last_err_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 8))
- if g.has_trap && g.has_idx { g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12)); if g.reach.len >= 8 { g.chk_seq_ptr_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 15)); g.chk_seq_p8_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); fn_tids.push(sig_code(&st, 16)); g.chk_seq_p1_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_ld64_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_ld8u_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_copy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 18)) } }
+ // A single remaining check costs less inline than a helper and its signature.
+ live_checks = 0
+ for id in g.idx_sites: if !is_elid(&g,id): live_checks++
+ if g.has_idx && (g.share_idx || g.reach.len >= 8 || live_checks > 1):
+  g.chk_idx_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 12))
+  if g.reach.len >= 8 { g.chk_seq_ptr_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 15)); g.chk_seq_p8_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); fn_tids.push(sig_code(&st, 16)); g.chk_seq_p1_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 16)); g.chk_seq_ld64_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_ld8u_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 17)); g.chk_seq_copy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 18)) }
  if g.has_trap && g.reach.len >= 8 { g.trap5_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 10)) }
  if g.has_trap && (g.need_alloc || g.need_u32) { g.chk_u32_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 14)) }
  if g.reach.len >= 8 { g.copy16_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)); g.zero16_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 10)); g.mcpy_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 13)); g.mzero_fn = h0 + fn_tids.len; fn_tids.push(sig_code(&st, 0)) }
@@ -322,7 +330,7 @@ _walk_s(g *WGen, s, n uint):
    if k == SK_FOR_RANGE && st.filter != NO: _walk_e(g, st.filter)
    _walk_invs(g, st); _walk_s(g, st.c, st.d)
   elif k == SK_MATCH: _walk_m(g, st.a, st.b, st.c)
-  elif k == SK_DEFER || k == SK_TRUST: _walk_s(g, st.a, st.b)
+  elif k == SK_DEFER || k == SK_TRUST { before = g.idx_sites.len; _walk_s(g, st.a, st.b); if k == SK_DEFER && g.idx_sites.len != before: g.share_idx = true }
 
 _walk_if(g *WGen, id uint):
  d = g.sm.ctx.ifs[id]; _walk_e(g, d.cond); _walk_s(g, d.th_s, d.th_n)
@@ -360,7 +368,9 @@ _walk_e(g *WGen, id uint):
   _walk_e(g, ex.a); _walk_e(g, ex.b)
   if !g.unchecked && !ex.flag && ex.a < g.sm.einfo.len:
    bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]
-   if g.sm.vec_buf_elem(bt) != NO || (is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))) { g.has_trap = true; g.has_idx = true }
+   if g.sm.vec_buf_elem(bt) != NO || (is_seq_kind(bty.kind) && !(bty.kind == K_ARRAY && idx_const_ok(g.sm, ex.b, bty.b))):
+    g.has_trap = true; g.has_idx = true
+    if g.reach.len < 8 && !g.share_idx: g.idx_sites.push(id)
  elif k == EK_COALESCE { _walk_e(g, ex.a); _walk_e(g, ex.b) }
  elif k == EK_CHAINED { for i..ex.b: _walk_e(g, g.sm.ctx.ids[ex.a + i]) }
  elif k == EK_IN:

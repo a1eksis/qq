@@ -808,6 +808,19 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     unmatched_saved_tail = bytes.fromhex("53 48 83 c4 08 ff e3")
     elf("unmatched_saved_slot_at_indirect_tail", unmatched_saved_tail, "unbalanced frame at indirect jmp")
 
+    tail_jmp_bounded = bytes.fromhex(
+        "e8 02 00 00 00 0f 0b e9 00 00 00 00 "
+        "55 48 89 e5 48 83 ec 48 49 83 ff 08 73 05 4a 89 44 fd b8 c9 c3"
+    )
+    elf("tail_jmp_bounded_indexed_stack_write", tail_jmp_bounded)
+    pe("tail_jmp_bounded_indexed_stack_write", bytes.fromhex("48 83 ec 28") + tail_jmp_bounded)
+    tail_jmp_unbounded = bytes.fromhex(
+        "e8 02 00 00 00 0f 0b e9 00 00 00 00 "
+        "55 48 89 e5 48 83 ec 48 4a 89 44 fd b8 c9 c3"
+    )
+    elf("tail_jmp_unbounded_indexed_stack_write", tail_jmp_unbounded, "untracked indexed stack write")
+    pe("tail_jmp_unbounded_indexed_stack_write", bytes.fromhex("48 83 ec 28") + tail_jmp_unbounded, "untracked indexed stack write")
+
     pe("no_indirect_shadow", bytes.fromhex("48 83 ec 08 ff d0 48 83 c4 08 c3"), "shadow space")
     overlap_home = bytes.fromhex(
         "53 50 48 83 ec 08 e8 07 00 00 00 48 83 c4 08 58 5b c3 "

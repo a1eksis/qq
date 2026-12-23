@@ -19,7 +19,7 @@ _bset(bs *Vec<uint>, i uint): bs[i >> 6] |= 1 << (i & 63)
 _check_fn(
  text_off, text_sz, f, entry_off uint, is_pe bool, cs_mask uint,
  idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, op_meta *Vec<XMeta>,
- is_fn, is_nr, is_chk *Vec<uint>,
+ is_fn, fn_list, is_nr, is_chk *Vec<uint>,
  join_idx *Vec<word>, joins *Vec<XJoin>, wl *Vec<XSt>, saves *Vec<XSave>
 ) (bool, str, uint) uses alloc mem:
  wl.clear(); saves.clear(); joins.clear()
@@ -145,7 +145,11 @@ _check_fn(
    if k == XK_JMP:
     t = ((nx as int) + imm) as uint
     if _bget(is_nr, t): break
-    if t != f && _bget(is_fn, t) && st.sp == 0 && st.sv == 0 && st.dirty == 0 && st.layout == 0 && !st.did_and && (st.xdirty&0xffc0)==0: break
+    if t != f && st.sp == 0 && st.sv == 0 && st.dirty == 0 && st.layout == 0 && !st.did_and && (st.xdirty&0xffc0)==0 && st.rem == 8:
+     if !_bget(is_fn, t):
+      _bset(is_fn, t); fn_list.push(t)
+      op_info[(idx_of[t] as uint) - 1] |= X_TARGET | X_MULTI
+     break
     if t<=pc: st.backedge=true
     pc = t; continue
    if k == XK_JCC:
@@ -272,12 +276,13 @@ _verify_x64_text(data str, text_off, text_sz, text_va, entry_off uint, is_pe boo
  join_idx=vec.zeros<word>(insns); joins=vec.with_cap<XJoin>(64)
  saves=vec.with_cap<XSave>(16); wl=vec.with_cap<XSt>(64)
  cs_mask=if is_pe: 0xf0e8 else: 0xf028
- for fi..fn_list.len:
-  f = fn_list[fi]
+ fi = 0
+ while fi < fn_list.len:
+  f = fn_list[fi]; fi++
   if _bget(&is_chk, f): continue
   ok, msg, eoff = _check_fn(
    text_off, text_sz, f, entry_off, is_pe, cs_mask, &idx_of, &op_info, &op_imm, &op_meta,
-   &is_fn, &is_nr, &is_chk, &join_idx, &joins, &wl, &saves
+   &is_fn, &fn_list, &is_nr, &is_chk, &join_idx, &joins, &wl, &saves
   )
   if !ok: return _fail(msg, eoff)
  McVerifyRes{ok=true fns=fn_list.len insns=insns branches=brs.len indirect_calls=indirect_calls syscalls=syscalls traps=traps}

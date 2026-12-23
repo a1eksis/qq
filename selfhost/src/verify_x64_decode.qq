@@ -135,15 +135,35 @@ pkg decode(p const *byte, off, end uint) XDec:
    if cur >= end: return XDec{ok=false}
    op3 = trust { p[cur] as uint }; cur++
    if !(op3 == 0x00 || op3 == 0x17 || op3 == 0xf0 || op3 == 0xf1 || (op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x3f)): return XDec{ok=false}
+   // 0F 38 uses the legacy prefix as part of the opcode. Keep the
+   // unprefixed MMX forms separate from the 66 SSE forms and F2 CRC32.
+   if op3 == 0x00 || op3 == 0x17 || (op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x3f):
+    if op3 == 0x00: if pfx != 0 && pfx != 0x66: return XDec{ok=false}
+    elif op3 == 0x17 || (op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x3f):
+     if pfx != 0x66: return XDec{ok=false}
+   elif op3 == 0xf0 || op3 == 0xf1:
+    if pfx != 0 && pfx != 0x66 && pfx != 0xf2: return XDec{ok=false}
+   else:
+    return XDec{ok=false}
    m = _dec_mrm(p, cur, end, rx); if !m.ok: return XDec{ok=false}
    wm = if op3 == 0xf0 || op3 == 0xf1: (1 << m.reg) else: 0
-   if op3 == 0xf1 && pfx != 0xf2 && m.md != 3:
+   if (op3 == 0xf0 || op3 == 0xf1) && pfx != 0xf2 && m.md == 3: return XDec{ok=false}
+   if op3 == 0xf1 && pfx != 0xf2:
     return XDec{ok=true len=m.next - off kind=XK_OTHER mem_base=m.base mem_width=if rex_w: 8 elif p66: 2 else: 4 mem_write=true mem_indexed=m.has_index mem_index=m.index mem_scale=m.scale imm=m.disp}
    return XDec{ok=true len=m.next - off kind=XK_OTHER wmask=wm}
   if op2 == 0x3a:
    if cur >= end: return XDec{ok=false}
    op3 = trust { p[cur] as uint }; cur++
    if !((op3 >= 0x08 && op3 <= 0x0f) || (op3 >= 0x14 && op3 <= 0x17) || (op3 >= 0x20 && op3 <= 0x22)): return XDec{ok=false}
+   // PALIGNR has an MMX form without 66. ROUNDSS and ROUNDSD select their
+   // scalar forms with F3 and F2. The remaining supported forms require 66.
+   if op3 == 0x0f:
+    if pfx != 0 && pfx != 0x66: return XDec{ok=false}
+   elif op3 == 0x0a:
+    if pfx != 0xf3: return XDec{ok=false}
+   elif op3 == 0x0b:
+    if pfx != 0xf2: return XDec{ok=false}
+   elif pfx != 0x66: return XDec{ok=false}
    m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + 1 > end: return XDec{ok=false}
    if m.md != 3 && op3 >= 0x14 && op3 <= 0x17:
     width=if op3 == 0x14: 1 elif op3 == 0x15 || op3 == 0x17: 2 elif rex_w: 8 else: 4
@@ -155,6 +175,14 @@ pkg decode(p const *byte, off, end uint) XDec:
   // 0F ModRM + imm8 opcodes
   if op2 == 0x70 || (op2 >= 0x71 && op2 <= 0x73) || op2 == 0xa4 || op2 == 0xac || op2 == 0xba || op2 == 0xc2 || (op2 >= 0xc4 && op2 <= 0xc6):
    m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + 1 > end: return XDec{ok=false}
+   if op2 == 0xba && (m.reg & 7) < 4: return XDec{ok=false}
+   if op2 >= 0x71 && op2 <= 0x73:
+    if pfx != 0 && pfx != 0x66: return XDec{ok=false}
+    if m.md != 3: return XDec{ok=false}
+    ext = m.reg & 7
+    if op2 == 0x73:
+     if ext != 2 && ext != 6 && !(p66 && ext == 3): return XDec{ok=false}
+    elif ext != 2 && ext != 4 && ext != 6: return XDec{ok=false}
    wm = if op2 == 0xc5: (1 << m.reg) elif (op2 == 0xa4 || op2 == 0xac || op2 == 0xba) && m.md == 3: (1 << m.rm) else: 0
    xw = if op2 == 0x70 || op2 == 0xc2 || op2 == 0xc4 || op2 == 0xc6: (1 << m.reg) else: 0
    if op2 >= 0x71 && op2 <= 0x73 && p66 && m.md == 3: xw = 1 << m.rm
@@ -171,6 +199,9 @@ pkg decode(p const *byte, off, end uint) XDec:
   )
   if !ok2: return XDec{ok=false}
   m = _dec_mrm(p, cur, end, rx); if !m.ok: return XDec{ok=false}
+  if op2 == 0x1f && (m.reg & 7) != 0: return XDec{ok=false}
+  if op2 >= 0x90 && op2 <= 0x9f && (m.reg & 7) != 0: return XDec{ok=false}
+  if op2 == 0xae && m.md == 3: return XDec{ok=false}
   if op2 >= 0x40 && op2 <= 0x4f && rex_w && m.md == 3:
    return XDec{ok=true len=m.next - off kind=XK_OTHER wmask=1 << m.reg val_kind=7 val_dst=m.reg val_src=m.rm keep_flags=true imm=op2 & 15}
   if op2 == 0xd6 && p66:
@@ -368,6 +399,7 @@ pkg decode(p const *byte, off, end uint) XDec:
  if op == 0xf6 || op == 0xf7:
   m = _dec_mrm(p, cur, end, rx); if !m.ok: return XDec{ok=false}
   ext = m.reg & 7
+  if ext == 1: return XDec{ok=false}
   il = if ext <= 1: (if op == 0xf6: 1 elif p66 && !rex_w: 2 else: 4) else: 0
   if m.next + il > end: return XDec{ok=false}
   wm = if ext <= 1: 0 elif ext <= 3: (if m.md == 3: (1 << m.rm) else: 0) else: (1 << 0) | (1 << 2)

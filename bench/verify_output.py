@@ -1170,6 +1170,43 @@ def mutate_x64(probe_exe: Path, tgt: str, raw: bytes, foff: int, fsz: int, td: P
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\x48\x89\xc4\xc3\x90"), td, "untracked_mov_rsp", "untracked rsp")
     run_probe(probe_exe, tgt, patch_bytes(fn_pos, b"\x5c\xc3\x90\x90\x90"), td, "untracked_pop_rsp", "untracked pop rsp")
 
+    # 0F 71/72/73 accept unprefixed MMX and 66-prefixed SSE forms.
+    # Only the documented subops are valid, and memory operands are rejected.
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 71 c8 01 c3 90")),
+              td, "reserved_0f71_no_66", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 71 c8 01 c3")),
+              td, "reserved_0f71_reg1", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 71 08 01 c3")),
+              td, "reserved_0f71_memory", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 38 f1 c0 c3")),
+              td, "missing_f2_crc32", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 08 c0 01 c3")),
+              td, "missing_66_0f3a", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("66 0f 72 f0 01 c3")),
+              td, "valid_0f72_sse", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 71 d0 01 c3")),
+              td, "valid_0f71_mmx", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 0f c0 01 c3")),
+              td, "valid_palignr_mmx", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f3 0f 3a 0a c0 01 c3")),
+              td, "valid_roundss", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f2 0f 3a 0b c0 01 c3")),
+              td, "valid_roundsd", None)
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 0a c0 01 c3")),
+              td, "missing_f3_roundss", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 3a 0b c0 01 c3")),
+              td, "missing_f2_roundsd", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 90 c8 c3")),
+              td, "reserved_setcc_modrm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f 1f c8 c3")),
+              td, "reserved_nop_modrm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f ba c0 01 c3")),
+              td, "reserved_bt_imm_modrm", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("0f ae c0 c3")),
+              td, "reserved_0fae_register", "illegal")
+    run_probe(probe_exe, tgt, patch_bytes(fn_pos, bytes.fromhex("f6 c8 c3")),
+              td, "reserved_group3_modrm", "illegal")
+
 
 def check_receipt_schema(d: dict, art_path: Path, expected_target: str, expected_verified: bool):
     req_keys = {

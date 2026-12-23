@@ -204,6 +204,16 @@ test "private": trust {_=unused()}
     assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
     assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
     assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    d = report("""import std/vec
+struct Drop: n uint
+Drop.close(): n=0
+main() uses alloc:
+ v=vec.new<Drop>()
+ v.push(Drop{1})
+ v.close()
+""")
+    v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert {"vec.Vec._drop_at", "vec.Vec.close"} <= v_fns and "vec.Vec._elem_ptr" not in v_fns, v_fns
     # Only the table lookup and the initialized key read need trust for scalar keys.
     d = report("import std/map\nhas(m *map.Map<uint,uint>) bool: m.has(7)\n")
     assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d

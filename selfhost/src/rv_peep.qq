@@ -156,10 +156,14 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
  for i..n:
   if ws[i] == PDEAD || is_fix[i] != 0: continue
   w = ws[i] as uint; op = w & 0x7f; rd = (w >> 7) & 31; f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31
+  // Each rewrite consumes an integer result in the next live instruction.
+  if rd == 0 || !(op in 0x03,0x13,0x1b,0x33,0x3b,0x37): continue
   j = next_live(ws, n, i); if j >= n || is_tgt[j] != 0 || is_fix[j] != 0: continue
   wj = ws[j] as uint; opj = wj & 0x7f; rdj = (wj >> 7) & 31; f3j = (wj >> 12) & 7; rs1j = (wj >> 15) & 31; rs2j = (wj >> 20) & 31
+  // Immediate bits can match rs2. Each rule still checks the operand format.
+  if rs1j != rd && rs2j != rd: continue
   // 1. Redundant norm_reg elimination after narrow loads, andi, srli, or boolean ops
-  if op == 0x03 && rd != 0 && rd == rdj && rd == rs1j:
+  if op == 0x03 && rd == rdj && rd == rs1j:
    if f3 == 4 && opj == 0x13 && f3j == 7 && imm_i(wj) == 0xff { ws[j] = PDEAD; chg = true; continue }
    if rv64 && f3 == 2 && opj == 0x1b && f3j == 0 && imm_i(wj) == 0 { ws[j] = PDEAD; chg = true; continue }
    if rv64 && (f3 == 5 || f3 == 6) && opj == 0x13 && f3j == 1 && ((wj >> 20) & 63) == (if f3 == 5: 48 else: 32):
@@ -168,7 +172,7 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
      wk = ws[k] as uint
      if (wk & 0x7f) == 0x13 && ((wk >> 12) & 7) == 5 && ((wk >> 7) & 31) == rd && ((wk >> 15) & 31) == rd && ((wk >> 20) & 0xfff) == (if f3 == 5: 48 else: 32):
       ws[j] = PDEAD; ws[k] = PDEAD; chg = true; continue
-  if op == 0x13 && rd != 0 && rd == rdj && rd == rs1j:
+  if op == 0x13 && rd == rdj && rd == rs1j:
    if f3 == 7 && opj == 0x13 && f3j == 7:
     m1 = imm_i(w); m2 = imm_i(wj)
     if m1 >= 0 && m2 >= 0 { if (m1 & m2) != m1: ws[i] = enc_i(0x13, rd, 7, rs1, m1 & m2) as word; ws[j] = PDEAD; chg = true; continue }
@@ -183,12 +187,11 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
     sum = imm_i(w) + imm_i(wj)
     if fits12(sum) { ws[i] = enc_i(0x13, rd, 0, rs1, sum) as word; ws[j] = PDEAD; chg = true; continue }
   // 1b. Dead narrow truncation before narrow store (sb/sh/sw) when value reg is dead after store
-  if opj == 0x23 && rd != 0 && rs2j == rd && rs1j != rd && reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0):
-   if f3j == 0 && op == 0x13 && f3 == 7 && imm_i(w) == 0xff:
+  if opj == 0x23 && rs2j == rd && rs1j != rd:
+   narrow = (f3j == 0 && op == 0x13 && f3 == 7 && imm_i(w) == 0xff) || (rv64 && f3j == 2 && op == 0x1b && f3 == 0 && imm_i(w) == 0)
+   if narrow && reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0):
     ws[j] = ((wj & ~(31 << 20)) | (rs1 << 20)) as word; ws[i] = PDEAD; chg = true; continue
-   if rv64 && f3j == 2 && op == 0x1b && f3 == 0 && imm_i(w) == 0:
-    ws[j] = ((wj & ~(31 << 20)) | (rs1 << 20)) as word; ws[i] = PDEAD; chg = true; continue
-  if op == 0x13 && f3 == 1 && rd != 0 && opj == 0x13 && f3j == 5 && rs1j == rd && rdj != 0:
+  if op == 0x13 && f3 == 1 && opj == 0x13 && f3j == 5 && rs1j == rd && rdj != 0:
    sh = (w >> 20) & (wbits - 1)
    if ((wj >> 20) & (wbits - 1)) == sh:
     k = next_live(ws, n, j)
@@ -198,20 +201,20 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
       if (f3k == 0 && sh <= wbits - 8) || (f3k == 1 && sh <= wbits - 16) || (rv64 && f3k == 2 && sh <= 32):
        ws[k] = ((wk & ~(31 << 20)) | (rs1 << 20)) as word; ws[i] = PDEAD; ws[j] = PDEAD; chg = true; continue
   // 2. Redundant snez after 0/1 producers (sltiu/slt/sltu/slti) & slt/sltu + beq/bne fusion
-  if ((op == 0x13 && (f3 == 2 || f3 == 3)) || (op == 0x33 && (f3 == 2 || f3 == 3) && (w >> 25) == 0)) && rd != 0:
+  if (f3 == 2 || f3 == 3) && (op == 0x13 || (op == 0x33 && (w >> 25) == 0)):
    if opj == 0x33 && f3j == 3 && (wj >> 25) == 0 && rs1j == 0 && rs2j == rd && rdj == rd:
     ws[j] = PDEAD; chg = true; continue
-  if op == 0x33 && (f3 == 2 || f3 == 3) && (w >> 25) == 0 && rd != 0 && opj == 0x63 && (f3j == 0 || f3j == 1):
+  if op == 0x33 && (f3 == 2 || f3 == 3) && (w >> 25) == 0 && opj == 0x63 && (f3j == 0 || f3j == 1):
    if (rs1j == rd && rs2j == 0) || (rs2j == rd && rs1j == 0):
     if reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0) && reg_dead_after(ws, tgt, is_fix, n, tgt[j], rd, 0):
      bf3 = if f3 == 2: (if f3j == 1: BR_LT else: BR_GE) else: (if f3j == 1: BR_LTU else: BR_GEU)
      ws[j] = enc_b(bf3, rs1, (w >> 20) & 31, 0) as word; ws[i] = PDEAD; chg = true; continue
   // 3. Producer -> mv dst, rd: rewrite producer's rd directly to dst!
-  if (op in 0x13,0x1b,0x33,0x3b,0x03,0x37) && rd != 0 && _is_scratch(rd) && is_mv(wj) && rs1j == rd && rdj != 0:
+  if is_mv(wj) && rs1j == rd && rdj != 0 && _is_scratch(rd):
    if reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0):
     ws[i] = ((w & ~(31 << 7)) | (rdj << 7)) as word; ws[j] = PDEAD; chg = true; continue
   // 4. mv rd, rs -> next_op(..., rd): forward copy-prop when rd is dead after j!
-  if is_mv(w) && rd != 0 && rd != rs1 && _is_scratch(rd) && ((opj in 0x13,0x1b,0x33,0x3b,0x03,0x23,0x07,0x27,0x63) || (opj == 0x53 && ((wj >> 25) in 0x68,0x69,0x78,0x79))):
+  if is_mv(w) && rd != rs1 && _is_scratch(rd) && ((opj in 0x13,0x1b,0x33,0x3b,0x03,0x23,0x07,0x27,0x63) || (opj == 0x53 && ((wj >> 25) in 0x68,0x69,0x78,0x79))):
    has2 = opj in 0x33,0x3b,0x23,0x63
    uses_rd = rs1j == rd || (has2 && rs2j == rd)
    if uses_rd:
@@ -223,7 +226,7 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
      if has2 && rs2j == rd: nw = (nw & ~(31 << 20)) | (rs1 << 20)
      ws[j] = nw as word; ws[i] = PDEAD; chg = true; continue
   // 5. addi tmp, base, c1 + ld/st(..., c2(tmp)) -> ld/st(..., (c1+c2)(base))
-  if op == 0x13 && f3 == 0 && rd != 0 && rd != rs1 && (rd == A0 || is_tmp(rd)):
+  if op == 0x13 && f3 == 0 && rd != rs1 && (rd == A0 || is_tmp(rd)):
    c1 = imm_i(w)
    if (opj == 0x03 || opj == 0x07) && rs1j == rd:
     sum = c1 + imm_i(wj)
@@ -233,9 +236,12 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
     sum = c1 + imm_s(wj)
     if fits12(sum) && reg_dead_after(ws, tgt, is_fix, n, next_live(ws, n, j), rd, 0):
      ws[j] = enc_s(opj, f3j, rs1, rs2j, sum) as word; ws[i] = PDEAD; chg = true; continue
-  // 6. Large-offset fold: lui r, hi; addiw/addi r, r, lo; add rb, base, r; ld/st x, off(rb) -> fold lo into off!
-  if op == 0x37 && rd != 0 && is_tmp(rd) && (opj == 0x1b || opj == 0x13) && f3j == 0 && rdj == rd && rs1j == rd:
-   lo = imm_i(wj); k = next_live(ws, n, j)
+  // 6. Fold the low part of a LUI plus ADDI or ADDIW into the load or store.
+  if op == 0x37 && is_tmp(rd) && (opj == 0x1b || opj == 0x13) && f3j == 0 && rdj == rd && rs1j == rd:
+   lo = imm_i(wj)
+   // ADDIW wraps INT32_MIN plus a negative low part back to a positive offset.
+   if rv64 && opj == 0x1b && (w >> 12) == 0x80000 && lo < 0: continue
+   k = next_live(ws, n, j)
    if k < n && is_tgt[k] == 0 && is_fix[k] == 0:
     wk = ws[k] as uint; rdk = (wk >> 7) & 31; s1k = (wk >> 15) & 31; s2k = (wk >> 20) & 31
     if (wk & 0x7f) == 0x33 && ((wk >> 12) & 7) == 0 && (wk >> 25) == 0 && rdk != 0 && (s1k == rd || s2k == rd) && s1k != s2k:

@@ -221,6 +221,17 @@ encode(s str) str.Buf uses alloc:
   b.push(tmp[..o] as str)
  b
 
+/// Appends the same bytes as `encode(s)` to `dst`. Use a source separate from `dst`.
+encode_into(s str,dst *str.Buf) uses alloc:
+ if s.len==1&&_CLS[s[0] as uint]<='@' { dst.push_byte(s[0]); return }
+ start=0
+ for i,c in s:
+  if _CLS[c as uint]<='@': continue
+  if i>start: dst.push(s[start..i])
+  dst.push_byte('%'); dst.push_byte(_HEX[c>>4]); dst.push_byte(_HEX[c&15])
+  start=i+1
+ if start<s.len: dst.push(s[start..])
+
 /// Strict RFC 3986 percent-decoder (fails `badurl` on truncated or non-hex `%XX`).
 decode(s str) str.Buf!badurl uses alloc:
  n=s.len
@@ -268,12 +279,6 @@ query_get_dec(query,key str) str.Buf!badurl uses alloc:
  raw=query_get(query,key) else badurl
  decode(raw)?
 
-_push_encoded(out *str.Buf,s str) uses alloc:
- for c in s:
-  if _CLS[c as uint]<='@': out.push_byte(c)
-  else:
-   v=c as uint; out.push_byte('%'); out.push_byte(_HEX[v>>4]); out.push_byte(_HEX[v&15])
-
 /// Appends RFC 3986 query pairs to a caller-owned buffer without per-field temporaries.
 /// Keys and values are percent-encoded. Existing text is separated with `&`.
 struct Query: _out *str.Buf
@@ -284,12 +289,12 @@ query(out *str.Buf) Query: Query{_out=out}
 Query._start() uses alloc:
  if _out.len>0&&_out[_out.len-1]!='&'&&_out[_out.len-1]!='?': _out.push_byte('&')
 
-Query._key(key str) uses alloc { _start(); _push_encoded(_out,key); _out.push_byte('=') }
+Query._key(key str) uses alloc { _start(); encode_into(key,_out); _out.push_byte('=') }
 
 /// Appends one percent-encoded `key=value` pair.
-Query.add(key,val str) uses alloc { _key(key); _push_encoded(_out,val) }
+Query.add(key,val str) uses alloc { _key(key); encode_into(val,_out) }
 /// Appends one percent-encoded flag without an equals sign.
-Query.flag(key str) uses alloc { _start(); _push_encoded(_out,key) }
+Query.flag(key str) uses alloc { _start(); encode_into(key,_out) }
 /// Appends an unsigned decimal query value without a temporary buffer.
 Query.add_u64(key str,val uint) uses alloc { _key(key); _out.push_u64(val) }
 /// Appends a signed decimal query value without a temporary buffer.
@@ -347,6 +352,8 @@ test "url parse, encode/decode, and query":
   exp_h=if '0'<=c<='9': (c-'0') as uint elif 'a'<=c<='f': (c-'a'+10) as uint elif 'A'<=c<='F': (c-'A'+10) as uint elif exp_u: 16 elif _is_sub_delim(c): 17 else: 18
   assert(_cls(c)==exp_h)
  ea=encode(all)
+ path=str.buf_from("/files/"); encode_into(all,&path)
+ assert(str.starts_with(path,"/files/")&&path.as_str()[7..]==ea)
  da=decode(ea.as_str())?
  assert(da.as_str()==all[..])
  ep=encode("plain_unres-09.~")

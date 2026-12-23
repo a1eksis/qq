@@ -1,0 +1,17 @@
+import rv_common.*
+import rv64_asm; import rv_peep
+
+test "RV64 load and store offsets at the ADDIW sign boundary":
+ for off in [0x7ffff7ff,0x7ffff800,0x7fffffff,0xffffffff80000000,0xffffffff80000001]:
+  for store in [false,true]:
+   use a=asm_new(true,8)
+   if store: a.store_sz(A1,A0,off as int,1)
+   else: a.load_sz(A0,A0,off as int,1,false)
+   a.ret()
+   rv_peep.opt_fn(&a,0,0)
+   // Recover the displacement from LUI, any remaining ADDIW and the memory operand.
+   hi int=(a.words[0]&0xfffff000) as i32
+   if (a.words[1]&0x7f)==0x1b: hi=(hi+rv64_asm.imm_i(a.words[1] as uint)) as i32
+   mem=a.words[a.words.len-2] as uint
+   lo=if store: rv64_asm.imm_s(mem) else: rv64_asm.imm_i(mem)
+   assert(hi+lo==off as int)

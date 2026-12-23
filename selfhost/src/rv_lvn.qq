@@ -1,19 +1,19 @@
 /// RISC-V frame store elimination, local value numbering and dead register writes.
 import rv_common.*; import rv64_asm.*
 
-_dse_fp(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) (bool, uint):
+_dse_fp(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) (bool, uint, uint):
  chg = false; wsz = if rv64: 8 else: 4; min_addr = 0 as int; wf_ok = true
  ld_lo int[256]; ld_hi int[256]; nld = 0
  // Record register use before eliminating stores, even if the frame scan gives up.
- fn_u uint = 0
+ fn_rd = 0; fn_wr = 0
  for i..n:
   if ws[i] == PDEAD: continue
   if fp[i] != 0:
-   if fp[i] >= 32: fn_u |= 1 << ((fp[i] as uint) - 32)
+   if fp[i] >= 32: fn_wr |= 1 << ((fp[i] as uint) - 32)
    continue
   w = ws[i] as uint
   rm, wm = gpr_rw(w)
-  fn_u |= rm | wm
+  fn_rd |= rm; fn_wr |= wm
   if wf_ok && (rm & (1 << FP)) != 0:
    op = w & 0x7f; f3 = (w >> 12) & 7; rd = (w >> 7) & 31
    rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
@@ -64,7 +64,7 @@ _dse_fp(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) (bool, uint):
     if rs1j == FP { dj = imm_s(wj); nbj = if f3j == 0: 1 elif f3j == 1: 2 elif f3j == 2: 4 else: 8; if dj <= d && dj + nbj >= d + nb { ws[k] = PDEAD; chg = true; break } }
    _, wmj = gpr_rw(wj); if (wmj & ((1 as uint) << FP)) != 0: break
    j++; steps++
- (chg, fn_u)
+ (chg, fn_rd, fn_wr)
 
 _step(w, val uint, rv64 bool) (bool, uint):
  op = w & 0x7f; f3 = (w >> 12) & 7
@@ -280,11 +280,10 @@ _lvn_pass(ws *word, is_tgt, fp const *byte, n uint, rv64 bool, fn_u *uint) bool:
   i++
  chg
 
-_dce_pass(ws *word, fp const *byte, n uint) bool:
- chg = false; fn_rd uint = 0
+_dce_pass(ws *word, fp const *byte, n, fn_rd uint) bool:
+ chg = false
  tmp_mask uint = (1 << T0) | (1 << T1) | (1 << T2) | (1 << T3) | (1 << T4) | (1 << T5) | (1 << T6)
  ret_dead uint = tmp_mask | (1 << A3) | (1 << A4) | (1 << A5) | (1 << A6) | (1 << A7)
- for k..n { if ws[k] != PDEAD && fp[k] == 0 { rm, _ = gpr_rw(ws[k] as uint); fn_rd |= rm } }
  all_live uint = 0xffffffff & ~(tmp_mask & ~fn_rd); live = all_live
  i = n
  while i > 0:
@@ -306,7 +305,12 @@ _dce_pass(ws *word, fp const *byte, n uint) bool:
 
 /// Combined DSE + LVN + backward DCE pass invoked by `rv_peep.opt_fn`.
 pkg optimize(ws *word, is_tgt, fp const *byte, n uint, rv64 bool) bool uses mem:
- c1, fn_u = _dse_fp(ws, is_tgt, fp, n, rv64)
+ c1, fn_rd, fn_wr = _dse_fp(ws, is_tgt, fp, n, rv64)
+ fn_u = fn_rd | fn_wr
  c2 = _lvn_pass(ws, is_tgt, fp, n, rv64, &fn_u)
- c3 = _dce_pass(ws, fp, n)
+ // Reuse the frame scan's read mask unless a rewrite changed the instruction stream.
+ if c1 || c2:
+  fn_rd = 0
+  for k..n { if ws[k] != PDEAD && fp[k] == 0 { rm, _ = gpr_rw(ws[k] as uint); fn_rd |= rm } }
+ c3 = _dce_pass(ws, fp, n, fn_rd)
  c1 || c2 || c3

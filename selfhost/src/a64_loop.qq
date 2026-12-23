@@ -45,7 +45,7 @@ emit_range(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if incl:
   _cmp_rng(g, ilid, ir, eimm, er, eslot, 0); j_end = g.a.reserve()
   if g.release { g.a.align16() }; body = g.a.pos()
-  _loop_body(g, st, st.filter, has_inv)
+  emit_body(g, st, st.filter, has_inv)
   if has_inv:
    _cmp_rng(g, ilid, ir, eimm, er, eslot, 0); j_done = g.a.reserve()
    _inc_u64(g, ir, g.loc_off[ilid]); g.a.b((body as int) - (g.a.pos() as int))
@@ -69,7 +69,7 @@ emit_range(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   else: _cmp_rng(g, ilid, ir, eimm, er, eslot, ecv)
   j_end = g.a.reserve()
  if g.release { g.a.align16() }; body = g.a.pos()
- _loop_body(g, st, st.filter, has_inv)
+ emit_body(g, st, st.filter, has_inv)
  _inc_u64(g, ir, g.loc_off[ilid])
  _cmp_rng(g, ilid, ir, eimm, er, eslot, ecv); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
  if j_end != NO { if z_reg != NO: g.a.patch_cbz_here(j_end, z_reg) else: g.a.patch_cc_here(j_end, a64_asm.CC_HS) }
@@ -168,7 +168,7 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, 0)
   elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id)
   else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], 0, esz)
- _loop_body(g, st, st.b, has_inv)
+ emit_body(g, st, st.b, has_inv)
  cr = if ir != 0 { g.a.add_imm(ir, ir, 1); ir } else { ld64_fp(g, 0, ioff); g.a.add_imm(0, 0, 1); st64_fp(g, 0, ioff); 0 }
  if lr == 0: _iter_len(g, ity, sp_lid, islot)
  bound = if lr != 0: lr else: 1
@@ -176,11 +176,11 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  g.a.patch_cbz_here(j_empty, bound); pop_loop(g)
 
 // Header jumps still target the enclosing loop. A rejected item skips both invariant checks.
-_loop_body(g *AGen, st Stmt, filter uint, has_inv bool):
- j_skip = NO
- if filter != NO { mf = g.tcur; emit_val(g, filter, 0); j_skip = g.a.reserve(); reset_tmp(g, mf) }
+pkg emit_body(g *AGen, st Stmt, filter uint, has_inv bool) uses alloc mem:
+ skip = g.brs.len
+ if filter != NO { mf = g.tcur; a64_opt2.emit_br_list(g, filter, false); reset_tmp(g, mf) }
  push_loop(g)
  if has_inv: a64_chk.emit_invs(g, st)
  emit_block(g, st.c, st.d); patch_cont(g)
  if has_inv: a64_chk.emit_invs(g, st)
- if j_skip != NO: g.a.patch_cbz_here(j_skip, 0)
+ if filter != NO: a64_opt.patch_br_list_here(g, skip)

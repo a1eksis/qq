@@ -1,5 +1,9 @@
 /// AArch64 scalar expressions, conditional updates and register shuffles.
 import a64_gen.*; import a64_reg.*; import ast.*
+
+pkg rr_op(op uint) uint:
+ if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_MUL: 0x9b007c00 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 else: 0
+
 /// Emits scalar expression `eid` (exact type `tt`, non-float) straight into pinned register `pr`.
 try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
  sm = g.sm
@@ -30,7 +34,7 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
    if imm <= 0xfff { lr = pinned_read(g, eb); if lr == 0 { a64_expr.emit_val(g, eb, 0) }; if op == BO_ADD { g.a.add_imm(pr, lr, imm) } else { g.a.sub_imm(pr, lr, imm) }; return true }
    if op == BO_ADD { limm = small_imm(sm, eb); if limm <= 0xfff { rr = pinned_read(g, ec); if rr == 0 { a64_expr.emit_val(g, ec, 0) }; g.a.add_imm(pr, rr, limm); return true } }
    if try_madd_msub(g, op, eb, ec, tt, pr): return true
-  enc = if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_MUL: 0x9b007c00 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 else: 0
+  enc = rr_op(op)
   if enc != 0 && sm.einfo[eb].ty == tt && sm.einfo[ec].ty == tt:
    lr = pinned_read(g, eb); rr = pinned_read(g, ec); is_hc = false
    if rr == 0 { c = a64_opt.const_u64(sm, ec); if c.ok { rr = find_hoisted(g, c.v); is_hc = rr != 0 } }
@@ -65,8 +69,8 @@ try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
   if op == BO_MUL { c = a64_opt.const_u64(sm, ec); if c.ok && try_mul_const(g, pr, pa, c.v, tt): return true; if !is_w && c.ok { hr = find_hoisted(g, c.v); if hr != 0 { g.a.mul(pr, pa, hr); return true } } }
   if op == BO_AND || op == BO_OR || op == BO_XOR { c = a64_opt.const_u64(sm, ec); if c.ok { le = a64_asm.encode_logical_imm(c.v); if le != NO { lb = if op == BO_AND: 0x92000000 elif op == BO_OR: 0xb2000000 else: 0xd2000000; g.a.log_imm(lb, pr, pa, le); return true } } }
   pb = pinned_read(g, ec)
-  if pb != 0 && (op == BO_ADD || op == BO_SUB || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR):
-   enc = if op == BO_MUL: 0x9b007c00 elif op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 else: 0xca000000
+  enc = rr_op(op)
+  if pb != 0 && enc != 0:
    g.a.rrr(if is_w: enc & 0x7fffffff else: enc, pr, pa, pb); return true
  false
 
@@ -276,7 +280,7 @@ _try_if_csel(g *AGen, d IfData) bool uses alloc mem:
  elif ts.b == AO_SET || pair { r_t = _emit_pure_val(g, ts.c, 16) }
  else:
   if (ts.b == AO_ADD || ts.b == AO_SUB) && tc.ok && tc.v <= 0xfff { if ts.b == AO_ADD: g.a.add_imm(16, xr, tc.v) else: g.a.sub_imm(16, xr, tc.v) }
-  else { yr = _emit_pure_val(g, ts.c, 17); enc = if ts.b == AO_ADD: 0x8b000000 elif ts.b == AO_SUB: 0xcb000000 elif ts.b == AO_AND: 0x8a000000 elif ts.b == AO_OR: 0xaa000000 else: 0xca000000; g.a.rrr(enc, 16, xr, yr) }
+  else { yr = _emit_pure_val(g, ts.c, 17); g.a.rrr(rr_op(ao_to_bo(ts.b)), 16, xr, yr) }
  r_f = if es_c == NO: xr elif es_c == ts.c: r_t else: _emit_pure_val(g, es_c, 17)
  if rb == 32: g.a.cmp_imm(ra, imm) else: g.a.cmp(ra, rb)
  if !pair { g.a.csel(xr, r_t, r_f, cc); return true }
@@ -400,7 +404,7 @@ try_emit_tiny_leaf(g *AGen, fid uint) bool uses alloc mem:
  ex = sm.ctx.exprs[eid]; rt = sm.tys[f.ret]
  if ex.kind == EK_BINARY && rt.kind == tys.K_INT && rt.a == 64:
   op = ex.a
-  enc = if op == BO_ADD: 0x8b000000 elif op == BO_SUB: 0xcb000000 elif op == BO_AND: 0x8a000000 elif op == BO_OR: 0xaa000000 elif op == BO_XOR: 0xca000000 elif op == BO_MUL: 0x9b007c00 else: 0
+  enc = rr_op(op)
   if enc != 0:
    ol = _tiny_op(sm, ex.b, f.ret); or_ = _tiny_op(sm, ex.c, f.ret)
    if ol != 0 && or_ != 0 { rl = if ol >= 16 { g.a.ldr_uoff(9, 0, 8, ol - 16); 9 } else { ol }; rr = if or_ >= 16 { g.a.ldr_uoff(10, 0, 8, or_ - 16); 10 } else { or_ }; g.a.rrr(enc, 0, rl, rr); g.a.ret(); return true }

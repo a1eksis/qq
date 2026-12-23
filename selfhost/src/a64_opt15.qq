@@ -183,8 +183,15 @@ pkg if_drop_free(sm *Sema, cur_fn, if_id uint) bool uses mem:
  true
 
 // --- Statement-level branchless `csel` if-conversion for `if`/`elif`/`else` chains ---
-struct _CsCond: ok, is_fld, has_c bool, cc, base_r, off, fty, lhs_r, rhs_imm, rhs_c, rhs_r uint
-struct _CsArm: ok, is_inc, inc_up, has_c, is_sh, is_un, is_bin bool, ao, xr, tt, rhs_r, rhs_c, sh_op, sh_r, sh_k, un_op, b_op, b_l, b_r, b_c uint, b_has_c bool
+struct _CsCond: ok, is_fld, has_c, neg bool, cc, base_r, off, fty, lhs_r, rhs_imm, rhs_c, rhs_r uint
+struct _CsArm: ok, is_inc, inc_up, has_c, is_sh, is_un bool, ao, xr, tt, rhs_r, rhs_c, sh_op, sh_r, sh_k, un_op, b_op, b_l uint
+
+// Keep the narrow wrap for negation below 64 bits.
+_cs_operand(g *AGen, id uint) (uint, bool):
+ sm = g.sm; e = sm.ctx.exprs[id]
+ if e.kind == EK_UNARY && e.a == UO_NEG && sm.einfo[id].ty == T_I64 && sm.einfo[e.b].ty == T_I64:
+  return (pinned_read(g, e.b), true)
+ (pinned_read(g, id), false)
 
 _parse_cs_cond(g *AGen, cid uint, c0 _CsCond, idx uint) _CsCond:
  sm = g.sm; ce = sm.ctx.exprs[cid]
@@ -212,20 +219,17 @@ _parse_cs_cond(g *AGen, cid uint, c0 _CsCond, idx uint) _CsCond:
   rc = a64_opt.const_u64(sm, ce.c)
   if rc.ok { res.has_c = true; res.rhs_c = a64_chk.norm_const(rc.v, ct) }
   else:
-   qr = pinned_read(g, ce.c)
+   qr, neg = _cs_operand(g, ce.c)
    if qr == 0 || !(rt == cty || is_noop_cast(sm, rt, cty)): return _CsCond{}
-   res.rhs_r = qr
+   res.rhs_r = qr; res.neg = neg
  res
 
-_parse_cs_arm(g *AGen, sid, xr_want, tt_want uint) _CsArm:
+_parse_cs_arm(g *AGen, sid, xr_want, tt_want uint, short bool) _CsArm:
  sm = g.sm; st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]
- if st.kind == SK_INCDEC:
-  xr = pinned_of(g, st.a); tt = sm.einfo[st.a].ty
-  if xr == 0 || sm.tys[tt].kind != K_INT || sm.tys[tt].a != 64 || (xr_want != 0 && (xr != xr_want || tt != tt_want)): return _CsArm{}
-  return _CsArm{ok=true is_inc=true inc_up=st.flag xr=xr tt=tt}
- if st.kind != SK_ASSIGN || si.is_new: return _CsArm{}
+ if st.kind != SK_INCDEC && (st.kind != SK_ASSIGN || si.is_new): return _CsArm{}
  xr = pinned_of(g, st.a); tt = sm.einfo[st.a].ty
  if xr == 0 || sm.tys[tt].kind != K_INT || sm.tys[tt].a != 64 || (xr_want != 0 && (xr != xr_want || tt != tt_want)): return _CsArm{}
+ if st.kind == SK_INCDEC: return _CsArm{ok=true is_inc=true inc_up=st.flag xr=xr tt=tt}
  ao = st.b
  if !(ao in AO_SET,AO_ADD,AO_SUB,AO_MUL,AO_AND,AO_OR,AO_XOR,AO_SHL,AO_SHR): return _CsArm{}
  res = _CsArm{ok=true ao=ao xr=xr tt=tt}
@@ -245,42 +249,49 @@ _parse_cs_arm(g *AGen, sid, xr_want, tt_want uint) _CsArm:
   if (op == BO_SHR || op == BO_SHL) && (ao in AO_SET,AO_ADD,AO_SUB,AO_AND,AO_OR,AO_XOR):
    sr = pinned_read(g, re.b); sk = small_imm(sm, re.c)
    if sr != 0 && sm.einfo[re.b].ty == tt && sk < 64 { res.is_sh = true; res.sh_op = op; res.sh_r = sr; res.sh_k = sk; return res }
-  if ao == AO_SET && (op in BO_ADD,BO_SUB,BO_MUL,BO_AND,BO_OR,BO_XOR):
-   lr = pinned_read(g, re.b)
+  if (ao == AO_SET || (short && (ao in AO_ADD, AO_SUB))) && a64_peep.rr_op(op) != 0:
+   lr, neg = _cs_operand(g, re.b)
+   if neg && (ao == AO_SET || !(op in BO_ADD, BO_SUB, BO_MUL)): return _CsArm{}
    if lr != 0 && sm.einfo[re.b].ty == tt:
     rr = pinned_read(g, re.c); bc = a64_opt.const_u64(sm, re.c)
-    if rr != 0 && sm.einfo[re.c].ty == tt { res.is_bin = true; res.b_op = op; res.b_l = lr; res.b_r = rr; return res }
-    if bc.ok { res.is_bin = true; res.b_op = op; res.b_l = lr; res.b_has_c = true; res.b_c = bc.v; return res }
+    if !bc.ok && (rr == 0 || sm.einfo[re.c].ty != tt): return _CsArm{}
+    // Absorb a 64-bit wrapping negation into the update before selecting its delta.
+    if neg:
+     res.ao = if ao == AO_ADD: AO_SUB else: AO_ADD
+     if op != BO_MUL: op = if op == BO_ADD: BO_SUB else: BO_ADD
+    res.b_op = op; res.b_l = lr
+    res.rhs_r = rr; res.has_c = bc.ok; res.rhs_c = bc.v; return res
  _CsArm{}
 
 _emit_cs_arm(g *AGen, a *_CsArm, dst uint) uint uses alloc:
  if a.is_inc { if a.inc_up: g.a.add_imm(dst, a.xr, 1) else: g.a.sub_imm(dst, a.xr, 1); return dst }
- sg = g.sm.tys[a.tt].flag
+ sg = g.sm.tys[a.tt].flag; enc = a64_peep.rr_op(ao_to_bo(a.ao))
  if a.ao == AO_SHL || a.ao == AO_SHR:
   if a.ao == AO_SHL: g.a.lsl_imm(dst, a.xr, a.rhs_c) elif sg: g.a.asr_imm(dst, a.xr, a.rhs_c) else: g.a.lsr_imm(dst, a.xr, a.rhs_c)
   return dst
  if a.is_sh:
   sk = if a.sh_op == BO_SHL: 0 elif sg: 2 else: 1
   if a.ao == AO_SET { if sk == 0: g.a.lsl_imm(dst, a.sh_r, a.sh_k) elif sk == 2: g.a.asr_imm(dst, a.sh_r, a.sh_k) else: g.a.lsr_imm(dst, a.sh_r, a.sh_k); return dst }
-  enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
   g.a.rrr_shift(enc, dst, a.xr, a.sh_r, sk, a.sh_k); return dst
  if a.is_un:
   r_val = if a.ao == AO_SET: dst else: 17
   if a.un_op == UO_NEG: g.a.neg(r_val, a.rhs_r) else: g.a.mvn(r_val, a.rhs_r)
   if a.ao == AO_SET: return dst
-  enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_MUL: 0x9b007c00 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
   g.a.rrr(enc, dst, a.xr, r_val); return dst
- if a.is_bin:
-  if (a.b_op == BO_ADD || a.b_op == BO_SUB) && a.b_has_c && a.b_c <= 0xfff { if a.b_op == BO_ADD: g.a.add_imm(dst, a.b_l, a.b_c) else: g.a.sub_imm(dst, a.b_l, a.b_c); return dst }
-  rr = if a.b_has_c { hr = find_hoisted(g, a.b_c); if hr != 0: hr else { g.a.mov_imm64(17, a.b_c); 17 } } else: a.b_r
-  enc = if a.b_op == BO_ADD: 0x8b000000 elif a.b_op == BO_SUB: 0xcb000000 elif a.b_op == BO_MUL: 0x9b007c00 elif a.b_op == BO_AND: 0x8a000000 elif a.b_op == BO_OR: 0xaa000000 else: 0xca000000
-  g.a.rrr(enc, dst, a.b_l, rr); return dst
+ if a.b_op != 0:
+  left = a.b_l
+  if (a.b_op in BO_ADD, BO_SUB) && a.has_c && a.rhs_c <= 0xfff:
+   if a.b_op == BO_ADD: g.a.add_imm(dst, left, a.rhs_c) else: g.a.sub_imm(dst, left, a.rhs_c)
+  else:
+   rr = if a.has_c: load_imm64(g, 17, a.rhs_c) else: a.rhs_r
+   g.a.rrr(a64_peep.rr_op(a.b_op), dst, left, rr)
+  if a.ao != AO_SET: g.a.rrr(enc, dst, a.xr, dst)
+  return dst
  if a.ao == AO_SET:
-  if a.has_c { if a.rhs_c == 0: return 31; hr = find_hoisted(g, a.rhs_c); if hr != 0: return hr; g.a.mov_imm64(dst, a.rhs_c); return dst }
+  if a.has_c: return if a.rhs_c == 0: 31 else: load_imm64(g, dst, a.rhs_c)
   return a.rhs_r
  if (a.ao == AO_ADD || a.ao == AO_SUB) && a.has_c && a.rhs_c <= 0xfff { if a.ao == AO_ADD: g.a.add_imm(dst, a.xr, a.rhs_c) else: g.a.sub_imm(dst, a.xr, a.rhs_c); return dst }
- rr = if a.has_c { if a.rhs_c == 0: 31 else { hr = find_hoisted(g, a.rhs_c); if hr != 0: hr else { g.a.mov_imm64(17, a.rhs_c); 17 } } } else: a.rhs_r
- enc = if a.ao == AO_ADD: 0x8b000000 elif a.ao == AO_SUB: 0xcb000000 elif a.ao == AO_MUL: 0x9b007c00 elif a.ao == AO_AND: 0x8a000000 elif a.ao == AO_OR: 0xaa000000 else: 0xca000000
+ rr = if !a.has_c: a.rhs_r elif a.rhs_c == 0: 31 else: load_imm64(g, 17, a.rhs_c)
  g.a.rrr(enc, dst, a.xr, rr); dst
 
 /// Converts `if`/`elif`/`else` chains updating the same pinned 64-bit integer local into branchless `csel`.
@@ -288,35 +299,49 @@ pkg try_emit_if_csel15(g *AGen, if_id uint) bool uses alloc mem:
  sm = g.sm; d = sm.ctx.ifs[if_id]
  if d.has_bind || d.th_n != 1 || d.el_n > 3 || d.eb_n > 1: return false
  na = 1 + d.el_n
+ // Avoid evaluating a long chain of compound expressions on every path.
+ short = na + d.eb_n <= 2
  conds _CsCond[4]; arms _CsArm[4]; eb_arm = _CsArm{}
- arms[0] = _parse_cs_arm(g, sm.ctx.ids[d.th_s], 0, 0)
+ arms[0] = _parse_cs_arm(g, sm.ctx.ids[d.th_s], 0, 0, short)
  if !arms[0].ok: return false
  xr = arms[0].xr; tt = arms[0].tt
  conds[0] = _parse_cs_cond(g, d.cond, _CsCond{}, 0)
- if !conds[0].ok: return false
+ if !conds[0].ok || (!short && conds[0].neg): return false
  c0 = conds[0]
  for i..d.el_n:
   el = sm.ctx.elifs[d.el_s + i]
   if el.has_bind || el.b_n != 1: return false
   conds[i + 1] = _parse_cs_cond(g, el.cond, c0, i + 1)
-  arms[i + 1] = _parse_cs_arm(g, sm.ctx.ids[el.b_s], xr, tt)
-  if !conds[i + 1].ok || !arms[i + 1].ok: return false
- if d.eb_n == 1 { eb_arm = _parse_cs_arm(g, sm.ctx.ids[d.eb_s], xr, tt); if !eb_arm.ok: return false }
+  arms[i + 1] = _parse_cs_arm(g, sm.ctx.ids[el.b_s], xr, tt, short)
+  if !conds[i + 1].ok || !arms[i + 1].ok || (!short && conds[i+1].neg): return false
+ if d.eb_n == 1 { eb_arm = _parse_cs_arm(g, sm.ctx.ids[d.eb_s], xr, tt, short); if !eb_arm.ok: return false }
  if conds[0].is_fld:
   sz = sm.ty_size(conds[0].fty); g.a.ldr_uoff(15, conds[0].base_r, sz, conds[0].off)
   if sm.is_signed(conds[0].fty) { if sz == 1: g.a.sxtb(15, 15) elif sz == 2: g.a.sxth(15, 15) elif sz == 4: g.a.sxtw(15, 15) }
- r_res = if d.eb_n == 1: _emit_cs_arm(g, &eb_arm, 14) else: xr
+ // Select the delta before the accumulation so the dependency chain has one add per iteration.
+ ao = arms[0].ao
+ delta = short && (ao in AO_ADD, AO_SUB) && (na == 1 || arms[1].ao == ao) && (d.eb_n == 0 || eb_arm.ao == ao)
+ if delta { arms[0].ao = AO_SET; arms[1].ao = AO_SET; eb_arm.ao = AO_SET }
+ // Two products with a common factor need only one multiply after selection.
+ factor = 0; other = if na == 2: &arms[1] else: &eb_arm
+ if delta && arms[0].b_op == BO_MUL && other.b_op == BO_MUL && arms[0].b_l == other.b_l:
+  factor = other.b_l; other.b_op = 0; arms[0].b_op = 0
+ r_res = if d.eb_n == 1: _emit_cs_arm(g, &eb_arm, 14) elif delta: 31 else: xr
  i = na
  while i > 0:
   i--
   r_t = _emit_cs_arm(g, &arms[i], 16)
   rl = if conds[i].is_fld: 15 else: conds[i].lhs_r
   if conds[i].rhs_imm <= 0xfff: g.a.cmp_imm(rl, conds[i].rhs_imm)
-  elif conds[i].has_c { if conds[i].rhs_c == 0: g.a.cmp_imm(rl, 0) else { hr = find_hoisted(g, conds[i].rhs_c); rr = if hr != 0: hr else { g.a.mov_imm64(17, conds[i].rhs_c); 17 }; g.a.cmp(rl, rr) } }
+  elif conds[i].has_c { r = load_imm64(g, 17, conds[i].rhs_c); g.a.cmp(rl, r) }
+  elif conds[i].neg { g.a.neg(17, conds[i].rhs_r); g.a.cmp(rl, 17) }
   else: g.a.cmp(rl, conds[i].rhs_r)
-  dst = if i == 0: xr else: 14
+  dst = if i != 0: 14 elif delta: 16 else: xr
   g.a.csel(dst, r_t, r_res, conds[i].cc)
   r_res = dst
+ if factor != 0:
+  if ao == AO_ADD: g.a.madd(xr, factor, r_res, xr) else: g.a.msub(xr, factor, r_res, xr)
+ elif delta: g.a.rrr(a64_peep.rr_op(ao_to_bo(ao)), xr, xr, r_res)
  true
 
 /// Inlines `index_of_byte(...) ?? fallback` in expression position when `g.esp == 0`.

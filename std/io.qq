@@ -1,4 +1,6 @@
-/// Standard I/O wrappers over raw file descriptors with short-write handling.
+/// Standard I/O wrappers over raw file descriptors with short-write handling and safe stdin readers.
+
+import std/str
 
 _write_all(fd uint,s str) bool uses io:
  off=0
@@ -24,6 +26,62 @@ eprint(s str) uses io: _=_write_all(2,s)
 /// Writes `s` + `\n` to stderr.
 eprintln(s str) uses io: eputs(s)
 
-test "io empty writes and invalid fd guard":
+/// Reads up to `buf.len` bytes from stdin (`0` indicates EOF).
+read_stdin_bytes(buf bytes) uint!read uses io:
+ if buf.len == 0: return 0
+ r = trust { read_fd(0, buf.ptr, buf.len) }
+ r >= 0 && (r as uint) <= buf.len else read
+ r as uint
+
+/// Clears `out` and reads up to `max_bytes` bytes from stdin, returning bytes read. On error `out` is empty.
+read_stdin_into(out *str.Buf, max_bytes uint = 64 * 1024 * 1024) uint!read uses io alloc:
+ out.clear()
+ while out.len < max_bytes:
+  rem = max_bytes - out.len
+  if out.len < out.cap:
+   avail = out.cap - out.len
+   want = if rem < avail: rem else: avail
+   trust:
+    n = read_stdin_bytes(out.ptr[out.len..out.len + want]) !read { out.clear(); fail read }
+    if n == 0: break
+    out.len += n
+  else:
+   tmp byte[4096]
+   want = if rem < tmp.len: rem else: tmp.len
+   n = read_stdin_bytes(tmp[..want]) !read { out.clear(); fail read }
+   if n == 0: break
+   out.push(tmp[..n] as str)
+ out.len
+
+/// Reads up to `max_bytes` bytes from stdin into an owned `str.Buf`.
+read_stdin(max_bytes uint = 64 * 1024 * 1024) str.Buf!read uses io alloc:
+ b = str.buf_new()
+ _ = read_stdin_into(&b, max_bytes)?
+ b
+
+/// Reads one line from stdin (stripping trailing `\n` or `\r\n`, capped at `max_bytes`), or returns `none` at EOF.
+read_line(max_bytes uint = 1024 * 1024) ?str.Buf!read uses io alloc:
+ out = str.buf_new()
+ got = false
+ ch byte[1]
+ while out.len < max_bytes:
+  n = read_stdin_bytes(ch[..])?
+  if n == 0: break
+  got = true
+  if ch[0] == '\n':
+   if out.len > 0 && out.as_str()[out.len - 1] == '\r': out.truncate(out.len - 1)
+   return out
+  out.push_byte(ch[0])
+ if !got: return none
+ out
+
+test "io empty writes, invalid fd guard, and zero-bound stdin":
  print(""); eprint("")
  assert(write_all_fd(1,"")&&write_all_fd(2,"")&&!write_all_fd(-1,"x")&&!write_all_fd(-1,""))
+ empty byte[1]
+ assert(read_stdin_bytes(empty[..0])? == 0)
+ b = read_stdin(0)?
+ assert(b.len == 0 && b.cap == 0)
+ b.push("old")
+ assert(read_stdin_into(&b, 0)? == 0 && b.len == 0)
+ assert(read_line(0)? == none)

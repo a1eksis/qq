@@ -1,5 +1,42 @@
-/// Deterministic parallel multi-TU C11 compilation for large native builds.
+/// Deterministic parallel multi-TU C11 compilation, C linking, and `-l`/`-L` linker flags.
 import pool.*
+
+/// Validates a `-l` library name (non-empty, no leading `-`, ASCII safe chars, no path separators).
+valid_link_lib(s str) bool:
+ if s.len == 0 || s[0] == '-': return false
+ if s[0] == ':' && (s.len < 2 || (s[1] in '-', '.')): return false
+ for b in s:
+  if !(str.is_alnum(b) || (b in '_', '-', '.', '+', ':')): return false
+ true
+
+/// Validates a `-L` library search directory (non-empty, no leading `-`, no NUL or line breaks).
+valid_link_dir(s str) bool:
+ if s.len == 0 || s[0] == '-': return false
+ for b in s:
+  if b == 0 || b == '\r' || b == '\n': return false
+ true
+
+/// Parses `-l <lib>`, `-l<lib>`, `-L <dir>`, or `-L<dir>` into `dirs`/`libs`. Returns `true` if handled.
+parse_link_flag(sub, a str, i *uint, n uint, dirs, libs *Vec<str>, ok *bool) bool uses io alloc:
+ is_lib = a == "-l" || (str.starts_with(a, "-l") && a.len > 2)
+ is_dir = !is_lib && (a == "-L" || (str.starts_with(a, "-L") && a.len > 2))
+ if !is_lib && !is_dir: return false
+ flag = if is_lib: "-l" else: "-L"
+ val = if a.len > 2: a[2..] else:
+  if *i + 1 >= n { _ = cli_aux.err_arg(sub, flag); *ok = false; return true }
+  *i = *i + 1
+  os.argv(*i)
+ valid = if is_lib: valid_link_lib(val) else: valid_link_dir(val)
+ if !valid:
+  io.eprint("qq "); io.eprint(sub); io.eprint(": invalid value for "); io.eprint(flag); io.eprint(": '"); io.eprint(val); io.eprintln("'")
+  *ok = false; return true
+ if is_lib: libs.push(val)
+ else: dirs.push(val)
+ true
+
+_push_link_args(sp *Pool, av *Vec<str>, dirs, libs const []str) uses alloc:
+ for d in dirs: av.push(join2(sp, "-L", d))
+ for l in libs: av.push(join2(sp, "-l", l))
 
 _MIN_SPLIT = 524288
 _NUM_UNITS = 16
@@ -55,7 +92,7 @@ _worker(arg uint) uses io alloc mem sync:
 
 /// Splits large self-contained C11 source into deterministic TUs and compiles them in parallel.
 /// Returns `1` on success, `-1` on compile/link error, or `0` to fall back to single-TU compilation.
-compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_win, need_pthread bool) int uses io alloc mem sync:
+compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_win, need_pthread bool, link_dirs, link_libs const []str) int uses io alloc mem sync:
  if c_src.len < _MIN_SPLIT: return 0
  argc_pat = "\nstatic int qq_argc; static char **qq_argv;\n"
  argc_pos = str.find(c_src, argc_pat) else return 0
@@ -212,11 +249,85 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
  for h in tids: _ = thread_join(h)
  if job.failed != 0: return -1
 
- use lav = vec.with_cap<str>(n_units + 10)
+ use lav = vec.with_cap<str>(n_units + 10 + link_dirs.len + link_libs.len)
  lav.push(cc)
  if is_mac: lav.push("-Wl,-reproducible")
  if !is_win && need_pthread: lav.push("-pthread")
  for op in o_paths: lav.push(op)
  lav.push("-o"); lav.push(link_out)
+ _push_link_args(sp, &lav, link_dirs, link_libs)
  if !is_mac && !is_win: lav.push("-lm")
  if os.exec(lav.as_slice()) == 0: 1 else: -1
+
+_link_ready(p str) bool uses io:
+ if fs.is_file(p):
+  n = fs.size(p) !io: 0
+  if n > 0: return true
+ io.eprint("qq: missing or empty linker output: "); io.eprintln(p)
+ false
+
+_move_link(src, dst str) bool uses io alloc:
+ if !cli_aux.valid_output(dst, fs.path_kind(dst)): return false
+ if sys_rename(src, dst) != 0:
+  fs.copy_file_ex(src, dst, true, 0o644, true) !_ { io.eprint("qq: move failed: "); io.eprintln(dst); return false }
+ true
+
+/// Compiles and links C11 source into a native executable or C-ABI library.
+compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, link_libs const []str, trace bool = false) bool uses io alloc mem sync state:
+ if !cli_aux.valid_output(out, fs.path_kind(out)): return false
+ is_sh = tgt in "dylib","so"
+ is_st = tgt == "staticlib"
+ is_dll = tgt == "dll"
+ td = pkg_cache.canon(sp, os.temp_dir())
+ if td.len == 0 { io.eprintln("qq: cannot resolve temp dir"); return false }
+ derr = ""; stage_dir = pkg_cache.make_unique_dir(sp, td, "qq_link", &derr)
+ if stage_dir.len == 0 { io.eprintln("qq: failed to create link staging dir"); return false }
+ tmp_c = join2(sp, stage_dir, "/qq.c"); tmp_o = join2(sp, stage_dir, "/qq.o")
+ dll_base = c_hdr.path_base(out, is_win)
+ dll_nm = if dll_base in "",".","..": "qq.dll" else: dll_base
+ link_out = join3(sp, stage_dir, "/", if is_st: "qq.a" elif is_dll: dll_nm elif is_win: "qq.exe" else: "qq")
+ oflag = join2(sp, "-O", opt)
+ cc = if is_dll && !is_win: "x86_64-w64-mingw32-gcc" elif source_path.on_windows(): source_path.resolve_win_tool(sp, "clang") else: "clang"
+ if cc.len == 0 { io.eprintln("qq build: clang not found on PATH outside current directory"); fs.remove_all(stage_dir) !_: _ = 0; return false }
+ hdr = if c_src.len > 1024: c_src[..1024] else: c_src
+ need_pth = !is_win && str.contains(hdr, "#include <pthread.h>")
+ rc int = 0
+ split_res = if tgt == "native" && !trace: compile_split(sp, c_src, stage_dir, link_out, cc, oflag, is_mac, is_win, need_pth, link_dirs, link_libs) else: 0
+ if split_res != 0: rc = if split_res > 0: 0 else: 1
+ else:
+  fs.write_atomic(tmp_c, c_src) !_:
+   io.eprint("qq: failed to write "); io.eprintln(tmp_c)
+   fs.remove_all(stage_dir) !_: _ = 0
+   return false
+  use av = vec.with_cap<str>(28 + link_dirs.len + link_libs.len)
+  av.push(cc)
+  av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
+  if is_sh { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
+  elif is_st:
+   av.push("-DQQ_STATIC"); av.push("-c")
+   if is_win: av.push("-mno-incremental-linker-compatible") // Zero the timestamp inside each COFF archive member.
+   else { av.push("-fPIC"); av.push("-fvisibility=hidden") }
+  elif is_dll { av.push("-shared") }
+  if is_mac && !is_st && !is_dll: av.push("-Wl,-reproducible")
+  if is_sh:
+   base = dll_base
+   if is_mac && base.len > 0 { av.push("-install_name"); av.push(join2(sp, "@rpath/", base)) }
+   elif !is_mac && !is_win && base.len > 0 && !str.contains(base, ","): av.push(join2(sp, "-Wl,-soname,", base))
+  if need_pth: av.push("-pthread")
+  av.push("-Wno-unused-label"); av.push("-Wno-unused-variable"); av.push("-Wno-unused-function")
+  av.push("-Wno-incompatible-pointer-types"); av.push("-Wno-incompatible-pointer-types-discards-qualifiers")
+  av.push("-Wno-pointer-sign"); av.push("-Wno-address-of-packed-member"); av.push("-Wno-parentheses-equality")
+  av.push(tmp_c); av.push("-o"); av.push(if is_st: tmp_o else: link_out)
+  if !is_st: _push_link_args(sp, &av, link_dirs, link_libs)
+  if (!is_mac || is_dll) && !is_win && !is_st: av.push("-lm")
+  rc = os.exec(av.as_slice())
+ if is_dll && !is_win && rc == -1:
+  io.eprintln("qq build: -t dll requires Windows clang or x86_64-w64-mingw32-gcc (use -o <name>.c --emit-header to emit C11 DLL source + .def + .h on any OS)")
+ if rc == 0 && is_st: rc = source_path.run_static_ar(sp, is_mac, is_win, link_out, tmp_o)
+ imp = if is_dll && is_win: c_hdr.replace_ext(sp, link_out, ".lib") else: ""
+ // Validate the DLL and its import library before replacing either output.
+ ok = rc == 0 && _link_ready(link_out) && (imp.len == 0 || _link_ready(imp))
+ if ok: ok = _move_link(link_out, out)
+ if ok && imp.len > 0: ok = _move_link(imp, c_hdr.replace_ext(sp, out, ".lib", true))
+ fs.remove_all(stage_dir) !_: _ = 0
+ ok

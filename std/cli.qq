@@ -1,4 +1,4 @@
-/// Parse `-f`, `--flag`, `-o val`, `-o=val`, `--out val`, `--out=val`, positional args and `--` passthrough.
+/// Parse short and long flags, values, positionals, `--` passthrough, and `-` stdin arguments.
 
 import std/map
 import std/str
@@ -10,6 +10,17 @@ struct Args:
  vals vec.Vec<str>
  pos vec.Vec<str>
  rest vec.Vec<str>
+ _opts vec.Vec<_Opt>
+
+/// One parsed option occurrence and its 1-based value index, or zero without a value.
+struct _Opt: name str, value_index uint
+
+/// Validation issue kind for a flag outside the allowed set.
+CLI_UNKNOWN = 1 as uint
+/// Validation issue kind for a valued flag without a value.
+CLI_MISSING_VALUE = 2 as uint
+/// Borrowed flag name and reason returned by `Args.validate`.
+struct Issue: kind uint, name str
 
 _takes_val(valued,name str) bool:
  i=0; n0=name[0]; nl=name.len
@@ -31,9 +42,9 @@ _is_neg_num(s str) bool:
   elif !str.is_digit(c): return false
  true
 
-/// From `start`, flags listed in `valued` (e.g. "o,j,out") take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value.
+/// From `start`, flags listed in `valued` (e.g. "o,j,out") take the next token unless it is `--`. Any flag accepts `=value`. Repeats keep the last supplied value. A lone `-` is positional.
 parse(argv const []str,start uint,valued str="") Args uses alloc:
- flags=map.str_new(); vals=vec.new<str>(); pos=vec.new<str>(); rest=vec.new<str>()
+ flags=map.str_new(); vals=vec.new<str>(); pos=vec.new<str>(); rest=vec.new<str>(); opts=vec.new<_Opt>()
  i=start
  while i<argv.len:
   a=argv[i]; i++
@@ -48,13 +59,16 @@ parse(argv const []str,start uint,valued str="") Args uses alloc:
   if body[0] in '-','=' { pos.push(a); continue }
   num=!long&&_is_neg_num(body)
   if !num&&body.len>1:
-   if eq=str.index_of_byte(body,'=') { vals.push(body[eq+1..]); flags.set(body[..eq],vals.len); continue }
+   if eq=str.index_of_byte(body,'='):
+    name=body[..eq]; vals.push(body[eq+1..]); flags.set(name,vals.len); opts.push(_Opt{name=name value_index=vals.len}); continue
   if body.len<=valued.len&&_takes_val(valued,body):
-   if i<argv.len&&argv[i]!="--" { vals.push(argv[i]); flags.set(body,vals.len); i++; continue }
+   if i<argv.len&&argv[i]!="--":
+    vals.push(argv[i]); flags.set(body,vals.len); opts.push(_Opt{name=body value_index=vals.len}); i++; continue
   elif num { pos.push(a); continue }
+  opts.push(_Opt{name=body value_index=0})
   // Skip the lookup if a repeat can neither grow the table nor erase a value.
   if flags.len==0||vals.len==0&&flags.spare()!=0||!flags.has(body): flags.set(body,0)
- Args{=flags vals pos rest}
+ Args{=flags vals pos rest _opts=opts}
 
 /// Returns true iff flag `name` was supplied (boolean or valued).
 Args.has(name str) bool: flags.has(name)
@@ -63,6 +77,31 @@ Args.has(name str) bool: flags.has(name)
 Args.get(name str) ?str:
  v=flags.get(name)?
  if v>0&&v<=vals.len: vals[v-1] else: none
+
+/// Returns the number of times flag `name` appeared, including occurrences without values.
+Args.count(name str) uint:
+ n=0
+ for i in 0.._opts.len:
+  if _opts[i].name==name: n++
+ n
+
+/// Returns occurrence `i`'s value, or `none` when it had no value or was absent. Indexing starts at zero.
+Args.get_at(name str,i uint) ?str:
+ n=0
+ for k in 0.._opts.len:
+  o=_opts[k]
+  if o.name==name:
+   if n==i: if o.value_index>0&&o.value_index<=vals.len: return vals[o.value_index-1] else: return none
+   n++
+ none
+
+/// Returns the first unknown or valueless required flag using comma-separated flag names.
+Args.validate(known str,valued str="") ?Issue:
+ for i in 0.._opts.len:
+  o=_opts[i]
+  if !_takes_val(known,o.name): return Issue{kind=CLI_UNKNOWN name=o.name}
+  if o.value_index==0&&_takes_val(valued,o.name): return Issue{kind=CLI_MISSING_VALUE name=o.name}
+ none
 
 /// Returns the value supplied for flag `name`, or `def` if absent/boolean.
 Args.get_or(name,def str): get(name) ?? def
@@ -82,7 +121,7 @@ Args.pos_len() uint: pos.len
 Args.pos_at(i uint) str req i<pos.len: pos[i]
 
 /// Releases internal storage (does not free borrowed `argv` strings).
-Args.close() uses alloc { flags.close(); vals.close(); pos.close(); rest.close() }
+Args.close() uses alloc { flags.close(); vals.close(); pos.close(); rest.close(); _opts.close() }
 
 test "cli parse flags, values, positionals, and -- rest":
  av=["qq","build","-o","out.bin","-t=aarch64","-j","8","--release","--smt-dir","/tmp/s","--empty=","-","--","--raw"]
@@ -144,6 +183,28 @@ test "cli repeated options, missing values, negative arguments and integer limit
  assert(a.pos_len()==1&&a.pos_at(0)=="-5"&&a.rest.len==1&&a.rest[0]=="--")
  a=parse(["qq","-5","val"],1,"5")
  assert((a.get("5") ?? "")=="val"&&a.pos_len()==0)
+
+test "cli repeated valued and boolean option access":
+ a=parse(["qq","--tag=first","--tag","second","-v","--tag=third","-v","--"],1,"tag")
+ assert(a.count("tag")==3&&a.count("v")==2&&a.count("missing")==0)
+ assert((a.get_at("tag",0) ?? "")=="first")
+ assert((a.get_at("tag",1) ?? "")=="second")
+ assert((a.get_at("tag",2) ?? "")=="third")
+ assert(a.get_at("tag",3)==none&&a.get_at("v",0)==none)
+ assert((a.get("tag") ?? "")=="third"&&a.rest.len==0)
+ a=parse(["qq","-o","first","-o","--"],1,"o")
+ assert(a.count("o")==2&&(a.get("o") ?? "")=="first")
+ assert((a.get_at("o",0) ?? "")=="first"&&a.get_at("o",1)==none)
+
+test "cli structured option validation":
+ a=parse(["qq","--wat","--"],1)
+ issue=a.validate("out,verbose")?
+ assert(issue.kind==CLI_UNKNOWN&&issue.name=="wat")
+ a=parse(["qq","--out","--"],1,"out")
+ issue=a.validate("out,verbose","out")?
+ assert(issue.kind==CLI_MISSING_VALUE&&issue.name=="out")
+ a=parse(["qq","-","--verbose","--"],1)
+ assert(a.validate("verbose")==none&&a.pos_at(0)=="-")
 
 test "cli boolean defaults and exact option names":
  av=["app","one","-","-v","--out=ok","--out","file"]

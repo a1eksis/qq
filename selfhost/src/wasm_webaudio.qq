@@ -85,7 +85,8 @@ pkg helpers(sb *Buf, calls str) uses alloc:
   sb.push("  try{callCb(invoke,BigInt(cb),BigInt(src),BigInt(dst),f64Bits(e.playbackTime));}\n")
   sb.push("  finally{for(const id of [src,dst])if(auRefs.has(id))auRelease(auRefs.get(id));}\n")
   sb.push(" };\n")
- if str.contains(calls, "auF32"):
+ copy = str.contains(calls, "buffer_copy_to_channel") || str.contains(calls, "buffer_copy_from_channel")
+ if str.contains(calls, "auF32") || copy:
   // Index by channel block. A grown Wasm memory invalidates every cached view.
   sb.push(" const auViews=new Array(32);\n")
   sb.push(" const auF32=(p,n)=>{\n")
@@ -93,6 +94,8 @@ pkg helpers(sb *Buf, calls str) uses alloc:
   sb.push("  if(v?.buffer===m&&v.byteOffset===p&&v.length===n)return v;\n")
   sb.push("  return auViews[k]=new Float32Array(m,p,n);\n")
   sb.push(" };\n")
+ if copy:
+  sb.push(" const auEmpty=new Float32Array(0),auCopy=(x,p,n,ch,o,from)=>{if(n<0||ch<0)return 0;ch>>>=0;o>>>=0;n>>>=0;if(ch>=x.numberOfChannels)return 0;const m=o<x.length?Math.min(n,x.length-o):0,v=m?auF32(p,m):auEmpty;(from?x.copyFromChannel:x.copyToChannel).call(x,v,ch,o);return 1;};\n")
  if str.contains(calls, "auF64"): sb.push(" const auF64=(p,n)=>new Float64Array(state.mem.buffer,p>>>0,n>>>0);\n")
  if str.contains(calls, "auText"): sb.push(" const auText=(v,out)=>retBytes(v==null?null:enc.encode(String(v)),out);\n")
  if str.contains(calls, "auFits"): sb.push(" const auFits=(ch,n)=>ch>=1&&ch<=32&&n>0&&ch*n<=0x3fffffff;\n")
@@ -219,8 +222,8 @@ _method(name str) (str, str, str):
   "buffer_length": ("Buffer", "id", "return x.length??0;")
   "buffer_duration": ("Buffer", "id", "return x.duration??0;")
   "buffer_number_of_channels": ("Buffer", "id", "return x.numberOfChannels??0;")
-  "buffer_copy_to_channel": ("Buffer", "id,data,data_len,channel,offset", "if((offset>>>0)+(data_len>>>0)>x.length)return 0;x.copyToChannel(auF32(data,data_len),channel,offset);return 1;")
-  "buffer_copy_from_channel": ("Buffer", "id,data,data_len,channel,offset", "if((offset>>>0)+(data_len>>>0)>x.length)return 0;x.copyFromChannel(auF32(data,data_len),channel,offset);return 1;")
+  "buffer_copy_to_channel": ("Buffer", "id,data,data_len,channel,offset", "return auCopy(x,data,data_len,channel,offset,false);")
+  "buffer_copy_from_channel": ("Buffer", "id,data,data_len,channel,offset", "return auCopy(x,data,data_len,channel,offset,true);")
   "node_fft_size": ("Node", "id", "return x.fftSize??0;")
   "node_set_fft_size": ("Node", "id,value", "if(!('fftSize' in x))return 0;x.fftSize=value;return 1;")
   "node_frequency_bin_count": ("Node", "id", "return x.frequencyBinCount??0;")

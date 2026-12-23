@@ -232,7 +232,11 @@ for (const pages of [0, 1, 0]) {
     assert(view instanceof Float32Array && view.buffer === mem.buffer);
     assert.deepEqual([view.byteOffset, view.length, channel, offset], [p, 4, 0, 0]);
   }
-  for (const args of [[13, 4], [end-12, 4], [12, -1], [12, 4, 1]]) assert.equal(copy(...args), 0);
+  assert.equal(copy(12, 4, 1), 1);
+  const [view, channel, offset] = calls.pop();
+  assert(view instanceof Float32Array && view.buffer === mem.buffer);
+  assert.deepEqual([view.byteOffset, view.length, channel, offset], [12, 3, 0, 1]);
+  for (const args of [[13, 4], [end-12, 4], [12, -1]]) assert.equal(copy(...args), 0);
   assert.equal(calls.length, 0);
 }
 env.webaudio_buffer_release(id);
@@ -243,13 +247,58 @@ assert.equal(make(id, 4), 0);
 
 def check_gl_views(runtime: Path) -> None:
     check_views(runtime, r"""
+import vm from 'node:vm';
 const calls = [];
 const gl = {uniform4fv: (_, ...args) => calls.push(args), vertexAttrib4fv: (...args) => calls.push(args), getError: () => 0};
 gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
 gl.texImage2D = gl.texSubImage2D = (...args) => calls.push(args[8]);
-const body = {getContext: () => gl, addEventListener() {}};
-const {env} = createWebImports({body}, {mem});
+const brands = new WeakSet();
+class OffscreenCanvas {
+  constructor() { brands.add(this); this._width = 1; this._height = 1; }
+  get width() { if (!brands.has(this)) throw TypeError(); return this._width; }
+  set width(v) { if (!brands.has(this)) throw TypeError(); this._width = v; }
+  get height() { if (!brands.has(this)) throw TypeError(); return this._height; }
+  set height(v) { if (!brands.has(this)) throw TypeError(); this._height = v; }
+  getContext() { return gl; }
+  addEventListener() {}
+}
+globalThis.OffscreenCanvas = OffscreenCanvas;
+const body = new OffscreenCanvas();
+const doc = {body};
+const {env} = createWebImports(doc, {mem});
 const id = env.webgl_open(env.web_body(), 0, 0);
+const upload = source => {
+  doc.body = source;
+  const sourceId = env.web_body();
+  env.webgl_tex_image_2d_element(id, 3553, 0, 32856, 1, 1, 0, 6408, 5121, sourceId);
+  const error = env.webgl_get_error(id);
+  doc.body = body;
+  return error;
+};
+env.webgl_tex_image_2d_element(id, 3553, 0, 32856, 1, 1, 0, 6408, 5121, env.web_body());
+assert.equal(calls.pop(), body);
+const foreign = vm.runInNewContext(`class ForeignOffscreenCanvas { constructor() { brands.add(this); this._width = 1; this._height = 1; } get width() { if (!brands.has(this)) throw TypeError(); return this._width; } set width(v) { if (!brands.has(this)) throw TypeError(); this._width = v; } get height() { if (!brands.has(this)) throw TypeError(); return this._height; } set height(v) { if (!brands.has(this)) throw TypeError(); this._height = v; } getContext() { return gl; } addEventListener() {} } new ForeignOffscreenCanvas()`, {brands, gl});
+assert.equal(upload(foreign), 0);
+assert.equal(calls.pop(), foreign);
+const tagged = {};
+Object.defineProperty(tagged, Symbol.toStringTag, {value: 'OffscreenCanvas'});
+const taggedBytes = new Uint8Array([7, 8, 9, 255]);
+Object.defineProperty(taggedBytes, Symbol.toStringTag, {value: 'OffscreenCanvas'});
+const protoOnly = Object.create(OffscreenCanvas.prototype);
+const proxy = new Proxy(body, {});
+for (const fake of [tagged, taggedBytes, protoOnly, proxy]) {
+  assert.equal(upload(fake), 0x0502);
+  assert.equal(calls.length, 0);
+}
+const savedOffscreen = globalThis.OffscreenCanvas;
+delete globalThis.OffscreenCanvas;
+const absent = {getContext: () => gl, addEventListener() {}};
+const absentEnv = createWebImports({body: absent}, {mem}).env;
+const absentId = absentEnv.webgl_open(absentEnv.web_body(), 0, 0);
+absentEnv.webgl_tex_image_2d_element(absentId, 3553, 0, 32856, 1, 1, 0, 6408, 5121, absentEnv.web_body());
+assert.equal(absentEnv.webgl_get_error(absentId), 0x0502);
+assert.equal(calls.length, 0);
+globalThis.OffscreenCanvas = savedOffscreen;
 const send = (p, n) => env.webgl_uniform4fv(id, 0, p, n);
 const attrib = (p, n) => env.webgl_vertex_attrib4fv(id, 0, p, n);
 const image = (kind, p, n) => env.webgl_tex_image_2d(id, 3553, 0, kind === 5126 ? 34836 : 32856, 1, 1, 0, 6408, kind, p, n);
@@ -368,6 +417,8 @@ def main() -> None:
             browsers = ["--firefox"] if args.firefox else []
             subprocess.run(["node", str(ROOT / "bench/web_features.cjs"), str(plain), args.playwright_module,
                             args.browser, *browsers], check=True, timeout=120)
+            subprocess.run(["node", str(ROOT / "bench/webgl_source.cjs"), str(plain / "graphics/qq_web.js"),
+                            args.playwright_module, args.browser], check=True, timeout=60)
             print("release" if release else "dev", "browser host lifecycle passed")
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)

@@ -9,13 +9,42 @@ const TEXT_CODECS = "const dec=new TextDecoder('utf-8',{ignoreBOM:true}),enc=new
 const NODE_OUTPUT = "const output=(stream,s,nl=0)=>{const b=Buffer.alloc(s.length+nl);b.set(s);if(nl)b[s.length]=10;stream.write(b);};\n"
 const NODE_PRINT = " print_str(p,n){output(process.stdout,sl(p,n),1);},\n eprint_str(p,n){output(process.stderr,sl(p,n),1);},\n"
 
-// Keep the supported external names explicit so an unknown import still fails to link.
+// Node and trace accept this fixed set. Web bundles emit just the reachable names.
+const _LIBM = "acos acosh asin asinh atan atanh atan2 cbrt ceil cos cosh exp expm1 floor hypot log log10 log1p log2 pow sin sinh sqrt tan tanh trunc fabs exp2 fmod round fmin fmax"
+const _INT_MATH = "abs labs llabs"
+
+_math_field(sb *Buf, name str, single bool = false) uses alloc:
+ sb.push(name)
+ sb.push(if single: "f:(...a)=>Math.fround((" else: ":")
+ match name:
+  "fabs": sb.push("Math.abs")
+  "exp2": sb.push("x=>2**x")
+  "fmod": sb.push("(x,y)=>x%y")
+  "round": sb.push("x=>x<0?-Math.round(-x):Math.round(x)")
+  "fmin": sb.push("(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.min(x,y)")
+  "fmax": sb.push("(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.max(x,y)")
+  "abs": sb.push("x=>Math.abs(x|0)|0")
+  "labs", "llabs": sb.push("x=>x<0n?-x:x")
+  _: { sb.push("Math."); sb.push(name) }
+ if single: sb.push(")(...a))")
+ sb.push(",")
+
+pkg bind_math(sb *Buf, link str) uses alloc:
+ base = str.strip_suffix(link, "f")
+ for name in str.split_by(_LIBM, ' '):
+  if name == base:
+   _math_field(sb, name, base.len != link.len)
+   return
+ for name in str.split_by(_INT_MATH, ' '):
+  if name == link: _math_field(sb, name)
+
 pkg push_math_imports(sb *Buf) uses alloc:
- sb.push("const qqMath={};\n")
- sb.push("for(const n of ['acos','acosh','asin','asinh','atan','atanh','atan2','cbrt','ceil','cos','cosh','exp','expm1','floor','hypot','log','log10','log1p','log2','pow','sin','sinh','sqrt','tan','tanh','trunc'])qqMath[n]=Math[n];\n")
- sb.push("Object.assign(qqMath,{fabs:Math.abs,exp2:(x)=>2**x,fmod:(x,y)=>x%y,round:(x)=>x<0?-Math.round(-x):Math.round(x),fmin:(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.min(x,y),fmax:(x,y)=>Number.isNaN(x)?y:Number.isNaN(y)?x:Math.max(x,y)});\n")
- sb.push("for(const [n,f] of Object.entries(qqMath))qqMath[n+'f']=(...a)=>Math.fround(f(...a));\n")
- sb.push("Object.assign(qqMath,{abs:(x)=>Math.abs(x|0)|0,labs:(x)=>x<0n?-x:x,llabs:(x)=>x<0n?-x:x});\n")
+ sb.push("const qqMath={")
+ for name in str.split_by(_LIBM, ' '): _math_field(sb, name)
+ sb.push("};\nfor(const [n,f] of Object.entries(qqMath))qqMath[n+'f']=(...a)=>Math.fround(f(...a));\n")
+ sb.push("Object.assign(qqMath,{")
+ for name in str.split_by(_INT_MATH, ' '): _math_field(sb, name)
+ sb.push("});\n")
 
 // Inspect main's tag before a web callback can change it. Older modules have no name table.
 pkg push_entry(sb *Buf, is_test bool, browser bool = false) uses alloc:

@@ -128,6 +128,11 @@ _try_unroll_lit_arr(g *AGen, st Stmt, si tys.StmtInfo) bool uses alloc mem:
   emit_block(g, st.c, st.d); patch_cont(g)
  pop_loop(g); reset_tmp(g, m); true
 
+_iter_len(g *AGen, ity tys.Ty, lid, slot uint):
+ if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b)
+ elif lid != NO: ld_loc(g, 1, g.sp_len[lid], tys.T_U64)
+ else: ld64_fp(g, 1, slot + 8)
+
 emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if _try_unroll_lit_arr(g, st, si) || a64_inl_cold.try_fast_append_iter(g, st, si) || a64_fp.try_fast_for_iter(g, st, si): return
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
@@ -137,31 +142,38 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   islot = if ity.kind == tys.K_PTR: alloc_tmp(g, 16) else: alloc_tmp_ty(g, it_ty)
   if ity.kind == tys.K_PTR { emit_val(g, st.a, 0); g.a.ldr_uoff(1, 0, 8, 0); g.a.ldr_uoff(17, 0, 8, 8); st64_fp(g, 1, islot); st64_fp(g, 17, islot + 8) }
   else: emit_val(g, st.a, islot)
- ilid = if st.flag: si.var2_id elif si.var_id < g.iter_idx.len: g.iter_idx[si.var_id] else: NO
+ plan = if si.var_id < g.iter_locals.len: g.iter_locals[si.var_id] else: IterLocals{index=NO pair=NO}
+ ilid = if st.flag: si.var2_id else: plan.index
+ pr = if plan.pair != NO: g.loc_reg[plan.pair] else: 0
+ lr = if plan.pair != NO: g.loc_reg[plan.pair + 1] else: 0
  scalar = is_sc(g, si.var_ty)
  ir = if ilid != NO: g.loc_reg[ilid] else: 0
  ioff = if ir != 0: 0 elif ilid != NO: g.loc_off[ilid] else: alloc_tmp(g, 8)
  if ir != 0: g.a.movz(ir, 0, 0) else: st64_fp(g, 31, ioff)
  esz = g.sm.ty_size(si.var_ty); has_inv = !g.release && st.f > 0
- if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b) elif sp_lid != NO: ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot + 8)
+ if pr != 0: ld64_fp(g, pr, islot)
+ if lr != 0: ld64_fp(g, lr, islot + 8) else: _iter_len(g, ity, sp_lid, islot)
  j_empty = g.a.reserve(); if g.release { g.a.align16() }; body = g.a.pos()
  idx_r = if ir != 0: ir else { ld64_fp(g, 0, ioff); 0 }
- if ity.kind == tys.K_ARRAY: fp_addr(g, 1, islot) elif sp_lid != NO: ld_loc(g, 1, g.sp_ptr[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot)
+ if pr == 0:
+  if ity.kind == tys.K_ARRAY: fp_addr(g, 1, islot) elif sp_lid != NO: ld_loc(g, 1, g.sp_ptr[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot)
  if scalar && (esz == 1 || esz == 2 || esz == 4 || esz == 8):
   vr = g.loc_reg[si.var_id]; dst = if vr != 0: vr else: 0; g.a.ldr_reg(dst, 1, idx_r, esz)
   if g.sm.is_signed(si.var_ty) { if esz == 1: g.a.sxtb(dst, dst) elif esz == 2: g.a.sxth(dst, dst) elif esz == 4: g.a.sxtw(dst, dst) }
   elif g.sm.tys[si.var_ty].kind == tys.K_BOOL { g.a.cmp_imm(dst, 0); g.a.cset(dst, a64_asm.CC_NE) }
   if vr == 0: st_fp_scalar(g, 0, g.loc_off[si.var_id], si.var_ty)
  else:
-  a64_chk.emit_scale_add(&g.a, 0, 1, idx_r, 16, esz)
+  a64_chk.emit_scale_add(&g.a, 0, if pr != 0: pr else: 1, idx_r, 16, esz)
   if scalar { ld_scalar(g, 0, 0, si.var_ty); st_loc(g, 0, si.var_id, si.var_ty) }
+  elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, 0)
   elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id)
   else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], 0, esz)
  _loop_body(g, st, st.b, has_inv)
  cr = if ir != 0 { g.a.add_imm(ir, ir, 1); ir } else { ld64_fp(g, 0, ioff); g.a.add_imm(0, 0, 1); st64_fp(g, 0, ioff); 0 }
- if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b) elif sp_lid != NO: ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot + 8)
- g.a.cmp(cr, 1); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
- g.a.patch_cbz_here(j_empty, 1); pop_loop(g)
+ if lr == 0: _iter_len(g, ity, sp_lid, islot)
+ bound = if lr != 0: lr else: 1
+ g.a.cmp(cr, bound); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
+ g.a.patch_cbz_here(j_empty, bound); pop_loop(g)
 
 // Header jumps still target the enclosing loop. A rejected item skips both invariant checks.
 _loop_body(g *AGen, st Stmt, filter uint, has_inv bool):

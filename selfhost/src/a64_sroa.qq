@@ -20,6 +20,17 @@ _slot(g *AGen, ty, w, start, end uint, fixed byte=0):
  g.loc_ty.push(ty); g.loc_wt.push(w); g.loc_nopin.push(fixed)
  g.sc_s.push(start); g.sc_e.push(end)
 
+// The cursor and cached header both span the filter, nested loops and cleanups.
+pkg plan_iter(g *AGen, lid, start, end, w uint, indexed, pair bool) uses alloc:
+ if indexed && !pair: return
+ while g.iter_locals.len <= lid: g.iter_locals.push(IterLocals{index=NO pair=NO})
+ if !indexed:
+  g.iter_locals[lid].index = g.loc_ty.len
+  _slot(g, tys.T_U64, w * 2, start, end)
+ if pair:
+  g.iter_locals[lid].pair = g.loc_ty.len
+  for _..2: _slot(g, tys.T_U64, w, start, end)
+
 /// Track a read-only local initialized from a stable address.
 pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
  if g.cur_fn == NO || lid >= g.sp_ptr.len: return
@@ -32,21 +43,29 @@ pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
  if tk in tys.K_STR,tys.K_BYTES,tys.K_SLICE:
   rt = g.sm.einfo[rhs].ty
   if !is_addr(g, rhs) || (rt != ty && !(g.sm.is_str_like(ty) && g.sm.is_str_like(rt))): return
-  pl = g.loc_ty.len; ll = pl + 1
-  for _k..2: _slot(g, tys.T_U64, 0, pt, pt)
-  g.sp_ptr[lid] = pl; g.sp_len[lid] = ll; return
+  _view(g, lid, pt); return
  if is_sc(g, ty) || tk != tys.K_STRUCT || g.sm.vec_buf_elem(ty) != NO || ty_size_c(g, ty) <= 8 || g.sm.einfo[rhs].ty != ty: return
  sk = _stable_addr(g.sm, rhs)
  if sk == 0: return
  if sk == 2: g.sc_spb[lid] |= 4
  _track_fields(g, lid, pt, w)
 
+_view(g *AGen, lid, pt uint) uses alloc:
+ pl = g.loc_ty.len; ll = pl + 1
+ for _k..2: _slot(g, tys.T_U64, 0, pt, pt)
+ g.sp_ptr[lid] = pl; g.sp_len[lid] = ll
+
 // Iteration copies the item before the filter. A later call may change the source.
 _SNAPSHOT byte = 128
+pkg view_item(g *AGen, lid uint) bool: is_sp_param(g, lid) && (g.sc_spb[lid] & _SNAPSHOT) != 0
+
 pkg track_item(g *AGen, lid, ty, pt, w uint) bool uses alloc mem:
- if g.cur_fn == NO || lid >= g.sp_ptr.len || g.sm.tys[ty].kind != tys.K_STRUCT || g.sroa.len >= 64: return false
+ if g.cur_fn == NO || lid >= g.sp_ptr.len: return false
  // plan_fn already marks every cleanup and replacement ineligible.
  if g.sc_spb[lid] != 0 || g.loc_nopin[lid] != 0: return false
+ if g.sm.tys[ty].kind in tys.K_STR,tys.K_BYTES,tys.K_SLICE:
+  g.sc_spb[lid] = _SNAPSHOT | 2; _view(g, lid, pt); return true
+ if g.sm.tys[ty].kind != tys.K_STRUCT || g.sroa.len >= 64: return false
  if ty_size_c(g, ty) <= 8 || g.sm.vec_buf_elem(ty) != NO: return false
  g.sc_spb[lid] = _SNAPSHOT | 2
  _track_fields(g, lid, pt, w)

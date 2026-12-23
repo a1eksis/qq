@@ -14,7 +14,7 @@ struct _Scan: pt, self_s, self_e, self_wt, cold_sid, cl_depth, loop_cl uint, tra
 
 _scan_new(g *AGen, cap, cold_sid uint, track bool) _Scan:
  if track:
-  g.sc_s.clear(); g.sc_e.clear(); g.sc_cpts.clear(); g.sc_wpts.clear(); g.sc_spb.clear(); g.sroa.clear(); g.iter_idx.clear()
+  g.sc_s.clear(); g.sc_e.clear(); g.sc_cpts.clear(); g.sc_wpts.clear(); g.sc_spb.clear(); g.sroa.clear(); g.iter_locals.clear()
   for _i..cap { g.sc_s.push(NO); g.sc_e.push(0); g.sc_spb.push(0) }
  _Scan{self_s=NO =cold_sid =track}
 
@@ -227,6 +227,7 @@ _scan_e(g *AGen, sc *_Scan, id, depth uint) uses alloc mem:
       inl_v = true; inl_r = true; sc.keep_esp5 = true
     inl_ro = g.sroa.len > 0 && (inl_f || inl_t) && a64_chk.inl_ro_ok(g.sm, fid)
    if !is_bi && !inl_f && !inl_v:
+    if ci.rk == RK_FN && g.sm.fns[ci.r1].name == "is_utf8" && a64_utf8.item(g, ex, ci.r1) != NO: inl_r = true
     post_c = a64_opt15.can_post_call(g, id, ex, ei, ci); if !post_c: g.sc_cpts.push(sc.pt)
     if !sc.in_sib && !inl_t { sc.has_nc = true; sc.not_leaf = true; if fn_has_sret(g.sm, ei.ty, ei.fallible) || ex.ival > 7: sc.needs_fp = true }
    if depth > 0 && g.cur_fn != NO:
@@ -391,7 +392,7 @@ _scan_stmts(g *AGen, sc *_Scan, s, n, depth uint, tail bool=false):
   elif k == SK_FOR_ITER:
    sp_it = _scan_sp(g, sc, st.a, depth); if !sp_it { _scan_e(g, sc, st.a, depth); _big_call(g, sc, g.sm.einfo[st.a].ty) }
    sc.pt++; lp_s = sc.pt; olc = sc.loop_cl; ofc = sc.cl_depth; if sp_it { _= _scan_sp(g, sc, st.a, depth + 1) }
-   if st.flag: _rec(g, sc, si.var2_id, T_U64, wi * 2)
+   calls = g.sc_cpts.len; if st.flag: _rec(g, sc, si.var2_id, T_U64, wi * 2)
    _big_call(g, sc, si.var_ty)
    _rec(g, sc, si.var_id, si.var_ty, wi)
    if sc.track && !sc.in_defer && g.release && a64_sroa.track_item(g, si.var_id, si.var_ty, sc.pt, wi): sc.has_ptr = true
@@ -403,10 +404,9 @@ _scan_stmts(g *AGen, sc *_Scan, s, n, depth uint, tail bool=false):
    if sc.cl_depth > ofc { _call_pt(g, sc); sc.cl_depth = ofc }
    sc.pt++; _wr_loc(g, sc, si.var_id)
    if st.flag { _wr_loc(g, sc, si.var2_id); _touch(g, sc, si.var2_id, 0) }
-   elif sc.track && !sc.in_defer && g.release && g.sc_cpts.len > 0 && si.var_id != NO && !is_sc(g, si.var_ty):
-    while g.iter_idx.len <= si.var_id: g.iter_idx.push(NO)
-    ilid = g.loc_ty.len; g.iter_idx[si.var_id] = ilid
-    _rec(g, sc, ilid, T_U64, wi * 2); g.sc_s[ilid] = lp_s
+   if sc.track && !sc.in_defer && g.release && g.sc_cpts.len > 0 && si.var_id != NO && !is_sc(g, si.var_ty):
+    pair = !sp_it && g.sc_cpts.len > calls && a64_sroa.view_item(g, si.var_id) && g.sm.tys[g.sm.einfo[st.a].ty].kind != K_ARRAY
+    a64_sroa.plan_iter(g, si.var_id, lp_s, sc.pt, wi, st.flag, pair)
    if sp_it { _= _scan_sp(g, sc, st.a, 0) } elif g.sm.ctx.exprs[st.a].kind == EK_ARRAY && 2 <= g.sm.ctx.exprs[st.a].b <= 4 { _scan_e(g, sc, st.a, 0) }
    _touch(g, sc, si.var_id, 0); _ext_loop(g, sc, lp_s, sc.pt)
   elif k == SK_MATCH { if is_t: _big_call(g, sc, g.sm.fns[g.cur_fn].ret); _scan_match(g, sc, st.a, st.b, st.c, depth) }

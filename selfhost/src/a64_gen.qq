@@ -3,6 +3,7 @@
 import a64_asm.*; import a64_linux.*; import ast.*
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
+struct IterLocals: index, pair uint
 struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[12]
 
 struct AGen:
@@ -12,8 +13,8 @@ struct AGen:
  ro_map map.StrMap
  glob_off, fn_pos, ca_off Vec<uint>
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
- has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep, is_linux bool
- iter_idx Vec<uint>
+ has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, is_raw, shared_ep, is_linux bool
+ iter_locals Vec<IterLocals>
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b, fn_inl Vec<byte>
@@ -47,7 +48,7 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_lin
  pb = vec.zeros<byte>(256)
  g = AGen{
   sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new()
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len + 1) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
   cur_fn=NO tmp_base=NO tco_pos=NO esp_lim=5 hwc_off=NO =release =unchecked =is_raw =is_linux
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
   loc_nopin=vec.new<byte>() sc_spb=vec.with_cap<byte>(8) ty_sc=tsc peep_b=pb fn_inl=vec.zeros<byte>(sm.fns.len)
@@ -97,6 +98,8 @@ _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_lin
   for j..imp.fids_n:
    wi = g.a.reserve()
    g.a.add_fix(FX_FN, wi, sm.tids[imp.fids_s + j], 0, true)
+ // Reserve the first slot after the vtables for the shared UTF-8 validator.
+ if g.need_utf8: a64_utf8.emit_slow(&g)
  r.close()
  if init_fix != NO: g.a.words[init_fix] = encode_bl((g.init_pos as int) - (init_fix as int))
  g
@@ -325,7 +328,7 @@ _emit_fn(g *AGen, fid uint) uint:
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
- if g.release && !g.is_raw && f.name == "is_utf8": a64_utf8.prefix(g, fid)
+ if f.name == "is_utf8" && a64_utf8.try_emit(g, fid): return 0
  if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return 0 }
  has_dr = drop_plan.fn_has_drops(g.sm, fid)
  if !has_dr && (a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid)): return 0
@@ -342,6 +345,10 @@ _emit_fn(g *AGen, fid uint) uint:
  if has_sret && g.sret_reg == 0: g.sret_off = alloc_tmp(g, 8)
  if f.recv != NO && g.self_reg == 0: g.self_off = alloc_tmp(g, 8)
  if nslots_in > 8: g.arg_sp_off = alloc_tmp(g, 8)
+ // An unassigned header register falls back to the existing iterator slot.
+ for i..g.iter_locals.len:
+  pair = g.iter_locals[i].pair
+  if pair != NO { g.loc_wt[pair] = 0; g.loc_wt[pair + 1] = 0 }
  for _i..g.loc_ty.len: g.loc_off.push(0)
  for pl..2:
   for i..g.loc_ty.len:
@@ -406,7 +413,7 @@ _emit_fn(g *AGen, fid uint) uint:
  0
 
 _emit_init(g *AGen, glive *Vec<bool>):
- g.iter_idx.clear()
+ g.iter_locals.clear()
  g.cur_fn = NO; g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  g.n_saved = 0; g.tco_pos = NO; g.tco_acc_reg = 0; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.trap_brs.clear()

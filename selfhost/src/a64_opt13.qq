@@ -1,5 +1,5 @@
 /// Phase-10 AArch64 optimizations: register-only indirect calls, zero-copy read-only field args,
-/// direct <=32B ptr copy, pure-leaf loop inlining, zero-spill lazy literal-array unrolling,
+/// direct aggregate copy, pure-leaf loop inlining, zero-spill lazy literal-array unrolling,
 /// deep immutable alias coalescing, unsigned `while i <= n && n - i >= K` hoist, and 2-item `in` ccmp.
 import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
 
@@ -64,7 +64,7 @@ try_emit_fast_ind_call(g *AGen, ex Expr, cty_id uint) bool uses alloc mem:
  else { cp = g.loc_reg[clid]; if cp == 0 { ld64_fp(g, 16, g.loc_off[clid]); cp = 16 }; g.a.blr(cp) }
  true
 
-// --- 2. Sound read-only callee analysis, zero-copy field args & direct <=32B ptr copy ---
+// --- 2. Sound read-only callee analysis, zero-copy field args & direct aggregate copy ---
 _ro_e13(sm *Sema, fid, id, dep uint, nodes *uint) bool uses mem:
  if id == NO: return true
  if *nodes >= 256: return false
@@ -185,24 +185,30 @@ try_zero_copy_field(g *AGen, ex Expr, ai, av, pt uint, cf_ro bool) uint uses all
   if g.esp < g.esp_lim { sr = 9 + g.esp; g.esp++; if pr != 0 { g.a.add_imm(sr, pr, off) } else { _= a64_reg.try_emit_simple(g, av_e.a, sr); if off != 0: g.a.add_imm(sr, sr, off) }; return sr | (1 << 62) }
  0
 
-/// Direct overlap-safe `[src] -> [dst]` register copy for `*dst = load(src)` / `*dst = *src` (`sz <= 32`, zero stack temp).
-try_direct_ptr_copy(g *AGen, st Stmt, tt uint) bool uses alloc mem:
+/// Snapshot small aggregates directly between checked elements, dereferences or load(ptr).
+try_direct_copy(g *AGen, st Stmt, tt uint) bool uses alloc mem:
  sm = g.sm; if st.b != AO_SET || is_scalar(sm, tt): return false
- sz = sm.ty_size(tt); if sz == 0 || sz > 32 || sm.einfo[st.c].ty != tt: return false
- ae = sm.ctx.exprs[st.a]; ce = sm.ctx.exprs[st.c]; src_e = NO
- if ce.kind == EK_DEREF { src_e = ce.a }
- elif ce.kind == EK_CALL && ce.ival == 1 && sm.einfo[ce.a].rk == RK_BUILTIN && sm.einfo[ce.a].r1 == BI_LOAD { src_e = sm.ctx.cargs[ce.d].val }
- else: return false
- if ae.kind != EK_DEREF || !a64_opt.is_call_free(sm, g.cur_fn, src_e): return false
- dr = a64_reg.pinned_read(g, ae.a); sr = a64_reg.pinned_read(g, src_e)
- if dr != 0 && sr != 0 { a64_opt2.emit_memmove_small(g, dr, sr, sz); return true }
- if g.esp < g.esp_lim:
-  p0 = g.a.pos(); if dr == 0 { a64_expr.emit_val(g, ae.a, 0); dr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, dr, p0) }
-  if sr == 0 { a64_expr.emit_val(g, src_e, 0); sr = 0 }
-  a64_opt2.emit_memmove_small(g, dr, sr, sz)
-  if a64_reg.pinned_read(g, ae.a) == 0: g.esp--
-  return true
- false
+ sz = sm.ty_size(tt); if sz == 0 || sz > a64_opt2.MAX_INLINE_MOVE || sm.einfo[st.c].ty != tt: return false
+ ae = sm.ctx.exprs[st.a]; ce = sm.ctx.exprs[st.c]
+ if ae.kind != EK_DEREF && !(ae.kind == EK_INDEX && !ae.flag): return false
+ src = st.c
+ if ce.kind == EK_DEREF: src = ce.a
+ elif ce.kind == EK_CALL && ce.ival == 1 && sm.einfo[ce.a].rk == RK_BUILTIN && sm.einfo[ce.a].r1 == BI_LOAD: src = sm.ctx.cargs[ce.d].val
+ elif ce.kind != EK_INDEX || ce.flag || sm.ctx.exprs[ce.a].kind != EK_IDENT: return false
+ if !a64_opt.is_call_free(sm, g.cur_fn, src): return false
+ dr = if ae.kind == EK_DEREF: a64_reg.pinned_read(g, ae.a) else: 0
+ sr = a64_reg.pinned_read(g, src)
+ saved = g.esp
+ if dr == 0:
+  if g.esp >= g.esp_lim: return false
+  p0 = g.a.pos(); a64_expr.emit_addr(g, st.a)
+  dr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, dr, p0)
+ if sr == 0:
+  if ce.kind == EK_INDEX: a64_expr.emit_addr(g, src)
+  else: a64_expr.emit_val(g, src, 0)
+ g.esp = saved
+ a64_opt2.emit_memmove_small(g, dr, sr, sz)
+ true
 
 // --- 3. General pure-leaf loop-capable inliner emitter (eligibility in `a64_leaf.qq`) ---
 _ll_uses_loc(sm *Sema, id, lid uint) bool uses mem:

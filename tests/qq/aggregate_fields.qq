@@ -101,3 +101,26 @@ test "inlined direct-store methods preserve >16B sret and load temporaries":
   assert(box.tag==99&&box.slot.x==31&&box.slot.y==32&&box.slot.z==33&&box.slot.w==34)
   store(&box.slot,_make_big32(40))
   assert(box.tag==99&&box.slot.x==40&&box.slot.y==41&&box.slot.z==42&&box.slot.w==43)
+
+struct PackedRow: data byte[65]
+
+_copy_row(rows []PackedRow,dst,src uint,x,y f64) f64:
+ sum=x+y; diff=x-y; product=x*y
+ xx=x*x; yy=y*y
+ rows[dst]=rows[src]
+ sum*diff+product+xx*yy
+
+test "indexed odd-sized records keep live floats and copy every byte":
+ rows PackedRow[3]
+ for i..65: rows[1].data[i]=(i+1) as byte
+ assert(_copy_row(rows,2,1,7.0,3.0)==502.0)
+ rows[1].data[0]=0
+ for i..65: assert(rows[2].data[i]==(i+1) as byte && rows[0].data[i]==0)
+
+test "overlapping copies preserve the whole source and both boundaries":
+ a byte[135]
+ for i..a.len: a[i]=i as byte
+ trust { memcpy(a.ptr+5,a.ptr+1,128) }
+ for i..a.len: assert(a[i]==(if 5<=i<133: i-4 else: i) as byte)
+ trust { memcpy(a.ptr+1,a.ptr+5,PackedRow.size) }
+ for i..a.len: assert(a[i]==(if 66<=i<133: i-4 else: i) as byte)

@@ -320,6 +320,20 @@ main() uses mem:
 """,
         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
+    *(
+        Case(
+            "aggregate_index_" + side, "spatial", "run", "trap:0x05",
+            f"""struct Record: data byte[65]
+copy(a []Record, end uint) uses panic: {assignment}
+main() uses io panic:
+ a Record[2]
+ copy(a, a.len + (args_len() >> 30))
+ print_u(a[0].data[0] as uint)
+""",
+            profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+        )
+        for side, assignment in (("read", "a[0]=a[end]"), ("write", "a[end]=a[0]"))
+    ),
     Case(
         "w118_forward_constants_and_lengths", "spatial", "run", "pass",
         "".join(

@@ -112,17 +112,46 @@ try_unroll4(g *AGen, st Stmt, ilid, ir, eimm, er, eslot uint) uses alloc mem:
  g.esp = old_esp; op = if acc_ao == AO_ADD: 0x8b000000 elif acc_ao == AO_XOR: 0xca000000 elif acc_ao == AO_OR: 0xaa000000 else: 0x8a000000
  g.a.rrr(op, ar, ar, 11); g.a.rrr(op, 12, 12, 13); g.a.rrr(op, ar, ar, 12); g.a.patch_cc_here(j_s1, CC_HS); g.a.patch_cc_here(j_s2, CC_LO)
 
+// At most eight caller-saved vectors (q16..q23). Liveness must use the same limit.
+MAX_INLINE_MOVE = 128
+
+_move_vectors(a *Asm, base, n uint, load bool) uses alloc:
+ i = 0
+ while i + 32 <= n:
+  v = 16 + (i >> 4)
+  if load: a.ldp_q_off(v, v + 1, base, i as int)
+  else: a.stp_q_off(v, v + 1, base, i as int)
+  i += 32
+ while i < n:
+  v = 16 + (i >> 4); off = i; off min= n - 16
+  if load: a.ldur_q(v, base, off as int)
+  else: a.stur_q(v, base, off as int)
+  i += 16
+
 emit_memmove_small(g *AGen, dst, src, n uint) uses alloc:
- if n == 0 { return }; d = dst; s = src
- if n <= 16 { if d == 16 || d == 17 { if s == 14 { g.a.mov_reg(15, s); s = 15 }; g.a.mov_reg(14, d); d = 14 }; if s == 16 || s == 17 { if d == 15 { g.a.mov_reg(14, d); d = 14 }; g.a.mov_reg(15, s); s = 15 } }
- else { if d == 0 || d == 1 || d == 16 || d == 17 { if s == 14 { g.a.mov_reg(15, s); s = 15 }; g.a.mov_reg(14, d); d = 14 }; if s == 0 || s == 1 || s == 16 || s == 17 { if d == 15 { g.a.mov_reg(14, d); d = 14 }; g.a.mov_reg(15, s); s = 15 } }
- if n == 1 { g.a.ldr_uoff(16, s, 1, 0); g.a.str_uoff(16, d, 1, 0) } elif n == 2 { g.a.ldr_uoff(16, s, 2, 0); g.a.str_uoff(16, d, 2, 0) }
- elif n == 3 { g.a.ldr_uoff(16, s, 2, 0); g.a.ldr_uoff(17, s, 1, 2); g.a.str_uoff(16, d, 2, 0); g.a.str_uoff(17, d, 1, 2) }
- elif n == 4 { g.a.ldr_uoff(16, s, 4, 0); g.a.str_uoff(16, d, 4, 0) } elif n < 8 { g.a.ldr_uoff(16, s, 4, 0); g.a.ldur_w(17, s, 4, (n - 4) as int); g.a.str_uoff(16, d, 4, 0); g.a.stur_w(17, d, 4, (n - 4) as int) }
- elif n == 8 { g.a.ldr_uoff(16, s, 8, 0); g.a.str_uoff(16, d, 8, 0) } elif n < 16 { g.a.ldr_uoff(16, s, 8, 0); g.a.ldur(17, s, (n - 8) as int); g.a.str_uoff(16, d, 8, 0); g.a.stur(17, d, (n - 8) as int) }
- elif n == 16 { g.a.ldp_off(16, 17, s, 0); g.a.stp_off(16, 17, d, 0) } elif n == 24 { g.a.ldp_off(16, 17, s, 0); g.a.ldr_uoff(0, s, 8, 16); g.a.stp_off(16, 17, d, 0); g.a.str_uoff(0, d, 8, 16) }
- elif n == 32 { g.a.ldp_off(16, 17, s, 0); g.a.ldp_off(0, 1, s, 16); g.a.stp_off(16, 17, d, 0); g.a.stp_off(0, 1, d, 16) }
- else { g.a.ldp_off(16, 17, s, 0); g.a.ldur(0, s, (n - 16) as int); g.a.ldur(1, s, (n - 8) as int); g.a.stp_off(16, 17, d, 0); g.a.stur(0, d, (n - 16) as int); g.a.stur(1, d, (n - 8) as int) }
+ if n == 0: return
+ // Fetch every source byte before writing, including the overlapping final vector.
+ if n > 16 && n != 32:
+  _move_vectors(&g.a, src, n, true)
+  _move_vectors(&g.a, dst, n, false)
+  return
+ // Select up to four scratch registers from x0, x1 and x14..x17, excluding both addresses.
+ regs = ((15 << 14) | 3) & ~((1 << src) | (1 << dst))
+ x = 63 - clz(regs); regs ^= 1 << x
+ y = 63 - clz(regs)
+ if n == 16 { g.a.ldp_off(x, y, src, 0); g.a.stp_off(x, y, dst, 0); return }
+ if n == 32:
+  regs ^= 1 << y
+  z = 63 - clz(regs); w = 63 - clz(regs ^ (1 << z))
+  g.a.ldp_off(x, y, src, 0); g.a.ldp_off(z, w, src, 16)
+  g.a.stp_off(x, y, dst, 0); g.a.stp_off(z, w, dst, 16)
+  return
+ size = 1 << (63 - clz(n))
+ tail = (n - size) as int
+ g.a.ldr_uoff(x, src, size, 0)
+ if tail != 0: g.a.ldur_w(y, src, size, tail)
+ g.a.str_uoff(x, dst, size, 0)
+ if tail != 0: g.a.stur_w(y, dst, size, tail)
 
 _try_br_chained(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
  sm = g.sm; if ex.b <= ex.d: return false

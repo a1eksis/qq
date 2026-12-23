@@ -165,6 +165,18 @@ impl Checker<'_> {
         }
     }
 
+    /// True iff builtin `b` accepts a borrowed `str` view at argument index `pi`.
+    pub(super) fn is_str_builtin_arg(b: Builtin, pi: usize) -> bool {
+        use RuntimeFn as R;
+        (pi == 0 && matches!(
+            b,
+            Builtin::Rt(
+                R::PrintStr | R::EprintStr | R::OpenFd | R::FileExists | R::RemoveFile
+                    | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir | R::TcpListen | R::TcpConnect
+            ) | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath
+        )) || (pi < 2 && matches!(b, Builtin::Rt(R::Rename)))
+    }
+
     /// Plan pending cleanup when a temporary `Buf`/`Vec` is passed directly as a read-only view.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_owner_view(
@@ -194,7 +206,7 @@ impl Checker<'_> {
                 }
             }
             Some(ExprRes::IfaceCall { .. }) => {}
-            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PrintStr | RuntimeFn::EprintStr))) => {}
+            Some(ExprRes::Builtin(b)) if Self::is_str_builtin_arg(*b, ai) => {}
             None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. } | Expr::InList { .. }) => {}
             None if matches!(arena.get_expr(call).0, Expr::Call { callee, .. } if self.is_ty(*callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. }))) => {}
             Some(ExprRes::FStr { parts, .. }) => {

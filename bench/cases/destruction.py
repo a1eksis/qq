@@ -95,6 +95,11 @@ custom(x Custom) Leaf: x.item
 read(n uint): _=n
 pending(x Box) Leaf { defer read(x.item.n); x.item }
 """, min_count=4, selfhost_strict=True),
+    Case("ownership_return_two_fields_guard", "temporal", "check", "err:E123", """struct Leaf: n uint
+Leaf.close(): n=0
+struct Pair: left Leaf,right Leaf
+split(p Pair) (Leaf,Leaf): (p.left,p.right)
+""", min_count=2, selfhost_strict=True),
     Case("ownership_return_field_deferred_alias", "temporal", "check", "err:E130", _LEAF + """struct Box: item Leaf
 peek(p *Leaf): _=p.n
 take(x Box) Leaf { q=&x.item; defer peek(q); x.item }

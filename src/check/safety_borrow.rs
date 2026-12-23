@@ -399,15 +399,7 @@ impl Checker<'_> {
             Some(ExprRes::IfaceCall { iface, method, .. }) => self.types.ifaces[iface.0 as usize].methods[*method].params.get(pi).map(|p| p.1),
             Some(ExprRes::ExternFn(e)) => self.externs[e.0 as usize].params.get(pi).map(|p| p.1),
             Some(ExprRes::EnumConstruct(eid, vi)) => self.types.enums[eid.0 as usize].variants[*vi as usize].fields.get(pi).map(|p| p.1),
-            Some(ExprRes::Builtin(b)) => {
-                use RuntimeFn as R;
-                let is_str = (pi == 0 && matches!(
-                    b,
-                    Builtin::Rt(R::PrintStr | R::EprintStr | R::OpenFd | R::FileExists | R::RemoveFile | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir | R::TcpListen | R::TcpConnect)
-                        | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath
-                )) || (pi < 2 && matches!(b, Builtin::Rt(R::Rename)));
-                is_str.then_some(self.types.str_)
-            }
+            Some(ExprRes::Builtin(b)) => Self::is_str_builtin_arg(*b, pi).then_some(self.types.str_),
             Some(ExprRes::PushFStr { .. }) => None,
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];

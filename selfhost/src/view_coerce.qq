@@ -94,6 +94,10 @@ check_call_temp_owner_view(sc *SCtx, fid, slot, arg, pt uint) uses alloc mem io:
   e = sc.sm.ctx.exprs[arg]
   emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
 
+/// True iff builtin `bid` accepts a borrowed `str` view at argument index `pi`.
+is_str_builtin_arg(bid, pi uint) bool:
+ (pi == 0 && (bid in BI_PUTS, BI_EPUTS, BI_OPEN_FD, BI_FILE_EXISTS, BI_REMOVE_FILE, BI_MKDIR, BI_CHMOD_EXEC, BI_PATH_KIND, BI_REMOVE_DIR, BI_GETENV, BI_READ_DIR, BI_REALPATH, BI_TCP_LISTEN, BI_TCP_CONN)) || (pi < 2 && bid == BI_RENAME)
+
 /// Plan pending cleanup when a temporary `Buf`/`Vec` is passed directly as a read-only view.
 plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
@@ -116,7 +120,7 @@ plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
   if ci.rk in RK_FN, RK_METHOD:
    slot = 1 + safety_util.arg_to_param(sm, call, ai)
    if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return
-  elif ci.rk != RK_IFACE_CALL && !(ci.rk == RK_BUILTIN && (ci.r1 in BI_PUTS, BI_EPUTS)) && !(ci.ty != NO && (sm.tys[ci.ty].kind in K_FNPTR, K_CLOSURE)): return
+  elif ci.rk != RK_IFACE_CALL && !(ci.rk == RK_BUILTIN && is_str_builtin_arg(ci.r1, ai)) && !(ci.ty != NO && (sm.tys[ci.ty].kind in K_FNPTR, K_CLOSURE)): return
  drop_live.note_temp(sc, arg, sc.in_trust, false)
 
 /// Plan pending cleanup for temporary owners in binary `==` / `!=` byte comparisons.

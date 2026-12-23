@@ -203,7 +203,7 @@ impl Checker<'_> {
                 let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
                 if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
             }
-            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PrintStr | RuntimeFn::EprintStr))) => {}
+            Some(ExprRes::Builtin(b)) if Self::is_str_builtin_arg(*b, ai) => {}
             None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. }) => {}
             Some(ExprRes::FStr { parts, .. }) => {
                 let push = &self.fns[parts[ai].0 as usize];

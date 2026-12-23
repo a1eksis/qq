@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import platform
@@ -200,6 +201,14 @@ split_fields() (Item,Item) uses state:
  a=pick(Box<Item>{0,Item{3}},Box<Item>{1,Item{4}},true) else { assert(false); return (Item{0},Item{0}) }
  b=pick(Box<Item>{0,Item{5}},Box<Item>{1,Item{6}},false) else { assert(false); return (Item{0},Item{0}) }
  (a,b)
+"""
+
+MULTI_OWNER_PARTIAL = """mut tr=0
+struct Mark: d uint
+Mark.close() uses state: tr=tr*10+d
+struct Triple: a,b,c Mark
+take(x Triple) (Mark,Mark) uses state: (x.a,x.c)
+main() uses state: _=take(Triple{Mark{1},Mark{2},Mark{3}})
 """
 
 
@@ -504,6 +513,18 @@ def strict_check(qq, directory, name, source, output, trap):
     return ""
 
 
+def diagnostic_check(compiler, path, expected):
+    path.write_text(MULTI_OWNER_PARTIAL, encoding="utf-8")
+    rc, out, err = tb._subproc([str(compiler), "check", "--json", str(path)], timeout=30)
+    try:
+        codes = [row.get("code") for row in json.loads(out).get("errors", [])]
+    except (TypeError, ValueError):
+        codes = []
+    if rc != 1 or codes != list(expected):
+        return f"expected {list(expected)}, got rc={rc} {(out + err).strip()[:400]}"
+    return ""
+
+
 def main():
     from cases import interp_builtins, ownership_map_uninit, ownership_slots, ownership_steps, parallel
     import ownership_replacement
@@ -540,6 +561,13 @@ def main():
     qqc_bin = args.qqc.resolve()
     failures = 0
     with tempfile.TemporaryDirectory(prefix="qq_ownership_") as tmp:
+        for label, compiler in (("stage0", qqc_bin), ("selfhost", qq_bin)):
+            error = diagnostic_check(compiler, Path(tmp) / "multi_owner_partial.qq", ("E123", "E123"))
+            if error:
+                failures += 1
+                print(f"FAIL multi-owner partial field return {label} {error}", file=sys.stderr)
+            else:
+                print(f"PASS multi-owner partial field return {label} (E123)")
         suite_inputs = []
         for suite, generate in suites:
             sdir = Path(tmp) / suite

@@ -205,6 +205,7 @@ impl Checker<'_> {
     #[inline] pub(super) fn is_local_expr(&self, id: ExprId) -> bool { matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) }
     #[inline] pub(super) fn is_ty(&self, id: ExprId, f: impl FnOnce(&Ty) -> bool) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && f(self.types.get(t)) }
     #[inline] pub(super) fn is_escape_expr_ty(&self, id: ExprId) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && is_escape_ty(&self.types, t, &mut Vec::new()) }
+    #[inline] pub(super) fn is_send_expr_ty(&self, id: ExprId) -> bool { let t = self.expr_ty[id.0 as usize]; t != NO_TY && is_send_ty(&self.types, self.mod_meta(), t, &mut Vec::new()) }
     #[inline] pub(super) fn check_nonnull_ty(&self, ty: TyId) -> bool { ty != self.types.void && ty != self.types.error && has_nonnull_default(&self.types, self.mod_meta(), ty, &mut Vec::new()) }
 
     pub(super) fn merge_inferred_ret(&mut self, ctx: &mut FnCtx, vt: TyId, last: Option<StmtId>, arena: &Arena, span: Span) {

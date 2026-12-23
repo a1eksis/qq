@@ -68,7 +68,7 @@ fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
         }
         return matches!(name, "send" | "try_send") && args.is_some_and(|mut args| args.any(|a| !send_ty(c, c.ty_of(a.expr))));
     }
-    if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot") { return false; }
+    if module != Some("par") || !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn" | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot" | "with_mut") { return false; }
     let Some(subst) = subst else { return false };
     if subst.iter().any(|(param, ty)| {
         let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");

@@ -356,7 +356,7 @@ impl Checker<'_> {
                     let cg = (self.types.ifaces[iface.0 as usize].methods[*method].effects.0 & (Effects::MEM.0 | Effects::STATE.0)) != 0;
                     let (mut all, mut g) = (rm.0 | rm.1, if cg { rm.0 | rm.1 } else { 0 });
                     for a in args { let am = self.expr_flow(arena, a.value, fl); let au = am.0 | am.1; all |= au; if cg && self.is_escape_expr_ty(a.value) { g |= au; } }
-                    fl.mut_p |= all; if !fl.in_arena_trust { fl.ar_m |= all; } fl.glob |= g; expand_store(&mut fl.store, all, all); (all, 0)
+                    fl.mut_p |= all; if !fl.in_arena_trust { fl.ar_m |= all; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else { all }, 0)
                 }
                 Some(ExprRes::Builtin(b)) => {
                     let mi = match b { Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(R::SysRandom | R::Sha256Block | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas) => Some(0), Builtin::Rt(R::ReadFd) => Some(1), Builtin::Rt(R::PollFds) => Some(2), _ => None };
@@ -397,7 +397,7 @@ impl Checker<'_> {
                             self.flow_close_arg(arena, id, a.value, fl, false);
                         }
                     }
-                    if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
+                    if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
                 }
             },
             _ => (0, 0),

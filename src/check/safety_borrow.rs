@@ -222,6 +222,7 @@ impl Checker<'_> {
                     if let Some(f) = self.known_fn(*callee, args.len()) {
                         return self.collect_call_owners(arena, id, None, f, args, sum, sc, st, out);
                     }
+                    if self.is_send_expr_ty(id) { return; }
                     if let Some(ExprRes::IfaceCall { recv, iface, method }) = res {
                         self.collect_place_owners(arena, *recv, sum, sc, st, &mut out.0);
                         super::safety::globals::push_global_owners(sum.globals.iface_ret_mask(*iface, *method), &mut out.0);

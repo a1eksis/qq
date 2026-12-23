@@ -266,53 +266,72 @@ OwnedStrMap<V>._insert_new(k str, h, kw0, kw1, g, sh uint, reuse_tomb bool, v V)
   gp.idx[sh >> 3] = idx as word
  idx
 
-/// Inserts or updates `k` with `v`, copying key bytes only on new insertion and dropping any replaced owner.
-OwnedStrMap<V>.set(k str, v V) uses alloc:
- if _groups.len == 0: _init_table(16)
- h = map.siphash13(_k0, _k1, k)
+OwnedStrMap<V>._probe(k str, h, kw0, kw1 uint, wlen word) (uint, uint, uint, bool):
  gmask = _groups.len - 1; g = h & gmask; tpat = (0x80 | (h >> 57)) * _SWAR_ONES
- wlen = _NO_INLINE as word; kw0 = 0; kw1 = 0
- if k.len <= _INLINE_MAX { p = _pack_short(k); kw0 = p.0; kw1 = p.1; wlen = k.len as word }
  ft = _UMAX; fsh = 0
  while true:
   gp = &_groups[g]; w = gp.ctrl; em = _swar_eq(w, tpat)
   while em != 0:
    idx = gp.idx[ctz(em) >> 3] as uint; e = &_ents[idx]
    if e.0.len == wlen:
-    if e.0.w0 == kw0 && e.0.w1 == kw1 { _replace(&e.1, v); return }
-   elif e.0.len == _LONG_LEN && _eq_long(_pool.as_str(), &e.0, k, h) { _replace(&e.1, v); return }
+    if e.0.w0 == kw0 && e.0.w1 == kw1: return (idx, 0, 0, true)
+   elif e.0.len == _LONG_LEN && _eq_long(_pool.as_str(), &e.0, k, h): return (idx, 0, 0, true)
    em &= em - 1
   emp = _swar_empty(w)
-  if emp != 0:
-   ig = if ft != _UMAX: ft else: g; ish = if ft != _UMAX: fsh else: ctz(emp) & 56
-   _ = _insert_new(k, h, kw0, kw1, ig, ish, ft != _UMAX, v); return
+  if emp != 0: return (_UMAX, if ft != _UMAX: ft else: g, if ft != _UMAX: fsh else: ctz(emp) & 56, ft != _UMAX)
   if ft == _UMAX { tm = (~w) & _SWAR_HIGH; if tm != 0 { ft = g; fsh = ctz(tm) & 56 } }
   g = (g + 1) & gmask
+ (_UMAX, 0, 0, false)
+
+/// Inserts or updates `k` with `v`, copying key bytes only on new insertion and dropping any replaced owner.
+OwnedStrMap<V>.set(k str, v V) uses alloc:
+ if _groups.len == 0: _init_table(16)
+ h = map.siphash13(_k0, _k1, k); wlen = _NO_INLINE as word; kw0 = 0; kw1 = 0
+ if k.len <= _INLINE_MAX { p = _pack_short(k); kw0 = p.0; kw1 = p.1; wlen = k.len as word }
+ idx, ig, ish, flag = _probe(k, h, kw0, kw1, wlen)
+ if idx != _UMAX { _replace(&_ents[idx].1, v); return }
+ _ = _insert_new(k, h, kw0, kw1, ig, ish, flag, v)
 
 /// Returns `*V` for `k`, inserting `def` (and copying `k`) only if `k` is absent. Drops unused `def` on hit.
 OwnedStrMap<V>.get_or_put(k str, def V) *V uses alloc:
  if _groups.len == 0: _init_table(16)
- h = map.siphash13(_k0, _k1, k)
- gmask = _groups.len - 1; g = h & gmask; tpat = (0x80 | (h >> 57)) * _SWAR_ONES
- wlen = _NO_INLINE as word; kw0 = 0; kw1 = 0
+ h = map.siphash13(_k0, _k1, k); wlen = _NO_INLINE as word; kw0 = 0; kw1 = 0
  if k.len <= _INLINE_MAX { p = _pack_short(k); kw0 = p.0; kw1 = p.1; wlen = k.len as word }
- ft = _UMAX; fsh = 0
- while true:
-  gp = &_groups[g]; w = gp.ctrl; em = _swar_eq(w, tpat)
-  while em != 0:
-   idx = gp.idx[ctz(em) >> 3] as uint; e = &_ents[idx]
-   if e.0.len == wlen:
-    if e.0.w0 == kw0 && e.0.w1 == kw1: return &e.1
-   elif e.0.len == _LONG_LEN && _eq_long(_pool.as_str(), &e.0, k, h): return &e.1
-   em &= em - 1
-  emp = _swar_empty(w)
-  if emp != 0:
-   ig = if ft != _UMAX: ft else: g; ish = if ft != _UMAX: fsh else: ctz(emp) & 56
-   idx = _insert_new(k, h, kw0, kw1, ig, ish, ft != _UMAX, def)
-   return &_ents[idx].1
-  if ft == _UMAX { tm = (~w) & _SWAR_HIGH; if tm != 0 { ft = g; fsh = ctz(tm) & 56 } }
-  g = (g + 1) & gmask
- assert(false); &_ents[0].1
+ idx, ig, ish, flag = _probe(k, h, kw0, kw1, wlen)
+ if idx != _UMAX: return &_ents[idx].1
+ ni = _insert_new(k, h, kw0, kw1, ig, ish, flag, def)
+ &_ents[ni].1
+
+/// Returns `*V` for `k`, inserting `mk()` (and copying `k`) only if `k` is absent.
+OwnedStrMap<V>.get_or_put_with(k str, mk Fn() V uses alloc) *V uses alloc:
+ if _groups.len == 0: _init_table(16)
+ h = map.siphash13(_k0, _k1, k); wlen = _NO_INLINE as word; kw0 = 0; kw1 = 0
+ if k.len <= _INLINE_MAX { p = _pack_short(k); kw0 = p.0; kw1 = p.1; wlen = k.len as word }
+ idx, ig, ish, flag = _probe(k, h, kw0, kw1, wlen)
+ if idx != _UMAX: return &_ents[idx].1
+ ni = _insert_new(k, h, kw0, kw1, ig, ish, flag, mk())
+ &_ents[ni].1
+
+/// Retains only entries where `keep(key, &val)` returns `true`, dropping removed values and rebuilding the table in place.
+OwnedStrMap<V>.retain(keep Fn(str, const *V) bool):
+ removed = false; i = 0
+ while i < _ents.len:
+  if keep(key_at(i), val_at(i)) { i++; continue }
+  km = _ents[i].0
+  _dead += if km.len == _LONG_LEN: km.w1 else: km.len as uint
+  _ = _ents.swap_remove(i); removed = true
+ if !removed: return
+ for g.._groups.len: _groups[g].ctrl = 0
+ if _ents.len == 0 { _pool.clear(); _dead = 0; _fill = 0; return }
+ gmask = _groups.len - 1
+ for j.._ents.len:
+  h = map.siphash13(_k0, _k1, key_at(j))
+  tag = 0x80 | (h >> 57); g = h & gmask
+  while true:
+   gp = &_groups[g]; w = gp.ctrl; em = _swar_empty(w)
+   if em != 0 { sh = ctz(em) & 56; gp.ctrl = w | (tag << sh); gp.idx[sh >> 3] = j as word; break }
+   g = (g + 1) & gmask
+ _fill = _ents.len
 
 /// Removes `k` using group-local empty clearing or tombstone marking, dropping its value. Removal can reorder dense indices.
 OwnedStrMap<V>.remove(k str) bool:
@@ -445,3 +464,25 @@ test "OwnedStrMap into_iter, into_entries, and clone":
  bm.set("x", str.buf_from("1")); bm.set("y", str.buf_from("2")); bm.set("z", str.buf_from("3"))
  for k, v in bm.into_iter() { _ = k; _ = v; break }
  assert(bm.is_empty())
+
+test "OwnedStrMap get_or_put_with and retain":
+ m = new<uint>(); calls = 0
+ p0 = m.get_or_put_with("a", || { calls++; 10 }); *p0 += 5
+ p1 = m.get_or_put_with("a", || { calls++; 99 }); *p1 += 1
+ p2 = m.get_or_put_with("very_long_key_for_lazy_put", || { calls++; 7 })
+ assert(calls == 2 && (m.get("a") ?? 0) == 16 && *p2 == 7 && m.len() == 2)
+ m.set("b", 2); m.set("c", 3); m.set("d", 4); m.set("", 8)
+ m.retain(|k, v| k == "" || (*v & 1) == 0)
+ assert(m.len() == 4 && (m.get("a") ?? 0) == 16 && (m.get("b") ?? 0) == 2 && (m.get("d") ?? 0) == 4 && (m.get("") ?? 0) == 8)
+ assert(!m.has("c") && !m.has("very_long_key_for_lazy_put"))
+ m.retain(|_, _| false); assert(m.is_empty() && m._pool.len == 0 && m._dead == 0 && m._fill == 0)
+ bm = new<str.Buf>(); made = 0
+ _ = bm.get_or_put_with("k1", || { made++; str.buf_from("one") })
+ bm.get_or_put_with("k1", || { made++; str.buf_from("never") }).push("!")
+ _ = bm.get_or_put_with("k2", || { made++; str.buf_from("two") })
+ _ = bm.get_or_put_with("k3_long_owned_key_value", || { made++; str.buf_from("three") })
+ assert(made == 3 && bm.len() == 3)
+ bm.retain(|k, v| k != "k2" && v.len >= 4)
+ assert(bm.len() == 2 && !bm.has("k2"))
+ if p = bm.get_ref("k1"): assert(p.as_str() == "one!") else: assert(false)
+ if p = bm.get_ref("k3_long_owned_key_value"): assert(p.as_str() == "three") else: assert(false)

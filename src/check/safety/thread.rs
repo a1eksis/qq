@@ -129,7 +129,7 @@ impl Checker<'_> {
         if !is_par_mod(mm, sig.module) { return; }
         let name = sig.name.split('$').next().unwrap_or(&sig.name);
         if !matches!(name, "go" | "go_void" | "spawn" | "pool_submit" | "pool_spawn"
-            | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot") { return; }
+            | "for_each" | "map" | "reduce" | "join" | "join2" | "shared" | "shared_lock" | "locked" | "oneshot" | "with_mut") { return; }
         let Some(subst) = self.fn_type_subst.get(&func) else { return };
         let mut tys: Vec<(&str, TyId)> = subst.iter().map(|(k, &v)| (k.as_str(), v)).collect();
         tys.sort_by_key(|(k, _)| *k);

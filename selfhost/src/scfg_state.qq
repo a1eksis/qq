@@ -6,7 +6,7 @@ import ast.*; import tys.*; import scfg_ir.*; import std/vec
 SC_DIAG_CLOSED=1; SC_DIAG_MOVED=2; SC_DIAG_VIEW_CLOSED=3; SC_DIAG_VIEW_MOVED=4
 SC_DIAG_VIEW_MUT=5; SC_DIAG_SELF_BORROW=6; SC_DIAG_SELF_ALIAS=7
 SC_DIAG_ESCAPE=8; SC_DIAG_DBL_CLOSE=9; SC_DIAG_CLOSE_MOVED=10
-SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12
+SC_DIAG_UNINIT_TAKE=11; SC_DIAG_NON_SEND=12; SC_DIAG_ALIAS_MUT=13
 
 struct ScfgDiag:
  kind byte
@@ -18,8 +18,9 @@ struct ScfgDiag:
 diag_code(kind byte) str:
  match kind:
   SC_DIAG_CLOSED,SC_DIAG_MOVED,SC_DIAG_DBL_CLOSE,SC_DIAG_CLOSE_MOVED,SC_DIAG_UNINIT_TAKE: "E123"
-  SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_ESCAPE: "E122"
-  SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
+  SC_DIAG_VIEW_CLOSED,SC_DIAG_VIEW_MOVED,SC_DIAG_VIEW_MUT,SC_DIAG_SELF_BORROW,SC_DIAG_SELF_ALIAS: "E130"
+  SC_DIAG_ESCAPE: "E122"
+  SC_DIAG_ALIAS_MUT: "E132"
   SC_DIAG_NON_SEND: "E134"
   _: "E122"
 
@@ -37,13 +38,14 @@ diag_msg(kind byte) str:
   SC_DIAG_CLOSE_MOVED: "close of moved owning value"
   SC_DIAG_UNINIT_TAKE: "take/drop of uninitialized mem.Uninit slot"
   SC_DIAG_NON_SEND: "non-Send value transferred across thread boundary"
+  SC_DIAG_ALIAS_MUT: "cannot borrow value as mutable while also borrowed in the same call"
   _: "safety CFG violation"
 
 /// Borrow/provenance dependency: `place` depends on `target` (at `gen`), created at `origin`.
 struct ScfgDep:
  place, target, gen uint
  origin ScfgSpan
- kind byte // 0 = shared borrow, 1 = mut/view borrow, 2 = with-alias
+ kind byte // 0 = shared borrow, 1 = mut/view borrow, 2 = with-alias, 3 = arena/pool view
 
 /// Per-place invalidation/move/close provenance span.
 struct ScfgEvent:
@@ -104,9 +106,21 @@ root_key(c const *Scfg, pid uint) uint:
  ((p.root_kind as uint) << 56) | (p.root & 0x00ffffff)
 
 key_root_kind(k uint) byte: ((k >> 56) & 0xff) as byte
+key_root_only(k uint) uint: k & 0xff00000000ffffff
+key_field_tag(k uint) uint: (k >> 24) & 0x0fffffff
 key_is_local_or_temp(k uint) bool:
  rk=key_root_kind(k)
  rk==SC_ROOT_LOCAL || rk==SC_ROOT_TEMP
+
+/// Two place keys overlap iff they share the same root and either is whole-root (`field == 0`),
+/// is deref-tagged (`(k >> 52) & 1 != 0`), or they name the exact same first-level field.
+keys_overlap(a, b uint) bool:
+ if a==NO || b==NO: return false
+ if a==b: return true
+ if key_root_only(a)!=key_root_only(b): return false
+ fa=key_field_tag(a); fb=key_field_tag(b)
+ if fa==0 || fb==0: return true
+ ((a >> 52) & 1)!=0 || ((b >> 52) & 1)!=0 || fa==fb
 
 _find_event(xs const *Vec<ScfgEvent>, key uint) uint:
  for i..xs.len:
@@ -178,12 +192,24 @@ ScfgState.clear_deps_of(place uint):
   else: i++
 
 /// Record invalidation span for `target` (preserving the first mutation site after a dep is anchored).
-ScfgState.invalidate_deps_on(target uint, sp ScfgSpan) uses alloc:
+/// Field-disjoint: mutating `s.b` only invalidates deps targeting `s` (whole) or `s.b`, never `s.a`!
+/// Arena/pool deps (`kind == 3`) survive normal allocation/mutation and only invalidate on close/reset/rewind.
+ScfgState.invalidate_deps_on(target uint, sp ScfgSpan, include_arena bool = false) uses alloc:
  if target==NO: return
  had=false
  for i..deps.len:
-  if deps[i].target==target { deps[i].gen=1; had=true }
- if had: record_inval(target, sp)
+  d=deps[i]
+  if !include_arena && d.kind==3: continue
+  if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
+ if had: record_inval(key_root_only(target), sp)
+
+/// Transfer heap-allocation field borrows (`x.a`) from `old_root` to `new_root` on struct move (`z = x`).
+ScfgState.reparent_field_deps(old_root, new_root uint) uses alloc:
+ if old_root==NO || new_root==NO || old_root==new_root: return
+ oro=key_root_only(old_root); nro=key_root_only(new_root)
+ for i..deps.len:
+  if key_root_only(deps[i].target)==oro && key_field_tag(deps[i].target)!=0:
+   deps[i].target=nro | (deps[i].target & 0x00ffffff00000000) | (deps[i].target & 0x00000000ff000000)
 
 ScfgState.add_dep(place, target, gen uint, origin ScfgSpan, kind byte) bool uses alloc:
  if place==NO || target==NO: return false

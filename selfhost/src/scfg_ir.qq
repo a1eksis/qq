@@ -1,5 +1,5 @@
 /// Flat safety CFG records shared by the Selfhost lowering and solver prototypes.
-import ast.*; import std/vec
+import ast.*; import tys.*; import view_coerce; import safety_flags; import std/vec
 
 SC_ASSIGN=1; SC_MOVE=2; SC_COPY=3; SC_BORROW=4; SC_SWAP=5; SC_CALL=6
 SC_CLOSE=7; SC_DROP=8; SC_UNINIT=9; SC_CHECK_SEND=10; SC_TRUST=11
@@ -64,6 +64,52 @@ Scfg.add_place(p ScfgPlace) uint uses alloc:
 Scfg.cover_expr(kind uint) uses alloc:
  while expr_seen.len<=kind: expr_seen.push(0)
  expr_seen[kind]=1
+
+pkg check_send_decl(sm *Sema, ty uint) bool uses alloc mem:
+ ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty]&safety_flags.SEND)!=0
+
+pkg param_index(sm *Sema,fid uint,ca CallArg,index uint) uint:
+ if fid>=sm.fns.len: return NO
+ f=sm.fns[fid]
+ if !ca.has_name: return if index<f.par_n: index else: NO
+ for i in 0..f.par_n { if sm.fparams[f.par_s+i].name==ca.name: return i }
+ NO
+
+pkg struct_field(sm *Sema,ty uint,lf LitField,index uint) uint:
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return NO
+ st=sm.structs[sm.tys[ty].a]
+ if lf.has_name:
+  for i in 0..st.f_n { if sm.sfields[st.f_s+i].name==lf.name: return sm.sfields[st.f_s+i].ty }
+ elif index<st.f_n: return sm.sfields[st.f_s+index].ty
+ NO
+
+pkg array_elem(sm *Sema,ty uint) uint:
+ if ty<sm.tys.len && sm.tys[ty].kind in K_ARRAY,K_SLICE: sm.tys[ty].a else: NO
+
+pkg callee_name(sm *Sema,eid uint) str:
+ if eid>=sm.ctx.exprs.len: return ""
+ e=sm.ctx.exprs[eid]; if e.kind==EK_FIELD || e.kind==EK_IDENT: e.s else: ""
+
+pkg view_target(sm *Sema,src,target uint) bool:
+ if src>=sm.einfo.len || target>=sm.tys.len: return false
+ if view_coerce.borrow_view(sm, src, target): return true
+ st=sm.einfo[src].ty
+ if st>=sm.tys.len: return false
+ from=sm.tys[st]; to=sm.tys[target]
+ if to.kind==K_OPT && to.a<sm.tys.len: to=sm.tys[to.a]
+ from.kind==K_ARRAY && (to.kind in K_STR,K_BYTES,K_SLICE) && sm.can_widen(st,target)
+
+pkg stmt_origin(sm *Sema, sid uint) uint:
+ st=sm.ctx.stmts[sid]; origin=NO
+ if st.kind in SK_EXPR,SK_GUARD,SK_WHILE,SK_MATCH,SK_WITH,SK_USE,SK_INCDEC,SK_FOR_RANGE,SK_FOR_ITER: origin=st.a
+ elif st.kind==SK_RETURN && st.a<sm.ctx.exprs.len: origin=st.a
+ elif st.kind==SK_IF: origin=sm.ctx.ifs[st.a].cond
+ elif st.kind==SK_DECL: origin=st.b
+ elif st.kind in SK_ASSIGN,SK_UNPACK: origin=st.c
+ if origin>=sm.ctx.exprs.len: NO else: origin
+
+pkg is_send_call_name(nm str) bool:
+ nm in "go","go_void","send","spawn","pool_spawn","pool_submit","for_each","map","reduce","join","join2","shared","shared_lock","locked","oneshot"
 
 Scfg.cover_stmt(kind uint) uses alloc:
  while stmt_seen.len<=kind: stmt_seen.push(0)

@@ -19,15 +19,15 @@ struct XGen:
  a Asm
  ro Buf
  ro_map map.StrMap
- glob_off, fn_pos, ca_off, vtbl_off Vec<uint>
- glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, sret_reg, self_reg, tcur, tmax, tpin, n_saved, n_xsaved, xsave_off, tco_pos, tco_acc_reg, inl_depth, hc_n uint
+ glob_off, fn_pos, fn_end, ca_off, vtbl_off Vec<uint>
+ glob_sz, init_pos, init_end, rt_used, cur_fn, sret_off, self_off, sret_reg, self_reg, tcur, tmax, tpin, n_saved, n_xsaved, xsave_off, tco_pos, tco_acc_reg, inl_depth, hc_n uint
  // Outer function assignments. gp_mask also reserves active loop bounds.
  gp_mask, xreg_mask uint
  saved_regs uint[8]
  hc_v uint[4]
  hc_r byte[4]
  xsaved_regs byte[10]
- has_trap, need_chkstk, release, unchecked, is_win, is_raw, frameless, is_lf, uses_r89 bool
+ has_trap, need_chkstk, release, unchecked, debug, is_win, is_raw, frameless, is_lf, uses_r89 bool
  err str
  loc_off, loc_ty, loc_reg, loc_wt, sc_s, sc_e, sc_cpts, sc_r89, sp_ptr, sp_len, ro_f_bits, ro_f_off Vec<uint>
  loc_nopin, sc_spb, loc_xreg, ro_f_nb Vec<byte>
@@ -44,12 +44,12 @@ reset_tmp(g *XGen, m uint) { g.tcur = if m < g.tpin: g.tpin else: m }
 set_err(g *XGen, msg str) { if g.err.len == 0: g.err = msg }
 _err_out(msg str) X64Out: X64Out{ok=false err=msg data=str.buf_new()}
 
-_init_gen(sm *Sema, release, is_win, is_raw, unchecked bool) XGen:
+_init_gen(sm *Sema, release, is_win, is_raw, unchecked bool, debug bool = false) XGen:
  g = XGen{
   sm=sm a=asm_new() ro=str.buf_with_cap(4096) ro_map=map.str_new()
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len)
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.new<uint>()
   ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len)
-  cur_fn=ast.NO tco_pos=ast.NO release=release unchecked=unchecked is_win=is_win is_raw=is_raw err=""
+  cur_fn=ast.NO tco_pos=ast.NO release=release unchecked=unchecked debug=debug is_win=is_win is_raw=is_raw err=""
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() loc_nopin=vec.new<byte>()
   sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_r89=vec.with_cap<uint>(16)
   sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_spb=vec.new<byte>()
@@ -87,7 +87,9 @@ _emit_reach_fns(g *XGen, entry uint, is_test bool):
  init_s = g.a.pos(); init_fxs = g.a.fixes.len
  x64_entry.emit_init(g, &r.glob_live)
  init_e = g.a.pos(); init_fxe = g.a.fixes.len
- g.init_pos = if !g.a.overflow: x64_icf.compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe) else: init_s
+ g.init_end = init_e
+ if g.debug { for fid..nf: g.fn_end.push(fn_end[fid]) }
+ g.init_pos = if !g.a.overflow && !g.debug: x64_icf.compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe) else: init_s
 
 _patch_all(g *XGen, rpos *Vec<uint>, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm, ws_vm uint) bool:
  for i..g.a.fixes.len:
@@ -103,11 +105,11 @@ _patch_all(g *XGen, rpos *Vec<uint>, chk_pos, code_vm, ro_vm, data_vm, iat_vm, b
    if !g.a.patch_vm(fx.off, code_vm, base + fx.a * 8): return false
  !g.a.overflow
 
-emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out uses alloc mem:
- g = _init_gen(sm, release, false, false, unchecked)
+emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool, debug bool = false) X64Out uses alloc mem:
+ g = _init_gen(sm, release, false, false, unchecked, debug)
  _emit_reach_fns(&g, entry, is_test)
  if g.err.len > 0 { em = g.err; drop_val(&g); return _err_out(em) }
- main_pos = x64_entry.emit_main(&g, entry, is_test)
+ main_pos = x64_entry.emit_main(&g, entry, is_test); main_end = g.a.pos()
  rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap, &g.ro)
  if rt.err.len > 0 { em = rt.err; drop_val(&rt); drop_val(&g); return _err_out(em) }
  x64_vec.emit_fast_rt(&g.a, g.rt_used, false, &rt.rt_pos)
@@ -116,7 +118,11 @@ emit_linux_ex(sm *Sema, entry uint, release, is_test, unchecked bool) X64Out use
  ok = _patch_all(&g, &rt.rt_pos, 0, lay.text_va, lay.ro_va, lay.bss_va, 0, 0, 0)
  dsz = rt.data_sz; drop_val(&rt)
  if !ok { drop_val(&g); return _err_out("x86_64-linux rel32 fixup overflow") }
- out = elf64.emit_elf64(elf64.EM_X86_64, elf64.BASE_VA, elf64.PAGE_X64, start_off, g.a.code.as_str(), g.ro.as_str(), "", dsz)
+ out = if debug:
+  use sp = pool.pool_new()
+  use syms = elf64.collect_fn_syms(sm, &sp, &g.fn_pos, &g.fn_end, 1, g.init_pos, g.init_end, main_pos, main_end, start_off, g.a.pos())
+  elf64.emit_elf64(elf64.EM_X86_64, elf64.BASE_VA, elf64.PAGE_X64, start_off, g.a.code.as_str(), g.ro.as_str(), "", dsz, &syms)
+ else: elf64.emit_elf64(elf64.EM_X86_64, elf64.BASE_VA, elf64.PAGE_X64, start_off, g.a.code.as_str(), g.ro.as_str(), "", dsz)
  drop_val(&g)
  X64Out{ok=true err="" data=out}
 

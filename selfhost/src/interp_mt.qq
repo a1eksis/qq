@@ -20,9 +20,10 @@ struct ThCtx:
  stack_base, stack_lim, stack_top uint
  sp, fp, cur_lim, cur_top, call_depth uint
  flow, code, err_tag, ret_val uint
- cur_fn, lay_s, self_slot, ret_skip_lid uint
+ cur_fn, cur_line, lay_s, self_slot, ret_skip_lid uint
  astack Vec<uint>
  clean Vec<Cleanup>
+ frames Vec<Frame>
  state byte
  wait_obj, wait_seq uint
  vc Vc
@@ -55,23 +56,27 @@ _mt_ensure(vm *Vm) *MtState uses alloc mem sync:
 _save_ctx(vm *Vm, th *ThCtx) uses mem:
  th.sp = vm.sp; th.fp = vm.fp; th.cur_lim = vm.stack_lim; th.cur_top = vm.stack_top
  th.call_depth = vm.call_depth; th.flow = vm.flow; th.code = vm.code; th.err_tag = vm.err_tag; th.ret_val = vm.ret_val
- th.cur_fn = vm.cur_fn; th.lay_s = vm.lay_s; th.self_slot = vm.self_slot; th.ret_skip_lid = vm.ret_skip_lid
+ th.cur_fn = vm.cur_fn; th.cur_line = vm.cur_line; th.lay_s = vm.lay_s; th.self_slot = vm.self_slot; th.ret_skip_lid = vm.ret_skip_lid
  trust:
   memcpy((&th.astack) as *byte, (&vm.astack) as const *byte, Vec<uint>.size)
   memzero((&vm.astack) as *byte, Vec<uint>.size)
   memcpy((&th.clean) as *byte, (&vm.clean) as const *byte, Vec<Cleanup>.size)
   memzero((&vm.clean) as *byte, Vec<Cleanup>.size)
+  memcpy((&th.frames) as *byte, (&vm.frames) as const *byte, Vec<Frame>.size)
+  memzero((&vm.frames) as *byte, Vec<Frame>.size)
 
 _load_ctx(vm *Vm, th *ThCtx) uses mem:
  vm.tid = th.tid
  vm.sp = th.sp; vm.fp = th.fp; vm.stack_lim = th.cur_lim; vm.stack_top = th.cur_top
  vm.call_depth = th.call_depth; vm.flow = th.flow; vm.code = th.code; vm.err_tag = th.err_tag; vm.ret_val = th.ret_val
- vm.cur_fn = th.cur_fn; vm.lay_s = th.lay_s; vm.self_slot = th.self_slot; vm.ret_skip_lid = th.ret_skip_lid
+ vm.cur_fn = th.cur_fn; vm.cur_line = th.cur_line; vm.lay_s = th.lay_s; vm.self_slot = th.self_slot; vm.ret_skip_lid = th.ret_skip_lid
  trust:
   memcpy((&vm.astack) as *byte, (&th.astack) as const *byte, Vec<uint>.size)
   memzero((&th.astack) as *byte, Vec<uint>.size)
   memcpy((&vm.clean) as *byte, (&th.clean) as const *byte, Vec<Cleanup>.size)
   memzero((&th.clean) as *byte, Vec<Cleanup>.size)
+  memcpy((&vm.frames) as *byte, (&th.frames) as const *byte, Vec<Frame>.size)
+  memzero((&th.frames) as *byte, Vec<Frame>.size)
 
 _record_abort(mt *MtState, flow, code uint):
  if !mt.aborted { mt.aborted = true; mt.abort_flow = flow; mt.abort_code = code }
@@ -276,8 +281,8 @@ _bi_spawn(vm *Vm, fn_val, arg uint) uint uses alloc mem io sync net:
  mt.threads[cid].vm = vm; mt.threads[cid].tid = cid; mt.threads[cid].fn_id = fid; mt.threads[cid].arg = arg
  mt.threads[cid].sp = st0; mt.threads[cid].fp = st0; mt.threads[cid].cur_lim = sl0; mt.threads[cid].cur_top = st0
  mt.threads[cid].call_depth = 0; mt.threads[cid].flow = FL_NONE; mt.threads[cid].code = 0; mt.threads[cid].err_tag = 0; mt.threads[cid].ret_val = 0
- mt.threads[cid].cur_fn = NO; mt.threads[cid].lay_s = 0; mt.threads[cid].self_slot = 0; mt.threads[cid].ret_skip_lid = NO
- mt.threads[cid].astack.len = 0; mt.threads[cid].clean.len = 0; mt.threads[cid].wait_obj = 0; mt.threads[cid].wait_seq = 0
+ mt.threads[cid].cur_fn = NO; mt.threads[cid].cur_line = 0; mt.threads[cid].lay_s = 0; mt.threads[cid].self_slot = 0; mt.threads[cid].ret_skip_lid = NO
+ mt.threads[cid].astack.len = 0; mt.threads[cid].clean.len = 0; mt.threads[cid].frames.len = 0; mt.threads[cid].wait_obj = 0; mt.threads[cid].wait_seq = 0
  pid = vm.tid; pvc = mt.threads[pid].vc
  vc_copy(&mt.threads[cid].vc, &pvc)
  mt.threads[pid].vc.c[pid]++
@@ -457,7 +462,7 @@ mt_finish(vm *Vm) uses alloc mem sync:
 
 _close_th(raw uint, is_worker bool) uses alloc mem sync:
  th = trust { raw as *ThCtx }
- if is_worker { th.astack.close(); th.clean.close() }
+ if is_worker { th.astack.close(); th.clean.close(); th.frames.close() }
  if th.cv_turn != 0 { cond_free(th.cv_turn); th.cv_turn = 0 }
 
 mt_free(vm *Vm) uses alloc mem sync:

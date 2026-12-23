@@ -18,11 +18,16 @@ _PF_X = 1
 _PF_W = 2
 _PF_R = 4
 _SHT_PROGBITS = 1
+_SHT_SYMTAB = 2
 _SHT_STRTAB = 3
 _SHT_NOBITS = 8
 _SHF_WRITE = 1
 _SHF_ALLOC = 2
 _SHF_EXEC = 4
+_SYM_SZ = 24
+_STB_GLOBAL_FUNC = 0x12
+
+struct Sym: name str, off, size uint
 
 struct Layout:
  text_off, text_va, ro_off, ro_va, data_off, data_va, bss_va uint
@@ -51,29 +56,70 @@ _put_phdr(b *Buf, kind, flags, off, va, fsz, msz, al uint):
  put32(b, kind); put32(b, flags); put64(b, off); put64(b, va)
  put64(b, va); put64(b, fsz); put64(b, msz); put64(b, al)
 
-_put_shdr(b *Buf, name, kind, flags, addr, off, sz, al uint):
+_put_shdr_ex(b *Buf, name, kind, flags, addr, off, sz, link, info, al, entsz uint):
  put32(b, name); put32(b, kind); put64(b, flags); put64(b, addr)
- put64(b, off); put64(b, sz); put32(b, 0); put32(b, 0); put64(b, al); put64(b, 0)
+ put64(b, off); put64(b, sz); put32(b, link); put32(b, info); put64(b, al); put64(b, entsz)
 
-_build_shstrtab() Buf:
- s = str.buf_with_cap(40)
+_put_shdr(b *Buf, name, kind, flags, addr, off, sz, al uint):
+ _put_shdr_ex(b, name, kind, flags, addr, off, sz, 0, 0, al, 0)
+
+_put_sym(b *Buf, name_off, info, shndx, val, sz uint):
+ put32(b, name_off); b.push_byte(info as byte); b.push_byte(0); put16(b, shndx)
+ put64(b, val); put64(b, sz)
+
+_build_shstrtab(with_syms bool) Buf:
+ s = str.buf_with_cap(if with_syms: 56 else: 40)
  s.push_byte(0)
  s.push(".text"); s.push_byte(0)
  s.push(".rodata"); s.push_byte(0)
  s.push(".data"); s.push_byte(0)
  s.push(".bss"); s.push_byte(0)
  s.push(".shstrtab"); s.push_byte(0)
+ if with_syms { s.push(".symtab"); s.push_byte(0); s.push(".strtab"); s.push_byte(0) }
  s
 
-emit_elf64(machine, base_va, page_sz, entry_off uint, text, ro, data str, bss_sz uint) Buf uses alloc mem:
+/// Collects deterministic function symbols for ELF64 `.symtab` / `.strtab` emission.
+collect_fn_syms(sm const *tys.Sema, sp *pool.Pool, fn_pos, fn_end const *Vec<uint>, scale, init_pos, init_end, main_pos, main_end, start_pos, text_len uint) Vec<Sym> uses alloc:
+ out = vec.with_cap<Sym>(sm.fns.len + 4)
+ use tmp = str.buf_with_cap(64)
+ for fid..sm.fns.len:
+  if fid >= fn_pos.len || fid >= fn_end.len || fn_end[fid] <= fn_pos[fid]: continue
+  f = &sm.fns[fid]
+  tmp.clear()
+  if f.is_test { tmp.push("test."); tmp.push(f.name) }
+  else:
+   if f.module > 0 && f.module < sm.ctx.mods.len { tmp.push(sm.ctx.mods[f.module].name); tmp.push_byte('.') }
+   if f.recv != ast.NO { tmp.push(sm.recv_name(f.recv)); tmp.push_byte('.') }
+   tmp.push(f.name)
+   if f.is_mono && f.recv == ast.NO { tmp.push_byte('$'); tmp.push_u64(fid) }
+  out.push(Sym{name=sp.dup(tmp.as_str()) off=fn_pos[fid] * scale size=(fn_end[fid] - fn_pos[fid]) * scale})
+ if init_end > init_pos: out.push(Sym{name="__qq_init" off=init_pos * scale size=(init_end - init_pos) * scale})
+ if main_end > main_pos: out.push(Sym{name="__qq_entry" off=main_pos * scale size=(main_end - main_pos) * scale})
+ if text_len > start_pos * scale: out.push(Sym{name="_start" off=start_pos * scale size=text_len - start_pos * scale})
+ out
+
+emit_elf64(machine, base_va, page_sz, entry_off uint, text, ro, data str, bss_sz uint, syms ?const *Vec<Sym> = none) Buf uses alloc mem:
  pg = if page_sz < 1: PAGE_X64 else: page_sz
  l = compute_layout(base_va, pg, text.len, ro.len, data.len)
  rx_end = l.ro_off + ro.len
  data_end = if data.len > 0: l.data_off + data.len else: rx_end
- shstr = _build_shstrtab()
- str_off = align_up(data_end, 8)
+ has_syms = if sv = syms: sv.len > 0 else: false
+ use symtab = str.buf_with_cap(if has_syms: 256 else: 0)
+ use strtab = str.buf_with_cap(if has_syms: 256 else: 0)
+ if sv = syms:
+  if sv.len > 0:
+   strtab.push_byte(0)
+   _put_sym(&symtab, 0, 0, 0, 0, 0)
+   for i..sv.len:
+    s = sv[i]; noff = strtab.len
+    strtab.push(s.name); strtab.push_byte(0)
+    _put_sym(&symtab, noff, _STB_GLOBAL_FUNC, 1, l.text_va + s.off, s.size)
+ shstr = _build_shstrtab(has_syms)
+ sym_off = align_up(data_end, 8)
+ symstr_off = if has_syms: align_up(sym_off + symtab.len, 8) else: data_end
+ str_off = if has_syms: align_up(symstr_off + strtab.len, 8) else: align_up(data_end, 8)
  shoff = align_up(str_off + shstr.len, 8)
- shnum = 6
+ shnum = if has_syms: 8 else: 6
  bss_end = (l.bss_va - l.data_va) + bss_sz
  rw_msz = align_up(if bss_end < 16: 16 else: bss_end, pg)
 
@@ -105,11 +151,14 @@ emit_elf64(machine, base_va, page_sz, entry_off uint, text, ro, data str, bss_sz
  if data.len > 0:
   _pad_off(&b, l.data_off)
   b.push(data)
+ if has_syms:
+  _pad_off(&b, sym_off); b.push(symtab.as_str())
+  _pad_off(&b, symstr_off); b.push(strtab.as_str())
  _pad_off(&b, str_off)
  b.push(shstr.as_str())
  _pad_off(&b, shoff)
 
- // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss, 5=.shstrtab
+ // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss, 5=.shstrtab[, 6=.symtab, 7=.strtab]
  d_shoff = if data.len > 0: l.data_off else: rx_end
  _put_shdr(&b, 0, 0, 0, 0, 0, 0, 0)
  _put_shdr(&b, 1, _SHT_PROGBITS, _SHF_ALLOC | _SHF_EXEC, l.text_va, l.text_off, text.len, 16)
@@ -117,5 +166,8 @@ emit_elf64(machine, base_va, page_sz, entry_off uint, text, ro, data str, bss_sz
  _put_shdr(&b, 15, _SHT_PROGBITS, _SHF_ALLOC | _SHF_WRITE, l.data_va, d_shoff, data.len, 16)
  _put_shdr(&b, 21, _SHT_NOBITS, _SHF_ALLOC | _SHF_WRITE, l.bss_va, data_end, bss_sz, 16)
  _put_shdr(&b, 26, _SHT_STRTAB, 0, 0, str_off, shstr.len, 1)
+ if has_syms:
+  _put_shdr_ex(&b, 36, _SHT_SYMTAB, 0, 0, sym_off, symtab.len, 7, 1, 8, _SYM_SZ)
+  _put_shdr_ex(&b, 44, _SHT_STRTAB, 0, 0, symstr_off, strtab.len, 0, 0, 1, 0)
  shstr.close()
  b

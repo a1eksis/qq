@@ -8,7 +8,7 @@ struct CGen:
  tmp, cur_fn, bi, bi_hi uint
  jumps cloop.Targets
  frame cframe.Storage
- release, unchecked, trace, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
+ release, unchecked, trace, debug, need_div, need_idx, need_slice, need_trap, need_stdio, need_cstr bool
  clean Vec<Cleanup>
  ctys Vec<str>
  callbacks Vec<uint>
@@ -141,14 +141,14 @@ _scan_used(g *CGen, is_test bool):
  g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt || g.trace
  g.need_stdio = nt || hf || g.trace || has(g, BI_PUTS) || has(g, BI_EPUTS)
 
-emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trace bool = false) str uses alloc mem:
+emit_c_ex(sm *Sema, entry uint, release bool, is_test bool, unchecked bool, trace bool = false, debug bool = false) str uses alloc mem:
  cap = sm.ctx.stmts.len * 104
  if cap < 8192: cap = 8192
  ctys = vec.with_cap<str>(sm.tys.len)
  for _i..sm.tys.len: ctys.push("")
  callbacks = vec.new<uint>()
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none)
- g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+ g = CGen{sm=sm out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO release=release unchecked=unchecked trace=trace debug=debug clean=vec.new<Cleanup>() ctys=ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new() const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  _scan_used(&g, is_test)
  if !g.unchecked && (g.need_idx || g.need_slice || verify_contract.has_any_con(sm, &r.fn_live)): verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, false, false, &g.elid, &g.con)
  elif !g.unchecked && g.need_div: verify.compute_elidable_ex(sm.ctx, sm, &r.fn_live, true, false, &g.elid, &g.con)
@@ -403,9 +403,15 @@ _emit_iimpls(g *CGen, r *reach.Reach):
   for j..ii.fids_n { if !r.fn_live[sm.tids[ii.fids_s + j]] { all = false; break } }
   if all: cbi.emit_itable(g, i, ii)
 
+emit_line_dir(g *CGen, file, line uint) uses alloc mem:
+ if !g.debug || line == 0 || file >= g.sm.ctx.files.len: return
+ if g.out.len > 0 && g.out[g.out.len - 1] != '\n': wb(g, '\n')
+ w(g, "#line "); wu(g, line); wb(g, ' '); w_cstr(g, g.sm.ctx.files[file].path); wb(g, '\n')
+
 _emit_fn_defs(g *CGen, r *reach.Reach):
  for i..g.sm.fns.len:
   if !r.fn_live[i]: continue
+  if g.debug { f = g.sm.fns[i]; emit_line_dir(g, f.file, f.line) }
   _emit_fn_sig(g, i); w(g, " {\n"); btop = g.out.len; g.clos_lids.len = 0
   cbody.emit_fn_body(g, i); cframe.splice(g, btop); w(g, "}\n")
 

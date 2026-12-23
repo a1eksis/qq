@@ -273,7 +273,7 @@ _move_link(src, dst str) bool uses io alloc:
  true
 
 /// Compiles and links C11 source into a native executable or C-ABI library.
-compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, link_libs const []str, trace bool = false) bool uses io alloc mem sync state:
+compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, link_libs const []str, trace bool = false, debug bool = false) bool uses io alloc mem sync state:
  if !cli_aux.valid_output(out, fs.path_kind(out)): return false
  is_sh = tgt in "dylib","so"
  is_st = tgt == "staticlib"
@@ -292,7 +292,7 @@ compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, li
  hdr = if c_src.len > 1024: c_src[..1024] else: c_src
  need_pth = !is_win && str.contains(hdr, "#include <pthread.h>")
  rc int = 0
- split_res = if tgt == "native" && !trace: compile_split(sp, c_src, stage_dir, link_out, cc, oflag, is_mac, is_win, need_pth, link_dirs, link_libs) else: 0
+ split_res = if tgt == "native" && !trace && !debug: compile_split(sp, c_src, stage_dir, link_out, cc, oflag, is_mac, is_win, need_pth, link_dirs, link_libs) else: 0
  if split_res != 0: rc = if split_res > 0: 0 else: 1
  else:
   fs.write_atomic(tmp_c, c_src) !_:
@@ -302,6 +302,7 @@ compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, li
   use av = vec.with_cap<str>(28 + link_dirs.len + link_libs.len)
   av.push(cc)
   av.push("-std=c11"); av.push(oflag); av.push("-fno-strict-aliasing"); av.push("-ffp-contract=off")
+  if debug { av.push("-g"); if !is_dll || is_win { av.push("-fdebug-compilation-dir=.") }; av.push(join3(sp, "-ffile-prefix-map=", stage_dir, "=.")); av.push(join3(sp, "-fdebug-prefix-map=", stage_dir, "=.")) }
   if is_sh { av.push("-fPIC"); av.push("-fvisibility=hidden"); av.push("-shared") }
   elif is_st:
    av.push("-DQQ_STATIC"); av.push("-c")

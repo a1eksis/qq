@@ -2,11 +2,12 @@
 
 import ast.*; import interp_expr.*; import interp_rt.*
 struct RunRes:
- ok, unsupported, used_mt bool
+ ok, unsupported, used_mt, bt_trunc bool
  code, err_tag, val, fail_seed, fail_fn, fail_line uint
+ bt Vec<Frame>
  stdout, stderr Buf
 
-RunRes.close() uses alloc { stdout.close(); stderr.close() }
+RunRes.close() uses alloc { bt.close(); stdout.close(); stderr.close() }
 
 _annotate_fail(r *RunRes, seed, total uint) uses alloc:
  if total <= 1: return
@@ -50,7 +51,7 @@ run_traced(sm *tys.Sema, entry uint, argv const []str, release, redirect, strict
 
 _run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
-  return RunRes{code=TRAP_MEM stdout=str.buf_new() stderr=str.buf_new()}
+  return RunRes{code=TRAP_MEM bt=vec.new<Frame>() stdout=str.buf_new() stderr=str.buf_new()}
  vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr
  if vm.flow == FL_NONE && interp_borrows.resolve_strict(strict_borrows): interp_borrows.borrows_init(&vm)
  if vm.flow == FL_NONE: interp_layout.init_globals(&vm)
@@ -63,12 +64,11 @@ _run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sche
  elif vm.flow == FL_EXIT { ok = true; val = vm.code; code = vm.code & 0xff; ffn = vm.tr_trap_fn; fln = vm.tr_trap_line }
  elif vm.flow == FL_FAIL { code = 1; etag = vm.err_tag; ffn = vm.tr_trap_fn; fln = vm.tr_trap_line }
  elif vm.flow == FL_TRAP { if vm.trace != 0: diff_trace.vm_trap_ev(&vm, vm.tr_trap_fn, vm.tr_trap_line, vm.code); code = vm.code; unsup = vm.code == TRAP_UNSUP; ffn = vm.tr_trap_fn; fln = vm.tr_trap_line }
- so = str.buf_new(); se = str.buf_new()
- trust:
-  memcpy((&so) as *byte, (&vm.stdout) as const *byte, Buf.size); memzero((&vm.stdout) as *byte, Buf.size)
-  memcpy((&se) as *byte, (&vm.stderr) as const *byte, Buf.size); memzero((&vm.stderr) as *byte, Buf.size)
+ so = str.buf_new(); se = str.buf_new(); bt = vec.with_cap<Frame>(vm.trap_bt_n); btr = vm.trap_bt_trunc
+ for bi..vm.trap_bt_n { bt.push(vm.trap_bt[bi]) }
+ trust { memcpy((&so) as *byte, (&vm.stdout) as const *byte, Buf.size); memzero((&vm.stdout) as *byte, Buf.size); memcpy((&se) as *byte, (&vm.stderr) as const *byte, Buf.size); memzero((&vm.stderr) as *byte, Buf.size) }
  vm.close()
- RunRes{=ok unsupported=unsup used_mt=umt =code err_tag=etag =val fail_seed=sched_seed fail_fn=ffn fail_line=fln stdout=so stderr=se}
+ RunRes{=ok unsupported=unsup used_mt=umt bt_trunc=btr =code err_tag=etag =val fail_seed=sched_seed fail_fn=ffn fail_line=fln =bt stdout=so stderr=se}
 
 _ret_slot_addr(vm *Vm, f tys.FnInfo) uint:
  if f.ret_lid != NO: return loc_addr(vm, f.ret_lid)
@@ -81,10 +81,11 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
  if vm.fn_lay_s[fid] == NO: interp_layout.build_fn_lay(vm, fid)
  if vm.flow != FL_NONE { vm.call_depth--; return }
  f = vm.sm.fns[fid]; fsz = vm.fn_lay_sz[fid]
- osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; oline = vm.cur_line; ocb = vm.clean.len; osk = vm.ret_skip_lid
+ osp = vm.sp; ofp = vm.fp; ols = vm.lay_s; oself = vm.self_slot; ofn = vm.cur_fn; oline = vm.cur_line; ocb = vm.clean.len; osk = vm.ret_skip_lid; ofr = vm.frames.len
  nfp = if fsz > 0: sp_alloc(vm, fsz, 16) else: vm.sp
  if vm.flow != FL_NONE { vm.call_depth--; return }
  if fsz > 0: mem_zero(vm, nfp, fsz)
+ if ofn != NO: vm.frames.push(Frame{fid=ofn line=oline})
  vm.fp = nfp; vm.lay_s = vm.fn_lay_s[fid]; vm.cur_fn = fid; vm.cur_line = f.line; vm.ret_skip_lid = NO
  if vm.trace != 0: diff_trace.vm_enter(vm, fid, f.line)
  vm.self_slot = if f.recv != NO: nfp else: 0
@@ -140,7 +141,7 @@ call_fn(vm *Vm, fid, self_v, arg_s, arg_n, sret uint, self_prov uint = 0) uses a
   elif vm.flow == FL_NONE { if vm.trace != 0: diff_trace.vm_ret_zero(vm, fid, rline); vm.ret_val = 0; vm.ret_prov = 0 }
  if vm.flow == FL_NONE: interp_mem.uninit_call_post(vm, fid, self_v)
  if vm.borrows != 0: interp_borrows.exit_fn(vm, op, osa)
- vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.cur_line = oline; vm.ret_skip_lid = osk; vm.call_depth--
+ vm.frames.len = ofr; vm.clean.len = ocb; vm.sp = osp; vm.fp = ofp; vm.lay_s = ols; vm.self_slot = oself; vm.cur_fn = ofn; vm.cur_line = oline; vm.ret_skip_lid = osk; vm.call_depth--
  if nfp < osp: interp_mem.poison_stack(vm, nfp, osp)
 
 push_pending(vm *Vm, eid, r uint) uses alloc mem io sync net:

@@ -1,18 +1,9 @@
 /// Pure-`.qq` reference interpreter runtime: flat sandboxed memory, allocator, fds, and builtins.
 
 import ast.*; import tys.*
-MEM_BASE = 0x10000000
-MEM_SIZE = 16777216
-STACK_LIM = 0x10001000
-STACK_TOP = 0x10200000
-GLOB_BASE = 0x10200000
-MEM_END = 0x11000000
-STEP_LIMIT = 50000000
-MAX_DEPTH = 2048
-MAX_OUT = 4194304
-MAX_FDS = 64
-MAX_SLEEP_NS = 10000000000
-RO_PAD = 524288
+MEM_BASE = 0x10000000; MEM_SIZE = 16777216; STACK_LIM = 0x10001000; STACK_TOP = 0x10200000
+GLOB_BASE = 0x10200000; MEM_END = 0x11000000; STEP_LIMIT = 50000000; MAX_DEPTH = 2048
+MAX_OUT = 4194304; MAX_FDS = 64; MAX_SLEEP_NS = 10000000000; RO_PAD = 524288; BT_MAX = 64
 
 // Flow control tags
 FL_NONE = 0; FL_RET = 1; FL_FAIL = 2; FL_BREAK = 3; FL_CONT = 4; FL_TRAP = 5; FL_EXIT = 6
@@ -25,6 +16,7 @@ TRAP_DIV0 = 0x10; TRAP_UNHANDLED = 0x11; TRAP_OOM = 0x12; TRAP_UNSUP = 0x1f
 TRAP_MEM = 0x20; TRAP_STACK = 0x21; TRAP_LIMIT = 0x22; TRAP_CALL = 0x23; TRAP_DENIED = 0x24; TRAP_RACE = 0x25; TRAP_DEADLOCK = 0x26; TRAP_ALIAS = 0x27; TRAP_UNINIT = 0x28
 
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, off, cfid, lid, flag_lid uint
+struct Frame: fid, line uint
 struct Chunk: off, len, cap uint, live bool
 
 struct Vm:
@@ -32,7 +24,7 @@ struct Vm:
  mem Vec<byte>
  sp, fp, stack_lim, stack_top, hp, heap_start, ro_start, ro_hp, ro_end, call_depth, last_ci, quar_head uint
  tid, sched_seed, mt, borrows, trace, cur_line, tr_trap_fn, tr_trap_line, last_prov, ret_prov uint
- allow_os,redirect,release,used_mt bool
+ allow_os,redirect,release,used_mt,trap_bt_trunc bool
  steps, max_steps uint
  flow, code, err_tag, ret_val uint
  cur_fn, lay_s, self_slot, ret_skip_lid uint
@@ -46,11 +38,21 @@ struct Vm:
  fn_lay_s, fn_lay_sz, lay_offs, expr_off, astack Vec<uint>
  addr_taken Vec<byte>
  clean Vec<Cleanup>
+ frames Vec<Frame>
+ trap_bt Frame[64]
+ trap_bt_n uint
  stdout, stderr Buf
 
 is_scalar(sm *Sema, ty uint) bool: ty <= T_F64 || bk_util.is_scalar(sm, ty)
 has_sret(sm *Sema, ty uint) bool: bk_util.has_sret(sm, ty)
-trap(vm *Vm, c uint) { if vm.flow == FL_NONE { vm.tr_trap_fn = vm.cur_fn; vm.tr_trap_line = vm.cur_line; vm.flow = FL_TRAP; vm.code = c } }
+trap(vm *Vm, c uint):
+ if vm.flow == FL_NONE:
+  vm.tr_trap_fn = vm.cur_fn; vm.tr_trap_line = vm.cur_line; vm.flow = FL_TRAP; vm.code = c
+  if vm.trap_bt_n == 0 && vm.cur_fn != NO:
+   vm.trap_bt[0] = Frame{fid=vm.cur_fn line=vm.cur_line}; k = 1; i = vm.frames.len
+   while i > 0 && k < BT_MAX { i--; vm.trap_bt[k] = vm.frames[i]; k++ }
+   vm.trap_bt_n = k
+   vm.trap_bt_trunc = vm.frames.len + 1 > BT_MAX
 step_n(vm *Vm, n uint) { if n > vm.max_steps || vm.steps > vm.max_steps - n { vm.steps = vm.max_steps; trap(vm, TRAP_LIMIT) } else { vm.steps += n } }
 step(vm *Vm) { step_n(vm, 1) }
 loc_addr(vm *Vm, lid uint) uint: vm.fp + vm.lay_offs[vm.lay_s + lid]
@@ -191,7 +193,7 @@ vm_new(sm *Sema, argv const []str, allow_os bool) Vm uses alloc mem:
   chunks=vec.new<Chunk>() heap_live=vec.new<byte>() init_bm=vec.new<byte>() sock_nb=vec.new<byte>() syncs=vec.new<interp_dpor.SyncObj>()
   ro_map=map.str_new() fds=vec.new<int>() socks=vec.new<int>()
   fn_lay_s=vec.filled<uint>(sm.fns.len, NO) fn_lay_sz=vec.zeros<uint>(sm.fns.len)
-  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>()
+  lay_offs=vec.new<uint>() expr_off=vec.new<uint>() astack=vec.new<uint>() addr_taken=vec.zeros<byte>(sm.fns.len) clean=vec.new<Cleanup>() frames=vec.with_cap<Frame>(16)
   stdout=str.buf_new() stderr=str.buf_new()
  }
  for ei..sm.einfo.len { if (sm.einfo[ei].rk == RK_FNVAL || sm.einfo[ei].rk == RK_CLOSURE) && sm.einfo[ei].r1 < vm.addr_taken.len { vm.addr_taken[sm.einfo[ei].r1] = 1 } }
@@ -236,7 +238,7 @@ Vm.close() uses alloc io mem sync:
  interp_net.close_all_socks(self); mem.close()
  glob_off.close(); ca_off.close(); argv_p.close(); argv_n.close(); quar.close(); ro_map.close(); fds.close(); socks.close()
  fn_lay_s.close(); fn_lay_sz.close(); lay_offs.close(); expr_off.close()
- astack.close(); addr_taken.close(); clean.close(); chunks.close(); heap_live.close(); init_bm.close(); slot_free.close(); init_work.close(); sock_nb.close(); syncs.close()
+ astack.close(); addr_taken.close(); clean.close(); frames.close(); chunks.close(); heap_live.close(); init_bm.close(); slot_free.close(); init_work.close(); sock_nb.close(); syncs.close()
  stdout.close(); stderr.close()
 
 /// Formats IEEE-754 f64 bits matching C `printf("%.15g", v)`.

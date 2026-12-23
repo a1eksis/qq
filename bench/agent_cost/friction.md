@@ -22,7 +22,9 @@ The extra Rust source after verification costs 229 tokens in each tokenizer and 
 
 The [record](pilots/20261222_jsonl_blind_fresh.jsonl) identifies four language-specific runs on one JSON Lines task. Each saved prompt instructed its recipient not to inspect checkout implementations or earlier pilot records. The prompts and source submissions are preserved. Platform session identifiers and complete tool transcripts are absent, so the record cannot independently establish that the contexts were blind to one another.
 
-The recorded pilot environment used qq 0.8.11 at 35c7c98, Rust and Cargo 1.100.1, Go 1.22.2 and Python 3.12.3. qq used `--release -O3`, Rust used `--release --offline`, Go used `go build` and Python used `python3 -B`. The first qq source failed with E112 and E116. Its one repair passed all six cases. The other three first submissions passed all six cases. The preserved source record was replayed again after rebase to d12f12a, where all four submissions passed the same six cases. Run `replay_record.py --fresh` to verify these submissions and the qq repair.
+The recorded pilot environment used qq 0.8.11 at 35c7c98, Rust and Cargo 1.100.1, Go 1.22.2 and Python 3.12.3. qq used `--release -O3`, Rust used `--release --offline`, Go used `go build` and Python used `python3 -B`. The first qq source failed with E112 and E116. Its one repair passed all six cases. The other three first submissions passed all six cases. Run `python3 bench/agent_cost/jsonl/replay_record.py --fresh` to check the four submissions and the qq repair.
+
+With qq 0.8.13, the same first attempt gets one error, E116. It explains why `else` can’t handle a failed `fs.read_buf` call. The repair still passes all six cases. The input column still counts the feedback saved with the 0.8.11 run.
 
 | Language | Source attempts through first pass | Verified cases | Source tokens (o200k / cl100k) | Recorded-input and source tokens (o200k / cl100k) |
 | --- | ---: | ---: | ---: | ---: |

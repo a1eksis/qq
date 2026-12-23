@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -241,6 +242,22 @@ def load_fresh_record(path: Path) -> dict[str, dict]:
     return rows
 
 
+def matches_first_error(feedback: str, detail: str) -> bool:
+    # The original pair became a single diagnostic at the same binding.
+    pattern = r":(\d+:\d+): error\[(E\d+)\]: ([^\r\n]+)"
+    recorded = re.findall(pattern, feedback)
+    current = re.findall(pattern, detail)
+    if [code for _, code, _ in recorded] != ["E112", "E116"]:
+        return False
+    if current == recorded:
+        return True
+    return (
+        len(current) == 1
+        and current[0][:2] == recorded[1][:2]
+        and current[0][2].startswith("cannot use 'else' on a fallible expression")
+    )
+
+
 def replay_fresh_record(work: Path, qq: Path, path: Path) -> None:
     rows = load_fresh_record(path)
     for name, (language, _) in EXPECTED_FRESH_RUNS.items():
@@ -250,8 +267,8 @@ def replay_fresh_record(work: Path, qq: Path, path: Path) -> None:
                 result, program = build_qq(work, qq, name, source, attempt)
                 detail = (result.stdout + result.stderr).decode(errors="replace")
                 if attempt == 1:
-                    if result.returncode == 0 or "E112" not in detail or "E116" not in detail:
-                        raise SystemExit("qq first attempt no longer fails with the recorded diagnostics")
+                    if result.returncode != 1 or not matches_first_error(rows[name]["inputs"][1], detail):
+                        raise SystemExit(f"expected qq to reject 'else' on the fallible read\n{detail}")
                 else:
                     if result.returncode:
                         raise SystemExit(f"qq repaired source did not build\n{detail}")

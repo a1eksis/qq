@@ -85,6 +85,7 @@ pub(super) struct Checker<'a> {
     pub expr_iface_box: HashMap<ExprId, u32>,
     pub docs: HashMap<(usize, String), String>,
     pub const_arr_exprs: FxSet<ExprId>,
+    pub packed_arr_exprs: FxSet<ExprId>,
     pub fn_calls_extern: FxSet<FnId>,
     pub expanded_reflect: FxSet<usize>,
     pub warn_leaks: bool,
@@ -124,7 +125,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         drops: destruction::Destructors::default(),
         stmt_var_ty: HashMap::new(), stmt_close: HashMap::new(), stmt_with_key: HashMap::new(), vtables: Vec::new(),
         vtable_map: FxMap::default(), expr_iface_box: HashMap::new(), docs: HashMap::new(),
-        const_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
+        const_arr_exprs: FxSet::default(), packed_arr_exprs: FxSet::default(), fn_calls_extern: FxSet::default(), expanded_reflect: FxSet::default(), warn_leaks: opts.warn_leaks, freestanding: opts.freestanding, stack_limit: opts.stack_limit, sm, diags,
     };
     c.register_modules(&mut modules);
     c.modules = &modules;

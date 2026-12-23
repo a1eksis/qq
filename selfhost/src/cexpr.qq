@@ -13,7 +13,7 @@ check_expr(fc *FnCtx, id uint, exp uint) uint uses alloc mem io:
 check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  ctx = fc.sm.ctx; k = ctx.exprs[id].kind
  if mode==MODE_WRITE && k!=EK_IDENT: closure.retire_place(fc,id)
- fc.sm.einfo[id].fallible = false; fc.sm.einfo[id].err_n = 0; fc.sm.einfo[id].is_const_arr = false
+ fc.sm.einfo[id].fallible = false; fc.sm.einfo[id].err_n = 0; fc.sm.einfo[id].arr_flags = 0
  ein = if exp == NO: NO else: fc.sm.unwrap_opts(exp)
  if k == EK_INT: return numeric.integer(fc,id,ein,id)
  if k == EK_BOOL { fc.sm.einfo[id].ty = T_BOOL; return T_BOOL }
@@ -27,7 +27,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    sv = if mode==MODE_WRITE: closure.written_or_aliased(fc,idx) else: fc.scopes[idx]
    fc.sm.einfo[id].rk = RK_LOCAL; fc.sm.einfo[id].r1 = sv.lid; fc.sm.einfo[id].ty = sv.ty
    if (mode&1)!=0 && fc.sm.tys[sv.ty].kind==K_FNPTR: closure.note_callee(fc,id,sv.fn_init)
-   if fc.sm.tys[sv.ty].kind == K_ARRAY && sv.is_const: fc.sm.einfo[id].is_const_arr = true
+   if fc.sm.tys[sv.ty].kind == K_ARRAY && sv.is_const: fc.sm.einfo[id].arr_flags |= ARR_CONST
    if fc.sm.erased.types.len==0: return sv.ty
    ty=erased.convert(fc,id,sv.ty,ein,mode); fc.sm.einfo[id].ty=ty
    return ty
@@ -57,7 +57,9 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   is_if = fc.sm.is_iface(ty)
   it = check_expr(fc, ex.b, if is_if || ty == T_STR: ty else: NO)
   if is_if: _=ccall.check_iface_box(fc, ex.b, it, ty, ex.file, ex.line, ex.col)
-  elif safety_chk.cast_needs_mem(fc, ex.b, it, ty): fc.eff |= EFF_MEM
+  else:
+   if fc.report && (fc.sm.einfo[ex.b].arr_flags&ARR_PACKED)!=0 && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty)): err_code(ctx, "E116", ex.file, ex.line, ex.col, "cannot slice unaligned packed struct field")
+   if safety_chk.cast_needs_mem(fc, ex.b, it, ty): fc.eff |= EFF_MEM
  elif k == EK_ADDROF:
   it = check_expr_m(fc, ex.a, NO, MODE_WRITE)
   flags=safety_util.place_flags(fc,ex.a); ic=(flags&safety_util.PLACE_CONST)!=0
@@ -101,14 +103,7 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    et = if vbe != NO: vbe else: fc.sm.elem_ty(bt)
    if et == NO: et = T_U8
    if ein == T_STR && et == T_U8: ty = T_STR
-   else:
-    ro = fc.sm.is_const_slice(bt) || fc.sm.is_const_ptr(bt) || fc.sm.is_const_slice(ein)
-    mutable_view = vbe != NO && fc.sm.is_ptr(bt)
-    frozen = !ro && !mutable_view && (fc.sm.einfo[ex.a].is_const_arr || safety_util.is_const_lval(fc, ex.a))
-    if frozen && ein != NO && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0:
-     if ctx.silent || safety_util.set_has_add(&fc.sm.seen_e114, id):
-      err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' storage into mutable slice")
-    ty = fc.sm.mk_slice(et, ro || frozen && ein==NO)
+   else: ty = safety_chk.check_slice_arr(fc, id, ex.a, bt, et, ein, ex)
  elif k == EK_STRUCT:
   ty = if ex.flag: tuple_chk.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
  elif k == EK_ARRAY:
@@ -122,13 +117,13 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
   fc.tail_mode=(mode & MODE_CAUGHT) | (if k!=EK_CATCH && (exp==NO || _peer(mode)!=0): MODE_PEER else: 0)
   if k == EK_IF:
    ty = check_if(fc, ex.a, exp, true)
-   if safety_chk.if_has_const_arr(fc.sm, ex.a, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
+   af = safety_chk.if_arr_flags(fc.sm, ex.a, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))); fc.sm.einfo[id].arr_flags |= af
   elif k == EK_MATCH:
    ty = check_match(fc, ex.a, ex.b, ex.c, exp, true)
-   if safety_chk.match_has_const_arr(fc.sm, ex.b, ex.c, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
+   af = safety_chk.match_arr_flags(fc.sm, ex.b, ex.c, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))); fc.sm.einfo[id].arr_flags |= af
   elif k == EK_TRUST:
    ty = check_trust(fc, ex.a, ex.b, exp, ex.flag)
-   if safety_chk.block_has_const_arr(fc.sm, ex.a, ex.b, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))): fc.sm.einfo[id].is_const_arr = true
+   af = safety_chk.block_arr_flags(fc.sm, ex.a, ex.b, fc.report && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty))); fc.sm.einfo[id].arr_flags |= af
   else: ty = _check_catch(fc, id, ex, exp, mode)
   if fc.report && !fc.discard_tail && ctx.errs == before && !safety_util.expr_exits(fc.sm, id, true) && safety_chk.zero_closes(fc.sm, ty):
    err_code(ctx, "E116", ex.file, ex.line, ex.col, "owning expression must yield a value on all paths")
@@ -155,12 +150,11 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
    rt = check_expr_m(fc, ex.b, uw, mode & MODE_CAUGHT)
    rex = fc.sm.ctx.exprs[ex.b]; _=ccall.check_iface_box(fc, ex.b, rt, uw, rex.file, rex.line, rex.col)
    ty = uw
-  if fc.sm.einfo[ex.a].is_const_arr || fc.sm.einfo[ex.b].is_const_arr: fc.sm.einfo[id].is_const_arr = true
+  fc.sm.einfo[id].arr_flags |= fc.sm.einfo[ex.a].arr_flags | fc.sm.einfo[ex.b].arr_flags
  if fc.sm.erased.types.len!=0: ty=erased.convert(fc,id,ty,ein,mode)
  fc.sm.einfo[id].ty = ty
  if fc.report && (k in EK_SLICE,EK_CAST) && fc.sm.is_slice_like(fc.sm.unwrap_opts(ty)): safety_chk.pin_array(fc.sm,if k==EK_SLICE: ex.a else: ex.b)
- ica = fc.sm.tys[ty].kind == K_ARRAY && safety_util.is_const_lval(fc, id)
- if ica: fc.sm.einfo[id].is_const_arr = true
+ safety_chk.check_arr_flags(fc, id, ty)
  if fc.report && !allow_err && fc.sm.einfo[id].fallible:
   safety_chk.emit_e112(fc.sm, id, (mode & MODE_CAUGHT)!=0)
  ty
@@ -326,7 +320,7 @@ _check_field(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
    if ty < fc.sm.tys.len && fc.sm.tys[ty].kind == K_ENUM: return _named_variant(fc,id,ex,fc.sm.tys[ty].a,as_cal)
   loc = fc.lookup(be.s)
   if loc != NO && (fc.module >= fc.sm.mod_has_enum.len || fc.sm.mod_has_enum[fc.module] == 0):
-   sv = fc.scopes[loc]; fc.sm.einfo[ex.a].fallible = false; fc.sm.einfo[ex.a].err_n = 0; fc.sm.einfo[ex.a].is_const_arr = false
+   sv = fc.scopes[loc]; fc.sm.einfo[ex.a].fallible = false; fc.sm.einfo[ex.a].err_n = 0; fc.sm.einfo[ex.a].arr_flags = 0
    fc.sm.einfo[ex.a].rk = RK_LOCAL; fc.sm.einfo[ex.a].r1 = sv.lid; fc.sm.einfo[ex.a].ty = sv.ty; bt = sv.ty
  if bt == NO:
   if fc.sm.enum_map.len>0&&be.kind==EK_IDENT&&loc==NO:
@@ -464,7 +458,7 @@ _check_arr_lit(fc *FnCtx, ex Expr, ein uint) uint:
 
 _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
  disc = mode & 12; it = check_expr_m(fc, ex.a, exp, 2 | MODE_CAUGHT | disc | _peer(mode))
- ii = fc.sm.einfo[ex.a]; has_ca = ii.is_const_arr; need_val = disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
+ ii = fc.sm.einfo[ex.a]; af = ii.arr_flags; need_val = disc == 0; fc.sm.einfo[id].r4 = if need_val: 0 else: 1
  rem = vec.with_cap<str>(ii.err_n)
  for j..ii.err_n: rem.push(fc.sm.strs[ii.err_s + j])
  has_wild = false
@@ -479,8 +473,8 @@ _check_catch(fc *FnCtx, id uint, ex Expr, exp, mode uint) uint:
   fc.push_scope()
   at = check_block(fc, ca.b_s, ca.b_n, if need_val && it != T_VOID: it else: NO)
   fc.pop_scope()
-  if safety_chk.check_catch_arm(fc, it, at, ca.b_s, ca.b_n, need_val, ex.file, ex.line, ex.col): has_ca = true
- if has_ca: fc.sm.einfo[id].is_const_arr = true
+  af |= safety_chk.check_catch_arm(fc, it, at, ca.b_s, ca.b_n, need_val, ex.file, ex.line, ex.col)
+ fc.sm.einfo[id].arr_flags |= af
  unhandled = ii.fallible && !has_wild && (rem.len > 0 || ii.err_n == 0)
  // Cleanup needs an actual error exit. An exhaustive inline catch also sets ex.flag.
  fc.sm.einfo[id].r3 = if ex.flag && unhandled: 1 else: 0

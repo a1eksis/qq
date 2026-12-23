@@ -86,7 +86,7 @@ impl Checker<'_> {
             ctx.push_scope();
             if best <= p.elifs.len() && let Some(bn) = &p.elifs[best - 1].0 { ctx.define(bn, self.types.unwrap_opt(ects[best - 1]).unwrap_or(ects[best - 1])); }
             let bt0 = self.check_block(arena, ctx, bbody, None);
-            let (mut res, mut res_ca, mut res_div) = (bt0, self.block_has_const_arr(arena, bbody), bt0 == self.types.void && self.stmts_diverge(arena, bbody));
+            let (mut res, mut res_ca, mut res_div) = (bt0, self.block_arr_flags(arena, bbody), bt0 == self.types.void && self.stmts_diverge(arena, bbody));
             ctx.pop_scope();
             let seed = (res != self.types.void && res != self.types.error).then_some(res);
             ctx.push_scope();
@@ -124,7 +124,7 @@ impl Checker<'_> {
             if ctx.report && let Some(sid) = stmt_id { self.stmt_var_ty.insert(sid, bt); }
         }
         let mut res = self.check_block(arena, ctx, p.then_body, tail_exp);
-        let mut res_ca = self.block_has_const_arr(arena, p.then_body);
+        let mut res_ca = self.block_arr_flags(arena, p.then_body);
         let mut res_div = res == self.types.void && self.stmts_diverge(arena, p.then_body);
         ctx.pop_scope();
         for (eb, ec, ebody) in p.elifs {
@@ -166,14 +166,14 @@ impl Checker<'_> {
                 }
             }
         }
-        let (mut res, mut res_ca, mut res_div) = (self.types.void, false, true);
+        let (mut res, mut res_ca, mut res_div) = (self.types.void, 0u8, true);
         if best > 0 {
             let ba = &arms[best];
             ctx.push_scope();
             self.check_pattern(ctx, st, &ba.pat, ba.span, true);
             let at = self.check_block(arena, ctx, &ba.body, None);
             ctx.pop_scope();
-            (res, res_ca, res_div) = (at, self.block_has_const_arr(arena, &ba.body), at == self.types.void && self.stmts_diverge(arena, &ba.body));
+            (res, res_ca, res_div) = (at, self.block_arr_flags(arena, &ba.body), at == self.types.void && self.stmts_diverge(arena, &ba.body));
         }
         let seed = (best > 0 && res != self.types.void && res != self.types.error).then_some(res);
         for (i, arm) in arms.iter().enumerate() {

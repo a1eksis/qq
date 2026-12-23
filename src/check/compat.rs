@@ -49,6 +49,10 @@ impl Checker<'_> {
             if let Ty::Iface(iid) = *self.types.get(to_in) && let Ty::Ptr { is_const: false, inner } = *self.types.get(from) && let Ty::Struct(sid) = *self.types.get(inner) { self.ensure_iface_methods(arena, sid, iid, span); }
             return;
         }
+        if self.packed_arr_exprs.contains(&eid) && self.types.is_slice_like(to_in) {
+            self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+            return;
+        }
         if !ctx.in_trust && !ctx.declares_mem && self.const_arr_exprs.contains(&eid) && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             return;

@@ -121,6 +121,7 @@ pub(super) struct FnCtx {
     pub raised_errs: ErrSet,
     pub inferred_ret: Option<TyId>,
     pub inferred_ret_ca: bool,
+    pub inferred_ret_pa: bool,
     pub loop_depth: u32,
     pub in_defer: bool,
     pub in_trust: bool,
@@ -152,7 +153,7 @@ impl FnCtx {
         (self.used_effects, self.type_effects) = (Effects::EMPTY, Effects::EMPTY);
         if !self.raised_errs.is_empty() { self.raised_errs.clear(); }
         (self.trust_blocks, self.has_arena_trust, self.sole_write) = (0, false, false);
-        (self.inferred_ret, self.inferred_ret_ca, self.loop_depth, self.in_defer, self.in_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern) = (None, false, 0, false, false, false, false, false);
+        (self.inferred_ret, self.inferred_ret_ca, self.inferred_ret_pa, self.loop_depth, self.in_defer, self.in_trust, self.declares_mem, self.in_inf_ret_tail, self.called_extern) = (None, false, false, 0, false, false, false, false, false);
     }
 
     #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n.as_ref() == name).then_some((i, *t, *s == BindingKind::Receiver))) }

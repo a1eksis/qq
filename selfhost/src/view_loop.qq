@@ -35,13 +35,14 @@ _factory(use v *View,e Expr) uint:
  callee=exprs[e.a];ns="";name=callee.s
  if callee.kind==EK_FIELD:
   if e.ival==0&&name in "iter","iter_ref","into_iter": return _ITERATOR
+  if e.ival==0&&name=="clone"&&iteration(v,callee.a)==_MAP: return _MAP
   base=exprs[callee.a]
   if base.kind!=EK_IDENT: return _INDEXED
   ns=base.s
  elif callee.kind!=EK_IDENT: return _INDEXED
  mod=view_names.std_module(v,ns,name)
  if mod=="map":
-  if name in "str_map","u64_map": return _MAP
+  if name in "str_map","u64_map","str_new_fast": return _MAP
   if str.starts_with(name,"str_")||str.starts_with(name,"u64_"): name=name[4..]
  if mod in "map","owned_map"&&name in "new","with_cap","new_keyed","new_random": return _MAP
  if mod=="str"&&name in "lines","split","split_by": return _ITERATOR
@@ -53,7 +54,7 @@ _factory(use v *View,e Expr) uint:
 pkg iteration(use v *View,id uint) uint:
  with tree
  e=exprs[id]
- if e.kind in EK_TRY,EK_CATCH: return iteration(v,e.a)
+ if e.kind in EK_TRY,EK_CATCH,EK_ADDROF,EK_DEREF: return iteration(v,e.a)
  if e.kind==EK_IDENT:
   if b=v.binding(e.s):
    if b.iteration!=_INDEXED: return b.iteration
@@ -203,6 +204,8 @@ render(use v *View,s Stmt) uses alloc:
   v.put(if lang==JS: "let " else: "");v.put(signal);v.put(if lang==GO: " := " else: " = ");v.put(v.style("False","false","false"));v.line(seen)
  kind=if range: _INDEXED else: iteration(v,s.a)
  structural=kind!=_INDEXED
+ // Both forms borrow the same map for iteration.
+ source=if kind==_MAP&&exprs[s.a].kind==EK_ADDROF: exprs[s.a].a else: s.a
  v.put(if lang==JS: "for (" else: "for ")
  if range:
   lo=exprs[s.a]
@@ -230,7 +233,7 @@ render(use v *View,s Stmt) uses alloc:
  elif lang==GO:
   if s.flag||!structural {v.put(if s.flag: s.s2 else: "_");v.put(", ")}
   v.put(s.s);v.put(if s.s=="_"&&(!s.flag||s.s2=="_"): " = range " else: " := range ")
-  if exprs[s.a].kind==EK_STRUCT {v.put("(");v.expr(s.a);v.put(")")} else: v.expr(s.a)
+  if exprs[source].kind==EK_STRUCT {v.put("(");v.expr(source);v.put(")")} else: v.expr(source,if kind==_MAP&&!s.flag: 11 else: 0)
   if kind==_MAP&&!s.flag: v.put(".iter()")
  else:
   if lang==JS: v.put(if s.flag: "const [" else: "const ")
@@ -239,7 +242,7 @@ render(use v *View,s Stmt) uses alloc:
   if s.flag&&lang==JS: v.put("]")
   v.put(if lang==PY: " in " else: " of ")
   if s.flag&&!structural&&lang==PY: v.put("enumerate(")
-  v.expr(s.a)
+  v.expr(source,if kind==_MAP: 11 else: 0)
   if kind==_MAP: v.put(if lang==PY: ".items()" else: ".entries()")
   elif s.flag&&!structural: v.put(if lang==JS: ".entries()" else: ")")
  if lang==JS: v.put(")")

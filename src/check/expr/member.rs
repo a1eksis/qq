@@ -154,6 +154,13 @@ impl Checker<'_> {
         }
         if ctx.report && et == self.types.void { return self.value_error(ctx, arena.get_expr(first).1); }
         let et_in = self.types.unwrap_opts(et);
+        if ctx.report && self.types.is_slice_like(et_in) {
+            for &el in elems {
+                if self.packed_arr_exprs.contains(&el) {
+                    self.diags.error("E116", arena.get_expr(el).1, "cannot slice unaligned packed struct field");
+                }
+            }
+        }
         if ctx.report && !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(et_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             for &el in elems {
                 if self.const_arr_exprs.contains(&el) {

@@ -1,7 +1,7 @@
 /// Checker-facing safety helpers: cast whitelist, std struct invariants, const-array/arm/catch/tail typing.
 
 import ast.*; import safety_util.*; import tys.*
-struct ArmRes: ty uint, ca, div bool
+struct ArmRes: ty uint, af byte, div bool
 
 // Mark the producing temporary. For a named view the safety walk records
 // its local slot, skipping direct arguments that cannot outlive a call.
@@ -17,41 +17,40 @@ const_disallowed_ty(sm *Sema, ty uint) bool:
  !(k == K_INT || k == K_FLOAT || k == K_BOOL || k == K_STR || (k == K_ENUM && !sm.enums[t.a].is_tagged))
 
 // A later arm may infer a view. Record every converted tail in that case.
-block_has_const_arr(sm *Sema,s,n uint,pin bool=false) bool:
- if n==0: return false
+block_arr_flags(sm *Sema,s,n uint,pin bool=false) byte:
+ if n==0: return 0
  st=sm.ctx.stmts[sm.ctx.ids[s+n-1]]
  if st.kind==SK_EXPR:
   if pin: pin_array(sm,st.a)
-  return st.a<sm.einfo.len && sm.einfo[st.a].is_const_arr
- if st.kind==SK_TRUST: return block_has_const_arr(sm,st.a,st.b,pin)
- if st.kind==SK_IF: return if_has_const_arr(sm,st.a,pin)
- st.kind==SK_MATCH && match_has_const_arr(sm,st.b,st.c,pin)
+  return if st.a<sm.einfo.len: sm.einfo[st.a].arr_flags else: 0
+ if st.kind==SK_TRUST: return block_arr_flags(sm,st.a,st.b,pin)
+ if st.kind==SK_IF: return if_arr_flags(sm,st.a,pin)
+ if st.kind==SK_MATCH: return match_arr_flags(sm,st.b,st.c,pin)
+ 0
 
-if_has_const_arr(sm *Sema,id uint,pin bool=false) bool:
+if_arr_flags(sm *Sema,id uint,pin bool=false) byte:
  d=sm.ctx.ifs[id]
- found=block_has_const_arr(sm,d.th_s,d.th_n,pin)
- if found && !pin: return true
- if block_has_const_arr(sm,d.eb_s,d.eb_n,pin): found=true
+ fl=block_arr_flags(sm,d.th_s,d.th_n,pin)|block_arr_flags(sm,d.eb_s,d.eb_n,pin)
  for i..d.el_n:
-  if found && !pin: return true
   e=sm.ctx.elifs[d.el_s+i]
-  if block_has_const_arr(sm,e.b_s,e.b_n,pin): found=true
- found
+  fl|=block_arr_flags(sm,e.b_s,e.b_n,pin)
+ fl
 
-match_has_const_arr(sm *Sema,s,n uint,pin bool=false) bool:
- found=false
+match_arr_flags(sm *Sema,s,n uint,pin bool=false) byte:
+ fl=0 as byte
  for i..n:
   ar=sm.ctx.arms[s+i]
-  if block_has_const_arr(sm,ar.b_s,ar.b_n,pin):
-   if !pin: return true
-   found=true
- found
+  fl|=block_arr_flags(sm,ar.b_s,ar.b_n,pin)
+ fl
 
 check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc mem io:
  sm = fc.sm
  if !fc.report || fr == T_ERR || to == T_ERR || to == NO: return
- tin = sm.unwrap_opts(to)
- if !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && sm.is_mut_slice(tin) && block_has_const_arr(sm, bs, bn):
+ tin = sm.unwrap_opts(to); af = block_arr_flags(sm, bs, bn)
+ if (af&ARR_PACKED)!=0 && sm.is_slice_like(tin):
+  err_code(sm.ctx, "E116", fi, ln, col, "cannot slice unaligned packed struct field")
+  return
+ if !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && sm.is_mut_slice(tin) && (af&ARR_CONST)!=0:
   err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
   return
  if bn > 0:
@@ -62,26 +61,28 @@ check_tail_compat(fc *chk.FnCtx, bs, bn, fr, to, fi, ln, col uint) uses alloc me
   err_code(sm.ctx, "E116", fi, ln, col, msg)
 
 arm_init(sm *Sema, ty, bs, bn uint) ArmRes uses alloc:
- ArmRes{ty=ty ca=block_has_const_arr(sm, bs, bn) div=ty == T_VOID && block_exits(sm, bs, bn)}
+ ArmRes{ty=ty af=block_arr_flags(sm, bs, bn) div=ty == T_VOID && block_exits(sm, bs, bn)}
 
 unify_arm(fc *chk.FnCtx, a ArmRes, et, bs, bn uint, req_c, strict_v bool, fi, ln, col uint) ArmRes uses alloc mem io:
- sm = fc.sm; e_ca = block_has_const_arr(sm, bs, bn); e_div = et == T_VOID && block_exits(sm, bs, bn)
- ca = a.ca || e_ca
- if a.ty == T_ERR || (a.ty == T_VOID && a.div): return ArmRes{ty=et ca=ca div=e_div}
- if et == T_ERR || e_div: return ArmRes{ty=a.ty ca=ca div=false}
+ sm = fc.sm; e_af = block_arr_flags(sm, bs, bn); e_div = et == T_VOID && block_exits(sm, bs, bn)
+ af = a.af | e_af
+ if a.ty == T_ERR || (a.ty == T_VOID && a.div): return ArmRes{ty=et af=af div=e_div}
+ if et == T_ERR || e_div: return ArmRes{ty=a.ty af=af div=false}
  if a.ty == T_VOID || et == T_VOID:
   oth = if a.ty == T_VOID: et else: a.ty
   if oth != T_VOID && req_c && fc.report && (strict_v || has_nonnull_default0(sm, oth)):
    suggest.typed(sm, "E116", fi, ln, col, "incompatible branch types: expected", oth, ", got 'void'")
-  return ArmRes{ty=if strict_v: oth else: T_VOID ca=ca div=false}
+  return ArmRes{ty=if strict_v: oth else: T_VOID af=af div=false}
  u = sm.unify(a.ty, et); uin = sm.unwrap_opts(u)
- if req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && ca && sm.is_mut_slice(uin):
+ if req_c && fc.report && (af&ARR_PACKED)!=0 && sm.is_slice_like(uin):
+  err_code(sm.ctx, "E116", fi, ln, col, "cannot slice unaligned packed struct field")
+ elif req_c && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0 && (af&ARR_CONST)!=0 && sm.is_mut_slice(uin):
   err_code(sm.ctx, "E114", fi, ln, col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
  elif req_c && fc.report && !sm.can_widen(et, a.ty) && !sm.can_widen(a.ty, et):
   ef = fi; el = ln; ec = col
   if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
   check_tail_compat(fc, bs, bn, et, a.ty, ef, el, ec)
- ArmRes{ty=u ca=ca div=false}
+ ArmRes{ty=u af=af div=false}
 
 // A zero default has only the first enum variant active and no present optionals.
 _zero_closes(sm *Sema, ty uint, seen *Vec<uint>) bool uses alloc mem:
@@ -122,8 +123,9 @@ check_fn_tail(fc *chk.FnCtx, fid, tail, before uint) uses alloc mem io:
   msg = trust { pool.join3(&sm.ctx.sp, "function '", fn_disp(sm, f), "' must return a value on all paths") }
   err_code(sm.ctx, "E116", f.file, f.line, f.col, msg)
 
-check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col uint) bool uses alloc mem io:
+check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col uint) byte uses alloc mem io:
  sm = fc.sm
+ is_sl = sm.is_slice_like(sm.unwrap_opts(it))
  if fc.report && need_val && it != T_VOID && it != T_ERR && !block_exits(sm, bs, bn):
   ef = fi; el = ln; ec = col
   if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
@@ -131,15 +133,39 @@ check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col u
    msg = trust { pool.join3(&sm.ctx.sp, "catch arm must yield a value of type '", sm.fmt_ty(it), "' or diverge") }
    err_code(sm.ctx, "E116", ef, el, ec, msg)
   else: check_tail_compat(fc, bs, bn, at, it, ef, el, ec)
- block_has_const_arr(sm, bs, bn, fc.report && need_val && sm.is_slice_like(sm.unwrap_opts(it)))
+ af = block_arr_flags(sm, bs, bn, fc.report && need_val && is_sl)
+ if is_sl: af & (~ARR_PACKED) else: af
+
+check_slice_arr(fc *chk.FnCtx, id, base, bt, et, ein uint, ex Expr) uint uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx
+ ro = sm.is_const_slice(bt) || sm.is_const_ptr(bt) || sm.is_const_slice(ein)
+ mutable_view = sm.vec_buf_elem(bt) != NO && sm.is_ptr(bt)
+ pf = place_flags(fc, base)
+ if fc.report && sm.tys[bt].kind == K_ARRAY && ((sm.einfo[base].arr_flags&ARR_PACKED)!=0 || (pf&PLACE_PACKED)!=0 && sm.ty_align(et)>1):
+  err_code(ctx, "E116", ex.file, ex.line, ex.col, "cannot slice unaligned packed struct field")
+ frozen = !ro && !mutable_view && ((sm.einfo[base].arr_flags&ARR_CONST)!=0 || (pf&PLACE_CONST)!=0)
+ if frozen && ein != NO && fc.report && !fc.in_trust && (fc.decl_eff & EFF_MEM) == 0:
+  if ctx.silent || set_has_add(&sm.seen_e114, id):
+   err_code(ctx, "E114", ex.file, ex.line, ex.col, "cannot slice immutable 'const' storage into mutable slice")
+ sm.mk_slice(et, ro || frozen && ein==NO)
+
+check_arr_flags(fc *chk.FnCtx, id, ty uint):
+ if fc.sm.tys[ty].kind != K_ARRAY: return
+ pf = place_flags(fc, id)
+ if (pf&PLACE_CONST)!=0: fc.sm.einfo[id].arr_flags |= ARR_CONST
+ if (pf&PLACE_PACKED)!=0 && fc.sm.ty_align(fc.sm.tys[ty].a)>1: fc.sm.einfo[id].arr_flags |= ARR_PACKED
 
 check_arr_const(fc *chk.FnCtx, a_s, a_n, ety uint) uses alloc mem io:
  sm = fc.sm; ein = sm.unwrap_opts(ety)
- if fc.report && sm.is_slice_like(ein) { for i..a_n: pin_array(sm,sm.ctx.ids[a_s+i]) }
+ if fc.report && sm.is_slice_like(ein):
+  for i..a_n:
+   el = sm.ctx.ids[a_s + i]; pin_array(sm, el)
+   if (sm.einfo[el].arr_flags&ARR_PACKED)!=0:
+    ex = sm.ctx.exprs[el]; err_code(sm.ctx, "E116", ex.file, ex.line, ex.col, "cannot slice unaligned packed struct field")
  if !fc.report || fc.in_trust || (fc.decl_eff & EFF_MEM) != 0 || !sm.is_mut_slice(ein): return
  for i..a_n:
   el = sm.ctx.ids[a_s + i]
-  if sm.einfo[el].is_const_arr:
+  if (sm.einfo[el].arr_flags&ARR_CONST)!=0:
    ex = sm.ctx.exprs[el]
    err_code(sm.ctx, "E114", ex.file, ex.line, ex.col, "cannot coerce immutable 'const' array to mutable slice or 'bytes'")
 
@@ -405,7 +431,7 @@ cast_needs_mem(fc *chk.FnCtx, inner, fr, to uint) bool:
  if fr == NO || to == NO || fr == T_ERR || to == T_ERR || fr == to: return false
  sm = fc.sm; ft = sm.tys[fr]; tt = sm.tys[to]
  if (_is_num_cast(ft) || _is_plain_enum(sm, ft)) && _is_num_cast(tt): return false
- is_c = inner != NO && (sm.einfo[inner].is_const_arr || is_const_lval(fc, inner))
+ is_c = inner != NO && ((sm.einfo[inner].arr_flags&ARR_CONST)!=0 || is_const_lval(fc, inner))
  if (ft.kind == K_BYTES || ft.kind == K_STR) && tt.kind == K_STR: return false
  if (ft.kind == K_SLICE || ft.kind == K_ARRAY) && ft.a == T_U8 && tt.kind == K_STR: return false
  if tt.kind == K_BYTES && (ft.kind in K_SLICE,K_ARRAY) && ft.a == T_U8 && !ft.flag && !is_c: return false

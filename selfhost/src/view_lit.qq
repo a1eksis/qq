@@ -43,9 +43,10 @@ formatted(use v *View,e Expr) uses alloc:
 declaration(use v *View,st Stmt,written bool) uses alloc:
  with tree
  if lang==GO:
-  if st.b!=NO&&exprs[st.b].kind==EK_ARRAY&&view_names.go_vector(tree,st.a):
-   v.put("var ");v.put(st.s);v.put(" = ");array(v,exprs[st.b],st.a);return
-  v.put("var ");v.typed(st.s,st.a)
+  literal=st.b!=NO&&exprs[st.b].kind==EK_ARRAY
+  v.put("var ")
+  if literal&&view_names.go_vector(tree,st.a): v.put(st.s) else: v.typed(st.s,st.a)
+  if literal {v.put(" = ");array(v,exprs[st.b],st.a);return}
   if st.b!=NO&&!view_go.typed_choice(v,st.s,exprs[st.b]) {v.put(" = ");v.expr(st.b)}
   return
  if lang==JS: v.put(if written: "let " else: "const ")
@@ -79,8 +80,10 @@ array_type(use v *View,t TyExpr) uses alloc:
 array(use v *View,e Expr,expected uint=NO) uses alloc:
  with tree
  elem=NO
- if lang==GO&&view_names.go_vector(tree,expected):
-  v.ty(expected);v.put("{");elem=ids[tys[expected].a]
+ while expected<tys.len&&tys[expected].kind==TE_OPT: expected=tys[expected].a
+ if lang==GO&&expected<tys.len&&(tys[expected].kind==TE_ARRAY||view_names.go_vector(tree,expected)):
+  v.ty(expected);v.put("{")
+  elem=if tys[expected].kind==TE_ARRAY: tys[expected].a else: ids[tys[expected].a]
  elif lang==GO: v.put(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: "[...]uint{" else: "[...]auto{")
  else: v.put("[")
  wide=lang==PY&&e.b>0&&exprs[ids[e.a+e.b-1]].line>e.line
@@ -93,16 +96,6 @@ array(use v *View,e Expr,expected uint=NO) uses alloc:
   if wide: v.put(",")
  if wide {depth--;v.line(seen)} else: v.hint(view_layout.END)
  v.put(if lang==GO: "}" else: "]")
-
-// A positional field refers to its zero-based slot, even after a named field.
-// Mark the slot explicitly when an imported record has no local declaration.
-_record_field(use v *View,e Expr,i uint,f LitField) str uses alloc:
- if f.has_name: return f.name
- t=tree.tys[e.a]
- name=if t.kind==TE_NAMED: t.s elif t.kind==TE_GENERIC&&t.s.len==0: t.s2 else: ""
- for d in tree.decls:
-  if d.kind==DK_STRUCT&&d.name==name&&i<d.d: return tree.fields[d.c+i].name
- view_names.generated(v,"qq_slot",i)
 
 record(use v *View,e Expr,outer uint) uses alloc:
  with tree
@@ -136,11 +129,17 @@ record(use v *View,e Expr,outer uint) uses alloc:
   f=lfields[e.b+i]
   if wide {v.before(f.line);v.line(seen)} elif i>0: v.put(", ")
   value=exprs[f.val]
-  field_name=if mixed: _record_field(v,e,i,f) else: f.name
+  field_name=f.name;expected=NO
+  literal=lang==GO&&value.kind==EK_ARRAY
+  if mixed&&!f.has_name||literal:
+   if field=view_names.local_field(tree,e.a,f.name,if f.has_name: NO else: i):
+    if !f.has_name: field_name=field.name
+    if tys[e.a].kind==TE_NAMED: expected=field.ty
+   elif mixed&&!f.has_name: field_name=view_names.generated(v,"qq_slot",i)
   shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)&&!view_names.js_reserved(value.s)&&(!mixed||value.s==field_name)
   field_len=field_name.len
   if (f.has_name||mixed)&&!shorthand {v.put(field_name,true);v.put(if lang==PY: "=" else: ": ");v.align(field_len,align)}
-  v.expr(f.val)
+  if literal: array(v,value,expected) else: v.expr(f.val)
   if wide: v.put(",")
  if wide {depth--;v.line(seen)} elif lang==JS&&!ctor: v.put(" ")
  v.put(if ctor: ")" else: "}")

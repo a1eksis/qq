@@ -47,19 +47,57 @@ _scan(m OwnedStrMap<uint>):
   const refs = project('import std/iter as it\n_scan(xs const []uint):\n for x in it.refs(xs): _=*x')
   loop(refs, 'x in it.refs(xs)', 'x of it.refs(xs)', 'x := range it.refs(xs)')
 
+  const maps = project(`import std/map
+import std/owned_map
+test "map references yield pairs":
+ m=map.str_new_fast()
+ m.set("a",1)
+ c=m.clone()
+ for k,v in c: assert(v==1)
+ for kv in &m: assert(kv.0=="a")
+ n=owned_map.new<uint>()
+ n.set("x",1)
+ for a,b in &n: assert(*b==1)`)
+  loop(maps, 'k, v in c.items()', '[k, v] of c.entries()', 'k, v := range c')
+  loop(maps, 'kv in m.items()', 'kv of m.entries()', 'kv := range m.iter()')
+  loop(maps, 'a, b in n.items()', '[a, b] of n.entries()', 'a, b := range n')
+
   const contextual = project(`_vec() Vec<uint> uses alloc: [1,2]
 _first(xs Vec<uint>) uint uses alloc: xs[0]
+_values() Vec<uint>!empty: fail empty
+struct Pair: fixed uint[2], xs Vec<uint>
 test "array and vector":
  xs Vec<uint>=[]
  xs=[3]
  a=[4,5]
+ pair=Pair{xs=[7] fixed=[1,2]}
+ opt ?Vec<uint> = [8]
+ r=_values() !empty: []
+ t Vec<uint>=if r.len==0: [9] else: [10]
+ assert(pair.xs[0]==7&&opt!=none&&t[0]==9)
  assert(_first([6])==6&&xs[0]==3&&a[0]==4)`)
   if (style === 3) {
     assert.match(contextual, /return Vec\[uint\]\{1, 2\}/)
     assert.match(contextual, /xs = Vec\[uint\]\{3\}/)
     assert.match(contextual, /_first\(Vec\[uint\]\{6\}\)/)
     assert.match(contextual, /a := \[\.\.\.\]uint\{4, 5\}/)
+    assert.match(contextual, /Pair\{xs: Vec\[uint\]\{7\}, fixed: \[2\]uint\{1, 2\}\}/)
+    assert.match(contextual, /opt Optional\[Vec\[uint\]\] = Vec\[uint\]\{8\}/)
+    assert.match(contextual, /r = Vec\[uint\]\{\}/)
+    assert.match(contextual, /t = Vec\[uint\]\{9\}\s+\} else \{\s+t = Vec\[uint\]\{10\}/)
   }
+  const trusted = project(`_value() ?uint: 1
+_inc(n uint) uint: n+1
+test "require a value inside trust":
+ x=trust { _value()? }
+ y=trust:
+  n=_value()?
+  _inc(n)
+ assert(x==1&&y==2)`)
+  assert.equal((trusted.match(/require_value\(_value\(\)\)/g) || []).length, 2, trusted)
+
+  if (style === 3) assert.match(trusted, /func\(\) uint \{[\s\S]*return _inc\(n\)/)
+
   const fields = project(`import std/html
 import std/json
 const N=2

@@ -342,6 +342,60 @@ aligned(p *Row) *uint: &p.link{deep_field[1:]}
 """, min_count=4, must_not_contain_re="function 'aligned'", selfhost_strict=True,
     ),
     Case(
+        "packed_array_slice_coercion_err", "cap", "check", "err:E116",
+        """struct Small: x int, y byte
+struct Inner: vals int[2]
+packed struct Row: tag byte, arr int[4], uarr uint[2], items Small[2], inner Inner
+struct Hold: xs const []int
+take_c(xs const []int) int: xs[0]
+take_m(xs []uint) uint: xs[0]
+take_s(xs const []Small) int: xs[0].x
+c_call(p *Row) int: take_c(p.arr)
+m_call(p *Row) uint: take_m(p.uarr)
+s_call(p *Row) int: take_s(p.items)
+nested(p *Row) int: take_c(p.inner.vals)
+let_bind(p *Row) int:
+ xs const []int = p.arr
+ xs[0]
+cast_sl(p *Row) int:
+ xs = p.arr as const []int
+ xs[0]
+lit_sl(p *Row) int:
+ h = Hold{xs=p.arr}
+ h.xs[0]
+exp_sl(p *Row) int:
+ xs = p.arr[0..2]
+ xs[0]
+if_unify(p *Row, alt const []int) int:
+ xs = if p.tag == 1: p.arr else: alt
+ xs[0]
+match_unify(p *Row, alt const []int) int:
+ xs = match p.tag { 1: p.arr; _: alt }
+ xs[0]
+Row.self_arr() const []int: arr
+via_with(p *Row) int { with(p); take_c(arr) }
+""", min_count=12, must_contain=("unaligned packed struct field",), selfhost_strict=True,
+    ),
+    Case(
+        "packed_array_align1_and_copy_ok", "cap", "check", "pass",
+        """packed struct Elem: a byte, b int
+struct Aligned: vals int[2]
+packed struct Row: tag byte, raw byte[4], elems Elem[2], arr int[4], link *Aligned
+take_b(xs const []byte) byte: xs[0]
+take_e(xs const []Elem) int: xs[0].b
+take_i(xs const []int) int: xs[0]
+as_str(p *Row) str: p.raw
+as_bytes(p *Row) const []byte: p.raw[1..3]
+call_b(p *Row) byte: take_b(p.raw)
+call_e(p *Row) int: take_e(p.elems)
+via_ptr(p *Row) int: take_i(p.link.vals)
+via_copy(p *Row) int:
+ tmp = p.arr
+ take_i(tmp)
+direct_idx(p *Row) int: p.arr[0] + p.arr[1]
+""", selfhost_strict=True,
+    ),
+    Case(
         "loop_binding_copy", "cap", "check", "pass",
         """write(p *uint): *p=2
 read(p const *uint) uint: *p

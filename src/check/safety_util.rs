@@ -208,23 +208,26 @@ impl Checker<'_> {
     #[inline] pub(super) fn check_nonnull_ty(&self, ty: TyId) -> bool { ty != self.types.void && ty != self.types.error && has_nonnull_default(&self.types, self.mod_meta(), ty, &mut Vec::new()) }
 
     pub(super) fn merge_inferred_ret(&mut self, ctx: &mut FnCtx, vt: TyId, last: Option<StmtId>, arena: &Arena, span: Span) {
-        let (e, ca) = last.map_or((None, false), |s| (
+        let (e, fl) = last.map_or((None, 0), |s| (
             match arena.get_stmt(s).0 { Stmt::Expr(e) => Some(*e), _ => None },
-            self.block_has_const_arr(arena, &[s]),
+            self.block_arr_flags(arena, &[s]),
         ));
-        self.merge_inferred_ret_ca(arena, ctx, vt, e, ca, span);
+        self.merge_inferred_ret_ca(arena, ctx, vt, e, fl, span);
     }
 
     pub(super) fn merge_inferred_ret_expr(&mut self, arena: &Arena, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, span: Span) {
-        self.merge_inferred_ret_ca(arena, ctx, vt, eid, false, span);
+        self.merge_inferred_ret_ca(arena, ctx, vt, eid, 0, span);
     }
 
-    fn merge_inferred_ret_ca(&mut self, arena: &Arena, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, is_ca: bool, span: Span) {
-        ctx.inferred_ret_ca |= is_ca || eid.is_some_and(|e| self.const_arr_exprs.contains(&e));
+    fn merge_inferred_ret_ca(&mut self, arena: &Arena, ctx: &mut FnCtx, vt: TyId, eid: Option<ExprId>, fl: u8, span: Span) {
+        ctx.inferred_ret_ca |= fl & 1 != 0 || eid.is_some_and(|e| self.const_arr_exprs.contains(&e));
+        ctx.inferred_ret_pa |= fl & 2 != 0 || eid.is_some_and(|e| self.packed_arr_exprs.contains(&e));
         if let Some(prev) = ctx.inferred_ret {
             let u = self.unify_ty(prev, vt);
             let u_in = self.types.unwrap_opts(u);
-            if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
+            if ctx.report && ctx.inferred_ret_pa && self.types.is_slice_like(u_in) {
+                self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+            } else if ctx.report && !ctx.in_trust && !ctx.declares_mem && ctx.inferred_ret_ca && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
                 self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             } else if prev != self.types.void && vt != self.types.void && !self.types.can_widen(vt, prev) && !self.types.can_widen(prev, vt) && ctx.report {
                 if let Some(e) = eid { self.check_resolved_expr(arena, ctx, e, vt, prev, span); }
@@ -311,24 +314,27 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn block_has_const_arr(&self, arena: &Arena, body: &[StmtId]) -> bool {
-        let Some(&last) = body.last() else { return false };
+    pub(super) fn block_arr_flags(&self, arena: &Arena, body: &[StmtId]) -> u8 {
+        let Some(&last) = body.last() else { return 0 };
         match arena.get_stmt(last).0 {
-            Stmt::Expr(e) => self.const_arr_exprs.contains(e),
-            Stmt::Trust { body: b, .. } => self.block_has_const_arr(arena, b),
-            Stmt::If { then_body, elifs, else_body, .. } => {
-                self.block_has_const_arr(arena, then_body) || self.block_has_const_arr(arena, else_body)
-                    || elifs.iter().any(|(_, _, b)| self.block_has_const_arr(arena, b))
-            }
-            Stmt::Match { arms, .. } => arms.iter().any(|a| self.block_has_const_arr(arena, &a.body)),
-            _ => false,
+            Stmt::Expr(e) => u8::from(self.const_arr_exprs.contains(e)) | (u8::from(self.packed_arr_exprs.contains(e)) << 1),
+            Stmt::Trust { body: b, .. } => self.block_arr_flags(arena, b),
+            Stmt::If { then_body, elifs, else_body, .. } =>
+                self.block_arr_flags(arena, then_body) | self.block_arr_flags(arena, else_body)
+                    | elifs.iter().fold(0, |a, (_, _, b)| a | self.block_arr_flags(arena, b)),
+            Stmt::Match { arms, .. } => arms.iter().fold(0, |a, arm| a | self.block_arr_flags(arena, &arm.body)),
+            _ => 0,
         }
     }
 
     pub(super) fn check_tail_compat(&mut self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], from: TyId, to: TyId, span: Span) {
         if !ctx.report || from == self.types.error || to == self.types.error { return; }
-        let to_in = self.types.unwrap_opts(to);
-        if !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) && self.block_has_const_arr(arena, body) {
+        let (to_in, fl) = (self.types.unwrap_opts(to), self.block_arr_flags(arena, body));
+        if self.types.is_slice_like(to_in) && fl & 2 != 0 {
+            self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+            return;
+        }
+        if !ctx.in_trust && !ctx.declares_mem && matches!(self.types.get(to_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) && fl & 1 != 0 {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
             return;
         }
@@ -448,27 +454,30 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn unify_arm(&mut self, arena: &Arena, ctx: &FnCtx, (res, res_ca, res_div): (TyId, bool, bool), et: TyId, body: &[StmtId], req_c: bool, strict_void: bool, span: Span) -> (TyId, bool, bool) {
-        let e_ca = self.block_has_const_arr(arena, body);
+    pub(super) fn unify_arm(&mut self, arena: &Arena, ctx: &FnCtx, (res, res_ca, res_div): (TyId, u8, bool), et: TyId, body: &[StmtId], req_c: bool, strict_void: bool, span: Span) -> (TyId, u8, bool) {
+        let e_fl = self.block_arr_flags(arena, body);
         let e_div = et == self.types.void && self.stmts_diverge(arena, body);
-        if res == self.types.error || (res == self.types.void && res_div) { return (et, res_ca || e_ca, e_div); }
-        if et == self.types.error || e_div { return (res, res_ca || e_ca, false); }
+        if res == self.types.error || (res == self.types.void && res_div) { return (et, res_ca | e_fl, e_div); }
+        if et == self.types.error || e_div { return (res, res_ca | e_fl, false); }
         if res == self.types.void || et == self.types.void {
             let other = if res == self.types.void { et } else { res };
             if other != self.types.void && req_c && ctx.report && (strict_void || self.check_nonnull_ty(other)) {
                 self.diags.error("E116", span, format!("incompatible branch types: expected '{}', got 'void'", self.types.display(other)));
             }
-            return (if strict_void { other } else { self.types.void }, res_ca || e_ca, false);
+            return (if strict_void { other } else { self.types.void }, res_ca | e_fl, false);
         }
         let u = self.unify_ty(res, et);
         let u_in = self.types.unwrap_opts(u);
-        if req_c && ctx.report && !ctx.in_trust && !ctx.declares_mem && (res_ca || e_ca) && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
+        let fl = res_ca | e_fl;
+        if req_c && ctx.report && fl & 2 != 0 && self.types.is_slice_like(u_in) {
+            self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+        } else if req_c && ctx.report && !ctx.in_trust && !ctx.declares_mem && fl & 1 != 0 && matches!(self.types.get(u_in), Ty::Slice { is_const: false, .. } | Ty::Bytes) {
             self.diags.error("E114", span, "cannot coerce immutable 'const' array to mutable slice or 'bytes'");
         } else if req_c && ctx.report && !self.types.can_widen(et, res) && !self.types.can_widen(res, et) {
             let sp = body.last().map_or(span, |&s| arena.get_stmt(s).1);
             self.check_tail_compat(arena, ctx, body, et, res, sp);
         }
-        (u, res_ca || e_ca, false)
+        (u, fl, false)
     }
 
     pub(super) fn check_freestanding(&mut self) {

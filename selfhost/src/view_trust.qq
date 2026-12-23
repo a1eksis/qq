@@ -6,120 +6,112 @@ import view_block
 import view_layout
 import view_names
 
-_trust_expr_safe(ctx const *Ctx,id uint) bool:
+struct _Scope: ctx const *Ctx, in_test bool
+
+_Scope.expr(id uint) bool:
  if id==NO: return true
  e=ctx.exprs[id]
- if e.kind==EK_TRY: return false
+ // In a test, a missing value fails the test even inside the helper.
+ if e.kind==EK_TRY: return in_test&&expr(e.a)
  // A callback keeps its own return and error context when projected.
  if e.kind==EK_LAMBDA: return true
- if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD: return _trust_expr_safe(ctx,e.a)
- if e.kind==EK_BINARY: return _trust_expr_safe(ctx,e.b)&&_trust_expr_safe(ctx,e.c)
- if e.kind==EK_COALESCE: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)
- if e.kind==EK_GENERIC_REF: return _trust_expr_safe(ctx,e.a)
- if e.kind in EK_CAST,EK_UNARY: return _trust_expr_safe(ctx,e.b)
+ if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD,EK_GENERIC_REF: return expr(e.a)
+ if e.kind==EK_BINARY: return expr(e.b)&&expr(e.c)
+ if e.kind in EK_COALESCE,EK_INDEX: return expr(e.a)&&expr(e.b)
+ if e.kind in EK_CAST,EK_UNARY: return expr(e.b)
  if e.kind==EK_CALL:
-  if !_trust_expr_safe(ctx,e.a): return false
-  for i..ctx.explicit_args(&e): if !_trust_expr_safe(ctx,ctx.cargs[e.d+i].val): return false
+  if !expr(e.a): return false
+  for i..ctx.explicit_args(&e): if !expr(ctx.cargs[e.d+i].val): return false
   return true
- if e.kind==EK_INDEX: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)
- if e.kind==EK_SLICE: return _trust_expr_safe(ctx,e.a)&&_trust_expr_safe(ctx,e.b)&&_trust_expr_safe(ctx,e.c)
- if e.kind==EK_CHAINED:
-  for i..e.b: if !_trust_expr_safe(ctx,ctx.ids[e.a+i]): return false
+ if e.kind==EK_SLICE: return expr(e.a)&&expr(e.b)&&expr(e.c)
+ if e.kind in EK_CHAINED,EK_ARRAY:
+  for i..e.b: if !expr(ctx.ids[e.a+i]): return false
   return true
  if e.kind==EK_IN:
-  if !_trust_expr_safe(ctx,e.a): return false
-  for i..e.c: if !_trust_expr_safe(ctx,ctx.ids[e.b+i]): return false
+  if !expr(e.a): return false
+  for i..e.c: if !expr(ctx.ids[e.b+i]): return false
   return true
  if e.kind==EK_STRUCT:
-  for i..e.c: if !_trust_expr_safe(ctx,ctx.lfields[e.b+i].val): return false
-  return true
- if e.kind==EK_ARRAY:
-  for i..e.b: if !_trust_expr_safe(ctx,ctx.ids[e.a+i]): return false
+  for i..e.c: if !expr(ctx.lfields[e.b+i].val): return false
   return true
  if e.kind==EK_IF:
   b=ctx.ifs[e.a]
-  if !_trust_expr_safe(ctx,b.cond)||!_trust_block_safe(ctx,b.th_s,b.th_n,0)||!_trust_block_safe(ctx,b.eb_s,b.eb_n,0): return false
+  if !expr(b.cond)||!block(b.th_s,b.th_n,0)||!block(b.eb_s,b.eb_n,0): return false
   for i..b.el_n:
    part=ctx.elifs[b.el_s+i]
-   if !_trust_expr_safe(ctx,part.cond)||!_trust_block_safe(ctx,part.b_s,part.b_n,0): return false
+   if !expr(part.cond)||!block(part.b_s,part.b_n,0): return false
   return true
  if e.kind==EK_MATCH:
-  if !_trust_expr_safe(ctx,e.a): return false
+  if !expr(e.a): return false
   for i..e.c:
    arm=ctx.arms[e.b+i]
-   if !_trust_block_safe(ctx,arm.b_s,arm.b_n,0): return false
+   if !block(arm.b_s,arm.b_n,0): return false
   return true
- if e.kind==EK_TRUST: return _trust_block_safe(ctx,e.a,e.b,0)
+ if e.kind==EK_TRUST: return block(e.a,e.b,0)
  if e.kind==EK_CATCH:
-  if !_trust_expr_safe(ctx,e.a): return false
+  if !expr(e.a): return false
   for i..e.c:
    arm=ctx.carms[e.b+i]
-   if arm.b_n==0||!_trust_catch_safe(ctx,arm.b_s,arm.b_n): return false
+   if arm.b_n==0||!handler(arm.b_s,arm.b_n): return false
   return true
  if e.kind==EK_FSTR:
   for i..e.c:
    item=ctx.ids[e.a+i]
-   if !_trust_expr_safe(ctx,item): return false
+   if !expr(item): return false
   return true
  true
 
-_trust_block_safe(ctx const *Ctx,start,count,loops uint) bool:
+_Scope.block(start,count,loops uint) bool:
  for i..count:
   st=ctx.stmts[ctx.ids[start+i]]
   if st.kind in SK_RETURN,SK_FAIL,SK_WITH: return false
   if st.kind==SK_BREAK||st.kind==SK_CONT:
    if loops==0: return false
-  if st.kind==SK_EXPR:
-   if !_trust_expr_safe(ctx,st.a): return false
+  if st.kind in SK_EXPR,SK_INCDEC,SK_USE:
+   if !expr(st.a): return false
   elif st.kind==SK_DECL:
-   if !_trust_expr_safe(ctx,st.b): return false
+   if !expr(st.b): return false
   elif st.kind==SK_ASSIGN:
-   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
-  elif st.kind==SK_INCDEC:
-   if !_trust_expr_safe(ctx,st.a): return false
+   if !expr(st.a)||!expr(st.c): return false
   elif st.kind==SK_GUARD:
    if st.b==GK_RETURN||st.b==GK_FAIL||((st.b==GK_BREAK||st.b==GK_CONT)&&loops==0): return false
-   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
+   if !expr(st.a)||!expr(st.c): return false
   elif st.kind==SK_IF:
    b=ctx.ifs[st.a]
-   if !_trust_expr_safe(ctx,b.cond)||!_trust_block_safe(ctx,b.th_s,b.th_n,loops)||!_trust_block_safe(ctx,b.eb_s,b.eb_n,loops): return false
+   if !expr(b.cond)||!block(b.th_s,b.th_n,loops)||!block(b.eb_s,b.eb_n,loops): return false
    for j..b.el_n:
     part=ctx.elifs[b.el_s+j]
-    if !_trust_expr_safe(ctx,part.cond)||!_trust_block_safe(ctx,part.b_s,part.b_n,loops): return false
+    if !expr(part.cond)||!block(part.b_s,part.b_n,loops): return false
   elif st.kind==SK_MATCH:
-   if !_trust_expr_safe(ctx,st.a): return false
+   if !expr(st.a): return false
    for j..st.c:
     arm=ctx.arms[st.b+j]
-    if !_trust_block_safe(ctx,arm.b_s,arm.b_n,loops): return false
+    if !block(arm.b_s,arm.b_n,loops): return false
   elif st.kind==SK_WHILE:
-   if !_trust_expr_safe(ctx,st.a)||!_trust_block_safe(ctx,st.b,st.c,loops+1): return false
-  elif st.kind==SK_FOR_RANGE:
-   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.b)||!_trust_expr_safe(ctx,st.filter)||!_trust_block_safe(ctx,st.c,st.d,loops+1): return false
-  elif st.kind==SK_FOR_ITER:
-   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.b)||!_trust_expr_safe(ctx,st.filter)||!_trust_block_safe(ctx,st.c,st.d,loops+1): return false
+   if !expr(st.a)||!block(st.b,st.c,loops+1): return false
+  elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
+   if !expr(st.a)||!expr(st.b)||st.kind==SK_FOR_RANGE&&!expr(st.filter)||!block(st.c,st.d,loops+1): return false
   elif st.kind==SK_UNPACK:
-   if !_trust_expr_safe(ctx,st.c): return false
-  elif st.kind==SK_USE:
-   if !_trust_expr_safe(ctx,st.a): return false
+   if !expr(st.c): return false
   elif st.kind in SK_TRUST,SK_DEFER:
    // Nested trust keeps its surrounding loop context. A defer starts a new
    // control context and can use only loops inside its own body.
-   if !_trust_block_safe(ctx,st.a,st.b,if st.kind==SK_TRUST: loops else: 0): return false
+   if !block(st.a,st.b,if st.kind==SK_TRUST: loops else: 0): return false
   elif st.kind!=SK_BREAK&&st.kind!=SK_CONT: return false
  true
 
 // Error arms may finish with `fail` while the surrounding trust expression
 // still returns its value. Keep this allowance local to catch arms.
-_trust_catch_safe(ctx const *Ctx,start,count uint) bool:
+_Scope.handler(start,count uint) bool:
  for i..count:
   st=ctx.stmts[ctx.ids[start+i]]
   if st.kind==SK_FAIL: continue
   if st.kind==SK_EXPR:
-   if !_trust_expr_safe(ctx,st.a): return false
+   if !expr(st.a): return false
   elif st.kind==SK_ASSIGN:
-   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
+   if !expr(st.a)||!expr(st.c): return false
   elif st.kind==SK_DECL:
-   if !_trust_expr_safe(ctx,st.b): return false
+   if !expr(st.b): return false
   else: return false
  true
 
@@ -129,12 +121,17 @@ _trust_name_used(source str,line,salt uint) bool:
 
 expression(use v *View,e Expr) uses alloc:
  with tree
- if e.b==0||!_trust_block_safe(tree,e.a,e.b,0) {raw=true;return}
+ scope=_Scope{ctx=tree =in_test}
+ if e.b==0||!scope.block(e.a,e.b,0) {raw=true;return}
  last=stmts[ids[e.a+e.b-1]]
  if last.kind!=SK_EXPR&&last.kind!=SK_IF&&last.kind!=SK_MATCH {raw=true;return}
+ result=NO
  if lang==GO&&last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL:
-  call=exprs[last.a];di=view_names.declaration(v,call)
-  if di==NO||fndecls[di].ret!=NO {raw=true;return}
+  di=view_names.declaration(v,exprs[last.a])
+  if di==NO {raw=true;return}
+  f=fndecls[di]
+  if f.fallible||sigs.is_void_te(tree,f.ret) {raw=true;return}
+  if f.tp_n==0&&f.rtp_n==0: result=f.ret
  if lang==PY:
   // A Python helper can only replace a whole statement value.
   view_layout.flush(v)
@@ -170,9 +167,11 @@ expression(use v *View,e Expr) uses alloc:
   return
  if lang==GO:
   v.put(if e.flag: "trust_arena(" else: "trust(")
-  v.put("func() auto");v.begin()
+  v.put("func() ")
+  if result==NO: v.put("auto") else: view_go.result_type(v,result)
+  v.begin()
   fall=go_fallible;opt=optional_result;ret=go_ret
-  go_fallible=false;optional_result=false;go_ret=NO
+  go_fallible=false;optional_result=false;go_ret=result
   view_block.render(v,e.a,e.b,true)
   go_fallible=fall;optional_result=opt;go_ret=ret
   v.end_block();v.put("())")

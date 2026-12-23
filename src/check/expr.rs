@@ -102,7 +102,11 @@ impl Checker<'_> {
                         let readonly = matches!(self.types.get(bt), Ty::Slice { is_const: true, .. } | Ty::Ptr { is_const: true, .. })
                             || exp_in.is_some_and(|t| matches!(self.types.get(t), Ty::Slice { is_const: true, .. }));
                         let mutable_view = vb.is_some() && matches!(self.types.get(bt), Ty::Ptr { is_const: false, .. });
-                        let frozen = !readonly && !mutable_view && (self.const_arr_exprs.contains(base) || self.is_const_lvalue(arena, ctx, *base));
+                        let (is_c, packed) = self.place_qualifiers(arena, ctx, *base);
+                        if ctx.report && matches!(self.types.get(bt), Ty::Array { .. }) && (self.packed_arr_exprs.contains(base) || packed && self.types.layout(et).align > 1) {
+                            self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+                        }
+                        let frozen = !readonly && !mutable_view && (self.const_arr_exprs.contains(base) || is_c);
                         if frozen && exp_in.is_some() && ctx.report && !ctx.in_trust && !ctx.declares_mem {
                             self.emit_e114(id, span, "cannot slice immutable 'const' storage into mutable slice".into());
                         }
@@ -115,26 +119,36 @@ impl Checker<'_> {
                 let is_if = self.types.is_iface(tt);
                 let it = self.check_expr(arena, ctx, *inner, (is_if || tt == self.types.str_).then_some(tt));
                 if is_if { self.check_compat_expr(arena, ctx, *inner, it, tt, span); }
-                else if self.cast_needs_mem(arena, ctx, *inner, it, tt) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
+                else {
+                    if ctx.report && self.packed_arr_exprs.contains(inner) && self.types.is_slice_like(self.types.unwrap_opts(tt)) {
+                        self.diags.error("E116", span, "cannot slice unaligned packed struct field");
+                    }
+                    if self.cast_needs_mem(arena, ctx, *inner, it, tt) { ctx.used_effects = ctx.used_effects.union(Effects::MEM); }
+                }
                 tt
             }
             Expr::StructLit { ty, fields } => self.check_struct_lit(arena, ctx, ty.as_ref(), fields, expected, id),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => {
                 let p = IfParts { cond_bind, cond: *cond, then_body, elifs, else_body };
                 let r = self.check_if(arena, ctx, &p, expected, None);
-                if self.block_has_const_arr(arena, then_body) || self.block_has_const_arr(arena, else_body)
-                    || elifs.iter().any(|(_, _, b)| self.block_has_const_arr(arena, b))
-                { self.const_arr_exprs.insert(id); }
+                let fl = self.block_arr_flags(arena, then_body) | self.block_arr_flags(arena, else_body)
+                    | elifs.iter().fold(0, |a, (_, _, b)| a | self.block_arr_flags(arena, b));
+                if fl & 1 != 0 { self.const_arr_exprs.insert(id); }
+                if fl & 2 != 0 { self.packed_arr_exprs.insert(id); }
                 r
             }
             Expr::MatchExpr { scrut, arms } => {
                 let r = self.check_match(arena, ctx, *scrut, arms, expected, true);
-                if arms.iter().any(|a| self.block_has_const_arr(arena, &a.body)) { self.const_arr_exprs.insert(id); }
+                let fl = arms.iter().fold(0, |a, arm| a | self.block_arr_flags(arena, &arm.body));
+                if fl & 1 != 0 { self.const_arr_exprs.insert(id); }
+                if fl & 2 != 0 { self.packed_arr_exprs.insert(id); }
                 r
             }
             Expr::Trust { is_arena, body } => {
                 let r = self.check_trust_block(arena, ctx, *is_arena, body, expected);
-                if self.block_has_const_arr(arena, body) { self.const_arr_exprs.insert(id); }
+                let fl = self.block_arr_flags(arena, body);
+                if fl & 1 != 0 { self.const_arr_exprs.insert(id); }
+                if fl & 2 != 0 { self.packed_arr_exprs.insert(id); }
                 r
             }
             Expr::Try(inner) => {
@@ -152,7 +166,8 @@ impl Checker<'_> {
                 let it = self.check_expr_inner(arena, ctx, *inner, expected, MODE_ALLOW_ERR | MODE_CAUGHT | disc | peer);
                 let mut rem = self.expr_err.get(inner).cloned().unwrap_or_default();
                 let mut unknown = self.expr_has_err[inner.0 as usize] && rem.is_empty();
-                let mut has_ca = self.const_arr_exprs.contains(inner);
+                let it_slice = self.types.is_slice_like(self.types.unwrap_opts(it));
+                let mut fl = u8::from(self.const_arr_exprs.contains(inner)) | (u8::from(self.packed_arr_exprs.contains(inner)) << 1);
                 for arm in arms {
                     if arm.tags.is_empty() { rem.clear(); unknown = false; }
                     for tag in &arm.tags {
@@ -162,7 +177,8 @@ impl Checker<'_> {
                     ctx.push_scope();
                     let at = self.check_block(arena, ctx, &arm.body, (disc == 0 && it != self.types.void).then_some(it));
                     ctx.pop_scope();
-                    has_ca |= self.block_has_const_arr(arena, &arm.body);
+                    let af = self.block_arr_flags(arena, &arm.body);
+                    fl |= if it_slice { af & !2 } else { af };
                     if ctx.report && disc == 0 && it != self.types.void && it != self.types.error && !self.stmts_diverge(arena, &arm.body) {
                         let aspan = arm.body.last().map_or(span, |s| arena.get_stmt(*s).1);
                         if at == self.types.void {
@@ -172,7 +188,8 @@ impl Checker<'_> {
                         }
                     }
                 }
-                if has_ca { self.const_arr_exprs.insert(id); }
+                if fl & 1 != 0 { self.const_arr_exprs.insert(id); }
+                if fl & 2 != 0 { self.packed_arr_exprs.insert(id); }
                 if *propagate && (unknown || !rem.is_empty()) && ctx.in_defer && ctx.report { self.diags.error("E116", span, "'?' cannot exit a 'defer' block"); }
                 if *propagate { ctx.raised_errs.append(&mut rem); } else if unknown || !rem.is_empty() { self.set_expr_err(id, rem); }
                 it
@@ -192,6 +209,7 @@ impl Checker<'_> {
                     unwrapped
                 };
                 if self.const_arr_exprs.contains(lhs) || self.const_arr_exprs.contains(rhs) { self.const_arr_exprs.insert(id); }
+                if self.packed_arr_exprs.contains(lhs) || self.packed_arr_exprs.contains(rhs) { self.packed_arr_exprs.insert(id); }
                 r
             }
             Expr::AddrOf(inner) => {
@@ -221,7 +239,11 @@ impl Checker<'_> {
         if block { (ctx.in_inf_ret_tail, ctx.discard_tail, ctx.tail_mode) = saved_tail; }
         if block && ctx.report && disc == 0 && self.diags.items.len() == before { self.check_value_block(arena, id, ty); }
         self.expr_ty[id.0 as usize] = ty;
-        if matches!(self.types.get(ty), Ty::Array { .. }) && self.is_const_lvalue(arena, ctx, id) { self.const_arr_exprs.insert(id); }
+        if let Ty::Array { inner, .. } = *self.types.get(ty) {
+            let (is_c, packed) = self.place_qualifiers(arena, ctx, id);
+            if is_c { self.const_arr_exprs.insert(id); }
+            if packed && self.types.layout(inner).align > 1 { self.packed_arr_exprs.insert(id); }
+        }
         if ctx.report && mode & (MODE_ALLOW_ERR | MODE_DISCARD) == 0 && self.expr_has_err[id.0 as usize] && let Some(errs) = self.expr_err.get(&id)
         { super::sigs::emit_e112(self.sm, self.diags, e, span, errs, mode & MODE_CAUGHT != 0); }
         ty

@@ -270,6 +270,19 @@ go_vec_type_element(ctx const *Ctx,id uint) uint:
  if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(ctx,t.s): return ctx.ids[t.a]
  NO
 
+// A positional field uses its original slot, even after a named field.
+// An imported record can share a name with a local declaration.
+pkg local_field(ctx const *Ctx,ty uint,name str,index uint=NO) ?Field:
+ if ty>=ctx.tys.len: return none
+ t=ctx.tys[ty]
+ if t.kind==TE_PTR: t=ctx.tys[t.a]
+ owner=if t.kind==TE_NAMED: t.s elif t.kind==TE_GENERIC&&t.s.len==0: t.s2 else: return none
+ for d in ctx.decls:
+  if d.kind!=DK_STRUCT||d.name!=owner: continue
+  if index!=NO: return if index<d.d: ctx.fields[d.c+index] else: none
+  for j..d.d: if ctx.fields[d.c+j].name==name: return ctx.fields[d.c+j]
+ none
+
 pkg expr_type(use v *View,id uint) uint:
  with tree
  if id==NO||id>=exprs.len: return NO
@@ -282,14 +295,7 @@ pkg expr_type(use v *View,id uint) uint:
     if d.kind!=DK_STRUCT||d.name!=receiver: continue
     for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
  if e.kind==EK_FIELD:
-  ty=expr_type(v,e.a)
-  if ty>=tys.len: return NO
-  t=tys[ty]
-  if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return NO;t=tys[ty]}
-  owner=if t.kind==TE_NAMED: t.s elif t.kind==TE_GENERIC: t.s2 else: ""
-  for d in decls:
-   if d.kind!=DK_STRUCT||d.name!=owner: continue
-   for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
+  if field=local_field(tree,expr_type(v,e.a),e.s): return field.ty
  if e.kind==EK_INDEX:
   ty=expr_type(v,e.a)
   if ty<tys.len:

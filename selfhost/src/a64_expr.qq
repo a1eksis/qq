@@ -30,7 +30,7 @@ emit_addr(g *AGen, eid uint) uses alloc mem:
   elif is_addr(g, ex.a): emit_addr(g, ex.a)
   else: emit_val(g, ex.a, 0)
   g.a.add_sub_const(0, 0, off, 16, false); return
- if ex.kind == EK_INDEX && !ex.flag { a64_chk.emit_idx_addr(g, eid, ex, ei.ty); return }
+ if ex.kind == EK_INDEX && !ex.flag { _=a64_chk.emit_idx_addr(g, eid, ex, ei.ty); return }
  if !is_scalar(g.sm, ei.ty) { emit_val(g, eid, 0); return }
  ts = alloc_tmp_ty(g, ei.ty); emit_val(g, eid, 0); st_fp_scalar(g, 0, ts, ei.ty); fp_addr(g, 0, ts)
 
@@ -371,17 +371,9 @@ _emit_chained(g *AGen, ex Expr):
 _emit_chk_idx(g *AGen, ex Expr, ty, dst uint):
  d = if dst != 0: dst else: alloc_tmp_ty(g, ty)
  fp_addr(g, 14, d); emit_zero(g, 14, g.sm.ty_size(ty))
- bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]
- emit_val(g, ex.a, 0)
- bs = alloc_tmp(g, 8, 8); st64_fp(g, 0, bs)
- emit_coerce(g, ex.b, T_U64, 0)
- ld64_fp(g, 1, bs)
- if bty.kind == K_ARRAY: g.a.mov_imm64(16, bty.b) else: g.a.ldr_uoff(16, 1, 8, 8)
- g.a.cmp(0, 16); j_oob = g.a.reserve()
- if bty.kind != K_ARRAY: g.a.ldr_uoff(1, 1, 8, 0)
  inn = g.sm.unwrap_opt(ty); esz = g.sm.ty_size(inn)
- a64_chk.emit_scale_add(&g.a, 15, 1, 0, 16, esz)
- fp_addr(g, 14, d); emit_copy(g, 14, 15, esz)
+ j_oob = a64_chk.emit_idx_addr(g, NO, ex, inn)
+ fp_addr(g, 14, d); emit_copy(g, 14, 0, esz)
  fp_addr(g, 14, d); g.a.add_sub_const(14, 14, esz, 16, false)
  g.a.movz(1, 1, 0); g.a.str_uoff(1, 14, 1, 0)
  g.a.patch_cc_here(j_oob, a64_asm.CC_HS)

@@ -33,3 +33,23 @@ emit(g *RGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
    emit_scale_add(&g.a, T0, T2, g.sm.ty_size(g.sm.elem_ty(ty)))
  elif ptr: g.a.mv(T0, A0)
  fp_addr(g, A0, d); st_fat_pair(&g.a, A0, T0, T1)
+
+pkg emit_chk_idx(g *RGen, ex Expr, ty, dst uint) uses alloc mem:
+ d = if dst != 0: dst else: alloc_tmp_ty(g, ty); emit_zero_fp(g, d, g.sm.ty_size(ty))
+ bty = g.sm.tys[g.sm.einfo[ex.a].ty]
+ if g.a.rv64: rv64_expr.emit_val(g, ex.a, 0) else: rv32_expr.emit_val(g, ex.a, 0)
+ ps = alloc_w(g); ls = 0
+ if bty.kind == K_ARRAY: st_w_fp(g, A0, ps)
+ else:
+  ls = alloc_w(g); ld_fat_pair(&g.a, T0, T1, A0)
+  st_w_fp(g, T0, ps); st_w_fp(g, T1, ls)
+ _slice_bound(g, ex.b, false)
+ high = if g.a.rv64: NO else: g.a.b_fwd(BR_NE, A1, ZERO)
+ if bty.kind == K_ARRAY: g.a.li(T1, bty.b) else: ld_w_fp(g, T1, ls)
+ skip = g.a.b_fwd(BR_GEU, A0, T1)
+ ld_w_fp(g, T0, ps)
+ esz = g.sm.ty_size(g.sm.unwrap_opt(ty)); emit_scale_add(&g.a, A0, T0, esz)
+ fp_addr(g, T1, d); emit_copy(g, T1, A0, esz)
+ g.a.li(T0, 1); fp_addr(g, T1, d); g.a.store_sz(T0, T1, esz as int, 1)
+ if high != NO: g.a.patch_j_here(high)
+ g.a.patch_j_here(skip); fp_addr(g, A0, d)

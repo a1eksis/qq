@@ -1,7 +1,11 @@
-"""Call and slice operands evaluate once in source order."""
+"""Call, index and slice operands evaluate once in source order."""
 from . import ALL_RT_INTERP_PROFILES, Case
 
 VIEW_ORDER = """import std/vec
+import std/str
+
+at(v *vec.Vec<uint>, i uint) ?uint: v?[i]
+byte_at(v *str.Buf, i uint) ?byte: v?[i]
 
 main() uses sync alloc mem panic:
  use v=vec.zeros<uint>(4)
@@ -15,10 +19,20 @@ main() uses sync alloc mem panic:
  ok=view.len==3 && view[2]==31 && v.ptr==other.ptr
  v.ptr=saved
  assert(ok)
-
+ assert(at(&v,2)==31 && at(&v,3)==none)
+ sample=v?[trust { atomic_sub(&v.len,1) } - 1]
+ assert((sample ?? 0)==31 && v.len==2)
+ assert(v?[2]==none && v?[0x1_0000_0000]==none)
+ use b=str.buf_with_cap(3); b.push("qq")
+ assert(byte_at(&b,1)=='q' && byte_at(&b,2)==none)
 """
 
 CASES = [
+    Case(
+        "checked_index_raw_pointer", "spatial", "check", "err:E116",
+        "read(p *byte, i uint) ?byte uses mem: p?[i]\n",
+        must_contain=("checked indexing requires a length",), selfhost_strict=True,
+    ),
     Case(
         "view_evaluation_order", "spatial", "run", "pass", VIEW_ORDER,
         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,

@@ -169,7 +169,7 @@ _emit_val(g *RGen, eid, dst uint):
   owner = alloc_tmp_ty(g, g.sm.einfo[ex.a].ty); _emit_val(g, ex.a, owner); emit_field_drop(g, owner, ei, cf, dst); return
  if k == EK_INDEX:
   cb = g.clean.len
-  if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: _emit_chk_idx(g, ex, ei.ty, dst)
+  if !ex.flag: _load_lval(g, eid, ei.ty, dst) else: rv_slice.emit_chk_idx(g, ex, ei.ty, dst)
   if g.clean.len > cb: rv32_call.emit_index_drop(g, cb, !ex.flag && is_i64(g.sm, ei.ty))
   return
  if k == EK_SLICE { rv_slice.emit(g, eid, ex, ei.ty, dst); return }
@@ -329,18 +329,6 @@ _emit_in(g *RGen, ex Expr):
  g.a.li(A0, 0); j_end = g.a.j_fwd()
  for h in hits: g.a.patch_j_here(h)
  g.a.li(A0, 1); g.a.patch_j_here(j_end)
-
-_emit_chk_idx(g *RGen, ex Expr, ty, dst uint):
- d = if dst != 0: dst else: alloc_tmp_ty(g, ty); emit_zero_fp(g, d, g.sm.ty_size(ty))
- bty = g.sm.tys[g.sm.einfo[ex.a].ty]; emit_val(g, ex.a, 0); bs = alloc_tmp(g, 4, 4); st_w_fp(g, A0, bs)
- emit_coerce(g, ex.b, T_U64, 0); j_oob_hi = g.a.b_fwd(BR_NE, A1, ZERO); ld_w_fp(g, T0, bs)
- if bty.kind == K_ARRAY: g.a.li(T1, bty.b) else: g.a.lw(T1, T0, 8)
- j_oob = g.a.b_fwd(BR_GEU, A0, T1)
- if bty.kind != K_ARRAY: g.a.lw(T0, T0, 0)
- esz = g.sm.ty_size(g.sm.unwrap_opt(ty)); emit_scale_add(&g.a, A0, T0, esz)
- fp_addr(g, T1, d); emit_copy(g, T1, A0, esz)
- g.a.li(T0, 1); fp_addr(g, T1, d); g.a.store_sz(T0, T1, esz as int, 1)
- g.a.patch_j_here(j_oob_hi); g.a.patch_j_here(j_oob); fp_addr(g, A0, d)
 
 _emit_coalesce(g *RGen, ex Expr, ty, dst uint):
  if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { emit_val(g, ex.a, dst); return }

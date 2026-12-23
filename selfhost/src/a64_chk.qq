@@ -125,13 +125,14 @@ _emit_idx_chk_imm(g *AGen, lr, c, alen uint, is_arr, is_raw_ptr bool) uses alloc
  if !is_arr && !is_raw_ptr { g.a.cmp_imm(lr, c); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LS, 0) }
  elif is_arr { g.a.movz(0, c, 0); emit_bounds_imm(g, 0, alen) }
 
-/// Emits address of `EK_INDEX` (`!ex.flag`) into `X0`, trapping `TRAP_BOUNDS` unless elided or raw pointer.
+/// Emit the element address in X0. Optional indexing returns the pending out-of-bounds
+/// branch to its caller. Ordinary indexing traps unless the check is elided.
 /// Preserves `X3..X13` on the returning path and evaluates `ex.a` and `ex.b` strictly once left-to-right.
-emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
+emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uint uses alloc mem:
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; esz = sm.ty_size(ety)
- chk = idx_needs_chk(g, eid, ex); is_arr = bty.kind == tys.K_ARRAY
+ chk = ex.flag || idx_needs_chk(g, eid, ex); is_arr = bty.kind == tys.K_ARRAY
  is_raw_ptr = bty.kind == tys.K_PTR && sm.vec_buf_elem(bt) == NO
- c = a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
+ c = if ex.flag: NO else: a64_reg.small_imm(sm, ex.b); pr_i = a64_reg.pinned_of(g, ex.b)
  simp = c <= 0xfff || pr_i != 0 || a64_reg.can_simple(sm, ex.b, sm.einfo[ex.b].ty)
  bp = if is_raw_ptr: a64_reg.pinned_of(g, ex.a) elif is_arr && sm.ctx.exprs[ex.a].kind == EK_DEREF: a64_reg.pinned_read(g, sm.ctx.exprs[ex.a].a) else: 0
  bp_keep = bp != 0 && (simp || (is_raw_ptr && bp >= 19) || a64_opt.is_call_free(sm, g.cur_fn, ex.b))
@@ -140,7 +141,7 @@ emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
  br = if bp_keep: bp elif use_esp: 9 + g.esp else: 1
  lr = if use_esp && need == 2: 10 + g.esp else: 15
  _emit_idx_base(g, ex.a, br, lr, is_raw_ptr, is_arr, chk, bp_keep)
- if c <= 0xfff { if chk: _emit_idx_chk_imm(g, lr, c, bty.b, is_arr, is_raw_ptr); g.a.add_sub_const(0, br, c * esz, 16, false); return }
+ if c <= 0xfff { if chk: _emit_idx_chk_imm(g, lr, c, bty.b, is_arr, is_raw_ptr); g.a.add_sub_const(0, br, c * esz, 16, false); return NO }
  ir = pr_i
  if ir == 0:
   if simp { _= a64_reg.try_emit_simple(g, ex.b, 0); ir = 0 }
@@ -153,8 +154,12 @@ emit_idx_addr(g *AGen, eid uint, ex Expr, ety uint) uses alloc mem:
    emit_val(g, ex.b, 0)
    if ls != 0: ld64_fp(g, 15, ls)
    ld64_fp(g, 1, bs); br = 1; lr = 15; ir = 0
- if chk && !is_raw_ptr { if is_arr: emit_bounds_imm(g, ir, bty.b) else: emit_bounds_reg(g, ir, lr) }
- emit_scale_add(&g.a, 0, br, ir, 16, esz)
+ skip = NO
+ if ex.flag:
+  if is_arr: g.a.mov_imm64(lr, bty.b)
+  g.a.cmp(ir, lr); skip = g.a.reserve()
+ elif chk && !is_raw_ptr { if is_arr: emit_bounds_imm(g, ir, bty.b) else: emit_bounds_reg(g, ir, lr) }
+ emit_scale_add(&g.a, 0, br, ir, 16, esz); skip
 
 /// Fast-paths checked scalar `EK_INDEX` (`!ex.flag`) directly into `rd` via `ldr [br, ir, lsl #s]` / `ldr [br, #off]`.
 try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:

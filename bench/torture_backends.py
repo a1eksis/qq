@@ -934,6 +934,9 @@ main() word uses mem:
  h = h * 31 + ((i32min / id_i32(-1)) as uint)
  h = h * 31 + ((i32min % id_i32(-1)) as uint)
  shs = [id_u(0), id_u(1), id_u(31), id_u(32), id_u(33), id_u(63), id_u(64), id_u(65)]
+ sub = shs[1..7]
+ if shs?[id_u(0x1_0000_0002)] != none || sub?[id_u(0x1_0000_0002)] != none: return 0
+ if (sub?[id_u(2)] ?? 0) != 32 || sub?[id_i(-1)] != none: return 0
  u = id_u(0xfedcba9876543211); si = id_i(-0x123456789abcdef)
  w = u as word
  if narrow(w) != 0 || (w << 63) != 0 || (i32min >> 32) != -1: return 0

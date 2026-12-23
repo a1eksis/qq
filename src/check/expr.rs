@@ -72,6 +72,9 @@ impl Checker<'_> {
                 let vb = self.vec_buf_elem(bt);
                 if vb.is_none() && matches!(self.types.get(bt), Ty::Ptr { .. }) {
                     ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+                    if *checked && ctx.report {
+                        self.diags.error("E116", span, "checked indexing requires a length, but raw pointers have none");
+                    }
                 }
                 let et_opt = vb.map(|x| x.2).or_else(|| self.types.elem_ty(bt));
                 if et_opt.is_some() { self.check_bound(arena, ctx, *idx, "index"); }

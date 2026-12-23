@@ -122,18 +122,28 @@ emit_ind_call(g *WGen, ex Expr, cty_id, dst uint) uses alloc mem:
  g.has_call = true; call_ind(&g.b, get_ind_tid(g, ind_sig_key(g, cty_id)))
  if hs: fp_addr(g, sd)
 
+// Push the pointer and, when needed, the length before evaluating indices or bounds.
+_push_view(g *WGen, ex Expr, need_len bool) uses alloc mem:
+ bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]
+ if bty.kind == K_ARRAY || (bty.kind == K_PTR && g.sm.vec_buf_elem(bt) == NO):
+  wasm_expr.emit_val(g, ex.a, NO)
+  if ex.kind == EK_SLICE && bty.kind == K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
+  if need_len: i64c(&g.b, if bty.kind == K_ARRAY: bty.b else: 0)
+ else:
+  off = wasm_expr.emit_val_i32_off(g, ex.a)
+  if need_len: ltee(&g.b, g.ti0)
+  mem_op(&g.b, I64_LD, 0, off)
+  if need_len { lget(&g.b, g.ti0); mem_op(&g.b, I64_LD, 0, off + 8) }
+
 emit_chk_idx(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
  d = if dst != NO: dst else: alloc_tmp_ty(g, ty)
  emit_zero_fp(g, d, g.sm.ty_size(ty))
- bty = g.sm.tys[g.sm.einfo[ex.a].ty]
- bs = wasm_reg.alloc_i64(g); wasm_expr.emit_val(g, ex.a, NO); w_lset(g, bs)
- wasm_expr.emit_coerce(g, ex.b, tys.T_U64, NO); ltee(&g.b, g.t0)
- if bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
- else { w_lget(g, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
- wasm_enc.op(&g.b, I64_LT_U); begin_if(g, VOID)
+ _push_view(g, ex, true)
+ wasm_expr.emit_coerce(g, ex.b, T_U64, NO); ltee(&g.b, g.t0)
+ wasm_enc.op(&g.b, I64_GT_U); lset(&g.b, g.ti0); lset(&g.b, g.t1)
+ lget(&g.b, g.ti0); begin_if(g, VOID)
  esz = g.sm.ty_size(g.sm.unwrap_opt(ty)); fp_addr_i32(g, d)
- lget(&g.b, bs)
- if bty.kind != tys.K_ARRAY { wasm_enc.op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD, 0, 0) }
+ lget(&g.b, g.t1)
  lget(&g.b, g.t0); i64c(&g.b, esz); wasm_enc.op(&g.b, I64_MUL); wasm_enc.op(&g.b, I64_ADD)
  wasm_enc.op(&g.b, I32_WRAP); emit_copy_n(g, esz)
  lget(&g.b, g.fp_loc); i64c(&g.b, 1); mem_op(&g.b, I64_ST8, 0, d + esz)
@@ -144,18 +154,7 @@ emit_slice(g *WGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
  has_lo = ex.b != NO; has_hi = ex.c != NO
  check = !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || is_vb) && (has_lo || has_hi)
- need_len = !has_hi || check
- // Keep the source pointer and length on the stack before either bound can modify the header.
- lget(&g.b, g.fp_loc)
- if bty.kind == K_ARRAY || (bty.kind == K_PTR && !is_vb):
-  wasm_expr.emit_val(g, ex.a, NO)
-  if bty.kind == K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
-  if need_len: i64c(&g.b, if bty.kind == K_ARRAY: bty.b else: 0)
- else:
-  off = wasm_expr.emit_val_i32_off(g, ex.a)
-  if need_len: ltee(&g.b, g.ti0)
-  mem_op(&g.b, I64_LD, 0, off)
-  if need_len { lget(&g.b, g.ti0); mem_op(&g.b, I64_LD, 0, off + 8) }
+ lget(&g.b, g.fp_loc); _push_view(g, ex, !has_hi || check)
  if has_lo: wasm_expr.emit_coerce(g, ex.b, T_U64, NO)
  if has_hi { wasm_expr.emit_coerce(g, ex.c, T_U64, NO); lset(&g.b, g.t1) }
  if has_lo: w_lset(g, g.t0)

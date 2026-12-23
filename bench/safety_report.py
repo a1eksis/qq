@@ -213,6 +213,31 @@ test "private": trust {_=unused()}
     assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
     assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
     assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    # A safe caller can sort through a callback without inheriting `mem` effects.
+    d = report('import std/vec\nsort(v *vec.Vec<uint>):\n'
+               ' v.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)\n'
+               ' v.reverse()\n v.sort_by_key(|a| *a)\n'
+               'sort_str(v *vec.Vec<str>): v.sort_by_key(|a| *a)\n'
+               'main() uses alloc:\n v=vec.new<uint>()\n for i..128: v.push(127-i)\n sort(&v)\n'
+               ' s=vec.new<str>()\n s.push("z")\n s.push("a")\n sort_str(&s)\n')
+    assert d["ok"] and d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
+    sort_fns = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert {"vec.Vec.sort_by", "vec.Vec.sort_by_key"} <= sort_fns, sort_fns
+    assert all(r["is_std"] and r["file"] in {"std/vec.qq", "std/sort.qq"} for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    for header, call in (("Vec<T>.sort_by(", "cmp("), ("Vec<T>.sort_by_key", "key(")):
+        body = (ROOT / "std/vec.qq").read_text().split(header, 1)[1].split("\n/// ", 1)[0]
+        trusted = None
+        braced = 0
+        for line in body.splitlines():
+            indent = len(line) - len(line.lstrip())
+            if trusted is not None and indent <= trusted: trusted = None
+            if line.strip() == "trust:": trusted = indent
+            if call in line:
+                assert trusted is None and braced == 0, line
+                if "trust {" in line and line.index("trust {") < line.index(call):
+                    span = line[line.index("trust {"):line.index(call)]
+                    assert span.count("{") <= span.count("}"), line
+            if "trust {" in line or braced: braced += line.count("{") - line.count("}")
     # Capacity checks share one package-private OOM trap across stdlib modules.
     d = report("""import std/vec
 import std/str

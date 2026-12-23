@@ -210,68 +210,80 @@ Vec<T>._swap(i,j uint):
  trust { pi=ptr+i*T.size; pj=ptr+j*T.size; t=load(pi); *pi=load(pj); *pj=t }
 
 Vec<T>._heap_sort(lo,hi uint,cmp Fn(const *T,const *T) int):
- n=hi-lo; i=n>>1; end=n
- trust:
-  p=ptr as const *T
-  while end>1:
-   if i>0: i--
-   else { end--; _swap(lo,lo+end) }
-   root=i
-   while root<(end>>1):
-    ch=root*2+1
-    if ch+1<end&&cmp(p+(lo+ch)*T.size,p+(lo+ch+1)*T.size)<0: ch++
-    if cmp(p+(lo+root)*T.size,p+(lo+ch)*T.size)>=0: break
-    _swap(lo+root,lo+ch); root=ch
+ n=hi-lo; i=n>>1; end=n; p=trust { ptr as const *T }
+ while end>1:
+  if i>0: i--
+  else { end--; _swap(lo,lo+end) }
+  root=i
+  while root<(end>>1):
+   ch=root*2+1
+   if ch+1<end&&cmp(trust { p+(lo+ch)*T.size },trust { p+(lo+ch+1)*T.size })<0: ch++
+   if cmp(trust { p+(lo+root)*T.size },trust { p+(lo+ch)*T.size })>=0: break
+   _swap(lo+root,lo+ch); root=ch
 
 /// In-place O(n log n) branchless block-introsort (zero allocation).
 Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
  if len<=1||T.size==0: return
- trust:
-  p=ptr as const *T
-  if len>16:
-   slo uint[64]; shi uint[64]; sdep byte[64]
-   ol byte[32]; or_ byte[32]
-   sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-   while true:
-    n=hi-lo
-    if n<=16||dep==0:
-     if n>16: _heap_sort(lo,hi,cmp)
-     if sp==0: break
-     sp--; lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp]; continue
-    dep--
-    mid=lo+(n>>1); last=hi-1
-    if cmp(p+mid*T.size,p+lo*T.size)<0: _swap(lo,mid)
-    if cmp(p+last*T.size,p+lo*T.size)<0: _swap(lo,last)
-    if cmp(p+last*T.size,p+mid*T.size)<0: _swap(mid,last)
-    _swap(lo,mid)
-    piv=p+lo*T.size; l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
-    while r-l>=64:
-     if nl==0 { sl=0; for k..32 { ol.ptr[nl]=k as byte; nl+=(cmp(p+(l+k)*T.size,piv)>=0) as uint } }
-     if nr==0 { sr=0; for k..32 { or_.ptr[nr]=k as byte; nr+=(cmp(p+(r-1-k)*T.size,piv)<=0) as uint } }
-     m=if nl<nr: nl else: nr
-     if m>0:
+ p=trust { ptr as const *T }
+ if len>16:
+  slo uint[64]; shi uint[64]; sdep byte[64]
+  ol byte[32]; or_ byte[32]
+  sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
+  while true:
+   n=hi-lo
+   if n<=16||dep==0:
+    if n>16: _heap_sort(lo,hi,cmp)
+    if sp==0: break
+    sp--
+    trust { lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp] }
+    continue
+   dep--
+   mid=lo+(n>>1); last=hi-1
+   if cmp(trust { p+mid*T.size },trust { p+lo*T.size })<0: _swap(lo,mid)
+   if cmp(trust { p+last*T.size },trust { p+lo*T.size })<0: _swap(lo,last)
+   if cmp(trust { p+last*T.size },trust { p+mid*T.size })<0: _swap(mid,last)
+   _swap(lo,mid)
+   piv=trust { p+lo*T.size }; l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
+   while r-l>=64:
+    if nl==0:
+     sl=0
+     for k..32:
+      trust { ol.ptr[nl]=k as byte }
+      nl+=(cmp(trust { p+(l+k)*T.size },piv)>=0) as uint
+    if nr==0:
+     sr=0
+     for k..32:
+      trust { or_.ptr[nr]=k as byte }
+      nr+=(cmp(trust { p+(r-1-k)*T.size },piv)<=0) as uint
+    m=if nl<nr: nl else: nr
+    if m>0:
+     trust:
       pa=ptr+(l+(ol.ptr[sl] as uint))*T.size; pb=ptr+(r-1-(or_.ptr[sr] as uint))*T.size
       t=load(pa); *pa=load(pb)
       for k in 1..m:
        pa=ptr+(l+(ol.ptr[sl+k] as uint))*T.size; *pb=load(pa)
        pb=ptr+(r-1-(or_.ptr[sr+k] as uint))*T.size; *pa=load(pb)
       *pb=t
-     nl-=m; nr-=m; sl+=m; sr+=m
-     if nl==0: l+=32
-     if nr==0: r-=32
-    i=l; j=r
-    while i<j:
-     while i<j&&cmp(p+i*T.size,piv)<0: i++
-     while j>i&&cmp(p+(j-1)*T.size,piv)>0: j--
-     if i>=j: break
-     j--; _swap(i,j); i++
-    k=i-1; _swap(lo,k)
-    if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
-    else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
-  for i in 1..len:
-   if cmp(p+(i-1)*T.size,p+i*T.size)<=0: continue
-   j=i
-   while j>0&&cmp(p+(j-1)*T.size,p+j*T.size)>0 { _swap(j-1,j); j-- }
+    nl-=m; nr-=m; sl+=m; sr+=m
+    if nl==0: l+=32
+    if nr==0: r-=32
+   i=l; j=r
+   while i<j:
+    while i<j&&cmp(trust { p+i*T.size },piv)<0: i++
+    while j>i&&cmp(trust { p+(j-1)*T.size },piv)>0: j--
+    if i>=j: break
+    j--; _swap(i,j); i++
+   k=i-1; _swap(lo,k)
+   if k-lo<hi-k-1:
+    trust { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep }
+    sp++; hi=k
+   else:
+    trust { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep }
+    sp++; lo=k+1
+ for i in 1..len:
+  if cmp(trust { p+(i-1)*T.size },trust { p+i*T.size })<=0: continue
+  j=i
+  while j>0&&cmp(trust { p+(j-1)*T.size },trust { p+j*T.size })>0 { _swap(j-1,j); j-- }
 
 /// Sorts elements in ascending order in place (zero allocation).
 /// Uses Ska radix sort for `uint`/`int`, SWAR introsort for `str`, and introsort for other scalars/floats.
@@ -295,90 +307,112 @@ _cmp_key<K>(a,b K) int:
 Vec<T>.sort_by_key<K>(key Fn(const *T) K):
  if !(K.kind=="str"||K.is_int||K.is_float||K.kind=="bool"): comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
  if len<=1||T.size==0: return
+ p=trust { ptr as const *T }
  if K.kind=="str":
-  trust:
-   p=ptr as const *T
-   if len>16:
-    slo uint[64]; shi uint[64]; sdep byte[64]
-    ol byte[32]; or_ byte[32]
-    sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-    while true:
-     n=hi-lo
-     if n<=16||dep==0:
-      if n>16: _heap_sort(lo,hi,|a,b| sort.cmp_str(key(a),key(b)))
-      if sp==0: break
-      sp--; lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp]; continue
-     dep--
-     mid=lo+(n>>1); last=hi-1
-     if sort.cmp_str(key(p+mid*T.size),key(p+lo*T.size))<0: _swap(lo,mid)
-     if sort.cmp_str(key(p+last*T.size),key(p+lo*T.size))<0: _swap(lo,last)
-     if sort.cmp_str(key(p+last*T.size),key(p+mid*T.size))<0: _swap(mid,last)
-     _swap(lo,mid)
-     pk=key(p+lo*T.size); l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
-     while r-l>=64:
-      if nl==0 { sl=0; for k..32 { ol.ptr[nl]=k as byte; nl+=(sort.cmp_str(key(p+(l+k)*T.size),pk)>=0) as uint } }
-      if nr==0 { sr=0; for k..32 { or_.ptr[nr]=k as byte; nr+=(sort.cmp_str(key(p+(r-1-k)*T.size),pk)<=0) as uint } }
-      m=if nl<nr: nl else: nr
-      if m>0:
+  if len>16:
+   slo uint[64]; shi uint[64]; sdep byte[64]
+   ol byte[32]; or_ byte[32]
+   sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
+   while true:
+    n=hi-lo
+    if n<=16||dep==0:
+     if n>16: _heap_sort(lo,hi,|a,b| sort.cmp_str(key(a),key(b)))
+     if sp==0: break
+     sp--
+     trust { lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp] }
+     continue
+    dep--
+    mid=lo+(n>>1); last=hi-1
+    if sort.cmp_str(key(trust { p+mid*T.size }),key(trust { p+lo*T.size }))<0: _swap(lo,mid)
+    if sort.cmp_str(key(trust { p+last*T.size }),key(trust { p+lo*T.size }))<0: _swap(lo,last)
+    if sort.cmp_str(key(trust { p+last*T.size }),key(trust { p+mid*T.size }))<0: _swap(mid,last)
+    _swap(lo,mid)
+    pk=key(trust { p+lo*T.size }); l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
+    while r-l>=64:
+     if nl==0:
+      sl=0
+      for k..32:
+       trust { ol.ptr[nl]=k as byte }
+       nl+=(sort.cmp_str(key(trust { p+(l+k)*T.size }),pk)>=0) as uint
+     if nr==0:
+      sr=0
+      for k..32:
+       trust { or_.ptr[nr]=k as byte }
+       nr+=(sort.cmp_str(key(trust { p+(r-1-k)*T.size }),pk)<=0) as uint
+     m=if nl<nr: nl else: nr
+     if m>0:
+      trust:
        pa=ptr+(l+(ol.ptr[sl] as uint))*T.size; pb=ptr+(r-1-(or_.ptr[sr] as uint))*T.size
        t=load(pa); *pa=load(pb)
        for k in 1..m:
         pa=ptr+(l+(ol.ptr[sl+k] as uint))*T.size; *pb=load(pa)
         pb=ptr+(r-1-(or_.ptr[sr+k] as uint))*T.size; *pa=load(pb)
        *pb=t
-      nl-=m; nr-=m; sl+=m; sr+=m
-      if nl==0: l+=32
-      if nr==0: r-=32
-     i=l; j=r
-     while i<j:
-      while i<j&&sort.cmp_str(key(p+i*T.size),pk)<0: i++
-      while j>i&&sort.cmp_str(key(p+(j-1)*T.size),pk)>0: j--
-      if i>=j: break
-      j--; _swap(i,j); i++
-     k=i-1; _swap(lo,k)
-     if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
-     else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
-   for i in 1..len:
-    if sort.cmp_str(key(p+(i-1)*T.size),key(p+i*T.size))<=0: continue
-    v=load(ptr+i*T.size); vk=key(&v as const *T); j=i-1
-    *(ptr+i*T.size)=load(ptr+j*T.size)
-    while j>0&&sort.cmp_str(key(p+(j-1)*T.size),vk)>0 { *(ptr+j*T.size)=load(ptr+(j-1)*T.size); j-- }
-    *(ptr+j*T.size)=v
-  return
- trust:
-  p=ptr as const *T
-  if len>16:
-   slo uint[64]; shi uint[64]; sdep byte[64]
-   sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-   while true:
-    n=hi-lo
-    if n<=16||dep==0:
-     if n>16: _heap_sort(lo,hi,|a,b| _cmp_key<K>(key(a),key(b)))
-     if sp==0: break
-     sp--; lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp]; continue
-    dep--
-    mid=lo+(n>>1); last=hi-1
-    k0=key(p+lo*T.size); km=key(p+mid*T.size); kl=key(p+last*T.size)
-    if _cmp_key<K>(km,k0)<0 { _swap(lo,mid); tk=k0; k0=km; km=tk }
-    if _cmp_key<K>(kl,k0)<0 { _swap(lo,last); tk=k0; k0=kl; kl=tk }
-    if _cmp_key<K>(kl,km)<0 { _swap(mid,last); km=kl }
-    _swap(lo,mid); i=lo+1; j=hi
+     nl-=m; nr-=m; sl+=m; sr+=m
+     if nl==0: l+=32
+     if nr==0: r-=32
+    i=l; j=r
     while i<j:
-     while i<j&&_cmp_key<K>(key(p+i*T.size),km)<0: i++
-     while j>i&&_cmp_key<K>(key(p+(j-1)*T.size),km)>0: j--
+     while i<j&&sort.cmp_str(key(trust { p+i*T.size }),pk)<0: i++
+     while j>i&&sort.cmp_str(key(trust { p+(j-1)*T.size }),pk)>0: j--
      if i>=j: break
      j--; _swap(i,j); i++
     k=i-1; _swap(lo,k)
-    if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
-    else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
-  pk=key(p)
+    if k-lo<hi-k-1:
+     trust { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep }
+     sp++; hi=k
+    else:
+     trust { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep }
+     sp++; lo=k+1
   for i in 1..len:
-   vk=key(p+i*T.size)
-   if _cmp_key<K>(pk,vk)<=0 { pk=vk; continue }
-   v=load(ptr+i*T.size); j=i-1
-   *(ptr+i*T.size)=load(ptr+j*T.size)
-   while j>0&&_cmp_key<K>(key(p+(j-1)*T.size),vk)>0 { *(ptr+j*T.size)=load(ptr+(j-1)*T.size); j-- }
-   *(ptr+j*T.size)=v
+   if sort.cmp_str(key(trust { p+(i-1)*T.size }),key(trust { p+i*T.size }))<=0: continue
+   v=trust { load(ptr+i*T.size) }; vk=key(&v as const *T); j=i-1
+   trust { *(ptr+i*T.size)=load(ptr+j*T.size) }
+   while j>0&&sort.cmp_str(key(trust { p+(j-1)*T.size }),vk)>0:
+    trust { *(ptr+j*T.size)=load(ptr+(j-1)*T.size) }
+    j--
+   trust { *(ptr+j*T.size)=v }
+  return
+ if len>16:
+  slo uint[64]; shi uint[64]; sdep byte[64]
+  sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
+  while true:
+   n=hi-lo
+   if n<=16||dep==0:
+    if n>16: _heap_sort(lo,hi,|a,b| _cmp_key<K>(key(a),key(b)))
+    if sp==0: break
+    sp--
+    trust { lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp] }
+    continue
+   dep--
+   mid=lo+(n>>1); last=hi-1
+   k0=key(trust { p+lo*T.size }); km=key(trust { p+mid*T.size }); kl=key(trust { p+last*T.size })
+   if _cmp_key<K>(km,k0)<0 { _swap(lo,mid); tk=k0; k0=km; km=tk }
+   if _cmp_key<K>(kl,k0)<0 { _swap(lo,last); tk=k0; k0=kl; kl=tk }
+   if _cmp_key<K>(kl,km)<0 { _swap(mid,last); km=kl }
+   _swap(lo,mid); i=lo+1; j=hi
+   while i<j:
+    while i<j&&_cmp_key<K>(key(trust { p+i*T.size }),km)<0: i++
+    while j>i&&_cmp_key<K>(key(trust { p+(j-1)*T.size }),km)>0: j--
+    if i>=j: break
+    j--; _swap(i,j); i++
+   k=i-1; _swap(lo,k)
+   if k-lo<hi-k-1:
+    trust { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep }
+    sp++; hi=k
+   else:
+    trust { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep }
+    sp++; lo=k+1
+ pk=key(trust { p })
+ for i in 1..len:
+  vk=key(trust { p+i*T.size })
+  if _cmp_key<K>(pk,vk)<=0 { pk=vk; continue }
+  v=trust { load(ptr+i*T.size) }; j=i-1
+  trust { *(ptr+i*T.size)=load(ptr+j*T.size) }
+  while j>0&&_cmp_key<K>(key(trust { p+(j-1)*T.size }),vk)>0:
+   trust { *(ptr+j*T.size)=load(ptr+(j-1)*T.size) }
+   j--
+  trust { *(ptr+j*T.size)=v }
 
 /// Owning draining iterator over elements of a `Vec<T>`. Drops unconsumed elements on close.
 struct VecIntoIter<T>: ptr *T, idx,len uint

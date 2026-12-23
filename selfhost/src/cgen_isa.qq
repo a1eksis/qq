@@ -1,0 +1,69 @@
+/// On-demand C11 ISA helpers: CRC-32 (ARM64 HW / slicing-by-8), bitops, `umulh`, `sys_random`, SHA-256.
+
+import ast.*; import cgen.*; import tys.*
+
+emit_isa_helpers(g *CGen) uses alloc mem:
+ if has(g, BI_CRC32_U8) || has(g, BI_CRC32_U32) || has(g, BI_CRC32_U64): _emit_crc32(g)
+ if has(g, BI_POPCNT): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_popcnt(uint64_t x){return(uint64_t)__builtin_popcountll(x);}\n#else\nstatic inline uint64_t qq_popcnt(uint64_t x){uint64_t c=0;while(x){x&=x-1;c++;}return c;}\n#endif\n")
+ if has(g, BI_CLZ): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_clz(uint64_t x){return x?(uint64_t)__builtin_clzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_clz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x>>63)){x<<=1;c++;}return c;}\n#endif\n")
+ if has(g, BI_CTZ): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_ctz(uint64_t x){return x?(uint64_t)__builtin_ctzll(x):64ULL;}\n#else\nstatic inline uint64_t qq_ctz(uint64_t x){if(!x)return 64ULL;uint64_t c=0;while(!(x&1)){x>>=1;c++;}return c;}\n#endif\n")
+ if has(g, BI_BSWAP32): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint32_t qq_bswap32(uint32_t x){return __builtin_bswap32(x);}\n#else\nstatic inline uint32_t qq_bswap32(uint32_t x){return(x>>24)|((x>>8)&0xff00U)|((x<<8)&0xff0000U)|(x<<24);}\n#endif\n")
+ if has(g, BI_BSWAP64): w(g, "#if defined(__GNUC__) || defined(__clang__)\nstatic inline uint64_t qq_bswap64(uint64_t x){return __builtin_bswap64(x);}\n#else\nstatic inline uint64_t qq_bswap64(uint64_t x){uint64_t r=0;for(int i=0;i<8;i++){r=(r<<8)|(x&0xffULL);x>>=8;}return r;}\n#endif\n")
+ if has(g, BI_UMULH): w(g, "#if defined(__SIZEOF_INT128__)\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){return(uint64_t)(((__uint128_t)a*b)>>64);}\n#else\nstatic inline uint64_t qq_umulh(uint64_t a,uint64_t b){uint64_t al=a&0xffffffffULL,ah=a>>32,bl=b&0xffffffffULL,bh=b>>32,ll=al*bl,lh=al*bh,hl=ah*bl,mid=(ll>>32)+(lh&0xffffffffULL)+(hl&0xffffffffULL);return ah*bh+(lh>>32)+(hl>>32)+(mid>>32);}\n#endif\n")
+ if has(g, BI_SYS_RANDOM): w(g, "static int64_t qq_sys_random(uint8_t *p,uint64_t n){uint64_t i=0;while(i<n){size_t k=(n-i)>256ULL?256U:(size_t)(n-i);if(getentropy(p+i,k)!=0)return -1;i+=(uint64_t)k;}return 0;}\n")
+ if has(g, BI_SHA256_BLOCK): _emit_sha256(g)
+
+_emit_crc32(g *CGen) uses alloc mem:
+ u8 = has(g, BI_CRC32_U8); u32 = has(g, BI_CRC32_U32); u64 = has(g, BI_CRC32_U64)
+ rows = if u64: 8 elif u32: 4 else: 1
+ w(g, "#if defined(__ARM_FEATURE_CRC32)\n")
+ if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return __builtin_arm_crc32b(c,b);}\n")
+ if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){return __builtin_arm_crc32w(c,v);}\n")
+ if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){return __builtin_arm_crc32d(c,v);}\n")
+ w(g, "#else\nstatic const uint32_t _qq_ct["); wu(g, rows); w(g, "][256]={\n")
+ t0 word[256]; prev word[256]
+ for i..256:
+  c = i
+  for _..8 { c = if (c & 1) != 0: (c >> 1) ^ 0xedb88320 else: c >> 1 }
+  t0[i] = c as word; prev[i] = c as word
+ for k..rows:
+  if k > 0:
+   for i..256 { p = prev[i] as uint; prev[i] = ((p >> 8) ^ (t0[p & 0xff] as uint)) as word }
+   w(g, ",\n")
+  wb(g, '{')
+  for i..256:
+   if i > 0: w(g, if (i & 15) == 0: ",\n" else: ",")
+   wu(g, prev[i] as uint); wb(g, 'U')
+  wb(g, '}')
+ w(g, "\n};\n")
+ if u8: w(g, "static inline uint32_t qq_crc32_u8(uint32_t c,uint8_t b){return (c>>8)^_qq_ct[0][(uint8_t)(c^b)];}\n")
+ if u32: w(g, "static inline uint32_t qq_crc32_u32(uint32_t c,uint32_t v){uint32_t x=c^v;return (_qq_ct[3][(uint8_t)x]^_qq_ct[2][(uint8_t)(x>>8)])^(_qq_ct[1][(uint8_t)(x>>16)]^_qq_ct[0][x>>24]);}\n")
+ if u64: w(g, "static inline uint32_t qq_crc32_u64(uint32_t c,uint64_t v){v^=(uint64_t)c;return ((_qq_ct[7][(uint8_t)v]^_qq_ct[6][(uint8_t)(v>>8)])^(_qq_ct[5][(uint8_t)(v>>16)]^_qq_ct[4][(uint8_t)(v>>24)]))^((_qq_ct[3][(uint8_t)(v>>32)]^_qq_ct[2][(uint8_t)(v>>40)])^(_qq_ct[1][(uint8_t)(v>>48)]^_qq_ct[0][v>>56]));}\n")
+ w(g, "#endif\n")
+
+_emit_sha256(g *CGen) uses alloc mem:
+ w(g, "static const uint32_t _qq_sk[64]={")
+ for i..64 { if i > 0: wb(g, ','); wu(g, a64_sha2.k_word(i)); wb(g, 'U') }
+ w(g, "};\n#if defined(__ARM_FEATURE_SHA2)\nstatic void qq_sha256_block(void *sp,const void *bp){")
+ w(g, "uint32_t sa[8],sb[16];memcpy(sa,sp,32);memcpy(sb,bp,64);")
+ w(g, "uint32x4_t s0=vld1q_u32(sa),s1=vld1q_u32(sa+4),a0=s0,a1=s1,")
+ w(g, "m0=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb)))),")
+ w(g, "m1=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+4)))),")
+ w(g, "m2=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+8)))),")
+ w(g, "m3=vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(sb+12))));")
+ w(g, "for(int r=0;r<4;r++){const uint32_t *k=_qq_sk+r*16;")
+ w(g, "uint32x4_t t,t0=vaddq_u32(m0,vld1q_u32(k)),t1=vaddq_u32(m1,vld1q_u32(k+4)),t2=vaddq_u32(m2,vld1q_u32(k+8)),t3=vaddq_u32(m3,vld1q_u32(k+12));")
+ w(g, "t=s0;s0=vsha256hq_u32(s0,s1,t0);s1=vsha256h2q_u32(s1,t,t0);if(r<3)m0=vsha256su1q_u32(vsha256su0q_u32(m0,m1),m2,m3);")
+ w(g, "t=s0;s0=vsha256hq_u32(s0,s1,t1);s1=vsha256h2q_u32(s1,t,t1);if(r<3)m1=vsha256su1q_u32(vsha256su0q_u32(m1,m2),m3,m0);")
+ w(g, "t=s0;s0=vsha256hq_u32(s0,s1,t2);s1=vsha256h2q_u32(s1,t,t2);if(r<3)m2=vsha256su1q_u32(vsha256su0q_u32(m2,m3),m0,m1);")
+ w(g, "t=s0;s0=vsha256hq_u32(s0,s1,t3);s1=vsha256h2q_u32(s1,t,t3);if(r<3)m3=vsha256su1q_u32(vsha256su0q_u32(m3,m0),m1,m2);}")
+ w(g, "vst1q_u32(sa,vaddq_u32(s0,a0));vst1q_u32(sa+4,vaddq_u32(s1,a1));memcpy(sp,sa,32);}\n#else\n")
+ w(g, "static void qq_sha256_block(void *sp,const void *bp){")
+ w(g, "uint32_t h[8],w[64];uint8_t b[64];memcpy(h,sp,32);memcpy(b,bp,64);")
+ w(g, "for(int i=0;i<16;i++)w[i]=((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];\n")
+ w(g, "#define Q_R(x,n) (((x)>>(n))|((x)<<(32-(n))))\n")
+ w(g, "for(int i=16;i<64;i++){uint32_t s0=Q_R(w[i-15],7)^Q_R(w[i-15],18)^(w[i-15]>>3),s1=Q_R(w[i-2],17)^Q_R(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}")
+ w(g, "uint32_t a=h[0],bb=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];")
+ w(g, "for(int i=0;i<64;i++){uint32_t s1=Q_R(e,6)^Q_R(e,11)^Q_R(e,25),t1=hh+s1+((e&f)^((~e)&g))+_qq_sk[i]+w[i],")
+ w(g, "s0=Q_R(a,2)^Q_R(a,13)^Q_R(a,22),t2=s0+((a&bb)^(a&c)^(bb&c));hh=g;g=f;f=e;e=d+t1;d=c;c=bb;bb=a;a=t1+t2;}\n")
+ w(g, "#undef Q_R\nh[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;memcpy(sp,h,32);}\n#endif\n")

@@ -253,22 +253,45 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used) {
     }
 }
 
+fn emit_crc32_helper(s: &mut String, u: &Used) {
+    use RuntimeFn::*;
+    use std::fmt::Write;
+    let (u8_, u32_, u64_) = (u.has(Crc32U8), u.has(Crc32U32), u.has(Crc32U64));
+    let rows = if u64_ { 8 } else if u32_ { 4 } else { 1 };
+    s.push_str("#if defined(__ARM_FEATURE_CRC32)\n");
+    if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__builtin_arm_crc32b((uint32_t)c,(uint8_t)b);}\n"); }
+    if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32w((uint32_t)c,(uint32_t)v);}\n"); }
+    if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32d((uint32_t)c,v);}\n"); }
+    let _ = writeln!(s, "#else\nstatic const uint32_t _qq_ct[{rows}][256]={{");
+    let mut t0 = [0u32; 256];
+    for (i, slot) in t0.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 { c = if (c & 1) != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 }; }
+        *slot = c;
+    }
+    let mut prev = t0;
+    for k in 0..rows {
+        if k > 0 {
+            for slot in &mut prev { *slot = (*slot >> 8) ^ t0[(*slot & 0xff) as usize]; }
+            s.push_str(",\n");
+        }
+        s.push('{');
+        for (i, &val) in prev.iter().enumerate() {
+            if i > 0 { s.push_str(if (i & 15) == 0 { ",\n" } else { "," }); }
+            let _ = write!(s, "{val}U");
+        }
+        s.push('}');
+    }
+    s.push_str("\n};\n");
+    if u8_ { s.push_str("static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){uint32_t x=(uint32_t)c;return (uint64_t)((x>>8)^_qq_ct[0][(uint8_t)(x^b)]);}\n"); }
+    if u32_ { s.push_str("static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){uint32_t x=(uint32_t)c^(uint32_t)v;return (uint64_t)((_qq_ct[3][(uint8_t)x]^_qq_ct[2][(uint8_t)(x>>8)])^(_qq_ct[1][(uint8_t)(x>>16)]^_qq_ct[0][x>>24]));}\n"); }
+    if u64_ { s.push_str("static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){v^=(uint64_t)(uint32_t)c;return (uint64_t)(((_qq_ct[7][(uint8_t)v]^_qq_ct[6][(uint8_t)(v>>8)])^(_qq_ct[5][(uint8_t)(v>>16)]^_qq_ct[4][(uint8_t)(v>>24)]))^((_qq_ct[3][(uint8_t)(v>>32)]^_qq_ct[2][(uint8_t)(v>>40)])^(_qq_ct[1][(uint8_t)(v>>48)]^_qq_ct[0][v>>56])));}\n"); }
+    s.push_str("#endif\n");
+}
+
 fn emit_isa_helpers(s: &mut String, u: &Used) {
     use RuntimeFn::*;
-    if u.any(&[Crc32U8, Crc32U32, Crc32U64]) {
-        s.push_str(
-            "#if defined(__ARM_FEATURE_CRC32)\n\
-             static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return (uint64_t)__builtin_arm_crc32b((uint32_t)c,(uint8_t)b);}\n\
-             static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32w((uint32_t)c,(uint32_t)v);}\n\
-             static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return (uint64_t)__builtin_arm_crc32d((uint32_t)c,v);}\n\
-             #else\n\
-             static inline uint64_t qq_crc32_n(uint64_t c,uint64_t v,int bits){uint64_t x=(c&0xffffffffULL)^v;for(int i=0;i<bits;i++)x=(x>>1)^((x&1ULL)?0xedb88320ULL:0ULL);return x;}\n\
-             static inline uint64_t qq_crc32_u8(uint64_t c,uint64_t b){return qq_crc32_n(c,b&0xffULL,8);}\n\
-             static inline uint64_t qq_crc32_u32(uint64_t c,uint64_t v){return qq_crc32_n(c,v&0xffffffffULL,32);}\n\
-             static inline uint64_t qq_crc32_u64(uint64_t c,uint64_t v){return qq_crc32_n(c,v,64);}\n\
-             #endif\n",
-        );
-    }
+    if u.any(&[Crc32U8, Crc32U32, Crc32U64]) { emit_crc32_helper(s, u); }
     if u.any(&[Popcnt, Clz, Ctz, Bswap32, Bswap64]) {
         s.push_str(
             "#if defined(__GNUC__) || defined(__clang__)\n\

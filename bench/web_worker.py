@@ -13,8 +13,15 @@ extern sin(x f64) f64
 extern cos(x f64) f64
 extern atan2(y,x f64) f64
 extern roundf(x f32) f32
-main() uses io mem:
+mut payload byte[8]
+mut short_payload byte[7]
+main() uses io mem state:
  assert(0.499 < atan2(sin(0.5), cos(0.5)) < 0.501 && roundf(-0.5) == -1)
+ short_payload[0] = 91
+ assert(web.worker_data(short_payload[..]) == 0 && short_payload[0] == 91)
+ assert(web.worker_data(payload[..]) == 8)
+ assert(web.worker_data(payload[..]) == 0)
+ assert(payload[0] == 0 && payload[1] == 127 && payload[2] == 255 && payload[7] == 42)
  e = web.by_id(\"screen\")
  _ = webgl.open(e)
 """

@@ -24,7 +24,8 @@ try {
   const result = await page.evaluate(async () => {
     const check = (ok, message) => {if (!ok) throw Error(message)};
     const equal = (a, b, message) => check(JSON.stringify(a) === JSON.stringify(b), message || `${JSON.stringify(a)} !== ${JSON.stringify(b)}`);
-    const api = await import('./qq_web.js');
+    const api = await import('./qq_web.js?manual=1');
+    equal(api.ready, null, 'manual runtime started automatically');
     const canvas = document.createElement('canvas');
     canvas.width = 200; canvas.height = 100;
     document.body.append(canvas);
@@ -58,9 +59,19 @@ try {
     Object.defineProperty(window, 'OffscreenCanvas', {configurable:true, value:savedOffscreen});
     equal(noCanvas.mode, 'main'); equal(noCanvas.value.fallback, true);
 
+    const fallbackScreen = document.createElement('canvas');
+    fallbackScreen.id = 'screen'; fallbackScreen.width = 64; fallbackScreen.height = 48;
+    fallbackScreen.transferControlToOffscreen = () => {throw Error('forced fallback')};
+    document.body.append(fallbackScreen);
+    const fallbackPayload = new Uint8Array([0, 127, 255, 1, 2, 3, 4, 42]).buffer;
+    const mainFallback = await api.boot_offscreen('./app.wasm', fallbackScreen, {worker:{terminate(){}}, doc:document, data:fallbackPayload});
+    equal(mainFallback.mode, 'main');
+
     const screen = document.createElement('canvas');
     screen.width = 64; screen.height = 48; document.body.append(screen);
-    const handoff = await api.boot_offscreen('./app.wasm', screen, {timeout:5000});
+    const payload = new Uint8Array([99, 0, 127, 255, 1, 2, 3, 4, 42, 88]).subarray(1, 9);
+    const handoff = await api.boot_offscreen('./app.wasm', screen, {timeout:5000, data:payload, transfer:[payload.buffer]});
+    equal(payload.byteLength, 0);
     const ready = await handoff.ready;
     equal(handoff.mode, 'worker'); equal(ready.webgl2, true);
     const resized = new Promise(resolve => handoff.worker.addEventListener('message', event => {

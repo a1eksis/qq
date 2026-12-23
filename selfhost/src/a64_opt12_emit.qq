@@ -313,6 +313,15 @@ pkg try_br_ccmp12(g *AGen, cond uint, on_true bool) bool uses alloc mem:
 /// Emits optimal `cset` / `csinc` / `csel xzr` / `csel` for pure scalar `if c: te else: ee` into `rd`.
 pkg emit_csel_res12(g *AGen, te, ee, rty, rd, r9, r10, cc uint) uses alloc mem:
  tc = a64_opt.const_u64(g.sm, te); ec = a64_opt.const_u64(g.sm, ee); rt = g.sm.tys[rty]
+ if rty in T_I64, T_U64:
+  // CSNEG negates the false arm. Swap the arms and invert the condition for "-x" first.
+  for i..2:
+   arm = g.sm.ctx.exprs[if i == 0: ee else: te]
+   if arm.kind != EK_UNARY || arm.a != UO_NEG: continue
+   n = a64_reg.pinned_of(g, arm.b)
+   if n == 0: continue
+   p = a64_inl.emit_csel_arm_pub(g, if i == 0: te else: ee, r9)
+   g.a.emit(0xda800400 | (n << 16) | ((cc ^ i) << 12) | (p << 5) | rd); return
  if tc.ok && ec.ok:
   tv = a64_chk.norm_const(tc.v, rt); ev = a64_chk.norm_const(ec.v, rt)
   if tv == 1 && ev == 0 { g.a.cset(rd, cc); return }

@@ -42,7 +42,8 @@ const server = http.createServer((req, res) => {
   }
   if (name === 'sound/echo.js') {
     res.setHeader('Content-Type', 'text/javascript');
-    res.end(`registerProcessor('echo',class extends AudioWorkletProcessor {
+    res.end(`if(globalThis.port)globalThis.port.onmessage=e=>globalThis.port.postMessage("global "+e.data);
+    registerProcessor('echo',class extends AudioWorkletProcessor {
       static get parameterDescriptors(){return [{name:'gain'}];}
       constructor(){super();this.port.onmessage=e=>this.port.postMessage("echo "+e.data);}
       process(){return true;}
@@ -184,13 +185,15 @@ async function checkMedia(page, base) {
         api.memory.grow(1);
       }, {once:true}));
       await page.locator('#play').click();
-      await page.waitForFunction(() => api.finished() === 2);
+      await page.waitForFunction(() => api.finished() >= 2);
       assert.deepEqual(await page.evaluate(async () => {
-        const states = [original.readyState,extra.readyState];
+        const states = [original.readyState,extra.readyState,
+          document.getElementById('monitor').srcObject === document.getElementById('stream').srcObject,
+          api.finished() === (external.audioWorklet.port ? 3 : 2)];
         extra.stop();
         await external.close();
         return states;
-      }), ['ended','live']);
+      }), ['ended','live',true,true]);
     }
   }
   await page.goto(base+'wave/index.html');

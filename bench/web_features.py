@@ -92,6 +92,8 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         "audio": ("_ = web.tone(440, 10)", "web_tone("),
         "webgl": ("_ = webgl.open(web.El{})", "webgl_open("),
         "webaudio": ("_ = webaudio.open()", "webaudio_open("),
+        "global_message": ("_ = webaudio.Context{}.on_message(|s| {})", "webaudio_context_on_message("),
+        "node_message": ("_ = webaudio.Node{}.on_message(|s| {})", "webaudio_node_on_message("),
         "process": ("n = webaudio.Node{}; _ = n.on_audio_process(|src,dst,t| {})", "webaudio_node_on_audio_process("),
         "pointer": ("web.on_pointer(web.El{}, |kind,x,y| {})", "const onPointer="),
         "lock": ("_ = web.pointer_locked(web.El{})", "web_pointer_locked("),
@@ -106,6 +108,8 @@ def check_pruning(qq: Path, root: Path, env: dict) -> None:
         runtime = (output / "qq_web.js").read_text()
         for other, (_, token) in hosts.items():
             assert (token in runtime) == (other == feature), (feature, other)
+        assert ("const auPort=" in runtime) == (feature == "global_message")
+        assert ("const auListen=" in runtime) == (feature in ("global_message", "node_message"))
         assert "const glRelease=" not in runtime
         # Only the process callback owns temporary buffers, even without an explicit release.
         for helper in ("const auProcess=", "const auRelease="):
@@ -127,15 +131,15 @@ def check_bindings(qq: Path, root: Path, env: dict) -> None:
             params = re.sub(r'fn\((?:[^()]|\([^()]*\))*\)', 'fn', params)
             assert args.pop(link) == ",".join(p.split()[0] for p in params.split(",")), link
     source = root / "lifetime.qq"
-    source.write_text("""import std/webaudio
+    for kind in ("Context", "Node"):
+        source.write_text(f"""import std/webaudio
 mut held str
 remember(s str) uses state: held = s
 main() uses io state:
- node = webaudio.Node{}
- _ = node.on_message(remember)
+ _ = webaudio.{kind}{{}}.on_message(remember)
 """)
-    p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-    assert p.returncode != 0 and "E122" in p.stderr, p.stderr
+        p = subprocess.run([qq, "check", source], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+        assert p.returncode != 0 and "E122" in p.stderr, (kind, p.stderr)
     source.write_text("""import std/webgl
 import std/webaudio
 gl() webgl.Buffer: webgl.Buffer{id=7}

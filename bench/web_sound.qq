@@ -6,6 +6,7 @@ mut ctx audio.Context
 mut live audio.Context
 mut status word
 mut previous audio.Buffer
+mut global_reply bool
 
 finished() word uses state: status
 
@@ -102,11 +103,18 @@ decoded(b audio.Buffer) uses io state:
 closed(ok bool) uses io state:
  assert(ok && live.state() == audio.CLOSED)
  live.release()
- assert(live.state() == audio.UNAVAILABLE)
- status = 2
+ assert(live.state() == audio.UNAVAILABLE && !live.post_message("late"))
+ status = if global_reply: 3 else: 2
+
+worklet_reply(s str) uses io state:
+ assert(s == "global \xef\xbb\xbfΩ🦊")
+ global_reply = true
+ assert(live.request_close(closed))
 
 reply(s str) uses io state:
- assert(s == "echo Ω🦊" && live.request_close(closed))
+ assert(s == "echo \xef\xbb\xbfΩ🦊")
+ if live.on_message(worklet_reply): assert(live.post_message("\xef\xbb\xbfΩ🦊"))
+ else: assert(!live.post_message("missing") && live.request_close(closed))
 
 loaded(ok bool) uses io state alloc:
  assert(ok)
@@ -117,7 +125,7 @@ loaded(ok bool) uses io state alloc:
  assert(names.as_str() == "[\"gain\"]" && processor.parameter("gain").value() == 0.5)
  assert(processor.parameter("gain").set_value(0.25))
  assert(!processor.parameter("missing").valid())
- assert(processor.on_message(reply) && processor.post_message("Ω🦊"))
+ assert(processor.on_message(reply) && processor.post_message("\xef\xbb\xbfΩ🦊"))
 
 activate() uses io state alloc:
  assert(!audio.open_with(audio.Options{latency_seconds= -1.0}).valid())
@@ -133,7 +141,8 @@ activate() uses io state alloc:
  stream = live.create_media_stream_destination()
  assert(!stream.attach_stream(web.body()))
  assert(stream.attach_stream(web.node(web.body(), "audio", "stream")))
- assert(live.create_media_stream_source(web.by_id("stream")).valid())
+ source = live.create_media_stream_source(web.by_id("stream"))
+ assert(source.valid() && source.attach_stream(web.node(web.body(), "audio", "monitor")))
  el = web.node(web.body(), "audio", "element")
  assert(live.create_media_element_source(el).media_element().id == el.id)
  assert(live.add_module("echo.js", loaded))

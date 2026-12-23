@@ -17,7 +17,7 @@ pkg step_iv(e *Env, iv uint, v *Ver) uses alloc:
   if r.op == R_LTU && r.a == iv && ny < 16 { ys[ny] = r.b; ny++ }
   if (r.op in R_LEU, R_LTU) && r.b == iv && nz < 8 { zs[nz] = r.a; nz++ }
  for o in e.offs:
-  if o.a == iv && o.b != iv && (o.k == 1 || o.no_wrap) && no < 8:
+  if o.a == iv && o.b != iv && (!o.nz_only || e.vals[o.a].lo >= 1) && (o.k == 1 || o.no_wrap) && no < 8:
    ob[no] = o.b; ok[no] = o.k; onw[no] = o.no_wrap; no++
  no_wrap = ny > 0 || e.vals[iv].hi < U64_MAX
  env_assign(e, iv, v_bin(BO_ADD, e.vals[iv], v_exact(1), false, 64))
@@ -65,13 +65,15 @@ pkg assign_bin_rels(v *Ver, e *Env, dst, rhs uint) uses alloc:
     for j..ny: _ = env_add_rel(e, dst, R_LEU, ys[j])
    ob uint[8]; ok uint[8]; onw bool[8]; no = 0
    for o in e.offs:
-    if o.a == sl && o.b != dst && (o.k == k || (o.no_wrap && o.k > k)) && no < 8:
+    if o.a == sl && o.b != dst && (!o.nz_only || e.vals[o.a].lo >= 1) && (o.k == k || (o.no_wrap && o.k > k)) && no < 8:
      ob[no] = o.b; ok[no] = o.k; onw[no] = o.no_wrap; no++
    for j..no:
     _ = env_add_rel(e, dst, R_LTU, ob[j])
     if onw[j] && ok[j] > k: env_add_off(e, dst, ok[j] - k, ob[j], true)
- elif ea == BO_SUB && ae.slot != NO && ae.slot != dst && ae.v.lo >= be.v.hi:
+ elif ea == BO_SUB && ae.slot != NO && ae.slot != dst && (ae.v.lo >= be.v.hi || (be.slot != NO && env_check_rel(e, be.slot, R_LEU, ae.slot) == CM_TRUE)):
   _ = env_add_rel(e, dst, if be.v.lo >= 1: R_LTU else: R_LEU, ae.slot)
+  if be.v.lo >= 2 && be.v.lo <= 65: env_add_off(e, dst, be.v.lo - 1, ae.slot, true)
+  if be.slot != NO && be.slot != dst: env_add_sum(e, dst, be.slot, ae.slot)
  elif ea == BO_REM:
   if be.slot != NO && be.slot != dst && be.v.lo >= 1: _ = env_add_rel(e, dst, R_LTU, be.slot)
   if ae.slot != NO && ae.slot != dst: _ = env_add_rel(e, dst, R_LEU, ae.slot)
@@ -100,6 +102,10 @@ pkg assign_minmax(e *Env, lid uint, rv Ev, is_max, sg bool, nv Val, v *Ver) uses
 
 pkg assign_loc(v *Ver, e *Env, dst, ty, src uint, rv Ev) uses alloc:
  tv = ver_trunc(v.sm, rv.v, ty)
+ saved_s SumRel[8]; nss = 0
+ if dst < e.vals.len && ty == T_U64 && e.sums.len > 0 && tv.hi <= e.vals[dst].lo:
+  for s in e.sums:
+   if (s.a == dst || s.b == dst) && s.c != dst && nss < 8 { saved_s[nss] = s; nss++ }
  if dst < e.nloc:
   if dst < 64: v.par_mut_mask |= 1 << dst
   ver_forget_loc_fs(v, e, dst, false)
@@ -111,6 +117,7 @@ pkg assign_loc(v *Ver, e *Env, dst, ty, src uint, rv Ev) uses alloc:
   if v.has_smt: ver_pv_kill(v, 1 << dst)
  else:
   env_assign(e, dst, tv)
+ for j..nss: env_add_sum(e, saved_s[j].a, saved_s[j].b, saved_s[j].c)
  if rv.slot != NO && rv.slot != dst && v_eq(tv, rv.v): _ = env_add_rel(e, dst, R_EQ, rv.slot)
  if src != NO && v.ctx.exprs[src].kind == EK_BINARY && v_eq(tv, rv.v): assign_bin_rels(v, e, dst, src)
  if src != NO && src == v.ret_src_eid: ip_apply_assign(v, e, dst, ty)

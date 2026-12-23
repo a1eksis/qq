@@ -213,16 +213,13 @@ _record_call(v *Ver, e *Env, callee uint, arg_v []Val, arg_sl []uint, len_v []Va
     elif _pair_site_check(e, va, sa, le, vb, sb) == CM_TRUE: v.ip.erels.push(Rel{a=pa op=le b=pb})
   ent.rel_n = v.ip.erels.len - ent.rel_s; ent.off_s = v.ip.eoffs.len
   if all_pure && e.offs.len > 0:
-   for oi..e.offs.len:
-    if v.ip.eoffs.len - ent.off_s >= MAX_IP_OFFS: break
-    o = e.offs[oi]; if !o.no_wrap: continue
-    pa = NO; pb = NO
-    for k..pn:
-     if psg[k]: continue
-     _, sk = _pslot_info(ps[k], arg_v, arg_sl, len_v, len_sl, true)
-     if sk == o.a && pa == NO: pa = ps[k]
-     if sk == o.b && pb == NO: pb = ps[k]
-    if pa != NO && pb != NO && pa != pb: v.ip.eoffs.push(OffRel{a=pa k=o.k b=pb no_wrap=true})
+   for ia..pn:
+    if psg[ia] || v.ip.eoffs.len - ent.off_s >= MAX_IP_OFFS: continue
+    _, sa = _pslot_info(ps[ia], arg_v, arg_sl, len_v, len_sl, true); if sa == NO: continue
+    for ib..pn:
+     if ia == ib || psg[ib] || v.ip.eoffs.len - ent.off_s >= MAX_IP_OFFS: continue
+     _, sb = _pslot_info(ps[ib], arg_v, arg_sl, len_v, len_sl, true); if sb == NO: continue
+     ok = env_find_off_nw(e, sa, sb); if ok > 0: v.ip.eoffs.push(OffRel{a=ps[ia] k=ok b=ps[ib] no_wrap=true})
   ent.off_n = v.ip.eoffs.len - ent.off_s
  else:
   for i..m { v.ip.pvals[ent.par_off + i] = v_join(v.ip.pvals[ent.par_off + i], arg_v[i]); v.ip.plens[ent.par_off + i] = v_join(v.ip.plens[ent.par_off + i], len_v[i]) }
@@ -381,6 +378,7 @@ _chk_le_len(v *Ver, e *Env, xid uint, xe Ev, le Ev) bool uses alloc:
  ex = v.ctx.exprs[xid]; if ex.kind != EK_BINARY || !(ex.a in BO_ADD, BO_SUB): return false
  op = v.peek; v.peek = true; ae = ver_eval(v, e, ex.b); be = ver_eval(v, e, ex.c); v.peek = op
  if ex.a == BO_SUB: return ae.slot != NO && ae.v.lo >= be.v.hi && env_check_rel(e, ae.slot, R_LEU, le.slot) == CM_TRUE
+ if ae.slot != NO && be.slot != NO && env_check_sum_le(e, ae.slot, be.slot, le.slot): return true
  lhs_ok = ae.slot != NO && be.v.lo == be.v.hi; rhs_ok = be.slot != NO && ae.v.lo == ae.v.hi
  sl = if lhs_ok: ae.slot elif rhs_ok: be.slot else: NO; k = if lhs_ok: be.v.lo elif rhs_ok: ae.v.lo else: 0
  if sl == NO: return false
@@ -405,6 +403,7 @@ pkg ip_check_slice(v *Ver, e *Env, eid, ea, eb, ec uint, le, be, ce Ev) uses all
      op = v.peek; v.peek = true; x1 = ver_eval(v, e, cx.b); x2 = ver_eval(v, e, cx.c); v.peek = op
      k = if x1.slot == be.slot && x2.v.lo == x2.v.hi: x2.v.lo elif x2.slot == be.slot && x1.v.lo == x1.v.hi: x1.v.lo else: NO
      if k != NO && (be.v.hi <= U64_MAX - k || (le.slot != NO && (k == 0 || (k == 1 && env_check_rel(e, be.slot, R_LTU, le.slot) == CM_TRUE) || (k >= 2 && env_check_off_nw(e, be.slot, k - 1, le.slot))))): ok = true
+     elif (x1.slot == be.slot && x2.slot != NO && env_check_sum_nw(e, x1.slot, x2.slot)) || (x2.slot == be.slot && x1.slot != NO && env_check_sum_nw(e, x2.slot, x1.slot)): ok = true
  if ok && v.elid[eid] == 0 { v.elid[eid] = 1; v.elid_trail.push(eid) }
  elif !ok { if v.elid[eid] == 0 { v.elid_trail.push(eid) }; v.elid[eid] = 2 }
 

@@ -1,0 +1,124 @@
+// Targeted tests for C11 counted-loop affine bounds-check versioning (`copt_hoist.qq`)
+// and verifier `nz_only` `OffRel` + `SumRel` proofs.
+import std/vec
+
+_stencil_sum(cur const []f32, nxt []f32, w, h uint) f32:
+ for y in 1..(h - 1):
+  row = y * w
+  up = row - w
+  dn = row + w
+  for x in 1..(w - 1):
+   c = cur[row + x]
+   lap = (cur[up + x] + cur[dn + x]) + (cur[row + x - 1] + cur[row + x + 1])
+   nxt[row + x] = c * (0.5 as f32) + lap * (0.125 as f32)
+ acc f32 = 0.0
+ for i..nxt.len: acc += nxt[i]
+ acc
+
+_copy_off(src const []byte, dst []byte, s_off, d_off, n uint):
+ for i..n: dst[d_off + i] = src[s_off + i]
+
+_rle_self_copy(buf []byte, spos, op, mlen uint):
+ for i..mlen: buf[op + i] = buf[spos + i]
+
+_untaken_oob(a const []uint, n uint, do_oob bool) uint:
+ s = 0
+ for i..n:
+  if do_oob: s += a[i + 1000]
+  elif i < a.len: s += a[i]
+ s
+
+_break_cont_hoist(a const []uint, n uint) uint:
+ s = 0
+ for i..n:
+  if i == 2: continue
+  if i == 6: break
+  s += a[i + 1]
+ s
+
+_hoist_inv_expr(a const []uint, y, w uint) uint:
+ s = 0
+ for x..w: s += a[y * w + x]
+ s
+
+_zero_trip(a const []uint, lo, hi uint) uint:
+ s = 0
+ for i in lo..hi: s += a[i + 50]
+ s
+
+_load4(p const []byte, off uint) word:
+ (p[off] as word) | ((p[off + 1] as word) << 8) | ((p[off + 2] as word) << 16) | ((p[off + 3] as word) << 24)
+
+_sat_sub_and_sum(src const []byte) uint:
+ n = src.len
+ limit = if n > 8: n - 8 else: 0
+ acc = 0
+ pos = 0
+ anchor = 0
+ while pos < limit:
+  v = _load4(src, pos)
+  acc += v as uint
+  if pos > 0:
+   cpos = pos - 1
+   acc ^= _load4(src, cpos) as uint
+   max_m = n - pos
+   if max_m > 4: max_m = 4
+   mlen = 0
+   while mlen < max_m && src[cpos + mlen] != src[pos + mlen]: mlen++
+   acc += mlen
+  while anchor < pos:
+   lit = pos - anchor
+   if lit > 2: lit = 2
+   seg = src[anchor..anchor + lit]
+   acc += seg.len
+   anchor += lit
+  pos++
+ acc
+
+test "copt_hoist 2D stencil affine bounds hoist matches exact result":
+ w = 6; h = 6
+ cur = vec.zeros<f32>(w * h)
+ nxt = vec.zeros<f32>(w * h)
+ for y..h:
+  for x..w:
+   v f32 = if y == 0 || y == h - 1 || x == 0 || x == w - 1: 8.0 as f32 else: 0.0 as f32
+   cur[y * w + x] = v
+   nxt[y * w + x] = v
+ s = _stencil_sum(cur[..], nxt[..], w, h)
+ assert(s == 176.0 as f32)
+ assert(nxt[7] == 2.0 as f32)
+ assert(nxt[8] == 1.0 as f32)
+ assert(nxt[14] == 0.0 as f32)
+
+test "copt_hoist offset copy and overlapping RLE self-copy preserve order":
+ src byte[12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+ dst byte[12]
+ _copy_off(src[..], dst[..], 3, 2, 5)
+ assert(dst[2] == 4 && dst[3] == 5 && dst[4] == 6 && dst[5] == 7 && dst[6] == 8)
+ buf byte[10] = [42, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+ _rle_self_copy(buf[..], 0, 1, 8)
+ for i..9: assert(buf[i] == 42)
+ buf2 byte[10] = [7, 9, 0, 0, 0, 0, 0, 0, 0, 0]
+ _rle_self_copy(buf2[..], 0, 2, 6)
+ assert(buf2[2] == 7 && buf2[3] == 9 && buf2[4] == 7 && buf2[5] == 9 && buf2[6] == 7 && buf2[7] == 9)
+
+test "copt_hoist untaken OOB branch and break/continue paths":
+ a uint[4] = [10, 20, 30, 40]
+ assert(_untaken_oob(a[..], 10, false) == 100)
+ b uint[8] = [1, 2, 3, 4, 5, 6, 7, 8]
+ assert(_break_cont_hoist(b[..], 7) == 2 + 3 + 5 + 6 + 7)
+ c uint[7] = [1, 2, 3, 4, 5, 6, 7]
+ assert(_break_cont_hoist(c[..], 10) == 2 + 3 + 5 + 6 + 7)
+
+test "copt_hoist invariant mul base and zero-trip empty slice":
+ a uint[12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+ assert(_hoist_inv_expr(a[..], 2, 4) == 8 + 9 + 10 + 11)
+ empty = a[0..0]
+ assert(_zero_trip(empty, 5, 5) == 0)
+ assert(_zero_trip(empty, 7, 3) == 0)
+
+test "verify nz_only OffRel and SumRel monotonic clamp":
+ small byte[4] = [1, 2, 3, 4]
+ assert(_sat_sub_and_sum(small[..]) == 0)
+ big byte[12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+ assert(_sat_sub_and_sum(big[..]) > 0)

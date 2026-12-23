@@ -9,6 +9,7 @@ env_clone(pool *Vec<Env>, e *Env, fields uint) Env uses alloc:
  r.vals.extend_slice(e.vals[..])
  r.rels.extend_slice(e.rels[..])
  r.offs.extend_slice(e.offs[..])
+ r.sums.extend_slice(e.sums[..])
  r.bloom = e.bloom; r.dead = e.dead; r.over = e.over; r.br = e.br; r
 
 // At the first invariant check of an unfiltered range, the index equals the lower bound.
@@ -23,7 +24,7 @@ env_loop_entry(e *Env, iv uint, lo, hi Ev, inclusive bool) uses alloc:
 env_pop(pool *Vec<Env>, nloc, fields uint) Env uses alloc:
  ns = nloc * 2 + fields
  if e = pool.pop():
-  e.vals.clear(); e.rels.clear(); e.offs.clear()
+  e.vals.clear(); e.rels.clear(); e.offs.clear(); e.sums.clear()
   if e.vals.cap < ns { e.vals.reserve(ns) }
   e.nloc = nloc; e.bloom = 0; e.dead = false; e.over = false; e.br = false
   return e
@@ -123,23 +124,82 @@ env_add_rel(e *Env, a, op, b uint) bool uses alloc:
   for j..dn { if wl < 48 { work[wl] = der[j]; wl++ } }
  true
 
-env_add_off(e *Env, a, k, b uint, nw bool) uses alloc:
+_off_active(e *Env, o OffRel) bool: !o.nz_only || (o.a < e.vals.len && e.vals[o.a].lo >= 1)
+
+env_add_off(e *Env, a, k, b uint, nw bool, nz bool = false) uses alloc:
  if e.dead || a >= e.vals.len || b >= e.vals.len || k == 0 || k > 64 { return }
- for i..e.offs.len { o = &e.offs[i]; if o.a == a && o.k == k && o.b == b { if nw { o.no_wrap = true }; return } }
- if e.offs.len < MAX_OFFS { e.offs.push(OffRel{=a k b no_wrap=nw}) }
+ for i..e.offs.len:
+  o = &e.offs[i]
+  if o.a == a && o.k == k && o.b == b { if nw { o.no_wrap = true }; if !nz { o.nz_only = false }; return }
+ if e.offs.len < MAX_OFFS { e.offs.push(OffRel{=a k b no_wrap=nw nz_only=nz}) }
+
 env_check_off(e *Env, a, k, b uint) bool:
  for i..e.offs.len:
   o = e.offs[i]
-  if o.a == a && (o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE) && (o.k == k || (o.no_wrap && o.k >= k)): return true
+  if !(o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE): continue
+  act = _off_active(e, o)
+  if o.a == a { if act && (o.k == k || (o.no_wrap && o.k >= k)): return true }
+  elif o.no_wrap:
+   if act && o.k >= k && env_check_rel(e, a, R_LEU, o.a) == CM_TRUE: return true
+   if o.k + 1 >= k && env_check_rel(e, a, R_LTU, o.a) == CM_TRUE: return true
  false
+
 env_check_off_nw(e *Env, a, k, b uint) bool:
  for i..e.offs.len:
   o = e.offs[i]
-  if o.no_wrap && o.a == a && o.k >= k && (o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE): return true
+  if !o.no_wrap || !(o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE): continue
+  act = _off_active(e, o)
+  if o.a == a { if act && o.k >= k: return true }
+  elif act && o.k >= k && env_check_rel(e, a, R_LEU, o.a) == CM_TRUE: return true
+  elif o.k + 1 >= k && env_check_rel(e, a, R_LTU, o.a) == CM_TRUE: return true
+ false
+
+env_find_off_nw(e *Env, a, b uint) uint:
+ best = 0
+ for i..e.offs.len:
+  o = e.offs[i]
+  if !o.no_wrap || !(o.b == b || env_check_rel(e, o.b, R_LEU, b) == CM_TRUE): continue
+  act = _off_active(e, o); k = 0
+  if o.a == a { if act: k = o.k }
+  elif act && env_check_rel(e, a, R_LEU, o.a) == CM_TRUE: k = o.k
+  elif env_check_rel(e, a, R_LTU, o.a) == CM_TRUE: k = o.k + 1
+  if k > best: best = k
+ umin(best, 64)
+
+env_add_sum(e *Env, a, b, c uint) uses alloc:
+ if e.dead || a >= e.vals.len || b >= e.vals.len || c >= e.vals.len: return
+ x = if a <= b: a else: b; y = if a <= b: b else: a
+ for i..e.sums.len { s = e.sums[i]; if s.a == x && s.b == y && s.c == c: return }
+ if e.sums.len < MAX_SUMS: e.sums.push(SumRel{a=x b=y c=c})
+
+_le_sl(e *Env, x, y uint) bool: x == y || env_check_rel(e, x, R_LEU, y) == CM_TRUE
+_lt_sl(e *Env, x, y uint) bool: x != y && env_check_rel(e, x, R_LTU, y) == CM_TRUE
+
+env_check_sum_nw(e *Env, a, b uint) bool:
+ for i..e.sums.len:
+  s = e.sums[i]
+  if (_le_sl(e, a, s.a) && _le_sl(e, b, s.b)) || (_le_sl(e, a, s.b) && _le_sl(e, b, s.a)): return true
+ false
+
+env_check_sum_le(e *Env, a, b, c uint) bool:
+ for i..e.sums.len:
+  s = e.sums[i]
+  if !_le_sl(e, s.c, c): continue
+  if (_le_sl(e, a, s.a) && _le_sl(e, b, s.b)) || (_le_sl(e, a, s.b) && _le_sl(e, b, s.a)): return true
+ false
+
+env_check_sum_lt(e *Env, a, b, c uint) bool:
+ for i..e.sums.len:
+  s = e.sums[i]
+  if !_le_sl(e, s.c, c): continue
+  c_lt = _lt_sl(e, s.c, c)
+  if (_le_sl(e, a, s.a) && (_lt_sl(e, b, s.b) || (c_lt && _le_sl(e, b, s.b)))) || (_lt_sl(e, a, s.a) && _le_sl(e, b, s.b)): return true
+  if (_le_sl(e, a, s.b) && (_lt_sl(e, b, s.a) || (c_lt && _le_sl(e, b, s.a)))) || (_lt_sl(e, a, s.b) && _le_sl(e, b, s.a)): return true
  false
 
 env_kill_rels(e *Env, sl uint):
  if e.offs.len > 0 { j = 0; while j < e.offs.len { o = e.offs[j]; if o.a == sl || o.b == sl { _ = e.offs.swap_remove(j) } else { j++ } } }
+ if e.sums.len > 0 { j = 0; while j < e.sums.len { s = e.sums[j]; if s.a == sl || s.b == sl || s.c == sl { _ = e.sums.swap_remove(j) } else { j++ } } }
  if e.rels.len == 0 || (e.bloom & (1 << (sl & 63))) == 0 { return }
  i = 0; nb = 0
  while i < e.rels.len:
@@ -168,7 +228,7 @@ env_set(e *Env, sl uint, val Val):
 env_forget(e *Env, sl uint):
  if sl >= e.vals.len: return
  vt = Val{hi=U64_MAX slo=I64_MIN shi=I64_MAX tn=Tnum{mask=U64_MAX}}
- if e.offs.len != 0 || (e.bloom & (1 << (sl & 63))) != 0:
+ if e.offs.len != 0 || e.sums.len != 0 || (e.bloom & (1 << (sl & 63))) != 0:
   env_assign(e, sl, vt)
  elif !e.dead: e.vals[sl] = vt
 
@@ -214,7 +274,8 @@ env_forget_fields(e *Env, mask uint):
 
 env_assign(e *Env, sl uint, val Val) { if sl < e.vals.len { env_kill_rels(e, sl); env_set(e, sl, val) } }
 
-_env_has_off(e *Env, o OffRel) uint { for x in e.offs { if x.a == o.a && x.k == o.k && x.b == o.b { return if x.no_wrap: 2 else: 1 } }; 0 }
+_env_has_off(e *Env, o OffRel) uint { for x in e.offs { if x.a == o.a && x.k == o.k && x.b == o.b { return 1 | (if x.no_wrap: 2 else: 0) | (if x.nz_only: 4 else: 0) } }; 0 }
+_env_has_sum(e *Env, s SumRel) bool { for x in e.sums { if x.a == s.a && x.b == s.b && x.c == s.c: return true }; false }
 _kr_add(kr []Rel, kn *uint, nb *uint, r Rel):
  c = canon_rel(r.a, r.op, r.b)
  for k..*kn:
@@ -239,12 +300,25 @@ env_join_into(a *Env, b *Env) uses alloc:
   a.vals.clear(); a.vals.extend_slice(b.vals[..])
   a.rels.clear(); a.rels.extend_slice(b.rels[..])
   a.offs.clear(); a.offs.extend_slice(b.offs[..])
+  a.sums.clear(); a.sums.extend_slice(b.sums[..])
   a.nloc = b.nloc; a.bloom = b.bloom; a.dead = false; a.over = b.over; a.br = b.br; return
  kr Rel[48]; kn = 0; nb = 0; _join_side(a, b, kr[..], &kn, &nb); _join_side(b, a, kr[..], &kn, &nb)
  a.rels.clear(); a.rels.extend_slice(kr[..kn]); a.bloom = nb
+ nz_a uint[8]; nza = 0
+ for i..b.offs.len:
+  o = b.offs[i]
+  if o.no_wrap && o.a < a.vals.len && a.vals[o.a].hi == 0 && _env_has_off(a, o) == 0 && nza < 8 { nz_a[nza] = i; nza++ }
+ ow = 0
+ for i..a.offs.len:
+  o = a.offs[i]; h = _env_has_off(b, o)
+  if h > 0 { o.no_wrap = o.no_wrap && (h & 2) != 0; o.nz_only = o.nz_only || (h & 4) != 0; a.offs[ow] = o; ow++ }
+  elif o.no_wrap && o.a < b.vals.len && b.vals[o.a].hi == 0 { o.nz_only = true; a.offs[ow] = o; ow++ }
+ a.offs.truncate(ow)
+ for j..nza { if a.offs.len < MAX_OFFS { o = b.offs[nz_a[j]]; o.nz_only = true; a.offs.push(o) } }
+ sw = 0; for i..a.sums.len { s = a.sums[i]; if _env_has_sum(b, s) { a.sums[sw] = s; sw++ } }
+ a.sums.truncate(sw)
  for i..a.vals.len:
   av = &a.vals[i]; bv = &b.vals[i]
   if av.lo != bv.lo || av.hi != bv.hi || av.slo != bv.slo || av.shi != bv.shi || av.tn.val != bv.tn.val || av.tn.mask != bv.tn.mask:
    a.vals[i] = v_join(*av, *bv)
- ow = 0; for i..a.offs.len { o = a.offs[i]; h = _env_has_off(b, o); if h > 0 { o.no_wrap = o.no_wrap && h == 2; a.offs[ow] = o; ow++ } }
- a.offs.truncate(ow); a.over = a.over || b.over; a.br = a.br || b.br
+ a.over = a.over || b.over; a.br = a.br || b.br

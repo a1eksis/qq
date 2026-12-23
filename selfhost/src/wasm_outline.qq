@@ -422,49 +422,32 @@ outline_module(m *ModIR) bool uses alloc mem:
  m.bbuf.clear(); m.bbuf.push(nbuf.as_str())
  m.bs.clear(); m.bs.extend_slice(nbs[..]); m.be.clear(); m.be.extend_slice(nbe[..]); m.changed = true; true
 
-/// Prunes unused appended function types (`>= pin_t`) and sorts hottest remaining types `< 128`.
+_order_types(ids *Vec<uint>, ord const []uint, tmp *Vec<uint>) uses alloc:
+ tmp.clear(); for t in ord: tmp.push(ids[t])
+ ids.clear(); ids.extend_slice(tmp[..])
+
+/// Prune unused signatures after removing functions or interning new types.
+/// Imports and indirect calls keep their type indices. Small tables keep their original order.
 compact_types(m *ModIR) bool uses alloc mem:
- nt = m.type_np.len; if !m.types_ch || nt <= 32: return false
- pin_t = 0
- for i..m.imp_tids.len { if m.imp_tids[i] + 1 > pin_t: pin_t = m.imp_tids[i] + 1 }
- bp = m.bbuf.ptr as const *byte
- for f..m.fn_tid.len:
-  pos = m.bs[f]; e = m.be[f]; ng = r_uleb(bp, &pos, e)
-  for _g..ng { _= r_uleb(bp, &pos, e); pos++ }
-  while pos < e:
-   op = trust { bp[pos] as uint }; pos++
-   if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4): continue
-   elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW { pos++ }
-   elif op == BR || op == BR_IF || op == CALL || (op >= LGET && op <= GSET) { _= r_uleb(bp, &pos, e) }
-   elif op == BR_TABLE { cnt = r_uleb(bp, &pos, e); for _i..(cnt + 1): _= r_uleb(bp, &pos, e) }
-   elif op == CALL_IND { ct = r_uleb(bp, &pos, e); if ct + 1 > pin_t { pin_t = ct + 1 }; pos++ }
-   elif op >= 0x28 && op <= 0x3e { _= r_uleb(bp, &pos, e); _= r_uleb(bp, &pos, e) }
-   elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (bp[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
-   elif op == 0x43 { pos += 4 }
-   elif op == 0x44 { pos += 8 }
-   elif op == 0xfd: _ = read_simd(bp, &pos, e)
-   elif op == 0xfc { sub = r_uleb(bp, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
-   else: break
+ nt = m.type_np.len
+ if !m.types_ch && !m.changed: return false
+ pin_t = m.pinned_types
+ for t in m.imp_tids: pin_t max= t + 1
  if pin_t >= nt: return false
- use tcnt = vec.zeros<uint>(nt)
- for f..m.fn_tid.len { t = m.fn_tid[f]; if t < nt: tcnt[t] += 1 }
- use tmap = vec.filled<uint>(nt, ast.NO); use ord = vec.with_cap<uint>(nt)
- for t..pin_t { tmap[t] = t; ord.push(t) }
- use taken = vec.zeros<byte>(nt)
- for _step..(nt - pin_t):
-  bt = ast.NO; bc = 0
-  for t in pin_t..nt { if taken[t] == 0 && tcnt[t] > bc { bc = tcnt[t]; bt = t } }
-  if bt == ast.NO: break
-  taken[bt] = 1; tmap[bt] = ord.len; ord.push(bt)
+ use count = vec.zeros<uint>(nt)
+ for t in m.fn_tid { if t >= nt: return false; count[t]++ }
+ use ord = vec.with_cap<uint>(nt)
+ for t..pin_t: ord.push(t)
+ for t in pin_t..nt: if count[t] != 0: ord.push(t)
+ // Sort by descending frequency and then original index, both bounded by the Wasm u32 counts.
+ if nt > 32:
+  for i in pin_t..ord.len: ord[i] |= (m.fn_tid.len - count[ord[i]]) << 32
+  sort.slice_u64(ord[pin_t..])
+  for i in pin_t..ord.len: ord[i] &= 0xffff_ffff
  if ord.len == nt { same = true; for t..nt { if ord[t] != t { same = false; break } }; if same: return false }
- use nps = vec.with_cap<uint>(ord.len); use nnp = vec.with_cap<uint>(ord.len); use nrs = vec.with_cap<uint>(ord.len); use nnr = vec.with_cap<uint>(ord.len)
- use npt = vec.with_cap<byte>(m.ptypes.len); use nrt = vec.with_cap<byte>(m.rtypes.len)
- for i..ord.len:
-  t = ord[i]; np = m.type_np[t]; ps = m.type_ps[t]; nr = m.type_nr[t]; rs = m.type_rs[t]
-  nps.push(npt.len); nnp.push(np); for k..np: npt.push(m.ptypes[ps + k])
-  nrs.push(nrt.len); nnr.push(nr); for k..nr: nrt.push(m.rtypes[rs + k])
- m.type_ps.clear(); m.type_ps.extend_slice(nps[..]); m.type_np.clear(); m.type_np.extend_slice(nnp[..])
- m.type_rs.clear(); m.type_rs.extend_slice(nrs[..]); m.type_nr.clear(); m.type_nr.extend_slice(nnr[..])
- m.ptypes.clear(); m.ptypes.extend_slice(npt[..]); m.rtypes.clear(); m.rtypes.extend_slice(nrt[..])
- for f..m.fn_tid.len { m.fn_tid[f] = tmap[m.fn_tid[f]] }
+ for i..ord.len: count[ord[i]] = i
+ for f..m.fn_tid.len: m.fn_tid[f] = count[m.fn_tid[f]]
+ // Reorder descriptors only. The parameter and result bytes stay at their original offsets.
+ _order_types(&m.type_ps, ord[..], &count); _order_types(&m.type_np, ord[..], &count)
+ _order_types(&m.type_rs, ord[..], &count); _order_types(&m.type_nr, ord[..], &count)
  m.types_ch = true; m.changed = true; true

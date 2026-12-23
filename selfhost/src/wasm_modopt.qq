@@ -3,7 +3,7 @@
 import wasm_enc.*; import wasm_peep.*
 
 struct ModIR:
- n_imp, n_globs uint
+ n_imp, n_globs, pinned_types uint
  imp_tids, type_ps, type_np, type_rs, type_nr, fn_tid, bs, be, exp_fns, elem_fns, remap, new_g_val Vec<uint>
  ptypes, rtypes, new_g_vt, glob_vt Vec<byte>
  bbuf Buf
@@ -23,24 +23,29 @@ intern_type(m *ModIR, pts []byte, rts []byte) uint uses alloc:
  for k..rts.len: m.rtypes.push(rts[k])
  m.types_ch = true; id
 
-_scan_body_calls(p const *byte, s, e uint, out *Vec<uint>) uses alloc mem:
- pos = s; ng = r_uleb(p, &pos, e)
+// Return the type prefix referenced directly by instructions. Function indices are remapped separately.
+_scan_body_calls(p const *byte, s, e uint, out *Vec<uint>) uint uses alloc mem:
+ pin = 0; pos = s; ng = r_uleb(p, &pos, e)
  for _g..ng { _= r_uleb(p, &pos, e); pos++ }
  while pos < e:
   op = trust { p[pos] as uint }; pos++
   if op == UNREACHABLE || op == 0x01 || op == ELSE || op == END || op == RET || op == DROP || op == SELECT || (op >= 0x45 && op <= 0xc4): continue
-  elif op == BLOCK || op == LOOP || op == IF || op == MEM_SIZE || op == MEM_GROW { pos++ }
+  elif op == BLOCK || op == LOOP || op == IF:
+   ty = r_sleb(p, &pos, e)
+   if ty >= 0: pin max= (ty as uint) + 1
+  elif op == MEM_SIZE || op == MEM_GROW { pos++ }
   elif op == CALL { out.push(r_uleb(p, &pos, e)) }
   elif op == BR || op == BR_IF || (op >= LGET && op <= GSET) { _= r_uleb(p, &pos, e) }
   elif op == BR_TABLE { cnt = r_uleb(p, &pos, e); for _i..(cnt + 1): _= r_uleb(p, &pos, e) }
-  elif op == CALL_IND { _= r_uleb(p, &pos, e); pos++ }
+  elif op == CALL_IND { pin max= r_uleb(p, &pos, e) + 1; pos++ }
   elif op >= 0x28 && op <= 0x3e { _= r_uleb(p, &pos, e); _= r_uleb(p, &pos, e) }
   elif op == I32_CONST || op == I64_CONST { trust { while pos < e && (p[pos] & 0x80) != 0 { pos++ } }; if pos < e: pos++ }
   elif op == 0x43 { pos += 4 }
   elif op == 0x44 { pos += 8 }
-  elif op == 0xfd: _ = read_simd(p, &pos, e)
-  elif op == 0xfc { sub = r_uleb(p, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 }
-  else: return
+  elif op == 0xfd { if read_simd(p, &pos, e).op == DEL: return ast.NO }
+  elif op == 0xfc { sub = r_uleb(p, &pos, e); if sub == 0x0a: pos += 2 elif sub == 0x0b: pos += 1 elif sub > 7: return ast.NO }
+  else: return ast.NO
+ pin
 
 /// Reorders/compacts defined functions according to `order[new_f] = old_f` (`order.len == new_n`).
 apply_fn_order(m *ModIR, order *Vec<uint>) uses alloc mem:
@@ -67,11 +72,14 @@ prune_dead_fns(m *ModIR) bool uses alloc mem:
  use live = vec.zeros<byte>(cur_n); use q = vec.with_cap<uint>(cur_n); use calls = vec.with_cap<uint>(64)
  for i..m.exp_fns.len { fi = m.remap[m.exp_fns[i]]; if fi >= ni && fi - ni < cur_n && live[fi - ni] == 0 { live[fi - ni] = 1; q.push(fi - ni) } }
  for i..m.elem_fns.len { fi = m.remap[m.elem_fns[i]]; if fi >= ni && fi - ni < cur_n && live[fi - ni] == 0 { live[fi - ni] = 1; q.push(fi - ni) } }
- bp = m.bbuf.ptr as const *byte; qi = 0
+ bp = m.bbuf.ptr as const *byte; qi = 0; pin = 0
  while qi < q.len:
-  f = q[qi]; qi++; calls.clear(); _scan_body_calls(bp, m.bs[f], m.be[f], &calls)
+  f = q[qi]; qi++; calls.clear()
+  pin max= _scan_body_calls(bp, m.bs[f], m.be[f], &calls)
+  if pin == ast.NO: break
   for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n && live[c - ni] == 0 { live[c - ni] = 1; q.push(c - ni) } }
- if q.len == cur_n: return false
+ m.pinned_types = pin
+ if pin == ast.NO || q.len == cur_n: return false
  use ord = vec.with_cap<uint>(q.len)
  for f..cur_n { if live[f] != 0: ord.push(f) }
  apply_fn_order(m, &ord); true
@@ -198,7 +206,7 @@ narrow_i64_params(m *ModIR) bool uses alloc mem:
   for f..cur_n:
    cnp = m.type_np[m.fn_tid[f]]
    if !_decode_with_lvt(m, f, &ins, &bt, &lvt) || !_track_calls(&ins, m, &elig, &delta, cnp, rnd, &wrap_a, false):
-    calls.clear(); _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
+    calls.clear(); _= _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
     for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n: elig[c - ni] = 0 }
   cnt = 0
   for f..cur_n:
@@ -212,7 +220,7 @@ narrow_i64_params(m *ModIR) bool uses alloc mem:
   for f..cur_n:
    em = elig[f]; need = em != 0
    if !need:
-    calls.clear(); _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
+    calls.clear(); _= _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
     for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n && elig[c - ni] != 0 { need = true; break } }
    s0 = nbuf.len
    if !need: buf_copy(&nbuf, m.bbuf.ptr as const *byte, m.bs[f], m.be[f])
@@ -312,7 +320,7 @@ narrow_i64_rets(m *ModIR) bool uses alloc mem:
   if ok { elig[f] = 1; delta[f] = df }
  for f..cur_n:
   if !_decode_with_lvt(m, f, &ins, &bt, &lvt):
-   calls.clear(); _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
+   calls.clear(); _= _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
    for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n: elig[c - ni] = 0 }
    continue
   ip = ins.ptr; n = ins.len
@@ -331,7 +339,7 @@ narrow_i64_rets(m *ModIR) bool uses alloc mem:
  for f..cur_n:
   need = elig[f] != 0
   if !need:
-   calls.clear(); _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
+   calls.clear(); _= _scan_body_calls(m.bbuf.ptr as const *byte, m.bs[f], m.be[f], &calls)
    for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n && elig[c - ni] != 0 { need = true; break } }
   s0 = nbuf.len
   if !need: buf_copy(&nbuf, m.bbuf.ptr as const *byte, m.bs[f], m.be[f])
@@ -455,7 +463,7 @@ reorder_by_calls(m *ModIR) bool uses alloc mem:
  if ni + cur_n <= 128 || ni >= 127: return false
  use cnt = vec.zeros<uint>(cur_n); use calls = vec.with_cap<uint>(64)
  bp = m.bbuf.ptr as const *byte
- for f..cur_n { calls.clear(); _scan_body_calls(bp, m.bs[f], m.be[f], &calls); for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n: cnt[c - ni] += 1 } }
+ for f..cur_n { calls.clear(); _= _scan_body_calls(bp, m.bs[f], m.be[f], &calls); for k..calls.len { c = calls[k]; if c >= ni && c - ni < cur_n: cnt[c - ni] += 1 } }
  top_k = 128 - ni; if top_k > cur_n: top_k = cur_n
  use taken = vec.zeros<byte>(cur_n); use ord = vec.with_cap<uint>(cur_n)
  for _step..top_k:

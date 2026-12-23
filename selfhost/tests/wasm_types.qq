@@ -1,0 +1,39 @@
+import wasm_enc.*; import wasm_modopt; import wasm_outline
+
+test "Wasm type pruning preserves import and indirect call signatures":
+ for n in [8,32,33,129]:
+  for indirect in [false,true]: _check(n,indirect)
+
+_check(n uint,indirect bool) uses alloc mem:
+ use m=wasm_modopt.ModIR{n_imp=1}
+ // Pin through 126 in one case, leaving one single-byte index for two live signatures.
+ edge=n==129 && !indirect
+ imp=if edge: 126 else: 1
+ m.imp_tids.push(imp)
+ for t..n:
+  m.type_ps.push(m.ptypes.len); m.type_np.push(t)
+  for _..t: m.ptypes.push(I32 as byte)
+  m.type_rs.push(m.rtypes.len); m.type_nr.push(t%2)
+  if t%2==1: m.rtypes.push(I64 as byte)
+ // Only call_indirect names type 4. The last function is dead.
+ for t in [n-1,n-2,n-1,n-3]:
+  m.bs.push(m.bbuf.len); m.fn_tid.push(t)
+  uleb(&m.bbuf,0)
+  if indirect:
+   for _..5: i32c(&m.bbuf,0)
+   call_ind(&m.bbuf,4)
+  if t%2==1: i64c(&m.bbuf,0)
+  op(&m.bbuf,END); m.be.push(m.bbuf.len)
+ for i..5: m.remap.push(i)
+ for i in [1,2,3]: m.exp_fns.push(i)
+ assert(wasm_modopt.prune_dead_fns(&m) && wasm_outline.compact_types(&m))
+ pin=if indirect: 5 else: imp+1
+ if edge: assert(m.fn_tid[0]==127 && m.fn_tid[1]==128)
+ assert(m.type_np.len==pin+2)
+ for t..pin: assert(m.type_np[t]==t)
+ for j,t in [n-1,n-2,n-1]:
+  id=m.fn_tid[j]
+  assert(m.type_np[id]==t && m.type_nr[id]==t%2)
+  assert(m.ptypes[m.type_ps[id]]==I32 as byte)
+  if t%2==1: assert(m.rtypes[m.type_rs[id]]==I64 as byte)
+ assert(!wasm_outline.compact_types(&m))

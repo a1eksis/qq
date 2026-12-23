@@ -1,6 +1,4 @@
-/// Round-5 AArch64 peepholes: direct-to-reg emission, compare-swap fusion, spilled-local assign,
-/// direct optional `sret` returns, and fast scalar `??` / register-shuffled parameter entry.
-
+/// AArch64 scalar expressions, conditional updates and register shuffles.
 import a64_gen.*; import a64_reg.*; import ast.*
 /// Emits scalar expression `eid` (exact type `tt`, non-float) straight into pinned register `pr`.
 try_emit_to(g *AGen, eid, pr, tt uint) bool uses alloc mem:
@@ -147,10 +145,7 @@ try_ret_opt(g *AGen, eid uint) bool uses alloc mem:
 
 /// True when `eid` is a non-faulting scalar literal/const/local usable in branchless `??`.
 is_pure_simple_opt(sm *tys.Sema, eid, ty uint) bool uses mem:
- if !can_simple(sm, eid, ty): return false
- ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
- if ex.kind == EK_FIELD || ei.rk == tys.RK_SELF_FIELD: return false
- true
+ can_simple(sm, eid, ty) && sm.ctx.exprs[eid].kind != EK_FIELD && sm.einfo[eid].rk != tys.RK_SELF_FIELD
 
 _reg_clob(r, sl, nslots uint) bool: r > 9 + sl && r < 9 + nslots
 
@@ -235,7 +230,7 @@ _pure_csel_ok(g *AGen, eid, tt uint) bool uses mem:
 _emit_pure_val(g *AGen, eid, tmp uint) uint uses alloc mem:
  pr = pinned_read(g, eid); if pr != 0: return pr
  c = a64_opt.const_u64(g.sm, eid)
- if c.ok { if c.v == 0: return 31; hr = find_hoisted(g, c.v); if hr != 0: return hr; g.a.mov_imm64(tmp, c.v); return tmp }
+ if c.ok: return if c.v == 0: 31 else: load_imm64(g, tmp, c.v)
  _= try_emit_simple(g, eid, tmp); tmp
 
 _try_if_csel(g *AGen, d IfData) bool uses alloc mem:
@@ -247,43 +242,48 @@ _try_if_csel(g *AGen, d IfData) bool uses alloc mem:
  cty = sm.unify(lt, rt); ct = sm.tys[cty]
  if (ct.kind != tys.K_INT && ct.kind != tys.K_PTR && ct.kind != tys.K_BOOL) || lt != cty: return false
  cc = a64_opt.int_cc(ce.a, ct.kind == tys.K_INT && ct.flag)
- tid = sm.ctx.ids[d.th_s]; ts = sm.ctx.stmts[tid]; tsi = sm.sinfo[tid]
- if ts.kind != SK_ASSIGN || tsi.is_new: return false
- xr = pinned_of(g, ts.a); tt = sm.einfo[ts.a].ty
- if xr == 0 || sm.tys[tt].kind != tys.K_INT || sm.tys[tt].a != 64 || sm.einfo[ts.c].ty != tt: return false
+ tid = sm.ctx.ids[d.th_s]; ts = sm.ctx.stmts[tid]
+ if ts.kind != SK_ASSIGN || sm.sinfo[tid].is_new: return false
+ xr = pinned_of(g, ts.a); tt = sm.einfo[ts.a].ty; pair = d.eb_n == 1 && (ts.b in AO_ADD, AO_SUB)
+ if xr == 0 || sm.tys[tt].kind != tys.K_INT || (!pair && sm.tys[tt].a != 64) || sm.einfo[ts.c].ty != tt: return false
  // Fast modular/clamped subtract: `if xr >= y: xr -= y` -> `subs x16, xr, y; csel xr, x16, xr, cc`
  if d.eb_n == 0 && ts.b == AO_SUB && (ce.a == BO_GE || ce.a == BO_GT) && pinned_of(g, ce.b) == xr && cty == tt:
   qr = pinned_of(g, ce.c); c1 = a64_opt.const_u64(sm, ce.c); c2 = a64_opt.const_u64(sm, ts.c)
   if qr != 0 && qr == pinned_of(g, ts.c) { g.a.subs(16, xr, qr); g.a.csel(xr, 16, xr, cc); return true }
   if c1.ok && c2.ok && c1.v == c2.v:
-   if c1.v <= 0xfff { g.a.subs_imm(16, xr, c1.v); g.a.csel(xr, 16, xr, cc); return true }
-   hr = find_hoisted(g, c1.v); yr = if hr != 0: hr else { g.a.mov_imm64(17, c1.v); 17 }
-   g.a.subs(16, xr, yr); g.a.csel(xr, 16, xr, cc); return true
+   if c1.v <= 0xfff { g.a.subs_imm(16, xr, c1.v) } else { yr = load_imm64(g, 17, c1.v); g.a.subs(16, xr, yr) }
+   g.a.csel(xr, 16, xr, cc); return true
  // General pure `if cond: xr = val` (or `else: xr = val_f`) / `if cond: xr op= y`
  imm = small_imm(sm, ce.c); c_ok = imm <= 0xfff || a64_opt.const_u64(sm, ce.c).ok || (rt == cty && _pure_csel_ok(g, ce.c, cty))
  if !_pure_csel_ok(g, ce.b, cty) || !c_ok: return false
  is_neg = ts.b == AO_SET && sm.ctx.exprs[ts.c].kind == EK_UNARY && sm.ctx.exprs[ts.c].a == UO_NEG && pinned_read(g, sm.ctx.exprs[ts.c].b) != 0
- is_ao = d.eb_n == 0 && (ts.b == AO_ADD || ts.b == AO_SUB || ts.b == AO_AND || ts.b == AO_OR || ts.b == AO_XOR) && (pinned_read(g, ts.c) != 0 || a64_opt.const_u64(sm, ts.c).ok)
+ tc = a64_opt.const_u64(sm, ts.c)
+ is_ao = (d.eb_n == 0 || pair) && (ts.b in AO_ADD, AO_SUB, AO_AND, AO_OR, AO_XOR) && (pinned_read(g, ts.c) != 0 || tc.ok)
  if ts.b == AO_SET { if !is_neg && !_pure_csel_ok(g, ts.c, tt): return false } elif !is_ao { return false }
- es_c = NO
+ es_c = NO; flip = false
  if d.eb_n == 1:
   eid = sm.ctx.ids[d.eb_s]; es = sm.ctx.stmts[eid]
-  if es.kind != SK_ASSIGN || sm.sinfo[eid].is_new || es.b != AO_SET || pinned_of(g, es.a) != xr || sm.einfo[es.c].ty != tt: return false
-  if pinned_read(g, es.c) == 0 && !a64_opt.const_u64(sm, es.c).ok: return false
-  es_c = es.c
+  if es.kind != SK_ASSIGN || sm.sinfo[eid].is_new || pinned_of(g, es.a) != xr || sm.einfo[es.c].ty != tt: return false
+  flip = es.b != ts.b; ec = a64_opt.const_u64(sm, es.c)
+  if flip && !(pair && (es.b in AO_ADD, AO_SUB)): return false
+  if pinned_read(g, es.c) == 0 && !ec.ok: return false
+  es_c = if tc.ok && ec.ok && tc.v == ec.v: ts.c else: es.c
  ra = _emit_pure_val(g, ce.b, 14)
  // CMP immediate reads register 31 as SP. Only register CMP reads it as zero.
  rb = if ra != 31 && imm <= 0xfff: 32 else: _emit_pure_val(g, ce.c, 15)
  r_t = 16
  if is_neg { g.a.sub(16, 31, pinned_read(g, sm.ctx.exprs[ts.c].b)) }
- elif ts.b == AO_SET { r_t = _emit_pure_val(g, ts.c, 16) }
+ elif ts.b == AO_SET || pair { r_t = _emit_pure_val(g, ts.c, 16) }
  else:
-  tc = a64_opt.const_u64(sm, ts.c)
   if (ts.b == AO_ADD || ts.b == AO_SUB) && tc.ok && tc.v <= 0xfff { if ts.b == AO_ADD: g.a.add_imm(16, xr, tc.v) else: g.a.sub_imm(16, xr, tc.v) }
   else { yr = _emit_pure_val(g, ts.c, 17); enc = if ts.b == AO_ADD: 0x8b000000 elif ts.b == AO_SUB: 0xcb000000 elif ts.b == AO_AND: 0x8a000000 elif ts.b == AO_OR: 0xaa000000 else: 0xca000000; g.a.rrr(enc, 16, xr, yr) }
- r_f = if es_c == NO: xr else: _emit_pure_val(g, es_c, 17)
+ r_f = if es_c == NO: xr elif es_c == ts.c: r_t else: _emit_pure_val(g, es_c, 17)
  if rb == 32: g.a.cmp_imm(ra, imm) else: g.a.cmp(ra, rb)
- g.a.csel(xr, r_t, r_f, cc); true
+ if !pair { g.a.csel(xr, r_t, r_f, cc); return true }
+ // CSNEG selects a signed delta. Normalize once after applying it.
+ if flip: g.a.emit(0xda800400 | (r_f << 16) | (cc << 12) | (r_t << 5) | 16) else: g.a.csel(16, r_t, r_f, cc)
+ if ts.b == AO_ADD: g.a.add(xr, xr, 16) else: g.a.sub(xr, xr, 16)
+ norm_reg(g, xr, tt); true
 
 /// Converts `if c: x++`, disjoint range `elif` chains, and pure conditional updates into `cinc`/`csel`.
 try_emit_if_cinc(g *AGen, if_id uint) bool uses alloc mem:
@@ -434,42 +434,36 @@ _madd_op(g *AGen, eid, tmp uint) uint uses alloc:
  _= try_emit_simple(g, eid, tmp); tmp
 _is_madd_op(g *AGen, eid uint) bool: pinned_read(g, eid) != 0 || can_simple(g.sm, eid, g.sm.einfo[eid].ty)
 
-/// Emits 64-bit integer `a*b + c`, `c + a*b`, `c - a*b` via `MADD`/`MSUB` (or `ADD/SUB LSL` for pow2).
-try_madd_msub(g *AGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
- sm = g.sm
- if sm.tys[cty].kind != tys.K_INT || sm.tys[cty].a != 64 || (op != BO_ADD && op != BO_SUB): return false
- if op == BO_ADD && sm.ctx.exprs[lhs].kind == EK_BINARY && sm.ctx.exprs[lhs].a == BO_MUL && sm.tys[sm.einfo[lhs].ty].a == 64:
-  lb = sm.ctx.exprs[lhs].b; lc = sm.ctx.exprs[lhs].c
-  if _is_madd_op(g, lb) && _is_madd_op(g, lc) && _is_madd_op(g, rhs):
-   c1 = a64_opt.const_u64(sm, lc); c0 = a64_opt.const_u64(sm, lb)
-   if c1.ok && c1.v > 1 && (c1.v & (c1.v - 1)) == 0 { r0 = _madd_op(g, lb, 14); r2 = _madd_op(g, rhs, 15); g.a.add_lsl(rd, r2, r0, a64_asm.ctz64(c1.v)); return true }
-   if c0.ok && c0.v > 1 && (c0.v & (c0.v - 1)) == 0 { r0 = _madd_op(g, lc, 14); r2 = _madd_op(g, rhs, 15); g.a.add_lsl(rd, r2, r0, a64_asm.ctz64(c0.v)); return true }
-   if c1.ok && c1.v >= 3 { t = a64_asm.ctz64(c1.v); odd = c1.v >> t; if odd == 3 || odd == 5 || odd == 9 { r0 = _madd_op(g, lb, 14); r2 = _madd_op(g, rhs, 15); g.a.add_lsl(16, r0, r0, a64_asm.ctz64(odd - 1)); if t == 0: g.a.add(rd, r2, 16) else: g.a.add_lsl(rd, r2, 16, t); return true } }
-   r0 = _madd_op(g, lb, 14); r1 = _madd_op(g, lc, 15); r2 = _madd_op(g, rhs, 17)
-   g.a.madd(rd, r0, r1, r2); return true
- if sm.ctx.exprs[rhs].kind == EK_BINARY && sm.ctx.exprs[rhs].a == BO_MUL && sm.tys[sm.einfo[rhs].ty].a == 64:
-  rb = sm.ctx.exprs[rhs].b; rc = sm.ctx.exprs[rhs].c
-  if _is_madd_op(g, lhs) && _is_madd_op(g, rb) && _is_madd_op(g, rc):
-   c1 = a64_opt.const_u64(sm, rc); c0 = a64_opt.const_u64(sm, rb)
-   if c1.ok && c1.v > 1 && (c1.v & (c1.v - 1)) == 0 { ra = _madd_op(g, lhs, 14); r0 = _madd_op(g, rb, 15); g.a.rrr_shift(if op == BO_ADD: 0x8b000000 else: 0xcb000000, rd, ra, r0, 0, a64_asm.ctz64(c1.v)); return true }
-   if c0.ok && c0.v > 1 && (c0.v & (c0.v - 1)) == 0 { ra = _madd_op(g, lhs, 14); r0 = _madd_op(g, rc, 15); g.a.rrr_shift(if op == BO_ADD: 0x8b000000 else: 0xcb000000, rd, ra, r0, 0, a64_asm.ctz64(c0.v)); return true }
-   ra = _madd_op(g, lhs, 14); r1 = _madd_op(g, rb, 15); r2 = _madd_op(g, rc, 17)
-   if op == BO_ADD: g.a.madd(rd, r1, r2, ra) else: g.a.msub(rd, r1, r2, ra)
+// The accumulator is either an expression or the destination of a compound update.
+_mul_acc(g *AGen, mul, addend, bits, rd uint, sub bool) bool uses alloc mem:
+ sm = g.sm; ex = &sm.ctx.exprs[mul]
+ if ex.kind != EK_BINARY || ex.a != BO_MUL || sm.tys[sm.einfo[mul].ty].a != bits: return false
+ x = ex.b; y = ex.c
+ if !_is_madd_op(g, x) || !_is_madd_op(g, y) || (addend != NO && !_is_madd_op(g, addend)): return false
+ c = a64_opt.const_u64(sm, y)
+ if !c.ok { c = a64_opt.const_u64(sm, x); if c.ok { tmp = x; x = y; y = tmp } }
+ a = if addend == NO: rd else: _madd_op(g, addend, 17)
+ b = _madd_op(g, x, 14)
+ if c.ok && c.v != 0:
+  shift = a64_asm.ctz64(c.v); odd = c.v >> shift
+  if odd in 1, 3, 5, 9:
+   if odd != 1 { g.a.add_lsl(16, b, b, a64_asm.ctz64(odd - 1)); b = 16 }
+   g.a.rrr_shift(if sub: 0xcb000000 else: 0x8b000000, rd, a, b, 0, shift)
    return true
+ r = _madd_op(g, y, 15)
+ if sub: g.a.msub(rd, b, r, a) else: g.a.madd(rd, b, r, a)
+ true
+
+/// Fuse only equal-width products. Narrowing before the addition must preserve the same low bits.
+try_madd_msub(g *AGen, op, lhs, rhs, cty, rd uint) bool uses alloc mem:
+ t = g.sm.tys[cty]
+ if t.kind != tys.K_INT || !(op in BO_ADD, BO_SUB): return false
+ if (op == BO_ADD && _mul_acc(g, lhs, rhs, t.a, rd, false)) || _mul_acc(g, rhs, lhs, t.a, rd, op == BO_SUB):
+  norm_reg(g, rd, cty); return true
  false
 
-/// Emits 64-bit `pr += a * b` or `pr -= a * b` via `MADD`/`MSUB` (or `ADD/SUB LSL` for pow2).
 try_pinned_madd(g *AGen, pr, ao, rhs uint) bool uses alloc mem:
- sm = g.sm
- if (ao != AO_ADD && ao != AO_SUB) || sm.ctx.exprs[rhs].kind != EK_BINARY || sm.ctx.exprs[rhs].a != BO_MUL || sm.tys[sm.einfo[rhs].ty].a != 64: return false
- rb = sm.ctx.exprs[rhs].b; rc = sm.ctx.exprs[rhs].c
- if !_is_madd_op(g, rb) || !_is_madd_op(g, rc): return false
- c1 = a64_opt.const_u64(sm, rc); c0 = a64_opt.const_u64(sm, rb)
- if c1.ok && c1.v > 1 && (c1.v & (c1.v - 1)) == 0 { r0 = _madd_op(g, rb, 14); g.a.rrr_shift(if ao == AO_ADD: 0x8b000000 else: 0xcb000000, pr, pr, r0, 0, a64_asm.ctz64(c1.v)); return true }
- if c0.ok && c0.v > 1 && (c0.v & (c0.v - 1)) == 0 { r0 = _madd_op(g, rc, 14); g.a.rrr_shift(if ao == AO_ADD: 0x8b000000 else: 0xcb000000, pr, pr, r0, 0, a64_asm.ctz64(c0.v)); return true }
- r1 = _madd_op(g, rb, 14); r2 = _madd_op(g, rc, 15)
- if ao == AO_ADD: g.a.madd(pr, r1, r2, pr) else: g.a.msub(pr, r1, r2, pr)
- true
+ (ao in AO_ADD, AO_SUB) && _mul_acc(g, rhs, NO, 64, pr, ao == AO_SUB)
 
 /// Scans loop-body binary op `op` with RHS `rhs` (operand type `ty`) for hoistable 64-bit constants.
 scan_hoist_op(g *AGen, op, rhs, ty uint) uses mem:

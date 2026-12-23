@@ -76,8 +76,7 @@ _parse_octal(f str,allow_empty bool) ?uint:
  if !has_dig: return if allow_empty: 0 else: none
  v
 
-// Validates PAX extended header records `<len> <key>=<val>\n`.
-// Captures `path=` for `'x'` headers, rejects `linkpath=` (`_EUNSAFE`) and `size=`/duplicate `path=`/malformed (`_EBAD`).
+// Validate PAX records. Only per-entry paths can override the USTAR header.
 _parse_pax(rec str,is_global bool,pax_path *str) uint:
  if !str.is_utf8(rec): return _EBAD
  i=0; n=rec.len
@@ -96,7 +95,7 @@ _parse_pax(rec str,is_global bool,pax_path *str) uint:
   if eq<=ks||eq>=em: return _EBAD
   key=rec[ks..eq]; val=rec[eq+1..em]
   if key=="linkpath": return _EUNSAFE
-  if key=="size": return _EBAD
+  if key=="size"||str.starts_with(key,"GNU.sparse."): return _EBAD
   if key=="path":
    if is_global||val.len==0||(*pax_path).len>0: return _EBAD
    *pax_path=val
@@ -209,7 +208,7 @@ _parse_into(s str,max_entries uint,max_total uint,names *str.Buf,entries *vec.Ve
   pos=next_pos
  if zeros>=2&&pax_path.len==0: _OK else: _EBAD
 
-/// Parses a POSIX ustar tar archive from `s` (borrowed zero-copy) with strict limits.
+/// Borrows ustar data. Limits count PAX headers and their payloads. PAX `size` and `GNU.sparse.*` fail with `badtar`.
 parse_str(s str,max_entries uint,max_total uint) Archive!badtar|unsafe|limit uses alloc:
  est=if s.len>=2048: (s.len-1024)>>10 else: 0
  if est>max_entries: est=max_entries
@@ -428,7 +427,8 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  b0.clear(); _raw_tar(&b0,"d/","",'5',0o755,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"17 linkpath=/etc\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
- b0.clear(); _raw_tar(&b0,"p","",'x',0,"13 size=9999\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
+ for pax in ["13 size=9999\n","22 GNU.sparse.size=30\n26 GNU.sparse.numblocks=1\n24 GNU.sparse.offset=29\n25 GNU.sparse.numbytes=1\n"]:
+  b0.clear(); _raw_tar(&b0,"p","",'x',0,pax); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,128)==_EBAD)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"99 badpax\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  // PAX leading-zero / too-short / NUL key / global path rejected; prefix + empty name rejected for file, accepted for dir.
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"07 a=b\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)

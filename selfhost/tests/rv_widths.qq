@@ -1,0 +1,97 @@
+import rv_common.*
+import rv_peep
+import rv64_asm: PDEAD
+
+// Check both sides of each proof boundary, including the exact shifts when needed.
+_norm(a *Asm, sh uint, redundant bool) uses alloc mem:
+ n=a.words.len
+ a.slli(A0,A0,sh); a.srli(A0,A0,sh); a.ret()
+ rv_peep.opt_fn(a,0,0)
+ assert(a.words.len==n+(if redundant: 1 else: 3))
+ if !redundant:
+  assert(a.words[n]==enc_i(0x13,A0,1,A0,sh as int) as word)
+  assert(a.words[n+1]==enc_i(0x13,A0,5,A0,sh as int) as word)
+ assert(a.words[a.words.len-1]==RET_W)
+
+test "RV64 load widths and signed loads across every legal shift":
+ for load..7:
+  zeros=if load==4: 56 elif load==5: 48 elif load==6: 32 else: 0
+  for sh in 1..64:
+   use a=asm_new(true,8)
+   a.emit(enc_i(3,A0,load,A1,0))
+   _norm(&a,sh,sh<=zeros)
+   assert(a.words[0]==enc_i(3,A0,load,A1,0) as word)
+
+test "RV32 keeps its own load and boolean normalization":
+ for load in [4,5,0]:
+  for sh in 1..32:
+   use a=asm_new(false,8)
+   if load==0: a.sltiu(A0,A1,1)
+   else: a.emit(enc_i(3,A0,load,A1,0))
+   _norm(&a,sh,false)
+
+test "RV64 bitwise operands and addition carry different width bounds":
+ for f3 in [0,4,6,7]:
+  zeros=if f3==0: 54 elif f3==7: 56 else: 55
+  for sh in [zeros,zeros+1]:
+   use a=asm_new(true,8)
+   a.andi(T0,A1,0xff); a.andi(T1,A2,0x1ff)
+   a.emit(enc_r(0x33,A0,f3,T0,T1,0))
+   _norm(&a,sh,sh==zeros)
+   assert(a.words[2]==enc_r(0x33,A0,f3,T0,T1,0) as word)
+ for f3 in [4,6]:
+  for imm in [0x100,0xfff]:
+   use a=asm_new(true,8)
+   a.sltiu(T0,A1,1)
+   a.emit(enc_i(0x13,A0,f3,T0,imm as int))
+   _norm(&a,55,imm==0x100)
+
+test "RV64 shifts consume or supply leading zero bits":
+ use a=asm_new(true,8)
+ a.emit(enc_i(3,A0,6,A1,0)); a.slli(A0,A0,32)
+ _norm(&a,32,false) // LWU(1) << 32 must truncate to zero.
+ use b=asm_new(true,8)
+ b.emit(enc_i(3,A0,6,A1,0)); b.srli(A0,A0,16)
+ _norm(&b,48,true)
+ use c=asm_new(true,8)
+ c.lbu(A0,A1,0); c.slli(A0,A0,56); c.srai(A0,A0,56); c.ret()
+ rv_peep.opt_fn(&c,0,0)
+ assert(c.words.len==4 && c.words[2]==enc_i(0x13,A0,5,A0,0x438) as word)
+
+test "RV64 branches can enter either half of an extension":
+ for off in [8,12]:
+  use a=asm_new(true,8)
+  a.emit(enc_b(BR_NE,S2,ZERO,off as int)); a.lbu(A0,A1,0)
+  a.slli(A0,A0,32); a.emit(PDEAD as uint)
+  a.srli(A0,A0,32); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  assert(a.words.len==5 && a.words[0]==enc_b(BR_NE,S2,ZERO,off as int) as word)
+  assert(a.words[2]==enc_i(0x13,A0,1,A0,32) as word)
+  assert(a.words[3]==enc_i(0x13,A0,5,A0,32) as word)
+
+test "RV64 calls, unknown instructions and relocations invalidate register facts":
+ for barrier in [0x0b,0x67,0x17]:
+  use a=asm_new(true,8)
+  a.sltiu(A0,A1,1)
+  if barrier==0x67: a.jalr(RA,T0,0)
+  elif barrier==0x17:
+   a.emit(enc_u(0x17,A0,0)); a.addi(A0,A0,0)
+   a.add_fix(FX_RO,1,0,A0,false)
+  else: a.emit(enc_i(0x0b,A0,0,A1,0))
+  a.slli(A0,A0,32); a.srli(A0,A0,32); a.ret()
+  rv_peep.opt_fn(&a,0,0)
+  n=a.words.len
+  assert(n>=4 && a.words[n-3]==enc_i(0x13,A0,1,A0,32) as word)
+  assert(a.words[n-2]==enc_i(0x13,A0,5,A0,32) as word)
+
+test "RV64 width elimination preserves distinct register results":
+ use a=asm_new(true,8)
+ a.lbu(A1,A2,0); a.slli(A0,A1,32); a.srli(A0,A0,32); a.ret()
+ rv_peep.opt_fn(&a,0,0)
+ assert(a.words.len==3 && a.words[1]==enc_i(0x13,A0,0,A1,0) as word)
+ use b=asm_new(true,8)
+ b.lbu(A1,A2,0); b.slli(A1,A1,32); b.srli(A0,A1,32)
+ b.xor_(A0,A0,A1); b.ret()
+ rv_peep.opt_fn(&b,0,0)
+ assert(b.words.len==5 && b.words[1]==enc_i(0x13,A1,1,A1,32) as word)
+ assert(b.words[2]==enc_i(0x13,A0,5,A1,32) as word)

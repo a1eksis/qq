@@ -1,0 +1,52 @@
+/// Prove redundant RV64 zero extensions from machine values within a basic block.
+import rv_common: enc_i
+import rv64_asm: PDEAD, imm_i
+
+pkg load_zeros(f3 uint) uint:
+ if f3 == 4: 56 elif f3 == 5: 48 elif f3 == 6: 32 else: 0
+
+// A result of zero means no high bit is known to be zero.
+_zeros(w, op, f3, a, b uint) uint:
+ if op == 0x03: return load_zeros(f3)
+ if op == 0x13:
+  if f3 == 0 && w >> 20 == 0: return a
+  if f3 == 2 || f3 == 3: return 63
+  if (f3 == 1 || f3 == 5) && w >> 26 == 0:
+   sh = w >> 20
+   if f3 == 1: return if a > sh: a - sh else: 0
+   return if a + sh < 64: a + sh else: 64
+  if f3 in 4,6,7:
+   z = clz(imm_i(w) as uint)
+   if f3 == 7: return if a > z: a else: z
+   return if a < z: a else: z
+ if op == 0x33 && w >> 25 == 0:
+  if f3 == 2 || f3 == 3: return 63
+  if f3 == 7: return if a > b: a else: b
+  if f3 == 4 || f3 == 6: return if a < b: a else: b
+  if f3 == 5: return a
+  if f3 == 0 && a != 0 && b != 0: return (if a < b: a else: b) - 1
+ 0
+
+pkg optimize(ws *word, is_tgt, is_fix const *byte, n uint) uses mem:
+ zeros uint[32]; zeros[0] = 64; known = 1
+ for i..n:
+  if is_tgt[i] != 0: known = 1
+  if is_fix[i] != 0 { known = 1; continue }
+  if ws[i] == PDEAD: continue
+  w = ws[i] as uint; op = w & 127
+  if op in 0x23,0x27,0x07: continue
+  // Forget all facts at control transfers, traps and unrecognized instructions.
+  if !(op in 0x03,0x13,0x33,0x1b,0x3b,0x17,0x37) { known = 1; continue }
+  rd = (w >> 7) & 31; if rd == 0: continue
+  f3 = (w >> 12) & 7; rs = (w >> 15) & 31; rs2 = (w >> 20) & 31
+  a = if (known & (1 << rs)) != 0: zeros[rs] else: 0
+  b = if (known & (1 << rs2)) != 0: zeros[rs2] else: 0
+  z = _zeros(w, op, f3, a, b)
+  if op == 0x13 && f3 == 1 && w >> 26 == 0 && a >= w >> 20:
+   j = i + 1
+   // A dead word may still be a branch target until the next retarget pass.
+   while j < n && is_tgt[j] == 0 && is_fix[j] == 0 && ws[j] == PDEAD: j++
+   if j < n && is_tgt[j] == 0 && is_fix[j] == 0 && ws[j] == enc_i(0x13, rd, 5, rd, (w >> 20) as int) as word:
+    ws[i] = if rd == rs: PDEAD else: enc_i(0x13, rd, 0, rs, 0) as word
+    ws[j] = PDEAD; z = a
+  zeros[rd] = z; known |= 1 << rd

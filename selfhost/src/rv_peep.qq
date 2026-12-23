@@ -1,7 +1,7 @@
 /// Post-emit RISC-V (`RV64IMAFD` & `RV32IM`) function peephole optimizer,
 /// branch-over-jump shortener, FP-slot STLF, dead-code/copy-prop compactor, and safe ICF.
 
-import ast.*; import rv_common.*; import rv64_asm.*
+import ast.*; import rv_common.*; import rv64_asm.*; import rv_bits
 
 _is_scratch(r uint) bool: r == A0 || (r >= T0 && r <= T5)
 
@@ -170,12 +170,10 @@ _local_peep(ws *word, tgt const *uint, is_tgt, is_fix const *byte, n uint, rv64 
   if op == 0x03 && rd == rdj && rd == rs1j:
    if f3 == 4 && opj == 0x13 && f3j == 7 && imm_i(wj) == 0xff { ws[j] = PDEAD; chg = true; continue }
    if rv64 && f3 == 2 && opj == 0x1b && f3j == 0 && imm_i(wj) == 0 { ws[j] = PDEAD; chg = true; continue }
-   if rv64 && (f3 == 5 || f3 == 6) && opj == 0x13 && f3j == 1 && ((wj >> 20) & 63) == (if f3 == 5: 48 else: 32):
+   if rv64 && opj == 0x13 && f3j == 1 && wj >> 26 == 0 && (wj >> 20) <= rv_bits.load_zeros(f3):
     k = next_live(ws, n, j)
-    if k < n && is_tgt[k] == 0 && is_fix[k] == 0:
-     wk = ws[k] as uint
-     if (wk & 0x7f) == 0x13 && ((wk >> 12) & 7) == 5 && ((wk >> 7) & 31) == rd && ((wk >> 15) & 31) == rd && ((wk >> 20) & 0xfff) == (if f3 == 5: 48 else: 32):
-      ws[j] = PDEAD; ws[k] = PDEAD; chg = true; continue
+    if k < n && is_tgt[k] == 0 && is_fix[k] == 0 && ws[k] == enc_i(0x13, rd, 5, rd, (wj >> 20) as int) as word:
+     ws[j] = PDEAD; ws[k] = PDEAD; chg = true; continue
   if op == 0x13 && rd == rdj && rd == rs1j:
    if f3 == 7 && opj == 0x13 && f3j == 7:
     m1 = imm_i(w); m2 = imm_i(wj)
@@ -274,28 +272,34 @@ _opt_core(a *Asm, start, fx_start uint) uses alloc mem:
    fk = _fix_mark(fx)
    if ri < n: fp[ri] = fk
    if _is_fix_pair(fx, a.rv64) && ri + 1 < n: fp[ri + 1] = fk
+  // Later passes can merge logical right shifts into earlier ones, never add a later one.
+  srli_end = 0
   for i..n:
    if fp[i] != 0: continue
    w = wp[i] as uint; op = w & 0x7f
+   if (w & 0xfc00707f) == 0x5013: srli_end = i + 1
    if op == 0x63 || op == 0x6f:
     off = if op == 0x63: imm_b(w) else: imm_j(w)
     if (off & 3) != 0: return
     to = (i as int) + (off >> 2)
     if to < 0 || to > (n as int): return
     tgp[i] = to as uint
-  for _it..5:
+  rounds = 5
+  for it..rounds:
    c1 = _cfg_opt(wp, tgp, tp, fp, n)
    c2 = _stlf_pass(wp, tp, fp, n, a.rv64)
    c3 = _local_peep(wp, tgp, tp, fp, n, a.rv64)
    c4 = rv_lvn.optimize(wp, tp, fp, n, a.rv64)
    if !(c1 || c2 || c3 || c4): break
-  _retarget(wp, tgp, tp, fp, n)
+   // At convergence _cfg_opt already refreshed the targets.
+   if it + 1 == rounds: _retarget(wp, tgp, tp, fp, n)
   rot = loop_rotate1(wp, tgp, fp, n)
   if rot: _retarget(wp, tgp, tp, fp, n)
   if strip_dead_frame(wp, tp, fp, n, a.rv64):
    _ = _cfg_opt(wp, tgp, tp, fp, n)
    _retarget(wp, tgp, tp, fp, n)
-  use nidx = vec.zeros<uint>(n + 1); nip = nidx.ptr; cur = 0
+  if a.rv64 && srli_end != 0: rv_bits.optimize(wp, tp, fp, srli_end)
+  use nidx = vec.with_cap<uint>(n + 1); nip = nidx.ptr; cur = 0
   for i..n { nip[i] = cur; if wp[i] != PDEAD: cur++ }
   nip[n] = cur
   if cur == n && !rot: return

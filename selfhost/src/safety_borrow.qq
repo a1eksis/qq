@@ -3,9 +3,12 @@
 import ast.*; import safety_state.*; import tys.*
 struct VarPath: ok, dynamic bool, vid uint, path str
 
+pkg checked_caller(sc *SCtx) bool:
+ !sc.in_trust && !sc.fn_has_mem && (sc.fid==NO || (sc.sm.fns[sc.fid].inf_eff&EFF_MEM)==0)
+
 pkg owning_field_view(sc *SCtx, id, sid uint) bool:
  sm = sc.sm
- !sc.in_trust && !sc.fn_has_mem && (sc.fid == NO || (sm.fns[sc.fid].inf_eff & EFF_MEM) == 0) && sid < sc.sum.owning.len && sc.sum.owning[sid] != 0 && !sm.is_ptr(sm.einfo[id].ty) && safety_util.is_escape_expr_ty(sm, id) && !sc.sum.is_owning_expr(sm, id)
+ checked_caller(sc) && sid < sc.sum.owning.len && sc.sum.owning[sid] != 0 && !sm.is_ptr(sm.einfo[id].ty) && safety_util.is_escape_expr_ty(sm, id) && !sc.sum.is_owning_expr(sm, id)
 
 pkg local_owning_root(sc *SCtx, id uint) bool:
  rv = local_root_vid(sc.sm, id)
@@ -112,7 +115,7 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
    collect_owners(sc,av,st,out)
    if pi<n:
     src=sm.einfo[av].ty; pt=sm.fparams[sm.fns[fid].par_s+pi].ty
-    reserve.returned_pointer(sc,st,id,av,&out.b)
+    reserve.returned_pointer(sc,st,id,av,pi,&out.b)
     if view_coerce.borrow_view(sm,av,pt): collect_place_owners(sc,av,st,&out.b)
     // Only the result gets an origin when it borrows exactly this str as const []byte.
     elif fm==bit && fa==0 && n<=63 && src==T_STR && sm.is_const_slice(pt) && sm.tys[pt].a==T_U8:
@@ -232,11 +235,10 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
    if safety_projection.named_array_arg(sm,id,ai,av): collect_place_owners(sc,av,st,&out.b)
 
 // For immediate reads only. Nested collection and values that outlive a call need expr_owners.
-scratch_owners(sc *SCtx, id uint, st *State) *OwnPair uses alloc:
+scratch_owners(sc *SCtx, id uint, st *State) uses alloc:
  out = sc.tmp_own
  out.b.clear(); out.a.clear()
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, out)
- out
 
 expr_owners(sc *SCtx, id uint, st *State, view bool=false) OwnPair uses alloc:
  out = own_new()

@@ -48,7 +48,7 @@ class Case:
 
 
 def build_cases() -> list[Case]:
-    from . import callbacks, composition, operands, owned_fn, ownership_slots, ownership_steps
+    from . import callbacks, composition, field_returns, operands, owned_fn, ownership_slots, ownership_steps
     from . import spatial, arithmetic, comparison, evaluation, constants, reflection, builtins, limits, types, effects
     from . import modules, declarations, initialization, parallel, moves, defer, escapes
     from . import aliasing, slices, splits, invalidation, views, fields, guards, mutability, indirect
@@ -95,6 +95,7 @@ def build_cases() -> list[Case]:
         *mutability.CASES,
         *indirect.CASES,
         *fields.CASES,
+        *field_returns.CASES,
         *guards.CASES,
         *closures.CASES,
         *destruction.CASES,

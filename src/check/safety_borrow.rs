@@ -6,9 +6,13 @@ pub(super) type PlaceKey = (String, String, String);
 pub(super) type PlaceBorrow = (String, String, String, super::safety_alias::Access);
 
 impl Checker<'_> {
-    pub(super) fn owning_field_view(&self, id: ExprId, sid: StructId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+    pub(super) fn checked_caller(&self, sc: &SCtx) -> bool {
         !sc.in_trust && !sc.fn_has_mem
             && sc.auto.caller.is_none_or(|f| self.fns[f.0 as usize].inferred_effects.0 & Effects::MEM.0 == 0)
+    }
+
+    pub(super) fn owning_field_view(&self, id: ExprId, sid: StructId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        self.checked_caller(sc)
             && sum.owning.get(sid.0 as usize).copied().unwrap_or(false)
             && !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }))
             && self.is_escape_expr_ty(id) && !sum.is_owning_expr(&self.types, &self.expr_ty, id)
@@ -292,7 +296,7 @@ impl Checker<'_> {
                 self.collect_owners(arena, a.value, sum, sc, st, out);
                 let params = &self.fns[func.0 as usize].params;
                 let pt = params.get(pi).map_or(NO_TY, |p| p.1);
-                self.returned_pointer((arena, sum, st), sc, id, a.value, &mut out.0);
+                self.returned_pointer((arena, sum, st), sc, id, a.value, pi, &mut out.0);
                 if self.borrow_view(a.value, pt) { self.collect_place_owners(arena, a.value, sum, sc, st, &mut out.0); }
                 // Only the result gets an origin when it borrows exactly this str as const []byte.
                 if fm == bit && fa == 0 && params.len() <= 63 && self.expr_ty[a.value.0 as usize] == self.types.str_

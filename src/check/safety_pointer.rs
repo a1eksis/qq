@@ -154,19 +154,17 @@ impl Checker<'_> {
 
     // Collect before storing. The RHS may read the destination, e.g. n.a=Holder{n.a.p}.
     #[allow(clippy::too_many_arguments)]
-    fn pointer_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, call: Option<(ExprId, FnId)>, off: usize, out: &mut Vec<Place>) -> bool {
+    pub(super) fn pointer_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, call: Option<(ExprId, FnId)>, off: usize, out: &mut Vec<Place>) -> bool {
+        let id = self.pointer_source(arena, id);
         let ty = self.expr_ty[id.0 as usize];
         if ty == NO_TY { return false; }
         let address = off >= ADDRESS;
-        let mut view_leaf = false;
-        let is_ptr = match *self.types.get(ty) {
-            Ty::Ptr { inner, .. } if self.alias_elem(ty) => {
-                view_leaf = !address && matches!(self.types.get(inner), Ty::Struct(_)) && !sum.is_owning_ty(&self.types, inner);
-                true
-            }
-            Ty::Iface(_) => true,
-            Ty::Array { inner, .. } if !address && self.alias_elem(inner) => false,
-            Ty::Struct(_) if !address => false,
+        let (is_ptr, view_leaf) = match *self.types.get(ty) {
+            Ty::Ptr { inner, .. } if self.alias_elem(ty) =>
+                (true, !address && matches!(self.types.get(inner), Ty::Struct(_)) && !sum.is_owning_ty(&self.types, inner)),
+            Ty::Iface(_) => (true, false),
+            Ty::Array { inner, .. } if !address && self.alias_elem(inner) => (false, false),
+            Ty::Struct(_) if !address => (false, false),
             _ => return true,
         };
         let tail = |body: &[StmtId], out: &mut Vec<Place>| self.pointer_tail(arena, body, sum, sc, st, call, off, out);

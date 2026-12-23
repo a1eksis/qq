@@ -66,6 +66,18 @@ impl Checker<'_> {
         out
     }
 
+    // Changing pointer constness preserves both the address and the field layout.
+    pub(in super::super) fn pointer_source(&self, arena: &Arena, mut id: ExprId) -> ExprId {
+        while let Expr::Cast { inner: src, .. } = *arena.get_expr(id).0 {
+            let ty = self.expr_ty[id.0 as usize];
+            if ty == NO_TY { break; }
+            let Ty::Ptr { inner, .. } = self.types.get(ty) else { break };
+            if !self.is_ty(src, |t| matches!(t, Ty::Ptr { inner: base, .. } if base == inner)) { break; }
+            id = src;
+        }
+        id
+    }
+
     pub(super) fn alias_elem(&self, ty: TyId) -> bool {
         if ty == NO_TY { return false; }
         if matches!(self.types.get(ty), Ty::Iface(_)) { return true; }

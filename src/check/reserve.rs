@@ -1,7 +1,7 @@
 // Keep addresses valid across call arguments, index expressions and assignment values.
 // A two-phase call borrow still has to be exclusive when the call starts.
 use super::collect::Checker;
-use super::fx::FxSet;
+use super::fx::{FxSet, NO_TY};
 use super::safety_state::{SCtx, State, VarId};
 use super::safety_sum::SafetySummaries;
 use super::*;
@@ -122,17 +122,30 @@ impl Checker<'_> {
 
     // A computed address needs its roots through the store. A buffer view needs them until last use.
     pub(super) fn returned_pointer(
-        &self, ctx: (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, arg: ExprId, out: &mut FxSet<VarId>,
+        &self, ctx: (&Arena, &SafetySummaries, &State), sc: &SCtx, id: ExprId, arg: ExprId, pi: usize, out: &mut FxSet<VarId>,
     ) {
         let (arena, sum, st) = ctx;
-        if !self.is_escape_expr_ty(id) || !self.is_ty(arg, |t| matches!(t, Ty::Ptr { .. })) { return; }
-        if !sc.reserving && self.vec_buf_elem(self.expr_ty[arg.0 as usize]).is_none() { return; }
+        let ty = self.expr_ty[arg.0 as usize];
+        if ty == NO_TY { return; }
+        let Ty::Ptr { inner, .. } = *self.types.get(ty) else { return };
+        if !self.is_escape_expr_ty(id) { return; }
+        if !sc.reserving && self.vec_buf_elem(ty).is_none() {
+            // A view of a parameter's storage survives until its own last use.
+            if !self.checked_caller(sc) { return; }
+            if !sum.is_owning_ty(&self.types, inner) && !super::safety_arena::ty_has_mut_owning_ptr(&self.types, sum, inner, &mut Vec::new()) { return; }
+            if !self.borrows_storage(arena, sum, id, pi) { return; }
+        }
+        let arg = self.pointer_source(arena, arg);
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&arg) && let Some(v) = sc.lookup(n) {
             // Rebinding a local pointer does not change the address it already returned.
             if sc.params.contains_key(&v) { out.insert(v); }
             if st.param_alias.contains(&v) { out.extend(st.pointer_targets(v).map(|(root, _)| root)); }
         } else if matches!(arena.get_expr(arg).0, Expr::Ident(_) | Expr::Field { .. }) {
             self.collect_place_owners(arena, arg, sum, sc, st, out);
+        } else if !matches!(arena.get_expr(arg).0, Expr::AddrOf(_)) {
+            let mut inputs = Vec::new();
+            self.pointer_inputs(arena, arg, sum, sc, st, None, super::safety_pointer::ADDRESS, &mut inputs);
+            out.extend(inputs.into_iter().map(|(root, _, _)| root));
         }
     }
 }

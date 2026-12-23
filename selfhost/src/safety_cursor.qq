@@ -46,9 +46,9 @@ pkg scalar_val(sm *Sema,id uint) bool:
 _pure_val_blk(sm *Sema,s,n uint) bool:
  if n!=1: return false
  st=sm.ctx.stmts[sm.ctx.ids[s]]
- st.kind==SK_EXPR && _pure_expr(sm,st.a)
+ st.kind==SK_EXPR && pure_expr(sm,st.a)
 
-_pure_expr(sm *Sema,id uint) bool:
+pkg pure_expr(sm *Sema,id uint) bool:
  if id==NO: return true
  ctx=sm.ctx; ex=ctx.exprs[id]; k=ex.kind
  if k==EK_CALL:
@@ -56,22 +56,22 @@ _pure_expr(sm *Sema,id uint) bool:
   if ci.rk!=RK_FN || !fstr.std_view_safe(sm,ci.r1): return false
   f=sm.fns[ci.r1]
   if f.recv!=NO || f.fallible || !scalar_val(sm,id): return false
-  for i..ex.ival: if !_pure_expr(sm,ctx.cargs[ex.d+i].val): return false
+  for i..ex.ival: if !pure_expr(sm,ctx.cargs[ex.d+i].val): return false
   return true
- if k==EK_UNARY || k==EK_CAST: return _pure_expr(sm,ex.b)
- if k==EK_FIELD: return _pure_expr(sm,ex.a)
- if k==EK_INDEX || k==EK_COALESCE: return _pure_expr(sm,ex.a) && _pure_expr(sm,ex.b)
- if k==EK_BINARY: return _pure_expr(sm,ex.b) && _pure_expr(sm,ex.c)
+ if k==EK_UNARY || k==EK_CAST: return pure_expr(sm,ex.b)
+ if k==EK_FIELD: return pure_expr(sm,ex.a)
+ if k==EK_INDEX || k==EK_COALESCE: return pure_expr(sm,ex.a) && pure_expr(sm,ex.b)
+ if k==EK_BINARY: return pure_expr(sm,ex.b) && pure_expr(sm,ex.c)
  if k==EK_CHAINED:
-  for i..ex.b: if !_pure_expr(sm,ctx.ids[ex.a+i]): return false
+  for i..ex.b: if !pure_expr(sm,ctx.ids[ex.a+i]): return false
   return true
- if k==EK_SLICE: return _pure_expr(sm,ex.a) && _pure_expr(sm,ex.b) && _pure_expr(sm,ex.c)
+ if k==EK_SLICE: return pure_expr(sm,ex.a) && pure_expr(sm,ex.b) && pure_expr(sm,ex.c)
  if k==EK_IF:
   d=ctx.ifs[ex.a]
-  if d.has_bind || !_pure_expr(sm,d.cond) || !_pure_val_blk(sm,d.th_s,d.th_n) || !_pure_val_blk(sm,d.eb_s,d.eb_n): return false
+  if d.has_bind || !pure_expr(sm,d.cond) || !_pure_val_blk(sm,d.th_s,d.th_n) || !_pure_val_blk(sm,d.eb_s,d.eb_n): return false
   for j..d.el_n:
    b=ctx.elifs[d.el_s+j]
-   if b.has_bind || !_pure_expr(sm,b.cond) || !_pure_val_blk(sm,b.b_s,b.b_n): return false
+   if b.has_bind || !pure_expr(sm,b.cond) || !_pure_val_blk(sm,b.b_s,b.b_n): return false
   return true
  !fstr.expr_may_exit(ctx,id)
 
@@ -87,20 +87,20 @@ _ret_stmts(sm *Sema,s,n,ret uint,init *uint) bool:
     if *init!=NO: return false
     *init=v; continue
   if st.kind==SK_GUARD:
-   if st.b!=GK_FAIL || !_pure_expr(sm,st.a): return false
+   if st.b!=GK_FAIL || !pure_expr(sm,st.a): return false
   elif st.kind==SK_INCDEC:
    if !counter(sm,st.a): return false
   elif st.kind==SK_ASSIGN:
-   if !counter(sm,st.a) || !_pure_expr(sm,st.c): return false
+   if !counter(sm,st.a) || !pure_expr(sm,st.c): return false
   elif st.kind==SK_DECL:
-   if st.b==NO || !number(sm,st.b) || !_pure_expr(sm,st.b): return false
+   if st.b==NO || !number(sm,st.b) || !pure_expr(sm,st.b): return false
   elif st.kind==SK_RETURN && st.a!=NO && ctx.exprs[st.a].kind==EK_NONE: continue
   elif st.kind==SK_IF:
    d=ctx.ifs[st.a]
-   if d.has_bind || !_pure_expr(sm,d.cond) || !_ret_stmts(sm,d.th_s,d.th_n,NO,init) || !_ret_stmts(sm,d.eb_s,d.eb_n,NO,init): return false
+   if d.has_bind || !pure_expr(sm,d.cond) || !_ret_stmts(sm,d.th_s,d.th_n,NO,init) || !_ret_stmts(sm,d.eb_s,d.eb_n,NO,init): return false
    for j..d.el_n:
     b=ctx.elifs[d.el_s+j]
-    if b.has_bind || !_pure_expr(sm,b.cond) || !_ret_stmts(sm,b.b_s,b.b_n,NO,init): return false
+    if b.has_bind || !pure_expr(sm,b.cond) || !_ret_stmts(sm,b.b_s,b.b_n,NO,init): return false
   else: return false
  true
 

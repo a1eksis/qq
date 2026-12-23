@@ -18,25 +18,25 @@ _ap_overlap(sc *SCtx, a, b uint) bool:
  if ((a|b)&SLICE_PARAM)!=0: return a!=b
  a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1])
 
-_join_al_path(sc *SCtx, start uint) str uses alloc:
+_join_al_path(sc *SCtx, start uint) uint uses alloc:
  n = sc.c_segs.len
- if n <= start: return ""
- if n == start + 1: return sc.c_segs[start]
+ defer sc.c_segs.truncate(start); if n<=start: return 0
+ if n == start + 1: return _add_ap(sc, sc.c_segs[start])
  tot = 0; i = n; first = true
  while i > start:
   i--; sg = sc.c_segs[i]
   if !first && sg.len > 0 && sg[0] != '[': tot++
   tot += sg.len; first = false
- if tot == 0: return ""
+ if tot == 0: return 0
  p = sc.sp.alloc_bytes(tot); off = 0; i = n; first = true
- trust:
+ path=trust:
   while i > start:
    i--; sg = sc.c_segs[i]
    if !first && sg.len > 0 && sg[0] != '[' { p[off] = '.'; off++ }
    if sg.len > 0 { memcpy((p as uint + off) as *byte, sg.ptr, sg.len); off += sg.len }
    first = false
   p[0..tot] as str
-
+ _add_ap(sc,path)
 collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
  sm = sc.sm; ctx = sm.ctx; smk = sc.c_segs.len; cur = id
  while cur != NO && cur < ctx.exprs.len:
@@ -45,22 +45,22 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
    if rk == RK_SELF_FIELD:
     fnm = sm.sfields[sm.structs[ei.r1].f_s + ei.r2].name
     sc.c_segs.push(fnm)
-   pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   pid = _join_al_path(sc, smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=_vid_rk(sc.self_vid) pid=pid}); return
   if rk == RK_GLOBAL:
-   r1 = ei.r1; pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   r1 = ei.r1; pid = _join_al_path(sc, smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=RK_TAG_GLOB | r1 pid=pid}); return
   if rk == RK_WITH_FIELD:
    fnm = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].name
    sc.c_segs.push(fnm)
-   v = with_vid(sc, ei.r1); pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   v = with_vid(sc, ei.r1); pid = _join_al_path(sc, smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid})
    if st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
     for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
    return
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && rk == RK_LOCAL:
-   v = ei.r1; ety = ei.ty; pid = _add_ap(sc, _join_al_path(sc, smk)); sc.c_segs.truncate(smk)
+   v = ei.r1; ety = ei.ty; pid = _join_al_path(sc, smk)
    if sm.is_ptr(ety) && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
     if pid != 0 && st.borrows.len > 0:
      for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
@@ -100,13 +100,13 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
   bs = vec.new<uint>()
   if !safety_field.independent_receiver(sc,st,r): safety_borrow.collect_ptr_borrows(sc, r, st, &bs)
   if cur_n == bef:
-   ow = safety_borrow.scratch_owners(sc, r, st)
+   safety_borrow.scratch_owners(sc, r, st); ow=sc.tmp_own
    for i..ow.b.len: safety_util.push_u_uniq(&bs, ow.b[i])
   shared=rm && bs.len>0 && safety_split.shared_backing(sc,r)
   for i..bs.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(bs[i]) pid=0 is_mut=rm && !shared})
   bs.close()
  elif cur_n == bef:
-  ow = safety_borrow.scratch_owners(sc, r, st)
+  safety_borrow.scratch_owners(sc, r, st); ow=sc.tmp_own
   for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=rm})
  if sc.sm.globals.len > 0:
   if !(st.glob_alias.len == 0 && sc.sm.ctx.exprs[r].kind == EK_IDENT && sc.sm.einfo[r].rk != RK_GLOBAL):
@@ -157,7 +157,7 @@ store_aliases(sc *SCtx,st *State,dst,base uint) Vec<uint> uses alloc:
  sm=sc.sm; ty=sm.einfo[base].ty
  if ty==NO || sm.tys[ty].kind!=K_SLICE: return out
  f=&sm.fns[sc.fid]
- origins=safety_borrow.scratch_owners(sc,base,st)
+ safety_borrow.scratch_owners(sc,base,st); origins=sc.tmp_own
  for root in origins.b:
   if (root&SLICE_PARAM)==0: continue
   p=root&~(SLICE_PARAM|ROW_TABLE)
@@ -213,7 +213,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
    for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0 is_mut=em}) } }
    for i..st.glob_alias.len { if st.glob_alias[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(st.glob_alias[i].own) pid=0 is_mut=em}) } }
   return
- ow = safety_borrow.scratch_owners(sc, arg, st)
+ safety_borrow.scratch_owners(sc, arg, st); ow=sc.tmp_own
  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=em})
  if sc.sm.globals.len > 0:
   gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
@@ -232,7 +232,7 @@ _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
     for i..st.arena.len { if st.arena[i].src == v { sc.al_arena.push(PlaceKey{grp=grp rk=safety_glob.owner_rk(st.arena[i].own) pid=0}) } }
   return
  if st.arena.len == 0 && k == EK_ADDROF && sm.ctx.exprs[sm.ctx.exprs[id].a].kind == EK_IDENT: return
- ow = safety_borrow.scratch_owners(sc, id, st)
+ safety_borrow.scratch_owners(sc, id, st); ow=sc.tmp_own
  for i..ow.a.len: sc.al_arena.push(PlaceKey{grp=grp rk=safety_glob.owner_rk(ow.a[i]) pid=0})
 
 // Keep indexed reads visible when deciding whether to skip an argument.

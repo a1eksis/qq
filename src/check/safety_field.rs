@@ -7,6 +7,7 @@ use super::safety_sum::SafetySummaries;
 use super::*;
 
 mod rows;
+mod returns;
 
 // A parameter row survives scalar sibling writes. Its low bits identify a
 // direct inline Vec field (one-based), or zero for indirect and joined views.
@@ -397,7 +398,12 @@ impl Checker<'_> {
             && self.cursor_row(self.expr_ty[base.0 as usize])
             && let Some(v) = sc.lookup(n)
         { return st.fields.get(&(v, root)).copied().filter(|&f| f == cursor::VIEW); }
-        let view = self.storage_view(arena, sum, value);
+        let literal = matches!(arena.get_expr(value).0, Expr::StructLit { .. } | Expr::ArrayLit(_));
+        let view = if literal { self.storage_source(arena, sum, value, self.expr_ty[value.0 as usize], &mut 32) }
+            else { self.storage_view(arena, sum, value) };
+        let source = view.unwrap_or(value);
+        if matches!(arena.get_expr(source).0, Expr::Call { .. })
+            && let Some(slot) = self.returned_view_slot(arena, source, root, sum, sc, st) { return Some(slot); }
         if view.is_none() && self.cursor_view(arena, value, root, sum, sc) { return Some(cursor::VIEW); }
         let base = match arena.get_expr(value).0 {
             Expr::AddrOf(i) => {
@@ -405,7 +411,7 @@ impl Checker<'_> {
                 return self.parameter_row(arena, *base, sc, st).and_then(|(v, f)| (root == v).then_some(f));
             }
             Expr::Slice { base, .. } => *base,
-            Expr::Call { .. } => view?,
+            Expr::Call { .. } | Expr::StructLit { .. } | Expr::ArrayLit(_) => view?,
             _ => return None,
         };
         if sc.self_vid == Some(root) && let Some((v, f)) = self.index_slot(arena, base, sc, st, false) && v == root {

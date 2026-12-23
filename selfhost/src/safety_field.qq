@@ -106,8 +106,14 @@ borrow(sc *SCtx,st *State,val,own uint) uint uses alloc:
    e=st.borrows[i]
    if e.src==src && e.own==own && (!field || e.field==safety_cursor.VIEW): return e.field
   return 0
- if ex.kind==EK_CALL:
-  id=safety_cursor.storage_view(sm,sc.sum,val)
+ if ex.kind in EK_STRUCT,EK_ARRAY:
+  budget=32; id=safety_field_return.storage_source(sc,val,ty,&budget)
+  if id==NO: return 0
+ elif ex.kind==EK_CALL: id=safety_cursor.storage_view(sm,sc.sum,val)
+ source=if id==NO: val else: id
+ if sm.ctx.exprs[source].kind==EK_CALL:
+  f=safety_field_return.returned_view_slot(sc,st,source,own)
+  if f!=0: return f
  if id==NO && safety_cursor.view(sc,val,own): return safety_cursor.VIEW
  if ex.kind==EK_ADDROF:
   root,f=safety_rows.borrow(sc,st,ex.a)
@@ -329,7 +335,7 @@ invalidate_incoming(sc *SCtx,st *State,id,key,fi,ln,col uint) uses alloc mem io:
 
 isolated_storage(sm *Sema,ty uint,rows bool=false,arrays bool=false) bool:
  budget=32
- _isolated(sm,ty,&budget,rows,arrays)
+ isolated(sm,ty,&budget,rows,arrays)
 storage_parameter(sm *Sema,ty uint) bool: ty!=NO && sm.is_ptr(ty) && isolated_storage(sm,sm.tys[ty].a)
 
 drop_retained(sc *SCtx,st *State,v,fi,ln,col uint) uses alloc:
@@ -342,7 +348,7 @@ drop_retained(sc *SCtx,st *State,v,fi,ln,col uint) uses alloc:
    if a.src!=v && a.own==e.own: _=state_set_inv(st,a.src,invalidated(v,fi,ln,col),true)
 
 // Exclude embedded pointers and views, even when the fields have different addresses.
-_isolated(sm *Sema,ty uint,budget *uint,rows,arrays bool) bool:
+pkg isolated(sm *Sema,ty uint,budget *uint,rows,arrays bool) bool:
  if ty==NO || *budget==0: return false
  *budget-=1
  t=sm.tys[ty]
@@ -354,7 +360,7 @@ _isolated(sm *Sema,ty uint,budget *uint,rows,arrays bool) bool:
 pkg isolated_fields(sm *Sema,sid uint,budget *uint,rows,arrays bool) bool:
  si=sm.structs[sid]
  for i..si.f_n:
-  if !_isolated(sm,sm.sfields[si.f_s+i].ty,budget,rows,arrays): return false
+  if !isolated(sm,sm.sfields[si.f_s+i].ty,budget,rows,arrays): return false
  true
 
 bind_param_alias(sc *SCtx,st *State,vid,val uint) uses alloc:

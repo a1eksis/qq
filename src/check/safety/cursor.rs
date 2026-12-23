@@ -30,7 +30,7 @@ impl Checker<'_> {
             if matches!(self.types.get(*inner), Ty::Int { .. } | Ty::Bool | Ty::Float { .. })))
     }
 
-    fn pure_cursor_expr(&self, a: &Arena, id: ExprId) -> bool {
+    pub(in super::super) fn pure_cursor_expr(&self, a: &Arena, id: ExprId) -> bool {
         match a.get_expr(id).0 {
             Expr::Call { args, .. } => matches!(self.expr_res.get(&id), Some(&ExprRes::Fn(f))
                 if self.std_view_safe(f.0 as usize) && self.fns[f.0 as usize].recv.is_none()
@@ -57,7 +57,7 @@ impl Checker<'_> {
         self.number(id) && (self.direct_self_slot(a, id).is_some() || matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))))
     }
 
-    pub(super) fn direct_self_slot(&self, a: &Arena, id: ExprId) -> Option<usize> {
+    pub(in super::super) fn direct_self_slot(&self, a: &Arena, id: ExprId) -> Option<usize> {
         match self.expr_res.get(&id)? {
             ExprRes::SelfField(_, slot) => Some(*slot),
             ExprRes::FieldAccess(_, slot) if let Expr::Field { base, .. } = a.get_expr(id).0 =>
@@ -66,7 +66,7 @@ impl Checker<'_> {
         }
     }
 
-    fn cursor_base(a: &Arena, mut id: ExprId) -> Option<ExprId> {
+    pub(in super::super) fn cursor_base(a: &Arena, mut id: ExprId) -> Option<ExprId> {
         while let Expr::Slice { base, start, end } = *a.get_expr(id).0 {
             if start.is_some_and(|i| may_exit(a, i)) || end.is_some_and(|i| may_exit(a, i)) { return None; }
             id = base;

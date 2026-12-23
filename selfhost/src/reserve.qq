@@ -120,10 +120,16 @@ pkg conflict(sc *SCtx,v,field,key,fi,ln,col uint) bool uses alloc mem io:
  false
 
 // A computed address needs its roots through the store. A buffer view needs them until last use.
-pkg returned_pointer(sc *SCtx,st *State,id,arg uint,out *Vec<uint>) uses alloc:
+pkg returned_pointer(sc *SCtx,st *State,id,arg,pi uint,out *Vec<uint>) uses alloc:
  sm=sc.sm; rt=sm.einfo[id].ty; ei=sm.einfo[arg]
- if rt==NO || !safety_util.is_escape_expr_ty(sm,id) || ei.ty==NO || !sm.is_ptr(ei.ty): return
- if !sc.reserving && sm.vec_buf_elem(ei.ty)==NO: return
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || rt==NO || !safety_util.is_escape_expr_ty(sm,id): return
+ if !sc.reserving && sm.vec_buf_elem(ei.ty)==NO:
+  // A view of a parameter's storage survives until its own last use.
+  if !safety_borrow.checked_caller(sc): return
+  inner=sm.tys[ei.ty].a
+  if !sc.sum.is_owning_ty(sm,inner) && !safety_arena.ty_has_mut_owning_ptr0(sm,sc.sum,inner): return
+  if !safety_field_return.borrows_storage(sc,id,pi): return
+ arg=safety_pointer.pointer_source(sm,arg); ei=sm.einfo[arg]
  if ei.rk==RK_LOCAL:
   // Rebinding a local pointer does not change the address it already returned.
   v=ei.r1
@@ -131,3 +137,7 @@ pkg returned_pointer(sc *SCtx,st *State,id,arg uint,out *Vec<uint>) uses alloc:
   if v<st.flags.len && (st.flags[v]&FL_PAL)!=0: safety_pointer.pointer_roots(sc,st,arg,out)
  elif sm.ctx.exprs[arg].kind in EK_IDENT,EK_FIELD:
   safety_borrow.collect_place_owners(sc,arg,st,out)
+ elif sm.ctx.exprs[arg].kind!=EK_ADDROF:
+  use inputs=vec.new<safety_pointer.PtrPath>()
+  _=safety_pointer.collect_inputs(sc,st,arg,NO,safety_pointer.PTR_ADDRESS,&inputs)
+  for p in inputs: safety_util.push_u_uniq(out,p.base)

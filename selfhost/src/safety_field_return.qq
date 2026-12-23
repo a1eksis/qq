@@ -1,0 +1,125 @@
+/// Borrowed fields in aggregate results.
+import ast.*; import safety_state.*; import tys.*
+
+// The summary includes pointers copied into fresh records. Such a
+// constructor can forward its other inputs without viewing the pointee.
+pkg borrows_storage(sc *SCtx,call,pi uint) bool:
+ sm=sc.sm
+ if safety_field.isolated_storage(sm,sm.einfo[call].ty) || safety_util.forwarded_arg(sm,call)!=NO: return false
+ ci=sm.einfo[sm.ctx.exprs[call].a]
+ if ci.rk!=RK_FN || sm.fns[ci.r1].recv!=NO: return true
+ ret=safety_util.getter_result(sm,ci.r1)
+ if ret==NO || sm.ctx.exprs[ret].kind!=EK_STRUCT: return true
+ budget=32
+ !_forwarded_fields(sc,ret,pi,&budget)
+
+_forwarded_fields(sc *SCtx,id,pi uint,budget *uint) bool:
+ if *budget==0: return false
+ *budget-=1
+ sm=sc.sm; sum=sc.sum; ctx=sm.ctx; ex=ctx.exprs[id]
+ if ex.kind==EK_STRUCT:
+  for i..ex.c:
+   v=ctx.lfields[ex.b+i].val
+   if view_coerce.borrow_view(sm,v,safety_projection.literal_type(sm,id,i)) || !_forwarded_fields(sc,v,pi,budget): return false
+  return true
+ if ex.kind==EK_CALL:
+  place=safety_cursor.storage_view(sm,sum,id)
+  if place!=NO:
+   path=safety_pointer.pointer_path(sm,place); base=sm.einfo[path.base]
+   return base.rk==RK_LOCAL && base.r1!=pi
+  ci=sm.einfo[ex.a]; f=ci.r1
+  if ci.rk!=RK_FN || sm.fns[f].recv!=NO || sum.ret_b[f]!=0 || sum.ret_a[f]!=0 || sum.mut_param[f]!=0: return false
+  for i..ex.ival:
+   v=ctx.cargs[ex.d+i].val
+   if !safety_cursor.scalar_val(sm,v) || !safety_cursor.pure_expr(sm,v): return false
+  return true
+ if ex.kind in EK_IDENT,EK_STR,EK_NONE: return true
+ safety_cursor.number(sm,id) && safety_cursor.pure_expr(sm,id)
+
+// A literal can wrap one view alongside independent storage. A pointer
+// or any other unknown leaf keeps the borrow on the entire root.
+_single(sm *Sema,sum const *safety_sum.SafetySum,id,ty uint,budget,source *uint) bool:
+ if ty==NO || *budget==0: return false
+ *budget-=1; ty=sm.unwrap_opts(ty); ctx=sm.ctx; ex=ctx.exprs[id]
+ if ex.kind in EK_STR,EK_NONE: return true
+ if sm.is_slice_like(ty):
+  v=safety_cursor.slice_base(sm,id)
+  if v==NO || *source!=NO: return false
+  place=safety_cursor.storage_view(sm,sum,v)
+  if place==NO && (safety_field.scalar_storage(sm,sm.einfo[v].ty) || (ctx.exprs[v].kind==EK_CALL && safety_field.simple_call(sm,v))): place=v
+  *source=place
+  return place!=NO
+ if ex.kind==EK_STRUCT:
+  for i..ex.c:
+   if !_single(sm,sum,ctx.lfields[ex.b+i].val,safety_projection.literal_type(sm,id,i),budget,source): return false
+  return true
+ if ex.kind==EK_ARRAY:
+  for i..ex.b:
+   if !_single(sm,sum,ctx.ids[ex.a+i],safety_projection.literal_type(sm,id,i),budget,source): return false
+  return true
+ if !safety_field.isolated(sm,ty,budget,false,false): return false
+ if !fstr.expr_may_exit(ctx,id): return true
+ if ex.kind!=EK_CALL: return false
+ ci=sm.einfo[ex.a]
+ ci.rk==RK_FN && sm.fns[ci.r1].recv==NO && safety_field.simple_call(sm,id)
+
+pkg storage_source(sc *SCtx,id,ty uint,budget *uint) uint:
+ source=NO
+ if _single(sc.sm,sc.sum,id,ty,budget,&source): source else: NO
+
+// Resolve each getter within its own scope. A nested call may only pass
+// a field number through an unchanged record address.
+_view_argument(sc *SCtx,id uint,budget *uint) (uint,uint):
+ sm=sc.sm; sum=sc.sum; call=sm.ctx.exprs[id]; ci=sm.einfo[call.a]
+ if !(ci.rk in RK_FN,RK_METHOD) || (ci.rk==RK_METHOD && ci.r2!=0): return (NO,0)
+ i=ci.r1; f=sm.fns[i]; mask=sum.ret_b[i]
+ if mask==0 || (mask&(mask-1))!=0 || f.par_n>=64 || f.has_trust || f.has_arena_trust || ((f.decl_eff|f.inf_eff)&EFF_MEM)!=0: return (NO,0)
+ if sum.ret_a[i]!=0 || sum.mut_param[i]!=0 || !safety_cursor.preserves_storage(sum,i): return (NO,0)
+ ret=safety_util.getter_result(sm,i)
+ if ret==NO: return (NO,0)
+ base=storage_source(sc,ret,f.ret,budget); field=0
+ if base==NO: return (NO,0)
+ if sm.ctx.exprs[base].kind==EK_CALL:
+  arg,k=_view_argument(sc,base,budget)
+  if arg==NO: return (NO,0)
+  base=safety_pointer.pointer_source(sm,arg); field=k
+ base=safety_util.unwrap_addr(sm.ctx,base)
+ while true:
+  e=sm.einfo[base]
+  if safety_cursor.self_field(sm,base):
+   if ci.rk!=RK_METHOD || mask!=1: return (NO,0)
+   return (sm.ctx.exprs[call.a].a,e.r2+1)
+  if e.rk!=RK_FIELD: break
+  field=e.r2+1; base=sm.ctx.exprs[base].a; ty=sm.einfo[base].ty
+  if ty==NO || sm.tys[ty].kind!=K_STRUCT: break
+ if sm.ctx.exprs[base].kind==EK_DEREF: base=sm.ctx.exprs[base].a
+ base=safety_pointer.pointer_source(sm,base); p=sm.einfo[base]
+ if field==0 || p.rk!=RK_LOCAL || p.r1>=f.par_n || mask!=(2<<p.r1): return (NO,0)
+ for j..call.ival:
+  if safety_util.arg_to_param(sm,id,j)==p.r1: return (sm.ctx.cargs[call.d+j].val,field)
+ (NO,0)
+
+pkg returned_view_slot(sc *SCtx,st *State,id,own uint) uint:
+ if own>=st.flags.len || (st.flags[own]&FL_EDGED)!=0: return 0
+ sm=sc.sm; budget=32
+ arg,field=_view_argument(sc,id,&budget)
+ if arg==NO: return 0
+ arg=safety_pointer.pointer_source(sm,arg)
+ forwarded=safety_util.forwarded_arg(sm,arg)
+ local=safety_util.unwrap_addr(sm.ctx,if forwarded==NO: arg else: forwarded)
+ e=sm.einfo[local]; ty=e.ty
+ if e.rk!=RK_LOCAL || ty==NO: return 0
+ if sm.is_ptr(ty):
+  if e.r1==own:
+   if safety_field.direct_param(sc,st,own)==NO: return 0
+  else:
+   // A subrecord at offset zero still has a different layout.
+   found=false
+   for p in st.pointers:
+    if p.src!=e.r1 || p.own!=own || p.field<safety_pointer.PTR_ADDRESS: continue
+    if p.field!=safety_pointer.PTR_ADDRESS || p.via.pid!=0: return 0
+    found=true
+   if !found: return 0
+  ty=sm.tys[ty].a
+ elif e.r1!=own || sm.tys[ty].kind!=K_STRUCT: return 0
+ if safety_field.isolated_storage(sm,ty): field else: 0

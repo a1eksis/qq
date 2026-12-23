@@ -255,3 +255,22 @@ test "Buf.take transfers storage in O(1) and leaves self empty and reusable":
  p1=box.buf.ptr as uint
  out=box.into_buf()
  assert(out.as_str()=="boxed"&&(out.ptr as uint)==p1&&box.buf.len==0)
+
+test "strict decimal parsing and Buf.extend_from_within":
+ assert(parse_u64_strict("0")?==0&&parse_u64_strict("18446744073709551615")?==0xffff_ffff_ffff_ffff)
+ assert(parse_i64_strict("0")?==0&&parse_i64_strict("-0")?==0&&parse_i64_strict("9223372036854775807")?==9223372036854775807)
+ assert(parse_i64_strict("-9223372036854775808")?==-9223372036854775808)
+ for bad in ["","1_000","+1"," 1","1 ","-1","12a","18446744073709551616"]:
+  _=parse_u64_strict(bad) !badint: continue
+  trap()
+ for bad in ["","-","1_000","-1_0","+1"," -1","- 1","9223372036854775808","-9223372036854775809"]:
+  _=parse_i64_strict(bad) !badint: continue
+  trap()
+ b=buf_with_cap(4)
+ b.push("abcd")
+ b.extend_from_within(1,3)
+ b.extend_from_within(0,b.len)
+ b.extend_from_within(2,2)
+ assert(b.as_str()=="abcdbcabcdbc")
+ for _..5: b.extend_from_within(0,b.len)
+ assert(b.len==12*32&&starts_with(b.as_str(),"abcdbcabcdbc")&&ends_with(b.as_str(),"abcdbcabcdbc"))

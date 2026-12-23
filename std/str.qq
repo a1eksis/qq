@@ -213,6 +213,10 @@ parse_i64(s str) int!badint:
  s.len>0 else badint; neg=s[0]=='-'; u=parse_u64(s[(neg as uint)..])?
  if neg { u<=_I64_MIN_MAG else badint; (0-u) as int }
  else { u<=_I64_MAX_U else badint; u as int }
+/// Parses a strict unsigned decimal integer (digits `0-9` only, rejecting `_`, `+`, whitespace, and overflow).
+parse_u64_strict(s str) uint!badint: str_int.parse_u64_strict(s)?
+/// Parses a strict signed decimal integer (optional leading `-` + digits `0-9` only, rejecting `_`, `+`, whitespace, and overflow).
+parse_i64_strict(s str) int!badint: str_int.parse_i64_strict(s)?
 
 /// Growable mutable byte/string builder.
 struct Buf: ptr *byte, len,cap uint
@@ -224,10 +228,7 @@ buf_with_cap(cap uint) Buf uses alloc:
  if cap>_I64_MAX_U: vec.oom()
  Buf{=ptr=trust { alloc(cap) } cap}
 /// Returns an owned copy of `s` with no spare capacity.
-buf_from(s str) Buf uses alloc:
- b=buf_with_cap(s.len)
- b.push(s)
- b
+buf_from(s str) Buf uses alloc { b=buf_with_cap(s.len); b.push(s); b }
 /// Ensures room for `extra` more bytes without changing the length. Growth may move storage.
 Buf.reserve(extra uint) uses alloc:
  if extra>_U64_MAX-len: vec.oom()
@@ -242,16 +243,18 @@ Buf.reserve(extra uint) uses alloc:
   ptr=np; cap=nc; return
  ptr=trust { realloc(ptr,nc) }; cap=nc
 /// Appends a single byte without interpreting it as a Unicode code point.
-Buf.push_byte(b byte) uses alloc:
- if len==cap: reserve(1)
- trust { ptr[len]=b }; len++
+Buf.push_byte(b byte) uses alloc { if len==cap: reserve(1); trust { ptr[len]=b }; len++ }
 /// Appends a copy of `s` without a terminator.
 Buf.push(s str) uses alloc:
  n=s.len; if n==0: return
  assert(len<=cap)
- trust:
-  src=if _can_copy(s.ptr,n): s.ptr else: _reserve_src(s.ptr,n,n)
-  memcpy(ptr+len,src,n)
+ trust { src=if _can_copy(s.ptr,n): s.ptr else: _reserve_src(s.ptr,n,n); memcpy(ptr+len,src,n) }
+ len+=n
+/// Appends a copy of `self[lo..hi]` onto the end of the buffer (bounds-checked, safe on reallocation).
+Buf.extend_from_within(lo,hi uint) uses alloc:
+ assert(lo<=hi&&hi<=len); n=hi-lo; if n==0: return
+ assert(len<=cap)
+ trust { src=_reserve_src(ptr+lo,n,n); memcpy(ptr+len,src,n) }
  len+=n
 Buf._can_copy(src const *byte,extra uint) bool: (src as uint)-(ptr as uint)>=cap&&extra<=cap-len
 // Rebase an input from the live prefix if growing the buffer moves it.
@@ -305,13 +308,8 @@ Buf._spaces(n,d uint) uses alloc:
  if n>cap-len: reserve(if n>d: n else: d)
  for _ in d..n: push_byte(' ')
 Buf._push_uint_space(v,spec uint) uses alloc { _spaces(spec&255,digits10(v)); push_u64(v) }
-Buf._push_int_space(v int,spec uint) uses alloc:
- _spaces(spec&255,if v<0: digits10(0-(v as uint))+1 else: digits10(v as uint))
- push_i64(v)
-Buf._push_octal(v,spec uint) uses alloc:
- n=spec&255; n max=(66-clz(v|1))/3
- reserve(n); len+=n
- for i..n { self[len-1-i]='0'+((v&7) as byte); v>>=3 }
+Buf._push_int_space(v int,spec uint) uses alloc { _spaces(spec&255,if v<0: digits10(0-(v as uint))+1 else: digits10(v as uint)); push_i64(v) }
+Buf._push_octal(v,spec uint) uses alloc { n=spec&255; n max=(66-clz(v|1))/3; reserve(n); len+=n; for i..n { self[len-1-i]='0'+((v&7) as byte); v>>=3 } }
 /// Formats unsigned integer `v` with packed `spec = (kind << 8) | width` (kind: 0=dec, 1=hex, 2=HEX, 3=bin).
 Buf.push_uint_fmt(v,spec uint) uses alloc:
  kind=spec>>8; n=spec&255
@@ -356,9 +354,7 @@ Buf.push_esc_c(s str) uses alloc:
 /// Returns directory portion of a slash-separated path (or `"."`).
 path_dir(p str) str: if i=last_index_of_byte(p,'/'): (if i==0: "/" else: p[..i]) else: "."
 /// Returns filename stem without directory or trailing `.qq`.
-path_stem(p str) str:
- start=if i=last_index_of_byte(p,'/'): i+1 else: 0
- strip_suffix(p[start..],".qq")
+path_stem(p str) str { start=if i=last_index_of_byte(p,'/'): i+1 else: 0; strip_suffix(p[start..],".qq") }
 /// Appends `true` or `false` in lowercase.
 Buf.push_bool(b bool) uses alloc: push(if b: "true" else: "false")
 /// Appends a copy of another buffer's contents.

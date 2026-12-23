@@ -17,14 +17,22 @@ write_all_fd(fd int,s str) bool uses io: if fd<0: false else: _write_all(fd as u
 /// Writes `s` to stdout without a trailing newline (loops on short writes).
 print(s str) uses io: _=_write_all(1,s)
 
-/// Writes `s` + `\n` to stdout.
+/// Writes `s` + `\n` to stdout and flushes stdout (no block-buffering stall on pipes).
 println(s str) uses io: puts(s)
 
 /// Writes `s` to stderr without a trailing newline (loops on short writes).
 eprint(s str) uses io: _=_write_all(2,s)
 
-/// Writes `s` + `\n` to stderr.
+/// Writes `s` + `\n` to stderr and flushes stderr.
 eprintln(s str) uses io: eputs(s)
+
+/// Flushes buffered stdout (for C11 stdio interop).
+flush() uses io: _ = trust { write_fd(1, "".ptr, 0) }
+
+/// Flushes buffered stderr (for C11 stdio interop).
+eflush() uses io: _ = trust { write_fd(2, "".ptr, 0) }
+
+pkg proc_exit(code uint) uses io: exit(code)
 
 /// Reads up to `buf.len` bytes from stdin (`0` indicates EOF).
 read_stdin_bytes(buf bytes) uint!read uses io:
@@ -76,7 +84,7 @@ read_line(max_bytes uint = 1024 * 1024) ?str.Buf!read uses io alloc:
  out
 
 test "io empty writes, invalid fd guard, and zero-bound stdin":
- print(""); eprint("")
+ print(""); eprint(""); flush(); eflush()
  assert(write_all_fd(1,"")&&write_all_fd(2,"")&&!write_all_fd(-1,"x")&&!write_all_fd(-1,""))
  empty byte[1]
  assert(read_stdin_bytes(empty[..0])? == 0)

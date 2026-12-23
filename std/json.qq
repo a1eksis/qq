@@ -140,12 +140,9 @@ pkg skip_at(src str,p0,limit uint) uint!badjson|baddepth:
   fail badjson
 
 /// Strictly validates and skips one JSON value (enforces nesting depth <= 128).
-Parser.skip_val() bool:
- pos=skip_at(src,pos,if depth<_MAX_DEPTH: _MAX_DEPTH-depth else: 0) !_: return false
- true
+Parser.skip_val() bool { pos=skip_at(src,pos,if depth<_MAX_DEPTH: _MAX_DEPTH-depth else: 0) !_: return false; true }
 
-/// Strictly parses an unescaped JSON string as a zero-copy slice (no allocation).
-/// Returns `none` (and restores `pos`) if escaped, malformed, or not a string.
+/// Strictly parses an unescaped JSON string as a zero-copy slice, returning `none` if escaped or malformed.
 Parser.parse_raw_str() ?str: raw_str_at(src,&pos)
 pkg raw_str_at(src str,pos *uint) ?str:
  p=*pos; n=src.len
@@ -166,8 +163,7 @@ pkg raw_str_at(src str,pos *uint) ?str:
   if p>=n||ptr[p]!='"'||!str.is_utf8(src[start..p]): return none
   *pos=p+1; src[start..p]
 
-/// Strictly parses a JSON string and appends its unescaped UTF-8 bytes to `out`.
-/// On failure, restores both `pos` and `out.len` and returns `false`.
+/// Strictly parses a JSON string and appends its unescaped UTF-8 bytes to `out` (restores both on failure).
 Parser.parse_str(out *str.Buf) bool uses alloc: str_at(src,&pos,out)
 pkg str_at(src str,pos *uint,out *str.Buf) bool uses alloc:
  out_saved=out.len; p=*pos; n=src.len
@@ -223,15 +219,11 @@ pkg integer_at(s str,pos *uint,signed bool) ?uint:
   v=v*10+d; p++
  if signed&&v>(if neg: _I64_MIN_MAG else: _I64_MAX_U): return none
  *pos=p; if neg: 0-v else: v
-/// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
+/// Parses a strict RFC 8259 non-negative integer, signed integer, or decimal float (restores `pos` on error).
 Parser.parse_u64() ?uint: integer_at(src,&pos,false)
-/// Parses a strict RFC 8259 signed integer into `int` (restores `pos` on error).
 Parser.parse_i64() ?int: integer_at(src,&pos,true)? as int
-/// Parses a strict RFC 8259 decimal float into `f64` (restores `pos` on error/overflow).
 Parser.parse_f64() ?f64: float_at(src,&pos)
-pkg float_at(src str,pos *uint) ?f64:
- p=_ws(src,*pos)
- v=jx.read_f64(src,&p)?; *pos=p; v
+pkg float_at(src str,pos *uint) ?f64 { p=_ws(src,*pos); v=jx.read_f64(src,&p)?; *pos=p; v }
 /// Reads `true` or `false` after whitespace. A mismatch restores the cursor and returns `none`.
 Parser.parse_bool() ?bool: bool_at(src,&pos)
 pkg bool_at(src str,pos *uint) ?bool:
@@ -312,44 +304,51 @@ obj_get_str(json,key str) ?str.Buf uses alloc:
  p=parser(raw); b=str.buf_with_cap(raw.len-2)
  if !p.parse_str(&b): return none
  b
-/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object in one pass without allocating.
-/// `raw_key` is the unquoted key bytes (still escaped if it contains `\`). Return `false` from `visit` to stop early.
-/// Returns `true` when the object is valid (or stopped cleanly by `visit`), and `false` on malformed JSON.
-obj_each(json str,visit Fn(str,str) bool) bool:
- p=0; n=json.len
+/// Zero-alloc pull iterator over `(raw_key, raw_val)` pairs of a top-level JSON object.
+struct ObjIter: _src str, _pos uint, _done, _err bool
+ObjIter._fail() ?(str,str) { _done=true; _err=true; none }
+/// Creates a pull iterator over a top-level JSON object. Check `.ok()` after exhaustion for syntax validity.
+obj_iter(s str) ObjIter:
+ p=0; n=s.len
  trust:
-  ptr=json.ptr as const *byte
-  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-  if p>=n||ptr[p]!='{': return false
-  p++
-  if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-  if p<n&&ptr[p]=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; return p==n }
- while true:
-  kstart=0; kend=0; vstart=0; ve=0; done=false
-  trust:
-   ptr=json.ptr as const *byte
-   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-   if p>=n||ptr[p]!='"': return false
-   p++; kstart=p; p=_scan_str(ptr,n,p,false)
-   if p>=n: return false
-   c=ptr[p]
-   if c=='"' { kend=p; p++ }
-   elif c<0x20: return false
-   else { start=p; p=_skip_str_tail(ptr,n,p); if p==0||!str.is_utf8(json[start..p]) { return false }; kend=p-1 }
-   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-   if p>=n||ptr[p]!=':': return false
-   p++
-   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-   vstart=p; p=skip_at(json,p,_MAX_DEPTH-1) !_: return false
-   ve=p
-   if p<n&&ptr[p]<=0x20: p=_ws(json,p)
-   if p>=n: return false
-   sep=ptr[p]
-   if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p>=n||ptr[p]!='"': return false }
-   elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(json,p) }; if p!=n { return false }; done=true }
-   else: return false
-  if !visit(json[kstart..kend],json[vstart..ve]): return true
-  if done: return true
+  ptr=s.ptr as const *byte
+  if p<n&&ptr[p]<=0x20: p=_ws(s,p)
+  if p>=n||ptr[p]!='{': return ObjIter{_src=s _done=true _err=true}
+  p++; if p<n&&ptr[p]<=0x20: p=_ws(s,p)
+  if p<n&&ptr[p]=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(s,p) }; return ObjIter{_src=s _pos=p _done=true _err=p!=n} }
+ ObjIter{_src=s _pos=p}
+/// Returns `true` if no syntax error has been encountered by this iterator.
+ObjIter.ok() bool: !_err
+/// Advances to the next `(raw_key, raw_val)` pair, or returns `none` at end or on malformed JSON.
+ObjIter.next() ?(str,str):
+ if _done: return none
+ p=_pos; n=_src.len; kstart=0; kend=0; vstart=0; ve=0
+ trust:
+  ptr=_src.ptr as const *byte
+  if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  if p>=n||ptr[p]!='"': return _fail()
+  p++; kstart=p; p=_scan_str(ptr,n,p,false)
+  if p>=n: return _fail()
+  c=ptr[p]
+  if c=='"' { kend=p; p++ }
+  elif c<0x20: return _fail()
+  else { st=p; p=_skip_str_tail(ptr,n,p); if p==0||!str.is_utf8(_src[st..p]) { return _fail() }; kend=p-1 }
+  if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  if p>=n||ptr[p]!=':': return _fail()
+  p++; if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  vstart=p; p=skip_at(_src,p,_MAX_DEPTH-1) !_: return _fail()
+  ve=p; if p<n&&ptr[p]<=0x20: p=_ws(_src,p)
+  if p>=n: return _fail()
+  sep=ptr[p]
+  if sep==',' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p>=n||ptr[p]!='"': return _fail() }
+  elif sep=='}' { p++; if p<n&&ptr[p]<=0x20 { p=_ws(_src,p) }; if p!=n { return _fail() }; _done=true }
+  else: return _fail()
+ _pos=p; (_src[kstart..kend],_src[vstart..ve])
+/// Streams each `(raw_key, raw_val)` pair of a top-level JSON object in one pass without allocating.
+obj_each(json str,visit Fn(str,str) bool) bool:
+ it=obj_iter(json)
+ while it.next() as kv: if !visit(kv.0,kv.1): return true
+ it.ok()
 /// Appends escaped UTF-8 text without enclosing quotes. Use `push_str` for a complete JSON string.
 push_escaped(b *str.Buf,s str) uses alloc: jx.push_str_esc(b,s,0,b.len,close_quote=false)
 /// Appends `s` as an RFC 8259 JSON string, including quotes. Pass valid UTF-8.
@@ -379,26 +378,20 @@ arr_get(json str,idx uint) ?str:
   elif c==']' { p.pos++; p.skip_ws(); if p.pos!=json.len: return none } else: return none
   if i==idx: return json[vs..ve]
   if c==']' { return none }; i++
-/// Appends the nearest shortest decimal (ties to even), using an exponent only if shorter.
-/// Preserves negative zero. NaN and infinities return false without changing b.
+/// Appends the nearest shortest decimal (ties to even), preserving `-0` and returning `false` on NaN/Inf.
 push_f64(b *str.Buf,v f64) bool uses alloc: jx.write_f64(b,v)
 _push_kv_key(b *str.Buf,first bool,k str) uses alloc { if !first { b.push_byte(',') }; push_str(b,k); b.push_byte(':') }
-/// Appends a JSON object member with a string value, inserting a comma unless `first` is true.
+/// Appends a JSON object member with a string, integer, or boolean value, inserting a comma unless `first` is true.
 push_kv_str(b *str.Buf,first bool,k,v str) uses alloc: jx.push_kv_str(b,first,k,v)
-/// Appends a JSON object member with an unsigned integer value, inserting a comma unless `first` is true.
 push_kv_u64(b *str.Buf,first bool,k str,v uint) uses alloc { _push_kv_key(b,first,k); b.push_u64(v) }
-/// Appends a JSON object member with a signed integer value, inserting a comma unless `first` is true.
 push_kv_i64(b *str.Buf,first bool,k str,v int) uses alloc { _push_kv_key(b,first,k); b.push_i64(v) }
-/// Appends a JSON object member with a boolean value, inserting a comma unless `first` is true.
 push_kv_bool(b *str.Buf,first bool,k str,v bool) uses alloc { _push_kv_key(b,first,k); b.push_bool(v) }
-/// Appends a JSON object member with a finite float value, inserting a comma unless `first` is true.
-/// Returns `false` without modifying `b` for NaN or infinities.
+/// Appends a finite float object member, inserting a comma unless `first` is true (`false` on NaN/Inf).
 push_kv_f64(b *str.Buf,first bool,k str,v f64) bool uses alloc:
  if ((math.f64_bits(v)>>52)&2047)==2047: return false
  _push_kv_key(b,first,k); push_f64(b,v)
-/// Creates a typed JSON object writer. Call `finish` to borrow the completed JSON.
+/// Creates a typed JSON object or array writer. Call `finish` to borrow the completed JSON.
 object(cap uint=128) jb.Obj uses alloc: jb.new(cap)
-/// Creates a typed JSON array writer. Call `finish` to borrow the completed JSON.
 array(cap uint=128) jb.Arr uses alloc: jb.array(cap)
 /// Validates and pretty-prints `json` with `indent` spaces per nesting level (capped at 16).
 pretty(json str,indent uint) str.Buf!badjson uses alloc { if !validate(json) { fail badjson }; jx.pretty_valid(json,indent) }
@@ -430,6 +423,14 @@ test "json valid docs, escapes, surrogates, and obj_get":
  oc0=0; assert(obj_each(" { } ",|_,_| { oc0++; true })&&oc0==0)
  oc1=0; assert(obj_each("{\"a\":1,\"b\":2,\"c\":3}",|k,_| { oc1++; k!="b" })&&oc1==2)
  for bo in ["","[]","{\"a\":1","{\"a\":1,}","{\"a\":1} x","{\"a\":[1,]}","{\"a\nb\":1}"]: assert(!obj_each(bo,|_,_| true))
+ // ObjIter keeps earlier yielded str slices live across subsequent .next() calls.
+ oi=obj_iter("{\"k1\":\"v1\",\"k2\":42,\"k3\":[1,2]}")
+ kv1=oi.next() else { assert(false); ("","") }
+ kv2=oi.next() else { assert(false); ("","") }
+ kv3=oi.next() else { assert(false); ("","") }
+ assert(oi.next()==none&&oi.ok()&&kv1.0=="k1"&&kv1.1=="\"v1\""&&kv2.0=="k2"&&kv2.1=="42"&&kv3.0=="k3"&&kv3.1=="[1,2]")
+ oi_bad=obj_iter("{\"a\":1,bad}"); _=oi_bad.next(); assert(oi_bad.next()==none&&!oi_bad.ok())
+ oi_emp=obj_iter(" { } "); assert(oi_emp.next()==none&&oi_emp.ok())
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
  pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)

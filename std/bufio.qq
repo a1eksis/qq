@@ -3,22 +3,28 @@
 
 import std/bytes
 import std/fs
+import std/io
 import std/str
 import std/vec
 
-/// Buffered byte/line reader over an owned `fs.File` or borrowed `str`/`const []byte`.
+/// Buffered byte/line reader over an owned `fs.File`, stdin, or borrowed `str`/`const []byte`.
 struct Reader:
  _file vec.Vec<fs.File>
  _src str
  _buf vec.Vec<byte>
  _pos, _end uint
- _eof bool
+ _stdin, _eof bool
 
 /// Creates a buffered reader taking ownership of `f` with buffer size `cap` (default 8192).
 reader_file(f fs.File, cap uint = 8192) Reader uses alloc:
  c = if cap == 0: 8192 else: cap
  fv = vec.with_cap<fs.File>(1); fv.push(f)
  Reader{_file=fv _src="" _buf=vec.zeros<byte>(c)}
+
+/// Creates a buffered reader over stdin (fd 0) with buffer size `cap` (default 8192). Does not close fd 0.
+reader_stdin(cap uint = 8192) Reader uses alloc:
+ c = if cap == 0: 8192 else: cap
+ Reader{_file=vec.new<fs.File>() _src="" _buf=vec.zeros<byte>(c) _stdin=true}
 
 /// Creates a zero-allocation buffered reader borrowing `s`.
 reader_str(s str) Reader:
@@ -31,39 +37,43 @@ reader_bytes(b const []byte) Reader: reader_str(b)
 Reader.buffered() uint: _end - _pos
 
 /// Returns true iff all input has been consumed and EOF was reached.
-Reader.eof() bool: (_eof || _file.len == 0) && _pos == _end
+Reader.eof() bool: (_eof || (_file.len == 0 && !_stdin)) && _pos == _end
 
-/// Closes the underlying file (if owned) and releases the read buffer.
+/// Closes the underlying file (if owned) and releases the read buffer. Leaves stdin open.
 Reader.close() uses io alloc:
- _file.close(); _buf.close(); _src = ""; _pos = 0; _end = 0; _eof = true
+ _file.close(); _buf.close(); _src = ""; _pos = 0; _end = 0; _stdin = false; _eof = true
 
-Reader._buffer() str: if _file.len > 0: _buf[.._end] as str else: _src
+Reader._has_stream() bool: _file.len > 0 || _stdin
+Reader._buffer() str: if _has_stream(): _buf[.._end] as str else: _src
+
+Reader._read_stream(dst bytes) uint!read uses io:
+ if _stdin: io.read_stdin_bytes(dst)? else: _file[0].read(dst)?
 
 Reader._refill() uint!read uses io:
- if _file.len == 0 || _eof: return 0
+ if !_has_stream() || _eof: return 0
  _pos = 0; _end = 0
- _end = _file[0].read(_buf[..])?
+ _end = if _stdin: io.read_stdin_bytes(_buf[..])? else: _file[0].read(_buf[..])?
  _eof = _end == 0
  _end
 
 /// Reads and consumes a single byte, or returns `none` on EOF.
 Reader.read_byte() ?byte!read uses io:
  if _pos == _end && _refill()? == 0: return none
- b = if _file.len > 0: _buf[_pos] else: _src[_pos]
+ b = if _has_stream(): _buf[_pos] else: _src[_pos]
  _pos++
  b
 
 /// Returns the next unread byte without consuming it, or `none` on EOF.
 Reader.peek_byte() ?byte!read uses io:
  if _pos == _end && _refill()? == 0: return none
- if _file.len > 0: _buf[_pos] else: _src[_pos]
+ if _has_stream(): _buf[_pos] else: _src[_pos]
 
 /// Reads up to `dst.len` bytes into `dst`, returning bytes read (`0` on EOF).
 Reader.read(dst bytes) uint!read uses io:
  if dst.len == 0: return 0
  if _pos == _end:
-  if _file.len > 0 && !_eof && dst.len >= _buf.len:
-   n = _file[0].read(dst)?
+  if _has_stream() && !_eof && dst.len >= _buf.len:
+   n = _read_stream(dst)?
    if n == 0: _eof = true
    return n
   if _refill()? == 0: return 0

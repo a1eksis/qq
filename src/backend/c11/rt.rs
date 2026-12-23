@@ -151,7 +151,7 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
         (u.any(&[ClockNs, TcpConnect, PollFds]), "static uint64_t qq_clock_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }\n"),
         (u.has(UnixMs), "static uint64_t qq_unix_ms(void) { struct timespec ts; if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) return UINT64_MAX; uint64_t ms = (uint64_t)ts.tv_nsec / 1000000; if ((uint64_t)ts.tv_sec > (INT64_MAX - ms) / 1000) return UINT64_MAX; return (uint64_t)ts.tv_sec * 1000 + ms; }\n"),
         (u.has(Exit), exit_code),
-        (u.any(&[PrintStr, EprintStr]), "static inline void qq_fputs(uint64_t p, uint64_t n, FILE *f) { if (n) fwrite((const void*)(uintptr_t)p, 1, (size_t)n, f); fputc('\\n', f); }\n"),
+        (u.any(&[PrintStr, EprintStr]), "static inline void qq_fputs(uint64_t p, uint64_t n, FILE *f) { if (n) fwrite((const void*)(uintptr_t)p, 1, (size_t)n, f); fputc('\\n', f); fflush(f); }\n"),
     ];
     for (cond, code) in table {
         if cond { s.push_str(code); }

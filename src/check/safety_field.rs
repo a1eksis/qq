@@ -384,12 +384,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn view_slot(&self, arena: &Arena, mut value: ExprId, root: VarId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<usize> {
-        // A subslice stays in its base allocation, including through a named view.
-        while let Expr::Slice { base, .. } = arena.get_expr(value).0
-            && self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. })) {
-            value = *base;
-        }
+    pub(super) fn view_slot(&self, arena: &Arena, value: ExprId, root: VarId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<usize> {
+        let value = self.view_base(arena, value);
         if let Some(v) = self.view_source(arena, value, sc) { return st.fields.get(&(v, root)).copied(); }
         // Copying a token's string field keeps the checked cursor view.
         if let Expr::Field { base, .. } = arena.get_expr(value).0

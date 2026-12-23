@@ -3,6 +3,28 @@ from . import Case
 
 CASES = [
     Case(
+        "field_view_forwarded_slice_helper", "temporal", "check", "pass",
+        """import std/str
+struct Duo: a,b str.Buf
+keep(s str) str: s
+probe(p *Duo) uint uses alloc:
+ s=keep(p.a.as_str()[..])
+ p.b.reserve(128)
+ s.len
+""", selfhost_strict=True,
+    ),
+    Case(
+        "field_view_forwarded_same_field", "temporal", "check", "err:E130",
+        """import std/str
+struct Duo: a,b str.Buf
+keep(s str) str: s
+probe(p *Duo) uint uses alloc:
+ s=keep(p.a.as_str()[..])
+ p.a.reserve(128)
+ s.len
+""", selfhost_strict=True,
+    ),
+    Case(
         "aggregate_return_same_field", "temporal", "check", "err:E130",
         """import std/str
 struct Duo: a,b str.Buf

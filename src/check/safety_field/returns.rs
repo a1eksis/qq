@@ -2,6 +2,20 @@
 use super::*;
 
 impl Checker<'_> {
+    // A subslice or an unchanged descriptor carries the same field. A later
+    // argument could rebind the source before we look up its field.
+    pub(super) fn view_base(&self, a: &Arena, mut id: ExprId) -> ExprId {
+        loop {
+            id = match a.get_expr(id).0 {
+                Expr::Slice { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. })) => *base,
+                Expr::Call { args, .. } if args.len() == 1 && self.is_ty(id, |t| matches!(t, Ty::Str | Ty::Bytes | Ty::Slice { .. }))
+                    && let Some(f) = self.free_call(id) && self.fns[f.0 as usize].params.len() == 1
+                    && let Some(arg) = self.forwarded_arg(a, id, None) => arg,
+                _ => return id,
+            };
+        }
+    }
+
     // The summary includes pointers copied into fresh records. Such a
     // constructor can carry its other inputs without viewing the pointee.
     pub(in super::super) fn borrows_storage(&self, a: &Arena, sum: &SafetySummaries, call: ExprId, pi: usize) -> bool {

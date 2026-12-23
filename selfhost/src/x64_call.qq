@@ -83,6 +83,12 @@ _dispatch_slots(g *XGen, slots *Vec<uint>, is_ind bool, fn_slot, fx_kind, fx_id 
  else { p = g.a.call_rel32(); g.a.mark_call(lim, w); g.a.add_fix(fx_kind, p, fx_id) }
  if extra > 0: g.a.add_i(RSP, extra as int)
 
+_emit_map_memeq(g *XGen, ex ast.Expr, ei ExprInfo, f FnInfo):
+ li = _last_impure(g.sm, ex); use args = vec.with_cap<uint>(3)
+ for i..3: args.push(_eval_arg_slot(g, g.sm.ctx.cargs[ex.d + i].val, g.sm.fparams[f.par_s + i].ty, 0, i + 1 >= li))
+ use slots = vec.with_cap<uint>(4); slots.push(args[0]); slots.push(args[2]); slots.push(args[1]); slots.push(args[2])
+ _dispatch_slots(g, &slots, false, 0, FX_RT, RT_STR_EQ)
+
 _emit_fn_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
  fid = ci.r1; f = g.sm.fns[fid]
  if ci.rk == RK_FN && ex.ival == 1 && f.recv == ast.NO && f.par_n == 1 && !f.fallible && f.req_n == 0 && f.ens_n == 0 && f.module < g.sm.ctx.mods.len && g.sm.ctx.mods[f.module].is_std:
@@ -90,6 +96,7 @@ _emit_fn_call(g *XGen, ex ast.Expr, ei, ci ExprInfo, dst uint):
   if (mn == "math" || mn == "std_math" || mn == "std/math") && pt == f.ret && ((pt == T_F64 && f.name == "sqrt") || (pt == T_F32 && f.name == "sqrt_f32")):
    dbl = pt == T_F64; x64_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, pt, 0); g.a.mov_xr(dbl, 0, RAX); g.a.sqrts(dbl, 0, 0); g.a.mov_rx(dbl, RAX, 0); g.a.ucomis(dbl, 0, 0)
    j = g.a.jcc_rel32(CC_NP); g.a.mov_ri64(RAX, if dbl: 0x7ff8000000000000 else: 0x7fc00000); g.a.patch_here(j); return
+ if ci.rk == RK_FN && ei.ord_s == 0 && ex.ival == 3 && x64_gen.is_map_memeq(g.sm, fid) { _emit_map_memeq(g, ex, ei, f); return }
  has_sret = !is_scalar(g.sm, f.ret) && f.ret != T_VOID
  is_m = ci.rk == RK_METHOD
  w = g.is_win; n_reg = if w: 4 else: 6

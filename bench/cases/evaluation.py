@@ -1,7 +1,28 @@
 """Call and slice operands evaluate once in source order."""
 from . import ALL_RT_INTERP_PROFILES, Case
 
+VIEW_ORDER = """import std/vec
+
+main() uses sync alloc mem panic:
+ use v=vec.zeros<uint>(4)
+ v[2]=31
+ part=v[..trust { atomic_sub(&v.len,1) }]
+ assert(part.len==4 && v.len==3 && part[2]==31)
+ // Redirect the header while both buffers are live, then restore its owner.
+ use other=vec.zeros<uint>(4)
+ saved=v.ptr
+ view=v[..trust { atomic_xchg(&v.ptr as *uint,other.ptr as uint) - (saved as uint) } + 3]
+ ok=view.len==3 && view[2]==31 && v.ptr==other.ptr
+ v.ptr=saved
+ assert(ok)
+
+"""
+
 CASES = [
+    Case(
+        "view_evaluation_order", "spatial", "run", "pass", VIEW_ORDER,
+        profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     Case(
         "slice_evaluation_order", "spatial", "run", "pass",
         """source(t *uint, stop uint=0) str!done:

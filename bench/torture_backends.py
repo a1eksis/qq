@@ -59,6 +59,7 @@ except ImportError:
 
 sys.path.insert(0, str(BENCH_DIR))
 import emu_smoke  # type: ignore
+from cases.evaluation import VIEW_ORDER
 
 if HAS_UNICORN:
     from unicorn import (  # type: ignore
@@ -849,6 +850,7 @@ main() uses io:
 # =============================================================================
 
 COMPAT_SUITES: dict[str, str] = {
+    "compat_view_order": VIEW_ORDER,
     "compat_atomics": r'''
 struct Counter: value, limit uint
 advance(p *uint) uint uses sync: return trust { atomic_add(p,7) }

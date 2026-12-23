@@ -106,33 +106,10 @@ try_br_bit_eq(g *AGen, lhs, rhs, op uint, on_true bool) a64_opt.BrFix uses alloc
  if !rc.ok || !lc.ok || rc.v == 0 || rc.v != lc.v || (rc.v & (rc.v - 1)) != 0: return a64_opt.BrFix{idx=NO}
  try_br_tst(g, lhs, if op == BO_EQ: BO_NE else: BO_EQ, on_true)
 
-/// Fast raw-pointer `p[lo..hi]` AND zero-spill stack-local `s[..hi]`/`s[lo..]`/`s[lo..hi]` slicing.
-try_fast_slice(g *AGen, eid uint, ex Expr, ty, d, dst uint) bool uses alloc mem:
- sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
- esz = sm.ty_size(sm.elem_ty(ty))
- if esz != 1 && esz != 2 && esz != 4 && esz != 8: return false
- if (bty.kind == tys.K_STR || bty.kind == tys.K_BYTES || bty.kind == tys.K_SLICE) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL:
-  lid = sm.einfo[ex.a].r1
-  if !is_sp_param(g, lid) && !is_ptr_param(g, lid) && g.loc_reg[lid] == 0:
-   so = g.loc_off[lid]
-   if so <= 504 && (so & 7) == 0 && (ex.b == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.b)) && (ex.c == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.c)):
-    br = if ex.b == NO: 31 elif a64_reg.is_noop_cast(sm, sm.einfo[ex.b].ty, tys.T_U64): pinned_read(g, ex.b) else: 0
-    er = if ex.c == NO: 31 elif a64_reg.is_noop_cast(sm, sm.einfo[ex.c].ty, tys.T_U64): pinned_read(g, ex.c) else: 0
-    if br != 0 || er != 0 || g.esp < g.esp_lim:
-     esp_b = false
-     if br == 0 { p0 = g.a.pos(); a64_expr.emit_coerce(g, ex.b, tys.T_U64, 0); if er != 0 { mov_from_x0(&g.a, 17, p0); br = 17 } else { br = 9 + g.esp; g.esp++; esp_b = true; mov_from_x0(&g.a, br, p0) } }
-     if er == 0 { a64_expr.emit_coerce(g, ex.c, tys.T_U64, 0); er = 0 }
-     if esp_b: g.esp--
-     g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, FP, so as int)
-     if !g.unchecked && !is_elid(g, eid):
-      if br != 31 && er != 31 { g.a.cmp(br, er); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
-      if er != 31 { g.a.cmp(er, 15); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
-      elif br != 31 { g.a.cmp(br, 15); a64_chk.emit_trap_br(g, a64_chk.TRAP_BOUNDS, CC_HI, 0) }
-     rl = if er == 31 && br == 31: 15 elif br == 31: er else { g.a.sub(15, if er == 31: 15 else: er, br); 15 }
-     if br != 31 { if esz == 1: g.a.add(14, 14, br) elif esz == 2: g.a.add_lsl(14, 14, br, 1) elif esz == 4: g.a.add_lsl(14, 14, br, 2) else: g.a.add_lsl(14, 14, br, 3) }
-     if d <= 504 && (d & 7) == 0 { g.a.stp_off(14, rl, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
-     fp_addr(g, 16, d); g.a.stp_off(14, rl, 16, 0); if dst == 0 { g.a.mov_reg(0, 16) }; return true
- if bty.kind != tys.K_PTR || sm.vec_buf_elem(bt) != NO || ex.c == NO: return false
+/// Fast raw-pointer slicing with a pinned base.
+try_raw_slice(g *AGen, ex Expr, esz, d, dst uint) bool uses alloc mem:
+ if ex.c == NO || (esz != 1 && esz != 2 && esz != 4 && esz != 8): return false
+ sm = g.sm
  bp = pinned_read(g, ex.a); if bp == 0: return false
  lr = if ex.b == NO: 0 else: pinned_read(g, ex.b)
  limm = if ex.b == NO: 0 elif lr == 0: small_imm(sm, ex.b) else: 0x1000
@@ -142,11 +119,10 @@ try_fast_slice(g *AGen, eid uint, ex Expr, ty, d, dst uint) bool uses alloc mem:
   if pinned_read(g, ce.b) == lr { k = small_imm(sm, ce.c); if k <= 0xfff { g.a.movz(15, k, 0); len_done = true } }
   elif pinned_read(g, ce.c) == lr { k = small_imm(sm, ce.b); if k <= 0xfff { g.a.movz(15, k, 0); len_done = true } }
  if !len_done { a64_expr.emit_coerce(g, ex.c, tys.T_U64, 0); if lr != 0: g.a.sub(15, 0, lr) elif limm == 0: g.a.mov_reg(15, 0) else: g.a.sub_imm(15, 0, limm) }
- if lr != 0 { if esz == 1: g.a.add(14, bp, lr) elif esz == 2: g.a.add_lsl(14, bp, lr, 1) elif esz == 4: g.a.add_lsl(14, bp, lr, 2) else: g.a.add_lsl(14, bp, lr, 3) }
+ if lr != 0: a64_chk.emit_scale_add(&g.a, 14, bp, lr, 16, esz)
  elif limm == 0: g.a.mov_reg(14, bp)
  else: g.a.add_sub_const(14, bp, limm * esz, 16, false)
- if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(14, 15, FP, d as int); if dst == 0 { fp_addr(g, 0, d) }; return true }
- fp_addr(g, 0, d); g.a.stp_off(14, 15, 0, 0); true
+ a64_chk.store_slice(g, d, dst, 14, 15); true
 
 /// Fast single-wildcard `!_: fallback|continue|break|return|trap` catch for scalar/void results (zero stack spills!).
 try_fast_catch(g *AGen, ex Expr, ei tys.ExprInfo, rty uint) bool uses alloc mem:

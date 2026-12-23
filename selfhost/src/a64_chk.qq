@@ -197,33 +197,75 @@ try_idx_load_chk(g *AGen, eid, rd uint) bool uses alloc mem:
  if sm.is_signed(ty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
  true
 
+/// Store a slice pair. Only a temporary result needs its address in X0.
+pkg store_slice(g *AGen, d, dst, ptr, count uint) uses alloc:
+ if d <= 504 && (d & 7) == 0:
+  g.used_fp = true; g.a.stp_off(ptr, count, a64_asm.FP, d as int)
+  if dst == 0: fp_addr(g, 0, d)
+ else:
+  base = if ptr == 0 || count == 0: 16 else: 0
+  fp_addr(g, base, d); g.a.stp_off(ptr, count, base, 0)
+  if dst == 0 && base != 0: g.a.mov_reg(0, base)
+
+// The fast path reads the header after both bounds. Even a call-free atomic can change it.
+_read_only_bound(sm *tys.Sema, id uint) bool uses mem:
+ id == NO || a64_reg.can_simple(sm, id, sm.einfo[id].ty) || bk_util.pure_drop(sm, id)
+
+_bound_reg(g *AGen, id uint) uint:
+ if id == NO: 31 elif a64_reg.is_noop_cast(g.sm, g.sm.einfo[id].ty, tys.T_U64): a64_reg.pinned_read(g, id) else: 0
+
+/// Slice a register pair or the pointer and length of a local slice, Vec or Buf.
+_local_slice(g *AGen, eid uint, ex Expr, lid, esz, d, dst uint) bool uses alloc mem:
+ sm = g.sm; ptr = 14; len = 16; off = g.loc_off[lid]
+ split = is_sp_param(g, lid)
+ if split:
+  ptr = g.loc_reg[g.sp_ptr[lid]]; len = g.loc_reg[g.sp_len[lid]]
+  if ptr == 0 || len == 0: return false
+ elif off == 0 || off > 504 || (off & 7) != 0 || is_ptr_param(g, lid) || is_sroa_loc(g, lid) || g.loc_reg[lid] != 0: return false
+ if !_read_only_bound(sm, ex.b) || !_read_only_bound(sm, ex.c): return false
+ lo = _bound_reg(g, ex.b); hi = _bound_reg(g, ex.c)
+ save = lo == 0 && hi == 0
+ if save && g.esp >= g.esp_lim: return false
+ if lo == 0:
+  p0 = g.a.pos(); emit_coerce(g, ex.b, tys.T_U64, 0)
+  lo = if save: 9 + g.esp else: 17; a64_opt3.mov_from_x0(&g.a, lo, p0)
+ if save: g.esp++
+ if hi == 0: emit_coerce(g, ex.c, tys.T_U64, 0)
+ if save: g.esp--
+ if !split:
+  g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }
+  if hi == 31: len = 15
+  g.a.ldp_off(ptr, len, a64_asm.FP, off as int)
+ check = !g.unchecked && !is_elid(g, eid); count = if hi == 31: len else: hi
+ if lo != 31:
+  // SUBS also checks hi >= lo. Keep carry set only when len >= hi as well.
+  if check:
+   g.a.subs(15, count, lo)
+   if hi != 31: g.a.ccmp(len, hi, 0, a64_asm.CC_HS)
+   emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_LO, 0)
+  else: g.a.sub(15, count, lo)
+  emit_scale_add(&g.a, 14, ptr, lo, 16, esz); ptr = 14; count = 15
+ elif check && hi != 31 { g.a.cmp(hi, len); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
+ store_slice(g, d, dst, ptr, count)
+ true
+
 /// Emits `EK_SLICE` (`a[lo..hi]`) into `dst` (or a new 16B stack slot), returning its address in `X0`.
 /// For non-pointer sequences when `!g.unchecked`, enforces `lo <=u hi && hi <=u len` (`TRAP_BOUNDS`).
 emit_slice(g *AGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
- if a64_opt3.try_fast_slice(g, eid, ex, ty, d, dst): return
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; raw = bty.kind == tys.K_PTR && !is_vb
+ esz = sm.ty_size(sm.elem_ty(ty))
+ if raw && a64_opt3.try_raw_slice(g, ex, esz, d, dst): return
+ if (sm.is_slice_like(bt) || (bty.kind == tys.K_STRUCT && is_vb)) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL:
+  if _local_slice(g, eid, ex, sm.einfo[ex.a].r1, esz, d, dst): return
  // Fast path for unchecked raw-pointer `ptr[0..len]` (e.g. `_sstr`): zero stack spills.
  if raw && (ex.b == NO || a64_reg.small_imm(sm, ex.b) == 0) && ex.c != NO && g.esp < g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
   pr = a64_reg.pinned_read(g, ex.a)
   if pr == 0 { p0 = g.a.pos(); emit_val(g, ex.a, 0); pr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, pr, p0); emit_coerce(g, ex.c, tys.T_U64, 0); g.esp-- }
   else { emit_coerce(g, ex.c, tys.T_U64, 0) }
-  if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(pr, 0, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
-  fp_addr(g, 14, d); g.a.stp_off(pr, 0, 14, 0); if dst == 0 { g.a.mov_reg(0, 14) }; return
+  store_slice(g, d, dst, pr, 0); return
  if bk_util.is_seq_kind(bty.kind) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL && is_sp_param(g, sm.einfo[ex.a].r1):
-  slid = sm.einfo[ex.a].r1; pr = g.loc_reg[g.sp_ptr[slid]]; lr = g.loc_reg[g.sp_len[slid]]
-  if pr != 0 && lr != 0 && (ex.b == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.b)) && (ex.c == NO || a64_opt.is_call_free(sm, g.cur_fn, ex.c)):
-   br = if ex.b == NO: 31 elif a64_reg.is_noop_cast(sm, sm.einfo[ex.b].ty, tys.T_U64): a64_reg.pinned_read(g, ex.b) else: 0
-   er = if ex.c == NO: lr elif a64_reg.is_noop_cast(sm, sm.einfo[ex.c].ty, tys.T_U64): a64_reg.pinned_read(g, ex.c) else: 0
-   if br != 0 || er != 0 || g.esp < g.esp_lim:
-    esp_b = false
-    if br == 0 { p0 = g.a.pos(); emit_coerce(g, ex.b, tys.T_U64, 0); if er != 0 { a64_opt3.mov_from_x0(&g.a, 14, p0); br = 14 } else { br = 9 + g.esp; g.esp++; esp_b = true; a64_opt3.mov_from_x0(&g.a, br, p0) } }
-    if er == 0 { emit_coerce(g, ex.c, tys.T_U64, 0); er = 0 }
-    if esp_b: g.esp--
-    if !g.unchecked && !is_elid(g, eid) { if br != 31 { g.a.cmp(br, er); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }; if ex.c != NO { g.a.cmp(er, lr); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) } }
-    if br == 31 { g.a.mov_reg(15, er); g.a.mov_reg(17, pr) } else { g.a.sub(15, er, br); emit_scale_add(&g.a, 17, pr, br, 16, sm.ty_size(sm.elem_ty(ty))) }
-    if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
-    fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0); return
+  slid = sm.einfo[ex.a].r1
   ld_loc(g, 17, g.sp_ptr[slid], tys.T_U64); ld_loc(g, 15, g.sp_len[slid], tys.T_U64)
  elif bty.kind == tys.K_ARRAY || raw:
   if !raw && is_addr(g, ex.a): emit_addr(g, ex.a) else: emit_val(g, ex.a, 0)
@@ -240,9 +282,8 @@ emit_slice(g *AGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
    if ex.b != NO { g.a.cmp(1, 0); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
    if ex.c != NO { ld64_fp(g, 14, ls); g.a.cmp(0, 14); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
   ld64_fp(g, 17, ps)
-  if ex.b == NO: g.a.mov_reg(15, 0) else { g.a.sub(15, 0, 1); emit_scale_add(&g.a, 17, 17, 1, 14, sm.ty_size(sm.elem_ty(ty))) }
- if d <= 504 && (d & 7) == 0 { g.used_fp = true; g.a.stp_off(17, 15, 29, d as int); if dst == 0 { fp_addr(g, 0, d) }; return }
- fp_addr(g, 0, d); g.a.stp_off(17, 15, 0, 0)
+  if ex.b == NO: g.a.mov_reg(15, 0) else { g.a.sub(15, 0, 1); emit_scale_add(&g.a, 17, 17, 1, 14, esz) }
+ store_slice(g, d, dst, 17, 15)
 
 /// Emits contract checks (`TRAP_REQ = 0x02`, `TRAP_ENS = 0x03`), eliding statically-proved pure clauses.
 emit_contracts(g *AGen, fid, s, n, code uint) uses alloc mem:

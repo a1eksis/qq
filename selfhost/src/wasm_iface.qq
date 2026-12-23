@@ -142,26 +142,30 @@ emit_chk_idx(g *WGen, ex Expr, ty, dst uint) uses alloc mem:
 emit_slice(g *WGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  d = if dst != NO: dst else: alloc_tmp(g, 16, 8)
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
- bs = wasm_reg.alloc_i64(g); wasm_expr.emit_val(g, ex.a, NO)
- if bty.kind == tys.K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
- w_lset(g, bs); has_lo = ex.b != NO; has_hi = ex.c != NO
- if has_lo: wasm_expr.emit_coerce(g, ex.b, tys.T_U64, NO)
- if has_hi: wasm_expr.emit_coerce(g, ex.c, tys.T_U64, NO)
- elif bty.kind == tys.K_PTR && !is_vb: i64c(&g.b, 0)
- elif bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
- else { w_lget(g, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
- lset(&g.b, g.t1); if has_lo: w_lset(g, g.t0)
- if !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || is_vb) && (has_lo || has_hi):
-  if has_lo { w_lget(g, g.t0); lget(&g.b, g.t1); wasm_enc.op(&g.b, I64_GT_U) }
-  if has_hi:
-   lget(&g.b, g.t1)
-   if bty.kind == tys.K_ARRAY: i64c(&g.b, bty.b)
-   else { lget(&g.b, bs); emit_wrap(g); mem_op(&g.b, I64_LD, 0, 8) }
-   wasm_enc.op(&g.b, I64_GT_U)
-   if has_lo: wasm_enc.op(&g.b, I32_OR)
+ has_lo = ex.b != NO; has_hi = ex.c != NO
+ check = !g.unchecked && !is_elid(g, eid) && (is_seq_kind(bty.kind) || is_vb) && (has_lo || has_hi)
+ need_len = !has_hi || check
+ // Keep the source pointer and length on the stack before either bound can modify the header.
+ lget(&g.b, g.fp_loc)
+ if bty.kind == K_ARRAY || (bty.kind == K_PTR && !is_vb):
+  wasm_expr.emit_val(g, ex.a, NO)
+  if bty.kind == K_ARRAY && bk_util.rval_root(g.sm, ex.a) != NO: pin_tmp(g)
+  if need_len: i64c(&g.b, if bty.kind == K_ARRAY: bty.b else: 0)
+ else:
+  off = wasm_expr.emit_val_i32_off(g, ex.a)
+  if need_len: ltee(&g.b, g.ti0)
+  mem_op(&g.b, I64_LD, 0, off)
+  if need_len { lget(&g.b, g.ti0); mem_op(&g.b, I64_LD, 0, off + 8) }
+ if has_lo: wasm_expr.emit_coerce(g, ex.b, T_U64, NO)
+ if has_hi { wasm_expr.emit_coerce(g, ex.c, T_U64, NO); lset(&g.b, g.t1) }
+ if has_lo: w_lset(g, g.t0)
+ if !has_hi: lset(&g.b, g.t1)
+ if check:
+  if has_hi { lget(&g.b, g.t1); wasm_enc.op(&g.b, I64_LT_U) }
+  if has_lo:
+   w_lget(g, g.t0); lget(&g.b, g.t1); wasm_enc.op(&g.b, I64_GT_U)
+   if has_hi: wasm_enc.op(&g.b, I32_OR)
   if g.trap5_fn != NO: call(&g.b, g.trap5_fn) else { begin_if(g, VOID); call_trap(g, 5); end_blk(g) }
- lget(&g.b, g.fp_loc); lget(&g.b, bs)
- if (bty.kind != tys.K_PTR || is_vb) && bty.kind != tys.K_ARRAY { wasm_enc.op(&g.b, I32_WRAP); mem_op(&g.b, I64_LD, 0, 0) }
  if has_lo { lget(&g.b, g.t0); i64c(&g.b, g.sm.ty_size(g.sm.elem_ty(ty))); wasm_enc.op(&g.b, I64_MUL); wasm_enc.op(&g.b, I64_ADD) }
  mem_op(&g.b, I64_ST, 0, d)
  lget(&g.b, g.fp_loc); lget(&g.b, g.t1)

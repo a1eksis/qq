@@ -5,7 +5,7 @@ struct Manifest: found bool, err,root, entry, src_dir, std_dir str
 
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 
-struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, lists Vec<fs.DirList>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
+struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
 struct PkgInfo: src_dir,src_canon str
 struct PkgState:
  root,err str
@@ -152,9 +152,9 @@ find_std_dir(sp *Pool, mf Manifest, dc ?*DirCache=none) str uses alloc mem io:
  if fs.path_kind("../std") == fs.PK_DIR: "../std" else: ""
 // --- Directory entry cache (`.qq` stems) ---
 
-_dc_new() DirCache: DirCache{idx=map.str_new() maps=vec.new<map.StrMap>() lists=vec.new<fs.DirList>() canons=vec.new<str>() canon_idx=map.str_new() canon_vals=vec.new<str>() dp=pool_new()}
+_dc_new() DirCache: DirCache{idx=map.str_new() maps=vec.new<map.StrMap>() canons=vec.new<str>() canon_idx=map.str_new() canon_vals=vec.new<str>() dp=pool_new()}
 DirCache.close() uses alloc:
- maps.close(); lists.close(); canons.close(); canon_vals.close(); canon_idx.close(); idx.close(); dp.close()
+ maps.close(); canons.close(); canon_vals.close(); canon_idx.close(); idx.close(); dp.close()
 
 /// Canonicalize one loader path at most once per load.
 DirCache.canon(sp *Pool,p str) str uses io alloc mem:
@@ -177,12 +177,12 @@ _dc_has_qq(dc *DirCache, dir str, stem str) uint uses io alloc mem:
   dc.idx.set(dkey, 0)
   return if fs.path_kind(_join_qq(&dc.dp, dkey, stem)) != fs.PK_MISSING: 1 else: 0
  em = map.str_new()
- for nm in dl.names:
-  if nm.len > 3 && str.ends_with(nm, ".qq"): em.set(nm[..nm.len - 3], 1)
+ for nm, _ in dl:
+  if nm.len > 3 && str.ends_with(nm, ".qq"): em.set(dc.dp.dup(nm[..nm.len - 3]), 1)
  hit = em.has(stem)
  dcan = pkg_cache.canon(&dc.dp,dkey)
  slot = dc.maps.len
- dc.maps.push(em); dc.lists.push(dl); dc.canons.push(dcan)
+ dc.maps.push(em); dc.canons.push(dcan)
  dc.idx.set(dkey, slot + 2)
  if hit: slot + 2 else: 0
 

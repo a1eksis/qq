@@ -97,7 +97,7 @@ main() uint uses io alloc panic:
  assert(os.argc()==4 && cpu_count()>0)
  assert(os.temp_dir()==os.argv(1))
  use ls=fs.list_dir(os.argv(1)) !_: trap()
- assert(ls.names.len==1 && ls.names[0]=="a b")
+ assert(ls.len()==1 && ls.name(0)=="a b")
  path=fs.real_path(os.argv(2)) !_: trap()
  use buf=fs.read_all(path.as_str()) !_: trap()
  assert(buf.as_str()=="qq")

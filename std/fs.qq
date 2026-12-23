@@ -13,32 +13,54 @@ PK_LINK = 3 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
 struct File: fd int
-_free_raw(raw str) uses alloc:
- if raw.len>0: trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }
 
-/// Directory entries borrow the buffer owned by the list.
-/// `kinds[i]` is `PK_FILE`, `PK_DIR`, `PK_LINK`, or `PK_OTHER` for an unknown or other kind.
-struct DirList: raw str, names vec.Vec<str>, kinds vec.Vec<byte>
-struct _NameKind: name str, kind byte
+struct _DirEnt: off, len uint, kind byte
+/// Directory listing owning its raw buffer and entry spans.
+/// `kind(i)` is `PK_FILE`, `PK_DIR`, `PK_LINK`, or `PK_OTHER` for an unknown or other kind.
+struct DirList: _raw str.Buf, _entries vec.Vec<_DirEnt>
+/// Borrowing iterator over `(name, kind)` entries of a `DirList`.
+struct DirIter: _d const *DirList, _i uint
 
-/// Sorts names in byte order. Borrow entries after sorting.
-DirList.sort_names() uses alloc:
- if kinds.len!=names.len { names.sort_by(|a,b| str.cmp(*a,*b)); return }
- pairs=vec.with_cap<_NameKind>(names.len)
- for i..names.len: pairs.push(_NameKind{name=names[i] kind=kinds[i]})
- pairs.sort_by(|a,b| str.cmp(a.name,b.name))
- for i..names.len { names[i]=pairs[i].name; kinds[i]=pairs[i].kind }
- pairs.close()
+/// Returns the number of entries in the directory listing.
+DirList.len() uint: _entries.len
+/// Borrows the name of entry `i` (`0 <= i < len()`).
+DirList.name(i uint) str { e=_entries.get(i); if e.len==0: "" else: _raw.as_str()[e.off..e.off+e.len] }
+/// Returns the kind (`PK_FILE`, `PK_DIR`, `PK_LINK`, or `PK_OTHER`) of entry `i`.
+DirList.kind(i uint) int: _entries.get(i).kind as int
+/// Sorts entries by name in byte order in place. Borrow entries after sorting.
+DirList.sort_names(): _sort_entries(&_entries,&_raw)
+_sort_entries(ents *vec.Vec<_DirEnt>,raw const *str.Buf):
+ s=raw.as_str()
+ ents.sort_by(|a,b| str.cmp(s[a.off..a.off+a.len],s[b.off..b.off+b.len]))
+/// Returns a zero-alloc borrowing iterator over `(name, kind)` entries.
+DirList.iter() DirIter: DirIter{_d=self _i=0}
+/// Advances to the next `(name, kind)` entry, or returns `none`.
+DirIter.next() ?(str, int):
+ if _i>=_d._entries.len: return none
+ idx=_i; _i++
+ (_d.name(idx), _d.kind(idx))
 /// Releases the directory listing and invalidates all borrowed names.
-DirList.close() uses alloc { _free_raw(raw); raw=""; names.close(); kinds.close() }
+DirList.close() uses alloc { _raw.close(); _entries.close() }
 
-/// Line views borrow the buffer owned by the list.
-struct Lines: raw str, items vec.Vec<str>
-/// Releases the file contents and the list of borrowed lines.
-Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
-_take_buf_str(b str.Buf) str uses alloc:
- if b.len==0: return ""
- trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
+struct _LineSpan: off, len uint
+/// File lines backed by one owned buffer and `(off, len)` spans.
+struct Lines: _raw str.Buf, _spans vec.Vec<_LineSpan>
+/// Borrowing iterator over lines in a `Lines` collection.
+struct LinesIter: _l const *Lines, _i uint
+
+/// Returns the number of lines.
+Lines.len() uint: _spans.len
+/// Borrows line `i` (`0 <= i < len()`).
+Lines.get(i uint) str { sp=_spans.get(i); if sp.len==0: "" else: _raw.as_str()[sp.off..sp.off+sp.len] }
+/// Returns a zero-alloc borrowing iterator over lines.
+Lines.iter() LinesIter: LinesIter{_l=self _i=0}
+/// Advances to the next line, or returns `none`.
+LinesIter.next() ?str:
+ if _i>=_l._spans.len: return none
+ idx=_i; _i++
+ _l.get(idx)
+/// Releases the file contents and line spans.
+Lines.close() uses alloc { _raw.close(); _spans.close() }
 _open_mode(path str,flags,mode uint) File!open uses io:
  fs_ops.ok_path(path) else open
  fd=open_fd(path,flags,mode)
@@ -131,27 +153,27 @@ File._read_buf(whole bool) str.Buf!read uses io alloc:
  b
 /// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
 File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
-_listing(raw str) DirList uses alloc:
- if raw.len==0: return DirList{}
- names=vec.new<str>();kinds=vec.new<byte>();i=0
- while i<raw.len:
-  kind=raw[i];i++
+_listing(_raw str.Buf) DirList uses alloc:
+ if _raw.len==0: return DirList{}
+ s=_raw.as_str(); _entries=vec.new<_DirEnt>(); i=0
+ while i<s.len:
+  kind=s[i]; i++
   start=i
-  while i<raw.len&&raw[i]!=0: i++
-  names.push(raw[start..i]);kinds.push(kind);if i<raw.len: i++
- DirList{=raw names kinds}
+  while i<s.len&&s[i]!=0: i++
+  _entries.push(_DirEnt{off=start len=i-start =kind}); if i<s.len: i++
+ DirList{=_raw _entries}
 
 /// Reads a file into `Lines` (strips `\r\n` or `\n`, omitting trailing empty line).
 read_lines(path str) Lines!open|read uses io alloc:
- b=read_all(path)?
- raw=_take_buf_str(b)
- items=vec.new<str>(); i=0
- while str.index_of_byte(raw[i..],'\n') as off:
+ _raw=read_all(path)?
+ s=_raw.as_str(); _spans=vec.new<_LineSpan>(); i=0
+ while str.index_of_byte(s[i..],'\n') as off:
   end=i+off
-  items.push(if off>0&&raw[end-1]=='\r': raw[i..end-1] else: raw[i..end])
+  n=if off>0&&s[end-1]=='\r': off-1 else: off
+  _spans.push(_LineSpan{off=i len=n})
   i=end+1
- if i<raw.len: items.push(raw[i..])
- Lines{=raw items}
+ if i<s.len: _spans.push(_LineSpan{off=i len=s.len-i})
+ Lines{=_raw _spans}
 _write_file(path,data str,flags uint)!open|write uses io:
  f=_open_mode(path,flags,0o644)?
  io.write_all_fd(f.fd,data) else write
@@ -172,18 +194,18 @@ make_exec(path str)!io uses io: fs_ops.ok_path(path)&&chmod_exec(path)==0 else i
 rename(old str,new str)!io uses io: fs_ops.ok_path(old)&&fs_ops.ok_path(new)&&sys_rename(old,new)==0 else io
 /// Removes an empty directory or returns `io` on failure.
 remove_dir(path str)!io uses io: fs_ops.ok_path(path)&&sys_rmdir(path)==0 else io
+_owned_raw(s str) str.Buf uses alloc:
+ trust:
+  if s.len==0 { if s.ptr as uint!=0: free(s.ptr as *byte); return str.buf_new() }
+  str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len}
 /// Resolves canonical absolute path into an owned `str.Buf`.
 real_path(path str) str.Buf!io uses io alloc:
  fs_ops.ok_path(path) else io
- s=sys_realpath(path) else io
- if s.len==0 { trust { if s.ptr as uint!=0: free(s.ptr as *byte) }; return str.buf_new() }
- trust { str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len} }
+ _owned_raw(sys_realpath(path) else io)
 /// Lists directory entries (excluding `.` and `..`).
 list_dir(path str) DirList!io uses io alloc:
  fs_ops.ok_path(path) else io
- raw=sys_read_dir(path) else io
- if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
- _listing(raw)
+ _listing(_owned_raw(sys_read_dir(path) else io))
 /// Creates `path` and any missing parent directories (depth capped at 128).
 mkdir_all(path str)!io uses io: fs_ops.mkdir_all_d(path,0)?
 /// Removes a named file, final symlink or directory tree up to 128 levels deep.
@@ -207,7 +229,7 @@ pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io use
 walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new()
  fs_ops.walk_each_impl(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
- _listing(_take_buf_str(pool))
+ _listing(pool)
 
 test "fs read, write, File, atomic, temp, and walk_dir":
  td=temp_dir_new("qq_fs_test_")?
@@ -268,11 +290,11 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  // copy_file + mkdir_all + walk_dir deterministic order.
  sub=f"{root}/a/b"
  mkdir_all(sub.as_str())?
- listed=list_dir(root)?;assert(listed.names.len==listed.kinds.len);listed.sort_names()
+ listed=list_dir(root)?;listed.sort_names()
  has_file=false;has_dir=false
- for i..listed.names.len:
-  if listed.names[i]=="f.txt": has_file=listed.kinds[i]==PK_FILE
-  elif listed.names[i]=="a": has_dir=listed.kinds[i]==PK_DIR
+ for name, kind in listed.iter():
+  if name=="f.txt": has_file=kind==PK_FILE
+  elif name=="a": has_dir=kind==PK_DIR
  assert(has_file&&has_dir);listed.close()
  f1=f"{sub.as_str()}/y.txt"
  f2=f"{sub.as_str()}/x.txt"
@@ -298,8 +320,23 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  read_into(lf.as_str(),&b2)?
  assert(b2.as_str()=="one\r\ntwo\nthree\r")
  ls=read_lines(lf.as_str())?
- assert(ls.items.len==3&&ls.items[0]=="one"&&ls.items[1]=="two"&&ls.items[2]=="three\r")
- write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.items.len==0)
+ assert(ls.len()==3&&ls.get(0)=="one"&&ls.get(1)=="two"&&ls.get(2)=="three\r")
+ lcnt=0
+ for line in ls.iter():
+  if lcnt==0: assert(line=="one")
+  elif lcnt==1: assert(line=="two")
+  else: assert(line=="three\r")
+  lcnt++
+ assert(lcnt==3)
+ // Partial iterator cleanup (break early) + final line without newline + CRLF + empty file.
+ pcnt=0
+ for line in ls.iter(): { assert(line=="one"); pcnt++; break }
+ assert(pcnt==1&&ls.len()==3)
+ write_all(lf.as_str(),"alpha\r\nbeta\r\ngamma")?
+ lsc=read_lines(lf.as_str())?
+ assert(lsc.len()==3&&lsc.get(0)=="alpha"&&lsc.get(1)=="beta"&&lsc.get(2)=="gamma")
+ write_all(lf.as_str(),"")?; ls0=read_lines(lf.as_str())?; assert(ls0.len()==0)
+ for _ in ls0.iter(): assert(false)
  nul_p=f"{lf.as_str()}\x00x"; np=nul_p.as_str()
  assert(!exists(np)&&!is_file(np)&&path_kind(np)==PK_MISSING)
  failed=false
@@ -320,8 +357,9 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  tr=f"{root}/tr"
  ts=f"{tr.as_str()}/sub/"
  mkdir_all(ts.as_str())?
- ed=list_dir(ts.as_str())?; assert(ed.names.len==0)
- ew=walk_dir(ts.as_str())?; assert(ew.names.len==0)
+ ed=list_dir(ts.as_str())?; assert(ed.len()==0)
+ for _ in ed.iter(): assert(false)
+ ew=walk_dir(ts.as_str())?; assert(ew.len()==0)
  n6=false; _mw=walk_dir("/nonexistent_qq_dir_999") !io { n6=true; DirList{} }; assert(n6)
  n7=false; copy_file("/nonexistent_qq_src_999",lf.as_str()) !io { n7=true }; assert(n7)
  remove(lf.as_str())?; remove_all(ts.as_str())?
@@ -329,7 +367,16 @@ test "fs read, write, File, atomic, temp, and walk_dir":
  entries=walk_dir(root)?
  expect=["/a","/a/b","/a/b/x.txt","/a/b/y.txt","/f.txt"]
  ekinds=[PK_DIR,PK_DIR,PK_FILE,PK_FILE,PK_FILE]
- assert(entries.names.len==expect.len&&entries.kinds.len==expect.len)
- for i..expect.len: assert(entries.names[i][root.len..]==expect[i]&&entries.kinds[i]==ekinds[i] as byte)
+ assert(entries.len()==expect.len)
+ for i..expect.len: assert(entries.name(i)[root.len..]==expect[i]&&entries.kind(i)==ekinds[i])
+ // Partial DirList iterator cleanup + duplicate-name sort stability/safety.
+ dcnt=0
+ for nm, kd in entries.iter(): { assert(nm[root.len..]=="/a"&&kd==PK_DIR); dcnt++; break }
+ assert(dcnt==1&&entries.len()==expect.len)
+ dup_raw=str.buf_new()
+ for pair in [(PK_FILE,"dup"),(PK_DIR,"a"),(PK_LINK,"dup"),(PK_OTHER,"b")]:
+  dup_raw.push_byte(pair.0 as byte); dup_raw.push(pair.1); dup_raw.push_byte(0)
+ dups=_listing(dup_raw); dups.sort_names()
+ assert(dups.len()==4&&dups.name(0)=="a"&&dups.kind(0)==PK_DIR&&dups.name(1)=="b"&&dups.kind(1)==PK_OTHER&&dups.name(2)=="dup"&&dups.name(3)=="dup"&&dups.kind(2)+dups.kind(3)==PK_FILE+PK_LINK)
  remove_all(root)?
  assert(!exists(root))

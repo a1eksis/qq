@@ -21,8 +21,8 @@ type TlsWriteErr = net|badhttp|badlen|seqovf|closed
 struct Header: name_off, name_len, val_off, val_len uint
 /// Parsed HTTP/1.1 response owning `raw` and `headers`.
 struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
-/// Parsed HTTP/1.1 request owning `raw` and `headers` (`method`/`path` slice `raw`).
-struct Req: method, path str, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
+/// Parsed HTTP/1.1 request owning `raw` and `headers`.
+struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
 struct Server: ln net.TcpListener
 
@@ -39,12 +39,16 @@ Resp.body() str: _body(&raw,body_off,body_len)
 Resp.header(name str) ?str: _find_hdr(&raw,&headers,name)
 /// Releases the response buffer and invalidates body and header views.
 Resp.close() uses alloc { raw.close(); headers.close(); body_off=0; body_len=0 }
+/// Borrows the request method (e.g. `"GET"`).
+Req.method() str: _body(&raw,0,method_len)
+/// Borrows the request target path.
+Req.path() str: _body(&raw,path_off,path_len)
 /// Borrows the request body with any chunk framing removed.
 Req.body() str: _body(&raw,body_off,body_len)
 /// Borrows the first request header value matching `name`, ignoring case.
 Req.header(name str) ?str: _find_hdr(&raw,&headers,name)
 /// Releases request storage, invalidating method, path, header and body views.
-Req.close() uses alloc { raw.close(); headers.close(); method=""; path=""; body_off=0; body_len=0 }
+Req.close() uses alloc { raw.close(); headers.close(); method_len=0; path_off=0; path_len=0; body_off=0; body_len=0 }
 
 _find_hdr_end_from(s str,start uint) ?uint { lim=if s.len>_MAX_HDR: _MAX_HDR else: s.len; if start>=lim: return none; off=str.find(s[start..lim],"\r\n\r\n")?; start+off+2 }
 _header_line(s str,end uint,pos *uint) ?Header:
@@ -159,11 +163,8 @@ _response(raw str.Buf,hs vec.Vec<Header>,h _Head) Resp uses alloc: Resp{status=h
 /// Parses an HTTP/1.1 response. Takes ownership of `raw` and closes it on error.
 parse_resp_buf(raw str.Buf,max_body uint) Resp!badhttp|limit uses alloc: _parse_resp_impl(raw,max_body,false)?
 /// Parses an HTTP/1.1 request. Takes ownership of `raw` and closes it on error.
-parse_req_buf(raw str.Buf,max_body uint) Req!badhttp|limit uses alloc:
- hs=vec.with_cap<Header>(4); h=_decode(&raw,&hs,max_body,true,false)?; _request(raw,hs,h)
-_request(raw str.Buf,hs vec.Vec<Header>,h _Head) Req uses alloc:
- s=raw.as_str()
- trust { Req{method=s[..h.sp1] path=s[h.sp1+1..h.sp2] body_off=h.boff body_len=raw.len-h.boff =raw headers=hs} }
+parse_req_buf(raw str.Buf,max_body uint) Req!badhttp|limit uses alloc { hs=vec.with_cap<Header>(4); h=_decode(&raw,&hs,max_body,true,false)?; _request(raw,hs,h) }
+_request(raw str.Buf,hs vec.Vec<Header>,h _Head) Req uses alloc: Req{method_len=h.sp1 path_off=h.sp1+1 path_len=h.sp2-h.sp1-1 body_off=h.boff body_len=raw.len-h.boff =raw headers=hs}
 
 struct RState: got_hdr, close_delim, is_ch, in_tr bool, boff, need, lim_body, cap_lim, scan_pos, scan_tot, scan_meta, interim uint
 _rstate_new(max_body uint,no_body bool) RState { lb=if !no_body&&max_body<_U64_MAX: max_body+1 else: max_body; cl=if lb>_U64_MAX-_MAX_HDR: _U64_MAX else: _MAX_HDR+lb; RState{need=cl lim_body=lb cap_lim=cl} }
@@ -407,16 +408,17 @@ _srv_fn(arg uint):
  for _..11:
   c=sv.accept() !_: return
   rq=read_req_timeout(&c,4096,5000) !_: return
-  if rq.method=="GET"&&rq.path=="/hi": write_resp_timeout(&c,200,"text/plain","pong",5000) !_: {}
-  elif rq.method=="HEAD"&&rq.path=="/hi": write_resp_ex(&c,200,"X-Head: 1\r\n","") !_: {}
-  elif rq.method=="POST"&&rq.path=="/echo": write_resp(&c,201,"application/json",rq.body()) !_: {}
-  elif rq.method=="GET"&&rq.path=="/ch" { write_resp_ex(&c,200,"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n","") !_: {}; write_chunk(&c,"hel") !_: {}; write_chunk(&c,"") !_: {}; write_chunk(&c,"lo") !_: {}; write_chunk_end(&c) !_: {} }
-  elif rq.method=="DELETE"&&rq.path=="/x": write_resp(&c,204,"","") !_: {}
-  elif rq.method=="GET"&&rq.path=="/304": write_resp(&c,304,"","") !_: {}
-  elif rq.method=="GET"&&rq.path=="/101": write_resp_ex(&c,101,"Upgrade: websocket\r\n","") !_: {}
-  elif rq.method=="GET"&&rq.path=="/100" { _=c.write_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n") !_: 0; write_resp(&c,200,"text/plain","after1xx") !_: {} }
-  elif rq.method=="GET"&&rq.path=="/100x9" { for _..9: _=c.write_str("HTTP/1.1 100 Continue\r\n\r\n") !_: 0 }
-  elif rq.path=="/ord" { ob=_hdr_csv(&rq); if rq.body().len>0 { ob.push(f"|{rq.body()}") }; write_resp(&c,200,"text/plain",ob.as_str()) !_: {} }
+  m=rq.method(); p=rq.path()
+  if m=="GET"&&p=="/hi": write_resp_timeout(&c,200,"text/plain","pong",5000) !_: {}
+  elif m=="HEAD"&&p=="/hi": write_resp_ex(&c,200,"X-Head: 1\r\n","") !_: {}
+  elif m=="POST"&&p=="/echo": write_resp(&c,201,"application/json",rq.body()) !_: {}
+  elif m=="GET"&&p=="/ch" { write_resp_ex(&c,200,"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n","") !_: {}; write_chunk(&c,"hel") !_: {}; write_chunk(&c,"") !_: {}; write_chunk(&c,"lo") !_: {}; write_chunk_end(&c) !_: {} }
+  elif m=="DELETE"&&p=="/x": write_resp(&c,204,"","") !_: {}
+  elif m=="GET"&&p=="/304": write_resp(&c,304,"","") !_: {}
+  elif m=="GET"&&p=="/101": write_resp_ex(&c,101,"Upgrade: websocket\r\n","") !_: {}
+  elif m=="GET"&&p=="/100" { _=c.write_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n") !_: 0; write_resp(&c,200,"text/plain","after1xx") !_: {} }
+  elif m=="GET"&&p=="/100x9" { for _..9: _=c.write_str("HTTP/1.1 100 Continue\r\n\r\n") !_: 0 }
+  elif p=="/ord" { ob=_hdr_csv(&rq); if rq.body().len>0 { ob.push(f"|{rq.body()}") }; write_resp(&c,200,"text/plain",ob.as_str()) !_: {} }
  store(a[1] as *uint,1)
 
 _resp_err(src str,lim uint) uint { b=str.buf_new(); b.push(src); r=parse_resp_buf(b,lim) !badhttp: return _EBAD !limit: return _ELIMIT; _OK }
@@ -434,10 +436,8 @@ test "http framing and one-byte reads":
  assert(_resp_err(msg,4)==_ELIMIT)
  st=_rstate_new(5,false); rb=str.buf_new(); hs=vec.new<Header>(); h=_Head{}
  for i,c in msg { prev=rb.len; rb.push_byte(c); assert(_rstate_step(&st,&rb,prev,5,false,false,&hs,&h)==(if i+1==msg.len: _OK else: _MORE)) }
- _=_finish(&rb,h,5,false,false)?
- r=_response(rb,hs,h)
- assert(r.status==200&&r.body()=="hello"&&st.interim==1&&st.scan_tot==5)
- assert(r.headers.len==2&&r.header("X-Early")==none&&(r.header("X-Final") ?? "")=="yes")
+ _=_finish(&rb,h,5,false,false)?; r=_response(rb,hs,h)
+ assert(r.status==200&&r.body()=="hello"&&st.interim==1&&st.scan_tot==5&&r.headers.len==2&&r.header("X-Early")==none&&(r.header("X-Final") ?? "")=="yes")
 
 test "http parser, chunked TE, security, and loopback":
  b=str.buf_new(); b.push("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Tag:  hi \r\n\r\nhello")
@@ -445,7 +445,7 @@ test "http parser, chunked TE, security, and loopback":
  cb=str.buf_new(); cb.push("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n5;ext=1\r\nhello\r\nA\r\n_012345678\r\n0\r\nX-Tr: ok\r\n\r\n")
  cr=parse_resp_buf(cb,64)?; assert(cr.body()=="hello_012345678")
  qb=str.buf_new(); qb.push("POST /up HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")
- qr=parse_req_buf(qb,64)?; assert(qr.method=="POST"&&qr.path=="/up"&&qr.body()=="abcde")
+ qr=parse_req_buf(qb,64)?; assert(qr.method()=="POST"&&qr.path()=="/up"&&qr.body()=="abcde")
  for bq in ["GET / HTTP/1.1\r\n\r\n","GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n","GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n","GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n","POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiX"]: assert(_req_buf_err(bq,64)==_EBAD)
  for br in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiX","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nJUNK","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n","HTTP/1.1 200 O\x01K\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi","HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n","HTTP/1.1 200\r\n\r\n"]: assert(_resp_err(br,64)==_EBAD&&_resp_err("HTTP/1.1 200 \r\n\r\n",64)==_OK)
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
@@ -481,7 +481,7 @@ test "http PQ HTTPS loopback (Content-Length, chunked, order, close_notify, badc
  cli1,srv1=_pq_pair(&sv,port,sd,pks)?; write_resp_tls_timeout(&srv1,200,"text/plain","pq-ok",5000)?
  r1=send_tls_timeout(&cli1,"POST","pq.local",port,"/ord","X-First: 1\r\nHost: pq.local\r\nX-Second: 2\r\n","hi",1024,5000,true,2000)?
  rq1=read_req_tls_timeout(&srv1,1024,2000,5000)?; oc=_hdr_csv(&rq1)
- assert(r1.status==200&&r1.body()=="pq-ok"&&(r1.header("content-type") ?? "")=="text/plain"&&rq1.method=="POST"&&rq1.path=="/ord"&&rq1.body()=="hi"&&oc.as_str()=="X-First,Host,X-Second,Connection,Content-Length")
+ assert(r1.status==200&&r1.body()=="pq-ok"&&(r1.header("content-type") ?? "")=="text/plain"&&rq1.method()=="POST"&&rq1.path()=="/ord"&&rq1.body()=="hi"&&oc.as_str()=="X-First,Host,X-Second,Connection,Content-Length")
  cli1.shutdown(); srv1.shutdown()
  cli2,srv2=_pq_pair(&sv,port,sd,pks)?
  write_resp_ex_tls(&srv2,200,"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n","")?

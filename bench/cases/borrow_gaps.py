@@ -482,12 +482,12 @@ struct Box: b str.Buf, s str, os ?str, sp Span
 Box.close() uses alloc: b.close()
 Box.bad_self() uses alloc io { x = s; close(); puts(x) }
 bad_with(b *Box) uses alloc io { with b; x = s; b.close(); puts(x) }
-f1() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; m = r.method; r.close(); puts(m) }
-f2() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; p = r.path; r = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; puts(p) }
-f3() !badhttp|limit uses alloc io { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; m = w.r.method; r2 = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w.r = r2; puts(m) }
-f4(p *http.Req) uses alloc io { m = p.method; p.close(); puts(m) }
-f5() !io uses alloc io { d = fs.list_dir(".")?; raw = d.raw; d.close(); puts(raw) }
-f6() !open|read uses alloc io { l = fs.read_lines("Cargo.toml")?; raw = l.raw; l.close(); puts(raw) }
+f1() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; m = r.method(); r.close(); puts(m) }
+f2() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; p = r.path(); r = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; puts(p) }
+f3() !badhttp|limit uses alloc io { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; m = w.r.method(); r2 = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w.r = r2; puts(m) }
+f4(p *http.Req) uses alloc io { m = p.method(); p.close(); puts(m) }
+f5() !io uses alloc io { d = fs.list_dir(".")?; nm = d.name(0); d.close(); puts(nm) }
+f6() !open|read uses alloc io { l = fs.read_lines("Cargo.toml")?; ln = l.get(0); l.close(); puts(ln) }
 f7() uses alloc io { x = Box{b=str.buf_from("hi") s="a" os="b" sp=Span{t="c"}}; v = x.os; sp = x.sp; x.close(); if v != none: puts(sp.t) }
 f8() uses alloc io { a = mem.arena_new(64); s = a.dup("hello") ?? ""; a = mem.arena_new(64); puts(s) }
 """, min_count=10, selfhost_strict=True),
@@ -495,16 +495,16 @@ f8() uses alloc io { a = mem.arena_new(64); s = a.dup("hello") ?? ""; a = mem.ar
     Case("owning_field_view_return_err", "temporal", "check", "err:E122", """import std/http
 import std/str
 struct Wrap: r http.Req
-f1() str!badhttp|limit uses alloc { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; r.method }
-f2() str!badhttp|limit uses alloc { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; w.r.method }
+f1() str!badhttp|limit uses alloc { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; r.method() }
+f2() str!badhttp|limit uses alloc { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; w.r.method() }
 """, min_count=2, allow_extra=("E123",), selfhost_strict=True),
 
     Case("owning_field_view_param_and_sibling_ok", "temporal", "check", "pass", """import std/http
 import std/str
 struct Wrap: r http.Req
 struct Box: b str.Buf, tag str, n uint
-f1(r const *http.Req) str: r.method
-f2(w const *Wrap) str: w.r.method
+f1(r const *http.Req) str: r.method()
+f2(w const *Wrap) str: w.r.method()
 f3() uses alloc io { x = Box{b=str.buf_from("hi") tag="ok" n=0}; t = x.tag; x.n = 1; puts(t) }
 """, selfhost_strict=True),
 ]

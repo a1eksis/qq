@@ -21,7 +21,7 @@ impl Destructors {
     }
 
     pub(crate) fn call(&self, ty: TyId) -> Option<FnId> {
-        match self.by_type[&ty] { Cleanup::Call(f) => Some(f), _ => None }
+        match self.by_type.get(&ty) { Some(Cleanup::Call(f)) => Some(*f), _ => None }
     }
 }
 
@@ -206,7 +206,7 @@ impl Checker<'_> {
             params: vec![("value".into(), ptr, false)], defaults: vec![None],
             ret: self.types.void, ret_inferred: false, fallible: false, errs_explicit: None,
             errs: ErrSet::new(), declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
-            is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
+            is_test: false, is_private: true, is_mono: true, has_trust: false, has_arena_trust: false,
             trust_blocks: 0, sole_write: false, doc: String::new(), span,
         });
         self.fn_bodies.push((id, module, vec![], vec![], vec![]));

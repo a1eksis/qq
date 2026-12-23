@@ -2,7 +2,7 @@
 use super::loader::{self, Timings, load_and_check_timed};
 use super::{Output, fix, parse_stack_limit};
 use crate::check::CheckOpts;
-use crate::span::{DiagBag, SourceMap, terminal_esc};
+use crate::span::{DiagBag, SourceMap, json_esc, terminal_esc};
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,7 +27,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         }
         2
     };
-    let (mut json, mut jsonl, mut compact) = (false, false, false);
+    let (mut json, mut jsonl, mut compact, mut dead) = (false, false, false, false);
     let (mut fix, mut show_t, mut warn_leaks, mut freestanding) = (false, false, false, false);
     let (mut stack_limit, mut files, mut i) = (None, Vec::new(), 0);
     let mut batch = fix::Batch::default();
@@ -39,6 +39,7 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
             "--fix" => fix = true,
             "--dry-run" => batch.dry_run = true,
             "--atomic" => batch.atomic = true,
+            "--dead" => dead = true,
             "--warn-leaks" => warn_leaks = true,
             "--freestanding" => freestanding = true,
             "--stack-limit" => match parse_stack_limit(args, &mut i, "check") {
@@ -61,10 +62,10 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
     let opts = CheckOpts { warn_leaks, freestanding, stack_limit };
     let (mut total_fixed, mut passes, mut aborted) = (0usize, 0, false);
     let mut tm = Timings::default();
-    let (ok, sm, diags) = loop {
-        let (ok, mut sm, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
-            Ok((s, _, d)) => (true, s, d),
-            Err((s, d)) => (false, s, d),
+    let (ok, sm, diags, dead_out) = loop {
+        let (ok, mut sm, checked, mut diags) = match load_and_check_timed(&files, opts, show_t.then_some(&mut tm), &batch.edits, json || jsonl) {
+            Ok((s, c, d)) => (true, s, Some(c), d),
+            Err((s, d)) => (false, s, None, d),
         };
         if fix && passes < 8 && !aborted {
             let n = fix::apply_fixes(&sm, &diags, &files, manifest_src.as_deref(), &mut batch, json || jsonl);
@@ -86,22 +87,34 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
                 diags.items.clear();
                 diags.error("E001", crate::span::Span::new(file, 0, 0), "fix aborted: source changed or output failed");
                 total_fixed = 0;
-                break (false, sm, diags);
+                break (false, sm, diags, String::new());
             }
         }
-        break (ok, sm, diags);
+        let dead_out = if ok && dead && !aborted {
+            checked.as_ref().map_or_else(String::new, |c| c.format_dead(&sm))
+        } else {
+            String::new()
+        };
+        break (ok, sm, diags, dead_out);
     };
     if json || jsonl {
         use std::fmt::Write;
         if show_t { tm.print_json("check"); }
         let mut out = if json { format!("{{\"ok\":{ok}") } else { diags.render_json(&sm) };
         if json { diags.append_json_groups(&sm, &mut out); }
+        let mut extra = false;
         if total_fixed > 0 {
             out.push(if json { ',' } else { '{' });
             let _ = write!(out, "\"fixed\":{total_fixed}");
             if batch.dry_run { let _ = write!(out, ",\"edits\":[{}]", batch.preview); }
+            extra = true;
         }
-        if json || total_fixed > 0 { out.push_str("}\n"); }
+        if !dead_out.is_empty() {
+            out.push(if json || extra { ',' } else { '{' });
+            let _ = write!(out, "\"dead\":\"{}\"", json_esc(dead_out.trim_end()));
+            extra = true;
+        }
+        if json || extra { out.push_str("}\n"); }
         stdout.print(format_args!("{out}"));
     } else {
         if show_t { tm.print("check"); }
@@ -112,6 +125,9 @@ pub(super) fn cmd_check(args: &[String], stdout: &mut Output) -> i32 {
         if total_fixed > 0 {
             let verb = if batch.dry_run { "would apply" } else { "applied" };
             eprintln!("qq check --fix: {verb} {total_fixed} fix(es)");
+        }
+        if !dead_out.is_empty() {
+            stdout.print(format_args!("{dead_out}"));
         }
     }
     i32::from(!ok)

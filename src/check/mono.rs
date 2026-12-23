@@ -105,7 +105,7 @@ impl Checker<'_> {
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
         let defaults = super::defaults::extract_param_defaults(f);
         let is_private = f.is_pkg || f.name.starts_with('_') || f.recv.as_ref().is_some_and(|n| self.modules[mi].pkg_item(n));
-        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
+        FnSig { id, module: mi, recv, recv_enum: None, name, params, defaults, ret, ret_inferred, fallible: f.fallible || errs_explicit.is_some(), errs_explicit, errs, declared_effects, inferred_effects: Effects::EMPTY, is_test: false, is_private, is_mono: subst.is_some(), has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: f.doc.clone(), span: f.span }
     }
 
     pub(super) fn resolve_type_ctx(&mut self, arena: &Arena, ctx: &FnCtx, te: &TypeExpr, span: Span) -> TyId {

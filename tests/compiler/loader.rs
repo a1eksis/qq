@@ -63,6 +63,65 @@ fn check_json_reports_load_failures_and_separates_timings() {
 }
 
 #[test]
+fn check_dead_reports_unreachable_user_functions() {
+    let dir = TempDir::new("check_dead");
+    dir.write("main.qq", "\
+struct Boxed: x uint
+Boxed.live_m() uint: self.x
+Boxed.dead_m() uint: self.x + 1
+struct Dropper: x uint
+Dropper.close(): used_cleanup()
+used_cleanup(): _ = 1
+struct UnusedDrop: x uint
+UnusedDrop.close(): unused_cleanup()
+unused_cleanup(): _ = 2
+live_fn() uint:
+ b = Boxed{x=1}
+ d = Dropper{x=2}
+ _ = d.x
+ b.live_m()
+dead_fn() uint: 42
+main() uint: live_fn()
+test \"t\": assert(live_fn() == 1)
+");
+    let run = |flags: &[&str], file: &str| Command::new(env!("CARGO_BIN_EXE_qqc"))
+        .arg("check").args(flags).arg(file).current_dir(&dir.0).output().unwrap();
+    let expected = "dead(4): main.Boxed.dead_m main.UnusedDrop.close main.unused_cleanup main.dead_fn";
+
+    let plain = run(&["--dead"], "main.qq");
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(String::from_utf8(plain.stdout).unwrap(), format!("{expected}\n"));
+
+    let json = run(&["--dead", "--json"], "main.qq");
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    assert_eq!(String::from_utf8(json.stdout).unwrap(), format!("{{\"ok\":true,\"dead\":\"{expected}\"}}\n"));
+
+    let jsonl = run(&["--dead", "--jsonl"], "main.qq");
+    assert!(jsonl.status.success(), "{}", String::from_utf8_lossy(&jsonl.stderr));
+    assert_eq!(String::from_utf8(jsonl.stdout).unwrap(), format!("{{\"dead\":\"{expected}\"}}\n"));
+
+    // Clean program produces no dead output or JSON field.
+    dir.write("clean.qq", "helper() uint: 1\nmain() uint: helper()\n");
+    let clean = run(&["--dead", "--json"], "clean.qq");
+    assert!(clean.status.success());
+    assert_eq!(clean.stdout, b"{\"ok\":true}\n");
+    assert!(run(&["--dead"], "clean.qq").stdout.is_empty());
+
+    // Library module without main roots public items and flags dead private ones.
+    dir.write("lib.qq", "pub_fn() uint: _used()\n_used() uint: 1\n_dead() uint: 2\n");
+    let lib = run(&["--dead"], "lib.qq");
+    assert!(lib.status.success(), "{}", String::from_utf8_lossy(&lib.stderr));
+    assert_eq!(String::from_utf8(lib.stdout).unwrap(), "dead(1): lib._dead\n");
+
+    // Failed checks omit dead-function output.
+    dir.write("bad.qq", "dead_fn() uint: 1\nmain() uint: \"oops\"\n");
+    let bad = run(&["--dead", "--json"], "bad.qq");
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_out = String::from_utf8(bad.stdout).unwrap();
+    assert!(bad_out.starts_with(r#"{"ok":false,"errors":"#) && !bad_out.contains("\"dead\""), "{bad_out}");
+}
+
+#[test]
 #[cfg(unix)]
 fn init_quotes_the_manifest_name() {
     let dir = TempDir::new("init_name");

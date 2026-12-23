@@ -456,7 +456,7 @@ impl Checker<'_> {
                             id, module: mi, recv: None, recv_enum: None, name: name.clone(), params: Vec::new(), defaults: Vec::new(),
                             ret: self.types.void, ret_inferred: false, fallible: true, errs_explicit: None,
                             errs: ErrSet::new(), declared_effects: Effects::ALL, inferred_effects: Effects::EMPTY,
-                            is_test: true, is_private: true, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: String::new(), span: *span,
+                            is_test: true, is_private: true, is_mono: false, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: String::new(), span: *span,
                         });
                         self.fn_bodies.push((id, mi, Vec::new(), Vec::new(), body.clone()));
                     }

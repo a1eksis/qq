@@ -66,7 +66,7 @@ impl Checker<'_> {
             ret: ret.unwrap_or(self.types.void), ret_inferred: ret.is_none(),
             fallible: false, errs_explicit: None, errs: ErrSet::new(),
             declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
-            is_test: false, is_private: true, has_trust: false, has_arena_trust: false,
+            is_test: false, is_private: true, is_mono: !ctx.type_subst.is_empty(), has_trust: false, has_arena_trust: false,
             trust_blocks: 0, sole_write: false, doc: String::new(), span,
         });
         self.fn_bodies.push((id, ctx.module, Vec::new(), Vec::new(), body.to_vec()));

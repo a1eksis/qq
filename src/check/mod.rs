@@ -29,6 +29,7 @@ mod numeric;
 mod owned;
 mod owned_safety;
 mod patterns;
+mod reach;
 mod reflect;
 mod reflect_exp;
 mod reserve;
@@ -186,6 +187,7 @@ pub struct FnSig {
     pub inferred_effects: Effects,
     pub is_test: bool,
     pub is_private: bool,
+    pub is_mono: bool,
     pub has_trust: bool,
     pub has_arena_trust: bool,
     pub trust_blocks: u32,

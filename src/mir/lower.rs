@@ -319,7 +319,7 @@ fn lower_init_fn(ctx: &LowerCtx<'_>, id: FnId, rodata: &mut RodataPool) -> Resul
         id, module: 0, recv: None, recv_enum: None, name: "__qq_init".into(), params: Vec::new(), defaults: Vec::new(),
         ret: checked.types.void, ret_inferred: false, fallible: false, errs_explicit: None,
         errs: ErrSet::new(), declared_effects: Effects::EMPTY, inferred_effects: Effects::EMPTY,
-        is_test: false, is_private: false, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: String::new(), span: Span::default(),
+        is_test: false, is_private: false, is_mono: false, has_trust: false, has_arena_trust: false, trust_blocks: 0, sole_write: false, doc: String::new(), span: Span::default(),
     };
     let mut addr_taken = HashSet::new();
     for init in checked.globals.iter().filter_map(|g| g.init) { collect_expr_addr(checked, init, &mut addr_taken); }

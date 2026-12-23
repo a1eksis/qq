@@ -171,7 +171,8 @@ impl Checker<'_> {
             for gi in 0..if roots { ng } else { 0 } {
                 let update = self.check_global_init(arena, ctx, gi, false);
                 self.flush_pending_mono(arena);
-                if update {
+                let desugared = self.flush_iter_desugars(arena);
+                if update || !desugared.is_empty() {
                     self.record_revision(&mut revisions, gi, self.globals[gi].span)?;
                     changed = true;
                 }

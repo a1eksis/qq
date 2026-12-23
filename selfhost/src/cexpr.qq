@@ -112,7 +112,8 @@ check_expr_m(fc *FnCtx, id uint, exp uint, mode uint) uint uses alloc mem io:
  elif k == EK_STRUCT:
   ty = if ex.flag: tuple_chk.check_tuple_lit(fc, id, ex, ein) else: _check_struct_lit(fc, id, ex, ein)
  elif k == EK_ARRAY:
-  ty = _check_arr_lit(fc, ex, ein)
+  ty = iter_desugar.check_vec_lit(fc, id, ex, ein)
+  if ty == NO: ty = _check_arr_lit(fc, ex, ein)
  elif k in EK_IF, EK_MATCH, EK_TRUST, EK_CATCH:
   // A discarded branch may still have a type hint from an earlier arm.
   before=ctx.errs
@@ -238,15 +239,18 @@ _check_ident(fc *FnCtx, id uint, ex Expr, ein, mode uint) uint:
  if itmi != NO:
   mv2 = check_mod_val(fc, id, itmi, ex.s, ein, mode, ex.file, ex.line, ex.col)
   if mv2 != NO: return mv2
- if !as_cal && ein != NO && fc.sm.tys[ein].kind == K_ENUM:
-  eid = fc.sm.tys[ein].a; vi = fc.sm.var_idx(eid, ex.s)
-  if vi != NO: return _variant(fc,id,eid,vi,as_cal)
  if as_cal:
   bid = builtin_id(ex.s)
   if bid != 0 { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = bid; return T_U64 }
   sc = scalar_by_name(ex.s)
   if sc != NO && sc != T_VOID { fc.sm.einfo[id].rk = RK_BUILTIN; fc.sm.einfo[id].r1 = BI_CAST; fc.sm.einfo[id].r2 = sc; return sc }
- if fc.report && !(fc.sm.ctx.editor_single_file && ex.s=="std/str"): suggest.name(fc,ex,NO,as_cal)
+ if fc.report && !(fc.sm.ctx.editor_single_file && ex.s=="std/str"):
+  if !as_cal && ein != NO && fc.sm.tys[ein].kind == K_ENUM && fc.sm.var_idx(fc.sm.tys[ein].a, ex.s) != NO:
+   en = fc.sm.enums[fc.sm.tys[ein].a].name
+   msg = f"enum variant '{ex.s}' requires a leading '.' or type prefix: write '.{ex.s}' or '{en}.{ex.s}'"
+   err_code(fc.sm.ctx, "E108", ex.file, ex.line, ex.col, fc.sm.ctx.sp.take(&msg))
+   return T_ERR
+  suggest.name(fc,ex,NO,as_cal)
  T_ERR
 
 _variant(fc *FnCtx,id,eid,vi uint,as_cal bool) uint:

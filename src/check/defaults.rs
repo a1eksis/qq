@@ -133,20 +133,8 @@ impl Checker<'_> {
                     && self.is_const_default_expr(arena, ctx, *rhs, NO_TY)
             }
             Expr::Cast { inner, .. } => self.is_const_default_expr(arena, ctx, *inner, NO_TY),
-            Expr::Ident(n) => {
-                if self.consts[mi].contains_key(n)
-                    || matches!(self.find_imported_mod_ro(mi, n, Self::has_const), Ok(Some(_)))
-                {
-                    return true;
-                }
-                if exp_ty != NO_TY
-                    && let Ty::Enum(eid) = *self.types.get(self.types.unwrap_opts(exp_ty))
-                    && let Some(vi) = self.types.enums[eid.0 as usize].variant_index(n)
-                {
-                    return self.types.enums[eid.0 as usize].variants[vi].fields.is_empty();
-                }
-                false
-            }
+            Expr::Ident(n) => self.consts[mi].contains_key(n)
+                || matches!(self.find_imported_mod_ro(mi, n, Self::has_const), Ok(Some(_))),
             Expr::DotIdent(vname) => {
                 let exp_in = (exp_ty != NO_TY).then(|| self.types.unwrap_opts(exp_ty));
                 self.resolve_dot_variant(mi, vname, exp_in)

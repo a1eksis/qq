@@ -1,6 +1,7 @@
 /// Everyday safe collections: ring-buffer `Deque<T>`, binary `Heap<T>`, `StrSet`, and `U64Set`.
 /// 100% pure safe `qq` (zero `trust`, zero `uses mem`).
 
+import std/iter
 import std/map
 import std/vec
 
@@ -73,16 +74,13 @@ Deque<T>.pop_front() ?T:
  _len--
  _buf[i]
 
-/// Returns the front element without removing it, or `none` if empty.
+/// Return the front element without removing it, or `none` if empty.
 Deque<T>.front() ?T: if _len == 0: none else: _buf[_head]
-
-/// Returns the back element without removing it, or `none` if empty.
+/// Return the back element without removing it, or `none` if empty.
 Deque<T>.back() ?T: if _len == 0: none else: _buf[(_head + _len - 1) & (_buf.len - 1)]
-
-/// Returns element at logical index `i`, or `none` if out of bounds.
+/// Return element at logical index `i`, or `none` if out of bounds.
 Deque<T>.get(i uint) ?T: if i >= _len: none else: _buf[(_head + i) & (_buf.len - 1)]
-
-/// Replaces element at logical index `i`. Returns `false` if out of bounds.
+/// Replace element at logical index `i`. Returns `false` if out of bounds.
 Deque<T>.set(i uint, v T) bool:
  if i >= _len: return false
  _buf.set((_head + i) & (_buf.len - 1), v)
@@ -97,24 +95,29 @@ Deque<T>.to_vec() vec.Vec<T> uses alloc:
  if _len <= tail: out.extend_slice(sl[_head.._head + _len])
  else { out.extend_slice(sl[_head..c]); out.extend_slice(sl[.._len - tail]) }
  out
+/// Zero-alloc borrowing iterator over logical front-to-back elements of a `Deque<T>`.
+struct DequeIter<T>: _src const []T, _head, _pos, _len uint
+/// Return the next logical element copy, or `none` when exhausted.
+DequeIter<T>.next() ?T:
+ if T.has_close { assert(false); return none }
+ else:
+  if _pos >= _len: return none
+  i = (_head + _pos) & (_src.len - 1); _pos++; _src[i]
+/// Yields logical front-to-back elements without allocating. Keep the deque unchanged during iteration.
+Deque<T>.iter() DequeIter<T>: DequeIter<T>{_src=_buf.as_slice() _head=_head _len=_len}
 
 /// Generic binary heap ordered by `less(a, b)` (smallest/highest-priority element at root).
 struct Heap<T>:
  _data vec.Vec<T>
  _less fn(T, T) bool
-
 _lt_u64(a, b uint) bool: a < b
 _gt_u64(a, b uint) bool: a > b
 _lt_i64(a, b int) bool: a < b
 _gt_i64(a, b int) bool: a > b
-
 /// Creates an empty generic `Heap<T>` ordered by `less`.
 heap_new<T>(less fn(T, T) bool) Heap<T>: Heap<T>{_data=vec.new() _less=less}
-
 /// Creates an empty generic `Heap<T>` pre-sized to `cap`.
-heap_with_cap<T>(cap uint, less fn(T, T) bool) Heap<T> uses alloc:
- Heap<T>{_data=vec.with_cap(cap) _less=less}
-
+heap_with_cap<T>(cap uint, less fn(T, T) bool) Heap<T> uses alloc: Heap<T>{_data=vec.with_cap(cap) _less=less}
 _heap_sift_down<T>(s []T, idx uint, v T, less fn(T, T) bool):
  i = idx; half = s.len >> 1
  while i < half:
@@ -124,7 +127,6 @@ _heap_sift_down<T>(s []T, idx uint, v T, less fn(T, T) bool):
   if !less(child, v): break
   s[i] = child; i = c
  s[i] = v
-
 /// Builds a `Heap<T>` from `xs` in O(n) time via Floyd bottom-up heapify.
 heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
  assert(!T.has_close)
@@ -135,7 +137,6 @@ heapify<T>(xs const []T, less fn(T, T) bool) Heap<T> uses alloc:
  // Earlier sifts only touched indices above i.
  while i > 0 { i--; _heap_sift_down(sl, i, xs[i], less) }
  Heap<T>{_data=d _less=less}
-
 /// Convenience min/max heaps for `uint` and `int`.
 min_heap_u64() Heap<uint>: heap_new(_lt_u64)
 /// Create an empty unsigned integer heap that pops the largest value first.
@@ -154,7 +155,6 @@ Heap<T>.peek() ?T: if _data.len == 0: none else: _data[0]
 Heap<T>.clear(): _data.clear()
 /// Empty the heap and free its backing storage.
 Heap<T>.close() uses alloc: _data.close()
-
 /// Inserts `v` into the heap in O(log n).
 Heap<T>.push(v T) uses alloc:
  assert(!T.has_close)
@@ -165,12 +165,10 @@ Heap<T>.push(v T) uses alloc:
   if !_less(v, _data[p]): break
   _data[i] = _data[p]; i = p
  if i != _data.len - 1: _data[i] = v
-
 /// Removes and returns the root element in O(log n), or `none` if empty.
 Heap<T>.pop() ?T:
  if _data.len > 1: _heap_pop_to_end(_data.as_slice(), _less)
  _data.pop()
-
 _heap_pop_to_end<T>(s []T, less fn(T, T) bool):
  last = s.len - 1
  v = s[last]; s[last] = s[0]
@@ -197,6 +195,8 @@ StrSet.len() uint: _keys.len
 StrSet.is_empty() bool: _keys.len == 0
 /// Borrow all keys until the next set mutation. Removal can change their order.
 StrSet.as_slice() const []str: _keys.as_slice()
+/// Yields borrowed keys without allocating. Keep the set unchanged during iteration.
+StrSet.iter() iter.Items<str>: iter.items(_keys.as_slice())
 
 /// Forget all keys and retain the lookup table and key storage for reuse.
 StrSet.clear():
@@ -311,6 +311,8 @@ U64Set.len() uint: _keys.len
 U64Set.is_empty() bool: _keys.len == 0
 /// Borrow all keys until the next set mutation. Removal can change their order.
 U64Set.as_slice() const []uint: _keys.as_slice()
+/// Yields keys without allocating. Keep the set unchanged during iteration.
+U64Set.iter() iter.Items<uint>: iter.items(_keys.as_slice())
 /// Return `true` if the set contains `k`.
 U64Set.has(k uint) bool: _idx.has(k)
 /// Remove all keys and retain storage for reuse.

@@ -528,3 +528,67 @@ main() uses alloc panic state:
  for p in iter.refs(str.repeat("xy",3).as_str()): n+=*p as uint
  assert(n==723)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True))
+
+CASES += [
+    _check("direct_for_map_mutate", """import std/map
+f() uses alloc:
+ m=map.str_new(); m.set("a",1)
+ for k,v in m:
+  m.set("b",2)
+  _=k.len+v""", "err:E130"),
+    _check("direct_for_ptr_map_mutate", """import std/map
+f() uses alloc:
+ m=map.str_new(); m.set("a",1)
+ for k,v in &m:
+  m.set("b",2)
+  _=k.len+v""", "err:E130"),
+    Case("iteration_direct_for_u64map_mutate", "temporal", "check", "err:E130", """import std/map
+f() uses alloc:
+ m=map.u64_new(); m.set(1,2)
+ for k,v in m:
+  m.set(3,4)
+  _=k+v
+""", must_contain=("active loop iterator",), selfhost_strict=True),
+    _check("direct_for_temp_map_escape", """import std/map
+mk() map.StrMap uses alloc:
+ m=map.str_new(); m.set("a",1); m
+f() uint uses alloc:
+ saved=""
+ for k,v in mk():
+  saved=k; _=v; break
+ saved.len""", "err:E130"),
+    _check("vec_lit_needs_alloc", "f() Vec<uint>: [1,2,3]", "err:E105"),
+    _check("vec_lit_empty_no_alloc", "f() Vec<uint>: []", "pass"),
+    _check("vec_lit_owning_double_move", """import std/str
+f() uses alloc:
+ b=str.buf_from("hi")
+ xs Vec<str.Buf> = [b,b]
+ _=xs""", "err:E123"),
+    _check("vec_lit_view_invalidation", """import std/str
+f() uses alloc:
+ b=str.buf_from("hi")
+ xs Vec<str> = [b.as_str()]
+ b.push("!")
+ _=xs[0]""", "err:E130"),
+    Case("iteration_d5_runtime", "temporal", "run", "pass", """import std/collections
+import std/map
+import std/str
+fail_buf(boom bool) str.Buf!bad uses alloc:
+ if boom: fail bad
+ str.buf_from("ok")
+mid_fail(boom bool) Vec<str.Buf>!bad uses alloc:
+ [str.buf_from("a"), fail_buf(boom)?, str.buf_from("c")]
+main() uses alloc:
+ m=map.u64_new(); m.set(1,10); m.set(2,20)
+ s=0; for k,v in m: s+=k+v
+ assert(s==33)
+ dq=collections.deque_new<uint>(); dq.push_back(4); dq.push_front(2)
+ ds=0; for x in dq: ds=ds*10+x
+ assert(ds==24)
+ xs Vec<uint> = [1,2,3]; empty Vec<uint> = []
+ assert(xs.len==3 && xs[2]==3 && empty.len==0 && empty.cap==0)
+ r1=mid_fail(false) !bad: []
+ r2=mid_fail(true) !bad: []
+ assert(r1.len==3 && r1[1].as_str()=="ok" && r2.len==0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+]

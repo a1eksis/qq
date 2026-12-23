@@ -257,16 +257,18 @@ impl Checker<'_> {
 
     pub(super) fn check_opt_try(&mut self, ctx: &mut FnCtx, id: ExprId, it: TyId, span: Span) -> TyId {
         let Ty::Opt(inner_ty) = *self.types.get(it) else { return it };
-        let ok = ctx.fn_id.is_some_and(|fid| {
-            let s = &self.fns[fid.0 as usize];
-            !s.is_test && matches!(self.types.get(s.ret), Ty::Opt(_))
-        });
+        let is_test = ctx.fn_id.is_some_and(|fid| self.fns[fid.0 as usize].is_test);
+        let ok = is_test || ctx.fn_id.is_some_and(|fid| matches!(self.types.get(self.fns[fid.0 as usize].ret), Ty::Opt(_)));
         if !ok {
             if ctx.report {
                 let rdisp = ctx.fn_id.map_or_else(|| "void".into(), |fid| self.types.display(self.fns[fid.0 as usize].ret));
                 self.diags.error("E116", span, format!("cannot use '?' on optional type in function returning '{rdisp}'"));
             }
             return inner_ty;
+        }
+        if is_test {
+            self.register_tag_checked("none", span, ctx.report);
+            if !ctx.raised_errs.contains("none") { ctx.raised_errs.insert("none".into()); }
         }
         if ctx.report { self.expr_res.insert(id, ExprRes::OptTry); }
         inner_ty

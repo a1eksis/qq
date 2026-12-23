@@ -525,7 +525,7 @@ T.forward() uint: pick(3)
         check_refs(body.replace("BIND", "n,item=pair(item)") +
                    "pair<B>(v B) (uint,B): (1,v)\npick<X>(n X) X: n\n"
                    "copy<B>(v B) uint { local=v; local.read() }\nmain() uint: copy(A{1})\n"
-                   "enum Mood: Hot, Cold\nMood.flip() Mood: Cold\nstruct F: pick uint\nF.get() uint: pick(3)\n",
+                   "enum Mood: Hot, Cold\nMood.flip() Mood: .Cold\nstruct F: pick uint\nF.get() uint: pick(3)\n",
                    {"A.read": [9, 10, 14], "Mood.Cold": [17], "scope.pick": [11, 19], "T.pick": [], "F.pick": []})
         assert "B.read() uint" not in same(query, "x T.pick")["out"]
         for owner in ("T.forward", "F.get"):

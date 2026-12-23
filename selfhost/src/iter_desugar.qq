@@ -1,4 +1,4 @@
-/// Structural `for x in iter:` and `for a, b in iter:` desugaring.
+/// Structural `for x in iter:` / `for x in c:` and `Vec<T>` literal desugaring.
 
 import ast.*; import pool.*; import tys.*
 
@@ -7,9 +7,9 @@ _IT_PENDING = 1
 _IT_BAD_PAIR = 2
 _IT_READY = 3
 
-struct _Probe: kind byte, t0, t1, ret uint
+struct _Probe: kind byte, t0, t1, ret uint, via_iter bool
 
-_probe(fc *chk.FnCtx, it uint, want_pair bool, fi, ln, col uint) _Probe uses alloc mem io:
+_probe_next(fc *chk.FnCtx, it uint, want_pair, via_iter bool, fi, ln, col uint) _Probe uses alloc mem io:
  sm = fc.sm; t = sm.tys[it]; sid = NO
  if t.kind == K_STRUCT: sid = t.a
  elif t.kind == K_PTR && !t.flag && sm.tys[t.a].kind == K_STRUCT: sid = sm.tys[t.a].a
@@ -24,19 +24,96 @@ _probe(fc *chk.FnCtx, it uint, want_pair bool, fi, ln, col uint) _Probe uses all
   if f.ret_inf && !fc.report: return _Probe{kind=_IT_PENDING}
   return _Probe{kind=_IT_NONE}
  elem = sm.unwrap_opt(f.ret)
- if !want_pair: return _Probe{kind=_IT_READY t1=elem ret=f.ret}
+ if !want_pair: return _Probe{kind=_IT_READY t1=elem ret=f.ret =via_iter}
  et = sm.tys[elem]
  if et.kind == K_STRUCT:
   si = sm.structs[et.a]
   if str.starts_with(si.name, "__tup$") && si.f_n == 2:
-   return _Probe{kind=_IT_READY t0=sm.sfields[si.f_s].ty t1=sm.sfields[si.f_s + 1].ty ret=f.ret}
+   return _Probe{kind=_IT_READY t0=sm.sfields[si.f_s].ty t1=sm.sfields[si.f_s + 1].ty ret=f.ret =via_iter}
  _Probe{kind=_IT_BAD_PAIR ret=f.ret}
+
+_probe(fc *chk.FnCtx, it uint, want_pair bool, fi, ln, col uint) _Probe uses alloc mem io:
+ p = _probe_next(fc, it, want_pair, false, fi, ln, col)
+ if p.kind != _IT_NONE: return p
+ sm = fc.sm; sid = sm.source_record(it)
+ if sid == NO: return _Probe{kind=_IT_NONE}
+ fid = mono.lookup_method(sm, sid, "iter", vec.new<uint>(), fi, ln, col, false)
+ if fid == NO: return _Probe{kind=_IT_NONE}
+ f = sm.fns[fid]
+ if f.par_n != 0 || f.fallible || f.err_n != 0: return _Probe{kind=_IT_NONE}
+ if imports.hidden_fn(sm, fc.module, fid, "iter"): return _Probe{kind=_IT_NONE}
+ fc.record_caller(fid)
+ if f.ret == T_VOID && f.ret_inf && !fc.report: return _Probe{kind=_IT_PENDING}
+ _probe_next(fc, f.ret, want_pair, true, fi, ln, col)
+
+_is_temp_container(ctx const *Ctx, id uint) bool:
+ cur = id
+ while true:
+  k = ctx.exprs[cur].kind
+  if k == EK_TRY: cur = ctx.exprs[cur].a
+  elif k == EK_CAST: cur = ctx.exprs[cur].b
+  else: break
+ k = ctx.exprs[cur].kind
+ k in EK_CALL, EK_ARRAY, EK_STRUCT, EK_FSTR, EK_IF, EK_MATCH, EK_TRUST, EK_CATCH, EK_COALESCE
+
+_vec_lit_elem(sm *Sema, ty uint) uint:
+ if ty == NO || ty == T_ERR || sm.is_ptr(ty): return NO
+ et = sm.vec_buf_elem(ty)
+ if et == NO: return NO
+ si = &sm.structs[sm.tys[ty].a]
+ if !si.is_mono || si.orig_name != "Vec" || !sm.mod_map.has("std/vec"): return NO
+ et
 
 _bind(ctx *Ctx,name str,value,fi,ln,col uint) (uint,uint) uses alloc:
  ref=Expr{kind=EK_IDENT file=fi line=ln =col s=name}
  lhs=add_e(ctx,ref)
  stmt=add_s(ctx,Stmt{kind=SK_ASSIGN file=fi line=ln =col a=lhs b=AO_SET c=value})
  (stmt,add_e(ctx,ref))
+
+check_vec_lit(fc *chk.FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem io:
+ sm = fc.sm; et = _vec_lit_elem(sm, ein)
+ if et == NO: return NO
+ if fc.in_probe:
+  if ex.b != 0: fc.eff |= EFF_ALLOC
+  for i..ex.b:
+   el = sm.ctx.ids[ex.a + i]
+   t = cexpr.check_expr(fc, el, et)
+   _=ccall.check_iface_box(fc, el, t, et, ex.file, ex.line, ex.col)
+  return ein
+ ctx = sm.ctx; fi = ex.file; ln = ex.line; col = ex.col
+ m = add_e(ctx, Expr{kind=EK_IDENT file=fi line=ln =col s="std/vec"})
+ tn = pool.join_u(&ctx.sp, "__rf$", et)
+ te = add_te(ctx, TyExpr{kind=TE_NAMED s=tn})
+ ts = ctx.ids.len; ctx.ids.push(te)
+ ctx.save_expr(id)
+ if ex.b == 0:
+  cal = add_e(ctx, Expr{kind=EK_FIELD file=fi line=ln =col a=m s="new"})
+  ctx.exprs[id] = Expr{kind=EK_CALL file=fi line=ln =col a=cal b=ts c=1 end=ex.end}
+ else:
+  cal = add_e(ctx, Expr{kind=EK_FIELD file=fi line=ln =col a=m s="with_cap"})
+  nv = add_e(ctx, Expr{kind=EK_INT file=fi line=ln =col ival=ex.b})
+  cas = ctx.cargs.len; ctx.cargs.push(CallArg{val=nv})
+  init = add_e(ctx, Expr{kind=EK_CALL file=fi line=ln =col a=cal b=ts c=1 d=cas ival=1})
+  nm = pool.join_u(&ctx.sp, "__vec$", id)
+  assign_v, _ = _bind(ctx, nm, init, fi, ln, col)
+  use stmts = vec.with_cap<uint>(ex.b + 2)
+  stmts.push(assign_v)
+  for i..ex.b:
+   el = ctx.ids[ex.a + i]; ee = ctx.exprs[el]
+   recv = add_e(ctx, Expr{kind=EK_IDENT file=ee.file line=ee.line col=ee.col s=nm})
+   pf = add_e(ctx, Expr{kind=EK_FIELD file=ee.file line=ee.line col=ee.col a=recv s="push"})
+   pcs = ctx.cargs.len; ctx.cargs.push(CallArg{val=el})
+   pc = add_e(ctx, Expr{kind=EK_CALL file=ee.file line=ee.line col=ee.col a=pf d=pcs ival=1})
+   stmts.push(add_s(ctx, Stmt{kind=SK_EXPR file=ee.file line=ee.line col=ee.col a=pc}))
+  ret = add_e(ctx, Expr{kind=EK_IDENT file=fi line=ln =col s=nm})
+  stmts.push(add_s(ctx, Stmt{kind=SK_EXPR file=fi line=ln =col a=ret}))
+  bs = ctx.ids.len; for i..stmts.len: ctx.ids.push(stmts[i])
+  ps = ctx.pats.len; ctx.pats.push(Pat{kind=PK_WILD})
+  as_ = ctx.arms.len; ctx.arms.push(MatchArm{p_s=ps p_n=1 b_s=bs b_n=stmts.len line=ln =col})
+  z = add_e(ctx, Expr{kind=EK_INT file=fi line=ln =col ival=0})
+  ctx.exprs[id] = Expr{kind=EK_MATCH file=fi line=ln =col a=z b=as_ c=1 end=ex.end}
+ sm.sync_tables()
+ cexpr.check_expr(fc, id, ein)
 
 // Only a direct function's first argument can move before the call without
 // reordering evaluation of a receiver, function value or previous operand.
@@ -57,12 +134,21 @@ _source(sm *Sema,id,sid uint) uint uses alloc:
  ctx.exprs[view.a].a=read
  init
 
-_desugar(sm *Sema, sid uint) uses alloc:
- ctx = sm.ctx; st = ctx.stmts[sid]
+_desugar(fc *chk.FnCtx, sid uint, via_iter bool) uses alloc mem io:
+ sm = fc.sm; ctx = sm.ctx; st = ctx.stmts[sid]
  fi = st.file; ln = st.line; col = st.col
- source = _source(sm,st.a,sid)
+ source = NO; iter_e = st.a
+ if via_iter:
+  ie = ctx.exprs[st.a]; ty = sm.einfo[st.a].ty; base = st.a
+  if _is_temp_container(ctx, st.a) && ty != NO && drop_plan.has_close(fc, ty):
+   sname = pool.join_u(&ctx.sp, "__source$", sid)
+   source, base = _bind(ctx, sname, st.a, ie.file, ie.line, ie.col)
+  ic = add_e(ctx, Expr{kind=EK_FIELD file=ie.file line=ie.line col=ie.col a=base s="iter"})
+  iter_e = add_e(ctx, Expr{kind=EK_CALL file=ie.file line=ie.line col=ie.col a=ic})
+ else:
+  source = _source(sm, st.a, sid)
  it_nm = pool.join_u(&ctx.sp, "__iter$", sid)
- assign_it,it_recv = _bind(ctx,it_nm,st.a,fi,ln,col)
+ assign_it,it_recv = _bind(ctx,it_nm,iter_e,fi,ln,col)
  cal = add_e(ctx, Expr{kind=EK_FIELD file=fi line=ln =col a=it_recv s="next"})
  next_call = add_e(ctx, Expr{kind=EK_CALL file=fi line=ln =col a=cal})
  use wb = vec.with_cap<uint>(st.d + 2)
@@ -108,7 +194,7 @@ check_for_iter(fc *chk.FnCtx, sid, tail_exp uint) uint uses alloc mem io:
  pr = _probe(fc, it, st.flag, st.file, st.line, st.col)
  if pr.kind == _IT_READY:
   if !fc.in_probe && (!fc.report || ctx.errs == before):
-   _desugar(sm, sid)
+   _desugar(fc, sid, pr.via_iter)
    return chk.check_stmt(fc, sid, tail_exp)
   fc.push_scope()
   if st.flag { v2 = fc.define(st.s2, pr.t0); sm.sinfo[sid].var2_id = v2 }

@@ -41,7 +41,7 @@ impl Checker<'_> {
             }
             Expr::DotIdent(vname) => self.check_dot_ident(ctx, id, vname, exp_in, as_callee, span),
             Expr::Ident(name) => self.check_ident(arena, ctx, id, name, (exp_in, mode), span),
-            Expr::ArrayLit(elems) => self.check_array_lit(arena, ctx, elems, exp_in),
+            Expr::ArrayLit(elems) => self.check_array_lit(arena, ctx, id, elems, exp_in),
             Expr::Unary { op, inner } if *op == UnOp::Neg && matches!(arena.get_expr(*inner).0, Expr::Int(_)) => {
                 let Expr::Int(v) = *arena.get_expr(*inner).0 else { unreachable!() };
                 let t = self.check_literal(ctx, *inner, v, true, exp_in, span);
@@ -352,16 +352,20 @@ impl Checker<'_> {
             Err(()) => return self.types.error,
             Ok(None) => {}
         }
-        if let Some(exp) = exp_in && let Ty::Enum(eid) = *self.types.get(exp)
-            && let Some(idx) = self.types.enums[eid.0 as usize].variant_index(name)
-        {
-            return self.finish_enum_val(ctx, id, eid, idx, as_callee, span);
-        }
         if as_callee && let Some(b) = self.resolve_builtin(name) {
             if ctx.report { self.expr_res.insert(id, ExprRes::Builtin(b)); }
             return self.types.u64_;
         }
-        if ctx.report { self.suggest_name(ctx, span, name, None, as_callee); }
+        if ctx.report {
+            if !as_callee && let Some(exp) = exp_in && let Ty::Enum(eid) = *self.types.get(exp)
+                && self.types.enums[eid.0 as usize].variant_index(name).is_some()
+            {
+                let en = &self.types.enums[eid.0 as usize].name;
+                self.diags.error("E108", span, format!("enum variant '{name}' requires a leading '.' or type prefix: write '.{name}' or '{en}.{name}'"));
+                return self.types.error;
+            }
+            self.suggest_name(ctx, span, name, None, as_callee);
+        }
         self.types.error
     }
 }

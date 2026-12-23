@@ -1,3 +1,4 @@
+import std/collections
 import std/iter
 import std/map
 import std/str
@@ -57,6 +58,32 @@ _sum_generic<I>(it I) uint:
  s=0
  for x in it: s+=x
  s
+
+struct _Bag: items Vec<uint>
+struct _BagIter: src const []uint, pos uint
+_BagIter.next() ?uint:
+ if pos>=src.len: return none
+ i=pos; pos++; src[i]
+_Bag.iter() _BagIter: _BagIter{src=items.as_slice()}
+
+_mk_str_map() map.StrMap uses alloc:
+ m=map.str_new(); m.set("a",10); m.set("b",20); m
+
+_take_vec(xs Vec<uint>) uint uses alloc:
+ s=0; for x in xs: s+=x
+ s
+
+_ret_vec() Vec<uint> uses alloc: [10,20,30]
+_ret_empty_vec() Vec<uint>: []
+
+_fail_buf(boom bool) str.Buf!bad uses alloc:
+ if boom: fail bad
+ str.buf_from("ok")
+
+_mid_fail_vec(boom bool) Vec<str.Buf>!bad uses alloc:
+ [str.buf_from("first"), _fail_buf(boom)?, str.buf_from("third")]
+
+struct _VecBox: xs Vec<uint>, ys Vec<str.Buf>
 
 struct _SortKeyItem: key byte[4], id uint
 _mk_sk(c byte, id uint) _SortKeyItem: _SortKeyItem{key=[c,c,c,c] id=id}
@@ -350,3 +377,51 @@ test "Structural for loops, tuple unpacking, shadowing, filters, owning drops, a
  for i..20 { k=20-i; sk.push(_mk_sk(('a' as uint+k) as byte,k)) }
  sk.sort_by_key(|x| x.key[..] as str)
  for i..20: assert(sk[i].id==i+1)
+
+test "Direct for-in via .iter() and contextual Vec<T> literals":
+ // Direct for-in on StrMap, &StrMap, temporary StrMap, U64Map, Map<K,V>, StrSet, U64Set, Deque, custom struct.
+ sm=map.str_new(); sm.set("x",3); sm.set("y",4)
+ s1=0; for k,v in sm { assert(k=="x"||k=="y"); s1+=v }
+ assert(s1==7)
+ s1p=0; for k,v in &sm { _=k; s1p+=v }
+ assert(s1p==7)
+ s1t=0; for k,v in _mk_str_map() { assert(k=="a"||k=="b"); s1t+=v }
+ assert(s1t==30)
+ um=map.u64_new(); um.set(5,50); um.set(6,60)
+ s2=0; for k,v in um: s2+=k+v
+ assert(s2==121)
+ gm=map.new<str,uint>(); gm.set("p",11); gm.set("q",22)
+ s3=0; for k,v in gm: s3+=k.len+v
+ assert(s3==35)
+ ss=collections.str_set(); _=ss.add("hi"); _=ss.add("there")
+ slen=0; for k in ss: slen+=k.len
+ assert(slen==7)
+ us=collections.u64_set(); _=us.add(7); _=us.add(8); _=us.add(9)
+ usum=0; for k in us: usum+=k
+ assert(usum==24)
+ dq=collections.deque_with_cap<uint>(4)
+ dq.push_back(1); dq.push_back(2); dq.push_front(0); dq.push_back(3)
+ dsum=0; idx=0; for x in dq { assert(x==idx); dsum+=x; idx++ }
+ assert(dsum==6&&idx==4)
+ bag=_Bag{items=[10,20,30]}
+ bsum=0; for x in bag: bsum+=x
+ assert(bsum==60)
+ // Contextual Vec<T> literals: local, empty 0-alloc, param, return, struct field, owning, ? cleanup, nested, optional.
+ xs Vec<uint> = [1,2,3,4]
+ assert(xs.len==4&&xs[0]==1&&xs[3]==4)
+ empty Vec<uint> = []
+ assert(empty.len==0&&empty.cap==0)
+ assert(_take_vec([5,6,7])==18&&_take_vec([])==0)
+ rv=_ret_vec(); re=_ret_empty_vec()
+ assert(rv.len==3&&rv[1]==20&&re.len==0&&re.cap==0)
+ bx=_VecBox{xs=[1,2] ys=[str.buf_from("a"),str.buf_from("b")]}
+ assert(bx.xs.len==2&&bx.ys.len==2&&bx.ys[0].as_str()=="a"&&bx.ys[1].as_str()=="b")
+ r1=_mid_fail_vec(false) !bad: []
+ assert(r1.len==3&&r1[1].as_str()=="ok")
+ r2=_mid_fail_vec(true) !bad: []
+ assert(r2.len==0)
+ nested Vec<Vec<uint>> = [[1,2],[],[3,4,5]]
+ assert(nested.len==3&&nested[0].len==2&&nested[1].len==0&&nested[2][2]==5)
+ opt ?Vec<uint> = [7,8]
+ if ov=opt: assert(ov.len==2&&ov[0]==7&&ov[1]==8)
+ else: assert(false)

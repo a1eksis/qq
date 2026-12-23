@@ -84,6 +84,12 @@ f() uses alloc:
  v[0][0]=9
  _=borrowed[0][0]
 """, must_not_contain_re="E122", selfhost_strict=True),
+    Case("array_views_cast_local", "temporal", "check", "err:E130", """f() byte:
+ ba byte[4] = [10, 20, 30, 40]
+ cb = ba as const []byte
+ ba[0] = 0x7f
+ cb[0]
+""", must_not_contain_re="E122", selfhost_strict=True),
     Case("array_views_alias", "temporal", "check", "err:E132", """use_both(s str[1],p *byte): *p=s[0][0]
 shared() { x byte[3]; a str[2]=[x,x]; _=a }
 conflict() { x byte[3]; use_both([x],&x[0]) }

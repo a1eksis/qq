@@ -317,7 +317,7 @@ c(x E) uint: match x { End(_): 1, _: 0 }
         """import helper as h
 enum E: Empty, Ref(*uint), Pair(uint,uint)
 enum Box<T>: End, Item(T)
-a() E: Ref
+a() E: .Ref
 b() E: .Pair
 c() ?E: E.Ref
 d() Box<uint>: Box<uint>.Item
@@ -326,6 +326,24 @@ e() h.Event: h.Event.Data
         min_count=5, must_contain=("variant 'Ref' expects 1 argument(s)", "variant 'Pair' expects 2 argument(s)",
                                    "variant 'Item' expects 1 argument(s)", "variant 'Data' expects 1 argument(s)"),
         selfhost_strict=True,
+    ),
+    Case(
+        "d4_bare_enum_variant_rejected", "cap", "check", "err:E108",
+        """enum E: Red, Green
+a() E: Red
+b() bool { x E = .Red; x == Green }
+""", min_count=2, must_contain=("requires a leading '.' or type prefix: write '.Red' or 'E.Red'",
+                                "requires a leading '.' or type prefix: write '.Green' or 'E.Green'"),
+        selfhost_strict=True,
+    ),
+    Case(
+        "d4_opt_try_in_test", "cap", "run", "pass",
+        """opt_val(ok bool) ?uint: if ok: 42 else: none
+test "opt? works in test blocks":
+ v = opt_val(true)?
+ assert(v == 42)
+main(): assert(true)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(
         "w105_match_exhaustive", "cap", "check", "pass",
@@ -351,7 +369,7 @@ qualified(x E) bool: match x { h.Red: true, _: false }
 main():
  p Pair=.Two(12,30)
  assert(sum(&p)==42 && value(Option<uint>.Some(7))==7)
- assert(partial(Red)==0 && partial(.Green)==2)
+ assert(partial(.Red)==0 && partial(.Green)==2)
  assert(named(E.Green) && !named(E.Red))
  assert(qualified(E.Green) && !qualified(E.Red))
 """, extra_files=(("helper.qq", "Red=1\n"),),

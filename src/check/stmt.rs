@@ -11,8 +11,16 @@ pub(super) struct IfParts<'b> {
 impl Checker<'_> {
     pub(super) fn check_bodies_report(&mut self, arena: &mut Arena, ctx: &mut FnCtx) {
         for gi in 0..self.globals.len() {
-            self.check_global_init(arena, ctx, gi, true);
-            self.flush_pending_mono(arena);
+            loop {
+                let mark = self.diags.items.len();
+                self.check_global_init(arena, ctx, gi, true);
+                self.flush_pending_mono(arena);
+                if !self.flush_iter_desugars(arena).is_empty() {
+                    self.diags.items.truncate(mark);
+                    continue;
+                }
+                break;
+            }
         }
         self.check_extern_contracts(arena, ctx, true);
         let mut i = 0;

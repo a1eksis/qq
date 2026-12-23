@@ -10,6 +10,15 @@ fn temporary_source(arena: &Arena, iter: ExprId) -> Option<(ExprId, ExprId)> {
     matches!(arena.get_expr(producer).0, Expr::Call { .. }).then_some((*callee, *base))
 }
 
+fn is_temp_container(arena: &Arena, id: ExprId) -> bool {
+    let mut cur = id;
+    while let Expr::Try(e) | Expr::Cast { inner: e, .. } = arena.get_expr(cur).0 { cur = *e; }
+    matches!(arena.get_expr(cur).0,
+        Expr::Call { .. } | Expr::ArrayLit(_) | Expr::StructLit { .. } | Expr::FStr(_)
+        | Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }
+        | Expr::Catch { .. } | Expr::Coalesce { .. })
+}
+
 fn bind_local(arena: &mut Arena, body: &mut Vec<StmtId>, name: String, value: ExprId, span: Span) -> ExprId {
     let target = arena.expr(Expr::Ident(name.clone()), span);
     body.push(arena.stmt(Stmt::Assign { target, op: AssignOp::Set, value }, span));
@@ -17,6 +26,14 @@ fn bind_local(arena: &mut Arena, body: &mut Vec<StmtId>, name: String, value: Ex
 }
 
 impl Checker<'_> {
+    pub(super) fn vec_lit_elem(&self, ty: TyId) -> Option<TyId> {
+        let (sid, is_ptr, et) = self.vec_buf_elem(ty)?;
+        if is_ptr { return None; }
+        let si = &self.types.structs[sid.0 as usize];
+        let is_vec = si.generic_origin.as_ref().is_some_and(|(_, n, _)| n == "Vec");
+        (is_vec && self.mod_names.contains_key("std/vec")).then_some(et)
+    }
+
     pub(super) fn check_for_iter(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, span: Span) {
         let Stmt::ForIter { idx_var, var, iter, filter, invs, body } = arena.get_stmt(sid).0 else { return };
         let (idx_var, iter, filter) = (idx_var.as_deref(), *iter, *filter);
@@ -52,10 +69,10 @@ impl Checker<'_> {
                     ctx.bind(var, self.types.error, BindingKind::Local);
                     self.check_loop_body(arena, ctx, filter, invs, body);
                 }
-                IterProbe::Ready(first_ty, elem_ty) => {
-                    if !ctx.in_probe && (ctx.report || temporary_source(arena, iter).is_none())
-                        && !self.pending_iter_desugar.iter().any(|&(s, _)| s == sid) {
-                        self.pending_iter_desugar.push((sid, ctx.fn_id));
+                IterProbe::Ready(first_ty, elem_ty, via_iter) => {
+                    if !ctx.in_probe && (ctx.report || (!via_iter && temporary_source(arena, iter).is_none()))
+                        && !self.pending_iter_desugar.iter().any(|&(s, _, _)| s == sid) {
+                        self.pending_iter_desugar.push((sid, ctx.fn_id, via_iter));
                     }
                     ctx.push_scope();
                     if let Some(iv) = idx_var { ctx.bind(iv, first_ty.unwrap_or(self.types.error), BindingKind::Local); }
@@ -76,7 +93,7 @@ impl Checker<'_> {
         self.check_loop_body(arena, ctx, filter, invs, body);
     }
 
-    fn probe_structural_iter(&mut self, arena: &Arena, ctx: &FnCtx, it: TyId, want_pair: bool, span: Span) -> Option<IterProbe> {
+    fn probe_next_iter(&mut self, arena: &Arena, ctx: &FnCtx, it: TyId, want_pair: bool, via_iter: bool, span: Span) -> Option<IterProbe> {
         let sid = match *self.types.get(it) {
             Ty::Struct(s) => s,
             Ty::Ptr { is_const: false, inner } => match *self.types.get(inner) {
@@ -95,35 +112,88 @@ impl Checker<'_> {
             return (ret_inf && !ctx.report).then_some(IterProbe::Pending);
         };
         if !want_pair {
-            return Some(IterProbe::Ready(None, elem_ty));
+            return Some(IterProbe::Ready(None, elem_ty, via_iter));
         }
         if let Ty::Struct(tsid) = *self.types.get(elem_ty) {
             let st = &self.types.structs[tsid.0 as usize];
             if st.name.starts_with("__tup$") && st.fields.len() == 2 {
-                return Some(IterProbe::Ready(Some(st.fields[0].ty), st.fields[1].ty));
+                return Some(IterProbe::Ready(Some(st.fields[0].ty), st.fields[1].ty, via_iter));
             }
         }
         Some(IterProbe::PairMismatch(ret))
     }
 
+    fn probe_structural_iter(&mut self, arena: &Arena, ctx: &FnCtx, it: TyId, want_pair: bool, span: Span) -> Option<IterProbe> {
+        if let Some(p) = self.probe_next_iter(arena, ctx, it, want_pair, false, span) { return Some(p); }
+        let (sid, _) = self.types.source_record(it)?;
+        let fid = self.lookup_method(arena, sid, "iter", &[], span, false)?;
+        let f = &self.fns[fid.0 as usize];
+        if !f.params.is_empty() || f.fallible || !f.errs.is_empty() { return None; }
+        let (fmod, fname, ret, ret_inf) = (f.module, f.name.clone(), f.ret, f.ret_inferred);
+        if fmod != ctx.module && self.modules[fmod].hides(&self.modules[ctx.module], &fname) { return None; }
+        self.record_caller(ctx, fid);
+        if ret == self.types.void && ret_inf && !ctx.report { return Some(IterProbe::Pending); }
+        self.probe_next_iter(arena, ctx, ret, want_pair, true, span)
+    }
+
     pub(super) fn flush_iter_desugars(&mut self, arena: &mut Arena) -> Vec<Option<FnId>> {
-        if self.pending_iter_desugar.is_empty() { return Vec::new(); }
-        let items = std::mem::take(&mut self.pending_iter_desugar);
-        let mut touched = Vec::with_capacity(items.len());
-        for (sid, owner) in items {
+        let mut touched = Vec::new();
+        for (eid, et, owner) in std::mem::take(&mut self.pending_vec_lit) {
+            let (e, span) = (arena.get_expr(eid).0.clone(), arena.get_expr(eid).1);
+            let Expr::ArrayLit(elems) = e else { continue };
+            let m = arena.expr(Expr::Ident("std/vec".into()), span);
+            let ta = vec![TypeExpr::Named(format!("__rf${}", et.0))];
+            if elems.is_empty() {
+                let cal = arena.expr(Expr::Field { base: m, name: "new".into() }, span);
+                arena.exprs[eid.0 as usize].0 = Expr::Call { callee: cal, type_args: ta, args: Vec::new() };
+            } else {
+                let cal = arena.expr(Expr::Field { base: m, name: "with_cap".into() }, span);
+                let n = arena.expr(Expr::Int(elems.len() as u64), span);
+                let init = arena.expr(Expr::Call { callee: cal, type_args: ta, args: vec![CallArg { name: None, value: n }] }, span);
+                let mut scope = Vec::with_capacity(elems.len() + 2);
+                let nm = format!("__vec${}", eid.0);
+                let _ = bind_local(arena, &mut scope, nm.clone(), init, span);
+                for el in elems {
+                    let esp = arena.get_expr(el).1;
+                    let recv = arena.expr(Expr::Ident(nm.clone()), esp);
+                    let pf = arena.expr(Expr::Field { base: recv, name: "push".into() }, esp);
+                    let pc = arena.expr(Expr::Call { callee: pf, type_args: Vec::new(), args: vec![CallArg { name: None, value: el }] }, esp);
+                    scope.push(arena.stmt(Stmt::Expr(pc), esp));
+                }
+                let ret = arena.expr(Expr::Ident(nm), span);
+                scope.push(arena.stmt(Stmt::Expr(ret), span));
+                let zero = arena.expr(Expr::Int(0), span);
+                arena.exprs[eid.0 as usize].0 = Expr::MatchExpr {
+                    scrut: zero,
+                    arms: vec![MatchArm { pat: Pattern::Wild, body: scope, span }],
+                };
+            }
+            touched.push(owner);
+        }
+        for (sid, owner, via_iter) in std::mem::take(&mut self.pending_iter_desugar) {
             let (st, span) = (arena.get_stmt(sid).0.clone(), arena.get_stmt(sid).1);
             let Stmt::ForIter { idx_var, var, iter, filter, invs, body } = st else { continue };
-            let mut scope = Vec::with_capacity(2);
-            // A direct function has no receiver or function value to evaluate first.
-            if let Some((field, value)) = temporary_source(arena, iter)
-                && matches!(self.expr_res.get(&iter), Some(ExprRes::Fn(_)))
-                && self.is_ty(value, |ty| matches!(ty, Ty::Struct(s) if self.is_str_buf(*s))) {
-                let sp = arena.get_expr(value).1;
-                let local = bind_local(arena, &mut scope, format!("__source${}", sid.0), value, sp);
-                let Expr::Field { base, .. } = &mut arena.exprs[field.0 as usize].0 else { unreachable!() };
-                *base = local;
-            }
-            let it_recv = bind_local(arena, &mut scope, format!("__iter${}", sid.0), iter, span);
+            let mut scope = Vec::with_capacity(3);
+            let iter_expr = if via_iter {
+                let isp = arena.get_expr(iter).1;
+                let base = if is_temp_container(arena, iter) && self.expr_ty.get(iter.0 as usize).copied().is_some_and(|t| t != NO_TY && self.has_close(t)) {
+                    bind_local(arena, &mut scope, format!("__source${}", sid.0), iter, isp)
+                } else { iter };
+                let ic = arena.expr(Expr::Field { base, name: "iter".into() }, isp);
+                arena.expr(Expr::Call { callee: ic, type_args: Vec::new(), args: Vec::new() }, isp)
+            } else {
+                // A direct function has no receiver or function value to evaluate first.
+                if let Some((field, value)) = temporary_source(arena, iter)
+                    && matches!(self.expr_res.get(&iter), Some(ExprRes::Fn(_)))
+                    && self.is_ty(value, |ty| matches!(ty, Ty::Struct(s) if self.is_str_buf(*s))) {
+                    let sp = arena.get_expr(value).1;
+                    let local = bind_local(arena, &mut scope, format!("__source${}", sid.0), value, sp);
+                    let Expr::Field { base, .. } = &mut arena.exprs[field.0 as usize].0 else { unreachable!() };
+                    *base = local;
+                }
+                iter
+            };
+            let it_recv = bind_local(arena, &mut scope, format!("__iter${}", sid.0), iter_expr, span);
             let callee = arena.expr(Expr::Field { base: it_recv, name: "next".into() }, span);
             let next_call = arena.expr(Expr::Call { callee, type_args: Vec::new(), args: Vec::new() }, span);
             let mut wbody = Vec::with_capacity(body.len() + 2);
@@ -157,8 +227,10 @@ impl Checker<'_> {
             );
             touched.push(owner);
         }
-        self.expr_ty.resize(arena.exprs.len(), NO_TY);
-        self.expr_has_err.resize(arena.exprs.len(), false);
+        if !touched.is_empty() {
+            self.expr_ty.resize(arena.exprs.len(), NO_TY);
+            self.expr_has_err.resize(arena.exprs.len(), false);
+        }
         touched
     }
 }
@@ -166,5 +238,5 @@ impl Checker<'_> {
 enum IterProbe {
     Pending,
     PairMismatch(TyId),
-    Ready(Option<TyId>, TyId),
+    Ready(Option<TyId>, TyId, bool),
 }

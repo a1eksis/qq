@@ -123,7 +123,18 @@ impl Checker<'_> {
         st
     }
 
-    pub(super) fn check_array_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, elems: &[ExprId], exp_in: Option<TyId>) -> TyId {
+    pub(super) fn check_array_lit(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, elems: &[ExprId], exp_in: Option<TyId>) -> TyId {
+        if let Some(vt) = exp_in && let Some(et) = self.vec_lit_elem(vt) {
+            if !elems.is_empty() { ctx.used_effects = ctx.used_effects.union(Effects::ALLOC); }
+            for &el in elems {
+                let t = self.check_expr(arena, ctx, el, Some(et));
+                self.check_compat_expr(arena, ctx, el, t, et, arena.get_expr(el).1);
+            }
+            if !ctx.in_probe && !self.pending_vec_lit.iter().any(|&(e, _, _)| e == id) {
+                self.pending_vec_lit.push((id, et, ctx.fn_id));
+            }
+            return vt;
+        }
         let elem_exp = exp_in.and_then(|t| match *self.types.get(t) {
             Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(inner),
             Ty::Bytes | Ty::Str => Some(self.types.u8_),

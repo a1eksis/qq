@@ -40,6 +40,9 @@ impl Checker<'_> {
             if m.is_std && matches!(m.name.as_str(), "str" | "std_str") {
                 self.mod_names.insert("std/str".into(), mi);
             }
+            if m.is_std && matches!(m.name.as_str(), "vec" | "std_vec") {
+                self.mod_names.insert("std/vec".into(), mi);
+            }
         }
         for (mi, m) in modules.iter_mut().enumerate() {
             for imp in &mut m.imports {

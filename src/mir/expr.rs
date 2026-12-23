@@ -53,7 +53,12 @@ impl Lowerer<'_> {
                 let (ok_bb, none_bb) = (self.new_block(), self.new_block());
                 self.branch(has, ok_bb, none_bb);
                 self.switch_to(none_bb);
-                self.emit_opt_return(None);
+                if self.sig.is_test {
+                    let el = self.const_u64(u64::from(hash_err_tag("none")));
+                    self.emit_return_err(el);
+                } else {
+                    self.emit_opt_return(None);
+                }
                 self.switch_to(ok_bb);
                 let pv = if discard { Val::Void } else { self.read_addr(src, inner_ty) };
                 (pv, None)

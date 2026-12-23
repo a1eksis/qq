@@ -1,5 +1,5 @@
 import ast; import tys; import a64_gen
-import a64_opt16
+import a64_opt16; import a64_asm
 import a64_for
 
 max_branch(op word, live uint) uses alloc mem:
@@ -13,6 +13,14 @@ max_branch(op word, live uint) uses alloc mem:
 test "A64 tbz and cbz at maximum positive displacement keep both targets":
  max_branch(0x3603ffe2,8192)
  max_branch(0xb47fffe2,262144)
+
+test "A64 keeps the intermediate branch if a chain crosses the B range":
+ // Model a distant backward jump using only the two target words.
+ code word[2]=[0xd503201f,0x17ffffff]
+ limit=1<<25
+ assert(a64_asm.peep_thread_tgt(code.ptr,2,limit,1)==0)
+ assert(a64_asm.peep_thread_tgt(code.ptr,2,limit+1,1)==1)
+ assert(a64_asm.fits26((limit-1) as int) && !a64_asm.fits26(limit as int))
 
 test "A64 backedge through a deleted slot marks the self-loop":
  code word[4]=[0xb4000060,0,0x17ffffff,0xd65f03c0]
@@ -39,6 +47,17 @@ test "A64 keeps a live error tag and ignores shifted MOVZ":
  code[0]=0x52800001
  assert(a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,4,0,false,false))
  assert(code[0]==0&&code[1]==0)
+
+test "A64 threads a branch past a known test without erasing a live result":
+ for bit in [0,1]:
+  tag=(0xd2800001 | bit<<5) as word
+  code word[6]=[tag,0x14000002,0xd65f03c0,0x34000041,0xd65f03c0,0xd65f03c0]
+  targets uint[4]
+  _=a64_for.peep_mark(code.ptr,targets.ptr,6)
+  assert(a64_opt16.peep_mov_cbz_thread(code.ptr,targets.ptr,6,0,false,true))
+  assert(code[0]==tag)
+  assert(code[1]==0x14000004-bit && targets[0]>>(5-bit)&1==1)
+  assert(code[3]==0x34000041)
 
 test "A64 keeps wide stack slots aligned and single words packed":
  use ctx=ast.ctx_new()

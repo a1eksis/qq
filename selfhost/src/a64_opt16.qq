@@ -391,15 +391,19 @@ peep_mov_cbz_thread(wp *word, tp *uint, tot, body uint, has_jtab, ret_x1 bool) b
    t = if taken: a64_opt9.br_tgt9(k, test_op) else: (k as int) + 1
    if t < (body as int) || (t as uint) >= tot: continue
    dest = t as uint; while dest < tot && wp[dest] == 0: dest++
-   if dest >= tot || !a64_opt9.gpr_dead9(wp, tp, tot, dest, r, ret_x1): continue
+   if dest >= tot: continue
+   dead = a64_opt9.gpr_dead9(wp, tp, tot, dest, r, ret_x1)
+   // Even a live MOVZ can bypass a forward test. Keep its value for the destination.
+   if !dead && (j == k || dest <= k): continue
    if !taken && k == j:
     wp[j] = 0
     if target: tp[dest >> 6] |= 1 << (dest & 63)
    else:
     off = (dest as int) - (j as int)
-    if off < -33554432 || off >= 33554432: continue
+    if !fits26(off): continue
     wp[j] = encode_b(off)
-    if target: tp[j >> 6] |= 1 << (j & 63)
+    if dead && target: tp[j >> 6] |= 1 << (j & 63)
     tp[dest >> 6] |= 1 << (dest & 63)
-   wp[i] = 0; chg = true
+   if dead: wp[i] = 0
+   chg = true
  chg

@@ -3,6 +3,7 @@
 import a64_asm.*; import a64_linux.*; import ast.*
 struct Cleanup: is_use, is_ptr, is_guard, is_stack bool, s, n, lid, cfid, flag_lid uint
 struct LoopCtx: brk_s, cnt_s, cbase, cont_base uint
+struct Callback: caller, arg, target uint
 struct IterLocals: index, pair uint
 struct SroaLoc: lid, pt, w, n uint, fidx_off, ty_flid uint[12]
 
@@ -15,6 +16,9 @@ struct AGen:
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, need_utf8, is_raw, shared_ep, is_linux bool
  iter_locals Vec<IterLocals>
+ callbacks Vec<uint>
+ loop_calls uint
+ callback ?Callback
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b, fn_inl Vec<byte>
@@ -40,14 +44,15 @@ is_sc(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 1) != 0 else: 
 is_ropt(g *AGen, ty uint) bool: if ty < g.ty_sc.len: (g.ty_sc[ty] & 2) != 0 else: is_reg_opt(g.sm, ty)
 
 _emit_body(sm *tys.Sema, entry uint, release, is_test, is_raw, unchecked, is_linux bool) AGen:
- r = reach.compute(sm, entry, is_test)
+ callbacks = vec.new<uint>()
+ r = reach.compute(sm, entry, is_test, callbacks=if release: &callbacks else: none)
  wcap = sm.ctx.stmts.len * 12; if wcap < 4096: wcap = 4096
  rcap = if sm.ctx.stmts.len > 4096: sm.ctx.stmts.len else: 4096
  nt = sm.tys.len; tsz = vec.with_cap<uint>(nt); tsc = vec.with_cap<byte>(nt)
  for ti..nt { sz = sm.ty_size(ti); sc = is_scalar(sm, ti); tsz.push(sz); tsc.push(((if sc: 1 else: 0) | (if is_reg_opt(sm, ti): 2 else: 0) | (if !sc && sz > 128: 4 else: 0)) as byte) }
  pb = vec.zeros<byte>(256)
  g = AGen{
-  sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new()
+  sm=sm a=asm_with_cap(wcap) ro=str.buf_with_cap(rcap) ro_map=map.str_new() =callbacks
   glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.with_cap<uint>(sm.fns.len + sm.iimpls.len + 1) ca_off=vec.with_cap<uint>(sm.const_arrs.len)
   cur_fn=NO tmp_base=NO tco_pos=NO esp_lim=5 hwc_off=NO =release =unchecked =is_raw =is_linux
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() sp_ptr=vec.new<uint>() sp_len=vec.new<uint>() sc_s=vec.with_cap<uint>(32) sc_e=vec.with_cap<uint>(32) sc_cpts=vec.with_cap<uint>(32) sc_wpts=vec.with_cap<uint>(32) ty_sz=tsz peep_ts=vec.with_cap<uint>(64) peep_mp=vec.with_cap<uint>(256)
@@ -323,7 +328,7 @@ begin_frame(g *AGen) uint uses alloc:
 
 patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 
-_emit_fn(g *AGen, fid uint) uint:
+_emit_fn(g *AGen, fid uint, fallback bool = false) uint:
  f = g.sm.fns[fid]
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
@@ -335,6 +340,31 @@ _emit_fn(g *AGen, fid uint) uint:
  a64_live.plan_fn(g, fid)
  g.tco_pos = NO; g.tco_acc_reg = 0
  tk = if has_dr: 0 else: a64_tco.plan_tco(g, fid)
+ if !fallback && !has_dr && tk == 0 && g.callbacks.len != 0 && !g.has_err && !g.a.overflow:
+  if key = a64_inl.loop_callback(g, fid):
+   g.callback = key
+   a64_live.plan_fn(g, fid)
+   // Only duplicate a small leaf. An explicit target check already takes its address.
+   if (g.leaf_mask & 64) != 0:
+    pos = g.a.words.len; fx = g.a.fixups.len; tr = g.trap_brs.len
+    at = g.a.reserve_pair(); g.a.add_fix(FX_FNADDR, at, key.target, 17, false)
+    g.a.cmp(key.arg, 17); miss = g.a.reserve()
+    _= _emit_planned(g, fid, tk, has_dr)
+    keep = g.a.words.len - pos <= 64 && !g.has_err && !g.a.overflow
+    for i in fx + 1..g.a.fixups.len:
+     ref = g.a.fixups[i]
+     if ref.kind == FX_FNADDR && ref.a == key.target: keep = false
+    if keep: g.a.patch_cc_here(miss, CC_NE)
+    else: _rewind(g, pos, fx, tr, false, false)
+   g.callback = none
+   return _emit_fn(g, fid, true)
+ _emit_planned(g, fid, tk, has_dr)
+
+_rewind(g *AGen, pos, fx, tr uint, overflow, err bool):
+ g.a.words.len = pos; g.a.fixups.len = fx; g.trap_brs.len = tr; g.a.no_retarget = pos; g.a.overflow = overflow; g.has_err = err
+
+_emit_planned(g *AGen, fid, tk uint, has_dr bool) uint:
+ f = g.sm.fns[fid]
  if tk == 2 { g.tco_acc_reg = 19 + g.n_saved; g.n_saved++; g.tco_pos = 0 }
  elif tk == 1: g.tco_pos = 0
  a64_opt3.assign_hoisted(g)
@@ -408,7 +438,8 @@ _emit_fn(g *AGen, fid uint) uint:
    if g.tmax == base_sz && !g.used_fp && (!try_lcsp || a64_opt2.frameless_ok(&g.a, sw, sf)) { ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
    if try_lcsp { try_lcsp = false; try_csp = g.tmax == base_sz && !g.used_fp } else { try_csp = false }
   else { a64_opt4.patch_pos_frame_ex(g, fp_patch, true); ep = a64_opt6.peep_and_compact(&g.a.words, &g.a.fixups, &g.peep_ts, &g.peep_b, &g.peep_mp, &g.trap_brs, sw, ps, sf, st_tr, rx1, iam); g.a.no_retarget = g.a.words.len; return ep }
-  g.a.words.len = sw; g.a.fixups.len = sf; g.trap_brs.len = st_tr; g.a.no_retarget = sw; g.a.overflow = sov; g.has_err = serr; g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear()
+  _rewind(g, sw, sf, st_tr, sov, serr)
+  g.tco_pos = sv_tco; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear()
   g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.esp = 0; g.clean.clear(); g.loops.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear()
  0
 

@@ -218,6 +218,28 @@ emit_inl_loc(g *AGen, lid, rhs, vt uint, reg_ok bool) uses alloc mem:
  if reg_ok && g.esp < g.esp_lim { xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p1, vt); g.loc_reg[lid] = xr; g.loc_off[lid] = 0 }
  else { tl = alloc_tmp(g, 8); st_fp_scalar(g, 0, tl, vt); g.loc_reg[lid] = 0; g.loc_off[lid] = tl }
 
+// A parameter is known only in the version guarded for this specific caller.
+pkg loop_target(g *AGen, id uint) uint:
+ if key = g.callback:
+  ci = g.sm.einfo[id]
+  if g.cur_fn == key.caller && ci.rk == RK_LOCAL && ci.r1 == key.arg && g.sm.ctx.exprs[id].kind == EK_IDENT: return key.target
+ NO
+
+pkg scan_callback(g *AGen, id uint, ci ExprInfo, depth uint) ExprInfo:
+ if depth > 0 && ci.r1 < 8: g.loop_calls |= 1 << ci.r1
+ target = loop_target(g, id)
+ if target == NO: ci else: ExprInfo{rk=RK_FN r1=target}
+
+pkg loop_callback(g *AGen, fid uint) ?Callback uses mem:
+ sm = g.sm; f = sm.fns[fid]
+ if g.loop_calls == 0 || f.recv != NO || f.par_n > 8 || f.fallible || fn_has_sret(sm, f.ret, false): return none
+ for i..f.par_n:
+  if (g.loop_calls & (1 << i)) == 0 || (g.sc_spb[i] & 64) != 0 || (g.loc_nopin[i] & 3) != 0: continue
+  target = reach.candidate(&g.callbacks, sm.fparams[f.par_s + i].ty)
+  if target == NO || sm.fns[target].recv != NO || sm.fns[target].body_n != 1: continue
+  if a64_leaf.can_inline_fn(sm, fid, target, false, false): return Callback{fid,i,target}
+ none
+
 /// Inlines a non-recursive 1–6 statement pure leaf call directly into the caller's frame.
 try_inline_call(g *AGen, ex Expr, ei, ci ExprInfo, dst uint) bool uses alloc mem:
  fid = ci.r1; is_m = ci.rk == RK_METHOD; sm = g.sm

@@ -1,0 +1,79 @@
+// Headless checks for the generated OffscreenCanvas WebGL2 worker handoff.
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const {chromium} = require(process.argv[3] || 'playwright');
+const root = path.resolve(process.argv[2]);
+const files = new Set(['index.html', 'blank.html', 'app.wasm', 'qq_web.js']);
+const runtime = fs.readFileSync(path.join(root, 'qq_web.js'), 'utf8');
+if (!runtime.includes("typeof e.getAttribute==='function'") || !runtime.includes('e.height=0'))
+  throw Error('generated glRepaint is not safe for OffscreenCanvas');
+const server = http.createServer((req, res) => {
+  const name = new URL(req.url, 'http://localhost').pathname.slice(1) || 'index.html';
+  if (!files.has(name)) return res.writeHead(404).end();
+  res.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : name.endsWith('.js') ? 'text/javascript' : 'text/html');
+  res.end(name === 'blank.html' ? '<!doctype html><body></body>' : fs.readFileSync(path.join(root, name)));
+});
+
+;(async () => {
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const browser = await chromium.launch({headless:true});
+const page = await browser.newPage({viewport:{width:320,height:200}, deviceScaleFactor:2});
+try {
+  await page.goto(`http://127.0.0.1:${server.address().port}/blank.html`, {waitUntil:'networkidle'});
+  const result = await page.evaluate(async () => {
+    const check = (ok, message) => {if (!ok) throw Error(message)};
+    const equal = (a, b, message) => check(JSON.stringify(a) === JSON.stringify(b), message || `${JSON.stringify(a)} !== ${JSON.stringify(b)}`);
+    const api = await import('./qq_web.js');
+    const canvas = document.createElement('canvas');
+    canvas.width = 200; canvas.height = 100;
+    document.body.append(canvas);
+    canvas.getBoundingClientRect = () => ({left:10, top:20, width:100, height:50});
+    const records = [];
+    const fakeWorker = {postMessage: value => records.push(value)};
+    const stopForward = api.forward_pointer(fakeWorker, canvas);
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {pointerId:0x100000001, isPrimary:true, pointerType:'mouse', clientX:35, clientY:45, pressure:.5, tiltX:7, tiltY:-3, buttons:1}));
+    stopForward();
+    equal(records.length, 1);
+    equal(records[0].qqPointer, {type:'pointerdown', pointerId:1, isPrimary:true, button:0, buttons:1, x:50, y:50, pressure:.5, tiltX:7, tiltY:-3, width:1, height:1, pointerType:'mouse'});
+
+    const channel = new MessageChannel();
+    const received = [];
+    canvas.addEventListener('pointercancel', event => received.push([event.pointerId, event.offsetX, event.offsetY, event.pressure]));
+    const stopReceive = api.receive_pointer(canvas, channel.port2);
+    channel.port1.postMessage({qqPointer:{type:'pointercancel', pointerId:0xffffffff + 2, x:13, y:17, pressure:.25}});
+    await new Promise(resolve => setTimeout(resolve, 20));
+    stopReceive(); channel.port1.close(); channel.port2.close();
+    equal(received, [[1,13,17,.25]]);
+
+    const unsupported = document.createElement('canvas');
+    const savedWorker = window.Worker;
+    Object.defineProperty(window, 'Worker', {configurable:true, value:undefined});
+    const fallback = await api.boot_offscreen('./app.wasm', unsupported, {fallback:() => ({fallback:true})});
+    Object.defineProperty(window, 'Worker', {configurable:true, value:savedWorker});
+    equal(fallback.mode, 'main'); equal(fallback.value.fallback, true);
+    const savedOffscreen = window.OffscreenCanvas;
+    Object.defineProperty(window, 'OffscreenCanvas', {configurable:true, value:undefined});
+    const noCanvas = await api.boot_offscreen('./app.wasm', document.createElement('canvas'), {fallback:() => ({fallback:true})});
+    Object.defineProperty(window, 'OffscreenCanvas', {configurable:true, value:savedOffscreen});
+    equal(noCanvas.mode, 'main'); equal(noCanvas.value.fallback, true);
+
+    const screen = document.createElement('canvas');
+    screen.width = 64; screen.height = 48; document.body.append(screen);
+    const handoff = await api.boot_offscreen('./app.wasm', screen, {timeout:5000});
+    const ready = await handoff.ready;
+    equal(handoff.mode, 'worker'); equal(ready.webgl2, true);
+    const resized = new Promise(resolve => handoff.worker.addEventListener('message', event => {
+      if (event.data?.qqWorkerResized) resolve(event.data.qqWorkerResized);
+    }));
+    handoff.resize(80, 60);
+    equal(await resized, [80,60]);
+    handoff.stop(); handoff.worker.terminate();
+    return {pointer:records[0].qqPointer, worker:ready.webgl2, fallback:fallback.mode};
+  });
+  console.log(JSON.stringify(result));
+} finally {
+  await browser.close();
+  server.close();
+}
+})().catch(error => { console.error(error); process.exitCode = 1; });

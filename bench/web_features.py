@@ -293,7 +293,7 @@ def main() -> None:
         lean = td / "lean"
         subprocess.run([qq, "build", "-t", "web", "-o", lean, ROOT / "examples/web_counter.qq"], cwd=ROOT, env=env, check=True, timeout=60)
         runtime = (lean / "qq_web.js").read_text()
-        for name in ("web_gl_blit_rgba(", "web_gl_blit_rgba_rect:", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const ptrPos=", "const onPointer=", "const onPointerMulti=", "SDF_WGSL"):
+        for name in ("web_gl_blit_rgba(", "web_gl_blit_rgba_rect:", "web_tone(", "webgl_", "webaudio_", "web_copy_text(", "web_download(", "web_pointer_lock(", "const ptrPos=", "const onPointer=", "const onPointerMulti=", "boot_worker", "SDF_WGSL"):
             assert name not in runtime, name
         print("unused optional browser hosts omitted")
         check_pruning(qq, td, env)

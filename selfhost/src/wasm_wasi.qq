@@ -4,7 +4,8 @@ import pool.*
 
 W_WRITE=0; W_READ=1; W_CLOSE=2; W_STAT=3; W_EXIT=4
 W_ARGS_SIZE=5; W_ARGS_GET=6; W_ENV_SIZE=7; W_ENV_GET=8; W_CLOCK=9; W_RANDOM=10
-W_COUNT=11
+W_SYNC=11; W_DATASYNC=12; W_SEEK=13; W_PREAD=14; W_PWRITE=15; W_PATH_STAT=16; W_PATH_OPEN=17
+W_COUNT=18
 ARGS_CACHE=256; ENV_CACHE=288
 
 pkg struct State:
@@ -26,8 +27,14 @@ pkg prepare(g *WGen):
   if !_uses(g,rt): continue
   if rt in RT_PUTS,RT_EPUTS,RT_PRINT_U,RT_PRINT_I,RT_WRITE_FD: _need(g,W_WRITE)
   elif rt==RT_READ_FD: _need(g,W_READ)
+  elif rt==RT_OPEN_FD: _need(g,W_PATH_OPEN)
   elif rt==RT_CLOSE_FD: _need(g,W_CLOSE)
-  elif rt==RT_FILE_SIZE: _need(g,W_STAT)
+  elif rt in RT_FILE_SIZE,RT_FILE_STAT: _need(g,W_STAT)
+  elif rt==RT_PATH_STAT: _need(g,W_PATH_STAT)
+  elif rt==RT_FILE_SYNC { _need(g,W_SYNC); _need(g,W_DATASYNC) }
+  elif rt==RT_SEEK_FD: _need(g,W_SEEK)
+  elif rt==RT_PREAD_FD: _need(g,W_PREAD)
+  elif rt==RT_PWRITE_FD: _need(g,W_PWRITE)
   elif rt in RT_ARGS_LEN,RT_ARG_PTR,RT_ARG_LEN:
    _need(g,W_ARGS_SIZE); _need(g,W_ARGS_GET); g.need_alloc=true
   elif rt==RT_GETENV:
@@ -58,6 +65,13 @@ _import_name(id uint) str:
   W_ENV_SIZE: "environ_sizes_get"
   W_ENV_GET: "environ_get"
   W_CLOCK: "clock_time_get"
+  W_SYNC: "fd_sync"
+  W_DATASYNC: "fd_datasync"
+  W_SEEK: "fd_seek"
+  W_PREAD: "fd_pread"
+  W_PWRITE: "fd_pwrite"
+  W_PATH_STAT: "path_filestat_get"
+  W_PATH_OPEN: "path_open"
   _: "random_get"
 
 _signature(st *SigTab, params str, result bool) uint:
@@ -70,7 +84,15 @@ _signature(st *SigTab, params str, result bool) uint:
 pkg imports(g *WGen, st *SigTab, names *Vec<str>, tids *Vec<uint>):
  for id..W_COUNT:
   if (g.wasi.used&(1<<id))==0: continue
-  params=if id in W_WRITE,W_READ: "iiii" elif id==W_CLOCK: "ili" elif id in W_CLOSE,W_EXIT: "i" else: "ii"
+  params=match id:
+   W_WRITE,W_READ: "iiii"
+   W_CLOCK: "ili"
+   W_CLOSE,W_EXIT,W_SYNC,W_DATASYNC: "i"
+   W_SEEK: "ilii"
+   W_PREAD,W_PWRITE: "iiili"
+   W_PATH_STAT: "iiiii"
+   W_PATH_OPEN: "iiiiillii"
+   _: "ii"
   g.wasi.ids[id]=tids.len
   names.push(_import_name(id)); tids.push(_signature(st,params,id!=W_EXIT))
 

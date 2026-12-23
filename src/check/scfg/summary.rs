@@ -155,7 +155,7 @@ pub(crate) fn call_summary(c: &Checked, sum: &Summary, eid: u32) -> FnSummary {
             Some(ExprRes::Builtin(Builtin::Store | Builtin::MemZero | Builtin::MemCopy)) => FnSummary { mut_p: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Load | Builtin::Cast(_))) => FnSummary { ret_b: 2, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc | RuntimeFn::SysRandom | RuntimeFn::Sha256Block))) => FnSummary { mut_p: 2, ..FnSummary::default() },
-            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd))) => FnSummary { mut_p: 4, ..FnSummary::default() },
+            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => FnSummary { mut_p: 4, ..FnSummary::default() },
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => FnSummary { mut_p: 8, ..FnSummary::default() },
             Some(ExprRes::EnumVal(..) | ExprRes::EnumConstruct(..)) => FnSummary { ret_b: u64::MAX, ..FnSummary::default() },
             Some(ExprRes::ExternFn(..)) => FnSummary::default(),

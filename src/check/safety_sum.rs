@@ -359,7 +359,7 @@ impl Checker<'_> {
                     fl.mut_p |= all; if !fl.in_arena_trust { fl.ar_m |= all; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else { all }, 0)
                 }
                 Some(ExprRes::Builtin(b)) => {
-                    let mi = match b { Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(R::SysRandom | R::Sha256Block | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas) => Some(0), Builtin::Rt(R::ReadFd) => Some(1), Builtin::Rt(R::PollFds) => Some(2), _ => None };
+                    let mi = match b { Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(R::SysRandom | R::Sha256Block | R::AtomicStore | R::AtomicAdd | R::AtomicSub | R::AtomicXchg | R::AtomicCas) => Some(0), Builtin::Rt(R::ReadFd | R::PreadFd | R::Stat) => Some(1), Builtin::Rt(R::PollFds) => Some(2), _ => None };
                     for (ai, a) in args.iter().enumerate() {
                         let m = self.expr_flow(arena, a.value, fl);
                         if mi == Some(ai) {

@@ -67,17 +67,24 @@ _dos_name(a *Asm):
  a.add_i(RCX, 1); a.cmp(RCX, RDX); a.jcc_pos(CC_B, lp)
  a.patch_here(j_norm)
 
-emit_realpath(a *Asm, imps *Vec<str>, path_pos, alloc_pos, free_pos uint) uint uses alloc:
- p = prolog(a, 3, RBX, RSI, RDI, 56)
+/// Open files and directories for metadata only. Follow reparse points and share read, write and delete.
+pkg emit_open_meta(a *Asm, imps *Vec<str>, path_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 2, RBX, RSI, 0, 56)
  a.call_pos(path_pos); a.test_(RAX, RAX); j_bad = a.jcc_rel32(CC_E)
- // Open files or directories, following reparse points. Share read, write and delete.
  a.mov_rr(RSI, RAX); a.mov_rr(RCX, RAX)
  a.xor32(RDX, RDX); a.mov_ri64(R8, 7); a.xor32(R9, R9)
  a.mov_ri64(RAX, 3); a.store(RSP, 32, RAX, 8)
  a.mov_ri64(RAX, 0x02000000); a.store(RSP, 40, RAX, 8)
  a.store(RSP, 48, RDX, 8)
  k32(a, imps, "CreateFileA"); a.mov_rr(RBX, RAX)
- a.mov_rr(RCX, RSI); a.call_pos(free_pos)
+ a.mov_rr(RCX, RSI); a.call_pos(free_pos); a.mov_rr(RAX, RBX); j_done = a.jmp_rel32()
+ a.patch_here(j_bad); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_done); epilog(a, 2, RBX, RSI, 0)
+ p
+
+emit_realpath(a *Asm, imps *Vec<str>, meta_pos, alloc_pos, free_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, RSI, RDI, 32)
+ a.call_pos(meta_pos); a.mov_rr(RBX, RAX)
  a.cmp_i(RBX, -1); j_open = a.jcc_rel32(CC_E)
  // Pass a real output buffer even on the first call. Normal paths need one lookup.
  a.mov_ri64(RDI, 512)
@@ -97,8 +104,78 @@ emit_realpath(a *Asm, imps *Vec<str>, path_pos, alloc_pos, free_pos uint) uint u
  a.test_(RDI, RDI); j_path = a.jcc_rel32(CC_E)
  _dos_name(a); j_ok = a.jmp_rel32()
  a.patch_here(j_close); a.patch_here(j_path); a.mov_rr(RCX, RSI); a.call_pos(free_pos)
- a.patch_here(j_open); a.patch_here(j_bad); _none(a)
+ a.patch_here(j_open); _none(a)
  a.patch_here(j_ok); epilog(a, 3, RBX, RSI, RDI)
+ p
+
+/// BY_HANDLE_FILE_INFORMATION starts after the 32 bytes of call shadow space.
+pkg emit_stat(a *Asm, imps *Vec<str>, meta_pos uint) uint uses alloc:
+ p = prolog(a, 3, RBX, RSI, RDI, 88)
+ a.mov_rr(RSI, RDX); a.mov_rr(RDI, R8)
+ a.test_(RDI, RDI); j_fd = a.jcc_rel32(CC_E)
+ a.load(RDX, RCX, 8, 8); a.load(RCX, RCX, 0, 8); a.call_pos(meta_pos)
+ a.cmp_i(RAX, -1); j_bad = a.jcc_rel32(CC_E)
+ a.mov_rr(RCX, RAX)
+ a.patch_here(j_fd); a.mov_rr(RBX, RCX)
+ a.lea(RDX, RSP, 32); k32(a, imps, "GetFileInformationByHandle")
+ a.test_(RDI, RDI); j_keep = a.jcc_rel32(CC_E)
+ a.mov_rr32(RDI, RAX); a.mov_rr(RCX, RBX); k32(a, imps, "CloseHandle")
+ a.and_(RAX, RDI)
+ a.patch_here(j_keep); a.test32_i(RAX, 0xffffffff); j_fail = a.jcc_rel32(CC_E)
+ // The size is stored as high DWORD followed by low DWORD.
+ a.load(RAX, RSP, 64, 8); a.ror_i(RAX, 32); a.store(RSI, 0, RAX, 8)
+ // Divide before subtracting the epoch so negative Unix timestamps round down.
+ a.load(RAX, RSP, 52, 8); a.xor32(RDX, RDX)
+ a.mov_ri64(RCX, 10_000_000); a.div(RCX)
+ a.mov_ri64(RCX, 11_644_473_600); a.sub(RAX, RCX); a.store(RSI, 8, RAX, 8)
+ a.load(RCX, RSP, 32, 4)
+ a.mov_ri64(RDX, 0o100444); a.mov_ri64(R8, 0o040555)
+ a.test32_i(RCX, 0x10); a.cmovcc(CC_NE, RDX, R8)
+ a.test32_i(RCX, 1); j_ro = a.jcc_rel32(CC_NE); a.or_i(RDX, 0o222)
+ a.patch_here(j_ro); a.store(RSI, 16, RDX, 8); a.xor32(RAX, RAX)
+ j_ok = a.jmp_rel32()
+ a.patch_here(j_bad); a.patch_here(j_fail); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_ok); epilog(a, 3, RBX, RSI, RDI)
+ p
+
+pkg emit_seek(a *Asm, imps *Vec<str>) uint uses alloc:
+ p = prolog(a, 0, 0, 0, 0, 40)
+ a.cmp_i(R8, 2); j_bad = a.jcc_rel32(CC_A)
+ // FILE_BEGIN treats its offset as unsigned.
+ a.test_(R8, R8); j_relative = a.jcc_rel32(CC_NE)
+ a.test_(RDX, RDX); j_neg = a.jcc_rel32(CC_S)
+ a.patch_here(j_relative); a.mov_rr(R9, R8); a.lea(R8, RSP, 32)
+ k32(a, imps, "SetFilePointerEx")
+ a.test32_i(RAX, 0xffffffff); j_fail = a.jcc_rel32(CC_E)
+ a.load(RAX, RSP, 32, 8); j_ok = a.jmp_rel32()
+ a.patch_here(j_bad); a.patch_here(j_neg); a.patch_here(j_fail); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_ok); epilog(a, 0, 0, 0, 0)
+ p
+
+/// A synchronous handle advances its cursor even with OVERLAPPED. Reopen for an independent cursor.
+pkg emit_positional(a *Asm, imps *Vec<str>, write bool) uint uses alloc:
+ p = prolog(a, 3, RBX, RSI, RDI, 80)
+ a.test_(R9, R9); j_bad = a.jcc_rel32(CC_S)
+ a.mov_rr(RSI, RDX); a.mov_rr(RDI, R8); a.store(RSP, 64, R9, 8)
+ a.mov_ri64(RDX, if write: 0x40000000 else: 0x80000000)
+ a.mov_ri64(R8, 7); a.xor32(R9, R9); k32(a, imps, "ReOpenFile")
+ a.cmp_i(RAX, -1); j_open = a.jcc_rel32(CC_E)
+ a.mov_rr(RBX, RAX); a.mov_rr(RCX, RAX); a.mov_rr(RDX, RSI)
+ a.mov_ri64(R8, 0x7fffffff); a.cmp(RDI, R8); a.cmovcc(CC_B, R8, RDI)
+ a.lea(R9, RSP, 40); a.lea(RAX, RSP, 48); a.store(RSP, 32, RAX, 8)
+ a.xor32(RAX, RAX)
+ for off in [40, 48, 56, 72]: a.store(RSP, off as int, RAX, 8)
+ k32(a, imps, if write: "WriteFile" else: "ReadFile")
+ a.test32_i(RAX, 0xffffffff); j_io = a.jcc_rel32(CC_E)
+ a.load(RDI, RSP, 40, 4); j_close = a.jmp_rel32()
+ a.patch_here(j_io); a.mov_ri64(RDI, U64_MAX)
+ if !write:
+  k32(a, imps, "GetLastError"); a.mov_rr32(RAX, RAX)
+  a.xor32(RDX, RDX); a.cmp_i(RAX, 38); a.cmovcc(CC_E, RDI, RDX)
+ a.patch_here(j_close); a.mov_rr(RCX, RBX); k32(a, imps, "CloseHandle")
+ a.mov_rr(RAX, RDI); j_ok = a.jmp_rel32()
+ a.patch_here(j_bad); a.mov_ri64(RAX, U64_MAX)
+ a.patch_here(j_open); a.patch_here(j_ok); epilog(a, 3, RBX, RSI, RDI)
  p
 
 // WIN32_FIND_DATAA occupies 320 bytes after shadow space. cFileName starts at byte 44.

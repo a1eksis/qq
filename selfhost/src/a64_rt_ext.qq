@@ -49,8 +49,47 @@ _init_sockaddr(a *Asm, port_r uint):
  a.movz(2, 2, 0); a.str_uoff(2, 31, 1, 1)  // sin_family = AF_INET
  a.rev16(2, port_r); a.str_uoff(2, 31, 2, 2) // sin_port = htons(port)
 
+// Darwin has no fdatasync. Both flush modes use fsync.
+pkg emit_fd(a *Asm, imps *Vec<str>, sym str) uint uses alloc:
+ p = a.pos()
+ a.stp_pre(FP, LR, SP, -48); a.stp_off(0, 1, SP, 16); a.stp_off(2, 3, SP, 32)
+ retry = a.pos()
+ call_imp(a, imps, sym)
+ if sym == "_fsync": a.sxtw(0, 0)
+ ok = a.reserve()
+ cmp_eintr(a, imps)
+ a.ldp_off(0, 1, SP, 16); a.ldp_off(2, 3, SP, 32)
+ a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
+ a.movn(0, 0, 0)
+ a.patch_tbz_here(ok, 0, 63)
+ a.ldp_post(FP, LR, SP, 48); a.ret()
+ p
+
+_emit_stat(a *Asm, imps *Vec<str>, cstr_pos uint) uint:
+ p = _save3(a, 192, 144); a.mov_reg(19, 1)
+ fd = a.reserve()
+ a.ldp_off(0, 1, 0, 0); a.bl_pos(cstr_pos); a.mov_reg(20, 0)
+ a.mov_sp(1, SP); call_imp(a, imps, "_stat"); a.sxtw(21, 0)
+ a.mov_reg(0, 20); call_imp(a, imps, "_free"); a.mov_reg(0, 21); checked = a.reserve()
+ a.patch_cbz_here(fd, 2); a.mov_sp(1, SP); call_imp(a, imps, "_fstat"); a.sxtw(0, 0)
+ a.patch_b_here(checked); err = a.reserve()
+ a.ldr_uoff(1, SP, 8, 96); bad = a.reserve()
+ a.ldr_uoff(2, SP, 8, 48); a.stp_off(1, 2, 19, 0)
+ a.ldr_uoff(1, SP, 2, 4); a.str_uoff(1, 19, 8, 16); done = a.reserve()
+ a.patch_cbnz_here(err, 0); a.patch_tbnz_here(bad, 1, 63); a.movn(0, 0, 0)
+ a.patch_b_here(done); _rest3(a, 192, 144)
+ p
+
 /// Emits used v0.3 sync/thread/net thunks and direct import forwards into `rpos`/`rimp`.
 emit_ext(a *Asm, used, cstr_pos, trap_pos uint, imps *Vec<str>, rpos *Vec<uint>, rimp *Vec<uint>) uses alloc mem:
+ if _has(used, RT_FILE_SYNC): rpos[RT_FILE_SYNC] = emit_fd(a, imps, "_fsync")
+ if _has(used, RT_SEEK):
+  rpos[RT_SEEK] = a.pos()
+  a.cmp_imm(2, 2); a.b_cc(CC_LS, 3); a.movn(0, 0, 0); a.ret()
+  a.stp_pre(FP, LR, SP, -16); call_imp(a, imps, "_lseek"); a.ldp_post(FP, LR, SP, 16); a.ret()
+ if _has(used, RT_PREAD): rpos[RT_PREAD] = emit_fd(a, imps, "_pread")
+ if _has(used, RT_PWRITE): rpos[RT_PWRITE] = emit_fd(a, imps, "_pwrite")
+ if _has(used, RT_STAT): rpos[RT_STAT] = _emit_stat(a, imps, cstr_pos)
  if _has(used, RT_TH_SPAWN): rpos[RT_TH_SPAWN] = _emit_thread_spawn(a, imps, trap_pos)
  if _has(used, RT_TH_JOIN):
   p = _save1(a, 16, 0)

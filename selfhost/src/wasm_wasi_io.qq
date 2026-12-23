@@ -16,8 +16,9 @@ _iovec(b *Buf):
  i32c(b,8);i32c(b,0);mem_op(b,I32_ST,2,0)
 
 _call_io(b *Buf,g *WGen,imp uint):
- lget(b,0);i32c(b,0);i32c(b,1);i32c(b,8)
- call(b,g.wasi.ids[imp])
+ lget(b,0);i32c(b,0);i32c(b,1)
+ if imp==wasm_wasi.W_PREAD||imp==wasm_wasi.W_PWRITE: lget(b,3)
+ i32c(b,8);call(b,g.wasi.ids[imp])
 
 /// Emit the write-all helper. Failed or stalled output traps.
 pkg emit_write_all(g *WGen,sec *Buf):
@@ -62,16 +63,60 @@ _puts(g *WGen,b *Buf,fd uint):
 
 _io(g *WGen,b *Buf,rt uint):
  b.push_byte(1);b.push_byte(1);b.push_byte(I32)
+ positional=rt==RT_PREAD_FD||rt==RT_PWRITE_FD
+ n=if positional: 4 else: 3
+ if positional:
+  lget(b,3);i64c(b,0);op(b,I64_LT_S)
+  op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
  // Match the Node runner. A zero-byte read must not wait on a Preview1 stream.
  if rt==RT_READ_FD:
   lget(b,2);op(b,I32_EQZ);op(b,IF);op(b,VOID);i32c(b,0);op(b,RET);op(b,END)
  // Results are sign-extended by the qq ABI, so expose at most INT32_MAX.
  lget(b,2);i32c(b,0x7fff_ffff);lget(b,2);i32c(b,0x7fff_ffff)
  op(b,I32_LT_U);op(b,SELECT);lset(b,2)
- _iovec(b);_call_io(b,g,if rt==RT_WRITE_FD: wasm_wasi.W_WRITE else: wasm_wasi.W_READ)
+ imp=match rt:
+  RT_WRITE_FD: wasm_wasi.W_WRITE
+  RT_PREAD_FD: wasm_wasi.W_PREAD
+  RT_PWRITE_FD: wasm_wasi.W_PWRITE
+  _: wasm_wasi.W_READ
+ _iovec(b);_call_io(b,g,imp)
  op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
- _load(b,8);ltee(b,3);lget(b,2);op(b,I32_GT_U)
- op(b,IF);op(b,I32);i32c(b,-1);op(b,ELSE);lget(b,3);op(b,END)
+ _load(b,8);ltee(b,n);lget(b,2);op(b,I32_GT_U)
+ op(b,IF);op(b,I32);i32c(b,-1);op(b,ELSE);lget(b,n);op(b,END)
+
+_sync(g *WGen,b *Buf):
+ b.push_byte(0);i32c(b,-1);i32c(b,0)
+ lget(b,1);op(b,IF);op(b,I32)
+ lget(b,0);call(b,g.wasi.ids[wasm_wasi.W_DATASYNC]);op(b,ELSE)
+ lget(b,0);call(b,g.wasi.ids[wasm_wasi.W_SYNC]);op(b,END);op(b,SELECT)
+
+_seek(g *WGen,b *Buf):
+ b.push_byte(0)
+ lget(b,2);i32c(b,2);op(b,I32_GT_U)
+ op(b,IF);op(b,VOID);i64c(b,0-1);op(b,RET);op(b,END)
+ lget(b,0);lget(b,1);lget(b,2);i32c(b,16);call(b,g.wasi.ids[wasm_wasi.W_SEEK])
+ op(b,IF);op(b,I64);i64c(b,0-1);op(b,ELSE)
+ i32c(b,16);mem_op(b,I64_LD,3,0);op(b,END)
+
+_stat(g *WGen,b *Buf,path bool):
+ b.push_byte(1);b.push_byte(1);b.push_byte(I32)
+ out=if path: 2 else: 1
+ if path:
+  // Resolve relative to the first preopened directory and follow the final symlink.
+  i32c(b,3);i32c(b,1);lget(b,0);lget(b,1);i32c(b,16)
+  call(b,g.wasi.ids[wasm_wasi.W_PATH_STAT])
+ else:
+  lget(b,0);i32c(b,16);call(b,g.wasi.ids[wasm_wasi.W_STAT])
+ op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
+ lget(b,out);i32c(b,48);mem_op(b,I64_LD,3,0);mem_op(b,I64_ST,3,0)
+ lget(b,out);i32c(b,64);mem_op(b,I64_LD,3,0);i64c(b,1000000000);op(b,I64_DIV_U);mem_op(b,I64_ST,3,8)
+ // Preview1 exposes a file type and no permission bits.
+ modes=[0,0o60000,0o20000,0o40000,0o100000,0o140000,0o140000,0o120000]
+ i32c(b,32);mem_op(b,I32_LD8_U,0,0);lset(b,out+1)
+ lget(b,out);i64c(b,0)
+ for i in 1..modes.len:
+  i64c(b,modes[i]);lget(b,out+1);i32c_u(b,i);op(b,I32_NE);op(b,SELECT)
+ mem_op(b,I64_ST,3,16);i32c(b,0)
 
 _size(g *WGen,b *Buf):
  b.push_byte(1);b.push_byte(1);b.push_byte(I64)
@@ -82,12 +127,33 @@ _size(g *WGen,b *Buf):
  i32c(b,48);mem_op(b,I64_LD,3,0);ltee(b,1);i64c(b,0);op(b,I64_LT_S)
  op(b,IF);op(b,I64);i64c(b,0-1);op(b,ELSE);lget(b,1);op(b,END)
 
+/// Open one path relative to the first preopened directory.
+_open(g *WGen,b *Buf):
+ b.push_byte(2);b.push_byte(1);b.push_byte(I32);b.push_byte(1);b.push_byte(I64)
+ lget(b,2);i32c(b,5);op(b,I32_GT_U)
+ op(b,IF);op(b,VOID);i32c(b,-1);op(b,RET);op(b,END)
+ // OFLAGS_CREAT=1, EXCL=4, TRUNC=8. Preview1 leaves create permissions to the host.
+ // Request FD_FILESTAT_GET, FD_SEEK, FD_SYNC and FD_DATASYNC, plus READ or WRITE as needed.
+ for flag,oflags in [0,9,1,1,5,0]:
+  rights=if flag==0: 0x200017 elif flag==2||flag==5: 0x200057 else: 0x200055
+  lget(b,2);i32c_u(b,flag);op(b,I32_EQ);op(b,IF);op(b,VOID)
+  i32c_u(b,oflags);lset(b,4);i64c(b,rights);lset(b,5);op(b,END)
+ // path_open(dirfd, follow, path, len, oflags, rights, inheriting, fdflags, out_fd).
+ i32c(b,3);i32c(b,1);lget(b,0);lget(b,1);lget(b,4);lget(b,5);i64c(b,0)
+ i32c(b,1);i32c(b,0);lget(b,2);i32c(b,3);op(b,I32_EQ);op(b,SELECT)
+ i32c(b,16);call(b,g.wasi.ids[wasm_wasi.W_PATH_OPEN])
+ op(b,IF);op(b,I32);i32c(b,0-1);op(b,ELSE);i32c(b,16);mem_op(b,I32_LD,2,0);op(b,END)
+
 /// Emit one adapter with the existing qq runtime signature.
 pkg emit(g *WGen,sec *Buf,rt uint):
  b=str.buf_with_cap(192)
  if rt==RT_PUTS||rt==RT_EPUTS: _puts(g,&b,if rt==RT_PUTS: 1 else: 2)
  elif rt==RT_PRINT_U||rt==RT_PRINT_I: _print(g,&b,rt==RT_PRINT_I)
- elif rt==RT_WRITE_FD||rt==RT_READ_FD: _io(g,&b,rt)
+ elif rt in RT_WRITE_FD,RT_READ_FD,RT_PREAD_FD,RT_PWRITE_FD: _io(g,&b,rt)
+ elif rt==RT_FILE_SYNC: _sync(g,&b)
+ elif rt==RT_SEEK_FD: _seek(g,&b)
+ elif rt==RT_OPEN_FD: _open(g,&b)
+ elif rt==RT_FILE_STAT||rt==RT_PATH_STAT: _stat(g,&b,rt==RT_PATH_STAT)
  elif rt==RT_FILE_SIZE: _size(g,&b)
  else:
   b.push_byte(0);i32c(&b,0);i32c(&b,-1);lget(&b,0)

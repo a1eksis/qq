@@ -247,6 +247,14 @@ impl Lowerer<'_> {
                 self.push_rt_str(args, 0, &mut rt_args)?;
                 for i in 1..rf.arity() - 1 { rt_args.push(self.arg_scalar(args, i)?); }
             }
+            RuntimeFn::Stat => {
+                // The checked path argument may still be an owner implicitly borrowed as str.
+                let path = !self.c.types.is_int(self.c.ty_of(args[0].value));
+                rt_args.push(self.const_u64(u64::from(path)));
+                if path { self.push_rt_str(args, 0, &mut rt_args)?; }
+                else { rt_args.push(self.arg_scalar(args, 0)?); rt_args.push(self.const_u64(0)); }
+                rt_args.push(self.arg_scalar(args, 1)?);
+            }
             RuntimeFn::Rename => {
                 self.push_rt_str(args, 0, &mut rt_args)?;
                 self.push_rt_str(args, 1, &mut rt_args)?;

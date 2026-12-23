@@ -300,6 +300,26 @@ _ev_str_pair(g *WGen, ex Expr, i uint):
  ae = g.sm.ctx.cargs[ex.d + i].val; if g.sm.is_str_like(g.sm.einfo[ae].ty) { wasm_expr.push_str_pair(g, ae); return }
  _ev(g, ex, i, T_STR); wasm_enc.op(&g.b, I32_WRAP); ltee(&g.b, g.ti0); mem_op(&g.b, I32_LD, 0, 0); lget(&g.b, g.ti0); mem_op(&g.b, I32_LD, 0, 8)
 _emit_u32_len(g *WGen, eid uint) { c = const_u64(g.sm, eid); if c.ok && c.v <= 0xffffffff { i32c_u(&g.b, c.v); return }; wasm_expr.emit_coerce(g, eid, T_U64, NO); call(&g.b, g.chk_u32_fn) }
+
+// A wide invalid descriptor or origin must never wrap into a valid one.
+_fd_arg(g *WGen, ex Expr, i, ty, max uint):
+ _ev(g, ex, i, ty); ltee(&g.b, g.t0); i64c(&g.b, 0 - 1)
+ lget(&g.b, g.t0); i64c(&g.b, max); wasm_enc.op(&g.b, I64_LE_U)
+ wasm_enc.op(&g.b, SELECT); emit_wrap(g)
+
+_emit_fs(g *WGen, ex Expr, bid uint):
+ if bid == BI_PATH_STAT: _ev_str_pair(g, ex, 0)
+ else: _fd_arg(g, ex, 0, T_U64, 0xffff_ffff)
+ if bid == BI_FILE_SYNC { _ev(g, ex, 1, T_BOOL); emit_wrap(g) }
+ elif bid == BI_SEEK_FD:
+  _ev(g, ex, 1, T_I64); _fd_arg(g, ex, 2, T_I64, 2)
+ else:
+  wasm_expr.emit_ptr_i32(g, g.sm.ctx.cargs[ex.d + 1].val)
+  if bid == BI_PREAD_FD || bid == BI_PWRITE_FD:
+   _ev(g, ex, 2, T_U64); emit_wrap(g); _ev(g, ex, 3, T_U64)
+ call_rt(g, RT_FILE_SYNC + bid - BI_FILE_SYNC)
+ if bid != BI_SEEK_FD: wasm_enc.op(&g.b, I64_SEXT32)
+
 pkg emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint) uses alloc mem:
  if bid == BI_CAST { wasm_expr.emit_coerce(g, g.sm.ctx.cargs[ex.d].val, cty, dst); return }
  if bid == BI_LOAD:
@@ -326,6 +346,7 @@ pkg emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint) uses alloc mem:
  if bid == BI_PRINT_F { wasm_expr.emit_fval(g, g.sm.ctx.cargs[ex.d].val, true); call_rt(g, RT_PRINT_F); return }
  if bid == BI_CLOSE_FD { _ev(g, ex, 0, T_U64); wasm_enc.op(&g.b, I32_WRAP); call_rt(g, RT_CLOSE_FD); wasm_enc.op(&g.b, I64_SEXT32); return }
  if bid == BI_FILE_SIZE { _ev(g, ex, 0, T_U64); wasm_enc.op(&g.b, I32_WRAP); call_rt(g, RT_FILE_SIZE); return }
+ if bid >= BI_FILE_SYNC && bid <= BI_PATH_STAT { _emit_fs(g, ex, bid); return }
  if bid == BI_ARGS_LEN || bid == BI_GETPID { call_rt(g, if bid == BI_ARGS_LEN: RT_ARGS_LEN else: RT_GET_PID); wasm_enc.op(&g.b, I64_ZEXT32); return }
  if bid == BI_CLOCK_NS { call_rt(g, RT_CLOCK_NS); return }
  if bid == BI_UNIX_MS { call_rt(g, RT_UNIX_MS); return }
@@ -345,7 +366,7 @@ pkg emit_bi(g *WGen, ex Expr, rty, bid, cty, dst uint) uses alloc mem:
  if bid == BI_PUTS || bid == BI_EPUTS { _ev_str_pair(g, ex, 0); call_rt(g, if bid == BI_PUTS: RT_PUTS else: RT_EPUTS); return }
  if (bid >= BI_FILE_EXISTS && bid <= BI_CHMOD_EXEC) || bid == BI_PATH_KIND || bid == BI_REMOVE_DIR { _ev_str_pair(g, ex, 0); call_rt(g, if bid >= BI_PATH_KIND: bid - 13 else: bid - 10); wasm_enc.op(&g.b, if bid == BI_FILE_EXISTS: I64_ZEXT32 else: I64_SEXT32); return }
  if bid == BI_RENAME { _ev_str_pair(g, ex, 0); _ev_str_pair(g, ex, 1); call_rt(g, RT_RENAME); wasm_enc.op(&g.b, I64_SEXT32); return }
- if bid == BI_OPEN_FD { _ev_str_pair(g, ex, 0); _ev(g, ex, 1, T_U64); ltee(&g.b, g.t0); i64c(&g.b, 0 - 1); lget(&g.b, g.t0); i64c(&g.b, 5); wasm_enc.op(&g.b, I64_LE_U); wasm_enc.op(&g.b, SELECT); wasm_enc.op(&g.b, I32_WRAP); _ev(g, ex, 2, T_U64); wasm_enc.op(&g.b, I32_WRAP); call_rt(g, RT_OPEN_FD); wasm_enc.op(&g.b, I64_SEXT32); return }
+ if bid == BI_OPEN_FD { _ev_str_pair(g, ex, 0); _fd_arg(g, ex, 1, T_U64, 5); _ev(g, ex, 2, T_U64); emit_wrap(g); call_rt(g, RT_OPEN_FD); wasm_enc.op(&g.b, I64_SEXT32); return }
  if bid == BI_WRITE_FD || bid == BI_READ_FD || bid == BI_RUN_PROC { _ev(g, ex, 0, NO); wasm_enc.op(&g.b, I32_WRAP); _ev(g, ex, 1, NO); wasm_enc.op(&g.b, I32_WRAP); _ev(g, ex, 2, T_U64); wasm_enc.op(&g.b, I32_WRAP); call_rt(g, if bid == BI_RUN_PROC: RT_RUN_PROC else: bid - 10); wasm_enc.op(&g.b, I64_SEXT32); return }
  if bid == BI_CPU_COUNT { i64c(&g.b, 1); return }
  if bid >= BI_CRC32_U8 && bid <= BI_CRC32_U64 { t1 = if bid == BI_CRC32_U8: T_U8 elif bid == BI_CRC32_U32: T_U32 else: T_U64; _ev(g, ex, 0, T_U32); _ev(g, ex, 1, t1); i32c(&g.b, (if bid == BI_CRC32_U8: 8 elif bid == BI_CRC32_U32: 32 else: 64) as int); call(&g.b, g.crc32_fn); return }

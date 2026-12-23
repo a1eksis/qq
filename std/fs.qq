@@ -1,4 +1,4 @@
-/// Portable file-system helpers, streaming `File`, atomic writes, and directory walking.
+/// Streaming and positional file I/O, metadata, atomic writes and directory walking.
 
 import std/fs_ops
 import std/io
@@ -10,9 +10,15 @@ PK_OTHER = 0 as int
 PK_FILE = 1 as int
 PK_DIR = 2 as int
 PK_LINK = 3 as int
+SEEK_SET = 0 as int
+SEEK_CUR = 1 as int
+SEEK_END = 2 as int
 
 /// Owned streaming file handle. Scope exit closes it unless ownership moves.
-struct File: fd int, open bool
+struct File: fd int, open, _can_pread, _can_pwrite bool
+/// `size` counts bytes. `mtime` is whole Unix seconds. `mode` contains POSIX file type and permission bits.
+/// Windows approximates permissions from file attributes. WASI supplies type bits only.
+struct Stat: size uint, mtime int, mode uint
 
 struct _DirEnt: off, len uint, kind byte
 /// Directory listing owning its raw buffer and entry spans.
@@ -65,7 +71,8 @@ _open_mode(path str,flags,mode uint) File!open uses io:
  fs_ops.ok_path(path) else open
  fd=open_fd(path,flags,mode)
  fd>=0 else open
- File{=fd open=true}
+ // Reopening a Windows handle can grant more access. Never issue positional writes on append handles.
+ File{=fd open=true _can_pread=(flags in 0,2,5) _can_pwrite=(flags in 1,2,4,5)}
 /// Opens an existing file for reading.
 open(path str) File!open uses io: _open_mode(path,0,0)?
 /// Opens an existing file for reading and writing without truncating it.
@@ -74,7 +81,7 @@ open_rw(path str) File!open uses io: _open_mode(path,5,0)?
 create(path str) File!open uses io: _open_mode(path,1,0o644)?
 /// Opens a file for appending, creating it if absent (mode `0644`).
 open_append(path str) File!open uses io: _open_mode(path,3,0o644)?
-/// Atomically creates a new file (`O_WRONLY|O_CREAT|O_EXCL`, mode `0600`), failing if it exists.
+/// Atomically creates a new file for writing. Fails if it exists. Requests mode `0600` on POSIX.
 create_excl(path str) File!open uses io: _open_mode(path,4,0o600)?
 /// Reads up to `buf.len` bytes into `buf` (`0` indicates EOF).
 File.read_into(buf bytes) uint!read uses io:
@@ -110,6 +117,46 @@ File.size() uint!io uses io:
  sz=file_size(fd as uint)
  sz>=0 else io
  sz as uint
+/// Flushes file contents and metadata to stable storage.
+File.sync()!io uses io: open&&fd>=0&&file_sync(fd as uint,false)==0 else io
+/// Flushes data with `fdatasync` where available. Other hosts flush metadata too.
+File.sync_data()!io uses io: open&&fd>=0&&file_sync(fd as uint,true)==0 else io
+/// Moves by `offset` bytes from `SEEK_SET` (start), `SEEK_CUR` (cursor) or `SEEK_END` (end). Returns the new byte position.
+/// The Node.js runner accepts positions up to 2^53 - 1.
+File.seek(offset int,whence int) uint!io uses io:
+ open&&fd>=0&&whence>=SEEK_SET&&whence<=SEEK_END else io
+ pos=seek_fd(fd as uint,offset,whence)
+ pos>=0 else io
+ pos as uint
+/// Reads up to `buf.len` bytes at `offset` without moving the cursor. Returns zero at EOF.
+File.pread(buf bytes,offset uint) uint!read uses io:
+ open&&fd>=0&&_can_pread else read
+ offset<=0x7fffffffffffffff else read
+ if buf.len==0: return 0
+ n=trust { pread_fd(fd as uint,buf.ptr,buf.len,offset) }
+ n>=0&&(n as uint)<=buf.len else read
+ n as uint
+/// Writes up to `data.len` bytes at `offset` without moving the cursor. Returns the count.
+/// Append-only handles reject positional writes. The Node.js runner accepts offsets up to 2^53 - 1.
+File.pwrite(data str,offset uint) uint!write uses io:
+ open&&fd>=0&&_can_pwrite else write
+ offset<=0x7fffffffffffffff else write
+ if data.len==0: return 0
+ n=trust { pwrite_fd(fd as uint,data.ptr,data.len,offset) }
+ n>0&&(n as uint)<=data.len else write
+ n as uint
+/// Reads the size, modification time and mode of this open file.
+File.stat() Stat!io uses io:
+ open&&fd>=0 else io
+ words uint[3]
+ file_stat(fd as uint,&words)==0 else io
+ Stat{words[0] words[1] as int words[2]}
+/// Follows symlinks and reads metadata without reading file contents. WASI uses paths relative to preopened directory 3.
+stat(path str) Stat!io uses io:
+ fs_ops.ok_path(path) else io
+ words uint[3]
+ path_stat(path,&words)==0 else io
+ Stat{words[0] words[1] as int words[2]}
 /// Closes the file descriptor if open (safe to call multiple times).
 File.close() uses io:
  if open&&fd>=0 { _=close_fd(fd as uint); fd=-1; open=false }
@@ -121,69 +168,33 @@ is_file(path str) bool uses io: path_kind(path)==PK_FILE
 is_dir(path str) bool uses io: path_kind(path)==PK_DIR
 /// Tests whether the final path component is a symbolic link.
 is_symlink(path str) bool uses io: path_kind(path)==PK_LINK
-/// Returns the byte length of `path`.
+/// Follows symlinks and returns the length of a regular file in bytes.
 size(path str) uint!io uses io:
- f=_open_mode(path,0,0) !open: fail io
- f.size()?
+ s=stat(path)?
+ (s.mode&0o170000)==0o100000 else io
+ s.size
 /// Reads an entire file (or pipe) into an owned `str.Buf`.
 read_all(path str) str.Buf!open|read uses io alloc:
  f=open(path)?
- f._read_buf(whole=true)?
+ fs_ops.read_file_buf(&f,true)?
 /// Compatibility alias for `read_all`.
 read_buf(path str) str.Buf!open|read uses io alloc: read_all(path)?
 /// Reads a file or pipe into a reusable buffer. Replaces the destination's contents and reuses its capacity. On error `out` is empty.
 read_into(path str,out *str.Buf)!open|read uses io alloc:
  out.clear()
  f=open(path)?
- f._read_to(out,whole=true)?
-File._read_to(out *str.Buf,whole bool)!read uses io alloc:
- open&&fd>=0 else read
- // file_size reports the whole file even when a caller has consumed the prefix.
- if whole && out.cap==0:
-  sz=file_size(fd as uint)
-  if sz>0:
-   cap=if (sz as uint)<67_108_864: (sz as uint)+1 else: 67_108_864
-   out.reserve(cap)
- while true:
-  if out.len<out.cap:
-   // File.read checks the returned count before we expose the initialized prefix.
-   trust:
-    n=read_into(out.ptr[out.len..out.cap]) !read { out.clear(); fail read }
-    if n==0: return
-    out.len+=n
-  else:
-   // Probe EOF without growing a full buffer or allocating for an empty file.
-   tmp byte[4096]
-   n=read_into(tmp[..]) !read { out.clear(); fail read }
-   if n==0: return
-   out.push(tmp[..n] as str)
-File._read_buf(whole bool) str.Buf!read uses io alloc:
- b=str.buf_new()
- _read_to(&b,whole)?
- b
+ fs_ops.read_file_to(&f,out,true)?
 /// Reads the remaining bytes into an owned buffer, leaving the file open at EOF.
-File.read_buf() str.Buf!read uses io alloc: _read_buf(whole=false)?
-File._read_limit(max_bytes,hint uint) str.Buf!read|limit uses io alloc:
- open&&fd>=0 else read
- b=if hint>0: str.buf_with_cap(hint) else: str.buf_new()
- tmp byte[4096]
- while true:
-  rem=max_bytes-b.len
-  want=if rem<tmp.len-1: rem+1 else: tmp.len
-  n=self.read_into(tmp[..want])?
-  if n==0: return b
-  if n>rem: fail limit
-  b.push(tmp[..n] as str)
- b
+File.read_buf() str.Buf!read uses io alloc: fs_ops.read_file_buf(self,false)?
 /// Reads remaining bytes into an owned buffer up to `max_bytes`, failing `limit` if more remain.
-File.read_limit(max_bytes uint) str.Buf!read|limit uses io alloc: _read_limit(max_bytes,0)?
+File.read_limit(max_bytes uint) str.Buf!read|limit uses io alloc: fs_ops.read_file_limit(self,max_bytes,0)?
 /// Reads up to `max_bytes` bytes from `path` into an owned buffer, failing `limit` if larger.
 read_limit(path str,max_bytes uint) str.Buf!open|read|limit uses io alloc:
  f=open(path)?
  sz=file_size(f.fd as uint)
  if sz>=0&&(sz as uint)>max_bytes: fail limit
  hint=if sz>0: (if (sz as uint)<67_108_864: sz as uint else: 67_108_864) else: 0
- f._read_limit(max_bytes,hint)?
+ fs_ops.read_file_limit(&f,max_bytes,hint)?
 _listing(_raw str.Buf) DirList uses alloc:
  if _raw.len==0: return DirList{}
  s=_raw.as_str(); _entries=vec.new<_DirEnt>(); i=0

@@ -287,7 +287,6 @@ str_eq_g(vm *Vm, p1, n1, p2, n2 uint, pv1 uint = 0, pv2 uint = 0) bool uses allo
  true
 
 rd_gstr(vm *Vm, sa, prov uint) str uses alloc mem { p = rd_u64(vm, sa, prov); pp = vm.last_prov; n = rd_u64(vm, sa + 8, prov); if vm.flow != FL_NONE: return ""; mem_str(vm, p, n, pp) }
-_get_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
 
 _ret_opt_str(vm *Vm, opt ?str, dst uint, free_host bool) uint:
  d = if dst != NO: dst else: sp_alloc(vm, 24, 8)
@@ -333,7 +332,7 @@ req_os(vm *Vm) bool:
  if !vm.allow_os { trap(vm, TRAP_DENIED); return false }
  true
 
-call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst, p0, p1 uint) uint uses alloc mem io sync net:
+call_builtin_rt(vm *Vm, bid, a0, a1, a2, a3, dst, p0, p1 uint) uint uses alloc mem io sync net:
  if bid == BI_PUTS || bid == BI_EPUTS:
   s = rd_gstr(vm, a0, p0)
   if vm.flow == FL_NONE: _push_out(vm, bid == BI_EPUTS, s, true)
@@ -353,40 +352,12 @@ call_builtin_rt(vm *Vm, bid, a0, a1, a2, dst, p0, p1 uint) uint uses alloc mem i
  if bid == BI_TRAP || bid == BI_COMPTIME_ERR { trap(vm, TRAP_TRAP); return 0 }
  if bid == BI_EXIT { vm.tr_trap_fn = vm.cur_fn; vm.tr_trap_line = vm.cur_line; if vm.trace != 0: diff_trace.vm_exit(vm, a0); vm.flow = FL_EXIT; vm.code = a0; return 0 }
  if bid == BI_ALIGN_UP: return if a1 <= 1: a0 else: (a0 + a1 - 1) & (0 - a1)
- if bid == BI_WRITE_FD:
-  if a0 == 1 || a0 == 2:
-   s = mem_str(vm, a1, a2, p1)
-   if vm.flow == FL_NONE: _push_out(vm, a0 == 2, s, false)
-   return if vm.flow == FL_NONE: a2 else: 0
-  if !req_os(vm): return 0
-  p = mem_r_init(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
-  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_write(vm, a0, p, a2)
-  hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
-  return if a2 == 0: 0 else: (write_fd(hfd, p, a2) as uint)
- if bid == BI_READ_FD:
-  if !req_os(vm): return 0
-  p = mem_w(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
-  got = -1 as uint
-  if a0 >= interp_net.SOCK_FD_BASE: got = interp_net.sock_read(vm, a0, p, a2)
-  else { hfd = if a0 == 0 && !vm.redirect: 0 else: _get_fd(vm, a0); if hfd >= 0: got = if a2 == 0: 0 else: (read_fd(hfd, p, a2) as uint) }
-  if (got as int) > 0 && got <= a2 { interp_mem.mark_init(vm, a1, got, true); if vm.borrows != 0: interp_borrows.shadow_clear(vm, a1, got) }
-  return got
- if bid == BI_OPEN_FD:
-  if !req_os(vm): return 0
-  slot = NO
-  for i..vm.fds.len { if vm.fds[i] < 0 { slot = i; break } }
-  if slot == NO && vm.fds.len >= MAX_FDS { trap(vm, TRAP_LIMIT); return -1 as uint }
-  s = rd_gstr(vm, a0, p0); if vm.flow != FL_NONE: return 0
-  if a1 > 5: return -1 as uint
-  hfd = open_fd(s, a1, a2); if hfd < 0: return -1 as uint
-  if slot != NO { vm.fds[slot] = hfd; return 3 + slot }
-  gfd = 3 + vm.fds.len; vm.fds.push(hfd); return gfd
- if bid == BI_CLOSE_FD:
-  if !req_os(vm): return 0
-  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_close(vm, a0)
-  hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
-  vm.fds[a0 - 3] = -1; return close_fd(hfd) as uint
- if bid == BI_FILE_SIZE { if !req_os(vm) { return 0 }; hfd = _get_fd(vm, a0); return if hfd < 0: (-1 as uint) else: (file_size(hfd) as uint) }
+ if bid == BI_WRITE_FD && (a0 == 1 || a0 == 2):
+  s = mem_str(vm, a1, a2, p1)
+  if vm.flow == FL_NONE: _push_out(vm, a0 == 2, s, false)
+  return if vm.flow == FL_NONE: a2 else: 0
+ if (BI_WRITE_FD <= bid <= BI_FILE_SIZE) || (BI_FILE_SYNC <= bid <= BI_PATH_STAT):
+  return interp_file.call_fd(vm, bid, a0, a1, a2, a3, p0, p1)
  if bid == BI_FILE_EXISTS { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow == FL_NONE && file_exists(s): 1 else: 0 }
  if bid == BI_REMOVE_FILE { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (remove_file(s) as uint) }
  if bid == BI_MKDIR { if !req_os(vm) { return 0 }; s = rd_gstr(vm, a0, p0); return if vm.flow != FL_NONE: 0 else: (mkdir(s) as uint) }

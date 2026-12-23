@@ -34,7 +34,7 @@ emit_linux_runtime(a *Asm, argc_off, used uint, has_trap bool, ro *Buf) RtOut us
  // Each forward branch stays within one fixed-size runtime routine.
  saved_short = a.short_br; a.short_br = true
  rpos = vec.filled<uint>(RT_COUNT, NO)
- need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
+ need_cstr = has_rt(used, RT_STAT) || has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC) || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  run = has_rt(used, RT_RUN_PROC)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
  need_mm = path_buf || has_rt(used, RT_MEMMOVE)
@@ -56,6 +56,13 @@ emit_linux_runtime(a *Asm, argc_off, used uint, has_trap bool, ro *Buf) RtOut us
  if has_rt(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_sys_leaf(a, SYS_CLOSE)
  if has_rt(used, RT_EXIT) { p = a.pos(); emit_exit(a); rpos[RT_EXIT] = p }
  if has_rt(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
+ if has_rt(used, RT_FILE_SYNC):
+  rpos[RT_FILE_SYNC] = a.pos(); full = a.b_fwd(BR_EQ, A1, ZERO)
+  _ = _emit_sys_leaf(a, SYS_FDATASYNC); a.patch_j_here(full); _ = _emit_sys_leaf(a, SYS_FSYNC)
+ if has_rt(used, RT_SEEK): rpos[RT_SEEK] = _emit_sys_leaf(a, SYS_LSEEK)
+ if has_rt(used, RT_PREAD): rpos[RT_PREAD] = _emit_sys_leaf(a, SYS_PREAD64)
+ if has_rt(used, RT_PWRITE): rpos[RT_PWRITE] = _emit_sys_leaf(a, SYS_PWRITE64)
+ if has_rt(used, RT_STAT): rpos[RT_STAT] = _emit_stat(a, cstr_pos, free_pos)
  if has_rt(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
  if has_rt(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
  if has_rt(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
@@ -169,7 +176,8 @@ pkg retry(a *Asm, nr uint) uses alloc:
 
 _emit_sys_leaf(a *Asm, nr uint) uint:
  p = a.pos()
- if nr in SYS_READ,SYS_WRITE: retry(a, nr)
+ if nr == SYS_LSEEK { a.li(T0, 2); a.bcc(BR_GEU, T0, A2, 3); a.li(A0, -1 as uint); a.ret() }
+ if nr in SYS_READ,SYS_WRITE,SYS_PREAD64,SYS_PWRITE64,SYS_FSYNC,SYS_FDATASYNC: retry(a, nr)
  else: syscall(a, nr)
  _norm_err(a); a.ret(); p
 
@@ -345,6 +353,21 @@ _emit_read_dir(a *Asm, realloc_pos, free_pos, mm_pos uint) uint:
  a.patch_j_here(err); a.mv(A0, S2); a.call_pos(free_pos); a.li(S1, 0); a.li(S2, 0)
  a.patch_j_here(eof); a.mv(A0, S3); syscall(a, SYS_CLOSE)
  a.mv(A0, S2); a.mv(A1, S1); _rest_s(a, 64, 3); p
+
+_emit_stat(a *Asm, cstr_pos, free_pos uint) uint:
+ p = a.pos(); _save_s(a, STAT_SZ + 32, 3); a.mv(S1, A1)
+ fd = a.b_fwd(BR_EQ, A2, ZERO)
+ ld_fat_pair(a, A0, A1, A0); a.call_pos(cstr_pos); a.mv(S2, A0)
+ a.mv(A1, A0); a.li(A0, _AT_FDCWD as uint); a.mv(A2, SP); a.li(A3, 0)
+ syscall(a, SYS_NEWFSTATAT); a.mv(S3, A0)
+ a.mv(A0, S2); a.call_pos(free_pos); a.mv(A0, S3); checked = a.j_fwd()
+ a.patch_j_here(fd); a.mv(A1, SP); syscall(a, SYS_FSTAT)
+ a.patch_j_here(checked); err = a.b_fwd(BR_NE, A0, ZERO)
+ a.ld(T0, SP, STAT_SIZE_OFF as int); bad = a.b_fwd(BR_LT, T0, ZERO); a.sd(T0, S1, 0)
+ a.ld(T0, SP, STAT_MTIME_OFF as int); a.sd(T0, S1, 8)
+ lwu(a, T0, SP, STAT_MODE_OFF as int); a.sd(T0, S1, 16); done = a.j_fwd()
+ a.patch_j_here(err); a.patch_j_here(bad); a.li(A0, -1 as uint)
+ a.patch_j_here(done); _rest_s(a, STAT_SZ + 32, 3); p
 
 _emit_file_size(a *Asm) uint:
  p = a.pos(); a.addi(SP, SP, -(STAT_SZ as int)); a.mv(A1, SP); syscall(a, SYS_FSTAT)

@@ -283,12 +283,12 @@ _emit_bi(g *XGen, ex ast.Expr, rty, bid, cty, dst uint):
   g.a.mov_rr(x64_rt_linux.arg_reg(w, 2), RAX); ld64_fp(g, R10, ss)
   g.a.load(x64_rt_linux.arg_reg(w, 0), R10, 0, 8); g.a.load(x64_rt_linux.arg_reg(w, 1), R10, 8, 8)
   call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN elif ex.ival==4: RT_TCP_TIMED else: RT_TCP_CONN); return
- if bid == BI_FD_NB || bid == BI_POLL:
-  use slots = vec.with_cap<uint>(ex.ival)
-  for i..ex.ival:
-   ty = if bid == BI_FD_NB: (if i == 0: T_I64 else: T_BOOL) elif i == 4: T_I64 elif i == 3: T_U64 else: ast.NO
-   slots.push(_ev_slot(g, ex, i, ty))
-  _dispatch_slots(g, &slots, false, 0, FX_RT, if bid == BI_FD_NB: RT_FD_NB else: RT_POLL); return
+ if bid == BI_FD_NB || bid == BI_POLL || (BI_FILE_SYNC <= bid <= BI_PATH_STAT):
+  use slots = vec.with_cap<uint>(5)
+  for i..ex.ival: slots.push(_ev_slot(g, ex, i, bk_util.fd_arg(bid, i)))
+  if bid in BI_FILE_STAT, BI_PATH_STAT: slots.push(_SLOT_IMM | ((bid == BI_PATH_STAT) as uint))
+  rt = if bid == BI_FD_NB: RT_FD_NB elif bid == BI_POLL: RT_POLL else: bk_util.file_rt(bid, RT_FILE_SYNC)
+  _dispatch_slots(g, &slots, false, 0, FX_RT, rt); return
  if bid == BI_ARG || bid == BI_GETENV || bid == BI_REALPATH || bid == BI_READ_DIR:
   d = if dst != 0: dst else: alloc_tmp_ty(g, rty)
   if bid == BI_ARG: _rt1(g, ex, T_U64, RT_ARG)

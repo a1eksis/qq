@@ -51,6 +51,17 @@ impl Checker<'_> {
             Builtin::Rt(R::WriteFd | R::ReadFd) => { let p = self.types.ptr(b == Builtin::Rt(R::WriteFd), u8t); return self.check_fd_call(ctx, name, &[p, u], call); }
             Builtin::Rt(R::OpenFd) => (&[s, u, u], i, Effects::IO),
             Builtin::Rt(R::CloseFd | R::FileSize) => return self.check_fd_call(ctx, name, &[], call),
+            Builtin::Rt(R::FileSync) => (&[u, bl], i, Effects::IO),
+            Builtin::Rt(R::SeekFd) => (&[u, i, i], i, Effects::IO),
+            Builtin::Rt(R::PreadFd | R::PwriteFd) => {
+                let p = self.types.ptr(b == Builtin::Rt(R::PwriteFd), u8t);
+                return self.finish_rt_call(ctx, name, &[u, p, u, u], i, im, call);
+            }
+            Builtin::Rt(R::Stat) => {
+                let words = self.types.array(u, 3);
+                let out = self.types.ptr(false, words);
+                return self.finish_rt_call(ctx, name, &[if name == "path_stat" { s } else { u }, out], i, Effects::IO, call);
+            }
             Builtin::Rt(R::FileExists) => (&[s], bl, Effects::IO),
             Builtin::Rt(R::RemoveFile | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir) => (&[s], i, Effects::IO),
             Builtin::Rt(R::Rename) => (&[s, s], i, Effects::IO),

@@ -29,7 +29,7 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
  argc_off = align_up(glob_sz, 16)
  rpos = vec.filled<uint>(RT_COUNT, NO)
  rimp = vec.new<uint>()
- need_cstr = has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
+ need_cstr = has_rt(used, RT_STAT) || has_rt(used, RT_OPEN_FD) || has_rt(used, RT_FILE_EXISTS) || has_rt(used, RT_REMOVE_FILE) || has_rt(used, RT_MKDIR) || has_rt(used, RT_CHMOD_EXEC)
  need_cstr = need_cstr || has_rt(used, RT_RENAME) || has_rt(used, RT_RMDIR) || has_rt(used, RT_PATH_KIND)
  path_buf = need_cstr || has_rt(used, RT_REALPATH) || has_rt(used, RT_READ_DIR)
  need_realloc = has_rt(used, RT_REALLOC) || has_rt(used, RT_READ_DIR)
@@ -62,6 +62,13 @@ emit_linux_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra
   p = a.pos(); svc(a, SYS_EXIT_GROUP); a.brk(0)
   rpos[RT_EXIT] = p
  if has_rt(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, cstr_pos, free_pos)
+ if has_rt(used, RT_FILE_SYNC):
+  rpos[RT_FILE_SYNC] = a.pos(); full = a.reserve()
+  _ = _emit_sys_leaf(a, SYS_FDATASYNC); a.patch_cbz_here(full, 1); _ = _emit_sys_leaf(a, SYS_FSYNC)
+ if has_rt(used, RT_SEEK): rpos[RT_SEEK] = _emit_sys_leaf(a, SYS_LSEEK)
+ if has_rt(used, RT_PREAD): rpos[RT_PREAD] = _emit_sys_leaf(a, SYS_PREAD64)
+ if has_rt(used, RT_PWRITE): rpos[RT_PWRITE] = _emit_sys_leaf(a, SYS_PWRITE64)
+ if has_rt(used, RT_STAT): rpos[RT_STAT] = a64_linux_fs.emit_stat(a, cstr_pos, free_pos)
  if has_rt(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a)
  if has_rt(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_at_call(a, cstr_pos, free_pos, SYS_FACCESSAT, 0, true)
  if has_rt(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_at_call(a, cstr_pos, free_pos, SYS_UNLINKAT, 0, false)
@@ -129,7 +136,8 @@ pkg retry(a *Asm, nr uint) uses alloc:
 
 _emit_sys_leaf(a *Asm, nr uint) uint:
  p = a.pos()
- if nr in SYS_READ,SYS_WRITE: retry(a, nr)
+ if nr == SYS_LSEEK { a.cmp_imm(2, 2); a.b_cc(CC_LS, 3); a.movn(0, 0, 0); a.ret() }
+ if nr in SYS_READ,SYS_WRITE,SYS_PREAD64,SYS_PWRITE64,SYS_FSYNC,SYS_FDATASYNC: retry(a, nr)
  else: svc(a, nr) // Never retry close.
  norm_err(a); a.ret(); p
 

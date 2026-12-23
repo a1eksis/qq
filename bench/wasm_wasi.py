@@ -80,8 +80,10 @@ def build(qq, root, stem, source, release, exports=()):
 
 
 def execute(wasmtime, wasm, arguments=(), environment=(), input=b"", status=0,
-            stdout=None, stderr=b"", stdin=None):
+            stdout=None, stderr=b"", stdin=None, directory=None):
     command = [wasmtime, "run"]
+    if directory is not None:
+        command.append(f"--dir={directory}::/")
     for value in environment:
         command += ["--env", value]
     command += [str(wasm), *arguments]
@@ -162,6 +164,63 @@ main() uses io:
         execute(wasmtime, size, stdin=source, stdout=b"-1\n")
     execute(wasmtime, size, input=data, stdout=b"-1\n")
 
+    files, _ = build(qq, root, "files", '''
+import std/fs
+main() int uses io:
+ if open_fd("sample.bin", 6, 0) >= 0 || open_fd("sample.bin", 0x1_0000_0000, 0) >= 0: return 27
+ rw = fs.open_rw("sample.bin") !_ { return 1 }
+ rw.sync() !_ { return 2 }
+ rw.sync_data() !_ { return 3 }
+ pos = rw.seek(1, fs.SEEK_SET) !_ { return 4 }
+ if pos != 1: return 5
+ buf byte[3]
+ n = rw.pread(buf[..], 1) !_ { return 6 }
+ if n != 3 || (buf[..] as str) != "bcd": return 7
+ n = rw.pwrite("X", 2) !_ { return 8 }
+ if n != 1: return 9
+ after = rw.seek(0, fs.SEEK_CUR) !_ { return 10 }
+ if after != pos: return 11
+ meta = rw.stat() !_ { return 12 }
+ path_meta = fs.stat("sample.bin") !_ { return 13 }
+ if meta.size != 6 || path_meta.size != 6: return 14
+ if meta.mode != 0o100000 || path_meta.mode != meta.mode: return 28
+ if meta.mtime <= 0 || path_meta.mtime != meta.mtime: return 29
+ rw.close()
+ ro = fs.open("sample.bin") !_ { return 15 }
+ denied = false
+ _ = ro.pwrite("!", 0) !write { denied = true; 0 }
+ if !denied: return 16
+ ro.close()
+ tr = fs.create("truncate.bin") !_ { return 17 }
+ tr.write_all("stale") !_ { return 18 }
+ tr.close()
+ tr = fs.create("truncate.bin") !_ { return 19 }
+ tr_size = tr.size() !_ { return 20 }
+ if tr_size != 0: return 21
+ tr.close()
+ af = fs.open_append("append.bin") !_ { return 22 }
+ af.write_all("a") !_ { return 23 }
+ denied = false
+ _ = af.pwrite("!", 0) !write { denied = true; 0 }
+ if !denied: return 24
+ af.close()
+ ex = fs.create_excl("exclusive.bin") !_ { return 25 }
+ ex.write_all("x") !_ { return 26 }
+ ex.close()
+ if open_fd("exclusive.bin", 4, 0) >= 0: return 30
+ puts("WASI_FILE_OK")
+ 0
+''', release)
+    directory = root / "data"
+    directory.mkdir()
+    (directory / "sample.bin").write_bytes(b"abcdef")
+    (directory / "append.bin").write_bytes(b"old")
+    execute(wasmtime, files, directory=directory, stdout=b"WASI_FILE_OK\n")
+    assert (directory / "sample.bin").read_bytes() == b"abXdef"
+    assert (directory / "truncate.bin").stat().st_size == 0
+    assert (directory / "append.bin").read_bytes() == b"olda"
+    assert (directory / "exclusive.bin").read_bytes() == b"x"
+
     clocks, _ = build(qq, root, "clocks", '''
 main() uses io mem:
  before=clock_ns(); after=clock_ns()
@@ -200,7 +259,7 @@ main() uses io mem:
 
     for stem, source, diagnostic in (
         ("float", "main() uses io: print_f(1.5)\n", "print_f64"),
-        ("open", 'main() uses io: _=open_fd("missing",0,0)\n', "open_fd"),
+        ("exists", 'main() uses io: _=file_exists("missing")\n', "file_exists"),
         ("pid", "main() uses io: _=sys_getpid()\n", "get_pid"),
         ("sleep", "main() uses sync: sleep_ns(1)\n", "wasm32-wasi"),
         ("host", 'extern "host_ping" ping() word uses io\nmain() uses io: trust { _=ping() }\n', "external host functions"),

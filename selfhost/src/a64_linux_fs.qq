@@ -15,6 +15,22 @@ _save(a *Asm) uint:
 _restore(a *Asm):
  a.ldp_off(21, 22, SP, 32); a.ldp_off(19, 20, SP, 16); a.ldp_post(FP, LR, SP, 48); a.ret()
 
+pkg emit_stat(a *Asm, cstr_pos, free_pos uint) uint uses alloc:
+ p = _save(a); a.sub_imm(SP, SP, STAT_SZ); a.mov_reg(19, 1)
+ fd = a.reserve()
+ a.ldp_off(0, 1, 0, 0); a.bl_pos(cstr_pos); a.mov_reg(20, 0)
+ a.mov_reg(1, 0); a.movn(0, AT_FDCWD_INV, 0); a.mov_sp(2, SP); a.mov_reg(3, 31)
+ svc(a, SYS_NEWFSTATAT); a.mov_reg(21, 0)
+ a.mov_reg(0, 20); a.bl_pos(free_pos); a.mov_reg(0, 21); checked = a.reserve()
+ a.patch_cbz_here(fd, 2); a.mov_sp(1, SP); svc(a, SYS_FSTAT)
+ a.patch_b_here(checked); err = a.reserve()
+ a.ldr_uoff(1, SP, 8, STAT_SIZE_OFF); bad = a.reserve()
+ a.ldr_uoff(2, SP, 8, STAT_MTIME_OFF); a.stp_off(1, 2, 19, 0)
+ a.ldr_uoff(1, SP, 4, STAT_MODE_OFF); a.str_uoff(1, 19, 8, 16); done = a.reserve()
+ a.patch_cbnz_here(err, 0); a.patch_tbnz_here(bad, 1, 63); a.movn(0, 0, 0)
+ a.patch_b_here(done); a.add_imm(SP, SP, STAT_SZ); _restore(a)
+ p
+
 pkg emit_rename(a *Asm, cstr_pos, free_pos uint) uint uses alloc:
  p = _save(a)
  a.mov_reg(19, 2); a.mov_reg(20, 3); a.bl_pos(cstr_pos); a.mov_reg(21, 0)

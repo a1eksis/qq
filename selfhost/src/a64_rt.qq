@@ -11,8 +11,8 @@ RT_TH_SPAWN = 33; RT_TH_JOIN = 34; RT_SLEEP_NS = 35; RT_CPU_COUNT = 36
 RT_MU_NEW = 37; RT_MU_FREE = 38; RT_MU_LOCK = 39; RT_MU_UNLOCK = 40
 RT_CV_NEW = 41; RT_CV_FREE = 42; RT_CV_WAIT = 43; RT_CV_SIG = 44; RT_CV_BCAST = 45
 RT_TCP_LISTEN = 46; RT_TCP_PORT = 47; RT_TCP_ACCEPT = 48; RT_TCP_CONN = 49; RT_FD_NB = 50; RT_POLL = 51
-RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56; RT_COUNT = 57
-
+RT_SYS_RANDOM = 52; RT_SHA256_BLOCK = 53; RT_CRC32_SW = 54; RT_TCP_TIMED = 55; RT_UNIX_MS = 56
+RT_FILE_SYNC = 57; RT_SEEK = 58; RT_PREAD = 59; RT_PWRITE = 60; RT_STAT = 61; RT_COUNT = 62
 struct RtOut:
  argc_off, data_sz, fmt_pos, trap_pos, init_hwc_pos uint
  rt_pos Vec<uint>
@@ -66,20 +66,6 @@ cmp_eintr(a *Asm, imps *Vec<str>) uses alloc:
  call_imp(a, imps, "___error")
  a.ldr_uoff(0, 0, 4, 0); a.cmp_imm(0, 4)
 
-_emit_fd(a *Asm, imps *Vec<str>, sym str) uint:
- p = a.pos()
- a.stp_pre(2, LR, SP, -32); a.stp_off(0, 1, SP, 16)
- retry = a.pos()
- call_imp(a, imps, sym)
- ok = a.reserve()
- cmp_eintr(a, imps)
- a.ldp_off(0, 1, SP, 16); a.ldr_uoff(2, SP, 8, 0)
- a.b_cc(CC_EQ, (retry as int) - (a.pos() as int))
- a.movn(0, 0, 0)
- a.patch_tbz_here(ok, 0, 63)
- a.ldp_post(2, LR, SP, 32); a.ret()
- p
-
 emit_unix_ms_result(a *Asm, off int) uses alloc:
  a.cmp32(0, 31); failed = a.reserve()
  a.ldp_off(0, 1, SP, off)
@@ -94,7 +80,7 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  argc_off = align_up(glob_sz, 16)
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
  rimp = vec.filled<uint>(RT_COUNT, ast.NO)
- need_cstr = _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
+ need_cstr = _bit(used, RT_STAT) || _bit(used, RT_OPEN_FD) || _bit(used, RT_FILE_EXISTS) || _bit(used, RT_REMOVE_FILE) || _bit(used, RT_MKDIR) || _bit(used, RT_CHMOD_EXEC) || _bit(used, RT_GETENV) || _bit(used, RT_RUN_PROC) || _bit(used, RT_PATH_KIND) || _bit(used, RT_READ_DIR) || _bit(used, RT_RENAME) || _bit(used, RT_RMDIR) || _bit(used, RT_REALPATH) || _bit(used, RT_TCP_LISTEN) || _bit(used, RT_TCP_CONN) || _bit(used, RT_TCP_TIMED)
  need_trap = has_trap || need_cstr || _bit(used, RT_ALLOC) || _bit(used, RT_REALLOC) || _bit(used, RT_RUN_PROC) || _bit(used, RT_READ_DIR) || _bit(used, RT_TH_SPAWN) || _bit(used, RT_MU_NEW) || _bit(used, RT_CV_NEW) || _bit(used, RT_POLL)
  need_fmt = need_fmt_extra || need_trap || _bit(used, RT_PRINT_U) || _bit(used, RT_PRINT_I)
  fmt_pos = if need_fmt: emit_fmt_u64(a) else: 0
@@ -103,8 +89,8 @@ emit_runtime(a *Asm, glob_sz, used, hwc_off uint, has_trap, need_fmt_extra bool,
  if _bit(used, RT_ALLOC): rpos[RT_ALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_malloc", 0)
  if _bit(used, RT_REALLOC): rpos[RT_REALLOC] = _emit_alloc_thunk(a, imps, trap_pos, "_realloc", 1)
  if _bit(used, RT_FREE): rimp[RT_FREE] = intern_imp(imps, "_free")
- if _bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = _emit_fd(a, imps, "_write")
- if _bit(used, RT_READ_FD): rpos[RT_READ_FD] = _emit_fd(a, imps, "_read")
+ if _bit(used, RT_WRITE_FD): rpos[RT_WRITE_FD] = a64_rt_ext.emit_fd(a, imps, "_write")
+ if _bit(used, RT_READ_FD): rpos[RT_READ_FD] = a64_rt_ext.emit_fd(a, imps, "_read")
  if _bit(used, RT_EXIT): rimp[RT_EXIT] = intern_imp(imps, "_exit")
  if _bit(used, RT_MEMMOVE): rimp[RT_MEMMOVE] = intern_imp(imps, "_memmove")
  if _bit(used, RT_MEMSET): rimp[RT_MEMSET] = intern_imp(imps, "_memset")

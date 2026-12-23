@@ -338,6 +338,8 @@ impl Checker<'_> {
             "alloc" => Builtin::Rt(R::Alloc), "realloc" => Builtin::Rt(R::Realloc), "free" => Builtin::Rt(R::Free),
             "write_fd" => Builtin::Rt(R::WriteFd), "read_fd" => Builtin::Rt(R::ReadFd), "open_fd" => Builtin::Rt(R::OpenFd),
             "close_fd" => Builtin::Rt(R::CloseFd), "file_size" => Builtin::Rt(R::FileSize), "file_exists" => Builtin::Rt(R::FileExists),
+            "file_sync" => Builtin::Rt(R::FileSync), "seek_fd" => Builtin::Rt(R::SeekFd),
+            "pread_fd" => Builtin::Rt(R::PreadFd), "pwrite_fd" => Builtin::Rt(R::PwriteFd), "file_stat" | "path_stat" => Builtin::Rt(R::Stat),
             "remove_file" => Builtin::Rt(R::RemoveFile), "mkdir" => Builtin::Rt(R::Mkdir), "chmod_exec" => Builtin::Rt(R::ChmodExec),
             "sys_path_kind" => Builtin::Rt(R::PathKind), "sys_read_dir" => Builtin::ReadDir, "sys_rename" => Builtin::Rt(R::Rename),
             "sys_rmdir" => Builtin::Rt(R::RemoveDir), "sys_realpath" => Builtin::RealPath, "sys_getpid" => Builtin::Rt(R::GetPid),

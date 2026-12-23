@@ -222,12 +222,13 @@ _emit_bi(g *RGen, ex Expr, rty, bid, cty, dst uint):
    call_rt(g, if bid == BI_TCP_LISTEN: RT_TCP_LISTEN elif ex.ival == 4: RT_TCP_TIMED else: RT_TCP_CONN); return
   if bid == BI_TCP_ACCEPT || bid == BI_TCP_PORT:
    _rt1(g, ex, T_I64, if bid == BI_TCP_ACCEPT: RT_TCP_ACCEPT else: RT_TCP_PORT); return
-  if bid == BI_FD_NB || bid == BI_POLL:
+  if bid == BI_FD_NB || bid == BI_POLL || (BI_FILE_SYNC <= bid <= BI_PATH_STAT):
    slots uint[5]
-   for i..ex.ival:
-    ty = if bid == BI_FD_NB: (if i == 0: T_I64 else: T_BOOL) elif i == 4: T_I64 elif i == 3: T_U64 else: NO
-    slots[i] = _ev_slot(g, ex, i, ty)
-   dispatch_slots(g, slots[..ex.ival], false, 0, FX_RT, if bid == BI_FD_NB: RT_FD_NB else: RT_POLL); return
+   for i..ex.ival: slots[i] = _ev_slot(g, ex, i, bk_util.fd_arg(bid, i))
+   for i..ex.ival: ld_w_fp(g, A0 + i, slots[i])
+   if bid in BI_FILE_STAT, BI_PATH_STAT: g.a.li(A2, (bid == BI_PATH_STAT) as uint)
+   rt = if bid == BI_FD_NB: RT_FD_NB elif bid == BI_POLL: RT_POLL else: bk_util.file_rt(bid, RT_FILE_SYNC)
+   call_rt(g, rt); return
   if bid == BI_MU_NEW || bid == BI_CV_NEW { call_rt(g, if bid == BI_MU_NEW: RT_MU_NEW else: RT_CV_NEW); return }
   if bid in BI_TH_JOIN,BI_MU_FREE,BI_MU_LOCK,BI_MU_UNLOCK,BI_CV_FREE,BI_CV_SIG,BI_CV_BCAST:
    rt = if bid == BI_TH_JOIN: RT_TH_JOIN elif bid == BI_MU_FREE: RT_MU_FREE elif bid == BI_MU_LOCK: RT_MU_LOCK elif bid == BI_MU_UNLOCK: RT_MU_UNLOCK elif bid == BI_CV_FREE: RT_CV_FREE elif bid == BI_CV_SIG: RT_CV_SIG else: RT_CV_BCAST

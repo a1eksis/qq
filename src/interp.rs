@@ -8,6 +8,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
+mod fs_ops;
+
 pub const MEM_BASE: u64 = 0x4000_0000;
 pub const MEM_SIZE: usize = 16 * 1024 * 1024;
 pub const RODATA_OFF: u64 = 0x1000;
@@ -384,6 +386,10 @@ impl<'a> Vm<'a> {
                 Some(ok_i64(if fd >= SOCK_FD_BASE { self.socks.remove(&fd).is_some() } else { self.files.remove(&fd).is_some() }))
             }
             FileSize => { self.require_os()?; Some(self.files.get(&(arg(0) as i64)).and_then(|f| f.metadata().ok()).filter(|m| m.is_file()).map_or(u64::MAX, |m| m.len())) }
+            FileSync | SeekFd | PreadFd | PwriteFd | Stat => {
+                self.require_os()?;
+                self.rt_fs(func, a)
+            }
             FileExists => { self.require_os()?; Some(u64::from(Path::new(&self.read_string(arg(0), arg(1))?).exists())) }
             RemoveFile => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::remove_file(p).is_ok()) }
             Mkdir => {

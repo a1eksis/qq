@@ -134,7 +134,7 @@ impl<'a> Checker<'a> {
             "fs" => (free && matches!(f.name.as_str(),
                 "read_into" | "read_all" | "read_buf" | "read_lines" | "real_path" | "list_dir" | "remove_all"
                 | "write_atomic" | "write_atomic_ex" | "walk_dir"))
-                || (recv_is("File") && matches!(f.name.as_str(), "read" | "write" | "_read_to")),
+                || (recv_is("File") && matches!(f.name.as_str(), "read" | "write" | "pwrite")),
             "net" => recv_is("TcpStream") && matches!(f.name.as_str(), "write" | "write_all" | "write_some" | "write_str"),
             "log" => free && matches!(f.name.as_str(), "debug" | "info" | "warn" | "err"),
             _ => false,

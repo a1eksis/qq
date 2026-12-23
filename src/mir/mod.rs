@@ -119,6 +119,11 @@ pub enum RuntimeFn {
     OpenFd,     // (path_ptr, path_len, flags, mode) -> i64 [0=ro, 1=wo|creat|trunc, 2=rw|creat, 3=wo|creat|append, 4=wo|creat|excl, 5=rw]
     CloseFd,    // (fd) -> i64
     FileSize,   // (fd) -> i64
+    FileSync,   // (fd, data_only) -> i64
+    SeekFd,     // (fd, offset, whence) -> i64
+    PreadFd,    // (fd, dst, len, offset) -> i64
+    PwriteFd,   // (fd, src, len, offset) -> i64
+    Stat,       // (kind, arg0, arg1, out_words) -> i64
     FileExists, // (path_ptr, path_len) -> u64 (0/1)
     RemoveFile, // (path_ptr, path_len) -> i64
     Mkdir,      // (path_ptr, path_len) -> i64
@@ -180,13 +185,13 @@ impl RuntimeFn {
             | Self::ThreadJoin | Self::SleepNs | Self::MutexFree | Self::MutexLock | Self::MutexUnlock
             | Self::CondFree | Self::CondSignal | Self::CondBroadcast | Self::TcpLocalPort | Self::TcpAccept
             | Self::Popcnt | Self::Clz | Self::Ctz | Self::Bswap32 | Self::Bswap64 | Self::AsmU32 => 1,
-            Self::Realloc | Self::FileExists | Self::RemoveFile | Self::Mkdir | Self::ChmodExec
+            Self::FileSync | Self::Realloc | Self::FileExists | Self::RemoveFile | Self::Mkdir | Self::ChmodExec
             | Self::PrintStr | Self::EprintStr | Self::AtomicStore | Self::AtomicAdd | Self::AtomicSub
             | Self::AtomicXchg | Self::ThreadSpawn | Self::CondWait | Self::FdSetNonblock
             | Self::PathKind | Self::RemoveDir | Self::Crc32U8 | Self::Crc32U32 | Self::Crc32U64 | Self::Umulh | Self::SysRandom | Self::Sha256Block => 2,
-            Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
+            Self::SeekFd | Self::WriteFd | Self::ReadFd | Self::RunProc | Self::Getenv | Self::AtomicCas
             | Self::TcpListen | Self::ReadDir | Self::RealPath => 3,
-            Self::OpenFd | Self::Rename => 4,
+            Self::Stat | Self::PreadFd | Self::PwriteFd | Self::OpenFd | Self::Rename => 4,
             Self::TcpConnect | Self::PollFds => 5,
         }
     }

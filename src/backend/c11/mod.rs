@@ -39,7 +39,7 @@ impl Used {
     pub(crate) fn need_cstr(&self) -> bool {
         use RuntimeFn::*;
         self.any(&[
-            OpenFd, FileExists, RemoveFile, Mkdir, ChmodExec, RunProc, Getenv,
+            OpenFd, Stat, FileExists, RemoveFile, Mkdir, ChmodExec, RunProc, Getenv,
             TcpListen, TcpConnect, PathKind, ReadDir, Rename, RemoveDir, RealPath,
         ])
     }
@@ -149,11 +149,13 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
     ]);
     let posix = [
         (u.any(&[OpenFd, FdSetNonblock, TcpConnect]), "#include <fcntl.h>\n"),
-        (u.any(&[WriteFd, ReadFd, CloseFd, FileExists, RemoveFile, RemoveDir, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
-        (u.any(&[Mkdir, ChmodExec, PathKind, FileSize]), "#include <sys/stat.h>\n"),
+        (u.any(&[WriteFd, ReadFd, CloseFd, FileSync, SeekFd, PreadFd, PwriteFd, Stat, FileExists, RemoveFile, RemoveDir, GetPid, CpuCount, TcpListen, TcpConnect]), "#include <unistd.h>\n"),
+        (u.any(&[Mkdir, ChmodExec, PathKind, FileSize, Stat]), "#include <sys/stat.h>\n"),
+        (u.any(&[PreadFd, PwriteFd]), "#include <limits.h>\n"),
+        (u.has(FileSync), "#ifdef _WIN32\n#include <io.h>\n#endif\n"),
         (u.has(ReadDir), "#include <dirent.h>\n"),
         (u.any(&[Rename, RealPath]), ""),
-        (u.any(&[Mkdir, WriteFd, ReadFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
+        (u.any(&[Mkdir, WriteFd, ReadFd, FileSync, PreadFd, PwriteFd, TcpAccept, TcpConnect, PollFds, RunProc, SleepNs]), "#include <errno.h>\n"),
         (u.has(RunProc), "#include <spawn.h>\n#include <sys/wait.h>\nextern char **environ;\n"),
         (u.any(&[ClockNs, UnixMs, SleepNs, TcpConnect, PollFds]), "#include <time.h>\n"),
         (need_pthread, "#include <pthread.h>\n"),

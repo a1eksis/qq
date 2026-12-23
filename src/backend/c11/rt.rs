@@ -42,6 +42,11 @@ pub(crate) fn rt_helper_name(func: RuntimeFn) -> &'static str {
         ReadFd => "qq_read_fd",
         OpenFd => "qq_open_fd",
         FileSize => "qq_file_size",
+        FileSync => "qq_file_sync",
+        SeekFd => "qq_seek_fd",
+        PreadFd => "qq_pread_fd",
+        PwriteFd => "qq_pwrite_fd",
+        Stat => "qq_stat",
         FileExists => "qq_file_exists",
         RemoveFile => "qq_remove_file",
         Mkdir => "qq_mkdir",
@@ -133,6 +138,9 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
         (u.has(ReadFd), "static uint64_t qq_read_fd(uint64_t fd, uint64_t p, uint64_t n) { if (!n) return 0; ssize_t r; do { r = read((int)fd, (void*)(uintptr_t)p, (size_t)n); } while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }\n"),
         (u.has(OpenFd), "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic uint64_t qq_open_fd(uint64_t p, uint64_t n, uint64_t fl, uint64_t m) { int of = fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1; if (of < 0) return UINT64_MAX; char *r = qq_cstr(p, n); int fd = open(r, of, (mode_t)(m ? m : 0644)); free(r); return (uint64_t)(int64_t)fd; }\n"),
         (u.has(FileSize), "static uint64_t qq_file_size(uint64_t fd) { struct stat st; if (fstat((int)fd, &st) != 0 || !S_ISREG(st.st_mode)) return UINT64_MAX; return (uint64_t)(int64_t)st.st_size; }\n"),
+        (u.has(FileSync), "static uint64_t qq_file_sync(uint64_t fd, uint64_t data_only) { int r; do {\n#if defined(_WIN32)\n r = _commit((int)fd);\n#elif defined(__linux__) || defined(__FreeBSD__)\n r = data_only ? fdatasync((int)fd) : fsync((int)fd);\n#else\n (void)data_only; r = fsync((int)fd);\n#endif\n } while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }\n"),
+        (u.has(SeekFd), "static uint64_t qq_seek_fd(uint64_t fd, uint64_t off, uint64_t whence) { if (whence > 2) return UINT64_MAX; off_t r = lseek((int)fd, (off_t)(int64_t)off, (int)whence); return (uint64_t)(int64_t)r; }\n"),
+        (u.has(Stat), "static uint64_t qq_stat(uint64_t kind, uint64_t a0, uint64_t a1, uint64_t out) { struct stat st; int rc; if (kind) { char *p = qq_cstr(a0, a1); rc = stat(p, &st); free(p); } else rc = fstat((int)a0, &st); if (!out || rc != 0 || st.st_size < 0) return UINT64_MAX; uint64_t v[3] = {(uint64_t)st.st_size, (uint64_t)(int64_t)st.st_mtime, (uint64_t)st.st_mode}; memcpy((void*)(uintptr_t)out, v, sizeof(v)); return 0; }\n"),
         (u.has(FileExists), "static uint64_t qq_file_exists(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t ok = access(r, F_OK) == 0 ? 1 : 0; free(r); return ok; }\n"),
         (u.has(RemoveFile), "static uint64_t qq_remove_file(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); uint64_t rc = (uint64_t)(int64_t)unlink(r); free(r); return rc; }\n"),
         (u.has(Mkdir), "static uint64_t qq_mkdir(uint64_t p, uint64_t n) { char *r = qq_cstr(p, n); int64_t rc = 0; if (*r) { for (char *q = r + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(r, 0700); *q = '/'; } } if (mkdir(r, 0700) != 0 && errno != EEXIST) rc = -1; free(r); return (uint64_t)rc; }\n"),
@@ -155,6 +163,11 @@ pub(crate) fn emit_rt_helpers(s: &mut String, u: &Used, report_mode: bool) {
     ];
     for (cond, code) in table {
         if cond { s.push_str(code); }
+    }
+    for (op, name, qual) in [(PreadFd, "pread", ""), (PwriteFd, "pwrite", "const ")] {
+        if !u.has(op) { continue; }
+        use std::fmt::Write;
+        let _ = writeln!(s, "static uint64_t qq_{name}_fd(uint64_t fd, uint64_t p, uint64_t n, uint64_t off) {{ if (off > INT64_MAX || n > (uint64_t)SSIZE_MAX) return UINT64_MAX; if (!n) return 0; ssize_t r; do {{ r = {name}((int)fd, ({qual}void*)(uintptr_t)p, (size_t)n, (off_t)off); }} while (r < 0 && errno == EINTR); return (uint64_t)(int64_t)r; }}");
     }
     emit_sync_net_helpers(s, u);
     emit_isa_helpers(s, u);

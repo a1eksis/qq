@@ -195,7 +195,7 @@ impl Checker<'_> {
         (pi == 0 && matches!(
             b,
             Builtin::Rt(
-                R::PrintStr | R::EprintStr | R::OpenFd | R::FileExists | R::RemoveFile
+                R::PrintStr | R::EprintStr | R::OpenFd | R::Stat | R::FileExists | R::RemoveFile
                     | R::Mkdir | R::ChmodExec | R::PathKind | R::RemoveDir | R::TcpListen | R::TcpConnect
             ) | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath
         )) || (pi < 2 && matches!(b, Builtin::Rt(R::Rename)))

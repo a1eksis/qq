@@ -421,7 +421,7 @@ impl Checker<'_> {
         match res {
             Some(ExprRes::EnumConstruct(..)) => self.call_param_type(callee, res, pi).is_some_and(|t| contains_mut_ptr(&self.types, t, &mut Vec::new())),
             Some(ExprRes::Builtin(Builtin::DropVal(Some(_)) | Builtin::Store | Builtin::MemZero | Builtin::MemCopy | Builtin::Rt(RuntimeFn::Free | RuntimeFn::Realloc | RuntimeFn::SysRandom | RuntimeFn::Sha256Block))) => pi == 0,
-            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd))) => pi == 1,
+            Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::ReadFd | RuntimeFn::PreadFd | RuntimeFn::Stat))) => pi == 1,
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PollFds))) => pi == 2,
             Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }) => false,
             _ => self.call_param_type(callee, res, pi).is_some_and(|t| contains_mut_ptr(&self.types, t, &mut Vec::new())),

@@ -136,7 +136,7 @@ _scan_used(g *CGen, is_test bool):
     if fp[i].fallible: hf = true
     if fp[i].req_n > 0 || fp[i].ens_n > 0: hcon = true
     if hf && ((g.release && g.unchecked) || hcon): break
- nc = has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
+ nc = has(g, BI_PATH_STAT) || has(g, BI_OPEN_FD) || has(g, BI_FILE_EXISTS) || has(g, BI_REMOVE_FILE) || has(g, BI_MKDIR) || has(g, BI_CHMOD_EXEC) || has(g, BI_RUN_PROC) || has(g, BI_GETENV) || has(g, BI_PATH_KIND) || has(g, BI_READ_DIR) || has(g, BI_RENAME) || has(g, BI_REMOVE_DIR) || has(g, BI_REALPATH) || has(g, BI_TCP_LISTEN) || has(g, BI_TCP_CONN)
  nt = nd || ni || ns || hc || (!(g.release && g.unchecked) && hcon) || nc || has(g, BI_ALLOC) || has(g, BI_REALLOC) || has(g, BI_ASSERT) || has(g, BI_TRAP) || has(g, BI_MU_NEW) || has(g, BI_CV_NEW)
  g.need_div = nd; g.need_idx = ni; g.need_slice = ns; g.need_cstr = nc; g.need_trap = nt || g.trace
  g.need_stdio = nt || hf || g.trace || has(g, BI_PUTS) || has(g, BI_EPUTS)
@@ -348,6 +348,20 @@ _emit_runtime(g *CGen):
  if has(g, BI_READ_FD): w(g, "static int64_t qq_read_fd(uint64_t fd,uint8_t *p,uint64_t n){if(!n)return 0;ssize_t r;do{r=read((int)fd,p,(size_t)n);}while(r<0&&errno==EINTR);return(int64_t)r;}\n")
  if has(g, BI_OPEN_FD): w(g, "#ifndef O_EXCL\n#ifdef _WIN32\n#define O_EXCL 0x0400\n#elif defined(__APPLE__)\n#define O_EXCL 0x0800\n#else\n#define O_EXCL 0x0080\n#endif\n#endif\nstatic int64_t qq_open_fd(qqt_str s,uint64_t fl,uint64_t m){int of=fl==0?O_RDONLY:fl==1?(O_WRONLY|O_CREAT|O_TRUNC):fl==2?(O_RDWR|O_CREAT):fl==3?(O_WRONLY|O_CREAT|O_APPEND):fl==4?(O_WRONLY|O_CREAT|O_EXCL):fl==5?O_RDWR:-1;if(of<0)return -1;char *r=qq_cstr(s);int fd=open(r,of,(mode_t)(m?m:0644));free(r);return(int64_t)fd;}\n")
  if has(g, BI_FILE_SIZE): w(g, "static int64_t qq_file_size(uint64_t fd){struct stat st;if(fstat((int)fd,&st)!=0||!S_ISREG(st.st_mode))return -1;return(int64_t)st.st_size;}\n")
+ if has(g, BI_FILE_SYNC):
+  w(g, "static int64_t qq_file_sync(uint64_t fd,bool data){int r;do{\n#if defined(__linux__) || defined(__FreeBSD__)\nr=data?fdatasync((int)fd):fsync((int)fd);\n#elif defined(_WIN32)\nr=_commit((int)fd);\n#else\nr=fsync((int)fd);\n#endif\n}while(r<0&&errno==EINTR);return r;}\n")
+ if has(g, BI_SEEK_FD): w(g, "static int64_t qq_seek_fd(uint64_t fd,int64_t off,int64_t w){if((uint64_t)w>2)return -1;return (int64_t)lseek((int)fd,(off_t)off,(int)w);}\n")
+ for bid in BI_PREAD_FD..BI_PWRITE_FD+1:
+  if !has(g, bid): continue
+  op = if bid == BI_PREAD_FD: "pread" else: "pwrite"
+  w(g, "static int64_t qq_"); w(g, op); w(g, "_fd(uint64_t fd,")
+  if bid == BI_PWRITE_FD: w(g, "const ")
+  w(g, "uint8_t *p,uint64_t n,uint64_t off){if(off>INT64_MAX)return -1;if(!n)return 0;ssize_t r;do{r=")
+  w(g, op); w(g, "((int)fd,p,(size_t)n,(off_t)off);}while(r<0&&errno==EINTR);return (int64_t)r;}\n")
+ if has(g, BI_FILE_STAT) || has(g, BI_PATH_STAT):
+  w(g, "static int64_t qq_stat_out(const struct stat *st,void *out){if(st->st_size<0)return -1;uint64_t v[3]={(uint64_t)st->st_size,(uint64_t)st->st_mtime,(uint64_t)st->st_mode};memcpy(out,v,sizeof(v));return 0;}\n")
+ if has(g, BI_FILE_STAT): w(g, "static int64_t qq_file_stat(uint64_t fd,void *out){struct stat st;return fstat((int)fd,&st)?-1:qq_stat_out(&st,out);}\n")
+ if has(g, BI_PATH_STAT): w(g, "static int64_t qq_path_stat(qqt_str s,void *out){struct stat st;char *p=qq_cstr(s);int r=stat(p,&st);free(p);return r?-1:qq_stat_out(&st,out);}\n")
  if has(g, BI_FILE_EXISTS): w(g, "static bool qq_file_exists(qqt_str s){char *r=qq_cstr(s);bool ok=access(r,F_OK)==0;free(r);return ok;}\n")
  if has(g, BI_REMOVE_FILE): w(g, "static int64_t qq_remove_file(qqt_str s){char *r=qq_cstr(s);int64_t rc=(int64_t)unlink(r);free(r);return rc;}\n")
  if has(g, BI_MKDIR): w(g, "static int64_t qq_mkdir(qqt_str s){char *r=qq_cstr(s);int64_t rc=0;if(*r){for(char *q=r+1;*q;q++)if(*q=='/'){*q=0;mkdir(r,0700);*q='/';}}if(mkdir(r,0700)!=0&&errno!=EEXIST)rc=-1;free(r);return rc;}\n")

@@ -48,9 +48,10 @@ _emit_chkstk(a *Asm) uint:
 
 emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, ws *Vec<str>, ro *Buf) RtOut uses alloc mem:
  rpos = vec.filled<uint>(RT_COUNT, ast.NO)
- if (used & (1 | (U64_MAX << RT_COUNT))) != 0: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
+ if (used & 1) != 0: return rt_err(rpos, "x86_64-windows does not support requested runtime op")
  need_cstr = rt_bit(used, RT_OPEN_FD) || rt_bit(used, RT_FILE_EXISTS) || rt_bit(used, RT_REMOVE_FILE) || rt_bit(used, RT_MKDIR) || rt_bit(used, RT_PATH_KIND) || rt_bit(used, RT_RENAME) || rt_bit(used, RT_REMOVE_DIR)
- need_path = rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_REALPATH) || rt_bit(used, RT_READ_DIR)
+ need_meta = rt_bit(used, RT_STAT) || rt_bit(used, RT_REALPATH)
+ need_path = need_meta || rt_bit(used, RT_TCP_LISTEN) || rt_bit(used, RT_TCP_CONN) || rt_bit(used, RT_CHMOD_EXEC) || rt_bit(used, RT_READ_DIR)
  need_args = rt_bit(used, RT_ARGS_LEN) || rt_bit(used, RT_ARG)
  need_env = rt_bit(used, RT_GETENV)
  need_heap = need_path || need_cstr || need_env || rt_bit(used, RT_RUN_PROC)
@@ -72,8 +73,10 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  realloc_pos = if rt_bit(used, RT_REALLOC) || rt_bit(used, RT_READ_DIR): _emit_realloc(a, imps, alloc_pos, trap_pos) else: 0
  if rt_bit(used, RT_REALLOC): rpos[RT_REALLOC] = realloc_pos
  path_pos = if need_path: x64_win_fs.emit_path(a, alloc_pos, free_pos) else: 0
+ meta_pos = if need_meta: x64_win_fs.emit_open_meta(a, imps, path_pos, free_pos) else: 0
  if rt_bit(used, RT_CHMOD_EXEC): rpos[RT_CHMOD_EXEC] = x64_win_fs.emit_chmod_exec(a, imps, path_pos, free_pos)
- if rt_bit(used, RT_REALPATH): rpos[RT_REALPATH] = x64_win_fs.emit_realpath(a, imps, path_pos, alloc_pos, free_pos)
+ if rt_bit(used, RT_REALPATH): rpos[RT_REALPATH] = x64_win_fs.emit_realpath(a, imps, meta_pos, alloc_pos, free_pos)
+ if rt_bit(used, RT_STAT): rpos[RT_STAT] = x64_win_fs.emit_stat(a, imps, meta_pos)
  if rt_bit(used, RT_READ_DIR): rpos[RT_READ_DIR] = x64_win_fs.emit_read_dir(a, imps, path_pos, alloc_pos, realloc_pos, free_pos)
  if rt_bit(used, RT_CPU_COUNT): rpos[RT_CPU_COUNT] = _emit_cpu_count(a, imps)
  args_off = pool.align_u(glob_sz, 8)
@@ -91,6 +94,10 @@ emit_runtime(a *Asm, glob_sz, used uint, has_trap, need_chkstk bool, imps, bc, w
  if rt_bit(used, RT_CLOSE_FD): rpos[RT_CLOSE_FD] = _emit_close_fd(a, imps, ws)
  if rt_bit(used, RT_OPEN_FD): rpos[RT_OPEN_FD] = _emit_open_fd(a, imps, cstr_pos, free_pos)
  if rt_bit(used, RT_FILE_SIZE): rpos[RT_FILE_SIZE] = _emit_file_size(a, imps)
+ if rt_bit(used, RT_FILE_SYNC): rpos[RT_FILE_SYNC] = _emit_file_sync(a, imps)
+ if rt_bit(used, RT_SEEK): rpos[RT_SEEK] = x64_win_fs.emit_seek(a, imps)
+ if rt_bit(used, RT_PREAD): rpos[RT_PREAD] = x64_win_fs.emit_positional(a, imps, false)
+ if rt_bit(used, RT_PWRITE): rpos[RT_PWRITE] = x64_win_fs.emit_positional(a, imps, true)
  if rt_bit(used, RT_FILE_EXISTS): rpos[RT_FILE_EXISTS] = _emit_path_op(a, imps, cstr_pos, free_pos, 0)
  if rt_bit(used, RT_REMOVE_FILE): rpos[RT_REMOVE_FILE] = _emit_path_op(a, imps, cstr_pos, free_pos, 1)
  if rt_bit(used, RT_MKDIR): rpos[RT_MKDIR] = _emit_path_op(a, imps, cstr_pos, free_pos, 2)
@@ -245,6 +252,13 @@ _emit_open_fd(a *Asm, imps *Vec<str>, cstr_pos, free_pos uint) uint:
  k32(a, imps, "CreateFileA"); a.mov_rr(RBX, RAX)
  a.mov_rr(RCX, RSI); a.call_pos(free_pos); a.mov_rr(RAX, RBX)
  epilog(a, 2, RBX, RSI, 0)
+ p
+
+// Windows flushes data and metadata together for both sync variants.
+_emit_file_sync(a *Asm, imps *Vec<str>) uint:
+ p = prolog(a, 0, 0, 0, 0, 32)
+ k32(a, imps, "FlushFileBuffers"); _bool_status(a, RAX)
+ epilog(a, 0, 0, 0, 0)
  p
 
 _emit_file_size(a *Asm, imps *Vec<str>) uint:

@@ -92,6 +92,22 @@ main() uint uses mem io:
 }
 
 #[test]
+fn filesystem_output_types_and_effects() {
+    for call in ["file_stat(1, out)", "path_stat(\".\", out)"] {
+        for ty in ["*uint", "*uint[2]", "const *uint[3]"] {
+            assert_error(&format!("f(out {ty}) int uses io: {call}\n"), "E116");
+        }
+        let src = format!("main() int uses io:\n a uint[3]\n out = &a\n {call}\n");
+        let (_, _, prog) = compile_src(&src).expect("stat takes a writable three-word buffer with io alone");
+        assert_eq!(interp::run(&prog, prog.main_fn.unwrap()).trapped, Some(0x24));
+    }
+    for op in ["pread_fd", "pwrite_fd"] {
+        assert_error(&format!("f(p *byte) int uses io: {op}(1,p,1,0)\n"), "E105");
+    }
+    assert_error("f(p const *byte) int uses io mem: pread_fd(1,p,1,0)\n", "E116");
+}
+
+#[test]
 fn asm_u32_semantics_and_backends() {
     let src = "\
 const NOP word = 0xd503201f

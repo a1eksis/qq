@@ -24,19 +24,94 @@ main() int uses io alloc:
   if h.len == 0: return 1
  td = fs.temp_dir_new("qq_sys_e2e_") !_ { return 2 }
  defer _ = fs.remove_all(td)
- tf, tp = fs.temp_file_new("qq_sys_tf_") !_ { return 3 }
+ tmp_file, tp = fs.temp_file_new("qq_sys_tf_") !_ { return 3 }
  defer _ = fs.remove(tp)
- tf.write_all("hello-exact-world") !_ { return 4 }
+ tmp_file.write_all("hello-exact-world") !_ { return 4 }
+ denied_read = false
+ probe byte[1]
+ _ = tmp_file.pread(probe[..], 0) !read { denied_read = true; 0 }
+ if !denied_read: return 89
+ tmp_file.close()
+ tf = fs.open_rw(tp) !_ { return 73 }
+ tf.sync() !_ { return 36 }
+ tf.sync_data() !_ { return 37 }
+ start = tf.seek(0, fs.SEEK_SET) !_ { return 38 }
+ if start != 0: return 39
+ mid = tf.seek(2, fs.SEEK_CUR) !_ { return 40 }
+ if mid != 2: return 41
+ end = tf.seek(-1, fs.SEEK_END) !_ { return 42 }
+ if end != 16: return 43
+ seek_bad = false
+ _ = tf.seek(-99, fs.SEEK_SET) !io { seek_bad = true; 0 } !_ { return 44 }
+ cursor = tf.seek(0, fs.SEEK_CUR) !_ { return 74 }
+ if !seek_bad || cursor != 16: return 45
+ whence_bad = false
+ _ = tf.seek(0, 99) !io { whence_bad = true; 0 } !_ { return 46 }
+ cursor = tf.seek(0, fs.SEEK_CUR) !_ { return 75 }
+ if !whence_bad || cursor != 16: return 47
+ pos = tf.seek(0, fs.SEEK_SET) !_ { return 48 }
+ sample byte[4]
+ n = tf.pread(sample[..3], 1) !_ { return 49 }
+ if n != 3 || (sample[..3] as str) != "ell": return 50
+ n = tf.pread(sample[..], 15) !_ { return 51 }
+ if n != 2 || (sample[..2] as str) != "ld": return 52
+ eof_n = tf.pread(sample[..], 17) !_ { return 53 }
+ if eof_n != 0: return 54
+ after_read = tf.seek(0, fs.SEEK_CUR) !_ { return 55 }
+ if after_read != pos: return 56
+ marker = "X"
+ wrote = tf.pwrite(f"{marker}", 1) !_ { return 57 }
+ if wrote != 1: return 58
+ after_write = tf.seek(0, fs.SEEK_CUR) !_ { return 59 }
+ if after_write != pos: return 60
+ empty_write = tf.pwrite("", 0) !_ { return 61 }
+ if empty_write != 0: return 62
+ empty_read = tf.pread(sample[..0], 0) !_ { return 63 }
+ if empty_read != 0: return 64
+ offset_bad = false
+ _ = tf.pread(sample[..], 0x8000000000000000) !read { offset_bad = true; 0 } !_ { return 81 }
+ if !offset_bad: return 82
+ offset_bad = false
+ _ = tf.pwrite("!", 0x8000000000000000) !write { offset_bad = true; 0 }
+ if !offset_bad: return 83
+ meta = tf.stat() !_ { return 65 }
+ path_meta = fs.stat(tp) !_ { return 66 }
+ if meta.size != 17 || path_meta.size != 17: return 67
+ if meta.mtime != path_meta.mtime || meta.mode != path_meta.mode: return 68
+ if meta.mtime <= 0 || (meta.mode & 0o170000) != 0o100000: return 76
+ got = tf.read(sample[..1]) !_ { return 69 }
+ if got != 1 || sample[0] != 'h': return 70
+ from_dir = fs.stat(td) !_ { return 71 }
+ if (from_dir.mode & 0o170000) != 0o040000: return 72
  tf.close()
+ missing_stat = false
+ _ = fs.stat(f"{td}/missing") !io { missing_stat = true; fs.Stat{} } !_ { return 79 }
+ if !missing_stat: return 80
+ if !os.is_windows():
+  link = fs.stat("metadata-link") !_ { return 84 }
+  if link.size != 6 || link.mtime != 1234567890 || (link.mode & 0o777) != 0o640: return 85
+  pipe = fs.stat("metadata-fifo") !_ { return 86 }
+  if (pipe.mode & 0o170000) != 0o010000: return 87
+  rejected = false
+  _ = fs.size("metadata-fifo") !io { rejected = true; 0 }
+  if !rejected: return 88
  rf = fs.open(tp) !_ { return 5 }
+ denied_write = false
+ _ = rf.pwrite("!", 0) !write { denied_write = true; 0 }
+ if !denied_write: return 90
  hdr byte[6]
  rf.read_exact(hdr[..]) !_ { return 6 }
- if (hdr[..] as str) != "hello-": return 7
+ if (hdr[..] as str) != "hXllo-": return 7
  tail = rf.read_limit(11) !_ { return 8 }
  if tail != "exact-world": return 9
  rf.close()
+ af = fs.open_append(tp) !_ { return 91 }
+ denied_append = false
+ _ = af.pwrite("!", 0) !write { denied_append = true; 0 }
+ if !denied_append: return 92
+ af.close()
  whole = fs.read_limit(tp, 17) !_ { return 10 }
- if whole != "hello-exact-world": return 11
+ if whole != "hXllo-exact-world": return 11
  lim_hit = false
  _ = fs.read_limit(tp, 16) !limit { lim_hit = true; str.buf_new() } !_ { return 12 }
  if !lim_hit: return 13
@@ -77,7 +152,6 @@ main() int uses io alloc:
  0
 """
 
-
 def run(cmd, cwd, env, expect=0):
     p = subprocess.run(
         [str(c) for c in cmd],
@@ -106,6 +180,15 @@ def main() -> None:
         tmp = Path(td)
         prog = tmp / "sys_e2e.qq"
         prog.write_text(E2E_PROG)
+        if os.name == "posix":
+            fixture = tmp / "metadata"
+            fixture.write_bytes(b"123456")
+            fixture.chmod(0o640)
+            os.utime(fixture, (1234567890, 1234567890))
+            (tmp / "metadata-link").symlink_to(fixture.name)
+            os.mkfifo(tmp / "metadata-fifo")
+
+        run([qq, "check", "--dead", "--warn-leaks", prog], tmp, env)
 
         # User code must remain zero-trust and zero-uses-mem.
         ap_res = run([qq, "audit", "--no-std", "--summary", "--json", prog], tmp, env)
@@ -125,7 +208,7 @@ def main() -> None:
 
         # 1. Native C11 backend.
         nat_bin = tmp / "sys_native"
-        run([qq, "build", "-t", "native", "-o", nat_bin, prog], tmp, env)
+        run([qq, "build", "--release", "-t", "native", "-o", nat_bin, prog], tmp, env)
         check_run([str(nat_bin)], "native")
 
         # 2. Direct host backend with --verify-output.

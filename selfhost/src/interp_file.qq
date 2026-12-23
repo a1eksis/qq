@@ -1,0 +1,48 @@
+/// Guest file descriptors and checked byte transfers for the interpreter.
+import ast.*; import interp_rt.*; import tys.*
+
+_get_fd(vm *Vm, gfd uint) int { if gfd < 3 || gfd - 3 >= vm.fds.len: return -1; vm.fds[gfd - 3] }
+
+_written(vm *Vm, addr, n uint) uses alloc mem:
+ interp_mem.mark_init(vm, addr, n, true)
+ if vm.borrows != 0: interp_borrows.shadow_clear(vm, addr, n)
+
+pkg call_fd(vm *Vm, bid, a0, a1, a2, a3, p0, p1 uint) uint uses alloc mem io net:
+ if !req_os(vm): return 0
+ if bid == BI_OPEN_FD:
+  slot = NO
+  for i..vm.fds.len { if vm.fds[i] < 0 { slot = i; break } }
+  if slot == NO && vm.fds.len >= MAX_FDS { trap(vm, TRAP_LIMIT); return -1 as uint }
+  s = rd_gstr(vm, a0, p0); if vm.flow != FL_NONE: return 0
+  if a1 > 5: return -1 as uint
+  hfd = open_fd(s, a1, a2); if hfd < 0: return -1 as uint
+  if slot != NO { vm.fds[slot] = hfd; return 3 + slot }
+  gfd = 3 + vm.fds.len; vm.fds.push(hfd); return gfd
+ if bid == BI_CLOSE_FD:
+  if a0 >= interp_net.SOCK_FD_BASE: return interp_net.sock_close(vm, a0)
+  hfd = _get_fd(vm, a0); if hfd < 0: return -1 as uint
+  vm.fds[a0 - 3] = -1; return close_fd(hfd) as uint
+ hfd = if bid == BI_READ_FD && a0 == 0 && !vm.redirect: 0 else: _get_fd(vm, a0)
+ sock = a0 >= interp_net.SOCK_FD_BASE && (bid in BI_READ_FD, BI_WRITE_FD)
+ if hfd < 0 && !sock && bid != BI_PATH_STAT: return -1 as uint
+ if bid == BI_FILE_SIZE: return file_size(hfd) as uint
+ if bid == BI_FILE_SYNC: return file_sync(hfd as uint, a1 != 0) as uint
+ if bid == BI_SEEK_FD: return seek_fd(hfd as uint, a1 as int, a2 as int) as uint
+ if bid in BI_FILE_STAT, BI_PATH_STAT:
+  out uint[3]
+  if bid == BI_PATH_STAT:
+   s = rd_gstr(vm, a0, p0); if vm.flow != FL_NONE: return 0
+   if path_stat(s, &out) != 0: return -1 as uint
+  elif file_stat(hfd as uint, &out) != 0: return -1 as uint
+  dst = mem_w(vm, a1, sizeof(out), p1); if vm.flow != FL_NONE: return 0
+  memcpy(dst, &out, sizeof(out)); _written(vm, a1, sizeof(out))
+  return 0
+ if bid in BI_WRITE_FD, BI_PWRITE_FD:
+  p = mem_r_init(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
+  if sock: return interp_net.sock_write(vm, a0, p, a2)
+  if bid == BI_PWRITE_FD: return pwrite_fd(hfd as uint, p, a2, a3) as uint
+  return if a2 == 0: 0 else: (write_fd(hfd, p, a2) as uint)
+ p = mem_w(vm, a1, a2, p1); if vm.flow != FL_NONE: return 0
+ got = if sock: interp_net.sock_read(vm, a0, p, a2) elif bid == BI_PREAD_FD: pread_fd(hfd as uint, p, a2, a3) as uint elif a2 == 0: 0 else: read_fd(hfd, p, a2) as uint
+ if got > 0 && got <= a2: _written(vm, a1, got)
+ got

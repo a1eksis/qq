@@ -177,6 +177,7 @@ emit_cast_scalar(g *XGen, fr, to uint) uses alloc:
   if a.flag { g.a.cvtsi2s(dbl, 0, RAX); g.a.mov_rx(dbl, RAX, 0) }
   else { x64_call.emit_u64_to_fp(&g.a, dbl) }
   return
+ if a.kind != tys.K_FLOAT && x64_reg.is_noop_cast(g.sm, fr, to): return
  norm_reg(g, RAX, to)
 
 _emit_float_lit(g *XGen, s str, ty uint):
@@ -326,7 +327,9 @@ _emit_struct(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
   sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; ve = g.sm.ctx.lfields[ex.b + i].val
   if is_scalar(g.sm, sf.ty):
    vc = x64_opt.const_u64(g.sm, ve)
-   if !(vc.ok && vc.v == 0 && !g.sm.is_float(sf.ty) && x64_opt.is_trap_free(g.sm, ve)) { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
+   if !(vc.ok && vc.v == 0 && !g.sm.is_float(sf.ty) && x64_opt.is_trap_free(g.sm, ve)):
+    pr = if g.sm.einfo[ve].ty == sf.ty: x64_reg.pinned_read(g, ve) else: 0
+    if pr != 0: st_fp_scalar(g, pr, d - sf.off, sf.ty) else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
   else: emit_coerce(g, ve, sf.ty, d - sf.off)
   reset_tmp(g, mf)
  g.clean.len = cb; if dst != 0 && d != dst { emit_copy_fp(g, dst, d, si.size); d = dst }; fp_addr(g, RAX, d)

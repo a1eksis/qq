@@ -16,7 +16,7 @@ is_call_free(sm *Sema, id uint) bool:
  if k == EK_ADDROF || k == EK_DEREF || k == EK_FIELD: return is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.a)
  if k == EK_INDEX: return !ex.flag && is_scalar(sm, sm.einfo[id].ty) && is_call_free(sm, ex.a) && is_call_free(sm, ex.b)
  if k == EK_BINARY: return (!((ex.a == BO_EQ || ex.a == BO_NE) && sm.is_str_like(sm.einfo[ex.b].ty)) || x64_sroa.is_short_str_eq(sm, ex.a, ex.b, ex.c)) && is_call_free(sm, ex.b) && is_call_free(sm, ex.c)
- if k == EK_CALL { ci = sm.einfo[ex.a]; if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || ci.r1 == BI_ALIGN_UP) { for i..ex.ival { if !is_call_free(sm, sm.ctx.cargs[ex.d + i].val): return false }; return true }; return false }
+ if k == EK_CALL { ci = sm.einfo[ex.a]; if ci.rk == RK_BUILTIN && ((ci.r1 >= BI_POPCNT && ci.r1 <= BI_BSWAP64) || ci.r1 == BI_UMULH || ci.r1 == BI_ALIGN_UP) { for i..ex.ival { if !is_call_free(sm, sm.ctx.cargs[ex.d + i].val): return false }; return true }; return x64_opt4.is_vec_get_cf(sm, id) }
  false
 is_trap_free(sm *Sema, id uint) bool:
  if id == NO { return true }; if drop_plan.expr_acts(sm, id).1 > 0 || drop_plan.has_temp(sm, id): return false
@@ -177,7 +177,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
   if op == BO_ADD || op == BO_MUL || op == BO_AND || op == BO_OR || op == BO_XOR { x64_expr.emit_val(g, rhs, 0); _= try_emit_simple(g, lhs, RCX); _emit_alu_rr(g, op, RAX, RCX); norm_reg(g, RAX, cty); return true }
   if op == BO_SUB || op == BO_SHL || op == BO_SHR { x64_expr.emit_val(g, rhs, 0); g.a.mov_rr(RCX, RAX); _= try_emit_simple(g, lhs, RAX); x64_expr.emit_bin_op(g, op, cty); return true }
   if is_cmp(op) { x64_expr.emit_val(g, rhs, 0); _= try_emit_simple(g, lhs, RCX); g.a.cmp(RCX, RAX); g.a.setcc(int_cc(op, sg), RAX); g.a.movzx8(RAX, RAX); return true }
- if _try_rhs_rcx(g, op, lhs, rhs, cty): return true
+ if _try_rhs_rcx(g, op, lhs, rhs, cty) || x64_opt4.try_bin_rhs_fast(g, op, lhs, rhs, cty): return true
  _try_cmp_rhs(g, op, lhs, rhs, cty)
 
 _emit_br_chained(g *XGen, ex Expr, on_true bool) bool uses alloc mem:
@@ -278,7 +278,7 @@ emit_br_list(g *XGen, cond uint, on_true bool) uses alloc mem:
     if rr != 0 { lreg = _lhs_reg(g, ex.b); g.a.cmp(lreg, rr); g.brs.push(g.a.jcc_rel32(cc)); return }
     if can_simple(g.sm, ex.c, rt) && is_call_free(g.sm, ex.c) { x64_expr.emit_val(g, ex.b, 0); _= try_emit_simple(g, ex.c, RCX); g.a.cmp(RAX, RCX); g.brs.push(g.a.jcc_rel32(cc)); return }
     if lr != 0 && is_call_free(g.sm, ex.c) { x64_expr.emit_val(g, ex.c, 0); g.a.cmp(lr, RAX); g.brs.push(g.a.jcc_rel32(cc)); return }
-    if x64_cmov.try_cmp_or_loads(g, ex.b, ex.c, ut, cc): return
+    if x64_cmov.try_cmp_or_loads(g, ex.b, ex.c, ut, cc) || x64_opt4.try_cmp_rhs_rcx(g, ex.b, ex.c, cc): return
     x64_expr.emit_val(g, ex.b, 0); ls = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ls)
     x64_expr.emit_val(g, ex.c, 0); ld64_fp(g, RCX, ls); g.a.cmp(RCX, RAX); g.brs.push(g.a.jcc_rel32(cc)); return
  pr = pinned_read(g, cond); if pr != 0: g.a.test_(pr, pr) else { x64_expr.emit_val(g, cond, 0); g.a.test_(RAX, RAX) }
@@ -494,7 +494,7 @@ try_local_assign(g *XGen, st Stmt, tt uint) bool uses alloc mem:
    if (bop == BO_ADD || bop == BO_SUB || bop == BO_AND || bop == BO_OR || bop == BO_XOR) && !fits_i32(rc.v) { hr = x64_opt2.find_hc(g, rc.v); if hr != 0 { _emit_alu_rr(g, bop, r, hr); norm_reg(g, r, tt); return true } }
    if (bop == BO_DIV || bop == BO_REM) && g.sm.tys[tt].kind == K_INT && rc.v != 0 { if (if g.sm.is_signed(tt): _emit_sdiv_const(g, st.a, rc.v, tt, bop == BO_REM) else: _emit_udiv_const(g, st.a, rc.v, tt, bop == BO_REM)) { g.a.mov_rr(r, RAX); return true } }
   if bop == BO_ADD || bop == BO_SUB || bop == BO_MUL || bop == BO_AND || bop == BO_OR || bop == BO_XOR:
-   rr = pinned_read(g, st.c); if rr != 0 { _emit_alu_rr(g, bop, r, rr); norm_reg(g, r, tt); return true }
-   x64_expr.emit_val(g, st.c, 0); _emit_alu_rr(g, bop, r, RAX); norm_reg(g, r, tt); return true
+   rr = pinned_read(g, st.c); if rr != 0 { x64_opt4.emit_alu_reg(g, bop, r, rr, tt); return true }
+   x64_expr.emit_val(g, st.c, 0); x64_opt4.emit_alu_reg(g, bop, r, RAX, tt); return true
  if can_simple(g.sm, st.c, tt) { _= try_emit_simple(g, st.c, RCX) } else { x64_expr.emit_coerce(g, st.c, bk_util.fp_rhs(tt), 0); g.a.mov_rr(RCX, RAX) }
  ld_loc(g, RAX, lid, tt); x64_expr.emit_bin_op(g, bop, tt); st_loc(g, RAX, lid, tt); true

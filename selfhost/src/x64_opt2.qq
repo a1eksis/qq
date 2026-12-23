@@ -66,6 +66,7 @@ _scan_hc_e(g *XGen, id uint):
 /// True if call `eid` is guaranteed to be emitted inline with ZERO real `call` instruction.
 /// Returns `(is_inlined, touches_r89)`.
 is_inlined_leaf_call(g *XGen, eid, depth uint) (bool, bool) uses mem:
+ if x64_opt4.is_vec_leaf_call(g, eid): return (true, false)
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ci = sm.einfo[ex.a]
  if ei.rk == RK_PUSH_FSTR || (ci.rk != RK_FN && ci.rk != RK_METHOD): return (false, false)
  fid = ci.r1; f = sm.fns[fid]
@@ -278,7 +279,7 @@ raw_rw(cp const *byte, off, ln uint) (uint, uint, bool) uses mem:
   if rx == 0x48 && op == 0x99 { rd |= (1 << RAX) & ~wr; wr |= 1 << RDX; p = q + 1; continue }
   if op == 0x83 && q + 2 < e { m = cp[q + 1] as uint; if (m >> 6) == 3 && ((m >> 3) & 7) == 2 { rm = (m & 7) | ((rx & 1) << 3); rd |= ((1 << rm) | _RFL) & ~wr; wr |= (1 << rm) | _RFL; p = q + 3; continue } }
   if op == 0xd3 && q + 1 < e { m = cp[q + 1] as uint; ext = (m >> 3) & 7; if (m >> 6) == 3 && (ext == 4 || ext == 5 || ext == 7) { rm = (m & 7) | ((rx & 1) << 3); rd |= ((1 << rm) | (1 << RCX)) & ~wr; wr |= (1 << rm) | _RFL; p = q + 2; continue } }
-  if (op == 0x01 || op == 0x21 || op == 0x31) && q + 1 < e { m = cp[q + 1] as uint; if (m >> 6) == 3 { rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); rm = (m & 7) | ((rx & 1) << 3); if !(op == 0x31 && rg == rm) { rd |= ((1 << rg) | (1 << rm)) & ~wr }; wr |= (1 << rm) | _RFL; p = q + 2; continue } }
+  if (op == 0x01 || op == 0x09 || op == 0x21 || op == 0x29 || op == 0x31) && q + 1 < e { m = cp[q + 1] as uint; if (m >> 6) == 3 { rg = ((m >> 3) & 7) | (((rx >> 2) & 1) << 3); rm = (m & 7) | ((rx & 1) << 3); if !(op == 0x31 && rg == rm) { rd |= ((1 << rg) | (1 << rm)) & ~wr }; wr |= (1 << rm) | _RFL; p = q + 2; continue } }
   if op == 0xf7 && q + 1 < e:
    m = cp[q + 1] as uint; ext = (m >> 3) & 7
    if (m >> 6) == 3:
@@ -358,15 +359,38 @@ peep_load(ip *XInsn, m, i, n uint, is_tgt const *byte, lout *uint) bool uses mem
  elif p.sz == 1 && (lout[n] & rb) == 0 && ((yk == XI_TEST && yp.r1 == r && yp.r2 == r) || (yk == XI_ALU_RI && (yp.sz as uint) == ALU_CMP && yp.r1 == r && yp.aux >= 0 && yp.aux <= 255)) { n2 = _nx_blk(ip, m, n, is_tgt); if n2 < m && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _RFL) == 0 { ny = XInsn{off=yp.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (yp.aux as uint) & 0xff) as byte sz=3 mod=1 aux=disp}; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; *yp = ny; _kill_x(ip, i); return true } } }
  false
 
+_raw_zext32_reg(cp const *byte, x const *XInsn, r uint) bool uses mem:
+ p = x.off as uint; e = p + (x.len as uint); if e < p + 2: return false
+ rx = 0; q = p; b0 = cp[p] as uint
+ if b0 >= 0x40 && b0 <= 0x4f { if (b0 & 8) != 0: return false; rx = b0; q++; if q >= e: return false }
+ op = cp[q] as uint
+ if (op == 0x01 || op == 0x09 || op == 0x21 || op == 0x29 || op == 0x31) && q + 2 == e:
+  m = cp[q + 1] as uint; return (m >> 6) == 3 && ((m & 7) | ((rx & 1) << 3)) == r
+ mp = 0
+ if op == 0x8b { mp = q + 1 }
+ elif op == 0x0f && q + 1 < e && ((cp[q + 1] as uint) == 0xb6 || (cp[q + 1] as uint) == 0xb7) { mp = q + 2 }
+ else: return false
+ np, _, sw = _raw_sib(cp, mp, e, rx, 0, 0)
+ np == e && sw == (1 << r)
+
 peep_ext(cp *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
  is_tgt = tu as const *byte; chg = false
  for i..m:
   k = ip[i].kind
-  if !(k == XI_RAW || k == XI_LEA_IDX || k == XI_ALU_RI || k == XI_ALU_RR || k == XI_IMUL || k == XI_MOV_RR || k == XI_MOV_RI || k == XI_MOVZX8): continue
+  if !(k == XI_RAW || k == XI_LEA_IDX || k == XI_ALU_RI || k == XI_ALU_RR || k == XI_IMUL || k == XI_MOV_RR || k == XI_MOV_RI || k == XI_MOVZX8 || k == XI_UNARY): continue
   n = _nx_blk(ip, m, i, is_tgt); if n >= m: continue
   yk = ip[n].kind
-  if !(yk == XI_MOV_RR || yk == XI_MOVZX8 || yk == XI_TEST): continue
+  if !(yk == XI_MOV_RR || yk == XI_MOVZX8 || yk == XI_TEST || yk == XI_MOV32): continue
   x = ip[i]; y = ip[n]
+  if yk == XI_MOV32:
+   if y.sz == 0 && y.r1 == y.r2:
+    yr = y.r1 as uint
+    if k == XI_MOV_RI && x.r1 == y.r1 && (x.sz == 1 || (x.sz == 0 && x.aux >= 0)) { _kill_x(ip, n); chg = true; continue }
+    if k == XI_ALU_RI && x.r1 == y.r1 && (x.sz as uint) == ALU_AND && x.aux >= 0 { _kill_x(ip, n); chg = true; continue }
+    if k == XI_UNARY && x.r1 == y.r1 && x.mod == 0 && x.len >= 2 { b0 = cp[x.off as uint] as uint; if b0 < 0x48 || b0 > 0x4f { _kill_x(ip, n); chg = true; continue } }
+    if k == XI_RAW && x.mod == 0 && _raw_zext32_reg(cp as const *byte, &x, yr) { _kill_x(ip, n); chg = true; continue }
+   continue
+  if k == XI_UNARY: continue
   // In-place retarget single SIB `load_idx`/`load_s_idx` followed by `mov r2, r1` (`r1` dead).
   if k == XI_RAW:
    if x.mod == 0 && yk == XI_MOV_RR && (y.r1 == y.r2 || (lout[n] & (1 << (y.r2 as uint))) == 0):

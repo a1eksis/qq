@@ -109,7 +109,7 @@ pkg emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
 pkg emit_coalesce(g *XGen, ex Expr, ty, dst uint) uses alloc mem:
  if !g.sm.is_opt(g.sm.einfo[ex.a].ty) { x64_expr.emit_val(g, ex.a, dst); return }
  isz = g.sm.ty_size(ty); sc = is_scalar(g.sm, ty)
- if sc { b0 = g.brs.len; if x64_inl.try_inline_ropt(g, ex.a, 0, true) { j_e = g.a.jmp_rel32(); x64_opt.patch_brs(g, b0); x64_expr.emit_coerce(g, ex.b, ty, 0); g.a.patch_here(j_e); return } }
+ if sc { b0 = g.brs.len; if x64_inl.try_inline_ropt(g, ex.a, 0, true) || x64_opt4.try_inline_vec_ropt(g, ex.a, 0, true) { j_e = g.a.jmp_rel32(); x64_opt.patch_brs(g, b0); x64_expr.emit_coerce(g, ex.b, ty, 0); g.a.patch_here(j_e); return } }
  d = if sc: 0 elif dst != 0: dst else: alloc_tmp_ty(g, ty); x64_expr.emit_val(g, ex.a, 0)
  if isz <= 0x7fffffff: g.a.load(RCX, RAX, isz as int, 1) else { add_const(g, R10, RAX, isz); g.a.load(RCX, R10, 0, 1) }
  g.a.test_(RCX, RCX); j_no = g.a.jcc_rel32(CC_E)
@@ -120,15 +120,19 @@ pkg emit_match_val(g *XGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
  sty0 = g.sm.einfo[scrut].ty; is_pe = g.sm.is_ptr(sty0) && g.sm.tys[g.sm.tys[sty0].a].kind == tys.K_ENUM
  sty = if is_pe: g.sm.tys[sty0].a else: sty0; sc = is_scalar(g.sm, sty); has_clob = false
  for i..a_n { ar = g.sm.ctx.arms[a_s + i]; for j..ar.p_n { pid = ar.p_s + j; pk = g.sm.ctx.pats[pid].kind; if pk == PK_RANGE || pk == PK_STR || g.sm.pinfo[pid].is_str: has_clob = true } }
- in_rax = false; sslot = 0
+ tagged = g.sm.tys[sty].kind == tys.K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged
+ in_rax = false; sslot = 0; ptr_mode = false
  if sc && !has_clob { in_rax = true; x64_expr.emit_val(g, scrut, 0); if is_pe: ld_scalar(g, RAX, RAX, sty) }
+ elif tagged && !sc && !has_clob && drop_plan.expr_acts(g.sm, scrut).1 == 0 && !drop_plan.has_temp(g.sm, scrut) && _match_can_borrow(g, scrut, is_pe, a_s, a_n):
+  sex = g.sm.ctx.exprs[scrut]; sei = g.sm.einfo[scrut]
+  if !is_pe && sex.kind == EK_IDENT && sei.rk == tys.RK_LOCAL { sslot = g.loc_off[sei.r1] }
+  else { ptr_mode = true; if is_pe: x64_expr.emit_val(g, scrut, 0) else: x64_expr.emit_addr(g, scrut); g.a.mov_rr(R10, RAX) }
  else:
   sslot = alloc_tmp_ty(g, sty)
   if is_pe { x64_expr.emit_val(g, scrut, 0); if sc { ld_scalar(g, RAX, RAX, sty); st_fp_scalar(g, RAX, sslot, sty) } else { fp_addr(g, R10, sslot); emit_copy(g, RAX, g.sm.ty_size(sty)) } }
   else { x64_expr.emit_val(g, scrut, if sc: 0 else: sslot); if sc: st_fp_scalar(g, RAX, sslot, sty) }
  // A failed tag/scalar comparison leaves RAX intact for the next alternative or arm.
- tagged = g.sm.tys[sty].kind == tys.K_ENUM && g.sm.enums[g.sm.tys[sty].a].is_tagged
- if tagged { ld_fp_scalar(g, RAX, sslot, g.sm.enums[g.sm.tys[sty].a].tag_ty()); in_rax = true }
+ if tagged { if ptr_mode: ld_scalar(g, RAX, R10, g.sm.enums[g.sm.tys[sty].a].tag_ty()) else: ld_fp_scalar(g, RAX, sslot, g.sm.enums[g.sm.tys[sty].a].tag_ty()); in_rax = true }
  ends = g.brs.len; last_miss = a_n == 0
  for i..a_n:
   ar = g.sm.ctx.arms[a_s + i]
@@ -141,14 +145,14 @@ pkg emit_match_val(g *XGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
     if hit != NO: g.brs.push(hit)
     continue
    miss = _pat_branch(g, sslot, sty, pid, in_rax, false)
-   if bind: _bind_match(g, sslot, sty, ar.p_s, pid)
+   if bind: _bind_match(g, sslot, sty, ar.p_s, pid, ptr_mode)
    if more:
     g.brs.push(g.a.jmp_rel32())
     if miss != NO: g.a.patch_here(miss)
   x64_opt.patch_brs(g, hits)
   mb = g.clean.len; ba = drop_plan.branch_act(g.sm, drop_plan.BR_MATCH, a_s + i); if ba != NO { set_drop_flag(g, ba, 0) }
   if bind { bp = g.sm.pinfo[ar.p_s]; for bi..bp.b_n { pb = g.sm.pbinds[bp.b_s + bi]; if pb.var_id != NO { push_imp(g, pb.var_id, true) } } }
-  if tagged: x64_call.emit_match_drops(g, a_s + i, sslot, sty, ar.p_n)
+  if tagged && !ptr_mode: x64_call.emit_match_drops(g, a_s + i, sslot, sty, ar.p_n)
   x64_stmt.emit_block_val(g, ar.b_s, ar.b_n, rslot, rty, mb)
   if i + 1 < a_n || (rslot == VAL_RAX && miss != NO): g.brs.push(g.a.jmp_rel32())
   if miss != NO: g.a.patch_here(miss)
@@ -156,7 +160,21 @@ pkg emit_match_val(g *XGen, scrut, a_s, a_n, rslot, rty uint) uses alloc mem:
  if rslot == VAL_RAX && last_miss: g.a.mov_ri64(RAX, 0)
  x64_opt.patch_brs(g, ends)
 
-_bind_match(g *XGen, sslot, sty, first, pid uint):
+_match_can_borrow(g *XGen, scrut uint, is_pe bool, a_s, a_n uint) bool:
+ sm = g.sm; sex = sm.ctx.exprs[scrut]; sei = sm.einfo[scrut]
+ if !is_pe && !(sex.kind == EK_IDENT && sei.rk == tys.RK_LOCAL) && !(sex.kind == EK_INDEX && !sex.flag) && sex.kind != EK_FIELD && sex.kind != EK_DEREF: return false
+ if !is_pe && sex.kind == EK_FIELD && sei.rk != tys.RK_FIELD: return false
+ need_sc = !( !is_pe && sex.kind == EK_IDENT && sei.rk == tys.RK_LOCAL )
+ for i..a_n:
+  if drop_plan.match_drops_of(sm, a_s + i).1 != 0: return false
+  if need_sc:
+   ar = sm.ctx.arms[a_s + i]
+   if ar.p_n > 0:
+    bp = sm.pinfo[ar.p_s]
+    for bi..bp.b_n { pb = sm.pbinds[bp.b_s + bi]; if pb.var_id != NO && sm.ty_size(pb.ty) != 0 && !is_scalar(sm, pb.ty): return false }
+ true
+
+_bind_match(g *XGen, sslot, sty, first, pid uint, ptr_mode bool):
  sm = g.sm; pi = sm.pinfo[pid]; base = sm.pinfo[first]
  if pi.vid == NO || pi.is_const: return
  v = sm.evars[sm.enums[sm.tys[sty].a].v_s + pi.vid]
@@ -165,9 +183,16 @@ _bind_match(g *XGen, sslot, sty, first, pid uint):
   if pb.var_id == NO || sm.ty_size(pb.ty) == 0: continue
   bj = patterns.bind_index(sm, first, pid, bi)
   if bj == NO || bj >= v.f_n { set_err(g, "invalid x86_64 match binding"); return }
-  off = sslot - sm.vfields[v.f_s + bj].off
-  if is_scalar(sm, pb.ty) { ld_fp_scalar(g, RAX, off, pb.ty); st_loc(g, RAX, pb.var_id, pb.ty) }
-  else: emit_copy_fp(g, g.loc_off[pb.var_id], off, sm.ty_size(pb.ty))
+  foff = sm.vfields[v.f_s + bj].off
+  if ptr_mode:
+   sz = sm.ty_size(pb.ty)
+   if foff <= 0x7fffffff { if sm.is_signed(pb.ty): g.a.load_s(RAX, R10, foff as int, sz) else: g.a.load(RAX, R10, foff as int, sz) }
+   else { add_const(g, RAX, R10, foff); ld_scalar(g, RAX, RAX, pb.ty) }
+   st_loc(g, RAX, pb.var_id, pb.ty)
+  else:
+   off = sslot - foff
+   if is_scalar(sm, pb.ty) { ld_fp_scalar(g, RAX, off, pb.ty); st_loc(g, RAX, pb.var_id, pb.ty) }
+   else: emit_copy_fp(g, g.loc_off[pb.var_id], off, sm.ty_size(pb.ty))
 
 _pat_branch(g *XGen, sslot, sty, pid uint, in_rax, hit bool) uint:
  pt = g.sm.ctx.pats[pid]; k = pt.kind

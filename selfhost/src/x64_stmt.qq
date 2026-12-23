@@ -287,7 +287,7 @@ _emit_invs(g *XGen, st Stmt):
 _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
  top = g.a.pos(); mc = g.tcur; b0 = g.brs.len
  if !st.flag:
-  if g.release || st.f == 0 { x64_vec.try_strided_byte_fill(g, st); top = g.a.pos() } else: _emit_invs(g, st)
+  if g.release || st.f == 0 { x64_vec.try_strided_byte_fill(g, st); x64_opt4.try_while_scan_byte(g, st); top = g.a.pos() } else: _emit_invs(g, st)
   x64_opt.emit_br_list(g, st.a, false); reset_tmp(g, mc); body = g.a.pos(); _push_loop(g); emit_block(g, st.b, st.c)
   if plan = x64_find.plan(g, st):
    g.a.jmp_pos(top); _patch_cont(g); x64_find.skip(g, plan, body)
@@ -298,7 +298,7 @@ _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
     for bi in b1..g.brs.len { _= g.a.patch_rel32(g.brs[bi], body) }; g.brs.len = b1
    else: g.a.jmp_pos(top)
   x64_opt.patch_brs(g, b0); _pop_loop(g); return
- ct = g.sm.einfo[st.a].ty; cs = 0; direct = x64_inl.sm_ok_ropt(g, st.a) && x64_inl.try_inline_ropt(g, st.a, 0, true)
+ ct = g.sm.einfo[st.a].ty; cs = 0; direct = x64_inl.sm_ok_ropt(g, st.a) && (x64_inl.try_inline_ropt(g, st.a, 0, true) || x64_opt4.try_inline_vec_ropt(g, st.a, 0, true))
  if !direct:
   x64_expr.emit_val(g, st.a, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cs)
   _emit_truthy(g, ct); g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(CC_E))
@@ -328,8 +328,8 @@ _emit_for_range(g *XGen, st Stmt, si tys.StmtInfo):
  if bc.ok && bc.v <= 0x7fffffff { bmode = 1; bval = bc.v }
  else:
   br = x64_reg.pinned_of(g, st.b)
-  if br != 0 && x64_opt2.can_reuse_bound(g.sm, st, lid):
-   bmode = 2; bval = br
+  if br != 0 && x64_opt2.can_reuse_bound(g.sm, st, lid) { bmode = 2; bval = br }
+  elif st.filter == NO { sr = x64_opt4.sroa_len_bound(g, st.b); if sr != 0 { bmode = 2; bval = sr } }
  if bmode == 0:
   pin_br = x64_opt2.alloc_loop_bound_reg(g, st); x64_expr.emit_coerce(g, st.b, tys.T_U64, 0)
   if pin_br != 0 { g.a.mov_rr(pin_br, RAX); bmode = 2; bval = pin_br; g.gp_mask |= 1 << pin_br } else { bval = alloc_tmp(g, 8, 8); st64_fp(g, RAX, bval) }
@@ -340,7 +340,7 @@ _emit_for_range(g *XGen, st Stmt, si tys.StmtInfo):
   if ir != 0: g.a.add_i(ir, 1) else { g.a.add_i(RAX, 1); st64_fp(g, RAX, g.loc_off[lid]) }
   g.a.jmp_pos(body); g.a.patch_here(j_end); g.a.patch_here(j_done); _pop_loop(g); if pin_br != 0 { g.gp_mask &= ~(1 << pin_br) }; return
  if st.filter != NO || g.release || st.f == 0:
-  if st.filter == NO { x64_fp_vec.try_sse2_gemm(g, st, si, bmode, bval); x64_fp_vec.try_sse2_axpy(g, st, si, bmode, bval); x64_fp_vec.try_sse2_sum(g, st, si, bmode, bval); _= x64_vec.try_sse2_count_byte(g, st, si, bmode, bval) || x64_vec.try_sse2_classify_bytes(g, st, si, bmode, bval) || x64_simd.try_sse2_loop(g, st, si, bmode, bval) }
+  if st.filter == NO { x64_fp_vec.try_sse2_gemm(g, st, si, bmode, bval); x64_fp_vec.try_sse2_axpy(g, st, si, bmode, bval); x64_fp_vec.try_sse2_sum(g, st, si, bmode, bval); _= x64_vec.try_sse2_count_byte(g, st, si, bmode, bval) || x64_vec.try_sse2_classify_bytes(g, st, si, bmode, bval) || x64_opt3.try_for_copy_loop(g, st, si, bmode, bval) || x64_simd.try_sse2_loop(g, st, si, bmode, bval) }
   _cmp_range_idx(g, lid, ir, bmode, bval); j_end = g.a.jcc_rel32(CC_AE); body = g.a.pos()
   _emit_for_body(g, st, st.filter)
   if ir != 0: g.a.add_i(ir, 1) else { ld64_fp(g, RAX, g.loc_off[lid]); g.a.add_i(RAX, 1); st64_fp(g, RAX, g.loc_off[lid]) }
@@ -398,7 +398,7 @@ emit_if_val(g *XGen, id, rslot, rty uint) uses alloc mem:
   ct = g.sm.einfo[d.cond].ty; iv = g.sm.if_var[id]; it = g.sm.if_ty[id]
   if g.sm.is_opt(ct) && is_scalar(g.sm, it) && drop_plan.branch_act(g.sm, drop_plan.BR_IF, id) == NO && (g.cur_fn == NO || drop_plan.loc_drop(g.sm, g.cur_fn, iv).kind == drop_plan.DROP_NONE):
    b0 = g.brs.len
-   if x64_inl.try_inline_ropt(g, d.cond, 0, true):
+   if x64_inl.try_inline_ropt(g, d.cond, 0, true) || x64_opt4.try_inline_vec_ropt(g, d.cond, 0, true):
     st_loc(g, RAX, iv, it); reset_tmp(g, m); emit_block_val(g, d.th_s, d.th_n, rslot, rty)
     if has_tail: ends.push(g.a.jmp_rel32())
     x64_opt.patch_brs(g, b0); ct = NO

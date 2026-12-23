@@ -313,6 +313,71 @@ _emit_add_disp(g *XGen, eid, dst uint, disp int) bool uses alloc:
   if r != 0 && (cv == 2 || cv == 3 || cv == 5 || cv == 9) { sc = if cv == 2: 0 elif cv == 3: 1 elif cv == 5: 2 else: 3; g.a.lea_idx(dst, r, r, sc, disp); return true }
  false
 
+_is_u64_loc_eq(sm *Sema, eid, lid uint) bool { ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ex.kind == EK_IDENT && ei.rk == RK_LOCAL && ei.r1 == lid && ei.ty == T_U64 }
+
+/// Emits tight scalar loop for `for i..n: dst[op+i] = src[ip+i]` / `dst[i] = src[i]` (byte/word/uint).
+/// Clobbers ONLY `{RAX, RCX, RDX, R10, R11}`.
+try_for_copy_loop(g *XGen, st Stmt, si StmtInfo, bmode, bval uint) bool uses alloc mem:
+ if st.d != 1 || st.flag || st.filter != NO: return false
+ sm = g.sm; ilid = si.var_id
+ if ilid >= g.loc_nopin.len || g.loc_nopin[ilid] != 0: return false
+ sid0 = sm.ctx.ids[st.c]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0]
+ if s0.kind != SK_ASSIGN || si0.is_new || s0.b != AO_SET || drop_plan.stmt_acts(sm, sid0).1 > 0: return false
+ if drop_plan.expr_acts(sm, s0.a).1 > 0 || drop_plan.has_temp(sm, s0.a) || drop_plan.expr_acts(sm, s0.c).1 > 0 || drop_plan.has_temp(sm, s0.c): return false
+ de = sm.ctx.exprs[s0.a]; se = sm.ctx.exprs[s0.c]
+ if de.kind != EK_INDEX || de.flag || se.kind != EK_INDEX || se.flag: return false
+ et = sm.einfo[s0.a].ty
+ if et != sm.einfo[s0.c].ty || et != T_U8: return false
+ da = sm.ctx.exprs[de.a]; dai = sm.einfo[de.a]; sa = sm.ctx.exprs[se.a]; sai = sm.einfo[se.a]
+ if da.kind != EK_IDENT || dai.rk != RK_LOCAL || sa.kind != EK_IDENT || sai.rk != RK_LOCAL: return false
+ dtk = sm.tys[dai.ty].kind; stk = sm.tys[sai.ty].kind
+ if !(dtk in K_SLICE,K_BYTES) || !(stk in K_SLICE,K_BYTES,K_STR): return false
+ dlid = dai.r1; slid = sai.r1
+ // Match `dst[op + i] = src[ip + i]` where `op`, `ip` are unaliased `uint` locals.
+ dbx = sm.ctx.exprs[de.b]; sbx = sm.ctx.exprs[se.b]
+ if dbx.kind != EK_BINARY || dbx.a != BO_ADD || sbx.kind != EK_BINARY || sbx.a != BO_ADD: return false
+ dop = if _is_u64_loc_eq(sm, dbx.c, ilid): dbx.b elif _is_u64_loc_eq(sm, dbx.b, ilid): dbx.c else: NO
+ sop = if _is_u64_loc_eq(sm, sbx.c, ilid): sbx.b elif _is_u64_loc_eq(sm, sbx.b, ilid): sbx.c else: NO
+ if dop == NO || sop == NO: return false
+ dpe = sm.ctx.exprs[dop]; dpi = sm.einfo[dop]; spe = sm.ctx.exprs[sop]; spi = sm.einfo[sop]
+ if dpe.kind != EK_IDENT || dpi.rk != RK_LOCAL || dpi.ty != T_U64 || dpi.r1 == ilid || g.loc_nopin[dpi.r1] != 0: return false
+ if spe.kind != EK_IDENT || spi.rk != RK_LOCAL || spi.ty != T_U64 || spi.r1 == ilid || g.loc_nopin[spi.r1] != 0: return false
+ op_lid = dpi.r1; ip_lid = spi.r1
+ // Load `i` (RAX) and `end` (RCX): require `i < end`, `op + end <= dst.len`, `ip + end <= src.len`.
+ ld_loc(g, RAX, ilid, T_U64)
+ if bmode == 1: g.a.mov_ri64(RCX, bval) elif bmode == 2: g.a.mov_rr(RCX, bval) else: ld64_fp(g, RCX, bval)
+ g.a.mov_rr(RDX, RCX); g.a.sub(RDX, RAX); j_sk0 = g.a.jcc_rel32(CC_BE)
+ // Check `op + end <= dst.len` (overflow-safe) -> save `dst_ptr + op + i` in `R10`.
+ ld_loc(g, R10, op_lid, T_U64); g.a.mov_rr(R11, R10); g.a.add(R11, RCX); j_sk1 = g.a.jcc_rel32(CC_B)
+ if x64_sroa.is_sp_param(g, dlid): ld_loc(g, RAX, g.sp_len[dlid], T_U64) else: ld64_fp(g, RAX, g.loc_off[dlid] - 8)
+ g.a.cmp(R11, RAX); j_sk2 = g.a.jcc_rel32(CC_A)
+ // Check `ip + end <= src.len` (overflow-safe).
+ ld_loc(g, R11, ip_lid, T_U64); g.a.add(R11, RCX); j_sk3 = g.a.jcc_rel32(CC_B)
+ if x64_sroa.is_sp_param(g, slid): ld_loc(g, RAX, g.sp_len[slid], T_U64) else: ld64_fp(g, RAX, g.loc_off[slid] - 8)
+ g.a.cmp(R11, RAX); j_sk4 = g.a.jcc_rel32(CC_A)
+ // Compute R10 = dst.ptr + op + i, R11 = src.ptr + ip + i, RDX = n = end - i > 0.
+ ld_loc(g, RAX, ilid, T_U64); g.a.add(R10, RAX)
+ if x64_sroa.is_sp_param(g, dlid) { ld_loc(g, RCX, g.sp_ptr[dlid], T_U64); g.a.add(R10, RCX) } else { ld64_fp(g, RCX, g.loc_off[dlid]); g.a.add(R10, RCX) }
+ ld_loc(g, R11, ip_lid, T_U64); g.a.add(R11, RAX)
+ if x64_sroa.is_sp_param(g, slid) { ld_loc(g, RCX, g.sp_ptr[slid], T_U64); g.a.add(R11, RCX) } else { ld64_fp(g, RCX, g.loc_off[slid]); g.a.add(R11, RCX) }
+ // Check forward-overlap safe for 8-byte chunks: if `(R10 - R11) >= 8` (unsigned) we can copy 8B at a time!
+ g.a.mov_rr(RCX, R10); g.a.sub(RCX, R11); g.a.cmp_i(RCX, 8); j_byte = g.a.jcc_rel32(CC_B)
+ g.a.cmp_i(RDX, 8); j_byte2 = g.a.jcc_rel32(CC_B)
+ lp8 = g.a.pos()
+ g.a.load(RAX, R11, 0, 8); g.a.store(R10, 0, RAX, 8)
+ g.a.add_i(R11, 8); g.a.add_i(R10, 8); g.a.sub_i(RDX, 8); g.a.cmp_i(RDX, 8); g.a.jcc_pos(CC_AE, lp8)
+ g.a.test_(RDX, RDX); j_done8 = g.a.jcc_rel32(CC_E)
+ g.a.patch_here(j_byte); g.a.patch_here(j_byte2)
+ g.a.mov_ri64(RCX, 0)
+ lp1 = g.a.pos()
+ g.a.load_idx(RAX, R11, RCX, 0, 0, 1); g.a.store_idx(R10, RCX, 0, 0, RAX, 1)
+ g.a.add_i(RCX, 1); g.a.cmp(RCX, RDX); g.a.jcc_pos(CC_B, lp1)
+ g.a.patch_here(j_done8)
+ // Advance `i = end`.
+ if bmode == 1: g.a.mov_ri64(RAX, bval) elif bmode == 2: g.a.mov_rr(RAX, bval) else: ld64_fp(g, RAX, bval)
+ st_loc(g, RAX, ilid, T_U64)
+ g.a.patch_here(j_sk0); g.a.patch_here(j_sk1); g.a.patch_here(j_sk2); g.a.patch_here(j_sk3); g.a.patch_here(j_sk4); true
+
 /// Fuses 3-address `lea` patterns `(a + b) +/- imm`, `a + (b << k)`, `(a + b*scale) +/- imm`, `a * {2,3,5,9} +/- imm`.
 try_lea_bin(g *XGen, op, lhs, rhs, cty, dst uint) bool uses alloc:
  t = g.sm.tys[cty]; if t.kind != K_INT || t.a != 64: return false

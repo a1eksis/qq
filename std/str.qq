@@ -283,13 +283,19 @@ Buf.push_byte(b byte) uses alloc:
 Buf.push(s str) uses alloc:
  n=s.len; if n==0: return
  assert(len<=cap)
- src=trust { s.ptr }; pb=ptr as uint; sp=src as uint; off=sp-pb
- aliased=off<cap&&sp>=pb&&pb!=0
- if aliased: assert(off<=len&&n<=len-off)
  trust:
-  if n>cap-len { reserve(n); if aliased: src=ptr+off }
+  src=s.ptr; off=(src as uint)-(ptr as uint)
+  if off<cap||n>cap-len: src=_reserve_src(src,n,n)
   memcpy(ptr+len,src,n)
  len+=n
+
+// Rebase an input from the live prefix if growing the buffer moves it.
+Buf._reserve_src(data const *byte,n,extra uint) const *byte uses alloc mem:
+ pb=ptr as uint; dp=data as uint; off=dp-pb
+ aliased=off<cap&&dp>=pb&&pb!=0
+ if aliased: assert(off<=len&&n<=len-off)
+ if extra>cap-len { reserve(extra); if aliased: return ptr+off }
+ data
 
 const _POW10 uint[_]=[0,10,100,1000,10000,100000,1000000,10000000,100000000,1000000000,10000000000,100000000000,1000000000000,10000000000000,100000000000000,1000000000000000,10000000000000000,100000000000000000,1000000000000000000,10000000000000000000]
 const _PAIRS="00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
@@ -355,19 +361,19 @@ Buf.push_int_fmt(v int,w uint) uses alloc:
  if v<0 { push_byte('-'); _push_dec_pad(0-(v as uint),if w>1: w-1 else: 0) }
  else { _push_dec_pad(v as uint,w) }
 /// Appends `n` bytes from `data` as `2 * n` lowercase hexadecimal ASCII characters.
-Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem:
+Buf.push_hex_bytes(data const *byte,n uint) uses alloc mem: _append_hex(data,n,false)
+Buf._append_hex(data const *byte,n uint,upper bool) uses alloc mem:
  if n==0: return
  if n>_I64_MAX_U: _oom()
- pb=ptr as uint; dp=data as uint; off=dp-pb
- aliased=pb!=0&&dp>=pb&&off<cap
- if aliased: assert(off<=len&&n<=len-off)
- reserve(n*2)
- src=if aliased: (ptr+off) as const *byte else: data
- hex="0123456789abcdef"; o=len
- for i..n { b=src[i]; ptr[o]=hex[b>>4]; ptr[o+1]=hex[b&15]; o+=2 }
- len=o
+ assert(len<=cap); data=_reserve_src(data,n,n*2)
+ digits=if upper: "0123456789ABCDEF" else: "0123456789abcdef"
+ _hex_pairs(data,n,ptr+len,digits)
+ len+=n*2
+_hex_pairs(src const *byte,n uint,out *byte,digits str) uses mem:
+ for i..n { v=src[i]; out[i*2]=digits[v>>4]; out[i*2+1]=digits[v&15] }
+pkg Buf.append_hex(data const []byte,upper bool) uses alloc: if data.len>0: trust { _append_hex(data.ptr,data.len,upper) }
 /// Appends bytes of `data` as `2 * data.len` lowercase hexadecimal ASCII characters (no `uses mem`).
-Buf.push_hex_slice(data const []byte) uses alloc: if data.len>0: trust { push_hex_bytes(data.ptr,data.len) }
+Buf.push_hex_slice(data const []byte) uses alloc: append_hex(data,false)
 /// Returns a borrowed, zero-copy string view without allocation. Read it before mutating or closing the buffer.
 Buf.as_str() str: if len==0: "" else: trust { ptr[..len] as str }
 

@@ -1,6 +1,35 @@
 from . import Case, ALL_RT_INTERP_PROFILES, INTERP_ONLY_PROFILE
 
+_PAIR_LOOKUP = """symbols(src const *byte,n uint,out *byte,table str) uses mem:
+ for i..n { v=src[i]; out[i*2]=table[v>>4]; out[i*2+1]=table[v&15] }
+"""
+
 CASES = [
+    Case("pair_lookup_bytes", "spatial", "run", "pass", _PAIR_LOOKUP + """main() uses mem panic:
+ src byte[49]; out byte[100]
+ digits="ponmlkjihgfedcba"
+ for i..49: src[i]=(79*i) as byte
+ for n..50:
+  out[0]=33; out[2*n+1]=44
+  symbols(src.ptr,n,out.ptr+1,digits)
+  assert(out[0]==33&&out[2*n+1]==44)
+  for i..n { assert(out[2*i+1]=='p'-(src[i]>>4)&&out[2*i+2]=='p'-(src[i]&15)) }
+ // Each write can change the next input.
+ out[0]=0; out[1]=0
+ trust { symbols(out.ptr,33,out.ptr+1,digits) }
+ assert(out[1]=='p'&&out[2]=='p'&&out[3]=='i'&&out[4]=='p')
+ for i..16 { src[i]=0x10; out[i]=(97+i) as byte }
+ trust { symbols(src.ptr,16,out.ptr,out[..16] as str) }
+ assert(out[0]=='b'&&out[1]=='b')
+ for i..17: src[i]=0
+ symbols(src.ptr,17,out.ptr,"Z")
+ for i..34: assert(out[i]=='Z')
+""", selfhost_strict=True),
+    Case("pair_lookup_short_table", "spatial", "run", "trap:0x05", _PAIR_LOOKUP + """main() uses mem:
+ src byte[33]; out byte[66]
+ src[32]=0x10
+ symbols(src.ptr,33,out.ptr,"0")
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "s01_slice_oob_read", "spatial", "run", "trap:0x05",
         """main() uses io:

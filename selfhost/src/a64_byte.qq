@@ -1,0 +1,94 @@
+/// Vectorize a byte stream expanded to two table symbols per input byte.
+/// Keep the original loop for overlaps, incomplete tables and very short inputs.
+import a64_asm.*; import a64_gen.*; import a64_reg.*; import ast.*; import tys.*
+
+_byte_ptr(g *AGen, id uint) uint:
+ t = g.sm.tys[g.sm.einfo[id].ty]
+ if t.kind == K_PTR && t.a == T_U8: pinned_of(g, id) else: 0
+
+// Match out[i*2] = table[v>>4] and out[i*2+1] = table[v&15].
+_lane(g *AGen, s Stmt, iv, value uint, low bool) ?(uint,uint):
+ if s.kind != SK_ASSIGN || s.b != AO_SET: return none
+ sm = g.sm; d = sm.ctx.exprs[s.a]; t = sm.ctx.exprs[s.c]
+ if d.kind != EK_INDEX || d.flag || t.kind != EK_INDEX || t.flag: return none
+ dst = _byte_ptr(g, d.a); table = sm.einfo[t.a]
+ if dst == 0 || !sm.is_str_like(table.ty) || table.rk != RK_LOCAL || sm.ctx.exprs[t.a].kind != EK_IDENT: return none
+ pos = sm.ctx.exprs[d.b]
+ if low:
+  if pos.kind != EK_BINARY || pos.a != BO_ADD || small_imm(sm, pos.c) != 1: return none
+  pos = sm.ctx.exprs[pos.b]
+ if pos.kind != EK_BINARY || pos.a != BO_MUL || !bk_util.is_local(sm, pos.b, iv) || small_imm(sm, pos.c) != 2: return none
+ ix = sm.ctx.exprs[t.b]
+ if ix.kind != EK_BINARY || !bk_util.is_local(sm, ix.b, value): return none
+ if low { if ix.a != BO_AND || small_imm(sm, ix.c) != 15: return none }
+ elif ix.a != BO_SHR || small_imm(sm, ix.c) != 4: return none
+ (dst, table.r1)
+
+// V0 holds the table, V1 the mask, V16 the input. Interleave high then low.
+_expand(a *Asm, full bool = true) uses alloc:
+ a.emit(0x6f0c0611) // ushr v17.16b, v16.16b, #4
+ a.emit(0x4e211e12) // and v18.16b, v16.16b, v1.16b
+ a.emit(0x4e110011); a.emit(0x4e120012) // tbl v17/v18.16b, {v0.16b}, v17/v18.16b
+ a.emit(0x4e123a34) // zip1 v20.16b, v17.16b, v18.16b
+ if full: a.emit(0x4e127a35) // zip2 v21.16b, v17.16b, v18.16b
+
+// Overlap iff (last output - input start) mod 2^56 < input size + output size - 1.
+// Mask off top-byte tags. Inputs touching either end are disjoint.
+_overlap(a *Asm, input uint) uint uses alloc:
+ a.sub(14, 17, input); a.and_imm(14, 14, 1, 0, 55)
+ a.cmp(14, 16); a.reserve()
+
+pkg try_pairs(g *AGen, st Stmt, iv, n uint) uses alloc mem:
+ if !g.release || st.d != 3 || st.flag || st.f != 0 || st.filter != NO: return
+ if n == 0 || g.esp != 0 || g.esp_lim < 2: return
+ sm = g.sm; ir = g.loc_reg[iv]
+ if ir == 0 || ir == n || small_imm(sm, st.a) != 0: return
+ first = sm.ctx.ids[st.c]; s = sm.ctx.stmts[first]; v = sm.sinfo[first]
+ if s.kind != SK_ASSIGN || s.b != AO_SET || !v.is_new || v.var_ty != T_U8: return
+ x = sm.ctx.exprs[s.c]
+ if x.kind != EK_INDEX || x.flag || !bk_util.is_local(sm, x.b, iv): return
+ src = _byte_ptr(g, x.a)
+ if src == 0: return
+ hi = _lane(g, sm.ctx.stmts[sm.ctx.ids[st.c + 1]], iv, v.var_id, false) else return
+ lo = _lane(g, sm.ctx.stmts[sm.ctx.ids[st.c + 2]], iv, v.var_id, true) else return
+ if hi.0 != lo.0 || hi.1 != lo.1 || !is_sp_param(g, hi.1): return
+ dst = hi.0; table = g.loc_reg[g.sp_ptr[hi.1]]; len = g.loc_reg[g.sp_len[hi.1]]
+ if table == 0 || len == 0 || dst == src || dst == table: return
+ a = &g.a
+ a.cmp_imm(n, 4); tiny = a.reserve()
+ a.lsr_imm(14, n, 55); wide = a.reserve()
+ a.cmp_imm(len, 16); short = a.reserve()
+ a.add_lsl(15, dst, n, 1); a.sub_imm(17, 15, 1)
+ a.add_lsl(16, n, n, 1); a.sub_imm(16, 16, 1)
+ j0 = _overlap(a, src)
+ a.sub(16, 16, n); a.add_imm(16, 16, 16)
+ j1 = _overlap(a, table)
+ // End-aligned blocks may repeat identical stores, never read or write past the end.
+ a.ldur_q(0, table, 0); a.emit(0x4f00e5e1) // movi v1.16b, #15
+ a.mov_reg(ir, n); a.mov_reg(9, src); a.mov_reg(10, dst); a.add(14, src, n)
+ a.subs_imm(17, n, 16); large = a.reserve()
+ a.cmp_imm(n, 8); medium = a.reserve()
+ // Pack the first and last 4 bytes into the low half of V16.
+ a.emit(0xbd400130); a.emit(0xbc5fc1d1); a.emit(0x6e0c0630) // ldr s16, ldur s17, ins v16.s[1]
+ _expand(a, false)
+ a.emit(0x6e144295); a.emit(0xfd000154); a.emit(0xfc1f81f5) // ext #8, str d20, stur d21
+ done4 = a.reserve()
+ a.patch_cc_here(medium, CC_HS)
+ a.ldr_d_uoff(16, 9, 0); a.emit(0xfc5f81d1); a.emit(0x6e180630) // ldur d17, ins v16.d[1]
+ _expand(a)
+ a.stur_q(20, 10, 0); a.stur_q(21, 15, -16)
+ done8 = a.reserve()
+ a.patch_cc_here(large, CC_HS)
+ last = a.reserve()
+ a.align16(); top = a.pos()
+ a.emit(0x3cc10530) // ldr q16, [x9], #16
+ _expand(a)
+ a.stp_q_post(20, 21, 10, 32)
+ a.subs_imm(17, 17, 16); a.b_cc(CC_HI, (top as int) - (a.pos() as int))
+ a.patch_cbz_here(last, 17)
+ a.ldur_q(16, 14, -16)
+ _expand(a)
+ a.stp_q_off(20, 21, 15, -32)
+ a.patch_b_here(done4); a.patch_b_here(done8)
+ a.patch_cc_here(tiny, CC_LO); a.patch_cbnz_here(wide, 14); a.patch_cc_here(short, CC_LO)
+ a.patch_cc_here(j0, CC_LO); a.patch_cc_here(j1, CC_LO)

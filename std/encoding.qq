@@ -17,21 +17,7 @@ const _B64URL_DEC byte[256] = [
 ]
 
 /// Appends two hexadecimal digits per byte, lowercase by default.
-hex_encode_into(s str,b *str.Buf,upper bool=false) uses alloc:
- n=s.len; if n==0: return
- offset=if upper: 7 else: 39
- wbuf byte[1024]; i=0; m06=0x0606_0606_0606_0606; m0f=0x000f_000f_000f_000f; m01=0x0101_0101_0101_0101
- while i<=n&&n-i>=512:
-  blk=s[i..i+512]; if blk.len<512: break
-  for k..128:
-   j=k<<2; o=k<<3; t=(blk[j] as uint)|((blk[j+1] as uint)<<8)|((blk[j+2] as uint)<<16)|((blk[j+3] as uint)<<24)
-   t=(t|(t<<16))&0x0000_ffff_0000_ffff; t=t|(t<<8); t=((t>>4)&m0f)|((t&m0f)<<8); w=(t|0x3030_3030_3030_3030)+(((t+m06)>>4)&m01)*offset
-   wbuf[o]=w as byte; wbuf[o+1]=(w>>8) as byte; wbuf[o+2]=(w>>16) as byte; wbuf[o+3]=(w>>24) as byte
-   wbuf[o+4]=(w>>32) as byte; wbuf[o+5]=(w>>40) as byte; wbuf[o+6]=(w>>48) as byte; wbuf[o+7]=(w>>56) as byte
-  b.push(wbuf[..] as str); i+=512
- hd=if upper: "0123456789ABCDEF" else: "0123456789abcdef"; wp=0
- while i<n { v=s[i] as uint; if wp<=1022 { wbuf[wp]=hd[v>>4]; wbuf[wp+1]=hd[v&15]; wp+=2 }; i++ }
- if wp>0: b.push(wbuf[..wp] as str)
+hex_encode_into(s str,b *str.Buf,upper bool=false) uses alloc: b.append_hex(s,upper)
 
 /// Returns an owned hexadecimal encoding of `s`.
 hex_encode(s str,upper bool=false) str.Buf uses alloc:
@@ -335,6 +321,11 @@ test "hex case, strict rollback and odd chunk boundaries":
  raw="\x00\xab\xcd\xff"
  lower=hex_encode(raw); upper=hex_encode(raw,true)
  assert(lower.as_str()=="00abcdff"&&upper.as_str()=="00ABCDFF")
+ for n..34:
+  use src=str.repeat("\xab",n); use want=str.repeat("AB",n)
+  use buf=str.buf_from("x")
+  hex_encode_into(src.as_str(),&buf,true)
+  assert(buf[0]=='x'&&buf.as_str()[1..]==want.as_str())
  b=str.buf_new(); b.push("ok")
  for invalid in ["1","123z","00 ff","00\x00f","0:","0@","0G","0g","\xff1"]:
   hex_decode_into(invalid,&b) !bad_hex { assert(b.as_str()=="ok"); continue }

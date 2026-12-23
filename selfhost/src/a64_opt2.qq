@@ -39,7 +39,7 @@ try_reassoc_add(g *AGen, pr, rhs, tt uint) bool uses alloc mem:
 /// Fallback parameter shuffle through stack temp slots when register-cycle shuffle is ineligible.
 shuffle_params_spill(g *AGen, fid uint, has_sret bool, nslots uint) uses alloc mem:
  f = g.sm.fns[fid]; rb = g.scr.len; m_raw = g.tcur; sl = 0
- for k..nslots { ro = alloc_tmp(g, 8, 8); g.scr.push(ro); if k < 8 { st64_fp(g, k, ro) } else { soff = (k - 8) * 8; ld64_fp(g, 16, g.arg_sp_off); if soff <= 32760 { g.a.ldr_uoff(17, 16, 8, soff) } else { g.a.add_sub_const(16, 16, soff, 17, false); g.a.ldr_uoff(17, 16, 8, 0) }; st64_fp(g, 17, ro) } }
+ for k..nslots { ro = alloc_tmp(g, 8); g.scr.push(ro); if k < 8 { st64_fp(g, k, ro) } else { soff = (k - 8) * 8; ld64_fp(g, 16, g.arg_sp_off); if soff <= 32760 { g.a.ldr_uoff(17, 16, 8, soff) } else { g.a.add_sub_const(16, 16, soff, 17, false); g.a.ldr_uoff(17, 16, 8, 0) }; st64_fp(g, 17, ro) } }
  if has_sret { ld64_fp(g, 17, g.scr[rb + sl]); st_sret(g, 17); sl++ }
  if f.recv != NO { ld64_fp(g, 17, g.scr[rb + sl]); st_self(g, 17); sl++ }
  for i..f.par_n:
@@ -167,15 +167,15 @@ _try_br_chained(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
      if lo <= hi && lo <= 0xfff && hi - lo <= 0xfff { vr = a64_reg.pinned_read(g, v1); if vr == 0 { a64_expr.emit_val(g, v1, 0) }; if lo == 0 { g.a.cmp_imm(vr, hi) } else { g.a.sub_imm(16, vr, lo); g.a.cmp_imm(16, hi - lo) }; g.brs.push((g.a.reserve() << 10) | ((if on_true: CC_LS else: CC_HI) << 5)); return true }
  for j..(ex.d + 1) { tj = sm.einfo[sm.ctx.ids[ex.a + j]].ty; if !is_scalar(sm, tj) || sm.is_float(tj): return false }
  sk = g.brs.len; v0 = sm.ctx.ids[ex.a]; pt = sm.einfo[v0].ty; pv_r = a64_reg.pinned_read(g, v0); ps = 0
- if pv_r == 0 { a64_expr.emit_val(g, v0, 0); ps = alloc_tmp(g, 8, 8); st64_fp(g, 0, ps) }
+ if pv_r == 0 { a64_expr.emit_val(g, v0, 0); ps = alloc_tmp(g, 8); st64_fp(g, 0, ps) }
  for i..ex.d:
   vid = sm.ctx.ids[ex.a + i + 1]; op = sm.ctx.ids[ex.c + i]; ct = sm.einfo[vid].ty; cty = sm.unify(pt, ct)
   is_last = i + 1 == ex.d; cc = a64_opt.int_cc(op, sm.tys[cty].kind == tys.K_INT && sm.tys[cty].flag); if !(is_last && on_true): cc ^= 1
-  if pv_r != 0 && !a64_opt.is_call_free(sm, g.cur_fn, vid) { ps = alloc_tmp(g, 8, 8); st64_fp(g, pv_r, ps); pv_r = 0 }
+  if pv_r != 0 && !a64_opt.is_call_free(sm, g.cur_fn, vid) { ps = alloc_tmp(g, 8); st64_fp(g, pv_r, ps); pv_r = 0 }
   nv_r = a64_reg.pinned_read(g, vid); cs = 0
   if nv_r != 0 { if pv_r == 0: ld64_fp(g, 0, ps); g.a.cmp(if pv_r != 0: pv_r else: 0, nv_r) }
   elif is_last && a64_reg.small_imm(sm, vid) <= 0xfff { if pv_r == 0: ld64_fp(g, 0, ps); g.a.cmp_imm(if pv_r != 0: pv_r else: 0, a64_reg.small_imm(sm, vid)) }
-  else { a64_expr.emit_val(g, vid, 0); if !is_last { cs = alloc_tmp(g, 8, 8); st64_fp(g, 0, cs) }; if pv_r != 0: g.a.cmp(pv_r, 0) else { g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); g.a.cmp(0, 1) } }
+  else { a64_expr.emit_val(g, vid, 0); if !is_last { cs = alloc_tmp(g, 8); st64_fp(g, 0, cs) }; if pv_r != 0: g.a.cmp(pv_r, 0) else { g.a.mov_reg(1, 0); ld64_fp(g, 0, ps); g.a.cmp(0, 1) } }
   g.brs.push((g.a.reserve() << 10) | (cc << 5)); pv_r = nv_r; ps = cs; pt = ct
  if on_true && g.brs.len > sk + 1 { mid = g.brs.len - 1; here = g.a.words.len; for i in sk..mid: a64_opt.patch_br_word(&g.a, g.brs[i], here); g.brs[sk] = g.brs[mid]; g.brs.len = sk + 1 }
  true
@@ -203,14 +203,14 @@ _load_in_str(g *AGen, eid, rptr, rlen uint, tmp *uint) uses alloc mem:
   lid = ei.r1; if is_sp_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); ld_loc(g, rlen, g.sp_len[lid], tys.T_U64); return } elif is_ptr_param(g, lid) { ld_loc(g, rptr, g.sp_ptr[lid], tys.T_U64); g.a.ldp_off(rptr, rlen, rptr, 0); return }
   off = g.loc_off[lid]; if off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, off as int); return }
   fp_addr(g, 14, off); g.a.ldp_off(rptr, rlen, 14, 0); return
- if *tmp == 0 { *tmp = alloc_tmp(g, 16, 8) }; a64_expr.emit_val(g, eid, *tmp)
+ if *tmp == 0 { *tmp = alloc_tmp(g, 16) }; a64_expr.emit_val(g, eid, *tmp)
  if *tmp <= 504 && (*tmp & 7) == 0 { g.used_fp = true; g.a.ldp_off(rptr, rlen, FP, *tmp as int) } else { fp_addr(g, 15, *tmp); g.a.ldp_off(rptr, rlen, 15, 0) }
 
 try_br_in(g *AGen, ex Expr, on_true bool) bool uses alloc mem:
  sm = g.sm; vt = bk_util.cmp_ty(sm.einfo[ex.a].ty); if ex.c == 0: return false
  if sm.is_str_like(vt):
   ae = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]; is_loc = ae.kind == EK_IDENT && aei.rk == tys.RK_LOCAL; sp_lid = if is_loc && (is_sp_param(g, aei.r1) || is_ptr_param(g, aei.r1)): aei.r1 else: NO; vs = 0
-  if sp_lid == NO { if is_loc: vs = g.loc_off[aei.r1] else { vs = alloc_tmp(g, 16, 8); a64_expr.emit_val(g, ex.a, vs) } }
+  if sp_lid == NO { if is_loc: vs = g.loc_off[aei.r1] else { vs = alloc_tmp(g, 16); a64_expr.emit_val(g, ex.a, vs) } }
   all_sh = true; for i..ex.c { ie = sm.ctx.exprs[sm.ctx.ids[ex.b + i]]; if ie.kind != EK_STR || ie.s.len > 8 { all_sh = false; break } }
   hb = g.brs.len
   if all_sh:

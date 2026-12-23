@@ -175,14 +175,15 @@ _patch_stub(a *Asm, idx, pc, stubs_vm, stub uint, tail bool):
  a.words[idx] = if tail: encode_b(diff) else: encode_bl(diff)
 
 // --- Shared helpers ---
-alloc_tmp(g *AGen, sz, al uint) uint:
- a = if al < 8: 8 elif al > 16: 16 else: al; s = if sz == 0: 8 else: sz
+alloc_tmp(g *AGen, sz uint) uint:
+ // Keep 16-byte pairs at slot starts within one page.
+ a = if sz >= 16: 16 else: 8; s = if sz == 0: 8 else: sz
  if s >= (1 << 28) || g.tcur >= (1 << 28) || s > (1 << 28) - g.tcur { g.has_err = true; return g.tcur }
  off = pool.align_u(g.tcur, a); nxt = off + s
  if nxt >= (1 << 28) { g.has_err = true; return g.tcur }
  g.tcur = nxt; if nxt > g.tmax { g.tmax = nxt; if g.frameless || g.compact_sp { g.used_fp = true; g.bail_fp = true } }; off
 
-alloc_tmp_ty(g *AGen, ty uint) uint: alloc_tmp(g, ty_size_c(g, ty), g.sm.ty_align(ty))
+alloc_tmp_ty(g *AGen, ty uint) uint: alloc_tmp(g, ty_size_c(g, ty))
 pin_tmp(g *AGen) { if g.tcur > g.tpin: g.tpin = g.tcur }
 reset_tmp(g *AGen, m uint) { g.tcur = if m < g.tpin: g.tpin else: m }
 
@@ -343,9 +344,9 @@ _emit_fn(g *AGen, fid uint) uint:
  g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0
  has_sret = fn_has_sret(g.sm, f.ret, f.fallible)
  nslots_in = (if has_sret: 1 else: 0) + (if f.recv != NO: 1 else: 0) + f.par_n
- if has_sret && g.sret_reg == 0: g.sret_off = alloc_tmp(g, 8, 8)
- if f.recv != NO && g.self_reg == 0: g.self_off = alloc_tmp(g, 8, 8)
- if nslots_in > 8: g.arg_sp_off = alloc_tmp(g, 8, 8)
+ if has_sret && g.sret_reg == 0: g.sret_off = alloc_tmp(g, 8)
+ if f.recv != NO && g.self_reg == 0: g.self_off = alloc_tmp(g, 8)
+ if nslots_in > 8: g.arg_sp_off = alloc_tmp(g, 8)
  for _i..g.loc_ty.len: g.loc_off.push(0)
  for pl..2:
   for i..g.loc_ty.len:
@@ -432,7 +433,7 @@ _emit_init(g *AGen, glive *Vec<bool>):
    st_scalar(g, 0, 14, gl.ty)
   else:
    a64_expr.emit_coerce(g, gl.val, gl.ty, 0)
-   ts = alloc_tmp(g, 8, 8); st64_fp(g, 0, ts)
+   ts = alloc_tmp(g, 8); st64_fp(g, 0, ts)
    a64_rt.emit_glob_addr(&g.a, 14, g.glob_off[gi])
    ld64_fp(g, 15, ts)
    emit_copy(g, 14, 15, g.sm.ty_size(gl.ty))

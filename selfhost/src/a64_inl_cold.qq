@@ -60,7 +60,7 @@ try_inline_scalar_store(g *AGen, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
   if vr == 0:
    p0 = g.a.pos(); a64_expr.emit_coerce(g, ss.val_e, ss.vty, 0)
    if g.esp < g.esp_lim { vr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, vr, p0) }
-   else { vsl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, vsl, ss.vty) }
+   else { vsl = alloc_tmp(g, 8); st_fp_scalar(g, 0, vsl, ss.vty) }
  de = sm.ctx.exprs[ss.dst_e]; done = false
  if de.kind == EK_BINARY && de.a == BO_ADD && sm.tys[sm.einfo[de.b].ty].kind == K_PTR && sm.tys[sm.einfo[de.c].ty].kind == K_INT && sm.tys[sm.einfo[de.c].ty].a == 64:
   pr = a64_reg.pinned_read(g, de.b); or_ = a64_reg.pinned_read(g, de.c)
@@ -140,7 +140,7 @@ _emit_cold_blk(g *AGen, s, n uint) uses alloc mem:
    d = sm.ctx.ifs[st.a]; b_skip = g.brs.len; a64_opt2.emit_br_list(g, d.cond, false)
    ts = sm.ctx.stmts[sm.ctx.ids[d.th_s]]
    if g.esp > 0:
-    m_c = g.tcur; sp_off = alloc_tmp(g, g.esp * 8, 8); sr = 0
+    m_c = g.tcur; sp_off = alloc_tmp(g, g.esp * 8); sr = 0
     while sr < g.esp:
      off = sp_off + sr * 8
      if sr + 1 < g.esp && off <= 504 && (off & 7) == 0 { g.used_fp = true; g.a.stp_off(9 + sr, 10 + sr, 29, off as int); sr += 2 }
@@ -172,7 +172,7 @@ try_inline_cold_void(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
   if ci.r2 != 0:
    if g.self_reg >= 19 { new_sreg = g.self_reg }
    elif g.self_reg != 0 && all_cf && g.esp + 1 < g.esp_lim { xr = 9 + g.esp; g.esp++; g.a.mov_reg(xr, g.self_reg); new_sreg = xr }
-   elif g.self_reg != 0 { new_self = alloc_tmp(g, 8, 8); st64_fp(g, g.self_reg, new_self) }
+   elif g.self_reg != 0 { new_self = alloc_tmp(g, 8); st64_fp(g, g.self_reg, new_self) }
    else { new_self = g.self_off }
   else:
    base = sm.ctx.exprs[ex.a].a
@@ -180,9 +180,9 @@ try_inline_cold_void(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
     bp = a64_reg.pinned_read(g, base)
     if bp >= 19 { new_sreg = bp }
     elif all_cf && g.esp + 1 < g.esp_lim { p0 = g.a.pos(); a64_expr.emit_val(g, base, 0); xr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, xr, p0); new_sreg = xr }
-    else { a64_expr.emit_val(g, base, 0); new_self = alloc_tmp(g, 8, 8); st64_fp(g, 0, new_self) }
+    else { a64_expr.emit_val(g, base, 0); new_self = alloc_tmp(g, 8); st64_fp(g, 0, new_self) }
    elif all_cf && g.esp + 1 < g.esp_lim { p0 = g.a.pos(); a64_expr.emit_addr(g, base); xr = 9 + g.esp; g.esp++; a64_opt3.mov_from_x0(&g.a, xr, p0); new_sreg = xr }
-   else { a64_expr.emit_addr(g, base); new_self = alloc_tmp(g, 8, 8); st64_fp(g, 0, new_self) }
+   else { a64_expr.emit_addr(g, base); new_self = alloc_tmp(g, 8); st64_fp(g, 0, new_self) }
  b_reg uint[4]; b_off uint[4]
  for ai..ex.ival:
   pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai); pt = sm.fparams[f.par_s + pi].ty
@@ -191,7 +191,7 @@ try_inline_cold_void(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
   if pr >= 19 && a64_reg.is_noop_cast(sm, sm.einfo[av].ty, pt) && rest_cf { b_reg[pi] = pr; b_off[pi] = 0; continue }
   p0 = g.a.pos(); a64_expr.emit_coerce(g, av, pt, 0)
   if rest_cf && g.esp + 1 < g.esp_lim { xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt); b_reg[pi] = xr; b_off[pi] = 0 }
-  else { sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, pt); b_reg[pi] = 0; b_off[pi] = sl }
+  else { sl = alloc_tmp(g, 8); st_fp_scalar(g, 0, sl, pt); b_reg[pi] = 0; b_off[pi] = sl }
  sv = a64_inl.inl_push(g, fid, f.nlocals, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg)
  g.leaf_mask |= 16384
  _emit_cold_blk(g, f.body_s, f.body_n)
@@ -320,7 +320,7 @@ try_fast_append_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
   else { ld64_fp(g, 9, islot); ld64_fp(g, 10, islot + 8) }
  j_empty = g.a.reserve()
  // 2) Compute &recv once -> rslot, load {ptr=X11, len=X12, cap=X13}.
- g.esp = 2; rslot = alloc_tmp(g, 8, 8)
+ g.esp = 2; rslot = alloc_tmp(g, 8)
  if ci.r2 != 0 { ld_self(g, 14) }
  else { base = sm.ctx.exprs[cex.a].a; if sm.is_ptr(sm.einfo[base].ty): a64_expr.emit_val(g, base, 0) else: a64_expr.emit_addr(g, base); g.a.mov_reg(14, 0) }
  st64_fp(g, 14, rslot)
@@ -386,7 +386,7 @@ try_fast_append_iter(g *AGen, st Stmt, si StmtInfo) bool uses alloc mem:
  // Out-of-line cold grow/reserve stub.
  g.a.patch_cc_here(j_cold, a64_asm.CC_LO)
  ld64_fp(g, 14, rslot); g.a.str_uoff(12, 14, 8, ap.boff + 8)
- cslot = alloc_tmp(g, 16, 8)
+ cslot = alloc_tmp(g, 16)
  if cslot <= 504 && (cslot & 7) == 0 { g.used_fp = true; g.a.stp_off(9, 10, 29, cslot as int) } else { st64_fp(g, 9, cslot); st64_fp(g, 10, cslot + 8) }
  z_off uint[4]; z_reg uint[4]; g.esp = 0
  sv = a64_inl.inl_push(g, fid, sm.fns[fid].par_n, rslot, 0, 0, g.tcur, &z_off, &z_reg)

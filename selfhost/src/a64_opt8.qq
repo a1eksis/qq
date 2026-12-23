@@ -187,12 +187,12 @@ try_inline_void_wide(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
  new_self = 0; new_sreg = 0
  if is_m:
   all_cf = true; for aj..ex.ival { if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.cargs[ex.d + aj].val) { all_cf = false; break } }
-  if ci.r2 != 0 { if g.self_reg != 0 && (g.self_reg >= 19 || (b_cf && all_cf)) { new_sreg = g.self_reg } elif g.self_reg != 0 { new_self = alloc_tmp(g, 8, 8); st64_fp(g, g.self_reg, new_self) } else { new_self = g.self_off } }
+  if ci.r2 != 0 { if g.self_reg != 0 && (g.self_reg >= 19 || (b_cf && all_cf)) { new_sreg = g.self_reg } elif g.self_reg != 0 { new_self = alloc_tmp(g, 8); st64_fp(g, g.self_reg, new_self) } else { new_self = g.self_off } }
   else:
    base = sm.ctx.exprs[ex.a].a; be = sm.ctx.exprs[base]; bei = sm.einfo[base]
-   if sm.is_ptr(bei.ty) { bp = a64_reg.pinned_read(g, base); if bp >= 19 || (bp != 0 && b_cf && all_cf) { new_sreg = bp } else { a64_expr.emit_val(g, base, 0); new_self = alloc_tmp(g, 8, 8); st64_fp(g, 0, new_self) } }
+   if sm.is_ptr(bei.ty) { bp = a64_reg.pinned_read(g, base); if bp >= 19 || (bp != 0 && b_cf && all_cf) { new_sreg = bp } else { a64_expr.emit_val(g, base, 0); new_self = alloc_tmp(g, 8); st64_fp(g, 0, new_self) } }
    elif be.kind == EK_IDENT && bei.rk == RK_SELF_FIELD && sm.sfields[sm.structs[bei.r1].f_s + bei.r2].off == 0 && (g.self_reg >= 19 || (g.self_reg != 0 && b_cf && all_cf)) { new_sreg = g.self_reg }
-   else { a64_expr.emit_addr(g, base); new_self = alloc_tmp(g, 8, 8); st64_fp(g, 0, new_self) }
+   else { a64_expr.emit_addr(g, base); new_self = alloc_tmp(g, 8); st64_fp(g, 0, new_self) }
  b_reg uint[16]; b_off uint[16]; b_sp_p uint[16]; b_sp_l uint[16]; sp_ex_ty uint[32]; sp_ex_off uint[32]; sp_ex_reg uint[32]; sp_ex_n = 0
  for pi..f.par_n { b_reg[pi] = 0; b_off[pi] = 0; b_sp_p[pi] = NO; b_sp_l[pi] = NO }
  for ai..ex.ival:
@@ -214,12 +214,12 @@ try_inline_void_wide(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses allo
   if !pmut && rest_cf && (pr_ok || is_loc) && (avei.ty == pt || (sm.is_ptr(avei.ty) && sm.is_ptr(pt))) { b_reg[pi] = if pr_ok: pr else: 0; b_off[pi] = if pr_ok: 0 else: g.loc_off[avei.r1]; continue }
   p0 = g.a.pos(); a64_expr.emit_coerce(g, av, pt, 0)
   if b_cf && rest_cf && g.esp + 2 < g.esp_lim { xr = 9 + g.esp; g.esp++; a64_opt3.mov_norm_from_x0(g, xr, p0, pt); b_reg[pi] = xr; continue }
-  sl = alloc_tmp(g, 8, 8); st_fp_scalar(g, 0, sl, pt); b_off[pi] = sl
+  sl = alloc_tmp(g, 8); st_fp_scalar(g, 0, sl, pt); b_off[pi] = sl
  need_ln = f.nlocals + sp_ex_n; old_ln = g.loc_ty.len; keep = if old_ln < need_ln: old_ln else: need_ln; sv_ty uint[64]; sv_off uint[64]; sv_reg uint[64]; sv_np byte[64]
  for i..keep { sv_ty[i] = g.loc_ty[i]; sv_off[i] = g.loc_off[i]; sv_reg[i] = g.loc_reg[i]; sv_np[i] = g.loc_nopin[i] }
  while g.loc_ty.len < need_ln { g.loc_ty.push(T_U64); g.loc_off.push(0); g.loc_reg.push(0); g.loc_nopin.push(1) }
  for pi..f.par_n { g.loc_ty[pi] = sm.fparams[f.par_s + pi].ty; g.loc_off[pi] = b_off[pi]; g.loc_reg[pi] = b_reg[pi]; g.loc_nopin[pi] = 0 }
- for li in f.par_n..f.nlocals { lt = if sc.loc_tys[li] != 0: sc.loc_tys[li] else: T_U64; g.loc_ty[li] = lt; g.loc_nopin[li] = 0; if b_cf && g.esp + 2 < g.esp_lim { g.loc_reg[li] = 9 + g.esp; g.esp++; g.loc_off[li] = 0 } else { sl = alloc_tmp(g, 8, 8); g.loc_reg[li] = 0; g.loc_off[li] = sl } }
+ for li in f.par_n..f.nlocals { lt = if sc.loc_tys[li] != 0: sc.loc_tys[li] else: T_U64; g.loc_ty[li] = lt; g.loc_nopin[li] = 0; if b_cf && g.esp + 2 < g.esp_lim { g.loc_reg[li] = 9 + g.esp; g.esp++; g.loc_off[li] = 0 } else { sl = alloc_tmp(g, 8); g.loc_reg[li] = 0; g.loc_off[li] = sl } }
  for ei2..sp_ex_n { ix = f.nlocals + ei2; g.loc_ty[ix] = sp_ex_ty[ei2]; g.loc_off[ix] = sp_ex_off[ei2]; g.loc_reg[ix] = sp_ex_reg[ei2]; g.loc_nopin[ix] = 0 }
  old_sp = g.sp_ptr.len; sp_keep = if old_sp < f.par_n: old_sp else: f.par_n; sv_spp uint[16]; sv_spl uint[16]
  for i..sp_keep { sv_spp[i] = g.sp_ptr[i]; sv_spl[i] = g.sp_len[i] }
@@ -258,7 +258,7 @@ try_fast_memcpy(g *AGen, eid uint) bool uses alloc mem:
  t1 = sm.einfo[a1].ty; t2 = sm.einfo[a2].ty
  if a64_reg.can_simple(sm, a1, t1) && a64_reg.can_simple(sm, a2, t2) && a64_reg.pinned_read(g, a1) != 0 && a64_reg.pinned_read(g, a2) != 0 && a64_reg.pinned_read(g, a2) != 1:
   a64_expr.emit_val(g, a0, 0); _= a64_reg.try_emit_simple(g, a1, 1); _= a64_reg.try_emit_simple(g, a2, 2)
- else { s0 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a0, 0); st64_fp(g, 0, s0); s1 = alloc_tmp(g, 8, 8); a64_expr.emit_val(g, a1, 0); st64_fp(g, 0, s1); a64_expr.emit_val(g, a2, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, s0); ld64_fp(g, 1, s1) }
+ else { s0 = alloc_tmp(g, 8); a64_expr.emit_val(g, a0, 0); st64_fp(g, 0, s0); s1 = alloc_tmp(g, 8); a64_expr.emit_val(g, a1, 0); st64_fp(g, 0, s1); a64_expr.emit_val(g, a2, 0); g.a.mov_reg(2, 0); ld64_fp(g, 0, s0); ld64_fp(g, 1, s1) }
  a = &g.a; j_z = a.reserve(); a.cmp(0, 1); j_eq = a.reserve(); a.cmp_imm(2, 512); j_hi = a.reserve(); a.sub(16, 0, 1); a.cmp(16, 2); j_ov = a.reserve(); a.cmp_imm(2, 32); j_lt32 = a.reserve()
  lp32 = a.pos(); a.ldp_off(14, 15, 1, 0); a.ldp_off(16, 17, 1, 16); a.stp_off(14, 15, 0, 0); a.stp_off(16, 17, 0, 16); a.add_imm(1, 1, 32); a.add_imm(0, 0, 32); a.sub_imm(2, 2, 32); a.cmp_imm(2, 32); a.b_cc(CC_HS, (lp32 as int) - (a.pos() as int))
  j_z2 = a.reserve(); a.patch_cc_here(j_lt32, CC_LO); a.cmp_imm(2, 16); j_lt16 = a.reserve()

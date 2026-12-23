@@ -287,7 +287,7 @@ main() uses alloc:
     d = report('import std/par\nmain() uses alloc sync panic:\n'
                ' s=par.shared(1); _=s.take_last()\n t=par.shared(2); t.close()\n'
                ' u=par.shared_lock(3); _=u.take_last()\n v=par.shared_lock(4); v.close()\n'
-               ' o=par.oneshot<uint>(); o.send(5); _=o.recv()\n q=par.oneshot<uint>(); _=q.try_recv()\n')
+               ' o=par.oneshot<uint>(); o.send(5); _=o.recv(); o.close()\n q=par.oneshot<uint>(); _=q.try_recv(); q.close()\n')
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
     assert {"par.Shared.take_last", "par.SharedLock.take_last"} <= sites, sites

@@ -177,12 +177,30 @@ can_inline_void_wide_cf(sm *Sema, cur_fn, eid uint) bool uses mem:
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ci = sm.einfo[ex.a]; if ci.rk != RK_FN || ei.rk == RK_PUSH_FSTR || sm.fns[ci.r1].par_n <= 4 { return false }
  sc = VwScan{body_cf=true}; _scan_vw_call(sm, cur_fn, eid, ex, ci, &sc) && sc.body_cf && sc.par_mut == 0
 
+// Match by parameter slot so named arguments cannot disguise a permutation.
+_forward_target(sm *Sema, f FnInfo) ?uint uses mem:
+ st = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if st.kind != SK_EXPR: return none
+ ex = sm.ctx.exprs[st.a]
+ if ex.kind != EK_CALL || ex.ival != f.par_n || sm.einfo[ex.a].rk != RK_FN: return none
+ to = &sm.fns[sm.einfo[ex.a].r1]
+ if to.par_n != f.par_n || to.ret != T_VOID || to.fallible || to.recv != NO: return none
+ for i..f.par_n:
+  arg = sm.call_arg(st.a, i); v = &sm.einfo[arg]; pt = sm.fparams[to.par_s + i].ty
+  if sm.ctx.exprs[arg].kind != EK_IDENT || v.rk != RK_LOCAL || v.r1 != i: return none
+  if v.ty != pt && !sm.same_view(v.ty, pt): return none
+ ex.a
+
 /// Inlines loop-called / wide void helpers & 1-stmt forwarding methods (up to 16 params, 32 locals, early returns) with zero-copy invariant arg binding.
 try_inline_void_wide(g *AGen, eid uint, ex Expr, ei, ci ExprInfo) bool uses alloc mem:
  sm = g.sm; is_m = ci.rk == RK_METHOD; sc = VwScan{body_cf=true}
  if !_scan_vw_call(sm, g.cur_fn, eid, ex, ci, &sc): return false
  fid = ci.r1; f = sm.fns[fid]; is_fwd = f.body_n == 1 && sc.stmts <= 2
  if (g.loops.len == 0 && !is_fwd) || (!sc.body_cf && ((g.leaf_mask & 64) != 0 || g.esp != 0)) || (!is_fwd && (f.par_n <= 4 || (!sc.body_cf && f.par_n <= 8))): return false
+ if g.release && is_fwd && !is_m && !sc.body_cf:
+  if dest = _forward_target(sm, f):
+   ex.a = dest
+   a64_call.emit_fn_call(g, ex, ei, sm.einfo[dest], 0, false); return true
  sv_tcur = g.tcur; sv_esp = g.esp; sv_lm = g.leaf_mask; b_cf = sc.body_cf
  new_self = 0; new_sreg = 0
  if is_m:

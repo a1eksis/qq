@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+from direct_host import direct_runner
 from torture_backends import COMPAT_SUITES, ROOT, TARGETS, run_suite_differential
 
 HIGHLEVEL_BACKENDS = {
@@ -20,8 +21,69 @@ HIGHLEVEL_BACKENDS = {
 BORROWED_TEST = "recursive calls keep borrowed objects alive"
 
 
-def run_features_case(qq: Path, target: str, release: bool, timeout: float) -> str | None:
+def run_features_case(qq: Path, target: str, release: bool, timeout: float, tmp: Path) -> str | None:
+    mode = "release" if release else "dev"
     flags = ["--release"] if release else []
+    runner = direct_runner(target, ROOT)
+    # Cross-target binaries need an explicit user-mode runner when binfmt_misc is absent.
+    if runner:
+        src = tmp / f"features_borrowed_{target}_{mode}.qq"
+        out = tmp / f"features_borrowed_{target}_{mode}.bin"
+        src.write_text(
+            "struct Point: x,y uint\n"
+            "_previous_frame(p *uint, n uint) uint:\n"
+            " s []uint = [n]\n"
+            " if n > 0: return _previous_frame(&s[0], n-1)\n"
+            " *p\n"
+            "_previous_argument(p *uint, n, prev uint) uint:\n"
+            " if n > 0: return _previous_argument(&[n][0], n-1, *p)\n"
+            " prev\n"
+            "_previous_argument_add(p *uint, n, prev uint) uint:\n"
+            " if n > 0: return 1 + _previous_argument_add(&[n][0], n-1, *p)\n"
+            " prev\n"
+            "Point._slot() *uint: &x\n"
+            "_reused_frame(p *uint, n uint) bool:\n"
+            " q = Point{}._slot()\n"
+            " if n > 0: return _reused_frame(q, n-1)\n"
+            " p == q\n"
+            "_made_point() Point: Point{}\n"
+            "_returned_frame(p *uint, n uint) bool:\n"
+            " q = _made_point()._slot()\n"
+            " if n > 0: return _returned_frame(q, n-1)\n"
+            " p == q\n"
+            "_scalar_frame(p *uint, n uint) bool:\n"
+            " q = &(n+1)\n"
+            " if n > 0: return _scalar_frame(q, n-1)\n"
+            " p == q\n"
+            "main():\n"
+            " x = 4\n"
+            " assert(_previous_frame(&x, 2) == 1)\n"
+            " assert(_previous_argument(&x, 2, 0) == 2)\n"
+            " assert(!_reused_frame(&x, 2))\n"
+            " assert(_previous_argument_add(&x, 2, 0) == 4)\n"
+            " assert(!_returned_frame(&x, 2))\n"
+            " assert(!_scalar_frame(&x, 2))\n",
+            encoding="utf-8",
+        )
+        try:
+            built = subprocess.run(
+                [str(qq), "build", "-t", target, *flags, "-o", str(out), str(src)],
+                cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, timeout=timeout,
+            )
+            if built.returncode != 0:
+                detail = (built.stdout + built.stderr).strip().splitlines()
+                return f"features.qq {target} {mode} build failed: {detail[-1] if detail else 'no output'}"
+            result = subprocess.run(
+                [*runner, str(out)], cwd=ROOT, env=os.environ.copy(),
+                capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return f"features.qq {target} {mode} timed out"
+        if result.returncode != 0:
+            detail = (result.stdout + result.stderr).strip().splitlines()
+            return f"features.qq {target} {mode} failed: {detail[-1] if detail else 'no output'}"
+        print(f"features.qq borrowed-temporary case: {target} {mode} PASS")
+        return None
     command = [
         str(qq), "test", "--json", "-t", target, *flags,
         "-k", BORROWED_TEST, "tests/qq/features.qq",
@@ -32,17 +94,17 @@ def run_features_case(qq: Path, target: str, release: bool, timeout: float) -> s
             text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return f"features.qq {target} {'release' if release else 'dev'} timed out"
+        return f"features.qq {target} {mode} timed out"
     if result.returncode != 0:
         detail = (result.stdout + result.stderr).strip().splitlines()
-        return f"features.qq {target} {'release' if release else 'dev'} failed: {detail[-1] if detail else 'no output'}"
+        return f"features.qq {target} {mode} failed: {detail[-1] if detail else 'no output'}"
     try:
         report = json.loads(result.stdout)
     except ValueError:
         return f"features.qq returned invalid JSON: {result.stdout[:160]}"
     if report.get("total") != 1 or report.get("passed") != 1 or report.get("failed") != 0:
         return f"features.qq unexpected test result: {result.stdout.strip()}"
-    print(f"features.qq borrowed-temporary case: {target} {'release' if release else 'dev'} PASS")
+    print(f"features.qq borrowed-temporary case: {target} {mode} PASS")
     return None
 
 
@@ -79,14 +141,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             for name, code in COMPAT_SUITES.items()
         ]
-
-    feature_failures = [
-        error for error in (
-            run_features_case(Path(args.qq).resolve(), target, release, args.timeout)
-            for target in ("x86_64-linux", "aarch64-linux", "wasm32")
-            for release in (False, True)
-        ) if error
-    ]
+        feature_failures = [
+            error for error in (
+                run_features_case(Path(args.qq).resolve(), target, release, args.timeout, tmp)
+                for target in ("x86_64-linux", "aarch64-linux", "wasm32")
+                for release in (False, True)
+            ) if error
+        ]
 
     passed = report["passed_targets"]
     total = report["total_targets"]

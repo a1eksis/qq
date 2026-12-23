@@ -409,16 +409,8 @@ try_neon_f64_pair(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses allo
 _load_parse_str(g *AGen, a0 uint) uint uses alloc mem:
  sm = g.sm; cur = a0; e0 = sm.ctx.exprs[a0]
  if e0.kind == EK_CAST && drop_plan.expr_acts(sm, a0).1 == 0 && !drop_plan.has_temp(sm, a0):
-  bt = sm.tys[sm.einfo[e0.b].ty]
-  if bt.kind == K_STR || bt.kind == K_BYTES || (bt.kind == K_SLICE && sm.ty_size(bt.a) == 1): cur = e0.b
- ex = sm.ctx.exprs[cur]; ei = sm.einfo[cur]
- if ex.kind == EK_IDENT && ei.rk == RK_LOCAL && sm.tys[ei.ty].kind != K_ARRAY:
-  lid = ei.r1
-  if is_sp_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); ld_loc(g, 15, g.sp_len[lid], T_U64); return 0 }
-  if is_ptr_param(g, lid) { ld_loc(g, 14, g.sp_ptr[lid], T_U64); g.a.ldp_off(14, 15, 14, 0); return 0 }
-  doff = g.loc_off[lid]
-  if doff <= 504 && (doff & 7) == 0 { g.used_fp = true; if g.frameless || g.compact_sp { g.bail_fp = true }; g.a.ldp_off(14, 15, 29, doff as int) } else { fp_addr(g, 14, doff); g.a.ldp_off(14, 15, 14, 0) }
-  return 0
+  if sm.is_str_like(sm.einfo[e0.b].ty): cur = e0.b
+ ex = sm.ctx.exprs[cur]
  if ex.kind == EK_SLICE && ex.c != NO:
   bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
   if bty.kind == K_PTR && sm.vec_buf_elem(bt) == NO && sm.ty_size(bty.a) == 1 && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
@@ -433,7 +425,7 @@ _load_parse_str(g *AGen, a0 uint) uint uses alloc mem:
     if lr != 0: g.a.add(14, bp, lr) elif limm == 0: g.a.mov_reg(14, bp) else: g.a.add_sub_const(14, bp, limm, 16, false)
     if k == 16: return 16
     if k <= 0xfff { g.a.movz(15, k, 0) }; return 0
- a64_expr.emit_coerce(g, a0, T_STR, 0); g.a.ldp_off(14, 15, 0, 0); 0
+ a64_scan.load_pair(g, cur); 0
 
 _emit_neon_dec16(g *AGen) uint uses alloc:
  g.a.emit(0x6e30a802); g.a.emit(0x1e260050); g.a.cmp_imm(16, 9); j_bad = g.a.reserve()

@@ -25,49 +25,20 @@ _load_local(g *AGen,lid uint):
    fp_addr(g,14,off)
    g.a.ldp_off(14,15,14,0)
 
-// Loads `s[..hi]`, `s[lo..]`, or `s[lo..hi]` directly into `(x14, x15)` with bounds checks and zero stack temp.
-_load_slice(g *AGen,eid uint) bool:
- sm=g.sm; ex=sm.ctx.exprs[eid]
- if ex.kind!=EK_SLICE || drop_plan.has_temp(sm,eid) || !sm.is_str_like(sm.einfo[ex.a].ty): return false
- ae=sm.ctx.exprs[ex.a]; aei=sm.einfo[ex.a]
- if ae.kind!=EK_IDENT || aei.rk!=RK_LOCAL: return false
- if (ex.b!=NO && (sm.einfo[ex.b].ty!=T_U64 || !a64_opt.is_call_free(sm,g.cur_fn,ex.b))) || (ex.c!=NO && (sm.einfo[ex.c].ty!=T_U64 || !a64_opt.is_call_free(sm,g.cur_fn,ex.c))): return false
- lid=aei.r1
- if ex.b==NO && ex.c!=NO:
-  rhi=a64_reg.pinned_read(g,ex.c)
-  if rhi!=0 && rhi!=14 && rhi!=15: _load_local(g,lid)
-  elif a64_reg.can_simple(sm,ex.c,T_U64) { _load_local(g,lid); _=a64_reg.try_emit_simple(g,ex.c,0); rhi=0 }
-  else { a64_expr.emit_coerce(g,ex.c,T_U64,0); _load_local(g,lid); rhi=0 }
-  if !g.unchecked { g.a.cmp(rhi,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
-  g.a.mov_reg(15,rhi); return true
- if ex.b!=NO && ex.c==NO:
-  rlo=a64_reg.pinned_read(g,ex.b)
-  if rlo!=0 && rlo!=14 && rlo!=15: _load_local(g,lid)
-  elif a64_reg.can_simple(sm,ex.b,T_U64) { _load_local(g,lid); _=a64_reg.try_emit_simple(g,ex.b,0); rlo=0 }
-  else { a64_expr.emit_coerce(g,ex.b,T_U64,0); _load_local(g,lid); rlo=0 }
-  if !g.unchecked { g.a.cmp(rlo,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
-  g.a.add(14,14,rlo); g.a.sub(15,15,rlo); return true
- if ex.b!=NO && ex.c!=NO:
-  if !a64_reg.can_simple(sm,ex.b,T_U64) || !a64_reg.can_simple(sm,ex.c,T_U64): return false
-  _load_local(g,lid)
-  rlo=a64_reg.pinned_read(g,ex.b); if rlo in 0,14,15 { _=a64_reg.try_emit_simple(g,ex.b,0); rlo=0 }
-  rhi=a64_reg.pinned_read(g,ex.c); if rhi in 0,14,15 || rhi==rlo { _=a64_reg.try_emit_simple(g,ex.c,1); rhi=1 }
-  if !g.unchecked { g.a.cmp(rhi,15); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0); g.a.cmp(rlo,rhi); a64_chk.emit_trap_br(g,a64_chk.TRAP_BOUNDS,CC_HI,0) }
-  g.a.add(14,14,rlo); g.a.sub(15,rhi,rlo); return true
- _load_local(g,lid); true
-
-_load_pair(g *AGen,eid uint):
+pkg load_pair(g *AGen,eid uint):
  sm=g.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]
  if ex.kind==EK_STR:
   ro=intern_ro(g,ex.s)
   a64_rt.emit_ro_addr(&g.a,14,ro)
   g.a.mov_imm64(15,ex.s.len)
- elif ex.kind==EK_SLICE && _load_slice(g,eid): return
- elif ex.kind==EK_IDENT && ei.rk==RK_LOCAL: _load_local(g,ei.r1)
- else:
-  if a64_expr.is_addr(g,eid): a64_expr.emit_addr(g,eid)
-  else: a64_expr.emit_val(g,eid,0)
-  g.a.ldp_off(14,15,0,0)
+  return
+ if ex.kind==EK_IDENT && ei.rk==RK_LOCAL && sm.is_str_like(ei.ty) { _load_local(g,ei.r1); return }
+ if ex.kind==EK_SLICE && !drop_plan.has_temp(sm,eid) && sm.is_str_like(sm.einfo[ex.a].ty):
+  if pair=a64_chk.local_slice_pair(g,eid,ex,1) { g.a.mov_reg(14,pair.0); g.a.mov_reg(15,pair.1); return }
+ // Buf and Vec values start with a view. For pointers, use the pointee.
+ if sm.tys[ei.ty].kind==K_ARRAY: a64_expr.emit_coerce(g,eid,T_STR,0)
+ else: a64_expr.emit_val(g,eid,0)
+ g.a.ldp_off(14,15,0,0)
 
 _store_view(g *AGen,lid,len_reg uint):
  off=g.loc_off[lid]
@@ -148,7 +119,7 @@ pkg try_fast_unpack(g *AGen,sid uint,redirect uint=NO) bool:
  if g.esp!=0: return false
  sm=g.sm
  p=bk_util.split_plan(sm,sid,redirect) else return false
- _load_pair(g,p.src)
+ load_pair(g,p.src)
  empty,miss=_scan(g,bk_util.OptU{ok=true v=p.ch},p.rev)
  if p.left!=NO: _store_view(g,p.left,0)
  if p.right!=NO:
@@ -211,7 +182,7 @@ pkg try_inline_idx_byte(g *AGen,eid uint) bool:
  s=sm.call_arg(eid,0)
  sl=sm.ctx.exprs[s]
  base=if sl.kind==EK_SLICE: sl.a else: s
- _load_pair(g,base)
+ load_pair(g,base)
  if sl.kind==EK_SLICE:
   r=a64_reg.pinned_read(g,sl.b)
   if r in 0,14,15:

@@ -219,18 +219,20 @@ _read_only_bound(sm *tys.Sema, id uint) bool uses mem:
 _bound_reg(g *AGen, id uint) uint:
  if id == NO: 31 elif a64_reg.is_noop_cast(g.sm, g.sm.einfo[id].ty, tys.T_U64): a64_reg.pinned_read(g, id) else: 0
 
-/// Slice a register pair or the pointer and length of a local slice, Vec or Buf.
-_local_slice(g *AGen, eid uint, ex Expr, lid, esz, d, dst uint) bool uses alloc mem:
- sm = g.sm; ptr = 14; len = 16; off = g.loc_off[lid]
+/// Return the registers holding a local slice, Vec or Buf subview.
+pkg local_slice_pair(g *AGen, eid uint, ex Expr, esz uint) ?(uint,uint) uses alloc mem:
+ sm = g.sm; base = sm.einfo[ex.a]
+ if sm.ctx.exprs[ex.a].kind != EK_IDENT || base.rk != tys.RK_LOCAL: return none
+ lid = base.r1; ptr = 14; len = 16; off = g.loc_off[lid]
  split = is_sp_param(g, lid)
  if split:
   ptr = g.loc_reg[g.sp_ptr[lid]]; len = g.loc_reg[g.sp_len[lid]]
-  if ptr == 0 || len == 0: return false
- elif off == 0 || off > 504 || (off & 7) != 0 || is_ptr_param(g, lid) || is_sroa_loc(g, lid) || g.loc_reg[lid] != 0: return false
- if !_read_only_bound(sm, ex.b) || !_read_only_bound(sm, ex.c): return false
+  if ptr == 0 || len == 0: return none
+ elif off == 0 || off > 504 || (off & 7) != 0 || is_ptr_param(g, lid) || is_sroa_loc(g, lid) || g.loc_reg[lid] != 0: return none
+ if !_read_only_bound(sm, ex.b) || !_read_only_bound(sm, ex.c): return none
  lo = _bound_reg(g, ex.b); hi = _bound_reg(g, ex.c)
  save = lo == 0 && hi == 0
- if save && g.esp >= g.esp_lim: return false
+ if save && g.esp >= g.esp_lim: return none
  if lo == 0:
   p0 = g.a.pos(); emit_coerce(g, ex.b, tys.T_U64, 0)
   lo = if save: 9 + g.esp else: 17; a64_opt3.mov_from_x0(&g.a, lo, p0)
@@ -251,8 +253,7 @@ _local_slice(g *AGen, eid uint, ex Expr, lid, esz, d, dst uint) bool uses alloc 
   else: g.a.sub(15, count, lo)
   emit_scale_add(&g.a, 14, ptr, lo, 16, esz); ptr = 14; count = 15
  elif check && hi != 31 { g.a.cmp(hi, len); emit_trap_br(g, TRAP_BOUNDS, a64_asm.CC_HI, 0) }
- store_slice(g, d, dst, ptr, count)
- true
+ (ptr, count)
 
 /// Emits `EK_SLICE` (`a[lo..hi]`) into `dst` (or a new 16B stack slot), returning its address in `X0`.
 /// For non-pointer sequences when `!g.unchecked`, enforces `lo <=u hi && hi <=u len` (`TRAP_BOUNDS`).
@@ -261,8 +262,8 @@ emit_slice(g *AGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  sm = g.sm; bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO; raw = bty.kind == tys.K_PTR && !is_vb
  esz = sm.ty_size(sm.elem_ty(ty))
  if raw && a64_opt3.try_raw_slice(g, ex, esz, d, dst): return
- if (sm.is_slice_like(bt) || (bty.kind == tys.K_STRUCT && is_vb)) && sm.ctx.exprs[ex.a].kind == EK_IDENT && sm.einfo[ex.a].rk == tys.RK_LOCAL:
-  if _local_slice(g, eid, ex, sm.einfo[ex.a].r1, esz, d, dst): return
+ if sm.is_slice_like(bt) || (bty.kind == tys.K_STRUCT && is_vb):
+  if pair = local_slice_pair(g, eid, ex, esz) { store_slice(g, d, dst, pair.0, pair.1); return }
  // Fast path for unchecked raw-pointer `ptr[0..len]` (e.g. `_sstr`): zero stack spills.
  if raw && (ex.b == NO || a64_reg.small_imm(sm, ex.b) == 0) && ex.c != NO && g.esp < g.esp_lim && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
   pr = a64_reg.pinned_read(g, ex.a)

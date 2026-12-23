@@ -92,7 +92,9 @@ main() uint uses io alloc panic:
  if os.argc()==24 || os.argc()==25:
   assert(os.argv(1)=="one two" && os.argv(2)=="" && os.argv(3)=="a\"b\\c" && os.argv(4)=="tail \\")
   assert(os.argv(os.argc()-1)=="log")
-  if os.argc()==25 { puts("child out"); eputs("child err"); exit(0x17f) }
+  if os.argc()==25:
+   msg byte[9]=['c','h','i','l','d',' ','o','u','t']
+   puts(msg); eputs("child err"); exit(0x17f)
   return 0x17f
  assert(os.argc()==4 && cpu_count()>0)
  assert(os.temp_dir()==os.argv(1))

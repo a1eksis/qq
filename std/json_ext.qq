@@ -364,18 +364,19 @@ pretty_valid(s str,indent uint) str.Buf uses alloc:
 const _SWAR_ONES = 0x0101_0101_0101_0101; const _SWAR_HIGH = 0x8080_8080_8080_8080
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
 
-_u64_le(p const *byte,o uint) uint:
+pkg u64_le(p const *byte,o uint) uint uses mem:
  (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 
-_str_marks(w uint) uint:
- (w-0x2020_2020_2020_2020)|((w^0x2222_2222_2222_2222)-_SWAR_ONES)|((w^0x5c5c_5c5c_5c5c_5c5c)-_SWAR_ONES)
+// XOR 2 permutes controls 0..31 and maps the quote to 32. Only the first flagged byte is exact.
+pkg str_marks(w uint) uint:
+ (((w^0x0202_0202_0202_0202)-0x2121_2121_2121_2121)|((w^0x5c5c_5c5c_5c5c_5c5c)-_SWAR_ONES))&~w&_SWAR_HIGH
 
 pkg push_str_esc(b *str.Buf,s str,i,o uint,close_quote bool=true) uses alloc:
  n=s.len
  trust:
   sp=s.ptr as const *byte; bp=b.ptr; cap=b.cap; run=i
   while i<n:
-   while n-i>=8 { w=_u64_le(sp,i); m=_str_marks(w)&(~w)&_SWAR_HIGH; if m!=0 { i+=ctz(m)>>3; break }; i+=8 }
+   while n-i>=8 { w=u64_le(sp,i); m=str_marks(w); if m!=0 { i+=ctz(m)>>3; break }; i+=8 }
    if i>=n: break
    c=sp[i]
    if c=='"'||c=='\\'||c<0x20:
@@ -397,10 +398,10 @@ pkg push_str(b *str.Buf,s str) uses alloc:
   if n==0 { bp[o]='"'; b.len=o+1; return }
   if n<8 { while i<n { c=sp[i]; if c<0x20||c=='"'||c=='\\': break; bp[o+i]=c; i++ }; if i==n { bp[o+n]='"'; b.len=o+n+1; return } }
   else:
-   while n-i>=8 { w=_u64_le(sp,i); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+i,sp+i,8); i+=8 }
+   while n-i>=8 { w=u64_le(sp,i); if str_marks(w)!=0: break; memcpy(bp+o+i,sp+i,8); i+=8 }
    if n-i<8:
     if i==n { bp[o+n]='"'; b.len=o+n+1; return }
-    w=_u64_le(sp,n-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+n-8,sp+n-8,8); bp[o+n]='"'; b.len=o+n+1; return }
+    w=u64_le(sp,n-8); if str_marks(w)==0 { memcpy(bp+o+n-8,sp+n-8,8); bp[o+n]='"'; b.len=o+n+1; return }
  push_str_esc(b,s,i,o+i)
 
 pkg push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
@@ -412,16 +413,16 @@ pkg push_kv_str(b *str.Buf,first bool,k,v str) uses alloc:
    bp=b.ptr; if !first { bp[o]=','; o++ }; bp[o]='"'; o++; kp=k.ptr as const *byte
    if kn<8 { while ki<kn { c=kp[ki]; if c<0x20||c=='"'||c=='\\': break; bp[o+ki]=c; ki++ } }
    else:
-    while kn-ki>=8 { w=_u64_le(kp,ki); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+ki,kp+ki,8); ki+=8 }
-    if kn-ki<8&&ki<kn { w=_u64_le(kp,kn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+kn-8,kp+kn-8,8); ki=kn } }
+    while kn-ki>=8 { w=u64_le(kp,ki); if str_marks(w)!=0: break; memcpy(bp+o+ki,kp+ki,8); ki+=8 }
+    if kn-ki<8&&ki<kn { w=u64_le(kp,kn-8); if str_marks(w)==0 { memcpy(bp+o+kn-8,kp+kn-8,8); ki=kn } }
    o+=ki
    if ki<kn: k_esc=true
    else:
     bp[o]='"'; bp[o+1]=':'; bp[o+2]='"'; o+=3; vp=v.ptr as const *byte
     if vn<8 { while vi<vn { c=vp[vi]; if c<0x20||c=='"'||c=='\\': break; bp[o+vi]=c; vi++ } }
     else:
-     while vn-vi>=8 { w=_u64_le(vp,vi); if (_str_marks(w)&(~w)&_SWAR_HIGH)!=0: break; memcpy(bp+o+vi,vp+vi,8); vi+=8 }
-     if vn-vi<8&&vi<vn { w=_u64_le(vp,vn-8); if (_str_marks(w)&(~w)&_SWAR_HIGH)==0 { memcpy(bp+o+vn-8,vp+vn-8,8); vi=vn } }
+     while vn-vi>=8 { w=u64_le(vp,vi); if str_marks(w)!=0: break; memcpy(bp+o+vi,vp+vi,8); vi+=8 }
+     if vn-vi<8&&vi<vn { w=u64_le(vp,vn-8); if str_marks(w)==0 { memcpy(bp+o+vn-8,vp+vn-8,8); vi=vn } }
     o+=vi; if vi==vn { bp[o]='"'; b.len=o+1; return }
   if k_esc { push_str_esc(b,k,ki,o); b.push_byte(':'); push_str(b,v) } else: push_str_esc(b,v,vi,o)
   return

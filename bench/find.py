@@ -219,7 +219,49 @@ pkg Box.hidden() uint: HIDDEN
     assert 1 <= len(real) <= 5 and real[0]["name"] == "Buf.push"
     assert [f"std/str.qq:{r['line']} {r['sig']}" for r in real] == run("find", "Buf.push", std=std).splitlines()
     sigs = run("std", "str", std=std).splitlines()
-    assert all(f"{r['sig']}:{r['line']}" in sigs for r in real)
+    assert all(any(line.startswith(f"{r['sig']}:{r['line']}") for line in sigs) for r in real), sigs
+    assert sigs[1].startswith("/// String inspection"), sigs[:3]
+    assert any("parse_i64(s str) int!badint:" in line and "/// Parses a signed decimal" in line for line in sigs), sigs
+    assert any("struct Buf {len, cap}:" in line and "ptr" not in line for line in sigs), sigs
+
+    # Variadic `qq std <m1> <m2> ...` (text + JSON, dedup, clean public view, --all, errors).
+    multi_txt = run("std", "http", "json", "par", std=std)
+    assert "# dir: " in multi_txt and "\nhttp.qq\n" in multi_txt and "\njson.qq\n" in multi_txt and "\npar.qq\n" in multi_txt, multi_txt[:400]
+    assert "struct SharedLock<T>:" in multi_txt and "ArcLockBox" not in multi_txt and "AddArg" not in multi_txt and "FibArg" not in multi_txt
+    assert "RState" not in multi_txt and "/// RFC 9112 HTTP/1.1" in multi_txt and "/// Structured & data-parallel" in multi_txt
+    par_all = run("std", "par", "--all", std=std)
+    assert "ArcLockBox" in par_all and "AddArg" in par_all
+    multi_json = run("std", "std/json.qq", "par", "json", "--json", std=std)
+    assert [m["name"] for m in multi_json["modules"]] == ["json", "par"], multi_json
+    assert "doc" in multi_json["modules"][0] and "doc" in multi_json["modules"][1]
+    par_structs = {s["name"]: s for s in multi_json["modules"][1]["structs"]}
+    assert "SharedLock" in par_structs and par_structs["SharedLock"].get("opaque") is True and "fields" not in par_structs["SharedLock"]
+    assert not (par_structs.keys() & {"ArcBox", "ArcLockBox", "AddArg", "FibArg", "VoidJob"})
+    for bad_mod, want_rc in (("../etc/passwd", 2), ("no_such_module_xyz", 1)):
+        p = subprocess.run([qq, "std", "json", bad_mod], cwd=wd,
+                           env=dict(os.environ, QQ_STD=str(std)), capture_output=True, text=True, timeout=8)
+        assert p.returncode == want_rc and p.stderr, (bad_mod, p)
+
+    # Variadic multi-query `qq find` (quoted phrases, comma-separated, distinct bare symbols, backwards-compat AND).
+    pair_json = run("find", "read line", "parse u64", "--json", std=std)
+    assert [g["query"] for g in pair_json] == ["read line", "parse u64"], pair_json
+    assert any(h["name"] == "Reader.read_line_into" for h in pair_json[0]["hits"]), pair_json
+    assert any(h["name"] == "parse_u64" for h in pair_json[1]["hits"]), pair_json
+    pair_txt = run("find", "read line", "parse u64", std=std)
+    assert "== read line ==\n" in pair_txt and "\n== parse u64 ==\n" in pair_txt, pair_txt
+    bare_json = run("find", "shared_lock", "reader_file", "parse_u64", "--json", std=std)
+    assert [g["query"] for g in bare_json] == ["shared_lock", "reader_file", "parse_u64"], bare_json
+    assert bare_json[0]["hits"][0]["name"] == "shared_lock"
+    assert bare_json[1]["hits"][0]["name"] == "reader_file"
+    assert any(h["name"] == "parse_u64" for h in bare_json[2]["hits"])
+    comma_json = run("find", "Buf.push,json.obj_get,SharedLock", "--json", std=std)
+    assert [g["query"] for g in comma_json] == ["Buf.push", "json.obj_get", "SharedLock"], comma_json
+    assert comma_json[0]["hits"][0]["name"] == "Buf.push"
+    assert comma_json[1]["hits"][0]["name"] == "obj_get"
+    assert comma_json[2]["hits"][0]["name"] == "SharedLock"
+    # Backwards-compatible multi-word AND query stays flat JSON array `[...]`.
+    rf_bare = run("find", "read", "file", "--json", std=std)
+    assert isinstance(rf_bare, list) and ("fs", "read_all") in [(r["mod"], r["name"]) for r in rf_bare[:2]], rf_bare
     assert run("find", "vec.Vec.push", "--json", std=std)[0]["name"] == "Vec.push"
     moved = run("find", "vec take ownership", "--json", std=std)
     assert [r["name"] for r in moved[:2]] == ["Vec.pop", "Vec.swap_remove"], moved

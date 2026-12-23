@@ -177,7 +177,7 @@ _offer(r Row,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool) uses alloc:
  while j>0&&hits[j-1].score<score { hits[j]=hits[j-1]; j-- }
  hits[j]=Hit{score r.line sp.dup(mod) sp.dup(name) sp.dup(r.sig) sp.dup(r.errs)}
 
-Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
+Index.search_to(terms const *Vec<str>,sp *Pool,as_json bool,out *Buf) bool uses alloc:
  hits=vec.new<Hit>()
  needed=0
  for q in *terms:
@@ -187,7 +187,11 @@ Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
   if a.len==0 || (a.len>=2 && str.eq_ignore_ascii(q[..2],a[..2])): needed|=_pair(q[0],q[1])
  for i..rows.len:
   if (rows[i].prefixes&needed)==needed: _offer(rows[i],terms,&hits,sp)
- render(&hits,true,out)
+ render(&hits,as_json,out)
+ hits.len>0
+
+Index.search(terms const *Vec<str>,sp *Pool,out *Buf) uses alloc:
+ _=search_to(terms,sp,true,out)
 
 Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>,sp *Pool,as_json,keep bool) uses alloc mem:
  m=ctx.mods[mid]; src=ctx.files[m.file].src
@@ -227,11 +231,11 @@ render(hits const *Vec<Hit>,json bool,sb *Buf) uses alloc:
  if json: sb.push_byte(']')
 
 // Both commands stream the same public declarations. Only serve keeps an SDK snapshot.
-Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,str) uses io alloc mem:
- finding=terms.len!=0; hits=vec.new<Hit>(); cnt=0
- li=LineIdx{}
- ctx=ctx_new(); plan=query_cache.new(false)
- toks=vec.new<tok.Tok>(); ind=vec.new<uint>(); psc=prs.scratch_new()
+Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_only bool=false) (str,str) uses io alloc mem:
+ finding=load_only || terms.len!=0; hits=vec.new<Hit>(); cnt=0
+ use li=LineIdx{}
+ use ctx=ctx_new(); use plan=query_cache.new(false)
+ use toks=vec.new<tok.Tok>(); use ind=vec.new<uint>(); psc=prs.scratch_new()
  if as_json && !finding: sb.push_byte('[')
  for fp in *paths:
   if !fs.is_file(fp): continue
@@ -250,8 +254,8 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
   if ctx.errs!=0: psc=prs.scratch_new()
   if finding:
    if ctx.errs!=0: return (nm,"qq find: cannot parse module")
-   if keep: files.push(File{wp.dup(fp) wp.dup(src)})
-   collect(&ctx,mid,&li,terms,&hits,sp,as_json,keep)
+   if keep && !load_only: files.push(File{wp.dup(fp) wp.dup(src)})
+   collect(&ctx,mid,&li,terms,&hits,sp,as_json,keep||load_only)
    continue
   nt = 0; nf = 0; doc.count_pub_ast(&ctx, mid, &nt, &nf)
   if nt == 0 && nf == 0: continue
@@ -263,45 +267,140 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool) (str,
   if mdoc.len > 0 { sb.push(",\"doc\":"); push_jstr(sb, mdoc) }
   sb.push_byte('}')
   cnt++
+ if load_only: return ("","")
  if keep: search(terms,sp,sb)
  elif finding: render(&hits,as_json,sb)
  elif as_json: sb.push_byte(']')
  ("","")
 
-/// `qq std [mod] [--all] [--lines] [--json]`
+_push_words(s str,out *Vec<str>) uses alloc:
+ pos=0
+ while pos<s.len:
+  if str.is_space(s[pos]) { pos++; continue }
+  start=pos
+  while pos<s.len && !str.is_space(s[pos]): pos++
+  out.push(s[start..pos])
+
+_render_batch(idx *Index,queries const *Vec<str>,sp *Pool,as_json bool,sb *Buf) uses alloc:
+ if as_json: sb.push_byte('[')
+ use qt=vec.new<str>()
+ for i..queries.len:
+  q=queries[i]; qt.clear(); _push_words(q,&qt)
+  if as_json:
+   if i>0: sb.push_byte(',')
+   sb.push("{\"query\":"); push_jstr(sb,q); sb.push(",\"hits\":")
+   _=idx.search_to(&qt,sp,true,sb)
+   sb.push_byte('}')
+  else:
+   if i>0: sb.push_byte('\n')
+   sb.push("== "); sb.push(q); sb.push(" ==\n")
+   _=idx.search_to(&qt,sp,false,sb)
+ if as_json: sb.push_byte(']')
+
+_push_query_arg(a str,queries *Vec<str>,multi *bool) uses alloc:
+ if str.contains(a,","):
+  pos=0; parts=0
+  while pos<=a.len:
+   sep=str.index_of_byte(a[pos..],',') ?? (a.len-pos)
+   seg=str.trim(a[pos..pos+sep])
+   if seg.len>0 { queries.push(seg); parts++ }
+   pos+=sep+1
+  if parts>1: *multi=true
+  return
+ q=str.trim(a)
+ if q.len>0: queries.push(q)
+
+_dedup_queries(qs *Vec<str>) uses alloc:
+ use seen=map.str_new()
+ w=0
+ for i..qs.len:
+  q=(*qs)[i]
+  if seen.has(q): continue
+  seen.set(q,1); (*qs)[w]=q; w++
+ qs.truncate(w)
+
+/// Runs single or batched `qq find` queries in one std scan.
+scan_find(sp *Pool,sdir str,as_json bool,raw_args const *Vec<str>,st,n uint) int uses io alloc mem:
+ use queries=vec.new<str>(); use all_terms=vec.new<str>()
+ multi_hint=false; spaced_args=0
+ for a in *raw_args:
+  q=str.trim(a)
+  if q.len>0 && (str.contains(q," ") || str.contains(q,"\t")): spaced_args++
+  _push_query_arg(a,&queries,&multi_hint)
+ if spaced_args>=2: multi_hint=true
+ for q in queries: _push_words(q,&all_terms)
+ if all_terms.len==0: return check_usage(st,n,FIND_USAGE)
+ paths=modules(sp,sdir) !_: return query_error(sdir,"qq find: cannot list directory",as_json)
+ use sb=str.buf_with_cap(paths.len*80+64)
+ use idx=new_index()
+ // Single query: stream directly without retaining the index.
+ if !multi_hint && queries.len==1:
+  name,err=idx.scan(&paths,&all_terms,sp,&sb,as_json,false)
+  if err.len>0: return query_error(name,err,as_json)
+  if as_json: sb.push_byte('\n')
+  io.print(sb.as_str()); return 0
+ // Multi-arg or comma-separated batch: parse std once and score all queries.
+ use no_terms=vec.new<str>()
+ name,err=idx.scan(&paths,&no_terms,sp,&sb,as_json,true,true)
+ if err.len>0: return query_error(name,err,as_json)
+ if multi_hint && queries.len>1:
+  _dedup_queries(&queries)
+  if queries.len>1: _render_batch(&idx,&queries,sp,as_json,&sb)
+  else: _=idx.search_to(&all_terms,sp,as_json,&sb)
+ else:
+  mark=sb.len
+  found=idx.search_to(&all_terms,sp,as_json,&sb)
+  if !found && queries.len>1:
+   _dedup_queries(&queries)
+   if queries.len>1:
+    // Fall back to independent per-query hits only when at least two queries match.
+    use probe=str.buf_new(); use qt=vec.new<str>(); matched=0
+    for q in queries:
+     qt.clear(); _push_words(q,&qt); probe.clear()
+     if idx.search_to(&qt,sp,true,&probe): matched++
+    if matched>=2 { sb.truncate(mark); _render_batch(&idx,&queries,sp,as_json,&sb) }
+ if as_json: sb.push_byte('\n')
+ io.print(sb.as_str())
+ 0
+
+/// `qq std [mod...] [--all] [--lines] [--json]`
 cmd_std(st, n uint) int uses io alloc mem:
- as_json = false; show_all = false; mod_arg = ""
+ as_json = false; show_all = false
+ use mod_args = vec.new<str>()
  for i in st..n:
   a = os.argv(i)
   if a == "--json": as_json = true
   elif a == "--all": show_all = true
   elif a == "--lines": _ = 0
   elif str.starts_with(a, "-"): return err_flag("std", a)
-  elif mod_arg.len == 0: mod_arg = a
-  else { io.eprintln("usage: qq std [mod] [--all] [--lines] [--json]"); return 2 }
- sp = pool_new(); sdir = find_cli_std_dir(&sp)
+  else: mod_args.push(a)
+ use sp = pool_new(); sdir = find_cli_std_dir(&sp)
  if sdir.len == 0 { io.eprintln("qq std: std/ directory not found (set QQ_STD)"); return 1 }
- if mod_arg.len > 0:
-  sub = mod_arg
-  if str.starts_with(sub, "std/"): sub = sub[4..]
-  if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
-  if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
-  fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
-  if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
+ if mod_args.len > 0:
+  use fv = vec.with_cap<str>(mod_args.len)
+  use seen = map.str_new()
+  for mod_arg in mod_args:
+   sub = mod_arg
+   if str.starts_with(sub, "std/"): sub = sub[4..]
+   if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
+   if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { io.eprint("qq std: invalid module: "); io.eprintln(mod_arg); return 2 }
+   fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
+   if fs.path_kind(fp) != fs.PK_FILE { io.eprint("qq std: module not found: "); io.eprintln(mod_arg); return 1 }
+   if seen.has(sub): continue
+   seen.set(sub, 1); fv.push(fp)
   ctx = ctx_new(); defer close_ctx_srcs(&ctx)
-  fv = vec.with_cap<str>(1); fv.push(fp)
   if !parse_files_only(&ctx, &fv): return 1
-  out=doc.format_sigs_ast(&ctx, SigsOpts{lines=true json=as_json only_pub=!show_all})
+  use out = std_view.format_std_modules(&ctx, as_json, show_all)
   io.print(out.as_str()); return 0
- terms=vec.new<str>()
+ use terms=vec.new<str>()
  scan_std(&sp,sdir,as_json,&terms)
 
 scan_std(sp *Pool,sdir str,as_json bool,terms const *Vec<str>) int uses io alloc mem:
  paths=modules(sp,sdir) !_:
   if terms.len>0: return query_error(sdir,"qq find: cannot list directory",as_json)
   io.eprintln("qq std: cannot read std/"); return 1
- sb=str.buf_with_cap(paths.len*80+16)
- idx=new_index()
+ use sb=str.buf_with_cap(paths.len*80+16)
+ use idx=new_index()
  name,err=idx.scan(&paths,terms,sp,&sb,as_json,false)
  if err.len>0: return query_error(name,err,as_json)
  if as_json: sb.push_byte('\n')

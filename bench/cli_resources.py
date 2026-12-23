@@ -337,7 +337,11 @@ def check(qq, tmp):
     assert run("fmt", *files, cwd=tmp) == "".join(run("fmt", f, cwd=tmp) for f in files)
     check_fmt(run, tmp)
     run("std", "--json")
+    run("std", "http", "json", "par")
+    run("std", "http", "json", "--json")
     run("find", "Buf.push", "--json")
+    run("find", "read line", "parse u64")
+    run("find", "shared_lock", "reader_file", "parse_u64", "--json")
     run("find", "--json", code=2)
     hello = "examples/hello.qq"
     for cmd in ("c", "sigs", "m", "map --json --dead", "doc", "v", "safety --json", "x main", "run -t interp"):

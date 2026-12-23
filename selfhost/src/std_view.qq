@@ -1,0 +1,386 @@
+/// Clean, agent-first formatter for `qq std <mod...>`: module headers, inline `///` docs,
+/// internal/test-only type filtering, and opaque-struct hiding.
+
+import ast.*; import doc.*; import pool.*; import sigs.*
+
+_has_doc_above(src str, li const *LineIdx, ln uint) bool:
+ doc.start_line(src, li, ln) < ln
+
+_mark_te(ctx const *Ctx, tid uint, tmap const *map.StrMap, keep *Vec<byte>, skip_ptr bool):
+ if tid == NO || tid >= ctx.tys.len: return
+ te = ctx.tys[tid]; k = te.kind
+ if k == TE_NAMED:
+  if idx = tmap.get(te.s): (*keep)[idx] = 1
+ elif k == TE_GENERIC:
+  if te.s.len == 0:
+   if idx = tmap.get(te.s2): (*keep)[idx] = 1
+  for i..te.b: _mark_te(ctx, ctx.ids[te.a + i], tmap, keep, skip_ptr)
+ elif k == TE_PTR:
+  if !skip_ptr: _mark_te(ctx, te.a, tmap, keep, false)
+ elif k in TE_SLICE, TE_ARRAY, TE_OPT:
+  _mark_te(ctx, te.a, tmap, keep, skip_ptr)
+ elif k in TE_FNPTR, TE_CLOSURE:
+  for i..te.b: _mark_te(ctx, ctx.ids[te.a + i], tmap, keep, skip_ptr)
+  _mark_te(ctx, te.c, tmap, keep, skip_ptr)
+ elif k == TE_TUPLE:
+  for i..te.b: _mark_te(ctx, ctx.ids[te.a + i], tmap, keep, skip_ptr)
+
+_mark_fn_sig(ctx const *Ctx, fd FnDecl, tmap const *map.StrMap, keep *Vec<byte>):
+ for i..fd.par_n: _mark_te(ctx, ctx.params[fd.par_s + i].ty, tmap, keep, false)
+ _mark_te(ctx, fd.ret, tmap, keep, false)
+
+_mark_ptr_targets(ctx const *Ctx, tid uint, tmap const *map.StrMap, out *Vec<byte>):
+ if tid == NO || tid >= ctx.tys.len: return
+ te = ctx.tys[tid]; k = te.kind
+ if k == TE_PTR:
+  _mark_te(ctx, te.a, tmap, out, false)
+ elif k in TE_SLICE, TE_ARRAY, TE_OPT:
+  _mark_ptr_targets(ctx, te.a, tmap, out)
+ elif k in TE_GENERIC, TE_TUPLE:
+  for i..te.b: _mark_ptr_targets(ctx, ctx.ids[te.a + i], tmap, out)
+
+_propagate_types(ctx const *Ctx, m Mod, tdecls const *Vec<uint>, tmap const *map.StrMap, keep *Vec<byte>):
+ n = tdecls.len
+ changed = true
+ while changed:
+  changed = false
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_FN: continue
+   fd = ctx.fndecls[dl.a]
+   if !pub_fn(ctx, m, fd) || fd.recv.len == 0: continue
+   if rid = tmap.get(fd.recv):
+    if (*keep)[rid] == 0: continue
+    before = 0; for k..n: before += (*keep)[k] as uint
+    _mark_fn_sig(ctx, fd, tmap, keep)
+    after = 0; for k..n: after += (*keep)[k] as uint
+    if after > before: changed = true
+  for i..n:
+   if (*keep)[i] == 0: continue
+   dl = ctx.decls[tdecls[i]]
+   before = 0; for k..n: before += (*keep)[k] as uint
+   if dl.kind == DK_STRUCT:
+    for fi..dl.d:
+     fl = ctx.fields[dl.c + fi]
+     if is_priv(fl.name): continue
+     _mark_te(ctx, fl.ty, tmap, keep, true)
+   elif dl.kind == DK_ENUM:
+    for vi..dl.d:
+     v = ctx.variants[dl.c + vi]
+     for fi..v.f_n: _mark_te(ctx, ctx.fields[v.f_s + fi].ty, tmap, keep, true)
+   elif dl.kind == DK_IFACE:
+    for mi..dl.b:
+     im = ctx.imethods[dl.a + mi]
+     for pi..im.par_n: _mark_te(ctx, ctx.params[im.par_s + pi].ty, tmap, keep, false)
+     _mark_te(ctx, im.ret, tmap, keep, false)
+   after = 0; for k..n: after += (*keep)[k] as uint
+   if after > before: changed = true
+
+// Computes which public types (struct/enum/iface) in `m` belong to the public API surface.
+// Keeps documented types, types reachable from public free functions, and user-facing
+// types with public methods (excluding private pointer backing boxes and internal dispatch jobs).
+_compute_pub_types(ctx const *Ctx, m Mod, src str, li const *LineIdx, tmap *map.StrMap, keep *Vec<byte>) uses alloc:
+ use tdecls = vec.new<uint>()
+ for di..m.decl_n:
+  idx = m.decl_s + di; dl = ctx.decls[idx]
+  if !(dl.kind in DK_STRUCT, DK_ENUM, DK_IFACE) || !pub_decl(dl): continue
+  if !tmap.has(dl.name):
+   tmap.set(dl.name, tdecls.len); tdecls.push(idx)
+ n = tdecls.len
+ if n == 0: return
+ keep.grow_zeros(n)
+ free_fns = 0
+ for di..m.decl_n:
+  dl = ctx.decls[m.decl_s + di]
+  if dl.kind != DK_FN: continue
+  fd = ctx.fndecls[dl.a]
+  if !pub_fn(ctx, m, fd) || fd.recv.len > 0: continue
+  free_fns++
+  _mark_fn_sig(ctx, fd, tmap, keep)
+ for i..n:
+  dl = ctx.decls[tdecls[i]]
+  if src.len > 0 && _has_doc_above(src, li, dl.line): (*keep)[i] = 1
+ _propagate_types(ctx, m, &tdecls, tmap, keep)
+ // Mark types only pointed to by pointer fields of kept structs (e.g. ArcBox, PoolState).
+ use ptr_back = vec.zeros<byte>(n)
+ for i..n:
+  if (*keep)[i] == 0: continue
+  dl = ctx.decls[tdecls[i]]
+  if dl.kind != DK_STRUCT: continue
+  for fi..dl.d:
+   fl = ctx.fields[dl.c + fi]
+   if !is_priv(fl.name): _mark_ptr_targets(ctx, fl.ty, tmap, &ptr_back)
+ // Collect method names declared by unkept local interfaces (internal dispatch trampolines).
+ use ifc_methods = map.str_new()
+ for i..n:
+  if (*keep)[i] != 0: continue
+  dl = ctx.decls[tdecls[i]]
+  if dl.kind != DK_IFACE: continue
+  for mi..dl.b: ifc_methods.set(ctx.imethods[dl.a + mi].name, 1)
+ // Keep remaining non-backing types that expose public methods beyond internal interface dispatch.
+ use has_pub_m = vec.zeros<byte>(n)
+ use has_other_m = vec.zeros<byte>(n)
+ for di..m.decl_n:
+  dl = ctx.decls[m.decl_s + di]
+  if dl.kind != DK_FN: continue
+  fd = ctx.fndecls[dl.a]
+  if !pub_fn(ctx, m, fd) || fd.recv.len == 0: continue
+  if rid = tmap.get(fd.recv):
+   has_pub_m[rid] = 1
+   if !ifc_methods.has(fd.name): has_other_m[rid] = 1
+ for i..n:
+  if (*keep)[i] != 0 || ptr_back[i] != 0: continue
+  if free_fns == 0 || (has_pub_m[i] != 0 && (ifc_methods.len == 0 || has_other_m[i] != 0)):
+   (*keep)[i] = 1
+ _propagate_types(ctx, m, &tdecls, tmap, keep)
+
+_is_internal_qual(mod, name str) bool:
+ if is_priv(name): return true
+ if mod == "mem" && name == "Uninit": return true
+ if mod == "cell" && (name in "SyncCell", "NoSync"): return true
+ mod == "sync" && (name in "Atomic", "Mutex", "Cond", "Thread")
+
+_is_internal_type(ctx const *Ctx, tid uint) bool:
+ if tid == NO || tid >= ctx.tys.len: return false
+ te = ctx.tys[tid]; k = te.kind
+ if k == TE_PTR: return true
+ if k == TE_OPT: return _is_internal_type(ctx, te.a)
+ if k == TE_NAMED: return is_priv(te.s) || (te.s in "Atomic", "Mutex", "Cond", "Thread")
+ if k == TE_QUAL: return _is_internal_qual(te.s, te.s2)
+ if k == TE_GENERIC:
+  if _is_internal_qual(te.s, te.s2): return true
+  for i..te.b: if _is_internal_type(ctx, ctx.ids[te.a + i]): return true
+  return false
+ if k in TE_SLICE, TE_ARRAY: return _is_internal_type(ctx, te.a)
+ if k == TE_TUPLE:
+  for i..te.b: if _is_internal_type(ctx, ctx.ids[te.a + i]): return true
+  return false
+ false
+
+_is_hidden_field(ctx const *Ctx, fl Field) bool:
+ is_priv(fl.name) || _is_internal_type(ctx, fl.ty)
+
+// A struct holding a sync/mutex/atomic/cond/uninit handle is an opaque synchronization primitive
+// whose payload (e.g. `Locked.val`, `Chan.cap`, `RwLock.readers`) must only be accessed via methods.
+_is_opaque_sync(ctx const *Ctx, dl Decl) bool:
+ for i..dl.d:
+  tid = ctx.fields[dl.c + i].ty
+  if tid == NO || tid >= ctx.tys.len: continue
+  te = ctx.tys[tid]
+  if te.kind == TE_NAMED && (te.s in "Atomic", "Mutex", "Cond", "Thread"): return true
+  if te.kind == TE_QUAL && te.s == "sync" && (te.s2 in "Atomic", "Mutex", "Cond", "Thread"): return true
+ false
+
+_fmt_std_struct(ctx const *Ctx, dl Decl, show_all bool, sb *Buf) bool uses alloc:
+ if show_all: return fmt_ast_struct(ctx, dl, false, false, sb)
+ if dl.flag: sb.push("packed ")
+ sb.push("struct "); sb.push(dl.name); push_targs(ctx, dl.a, dl.b, sb)
+ if _is_opaque_sync(ctx, dl): return true
+ vis = 0
+ for i..dl.d:
+  if !_is_hidden_field(ctx, ctx.fields[dl.c + i]): vis++
+ if vis == 0: return true
+ sb.push(" {"); first = true
+ for i..dl.d:
+  fl = ctx.fields[dl.c + i]
+  if _is_hidden_field(ctx, fl): continue
+  if !first: sb.push(", ")
+  first = false; sb.push(fl.name)
+  ni = i + 1
+  while ni < dl.d && _is_hidden_field(ctx, ctx.fields[dl.c + ni]): ni++
+  has_nx = ni < dl.d
+  same_nx = has_nx && _te_same(ctx, fl.ty, ctx.fields[dl.c + ni].ty)
+  if !same_nx && (!is_uint_te(ctx, fl.ty) || has_nx): ast_field_type(ctx, fl.ty, sb)
+ sb.push_byte('}'); true
+
+_te_same(ctx const *Ctx, a, b uint) bool:
+ if a == b: return true
+ if a == NO || b == NO: return false
+ ta = ctx.tys[a]; tb = ctx.tys[b]
+ if ta.kind != tb.kind || ta.flag != tb.flag || ta.s != tb.s || ta.s2 != tb.s2: return false
+ if ta.kind in TE_VOID, TE_NAMED, TE_QUAL: return true
+ if ta.kind in TE_PTR, TE_SLICE, TE_OPT: return _te_same(ctx, ta.a, tb.a)
+ false
+
+_fmt_std_decl(ctx const *Ctx, dl Decl, show_all bool, sb *Buf) bool uses alloc:
+ if dl.kind == DK_STRUCT: return _fmt_std_struct(ctx, dl, show_all, sb)
+ fmt_ast_decl_to(ctx, dl, !show_all, sb)
+
+_push_mod_doc_text(src str, li const *LineIdx, first_decl_line uint, sb *Buf) uses alloc:
+ if li.nlines == 0 || !doc.is_doc(str.trim_left(get_line(src, li, 1))): return
+ end = 1
+ while end <= li.nlines && doc.is_doc(str.trim_left(get_line(src, li, end))): end++
+ if first_decl_line > 0 && end == first_decl_line: return
+ emitted = 0
+ for cur in 1..end:
+  t = doc.strip_doc(get_line(src, li, cur))
+  if t.len == 0: continue
+  if emitted >= 3: break
+  sb.push("/// "); sb.push(t); sb.push_byte('\n')
+  emitted++
+
+_collect_doc_compact(src str, li const *LineIdx, ln uint, out *Buf) bool uses alloc:
+ out.clear()
+ st = doc.start_line(src, li, ln)
+ if st == ln: return false
+ for cur in st..ln:
+  t = doc.strip_doc(get_line(src, li, cur))
+  if t.len == 0: continue
+  if out.len > 0: out.push_byte(' ')
+  out.push(t)
+ out.len > 0
+
+_push_inline_doc(src str, li const *LineIdx, ln uint, tmp *Buf, sb *Buf) uses alloc:
+ if src.len == 0 || !_collect_doc_compact(src, li, ln, tmp): return
+ sb.push("  /// "); sb.push(tmp.as_str())
+
+_push_jdoc(src str, li const *LineIdx, ln uint, tmp *Buf, sb *Buf) uses alloc:
+ if src.len == 0 || !_collect_doc_compact(src, li, ln, tmp): return
+ sb.push(",\"doc\":"); push_jstr(sb, tmp.as_str())
+
+_push_jmod_doc(src str, li const *LineIdx, first_decl_line uint, tmp *Buf, sb *Buf) uses alloc:
+ if li.nlines == 0 || !doc.is_doc(str.trim_left(get_line(src, li, 1))): return
+ end = 1
+ while end <= li.nlines && doc.is_doc(str.trim_left(get_line(src, li, end))): end++
+ if first_decl_line > 0 && end == first_decl_line: return
+ tmp.clear()
+ for cur in 1..end:
+  t = doc.strip_doc(get_line(src, li, cur))
+  if t.len == 0: continue
+  if tmp.len > 0: tmp.push_byte(' ')
+  tmp.push(t)
+ if tmp.len > 0 { sb.push(",\"doc\":"); push_jstr(sb, tmp.as_str()) }
+
+_keep_type(tmap const *map.StrMap, keep const *Vec<byte>, name str, show_all bool) bool:
+ if show_all: return true
+ if idx = tmap.get(name): (*keep)[idx] != 0
+ else: true
+
+_fmt_std_json(ctx *Ctx, show_all bool, sb *Buf) uses alloc mem:
+ opts = SigsOpts{lines=true json=true only_pub=!show_all}
+ use tmp = str.buf_new(); use dtmp = str.buf_new()
+ sb.push("{\"modules\":["); fm = true
+ for mi..ctx.mods.len:
+  if !fm: sb.push_byte(',')
+  fm = false; m = ctx.mods[mi]
+  has_src = m.file < ctx.files.len
+  src = if has_src: ctx.files[m.file].src else: ""
+  use li = build_lines(src)
+  first_ln = if m.decl_n > 0: ctx.decls[m.decl_s].line else: 0
+  use tmap = map.str_new(); use keep = vec.new<byte>()
+  if !show_all: _compute_pub_types(ctx, m, src, &li, &tmap, &keep)
+  sb.push("{\"name\":"); push_jstr(sb, m.name)
+  if has_src { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
+  if has_src: _push_jmod_doc(src, &li, first_ln, &dtmp, sb)
+  sc = false; sg = false; se = false; ss = false; sf = false
+  use templates = map.str_new(); use aliases = find.resolve_err_aliases(ctx, m)
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_CONST || (!show_all && !pub_decl(dl)): continue
+   j_open(sb, &sc, "consts"); sb.push("{\"name\":"); push_jstr(sb, dl.name)
+   if dl.ty != NO { sb.push(",\"ty\":"); sb.push_byte('"'); fmt_te_to(ctx, dl.ty, sb); sb.push_byte('"') }
+   if dl.val != NO && dl.val < ctx.exprs.len && (ctx.exprs[dl.val].kind in EK_INT, EK_FLOAT, EK_BOOL, EK_CHAR, EK_STR, EK_UNARY, EK_IDENT, EK_BINARY, EK_CAST):
+    tmp.clear(); doc_expr.write(ctx, dl.val, 0, &tmp)
+    sb.push(",\"val\":"); push_jstr(sb, tmp.as_str())
+   _push_jdoc(src, &li, dl.line, &dtmp, sb)
+   jline(sb, dl.line, true); sb.push_byte('}')
+  if sc: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_GLOBAL || (!show_all && !pub_decl(dl)): continue
+   j_open(sb, &sg, "globals"); sb.push("{\"name\":"); push_jstr(sb, dl.name); sb.push(",\"ty\":")
+   if dl.ty != NO { sb.push_byte('"'); fmt_te_to(ctx, dl.ty, sb); sb.push_byte('"') } else: sb.push("\"uint\"")
+   _push_jdoc(src, &li, dl.line, &dtmp, sb)
+   jline(sb, dl.line, true); sb.push_byte('}')
+  if sg: sb.push_byte(']')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_ENUM || (!show_all && (!pub_decl(dl) || !_keep_type(&tmap, &keep, dl.name, false))): continue
+   if dl.b != 0: templates.set(dl.name, m.decl_s + di)
+   j_open(sb, &se, "enums"); j_enum(ctx, dl, opts, sb)
+   if has_src && _collect_doc_compact(src, &li, dl.line, &dtmp):
+    sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
+  if se: sb.push_byte(']')
+  use ifaces = vec.new<uint>()
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind == DK_IFACE && (show_all || (pub_decl(dl) && _keep_type(&tmap, &keep, dl.name, false))):
+    ifaces.push(m.decl_s + di)
+   if dl.kind != DK_STRUCT || (!show_all && (!pub_decl(dl) || !_keep_type(&tmap, &keep, dl.name, false))): continue
+   if dl.b != 0: templates.set(dl.name, m.decl_s + di)
+   j_open(sb, &ss, "structs")
+   if !show_all:
+    sb.push("{\"name\":"); push_jstr(sb, dl.name)
+    if dl.b > 0 { sb.push(",\"type_params\":["); for ti..dl.b { if ti > 0: sb.push_byte(','); push_jstr(sb, ctx.strs[dl.a + ti]) }; sb.push_byte(']') }
+    if dl.flag: sb.push(",\"packed\":true")
+    ff = false
+    if !_is_opaque_sync(ctx, dl):
+     for fi..dl.d:
+      fl = ctx.fields[dl.c + fi]
+      if _is_hidden_field(ctx, fl): continue
+      j_open(sb, &ff, "fields"); sb.push("{\"name\":"); push_jstr(sb, fl.name)
+      sb.push(",\"ty\":\""); fmt_te_to(ctx, fl.ty, sb); sb.push("\"}")
+    if ff: sb.push_byte(']')
+    elif dl.d > 0: sb.push(",\"opaque\":true")
+    _push_jdoc(src, &li, dl.line, &dtmp, sb)
+    jline(sb, dl.line, true); sb.push_byte('}')
+   else:
+    j_struct(ctx, dl, opts, sb)
+    if has_src && _collect_doc_compact(src, &li, dl.line, &dtmp):
+     sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
+  if ss: sb.push_byte(']')
+  j_ifaces(ctx, mi, ifaces.as_slice(), opts, sb, &tmp)
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_FN: continue
+   fd = ctx.fndecls[dl.a]
+   if !show_all && (!pub_fn(ctx, m, fd) || (fd.recv.len > 0 && !_keep_type(&tmap, &keep, fd.recv, false))): continue
+   if fd.recv.len > 0 && fd.rtp_n == 0:
+    if idx = templates.get(fd.recv) { rec = ctx.decls[idx]; fd.rtp_s = rec.a; fd.rtp_n = rec.b }
+   j_open(sb, &sf, "fns"); j_fn(ctx, fd, opts, sb, &tmp, &aliases)
+   if has_src && _collect_doc_compact(src, &li, fd.line, &dtmp):
+    sb.truncate(sb.len - 1); sb.push(",\"doc\":"); push_jstr(sb, dtmp.as_str()); sb.push_byte('}')
+  if sf: sb.push_byte(']')
+  sb.push_byte('}')
+ sb.push("]}\n")
+
+/// Formats one or more std modules with module docs, inline `///` docs, and clean public APIs.
+format_std_modules(ctx *Ctx, as_json, show_all bool) Buf uses alloc mem:
+ sb = str.buf_with_cap(ctx.decls.len * 80 + 256)
+ if as_json { _fmt_std_json(ctx, show_all, &sb); return sb }
+ opts = SigsOpts{lines=true only_pub=!show_all}
+ pref = shared_dir_prefix(ctx, opts)
+ if pref.len > 0 { sb.push("# dir: "); sb.push(pref[..pref.len - 1]); sb.push_byte('\n') }
+ use dtmp = str.buf_new()
+ for mi..ctx.mods.len:
+  m = ctx.mods[mi]
+  if mi > 0: sb.push_byte('\n')
+  push_mod_hdr_p(ctx, m, true, pref, &sb)
+  has_src = m.file < ctx.files.len
+  src = if has_src: ctx.files[m.file].src else: ""
+  use li = build_lines(src)
+  first_ln = if m.decl_n > 0: ctx.decls[m.decl_s].line else: 0
+  if has_src: _push_mod_doc_text(src, &li, first_ln, &sb)
+  use tmap = map.str_new(); use keep = vec.new<byte>()
+  if !show_all: _compute_pub_types(ctx, m, src, &li, &tmap, &keep)
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind == DK_FN || dl.kind == DK_TEST: continue
+   if !show_all && !pub_decl(dl): continue
+   if !show_all && (dl.kind in DK_STRUCT, DK_ENUM, DK_IFACE) && !_keep_type(&tmap, &keep, dl.name, false): continue
+   if dl.is_pkg: sb.push("pkg ")
+   if _fmt_std_decl(ctx, dl, show_all, &sb):
+    push_loc_p(ctx, &sb, dl.file, m.file, dl.line, true, pref)
+    if !show_all: _push_inline_doc(src, &li, dl.line, &dtmp, &sb)
+    sb.push_byte('\n')
+  for di..m.decl_n:
+   dl = ctx.decls[m.decl_s + di]
+   if dl.kind != DK_FN: continue
+   fd = ctx.fndecls[dl.a]
+   if !show_all && (!pub_fn(ctx, m, fd) || (fd.recv.len > 0 && !_keep_type(&tmap, &keep, fd.recv, false))): continue
+   if fd.is_pkg: sb.push("pkg ")
+   fmt_ast_fn_to(ctx, fd, &sb)
+   push_loc_p(ctx, &sb, fd.file, m.file, fd.line, true, pref)
+   if !show_all: _push_inline_doc(src, &li, fd.line, &dtmp, &sb)
+   sb.push_byte('\n')
+ sb

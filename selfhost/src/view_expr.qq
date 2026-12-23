@@ -7,6 +7,7 @@ const GO=3
 struct Binding: name str,ty,iteration,initial uint,has_initial bool,vec_elem uint,has_vec_elem bool
 // Catch temporaries live in names and optional loop temporaries in source_names.
 struct Replacement: id,slot uint,optional bool
+struct PyTask: id uint, name str
 struct Site: view,source,size uint
 struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
 
@@ -21,7 +22,7 @@ struct View:
  row_start uint
  in_string bool
  py_task str
- py_closure uint
+ py_tasks Vec<PyTask>
  lang,depth,seen uint
  raw,go_fallible,optional_result,go_errors,go_errors_imported,in_test bool
  comments Vec<uint>
@@ -480,11 +481,10 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    put(style("or_else(","","orElse("));expr(e.a)
    put(if lang==PY: ", lambda: " else: ", func() auto { return ")
    expr(e.b);put(if lang==PY: ")" else: " })")
- elif k==EK_TRUST&&e.b==1:
-  st=stmts[ids[e.a]]
-  if st.kind!=SK_EXPR||exprs[st.a].kind==EK_CATCH||(!in_test&&exprs[st.a].kind==EK_TRY) {view_trust.expression(self,e)}
-  else {put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")}
- elif k==EK_TRUST: view_trust.expression(self,e)
+ elif k==EK_TRUST:
+  inner=view_trust.inline_value(tree,e,in_test)
+  if inner==NO: view_trust.expression(self,e)
+  else {put(if e.flag: "trust_arena(" else: "trust(");expr(inner);put(")")}
  elif k==EK_DOTIDENT: view_names.variant(self,e.s)
  elif k==EK_INDEX&&e.flag {helper("get_optional");expr(e.a);put(", ");expr(e.b);put(")")}
  elif k==EK_FSTR:

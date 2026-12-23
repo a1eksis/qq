@@ -43,7 +43,7 @@ _digit_loop(head, end uint, ops *Vec<uint>, imm *Vec<i32>, meta *Vec<XMeta>) byt
  for i in (init+1)..(end+1):
   if i!=head && (ops[i]&X_TARGET)!=0: return 0
   if i>=head && i<end-6:
-   if !(_kind(ops[i]) in XK_OTHER, XK_MUL, XK_SHR) || ((ops[i]>>14)&keep)!=0: return 0
+   if !(_kind(ops[i]) in XK_OTHER, XK_MUL, XK_SHR, XK_SCALE) || ((ops[i]>>14)&keep)!=0: return 0
  ((factor<<4)|index) as byte
 
 pkg mark_decimal_loops(brs *Vec<XBr>, idx_of *Vec<word>, ops *Vec<uint>, imm *Vec<i32>, meta *Vec<XMeta>):
@@ -92,7 +92,7 @@ pkg needs_ranges(f uint, idx_of *Vec<word>, ops, is_fn *Vec<uint>) bool:
 
 // Join only facts true on both paths. A changing induction variable widens on
 // a backward edge. The guard can then establish a fresh bound for the body.
-_join_mem(a *XMem, b const *XMem, back bool, growth *uint) bool:
+_join_mem(a *XMem, b const *XMem, back bool, edge_mask uint, edge_hi int, growth *uint) bool:
  changed=false
  slots=a.valid
  while slots!=0:
@@ -105,7 +105,11 @@ _join_mem(a *XMem, b const *XMem, back bool, growth *uint) bool:
   if (a.known&bit)!=0:
    if (b.known&(1<<j))==0 { a.known&=~bit; changed=true }
    elif b.hi[j]>a.hi[i]:
-    if back && (*growth&(bit<<16))!=0: a.known&=~bit
+    if back && (*growth&(bit<<16))!=0:
+     // A loop can spill its counter before comparing it. The incoming
+     // slot still equals the checked register on this backedge.
+     if (b.alias[j]&edge_mask)!=0 && b.hi[j]<=edge_hi: a.hi[i]=edge_hi
+     else: a.known&=~bit
     else:
      a.hi[i]=b.hi[j]
      if back: *growth|=bit<<16
@@ -160,7 +164,7 @@ _merge_state(a *XSt, b const *XSt, back bool, growth *uint) bool:
     a.range_hi[r]=b.range_hi[r]
     if back: *growth|=bit
    changed=true
- if _join_mem(&a.mem,&b.mem,back,growth): changed=true
+ if _join_mem(&a.mem,&b.mem,back,b.edge_mask,b.edge_hi,growth): changed=true
  changed
 
 // Cache only branch targets. Reuse the slots across functions and check the

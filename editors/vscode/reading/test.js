@@ -155,6 +155,30 @@ _ok(s str) bool: (match s=="x" { false: 2, true: 0 })==0`)
   const partial = read('enum Size: Small Medium Large\n_score(s Size) uint: 2+(match s { .Small: 3, .Large: 4 })\n', style)
   assert.ok(partial.mixed, partial.text)
 
+  const callbacks = project(`_step(p *uint,f Fn(uint) uint) *uint:
+ *p=f(*p)
+ p
+_index(n uint,f Fn(uint) uint) ?uint: f(n)
+_read(p const *uint) uint: *p
+
+test "two callbacks in a sum":
+ task=4
+ qq_task1=[13,19]
+ n uint=trust { *_step(&task,|x| {
+  y=x+1
+  y*2
+ })+_read(&qq_task1[_index(2,|x| {
+  y=x+1
+  y-2
+ })?]) }
+ assert(n==29)`)
+  if (style === 1) {
+    assert.match(callbacks, /def task1\(x\):[\s\S]+return y \* 2/)
+    assert.match(callbacks, /def qq_task1_\(x\):[\s\S]+return y - 2/)
+    assert.match(callbacks, /trust\(deref\(_step\(ref\(task\), task1\)\) \+ _read\(/)
+    assert.match(callbacks, /ref\(qq_task1\[require_value\(_index\(2, qq_task1_\)\)\]\)/)
+  }
+
   const moved = read(`_step(n int) int: n+1
 _use(n int) int:
  value=trust:

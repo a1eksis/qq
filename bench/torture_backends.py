@@ -320,6 +320,11 @@ main() uses alloc io:
 # =============================================================================
 
 SUITE_INT_EDGES = r'''
+pick_pinned_array(p const *uint[8], i uint) uint uses io:
+ v = (*p)[(i * 5 + 3) & 7]
+ print_u(i)
+ v
+
 id_u(x uint) uint: x
 id_i(x int) int: x
 id_i32(x i32) i32: x
@@ -330,6 +335,14 @@ id_h(x half) half: x
 id_b(x byte) byte: x
 
 main() uses io:
+ // Exercise a pinned array base across a nontrivial, call-free index expression.
+ vals uint[8] = [10,20,30,40,50,60,70,80]
+ total = 0
+ for i..8: total += pick_pinned_array(&vals, i)
+ assert(total == 360)
+ puts("pinned_array_index:")
+ print_u(total)
+
  i8_min = id_i8(-128); i8_max = id_i8(127)
  i16_min = id_i16(-32768); i16_max = id_i16(32767)
  i32_min = id_i32(-2147483647 - 1); i32_max = id_i32(2147483647)

@@ -28,6 +28,7 @@ pkg const XK_XMM_STORE = 24
 pkg const XK_SUB_SP_REG = 25
 pkg const XK_SHR = 26
 pkg const XK_MUL = 27
+pkg const XK_SCALE = 28
 
 pkg struct XDec:
  ok bool
@@ -323,6 +324,9 @@ pkg decode(p const *byte, off, end uint) XDec:
  if op == 0x69 || op == 0x6b:
   il = if op == 0x6b: 1 elif p66 && !rex_w: 2 else: 4
   m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + il > end: return XDec{ok=false}
+  if rex_w && m.md==3:
+   factor=if il==1: read_i8(p,m.next) else: read_i32(p,m.next)
+   if factor>0: return XDec{ok=true len=m.next+il-off kind=XK_SCALE reg=m.reg wmask=1<<m.reg val_src=m.rm imm=factor}
   return XDec{ok=true len=m.next + il - off kind=XK_OTHER wmask=1 << m.reg}
  if op == 0x80 || op == 0x81 || op == 0x83:
   il = if op == 0x81: (if p66 && !rex_w: 2 else: 4) else: 1
@@ -346,8 +350,10 @@ pkg decode(p const *byte, off, end uint) XDec:
  if op == 0xc0 || op == 0xc1 || (op >= 0xd0 && op <= 0xd3):
   il = if op <= 0xc1: 1 else: 0
   m = _dec_mrm(p, cur, end, rx); if !m.ok || m.next + il > end || (m.reg & 7) == 6: return XDec{ok=false}
-  if (op==0xc1 || op==0xd1) && (m.reg&7)==5 && m.md==3 && rex_w:
-   return XDec{ok=true len=m.next+il-off kind=XK_SHR wmask=1<<m.rm reg=m.rm imm=if op==0xd1: 1 else: read_i8(p,m.next)&63}
+  if (op==0xc1 || op==0xd1) && m.md==3 && rex_w:
+   shift=if op==0xd1: 1 else: read_i8(p,m.next)&63
+   if (m.reg&7)==5: return XDec{ok=true len=m.next+il-off kind=XK_SHR wmask=1<<m.rm reg=m.rm imm=shift}
+   if (m.reg&7)==4 && shift<31: return XDec{ok=true len=m.next+il-off kind=XK_SCALE wmask=1<<m.rm reg=m.rm val_src=m.rm imm=1<<shift}
   store = m.md != 3
   width = if op == 0xc0 || op==0xd0 || op==0xd2: 1 elif rex_w: 8 elif p66: 2 else: 4
   return XDec{ok=true len=m.next + il - off kind=XK_OTHER wmask=if m.md == 3: (1 << m.rm) else: 0 mem_base=m.base mem_width=if store: width else: 0 mem_write=store mem_indexed=m.has_index mem_index=m.index mem_scale=m.scale imm=m.disp}

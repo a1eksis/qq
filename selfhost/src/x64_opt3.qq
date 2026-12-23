@@ -268,45 +268,10 @@ try_emit_idx_load_off(g *XGen, idx_eid, off, ty, rd uint) bool uses alloc mem:
  sm = g.sm; ex = sm.ctx.exprs[idx_eid]; ei = sm.einfo[idx_eid]
  if ex.kind != EK_INDEX || ex.flag || off > 0x7fffffff: return false
  sz = sm.ty_size(ty); if sz != 1 && sz != 2 && sz != 4 && sz != 8: return false
- bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]; is_vb = sm.vec_buf_elem(bt) != NO
- chk = !g.unchecked && (is_vb || bk_util.is_seq_kind(bty.kind)) && !is_elid(g, idx_eid) && !(bty.kind == K_ARRAY && idx_const_ok(sm, ex.b, bty.b))
- simp = can_simple(sm, ex.b, sm.einfo[ex.b].ty)
- if bty.kind == K_PTR && !is_vb { x64_expr.emit_val(g, ex.a, 0); g.a.mov_rr(RCX, RAX) }
- elif bty.kind == K_PTR { br = pinned_read(g, ex.a); if br == 0 { x64_expr.emit_val(g, ex.a, 0); br = RAX }; if chk { g.a.load(R8, br, 8, 8) }; g.a.load(RCX, br, 0, 8) }
- elif bty.kind == K_ARRAY { x64_expr.emit_addr(g, ex.a); g.a.mov_rr(RCX, RAX) }
- else:
-  aex = sm.ctx.exprs[ex.a]; aei = sm.einfo[ex.a]
-  if aex.kind == EK_IDENT && aei.rk == RK_LOCAL:
-   if x64_sroa.is_sp_param(g, aei.r1) { if chk { ld_loc(g, R8, g.sp_len[aei.r1], T_U64) }; ld_loc(g, RCX, g.sp_ptr[aei.r1], T_U64) }
-   else { lo = g.loc_off[aei.r1]; if chk { ld64_fp(g, R8, lo - 8) }; ld64_fp(g, RCX, lo) }
-  elif aex.kind == EK_IDENT && aei.rk == RK_SELF_FIELD && sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + 8 <= 0x7fffffff:
-   fo = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off
-   br = if g.self_reg != 0: g.self_reg else: RAX; if g.self_reg == 0 { ld_self(g, RAX) }
-   if chk { g.a.load(R8, br, (fo + 8) as int, 8) }; g.a.load(RCX, br, fo as int, 8)
-  elif aex.kind == EK_FIELD && aei.rk == RK_FIELD && sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off + 8 <= 0x7fffffff:
-   fo = sm.sfields[sm.structs[aei.r1].f_s + aei.r2].off
-   br = if aei.r3 != 0: pinned_read(g, aex.a) else: 0
-   if br == 0 { if aei.r3 != 0 { x64_expr.emit_val(g, aex.a, 0) } else { x64_expr.emit_addr(g, aex.a) }; br = RAX }
-   if chk { g.a.load(R8, br, (fo + 8) as int, 8) }; g.a.load(RCX, br, fo as int, 8)
-  else { x64_expr.emit_val(g, ex.a, 0); if chk { g.a.load(R8, RAX, 8, 8) }; g.a.load(RCX, RAX, 0, 8) }
- if simp:
-  _= try_emit_simple(g, ex.b, RAX)
-  if chk { if bty.kind == K_ARRAY { g.a.mov_ri64(R8, bty.b) }; g.a.cmp(RAX, R8); trap_if(g, CC_AE, 5) }
- else:
-  bs = alloc_tmp(g, 8, 8); st64_fp(g, RCX, bs); ls = 0
-  if chk && bty.kind != K_ARRAY { ls = alloc_tmp(g, 8, 8); st64_fp(g, R8, ls) }
-  x64_expr.emit_val(g, ex.b, 0)
-  if chk { if bty.kind == K_ARRAY { g.a.mov_ri64(R8, bty.b) } else { ld64_fp(g, R8, ls) }; g.a.cmp(RAX, R8); trap_if(g, CC_AE, 5) }
-  ld64_fp(g, RCX, bs)
  esz = sm.ty_size(ei.ty); sg = sm.is_signed(ty)
- if esz == 0 { if sg: g.a.load_s(rd, RCX, off as int, sz) else: g.a.load(rd, RCX, off as int, sz); return true }
- sc = 0
- if esz == 1 || esz == 2 || esz == 4 || esz == 8 { sc = ctz64(esz) }
- else:
-  if (esz & (esz - 1)) == 0: g.a.shl_i(RAX, ctz64(esz))
-  elif fits_i32(esz): g.a.imul_i(RAX, RAX, esz as int)
-  else { g.a.mov_ri64(R8, esz); g.a.imul(RAX, R8) }
- if sg: g.a.load_s_idx(rd, RCX, RAX, sc, off as int, sz) else: g.a.load_idx(rd, RCX, RAX, sc, off as int, sz)
+ base,sc,_ = x64_expr.emit_index(g, idx_eid, ex, esz)
+ if esz == 0 { if sg: g.a.load_s(rd, base, off as int, sz) else: g.a.load(rd, base, off as int, sz); return true }
+ if sg: g.a.load_s_idx(rd, base, RAX, sc, off as int, sz) else: g.a.load_idx(rd, base, RAX, sc, off as int, sz)
  true
 
 // --- 7. 3-address `LEA` fusion & direct field `inc/dec` ---

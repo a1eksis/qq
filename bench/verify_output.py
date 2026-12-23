@@ -33,6 +33,39 @@ main() int uses io:
  0
 """
 
+ENCODING_PROG = """\
+import std/encoding
+import std/str
+
+main() int uses alloc:
+ b64 = encoding.b64_decode("+/8=") !bad_base64: return 2
+ if b64.len != 2: return 3
+ b64.close()
+ raw = encoding.b64_raw_decode("+/8") !bad_base64: return 4
+ if raw.len != 2: return 5
+ raw.close()
+ url = encoding.b64url_decode("-_8") !bad_base64: return 6
+ if url.len != 2: return 7
+ url.close()
+ pad = encoding.b64url_pad_decode("-_8=") !bad_base64: return 8
+ if pad.len != 2: return 9
+ pad.close()
+ out = str.buf_new()
+ encoding.b64_decode_into("+/8=", &out) !bad_base64: return 10
+ if out.len != 2: return 11
+ out.clear()
+ encoding.b64_raw_decode_into("+/8", &out) !bad_base64: return 12
+ if out.len != 2: return 13
+ out.clear()
+ encoding.b64url_decode_into("-_8", &out) !bad_base64: return 14
+ if out.len != 2: return 15
+ out.clear()
+ encoding.b64url_pad_decode_into("-_8=", &out) !bad_base64: return 16
+ if out.len != 2: return 17
+ out.close()
+ 0
+"""
+
 TRUST_PROG = """\
 peek(p const *uint) uint uses mem:
  trust { *p }
@@ -613,6 +646,27 @@ def check_x64_frames(probe_exe: Path, td: Path) -> None:
     )
     elf("changed_copy_indexed_stack_write", changed_copy_index, "write overlaps saved register slot")
 
+    # The Base64 loops scale a counter spilled before the backedge test.
+    # End the last group exactly at the saved RBX slot.
+    def scaled_index(stride, scale, extra=0):
+        size = 8 + 4 * stride
+        body = bytes.fromhex("48 8b 04 24 " + scale + " 88 54 0c") + bytes([7 + stride + extra])
+        body += bytes.fromhex("48 83 c0 01 48 89 04 24 48 83 f8 04")
+        return (bytes.fromhex("53 48 83 ec") + bytes([size]) + bytes.fromhex("31 c0 48 89 04 24")
+                + body + bytes([0x72, 254 - len(body)]) + bytes.fromhex("48 83 c4") + bytes([size, 0x5b, 0xc3]))
+
+    for stride, scale in ((12, "48 6b c8 0c"), (16, "48 89 c1 48 c1 e1 04")):
+        elf(f"scaled_spill_{stride}", scaled_index(stride, scale))
+        pe(f"scaled_spill_{stride}", scaled_index(stride, scale))
+        elf(f"scaled_spill_over_{stride}", scaled_index(stride, scale, 1),
+            "write overlaps saved register slot")
+    elf("scaled_spill_imm32", scaled_index(12, "48 69 c8 0c 00 00 00"))
+    elf("scale_overflow", bytes.fromhex("b8 03 00 00 00 48 69 c8 ff ff ff 7f 88 04 0c c3"),
+        "untracked indexed stack write")
+    for name, scale in (("other_register", "48 6b ca 0c"), ("negative", "48 6b c8 ff"),
+                        ("partial", "66 6b c8 0c"), ("large_shift", "48 89 c1 48 c1 e1 1f")):
+        elf(f"unproved_scale_{name}", scaled_index(12, scale), "untracked indexed stack write")
+
     # Each frame fits exactly one byte for each possible unsigned remainder.
     # Exercise the LEA, shift/add, shift/sub and IMUL forms of q*d.
     def rem_index(d, shift, product, pre=False, add=False):
@@ -1122,6 +1176,20 @@ def main():
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 5, 1, 3, 1, 1, 0x0b]), td, "local_eat_end", "valtype")
                 run_probe(probe_exe, tgt, b"\x00asm\x01\x00\x00\x00" + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 0x55, 0x0b]), td, "bad_valtype", "valtype")
             print(f"  PASS {tgt:15s}: verified + all adversarial mutations caught!")
+
+        enc_src = td / "encoding.qq"
+        enc_src.write_text(ENCODING_PROG)
+        for tgt in ("x86_64-linux", "x86_64-windows"):
+            out = td / f"encoding_{tgt}"
+            rcp = td / f"encoding_{tgt}.json"
+            subprocess.run(
+                [qq, "build", "--release", "-t", tgt, "--verify-output", "--receipt", str(rcp), "-o", str(out), str(enc_src)],
+                env=env, check=True,
+            )
+            d = json.loads(rcp.read_text())
+            check_receipt_schema(d, out, tgt, True)
+            assert d["bounds_proved"] >= 1, d
+            print(f"  PASS {tgt:15s}: std/encoding Base64 decode APIs verified!")
 
         check_x64_frames(probe_exe, td)
         check_rv64_fp_rtz(qq, env, td)

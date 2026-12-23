@@ -15,25 +15,6 @@ _Scope.expr(id uint) bool:
  if e.kind==EK_TRY: return in_test&&expr(e.a)
  // A callback keeps its own return and error context when projected.
  if e.kind==EK_LAMBDA: return true
- if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD,EK_GENERIC_REF: return expr(e.a)
- if e.kind==EK_BINARY: return expr(e.b)&&expr(e.c)
- if e.kind in EK_COALESCE,EK_INDEX: return expr(e.a)&&expr(e.b)
- if e.kind in EK_CAST,EK_UNARY: return expr(e.b)
- if e.kind==EK_CALL:
-  if !expr(e.a): return false
-  for i..ctx.explicit_args(&e): if !expr(ctx.cargs[e.d+i].val): return false
-  return true
- if e.kind==EK_SLICE: return expr(e.a)&&expr(e.b)&&expr(e.c)
- if e.kind in EK_CHAINED,EK_ARRAY:
-  for i..e.b: if !expr(ctx.ids[e.a+i]): return false
-  return true
- if e.kind==EK_IN:
-  if !expr(e.a): return false
-  for i..e.c: if !expr(ctx.ids[e.b+i]): return false
-  return true
- if e.kind==EK_STRUCT:
-  for i..e.c: if !expr(ctx.lfields[e.b+i].val): return false
-  return true
  if e.kind==EK_IF:
   b=ctx.ifs[e.a]
   if !expr(b.cond)||!block(b.th_s,b.th_n,0)||!block(b.eb_s,b.eb_n,0): return false
@@ -54,12 +35,15 @@ _Scope.expr(id uint) bool:
    arm=ctx.carms[e.b+i]
    if arm.b_n==0||!handler(arm.b_s,arm.b_n): return false
   return true
- if e.kind==EK_FSTR:
-  for i..e.c:
-   item=ctx.ids[e.a+i]
-   if !expr(item): return false
-  return true
- true
+ view_lit.operands(self,e)
+
+pkg inline_value(ctx const *Ctx,e Expr,in_test bool) uint:
+ if e.b!=1: return NO
+ st=ctx.stmts[ctx.ids[e.a]]
+ if st.kind!=SK_EXPR: return NO
+ k=ctx.exprs[st.a].kind
+ if k==EK_CATCH||(!in_test&&k==EK_TRY): return NO
+ st.a
 
 _Scope.block(start,count,loops uint) bool:
  for i..count:

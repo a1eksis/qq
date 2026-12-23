@@ -280,7 +280,7 @@ pkg inline_if(use v *View,b IfData) uses alloc:
  if v.lang==PY: v.hint(view_layout.END)
 
 // A callback has its own infallible return context, even inside a fallible function.
-callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false) uses alloc:
+callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false,task str="") uses alloc:
  with tree
  last=if e.d>0: stmts[ids[e.c+e.d-1]] else: Stmt{}
  result_ty=NO;result=!infer.void_tail(tree,e.c,e.d)||(last.kind==SK_RETURN&&last.a!=NO)
@@ -299,7 +299,7 @@ callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false) uses
    name=names[i].name;shadowed=false
    for j..e.b: if lam_params[e.a+j].name==name: shadowed=true
    if !shadowed&&!block_declared(tree,e.c,e.d,name)&&!has_name(py_captures.as_slice(),name): py_captures.push(name)
- if lang==PY {v.put("def ");v.put(py_task)} elif lang==GO: v.put("func")
+ if lang==PY {v.put("def ");v.put(task)} elif lang==GO: v.put("func")
  v.put("(");v.hint(view_layout.ARGS)
  _params(v,e,sig=sig,elem=elem,comparator=comparator)
  v.hint(view_layout.END);v.put(")")
@@ -320,76 +320,69 @@ callback_needs_name(ctx const *Ctx,e Expr) bool:
  if e.flag||e.d!=1: return true
  ctx.stmts[ctx.ids[e.c]].kind!=SK_EXPR
 
-_callback_count(ctx const *Ctx,id uint) uint:
- if id==NO: return 0
- e=ctx.exprs[id]
- if e.kind==EK_LAMBDA: return if callback_needs_name(ctx,e): 1 else: 0
- n=0
+// Only visit operands evaluated in the current scope. Each block walks its own statements.
+pkg operands<T>(walker *T,e Expr) bool:
+ ctx=walker.ctx
+ if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD,EK_GENERIC_REF: return walker.expr(e.a)
+ if e.kind in EK_UNARY,EK_CAST: return walker.expr(e.b)
+ if e.kind==EK_BINARY: return walker.expr(e.b)&&walker.expr(e.c)
+ if e.kind in EK_INDEX,EK_COALESCE: return walker.expr(e.a)&&walker.expr(e.b)
+ if e.kind==EK_SLICE: return walker.expr(e.a)&&walker.expr(e.b)&&walker.expr(e.c)
  if e.kind==EK_CALL:
-  n=_callback_count(ctx,e.a)
-  for i..ctx.explicit_args(&e): n+=_callback_count(ctx,ctx.cargs[e.d+i].val)
- elif e.kind in EK_UNARY,EK_CAST,EK_ADDROF,EK_DEREF: n=_callback_count(ctx,e.b)
- elif e.kind==EK_BINARY: n=_callback_count(ctx,e.b)+_callback_count(ctx,e.c)
- elif e.kind in EK_FIELD,EK_INDEX,EK_COALESCE: n=_callback_count(ctx,e.a)+_callback_count(ctx,e.b)
- elif e.kind==EK_SLICE: n=_callback_count(ctx,e.a)+_callback_count(ctx,e.b)+_callback_count(ctx,e.c)
- elif e.kind in EK_ARRAY,EK_CHAINED:
-  for i..e.b: n+=_callback_count(ctx,ctx.ids[e.a+i])
+  if !walker.expr(e.a): return false
+  for i..ctx.explicit_args(&e): if !walker.expr(ctx.cargs[e.d+i].val): return false
+ elif e.kind in EK_ARRAY,EK_CHAINED,EK_FSTR:
+  n=if e.kind==EK_FSTR: e.c else: e.b
+  for i..n: if !walker.expr(ctx.ids[e.a+i]): return false
  elif e.kind==EK_IN:
-  n=_callback_count(ctx,e.a)
-  for i..e.c: n+=_callback_count(ctx,ctx.ids[e.b+i])
+  if !walker.expr(e.a): return false
+  for i..e.c: if !walker.expr(ctx.ids[e.b+i]): return false
  elif e.kind==EK_STRUCT:
-  for i..e.c: n+=_callback_count(ctx,ctx.lfields[e.b+i].val)
- n
+  for i..e.c: if !walker.expr(ctx.lfields[e.b+i].val): return false
+ true
 
-_find_callback(ctx const *Ctx,id uint) uint:
- if id==NO: return NO
+// Keep definitions beside the statement that uses them, including inside nested blocks.
+struct _Callbacks: ctx const *Ctx, tasks *Vec<PyTask>, in_test bool
+
+_Callbacks.expr(id uint) bool uses alloc:
+ if id==NO: return true
  e=ctx.exprs[id]
- if e.kind==EK_LAMBDA&&callback_needs_name(ctx,e): return id
- if e.kind==EK_CALL:
-  x=_find_callback(ctx,e.a);if x!=NO:return x
-  for i..ctx.explicit_args(&e) {x=_find_callback(ctx,ctx.cargs[e.d+i].val);if x!=NO:return x}
- elif e.kind in EK_UNARY,EK_CAST,EK_ADDROF,EK_DEREF: return _find_callback(ctx,e.b)
- elif e.kind==EK_BINARY {x=_find_callback(ctx,e.b);if x!=NO:return x;return _find_callback(ctx,e.c)}
- elif e.kind in EK_FIELD,EK_INDEX,EK_COALESCE {x=_find_callback(ctx,e.a);if x!=NO:return x;return _find_callback(ctx,e.b)}
- elif e.kind==EK_SLICE {x=_find_callback(ctx,e.a);if x!=NO:return x;x=_find_callback(ctx,e.b);if x!=NO:return x;return _find_callback(ctx,e.c)}
- elif e.kind in EK_ARRAY,EK_CHAINED {for i..e.b {x=_find_callback(ctx,ctx.ids[e.a+i]);if x!=NO:return x}}
- elif e.kind==EK_IN {x=_find_callback(ctx,e.a);if x!=NO:return x;for i..e.c {x=_find_callback(ctx,ctx.ids[e.b+i]);if x!=NO:return x}}
- elif e.kind==EK_STRUCT {for i..e.c {x=_find_callback(ctx,ctx.lfields[e.b+i].val);if x!=NO:return x}}
- NO
+ if e.kind==EK_LAMBDA:
+  if callback_needs_name(ctx,e): tasks.push(PyTask{=id})
+  return true
+ if e.kind in EK_TRY,EK_CATCH: return expr(e.a)
+ if e.kind==EK_TRUST: return expr(view_trust.inline_value(ctx,e,in_test))
+ operands(self,e)
 
-// Python needs a name for a callback with a statement body. Keep it at its use site.
 prepare_task(use v *View,st Stmt) uses alloc:
- with tree
- id=if st.kind in SK_EXPR,SK_RETURN: st.a elif st.kind==SK_ASSIGN: st.c else: NO
+ id=if st.kind in SK_EXPR,SK_RETURN,SK_USE: st.a elif st.kind in SK_ASSIGN,SK_UNPACK: st.c elif st.kind==SK_DECL: st.b else: NO
  if id==NO: return
- e=exprs[id]
- if e.kind in EK_CATCH,EK_TRY {id=e.a;e=exprs[id]}
- if e.kind==EK_CALL:
-  if _callback_count(tree,id)>1 {raw=true;return}
-  task=_find_callback(tree,id)
-  if task==NO: return
-  id=task;e=exprs[id]
- if !callback_needs_name(tree,e): return
- callback(v,e);v.line(seen)
- py_closure=id+1
+ start=py_tasks.len
+ scan=_Callbacks{ctx=tree tasks=&py_tasks =in_test}
+ _=scan.expr(id)
+ for i in start..py_tasks.len:
+  name=if i==0: py_task else: view_names.generated(v,"qq_task",i)
+  py_tasks[i].name=name
+  callback(v,tree.exprs[py_tasks[i].id],task=name);v.line(seen)
+
+_task(use v *View,id uint) uses alloc:
+ for i..py_tasks.len: if py_tasks[i].id==id {v.put(py_tasks[i].name);return}
+ raw=true
 
 moved(use v *View,id uint,e Expr) uses alloc:
- if in_string||(lang==PY&&py_closure!=id+1) {raw=true;return}
+ if in_string {raw=true;return}
  if lang!=GO: v.helper("move")
- if lang==PY: v.put(py_task) elif lang==GO: callback(v,e,go_expected) else: callback(v,e)
+ if lang==PY: _task(v,id) elif lang==GO: callback(v,e,go_expected) else: callback(v,e)
  if lang!=GO: v.put(")")
 
 // A scoped callback keeps its own parameters and does not transfer ownership.
 selector(use v *View,id uint,e Expr,outer uint) uses alloc:
  with tree
- if lang==PY&&py_closure==id+1 {v.put(py_task);return}
  if e.d!=1||stmts[ids[e.c]].kind!=SK_EXPR {
-  if lang in JS,GO {callback(v,e);return}
-  if lang==PY&&py_closure==id+1 {v.put(py_task);return}
-  raw=true;return
+  if lang==PY: _task(v,id) else: callback(v,e)
+  return
  }
  st=stmts[ids[e.c]]
- if st.kind!=SK_EXPR {raw=true;return}
  if lang==GO&&exprs[st.a].kind==EK_CALL {callback(v,e,go_expected);return}
  mark=names.len
  plain=lang==JS&&e.b==1&&lam_params[e.a].ty==NO

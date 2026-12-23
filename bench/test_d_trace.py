@@ -28,11 +28,12 @@ def sha256(path: Path) -> str:
 
 def test_passing(qq: str, td: Path):
     # 1. Existing full language feature suite under native & wasm32 (debug + --release)
+    n_tests = sum(1 for ln in (ROOT / "tests/qq/features.qq").read_text().splitlines() if ln.startswith('test "'))
     for tgt in ("native", "wasm32"):
         for extra in ([], ["--release"]):
             r = run([qq, "d", "--trace", "-t", tgt, *extra, "tests/qq/features.qq"])
             assert r.returncode == 0, f"features.qq {tgt} {extra} failed: {r.stdout}{r.stderr}"
-            assert "ok 23" in r.stdout, f"unexpected stdout for {tgt} {extra}: {r.stdout}"
+            assert f"ok {n_tests}" in r.stdout, f"unexpected stdout for {tgt} {extra}: {r.stdout}"
 
     # 2. Standalone main() file (no test blocks) under --trace, -t wasm32, and --json
     prog = td / "standalone.qq"

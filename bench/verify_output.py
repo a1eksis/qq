@@ -1349,6 +1349,15 @@ def main():
         bad_r = subprocess.run([qq, "build", "-t", "c11", "--verify-output", "-o", str(td / "a.c"), str(src_a)], env=env, capture_output=True, text=True)
         assert bad_r.returncode == 2, (bad_r.returncode, bad_r.stderr)
 
+        # 7. Release self-host cross-target `--verify-output` gate (prevents release-only Win64/Linux/macOS verifier regressions)
+        sh_main = ROOT / "selfhost" / "src" / "main.qq"
+        for tgt in ("x86_64-windows", "x86_64-linux", "aarch64-linux", "aarch64"):
+            subprocess.run(
+                [qq, "build", "--release", "-t", tgt, "--verify-output", "-o", str(td / f"qq_{tgt}"), str(sh_main)],
+                env=env, check=True,
+            )
+            print(f"  PASS {tgt:15s}: selfhost/src/main.qq --release --verify-output!")
+
     print("ALL adversarial verification & receipt checks PASSED!")
 
 

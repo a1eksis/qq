@@ -323,6 +323,13 @@ main() uses alloc:
     pairs = row.replace("x..n", "x..(1+n)/2")
     assert report(pairs)["proved"] == 2
     assert report(pairs.replace("x..", "x..="))["unresolved_obligations"] == 1
+    stride = row.replace(" a=0", " m=(n+1)/2\n a=0").replace("x..n: a+=w[x]", "x..m:\n  j=2*x\n  a+=w[j]")
+    assert report(stride)["proved"] == 2
+    assert report(stride.replace("2*x", "3*x"))["unresolved_obligations"] == 1
+    assert report(stride.replace("x..", "x..="))["unresolved_obligations"] == 1
+    triples = stride.replace("(n+1)/2", "n/3").replace("2*x", "x*3").replace("w[j]", "w[j+2]")
+    assert report(triples)["proved"] == 2
+    assert report(triples.replace("n/3", "(n+1)/3"))["unresolved_obligations"] == 1
     # A nonempty rounded-up pair count implies a nonempty view, even with uint wrap.
     tail = "struct Size: n uint\ntail(s str,i uint,p Size) byte:\n w=s[i..i+p.n]\n m=(p.n+1)/2\n if m==0: return 0\n k=2*m-1\n k min=p.n-1\n w[k]\n"
     assert report(tail)["proved"] == 2

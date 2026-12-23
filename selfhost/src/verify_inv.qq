@@ -42,6 +42,9 @@ pkg step_dec(e *Env, iv uint, klo, khi uint, v *Ver) uses alloc:
  if ok:
   for j..ny: _ = env_add_rel(e, iv, R_LTU, ys[j])
 
+_stride_slot(v *Ver, e *Env, slot uint) bool:
+ slot < e.vals.len && !slot_mut(v, slot, e.nloc, Walk{mem=true}, v.addr_mask)
+
 pkg assign_bin_rels(v *Ver, e *Env, dst, rhs uint) uses alloc:
  if dst >= e.vals.len: return
  ex = &v.ctx.exprs[rhs]; ea = ex.a; eb = ex.b; ec = ex.c
@@ -80,10 +83,34 @@ pkg assign_bin_rels(v *Ver, e *Env, dst, rhs uint) uses alloc:
  elif ea == BO_AND:
   if ae.slot != NO && ae.slot != dst: _ = env_add_rel(e, dst, R_LEU, ae.slot)
   if be.slot != NO && be.slot != dst: _ = env_add_rel(e, dst, R_LEU, be.slot)
+ elif ea == BO_MUL && e.rels.len > 0:
+  idx = eb; sl = ae.slot; k = be.v.lo
+  if v.ctx.exprs[ec].kind != EK_INT:
+   if v.ctx.exprs[eb].kind != EK_INT: return
+   idx = ec; sl = be.slot; k = ae.v.lo
+  if k < 2 || sl == NO || sl == dst || v.sm.einfo[idx].ty != T_U64: return
+  for i..e.rels.len:
+   r = e.rels[i]
+   if r.quotient == 0: continue
+   div = &v.ctx.exprs[r.quotient-1]
+   full = v.ctx.exprs[div.b].kind in EK_IDENT, EK_FIELD
+   if v.ctx.exprs[div.c].ival != k || env_check_rel(e, sl, R_LTU, r.a) != CM_TRUE: continue
+   if !_stride_slot(v, e, sl) || !_stride_slot(v, e, dst) || !expr_pure(v.ctx, idx): return
+   _ = env_add_rel(e, dst, R_LTU, r.b)
+   // A floor quotient also leaves room for the rest of the record.
+   if full:
+    tail = k-1; tail min= 64
+    env_add_off(e, dst, tail, r.b, true)
+   return
  elif ea == BO_DIV && be.v.lo >= 1:
   strict = ae.slot != NO && be.v.lo >= 2 && ae.v.lo >= 1
   if ae.slot == NO: ae = rounded_limit(v, e, eb, ec, be.v.lo)
-  if ae.slot != NO && ae.slot != dst: _ = env_add_rel(e, dst, if strict: R_LTU else: R_LEU, ae.slot)
+  if ae.slot != NO && ae.slot != dst:
+   // A literal d and c < d imply i*d < n for i < (n+c)/d, including wrapped addition.
+   q = 0
+   if v.ctx.exprs[ec].kind == EK_INT && be.v.lo > 1 && v.sm.einfo[eb].ty == T_U64 && v.sm.einfo[ec].ty == T_U64:
+    if _stride_slot(v, e, ae.slot) && _stride_slot(v, e, dst) && expr_pure(v.ctx, eb): q = rhs+1
+   _ = env_add_rel(e, dst, if strict: R_LTU else: R_LEU, ae.slot, q)
  elif ea == BO_SHR && ae.slot != NO && ae.slot != dst:
   _ = env_add_rel(e, dst, R_LEU, ae.slot)
 

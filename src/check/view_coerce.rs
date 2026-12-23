@@ -193,8 +193,10 @@ impl Checker<'_> {
                     return;
                 }
             }
+            Some(ExprRes::IfaceCall { .. }) => {}
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::PrintStr | RuntimeFn::EprintStr))) => {}
             None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. } | Expr::InList { .. }) => {}
+            None if matches!(arena.get_expr(call).0, Expr::Call { callee, .. } if self.is_ty(*callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. }))) => {}
             Some(ExprRes::FStr { parts, .. }) => {
                 let push = &self.fns[parts[ai].0 as usize];
                 if push.name != "push" || !push.recv.is_some_and(|sid| self.is_str_buf(sid)) {

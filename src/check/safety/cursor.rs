@@ -145,9 +145,8 @@ impl Checker<'_> {
     }
 
     // Stdlib view iterators and detaching collection ops yield source views without pinning the receiver slot.
-    pub(in super::super) fn pure_cursor_recv(&self, _a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
-        let Some(ExprRes::Local(n)) = self.expr_res.get(&recv) else { return false };
-        let Some(v) = sc.lookup(n) else { return false };
+    pub(in super::super) fn pure_cursor_recv(&self, a: &Arena, recv: ExprId, func: FnId, _sum: &SafetySummaries, sc: &SCtx) -> bool {
+        let Some(v) = self.local_root_vid(a, recv, sc) else { return false };
         if sc.params.get(&v) == Some(&true) { return false; }
         let rt = self.expr_ty[recv.0 as usize];
         let Ty::Struct(sid) = *self.types.get(rt) else { return false };

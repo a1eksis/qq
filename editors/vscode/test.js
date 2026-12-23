@@ -188,6 +188,21 @@ _run() uint:
       assert.match(localCallback, /invoke\(func\(n uint\) uint \{\s+return n \+ 1/)
       assert.doesNotMatch(localCallback, /auto/)
     }
+    const localClosureResult = project(`_make() uint: 7
+_local():
+ f = || { _make() }
+ f()
+_local2():
+ _f = || { 3 }
+ _f()
+test "local closure result": assert(_local()==7&&_local2()==3)
+`)
+    if (style === 1) assert.match(localClosureResult, /def _local\(\):\s+f = lambda: _make\(\)\s+return f\(\)/)
+    else if (style === 2) assert.match(localClosureResult, /function _local\(\) \{\s+const f = \(\) => _make\(\)\s+return f\(\)/)
+    else {
+      assert.match(localClosureResult, /func _local\(\) uint \{\s+f := func\(\) uint \{\s+return _make\(\)\s+\}\s+return f\(\)/)
+      assert.match(localClosureResult, /func _local2\(\) uint \{\s+_f := func\(\) uint \{ return 3 \}\s+return _f\(\)/)
+    }
     assert.match(ranges, style === 1 ? /qq_match\d+ = _next\(calls\)/ : style === 2 ? /const qq_match\d+ = _next\(calls\)/ : /qq_match\d+ := _next\(calls\)/)
     assert.equal((ranges.match(/_next\(/g) || []).length, 2)
     assert.match(ranges, style === 1 ? /qq_match\d+ = _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 and qq_match\d+ <= -1/ : style === 2 ? /const qq_match\d+ = _next_signed\(calls\)\n[ \t]+if \(qq_match\d+ >= -10 && qq_match\d+ <= -1\)/ : /qq_match\d+ := _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 && qq_match\d+ <= -1/)
@@ -199,13 +214,17 @@ _run() uint:
     assert.match(matchExpression, style === 1 ? /True if / : style === 2 ? / \? true : / : /func\(\) bool/)
     const trustedValue = project('_trusted() uint:\n value=trust:\n  n=1\n  n+1\n value')
     assert.doesNotMatch(trustedValue, /trust:\s*$/m)
-    assert.match(trustedValue, style === 1 ? /def _qq_trust_\d+_\d+\(\):\n\s+n = 1\n\s+return n \+ 1/ : style === 2 ? /trust\(\(\(\) => \{\s+const n = 1\s+return n \+ 1/ : /trust\(func\(\) auto \{\s+n := 1\s+return n \+ 1/)
+    assert.match(trustedValue, style === 1 ? /def _qq_trust_\d+_\d+\(\):\n\s+n = 1\n\s+return n \+ 1/ : style === 2 ? /trust\(\(\(\) => \{\s+const n = 1\s+return n \+ 1/ : /trust\(func\(\) uint \{\s+n := uint\(1\)\s+return n \+ 1/)
+    const inferredTrust = project('_inferred_trust():\n value=trust:\n  n=1\n  n+1\n value\ntest "inferred trust result": assert(_inferred_trust()==2)')
+    if (style === 1) assert.match(inferredTrust, /def _inferred_trust\(\):\s+def _qq_trust_\d+_\d+\(\):\s+n = 1\s+return n \+ 1\s+value = trust\(_qq_trust_\d+_\d+\(\)\)\s+return value/)
+    else if (style === 2) assert.match(inferredTrust, /function _inferred_trust\(\) \{\s+const value = trust\(\(\(\) => \{\s+const n = 1\s+return n \+ 1/)
+    else assert.match(inferredTrust, /func _inferred_trust\(\) uint \{\s+value := trust\(func\(\) uint \{\s+n := uint\(1\)\s+return n \+ 1/)
     const trustWrite = project('effect() uint: 4\ncompute() uint:\n total=0\n value=trust:\n  total=effect()\n  total+1\n value+total')
     assert.equal((trustWrite.match(/\beffect\(/g) || []).length, 2, trustWrite)
     if (style === 1) assert.match(trustWrite, /def _qq_trust_\d+_\d+\(\):\n\s+nonlocal total\n\s+total = effect\(\)/)
     else assert.match(trustWrite, /total = effect\(\)/)
     const trustControl = project('compute(flag bool) uint:\n value=trust:\n  total=0\n  for i..2: total+=i\n  if flag: total+=3\n  total\n value')
-    assert.match(trustControl, style === 1 ? /for i in range\(2\):/ : style === 2 ? /for \(let i = 0; i < 2; i\+\+\)/ : /for i := range 2/)
+    assert.match(trustControl, style === 1 ? /for i in range\(2\):/ : style === 2 ? /for \(let i = 0; i < 2; i\+\+\)/ : /for i := range uint\(2\)/)
     const trustExit = read('compute(n uint) uint:\n value=trust:\n  if n>0: return n\n  0\n value\n', style)
     assert.ok(trustExit.mixed)
     assert.match(trustExit.text, /qq \|  value=trust:/)

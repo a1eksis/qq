@@ -104,6 +104,55 @@ declaration(use v *View,call Expr) uint:
   if f.name==callee.s&&f.recv==recv: return i
  NO
 
+// A bare call can return void. Only a local signature can settle it in a single file.
+pkg local_lambda(ctx const *Ctx,start,count uint,name str) uint:
+ lam=NO
+ for i..count:
+  st=ctx.stmts[ctx.ids[start+i]]
+  if st.kind==SK_DECL&&st.s==name: return NO
+  if st.kind==SK_ASSIGN&&ctx.exprs[st.a].kind==EK_IDENT&&ctx.exprs[st.a].s==name:
+   if st.b!=AO_SET||ctx.exprs[st.c].kind!=EK_LAMBDA: return NO
+   lam=st.c
+  if st.kind in SK_IF,SK_MATCH,SK_WHILE,SK_FOR_RANGE,SK_FOR_ITER,SK_TRUST,SK_DEFER: return NO
+ return lam
+
+pkg tail_value(use v *View,start,count uint) uint:
+ with tree
+ if count==0: return NO
+ st=stmts[ids[start+count-1]]
+ if st.kind==SK_TRUST: return tail_value(v,st.a,st.b)
+ if st.kind==SK_IF:
+  b=ifs[st.a]
+  if b.eb_n==0||tail_value(v,b.th_s,b.th_n)==NO: return NO
+  for i..b.el_n:
+   arm=elifs[b.el_s+i]
+   if tail_value(v,arm.b_s,arm.b_n)==NO: return NO
+  return tail_value(v,b.eb_s,b.eb_n)
+ if st.kind==SK_MATCH:
+  last=NO
+  for i..st.c:
+   arm=arms[st.b+i]
+   last=tail_value(v,arm.b_s,arm.b_n)
+   if last==NO: return NO
+  return last
+ if !(st.kind in SK_EXPR,SK_RETURN)||st.a==NO: return NO
+ e=exprs[st.a]
+ if e.kind==EK_TRUST:
+  if tail_value(v,e.a,e.b)==NO: return NO
+  return st.a
+ if e.kind in EK_TRY,EK_CATCH,EK_IF,EK_MATCH: return NO
+ if e.kind==EK_CALL:
+  callee=exprs[e.a]
+  if callee.kind==EK_IDENT:
+   if block_declared(tree,start,count,callee.s):
+    lam=local_lambda(tree,start,count,callee.s)
+    if lam==NO||tail_value(v,exprs[lam].c,exprs[lam].d)==NO: return NO
+    return st.a
+   if ret=go_call_result(v,e): return if ret<tys.len&&!sigs.is_void_te(tree,ret): st.a else: NO
+  di=declaration(v,e)
+  if di==NO||fndecls[di].fallible||sigs.is_void_te(tree,fndecls[di].ret): return NO
+ st.a
+
 // Go has no generic methods. The reader lowers one to a free function whose
 // first argument is the receiver, so the generated code remains readable.
 go_generic_method(use v *View,di uint) bool:

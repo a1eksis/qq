@@ -2,6 +2,7 @@
 import ast.*
 import std/json
 import view_expr.*
+import view_trust
 
 unpack(use v *View,slot,n uint) uses alloc:
  for i..n:
@@ -41,6 +42,7 @@ _infer(use v *View,id uint) bool:
  with tree
  e=exprs[id]
  if e.kind==EK_INT {v.put("uint");return true}
+ if e.kind==EK_FLOAT {v.put("f64");return true}
  if e.kind==EK_CHAR {v.put("byte");return true}
  if e.kind==EK_UNARY&&e.a==UO_NEG&&exprs[e.b].kind==EK_INT {v.put("int");return true}
  if e.kind==EK_IDENT:
@@ -50,10 +52,17 @@ _infer(use v *View,id uint) bool:
    if x.ty==NO-1 {v.put("uint");return true}
    if x.ty<tys.len {v.ty(x.ty);return true}
  if e.kind==EK_CALL:
+  if exprs[e.a].kind==EK_IDENT:
+   if result=view_names.go_call_result(v,e):
+    if result<tys.len&&!sigs.is_void_te(tree,result) {v.ty(result);return true}
   di=view_names.declaration(v,e)
   if di!=NO:
    f=fndecls[di]
    if f.tp_n==0&&f.rtp_n==0&&!sigs.is_void_te(tree,f.ret) {v.ty(f.ret);return true}
+ if e.kind==EK_TRUST:
+  inner=view_trust.inline_value(tree,e,in_test)
+  if inner!=NO: return _infer(v,inner)
+  return block_value(v,e.a,e.b)
  if e.kind==EK_INDEX&&!e.flag&&exprs[e.a].kind==EK_IDENT:
   x=v.binding(exprs[e.a].s) else return false
   if x.ty>=tys.len: return false
@@ -85,7 +94,78 @@ pkg infer_block_value(use v *View,start,count,id uint) bool uses alloc:
     source=st.b;declared=st.a
   if declared!=NO {v.ty(declared);return true}
   if source!=NO: return _infer(v,source)
+ if e.kind==EK_BINARY&&e.a in BO_ADD,BO_SUB,BO_MUL:
+  if exprs[e.c].kind==EK_INT: return infer_block_value(v,start,count,e.b)
+  if exprs[e.b].kind==EK_INT: return infer_block_value(v,start,count,e.c)
+ if e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT:
+  lam_id=view_names.local_lambda(tree,start,count,exprs[e.a].s)
+  if lam_id!=NO:
+   lam=exprs[lam_id]
+   if lam.d==0: return false
+   tail=stmts[ids[lam.c+lam.d-1]]
+   if !(tail.kind in SK_EXPR,SK_RETURN)||tail.a==NO: return false
+   mark=names.len
+   for i..lam.b: names.push(Binding{name=lam_params[lam.a+i].name ty=lam_params[lam.a+i].ty})
+   result=infer_block_value(v,lam.c,lam.d-1,tail.a)
+   names.truncate(mark)
+   return result
  _infer(v,id)
+
+pkg lambda_result(use v *View,e Expr) bool uses alloc:
+ with tree
+ if e.kind!=EK_LAMBDA||e.d!=1: return false
+ tail=stmts[ids[e.c]]
+ if tail.kind!=SK_EXPR||tail.a==NO: return false
+ mark=names.len
+ for i..e.b: names.push(Binding{name=lam_params[e.a+i].name ty=lam_params[e.a+i].ty})
+ result=infer_block_value(v,e.c,0,tail.a)
+ names.truncate(mark)
+ result
+
+pkg block_value(use v *View,start,count uint) bool uses alloc:
+ with tree
+ if count==0: return false
+ tail=stmts[ids[start+count-1]]
+ if tail.kind==SK_EXPR: return infer_block_value(v,start,count-1,tail.a)
+ if tail.kind==SK_IF:
+  branch_type(v,Expr{kind=EK_IF a=tail.a});return true
+ if tail.kind==SK_MATCH:
+  if !match_type(v,Expr{kind=EK_MATCH a=tail.a b=tail.b c=tail.c}): v.put("auto")
+  return true
+ false
+
+// A fresh integer or character in Go would otherwise default to int or rune.
+pkg initial(use v *View,id uint) uses alloc:
+ k=tree.exprs[id].kind
+ if k in EK_INT,EK_CHAR {v.put(if k==EK_INT: "uint(" else: "byte(");v.expr(id);v.put(")")}
+ else: v.expr(id)
+
+// Keep a simple chain of arithmetic on matching declared types, such as s=p*q followed by s*r.
+_arithmetic(use v *View,e Expr) uint:
+ with tree
+ if e.kind!=EK_BINARY||!(e.a in BO_ADD,BO_SUB,BO_MUL): return NO
+ a=view_names.expr_type(v,e.b);b=view_names.expr_type(v,e.c)
+ if a>=tys.len||b>=tys.len||tys[a].kind!=TE_NAMED||tys[b].kind!=TE_NAMED: return NO
+ if tys[a].s==tys[b].s: a else: NO
+
+pkg inferred_type(use v *View,f FnDecl,id uint) uses alloc:
+ with tree
+ v.put(" ")
+ e=exprs[id]
+ if e.kind in EK_CHAINED,EK_IN||e.kind==EK_BINARY&&e.a<=BO_GE||e.kind==EK_UNARY&&e.a==UO_NOT {v.put("bool");return}
+ mark=names.len;defer names.truncate(mark)
+ if e.kind==EK_BINARY&&e.a in BO_ADD,BO_SUB,BO_MUL:
+  if exprs[e.c].kind==EK_INT: id=e.b
+  elif exprs[e.b].kind==EK_INT: id=e.c
+  else:
+   for i..f.body_n-1:
+    st=stmts[ids[f.body_s+i]]
+    if st.kind==SK_DECL: names.push(Binding{name=st.s ty=st.a})
+    if st.kind==SK_ASSIGN&&st.b==AO_SET&&exprs[st.a].kind==EK_IDENT&&!v.known(exprs[st.a].s):
+     names.push(Binding{name=exprs[st.a].s ty=_arithmetic(v,exprs[st.c])})
+   ty=_arithmetic(v,e)
+   if ty!=NO {v.ty(ty);return}
+ if !infer_block_value(v,f.body_s,f.body_n-1,id): v.put("auto")
 
 branch_type(use v *View,e Expr) uses alloc:
  with tree

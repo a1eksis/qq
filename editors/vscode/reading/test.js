@@ -98,6 +98,14 @@ test "require a value inside trust":
 
   if (style === 3) assert.match(trusted, /func\(\) uint \{[\s\S]*return _inc\(n\)/)
 
+  const trustBranch = project('_branch(flag bool):\n value=trust:\n  if flag: 1\n  else: 2\n value\n_match(x uint):\n value=trust:\n  match x:\n   1 => 5\n   _ => 6\n value')
+  if (style === 1) assert.match(trustBranch, /def _branch\(flag: bool\):\s+def _qq_trust_\d+_\d+\(\):\s+if flag:\s+return 1/)
+  else if (style === 2) assert.match(trustBranch, /function _branch\(flag: boolean\) \{\s+const value = trust\(/)
+  else {
+    assert.match(trustBranch, /func _branch\(flag bool\) uint \{\s+value := trust\(func\(\) uint \{\s+if flag \{\s+return 1/)
+    assert.match(trustBranch, /func _match\(x uint\) uint \{\s+value := trust\(func\(\) uint \{\s+switch x \{\s+case 1:/)
+  }
+
   const fields = project(`import std/html
 import std/json
 const N=2

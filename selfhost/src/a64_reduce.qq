@@ -1,0 +1,102 @@
+/// Widening integer dot products on contiguous, register-backed views.
+import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
+
+struct _Input: ptr, check, elem uint
+
+_input(g *AGen, id, iv, ty uint) ?_Input uses mem:
+ sm = g.sm; cast = sm.ctx.exprs[id]
+ if cast.kind != EK_CAST || sm.einfo[id].ty != ty: return none
+ idx = sm.ctx.exprs[cast.b]
+ if idx.kind != EK_INDEX || idx.flag || !bk_util.is_local(sm, idx.b, iv): return none
+ elem = sm.einfo[cast.b].ty; el = sm.tys[elem]
+ if el.kind != K_INT || el.a * 4 != sm.tys[ty].a: return none
+ base = sm.einfo[idx.a]
+ if sm.ctx.exprs[idx.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES) || !is_sp_param(g, base.r1): return none
+ pr = g.loc_reg[g.sp_ptr[base.r1]]; if pr == 0: return none
+ check = 0
+ if a64_chk.idx_needs_chk(g, cast.b, idx):
+  check = g.loc_reg[g.sp_len[base.r1]]
+  if check == 0: return none
+ _Input{pr, check, elem}
+
+_load(a *Asm, v, p, n uint) uses alloc:
+ if n <= 16:
+  // Post-indexed scalar loads zero all higher lanes in the vector.
+  op = if n == 16: 0x3cc00400 else: 0x3c400400|(ctz(n) << 30)
+  a.emit(op|(n << 12)|(p << 5)|v)
+ else { for i..n/32: a.ldp_q_post(v + i*2, v + i*2 + 1, p, 32) }
+
+_block(a *Asm, wide, sg, dot, same bool, n uint) uses alloc:
+ _load(a, 16, 9, n)
+ if !same: _load(a, 20, 10, n)
+ u = if sg: 0 else: 0x20000000
+ for i..(n + 15)/16:
+  x = 16 + i; y = if same: x else: x + 4
+  if dot: a.rrr(0x4e809400|u, i, x, y) // SDOT or UDOT
+  else:
+   // Widen each product before accumulating, including pairs of minimum signed values.
+   mul = (if wide: 0x0e60c000 else: 0x0e20c000)|u
+   add = (if wide: 0x4ea06800 else: 0x4e606800)|u
+   a.rrr(mul, 24, x, y); a.emit(add|(24 << 5)|i)
+   if n > 8 { a.rrr(mul|0x40000000, 25, x, y); a.emit(add|(25 << 5)|i) }
+
+/// Run complete blocks and partial vectors. Failed size or length checks use the original loop.
+try_dot(g *AGen, st Stmt, iv, ir, end, er, eslot, ecv uint) bool uses alloc mem:
+ if !g.release || g.is_raw || g.esp != 0 || g.esp_lim < 2 || st.flag || st.d != 1 || ir == 0 || ir == er: return false
+ sm = g.sm; s = sm.ctx.stmts[sm.ctx.ids[st.c]]
+ if s.kind != SK_ASSIGN || s.b != AO_ADD || a64_reg.small_imm(sm, st.a) != 0: return false
+ acc = sm.einfo[s.a]; ty = acc.ty; mul = sm.ctx.exprs[s.c]
+ if sm.ctx.exprs[s.a].kind != EK_IDENT || acc.rk != RK_LOCAL || acc.r1 == iv || g.loc_nopin[acc.r1] != 0: return false
+ if !(ty in T_U32, T_I32, T_U64, T_I64) || sm.einfo[s.c].ty != ty || mul.kind != EK_BINARY || mul.a != BO_MUL: return false
+ ar = g.loc_reg[acc.r1]; if ar == 0 || ar == er || ar == ir: return false
+ l = _input(g, mul.b, iv, ty) else return false
+ r = _input(g, mul.c, iv, ty) else return false
+ if l.elem != r.elem: return false
+ wide = sm.tys[ty].a == 64; shift = if wide: 5 else: 6
+ if ecv != 0: end = ecv
+ if end < (1 << shift): return false
+ dynamic = end > 0xfff && ecv == 0
+ if er == 0:
+  er = 16
+  if end > 0xfff: ld64_fp(g, er, eslot) else: g.a.movz(er, end, 0)
+ // Carry stays set only when a vector fits and both views cover the full range.
+ pending = dynamic
+ if pending: g.a.cmp_imm(er, if wide: 4 else: 8)
+ for i..2:
+  bound = if i == 0: l.check else: r.check
+  if bound == 0 || bound == er || (i == 1 && bound == l.check): continue
+  if pending: g.a.ccmp(bound, er, 0, CC_HS) else: g.a.cmp(bound, er)
+  pending = true
+ slow = if pending: g.a.reserve() else: NO
+ g.a.lsr_imm(ir, er, shift)
+ g.a.mov_reg(9, l.ptr)
+ if l.ptr != r.ptr: g.a.mov_reg(10, r.ptr)
+ for i..4: g.a.movi_16b_0(i)
+ skip = if dynamic: g.a.reserve() else: NO
+ g.a.align16(); top = g.a.pos()
+ // macOS arm64 includes DotProd. Generic Linux uses baseline Advanced SIMD.
+ dot = !wide && !g.is_linux
+ _block(&g.a, wide, sm.is_signed(l.elem), dot, l.ptr == r.ptr, 64)
+ g.a.subs_imm(ir, ir, 1); g.a.b_cc(CC_NE, (top as int) - (g.a.pos() as int))
+ if skip != NO: g.a.patch_cbz_here(skip, ir)
+ done = NO; aligned = NO
+ if dynamic { g.a.tst_imm(er, 0x1000 | (shift - 1)); done = g.a.reserve() }
+ for k in 1..=shift:
+  if !dynamic && (end & (1 << (shift - k))) == 0: continue
+  if dynamic && k == 4 { g.a.tst_imm(er, 0x1000 | (shift - 4)); aligned = g.a.reserve() }
+  next = if dynamic: g.a.reserve() else: NO
+  _block(&g.a, wide, sm.is_signed(l.elem), dot, l.ptr == r.ptr, 64 >> k)
+  if next != NO: g.a.patch_tbz_here(next, er, shift - k)
+ if aligned != NO: g.a.patch_cc_here(aligned, CC_EQ)
+ if done != NO: g.a.patch_cc_here(done, CC_EQ)
+ g.a.mov_reg(ir, er)
+ add = if wide: 0x4ee08400 else: 0x4ea08400
+ g.a.rrr(add, 0, 0, 1); g.a.rrr(add, 2, 2, 3); g.a.rrr(add, 0, 0, 2)
+ g.a.emit(if wide: 0x4ee0bc00 else: 0x4eb1b800) // ADDP.2D or ADDV.4S
+ g.a.fmov_from(wide, 14, 0)
+ if wide: g.a.add(ar, ar, 14)
+ else:
+  g.a.rrr(0x0b000000, ar, ar, 14)
+  if sm.is_signed(ty): g.a.sxtw(ar, ar)
+ if slow != NO: g.a.patch_cc_here(slow, CC_LO)
+ true

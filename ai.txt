@@ -24,7 +24,7 @@ main() uses io alloc:
  puts(f"{s.key} took {s.ms}ms")
 ```
 
-`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` borrows `line`. See `qq ownership parse --json sample.qq`.
+`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` borrows `line`. See `qq ownership parse --json sample.qq`. `main() int` returns process status. `exit(code)` is the builtin immediate exit, not `os.exit`. Unhandled errors exit 1.
 
 ## Names and types
 
@@ -32,13 +32,13 @@ main() uses io alloc:
 - `mod.sym` resolves siblings before std. Disambiguate with `import std/iter as it`. Select names with `import m: A, B` or `import m.*`. `Vec` and `Buf` are preloaded.
 - Bind `x=e` or `x T=e`. `xs Vec<uint>=[1,2,3]` builds a vector. `xs=[1,2,3]` builds an array. Globals include `mut g=0`, `LIMIT=255`, `const K byte[_]=[1,2]`. `K[..]` is read-only. A trailing type applies to the group in `f(a,b *T)`. Untyped `a,b` default to `uint`.
 - `byte half word uint` are unsigned 8/16/32/64-bit. `i8 i16 i32 int` are signed. Also `f32 f64 bool void`. `str` is a read-only byte view, `bytes` a writable one. `T[N]` is an array, `[]T` a writable slice, `const []T` a read-only slice. Pointers are `*T` or `const *T`.
-- `(A,B)` has `.0` and `.1`. Destructure with `a,b=f()`. `fn(A)R` is a function pointer, `Fn(A)R` a scoped closure such as `|x|x+1`. Compatible top-level functions coerce to non-capturing `Fn` closures. Generic types nest, e.g. `Box<Pair<uint,int>>`.
+- `(A,B)` has `.0` and `.1`. Destructure with `a,b=f()`. `fn(A)R` is a function pointer. `Fn(A)R` is a scoped closure such as `|x uint|x+1` or `|x uint| { x+1 }`. `move` makes it owning. Compatible top-level functions coerce to non-capturing `Fn` closures. Generic types nest, e.g. `Box<Pair<uint,int>>`.
 - Define `struct Pt: x,y int`, `packed struct H: a half`, `enum E: a b(int)` or structural `iface W: write(s str) int uses io`. Put methods at column zero. `Pt.d2() int: x*x+y*y` uses fields through `self *Pt`. `f(use p Pt)` and `with(p)` bring fields into scope. `f(use: Pt)` names a parameter `use`.
 - Construct `Pt{1,2}`, `Pt{=x y}` or `Pt{x=1 =y}`. Named arguments evaluate left to right. Trailing defaults are constant, e.g. `scale(x,k=3) uint: x*k`.
 
 ## Expressions and control flow
 
-- After `:` use one statement or indent a block by one space. For several inline statements use `{ a; b }`. `f() Pt: {x=1 y=2}` returns a record. The last expression returns its value.
+- After `:` use one statement or indent a block by one space. A braced closure body is `|x uint| { a; b }`. `f() Pt: {x=1 y=2}` returns a record. The last expression returns its value.
 - `if c: a elif d: b else: e`. `for i..n` excludes n, `for i..=n` includes it. Use `for _..n`, `for i in a..b`, `for x in xs:` or `for i,x in xs:`. A container’s `iter()` returns an iterator with `next() ?T`. For `fs.DirList` use `for name,kind in entries:`. Filter with `if` before an optional `inv`. Contracts use `req`, `ens` with `ret` and `inv`.
 - Write `Colour.Red` or `.Red` when the type is known. `match` takes literals, ranges, strings, `.V(a,b)` and `a|b` with identical bindings. Use `_` for the remaining cases. Reflect with `T.name`, `T.size`, `T.kind`, `for i,f in T.fields`, `f.name`, `f.type`, `f.get(v)`, `f.ptr(v)`, comptime `if`/`match` pruning and `comptime_error("msg")` guards.
 - `for v in T.variants` gives `v.name`, zero-based `v.index` and `v.field_count`. For `v.value`, check `T.is_plain_enum` or filter with `if v.field_count==0`. `Mode.kind` can name a variant. Generic `T.kind` reads the type property.
@@ -57,14 +57,16 @@ main() uses io alloc:
 - Owners drop in reverse order on exit. Infallible `T.close()` replaces field cleanup. `send(mk(),read()?)` cleans up the pending argument on failure. `x.buf=next()?` drops the old buffer only on success. To replace a direct pointer parameter, prepare `v` then `drop_val(p); *p=v`.
 - For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
 - Tests, file-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync state` as needed. Module `mut` globals require safe `state`. This effect is rejected in `par` workers. Use `par.SharedLock` instead. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
-- A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `par.scope()` to join on exit. Arguments and results must be `Send`. One-shot and shared-slot calls can return owned `Send` values while borrowed results stay rejected. Pass an owned `Buf` across threads. Keep borrowed views and thread-bound handles local.
+- A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `use sc=par.scope(); sc.go(worker,job)?` to join on exit. Arguments and results must be `Send`. Keep borrowed views and thread-bound handles local.
+- Safe shared state (`std/par`, `uses alloc sync`, zero `mem`): `s=par.shared(v)` shares read-only state (`s.clone()`, `s.as_ref()` -> `const *T`, `s.take_last()` -> `?T`). `lk=par.shared_lock(v)` guards mutable state (`use g=lk.lock()`, mutate via `g.as_mut()`, `lk.take_last()` -> `?T`). `os=par.oneshot<T>()` returns one owned value (`os.send(v)`, `os.recv()` -> `?T`).
+- Safe atomics & coordination (`std/sync`): `sync.atomic(0)` uses interior mutability so `Shared<Atomic>.as_ref().inc()` / `.add(n)` / `.load()` / `.store(x)` / `.cas(exp,des)` work through `const *` with zero `mem`. Same for `sync.cancel()`, `sync.once()`, `sync.spinlock()`. Note `sync.Pool.submit`/`sync.par_for` take raw `uint` contexts (`uses mem`) whereas `par.pool_submit`/`par.for_each`/`par.map`/`par.reduce`/`par.join` are safe (`uses sync`).
 
 ## Standard library
 
-- `json.object()` and `json.array()` build typed JSON values. `json.obj_get_str()` decodes an object string into a `Buf`. `csv.writer(&buf)` streams fields into an existing buffer.
-- `url.query(&buf)` appends encoded fields to a request target and chooses `?` or `&` as needed. `yaml.Doc.entries` visits pairs in one pass, and `Doc.at` reads an entry by index.
-- `io.read_stdin()` reads bounded input into a `Buf`. `io.read_line()` returns an optional owned line and strips its line ending.
-- `Buf.take()`, `Vec.take()` and `Obj.into_buf()` transfer owned storage. `Map.get_or_put()` creates a missing value. Use `Map.iter_ref()` for borrowed entries or `Map.into_iter()` to consume the map.
+- `json.object()`/`json.array()` build typed values. `json.obj_get_str()` decodes a string to `Buf`. `json.obj_each()` validates the whole object and lends callback-only raw views. `csv.writer(&buf)` streams fields and `csv.Reader.next_row(&row)` reuses `row` while borrowing its source.
+- `url.query(&buf)` appends encoded fields and chooses `?` or `&`. `yaml.Doc.entries` visits pairs in one pass, and `Doc.at` reads by index. `json.Parser` cursor writes infer `mem`, and `obj_get()`/`arr_get()` return raw slices.
+- `io.read_stdin()` reads bounded chunks into `Buf`. `io.read_line()` returns an owned line, strips LF/CRLF, but reads one byte at a time. Use `bufio.reader_file(f).read_line_into(&buf)` for buffered files. There is no `bufio.reader_stdin` helper.
+- `Buf.take()`, `Vec.take()` and `Obj.into_buf()` transfer owned storage. `OwnedStrMap.get_or_put(k,def)` copies keys but evaluates `def` eagerly. Use `Map.iter_ref()` for borrowed entries or `Map.into_iter()` to consume the map.
 - Web apps can upload typed pixels through `webgl`, snapshot mono samples with `webaudio.pcm()`, handle keyup and poll gamepads through `web`, and hand an OffscreenCanvas to a WebGL2 worker.
 
 ## Projects and dependencies

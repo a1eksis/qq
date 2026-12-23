@@ -1,5 +1,6 @@
 /// In-memory, single-disk ZIP32 archives with Store and Deflate.
-/// Names must be UTF-8 relative paths. No filesystem operations, encryption or ZIP64.
+/// Names must be UTF-8 relative paths. Non-ASCII names require the UTF-8 flag.
+/// No filesystem operations, encryption or ZIP64.
 /// The reader owns its results and enforces caller limits before inflating entries.
 
 import std/bytes
@@ -93,6 +94,8 @@ _index(s str,start,end,count,max_total uint,a *Archive,locals *vec.Vec<_Local>)!
   (method==0||method==8)&&(flags & ~0x080e)==0 else badzip
   if method==0&&(flags&6)!=0: fail badzip
   name=s[p+46..p+46+n]
+  if (flags&0x0800)==0:
+   for c in name: if c>=0x80: fail unsafe
   _safe_name(name) else unsafe
   _extra_ok(s[p+46+n..p+46+n+x]) else badzip
   dir=name[n-1]=='/'
@@ -290,6 +293,17 @@ test "ZIP32 rejects unsafe names, special files, mismatched headers and bad CRC"
  raw[cd+5]=3; raw[cd+41]=0xa0; assert(_error(raw.as_str(),1,4)==2)
  raw[cd+41]=0
  raw[cd+46]='/'; raw[30]='/'; assert(_error(raw.as_str(),1,4)==2)
+
+test "ZIP32 requires UTF-8 flag for non-ASCII names":
+ w=writer_new(); w.add_file("é","x",false)?
+ raw=w.finish(); cd=bytes.read_u32_le(raw[..],raw.len-6)
+ bytes.write_u16_le(raw[..],6,0); bytes.write_u16_le(raw[..],cd+8,0)
+ assert(_error(raw.as_str(),1,1)==2)
+ w.add_file("plain","x",false)?
+ ascii=w.finish(); cd=bytes.read_u32_le(ascii[..],ascii.len-6)
+ bytes.write_u16_le(ascii[..],6,0); bytes.write_u16_le(ascii[..],cd+8,0)
+ a=parse_str(ascii.as_str(),1,1)?
+ assert(a.entry_name(0)=="plain")
 
 test "ZIP32 verifies streaming descriptors with and without signatures":
  w=writer_new()

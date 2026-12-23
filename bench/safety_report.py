@@ -221,6 +221,15 @@ test "private": trust {_=unused()}
     locks = {"sync.Mutex.lock", "sync.Mutex.unlock"}
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert locks <= sites <= locks | {"par.LockGuard.close"}, sites
+    # Public Shared/OneShot callers keep `mem` private while initialized values use the live helper.
+    d = report('import std/par\nmain() uses alloc sync panic:\n'
+               ' s=par.shared(1); _=s.take_last()\n t=par.shared(2); t.close()\n'
+               ' u=par.shared_lock(3); _=u.take_last()\n v=par.shared_lock(4); v.close()\n'
+               ' o=par.oneshot<uint>(); o.send(5); _=o.recv()\n q=par.oneshot<uint>(); _=q.try_recv()\n')
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
+    assert {"par.Shared.take_last", "par.SharedLock.take_last"} <= sites, sites
+    assert "mem.Uninit.take" not in sites, sites
     # Transitive reachability: two externs where only one is reachable from main lists ONLY the reachable extern.
     d = report('extern "c_used_sym" used_ext(x uint) uint\nextern "c_dead_sym" dead_ext(x uint) uint\n'
                'helper(x uint) uint uses mem: used_ext(x)\ndead_helper(x uint) uint uses mem: dead_ext(x)\n'

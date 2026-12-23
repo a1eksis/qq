@@ -2,7 +2,7 @@
 /// 1) Alias-safe 4B/8B LE/BE `StoreCombine` (`try_emit_store_combine`)
 /// 2) Zero-spill `str`/`bytes`/`slice` pair extraction for `EK_SLICE` & same-view `EK_CAST` (`load_str_pair_fast`)
 /// 3) Inline SSE2 `std/str.index_of_byte` (`try_inline_idx_byte`)
-/// 4) Inline 1..7-digit ASCII fast path for `std/str.parse_u64`/`parse_i64` (`try_inline_parse_int`)
+/// 4) Inline ASCII integer fast paths, with an 8-digit cap for `parse_u64` (`try_inline_parse_int`)
 /// 5) Zero-spill scalar `EK_CATCH` fast path (`try_fast_catch`)
 /// 6) Fused SIB `EK_INDEX` / `EK_FIELD(EK_INDEX)` scalar loads (`try_emit_idx_load_off`)
 /// 7) 3-address `LEA` fusion (`try_lea_bin`, `try_emit_bin_to_reg`) & direct field `inc/dec` (`try_field_incdec`)
@@ -198,12 +198,14 @@ try_inline_idx_byte(g *XGen, eid, dst uint, br_none bool) bool uses alloc mem:
  emit_zero_fp(g, r_dst, 16); g.a.patch_here(j_dn)
  fp_addr(g, RAX, r_dst); emit_expr_acts(g, eid); true
 
-// --- 4. Inline 1..7-digit ASCII fast path (with 4-digit SWAR) for `std/str.parse_u64`/`parse_i64` ---
+// --- 4. Inline ASCII integer fast path (with 4-digit SWAR) for `std/str.parse_u64`/`parse_i64` ---
 _emit_parse_int_fast(g *XGen, fid, a0 uint, catch_arm *ast.CatchArm, rty uint) uses alloc mem:
  m0 = g.tcur
  x64_sroa.load_str_pair(g, a0, R10, R11)
- g.a.lea(RCX, R11, -1); g.a.cmp_i(RCX, 7); j_sl0 = g.a.jcc_rel32(CC_AE)
- // 4-digit SWAR fast path for len in 4..7 (zero branch per digit for first 4 digits).
+ g.a.lea(RCX, R11, -1)
+ if bk_util.str_fn(g.sm, fid, 1, true) == "parse_u64": g.a.cmp_i(RCX, 8) else: g.a.cmp_i(RCX, 7)
+ j_sl0 = g.a.jcc_rel32(CC_AE)
+ // parse_u64 uses this 4-digit SWAR path through 8 bytes. parse_i64 keeps its 7-byte cap.
  g.a.cmp_i(R11, 4); j_lt4 = g.a.jcc_rel32(CC_B)
  g.a.load(RAX, R10, 0, 4); g.a.xor_i(RAX, 0x30303030)
  g.a.lea(RDX, RAX, 0x06060606); g.a.or_(RDX, RAX); g.a.test32_i(RDX, 0xf0f0f0f0); j_sl4 = g.a.jcc_rel32(CC_NE)

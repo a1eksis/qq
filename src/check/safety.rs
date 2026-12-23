@@ -64,7 +64,8 @@ impl Checker<'_> {
             let (ret, fn_has_mem, skip_send, sig_span, has_recv) = {
                 let s = &self.fns[fi];
                 let mm = self.mod_meta();
-                (s.ret, s.declared_effects.0 & Effects::MEM.0 != 0, is_sync_mod(mm, s.module) || is_par_mod(mm, s.module) || thread::is_cell_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
+                let eff = if s.is_test { s.inferred_effects } else { s.declared_effects };
+                (s.ret, eff.0 & Effects::MEM.0 != 0, is_sync_mod(mm, s.module) || is_par_mod(mm, s.module) || thread::is_cell_mod(mm, s.module), s.span, s.recv.is_some() || s.recv_enum.is_some())
             };
             let esc_ret = is_escape_ty(&self.types, ret, &mut seen);
             let mut sc = new_sctx(esc_ret, fn_has_mem, skip_send);

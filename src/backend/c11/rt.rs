@@ -181,18 +181,31 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used) {
              #endif\n",
         );
     }
+    if u.any(&[MutexNew, MutexFree, MutexLock, MutexUnlock, CondWait]) {
+        s.push_str(
+            "typedef struct { pthread_mutex_t m; uint64_t owner; } qq_mu;\n\
+             static inline uint64_t qq_tid(void) { static _Thread_local uint64_t id; if (!id) id = (uint64_t)(uintptr_t)&id | 1ULL; return id; }\n\
+             #if defined(__GNUC__) || defined(__clang__)\n\
+             static inline uint64_t qq_mu_ld(const uint64_t *p){return __atomic_load_n(p,__ATOMIC_ACQUIRE);}\n\
+             static inline void qq_mu_st(uint64_t *p,uint64_t v){__atomic_store_n(p,v,__ATOMIC_RELEASE);}\n\
+             #else\n#include <stdatomic.h>\n\
+             static inline uint64_t qq_mu_ld(const uint64_t *p){return atomic_load_explicit((_Atomic uint64_t*)p,memory_order_acquire);}\n\
+             static inline void qq_mu_st(uint64_t *p,uint64_t v){atomic_store_explicit((_Atomic uint64_t*)p,v,memory_order_release);}\n\
+             #endif\n",
+        );
+    }
     let table = [
         (u.has(ThreadSpawn), "typedef struct { uint64_t fn, arg; } qq_ta;\nstatic void *qq_tramp(void *p) { qq_ta a = *(qq_ta*)p; free(p); ((void(*)(uint64_t))(uintptr_t)a.fn)(a.arg); return NULL; }\nstatic uint64_t qq_tspawn(uint64_t fn, uint64_t arg) { qq_ta *b = (qq_ta*)malloc(sizeof(qq_ta)); if (!b) return 0; b->fn = fn; b->arg = arg; pthread_t t; if (pthread_create(&t, NULL, qq_tramp, b) != 0) { free(b); return 0; } return (uint64_t)(uintptr_t)t; }\n"),
         (u.has(ThreadJoin), "static uint64_t qq_tjoin(uint64_t h) { return pthread_join((pthread_t)(uintptr_t)h, NULL) == 0 ? 0ULL : UINT64_MAX; }\n"),
         (u.has(SleepNs), "static void qq_sleep_ns(uint64_t ns) { struct timespec ts = { (time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL) }; while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { /* retry */ } }\n"),
         (u.has(CpuCount), "static uint64_t qq_cpu_count(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (uint64_t)n : 1ULL; }\n"),
-        (u.has(MutexNew), "static uint64_t qq_mnew(void) { pthread_mutex_t *m = (pthread_mutex_t*)malloc(sizeof(*m)); if (QQ_UNLIKELY(!m)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_mutex_init(m, NULL) != 0)) { free(m); qq_trap(0x12); } return (uint64_t)(uintptr_t)m; }\n"),
-        (u.has(MutexFree), "static void qq_mfree(uint64_t m) { if (!m) return; pthread_mutex_t *p = (pthread_mutex_t*)(uintptr_t)m; pthread_mutex_destroy(p); free(p); }\n"),
-        (u.has(MutexLock), "static inline void qq_mlock(uint64_t m) { pthread_mutex_lock((pthread_mutex_t*)(uintptr_t)m); }\n"),
-        (u.has(MutexUnlock), "static inline void qq_munlock(uint64_t m) { pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)m); }\n"),
+        (u.has(MutexNew), "static uint64_t qq_mnew(void) { qq_mu *m = (qq_mu*)malloc(sizeof(*m)); if (QQ_UNLIKELY(!m)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_mutex_init(&m->m, NULL) != 0)) { free(m); qq_trap(0x12); } m->owner = 0; return (uint64_t)(uintptr_t)m; }\n"),
+        (u.has(MutexFree), "static void qq_mfree(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; uint64_t o = qq_mu_ld(&p->owner); if (o == qq_tid()) { qq_mu_st(&p->owner, 0); pthread_mutex_unlock(&p->m); pthread_mutex_destroy(&p->m); } else if (!o) { pthread_mutex_destroy(&p->m); } free(p); }\n"),
+        (u.has(MutexLock), "static inline void qq_mlock(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; pthread_mutex_lock(&p->m); qq_mu_st(&p->owner, qq_tid()); }\n"),
+        (u.has(MutexUnlock), "static inline void qq_munlock(uint64_t m) { if (!m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; if (qq_mu_ld(&p->owner) != qq_tid()) return; qq_mu_st(&p->owner, 0); pthread_mutex_unlock(&p->m); }\n"),
         (u.has(CondNew), "static uint64_t qq_cnew(void) { pthread_cond_t *c = (pthread_cond_t*)malloc(sizeof(*c)); if (QQ_UNLIKELY(!c)) qq_trap(0x12); if (QQ_UNLIKELY(pthread_cond_init(c, NULL) != 0)) { free(c); qq_trap(0x12); } return (uint64_t)(uintptr_t)c; }\n"),
         (u.has(CondFree), "static void qq_cfree(uint64_t c) { if (!c) return; pthread_cond_t *p = (pthread_cond_t*)(uintptr_t)c; pthread_cond_destroy(p); free(p); }\n"),
-        (u.has(CondWait), "static inline void qq_cwait(uint64_t c, uint64_t m) { pthread_cond_wait((pthread_cond_t*)(uintptr_t)c, (pthread_mutex_t*)(uintptr_t)m); }\n"),
+        (u.has(CondWait), "static inline void qq_cwait(uint64_t c, uint64_t m) { if (!c || !m) return; qq_mu *p = (qq_mu*)(uintptr_t)m; uint64_t me = qq_tid(); if (qq_mu_ld(&p->owner) != me) return; qq_mu_st(&p->owner, 0); pthread_cond_wait((pthread_cond_t*)(uintptr_t)c, &p->m); qq_mu_st(&p->owner, me); }\n"),
         (u.has(CondSignal), "static inline void qq_csig(uint64_t c) { pthread_cond_signal((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.has(CondBroadcast), "static inline void qq_cbcast(uint64_t c) { pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.any(&[TcpAccept, TcpConnect]), "static void qq_nosigpipe(int fd) {\n#ifdef SO_NOSIGPIPE\n int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));\n#else\n (void)fd;\n#endif\n}\n"),

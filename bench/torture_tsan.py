@@ -867,6 +867,41 @@ main() uses alloc io mem net sync panic:
  puts("OK")
 """,
     ),
+    TsanCase(
+        name="mutex_lifecycle_guard",
+        description="Safe sync.Mutex unlock/close and sync.Cond.wait edge cases stay free of POSIX mutex UB under TSan",
+        code=r"""
+import std/par
+import std/sync
+
+_wrong_unlock(m sync.Mutex) uses alloc sync:
+ m.unlock()
+
+_wrong_free(m sync.Mutex) uses alloc sync:
+ _ = m
+
+main() uses alloc io sync panic:
+ // 1. Unlocking an unlocked mutex and closing a locked mutex must stay TSan-clean.
+ m1 = sync.mutex()
+ m1.unlock()
+ m1.lock()
+ // 2. Unlocking a mutex from a non-owner thread must stay TSan-clean.
+ m2 = sync.mutex()
+ m2.lock()
+ f1 = par.go_void(_wrong_unlock, m2) !_ { trap() }
+ _ = f1.join()
+ // 3. Moving a locked mutex to another thread and closing it there must stay TSan-clean.
+ m3 = sync.mutex()
+ m3.lock()
+ f2 = par.go_void(_wrong_free, m3) !_ { trap() }
+ _ = f2.join()
+ // 4. Waiting on a condvar with an unlocked mutex must not trigger pthread UB.
+ m4 = sync.mutex()
+ cv = sync.cond()
+ cv.wait(&m4)
+ puts("OK")
+""",
+    ),
 ]
 
 

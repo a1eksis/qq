@@ -527,6 +527,51 @@ struct Inner: mu sync.Mutex, v uint
 struct Bad: inner cell.SyncCell<Inner>
 Bad.destroy() uses alloc sync { trust { p=inner.as_ptr(); p.mu.close() } }
 run() uses alloc sync panic { s=par.shared(Bad{inner=trust { cell.sync_cell(Inner{mu=sync.mutex() v=0}) }}); s.as_ref().destroy() }""", "err:E114"),
+    # Implicit-drop state propagation across threads (both read-only and mutating close()).
+    _check("state_implicit_drop_read_go", """mut g_read uint = 0
+struct ReadDrop: id uint
+ReadDrop.close() uses state panic { if g_read==0xdead_beef: trap() }
+_work(x uint) uint uses panic { _d=ReadDrop{id=x}; x }
+run() uses alloc sync panic state { f=par.go(_work,1 as uint) !thread: return; _=f.join() }""", "err:E134"),
+    _check("state_implicit_drop_write_scope", """mut g_write uint = 0
+struct WriteDrop: id uint
+WriteDrop.close() uses state { g_write+=id }
+_work(x uint) { _d=WriteDrop{id=x} }
+run() uses alloc sync state { sc=par.scope(); sc.go(_work,1 as uint) !thread: return; sc.wait() }""", "err:E134"),
+    _check("state_implicit_drop_read_move", """mut g_read uint = 0
+struct ReadDrop: id uint
+ReadDrop.close() uses state panic { if g_read==0xdead_beef: trap() }
+run() uses alloc sync panic state { sc=par.scope(); sc.spawn(move || { _d=ReadDrop{id=1} }) !thread: return; sc.wait() }""", "err:E134"),
+    _check("state_implicit_drop_read_pool", """import std/sync
+mut g_read uint = 0
+struct ReadDrop: id uint
+ReadDrop.close() uses state panic { if g_read==0xdead_beef: trap() }
+run(p *sync.Pool) uses alloc sync panic state { par.for_each(p,8,1 as uint,|lo,hi,c| { _d=ReadDrop{id=lo+hi+*c} }) }""", "err:E134"),
+    _check("state_implicit_drop_fn_arg", """mut g_read uint = 0
+struct ReadDrop: id uint
+ReadDrop.close() uses state panic { if g_read==0xdead_beef: trap() }
+_cb() uses panic { _d=ReadDrop{id=1} }
+_run_cb(f fn()) uses panic { f() }
+run() uses alloc sync panic state { sc=par.scope(); sc.go(_run_cb,_cb) !thread: return; sc.wait() }""", "err:E134"),
+    # Function pointer return types with stateful close() discarded on worker threads.
+    _check("state_scope_spawn_ret_drop", """mut g_ret uint = 0
+struct StateDrop: id uint
+StateDrop.close() uses state { g_ret+=id }
+make_sd() StateDrop: StateDrop{id=1}
+run() uses alloc sync state { sc=par.scope(); sc.spawn(make_sd) !thread: return; sc.wait() }""", "err:E134"),
+    _check("state_pool_spawn_ret_drop", """import std/sync
+mut g_ret uint = 0
+struct StateDrop: id uint
+StateDrop.close() uses state { g_ret+=id }
+make_sd() StateDrop: StateDrop{id=1}
+run(p *sync.Pool) uses alloc sync state { _=par.pool_spawn(p,make_sd) }""", "err:E134"),
+    # Test blocks without mem operations still enforce E133/E134 safety gates.
+    _check("test_block_enforces_e134", """import std/cell
+test "cell_not_sync_in_test":
+ _=par.shared(cell.new(1 as uint))""", "err:E134"),
+    _check("test_block_enforces_e133", """test "null_ptr_in_test":
+ p *uint
+ _=p""", "err:E133"),
     Case("ownership_par_client_cell_custom_sync_rt", "temporal", "run", "pass", """import std/cell; import std/par; import std/sync; import std/vec
 struct _Inner: mu sync.Mutex, v uint
 struct SafeCnt: _c cell.SyncCell<_Inner>

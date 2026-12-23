@@ -75,9 +75,14 @@ impl Checker<'_> {
             return Some(format!("'{}' has a 'close()' method with 'uses state' and cannot run across threads (synchronize global state with atomics or a mutex)", self.diagnostic_type(ty)));
         }
         match *self.types.get(ty) {
-            Ty::FnPtr { .. } if mode > 0 && self.fnptr_uses_state(ty) => Some(format!(
-                "'{}' may access mutable global state ('uses state') across threads", self.diagnostic_type(ty)
-            )),
+            Ty::FnPtr { ret, .. } => {
+                if mode > 0 && self.fnptr_uses_state(ty) {
+                    return Some(format!(
+                        "'{}' may access mutable global state ('uses state') across threads", self.diagnostic_type(ty)
+                    ));
+                }
+                if mode >= 2 { self.thread_error(ret, 2, seen) } else { None }
+            }
             Ty::Ptr { inner, .. } | Ty::Opt(inner) | Ty::Slice { inner, .. } | Ty::Array { inner, .. } =>
                 self.thread_error(inner, mode, seen),
             Ty::Struct(sid) => {

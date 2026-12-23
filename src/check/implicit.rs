@@ -469,24 +469,17 @@ impl Checker<'_> {
             }
             start = end;
         }
-        // A custom cleanup can consume a borrow or mutate globals. Only the
-        // completed plan identifies the callers that actually run each close.
-        if indirect && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
-            let sum = self.compute_summaries(arena);
-            self.drops.implicit = Plans::default();
-            self.check_safety(arena, 0, sum);
-        }
-        let mut needed = self.has_erased_cleanup();
+        // Link implicit drops before re-running safety so cleanup effects propagate first.
+        let (mut needed, mut drop_state) = (self.has_erased_cleanup(), false);
         for i in 0..self.drops.implicit.owners.len() {
             let owner = self.drops.implicit.owners[i];
             let Some(method) = owner.method else { continue };
-            if let Some(msg) = self.invalid_close(method) {
-                self.diags.error("E116", owner.span, msg);
-            }
+            if let Some(msg) = self.invalid_close(method) { self.diags.error("E116", owner.span, msg); }
             self.link_caller(owner.caller, method);
             let edge = (method.0 as usize, owner.trusted, super::effects::EdgeKind::TypeDependent);
             let edges = &mut self.eff_callees[owner.caller.0 as usize];
             if !edges.contains(&edge) { edges.push(edge); }
+            drop_state |= (self.fns[method.0 as usize].effective_effects().0 & Effects::STATE.0) != 0;
             needed = true;
         }
         if needed {
@@ -494,6 +487,11 @@ impl Checker<'_> {
             if !self.diags.has_errors() {
                 for gi in 0..self.globals.len() { self.check_global_init(arena, ctx, gi, true); }
             }
+        }
+        if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
+            let sum = self.compute_summaries(arena);
+            self.drops.implicit = Plans::default();
+            self.check_safety(arena, 0, sum);
         }
     }
 }

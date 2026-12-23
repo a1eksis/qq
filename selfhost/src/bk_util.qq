@@ -57,25 +57,23 @@ is_scalar(sm *Sema, ty uint) bool:
 has_sret(sm *Sema, ty uint) bool: !is_scalar(sm, ty) && ty != T_VOID
 is_seq_kind(k uint) bool: k in K_ARRAY,K_SLICE,K_STR,K_BYTES
 
-// Match the offset expression in i..i+k. Code generation also accepts i..k+i.
-pkg slice_addend(sm *Sema,s Expr,commute bool=false) uint:
+// Match the width expression in i..i+k or i..k+i.
+pkg slice_addend(sm *Sema,s Expr) uint:
  if s.b==NO || s.c==NO: return NO
  e=sm.ctx.exprs[s.c]; lo=sm.einfo[s.b]
  if e.kind!=EK_BINARY || e.a!=BO_ADD || sm.einfo[s.c].ty!=T_U64: return NO
  if lo.rk!=RK_LOCAL || lo.ty!=T_U64 || sm.ctx.exprs[s.b].kind!=EK_IDENT: return NO
  if is_local(sm,e.b,lo.r1) && sm.einfo[e.b].ty==T_U64: return e.c
- if commute && is_local(sm,e.c,lo.r1) && sm.einfo[e.c].ty==T_U64: return e.b
+ if is_local(sm,e.c,lo.r1) && sm.einfo[e.c].ty==T_U64: return e.b
  NO
 
-// A completed checked s[o..o+N] has length N. Wrap would put hi below lo.
-slice_width(sm *Sema, s Expr) ?uint:
+// A completed checked s[o..o+n] has length n. Wrap would put hi below lo.
+slice_width_expr(sm *Sema, s Expr) ?uint:
  id=slice_addend(sm,s)
- if id==NO: return none
- n=sm.ctx.exprs[id]
- if n.kind!=EK_INT || sm.einfo[id].ty!=T_U64: return none
+ if id==NO || sm.einfo[id].ty!=T_U64: return none
  bt=sm.einfo[s.a].ty
  if !is_seq_kind(sm.tys[bt].kind) && sm.vec_buf_elem(bt)==NO: return none
- n.ival
+ id
 
 norm_const(v uint, t Ty) uint:
  if t.kind == K_BOOL: return if v != 0: 1 else: 0

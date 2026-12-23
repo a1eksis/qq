@@ -35,7 +35,7 @@ pkg check_div(v *Ver, e *Env, eid uint, av Val, bv Val, ea uint, eb uint, rem bo
  st = if bv.lo > 0 && (av.slo > smn || bv.slo > IM1 || bv.shi < IM1): ST_PROVED else: ST_UNKNOWN
  ver_rec(v, e, k, ln, st, "", eid, g)
 
-pkg len_of(v *Ver, e *Env, base uint, bt uint) Ev uses alloc:
+pkg len_of(v *Ver, e *Env, base uint, bt uint, capture bool=false) Ev uses alloc:
  if base == v.ret_src_eid && !v_top_p(v.ret_slen): return ev_v(v.ret_slen)
  bk = v.sm.tys[bt].kind
  if bk == K_ARRAY: return ev_x(v.sm.tys[bt].b)
@@ -48,7 +48,12 @@ pkg len_of(v *Ver, e *Env, base uint, bt uint) Ev uses alloc:
  if ek == EK_CAST && v.sm.is_slice_like(bt) && v.sm.is_slice_like(v.sm.einfo[bb].ty):
   return len_of(v, e, bb, v.sm.einfo[bb].ty)
  if ek == EK_SLICE:
-  if width = bk_util.slice_width(v.sm, v.ctx.exprs[base]): return ev_x(width)
+  if width = bk_util.slice_width_expr(v.sm, v.ctx.exprs[base]):
+   if v.ctx.exprs[width].kind == EK_INT: return ev_x(v.ctx.exprs[width].ival)
+   // Only bind the local at assignment. A later index expression may change it.
+   if capture && v.ctx.exprs[width].kind == EK_IDENT:
+    w = &v.sm.einfo[width]
+    if w.rk == RK_LOCAL && w.r1 < 64 && (v.addr_mask & (1 << w.r1)) == 0: return ver_eval(v, e, width)
   op = v.peek; v.peek = true; res = ev_top()
   if bb == NO && bc == NO: res = len_of(v, e, ba, v.sm.einfo[ba].ty)
   elif bb == NO: res = ver_eval(v, e, bc)
@@ -264,7 +269,7 @@ pkg check_bool(v *Ver, e *Env, eid uint, kind uint, ln uint, rl uint, re uint) u
 pkg set_slen(v *Ver, e *Env, lid uint, src uint, ty uint) uses alloc:
  if !is_sl_ty(v.sm, ty) || lid >= e.nloc: return
  is_sl = v.sm.is_slice_like(ty)
- le = if src != NO: len_of(v, e, src, v.sm.einfo[src].ty) elif is_sl: ev_x(0) else: ev_top()
+ le = if src != NO: len_of(v, e, src, v.sm.einfo[src].ty, capture=true) elif is_sl: ev_x(0) else: ev_top()
  sl = e.nloc + lid
  env_assign(e, sl, le.v)
  if le.slot != NO && le.slot != sl: _ = env_add_rel(e, sl, R_EQ, le.slot)

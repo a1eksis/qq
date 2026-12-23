@@ -291,6 +291,10 @@ main() uses alloc:
     assert report(window)["proved"] == 1
     assert report(window.replace("i+8", "j+8"))["unresolved_obligations"] == 1
     assert report(window.replace(" w[7]", " w=s[i..j]\n w[7]"))["unresolved_obligations"] == 1
+    row = "sum(s const []byte,i,n uint) uint:\n w=s[i..i+n]\n a=0\n for x..n: a+=w[x] as uint\n a\n"
+    assert report(row)["proved"] == 1
+    assert report(row.replace("i+n", "n+i"))["proved"] == 1
+    assert report(row.replace(" a=0", " n++\n a=0"))["unresolved_obligations"] == 1
     assert report(OWNER)["possible_leaks"] == 0
     assert not run("c", "--warn-leaks", "--json").get("warnings")
     discarded = OWNER.replace("x=Handle", "_=Handle")

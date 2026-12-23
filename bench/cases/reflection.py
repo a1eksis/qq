@@ -587,4 +587,23 @@ probe<T>() uint:
 main():
  assert(probe<str>() == 7)
 """, extra_files=(("ce_mod.qq", "comptime_error(s str): _ = s.len\n"),)),
+    _run("comptime_error_vec_sort_by_key_str_ok", """import std/vec
+main() uses alloc:
+ v = vec.new<(str, int)>()
+ v.push(("z", 1)); v.push(("a", 2)); v.push(("m", 3))
+ v.sort_by_key(|p| p.0)
+ assert(v[0].0 == "a" && v[1].0 == "m" && v[2].0 == "z")
+"""),
+    _check("comptime_error_vec_sort_by_key_bad_e116", "err:E116", """import std/vec
+struct Tag: id uint
+main() uses alloc:
+ v = vec.new<Tag>()
+ v.sort_by_key(|p| *p)
+""", must_contain=("Vec.sort_by_key", ".qq:5:2:")),
+    _check("comptime_error_vec_sort_bad_e116", "err:E116", """import std/vec
+struct Tag: id uint
+main() uses alloc:
+ v = vec.new<Tag>()
+ v.sort()
+""", must_contain=("Vec.sort", ".qq:5:2:")),
 ]

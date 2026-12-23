@@ -24,7 +24,7 @@ main() uses io alloc:
  puts(f"{s.key} took {s.ms}ms")
 ```
 
-`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` borrows `line`. See `qq ownership parse --json sample.qq`. `main() int` returns process status. `exit(code)` is the builtin immediate exit, not `os.exit`. Unhandled errors exit 1.
+`split_once` returns an optional pair of views. `else badline` handles a missing separator. `?` propagates `badint`. `key` borrows `line`. See `qq ownership parse --json sample.qq`. `main() int` returns process status. The builtin `exit(code)` and `os.exit(code)` terminate immediately. Unhandled errors exit 1.
 
 ## Names and types
 
@@ -57,16 +57,16 @@ main() uses io alloc:
 - Owners drop in reverse order on exit. Infallible `T.close()` replaces field cleanup. `send(mk(),read()?)` cleans up the pending argument on failure. `x.buf=next()?` drops the old buffer only on success. To replace a direct pointer parameter, prepare `v` then `drop_val(p); *p=v`.
 - For disjoint writes, split a local scalar array or slice at stable `uint` bounds. Pass adjacent views inline or named to a non-retaining free function, e.g. `f(a[..m],a[m..])`. Bind all views first to reuse them. For 3–63 slices pass one per parameter in any order. A pair may include extra scalar names, fields or numeric and boolean literals. Methods need an independent non-owning local record of scalars and no retention, `mem` or `trust`.
 - Tests, file-private and `pkg` helpers infer effects. Public callers declare `uses mem alloc io net mmio panic sync state` as needed. Module `mut` globals require safe `state`. This effect is rejected in `par` workers. Use `par.SharedLock` instead. `*p` is safe. Raw pointer arithmetic, loads, stores and casting `str` to `bytes` require `mem` or `trust`. `trust` masks only `mem`. `trust arena` tracks views and uses `alloc`.
-- A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `use sc=par.scope(); sc.go(worker,job)?` to join on exit. Arguments and results must be `Send`. Keep borrowed views and thread-bound handles local.
+- A worker takes ownership of its argument. Use `f=par.go(worker,job)?` then `x=f.join()`, `par.go_void` for no result or `use sc=par.scope(); sc.go(worker,job)?` to join on exit. Arguments and results must be `Send`. `SharedLock.with_mut(f)` and `mutate(f)` run under the lock. `with_mut` returns a `Send` result. Keep borrowed views and thread-bound handles local.
 - Safe shared state (`std/par`, `uses alloc sync`, zero `mem`): `s=par.shared(v)` shares read-only state (`s.clone()`, `s.as_ref()` -> `const *T`, `s.take_last()` -> `?T`). `lk=par.shared_lock(v)` guards mutable state (`use g=lk.lock()`, mutate via `g.as_mut()`, `lk.take_last()` -> `?T`). `os=par.oneshot<T>()` returns one owned value (`os.send(v)`, `os.recv()` -> `?T`).
 - Safe atomics & coordination (`std/sync`): `sync.atomic(0)` uses interior mutability so `Shared<Atomic>.as_ref().inc()` / `.add(n)` / `.load()` / `.store(x)` / `.cas(exp,des)` work through `const *` with zero `mem`. Same for `sync.cancel()`, `sync.once()`, `sync.spinlock()`. Note `sync.Pool.submit`/`sync.par_for` take raw `uint` contexts (`uses mem`) whereas `par.pool_submit`/`par.for_each`/`par.map`/`par.reduce`/`par.join` are safe (`uses sync`).
 
 ## Standard library
 
-- `json.object()`/`json.array()` build typed values. `json.obj_get_str()` decodes a string to `Buf`. `json.obj_each()` validates the whole object and lends callback-only raw views. `csv.writer(&buf)` streams fields and `csv.Reader.next_row(&row)` reuses `row` while borrowing its source.
+- `json.object()`/`json.array()` build typed values. `json.obj_get_str()` decodes a string to `Buf`. `json.obj_iter(s)` pulls raw key/value pairs. Check `it.ok()` after exhaustion. `json.obj_each()` validates the whole object and lends callback-only raw views. `csv.writer(&buf)` streams fields and `csv.Reader.next_row(&row)` reuses `row` while borrowing its source.
 - `url.query(&buf)` appends encoded fields and chooses `?` or `&`. `yaml.Doc.entries` visits pairs in one pass, and `Doc.at` reads by index. `json.Parser` cursor writes infer `mem`, and `obj_get()`/`arr_get()` return raw slices.
-- `io.read_stdin()` reads bounded chunks into `Buf`. `io.read_line()` returns an owned line, strips LF/CRLF, but reads one byte at a time. Use `bufio.reader_file(f).read_line_into(&buf)` for buffered files. There is no `bufio.reader_stdin` helper.
-- `Buf.take()`, `Vec.take()` and `Obj.into_buf()` transfer owned storage. `OwnedStrMap.get_or_put(k,def)` copies keys but evaluates `def` eagerly. Use `Map.iter_ref()` for borrowed entries or `Map.into_iter()` to consume the map.
+- `io.read_stdin()` reads bounded chunks into `Buf`. `io.read_line()` returns an owned line, strips LF/CRLF, but reads one byte at a time. For buffered lines, use `bufio.reader_file(f).read_line_into(&buf)` or `bufio.reader_stdin().read_line_into(&buf)`.
+- `Buf.take()`, `Vec.take()` and `Obj.into_buf()` transfer owned storage. `OwnedStrMap.get_or_put(k,def)` copies keys and evaluates `def` eagerly. `get_or_put_with(k,|| make())` builds only on a miss. `retain(f)` filters entries. Use `Map.iter_ref()` for borrowed entries or `Map.into_iter()` to consume the map.
 - Web apps can upload typed pixels through `webgl`, snapshot mono samples with `webaudio.pcm()`, handle keyup and poll gamepads through `web`, and hand an OffscreenCanvas to a WebGL2 worker.
 
 ## Projects and dependencies

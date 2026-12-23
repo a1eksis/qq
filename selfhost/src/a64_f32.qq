@@ -70,15 +70,6 @@ _block(a *Asm, l, r _Term, op, vectors uint) uses alloc:
  else:
   a.stp_q_off(16, 17, 9, -32); a.stp_q_post(18, 19, 9, 64)
 
-// Read up to 64 bytes per input before any stores. Only a destination
-// starting 1..63 bytes above a source can change a later load in this
-// block. Exact aliases and cross-block dependencies retain scalar order.
-_hazard(a *Asm, dst, src uint) uint uses alloc:
- if src == NO || dst == src: return NO
- a.sub(17, dst, src); a.sub_imm(17, 17, 1)
- a.and_imm(17, 17, 1, 0, 55) // ignore AArch64 top-byte tags
- a.cmp_imm(17, 63); a.reserve()
-
 /// Emit whole vectors for pointwise sums, differences and products.
 /// Keep scalar rounding after each multiply. The caller patches the optional
 /// unsigned exit branch past the scalar loop when the entire range fit.
@@ -96,8 +87,8 @@ try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uint uses allo
  if l.ptr == 0 || r.ptr == 0: return NO
  // emit_range already saved an unpinned upper bound in eslot.
  if er == 0 && eimm > 0xfff { er = 16; ld64_fp(g, er, eslot) }
- h1 = _hazard(&g.a, dst, l.ptr)
- h2 = if l.ptr != r.ptr: _hazard(&g.a, dst, r.ptr) else: NO
+ h1 = a64_loop.forward_hazard(&g.a, dst, l.ptr)
+ h2 = if l.ptr != r.ptr: a64_loop.forward_hazard(&g.a, dst, r.ptr) else: NO
  _splat(&g.a, l, 0); _splat(&g.a, r, 1)
  g.a.add_imm(9, dst, 32)
  if l.ptr != NO: g.a.add_imm(10, l.ptr, 32)

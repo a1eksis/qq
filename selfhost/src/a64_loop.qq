@@ -1,6 +1,15 @@
 /// AArch64 range and collection loops.
 import a64_expr.*; import a64_gen.*; import a64_stmt.*; import ast.*
 
+// Only a destination starting 1..63 bytes above a source can change a
+// later load within a 64-byte block. Shorter blocks use the same gap
+// to avoid serializing the loads behind preceding stores.
+pkg forward_hazard(a *a64_asm.Asm, dst, src uint) uint uses alloc:
+ if src == NO || dst == src: return NO
+ a.sub(17, dst, src); a.sub_imm(17, 17, 1)
+ a.and_imm(17, 17, 1, 0, 55) // ignore AArch64 top-byte tags
+ a.cmp_imm(17, 63); a.reserve()
+
 _inc_u64(g *AGen, ir, off uint):
  if ir != 0: g.a.add_imm(ir, ir, 1)
  else { ld64_fp(g, 0, off); g.a.add_imm(0, 0, 1); st64_fp(g, 0, off) }
@@ -41,7 +50,8 @@ emit_range(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   if a64_byte.try_pairs(g, st, ilid, er): return
   a64_opt5.try_neon_classify_bytes(g, st, si, eimm, er, eslot)
   a64_opt8.try_word_copy_for(g, st, si, eimm, er, eslot)
-  if !a64_reduce.try_dot(g, st, ilid, ir, eimm, er, eslot, ecv): a64_opt2.try_unroll4(g, st, ilid, ir, eimm, er, eslot)
+  if !a64_map.try_map(g, st, ilid, ir, eimm, er, eslot) && !a64_reduce.try_dot(g, st, ilid, ir, eimm, er, eslot, ecv):
+   a64_opt2.try_unroll4(g, st, ilid, ir, eimm, er, eslot)
  if incl:
   _cmp_rng(g, ilid, ir, eimm, er, eslot, 0); j_end = g.a.reserve()
   if g.release { g.a.align16() }; body = g.a.pos()

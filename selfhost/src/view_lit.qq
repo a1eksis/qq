@@ -46,13 +46,12 @@ declaration(use v *View,st Stmt,written bool) uses alloc:
   literal=st.b!=NO&&exprs[st.b].kind==EK_ARRAY
   v.put("var ")
   if literal&&view_names.go_vector(tree,st.a): v.put(st.s) else: v.typed(st.s,st.a)
-  if literal {v.put(" = ");array(v,exprs[st.b],st.a);return}
-  if st.b!=NO&&!view_go.typed_choice(v,st.s,exprs[st.b]) {v.put(" = ");v.expr(st.b)}
+  if st.b!=NO&&!view_go.typed_choice(v,st.s,exprs[st.b]) {v.put(" = ");v.expr(st.b,expected=st.a)}
   return
  if lang==JS: v.put(if written: "let " else: "const ")
  if st.b!=NO: v.typed(st.s,st.a) else: v.put(st.s)
  v.put(" = ")
- if st.b!=NO {v.expr(st.b);return}
+ if st.b!=NO {v.expr(st.b,expected=st.a);return}
  t=tys[st.a]
  if t.kind==TE_ARRAY:
   if v.known("zeros"): v.put("qq.")
@@ -81,9 +80,9 @@ array(use v *View,e Expr,expected uint=NO) uses alloc:
  with tree
  elem=NO
  while expected<tys.len&&tys[expected].kind==TE_OPT: expected=tys[expected].a
- if lang==GO&&expected<tys.len&&(tys[expected].kind==TE_ARRAY||view_names.go_vector(tree,expected)):
-  v.ty(expected);v.put("{")
+ if expected<tys.len&&(tys[expected].kind==TE_ARRAY||view_names.go_vector(tree,expected)):
   elem=if tys[expected].kind==TE_ARRAY: tys[expected].a else: ids[tys[expected].a]
+ if lang==GO&&elem!=NO {v.ty(expected);v.put("{")}
  elif lang==GO: v.put(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: "[...]uint{" else: "[...]auto{")
  else: v.put("[")
  wide=lang==PY&&e.b>0&&exprs[ids[e.a+e.b-1]].line>e.line
@@ -91,8 +90,7 @@ array(use v *View,e Expr,expected uint=NO) uses alloc:
  else {v.hint(if e.b>0&&exprs[ids[e.a]].kind==EK_INT: view_layout.VALUES else: view_layout.ARGS)}
  for i..e.b:
   if wide {v.before(exprs[ids[e.a+i]].line);v.line(seen)} elif i>0: v.comma()
-  id=ids[e.a+i]
-  if elem!=NO&&exprs[id].kind==EK_ARRAY: array(v,exprs[id],elem) else: v.expr(id)
+  v.expr(ids[e.a+i],expected=elem)
   if wide: v.put(",")
  if wide {depth--;v.line(seen)} else: v.hint(view_layout.END)
  v.put(if lang==GO: "}" else: "]")
@@ -130,8 +128,7 @@ record(use v *View,e Expr,outer uint) uses alloc:
   if wide {v.before(f.line);v.line(seen)} elif i>0: v.put(", ")
   value=exprs[f.val]
   field_name=f.name;expected=NO
-  literal=lang==GO&&value.kind==EK_ARRAY
-  if mixed&&!f.has_name||literal:
+  if mixed&&!f.has_name||view_names.contextual(tree,value):
    if field=view_names.local_field(tree,e.a,f.name,if f.has_name: NO else: i):
     if !f.has_name: field_name=field.name
     if tys[e.a].kind==TE_NAMED: expected=field.ty
@@ -139,7 +136,7 @@ record(use v *View,e Expr,outer uint) uses alloc:
   shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)&&!view_names.js_reserved(value.s)&&(!mixed||value.s==field_name)
   field_len=field_name.len
   if (f.has_name||mixed)&&!shorthand {v.put(field_name,true);v.put(if lang==PY: "=" else: ": ");v.align(field_len,align)}
-  if literal: array(v,value,expected) else: v.expr(f.val)
+  v.expr(f.val,expected=expected)
   if wide: v.put(",")
  if wide {depth--;v.line(seen)} elif lang==JS&&!ctor: v.put(" ")
  v.put(if ctor: ")" else: "}")
@@ -204,10 +201,10 @@ _value_arms(use v *View,b IfData,stable bool=false) bool:
 pkg value_arms(use v *View,b IfData,stable bool=false) bool:
  _value_arms(v,b,stable)
 
-_value_expr(use v *View,st Stmt) uses alloc:
+_value_expr(use v *View,st Stmt,expected uint=NO) uses alloc:
  with tree
- if st.kind==SK_EXPR: v.expr(st.a)
- elif st.kind==SK_IF: inline_if(v,ifs[st.a])
+ if st.kind==SK_EXPR: v.expr(st.a,expected=expected)
+ elif st.kind==SK_IF: inline_if(v,ifs[st.a],expected)
  else: v.raw=true
 
 _bound_arm(use v *View,st Stmt) bool:
@@ -220,7 +217,7 @@ _bound_arm(use v *View,st Stmt) bool:
  if b.has_bind: return _bound_arm(v,yes)&&_bound_arm(v,no)
  _value_arms(v,b)
 
-_bound_inline(use v *View,b IfData) bool uses alloc:
+_bound_inline(use v *View,b IfData,expected uint) bool uses alloc:
  with tree
  if b.th_n!=1||b.eb_n!=1||b.el_n>0: return false
  yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
@@ -230,32 +227,32 @@ _bound_inline(use v *View,b IfData) bool uses alloc:
   tmp=if v.available("qq_opt"): "qq_opt" else: "qq_opt_"
   if lang==PY:
    v.put("(lambda ");v.put(tmp);v.put(": ");v.put(tmp);v.put(" if ");v.put(tmp);v.put(" is not None else ")
-   _value_expr(v,no);v.put(")(");v.expr(b.cond);v.put(")")
+   _value_expr(v,no,expected);v.put(")(");v.expr(b.cond);v.put(")")
   else:
    v.put("func() auto { ");v.put(tmp);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(tmp);v.put(" != nil { return ");v.put(tmp);v.put(" }; return ")
-   _value_expr(v,no);v.put(" }()")
+   _value_expr(v,no,expected);v.put(" }()")
   return true
  if lang==PY:
-  v.put("(");_value_expr(v,yes);v.put(" if (");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put(") is not None else ");_value_expr(v,no);v.put(")")
+  v.put("(");_value_expr(v,yes,expected);v.put(" if (");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put(") is not None else ");_value_expr(v,no,expected);v.put(")")
  elif lang==JS:
-  v.put("(() => { const ");v.put(b.bind);v.put(" = ");v.expr(b.cond);v.put("; if (");v.put(b.bind);v.put(" !== null) { return ");_value_expr(v,yes);v.put(" } return ");_value_expr(v,no);v.put(" })()")
+  v.put("(() => { const ");v.put(b.bind);v.put(" = ");v.expr(b.cond);v.put("; if (");v.put(b.bind);v.put(" !== null) { return ");_value_expr(v,yes,expected);v.put(" } return ");_value_expr(v,no,expected);v.put(" })()")
  else:
-  v.put("func() auto { ");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(b.bind);v.put(" != nil { return ");_value_expr(v,yes);v.put(" }; return ");_value_expr(v,no);v.put(" }()")
+  v.put("func() auto { ");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(b.bind);v.put(" != nil { return ");_value_expr(v,yes,expected);v.put(" }; return ");_value_expr(v,no,expected);v.put(" }()")
  true
 
-pkg inline_if(use v *View,b IfData) uses alloc:
+pkg inline_if(use v *View,b IfData,expected uint=NO) uses alloc:
  with tree
  if b.bind=="$v"&&b.eb_n==1:
   alt=stmts[ids[b.eb_s]]
   if alt.kind==SK_EXPR:
-   if v.lang==JS {v.expr(b.cond,3);v.put(" ?? ");v.expr(alt.a,3);return}
+   if v.lang==JS {v.expr(b.cond,3);v.put(" ?? ");v.expr(alt.a,3,expected=expected);return}
    fallback=exprs[alt.a]
    if fallback.kind==EK_CALL&&exprs[fallback.a].kind==EK_IDENT&&exprs[fallback.a].s=="trap"&&tree.explicit_args(&fallback)==0:
     v.put("unwrap_or_trap(");v.expr(b.cond);v.put(")");return
   if alt.kind==SK_FAIL:
    v.put("require_some(");v.expr(b.cond);v.put(", ");v.put(alt.s);v.put(")");return
   if alt.kind==SK_RETURN&&alt.a==NO {v.put("unwrap_or_return(");v.expr(b.cond);v.put(")");return}
- if b.has_bind&&_bound_inline(v,b): return
+ if b.has_bind&&_bound_inline(v,b,expected): return
  if !_value_arms(v,b) {v.raw=true;return}
  no=stmts[ids[b.eb_s]]
  cond=b.cond;body=b.th_s
@@ -269,10 +266,10 @@ pkg inline_if(use v *View,b IfData) uses alloc:
    cond=part.cond;body=part.b_s
   yes=stmts[ids[body]]
   if v.lang==PY:
-   _value_expr(v,yes);v.hint(view_layout.LOGIC);v.put(" if ");v.expr(cond,1);v.hint(view_layout.LOGIC);v.put(" else ")
-  elif v.lang==JS {v.expr(cond,1);v.put(" ? ");_value_expr(v,yes);v.put(" : ")}
-  else {v.put("if ");v.expr(cond);v.put(" { return ");_value_expr(v,yes);v.put(" }; ")}
- if v.lang==GO {v.put("return ");_value_expr(v,no);v.put(" }()")} else: _value_expr(v,no)
+   _value_expr(v,yes,expected);v.hint(view_layout.LOGIC);v.put(" if ");v.expr(cond,1);v.hint(view_layout.LOGIC);v.put(" else ")
+  elif v.lang==JS {v.expr(cond,1);v.put(" ? ");_value_expr(v,yes,expected);v.put(" : ")}
+  else {v.put("if ");v.expr(cond);v.put(" { return ");_value_expr(v,yes,expected);v.put(" }; ")}
+ if v.lang==GO {v.put("return ");_value_expr(v,no,expected);v.put(" }()")} else: _value_expr(v,no,expected)
  if v.lang==PY: v.hint(view_layout.END)
 
 // A callback has its own infallible return context, even inside a fallible function.
@@ -304,10 +301,10 @@ callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false,task 
   elif result_ty==NO {raw=true;return}
   else {v.put(" ");view_go.result_type(v,result_ty)}
  if lang==JS: v.put(" =>")
- fall=go_fallible;opt=optional_result;was_test=in_test;ret=go_ret
- go_fallible=false;optional_result=false;in_test=false;go_ret=result_ty
+ fall=go_fallible;opt=optional_result;was_test=in_test;ret=return_ty
+ go_fallible=false;optional_result=false;in_test=false;return_ty=result_ty
  v.begin();view_block.render(v,e.c,e.d,result);v.end_block()
- go_fallible=fall;optional_result=opt;in_test=was_test;go_ret=ret
+ go_fallible=fall;optional_result=opt;in_test=was_test;return_ty=ret
  names.truncate(mark)
  py_captures.truncate(capture)
 

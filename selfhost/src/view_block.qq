@@ -59,7 +59,7 @@ _branch(use v *View,b IfData,tail bool,dest uint=NO):
  with tree
  if tail&&(dest==NO||lang==PY)&&_conditional(v,b):
   if dest==NO: v.put("return ") else: bind_to(v,dest,false)
-  v.inline_if(b);return
+  v.inline_if(b,if dest==NO: return_ty else: view_names.expr_type(v,dest));return
  if b.th_n==0&&b.eb_n>0&&b.el_n==0&&!b.has_bind:
   _unless(v,b.cond);_block(v,b.eb_s,b.eb_n,tail,"",dest);v.end_block();return
  c=exprs[b.cond]
@@ -223,7 +223,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
  if st.b==AO_SET&&view_unpack.trust_try_assign(v,st,e,fresh,written): return
  if st.b==AO_QQ: return view_place.fill(v,st)
  direct=st.b==AO_SET&&(e.kind in EK_IF,EK_MATCH)&&view_place.direct(v,st)
- if direct&&e.kind==EK_IF&&_conditional(v,ifs[e.a]) {bind_to(v,st.a,fresh,written);v.expr(st.c);return}
+ if direct&&e.kind==EK_IF&&_conditional(v,ifs[e.a]) {bind_to(v,st.a,fresh,written);v.expr(st.c,expected=view_names.expr_type(v,st.a));return}
  if st.b==AO_SET&&(e.kind==EK_MATCH||(e.kind==EK_IF&&ifs[e.a].bind!="$v")):
   if !direct:
    // Select the element once, before the condition. JavaScript already does this.
@@ -267,7 +267,7 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
  elif st.b==AO_SET:
   if lang==PY&&!view_lit.constant(tree,st.c)&&reach.has_call(tree,st.a): return view_place.through(v,st)
   bind_to(v,st.a,fresh,written)
-  if lang==GO&&e.kind==EK_ARRAY: return view_lit.array(v,e,view_names.expr_type(v,st.a))
+  if view_names.contextual(tree,e)&&e.kind!=EK_IF: return v.expr(st.c,expected=view_names.expr_type(v,st.a))
   if lang==GO&&fresh&&e.kind in EK_INT,EK_CHAR: return view_go.initial(v,st.c)
  elif (st.b==AO_DIV&&lang!=GO)||(lang==PY&&st.b==AO_REM):
   op=Expr{kind=EK_BINARY a=ao_to_bo(st.b) b=st.a c=st.c}
@@ -440,8 +440,8 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
      view_go.success(v,st.a);replacement=saved;continue
     if !trap_call:
      if target!=NO: bind_to(v,target,false) elif last: v.put("return ")
-    if lang==GO&&target!=NO&&e.kind==EK_ARRAY: view_lit.array(v,e,view_names.expr_type(v,target))
-    else: v.expr(st.a,if lang==JS&&e.kind==EK_STRUCT: 1 else: 0)
+    expected=if !last: NO elif target==NO: return_ty elif view_names.contextual(tree,e): view_names.expr_type(v,target) else: NO
+    v.expr(st.a,if lang==JS&&e.kind==EK_STRUCT: 1 else: 0,expected=expected)
     replacement=saved
   elif k==SK_RETURN:
    if st.a!=NO&&exprs[st.a].kind==EK_CATCH {_catch(v,exprs[st.a],NO,false,true);continue}
@@ -452,10 +452,10 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    if extracted: v.line(seen)
    if lang==GO {view_go.success(v,st.a);replacement=saved;continue}
    v.put("return")
-   if st.a!=NO {v.put(" ");v.expr(st.a)}
+   if st.a!=NO {v.put(" ");v.expr(st.a,expected=return_ty)}
    replacement=saved
   elif k==SK_ASSIGN: _assign(v,st,written)
-  elif k==SK_DECL {names.push(Binding{name=st.s ty=st.a initial=st.b has_initial=st.b!=NO});view_lit.declaration(v,st,written)}
+  elif k==SK_DECL {names.push(Binding{name=st.s ty=view_names.local_type(v,st) initial=st.b has_initial=st.b!=NO});view_lit.declaration(v,st,written)}
   elif k==SK_IF: _branch(v,ifs[st.a],last,dest)
   elif k==SK_MATCH: _match(v,st.a,st.b,st.c,last,dest)
   elif k in SK_FOR_RANGE,SK_FOR_ITER,SK_WHILE: view_loop.render(v,st)
@@ -483,7 +483,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
   elif k==SK_GUARD:
    _unless(v,st.a);v.line(seen)
    if st.b==GK_RETURN&&lang==GO: view_go.success(v,st.c)
-   elif st.b==GK_RETURN {v.put("return");if st.c!=NO {v.put(" ");v.expr(st.c)}}
+   elif st.b==GK_RETURN {v.put("return");if st.c!=NO {v.put(" ");v.expr(st.c,expected=return_ty)}}
    elif st.b==GK_BREAK: v.put("break")
    elif st.b==GK_CONT: v.put("continue")
    else: _fail(v,st.s)

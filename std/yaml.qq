@@ -33,14 +33,28 @@ Doc.as_bool(id uint) ?bool: if id < _nodes.len&&_nodes[id].kind==Kind.bool_: _no
 /// Returns the element count of a `Kind.seq` or entry count of a `Kind.map` (0 otherwise).
 Doc.len(id uint) uint: if id < _nodes.len&&(_nodes[id].kind==Kind.seq||_nodes[id].kind==Kind.map): _nodes[id].b else: 0
 
-/// Returns the child node ID at index `i` of a `Kind.seq` (or `Kind.map` entry order).
+_Entry._key(pool const *Buf) str: if klen==0: "" else: pool.as_str()[koff..koff+klen]
+/// Borrows the entries of one map or sequence in document order.
+struct Entries: _doc const *Doc,_cur uint
+/// Use `for key,child in doc.entries(id)` for one pass without allocating. Scalars and invalid IDs yield no entries.
+Doc.entries(id uint) Entries: Entries{_doc=self _cur=if len(id)==0: 0 else: _nodes[id].a}
+/// Returns the borrowed key and value node ID. Sequence keys are empty strings.
+Entries.next() ?(str,uint):
+ if _cur==0: return none
+ e=_doc._entries[_cur - 1];_cur=e.next
+ (e._key(&_doc._pool),e.val)
+
+/// Returns child `i` of a sequence or map in document order. Use `entries` to walk nested collections.
 Doc.at(id,i uint) ?uint:
  if id>=_nodes.len: return none
  n=_nodes[id]
  if (n.kind!=Kind.seq&&n.kind!=Kind.map)||i>=n.b: return none
- cur=n.a;k=0
- while cur!=0 {e=_entries[cur - 1];if k==i: return e.val;cur=e.next;k++}
- none
+ // Nested children can leave gaps between the first and last entries.
+ if n.c-n.a+1==n.b: return _entries[n.a-1+i].val
+ if i+1==n.b: return _entries[n.c-1].val
+ cur=n.a
+ for _..i: cur=_entries[cur-1].next
+ _entries[cur-1].val
 
 /// Looks up `key` in a `Kind.map` node, returning its value node ID.
 Doc.get(id uint,key str) ?uint:
@@ -376,7 +390,7 @@ parse(src str,max_depth uint=64,max_map_entries uint=_MAX_NODES) Doc!bad_yaml us
 _needs_quote(s str) bool:
  if s.len==0||s[0]==' '||s[s.len - 1]==' ': return true
  if s in "~","null","Null","NULL","true","True","TRUE","false","False","FALSE": return true
- if yi.parse_int(s,10,true)!=none||yi.parse_f64(s)!=none: return true
+ if ('0'<=s[0]<='9'||s[0] in '+','-','.')&&(yi.parse_int(s,10,true)!=none||yi.parse_f64(s)!=none): return true
  if s.len>=3&&s[0]=='0'&&(s[1]=='x'||s[1]=='o'): return true
  if s[0] in '-','[',']','{','}','#','&','*','!','|','>','\'','"','%','@','`','?',':': return true
  for i,c in s:
@@ -417,11 +431,11 @@ Doc._write_node(id,ind uint,out *Buf) uses alloc:
     e=_entries[cur - 1]
     if !first {out.push_byte('\n');for _..ind: out.push_byte(' ')}
     first=false
-    if is_map {_write_str(out,if e.klen==0: "" else: _pool.as_str()[e.koff..e.koff+e.klen]);out.push_byte(':')}
-    else: out.push("-")
-    ck=_nodes[e.val].kind
-    if (ck==Kind.seq||ck==Kind.map)&&_nodes[e.val].b > 0 {out.push_byte('\n');for _..(ind+2): out.push_byte(' ');_write_node(e.val,ind+2,out)}
-    else {out.push_byte(' ');_write_node(e.val,ind+2,out)}
+    if is_map {_write_str(out,e._key(&_pool));out.push_byte(':')}
+    else: out.push_byte('-')
+    if len(e.val)>0 {out.push_byte('\n');for _..(ind+2): out.push_byte(' ')}
+    else: out.push_byte(' ')
+    _write_node(e.val,ind+2,out)
     cur=e.next
 
 /// Serializes `self` as valid YAML 1.2 into `out`.
@@ -438,6 +452,13 @@ test "yaml 1.2 nested config, block/flow collections, scalars, anchors, and roun
  b.push("lit: |-\n  line1\n  line2\nkeep: |+\n  hi\n\nfold: >\n  hello\n  world\n\n  para2\n")
  b.push("defaults: &def\n  retries: 3\ncopy: *def\n...\n")
  d=parse(b.as_str())?
+ i=0
+ for key,child in d.entries(d.root()):
+  assert((d.at(d.root(),i) ??999)==child&&(d.get(d.root(),key) ??999)==child);i++
+ assert(i==d.len(d.root())&&d.at(d.root(),i)==none)
+ names=Buf{}
+ for key,svc in d.entries(d.get_path("services") ??999) {assert(key=="");names.push(d.as_str(d.get(svc,"name") ??999) ??"")}
+ assert(names=="webdb")
  assert((d.as_str(d.get_path("server.http.host") ??999) ??"")=="127.0.0.1")
  assert((d.as_int(d.get_path("server.http.port") ??999) ??0)==8080&&(d.as_int(d.get_path("server.http.octal") ??999) ??0)==493)
  assert((d.as_f64(d.get_path("server.http.ratio") ??999) ??0.0)==1.5)

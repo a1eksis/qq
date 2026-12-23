@@ -28,7 +28,7 @@ struct View:
  comments Vec<uint>
  else_at Vec<uint>
  writes Vec<uint>
- tests,block_start,js_start,go_ret,go_expected,py_suffix,go_prefix uint
+ tests,block_start,js_start,return_ty,go_expected,py_suffix,go_prefix uint
  names Vec<Binding>
  globals,py_writes,py_nonlocals,py_captures,result_names,source_names Vec<str>
  receiver,fields_of,go_err,go_result,js_err,go_error_pkg str
@@ -262,12 +262,14 @@ View.binary(e Expr,outer uint,tight bool=false) uses alloc:
  if lang==PY&&(e.a in BO_EQ,BO_NE)&&exprs[e.b].kind==EK_NONE:
   left=e.b;e.b=e.c;e.c=left
  left=if lang==PY&&prec==3: 4 else: prec
- expr(e.b,_operand_prec(e.a,e.b,left),lang==GO&&(tight||view_go.tighter(tree,e.b,prec)))
+ lhs=if view_names.dot(tree,exprs[e.b]): view_names.expr_type(self,e.c) else: NO
+ rhs=if view_names.dot(tree,exprs[e.c]): view_names.expr_type(self,e.b) else: NO
+ expr(e.b,_operand_prec(e.a,e.b,left),lang==GO&&(tight||view_go.tighter(tree,e.b,prec)),lhs)
  if lang==PY&&(e.a in BO_EQ,BO_NE)&&exprs[e.c].kind==EK_NONE:
   put(if e.a==BO_EQ: " is " else: " is not ")
  elif lang==PY&&division&&num!=_FLOAT: put(" // ")
  else: _op(e.a,tight&&prec>=4&&!view_go.clash(tree,e))
- expr(e.c,_operand_prec(e.a,e.c,prec+1),lang==GO&&(tight||view_go.tighter(tree,e.c,prec)))
+ expr(e.c,_operand_prec(e.a,e.c,prec+1),lang==GO&&(tight||view_go.tighter(tree,e.c,prec)),rhs)
  if whole||wrap: put(")")
 View.binding(name str) ?Binding:
  for i..names.len:
@@ -324,7 +326,7 @@ View.size(t TyExpr) uses alloc:
  elif t.s2=="len"&&lang==JS {put(t.s);put(".length")}
  elif t.s2=="len" {put("len(");put(t.s);put(")")}
  else {put(t.s);if t.s2.len>0 {put(".");put(t.s2,true)}}
-View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
+View.call(e Expr,tight bool=false,wrapper str="",owner uint=NO) uses alloc:
  with tree
  if wrapper.len>0 {helper(wrapper);hint(view_layout.ARGS)}
  callee=exprs[e.a]
@@ -332,7 +334,7 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
  if lang==GO&&wrapper.len==0 {method_di=view_names.declaration(self,e);free_method=method_di!=NO&&view_names.go_generic_method(self,method_di)}
  if callee.kind==EK_FIELD&&callee.s=="len" {if exprs[callee.a].kind==EK_IDENT: qualify(exprs[callee.a].s,true);expr(callee.a,11);put(".");put(callee.s)}
  elif free_method {view_names.put_go_method_name(self,method_di);if e.c>0: _type_args(e.b,e.c);put("(");view_names.go_method_receiver(self,callee);if tree.explicit_args(&e)>0: comma()}
- else: expr(e.a,11)
+ else: expr(e.a,11,expected=owner)
  if e.c>0&&!free_method {_type_args(e.b,e.c)}
  if wrapper.len==0&&!free_method {put("(");hint(view_layout.ARGS)}
  for i..tree.explicit_args(&e):
@@ -342,9 +344,8 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
    if lang==PY {put(a.name);put("=")}
    else {put("/* ");put(a.name);put(" */ ")}
   arg=exprs[a.val]
-  if arg.kind==EK_DOTIDENT {view_names.variant(self,arg.s,view_names.parameter(self,e,i));continue}
+  sig=if lang==GO||view_names.contextual(tree,arg): view_names.parameter(self,e,i) else: NO
   if lang==GO:
-   sig=view_names.parameter(self,e,i)
    if view_names.go_discard_callback(self,a.val,sig): continue
    if arg.kind==EK_LAMBDA&&!arg.flag&&sig<tys.len&&tys[sig].kind in TE_FNPTR,TE_CLOSURE&&tys[sig].b==arg.b {view_lit.callback(self,arg,sig);continue}
    if arg.kind==EK_LAMBDA&&!arg.flag:
@@ -352,14 +353,12 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
     if elem!=NO:
      view_lit.callback(self,arg,NO,elem,true)
      continue
-  expected=if lang==GO: view_names.parameter(self,e,i) else: NO
-  if lang==GO&&arg.kind==EK_ARRAY {view_lit.array(self,arg,expected);continue}
-  old_expected=go_expected;go_expected=expected
-  expr(a.val,0,lang==GO&&(tight||e.ival>1))
+  old_expected=go_expected;go_expected=sig
+  expr(a.val,0,lang==GO&&(tight||e.ival>1),sig)
   go_expected=old_expected
  hint(view_layout.END);put(")")
 View.value_arms(b IfData,stable bool=false) bool: view_lit.value_arms(self,b,stable)
-View.inline_if(b IfData) uses alloc: view_lit.inline_if(self,b)
+View.inline_if(b IfData,expected uint=NO) uses alloc: view_lit.inline_if(self,b,expected)
 
 View._recover(e Expr):
  with tree
@@ -377,7 +376,7 @@ View._recover(e Expr):
  if lang==JS {put("\"");put(tag);put("\"")} else: put(tag)
  put(", ")
  put(callback);expr(st.a,if lang==JS: 1 else: 0);put(if lang==GO: " })" else: ")")
-View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
+View.expr(id uint,outer uint=0,tight bool=false,expected uint=NO) uses alloc:
  with tree
  if raw||id==NO: return
  if r=replacement:
@@ -453,20 +452,20 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    put(if k==EK_ADDROF: "&" else: "*");expr(e.a,10)
    if outer>10: put(")")
   else {helper(if k==EK_ADDROF: "ref" else: "deref");expr(e.a);put(")")}
- elif k==EK_CALL: call(e,tight)
+ elif k==EK_CALL: call(e,tight,owner=expected)
  elif k==EK_GENERIC_REF:
   if lang==JS&&outer>10: put("(")
   expr(e.a,11);_type_args(e.b,e.c)
   if lang==JS&&outer>10: put(")")
  elif k==EK_STRUCT: view_lit.record(self,e,outer)
- elif k==EK_ARRAY: view_lit.array(self,e)
+ elif k==EK_ARRAY: view_lit.array(self,e,expected)
  elif k==EK_LAMBDA&&e.flag: view_lit.moved(self,id,e)
  elif k==EK_LAMBDA&&lang==JS&&(e.d!=1||stmts[ids[e.c]].kind!=SK_EXPR||exprs[stmts[ids[e.c]].a].kind==EK_IF): view_lit.callback(self,e)
  elif k==EK_LAMBDA: view_lit.selector(self,id,e,outer)
  elif k==EK_IF:
   wrap=outer>0&&lang!=GO&&!(lang==PY&&ifs[e.a].bind=="$v")
   if wrap: put("(")
-  view_lit.inline_if(self,ifs[e.a])
+  view_lit.inline_if(self,ifs[e.a],expected)
   if wrap: put(")")
  elif k==EK_MATCH:
   if !view_match.expression(self,e,outer): raw=true
@@ -485,7 +484,7 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
   inner=view_trust.inline_value(tree,e,in_test)
   if inner==NO: view_trust.expression(self,e)
   else {put(if e.flag: "trust_arena(" else: "trust(");expr(inner);put(")")}
- elif k==EK_DOTIDENT: view_names.variant(self,e.s)
+ elif k==EK_DOTIDENT: view_names.variant(self,e.s,expected)
  elif k==EK_INDEX&&e.flag {helper("get_optional");expr(e.a);put(", ");expr(e.b);put(")")}
  elif k==EK_FSTR:
   saved=in_string;in_string=true

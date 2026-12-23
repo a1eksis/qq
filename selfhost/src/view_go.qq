@@ -9,10 +9,10 @@ unpack(use v *View,slot,n uint) uses alloc:
   if i>0: v.put(", ")
   v.put(names[slot].name);v.put("[");out.push_u64(i);v.put("]")
 
-tuple(use v *View,id uint) uses alloc:
+tuple(use v *View,id uint,expected uint=NO) uses alloc:
  with tree
  e=exprs[id]
- if e.kind!=EK_STRUCT||e.a!=NO||!e.flag {v.expr(id);return}
+ if e.kind!=EK_STRUCT||e.a!=NO||!e.flag {v.expr(id,expected=expected);return}
  for i..e.c:
   if i>0: v.put(", ")
   v.expr(lfields[e.b+i].val)
@@ -232,8 +232,7 @@ success(use v *View,id uint) uses alloc:
  if id==NO {if go_fallible: v.put(" nil");return}
  v.put(" ")
  if forward(v,id) {v.expr(tree.exprs[id].a);return}
- if tree.exprs[id].kind==EK_ARRAY: view_lit.array(v,tree.exprs[id],go_ret)
- elif optional_result: v.expr(id) else: tuple(v,id)
+ if optional_result: v.expr(id,expected=return_ty) else: tuple(v,id,return_ty)
  if go_fallible: v.put(", nil")
 
 _zero(use v *View,id uint):
@@ -254,11 +253,11 @@ _zero(use v *View,id uint):
 failure(use v *View,tag str,is_tag bool=false) uses alloc:
  with tree
  v.put("return ")
- if go_fallible&&!sigs.is_void_te(tree,go_ret):
-  t=tys[go_ret]
+ if go_fallible&&!sigs.is_void_te(tree,return_ty):
+  t=tys[return_ty]
   if t.kind==TE_TUPLE:
    for i..t.b: _zero(v,ids[t.a+i])
-  else: _zero(v,go_ret)
+  else: _zero(v,return_ty)
  if is_tag {v.go_errors=true;v.put(v.go_error_pkg);v.put(".New(");json.push_str(&out,tag);v.put(")")} else: v.put(tag)
 
 pattern(use v *View,name str) uses alloc:
@@ -287,11 +286,9 @@ typed_choice(use v *View,name str,e Expr,target uint=NO) bool uses alloc:
   v.before(st.line);v.line(seen)
   if target!=NO: v.put("*")
   v.put(name);v.put(" = ")
-  if st.kind==SK_EXPR&&exprs[st.a].kind==EK_ARRAY:
-   expected=view_names.expr_type(v,target)
-   if target==NO: if binding=v.binding(name): expected=binding.ty
-   view_lit.array(v,exprs[st.a],expected)
-  else: v.expr(st.a)
+  expected=view_names.expr_type(v,target)
+  if target==NO: if binding=v.binding(name): expected=binding.ty
+  v.expr(st.a,expected=expected)
   v.end_block()
  true
 

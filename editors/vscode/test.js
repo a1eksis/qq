@@ -46,6 +46,24 @@ _select_signed(calls *uint) uint:
     assert.match(ranges, style === 1 ? /elif False:\s+return 4\s+else:\s+return 5/ : style === 2 ? /else if \(false\) \{\s+return 4\s+\} else \{\s+return 5/ : /else if false \{\s+return 4\s+\} else \{\s+return 5/)
     const chained = project('between(a,b,c uint) bool: a<b<c')
     assert.match(chained, style === 1 ? /return a < b < c/ : /return a < b && b < c/)
+    const enumContext = project(`enum Shade: Dark Light
+enum Weight: Light Heavy
+struct Ink: shade Shade, weight Weight
+_light() Shade: .Light
+_choose(flag bool) Shade: if flag: .Light else: .Dark
+_weight() Weight: .Light
+_ink() Ink: Ink{shade=.Light weight=.Heavy}
+_count(values Vec<Shade>) uint:
+ shades=values.take()
+ count=0
+ for shade in shades:
+  if shade==.Light: count++
+ count`)
+    assert.match(enumContext, style === 3 ? /return Shade_Light/ : /return Shade\.Light/)
+    assert.match(enumContext, style === 1 ? /return Shade\.Light if flag else Shade\.Dark/ : style === 2 ? /return flag \? Shade\.Light : Shade\.Dark/ : /if flag \{\s+return Shade_Light\s+\} else \{\s+return Shade_Dark/)
+    assert.match(enumContext, style === 3 ? /return Weight_Light/ : /return Weight\.Light/)
+    assert.match(enumContext, style === 1 ? /Ink\(shade=Shade\.Light, weight=Weight\.Heavy\)/ : style === 3 ? /shade: Shade_Light, weight: Weight_Heavy/ : /shade: Shade\.Light, weight: Weight\.Heavy/)
+    assert.match(enumContext, style === 1 ? /for shade in shades:[\s\S]*Shade\.Light/ : style === 2 ? /for \(const shade of shades\)[\s\S]*Shade\.Light/ : /for _, shade := range shades[\s\S]*Shade_Light/)
     const effectfulChain = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint) bool:\n 0 < _bump(x) <= 3\n`, style)
     if (style === 1) assert.match(effectfulChain.text, /0 < _bump\(x\) <= 3/)
     else {

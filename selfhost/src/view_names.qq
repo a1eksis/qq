@@ -64,7 +64,7 @@ record(ctx const *Ctx,ty uint) str:
 // Prefer the subject's type. Otherwise require an unambiguous local variant.
 variant(use v *View,name str,ty uint=NO) uses alloc:
  with tree
- if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+ while ty<tys.len&&tys[ty].kind in TE_PTR,TE_OPT: ty=tys[ty].a
  expected=if ty<tys.len&&tys[ty].kind==TE_NAMED: tys[ty].s else: ""
  owner=""
  for d in decls:
@@ -332,19 +332,35 @@ pkg local_field(ctx const *Ctx,ty uint,name str,index uint=NO) ?Field:
   for j..d.d: if ctx.fields[d.c+j].name==name: return ctx.fields[d.c+j]
  none
 
+// A leading dot may name a unit variant or a constructor with a payload.
+pkg dot(ctx const *Ctx,e Expr) bool:
+ e.kind==EK_DOTIDENT||e.kind==EK_CALL&&ctx.exprs[e.a].kind==EK_DOTIDENT
+
+pkg contextual(ctx const *Ctx,e Expr) bool:
+ e.kind in EK_ARRAY,EK_IF||dot(ctx,e)
+
 pkg expr_type(use v *View,id uint) uint:
  with tree
  if id==NO||id>=exprs.len: return NO
  e=exprs[id]
  if e.kind in EK_CAST,EK_STRUCT: return e.a
  if e.kind==EK_IDENT:
-  if b=v.binding(e.s): return b.ty
+  if b=v.binding(e.s):
+   if b.ty>0&&b.ty<tys.len: return b.ty
+   if b.has_initial&&b.initial!=id:
+    ty=expr_type(v,b.initial)
+    if ty>0&&ty<tys.len: return ty
+   return b.ty
   if e.kind==EK_IDENT&&v.field(e.s):
    for d in decls:
     if d.kind!=DK_STRUCT||d.name!=receiver: continue
     for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
  if e.kind==EK_FIELD:
   if field=local_field(tree,expr_type(v,e.a),e.s): return field.ty
+ if e.kind==EK_TRY:
+  ty=expr_type(v,e.a)
+  if ty<tys.len&&tys[ty].kind==TE_OPT: return tys[ty].a
+  return ty
  if e.kind==EK_INDEX:
   ty=expr_type(v,e.a)
   if ty<tys.len:
@@ -353,9 +369,25 @@ pkg expr_type(use v *View,id uint) uint:
    if t.kind in TE_SLICE,TE_ARRAY: return t.a
    if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(tree,t.s): return ids[t.a]
  if e.kind==EK_CALL:
+  callee=exprs[e.a]
+  if callee.kind==EK_FIELD&&callee.s=="take":
+   ty=expr_type(v,callee.a)
+   if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+   if ty<tys.len:
+    t=tys[ty]
+    if go_vec_type_element(tree,ty)!=NO: return ty
+    if t.kind==TE_NAMED&&t.s=="Buf":
+     for d in decls: if d.kind==DK_STRUCT&&d.name=="Buf": return NO
+     return ty
+    if t.kind==TE_QUAL&&t.s2=="Buf"&&std_module(v,t.s,t.s2)=="str": return ty
   di=declaration(v,e)
   if di!=NO: return fndecls[di].ret
  NO
+
+pkg local_type(use v *View,st Stmt) uint:
+ if st.a!=0&&st.a!=NO: return st.a
+ if st.b!=NO: return expr_type(v,st.b)
+ st.a
 
 pkg go_vec_element_expr(use v *View,id uint) uint:
  with tree

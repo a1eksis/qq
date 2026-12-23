@@ -22,7 +22,8 @@ _go_free_generics(use v *View,f FnDecl) uses alloc:
 
 _fn(use v *View,f FnDecl,fi uint):
  with tree
- if lang==GO {go_fallible=f.fallible;go_ret=f.ret}
+ return_ty=f.ret
+ if lang==GO: go_fallible=f.fallible
  receiver=f.recv
  free_method=lang==GO&&receiver.len>0&&f.tp_n>0
  optional_result=f.ret!=NO&&tys[f.ret].kind==TE_OPT
@@ -46,7 +47,7 @@ _fn(use v *View,f FnDecl,fi uint):
   if i>0: v.comma()
   names.push(Binding{name=p.name ty=p.ty})
   v.typed(p.name,p.ty)
-  if p.def_e!=NO&&lang!=GO {v.put(" = ");v.expr(p.def_e)}
+  if p.def_e!=NO&&lang!=GO {v.put(" = ");v.expr(p.def_e,expected=p.ty)}
  v.hint(view_layout.END);v.put(")")
  inferred=if f.ret==NO&&!f.fallible: view_names.tail_value(v,f.body_s,f.body_n) else: NO
  result=!sigs.is_void_te(tree,f.ret)
@@ -67,7 +68,7 @@ _fn(use v *View,f FnDecl,fi uint):
  if lang==GO:
   for i..f.par_n:
    p=params[f.par_s+i]
-   if p.def_e!=NO {v.line(seen);v.put("// default ");v.put(p.name);v.put(" = ");v.expr(p.def_e)}
+   if p.def_e!=NO {v.line(seen);v.put("// default ");v.put(p.name);v.put(" = ");v.expr(p.def_e,expected=p.ty)}
  for i..f.req_n+f.ens_n:
   pre=i<f.req_n
   cond=ids[if pre: f.req_s+i else: f.ens_s+i-f.req_n]
@@ -326,7 +327,7 @@ _render(use v *View):
   v.before(d.line)
   view_layout.flush(v)
   if i==0||decls[i-1].line!=d.line {mark=out.len;n=lines.len;old=sites.len}
-  names.clear();receiver="";fields_of="";go_fallible=false;optional_result=false
+  names.clear();receiver="";fields_of="";go_fallible=false;optional_result=false;return_ty=NO
   v.line(d.line)
   if d.is_pkg {v.put(if lang==PY: "# package-private" else: "// package-private");v.line(d.line)}
   if d.kind==DK_STRUCT: _record(v,d)
@@ -341,7 +342,7 @@ _render(use v *View):
    if lang!=PY: v.put(if d.kind==DK_CONST: "const " elif lang==JS: "let " else: "var ")
    if d.ty!=NO&&!(lang==GO&&tys[d.ty].kind==TE_ARRAY&&tys[d.ty].s=="_"): v.typed(d.name,d.ty)
    else: v.put(d.name)
-   if d.val!=NO {v.put(" = ");v.expr(d.val)} else: raw=true
+   if d.val!=NO {v.put(" = ");v.expr(d.val,expected=d.ty)} else: raw=true
   else: raw=true
   if raw:
    for j..modules.len: if modules[j].first_use>mark: modules[j].first_use=0

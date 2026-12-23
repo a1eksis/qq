@@ -25,6 +25,7 @@ const ESCAPE: u8 = 64;
 
 struct Facts {
     flags: Vec<u8>,
+    non_owning_receivers: Vec<bool>,
     receiver_closures: super::fx::FxSet<super::FnId>,
 }
 
@@ -44,9 +45,11 @@ impl Facts {
         };
         let mut closes: Vec<_> = types.structs.iter().map(|s| declared(s.module, &s.name, &s.generic_origin))
             .chain(types.enums.iter().map(|e| declared(e.module, &e.name, &e.generic_origin))).collect();
+        // Implicit receiver assignment uses concrete zero-argument close methods.
+        let mut non_owning_receivers = vec![true; types.structs.len()];
         for f in &c.fns {
             if f.name == "close" && f.params.is_empty() {
-                if let Some(s) = f.recv { closes[s.0 as usize] = true; }
+                if let Some(s) = f.recv { closes[s.0 as usize] = true; non_owning_receivers[s.0 as usize] = false; }
                 if let Some(e) = f.recv_enum { closes[types.structs.len() + e.0 as usize] = true; }
             }
         }
@@ -85,13 +88,17 @@ impl Facts {
                 if added != 0 { flags[parent] |= added; queue.push(parent); }
             }
         }
+        for (record, non_owning) in types.structs.iter().zip(&mut non_owning_receivers) {
+            *non_owning &= record.fields.iter().all(|f| flags[f.ty.0 as usize] & OWN == 0);
+        }
         let receiver_closures = c.expr_res.values().filter_map(|res| match res {
             ExprRes::Closure { thunk, captures } if captures.iter().any(|c| c.2) => Some(*thunk),
             _ => None,
         }).collect();
-        Self { flags, receiver_closures }
+        Self { flags, receiver_closures, non_owning_receivers }
     }
 
+    fn non_owning_receiver(&self, sid: crate::types::StructId) -> bool { self.non_owning_receivers[sid.0 as usize] }
     fn owns(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & OWN != 0 }
     fn send(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & SEND != 0 }
     fn escape(&self, ty: TyId) -> bool { ty != super::fx::NO_TY && self.flags[ty.0 as usize] & ESCAPE != 0 }

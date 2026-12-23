@@ -121,3 +121,47 @@ fn retained_store_edges_propagate_receiver_and_global_destinations() {
         assert_ne!(effect.glob_mut, 0, "{name}");
     }
 }
+
+#[test]
+fn cached_receiver_classification_preserves_concrete_cleanup_predicate() {
+    use crate::types::StructId;
+    let (mut c, _) = summaries(concat!(
+        "struct Plain: text str\nPlain.set(v str) { text=v; text=v }\nPlain.reset(): _=text\n",
+        "struct Owner: text str\nOwner.close(): _=text\n",
+        "struct Nested: owner Owner, text str\nstruct Deep: child Nested, text str\n",
+        "struct EmptyOwner: cells Owner[0], text str\n",
+        "struct Generic<T>: text str\nGeneric<T>.close(): _=text\n",
+    ));
+    let plain = c.types.structs.iter().find(|s| s.name == "Plain").unwrap().clone();
+    let original = c.fns.iter().find(|f| f.name == "close" && f.recv.is_some()).unwrap().clone();
+    let mut synthetic = Vec::new();
+    for name in ["DeclaredGeneric", "ParameterizedClose", "NonvoidClose"] {
+        let sid = StructId(c.types.structs.len() as u32);
+        let mut record = plain.clone();
+        record.name = name.into();
+        if name == "DeclaredGeneric" { record.generic_origin = Some((0, "Generic".into(), vec![c.types.u64_])); }
+        c.types.structs.push(record);
+        let ty = c.types.intern(Ty::Struct(sid));
+        synthetic.push((sid, ty));
+        if name != "DeclaredGeneric" {
+            let mut close = original.clone();
+            close.id = crate::types::FnId(c.fns.len() as u32);
+            close.recv = Some(sid);
+            if name == "ParameterizedClose" { close.params.push(("tag".into(), c.types.u64_, false)); }
+            else { close.ret = c.types.u64_; close.fallible = true; }
+            c.fns.push(close);
+        }
+    }
+    let facts = super::super::Facts::new(&c);
+    assert!(facts.owns(synthetic[0].1));
+    for receiver in (0..c.types.structs.len()).map(|i| Some(StructId(i as u32))).chain([None]) {
+        let expected = receiver.is_some_and(|sid| {
+            c.types.structs[sid.0 as usize].fields.iter().all(|f| !facts.owns(f.ty))
+                && !c.fns.iter().any(|f| f.recv == Some(sid) && f.name == "close" && f.params.is_empty())
+        });
+        assert_eq!(receiver.is_some_and(|sid| facts.non_owning_receiver(sid)), expected, "{receiver:?}");
+        if receiver == Some(synthetic[0].0) { assert!(expected); }
+        if receiver == Some(synthetic[1].0) { assert!(expected); }
+        if receiver == Some(synthetic[2].0) { assert!(!expected); }
+    }
+}

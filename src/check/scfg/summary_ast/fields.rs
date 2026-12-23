@@ -131,10 +131,7 @@ impl Walk<'_> {
                 let ty = match *self.c.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
                 !self.facts.owns(ty)
             }
-            _ => self.sig.recv.is_some_and(|sid| {
-                self.c.types.structs[sid.0 as usize].fields.iter().all(|f| !self.facts.owns(f.ty))
-                    && !self.c.fns.iter().any(|f| f.recv == Some(sid) && f.name == "close" && f.params.is_empty())
-            }),
+            _ => self.sig.recv.is_some_and(|sid| self.facts.non_owning_receiver(sid)),
         };
         let direct = matches!(res, Some(ExprRes::SelfField(..))) && matches!(expr, Expr::Ident(_))
             || matches!(expr, Expr::Field { base, .. } if self.receiver_ident(*base));

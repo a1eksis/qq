@@ -10,6 +10,7 @@ _MIN = 4
 _MAX = 5
 _POW2 = 6
 _BY_SIGN = 7
+_COMPARE = 8
 _SRC uint[_] = [14, 15, 10]
 _STEPS = 22
 
@@ -47,9 +48,10 @@ _view(g *AGen, p *_Plan, id uint) uint:
  sm = g.sm; e = sm.ctx.exprs[id]
  if e.kind != EK_INDEX || e.flag || !bk_util.is_local(sm, e.b, p.iv): return NO
  base = sm.einfo[e.a]
- if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL || !(sm.tys[base.ty].kind in K_SLICE, K_STR, K_BYTES): return NO
+ if sm.ctx.exprs[e.a].kind != EK_IDENT || base.rk != RK_LOCAL: return NO
+ if !sm.is_slice_like(base.ty) && (sm.tys[base.ty].kind != K_STRUCT || sm.vec_buf_elem(base.ty) == NO): return NO
  lid = base.r1
- if !is_sp_param(g, lid) && (is_ptr_param(g, lid) || g.loc_off[lid] == 0 || (g.loc_nopin[lid]&2) != 0): return NO
+ if !is_sp_param(g, lid) && (is_ptr_param(g, lid) || is_sroa_loc(g, lid) || g.loc_reg[lid] != 0 || g.loc_off[lid] == 0 || (g.loc_nopin[lid]&2) != 0): return NO
  if a64_chk.idx_needs_chk(g, id, e):
   for i..p.checks:
    if p.check[i] == lid: return lid
@@ -147,6 +149,14 @@ _expr(g *AGen, p *_Plan, id uint, depth uint = 0) uint uses mem:
  bits = sm.tys[p.ty].a
  if c.ok && (c.v < (1 << bits) || (p.signed && t.ty == p.ty)): return _constant(p, _LITERAL, c.v)
  if t.ty != p.ty: return 0
+ if e.kind == EK_CAST && sm.einfo[e.b].ty == T_BOOL:
+  ce = sm.ctx.exprs[e.b]
+  if ce.kind != EK_BINARY || !is_cmp(ce.a) || sm.unify(sm.einfo[ce.b].ty, sm.einfo[ce.c].ty) != p.ty: return 0
+  x = _expr(g, p, ce.b, depth+1); y = _expr(g, p, ce.c, depth+1)
+  if x == 0 || y == 0: return 0
+  r = _push(p, _COMPARE, x, y)
+  if r != 0: p.step[r-16].aux = ce.a
+  return r
  if e.kind == EK_CAST && (sm.einfo[e.b].ty == p.ty || _input(p.elem, sm.einfo[e.b].ty)): return _expr(g, p, e.b, depth + 1)
  if e.kind != EK_BINARY || !(e.a in BO_OR, BO_AND, BO_XOR, BO_SHL, BO_SHR, BO_ADD, BO_SUB, BO_MUL, BO_DIV): return 0
  x = _expr(g, p, e.b, depth + 1)
@@ -261,6 +271,13 @@ _block(a *Asm, p const *_Plan, result, bits, dst uint) uses alloc:
    if p.input == p.ty: continue
    if p.input == T_U8: a.emit(0x2f08a400|(v << 5)|v)
    if bits == 32: a.emit(0x0f10a400|u|(v << 5)|v)
+  elif op == _COMPARE:
+   cmp = s.aux
+   enc = if cmp in BO_EQ, BO_NE: 0x6ea08c00 elif cmp in BO_GT, BO_LT: 0x4ea03400|u else: 0x4ea03c00|u
+   if cmp in BO_LT, BO_LE: a.rrr(enc-sz, v, y, x) else: a.rrr(enc-sz, v, x, y)
+   if cmp == BO_NE: a.fp1(0x6e205800, v, v)
+   // A true lane is all ones. The qq integer conversion produces one.
+   a.emit(0x6f000400|((bits+1) << 16)|(v << 5)|v)
   elif op in _BY_SIGN, _POW2:
    // For division by 2^k, add 2^k-1 to negative lanes before the shift.
    a.emit((0x4ea0a800-sz)|(x << 5)|v)

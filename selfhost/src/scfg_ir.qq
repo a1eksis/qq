@@ -108,8 +108,40 @@ pkg stmt_origin(sm *Sema, sid uint) uint:
  elif st.kind in SK_ASSIGN,SK_UNPACK: origin=st.c
  if origin>=sm.ctx.exprs.len: NO else: origin
 
+pkg is_div_builtin(sm *Sema, eid uint) bool:
+ if eid==NO || eid>=sm.ctx.exprs.len: return false
+ ex=sm.ctx.exprs[eid]
+ if ex.kind!=EK_CALL || ex.a>=sm.einfo.len: return false
+ cei=sm.einfo[ex.a]
+ if cei.rk!=RK_BUILTIN: return false
+ if cei.r1==BI_TRAP || cei.r1==BI_EXIT: return true
+ cei.r1==BI_ASSERT && ex.ival==1 && !sm.ctx.cargs[ex.d].has_name && sm.ctx.exprs[sm.ctx.cargs[ex.d].val].kind==EK_BOOL && !sm.ctx.exprs[sm.ctx.cargs[ex.d].val].flag
+
 pkg is_send_call_name(nm str) bool:
- nm in "go","go_void","send","spawn","pool_spawn","pool_submit","for_each","map","reduce","join","join2","shared","shared_lock","locked","oneshot"
+ nm in "go","go_void","send","spawn","pool_spawn","pool_submit","for_each","map","reduce","join","join2","shared","shared_lock","locked","oneshot","chan"
+
+pkg is_scalar_expr(sm *Sema, eid, ty uint) bool:
+ if eid>=sm.einfo.len || sm.einfo[eid].rk in RK_FN,RK_FNVAL,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_IFACE_CALL,RK_CLOSURE: return false
+ ty<sm.tys.len && sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT,K_STR,K_BYTES
+
+pkg is_owns_ty(sm *Sema, ty uint) bool:
+ ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty]&8)!=0
+
+pkg local_root_kind(sm *Sema, fid, lid uint) byte:
+ if lid<sm.fns[fid].par_n: SC_ROOT_PARAM else: SC_ROOT_LOCAL
+
+pkg local_root_id(sm *Sema, fid, lid uint) uint:
+ if lid<sm.fns[fid].par_n: lid+1 else: lid
+
+pkg is_recv_expr(sm *Sema, eid uint) bool:
+ if eid==NO || eid>=sm.einfo.len: return false
+ !(sm.einfo[eid].rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR)
+
+pkg remove_temp(xs *Vec<uint>, val uint):
+ j=0
+ while j<xs.len:
+  if xs[j]==val { last=xs.len-1; xs[j]=xs[last]; xs.truncate(last) }
+  else: j++
 
 Scfg.cover_stmt(kind uint) uses alloc:
  while stmt_seen.len<=kind: stmt_seen.push(0)

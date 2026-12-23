@@ -52,6 +52,20 @@ struct ScfgEvent:
  place uint
  span ScfgSpan
 
+/// Split-slice range bound (either constant offset or local/param scalar variable key).
+struct ScfgBound:
+ val uint
+ is_var bool
+
+/// Proven scalar-slice interval for a local variable `place` over `root[lo..hi]`.
+struct ScfgSplit:
+ place, root uint
+ lo, hi ScfgBound
+
+/// Proven disjoint pair of local slice variables `(a, b)` with `a < b`.
+struct ScfgSplitPair:
+ a, b uint
+
 struct ScfgState:
  reached bool
  trust_depth uint
@@ -61,6 +75,9 @@ struct ScfgState:
  uninit_init Vec<uint>
  deps Vec<ScfgDep>
  inval_spans Vec<ScfgEvent>
+ splits Vec<ScfgSplit>
+ split_pairs Vec<ScfgSplitPair>
+ addressed Vec<uint>
 
 state_new() ScfgState uses alloc:
  ScfgState{
@@ -70,11 +87,15 @@ state_new() ScfgState uses alloc:
   uninit_init=vec.new<uint>()
   deps=vec.new<ScfgDep>()
   inval_spans=vec.new<ScfgEvent>()
+  splits=vec.new<ScfgSplit>()
+  split_pairs=vec.new<ScfgSplitPair>()
+  addressed=vec.new<uint>()
  }
 
 ScfgState.close() uses alloc:
  moved.close(); closed.close(); uninit_tracked.close()
  uninit_init.close(); deps.close(); inval_spans.close()
+ splits.close(); split_pairs.close(); addressed.close()
 
 ScfgState.clone() ScfgState uses alloc:
  out=state_new()
@@ -85,6 +106,9 @@ ScfgState.clone() ScfgState uses alloc:
  for i..uninit_init.len: out.uninit_init.push(uninit_init[i])
  for i..deps.len: out.deps.push(deps[i])
  for i..inval_spans.len: out.inval_spans.push(inval_spans[i])
+ for i..splits.len: out.splits.push(splits[i])
+ for i..split_pairs.len: out.split_pairs.push(split_pairs[i])
+ for i..addressed.len: out.addressed.push(addressed[i])
  out
 
 /// Canonical place key ignoring generation so two references to the same root slot compare equal.
@@ -99,8 +123,7 @@ place_key(c const *Scfg, pid uint) uint:
   pr=c.projections[i]
   if pr.kind==SC_PROJ_FIELD: tag=((tag * 31) + pr.value + 1) & 0x0fffffff
   elif pr.kind==SC_PROJ_DEREF: deref=1 << 52
-  elif pr.kind==SC_PROJ_INDEX:
-   tag=((tag * 31) + (pr.value & 0xffff) + 0x7fff) & 0x0fffffff
+  elif pr.kind==SC_PROJ_INDEX: break
  base | (tag << 24) | deref
 
 /// Root slot key stripping all field/index/deref projections.
@@ -211,10 +234,10 @@ ScfgState.invalidate_deps_on(target uint, sp ScfgSpan, include_arena bool = fals
 /// (mutating `*p` via `p.push(...)` invalidates views of `*p`'s heap buffer, not `p` itself).
 ScfgState.invalidate_deps_on_except(target, except_place uint, sp ScfgSpan, include_arena bool = false) uses alloc:
  if target==NO: return
- had=false
+ er=key_root_only(except_place); had=false
  for i..deps.len:
   d=deps[i]
-  if d.place==except_place || (!include_arena && d.kind==3): continue
+  if d.place==except_place || d.place==er || (!include_arena && d.kind==3): continue
   if keys_overlap(d.target, target) { deps[i].gen=1; had=true }
  if had: record_inval(key_root_only(target), sp)
 
@@ -251,7 +274,6 @@ ScfgState.copy_deps(dst, src uint) uses alloc:
 /// Used when slicing/re-borrowing a view variable into itself (`pref = pref[..k]`).
 ScfgState.reborrow_deps(dst, src uint) uses alloc:
  if dst==NO || src==NO || dst==src: return
- // Snapshot `src`'s deps first in case `dst` shares root.
  tmp=vec.new<ScfgDep>()
  for i..deps.len:
   d=deps[i]
@@ -261,10 +283,95 @@ ScfgState.reborrow_deps(dst, src uint) uses alloc:
   d=tmp[i]; _=add_dep(dst, d.target, d.gen, d.origin, d.kind)
  tmp.close()
 
+/// Re-borrow deps from `src` onto `dst`, or anchor directly on `fallback_target` if `src` has no deps (e.g. a param slice).
+ScfgState.reborrow_or_anchor(dst, src, fallback_target uint, origin ScfgSpan, kind byte) uses alloc:
+ if dst==NO || src==NO: return
+ tmp=vec.new<ScfgDep>()
+ for i..deps.len:
+  d=deps[i]
+  if d.place==src && d.target!=dst: tmp.push(d)
+ clear_deps_of(dst)
+ if tmp.len>0:
+  for i..tmp.len { d=tmp[i]; _=add_dep(dst, d.target, d.gen, d.origin, d.kind) }
+ elif fallback_target!=NO && fallback_target!=dst:
+  _=add_dep(dst, fallback_target, 0, origin, kind)
+ tmp.close()
+
+ScfgState.find_split(place uint) uint:
+ for i..splits.len:
+  if splits[i].place==place: return i
+ NO
+
+ScfgState.is_addressed(key uint) bool: _find_uint(&addressed, key)!=NO
+
+ScfgState.mark_addressed(key uint) uses alloc:
+ if key==NO: return
+ rk=key_root_only(key)
+ if _find_uint(&addressed, rk)==NO: addressed.push(rk)
+ kill_splits_touching(rk)
+
+ScfgState.has_split_pair(a, b uint) bool:
+ if a==NO || b==NO || a==b: return false
+ lo=if a<b: a else: b; hi=if a<b: b else: a
+ for i..split_pairs.len:
+  if split_pairs[i].a==lo && split_pairs[i].b==hi: return true
+ false
+
+ScfgState.add_split_pair(a, b uint) uses alloc:
+ if a==NO || b==NO || a==b || split_pairs.len>=64: return
+ lo=if a<b: a else: b; hi=if a<b: b else: a
+ if !has_split_pair(lo, hi): split_pairs.push(ScfgSplitPair{a=lo b=hi})
+
+_bound_eq(a, b ScfgBound) bool: a.is_var==b.is_var && a.val==b.val
+_bound_le(a, b ScfgBound) bool:
+ if a.is_var || b.is_var: a.is_var && b.is_var && a.val==b.val
+ else: a.val<=b.val
+_sp_disjoint(a, b ScfgSplit) bool:
+ a.root!=NO && a.root==b.root && (_bound_eq(a.lo, a.hi) || _bound_eq(b.lo, b.hi) || _bound_le(a.hi, b.lo) || _bound_le(b.hi, a.lo))
+
+ScfgState.set_split(place uint, sp ScfgSplit) uses alloc:
+ if place==NO || sp.root==NO || is_addressed(place) || is_addressed(sp.root): return
+ if (sp.lo.is_var && is_addressed(sp.lo.val)) || (sp.hi.is_var && is_addressed(sp.hi.val)): return
+ sp.place=place
+ idx=find_split(place)
+ if idx!=NO { splits[idx]=sp }
+ elif splits.len<64: splits.push(sp)
+ for i..splits.len:
+  other=splits[i]
+  if other.place!=place && _sp_disjoint(sp, other): add_split_pair(place, other.place)
+
+ScfgState.kill_splits_touching(key uint):
+ if key==NO: return
+ rk=key_root_only(key)
+ i=0
+ while i<splits.len:
+  s=splits[i]
+  if s.place==rk || s.root==rk || (s.lo.is_var && s.lo.val==rk) || (s.hi.is_var && s.hi.val==rk):
+   last=splits.len-1; splits[i]=splits[last]; splits.truncate(last)
+  else: i++
+ j=0
+ while j<split_pairs.len:
+  p=split_pairs[j]
+  if p.a==rk || p.b==rk:
+   last=split_pairs.len-1; split_pairs[j]=split_pairs[last]; split_pairs.truncate(last)
+  else: j++
+
+/// Hull join of two split intervals for the same `place` and `root` (monotone: shrinks known disjointness).
+_hull_split(a, b ScfgSplit) ?ScfgSplit:
+ if a.root!=b.root: return none
+ lo=ScfgBound{val=0 is_var=false}
+ if a.lo.is_var==b.lo.is_var && a.lo.val==b.lo.val: lo=a.lo
+ elif !a.lo.is_var && !b.lo.is_var: lo=ScfgBound{val=if a.lo.val<b.lo.val: a.lo.val else: b.lo.val is_var=false}
+ hi=ScfgBound{val=0xffff_ffff_ffff_ffff is_var=false}
+ if a.hi.is_var==b.hi.is_var && a.hi.val==b.hi.val: hi=a.hi
+ elif !a.hi.is_var && !b.hi.is_var: hi=ScfgBound{val=if a.hi.val>b.hi.val: a.hi.val else: b.hi.val is_var=false}
+ if !lo.is_var && lo.val==0 && !hi.is_var && hi.val==0xffff_ffff_ffff_ffff: return none
+ ScfgSplit{place=a.place root=a.root lo=lo hi=hi}
+
 /// Monotone join of `other` into `self`. Returns true iff `self` changed.
-/// - `moved`, `closed`, `uninit_tracked`, `deps`, `inval_spans`: set union
+/// - `moved`, `closed`, `uninit_tracked`, `deps`, `inval_spans`, `addressed`: set union
 /// - `uninit_init`: set intersection (must-init across all incoming paths!)
-/// - `gens`: pointwise max (capped at 64)
+/// - `splits`: intersection / monotone hull join (must-hold interval across all incoming paths!)
 /// - `trust_depth`: pointwise min (fail-closed if any path is outside `trust`)
 ScfgState.join_from(other const *ScfgState) bool uses alloc:
  if !other.reached: return false
@@ -276,6 +383,9 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   for i..other.uninit_init.len: uninit_init.push(other.uninit_init[i])
   for i..other.deps.len: deps.push(other.deps[i])
   for i..other.inval_spans.len: inval_spans.push(other.inval_spans[i])
+  for i..other.splits.len: splits.push(other.splits[i])
+  for i..other.split_pairs.len: split_pairs.push(other.split_pairs[i])
+  for i..other.addressed.len: addressed.push(other.addressed[i])
   return true
  chg=false
  if other.trust_depth<trust_depth { trust_depth=other.trust_depth; chg=true }
@@ -298,4 +408,29 @@ ScfgState.join_from(other const *ScfgState) bool uses alloc:
   if add_dep(d.place, d.target, d.gen, d.origin, d.kind): chg=true
  for i..other.inval_spans.len:
   if _add_event(&inval_spans, other.inval_spans[i].place, other.inval_spans[i].span): chg=true
+ for i..other.addressed.len:
+  k=other.addressed[i]
+  if _find_uint(&addressed, k)==NO { addressed.push(k); chg=true }
+ // Must-hold split join: keep only splits valid along BOTH incoming paths (using monotone hull).
+ si=0
+ while si<splits.len:
+  s=splits[si]
+  if is_addressed(s.place) || is_addressed(s.root) || (s.lo.is_var && is_addressed(s.lo.val)) || (s.hi.is_var && is_addressed(s.hi.val)):
+   last=splits.len-1; splits[si]=splits[last]; splits.truncate(last); chg=true; continue
+  oi=other.find_split(s.place)
+  if oi==NO:
+   last=splits.len-1; splits[si]=splits[last]; splits.truncate(last); chg=true
+  else:
+   os=other.splits[oi]
+   if os.root!=s.root || os.lo.is_var!=s.lo.is_var || os.lo.val!=s.lo.val || os.hi.is_var!=s.hi.is_var || os.hi.val!=s.hi.val:
+    if h=_hull_split(s, os) { splits[si]=h; chg=true; si++ }
+    else { last=splits.len-1; splits[si]=splits[last]; splits.truncate(last); chg=true }
+   else: si++
+ // Must-hold split-pair intersection: keep only pairs disjoint along BOTH incoming paths!
+ pi=0
+ while pi<split_pairs.len:
+  p=split_pairs[pi]
+  if is_addressed(p.a) || is_addressed(p.b) || !other.has_split_pair(p.a, p.b):
+   last=split_pairs.len-1; split_pairs[pi]=split_pairs[last]; split_pairs.truncate(last); chg=true
+  else: pi++
  chg

@@ -1,0 +1,177 @@
+/// Split-slice range tracking and E134 Send/Sync checks for the Safety CFG solver.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
+import safety_flags; import safety_util; import lambda; import owned; import drop_plan
+import std/vec; import std/str
+
+/// Check E134 Send/Sync requirements for a type in `mode` (0=ordinary, 1=local Chan, 2=Send, 3=Sync).
+check_send_ty(sm *Sema, ty, mode uint, seen *Vec<uint>) bool uses alloc mem:
+ if ty==NO || ty==T_ERR: return false
+ if mode==0 && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND)==0: return false
+ key=(ty<<2)|mode
+ if safety_util.has_u(seen, key): return false
+ seen.push(key)
+ shared=mode==3; t=sm.tys[ty]; k=t.kind
+ if lambda.is_send_container(sm, ty):
+  si=sm.structs[t.a]; name=si.orig_name
+  for i..si.orig_n { if !safety_util.is_send_ty0(sm, sm.tids[si.orig_s+i]): return true }
+  if shared && !(name in "Shared","SharedLock","OneShot","SyncCell"): return true
+  for i..si.orig_n:
+   nm=if name=="Shared": 3 elif mode==0 && name=="Chan": 1 else: 2
+   if check_send_ty(sm, sm.tids[si.orig_s+i], nm, seen): return true
+  return false
+ if k==K_STRUCT { vb=sm.vec_buf_elem(ty); if vb!=NO: return check_send_ty(sm, vb, mode, seen) }
+ if shared && k==K_STRUCT && (safety_flags.is_no_sync_struct(sm, t.a) || safety_flags.is_cell_struct(sm, t.a)): return true
+ if shared && drop_plan.explicit_close(sm, ty): return true
+ if mode>=2 && safety_flags.close_uses_state(sm, ty): return true
+ if k==K_FNPTR:
+  if mode>0 && safety_flags.fnptr_uses_state(sm, ty): return true
+  return mode>=2 && check_send_ty(sm, t.c, 2, seen)
+ if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return check_send_ty(sm, t.a, mode, seen)
+ if k==K_STRUCT:
+  inv=owned.invoke(sm, t.a)
+  if mode>0 && inv!=NO && (safety_util.fn_eff(sm.fns[inv]) & EFF_STATE)!=0: return true
+  si=sm.structs[t.a]
+  for i..si.f_n { if check_send_ty(sm, sm.sfields[si.f_s+i].ty, mode, seen): return true }
+ elif k==K_ENUM:
+  ei=sm.enums[t.a]
+  for i..ei.v_n:
+   vi=sm.evars[ei.v_s+i]
+   for j..vi.f_n { if check_send_ty(sm, sm.vfields[vi.f_s+j].ty, mode, seen): return true }
+ false
+
+/// Check E134 on a `par.*` or `sync.*` function symbol (`fid`) with optional call expression `call_eid`.
+pkg check_par_fn_e134(sm *Sema, fid, call_eid uint) bool uses alloc mem:
+ if fid==NO || fid>=sm.fns.len: return false
+ f=sm.fns[fid]
+ if safety_util.is_sync_mod(sm.ctx, f.module):
+  bn0=f.name
+  if p0=str.index_of_byte(bn0, '$'): bn0=bn0[0..p0]
+  if bn0=="chan" && f.sub_n>0:
+   use seen0=vec.new<uint>()
+   for i..f.sub_n:
+    sub=sm.substs[f.sub_s+i]
+    if !safety_util.is_send_ty0(sm, sub.ty): return true
+    seen0.clear()
+    if check_send_ty(sm, sub.ty, 1, &seen0): return true
+   return false
+  if call_eid!=NO && call_eid<sm.ctx.exprs.len && (bn0=="send" || bn0=="try_send"):
+   ex0=sm.ctx.exprs[call_eid]
+   for ai..ex0.ival:
+    av=sm.ctx.cargs[ex0.d+ai].val
+    if av<sm.einfo.len && !safety_util.is_send_ty0(sm, sm.einfo[av].ty): return true
+  return false
+ if !lambda.is_par_mod(sm.ctx, f.module) || f.sub_n==0: return false
+ bn=f.name
+ if p=str.index_of_byte(bn, '$'): bn=bn[0..p]
+ if !(bn in "go","go_void","spawn","pool_submit","pool_spawn","for_each","map","reduce","join","join2","shared","shared_lock","locked","oneshot"): return false
+ use seen=vec.new<uint>()
+ for i..f.sub_n:
+  sub=sm.substs[f.sub_s+i]
+  if !safety_util.is_send_ty0(sm, sub.ty): return true
+  shared=(bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
+  seen.clear()
+  if check_send_ty(sm, sub.ty, if shared: 3 else: 2, &seen): return true
+ if sm.globals.len>0 && (bn in "go","go_void","pool_submit","for_each","map","reduce","join","join2"):
+  if call_eid!=NO && call_eid<sm.ctx.exprs.len:
+   ex=sm.ctx.exprs[call_eid]
+   for ai..ex.ival:
+    pi=safety_util.arg_to_param(sm, call_eid, ai)
+    if pi>=f.par_n: continue
+    pt=sm.fparams[f.par_s+pi].ty
+    if sm.tys[pt].kind!=K_FNPTR: continue
+    av=sm.ctx.cargs[ex.d+ai].val
+    bad=if sm.einfo[av].rk==RK_FNVAL: (safety_util.fn_eff(sm.fns[sm.einfo[av].r1]) & EFF_STATE)!=0 else: safety_flags.fnptr_uses_state(sm, pt)
+    if bad: return true
+  else:
+   for pi..f.par_n:
+    pt=sm.fparams[f.par_s+pi].ty
+    if sm.tys[pt].kind==K_FNPTR && safety_flags.fnptr_uses_state(sm, pt): return true
+ false
+
+/// Check E134 on a `par.*` or `sync.*` call expression or `RK_FNVAL` reference.
+check_par_call_e134(sm *Sema, eid uint) bool uses alloc mem:
+ if eid==NO || eid>=sm.ctx.exprs.len: return false
+ ex=sm.ctx.exprs[eid]
+ if ex.kind==EK_CALL && ex.a<sm.einfo.len:
+  cei=sm.einfo[ex.a]
+  if (cei.rk in RK_FN,RK_METHOD) && cei.r1<sm.fns.len: return check_par_fn_e134(sm, cei.r1, eid)
+  return false
+ if eid<sm.einfo.len && sm.einfo[eid].rk==RK_FNVAL:
+  return check_par_fn_e134(sm, sm.einfo[eid].r1, NO)
+ false
+
+/// Check whether `eid` is an explicit `EK_SLICE` over a scalar-element array/slice/bytes with simple side-effect-free bounds.
+pkg extract_split(sm *Sema, fn_id, eid uint, dynamic bool) ?ScfgSplit:
+ if eid==NO || eid>=sm.ctx.exprs.len: return none
+ e=sm.ctx.exprs[eid]
+ while e.kind==EK_CAST:
+  eid=e.b; if eid>=sm.ctx.exprs.len: return none
+  e=sm.ctx.exprs[eid]
+ while e.kind==EK_SLICE && e.b==NO && e.c==NO && e.a<sm.ctx.exprs.len && sm.ctx.exprs[e.a].kind==EK_SLICE:
+  eid=e.a; e=sm.ctx.exprs[eid]
+ if e.kind!=EK_SLICE || e.a>=sm.einfo.len: return none
+ bei=sm.einfo[e.a]
+ if bei.rk!=RK_LOCAL || bei.ty==NO || bei.ty>=sm.tys.len: return none
+ t=sm.tys[bei.ty]
+ if t.kind!=K_ARRAY && !(dynamic && (t.kind in K_SLICE,K_BYTES)): return none
+ if t.kind!=K_BYTES && !(sm.tys[t.a].kind in K_INT,K_FLOAT,K_BOOL): return none
+ f=sm.fns[fn_id]
+ base_key=if bei.r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((bei.r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (bei.r1 & 0x00ffffff)
+ limit=if t.kind==K_ARRAY: t.b else: 0xffff_ffff_ffff_ffff
+ lo=_parse_bound(sm, fn_id, e.b, 0, bei.r1, limit, dynamic) else return none
+ hi=_parse_bound(sm, fn_id, e.c, limit, bei.r1, limit, dynamic) else return none
+ if !lo.is_var && !hi.is_var && lo.val>hi.val: return none
+ if (!lo.is_var && lo.val>limit) || (!hi.is_var && hi.val>limit): return none
+ ScfgSplit{place=NO root=base_key lo=lo hi=hi}
+
+_parse_bound(sm *Sema, fn_id, id, omitted, root_lid, limit uint, dynamic bool) ?ScfgBound:
+ if id==NO: return ScfgBound{val=omitted is_var=false}
+ if id>=sm.ctx.exprs.len || id>=sm.einfo.len: return none
+ ei=sm.einfo[id]; e=sm.ctx.exprs[id]
+ if ei.ty!=T_U64: return none
+ if e.kind==EK_INT: return ScfgBound{val=e.ival is_var=false}
+ if ei.rk==RK_SLICE_LEN && e.kind==EK_FIELD && e.a<sm.einfo.len:
+  b=sm.einfo[e.a]
+  if b.rk==RK_LOCAL && b.r1==root_lid: return ScfgBound{val=limit is_var=false}
+ if e.kind==EK_IDENT:
+  if ei.rk==RK_CONST: return ScfgBound{val=ei.r1 is_var=false}
+  if dynamic && ei.rk==RK_LOCAL:
+   f=sm.fns[fn_id]
+   vk=if ei.r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((ei.r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (ei.r1 & 0x00ffffff)
+   return ScfgBound{val=vk is_var=true}
+ none
+
+pkg bound_eq(a, b ScfgBound) bool: a.is_var==b.is_var && a.val==b.val
+
+pkg bound_le(a, b ScfgBound) bool:
+ if a.is_var || b.is_var: return a.is_var && b.is_var && a.val==b.val
+ a.val<=b.val
+
+pkg splits_disjoint(a, b ScfgSplit) bool:
+ if a.root==NO || a.root!=b.root: return false
+ bound_eq(a.lo, a.hi) || bound_eq(b.lo, b.hi) || bound_le(a.hi, b.lo) || bound_le(b.hi, a.lo)
+
+/// Resolve a slice expression `eid` (either an explicit `EK_SLICE` or a named local slice) to a known split span.
+pkg resolve_expr_split(sm *Sema, fn_id uint, st const *ScfgState, eid uint, dynamic bool) ?ScfgSplit:
+ if eid==NO || eid>=sm.ctx.exprs.len: return none
+ cur=eid
+ while cur<sm.ctx.exprs.len && sm.ctx.exprs[cur].kind==EK_CAST: cur=sm.ctx.exprs[cur].b
+ e=sm.ctx.exprs[cur]
+ if e.kind==EK_SLICE && e.b==NO && e.c==NO && e.a<sm.ctx.exprs.len && sm.ctx.exprs[e.a].kind==EK_IDENT:
+  cur=e.a; e=sm.ctx.exprs[cur]
+ if e.kind==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_LOCAL:
+  f=sm.fns[fn_id]
+  lk=if sm.einfo[cur].r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((sm.einfo[cur].r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (sm.einfo[cur].r1 & 0x00ffffff)
+  if !dynamic: return none
+  si=st.find_split(lk)
+  return if si!=NO: st.splits[si] else: none
+ // Sub-slice of an already-split local (`t = a[m..]; r = t[1..]`) stays inside `t`'s interval!
+ if dynamic && e.kind==EK_SLICE && e.a<sm.ctx.exprs.len && sm.ctx.exprs[e.a].kind==EK_IDENT && e.a<sm.einfo.len && sm.einfo[e.a].rk==RK_LOCAL:
+  f=sm.fns[fn_id]
+  lk=if sm.einfo[e.a].r1<f.par_n: ((SC_ROOT_PARAM as uint)<<56) | ((sm.einfo[e.a].r1+1) & 0x00ffffff) else: ((SC_ROOT_LOCAL as uint)<<56) | (sm.einfo[e.a].r1 & 0x00ffffff)
+  si=st.find_split(lk)
+  if si!=NO: return st.splits[si]
+ sp=extract_split(sm, fn_id, cur, dynamic) else return none
+ if (sp.lo.is_var && st.is_addressed(sp.lo.val)) || (sp.hi.is_var && st.is_addressed(sp.hi.val)) || st.is_addressed(sp.root):
+  return none
+ sp

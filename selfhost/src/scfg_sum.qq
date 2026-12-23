@@ -11,7 +11,10 @@ struct ScfgFnSum:
  scalar_mut uint // param slots mutated only in scalar fields
  close_p uint    // param slots closed by callee
  glob_p uint     // param slots stored into globals
+ glob_mut uint   // global IDs (0..63) mutated by callee (for E132 global aliasing)
  is_arena bool   // receiver is an arena/pool type
+ ret_all bool    // wide function (>63 params) returning a param >=63
+ glob_all bool   // wide function (>63 params) storing a param >=63 into globals
 
 struct ScfgStoreEdge:
  fid, dst_slot, src_slot uint
@@ -20,6 +23,7 @@ struct ScfgSum:
  fns Vec<ScfgFnSum>
  iface_sums Vec<ScfgFnSum>
  iface_has Vec<byte>
+ iface_stores Vec<ScfgStoreEdge>
  stores Vec<ScfgStoreEdge>
  store_s Vec<uint>
  store_n Vec<uint>
@@ -27,7 +31,7 @@ struct ScfgSum:
  fnptr_sums Vec<ScfgFnSum>
 
 ScfgSum.close() uses alloc:
- fns.close(); iface_sums.close(); iface_has.close(); stores.close()
+ fns.close(); iface_sums.close(); iface_has.close(); iface_stores.close(); stores.close()
  store_s.close(); store_n.close(); fnptr_tys.close(); fnptr_sums.close()
 
 _is_scalar_ty(sm *Sema, ty uint) bool: ty!=NO && ty>=T_BOOL && ty<=T_F64
@@ -50,24 +54,27 @@ _merge_fn_sum(dst *ScfgFnSum, src ScfgFnSum) bool:
  ns=dst.scalar_mut | src.scalar_mut; if ns!=dst.scalar_mut { dst.scalar_mut=ns; chg=true }
  nc=dst.close_p | src.close_p; if nc!=dst.close_p { dst.close_p=nc; chg=true }
  ng=dst.glob_p | src.glob_p; if ng!=dst.glob_p { dst.glob_p=ng; chg=true }
+ gm=dst.glob_mut | src.glob_mut; if gm!=dst.glob_mut { dst.glob_mut=gm; chg=true }
+ if src.ret_all && !dst.ret_all { dst.ret_all=true; chg=true }
+ if src.glob_all && !dst.glob_all { dst.glob_all=true; chg=true }
  chg
 
 /// Closed-world union summary for an indirect `fn(...)` pointer type. Fail-closed to Top if 0 matches.
 fnptr_summary(sm *Sema, sum const *ScfgSum, ty uint) ScfgFnSum:
  if ty==NO || ty>=sm.tys.len || sm.tys[ty].kind!=K_FNPTR:
-  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0}
+  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  for i..sum.fnptr_tys.len:
   if sum.fnptr_tys[i]==ty: return sum.fnptr_sums[i]
- ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0}
+ ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
 
 /// Lookup summary for an interface method `(iface_id, method_idx)`. Fail-closed to Top if 0 impls.
 iface_summary(sm *Sema, sum const *ScfgSum, iid, midx uint) ScfgFnSum:
- if iid>=sm.ifaces.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0}
+ if iid>=sm.ifaces.len: return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=~0 glob_mut=~0}
  idx=sm.ifaces[iid].im_s + midx
  if idx>=sum.iface_sums.len || sum.iface_has[idx]==0:
   m_eff=if idx<sm.imethods.len: sm.imethods[idx].eff else: EFF_STATE
   gp=if (m_eff & (EFF_MEM | EFF_STATE))!=0: ~0 else: 0
-  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp}
+  return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp}
  sum.iface_sums[idx]
 
 /// Lookup summary for a direct or indirect call expression `call_eid`.
@@ -92,7 +99,9 @@ call_summary(sm *Sema, sum const *ScfgSum, call_eid uint) ScfgFnSum:
  if cei.rk==RK_EXTERN: return ScfgFnSum{}
  if cei.ty!=NO && cei.ty<sm.tys.len:
   if sm.tys[cei.ty].kind==K_FNPTR: return fnptr_summary(sm, sum, cei.ty)
-  if sm.tys[cei.ty].kind==K_CLOSURE: return ScfgFnSum{ret_b=~0 mut_p=~0}
+  if sm.tys[cei.ty].kind==K_CLOSURE:
+   gp=if sm.globals.len>0: ~0 else: 0
+   return ScfgFnSum{ret_b=~0 mut_p=~0 glob_p=gp glob_mut=gp}
  ScfgFnSum{}
 
 struct _SumWalk:
@@ -174,21 +183,37 @@ _is_param_ident(w *_SumWalk, eid uint) bool:
  if ex.kind==EK_ADDROF: return _is_param_ident(w, ex.a)
  false
 
+_global_root_bit(sm *Sema, eid uint) uint:
+ cur=eid; d=0
+ while cur!=NO && cur<sm.ctx.exprs.len && d<12:
+  d++; ex=sm.ctx.exprs[cur]; k=ex.kind
+  if k in EK_FIELD,EK_DEREF,EK_ADDROF,EK_INDEX,EK_SLICE,EK_TRY { cur=ex.a; continue }
+  if k==EK_CAST { cur=ex.b; continue }
+  if k==EK_IDENT && cur<sm.einfo.len && sm.einfo[cur].rk==RK_GLOBAL:
+   gid=sm.einfo[cur].r1
+   return if gid<63: 1<<gid else: 1<<63
+  return 0
+ 0
+
 _call_masks(w *_SumWalk, eid uint, out_a *uint) uint uses alloc:
  ex=w.sm.ctx.exprs[eid]; ce=w.sm.ctx.exprs[ex.a]
  cs=call_summary(w.sm, w.sum, eid)
  nm=if ce.kind in EK_FIELD,EK_IDENT: ce.s else: ""
- r_b=0; r_a=0
+ w.cur.glob_mut|=cs.glob_mut
+ r_b=0; r_a=0; recv_glob=0
  if ce.kind==EK_FIELD && ce.a<w.sm.einfo.len:
   rk=w.sm.einfo[ce.a].rk
   if !(rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR):
-   r_b=_expr_masks(w, ce.a, &r_a)
+   r_b=_expr_masks(w, ce.a, &r_a); recv_glob=_global_root_bit(w.sm, ce.a)
+ elif w.sm.einfo[ex.a].rk==RK_METHOD && w.sm.einfo[ex.a].r2==1:
+  r_b=1
  if nm=="close" || nm=="drop_val":
   tm=0
+  if ce.kind==EK_FIELD: w.cur.mut_p|=r_b|r_a
   if ce.kind==EK_FIELD && _is_param_ident(w, ce.a): tm=r_b|r_a
   elif ce.kind==EK_IDENT && ex.ival>0 && _is_param_ident(w, w.sm.ctx.cargs[ex.d].val):
    ta=0; tb=_expr_masks(w, w.sm.ctx.cargs[ex.d].val, &ta); tm=tb|ta
-  w.cur.close_p|=tm; w.cur.mut_p|=tm
+  w.cur.close_p|=tm; w.cur.mut_p|=tm; w.cur.glob_mut|=recv_glob
   return 0
  cei0=w.sm.einfo[ex.a]
  if cei0.rk==RK_BUILTIN && cei0.r1==BI_MEMCPY && ex.ival>=2:
@@ -204,24 +229,26 @@ _call_masks(w *_SumWalk, eid uint, out_a *uint) uint uses alloc:
  rb=0; ra=0
  if (cs.ret_b & 1)!=0 { rb|=r_b; ra|=r_a }
  if (cs.ret_a & 1)!=0: ra|=r_b|r_a
- if (cs.mut_p & 1)!=0: w.cur.mut_p|=r_b|r_a
- if (cs.scalar_mut & 1)!=0: w.cur.scalar_mut|=r_b|r_a
+ if (cs.mut_p & 1)!=0 { w.cur.mut_p|=r_b|r_a; w.cur.glob_mut|=recv_glob }
+ if (cs.scalar_mut & 1)!=0 { w.cur.scalar_mut|=r_b|r_a; w.cur.glob_mut|=recv_glob }
  if (cs.close_p & 1)!=0:
   if ce.kind==EK_FIELD && _is_param_ident(w, ce.a): w.cur.close_p|=r_b|r_a
-  w.cur.mut_p|=r_b|r_a
+  w.cur.mut_p|=r_b|r_a; w.cur.glob_mut|=recv_glob
  if (cs.glob_p & 1)!=0: w.cur.glob_p|=r_b|r_a
  for i..ex.ival:
   av=w.sm.ctx.cargs[ex.d+i].val
   aa=0; ab=_expr_masks(w, av, &aa); au=ab|aa
   pi=safety_util.arg_to_param(w.sm, eid, i); bit=_slot_bit(pi+1)
-  if (cs.ret_b & bit)!=0 { rb|=ab; ra|=aa }
+  if (cs.ret_b & bit)!=0 || (cs.ret_all && pi+1>=64) { rb|=ab; ra|=aa }
   if (cs.ret_a & bit)!=0: ra|=au
-  if (cs.mut_p & bit)!=0: w.cur.mut_p|=au
-  if (cs.scalar_mut & bit)!=0: w.cur.scalar_mut|=au
+  if (cs.mut_p & bit)!=0 { w.cur.mut_p|=au; w.cur.glob_mut|=_global_root_bit(w.sm, av) }
+  if (cs.scalar_mut & bit)!=0 { w.cur.scalar_mut|=au; w.cur.glob_mut|=_global_root_bit(w.sm, av) }
   if (cs.close_p & bit)!=0:
    if _is_param_ident(w, av): w.cur.close_p|=au
-   w.cur.mut_p|=au
-  if (cs.glob_p & bit)!=0: w.cur.glob_p|=au
+   w.cur.mut_p|=au; w.cur.glob_mut|=_global_root_bit(w.sm, av)
+  if (cs.glob_p & bit)!=0 || (cs.glob_all && pi+1>=64):
+   w.cur.glob_p|=au
+   if w.sm.fns[w.fid].par_n>=63 && (au & (1<<63))!=0: w.cur.glob_all=true
   // Propagate callee `stores` edges transitively into `w.sum.stores` in O(callee stores)!
   cei=w.sm.einfo[ex.a]
   if (cei.rk==RK_FN || cei.rk==RK_METHOD) && cei.r1<w.sum.store_n.len && w.sum.store_n[cei.r1]>0:
@@ -241,19 +268,25 @@ _call_masks(w *_SumWalk, eid uint, out_a *uint) uint uses alloc:
        if (au & (1<<s))!=0 && _add_store(w.sum, w.fid, d, s): w.changed=true
  *out_a=ra; rb
 
+/// Record a `dst_slot <- src_slot` store edge when `lhs` mutates a struct field or dereferenced pointer (`*p = s`, `*(o.p) = x`, `self.v = s`).
 _record_assign_store(w *_SumWalk, lhs, rhs uint) uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[lhs]; ei=sm.einfo[lhs]
  ra=0; rb=_expr_masks(w, rhs, &ra); ru=rb|ra
+ gbit=_global_root_bit(sm, lhs)
+ if gbit!=0: w.cur.glob_mut|=gbit
  if ei.rk==RK_LOCAL:
   if ei.r1<w.loc_b.len { w.loc_b[ei.r1]|=rb; w.loc_a[ei.r1]|=ra }
   return
  if ei.rk==RK_GLOBAL:
-  if _is_view_ty(sm, sm.einfo[rhs].ty): w.cur.glob_p|=ru
+  if _is_view_ty(sm, sm.einfo[rhs].ty):
+   w.cur.glob_p|=ru
+   if w.sm.fns[w.fid].par_n>=63 && (ru & (1<<63))!=0: w.cur.glob_all=true
   return
  la=0; lb=_expr_masks(w, lhs, &la); lu=lb|la
- is_sc=ex.kind==EK_FIELD && _is_scalar_ty(sm, ei.ty)
+ is_sc=(ex.kind==EK_FIELD || (ex.kind==EK_IDENT && ei.rk==RK_SELF_FIELD)) && _is_scalar_ty(sm, ei.ty)
  if is_sc: w.cur.scalar_mut|=lu else: w.cur.mut_p|=lu
- if ru!=0 && lu!=0 && _is_view_ty(sm, sm.einfo[rhs].ty):
+ is_store_ty=_is_view_ty(sm, sm.einfo[rhs].ty) || (sm.einfo[rhs].ty<sm.tys.len && sm.tys[sm.einfo[rhs].ty].kind==K_PTR)
+ if ru!=0 && lu!=0 && is_store_ty:
   for d..64:
    if (lu & (1<<d))==0: continue
    for s..64:
@@ -272,12 +305,14 @@ _stmts_scan(w *_SumWalk, s, n uint, tail bool, out_a *uint) uint uses alloc:
     if lid<w.loc_b.len { w.loc_b[lid]|=eb; w.loc_a[lid]|=ea }
   elif k==SK_ASSIGN: _record_assign_store(w, st.a, st.c)
   elif k==SK_INCDEC:
-   la0=0; lb0=_expr_masks(w, st.a, &la0); ex0=w.sm.ctx.exprs[st.a]
-   if ex0.kind==EK_FIELD && _is_scalar_ty(w.sm, w.sm.einfo[st.a].ty): w.cur.scalar_mut|=lb0|la0
+   la0=0; lb0=_expr_masks(w, st.a, &la0); ex0=w.sm.ctx.exprs[st.a]; ei0=w.sm.einfo[st.a]
+   w.cur.glob_mut|=_global_root_bit(w.sm, st.a)
+   if (ex0.kind==EK_FIELD || (ex0.kind==EK_IDENT && ei0.rk==RK_SELF_FIELD)) && _is_scalar_ty(w.sm, ei0.ty): w.cur.scalar_mut|=lb0|la0
    else: w.cur.mut_p|=lb0|la0
   elif k==SK_RETURN:
    if st.a!=NO:
     ea=0; eb=_expr_masks(w, st.a, &ea)
+    if w.sm.fns[w.fid].par_n>=63 && (eb & (1<<63))!=0: w.cur.ret_all=true
     if w.cur.is_arena && (eb & 1)!=0 { w.cur.ret_b|=eb & (~1); w.cur.ret_a|=ea|1 }
     else { w.cur.ret_b|=eb; w.cur.ret_a|=ea }
   elif k==SK_DEFER: _=0
@@ -344,7 +379,7 @@ _update_fnptr_sums(sm *Sema, sum *ScfgSum, fnvals const *Vec<uint>) bool uses al
 /// Build closed-world monotone interprocedural summaries for all functions and interfaces.
 build_summaries(sm *Sema) ScfgSum uses alloc mem:
  nf=sm.fns.len; nim=sm.imethods.len
- sum=ScfgSum{fns=vec.with_cap<ScfgFnSum>(nf) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>()}
+ sum=ScfgSum{fns=vec.with_cap<ScfgFnSum>(nf) iface_sums=vec.with_cap<ScfgFnSum>(nim) iface_has=vec.zeros<byte>(nim) iface_stores=vec.new<ScfgStoreEdge>() stores=vec.new<ScfgStoreEdge>() store_s=vec.zeros<uint>(nf) store_n=vec.zeros<uint>(nf) fnptr_tys=vec.new<uint>() fnptr_sums=vec.new<ScfgFnSum>()}
  for fid..nf:
   f=sm.fns[fid]
   is_ar=f.has_arena_trust || (f.recv!=NO && f.recv<sm.structs.len && ((sm.structs[f.recv].name=="Pool" && sm.structs[f.recv].module<sm.ctx.mods.len && sm.ctx.mods[sm.structs[f.recv].module].name=="pool") || (sm.structs[f.recv].name=="Arena" && safety_util.std_short_name(sm.ctx, sm.structs[f.recv].module)=="mem")))
@@ -379,9 +414,10 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    if f.body_n==0: continue
    nloc=if f.nlocals>f.par_n: f.nlocals else: f.par_n
    w=_SumWalk{=sm sum=&sum =fid loc_b=vec.zeros<uint>(nloc) loc_a=vec.zeros<uint>(nloc) cur=sum.fns[fid]}
-   for pi..f.par_n { if pi<w.loc_b.len: w.loc_b[pi]=_slot_bit(pi+1) }
+   for pi..f.par_n { if pi<w.loc_b.len: w.loc_b[pi]=if pi+1<64: 1<<(pi+1) else: 1<<63 }
    ta=0; tb=_stmts_scan(&w, f.body_s, f.body_n, f.ret!=T_VOID, &ta)
    if f.ret!=T_VOID && _is_view_ty(sm, f.ret):
+    if f.par_n>=63 && (tb & (1<<63))!=0: w.cur.ret_all=true
     if w.cur.is_arena && (tb & 1)!=0 { w.cur.ret_b|=tb & (~1); w.cur.ret_a|=ta|1 }
     else { w.cur.ret_b|=tb; w.cur.ret_a|=ta }
    if f.recv!=NO && f.name=="close" && f.par_n==0 { w.cur.close_p|=1; w.cur.mut_p|=1 }
@@ -392,4 +428,15 @@ build_summaries(sm *Sema) ScfgSum uses alloc mem:
    if _merge_fn_sum(&sum.iface_sums[if_idx[k]], sum.fns[if_fid[k]]): chg=true
   if _update_fnptr_sums(sm, &sum, &fnvals): chg=true
   if !chg: break
+ // Collect interface method store edges (`fid = imethod_idx`) once summaries have converged.
+ for k..if_idx.len:
+  idx=if_idx[k]; fid=if_fid[k]
+  if fid<sum.store_n.len && sum.store_n[fid]>0:
+   ss=sum.store_s[fid]; sn=sum.store_n[fid]
+   for si in ss..ss+sn:
+    se=sum.stores[si]; dup=false
+    for j..sum.iface_stores.len:
+     ie=sum.iface_stores[j]
+     if ie.fid==idx && ie.dst_slot==se.dst_slot && ie.src_slot==se.src_slot { dup=true; break }
+    if !dup: sum.iface_stores.push(ScfgStoreEdge{fid=idx dst_slot=se.dst_slot src_slot=se.src_slot})
  sum

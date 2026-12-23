@@ -231,8 +231,9 @@ _wrap_pop(g *AGen, ws *_WrapSave):
  for k..ws.sp_keep { g.sp_ptr[k] = ws.spp[k]; g.sp_len[k] = ws.spl[k] }
  g.sroa.len = ws.sv_sroa
 
-_ropt_some_ok(sm *Sema, fid, eid uint, nodes *uint) bool uses mem:
+_ropt_some_ok(sm *Sema, fid, eid uint, nodes *uint, allow_method bool) bool uses mem:
  if a64_leaf.expr_ok(sm, eid, 0, 36, nodes, false) && a64_opt.is_call_free(sm, fid, eid): return true
+ if !allow_method: return false
  ex = sm.ctx.exprs[eid]
  if ex.kind == EK_CALL && ex.ival == 0 && !sm.einfo[eid].fallible && sm.einfo[ex.a].rk == RK_METHOD:
   ci = sm.einfo[ex.a]
@@ -245,19 +246,19 @@ _ropt_some_ok(sm *Sema, fid, eid uint, nodes *uint) bool uses mem:
    return be.kind == EK_IDENT && sm.einfo[base].rk == RK_LOCAL
  false
 
-/// Inlines a 2-statement 1-call `?T` wrapper (e.g. `Map.get_ref`/`get_mut`) in non-leaf callers.
+/// Inline a conditional optional result, optionally preceded by a scalar local.
 try_inline_ropt_1call(g *AGen, eid uint, br_none bool) bool uses alloc mem:
  if g.esp != 0 || (g.leaf_mask & 64) != 0 || g.frameless || g.compact_sp: return false
  sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ci = sm.einfo[ex.a]; is_m = ci.rk == RK_METHOD; fid = ci.r1
  if fid == g.cur_fn: return false
  f = sm.fns[fid]
- if f.par_n > 4 || f.nlocals != f.par_n + 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || (is_m && f.recv == NO) || drop_plan.fn_has_drops(sm, fid): return false
+ if f.par_n > 4 || f.nlocals > f.par_n + 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.ret_lid != NO || (is_m && f.recv == NO) || drop_plan.fn_has_drops(sm, fid): return false
  if !a64_leaf.params_ok(sm, f.par_s, f.par_n): return false
- bs, bn = a64_leaf.unwrap_body(sm, f.body_s, f.body_n); if bn != 2: return false
+ bs, bn = a64_leaf.unwrap_body(sm, f.body_s, f.body_n); if bn < 1 || bn > 2 || f.nlocals != f.par_n + bn - 1: return false
  sid0 = sm.ctx.ids[bs]; s0 = sm.ctx.stmts[sid0]; si0 = sm.sinfo[sid0]
- if s0.kind != SK_ASSIGN || !si0.is_new || s0.b != AO_SET || si0.var_id != f.par_n || !is_scalar(sm, si0.var_ty): return false
- nodes = 0; if !_ok_1call_expr(sm, g.cur_fn, fid, s0.c, &nodes): return false
- sid1 = sm.ctx.ids[bs + 1]; iid = a64_leaf.tail_if(sm, sid1)
+ if bn == 2 && (s0.kind != SK_ASSIGN || !si0.is_new || s0.b != AO_SET || si0.var_id != f.par_n || !is_scalar(sm, si0.var_ty)): return false
+ nodes = 0; if bn == 2 && !_ok_1call_expr(sm, g.cur_fn, fid, s0.c, &nodes): return false
+ tail = bs + bn - 1; sid1 = sm.ctx.ids[tail]; iid = a64_leaf.tail_if(sm, sid1)
  if iid == NO { be1 = a64_leaf.body_expr(sm, sid1); if be1 != NO && sm.ctx.exprs[be1].kind == EK_IF: iid = sm.ctx.exprs[be1].a }
  if iid == NO: return false
  d = sm.ctx.ifs[iid]; if d.has_bind || d.el_n != 0 || d.th_n != 1 || d.eb_n != 1: return false
@@ -267,15 +268,15 @@ try_inline_ropt_1call(g *AGen, eid uint, br_none bool) bool uses alloc mem:
  inn = sm.unwrap_opt(f.ret); t_none = sm.ctx.exprs[te].kind == EK_NONE; e_none = sm.ctx.exprs[ee].kind == EK_NONE
  if t_none == e_none: return false
  some_e = if t_none: ee else: te
- if sm.einfo[some_e].ty != inn || !_ropt_some_ok(sm, fid, some_e, &nodes): return false
+ if sm.einfo[some_e].ty != inn || !_ropt_some_ok(sm, fid, some_e, &nodes, bn == 2): return false
  for pi..f.par_n { if a64_chk.is_written(sm, bs, bn, pi): return false }
- only0_m = 0; for pi..f.par_n { if !_uses_lid_blk16(sm, bs + 1, 1, pi): only0_m |= 1 << pi }
+ only0_m = 0; for pi..f.par_n { if bn == 1 || !_uses_lid_blk16(sm, tail, 1, pi): only0_m |= 1 << pi }
  all_cf = true; for aj..ex.ival { if !a64_opt.is_call_free(sm, g.cur_fn, sm.ctx.cargs[ex.d + aj].val) { all_cf = false; break } }
  sv_tcur = g.tcur; sv_esp = g.esp; new_self = 0; new_sreg = 0
  if is_m: _bind_wrap_self(g, ex, ci, all_cf, &new_self, &new_sreg)
  b_reg uint[4]; b_off uint[4]; b_ptr uint[4]; _bind_wrap_args(g, f, ex, ei, only0_m, &b_reg, &b_off, &b_ptr)
  ws = _wrap_push(g, fid, f.nlocals, f.par_n, new_self, new_sreg, sv_esp, sv_tcur, &b_off, &b_reg, &b_ptr)
- a64_inl.emit_inl_loc(g, si0.var_id, s0.c, si0.var_ty, true)
+ if bn == 2: a64_inl.emit_inl_loc(g, si0.var_id, s0.c, si0.var_ty, true)
  b_none = g.brs.len; a64_opt2.emit_br_list(g, d.cond, t_none)
  a64_expr.emit_coerce(g, some_e, inn, 0)
  if !br_none { g.a.movz(1, 1, 0); if g.brs.len > b_none { j_dn = g.a.reserve(); a64_opt.patch_br_list_here(g, b_none); g.a.movz(0, 0, 0); g.a.movz(1, 0, 0); g.a.patch_b_here(j_dn) } }

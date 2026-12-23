@@ -359,6 +359,19 @@ main() uses alloc io:
         profiles=ALL_RT_INTERP_PROFILES,
         selfhost_strict=True,
     ),
+    *(
+        Case("copy_within_" + name, "spatial", "run", "trap:0x05",
+             f"""import std/mem
+main():
+ a byte[8]
+ mem.copy_within(a[..], {args})
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True)
+        for name, args in (
+            ("empty_src_oob", "0, 9, 0"),
+            ("empty_dst_oob", "9, 0, 0"),
+            ("equal_wrap", "1, 1, 0xffff_ffff_ffff_ffff"),
+        )
+    ),
     Case(
         "w78_a64_fast_slice_u8_wrap_trap", "spatial", "run", "trap:0x05",
         """main() uses io:

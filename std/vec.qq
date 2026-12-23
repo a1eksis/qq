@@ -288,7 +288,56 @@ _cmp_key<K>(a,b K) int:
 /// String keys are compared before moving elements, including keys borrowed from inline fields.
 Vec<T>.sort_by_key<K>(key Fn(const *T) K):
  if len<=1||T.size==0: return
- if K.kind=="str" { sort_by(|a,b| _cmp_key<K>(key(a),key(b))); return }
+ if K.kind=="str":
+  trust:
+   p=ptr as const *T
+   if len>16:
+    slo uint[64]; shi uint[64]; sdep byte[64]
+    ol byte[32]; or_ byte[32]
+    sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
+    while true:
+     n=hi-lo
+     if n<=16||dep==0:
+      if n>16: _heap_sort(lo,hi,|a,b| sort.cmp_str(key(a),key(b)))
+      if sp==0: break
+      sp--; lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp]; continue
+     dep--
+     mid=lo+(n>>1); last=hi-1
+     if sort.cmp_str(key(p+mid*T.size),key(p+lo*T.size))<0: _swap(lo,mid)
+     if sort.cmp_str(key(p+last*T.size),key(p+lo*T.size))<0: _swap(lo,last)
+     if sort.cmp_str(key(p+last*T.size),key(p+mid*T.size))<0: _swap(mid,last)
+     _swap(lo,mid)
+     pk=key(p+lo*T.size); l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
+     while r-l>=64:
+      if nl==0 { sl=0; for k..32 { ol.ptr[nl]=k as byte; nl+=(sort.cmp_str(key(p+(l+k)*T.size),pk)>=0) as uint } }
+      if nr==0 { sr=0; for k..32 { or_.ptr[nr]=k as byte; nr+=(sort.cmp_str(key(p+(r-1-k)*T.size),pk)<=0) as uint } }
+      m=if nl<nr: nl else: nr
+      if m>0:
+       pa=ptr+(l+(ol.ptr[sl] as uint))*T.size; pb=ptr+(r-1-(or_.ptr[sr] as uint))*T.size
+       t=load(pa); *pa=load(pb)
+       for k in 1..m:
+        pa=ptr+(l+(ol.ptr[sl+k] as uint))*T.size; *pb=load(pa)
+        pb=ptr+(r-1-(or_.ptr[sr+k] as uint))*T.size; *pa=load(pb)
+       *pb=t
+      nl-=m; nr-=m; sl+=m; sr+=m
+      if nl==0: l+=32
+      if nr==0: r-=32
+     i=l; j=r
+     while i<j:
+      while i<j&&sort.cmp_str(key(p+i*T.size),pk)<0: i++
+      while j>i&&sort.cmp_str(key(p+(j-1)*T.size),pk)>0: j--
+      if i>=j: break
+      j--; _swap(i,j); i++
+     k=i-1; _swap(lo,k)
+     if k-lo<hi-k-1 { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep; sp++; hi=k }
+     else { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep; sp++; lo=k+1 }
+   for i in 1..len:
+    if sort.cmp_str(key(p+(i-1)*T.size),key(p+i*T.size))<=0: continue
+    v=load(ptr+i*T.size); vk=key(&v as const *T); j=i-1
+    *(ptr+i*T.size)=load(ptr+j*T.size)
+    while j>0&&sort.cmp_str(key(p+(j-1)*T.size),vk)>0 { *(ptr+j*T.size)=load(ptr+(j-1)*T.size); j-- }
+    *(ptr+j*T.size)=v
+  return
  if !(K.is_int||K.is_float||K.kind=="bool") { assert(false); return }
  trust:
   p=ptr as const *T

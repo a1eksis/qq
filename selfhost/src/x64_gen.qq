@@ -240,8 +240,24 @@ trap_if(g *XGen, cc, code uint) uses alloc:
  p = g.a.jcc_trap(cc); g.a.add_fix(FX_TRAP, p, code)
 
 // All aggregate destinations are already in R10. Never shuffle arguments through pinned locals.
-emit_copy(g *XGen, src, n uint) uses alloc:
+emit_copy(g *XGen, src, n uint, keep_args bool = false) uses alloc:
  if n == 0: return
+ if !keep_args && (src == R11 || src == RAX):
+  if n == 16:
+   g.a.load(RCX, src, 0, 8); g.a.load(RDX, src, 8, 8)
+   g.a.store(R10, 0, RCX, 8); g.a.store(R10, 8, RDX, 8); return
+  if n == 24:
+   if src == R11:
+    g.a.load(RAX, src, 0, 8); g.a.load(RDX, src, 16, 8); g.a.load(RCX, src, 8, 8)
+    g.a.store(R10, 0, RAX, 8); g.a.store(R10, 8, RCX, 8); g.a.store(R10, 16, RDX, 8); return
+   g.a.load(RCX, src, 0, 8); g.a.load(RDX, src, 8, 8); g.a.load(R11, src, 16, 8)
+   g.a.store(R10, 0, RCX, 8); g.a.store(R10, 8, RDX, 8); g.a.store(R10, 16, R11, 8); return
+  if n == 40 || n == 48:
+   for i..4: x64_fp.ld_s_mem(&g.a, true, i, src, (i * 8) as int)
+   g.a.load(RCX, src, 32, 8); if n == 48: g.a.load(RDX, src, 40, 8)
+   for i..4: x64_fp.st_s_mem(&g.a, true, R10, (i * 8) as int, i)
+   g.a.store(R10, 32, RCX, 8); if n == 48: g.a.store(R10, 40, RDX, 8)
+   return
  if n >= 16 && (n <= 32 || (n <= 64 && (g.loops.len > 0 || g.is_lf))) && src != RBP { x64_vec.emit_copy_sse2(&g.a, src, n); return }
  if n <= 32:
   s = src

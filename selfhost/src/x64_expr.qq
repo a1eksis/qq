@@ -115,9 +115,9 @@ emit_coerce(g *XGen, eid, to, dst uint) uses alloc mem:
   inn = b.a; isz = g.sm.ty_size(inn)
   emit_coerce(g, eid, inn, if is_scalar(g.sm, inn): 0 else: d)
   if is_scalar(g.sm, inn): st_fp_scalar(g, RAX, d, inn)
-  g.a.mov_ri64(RCX, 1)
-  if isz <= 0x7fffffff { fp_addr(g, RAX, d); g.a.store(RAX, isz as int, RCX, 1) }
-  else { fp_addr(g, R10, d); add_const(g, R11, R10, isz); g.a.store(R11, 0, RCX, 1); g.a.mov_rr(RAX, R10) }
+  g.a.mov_ri64(RCX, 1); tnb = if (isz & 7) == 0: 8 else: 1
+  if isz <= 0x7fffffff { fp_addr(g, RAX, d); g.a.store(RAX, isz as int, RCX, tnb) }
+  else { fp_addr(g, R10, d); add_const(g, R11, R10, isz); g.a.store(R11, 0, RCX, tnb); g.a.mov_rr(RAX, R10) }
   return
  if g.sm.vec_buf_elem(fr) != NO && (b.kind == tys.K_SLICE || b.kind == tys.K_STR || b.kind == tys.K_BYTES):
   d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
@@ -310,7 +310,10 @@ _emit_struct(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
  for i..ex.c:
   fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
   sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; ve = g.sm.ctx.lfields[ex.b + i].val
-  if is_scalar(g.sm, sf.ty) { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) } else: emit_coerce(g, ve, sf.ty, d - sf.off)
+  if is_scalar(g.sm, sf.ty):
+   vc = x64_opt.const_u64(g.sm, ve)
+   if !(vc.ok && vc.v == 0 && !g.sm.is_float(sf.ty) && x64_opt.is_trap_free(g.sm, ve)) { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
+  else: emit_coerce(g, ve, sf.ty, d - sf.off)
   reset_tmp(g, mf)
  g.clean.len = cb; if dst != 0 && d != dst { emit_copy_fp(g, dst, d, si.size); d = dst }; fp_addr(g, RAX, d)
 

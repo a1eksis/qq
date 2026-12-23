@@ -34,6 +34,17 @@ splat_u8_reg(a *Asm, xd, src, tmp uint) uses alloc:
 
 // --- 2. Inline overlap-safe 16..64B SSE2 copy & zero (uses xmm0..xmm3 only, never touches RBP) ---
 emit_copy_sse2(a *Asm, src, n uint) uses alloc:
+ if n == 16 || n == 24 || n == 32:
+  k = n >> 3
+  for i..k: ld_s_mem(a, true, i, src, (i * 8) as int)
+  for i..k: st_s_mem(a, true, R10, (i * 8) as int, i)
+  return
+ if n == 40:
+  ld_ups(a, 0, src, 0); ld_ups(a, 1, src, 16); ld_s_mem(a, true, 2, src, 32)
+  st_ups(a, R10, 0, 0); st_ups(a, R10, 16, 1); st_s_mem(a, true, R10, 32, 2); return
+ if n == 56:
+  ld_ups(a, 0, src, 0); ld_ups(a, 1, src, 16); ld_ups(a, 2, src, 32); ld_s_mem(a, true, 3, src, 48)
+  st_ups(a, R10, 0, 0); st_ups(a, R10, 16, 1); st_ups(a, R10, 32, 2); st_s_mem(a, true, R10, 48, 3); return
  ld_ups(a, 0, src, 0)
  if n > 16:
   if n > 32: ld_ups(a, 1, src, 16)
@@ -47,7 +58,13 @@ emit_copy_sse2(a *Asm, src, n uint) uses alloc:
  st_ups(a, R10, 0, 0)
 
 emit_zero_sse2(a *Asm, n uint) uses alloc:
- a.xorp(false, 0, 0); st_ups(a, R10, 0, 0)
+ a.xorp(false, 0, 0)
+ if (n & 7) == 0 && n <= 48:
+  for i..(n >> 3): st_s_mem(a, true, R10, (i * 8) as int, 0)
+  return
+ if n == 56:
+  st_ups(a, R10, 0, 0); st_ups(a, R10, 16, 0); st_ups(a, R10, 32, 0); st_s_mem(a, true, R10, 48, 0); return
+ st_ups(a, R10, 0, 0)
  if n > 16:
   if n > 32: st_ups(a, R10, 16, 0)
   if n > 48: st_ups(a, R10, 32, 0)

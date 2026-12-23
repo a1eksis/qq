@@ -139,19 +139,35 @@ sort_by<T>(s []T,cmp fn(T,T) int):
   if i==n { for j..(n>>1) { k=n-1-j; t=s[j]; s[j]=s[k]; s[k]=t }; return }
  ol byte[32]; or_ byte[32]
  _sort_by(s,(64-clz(n))<<1,cmp,ol[..],or_[..])
+_u32_le(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)
+_u64_le(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<<8)|((p[o+2] as uint)<<16)|((p[o+3] as uint)<<24)|((p[o+4] as uint)<<32)|((p[o+5] as uint)<<40)|((p[o+6] as uint)<<48)|((p[o+7] as uint)<<56)
 /// Compares bytes lexicographically, returning -1, 0 or 1.
 cmp_str(a,b str) int:
- n=if a.len<b.len: a.len else: b.len; i=0
- if n>0&&a[0]!=b[0]: return if a[0]<b[0]: -1 else: 1
- while i<=n&&n-i>=8:
-  va=(a[i] as uint)|((a[i+1] as uint)<<8)|((a[i+2] as uint)<<16)|((a[i+3] as uint)<<24)|((a[i+4] as uint)<<32)|((a[i+5] as uint)<<40)|((a[i+6] as uint)<<48)|((a[i+7] as uint)<<56)
-  vb=(b[i] as uint)|((b[i+1] as uint)<<8)|((b[i+2] as uint)<<16)|((b[i+3] as uint)<<24)|((b[i+4] as uint)<<32)|((b[i+5] as uint)<<40)|((b[i+6] as uint)<<48)|((b[i+7] as uint)<<56)
-  if va!=vb: return if bswap64(va)<bswap64(vb): -1 else: 1
-  i+=8
- while i<n { if a[i]!=b[i]: return if a[i]<b[i]: -1 else: 1; i++ }
- if a.len<b.len: -1 elif a.len>b.len: 1 else: 0
+ al=a.len; bl=b.len; n=if al<bl: al else: bl
+ trust:
+  ap=a.ptr; bp=b.ptr
+  if ap!=bp:
+   if n>=8:
+    i=0; lim=n-8
+    while i<lim:
+     va=_u64_le(ap,i); vb=_u64_le(bp,i)
+     if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
+     i+=8
+    va=_u64_le(ap,lim); vb=_u64_le(bp,lim)
+    if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
+   elif n>=4:
+    va=_u32_le(ap,0); vb=_u32_le(bp,0)
+    if va!=vb { sa=bswap32(va as word); sb=bswap32(vb as word); return if sa<sb: -1 else: 1 }
+    if n>4:
+     va=_u32_le(ap,n-4); vb=_u32_le(bp,n-4)
+     if va!=vb { sa=bswap32(va as word); sb=bswap32(vb as word); return if sa<sb: -1 else: 1 }
+   elif n>0:
+    ca=ap[0]; cb=bp[0]; if ca!=cb: return if ca<cb: -1 else: 1
+    if n>=2 { ca=ap[1]; cb=bp[1]; if ca!=cb: return if ca<cb: -1 else: 1 }
+    if n==3 { ca=ap[2]; cb=bp[2]; if ca!=cb: return if ca<cb: -1 else: 1 }
+ if al<bl: -1 elif al>bl: 1 else: 0
 
-/// In-place worst-case O(n log n) lexicographic string sort (8-byte SWAR compare, 0 trust/mem).
+/// In-place worst-case O(n log n) lexicographic string sort (8-byte SWAR compare).
 sort_str(s []str): sort_by(s,cmp_str)
 
 _cmp_desc(a,b int) int: if a>b: -1 elif a<b: 1 else: 0

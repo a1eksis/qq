@@ -214,12 +214,12 @@ state_bind_expr(sc *SCtx, st *State, vid uint, is_esc, is_pa bool, val uint, vie
    return
   e = own_new(); state_bind_ref(st, vid, is_esc, is_pa, &e); return
  // Owner collection may recurse, but never starts a second binding.
- o = sc.tmp_own
- o.b.clear(); o.a.clear()
+ o = sc.tmp_own; o.b.clear(); o.a.clear()
  safety_borrow.collect_owners(sc, val, st, o)
  if view: safety_borrow.collect_place_owners(sc,val,st,&o.b)
  state_bind_ref(st, vid, is_esc, is_pa, o)
- if o.b.len>0 && vty!=NO && ((sm.tys[vty].kind in K_PTR,K_SLICE,K_IFACE) || safety_pointee.is_wrapper_target(sm,vty)): safety_pointee.mark_inherited(sc,st,val,o.b.len)
+ if o.b.len>0 && vty!=NO && ((sm.tys[vty].kind in K_PTR,K_SLICE,K_IFACE,K_CLOSURE) || safety_pointee.is_wrapper_target(sm,vty)):
+  safety_pointee.mark_inherited(sc,st,val,o.b.len)
  if o.a.len==0:
   if o.b.len>0: safety_field.bind_storage(sc,st,vid,val)
   for i..o.b.len:
@@ -397,7 +397,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
     r1=ei.r1; ty=ei.ty; keep=if derefed: safety_field.storage_info(st,r1) else: Storage{}
     expand=derefed || via_idx || sm.is_ptr(ty) || (r1<st.flags.len && (st.flags[r1]&FL_EDGED)!=0 && safety_arena.has_ext_mut_ptr0(sm,ty))
     keep_guard=if sc.dl.guard_ptrs.len>0: safety_pointee.write_guard(sc,st,target,cur,r1,key) else: NO
-    if derefed && expand && st.borrows.len>0 && safety_split.row_storage(sc,ty): view_slot=true
+    if (derefed && expand && st.borrows.len>0 && safety_split.row_storage(sc,ty)) || (ty!=NO && sm.tys[ty].kind==K_CLOSURE): view_slot=true
     invalidate_vid_deep(sc,st,r1,expand,key,fi,ln,col,via,projection,index,keep_guard,view_slot)
     if keep.isolated: st.independent.push(keep)
    elif ex.s!="_": safety_rows.invalidate(sc,st,NO,fi,ln,col)
@@ -422,6 +422,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
    return
 
 invalidate_target_arena(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc:
+ if lambda.invalidate_closure_arena(sc, target, fi, ln, col, st): return
  if st.intra_e.len > 0: safety_intra.invalidate_target(sc, target, true, st, fi, ln, col)
  if st.arena.len == 0: return
  safety_borrow.scratch_owners(sc, target, st); ow=sc.tmp_own

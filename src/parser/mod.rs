@@ -317,7 +317,7 @@ impl Parser<'_> {
                 }
                 self.eat(&TokKind::Dedent);
             } else if opts.require_indent {
-                self.diags.error("E016", self.cur().span, "expected indented block");
+                self.emit_missing_indent();
             }
             self.in_brace = prev_brace; self.no_inline_catch = prev_catch; self.set_in_inline_if(prev_iif); self.set_val_end(prev_ve);
             return items;

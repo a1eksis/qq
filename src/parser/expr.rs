@@ -386,8 +386,7 @@ impl Parser<'_> {
                 first
             }
             _ => {
-                self.diags.error("E010", start, format!("expected expression, found {:?}", self.cur().kind));
-                self.bump();
+                self.unexpected_expr(start);
                 self.arena.expr(Expr::Int(0), start)
             }
         }

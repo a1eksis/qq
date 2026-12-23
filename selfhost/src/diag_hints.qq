@@ -117,3 +117,141 @@ else_cond_msg(sm *Sema, eid uint) str:
  if eid < sm.einfo.len && sm.einfo[eid].fallible:
   return "cannot use 'else' on a fallible expression (use '!_: ...' or 'catch { _: ... }' for errors, 'else' is for '?T' optionals)"
  "binding with 'else' requires an optional"
+
+_tok_desc(k uint) str:
+ match k:
+  TK_EOF: "end of file"
+  TK_NL: "newline"
+  TK_INDENT: "unexpected indentation"
+  TK_DEDENT: "dedent"
+  TK_INT: "integer"
+  TK_FLOAT: "float"
+  TK_CHAR: "char"
+  TK_STR: "string"
+  TK_FSTR: "f-string"
+  TK_DOC: "doc comment"
+  TK_STRUCT: "'struct'"
+  TK_PACKED: "'packed'"
+  TK_ENUM: "'enum'"
+  TK_IFACE: "'iface'"
+  TK_TYPE: "'type'"
+  TK_CONST: "'const'"
+  TK_MUT: "'mut'"
+  TK_EXTERN: "'extern'"
+  TK_IMPORT: "'import'"
+  TK_FN: "'fn'"
+  TK_PUB: "'pub'"
+  TK_USES: "'uses'"
+  TK_IF: "'if'"
+  TK_ELIF: "'elif'"
+  TK_ELSE: "'else'"
+  TK_WHILE: "'while'"
+  TK_FOR: "'for'"
+  TK_IN: "'in'"
+  TK_MATCH: "'match'"
+  TK_RETURN: "'return'"
+  TK_FAIL: "'fail'"
+  TK_CATCH: "'catch'"
+  TK_BREAK: "'break'"
+  TK_CONTINUE: "'continue'"
+  TK_DEFER: "'defer'"
+  TK_TRUST: "'trust'"
+  TK_USE: "'use'"
+  TK_WITH: "'with'"
+  TK_AS: "'as'"
+  TK_TRUE: "'true'"
+  TK_FALSE: "'false'"
+  TK_NONE: "'none'"
+  TK_TEST: "'test'"
+  TK_EQEQ: "'=='"
+  TK_BANGEQ: "'!='"
+  TK_LTEQ: "'<='"
+  TK_GTEQ: "'>='"
+  TK_ANDAND: "'&&'"
+  TK_OROR: "'||'"
+  TK_SHL: "'<<'"
+  TK_SHR: "'>>'"
+  TK_DOTDOT: "'..'"
+  TK_DOTDOTEQ: "'..='"
+  TK_QDOT: "'?.'"
+  TK_QLBRACK: "'?['"
+  TK_QQEQ: "'??='"
+  TK_QQ: "'??'"
+  TK_PLUSPLUS: "'++'"
+  TK_MINUSMINUS: "'--'"
+  TK_PLUSEQ: "'+='"
+  TK_MINUSEQ: "'-='"
+  TK_STAREQ: "'*='"
+  TK_SLASHEQ: "'/='"
+  TK_PCTEQ: "'%='"
+  TK_ANDEQ: "'&='"
+  TK_OREQ: "'|='"
+  TK_CARETEQ: "'^='"
+  TK_SHLEQ: "'<<='"
+  TK_SHREQ: "'>>='"
+  TK_COLONEQ: "':='"
+  TK_MAXEQ: "'max='"
+  TK_MINEQ: "'min='"
+  TK_ARROW: "'->'"
+  TK_FATARROW: "'=>'"
+  TK_LPAREN: "'('"
+  TK_RPAREN: "')'"
+  TK_LBRACK: "'['"
+  TK_RBRACK: "']'"
+  TK_LBRACE: "'{'"
+  TK_RBRACE: "'}'"
+  TK_COLON: "':'"
+  TK_SEMI: "';'"
+  TK_COMMA: "','"
+  TK_DOT: "'.'"
+  TK_EQ: "'='"
+  TK_BANG: "'!'"
+  TK_QUESTION: "'?'"
+  TK_PLUS: "'+'"
+  TK_MINUS: "'-'"
+  TK_STAR: "'*'"
+  TK_SLASH: "'/'"
+  TK_PCT: "'%'"
+  TK_AMP: "'&'"
+  TK_PIPE: "'|'"
+  TK_CARET: "'^'"
+  TK_TILDE: "'~'"
+  TK_LT: "'<'"
+  TK_GT: "'>'"
+  TK_AT: "'@'"
+  _: "token"
+
+emit_missing_indent(p *Parser) uses alloc mem io:
+ msg = if p.brace_depth > 0:
+  "expected indented block (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"
+ else: "expected indented block"
+ p.perr(msg, "E016")
+
+unexpected_expr(p *Parser) uses alloc mem io:
+ in_br = p.brace_depth > 0
+ k = if p.pending_eq: TK_EQ else: p.cur().kind
+ skip_ind = false; skip_col = false; msg = ""
+ if k == TK_COLON && in_br:
+  msg = "expected expression, found ':' (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"
+ elif (k == TK_ELSE || k == TK_ELIF) && in_br:
+  msg = if k == TK_ELSE:
+   "expected expression, found 'else' (use 'if c { ... } else { ... }' inside '{ ... }' or move into a helper fn)"
+  else:
+   "expected expression, found 'elif' (use 'if c { ... } else { ... }' inside '{ ... }' or move into a helper fn)"
+  skip_col = true
+ elif k == TK_NL:
+  msg = "expected expression, found newline (wrap multi-line expressions in '( ... )')"
+  skip_ind = true
+ elif k == TK_INDENT:
+  msg = "expected expression, found unexpected indentation (wrap multi-line expressions in '( ... )')"
+  skip_ind = true
+ else:
+  use sb = str.buf_from("expected expression, found ")
+  if k == TK_IDENT { sb.push_byte('\''); sb.push(p.cur().text); sb.push_byte('\'') }
+  else: sb.push(_tok_desc(k))
+  msg = p.ctx.sp.dup(sb.as_str())
+ p.perr(msg, "E010")
+ was_ind = !p.pending_eq && k == TK_INDENT
+ _=p.bump()
+ if skip_col: _=p.eat(TK_COLON)
+ if was_ind || (skip_ind && p.eat(TK_INDENT)): p.recover_indent()

@@ -186,4 +186,121 @@ impl Parser<'_> {
             Fix { line: 0, at: csp.start as usize, old: ":".into(), new: ": {}".into() });
         true
     }
+
+    pub(super) fn tok_desc(&self) -> String {
+        if self.pending_eq() { return "'='".into(); }
+        match &self.cur().kind {
+            TokKind::Eof => "end of file".into(),
+            TokKind::Newline => "newline".into(),
+            TokKind::Indent => "unexpected indentation".into(),
+            TokKind::Dedent => "dedent".into(),
+            TokKind::Ident(s) => format!("'{s}'"),
+            TokKind::Int(_) => "integer".into(),
+            TokKind::Float(_) => "float".into(),
+            TokKind::Char(_) => "char".into(),
+            TokKind::Str(_) => "string".into(),
+            TokKind::FStr(_) => "f-string".into(),
+            TokKind::Doc(_) => "doc comment".into(),
+            TokKind::Struct => "'struct'".into(), TokKind::Packed => "'packed'".into(),
+            TokKind::Enum => "'enum'".into(), TokKind::Iface => "'iface'".into(),
+            TokKind::Type => "'type'".into(), TokKind::Const => "'const'".into(),
+            TokKind::Mut => "'mut'".into(), TokKind::Extern => "'extern'".into(),
+            TokKind::Import => "'import'".into(), TokKind::Fn => "'fn'".into(),
+            TokKind::Pub => "'pub'".into(), TokKind::Uses => "'uses'".into(),
+            TokKind::If => "'if'".into(), TokKind::Elif => "'elif'".into(),
+            TokKind::Else => "'else'".into(), TokKind::While => "'while'".into(),
+            TokKind::For => "'for'".into(), TokKind::In => "'in'".into(),
+            TokKind::Match => "'match'".into(), TokKind::Return => "'return'".into(),
+            TokKind::Fail => "'fail'".into(), TokKind::Catch => "'catch'".into(),
+            TokKind::Break => "'break'".into(), TokKind::Continue => "'continue'".into(),
+            TokKind::Defer => "'defer'".into(), TokKind::Trust => "'trust'".into(),
+            TokKind::Use => "'use'".into(), TokKind::With => "'with'".into(),
+            TokKind::As => "'as'".into(), TokKind::True => "'true'".into(),
+            TokKind::False => "'false'".into(), TokKind::None => "'none'".into(),
+            TokKind::Test => "'test'".into(),
+            TokKind::EqEq => "'=='".into(), TokKind::BangEq => "'!='".into(),
+            TokKind::LtEq => "'<='".into(), TokKind::GtEq => "'>='".into(),
+            TokKind::AndAnd => "'&&'".into(), TokKind::OrOr => "'||'".into(),
+            TokKind::Shl => "'<<'".into(), TokKind::Shr => "'>>'".into(),
+            TokKind::DotDot => "'..'".into(), TokKind::DotDotEq => "'..='".into(),
+            TokKind::QDot => "'?.'".into(), TokKind::QLBrack => "'?['".into(),
+            TokKind::QQEq => "'??='".into(), TokKind::QQ => "'??'".into(),
+            TokKind::PlusPlus => "'++'".into(), TokKind::MinusMinus => "'--'".into(),
+            TokKind::PlusEq => "'+='".into(), TokKind::MinusEq => "'-='".into(),
+            TokKind::StarEq => "'*='".into(), TokKind::SlashEq => "'/='".into(),
+            TokKind::PctEq => "'%='".into(), TokKind::AndEq => "'&='".into(),
+            TokKind::OrEq => "'|='".into(), TokKind::CaretEq => "'^='".into(),
+            TokKind::ShlEq => "'<<='".into(), TokKind::ShrEq => "'>>='".into(),
+            TokKind::ColonEq => "':='".into(), TokKind::MaxEq => "'max='".into(),
+            TokKind::MinEq => "'min='".into(), TokKind::Arrow => "'->'".into(),
+            TokKind::FatArrow => "'=>'".into(),
+            TokKind::LParen => "'('".into(), TokKind::RParen => "')'".into(),
+            TokKind::LBrack => "'['".into(), TokKind::RBrack => "']'".into(),
+            TokKind::LBrace => "'{'".into(), TokKind::RBrace => "'}'".into(),
+            TokKind::Colon => "':'".into(), TokKind::Semi => "';'".into(),
+            TokKind::Comma => "','".into(), TokKind::Dot => "'.'".into(),
+            TokKind::Eq => "'='".into(), TokKind::Bang => "'!'".into(),
+            TokKind::Question => "'?'".into(), TokKind::Plus => "'+'".into(),
+            TokKind::Minus => "'-'".into(), TokKind::Star => "'*'".into(),
+            TokKind::Slash => "'/'".into(), TokKind::Pct => "'%'".into(),
+            TokKind::Amp => "'&'".into(), TokKind::Pipe => "'|'".into(),
+            TokKind::Caret => "'^'".into(), TokKind::Tilde => "'~'".into(),
+            TokKind::Lt => "'<'".into(), TokKind::Gt => "'>'".into(),
+            TokKind::At => "'@'".into(),
+        }
+    }
+
+    fn recover_indent(&mut self) {
+        let mut levels = 1u32;
+        while levels > 0 && !self.at(&TokKind::Eof) {
+            match self.bump().kind {
+                TokKind::Indent => levels += 1,
+                TokKind::Dedent => levels -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn emit_missing_indent(&mut self) {
+        let msg = if self.brace_depth > 0 {
+            "expected indented block (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)"
+        } else {
+            "expected indented block"
+        };
+        self.diags.error("E016", self.cur().span, msg);
+    }
+
+    pub(super) fn unexpected_expr(&mut self, start: Span) {
+        let sp = self.cur().span;
+        let desc = self.tok_desc();
+        let in_br = self.brace_depth > 0;
+        let (msg, skip_ind, skip_col) = if self.pending_eq() {
+            (format!("expected expression, found {desc}"), false, false)
+        } else {
+            match self.cur().kind {
+                TokKind::Colon if in_br => (
+                    "expected expression, found ':' (indented ':' blocks are not allowed inside '{ ... }', use '{ ... }' or move into a helper fn)".into(),
+                    false, false,
+                ),
+                TokKind::Else | TokKind::Elif if in_br => (
+                    format!("expected expression, found {desc} (use 'if c {{ ... }} else {{ ... }}' inside '{{ ... }}' or move into a helper fn)"),
+                    false, true,
+                ),
+                TokKind::Newline => (
+                    "expected expression, found newline (wrap multi-line expressions in '( ... )')".into(),
+                    true, false,
+                ),
+                TokKind::Indent => (
+                    "expected expression, found unexpected indentation (wrap multi-line expressions in '( ... )')".into(),
+                    true, false,
+                ),
+                _ => (format!("expected expression, found {desc}"), false, false),
+            }
+        };
+        self.diags.error("E010", if sp.start != 0 || sp.end != 0 { sp } else { start }, msg);
+        let was_ind = !self.pending_eq() && self.cur().kind == TokKind::Indent;
+        self.bump();
+        if skip_col { let _ = self.eat(&TokKind::Colon); }
+        if was_ind || (skip_ind && self.eat(&TokKind::Indent)) { self.recover_indent(); }
+    }
 }

@@ -246,7 +246,16 @@ impl Checker<'_> {
         let uninit_drop = self.is_uninit_method(sig.id, "drop_in_place") || self.is_uninit_method(sig.id, "drop_live");
         let uninit_mut = u64::from(uninit_drop || self.is_uninit_method(sig.id, "take") || self.is_uninit_method(sig.id, "take_live") || self.is_uninit_method(sig.id, "as_ptr"));
         let init_am = u64::from(ic != 0 && sig.recv.is_some_and(|s| has_ar.get(s.0 as usize).copied().unwrap_or(false)));
-        let mut fl = FlowCtx { rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(), cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(), record: None, ret_ty: sig.ret, addr_caps: 0, in_lambda: false, all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false, ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0, mut_p: ic | uninit_mut, ar_m: init_am, backing_m: 0 };
+        let mut fl = FlowCtx {
+            rb, ra, sm, sm_a, sg, cl, clp, mp, am, bm, is_ar, has_ar, fg, env, direct,
+            pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(),
+            interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
+            cap_env: Vec::new(), cap_dir: Vec::new(), cap_glob: Vec::new(), cap_write_b: Vec::new(), cap_write_a: Vec::new(),
+            record: None, ret_ty: sig.ret, addr_caps: 0, cap_mut: 0, in_lambda: false,
+            all_params, mut_slots, record_vec, has_alloc, in_trust: false, in_arena_trust: false,
+            ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: ic, close_p: 0, ret_close: 0,
+            mut_p: ic | uninit_mut, ar_m: init_am, backing_m: 0,
+        };
         if !self.drops.implicit.by_site.is_empty() {
             for (pi, (name, _, _)) in sig.params.iter().enumerate() {
                 if let Some(&(mask, _)) = fl.env.get(name) {

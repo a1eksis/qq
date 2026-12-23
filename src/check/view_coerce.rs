@@ -331,7 +331,7 @@ impl Checker<'_> {
             && (self.is_escape_expr_ty(*e) || self.owner_view(*e, vt))
         {
             let own = self.binding_owners(arena, *e, vt, sum, sc, st);
-            self.save_tail_owners(arena, *e, own, sc, st);
+            self.save_tail_owners(arena, *e, own, sum, sc, st);
         }
     }
 

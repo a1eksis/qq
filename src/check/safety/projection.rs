@@ -195,7 +195,7 @@ impl Checker<'_> {
         self.local_root_vid(a, id, sc).is_some_and(|v| v != root && st.inherited.contains(&(v, root)))
     }
 
-    pub(super) fn inherited_owner(&self, arena: &Arena, id: ExprId, sc: &SCtx, st: &State, root: VarId) -> bool {
+    pub(super) fn inherited_owner(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, root: VarId) -> bool {
         let tail = |body: &[StmtId]| {
             let Some(&s) = body.last() else { return false };
             let Stmt::Expr(e) = arena.get_stmt(s).0 else { return false };
@@ -203,22 +203,23 @@ impl Checker<'_> {
         };
         match arena.get_expr(id).0 {
             Expr::AddrOf(v) => self.inherited_place(arena, *v, sc, st, root),
-            Expr::Cast { inner: v, .. } | Expr::Try(v) => self.inherited_owner(arena, *v, sc, st, root),
+            Expr::Lambda { .. } => !self.closure_mutates_owner(id, sum, sc, st, root),
+            Expr::Cast { inner: v, .. } | Expr::Try(v) => self.inherited_owner(arena, *v, sum, sc, st, root),
             Expr::Slice { base, .. } => if self.is_ty(*base, |t| matches!(t, Ty::Slice { .. })) {
-                self.inherited_owner(arena, *base, sc, st, root)
+                self.inherited_owner(arena, *base, sum, sc, st, root)
             } else {
                 self.inherited_place(arena, *base, sc, st, root)
             },
             Expr::StructLit { fields, .. } => fields.iter().enumerate().all(|(i, f)| {
                 let ft = self.struct_field_type(id, i, f);
                 let ty = if ft != NO_TY { ft } else { self.expr_ty[f.value.0 as usize] };
-                !self.is_writable_field(ty) || self.inherited_owner(arena, f.value, sc, st, root)
+                !self.is_writable_field(ty) || self.inherited_owner(arena, f.value, sum, sc, st, root)
             }),
             Expr::ArrayLit(es) => es.iter().all(|&e| !self.is_writable_field(self.expr_ty[e.0 as usize])
-                || self.inherited_owner(arena, e, sc, st, root)),
+                || self.inherited_owner(arena, e, sum, sc, st, root)),
             Expr::Call { args, .. } if matches!(self.expr_res.get(&id), Some(ExprRes::EnumConstruct(..))) =>
                 args.iter().all(|a| !self.is_writable_field(self.expr_ty[a.value.0 as usize])
-                    || self.inherited_owner(arena, a.value, sc, st, root)),
+                    || self.inherited_owner(arena, a.value, sum, sc, st, root)),
             Expr::Ident(n) if self.is_local_expr(id) => sc.lookup(n).is_some_and(|v| {
                 st.inherited.contains(&(v, root)) || !st.borrows.get(&v).is_some_and(|bs| bs.contains(&root))
             }),
@@ -246,7 +247,7 @@ impl Checker<'_> {
             })
             .filter(|r| owners.contains(r));
         for &root in owners {
-            if receiver.is_some_and(|r| r != root) || self.inherited_owner(arena, val, sc, st, root) {
+            if receiver.is_some_and(|r| r != root) || self.inherited_owner(arena, val, sum, sc, st, root) {
                 st.inherited.insert((v, root));
             }
         }

@@ -377,3 +377,121 @@ safety_lambda(sc *safety_state.SCtx, id, fi, ln, col uint, st *safety_state.Stat
     dv = vids[di]
     if dv != NO { _add_cap_own(st, dv, &ob, &oa); if ls && dv < st.flags.len { st.flags[dv] |= safety_state.FL_ALIAS } }
  cn > 0
+
+_cap_masks(sc *safety_state.SCtx, thunk uint) (uint, uint, uint):
+ if thunk < sc.sum.cap_flows.idx.len && sc.sum.cap_flows.idx[thunk] != NO:
+  cf = sc.sum.cap_flows.meta[sc.sum.cap_flows.idx[thunk]]
+  return (cf.mut_caps, cf.rebind_caps, cf.arena_caps)
+ (~0, ~0, ~0)
+
+closure_mut_owners(sc *safety_state.SCtx, id uint, st *safety_state.State, mb, ma *Vec<uint>) uses alloc:
+ sm = sc.sm; ei = &sm.einfo[id]
+ if ei.rk != RK_CLOSURE: return
+ mc, rc, ac = _cap_masks(sc, ei.r1); cs = ei.r3; cn = ei.r4
+ for ci..cn:
+  b = safety_store.cap_bit(ci); ind = (mc & b) != 0; reb = (rc & b) != 0; ar = (ac & b) != 0
+  if !ind && !reb && !ar: continue
+  cp = sm.caps[cs + ci]
+  v = if cp.is_self: sc.self_vid elif cp.outer_cap != NO: safety_arena.cap_vid(sc, cp.outer_cap) else: cp.outer_lid
+  if v == NO: continue
+  ext = cp.ty != NO && safety_arena.has_ext_mut_ptr0(sm, cp.ty)
+  if ind || reb:
+   safety_util.push_u_uniq(mb, v)
+   if ind && ext { for e in st.borrows { if e.src == v && !e.inherited: safety_util.push_u_uniq(mb, e.own) } }
+  if ar:
+   safety_util.push_u_uniq(ma, v)
+   if ind && ext { for e in st.borrows { if e.src == v && !e.inherited: safety_util.push_u_uniq(ma, e.own) } }
+   for e in st.arena { if e.src == v: safety_util.push_u_uniq(ma, e.own) }
+
+closure_mutates_owner(sc *safety_state.SCtx, id, root uint, st *safety_state.State) bool uses alloc:
+ sm = sc.sm; ei = &sm.einfo[id]
+ if ei.rk != RK_CLOSURE: return true
+ mc, rc, _ = _cap_masks(sc, ei.r1); cs = ei.r3; cn = ei.r4
+ for ci..cn:
+  b = safety_store.cap_bit(ci); ind = (mc & b) != 0; reb = (rc & b) != 0
+  if !ind && !reb: continue
+  cp = sm.caps[cs + ci]
+  v = if cp.is_self: sc.self_vid elif cp.outer_cap != NO: safety_arena.cap_vid(sc, cp.outer_cap) else: cp.outer_lid
+  if v == NO: continue
+  if v == root: return true
+  if ind && cp.ty != NO && safety_arena.has_ext_mut_ptr0(sm, cp.ty):
+   for e in st.borrows { if e.src == v && e.own == root && !e.inherited: return true }
+ false
+
+invalidate_closure_call(sc *safety_state.SCtx, callee, key, fi, ln, col uint, st *safety_state.State) uses alloc mem io:
+ sm = sc.sm
+ if sm.ctx.exprs[callee].kind == EK_LAMBDA && sm.einfo[callee].rk == RK_CLOSURE:
+  use mb = vec.new<uint>(); use ma = vec.new<uint>()
+  closure_mut_owners(sc, callee, st, &mb, &ma)
+  for o in mb: safety_state.invalidate_owner(sc, st, o, NO, key, fi, ln, col)
+  if st.arena.len > 0: for o in ma: safety_state.invalidate_arena_owner(st, o, fi, ln, col, NO)
+  return
+ cvid = safety_state.local_root_vid(sm, callee)
+ if cvid != NO:
+  m = sc.tmp_u.len
+  for e in st.borrows { if e.src == cvid && !e.inherited: sc.tmp_u.push(e.own) }
+  for i in m..sc.tmp_u.len:
+   o = sc.tmp_u[i]
+   safety_state.invalidate_owner(sc, st, o, cvid, key, fi, ln, col)
+   if st.arena.len > 0: safety_state.invalidate_arena_owner(st, o, fi, ln, col, cvid)
+  sc.tmp_u.truncate(m); return
+ use c_own = safety_borrow.expr_owners(sc, callee, st)
+ for o in c_own.b:
+  safety_state.invalidate_owner(sc, st, o, cvid, key, fi, ln, col)
+  if st.arena.len > 0: safety_state.invalidate_arena_owner(st, o, fi, ln, col, cvid)
+ if st.arena.len > 0: for o in c_own.a: safety_state.invalidate_arena_owner(st, o, fi, ln, col, cvid)
+
+invalidate_lambda_target(sc *safety_state.SCtx, id, key, fi, ln, col uint, st *safety_state.State) uses alloc mem io:
+ use mb = vec.new<uint>(); use ma = vec.new<uint>()
+ closure_mut_owners(sc, id, st, &mb, &ma)
+ if mb.len > 0: safety_rows.invalidate(sc, st, NO, fi, ln, col)
+ for o in mb: safety_state.invalidate_owner(sc, st, o, NO, key, fi, ln, col)
+
+invalidate_closure_arena(sc *safety_state.SCtx, target, fi, ln, col uint, st *safety_state.State) bool uses alloc:
+ sm = sc.sm; ex = &sm.ctx.exprs[target]; ty = sm.einfo[target].ty
+ if ex.kind == EK_LAMBDA && sm.einfo[target].rk == RK_CLOSURE:
+  if st.arena.len == 0: return true
+  use mb = vec.new<uint>(); use ma = vec.new<uint>()
+  closure_mut_owners(sc, target, st, &mb, &ma)
+  for o in ma: safety_state.invalidate_arena_owner(st, o, fi, ln, col, NO)
+  return true
+ if ty != NO && sm.tys[ty].kind == K_CLOSURE:
+  v = safety_state.local_root_vid(sm, target)
+  if v != NO:
+   if st.intra_e.len > 0: safety_intra.invalidate_target(sc, target, true, st, fi, ln, col)
+   if st.arena.len > 0:
+    m = sc.tmp_u.len
+    for e in st.borrows { if e.src == v && !e.inherited: sc.tmp_u.push(e.own) }
+    for i in m..sc.tmp_u.len: safety_state.invalidate_arena_owner(st, sc.tmp_u[i], fi, ln, col, v)
+    sc.tmp_u.truncate(m)
+   return true
+ false
+
+push_closure_borrows(sc *safety_state.SCtx, grp, id uint, rm bool, st *safety_state.State, to_mut, is_recv bool) bool uses alloc:
+ sm = sc.sm; ty = sm.einfo[id].ty
+ if ty == NO || sm.tys[ty].kind != K_CLOSURE: return false
+ if sm.ctx.exprs[id].kind == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
+  use mb = vec.new<uint>(); use ma = vec.new<uint>()
+  closure_mut_owners(sc, id, st, &mb, &ma)
+  use ow = safety_borrow.expr_owners(sc, id, st)
+  for o in ow.b:
+   pb = safety_state.PlaceBorrow{grp=grp rk=safety_glob.owner_rk(o) pid=0 is_mut=rm && safety_util.has_u(&mb, o)}
+   if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb)
+  return true
+ v = safety_state.local_root_vid(sm, id)
+ if v == NO: return false
+ if is_recv: safety_alias.push_keys(sc, grp, id, rm, st, to_mut)
+ else:
+  pb0 = safety_state.PlaceBorrow{grp=grp rk=v pid=0 is_mut=rm}
+  if to_mut: sc.al_muts.push(pb0) else: sc.al_grps.push(pb0)
+ if v < st.flags.len && (st.flags[v] & safety_state.FL_EDGED) != 0:
+  for e in st.borrows:
+   if e.src == v:
+    pb = safety_state.PlaceBorrow{grp=grp rk=safety_glob.owner_rk(e.own) pid=0 is_mut=rm && !e.inherited}
+    if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb)
+  if !is_recv:
+   for e in st.glob_alias:
+    if e.src == v:
+     pb = safety_state.PlaceBorrow{grp=grp rk=safety_glob.glob_rk(e.own) pid=0 is_mut=rm}
+     if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb)
+ true

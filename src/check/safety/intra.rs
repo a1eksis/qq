@@ -402,7 +402,12 @@ impl Checker<'_> {
             if self.is_ty(target, |t| matches!(t, Ty::Iface(_) | Ty::Closure { .. }))
                 && let Some(bs) = st.borrows.get(&v).cloned()
             {
-                for o in bs { if o != v { self.intra_invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, Some(span)); } }
+                let is_cl = self.is_ty(target, |t| matches!(t, Ty::Closure { .. }));
+                for o in bs {
+                    if o != v && !(is_cl && st.inherited.contains(&(v, o))) {
+                        self.intra_invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, Some(span));
+                    }
+                }
             }
         }
     }

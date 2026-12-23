@@ -48,13 +48,13 @@ impl State {
 
 impl Checker<'_> {
     // Snapshot both kinds of edges together, before arm-local names go out of scope.
-    pub(in super::super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sc: &mut SCtx, st: &State) {
+    pub(in super::super) fn save_tail_owners(&self, arena: &Arena, id: ExprId, owners: OwnerPair, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
         let mut via = FxSet::default();
-        if !owners.0.is_empty() && (self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)))
+        if !owners.0.is_empty() && (self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_) | Ty::Closure { .. }))
             || self.is_wrapper_target(self.expr_ty[id.0 as usize]))
         {
             for &r in &owners.0 {
-                if self.inherited_owner(arena, id, sc, st, r) { via.insert(r); }
+                if self.inherited_owner(arena, id, sum, sc, st, r) { via.insert(r); }
             }
         }
         sc.tail_owners.insert(id, (owners, via));

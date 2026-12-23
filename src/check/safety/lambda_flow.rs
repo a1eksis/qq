@@ -95,16 +95,18 @@ impl Checker<'_> {
         for _ in 0..8 {
             let fields = (fl.field_ptrs.len(), fl.interior_ptrs.len(), fl.non_interior_ptrs.len());
             let (env, direct, pts, gl) = (fl.env.clone(), fl.direct.clone(), fl.pts.clone(), fl.glob_locals.clone());
-            let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps);
+            let caps = (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps, fl.cap_mut);
             let values = |f: &FlowCtx<'_>| (f.ret, f.ret_a, f.store, f.store_a, f.mut_slots, f.glob, f.close, f.close_p, f.ret_close, f.mut_p, f.ar_m, f.backing_m);
             let before = values(fl);
             step(fl);
             fl.close |= entry; // A loop may skip the restoring write.
-            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals && fields == (fl.field_ptrs.len(), fl.interior_ptrs.len(), fl.non_interior_ptrs.len())
-                && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(), fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps) { return; }
+            if before == values(fl) && env == fl.env && direct == fl.direct && pts == fl.pts && gl == fl.glob_locals
+                && fields == (fl.field_ptrs.len(), fl.interior_ptrs.len(), fl.non_interior_ptrs.len())
+                && caps == (fl.cap_env.clone(), fl.cap_dir.clone(), fl.cap_glob.clone(),
+                    fl.cap_write_b.clone(), fl.cap_write_a.clone(), fl.addr_caps, fl.cap_mut) { return; }
         }
         for v in fl.env.values_mut() { *v = (fl.all_params, 0); }
-        fl.ret |= fl.all_params; fl.ret_a = 0; fl.mut_slots = u64::MAX; fl.store_a = [0; 64];
+        fl.ret |= fl.all_params; fl.ret_a = 0; fl.mut_slots = u64::MAX; fl.store_a = [0; 64]; fl.cap_mut = u64::MAX;
         (fl.store, fl.glob, fl.close, fl.close_p, fl.ret_close, fl.mut_p, fl.ar_m, fl.backing_m) = ([u64::MAX; 64], u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
     }
 
@@ -362,6 +364,7 @@ impl Checker<'_> {
     }
 
     pub(in super::super) fn assign_cap_flow(&self, arena: &Arena, ci: usize, value: ExprId, ev: (u64, u64), fl: &mut FlowCtx<'_>) {
+        fl.cap_mut |= super::closure_flow::cap_bit(ci);
         if ci < fl.cap_env.len() && ev != (0, 0) {
             let e = &mut fl.cap_env[ci]; *e = (e.0 | ev.0, e.1 | ev.1);
             if ci < fl.cap_write_b.len() { fl.cap_write_b[ci] |= ev.0; fl.cap_write_a[ci] |= ev.1; }
@@ -375,6 +378,7 @@ impl Checker<'_> {
 
     fn update_flow_target(fl: &mut FlowCtx<'_>, t: &str, v: (u64, u64), is_g: bool, refs: &[String]) {
         if fl.in_lambda && let Some(s) = t.strip_prefix("__cap_") && let Ok(ci) = s.parse::<usize>() {
+            fl.cap_mut |= super::closure_flow::cap_bit(ci);
             if v != (0, 0) && ci < fl.cap_env.len() {
                 let e = &mut fl.cap_env[ci]; *e = (e.0 | v.0, e.1 | v.1);
                 if ci < fl.cap_write_b.len() { fl.cap_write_b[ci] |= v.0; fl.cap_write_a[ci] |= v.1; }
@@ -431,7 +435,8 @@ impl Checker<'_> {
             rb: fl.rb, ra: fl.ra, sm: fl.sm, sm_a: fl.sm_a, sg: fl.sg, cl: fl.cl, clp: fl.clp, mp: fl.mp, am: fl.am, bm: fl.bm,
             is_ar: fl.is_ar, has_ar: fl.has_ar, fg: fl.fg,
             env: FxMap::default(), direct: FxMap::default(), pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
-            cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn], record: None, ret_ty: self.fns[thunk.0 as usize].ret, addr_caps: 0, in_lambda: true,
+            cap_env, cap_dir, cap_glob, cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
+            record: None, ret_ty: self.fns[thunk.0 as usize].ret, addr_caps: 0, cap_mut: 0, in_lambda: true,
             all_params: fl.all_params, mut_slots: fl.mut_slots, record_vec: fl.record_vec,
             has_alloc: fl.has_alloc, in_trust: fl.in_trust, in_arena_trust: fl.in_arena_trust,
             ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,
@@ -451,6 +456,7 @@ impl Checker<'_> {
                 }
                 if gl && oc < fl.cap_glob.len() { fl.cap_glob[oc] = true; }
                 if sub.addr_caps & super::closure_flow::cap_bit(ci) != 0 { fl.addr_caps |= super::closure_flow::cap_bit(oc); }
+                if sub.cap_mut & super::closure_flow::cap_bit(ci) != 0 { fl.cap_mut |= super::closure_flow::cap_bit(oc); }
             } else if !*is_s {
                 if wb != 0 || wa != 0 {
                     let e = fl.env.entry(cn_.clone()).or_default(); *e = (e.0 | wb, e.1 | wa);

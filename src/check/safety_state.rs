@@ -381,7 +381,8 @@ impl Checker<'_> {
                         let guard = if direct || !sc.auto.guard_views.is_empty() && self.guard_update(sc, sum, target, key) {
                             Self::write_guard(sc, st, v)
                         } else { None };
-                        let views = views || derefed && !st.inherited.is_empty() && self.row_storage(sum, target);
+                        let views = views || et != NO_TY && matches!(self.types.get(et), Ty::Closure { .. })
+                            || derefed && !st.inherited.is_empty() && self.row_storage(sum, target);
                         self.invalidate_vid_deep(sc, st, (v, index), (expand, via.map(|t| (t, arena, sum)), projection, views), guard, key, span);
                         if let Some(info) = keep { st.independent.insert(v, info); }
                     } else if n != "_" { st.invalidate_param_views(None, Some(span)); }
@@ -400,15 +401,15 @@ impl Checker<'_> {
                 Expr::Cast { inner, .. } | Expr::AddrOf(inner) => target = *inner,
                 Expr::StructLit { fields, .. } => return fields.iter().for_each(|f| write_item(f.value)),
                 Expr::ArrayLit(es) => return es.iter().copied().for_each(write_item),
+                Expr::Lambda { .. } => return self.invalidate_lambda_target(target, sum, sc, st, key, span),
                 _ => {
                     st.invalidate_param_views(None, Some(span));
                     let writer = self.computed_writer(arena, sum, sc, st, key, (target, via, assignment));
                     if let Some(root) = self.returned_storage(arena, sum, target, sc) {
                         self.invalidate_field(sc, st, (root, None), writer, key, span, None, false, None);
                     } else {
-                        for o in self.expr_owners(arena, target, sum, sc, st).0 {
-                            self.invalidate_field(sc, st, (o, None), writer, key, span, None, false, None);
-                        }
+                        let owns = self.expr_owners(arena, target, sum, sc, st).0;
+                        for o in owns { self.invalidate_field(sc, st, (o, None), writer, key, span, None, false, None); }
                     }
                     return;
                 }
@@ -434,12 +435,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {
+        if self.invalidate_closure_arena(arena, target, sum, sc, st, span) { return; }
         if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
         if st.arena_borrows.is_empty() { return; }
         let mut owns = FxSet::default();
         self.collect_place_owners(arena, target, sum, sc, st, &mut owns);
-        let pair = self.expr_owners(arena, target, sum, sc, st);
-        owns.extend(pair.0);
+        owns.extend(self.expr_owners(arena, target, sum, sc, st).0);
         let skip = self.local_root_vid(arena, target, sc);
         for o in owns { self.invalidate_arena_owner(st, o, skip, Some(span)); }
     }

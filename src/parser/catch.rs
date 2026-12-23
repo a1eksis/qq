@@ -13,7 +13,7 @@ impl Parser<'_> {
                 TokKind::Colon => return true,
                 TokKind::Newline if i > first => return self.format_tail.is_some_and(|(_, at)| at == self.peek(i + 2).span.start as usize),
                 // In a comma-free call, `1 !a|b {3}` can be three arguments.
-                TokKind::LBrace => return i == first && !self.in_inline_arm,
+                TokKind::LBrace => return (i == first || !self.in_call_arg) && !self.in_inline_arm,
                 _ => return false,
             }
         }

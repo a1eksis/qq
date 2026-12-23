@@ -205,11 +205,22 @@ impl Checker<'_> {
         }
         let t = self.expr_ty[arg.0 as usize];
         if t == NO_TY || !safety_util::is_escape_ty(&self.types, t, &mut Vec::new()) { return; }
+        let is_clos = matches!(self.types.get(t), Ty::Closure { .. });
         let mut_t = eff_mut || matches!(self.types.get(t), Ty::Iface(_) | Ty::Closure { .. });
+        if is_clos && matches!(arena.get_expr(arg).0, Expr::Lambda { .. }) {
+            let (mut_b, _) = self.closure_mut_owners(arg, sum, sc, st);
+            for o in self.expr_owners(arena, arg, sum, sc, st).0 {
+                out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_b.contains(&o).into()));
+            }
+            return;
+        }
         if let Expr::Ident(n) = arena.get_expr(arg).0 && self.is_local_expr(arg) && let Some(vid) = sc.lookup(n) {
             out.push((format!("#{vid}"), n.clone(), String::new(), mut_t.into()));
             if let Some(bs) = st.borrows.get(&vid) {
-                for &o in bs { out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_t.into())); }
+                for &o in bs {
+                    let m = mut_t && !(is_clos && st.inherited.contains(&(vid, o)));
+                    out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), m.into()));
+                }
             }
             if let Some(gs) = st.glob_alias.get(&vid) {
                 for &g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }

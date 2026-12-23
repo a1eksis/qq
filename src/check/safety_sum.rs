@@ -11,7 +11,8 @@ pub(super) struct FlowCtx<'a> {
     pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
     pub record: Option<StmtId>, pub ret_ty: TyId,
     pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>, pub interior_ptrs: FxSet<String>, pub non_interior_ptrs: FxSet<String>,
-    pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>, pub addr_caps: u64, pub in_lambda: bool,
+    pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>,
+    pub addr_caps: u64, pub cap_mut: u64, pub in_lambda: bool,
     pub all_params: u64, pub mut_slots: u64, pub record_vec: u64, pub has_alloc: bool, pub in_trust: bool, pub in_arena_trust: bool,
     pub ret: u64, pub ret_a: u64, pub store: StoreMat, pub store_a: StoreMat, pub glob: u64, pub close: u64, pub close_p: u64, pub ret_close: u64, pub mut_p: u64, pub ar_m: u64, pub backing_m: u64,
 }

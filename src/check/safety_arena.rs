@@ -435,13 +435,7 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_fnptr_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, ct: TyId, args: &[CallArg], arg_escs: &[bool], arg_owns: &[OwnerPair], any_esc: bool, recv_esc: bool, key: u32, span: Span, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) -> bool {
         if matches!(self.types.get(ct), Ty::Closure { .. }) {
-            let c_own = self.expr_owners(arena, callee, sum, sc, st);
-            let callee_vid = self.local_root_vid(arena, callee, sc);
-            for own in c_own.0 {
-                self.invalidate_owner(sc, st, own, callee_vid, key, span);
-                self.invalidate_arena_owner(st, own, callee_vid, Some(span));
-            }
-            for aown in c_own.1 { self.invalidate_arena_owner(st, aown, callee_vid, Some(span)); }
+            self.invalidate_closure_call(arena, callee, sum, sc, st, key, span);
         }
         let (gm, stores) = (sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX), sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice));
         for (ai, a) in args.iter().enumerate() {

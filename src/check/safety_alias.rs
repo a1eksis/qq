@@ -316,6 +316,25 @@ impl Checker<'_> {
     }
 
     fn push_recv_borrows(&self, (arena, sum, st): Inputs<'_>, r: ExprId, rm: bool, sc: &SCtx, out: &mut Vec<PlaceBorrow>) {
+        if self.is_ty(r, |t| matches!(t, Ty::Closure { .. })) {
+            if matches!(arena.get_expr(r).0, Expr::Lambda { .. }) {
+                let (mut_b, _) = self.closure_mut_owners(r, sum, sc, st);
+                for o in self.expr_owners(arena, r, sum, sc, st).0 {
+                    out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), (rm && mut_b.contains(&o)).into()));
+                }
+                return;
+            }
+            if let Some(v) = self.local_root_vid(arena, r, sc) {
+                self.push_keys(arena, r, rm, sc, st, out);
+                if let Some(bs) = st.borrows.get(&v) {
+                    for &o in bs {
+                        let m = rm && !st.inherited.contains(&(v, o));
+                        out.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), m.into()));
+                    }
+                }
+                return;
+            }
+        }
         let before = out.len();
         self.push_keys(arena, r, rm, sc, st, out);
         let mut bs = FxSet::default();

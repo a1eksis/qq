@@ -4,7 +4,7 @@ import ast.*; import tys.*
 FROM_GLOBAL = 1 as byte; FIELD_PTR = 2 as byte
 struct Span: start,n uint
 struct Table: spans Vec<Span>, rows Vec<uint>
-struct CapFlow: start,n,addr_caps,glob_src,param_src uint
+struct CapFlow: start,n,addr_caps,mut_caps,rebind_caps,arena_caps,glob_src,param_src uint
 struct CapFlows: idx Vec<uint>, meta Vec<CapFlow>, wb,wa,ib,ia Vec<uint>
 
 cap_flows_new() CapFlows uses alloc: CapFlows{idx=vec.new<uint>() meta=vec.new<CapFlow>() wb=vec.new<uint>() wa=vec.new<uint>() ib=vec.new<uint>() ia=vec.new<uint>()}
@@ -146,7 +146,7 @@ loop_flow(fl *safety_sum.FlowCtx, sid, imb, ima uint) uses alloc:
  for i..nl { fl.env_b[i] = fl.all_params; fl.env_a[i] = 0 }
  fl.ret |= fl.all_params; fl.ret_a = 0; fl.mut_slots = top; fl.store_an = 0
  for k..64 { fl.store[k] = top; fl.store_a[k] = 0 }
- fl.store_n = 64; fl.glob = top; fl.close = top; fl.close_p = top; fl.mut_p = top; fl.ar_m = top; fl.backing_m = top
+ fl.store_n = 64; fl.glob = top; fl.close = top; fl.close_p = top; fl.mut_p = top; fl.ar_m = top; fl.backing_m = top; fl.cap_mut = top
  fl.max_chg_read = fl.stamp; fl.loop_depth--
 
 // A local projection stays inline only through record fields and fixed arrays.
@@ -385,13 +385,14 @@ _flow_store_targets(fl *safety_sum.FlowCtx, target uint, out *Vec<uint>) uses al
   for n in *out: _follow(fl, n, &next)
   out.clear(); for x in next: out.push(x)
 
-_upd_target(fl *safety_sum.FlowCtx, t, vb, va uint, is_g bool) uses alloc:
+_upd_target(fl *safety_sum.FlowCtx, t, vb, va uint, is_g bool, rebind bool=true) uses alloc:
  if t < fl.env_b.len:
   if vb != 0 || va != 0 { safety_sum.add_env(fl, t, vb, va); if t < fl.local_flags.len && (fl.local_flags[t] & FROM_GLOBAL) != 0: fl.glob |= vb | va }
   if vb!=0 || va!=0: _mark(fl,t,FIELD_PTR)
   if is_g: _mark(fl, t, FROM_GLOBAL)
  elif fl.in_lambda:
   ci = t - fl.env_b.len
+  if rebind: fl.cap_mut |= cap_bit(ci)
   if ci < fl.cap_b.len && (vb != 0 || va != 0):
    nb = fl.cap_b[ci] | vb; na = fl.cap_a[ci] | va
    if nb != fl.cap_b[ci] || na != fl.cap_a[ci]:
@@ -454,9 +455,10 @@ lambda_flow(fl *safety_sum.FlowCtx, id, bs, bn uint) uint uses alloc:
  for ci..cn:
   cp = sm.caps[cs + ci]; wb = sub.cap_wb[ci]; wa = sub.cap_wa[ci]; gl = sub.cap_glob[ci] != 0
   if cp.outer_cap != NO:
-   oc = cp.outer_cap; _upd_target(fl, fl.env_b.len + oc, wb, wa, gl)
+   oc = cp.outer_cap; _upd_target(fl, fl.env_b.len + oc, wb, wa, gl, false)
    if (wb != 0 || wa != 0) && oc < fl.cap_dir.len: fl.cap_dir[oc] |= sub.cap_dir[ci]
    if (sub.addr_caps & cap_bit(ci)) != 0: fl.addr_caps |= cap_bit(oc)
+   if (sub.cap_mut & cap_bit(ci)) != 0: fl.cap_mut |= cap_bit(oc)
   elif !cp.is_self && cp.outer_lid != NO:
    ol = cp.outer_lid; _upd_target(fl, ol, wb, wa, gl)
    if (wb != 0 || wa != 0) && ol < fl.direct.len && sub.cap_dir[ci] != 0: fl.direct[ol] |= sub.cap_dir[ci]
@@ -482,8 +484,7 @@ compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>)
   fl.env_b.reset_zeros(nl); fl.env_a.reset_zeros(nl)
   fl.direct.reset_zeros(nl); fl.read_stamp.reset_zeros(nl + cn)
   fl.local_flags.reset_zeros(nl); fl.cap_wb.reset_zeros(cn); fl.cap_wa.reset_zeros(cn)
-  if cn < 63:
-   for pi in 1..f_pn { if pi < nl { fl.env_b[pi] = 1 << 63; fl.direct[pi] = 1 << 63 } }
+  if cn < 63 { for pi in 1..f_pn { if pi < nl { fl.env_b[pi] = 1 << 63; fl.direct[pi] = 1 << 63 } } }
   for ci..cn { b = cap_bit(ci); fl.cap_b.push(b); fl.cap_a.push(0); fl.cap_dir.push(b); fl.cap_glob.push(0) }
   _=safety_sum.stmts_flow(&fl, f_bs, f_bn, true)
   st = out.cap_flows.wb.len
@@ -493,6 +494,7 @@ compute_closure_cap_flows(sm *Sema, out *safety_sum.SafetySum, any_m *Vec<uint>)
    out.cap_flows.ib.push((if slot < fl.store_n: fl.store[slot] else: 0) & pm)
    out.cap_flows.ia.push((if slot < fl.store_an: fl.store_a[slot] else: 0) & pm)
   ps = if cn < 63: ((if 63 < fl.store_n: fl.store[63] else: 0) | (if 63 < fl.store_an: fl.store_a[63] else: 0)) & pm else: 0
-  out.cap_flows.idx[fi] = out.cap_flows.meta.len
-  out.cap_flows.meta.push(CapFlow{start=st n=cn addr_caps=fl.addr_caps & pm glob_src=fl.glob & pm param_src=ps})
+  cm = fl.close | fl.ret_close; mc = (fl.mut_p | cm) & pm; ac = (fl.ar_m | cm) & pm
+  cf = CapFlow{start=st n=cn addr_caps=fl.addr_caps & pm mut_caps=mc rebind_caps=fl.cap_mut & pm arena_caps=ac glob_src=fl.glob & pm param_src=ps}
+  out.cap_flows.idx[fi] = out.cap_flows.meta.len; out.cap_flows.meta.push(cf)
   drop_val(&fl)

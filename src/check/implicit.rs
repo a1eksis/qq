@@ -302,7 +302,7 @@ impl Checker<'_> {
         sc.scopes.last_mut().unwrap().insert(name.to_string(), var);
         st.bind(var, esc, alias, owners);
         if payload.is_none() && let Some(inner) = inner_ty
-            && (matches!(self.types.get(inner), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_)) || self.is_wrapper_target(inner)) {
+            && (matches!(self.types.get(inner), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Iface(_) | Ty::Closure { .. }) || self.is_wrapper_target(inner)) {
             self.mark_inherited(arena, var, id, sum, sc, st);
         }
         if let Some(root) = view { st.fields.insert((var, root), super::safety::cursor::VIEW); }

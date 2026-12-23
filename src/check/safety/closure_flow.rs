@@ -9,6 +9,9 @@ pub(in super::super) struct ClosureCapFlow {
     pub indirect_b: Vec<u64>,
     pub indirect_a: Vec<u64>,
     pub addr_caps: u64,
+    pub mut_caps: u64,
+    pub rebind_caps: u64,
+    pub arena_caps: u64,
     pub glob_src: u64,
     pub param_src: u64,
 }
@@ -46,7 +49,8 @@ impl Checker<'_> {
                 rb, ra: ret_a, sm: st_m, sm_a: st_ma, sg: st_g, cl: cl_a, clp: cl_p, mp: mp_a, am: am_a, bm: backing,
                 is_ar, has_ar, fg: fg_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
                 cap_env, cap_dir, cap_glob: vec![false; cn], cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
-                record: None, ret_ty: self.fns[fid.0 as usize].ret, addr_caps: 0, in_lambda: true, all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
+                record: None, ret_ty: self.fns[fid.0 as usize].ret, addr_caps: 0, cap_mut: 0, in_lambda: true,
+                all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
                 mut_slots: u64::MAX, record_vec: 0, has_alloc: false, in_trust: false, in_arena_trust: false,
                 ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,
             };
@@ -57,6 +61,9 @@ impl Checker<'_> {
                 indirect_b: (0..cn).map(|i| fl.store[i.min(62)] & pm).collect(),
                 indirect_a: (0..cn).map(|i| fl.store_a[i.min(62)] & pm).collect(),
                 addr_caps: fl.addr_caps & pm,
+                mut_caps: (fl.mut_p | fl.close | fl.ret_close) & pm,
+                rebind_caps: fl.cap_mut & pm,
+                arena_caps: (fl.ar_m | fl.close | fl.ret_close) & pm,
                 glob_src: fl.glob & pm,
                 param_src: if cn < 63 { (fl.store[63] | fl.store_a[63]) & pm } else { 0 },
             });
@@ -167,5 +174,113 @@ impl Checker<'_> {
             }
         }
         !captures.is_empty()
+    }
+
+    pub(in super::super) fn closure_mut_owners(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> (FxSet<VarId>, FxSet<VarId>) {
+        let mut out = (FxSet::default(), FxSet::default());
+        let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id) else { return out };
+        let (mc, rc, ac) = sum.closure_cap_flows.get(thunk).map_or((u64::MAX, u64::MAX, u64::MAX), |c| (c.mut_caps, c.rebind_caps, c.arena_caps));
+        let fcaps = self.fn_captures.get(thunk);
+        let mut seen = Vec::new();
+        for (ci, (cn, oci, is_s)) in captures.iter().enumerate() {
+            let b = cap_bit(ci);
+            let (ind, reb, ar) = (mc & b != 0, rc & b != 0, ac & b != 0);
+            if !ind && !reb && !ar { continue; }
+            let Some(v) = (if *is_s { sc.self_vid } else if let Some(oc) = *oci { sc.cap_vids.get(oc).copied() } else { sc.lookup(cn) }) else { continue };
+            let cty = fcaps.and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
+            seen.clear();
+            let ext = cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen);
+            if ind || reb {
+                out.0.insert(v);
+                if ind && ext && let Some(bs) = st.borrows.get(&v) {
+                    out.0.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
+                }
+            }
+            if ar {
+                out.1.insert(v);
+                if ind && ext && let Some(bs) = st.borrows.get(&v) {
+                    out.1.extend(bs.iter().copied().filter(|&o| !st.inherited.contains(&(v, o))));
+                }
+                if let Some(ab) = st.arena_borrows.get(&v) { out.1.extend(ab.iter().copied()); }
+            }
+        }
+        out
+    }
+
+    pub(in super::super) fn closure_mutates_owner(&self, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, root: VarId) -> bool {
+        let Some(ExprRes::Closure { thunk, captures }) = self.expr_res.get(&id) else { return true };
+        let (mc, rc) = sum.closure_cap_flows.get(thunk).map_or((u64::MAX, u64::MAX), |c| (c.mut_caps, c.rebind_caps));
+        let fcaps = self.fn_captures.get(thunk);
+        let mut seen = Vec::new();
+        for (ci, (cn, oci, is_s)) in captures.iter().enumerate() {
+            let b = cap_bit(ci);
+            let (ind, reb) = (mc & b != 0, rc & b != 0);
+            if !ind && !reb { continue; }
+            let Some(v) = (if *is_s { sc.self_vid } else if let Some(oc) = *oci { sc.cap_vids.get(oc).copied() } else { sc.lookup(cn) }) else { continue };
+            if v == root { return true; }
+            if ind {
+                let cty = fcaps.and_then(|c| c.get(ci)).map_or(NO_TY, |x| x.1);
+                seen.clear();
+                if cty != NO_TY && super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), cty, &mut seen)
+                    && st.borrows.get(&v).is_some_and(|bs| bs.contains(&root) && !st.inherited.contains(&(v, root))) { return true; }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn invalidate_closure_call(
+        &mut self, arena: &Arena, callee: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32, span: Span,
+    ) {
+        if matches!(arena.get_expr(callee).0, Expr::Lambda { .. }) {
+            let (mut_b, mut_a) = self.closure_mut_owners(callee, sum, sc, st);
+            for o in mut_b { self.invalidate_owner(sc, st, o, None, key, span); }
+            for o in mut_a { self.invalidate_arena_owner(st, o, None, Some(span)); }
+            return;
+        }
+        let callee_vid = self.local_root_vid(arena, callee, sc);
+        if let Some(v) = callee_vid {
+            if let Some(bs) = st.borrows.get(&v).cloned() {
+                for o in bs {
+                    if !st.inherited.contains(&(v, o)) {
+                        self.invalidate_owner(sc, st, o, callee_vid, key, span);
+                        self.invalidate_arena_owner(st, o, callee_vid, Some(span));
+                    }
+                }
+            }
+            return;
+        }
+        let c_own = self.expr_owners(arena, callee, sum, sc, st);
+        for own in c_own.0 {
+            self.invalidate_owner(sc, st, own, callee_vid, key, span);
+            self.invalidate_arena_owner(st, own, callee_vid, Some(span));
+        }
+        for aown in c_own.1 { self.invalidate_arena_owner(st, aown, callee_vid, Some(span)); }
+    }
+
+    pub(in super::super) fn invalidate_lambda_target(&mut self, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, key: u32, span: Span) {
+        let (mut_b, _) = self.closure_mut_owners(id, sum, sc, st);
+        if !mut_b.is_empty() { st.invalidate_param_views(None, Some(span)); }
+        for o in mut_b { self.invalidate_field(sc, st, (o, None), None, key, span, None, false, None); }
+    }
+
+    pub(in super::super) fn invalidate_closure_arena(
+        &self, arena: &Arena, target: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State, span: Span,
+    ) -> bool {
+        if matches!(arena.get_expr(target).0, Expr::Lambda { .. }) {
+            let (_, mut_a) = self.closure_mut_owners(target, sum, sc, st);
+            for o in mut_a { self.invalidate_arena_owner(st, o, None, Some(span)); }
+            return true;
+        }
+        if self.is_ty(target, |t| matches!(t, Ty::Closure { .. })) && let Some(v) = self.local_root_vid(arena, target, sc) {
+            if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
+            if let Some(bs) = st.borrows.get(&v).cloned() {
+                for o in bs {
+                    if !st.inherited.contains(&(v, o)) { self.invalidate_arena_owner(st, o, Some(v), Some(span)); }
+                }
+            }
+            return true;
+        }
+        false
     }
 }

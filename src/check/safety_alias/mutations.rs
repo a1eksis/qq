@@ -48,7 +48,12 @@ impl MutationWalk<'_, '_> {
                     }
                     _ => {
                         if ck.is_ty(*callee, |t| matches!(t, Ty::Closure { .. })) {
+                            let start = self.out.mutations.len();
                             ck.push_recv_borrows((arena, sum, st), *callee, true, sc, &mut self.out.mutations);
+                            let mut k = start;
+                            while k < self.out.mutations.len() {
+                                if self.out.mutations[k].3 != Access::Shared { k += 1; } else { self.out.mutations.swap_remove(k); }
+                            }
                         }
                         if !matches!(arena.get_expr(*callee).0, Expr::Ident(_)) { self.expr(*callee); }
                     }

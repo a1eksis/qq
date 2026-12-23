@@ -276,4 +276,103 @@ main() uses alloc:
     Case("f039_map_get_or_put_ptr_inval_e130", "temporal", "check", "err:E130",
          "import std/map\nf() uses alloc { m = map.new<uint, uint>(); p = m.get_or_put(1, 2); m.set(2, 3); *p = 9 }\n",
          selfhost_strict=True),
+    # F-059: read-only captured views stay valid across sort_by/closure calls, while mutating captures still emit E130/E132
+    Case(
+        "f059_sort_by_readonly_view_runtime", "temporal", "run", "pass",
+        _HDR + """struct Row: off, len uint
+_cmp_row(a, b const *Row, pool str) int:
+ sa = pool[a.off..a.off + a.len]
+ sb = pool[b.off..b.off + b.len]
+ str.cmp(sa, sb)
+_apply_ro(s str, f Fn() int) int: if s.len > 0: f() else: 0
+main() uses alloc:
+ pool = str.buf_from("ba")
+ rows = vec.new<Row>()
+ rows.push(Row{off: 0, len: 1}); rows.push(Row{off: 1, len: 1})
+ kp = pool.as_str()
+ rows.sort_by(|a, b| _cmp_row(a, b, kp))
+ assert(rows[0].off == 1 && rows[1].off == 0 && kp == "ba")
+ cmp = |a const *Row, b const *Row| _cmp_row(a, b, kp)
+ rows.sort_by(cmp)
+ assert(kp.len == 2 && _apply_ro(kp, || if kp.len == 2: 1 else: 0) == 1)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("f059_sort_by_mut_capture_e130", "temporal", "check", "err:E130",
+         _HDR + """f() int uses alloc:
+ pool = str.buf_from("ba"); kp = pool.as_str()
+ xs = vec.new<int>(); xs.push(2); xs.push(1)
+ xs.sort_by(|a, b| { pool.clear(); if *a < *b: -1 else: 1 })
+ if kp.len > 0: 0 else: 1
+""", selfhost_strict=True),
+    Case("f059_sort_by_mut_ptr_capture_e130", "temporal", "check", "err:E130",
+         _HDR + """f() int uses alloc:
+ pool = str.buf_from("ba"); p = &pool; kp = pool.as_str()
+ xs = vec.new<int>(); xs.push(2); xs.push(1)
+ xs.sort_by(|a, b| { p.clear(); if *a < *b: -1 else: 1 })
+ if kp.len > 0: 0 else: 1
+""", selfhost_strict=True),
+    Case("f059_sort_by_bound_mut_closure_e130", "temporal", "check", "err:E130",
+         _HDR + """f() int uses alloc:
+ pool = str.buf_from("ba"); kp = pool.as_str()
+ xs = vec.new<int>(); xs.push(2); xs.push(1)
+ cmp = |a const *int, b const *int| { pool.clear(); if *a < *b: -1 else: 1 }
+ xs.sort_by(cmp)
+ if kp.len > 0: 0 else: 1
+""", selfhost_strict=True),
+    Case("f059_sort_by_rebind_owner_e130", "temporal", "check", "err:E130",
+         """import std/vec
+struct S: a int[2]
+f() int uses alloc:
+ s = S{a: [1, 2]}; p = &s.a[0]
+ xs = vec.new<int>(); xs.push(2); xs.push(1)
+ xs.sort_by(|a, b| { s = S{a: [3, 4]}; if *a < *b: -1 else: 1 })
+ *p
+""", selfhost_strict=True),
+    Case("f059_sort_by_arena_reset_e130", "temporal", "check", "err:E130",
+         "import std/mem\n" + _HDR + """f() int uses alloc:
+ ar = mem.arena_new(64); s = ar.dup("hi") ?? ""
+ xs = vec.new<int>(); xs.push(2); xs.push(1)
+ xs.sort_by(|a, b| { ar.reset(); if *a < *b: -1 else: 1 })
+ if s.len > 0: 0 else: 1
+""", selfhost_strict=True),
+    Case("f059_closure_mut_alias_same_call_e132", "temporal", "check", "err:E132",
+         _HDR + """_apply(s str, f Fn() int) int: if s.len > 0: f() else: 0
+f() int uses alloc:
+ pool = str.buf_from("ba"); kp = pool.as_str()
+ _apply(kp, || { pool.clear(); 1 })
+""", selfhost_strict=True),
+    # F-060: contextual E010/E016 parser hints + multi-tag inline !a|b { ... } block
+    Case("f060_match_colon_in_brace_e010", "cap", "check", "err:E010",
+         "import std/vec\nf(xs *vec.Vec<int>):\n xs.sort_by(|a, b| {\n  match *a < *b:\n   true: -1\n   false: 1\n })\n",
+         must_contain=("found ':'", "indented ':' blocks are not allowed inside '{ ... }'"), selfhost_strict=True),
+    Case("f060_if_colon_indent_in_brace_e016", "cap", "check", "err:E016",
+         "f(x int) int:\n g = || {\n  if x > 0:\n   return 1\n  0\n }\n g()\n",
+         must_contain=("expected indented block", "indented ':' blocks are not allowed inside '{ ... }'"),
+         selfhost_strict=True),
+    Case("f060_catch_arm_indent_in_brace_e016", "cap", "check", "err:E016",
+         "g() uint!a|b: fail a\nf() uint:\n g() catch {\n  a:\n   1\n  _: 0\n }\n",
+         must_contain=("expected indented block", "indented ':' blocks are not allowed inside '{ ... }'"),
+         allow_extra=("E010",), selfhost_strict=True),
+    Case("f060_multiline_expr_newline_e010", "cap", "check", "err:E010",
+         "f() uint:\n x = 1 +\n  2\n x\n",
+         must_contain=("found newline", "wrap multi-line expressions in '( ... )'"), selfhost_strict=True),
+    Case("f060_else_colon_in_brace_e010", "cap", "check", "err:E010",
+         "import std/vec\nf(xs *vec.Vec<int>):\n xs.sort_by(|a, b| {\n  x = 0\n  else: 1\n })\n",
+         must_contain=("found 'else'", "if c { ... } else { ... }"), selfhost_strict=True),
+    Case(
+        "f060_inline_multi_tag_brace_runtime", "cap", "run", "pass",
+        """_fail(k uint) uint!open|read: if k == 0: fail open elif k == 1: fail read else: 7
+_pick(n uint, b bool=false, x ?uint=none) uint: if b: 2 else: n
+main():
+ x = _fail(0) !open|read {
+  y = 40
+  y + 2
+ }
+ z = _fail(2) !open|read {
+  return
+ }
+ a = false; b = true
+ assert(x == 42 && z == 7 && _pick(1 !a|b 9) == 2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
 ]

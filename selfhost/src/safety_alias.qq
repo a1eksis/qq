@@ -93,6 +93,7 @@ push_keys(sc *SCtx, grp, id uint, is_mut bool, st *State, to_mut bool) uses allo
  sc.al_reads.truncate(m)
 
 push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses alloc:
+ if lambda.push_closure_borrows(sc, grp, r, rm, st, to_mut, true): return
  bef = if to_mut: sc.al_muts.len else: sc.al_grps.len
  push_keys(sc, grp, r, rm, st, to_mut)
  cur_n = if to_mut: sc.al_muts.len else: sc.al_grps.len
@@ -110,9 +111,8 @@ push_recv_borrows(sc *SCtx, grp, r uint, rm bool, st *State, to_mut bool) uses a
   for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=rm})
  if sc.sm.globals.len > 0:
   if !(st.glob_alias.len == 0 && sc.sm.ctx.exprs[r].kind == EK_IDENT && sc.sm.einfo[r].rk != RK_GLOBAL):
-   gs = vec.new<uint>(); expr_globals(sc, r, st, &gs)
+   use gs = vec.new<uint>(); expr_globals(sc, r, st, &gs)
    for i..gs.len { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(gs[i]) pid=0 is_mut=rm}) }
-   gs.close()
 
 _is_iface_or_clos(sm *Sema, t uint) bool: t != NO && (sm.tys[t].kind in K_IFACE,K_CLOSURE)
 
@@ -206,6 +206,7 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
   for i..iv: safety_projection.push_elem(sc, grp, ctx.cargs[ed + i].val, em, st, to_mut)
   return
  if !transfer && !(ty < sm.ty_flags.len && (sm.ty_flags[ty] & 1) != 0): return
+ if lambda.push_closure_borrows(sc, grp, arg, em, st, to_mut, false): return
  if k == EK_IDENT && rk == RK_SELF { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=_vid_rk(sc.self_vid) pid=0 is_mut=em transfer=transfer}); return }
  if k == EK_IDENT && rk == RK_LOCAL:
   v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em transfer=transfer})
@@ -216,9 +217,8 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
  safety_borrow.scratch_owners(sc, arg, st); ow=sc.tmp_own
  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=em})
  if sc.sm.globals.len > 0:
-  gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
+  use gs = vec.new<uint>(); expr_globals(sc, arg, st, &gs)
   for i..gs.len { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(gs[i]) pid=0 is_mut=em}) }
-  gs.close()
 
 _push_arena_own(sc *SCtx, grp, id uint, st *State) uses alloc:
  // Copying a row view can add a lifetime dependency in this argument itself.

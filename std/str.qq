@@ -1,12 +1,11 @@
 /// String inspection, RFC 3629 UTF-8 validation, overflow-checked parsing, hashing and a growable `Buf`.
 
-import std/vec; import std/str_float; import std/str_hex
+import std/vec; import std/str_float; import std/str_hex; import std/str_int
 
-const _U64_MAX_DIV10 = 1844674407370955161
-const _U64_MAX_DIV100M = 184467440737
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
 const _I64_MIN_MAG = 0x8000_0000_0000_0000
 const _U64_MAX = 0xffff_ffff_ffff_ffff
+const _EIGHT_ZEROS = 0x3030_3030_3030_3030
 const _SWAR_ONES = 0x0101_0101_0101_0101
 const _SWAR_HIGH = 0x8080_8080_8080_8080
 const _STACK_SCRATCH = 256
@@ -195,52 +194,53 @@ is_utf8(s str) bool:
  true
 /// 64-bit FNV-1a hash.
 hash(s str) { h=0xcbf29ce484222325; for b in s { h^=b; h*=0x100000001b3 }; h }
-_swar8(d uint) uint:
- a=((d*2561)>>8)&0x00ff_00ff_00ff_00ff
- ((((a*6553601)>>16)&0x0000_ffff_0000_ffff)*0x0000_2710_0000_0001)>>32
 /// Parses exactly eight decimal digits at offset i, without separators.
 read_digits8(s str,i uint) ?uint:
  if i>s.len||s.len-i<8: return none
- d=trust { _u64_le(s.ptr,i) }^0x3030_3030_3030_3030
- if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: none else: _swar8(d)
+ d=trust { _u64_le(s.ptr,i) }^_EIGHT_ZEROS
+ if str_int.nondigits(d)!=0: none else: str_int.swar8(d)
 _parse_u64_slow(p const *byte,n uint)!badint:
- v=0; i=0; has_dig=false
- while n-i>=8&&v<_U64_MAX_DIV100M:
-  d=_u64_le(p,i)^0x3030_3030_3030_3030
-  if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: break
-  v=v*100000000+_swar8(d); has_dig=true; i+=8
- while i<n:
-  b=p[i]; i++
-  if b=='_': continue
-  d=(b-'0') as uint; d<=9 else badint
-  v<_U64_MAX_DIV10||(v==_U64_MAX_DIV10&&d<=5) else badint
-  v=v*10+d; has_dig=true
- has_dig else badint; v
+ // Align the suffix to whole groups. Retain at least one padding byte
+ // so zeros followed only by separators still parse as zero.
+ if n>20:
+  head=_u64_le(p,0)
+  if head==_EIGHT_ZEROS||head==0x5f5f_5f5f_5f5f_5f5f { p+=n&7; n&=~7 }
+ v=0; seen=0
+ while n>=8&&v<str_int.LIMIT8:
+  d=_u64_le(p,0)^_EIGHT_ZEROS
+  if d==0x6f6f_6f6f_6f6f_6f6f { p+=8; n-=8; continue }
+  if str_int.nondigits(d)!=0: break
+  v=v*str_int.SCALE8+str_int.swar8(d); seen=1; p+=8; n-=8
+ if n==0&&seen!=0: return v
+ str_int.finish(p,n,v,seen)?
+_plain_u64(p const *byte,n uint) uint!badint|irregular:
+ n>0 else badint
+ if n<4:
+  x=(p[0]-'0') as uint; y=(p[(n-1)>>1]-'0') as uint; z=(p[n-1]-'0') as uint
+  if x>9||y>9||z>9:
+   sep='_'-'0'; x==sep||y==sep||z==sep else badint
+   fail irregular
+  return (if n==3: x*100 else: 0)+(if n>1: y*10 else: 0)+z
+ if n<=8:
+  // Overlapping digits occupy identical lanes and leading lanes stay zero.
+  d=((str_int.read4(p,0)^0x3030_3030)<<((8-n)*8))|((str_int.read4(p,n-4)^0x3030_3030)<<32)
+  if str_int.nondigits(d)!=0: fail irregular
+  return str_int.swar8(d)
+ hi=_u64_le(p,0)^_EIGHT_ZEROS; lo=_u64_le(p,n-8)^_EIGHT_ZEROS
+ if n<=16:
+  hi<<=(16-n)*8
+  if str_int.nondigits(hi)|str_int.nondigits(lo)!=0: fail irregular
+  return str_int.swar8(hi)*str_int.SCALE8+str_int.swar8(lo)
+ mid=_u64_le(p,n-16)^_EIGHT_ZEROS; hi<<=(24-n)*8
+ if str_int.nondigits(hi)|str_int.nondigits(mid)|str_int.nondigits(lo)!=0: fail irregular
+ prefix=str_int.groups(hi)>>48; rest=str_int.swar8(mid)*str_int.SCALE8+str_int.swar8(lo)
+ prefix<str_int.LIMIT16||(prefix==str_int.LIMIT16&&rest<=str_int.REM16) else badint
+ prefix*str_int.SCALE16+rest
 /// Parses an unsigned decimal integer without allocation. Allows `_` separators and checks overflow.
 parse_u64(s str) uint!badint:
- n=s.len; n>0 else badint
  trust:
-  if n>19: return _parse_u64_slow(s.ptr,n)?
-  p=s.ptr; v=0; i=n
-  if n>=8:
-   d=_u64_le(p,0)^0x3030_3030_3030_3030
-   if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
-   // For 9..15 digits, keep only the prefix before the last eight digits.
-   if n>8:
-    if n<16 { d<<=(16-n)*8 } else { i=16 }
-    v=_swar8(d)*100000000
-    d=_u64_le(p,i-8)^0x3030_3030_3030_3030
-    if ((d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0)!=0: return _parse_u64_slow(p,n)?
-   v+=_swar8(d)
-   if i==n: return v
-  else:
-   v=(p[0]-'0') as uint; i=1
-   if v>9: return _parse_u64_slow(p,n)?
-  for j in i..n:
-   b=p[j]; d=(b-'0') as uint
-   if d<=9: v=v*10+d
-   elif b!='_': fail badint
-  v
+  if s.len>20: return _parse_u64_slow(s.ptr,s.len)?
+  _plain_u64(s.ptr,s.len) catch {irregular: _parse_u64_slow(s.ptr,s.len)?}?
 /// Parses a signed decimal integer without allocation. Checks the full `i64::MIN..=i64::MAX` range.
 parse_i64(s str) int!badint:
  s.len>0 else badint; neg=s[0]=='-'; u=parse_u64(s[(neg as uint)..])?

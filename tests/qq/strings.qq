@@ -112,11 +112,83 @@ test "decimal parsing, separators and exact limits":
  for sample in ["","__","+","-","12a","1234567a","1234567/","1234567:","12345678\xff","18446744073709551616","99999999999999999999"]:
   _=parse_u64(sample) !badint: continue
   trap()
- for sample in ["","+","-","-_","1x","9223372036854775808","-9223372036854775809"]:
+ for sample in ["","+","-","-_","1x","9223372036854775808","-9223372036854775809","18446744073709551615"]:
   _=parse_i64(sample) !badint: continue
   trap()
  assert(parse_u64("12345678")?==12345678 && parse_u64("00000001")?==1 && parse_u64("99999999")?==99999999)
  assert(parse_u64("0000000000000000000012345678")?==12345678 && parse_u64("12345678_90123456")?==1234567890123456)
+
+test "decimal groups on unaligned slices and separators near the limit":
+ s=":18446744073709551615"; value=0
+ for i in 1..s.len:
+  value=value*10+((s[i]-'0') as uint)
+  assert(parse_u64(s[1..i+1])?==value)
+ assert((read_digits8(s,1)??0)==18446744 && (read_digits8(s,13)??0)==9_551_615)
+ assert(read_digits8(s,14)==none && read_digits8("1234_678",0)==none)
+ assert(parse_u64("9999_000000000000000")?==9_999_000_000_000_000_000)
+ assert(parse_i64("999_000000000000000")?==999_000_000_000_000_000)
+ assert(parse_i64("-_9223372036854775808")?==-9223372036854775808)
+ for bad in ["12:4","123\x0045","123456789012345:","0\xff12345678901234567","1844_6744073709551616"]:
+  _=parse_u64(bad) !badint: continue
+  trap()
+
+test "four decimal bytes preserve every separator layout":
+ for mask..16:
+  s byte[8]=['1','_','2','_', '3','4','5','6']
+  n=12
+  for i..4:
+   if mask&(1<<i)!=0: s[4+i]='_'
+   else: n=10*n+3+i
+  assert(parse_u64(s[..] as str)?==n)
+ assert(parse_u64("_0_00___")?==0)
+ assert(parse_u64("00000000_____________")?==0)
+ assert(parse_u64("000000000000000010000")?==10000)
+ assert(parse_u64("_________________1_23")?==123)
+ assert(parse_u64("000000000000000001_23")?==123)
+ assert(parse_i64("-00000000_____________")?==0)
+ assert(parse_i64("-0_1_2_3")?==-123)
+ assert(parse_u64("1844674407370955_1615")?==0xffff_ffff_ffff_ffff)
+ for s in ["________","_____________________","00000000________+____","1_2_0^67","1844674407370955_1616"]:
+  _=parse_u64(s) !badint: continue
+  trap()
+
+test "decimal records at fixed and variable pointer offsets":
+ s=":1234567890123456-0000000000000011_23456789012345"
+ trust:
+  p=s.ptr
+  assert(parse_u64(p[1..17] as str)?==1234567890123456)
+  for i,want in [1234567890123456 as int,-1,123456789012345]:
+   off=1+i*16
+   field=p[off..16+off] as str
+   assert(field==s[off..off+16])
+   assert(parse_i64(p[off..off+16] as str)?==want)
+
+test "decimal signs and range checks at fixed widths":
+ assert(parse_u64("_2")?==2 && parse_u64("3_")?==3)
+ assert(parse_u64("1_9")?==19 && parse_i64("-_7")?==-7)
+ assert((parse_i64("-_") !badint: 1)==1 && (parse_u64("_x_") !badint: 1)==1)
+ s=":-9223372036854775808:-9223372036854775808"
+ for i in [1,22]:
+  assert(parse_i64(s[i..2+i])?==-9 && parse_i64(s[i..i+3])?==-92)
+  assert(parse_i64(s[i..i+4])?==-922 && parse_i64(s[i..i+7])?==-922337)
+  assert(parse_i64(s[i..i+8])?==-9223372 && parse_i64(s[i..i+9])?==-92233720)
+  assert(parse_i64(s[i..i+19])?==-922337203685477580)
+  trust:
+   p=s.ptr
+   assert(parse_i64(p[i..20+i] as str)?==-9223372036854775808)
+   assert(parse_u64(p[i+1..i+20] as str)?==9223372036854775808)
+ assert((parse_i64("9223372036854775808") !badint: 0)==0)
+ assert((parse_i64("-9223372036854775809") !badint: 0)==0)
+ assert((parse_u64("18446744073709551616") !badint: 1)==1)
+
+test "validate every byte of a decimal field including overlaps":
+ b byte[22]
+ for i..b.len: b[i]='1'
+ for n in 1..21:
+  for i in 1..n+1:
+   b[i]=':'
+   assert((parse_u64(b[1..n+1] as str) !badint: 0)==0)
+   b[i]='1'
 
 test "UTF-8 across word boundaries, truncation and invalid scalars":
  assert(is_utf8("")&&is_utf8("hello ASCII 123")&&is_utf8("12345678€")&&!is_utf8("12345678\xe2\x82"))

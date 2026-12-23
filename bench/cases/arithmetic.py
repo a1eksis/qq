@@ -139,6 +139,16 @@ main() uses alloc io:
         selfhost_strict=True,
     ),
     Case(
+        "sl_decimal_ok", "arith", "check", "pass",
+        """import std/str
+!main():
+ _=str.parse_u64("000000000000000001_23")?
+ _=str.parse_i64("-_7")?
+""",
+        check_flags=("--stack-limit", "320"),
+        selfhost_strict=True,
+    ),
+    Case(
         "sl_unreachable_huge_ok", "arith", "check", "pass",
         """huge() uint { b byte[65536]; b[0] as uint }
 rec(n uint) uint: if n == 0: 0 else: rec(n - 1)

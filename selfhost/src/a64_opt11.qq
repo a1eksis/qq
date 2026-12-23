@@ -406,61 +406,7 @@ try_neon_f64_pair(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uses allo
  if p.ilid != NO: _emit_store_i(g, &p, 10, 0)
  st_loc(g, 9, p.jlid, T_U64); _emit_nan_stubs(g, ns.ptr, nn); g.a.patch_cc_here(j_sk0, CC_LS); g.a.patch_cc_here(j_sk2, CC_HS)
  if j_sk3 != NO: g.a.patch_cc_here(j_sk3, CC_LO)
-_load_parse_str(g *AGen, a0 uint) uint uses alloc mem:
- sm = g.sm; cur = a0; e0 = sm.ctx.exprs[a0]
- if e0.kind == EK_CAST && drop_plan.expr_acts(sm, a0).1 == 0 && !drop_plan.has_temp(sm, a0):
-  if sm.is_str_like(sm.einfo[e0.b].ty): cur = e0.b
- ex = sm.ctx.exprs[cur]
- if ex.kind == EK_SLICE && ex.c != NO:
-  bt = sm.einfo[ex.a].ty; bty = sm.tys[bt]
-  if bty.kind == K_PTR && sm.vec_buf_elem(bt) == NO && sm.ty_size(bty.a) == 1 && a64_opt.is_call_free(sm, g.cur_fn, ex.c):
-   bp = a64_reg.pinned_read(g, ex.a); lr = if ex.b == NO: 0 else: a64_reg.pinned_read(g, ex.b)
-   limm = if ex.b == NO: 0 elif lr == 0: a64_reg.small_imm(sm, ex.b) else: 0x1000
-   if bp != 0 && (lr != 0 || limm <= 0xfff):
-    k = 0x1000; ce = sm.ctx.exprs[ex.c]
-    if lr != 0 && ce.kind == EK_BINARY && ce.a == BO_ADD && sm.tys[sm.einfo[ex.c].ty].a == 64 && sm.einfo[ex.b].ty == sm.einfo[ex.c].ty:
-     if a64_reg.pinned_read(g, ce.b) == lr { k = a64_reg.small_imm(sm, ce.c) } elif a64_reg.pinned_read(g, ce.c) == lr { k = a64_reg.small_imm(sm, ce.b) }
-    elif lr == 0 { ch = a64_reg.small_imm(sm, ex.c); if ch <= 0xfff && ch >= limm: k = ch - limm }
-    if k > 0xfff { a64_expr.emit_coerce(g, ex.c, T_U64, 0); if lr != 0: g.a.sub(15, 0, lr) elif limm == 0: g.a.mov_reg(15, 0) else: g.a.sub_imm(15, 0, limm) }
-    if lr != 0: g.a.add(14, bp, lr) elif limm == 0: g.a.mov_reg(14, bp) else: g.a.add_sub_const(14, bp, limm, 16, false)
-    if k == 16: return 16
-    if k <= 0xfff { g.a.movz(15, k, 0) }; return 0
- a64_scan.load_pair(g, cur); 0
 
-_emit_neon_dec16(g *AGen) uint uses alloc:
- g.a.emit(0x6e30a802); g.a.emit(0x1e260050); g.a.cmp_imm(16, 9); j_bad = g.a.reserve()
- g.a.mov_imm64(17, 0x0164016401640164); g.a.fmov_to(true, 4, 17); g.a.mov_imm64(17, 0x0001271000012710); g.a.fmov_to(true, 5, 17)
- g.a.movz(17, 0x010a, 0); g.a.emit(0x4e020e23); g.a.movz(17, 0xe100, 0); g.a.movk(17, 0x05f5, 1)
- g.a.emit(0x4e239c00); g.a.emit(0x4e20bc00); g.a.emit(0x2e24c000); g.a.emit(0x4e60bc00); g.a.emit(0x2e65c000); g.a.emit(0x4ea0bc00)
- g.a.fmov_from(true, 0, 0); g.a.lsr_imm(1, 0, 32); g.a.emit(0x9bb10400); g.a.movz(1, 0, 0); j_bad
-
-/// Inline 1..16-digit ASCII fast path for `std/str.parse_u64`/`parse_i64` (1..7 loop + 8..16 ARMv8.0 NEON SIMD).
-try_inline_parse_int(g *AGen, ex Expr, ei tys.ExprInfo, fid uint) bool uses alloc mem:
- sm = g.sm; f = sm.fns[fid]; if f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return false
- mn = sm.ctx.mods[f.module].name; if mn != "str" && mn != "std_str" && mn != "std/str": return false
- is_sg = if f.name == "parse_u64" && f.ret == T_U64: false elif f.name == "parse_i64" && f.ret == T_I64: true else: return false
- clen = _load_parse_str(g, sm.ctx.cargs[ex.d].val)
- if clen == 16:
-  g.a.emit(0x3dc001c0); g.a.emit(0x4f01e601); g.a.emit(0x6e218400)
-  j_bad = _emit_neon_dec16(g); j_ok = g.a.reserve()
-  g.a.patch_cc_here(j_bad, CC_HI); g.a.movz(15, 16, 0)
-  ts = alloc_tmp(g, 16); fp_addr(g, 0, ts); g.a.stp_off(14, 15, 0, 0); ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, fid, 0, false)
-  g.a.patch_b_here(j_ok); return true
- j_z = g.a.reserve(); g.a.cmp_imm(15, 8); j_ge8 = g.a.reserve()
- g.a.ldr_uoff(1, 14, 1, 0); g.a.sub_imm(1, 1, 0x30); g.a.cmp_imm(1, 9); j_nd0 = g.a.reserve()
- g.a.mov_reg(0, 1); g.a.cmp_imm(15, 1); j_ok1 = g.a.reserve(); g.a.movz(16, 1, 0); g.a.movz(17, 10, 0); lp = g.a.pos()
- g.a.ldr_reg(1, 14, 16, 1); g.a.sub_imm(1, 1, 0x30); g.a.cmp_imm(1, 9); j_nd1 = g.a.reserve()
- g.a.madd(0, 0, 17, 1); g.a.add_imm(16, 16, 1); g.a.cmp(16, 15); g.a.b_cc(CC_LO, (lp as int) - (g.a.pos() as int))
- g.a.patch_cc_here(j_ok1, CC_EQ); g.a.movz(1, 0, 0); j_d1 = g.a.reserve(); g.a.patch_cc_here(j_ge8, CC_HS)
- g.a.cmp_imm(15, 16); j_hi = g.a.reserve(); j_eq16 = g.a.reserve()
- g.a.ldr_uoff(0, 14, 8, 0); g.a.subs_imm(16, 15, 8); g.a.ldr_reg_u(1, 14, 16, 8)
- e30 = encode_logical_imm(0x3030303030303030); g.a.log_imm(0xd2000000, 0, 0, e30); g.a.log_imm(0xd2000000, 1, 1, e30)
- g.a.sub_lsl(17, 31, 16, 3); g.a.lslv(0, 0, 17); g.a.csel(0, 31, 0, CC_EQ); g.a.fmov_to(true, 0, 0); g.a.emit(0x4e181c20); j_j16 = g.a.reserve()
- g.a.patch_cc_here(j_eq16, CC_EQ); g.a.emit(0x3dc001c0); g.a.emit(0x4f01e601); g.a.emit(0x6e218400); g.a.patch_b_here(j_j16)
- j_sbad = _emit_neon_dec16(g); j_d3 = g.a.reserve()
- g.a.patch_cc_here(j_nd0, CC_HI); g.a.patch_cc_here(j_nd1, CC_HI); g.a.cmp_imm(1, 0x2f); j_us = g.a.reserve(); j_ng = NO; if is_sg { g.a.add_imm(16, 1, 3); j_ng = g.a.reserve() }
- g.a.patch_cbz_here(j_z, 15); g.a.mov_imm64(1, pool.fnv1a_32("badint")); j_d2 = g.a.reserve(); g.a.patch_cc_here(j_hi, CC_HI); g.a.patch_cc_here(j_sbad, CC_HI); g.a.patch_cc_here(j_us, CC_EQ); if j_ng != NO { g.a.patch_cbz_here(j_ng, 16) }
- ts = alloc_tmp(g, 16); fp_addr(g, 0, ts); g.a.stp_off(14, 15, 0, 0); ci = g.a.reserve(); g.a.add_fix(FX_FN, ci, fid, 0, false); g.a.patch_b_here(j_d1); g.a.patch_b_here(j_d2); g.a.patch_b_here(j_d3); true
 _eu_lid(sm *tys.Sema, eid, lid uint) bool:
  if eid == NO { return false }; ex = sm.ctx.exprs[eid]; k = ex.kind
  if k <= EK_STR || k == EK_NONE || k == EK_DOTIDENT { return false }; if k == EK_IDENT { return sm.einfo[eid].rk == RK_LOCAL && sm.einfo[eid].r1 == lid }

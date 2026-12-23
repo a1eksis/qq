@@ -1,0 +1,231 @@
+/// ARMv8-A inline decimal parsing. Keep the view in x14:x15 for the library fallback.
+import a64_asm.*; import a64_gen.*; import ast.*; import tys.*
+
+_MAX_I64=0x7fff_ffff_ffff_ffff
+_MAX_U64=0xffff_ffff_ffff_ffff
+_SCALE8=100_000_000
+_SCALE16=10_000_000_000_000_000
+_ZERO=0x3030_3030_3030_3030
+
+pkg hoist(g *AGen,ex Expr,fid uint):
+ if bk_util.str_fn(g.sm,fid,1,true) in "parse_u64","parse_i64":
+  n=_width(g.sm,_arg(g.sm,ex))
+  if n!=NO && n>20: return
+  if n>8: a64_opt3.rec_hc(g,_SCALE8)
+  if n>16: a64_opt3.rec_hc(g,_SCALE16)
+
+_arg(sm *Sema,ex Expr) uint:
+ id=sm.ctx.cargs[ex.d].val; arg=sm.ctx.exprs[id]
+ if arg.kind==EK_CAST && sm.is_str_like(sm.einfo[arg.b].ty) && drop_plan.expr_acts(sm,id).1==0 && !drop_plan.has_temp(sm,id):
+  return arg.b
+ id
+
+_width(sm *Sema,id uint) uint:
+ ex=sm.ctx.exprs[id]; ty=sm.tys[sm.einfo[id].ty]
+ if ex.kind==EK_SLICE: a64_opt3.small_slice_len(sm,ex)
+ elif ex.kind==EK_STR: ex.s.len
+ elif ty.kind==K_ARRAY: ty.b
+ else: NO
+
+// Preserve ordinary coercions and bounds checks. Pinned raw slices can defer a known length.
+_view(g *AGen,id,n uint):
+ sm=g.sm; ex=sm.ctx.exprs[id]
+ if ex.kind==EK_SLICE:
+  bt=sm.einfo[ex.a].ty; ty=sm.tys[bt]
+  if ty.kind==K_PTR && sm.vec_buf_elem(bt)==NO && sm.ty_size(ty.a)==1:
+   if a64_opt3.raw_slice_pair(g,ex,1,n): return
+ a64_scan.load_pair(g,id)
+
+_fallback(g *AGen,fid uint):
+ slot=alloc_tmp(g,16); fp_addr(g,0,slot); g.a.stp_off(14,15,0,0)
+ call=g.a.reserve(); g.a.add_fix(FX_FN,call,fid,0,false)
+
+// Reduce 4 or 8 normalized digits in x0, or 16 in v0 with up to 4 more in v6.
+// The upper half of the first pairwise sum has room for that extra prefix.
+_digits(g *AGen,n uint,signed bool=false) uint:
+ if n<=8: g.a.fmov_to(true,0,0)
+ if n>16: g.a.emit(0x6e266402) // umax.16b v2,v0,v6
+ g.a.emit(if n>16: 0x6e30a842 else: 0x6e30a802) // umaxv.16b
+
+ // Squaring [10,1] gives [100,1], then [10_000,1]. Each pair fits its lane.
+ g.a.movz(17,0x010a,0); g.a.emit(0x4e020e23) // dup.8h
+ g.a.emit(0x4e239c64) // mul.16b
+ if n>4: g.a.emit(0x2e24c085) // umull.8h
+ base=if n>8: a64_reg.load_imm64(g,17,_SCALE8) else: 0
+ g.a.emit(0x4e239c00) // mul.16b
+ if n>16:
+  g.a.emit(0x0e239cc6); g.a.emit(0x4e26bc00) // mul.8b, addp.16b
+  g.a.emit(0x6e24c006); g.a.emit(0x2e24c000); g.a.emit(0x4e66bc00) // umull2, umull, addp
+  g.a.emit(0x0e123c01) // umov w1,v0.h[4]
+ else:
+  g.a.emit(0x4e20bc00); g.a.emit(0x2e24c000); g.a.emit(0x4e60bc00) // addp, umull, addp
+ if n==4: g.a.umov_h0(0,0)
+ else:
+  g.a.emit(0x2e65c000); g.a.emit(0x4ea0bc00) // umull.4s, addp.4s
+  g.a.fmov_from(n>8,0,0)
+  if n>8 { g.a.lsr_imm(16,0,32); g.a.emit(0x9ba04000|(base<<16)) } // umaddl
+
+ g.a.fmov_from(false,16,2)
+ if n>16:
+  // Bound the prefix as well as the maximum byte before combining the groups.
+  g.a.cmp_imm(1,if signed: _MAX_I64/_SCALE16 else: _MAX_U64/_SCALE16)
+  g.a.emit(0xfa499a02) // ccmp x16,#9,#2,ls
+ else: g.a.cmp_imm(16,9)
+ g.a.reserve()
+
+// After the prefix check the multiply fits. Carry tests the final unsigned addition.
+_join(g *AGen,n uint,signed bool) uint:
+ base=a64_reg.load_imm64(g,17,_SCALE16)
+ if !signed && n>=20:
+  g.a.mul(1,1,base); g.a.adds(0,0,1); return g.a.reserve()
+ g.a.madd(0,1,base,0)
+ if !signed || n<19: return NO
+ g.a.mov_imm64(17,_MAX_I64); g.a.add(17,17,2); g.a.cmp(0,17)
+ g.a.reserve()
+
+_tiny(a *Asm,n uint,sign bool) uint:
+ a.ldr_uoff(0,14,1,0); a.sub_imm(0,0,48)
+ if sign: a.csel(0,31,0,CC_EQ)
+ a.cmp_imm(0,9)
+ if n==1: return a.reserve()
+ if n==3:
+  a.ldr_uoff(1,14,1,1); a.sub_imm(1,1,48); a.emit(0xfa499822) // ccmp x1,#9,#2,ls
+ a.ldr_uoff(16,14,1,n-1); a.sub_imm(16,16,48); a.emit(0xfa499a02) // ccmp x16,#9,#2,ls
+ bad=a.reserve(); a.movz(17,10,0)
+ if n==3: a.madd(0,0,17,1)
+ a.madd(0,0,17,16)
+ bad
+
+_load16(a *Asm,off int):
+ a.ldur_q(0,14,off); a.emit(0x4f01e601); a.emit(0x6e211c00) // movi v1.16b,#48 then eor
+
+// The first and last loads overlap only where the digits agree. Turn a leading minus into zero.
+_known(g *AGen,n uint,signed bool) uint:
+ if n<=3: return _tiny(&g.a,n,signed)
+ if n==16:
+  _load16(&g.a,0)
+  if signed:
+   g.a.movz(17,0x1d,0); g.a.csel(17,17,31,CC_EQ) // '-' XOR '0'
+   g.a.fmov_to(true,2,17); g.a.emit(0x6e221c00) // eor.16b
+  return _digits(g,16)
+ w=if n>=8 && n<16: 8 else: 4
+ g.a.ldr_uoff(0,14,w,0)
+ if n>w && n<16:
+  g.a.ldur_w(1,14,w,(n-w) as int)
+  if n<8: g.a.rrr_shift(0xaa000000,0,0,1,0,(n-w)*8)
+ z=encode_logical_imm(_ZERO)
+ g.a.log_imm(if n==4 || n>16: 0x52000000 else: 0xd2000000,0,0,z)
+ if signed:
+  g.a.log_imm(0x92000000,17,0,encode_logical_imm(~255)); g.a.csel(0,17,0,CC_EQ)
+ if n>16:
+  if n<20:
+   shift=(20-n)*8; g.a.emit(0x53000000|((32-shift)<<16)|((31-shift)<<10)) // lsl w0,w0,#shift
+  g.a.fmov_to(false,6,0); _load16(&g.a,(n-16) as int)
+  return _digits(g,20,signed)
+ if n==4 || n==8: return _digits(g,n)
+ g.a.lsl_imm(0,0,(2*w-n)*8)
+ if n<8: return _digits(g,8)
+ g.a.log_imm(0xd2000000,1,1,z)
+ g.a.fmov_to(true,0,0); g.a.emit(0x4e181c20) // mov.d v0[1],x1
+ _digits(g,16)
+
+_sign(a *Asm):
+ a.ldr_uoff(2,14,1,0); a.cmp_imm(2,45); a.cset(2,CC_EQ)
+_negate(a *Asm):
+ a.cmp_imm(2,0); a.emit(0xda800400) // cneg x0,x0,ne
+
+// Retry only a possible separator. The scalar path still has each digit,
+// while a valid vector with separators has maximum byte '_' XOR '0'.
+_invalid(a *Asm,n,overflow uint,signed bool) uint:
+ if n<4:
+  a.movz(17,'_'-'0',0); a.cmp(0,17)
+  if n==3: a.ccmp(1,17,4,CC_NE)
+  a.ccmp(16,17,4,CC_NE)
+ else: a.cmp_imm(16,0x6f)
+ sep=a.reserve()
+ if overflow!=NO: a.patch_cc_here(overflow,if signed: CC_HI else: CC_HS)
+ sep
+
+_bad(a *Asm): a.mov_imm64(1,pool.fnv1a_32("badint"))
+
+_fixed(g *AGen,fid,n uint,signed bool):
+ if n==0 { _bad(&g.a); return }
+ sign=signed && n>1
+ if sign: _sign(&g.a)
+ bad=_known(g,n,sign)
+ overflow=if n>16: _join(g,n,signed) else: NO
+ if sign: _negate(&g.a)
+ g.a.movz(1,0,0); ok=g.a.reserve()
+ g.a.patch_cc_here(bad,CC_HI)
+ if n>1:
+  sep=_invalid(&g.a,n,overflow,signed)
+  _bad(&g.a); failed=g.a.reserve()
+  g.a.patch_cc_here(sep,CC_EQ)
+  g.a.movz(15,n,0); _fallback(g,fid); g.a.patch_b_here(failed)
+ else: _bad(&g.a)
+ g.a.patch_b_here(ok)
+
+// For 2..7 digits the middle halfwords come from 2 and 4 when present, or 0.
+// After left padding, overwrite the last two lanes with the exact suffix.
+_short(g *AGen) uint:
+ g.a.emit(0xd34209f1) // ubfx x17,x15,#2,#1
+ g.a.ldr_uoff(0,14,2,0); g.a.ldr_reg(1,14,17,2)
+ g.a.and_imm(17,16,1,62,0) // (n-2) & 4
+ g.a.ldr_reg_u(17,14,17,2); g.a.ldr_reg_u(16,14,16,2)
+ g.a.rrr_shift(0xaa000000,0,0,1,0,16); g.a.rrr_shift(0xaa000000,0,0,17,0,32)
+ z=encode_logical_imm(_ZERO)
+ g.a.sub_lsl(1,31,15,3); g.a.log_imm(0xd2000000,0,0,z); g.a.log_imm(0xd2000000,16,16,z)
+ g.a.lslv(0,0,1); g.a.emit(0xb3503e00) // bfi x0,x16,#48,#16
+ _digits(g,8)
+
+// For 8..20 digits, slide a table index by n-8 to pad the first 12 lanes on the left.
+// TBL maps 0xff to zero. The low four lanes stay in v6 for the prefix.
+_SLIDE="\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+_wide(g *AGen,signed bool) uint:
+ g.a.emit(0xfc7169c1) // ldr d1,[x14,x17] loads the last eight bytes
+ g.a.and_imm(16,17,1,61,0) // (n-8) & 8
+ g.a.ldr_d_uoff(0,14,0); g.a.ldr_reg_u(0,14,16,8); g.a.emit(0x4e181c00) // mov.d v0[1],x0
+ g.a.emit(0x4f01e607); g.a.emit(0x6e271c00); g.a.emit(0x6e271c21) // movi #48 and eor both
+ ro=intern_ro(g,_SLIDE); a64_rt.emit_ro_addr(&g.a,16,ro); g.a.emit(0x3cf16a02) // ldr q2,[x16,x17]
+ g.a.emit(0x4e020006); g.a.emit(0x6e0620c0); g.a.emit(0x6e180420) // tbl, ext #4, mov.d v0[1],v1[0]
+ _digits(g,20,signed)
+
+pkg try_inline(g *AGen,ex Expr,fid uint) bool:
+ sm=g.sm; name=bk_util.str_fn(sm,fid,1,true); ret=sm.fns[fid].ret
+ if !((name=="parse_u64" && ret==T_U64) || (name=="parse_i64" && ret==T_I64)): return false
+ signed=ret==T_I64
+ if signed && (g.leaf_mask&2048)!=0: return false // x2 must be free for the sign.
+ id=_arg(sm,ex); n=_width(sm,id)
+ if n!=NO && n>20: return false
+ _view(g,id,n)
+ if n<=20 { _fixed(g,fid,n,signed); return true }
+ no_input=NO
+ if signed:
+  no_input=g.a.reserve(); _sign(&g.a)
+  g.a.add(14,14,2); g.a.sub(15,15,2)
+ g.a.subs_imm(16,15,2); multi=g.a.reserve()
+ empty=g.a.reserve()
+ g.a.ldr_uoff(0,14,1,0); g.a.sub_imm(0,0,48); g.a.cmp_imm(0,9); bad1=g.a.reserve()
+ g.a.movz(1,0,0); done1=g.a.reserve()
+ g.a.patch_cc_here(multi,CC_HS)
+ g.a.subs_imm(17,15,8); wide=g.a.reserve()
+ bad7=_short(g); g.a.movz(1,0,0); done7=g.a.reserve()
+ g.a.patch_cc_here(wide,CC_HS); g.a.cmp_imm(15,20); slow=g.a.reserve()
+ bad20=_wide(g,signed); overflow=_join(g,20,signed)
+ g.a.movz(1,0,0); done20=g.a.reserve()
+
+ g.a.patch_cc_here(bad7,CC_HI); g.a.patch_cc_here(bad20,CC_HI)
+ sep=_invalid(&g.a,20,overflow,signed)
+ if signed: g.a.patch_cbz_here(no_input,15)
+ g.a.patch_cc_here(bad1,CC_HI); g.a.patch_cbz_here(empty,15)
+ _bad(&g.a); failed=g.a.reserve()
+
+ // Restore the original view for separators and arbitrarily many leading zeros.
+ g.a.patch_cc_here(slow,CC_HI); g.a.patch_cc_here(sep,CC_EQ)
+ if signed { g.a.sub(14,14,2); g.a.add(15,15,2) }
+ _fallback(g,fid)
+ finish=if signed: g.a.reserve() else: NO
+ g.a.patch_b_here(done1); g.a.patch_b_here(done7); g.a.patch_b_here(done20)
+ if signed { _negate(&g.a); g.a.patch_b_here(finish) }
+ g.a.patch_b_here(failed)
+ true

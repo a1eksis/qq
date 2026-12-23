@@ -106,22 +106,37 @@ try_br_bit_eq(g *AGen, lhs, rhs, op uint, on_true bool) a64_opt.BrFix uses alloc
  if !rc.ok || !lc.ok || rc.v == 0 || rc.v != lc.v || (rc.v & (rc.v - 1)) != 0: return a64_opt.BrFix{idx=NO}
  try_br_tst(g, lhs, if op == BO_EQ: BO_NE else: BO_EQ, on_true)
 
-/// Fast raw-pointer slicing with a pinned base.
-try_raw_slice(g *AGen, ex Expr, esz, d, dst uint) bool uses alloc mem:
+/// A constant width for lo..hi or i..i+k. Never elides evaluation or bounds checks.
+pkg small_slice_len(sm *tys.Sema, ex Expr) uint:
+ if ex.c == NO: return NO
+ lo = if ex.b == NO: 0 else: small_imm(sm, ex.b)
+ if lo <= 0xfff:
+  end = small_imm(sm, ex.c)
+  return if end <= 0xfff && end >= lo: end - lo else: NO
+ offset = bk_util.slice_addend(sm, ex, true)
+ if offset == NO: return NO
+ n = small_imm(sm, offset)
+ if n <= 0xfff: n else: NO
+
+/// Leave a pinned raw slice in x14:x15. A known length needs no register.
+pkg raw_slice_pair(g *AGen, ex Expr, esz, n uint) bool uses alloc mem:
  if ex.c == NO || (esz != 1 && esz != 2 && esz != 4 && esz != 8): return false
  sm = g.sm
  bp = pinned_read(g, ex.a); if bp == 0: return false
  lr = if ex.b == NO: 0 else: pinned_read(g, ex.b)
  limm = if ex.b == NO: 0 elif lr == 0: small_imm(sm, ex.b) else: 0x1000
  if (lr == 0 && limm > 0xfff) || !a64_opt.is_call_free(sm, g.cur_fn, ex.c): return false
- ce = sm.ctx.exprs[ex.c]; len_done = false
- if lr != 0 && ce.kind == EK_BINARY && ce.a == BO_ADD && sm.tys[sm.einfo[ex.c].ty].a == 64 && sm.einfo[ex.b].ty == sm.einfo[ex.c].ty:
-  if pinned_read(g, ce.b) == lr { k = small_imm(sm, ce.c); if k <= 0xfff { g.a.movz(15, k, 0); len_done = true } }
-  elif pinned_read(g, ce.c) == lr { k = small_imm(sm, ce.b); if k <= 0xfff { g.a.movz(15, k, 0); len_done = true } }
- if !len_done { a64_expr.emit_coerce(g, ex.c, tys.T_U64, 0); if lr != 0: g.a.sub(15, 0, lr) elif limm == 0: g.a.mov_reg(15, 0) else: g.a.sub_imm(15, 0, limm) }
+ if n == NO:
+  a64_expr.emit_coerce(g, ex.c, tys.T_U64, 0)
+  if lr != 0: g.a.sub(15, 0, lr) else: g.a.add_sub_const(15, 0, limm, 16, true)
  if lr != 0: a64_chk.emit_scale_add(&g.a, 14, bp, lr, 16, esz)
- elif limm == 0: g.a.mov_reg(14, bp)
  else: g.a.add_sub_const(14, bp, limm * esz, 16, false)
+ true
+
+try_raw_slice(g *AGen, ex Expr, esz, d, dst uint) bool uses alloc mem:
+ n = small_slice_len(g.sm, ex)
+ if !raw_slice_pair(g, ex, esz, n): return false
+ if n != NO: g.a.movz(15, n, 0)
  a64_chk.store_slice(g, d, dst, 14, 15); true
 
 // --- Coalesced 8-byte `LDP` / `STP` & base-shared sequential copy ---

@@ -1,0 +1,67 @@
+import std/h2
+import std/net
+import std/str
+import std/sync
+import std/time
+
+struct Peer: stream *net.TcpStream, mode uint
+
+serve(arg uint) uses alloc io net mem sync:
+ p=arg as *Peer
+ c=p.stream
+ pre byte[24]
+ c.read_exact_timeout(pre[..],2000) !_: return
+ // Wait for the request so the peer delay begins after the send deadline starts.
+ while true:
+  f=h2.read_frame_deadline(c,16384,net.deadline_after(2000) !_: return) !_: return
+  if f.ftype==h2.FT_HEADERS: break
+ if p.mode==1:
+  for _..12:
+   time.sleep_ms(80)
+   h2.write_frame(c,h2.FT_PING,0,0,"12345678") !_: return
+ elif p.mode==2:
+  hdr byte[9]=[0,0,1,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,0,0,0,1]
+  for i..9:
+   time.sleep_ms(80)
+   _=c.write_str(hdr[i..i+1] as str) !_: return
+  _=c.write_str("\x88") !_: return
+  return
+ elif p.mode==3:
+  // Each payload chunk arrives within its own idle timeout, but not the total budget.
+  hdr byte[9]=[0,32,0,99,0,0,0,0,0]
+  _=c.write_str(hdr[..] as str) !_: return
+  chunk=str.repeat("x",4096)
+  time.sleep_ms(100)
+  _=c.write_str(chunk.as_str()) !_: return
+  time.sleep_ms(400)
+  _=c.write_str(chunk.as_str()) !_: return
+ h2.write_frame(c,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,"\x88") !_: return
+
+exercise(mode uint) uses alloc io net mem sync:
+ cfg=h2.default_config()
+ ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,2000)?
+ srv=ln.accept()?
+ p=Peer{stream=&srv mode=mode}
+ t=sync.spawn(serve,(&p) as uint)?
+ r=h2.request("GET","localhost","http","/")
+ timed=false
+ resp=cli.send_timeout(&cfg,&r,100,300) !net { timed=true; h2.H2Resp{} }
+ if mode==0: assert(!timed&&resp.status==200)
+ else:
+  assert(timed&&cli.dead&&cli.c.fd<0)
+  unusable=false
+  _=cli.send_timeout(&cfg,&r,100,300) !badh2 { unusable=true; h2.H2Resp{} }
+  assert(unusable)
+ t.join()
+
+test "HTTP2 request deadline survives PINGs and partial frames":
+ for mode..4: exercise(mode)?
+
+test "HTTP2 rejects invalid timeout before network IO":
+ cfg=h2.default_config()
+ timeouts int[3]=[0,-1,net.MAX_IO_TIMEOUT_MS+1]
+ for ms in timeouts:
+  bad=false
+  _=h2.connect_h2c_timeout("127.0.0.1",1,&cfg,ms) !net { bad=true; h2.H2Conn{} }
+  assert(bad)

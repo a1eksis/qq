@@ -23,7 +23,7 @@ exports.checkReader = async function (bytes) {
       assert.ok(!view.paused && !view.mixed, view.text)
       return view.text
     }
-    const source = 'struct Triple: x,y,z uint\n_submit<F>(t Triple,job F) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n'
+    const source = 'struct Triple: x,y,z uint\n_submit(t Triple,job fn() uint) uint: t.x+job()\ndemo() uint:\n _submit(Triple{x=1 y=2 z=3},move || {\n  4\n })\n'
     const ranges = project(`const TWENTY uint = 20
 _classify(x int) uint:
  match x:
@@ -44,6 +44,150 @@ _select_signed(calls *uint) uint:
     assert.match(ranges, style === 1 ? /qq_match\d+ == TWENTY or qq_match\d+ >= 25 and qq_match\d+ <= 30/ : style === 2 ? /qq_match\d+ === TWENTY \|\| qq_match\d+ >= 25 && qq_match\d+ <= 30/ : /qq_match\d+ == TWENTY \|\| qq_match\d+ >= 25 && qq_match\d+ <= 30/)
     assert.match(ranges, style === 1 ? /elif False:/ : style === 2 ? /else if \(false\)/ : /else if false/)
     assert.match(ranges, style === 1 ? /elif False:\s+return 4\s+else:\s+return 5/ : style === 2 ? /else if \(false\) \{\s+return 4\s+\} else \{\s+return 5/ : /else if false \{\s+return 4\s+\} else \{\s+return 5/)
+    const chained = project('between(a,b,c uint) bool: a<b<c')
+    assert.match(chained, style === 1 ? /return a < b < c/ : /return a < b && b < c/)
+    const effectfulChain = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint) bool:\n 0 < _bump(x) <= 3\n`, style)
+    if (style === 1) assert.match(effectfulChain.text, /0 < _bump\(x\) <= 3/)
+    else {
+      assert.doesNotMatch(effectfulChain.text, /qq \| /)
+      assert.match(effectfulChain.text, /qq_chain\d* := _bump\(x\)|const qq_chain\d* = _bump\(x\)/)
+      assert.match(effectfulChain.text, /<= 3/)
+      if (style === 2) assert.match(effectfulChain.text, /return \(\(\) => \{[\s\S]*?if \(!\([\s\S]*?\)\) \{[\s\S]*?\}\s+return [\s\S]*?\}\)\(\)/)
+    }
+    const finalOperandChain = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint) bool:\n 0 < *x < _bump(x)\n`, style)
+    if (style === 1) assert.match(finalOperandChain.text, /0 < deref\(x\) < _bump\(x\)/)
+    else if (style === 2) {
+      assert.doesNotMatch(finalOperandChain.text, /qq \| /)
+      assert.match(finalOperandChain.text, /0 < deref\(x\) && deref\(x\) < _bump\(x\)/)
+    } else {
+      assert.doesNotMatch(finalOperandChain.text, /qq \| /)
+      assert.match(finalOperandChain.text, /qq_chain\d* := \*x/)
+      assert.match(finalOperandChain.text, /qq_chain\d* < _bump\(x\)/)
+    }
+    const firstOperandChain = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint) bool:\n _bump(x) <= *x < 3\n`, style)
+    assert.doesNotMatch(firstOperandChain.text, /qq \| /)
+    if (style === 3) {
+      assert.match(firstOperandChain.text, /qq_chain\d* := _bump\(x\)/)
+      assert.match(firstOperandChain.text, /qq_chain\d* := \*x/)
+    }
+    const chainCollision = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint, qq_chain uint) bool:\n qq_chain < _bump(x) < 3\n`, style)
+    assert.doesNotMatch(chainCollision.text, /qq \| /)
+    if (style === 3) {
+      assert.match(chainCollision.text, /qq_chain_ := qq_chain/)
+      assert.match(chainCollision.text, /qq_chain\d+ := _bump\(x\)/)
+    }
+    const fallibleChain = read(`_next() uint!read: 1\n_chain() bool!read:\n 0 < _next()? < 3\n`, style)
+    if (style === 3) {
+      assert.match(fallibleChain.text, /qq \| /)
+      assert.doesNotMatch(fallibleChain.text, /propagate\(_next\(\)\)/)
+    } else assert.doesNotMatch(fallibleChain.text, /qq \| /)
+    const tupleIf = project(`_pair(flag uint) (uint,uint):
+ a,b=if flag==0:
+  seen=flag+1
+  (seen,2)
+ elif flag==1:
+  (3,4)
+ else:
+  (5,6)
+ a+b`)
+    assert.match(tupleIf, style === 1 ? /seen = flag \+ 1\s+a, b = \(seen, 2\)\s+elif flag == 1:/ : style === 2 ? /const seen = flag \+ 1\s+\[a, b\] = \[seen, 2\]\s+\} else if \(flag === 1\)/ : /var a uint\s+var b uint\s+if flag == 0 \{\s+seen := flag \+ 1\s+a, b = seen, 2\s+\} else if flag == 1/)
+    const duplicateTuple = read(`_pair(flag bool) (uint,uint):
+ a,a=if flag: (1,2) else: (3,4)
+ (a,a)`, style)
+    if (style === 2) assert.match(duplicateTuple.text, /qq \| /)
+    else assert.doesNotMatch(duplicateTuple.text, /qq \| /)
+    if (style === 3) assert.match(duplicateTuple.text, /var a uint\s+if flag \{\s+a, a = 1, 2/)
+    const expressionCatch = project(`_refill() uint!read: 1
+_check(out *str.Buf,start uint) bool!read:
+ (_refill() !read { out.truncate(start); fail read }) > 0`)
+    assert.doesNotMatch(expressionCatch, /qq \| /)
+    assert.match(expressionCatch, /out\.truncate\(start\)/)
+    assert.match(expressionCatch, style === 1 ? /raise read/ : style === 2 ? /throw \{ tag: "read" \}/ : /return false, errors\.New\("read"\)/)
+    if (style === 3) {
+      assert.match(expressionCatch, /import "errors"/)
+      assert.match(expressionCatch, /if err != nil && \(err\.Error\(\) == "read"\)/)
+      assert.doesNotMatch(expressionCatch, /return false, read/)
+    }
+    const expressionCatchForms = project(`_refill() uint!read: 1
+_assign_catch(out *str.Buf,start uint) bool!read:
+ value = (_refill() !read { out.truncate(start); fail read }) > 0
+ value
+_return_catch(out *str.Buf,start uint) bool!read:
+ return (_refill() !read { out.truncate(start); fail read }) > 0`)
+    assert.doesNotMatch(expressionCatchForms, /qq \| /)
+    assert.equal((expressionCatchForms.match(/out\.truncate\(start\)/g) || []).length, 2)
+    if (style === 3) {
+      assert.match(expressionCatchForms, /func _assign_catch[\s\S]*value := result\d+ > 0/)
+      assert.match(expressionCatchForms, /func _return_catch[\s\S]*return result\d+ > 0, nil/)
+    }
+    const trustedTry = project(`_refill() uint!read: 1
+_read_open() bool!read:
+ n=trust { _refill()? }
+ n>0`)
+    assert.doesNotMatch(trustedTry, /qq \| |if  != nil/)
+    if (style === 3) assert.match(trustedTry, /n, err := _refill\(\)\s+if err != nil \{\s+return false, err/s)
+    const tupleTrust = read(`_pair() (uint,uint)!read: (1,2)
+_use() (uint,uint)!read:
+ value=trust { _pair()? }
+ value
+`, style)
+    if (style === 3) assert.match(tupleTrust.text, /qq \| /)
+    const inlineClosure = project(`struct Input: ptr const *byte, len word
+Input.as_str() str: trust { ptr[..len as uint] as str }
+extern "web_on_text" _web_on_text(id word, cb fn(str), invoke fn(fn(str), const *byte, word)) uses io
+on_text<R>(id word, cb fn(str) R) uses io:
+ invoke = |f fn(str), p const *byte, n word| {
+  input = Input{p, n}
+  f(input.as_str())
+ }
+ trust { _web_on_text(id, cb, invoke) }`)
+    assert.doesNotMatch(inlineClosure, /qq \| /)
+    assert.match(inlineClosure, /input = Input|const input = new Input|input := Input/)
+    assert.match(inlineClosure, /f\(input\.as_str\(\)\)/)
+    if (style === 3) {
+      assert.match(inlineClosure, /func\(qq_callback func\(str\) R\) func\(str\) \{ return func\(qq_callback_arg0 str\) \{ qq_callback\(qq_callback_arg0\) \} \}\(cb\)/)
+      assert.doesNotMatch(inlineClosure, / auto/)
+    }
+    const voidCallback = project(`extern "web" _web(invoke fn(fn(uint),uint)) uses io
+on_text() uses io:
+ invoke=|f fn(uint),x uint| {f(x)}
+ trust { _web(invoke) }`)
+    if (style === 3) {
+      assert.match(voidCallback, /invoke := func\(f func\(uint\), x uint\) \{\s+f\(x\)/)
+      assert.doesNotMatch(voidCallback, /auto/)
+    }
+    const sortBy = project(`import std/vec
+_sort(v vec.Vec<uint>) uses alloc:
+ v.sort_by(|a,b| if *a < *b: -1 elif *a > *b: 1 else: 0)`)
+    assert.match(sortBy, style === 1 ? /v\.sort_by\(\s*lambda a,\s*b:/ : style === 2 ? /v\.sort_by\(\(a, b\) =>/ : /v\.sort_by\(func\(a \/\* readonly \*\/ \*uint, b \/\* readonly \*\/ \*uint\) int/)
+    const localSortBy = project(`import std/vec
+_sort() uses alloc:
+ values=vec.new<uint>()
+ values.sort_by(|a,b| if *a < *b: -1 elif *a > *b: 1 else: 0)`)
+    assert.doesNotMatch(localSortBy, /qq \| /)
+    if (style === 3) assert.match(localSortBy, /values\.sort_by\(func\(a \/\* readonly \*\/ \*uint, b \/\* readonly \*\/ \*uint\) int/)
+    const fieldSortBy = project(`import std/vec
+import std/str
+struct Pair: name str
+struct Box: pairs vec.Vec<Pair>
+Box.sort() uses alloc:
+ pairs.sort_by(|a,b| str.cmp(a.name,b.name))`)
+    assert.doesNotMatch(fieldSortBy, /qq \| /)
+    if (style === 3) assert.match(fieldSortBy, /self\.pairs\.sort_by\(func\(a \/\* readonly \*\/ \*Pair, b \/\* readonly \*\/ \*Pair\) int/)
+    const tupleCallback = project(`extern "web" _web(invoke fn(fn(uint) (uint,uint),uint) (uint,uint)) uses io
+on_text() uses io:
+ invoke=|f fn(uint) (uint,uint),x uint| {f(x)}
+ trust { _web(invoke) }`)
+    if (style === 3) assert.match(tupleCallback, /invoke := func\(f func\(uint\) \(uint, uint\), x uint\) \(uint, uint\) \{\s+return f\(x\)/)
+    const localCallback = project(`_apply(f fn(uint) uint,x uint) uint: f(x)
+_run() uint:
+ invoke = |f fn(uint) uint, x uint| { f(x) }
+ invoke(|n uint| { n+1 }, 2)`)
+    assert.doesNotMatch(localCallback, /qq \| /)
+    if (style === 3) {
+      assert.match(localCallback, /invoke\(func\(n uint\) uint \{\s+return n \+ 1/)
+      assert.doesNotMatch(localCallback, /auto/)
+    }
     assert.match(ranges, style === 1 ? /qq_match\d+ = _next\(calls\)/ : style === 2 ? /const qq_match\d+ = _next\(calls\)/ : /qq_match\d+ := _next\(calls\)/)
     assert.equal((ranges.match(/_next\(/g) || []).length, 2)
     assert.match(ranges, style === 1 ? /qq_match\d+ = _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 and qq_match\d+ <= -1/ : style === 2 ? /const qq_match\d+ = _next_signed\(calls\)\n[ \t]+if \(qq_match\d+ >= -10 && qq_match\d+ <= -1\)/ : /qq_match\d+ := _next_signed\(calls\)\n[ \t]+if qq_match\d+ >= -10 && qq_match\d+ <= -1/)
@@ -69,9 +213,11 @@ _select_signed(calls *uint) uint:
     assert.doesNotMatch(trustShadow, /nonlocal x/)
     if (style === 1) assert.match(trustShadow, /def _qq_trust_\d+_\d+\(\):\n\s+x: uint = 2/)
     else assert.match(trustShadow, style === 2 ? /x: number = 2/ : /var x uint = 2/)
-    const callbackShadow = project('_apply<F>(f F) uint: f()\nf() uint:\n x=1\n _apply(|| { x uint=2; x+=1; x })\n x')
-    assert.doesNotMatch(callbackShadow, /nonlocal x/)
-    if (style === 1) assert.doesNotMatch(callbackShadow, /qq \| /)
+    const callbackShadow = read('_apply<F>(f F) uint: f()\nf() uint:\n x=1\n _apply(|| { x uint=2; x+=1; x })\n x', style)
+    if (style === 3) assert.ok(callbackShadow.mixed)
+    else assert.doesNotMatch(callbackShadow.text, /qq \| /)
+    assert.doesNotMatch(callbackShadow.text, /nonlocal x/)
+    if (style === 1) assert.doesNotMatch(callbackShadow.text, /qq \| /)
     const iface = project('iface Adder:\n add(x int) int\n tag()\niface Empty:')
     assert.doesNotMatch(iface, /qq \| /)
     assert.match(iface, style === 1 ? /class Adder:\s+def add\(self, x: int\) -> int:\s+(?:pass|\.\.\.)\s+def tag\(self\) -> None:/ : style === 2 ? /interface Adder \{\s+add\(x: number\): number;\s+tag\(\): void;\s+\}/ : /type Adder interface \{\s+add\(x int\) int\s+tag\(\)\s+\}/)
@@ -158,7 +304,7 @@ _tuple_values() uint:
 `)
     const tupleCall = style === 1 ? /a, b = _values\(\)/ : style === 2 ? /\[a, b\] = _values\(\)/ : /a, b, err := _values\(\)/
     assert.equal((caughtTuple.match(tupleCall) || []).length, 1)
-    assert.match(caughtTuple, style === 1 ? /except bad:\s+fallback_seen = True\s+a, b = \(1, 2\)\s+except Exception:\s+a, b = \(0, 0\)/ : style === 2 ? /if \(err\.tag === "bad"\) \{\s+fallback_seen = true\s+\[a, b\] = \[1, 2\]/ : /if err == bad \{\s+fallback_seen = true\s+a, b = 1, 2\s+\} else if err != nil \{\s+a, b = 0, 0/)
+    assert.match(caughtTuple, style === 1 ? /except bad:\s+fallback_seen = True\s+a, b = \(1, 2\)\s+except Exception:\s+a, b = \(0, 0\)/ : style === 2 ? /if \(err\.tag === "bad"\) \{\s+fallback_seen = true\s+\[a, b\] = \[1, 2\]/ : /if err != nil && \(err\.Error\(\) == "bad"\) \{\s+fallback_seen = true\s+a, b = 1, 2\s+\} else if err != nil \{\s+a, b = 0, 0/)
     const collision = project(`_keep(c byte) ?bool: true
 
 test "generated signal collision":
@@ -220,7 +366,7 @@ main() uint:
     const work = call => project(`check(n) uint!bad:\n if n==0: fail bad\n n\nf(n) uint!bad:\n _=${call}\n 7`)
     for (const call of ['check(n)', 'check(check(n)?)']) {
       assert.notEqual(work(call), work(call + '?'))
-    const callback = project('sum(n uint) uint:\n total=0\n each(n, move || {\n  total+=1\n  total\n }, 0)\n total')
+    const callback = project('each(n uint, f fn() uint, initial uint) uint: initial\nsum(n uint) uint:\n total=0\n each(n, move || {\n  total+=1\n  total\n }, 0)\n total')
     if (style === 1) assert.match(callback, /def task\(\):\n\s+nonlocal total\n/)
     if (style === 1) {
       const capturedCallback = read('uint=int\n_apply_twice(f,n) { f(n); f(n) }\ntest "capture":\n rc=0; cells=0\n _apply_twice(|v| { rc+=1; cells+=v; if rc==2: cells+=3 },2)\n assert(rc==2&&cells==7)\n', style)

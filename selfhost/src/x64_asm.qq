@@ -37,7 +37,7 @@ XI_SETCC byte = 23; XI_MOVZX8 byte = 24; XI_DEAD byte = 25
 XI_MOV32 byte = 26; XI_UNARY byte = 27; XI_IMUL byte = 28; XI_LEA_IDX byte = 29; XI_JTRAP byte = 30
 
 struct Fix: kind, off, a uint
-struct XInsn: off, len uint, kind, r1, r2, sz, mod byte, aux int
+struct XInsn: off, len word, kind, r1, r2, sz, mod byte, aux int
 
 struct Asm:
  code Buf
@@ -47,18 +47,19 @@ struct Asm:
  fn_p, fn_nres, fn_sf, rec_end uint
  ins Vec<XInsn>
  tmp_code Buf
- noff Vec<uint>
+ noff, lv_in, lv_out, lv_rd, lv_wr Vec<uint>
+ disps Vec<int>
  is_tgt Vec<byte>
 
 asm_new() Asm uses alloc:
- Asm{code=str.buf_with_cap(4096) fixes=vec.with_cap<Fix>(512) last_patch=0xffffffffffffffff overflow=false in_fn=false fn_raw_rbp=false fn_p=0 fn_nres=0 fn_sf=0 rec_end=0 ins=vec.with_cap<XInsn>(256) tmp_code=str.buf_with_cap(1024) noff=vec.with_cap<uint>(256) is_tgt=vec.with_cap<byte>(256)}
+ Asm{code=str.buf_with_cap(4096) fixes=vec.with_cap<Fix>(512) last_patch=0xffffffffffffffff overflow=false in_fn=false fn_raw_rbp=false fn_p=0 fn_nres=0 fn_sf=0 rec_end=0 ins=vec.with_cap<XInsn>(256) tmp_code=str.buf_with_cap(1024) noff=vec.with_cap<uint>(256) lv_in=vec.with_cap<uint>(256) lv_out=vec.with_cap<uint>(256) lv_rd=vec.with_cap<uint>(256) lv_wr=vec.with_cap<uint>(256) disps=vec.with_cap<int>(128) is_tgt=vec.with_cap<byte>(256)}
 
-Asm.close() uses alloc { code.close(); fixes.close(); ins.close(); tmp_code.close(); noff.close(); is_tgt.close() }
+Asm.close() uses alloc { code.close(); fixes.close(); ins.close(); tmp_code.close(); noff.close(); lv_in.close(); lv_out.close(); lv_rd.close(); lv_wr.close(); disps.close(); is_tgt.close() }
 
 Asm._rec(s uint, k, r1, r2, sz byte, aux int) uses alloc:
  if !in_fn: return
- if rec_end < s: ins.push(XInsn{off=rec_end len=s - rec_end kind=XI_RAW})
- ins.push(XInsn{off=s len=code.len - s kind=k r1=r1 r2=r2 sz=sz mod=0 aux=aux})
+ if rec_end < s: ins.push(XInsn{off=rec_end as word len=(s - rec_end) as word kind=XI_RAW})
+ ins.push(XInsn{off=s as word len=(code.len - s) as word kind=k r1=r1 r2=r2 sz=sz mod=0 aux=aux})
  rec_end = code.len
 
 Asm.pos() uint: code.len
@@ -91,7 +92,7 @@ Asm.begin_fl() uses alloc { in_fn = true; fn_p = code.len; fn_nres = 0; fn_sf = 
 Asm.nop() uses alloc:
  if !in_fn || code.len != fn_p + fn_nres:
   in_fn = true; fn_p = code.len; fn_nres = 1; fn_sf = fixes.len; fn_raw_rbp = false; ins.clear()
-  ins.push(XInsn{off=fn_p len=1 kind=XI_PROLOG})
+  ins.push(XInsn{off=fn_p as word len=1 kind=XI_PROLOG})
  else: fn_nres++
  u8(0x90); rec_end = code.len
 Asm.align_nop(al uint) uses alloc:
@@ -366,7 +367,7 @@ _mem_rm_len(base uint, disp int) uint:
  elif disp >= (0 - 128) && disp <= 127: 2 + sib
  else: 5 + sib
 
-xinsn_len(x XInsn) uint:
+xinsn_len(x const *XInsn) uint:
  k = x.kind; r1 = x.r1 as uint; r2 = x.r2 as uint; sz = x.sz as uint
  if k == XI_DEAD: return 0
  if k == XI_JMP32: return 5
@@ -375,7 +376,7 @@ xinsn_len(x XInsn) uint:
  if k == XI_MOV_RR || k == XI_ALU_RR || k == XI_TEST: return 3
  if k == XI_LEA_RIP: return 7
  if k == XI_MOV_RI:
-  if sz == 2: return x.len
+  if sz == 2: return x.len as uint
   v = x.aux as uint
   if v == 0: return _rex_len(false, r1, r1, false) + 2
   if v <= 0xffffffff: return _rex_len(false, 0, r1, false) + 5
@@ -409,9 +410,9 @@ xinsn_len(x XInsn) uint:
  if k == XI_IMUL && sz == 1: return if x.aux >= (0 - 128) && x.aux <= 127: 4 else: 7
  if k == XI_LEAVE: return if x.aux == 0: 1 elif x.aux == 128: 5 else: 8
  if k == XI_RET: return 1
- x.len
+ x.len as uint
 
-xinsn_emit(b *Buf, x XInsn, rel int) uses alloc:
+xinsn_emit(b *Buf, x const *XInsn, rel int) uses alloc:
  k = x.kind; r1 = x.r1 as uint; r2 = x.r2 as uint; sz = x.sz as uint
  if k == XI_DEAD: return
  if k == XI_JMP32 { _b_u8(b, 0xe9); _b_u32(b, rel as uint); return }
@@ -469,7 +470,7 @@ xinsn_emit(b *Buf, x XInsn, rel int) uses alloc:
   elif x.aux == 128 { _b_u8(b, 0x48); _b_u8(b, 0x83); _b_u8(b, 0xed); _b_u8(b, 0x80); _b_u8(b, 0xc9) }
   else { _b_u8(b, 0x48); _b_u8(b, 0x8d); _b_u8(b, 0xa5); _b_u32(b, x.aux as uint); _b_u8(b, 0x5d) }
 
-xinsn_reads(x XInsn) uint:
+xinsn_reads(x const *XInsn) uint:
  k = x.kind; r1 = x.r1 as uint; r2 = x.r2 as uint
  if k == XI_DEAD || k == XI_JMP32 || k == XI_JCC32 || k == XI_JMP8 || k == XI_JCC8 || k == XI_JTRAP || k == XI_LEA_RIP || k == XI_MOV_RI: return 0
  if k == XI_MOV_RR || k == XI_LEA || k == XI_LOAD || k == XI_LOAD_S || k == XI_MOVZX8 || k == XI_MOV32: return 1 << r2
@@ -485,7 +486,7 @@ xinsn_reads(x XInsn) uint:
  if k == XI_RET: return 0xffff ^ ((1 << RCX) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11))
  0xffff
 
-xinsn_writes(x XInsn) uint:
+xinsn_writes(x const *XInsn) uint:
  k = x.kind; r1 = x.r1 as uint
  if k == XI_MOV_RR || k == XI_MOV_RI || k == XI_LEA || k == XI_LEA_RIP || k == XI_LOAD || k == XI_LOAD_S || k == XI_MOVZX8 || k == XI_SETCC || k == XI_MOV32 || k == XI_UNARY || k == XI_IMUL || k == XI_LEA_IDX: return 1 << r1
  if (k == XI_ALU_RR || k == XI_ALU_RI) && (x.sz as uint) != ALU_CMP: return 1 << r1

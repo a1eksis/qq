@@ -308,9 +308,12 @@ std_view_safe(sm *Sema, fi uint) bool:
  f = sm.fns[fi]; m = safety_util.std_short_name(sm.ctx, f.module)
  if m.len == 0: return false
  free = f.recv == NO; sn = if f.recv != NO && f.recv < RECV_ENUM: sm.structs[f.recv].name else: ""
- if m == "str": return free && (f.name in "index_of_byte","last_index_of_byte","eq_ignore_ascii","find","rfind","_skip_run","count","is_utf8","read_digits8","parse_u64")
+ if m == "str": return free && (f.name in "eq","cmp","starts_with","ends_with","contains","index_of_byte","last_index_of_byte","eq_ignore_ascii","find","rfind","_skip_run","count","is_utf8","read_digits8","parse_u64")
  if m == "io": return free && f.name == "_write_all"
  if m == "mem": return sn == "Arena" && f.name == "dup"
+ if m == "bytes": return free && (f.name in "starts_with","ends_with","find_byte","index_of","crc32","crc32_bytes")
+ if m == "json": return free && (f.name in "validate","obj_get","arr_len")
+ if m == "collections": return sn == "StrSet" && (f.name in "has","remove")
  if m == "map": return (free && f.name == "siphash13") || (sn == "StrMap" && (f.name in "get","has","remove")) || (f.recv != NO && f.recv < RECV_ENUM && sm.structs[f.recv].is_mono && sm.structs[f.recv].orig_name == "Map" && (f.name in "get","get_ref","get_mut","has","remove"))
  if m == "fs": return (free && (f.name in "read_into","read_all","read_buf","read_lines","real_path","list_dir","remove_all","write_atomic","write_atomic_ex","walk_dir","_take_buf_str","_free_raw")) || (sn == "File" && (f.name in "read","write","_read_to"))
  if m == "net": return sn == "TcpStream" && (f.name in "write","write_all","write_some","write_str")
@@ -347,9 +350,13 @@ may_keep_view(sc *safety_state.SCtx, fid, slot uint) bool uses alloc mem:
      if safety_util.is_escape_ty0(sm, sm.fparams[ps+p].ty) { todo.push(j); break }
  false
 
-borrow_arg(fc *chk.FnCtx, id uint) bool uses alloc mem io:
+is_format_view_ty(sm *Sema, ty uint) bool:
+ if ty == T_STR: return true
+ ty < sm.tys.len && sm.tys[ty].kind == K_SLICE && sm.tys[ty].flag && sm.tys[ty].a == T_U8
+
+borrow_arg(fc *chk.FnCtx, id, view_ty uint) bool uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx
- if ctx.exprs[id].kind != EK_FSTR: return false
+ if !is_format_view_ty(sm, view_ty) || ctx.exprs[id].kind != EK_FSTR: return false
  ty = sm.einfo[id].ty
  if ty >= sm.tys.len || sm.tys[ty].kind != K_STRUCT: return false
  st = sm.structs[sm.tys[ty].a]
@@ -364,7 +371,7 @@ borrow_arg(fc *chk.FnCtx, id uint) bool uses alloc mem io:
   fc.record_call(cf); _add_calls(sm, id, cf, NO); sm.einfo[id].r2 = cf
  kb byte[128]
  stack = st.f_n == 3 && st.size == 24 && sm.sfields[st.f_s+2].name == "cap" && sm.sfields[st.f_s+2].off == 16 && sm.sfields[st.f_s+2].ty == T_U64 && sm.const_map.has(pool.key_mi_buf(kb, st.module, "_STACK_SCRATCH", &ctx.sp))
- sm.einfo[id].ty = T_STR; sm.einfo[id].r3 = if stack: FSTR_STACK else: FSTR_VIEW
+ sm.einfo[id].ty = view_ty; sm.einfo[id].r3 = if stack: FSTR_STACK else: FSTR_VIEW
  true
 
 _receiver(sm *Sema, ex Expr) bool uses mem:

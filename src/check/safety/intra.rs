@@ -1,6 +1,7 @@
 //! Intra-aggregate field self-borrow tracking (`s.view = s.b.as_str()`, `s.bind()`, `s.b.reserve(...)`).
 use super::*;
 use super::super::safety_pointer::ADDRESS;
+pub(in super::super) use super::intra_sum::IntraSummaries;
 
 pub(super) const ANY_OFF: usize = usize::MAX;
 
@@ -55,59 +56,6 @@ impl IntraBorrow {
     pub(in super::super) fn has_live_edge(&self, off: usize, sz: usize, elem: usize) -> bool {
         self.edges.iter().any(|e| e.elem == elem && (off == ANY_OFF || ranges_overlap(e.dst, e.dst_sz, off, sz)))
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in super::super) struct IntraSumEdge { pub dst: usize, pub dst_sz: usize, pub src: usize, pub src_sz: usize, pub arena: bool }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in super::super) struct IntraSumMut { pub off: usize, pub sz: usize, pub arena: bool }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in super::super) struct IntraSumRead { pub off: usize, pub sz: usize }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in super::super) struct IntraSumSwap { pub a: usize, pub a_sz: usize, pub b: usize, pub b_sz: usize }
-
-#[derive(Clone, PartialEq, Eq, Default)]
-pub(in super::super) struct IntraSummary {
-    pub edges: Vec<IntraSumEdge>, pub muts: Vec<IntraSumMut>, pub reads: Vec<IntraSumRead>, pub swaps: Vec<IntraSumSwap>,
-    pub mut_all: bool, pub mut_all_arena: bool, pub read_all: bool,
-}
-
-impl IntraSummary {
-    pub(in super::super) fn is_empty(&self) -> bool {
-        self.edges.is_empty() && self.muts.is_empty() && self.reads.is_empty() && self.swaps.is_empty() && !self.mut_all && !self.read_all
-    }
-    pub(super) fn push_edge(&mut self, e: IntraSumEdge) {
-        if e.dst == e.src { return; }
-        if let Some(x) = self.edges.iter_mut().find(|x| x.dst == e.dst && x.src == e.src && x.arena == e.arena) {
-            x.dst_sz = x.dst_sz.max(e.dst_sz); x.src_sz = x.src_sz.max(e.src_sz);
-        } else { self.edges.push(e); }
-    }
-    pub(super) fn push_mut(&mut self, off: usize, sz: usize, arena: bool) {
-        if let Some(m) = self.muts.iter_mut().find(|m| m.off == off) { m.arena |= arena; m.sz = m.sz.max(sz); }
-        else { self.muts.push(IntraSumMut { off, sz, arena }); }
-    }
-    pub(super) fn push_read(&mut self, off: usize, sz: usize) {
-        if let Some(r) = self.reads.iter_mut().find(|r| r.off == off) { r.sz = r.sz.max(sz); }
-        else { self.reads.push(IntraSumRead { off, sz }); }
-    }
-    pub(super) fn push_swap(&mut self, a: usize, a_sz: usize, b: usize, b_sz: usize) {
-        if a == b { return; }
-        let s = if a < b { IntraSumSwap { a, a_sz, b, b_sz } } else { IntraSumSwap { a: b, a_sz: b_sz, b: a, b_sz: a_sz } };
-        if !self.swaps.contains(&s) { self.swaps.push(s); }
-    }
-    pub(in super::super) fn merge_from(&mut self, other: &Self) {
-        for &e in &other.edges { self.push_edge(e); }
-        for &m in &other.muts { self.push_mut(m.off, m.sz, m.arena); }
-        for &r in &other.reads { self.push_read(r.off, r.sz); }
-        for &s in &other.swaps { self.push_swap(s.a, s.a_sz, s.b, s.b_sz); }
-        self.mut_all |= other.mut_all; self.mut_all_arena |= other.mut_all_arena; self.read_all |= other.read_all;
-    }
-}
-
-#[derive(Default)]
-pub(in super::super) struct IntraSummaries {
-    pub fn_slot: FxMap<(FnId, usize), IntraSummary>,
-    pub iface_slot: FxMap<(IfaceId, usize, usize), IntraSummary>,
 }
 
 pub(super) fn push_src(out: &mut Vec<(usize, usize, bool)>, o: usize, sz: usize, ar: bool) {
@@ -373,10 +321,10 @@ impl Checker<'_> {
     pub(in super::super) fn intra_record_assign(&self, arena: &Arena, target: ExprId, value: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {
         let Some(pl) = self.intra_field_place(arena, target, sc) else { return };
         let bases = self.intra_bases(pl.vid, st);
-        for &b in &bases { if let Some(ib) = st.intra.get_mut(&b) { ib.clear_dst_range(pl.off, pl.sz, pl.elem); } }
         let mut xfer = IntraBorrow::default();
         self.collect_transferred_intra(arena, value, if pl.elem == 0 { pl.off } else { 0 }, (pl.elem > 0).then_some(pl.elem), sum, sc, st, &mut xfer, 0);
         let srcs = self.intra_collect_for(arena, value, &bases, pl.elem, sum, sc, st);
+        for &b in &bases { if let Some(ib) = st.intra.get_mut(&b) { ib.clear_dst_range(pl.off, pl.sz, pl.elem); } }
         self.apply_intra_write(&bases, pl, &srcs, &xfer, false, st);
     }
 
@@ -421,18 +369,32 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn intra_invalidate_off(&self, st: &mut State, v: VarId, off: usize, size: usize, elem: usize, arena_mut: bool, span: Option<Span>) -> Vec<(usize, usize)> {
+    pub(in super::super) fn intra_invalidate_off(&self, st: &mut State, v: VarId, off: usize, size: usize, elem: usize, arena_mut: bool, span: Option<Span>) -> Vec<(usize, usize)> {
         let Some(ib) = st.intra.get_mut(&v) else { return Vec::new() };
-        let newly: Vec<(usize, usize)> = ib.edges.iter().filter(|e| e.elem == elem && (!e.arena || arena_mut) && ranges_overlap(e.src, e.src_sz, off, size)).map(|e| (e.dst, e.dst_sz)).collect();
-        for &(d, dsz) in &newly { ib.add_inv(IntraInv { dst: d, dst_sz: dsz, elem, span }); }
-        newly
+        let newly: Vec<(usize, usize, usize)> = ib.edges.iter()
+            .filter(|e| (elem == ANY_OFF || e.elem == elem) && (!e.arena || arena_mut) && ranges_overlap(e.src, e.src_sz, off, size))
+            .map(|e| (e.dst, e.dst_sz, e.elem)).collect();
+        for &(d, dsz, em) in &newly { ib.add_inv(IntraInv { dst: d, dst_sz: dsz, elem: em, span }); }
+        newly.into_iter().map(|(d, dsz, _)| (d, dsz)).collect()
     }
 
-    pub(in super::super) fn intra_invalidate_target(&self, arena: &Arena, target: ExprId, arena_mut: bool, sc: &SCtx, st: &mut State, span: Span) {
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn intra_invalidate_target(&self, arena: &Arena, target: ExprId, arena_mut: bool, sum: &SafetySummaries, sc: &SCtx, st: &mut State, span: Span) {
         if st.intra.is_empty() { return; }
         if let Some(pl) = self.intra_field_place(arena, target, sc) {
             for b in self.intra_bases(pl.vid, st) { self.intra_invalidate_off(st, b, pl.off, pl.sz, pl.elem, arena_mut, Some(span)); }
             return;
+        }
+        let is_deref = matches!(arena.get_expr(peel_casts(arena, target)).0, Expr::Deref(_));
+        let is_ptr = self.is_ty(target, |t| matches!(t, Ty::Ptr { .. }));
+        if self.local_root_vid(arena, target, sc).is_none() || is_deref || is_ptr {
+            let mut ty = self.expr_ty[target.0 as usize];
+            while ty != NO_TY { if let Ty::Ptr { inner, .. } = *self.types.get(ty) { ty = inner; } else { break; } }
+            if ty != NO_TY && sum.is_owning_ty(&self.types, ty) {
+                let mut owns = FxSet::default();
+                self.collect_place_owners(arena, target, sum, sc, st, &mut owns);
+                for v in owns { self.intra_invalidate_off(st, v, ANY_OFF, 0, ANY_OFF, arena_mut, Some(span)); }
+            }
         }
         if arena_mut && let Some(v) = self.local_root_vid(arena, target, sc) {
             for b in self.intra_bases(v, st) { self.intra_invalidate_off(st, b, ANY_OFF, 0, 0, true, Some(span)); }

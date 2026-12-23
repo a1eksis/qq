@@ -1,6 +1,6 @@
 /// Intra-aggregate field self-borrow tracking (`s.view = s.b.as_str()`, `s.bind()`, `s.b.reserve(...)`).
 import ast.*; import safety_state.*; import safety_util.*; import tys.*
-import safety_pointer; import safety_flags; import safety_sum; import safety_arena; import safety_names; import safety_intra_sum
+import safety_borrow; import safety_pointer; import safety_flags; import safety_sum; import safety_arena; import safety_names; import safety_intra_sum; import safety_intra_apply
 
 ANY_OFF = NO
 
@@ -8,7 +8,7 @@ struct IntraPlace: ok bool, vid, off, sz, elem uint
 struct IntraEdge: vid, dst, dst_sz, src, src_sz, elem uint, arena bool
 struct IntraInv: vid, dst, dst_sz, elem uint, loc SourceLoc
 struct IntraLocal: vid, own, src, src_sz, elem uint, arena bool
-struct IntraSumEdge: dst, dst_sz, src, src_sz uint, arena bool
+struct IntraSumEdge: dst, dst_sz, src, src_sz uint, arena, invalid bool
 struct IntraSumMut: off, sz uint, arena bool
 struct IntraSumRead: off, sz uint
 struct IntraSumSwap: a, a_sz, b, b_sz uint
@@ -309,10 +309,10 @@ _apply_write(bs const *Vec<uint>, pl IntraPlace, srcs const *Vec<IntraSrc>, es c
 record_assign(sc *SCtx, target, value uint, st *State) uses alloc:
  pl = field_place(sc, target); if !pl.ok: return
  use bs = vec.new<uint>(); bases(pl.vid, st, &bs)
- for b in bs: clear_dst_range(st, b, pl.off, pl.sz, pl.elem)
  use es = vec.new<IntraEdge>(); use ivs = vec.new<IntraInv>(); use srcs = vec.new<IntraSrc>()
  collect_transferred(sc, value, if pl.elem == 0: pl.off else: 0, if pl.elem > 0: pl.elem else: NO, st, &es, &ivs, 0)
  _collect_for(sc, value, &bs, pl.elem, st, &srcs)
+ for b in bs: clear_dst_range(st, b, pl.off, pl.sz, pl.elem)
  _apply_write(&bs, pl, &srcs, &es, &ivs, false, st)
 
 record_store(sc *SCtx, dst_place, src_val uint, arena_only bool, st *State) uses alloc:
@@ -359,12 +359,12 @@ pkg record_swap(sc *SCtx, recv, arg uint, st *State) uses alloc:
  if p2.ok: record_store(sc, other, recv, false, st)
 
 pkg invalidate_off(st *State, v, off, sz, elem uint, arena_mut bool, loc SourceLoc, out_d ?*Vec<uint>=none, out_sz ?*Vec<uint>=none) uses alloc:
- use hd = vec.new<uint>(); use hsz = vec.new<uint>()
+ use hd = vec.new<uint>(); use hsz = vec.new<uint>(); use hem = vec.new<uint>()
  for e in st.intra_e:
-  if e.vid != v || e.elem != elem || (e.arena && !arena_mut): continue
-  if ranges_overlap(e.src, e.src_sz, off, sz) { hd.push(e.dst); hsz.push(e.dst_sz) }
+  if e.vid != v || (elem != ANY_OFF && e.elem != elem) || (e.arena && !arena_mut): continue
+  if ranges_overlap(e.src, e.src_sz, off, sz) { hd.push(e.dst); hsz.push(e.dst_sz); hem.push(e.elem) }
  for i..hd.len:
-  _=add_inv(st, IntraInv{vid=v dst=hd[i] dst_sz=hsz[i] elem=elem loc=loc})
+  _=add_inv(st, IntraInv{vid=v dst=hd[i] dst_sz=hsz[i] elem=hem[i] loc=loc})
   if od = out_d: if osz = out_sz { od.push(hd[i]); osz.push(hsz[i]) }
 
 invalidate_target(sc *SCtx, target uint, arena_mut bool, st *State, fi, ln, col uint) uses alloc:
@@ -374,6 +374,16 @@ invalidate_target(sc *SCtx, target uint, arena_mut bool, st *State, fi, ln, col 
   use bs = vec.new<uint>(); bases(pl.vid, st, &bs)
   for b in bs: invalidate_off(st, b, pl.off, pl.sz, pl.elem, arena_mut, loc)
   return
+ pt = peel_casts(sc.sm.ctx, target)
+ is_deref = sc.sm.ctx.exprs[pt].kind == EK_DEREF
+ is_ptr = sc.sm.einfo[target].ty != NO && sc.sm.is_ptr(sc.sm.einfo[target].ty)
+ if local_root_vid(sc.sm, target) == NO || is_deref || is_ptr:
+  ty = sc.sm.einfo[target].ty
+  while ty != NO && sc.sm.is_ptr(ty): ty = sc.sm.tys[ty].a
+  if ty != NO && sc.sum.is_owning_ty(sc.sm, ty):
+   use owns = vec.new<uint>()
+   safety_borrow.collect_place_owners(sc, target, st, &owns)
+   for v in owns: invalidate_off(st, v, ANY_OFF, 0, ANY_OFF, arena_mut, loc)
  if arena_mut:
   v = local_root_vid(sc.sm, target)
   if v != NO:
@@ -427,6 +437,6 @@ _escapes(sc *SCtx, id uint, st const *State, d uint) bool uses alloc:
 
 expr_escapes(sc *SCtx, id uint, st const *State) bool uses alloc: _escapes(sc, id, st, 0)
 compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses alloc mem: safety_intra_sum.compute(fc, sum, ord)
-apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_sum.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
-apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_sum.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st)
-apply_fnptr(sc *SCtx, id, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_sum.apply_fnptr(sc, id, ed, eival, fi, ln, col, st)
+apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
+apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st)
+apply_fnptr(sc *SCtx, id, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_fnptr(sc, id, ed, eival, fi, ln, col, st)

@@ -337,7 +337,7 @@ _dec_block_inner(dt *DynTable,data str,max_hdrs,max_bytes uint,out *str.Buf,hdrs
   if (b&0xe0)==0x20:
    if cnt!=0||updates==2: return false
    ns=dec_int(data,&pos,5) else return false
-   if (updates==1&&ns<dt.max_size)||!dt.set_max(ns): return false
+   if !dt.set_max(ns): return false
    updates++; continue
   if cnt>=max_hdrs: return false
   inc=(b&0xc0)==0x40; pb=if inc: 6 else: 4
@@ -402,7 +402,7 @@ test "hpack int codec, static/dynamic table, huffman, and roundtrip":
  c41="\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
  hb=str.buf_new(); hh=vec.new<Hdr>(); decode_block(c41,8,&hb,&hh)?
  hps=hb.as_str(); assert(hh.len==4&&hdr_name(hps,hh[3])==":authority"&&hdr_val(hps,hh[3])=="www.example.com")
- for s in ["\x80","\xc0","\x82\x20","\x21\x20","\x20\x21\x22","\x01\x81\x00","\x01\x81\xff","\x01\x84\xff\xff\xff\xff"]:
+ for s in ["\x80","\xc0","\x82\x20","\x20\x21\x22","\x01\x81\x00","\x01\x81\xff","\x01\x84\xff\xff\xff\xff"]:
   assert(_hpack_bad(s,8))
  assert(_hpack_bad(c41,2))
  bomb=str.buf_new(); big=str.buf_new(); for _..500: big.push_byte('a')
@@ -431,6 +431,17 @@ test "hpack RFC 7541 edge cases: overflow, size updates, huffman EOS, eviction":
  dt_sg=dyn_table(4096); ob_sg=str.buf_new(); oh_sg=vec.new<Hdr>()
  decode_block_dyn(&dt_sg,sg.as_str(),8,&ob_sg,&oh_sg)?
  assert(dt_sg.max_size==128&&dt_sg.size==34&&oh_sg.len==1)
+ sd=str.buf_new(); enc_int(&sd,5,0x20,128); enc_int(&sd,5,0x20,64)
+ dt_sd=dyn_table(4096); ob_sd=str.buf_new(); oh_sd=vec.new<Hdr>(); decode_block_dyn(&dt_sd,sd.as_str(),8,&ob_sd,&oh_sd)?
+ assert(dt_sd.max_size==64&&dt_sd.size==0&&oh_sd.len==0)
+ fixed byte[4] = [0x3f,0x61,0x3f,0x21]
+ dt_fixed=dyn_table(4096); ob_fixed=str.buf_new(); oh_fixed=vec.new<Hdr>(); fixed_ok=true
+ decode_block_dyn(&dt_fixed,fixed[..] as str,8,&ob_fixed,&oh_fixed) !badhpack: fixed_ok=false
+ assert(fixed_ok&&dt_fixed.max_size==64&&dt_fixed.size==0&&oh_fixed.len==0)
+ szh=str.buf_new(); enc_int(&szh,5,0x20,64); enc_lit_inc(&szh,0,"a","b"); enc_int(&szh,5,0x20,32)
+ assert(_hpack_bad(szh.as_str(),8))
+ szl=str.buf_new(); enc_int(&szl,5,0x20,4097); assert(_hpack_bad(szl.as_str(),8))
+ sz3=str.buf_new(); enc_int(&sz3,5,0x20,128); enc_int(&sz3,5,0x20,64); enc_int(&sz3,5,0x20,32); assert(_hpack_bad(sz3.as_str(),8))
  // Huffman EOS (both mid-string & tail), >7-bit padding, non-1s padding, Huffman bomb limit.
  for bad_h in ["\x00\x01a\x81\x03","\x00\x01a\x82\xfd\xff","\x00\x01a\x82\x07\xff","\x00\x01a\x84\xff\xff\xff\xfe","\x00\x01a\x81\xfe","\x00\x01a\x84\xff\xff\xff\xf0","\x00\x01a\x88\xff\xff\xff\xff\x00\x00\x00\x00"]:
   assert(_hpack_bad(bad_h,8))

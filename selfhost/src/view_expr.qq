@@ -4,7 +4,7 @@ import ast.*
 const PY=1
 const JS=2
 const GO=3
-struct Binding: name str,ty uint,iterator bool
+struct Binding: name str,ty uint,iterator bool,lambda uint,has_lambda bool,vec_elem uint,has_vec_elem bool
 struct Site: view,source,size uint
 struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
 
@@ -21,14 +21,14 @@ struct View:
  py_task str
  py_closure uint
  lang,depth,seen uint
- raw,go_fallible,optional_result bool
+ raw,go_fallible,optional_result,go_errors,go_errors_imported bool
  comments Vec<uint>
  else_at Vec<uint>
  writes Vec<uint>
  tests,block_start,js_start,go_ret,go_expected,py_suffix,go_prefix uint
  names Vec<Binding>
  globals,py_writes,py_nonlocals,py_captures,result_names,source_names Vec<str>
- receiver,fields_of,go_err,go_result,js_err str
+ receiver,fields_of,go_err,go_result,js_err,go_error_pkg str
  replace_name str
  replace_id uint
  replace_optional bool
@@ -278,15 +278,6 @@ View.binary(e Expr,outer uint,tight bool=false) uses alloc:
  else: _op(e.a,tight&&prec>=4&&!view_go.clash(tree,e))
  expr(e.c,_operand_prec(e.a,e.c,prec+1),lang==GO&&(tight||view_go.tighter(tree,e.c,prec)))
  if whole||wrap: put(")")
-
-// Only repeat reads of simple names, fields and indices, never calls.
-View.simple(id uint) bool:
- with tree
- e=exprs[id]
- if e.kind==EK_FIELD: return simple(e.a)
- if e.kind==EK_INDEX&&!e.flag: return simple(e.a)&&simple(e.b)
- e.kind in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_STR,EK_DOTIDENT
-
 View.binding(name str) ?Binding:
  for i..names.len:
   x=names[names.len-1-i]
@@ -296,7 +287,6 @@ View.known(name str) bool: binding(name)!=none
 has_name(items const []str,name str) bool:
  for k in items: if k==name: return true
  false
-
 // A local declaration inside a projected closure shadows an outer capture.
 block_declared(ctx const *Ctx,start,count uint,name str) bool:
  for i..count:
@@ -362,9 +352,15 @@ View.call(e Expr,tight bool=false,wrapper str="") uses alloc:
    else {put("/* ");put(a.name);put(" */ ")}
   arg=exprs[a.val]
   if arg.kind==EK_DOTIDENT {view_names.variant(self,arg.s,view_names.parameter(self,e,i));continue}
-  if lang==GO&&arg.kind==EK_LAMBDA&&!arg.flag:
+  if lang==GO:
    sig=view_names.parameter(self,e,i)
-   if sig<tys.len&&tys[sig].kind in TE_FNPTR,TE_CLOSURE&&tys[sig].b==arg.b {view_lit.callback(self,arg,sig);continue}
+   if view_names.go_discard_callback(self,a.val,sig): continue
+   if arg.kind==EK_LAMBDA&&!arg.flag&&sig<tys.len&&tys[sig].kind in TE_FNPTR,TE_CLOSURE&&tys[sig].b==arg.b {view_lit.callback(self,arg,sig);continue}
+   if arg.kind==EK_LAMBDA&&!arg.flag:
+    elem=view_names.go_sort_by_element(self,e)
+    if elem!=NO:
+     view_lit.callback(self,arg,NO,elem,true)
+     continue
   expected=if lang==GO: view_names.parameter(self,e,i) else: NO
   old_expected=go_expected;go_expected=expected
   expr(a.val,0,lang==GO&&(tight||e.ival>1))
@@ -377,18 +373,18 @@ View._recover(e Expr):
  with tree
  if e.c!=1 {raw=true;return}
  arm=carms[e.b]
- if arm.tag_n!=1||arm.b_n!=1 {raw=true;return}
+ if arm.tag_n>1||arm.b_n!=1 {raw=true;return}
  st=stmts[ids[arm.b_s]]
  if st.kind!=SK_EXPR {raw=true;return}
+ tag=if arm.tag_n==0: "_" else: strs[arm.tag_s]
  if lang==GO&&view_go.immediate(tree,st.a):
-  put("onError(");expr(e.a);put(", ");put(strs[arm.tag_s]);put(", ");expr(st.a);put(")");return
+  put("onError(");expr(e.a);put(", ");put(tag);put(", ");expr(st.a);put(")");return
  callback=style("lambda: ","() => ","func() auto { return ")
  put(style("on_error(","onError(","onError("));put(callback);expr(e.a)
  put(if lang==GO: " }, " else: ", ")
- if lang==JS {put("\"");put(strs[arm.tag_s]);put("\"")} else: put(strs[arm.tag_s])
+ if lang==JS {put("\"");put(tag);put("\"")} else: put(tag)
  put(", ")
  put(callback);expr(st.a,if lang==JS: 1 else: 0);put(if lang==GO: " })" else: ")")
-
 View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  with tree
  if raw||id==NO: return
@@ -414,6 +410,8 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  elif k in EK_CHAR,EK_FLOAT: doc_expr.write(tree,id,0,&out)
  elif k==EK_BINARY: binary(e,outer,tight)
  elif k==EK_IN: view_lit.membership(self,id,outer)
+ elif k==EK_CHAINED&&lang==GO&&!view_chain.go_simple(tree,id): raw=true
+ elif k==EK_CHAINED&&lang!=PY&&view_chain.effectful(tree,e,lang): view_chain.render(self,e)
  elif k==EK_CHAINED:
   if outer>0: put("(")
   for i..e.b:
@@ -421,7 +419,7 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    if i>0: _op(ids[e.c+i-1])
    expr(el,if lang==JS: 8 else: 4)
    if lang!=PY&&i>0&&i+1<e.b:
-    if !simple(el) {raw=true;return}
+    if !view_names.chain_repeatable(self,el) {raw=true;return}
     put(" && ");expr(el)
   if outer>0: put(")")
  elif k==EK_FIELD:
@@ -489,8 +487,8 @@ View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
    expr(e.b);put(if lang==PY: ")" else: " })")
  elif k==EK_TRUST&&e.b==1:
   st=stmts[ids[e.a]]
-  if st.kind!=SK_EXPR {raw=true;return}
-  put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")
+  if st.kind!=SK_EXPR||(st.kind==SK_EXPR&&exprs[st.a].kind in EK_CATCH,EK_TRY) {view_trust.expression(self,e)}
+  else {put(if e.flag: "trust_arena(" else: "trust(");expr(st.a);put(")")}
  elif k==EK_TRUST: view_trust.expression(self,e)
  elif k==EK_DOTIDENT: view_names.variant(self,e.s)
  elif k==EK_INDEX&&e.flag {helper("get_optional");expr(e.a);put(", ");expr(e.b);put(")")}

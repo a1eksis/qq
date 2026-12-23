@@ -252,6 +252,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
+        if !st.intra.is_empty() && skip.is_some() && skip != Some(owner) { self.intra_invalidate_off(st, owner, usize::MAX, 0, usize::MAX, true, Some(span)); }
         self.invalidate_field(sc, st, (owner, None), skip.map(|v| Writer::Local(v, None)), key, span, None, false, None);
     }
 
@@ -294,11 +295,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_arena_owner(&self, st: &mut State, owner: VarId, skip: Option<VarId>, site: Option<Span>) {
-        for (&s, owners) in &st.arena_borrows {
-            if s != owner && skip != Some(s) && owners.contains(&owner) {
-                record_invalidation(&mut st.invalidated, s, owner, site);
-            }
-        }
+        for (&s, owners) in &st.arena_borrows { if s != owner && skip != Some(s) && owners.contains(&owner) { record_invalidation(&mut st.invalidated, s, owner, site); } }
     }
 
     /// Walk through arbitrary `Field`/`Deref`/`Index` chains and invalidate `owner` + `borrows` of any dereferenced ptr.
@@ -322,7 +319,7 @@ impl Checker<'_> {
             self.affect_pointers(arena, target, key, span, sum, sc, st, None);
         }
         if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
-        if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sc, st, span); }
+        if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sum, sc, st, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
         let index = if !sc.index_roots.is_empty() {
             self.index_slot(arena, target, sc, st, false).map(|s| s.1)
@@ -435,7 +432,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {
-        if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
+        if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
         if st.arena_borrows.is_empty() { return; }
         let mut owns = FxSet::default();
         self.collect_place_owners(arena, target, sum, sc, st, &mut owns);

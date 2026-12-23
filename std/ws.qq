@@ -86,11 +86,15 @@ _valid_hdr_tok(s str) bool:
  for c in s { if c <= 0x20 || c >= 0x7f: return false }
  true
 
+_valid_ws_key(s str) bool uses alloc:
+ if s.len!=24: return false
+ d=str.buf_new(); crypto.b64_decode(s,&d)&&d.len==16
+
 /// Builds an RFC 6455 §4.1 HTTP/1.1 client WebSocket Upgrade request into `out`.
-/// Rejects empty `host`/`key` or control/whitespace chars (`\r`, `\n`, `\0`, spaces).
+/// Rejects empty `host`, non-16-byte Base64 `key`, or control/whitespace chars (`\r`, `\n`, `\0`, spaces).
 client_handshake_req(host, path, key str, out *str.Buf) uses alloc:
  p = if path.len == 0: "/" else: path
- if host.len == 0 || key.len == 0 || !_valid_hdr_tok(host) || !_valid_hdr_tok(p) || !_valid_hdr_tok(key): return
+ if host.len == 0 || !_valid_ws_key(key) || !_valid_hdr_tok(host) || !_valid_hdr_tok(p): return
  out.reserve(128 + host.len + p.len + key.len)
  out.push("GET "); out.push(p); out.push(" HTTP/1.1\r\n")
  out.push("Host: "); out.push(host); out.push("\r\n")
@@ -336,6 +340,7 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  cbadu byte[6] = [0x88, 0x04, 0x03, 0xe8, 0xff, 0xfe]
  assert(_ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6)
  inj = str.buf_new(); client_handshake_req("a.com\r\nX: 1", "/ws", key, &inj); assert(inj.len == 0)
+ bad_req = str.buf_new(); client_handshake_req("server.example.com", "/chat", "short", &bad_req); assert(bad_req.len == 0)
  u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)
  fu, _ = decode_frame(ub[..])?; assert(fu.payload.len == 124 && str.is_utf8(fu.payload.as_str()[2..]))
 

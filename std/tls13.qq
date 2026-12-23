@@ -121,7 +121,7 @@ _record_nonce(iv *byte[12],seq uint,out *byte[12]):
 /// Zero heap allocations. Uses zero-copy 4x-SIMD L1-fused `aead.seal_parts`.
 _encrypt_rec_str(st *TrafficState,ctype byte,plaintext str,pad_zeros uint,out_record []byte) uint!badlen|seqovf:
  if st.seq==_MAX_SEQ: fail seqovf
- if ctype==0||plaintext.len>MAX_PLAINTEXT||pad_zeros>255||((ctype==CT_HANDSHAKE||ctype==CT_ALERT)&&plaintext.len==0): fail badlen
+ if ctype<CT_ALERT||ctype>CT_APP_DATA||plaintext.len>MAX_PLAINTEXT||pad_zeros>255||((ctype==CT_HANDSHAKE||ctype==CT_ALERT)&&plaintext.len==0): fail badlen
  inner_len=plaintext.len+1+pad_zeros; enc_len=inner_len+TAG_BYTES; total=REC_HDR_BYTES+enc_len
  if enc_len>MAX_CIPHERTEXT||out_record.len<total: fail badlen
  hdr byte[5]=[CT_APP_DATA,0x03,0x03,(enc_len>>8)&255,enc_len&255]
@@ -155,7 +155,7 @@ decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen
   end=inner_len; while end>0&&out_pt[end-1]==0: end-=1
   if end==0: fail badrec
   ctype=out_pt[end-1]; pt_len=end-1; out_pt[pt_len]=0
-  if pt_len>MAX_PLAINTEXT||(pt_len==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)) { for i..pt_len { out_pt[i]=0 }; fail badrec }
+  if ctype<CT_ALERT||ctype>CT_APP_DATA||pt_len>MAX_PLAINTEXT||(pt_len==0&&(ctype==CT_HANDSHAKE||ctype==CT_ALERT)) { for i..pt_len { out_pt[i]=0 }; fail badrec }
   st.seq+=1; return (ctype,pt_len)
  ok=true; aead.verify_tag_str(st.key[..] as str,nonce[..] as str,aad,ct,tag) catch { badlen: fail badlen badtag: ok=false }
  if !ok { for i..out_pt.len { out_pt[i]=0 }; fail badtag }
@@ -175,7 +175,7 @@ decrypt_record_str(st *TrafficState,record str,out_pt []byte) (byte,uint)!badlen
   end=pre; while end>0&&out_pt[end-1]==0: end-=1
   if end==0: fail badrec
   last_idx=end-1; last_val=out_pt[last_idx]
- if last_idx>MAX_PLAINTEXT||(last_idx==0&&(last_val==CT_HANDSHAKE||last_val==CT_ALERT)) { for k..out_pt.len { out_pt[k]=0 }; fail badrec }
+ if last_val<CT_ALERT||last_val>CT_APP_DATA||last_idx>MAX_PLAINTEXT||(last_idx==0&&(last_val==CT_HANDSHAKE||last_val==CT_ALERT)) { for k..out_pt.len { out_pt[k]=0 }; fail badrec }
  if last_idx<out_pt.len: out_pt[last_idx]=0
  st.seq+=1; (last_val,last_idx)
 
@@ -453,6 +453,8 @@ test "tls13 encrypted record layer, OpenSSL vectors, padding, and rejections":
  for i..16 { zrec[10+i]=ztag[i] }; got_br=false
  _,_=decrypt_record(&rx,zrec[..],out[..]) catch { badrec: { got_br=true; (0,0) } _: (0,0) }
  assert(got_br&&rx.seq==seq_before)
+ for bad_ct in [1,CT_CHANGE_CIPHER]:
+  zpt[4]=bad_ct; aead.seal_str(tx.key[..] as str,zn[..] as str,zhdr[..] as str,zpt[..] as str,zrec[5..10],ztag[..])?; for i..16 { zrec[10+i]=ztag[i] }; got_bad=false; _,_=decrypt_record(&rx,zrec[..],out[..]) catch { badrec: { got_bad=true; (0,0) } _: (0,0) }; assert(got_bad)
  // RFC 8446 §5.1: zero-length AppData allowed; zero-length Handshake/Alert & oversized plaintext/ciphertext rejected.
  tx.seq=rx.seq; z0 byte[0]; zn0=encrypt_record(&tx,CT_APP_DATA,z0[..],rec[..])?; ct0,pn0=decrypt_record(&rx,rec[..zn0],z0[..])?
  assert(ct0==CT_APP_DATA&&pn0==0)

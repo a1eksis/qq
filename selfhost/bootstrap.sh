@@ -67,49 +67,55 @@ mkdir -p "$BOOT/s2" "$BOOT/s3"
 echo "[1/8] Stage 0 -> Stage 1 (native -O0)"
 QQ_STD="$STD" "$QQC0" build -t native -O0 -o "$BOOT/stage1" "$SELF/src/main.qq"
 
-# Direct-first cross-DDC: Stage 1 emits the direct host compiler directly (zero clang)
-# and verifies the direct fixed point first, then builds Stage 2 native -O2 ONCE and
-# cross-checks all 3 fixed points (C11, direct native, WASM32) across BOTH backends.
+# Direct-first cross-DDC: Stage 1 emits the direct host compiler directly (zero clang),
+# then overlaps Stage 2 native -O2 (multi-TU clang) with the direct fixed-point chain
+# (Stage 2_direct -> Stage 3_direct + Stage 2.c -> Stage 3_direct.{c,wasm}) so every
+# independent fixed-point build runs inside the single Stage 2 clang window.
 # Set BOOTSTRAP_DOUBLE_CLANG=1 to also compile a second Stage 3 native -O2 binary.
-echo "[2/8] Stage 1 -> Stage 2_direct -> Stage 3_direct ($DIRECT_LABEL, $DIRECT_NOTE)"
+echo "[2/8] Stage 1 -> Stage 2_direct ($DIRECT_LABEL, $DIRECT_NOTE)"
 QQ_STD="$STD" "$BOOT/stage1" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage2_direct" "$SELF/src/main.qq" >"$BOOT/direct.log" 2>&1
 if [ "$OS" = "Darwin" ]; then
   codesign --verify --strict "$BOOT/stage2_direct" >>"$BOOT/direct.log" 2>&1
 fi
-QQ_STD="$STD" "$BOOT/stage2_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq" >>"$BOOT/direct.log" 2>&1 &
-pid_d3=$!
-QQ_STD="$STD" "$BOOT/stage2_direct" build -t c11 -o "$BOOT/stage2.c" "$SELF/src/main.qq" &
-pid_c2=$!
-BG_PIDS=("$pid_d3" "$pid_c2")
-rc_d3=0
-wait "$pid_d3" || rc_d3=$?
-rc_c2=0
-wait "$pid_c2" || rc_c2=$?
-BG_PIDS=()
-if [ "$rc_d3" -eq 0 ] && [ "$OS" = "Darwin" ]; then
-  codesign --verify --strict "$BOOT/stage3_direct" >>"$BOOT/direct.log" 2>&1 || rc_d3=$?
-fi
-if [ "$rc_d3" -ne 0 ] && [ -f "$BOOT/direct.log" ]; then
-  cat "$BOOT/direct.log" >&2
-fi
-[ "$rc_d3" -eq 0 ] && [ "$rc_c2" -eq 0 ] || exit 1
-cat "$BOOT/direct.log"
 
-# Overlap Stage 3_direct cross-checks (C11 + WASM32) with the single Stage 2 native -O2 clang build.
-echo "[3/8] Stage 2_direct -> Stage 2 (native -O2) + Stage 3_direct cross-checks"
-QQ_STD="$STD" "$BOOT/stage3_direct" build -t c11 -o "$BOOT/stage3_direct.c" "$SELF/src/main.qq" &
-pid_c3d=$!
-QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq" &
-pid_w3=$!
-BG_PIDS=("$pid_c3d" "$pid_w3")
+echo "[3/8] Stage 2_direct -> Stage 2 (native -O2) + Stage 3_direct fixed-point chain"
+(
+  c_pids=()
+  trap 'for cp in "${c_pids[@]:-}"; do [ -n "$cp" ] && kill "$cp" 2>/dev/null || true; done' EXIT
+  QQ_STD="$STD" "$BOOT/stage2_direct" build -t "$DIRECT_TARGET" "${DIRECT_FLAGS[@]}" -o "$BOOT/stage3_direct" "$SELF/src/main.qq" >>"$BOOT/direct.log" 2>&1 &
+  p_d3=$!
+  QQ_STD="$STD" "$BOOT/stage2_direct" build -t c11 -o "$BOOT/stage2.c" "$SELF/src/main.qq" &
+  p_c2=$!
+  c_pids=("$p_d3" "$p_c2")
+  rc1=0; wait "$p_d3" || rc1=$?
+  rc2=0; wait "$p_c2" || rc2=$?
+  c_pids=()
+  if [ "$rc1" -eq 0 ] && [ "$OS" = "Darwin" ]; then
+    codesign --verify --strict "$BOOT/stage3_direct" >>"$BOOT/direct.log" 2>&1 || rc1=$?
+  fi
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || exit 1
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t c11 -o "$BOOT/stage3_direct.c" "$SELF/src/main.qq" &
+  p_c3d=$!
+  QQ_STD="$STD" "$BOOT/stage3_direct" build -t wasm32 -o "$BOOT/s3.wasm" "$SELF/src/main.qq" &
+  p_w3=$!
+  c_pids=("$p_c3d" "$p_w3")
+  rc3=0; wait "$p_c3d" || rc3=$?
+  rc4=0; wait "$p_w3" || rc4=$?
+  c_pids=()
+  [ "$rc3" -eq 0 ] && [ "$rc4" -eq 0 ]
+) &
+pid_chain=$!
+BG_PIDS=("$pid_chain")
 rc_fg=0
 QQ_STD="$STD" "$BOOT/stage2_direct" build -t native -O2 -o "$BOOT/s2/qq" "$SELF/src/main.qq" || rc_fg=$?
-rc_c3d=0
-wait "$pid_c3d" || rc_c3d=$?
-rc_w3=0
-wait "$pid_w3" || rc_w3=$?
+rc_chain=0
+wait "$pid_chain" || rc_chain=$?
 BG_PIDS=()
-[ "$rc_fg" -eq 0 ] && [ "$rc_c3d" -eq 0 ] && [ "$rc_w3" -eq 0 ] || exit 1
+if [ "$rc_chain" -ne 0 ] && [ -f "$BOOT/direct.log" ]; then
+  cat "$BOOT/direct.log" >&2
+fi
+[ "$rc_fg" -eq 0 ] && [ "$rc_chain" -eq 0 ] || exit 1
+cat "$BOOT/direct.log"
 
 echo "[4/8] Stage 2 (native -O2) cross-verification (c11 + $DIRECT_LABEL + WASM32)"
 QQ_STD="$STD" "$BOOT/s2/qq" build -t c11 -o "$BOOT/stage3.c" "$SELF/src/main.qq" &

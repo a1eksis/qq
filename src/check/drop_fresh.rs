@@ -220,7 +220,7 @@ impl Checker<'_> {
         let sm = super::safety_util::std_short_name(m, *module);
         match s.name.as_str() {
             "replace" => name == "Cell" && sm == Some("cell") && s.params.len() == 1 && s.ret == *elem,
-            "take" => name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
+            "take" | "take_live" => name == "Uninit" && sm == Some("mem") && s.params.is_empty() && s.ret == *elem,
             "clone" => matches!(name.as_str(), "Shared" | "SharedLock" | "OneShot") && sm == Some("par")
                 && s.params.is_empty() && !s.fallible && s.errs.is_empty() && self.types.get(s.ret) == &Ty::Struct(sid),
             "pop" => name == "Vec" && sm == Some("vec") && s.params.is_empty() && self.types.get(s.ret) == &Ty::Opt(*elem),

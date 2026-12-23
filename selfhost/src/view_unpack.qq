@@ -2,8 +2,11 @@
 import ast.*
 import std/json
 import view_expr.*
+import view_go
+import view_names
+import view_place
 
-_targets(use v *View,start,count uint) uses alloc:
+pkg targets(use v *View,start,count uint) uses alloc:
  with tree
  if lang==JS: v.put("[")
  for j..count:
@@ -12,8 +15,116 @@ _targets(use v *View,start,count uint) uses alloc:
   if lang!=JS||name!="_": v.put(name)
  if lang==JS: v.put("]")
 
-_tuple(use v *View,id uint) uses alloc:
+pkg tuple_value(use v *View,id uint) uses alloc:
  if lang==GO: view_go.tuple(v,id) else: v.expr(id)
+
+_tuple_call_ret(use v *View,id,n uint) uint:
+ with tree
+ e=exprs[id];call=id
+ if e.kind==EK_TRY: call=e.a
+ elif e.kind!=EK_CALL: return NO
+ if exprs[call].kind!=EK_CALL: return NO
+ di=view_names.declaration(v,exprs[call])
+ if di==NO: return NO
+ ret=fndecls[di].ret
+ if ret>=tys.len||tys[ret].kind!=TE_TUPLE||tys[ret].b!=n: return NO
+ ret
+
+_tuple_try_tail(use v *View,start,count,n uint) bool:
+ with tree
+ if count==0: return false
+ st=stmts[ids[start+count-1]]
+ if st.kind!=SK_EXPR: return false
+ value=exprs[st.a]
+ if value.kind==EK_TRUST&&value.b>0:
+  inner=stmts[ids[value.a+value.b-1]]
+  if inner.kind!=SK_EXPR: return false
+  value=exprs[inner.a]
+  if value.kind!=EK_TRY: return false
+  return _tuple_call_ret(v,inner.a,n)!=NO
+ value.kind==EK_TRY&&_tuple_call_ret(v,st.a,n)!=NO
+
+pkg declare_tuple_error(use v *View,b IfData,n uint) uses alloc:
+ with tree
+ if !go_fallible||v.known(go_err): return
+ found=_tuple_try_tail(v,b.th_s,b.th_n,n)
+ for i..b.el_n: if _tuple_try_tail(v,elifs[b.el_s+i].b_s,elifs[b.el_s+i].b_n,n) {found=true;break}
+ if b.eb_n>0&&_tuple_try_tail(v,b.eb_s,b.eb_n,n): found=true
+ if found {v.put("var ");v.put(go_err);v.put(" error");v.line(seen);names.push(Binding{name=go_err ty=NO})}
+
+pkg declare_tuple_if(use v *View,start,count,targets,n uint) uses alloc:
+ with tree
+ if count==0 {v.raw=true;return}
+ last=stmts[ids[start+count-1]]
+ if last.kind!=SK_EXPR {v.raw=true;return}
+ value_id=last.a;value=exprs[value_id]
+ if value.kind==EK_TRUST&&value.b>0:
+  inner=stmts[ids[value.a+value.b-1]]
+  if inner.kind!=SK_EXPR {v.raw=true;return}
+  value_id=inner.a;value=exprs[value_id]
+ if value.kind in EK_TRY,EK_CALL:
+  ret=_tuple_call_ret(v,value_id,n)
+  if ret==NO {v.raw=true;return}
+  for i..n:
+   name=strs[targets+i]
+   if name=="_"||v.known(name): continue
+   duplicate=false
+   for j..i: if strs[targets+j]==name {duplicate=true;break}
+   if duplicate: continue
+   v.put("var ");v.put(name);v.put(" ");v.ty(ids[tys[ret].a+i]);v.line(seen)
+  return
+ if value.kind!=EK_STRUCT||value.a!=NO||!value.flag||value.c!=n {v.raw=true;return}
+ for i..n:
+  name=strs[targets+i]
+  if name=="_"||v.known(name): continue
+  duplicate=false
+  for j..i: if strs[targets+j]==name {duplicate=true;break}
+  if duplicate: continue
+  v.put("var ");v.put(name);v.put(" ")
+  if !view_go.infer_block_value(v,start,count-1,lfields[value.b+i].val) {v.raw=true;return}
+  v.line(seen)
+
+pkg tuple_if_value(use v *View,start,n,id uint) uses alloc:
+ with tree
+ e=exprs[id]
+ if lang!=GO||e.kind!=EK_TRY:
+  targets(v,start,n);v.put(" = ");tuple_value(v,id);return
+ if !go_fallible {raw=true;return}
+ ret=_tuple_call_ret(v,id,n)
+ if ret==NO {raw=true;return}
+ known_err=v.known(go_err);targets(v,start,n)
+ v.put(", ");v.put(go_err);v.put(if known_err: " = " else: " := ");v.expr(e.a)
+ if !known_err: names.push(Binding{name=go_err ty=NO})
+ v.line(seen);v.put("if ");v.put(go_err);v.put(" != nil")
+ v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
+
+pkg trust_try_assign(use v *View,st Stmt,e Expr,fresh,written bool) bool uses alloc:
+ with tree
+ if e.kind!=EK_TRUST||e.flag||e.b!=1||optional_result: return false
+ body=stmts[ids[e.a]]
+ if body.kind!=SK_EXPR: return false
+ tried=exprs[body.a]
+ if tried.kind!=EK_TRY||exprs[tried.a].kind!=EK_CALL: return false
+ if lang==GO:
+  if exprs[st.a].kind!=EK_IDENT: return false
+  if !go_fallible: return false
+  call=exprs[tried.a];value_ty=NO;di=view_names.declaration(v,call)
+  if di!=NO: value_ty=fndecls[di].ret
+  elif rt=view_names.go_call_result(v,call): value_ty=rt
+  if value_ty==NO||value_ty>=tys.len||tys[value_ty].kind==TE_TUPLE: return false
+  if fresh&&value_ty!=NO&&names.len>0: names[names.len-1].ty=value_ty
+  known_err=v.known(go_err)
+  view_place.place(v,st.a);v.put(", ");v.put(go_err);v.put(if fresh||!known_err: " := " else: " = ")
+  v.expr(tried.a)
+  if !known_err: names.push(Binding{name=go_err ty=NO})
+  v.line(seen);v.put("if ");v.put(go_err);v.put(" != nil")
+  v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
+ elif lang==PY:
+  v.put("with trust()");v.begin();v.line(seen)
+  view_place.bind_to(v,st.a,fresh,written);v.expr(tried.a);v.end_block()
+ else:
+  v.put("/* trust */ ");view_place.bind_to(v,st.a,fresh,written);v.expr(tried.a)
+ true
 
 _supported(use v *View,e Expr,start,count uint) bool:
  with tree
@@ -61,8 +172,8 @@ _branch(use v *View,st Stmt,arm CatchArm) uses alloc:
   if lang==PY&&has_name(py_captures.as_slice(),exprs[prefix.a].s): py_nonlocals.push(exprs[prefix.a].s)
  value=stmts[ids[arm.b_s+arm.b_n-1]]
  if arm.b_n>1 {v.before(value.line);v.line(value.line)}
- _targets(v,st.a,st.b);v.put(" = ")
- _tuple(v,value.a)
+ targets(v,st.a,st.b);v.put(" = ")
+ tuple_value(v,value.a)
 
 _render(use v *View,st Stmt,e Expr):
  with tree
@@ -93,7 +204,7 @@ _render(use v *View,st Stmt,e Expr):
  if lang==GO&&!known_err: names.push(Binding{name=go_err ty=NO})
  if lang!=GO:
   v.put("try");v.begin();v.line(seen)
- _targets(v,st.a,st.b)
+ targets(v,st.a,st.b)
  if lang==GO:
   v.put(", ");v.put(go_err);v.put(if fresh>0||!known_err: " := " else: " = ")
  else: v.put(" = ")
@@ -129,9 +240,11 @@ _render(use v *View,st Stmt,e Expr):
    if i>0 {_next_arm(v,at);v.put("else if ")} else {v.before(at);v.line(seen);v.put("if ")}
    if wildcard {v.put(go_err);v.put(" != nil")}
    else:
+    v.put(go_err);v.put(" != nil && (")
     for j..arm.tag_n:
      if j>0: v.put(" || ")
-     v.put(go_err);v.put(" == ");v.put(strs[arm.tag_s+j])
+     v.put(go_err);v.put(".Error() == ");json.push_str(&out,strs[arm.tag_s+j])
+    v.put(")")
    v.begin();v.line(seen)
   _branch(v,st,arm)
   if branch_block: v.end_block()

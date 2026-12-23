@@ -4,11 +4,12 @@ import std/str
 import view_expr.*
 import view_block
 import view_layout
+import view_names
 
 _trust_expr_safe(ctx const *Ctx,id uint) bool:
  if id==NO: return true
  e=ctx.exprs[id]
- if e.kind in EK_TRY,EK_CATCH: return false
+ if e.kind==EK_TRY: return false
  // A callback keeps its own return and error context when projected.
  if e.kind==EK_LAMBDA: return true
  if e.kind in EK_UNARY,EK_ADDROF,EK_DEREF,EK_FIELD: return _trust_expr_safe(ctx,e.a)
@@ -49,6 +50,12 @@ _trust_expr_safe(ctx const *Ctx,id uint) bool:
    if !_trust_block_safe(ctx,arm.b_s,arm.b_n,0): return false
   return true
  if e.kind==EK_TRUST: return _trust_block_safe(ctx,e.a,e.b,0)
+ if e.kind==EK_CATCH:
+  if !_trust_expr_safe(ctx,e.a): return false
+  for i..e.c:
+   arm=ctx.carms[e.b+i]
+   if arm.b_n==0||!_trust_catch_safe(ctx,arm.b_s,arm.b_n): return false
+  return true
  if e.kind==EK_FSTR:
   for i..e.c:
    item=ctx.ids[e.a+i]
@@ -101,6 +108,21 @@ _trust_block_safe(ctx const *Ctx,start,count,loops uint) bool:
   elif st.kind!=SK_BREAK&&st.kind!=SK_CONT: return false
  true
 
+// Error arms may finish with `fail` while the surrounding trust expression
+// still returns its value. Keep this allowance local to catch arms.
+_trust_catch_safe(ctx const *Ctx,start,count uint) bool:
+ for i..count:
+  st=ctx.stmts[ctx.ids[start+i]]
+  if st.kind==SK_FAIL: continue
+  if st.kind==SK_EXPR:
+   if !_trust_expr_safe(ctx,st.a): return false
+  elif st.kind==SK_ASSIGN:
+   if !_trust_expr_safe(ctx,st.a)||!_trust_expr_safe(ctx,st.c): return false
+  elif st.kind==SK_DECL:
+   if !_trust_expr_safe(ctx,st.b): return false
+  else: return false
+ true
+
 _trust_name_used(source str,line,salt uint) bool:
  buf=Buf{};buf.push("_qq_trust_");buf.push_u64(line);buf.push_byte('_');buf.push_u64(salt)
  str.contains(source,buf.as_str())
@@ -109,8 +131,10 @@ expression(use v *View,e Expr) uses alloc:
  with tree
  if e.b==0||!_trust_block_safe(tree,e.a,e.b,0) {raw=true;return}
  last=stmts[ids[e.a+e.b-1]]
- if last.kind!=SK_EXPR {raw=true;return}
- if lang==GO&&exprs[last.a].kind==EK_CALL {raw=true;return}
+ if last.kind!=SK_EXPR&&last.kind!=SK_IF&&last.kind!=SK_MATCH {raw=true;return}
+ if lang==GO&&last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL:
+  call=exprs[last.a];di=view_names.declaration(v,call)
+  if di==NO||fndecls[di].ret!=NO {raw=true;return}
  if lang==PY:
   // A Python helper can only replace a whole statement value.
   view_layout.flush(v)
@@ -118,7 +142,7 @@ expression(use v *View,e Expr) uses alloc:
   indent=depth*4
   if prefix.len<indent {raw=true;return}
   code=prefix.as_str()[indent..]
-  if code.len>0&&!str.ends_with(code," = ")&&!str.ends_with(code,"return ") {raw=true;return}
+  if code.len==0 {raw=true;return}
   out.truncate(start);out.push(prefix.as_str()[..indent])
   salt=source_names.len
   while _trust_name_used(src,e.line,salt): salt++
@@ -155,4 +179,4 @@ expression(use v *View,e Expr) uses alloc:
   v.put(if e.flag: "trust_arena(" else: "trust(")
   v.put("(() =>");v.begin()
   view_block.render(v,e.a,e.b,true)
- v.end_block();v.put(")())")
+  v.end_block();v.put(")())")

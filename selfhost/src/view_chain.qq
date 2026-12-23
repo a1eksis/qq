@@ -1,0 +1,96 @@
+/// Render effectful comparison chains without repeating an operand.
+import ast.*
+import view_expr.*
+
+pkg simple(use v *View,id uint) bool:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_FIELD: return simple(v,e.a)
+ if e.kind==EK_INDEX&&!e.flag: return simple(v,e.a)&&simple(v,e.b)
+ e.kind in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_STR,EK_DOTIDENT
+
+_constant(ctx const *Ctx,id uint) bool:
+ e=ctx.exprs[id]
+ if e.kind in EK_NONE,EK_DOTIDENT,EK_STR,EK_BOOL,EK_INT,EK_CHAR,EK_FLOAT: return true
+ if e.kind==EK_IDENT:
+  for d in ctx.decls: if d.kind==DK_CONST&&d.name==e.s: return true
+ false
+
+effectful(ctx const *Ctx,e Expr,lang uint) bool:
+ start=if lang==JS: 1 else: 0
+ end=if lang==JS: e.b-1 else: e.b
+ for i in start..end: if reach.has_call(ctx,ctx.ids[e.a+i]): return true
+ false
+
+pkg go_simple(ctx const *Ctx,id uint) bool:
+ if id==NO||id>=ctx.exprs.len: return true
+ e=ctx.exprs[id]
+ if e.kind in EK_TRY,EK_CATCH,EK_IF,EK_MATCH,EK_TRUST,EK_FSTR: return false
+ if e.kind in EK_UNARY,EK_CAST: return go_simple(ctx,e.b)
+ if e.kind in EK_ADDROF,EK_DEREF,EK_FIELD: return go_simple(ctx,e.a)
+ if e.kind==EK_BINARY: return go_simple(ctx,e.b)&&go_simple(ctx,e.c)
+ if e.kind in EK_INDEX,EK_COALESCE: return go_simple(ctx,e.a)&&go_simple(ctx,e.b)
+ if e.kind==EK_CALL:
+  if !go_simple(ctx,e.a): return false
+  for i..ctx.explicit_args(&e): if !go_simple(ctx,ctx.cargs[e.d+i].val): return false
+  return true
+ if e.kind==EK_SLICE:
+  return go_simple(ctx,e.a)&&go_simple(ctx,e.b)&&go_simple(ctx,e.c)
+ if e.kind in EK_CHAINED,EK_ARRAY:
+  for i..e.b: if !go_simple(ctx,ctx.ids[e.a+i]): return false
+  return true
+ if e.kind==EK_IN:
+  if !go_simple(ctx,e.a): return false
+  for i..e.c: if !go_simple(ctx,ctx.ids[e.b+i]): return false
+  return true
+ if e.kind==EK_STRUCT:
+  for i..e.c: if !go_simple(ctx,ctx.lfields[e.b+i].val): return false
+ true
+
+_name(use v *View,serial uint) str uses alloc:
+ name=Buf{};name.push("qq_chain");if serial>0: name.push_u64(serial)
+ while true:
+  if !has_name(source_names.as_slice(),name.as_str())&&!v.known(name.as_str()):
+   stable=tree.sp.take(&name);v.names.push(Binding{name=stable ty=NO});return stable
+  name.push_byte('_')
+ ""
+
+_op(use v *View,op uint):
+ v.put(" ")
+ if lang==JS&&op==BO_EQ: v.put("===")
+ elif lang==JS&&op==BO_NE: v.put("!==")
+ else: v.put(ast.binary_op(op))
+ v.put(" ")
+
+_value(use v *View,id uint,name str):
+ if name.len>0: v.put(name) else: v.expr(id)
+
+render(use v *View,e Expr) uses alloc:
+ with tree
+ mark=names.len
+ if lang==JS: v.put("(() =>") else: v.put("func() bool")
+ v.begin()
+ first=ids[e.a];previous=first;previous_name=""
+ if !_constant(tree,first):
+  previous_name=_name(v,0);v.line(seen)
+  v.put(if lang==JS: "const " else: "");v.put(previous_name)
+  v.put(if lang==JS: " = " else: " := ");v.expr(first)
+ for i in 1..e.b:
+  current=ids[e.a+i]
+  if i+1<e.b:
+   current_name=""
+   if !_constant(tree,current):
+    current_name=_name(v,i);v.line(seen)
+    v.put(if lang==JS: "const " else: "");v.put(current_name)
+    v.put(if lang==JS: " = " else: " := ");v.expr(current)
+   v.line(seen)
+   if lang==JS: v.put("if (!(") else: v.put("if !(")
+   _value(v,previous,previous_name);_op(v,ids[e.c+i-1]);_value(v,current,current_name)
+   v.put(if lang==JS: "))" else: ")");v.begin();v.line(seen);v.put("return false");v.end_block()
+   previous=current;previous_name=current_name
+  else:
+   v.line(seen);v.put("return ");_value(v,previous,previous_name)
+   _op(v,ids[e.c+i-1]);v.expr(current)
+ v.end_block()
+ if lang==JS: v.put(")()") else: v.put("()")
+ names.truncate(mark)

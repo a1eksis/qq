@@ -144,14 +144,14 @@ _fresh_std_owner(sm *Sema, fi uint) bool:
   if pt>=sm.tys.len || sm.tys[pt].kind!=K_STRUCT: return false
   want=if bn=="sync_into_inner": "SyncCell" else: "Cell"
   return safety_flags.cell_generic_elem(sm,sm.tys[pt].a,want)==f.ret
- if f.recv>=sm.structs.len || !(f.name in "replace","take","pop","swap_remove","clone"): return false
+ if f.recv>=sm.structs.len || !(f.name in "replace","take","take_live","pop","swap_remove","clone"): return false
  s=sm.structs[f.recv]
  if s.module!=f.module || !s.is_mono || s.orig_n!=1: return false
  t=sm.tids[s.orig_s]
  if t==NO || t==T_ERR: return false
  sn=safety_util.std_short_name(sm.ctx,s.module)
  if f.name=="replace": return s.orig_name=="Cell" && sn=="cell" && f.par_n==1 && f.ret==t
- if f.name=="take": return s.orig_name=="Uninit" && sn=="mem" && f.par_n==0 && f.ret==t
+ if f.name in "take","take_live": return s.orig_name=="Uninit" && sn=="mem" && f.par_n==0 && f.ret==t
  if f.name=="clone":
   if !(s.orig_name in "Shared","SharedLock","OneShot") || sn!="par" || f.par_n!=0 || f.fallible || f.err_n!=0 || f.ret>=sm.tys.len: return false
   rt=sm.tys[f.ret]; return rt.kind==K_STRUCT && rt.a==f.recv
@@ -365,10 +365,10 @@ _projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
  ex=sm.ctx.exprs[id]
  if ex.kind==EK_IF: _projection_if(sc,ex.a,warn)
  elif ex.kind==EK_MATCH: _projection_match(sc,ex.b,ex.c,warn)
- elif warn: safety_borrow.warn_projection(sc,id)
+ elif warn: safety_view.warn_projection(sc,id)
  elif ex.kind==EK_IDENT && sm.einfo[id].rk==RK_LOCAL: note_no_skip(sc,id)
  elif _fresh_base(sc,id,false,true): note_temp(sc,id,sc.in_trust,true)
- else: safety_borrow.warn_projection(sc,id)
+ else: safety_view.warn_projection(sc,id)
 
 plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
  sm = sc.sm
@@ -380,7 +380,7 @@ plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[base].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
   if copy && _fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return true }
- if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_borrow.warn_projection(sc, base)
+ if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_view.warn_projection(sc, base)
  false
 
 // Receiver identity must survive dispatch, and the result must outlive it independently.

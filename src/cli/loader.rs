@@ -1,6 +1,6 @@
 use crate::ast::{Arena, Decl, ImportItems, Module, Program};
 use crate::check::{self, CheckOpts, Checked};
-use crate::cli::project::{Manifest, ensure_no_locked_import, find_std_dir, is_safe_rel_import, safe_join_file};
+use crate::cli::project::{Manifest, ensure_no_locked_import, find_std_dir, is_safe_rel_import, safe_join_file, safe_join_file_cached};
 use crate::interp::RunResult;
 use crate::lexer;
 use crate::mir::{self, MirProgram};
@@ -186,6 +186,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
     }
 
     let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut canon_bases = HashMap::new();
     let has_qq = |cache: &mut HashMap<PathBuf, HashSet<String>>, dir: &Path, stem: &str| -> bool {
         if let Some(set) = cache.get(dir) {
             return set.contains(stem);
@@ -270,7 +271,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
 
         // 1. Explicit `import path [as alias]` declarations.
         for (ii, imp) in m.imports.iter().enumerate() {
-            match resolve_import_path(&imp.path, cur_dir, dirs, root_canon.as_deref(), std_search_canon.as_deref(), in_sdk) {
+            match resolve_import_path(&imp.path, cur_dir, dirs, root_canon.as_deref(), std_search_canon.as_deref(), in_sdk, &mut canon_bases) {
                 Ok(Some(found)) => queue.push_back((found, Some((mi, ii)))),
                 Ok(None) => {
                     if let Some(ref mf) = manifest
@@ -288,7 +289,7 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
         if let Some(ref sd) = std_dir {
             for (sym, mname, file) in [("Vec", "vec", "vec.qq"), ("Buf", "str", "str.qq")] {
                 if refs.contains(sym) && m.name != mname && !mod_shadows_prelude(&m, sym)
-                    && let Ok(Some(p)) = safe_join_file(sd, file)
+                    && let Ok(Some(p)) = safe_join_file_cached(sd, file, &mut canon_bases)
                 { queue.push_back((p, None)); }
             }
         }
@@ -296,12 +297,12 @@ fn load_inner(files: &[PathBuf], opts: CheckOpts, trusted_std: Option<&Path>, ti
             if seen_names.contains(r) || r.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { continue; }
             let rel = format!("{r}.qq");
             if has_qq(&mut dir_cache, cur_dir, r)
-                && let Ok(Some(p)) = safe_join_file(cur_dir, &rel)
+                && let Ok(Some(p)) = safe_join_file_cached(cur_dir, &rel, &mut canon_bases)
                 && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
             { queue.push_back((p, None)); continue; }
             for dir in dirs {
                 if has_qq(&mut dir_cache, dir, r)
-                    && let Ok(Some(p)) = safe_join_file(dir, &rel)
+                    && let Ok(Some(p)) = safe_join_file_cached(dir, &rel, &mut canon_bases)
                     && within_allowed(&p, root_canon.as_deref(), std_search_canon.as_deref())
                 { queue.push_back((p, None)); break; }
             }
@@ -364,18 +365,18 @@ fn within_allowed(pc: &Path, root_canon: Option<&Path>, std_canon: Option<&Path>
     root_canon.is_none_or(|rc| pc.starts_with(rc))
 }
 
-fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_canon: Option<&Path>, std_canon: Option<&Path>, in_sdk: bool) -> Result<Option<PathBuf>, String> {
+fn resolve_import_path(imp: &str, cur_dir: &Path, search_dirs: &[PathBuf], root_canon: Option<&Path>, std_canon: Option<&Path>, in_sdk: bool, canon_bases: &mut HashMap<PathBuf, PathBuf>) -> Result<Option<PathBuf>, String> {
     if !is_safe_rel_import(imp) { return Err(format!("unsafe import path '{imp}'")); }
     let rel = if imp.ends_with(".qq") { imp.to_string() } else { format!("{imp}.qq") };
     let chk = |c: PathBuf| if within_allowed(&c, root_canon, std_canon) { Ok(Some(c)) } else { Err(format!("import escapes root: '{imp}'")) };
     if !in_sdk || !imp.starts_with("std/") {
-        if let Some(c) = safe_join_file(cur_dir, &rel)? { return chk(c); }
+        if let Some(c) = safe_join_file_cached(cur_dir, &rel, canon_bases)? { return chk(c); }
         for dir in search_dirs {
-            if let Some(cand) = safe_join_file(dir, &rel)? { return chk(cand); }
+            if let Some(cand) = safe_join_file_cached(dir, &rel, canon_bases)? { return chk(cand); }
         }
     }
     if let (Some(dir), Some(name)) = (std_canon, rel.strip_prefix("std/"))
-        && let Some(found) = safe_join_file(dir, name)?
+        && let Some(found) = safe_join_file_cached(dir, name, canon_bases)?
     {
         return chk(found);
     }

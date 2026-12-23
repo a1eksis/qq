@@ -93,7 +93,7 @@ LockGuard<T>.get() T { assert((mu as uint)!=0); *ptr }
 /// Replace the protected value and drop the old value while the lock is held.
 LockGuard<T>.set(v T) { assert((mu as uint)!=0); _replace(ptr,v) }
 /// Release the lock and invalidate pointers borrowed through this guard.
-LockGuard<T>.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *sync.Mutex; ptr=0 as *T } } }
+LockGuard<T>.close() uses sync: if (mu as uint)!=0 { mu.unlock(); trust { mu=0 as *sync.Mutex; ptr=0 as *T } }
 
 /// Data-carrying mutex.
 struct Locked<T>: mu sync.Mutex, val T
@@ -180,20 +180,19 @@ OneShot<T>.cancel() uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.
 /// Wait for a value. Return none if canceled, already taken or all handles are waiting.
 OneShot<T>.recv() ?T uses sync panic:
  assert((p as uint)!=0)
- trust:
-  p.mu.lock()
-  if p.state==0:
-   p.waiters++
-   if p.waiters>=p.rc { p.wake_gen++; if p.waiters>1: p.cv.broadcast() }
-   else { g=p.wake_gen; while p.state==0&&p.wake_gen==g: p.cv.wait(&p.mu) }
-   p.waiters--
-  if p.state==1 { out=p.val.take(); p.state=3; p.mu.unlock(); return out }
-  p.mu.unlock()
+ p.mu.lock()
+ if p.state==0:
+  p.waiters++
+  if p.waiters>=p.rc { p.wake_gen++; if p.waiters>1: p.cv.broadcast() }
+  else { g=p.wake_gen; while p.state==0&&p.wake_gen==g: p.cv.wait(&p.mu) }
+  p.waiters--
+ if p.state==1 { out=p.val.take_live(); p.state=3; p.mu.unlock(); return out }
+ p.mu.unlock()
  none
 /// Take the value if available, otherwise return none without waiting for a send.
 OneShot<T>.try_recv() ?T uses sync panic:
  assert((p as uint)!=0)
- trust { p.mu.lock(); if p.state==1 { out=p.val.take(); p.state=3; p.mu.unlock(); return out }; p.mu.unlock() }
+ p.mu.lock(); if p.state==1 { out=p.val.take_live(); p.state=3; p.mu.unlock(); return out }; p.mu.unlock()
  none
 /// Release this handle. The last handle drops any unread value.
 OneShot<T>.close() uses alloc sync:
@@ -334,6 +333,9 @@ _pfib(a FibArg) uint uses alloc sync:
  x+y
 _drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000) }
 _drop_os_now(os OneShot<uint>) uses alloc sync {}
+_take_once(os OneShot<Shared<uint>>) uint uses sync panic:
+ if v=os.try_recv() { x=v.get(); v.close(); os.close(); return x }
+ os.close(); 0
 
 test "par recursive join2, OneShot close wakeup, chunk overflow":
  p1=sync.pool_new(1)?; assert(_pfib(FibArg{p_raw=(&p1) as uint n=12})==144); p1.wait()
@@ -398,6 +400,13 @@ test "par closes discarded owners once":
  assert(seen.get()==9&&seen.strong_count()==1&&s.strong_count()==1)
  if true { _k=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
  assert(s.strong_count()==1&&a.strong_count()==1)
+
+test "OneShot competing receivers transfer a sent owner once":
+ for i..32:
+  s=shared<uint>(i+1); os=oneshot<Shared<uint>>(); assert(os.send(s.clone()))
+  a=go(_take_once,os.clone())?; b=go(_take_once,os.clone())?
+  x=a.join(); y=b.join(); assert(x+y==i+1&&s.strong_count()==1)
+  s.close(); os.close()
 
 _sh_for_step(lo,hi uint,c const *Shared<uint>) uses panic:
  mul=c.get(); _=mul*(hi-lo)

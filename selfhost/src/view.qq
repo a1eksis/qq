@@ -431,9 +431,10 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) in
   if ctx.carms.len>0: v.js_err=view_names.local(&v,tokens,"err")
  if lang==GO:
   v.go_prefix=view_names.go_prefix(src,tokens)
-  if ctx.carms.len>0:
-   v.go_err=view_names.local(&v,tokens,"err")
-   v.go_result=view_names.local(&v,tokens,"result")
+  v.go_err=view_names.local(&v,tokens,"err")
+  v.go_result=view_names.local(&v,tokens,"result")
+  v.go_error_pkg=view_names.local(&v,tokens,"errors")
+  for m in ctx.imports if m.path=="errors" {v.go_error_pkg=import_alias(m);v.go_errors_imported=true}
   for d in ctx.decls: if view_go.unit_enum(ctx,d): v.go_enums.push(d.name)
  if lang==PY:
   for e in ctx.exprs: if view_lit.callback_needs_name(ctx,e) {v.py_task=view_names.local(&v,tokens,"task");break}
@@ -441,13 +442,25 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) in
  _render(&v)
  data=Buf{};rows=vec.new<uint>()
  _insert_modules(&v,&data,&rows)
- text=if data.len==0: v.out.as_str() else: data.as_str()
- mapped=if rows.len==0: v.lines.as_slice() else: rows.as_slice()
+ output=Buf{};view_rows=Vec<uint>{}
+ if lang==GO&&v.go_errors&&!v.go_errors_imported:
+  prefix=Buf{};prefix.push("import ");if v.go_error_pkg!="errors" {prefix.push(v.go_error_pkg);prefix.push_byte(' ')}
+  doc.push_str_lit("errors",&prefix);prefix.push_byte('\n')
+  body_len=if data.len==0: v.out.len else: data.len
+  if data.len==0: prefix.push(v.out.as_str()) else: prefix.push(data.as_str())
+  shift=prefix.len-body_len
+  for i..v.sites.len: v.sites[i].view+=shift
+  output=prefix
+  view_rows.push(if rows.len>0: rows[0] elif v.lines.len>0: v.lines[0] else: 1)
+  view_rows.extend_slice(if rows.len>0: rows.as_slice() else: v.lines.as_slice())
+ else:
+  if data.len==0: output.push(v.out.as_str()) else: output.push(data.as_str())
+  view_rows.extend_slice(if rows.len==0: v.lines.as_slice() else: rows.as_slice())
  result=Buf{}
  result.push("{\"text\":")
- sigs.push_jstr(&result,text)
+ sigs.push_jstr(&result,output.as_str())
  result.push(",\"lines\":[")
- for i,ln in mapped {if i>0: result.push_byte(',');result.push_u64(ln)}
+ for i,ln in view_rows {if i>0: result.push_byte(',');result.push_u64(ln)}
  if lines_only {result.push("]}");puts(result.as_str());return 0}
  result.push("],\"sites\":[")
  // Map only complete, original tokens so synthetic names never jump to a definition.
@@ -465,7 +478,7 @@ _print(ctx *Ctx,lang uint,src str,tokens const *Vec<tok.Tok>,lines_only bool) in
   if lo>=tokens.len: continue
   t=tokens[lo]
   if t.start!=site.source||t.len!=site.size||!(t.kind in tok.TK_IDENT,tok.TK_INT,tok.TK_TRUE,tok.TK_FALSE,tok.TK_STR): continue
-  rendered=text[site.view..site.view+site.size]
+  rendered=output.as_str()[site.view..site.view+site.size]
   original=src[t.start..t.start+t.len]
   if rendered!=original&&(!(t.kind in tok.TK_TRUE,tok.TK_FALSE)||!str.eq_ignore_ascii(rendered,original)): continue
   if !first: result.push_byte(',')

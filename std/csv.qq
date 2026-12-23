@@ -87,6 +87,7 @@ _read_quoted(src str,pos *uint,pool *str.Buf) _Cell!badquote uses alloc:
  p=*pos+1; n=src.len; po=pool.len
  while str.index_of_byte(src[p..],'"') as rel:
   q=p+rel
+  if _=str.index_of_byte(src[p..q],0): fail badquote
   if q+1<n&&src[q+1]=='"':
    if p==q: pool.push_byte('"') else: pool.push(src[p..q+1])
    p=q+2
@@ -122,6 +123,7 @@ Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
   raw_end=if line_end<n&&line_end>pos&&src[line_end-1]=='\r': line_end-1 else: line_end
   if _no_quote_until(raw_end):
    if _=str.index_of_byte(src[pos..raw_end],'\r'): fail badquote
+   if _=str.index_of_byte(src[pos..raw_end],0): fail badquote
    i=pos
    while str.index_of_byte(src[i..raw_end],d) as off { cells.push(_Cell{tag_off=i len=off}); i+=off+1 }
    cells.push(_Cell{tag_off=i len=raw_end-i})
@@ -137,6 +139,7 @@ Reader._parse_row(cells *vec.Vec<_Cell>,pool *str.Buf)!badquote uses alloc:
     c=src[i]
     if c==d||c=='\n': break
     if c=='\r'&&(i+1>=n||src[i+1]!='\n'): fail badquote
+    if c==0: fail badquote
     if c=='"': fail badquote
     i++
    size=i-pos
@@ -176,6 +179,7 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
   c=src[i]
   if c==d||c=='\n': break
   if c=='\r'&&(i+1>=n||src[i+1]!='\n') { pos=n; trailing=false; fail badquote }
+  if c==0 { pos=n; trailing=false; fail badquote }
   if c=='"' { pos=n; trailing=false; fail badquote }
   i++
  val=src[st..i]
@@ -309,7 +313,7 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  semi=parse_all("a;\"b;c\";d\r\n",';')?
  assert(semi.rows()==1&&semi.get(0,0)=="a"&&semi.get(0,1)=="b;c"&&semi.get(0,2)=="d")
  // Malformed quotes and bad delimiters strictly fail badquote on parse_all, next_row, and next_field.
- for bad in ["\"unclosed","a,\"unclosed","\"\"\"","a\"b","ab\""," \"a\"","\"a\"b","\"a\" ,b","\"a\"\rx","a,b\"c\n","a\rb","a,b\rc","a\rb,\"x\""]:
+ for bad in ["\"unclosed","a,\"unclosed","\"\"\"","a\"b","ab\""," \"a\"","\"a\"b","\"a\" ,b","\"a\"\rx","a,b\"c\n","a\rb","a,b\rc","a\rb,\"x\"","a\x00b","\"a\x00b\""]:
   assert(_is_bad(bad)&&_is_bad_stream(bad)&&_is_bad_fields(bad))
  assert(_is_bad("a",'"')&&_is_bad("a",'\n')&&_is_bad("a",'\r')&&_is_bad_stream("a",'"')&&_is_bad_fields("a",'"'))
  crq=parse_all("\"a\rb\"")?; assert(crq.rows()==1&&crq.get(0,0)=="a\rb")

@@ -6,6 +6,14 @@ pub(super) type PlaceKey = (String, String, String);
 pub(super) type PlaceBorrow = (String, String, String, super::safety_alias::Access);
 
 impl Checker<'_> {
+    pub(super) fn owning_field_view(&self, id: ExprId, sid: StructId, sum: &SafetySummaries, sc: &SCtx) -> bool {
+        !sc.in_trust && !sc.fn_has_mem
+            && sc.auto.caller.is_none_or(|f| self.fns[f.0 as usize].inferred_effects.0 & Effects::MEM.0 == 0)
+            && sum.owning.get(sid.0 as usize).copied().unwrap_or(false)
+            && !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }))
+            && self.is_escape_expr_ty(id) && !sum.is_owning_expr(&self.types, &self.expr_ty, id)
+    }
+
     pub(super) fn expr_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> OwnerPair {
         let mut out = (FxSet::default(), FxSet::default());
         if self.is_escape_expr_ty(id) { self.collect_owners(arena, id, sum, sc, st, &mut out); }
@@ -112,6 +120,16 @@ impl Checker<'_> {
                     if self.expr_iface_box.contains_key(&id) && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { out.0.insert(v); }
                 }
             }
+            Expr::Ident(_) if let Some(ExprRes::WithField(wn, sid, _)) = self.expr_res.get(&id) => {
+                if let Some(v) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
+                    if let Some(bs) = st.borrows.get(&v) { out.0.extend(bs.iter().copied()); }
+                    if let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
+                }
+                if self.owning_field_view(id, *sid, sum, sc) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.1); }
+            }
+            Expr::Ident(_) if let Some(ExprRes::SelfField(sid, _)) = self.expr_res.get(&id) => {
+                if self.owning_field_view(id, *sid, sum, sc) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.1); }
+            }
             Expr::Slice { base, .. } => {
                 if self.is_ty(*base, |t| matches!(t, Ty::Array { .. }))
                     || self.expr_ty[base.0 as usize] != NO_TY && self.vec_buf_elem(self.expr_ty[base.0 as usize]).is_some()
@@ -124,6 +142,9 @@ impl Checker<'_> {
                 self.pointer_roots(arena, id, sum, sc, st, &mut out.0);
                 if name == "ptr" { self.collect_place_owners(arena, *base, sum, sc, st, &mut out.0); }
                 else if self.is_escape_expr_ty(id) && !self.copy_row(arena, *base, sum, sc, st, out) {
+                    if matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc)) {
+                        self.collect_place_owners(arena, *base, sum, sc, st, &mut out.1);
+                    }
                     self.collect_owners(arena, *base, sum, sc, st, out);
                 }
             }
@@ -245,7 +266,7 @@ impl Checker<'_> {
         }
         if let Some(r) = recv {
             if fm & 1 != 0 {
-                if self.is_uninit_method(func, "take") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
+                if self.is_uninit_method(func, "take") || self.is_uninit_method(func, "take_live") || self.is_cell_method(func, "get") || self.is_cell_method(func, "replace") || self.pure_cursor_recv(arena, r, func, sum, sc) { self.collect_owners(arena, r, sum, sc, st, out); }
                 else { self.collect_place_owners(arena, r, sum, sc, st, &mut out.0); }
             }
             if fa & 1 != 0 { self.collect_place_owners(arena, r, sum, sc, st, &mut out.1); }

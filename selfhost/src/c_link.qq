@@ -2,7 +2,8 @@
 import pool.*
 
 _MIN_SPLIT = 524288
-_NUM_UNITS = 8
+_NUM_UNITS = 16
+_CHUNK_BYTES = 16384
 
 _line_end(s str, pos uint) uint:
  i = pos; n = s.len
@@ -111,36 +112,56 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, cc, oflag str, is_mac, is_wi
  if fn_s.len < 16: return 0
  fn_e.push(defs_end)
 
- // Deterministic contiguous partition by source bytes keeps module-local functions together.
- n_units = _NUM_UNITS
- total_b = defs_end - defs_start
- target = total_b / n_units
- if target == 0: target = 1
- use b_lo = vec.with_cap<uint>(n_units)
- use b_hi = vec.with_cap<uint>(n_units)
- fi = 0
- for ui..n_units:
-  lo = fi; acc = 0
-  if ui + 1 == n_units: fi = fn_s.len
-  else:
-   while fi < fn_s.len && acc < target { acc += fn_e[fi] - fn_s[fi]; fi++ }
-  if fi > lo { b_lo.push(lo); b_hi.push(fi) }
- n_units = b_lo.len
+ // Group adjacent small functions into ~16 KiB chunks (preserving intra-module inlining)
+ // while keeping large functions isolated, then LPT-pack chunks across deterministic TUs
+ // so no single TU accumulates multiple huge functions and stalls clang -O2.
+ use ch_s = vec.with_cap<uint>(512)
+ use ch_e = vec.with_cap<uint>(512)
+ use ch_w = vec.with_cap<uint>(512)
+ cs = 0; cw = 0
+ for fi..fn_s.len:
+  fsz = fn_e[fi] - fn_s[fi]
+  if fi > cs && cw + fsz > _CHUNK_BYTES { ch_s.push(cs); ch_e.push(fi); ch_w.push(cw); cs = fi; cw = 0 }
+  cw += fsz
+ if cs < fn_s.len { ch_s.push(cs); ch_e.push(fn_s.len); ch_w.push(cw) }
+
+ n_ch = ch_s.len
+ n_units = if n_ch < _NUM_UNITS: n_ch else: _NUM_UNITS
  if n_units < 2: return 0
+ use ord = vec.with_cap<uint>(n_ch)
+ for ci..n_ch: ord.push(ci)
+ // Deterministic insertion sort of chunks by descending byte size (stable on ties).
+ for i in 1..n_ch:
+  k = ord[i]; kw = ch_w[k]; j = i
+  while j > 0 && ch_w[ord[j - 1]] < kw { ord[j] = ord[j - 1]; j-- }
+  ord[j] = k
+
+ use loads = vec.zeros<uint>(n_units)
+ loads[0] = u0_pre.len + (c_src.len - defs_end)
+ use ch_tu = vec.zeros<uint>(n_ch)
+ for oi..n_ch:
+  ci = ord[oi]; best = 0; bl = loads[0]
+  for ui in 1..n_units:
+   if loads[ui] < bl { bl = loads[ui]; best = ui }
+  ch_tu[ci] = best; loads[best] += ch_w[ci]
 
  hdr_path = join2(sp, stage_dir, "/qq_common.h")
  if !_write_unit(hdr_path, hdr.as_str()): return -1
 
  use c_paths = vec.with_cap<str>(n_units)
  use o_paths = vec.with_cap<str>(n_units)
+ target = (defs_end - defs_start) / n_units
+ if target == 0: target = 1
  use ubuf = str.buf_with_cap(target + 65536)
  for ui..n_units:
   ubuf.clear()
   ubuf.push("#include \"qq_common.h\"\n")
   if ui == 0: ubuf.push(u0_pre.as_str())
-  for k in b_lo[ui]..b_hi[ui]:
-   // Strip leading `static ` so functions have external linkage across the split units.
-   ubuf.push(c_src[fn_s[k] + 7..fn_e[k]])
+  for ci..n_ch:
+   if ch_tu[ci] != ui: continue
+   for k in ch_s[ci]..ch_e[ci]:
+    // Strip leading `static ` so functions have external linkage across the split units.
+    ubuf.push(c_src[fn_s[k] + 7..fn_e[k]])
   if ui == 0: ubuf.push(c_src[defs_end..])
   cp = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".c")
   op = join_su(sp, join2(sp, stage_dir, "/u"), ui, ".o")

@@ -155,7 +155,8 @@ impl Checker<'_> {
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
-                    || self.array_call_storage(arena, id)
+                    || self.array_call_storage(arena, id) || (matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc))
+                        && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.params.contains_key(&v)))
             }
             Expr::Slice { base, start, end } => {
                 let be = self.safety_expr(arena, *base, sum, sc, st, Dest::Read);
@@ -356,7 +357,7 @@ impl Checker<'_> {
                 let rvid = self.local_root_vid(arena, *recv, sc);
                 let recv_is_ptr = self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. }));
                 let recv_is_temp = rvid.is_none() && !recv_is_ptr && self.escape_store_target(arena, *recv, sum, sc, st, true).is_none();
-                let by_val = self.is_uninit_method(*func, "take") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
+                let by_val = self.is_uninit_method(*func, "take") || self.is_uninit_method(*func, "take_live") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
                 let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));
                 if recv_is_local && sum.stores_to_global(*func, 0) && !self.erased.generated.contains(func) {
@@ -435,7 +436,7 @@ impl Checker<'_> {
                     self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
                 }
             }
-            if ae && at == self.types.str_ && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
+            if ae && self.is_format_view_ty(at) && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
                 && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
             if pi >= 63 && self.wide_forward(arena, id, args[ai].value, &arg_owns[ai], sum, sc) {
                 ret_esc |= ae;

@@ -464,7 +464,7 @@ impl Checker<'_> {
             }
             if !path.is_empty() {
                 self.affect_pointers(arena, target, key, span, sum, sc, st, Some((call_id, kind)));
-                if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sc, st, span); }
+                if !st.intra.is_empty() { self.intra_invalidate_target(arena, target, true, sum, sc, st, span); }
                 if !st.arena_borrows.is_empty() && self.mutates_storage(arena, target) {
                     self.invalidate_target_arena(arena, sum, sc, st, target, span);
                 }

@@ -79,6 +79,7 @@ _parse_octal(f str,allow_empty bool) ?uint:
 // Validates PAX extended header records `<len> <key>=<val>\n`.
 // Captures `path=` for `'x'` headers, rejects `linkpath=` (`_EUNSAFE`) and `size=`/duplicate `path=`/malformed (`_EBAD`).
 _parse_pax(rec str,is_global bool,pax_path *str) uint:
+ if !str.is_utf8(rec): return _EBAD
  i=0; n=rec.len
  while i<n:
   rlen=0; has_d=false; start=i
@@ -471,8 +472,7 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  _raw_tar(&tpax,"gpax","",'g',0,"10 a=bcde\n")
  _raw_tar(&tpax,"f.txt","",'0',0o644,"ok"); _push_zeros(&tpax,1024)
  assert(_tar_err(tpax.as_str(),8,41)==_ELIMIT&&_tar_err(tpax.as_str(),8,42)==_OK)
- // Adversarial hardening: PAX embedded NUL, absolute path, duplicate/shadowed path, size overflow,
- // checksum/octal trailing junk, GNU base-256 size, signed-checksum spoof, single-zero-block gap.
+ // Adversarial hardening: PAX NUL/path/size, checksum/octal, base-256, signed checksum, and EOF.
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"15 path=a\x00evil\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"20 path=/etc/passwd\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EUNSAFE)
  b0.clear(); _raw_tar(&b0,"p","",'x',0,"18 path=../escape\n14 path=ok.txt\n"); _raw_tar(&b0,"ok","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
@@ -485,7 +485,7 @@ test "tar path safety, pax, gnu rejection, and malformed headers":
  b0.clear(); _raw_tar(&b0,"f.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
  b0[124]=0x80; _rechk(&b0); assert(_tar_err(b0.as_str(),8,1024)==_EBAD)
  b0.clear(); _raw_tar(&b0,"\x80.txt","",'0',0o644,"hi"); _push_zeros(&b0,1024)
- as8=parse_str(b0.as_str(),8,64)?; assert(as8.len()==1&&as8.entry_name(0)=="\x80.txt")
+ as8=parse_str(b0.as_str(),8,64)?; assert(as8.len()==1&&as8.entry_name(0)=="\x80.txt"); b0.clear(); _raw_tar(&b0,"p","",'x',0,"10 path=\xff\n"); _raw_tar(&b0,"f","",'0',0o644,"x"); _push_zeros(&b0,1024); assert(_tar_err(b0.as_str(),8,64)==_EBAD)
  // Signed checksum spoof (-128 instead of +128 -> -256 delta) must be rejected.
  ssum int=0; for i in 148..156 { b0[i]=' ' }; for i..512 { v=b0[i]; ssum+=if v>=128: (v as int)-256 else: v as int }
  _=_put_oct(b0[..],148,7,ssum as uint); b0[155]=' '; assert(_tar_err(b0.as_str(),8,1024)==_EBAD)

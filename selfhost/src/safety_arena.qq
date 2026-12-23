@@ -1,78 +1,6 @@
-/// Interprocedural close-mask expansion, closed-world iface/fnptr summaries, const-receiver, and indirect-call checks.
+/// Closed-world iface/fnptr summaries, const-receiver, indirect-call checks, and state-ref joins.
 
 import ast.*; import safety_state.*; import safety_util.*; import tys.*
-
-_tail_dm(fl *safety_sum.FlowCtx, s, n uint, wrap bool, d uint) uint:
- if n == 0: return 0
- ls = &fl.sm.ctx.stmts[fl.sm.ctx.ids[s + n - 1]]
- if ls.kind == SK_EXPR: direct_mask_ext(fl, ls.a, wrap, d) else: 0
-
-_call_dm(fl *safety_sum.FlowCtx, id, recv, fid uint, ex *Expr, wrap bool, d uint) uint:
- sm = fl.sm; fm = fl.sum.ret_b[fid]; m = 0
- if (fm & 1) != 0:
-  if recv == NO: m |= if sm.fns[fid].recv != NO: 1 else: 0
-  else: m |= direct_mask_ext(fl, recv, wrap, d)
- for ai..ex.ival:
-  pi = arg_to_param(sm, id, ai)
-  if pi < 63 && (fm & (1 << (pi + 1))) != 0: m |= direct_mask_ext(fl, sm.ctx.cargs[ex.d + ai].val, wrap, d)
- m
-
-direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
- if id == NO || d > 64 || id >= fl.sm.ctx.exprs.len: return 0
- sm = fl.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]; k = ex.kind
- if ei.rk == RK_SELF || (wrap && ei.rk == RK_SELF_FIELD && sm.is_ptr(ei.ty)): return 1
- if wrap && k == EK_FIELD && sm.is_ptr(ei.ty): return direct_mask_ext(fl, ex.a, true, d + 1)
- if k == EK_CAST: return direct_mask_ext(fl, ex.b, wrap, d + 1)
- if k == EK_ADDROF || k == EK_TRY: return direct_mask_ext(fl, ex.a, wrap, d + 1)
- if k == EK_INDEX && (wrap || sm.is_ptr(ei.ty)): return direct_mask_ext(fl, ex.a, true, d + 1)
- if k == EK_IDENT && (ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD):
-  r1 = ei.r1
-  if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
-  dm = if r1 < fl.direct.len: fl.direct[r1] else: 0
-  return if wrap && r1 < fl.env_b.len: dm | fl.env_b[r1] else: dm
- if k == EK_IDENT && ei.rk == RK_CAPTURE:
-  if !fl.in_lambda: return 2
-  ci = ei.r1
-  dm = if ci < fl.cap_dir.len: fl.cap_dir[ci] else: 0
-  return if wrap && ci < fl.cap_b.len: dm | fl.cap_b[ci] else: dm
- if k == EK_COALESCE: return direct_mask_ext(fl, ex.a, wrap, d + 1) | direct_mask_ext(fl, ex.b, wrap, d + 1)
- if k == EK_STRUCT && wrap:
-  acc = 0
-  for i..ex.c: acc |= direct_mask_ext(fl, ctx.lfields[ex.b + i].val, true, d + 1)
-  return acc
- if k == EK_ARRAY && wrap:
-  acc = 0
-  for i..ex.b: acc |= direct_mask_ext(fl, ctx.ids[ex.a + i], true, d + 1)
-  return acc
- if k == EK_TRUST: return _tail_dm(fl, ex.a, ex.b, wrap, d + 1)
- if k == EK_IF:
-  di = &ctx.ifs[ex.a]
-  m = _tail_dm(fl, di.th_s, di.th_n, wrap, d + 1) | _tail_dm(fl, di.eb_s, di.eb_n, wrap, d + 1)
-  for i..di.el_n { el = &ctx.elifs[di.el_s + i]; m |= _tail_dm(fl, el.b_s, el.b_n, wrap, d + 1) }
-  return m
- if k == EK_MATCH:
-  acc = 0
-  for i..ex.c { ar = &ctx.arms[ex.b + i]; acc |= _tail_dm(fl, ar.b_s, ar.b_n, wrap, d + 1) }
-  return acc
- if k == EK_CATCH:
-  acc = direct_mask_ext(fl, ex.a, wrap, d + 1)
-  for i..ex.c { ca = &ctx.carms[ex.b + i]; acc |= _tail_dm(fl, ca.b_s, ca.b_n, wrap, d + 1) }
-  return acc
- if k == EK_CALL:
-  cei = &sm.einfo[ex.a]; rk = cei.rk
-  if rk == RK_ENUM_VAL && wrap:
-   acc = 0
-   for i..ex.ival: acc |= direct_mask_ext(fl, ctx.cargs[ex.d + i].val, true, d + 1)
-   return acc
-  if rk == RK_BUILTIN && (cei.r1 == BI_CAST || cei.r1 == BI_LOAD) && ex.ival > 0:
-   return direct_mask_ext(fl, ctx.cargs[ex.d].val, wrap, d + 1)
-  if (rk in RK_FN,RK_METHOD,RK_LOCAL,RK_FIELD) && (wrap || sm.is_ptr(ei.ty)):
-   if rk == RK_METHOD:
-    rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
-    return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
-   fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
-   if fid!=NO: return _call_dm(fl,id,NO,fid,ex,wrap,d+1)
- 0
 
 struct_impls_iface(sm *Sema, sid, iid uint, fns *Vec<uint>) bool uses alloc mem:
  fns.len = 0; ii = sm.ifaces[iid]
@@ -174,27 +102,6 @@ update_fnptr_glob(sm *Sema, fc *FnPtrCache, sum *safety_sum.SafetySum, final boo
   if ov = sum.fnptr_glob.get(ti) { if ov != nv { sum.fnptr_glob.set(ti, nv); ch = true } }
   else { sum.fnptr_glob.set(ti, nv); ch = true }
  ch
-
-is_direct_drop(fl *safety_sum.FlowCtx, id uint) bool:
- sm = fl.sm
- if id == NO || id >= sm.ctx.exprs.len: return false
- ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]
- if ex.kind == EK_IDENT:
-  if ei.rk == RK_SELF: return true
-  if ei.rk == RK_LOCAL && ei.r1 < fl.direct.len { if fl.loop_depth > 0 && ei.r1 < fl.read_stamp.len { fl.read_stamp[ei.r1] = fl.stamp }; return fl.direct[ei.r1] != 0 }
-  return false
- if ex.kind != EK_ADDROF: return false
- cur = ex.a; d = 0
- while cur != NO && cur < ctx.exprs.len && d < 32:
-  cx = &ctx.exprs[cur]; ci = &sm.einfo[cur]
-  if cx.kind == EK_FIELD { if sm.is_ptr(ci.ty): return false; cur = cx.a; d++; continue }
-  if cx.kind == EK_IDENT:
-   if ci.rk == RK_SELF: return true
-   if ci.rk == RK_SELF_FIELD: return !sm.is_ptr(ci.ty)
-   if ci.rk == RK_LOCAL && ci.r1 < fl.direct.len { if fl.loop_depth > 0 && ci.r1 < fl.read_stamp.len { fl.read_stamp[ci.r1] = fl.stamp }; return fl.direct[ci.r1] != 0 }
-   return false
-  return false
- false
 
 ty_has_mut_owning_ptr(sm *Sema, sum *safety_sum.SafetySum, ty uint, seen *Vec<uint>) bool uses alloc:
  if ty == NO || ty == T_ERR || has_u(seen, ty): return false
@@ -318,7 +225,7 @@ safety_iface_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
   emit_e122(sc, fi, ln, col, "cannot call interface method storing receiver reference to local stack variable in a global")
  if (cm & 1) != 0: safety.close_target(sc, id, rv, fi, ln, col, st, "close")
  else { invalidate_target(sc, st, rv, key, fi, ln, col); if st.arena.len > 0: invalidate_target_arena(sc, st, rv, fi, ln, col) }
- if any_esc: safety_borrow.taint_escape_target(sc, st, rv, fi, ln, col)
+ if any_esc: safety_view.taint_escape_target(sc, st, rv, fi, ln, col)
  for ai..eival:
   pi = arg_to_param(sm, id, ai); av0 = ctx.cargs[ed + ai].val
   av = unwrap_addr(ctx, av0)
@@ -360,116 +267,6 @@ safety_fnptr_call(sc *SCtx, m ICallMeta, aes *Vec<byte>, om uint, st *State) boo
  safety_glob.invalidate_globals(sc, st, sc.sum.globals.fnptr_mut_mask(ct), NO, key, fi, ln, col)
  if eival>1: safety_index.indirect_stores(sc, st, id, sm.imethods.len+ct, NO, om)
  safety_self_store.apply_fnptr(sc, id, ct, ed, eival, fi, ln, col, st); safety_intra.apply_fnptr(sc, id, ed, eival, fi, ln, col, st); (any_esc || m.resc) && is_escape_expr_ty(sm, id)
-
-is_mut_bi0(bid uint) bool:
- match bid:
-  BI_STORE | BI_MEMZERO | BI_MEMCPY | BI_FREE | BI_REALLOC | BI_SYS_RANDOM | BI_SHA256_BLOCK: true
-  BI_AT_STORE | BI_AT_ADD | BI_AT_SUB | BI_AT_XCHG | BI_AT_CAS: true
-  _: false
-
-ty_has_ar(sm *Sema, has_ar *Vec<byte>, ty, d uint) bool:
- if ty == NO || ty == T_ERR || d > 16: return false
- t = sm.tys[ty]; k = t.kind
- if k == K_STRUCT: return t.a < has_ar.len && has_ar[t.a] != 0
- if k == K_ARRAY || k == K_OPT: return ty_has_ar(sm, has_ar, t.a, d + 1)
- if k == K_ENUM:
-  ei = sm.enums[t.a]
-  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if ty_has_ar(sm, has_ar, sm.vfields[vi.f_s + j].ty, d + 1) { return true } } }
- false
-
-ty_has_ar_c(sm *Sema, has_ar *Vec<byte>, ty uint) bool:
- if ty < sm.ty_flags.len: (sm.ty_flags[ty] & 16) != 0 else: ty_has_ar(sm, has_ar, ty, 0)
-
-in_ar_place(sm *Sema, is_ar *Vec<byte>, id uint) bool:
- if id < sm.ctx.exprs.len && sm.ctx.exprs[id].kind == EK_IDENT && sm.einfo[id].rk == RK_LOCAL: return false
- cur = id; d = 0
- while cur != NO && cur < sm.ctx.exprs.len && d < 32:
-  ei = &sm.einfo[cur]
-  if ei.rk == RK_SELF_FIELD: return ei.r1 < is_ar.len && is_ar[ei.r1] != 0
-  if ei.rk == RK_WITH_FIELD: return ei.r4 < is_ar.len && is_ar[ei.r4] != 0
-  ex = &sm.ctx.exprs[cur]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX:
-   sid = sm.struct_of(sm.einfo[ex.a].ty)
-   if sid != NO && sid < is_ar.len && is_ar[sid] != 0: return true
-   cur = ex.a
-  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: cur = ex.a
-  elif k == EK_CAST: cur = ex.b
-  else: return false
-  d++
- false
-
-is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
- if in_ar_place(sm, is_ar, id): return true
- pid = peel_casts(sm.ctx, id); t = sm.einfo[pid].ty
- if t == NO: return false
- tt = sm.tys[t]
- ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
-
-call_close_arg(fl *safety_sum.FlowCtx, call, arg uint, wrap bool):
- sm=fl.sm; ex=&sm.ctx.exprs[arg]
- // Closing &record.item affects the same owner as record.item.close().
- if ex.kind==EK_ADDROF && sm.ctx.exprs[ex.a].kind==EK_FIELD:
-  field=ex.a; ty=sm.einfo[arg].ty
-  if fl.sum.is_mut_owner_ptr(sm,ty):
-   call_close_recv(fl,call,field,false,wrap)
-   return
- wrap=wrap || safety_store.field_pointer(fl,arg)
- dm=direct_mask_ext(fl,arg,wrap,0)
- fl.close|=dm
- if wrap: fl.close_p|=dm
-
-call_close_recv(fl *safety_sum.FlowCtx, call, recv uint, has_r, wrap bool):
- if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if wrap { fl.close_p |= b0 }; return }
- sm = fl.sm; op = &sm.einfo[sm.ctx.exprs[call].a]
- // Dropping an element through a computed address leaves its container live.
- if !wrap && op.rk==RK_BUILTIN && op.r1==BI_DROP_VAL:
-  if !is_direct_drop(fl,recv) && !((sm.ctx.exprs[recv].kind in EK_IDENT,EK_FIELD) && safety_store.field_pointer(fl,recv)): return
- if sm.ctx.exprs[recv].kind==EK_DEREF && !sm.is_ptr(sm.einfo[recv].ty): recv=sm.ctx.exprs[recv].a
- // A pointer argument can name the owner itself. A pointer field selects another owner.
- wrap = wrap || safety_store.field_pointer(fl,recv)
- root = recv
- while sm.ctx.exprs[root].kind == EK_FIELD:
-  if sm.is_ptr(sm.einfo[root].ty): wrap = true
-  root = sm.ctx.exprs[root].a
- tgt = if wrap || sm.is_ptr(sm.einfo[root].ty) || sm.einfo[root].rk == RK_WITH_FIELD: root else: recv
- dm = direct_mask_ext(fl, tgt, wrap, 0)
- fl.close |= dm; if wrap: fl.close_p |= dm
-
-wipe_div(sc *SCtx, st *State) uses alloc:
- if sc.has_rd:
-  for i..st.flags.len: st.flags[i] &= FL_RD
- else: st.flags.reset_zeros(st.flags.len)
- st.first.clear(); st.cpaths.clear(); st.borrows.clear(); st.independent.clear(); st.pointers.clear(); st.arena.clear(); st.glob_alias.clear(); st.inv_own.clear(); st.split_facts.clear(); st.intra_e.clear(); st.intra_i.clear(); st.intra_l.clear(); st.param_views=0; st.param_roots=0; st.diverged = true
-
-finish_join(sc *SCtx, st *State, acc *State, has_acc bool) uses alloc:
- if !has_acc { wipe_div(sc, st); return }
- hrd = sc.has_rd && has_any_rd(st)
- mark = if hrd: save_rd(sc, st) else: CleanupMark{}
- state_reset_copy(st, acc)
- if hrd: restore_rd(sc, st, mark)
-
-state_union_chg_loop(dst *State, src *State, born const *Vec<uint>, myl uint) bool uses alloc:
- ch = safety_field.merge_storage(dst,src); n = dst.flags.len; bl = born.len
- if n > 0 && src.flags.len >= n:
-  i = 0
-  trust:
-   dp = dst.flags.ptr; sp = src.flags.ptr; bp = born.ptr
-   while i + 8 <= n:
-    dw = *((dp + i) as *uint); nw = dw | (*((sp + i) as *uint) & FL_FLOW_WORD)
-    if nw != dw:
-     for k..8:
-      idx = i + k
-      if idx >= bl || bp[idx] < myl { nf = dp[idx] | (sp[idx] & FL_FLOW); if nf != dp[idx] { dp[idx] = nf; ch = true } }
-    i += 8
-   while i < n:
-    if i >= bl || bp[i] < myl { nf = dp[i] | (sp[i] & FL_FLOW); if nf != dp[i] { dp[i] = nf; ch = true } }
-    i++
- if src.first.len>0 && drop_field.join_first(dst,src): ch=true
- if dst.cpaths.len>0 && drop_field.join_old(dst,src): ch=true
- for cp in src.cpaths:
-  if (cp.vid>=bl || born[cp.vid]<myl) && drop_field.join_new(dst,cp): ch=true
- sf=safety_split.join_split_facts(dst,src); refs=join_refs(dst,src,false,born,myl)
- sf || refs || ch
 
 // A loop back edge excludes bindings first introduced inside that loop.
 _local(born ?const *Vec<uint>,level,v uint) bool:

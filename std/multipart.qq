@@ -43,18 +43,31 @@ _params(src,kind str) ?_Params:
   s=str.trim_left(s)
  p
 
+_padding_end(s str) uint:
+ i=0
+ while i<s.len&&(s[i]==' '||s[i]=='\t'): i++
+ i
+
 // Return the next header block, "" after the closing delimiter, or none for a prefix.
 _delim(s,b str) ?str!badmultipart:
  if !str.starts_with(s,"--")||!str.starts_with(s[2..],b): return none
  tail=s[2+b.len..]
- if tail=="--": return ""
- if str.starts_with(tail,"--\r\n") { tail.len==4 else badmultipart; return "" }
- if str.starts_with(tail,"\r\n") { tail.len>2 else badmultipart; return tail[2..] }
+ if str.starts_with(tail,"--"):
+  tail=tail[2..]
+  pad=_padding_end(tail)
+  if pad==tail.len: return ""
+  tail.len-pad==2&&tail[pad]=='\r'&&tail[pad+1]=='\n' else badmultipart
+  return ""
+ pad=_padding_end(tail)
+ if tail.len-pad<2||tail[pad]!='\r'||tail[pad+1]!='\n': return none
+ tail.len-pad>2 else badmultipart
+ return tail[pad+2..]
  none
 
 /// Open an upload with `multipart.reader(rq.body(),rq.header("content-type"))?`.
-/// Require multipart/form-data with a token or quoted boundary and exact CRLF
-/// delimiter lines. The final CRLF is optional. No preamble or epilogue.
+/// Require multipart/form-data with a token or quoted boundary and CRLF
+/// delimiter lines with RFC 2046 transport padding. The final CRLF is optional.
+/// No preamble or epilogue.
 /// A missing Content-Type fails with `badmultipart`.
 reader(body str,content_type ?str) Reader!badmultipart:
  ct=content_type else badmultipart
@@ -139,3 +152,10 @@ test "multipart requires Content-Type and a closing quote":
  ct="multipart/form-data; boundary=x"
  assert(!_valid("--x\r\nContent-Disposition: form-data; name=\"dir\\\"\r\n\r\nv\r\n--x--",ct))
  assert(_valid("--x\r\nContent-Disposition: form-data; name=\"dir\\\\\"\r\n\r\nv\r\n--x--",ct))
+
+test "multipart accepts RFC 2046 transport padding":
+ body="--b \t\r\nContent-Disposition: form-data; name=x\r\n\r\nfirst\r\n--b \t\r\nContent-Disposition: form-data; name=y\r\n\r\nsecond\r\n--b-- \t\r\n"
+ r=reader(body,"multipart/form-data; boundary=b")?
+ a=r.next()? else trap(); assert(a.name=="x"&&a.data=="first")
+ b=r.next()? else trap(); assert(b.name=="y"&&b.data=="second")
+ assert(r.next()?==none)

@@ -151,6 +151,25 @@ _WRAP_BODY = 'b=str.repeat("A",32)\nv=Slot{}\no=Out{p=&v}\n'
 
 CASES.extend([
     _outparam("str", _SET_STR, _BUF + "p=&s\nset(p,b.as_str())\n" + _READ),
+    *[
+        _outparam("computed_" + name, "first(a,b *str) *str: a\n"
+                  f"set(p,q *str,k bool,s str): *{dst}=s",
+                  _BUF + 't=""\nset(&s,&t,false,b.as_str())\n' + _READ, expected)
+        for name, dst, expected in (
+            ("call", "first(p,q)", "err:E130"),
+            ("sibling", "first(q,p)", "pass"),
+            ("branch", "(if k: q else: p)", "err:E130"),
+            ("trust", "trust { slot=p; slot }", "err:E130"),
+        )
+    ],
+    _outparam("computed_index", "rows(a []str) []str: a\nset(a []str,s str): rows(a)[0]=s",
+              'b=str.repeat("x",32)\nv=[""]\nset(v[..],b.as_str())\nb.close()\nputs(v[0])'),
+    Case("store_alias_computed_inc", "temporal", "check", "err:E114",
+         """struct Box: n uint
+slot(p *uint) *uint: p
+Box.bump(): *slot(&n)++
+f(b const *Box): b.bump()
+""", must_contain=("mutating method 'bump'",), selfhost_strict=True),
     _outparam("call_order", """place(n *uint,tmp *str,v str) *uint { *tmp=v; n }
 save(dst *str,v str) uint { *dst=v; 1 }
 forward(dst *str,v str):

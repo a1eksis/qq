@@ -1,6 +1,7 @@
 /// Literals use the reader's syntax while preserving qq values.
 import ast.*
 import view_expr.*
+import view_chain
 
 constant(ctx const *Ctx,id uint) bool: ctx.exprs[id].kind in EK_STR,EK_BOOL,EK_INT,EK_CHAR,EK_FLOAT
 
@@ -70,9 +71,20 @@ array(use v *View,e Expr) uses alloc:
  if wide {depth--;v.line(seen)} else: v.hint(view_layout.END)
  v.put(if lang==GO: "}" else: "]")
 
+_record_field(ctx const *Ctx,e Expr,i uint,f LitField) str:
+ t=ctx.tys[e.a]
+ name=if t.kind==TE_NAMED: t.s elif t.kind in TE_GENERIC,TE_QUAL: t.s2 else: ""
+ for d in ctx.decls:
+  if d.kind!=DK_STRUCT||d.name!=name: continue
+  if !f.has_name {if i<d.d: return ctx.fields[d.c+i].name;return ""}
+  if i<d.d&&ctx.fields[d.c+i].name==f.name: return f.name
+  for j..d.d: if ctx.fields[d.c+j].name==f.name: return f.name
+ return f.name
+
 record(use v *View,e Expr,outer uint) uses alloc:
  with tree
  if e.a==NO:
+  if !e.flag&&e.c==1&&!lfields[e.b].has_name {v.expr(lfields[e.b].val);return}
   if !e.flag {raw=true;return}
   v.put(v.style("(","[","tuple("))
   v.hint(view_layout.ARGS)
@@ -82,8 +94,13 @@ record(use v *View,e Expr,outer uint) uses alloc:
   v.put(if lang==JS: "]" else: ")")
   return
  positional=e.c>0&&!lfields[e.b].has_name
- for i..e.c:
-  if positional==lfields[e.b+i].has_name {raw=true;return}
+ mixed=false
+ if e.c>1:
+  first=lfields[e.b].has_name
+  for i..e.c: if lfields[e.b+i].has_name!=first {mixed=true;break}
+ if mixed: positional=false
+ else:
+  for i..e.c: if positional==lfields[e.b+i].has_name {raw=true;return}
  if lang==JS&&positional: v.put("new ")
  if lang!=JS||positional: v.ty(e.a)
  elif e.c==0 {v.put("zero<");v.ty(e.a);v.put(">()");return}
@@ -98,8 +115,10 @@ record(use v *View,e Expr,outer uint) uses alloc:
   f=lfields[e.b+i]
   if wide {v.before(f.line);v.line(seen)} elif i>0: v.put(", ")
   value=exprs[f.val]
-  shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)&&!view_names.js_reserved(value.s)
-  if f.has_name&&!shorthand {v.put(f.name,true);v.put(if lang==PY: "=" else: ": ");v.align(f.name.len,align)}
+  field_name=if mixed: _record_field(tree,e,i,f) else: f.name
+  shorthand=lang==JS&&value.kind==EK_IDENT&&value.line==f.line&&value.col==f.col&&value.s!="self"&&!v.field(value.s)&&!view_names.js_reserved(value.s)&&(!mixed||value.s==field_name)
+  field_len=field_name.len
+  if (f.has_name||mixed)&&!shorthand {v.put(field_name,true);v.put(if lang==PY: "=" else: ": ");v.align(field_len,align)}
   v.expr(f.val)
   if wide: v.put(",")
  if wide {depth--;v.line(seen)} elif lang==JS&&!ctor: v.put(" ")
@@ -116,7 +135,7 @@ membership(use v *View,id,outer uint,negative bool=false) uses alloc:
  for i..e.c:
   item=ids[e.b+i]
   // Membership can skip later candidates, so keep calls and other effects in qq.
-  if !v.simple(item) {raw=true;return}
+  if !view_chain.simple(v,item) {raw=true;return}
   if i>0||lang!=PY: v.put(", ")
   v.expr(item)
  if e.c==1&&lang==PY: v.put(",")
@@ -137,29 +156,27 @@ fn_type(use v *View,t TyExpr) uses alloc:
  if sigs.is_void_te(tree,t.c): v.put(if lang==PY: "None" else: "void") else: v.ty(t.c)
  if lang==PY: v.put("]")
  if effects {v.put(if lang==PY: ", \"uses " else: " /* uses ");v.put(t.s);v.put(if lang==PY: "\"]" else: " */")}
-
 returns_closure(ctx *Ctx,start,n uint) bool:
  if n==0: return false
  st=ctx.stmts[ctx.ids[start+n-1]]
  st.kind in SK_EXPR,SK_RETURN&&st.a!=NO&&ctx.exprs[st.a].kind==EK_LAMBDA
-
-_params(use v *View,e Expr,inline_py bool=false,sig uint=NO) uses alloc:
+_params(use v *View,e Expr,inline_py bool=false,sig uint=NO,elem uint=NO,comparator bool=false) uses alloc:
  with tree
  for i..e.b:
   p=lam_params[e.a+i]
   if sig!=NO&&p.ty==NO: p.ty=ids[tys[sig].a+i]
+  if comparator&&i<2: p.ty=elem
   if i>0: v.comma()
   names.push(Binding{name=p.name ty=p.ty})
-  if !inline_py&&p.ty!=NO: v.typed(p.name,p.ty)
+  if comparator&&i<2 {v.put(p.name);v.put(" /* readonly */ *");v.ty(elem)}
+  elif !inline_py&&p.ty!=NO: v.typed(p.name,p.ty)
   else {v.put(p.name);if lang==GO: v.put(" auto")}
-
 _value_arm(use v *View,st Stmt,stable bool) bool:
  with tree
  if st.kind==SK_EXPR: return !stable||!reach.has_call(tree,st.a)
  if st.kind!=SK_IF: return false
  child=ifs[st.a]
  !child.has_bind&&_value_arms(v,child,stable)
-
 _value_arms(use v *View,b IfData,stable bool=false) bool:
  with tree
  if b.has_bind||b.th_n!=1||b.eb_n!=1: return false
@@ -170,7 +187,6 @@ _value_arms(use v *View,b IfData,stable bool=false) bool:
   if alt.has_bind||alt.b_n!=1||stable&&reach.has_call(tree,alt.cond): return false
   if !_value_arm(v,stmts[ids[alt.b_s]],stable): return false
  true
-
 pkg value_arms(use v *View,b IfData,stable bool=false) bool:
  _value_arms(v,b,stable)
 
@@ -179,6 +195,39 @@ _value_expr(use v *View,st Stmt) uses alloc:
  if st.kind==SK_EXPR: v.expr(st.a)
  elif st.kind==SK_IF: inline_if(v,ifs[st.a])
  else: v.raw=true
+
+_bound_arm(use v *View,st Stmt) bool:
+ with tree
+ if st.kind==SK_EXPR: return true
+ if st.kind!=SK_IF: return false
+ b=ifs[st.a]
+ if b.th_n!=1||b.eb_n!=1||b.el_n>0: return false
+ yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
+ if b.has_bind: return _bound_arm(v,yes)&&_bound_arm(v,no)
+ _value_arms(v,b)
+
+_bound_inline(use v *View,b IfData) bool uses alloc:
+ with tree
+ if b.th_n!=1||b.eb_n!=1||b.el_n>0: return false
+ yes=stmts[ids[b.th_s]];no=stmts[ids[b.eb_s]]
+ if !_bound_arm(v,yes)||!_bound_arm(v,no): return false
+ if b.bind=="$v":
+  if lang==JS: return false
+  tmp=if v.available("qq_opt"): "qq_opt" else: "qq_opt_"
+  if lang==PY:
+   v.put("(lambda ");v.put(tmp);v.put(": ");v.put(tmp);v.put(" if ");v.put(tmp);v.put(" is not None else ")
+   _value_expr(v,no);v.put(")(");v.expr(b.cond);v.put(")")
+  else:
+   v.put("func() auto { ");v.put(tmp);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(tmp);v.put(" != nil { return ");v.put(tmp);v.put(" }; return ")
+   _value_expr(v,no);v.put(" }()")
+  return true
+ if lang==PY:
+  v.put("(");_value_expr(v,yes);v.put(" if (");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put(") is not None else ");_value_expr(v,no);v.put(")")
+ elif lang==JS:
+  v.put("(() => { const ");v.put(b.bind);v.put(" = ");v.expr(b.cond);v.put("; if (");v.put(b.bind);v.put(" !== null) { return ");_value_expr(v,yes);v.put(" } return ");_value_expr(v,no);v.put(" })()")
+ else:
+  v.put("func() auto { ");v.put(b.bind);v.put(" := ");v.expr(b.cond);v.put("; if ");v.put(b.bind);v.put(" != nil { return ");_value_expr(v,yes);v.put(" }; return ");_value_expr(v,no);v.put(" }()")
+ true
 
 pkg inline_if(use v *View,b IfData) uses alloc:
  with tree
@@ -192,6 +241,7 @@ pkg inline_if(use v *View,b IfData) uses alloc:
   if alt.kind==SK_FAIL:
    v.put("require_some(");v.expr(b.cond);v.put(", ");v.put(alt.s);v.put(")");return
   if alt.kind==SK_RETURN&&alt.a==NO {v.put("unwrap_or_return(");v.expr(b.cond);v.put(")");return}
+ if b.has_bind&&_bound_inline(v,b): return
  if !_value_arms(v,b) {v.raw=true;return}
  no=stmts[ids[b.eb_s]]
  cond=b.cond;body=b.th_s
@@ -212,16 +262,18 @@ pkg inline_if(use v *View,b IfData) uses alloc:
  if v.lang==PY: v.hint(view_layout.END)
 
 // A callback has its own infallible return context, even inside a fallible function.
-callback(use v *View,e Expr,sig uint=NO) uses alloc:
+callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false) uses alloc:
  with tree
  last=if e.d>0: stmts[ids[e.c+e.d-1]] else: Stmt{}
- result=!infer.void_tail(tree,e.c,e.d)||(last.kind==SK_RETURN&&last.a!=NO)
+ result_ty=NO;result=!infer.void_tail(tree,e.c,e.d)||(last.kind==SK_RETURN&&last.a!=NO)
  // A parsed call alone does not tell us whether a Go result type is required.
- if sig!=NO: result=!sigs.is_void_te(tree,tys[sig].c)
- elif lang==GO&&last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL {
-  call=exprs[last.a];callee=exprs[call.a]
-  if !(callee.kind==EK_IDENT&&(v.known(callee.s)||block_declared(tree,e.c,e.d,callee.s))) {raw=true;return}
- }
+ if comparator: result=true
+ elif sig!=NO {result_ty=tys[sig].c;result=!sigs.is_void_te(tree,result_ty)}
+ elif lang==GO&&last.kind==SK_EXPR&&exprs[last.a].kind==EK_CALL:
+  call=exprs[last.a];di=view_names.declaration(v,call)
+  if di!=NO {result_ty=view_names.go_result_type(fndecls[di].ret);result=result_ty!=view_names.GO_VOID_RESULT&&!sigs.is_void_te(tree,result_ty)}
+  elif rt=view_names.go_callback_result(v,e,call) {result_ty=rt;result=rt!=view_names.GO_VOID_RESULT&&!sigs.is_void_te(tree,rt)}
+  else {raw=true;return}
  elif lang==GO&&last.kind==SK_IF&&!result&&ifs[last.a].eb_n>0 {raw=true;return}
  mark=names.len;capture=py_captures.len
  if lang==PY:
@@ -231,11 +283,12 @@ callback(use v *View,e Expr,sig uint=NO) uses alloc:
    if !shadowed&&!block_declared(tree,e.c,e.d,name)&&!has_name(py_captures.as_slice(),name): py_captures.push(name)
  if lang==PY {v.put("def ");v.put(py_task)} elif lang==GO: v.put("func")
  v.put("(");v.hint(view_layout.ARGS)
- _params(v,e,sig=sig)
+ _params(v,e,sig=sig,elem=elem,comparator=comparator)
  v.hint(view_layout.END);v.put(")")
  if lang==GO&&result:
-  if sig==NO: v.put(" auto")
-  else {v.put(" ");view_go.result_type(v,tys[sig].c)}
+  if comparator: v.put(" int")
+  elif result_ty==NO {raw=true;return}
+  else {v.put(" ");view_go.result_type(v,result_ty)}
  if lang==JS: v.put(" =>")
  fall=go_fallible;opt=optional_result
  go_fallible=false;optional_result=false
@@ -249,6 +302,43 @@ callback_needs_name(ctx const *Ctx,e Expr) bool:
  if e.flag||e.d!=1: return true
  ctx.stmts[ctx.ids[e.c]].kind!=SK_EXPR
 
+_callback_count(ctx const *Ctx,id uint) uint:
+ if id==NO: return 0
+ e=ctx.exprs[id]
+ if e.kind==EK_LAMBDA: return if callback_needs_name(ctx,e): 1 else: 0
+ n=0
+ if e.kind==EK_CALL:
+  n=_callback_count(ctx,e.a)
+  for i..ctx.explicit_args(&e): n+=_callback_count(ctx,ctx.cargs[e.d+i].val)
+ elif e.kind in EK_UNARY,EK_CAST,EK_ADDROF,EK_DEREF: n=_callback_count(ctx,e.b)
+ elif e.kind==EK_BINARY: n=_callback_count(ctx,e.b)+_callback_count(ctx,e.c)
+ elif e.kind in EK_FIELD,EK_INDEX,EK_COALESCE: n=_callback_count(ctx,e.a)+_callback_count(ctx,e.b)
+ elif e.kind==EK_SLICE: n=_callback_count(ctx,e.a)+_callback_count(ctx,e.b)+_callback_count(ctx,e.c)
+ elif e.kind in EK_ARRAY,EK_CHAINED:
+  for i..e.b: n+=_callback_count(ctx,ctx.ids[e.a+i])
+ elif e.kind==EK_IN:
+  n=_callback_count(ctx,e.a)
+  for i..e.c: n+=_callback_count(ctx,ctx.ids[e.b+i])
+ elif e.kind==EK_STRUCT:
+  for i..e.c: n+=_callback_count(ctx,ctx.lfields[e.b+i].val)
+ n
+
+_find_callback(ctx const *Ctx,id uint) uint:
+ if id==NO: return NO
+ e=ctx.exprs[id]
+ if e.kind==EK_LAMBDA&&callback_needs_name(ctx,e): return id
+ if e.kind==EK_CALL:
+  x=_find_callback(ctx,e.a);if x!=NO:return x
+  for i..ctx.explicit_args(&e) {x=_find_callback(ctx,ctx.cargs[e.d+i].val);if x!=NO:return x}
+ elif e.kind in EK_UNARY,EK_CAST,EK_ADDROF,EK_DEREF: return _find_callback(ctx,e.b)
+ elif e.kind==EK_BINARY {x=_find_callback(ctx,e.b);if x!=NO:return x;return _find_callback(ctx,e.c)}
+ elif e.kind in EK_FIELD,EK_INDEX,EK_COALESCE {x=_find_callback(ctx,e.a);if x!=NO:return x;return _find_callback(ctx,e.b)}
+ elif e.kind==EK_SLICE {x=_find_callback(ctx,e.a);if x!=NO:return x;x=_find_callback(ctx,e.b);if x!=NO:return x;return _find_callback(ctx,e.c)}
+ elif e.kind in EK_ARRAY,EK_CHAINED {for i..e.b {x=_find_callback(ctx,ctx.ids[e.a+i]);if x!=NO:return x}}
+ elif e.kind==EK_IN {x=_find_callback(ctx,e.a);if x!=NO:return x;for i..e.c {x=_find_callback(ctx,ctx.ids[e.b+i]);if x!=NO:return x}}
+ elif e.kind==EK_STRUCT {for i..e.c {x=_find_callback(ctx,ctx.lfields[e.b+i].val);if x!=NO:return x}}
+ NO
+
 // Python needs a name for a callback with a statement body. Keep it at its use site.
 prepare_task(use v *View,st Stmt) uses alloc:
  with tree
@@ -257,12 +347,8 @@ prepare_task(use v *View,st Stmt) uses alloc:
  e=exprs[id]
  if e.kind in EK_CATCH,EK_TRY {id=e.a;e=exprs[id]}
  if e.kind==EK_CALL:
-  task=NO
-  for i..tree.explicit_args(&e):
-   arg=cargs[e.d+i].val
-   if callback_needs_name(tree,exprs[arg]):
-    if task!=NO {raw=true;return}
-    task=arg
+  if _callback_count(tree,id)>1 {raw=true;return}
+  task=_find_callback(tree,id)
   if task==NO: return
   id=task;e=exprs[id]
  if !callback_needs_name(tree,e): return
@@ -271,20 +357,22 @@ prepare_task(use v *View,st Stmt) uses alloc:
 
 moved(use v *View,id uint,e Expr) uses alloc:
  if in_string||(lang==PY&&py_closure!=id+1) {raw=true;return}
- v.helper("move")
- if lang==PY: v.put(py_task) else: callback(v,e)
- v.put(")")
+ if lang!=GO: v.helper("move")
+ if lang==PY: v.put(py_task) elif lang==GO: callback(v,e,go_expected) else: callback(v,e)
+ if lang!=GO: v.put(")")
 
 // A scoped callback keeps its own parameters and does not transfer ownership.
 selector(use v *View,id uint,e Expr,outer uint) uses alloc:
  with tree
  if lang==PY&&py_closure==id+1 {v.put(py_task);return}
- if e.d!=1 {
-  if lang==GO {callback(v,e);return}
+ if e.d!=1||stmts[ids[e.c]].kind!=SK_EXPR {
+  if lang in JS,GO {callback(v,e);return}
+  if lang==PY&&py_closure==id+1 {v.put(py_task);return}
   raw=true;return
  }
  st=stmts[ids[e.c]]
  if st.kind!=SK_EXPR {raw=true;return}
+ if lang==GO&&exprs[st.a].kind==EK_CALL {callback(v,e,go_expected);return}
  mark=names.len
  plain=lang==JS&&e.b==1&&lam_params[e.a].ty==NO
  if outer>0: v.put("(")
@@ -360,7 +448,7 @@ pattern(use v *View,p Pat,value uint) uses alloc:
    if lang==PY {v.py_name(p.s[..dot]);v.put(".");v.py_name(p.s[dot+1..])} else: v.put(p.s)
   elif lang==PY&&p.b_n==0:
    // A bare name in a Python pattern captures instead of comparing.
-   if value==NO||!v.simple(value) {raw=true;return}
+   if value==NO||!view_chain.simple(v,value) {raw=true;return}
    v.put("_ if ");v.expr(value);v.put(" == ");v.put(p.s)
   else: v.put(p.s)
   if p.b_n>0:

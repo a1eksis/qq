@@ -146,6 +146,26 @@ pub fn safe_join_file(base: &Path, rel: &str) -> Result<Option<PathBuf>, String>
     Ok(Some(pc))
 }
 
+// Loader probes often revisit the same physical directory. Keep this cache
+// per load so symlink checks remain fresh across compiler invocations.
+pub(super) fn safe_join_file_cached(base: &Path, rel: &str, canon_bases: &mut std::collections::HashMap<PathBuf, PathBuf>) -> Result<Option<PathBuf>, String> {
+    if !is_safe_rel_import(rel) {
+        return Err(format!("unsafe import path '{rel}'"));
+    }
+    let p = base.join(rel);
+    if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) { return Ok(None); }
+    let base_canon = match canon_bases.entry(base.to_path_buf()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let c = fs::canonicalize(base).map_err(|e| format!("canonicalize {}: {e}", base.display()))?;
+            e.insert(c)
+        }
+    };
+    let pc = fs::canonicalize(&p).map_err(|e| format!("canonicalize {}: {e}", p.display()))?;
+    if !pc.starts_with(base_canon.as_path()) { return Err(format!("import escapes root: '{rel}'")); }
+    Ok(Some(pc))
+}
+
 pub fn ensure_no_locked_import(root: &Path) -> Result<(), String> {
     if root.join("qq.lock").is_file() {
         return Err("locked package imports are handled by pure-qq bin/qq (run ./selfhost/bootstrap.sh --install)".into());

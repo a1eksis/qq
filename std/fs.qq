@@ -1,9 +1,7 @@
 /// Portable file-system helpers, streaming `File`, atomic writes, and directory walking.
 
+import std/fs_ops
 import std/io
-import std/os
-import std/path as paths
-import std/rand
 import std/str
 import std/vec
 
@@ -38,13 +36,11 @@ DirList.close() uses alloc { _free_raw(raw); raw=""; names.close(); kinds.close(
 struct Lines: raw str, items vec.Vec<str>
 /// Releases the file contents and the list of borrowed lines.
 Lines.close() uses alloc { _free_raw(raw); raw=""; items.close() }
-_ok_path(s str) bool: s.len>0&&str.index_of_byte(s,0)==none
-_trim_slash(p str) str { e=p.len; while e>1&&p[e-1]=='/': e--; p[..e] }
 _take_buf_str(b str.Buf) str uses alloc:
  if b.len==0: return ""
  trust { pa=b.ptr as uint; n=b.len; b.ptr=0 as *byte; b.len=0; b.cap=0; (pa as const *byte)[..n] as str }
 _open_mode(path str,flags,mode uint) File!open uses io:
- _ok_path(path) else open
+ fs_ops.ok_path(path) else open
  fd=open_fd(path,flags,mode)
  fd>=0 else open
  File{=fd}
@@ -86,7 +82,7 @@ File.size() uint!io uses io:
 File.close() uses io:
  if fd>=0 { _=close_fd(fd as uint); fd=-1 }
 /// Returns file kind without following symlinks (`PK_*` constants).
-path_kind(path str) int uses io: if !_ok_path(path): PK_MISSING else: sys_path_kind(path)
+path_kind(path str) int uses io: if !fs_ops.ok_path(path): PK_MISSING else: sys_path_kind(path)
 /// Tests for a regular file without following the final symlink.
 is_file(path str) bool uses io: path_kind(path)==PK_FILE
 /// Tests for a directory without following the final symlink.
@@ -165,213 +161,52 @@ write_all(path str,data str)!open|write uses io: _write_file(path,data,1)?
 /// Appends `data` to `path`, creating it if absent.
 append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
 /// Checks whether the path exists. Empty paths and paths containing NUL return false.
-exists(path str) bool uses io: _ok_path(path)&&file_exists(path)
+exists(path str) bool uses io: fs_ops.ok_path(path)&&file_exists(path)
 /// Removes a file or returns `io` if removal fails.
-remove(path str)!io uses io: _ok_path(path)&&remove_file(path)==0 else io
+remove(path str)!io uses io: fs_ops.ok_path(path)&&remove_file(path)==0 else io
 /// Creates one directory level. Use `mkdir_all` for missing parents.
-make_dir(path str)!io uses io { p=_trim_slash(path); if !_ok_path(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
+make_dir(path str)!io uses io { p=fs_ops.trim_slash(path); if !fs_ops.ok_path(p) { fail io }; k=sys_path_kind(p); if k==PK_FILE||k==PK_OTHER { fail io }; mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io }
 /// Requests execute permission for a path, returning `io` on failure.
-make_exec(path str)!io uses io: _ok_path(path)&&chmod_exec(path)==0 else io
+make_exec(path str)!io uses io: fs_ops.ok_path(path)&&chmod_exec(path)==0 else io
 /// Renames `old` to `new` using the host filesystem's replacement rules.
-rename(old str,new str)!io uses io: _ok_path(old)&&_ok_path(new)&&sys_rename(old,new)==0 else io
+rename(old str,new str)!io uses io: fs_ops.ok_path(old)&&fs_ops.ok_path(new)&&sys_rename(old,new)==0 else io
 /// Removes an empty directory or returns `io` on failure.
-remove_dir(path str)!io uses io: _ok_path(path)&&sys_rmdir(path)==0 else io
+remove_dir(path str)!io uses io: fs_ops.ok_path(path)&&sys_rmdir(path)==0 else io
 /// Resolves canonical absolute path into an owned `str.Buf`.
 real_path(path str) str.Buf!io uses io alloc:
- _ok_path(path) else io
+ fs_ops.ok_path(path) else io
  s=sys_realpath(path) else io
  if s.len==0 { trust { if s.ptr as uint!=0: free(s.ptr as *byte) }; return str.buf_new() }
  trust { str.Buf{ptr=s.ptr as *byte len=s.len cap=s.len} }
 /// Lists directory entries (excluding `.` and `..`).
 list_dir(path str) DirList!io uses io alloc:
- _ok_path(path) else io
+ fs_ops.ok_path(path) else io
  raw=sys_read_dir(path) else io
  if raw.len==0 { trust { if raw.ptr as uint!=0: free(raw.ptr as *byte) }; return DirList{} }
  _listing(raw)
-_mkdir_all_d(path str,depth uint)!io uses io:
- p=_trim_slash(path)
- if !_ok_path(p)||depth>128: fail io
- k=sys_path_kind(p)
- if k==PK_DIR: return
- if k==PK_FILE||k==PK_OTHER: fail io
- par=str.path_dir(p)
- if par.len>0&&par!=p&&par!=".":
-  pk=sys_path_kind(par)
-  if pk==PK_MISSING: _mkdir_all_d(par,depth+1)?
-  elif pk!=PK_DIR&&!(pk==PK_LINK&&file_exists(par)): fail io
- if mkdir(p)==0&&sys_path_kind(p)==PK_DIR: return
- if sys_path_kind(p)==PK_DIR: return
- fail io
-
 /// Creates `path` and any missing parent directories (depth capped at 128).
-mkdir_all(path str)!io uses io: _mkdir_all_d(path,0)?
-_push_join(b *str.Buf,dir,nm str) uses alloc:
- b.push(dir)
- if dir.len>0&&dir[dir.len-1]!='/': b.push_byte('/')
- b.push(nm)
-_remove_all_d(path str,depth uint)!io uses io alloc:
- if depth>128: fail io
- k=sys_path_kind(path)
- if k==PK_MISSING: return
- if k!=PK_DIR { remove_file(path)==0 else io; return }
- d=list_dir(path)?
- for i..d.names.len:
-  nm=d.names[i]
-  cb=str.buf_with_cap(if path.len>65536||nm.len>65536: 256 else: path.len+1+nm.len)
-  _push_join(&cb,path,nm)
-  _remove_all_d(cb.as_str(),depth+1)?
- sys_rmdir(path)==0 else io
-
-// Never let an environment override turn a literal POSIX backslash into a separator.
-_windows_path(path str) bool!io uses io alloc:
- if !(path.len>=2&&path[1]==':')&&!str.starts_with(path,"//")&&!str.contains(path,"\\"): return false
- cwd=os.cwd()?
- c=cwd.as_str()
- c.len>=2&&((c[0]!='/'&&c[1]==':')||c[..2] in "//","\\\\")
-
+mkdir_all(path str)!io uses io: fs_ops.mkdir_all_d(path,0)?
 /// Removes a named file, final symlink or directory tree up to 128 levels deep.
 /// Missing entries succeed. Volume roots, . and .. are rejected before traversal.
-remove_all(path str)!io uses io alloc:
- _ok_path(path) else io
- win=_windows_path(path)?
- p=paths.removal_target(path,win) else io
- _remove_all_d(p,0)?
-
-const _HEX="0123456789abcdef"
-
-// Preserve the sibling prefix and refresh only the last 32 bytes on collision.
-_open_stage(name bytes,mode uint) int!open|io uses io:
- tail=name[name.len-32..]
- rnd byte[16]
- for _..16:
-  rand.fill_random(rnd[..]) !rand: fail io
-  for i,b in rnd:
-   tail[2*i]=_HEX[b>>4]
-   tail[2*i+1]=_HEX[b&15]
-  fd=open_fd(name as str,4,mode)
-  if fd>=0: return fd
-  if sys_path_kind(name as str)==PK_MISSING: fail open
- fail io
-_can_replace(path str,replace_link bool) bool uses io:
- k=sys_path_kind(path)
- k==PK_MISSING||k==PK_FILE||(replace_link&&k==PK_LINK)
-_publish(tp,dst str,exec_bit,replace_link bool)!io uses io:
- if !is_file(tp)||(exec_bit&&chmod_exec(tp)!=0)||!_can_replace(dst,replace_link)||sys_rename(tp,dst)!=0:
-  _=remove_file(tp); fail io
-
+remove_all(path str)!io uses io alloc: fs_ops.remove_all_impl(path)?
 /// Copies a regular file atomically via an `O_EXCL` sibling, refusing symlinks.
-copy_file(src str,dst str)!io uses io: copy_file_ex(src,dst,false)?
+copy_file(src str,dst str)!io uses io: fs_ops.copy_file_impl(src,dst,false,0o644,false)?
 /// When requested, set mode 0755 on the copy before publishing it.
-copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!io uses io:
- if !_ok_path(src)||!_ok_path(dst)||dst[dst.len-1]=='/': fail io
- if sys_path_kind(src)!=PK_FILE||!_can_replace(dst,replace_link): fail io
- if src==dst { if exec_bit { chmod_exec(dst)==0 else io }; return }
- // The allocation-free copy API uses OS only to choose the staging prefix.
- dir=paths.sibling_prefix(dst,os.env_or("OS","")=="Windows_NT")
- if dir.len>4033||dir.len==dst.len: fail io
- sf=_open_mode(src,0,0) !open: fail io
- tbuf byte[4096]
- pid=sys_getpid()
- pfx=".qqcp."
- for i,c in dir: tbuf[i]=c
- for i,c in pfx: tbuf[dir.len+i]=c
- pos=dir.len+pfx.len
- for i..8: tbuf[pos+i]=_HEX[(pid>>((7-i)*4))&15]
- tbuf[pos+8]='.'
- name=tbuf[..pos+9+32]
- dfd=_open_stage(name,mode) !_: fail io
- tp=name as str
- buf byte[65536]
- ok=true
- while true:
-  r=sf.read(buf[..]) !read { ok=false; break }
-  if r==0: break
-  if !io.write_all_fd(dfd,buf[..r] as str) { ok=false; break }
- if close_fd(dfd as uint)!=0||!ok { _=remove_file(tp); fail io }
- _publish(tp,dst,exec_bit,replace_link)?
-_valid_prefix(p str) bool:
- if p==".."||p.len>128: return false
- for c in p { if c in '/','\\',0: return false }
- true
-
-_push_rand_hex(b *str.Buf,nb uint)!io uses io alloc:
- assert(nb<=16)
- rnd byte[16]
- rand.fill_random(rnd[..nb]) !rand: fail io
- for i..nb { v=rnd[i]; b.push_byte(_HEX[v>>4]); b.push_byte(_HEX[v&15]) }
-
+copy_file_ex(src,dst str,exec_bit bool,mode uint=0o644,replace_link bool=false)!io uses io: fs_ops.copy_file_impl(src,dst,exec_bit,mode,replace_link)?
 /// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
-write_atomic(path,data str)!open|write|io uses io alloc: write_atomic_ex(path,data,0o600,false)?
+write_atomic(path,data str)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,0o600,false,false)?
 /// Create with `mode` subject to umask, optionally setting 0755 before publishing.
-write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false)!open|write|io uses io alloc:
- if !_ok_path(path)||path[path.len-1]=='/'||!_can_replace(path,replace_link): fail io
- win=_windows_path(path)?
- dir=paths.sibling_prefix(path,win)
- if dir.len==path.len: fail io
- pfx=".qq.tmp."
- suffix byte[32]
- tb=str.buf_with_cap(dir.len+pfx.len+suffix.len)
- tb.push(dir)
- tb.push(pfx)
- tb.push(suffix[..] as str)
- fd=_open_stage(tb[..],mode)?
- tp=tb.as_str()
- wok=io.write_all_fd(fd,data)
- if close_fd(fd as uint)!=0||!wok { _=remove_file(tp); fail write }
- _publish(tp,path,exec_bit,replace_link)?
-
+write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,mode,exec_bit,replace_link)?
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
-temp_file_path(prefix str) str.Buf!io uses io alloc:
- _valid_prefix(prefix) else io
- b=str.buf_new()
- _push_join(&b,os.temp_dir(),prefix)
- _push_rand_hex(&b,8)?
- b
-
+temp_file_path(prefix str) str.Buf!io uses io alloc: fs_ops.temp_file_path_impl(prefix)?
 /// Creates and returns a fresh directory under `os.temp_dir()` (`<prefix><16hex>`).
-temp_dir_new(prefix str) str.Buf!io uses io alloc:
- _valid_prefix(prefix) else io
- base=os.temp_dir()
- b=str.buf_new()
- for _..16:
-  b.clear(); _push_join(&b,base,prefix)
-  _push_rand_hex(&b,8)?
-  dp=b.as_str()
-  if sys_path_kind(dp)!=PK_MISSING: continue
-  if mkdir(dp)==0&&sys_path_kind(dp)==PK_DIR: return b
- fail io
-
+temp_dir_new(prefix str) str.Buf!io uses io alloc: fs_ops.temp_dir_new_impl(prefix)?
 // The full and relative paths borrow the scratch buffer during visit.
-pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc:
- r=_trim_slash(root)
- is_dir(r) else io
- if limit==0: return
- stk=str.buf_new(); cur=str.buf_new()
- _push_join(&cur,r,"")
- base=cur.len
- todo=vec.new<(uint,uint,byte)>()
- todo.push((0,0,PK_DIR as byte))
- while todo.pop() as item:
-  off,dep,kind=item
-  cur.truncate(base); cur.push(stk.as_str()[off..])
-  stk.truncate(off)
-  cs=cur.as_str(); rel=cs[base..]
-  k=if dep==0: PK_DIR as byte elif kind!=PK_OTHER as byte: kind else: sys_path_kind(cs) as byte
-  if dep>0: visit(cs,rel,k)
-  if dep>=limit||k!=PK_DIR as byte: continue
-  dl=list_dir(if dep==0: r else: cs)?
-  dl.sort_names()
-  i=dl.names.len
-  while i>0:
-   i--
-   dk=if i<dl.kinds.len: dl.kinds[i] else: PK_OTHER as byte
-   todo.push((stk.len,dep+1,dk))
-   _push_join(&stk,rel,dl.names[i])
-
+pkg walk_each(root str,limit uint,visit Fn(str,str,byte) void uses alloc)!io uses io alloc: fs_ops.walk_each_impl(root,limit,visit)?
 /// Owns joined paths in one buffer, in lexicographic pre-order without following symlinks (depth capped at 128).
 walk_dir(root str) DirList!io uses io alloc:
  pool=str.buf_new()
- walk_each(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
+ fs_ops.walk_each_impl(root,128,|path,_,kind| { pool.push_byte(kind); pool.push(path); pool.push_byte(0) })?
  _listing(_take_buf_str(pool))
 
 test "fs read, write, File, atomic, temp, and walk_dir":

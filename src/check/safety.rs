@@ -366,6 +366,7 @@ impl Checker<'_> {
                     let range = self.replace_slice(arena, sc, st, v, tt, value);
                     self.drop_local(arena, sc, st, sum, v, Some(Binding::Local(sid, 0)));
                     self.invalidate_owner(sc, st, v, Some(v), target.0 | (1 << 30), span);
+                    if !sc.in_trust && sum.is_owning_ty(&self.types, tt) { self.invalidate_arena_owner(st, v, Some(v), Some(span)); }
                     if let Some(r) = range { sc.remember_split(st, v, sc.splits.depth_of(v), r); }
                     v
                 }
@@ -401,7 +402,7 @@ impl Checker<'_> {
         }
         self.check_const_write_target(arena, target, sum, sc); self.arm_write(arena, target, sid, sc, st);
         self.invalidate_target(arena, sum, sc, st, target, target.0 | (1 << 30), span);
-        if !sc.in_trust && (self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
+        if !sc.in_trust && ((owning && !restored) || self.in_ar_place(arena, &sum.is_ar, target) || self.ty_has_ar_expr(&sum.has_ar, target)) { self.invalidate_target_arena(arena, sum, sc, st, target, span); }
         if op == AssignOp::Set && let Some((v, p)) = self.extract_var_path(arena, target, sc) { st.revive_path(v, &p); }
         if op == AssignOp::Set {
             if self.is_escape_expr_ty(target) && self.escape_store_target(arena, target, sum, sc, st, false) == Some("global variable") {

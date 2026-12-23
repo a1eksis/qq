@@ -48,9 +48,10 @@ impl Checker<'_> {
 
     #[inline] pub(super) fn direct_mask(&self, arena: &Arena, id: ExprId, fl: &FlowCtx<'_>) -> u64 { self.direct_mask_ext(arena, id, fl, false, 0) }
 
-    // Only an indirect write can mutate storage behind a by-value local.
-    fn write_mask(&self, arena: &Arena, target: ExprId, fl: &FlowCtx<'_>) -> u64 {
-        let full = self.place_mask(arena, target, fl);
+    // Evaluate the address once, including calls and branches that select a destination.
+    fn write_mask(&self, arena: &Arena, target: ExprId, fl: &mut FlowCtx<'_>) -> u64 {
+        let (b, a) = self.addr_flow(arena, target, fl, false);
+        let full = b | a;
         if full == 0 || self.inline_local(arena, target) { return 0; }
         self.dst_slot_mask(arena, target, full)
     }
@@ -140,7 +141,7 @@ impl Checker<'_> {
                 Stmt::Assign { target, op, value } => {
                     let dest = self.expr_res.get(target);
                     let first = target_first(arena, indirect_target(arena, *target));
-                    if first { self.expr_flow(arena, *target, fl); }
+                    let early = first.then(|| self.write_mask(arena, *target, fl));
                     let v = self.binding_flow(arena, *value, self.expr_ty[target.0 as usize], matches!(dest, Some(ExprRes::Local(_))), fl);
                     self.flow_drop(fl, Binding::Local(sid, 0), v.0);
                     if let Some(ExprRes::Local(n)) = dest {
@@ -153,8 +154,7 @@ impl Checker<'_> {
                     } else if fl.in_lambda && let Some(ExprRes::Capture(ci, _)) = dest {
                         self.assign_cap_flow(arena, *ci, *value, v, fl);
                     } else {
-                        if !first { self.expr_flow(arena, *target, fl); }
-                        let dpm = self.write_mask(arena, *target, fl);
+                        let dpm = early.unwrap_or_else(|| self.write_mask(arena, *target, fl));
                         if !self.is_interior_target(arena, *target, fl) { fl.mut_p |= dpm; }
                         if !fl.in_arena_trust && (self.in_ar_place(arena, fl.is_ar, *target) || self.ty_has_ar_expr(fl.has_ar, *target)) { fl.ar_m |= dpm; }
                         if *op == AssignOp::Set && let Expr::Deref(inner) = arena.get_expr(*target).0 {
@@ -171,7 +171,6 @@ impl Checker<'_> {
                 }
                 Stmt::IncDec { target, .. } => {
                     if !matches!(self.expr_res.get(target), Some(ExprRes::Local(_))) {
-                        let _ = self.expr_flow(arena, *target, fl);
                         let dpm = self.write_mask(arena, *target, fl);
                         if !self.is_interior_target(arena, *target, fl) { fl.mut_p |= dpm; }
                         if !fl.in_arena_trust && self.in_ar_place(arena, fl.is_ar, *target) { fl.ar_m |= dpm; }
@@ -404,7 +403,10 @@ impl Checker<'_> {
         let mut derefed = false;
         loop { match arena.get_expr(id).0 {
             Expr::Deref(base) => { derefed = true; id = *base; }
-            Expr::Field { base, .. } => { if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) { derefed = true; } id = *base; }
+            Expr::Field { base, .. } => {
+                derefed |= self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. }));
+                id = if !record_addr || derefed { self.projected_pointer(arena, id, fl).unwrap_or(*base) } else { *base };
+            }
             Expr::Index { base, idx, .. } => {
                 let _ = self.expr_flow(arena, *idx, fl);
                 if self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Bytes)) { derefed = true; }

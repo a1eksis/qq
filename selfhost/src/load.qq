@@ -5,7 +5,7 @@ struct Manifest: found bool, err,root, entry, src_dir, std_dir str
 
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 
-struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, lists Vec<fs.DirList>, canons Vec<str>, dp Pool }
+struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, lists Vec<fs.DirList>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
 struct PkgInfo: src_dir,src_canon str
 struct PkgState:
  root,err str
@@ -14,7 +14,6 @@ struct PkgState:
  deps Vec<pkg_manifest.Dep>
  resolved Vec<PkgInfo>
  pp Pool
-
 struct QMod: path str, canon str, forced str, pkg_root str, pkg_canon str, pkg_idx uint, in_std bool
 struct ImpRes: st uint, item QMod
 struct Binding: slot uint, path str
@@ -22,7 +21,6 @@ struct AccRes: st uint, canon str
 struct ScopeCfg: dirs,roots const *Vec<str>, win bool
 struct Scope: err Buf, dc *DirCache, ps *PkgState, seen *map.StrMap, opened *load_overlay.Index
 Scope.close() uses alloc: err.close()
-
 _empty_qm() QMod: QMod{pkg_idx=NO}
 _res_none() ImpRes: ImpRes{st=_ST_NONE item=_empty_qm()}
 _res_err() ImpRes: ImpRes{st=_ST_ERR item=_empty_qm()}
@@ -50,10 +48,9 @@ _push_dir(dirs *Vec<str>, d str) uses alloc:
 _has_dir(dirs const *Vec<str>, d str) bool:
  for x in *dirs { if x == d { return true } }
  false
-
 // --- Manifest discovery & parsing ---
 
-discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const *Manifest=none) Manifest uses alloc mem io:
+discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const *Manifest=none, dc ?*DirCache=none) Manifest uses alloc mem io:
  dir = sp.dup(start)
  while stop.len==0 || dir!=stop:
   if mf=fresh { if mf.found && dir==mf.root: return Manifest{found=true err=sp.dup(mf.err) root=sp.dup(mf.root) entry=sp.dup(mf.entry) src_dir=sp.dup(mf.src_dir) std_dir=sp.dup(mf.std_dir)} }
@@ -66,11 +63,11 @@ discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const
    if read_err.len > 0:
     msg = if read_err == "resolve_limit_metadata": join2(sp,"qqc: qq.toml: ",read_err) else: join2(sp,"qqc: cannot read ",cand)
     return Manifest{err=msg}
-   m = if text.len > 0: _parse_manifest(sp, dir, text) else: Manifest{}
+   m = if text.len > 0: _parse_manifest(sp, dir, text, dc) else: Manifest{}
    if m.found || m.err.len>0: return m
   // Walk past the working directory only after checking relative names as written.
   if dir in ".",".." || str.ends_with(dir,"/..") || (win && dir.len==3 && source_path.has_drive(dir) && dir[2]=='.'):
-   dir = pkg_cache.canon(sp, dir)
+   dir = _canon(sp,dir,dc)
    if dir.len == 0: break
    win = source_path.volume(dir) != 0
   nd = source_path.parent(dir,win)
@@ -78,7 +75,7 @@ discover_manifest(sp *Pool, start str, win bool=false, stop str="", fresh ?const
   dir = nd
  Manifest{}
 
-_check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str) str uses io alloc mem:
+_check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str, dc ?*DirCache=none) str uses io alloc mem:
  if !is_safe_rel_path(v) { *err=join3(sp,"qqc: qq.toml: invalid ", key, " path"); return "" }
  // Inspect each original prefix before normalizing dots and repeated separators.
  raw = join_raw(sp,root,v)
@@ -95,11 +92,11 @@ _check_mf_rel(sp *Pool, root str, rc str, key str, v str, err *str) str uses io 
   par = source_path.parent(chk_p,win)
   if par == chk_p: break
   chk_p = par; k = fs.path_kind(chk_p)
- c = pkg_cache.canon(sp, chk_p)
+ c = _canon(sp,chk_p,dc)
  if c.len == 0 || !path_within(c, rc) { *err=join3(sp,"qqc: qq.toml: ", key, " escapes project root"); return "" }
  jp
 
-_parse_manifest(sp *Pool, root str, text str) Manifest uses alloc mem io:
+_parse_manifest(sp *Pool, root str, text str, dc ?*DirCache=none) Manifest uses alloc mem io:
  entry = "src/main.qq"; sdir = "src"; raw_std = ""; i = 0
  while true:
   line = pkg_manifest.next_toml_line(text,&i)
@@ -112,20 +109,20 @@ _parse_manifest(sp *Pool, root str, text str) Manifest uses alloc mem io:
    if k == "entry" && v.len > 0: entry = v
    elif (k in "src", "src_dir") && v.len > 0: sdir = v
    elif k == "std" && v.len > 0: raw_std = v
- rc = pkg_cache.canon(sp, root)
+ rc = _canon(sp,root,dc)
  if rc.len == 0: return Manifest{err=join2(sp,"qqc: cannot resolve ", root)}
  err=""
- ep = _check_mf_rel(sp, root, rc, "entry", entry, &err)
+ ep = _check_mf_rel(sp, root, rc, "entry", entry, &err, dc)
  if ep.len == 0: return Manifest{=err}
- sd = _check_mf_rel(sp, root, rc, "src", sdir, &err)
+ sd = _check_mf_rel(sp, root, rc, "src", sdir, &err, dc)
  if sd.len == 0: return Manifest{=err}
  stdd = ""
  if raw_std.len > 0:
-  stdd = _check_mf_rel(sp, root, rc, "std", raw_std, &err)
+  stdd = _check_mf_rel(sp, root, rc, "std", raw_std, &err, dc)
   if stdd.len == 0: return Manifest{=err}
  Manifest{=root found=true entry=ep src_dir=sd std_dir=stdd}
 
-find_trusted_std_dir(sp *Pool) str uses alloc mem io:
+find_trusted_std_dir(sp *Pool, dc ?*DirCache=none) str uses alloc mem io:
  if ep = os.env("QQ_STD"):
   // An explicit QQ_STD may name a linked install. Keep local discovery and manifest rules separate.
   kind = fs.path_kind(ep)
@@ -134,7 +131,7 @@ find_trusted_std_dir(sp *Pool) str uses alloc mem io:
     // A trailing slash or /. can hide a final link until normalization.
     path = source_path.standard_dir(sp,ep)
     if path == ep || fs.is_dir(path): return path
-   dir = pkg_cache.canon(sp, ep)
+   dir = _canon(sp,ep,dc)
    if dir.len > 0 && fs.is_dir(dir): return dir
  if os.argc() > 0:
   ec = source_path.resolve_exe(sp, os.argv(0))
@@ -143,22 +140,31 @@ find_trusted_std_dir(sp *Pool) str uses alloc mem io:
    for r in rels:
     // Let the filesystem resolve '..' without losing the drive or UNC root.
     c = join_raw(sp, ed, r)
-    if fs.path_kind(c) == fs.PK_DIR && fs.path_kind(join_raw(sp, c, "math.qq")) == fs.PK_FILE { return pkg_cache.canon(sp, c) }
+    if fs.path_kind(c) == fs.PK_DIR && fs.path_kind(join_raw(sp, c, "math.qq")) == fs.PK_FILE { return _canon(sp,c,dc) }
  ""
 
-find_std_dir(sp *Pool, mf Manifest) str uses alloc mem io:
- td = find_trusted_std_dir(sp); if td.len > 0: return td
+find_std_dir(sp *Pool, mf Manifest, dc ?*DirCache=none) str uses alloc mem io:
+ td = find_trusted_std_dir(sp,dc); if td.len > 0: return td
  if mf.found:
   if mf.std_dir.len > 0 && fs.is_dir(mf.std_dir): return mf.std_dir
   lc = join_raw(sp, mf.root, "std"); if fs.path_kind(lc) == fs.PK_DIR: return lc
  if fs.path_kind("std") == fs.PK_DIR: return "std"
  if fs.path_kind("../std") == fs.PK_DIR: "../std" else: ""
-
 // --- Directory entry cache (`.qq` stems) ---
 
-_dc_new() DirCache: DirCache{idx=map.str_new() maps=vec.new<map.StrMap>() lists=vec.new<fs.DirList>() canons=vec.new<str>() dp=pool_new()}
+_dc_new() DirCache: DirCache{idx=map.str_new() maps=vec.new<map.StrMap>() lists=vec.new<fs.DirList>() canons=vec.new<str>() canon_idx=map.str_new() canon_vals=vec.new<str>() dp=pool_new()}
 DirCache.close() uses alloc:
- maps.close(); lists.close(); canons.close(); idx.close(); dp.close()
+ maps.close(); lists.close(); canons.close(); canon_vals.close(); canon_idx.close(); idx.close(); dp.close()
+
+/// Canonicalize one loader path at most once per load.
+DirCache.canon(sp *Pool,p str) str uses io alloc mem:
+ if i=canon_idx.get(p): return sp.dup(canon_vals[i - 1])
+ c=pkg_cache.canon(&dp,p)
+ if c.len>0: { canon_idx.set(dp.dup(p),canon_vals.len+1); canon_vals.push(c); return sp.dup(c) }
+ ""
+
+_canon(sp *Pool,p str,dc ?*DirCache=none) str uses io alloc mem:
+ if c=dc: c.canon(sp,p) else: pkg_cache.canon(sp,p)
 
 _dc_has_qq(dc *DirCache, dir str, stem str) uint uses io alloc mem:
  if v = dc.idx.get(dir):
@@ -174,14 +180,13 @@ _dc_has_qq(dc *DirCache, dir str, stem str) uint uses io alloc mem:
  for nm in dl.names:
   if nm.len > 3 && str.ends_with(nm, ".qq"): em.set(nm[..nm.len - 3], 1)
  hit = em.has(stem)
- dcan = pkg_cache.canon(&dc.dp, dkey)
+ dcan = pkg_cache.canon(&dc.dp,dkey)
  slot = dc.maps.len
  dc.maps.push(em); dc.lists.push(dl); dc.canons.push(dcan)
  dc.idx.set(dkey, slot + 2)
  if hit: slot + 2 else: 0
 
 // --- Lazy locked-package resolver cache ---
-
 _pkg_new(root str) PkgState:
  PkgState{=root pkgs=vec.new<pkg_lock.LockedPkg>() deps=vec.new<pkg_manifest.Dep>() resolved=vec.new<PkgInfo>() pp=pool_new()}
 
@@ -203,7 +208,7 @@ _pkg_allows_dep(ps *PkgState, owner_idx uint, dep str) bool:
   if d == dep: return true
  false
 
-_pkg_get(ps *PkgState, name str, check_unlocked bool) uint uses io alloc mem:
+_pkg_get(ps *PkgState, name str, check_unlocked bool, dc ?*DirCache=none) uint uses io alloc mem:
  if !pkg_manifest.is_valid_pkg_name(name) || !_pkg_has_lock(ps) || ps.err.len>0: return NO
  // Read each table once per load. Resolution slots use the same index as the lock.
  if !ps.loaded:
@@ -219,11 +224,10 @@ _pkg_get(ps *PkgState, name str, check_unlocked bool) uint uses io alloc mem:
   ps.declared=true
  sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.err)
  if sd.len==0: return NO
- sc=pkg_cache.canon(&ps.pp,sd)
+ sc=_canon(&ps.pp,sd,dc)
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
  ps.resolved[li]=PkgInfo{sd sc}
  li
-
 // --- File containment & candidate probing ---
 
 _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str) AccRes uses io alloc mem:
@@ -234,7 +238,7 @@ _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label
   if k == fs.PK_LINK: sc.reject("qqc: symlinked module rejected: ", cand)
   else: sc.reject("qqc: module is not a regular file: ", cand)
   return AccRes{st=_ST_ERR}
- pc = if k==fs.PK_MISSING: load_overlay.missing_path(sp,cand,cfg.win) elif dcan.len>0 && stem.len>0: _join_qq(sp,dcan,stem) else: pkg_cache.canon(sp,cand)
+ pc = if k==fs.PK_MISSING: load_overlay.missing_path(sp,cand,cfg.win) elif dcan.len>0 && stem.len>0: _join_qq(sp,dcan,stem) else: sc.dc.canon(sp,cand)
  if pc.len == 0 { sc.reject("qqc: cannot resolve ", cand); return AccRes{st=_ST_ERR} }
  ok = false
  if single_root.len > 0: ok = path_within(pc, single_root)
@@ -281,7 +285,7 @@ _probe_user(sp *Pool, cfg ScopeCfg, sdir, sdir_c str, sc *Scope, cdir str, rel s
  _res_none()
 
 _resolve_pkg_imp(sp *Pool, cfg ScopeCfg, sc *Scope, pkg_name str, rest str, check_unlocked bool, label str) ImpRes uses io alloc mem:
- pli = _pkg_get(sc.ps, pkg_name, check_unlocked)
+ pli = _pkg_get(sc.ps, pkg_name, check_unlocked, sc.dc)
  if sc.ps.err.len > 0:
   sc.reject("qqc: package integrity error for '", label, join2(sp, "': ", sc.ps.err))
   return _res_err()
@@ -372,24 +376,25 @@ editor(ctx *Ctx,files *Vec<str>,docs const []load_overlay.Source,peers ?*Vec<str
 _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,fresh ?const *Manifest=none,budget ?*load_overlay.Budget=none) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
+ dc = _dc_new()
  win = source_path.windows(files)
  fdir = if files.len > 0: source_path.directory(&lsp,files[0],win) else: "."
- mf = discover_manifest(&lsp,fdir,win,fresh=fresh)
+ mf = discover_manifest(&lsp,fdir,win,fresh=fresh,dc=&dc)
  if mf.err.len>0 { _=load_error(ctx,mf.err); return false }
- tstd = find_trusted_std_dir(&lsp)
- sdir = if tstd.len > 0: tstd else: find_std_dir(&lsp, mf)
+ tstd = find_trusted_std_dir(&lsp,&dc)
+ sdir = if tstd.len > 0: tstd else: find_std_dir(&lsp,mf,&dc)
  if sdir.len > 0 { sdk_err = source_path.check_sdk_version(&lsp, sdir); if sdk_err.len > 0 { _ = load_error(ctx, sdk_err); return false } }
- sdir_c = pkg_cache.canon(&lsp, sdir)
- tstd_c = if tstd == sdir: sdir_c else: pkg_cache.canon(&lsp, tstd)
+ sdir_c = dc.canon(&lsp,sdir)
+ tstd_c = if tstd == sdir: sdir_c else: dc.canon(&lsp,tstd)
  dirs = vec.new<str>(); user_roots = vec.new<str>()
  for f in *files:
   ed = source_path.directory(&lsp,f,win)
-  _push_dir(&dirs, ed); ec = pkg_cache.canon(&lsp, ed); if ec.len > 0: _push_dir(&user_roots, ec)
+  _push_dir(&dirs, ed); ec = dc.canon(&lsp,ed); if ec.len > 0: _push_dir(&user_roots, ec)
  if mf.found:
-  _push_dir(&dirs, mf.src_dir); mc1 = pkg_cache.canon(&lsp, mf.src_dir); if mc1.len > 0: _push_dir(&user_roots, mc1)
-  _push_dir(&dirs, mf.root); mc2 = pkg_cache.canon(&lsp, mf.root); if mc2.len > 0: _push_dir(&user_roots, mc2)
+  _push_dir(&dirs, mf.src_dir); mc1 = dc.canon(&lsp,mf.src_dir); if mc1.len > 0: _push_dir(&user_roots, mc1)
+  _push_dir(&dirs, mf.root); mc2 = dc.canon(&lsp,mf.root); if mc2.len > 0: _push_dir(&user_roots, mc2)
  if sdir.len > 0: _push_dir(&dirs, sdir)
- dc = _dc_new(); ps = _pkg_new(if mf.found: mf.root else: "")
+ ps = _pkg_new(if mf.found: mf.root else: "")
  seen_p = map.str_new(); seen_n = map.str_new(); miss = map.str_new(); rmap = map.str_new()
  refs = vec.new<str>(); psc = prs.scratch_new(); toks = vec.new<tok.Tok>(); ind = vec.new<uint>()
  tail=query_cache.Tail{copy=pool_new()}

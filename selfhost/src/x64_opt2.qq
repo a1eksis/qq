@@ -299,8 +299,8 @@ raw_rw(cp const *byte, off, ln uint) (uint, uint, bool) uses mem:
   return (_RALL, 0, true)
  (rd, wr, mem)
 
-_try_retarget_raw_sib_load(cp *byte, x XInsn, old_r, new_r uint) bool uses mem:
- p = x.off; e = p + x.len; if e < p + 3: return false
+_try_retarget_raw_sib_load(cp *byte, x const *XInsn, old_r, new_r uint) bool uses mem:
+ p = x.off as uint; e = p + (x.len as uint); if e < p + 3: return false
  rx = 0; has_rex = false; q = p
  b0 = cp[p] as uint; if b0 >= 0x40 && b0 <= 0x4f { rx = b0; has_rex = true; q++ }
  if !has_rex && new_r >= 8: return false
@@ -317,35 +317,79 @@ _try_retarget_raw_sib_load(cp *byte, x XInsn, old_r, new_r uint) bool uses mem:
 _kill_x(ip *XInsn, i uint) uses mem { ip[i].kind = XI_DEAD; ip[i].len = 0; ip[i].mod = 1 }
 _nx_blk(ip const *XInsn, m, i uint, is_tgt const *byte) uint { k = i + 1; while k < m && is_tgt[k] == 0 { if ip[k].kind != XI_DEAD: return k; k++ }; m }
 
+peep_mov_rr(ip *XInsn, i, n uint, lout *uint) bool uses mem:
+ p = &ip[i]; yp = &ip[n]; d = p.r1; s = p.r2; db = 1 << (d as uint); pl = p.len as uint; yk = yp.kind
+ if yk == XI_MOV_RR:
+  if (yp.r1 == s && yp.r2 == d) || (yp.r1 == d && yp.r2 == s) { lout[i] |= lout[n]; _kill_x(ip, n); return true }
+  if yp.r2 == d && (lout[n] & db) == 0 { if yp.r1 == s { _kill_x(ip, i); _kill_x(ip, n) } else { p.r1 = yp.r1; p.mod = 1; _kill_x(ip, n) }; return true }
+ elif yk == XI_STORE:
+  if (yp.r1 == d || yp.r2 == d) && (lout[n] & db) == 0 { ny = *yp; if ny.r1 == d { ny.r1 = s }; if ny.r2 == d { ny.r2 = s }; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; ny.mod = 1; *yp = ny; _kill_x(ip, i); return true } }
+ elif yk == XI_LOAD || yk == XI_LOAD_S || yk == XI_LEA:
+  if yp.r2 == d && (yp.r1 == d || (lout[n] & db) == 0) { ny = *yp; ny.r2 = s; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; ny.mod = 1; *yp = ny; _kill_x(ip, i); return true } }
+ elif yk == XI_ALU_RR:
+  if (yp.r2 == d || ((yp.sz as uint) == ALU_CMP && yp.r1 == d)) && (yp.r1 != d || (yp.sz as uint) == ALU_CMP) && (lout[n] & db) == 0 { if yp.r1 == d { yp.r1 = s }; if yp.r2 == d { yp.r2 = s }; yp.mod = 1; _kill_x(ip, i); return true }
+ elif yk == XI_ALU_RI:
+  if yp.r1 == d:
+   if s != (RBP as byte) && ((yp.sz as uint) == ALU_ADD || (yp.sz as uint) == ALU_SUB) && ((yp.sz as uint) == ALU_ADD || yp.aux != (0 - 2147483648)) && (lout[n] & _RFL) == 0 { dv = if (yp.sz as uint) == ALU_ADD: yp.aux else: 0 - yp.aux; ny = XInsn{off=yp.off kind=(if dv == 0: XI_MOV_RR else: XI_LEA) r1=d r2=s sz=8 mod=1 aux=dv}; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; *yp = ny; _kill_x(ip, i); return true } }
+   if (yp.sz as uint) == ALU_CMP && (lout[n] & db) == 0 { yp.r1 = s; yp.len = xinsn_len(yp) as word; yp.mod = 1; _kill_x(ip, i); return true }
+ elif yk == XI_TEST:
+  if yp.r1 == d && yp.r2 == d && (lout[n] & db) == 0 { yp.r1 = s; yp.r2 = s; yp.len = 3; yp.mod = 1; _kill_x(ip, i); return true }
+ elif yk == XI_IMUL:
+  if yp.sz == 1 && yp.r2 == d && (yp.r1 == d || (lout[n] & db) == 0) { yp.r2 = s; yp.mod = 1; _kill_x(ip, i); return true }
+ false
+
+peep_load(ip *XInsn, m, i, n uint, is_tgt const *byte, lout *uint) bool uses mem:
+ p = &ip[i]; yp = &ip[n]; r = p.r1; b = p.r2; disp = p.aux; rb = 1 << (r as uint); bb = 1 << (b as uint); pl = p.len as uint; yk = yp.kind
+ if p.sz <= 4 && yk == XI_MOV32 && yp.sz == 0 && yp.r1 == r && yp.r2 == r { _kill_x(ip, n); return true }
+ if yk == XI_MOV_RR && yp.r2 == r && (yp.r1 == r || (lout[n] & rb) == 0) { nx = *p; nx.r1 = yp.r1; nl = xinsn_len(&nx); if nl <= pl + (yp.len as uint) { nx.len = nl as word; nx.mod = 1; *p = nx; _kill_x(ip, n); return true } }
+ if yk == XI_MOV_RR || yk == XI_LOAD || yk == XI_LOAD_S || yk == XI_LEA || yk == XI_LEA_RIP || yk == XI_STORE:
+  n2 = _nx_blk(ip, m, n, is_tgt)
+  if n2 < m && ip[n2].kind == XI_MOV_RR && ip[n2].r2 == r && ip[n2].r1 != r && ((xinsn_reads(yp) | xinsn_writes(yp)) & (rb | (1 << (ip[n2].r1 as uint)))) == 0 && (lout[n2] & rb) == 0 { nx = *p; nx.r1 = ip[n2].r1; nl = xinsn_len(&nx); if nl <= pl + (ip[n2].len as uint) { nx.len = nl as word; nx.mod = 1; *p = nx; _kill_x(ip, n2); return true } }
+ if p.sz == 1 && yk == XI_MOVZX8 && yp.r2 == r && (yp.r1 == r || (lout[n] & rb) == 0) { nx = *p; nx.r1 = yp.r1; nl = xinsn_len(&nx); if nl <= pl + (yp.len as uint) { nx.len = nl as word; nx.mod = 1; *p = nx; _kill_x(ip, n); return true } }
+ if p.sz == 8:
+  if ((yk == XI_TEST && yp.r1 == r && yp.r2 == r) || (yk == XI_ALU_RI && (yp.sz as uint) == ALU_CMP && yp.r1 == r && yp.aux >= (0 - 128) && yp.aux <= 127)) && (lout[n] & rb) == 0 { ny = XInsn{off=yp.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (yp.aux as uint) & 0xff) as byte sz=2 mod=1 aux=disp}; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; *yp = ny; _kill_x(ip, i); return true } }
+  ci = n
+  for _sk..3:
+   if ci >= m: break
+   cyp = &ip[ci]; cyk = cyp.kind
+   if cyk == XI_ALU_RR && (cyp.sz as uint) == ALU_CMP && cyp.r1 != cyp.r2 && (cyp.r1 == r || cyp.r2 == r) { if (lout[ci] & rb) == 0 { ny = XInsn{off=cyp.off kind=XI_CMP_M r1=b r2=(if cyp.r1 == r: cyp.r2 else: cyp.r1) sz=(if cyp.r1 == r: 0 else: 1) as byte mod=1 aux=disp}; nl = xinsn_len(&ny); if nl <= pl + (cyp.len as uint) { ny.len = nl as word; *cyp = ny; _kill_x(ip, i); for kk in i..ci { lout[kk] |= bb }; return true } }; break }
+   if !(cyk == XI_MOV_RR || cyk == XI_LEA || cyk == XI_MOV_RI || cyk == XI_MOV32 || cyk == XI_MOVZX8 || ((cyk == XI_LOAD || cyk == XI_LOAD_S) && cyp.r2 == b)) || ((xinsn_reads(cyp) | xinsn_writes(cyp)) & rb) != 0 || (xinsn_writes(cyp) & bb) != 0: break
+   ci = _nx_blk(ip, m, ci, is_tgt)
+ elif p.sz == 1 && (lout[n] & rb) == 0 && ((yk == XI_TEST && yp.r1 == r && yp.r2 == r) || (yk == XI_ALU_RI && (yp.sz as uint) == ALU_CMP && yp.r1 == r && yp.aux >= 0 && yp.aux <= 255)) { n2 = _nx_blk(ip, m, n, is_tgt); if n2 < m && ip[n2].kind == XI_JCC32 && (ip[n2].r1 == (CC_E as byte) || ip[n2].r1 == (CC_NE as byte)) && (lout[n2] & _RFL) == 0 { ny = XInsn{off=yp.off kind=XI_CMP_M r1=b r2=(if yk == XI_TEST: 0 else: (yp.aux as uint) & 0xff) as byte sz=3 mod=1 aux=disp}; nl = xinsn_len(&ny); if nl <= pl + (yp.len as uint) { ny.len = nl as word; *yp = ny; _kill_x(ip, i); return true } } }
+ false
+
 peep_ext(cp *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
  is_tgt = tu as const *byte; chg = false
  for i..m:
-  x = ip[i]; k = x.kind; if k == XI_DEAD || k == XI_PROLOG || k == XI_JTRAP: continue
+  k = ip[i].kind
+  if !(k == XI_RAW || k == XI_LEA_IDX || k == XI_ALU_RI || k == XI_ALU_RR || k == XI_IMUL || k == XI_MOV_RR || k == XI_MOV_RI || k == XI_MOVZX8): continue
   n = _nx_blk(ip, m, i, is_tgt); if n >= m: continue
-  y = ip[n]; yk = y.kind
+  yk = ip[n].kind
+  if !(yk == XI_MOV_RR || yk == XI_MOVZX8 || yk == XI_TEST): continue
+  x = ip[i]; y = ip[n]
   // In-place retarget single SIB `load_idx`/`load_s_idx` followed by `mov r2, r1` (`r1` dead).
   if k == XI_RAW:
    if x.mod == 0 && yk == XI_MOV_RR && (y.r1 == y.r2 || (lout[n] & (1 << (y.r2 as uint))) == 0):
-    if _try_retarget_raw_sib_load(cp, x, y.r2 as uint, y.r1 as uint) { _kill_x(ip, n); chg = true }
+    if _try_retarget_raw_sib_load(cp, &x, y.r2 as uint, y.r1 as uint) { _kill_x(ip, n); chg = true }
    continue
   r1b = 1 << (x.r1 as uint)
   // In-place retarget `XI_LEA_IDX` followed by `mov r2, r1` (`r1` dead).
-  if k == XI_LEA_IDX && x.mod == 0 && x.len >= 4 && cp[x.off + 1] == 0x8d && yk == XI_MOV_RR && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0):
-   nd = y.r1 as uint
-   cp[x.off] = ((((cp[x.off] as uint) & 0xfb) | (((nd >> 3) & 1) << 2)) & 0xff) as byte
-   cp[x.off + 2] = ((((cp[x.off + 2] as uint) & 0xc7) | ((nd & 7) << 3)) & 0xff) as byte
+  if k == XI_LEA_IDX && x.mod == 0 && x.len >= 4 && cp[(x.off as uint) + 1] == 0x8d && yk == XI_MOV_RR && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0):
+   nd = y.r1 as uint; xo = x.off as uint
+   cp[xo] = ((((cp[xo] as uint) & 0xfb) | (((nd >> 3) & 1) << 2)) & 0xff) as byte
+   cp[xo + 2] = ((((cp[xo + 2] as uint) & 0xc7) | ((nd & 7) << 3)) & 0xff) as byte
    ip[i].r1 = y.r1; _kill_x(ip, n); chg = true; continue
   // `add/sub r1, imm; mov r2, r1` -> `lea r2, [r1 +/- imm]` (`r1`, flags dead, `r1 != RBP`).
   if k == XI_ALU_RI && ((x.sz as uint) == ALU_ADD || (x.sz as uint) == ALU_SUB) && yk == XI_MOV_RR && y.r2 == x.r1 && y.r1 != x.r1 && x.r1 != (RBP as byte) && (lout[n] & (r1b | _RFL)) == 0 && ((x.sz as uint) == ALU_ADD || x.aux != (0 - 2147483648)):
    dv = if (x.sz as uint) == ALU_ADD: x.aux else: 0 - x.aux
    ny = XInsn{off=x.off kind=(if dv == 0: XI_MOV_RR else: XI_LEA) r1=y.r1 r2=x.r1 sz=8 mod=1 aux=dv}
-   nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ip[i] = ny; _kill_x(ip, n); chg = true; continue }
+   nl = xinsn_len(&ny); if nl <= (x.len as uint) + (y.len as uint) { ny.len = nl as word; ip[i] = ny; _kill_x(ip, n); chg = true; continue }
   // `imul r1, r2, imm; mov r3, r1` -> `imul r3, r2, imm` (`r1` dead).
   if k == XI_IMUL && x.sz == 1 && yk == XI_MOV_RR && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0):
-   ip[i].r1 = y.r1; ip[i].len = xinsn_len(ip[i]); ip[i].mod = 1; _kill_x(ip, n); chg = true; continue
+   ip[i].r1 = y.r1; ip[i].len = xinsn_len(&ip[i]) as word; ip[i].mod = 1; _kill_x(ip, n); chg = true; continue
   // `mov r1, r2; movzx8 r3, r1` -> `movzx8 r3, r2` (`r1` dead).
   if k == XI_MOV_RR && yk == XI_MOVZX8 && y.r2 == x.r1 && (y.r1 == x.r1 || (lout[n] & r1b) == 0):
-   ny = y; ny.r2 = x.r2; nl = xinsn_len(ny); if nl <= x.len + y.len { ny.len = nl; ny.mod = 1; ip[n] = ny; _kill_x(ip, i); chg = true; continue }
+   ny = y; ny.r2 = x.r2; nl = xinsn_len(&ny); if nl <= (x.len as uint) + (y.len as uint) { ny.len = nl as word; ny.mod = 1; ip[n] = ny; _kill_x(ip, i); chg = true; continue }
   // `alu r, ...; test r, r; setcc(E/NE/S)` -> kill redundant `test`.
   if (k == XI_ALU_RR || k == XI_ALU_RI) && (x.sz as uint) != ALU_CMP && yk == XI_TEST && y.r1 == x.r1 && y.r2 == x.r1:
    n2 = _nx_blk(ip, m, n, is_tgt)
@@ -361,8 +405,8 @@ peep_ext(cp *byte, ip *XInsn, m, tu uint, lout const *uint) bool uses mem:
    _kill_x(ip, n); chg = true; continue
   // `xor r1, r1` (`XI_MOV_RI` zero) followed by `mov r2, r1` (r1 dead, flags dead) -> `xor r2, r2`.
   if k == XI_MOV_RI && x.sz == 1 && yk == XI_MOV_RR && y.r2 == x.r1 && y.r1 != x.r1 && (lout[n] & (r1b | _RFL)) == 0:
-   nx = x; nx.r1 = y.r1; nl = xinsn_len(nx)
-   if nl <= x.len + y.len { ip[i] = nx; ip[i].len = nl; ip[i].mod = 1; _kill_x(ip, n); chg = true; continue }
+   nx = x; nx.r1 = y.r1; nl = xinsn_len(&nx)
+   if nl <= (x.len as uint) + (y.len as uint) { ip[i] = nx; ip[i].len = nl as word; ip[i].mod = 1; _kill_x(ip, n); chg = true; continue }
   // `movzx8 r, r` after `movzx8 r, s` -> kill second movzx8.
   if k == XI_MOVZX8 && yk == XI_MOVZX8 && y.r1 == x.r1 && y.r2 == x.r1:
    _kill_x(ip, n); chg = true; continue

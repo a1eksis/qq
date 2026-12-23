@@ -102,7 +102,9 @@ Srv.target_str() str: target.as_str()
 
 /// Constructs an EDNS0 OPT pseudo-record (RFC 6891) for `additionals`.
 opt_record(udp_size uint=4096,dnssec_ok bool=false) Record:
- Record{name=Buf{} rtype=TYPE_OPT rclass=udp_size & 0xffff ttl=if dnssec_ok: 0x8000 else: 0 rdata=Buf{}}
+ size=udp_size & 0xffff
+ if size<512: size=512
+ Record{name=Buf{} rtype=TYPE_OPT rclass=size ttl=if dnssec_ok: 0x8000 else: 0 rdata=Buf{}}
 
 /// Constructs a `Question` from domain `name`, `qtype`, and `qclass` (default `CLASS_IN`).
 question(name str,qtype uint,qclass uint=CLASS_IN) Question uses alloc:
@@ -395,6 +397,8 @@ test "dns query and full message roundtrip with EDNS0":
  msg.header.flags=0x8180
  msg.answers.push(Record{name=aname rtype=TYPE_A rclass=CLASS_IN ttl=300 =rdata})
  msg.additionals.push(opt_record(4096,true))
+ small0=opt_record(0);small511=opt_record(511)
+ assert(small0.rclass==512&&small511.rclass==512)
  wire=encode_message(&msg)?
  dec=decode(wire.as_str())?
  assert(dec.header.is_response()&&dec.header.rd()&&dec.header.ra()&&dec.answers.len==1)

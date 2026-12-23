@@ -97,7 +97,7 @@ jobs:
               r = subprocess.run(cmd, capture_output=True, text=True)
               return label, r.returncode, r.stdout.strip(), r.stderr.strip()
 
-          workers = max(1, min(os.cpu_count() or 3, 4))
+          workers = max(1, min(os.cpu_count() or 3, 6))
           with ThreadPoolExecutor(max_workers=workers) as ex:
               results = list(ex.map(run_one, jobs))
 
@@ -113,7 +113,7 @@ jobs:
           print(f"OK: {len(results)} parallel qq d / focus jobs passed ({workers} workers)")
           PY
 
-      - name: IEEE-754 sqrt oracle, installer, query/LSP sessions (parallel group 1)
+      - name: Repro, C-ABI, ownership, installer, LSP/query, sqrt & safety oracles (parallel)
         shell: bash
         run: |
           set -euo pipefail
@@ -122,13 +122,32 @@ jobs:
           import os, subprocess, sys, time
 
           env = {**os.environ, "QQ_STD": "std"}
+          cpus = os.cpu_count() or 3
+          j_big = max(2, min(4, cpus // 2))
+          j_sm = max(2, min(3, cpus // 2))
+          # LPT order: launch slowest suites first so short suites fill idle cores without tail stragglers.
           suites = [
+              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict", "-j", str(j_big)]),
+              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq", "-j", str(j_big)]),
+              ("safety_matrix", [
+                  sys.executable, "bench/safety_matrix.py", "--both", "--strict",
+                  "-j", str(j_sm), "-k", "ownership_", "--qq", "./target/release/qqc", "--selfhost", "./bin/qq",
+              ]),
+              ("ownership_model", [
+                  sys.executable, "bench/ownership_model.py", "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
+                  "-j", str(j_sm),
+              ]),
               ("test_install", [sys.executable, "bench/test_install.py"]),
-              ("lsp_session", [sys.executable, "bench/lsp_session.py"]),
               ("query_session", [sys.executable, "bench/query_session.py"]),
+              ("safety_oracle", [
+                  sys.executable, "bench/safety_oracle.py",
+                  "--seeds", "120", "--skip-leaks", "-j", str(j_sm),
+                  "--qq", "./target/release/qq", "--selfhost", "./bin/qq",
+              ]),
+              ("lsp_session", [sys.executable, "bench/lsp_session.py"]),
               ("sqrt_oracle", [
                   sys.executable, "bench/sqrt_oracle.py",
-                  "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
+                  "--qq", "./bin/qq", "--qqc", "./target/release/qqc", "-j", str(j_sm),
                   "--targets", "native-O3,native-O0,aarch64-rel,aarch64-dev,interp-sh,interp-s0,wasm32-dev,wasm32-rel",
               ]),
           ]
@@ -139,84 +158,8 @@ jobs:
               r = subprocess.run(cmd, env=env, capture_output=True, text=True)
               return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
 
-          with ThreadPoolExecutor(max_workers=len(suites)) as ex:
-              results = list(ex.map(run_suite, suites))
-
-          failed = 0
-          for label, rc, dt, out, err in results:
-              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
-              if out:
-                  print(out.rstrip())
-              if err:
-                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
-              if rc != 0:
-                  failed += 1
-          if failed:
-              sys.exit(1)
-          PY
-
-      - name: Shared/static C-ABI & bit-for-bit reproducibility (parallel group 2)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from concurrent.futures import ThreadPoolExecutor
-          import os, subprocess, sys, time
-
-          env = {**os.environ, "QQ_STD": "std"}
-          suites = [
-              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq"]),
-              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict"]),
-          ]
-
-          def run_suite(item):
-              label, cmd = item
-              t0 = time.monotonic()
-              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
-
-          with ThreadPoolExecutor(max_workers=2) as ex:
-              results = list(ex.map(run_suite, suites))
-
-          failed = 0
-          for label, rc, dt, out, err in results:
-              print(f"=== {label} ({dt:.2f}s, rc={rc}) ===")
-              if out:
-                  print(out.rstrip())
-              if err:
-                  print(err.rstrip(), file=sys.stderr if rc else sys.stdout)
-              if rc != 0:
-                  failed += 1
-          if failed:
-              sys.exit(1)
-          PY
-
-      - name: Paired ownership checks & trace model (M8, parallel group 3)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from concurrent.futures import ThreadPoolExecutor
-          import os, subprocess, sys, time
-
-          env = {**os.environ, "QQ_STD": "std"}
-          suites = [
-              ("safety_matrix", [
-                  sys.executable, "bench/safety_matrix.py", "--both", "--strict",
-                  "-j", "2", "-k", "ownership_", "--qq", "./target/release/qqc", "--selfhost", "./bin/qq",
-              ]),
-              ("ownership_model", [
-                  sys.executable, "bench/ownership_model.py", "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
-              ]),
-          ]
-
-          def run_suite(item):
-              label, cmd = item
-              t0 = time.monotonic()
-              r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-              return label, r.returncode, time.monotonic() - t0, r.stdout, r.stderr
-
-          with ThreadPoolExecutor(max_workers=2) as ex:
+          workers = max(2, min(4, (cpus + 1) // 2))
+          with ThreadPoolExecutor(max_workers=workers) as ex:
               results = list(ex.map(run_suite, suites))
 
           failed = 0
@@ -259,12 +202,6 @@ jobs:
             echo "Using verified TSan toolchain: $FOUND"
             DEVELOPER_DIR="$FOUND" QQ_STD=std python3 bench/torture_tsan.py --qq ./bin/qq --qqc ./target/release/qqc
           fi
-
-      - name: Randomized safety-property oracle (120 seeds)
-        run: >-
-          QQ_STD=std python3 bench/safety_oracle.py
-          --seeds 120 --skip-leaks
-          --qq ./target/release/qq --selfhost ./bin/qq
 
   cross-verify:
     name: Cross-Compiled Binaries (${{ matrix.label }})
@@ -417,7 +354,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      - name: Repro, native shared/static libraries, and TSan (parallel group)
+      - name: Repro, native shared/static libraries, TSan, and ASan+UBSan+LSan (parallel)
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -425,11 +362,25 @@ jobs:
           import os, subprocess, sys, time
 
           env = {**os.environ, "QQ_STD": "std"}
+          cpus = os.cpu_count() or 4
+          j_san = max(2, min(6, cpus - 2))
+          j_sub = max(2, min(4, cpus // 2))
+          # LPT order: launch ASan+UBSan and repro_check first alongside dylib/TSan/.so on 8-vCPU runners.
           suites = [
-              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict"]),
+              ("torture_sanitizers", [
+                  sys.executable, "bench/torture_sanitizers.py",
+                  "--qq", "./bin/qq", "--qqc", "./target/release/qqc",
+                  "--suite", "stdlib,examples",
+                  "--examples-filter", "hello,ui_demo,kv_demo,serde_demo,dylib_math,ledger,frames,multi/main,interfaces",
+                  "-j", str(j_san),
+              ]),
+              ("repro_check", [sys.executable, "bench/repro_check.py", "--strict", "-j", str(j_sub)]),
+              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq", "-j", str(j_sub)]),
+              ("torture_tsan", [
+                  sys.executable, "bench/torture_tsan.py",
+                  "--qq", "./bin/qq", "--qqc", "./target/release/qqc", "-j", str(j_sub),
+              ]),
               ("verify_so", [sys.executable, "bench/ci_cross.py", "--verify-so", "--qq", "./bin/qq"]),
-              ("test_dylib", [sys.executable, "bench/test_dylib.py", "--qq", "./bin/qq"]),
-              ("torture_tsan", [sys.executable, "bench/torture_tsan.py", "--qq", "./bin/qq", "--qqc", "./target/release/qqc"]),
           ]
           def run_suite(item):
               label, cmd = item
@@ -451,13 +402,6 @@ jobs:
           if failed:
               sys.exit(1)
           PY
-
-      - name: ASan + UBSan + LSan sanitizer gate (stdlib + portable examples + interfaces)
-        run: >-
-          QQ_STD=std python3 bench/torture_sanitizers.py
-          --qq ./bin/qq --qqc ./target/release/qqc
-          --suite stdlib,examples
-          --examples-filter hello,ui_demo,kv_demo,serde_demo,dylib_math,ledger,frames,multi/main,interfaces
 
   linux-arm64:
     name: Linux ARM64 (8/8 DDC + .so)

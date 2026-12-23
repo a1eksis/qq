@@ -97,6 +97,13 @@ def check(qq, seed, cwd):
     # The first inference pass sees an unresolved return type at both casts.
     d = report("f() int: (value() as int) + int(value())\nvalue(): 7\n")
     assert d["ok"] and d["mem_casts"] == d["unchecked_operations"] == 0, d
+    d = report("""import std/par
+recv(o *par.OneShot<uint>) ?uint uses sync panic: o.recv()
+try_recv(o *par.OneShot<uint>) ?uint uses sync panic: o.try_recv()
+""")
+    fns = {row["fn"] for row in d["reachable_trust_sites"]}
+    assert "mem.Uninit.take_live" in fns, d
+    assert "par.OneShot.recv" not in fns and "par.OneShot.try_recv" not in fns, d
     d = report(MEM)
     assert (d["unsafe_blocks"], d["trust_arena"], d["uses_mem"], d["uses_state"]) == (2, 1, 2, 2)
     assert (d["root_unsafe_blocks"], d["root_uses_mem"], d["root_uses_state"]) == (2, 2, 2), d
@@ -179,6 +186,11 @@ test "private": trust {_=unused()}
     assert {"vec.Vec.push", "vec.Vec._grow", "vec.Vec.close"} <= v_fns, v_fns
     assert not ({"vec.new", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
     assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    # Only the table lookup and the initialized key read need trust for scalar keys.
+    d = report("import std/map\nhas(m *map.Map<uint,uint>) bool: m.has(7)\n")
+    assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert sites == {"map.Map._find", "mem.Uninit.as_const_ptr"}, sites
     # Transitive reachability: std/sync lists ONLY reachable sync primitives, excluding dead channel/pool code.
     d = report('import std/sync\nmain() uses alloc sync:\n use m=sync.mutex()\n m.lock()\n m.unlock()\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d

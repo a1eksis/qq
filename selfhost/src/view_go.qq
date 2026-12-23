@@ -1,5 +1,6 @@
 /// Go reading conventions. The auto marker preserves an inferred type across module boundaries.
 import ast.*
+import std/json
 import view_expr.*
 
 unpack(use v *View,slot,n uint) uses alloc:
@@ -39,6 +40,9 @@ selector(use v *View,e Expr) uses alloc:
 _infer(use v *View,id uint) bool:
  with tree
  e=exprs[id]
+ if e.kind==EK_INT {v.put("uint");return true}
+ if e.kind==EK_CHAR {v.put("byte");return true}
+ if e.kind==EK_UNARY&&e.a==UO_NEG&&exprs[e.b].kind==EK_INT {v.put("int");return true}
  if e.kind==EK_IDENT:
   for d in decls:
    if d.kind==DK_CONST&&d.name==e.s&&d.val!=NO&&exprs[d.val].kind==EK_STR {v.put("str");return true}
@@ -67,6 +71,21 @@ _infer(use v *View,id uint) bool:
  if e.kind==EK_STR {v.put("str");return true}
  if e.kind==EK_BOOL {v.put("bool");return true}
  false
+
+pkg infer_block_value(use v *View,start,count,id uint) bool uses alloc:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_IDENT:
+  source=NO;declared=NO
+  for i..count:
+   st=stmts[ids[start+i]]
+   if st.kind==SK_ASSIGN&&exprs[st.a].kind==EK_IDENT&&exprs[st.a].s==e.s:
+    source=st.c;declared=NO
+   elif st.kind==SK_DECL&&st.s==e.s:
+    source=st.b;declared=st.a
+  if declared!=NO {v.ty(declared);return true}
+  if source!=NO: return _infer(v,source)
+ _infer(v,id)
 
 branch_type(use v *View,e Expr) uses alloc:
  with tree
@@ -151,7 +170,7 @@ _zero(use v *View,id uint):
   else {v.put("*new(");v.ty(id);v.put(")")}
  v.put(", ")
 
-failure(use v *View,tag str) uses alloc:
+failure(use v *View,tag str,is_tag bool=false) uses alloc:
  with tree
  v.put("return ")
  if go_fallible&&!sigs.is_void_te(tree,go_ret):
@@ -159,7 +178,7 @@ failure(use v *View,tag str) uses alloc:
   if t.kind==TE_TUPLE:
    for i..t.b: _zero(v,ids[t.a+i])
   else: _zero(v,go_ret)
- v.put(tag)
+ if is_tag {v.go_errors=true;v.put(v.go_error_pkg);v.put(".New(");json.push_str(&out,tag);v.put(")")} else: v.put(tag)
 
 pattern(use v *View,name str) uses alloc:
  if at=str.index_of_byte(name,'.'):

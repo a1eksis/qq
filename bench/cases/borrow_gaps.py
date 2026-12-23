@@ -279,6 +279,90 @@ main() uses alloc:
  _ = c.c1.get()[0]
 """, selfhost_strict=True),
 
+    # Gap 8c: Ordered callee summaries, returned/aliased owner pointers, self-copy,
+    # early returns, loops, defers, interfaces, and closures.
+    Case("intra_ordered_and_owner_err", "temporal", "check", "err:E130", """import std/vec
+struct Row: b vec.Vec<byte>, v []byte, v2 []byte
+struct Inner: b vec.Vec<byte>
+struct Wrap: i Inner, v []byte
+iface Mut:
+ bad_if() uses alloc
+Row.bad_if() uses alloc { v = b.as_slice(); b.reserve(65536) }
+Row.bad_m() uses alloc { v = b.as_slice(); b.reserve(65536) }
+Row.buf() *vec.Vec<byte>: &b
+owner(r *Row) *vec.Vec<byte>: &r.b
+wrap_owner(r *Row) *vec.Vec<byte>: owner(r)
+maybe_owner(r *Row) ?*vec.Vec<byte>: &r.b
+get_inner(w *Wrap) *Inner: &w.i
+cache_bad(r *Row) uses alloc { r.v = r.b.as_slice(); r.b.reserve(65536) }
+fwd_bad(r *Row) uses alloc: cache_bad(r)
+branch_bad(r *Row, m bool) uses alloc { r.v = r.b.as_slice(); if m: r.b.reserve(65536) }
+early_ret_bad(r *Row, e bool) uses alloc { r.v = r.b.as_slice(); r.b.reserve(65536); if e: return; r.v = r.b.as_slice() }
+loop_bad(r *Row) uses alloc { for i..2 { if i == 1: r.b.reserve(65536); if i == 0: r.v = r.b.as_slice() } }
+defer_bad(r *Row) uses alloc { defer: r.b.reserve(65536); r.v = r.b.as_slice() }
+alias_callee_bad(r *Row) uses alloc { p = r; p.v = r.b.as_slice(); p.b.reserve(65536) }
+inner_callee_bad(w *Wrap) uses alloc { w.v = w.i.b.as_slice(); get_inner(w).b.reserve(65536) }
+copy_field(r *Row) { r.v = r.b.as_slice(); r.v2 = r.v }
+run_if(m Mut) uses alloc: m.bad_if()
+f_self_copy() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); r.v = r.v; r.b.reserve(65536); _ = r.v[0] }
+f_ret_owner() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); owner(&r).reserve(65536); _ = r.v[0] }
+f_ret_method() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); r.buf().reserve(65536); _ = r.v[0] }
+f_ret_2hop() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); wrap_owner(&r).reserve(65536); _ = r.v[0] }
+f_ret_opt() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); if p = maybe_owner(&r) { p.reserve(65536) }; _ = r.v[0] }
+f_pb_assign() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); pb = &r.b; *pb = vec.zeros<byte>(64); _ = r.v[0] }
+f_callee_grow() uses alloc { r = Row{}; r.b.push(65); cache_bad(&r); _ = r.v[0] }
+f_callee_fwd() uses alloc { r = Row{}; r.b.push(65); fwd_bad(&r); _ = r.v[0] }
+f_callee_meth() uses alloc { r = Row{}; r.b.push(65); r.bad_m(); _ = r.v[0] }
+f_callee_br() uses alloc { r = Row{}; r.b.push(65); branch_bad(&r, true); _ = r.v[0] }
+f_callee_ret() uses alloc { r = Row{}; r.b.push(65); early_ret_bad(&r, true); _ = r.v[0] }
+f_callee_loop() uses alloc { r = Row{}; r.b.push(65); loop_bad(&r); _ = r.v[0] }
+f_callee_defer() uses alloc { r = Row{}; r.b.push(65); defer_bad(&r); _ = r.v[0] }
+f_callee_alias() uses alloc { r = Row{}; r.b.push(65); alias_callee_bad(&r); _ = r.v[0] }
+f_callee_inner() uses alloc { w = Wrap{}; w.i.b.push(65); inner_callee_bad(&w); _ = w.v[0] }
+f_callee_copy() uses alloc { r = Row{}; r.b.push(65); copy_field(&r); r.b.reserve(65536); _ = r.v2[0] }
+f_callee_iface() uses alloc { r = Row{}; r.b.push(65); run_if(&r); _ = r.v[0] }
+f_closure_cap() uses alloc { r = Row{}; r.b.push(65); r.v = r.b.as_slice(); f = || r.b.reserve(65536); f(); _ = r.v[0] }
+""", min_count=18, selfhost_strict=True),
+
+    Case("intra_ordered_and_owner_ok", "temporal", "run", "pass", """import std/vec
+struct Row: b vec.Vec<byte>, v []byte, n uint
+prepare(r *Row) uses alloc { r.b.reserve(65536); r.v = r.b.as_slice() }
+refresh(r *Row) uses alloc { r.v = r.b.as_slice(); r.b.reserve(65536); r.v = r.b.as_slice() }
+forward(r *Row) uses alloc: prepare(r)
+Row.bind(): v = b.as_slice()
+Row.grow() uses alloc: b.reserve(131072)
+number(r *Row) *uint: &r.n
+view(r *Row) []byte: r.v
+main() uses alloc:
+ r = Row{}
+ r.b.push(65)
+ p = &r
+ p.v = r.b.as_slice()
+ assert(r.v[0] == 65)
+ r.b.reserve(65536)
+ r.n = 7
+ assert(r.n == 7)
+ r.v = r.b.as_slice()
+ assert(r.v[0] == 65)
+ r.bind()
+ r.grow()
+ assert(r.n == 7)
+ r.bind()
+ assert(r.v[0] == 65)
+ *number(&r) = 8
+ view(&r)[0] = 66
+ assert(r.v[0] == 66 && r.n == 8)
+ refresh(&r)
+ assert(r.v[0] == 66)
+ r.v = []
+ s = r
+ forward(&s)
+ assert(s.v[0] == 66)
+ s.v = []
+ t = s
+ assert(t.b[0] == 66)
+""", selfhost_strict=True),
+
     # Gap 9: const *Struct with interior-mutable Cell field compiles cleanly under C11.
     Case("const_struct_cell_field_ok", "temporal", "run", "pass", """import std/cell
 struct Ctx: n cell.Cell<uint>
@@ -386,4 +470,41 @@ main() uses alloc state panic:
  (if true: vec.new<uint>() else: vec.new<uint>()).push(1)
  run_fstr(true, 1); run_fstr(false, 2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+
+    # Gap 13: Public view fields of owning structs borrow their owner (#35).
+    Case("owning_field_view_close_and_reassign_err", "temporal", "check", "err:E130", """import std/http
+import std/fs
+import std/str
+import std/mem
+struct Wrap: r http.Req
+struct Span: t str
+struct Box: b str.Buf, s str, os ?str, sp Span
+Box.close() uses alloc: b.close()
+Box.bad_self() uses alloc io { x = s; close(); puts(x) }
+bad_with(b *Box) uses alloc io { with b; x = s; b.close(); puts(x) }
+f1() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; m = r.method; r.close(); puts(m) }
+f2() !badhttp|limit uses alloc io { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; p = r.path; r = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; puts(p) }
+f3() !badhttp|limit uses alloc io { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; m = w.r.method; r2 = http.parse_req_buf(str.buf_from("GET /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w.r = r2; puts(m) }
+f4(p *http.Req) uses alloc io { m = p.method; p.close(); puts(m) }
+f5() !io uses alloc io { d = fs.list_dir(".")?; raw = d.raw; d.close(); puts(raw) }
+f6() !open|read uses alloc io { l = fs.read_lines("Cargo.toml")?; raw = l.raw; l.close(); puts(raw) }
+f7() uses alloc io { x = Box{b=str.buf_from("hi") s="a" os="b" sp=Span{t="c"}}; v = x.os; sp = x.sp; x.close(); if v != none: puts(sp.t) }
+f8() uses alloc io { a = mem.arena_new(64); s = a.dup("hello") ?? ""; a = mem.arena_new(64); puts(s) }
+""", min_count=10, selfhost_strict=True),
+
+    Case("owning_field_view_return_err", "temporal", "check", "err:E122", """import std/http
+import std/str
+struct Wrap: r http.Req
+f1() str!badhttp|limit uses alloc { r = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; r.method }
+f2() str!badhttp|limit uses alloc { r1 = http.parse_req_buf(str.buf_from("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), 1024)?; w = Wrap{r=r1}; w.r.method }
+""", min_count=2, allow_extra=("E123",), selfhost_strict=True),
+
+    Case("owning_field_view_param_and_sibling_ok", "temporal", "check", "pass", """import std/http
+import std/str
+struct Wrap: r http.Req
+struct Box: b str.Buf, tag str, n uint
+f1(r const *http.Req) str: r.method
+f2(w const *Wrap) str: w.r.method
+f3() uses alloc io { x = Box{b=str.buf_from("hi") tag="ok" n=0}; t = x.tag; x.n = 1; puts(t) }
+""", selfhost_strict=True),
 ]

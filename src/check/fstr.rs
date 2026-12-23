@@ -117,10 +117,14 @@ impl<'a> Checker<'a> {
         let recv_is = |nm: &str| f.recv.is_some_and(|s| self.types.structs[s.0 as usize].name == nm);
         match m {
             "str" => free && matches!(f.name.as_str(),
-                "index_of_byte" | "last_index_of_byte" | "eq_ignore_ascii" | "find" | "rfind"
+                "eq" | "cmp" | "starts_with" | "ends_with" | "contains"
+                | "index_of_byte" | "last_index_of_byte" | "eq_ignore_ascii" | "find" | "rfind"
                 | "_skip_run" | "count" | "is_utf8" | "read_digits8" | "parse_u64"),
             "io" => free && f.name == "_write_all",
             "mem" => recv_is("Arena") && f.name == "dup",
+            "bytes" => free && matches!(f.name.as_str(), "starts_with" | "ends_with" | "find_byte" | "index_of" | "crc32" | "crc32_bytes"),
+            "json" => free && matches!(f.name.as_str(), "validate" | "obj_get" | "arr_len"),
+            "collections" => recv_is("StrSet") && matches!(f.name.as_str(), "has" | "remove"),
             "map" => (free && f.name == "siphash13")
                 || (recv_is("StrMap") && matches!(f.name.as_str(), "get" | "has" | "remove"))
                 || (f.recv.is_some_and(|s| self.types.structs[s.0 as usize].generic_origin.as_ref().is_some_and(|o| o.1 == "Map"))
@@ -165,7 +169,12 @@ impl<'a> Checker<'a> {
         false
     }
 
-    pub(super) fn borrow_format(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, ty: TyId) -> bool {
+    pub(super) fn is_format_view_ty(&self, ty: TyId) -> bool {
+        ty == self.types.str_ || matches!(self.types.get(ty), Ty::Slice { is_const: true, inner } if *inner == self.types.u8_)
+    }
+
+    pub(super) fn borrow_format(&mut self, arena: &Arena, ctx: &mut FnCtx, id: ExprId, ty: TyId, view_ty: TyId) -> bool {
+        if !self.is_format_view_ty(view_ty) { return false; }
         let (Expr::FStr(_), span) = arena.get_expr(id) else { return false };
         let Ty::Struct(sid) = *self.types.get(ty) else { return false };
         if !self.is_str_buf(sid) { return false; }
@@ -184,7 +193,7 @@ impl<'a> Checker<'a> {
             let Some(ExprRes::FStr { close_fn, mode, .. }) = self.expr_res.get_mut(&id) else { return false };
             *close_fn = Some(cf);
             *mode = if stack { FStrMode::ViewStack } else { FStrMode::ViewHeap };
-            self.expr_ty[id.0 as usize] = self.types.str_;
+            self.expr_ty[id.0 as usize] = view_ty;
         }
         true
     }

@@ -425,6 +425,27 @@ guarded(m *map.Map<uint,Hook>): trust { m.clear() }
                            for name in ("replace", "remove", "clear", "auto", "drain")),
         must_not_contain_re="function '(grow|guarded|Map[^']*)'", selfhost_strict=True,
     ),
+    # Moving a live value out does not run its close hook. Discarding it below does.
+    Case(
+        "safe_slot_transfers", "cap", "check", "pass",
+        """import std/par
+import std/sync
+import std/vec
+import std/map
+struct Hook: n uint
+Hook.close() uses mem: _=n
+last(s *par.Shared<uint>) ?uint uses alloc sync: s.take_last()
+locked(s *par.SharedLock<Hook>) ?Hook uses alloc sync: s.take_last()
+release(s *par.Shared<uint>,l *par.SharedLock<uint>) uses alloc sync { s.close(); l.close() }
+wait(o *par.OneShot<Hook>) ?Hook uses sync panic: o.recv()
+poll(o *par.OneShot<Hook>) ?Hook uses sync panic: o.try_recv()
+run(p *sync.Pool,f fn(uint) uint) (uint,uint) uses alloc sync: par.join(p,f,1,f,2)
+put(q *sync.Chan<vec.Vec<uint>>,v vec.Vec<uint>) bool uses alloc sync: q.try_send(v)
+take(q *sync.Chan<Hook>) ?Hook uses sync: q.try_recv()
+update(v *vec.Vec<uint>,m *map.Map<uint,uint>) uses alloc { v.push(7); m.set(1,v.pop()??0); _=m.remove(1) }
+""",
+        selfhost_strict=True,
+    ),
     Case(
         "par_live_slot_effects", "cap", "check", "err:E105",
         """import std/par
@@ -436,12 +457,14 @@ start(f fn(Hook))!thread uses alloc sync: t=par.go_void(f,Hook{1})?
 pending(f fn(uint) Hook)!thread uses alloc sync: t=par.go(f,1)?
 submit(p *sync.Pool,f fn(Hook)) uses alloc sync: _=par.pool_submit(p,f,Hook{1})
 replace(p *sync.Pool,s const []uint,d []Hook,f fn(uint) Hook) uses sync panic: par.map(p,s,d,f)
+last(s *par.SharedLock<Hook>) uses alloc sync: s.close()
+send(q *sync.Chan<Hook>) uses sync: _=q.try_send(Hook{1})
 close(m *par.OneShot<Hook>) uses alloc sync: m.close()
 cancel(m *par.OneShot<Hook>) uses alloc sync panic: m.cancel()
 guarded(p *sync.Pool,f fn(Hook)) uses alloc sync: trust { _=par.pool_submit(p,f,Hook{1}) }
 """,
         must_contain=tuple(f"function '{name}' performs undeclared effect(s): mem"
-                           for name in ("worker", "start", "pending", "submit", "replace", "close")),
+                           for name in ("worker", "start", "pending", "submit", "replace", "last", "send", "close")),
         must_not_contain_re="function '(cancel|guarded|par[^']*)'", selfhost_strict=True,
     ),
     Case(

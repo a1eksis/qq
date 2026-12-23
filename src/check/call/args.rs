@@ -89,10 +89,10 @@ impl Checker<'_> {
             let hint = exp.filter(|&pt| !param.is_some_and(|p| !p.shared && this.own_hint(call.arena, id, pt)));
             let ty = this.check_expr(call.arena, ctx, id, hint);
             let Some(pt) = exp else { return };
-            if pt == this.types.str_ && ty != pt && let ParamList::Fn(fid) = pl
+            if this.is_format_view_ty(pt) && ty != pt && let ParamList::Fn(fid) = pl
                 && matches!(call.arena.get_expr(id).0, Expr::FStr(_))
                 && *views.get_or_insert_with(|| this.accepts_format_views(fid))
-                && this.borrow_format(call.arena, ctx, id, ty) { return; }
+                && this.borrow_format(call.arena, ctx, id, ty, pt) { return; }
             this.check_argument(call.arena, ctx, id, ty, pt, param);
         };
         if !call.args.iter().any(|a| a.name.is_some()) {

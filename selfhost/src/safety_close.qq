@@ -1,0 +1,170 @@
+/// Interprocedural close-mask expansion and arena-place predicates for summary flow.
+
+import ast.*; import safety_util.*; import tys.*
+
+_tail_dm(fl *safety_sum.FlowCtx, s, n uint, wrap bool, d uint) uint:
+ if n == 0: return 0
+ ls = &fl.sm.ctx.stmts[fl.sm.ctx.ids[s + n - 1]]
+ if ls.kind == SK_EXPR: direct_mask_ext(fl, ls.a, wrap, d) else: 0
+
+_call_dm(fl *safety_sum.FlowCtx, id, recv, fid uint, ex *Expr, wrap bool, d uint) uint:
+ sm = fl.sm; fm = fl.sum.ret_b[fid]; m = 0
+ if (fm & 1) != 0:
+  if recv == NO: m |= if sm.fns[fid].recv != NO: 1 else: 0
+  else: m |= direct_mask_ext(fl, recv, wrap, d)
+ for ai..ex.ival:
+  pi = arg_to_param(sm, id, ai)
+  if pi < 63 && (fm & (1 << (pi + 1))) != 0: m |= direct_mask_ext(fl, sm.ctx.cargs[ex.d + ai].val, wrap, d)
+ m
+
+pkg direct_mask_ext(fl *safety_sum.FlowCtx, id uint, wrap bool, d uint) uint:
+ if id == NO || d > 64 || id >= fl.sm.ctx.exprs.len: return 0
+ sm = fl.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]; k = ex.kind
+ if ei.rk == RK_SELF || (wrap && ei.rk == RK_SELF_FIELD && sm.is_ptr(ei.ty)): return 1
+ if wrap && k == EK_FIELD && sm.is_ptr(ei.ty): return direct_mask_ext(fl, ex.a, true, d + 1)
+ if k == EK_CAST: return direct_mask_ext(fl, ex.b, wrap, d + 1)
+ if k == EK_ADDROF || k == EK_TRY: return direct_mask_ext(fl, ex.a, wrap, d + 1)
+ if k == EK_INDEX && (wrap || sm.is_ptr(ei.ty)): return direct_mask_ext(fl, ex.a, true, d + 1)
+ if k == EK_IDENT && (ei.rk == RK_LOCAL || ei.rk == RK_WITH_FIELD):
+  r1 = ei.r1
+  if fl.loop_depth > 0 && r1 < fl.read_stamp.len: fl.read_stamp[r1] = fl.stamp
+  dm = if r1 < fl.direct.len: fl.direct[r1] else: 0
+  return if wrap && r1 < fl.env_b.len: dm | fl.env_b[r1] else: dm
+ if k == EK_IDENT && ei.rk == RK_CAPTURE:
+  if !fl.in_lambda: return 2
+  ci = ei.r1
+  dm = if ci < fl.cap_dir.len: fl.cap_dir[ci] else: 0
+  return if wrap && ci < fl.cap_b.len: dm | fl.cap_b[ci] else: dm
+ if k == EK_COALESCE: return direct_mask_ext(fl, ex.a, wrap, d + 1) | direct_mask_ext(fl, ex.b, wrap, d + 1)
+ if k == EK_STRUCT && wrap:
+  acc = 0
+  for i..ex.c: acc |= direct_mask_ext(fl, ctx.lfields[ex.b + i].val, true, d + 1)
+  return acc
+ if k == EK_ARRAY && wrap:
+  acc = 0
+  for i..ex.b: acc |= direct_mask_ext(fl, ctx.ids[ex.a + i], true, d + 1)
+  return acc
+ if k == EK_TRUST: return _tail_dm(fl, ex.a, ex.b, wrap, d + 1)
+ if k == EK_IF:
+  di = &ctx.ifs[ex.a]
+  m = _tail_dm(fl, di.th_s, di.th_n, wrap, d + 1) | _tail_dm(fl, di.eb_s, di.eb_n, wrap, d + 1)
+  for i..di.el_n { el = &ctx.elifs[di.el_s + i]; m |= _tail_dm(fl, el.b_s, el.b_n, wrap, d + 1) }
+  return m
+ if k == EK_MATCH:
+  acc = 0
+  for i..ex.c { ar = &ctx.arms[ex.b + i]; acc |= _tail_dm(fl, ar.b_s, ar.b_n, wrap, d + 1) }
+  return acc
+ if k == EK_CATCH:
+  acc = direct_mask_ext(fl, ex.a, wrap, d + 1)
+  for i..ex.c { ca = &ctx.carms[ex.b + i]; acc |= _tail_dm(fl, ca.b_s, ca.b_n, wrap, d + 1) }
+  return acc
+ if k == EK_CALL:
+  cei = &sm.einfo[ex.a]; rk = cei.rk
+  if rk == RK_ENUM_VAL && wrap:
+   acc = 0
+   for i..ex.ival: acc |= direct_mask_ext(fl, ctx.cargs[ex.d + i].val, true, d + 1)
+   return acc
+  if rk == RK_BUILTIN && (cei.r1 == BI_CAST || cei.r1 == BI_LOAD) && ex.ival > 0:
+   return direct_mask_ext(fl, ctx.cargs[ex.d].val, wrap, d + 1)
+  if (rk in RK_FN,RK_METHOD,RK_LOCAL,RK_FIELD) && (wrap || sm.is_ptr(ei.ty)):
+   if rk == RK_METHOD:
+    rv = if cei.r2 == 1: NO else: ctx.exprs[ex.a].a
+    return _call_dm(fl, id, rv, cei.r1, ex, wrap, d + 1)
+   fid=if rk==RK_FN: cei.r1 else: closure.exact_callee(sm,ex.a,ex.ival)
+   if fid!=NO: return _call_dm(fl,id,NO,fid,ex,wrap,d+1)
+ 0
+
+_is_direct_drop(fl *safety_sum.FlowCtx, id uint) bool:
+ sm = fl.sm
+ if id == NO || id >= sm.ctx.exprs.len: return false
+ ctx = sm.ctx; ex = &ctx.exprs[id]; ei = &sm.einfo[id]
+ if ex.kind == EK_IDENT:
+  if ei.rk == RK_SELF: return true
+  if ei.rk == RK_LOCAL && ei.r1 < fl.direct.len { if fl.loop_depth > 0 && ei.r1 < fl.read_stamp.len { fl.read_stamp[ei.r1] = fl.stamp }; return fl.direct[ei.r1] != 0 }
+  return false
+ if ex.kind != EK_ADDROF: return false
+ cur = ex.a; d = 0
+ while cur != NO && cur < ctx.exprs.len && d < 32:
+  cx = &ctx.exprs[cur]; ci = &sm.einfo[cur]
+  if cx.kind == EK_FIELD { if sm.is_ptr(ci.ty): return false; cur = cx.a; d++; continue }
+  if cx.kind == EK_IDENT:
+   if ci.rk == RK_SELF: return true
+   if ci.rk == RK_SELF_FIELD: return !sm.is_ptr(ci.ty)
+   if ci.rk == RK_LOCAL && ci.r1 < fl.direct.len { if fl.loop_depth > 0 && ci.r1 < fl.read_stamp.len { fl.read_stamp[ci.r1] = fl.stamp }; return fl.direct[ci.r1] != 0 }
+   return false
+  return false
+ false
+
+pkg is_mut_bi0(bid uint) bool:
+ match bid:
+  BI_STORE | BI_MEMZERO | BI_MEMCPY | BI_FREE | BI_REALLOC | BI_SYS_RANDOM | BI_SHA256_BLOCK: true
+  BI_AT_STORE | BI_AT_ADD | BI_AT_SUB | BI_AT_XCHG | BI_AT_CAS: true
+  _: false
+
+_ty_has_ar(sm *Sema, has_ar *Vec<byte>, ty, d uint) bool:
+ if ty == NO || ty == T_ERR || d > 16: return false
+ t = sm.tys[ty]; k = t.kind
+ if k == K_STRUCT: return t.a < has_ar.len && has_ar[t.a] != 0
+ if k == K_ARRAY || k == K_OPT: return _ty_has_ar(sm, has_ar, t.a, d + 1)
+ if k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _ty_has_ar(sm, has_ar, sm.vfields[vi.f_s + j].ty, d + 1) { return true } } }
+ false
+
+pkg ty_has_ar_c(sm *Sema, has_ar *Vec<byte>, ty uint) bool:
+ if ty < sm.ty_flags.len: (sm.ty_flags[ty] & 16) != 0 else: _ty_has_ar(sm, has_ar, ty, 0)
+
+pkg in_ar_place(sm *Sema, is_ar *Vec<byte>, id uint) bool:
+ if id < sm.ctx.exprs.len && sm.ctx.exprs[id].kind == EK_IDENT && sm.einfo[id].rk == RK_LOCAL: return false
+ cur = id; d = 0
+ while cur != NO && cur < sm.ctx.exprs.len && d < 32:
+  ei = &sm.einfo[cur]
+  if ei.rk == RK_SELF_FIELD: return ei.r1 < is_ar.len && is_ar[ei.r1] != 0
+  if ei.rk == RK_WITH_FIELD: return ei.r4 < is_ar.len && is_ar[ei.r4] != 0
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX:
+   sid = sm.struct_of(sm.einfo[ex.a].ty)
+   if sid != NO && sid < is_ar.len && is_ar[sid] != 0: return true
+   cur = ex.a
+  elif k == EK_ADDROF || k == EK_DEREF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+  d++
+ false
+
+pkg is_ar_bi(sm *Sema, is_ar, has_ar *Vec<byte>, id uint) bool:
+ if in_ar_place(sm, is_ar, id): return true
+ pid = peel_casts(sm.ctx, id); t = sm.einfo[pid].ty
+ if t == NO: return false
+ tt = sm.tys[t]
+ ty_has_ar_c(sm, has_ar, t) || (tt.kind == K_PTR && ty_has_ar_c(sm, has_ar, tt.a))
+
+pkg call_close_arg(fl *safety_sum.FlowCtx, call, arg uint, wrap bool):
+ sm=fl.sm; ex=&sm.ctx.exprs[arg]
+ // Closing &record.item affects the same owner as record.item.close().
+ if ex.kind==EK_ADDROF && sm.ctx.exprs[ex.a].kind==EK_FIELD:
+  field=ex.a; ty=sm.einfo[arg].ty
+  if fl.sum.is_mut_owner_ptr(sm,ty):
+   call_close_recv(fl,call,field,false,wrap)
+   return
+ wrap=wrap || safety_store.field_pointer(fl,arg)
+ dm=direct_mask_ext(fl,arg,wrap,0)
+ fl.close|=dm
+ if wrap: fl.close_p|=dm
+
+pkg call_close_recv(fl *safety_sum.FlowCtx, call, recv uint, has_r, wrap bool):
+ if recv == NO { b0 = if has_r: 1 else: 0; fl.close |= b0; if wrap { fl.close_p |= b0 }; return }
+ sm = fl.sm; op = &sm.einfo[sm.ctx.exprs[call].a]
+ // Dropping an element through a computed address leaves its container live.
+ if !wrap && op.rk==RK_BUILTIN && op.r1==BI_DROP_VAL:
+  if !_is_direct_drop(fl,recv) && !((sm.ctx.exprs[recv].kind in EK_IDENT,EK_FIELD) && safety_store.field_pointer(fl,recv)): return
+ if sm.ctx.exprs[recv].kind==EK_DEREF && !sm.is_ptr(sm.einfo[recv].ty): recv=sm.ctx.exprs[recv].a
+ // A pointer argument can name the owner itself. A pointer field selects another owner.
+ wrap = wrap || safety_store.field_pointer(fl,recv)
+ root = recv
+ while sm.ctx.exprs[root].kind == EK_FIELD:
+  if sm.is_ptr(sm.einfo[root].ty): wrap = true
+  root = sm.ctx.exprs[root].a
+ tgt = if wrap || sm.is_ptr(sm.einfo[root].ty) || sm.einfo[root].rk == RK_WITH_FIELD: root else: recv
+ dm = direct_mask_ext(fl, tgt, wrap, 0)
+ fl.close |= dm; if wrap: fl.close_p |= dm

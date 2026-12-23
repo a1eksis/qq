@@ -1,4 +1,4 @@
-/// Check the backing storage on every path through a wide identity call.
+/// View-stability, temporary-owner, param-alias, escape-taint, and leak-warning helpers.
 import ast.*; import safety_state.*; import tys.*
 
 _view(sm *Sema,id uint) bool:
@@ -59,3 +59,145 @@ _branches(sc *SCtx,id,depth uint) bool uses alloc:
 _arms(sc *SCtx,s,n,depth uint) bool uses alloc:
  for i..n { a=sc.sm.ctx.arms[s+i]; if !_tail(sc,a.b_s,a.b_n,depth): return false }
  true
+
+pkg taint_escape_target(sc *SCtx, st *State, target, fi, ln, col uint) uses alloc mem io:
+ kd = safety_borrow.escape_store_target(sc, st, target, true)
+ if kd.len > 0:
+  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot store reference to local stack variable into ", kd, " (dangling pointer)") }
+  emit_e122(sc, fi, ln, col, msg)
+ else: safety_index.taint_local_targets(sc, st, target)
+
+_tail_param_alias(sc *SCtx, st *State, s, n uint) bool uses alloc:
+ if n == 0: return false
+ ls = sc.sm.ctx.stmts[sc.sm.ctx.ids[s + n - 1]]
+ ls.kind == SK_EXPR && is_param_alias_expr(sc, st, ls.a)
+
+pkg is_param_alias_expr(sc *SCtx, st *State, id uint) bool uses alloc:
+ if id == NO || !safety_util.is_escape_expr_ty(sc.sm, id): return false
+ sm = sc.sm; ctx = sm.ctx; cur = id
+ while cur != NO && cur < ctx.exprs.len:
+  ei = sm.einfo[cur]; rk = ei.rk
+  if rk == RK_LOCAL: return safety_borrow.is_ref_or_pal(sc, st, ei.r1) || safety_field.retained_param(st,ei.r1)
+  if rk == RK_SELF_FIELD || rk == RK_SELF || rk == RK_GLOBAL || rk == RK_CAPTURE: return true
+  if rk == RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_param_esc
+  ex = ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_TRY: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  elif k == EK_ADDROF:
+   return (sm.tys[sm.einfo[ex.a].ty].kind == K_STRUCT || sm.einfo[ex.a].rk == RK_CAPTURE) && safety_borrow.escape_store_target(sc, st, ex.a, true).len > 0
+  elif k == EK_STRUCT:
+   for i..ex.c { if is_param_alias_expr(sc, st, ctx.lfields[ex.b + i].val) { return true } }
+   return false
+  elif k == EK_ARRAY:
+   for i..ex.b { if is_param_alias_expr(sc, st, ctx.ids[ex.a + i]) { return true } }
+   return false
+  elif k == EK_COALESCE: return is_param_alias_expr(sc, st, ex.a) || is_param_alias_expr(sc, st, ex.b)
+  elif k == EK_BINARY: return (ex.a == BO_ADD || ex.a == BO_SUB) && (is_param_alias_expr(sc, st, ex.b) || is_param_alias_expr(sc, st, ex.c))
+  elif k == EK_IF:
+   di = ctx.ifs[ex.a]
+   if _tail_param_alias(sc, st, di.th_s, di.th_n) || _tail_param_alias(sc, st, di.eb_s, di.eb_n): return true
+   for i..di.el_n { el = ctx.elifs[di.el_s + i]; if _tail_param_alias(sc, st, el.b_s, el.b_n) { return true } }
+   return false
+  elif k == EK_MATCH:
+   for i..ex.c { ar = ctx.arms[ex.b + i]; if _tail_param_alias(sc, st, ar.b_s, ar.b_n) { return true } }
+   return false
+  elif k == EK_TRUST: return _tail_param_alias(sc, st, ex.a, ex.b)
+  elif k == EK_CATCH:
+   if is_param_alias_expr(sc, st, ex.a): return true
+   for i..ex.c { ca = ctx.carms[ex.b + i]; if _tail_param_alias(sc, st, ca.b_s, ca.b_n) { return true } }
+   return false
+  elif k == EK_CALL:
+   cei = sm.einfo[ex.a]; crk = cei.rk
+   if crk == RK_BUILTIN:
+    b = cei.r1
+    if b == BI_ALLOC || b == BI_REALLOC || b == BI_ARG || b == BI_GETENV || b == BI_READ_DIR || b == BI_REALPATH: return false
+   if crk == RK_FN || crk == RK_METHOD:
+    fid = cei.r1; m = sc.sum.ret_b[fid] | sc.sum.ret_a[fid]
+    if crk == RK_METHOD && cei.r2 == 0 && (m & 1) != 0 && is_param_alias_expr(sc, st, ctx.exprs[ex.a].a): return true
+    for ai..ex.ival:
+     pi = safety_util.arg_to_param(sm, cur, ai)
+     if (pi >= 63 || (m & (1 << (pi + 1))) != 0) && is_param_alias_expr(sc, st, ctx.cargs[ex.d + ai].val): return true
+    return false
+   if crk == RK_IFACE_CALL && is_param_alias_expr(sc, st, ctx.exprs[ex.a].a): return true
+   for ai..ex.ival { if is_param_alias_expr(sc, st, ctx.cargs[ex.d + ai].val) { return true } }
+   return false
+  else: return false
+ false
+
+pkg track_owned_local(sc *SCtx, lid uint, nm str, ty, fi, ln, col uint) uses alloc:
+ if !sc.warn_leaks || nm == "_" || lid >= sc.nloc || sc.is_param[lid] != 0 || sc.seen_owned[lid] != 0: return
+ if sc.sum.is_owning_ty(sc.sm, ty):
+  sc.seen_owned[lid] = 1
+  sc.owned.push(OwnedItem{lid=lid fi=fi ln=ln col=col})
+
+_projection_root(ctx const *Ctx, id uint, view bool=false) uint:
+ while id != NO:
+  ex = &ctx.exprs[id]
+  if ex.kind == EK_TRY || (view && ex.kind == EK_SLICE): id = ex.a
+  elif ex.kind == EK_CAST: id = ex.b
+  else: break
+ id
+
+_temporary_owner(sc *SCtx, eid uint) uint:
+ id = _projection_root(sc.sm.ctx, eid)
+ if sc.sum.is_owning_expr(sc.sm, id) && drop_projection.computed_owner(sc.sm, id): return id
+ NO
+
+_view_tail(sc *SCtx, s, n uint) uses alloc mem io:
+ if n == 0 || safety_util.block_exits(sc.sm, s, n - 1): return
+ ctx = sc.sm.ctx; st = ctx.stmts[ctx.ids[s + n - 1]]
+ if st.kind == SK_EXPR: check_temp_view(sc, st.a)
+ elif st.kind == SK_IF: _view_if(sc, st.a)
+ elif st.kind == SK_MATCH: _view_match(sc, st.b, st.c)
+
+_view_if(sc *SCtx, id uint) uses alloc mem io:
+ ctx = sc.sm.ctx; d = ctx.ifs[id]
+ _view_tail(sc, d.th_s, d.th_n)
+ for i..d.el_n { el = ctx.elifs[d.el_s + i]; _view_tail(sc, el.b_s, el.b_n) }
+ _view_tail(sc, d.eb_s, d.eb_n)
+
+_view_match(sc *SCtx, s, n uint) uses alloc mem io:
+ for i..n { ar = sc.sm.ctx.arms[s + i]; _view_tail(sc, ar.b_s, ar.b_n) }
+
+// Only a stored view outlives the statement. Reading through it immediately is fine.
+pkg check_temp_view(sc *SCtx, id uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem || id == NO: return
+ sm = sc.sm; ty = sm.unwrap_opts(sm.einfo[id].ty)
+ if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
+ ctx = sm.ctx; start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
+ if view != start && _temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)"); return }
+ ex = ctx.exprs[view]; base = NO
+ if ex.kind == EK_IF { _view_if(sc, ex.a); return }
+ if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c); return }
+ if ex.kind == EK_COALESCE { check_temp_view(sc, ex.a); check_temp_view(sc, ex.b); return }
+ if ex.kind == EK_CATCH { check_temp_view(sc, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _view_tail(sc, ca.b_s, ca.b_n) }; return }
+ if ex.kind == EK_CALL:
+  ce = sm.einfo[ex.a]
+  if ce.rk != RK_METHOD || ce.r2 != 0: return
+  if ((sc.sum.ret_b[ce.r1] | sc.sum.ret_a[ce.r1]) & 1) == 0: return
+  base = ctx.exprs[ex.a].a
+ elif ex.kind == EK_ADDROF:
+  place = ctx.exprs[ex.a]
+  if place.kind != EK_INDEX || sm.vec_buf_elem(sm.einfo[place.a].ty) == NO: return
+  base = place.a
+ else: return
+ if _temporary_owner(sc, base) != NO:
+  e = ctx.exprs[id]
+  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+
+pkg warn_projection(sc *SCtx, eid uint) uses alloc mem io:
+ if !sc.warn_leaks || eid == NO || sc.dl.pend_seen.has(eid): return
+ ctx = sc.sm.ctx; id = _temporary_owner(sc, eid)
+ if id != NO && !sc.dl.pend_seen.has(id) && !drop_projection.warn_branches(sc,id) && safety_util.set_has_add(&sc.seen_e131, (1 << 56) | id):
+  ex = ctx.exprs[id]; safety_util.emit_warn_e131(ctx, ex.file, ex.line, ex.col, "projecting from a temporary owner may leak, bind it for automatic cleanup")
+
+pkg warn_unclosed_range(sc *SCtx, st *State, s, e uint) uses alloc mem io:
+ mask = FL_CLOSED | FL_MOVED | FL_RAII | FL_DEFER
+ for i in s..e:
+  it = sc.owned[i]
+  if it.lid < sc.dl.elig.len && sc.dl.elig[it.lid] != 0: continue
+  if it.lid < st.flags.len && (st.flags[it.lid] & mask) == 0:
+   k = (it.lid << 32) ^ (it.fi << 20) ^ (it.ln << 8) ^ it.col
+   if safety_util.set_has_add(&sc.seen_e131, k):
+    msg = trust { pool.join3(&sc.sm.ctx.sp, "owning variable '", lname(sc, it.lid), "' may leak without calling '.close()'") }
+    safety_util.emit_warn_e131(sc.sm.ctx, it.fi, it.ln, it.col, msg)

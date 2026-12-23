@@ -12,7 +12,7 @@ _ows(s str,i uint) uint { while i<s.len&&(s[i]==' '||s[i]=='\t'): i++; i }
 _octet(c byte) bool: 0x21<=c<=0x7e&&c!='"'&&c!=','&&c!=';'&&c!='\\'
 
 /// Return an allocation-free reader for borrowed cookie pairs.
-/// Spaces and tabs are allowed at the field edges and around semicolons.
+/// Spaces and tabs are allowed at field edges. Separators use RFC 6265 SP.
 /// An empty field fails on the first `next()`.
 reader(header str) Reader: Reader{_header=header}
 
@@ -31,10 +31,14 @@ Reader.next() ?Pair!badcookie:
  while hi<s.len&&_octet(s[hi]): hi++
  i=hi
  if quoted { i<s.len&&s[i]=='"' else badcookie; i++ }
- i=_ows(s,i)
+ had_tab=false
+ while i<s.len&&(s[i]==' '||s[i]=='\t') { if s[i]=='\t': had_tab=true; i++ }
  if i<s.len:
   s[i]==';' else badcookie
-  i=_ows(s,i+1)
+  if had_tab: fail badcookie
+  i=i+1
+  if i<s.len&&s[i]=='\t': fail badcookie
+  i=_ows(s,i)
   i<s.len else badcookie
  _pos=i
  Pair{s[start..eq] s[lo..hi]}
@@ -52,7 +56,7 @@ get(header,name str) ?str!badcookie|duplicate:
  found
 
 test "cookies preserve order, empty values, quotes and encoded bytes":
- h=" \tA=a+b%20== \t; b=\"x=y\";\ta=\"\"; c= \t"
+ h=" \tA=a+b%20== ; b=\"x=y\"; a=\"\"; c= \t"
  r=reader(h)
  p=r.next()? else trap()
  q=r.next()? else trap()
@@ -69,7 +73,7 @@ test "cookie lookup validates the whole field before returning":
  duplicate_seen=false
  _=get("a=; a=2","a") !duplicate { duplicate_seen=true }
  assert(duplicate_seen)
- for bad in [""," \t","=v","name","a =v","a= v","a=v;","a=v; \t","a=v;;b=1","a=1;b","a=;a=;b","a=\"x","a=\"x\"y","a=\"x y\"","a=x\\y","a=x,y","a=x\r\n","a=é"]:
+ for bad in [""," \t","=v","name","a =v","a= v","a=v;","a=v; \t","a=v;;b=1","a=1;b","a=1;\tb=2","a=1 \t;b=2","a=;a=;b","a=\"x","a=\"x\"y","a=\"x y\"","a=x\\y","a=x,y","a=x\r\n","a=é"]:
   rejected=false
   _=get(bad,"a") !badcookie { rejected=true }
   assert(rejected)

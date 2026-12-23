@@ -297,6 +297,9 @@ fn fstr_generalized_views_and_stack_promotion() {
         "main.qq",
         r#"
 import std/str
+import std/bytes
+import std/collections
+import std/json
 import std/map
 import std/mem
 import std/ui
@@ -361,6 +364,15 @@ main() uint uses alloc mem:
  assert((mp.get(f"k_{1}") ?? 0) == 10 && mp.has(f"k_{2}") && mp.remove(f"k_{1}") && !mp.has(f"k_{1}"))
  hay = "alpha=42=omega"
  assert(str.contains(hay, f"={42}="))
+ assert(bytes.starts_with(f"prefix_{42}", f"prefix"))
+ assert(bytes.ends_with(f"item_{42}", f"{42}"))
+ assert((bytes.index_of(f"abc_{42}", f"{42}") ?? 99) == 4)
+ use keys = collections.str_set()
+ _=keys.add("x")
+ assert(keys.has(f"x"))
+ doc = "{\"x\":1}"
+ assert((json.obj_get(doc, f"x") ?? "") == "1")
+ assert((json.arr_len(f"[{42}]") ?? 0) == 1)
  assert((str.parse_u64(f"{12345}") !_ { 0 }) == 12345)
  if sp = str.split_once(hay, f"={42}="):
   assert(sp.0 == "alpha" && sp.1 == "omega")
@@ -415,6 +427,7 @@ fn fstr_view_soundness_rejections() {
         ("id_ret.qq", "import std/str\nid(s str) str: s\nf(n uint) str uses alloc: id(f\"x={n}\")\n", "E116"),
         ("opt_ret.qq", "import std/str\necho(s str) ?str: s\nf(n uint) ?str uses alloc: echo(f\"x={n}\")\n", "E116"),
         ("split_hay.qq", "import std/str\nf(n uint) ?(str,str) uses alloc: str.split_once(f\"a={n}\", \"=\")\n", "E116"),
+        ("json_owned_input.qq", "import std/json\nf(n uint) ?str uses alloc: json.obj_get(f\"{n}\", \"x\")\n", "E116"),
         ("wrap_ret.qq", "import std/str\nstruct W: s str\nmk(s str) W: W{=s}\nf(n uint) W uses alloc: mk(f\"x={n}\")\n", "E116"),
         ("ui_frame_str.qq", "import std/ui\nf(u *ui.Ui, n uint) str uses alloc: u.frame_str(f\"x={n}\")\n", "E116"),
         ("repeat_owned.qq", "import std/str\nf(n uint) str.Buf uses alloc: str.repeat(f\"x={n}\", 2)\n", "E116"),

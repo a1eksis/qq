@@ -104,6 +104,15 @@ go_generic_method(use v *View,di uint) bool:
  with tree
  lang==GO&&di<fndecls.len&&fndecls[di].recv.len>0&&fndecls[di].tp_n>0
 
+const GO_VOID_RESULT=NO-1
+
+go_result_type(id uint) uint:
+ if id==NO: GO_VOID_RESULT else: id
+
+pkg chain_repeatable(use v *View,id uint) bool:
+ with tree
+ !reach.has_call(tree,id)
+
 put_go_method_name(use v *View,di uint) uses alloc:
  with tree
  f=fndecls[di];out.push("qq_");out.push(f.recv);out.push_byte('_');out.push(f.name)
@@ -120,7 +129,40 @@ go_method_receiver(use v *View,callee Expr) uses alloc:
 parameter(use v *View,call Expr,index uint) uint:
  with tree
  di=declaration(v,call)
- if di==NO: return NO
+ if di==NO:
+  callee=exprs[call.a]
+  if callee.kind==EK_IDENT:
+   if b=v.binding(callee.s):
+    if b.has_lambda&&b.lambda<exprs.len:
+     lam=exprs[b.lambda]
+     if lam.kind==EK_LAMBDA:
+      if index>=lam.b: return NO
+      arg=cargs[call.d+index]
+      if arg.has_name:
+       index=0
+       while index<lam.b&&lam_params[lam.a+index].name!=arg.name: index++
+       if index==lam.b: return NO
+      else:
+       for j..index: if cargs[call.d+j].has_name: return NO
+      return lam_params[lam.a+index].ty
+    if b.ty<tys.len&&tys[b.ty].kind in TE_FNPTR,TE_CLOSURE:
+     sig=tys[b.ty]
+     if index>=sig.b||cargs[call.d+index].has_name: return NO
+     for j..index: if cargs[call.d+j].has_name: return NO
+     return ids[sig.a+index]
+  if callee.kind!=EK_IDENT||v.known(callee.s): return NO
+  for d in decls:
+   if d.kind!=DK_EXTERN||d.name!=callee.s: continue
+   if index>=d.b: return NO
+   arg=cargs[call.d+index]
+   if arg.has_name:
+    index=0
+    while index<d.b&&params[d.a+index].name!=arg.name: index++
+    if index==d.b: return NO
+   else:
+    for j..index: if cargs[call.d+j].has_name: return NO
+   return params[d.a+index].ty
+  return NO
  f=fndecls[di]
  if index>=f.par_n: return NO
  arg=cargs[call.d+index]
@@ -131,3 +173,130 @@ parameter(use v *View,call Expr,index uint) uint:
  else:
   for j..index: if cargs[call.d+j].has_name: return NO
  params[f.par_s+index].ty
+
+// Recover a callback parameter's return type when the callee is a local fn value.
+go_call_result(use v *View,e Expr) ?uint:
+ with tree
+ callee=exprs[e.a]
+ if callee.kind==EK_IDENT:
+  if !v.known(callee.s): return none
+  if b=v.binding(callee.s):
+   if b.ty>=tys.len||!(tys[b.ty].kind in TE_FNPTR,TE_CLOSURE): return none
+   return go_result_type(tys[b.ty].c)
+  return none
+ if callee.kind!=EK_FIELD: return none
+ base=exprs[callee.a];ty=v.bound_type(base)
+ if base.kind==EK_IDENT:
+  if b=v.binding(base.s): ty=b.ty
+ if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+ recv=if ty<tys.len&&tys[ty].kind==TE_NAMED: tys[ty].s elif ty<tys.len&&tys[ty].kind==TE_GENERIC: tys[ty].s2 else: ""
+ for f in fndecls: if f.recv==recv&&f.name==callee.s: return go_result_type(f.ret)
+ matches=0;rt=NO;same=true
+ for f in fndecls:
+  if f.recv.len>0&&f.name==callee.s {if matches>0&&f.ret!=rt: same=false;rt=f.ret;matches++}
+ if matches>0&&same: return go_result_type(rt)
+ none
+
+pkg go_callback_result(use v *View,lambda Expr,call Expr) ?uint:
+ with tree
+ mark=names.len
+ for i..lambda.b:
+  p=lam_params[lambda.a+i]
+  names.push(Binding{name=p.name ty=p.ty})
+ result=go_call_result(v,call)
+ names.truncate(mark)
+ result
+
+_vec_namespace(ctx const *Ctx,name str) bool:
+ if name.len==0:
+  for d in ctx.decls: if d.kind==DK_STRUCT&&d.name=="Vec": return false
+  return true
+ if name=="vec": return true
+ for m in ctx.imports:
+  if m.path=="std/vec"&&import_alias(m)==name: return true
+ false
+
+go_vec_type_element(ctx const *Ctx,id uint) uint:
+ if id>=ctx.tys.len: return NO
+ t=ctx.tys[id]
+ if t.kind==TE_PTR {id=t.a;if id>=ctx.tys.len: return NO;t=ctx.tys[id]}
+ if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(ctx,t.s): return ctx.ids[t.a]
+ NO
+
+_go_expr_type(use v *View,id uint) uint:
+ with tree
+ if id==NO||id>=exprs.len: return NO
+ e=exprs[id]
+ if e.kind in EK_CAST,EK_STRUCT: return e.a
+ if e.kind==EK_IDENT:
+  if b=v.binding(e.s): return b.ty
+  if e.kind==EK_IDENT&&v.field(e.s):
+   for d in decls:
+    if d.kind!=DK_STRUCT||d.name!=receiver: continue
+    for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
+ if e.kind==EK_FIELD:
+  ty=_go_expr_type(v,e.a)
+  if ty>=tys.len: return NO
+  t=tys[ty]
+  if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return NO;t=tys[ty]}
+  owner=if t.kind==TE_NAMED: t.s elif t.kind==TE_GENERIC: t.s2 else: ""
+  for d in decls:
+   if d.kind!=DK_STRUCT||d.name!=owner: continue
+   for i..d.d: if fields[d.c+i].name==e.s: return fields[d.c+i].ty
+ if e.kind==EK_INDEX:
+  ty=_go_expr_type(v,e.a)
+  if ty<tys.len:
+   t=tys[ty]
+   if t.kind==TE_PTR {ty=t.a;if ty>=tys.len: return NO;t=tys[ty]}
+   if t.kind in TE_SLICE,TE_ARRAY: return t.a
+   if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(tree,t.s): return ids[t.a]
+ if e.kind==EK_CALL:
+  di=declaration(v,e)
+  if di!=NO: return fndecls[di].ret
+ NO
+
+pkg go_vec_element_expr(use v *View,id uint) uint:
+ with tree
+ if id==NO||id>=exprs.len: return NO
+ e=exprs[id]
+ if e.kind==EK_IDENT:
+  if b=v.binding(e.s):
+   if b.has_vec_elem: return b.vec_elem
+   if ty=go_vec_type_element(tree,b.ty): return ty
+ if e.kind==EK_CALL:
+  callee=exprs[e.a]
+  if e.c==1&&callee.kind==EK_FIELD&&callee.s in "new","with_cap":
+   module=exprs[callee.a]
+   if module.kind==EK_IDENT:
+    if module.s=="vec"&&!v.known(module.s)&&!v.field(module.s): return ids[e.b]
+    for m in imports:
+     if m.path=="std/vec"&&import_alias(m)==module.s: return ids[e.b]
+ ty=_go_expr_type(v,id)
+ go_vec_type_element(tree,ty)
+
+pkg go_sort_by_element(use v *View,call Expr) uint:
+ with tree
+ callee=exprs[call.a]
+ if callee.kind!=EK_FIELD||callee.s!="sort_by": return NO
+ go_vec_element_expr(v,callee.a)
+
+pkg go_discard_callback(use v *View,id,sig uint) bool uses alloc:
+ with tree
+ if lang!=GO||exprs[id].kind!=EK_IDENT||sig>=tys.len: return false
+ expected=tys[sig]
+ if !(expected.kind in TE_FNPTR,TE_CLOSURE)||expected.c!=NO&&(expected.c>=tys.len||tys[expected.c].kind!=TE_VOID): return false
+ actual_ty=NO
+ if b=v.binding(exprs[id].s): actual_ty=b.ty else: return false
+ if actual_ty>=tys.len||!(tys[actual_ty].kind in TE_FNPTR,TE_CLOSURE): return false
+ actual=tys[actual_ty]
+ if actual.b!=expected.b||actual.c==NO||actual.c>=tys.len||tys[actual.c].kind==TE_VOID: return false
+ v.put("func(qq_callback ");v.ty(actual_ty);v.put(") ");v.ty(sig);v.put(" { return func(")
+ for i..expected.b:
+  if i>0: v.put(", ")
+  v.put("qq_callback_arg");out.push_u64(i);v.put(" ");v.ty(ids[expected.a+i])
+ v.put(") { qq_callback(")
+ for i..expected.b:
+  if i>0: v.put(", ")
+  v.put("qq_callback_arg");out.push_u64(i)
+ v.put(") } }(");v.expr(id);v.put(")")
+ true

@@ -1,0 +1,102 @@
+/// Pointer view predicates, view-setter checks, and parameter/container retention.
+
+import ast.*; import safety_pointer.*; import safety_state.*; import tys.*
+
+pkg immutable_view(sm *Sema,ty uint) bool: ty==T_STR || sm.is_const_slice(ty)
+
+pkg view_record_ptr(sc *SCtx,id uint) bool uses alloc:
+ sm=sc.sm; ei=sm.einfo[id]
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || sm.is_const_ptr(ei.ty): return false
+ inner=sm.tys[ei.ty].a
+ inner!=NO && sm.tys[inner].kind==K_STRUCT && safety_field.copied_row(sm,inner) && shared_views(sc,inner)
+
+// Keep the address and its possible destinations exclusive. Their old
+// string data is still borrowed, so another writer must still conflict.
+pkg read_payloads(sc *SCtx,st *State,id,begin uint) uses alloc:
+ if st.borrows.len==0 || !view_slot(sc,id): return
+ v=sc.sm.einfo[id].r1
+ for e in st.borrows:
+  if e.src!=v || !e.inherited || e.own==v: continue
+  for i in begin..sc.al_grps.len:
+   if sc.al_grps[i].rk==e.own: sc.al_grps[i].is_mut=false
+
+// Both stores copy a descriptor. Only *dst with a const source can prove
+// the stronger input-to-output escape exemption.
+pkg view_setter(sm *Sema,fid,dst,src uint,into_field bool=false) bool:
+ sid=single_body(sm,fid); f=&sm.fns[fid]
+ if sid==NO || f.recv!=NO || f.par_n>63 || src>=f.par_n || dst>=f.par_n: return false
+ if f.has_trust || f.has_arena_trust || (f.decl_eff&EFF_MEM)!=0: return false
+ ctx=sm.ctx; s=ctx.stmts[sid]
+ target=if into_field: EK_FIELD else: EK_DEREF
+ if s.kind!=SK_ASSIGN || s.b!=AO_SET || ctx.exprs[s.a].kind!=target || ctx.exprs[s.c].kind!=EK_FIELD: return false
+ field=sm.einfo[s.c]; base=sm.einfo[ctx.exprs[s.c].a]; to=sm.einfo[ctx.exprs[s.a].a]
+ if field.rk!=RK_FIELD || to.rk!=RK_LOCAL || to.r1!=dst || base.rk!=RK_LOCAL || base.r1!=src: return false
+ if base.ty==NO || !sm.is_ptr(base.ty) || (!into_field && !sm.is_const_ptr(base.ty)): return false
+ ty=sm.sfields[sm.structs[field.r1].f_s+field.r2].ty
+ immutable_view(sm,ty) && immutable_view(sm,sm.einfo[s.a].ty)
+
+// A stored pointer parameter can lack local borrow edges.
+pkg retain_vec_param(sc *SCtx,st *State,dst,v,src uint) uses alloc:
+ sm=sc.sm
+ if v>=st.flags.len: return
+ t=sm.einfo[dst].ty
+ while t==NO || sm.vec_buf_elem(t)==NO:
+  if !(sm.ctx.exprs[dst].kind in EK_FIELD,EK_INDEX): return
+  dst=sm.ctx.exprs[dst].a; t=sm.einfo[dst].ty
+ ty=sm.einfo[src].ty
+ if ty==NO || !safety_arena.has_ext_mut_ptr0(sm,ty) || !safety_view.is_param_alias_expr(sc,st,src): return
+ known=(st.flags[v]&FL_STORED)!=0; st.flags[v]|=FL_STORED
+ if !known && sm.is_ptr(t):
+  for i..st.borrows.len:
+   e=st.borrows[i]
+   if e.src==v && e.own<st.flags.len: st.flags[e.own]|=FL_STORED
+ elem=sm.vec_buf_elem(t)
+ if sm.tys[ty].kind!=K_STRUCT || !safety_arena.has_ext_mut_ptr0(sm,elem): return
+ // A retained aggregate can contain parameter pointers without borrow edges.
+ use input=vec.new<PtrPath>()
+ _=collect_inputs(sc,st,src,NO,0,&input)
+ if sc.fid>=sm.fns.len: return
+ f=sm.fns[sc.fid]
+ for e in input:
+  if e.base==v || e.base>=f.par_n || !safety_field.storage_parameter(sm,sm.fparams[f.par_s+e.base].ty): continue
+  state_add_borrow(st,v,e.base)
+  // A push through a pointer stores the parameter in the vector itself.
+  for i..st.pointers.len:
+   p=st.pointers[i]
+   if p.src!=v || p.field<PTR_ADDRESS || p.own==v || p.own==e.base || p.own>=st.flags.len: continue
+   st.flags[p.own]|=FL_STORED
+   state_add_borrow(st,p.own,e.base)
+
+// A stored view may refer to a pointer parameter even when that parameter has no local borrow edges.
+pkg retain_arg(sc *SCtx,st *State,id,dst,v,src,idx uint,ao bool=false) uses alloc mem io:
+ sm=sc.sm
+ if sc.c_obn[idx]>0 || sc.c_oan[idx]>0:
+  use aliases=safety_alias.store_aliases(sc,st,v,dst)
+  for alias in aliases: safety_expr.add_flat_own(sc,st,alias,idx,ao)
+ if v!=NO:
+  if !ao && sm.einfo[src].ty!=NO && !safety_pointee.is_writable_field(sm,sm.einfo[src].ty) { for i..sc.c_obn[idx]: safety_state.state_add_borrow_inh(st,v,sc.c_bp[sc.c_obs[idx]+i]); for i..sc.c_oan[idx]: safety_state.state_add_arena(st,v,sc.c_ap[sc.c_oas[idx]+i]) } else { safety_expr.add_flat_own(sc,st,v,idx,ao) }
+  retain_vec_param(sc,st,dst,v,src)
+ ei=sm.einfo[src]
+ if v!=NO && safety_pointee.alias_elem(sm,ei.ty) && sm.einfo[dst].ty!=NO:
+  elem=sm.vec_buf_elem(sm.einfo[dst].ty)
+  if safety_pointee.alias_elem(sm,elem):
+   facts=vec.new<PtrPath>()
+   _=collect_inputs(sc,st,src,NO,0,&facts)
+   store_ptrs(st,PtrPath{v safety_pointee.ANY Projection{}},0,&facts,false)
+ if ei.ty==NO || !sm.is_ptr(ei.ty) || !sc.sum.is_owning_ty(sm,sm.tys[ei.ty].a): return
+ sid=sm.struct_of(ei.ty)
+ if sid==NO || sc.sum.has_ar[sid]!=0: return
+ // An indirect field names storage outside the local record.
+ dest=sm.einfo[dst]
+ if dest.ty==NO || (sm.is_ptr(dest.ty) && dest.rk!=RK_LOCAL): return
+ if v==NO:
+  place=pointer_path(sm,dst); base=sm.einfo[place.base]
+  if base.rk!=RK_LOCAL: return
+  v=base.r1; safety_expr.add_flat_own(sc,st,v,idx,ao)
+ if !ao && !sc.in_trust && sm.ctx.exprs[src].kind==EK_ADDROF:
+  origin=pointer_path(sm,sm.ctx.exprs[src].a); owner=sm.einfo[origin.base]
+  if owner.rk!=RK_LOCAL || owner.r1!=v: return
+  for i..sc.c_obn[idx]:
+   if sc.c_bp[sc.c_obs[idx]+i]==v:
+    e=sm.ctx.exprs[id]; msg=pool.join3(&sm.ctx.sp,"cannot store a borrow of '",lname(sc,v),"' into itself"); emit_e132(sc,id,e.file,e.line,e.col,msg); break
+ if ei.rk==RK_LOCAL && ei.r1<sc.is_param.len && sc.is_param[ei.r1]!=0 && ei.r1!=v: state_add_borrow(st,v,ei.r1)

@@ -8,7 +8,9 @@ const find = uri => v.workspace.textDocuments.find(doc => doc.uri.toString() ===
 
 // This relative root only exists on our virtual scheme. Real .qq.py files stay Python.
 function readingUri(source, style, label = '') {
-  return v.Uri.from({ scheme: 'qq-read', path: 'qq' + source.path + extensions[style], query: label })
+  // Network shares on different hosts can have the same path.
+  const query = source.authority ? JSON.stringify([source.authority, label]) : label
+  return v.Uri.from({ scheme: 'qq-read', path: 'qq' + source.path + extensions[style], query })
 }
 
 function sourcePosition(r, index) {
@@ -35,7 +37,7 @@ class Views {
     if (cached) return cached.view.text
     // Only a source already open in VS Code can restore a reading.
     const style = extensions.findIndex(ext => ext && uri.path.endsWith(ext))
-    if (style > 0 && !uri.query) {
+    if (style > 0) {
       const source = v.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' && doc.languageId === 'qq' &&
         readingUri(doc.uri, style).toString() === uri.toString())
       if (source) return (await this.open(source, style)).view.text

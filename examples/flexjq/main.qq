@@ -89,20 +89,19 @@ _emit_tmpl(st const *val.Store,id uint,t const *tmpl.Template,is_html bool,out *
   t.render_text(&ctx,&derr) !bad_tmpl:
    err_out.push(f"flexjq: template error at {derr.line}:{derr.col}: {derr.reason_str()} (`{derr.snippet_str()}`)")
    return false
- out.push(res.as_str())
+ out.push(res)
  if res.len==0||res.as_str()[res.len - 1]!='\n': out.push_byte('\n')
  true
 
 _par_worker(job _ChunkJob) _ChunkRes uses alloc:
  res=_ChunkRes{out=str.buf_with_cap(job.chunk.len) err=str.buf_new() ok=true}
  d=expr.ParseDiag{span=expr.Span{line=0 col=0} msg=""}
- prog=expr.compile(job.query.as_str(),&d) !bad_query:
+ prog=expr.compile(job.query,&d) !bad_query:
   res.ok=false
   res.err.push(f"flexjq: query error at {d.span.line}:{d.span.col}: {d.msg}")
   return res
  st=val.store_new()
- it=str.lines(job.chunk.as_str())
- while it.next() as raw_line:
+ for raw_line in str.lines(job.chunk):
   line=str.trim(raw_line)
   if line.len==0: continue
   st.clear()
@@ -141,9 +140,9 @@ _run_par_ndjson(query,raw str,compact,raw_out bool,workers uint,out *str.Buf,err
  for i..futs.len:
   r=futs[i].join()
   if !r.ok:
-   err_out.push(r.err.as_str())
+   err_out.push(r.err)
    return false
-  out.push(r.out.as_str())
+  out.push(r.out)
   if r.count > 0 {*count+=r.count;*last_truthy=r.last_truthy}
  true
 
@@ -157,7 +156,7 @@ _run_demo() int uses io alloc:
  res=eval.eval(&st,&prog,doc) !eval_err: return 1
  out=str.buf_new()
  _emit_val(&st,res[0],false,false,&out)
- io.print(out.as_str())
+ io.print(out)
 
  ctx=val.to_tmpl_ctx(&st,res[0])
  h=tmpl.render_html("<section><h2>{{ service }}</h2><ul>{% for e in errors %}<li>{{ e.path }} ({{ e.ms }}ms)</li>{% end %}</ul></section>",&ctx) !bad_tmpl: return 1
@@ -170,7 +169,7 @@ _read_inputs(files const []str) str.Buf!io_read uses io alloc:
  out=str.buf_new()
  for p in files:
   b=fs.read_buf(p) !open|read: fail io_read
-  out.push(b.as_str())
+  out.push(b)
   if b.len > 0&&b.as_str()[b.len - 1]!='\n': out.push_byte('\n')
  out
 
@@ -194,7 +193,7 @@ main() int uses io alloc sync panic:
    eputs(f"flexjq: cannot read template `{tp}`")
    return 2
  derr=tmpl.error_new()
- compiled_t=tmpl.compile(if use_tmpl: tsrc.as_str() else: "",&derr) !bad_tmpl:
+ compiled_t=tmpl.compile(if use_tmpl: tsrc else: "",&derr) !bad_tmpl:
   eputs(f"flexjq: template syntax error at {derr.line}:{derr.col}: {derr.reason_str()} (`{derr.snippet_str()}`)")
   return 3
 
@@ -210,18 +209,17 @@ main() int uses io alloc sync panic:
    count++;last_truthy=val.truthy(&st,v)
    if use_tmpl:
     eb=str.buf_new()
-    if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+    if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb);return 5}
    else: _emit_val(&st,v,c.compact,c.raw_out,&out)
  else:
-  raw=_read_inputs(c.files.as_slice()) !io_read {eputs("flexjq: failed to read input");return 2}
+  raw=_read_inputs(c.files) !io_read {eputs("flexjq: failed to read input");return 2}
   if c.par_workers > 0&&!c.slurp&&!use_tmpl:
    eb=str.buf_new()
-   if !_run_par_ndjson(c.query,raw.as_str(),c.compact,c.raw_out,c.par_workers,&out,&eb,&count,&last_truthy):
-    eputs(eb.as_str());return 5
+   if !_run_par_ndjson(c.query,raw,c.compact,c.raw_out,c.par_workers,&out,&eb,&count,&last_truthy):
+    eputs(eb);return 5
   elif c.ndjson&&!c.slurp:
    st=val.store_new()
-   it=str.lines(raw.as_str())
-   while it.next() as raw_line:
+   for raw_line in str.lines(raw):
     line=str.trim(raw_line)
     if line.len==0: continue
     st.clear()
@@ -231,11 +229,11 @@ main() int uses io alloc sync panic:
      count++;last_truthy=val.truthy(&st,v)
      if use_tmpl:
       eb=str.buf_new()
-      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb);return 5}
      else: _emit_val(&st,v,c.compact,c.raw_out,&out)
   else:
    st=val.store_new()
-   docs=val.parse_stream(&st,raw.as_str()) !bad_json {eputs("flexjq: invalid JSON input");return 4}
+   docs=val.parse_stream(&st,raw) !bad_json {eputs("flexjq: invalid JSON input");return 4}
    if c.slurp:
     arr=st.add_arr(docs)
     docs.clear()
@@ -246,10 +244,10 @@ main() int uses io alloc sync panic:
      count++;last_truthy=val.truthy(&st,v)
      if use_tmpl:
       eb=str.buf_new()
-      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb.as_str());return 5}
+      if !_emit_tmpl(&st,v,&compiled_t,is_html,&out,&eb) {eputs(eb);return 5}
      else: _emit_val(&st,v,c.compact,c.raw_out,&out)
 
- io.print(out.as_str())
+ io.print(out)
  if c.exit_status:
   if count==0: return 4
   if !last_truthy: return 1
@@ -263,15 +261,15 @@ test "parallel NDJSON preserves deterministic order across workers":
  err_par=str.buf_new()
  cnt uint=0
  lt=false
- ok=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw.as_str(),true,false,4,&out_par,&err_par,&cnt,&lt)
+ ok=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw,true,false,4,&out_par,&err_par,&cnt,&lt)
  assert(ok&&cnt==100&&lt)
 
  out_seq=str.buf_new()
  err_seq=str.buf_new()
  cnt_seq uint=0
  lt_seq=false
- ok_seq=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw.as_str(),true,false,1,&out_seq,&err_seq,&cnt_seq,&lt_seq)
- assert(ok_seq&&cnt_seq==100&&out_par.as_str()==out_seq.as_str())
+ ok_seq=_run_par_ndjson("select(.v % 2 == 0) | {id, tag}",raw,true,false,1,&out_seq,&err_seq,&cnt_seq,&lt_seq)
+ assert(ok_seq&&cnt_seq==100&&out_par==out_seq)
 
 test "template bridge renders safe HTML and rejects unsafe HTML contexts with diagnostics":
  st=val.store_new()
@@ -280,10 +278,10 @@ test "template bridge renders safe HTML and rejects unsafe HTML contexts with di
  out=str.buf_new()
  eb=str.buf_new()
  assert(_emit_tmpl(&st,doc,&ok_t,true,&out,&eb))
- assert(out.as_str()=="<p>&lt;b&gt;Alice&lt;/b&gt;</p>\n")
+ assert(out=="<p>&lt;b&gt;Alice&lt;/b&gt;</p>\n")
 
  bad_t=tmpl.compile("<a href=\"{{ url }}\">click</a>")?
  out2=str.buf_new()
  eb2=str.buf_new()
  assert(!_emit_tmpl(&st,doc,&bad_t,true,&out2,&eb2))
- assert(str.contains(eb2.as_str(),"1:10")&&str.contains(eb2.as_str(),"href"))
+ assert(str.contains(eb2,"1:10")&&str.contains(eb2,"href"))

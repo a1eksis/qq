@@ -116,10 +116,42 @@ _try_madd(wp *word, tp *uint, tot, moff, i, j, rd, rn, rm uint, ret_x1 bool) boo
  if ra >= 32 || (rd2 != rd && !peep_reg_dead(wp, tp, tot, j, rd, ret_x1)): return false
  trust { wp[j] = ((if is_sub: 0x9b008000 else: 0x9b000000) | (rm << 16) | (ra << 10) | (rn << 5) | rd2) as word }; _del7(wp, tp, tot, moff, i); true
 
+// Track high halves that are dead on every use. Only low bits feed a wrapping sum or product.
+_low_words(wp *word, body, tot uint) uint:
+ low = 0; changed = 0; i = tot; extract = 31
+ trust:
+  while i > body:
+   i--; w = wp[i] as uint; if w == 0: continue
+   rd = w & 31; rn = (w >> 5) & 31; rm = (w >> 16) & 31
+   dst = 1 << rd; need = rd == 31 || (low & dst) == 0
+   low |= dst
+   op = w & 0xffc00000
+   if op == 0x93400000 || op == 0xd3400000:
+    // Non-wrapping extracts can read above bit 31 even when their result is truncated.
+    last = (w >> 10) & 63; first = (w >> 16) & 63
+    if !need && last == 31 && first == 0 && rd != extract:
+     wp[i] = (0xaa0003e0 | (rn << 16) | rd) as word; changed = 1
+    if last >= 32 && (need || first <= last): low &= ~(1 << rn)
+   elif (w & 0xffe0ffe0) == 0x2a0003e0:
+    if !need { wp[i] = (w | 0x80000000) as word; changed = 1 }
+   elif (w & 0xffe00000) == 0x9b000000:
+    if need: low &= ~((1 << rn) | (1 << rm) | (1 << ((w >> 10) & 31)))
+   elif (w & 0xffe00000) in 0x8b000000,0xcb000000,0x8a000000,0xaa000000,0xca000000:
+    if need: low &= ~((1 << rn) | (1 << rm))
+   elif (w & 0xff800000) in 0x91000000,0xd1000000:
+    if need: low &= ~(1 << rn)
+   elif op in 0xf9400000,0xb9400000,0xb9800000,0x79400000,0x79800000,0x39400000,0x39800000:
+    low &= ~(1 << rn)
+   // MOVZ and MOVN only define a destination. Branches and unknown instructions end the proof.
+   elif !((w & 0x7f800000) in 0x52800000,0x12800000): low = 0
+   // Leave adjacent signed extracts for the single-instruction fold.
+   extract = if op == 0x93400000: rn else: 31
+ changed
+
 /// Pass 2: local structural peepholes, branchless select collapse, madd/msub, and producer retargeting.
 /// Returns bitmask: bit 0 = any edit, bit 1 = Rule 2e scaled-index fold fired (triggers post-Pass-2 CSE).
 peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
- res = 0; i = body; moff = 0; n2e = 0
+ res = 0; i = body; moff = 0; n2e = 0; narrowed = has_jtab
  trust:
   while i < tot:
    w1 = wp[i] as uint
@@ -188,6 +220,8 @@ peep_p2(wp *word, tp *uint, tot, nw, body uint, has_jtab, ret_x1 bool) uint:
               wp[j2] = 0; wp[j3] = 0; res |= 5; i = j3 + 1; continue
      i++; continue
    hi = w1 >> 24
+   if !narrowed && (w1 & 0xfffffc00) == 0x93407c00:
+    narrowed = true; res |= _low_words(wp, i, tot); continue
    // A signed extract followed by another signed extract reads their overlapping bit range.
    if (w1 & 0xffc00000) == 0x93400000 && !has_jtab && (w1 & 31) != 31:
     j = i + 1; while j < tot && wp[j] == 0: j++

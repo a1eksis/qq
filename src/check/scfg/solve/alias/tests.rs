@@ -131,3 +131,39 @@ fn copied_vector_elements_retain_their_own_access_mode() {
         if expected.is_none() { assert!(out.is_empty(), "{name} {out:?}"); }
     }
 }
+
+#[test]
+fn copied_plain_values_do_not_reserve_their_source_storage() {
+    for source in [
+        "struct Item: x uint\nstep(p *uint) uint { *p+=1; *p }\nread(a Item,n uint) uint: a.x+n\nf() uint { a=Item{2}; read(a,step(&a.x)) }\n",
+        "step(p *uint) uint { *p+=1; *p }\nread(a uint[2],n uint) uint: a[0]+n\nf() uint { a=[2,3]; read(a,step(&a[0])) }\n",
+        "struct Item: x uint\nstruct Pair: first Item, second uint\nstep(p *uint) uint { *p+=1; *p }\nf() Pair { a=Item{2}; Pair{a,step(&a.x)} }\n",
+        "struct Pair: first uint[2], second uint\nstep(p *uint) uint { *p+=1; *p }\nf() Pair { a=[2,3]; Pair{a,step(&a[0])} }\n",
+    ] {
+        with_call(source, |c, cfg, facts, sum, _| {
+            let out = solve_cfg(c, cfg, sum, facts);
+            assert!(out.converged && !out.widened);
+            assert!(out.diags.is_empty(), "{source}\n{:?}", out.diags);
+        });
+    }
+}
+
+#[test]
+fn copied_plain_value_exemption_keeps_coerced_and_embedded_views() {
+    for source in [
+        "change(a *uint[2]) uint { (*a)[0]=7; 1 }\nread(a []uint,n uint) uint: a[0]+n\nf() uint { a=[2,3]; read(a,change(&a)) }\n",
+        "struct View: data []uint\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nread(a View,n uint) uint: a.data[0]+n\nf() uint { a=[2,3]; read(View{a},change(&a)) }\n",
+        "struct View: data []uint, n uint\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nf() View { a=[2,3]; View{a,change(&a)} }\n",
+        "change(a *uint[2]) uint { (*a)[0]=7; 1 }\nf(cb fn([]uint,uint) uint) uint { a=[2,3]; cb(a,change(&a)) }\n",
+        "enum Value: Pair([]uint,uint)\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nf() { a=[2,3]; _=Value.Pair(a,change(&a)) }\n",
+        "enum Value: Pair(data: []uint,n: uint)\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nf() { a=[2,3]; _=Value.Pair(n=change(&a),data=a) }\n",
+        "enum Value<T>: Pair(T,uint)\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nf() { a=[2,3]; _=Value<[]uint>.Pair(a,change(&a)) }\n",
+        "enum Value: Pair(?[]uint,uint)\nchange(a *uint[2]) uint { (*a)[0]=7; 1 }\nf() { a=[2,3]; _=Value.Pair(a,change(&a)) }\n",
+    ] {
+        with_call(source, |c, cfg, facts, sum, _| {
+            let out = solve_cfg(c, cfg, sum, facts);
+            assert!(out.converged && !out.widened);
+            assert!(out.diags.iter().any(|d| d.kind == DIAG_ALIAS_MUT), "{source}\n{:?}", out.diags);
+        });
+    }
+}

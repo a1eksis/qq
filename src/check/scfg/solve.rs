@@ -252,7 +252,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if emit_it && st.trust == 0 && op.origin_expr != SC_NO {
                 let eid = ExprId(op.origin_expr);
                 let literal = matches!(c.program.arena.get_expr(eid).0, Expr::ArrayLit(_) | Expr::StructLit { .. });
-                if literal && alias::literal_alias(c, cfg, st, sum, eid) {
+                if literal && alias::literal_alias(c, cfg, st, facts, sum, eid) {
                     emit(out, diag(DIAG_ALIAS_MUT, cfg, 0, op.span, op.span, op.span));
                 } else if op.dst != SC_NO && alias::lhs_alias(c, cfg, st, sum, op.dst, eid) {
                     emit(out, diag(DIAG_ALIAS_MUT, cfg, place_key(cfg, op.dst), op.span, op.span, op.span));

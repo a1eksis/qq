@@ -301,7 +301,7 @@ fn dynamic_split_ok(c: &Checked, facts: &Facts, sum: &Summary, eid: ExprId, impl
     true
 }
 
-pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, eid: ExprId) -> bool {
+pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, sum: &Summary, eid: ExprId) -> bool {
     let e = c.program.arena.get_expr(eid).0;
     let (vals, field_types): (Vec<ExprId>, Vec<crate::types::TyId>) = match e {
         Expr::ArrayLit(items) => {
@@ -329,6 +329,7 @@ pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, 
         for key in nested { places.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
         if matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) { continue; }
         let field_ty = field_types.get(group).copied().unwrap_or(c.types.error);
+        if field_ty != c.types.error && !facts.escape(field_ty) && !facts.owns(field_ty) { continue; }
         push_expr_borrows(c, cfg, st, group, value, mutable_ref_ty(c, if field_ty != c.types.error { field_ty } else { ty }), &mut places, 0);
     }
     conflicts(c, cfg, st, &places, false)
@@ -397,7 +398,9 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         nested_mutations(c, cfg, st, sum, arg.expr, &mut nested, 0);
         for key in nested { vals.push(AliasPlace { key, group, mutable: true, index: 0, expr: None }); }
         if matches!(c.types.get(ty), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) { group += 1; continue; }
-        let param_ty = call_sig(c, *callee).and_then(|f| f.params.get(pi)).map(|p| p.1).unwrap_or(ty);
+        let expected_ty = super::super::args::parameter_ty(c, op.origin_expr, Some(pi));
+        let param_ty = expected_ty.unwrap_or(ty);
+        if expected_ty.is_some() && param_ty != c.types.error && !facts.escape(param_ty) && !facts.owns(param_ty) { group += 1; continue; }
         let mut mutable = (cs.mut_p | cs.scalar_mut | cs.close_p) & bit != 0 || (facts.owns(ty) && facts.owns(param_ty));
         if matches!(c.types.get(param_ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. } | Ty::Bytes) { mutable = true; }
         if param_ty == ty && mutable_ref_ty(c, ty) { mutable = true; }

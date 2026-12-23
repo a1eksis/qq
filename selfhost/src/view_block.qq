@@ -7,7 +7,6 @@ import view_loop
 import view_unpack
 import view_go
 import view_chain
-
 _condition(use v *View,prefix str,condition uint,name str=""):
  if lang==JS&&name.len>0:
   v.put("const ");v.put(name);v.put(" = ");v.expr(condition);v.line(seen)
@@ -24,7 +23,6 @@ _condition(use v *View,prefix str,condition uint,name str=""):
    else {v.put("; ");v.put(name);v.put(" != nil")}
   if lang==JS: v.put(")")
  v.begin()
-
 _unless(use v *View,id uint):
  v.put(if lang==JS: "if (" else: "if ")
  v.hint(view_layout.CONDITION);e=tree.exprs[id]
@@ -46,7 +44,6 @@ next_arm(use v *View,at uint) uses alloc:
  v.before(at)
  if lang==PY||n!=lines.len: v.line(seen)
  else {lines[lines.len-1]=seen;v.put(" ")}
-
 // Keep multiline branches, optional bindings and statement arms in their own scopes.
 _conditional(use v *View,b IfData) bool:
  with tree
@@ -165,7 +162,6 @@ _catch(use v *View,e Expr,lhs uint,fresh bool,ret bool=false,temp str="",discard
  if lang==GO&&ret {v.line(seen);v.put("return ");v.put(go_result);if go_fallible: v.put(", nil")}
 exits(ctx const *Ctx,start,count uint) bool:
  count>0&&(ctx.stmts[ctx.ids[start+count-1]].kind in SK_RETURN,SK_FAIL,SK_BREAK,SK_CONT)
-
 // Only extract a value when the fallback exits the enclosing control flow.
 _operand(use v *View,id uint,direct bool=false,allow_inline bool=false) uint:
  with tree
@@ -266,6 +262,11 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   else {v.put("let ");bind_to(v,st.a,false)}
  elif st.b==AO_SET:
   if lang==PY&&!view_lit.constant(tree,st.c)&&reach.has_call(tree,st.a): return view_place.through(v,st)
+  if e.kind==EK_IF&&ifs[e.a].bind=="$v"&&!view_chain.simple(v,st.a):
+   b=ifs[e.a];tmp=view_names.generated(v,"qq_value",exprs[st.c].line);v.put(if lang==JS: "const " else: "");v.put(tmp)
+   v.put(if lang==GO: " := " else: " = ");v.expr(b.cond);v.line(seen);v.put(if lang==JS: "if (" else: "if ");v.put(tmp)
+   v.put(v.style(" is None"," === null)"," == nil"));v.begin();_block(v,b.eb_s,b.eb_n,true,"",st.a);v.end_block();if lang==PY {v.line(seen);v.put("else")} else: v.put(" else")
+   v.begin();v.line(seen);place(v,st.a);v.put(" = ");v.put(tmp);v.end_block();return
   bind_to(v,st.a,fresh,written)
   if view_names.contextual(tree,e)&&e.kind!=EK_IF: return v.expr(st.c,expected=view_names.expr_type(v,st.a))
   if lang==GO&&fresh&&e.kind in EK_INT,EK_CHAR: return view_go.initial(v,st.c)

@@ -187,13 +187,14 @@ _inflate_fast(br *BR,ob []byte,olen_p *uint,out_start uint,lit,dst *HT) uint:
   bp+=(63-bn)>>3; bn|=56
   bits=bb; bb>>=e; bn-=e&63
   next=lfast[bb&_FMASK] as uint
+  // A length is followed by a distance, so consume next only after a literal.
+  after_next=bb>>next
+  if (e&_LIT&next)!=0:
+   ob[olen]=(e>>8) as byte; ob[olen+1]=(next>>8) as byte
+   bb=after_next; bn-=next&63; olen+=2; continue
   if (e&_LIT)!=0:
-   ob[olen]=(e>>8) as byte
-   e=next; bits=bb; bb>>=e; bn-=e&63
-   if (e&_LIT)!=0:
-    ob[olen+1]=(e>>8) as byte
-    olen+=2; continue
-   olen++
+   ob[olen]=(e>>8) as byte; olen++
+   e=next; bits=bb; bb=after_next; bn-=e&63
   if (e&_LEN)==0:
    if e!=0: status=_OK
    break
@@ -393,9 +394,9 @@ test "DEFLATE fixed and dynamic tables, short copies and exact limits":
  abc=inflate(blocks,3)?; assert(abc.as_str()=="ABC"&&_inf_err(blocks,2)==_EBOMB&&_inf_err(blocks[..18],3)==_EBAD)
  repeated=str.repeat("abc",301); stream=deflate_str(repeated.as_str())
  plain=inflate_str(stream.as_str(),repeated.len)?; assert(plain.as_str()==repeated.as_str()&&_inf_err(stream[..],repeated.len-1)==_EBOMB)
- // A 15-bit distance follows a length with five extra bits in this dynamic block.
- deep byte[51]=[0xed,0xf0,0x81,0x92,0x24,0x49,0x92,0x24,0xc9,0xb2,0xa8,0x79,0xe4,0x7f,0xd5,0xff,0xff,0x14,0x7d,0x48,0x21,0x12,0x8b,0x9a,0x47,0x56,0xcf,0xde,0x83,0x37,0xb6,0xff,0xfe,0xdf,0xff,0x7f,0xc0,0x7f,0xf7,0xdf,0xfd,0x77,0xff,0xdd,0x7f,0xf7,0xdf,0xfd,0x77,0xff,0x5d]
- expanded=inflate(deep,532)?; assert(expanded.len==532&&crc32_str(expanded.as_str())==0xd963f136)
+ // A 10-bit literal precedes a length with five extra bits and a 15-bit distance.
+ deep byte[51]=[0xed,0xf0,0x81,0x92,0x24,0x49,0x92,0x24,0xc9,0xb2,0xa8,0x79,0xe4,0x7f,0xd5,0xff,0xff,0x14,0x7d,0x48,0x21,0x12,0x8b,0x9a,0x47,0x56,0xcf,0xde,0x83,0x37,0xf6,0xdf,0xff,0xfb,0xff,0x0f,0xf8,0xef,0xfe,0xbb,0xff,0xee,0xbf,0xfb,0xef,0xfe,0xbb,0xff,0xee,0xbf,0x0b]
+ expanded=inflate(deep,531)?; assert(expanded.len==531&&crc32_str(expanded.as_str())==0x7eb28b67)
 
 _rt_gz(s str) bool uses alloc:
  d=deflate_str(s); u=inflate_str(d.as_str(),s.len) !_: return false

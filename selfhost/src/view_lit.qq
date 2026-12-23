@@ -1,7 +1,6 @@
 /// Literals use the reader's syntax while preserving qq values.
 import ast.*
 import view_expr.*
-import view_chain
 
 constant(ctx const *Ctx,id uint) bool: ctx.exprs[id].kind in EK_STR,EK_BOOL,EK_INT,EK_CHAR,EK_FLOAT
 
@@ -432,19 +431,11 @@ pattern(use v *View,p Pat,value uint) uses alloc:
   if p.is_bool: v.put(if p.ival==0: v.style("False","false","false") else: v.style("True","true","true"))
   else {if p.neg: v.put("-");out.push_u64(p.ival)}
  elif p.kind==PK_VAR:
-  if p.dot:
-   ty=NO
-   if value!=NO&&tree.exprs[value].kind==EK_IDENT:
-    if x=v.binding(tree.exprs[value].s): ty=x.ty
-   view_names.variant(v,p.s,ty)
+  if p.dot: view_names.variant(v,p.s,view_names.expr_type(v,value))
   elif lang==GO: view_go.pattern(v,p.s)
   elif dot=str.index_of_byte(p.s,'.'):
    v.qualify(p.s[..dot])
    if lang==PY {v.py_name(p.s[..dot]);v.put(".");v.py_name(p.s[dot+1..])} else: v.put(p.s)
-  elif lang==PY&&p.b_n==0:
-   // A bare name in a Python pattern captures instead of comparing.
-   if value==NO||!view_chain.simple(v,value) {raw=true;return}
-   v.put("_ if ");v.expr(value);v.put(" == ");v.put(p.s)
   else: v.put(p.s)
   if p.b_n>0:
    v.put("(")
@@ -470,19 +461,9 @@ range_test_value(use v *View,p Pat,value uint,signed bool) bool uses alloc:
 
 _range_test(use v *View,p Pat,slot,value uint,signed bool) bool uses alloc:
  if p.kind==PK_WILD {v.put(v.style("True","true","true"));return true}
- if p.kind in PK_INT,PK_CHAR:
+ if p.kind in PK_INT,PK_CHAR,PK_STR,PK_VAR:
   _range_source(v,slot,value);v.put(v.style(" == "," === "," == "))
-  if p.is_bool: v.put(if p.ival==0: v.style("False","false","false") else: v.style("True","true","true"))
-  else {if p.neg: v.put("-");out.push_u64(p.ival)}
-  return true
- if p.kind==PK_VAR&&!p.dot&&p.b_n==0:
-  _range_source(v,slot,value);v.put(v.style(" == "," === "," == "))
-  if dot=str.index_of_byte(p.s,'.'):
-   v.qualify(p.s[..dot])
-   if lang==PY {v.py_name(p.s[..dot]);v.put(".");v.py_name(p.s[dot+1..])} else: v.put(p.s)
-  elif lang==PY: v.py_name(p.s)
-  else: v.put(p.s)
-  return true
+  pattern(v,p,value);return true
  if p.kind!=PK_RANGE: return false
  lo,span,mode=p.range_bounds(signed)
  if mode==0 {v.put(v.style("False","false","false"));return true}

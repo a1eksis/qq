@@ -6,6 +6,20 @@ import view_block
 import view_chain
 import view_names
 
+_signed(use v *View,value,start,count uint) bool:
+ with tree
+ if v.signed_value(value): return true
+ if v.unsigned_value(value): return false
+ negative=false;wide=false
+ for i..count:
+  a=arms[start+i]
+  for j..a.p_n:
+   p=pats[a.p_s+j]
+   if p.kind!=PK_RANGE: continue
+   negative=negative||p.neg||p.neg2
+   wide=wide||(!p.neg&&p.ival>(1<<63))||(!p.neg2&&(p.ival2>(1<<63)||(p.ival2==(1<<63)&&p.incl)))
+ negative&&!wide
+
 render(use v *View,value,start,count uint,tail bool,dest uint) bool uses alloc:
  with tree
  has_range=false
@@ -20,17 +34,7 @@ render(use v *View,value,start,count uint,tail bool,dest uint) bool uses alloc:
    p=pats[a.p_s+j]
    if !(p.kind in PK_RANGE,PK_INT,PK_CHAR,PK_VAR,PK_WILD)||(p.kind==PK_VAR&&(p.dot||p.b_n>0)) {raw=true;return true}
  base=names.len
- signed=v.signed_value(value);unsigned=v.unsigned_value(value)
- if !signed&&!unsigned:
-  negative=false;wide=false
-  for i..count:
-   a=arms[start+i]
-   for j..a.p_n:
-    p=pats[a.p_s+j]
-    if p.kind!=PK_RANGE: continue
-    negative=negative||p.neg||p.neg2
-    wide=wide||(!p.neg&&p.ival>(1<<63))||(!p.neg2&&(p.ival2>(1<<63)||(p.ival2==(1<<63)&&p.incl)))
-  signed=negative&&!wide
+ signed=_signed(v,value,start,count)
  tmp=view_names.generated(v,"qq_match",value)
  slot=names.len;names.push(Binding{name=tmp ty=NO})
  v.put(if lang==JS: "const " else: "");v.put(names[slot].name)
@@ -52,29 +56,56 @@ render(use v *View,value,start,count uint,tail bool,dest uint) bool uses alloc:
  names.truncate(base)
  true
 
+// Only turn the last enum arm into an unconditional value when every
+// variant of the subject's local enum occurs in the match.
+_complete_enum(use v *View,e Expr) bool:
+ with tree
+ ty=view_names.expr_type(v,e.a)
+ if ty>=tys.len||tys[ty].kind!=TE_NAMED: return false
+ for d in decls:
+  if d.name!=tys[ty].s||!view_go.unit_enum(tree,d): continue
+  for i..d.d:
+   found=false
+   for j..e.c:
+    a=arms[e.b+j]
+    for k..a.p_n:
+     p=pats[a.p_s+k]
+     if p.dot&&p.s==variants[d.c+i].name: found=true
+   if !found: return false
+  return d.d>0
+ false
+
+// A pair of opposite boolean arms is an if expression. Its condition runs once.
+_boolean(use v *View,e Expr,outer uint) bool uses alloc:
+ with tree
+ if e.c!=2: return false
+ a=arms[e.b];b=arms[e.b+1]
+ if a.p_n!=1||b.p_n!=1: return false
+ x=pats[a.p_s];y=pats[b.p_s]
+ if !x.is_bool||!y.is_bool||x.ival==y.ival: return false
+ if x.ival==0: a,b=(b,a)
+ branch=IfData{cond=e.a th_n=a.b_n th_s=a.b_s eb_n=b.b_n eb_s=b.b_s}
+ if !view_lit.value_arms(v,branch): return false
+ if outer>0: v.put("(")
+ view_lit.inline_if(v,branch)
+ if outer>0: v.put(")")
+ true
+
 expression(use v *View,e Expr,outer uint) bool uses alloc:
  with tree
- if e.kind!=EK_MATCH||!_repeatable(v,e.a)||e.c==0: return false
- signed=v.signed_value(e.a);unsigned=v.unsigned_value(e.a)
- if !signed&&!unsigned:
-  negative=false;wide=false
-  for i..e.c:
-   a=arms[e.b+i]
-   for j..a.p_n:
-    p=pats[a.p_s+j]
-    if p.kind!=PK_RANGE: continue
-    negative=negative||p.neg||p.neg2
-    wide=wide||(!p.neg&&p.ival>(1<<63))||(!p.neg2&&(p.ival2>(1<<63)||(p.ival2==(1<<63)&&p.incl)))
-  signed=negative&&!wide
+ if e.kind!=EK_MATCH||e.c==0: return false
+ if _boolean(v,e,outer): return true
+ if !_repeatable(v,e.a): return false
  for i..e.c:
   a=arms[e.b+i]
   if a.b_n!=1||stmts[ids[a.b_s]].kind!=SK_EXPR: return false
-  last=i+1==e.c;wild=false
+  wild=false
   for j..a.p_n:
    p=pats[a.p_s+j]
    wild=wild||p.kind==PK_WILD
-   if !(p.kind in PK_RANGE,PK_INT,PK_CHAR,PK_VAR,PK_WILD)||(p.kind==PK_VAR&&(p.dot||p.b_n>0)): return false
-  if last&&!wild: return false
+   if !(p.kind in PK_RANGE,PK_INT,PK_CHAR,PK_STR,PK_VAR,PK_WILD)||p.b_n>0: return false
+  if i+1==e.c&&!wild&&!_complete_enum(v,e): return false
+ signed=_signed(v,e.a,e.b,e.c)
  if outer>0: v.put("(")
  if lang==GO:
   v.put("func() ")
@@ -111,23 +142,43 @@ _value_chain(use v *View,e Expr,index uint,signed bool) uses alloc:
  _value_chain(v,e,index+1,signed)
  if lang!=PY: v.put(")")
 
+// Python treats a bare name as a capture. Compare against the matched value
+// in a guard so a call in the subject still runs just once.
+_guard(ctx const *Ctx,a MatchArm) bool:
+ for i..a.p_n:
+  p=ctx.pats[a.p_s+i]
+  if p.kind==PK_VAR&&!p.dot&&p.b_n==0&&!str.contains(p.s,"."): return true
+ false
+
 native(use v *View,value,start,count uint,tail bool,dest uint) uses alloc:
  with tree
  v.put(v.style("match ","switch (","switch "));v.expr(value)
  if lang==JS: v.put(")")
  v.begin()
  if lang==GO: depth--
+ subject=""
  for i..count:
   a=arms[start+i];mark=names.len
   v.before(a.line);v.line(seen)
   if lang!=PY&&a.p_n==1&&pats[a.p_s].kind==PK_WILD: v.put("default")
   else:
    v.put("case ")
+   guard=lang==PY&&_guard(tree,a)
+   if guard:
+    if exprs[value].kind==EK_IDENT {v.put("_ if ");v.expr(value)}
+    else:
+     if subject.len==0: subject=view_names.generated(v,"qq_match",value)
+     v.put(subject);v.put(" if ");v.put(subject)
+    if a.p_n==1: v.put(" == ") else {v.put(" in (");v.hint(view_layout.ARGS)}
    for j..a.p_n:
+    p=pats[a.p_s+j]
+    if guard&&(p.kind==PK_WILD||p.b_n>0) {raw=true;return}
     if j>0:
      if lang==JS {v.put(":");v.line(seen);v.put("case ")}
+     elif guard: v.comma()
      else: v.put(if lang==PY: " | " else: ", ")
-    view_lit.pattern(v,pats[a.p_s+j],if a.p_n==1: value else: NO)
+    view_lit.pattern(v,p,value)
+   if guard&&a.p_n>1 {v.hint(view_layout.END);v.put(")")}
   v.put(":");depth++
   if lang!=GO:
    // Keep the byte value for matching and the character for readers.

@@ -88,6 +88,35 @@ test "borrow a slice and skip a call":
   const range = project('import std/html.*\n_f(n uint) uint:\n match n:\n  1..4: 2\n  _: 0')
   assert.match(range, /qq_match\d+ >= 1/)
 
+  const choices = project(`const A=1
+const B=2
+const NAME="qq"
+_next(calls *uint) uint:
+ *calls+=1
+ *calls
+_pick(calls *uint) uint:
+ match _next(calls):
+  A | B | 3: 5
+  _: 10
+_name(s str) bool: match s { NAME | "other": true, _: false }
+enum Size: Small Medium Large
+enum Scale: Small Medium Large
+struct Item: size Size
+_size(i Item) bool: match i.size { .Small | .Medium: true, _: false }
+_score(i Item) uint: 2+(match i.size { .Small | .Medium: 3, .Large: 4 })
+_ok(s str) bool: (match s=="x" { false: 2, true: 0 })==0`)
+  if (style === 1) {
+    assert.equal((choices.match(/_next\(calls\)/g) || []).length, 1)
+    assert.match(choices, /case (qq_match\d+) if \1 in \(A, B, 3\):/)
+    assert.match(choices, /case _ if s in \(NAME, "other"\):/)
+  }
+  assert.match(choices, [/case Size\.Small \| Size\.Medium:/, /case Size\.Small:\s+case Size\.Medium:/, /case Size_Small, Size_Medium:/][style - 1])
+
+  assert.match(choices, [/i\.size == Size\.Small or i\.size == Size\.Medium/, /i\.size === Size\.Small \|\| i\.size === Size\.Medium/, /i\.size == Size_Small \|\| i\.size == Size_Medium/][style - 1])
+  assert.match(choices, [/0 if s == "x" else 2/, /s === "x" \? 0 : 2/, /choose\(s == "x", 0, 2\)/][style - 1])
+  const partial = read('enum Size: Small Medium Large\n_score(s Size) uint: 2+(match s { .Small: 3, .Large: 4 })\n', style)
+  assert.ok(partial.mixed, partial.text)
+
   const moved = read(`_step(n int) int: n+1
 _use(n int) int:
  value=trust:

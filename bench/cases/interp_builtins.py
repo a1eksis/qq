@@ -102,3 +102,36 @@ main() uses io alloc:
  words uint[2]
  bad(words[..])
 """, [], 0x20
+    yield "str-match-in-self", """struct S:
+ buf byte[8]
+ x uint
+S.check() bool:
+ x=1
+ m=match buf[..3] as str { "abc": true, _: false }
+ lhs=(buf[..3] as str) in "abc","def"
+ a=buf[..3] as str
+ rhs="abc" in a,"def"
+ m && lhs && rhs
+main():
+ s=S{}
+ s.buf[0]='a'; s.buf[1]='b'; s.buf[2]='c'
+ assert(s.check())
+""", [], None
+    yield "str-match-in-alias-trap", """bad(s *byte, view str) bool:
+ *s='a'
+ match view:
+  "a": true
+  _: false
+main():
+ b byte[4]
+ b[0]='a'
+ trust { _=bad(&b[0], b[..1] as str) }
+""", [], 0x27
+    yield "str-in-alias-trap", """bad(s *byte, view str) bool:
+ *s='a'
+ view in "a","b"
+main():
+ b byte[4]
+ b[0]='a'
+ trust { _=bad(&b[0], b[..1] as str) }
+""", [], 0x27

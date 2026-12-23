@@ -432,13 +432,13 @@ impl<'a> Walker<'a> {
                 let v = self.expr_value(e);
                 let p = self.place(e);
                 let dst = self.c.stmt_with_key.get(&id).map_or(SC_NO, |(key, _)| self.bind(key));
-                if dst != SC_NO { self.locals.push(Local { place: dst, ty: self.var_ty(id), stmt: id, managed: false }); }
+                if dst != SC_NO { self.locals.push(Local { place: dst, ty: self.c.ty_of(e), stmt: id, managed: false }); }
                 self.stmt_op(id, op(SC_BORROW).sub(2).data(dst, v, p));
             }
             Stmt::Unpack { ref names, value, shadow } => {
                 keep = self.expr_value(value);
                 for (i, name) in names.iter().enumerate() {
-                    if name == "_" { continue; }
+                    if name == "_" || !shadow && name == "self" && self.receiver_binding() { continue; }
                     let p = if shadow { self.bind(name) } else { self.local(name) };
                     let src = self.project(keep, SC_PROJ_FIELD, i as u32, value);
                     self.stmt_op(id, op(SC_MOVE).sub(1).data(p, src, p).aux(i as u32));

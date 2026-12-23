@@ -1,6 +1,7 @@
 //! Typed inputs, places and call operands for the shadow Safety CFG.
 mod ir;
 mod lower;
+mod cleanup;
 mod summary;
 mod summary_ast;
 mod solve;
@@ -16,13 +17,27 @@ use ir::*;
 const OWN: u8 = 8;
 const SEND: u8 = 32;
 
-struct Facts(Vec<u8>);
+struct Facts {
+    flags: Vec<u8>,
+    receiver_closures: super::fx::FxSet<super::FnId>,
+}
 
 impl Facts {
     fn new(c: &Checked) -> Self {
         let types = &c.types;
         let modules = &c.program.modules;
-        let mut closes = vec![false; types.structs.len() + types.enums.len()];
+        let templates: super::fx::FxSet<_> = modules.iter().enumerate().flat_map(|(mi, module)| {
+            module.decls.iter().filter_map(move |decl| match decl {
+                crate::ast::Decl::Fn(f) if f.name == "close" && f.params.is_empty() => f.recv.as_deref().map(|recv| (mi, recv)),
+                _ => None,
+            })
+        }).collect();
+        let declared = |module, name: &str, origin: &Option<(usize, String, Vec<TyId>)>| {
+            let key = origin.as_ref().map_or((module, name), |(mi, template, _)| (*mi, template.as_str()));
+            templates.contains(&key)
+        };
+        let mut closes: Vec<_> = types.structs.iter().map(|s| declared(s.module, &s.name, &s.generic_origin))
+            .chain(types.enums.iter().map(|e| declared(e.module, &e.name, &e.generic_origin))).collect();
         for f in &c.fns {
             if f.name == "close" && f.params.is_empty() {
                 if let Some(s) = f.recv { closes[s.0 as usize] = true; }
@@ -59,11 +74,15 @@ impl Facts {
                 if added != 0 { flags[parent] |= added; queue.push(parent); }
             }
         }
-        Self(flags)
+        let receiver_closures = c.expr_res.values().filter_map(|res| match res {
+            ExprRes::Closure { thunk, captures } if captures.iter().any(|c| c.2) => Some(*thunk),
+            _ => None,
+        }).collect();
+        Self { flags, receiver_closures }
     }
 
-    fn owns(&self, ty: TyId) -> bool { self.0[ty.0 as usize] & OWN != 0 }
-    fn send(&self, ty: TyId) -> bool { self.0[ty.0 as usize] & SEND != 0 }
+    fn owns(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & OWN != 0 }
+    fn send(&self, ty: TyId) -> bool { self.flags[ty.0 as usize] & SEND != 0 }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -156,7 +175,7 @@ impl<'a> Walker<'a> {
         self.root(SC_ROOT_LOCAL, id)
     }
     fn local(&mut self, name: &'a str) -> u32 {
-        if name == "self" { return self.root(SC_ROOT_PARAM, 0); }
+        if name == "self" && self.receiver_binding() { return self.root(SC_ROOT_PARAM, 0); }
         if let Some(&(_, id)) = self.bindings.iter().rev().find(|(n, _)| *n == name) {
             return self.root(SC_ROOT_LOCAL, id);
         }
@@ -227,16 +246,16 @@ impl<'a> Walker<'a> {
     fn view_target(&self, source: ExprId, target: TyId) -> bool {
         let from = self.c.ty_of(source);
         let types = &self.c.types;
-        if from == types.error || target == types.error { return false; }
+        if target == types.error { return false; }
         let to = types.unwrap_opts(target);
         let owner = match types.get(to) {
             Ty::Str => Some(types.u8_),
             Ty::Slice { is_const: true, inner } => Some(*inner),
             _ => None,
         };
-        owner.is_some_and(|elem| self.c.vec_buf_elem(from).is_some_and(|(_, _, e)| e == elem)
-            || elem == types.u8_ && matches!(self.expr(source), Expr::FStr(_)))
-            || matches!(types.get(from), Ty::Array { .. }) && types.is_slice_like(to) && types.can_widen(from, target)
+        owner.is_some_and(|elem| elem == types.u8_ && matches!(self.expr(source), Expr::FStr(_))
+            || from != types.error && self.c.vec_buf_elem(from).is_some_and(|(_, _, e)| e == elem))
+            || from != types.error && matches!(types.get(from), Ty::Array { .. }) && types.is_slice_like(to) && types.can_widen(from, target)
     }
     fn uninit(&self, ty: TyId) -> bool {
         matches!(*self.c.types.get(ty), Ty::Struct(s) if is_uninit_struct(&self.c.types, &self.c.program.modules, s))
@@ -285,15 +304,25 @@ impl Walker<'_> {
             _ => None,
         };
         let order = self.c.call_arg_order.get(&id);
+        let index = |i, arg: &CallArg| arg.name.as_ref().map_or(Some(i), |name|
+            sig.and_then(|f| f.params.iter().position(|p| p.0 == *name)));
         let supplied = |pi| order.map_or(pi < args.len(), |v| v.contains(&pi));
         let defaults = sig.map_or(0, |f| (0..f.params.len()).filter(|&pi| !supplied(pi) && f.default_of(pi).is_some()).count());
+        // Invalid mappings keep explicit evaluation and leave defaults unmaterialized.
+        let valid = defaults == 0 || sig.is_some_and(|f| {
+            let mut used = vec![false; f.params.len()];
+            args.iter().enumerate().all(|(i, arg)| {
+                index(i, arg).is_some_and(|pi| pi < used.len() && !std::mem::replace(&mut used[pi], true))
+            }) && used.iter().enumerate().all(|(pi, &used)| used || f.default_of(pi).is_some())
+        });
+        let defaults = if valid { defaults } else { 0 };
         let n = args.len() + defaults;
         let start = self.cfg.values.len();
         self.cfg.values.resize(start + n, SC_NO);
         for (i, a) in args.iter().enumerate() {
-            let pi = order.and_then(|v| v.get(i)).copied().unwrap_or(i);
-            let ty = sig.and_then(|f| f.params.get(pi)).map(|p| p.1);
-            self.cfg.values[start + i] = self.argument(a.value, pi, ty);
+            let pi = index(i, a);
+            let ty = sig.and_then(|f| f.params.get(pi?)).map(|p| p.1);
+            self.cfg.values[start + i] = self.argument(a.value, pi.unwrap_or(i), ty);
         }
         // Selfhost materializes missing defaults in declaration order after explicit arguments.
         let mut count = args.len();
@@ -390,6 +419,7 @@ fn lower_fn(c: &Checked, sm: &SourceMap, facts: &Facts, sig: &FnSig, body: &[Stm
         defers: Vec::new(), loops: Vec::new(), locals: Vec::new(), bindings: Vec::new(),
         generations: vec![0; sig.params.len()], temp_drops: Vec::new(),
     };
-    w.body(body);
+    if let Some(&ty) = c.drops.helpers.get(&sig.id) { w.cleanup_body(ty); }
+    else { w.body(body); }
     w.cfg
 }

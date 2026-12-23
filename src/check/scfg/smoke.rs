@@ -84,7 +84,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap) -> Report {
     let sums = build_summaries(c, sm);
     let mut findings = Vec::new();
     for (fid, _, _, _, body) in &c.fn_bodies {
-        if body.is_empty() {
+        if body.is_empty() && !c.drops.helpers.contains_key(fid) {
             continue;
         }
         let sig = &c.fns[fid.0 as usize];

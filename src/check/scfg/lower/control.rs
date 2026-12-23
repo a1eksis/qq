@@ -3,6 +3,12 @@ use super::*;
 use crate::ast::Pattern;
 
 impl<'a> Walker<'a> {
+    pub(in crate::check::scfg) fn receiver_binding(&self) -> bool {
+        !self.bindings.iter().any(|(name, _)| *name == "self")
+            && (self.sig.recv.is_some() || self.sig.recv_enum.is_some()
+                || self.facts.receiver_closures.contains(&self.sig.id))
+    }
+
     pub(super) fn lambda_captures(&mut self, id: ExprId, dst: u32) {
         let Some(ExprRes::Closure { captures, .. }) = self.c.expr_res.get(&id) else { return };
         for (name, outer_capture, is_self) in captures {
@@ -89,10 +95,20 @@ mod tests {
 
     #[test]
     fn unpack_reuses_parameter_place() {
-        let cfg = lower_source("f(x uint) uint:\n x,y=(2,3)\n x+y\n");
+        for name in ["x", "self"] {
+            let cfg = lower_source(&format!("f({name} uint) uint:\n {name},y=(2,3)\n {name}+y\n"));
+            let assigned: Vec<_> = cfg.ops.iter().filter(|op| op.kind == SC_MOVE && op.subkind == 1)
+                .map(|op| { let p = cfg.places[op.dst as usize]; (p.root_kind, p.root) }).collect();
+            assert_eq!(assigned, [(SC_ROOT_PARAM, 1), (SC_ROOT_LOCAL, 1)]);
+        }
+    }
+
+    #[test]
+    fn receiver_shadow_unpacks_into_existing_local() {
+        let cfg = lower_source("struct R: n uint\nR.f() uint:\n self uint=2\n value uint=3\n self,value=(4,5)\n self+value\n");
         let assigned: Vec<_> = cfg.ops.iter().filter(|op| op.kind == SC_MOVE && op.subkind == 1)
             .map(|op| { let p = cfg.places[op.dst as usize]; (p.root_kind, p.root) }).collect();
-        assert_eq!(assigned, [(SC_ROOT_PARAM, 1), (SC_ROOT_LOCAL, 1)]);
+        assert_eq!(assigned, [(SC_ROOT_LOCAL, 0), (SC_ROOT_LOCAL, 1)]);
     }
 
     #[test]

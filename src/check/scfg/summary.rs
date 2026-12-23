@@ -200,10 +200,12 @@ pub(crate) fn build_summaries(c: &Checked, _sm: &SourceMap) -> Summary {
     for _ in 0..6 {
         let mut changed = false;
         for (fid, _, _, _, body) in &bodies {
-            if body.is_empty() { continue; }
+            let helper = c.drops.helpers.get(fid);
+            if body.is_empty() && helper.is_none() { continue; }
             let sig = &c.fns[fid.0 as usize];
             let old_len = sum.stores.len();
-            let ast = super::summary_ast::scan_ast(c, &mut sum, sig, body);
+            let ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
+                else { super::summary_ast::scan_ast(c, &mut sum, sig, body) };
             changed |= merge(&mut sum.fns[fid.0 as usize], ast) || sum.stores.len() != old_len;
         }
         sum.stores.sort_by_key(|e| e.fid);

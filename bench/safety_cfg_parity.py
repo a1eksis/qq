@@ -9,6 +9,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from cases import build_cases
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_KEYS = {
@@ -137,12 +138,60 @@ f() uint uses alloc:
  a.push(3)
  *p+n
 ''', False, ("E130",)),
+    "structural_cleanup_shapes": ('''mut count uint=0
+struct Leaf: n uint
+Leaf.close() uses state: count+=n
+struct Plain: first Leaf, second Leaf
+packed struct Packed: prefix byte, value Leaf
+enum Choice: Empty, One(Leaf), Pair(Leaf,Leaf), Count(uint)
+struct Nested: first Plain, more Leaf[2]
+f() uses state:
+ p=Plain{Leaf{1},Leaf{2}}
+ q=Packed{1,Leaf{3}}
+ e=Choice.Pair(Leaf{4},Leaf{5})
+ o ?Leaf=Leaf{6}
+ a Leaf[2]=[Leaf{7},Leaf{8}]
+ n=Nested{Plain{Leaf{9},Leaf{10}},[Leaf{11},Leaf{12}]}
+ drop_val(&p)
+ drop_val(&q)
+ drop_val(&e)
+ drop_val(&o)
+ drop_val(&a)
+ drop_val(&n)
+''', True, ()),
+    "structural_cleanup_global_alias": ('''mut count uint=0
+struct Leaf: n uint
+Leaf.close() uses state: count+=n
+struct Wrapper: leaf Leaf
+stamp(p *Wrapper) uint uses state:
+ drop_val(p)
+ 0
+sum(a *uint,b uint) uint: *a+b
+main() uint uses state:
+ x=Wrapper{Leaf{1}}
+ sum(&count,stamp(&x))
+''', False, ("E132",)),
 }
 MALFORMED_INPUTS = {
     "duplicate_named_defaults": '''f(a uint=1,b uint=2,c uint=3) uint: a+b+c
 g() uint: f(a=1,a=2)
 ''',
+    "invalid_named_side_effect": '''import std/vec
+import std/str
+take(a str,b uint=2) uint: a.len+b
+f() uint uses alloc mem:
+ b=vec.new<uint>()
+ b.push(1)
+ p=&b[0]
+ _=take(z=trust { b.push(2); f"{2}" })
+ *p
+''',
 }
+RECOVERY_CASES = (
+    "fstr_constructor_contract", "method_receiver_borrow", "named_required_all",
+    "slice_copied_alias", "temp_branch_recv_err", "w90_default_param_missing_req_e111",
+    "w91_default_param_named_e121", "with_cleanup_unproven",
+)
 
 
 def validate(report):
@@ -180,18 +229,20 @@ def compare(stage0, selfhost):
     }
 
 
-def run(binary, entry, expected_ok=True):
+def run(binary, entry, expected_ok=True, *, cwd=ROOT, flags=(), clear_qq_std=False):
+    environment = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    if clear_qq_std:
+        environment.pop("QQ_STD", None)
+    command = [str(binary), "check", "--json", *flags]
     started = time.perf_counter_ns()
-    proc = subprocess.run([str(binary), "check", "--safety-cfg-shadow", "--json", entry],
-                          cwd=ROOT, env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+    proc = subprocess.run([*command, "--safety-cfg-shadow", entry], cwd=cwd, env=environment,
                           capture_output=True, text=True, timeout=120)
     wall_ms = (time.perf_counter_ns() - started) / 1_000_000
     assert proc.returncode == int(not expected_ok), (str(binary), proc.returncode, proc.stdout, proc.stderr)
     data = json.loads(proc.stdout)
     assert data["ok"] == expected_ok and "safety_cfg_shadow" in data, data
     if not expected_ok:
-        plain = subprocess.run([str(binary), "check", "--json", entry], cwd=ROOT,
-                               env=dict(os.environ, QQ_STD=str(ROOT / "std")),
+        plain = subprocess.run([*command, entry], cwd=cwd, env=environment,
                                capture_output=True, text=True, timeout=120)
         without_shadow = {key: value for key, value in data.items() if key != "safety_cfg_shadow"}
         assert plain.returncode == proc.returncode and json.loads(plain.stdout) == without_shadow, (
@@ -220,7 +271,22 @@ def check_cases(binaries):
             path.write_text(source)
             # Recovery from a malformed call must preserve legacy errors and defined shadow output.
             reports = [run(binary, entry, False)[0] for binary in binaries]
-            assert diagnostics(reports[0]) == diagnostics(reports[1]), name
+            compare(*reports)
+        cases = {case.name: case for case in build_cases() if case.name in RECOVERY_CASES}
+        assert set(cases) == set(RECOVERY_CASES)
+        for name in RECOVERY_CASES:
+            case = cases[name]
+            directory = Path(folder) / name
+            for relative, source in (*case.extra_files, (case.src_rel, case.code)):
+                path = directory / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            reports = [run(binary, case.src_rel, False, cwd=directory, flags=case.check_flags,
+                           clear_qq_std=case.clear_qq_std)[0] for binary in binaries]
+            try:
+                compare(*reports)
+            except AssertionError as error:
+                raise AssertionError(name, *error.args) from error
 
 
 def main():
@@ -251,7 +317,7 @@ def main():
             compare(reference, pair[0])
         reference = pair[0]
     output = {"ok": True, "entry": args.entry, "cases": list(CASES),
-              "rejected_inputs": list(MALFORMED_INPUTS), "warmups": args.warmups,
+              "rejected_inputs": [*MALFORMED_INPUTS, *RECOVERY_CASES], "warmups": args.warmups,
               **{key: reference[key] for key in ("fns_solved", "ops", "blocks", "iterations",
                                                  "fns_widened", "findings_count")}}
     for name, binary, rows in zip(("stage0", "selfhost"), binaries, samples):

@@ -99,6 +99,7 @@ check_into(sm *Sema,warn_leaks,freestanding,has_sl bool,stack_limit uint,flows ?
   valid = layout.valid(fc.sm, pending)
   hc = false
   if valid:
+   if !freestanding && !has_sl: drop_plan.pre_resolve_std_closes(&fc)
    nf0 = fc.sm.fns.len
    owned.materialize(fc.sm)
    if b = base:
@@ -176,6 +177,16 @@ pkg infer_fn(fc *FnCtx, fi uint) bool:
  sm.ctx.errs = real
  changed
 
+pkg infer_new_suffix(fc *FnCtx, from uint) bool uses alloc mem io:
+ sm = fc.sm; use replay = vec.zeros<byte>(sm.fns.len)
+ mr0 = sm.mono_rep.len; sm.ctx.silent = true; fc.in_fp = true
+ ok = _infer_bodies(fc, &replay, from)
+ any_mr = sm.mono_rep.len > mr0; if any_mr: sm.mono_rep.clear()
+ sm.ctx.silent = fc.old_sil; fc.in_fp = false
+ if !ok: return false
+ call_graph.propagate_effects(fc); _recheck(fc, &replay, from, any_mr)
+ _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len; true
+
 // Each completed wave can specialize another close method. Use the same
 // inference and convergence checks as source functions on the new suffix.
 check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none, flows ?*ownership.Flows = none) uses alloc mem io:
@@ -183,20 +194,10 @@ check_new_fns(fc *FnCtx, from uint, sum_out ?*safety_sum.SafetySum = none, flows
  while cur < sm.fns.len:
   while cur < sm.fns.len && drop_plan.is_helper(sm, cur): cur++
   if cur == sm.fns.len: break
-  use replay = vec.zeros<byte>(sm.fns.len)
-  mr0 = sm.mono_rep.len; sm.ctx.silent = true
-  ok = _infer_bodies(fc, &replay, cur)
-  any_mr = sm.mono_rep.len > mr0; if any_mr: sm.mono_rep.clear()
-  sm.ctx.silent = fc.old_sil; fc.in_fp = false
-  if !ok: return
-  call_graph.propagate_effects(fc)
-  _recheck(fc, &replay, cur, any_mr)
-  _=coll.step_mono_se(sm, fc.ms0, fc.me0, true); fc.ms0 = sm.structs.len; fc.me0 = sm.enums.len
+  if !infer_new_suffix(fc, cur): return
   end = sm.fns.len; unp0 = sm.drops.unp_drops.len; pend0 = sm.drops.pend_drops.len; rep0 = sm.drops.rep_acts.len
-  owned.materialize(sm)
-  _=safety.check_safety_cg(fc,cur,end,false,flows,false,sum_out)
-  resolve_drops(fc, cur, end, unp0, pend0, rep0)
-  cur = end
+  owned.materialize(sm); _=safety.check_safety_cg(fc,cur,end,false,flows,false,sum_out)
+  resolve_drops(fc, cur, end, unp0, pend0, rep0); cur = end
 
 _recheck(fc *FnCtx, replay const *Vec<byte>, fi uint, all bool) uses alloc mem io:
  while fi < fc.sm.fns.len:
@@ -375,7 +376,7 @@ check_stmt(fc *FnCtx, sid uint, tail_exp uint) uint uses alloc mem io:
    if sm.is_iface(tin) && t != tin:
     st = ctx.stmts[sid]
     return ccall.check_iface_box(fc, sa, t, tail_exp, st.file, st.line, st.col)
-   if !sm.can_widen(t, tail_exp) && numeric.fits_result(sm, sa, t, tin): return tin
+   if !sm.can_widen(t, tail_exp) && (numeric.fits_result(sm, sa, t, tin) || view_coerce.is_owner_view(sm, t, tail_exp)): return tin
   return t
  if k == SK_IF: return check_if(fc, ctx.stmts[sid].a, tail_exp, false)
  st = ctx.stmts[sid]

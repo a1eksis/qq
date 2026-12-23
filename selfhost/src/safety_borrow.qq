@@ -74,21 +74,23 @@ _collect_owners_any(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  for i..tmp.a.len: safety_util.push_u_uniq(out, tmp.a[i])
  if sc.sm.is_ptr(sc.sm.einfo[id].ty): collect_place_owners(sc, id, st, out)
 
-tail_owners(sc *SCtx, s, n uint, st *State) OwnPair uses alloc:
- out=own_new(); _collect_tail_owners(sc,s,n,st,&out); out
+tail_owners(sc *SCtx, s, n uint, st *State, dst uint=NO) OwnPair uses alloc:
+ out=own_new(); _collect_tail_owners(sc,s,n,st,&out,dst); out
 
-_collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair) uses alloc:
+_collect_tail_owners(sc *SCtx, s, n uint, st *State, out *OwnPair, dst uint=NO) uses alloc:
  if n == 0: return
  ctx = sc.sm.ctx; ls = ctx.stmts[ctx.ids[s + n - 1]]; k = ls.kind
- if k == SK_EXPR: collect_owners(sc, ls.a, st, out)
- elif k == SK_TRUST: _collect_tail_owners(sc, ls.a, ls.b, st, out)
+ if k == SK_EXPR:
+  collect_owners(sc, ls.a, st, out)
+  if view_coerce.borrow_view(sc.sm, ls.a, dst): collect_place_owners(sc, ls.a, st, &out.b)
+ elif k == SK_TRUST: _collect_tail_owners(sc, ls.a, ls.b, st, out, dst)
  elif k == SK_IF:
   d = ctx.ifs[ls.a]
-  _collect_tail_owners(sc, d.th_s, d.th_n, st, out)
-  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out) }
-  _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out)
+  _collect_tail_owners(sc, d.th_s, d.th_n, st, out, dst)
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out, dst) }
+  _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out, dst)
  elif k == SK_MATCH:
-  for i..ls.c { ar = ctx.arms[ls.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out) }
+  for i..ls.c { ar = ctx.arms[ls.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out, dst) }
 
 _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnPair) uses alloc:
  sm=sc.sm; n=sm.fns[fid].par_n
@@ -111,7 +113,7 @@ _collect_call_owners(sc *SCtx, id, recv, fid uint, ex Expr, st *State, out *OwnP
    if pi<n:
     src=sm.einfo[av].ty; pt=sm.fparams[sm.fns[fid].par_s+pi].ty
     reserve.returned_pointer(sc,st,id,av,&out.b)
-    if safety.array_view(sm,src,pt): collect_place_owners(sc,av,st,&out.b)
+    if view_coerce.borrow_view(sm,av,pt): collect_place_owners(sc,av,st,&out.b)
     // Only the result gets an origin when it borrows exactly this str as const []byte.
     elif fm==bit && fa==0 && n<=63 && src==T_STR && sm.is_const_slice(pt) && sm.tys[pt].a==T_U8:
      ty=sm.einfo[id].ty; e=&sm.einfo[av]; p=e.r1
@@ -185,20 +187,17 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   n=if k==EK_ARRAY: ex.b else: ex.c
   for i..n:
    av=if k==EK_ARRAY: ctx.ids[ex.a+i] else: ctx.lfields[ex.b+i].val
-   dst=if sm.einfo[av].ty!=NO && sm.tys[sm.einfo[av].ty].kind==K_ARRAY: safety_projection.literal_type(sm,id,i) else: NO
+   dst=if k==EK_ARRAY: safety_projection.literal_type(sm,id,0) else: view_coerce.view_field_type(sm,id,i,av)
    safety_projection.stored_owners(sc,st,out,av,dst)
   return
  if k == EK_IF:
-  d = ctx.ifs[ex.a]
-  _collect_tail_owners(sc, d.th_s, d.th_n, st, out); _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out)
-  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out) }
+  d = ctx.ifs[ex.a]; dt = sm.einfo[id].ty
+  _collect_tail_owners(sc, d.th_s, d.th_n, st, out, dt); _collect_tail_owners(sc, d.eb_s, d.eb_n, st, out, dt)
+  for i..d.el_n { el = ctx.elifs[d.el_s + i]; _collect_tail_owners(sc, el.b_s, el.b_n, st, out, dt) }
   return
- if k == EK_MATCH { for i..ex.c { ar = ctx.arms[ex.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out) }; return }
- if k == EK_CATCH:
-  collect_owners(sc, ex.a, st, out)
-  for i..ex.c { ca = ctx.carms[ex.b + i]; _collect_tail_owners(sc, ca.b_s, ca.b_n, st, out) }
-  return
- if k == EK_TRUST { _collect_tail_owners(sc, ex.a, ex.b, st, out); return }
+ if k == EK_MATCH { dt = sm.einfo[id].ty; for i..ex.c { ar = ctx.arms[ex.b + i]; _collect_tail_owners(sc, ar.b_s, ar.b_n, st, out, dt) }; return }
+ if k == EK_CATCH { dt = sm.einfo[id].ty; collect_owners(sc, ex.a, st, out); for i..ex.c { ca = ctx.carms[ex.b + i]; _collect_tail_owners(sc, ca.b_s, ca.b_n, st, out, dt) }; return }
+ if k == EK_TRUST { _collect_tail_owners(sc, ex.a, ex.b, st, out, sm.einfo[id].ty); return }
  if k == EK_LAMBDA && sm.einfo[id].rk == RK_CLOSURE:
   cs = sm.einfo[id].r3; cn = sm.einfo[id].r4
   for ci..cn:
@@ -238,10 +237,6 @@ scratch_owners(sc *SCtx, id uint, st *State) *OwnPair uses alloc:
  out.b.clear(); out.a.clear()
  if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, out)
  out
-
-// A slice borrows the named array, including when its elements own resources.
-binding_dest(sm *Sema,id uint,view bool) byte:
- if view && safety_util.is_local_expr(sm,id): drop_live.DEST_READ else: drop_live.DEST_MOVE
 
 expr_owners(sc *SCtx, id uint, st *State, view bool=false) OwnPair uses alloc:
  out = own_new()

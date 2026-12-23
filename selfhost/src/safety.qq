@@ -163,21 +163,27 @@ safety_block(sc *SCtx, s, n uint, st *State, dest byte, fe *uint, base_cm uint=N
  sc.splits.depth++
  had_rd=sc.has_rd; saved=if had_rd: save_rd(sc,st) else: CleanupMark{}
  om = sc.owned.len; cm = if base_cm != NO: base_cm else: sc.cleanups.len; pm = sc.cl_paths.len; vm = sc.cl_vids.len
+ arm_vt = sc.arm_view_ty; sc.arm_view_ty = NO
  last = false; tail_sk = NO
  for i..n:
   if st.diverged: break
   it = i + 1 == n
+  if it: sc.arm_view_ty = arm_vt
   if dest == drop_live.DEST_RET && it && sc.ret_snap.has: safety_defer.rsnap_clear(&sc.ret_snap)
   sid = sc.sm.ctx.ids[s + i]; osk = sc.skip_ret_vid
   if it && sc.sm.ctx.stmts[sid].kind == SK_EXPR:
-   if dest == drop_live.DEST_MOVE || dest == drop_live.DEST_RET { tail_sk = drop_live.ret_direct_vid(sc, sc.sm.ctx.stmts[sid].a, cm); sc.skip_ret_vid = tail_sk }
-   elif dest == drop_live.DEST_STMT && drop_live.ret_direct_vid(sc, sc.sm.ctx.stmts[sid].a, cm) != NO { drop_live.note_no_skip(sc, sc.sm.ctx.stmts[sid].a) }
+   sa = sc.sm.ctx.stmts[sid].a
+   if (dest == drop_live.DEST_MOVE || dest == drop_live.DEST_RET) && !view_coerce.owner_view(sc.sm, sa, if dest == drop_live.DEST_RET && sc.fid != NO: sc.sm.fns[sc.fid].ret else: arm_vt):
+    tail_sk = drop_live.ret_direct_vid(sc, sa, cm); sc.skip_ret_vid = tail_sk
+   elif dest == drop_live.DEST_STMT && drop_live.ret_direct_vid(sc, sa, cm) != NO { drop_live.note_no_skip(sc, sa) }
   last = _safety_stmt(sc, sid, st, if it: dest else: drop_live.DEST_STMT, fe)
   sc.skip_ret_vid = osk
+ sc.arm_view_ty = arm_vt
  if !st.diverged && sc.cleanups.len > cm:
   osk2 = sc.skip_ret_vid; sc.skip_ret_vid = tail_sk
   safety_defer.run_scope_cleanups(sc, cm, st, fe, s, n, dest)
   sc.skip_ret_vid = osk2
+ sc.arm_view_ty = arm_vt
  sc.cleanups.truncate(cm); sc.cl_paths.truncate(pm); sc.cl_vids.truncate(vm); sc.splits.leave_block(st)
  if sc.warn_leaks { if !st.diverged { warn_unclosed_range(sc, st, om, sc.owned.len) }; for i in om..sc.owned.len { sc.seen_owned[sc.owned[i].lid] = 0 }; sc.owned.len = om }
  if had_rd: restore_rd(sc, st, saved)
@@ -191,13 +197,7 @@ note_local(sc *SCtx, v,ty uint, fe *uint):
 
 _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx; s0 = &ctx.stmts[sid]; k = s0.kind
- if k == SK_EXPR:
-  sa = s0.a
-  r = safety_expr.safety_expr(sc, sa, st, dest)
-  if dest == drop_live.DEST_RET && !st.diverged && sc.cleanups.len > 0:
-   ek = ctx.exprs[sa].kind
-   if ek != EK_IF && ek != EK_MATCH && ek != EK_TRUST: safety_defer.set_ret_snap(sc, sa, st)
-  return r
+ if k == SK_EXPR: return view_coerce.safety_tail_expr(sc, s0.a, st, dest)
  if k == SK_ASSIGN { _safety_assign(sc, sid, st, fe); return false }
  if k == SK_IF { sa = s0.a; return safety_branch.safety_if(sc, sa, st, dest, fe) }
  if k == SK_RETURN:
@@ -210,12 +210,12 @@ _safety_stmt(sc *SCtx, sid uint, st *State, dest byte, fe *uint) bool uses alloc
   vt = si.var_ty; vid = si.var_id; note_local(sc,vid,vt,fe); sc.splits.register(vid,sc.splits.depth); esc = false; pa = false; rhs_e = false; view=false
   if sb != NO:
    sbt = sm.einfo[sb].ty; rhs_e = sbt < sm.ty_flags.len && (sm.ty_flags[sbt] & 1) != 0
-   view=array_view(sm,sbt,vt)
+   view=view_coerce.borrow_view(sm,sb,vt)
    if rhs_e: pa = is_param_alias_expr(sc, st, sb)
    if st.borrows.len > 0: safety_field.move_views(sc, st, sb, vid, vt)
-   safety_index.check_stored_value(sc, sb, vt, ctx.stmts[sid].s == "_"); esc = safety_expr.safety_expr(sc, sb, st, binding_dest(sm,sb,view))
+   safety_index.check_stored_value(sc, sb, vt, ctx.stmts[sid].s == "_"); vd = view_coerce.view_dest(sc, sb, vt); esc = safety_expr.safety_expr(sc, sb, st, vd)
    drop_field.bind_addr(sc,st,vid,sb)
-   esc = safety_projection.stored_escape(sm,st, sb, vt, esc)
+   esc = safety_projection.stored_escape(sc, sb, vt, esc, st)
   elif !sc.in_trust && !sc.fn_has_mem && vt < sm.ty_flags.len && (sm.ty_flags[vt] & 4) != 0:
    msg = f"uninitialized variable '{ctx.stmts[sid].s}' contains non-null pointer, interface, or fn pointer '{sm.fmt_ty(vt)}'"
    err_code(ctx, "E133", fi, ln, col, ctx.sp.take(&msg))
@@ -313,16 +313,16 @@ _safety_assign(sc *SCtx, sid uint, st *State, fe *uint) uses alloc mem io:
  is_set = sb == AO_SET; is_loc = tek == EK_IDENT && safety_util.is_local_expr(sm, sa)
  sct = sm.einfo[sc_].ty; sc_esc = sct < sm.ty_flags.len && (sm.ty_flags[sct] & 1) != 0
  rhs_e = is_set && is_loc && sc_esc; pa = if rhs_e: is_param_alias_expr(sc, st, sc_) else: false
- tt=sm.einfo[sa].ty; view=is_set && array_view(sm,sct,tt)
- is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_set: binding_dest(sm,sc_,view) else: drop_live.DEST_READ
+ tt=sm.einfo[sa].ty; view=is_set && view_coerce.borrow_view(sm,sc_,tt)
+ is_disc = is_set && tek == EK_IDENT && ctx.exprs[sa].s == "_"; dest = if is_disc: drop_live.DEST_DISC elif is_set: view_coerce.view_dest(sc,sc_,tt) else: drop_live.DEST_READ
  use moved=vec.new<BEdge>()
  if rhs_e && !is_disc && st.borrows.len>0: safety_field.assign_views(sc,st,sc_,sa,sm.sinfo[sid].is_new,&moved)
  if is_set && !is_disc: safety_index.check_stored_value(sc, sc_, tt)
- elif sb == AO_QQ && !is_disc: safety_borrow.check_temp_view(sc, sc_)
+ elif sb == AO_QQ && !is_disc: view_coerce.check_temp_owner_view(sc, sc_, tt)
  vesc = if vk<=EK_NONE: false elif sb==AO_QQ && reserved: safety_expr.lazy_expr(sc,sc_,st,drop_live.DEST_MOVE) else: safety_expr.safety_expr(sc,sc_,st,dest)
  sc.idx_own.len = im
  if is_disc: return
- if is_set: vesc = safety_projection.stored_escape(sm,st, sc_, tt, vesc)
+ if is_set: vesc = safety_projection.stored_escape(sc, sc_, tt, vesc, st)
  if is_set && is_loc:
   vid = sm.einfo[sa].r1
   if !sc.skip_send: check_chan_send(sc, tt, fi, ln, col)

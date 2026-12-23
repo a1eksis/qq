@@ -43,6 +43,7 @@ mod safety_field;
 mod safety_must;
 mod safety_path;
 mod safety_pointer;
+mod view_coerce;
 mod safety_stack;
 mod safety_state;
 mod safety_sum;
@@ -269,6 +270,17 @@ impl Checked {
 
     pub fn vec_buf_elem(&self, id: TyId) -> Option<(StructId, bool, TyId)> {
         vec_buf_elem_with(&self.types, id, |mi| &self.program.modules[mi].name, |mi| self.program.modules[mi].is_std)
+    }
+
+    pub fn is_str_buf_ty(&self, id: TyId) -> bool {
+        self.vec_buf_elem(id).is_some_and(|(sid, _, elem)| {
+            let si = &self.types.structs[sid.0 as usize];
+            elem == self.types.u8_ && si.name == "Buf" && self.program.modules[si.module].is_std
+        })
+    }
+
+    pub fn is_byte_cmp_ty(&self, id: TyId) -> bool {
+        (self.types.is_slice_like(id) && self.types.elem_ty(id) == Some(self.types.u8_)) || self.is_str_buf_ty(id)
     }
 
     pub fn lookup_imported_const(&self, from_mod: usize, name: &str) -> Option<u64> {

@@ -179,25 +179,26 @@ impl Checker<'_> {
         let saved_rd = (!st.raii.is_empty() || !st.deferred.is_empty() || !st.deferred_paths.is_empty()
             || stmts.iter().any(|s| matches!(arena.get_stmt(*s).0, Stmt::UseBind { .. } | Stmt::Defer(_))))
             .then(|| (st.raii.clone(), st.deferred.clone(), st.deferred_paths.clone()));
+        let arm_vt = std::mem::replace(&mut sc.arm_view_ty, NO_TY);
         let mut last = false;
         for (i, &sid) in stmts.iter().enumerate() {
             if st.diverged { break; }
             let is_t = i + 1 == stmts.len();
+            if is_t { sc.arm_view_ty = arm_vt; }
             if dest == Dest::Return && is_t { sc.ret_snap = None; }
             last = self.safety_stmt(arena, sid, sum, sc, st, if is_t { dest } else { Dest::Statement }, fe);
         }
+        sc.arm_view_ty = arm_vt;
         let d = sc.cleanups.len() - 1;
         if !st.diverged {
             let snap = if dest == Dest::Return { sc.ret_snap.clone() } else if dest.discards() { None } else {
                 // Resolve branch-local names while their declarations are still in scope.
-                if let Some(&s) = stmts.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 && self.is_escape_expr_ty(*e) {
-                    let own = self.expr_owners(arena, *e, sum, sc, st);
-                    self.save_tail_owners(arena, *e, own, sc, st);
-                }
+                self.snapshot_arm_owners(arena, stmts, arm_vt, sum, sc, st);
                 if sc.cleanups[d].is_empty() { None } else { self.scope_result(arena, stmts, sum, sc, st) }
             };
             self.run_cleanups_checking_ret(arena, d, snap.as_ref(), sum, sc, st, fe);
         }
+        sc.arm_view_ty = arm_vt;
         sc.cleanups.pop();
         if let Some((r, d, dp)) = saved_rd { (st.raii, st.deferred, st.deferred_paths) = (r, d, dp); }
         sc.scopes.truncate(depth);
@@ -209,13 +210,7 @@ impl Checker<'_> {
     fn safety_stmt(&mut self, arena: &Arena, sid: StmtId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, fe: &mut u64) -> bool {
         let (node, span) = arena.get_stmt(sid);
         match node {
-            Stmt::Expr(e) => {
-                let r = self.safety_expr(arena, *e, sum, sc, st, dest);
-                if dest == Dest::Return && !st.diverged && !matches!(arena.get_expr(*e).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }) {
-                    sc.ret_snap = self.capture_ret_snap(arena, *e, sum, sc, st);
-                }
-                return r;
-            }
+            Stmt::Expr(e) => return self.safety_tail_expr(arena, *e, sum, sc, st, dest),
             Stmt::DeclVar { name, value, .. } => {
                 let vt = self.stmt_var_ty.get(&sid).copied().unwrap_or(NO_TY);
                 if vt != NO_TY { *fe = fe.saturating_add(self.types.layout(vt).size.max(1)); }
@@ -223,8 +218,8 @@ impl Checker<'_> {
                     let pa = self.is_param_alias_expr(arena, *v, sum, sc, st);
                     self.move_views(sc, st, *v, vt, (2, sid.0), name);
                     self.check_const_value(arena, *v, Some(vt), sum, sc);
-                    if name != "_" { self.check_temporary_view(arena, *v, sum, sc); }
-                    let e = self.safety_expr(arena, *v, sum, sc, st, self.coercion_dest(*v, vt));
+                    if name != "_" { self.check_temp_owner_view(arena, *v, vt, sum, sc); }
+                    let e = self.safety_expr(arena, *v, sum, sc, st, self.view_dest(*v, vt, sum));
                     (e, pa, self.binding_owners(arena, *v, vt, sum, sc, st))
                 } else {
                     if !sc.in_trust && !sc.fn_has_mem && vt != NO_TY && self.check_nonnull_ty(vt) {
@@ -232,7 +227,7 @@ impl Checker<'_> {
                     }
                     (false, false, Default::default())
                 };
-                if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc, sc, st); }
+                if let Some(v) = value { esc = self.stored_escape(arena, *v, vt, esc, sum, sc, st); }
                 let vid = self.def_local(arena, (2, sid.0), name, *value, sum, sc, st);
                 sc.set_var_ty(vid, vt);
                 if vt != NO_TY { self.check_chan_send(vt, span, sc); }
@@ -346,17 +341,17 @@ impl Checker<'_> {
             }
         }
         let dest = if matches!(te, Expr::Ident(n) if n == "_") { Dest::Discard }
-            else if op == AssignOp::Set { self.coercion_dest(value, tt) } else { Dest::Read };
+            else if op == AssignOp::Set { self.view_dest(value, tt, sum) } else { Dest::Read };
         if matches!(op, AssignOp::Set | AssignOp::QQ) && dest != Dest::Discard {
             if op == AssignOp::Set { self.check_const_value(arena, value, Some(tt), sum, sc); }
-            self.check_temporary_view(arena, value, sum, sc);
+            self.check_temp_owner_view(arena, value, tt, sum, sc);
         }
         let mut val_esc = if reserved && op == AssignOp::QQ { self.lazy_operands(arena, &[value], 0, sum, sc, st, Dest::Move) }
             else { self.safety_expr(arena, value, sum, sc, st, dest) };
         let own = if op == AssignOp::Set { self.binding_owners(arena, value, tt, sum, sc, st) } else { Default::default() };
         sc.index_roots.truncate(mark);
 
-        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc, sc, st); }
+        if op == AssignOp::Set { val_esc = self.stored_escape(arena, value, tt, val_esc, sum, sc, st); }
         if op == AssignOp::Set && let Expr::Ident(n) = te && self.is_local_expr(target) {
             self.check_chan_send(tt, span, sc);
             let vid = match sc.lookup(n) {

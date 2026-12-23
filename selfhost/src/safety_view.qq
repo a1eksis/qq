@@ -138,7 +138,7 @@ _projection_root(ctx const *Ctx, id uint, view bool=false) uint:
   else: break
  id
 
-_temporary_owner(sc *SCtx, eid uint) uint:
+pkg temporary_owner(sc *SCtx, eid uint) uint:
  id = _projection_root(sc.sm.ctx, eid)
  if sc.sum.is_owning_expr(sc.sm, id) && drop_projection.computed_owner(sc.sm, id): return id
  NO
@@ -165,7 +165,7 @@ pkg check_temp_view(sc *SCtx, id uint) uses alloc mem io:
  sm = sc.sm; ty = sm.unwrap_opts(sm.einfo[id].ty)
  if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
  ctx = sm.ctx; start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
- if view != start && _temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)"); return }
+ if view != start && temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)"); return }
  ex = ctx.exprs[view]; base = NO
  if ex.kind == EK_IF { _view_if(sc, ex.a); return }
  if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c); return }
@@ -181,13 +181,13 @@ pkg check_temp_view(sc *SCtx, id uint) uses alloc mem io:
   if place.kind != EK_INDEX || sm.vec_buf_elem(sm.einfo[place.a].ty) == NO: return
   base = place.a
  else: return
- if _temporary_owner(sc, base) != NO:
+ if temporary_owner(sc, base) != NO:
   e = ctx.exprs[id]
   emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
 
 pkg warn_projection(sc *SCtx, eid uint) uses alloc mem io:
  if !sc.warn_leaks || eid == NO || sc.dl.pend_seen.has(eid): return
- ctx = sc.sm.ctx; id = _temporary_owner(sc, eid)
+ ctx = sc.sm.ctx; id = temporary_owner(sc, eid)
  if id != NO && !sc.dl.pend_seen.has(id) && !drop_projection.warn_branches(sc,id) && safety_util.set_has_add(&sc.seen_e131, (1 << 56) | id):
   ex = ctx.exprs[id]; safety_util.emit_warn_e131(ctx, ex.file, ex.line, ex.col, "projecting from a temporary owner may leak, bind it for automatic cleanup")
 

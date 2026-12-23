@@ -115,24 +115,32 @@ check_vec_lit(fc *chk.FnCtx, id uint, ex Expr, ein uint) uint uses alloc mem io:
  sm.sync_tables()
  cexpr.check_expr(fc, id, ein)
 
+_is_owned_buf(sm *Sema, ty uint) bool:
+ ty!=NO && sm.tys[ty].kind==K_STRUCT && sm.vec_buf_elem(ty)==T_U8 && sm.structs[sm.tys[ty].a].name=="Buf"
+
 // Only a direct function's first argument can move before the call without
 // reordering evaluation of a receiver, function value or previous operand.
 _source(sm *Sema,id,sid uint) uint uses alloc:
  ctx=sm.ctx; it=ctx.exprs[id]
  if it.kind!=EK_CALL || sm.einfo[it.a].rk!=RK_FN || ctx.explicit_args(&it)==0: return NO
- view=ctx.exprs[ctx.cargs[it.d].val]
- if view.kind!=EK_CALL || view.ival!=0: return NO
- field=ctx.exprs[view.a]; ci=sm.einfo[view.a]
- if ci.rk!=RK_METHOD || ci.r2!=0 || field.s!="as_str": return NO
- base=ctx.exprs[field.a]; ty=sm.einfo[field.a].ty
- if base.kind!=EK_CALL && !(base.kind==EK_TRY && ctx.exprs[base.a].kind==EK_CALL): return NO
- if ty==NO || sm.tys[ty].kind!=K_STRUCT: return NO
- if sm.vec_buf_elem(ty)!=T_U8 || sm.structs[sm.tys[ty].a].name!="Buf": return NO
- name=pool.join_u(&ctx.sp,"__source$",sid)
- init,read=_bind(ctx,name,field.a,base.file,base.line,base.col)
- ctx.save_expr(view.a)
- ctx.exprs[view.a].a=read
- init
+ first=ctx.cargs[it.d].val; view=ctx.exprs[first]
+ if view.kind==EK_CALL && view.ival==0:
+  field=ctx.exprs[view.a]; ci=sm.einfo[view.a]
+  if ci.rk==RK_METHOD && ci.r2==0 && field.s=="as_str":
+   base=ctx.exprs[field.a]; ty=sm.einfo[field.a].ty
+   if (base.kind==EK_CALL || (base.kind==EK_TRY && ctx.exprs[base.a].kind==EK_CALL)) && _is_owned_buf(sm,ty):
+    name=pool.join_u(&ctx.sp,"__source$",sid)
+    init,read=_bind(ctx,name,field.a,base.file,base.line,base.col)
+    ctx.save_expr(view.a)
+    ctx.exprs[view.a].a=read
+    return init
+ prod=if view.kind==EK_TRY: ctx.exprs[view.a] else: view
+ if (prod.kind==EK_CALL || prod.kind==EK_FSTR) && _is_owned_buf(sm,sm.einfo[first].ty):
+  name=pool.join_u(&ctx.sp,"__source$",sid)
+  init,read=_bind(ctx,name,first,view.file,view.line,view.col)
+  ctx.cargs[it.d].val=read
+  return init
+ NO
 
 _desugar(fc *chk.FnCtx, sid uint, via_iter bool) uses alloc mem io:
  sm = fc.sm; ctx = sm.ctx; st = ctx.stmts[sid]

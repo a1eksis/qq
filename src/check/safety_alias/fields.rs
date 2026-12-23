@@ -57,7 +57,8 @@ impl Checker<'_> {
     }
 
     pub(super) fn array_dest(&self, id: ExprId, dst: TyId) -> TyId {
-        if self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { dst } else { NO_TY }
+        let ty = self.expr_ty[id.0 as usize];
+        if self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || (ty != NO_TY && self.vec_buf_elem(ty).is_some()) { dst } else { NO_TY }
     }
 
     pub(super) fn element_mutable(&self, id: ExprId, dest: TyId) -> bool {
@@ -78,7 +79,7 @@ impl Checker<'_> {
     // A named array can move or lend a slice. Its stored borrows keep their own keys.
     pub(super) fn push_typed_borrows(&self, (arena, sum, st): Inputs<'_>, sc: &SCtx,
         (id, dest): (ExprId, TyId), mutable: bool, out: &mut Vec<PlaceBorrow>) {
-        let view = self.array_view(id, dest);
+        let view = self.borrow_view(id, dest);
         let transfer = dest != NO_TY && !view && self.is_local_expr(id) && sum.is_move_expr(&self.types, &self.expr_ty, id);
         let start = out.len();
         self.push_arg_borrows(arena, id, mutable || transfer, sum, sc, st, out);
@@ -176,7 +177,7 @@ impl Checker<'_> {
             }
             Expr::Cast { inner, .. } => {
                 let dst = self.expr_ty[arg.0 as usize];
-                if self.array_view(*inner, dst) { self.push_typed_borrows((arena, sum, st), sc, (*inner, dst), eff_mut, out); }
+                if self.borrow_view(*inner, dst) { self.push_typed_borrows((arena, sum, st), sc, (*inner, dst), eff_mut, out); }
                 else if self.is_escape_expr_ty(arg) { self.push_arg_borrows(arena, *inner, eff_mut, sum, sc, st, out); }
                 return;
             }

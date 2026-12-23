@@ -46,7 +46,7 @@ impl Checker<'_> {
                 rb, ra: ret_a, sm: st_m, sm_a: st_ma, sg: st_g, cl: cl_a, clp: cl_p, mp: mp_a, am: am_a, bm: backing,
                 is_ar, has_ar, fg: fg_map, env, direct, pts: FxMap::default(), glob_locals: FxSet::default(), field_ptrs: FxSet::default(), interior_ptrs: FxSet::default(), non_interior_ptrs: FxSet::default(),
                 cap_env, cap_dir, cap_glob: vec![false; cn], cap_write_b: vec![0; cn], cap_write_a: vec![0; cn],
-                record: None, addr_caps: 0, in_lambda: true, all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
+                record: None, ret_ty: self.fns[fid.0 as usize].ret, addr_caps: 0, in_lambda: true, all_params: if cn >= 63 { u64::MAX } else { (1u64 << cn) - 1 },
                 mut_slots: u64::MAX, record_vec: 0, has_alloc: false, in_trust: false, in_arena_trust: false,
                 ret: 0, ret_a: 0, store: [0; 64], store_a: [0; 64], glob: 0, close: 0, close_p: 0, ret_close: 0, mut_p: 0, ar_m: 0, backing_m: 0,
             };

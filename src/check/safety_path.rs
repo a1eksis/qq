@@ -25,18 +25,8 @@ impl Checker<'_> {
         }
     }
 
-    // A slice borrows a named array, leaving its cleanup with the original binding.
-    pub(super) fn coercion_dest(&self, id: ExprId, ty: TyId) -> Dest {
-        if self.array_view(id, ty) && self.is_local_expr(id) { Dest::Read } else { Dest::Move }
-    }
-
-    pub(super) fn array_param_type(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> TyId {
-        if !self.is_ty(id, |t| matches!(t, Ty::Array { .. })) { return NO_TY; }
-        self.call_param_type(callee, res, pi).unwrap_or(NO_TY)
-    }
-
     pub(super) fn named_array_arg(&self, id: ExprId, callee: ExprId, res: Option<&ExprRes>, pi: usize) -> bool {
-        self.coercion_dest(id, self.array_param_type(id, callee, res, pi)) == Dest::Read
+        self.is_borrowed_view(id, self.view_param_type(id, callee, res, pi))
     }
 
     // Named field order can differ from the declaration.
@@ -53,13 +43,6 @@ impl Checker<'_> {
         let ty = self.expr_ty[id.0 as usize];
         if ty == NO_TY { NO_TY } else { self.types.elem_ty(ty).unwrap_or(NO_TY) }
     }
-
-    // Plain array literals sometimes already have slice type but still need the storage escape check.
-    pub(super) fn array_field_type(&self, arena: &Arena, id: ExprId, i: usize, f: &LitField) -> TyId {
-        if !self.is_ty(f.value, |t| matches!(t, Ty::Array { .. })) && !matches!(arena.get_expr(f.value).0, Expr::ArrayLit(_)) { return NO_TY; }
-        self.struct_field_type(id, i, f)
-    }
-
     // Recover the declaration only on a diagnostic. Reassignment may change
     // the borrow, but never the statement which introduced the local.
     pub(super) fn view_site(&self, arena: &Arena, sc: &SCtx, v: VarId) -> Option<Span> {

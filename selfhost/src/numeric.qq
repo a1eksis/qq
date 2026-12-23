@@ -280,41 +280,17 @@ _float_pair(fc *FnCtx,a,b uint,e Expr) uses alloc mem io:
  if fc.report && a!=T_ERR && b!=T_ERR && fc.sm.is_float(a)!=fc.sm.is_float(b):
   err_code(fc.sm.ctx,"E116",e.file,e.line,e.col,"both operands must be floating point")
 
-_buf(sm *Sema,t uint) bool:
- sm.tys[t].kind==K_STRUCT && !sm.structs[sm.tys[t].a].is_mono && sm.vec_buf_elem(t)==T_U8
-
-// A repair must not introduce a borrow across an effectful operand.
-_view_end(sm *Sema,id,t uint) ?uint:
- e=sm.ctx.exprs[id]
- if !_buf(sm,t):
-  if sm.is_str_like(t) && (e.kind in EK_STR,EK_IDENT): return 0
-  return none
- if e.kind!=EK_IDENT || sm.einfo[id].rk!=RK_LOCAL: return none
- p=suggest.name_start(sm.ctx,e) else return none
- p+e.s.len
-
-_fix_views(sm *Sema,a,b uint,e Expr,msg str) bool uses alloc mem io:
- l=_view_end(sm,e.b,a) else return false
- r=_view_end(sm,e.c,b) else return false
- for i,p in [l,r]:
-  if p==0: continue
-  x=sm.ctx.exprs[if i==0: e.b else: e.c]
-  err_fix_at(sm.ctx,"E116",x.file,x.line,x.col,msg,FX_ADD_VIEW,p,".as_str()")
- true
-
 // Only binary equality and membership lower byte views to content comparisons.
 _cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) uses alloc mem io:
  if !fc.report || a==T_ERR || b==T_ERR: return
  sm=fc.sm
  // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
  if sm.is_int(a) && sm.is_int(b): return
- av=sm.is_slice_like(a); bv=sm.is_slice_like(b)
+ both_ptr = sm.is_ptr(a) && sm.is_ptr(b)
+ ab = !both_ptr && view_coerce.is_str_buf_ty(sm,a); bb = !both_ptr && view_coerce.is_str_buf_ty(sm,b)
+ av=sm.is_slice_like(a) || ab; bv=sm.is_slice_like(b) || bb
  msg =
-  if _buf(sm,a) || _buf(sm,b):
-   m="cannot compare 'str.Buf' directly, use '.as_str()'"
-   if direct && equality && _fix_views(sm,a,b,e,m): return
-   m
-  elif !av && !bv:
+  if !av && !bv:
    if sm.is_float(a) || sm.is_float(b): return _float_pair(fc,a,b,e)
    if !bk_util.is_scalar(sm,a) || !bk_util.is_scalar(sm,b):
     if direct && equality && a==b && agg_eq.supports(sm,a): return
@@ -322,9 +298,9 @@ _cmp_pair(fc *FnCtx,a,b uint,e Expr,equality bool,direct bool=false) uses alloc 
    elif a==T_VOID || b==T_VOID || !(sm.can_widen(a,b) || sm.can_widen(b,a)):
     "comparison requires compatible scalar values"
    else: return
-  elif (av && !sm.is_str_like(a)) || (bv && !sm.is_str_like(b)):
+  elif (!ab && av && !sm.is_str_like(a)) || (!bb && bv && !sm.is_str_like(b)):
    "cannot compare non-byte slices, compare lengths and elements explicitly"
-  elif !av || !bv: "byte comparison requires 'str', 'bytes' or '[]byte' on both sides"
+  elif !av || !bv: "byte comparison requires 'str', 'bytes', '[]byte' or 'str.Buf' on both sides"
   elif !equality: "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons"
   else: return
  err_code(sm.ctx,"E116",e.file,e.line,e.col,msg)

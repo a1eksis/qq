@@ -321,7 +321,7 @@ _collect_ret_vids(sc *SCtx, id uint, out *Vec<uint>, d uint, parent uint=NO) use
   v=sm.einfo[id].r1
   if !drop_live.transferred(&sc.dl,v,id,parent): push_u_uniq(out,v)
   return
- if k == EK_CAST { _collect_ret_vids(sc, ex.b, out, d + 1, parent); return }
+ if k == EK_CAST { if !view_coerce.owner_view(sm, ex.b, sm.einfo[id].ty) { _collect_ret_vids(sc, ex.b, out, d + 1, parent) }; return }
  if k in EK_TRY,EK_ADDROF,EK_FIELD,EK_INDEX,EK_SLICE { _collect_ret_vids(sc,ex.a,out,d+1,if k==EK_FIELD: id else: NO); return }
  if k == EK_STRUCT { for i..ex.c { _collect_ret_vids(sc, ctx.lfields[ex.b + i].val, out, d + 1, id) }; return }
  if k == EK_ARRAY { for i..ex.b { _collect_ret_vids(sc, ctx.ids[ex.a + i], out, d + 1, id) }; return }
@@ -335,17 +335,16 @@ _collect_ret_vids(sc *SCtx, id uint, out *Vec<uint>, d uint, parent uint=NO) use
  if k == EK_TRUST: _tail_ret_vids(sc, ex.a, ex.b, out, d + 1)
 
 capture_ret_snap(sc *SCtx, id uint, st *State) RetSnap uses alloc:
- if id == NO || !is_escape_expr_ty(sc.sm, id): return rsnap_new()
- ow = safety_borrow.expr_owners(sc, id, st); vs = vec.new<uint>()
- _collect_ret_vids(sc, id, &vs, 0)
+ vt = if sc.arm_view_ty != NO: sc.arm_view_ty elif sc.fid != NO: sc.sm.fns[sc.fid].ret else: NO
+ ov = view_coerce.owner_view(sc.sm, id, vt)
+ if id == NO || (!is_escape_expr_ty(sc.sm, id) && !ov): return rsnap_new()
+ ow = safety_borrow.expr_owners(sc, id, st, view_coerce.borrow_view(sc.sm, id, vt)); vs = vec.new<uint>()
+ if !ov: _collect_ret_vids(sc, id, &vs, 0)
  if ow.b.len == 0 && ow.a.len == 0 && vs.len == 0: return rsnap_new()
- ex = sc.sm.ctx.exprs[id]
- field=if ow.b.len==1 && ow.a.len==0: safety_field.borrow(sc,st,id,ow.b[0]) else: 0
+ ex = sc.sm.ctx.exprs[id]; field = if ow.b.len == 1 && ow.a.len == 0: safety_field.borrow(sc, st, id, ow.b[0]) else: 0
  RetSnap{has=true fi=ex.file ln=ex.line col=ex.col eid=id field=field own=ow vids=vs}
 
-set_ret_snap(sc *SCtx, id uint, st *State) uses alloc:
- tmp = capture_ret_snap(sc, id, st)
- rsnap_move_into(&sc.ret_snap, &tmp)
+set_ret_snap(sc *SCtx, id uint, st *State) uses alloc { tmp = capture_ret_snap(sc, id, st); rsnap_move_into(&sc.ret_snap, &tmp) }
 
 run_cleanups_checking_ret(sc *SCtx, from uint, snap *RetSnap, st *State, fe *uint) uses alloc mem io:
  if from >= sc.cleanups.len: return
@@ -398,7 +397,7 @@ run_scope_cleanups(sc *SCtx, from uint, st *State, fe *uint, s,n uint, dest byte
    snap=rsnap_new()
    if last.kind==SK_EXPR: snap=capture_ret_snap(sc,last.a,st)
    else:
-    snap.own=safety_borrow.tail_owners(sc,s,n,st)
+    snap.own=safety_borrow.tail_owners(sc,s,n,st,sc.arm_view_ty)
     snap.has=snap.own.b.len!=0 || snap.own.a.len!=0
     snap.fi=last.file; snap.ln=last.line; snap.col=last.col; snap.eid=sid | (1<<27)
    run_cleanups_checking_ret(sc,from,&snap,st,fe)
@@ -481,7 +480,7 @@ state_merge_pool(sc *SCtx, acc *State, has_acc *bool, b State) uses alloc:
  state_put(sc, b)
 
 reset_sctx(sc *SCtx, nloc, self_vid, fid uint, esc_ret, fn_has_mem, skip_send, warn_leaks bool) uses alloc:
- sc.nloc = nloc; sc.self_vid = self_vid; sc.fid = fid; sc.cur_glob = NO; sc.defer_base = 0; sc.skip_ret_vid = NO
+ sc.nloc = nloc; sc.self_vid = self_vid; sc.fid = fid; sc.cur_glob = NO; sc.defer_base = 0; sc.skip_ret_vid = NO; sc.arm_view_ty = NO
  sc.with_has.clear(); sc.with_roots.clear(); sc.with_aliases.clear(); sc.lid_name.clear()
  sc.is_param.reset_zeros(nloc)
  sc.seen_owned.reset_zeros(if warn_leaks: nloc else: 0)

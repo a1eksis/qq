@@ -1,0 +1,121 @@
+import std/str
+import std/vec
+
+struct ViewPair:
+ text str
+ bytes const []byte
+ nums const []uint
+
+struct Holder:
+ buf str.Buf
+ vec vec.Vec<uint>
+Holder.close() uses alloc { buf.close(); vec.close() }
+
+_str_len(s str) uint: s.len
+_bytes_sum(bs const []byte) uint:
+ acc = 0
+ for b in bs: acc += b as uint
+ acc
+_opt_len(o ?str) uint: if s = o: s.len else: 0
+_opt_slice_len(o ?const []uint) uint: if xs = o: xs.len else: 0
+_sum_slice<T>(xs const []T) uint: xs.len
+_sum_u64(xs const []uint) uint:
+ acc = 0
+ for x in xs: acc += x
+ acc
+_buf_from_const_ptr(b const *str.Buf) str: b
+_buf_from_mut_ptr(b *str.Buf) str: b
+_vec_from_const_ptr(v const *vec.Vec<uint>) const []uint: v
+_holder_str(h const *Holder) str: h.buf
+_holder_nums(h const *Holder) const []uint: h.vec
+_make_buf(tag str) str.Buf uses alloc: str.buf_from(tag)
+_make_vec(n uint) vec.Vec<uint> uses alloc:
+ v = vec.new<uint>()
+ for i..n: v.push(i + 1)
+ v
+
+test "view coercion: Buf and Vec at typed sites":
+ b = str.buf_from("hello")
+ v = _make_vec(4)
+
+ s str = b
+ bs const []byte = b
+ xs const []uint = v
+ os ?str = b
+ ov ?const []uint = v
+ assert(s == "hello")
+ assert(bs.len == 5 && bs[0] == 'h' && bs[4] == 'o')
+ assert(xs.len == 4 && xs[0] == 1 && xs[3] == 4)
+ assert(_opt_len(os) == 5 && _opt_slice_len(ov) == 4)
+
+ // Reassignment to typed view variables
+ b2 = str.buf_from("world")
+ s = b2
+ assert(s == "world")
+ v2 = _make_vec(2)
+ xs = v2
+ assert(xs.len == 2 && _sum_u64(xs) == 3)
+
+ // Calls with value, *T, const *T, generic inference, and temporaries
+ assert(_str_len(b) == 5)
+ assert(_str_len(&b) == 5)
+ assert(_bytes_sum(b) == 532)
+ assert(_opt_len(b) == 5)
+ assert(_opt_slice_len(v) == 4)
+ assert(_sum_slice(v) == 4)
+ assert(_sum_slice(&v) == 4)
+ assert(_sum_u64(v) == 10)
+ assert(_str_len(_make_buf("ephemeral")) == 9)
+ assert(_sum_u64(_make_vec(5)) == 15)
+ assert(_sum_slice(_make_vec(3)) == 3)
+
+ // Pointer returns and field projection returns
+ assert(_buf_from_const_ptr(&b) == "hello")
+ assert(_buf_from_mut_ptr(&b) == "hello")
+ assert(_vec_from_const_ptr(&v).len == 4)
+ h = Holder{_make_buf("inside") _make_vec(3)}
+ assert(_holder_str(&h) == "inside")
+ assert(_sum_u64(_holder_nums(&h)) == 6)
+
+ // Struct literals, array literals, if/match arms, and safe casts
+ vp = ViewPair{b b v}
+ assert(vp.text == "hello" && vp.bytes.len == 5 && _sum_u64(vp.nums) == 10)
+ arr str[2] = [b, b2]
+ assert(arr[0] == "hello" && arr[1] == "world")
+ p str = if true: b else: "alt"
+ q str = match 2 { 1: "one", 2: b2, _: "other" }
+ assert(p == "hello" && q == "world")
+ r const []uint = if false: v2 else: v
+ assert(_sum_u64(r) == 10)
+ cs = b as str
+ cb = b as const []byte
+ cv = v as const []uint
+ assert(cs == "hello" && cb.len == 5 && cv.len == 4)
+
+test "view coercion: Buf == str, Buf != str, Buf == Buf, in list, and for-iter":
+ a = str.buf_from("alpha")
+ b = str.buf_from("alpha")
+ c = str.buf_from("beta")
+ assert(a == "alpha" && "alpha" == a)
+ assert(!(a == "beta") && !("beta" == a))
+ assert(a != "beta" && "beta" != a)
+ assert(!(a != "alpha") && !("alpha" != a))
+ assert(a == b && !(a != b))
+ assert(a != c && !(a == c))
+ assert(&a == "alpha" && "alpha" == &a && &a == &a && &a != &b)
+
+ // Temporaries on LHS, RHS, both sides, and in-list short-circuiting
+ assert(_make_buf("tmp") == "tmp" && "tmp" == _make_buf("tmp"))
+ assert(_make_buf("tmp") != "other" && "other" != _make_buf("tmp"))
+ assert(_make_buf("same") == _make_buf("same") && _make_buf("x") != _make_buf("y"))
+ assert((a in "x", "alpha", "y") && !(a in "x", "y"))
+ assert(("alpha" in "x", a, "y") && !("z" in c, a))
+ assert((_make_buf("hit") in "miss", "hit", _make_buf("never")))
+ assert((_make_buf("hit") in _make_buf("hit"), _make_buf("skipped")))
+ assert(!(_make_buf("miss") in _make_buf("a"), _make_buf("b")))
+
+ // Temporary Buf coerced directly to str in iterator source
+ total = 0
+ for line in str.lines(_make_buf("aa\nbbb\nc")):
+  total += line.len
+ assert(total == 6)

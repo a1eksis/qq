@@ -19,7 +19,7 @@ _buf_result(sm *Sema, fid, ty uint, receiver uint=NO) bool:
 
 // A numeric handle can still own storage. Only accept a read-only formatter
 // on a copyable numeric record in its defining standard module.
-_fresh_buf_method(sc *SCtx,id uint) bool:
+pkg fresh_buf_method(sc *SCtx,id uint) bool:
  sm=sc.sm; call=sm.ctx.exprs[id]
  if call.kind!=EK_CALL || call.ival!=0: return false
  ci=sm.einfo[call.a]
@@ -116,7 +116,7 @@ _fresh_tail(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
  if n==0: return false
  if safety_util.block_exits(sc.sm,s,n-1): return true
  ctx=sc.sm.ctx; st=ctx.stmts[ctx.ids[s+n-1]]
- if st.kind==SK_EXPR || st.kind==SK_RETURN: return st.a!=NO && _fresh_base(sc,st.a,storage,length)
+ if st.kind==SK_EXPR || st.kind==SK_RETURN: return st.a!=NO && fresh_base(sc,st.a,storage,length)
  if st.kind in SK_FAIL,SK_BREAK,SK_CONT: return true
  if st.kind==SK_IF: return _fresh_if(sc,st.a,storage,length)
  if st.kind==SK_MATCH: return _fresh_match(sc,st.b,st.c,storage,length)
@@ -159,7 +159,7 @@ _fresh_std_owner(sm *Sema, fi uint) bool:
  if f.name=="pop": f.par_n==0 && sm.is_opt(f.ret) && sm.unwrap_opt(f.ret)==t
  else: f.par_n==1 && f.ret==t
 
-_fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc mem:
+pkg fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses alloc mem:
  sm = sc.sm; id = base
  while true:
   kind = sm.ctx.exprs[id].kind; ea = sm.ctx.exprs[id].a; eb = sm.ctx.exprs[id].b; ec = sm.ctx.exprs[id].c
@@ -256,7 +256,7 @@ _fresh_close_value(sc *SCtx,place uint) bool uses alloc mem:
  sm=sc.sm
  if !sc.sum.is_owning_expr(sm,place): return false
  src=_peel_src(sm,place)
- !_is_branch_expr(sm.ctx.exprs[src].kind) && _fresh_base(sc,place,safety_field.scalar_storage(sm,sm.einfo[place].ty))
+ !_is_branch_expr(sm.ctx.exprs[src].kind) && fresh_base(sc,place,safety_field.scalar_storage(sm,sm.einfo[place].ty))
 
 // Record input moves and early returns before explicitly closing a fresh value.
 pkg close_explicit(sc *SCtx,cid,target uint,st *State) uses alloc mem io:
@@ -321,7 +321,7 @@ plan_deref(sc *SCtx, id uint, sid uint=NO) uses alloc mem:
  if !sc.sum.is_owning_expr(sm,recv) || ((sc.sum.ret_b[fid]|sc.sum.ret_a[fid])&1)==0: return
  if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0) || !_stores_static(sc,fid,ptr): return
  if !(sm.ctx.exprs[recv].kind in EK_STRUCT,EK_CALL) || sm.einfo[recv].fallible: return
- if !_fresh_base(sc,recv,false) && !_par_owner(sm,recv,g): return
+ if !fresh_base(sc,recv,false) && !_par_owner(sm,recv,g): return
  site=if sid==NO: id else: sid
  note_temp(sc,recv,sc.in_trust,false,scope=site+1,store=sid!=NO)
 
@@ -332,7 +332,7 @@ plan_part(sc *SCtx, pe uint) uses alloc mem:
  if !sc.sum.is_owning_expr(sm, base): return
  if sm.ctx.exprs[base].kind == EK_FSTR && sm.einfo[base].r3 != 0: return
  storage = safety_field.scalar_storage(sm, sm.einfo[base].ty)
- if _fresh_base(sc, base, storage):
+ if fresh_base(sc, base, storage):
   note_temp(sc, base, sc.in_trust, false, true)
 
 _projection_tail(sc *SCtx, s,n uint, warn bool) uses alloc mem io:
@@ -367,7 +367,7 @@ _projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
  elif ex.kind==EK_MATCH: _projection_match(sc,ex.b,ex.c,warn)
  elif warn: safety_view.warn_projection(sc,id)
  elif ex.kind==EK_IDENT && sm.einfo[id].rk==RK_LOCAL: note_no_skip(sc,id)
- elif _fresh_base(sc,id,false,true): note_temp(sc,id,sc.in_trust,true)
+ elif fresh_base(sc,id,false,true): note_temp(sc,id,sc.in_trust,true)
  else: safety_view.warn_projection(sc,id)
 
 plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
@@ -379,7 +379,7 @@ plan_projection(sc *SCtx, id, base uint, dest byte) bool uses alloc mem io:
   index = sm.ctx.exprs[id].kind == EK_INDEX
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[base].ty) != NO
   copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && _fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return true }
+  if copy && fresh_base(sc, base, storage) { note_temp(sc, base, sc.in_trust, false, index); return true }
  if sc.warn_leaks && !sc.dl.pend_seen.has(base): safety_view.warn_projection(sc, base)
  false
 
@@ -416,7 +416,7 @@ plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
    base=sm.ctx.exprs[base].a
    if !sc.sum.is_owning_expr(sm,base): return NO
  storage=safety_field.scalar_storage(sm,sm.einfo[base].ty)
- if !computed_owner(sm,base) && !_fresh_base(sc,base,storage): return NO
+ if !computed_owner(sm,base) && !fresh_base(sc,base,storage): return NO
  note_temp(sc,base,sc.in_trust,false)
  base
 
@@ -428,7 +428,7 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
   if sm.einfo[place].rk!=RK_FIELD || !_plain(sm,ty): return
   base=sm.ctx.exprs[place].a
  elif !(k in EK_STRUCT,EK_CALL,EK_TRY,EK_FSTR) || ty==NO || sm.tys[ty].kind!=K_STRUCT: return
- if !sc.sum.is_owning_expr(sm,base) || !_fresh_base(sc,base,safety_field.scalar_storage(sm,sm.einfo[base].ty)): return
+ if !sc.sum.is_owning_expr(sm,base) || !fresh_base(sc,base,safety_field.scalar_storage(sm,sm.einfo[base].ty)): return
  f=sm.fns[fid]
  if f.calls_extern || f.par_n>=64 || pi>=f.par_n || !fstr.independent_result(sm,f.ret,f.fallible): return
  pt=sm.fparams[f.par_s+pi].ty
@@ -450,14 +450,15 @@ plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
  recv = ctx.exprs[a.a].a
  if !sc.sum.is_owning_expr(sm, recv) || sm.fns[method.r1].fallible: return
  storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
- if !_fresh_base(sc, recv, storage) && !_fresh_buf_method(sc,recv): return
+ if !fresh_base(sc, recv, storage) && !fresh_buf_method(sc,recv): return
  if sc.sum.closes_slot(method.r1, 0) || sc.sum.stores_to_global(method.r1, 0): return
  outer=ctx.exprs[call]
  if outer.kind==EK_BINARY:
   peer = if ai == 0: outer.c else: outer.b
-  if !(outer.a in BO_EQ,BO_NE) || !sm.is_str_like(sm.unwrap_opt(sm.einfo[peer].ty)): return
+  if !(outer.a in BO_EQ,BO_NE) || !view_coerce.is_byte_cmp_ty(sm,sm.unwrap_opt(sm.einfo[peer].ty)): return
   note_temp(sc,recv,sc.in_trust,false,scope=call+1)
   return
+ if outer.kind==EK_IN { note_temp(sc,recv,sc.in_trust,false); return }
  if ctx.exprs[call].kind == EK_FSTR:
   // The standard push copies the part before its receiver is released.
   fmt = sm.einfo[call]
@@ -476,7 +477,7 @@ pkg saved_left(sm const *Sema, p drop_plan.PendDrop) uint:
  e=sm.ctx.exprs[(p.scope as uint)-1]
  if e.kind!=EK_BINARY: return NO
  rhs=sm.ctx.exprs[e.c]
- if rhs.kind==EK_CALL && sm.ctx.exprs[rhs.a].a==p.eid: return e.b
+ if e.c==p.eid || (rhs.kind==EK_CALL && sm.ctx.exprs[rhs.a].a==p.eid): return e.b
  NO
 
 // plan_receiver excludes escaping results and stores through arguments.

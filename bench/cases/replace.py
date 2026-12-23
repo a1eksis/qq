@@ -260,10 +260,11 @@ Label.close(): text=""
 Label.put(key,value str) uint { text=key; value.len }
 f(key str) uint uses alloc: Label{""}.put(key,f"v={1}")
 """, 'err:E123', must_contain=('bind the temporary receiver',)),
-    _check('receiver_format_owner', """struct Label: n uint
+    _run('receiver_format_owner', """struct Label: n uint
 Label.size(s str) uint: s.len
 f(x *Label) uint uses alloc { b=f"value {1}"; x.size(b) }
-""", 'err:E116', must_not_contain_re=r'bind the buffer'),
+main() uses alloc { l=Label{0}; assert(f(&l)==7) }
+"""),
     _run('receiver_format_fallible', _RECV + """Leaf.size(s str,d uint,ok bool) uint!bad { ok else bad; 4294967296+n+s.len+d }
 Leaf.keep(s str)!bad: s=="v1" else bad
 width(s str) uint!bad { s=="v1" else bad; s.len }

@@ -243,7 +243,11 @@ impl Checker<'_> {
                 }
                 if kind == BindingKind::Receiver { continue; }
                 if ctx.report && prev != self.types.error && ft != self.types.error && !self.types.can_widen(ft, prev) {
-                    self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
+                    if !kind.immutable() && elems.len() == names.len() && self.is_owner_view(ft, prev) {
+                        self.diags.error("E116", span, format!("cannot unpack an owner into view '{nm}' (bind the owner first)"));
+                    } else {
+                        self.diags.error("E116", span, format!("type mismatch unpacking '{nm}': expected '{}', got '{}'", self.types.display(prev), self.types.display(ft)));
+                    }
                 } else if ctx.report && !kind.immutable() && elems.len() == names.len()
                     && matches!(self.types.get(ft), Ty::Array { .. }) && self.types.is_slice_like(self.types.unwrap_opts(prev))
                 {

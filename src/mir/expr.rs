@@ -71,8 +71,10 @@ impl Lowerer<'_> {
         if self.cleanups.len() > base {
             match e {
                 Expr::Call { .. } => self.finish_call(id, base),
-                Expr::Binary { op: BinOp::Eq | BinOp::Ne, lhs, .. }
-                    if c.types.is_slice_like(c.types.unwrap_opts(c.ty_of(*lhs))) => self.run_cleanups_from(base, true),
+                Expr::Binary { op: BinOp::Eq | BinOp::Ne, lhs, rhs }
+                    if c.types.is_slice_like(c.types.unwrap_opts(c.ty_of(*lhs)))
+                        || c.is_str_buf_ty(c.ty_of(*lhs)) || c.is_str_buf_ty(c.ty_of(*rhs)) => self.run_cleanups_from(base, true),
+                Expr::InList { val, .. } if c.is_byte_cmp_ty(c.ty_of(*val)) => self.run_cleanups_from(base, true),
                 Expr::Field { .. } => val = self.finish_projection(base, val, ty, true),
                 Expr::Index { .. } | Expr::Deref(_) => val = self.finish_projection(base, val, ty, false),
                 Expr::StructLit { .. } | Expr::ArrayLit(_) => self.cleanups.truncate(base),
@@ -358,8 +360,10 @@ impl Lowerer<'_> {
         let (hit_bb, done_bb) = (self.new_block(), self.new_block());
         let mut branched = false;
         for &it in items {
+            let item_base = self.cleanups.len();
             let Some(iv) = self.lower_expr_ok(it) else { break };
             let eq = self.emit_cmp(BinOp::Eq, vv, vt, iv, self.c.ty_of(it));
+            if self.cleanups.len() > item_base { self.run_cleanups_from(item_base, true); }
             let next_bb = self.new_block();
             self.branch(eq, hit_bb, next_bb);
             branched = true;

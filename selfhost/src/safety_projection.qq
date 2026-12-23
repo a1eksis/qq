@@ -5,13 +5,12 @@ named_array(sm *Sema,id uint) bool:
  e.rk==RK_LOCAL && e.ty!=NO && sm.tys[e.ty].kind==K_ARRAY
 
 named_array_arg(sm *Sema,call,ai,arg uint) bool:
- if !named_array(sm,arg): return false
- pt=safety_alias.param_type(sm,sm.ctx.exprs[call].a,safety_util.arg_to_param(sm,call,ai))
- safety.array_view(sm,sm.einfo[arg].ty,pt)
+ pt=view_coerce.view_param_type(sm,arg,sm.ctx.exprs[call].a,safety_util.arg_to_param(sm,call,ai))
+ view_coerce.is_borrowed_view(sm,arg,pt)
 
 stored_owners(sc *SCtx,st *State,out *OwnPair,id,dst uint) uses alloc:
  safety_borrow.collect_owners(sc,id,st,out)
- if safety.array_view(sc.sm,sc.sm.einfo[id].ty,dst): safety_borrow.collect_place_owners(sc,id,st,&out.b)
+ if view_coerce.borrow_view(sc.sm,id,dst): safety_borrow.collect_place_owners(sc,id,st,&out.b)
 
 // A literal records the destination field of each initializer in source order.
 literal_type(sm *Sema,id,i uint) uint:
@@ -74,12 +73,11 @@ _element_mutable(sm *Sema,id,ty uint) bool uses alloc:
    if sm.is_const_slice(arg) && sm.tys[arg].a==elem: return safety_arena.has_ext_mut_ptr0(sm,elem)
  true
 
-// A named array supplied to a field follows the same rule as a call argument.
+// A named array or owner view supplied to a field follows the same rule as a call argument.
 push_elem(sc *SCtx,grp,e uint,outer bool,st *State,to_mut bool,dst uint=NO) uses alloc:
  sm=sc.sm; src=sm.einfo[e].ty
- named=dst!=NO && named_array(sm,e)
- view=safety.array_view(sm,src,dst)
- transfer=named && !view && sc.sum.is_move_expr(sm,e)
+ view=dst!=NO && view_coerce.borrow_view(sm,e,dst)
+ transfer=dst!=NO && !view && safety_util.is_local_expr(sm,e) && sc.sum.is_move_expr(sm,e)
  mutable=outer || transfer || _element_mutable(sm,e,if dst!=NO: dst else: src)
  safety_alias.push_arg_borrows(sc,grp,e,mutable,st,to_mut,transfer)
  if view: safety_alias.push_keys(sc,grp,e,mutable,st,to_mut)
@@ -343,12 +341,13 @@ array_arg(sm *Sema,id uint):
  root = bk_util.rval_root(sm, src)
  if root != NO && sm.einfo[root].array_slot == bk_util.ARRAY_FRAME: sm.einfo[root].array_slot = bk_util.ARRAY_ARG
 
-// Inline arrays copy their elements. A slice also borrows the storage itself.
-stored_escape(sm *Sema,st *State,id,dst uint,esc bool) bool uses alloc:
+// Inline arrays copy their elements. A slice or owner view also borrows the storage itself.
+stored_escape(sc *SCtx,id,dst uint,esc bool,st *State) bool uses alloc:
+ sm=sc.sm
  if dst==NO: return esc
  inner=sm.unwrap_opts(dst)
  if sm.is_slice_like(inner):
-  return esc || sm.ctx.exprs[id].kind==EK_ARRAY || temp_array_slice(sm,id)
+  return esc || sm.ctx.exprs[id].kind==EK_ARRAY || temp_array_slice(sm,id) || view_coerce.owner_view_escapes(sc,id,dst,st)
  esc && (inner!=sm.einfo[id].ty || array_contents_escape(sm,st,id))
 
 // A named array also reports the address of its own slot. Only the elements travel with a copy.
@@ -364,8 +363,7 @@ returns_array(sc *SCtx,id uint) bool:
 
 check_return(sc *SCtx,st *State,id uint,esc bool) uses alloc mem io:
  if st.diverged || !sc.esc_ret: return
- sm=sc.sm
- if !esc && !(sc.fid!=NO && sm.is_slice_like(sm.unwrap_opts(sm.fns[sc.fid].ret)) && temp_array_slice(sm,id)) && !(st.intra_e.len>0 && safety_intra.expr_escapes(sc,id,st)): return
+ if !esc && !view_coerce.ret_view_escapes(sc,id,st) && !(st.intra_e.len>0 && safety_intra.expr_escapes(sc,id,st)): return
  e=sc.sm.ctx.exprs[id]
  emit_e122(sc,e.file,e.line,e.col,"cannot return a reference or view of local or temporary storage (dangling pointer)")
 

@@ -1,13 +1,25 @@
 use super::{collect::*, fx::*, *};
 
 // Wait for call resolution before moving any operand into the loop scope.
-fn temporary_source(arena: &Arena, iter: ExprId) -> Option<(ExprId, ExprId)> {
+enum TempSource {
+    AsStr(ExprId, ExprId),
+    DirectArg(ExprId),
+}
+
+fn temporary_source(arena: &Arena, iter: ExprId) -> Option<TempSource> {
     let Expr::Call { args, .. } = arena.get_expr(iter).0 else { return None };
-    let Expr::Call { callee, args, type_args } = arena.get_expr(args.first()?.value).0 else { return None };
-    let Expr::Field { base, name } = arena.get_expr(*callee).0 else { return None };
-    if name != "as_str" || !args.is_empty() || !type_args.is_empty() { return None; }
-    let producer = match *arena.get_expr(*base).0 { Expr::Try(e) => e, _ => *base };
-    matches!(arena.get_expr(producer).0, Expr::Call { .. }).then_some((*callee, *base))
+    let first = args.first()?.value;
+    if let Expr::Call { callee, args, type_args } = arena.get_expr(first).0
+        && let Expr::Field { base, name } = arena.get_expr(*callee).0
+        && name == "as_str" && args.is_empty() && type_args.is_empty()
+    {
+        let producer = match *arena.get_expr(*base).0 { Expr::Try(e) => e, _ => *base };
+        if matches!(arena.get_expr(producer).0, Expr::Call { .. }) {
+            return Some(TempSource::AsStr(*callee, *base));
+        }
+    }
+    let producer = match *arena.get_expr(first).0 { Expr::Try(e) => e, _ => first };
+    matches!(arena.get_expr(producer).0, Expr::Call { .. } | Expr::FStr(_)).then_some(TempSource::DirectArg(first))
 }
 
 fn is_temp_container(arena: &Arena, id: ExprId) -> bool {
@@ -183,13 +195,26 @@ impl Checker<'_> {
                 arena.expr(Expr::Call { callee: ic, type_args: Vec::new(), args: Vec::new() }, isp)
             } else {
                 // A direct function has no receiver or function value to evaluate first.
-                if let Some((field, value)) = temporary_source(arena, iter)
-                    && matches!(self.expr_res.get(&iter), Some(ExprRes::Fn(_)))
-                    && self.is_ty(value, |ty| matches!(ty, Ty::Struct(s) if self.is_str_buf(*s))) {
-                    let sp = arena.get_expr(value).1;
-                    let local = bind_local(arena, &mut scope, format!("__source${}", sid.0), value, sp);
-                    let Expr::Field { base, .. } = &mut arena.exprs[field.0 as usize].0 else { unreachable!() };
-                    *base = local;
+                if matches!(self.expr_res.get(&iter), Some(ExprRes::Fn(_))) {
+                    match temporary_source(arena, iter) {
+                        Some(TempSource::AsStr(field, value))
+                            if self.is_ty(value, |ty| matches!(ty, Ty::Struct(s) if self.is_str_buf(*s))) =>
+                        {
+                            let sp = arena.get_expr(value).1;
+                            let local = bind_local(arena, &mut scope, format!("__source${}", sid.0), value, sp);
+                            let Expr::Field { base, .. } = &mut arena.exprs[field.0 as usize].0 else { unreachable!() };
+                            *base = local;
+                        }
+                        Some(TempSource::DirectArg(value))
+                            if self.is_ty(value, |ty| matches!(ty, Ty::Struct(s) if self.is_str_buf(*s))) =>
+                        {
+                            let sp = arena.get_expr(value).1;
+                            let local = bind_local(arena, &mut scope, format!("__source${}", sid.0), value, sp);
+                            let Expr::Call { args, .. } = &mut arena.exprs[iter.0 as usize].0 else { unreachable!() };
+                            args[0].value = local;
+                        }
+                        _ => {}
+                    }
                 }
                 iter
             };

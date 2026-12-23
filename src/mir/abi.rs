@@ -297,23 +297,15 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn zero_val(&mut self, ty: TyId) -> Val {
-        if ty == self.c.types.void || ty == self.c.types.error {
-            Val::Void
-        } else if self.c.types.is_scalar(ty) {
-            Val::Scalar(self.const_u64(0))
-        } else {
-            Val::Addr(self.zero_slot(ty))
-        }
+        if ty == self.c.types.void || ty == self.c.types.error { Val::Void }
+        else if self.c.types.is_scalar(ty) { Val::Scalar(self.const_u64(0)) }
+        else { Val::Addr(self.zero_slot(ty)) }
     }
 
     pub(super) fn coerce(&mut self, val: Val, from: TyId, to: TyId) -> Val {
         let types = &self.c.types;
-        if self.terminated || from == to || from == types.error || to == types.error {
-            return val;
-        }
-        if to == types.void {
-            return Val::Void;
-        }
+        if self.terminated || from == to || from == types.error || to == types.error { return val; }
+        if to == types.void { return Val::Void; }
         if let Ty::Opt(to_inner) = *types.get(to) {
             let dst = self.zero_slot(to);
             // T -> ?T adds a present layer even when T is itself optional.
@@ -321,19 +313,21 @@ impl Lowerer<'_> {
             self.write_opt_some(dst, ci, to_inner);
             return Val::Addr(dst);
         }
+        if let Some((_, is_ptr, _)) = self.c.vec_buf_elem(from) && types.is_slice_like(to) {
+            let base = if is_ptr { val.as_scalar() } else { val.as_addr() };
+            let ptr = self.load_scalar(base, types.u64_, false);
+            let len_addr = self.add_imm(base, 8);
+            let len = self.load_scalar(len_addr, types.u64_, false);
+            return Val::Addr(self.make_slice(ptr, len));
+        }
         if let Ty::Array { len, .. } = *types.get(from) && types.is_slice_like(to) {
             let lv = self.const_u64(len);
             return Val::Addr(self.make_slice(val.as_addr(), lv));
         }
-        if types.is_slice_like(from) && types.is_slice_like(to) {
-            return val;
-        }
+        if types.is_slice_like(from) && types.is_slice_like(to) { return val; }
         if types.is_scalar(from) && types.is_scalar(to) {
-            return if from == types.void {
-                Val::Scalar(self.const_u64(0))
-            } else {
-                Val::Scalar(self.coerce_scalar(val.as_scalar(), from, to))
-            };
+            return if from == types.void { Val::Scalar(self.const_u64(0)) }
+            else { Val::Scalar(self.coerce_scalar(val.as_scalar(), from, to)) };
         }
         val
     }

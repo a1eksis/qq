@@ -383,7 +383,13 @@ impl Checker<'_> {
                 }
             } else if b == Builtin::Store && i == 1 {
                 let vt = self.check_expr(call.arena, ctx, a.value, dst_inner);
-                if let Some(et) = dst_inner { self.check_compat_expr(call.arena, ctx, a.value, vt, et, sp); }
+                if let Some(et) = dst_inner {
+                    if ctx.report && self.is_owner_view(vt, et) {
+                        self.diags.error("E116", sp, format!("'store' requires an exact '{}' value, not an implicit view of '{}'", self.types.display(et), self.types.display(vt)));
+                    } else {
+                        self.check_compat_expr(call.arena, ctx, a.value, vt, et, sp);
+                    }
+                }
             } else if b == Builtin::MemCopy && i == 1 {
                 let st = self.check_expr(call.arena, ctx, a.value, None);
                 if ctx.report && st != self.types.error && !matches!(self.types.get(st), Ty::Ptr { .. }) {

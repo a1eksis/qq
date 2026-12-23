@@ -167,9 +167,8 @@ store_aliases(sc *SCtx,st *State,dst,base uint) Vec<uint> uses alloc:
 
 push_call_borrows(sc *SCtx,grp,arg,callee,pi uint,exclusive bool,st *State,to_mut bool) uses alloc:
  push_arg_borrows(sc,grp,arg,exclusive,st,to_mut)
- sm=sc.sm; at=sm.einfo[arg].ty
- if at!=NO && sm.tys[at].kind==K_ARRAY && safety.array_view(sm,at,param_type(sm,callee,pi)):
-  push_keys(sc,grp,arg,exclusive,st,to_mut)
+ sm=sc.sm; pt=view_coerce.view_param_type(sm,arg,callee,pi)
+ if view_coerce.borrow_view(sm,arg,pt): push_keys(sc,grp,arg,exclusive,st,to_mut)
 
 push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, transfer bool=false) uses alloc:
  sm = sc.sm; ctx = sm.ctx; ei = &sm.einfo[arg]; ex = &ctx.exprs[arg]; k = ex.kind; ty = ei.ty; rk = ei.rk; r1 = ei.r1
@@ -186,9 +185,8 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
   fixed=rk==RK_SLICE_PTR && r1!=0 && brk!=RK_LOCAL && !safety_util.is_escape_ty0(sm,bt) && safety_store.inline_local(sm,ea)!=NO
   if direct || fixed { push_keys(sc,grp,ea,em,st,to_mut); return }
  if k==EK_CAST:
-  if ty<sm.ty_flags.len && (sm.ty_flags[ty]&1)!=0:
-   push_arg_borrows(sc,grp,ex.b,em,st,to_mut)
-   if safety.array_view(sm,sm.einfo[ex.b].ty,ty): push_keys(sc,grp,ex.b,em,st,to_mut)
+  if view_coerce.borrow_view(sm,ex.b,ty): safety_projection.push_elem(sc,grp,ex.b,em,st,to_mut,ty)
+  elif ty<sm.ty_flags.len && (sm.ty_flags[ty]&1)!=0: push_arg_borrows(sc,grp,ex.b,em,st,to_mut)
   return
  if k == EK_STRUCT:
   eb=ex.b; ec=ex.c
@@ -266,7 +264,7 @@ _arg_is_empty(sm *Sema, eid uint) bool:
   ex = &ctx.exprs[id]; k = ex.kind
   if k <= EK_NONE: return true
   ei = &sm.einfo[id]; ty = ei.ty
-  if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 65) != 0): return false
+  if ei.iface_impl != NO || (ty < sm.ty_flags.len && (sm.ty_flags[ty] & 65) != 0) || sm.vec_buf_elem(ty) != NO: return false
   if k == EK_IDENT: return true
   if k == EK_CAST { id = ex.b; dp++; continue }
   if k == EK_FIELD: return !(ex.s.len == 3 && ex.s == "ptr") && _is_no_mut(sm, ex.a, 0)
@@ -379,7 +377,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   for ai..eival:
    av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
    if ak <= EK_NONE: continue
-   if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) { continue } }
+   if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) && sm.vec_buf_elem(at) == NO { continue } }
    elif _arg_is_empty(sm, av): continue
    ne++
    if all_u:
@@ -397,7 +395,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    for ai..eival:
     av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
     if ak <= EK_NONE: continue
-    if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) { continue } }
+    if ak == EK_IDENT { aei = &sm.einfo[av]; at = aei.ty; if aei.iface_impl == NO && !(at < sm.ty_flags.len && (sm.ty_flags[at] & 65) != 0) && sm.vec_buf_elem(at) == NO { continue } }
     elif _arg_is_empty(sm, av): continue
     uv = _unedged_vid(sc, st, av)
     if uv != NO && (seen_v & (1 << uv)) == 0: seen_v |= 1 << uv else { all_u = false; break }
@@ -421,8 +419,9 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE || _arg_is_empty(sm, av) { g++; continue }
   pi = safety_util.arg_to_param(sm, id, ai)
-  dst=if safety_projection.named_array(sm,av): param_type(sm,ea,pi) else: NO
-  if dst!=NO: safety_projection.push_elem(sc,g,av,false,st,false,dst)
+  pt = view_coerce.view_param_type(sm, av, ea, pi)
+  if pt != NO && (safety_projection.named_array(sm, av) || view_coerce.owner_view(sm, av, pt)):
+   safety_projection.push_elem(sc, g, av, call_arg_is_mut(sm, ea, pi), st, false, pt)
   else:
    exclusive=call_arg_is_mut(sm, ea, pi) || sc.sum.is_move_expr(sm, av)
    begin=sc.al_grps.len

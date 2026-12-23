@@ -65,11 +65,14 @@ impl Checker<'_> {
     }
 
     // Inline arrays copy their elements. A slice also borrows the storage itself.
-    pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool, sc: &SCtx, st: &State) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn stored_escape(&self, arena: &Arena, id: ExprId, dst: TyId, escapes: bool, sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
         if dst == NO_TY { return escapes; }
         let inner = self.types.unwrap_opts(dst);
         if self.types.is_slice_like(inner) {
-            return escapes || matches!(arena.get_expr(id).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, id, sc);
+            return escapes || matches!(arena.get_expr(id).0, Expr::ArrayLit(_))
+                || self.temp_array_slice(arena, id, sc)
+                || self.owner_view_escapes(arena, id, dst, sum, sc, st);
         }
         escapes && (inner != self.expr_ty[id.0 as usize] || self.array_contents_escape(id, sc, st))
     }
@@ -146,5 +149,39 @@ impl Checker<'_> {
             self.collect_place_arena(arena, ptr, sum, sc, st, &mut out.1);
         }
         true
+    }
+
+    pub(in super::super) fn is_param_alias_expr(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> bool {
+        if !self.is_escape_expr_ty(id) { return false; }
+        match self.expr_res.get(&id) {
+            Some(ExprRes::Local(n)) => sc.lookup(n).is_some_and(|v| sc.params.get(&v) == Some(&true) || st.param_alias.contains(&v) || st.retained_param(v)),
+            Some(ExprRes::SelfField(..)) | Some(ExprRes::Global(_)) | Some(ExprRes::Capture(..)) => true,
+            Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc),
+            _ => match arena.get_expr(id).0 {
+                Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } | Expr::Cast { inner: base, .. } | Expr::Deref(base) | Expr::Try(base) => self.is_param_alias_expr(arena, *base, sum, sc, st),
+                Expr::AddrOf(inner) => (self.is_ty(*inner, |t| matches!(t, Ty::Struct(_))) || matches!(self.expr_res.get(inner), Some(ExprRes::Capture(..)))) && self.escape_store_target(arena, *inner, sum, sc, st, true).is_some(),
+                Expr::StructLit { fields, .. } => fields.iter().any(|f| self.is_param_alias_expr(arena, f.value, sum, sc, st)),
+                Expr::ArrayLit(es) => es.iter().any(|&e| self.is_param_alias_expr(arena, e, sum, sc, st)),
+                Expr::Coalesce { lhs, rhs } | Expr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => self.is_param_alias_expr(arena, *lhs, sum, sc, st) || self.is_param_alias_expr(arena, *rhs, sum, sc, st),
+                Expr::IfExpr { then_body, elifs, else_body, .. } => [then_body.as_slice(), else_body.as_slice()].into_iter().chain(elifs.iter().map(|(_, _, b)| b.as_slice())).any(|b| b.last().is_some_and(|s| matches!(arena.get_stmt(*s).0, Stmt::Expr(e) if self.is_param_alias_expr(arena, *e, sum, sc, st)))),
+                Expr::MatchExpr { arms, .. } => arms.iter().any(|a| a.body.last().is_some_and(|s| matches!(arena.get_stmt(*s).0, Stmt::Expr(e) if self.is_param_alias_expr(arena, *e, sum, sc, st)))),
+                Expr::Trust { body, .. } => body.last().is_some_and(|s| matches!(arena.get_stmt(*s).0, Stmt::Expr(e) if self.is_param_alias_expr(arena, *e, sum, sc, st))),
+                Expr::Catch { inner, arms, .. } => self.is_param_alias_expr(arena, *inner, sum, sc, st) || arms.iter().any(|a| a.body.last().is_some_and(|s| matches!(arena.get_stmt(*s).0, Stmt::Expr(e) if self.is_param_alias_expr(arena, *e, sum, sc, st)))),
+                Expr::Call { args, .. } => match self.expr_res.get(&id) {
+                    Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Alloc | RuntimeFn::Realloc) | Builtin::Arg | Builtin::Getenv | Builtin::ReadDir | Builtin::RealPath)) => false,
+                    Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) => {
+                        let m = sum.fn_ret_borrows[f.0 as usize] | sum.fn_ret_arena[f.0 as usize];
+                        let rm = matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { recv, .. }) if (m & 1 != 0) && self.is_param_alias_expr(arena, *recv, sum, sc, st));
+                        rm || args.iter().enumerate().any(|(ai, a)| {
+                            let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                            (pi >= 63 || m & (1u64 << (pi + 1)) != 0) && self.is_param_alias_expr(arena, a.value, sum, sc, st)
+                        })
+                    }
+                    Some(ExprRes::IfaceCall { recv, .. }) => self.is_param_alias_expr(arena, *recv, sum, sc, st) || args.iter().any(|a| self.is_param_alias_expr(arena, a.value, sum, sc, st)),
+                    _ => args.iter().any(|a| self.is_param_alias_expr(arena, a.value, sum, sc, st)),
+                },
+                _ => false,
+            },
+        }
     }
 }

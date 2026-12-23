@@ -334,7 +334,7 @@ impl Checker<'_> {
         }
         if let Some(&s) = body.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 {
             self.check_resolved_expr(arena, ctx, *e, from, to, arena.get_stmt(s).1);
-        } else if !self.types.can_widen(from, to) {
+        } else if !self.types.can_widen(from, to) && !self.is_owner_view(from, to) {
             self.diags.error("E116", span, format!("type mismatch: expected '{}', got '{}'", self.types.display(to), self.types.display(from)));
         }
     }
@@ -432,6 +432,7 @@ impl Checker<'_> {
         let plain_e = |t: &Ty| matches!(t, Ty::Enum(eid) if !self.types.enums[eid.0 as usize].is_tagged);
         let (ft, tt) = (self.types.get(from), self.types.get(to));
         if (num(ft) || plain_e(ft)) && num(tt) { return false; }
+        if self.is_owner_view(from, to) { return false; }
         let safe = match (ft, tt) {
             (Ty::Bytes | Ty::Str, Ty::Str) => true,
             (Ty::Slice { inner: e, .. } | Ty::Array { inner: e, .. }, Ty::Str) if *e == u8t => true,

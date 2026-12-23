@@ -458,6 +458,8 @@ impl Checker<'_> {
             | (TypeExpr::Array { inner: pi, .. }, Ty::Array { inner: ai, .. })
             | (TypeExpr::Opt(pi), Ty::Opt(ai)) => self.match_type_expr(tparams, pi, *ai, out),
             (TypeExpr::Slice { inner: pi, .. }, Ty::Str | Ty::Bytes) => self.match_type_expr(tparams, pi, self.types.u8_, out),
+            (TypeExpr::Slice { is_const: true, inner: pi }, _) if let Some((_, _, elem)) = self.vec_buf_elem(actual) =>
+                self.match_type_expr(tparams, pi, elem, out),
             (TypeExpr::Generic { name, args, .. }, ty) => {
                 let origin = match ty {
                     Ty::Struct(s) => &self.types.structs[s.0 as usize].generic_origin,

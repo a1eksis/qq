@@ -46,7 +46,7 @@ SafetySum.is_mut_owner_ptr(sm *Sema, ty uint) bool:
 struct StoreScratch: targets, refs Vec<uint>
 
 struct FlowCtx:
- scratch *StoreScratch; record uint
+ scratch *StoreScratch; record, ret_ty uint
  sm *Sema; sum *SafetySum; any_m *Vec<uint>
  env_b, env_a, direct, read_stamp, pts_s, pts_d, cap_b, cap_a, cap_dir, cap_wb, cap_wa Vec<uint>
  local_flags, cap_glob Vec<byte>
@@ -121,9 +121,9 @@ _match_flow(fl *FlowCtx, scrut, a_s, a_n uint, tail bool) uint uses alloc:
   ab |= stmts_flow(fl, ar.b_s, ar.b_n, tail); aa |= fl.last_a; closed |= fl.close
  fl.close = closed; fl.last_a = aa; ab
 
-// An implicit array view borrows the same place as value[..]. Fixed arrays copy.
+// An implicit array or owner view borrows its place like value[..]. Fixed arrays copy.
 _binding_flow(fl *FlowCtx,id,dst uint,local bool) uint uses alloc:
- sm=fl.sm; ty=sm.einfo[id].ty; view=safety.array_view(sm,ty,dst)
+ sm=fl.sm; ty=sm.einfo[id].ty; view=view_coerce.borrow_view(sm,id,dst)
  v=expr_flow(fl,id,view,view,!view)
  // A copied implicit scalar, like a named field read, does not borrow its receiver.
  if local && T_BOOL<=ty<=T_F64 && (sm.einfo[id].rk in RK_WITH_FIELD,RK_SELF_FIELD):
@@ -156,7 +156,8 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
   if k == SK_EXPR:
    sa = st.a
    if !it { if ctx.exprs[sa].kind > EK_DOTIDENT { expr_eff(fl, sa) }; lb = 0; la = 0; continue }
-   vb = expr_flow(fl, sa); va = fl.last_a
+   bv = is_t && fl.ret_ty != NO && view_coerce.borrow_view(sm, sa, fl.ret_ty)
+   vb = expr_flow(fl, sa, bv, bv, !bv); va = fl.last_a
    if is_t { if fl.in_arena_trust && fl.has_alloc && (vb & 1) != 0 { fl.ret |= vb & (~1); fl.ret_a |= va | 1 } else { fl.ret |= vb; fl.ret_a |= va } }
    lb = vb; la = va
   elif k == SK_ASSIGN:
@@ -197,7 +198,8 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
   elif k == SK_RETURN:
    sa = st.a
    if sa != NO && ctx.exprs[sa].kind > EK_NONE:
-    eb = expr_flow(fl, sa); ea = fl.last_a
+    bv = fl.ret_ty != NO && view_coerce.borrow_view(sm, sa, fl.ret_ty)
+    eb = expr_flow(fl, sa, bv, bv, !bv); ea = fl.last_a
     if fl.in_arena_trust && fl.has_alloc && (eb & 1) != 0 { fl.ret |= eb & (~1); fl.ret_a |= ea | 1 } else { fl.ret |= eb; fl.ret_a |= ea }
    fl.ret_close |= fl.close; fl.close = 0; lb = 0; la = 0
   elif k in SK_FAIL,SK_BREAK,SK_CONT { fl.ret_close |= fl.close; fl.close = 0; lb = 0; la = 0 }
@@ -237,7 +239,8 @@ stmts_flow(fl *FlowCtx, s, n uint, tail bool) uint uses alloc:
    if ctx.exprs[st.a].kind > EK_DOTIDENT: expr_eff(fl, st.a)
    before = fl.close
    if st.b == GK_RETURN && st.c != NO && ctx.exprs[st.c].kind > EK_NONE:
-    eb = expr_flow(fl, st.c); ea = fl.last_a
+    bv = fl.ret_ty != NO && view_coerce.borrow_view(sm, st.c, fl.ret_ty)
+    eb = expr_flow(fl, st.c, bv, bv, !bv); ea = fl.last_a
     if fl.in_arena_trust && fl.has_alloc && (eb & 1) != 0 { fl.ret |= eb & (~1); fl.ret_a |= ea | 1 } else { fl.ret |= eb; fl.ret_a |= ea }
    fl.ret_close |= fl.close; fl.close = before; lb = 0; la = 0
   elif k == SK_MATCH { lb = _match_flow(fl, st.a, st.b, st.c, is_t); la = fl.last_a }
@@ -304,9 +307,11 @@ _call_flow_in(fl *FlowCtx, id, recv, fid, ed, eival uint, slots []safety_store.F
   av = ctx.cargs[ed + ai].val; ak = ctx.exprs[av].kind
   if ak <= EK_NONE: continue
   if !has_st && args_m == 0 { if ak > EK_DOTIDENT: expr_eff(fl, av); continue }
-  amb = expr_flow(fl, av); ama = fl.last_a; au = amb | ama
-  if !has_st && au == 0: continue
   pi = arg_to_param(sm, id, ai)
+  pt = if pi < sm.fns[fid].par_n: sm.fparams[sm.fns[fid].par_s + pi].ty else: NO
+  bv = view_coerce.borrow_view(sm, av, pt)
+  amb = expr_flow(fl, av, bv, bv, !bv); ama = fl.last_a; au = amb | ama
+  if !has_st && au == 0: continue
   slot=safety_store.slot(pi); bit=1<<slot
   if has_st:
    slots[slot].expr=av+1
@@ -454,11 +459,7 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
    v = expr_flow(fl, ex.a, place, ad,false)
    if drop_live.try_can_exit(sm, id, ex.a): fl.ret_close |= fl.close
    return v
-  if k==EK_CAST:
-   ty=sm.einfo[id].ty; view=safety.array_view(sm,sm.einfo[ex.b].ty,ty)
-   mb=expr_flow(fl,ex.b,view,view,!view); ma=fl.last_a
-   if (mb|ma)!=0 && contains_mut_ptr0(sm,ty): fl.mut_slots|=mb|ma
-   fl.last_a=ma; return mb
+  if k == EK_CAST { bv = view_coerce.borrow_view(sm, ex.b, sm.einfo[id].ty); mb = expr_flow(fl, ex.b, bv, bv, !bv); ma = fl.last_a; if (mb | ma) != 0 && contains_mut_ptr0(sm, sm.einfo[id].ty) { fl.mut_slots |= mb | ma }; fl.last_a = ma; return mb }
   if k == EK_UNARY { if ctx.exprs[ex.b].kind > EK_DOTIDENT { expr_eff(fl, ex.b) }; fl.last_a = 0; return 0 }
   if k == EK_SLICE { place=true; ad=true; ea = ex.a; eb = ex.b; ec = ex.c; if eb != NO && ctx.exprs[eb].kind > EK_DOTIDENT { expr_eff(fl, eb) }; if ec != NO && ctx.exprs[ec].kind > EK_DOTIDENT { expr_eff(fl, ec) }; id = ea; continue }
   if k == EK_COALESCE { ab = expr_flow(fl, ex.a); aa = fl.last_a; bb = expr_flow(fl, ex.b); fl.last_a |= aa; return ab | bb }
@@ -467,9 +468,8 @@ expr_flow(fl *FlowCtx,eid uint,place bool=false,ad bool=false,track bool=true) u
    for j..n:
     lv=if array: ctx.ids[ex.a+j] else: ctx.lfields[ex.b+j].val
     if ctx.exprs[lv].kind<=EK_NONE: continue
-    ty=sm.einfo[lv].ty
-    if ty!=NO && sm.tys[ty].kind==K_ARRAY || array || is_escape_expr_ty(sm,lv) || sm.einfo[lv].iface_impl!=NO:
-     dst=if ty!=NO && sm.tys[ty].kind==K_ARRAY: safety_projection.literal_type(sm,id,j) else: NO
+    dst=if array: safety_projection.literal_type(sm,id,0) else: view_coerce.view_field_type(sm,id,j,lv)
+    if array || view_coerce.borrow_view(sm,lv,dst) || is_escape_expr_ty(sm,lv) || sm.einfo[lv].iface_impl!=NO:
      ab|=_binding_flow(fl,lv,dst,array || sm.einfo[lv].iface_impl!=NO); aa|=fl.last_a
     elif ctx.exprs[lv].kind>EK_DOTIDENT: expr_eff(fl,lv)
    fl.last_a=aa; return ab

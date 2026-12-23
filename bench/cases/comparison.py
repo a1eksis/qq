@@ -28,12 +28,19 @@ main():
  assert(same("a\x00b",a,b,"a\x00b"))
  assert(("a" in "x","a")&&!("" in "a","b"))
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    _reject("buffer", """import std/str
-left(s str) bool uses alloc { b=str.buf_new(); b==s }
-right(s str) bool uses alloc { b=str.buf_new(); s!=b }
-member(s str) bool uses alloc { b=str.buf_new(); s in "x",b }
-both() bool uses alloc { b=str.buf_new(); c=str.buf_new(); b==c }
-""", 4, ".as_str()"),
+    Case("compare_buffer", "arith", "run", "pass", """import std/str
+left(s str) bool uses alloc { b=str.buf_from("ab"); b==s }
+right(s str) bool uses alloc { b=str.buf_from("ab"); s!=b }
+member(s str) bool uses alloc { b=str.buf_from("ab"); s in "x",b }
+both() bool uses alloc { b=str.buf_from("ab"); c=str.buf_from("ab"); b==c }
+main() uses alloc:
+ assert(left("ab") && !left("cd"))
+ assert(right("cd") && !right("ab"))
+ assert(member("ab") && member("x") && !member("z"))
+ assert(both())
+ assert(str.buf_from("hi")=="hi" && "hi"==str.buf_from("hi"))
+ assert(str.buf_from("hi")!="no" && (str.buf_from("hi") in "no",str.buf_from("hi")))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     _reject("mixed", """a(s str) bool: s==0
 b(s bytes) bool: 0!=s
 c(v []byte) bool: v in 1,2

@@ -213,38 +213,13 @@ impl Checker<'_> {
         self.types.bool_
     }
 
-    // Do not introduce a borrow across an effectful operand. Plan both sides before emitting either edit.
-    fn fix_views(&mut self, arena: &Arena, args: [(ExprId, TyId); 2], msg: &str) -> bool {
-        let mut edits = [None; 2];
-        for (i, (id, ty)) in args.into_iter().enumerate() {
-            let (expr, span) = arena.get_expr(id);
-            if !matches!(self.types.get(ty), Ty::Struct(s) if self.is_str_buf(*s)) {
-                if !matches!(expr, Expr::Ident(_) | Expr::Str(_)) || !self.types.is_slice_like(ty)
-                    || self.types.elem_ty(ty) != Some(self.types.u8_) { return false; }
-                continue;
-            }
-            let Expr::Ident(name) = expr else { return false };
-            if !matches!(self.expr_res.get(&id), Some(ExprRes::Local(_))) { return false; }
-            let Some(f) = self.sm.files.get(span.file.0 as usize) else { return false };
-            if f.src.get(span.start as usize..span.end as usize) != Some(name) { return false; }
-            edits[i] = Some(span);
-        }
-        for at in edits.into_iter().flatten() {
-            super::sigs::emit_insert(self.sm, self.diags, "E116", at, msg.into(), at.end, ".as_str()");
-        }
-        true
-    }
-
     // Only binary equality and membership lower byte views to content comparisons.
     fn check_cmp_pair(&mut self, ctx: &FnCtx, a: TyId, b: TyId, span: Span, equality: bool, pair: Option<(&Arena, ExprId, ExprId)>) {
         if !ctx.report || a == self.types.error || b == self.types.error { return; }
-        let buf = |t| matches!(self.types.get(t), Ty::Struct(s) if self.is_str_buf(*s));
-        let (av, bv) = (self.types.is_slice_like(a), self.types.is_slice_like(b));
-        let msg = if buf(a) || buf(b) {
-            let msg = "cannot compare 'str.Buf' directly, use '.as_str()'";
-            if equality && let Some((arena, l, r)) = pair && self.fix_views(arena, [(l, a), (r, b)], msg) { return; }
-            msg
-        } else if !av && !bv {
+        let both_ptr = matches!(self.types.get(a), Ty::Ptr { .. }) && matches!(self.types.get(b), Ty::Ptr { .. });
+        let (ab, bb) = if both_ptr { (false, false) } else { (self.is_str_buf_ty(a), self.is_str_buf_ty(b)) };
+        let (av, bv) = (self.types.is_slice_like(a) || ab, self.types.is_slice_like(b) || bb);
+        let msg = if !av && !bv {
             // Integer signs are checked on each adjacent pair. Aggregate addresses are never values to compare.
             if self.types.is_int(a) && self.types.is_int(b) { return; }
             if self.types.is_float(a) || self.types.is_float(b) { return self.check_float_pair(ctx, a, b, span); }
@@ -254,9 +229,9 @@ impl Checker<'_> {
             } else if a == self.types.void || b == self.types.void || !(self.types.can_widen(a, b) || self.types.can_widen(b, a)) {
                 "comparison requires compatible scalar values"
             } else { return }
-        } else if (av && self.types.elem_ty(a) != Some(self.types.u8_)) || (bv && self.types.elem_ty(b) != Some(self.types.u8_)) {
+        } else if (!ab && av && self.types.elem_ty(a) != Some(self.types.u8_)) || (!bb && bv && self.types.elem_ty(b) != Some(self.types.u8_)) {
             "cannot compare non-byte slices, compare lengths and elements explicitly"
-        } else if !av || !bv { "byte comparison requires 'str', 'bytes' or '[]byte' on both sides" }
+        } else if !av || !bv { "byte comparison requires 'str', 'bytes', '[]byte' or 'str.Buf' on both sides" }
         else if !equality { "byte views support binary '==', '!=' and 'in', use '&&' for separate comparisons" }
         else { return };
         self.diags.error("E116", span, msg);

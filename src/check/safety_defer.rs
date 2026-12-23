@@ -26,7 +26,7 @@ pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         cur_global: None, esc_ret, in_trust: false, fn_has_mem, skip_send,
         loops: Vec::new(), iter_owners: Vec::new(), match_owners: Vec::new(), index_roots: Vec::new(), cleanups: Vec::new(),
-        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0, reserving: false,
+        tail_owners: FxMap::default(), ret_snap: None, defer_base: 0, arm_view_ty: NO_TY, reserving: false,
         seen_e122: FxSet::default(), seen_e123: FxSet::default(),
         seen_e130: FxSet::default(), seen_e131: FxSet::default(), seen_e132: FxSet::default(), seen_e134: FxSet::default(),
     }
@@ -196,7 +196,7 @@ impl Checker<'_> {
         if d > 32 || !self.is_escape_expr_ty(id) { return; }
         match arena.get_expr(id).0 {
             Expr::Ident(n) if self.is_local_expr(id) => self.drops.implicit.ret_local(sc, n, id, aggregate, out),
-            Expr::Cast { inner, .. } => self.collect_ret_vids(arena, *inner, aggregate, sc, out, d + 1),
+            Expr::Cast { inner, .. } => if !self.owner_view(*inner, self.expr_ty[id.0 as usize]) { self.collect_ret_vids(arena, *inner, aggregate, sc, out, d + 1); },
             Expr::Field { base, .. } => self.collect_ret_vids(arena, *base, id, sc, out, d + 1),
             Expr::Try(x) | Expr::AddrOf(x) | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } =>
                 self.collect_ret_vids(arena, *x, *x, sc, out, d + 1),
@@ -222,10 +222,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn capture_ret_snap(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State) -> Option<RetSnap> {
-        if !self.is_escape_expr_ty(id) { return None; }
-        let own = self.expr_owners(arena, id, sum, sc, st);
+        let vt = if sc.arm_view_ty != NO_TY { sc.arm_view_ty } else { sc.auto.caller.map_or(NO_TY, |f| self.fns[f.0 as usize].ret) };
+        if !self.is_escape_expr_ty(id) && !self.owner_view(id, vt) { return None; }
+        let own = self.binding_owners(arena, id, vt, sum, sc, st);
         let mut vids = Vec::new();
-        self.collect_ret_vids(arena, id, id, sc, &mut vids, 0);
+        if !self.owner_view(id, vt) { self.collect_ret_vids(arena, id, id, sc, &mut vids, 0); }
         if own.0.is_empty() && own.1.is_empty() && vids.is_empty() { return None; }
         let field = if own.0.len() == 1 && own.1.is_empty() {
             self.view_slot(arena, id, *own.0.iter().next().unwrap(), sum, sc, st)
@@ -238,7 +239,7 @@ impl Checker<'_> {
         let (last, span) = arena.get_stmt(sid);
         if let Stmt::Expr(id) = last { return self.capture_ret_snap(arena, *id, sum, sc, st); }
         let mut own = OwnerPair::default();
-        self.collect_tail_owners(arena, body, sum, sc, st, &mut own);
+        self.collect_tail_owners(arena, body, sc.arm_view_ty, sum, sc, st, &mut own);
         if own.0.is_empty() && own.1.is_empty() { return None; }
         Some((span, ExprId(sid.0 | (1 << 27)), own, Vec::new(), None))
     }

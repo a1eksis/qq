@@ -382,6 +382,65 @@ already_closed(sc *safety_state.SCtx, cid, vid uint, path str, st *safety_state.
     if ht != NO: return partial_drop(sc, st, vid, path, ht)
  safety_state.state_is_path_closed(sc, st, vid, path)
 
+_can_pre_close(sm *Sema, ty, depth uint) bool uses alloc mem:
+ if depth > 16 || ty == NO || ty == T_ERR || ty >= sm.tys.len: return false
+ t = sm.tys[ty]; k = t.kind
+ if k in K_VOID, K_BOOL, K_INT, K_FLOAT, K_STR, K_BYTES, K_PTR, K_SLICE, K_FNPTR, K_IFACE, K_CLOSURE: return true
+ if k == K_OPT || (k == K_ARRAY && t.b > 0): return _can_pre_close(sm, t.a, depth + 1)
+ if k == K_ARRAY: return true
+ if k == K_STRUCT:
+  if safety_flags.is_uninit_struct(sm, t.a): return true
+  st, cf = _declared_recv(sm, t.a)
+  if st == CL_CALL: return invalid_close(sm, cf) == ""
+  if st == CL_NEEDED:
+   s = sm.structs[t.a]
+   if !s.is_mono || s.orig_mod >= sm.ctx.mods.len || !sm.ctx.mods[s.orig_mod].is_std: return false
+   for i..s.orig_n { if !_can_pre_close(sm, sm.substs[s.sub_s + i].ty, depth + 1): return false }
+   return true
+  if st != CL_TRIVIAL: return false
+  s = sm.structs[t.a]
+  for i..s.f_n { if !_can_pre_close(sm, sm.sfields[s.f_s + i].ty, depth + 1): return false }
+  return true
+ if k == K_ENUM:
+  st, cf = _declared_recv(sm, RECV_ENUM | t.a)
+  if st == CL_CALL: return invalid_close(sm, cf) == ""
+  if st == CL_NEEDED:
+   e = sm.enums[t.a]
+   if !e.is_mono || e.orig_mod >= sm.ctx.mods.len || !sm.ctx.mods[e.orig_mod].is_std: return false
+   for i..e.orig_n { if !_can_pre_close(sm, sm.substs[e.sub_s + i].ty, depth + 1): return false }
+   return true
+  if st != CL_TRIVIAL: return false
+  e = sm.enums[t.a]
+  for i..e.v_n { vi = sm.evars[e.v_s + i]; for j..vi.f_n { if !_can_pre_close(sm, sm.vfields[vi.f_s + j].ty, depth + 1): return false } }
+  return true
+ false
+
+// Instantiate concrete std generic `close()` methods before the first safety pass
+// so implicit drops do not force a second whole-program summary fixed point.
+pkg pre_resolve_std_closes(fc *chk.FnCtx) uses alloc mem io:
+ sm = fc.sm
+ if sm.ctx.errs != 0 || sm.gmethod_map.len == 0: return
+ while true:
+  from = sm.fns.len; n_st = sm.structs.len; n_en = sm.enums.len
+  for sid..n_st:
+   s = sm.structs[sid]
+   if !s.is_mono || s.orig_mod >= sm.ctx.mods.len || !sm.ctx.mods[s.orig_mod].is_std: continue
+   st, _ = _declared_recv(sm, sid)
+   if st != CL_NEEDED: continue
+   ok = true
+   for i..s.orig_n { if !_can_pre_close(sm, sm.substs[s.sub_s + i].ty, 0) { ok = false; break } }
+   if ok: _= mono.lookup_method(sm, sid, "close", vec.new<uint>(), 0, 0, 0, false)
+  for eid..n_en:
+   e = sm.enums[eid]
+   if !e.is_mono || e.orig_mod >= sm.ctx.mods.len || !sm.ctx.mods[e.orig_mod].is_std: continue
+   st, _ = _declared_recv(sm, RECV_ENUM | eid)
+   if st != CL_NEEDED: continue
+   ok = true
+   for i..e.orig_n { if !_can_pre_close(sm, sm.substs[e.sub_s + i].ty, 0) { ok = false; break } }
+   if ok: _= mono.lookup_method(sm, RECV_ENUM | eid, "close", vec.new<uint>(), 0, 0, 0, false)
+  if sm.fns.len == from: return
+  if !chk.infer_new_suffix(fc, from) || sm.ctx.errs != 0: return
+
 finalize_implicit_drops(fc *chk.FnCtx, sum_out ?*safety_sum.SafetySum = none, flows ?*ownership.Flows = none) uses alloc mem io:
  sm = fc.sm; nf = sm.fns.len
  if sm.drops.fn_has_drop.len == 0: return

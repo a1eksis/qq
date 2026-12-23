@@ -135,3 +135,13 @@ init_globals(vm *Vm) uses alloc mem io sync net:
   msp = vm.sp; eval_into(vm, gl.val, gl.ty, GLOB_BASE + vm.glob_off[gi]); vm.sp = msp
  if vm.flow == FL_FAIL { vm.flow = FL_TRAP; vm.code = TRAP_UNHANDLED }
  vm.sp = osp
+
+/// Materialize an implicit `Buf -> str` / `Vec<T> -> const []T` view coercion in the interpreter.
+pkg coerce_owner_view(vm *Vm, sa, sp, to, dst uint) uint uses alloc mem:
+ d = if dst != NO: dst else: sp_alloc(vm, 16, 8)
+ if vm.flow != FL_NONE: return 0
+ p = rd_u64(vm, sa, sp); pp = vm.last_prov; ln = rd_u64(vm, sa + 8, sp)
+ if vm.flow != FL_NONE: return 0
+ fp = if vm.borrows != 0: interp_borrows.retag_slice(vm, p, ln, vm.sm.ty_size(vm.sm.elem_ty(to)), to, pp) else: 0
+ wr_u64(vm, d, p, 0, fp); wr_u64(vm, d + 8, ln); vm.last_prov = 0
+ d

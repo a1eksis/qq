@@ -1,4 +1,4 @@
-use super::{collect::Checker, fx::*, stmt::IfParts};
+use super::{collect::Checker, fx::*};
 use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
@@ -31,22 +31,11 @@ impl Checker<'_> {
         let (e, span) = arena.get_expr(id);
         if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, None, span, sc); }
         let mut dfe = 0u64;
-        match e {
-            Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } =>
-                return self.safety_if(arena, &IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest, &mut dfe),
-            Expr::MatchExpr { scrut, arms } => return self.safety_match(arena, *scrut, arms, sum, sc, st, dest, &mut dfe),
-            Expr::Trust { body, .. } => {
-                let prev = sc.in_trust; sc.in_trust = true;
-                let r = self.safety_block(arena, body, sum, sc, st, dest, &mut dfe);
-                sc.in_trust = prev;
-                return r;
-            }
-            _ => {}
-        }
+        if let Some(r) = self.safety_block_expr(arena, id, sum, sc, st, dest) { return r; }
         if ret_pos {
             let rt = sc.auto.caller.map(|f| self.fns[f.0 as usize].ret);
             self.check_const_value(arena, id, rt, sum, sc);
-            self.check_temporary_view(arena, id, sum, sc);
+            self.check_temp_owner_view(arena, id, rt.unwrap_or(NO_TY), sum, sc);
         }
         let esc = match e {
             Expr::Ident(n) => {
@@ -57,12 +46,12 @@ impl Checker<'_> {
                         let msg = Self::invalidation_msg(sc.name_of(own), Some(format_args!("use of '{n}'")));
                         self.emit_e130(sc, id.0, span, msg, mutation, Some((arena, v)));
                     }
-                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                     st.alias.contains(&v) || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc))
                 } else {
                     let esc = self.read_with_field(arena, id, sc, st, projected);
                     if !st.intra.is_empty() && dest != Dest::Place && matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) { self.intra_check_read(arena, id, sc, st); }
-                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                    if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                     esc
                 }
             }
@@ -78,7 +67,7 @@ impl Checker<'_> {
                     let FPart::Expr(x, _) = p else { continue };
                     self.plan_arg_view(arena, sc, sum, id, i, *x);
                     self.plan_fstr_part(arena, sc, sum, *x);
-                    self.safety_expr(arena, *x, sum, sc, st, Dest::Read);
+                    self.safety_expr(arena, *x, sum, sc, st, self.receiver_dest(*x, sum));
                 }
                 self.expr_ty[id.0 as usize] == self.types.str_
             }
@@ -87,8 +76,9 @@ impl Checker<'_> {
                 let et = self.array_element_type(id);
                 let mut a = false;
                 for (i, &x) in es.iter().enumerate() {
-                    let escapes = self.operand(arena, x, sum, sc, st, i + 1 < es.len());
-                    a |= self.stored_escape(arena, x, et, escapes, sc, st);
+                    self.check_temp_owner_view(arena, x, et, sum, sc);
+                    let e = if self.is_borrowed_view(x, et) { self.safety_expr(arena, x, sum, sc, st, Dest::Read) } else { self.operand(arena, x, sum, sc, st, i + 1 < es.len()) };
+                    a |= self.stored_escape(arena, x, et, e, sum, sc, st);
                 }
                 a || (ret_pos && sc.esc_ret && !self.returns_array(id, sc)) || self.is_ty(id, |t| matches!(t, Ty::Slice { .. } | Ty::Str | Ty::Bytes))
             }
@@ -103,20 +93,21 @@ impl Checker<'_> {
                 self.check_elements((arena, sum, st), sc, id, fields.iter().map(|f| f.value), span);
                 let mut a = false;
                 for (fi, f) in fields.iter().enumerate() {
-                    let ft = self.array_field_type(arena, id, fi, f);
-                    let escapes = if self.coercion_dest(f.value, ft) == Dest::Read {
-                        self.safety_expr(arena, f.value, sum, sc, st, Dest::Read)
-                    } else { self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len()) };
-                    a |= self.stored_escape(arena, f.value, ft, escapes, sc, st);
+                    let ft = self.view_field_type(arena, id, fi, f);
+                    self.check_temp_owner_view(arena, f.value, ft, sum, sc);
+                    let escapes = if self.is_borrowed_view(f.value, ft) { self.safety_expr(arena, f.value, sum, sc, st, Dest::Read) } else { self.operand(arena, f.value, sum, sc, st, fi + 1 < fields.len()) };
+                    a |= self.stored_escape(arena, f.value, ft, escapes, sum, sc, st);
                 }
                 a
             }
             Expr::ChainedCmp { vals, .. } => { self.lazy_operands(arena, vals, 2, sum, sc, st, Dest::Read); false }
             Expr::Cast { inner, .. } => {
                 let (t, from) = (self.expr_ty[id.0 as usize], self.expr_ty[inner.0 as usize]);
-                let next = if t == from || (t != NO_TY && self.types.unwrap_opt(t) == Some(from)) { dest } else { dest.value() };
+                let next = if t == from || (t != NO_TY && self.types.unwrap_opt(t) == Some(from)) { dest }
+                    else if self.owner_view(*inner, t) { Dest::Read } else { dest.value() };
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, next);
                 ie || ((matches!(arena.get_expr(*inner).0, Expr::ArrayLit(_)) || self.temp_array_slice(arena, *inner, sc)) && t != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(t)))
+                    || self.owner_view_escapes(arena, *inner, t, sum, sc, st)
             }
             Expr::Try(inner) => {
                 if matches!(dest, Dest::Read | Dest::Place) { self.check_opt_try_place(arena, id, sum, sc, false); }
@@ -128,7 +119,7 @@ impl Checker<'_> {
             Expr::Deref(inner) => {
                 if !projected && dest != Dest::Place { self.plan_deref(arena, id, sc, sum); }
                 let be = self.safety_expr(arena, *inner, sum, sc, st, Dest::Read);
-                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                 be && self.deref_escapes(arena, id, sc, st)
             }
             Expr::Field { base, name } => {
@@ -155,7 +146,7 @@ impl Checker<'_> {
                 if temporary { self.invalidate_temp(arena, *base, sum, sc, st); }
                 if !projected { self.check_closed_field(arena, id, sc, st); }
                 if !st.intra.is_empty() && dest != Dest::Place { self.intra_check_read(arena, id, sc, st); }
-                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
                     || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
                     || self.array_call_storage(arena, id) || (matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc))
@@ -182,7 +173,7 @@ impl Checker<'_> {
                 if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
-                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) { self.consume_place(arena, id, sum, sc, st); }
+                if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                 be && (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) && (!consume || self.array_contents_escape(*base, sc, st)))
                     || self.array_call_storage(arena, id)
             }
@@ -191,21 +182,19 @@ impl Checker<'_> {
                 self.lazy_operands(arena, &[*lhs, *rhs], 1, sum, sc, st, Dest::Read); false
             }
             Expr::Binary { op, lhs, rhs } => {
-                if matches!(op, BinOp::Eq | BinOp::Ne) {
-                    self.plan_arg_view(arena, sc, sum, id, 0, *lhs);
-                    self.plan_arg_view(arena, sc, sum, id, 1, *rhs);
-                }
+                if matches!(op, BinOp::Eq | BinOp::Ne) { self.plan_cmp_views(arena, sc, sum, id, *lhs, *rhs); }
                 let d = if op.is_cmp() && arena.presence_operand(*lhs, *rhs).is_some() { Dest::Statement } else { Dest::Read };
-                let le = self.safety_expr(arena, *lhs, sum, sc, st, d);
+                let le = self.safety_expr(arena, *lhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*lhs, sum) } else { d });
                 let offset = matches!(op, BinOp::Add | BinOp::Sub);
                 let re = if offset && self.is_ty(*lhs, |t| matches!(t, Ty::Ptr { .. })) {
                     self.check_index_arg(arena, *lhs, *rhs, sum, sc, st)
-                } else { self.safety_expr(arena, *rhs, sum, sc, st, d) };
+                } else { self.safety_expr(arena, *rhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*rhs, sum) } else { d }) };
                 offset && (le || re)
             }
             Expr::InList { val, items } => {
-                self.safety_expr(arena, *val, sum, sc, st, Dest::Read);
-                self.lazy_operands(arena, items, 1, sum, sc, st, Dest::Read); false
+                self.plan_in_list_view(arena, sc, sum, id, *val, items);
+                self.safety_expr(arena, *val, sum, sc, st, self.receiver_dest(*val, sum));
+                self.lazy_in_items(arena, items, sum, sc, st); false
             }
             Expr::Catch { inner, arms, propagate } => {
                 let ie = self.safety_expr(arena, *inner, sum, sc, st, dest.nested());
@@ -225,7 +214,7 @@ impl Checker<'_> {
             Expr::Lambda { .. } => self.safety_lambda(arena, id, span, sum, sc, st),
             _ => false,
         };
-        if ret_pos && !st.diverged && sc.esc_ret && (esc || (sc.auto.caller.is_some_and(|f| self.types.is_slice_like(self.types.unwrap_opts(self.fns[f.0 as usize].ret))) && self.temp_array_slice(arena, id, sc)) || (!st.intra.is_empty() && self.intra_expr_escapes(arena, id, sc, st))) {
+        if ret_pos && !st.diverged && sc.esc_ret && (esc || self.ret_view_escapes(arena, id, sum, sc, st) || (!st.intra.is_empty() && self.intra_expr_escapes(arena, id, sc, st))) {
             self.emit_e122(sc, span, DANGLING_RETURN.into());
         }
         esc
@@ -328,15 +317,15 @@ impl Checker<'_> {
                 self.plan_arg_address(arena, sc, sum, id, pi, place);
             }
             self.plan_arg_view(arena, sc, sum, id, i, a.value);
-            let pt = self.array_param_type(a.value, callee, res.as_ref(), pi);
-            let view = self.coercion_dest(a.value, pt) == Dest::Read;
+            let pt = self.view_param_type(a.value, callee, res.as_ref(), pi);
+            self.plan_owner_view(arena, sc, sum, id, i, a.value, pt);
+            let view = self.is_borrowed_view(a.value, pt);
             let later_exit = args[i + 1..].iter().any(|x| super::fstr::may_exit(arena, x.value));
             let prev_aa = std::mem::replace(&mut sc.auto.allowed_addr, self.allow_close_addr(arena, res.as_ref(), pi, a.value, later_exit, sum));
-            let mut ae = if view {
-                self.safety_expr(arena, a.value, sum, sc, st, Dest::Read)
-            } else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
+            let mut ae = if view { self.safety_expr(arena, a.value, sum, sc, st, self.view_dest(a.value, pt, sum)) }
+                else { self.operand(arena, a.value, sum, sc, st, i + 1 < args.len()) };
             sc.auto.allowed_addr = prev_aa;
-            if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae, sc, st); }
+            if pt != NO_TY { ae = self.stored_escape(arena, a.value, pt, ae, sum, sc, st); }
             if track { arg_owns.push(self.binding_owners(arena, a.value, if view { pt } else { NO_TY }, sum, sc, st)); }
             any_esc |= ae;
             arg_escs.push(ae);
@@ -440,6 +429,8 @@ impl Checker<'_> {
                     self.close_argument(arena, id, args[ai].value, func, pi+1, span, sum, sc, st);
                 }
             }
+            let pt = self.fns[func.0 as usize].params.get(pi).map_or(NO_TY, |p| p.1);
+            self.check_call_temp_owner_view(arena, func, pi + 1, args[ai].value, pt, sum, sc);
             if ae && self.is_format_view_ty(at) && matches!(arena.get_expr(args[ai].value).0, Expr::FStr(_))
                 && self.reject_format_view(arena, sc, sum, (func, pi + 1), recv.map(|r| r.0), args[ai].value) { continue; }
             if pi >= 63 && self.wide_forward(arena, id, args[ai].value, &arg_owns[ai], sum, sc) {

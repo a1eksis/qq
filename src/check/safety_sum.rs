@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct FlowCtx<'a> {
     pub rb: FlowInputs<'a>, pub ra: &'a [u64], pub sm: &'a [Box<[u64]>], pub sm_a: &'a [Box<[u64]>], pub sg: &'a [u64], pub cl: &'a [u64], pub clp: &'a [u64], pub mp: &'a [u64], pub am: &'a [u64], pub bm: &'a [u64],
     pub is_ar: &'a [bool], pub has_ar: &'a [bool], pub fg: &'a FxMap<TyId, u64>,
-    pub record: Option<StmtId>,
+    pub record: Option<StmtId>, pub ret_ty: TyId,
     pub env: FxMap<String, (u64, u64)>, pub direct: FxMap<String, u64>, pub pts: FxMap<String, FxSet<String>>, pub glob_locals: FxSet<String>, pub field_ptrs: FxSet<String>, pub interior_ptrs: FxSet<String>, pub non_interior_ptrs: FxSet<String>,
     pub cap_env: Vec<(u64, u64)>, pub cap_dir: Vec<u64>, pub cap_glob: Vec<bool>, pub cap_write_b: Vec<u64>, pub cap_write_a: Vec<u64>, pub addr_caps: u64, pub in_lambda: bool,
     pub all_params: u64, pub mut_slots: u64, pub record_vec: u64, pub has_alloc: bool, pub in_trust: bool, pub in_arena_trust: bool,
@@ -68,7 +68,7 @@ impl Checker<'_> {
     // An implicit array view borrows the same place as value[..]. A fixed-array
     // destination still copies the elements. Evaluate the source exactly once.
     fn binding_flow(&self, arena: &Arena, id: ExprId, ty: TyId, local: bool, fl: &mut FlowCtx<'_>) -> (u64, u64) {
-        if self.array_view(id, ty) { return self.addr_flow(arena, id, fl, true); }
+        if self.borrow_view(id, ty) { return self.addr_flow(arena, id, fl, true); }
         let v = self.expr_flow(arena, id, fl);
         // A copied implicit scalar, like a named field read, does not borrow its receiver.
         if local && self.numeric_element(self.expr_ty[id.0 as usize], false)
@@ -96,7 +96,7 @@ impl Checker<'_> {
             let is_t = tail && i + 1 == stmts.len();
             last = match arena.get_stmt(sid).0 {
                 Stmt::Expr(e) => {
-                    let v = self.expr_flow(arena, *e, fl);
+                    let v = if is_t && fl.ret_ty != NO_TY && self.borrow_view(*e, fl.ret_ty) { self.addr_flow(arena, *e, fl, true) } else { self.expr_flow(arena, *e, fl) };
                     if is_t { let pv = promote_arena(fl, v); fl.ret |= pv.0; fl.ret_a |= pv.1; }
                     v
                 }
@@ -178,14 +178,14 @@ impl Checker<'_> {
                     (0, 0)
                 }
                 Stmt::Return(val) => {
-                    if let Some(v) = val { let m = self.expr_flow(arena, *v, fl); let pm = promote_arena(fl, m); fl.ret |= pm.0; fl.ret_a |= pm.1; }
+                    if let Some(v) = val { let m = if fl.ret_ty != NO_TY && self.borrow_view(*v, fl.ret_ty) { self.addr_flow(arena, *v, fl, true) } else { self.expr_flow(arena, *v, fl) }; let pm = promote_arena(fl, m); fl.ret |= pm.0; fl.ret_a |= pm.1; }
                     fl.ret_close |= fl.close; fl.close = 0; (0, 0)
                 }
                 Stmt::Fail(_) | Stmt::Break | Stmt::Continue => { fl.ret_close |= fl.close; fl.close = 0; (0, 0) }
                 Stmt::Guard { cond, action } => {
                     let _ = self.expr_flow(arena, *cond, fl);
                     let cg = fl.close;
-                    if let GuardAction::Return(Some(v)) = action { let m = self.expr_flow(arena, *v, fl); let pm = promote_arena(fl, m); fl.ret |= pm.0; fl.ret_a |= pm.1; }
+                    if let GuardAction::Return(Some(v)) = action { let m = if fl.ret_ty != NO_TY && self.borrow_view(*v, fl.ret_ty) { self.addr_flow(arena, *v, fl, true) } else { self.expr_flow(arena, *v, fl) }; let pm = promote_arena(fl, m); fl.ret |= pm.0; fl.ret_a |= pm.1; }
                     fl.ret_close |= fl.close; fl.close = cg; (0, 0)
                 }
                 Stmt::If { cond_bind, cond, then_body, elifs, else_body } => self.if_flow(arena, cond_bind.as_deref(), *cond, then_body, elifs, else_body, fl, is_t),
@@ -273,7 +273,7 @@ impl Checker<'_> {
             }
             Expr::Cast { inner: i, .. } => {
                 let ty = self.expr_ty[id.0 as usize];
-                let m = if self.array_view(*i, ty) { self.addr_flow(arena, *i, fl, true) } else { self.expr_flow(arena, *i, fl) };
+                let m = if self.borrow_view(*i, ty) { self.addr_flow(arena, *i, fl, true) } else { self.expr_flow(arena, *i, fl) };
                 if m != (0, 0) && ty != NO_TY && contains_mut_ptr(&self.types, ty, &mut Vec::new()) { fl.mut_slots |= m.0 | m.1; }
                 m
             }
@@ -295,7 +295,7 @@ impl Checker<'_> {
                 es.iter().fold((0, 0), |a, &e| or_pair(a, self.binding_flow(arena, e, ty, true, fl)))
             }
             Expr::StructLit { fields, .. } => fields.iter().enumerate().fold((0, 0), |a, (i, f)| {
-                let dst = self.array_field_type(arena, id, i, f);
+                let dst = self.view_field_type(arena, id, i, f);
                 or_pair(a, self.binding_flow(arena, f.value, dst, self.expr_iface_box.contains_key(&f.value), fl))
             }),
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => self.if_flow(arena, cond_bind.as_deref(), *cond, then_body, elifs, else_body, fl, false),
@@ -460,10 +460,11 @@ impl Checker<'_> {
             else if has_r { fl.close |= 1; fl.close_p |= fcp & 1; }
         }
         for (ai, a) in args.iter().enumerate() {
-            let am = self.expr_flow(arena, a.value, fl);
+            let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+            let pt = self.fns[fi].params.get(pi).map_or(NO_TY, |p| p.1);
+            let am = if self.borrow_view(a.value, pt) { self.addr_flow(arena, a.value, fl, true) } else { self.expr_flow(arena, a.value, fl) };
             let au = am.0 | am.1;
             let ad = self.dst_slot_mask(arena, a.value, au);
-            let pi = self.call_arg_order.get(&id).and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             let slot = pi.min(62) + 1;
             let bit = 1u64 << slot;
             if pi >= 63 { hi_all |= au; }
@@ -478,9 +479,7 @@ impl Checker<'_> {
                 else if ad & fl.record_vec != 0 && !self.record_vector(self.expr_ty[a.value.0 as usize]) { fl.backing_m |= ad & fl.record_vec; }
             }
             if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
-            if fc & bit != 0 {
-                self.flow_close_arg(arena, id, a.value, fl, fcp & bit != 0);
-            }
+            if fc & bit != 0 { self.flow_close_arg(arena, id, a.value, fl, fcp & bit != 0); }
         }
         for d in 0..fl.sm[fi].len().max(fl.sm_a[fi].len()) {
             let (mut r0, mut ra) = (fl.sm[fi].get(d).copied().unwrap_or(0), fl.sm_a[fi].get(d).copied().unwrap_or(0));

@@ -551,6 +551,6 @@ save(s str) uses state: saved=s
 relay(s str) uses state: save(s)
 main() uses state alloc: relay(f"value {1}")
 """, selfhost_strict=True),
-    Case("format_argument_owner", "temporal", "check", "err:E116", """main() uses io alloc { b=f"{1}"; puts(b) }
-""", selfhost_strict=True),
+    Case("format_argument_owner", "temporal", "run", "pass", """main() uses io alloc { b=f"{1}"; assert(b=="1"); puts(b) }
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

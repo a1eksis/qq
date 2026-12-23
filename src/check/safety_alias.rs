@@ -206,8 +206,8 @@ impl Checker<'_> {
         let start = muts.len();
         if !arena_arg && self.call_arg_is_mut(callee, res, pi) {
             self.push_arg_borrows(arena, id, true, sum, sc, st, muts);
-            let dest = self.array_param_type(id, callee, res, pi);
-            if self.array_view(id, dest) { self.push_keys(arena, id, true, sc, st, muts); }
+            let dest = self.view_param_type(id, callee, res, pi);
+            if self.borrow_view(id, dest) { self.push_keys(arena, id, true, sc, st, muts); }
         } else if self.is_escape_expr_ty(id) {
             self.push_arg_borrows(arena, id, false, sum, sc, st, muts);
         }
@@ -391,9 +391,10 @@ impl Checker<'_> {
             let pi = order.and_then(|o| o.get(ai).copied()).unwrap_or(ai);
             let aslot = matches!(res, Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. }) if !sum.closes_slot(*f, pi + 1) && !sum.arena_mutates_slot(*f, pi + 1) && !self.in_ar_place(arena, &sum.is_ar, a.value));
             // A callee may close a transferred owner while reading another argument.
-            let pt = self.array_param_type(a.value, callee, res, pi);
-            let view = self.array_view(a.value, pt);
-            let moved = sum.is_move_expr(&self.types, &self.expr_ty, a.value) && !(view && self.is_local_expr(a.value));
+            let pt = self.view_param_type(a.value, callee, res, pi);
+            let view = self.borrow_view(a.value, pt);
+            let moved = sum.is_move_expr(&self.types, &self.expr_ty, a.value)
+                && !(view && (self.is_local_expr(a.value) || self.owner_view(a.value, pt)));
             let exclusive = self.call_arg_is_mut(callee, res, pi) || moved;
             groups.push(self.alias_operand(ctx, sc, (a.value, pt), exclusive, false, aslot, known));
         }

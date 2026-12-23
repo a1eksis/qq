@@ -15,12 +15,19 @@ SCALARS = (("flag", "bool"), ("byte", "byte"), ("signed_byte", "i8"),
            ("half", "half"), ("signed_half", "i16"), ("word", "word"),
            ("signed_word", "i32"), ("wide", "uint"), ("signed_wide", "int"),
            ("single", "f32"), ("double", "f64"))
-SOURCE = "mut _seed int=41\n" + "".join(f"as_{name}(x {ty}) {ty}: x\n" for name, ty in SCALARS) + """
+SOURCE = "import std/math\nmut _seed int=41\n" + "".join(f"as_{name}(x {ty}) {ty}: x\n" for name, ty in SCALARS) + """
 seed() int uses state: _seed
 set_seed(x int) uses state: _seed=x
+mag64(b uint) uint: math.f64_bits(math.abs(math.f64_from_bits(b)))
+mag32(b word) word:
+ x f32=0
+ trust { memcpy(&x,&b,4) }
+ x=math.abs_f32(x)
+ trust { memcpy(&b,&x,4) }
+ b
 main() {}
 """
-EXPORTS = [f"as_{name}" for name, _ in SCALARS] + ["seed", "set_seed"]
+EXPORTS = [f"as_{name}" for name, _ in SCALARS] + ["seed", "set_seed", "mag64", "mag32"]
 
 
 def build(qq: Path, target: str, release: bool, out: Path, source: Path, exports=EXPORTS, verify=False, simd=False):
@@ -246,6 +253,13 @@ for(const name of ['single','double']){
 }
 assert.equal(api.as_single(1+2**-24),Math.fround(1+2**-24));
 assert.equal(api.as_double(1+2**-24),1+2**-24);
+// Pass raw bits so JS cannot quiet a signaling NaN at the call boundary.
+assert.equal(api.mag64(0x8000000000000000n),0n);
+assert.equal(api.mag64(0xfff0000000000123n),0x7ff0000000000123n);
+assert.equal(api.mag32(0x80000000),0);
+assert.equal(api.mag32(0xff800000),0x7f800000);
+assert.equal(api.mag32(0xff800123),0x7fc00123);
+assert.equal(api.mag32(0x80000001),1);
 assert.equal(api.set_seed(99n),undefined);assert.equal(api.seed(),99n);
 assert.throws(()=>api.as_wide(),TypeError);assert.throws(()=>api.as_wide(1n,2n),TypeError);
 console.log('scalar ABI edge cases passed');

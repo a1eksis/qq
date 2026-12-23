@@ -413,15 +413,29 @@ _emit_call(g *WGen, eid uint, ex Expr, dst uint):
  if ci.rk == tys.RK_BUILTIN { wasm_cond.emit_bi(g, ex, ei.ty, ci.r1, ci.r2, dst); return }
  if ci.rk == tys.RK_ENUM_VAL { _emit_enum_call(g, ex, ei, ci.r1, ci.r2, dst); return }
  wasm_iface.emit_ind_call(g, ex, ci.ty, dst)
-_sqrt_kind(sm *tys.Sema, fid uint) uint:
- f = &sm.fns[fid]; if f.recv != NO || f.par_n != 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return 0
- mn = sm.ctx.mods[f.module].name; pt = sm.fparams[f.par_s].ty; if (mn != "math" && mn != "std_math" && mn != "std/math") || pt != f.ret: return 0
- if pt == tys.T_F64 && f.name == "sqrt": 2 elif pt == tys.T_F32 && f.name == "sqrt_f32": 1 else: 0
-_emit_sqrt_i64(g *WGen, av uint, dbl bool) uses alloc mem:
- emit_fval(g, av, dbl); wasm_enc.op(&g.b, if dbl: 0x9f else: 0x91); box_fval(g, dbl); ltee(&g.b, g.t0); i64c(&g.b, if dbl: 0x7ff8000000000000 else: 0x7fc00000)
+_emit_unary_math(g *WGen, fid, av uint) bool uses alloc mem:
+ sm = g.sm; f = &sm.fns[fid]
+ if f.recv != NO || f.par_n != 1 || f.fallible || f.req_n != 0 || f.ens_n != 0 || f.module >= sm.ctx.mods.len || !sm.ctx.mods[f.module].is_std: return false
+ if !(sm.ctx.mods[f.module].name in "math","std_math","std/math"): return false
+ pt = sm.fparams[f.par_s].ty; dbl = pt == tys.T_F64
+ // Both f64 and uint travel as raw i64 bits after argument coercion.
+ if (dbl && f.ret == tys.T_U64 && f.name == "f64_bits") || (pt == tys.T_U64 && f.ret == tys.T_F64 && f.name == "f64_from_bits"):
+  emit_coerce(g, av, pt, NO); return true
+ if pt != f.ret: return false
+ if (dbl && (f.name in "abs","abs_f")) || (pt == tys.T_F32 && f.name == "abs_f32"):
+  emit_fval(g, av, dbl); wasm_enc.op(&g.b, if dbl: F64_ABS else: F32_ABS); box_fval(g, dbl)
+  // The f32 library path quiets signaling NaNs on promotion. Preserve the payload.
+  if !dbl:
+   ltee(&g.b, g.t0); i64c(&g.b, 0x00400000); wasm_enc.op(&g.b, I64_OR)
+   lget(&g.b, g.t0); lget(&g.b, g.t0); i64c(&g.b, 0x7f800000); wasm_enc.op(&g.b, I64_GT_U); wasm_enc.op(&g.b, SELECT)
+  return true
+ if !((dbl && f.name == "sqrt") || (pt == tys.T_F32 && f.name == "sqrt_f32")): return false
+ emit_fval(g, av, dbl); wasm_enc.op(&g.b, if dbl: F64_SQRT else: F32_SQRT); box_fval(g, dbl); ltee(&g.b, g.t0); i64c(&g.b, if dbl: 0x7ff8000000000000 else: 0x7fc00000)
  lget(&g.b, g.t0); i64c(&g.b, if dbl: 0x7fffffffffffffff else: 0x7fffffff); wasm_enc.op(&g.b, I64_AND); i64c(&g.b, if dbl: 0x7ff0000000000000 else: 0x7f800000); wasm_enc.op(&g.b, I64_LE_U); wasm_enc.op(&g.b, SELECT)
+ true
 _emit_fn_call(g *WGen, ex Expr, ei, ci tys.ExprInfo, dst uint):
- fid = ci.r1; if ci.rk == tys.RK_FN && ex.ival == 1 { sk = _sqrt_kind(g.sm, fid); if sk != 0 { _emit_sqrt_i64(g, g.sm.ctx.cargs[ex.d].val, sk == 2); return } }
+ fid = ci.r1
+ if ci.rk == tys.RK_FN && ex.ival == 1 && _emit_unary_math(g, fid, g.sm.ctx.cargs[ex.d].val): return
  f = g.sm.fns[fid]; hs = has_sret_ty(g.sm, f.ret); sd = if hs: (if dst != NO: dst else: alloc_tmp_ty(g, f.ret)) else: 0
  if hs: fp_addr(g, sd)
  if ci.rk == tys.RK_METHOD { if ci.r2 != 0: wasm_reg.ld_self(g) else { base = g.sm.ctx.exprs[ex.a].a; if g.sm.is_ptr(g.sm.einfo[base].ty): emit_val(g, base, NO) else: emit_addr(g, base) } }

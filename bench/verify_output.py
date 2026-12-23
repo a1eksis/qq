@@ -351,6 +351,55 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
     run_probe(probe_exe, "riscv64-linux", rv64_test_elf(alias_union),
               td, "joined_alias_union_overflow", "untracked store may overwrite RV64 saved register")
 
+    # Adversarial soundness probes for interval/escape tracking:
+    # 1. Joined local pointers [-32, -16] with +8 store offset overwrite saved ra at -8.
+    join_local_off = [addi(2, 2, -32), sd(1, 2, 24), beq(10, 0, 12), addi(5, 2, 0), jal(0, 8),
+                      addi(5, 2, 16), sd(0, 5, 8), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(join_local_off),
+              td, "joined_local_offset_overwrites_saved", "untracked store may overwrite RV64 saved register")
+    # 2. Passing a saved-register slot pointer directly in a0 to a call, then storing via returned a0.
+    call_saved_arg = [addi(2, 2, -16), sd(1, 2, 8), sd(9, 2, 0), addi(10, 2, 0), jal(1, 24),
+                      sd(0, 10, 0), ld(9, 2, 0), ld(1, 2, 8), addi(2, 2, 16), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(call_saved_arg),
+              td, "call_escapes_saved_reg_arg", "untracked store may overwrite RV64 saved register")
+    # 3. Bitwise ori on a saved-slot pointer must not launder provenance.
+    ori_saved = [addi(2, 2, -16), sd(1, 2, 8), addi(5, 2, 8), (5 << 15) | (6 << 12) | (5 << 7) | 0x13,
+                 sd(0, 5, 0), ld(1, 2, 8), addi(2, 2, 16), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(ori_saved),
+              td, "ori_on_saved_slot_ptr", "untracked store may overwrite RV64 saved register")
+    # 4. Escaping a struct base below a slot that holds &saved_ra must still poison calls.
+    struct_saved_esc = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 24), sd(5, 2, 8), addi(10, 2, 0),
+                        jal(1, 20), sd(0, 10, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067, 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(struct_saved_esc),
+              td, "struct_field_escapes_saved_ptr", "untracked store may overwrite RV64 saved register")
+    # 5. Late save overlapping a previously joined local-pointer interval must still reject stores.
+    late_save_bound = [addi(2, 2, -32), sd(1, 2, 24), beq(10, 0, 12), addi(5, 2, 0), jal(0, 8),
+                       addi(5, 2, 16), sd(9, 2, 16), sd(0, 5, 0), ld(9, 2, 16), ld(1, 2, 24),
+                       addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(late_save_bound),
+              td, "late_save_overlaps_bound_ptr", "untracked store may overwrite RV64 saved register")
+    # 6. Indirect store of &saved_ra through a bounded local pointer into a stack slot, then reload and store.
+    bound_store_saved = [addi(2, 2, -32), sd(1, 2, 24), beq(10, 0, 12), addi(5, 2, 8), jal(0, 8),
+                         addi(5, 2, 0), addi(6, 2, 24), sd(6, 5, 0), ld(7, 2, 0), sd(0, 7, 0),
+                         ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(bound_store_saved),
+              td, "bound_store_saved_ptr_roundtrip", "untracked store may overwrite RV64 saved register")
+    # 7. Bitwise ori on a non-saved local stack pointer can reach a saved slot and must not drop provenance.
+    ori_local_to_saved = [addi(2, 2, -32), sd(1, 2, 24), addi(5, 2, 0),
+                          (24 << 20) | (5 << 15) | (6 << 12) | (5 << 7) | 0x13,
+                          sd(0, 5, 0), ld(1, 2, 24), addi(2, 2, 32), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(ori_local_to_saved),
+              td, "ori_on_local_ptr_reaches_saved", "untracked store may overwrite RV64 saved register")
+    # 8. Narrow store overlapping an overflowed bounded local-pointer slot must poison ovf_kind to unbounded.
+    def sb(rs2, rs1, imm):
+        u = imm & 0xFFF
+        return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((u & 31) << 7) | 0x23
+    ovf_narrow = [addi(2, 2, -512), sd(8, 2, 504), addi(5, 2, 256)]
+    ovf_narrow += [sd(5, 2, off) for off in range(0, 136, 8)]
+    ovf_narrow += [sb(0, 2, 128), ld(6, 2, 128), sd(10, 6, 0), ld(8, 2, 504), addi(2, 2, 512), 0x00008067]
+    run_probe(probe_exe, "riscv64-linux", rv64_test_elf(ovf_narrow),
+              td, "narrow_store_poisons_ovf_slot", "untracked store may overwrite RV64 saved register")
+
     # Catch a 24-byte frame and a missing s0 restore.
     frame_idx = next(i for i, w in enumerate(words)
                      if (w & 0x707F) == 0x0013 and ((w >> 7) & 31) == 2
@@ -370,6 +419,42 @@ def mutate_rv64(probe_exe: Path, raw: bytes, foff: int, fsz: int, td: Path):
     bad_s1 = (words[write_a0] & ~(31 << 7)) | (9 << 7)
     run_probe(probe_exe, "riscv64-linux", with_patch([(write_a0, bad_s1)]), td,
               "unsaved_s1_clobber", "clobbered unsaved RV64 callee-saved register")
+
+
+def check_rv64_sret_and_std(qq, env, td):
+    src = td / "rv64_sret_std.qq"
+    src.write_text(
+        "import std/url\n"
+        "import std/yaml\n"
+        "import std/regex\n"
+        "_read(p *uint) uint:\n"
+        " acc = *p\n"
+        " for i..4: acc += i\n"
+        " acc\n"
+        "_f(s str, c bool) str:\n"
+        " a uint = 1; b uint = 2; p = &a\n"
+        " if c: p = &b\n"
+        " _ = _read(p)\n"
+        " s\n"
+        "main() int uses alloc:\n"
+        " _ = _f(\"abcdef\", true)\n"
+        " _ = _f(\"abcdef\", false)\n"
+        " u = url.parse(\"https://example.com/a?x=1\") !_ { return 1 }\n"
+        " if u.host != \"example.com\": return 2\n"
+        " d = yaml.parse(\"k: v\\n\") !_ { return 3 }\n"
+        " _ = d\n"
+        " r = regex.compile(\"ab+c\") !_ { return 4 }\n"
+        " ok = r.is_match(\"abbc\")\n"
+        " r.close()\n"
+        " if ok: 0 else: 5\n"
+    )
+    for rel in (True, False):
+        out = td / ("rv64_sret_std_rel" if rel else "rv64_sret_std_dbg")
+        cmd = [qq, "build", "-t", "riscv64-linux", "--verify-output", "-o", str(out), str(src)]
+        if rel:
+            cmd.insert(2, "--release")
+        subprocess.run(cmd, env=env, check=True)
+    print("  PASS riscv64-linux  : sret + std/{url,yaml,regex} verified (release + debug)!")
 
 
 def check_rv64_fp_rtz(qq, env, td):
@@ -1220,6 +1305,7 @@ def main():
         check_rv64_fp_rtz(qq, env, td)
         check_rv64_sync_atomic(qq, env, td, probe_exe)
         check_rv64_trap_noreturn(qq, env, td)
+        check_rv64_sret_and_std(qq, env, td)
 
         # 3. Receipt determinism across two separate directories + zero absolute host path leaks + stdout `-`
         out_a = td / "det_a"; out_b = td / "det_b"

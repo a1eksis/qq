@@ -10,13 +10,21 @@ pkg struct RvState:
  sv, dirty uint
  slots int[13]
  addr_valid uint
+ addr_bound uint
  addr_maybe uint
- addr_off int[32]
+ addr_lo int[32]
+ addr_hi int[32]
  addr_uncertain bool
  mem_n uint
  mem_addr int[16]
- mem_value int[16]
+ mem_lo int[16]
+ mem_hi int[16]
  mem_kind byte[16]
+ ovf_kind byte
+ ovf_lo int
+ ovf_hi int
+ ovf_alo int
+ ovf_ahi int
 
 pkg rv_cs_idx(r uint) uint:
  if r == 1: 0
@@ -43,8 +51,32 @@ pkg rv_addr(st *RvState, r uint) (bool, int):
  if r == 2: return (true, st.sp)
  if r == 8 && st.fp_ok: return (true, st.fp)
  if r == 31 && st.t6_ok: return (true, st.t6)
- if (st.addr_valid & (1 << r)) != 0: return (true, st.addr_off[r])
+ if (st.addr_valid & (1 << r)) != 0: return (true, st.addr_lo[r])
  (false, 0)
+
+/// Returns address provenance kind (0=non-stack, 1=exact, 2=unbounded maybe, 3=bounded) and [lo, hi].
+pkg rv_reg_info(st *RvState, r uint) (byte, int, int):
+ ok, off = rv_addr(st, r)
+ if ok: return (1, off, off)
+ bit = 1 << r
+ if (st.addr_maybe & bit) != 0: return (2, 0, 0)
+ if (st.addr_bound & bit) != 0: return (3, st.addr_lo[r], st.addr_hi[r])
+ (0, 0, 0)
+
+pkg rv_set_reg(st *RvState, rd uint, kind byte, lo, hi int):
+ if rd == 0: return
+ bit = 1 << rd
+ st.addr_valid &= ~bit; st.addr_bound &= ~bit; st.addr_maybe &= ~bit
+ if rd == 8: st.fp_ok = false
+ if rd == 31: st.t6_ok = false
+ if kind == 1:
+  if rd == 8 { st.fp = lo; st.fp_ok = true }
+  elif rd == 31 { st.t6 = lo; st.t6_ok = true }
+  else { st.addr_valid |= bit; st.addr_lo[rd] = lo; st.addr_hi[rd] = lo }
+ elif kind == 3:
+  st.addr_bound |= bit; st.addr_lo[rd] = lo; st.addr_hi[rd] = hi
+ elif kind == 2:
+  st.addr_maybe |= bit
 
 pkg rv_add_off(base, imm int) (bool, int):
  min = -0x7fff_ffff_ffff_ffff - 1; max = 0x7fff_ffff_ffff_ffff as int
@@ -52,28 +84,104 @@ pkg rv_add_off(base, imm int) (bool, int):
  if imm < 0 && base < min - imm: return (false, 0)
  (true, base + imm)
 
-pkg rv_mem_store(st *RvState, addr, width int, kind byte, value int):
+pkg rv_overlaps_saved(st *RvState, lo, hi, width int) bool:
+ for i..13:
+  if (st.sv & (1 << i)) != 0 && lo < st.slots[i] + 8 && st.slots[i] < hi + width: return true
+ false
+
+pkg rv_save_floor(st *RvState) int:
+ fl = 0 as int
+ for i..13:
+  if (st.sv & (1 << i)) != 0 && st.slots[i] < fl: fl = st.slots[i]
+ fl
+
+pkg rv_join_kind(sp, floor int, k1 byte, l1, h1 int, k2 byte, l2, h2 int) (byte, int, int):
+ if k1 == 2 || k2 == 2: return (2, 0, 0)
+ if k1 == 0:
+  if k2 == 0: return (0, 0, 0)
+  if l2 < sp || h2 >= 0: return (2, 0, 0)
+  return (3, l2, h2)
+ if k2 == 0:
+  if l1 < sp || h1 >= 0: return (2, 0, 0)
+  return (3, l1, h1)
+ if k1 == 1 && k2 == 1 && l1 == l2: return (1, l1, l1)
+ lo = if l1 < l2: l1 else: l2
+ hi = if h1 > h2: h1 else: h2
+ if lo < sp || hi >= 0: return (2, 0, 0)
+ if k1 == 3 && k2 == 3:
+  if lo < l1: lo = sp
+  if hi > h1:
+   ceil = floor - 8
+   if floor < 0 && hi <= ceil && h1 < ceil: hi = ceil
+   else: return (2, 0, 0)
+ (3, lo, hi)
+
+pkg rv_ovf_add(st *RvState, alo, ahi int, kind byte, lo, hi int):
+ if kind == 0: return
+ if st.ovf_kind == 0 { st.ovf_alo = alo; st.ovf_ahi = ahi }
+ else { if alo < st.ovf_alo: st.ovf_alo = alo; if ahi > st.ovf_ahi: st.ovf_ahi = ahi }
+ if st.ovf_kind == 2: return
+ if kind == 2 || lo < st.sp || hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0; return }
+ if st.ovf_kind == 0 { st.ovf_kind = 3; st.ovf_lo = lo; st.ovf_hi = hi; return }
+ if lo < st.ovf_lo: st.ovf_lo = lo
+ if hi > st.ovf_hi: st.ovf_hi = hi
+
+pkg rv_mem_store(st *RvState, addr, width int, kind byte, lo, hi int):
  i = 0
  while i < st.mem_n:
   old = st.mem_addr[i]
   if addr < old + 8 && old < addr + width:
    if addr == old && width == 8:
-    if kind == 0 { st.mem_n--; st.mem_addr[i] = st.mem_addr[st.mem_n]; st.mem_value[i] = st.mem_value[st.mem_n]; st.mem_kind[i] = st.mem_kind[st.mem_n] }
-    else { st.mem_kind[i] = kind; st.mem_value[i] = value }
+    if kind == 0 { st.mem_n--; st.mem_addr[i] = st.mem_addr[st.mem_n]; st.mem_lo[i] = st.mem_lo[st.mem_n]; st.mem_hi[i] = st.mem_hi[st.mem_n]; st.mem_kind[i] = st.mem_kind[st.mem_n] }
+    else { st.mem_kind[i] = kind; st.mem_lo[i] = lo; st.mem_hi[i] = hi }
     return
    st.mem_kind[i] = 2
   i++
+ if st.ovf_kind == 3 && width < 8 && addr < st.ovf_ahi + 8 && st.ovf_alo < addr + width:
+  st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
  if kind != 0:
-  if st.mem_n == 16 { st.addr_uncertain = true; return }
-  st.mem_addr[st.mem_n] = addr; st.mem_value[st.mem_n] = value; st.mem_kind[st.mem_n] = kind; st.mem_n++
+  if st.mem_n == 16 { rv_ovf_add(st, addr, addr, kind, lo, hi); return }
+  st.mem_addr[st.mem_n] = addr; st.mem_lo[st.mem_n] = lo; st.mem_hi[st.mem_n] = hi; st.mem_kind[st.mem_n] = kind; st.mem_n++
 
-pkg rv_mem_load(st *RvState, addr, width int) (byte, int):
+pkg rv_mem_store_bound(st *RvState, slo, shi, width int, kind byte, lo, hi int):
+ for i..st.mem_n:
+  old = st.mem_addr[i]
+  if slo < old + 8 && old < shi + width:
+   if width == 8:
+    nk, nl, nh = rv_join_kind(st.sp, rv_save_floor(st), st.mem_kind[i], st.mem_lo[i], st.mem_hi[i], kind, lo, hi)
+    st.mem_kind[i] = nk; st.mem_lo[i] = nl; st.mem_hi[i] = nh
+   else: st.mem_kind[i] = 2
+ if st.ovf_kind == 3 && width < 8 && slo < st.ovf_ahi + 8 && st.ovf_alo < shi + width:
+  st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0
+ if kind != 0:
+  if width == 8: rv_ovf_add(st, slo, shi, kind, lo, hi)
+  else: rv_ovf_add(st, slo, shi, 2, 0, 0)
+
+pkg rv_mem_load(st *RvState, addr, width int) (byte, int, int):
  for i..st.mem_n:
   old = st.mem_addr[i]
   if addr < old + 8 && old < addr + width:
-   if addr == old && width == 8 && st.mem_kind[i] == 1: return (1, st.mem_value[i])
-   return (2, 0)
- (0, 0)
+   if addr == old && width == 8:
+    if st.mem_kind[i] == 1: return (1, st.mem_lo[i], st.mem_hi[i])
+    if st.mem_kind[i] == 3: return (3, st.mem_lo[i], st.mem_hi[i])
+   return (2, 0, 0)
+ if st.ovf_kind != 0 && addr < st.ovf_ahi + 8 && st.ovf_alo < addr + width:
+  if width == 8 && st.ovf_kind != 2: return (3, st.ovf_lo, st.ovf_hi)
+  return (2, 0, 0)
+ (0, 0, 0)
+
+pkg rv_mem_load_bound(st *RvState, slo, shi, width int) (byte, int, int):
+ rk byte = 0; rlo int = 0; rhi int = 0
+ for i..st.mem_n:
+  old = st.mem_addr[i]
+  if slo < old + 8 && old < shi + width:
+   mk = if width == 8: st.mem_kind[i] else: 2 as byte
+   rk, rlo, rhi = rv_join_kind(st.sp, rv_save_floor(st), rk, rlo, rhi, mk, st.mem_lo[i], st.mem_hi[i])
+ if st.ovf_kind != 0 && slo < st.ovf_ahi + 8 && st.ovf_alo < shi + width:
+  ok = if width == 8: st.ovf_kind else: 2 as byte
+  rk, rlo, rhi = rv_join_kind(st.sp, rv_save_floor(st), rk, rlo, rhi, ok, st.ovf_lo, st.ovf_hi)
+ if rk == 1: rk = 3
+ (rk, rlo, rhi)
 
 pkg rv_t6_step(st *RvState, w uint):
  op = w & 0x7f
@@ -96,22 +204,65 @@ pkg rv_t6_step(st *RvState, w uint):
 
 pkg rv_call(st *RvState):
  st.addr_valid &= ~0xf003fce2
+ st.addr_bound &= ~0xf003fce2
  st.addr_maybe &= ~0xf003fce2
 
-pkg rv_escape_args(st *RvState):
- if (st.addr_maybe & 0x3fc00) != 0: st.addr_uncertain = true
-
-pkg rv_mem_escape(st *RvState):
- for i..st.mem_n:
-  for r..32:
-   arg = r >= 10 && r <= 17
-   if !arg: continue
-   if (st.addr_maybe & (1 << r)) != 0 { st.addr_uncertain = true; break }
-   known, addr = rv_addr(st, r)
-   if known && addr == st.mem_addr[i] { st.mem_kind[i] = 2; break }
-  if st.addr_uncertain: break
- if st.addr_uncertain:
+/// Models call argument escape without poisoning unrelated caller pointers when no saved-slot pointer escapes.
+pkg rv_call_escape(st *RvState):
+ any_stack = false; saved_esc = false
+ esc_k byte = 0; esc_lo int = 0; esc_hi int = 0
+ for r in 10..18:
+  k, lo, hi = rv_reg_info(st, r)
+  if k == 0: continue
+  any_stack = true
+  if k == 2 || rv_overlaps_saved(st, lo, hi, 1): saved_esc = true
+  else:
+   if esc_k == 0 { esc_k = 3; esc_lo = lo; esc_hi = hi }
+   else { if lo < esc_lo: esc_lo = lo; if hi > esc_hi: esc_hi = hi }
+ if any_stack:
+  if st.ovf_kind != 0:
+   ovf_hit = false; ovf_below = false
+   for r in 10..18:
+    k, lo, hi = rv_reg_info(st, r)
+    if k != 0:
+     if lo <= st.ovf_ahi + 7 && st.ovf_alo <= hi: ovf_hit = true
+     if lo <= st.ovf_ahi: ovf_below = true
+   if ovf_hit && (st.ovf_kind == 2 || rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1)): saved_esc = true
+   elif ovf_below && st.ovf_kind != 2 && rv_overlaps_saved(st, st.ovf_lo, st.ovf_hi, 1): saved_esc = true
+  for i..st.mem_n:
+   maddr = st.mem_addr[i]; mk = st.mem_kind[i]; hit = false; below = false
+   for r in 10..18:
+    k, lo, hi = rv_reg_info(st, r)
+    if k != 0:
+     if lo <= maddr && maddr <= hi: hit = true
+     if lo <= maddr: below = true
+   if hit && (mk == 2 || rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1)): saved_esc = true
+   elif below && mk != 2 && rv_overlaps_saved(st, st.mem_lo[i], st.mem_hi[i], 1): saved_esc = true
+ if saved_esc:
+  st.addr_uncertain = true
   for i..st.mem_n: st.mem_kind[i] = 2
+  if st.ovf_kind != 0: st.ovf_kind = 2
+  return
+ if !any_stack: return
+ for i..st.mem_n:
+  maddr = st.mem_addr[i]; hit = false
+  for r in 10..18:
+   k, lo, hi = rv_reg_info(st, r)
+   if k != 0 && lo <= maddr && maddr <= hi { hit = true; break }
+  if hit && st.mem_kind[i] != 2:
+   nlo = if st.mem_lo[i] < esc_lo: st.mem_lo[i] else: esc_lo
+   nhi = if st.mem_hi[i] > esc_hi: st.mem_hi[i] else: esc_hi
+   if nlo < st.sp || nhi >= 0: st.mem_kind[i] = 2
+   else { st.mem_kind[i] = 3; st.mem_lo[i] = nlo; st.mem_hi[i] = nhi }
+ if st.ovf_kind == 3:
+  ovf_hit = false
+  for r in 10..18:
+   k, lo, hi = rv_reg_info(st, r)
+   if k != 0 && lo <= st.ovf_ahi + 7 && st.ovf_alo <= hi { ovf_hit = true; break }
+  if ovf_hit:
+   if esc_lo < st.ovf_lo: st.ovf_lo = esc_lo
+   if esc_hi > st.ovf_hi: st.ovf_hi = esc_hi
+   if st.ovf_lo < st.sp || st.ovf_hi >= 0 { st.ovf_kind = 2; st.ovf_lo = 0; st.ovf_hi = 0 }
 
 pkg rv_save(st *RvState, idx uint, addr int) bool:
  bit = 1 << idx

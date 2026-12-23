@@ -1,7 +1,7 @@
 /// Independent post-codegen verifier for RV64IMAFD ELF images.
 /// Decodes instruction fields locally and never imports backend encoder logic.
 import verify_mc_a64: McVerifyRes
-import verify_mc_rv64_state: rv_sext, RvState, rv_cs_idx, rv_rd, rv_write, rv_addr, rv_add_off, rv_mem_store, rv_mem_load, rv_t6_step, rv_call, rv_escape_args, rv_mem_escape, rv_save, rv_restore, rv_check_ret, rv_bget
+import verify_mc_rv64_state.*
 
 struct _RvBr: site, target uint, call bool
 
@@ -127,8 +127,10 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
  n = size / 4
  vgen = vec.zeros<uint>(n); vsp = vec.zeros<int>(n); vfp = vec.zeros<int>(n); vt6 = vec.zeros<int>(n); vra = vec.zeros<uint>(n)
  vflags = vec.zeros<byte>(n); vt6_imm_ok = vec.zeros<byte>(n); vt6_imm = vec.zeros<int>(n); vsv = vec.zeros<uint>(n); vdirty = vec.zeros<uint>(n)
- vslots = vec.zeros<int>(n * 13); vaddr_valid = vec.zeros<uint>(n); vaddr_maybe = vec.zeros<uint>(n); vaddr_off = vec.zeros<int>(n * 32); vuncertain = vec.zeros<byte>(n); wl = vec.with_cap<RvState>(64)
- vmem_n = vec.zeros<byte>(n); vmem_kind = vec.zeros<byte>(n * 16); vmem_addr = vec.zeros<int>(n * 16); vmem_value = vec.zeros<int>(n * 16)
+ vslots = vec.zeros<int>(n * 13); vaddr_valid = vec.zeros<uint>(n); vaddr_bound = vec.zeros<uint>(n); vaddr_maybe = vec.zeros<uint>(n)
+ vaddr_lo = vec.zeros<int>(n * 32); vaddr_hi = vec.zeros<int>(n * 32); vuncertain = vec.zeros<byte>(n); wl = vec.with_cap<RvState>(64)
+ vmem_n = vec.zeros<byte>(n); vmem_kind = vec.zeros<byte>(n * 16); vmem_addr = vec.zeros<int>(n * 16); vmem_lo = vec.zeros<int>(n * 16); vmem_hi = vec.zeros<int>(n * 16)
+ vovf_kind = vec.zeros<byte>(n); vovf_lo = vec.zeros<int>(n); vovf_hi = vec.zeros<int>(n); vovf_alo = vec.zeros<int>(n); vovf_ahi = vec.zeros<int>(n)
  for fi..fns.len:
   entry = fns[fi]; gen = fi + 1
   wl.clear(); wl.push(RvState{pc=entry sp=0})
@@ -142,57 +144,76 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      break
     if vgen[pc] == gen:
      if vsp[pc] != st.sp: return _fail("inconsistent RV64 stack offset at control-flow merge", off + pc * 4)
-     prev_fp_ok = (vflags[pc] & 2) != 0; prev_t6_ok = (vflags[pc] & 4) != 0
-     if prev_fp_ok != st.fp_ok || (prev_fp_ok && vfp[pc] != st.fp) { st.fp_ok = false; st.addr_maybe |= 1 << 8 }
-     if prev_t6_ok != st.t6_ok || (prev_t6_ok && vt6[pc] != st.t6) { st.t6_ok = false; st.addr_maybe |= 1 << 31 }
-     prev_imm_ok = vt6_imm_ok[pc] != 0
-     if prev_imm_ok != st.t6_imm_ok || (prev_imm_ok && vt6_imm[pc] != st.t6_imm): st.t6_imm_ok = false
-     mem_changed = false; old_n = vmem_n[pc] as uint
-     for i..old_n:
-      addr = vmem_addr[pc * 16 + i]; found = false
-      for j..st.mem_n:
-       if st.mem_addr[j] == addr:
-        found = true
-        if vmem_kind[pc * 16 + i] != st.mem_kind[j] || (vmem_kind[pc * 16 + i] == 1 && vmem_value[pc * 16 + i] != st.mem_value[j]):
-         vmem_kind[pc * 16 + i] = 2; mem_changed = true
-        break
-      if !found && vmem_kind[pc * 16 + i] != 2 { vmem_kind[pc * 16 + i] = 2; mem_changed = true }
-     for j..st.mem_n:
-      found = false
-      for i..old_n:
-       if vmem_addr[pc * 16 + i] == st.mem_addr[j] { found = true; break }
-      if !found:
-       if old_n < 16:
-        vmem_addr[pc * 16 + old_n] = st.mem_addr[j]; vmem_value[pc * 16 + old_n] = st.mem_value[j]; vmem_kind[pc * 16 + old_n] = 2; old_n++; mem_changed = true
-       else: st.addr_uncertain = true
-     vmem_n[pc] = old_n as byte; st.mem_n = old_n
-     for i..st.mem_n:
-      st.mem_addr[i] = vmem_addr[pc * 16 + i]; st.mem_value[i] = vmem_value[pc * 16 + i]; st.mem_kind[i] = vmem_kind[pc * 16 + i]
      if vsv[pc] != st.sv: return _fail("inconsistent RV64 saved-register slots at control-flow merge", off + pc * 4)
      if vdirty[pc] != st.dirty: return _fail("inconsistent RV64 callee-saved writes at control-flow merge", off + pc * 4)
      same = true
      for i..13:
       if (st.sv & (1 << i)) != 0 && vslots[pc * 13 + i] != st.slots[i] { same = false; break }
      if !same: return _fail("inconsistent RV64 frame state at control-flow merge", off + pc * 4)
-     prev_valid = vaddr_valid[pc]; joined_valid = prev_valid & st.addr_valid
-     prev_maybe = vaddr_maybe[pc]; joined_maybe = prev_maybe | st.addr_maybe
+     prev_imm_ok = vt6_imm_ok[pc] != 0
+     if prev_imm_ok != st.t6_imm_ok || (prev_imm_ok && vt6_imm[pc] != st.t6_imm): st.t6_imm_ok = false
+     alias_changed = prev_imm_ok && !st.t6_imm_ok
+     prev_ovf_k = vovf_kind[pc]; prev_ovf_l = vovf_lo[pc]; prev_ovf_h = vovf_hi[pc]; prev_ovf_al = vovf_alo[pc]; prev_ovf_ah = vovf_ahi[pc]
+     in_ovf_k = st.ovf_kind; in_ovf_l = st.ovf_lo; in_ovf_h = st.ovf_hi; in_ovf_al = st.ovf_alo; in_ovf_ah = st.ovf_ahi
+     jovf_k, jovf_l, jovf_h = rv_join_kind(st.sp, rv_save_floor(&st), prev_ovf_k, prev_ovf_l, prev_ovf_h, in_ovf_k, in_ovf_l, in_ovf_h)
+     jovf_al = if prev_ovf_k == 0: in_ovf_al elif in_ovf_k == 0: prev_ovf_al elif prev_ovf_al < in_ovf_al: prev_ovf_al else: in_ovf_al
+     jovf_ah = if prev_ovf_k == 0: in_ovf_ah elif in_ovf_k == 0: prev_ovf_ah elif prev_ovf_ah > in_ovf_ah: prev_ovf_ah else: in_ovf_ah
+     if jovf_k != prev_ovf_k || (jovf_k != 0 && (jovf_al != prev_ovf_al || jovf_ah != prev_ovf_ah)) || (jovf_k != 0 && jovf_k != 2 && (jovf_l != prev_ovf_l || jovf_h != prev_ovf_h)): alias_changed = true
+     st.ovf_kind = jovf_k; st.ovf_lo = jovf_l; st.ovf_hi = jovf_h; st.ovf_alo = jovf_al; st.ovf_ahi = jovf_ah
+     old_n = vmem_n[pc] as uint
+     for i..old_n:
+      addr = vmem_addr[pc * 16 + i]; pk = vmem_kind[pc * 16 + i]; pl = vmem_lo[pc * 16 + i]; ph = vmem_hi[pc * 16 + i]
+      ck byte = 0; cl int = 0; ch int = 0
+      if in_ovf_k != 0 && addr < in_ovf_ah + 8 && in_ovf_al < addr + 8 { ck = in_ovf_k; cl = in_ovf_l; ch = in_ovf_h }
+      for j..st.mem_n:
+       if st.mem_addr[j] == addr { ck = st.mem_kind[j]; cl = st.mem_lo[j]; ch = st.mem_hi[j]; break }
+      jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), pk, pl, ph, ck, cl, ch)
+      if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)):
+       vmem_kind[pc * 16 + i] = jk; vmem_lo[pc * 16 + i] = jl; vmem_hi[pc * 16 + i] = jh; alias_changed = true
+     for j..st.mem_n:
+      found = false
+      for i..old_n:
+       if vmem_addr[pc * 16 + i] == st.mem_addr[j] { found = true; break }
+      if !found:
+       p_ok = if prev_ovf_k != 0 && st.mem_addr[j] < prev_ovf_ah + 8 && prev_ovf_al < st.mem_addr[j] + 8: prev_ovf_k else: 0 as byte
+       jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), p_ok, prev_ovf_l, prev_ovf_h, st.mem_kind[j], st.mem_lo[j], st.mem_hi[j])
+       if old_n < 16:
+        vmem_addr[pc * 16 + old_n] = st.mem_addr[j]; vmem_lo[pc * 16 + old_n] = jl; vmem_hi[pc * 16 + old_n] = jh; vmem_kind[pc * 16 + old_n] = jk; old_n++; alias_changed = true
+       else:
+        ok0 = st.ovf_kind; ol0 = st.ovf_lo; oh0 = st.ovf_hi; oal0 = st.ovf_alo; oah0 = st.ovf_ahi
+        rv_ovf_add(&st, st.mem_addr[j], st.mem_addr[j], jk, jl, jh)
+        if st.ovf_kind != ok0 || st.ovf_lo != ol0 || st.ovf_hi != oh0 || st.ovf_alo != oal0 || st.ovf_ahi != oah0: alias_changed = true
+     vmem_n[pc] = old_n as byte; st.mem_n = old_n
+     for i..st.mem_n:
+      st.mem_addr[i] = vmem_addr[pc * 16 + i]; st.mem_lo[i] = vmem_lo[pc * 16 + i]; st.mem_hi[i] = vmem_hi[pc * 16 + i]; st.mem_kind[i] = vmem_kind[pc * 16 + i]
      joined_uncertain = vuncertain[pc] != 0 || st.addr_uncertain
-     for r..32:
+     if joined_uncertain != (vuncertain[pc] != 0): alias_changed = true
+     st.addr_uncertain = joined_uncertain
+     prev_fp_ok = (vflags[pc] & 2) != 0; prev_t6_ok = (vflags[pc] & 4) != 0
+     for r in 1..32:
+      if r == 2: continue
       bit = 1 << r
-      if ((prev_valid ^ st.addr_valid) & bit) != 0 { joined_maybe |= bit }
-      elif (joined_valid & bit) != 0 && vaddr_off[pc * 32 + r] != st.addr_off[r] { joined_valid &= ~bit; joined_maybe |= bit }
-     joined_valid &= ~joined_maybe
-     alias_changed = joined_valid != prev_valid || joined_maybe != prev_maybe || joined_uncertain != (vuncertain[pc] != 0) || (prev_imm_ok && !st.t6_imm_ok) || mem_changed
-     st.addr_valid = joined_valid; st.addr_maybe = joined_maybe; st.addr_uncertain = joined_uncertain
+      pk byte = 0; pl int = 0; ph int = 0
+      if r == 8 && prev_fp_ok { pk = 1; pl = vfp[pc]; ph = pl }
+      elif r == 31 && prev_t6_ok { pk = 1; pl = vt6[pc]; ph = pl }
+      elif (vaddr_valid[pc] & bit) != 0 { pk = 1; pl = vaddr_lo[pc * 32 + r]; ph = pl }
+      elif (vaddr_maybe[pc] & bit) != 0 { pk = 2 }
+      elif (vaddr_bound[pc] & bit) != 0 { pk = 3; pl = vaddr_lo[pc * 32 + r]; ph = vaddr_hi[pc * 32 + r] }
+      ck, cl, ch = rv_reg_info(&st, r)
+      jk, jl, jh = rv_join_kind(st.sp, rv_save_floor(&st), pk, pl, ph, ck, cl, ch)
+      if jk != pk || (jk != 0 && jk != 2 && (jl != pl || jh != ph)): alias_changed = true
+      rv_set_reg(&st, r, jk, jl, jh)
      ra_same = ((vflags[pc] & 1) != 0) == st.ra_ok && (!st.ra_ok || vra[pc] == st.ra_pc)
      if ra_same && !alias_changed: break
      // A join can follow different calls. Their RA values differ, but frame state is unchanged.
      st.ra_ok = false; st.ra_pc = 0; vflags[pc] &= ~1; vra[pc] = 0
     vgen[pc] = gen; vsp[pc] = st.sp; vfp[pc] = st.fp; vt6[pc] = st.t6; vra[pc] = if st.ra_ok: st.ra_pc else: 0
-    vflags[pc] = (if st.ra_ok: 1 else: 0) | (if st.fp_ok: 2 else: 0) | (if st.t6_ok: 4 else: 0); vt6_imm_ok[pc] = st.t6_imm_ok as byte; vt6_imm[pc] = st.t6_imm; vsv[pc] = st.sv; vdirty[pc] = st.dirty; vaddr_valid[pc] = st.addr_valid; vaddr_maybe[pc] = st.addr_maybe; vuncertain[pc] = st.addr_uncertain as byte; vmem_n[pc] = st.mem_n as byte
-    for i..st.mem_n: { vmem_kind[pc * 16 + i] = st.mem_kind[i]; vmem_addr[pc * 16 + i] = st.mem_addr[i]; vmem_value[pc * 16 + i] = st.mem_value[i] }
+    vflags[pc] = (if st.ra_ok: 1 else: 0) | (if st.fp_ok: 2 else: 0) | (if st.t6_ok: 4 else: 0); vt6_imm_ok[pc] = st.t6_imm_ok as byte; vt6_imm[pc] = st.t6_imm; vsv[pc] = st.sv; vdirty[pc] = st.dirty
+    vaddr_valid[pc] = st.addr_valid; vaddr_bound[pc] = st.addr_bound; vaddr_maybe[pc] = st.addr_maybe; vuncertain[pc] = st.addr_uncertain as byte
+    vmem_n[pc] = st.mem_n as byte; vovf_kind[pc] = st.ovf_kind; vovf_lo[pc] = st.ovf_lo; vovf_hi[pc] = st.ovf_hi; vovf_alo[pc] = st.ovf_alo; vovf_ahi[pc] = st.ovf_ahi
+    for i..st.mem_n: { vmem_kind[pc * 16 + i] = st.mem_kind[i]; vmem_addr[pc * 16 + i] = st.mem_addr[i]; vmem_lo[pc * 16 + i] = st.mem_lo[i]; vmem_hi[pc * 16 + i] = st.mem_hi[i] }
     for i..13: vslots[pc * 13 + i] = st.slots[i]
-    for r..32: vaddr_off[pc * 32 + r] = st.addr_off[r]
+    for r..32: { vaddr_lo[pc * 32 + r] = st.addr_lo[r]; vaddr_hi[pc * 32 + r] = st.addr_hi[r] }
     w = _u32(p, off + pc * 4); op = w & 0x7f
     old_t6_imm_ok = st.t6_imm_ok; old_t6_imm = st.t6_imm
     rv_t6_step(&st, w)
@@ -201,11 +222,13 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      nx = st; nx.pc = (t as uint) / 4; wl.push(nx)
      pc++; st.pc = pc; continue
     if op == 0x6f:
-     rv_mem_escape(&st)
      rd = (w >> 7) & 31
      if rd != 0:
       if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at call", off + pc * 4)
-      if rd == 1 { rv_write(&st, rd); rv_escape_args(&st); rv_call(&st); st.ra_ok = true; st.ra_pc = pc + 1 }
+      rv_write(&st, rd)
+      rv_call_escape(&st)
+      rv_call(&st)
+      if rd == 1 { st.ra_ok = true; st.ra_pc = pc + 1 }
       st.t6_ok = false; pc++; st.pc = pc; continue
      t = ((pc * 4) as int) + _jimm(w); tu = (t as uint) / 4
      if tu != entry && rv_bget(is_nr, tu):
@@ -217,7 +240,6 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       break
      pc = tu; st.pc = pc; continue
     if op == 0x67:
-     rv_mem_escape(&st)
      rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; imm = rv_sext(w >> 20, 12)
      if rd == 0 && rs1 == 1 && imm == 0:
       ok, msg = rv_check_ret(&st)
@@ -227,7 +249,10 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
      if has_target && (direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0): return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
      if rd != 0:
       if (st.sp & 15) != 0: return _fail("misaligned RV64 stack at indirect call", off + pc * 4)
-      if rd == 1 { rv_write(&st, rd); rv_escape_args(&st); rv_call(&st); st.ra_ok = true; st.ra_pc = pc + 1 }
+      rv_write(&st, rd)
+      rv_call_escape(&st)
+      rv_call(&st)
+      if rd == 1 { st.ra_ok = true; st.ra_pc = pc + 1 }
       st.t6_ok = false; pc++; st.pc = pc; continue
      if has_target:
       if direct_target < (va as int) || (direct_target as uint) - va >= size || (((direct_target as uint) - va) & 3) != 0: return _fail("RV64 direct JALR target out of bounds", off + pc * 4)
@@ -247,23 +272,21 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
     if op == 0x73 && w == 0x00000073 && (st.sp & 15) != 0: return _fail("misaligned RV64 stack at syscall", off + pc * 4)
     if op == 0x13 && ((w >> 12) & 7) == 0:
      rd = (w >> 7) & 31; rs1 = (w >> 15) & 31; imm = rv_sext(w >> 20, 12)
-     known, base = rv_addr(&st, rs1)
+     k, lo, hi = rv_reg_info(&st, rs1)
      if rd == 2:
-      if !known: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
-      st.sp = base + imm
+      if k != 1: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
+      st.sp = lo + imm
       if (st.sp & 15) != 0: return _fail("misaligned RV64 stack pointer", off + pc * 4)
-     elif rd == 8 || rd == 31:
-      rv_write(&st, rd)
-      if rd == 8 { st.fp_ok = known; if known: st.fp = base + imm }
-      else { st.t6_ok = known; if known: st.t6 = base + imm }
-      if known { st.addr_maybe &= ~(1 << rd) }
-      elif (st.addr_maybe & (1 << rs1)) != 0 { st.addr_maybe |= 1 << rd }
-      else { st.addr_maybe &= ~(1 << rd) }
      else:
       rv_write(&st, rd)
-      if rd != 0 && known { st.addr_valid |= 1 << rd; st.addr_maybe &= ~(1 << rd); st.addr_off[rd] = base + imm }
-      elif rd != 0 && (st.addr_maybe & (1 << rs1)) != 0 { st.addr_valid &= ~(1 << rd); st.addr_maybe |= 1 << rd }
-      elif rd != 0 { st.addr_valid &= ~(1 << rd); st.addr_maybe &= ~(1 << rd) }
+      if k == 1:
+       ok1, nlo = rv_add_off(lo, imm)
+       if ok1: rv_set_reg(&st, rd, 1, nlo, nlo) else: rv_set_reg(&st, rd, 2, 0, 0)
+      elif k == 3:
+       ok1, nlo = rv_add_off(lo, imm); ok2, nhi = rv_add_off(hi, imm)
+       if ok1 && ok2: rv_set_reg(&st, rd, 3, nlo, nhi) else: rv_set_reg(&st, rd, 2, 0, 0)
+      elif k == 2: rv_set_reg(&st, rd, 2, 0, 0)
+      else: rv_set_reg(&st, rd, 0, 0, 0)
      pc++; st.pc = pc; continue
     if op == 0x33 && ((w >> 12) & 7) == 0 && (w >> 25) == 0x20 && ((w >> 7) & 31) == 2 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31:
      if pc < 2 || pc + 1 >= n: return _fail("invalid wide RV64 frame prologue", off + pc * 4)
@@ -272,7 +295,7 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
       return _fail("invalid wide RV64 frame prologue", off + pc * 4)
      frame = rv_sext(up & 0xfffff000, 32) + rv_sext(lo >> 20, 12)
      if !st.t6_imm_ok || st.t6_imm != frame || frame <= 2032 || (frame & 15) != 0: return _fail("invalid wide RV64 frame size", off + pc * 4)
-     st.sp -= frame; st.t6 = st.sp + frame; st.t6_ok = true; st.addr_maybe &= ~(1 << 31)
+     st.sp -= frame; rv_set_reg(&st, 31, 1, st.sp + frame, st.sp + frame)
      pc++; st.pc = pc; continue
     if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 2 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31:
      if !st.t6_imm_ok: return _fail("untracked RV64 stack pointer modification", off + pc * 4)
@@ -287,74 +310,88 @@ _verify_frames(p const *byte, off, size, va uint, fns, is_fn, is_nr *Vec<uint>) 
     if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 20) & 31) == 31:
      rs1 = (w >> 15) & 31; rd = (w >> 7) & 31
      if old_t6_imm_ok:
-      known, base = rv_addr(&st, rs1)
-      if known:
-       valid, addr = rv_add_off(base, old_t6_imm)
+      k, lo, hi = rv_reg_info(&st, rs1)
+      if k == 1:
+       valid, addr = rv_add_off(lo, old_t6_imm)
        if valid:
         if rd == 2:
          if addr > 0 || (addr & 15) != 0: return _fail("misaligned RV64 stack pointer", off + pc * 4)
          st.sp = addr
-        else:
-         rv_write(&st, rd)
-         if rd == 8 { st.fp = addr; st.fp_ok = true; st.addr_maybe &= ~(1 << rd) }
-         elif rd == 31 { st.t6 = addr; st.t6_ok = true; st.addr_maybe &= ~(1 << rd) }
-         elif rd != 0 { st.addr_valid |= 1 << rd; st.addr_maybe &= ~(1 << rd); st.addr_off[rd] = addr }
+        else { rv_write(&st, rd); rv_set_reg(&st, rd, 1, addr, addr) }
         pc++; st.pc = pc; continue
+      elif k == 3 && rd != 2:
+       ok1, nlo = rv_add_off(lo, old_t6_imm); ok2, nhi = rv_add_off(hi, old_t6_imm)
+       rv_write(&st, rd)
+       if ok1 && ok2: rv_set_reg(&st, rd, 3, nlo, nhi) else: rv_set_reg(&st, rd, 2, 0, 0)
+       pc++; st.pc = pc; continue
     if op == 0x33 && (w & 0xfe00707f) == 0x00000033 && ((w >> 7) & 31) == 31 && ((w >> 15) & 31) == 2 && ((w >> 20) & 31) == 31 && st.t6_ok:
      pc++; st.pc = pc; continue
     if op == 0x23 || op == 0x27:
      f3 = (w >> 12) & 7; rs1 = (w >> 15) & 31; rs2 = (w >> 20) & 31
      imm = rv_sext(((w >> 25) << 5) | ((w >> 7) & 31), 12)
-     known, base = rv_addr(&st, rs1)
-     if known:
-      addr = base + imm; width = (1 << f3) as int; idx = if op == 0x23: rv_cs_idx(rs2) else: 32
+     width = (1 << f3) as int
+     k, lo, hi = rv_reg_info(&st, rs1)
+     if k == 1:
+      addr = lo + imm; idx = if op == 0x23: rv_cs_idx(rs2) else: 32
       if addr < st.sp || addr + width > 0: return _fail("RV64 store outside allocated stack frame", off + pc * 4)
-      for i..13:
-       if (st.sv & (1 << i)) != 0 && addr < st.slots[i] + 8 && st.slots[i] < addr + width:
-        return _fail("RV64 store overwrites a saved register", off + pc * 4)
+      if rv_overlaps_saved(&st, addr, addr, width): return _fail("RV64 store overwrites a saved register", off + pc * 4)
       if op == 0x23 && f3 == 3 && idx < 13 && (st.sv & (1 << idx)) == 0 && (st.dirty & (1 << idx)) == 0:
        if !rv_save(&st, idx, addr): return _fail("invalid RV64 callee-save slot", off + pc * 4)
       if op == 0x23:
-       has_ptr, value = rv_addr(&st, rs2)
-       kind = if has_ptr: 1 as byte elif (st.addr_maybe & (1 << rs2)) != 0: 2 as byte else: 0 as byte
-       rv_mem_store(&st, addr, width, kind, value)
-     elif st.sv != 0 && (st.addr_uncertain || (st.addr_maybe & (1 << rs1)) != 0):
+       vk, vlo, vhi = rv_reg_info(&st, rs2)
+       rv_mem_store(&st, addr, width, vk, vlo, vhi)
+     elif k == 3:
+      ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm)
+      if st.sv != 0 && (st.addr_uncertain || !ok1 || !ok2 || rv_overlaps_saved(&st, slo, shi, width)):
+       return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
+      if op == 0x23 && ok1 && ok2:
+       vk, vlo, vhi = rv_reg_info(&st, rs2)
+       rv_mem_store_bound(&st, slo, shi, width, vk, vlo, vhi)
+     elif st.sv != 0 && (st.addr_uncertain || k == 2):
       return _fail("untracked store may overwrite RV64 saved register", off + pc * 4)
      pc++; st.pc = pc; continue
     if op == 0x03:
      f3 = (w >> 12) & 7; rd = (w >> 7) & 31; rs1 = (w >> 15) & 31
-     imm = rv_sext(w >> 20, 12)
-     known, base = rv_addr(&st, rs1)
-     mem_kind byte = 0; mem_value int = 0
-     if known: mem_kind, mem_value = rv_mem_load(&st, base + imm, (1 << (f3 & 3)) as int)
+     imm = rv_sext(w >> 20, 12); width = (1 << (f3 & 3)) as int
+     k, lo, hi = rv_reg_info(&st, rs1)
+     mem_k byte = 0; mem_lo int = 0; mem_hi int = 0
+     if k == 1: mem_k, mem_lo, mem_hi = rv_mem_load(&st, lo + imm, width)
+     elif k == 3:
+      ok1, slo = rv_add_off(lo, imm); ok2, shi = rv_add_off(hi, imm)
+      if ok1 && ok2: mem_k, mem_lo, mem_hi = rv_mem_load_bound(&st, slo, shi, width) else: mem_k = 2
+     elif k == 2: mem_k = 2
      idx = rv_cs_idx(rd)
      if rd == 2: return _fail("untracked RV64 stack pointer load", off + pc * 4)
      if idx < 13:
-      if f3 == 3 && known: rv_restore(&st, idx, base + imm)
+      if f3 == 3 && k == 1: rv_restore(&st, idx, lo + imm)
       elif (st.sv & (1 << idx)) == 0: st.dirty |= 1 << idx
-     if rd == 8: st.fp_ok = false
-     if rd == 31: st.t6_ok = false
      if rd != 0:
-      st.addr_valid &= ~(1 << rd)
-      if mem_kind == 1 && f3 == 3:
-       if rd == 8 { st.fp = mem_value; st.fp_ok = true }
-       elif rd == 31 { st.t6 = mem_value; st.t6_ok = true }
-       else { st.addr_valid |= 1 << rd; st.addr_off[rd] = mem_value }
-       st.addr_maybe &= ~(1 << rd)
-      elif mem_kind != 0 || (st.addr_maybe & (1 << rs1)) != 0: st.addr_maybe |= 1 << rd
-      else: st.addr_maybe &= ~(1 << rd)
+      if f3 == 3 && mem_k != 0: rv_set_reg(&st, rd, mem_k, mem_lo, mem_hi)
+      else: rv_set_reg(&st, rd, 0, 0, 0)
      pc++; st.pc = pc; continue
     rd = rv_rd(w)
     if rd < 32:
      if rd == 2: return _fail("untracked RV64 stack pointer write", off + pc * 4)
      rv_write(&st, rd)
-     st.addr_valid &= ~(1 << rd)
-     op1 = (w >> 15) & 31; op2 = (w >> 20) & 31; op = w & 0x7f
+     op1 = (w >> 15) & 31; op2 = (w >> 20) & 31; f3 = (w >> 12) & 7
+     k1, l1, h1 = rv_reg_info(&st, op1); k2, l2, h2 = rv_reg_info(&st, op2)
+     m1 = k1 == 2 || (k1 != 0 && rv_overlaps_saved(&st, l1, h1, 1))
+     m2 = k2 == 2 || (k2 != 0 && rv_overlaps_saved(&st, l2, h2, 1))
      src_maybe = false
-     if op in 0x13,0x1b: src_maybe = (st.addr_maybe & (1 << op1)) != 0
-     elif op in 0x33,0x3b,0x53,0x2f: src_maybe = (st.addr_maybe & ((1 << op1) | (1 << op2))) != 0
-     if src_maybe: st.addr_maybe |= 1 << rd
-     else: st.addr_maybe &= ~(1 << rd)
+     if op == 0x13:
+      imm12 = rv_sext(w >> 20, 12)
+      if !(f3 == 2 || f3 == 3 || (f3 == 7 && imm12 == 1)): src_maybe = k1 != 0
+     elif op == 0x1b:
+      src_maybe = k1 != 0
+     elif op == 0x33:
+      f7 = w >> 25
+      if f7 == 0 && (f3 == 2 || f3 == 3): src_maybe = false
+      elif f3 == 0 && (f7 == 0 || f7 == 0x20): src_maybe = m1 || m2
+      else: src_maybe = k1 != 0 || k2 != 0
+     elif op in 0x3b,0x2f:
+      src_maybe = k1 != 0 || k2 != 0
+     if src_maybe: rv_set_reg(&st, rd, 2, 0, 0)
+     else: rv_set_reg(&st, rd, 0, 0, 0)
     pc++; st.pc = pc
    if pc >= n: return _fail("RV64 function falls through .text", off + size - 4)
  McVerifyRes{ok=true}

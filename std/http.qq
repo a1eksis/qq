@@ -1,13 +1,9 @@
 /// RFC 9112 HTTP/1.1 client, server, chunked-transfer parser, and post-quantum HTTPS (`std/tls_net`).
-/// Caps headers and chunk framing at 64 KiB each, blocks CRLF injection, rejects
-/// duplicate/conflicting `Content-Length` and `Transfer-Encoding`, and enforces `max_body`.
-/// Convenience I/O has a 30-second total budget. Timeout variants bound the complete header/body
-/// read, response write, TLS exchange, or connect+handshake+exchange and therefore cap idle stalls.
-import std/http_host
-import std/http_wire; import std/url
+/// Caps headers and chunk framing at 64 KiB each. Checks CRLF, enforces `max_body` and rejects duplicate or conflicting `Content-Length` and `Transfer-Encoding`.
+/// Convenience I/O has a 30-second budget. Timeout variants bound the complete header/body read, response write, TLS exchange or connect+handshake+exchange.
+import std/http_host; import std/http_wire; import std/url
 import std/bytes; import std/net; import std/str; import std/vec; import std/sync
 import std/tls_net; import std/tls13; import std/ed25519
-
 const _MAX_HDR = 65536; const _U64_MAX = 0xffff_ffff_ffff_ffff; const _MAX_TO_MS = net.MAX_IO_TIMEOUT_MS
 const _OK = 0; const _EBAD = 1; const _ELIMIT = 2; const _ENET = 3; const _MORE = 4
 /// Default absolute budget (ms) to finish reading HTTP/1.1 headers over TLS.
@@ -25,7 +21,6 @@ struct Resp: status uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_l
 struct Req: method_len, path_off, path_len uint, raw str.Buf, headers vec.Vec<Header>, body_off, body_len uint
 /// Owned HTTP/1.1 TCP listening socket wrapper.
 struct Server: ln net.TcpListener
-
 _find_hdr(raw *str.Buf,hs *vec.Vec<Header>,name str) ?str:
  if name.len==0: return none
  s=raw.as_str(); n0=name[0]|32
@@ -35,6 +30,10 @@ _find_hdr(raw *str.Buf,hs *vec.Vec<Header>,name str) ?str:
 _body(raw *str.Buf,off,len uint) str { if len==0: return ""; assert(off<=raw.len&&len<=raw.len-off); raw.as_str()[off..off+len] }
 /// Borrows the response body with any chunk framing removed.
 Resp.body() str: _body(&raw,body_off,body_len)
+/// Consumes the response and returns its body in the original buffer, shifted to the start. Empty bodies release the buffer.
+Resp.into_body() str.Buf uses alloc:
+ if body_len==0 { close(); return str.buf_new() }
+ _shift_buf(&raw,body_off,body_len); out=raw.take(); close(); out
 /// Borrows the first response header value matching `name`, ignoring case.
 Resp.header(name str) ?str: _find_hdr(&raw,&headers,name)
 /// Releases the response buffer and invalidates body and header views.
@@ -49,7 +48,6 @@ Req.body() str: _body(&raw,body_off,body_len)
 Req.header(name str) ?str: _find_hdr(&raw,&headers,name)
 /// Releases request storage, invalidating method, path, header and body views.
 Req.close() uses alloc { raw.close(); headers.close(); method_len=0; path_off=0; path_len=0; body_off=0; body_len=0 }
-
 _find_hdr_end_from(s str,start uint) ?uint { lim=if s.len>_MAX_HDR: _MAX_HDR else: s.len; if start>=lim: return none; off=str.find(s[start..lim],"\r\n\r\n")?; start+off+2 }
 _header_line(s str,end uint,pos *uint) ?Header:
  i=*pos; col=http_wire.token(s,i,end)?
@@ -60,7 +58,6 @@ _header_line(s str,end uint,pos *uint) ?Header:
  *pos=if ve==end: end else: ve+2
  while ve>vs&&(s[ve-1]==' '||s[ve-1]=='\t'): ve--
  Header{name_off=i name_len=col-i val_off=vs val_len=ve-vs}
-
 struct _Head: status, sp1, sp2, boff, cl uint, has_cl, is_ch bool
 _no_framing(st uint) bool: st<200||st==204
 _no_body_st(st uint) bool: _no_framing(st)||st==304
@@ -97,7 +94,7 @@ _parse_head(s str,end uint,is_req bool,hs ?*vec.Vec<Header>) ?_Head:
  elif (_no_framing(h.status)&&(h.has_cl||h.is_ch))||(h.status==304&&h.is_ch): return none
  h
 
-_shift_buf(raw *str.Buf,off uint) { bytes.copy_within(raw[..],0,off,raw.len-off); raw.truncate(raw.len-off) }
+_shift_buf(raw *str.Buf,off,n uint) { bytes.copy_within(raw[..],0,off,n); raw.truncate(n) }
 /// Advance by complete lines. A pending chunk stores its payload end, which can lie beyond this read.
 _chunk_scan(raw *str.Buf,st *RState,max_body,prev uint,compact bool) uint:
  s=raw.as_str(); n=s.len
@@ -145,7 +142,7 @@ _decode(raw *str.Buf,hs *vec.Vec<Header>,max_body uint,is_req,is_head bool) _Hea
  while true:
   s=raw.as_str(); end=_find_hdr_end_from(s,0) else badhttp
   hs.clear(); h=_parse_head(s,end,is_req,hs) else badhttp
-  if !is_req&&h.status<200&&h.status!=101 { if interim>=8||raw.len<=h.boff: fail badhttp; interim++; _shift_buf(raw,h.boff); continue }
+  if !is_req&&h.status<200&&h.status!=101 { if interim>=8||raw.len<=h.boff: fail badhttp; interim++; _shift_buf(raw,h.boff,raw.len-h.boff); continue }
   break
  _finish(raw,h,max_body,is_req,is_head)?
 _finish(raw *str.Buf,h _Head,max_body uint,is_req,is_head bool) _Head!badhttp|limit uses alloc:
@@ -174,7 +171,7 @@ _rstate_step(st *RState,raw *str.Buf,prev,max_body uint,is_req,is_head bool,hs ?
   he=_find_hdr_end_from(s,scan) else return if raw.len>=_MAX_HDR: _EBAD else: _MORE
   if list=hs: list.clear()
   h=_parse_head(s,he,is_req,hs) else return _EBAD
-  if !is_req&&h.status<200&&h.status!=101 { if st.interim>=8: return _EBAD; st.interim++; _shift_buf(raw,h.boff); s=raw.as_str(); scan=0; continue }
+  if !is_req&&h.status<200&&h.status!=101 { if st.interim>=8: return _EBAD; st.interim++; _shift_buf(raw,h.boff,raw.len-h.boff); s=raw.as_str(); scan=0; continue }
   if dest=head: *dest=h
   st.got_hdr=true; st.boff=h.boff
   if is_head||(!is_req&&_no_body_st(h.status)) { st.need=st.boff; return if raw.len>st.boff: _EBAD else: _OK }
@@ -282,7 +279,8 @@ get_url(address str,max_body uint=4194304,timeout_s uint=15) str.Buf!badurl|fetc
  elif target[0]=='?' { path.reserve(target.len+1); path.push_byte('/'); path.push(target); target=path.as_str() }
  r=request_timeout("GET",u.host,u.port,target,"","",max_body,(timeout_s*1000) as int) !limit: fail limit !_: fail fetch
  200<=r.status<300 else fetch
- out=str.buf_with_cap(r.body_len); out.push(r.body()); out
+ if r.raw.cap-r.body_len>r.body_len: return str.buf_from(r.body()) // Bound spare capacity to the body length.
+ r.into_body()
 
 test "get_url rejects invalid addresses or deadlines before I/O":
  for s in ["","file:///tmp/data","https://user@host/","http://host/\r\n","ftp://h/"]:
@@ -438,6 +436,8 @@ test "http framing and one-byte reads":
  for i,c in msg { prev=rb.len; rb.push_byte(c); assert(_rstate_step(&st,&rb,prev,5,false,false,&hs,&h)==(if i+1==msg.len: _OK else: _MORE)) }
  _=_finish(&rb,h,5,false,false)?; r=_response(rb,hs,h)
  assert(r.status==200&&r.body()=="hello"&&st.interim==1&&st.scan_tot==5&&r.headers.len==2&&r.header("X-Early")==none&&(r.header("X-Final") ?? "")=="yes")
+ r.raw.push("tail"); p=r.raw.ptr as uint; payload=r.into_body()
+ assert(payload=="hello"&&(payload.ptr as uint)==p)
 
 test "http parser, chunked TE, security, and loopback":
  b=str.buf_new(); b.push("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Tag:  hi \r\n\r\nhello")
@@ -450,7 +450,7 @@ test "http parser, chunked TE, security, and loopback":
  for br in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiX","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nJUNK","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na","HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\na","HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n0\r\n\r\n","HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n","HTTP/1.1 200 O\x01K\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi","HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n","HTTP/1.1 200\r\n\r\n"]: assert(_resp_err(br,64)==_EBAD&&_resp_err("HTTP/1.1 200 \r\n\r\n",64)==_OK)
  assert(_resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",4)==_ELIMIT&&_resp_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",4)==_ELIMIT)
  hb=str.buf_new(); http_wire.push_host(&hb,"::1",8080); http_wire.push_host(&hb,"[::1]",80); http_wire.push_host(&hb,"pq.local",443,443); assert(hb.as_str()=="Host: [::1]:8080\r\nHost: [::1]\r\nHost: pq.local\r\n")
- nb=str.buf_new(); nb.push("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"); r304=parse_resp_buf(nb,10)?; assert(r304.status==304&&r304.body()=="")
+ r304=parse_resp_buf(str.buf_from("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"),10)?; assert(r304.status==304&&r304.body()==""); empty=r304.into_body(); assert(empty.cap==0)
  nb205=str.buf_new(); nb205.push("HTTP/1.1 205 Reset Content\r\n\r\n"); r205=parse_resp_buf(nb205,10)?; nb205cl=str.buf_new(); nb205cl.push("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"); r205cl=parse_resp_buf(nb205cl,0)?; head205=str.buf_new(); head205.push("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n"); badhead205=false; _=_parse_resp_impl(head205,10,true) !badhttp { badhead205=true; Resp{} } !_ { Resp{} }; h205=_resp_prefix(205,"","")?; bad205=false; _=_resp_prefix(205,"","x") !badhttp { bad205=true; str.Buf{} } !_ { str.Buf{} }
  assert(r205.status==205&&r205.body()==""&&badhead205&&r205cl.status==205&&r205cl.body()==""&&str.contains(h205.as_str(),"Content-Length: 0")&&bad205&&_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",0)==_OK&&_resp_err("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 205 Reset Content\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",10)==_EBAD&&_resp_err("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",10)==_EBAD&&_resp_err("HTTP/1.1 100 Continue\r\n\r\n",10)==_EBAD)
  assert(_check_extra_hdrs("Connection: keep-alive\r\n",0,0)==0&&_check_extra_hdrs("Content-Length: 1\r\nContent-Length: 1",2,1)==0&&_check_extra_hdrs("Transfer-Encoding: chunked",2,0)==0&&_check_extra_hdrs("Content-Length: 5",2,2)==0&&_check_extra_hdrs("Host: a\r\nHost: b",2,0)==0&&_check_extra_hdrs("Host: \r\n",2,0)==0&&_check_extra_hdrs("X: a\x00b",1,0)==0&&_req_err("/a\r\nEvil: 1","")==_EBAD&&_req_err("/a\x00b","")==_EBAD&&_req_err("/a","X-A: 1\r\nHost: evil\r\n")==_EBAD&&_req_err("/a","Content-Length: 9")==_EBAD&&_req_err("/a","Bad: a\nb")==_EBAD&&_to_err(0)==_EBAD&&_to_err(-5)==_EBAD&&_to_err(100_000_000)==_EBAD&&status_text(101)=="Switching Protocols"&&status_text(413)=="Payload Too Large"&&status_text(599)=="Unknown")

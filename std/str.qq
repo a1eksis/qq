@@ -5,7 +5,6 @@ import std/vec; import std/str_float; import std/str_hex; import std/str_int; im
 const _I64_MAX_U = 0x7fff_ffff_ffff_ffff
 const _I64_MIN_MAG = 0x8000_0000_0000_0000
 const _U64_MAX = 0xffff_ffff_ffff_ffff
-const _EIGHT_ZEROS = 0x3030_3030_3030_3030
 const _SWAR_ONES = 0x0101_0101_0101_0101
 const _SWAR_HIGH = 0x8080_8080_8080_8080
 const _STACK_SCRATCH = 256
@@ -165,17 +164,17 @@ hash(s str) { h=0xcbf29ce484222325; for b in s { h^=b; h*=0x100000001b3 }; h }
 /// Parses exactly eight decimal digits at offset i, without separators.
 read_digits8(s str,i uint) ?uint:
  if i>s.len||s.len-i<8: return none
- d=trust { _u64_le(s.ptr,i) }^_EIGHT_ZEROS
+ d=trust { _u64_le(s.ptr,i) }^str_int.EIGHT_ZEROS
  if str_int.nondigits(d)!=0: none else: str_int.swar8(d)
 _parse_u64_slow(p const *byte,n uint)!badint:
  // Align the suffix to whole groups. Retain at least one padding byte
  // so zeros followed only by separators still parse as zero.
  if n>20:
   head=_u64_le(p,0)
-  if head==_EIGHT_ZEROS||head==0x5f5f_5f5f_5f5f_5f5f { p+=n&7; n&=~7 }
+  if head==str_int.EIGHT_ZEROS||head==0x5f5f_5f5f_5f5f_5f5f { p+=n&7; n&=~7 }
  v=0; seen=0
  while n>=8&&v<str_int.LIMIT8:
-  d=_u64_le(p,0)^_EIGHT_ZEROS
+  d=_u64_le(p,0)^str_int.EIGHT_ZEROS
   if d==0x6f6f_6f6f_6f6f_6f6f { p+=8; n-=8; continue }
   if str_int.nondigits(d)!=0: break
   v=v*str_int.SCALE8+str_int.swar8(d); seen=1; p+=8; n-=8
@@ -194,12 +193,12 @@ _plain_u64(p const *byte,n uint) uint!badint|irregular:
   d=((str_int.read4(p,0)^0x3030_3030)<<((8-n)*8))|((str_int.read4(p,n-4)^0x3030_3030)<<32)
   if str_int.nondigits(d)!=0: fail irregular
   return str_int.swar8(d)
- hi=_u64_le(p,0)^_EIGHT_ZEROS; lo=_u64_le(p,n-8)^_EIGHT_ZEROS
+ hi=_u64_le(p,0)^str_int.EIGHT_ZEROS; lo=_u64_le(p,n-8)^str_int.EIGHT_ZEROS
  if n<=16:
   hi<<=(16-n)*8
   if str_int.nondigits(hi)|str_int.nondigits(lo)!=0: fail irregular
   return str_int.swar8(hi)*str_int.SCALE8+str_int.swar8(lo)
- mid=_u64_le(p,n-16)^_EIGHT_ZEROS; hi<<=(24-n)*8
+ mid=_u64_le(p,n-16)^str_int.EIGHT_ZEROS; hi<<=(24-n)*8
  if str_int.nondigits(hi)|str_int.nondigits(mid)|str_int.nondigits(lo)!=0: fail irregular
  prefix=str_int.groups(hi)>>48; rest=str_int.swar8(mid)*str_int.SCALE8+str_int.swar8(lo)
  prefix<str_int.LIMIT16||(prefix==str_int.LIMIT16&&rest<=str_int.REM16) else badint
@@ -412,19 +411,26 @@ SplitByte.next() ?str:
  lo=pos; n=index_of_byte(src[lo..],sep)??(src.len-lo); hi=lo+n
  if hi<src.len: pos=hi+1 else { pos=src.len; done=true }
  src[lo..hi]
+// Keep cursor writes local in both parsers so earlier fields can stay borrowed.
+// The last-word bounds check rejects a wrapped offset on sources shorter than eight bytes.
 /// Parses and advances one field as an unsigned decimal, or returns `badint` at end or on invalid input.
 SplitByte.next_u64() uint!badint:
- if !done&&pos<src.len&&src.len>=8&&(sep-'0')>9:
-  lo=pos; n=src.len; rem=n-lo
-  w=if rem>=8: str_scan.u64_at(src,lo) else: str_scan.u64_at(src,n-8)>>((8-rem)<<3)
-  d=w^_EIGHT_ZEROS; nd=(d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0
-  if nd!=0:
-   sh=ctz(nd)&~7
-   if sh>0:
-    k=sh>>3
-    if k==rem { pos=n; done=true; return str_scan.swar_u64_word(d,sh) }
-    if ((w>>sh)&0xff)==(sep as uint) { pos=lo+k+1; return str_scan.swar_u64_word(d,sh) }
- parse_u64(next() ?? "")?
+ if done: fail badint
+ s=src; lo=pos; c=sep; i=lo; hi=s.len; last=s.len-8
+ if lo<=s.len&&s.len-lo>=8:
+  x=str_scan.u64_at(s,lo); hits=_hits(x^_splat(c))
+  if hits!=0:
+   n=ctz(hits)>>3; pos=lo+1+n; hi=lo+n; n>0 else badint
+   d=str_int.head_digits(x,n)
+   if str_int.nondigits(d)==0: return str_int.swar8(d)
+  else: i+=8
+ elif lo<s.len&&last<=s.len&&s.len-last>=8:
+  d=str_int.tail_digits(str_scan.u64_at(s,last),lo-last)
+  if str_int.nondigits(d)==0&&!is_digit(c) { pos=s.len; done=true; return str_int.swar8(d) }
+ if hi==s.len:
+  hi=i+(index_of_byte(s[i..],c)??(s.len-i))
+  if hi<s.len: pos=hi+1 else { pos=hi; done=true }
+ parse_u64(s[lo..hi])?
 /// Zero-alloc substring delimiter iterator (SWAR fast path when `sep.len == 1`).
 struct Split: src,sep str, pos uint, done bool
 /// Returns a zero-alloc iterator over `sep`-delimited borrowed slices of `s`.
@@ -441,22 +447,22 @@ Split.next() ?str:
 Split.nth(n uint) ?str { for _..n { _=next() else return none }; next() }
 /// Parses and advances one field as an unsigned decimal, or returns `badint` at end or on invalid input.
 Split.next_u64() uint!badint:
- if !done&&sep.len==1&&pos<src.len&&src.len>=8&&(sep[0]-'0')>9:
-  c=sep[0]; lo=pos; n=src.len; rem=n-lo
-  w=if rem>=8: str_scan.u64_at(src,lo) else: str_scan.u64_at(src,n-8)>>((8-rem)<<3)
-  d=w^_EIGHT_ZEROS; nd=(d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0
-  if nd!=0:
-   sh=ctz(nd)&~7
-   if sh>0:
-    k=sh>>3
-    if k==rem { pos=n; done=true; return str_scan.swar_u64_word(d,sh) }
-    if ((w>>sh)&0xff)==(c as uint) { pos=lo+k+1; return str_scan.swar_u64_word(d,sh) }
- if done: fail badint
- lo=pos; hi=src.len
- if sep.len==1 { c=sep[0]; n=index_of_byte(src[lo..],c)??(src.len-lo); hi=lo+n }
- elif sep.len>0 { n=find(src[lo..],sep)??(src.len-lo); hi=lo+n }
- if hi<src.len: pos=hi+sep.len else { pos=src.len; done=true }
- parse_u64(src[lo..hi])?
+ if done||sep.len!=1: return parse_u64(next() ?? "")?
+ s=src; lo=pos; c=sep[0]; i=lo; hi=s.len; last=s.len-8
+ if lo<=s.len&&s.len-lo>=8:
+  x=str_scan.u64_at(s,lo); hits=_hits(x^_splat(c))
+  if hits!=0:
+   n=ctz(hits)>>3; pos=lo+1+n; hi=lo+n; n>0 else badint
+   d=str_int.head_digits(x,n)
+   if str_int.nondigits(d)==0: return str_int.swar8(d)
+  else: i+=8
+ elif lo<s.len&&last<=s.len&&s.len-last>=8:
+  d=str_int.tail_digits(str_scan.u64_at(s,last),lo-last)
+  if str_int.nondigits(d)==0&&!is_digit(c) { pos=s.len; done=true; return str_int.swar8(d) }
+ if hi==s.len:
+  hi=i+(index_of_byte(s[i..],c)??(s.len-i))
+  if hi<s.len: pos=hi+1 else { pos=hi; done=true }
+ parse_u64(s[lo..hi])?
 /// Streams each `ch`-delimited slice of `s` to `f` without allocation.
 split_each(s str,ch byte,f Fn(str) void):
  i=0; while index_of_byte(s[i..],ch) as off { f(s[i..i+off]); i+=off+1 }; f(s[i..])

@@ -4,6 +4,7 @@ const _MAX=0xffff_ffff_ffff_ffff
 const _LIMIT1=_MAX/10
 const _REM1=_MAX%10
 const _LIMIT4=_MAX/10_000
+pkg const EIGHT_ZEROS=0x3030_3030_3030_3030
 pkg const SCALE8=100_000_000
 pkg const LIMIT8=_MAX/SCALE8
 pkg const SCALE16=10_000_000_000_000_000
@@ -17,6 +18,11 @@ const _WEIGHTS uint[_]=[
  0x03e8_0064_000a_0001,0x0064_0064_000a_0001,0x0064_000a_000a_0001,0x000a_000a_000a_0001,
  0x0064_000a_0001_0001,0x000a_000a_0001_0001,0x000a_0001_0001_0001,0x0001_0001_0001_0001
 ]
+
+// Zero-fill the unused lanes so both boundaries use the same eight-digit decoder.
+pkg head_digits(x,n uint) uint: (x^EIGHT_ZEROS)<<((8-n)*8)
+pkg tail_digits(x,skip uint) uint:
+ pad=skip*8; (x^EIGHT_ZEROS)&(_MAX<<pad)
 
 pkg nondigits(d uint) uint: (d|(d+0x0606_0606_0606_0606))&0xf0f0_f0f0_f0f0_f0f0
 // Multiply adjacent digits by 10 and 1, then pairs by 100 and 1.
@@ -32,8 +38,14 @@ pkg read4(p const *byte,o uint) uint uses mem: (p[o] as uint)|((p[o+1] as uint)<
 
 pkg finish(p const *byte,n,v,seen uint) uint!badint uses mem:
  while n>=4&&v<_LIMIT4:
+  // Pad the partial first group with separators so the remaining groups are full.
+  d=read4(p,0); used=4
+  if n&3!=0:
+   used=n&3
+   keep=(1<<(used*8))-1
+   d=(d&keep)|(0x5f5f_5f5f&~keep)
   // XOR maps digits to 0..9 and underscore to 0x6f. Only the latter sets bit 6.
-  d=read4(p,0)^0x3030_3030
+  d^=0x3030_3030
   z=(d>>6)&0x0101_0101; u=d^(z*0x6f)
   // Adding 6 detects values above 9. Adding 15 requires a separator lane to be zero.
   ((u|(u+0x0606_0606+z*9))&0xf0f0_f0f0)==0 else badint
@@ -41,7 +53,7 @@ pkg finish(p const *byte,n,v,seen uint) uint!badint uses mem:
   // Spread four bytes into 16-bit lanes. The top product lane is the weighted sum.
   a=(u|(u<<16))&0x0000_ffff_0000_ffff
   a=(a|(a<<8))&0x00ff_00ff_00ff_00ff
-  v=v*(_SCALES[mask] as uint)+((a*_WEIGHTS[mask>>1])>>48); p+=4; n-=4
+  v=v*(_SCALES[mask] as uint)+((a*_WEIGHTS[mask>>1])>>48); p+=used; n-=used
   seen|=mask^15
  while n>0:
   b=p[0]; p++; n--

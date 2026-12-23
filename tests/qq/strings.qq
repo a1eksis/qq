@@ -85,14 +85,22 @@ test "join and replace preserve empty fields":
  same=replace_all(line.as_str(),"","x")
  assert(wide.as_str()=="a====b==end\n" && same.as_str()==line.as_str())
 
-test "split cursor skips and parses fields without allocation":
- fields=split("head|12|bad|18446744073709551615", "|")
- assert(fields.nth(0)=="head")
+_check_numeric_cursor<T>(fields,digit T) void!badint:
+ head=fields.next()??""
  assert(fields.next_u64()?==12)
- _=fields.next_u64() !badint: assert(true)
+ for _..3:
+  _=fields.next_u64() !badint: continue
+  trap()
+ assert(fields.next_u64()?==13&&head=="head")
  assert(fields.next_u64()?==0xffff_ffff_ffff_ffff)
- assert(fields.nth(1)==none)
- assert(fields.next()==none)
+ assert(fields.next_u64()?==42&&fields.next()==none)
+ assert(digit.next_u64()?==1&&digit.next_u64()?==34&&digit.next_u64()?==567)
+
+test "split cursor skips and parses fields without allocation":
+ data="head|12||bad_data|18446744073709551616|1_3|18446744073709551615|42"
+ digits="12342567"
+ _check_numeric_cursor(split(data,"|"),split(digits,"2"))?
+ _check_numeric_cursor(split_by(data,'|'),split_by(digits,'2'))?
  empty=split("", "|")
  assert(empty.nth(0)=="")
  assert(empty.next()==none)
@@ -102,11 +110,7 @@ test "split cursor skips and parses fields without allocation":
  whole=split("abc", "")
  assert(whole.nth(0)=="abc" && whole.next()==none)
  multi=split("a::b::::", "::")
- assert(multi.nth(1)=="b" && multi.nth(1)=="" && multi.next()==none)
- invalid=split("9|oops|18446744073709551616", "|")
- assert(invalid.next_u64()?==9)
- _=invalid.next_u64() !badint: assert(true)
- _=invalid.next_u64() !badint: assert(true)
+ assert(multi.nth(1)=="b" && multi.nth(1)=="" && multi.nth(1)==none && multi.next()==none)
 
 test "decimal parsing, separators and exact limits":
  assert(parse_u64("0")?==0&&parse_u64("1_234")?==1234&&parse_u64("123456789")?==123456789)

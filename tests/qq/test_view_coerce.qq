@@ -182,3 +182,39 @@ test "view coercion: temporary Buf drained for str-taking builtins":
  assert(getenv(_make_buf("QQ_NONEXISTENT_TEMP_VIEW_ENV").as_str()) == none)
  assert(sys_path_kind(_make_buf("/nonexistent_qq_temp_view_path")) == -1)
  assert(sys_rename(_make_buf("/nonexistent_qq_src_a"), _make_buf("/nonexistent_qq_dst_b")) < 0)
+
+_bytes_len(bs const []byte) uint: bs.len
+_bytes_opt(bs const []byte) ?uint: bs.len
+_bytes_guard(bs const []byte, ok bool) uint!bad:
+ if !ok: fail bad
+ bs.len
+_maybe_tag(ok bool) str!bad:
+ if !ok: fail bad
+ "ok"
+_fstr_const_ptr(p const *str.Buf) str.Buf uses alloc: f"c={p}"
+_fstr_mut_ptr(p *str.Buf) str.Buf uses alloc: f"m={p}"
+_fstr_early_bytes(ok bool) uint!bad uses alloc:
+ big = str.repeat("B", 300)
+ _bytes_guard(f"pre:{big}", ok)?
+_fstr_early_part(ok bool) uint!bad uses alloc:
+ _bytes_len(f"{str.repeat("C", 300)}:{_maybe_tag(ok)?}")
+
+test "view coercion: Buf in f-strings, push(f-str), and const []byte format views":
+ b = str.buf_from("world")
+ s = f"hello {b}"
+ assert(s == "hello world" && b == "world")
+ assert(_fstr_const_ptr(&b) == "c=world" && _fstr_mut_ptr(&b) == "m=world")
+ assert(f"a={str.to_lower("ABC")} b={str.to_upper("xyz")}" == "a=abc b=XYZ")
+ b.push(f" {str.to_lower("OK")} {s}")
+ assert(b == "world ok hello world")
+
+ // f-strings passed directly to const []byte (stack scratch <= 256B and heap spill > 256B)
+ assert(_bytes_len(f"hi={b}") == 23)
+ assert(_bytes_opt(f"hi={b}") == 23)
+ big = str.repeat("A", 300)
+ assert(_bytes_len(f"big={big}") == 304)
+ assert(_bytes_opt(f"big={big}") == 304)
+ assert((_fstr_early_bytes(true) catch { _: 0 }) == 304)
+ assert((_fstr_early_bytes(false) catch { _: 99 }) == 99)
+ assert((_fstr_early_part(true) catch { _: 0 }) == 303)
+ assert((_fstr_early_part(false) catch { _: 99 }) == 99)

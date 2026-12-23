@@ -128,4 +128,54 @@ main() uses alloc:
          _HDR + "f() str.Buf uses alloc: str.buf_from(\"x\").take()\n", selfhost_strict=True),
     Case("take_vec_temp_recv_e123", "temporal", "check", "err:E123",
          _HDR + "f() vec.Vec<uint> uses alloc: vec.from([1, 2]).take()\n", selfhost_strict=True),
+    # f-string Buf interpolation, const []byte format views, PushFStr aliasing, and indirect temp-owner views
+    Case(
+        "d1_fstr_buf_and_bytes_runtime", "temporal", "run", "pass",
+        _HDR + """take_bytes(bs const []byte) uint: bs.len
+take_bytes_opt(bs const []byte) ?uint: bs.len
+maybe_tag(ok bool) str!bad { if !ok: fail bad; "ok" }
+early_bytes(ok bool) uint!bad uses alloc { big = str.repeat("B", 300); take_bytes(f"{big}:{maybe_tag(ok)?}") }
+main() uses alloc:
+ b = str.buf_from("world")
+ s = f"hi {b}"
+ assert(s == "hi world" && b == "world")
+ assert(f"{str.to_lower("ABC")}-{str.to_upper("xy")}" == "abc-XY")
+ b.push(f" {str.to_lower("Z")}")
+ assert(b == "world z")
+ big = str.repeat("A", 300)
+ assert(take_bytes(f"v={b}") == 9 && take_bytes(f"v={big}") == 302)
+ assert((take_bytes_opt(f"v={big}") ?? 0) == 302)
+ assert((early_bytes(true) catch { _: 0 }) == 303 && (early_bytes(false) catch { _: 7 }) == 7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case("d1_fstr_closed_buf_e123", "temporal", "check", "err:E123",
+         _HDR + "f() str.Buf uses alloc { b = str.buf_from(\"x\"); b.close(); f\"{b}\" }\n", selfhost_strict=True),
+    Case("d1_fstr_moved_buf_e123", "temporal", "check", "err:E123",
+         _HDR + "take(b str.Buf) uses alloc: b.close()\nf() str.Buf uses alloc { b = str.buf_from(\"x\"); take(b); f\"{b}\" }\n", selfhost_strict=True),
+    Case("d1_push_self_buf_e132", "temporal", "check", "err:E132",
+         _HDR + "f() uses alloc { b = str.buf_from(\"x\"); b.push(b) }\n", selfhost_strict=True),
+    Case("d1_push_fstr_nested_mut_e132", "temporal", "check", "err:E132",
+         _HDR + "grow(b *str.Buf) str uses alloc { b.push(\"!\"); \"ok\" }\nf() uses alloc { b = str.buf_from(\"x\"); b.push(f\"{b}|{grow(&b)}|{b}\") }\n", selfhost_strict=True),
+    Case("d1_fstr_const_bytes_ret_e116", "temporal", "check", "err:E116",
+         _HDR + "keep(bs const []byte) const []byte: bs\nf() uint uses alloc { b = str.buf_from(\"x\"); keep(f\"a={b}\").len }\n", selfhost_strict=True),
+    Case("d1_fstr_const_bytes_store_e122", "temporal", "check", "err:E122",
+         _HDR + "struct Box: bs const []byte\nBox.save(x const []byte): bs = x\nf() uint uses alloc { b = str.buf_from(\"x\"); bx = Box{\"\"}; bx.save(f\"a={b}\"); bx.bs.len }\n", selfhost_strict=True),
+    Case("d1_fstr_const_bytes_iface_e116", "temporal", "check", "err:E116",
+         _HDR + "iface Counter: count(bs const []byte) uint\nstruct C: n uint\nC.count(bs const []byte) uint: bs.len\nf() uint uses alloc { b = str.buf_from(\"x\"); c = C{0}; iv Counter = &c; iv.count(f\"a={b}\") }\n", selfhost_strict=True),
+    Case("d1_iface_save_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "iface Sink: save(s str)\nstruct S: s str\nS.save(x str): s = x\nf() uint uses alloc { s = S{\"\"}; iv Sink = &s; iv.save(str.buf_from(\"tmp\")); s.s.len }\n", selfhost_strict=True),
+    Case("d1_iface_save_temp_vec_e122", "temporal", "check", "err:E122",
+         _HDR + "iface Sink: save(xs const []uint)\nstruct S: xs const []uint\nS.save(v const []uint): xs = v\nmk() vec.Vec<uint> uses alloc: vec.from([1, 2])\nf() uint uses alloc { s = S{[]}; iv Sink = &s; iv.save(mk()); s.xs.len }\n", selfhost_strict=True),
+    Case("d1_iface_ret_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "iface Id: id(s str) str\nstruct I: n uint\nI.id(s str) str: s\nf() uint uses alloc { i = I{0}; iv Id = &i; r = iv.id(str.buf_from(\"tmp\")); r.len }\n", selfhost_strict=True),
+    Case("d1_iface_save_temp_as_str_e122", "temporal", "check", "err:E122",
+         _HDR + "iface Sink: save(s str)\nstruct S: s str\nS.save(x str): s = x\nf() uint uses alloc { s = S{\"\"}; iv Sink = &s; iv.save(str.buf_from(\"tmp\").as_str()); s.s.len }\n", selfhost_strict=True),
+    Case("d1_closure_ret_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "f() uint uses alloc { cl Fn(str) str = |s str| { s }; r = cl(str.buf_from(\"tmp\")); r.len }\n", selfhost_strict=True),
+    Case("d1_closure_store_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "f() uint uses alloc { saved = \"\"; cl Fn(*str, str) void = |p *str, s str| { *p = s }; cl(&saved, str.buf_from(\"tmp\")); saved.len }\n", selfhost_strict=True),
+    Case("d1_fnptr_ret_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "id(s str) str: s\nrun(fp fn(str) str) uint uses alloc { r = fp(str.buf_from(\"tmp\")); r.len }\nf() uint uses alloc: run(id)\n", selfhost_strict=True),
+    Case("d1_fnptr_store_temp_buf_e122", "temporal", "check", "err:E122",
+         _HDR + "put(p *str, s str): *p = s\nrun(fp fn(*str, str) void, p *str) uses alloc: fp(p, str.buf_from(\"tmp\"))\nf() uint uses alloc { saved = \"\"; run(put, &saved); saved.len }\n", selfhost_strict=True),
 ]

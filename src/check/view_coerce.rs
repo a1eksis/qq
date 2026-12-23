@@ -165,6 +165,30 @@ impl Checker<'_> {
         }
     }
 
+    /// True iff an indirect call (`iface`, `fnptr`, or `closure`) may retain a view passed at `slot`.
+    pub(super) fn indirect_may_keep_view(&self, call: ExprId, slot: usize, limit: usize, gm: u64, stores: &[u64]) -> bool {
+        self.is_escape_expr_ty(call)
+            || slot >= limit
+            || gm & (1u64 << slot) != 0
+            || stores.iter().any(|&row| row & (1u64 << slot) != 0)
+    }
+
+    /// Reject passing a D1-coerced temporary `Buf`/`Vec` to an indirect call that may retain the view (E122).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_indirect_temp_owner_view(
+        &mut self, arena: &Arena, call: ExprId, arg: ExprId, pi: usize,
+        limit: usize, gm: u64, stores: &[u64], sum: &SafetySummaries, sc: &mut SCtx,
+    ) {
+        if sc.in_trust || sc.fn_has_mem { return; }
+        let Expr::Call { callee, .. } = *arena.get_expr(call).0 else { return };
+        let Some(pt) = self.call_param_type(callee, self.expr_res.get(&call), pi) else { return };
+        if self.owner_view(arg, pt) && self.temporary_owner(arena, arg, sum).is_some()
+            && self.indirect_may_keep_view(call, pi + 1, limit, gm, stores)
+        {
+            self.emit_e122(sc, arena.get_expr(arg).1, "cannot keep a view of a temporary owner (bind the owner first)".into());
+        }
+    }
+
     /// True iff builtin `b` accepts a borrowed `str` view at argument index `pi`.
     pub(super) fn is_str_builtin_arg(b: Builtin, pi: usize) -> bool {
         use RuntimeFn as R;
@@ -205,10 +229,27 @@ impl Checker<'_> {
                     return;
                 }
             }
-            Some(ExprRes::IfaceCall { .. }) => {}
+            Some(ExprRes::IfaceCall { iface, method, .. }) => {
+                let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
+                let (gm, stores) = sum.iface_summary.get(&(*iface, *method))
+                    .map_or((u64::MAX, &[u64::MAX; 64][..]), |e| (e.global, e.stores.as_slice()));
+                if self.indirect_may_keep_view(call, slot, 64, gm, stores) { return; }
+            }
             Some(ExprRes::Builtin(b)) if Self::is_str_builtin_arg(*b, ai) => {}
             None if matches!(arena.get_expr(call).0, Expr::Binary { op: BinOp::Eq | BinOp::Ne, .. } | Expr::InList { .. }) => {}
-            None if matches!(arena.get_expr(call).0, Expr::Call { callee, .. } if self.is_ty(*callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. }))) => {}
+            None if matches!(arena.get_expr(call).0, Expr::Call { callee, .. } if self.is_ty(*callee, |t| matches!(t, Ty::FnPtr { .. } | Ty::Closure { .. }))) => {
+                let Expr::Call { callee, args, .. } = arena.get_expr(call).0 else { return };
+                let slot = 1 + self.call_arg_order.get(&call).and_then(|ord| ord.get(ai)).copied().unwrap_or(ai);
+                if let Some(f) = self.known_fn(*callee, args.len()) {
+                    if !self.accepts_format_views(f) || self.may_keep_view(sum, f, slot) { return; }
+                } else {
+                    let ct = self.expr_ty[callee.0 as usize];
+                    let limit = if matches!(self.types.get(ct), Ty::Closure { .. }) { 63 } else { 64 };
+                    let gm = sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX);
+                    let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
+                    if self.indirect_may_keep_view(call, slot, limit, gm, stores) { return; }
+                }
+            }
             Some(ExprRes::FStr { parts, .. }) => {
                 let push = &self.fns[parts[ai].0 as usize];
                 if push.name != "push" || !push.recv.is_some_and(|sid| self.is_str_buf(sid)) {

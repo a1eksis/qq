@@ -94,6 +94,23 @@ check_call_temp_owner_view(sc *SCtx, fid, slot, arg, pt uint) uses alloc mem io:
   e = sc.sm.ctx.exprs[arg]
   emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
 
+/// True iff an indirect call (`iface`, `fnptr`, or `closure`) may retain a view passed at `slot`.
+indirect_may_keep_view(sc *SCtx, call, idx, slot, limit, gm uint) bool uses alloc:
+ if safety_util.is_escape_expr_ty(sc.sm, call) || slot >= limit || (gm & (1 << slot)) != 0: return true
+ tbl = &sc.sum.indirect
+ if idx >= tbl.spans.len: return true
+ r = tbl.spans[idx]; bit = 1 << slot
+ for d..r.n { if (tbl.rows[r.start + d] & bit) != 0: return true }
+ false
+
+/// Reject passing a D1-coerced temporary `Buf`/`Vec` to an indirect call that may retain the view (E122).
+check_indirect_temp_owner_view(sc *SCtx, call, arg, pi, idx, limit, gm uint) uses alloc mem io:
+ if sc.in_trust || sc.fn_has_mem: return
+ pt = safety_alias.param_type(sc.sm, sc.sm.ctx.exprs[call].a, pi)
+ if owner_view(sc.sm, arg, pt) && safety_view.temporary_owner(sc, arg) != NO && indirect_may_keep_view(sc, call, idx, pi + 1, limit, gm):
+  e = sc.sm.ctx.exprs[arg]
+  emit_e122(sc, e.file, e.line, e.col, "cannot keep a view of a temporary owner (bind the owner first)")
+
 /// True iff builtin `bid` accepts a borrowed `str` view at argument index `pi`.
 is_str_builtin_arg(bid, pi uint) bool:
  (pi == 0 && (bid in BI_PUTS, BI_EPUTS, BI_OPEN_FD, BI_FILE_EXISTS, BI_REMOVE_FILE, BI_MKDIR, BI_CHMOD_EXEC, BI_PATH_KIND, BI_REMOVE_DIR, BI_GETENV, BI_READ_DIR, BI_REALPATH, BI_TCP_LISTEN, BI_TCP_CONN)) || (pi < 2 && bid == BI_RENAME)
@@ -120,7 +137,20 @@ plan_owner_view(sc *SCtx, call, ai, arg, pt uint) uses alloc mem io:
   if ci.rk in RK_FN, RK_METHOD:
    slot = 1 + safety_util.arg_to_param(sm, call, ai)
    if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return
-  elif ci.rk != RK_IFACE_CALL && !(ci.rk == RK_BUILTIN && is_str_builtin_arg(ci.r1, ai)) && !(ci.ty != NO && (sm.tys[ci.ty].kind in K_FNPTR, K_CLOSURE)): return
+  elif ci.rk == RK_IFACE_CALL:
+   slot = 1 + safety_util.arg_to_param(sm, call, ai); idx = sm.ifaces[ci.r1].im_s + ci.r2
+   gm = if idx < sc.sum.iface_sg.len: sc.sum.iface_sg[idx] else: ~0
+   if indirect_may_keep_view(sc, call, idx, slot, 64, gm): return
+  elif ci.ty != NO && (sm.tys[ci.ty].kind in K_FNPTR, K_CLOSURE):
+   slot = 1 + safety_util.arg_to_param(sm, call, ai)
+   kf = if ci.rk == RK_NONE || ci.rk == RK_LOCAL: closure.exact_callee(sm, outer.a, outer.ival) else: NO
+   if kf != NO:
+    if !fstr.accepts_views(sc.fc, kf) || fstr.may_keep_view(sc, kf, slot): return
+   else:
+    lim = if sm.tys[ci.ty].kind == K_CLOSURE: 63 else: 64
+    gm = sc.sum.fnptr_glob.get(ci.ty) ?? ~0
+    if indirect_may_keep_view(sc, call, sm.imethods.len + ci.ty, slot, lim, gm): return
+  elif !(ci.rk == RK_BUILTIN && is_str_builtin_arg(ci.r1, ai)): return
  drop_live.note_temp(sc, arg, sc.in_trust, false)
 
 /// Plan pending cleanup for temporary owners in binary `==` / `!=` byte comparisons.

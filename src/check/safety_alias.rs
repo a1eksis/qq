@@ -307,7 +307,7 @@ impl Checker<'_> {
     // An unqualified method call is recorded as Fn with no receiver expression.
     // Keep its self borrow in the same group as an explicit method receiver.
     pub(super) fn implicit_borrow(&self, res: Option<&ExprRes>, sum: &SafetySummaries, sc: &SCtx) -> Option<(PlaceBorrow, bool)> {
-        let Some(&ExprRes::Fn(f)) = res else { return None };
+        let Some(&ExprRes::Fn(f) | &ExprRes::PushFStr { recv: None, push_fn: f, .. }) = res else { return None };
         let vid = sc.self_vid?;
         let sig = &self.fns[f.0 as usize];
         if sig.recv.is_none() && sig.recv_enum.is_none() { return None; }
@@ -371,7 +371,7 @@ impl Checker<'_> {
         if sc.in_trust || args.is_empty() { return; }
         let ctx = (arena, sum, st);
         let recv = match res {
-            Some(ExprRes::MethodCall { recv, func }) => Some((*recv, sum.mutates_receiver(*func), !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
+            Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. }) => Some((*recv, sum.mutates_receiver(*func), !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
             Some(ExprRes::IfaceCall { recv, .. }) => Some((*recv, true, false)),
             _ => self.is_ty(callee, |t| matches!(t, Ty::Closure { .. })).then_some((callee, true, false)),
         };

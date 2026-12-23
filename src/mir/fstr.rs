@@ -95,8 +95,8 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn lower_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], ty: TyId, close_fn: Option<FnId>, mode: FStrMode) -> Option<Val> {
-        let ty = if ty == self.c.types.str_ { self.c.fns[buf_new.0 as usize].ret } else { ty };
+    pub(super) fn lower_fstr(&mut self, buf_new: FnId, part_fns: &[FnId], fparts: &[FPart], _ty: TyId, close_fn: Option<FnId>, mode: FStrMode) -> Option<Val> {
+        let ty = self.c.fns[buf_new.0 as usize].ret;
         let stack_buf = mode == FStrMode::ViewStack;
         let sret = if stack_buf {
             let off = self.alloc_slot(288, 16);

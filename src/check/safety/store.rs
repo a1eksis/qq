@@ -214,8 +214,8 @@ impl Checker<'_> {
                 {
                     if self.is_wrapper_target(ty) {
                         for (si, own) in owners.iter().enumerate() {
-                            let (s, _) = slot(si);
-                            if d != s && (s >= limit || row & (1 << s) != 0) { self.retain_wrapper(arena, target, own, sum, sc, st); }
+                            let (s, src) = slot(si);
+                            if d != s && (s >= limit || row & (1 << s) != 0) { self.check_temporary_view(arena, src, sum, sc); self.retain_wrapper(arena, target, own, sum, sc, st); }
                         }
                     }
                     continue;
@@ -233,7 +233,7 @@ impl Checker<'_> {
             for (si, own) in owners.iter().enumerate() {
                 let (s, src) = slot(si);
                 if d == s || s < limit && row & (1 << s) == 0 { continue; }
-                self.retain_through(arena, id, (place, root, &through), (src, own, None), sum, sc, st);
+                self.check_temporary_view(arena, src, sum, sc); self.retain_through(arena, id, (place, root, &through), (src, own, None), sum, sc, st);
                 if wrap_pl { self.retain_wrapper(arena, place, own, sum, sc, st); }
             }
         }

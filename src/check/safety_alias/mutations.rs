@@ -35,11 +35,10 @@ impl MutationWalk<'_, '_> {
                         }
                         self.expr(*recv);
                     }
-                    Some(ExprRes::Fn(f)) if sum.mutates_receiver(*f) => {
+                    Some(ExprRes::Fn(f) | ExprRes::PushFStr { recv: None, push_fn: f, .. }) if sum.mutates_receiver(*f) => {
                         if let Some((borrow, arena_slot)) = ck.implicit_borrow(res, sum, sc)
                             && (!arena_slot || sum.fn_ret_arena[f.0 as usize] & 1 == 0) { self.out.mutations.push(borrow); }
                     }
-                    Some(ExprRes::PushFStr { recv: None, .. }) => {}
                     Some(ExprRes::PushFStr { recv: Some(recv), .. } | ExprRes::IfaceCall { recv, .. }) => {
                         ck.push_recv_borrows((arena, sum, st), *recv, true, sc, &mut self.out.mutations);
                         self.expr(*recv);

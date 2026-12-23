@@ -370,7 +370,7 @@ impl Checker<'_> {
         let (expr, span) = arena.get_expr(value);
         if ctx.report && self.contains_void(ty) {
             self.value_error(ctx, span);
-        } else if ctx.report && want == self.types.str_ && ty != want && matches!(expr, Expr::FStr(_))
+        } else if ctx.report && self.is_format_view_ty(want) && ty != want && matches!(expr, Expr::FStr(_))
             && matches!(self.types.get(ty), Ty::Struct(s) if self.is_str_buf(*s))
         {
             self.diags.error("E116", span, super::fstr::FORMAT_MISMATCH);

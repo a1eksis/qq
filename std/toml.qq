@@ -181,12 +181,11 @@ _read_str(s str,p *uint,pool *str.Buf,mode uint) ?_Span uses alloc:
  none
 
 const _IMPLICIT=0; const _DOTTED=4
-struct _Key: parent,off,len,kind uint
+struct _Key: parent,off,len,kind,joined uint
 struct _Keys: ids map.U64Map, parts vec.Vec<_Key>, small _Key[8], sn, k0, k1 uint
 
-_keys(seed uint=0) _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>() k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d}
-_Keys._count() uint: if parts.len>0: parts.len else: sn
-_Keys._get(idx uint) _Key: if parts.len>0: parts.get(idx) elif idx<8: small[idx] else: _Key{}
+_keys(seed uint) _Keys: _Keys{ids=map.u64_new() parts=vec.new<_Key>() k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d}
+_Keys._ref(idx uint) *_Key: if parts.len>0: &parts[idx] else: &small[idx]
 
 // Returns 0 on conflict, 1 to reuse existing ID, 2 to allocate fresh array-table element.
 _merge_key(k *_Key,kind uint) uint:
@@ -282,7 +281,7 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
  while true:
   cur=*p; while cur<n&&(s[cur]==' '||s[cur]=='\t'): cur++
   if cur>=n: return false
-  if s[cur]=='}' { if keys._count()>0: return false; break }
+  if s[cur]=='}' { if keys.sn>0||keys.parts.len>0: return false; break }
   *p=cur; ko=pool.len
   _=keys._read(s,p,pool,0,TK_KV) else return false
   cur=*p; if cur>=n||s[cur]!='=': return false
@@ -306,10 +305,9 @@ _group(s str,p,ln *uint,pool *str.Buf,depth uint,fields ?*vec.Vec<_Entry>) bool 
 
 _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
  pos=0; ln=1; cur_so=0; cur_sl=0; section=0; sn=src.len
- joined=str.buf_new(); seed=map.mix_seed(src)
- plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
+ joined=str.buf_new(); plim=if sn<=0x1fff_ffff_ffff_f000: sn*4+4096 else: sn
  kest=sn>>5; if kest>4096: kest=4096
- keys=if kest>=16: _Keys{ids=map.u64_with_cap(kest) parts=vec.with_cap<_Key>(kest) k0=seed^0x736f_6d65_7073_6575 k1=(seed*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d} else: _keys(seed)
+ keys=_keys(map.mix_seed(src)); if kest>=16 { keys.ids.reserve(kest); keys.parts.reserve(kest) }
  while true:
   before=ln
   if !_skip_ws_nl(src,&pos,&ln): return false
@@ -328,15 +326,16 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
    id=keys._read(src,&pos,pool,section,TK_KV) else return false
    if pos>=sn||src[pos]!='=': return false
    pos++; _skip_hws(src,&pos); if pos>=sn: return false
-   vc=src[pos]
-   k=keys._get(id-1); iso=cur_so; isl=cur_sl
-   if k.off>start:
+   vc=src[pos]; k=*keys._ref(id-1); iso=cur_so; isl=cur_sl
+   if k.parent!=section:
     if section==0 { iso=start; isl=k.off-start-1 }
     else:
-     ps=pool.as_str(); joined.clear()
-     joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
-     if joined.len>plim||pool.len>plim-joined.len: return false
-     iso=pool.len; isl=joined.len; pool.push(joined.as_str())
+     parent=keys._ref(k.parent-1); iso=parent.joined; isl=cur_sl+(k.off-start)
+     if iso==0:
+      if isl>plim||pool.len>plim-isl: return false
+      ps=pool.as_str(); joined.clear()
+      joined.push(ps[cur_so..cur_so+cur_sl]); joined.push_byte('.'); joined.push(ps[start..k.off-1])
+      iso=pool.len; parent.joined=iso; pool.push(joined)
    vo=pool.len
    if vc=='"'||vc=='\'': _=_read_str(src,&pos,pool,_COPY) else return false
    elif vc=='[' { vs=pos; if !_scan_arr(src,&pos,&ln,pool,0): return false; pool.push(src[vs..pos]) }
@@ -347,7 +346,7 @@ _parse_into(src str,items *vec.Vec<Item>,pool *str.Buf) bool uses alloc:
     raw_v=src[vs..pos]; ve=raw_v.len; while ve>0&&_is_hws(raw_v[ve-1]): ve--
     if ve==0||!_valid_bare(raw_v[..ve]): return false
     pool.push(raw_v[..ve])
-   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(section!=0||k.off>start)})
+   items.push(Item{kind=TK_KV sec_off=iso sec_len=isl key_off=k.off key_len=k.len val_off=vo val_len=pool.len-vo line=start_ln has_sec=(k.parent!=0)})
  true
 
 /// Parses `src` with single-line strings and up to 64 nested arrays/inline tables.
@@ -494,6 +493,8 @@ test "toml compound syntax, nesting, and deferred text":
  a=vec.new<str>(); p=str.buf_with_cap(1); a.push("keep")
  parse_str_array("[\"\\t\", 'raw', \"0123456789012345678901234567890123456789012345678901234567890123456789\\n\"]",&a,&p)?
  assert(a.len==4&&a.get(0)=="keep"&&a.get(1)=="\t"&&a.get(2)=="raw"&&a.get(3).len==71&&a.get(3)[70]=='\n')
- bomb=str.buf_new(); bomb.push("["); for _..2000 { bomb.push_byte('a') }; bomb.push("]\n")
- for j..512 { bomb.push(f"b.k{j}=1\n") }
- assert(_is_bad(bomb.as_str()))
+ section=str.repeat("a",512); src=str.buf_from(f"[{section}]\n")
+ for j..20: src.push(f"b.k{j}=1\n")
+ joined=parse(src)?; assert(joined.len()==21&&joined.section(20)==f"{section}.b")
+ for j..20: src.push(f"p{j}.k=1\n")
+ assert(_is_bad(src))

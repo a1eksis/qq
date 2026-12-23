@@ -69,7 +69,7 @@ impl Checker<'_> {
                     self.plan_fstr_part(arena, sc, sum, *x);
                     self.safety_expr(arena, *x, sum, sc, st, self.receiver_dest(*x, sum));
                 }
-                self.expr_ty[id.0 as usize] == self.types.str_
+                self.is_format_view_ty(self.expr_ty[id.0 as usize])
             }
             Expr::ArrayLit(es) => {
                 self.check_const_array_lit(arena, id, es, sum, sc); self.check_elements((arena, sum, st), sc, id, es.iter().copied(), span);
@@ -266,6 +266,7 @@ impl Checker<'_> {
                 return false;
             }
             Some(ExprRes::PushFStr { recv, push_fn, .. }) => {
+                self.check_call_aliasing(arena, id, callee, args, res.as_ref(), sum, sc, st, span);
                 if let Some(r) = *recv { self.check_push_fstr_recv(arena, sc, st, sum, (*push_fn, r, id)); }
                 for a in args { self.safety_expr(arena, a.value, sum, sc, st, Dest::Read); }
                 if let Some(r) = *recv {

@@ -420,6 +420,7 @@ impl Checker<'_> {
                 self.invalidate_target(arena, sum, sc, st, av, key, span);
                 self.invalidate_target_arena(arena, sum, sc, st, av, span);
             }
+            self.check_indirect_temp_owner_view(arena, id, a.value, pi, 64, gm, stores, sum, sc);
             if (any_esc || (recv_esc || r_esc) && (pi >= 63 || stores.get(pi + 1).is_some_and(|r| r & 1 != 0)))
                 && at != NO_TY && self.can_receive_escape(at) { self.taint_escape_arg(arena, a.value, span, sum, sc, st); }
             if arg_escs[ai] && (pi >= 63 || gm & (1u64 << (pi + 1)) != 0) {
@@ -442,9 +443,10 @@ impl Checker<'_> {
             }
             for aown in c_own.1 { self.invalidate_arena_owner(st, aown, callee_vid, Some(span)); }
         }
-        let gm = sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX);
+        let (gm, stores) = (sum.fnptr_glob.get(&ct).copied().unwrap_or(u64::MAX), sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice));
         for (ai, a) in args.iter().enumerate() {
             let at = self.expr_ty[a.value.0 as usize];
+            self.check_indirect_temp_owner_view(arena, id, a.value, ai, if matches!(self.types.get(ct), Ty::Closure { .. }) { 63 } else { 64 }, gm, stores, sum, sc);
             if at != NO_TY && !sum.is_owning_ty(&self.types, at) && ty_has_mut_owning_ptr(&self.types, sum, at, &mut Vec::new()) {
                 self.close_target(arena, id, a.value, span, sum, sc, st, "close");
             } else if at != NO_TY && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
@@ -459,7 +461,6 @@ impl Checker<'_> {
             }
         }
         self.invalidate_globals(sc, st, sum.globals.fnptr_mut_mask(ct), None, key, span);
-        let stores = sum.fnptr_stores.get(&ct).map_or(&[u64::MAX; 64][..], Vec::as_slice);
         self.indirect_stores(arena, id, None, args, None, arg_owns, stores, sum, sc, st);
         self.apply_fnptr_self_stores(arena, ct, args, span, sum, sc, st); self.apply_fnptr_intra(arena, id, args, span, sc, st); (any_esc || recv_esc) && self.is_escape_expr_ty(id)
     }

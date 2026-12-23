@@ -236,17 +236,28 @@ assert.equal(make(id, 4), 0);
 def check_gl_views(runtime: Path) -> None:
     check_views(runtime, r"""
 const calls = [];
-const gl = {uniform4fv: (_, ...args) => calls.push(args), getError: () => 0};
+const gl = {uniform4fv: (_, ...args) => calls.push(args), vertexAttrib4fv: (...args) => calls.push(args), getError: () => 0};
 gl.getBufferSubData = (target, src, dst, start = 0) => calls.push([dst, start]);
 gl.texImage2D = gl.texSubImage2D = (...args) => calls.push(args[8]);
 const body = {getContext: () => gl, addEventListener() {}};
 const {env} = createWebImports({body}, {mem});
 const id = env.webgl_open(env.web_body(), 0, 0);
 const send = (p, n) => env.webgl_uniform4fv(id, 0, p, n);
+const attrib = (p, n) => env.webgl_vertex_attrib4fv(id, 0, p, n);
 const image = (kind, p, n) => env.webgl_tex_image_2d(id, 3553, 0, kind === 5126 ? 34836 : 32856, 1, 1, 0, 6408, kind, p, n);
 for (const pages of [0, 1, 0]) {
   mem.grow(pages);
   const end = mem.buffer.byteLength;
+  const values = new Float32Array(mem.buffer);
+  values[8] = 1.25;
+  values[9] = -2.5;
+  attrib(32, 4);
+  attrib(32, 4);
+  attrib(36, 2);
+  const [[, attr_first], [, attr_again], [, attr_short]] = calls.splice(0);
+  assert(attr_first instanceof Float32Array && attr_first.buffer === mem.buffer);
+  assert.deepEqual([attr_first.byteOffset, attr_first.length, attr_first[0], attr_first[1], attr_short.byteOffset, attr_short.length], [32, 4, 1.25, -2.5, 36, 2]);
+  assert.equal(attr_first, attr_again);
   send(12, 4);
   send(end-16, 4);
   send(end, 0);

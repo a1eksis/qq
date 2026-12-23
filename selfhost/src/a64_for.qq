@@ -286,12 +286,36 @@ try_fp_to_reg(g *AGen, eid, pr, tt uint) bool uses alloc mem:
 
 _can_update(ao uint) bool: ao in AO_ADD,AO_SUB,AO_MUL,AO_DIV,AO_MIN,AO_MAX
 
+_extrema_cc(ao uint) uint: if ao == AO_MAX: a64_asm.CC_GT else: a64_asm.CC_MI
+
 // Keep the old value (including its bits) on ties and unordered comparisons.
 pkg emit_fp_update(g *AGen, ao uint, dbl bool) uses alloc:
  if ao == AO_MIN || ao == AO_MAX:
   g.a.fcmp(dbl, 1, 0)
-  g.a.fcsel(dbl, 0, 1, 0, if ao == AO_MAX: a64_asm.CC_GT else: a64_asm.CC_MI)
+  g.a.fcsel(dbl, 0, 1, 0, _extrema_cc(ao))
  else: _emit_fop(g, ao_to_bo(ao), dbl, 0, 0, 1)
+
+/// Only the last comparison depends on the previous iteration. Keep the first
+/// input on ties. If it is NaN, use the second and let the final comparison ignore NaNs.
+pkg try_extrema_pair(g *AGen, s, i, n uint) uint uses alloc mem:
+ sm = g.sm; x = sm.ctx.stmts[sm.ctx.ids[s + i]]; y = sm.ctx.stmts[sm.ctx.ids[s + i + 1]]
+ if y.kind != SK_ASSIGN || y.b != x.b: return 0
+ ty = sm.einfo[x.a].ty
+ if !sm.is_float(ty) || sm.einfo[x.c].ty != ty || sm.einfo[y.c].ty != ty: return 0
+ acc = a64_reg.pinned_of(g, x.a); lid = sm.einfo[x.a].r1
+ if acc == 0 || sm.einfo[y.a].rk != tys.RK_LOCAL || sm.einfo[y.a].r1 != lid: return 0
+ a = a64_reg.pinned_of(g, x.c); b = a64_reg.pinned_of(g, y.c)
+ if a == 0 || b == 0 || a == acc || b == acc || a == b: return 0
+ // Avoid extra work for an accumulator initialized or reset within this block.
+ if a64_chk.is_written(sm, s, i, lid) || a64_chk.is_written(sm, s + i + 2, n - i - 2, lid): return 0
+ dbl = ty == tys.T_F64
+ g.a.fmov_to(dbl, 1, a); g.a.fmov_to(dbl, 2, b)
+ g.a.fcmp(dbl, 2, 1)
+ g.a.fcsel(dbl, 3, 2, 1, _extrema_cc(x.b))
+ g.a.fcmp(dbl, 1, 1)
+ g.a.fcsel(dbl, 1, 3, 2, a64_asm.CC_VC)
+ g.a.fmov_to(dbl, 0, acc); emit_fp_update(g, x.b, dbl)
+ g.a.fmov_from(dbl, acc, 0); 2
 
 /// Direct FP compound assignment for a64_opt.try_pinned_ao.
 try_fp_pinned_ao(g *AGen, pr, ao, rhs, tt uint) bool uses alloc mem:

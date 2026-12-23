@@ -116,6 +116,7 @@ _emit_stmts(g *AGen, s, n uint, tail_ex uint = 0, allow_uf bool = true):
     if st1.kind == SK_RETURN && st1.a == NO && !drop_plan.has_temp(g.sm, g.sm.ctx.stmts[id0].a) && a64_tco.try_emit_sib_tail(g, g.sm.ctx.stmts[id0].a) { i += 2; continue }
    if no_dr && k0 == SK_ASSIGN:
     if i + 2 < n && g.sm.ctx.exprs[g.sm.ctx.stmts[id0].c].kind == EK_IF: adv = a64_peep.try_emit_cswap(g, s, i, n)
+    if adv == 0 && g.loops.len != 0 && (g.sm.ctx.stmts[id0].b in AO_MIN,AO_MAX): adv = a64_for.try_extrema_pair(g, s, i, n)
     if adv == 0: adv = a64_opt3.try_emit_pair_mem(g, s, i, n)
     if adv == 0: adv = a64_opt4.try_emit_pair_fld(g, s, i, n)
     if adv == 0: adv = a64_opt12.try_emit_store_combine(g, s, i, n)
@@ -188,15 +189,20 @@ _store_coerced_at(g *AGen, eid, tt, aslot uint):
  if is_scalar(g.sm, tt) { emit_coerce(g, eid, tt, 0); ld64_fp(g, 14, aslot); st_scalar(g, 0, 14, tt) }
  else { ts = alloc_tmp_ty(g, tt); emit_coerce(g, eid, tt, ts); ld64_fp(g, 14, aslot); a64_opt4.emit_copy_fp_src(g, 14, ts, g.sm.ty_size(tt)) }
 
+_init_scalar(g *AGen, si tys.StmtInfo, eid uint):
+ pr = g.loc_reg[si.var_id]
+ if pr == 0 && a64_reg.small_imm(g.sm, eid) == 0 { st_fp_scalar(g, 31, g.loc_off[si.var_id], si.var_ty); return }
+ if pr != 0 && _no_rhs_acts(g.sm, g.cur_fn, eid, true) && a64_peep.try_emit_to(g, eid, pr, si.var_ty): return
+ p0 = g.a.pos(); emit_coerce(g, eid, si.var_ty, 0)
+ a64_opt3.st_loc_from_x0(g, si.var_id, si.var_ty, p0)
+
 emit_stmt(g *AGen, sid uint) uses alloc mem:
  m = g.tcur; st = g.sm.ctx.stmts[sid]; si = g.sm.sinfo[sid]; k = st.kind
  if k == SK_EXPR { if !a64_opt8.try_fast_memcpy(g, st.a): emit_val(g, st.a, 0) }
  elif k == SK_DECL:
   lo = g.loc_off[si.var_id]
   if is_scalar(g.sm, si.var_ty):
-   if st.b != NO:
-    if g.loc_reg[si.var_id] == 0 && a64_reg.small_imm(g.sm, st.b) == 0 { st_fp_scalar(g, 31, lo, si.var_ty) }
-    else { p0 = g.a.pos(); emit_coerce(g, st.b, si.var_ty, 0); a64_opt3.st_loc_from_x0(g, si.var_id, si.var_ty, p0) }
+   if st.b != NO: _init_scalar(g, si, st.b)
    elif g.loc_reg[si.var_id] != 0 { g.a.movz(g.loc_reg[si.var_id], 0, 0) }
    else { st_fp_scalar(g, 31, lo, si.var_ty) }
   elif st.b != NO:
@@ -253,8 +259,7 @@ _emit_assign(g *AGen, sid uint, st Stmt, si tys.StmtInfo):
  te = g.sm.ctx.exprs[st.a]
  if te.kind == EK_IDENT && te.s == "_" { emit_val(g, st.c, 0); return }
  if si.is_new:
-  prn = g.loc_reg[si.var_id]
-  if is_scalar(g.sm, si.var_ty) { if prn == 0 && a64_reg.small_imm(g.sm, st.c) == 0 { st_fp_scalar(g, 31, g.loc_off[si.var_id], si.var_ty) } elif prn == 0 || !_no_rhs_acts(g.sm, g.cur_fn, st.c, true) || !a64_peep.try_emit_to(g, st.c, prn, si.var_ty) { p0 = g.a.pos(); emit_val(g, st.c, 0); a64_opt3.st_loc_from_x0(g, si.var_id, si.var_ty, p0) } }
+  if is_scalar(g.sm, si.var_ty): _init_scalar(g, si, st.c)
   elif is_ptr_param(g, si.var_id) { p0 = g.a.pos(); emit_addr(g, st.c); a64_opt3.st_loc_from_x0(g, g.sp_ptr[si.var_id], tys.T_U64, p0); emit_expr_acts(g, st.c) }
   elif is_sp_param(g, si.var_id) { a64_opt3.emit_sp_init(g, si.var_id, st.c); emit_expr_acts(g, st.c) }
   elif is_sroa_loc(g, si.var_id) { emit_addr(g, st.c); a64_sroa.emit_fields(g, si.var_id); emit_expr_acts(g, st.c) }

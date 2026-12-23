@@ -608,6 +608,28 @@ main():
  assert(math.f64_bits(r.hi)==0x7ff8_0000_0000_0123)
 
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("float_paired_minmax", "arith", "run", "pass", """import std/math
+
+extrema<T>(xs,ys const []T,low,high T) (T,T):
+ assert(xs.len==ys.len)
+ for i..xs.len:
+  a=xs[i]; b=ys[i]
+  low min= a; low min= b
+  high max= a; high max= b
+ (low,high)
+main():
+ neg=math.f64_from_bits(1<<63)
+ nan=math.f64_from_bits(0x7ff8_0000_0000_0017)
+ x=[neg,nan,3.0,nan]; y=[0.0,-2.0,nan,nan]
+ a,b=extrema(x[..1],y[..1],1.0,-1.0)
+ assert(math.f64_bits(a)==1<<63 && math.f64_bits(b)==1<<63)
+ c,d=extrema(x[..],y[..],nan,nan)
+ assert(math.f64_bits(c)==math.f64_bits(nan) && math.f64_bits(d)==math.f64_bits(nan))
+ u f32[3]=[nan as f32,3.0,nan as f32]
+ v f32[3]=[-2.0,nan as f32,nan as f32]
+ lo,hi=extrema(u[..],v[..],0.0 as f32,0.0 as f32)
+ assert(lo == -2.0 && hi == 3.0)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("f32_slice_mix", "arith", "run", "pass", """mix(d []f32, a,b const []f32):
  assert(d.len == a.len && a.len == b.len)
  for i..d.len: d[i] = a[i] * 0.75 + b[i] * 0.25

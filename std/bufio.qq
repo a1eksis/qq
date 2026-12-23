@@ -37,8 +37,7 @@ Reader.eof() bool: (_eof || _file.len == 0) && _pos == _end
 Reader.close() uses io alloc:
  _file.close(); _buf.close(); _src = ""; _pos = 0; _end = 0; _eof = true
 
-Reader._avail() str:
- if _file.len > 0: _buf.as_slice()[_pos.._end] as str else: _src[_pos.._end]
+Reader._buffer() str: if _file.len > 0: _buf[.._end] as str else: _src
 
 Reader._refill() uint!read uses io:
  if _file.len == 0 || _eof: return 0
@@ -68,7 +67,7 @@ Reader.read(dst bytes) uint!read uses io:
    if n == 0: _eof = true
    return n
   if _refill()? == 0: return 0
- chunk = _avail()
+ chunk = _buffer()[_pos..]
  take = bytes.copy_slice(dst, chunk)
  _pos += take
  take
@@ -76,10 +75,11 @@ Reader.read(dst bytes) uint!read uses io:
 Reader._refill_for(out *str.Buf, start uint) bool!read uses io:
  (_refill() !read { out.truncate(start); fail read }) > 0
 
+// A bounded search can miss the delimiter. Check the entire unread chunk before consuming it.
 Reader._append_rest(out *str.Buf, start, left uint) uint!toolong uses alloc:
- n = _end - _pos
+ n = buffered()
  if n > left { out.truncate(start); fail toolong }
- out.push(_avail()); _pos = _end
+ out.push(_buffer()[_pos..]); _pos = _end
  left - n
 
 /// Appends bytes up to and including `delim` (or EOF) into `out`.
@@ -88,9 +88,9 @@ Reader._append_rest(out *str.Buf, start, left uint) uint!toolong uses alloc:
 Reader.read_until_into(delim byte, out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
  start = out.len
  while _pos < _end || _refill_for(out, start)?:
-  chunk = _avail()
+  n = max_bytes; n min= buffered()
+  chunk = _buffer()[_pos.._pos + n]
   if off = str.index_of_byte(chunk, delim):
-   if off >= max_bytes { out.truncate(start); fail toolong }
    out.push(chunk[..off + 1]); _pos += off + 1
    return true
   max_bytes = _append_rest(out, start, max_bytes)?
@@ -101,9 +101,9 @@ Reader.read_until_into(delim byte, out *str.Buf, max_bytes uint = 1048576) bool!
 Reader.read_line_into(out *str.Buf, max_bytes uint = 1048576) bool!read|toolong uses io alloc:
  start = out.len
  while _pos < _end || _refill_for(out, start)?:
-  chunk = _avail()
+  n = max_bytes; n min= buffered()
+  chunk = _buffer()[_pos.._pos + n]
   if off = str.index_of_byte(chunk, '\n'):
-   if off >= max_bytes { out.truncate(start); fail toolong }
    if off > 0:
     end = if chunk[off - 1] == '\r': off - 1 else: off
     out.push(chunk[..end])
@@ -124,7 +124,7 @@ Reader.read_exact_into(n uint, out *str.Buf)!read|eof uses io alloc:
  start = out.len; rem = n
  while rem > 0:
   if _pos == _end && !_refill_for(out, start)? { out.truncate(start); fail eof }
-  chunk = _avail()
+  chunk = _buffer()[_pos..]
   take = if chunk.len < rem: chunk.len else: rem
   out.push(chunk[..take])
   _pos += take; rem -= take
@@ -140,7 +140,7 @@ Reader.skip_until(delim byte) uint!read uses io:
  skipped = 0
  while true:
   if _pos == _end && _refill()? == 0: return skipped
-  chunk = _avail()
+  chunk = _buffer()[_pos..]
   if off = str.index_of_byte(chunk, delim) { take = off + 1; _pos += take; return skipped + take }
   skipped += chunk.len; _pos = _end
  skipped
@@ -227,7 +227,10 @@ test "bufio in-memory Reader and Writer edge cases":
  raw byte[11] = ['a','b',':','c','d',':','e','f','g','h','i']
  rb = reader_bytes(raw[..])
  out = str.buf_new()
- assert(rb.read_until_into(':', &out)? && out.as_str() == "ab:")
+ assert(rb.read_until_into(':', &out, 3)? && out.as_str() == "ab:")
+ too = false
+ _ = rb.read_until_into(':', &out, 2) !toolong { too = true; false } !read { assert(false); false }
+ assert(too && out.as_str() == "ab:" && rb.buffered() == 8)
  assert(rb.skip_until(':')? == 3)
  out.clear(); rb.read_exact_into(2, &out)?; assert(out.as_str() == "ef")
  out.clear(); rb.read_all_into(&out)?; assert(out.as_str() == "ghi" && rb.eof())

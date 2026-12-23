@@ -1,6 +1,6 @@
 /// Call-site intra-aggregate summary application, interface/fnptr dispatch, and summary buffer helpers.
 import ast.*; import safety_state.*; import safety_util.*; import tys.*
-import safety_flags; import safety_sum; import safety_intra.*; import safety_borrow
+import safety_flags; import safety_sum; import safety_intra.*; import safety_borrow; import safety_arena
 
 pkg struct SlotBuf: es Vec<IntraSumEdge>, ms Vec<IntraSumMut>, rs Vec<IntraSumRead>, sws Vec<IntraSumSwap>, cls Vec<IntraSumRead>, fl byte
 pkg slot_buf_new() SlotBuf uses alloc: SlotBuf{}
@@ -75,9 +75,116 @@ pkg put_span(out *IntraSum, b const *SlotBuf) uint uses alloc:
  if b.es.len > 0: out.has_edges = true
  idx
 
-_peel_ptr_ty(sm *Sema, ty uint) uint:
- while ty != NO && sm.tys[ty].kind == K_PTR: ty = sm.tys[ty].a
- ty
+pkg in_ar_place(sm *Sema, is_ar const *Vec<byte>, id_in uint) bool:
+ id = id_in; ctx = sm.ctx
+ for _d..32:
+  if id == NO || id >= ctx.exprs.len: return false
+  ei = sm.einfo[id]
+  if ei.rk == RK_SELF_FIELD: return ei.r1 < is_ar.len && (*is_ar)[ei.r1] != 0
+  if ei.rk == RK_WITH_FIELD: return ei.r4 < is_ar.len && (*is_ar)[ei.r4] != 0
+  ex = ctx.exprs[id]; k = ex.kind
+  if k == EK_FIELD || k == EK_INDEX { sid = struct_id(sm, sm.einfo[ex.a].ty); if sid != NO && sid < is_ar.len && (*is_ar)[sid] != 0 { return true }; id = ex.a }
+  elif k in EK_ADDROF, EK_DEREF, EK_TRY: id = ex.a
+  elif k == EK_CAST: id = ex.b
+  else: return false
+ false
+
+pkg ty_has_ar(sm *Sema, has_ar const *Vec<byte>, id uint) bool { ty = if id < sm.einfo.len: sm.einfo[id].ty else: NO; sid = struct_id(sm, ty); sid != NO && sid < has_ar.len && (*has_ar)[sid] != 0 }
+pkg peel_ptr_ty(sm *Sema, ty_in uint) uint { ty = ty_in; while ty != NO && sm.is_ptr(ty) { ty = sm.tys[ty].a }; ty }
+pkg struct_has_esc(sm *Sema, sid uint) bool { si = sm.structs[sid]; for i..si.f_n { ft = sm.sfields[si.f_s + i].ty; if ft < sm.ty_flags.len && (sm.ty_flags[ft] & 1) != 0 { return true } }; false }
+
+pkg build_iface_table(sm *Sema, intra *IntraSum) uses alloc mem:
+ if sm.ifaces.len == 0: return
+ intra.iface_done.grow_zeros(sm.imethods.len); use tmp_fids = vec.new<uint>()
+ for imp in sm.iimpls { im_s = sm.ifaces[imp.iid].im_s; for mi..sm.ifaces[imp.iid].im_n { intra.if_fids.push(sm.tids[imp.fids_s + mi]); intra.if_ms.push(im_s + mi) } }
+ for iid..sm.ifaces.len { im_s = sm.ifaces[iid].im_s; for sid..sm.structs.len { if !sm.iimpl_map.has((iid << 32) | sid) && safety_arena.struct_impls_iface(sm, sid, iid, &tmp_fids) { for mi..tmp_fids.len { intra.if_fids.push(tmp_fids[mi]); intra.if_ms.push(im_s + mi) } } } }
+
+pkg init_cands(sm *Sema, sum *safety_sum.SafetySum) bool uses alloc mem:
+ nf = sm.fns.len; sum.intra.clear()
+ sum.intra.cand_mask.grow_zeros(nf); sum.intra.done.grow_zeros(nf)
+ sum.intra.fn_slots.grow_zeros(nf); sum.intra.fn_eslots.grow_zeros(nf)
+ any_c = false
+ for fi..nf:
+  f_bs = sm.fns[fi].body_s; f_bn = sm.fns[fi].body_n; f_rv = sm.fns[fi].recv; f_ps = sm.fns[fi].par_s; f_pn = sm.fns[fi].par_n
+  if f_bn == 0 || f_bs == NO: continue
+  m = 0
+  if f_rv != NO && f_rv < sum.is_ar.len && (sum.is_ar[f_rv] == 0 || !sm.fns[fi].has_arena_trust) && struct_has_esc(sm, f_rv): m |= 1
+  pn = if f_pn < 63: f_pn else: 63
+  for pi..pn:
+   pt = sm.fparams[f_ps + pi].ty; psid = struct_id(sm, pt)
+   if (pt != NO && sm.tys[pt].kind == K_IFACE) || (psid != NO && psid < sum.is_ar.len && (sum.is_ar[psid] == 0 || !sm.fns[fi].has_arena_trust) && struct_has_esc(sm, psid)): m |= 1 << (pi + 1)
+  if m != 0 { sum.intra.cand_mask[fi] = m; any_c = true }
+ if any_c: build_iface_table(sm, &sum.intra)
+ any_c
+
+pkg merge_iface(intra *IntraSum, idx uint) (bool, bool) uses alloc:
+ ch = false; has_e = false; use ibuf = slot_buf_new()
+ for ii..intra.if_fids.len:
+  if intra.if_ms[ii] != idx: continue
+  fid = intra.if_fids[ii]; m = if fid < intra.fn_slots.len: intra.fn_slots[fid] else: 0
+  while m != 0:
+   sl = ctz(m); m &= m - 1
+   sp_i = intra.fn_map.get((fid << 8) | sl) else continue
+   key = (idx << 8) | sl; ibuf.clear()
+   oi = intra.iface_map.get(key)
+   if o = oi: merge_span(&ibuf, intra, intra.spans[o], false, true)
+   merge_span(&ibuf, intra, intra.spans[sp_i], false, true)
+   if ibuf.es.len > 0: has_e = true
+   same = if o = oi: span_eq(intra, intra.spans[o], &ibuf) else: false
+   if !same { nsp = put_span(intra, &ibuf); intra.iface_map.set(key, nsp); ch = true }
+ (ch, has_e)
+
+pkg intra_begin_inc(intra *IntraSum, fids const *Vec<uint>) IntraUndo uses alloc:
+ u = IntraUndo{spans=intra.spans.len edges=intra.edges.len muts=intra.muts.len reads=intra.reads.len swaps=intra.swaps.len clears=intra.clears.len has_edges=intra.has_edges}
+ for fi..intra.done.len:
+  if intra.done[fi] == 0: continue
+  u.fids.push(fi); u.done.push(intra.done[fi])
+  u.fn_slots.push(intra.fn_slots[fi]); u.fn_eslots.push(intra.fn_eslots[fi])
+  m = intra.cand_mask[fi]
+  while m != 0:
+   sl = ctz(m); m &= m - 1; key = (fi << 8) | sl
+   u.fkeys.push(key)
+   if sp = intra.fn_map.get(key) { u.fvals.push(sp); u.fhad.push(1) }
+   else { u.fvals.push(0); u.fhad.push(0) }
+ for idx..intra.iface_done.len:
+  if intra.iface_done[idx] == 0: continue
+  u.iidxs.push(idx); u.idones.push(intra.iface_done[idx])
+  for sl..64:
+   key = (idx << 8) | sl
+   if sp = intra.iface_map.get(key) { u.ikeys.push(key); u.ivals.push(sp); u.ihad.push(1) }
+ for fid in *fids:
+  if fid >= intra.done.len: continue
+  intra.done[fid] = 0; intra.fn_slots[fid] = 0; intra.fn_eslots[fid] = 0
+  m = intra.cand_mask[fid]
+  while m != 0 { sl = ctz(m); m &= m - 1; _ = intra.fn_map.remove((fid << 8) | sl) }
+  for ii..intra.if_fids.len:
+   if intra.if_fids[ii] == fid:
+    idx = intra.if_ms[ii]
+    if idx < intra.iface_done.len && intra.iface_done[idx] != 0:
+     intra.iface_done[idx] = 0
+     for sl..64: _ = intra.iface_map.remove((idx << 8) | sl)
+ u
+
+pkg intra_end_inc(intra *IntraSum, u *IntraUndo) uses alloc:
+ for fi..intra.done.len:
+  if intra.done[fi] == 0: continue
+  intra.done[fi] = 0; intra.fn_slots[fi] = 0; intra.fn_eslots[fi] = 0
+  m = intra.cand_mask[fi]
+  while m != 0 { sl = ctz(m); m &= m - 1; _ = intra.fn_map.remove((fi << 8) | sl) }
+ for idx..intra.iface_done.len:
+  if intra.iface_done[idx] == 0: continue
+  intra.iface_done[idx] = 0
+  for sl..64: _ = intra.iface_map.remove((idx << 8) | sl)
+ intra.spans.truncate(u.spans); intra.edges.truncate(u.edges); intra.muts.truncate(u.muts)
+ intra.reads.truncate(u.reads); intra.swaps.truncate(u.swaps); intra.clears.truncate(u.clears)
+ intra.has_edges = u.has_edges
+ for i..u.fids.len { fi = u.fids[i]; intra.done[fi] = u.done[i]; intra.fn_slots[fi] = u.fn_slots[i]; intra.fn_eslots[fi] = u.fn_eslots[i] }
+ for i..u.fkeys.len { if u.fhad[i] != 0: intra.fn_map.set(u.fkeys[i], u.fvals[i]) }
+ for i..u.iidxs.len { intra.iface_done[u.iidxs[i]] = u.idones[i] }
+ for i..u.ikeys.len { if u.ihad[i] != 0: intra.iface_map.set(u.ikeys[i], u.ivals[i]) }
+ drop_val(u)
+
+_peel_ptr_ty(sm *Sema, ty uint) uint: peel_ptr_ty(sm, ty)
 
 _apply_span(sc *SCtx, id, target uint, sp IntraSumSpan, fi, ln, col uint, st *State) uses alloc mem io:
  if sp.en == 0 && sp.mn == 0 && sp.rn == 0 && sp.swn == 0 && sp.cn == 0 && !sp.mut_all && !sp.read_all: return
@@ -124,8 +231,22 @@ _has_closure_ty(sm *Sema, ty uint, d uint = 0) bool:
  if k == K_ENUM { ei = sm.enums[t.a]; for i..ei.v_n { vi = sm.evars[ei.v_s + i]; for j..vi.f_n { if _has_closure_ty(sm, sm.vfields[vi.f_s + j].ty, d + 1): return true } }; return false }
  false
 
+_vid_has_intra(v uint, st const *State) bool:
+ for e in st.intra_e: if e.vid == v: return true
+ for iv in st.intra_i: if iv.vid == v: return true
+ false
+
+_target_has_intra(sc *SCtx, target uint, st const *State) bool:
+ sm = sc.sm; pl = unwrap_addr(sm.ctx, peel_casts(sm.ctx, target)); fp = elem_place(sc, pl)
+ root = if fp.ok: fp.vid else: local_root_vid(sm, pl)
+ if root == NO: return false
+ if _vid_has_intra(root, st): return true
+ for p in st.pointers:
+  if p.src == root && p.field == safety_pointer.PTR_ADDRESS && p.own != root && _vid_has_intra(p.own, st): return true
+ false
+
 pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
- sm = sc.sm; has_st = st.intra_e.len > 0 || st.intra_i.len > 0 || st.intra_l.len > 0
+ sm = sc.sm
  if rv != NO && safety_flags.is_cell_method(sm, fid, "swap") && eival > 0: record_swap(sc, rv, sm.ctx.cargs[ed].val, st)
  if rv != NO && st.intra_e.len > 0 && safety_flags.is_std_clear_method(sm, fid):
   pl = field_place(sc, rv)
@@ -141,13 +262,23 @@ pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) us
     use ow = safety_borrow.expr_owners(sc, av, st)
     for o in ow.b: invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, loc)
     for o in ow.a: invalidate_off(st, o, ANY_OFF, 0, ANY_OFF, true, loc)
- if !has_st && !sc.sum.intra.has_edges: return
- m = if fid < sc.sum.intra.fn_slots.len { if !has_st: sc.sum.intra.fn_eslots[fid] else: sc.sum.intra.fn_slots[fid] } else: 0
- if rv != NO && (m & 1) != 0 { if si = sc.sum.intra.fn_map.get(fid << 8): _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st) }
- if (m & ~1) != 0:
-  for ai..eival:
-   pi = arg_to_param(sm, id, ai)
-   if pi < 63 && (m & (1 << (pi + 1))) != 0 { if si = sc.sum.intra.fn_map.get((fid << 8) | (pi + 1)): _apply_span(sc, id, sm.ctx.cargs[ed + ai].val, sc.sum.intra.spans[si], fi, ln, col, st) }
+ if st.intra_e.len == 0 && st.intra_i.len == 0 && !sc.sum.intra.has_edges: return
+ cm = if fid < sc.sum.intra.cand_mask.len: sc.sum.intra.cand_mask[fid] else: 0
+ if cm != 0:
+  em = if fid < sc.sum.intra.fn_eslots.len: sc.sum.intra.fn_eslots[fid] else: 0
+  if rv != NO && (cm & 1) != 0 && ((em & 1) != 0 || ((st.intra_e.len > 0 || st.intra_i.len > 0) && _target_has_intra(sc, rv, st))):
+   ensure_fn(sm, sc.sum, fid)
+   if si = sc.sum.intra.fn_map.get(fid << 8): _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st)
+  if (cm & ~1) != 0:
+   for ai..eival:
+    pi = arg_to_param(sm, id, ai)
+    if pi < 63:
+     bit = 1 << (pi + 1)
+     if (cm & bit) != 0:
+      av = sm.ctx.cargs[ed + ai].val
+      if (em & bit) != 0 || ((st.intra_e.len > 0 || st.intra_i.len > 0) && _target_has_intra(sc, av, st)):
+       ensure_fn(sm, sc.sum, fid)
+       if si = sc.sum.intra.fn_map.get((fid << 8) | (pi + 1)): _apply_span(sc, id, av, sc.sum.intra.spans[si], fi, ln, col, st)
  if rv != NO && (st.intra_e.len > 0 || st.intra_i.len > 0) && !safety_flags.is_cell_method(sm, fid, "set") && !safety_flags.is_cell_method(sm, fid, "replace"):
   v = local_root_vid(sm, rv)
   if v != NO:
@@ -161,7 +292,12 @@ pkg apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) us
       for b in bs { for e in es { add_edge(st, IntraEdge{vid=b dst=e.dst dst_sz=e.dst_sz src=e.src src_sz=e.src_sz elem=e.elem arena=e.arena}) }; for iv in ivs { _=add_inv(st, IntraInv{vid=b dst=iv.dst dst_sz=iv.dst_sz elem=iv.elem loc=iv.loc}) } }
 
 pkg apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io:
- if st.intra_e.len == 0 && st.intra_i.len == 0 && !sc.sum.intra.has_edges: return
+ has_st = st.intra_e.len > 0 || st.intra_i.len > 0
+ if !has_st && !sc.sum.intra.has_edges: return
+ if has_st:
+  need = _target_has_intra(sc, rv, st)
+  if !need { for ai..eival { if _target_has_intra(sc, sc.sm.ctx.cargs[ed + ai].val, st) { need = true; break } } }
+  if need: ensure_iface(sc.sm, sc.sum, idx)
  any_sl = false
  if si = sc.sum.intra.iface_map.get(idx << 8) { any_sl = true; _apply_span(sc, id, rv, sc.sum.intra.spans[si], fi, ln, col, st) }
  for ai..eival:

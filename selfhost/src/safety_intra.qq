@@ -13,11 +13,14 @@ struct IntraSumMut: off, sz uint, arena bool
 struct IntraSumRead: off, sz uint
 struct IntraSumSwap: a, a_sz, b, b_sz uint
 struct IntraSumSpan: es, en, ms, mn, rs, rn, sws, swn, cs, cn uint, mut_all, mut_all_ar, read_all bool
-struct IntraSum: fn_map, iface_map map.U64Map, spans Vec<IntraSumSpan>, edges Vec<IntraSumEdge>, muts Vec<IntraSumMut>, reads Vec<IntraSumRead>, swaps Vec<IntraSumSwap>, clears Vec<IntraSumRead>, fn_slots, fn_eslots Vec<uint>, has_edges bool
+struct IntraSum: fn_map, iface_map map.U64Map, spans Vec<IntraSumSpan>, edges Vec<IntraSumEdge>, muts Vec<IntraSumMut>, reads Vec<IntraSumRead>, swaps Vec<IntraSumSwap>, clears Vec<IntraSumRead>, fn_slots, fn_eslots, cand_mask, if_fids, if_ms Vec<uint>, done, iface_done Vec<byte>, has_edges bool
 struct IntraSrc: off, sz uint, ar bool
+struct IntraUndo: spans, edges, muts, reads, swaps, clears uint, has_edges bool, fids, fn_slots, fn_eslots Vec<uint>, done Vec<byte>, iidxs Vec<uint>, idones Vec<byte>, fkeys, fvals, ikeys, ivals Vec<uint>, fhad, ihad Vec<byte>
 
 intra_sum_new() IntraSum uses alloc: IntraSum{fn_map=map.u64_new() iface_map=map.u64_new()}
-IntraSum.clear() { fn_map.clear(); iface_map.clear(); spans.clear(); edges.clear(); muts.clear(); reads.clear(); swaps.clear(); clears.clear(); fn_slots.clear(); fn_eslots.clear(); has_edges=false }
+IntraSum.clear() { fn_map.clear(); iface_map.clear(); spans.clear(); edges.clear(); muts.clear(); reads.clear(); swaps.clear(); clears.clear(); fn_slots.clear(); fn_eslots.clear(); cand_mask.clear(); if_fids.clear(); if_ms.clear(); done.clear(); iface_done.clear(); has_edges=false }
+intra_begin_inc(intra *IntraSum, fids const *Vec<uint>) IntraUndo uses alloc: safety_intra_apply.intra_begin_inc(intra, fids)
+intra_end_inc(intra *IntraSum, u *IntraUndo) uses alloc: safety_intra_apply.intra_end_inc(intra, u)
 
 pkg ranges_overlap(a, a_sz, b, b_sz uint) bool: a == ANY_OFF || b == ANY_OFF || (a < b + b_sz && b < a + a_sz)
 pkg ty_size(sm *Sema, ty uint) uint { if ty == NO: return 1; sz = sm.ty_size(ty); if sz == 0: 1 else: sz }
@@ -443,6 +446,8 @@ _escapes(sc *SCtx, id uint, st const *State, d uint) bool uses alloc:
 
 expr_escapes(sc *SCtx, id uint, st const *State) bool uses alloc: _escapes(sc, id, st, 0)
 compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses alloc mem: safety_intra_sum.compute(fc, sum, ord)
+ensure_fn(sm *Sema, sum *safety_sum.SafetySum, fid uint) uses alloc mem { if fid < sum.intra.done.len && sum.intra.done[fid] == 0 && sum.intra.cand_mask[fid] != 0: safety_intra_sum.ensure_fn(sm, sum, fid) }
+ensure_iface(sm *Sema, sum *safety_sum.SafetySum, idx uint) uses alloc mem { if idx < sum.intra.iface_done.len && sum.intra.iface_done[idx] == 0: safety_intra_sum.ensure_iface(sm, sum, idx) }
 apply_call(sc *SCtx, id, fid, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
 apply_iface(sc *SCtx, id, idx, rv, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_iface(sc, id, idx, rv, ed, eival, fi, ln, col, st)
 apply_fnptr(sc *SCtx, id, ed, eival, fi, ln, col uint, st *State) uses alloc mem io: safety_intra_apply.apply_fnptr(sc, id, ed, eival, fi, ln, col, st)

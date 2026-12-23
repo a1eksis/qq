@@ -2,49 +2,15 @@
 import ast.*; import safety_state.*; import safety_util.*; import tys.*
 import safety_flags; import safety_sum; import safety_intra.*; import safety_intra_apply.*
 
-struct _Cand: fid, slot uint
 struct _LocSrc: vid, sl, off, sz uint, ar bool
 struct _Alias: vid, sl, off uint
 struct _DeferBlk: s, n uint
 
-struct _ScanBufs:
- cur Vec<SlotBuf>
- ret_acc Vec<Vec<IntraSumEdge>>
- aliases Vec<_Alias>
- loc_srcs Vec<_LocSrc>
- defers Vec<_DeferBlk>
-
 struct _Scan:
- sm *Sema
- sum const *safety_sum.SafetySum
- cands const *Vec<_Cand>
- cs, cn, csp const *Vec<uint>
- mask, branch uint
- ci_of uint[64]
- cur *Vec<SlotBuf>
- ret_acc *Vec<Vec<IntraSumEdge>>
- aliases *Vec<_Alias>
- loc_srcs *Vec<_LocSrc>
- defers *Vec<_DeferBlk>
- has_fwd, has_ifc, fwd_edge bool
-
-_in_ar_place(sm *Sema, is_ar const *Vec<byte>, id_in uint) bool:
- id = id_in; ctx = sm.ctx
- for _d..32:
-  if id == NO || id >= ctx.exprs.len: return false
-  ei = sm.einfo[id]
-  if ei.rk == RK_SELF_FIELD: return ei.r1 < is_ar.len && (*is_ar)[ei.r1] != 0
-  if ei.rk == RK_WITH_FIELD: return ei.r4 < is_ar.len && (*is_ar)[ei.r4] != 0
-  ex = ctx.exprs[id]; k = ex.kind
-  if k == EK_FIELD || k == EK_INDEX { sid = struct_id(sm, sm.einfo[ex.a].ty); if sid != NO && sid < is_ar.len && (*is_ar)[sid] != 0 { return true }; id = ex.a }
-  elif k in EK_ADDROF, EK_DEREF, EK_TRY: id = ex.a
-  elif k == EK_CAST: id = ex.b
-  else: return false
- false
-
-_ty_has_ar(sm *Sema, has_ar const *Vec<byte>, id uint) bool { ty = if id < sm.einfo.len: sm.einfo[id].ty else: NO; sid = struct_id(sm, ty); sid != NO && sid < has_ar.len && (*has_ar)[sid] != 0 }
-_peel_ptr_ty(sm *Sema, ty_in uint) uint { ty = ty_in; while ty != NO && sm.is_ptr(ty) { ty = sm.tys[ty].a }; ty }
-_struct_has_esc(sm *Sema, sid uint) bool { si = sm.structs[sid]; for i..si.f_n { ft = sm.sfields[si.f_s + i].ty; if ft < sm.ty_flags.len && (sm.ty_flags[ft] & 1) != 0 { return true } }; false }
+ sm *Sema; sum *safety_sum.SafetySum; mask, branch uint; ci_of uint[64]
+ cur *Vec<SlotBuf>; ret_acc *Vec<Vec<IntraSumEdge>>
+ aliases *Vec<_Alias>; loc_srcs *Vec<_LocSrc>; defers *Vec<_DeferBlk>
+ work, iwork *Vec<uint>; has_ifc, found_edge, hit_cyc, edge_only bool
 
 _root_slot_off(sc *_Scan, id uint) (uint, uint):
  sm = sc.sm; if id == NO || id >= sm.einfo.len: return (NO, 0)
@@ -68,7 +34,7 @@ _slot_inline_m(sc *_Scan, id_in, mask uint) (uint, uint, uint):
   if ei.rk == RK_SELF || ei.rk == RK_LOCAL:
    sl, bo = _root_slot_off(sc, id)
    if sl != NO && (mask & (1 << sl)) != 0 && bo != ANY_OFF && (has || bo > 0):
-    ty = if !has: _peel_ptr_ty(sm, sm.einfo[id].ty) else: leaf_ty
+    ty = if !has: peel_ptr_ty(sm, sm.einfo[id].ty) else: leaf_ty
     return (sl, bo + off, ty_size(sm, ty))
    return (NO, 0, 0)
   ex = &ctx.exprs[id]; k = ex.kind
@@ -99,7 +65,7 @@ _expr_ret_slot(sc *_Scan, id_in uint, d uint) (uint, uint):
  if fsl != NO: return if ek == EK_ADDROF: (fsl, fo) else: (NO, 0)
  ex = &ctx.exprs[e]
  if ek in EK_FIELD, EK_INDEX, EK_DEREF, EK_TRY:
-  if (ek in EK_FIELD, EK_INDEX) && sm.is_ptr(sm.einfo[ex.a].ty) && ctx.exprs[id_in].kind != EK_ADDROF && !sc.sum.is_owning_ty(sm, _peel_ptr_ty(sm, sm.einfo[e].ty)): return (NO, 0)
+  if (ek in EK_FIELD, EK_INDEX) && sm.is_ptr(sm.einfo[ex.a].ty) && ctx.exprs[id_in].kind != EK_ADDROF && !sc.sum.is_owning_ty(sm, peel_ptr_ty(sm, sm.einfo[e].ty)): return (NO, 0)
   bsl, _ = _expr_ret_slot(sc, ex.a, d + 1); return if bsl != NO: (bsl, ANY_OFF) else: (NO, 0)
  if ek == EK_CALL:
   cei = &sm.einfo[ex.a]
@@ -137,14 +103,13 @@ _collect_slot_srcs(sc *_Scan, id, sl uint, out *Vec<IntraSrc>, d uint) uses allo
   _collect_slot_srcs(sc, ex.a, sl, out, d + 1)
  elif k == EK_FIELD:
   if ex.s == "ptr" { o, sz = _slot_inline(sc, ex.a, sl); if o != NO: push_src(out, o, sz, false) }
-  o, sz = _slot_inline(sc, id, sl)
-  if o != NO: for e in (*sc.cur)[sc.ci_of[sl]].es: if ranges_overlap(e.dst, e.dst_sz, o, sz): push_src(out, e.src, e.src_sz, e.arena)
+  if !sc.edge_only { o, sz = _slot_inline(sc, id, sl); if o != NO: for e in (*sc.cur)[sc.ci_of[sl]].es: if ranges_overlap(e.dst, e.dst_sz, o, sz): push_src(out, e.src, e.src_sz, e.arena) }
   _collect_slot_srcs(sc, ex.a, sl, out, d + 1)
  elif k == EK_IDENT:
   ei = &sm.einfo[id]
   if ei.rk == RK_LOCAL:
    for l in *sc.loc_srcs: if l.vid == ei.r1 && l.sl == sl: push_src(out, l.off, l.sz, l.ar)
-  elif ei.rk == RK_SELF_FIELD && sl == 0:
+  elif !sc.edge_only && ei.rk == RK_SELF_FIELD && sl == 0:
    o, sz = _slot_inline(sc, id, 0)
    if o != NO: for e in (*sc.cur)[sc.ci_of[0]].es: if ranges_overlap(e.dst, e.dst_sz, o, sz): push_src(out, e.src, e.src_sz, e.arena)
  elif k in EK_TRY, EK_DEREF: _collect_slot_srcs(sc, ex.a, sl, out, d + 1)
@@ -170,24 +135,24 @@ _set_flag(sc *_Scan, sl uint, bit byte):
  b.fl = nf
 
 _apply_callee(sc *_Scan, sl, callee, cslot uint) bool uses alloc:
- if callee >= sc.cn.len || (*sc.cn)[callee] == 0: return false
- s0 = (*sc.cs)[callee]; n = (*sc.cn)[callee]
- for i..n:
-  if (*sc.cands)[s0 + i].slot == cslot:
-   sc.has_fwd = true; sp_i = (*sc.csp)[s0 + i]
-   if sp_i != NO:
-    sp = sc.sum.intra.spans[sp_i]
-    if sp.en > 0: sc.fwd_edge = true
-    cur = sc.cur
-    merge_span(&(*cur)[sc.ci_of[sl]], &sc.sum.intra, sp, true, sc.branch > 0)
-   return true
- false
+ if callee >= sc.sum.intra.cand_mask.len || (sc.sum.intra.cand_mask[callee] & (1 << cslot)) == 0: return false
+ st = sc.sum.intra.done[callee]
+ if st == 0: _dfs_fn(sc.sm, sc.sum, callee, sc.work, sc.iwork, &sc.hit_cyc)
+ elif st == 1: sc.hit_cyc = true
+ if sp_i = sc.sum.intra.fn_map.get((callee << 8) | cslot):
+  sp = sc.sum.intra.spans[sp_i]
+  cur = sc.cur
+  merge_span(&(*cur)[sc.ci_of[sl]], &sc.sum.intra, sp, true, sc.branch > 0)
+ true
 
 _apply_iface(sc *_Scan, sl, idx, cslot uint) bool uses alloc:
- sc.has_fwd = true; sc.has_ifc = true
+ sc.has_ifc = true
+ if idx < sc.sum.intra.iface_done.len:
+  st = sc.sum.intra.iface_done[idx]
+  if st == 0: _dfs_iface(sc.sm, sc.sum, idx, sc.work, sc.iwork, &sc.hit_cyc)
+  elif st == 1: sc.hit_cyc = true
  if sp_i = sc.sum.intra.iface_map.get((idx << 8) | cslot):
   sp = sc.sum.intra.spans[sp_i]
-  if sp.en > 0: sc.fwd_edge = true
   cur = sc.cur
   merge_span(&(*cur)[sc.ci_of[sl]], &sc.sum.intra, sp, true, sc.branch > 0)
   return true
@@ -220,21 +185,28 @@ _scan_write_place(sc *_Scan, id_in uint) uses alloc:
   elif k == EK_CAST { _scan_expr(sc, ex.b); return }
   else: return
 
+_restore_es(sc *_Scan, base const *Vec<Vec<IntraSumEdge>>, bal const *Vec<_Alias>, bls const *Vec<_LocSrc>) uses alloc:
+ for k..sc.cur.len { (*sc.cur)[k].es.clear(); for x in (*base)[k] { (*sc.cur)[k].es.push(x) } }
+ sc.aliases.clear(); for a in *bal: sc.aliases.push(a)
+ sc.loc_srcs.clear(); for l in *bls: sc.loc_srcs.push(l)
+
 _scan_if(sc *_Scan, if_idx uint) uses alloc:
- sm = sc.sm; ctx = sm.ctx; df = ctx.ifs[if_idx]; _scan_expr(sc, df.cond)
- for j..df.el_n: _scan_expr(sc, ctx.elifs[df.el_s + j].cond)
+ sm = sc.sm; ctx = sm.ctx; df = ctx.ifs[if_idx]; _scan_expr(sc, df.cond); if sc.found_edge: return
+ for j..df.el_n { _scan_expr(sc, ctx.elifs[df.el_s + j].cond); if sc.found_edge: return }
  has_es = false; for k..sc.cur.len { if (*sc.cur)[k].es.len > 0 { has_es = true; break } }
  if sc.branch > 0 || !has_es:
   al0 = sc.aliases.len; ls0 = sc.loc_srcs.len; sc.branch += 1
   if df.has_bind && if_idx < sm.if_var.len: _bind_local(sc, sm.if_var[if_idx], df.cond)
   _scan_stmts(sc, df.th_s, df.th_n)
   sc.aliases.truncate(al0); sc.loc_srcs.truncate(ls0)
-  for j..df.el_n:
-   eid = df.el_s + j; el = ctx.elifs[eid]
-   if el.has_bind && eid < sm.elif_var.len: _bind_local(sc, sm.elif_var[eid], el.cond)
-   _scan_stmts(sc, el.b_s, el.b_n)
-   sc.aliases.truncate(al0); sc.loc_srcs.truncate(ls0)
-  if df.eb_n > 0 { _scan_stmts(sc, df.eb_s, df.eb_n); sc.aliases.truncate(al0); sc.loc_srcs.truncate(ls0) }
+  if !sc.found_edge:
+   for j..df.el_n:
+    eid = df.el_s + j; el = ctx.elifs[eid]
+    if el.has_bind && eid < sm.elif_var.len: _bind_local(sc, sm.elif_var[eid], el.cond)
+    _scan_stmts(sc, el.b_s, el.b_n)
+    sc.aliases.truncate(al0); sc.loc_srcs.truncate(ls0)
+    if sc.found_edge: break
+  if !sc.found_edge && df.eb_n > 0 { _scan_stmts(sc, df.eb_s, df.eb_n); sc.aliases.truncate(al0); sc.loc_srcs.truncate(ls0) }
   sc.branch -= 1; return
  n = sc.cur.len; has_el = df.eb_n > 0; nb = 1 + df.el_n + (if has_el: 1 else: 0)
  use base = vec.new<Vec<IntraSumEdge>>(); use acc = vec.new<Vec<IntraSumEdge>>()
@@ -246,23 +218,16 @@ _scan_if(sc *_Scan, if_idx uint) uses alloc:
  _scan_stmts(sc, df.th_s, df.th_n)
  for k..n: for x in (*sc.cur)[k].es: push_e(&acc[k], x)
  for j..df.el_n:
-  for k..n { (*sc.cur)[k].es.clear(); for x in base[k] { (*sc.cur)[k].es.push(x) } }
-  sc.aliases.clear(); for a in bal: sc.aliases.push(a)
-  sc.loc_srcs.clear(); for l in bls: sc.loc_srcs.push(l)
+  _restore_es(sc, &base, &bal, &bls)
   eid = df.el_s + j; el = ctx.elifs[eid]
   if el.has_bind && eid < sm.elif_var.len: _bind_local(sc, sm.elif_var[eid], el.cond)
   _scan_stmts(sc, el.b_s, el.b_n)
   for k..n: for x in (*sc.cur)[k].es: push_e(&acc[k], x)
  if has_el:
-  for k..n { (*sc.cur)[k].es.clear(); for x in base[k] { (*sc.cur)[k].es.push(x) } }
-  sc.aliases.clear(); for a in bal: sc.aliases.push(a)
-  sc.loc_srcs.clear(); for l in bls: sc.loc_srcs.push(l)
+  _restore_es(sc, &base, &bal, &bls)
   _scan_stmts(sc, df.eb_s, df.eb_n)
   for k..n: for x in (*sc.cur)[k].es: push_e(&acc[k], x)
- sc.branch -= 1
- sc.aliases.clear(); for a in bal: sc.aliases.push(a)
- sc.loc_srcs.clear(); for l in bls: sc.loc_srcs.push(l)
- for k..n { (*sc.cur)[k].es.clear(); for x in acc[k] { (*sc.cur)[k].es.push(x) } }
+ sc.branch -= 1; _restore_es(sc, &acc, &bal, &bls)
 
 _scan_arms(sc *_Scan, b_s, b_n uint, is_catch bool) uses alloc:
  if b_n == 0: return
@@ -273,6 +238,7 @@ _scan_arms(sc *_Scan, b_s, b_n uint, is_catch bool) uses alloc:
   for j..b_n:
    if is_catch { ca = ctx.carms[b_s + j]; _scan_stmts(sc, ca.b_s, ca.b_n) }
    else { ar = ctx.arms[b_s + j]; _scan_stmts(sc, ar.b_s, ar.b_n) }
+   if sc.found_edge: break
   sc.branch -= 1; return
  n = sc.cur.len
  use base = vec.new<Vec<IntraSumEdge>>(); use acc = vec.new<Vec<IntraSumEdge>>()
@@ -286,69 +252,99 @@ _scan_arms(sc *_Scan, b_s, b_n uint, is_catch bool) uses alloc:
  sc.branch -= 1
  for k..n { (*sc.cur)[k].es.clear(); for x in acc[k] { (*sc.cur)[k].es.push(x) } }
 
+_scan_loop(sc *_Scan, s, n uint) uses alloc:
+ sc.branch += 1; _scan_stmts(sc, s, n)
+ if !sc.found_edge && !sc.edge_only && sc.branch == 1:
+  has_e = false; for ck..sc.cur.len { if (*sc.cur)[ck].es.len > 0 { has_e = true; break } }
+  if has_e: _scan_stmts(sc, s, n)
+ sc.branch -= 1
+
 _scan_stmts(sc *_Scan, st_s, st_n uint) uses alloc:
- sm = sc.sm; ctx = sm.ctx; sum = sc.sum
+ sm = sc.sm; ctx = sm.ctx; sum = sc.sum; eo = sc.edge_only
  for i..st_n:
   sid = ctx.ids[st_s + i]; st = &ctx.stmts[sid]; k = st.kind
   if k == SK_ASSIGN:
    sa = st.a; sc_ = st.c
    if st.b == AO_SET:
-    sl, o, sz = _slot_inline_m(sc, sa, sc.mask)
-    if sl != NO:
-     _scan_write_place(sc, sa); _scan_expr(sc, sc_)
-     use srcs = vec.new<IntraSrc>()
-     if is_escape_expr_ty(sm, sc_): _collect_slot_srcs(sc, sc_, sl, &srcs, 0)
-     ar = _in_ar_place(sm, &sum.is_ar, sa) || _ty_has_ar(sm, &sum.has_ar, sa)
-     b = &(*sc.cur)[sc.ci_of[sl]]; push_m(b, o, sz, ar, true)
-     if sc.branch == 0: clear_dst(&b.es, o, sz)
-     for s in srcs: push_e(&b.es, IntraSumEdge{o sz s.off s.sz s.ar false})
-    elif ctx.exprs[sa].kind == EK_IDENT && sm.einfo[sa].rk == RK_LOCAL:
-     _scan_expr(sc, sc_); _bind_local(sc, sm.einfo[sa].r1, sc_)
+    if eo && !is_escape_expr_ty(sm, sc_):
+     if ctx.exprs[sa].kind == EK_IDENT && sm.einfo[sa].rk == RK_LOCAL { _scan_expr(sc, sc_); _bind_local(sc, sm.einfo[sa].r1, sc_) }
+     else { _scan_expr(sc, sa); _scan_expr(sc, sc_) }
+     if sc.found_edge: return
     else:
-     _scan_expr(sc, sa); _scan_expr(sc, sc_)
-     pe = peel_casts(ctx, sa)
-     if ctx.exprs[pe].kind == EK_DEREF:
-      rsl, _ = _expr_ret_slot(sc, ctx.exprs[pe].a, 0)
-      if rsl != NO && sum.is_owning_expr(sm, sa): _set_flag(sc, rsl, 1)
+     sl, o, sz = _slot_inline_m(sc, sa, sc.mask)
+     if sl != NO:
+      _scan_write_place(sc, sa); if sc.found_edge: return
+      _scan_expr(sc, sc_); if sc.found_edge: return
+      use srcs = vec.new<IntraSrc>()
+      if is_escape_expr_ty(sm, sc_): _collect_slot_srcs(sc, sc_, sl, &srcs, 0)
+      if eo:
+       for s in srcs: if s.off != o { sc.found_edge = true; return }
+      else:
+       ar = in_ar_place(sm, &sum.is_ar, sa) || ty_has_ar(sm, &sum.has_ar, sa)
+       b = &(*sc.cur)[sc.ci_of[sl]]; push_m(b, o, sz, ar, true)
+       if sc.branch == 0: clear_dst(&b.es, o, sz)
+       for s in srcs: push_e(&b.es, IntraSumEdge{o sz s.off s.sz s.ar false})
+     elif ctx.exprs[sa].kind == EK_IDENT && sm.einfo[sa].rk == RK_LOCAL:
+      _scan_expr(sc, sc_); if sc.found_edge: return
+      _bind_local(sc, sm.einfo[sa].r1, sc_)
+     else:
+      _scan_expr(sc, sa); _scan_expr(sc, sc_); if sc.found_edge: return
+      if !eo:
+       pe = peel_casts(ctx, sa)
+       if ctx.exprs[pe].kind == EK_DEREF:
+        rsl, _ = _expr_ret_slot(sc, ctx.exprs[pe].a, 0)
+        if rsl != NO && sum.is_owning_expr(sm, sa): _set_flag(sc, rsl, 1)
    else:
-    _scan_expr(sc, sa); _scan_expr(sc, sc_)
-    sl, o, sz = _slot_inline_m(sc, sa, sc.mask)
-    if sl != NO: push_m(&(*sc.cur)[sc.ci_of[sl]], o, sz, false, true)
-  elif k == SK_DECL { if st.b != NO { _scan_expr(sc, st.b); _bind_local(sc, sm.sinfo[sid].var_id, st.b) } }
-  elif k == SK_USE { _scan_expr(sc, st.a); _bind_local(sc, sm.sinfo[sid].var_id, st.a) }
-  elif k in SK_EXPR, SK_INCDEC: _scan_expr(sc, st.a)
-  elif k == SK_RETURN { if st.a != NO { _scan_expr(sc, st.a) }; for r_i..sc.cur.len { for j..(*sc.cur)[r_i].es.len { push_e(&(*sc.ret_acc)[r_i], (*sc.cur)[r_i].es[j]) } } }
-  elif k == SK_GUARD { _scan_expr(sc, st.a); if st.b == GK_RETURN { if st.c != NO { _scan_expr(sc, st.c) }; for r_i..sc.cur.len { for j..(*sc.cur)[r_i].es.len { push_e(&(*sc.ret_acc)[r_i], (*sc.cur)[r_i].es[j]) } } } }
-  elif k == SK_UNPACK: _scan_expr(sc, st.c)
+    _scan_expr(sc, sa); _scan_expr(sc, sc_); if sc.found_edge: return
+    if !eo { sl, o, sz = _slot_inline_m(sc, sa, sc.mask); if sl != NO: push_m(&(*sc.cur)[sc.ci_of[sl]], o, sz, false, true) }
+  elif k == SK_DECL { if st.b != NO { _scan_expr(sc, st.b); if sc.found_edge { return }; _bind_local(sc, sm.sinfo[sid].var_id, st.b) } }
+  elif k == SK_USE { _scan_expr(sc, st.a); if sc.found_edge { return }; _bind_local(sc, sm.sinfo[sid].var_id, st.a) }
+  elif k in SK_EXPR, SK_INCDEC { _scan_expr(sc, st.a); if sc.found_edge: return }
+  elif k == SK_RETURN { if st.a != NO { _scan_expr(sc, st.a); if sc.found_edge: return }; if !eo { for r_i..sc.cur.len { for j..(*sc.cur)[r_i].es.len { push_e(&(*sc.ret_acc)[r_i], (*sc.cur)[r_i].es[j]) } } } }
+  elif k == SK_GUARD { _scan_expr(sc, st.a); if sc.found_edge { return }; if st.b == GK_RETURN { if st.c != NO { _scan_expr(sc, st.c); if sc.found_edge: return }; if !eo { for r_i..sc.cur.len { for j..(*sc.cur)[r_i].es.len { push_e(&(*sc.ret_acc)[r_i], (*sc.cur)[r_i].es[j]) } } } } }
+  elif k == SK_UNPACK { _scan_expr(sc, st.c); if sc.found_edge: return }
   elif k == SK_WITH:
-   sa = st.a; b = unwrap_addr(ctx, peel_casts(ctx, sa)); sl = _root_slot(sc, b)
-   if sl != NO: _set_flag(sc, sl, 5) else: _scan_expr(sc, sa)
-  elif k == SK_IF: _scan_if(sc, st.a)
-  elif k == SK_MATCH { _scan_expr(sc, st.a); _scan_arms(sc, st.b, st.c, false) }
-  elif k == SK_WHILE { _scan_expr(sc, st.a); sc.branch += 1; _scan_stmts(sc, st.b, st.c); if sc.branch == 1 { has_e = false; for ck..sc.cur.len { if (*sc.cur)[ck].es.len > 0 { has_e = true; break } }; if has_e: _scan_stmts(sc, st.b, st.c) }; sc.branch -= 1 }
-  elif k == SK_FOR_RANGE { _scan_expr(sc, st.a); _scan_expr(sc, st.b); if st.filter != NO { _scan_expr(sc, st.filter) }; sc.branch += 1; _scan_stmts(sc, st.c, st.d); if sc.branch == 1 { has_e = false; for ck..sc.cur.len { if (*sc.cur)[ck].es.len > 0 { has_e = true; break } }; if has_e: _scan_stmts(sc, st.c, st.d) }; sc.branch -= 1 }
-  elif k == SK_FOR_ITER { _scan_expr(sc, st.a); if st.b != NO { _scan_expr(sc, st.b) }; sc.branch += 1; _scan_stmts(sc, st.c, st.d); if sc.branch == 1 { has_e = false; for ck..sc.cur.len { if (*sc.cur)[ck].es.len > 0 { has_e = true; break } }; if has_e: _scan_stmts(sc, st.c, st.d) }; sc.branch -= 1 }
+   if !eo { sa = st.a; b = unwrap_addr(ctx, peel_casts(ctx, sa)); sl = _root_slot(sc, b); if sl != NO: _set_flag(sc, sl, 5) else: _scan_expr(sc, sa) }
+   else { _scan_expr(sc, st.a); if sc.found_edge: return }
+  elif k == SK_IF { _scan_if(sc, st.a); if sc.found_edge: return }
+  elif k == SK_MATCH { _scan_expr(sc, st.a); if sc.found_edge { return }; _scan_arms(sc, st.b, st.c, false); if sc.found_edge: return }
+  elif k == SK_WHILE { _scan_expr(sc, st.a); if sc.found_edge { return }; _scan_loop(sc, st.b, st.c); if sc.found_edge: return }
+  elif k == SK_FOR_RANGE { _scan_expr(sc, st.a); _scan_expr(sc, st.b); if st.filter != NO { _scan_expr(sc, st.filter) }; if sc.found_edge { return }; _scan_loop(sc, st.c, st.d); if sc.found_edge: return }
+  elif k == SK_FOR_ITER { _scan_expr(sc, st.a); if st.b != NO { _scan_expr(sc, st.b) }; if sc.found_edge { return }; _scan_loop(sc, st.c, st.d); if sc.found_edge: return }
   elif k == SK_DEFER: sc.defers.push(_DeferBlk{st.a st.b})
-  elif k == SK_TRUST && !st.flag: _scan_stmts(sc, st.a, st.b)
+  elif k == SK_TRUST && !st.flag { _scan_stmts(sc, st.a, st.b); if sc.found_edge: return }
 
 _scan_expr(sc *_Scan, id_in uint) uses alloc:
- sm = sc.sm; ctx = sm.ctx; sum = sc.sum; id = id_in
+ sm = sc.sm; ctx = sm.ctx; sum = sc.sum; eo = sc.edge_only; id = id_in
  while id != NO:
+  if sc.found_edge: return
   ex = &ctx.exprs[id]; k = ex.kind; if k <= EK_NONE: return
-  if k in EK_FIELD, EK_IDENT, EK_ADDROF, EK_TRY, EK_CAST, EK_DEREF:
+  if !eo && (k in EK_FIELD, EK_IDENT, EK_ADDROF, EK_TRY, EK_CAST, EK_DEREF):
    sl0, o0, sz0 = _slot_inline_m(sc, id, sc.mask)
    if sl0 != NO { sb0 = &(*sc.cur)[sc.ci_of[sl0]]; if (sb0.fl & 4) == 0 { push_r(&sb0.rs, o0, sz0) }; return }
    if k == EK_IDENT { rsl0 = _root_slot(sc, id); if rsl0 != NO { _set_flag(sc, rsl0, 4); return }; return }
   if k <= EK_DOTIDENT: return
   if k == EK_ADDROF:
-   ea = ex.a; sl = _root_slot(sc, peel_casts(ctx, ea))
-   if sl != NO { _set_flag(sc, sl, if sm.is_const_ptr(sm.einfo[id].ty): 4 else: 5); return }
+   ea = ex.a
+   if !eo { sl = _root_slot(sc, peel_casts(ctx, ea)); if sl != NO { _set_flag(sc, sl, if sm.is_const_ptr(sm.einfo[id].ty): 4 else: 5); return } }
    id = ea; continue
   if k == EK_CALL:
    ea = ex.a; ed = ex.d; eival = ex.ival; cei = &sm.einfo[ea]
    has_f = cei.rk == RK_FN || cei.rk == RK_METHOD; is_if = cei.rk == RK_IFACE_CALL
    func = if has_f: cei.r1 else: NO; idx = if is_if: sm.ifaces[cei.r1].im_s + cei.r2 else: NO
    rv = if (cei.rk == RK_METHOD && cei.r2 == 0) || is_if: ctx.exprs[ea].a else: NO
+   if eo:
+    if is_if: sc.has_ifc = true
+    if rv != NO && has_f:
+     is_cell = safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_cell_method(sm, func, "replace")
+     if is_cell || sum.stores.has(func):
+      sl, o, _ = _slot_inline_m(sc, rv, sc.mask)
+      if sl != NO:
+       for ai..eival { pi = arg_to_param(sm, id, ai); av = ctx.cargs[ed + ai].val; if sum.stores_into(func, 0, pi + 1) && is_escape_expr_ty(sm, av) { use srcs = vec.new<IntraSrc>(); _collect_slot_srcs(sc, av, sl, &srcs, 0); for s in srcs { if (is_cell || s.ar) && s.off != o { sc.found_edge = true; return } } } }
+    if rv != NO: _scan_expr(sc, rv)
+    elif !has_f: _scan_expr(sc, ea)
+    for ai..eival { _scan_expr(sc, ctx.cargs[ed + ai].val); if sc.found_edge: return }
+    return
    if rv != NO:
     is_cset = has_f && (safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_std_clear_method(sm, func))
     b = unwrap_addr(ctx, peel_casts(ctx, rv)); rsl = _root_slot(sc, b)
@@ -361,7 +357,7 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
       sb = &(*sc.cur)[sc.ci_of[sl]]
       if !is_cset && (sb.fl & 4) == 0: push_r(&sb.rs, o, sz)
       if has_f:
-       if sum.mut_self[func] != 0 || sum.closes_slot(func, 0) { af = _in_ar_place(sm, &sum.is_ar, rv) || _ty_has_ar(sm, &sum.has_ar, rv); ar = sum.arena_mutates_slot(func, 0) || _in_ar_place(sm, &sum.is_ar, rv); if !af || ar: push_m(sb, o, sz, ar, true) }
+       if sum.mut_self[func] != 0 || sum.closes_slot(func, 0) { af = in_ar_place(sm, &sum.is_ar, rv) || ty_has_ar(sm, &sum.has_ar, rv); ar = sum.arena_mutates_slot(func, 0) || in_ar_place(sm, &sum.is_ar, rv); if !af || ar: push_m(sb, o, sz, ar, true) }
        if safety_flags.is_std_clear_method(sm, func) && sc.branch == 0: push_c(sb, o, sz)
        is_cell = safety_flags.is_cell_method(sm, func, "set") || safety_flags.is_cell_method(sm, func, "replace")
        if is_cell || sum.stores.has(func):
@@ -373,8 +369,8 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
       _scan_expr(sc, rv)
       if has_f && (sum.mut_self[func] != 0 || sum.closes_slot(func, 0)):
        rsl2, _ = _expr_ret_slot(sc, rv, 0)
-       if rsl2 != NO && sum.is_owning_ty(sm, _peel_ptr_ty(sm, sm.einfo[rv].ty)):
-        af = _in_ar_place(sm, &sum.is_ar, rv) || _ty_has_ar(sm, &sum.has_ar, rv); ar = sum.arena_mutates_slot(func, 0) || _in_ar_place(sm, &sum.is_ar, rv)
+       if rsl2 != NO && sum.is_owning_ty(sm, peel_ptr_ty(sm, sm.einfo[rv].ty)):
+        af = in_ar_place(sm, &sum.is_ar, rv) || ty_has_ar(sm, &sum.has_ar, rv); ar = sum.arena_mutates_slot(func, 0) || in_ar_place(sm, &sum.is_ar, rv)
         if !af || ar: _set_flag(sc, rsl2, if ar: 3 else: 1)
    else:
     if has_f && (sc.mask & 1) != 0 && sm.fns[func].recv != NO: _=_apply_callee(sc, 0, func, 0)
@@ -387,11 +383,11 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
     else:
      if has_f && (sum.mutates_slot(func, pi + 1) || sum.closes_slot(func, pi + 1)):
       sl, o, sz = _slot_inline_m(sc, b, sc.mask)
-      if sl != NO { af = _in_ar_place(sm, &sum.is_ar, b) || _ty_has_ar(sm, &sum.has_ar, b); ar = sum.arena_mutates_slot(func, pi + 1) || _in_ar_place(sm, &sum.is_ar, b); if !af || ar: push_m(&(*sc.cur)[sc.ci_of[sl]], o, sz, ar, true) }
+      if sl != NO { af = in_ar_place(sm, &sum.is_ar, b) || ty_has_ar(sm, &sum.has_ar, b); ar = sum.arena_mutates_slot(func, pi + 1) || in_ar_place(sm, &sum.is_ar, b); if !af || ar: push_m(&(*sc.cur)[sc.ci_of[sl]], o, sz, ar, true) }
       else:
        rsl2, _ = _expr_ret_slot(sc, b, 0)
-       if rsl2 != NO && sum.is_owning_ty(sm, _peel_ptr_ty(sm, sm.einfo[b].ty)):
-        af = _in_ar_place(sm, &sum.is_ar, b) || _ty_has_ar(sm, &sum.has_ar, b); ar = sum.arena_mutates_slot(func, pi + 1) || _in_ar_place(sm, &sum.is_ar, b)
+       if rsl2 != NO && sum.is_owning_ty(sm, peel_ptr_ty(sm, sm.einfo[b].ty)):
+        af = in_ar_place(sm, &sum.is_ar, b) || ty_has_ar(sm, &sum.has_ar, b); ar = sum.arena_mutates_slot(func, pi + 1) || in_ar_place(sm, &sum.is_ar, b)
         if !af || ar: _set_flag(sc, rsl2, if ar: 3 else: 1)
      _scan_expr(sc, av)
    return
@@ -410,75 +406,89 @@ _scan_expr(sc *_Scan, id_in uint) uses alloc:
   if k == EK_TRUST { _scan_stmts(sc, ex.a, ex.b); return }
   return
 
+_scan_one(sm *Sema, sum *safety_sum.SafetySum, fi uint, work, iwork *Vec<uint>, hit_cyc *bool) bool uses alloc:
+ m = sum.intra.cand_mask[fi]; if m == 0: return false
+ slots uint[64]; n = 0; mm = m
+ while mm != 0 { slots[n] = ctz(mm); mm &= mm - 1; n++ }
+ use cur = vec.with_cap<SlotBuf>(n); use ret_acc = vec.with_cap<Vec<IntraSumEdge>>(n)
+ for _k..n { cur.push(slot_buf_new()); ret_acc.push(vec.new<IntraSumEdge>()) }
+ use aliases = vec.new<_Alias>(); use loc_srcs = vec.new<_LocSrc>(); use defers = vec.new<_DeferBlk>()
+ if true:
+  sc = _Scan{=sm sum=sum mask=m cur=&cur ret_acc=&ret_acc aliases=&aliases loc_srcs=&loc_srcs defers=&defers =work iwork}
+  for k..n: sc.ci_of[slots[k]] = k
+  _scan_stmts(&sc, sm.fns[fi].body_s, sm.fns[fi].body_n)
+  if sc.defers.len > 0 { for j..sc.defers.len { d = (*sc.defers)[sc.defers.len - 1 - j]; _scan_stmts(&sc, d.s, d.n) } }
+  if sc.hit_cyc: *hit_cyc = true
+ fch = false; sl_m = 0; esl_m = 0
+ for k..n:
+  for j..ret_acc[k].len: push_e(&cur[k].es, ret_acc[k][j])
+  sl = slots[k]; b = &cur[k]
+  if b.es.len == 0 && b.ms.len == 0 && b.rs.len == 0 && b.sws.len == 0 && b.cls.len == 0 && b.fl == 0: continue
+  key = (fi << 8) | sl; bit = 1 << sl; sl_m |= bit; if b.es.len > 0: esl_m |= bit
+  same = if old_sp = sum.intra.fn_map.get(key): span_eq(&sum.intra, sum.intra.spans[old_sp], b) else: false
+  if !same { nsp = put_span(&sum.intra, b); sum.intra.fn_map.set(key, nsp); fch = true }
+ sum.intra.fn_slots[fi] = sl_m; sum.intra.fn_eslots[fi] = esl_m; fch
+
+_dfs_fn(sm *Sema, sum *safety_sum.SafetySum, fi uint, work, iwork *Vec<uint>, hit_cyc *bool) uses alloc:
+ sum.intra.done[fi] = 1; work.push(fi)
+ _ = _scan_one(sm, sum, fi, work, iwork, hit_cyc)
+ sum.intra.done[fi] = 2
+
+_dfs_iface(sm *Sema, sum *safety_sum.SafetySum, idx uint, work, iwork *Vec<uint>, hit_cyc *bool) uses alloc:
+ sum.intra.iface_done[idx] = 1; iwork.push(idx)
+ for ii..sum.intra.if_fids.len:
+  if sum.intra.if_ms[ii] != idx: continue
+  fid = sum.intra.if_fids[ii]
+  if fid >= sum.intra.cand_mask.len || sum.intra.cand_mask[fid] == 0: continue
+  st = sum.intra.done[fid]
+  if st == 0: _dfs_fn(sm, sum, fid, work, iwork, hit_cyc)
+  elif st == 1: *hit_cyc = true
+ _, _ = merge_iface(&sum.intra, idx)
+ sum.intra.iface_done[idx] = 2
+
+_fixpoint(sm *Sema, sum *safety_sum.SafetySum, work, iwork *Vec<uint>) uses alloc:
+ for _it..7:
+  ch = false; dummy = false; wi = work.len
+  while wi > 0 { wi--; if _scan_one(sm, sum, (*work)[wi], work, iwork, &dummy): ch = true }
+  ii = iwork.len
+  while ii > 0 { ii--; ich, _ = merge_iface(&sum.intra, (*iwork)[ii]); if ich: ch = true }
+  if !ch: break
+
+pkg ensure_fn(sm *Sema, sum *safety_sum.SafetySum, fid uint) uses alloc:
+ if fid >= sum.intra.done.len || sum.intra.done[fid] != 0 || sum.intra.cand_mask[fid] == 0: return
+ use work = vec.new<uint>(); use iwork = vec.new<uint>(); hit_cyc = false
+ _dfs_fn(sm, sum, fid, &work, &iwork, &hit_cyc)
+ if hit_cyc: _fixpoint(sm, sum, &work, &iwork)
+
+pkg ensure_iface(sm *Sema, sum *safety_sum.SafetySum, idx uint) uses alloc:
+ if idx >= sum.intra.iface_done.len || sum.intra.iface_done[idx] != 0: return
+ use work = vec.new<uint>(); use iwork = vec.new<uint>(); hit_cyc = false
+ _dfs_iface(sm, sum, idx, &work, &iwork, &hit_cyc)
+ if hit_cyc: _fixpoint(sm, sum, &work, &iwork)
+
 pkg compute(fc *chk.FnCtx, sum *safety_sum.SafetySum, ord const *Vec<uint>) uses alloc mem:
- sm = fc.sm; nf = sm.fns.len; sum.intra.clear()
- use cands = vec.new<_Cand>(); use cs = vec.zeros<uint>(nf); use cn = vec.zeros<uint>(nf); use fhas = vec.zeros<byte>(nf); use fifc = vec.zeros<byte>(nf); use todo = vec.filled<byte>(nf, 1)
- for fi..nf:
-  f_bs = sm.fns[fi].body_s; f_bn = sm.fns[fi].body_n; f_rv = sm.fns[fi].recv; f_ps = sm.fns[fi].par_s; f_pn = sm.fns[fi].par_n
-  if f_bn == 0 || f_bs == NO: continue
-  cs[fi] = cands.len
-  if f_rv != NO && f_rv < sum.is_ar.len && (sum.is_ar[f_rv] == 0 || !sm.fns[fi].has_arena_trust) && _struct_has_esc(sm, f_rv): cands.push(_Cand{fi 0})
-  pn = if f_pn < 63: f_pn else: 63
-  for pi..pn:
-   pt = sm.fparams[f_ps + pi].ty; psid = struct_id(sm, pt)
-   if (pt != NO && sm.tys[pt].kind == K_IFACE) || (psid != NO && psid < sum.is_ar.len && (sum.is_ar[psid] == 0 || !sm.fns[fi].has_arena_trust) && _struct_has_esc(sm, psid)): cands.push(_Cand{fi pi + 1})
-  cn[fi] = cands.len - cs[fi]
- if cands.len == 0: return
- nc = cands.len
- use csp = vec.filled<uint>(nc, NO); use ibuf = slot_buf_new()
- use bufs = _ScanBufs{}
- for it..8:
-  ch = false
-  for fi in *ord:
-   n = cn[fi]; if n == 0 || todo[fi] == 0 || (it > 0 && fhas[fi] == 0): continue
-   todo[fi] = 0; s0 = cs[fi]
-   while bufs.cur.len < n { bufs.cur.push(slot_buf_new()); bufs.ret_acc.push(vec.new<IntraSumEdge>()) }
-   for k..n { bufs.cur[k].clear(); bufs.ret_acc[k].clear() }
-   bufs.aliases.clear(); bufs.loc_srcs.clear(); bufs.defers.clear()
-   if true:
-    sc = _Scan{=sm sum=sum cands=&cands cs=&cs cn=&cn csp=&csp cur=&bufs.cur ret_acc=&bufs.ret_acc aliases=&bufs.aliases loc_srcs=&bufs.loc_srcs defers=&bufs.defers}
-    for k..n { sl = cands[s0 + k].slot; sc.mask |= 1 << sl; sc.ci_of[sl] = k }
-    _scan_stmts(&sc, sm.fns[fi].body_s, sm.fns[fi].body_n)
-    if sc.defers.len > 0 { for j..sc.defers.len { d = (*sc.defers)[sc.defers.len - 1 - j]; _scan_stmts(&sc, d.s, d.n) } }
-    if it == 0 { if sc.has_fwd: fhas[fi] = 1; if sc.has_ifc: fifc[fi] = 1 }
-   fch = false
-   for k..n:
-    for j..bufs.ret_acc[k].len: push_e(&bufs.cur[k].es, bufs.ret_acc[k][j])
-    ci = s0 + k; b = &bufs.cur[k]; empty = b.es.len == 0 && b.ms.len == 0 && b.rs.len == 0 && b.sws.len == 0 && b.cls.len == 0 && b.fl == 0
-    old_sp = csp[ci]
-    same = if old_sp == NO: empty else: span_eq(&sum.intra, sum.intra.spans[old_sp], b)
-    if !same { csp[ci] = if empty: NO else: put_span(&sum.intra, b); fch = true }
-   if fch { ch = true; call_graph.mark_callers(fi, &fc.cg_head, &fc.cg_edges, &todo) }
-  ich = false; use tmp_fids = vec.new<uint>()
-  for imp in sm.iimpls:
-   im_s = sm.ifaces[imp.iid].im_s; im_n = sm.ifaces[imp.iid].im_n
-   for mi..im_n:
-    fid = sm.tids[imp.fids_s + mi]; s0 = cs[fid]; n = cn[fid]
-    for k..n:
-     ci = s0 + k; sp_i = csp[ci]; if sp_i == NO: continue
-     key = ((im_s + mi) << 8) | cands[ci].slot; ibuf.clear()
-     if oi = sum.intra.iface_map.get(key): merge_span(&ibuf, &sum.intra, sum.intra.spans[oi], false, true)
-     merge_span(&ibuf, &sum.intra, sum.intra.spans[sp_i], false, true)
-     same = if oi = sum.intra.iface_map.get(key): span_eq(&sum.intra, sum.intra.spans[oi], &ibuf) else: false
-     if !same { nsp = put_span(&sum.intra, &ibuf); sum.intra.iface_map.set(key, nsp); ch = true; ich = true }
-  for iid..sm.ifaces.len:
-   im_s = sm.ifaces[iid].im_s; im_n = sm.ifaces[iid].im_n
-   for sid..sm.structs.len:
-    if sm.iimpl_map.has((iid << 32) | sid): continue
-    if safety_arena.struct_impls_iface(sm, sid, iid, &tmp_fids):
-     for mi..im_n:
-      fid = tmp_fids[mi]; s0 = cs[fid]; n = cn[fid]
-      for k..n:
-       ci = s0 + k; sp_i = csp[ci]; if sp_i == NO: continue
-       key = ((im_s + mi) << 8) | cands[ci].slot; ibuf.clear()
-       if oi = sum.intra.iface_map.get(key): merge_span(&ibuf, &sum.intra, sum.intra.spans[oi], false, true)
-       merge_span(&ibuf, &sum.intra, sum.intra.spans[sp_i], false, true)
-       same = if oi = sum.intra.iface_map.get(key): span_eq(&sum.intra, sum.intra.spans[oi], &ibuf) else: false
-       if !same { nsp = put_span(&sum.intra, &ibuf); sum.intra.iface_map.set(key, nsp); ch = true; ich = true }
-  if ich { for fi..nf { if fifc[fi] != 0: todo[fi] = 1 } }
-  if !ch || (!sum.intra.has_edges && !ich && it >= 1): break
- sum.intra.fn_slots.grow_zeros(nf); sum.intra.fn_eslots.grow_zeros(nf)
- for ci..nc:
-  sp_i = csp[ci]; if sp_i == NO: continue
-  fid = cands[ci].fid; sl = cands[ci].slot; sum.intra.fn_map.set((fid << 8) | sl, sp_i)
-  bit = 1 << sl; sum.intra.fn_slots[fid] |= bit; if sum.intra.spans[sp_i].en > 0: sum.intra.fn_eslots[fid] |= bit
+ sm = fc.sm; nf = sm.fns.len
+ if !init_cands(sm, sum): return
+ use cur = vec.new<SlotBuf>(); use ret_acc = vec.new<Vec<IntraSumEdge>>(); use aliases = vec.new<_Alias>(); use loc_srcs = vec.new<_LocSrc>(); use defers = vec.new<_DeferBlk>()
+ use w0 = vec.new<uint>(); use iw0 = vec.new<uint>(); use wl = vec.new<uint>(); use in_wl = vec.zeros<byte>(nf); use fifc = vec.zeros<byte>(nf)
+ for fi in *ord:
+  m = sum.intra.cand_mask[fi]; if m == 0: continue
+  aliases.clear(); loc_srcs.clear(); defers.clear()
+  sc = _Scan{=sm sum=sum mask=m cur=&cur ret_acc=&ret_acc aliases=&aliases loc_srcs=&loc_srcs defers=&defers work=&w0 iwork=&iw0 edge_only=true}
+  _scan_stmts(&sc, sm.fns[fi].body_s, sm.fns[fi].body_n)
+  if !sc.found_edge && defers.len > 0 { for j..defers.len { d = defers[defers.len - 1 - j]; _scan_stmts(&sc, d.s, d.n); if sc.found_edge: break } }
+  if sc.has_ifc: fifc[fi] = 1
+  if sc.found_edge { in_wl[fi] = 1; wl.push(fi) }
+ head = 0
+ while head < wl.len:
+  fi = wl[head]; head++
+  ensure_fn(sm, sum, fi)
+  if sum.intra.fn_eslots[fi] == 0: continue
+  if fi < fc.cg_head.len:
+   ei = fc.cg_head[fi]
+   while ei != NO { c = fc.cg_edges[ei].caller; ei = fc.cg_edges[ei].next; if c < nf && sum.intra.cand_mask[c] != 0 && in_wl[c] == 0 { in_wl[c] = 1; wl.push(c) } }
+  if sum.intra.if_fids.len > 0:
+   for ii..sum.intra.if_fids.len:
+    if sum.intra.if_fids[ii] != fi: continue
+    im = sum.intra.if_ms[ii]; ensure_iface(sm, sum, im)
+    for ci..nf { if fifc[ci] != 0 && in_wl[ci] == 0 { in_wl[ci] = 1; wl.push(ci) } }

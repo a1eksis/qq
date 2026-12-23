@@ -137,13 +137,10 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   islot = if ity.kind == tys.K_PTR: alloc_tmp(g, 16) else: alloc_tmp_ty(g, it_ty)
   if ity.kind == tys.K_PTR { emit_val(g, st.a, 0); g.a.ldr_uoff(1, 0, 8, 0); g.a.ldr_uoff(17, 0, 8, 8); st64_fp(g, 1, islot); st64_fp(g, 17, islot + 8) }
   else: emit_val(g, st.a, islot)
- ilid = if st.flag: si.var2_id else: NO
+ ilid = if st.flag: si.var2_id elif si.var_id < g.iter_idx.len: g.iter_idx[si.var_id] else: NO
  scalar = is_sc(g, si.var_ty)
- take_reg = !st.flag && g.iter_reg_free && !scalar
- ir = if take_reg: 18 + g.n_saved elif ilid != NO: g.loc_reg[ilid] else: 0
+ ir = if ilid != NO: g.loc_reg[ilid] else: 0
  ioff = if ir != 0: 0 elif ilid != NO: g.loc_off[ilid] else: alloc_tmp(g, 8)
- // The index stays live through the filter, nested loops, calls and cleanups.
- if take_reg: g.iter_reg_free = false
  if ir != 0: g.a.movz(ir, 0, 0) else: st64_fp(g, 31, ioff)
  esz = g.sm.ty_size(si.var_ty); has_inv = !g.release && st.f > 0
  if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b) elif sp_lid != NO: ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot + 8)
@@ -165,7 +162,6 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if ity.kind == tys.K_ARRAY: g.a.mov_imm64(1, ity.b) elif sp_lid != NO: ld_loc(g, 1, g.sp_len[sp_lid], tys.T_U64) else: ld64_fp(g, 1, islot + 8)
  g.a.cmp(cr, 1); g.a.b_cc(a64_asm.CC_LO, (body as int) - (g.a.pos() as int))
  g.a.patch_cbz_here(j_empty, 1); pop_loop(g)
- if take_reg: g.iter_reg_free = true
 
 // Header jumps still target the enclosing loop. A rejected item skips both invariant checks.
 _loop_body(g *AGen, st Stmt, filter uint, has_inv bool):

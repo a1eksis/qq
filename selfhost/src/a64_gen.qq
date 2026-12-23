@@ -13,7 +13,7 @@ struct AGen:
  glob_off, fn_pos, ca_off Vec<uint>
  glob_sz, init_pos, rt_used, cur_fn, sret_off, self_off, arg_sp_off, sret_reg, self_reg, tcur, tmax, tpin, tmp_base, fresh_lo, fresh_hi, n_saved, tco_pos, tco_acc_reg, esp, esp_lim, hc_n, leaf_mask, hwc_off, hwc_reg uint
  has_trap, release, unchecked, no_div_chk, has_err, frameless, compact_sp, used_fp, bail_fp, need_hwc, is_raw, shared_ep, is_linux bool
- needs_iter_reg, iter_reg_free bool
+ iter_idx Vec<uint>
  hc_v, hc_r uint[4]
  loc_off, loc_ty, loc_reg, loc_wt, sp_ptr, sp_len, sc_s, sc_e, sc_cpts, sc_wpts, ty_sz, peep_ts, peep_mp Vec<uint>
  loc_nopin, sc_spb, ty_sc, peep_b, fn_inl Vec<byte>
@@ -323,24 +323,18 @@ patch_frame(g *AGen, p uint) uses alloc mem: a64_opt4.patch_pos_frame(g, p)
 _emit_fn(g *AGen, fid uint) uint:
  f = g.sm.fns[fid]
  if g.is_linux && bk_util.is_run_proc_stderr(g.sm, &f) { a64_linux_proc.redirect(g); return 0 }
- g.iter_reg_free = false
  g.cur_fn = fid; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0; g.tmp_base = NO; g.fresh_lo = 0; g.fresh_hi = 0; g.shared_ep = false
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  if g.release && !g.is_raw && f.name == "is_utf8": a64_utf8.prefix(g, fid)
  if a64_inl.is_bitcast_fn(g.sm, fid) { if ty_size_c(g, f.ret) == 4 { if g.sm.is_signed(f.ret): g.a.sxtw(0, 0) else: g.a.mov32(0, 0) }; g.a.ret(); return 0 }
  has_dr = drop_plan.fn_has_drops(g.sm, fid)
  if !has_dr && (a64_tco.try_emit_shrinkwrap(g, fid) || a64_peep.try_emit_tiny_leaf(g, fid) || a64_opt5.try_emit_cold_guard(g, fid)): return 0
- g.needs_iter_reg = false
  a64_live.plan_fn(g, fid)
  g.tco_pos = NO; g.tco_acc_reg = 0
  tk = if has_dr: 0 else: a64_tco.plan_tco(g, fid)
  if tk == 2 { g.tco_acc_reg = 19 + g.n_saved; g.n_saved++; g.tco_pos = 0 }
  elif tk == 1: g.tco_pos = 0
  a64_opt3.assign_hoisted(g)
- // Use only the spare half of the last save pair, after locals, TCO and constants.
- if g.release && g.needs_iter_reg && (g.n_saved & 1) != 0:
-  g.n_saved++
-  g.iter_reg_free = true
  base_sz = 16 + pool.align_u(g.n_saved, 2) * 8
  g.tcur = base_sz; g.tmax = base_sz; g.tpin = base_sz; g.sret_off = 0; g.self_off = 0; g.arg_sp_off = 0
  has_sret = fn_has_sret(g.sm, f.ret, f.fallible)
@@ -412,7 +406,7 @@ _emit_fn(g *AGen, fid uint) uint:
  0
 
 _emit_init(g *AGen, glive *Vec<bool>):
- g.iter_reg_free = false
+ g.iter_idx.clear()
  g.cur_fn = NO; g.loc_ty.clear(); g.loc_off.clear(); g.loc_reg.clear(); g.loc_wt.clear(); g.loc_nopin.clear(); g.sp_ptr.clear(); g.sp_len.clear()
  g.n_saved = 0; g.tco_pos = NO; g.tco_acc_reg = 0; g.esp = 0; g.esp_lim = 5; g.hc_n = 0; g.leaf_mask = 0; g.frameless = false; g.compact_sp = false; g.used_fp = false; g.bail_fp = false; g.shared_ep = false; g.hwc_reg = 0; g.need_hwc = false; g.sret_reg = 0; g.self_reg = 0
  g.clean.clear(); g.loops.clear(); g.sroa.clear(); g.brks.clear(); g.cnts.clear(); g.brs.clear(); g.crc_stubs.clear(); g.ep_patches.clear(); g.ep_brs.clear(); g.trap_brs.clear()

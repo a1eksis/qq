@@ -121,6 +121,11 @@ try_iter(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
  if !g.release || g.is_raw || g.esp != 0 || st.flag || st.b != NO || st.d == 0: return NO
  sm = g.sm; el = sm.tys[si.var_ty]
  if el.kind != K_INT || !(el.a in 8, 16, 32): return NO
+ if st.d == 1 && st.f == 0:
+  head = sm.ctx.stmts[sm.ctx.ids[st.c]]
+  if head.kind == SK_IF:
+   end = _scan(g, head.a, si)
+   if end != NO: return end
  if st.d <= 3:
   done = _totals(g, st, si, _width(el.a))
   if done != NO: return done
@@ -343,4 +348,64 @@ _try32(g *AGen, st Stmt, si StmtInfo) uint uses alloc mem:
  g.a.and_imm(10, 10, 1, 0, 1)
  more = g.a.reserve(); done = g.a.reserve()
  g.a.patch_cbnz_here(more, 10); g.a.patch_cc_here(small, CC_LO)
+ done
+
+_scan_load(a *Asm, ptr uint) uses alloc:
+ a.ldp_q_off(16, 17, ptr, 0); a.ldp_q_off(18, 19, ptr, 32)
+
+// Skip whole groups that cannot take a loop exit. Replay the first possible hit in order.
+_scan(g *AGen, iid uint, si StmtInfo) uint uses alloc:
+ sm = g.sm; d = sm.ctx.ifs[iid]
+ if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return NO
+ if !(sm.ctx.stmts[sm.ctx.ids[d.th_s]].kind in SK_RETURN, SK_BREAK): return NO
+ it = sm.tys[si.var_ty]; mask = (1 << it.a) - 1
+ base = if it.flag: 1 << (it.a - 1) else: 0
+ lo = 0; hi = mask
+ cond = sm.ctx.exprs[d.cond]
+ pair = cond.kind == EK_BINARY && cond.a == BO_LOR
+ for k..(if pair: 2 else: 1):
+  e = sm.ctx.exprs[if !pair: d.cond elif k == 0: cond.b else: cond.c]
+  if e.kind != EK_BINARY || !is_cmp(e.a) || !bk_util.is_local(sm, e.b, si.var_id): return NO
+  ty = sm.tys[sm.unify(si.var_ty, sm.einfo[e.c].ty)]
+  c = bk_util.const_u64(sm, e.c)
+  if !c.ok || ty.kind != K_INT || ty.flag != it.flag || bk_util.norm_const(c.v, it) != c.v: return NO
+  p = (c.v - base)&mask
+  if e.a == BO_LT: lo max= p
+  elif e.a == BO_LE: lo max= p+1
+  elif e.a == BO_GT: hi min= p
+  elif e.a == BO_GE { if p == 0: return NO; hi min= p-1 }
+  elif e.a == BO_NE { lo max= p; hi min= p }
+  elif !pair { base = c.v+1; hi = mask-1 }
+  else: return NO
+ if lo > hi || hi-lo == mask: return NO
+ // Modular subtraction maps the entire continuing interval to 0..=hi-lo.
+ width = hi-lo; single = width == mask-1
+ low = (lo+base-(single as uint))&mask
+ shift = _shift(sm, si.var_ty); sz = (6-shift) << 22
+ // Signed countdown allows the partial iteration to finish below zero.
+ g.a.subs_imm(10, 10, 1 << shift); small = g.a.reserve()
+ if low != 0:
+  r = a64_reg.load_imm64(g, 14, low)
+  g.a.emit(0x4e000c00|((it.a>>3)<<16)|(r<<5)|20)
+ bound = if single || width <= 4095: 0 else: a64_reg.load_imm64(g, 15, width)
+ a = &g.a; a.align16(); top = a.pos()
+ _scan_load(a, 9); reduce = a.pos()
+ if low != 0 { for i in 16..20: a.rrr(0x6e208400|sz, i, i, 20) }
+ // For a single stop value, test whether the minimum distance to it is zero.
+ op = (if single: 0x6e206c00 else: 0x6e206400)|sz
+ a.rrr(op, 16, 16, 17); a.rrr(op, 18, 18, 19); a.rrr(op, 16, 16, 18)
+ a.fp1((if single: 0x6e31a800 else: 0x6e30a800)|sz, 16, 16); a.fmov_from(false, 14, 16)
+ if !single { if bound == 0: a.cmp_imm(14, width) else: a.cmp(14, bound) }
+ hit = a.reserve()
+ a.add_imm(9, 9, 64); a.subs_imm(10, 10, 1 << shift)
+ a.b_cc(CC_GE, (top as int)-(a.pos() as int))
+ // X10 holds remaining minus one block. HI means 1..block-1 valid elements remain.
+ a.adds_imm(31, 10, 1 << shift)
+ tail = a.reserve(); done = a.reserve()
+ a.patch_cc_here(tail, CC_HI)
+ // Overlap only a clean block. Keep X9 at the first unread element for scalar replay.
+ a.add_lsl(17, 9, 10, 6-shift); _scan_load(a, 17)
+ a.b((reduce as int)-(a.pos() as int))
+ if single: a.patch_cbz_here(hit, 14) else: a.patch_cc_here(hit, CC_HI)
+ a.patch_cc_here(small, CC_LT); a.add_imm(10, 10, 1 << shift)
  done

@@ -24,6 +24,8 @@ The runner builds once with `qq build --release -O3`, `rustc --edition=2024 -O` 
 
 The default is one warmup and 12 measured rounds. Each language runs once in every position per block of four rounds. Counting the transition from the last warmup run, each language follows every other language exactly four times across the 12 rounds. The table shows median wall time. `--json` includes all measured times in nanoseconds, tool versions and SHA-256 digests. Compare the spread when times are close.
 
-Compare each job separately. In `reports` and `stacks`, qq uses `map.new` (unkeyed wyhash) and radix-hybrid integer sorting, while Rust uses its default SipHash `HashMap` and comparison `sort_unstable`. The HTML programs include URL and loopback code even though this run only reads a file. qq uses [std/html](../../std/html.qq) and `std/http`. Python uses `html.parser`. Go scans tags and uses `net/http`. Rust uses no external crates, so the file includes a tag scanner, JSON escaping and HTTP over TCP. Library source is outside the counts.
+In `reports` and `stacks`, qq uses `map.new` with unkeyed wyhash and Rust uses its default SipHash `HashMap`. In the request report, qq sorts latency values with a radix hybrid and Rust uses `sort_unstable`. Both sort stack paths in byte order.
+
+Compare each job separately. The HTML programs include URL and loopback code even though this run only reads a file. qq uses [std/html](../../std/html.qq) and `std/http`. Python uses `html.parser`. Go scans tags and uses `net/http`. Rust uses no external crates, so the file includes a tag scanner, JSON escaping and HTTP over TCP. Library source is outside the counts.
 
 Lines include comments and blank lines. Tokens use `o200k_base` on the same complete source file. This measures the size of these implementations. For prompts and retries, see [source cost per verified solution](../README.md#source-cost-per-verified-solution).

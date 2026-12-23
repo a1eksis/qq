@@ -17,7 +17,7 @@ Read the project’s [llms.txt](https://qq-lang.com/llms.txt) and use its linked
 
 Implement the selected behaviour in qq using its standard library and ownership checks. Keep the original beside it as a reference. Reuse the same fixtures and acceptance tests where possible. Add cases only when the existing tests leave a real behaviour unspecified.
 
-Run `qq c --json` on the port, then `qq t` and the same acceptance tests used by the original. Compare successful outputs and expected failures. If a dependency or behaviour has no equivalent, record the gap instead of silently changing the contract.
+For a single file, run `qq c --json port.qq` and `qq t port.qq`. With a `qq.toml`, omit the filename to use the project entry point. Run the original acceptance tests on the port. Compare successful outputs and expected failures. If a dependency or behaviour has no equivalent, record the gap instead of silently changing the contract.
 
 ## Report what happened
 

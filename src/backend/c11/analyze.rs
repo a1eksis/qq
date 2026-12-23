@@ -7,14 +7,13 @@ use crate::mir::{
 pub(crate) enum LK {
     Int,
     Ptr,
-    PtrRestrict,
     F32,
     F64,
 }
 
 impl LK {
     pub(crate) fn is_ptr(self) -> bool {
-        matches!(self, Self::Ptr | Self::PtrRestrict)
+        self == Self::Ptr
     }
 }
 
@@ -29,7 +28,7 @@ enum Lat {
 
 impl Lat {
     fn from_lk(k: LK) -> Self {
-        match k { LK::Int => Self::Int, LK::Ptr | LK::PtrRestrict => Self::Ptr, LK::F32 => Self::F32, LK::F64 => Self::F64 }
+        match k { LK::Int => Self::Int, LK::Ptr => Self::Ptr, LK::F32 => Self::F32, LK::F64 => Self::F64 }
     }
 
     fn join(self, other: Self) -> Self {
@@ -256,14 +255,12 @@ fn compute_inline(
     defs: &[u32],
     uses: &[u32],
     const_val: &[Option<u64>],
-) -> (Vec<bool>, Vec<u32>) {
+) -> Vec<bool> {
     let mut inlined = vec![false; f.locals as usize];
-    let mut alloc_dests = Vec::new();
     let mut active: Vec<Pending> = Vec::new();
     for bb in &f.blocks {
         active.clear();
-        let mut skip_chain_end = 0usize;
-        for (ii, inst) in bb.insts.iter().enumerate() {
+        for inst in &bb.insts {
             if is_skipped_inst(inst, uses, const_val) { continue; }
             // Do not inline pending exprs into operands evaluated more than once.
             match inst {
@@ -304,28 +301,6 @@ fn compute_inline(
                 active.retain(|p| !p.mem_read);
             }
             for_each_def(inst, |w| active.retain(|p| !p.deps.contains(&w.0)));
-            // Fuse adjacent Alloc -> Copy chain so the fresh owner gets `uint8_t *restrict` (not Realloc, which may alias `p`).
-            if let Inst::Runtime { dst: Some(d), func: RuntimeFn::Alloc, .. } = inst {
-                let mut cur = *d;
-                let mut j = ii + 1;
-                while defs[cur.0 as usize] == 1 && uses[cur.0 as usize] == 1 && !is_param[cur.0 as usize] && j < bb.insts.len() {
-                    if let Inst::Copy(nx, src) = bb.insts[j]
-                        && src == cur && nx != cur && !is_param[nx.0 as usize]
-                        && defs[nx.0 as usize] == 1 && uses[nx.0 as usize] > 0
-                        && !cur_deps.contains(&nx.0)
-                    {
-                        inlined[cur.0 as usize] = true;
-                        cur = nx;
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if j > ii + 1 { skip_chain_end = j; }
-                alloc_dests.push(cur.0);
-                continue;
-            }
-            if ii < skip_chain_end { continue; }
             let defer = match inst {
                 Inst::Copy(d, _) | Inst::GlobalAddr(d, _) | Inst::GlobalDataAddr(d, _)
                 | Inst::StackAddr(d, _) | Inst::Bin { dst: d, .. } | Inst::Un { dst: d, .. } => Some(*d),
@@ -351,7 +326,7 @@ fn compute_inline(
             });
         }
     }
-    (inlined, alloc_dests)
+    inlined
 }
 
 pub(crate) fn analyze_fn(f: &MirFn, f_ptr_params: &[bool]) -> FnInfo {
@@ -384,14 +359,8 @@ pub(crate) fn analyze_fn(f: &MirFn, f_ptr_params: &[bool]) -> FnInfo {
         }
     }
     let hints = compute_hints(f);
-    let mut kind = compute_kinds(f, f_ptr_params, &hints);
-    let (inlined, alloc_dests) = compute_inline(f, &is_param, &defs, &uses, &const_val);
-    for ad in alloc_dests {
-        let i = ad as usize;
-        if kind[i] == LK::Ptr && defs[i] == 1 && !is_param[i] && !inlined[i] {
-            kind[i] = LK::PtrRestrict;
-        }
-    }
+    let kind = compute_kinds(f, f_ptr_params, &hints);
+    let inlined = compute_inline(f, &is_param, &defs, &uses, &const_val);
     FnInfo { is_param, uses, const_val, inlined, kind, label_used }
 }
 

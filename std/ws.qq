@@ -13,7 +13,7 @@ const OP_PONG byte = 10
 
 const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-type WsErr = incomplete | badframe | badopcode | badrsv | badlen | badctrl | toolarge
+type WsErr = incomplete | badframe | badopcode | badrsv | badlen | badctrl | toolarge | badtext
 
 /// Decoded RFC 6455 WebSocket frame (payload is already unmasked when `masked == true`).
 struct Frame:
@@ -133,7 +133,7 @@ mask_bytes(buf []byte, mask byte[4]):
   i++
 
 /// Encodes an RFC 6455 frame into `out` (supports 7-bit, 16-bit, and 64-bit lengths).
-encode_frame(fin bool, opcode byte, payload []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
+encode_frame(fin bool, opcode byte, payload const []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
  plen = payload.len
  out.reserve(14 + plen)
  fbit byte = if fin: 0x80 else: 0
@@ -160,6 +160,11 @@ encode_frame(fin bool, opcode byte, payload []byte, masked bool, mask byte[4], o
   pstart = out.len
   out.push(payload as str)
   if masked: mask_bytes(out[pstart..], mask)
+
+/// Encodes an unmasked RFC 6455 server frame without a writable payload or mask argument.
+encode_server_frame(fin bool, opcode byte, payload const []byte, out *str.Buf) uses alloc:
+ mask byte[4]
+ encode_frame(fin, opcode, payload, false, mask, out)
 
 _valid_opcode(op byte) bool:
  op <= 2 || (op >= 8 && op <= 10)
@@ -215,6 +220,7 @@ decode_frame(data []byte, max_len uint = 16_777_216) (Frame, uint)!WsErr uses al
   if !_valid_close_code(code): fail badctrl
   ps = fr.payload.as_str()
   if ps.len > 2 && !str.is_utf8(ps[2..]): fail badctrl
+ if opcode == OP_TEXT && fin && !str.is_utf8(fr.payload.as_str()): fail badtext
  (fr, pos + plen)
 
 /// Encodes an RFC 6455 §5.5.1 Close frame with a valid status code and UTF-8 reason, capped at 123B without splitting UTF-8.
@@ -233,12 +239,12 @@ build_close(code half, reason str, masked bool, mask byte[4], out *str.Buf) uses
  encode_frame(true, OP_CLOSE, body[..2 + rlen], masked, mask, out)
 
 /// Encodes an RFC 6455 §5.5.3 Pong frame echoing `ping_payload` (capped at 125B).
-build_pong(ping_payload []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
+build_pong(ping_payload const []byte, masked bool, mask byte[4], out *str.Buf) uses alloc:
  plen = if ping_payload.len > 125: 125 else: ping_payload.len
  encode_frame(true, OP_PONG, ping_payload[..plen], masked, mask, out)
 
 _ws_err(d []byte, lim uint = 16_777_216) uint uses alloc:
- _ = decode_frame(d, lim) !incomplete: return 1 !badframe: return 2 !badopcode: return 3 !badrsv: return 4 !badlen: return 5 !badctrl: return 6 !toolarge: return 7
+ _ = decode_frame(d, lim) !incomplete: return 1 !badframe: return 2 !badopcode: return 3 !badrsv: return 4 !badlen: return 5 !badctrl: return 6 !toolarge: return 7 !badtext: return 8
  0
 
 _sha1_eq(msg, want str) bool uses alloc:
@@ -249,7 +255,7 @@ _sha1_eq(msg, want str) bool uses alloc:
 
 _rt_frame(fin bool, op byte, plen uint, masked bool, m byte[4]) bool uses alloc:
  src = str.buf_with_cap(plen)
- for i..plen: src.push_byte(((i * 73 + 19) & 255) as byte)
+ for i..plen: src.push_byte(if op == OP_TEXT: ('a' + (i % 26)) as byte else: ((i * 73 + 19) & 255) as byte)
  wire = str.buf_new()
  encode_frame(fin, op, src[..], masked, m, &wire)
  fr, used = decode_frame(wire[..]) !_: return false
@@ -286,6 +292,8 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  // 3. Framing roundtrips: 0B, 125B, 126B, 1000B, 65536B (masked & unmasked).
  m byte[4] = [0x37, 0xfa, 0x21, 0x3d]
  z byte[4] = [0, 0, 0, 0]
+ server = str.buf_new(); encode_server_frame(true, OP_TEXT, "hello", &server)
+ assert(server.as_str() == "\x81\x05hello")
  for plen in [0, 1, 7, 8, 9, 125, 126, 1000, 65536]:
   assert(_rt_frame(true, OP_BIN, plen, false, z))
   assert(_rt_frame(true, OP_TEXT, plen, true, m))
@@ -338,7 +346,8 @@ test "ws rfc6455 handshake, framing, masking, and adversarial checks":
  c1b byte[3] = [0x88, 0x01, 0x41]
  cbad byte[6] = [0x88, 0x04, 0x03, 0xed, 0x41, 0x42]
  cbadu byte[6] = [0x88, 0x04, 0x03, 0xe8, 0xff, 0xfe]
- assert(_ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6)
+ bad_text byte[4] = [0x81, 0x02, 0xc3, 0x28]
+ assert(_ws_err(c1b[..]) == 6 && _ws_err(cbad[..]) == 6 && _ws_err(cbadu[..]) == 6 && _ws_err(bad_text[..]) == 8)
  inj = str.buf_new(); client_handshake_req("a.com\r\nX: 1", "/ws", key, &inj); assert(inj.len == 0)
  bad_req = str.buf_new(); client_handshake_req("server.example.com", "/chat", "short", &bad_req); assert(bad_req.len == 0)
  u_r = str.repeat("é", 70); ub = str.buf_new(); build_close(1000, u_r.as_str(), false, z, &ub)

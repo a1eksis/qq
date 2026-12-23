@@ -1,0 +1,70 @@
+/// Flat safety CFG records shared by the Selfhost lowering prototype.
+import ast.*; import std/vec
+
+SC_ASSIGN=1; SC_MOVE=2; SC_COPY=3; SC_BORROW=4; SC_SWAP=5; SC_CALL=6
+SC_CLOSE=7; SC_DROP=8; SC_UNINIT=9; SC_CHECK_SEND=10; SC_TRUST=11
+SC_EXIT=12
+
+SC_RETURN=1; SC_BRANCH=2; SC_TRUST_ENTER=3; SC_TRUST_EXIT=4
+SC_UNINIT_WRITE=5; SC_UNINIT_TAKE=6
+SC_ROOT_LOCAL=1; SC_ROOT_PARAM=2; SC_ROOT_GLOBAL=3; SC_ROOT_TEMP=4
+SC_PROJ_FIELD=1; SC_PROJ_INDEX=2; SC_PROJ_DEREF=3
+
+/// `end` is a byte offset when `has_end` is set. The AST currently omits it
+/// for most expressions, so the lowerer preserves the known start and flag.
+struct ScfgSpan: file, line, col, start, end uint, has_end bool
+struct ScfgProjection: kind byte, value, origin_expr uint
+struct ScfgPlace: root_kind byte, root, generation, projection_s, projection_n uint
+struct ScfgOp:
+ kind byte
+ subkind, block, origin_expr uint
+ span ScfgSpan
+ dst, src, place, aux, target, target2 uint
+ flags byte
+struct ScfgBlock: id, op_count, terminator_op uint, closed bool
+struct Scfg:
+ fn_id, entry, block_n uint
+ ops Vec<ScfgOp>
+ blocks Vec<ScfgBlock>
+ places Vec<ScfgPlace>
+ projections Vec<ScfgProjection>
+ values Vec<uint>
+ expr_seen Vec<byte>
+ stmt_seen Vec<byte>
+ failed bool
+
+new() Scfg uses alloc:
+ c=Scfg{ops=vec.new<ScfgOp>() blocks=vec.new<ScfgBlock>()
+  places=vec.new<ScfgPlace>() projections=vec.new<ScfgProjection>()
+  values=vec.new<uint>()
+  expr_seen=vec.new<byte>() stmt_seen=vec.new<byte>()}
+ c.blocks.push(ScfgBlock{id=0 terminator_op=~0})
+ c.block_n=1; c.entry=0; c
+
+Scfg.close() uses alloc:
+ ops.close(); blocks.close(); places.close(); projections.close()
+ values.close(); expr_seen.close(); stmt_seen.close()
+
+Scfg.new_block() uint uses alloc:
+ id=block_n; block_n++
+ blocks.push(ScfgBlock{id=id terminator_op=~0})
+ id
+
+Scfg.record(op ScfgOp) uses alloc:
+ if op.block<blocks.len:
+  b=&blocks[op.block]
+  b.op_count++
+  if op.kind==SC_EXIT && op.subkind in SC_RETURN,SC_BRANCH:
+   b.terminator_op=ops.len; b.closed=true
+ ops.push(op)
+
+Scfg.add_place(p ScfgPlace) uint uses alloc:
+ id=places.len; places.push(p); id
+
+Scfg.cover_expr(kind uint) uses alloc:
+ while expr_seen.len<=kind: expr_seen.push(0)
+ expr_seen[kind]=1
+
+Scfg.cover_stmt(kind uint) uses alloc:
+ while stmt_seen.len<=kind: stmt_seen.push(0)
+ stmt_seen[kind]=1

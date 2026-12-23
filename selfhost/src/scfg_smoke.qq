@@ -1,0 +1,28 @@
+/// Deterministic replay smoke coverage for the Selfhost Safety CFG prototype.
+import ast.*; import tys.*; import scfg_lower.*; import scfg_ir.*; import std/vec
+
+_digest(c const *Scfg) uint:
+ h=2166136261
+ for i..c.ops.len:
+  o=c.ops[i]; h=(h^o.kind)*16777619; h=(h^o.subkind)*16777619
+  h=(h^o.origin_expr)*16777619; h=(h^o.span.file)*16777619
+  h=(h^o.span.line)*16777619; h=(h^o.span.col)*16777619
+  h=(h^o.target)*16777619; h=(h^o.target2)*16777619
+ h
+
+/// Repeated lowering smoke gate for parser, loader, LSP, and arena functions.
+/// The parity check is deterministic Selfhost shadow replay, not Stage 0 parity.
+shadow_smoke(sm *Sema) bool uses alloc mem io:
+ seen=vec.zeros<byte>(4); checked=0; ok=true
+ for fid in 0..sm.fns.len:
+  f=sm.fns[fid]; mn=sm.ctx.mods[f.module].name
+  group=if mn=="prs": 0 elif mn=="load": 1 elif mn=="lsp": 2 elif mn=="mem" || mn=="arena": 3 else: NO
+  if group==NO: continue
+  a=lower_fn(sm,fid); b=lower_fn(sm,fid)
+  same=!a.failed && !b.failed && _digest(&a)==_digest(&b) && a.blocks.len==b.blocks.len
+  if !same: ok=false
+  else { seen[group]=1; checked++ }
+  a.close(); b.close()
+ if checked==0: return false
+ result=seen[0]!=0 && seen[1]!=0 && seen[2]!=0 && seen[3]!=0 && ok
+ seen.close(); result

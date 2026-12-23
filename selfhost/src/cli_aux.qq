@@ -1,6 +1,6 @@
 /// Shared CLI helpers and analysis/tooling subcommands (`fmt`, `check`, `sigs`, `sym`, `map`, `doc`, `verify`).
 
-import pool.*
+import pool.*; import scfg_smoke
 
 qq_version() str: "0.8.12"
 
@@ -201,7 +201,7 @@ pkg check_usage(st,n uint,msg str) int uses io alloc mem:
  2
 
 cmd_check(st,n uint,compact bool) int uses io alloc mem:
- as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
+ as_json = false; fix = false; dry_run = false; atomic=false; dead = false; timings = false; cfg_shadow=false; warn_leaks = false; freestanding = false; has_sl = false; stack_limit = 0
  use fsp=pool_new()
  use files=vec.new<str>()
  i = st
@@ -213,6 +213,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
   elif a=="--atomic": atomic=true
   elif a == "--dry-run": dry_run = true
   elif a == "--dead": dead = true
+  elif a == "--safety-cfg-shadow": cfg_shadow = true
   elif a == "--timings": timings = true
   elif a == "--warn-leaks": warn_leaks = true
   elif a == "--freestanding": freestanding = true
@@ -249,6 +250,7 @@ cmd_check(st,n uint,compact bool) int uses io alloc mem:
    sm = chk.check_ex(&ctx, warn_leaks, freestanding, has_sl, stack_limit)
    t2 = os.now_ns(); chk_ns += t2 - t1
    has_err = ctx.errs > 0
+   if !has_err && cfg_shadow { if scfg_smoke.shadow_smoke(&sm): io.eprintln("Safety CFG replay passed") else { io.eprintln("Safety CFG replay failed"); has_err=true } }
    if !has_err && dead && !aborted:
     use rr=reach.compute(&sm,sm.main_fn,false)
     reach.format_dead_to(&sm,&rr,&ds_b)

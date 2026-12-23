@@ -203,9 +203,9 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
 
     s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define QQ_COLD __attribute__((cold))\n#define QQ_MALLOC __attribute__((malloc))\n#define QQ_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
     if u.mem {
-        s.push_str("typedef uint16_t qq_u16 __attribute__((aligned(1))); typedef uint32_t qq_u32 __attribute__((aligned(1))); typedef uint64_t qq_u64 __attribute__((aligned(1)));\n");
+        s.push_str("typedef uint16_t qq_u16 __attribute__((aligned(1),may_alias)); typedef uint32_t qq_u32 __attribute__((aligned(1),may_alias)); typedef uint64_t qq_u64 __attribute__((aligned(1),may_alias));\n");
         if u.floats {
-            s.push_str("typedef float qq_f32t __attribute__((aligned(1))); typedef double qq_f64t __attribute__((aligned(1)));\n");
+            s.push_str("typedef float qq_f32t __attribute__((aligned(1),may_alias)); typedef double qq_f64t __attribute__((aligned(1),may_alias));\n");
         }
     }
     s.push_str("#else\n#define QQ_COLD\n#define QQ_MALLOC\n#define QQ_UNLIKELY(x) (x)\n");
@@ -215,7 +215,7 @@ fn emit_preamble(s: &mut String, prog: &MirProgram, u: &Used, report_mode: bool,
             s.push_str("typedef float qq_f32t; typedef double qq_f64t;\n");
         }
     }
-    s.push_str("#endif\n");
+    s.push_str("#endif\nstatic inline uint8_t *qq_ptr_add(uint8_t *p, uint64_t o) { return p ? p + (int64_t)o : (uint8_t*)(uintptr_t)o; }\nstatic inline uint8_t *qq_ptr_sub(uint8_t *p, uint64_t o) { return p ? p - (int64_t)o : (uint8_t*)(uintptr_t)(0ULL - o); }\n");
 
     let trap_code = if report_mode {
         "QQ_COLD static _Noreturn void qq_trap(uint32_t c) { fflush(stdout); fprintf(stderr, \"\\x1eQQ_TRAP %u\\n\", c); exit(128 + (int)(c & 63)); }\n"

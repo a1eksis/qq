@@ -64,7 +64,6 @@ pub(crate) fn emit_fn(s: &mut String, prog: &MirProgram, f: &MirFn, ptr_params: 
     for (want, base, star) in [
         (LK::Int, " uint64_t ", ""),
         (LK::Ptr, " uint8_t ", "*"),
-        (LK::PtrRestrict, " uint8_t ", "*restrict "),
         (LK::F32, " float ", ""),
         (LK::F64, " double ", ""),
     ] {
@@ -165,8 +164,8 @@ fn push_reg(s: &mut String, l: Local) {
 fn write_const(out: &mut String, want: LK, v: u64) {
     match want {
         LK::Int => { push_u64(out, v); out.push_str("ULL"); }
-        LK::Ptr | LK::PtrRestrict if v == 0 => out.push_str("((uint8_t*)0)"),
-        LK::Ptr | LK::PtrRestrict => { out.push_str("((uint8_t*)(uintptr_t)"); push_u64(out, v); out.push_str("ULL)"); }
+        LK::Ptr if v == 0 => out.push_str("((uint8_t*)0)"),
+        LK::Ptr => { out.push_str("((uint8_t*)(uintptr_t)"); push_u64(out, v); out.push_str("ULL)"); }
         LK::F32 if v as u32 == 0 => out.push_str("0.0f"),
         LK::F32 => { out.push_str("qq_as_f32("); push_u64(out, v); out.push_str("ULL)"); }
         LK::F64 if v == 0 => out.push_str("0.0"),
@@ -175,19 +174,19 @@ fn write_const(out: &mut String, want: LK, v: u64) {
 }
 
 fn coerce_wrap(dst: LK, src: LK) -> (&'static str, &'static str) {
-    if dst == src || (dst.is_ptr() && src.is_ptr()) { return ("", ""); }
+    if dst == src { return ("", ""); }
     match (dst, src) {
-        (LK::Int, LK::Ptr | LK::PtrRestrict) => ("(uint64_t)(uintptr_t)(", ")"),
+        (LK::Int, LK::Ptr) => ("(uint64_t)(uintptr_t)(", ")"),
         (LK::Int, LK::F32) => ("qq_u32f(", ")"),
         (LK::Int, LK::F64) => ("qq_u64f(", ")"),
-        (LK::Ptr | LK::PtrRestrict, LK::Int) => ("(uint8_t*)(uintptr_t)(", ")"),
-        (LK::Ptr | LK::PtrRestrict, LK::F32) => ("(uint8_t*)(uintptr_t)qq_u32f(", ")"),
-        (LK::Ptr | LK::PtrRestrict, LK::F64) => ("(uint8_t*)(uintptr_t)qq_u64f(", ")"),
+        (LK::Ptr, LK::Int) => ("(uint8_t*)(uintptr_t)(", ")"),
+        (LK::Ptr, LK::F32) => ("(uint8_t*)(uintptr_t)qq_u32f(", ")"),
+        (LK::Ptr, LK::F64) => ("(uint8_t*)(uintptr_t)qq_u64f(", ")"),
         (LK::F32, LK::Int) => ("qq_as_f32(", ")"),
-        (LK::F32, LK::Ptr | LK::PtrRestrict) => ("qq_as_f32((uint64_t)(uintptr_t)(", "))"),
+        (LK::F32, LK::Ptr) => ("qq_as_f32((uint64_t)(uintptr_t)(", "))"),
         (LK::F32, LK::F64) => ("qq_as_f32(qq_u64f(", "))"),
         (LK::F64, LK::Int) => ("qq_as_f64(", ")"),
-        (LK::F64, LK::Ptr | LK::PtrRestrict) => ("qq_as_f64((uint64_t)(uintptr_t)(", "))"),
+        (LK::F64, LK::Ptr) => ("qq_as_f64((uint64_t)(uintptr_t)(", "))"),
         (LK::F64, LK::F32) => ("qq_as_f64(qq_u32f(", "))"),
         _ => ("", ""),
     }
@@ -343,12 +342,11 @@ fn emit_store(s: &mut String, ctx: &mut Ctx<'_>, addr: Local, val: Local, bytes:
 
 fn write_ptr_off(c: &mut Ctx<'_>, out: &mut String, base: Local, off: Local, is_sub: bool) {
     if c.is_zero(off) { c.write_val(out, LK::Ptr, base); return; }
-    out.push('('); c.write_val(out, LK::Ptr, base); out.push(if is_sub { '-' } else { '+' });
-    if let Some(v) = c.info.const_val[off.0 as usize] && v <= i64::MAX as u64 {
-        push_u64(out, v); out.push_str("LL)");
-    } else {
-        out.push_str("(int64_t)"); c.write_val(out, LK::Int, off); out.push(')');
-    }
+    out.push_str(if is_sub { "qq_ptr_sub(" } else { "qq_ptr_add(" });
+    c.write_val(out, LK::Ptr, base);
+    out.push(',');
+    c.write_val(out, LK::Int, off);
+    out.push(')');
 }
 
 fn write_bin(c: &mut Ctx<'_>, out: &mut String, op: MBinOp, a: Local, b: Local) {

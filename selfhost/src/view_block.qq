@@ -204,11 +204,11 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
  target=exprs[st.a]
  e=exprs[st.c]
  if extract&&st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&e.kind==EK_BINARY:
-  old_id=replace_id;old_name=replace_name;old_optional=replace_optional
+  saved=replacement
   if _extract_binary_catch(v,st.c):
    v.line(seen);_assign(v,st,written,false)
-   replace_id=old_id;replace_name=old_name;replace_optional=old_optional;return
-  replace_id=old_id;replace_name=old_name;replace_optional=old_optional
+   replacement=saved;return
+  replacement=saved
  fresh=st.b==AO_SET&&target.kind==EK_IDENT&&target.s!="_"&&!v.known(target.s)&&!v.field(target.s)&&!has_name(globals.as_slice(),target.s)
  vec_elem=view_names.go_vec_element_expr(v,st.c)
  if fresh: names.push(Binding{name=target.s ty=_local_type(v,e) iterator=view_lit.iter_call(tree,e) lambda=st.c has_lambda=e.kind==EK_LAMBDA vec_elem=vec_elem has_vec_elem=vec_elem!=NO})
@@ -403,7 +403,7 @@ _extract_binary_catch(use v *View,id uint) bool uses alloc:
   if !exits(tree,arm.b_s,arm.b_n): return false
  tmp=_operand(v,child)
  if tmp==NO: return false
- replace_id=child;replace_name=names[tmp].name
+ replacement=Replacement{id=child slot=tmp}
  true
 
 _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
@@ -435,26 +435,26 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    elif e.kind==EK_MATCH: _match(v,e.a,e.b,e.c,last,target)
    else:
     trap_call=lang!=JS&&e.kind==EK_CALL&&exprs[e.a].kind==EK_IDENT&&exprs[e.a].s=="trap"&&tree.explicit_args(&e)==0
-    old_id=replace_id;old_name=replace_name;old_optional=replace_optional
+    saved=replacement
     extracted=_extract_binary_catch(v,st.a)
     if extracted: v.line(seen)
     if lang==GO&&last&&target==NO&&!trap_call:
-     view_go.success(v,st.a);replace_id=old_id;replace_name=old_name;replace_optional=old_optional;continue
+     view_go.success(v,st.a);replacement=saved;continue
     if !trap_call:
      if target!=NO: bind_to(v,target,false) elif last: v.put("return ")
     v.expr(st.a,if lang==JS&&e.kind==EK_STRUCT: 1 else: 0)
-    replace_id=old_id;replace_name=old_name;replace_optional=old_optional
+    replacement=saved
   elif k==SK_RETURN:
    if st.a!=NO&&exprs[st.a].kind==EK_CATCH {_catch(v,exprs[st.a],NO,false,true);continue}
    if st.a!=NO&&exprs[st.a].kind==EK_MATCH:
     e=exprs[st.a];_match(v,e.a,e.b,e.c,true,NO);continue
-   old_id=replace_id;old_name=replace_name;old_optional=replace_optional
+   saved=replacement
    extracted=st.a!=NO&&_extract_binary_catch(v,st.a)
    if extracted: v.line(seen)
-   if lang==GO {view_go.success(v,st.a);replace_id=old_id;replace_name=old_name;replace_optional=old_optional;continue}
+   if lang==GO {view_go.success(v,st.a);replacement=saved;continue}
    v.put("return")
    if st.a!=NO {v.put(" ");v.expr(st.a)}
-   replace_id=old_id;replace_name=old_name;replace_optional=old_optional
+   replacement=saved
   elif k==SK_ASSIGN: _assign(v,st,written)
   elif k==SK_DECL {names.push(Binding{name=st.s ty=st.a lambda=st.b has_lambda=st.b!=NO&&exprs[st.b].kind==EK_LAMBDA});view_lit.declaration(v,st,written)}
   elif k==SK_IF: _branch(v,ifs[st.a],last,dest)

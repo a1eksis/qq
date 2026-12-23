@@ -5,6 +5,8 @@ const PY=1
 const JS=2
 const GO=3
 struct Binding: name str,ty uint,iterator bool,lambda uint,has_lambda bool,vec_elem uint,has_vec_elem bool
+// Catch temporaries live in names and optional loop temporaries in source_names.
+struct Replacement: id,slot uint,optional bool
 struct Site: view,source,size uint
 struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
 
@@ -29,9 +31,7 @@ struct View:
  names Vec<Binding>
  globals,py_writes,py_nonlocals,py_captures,result_names,source_names Vec<str>
  receiver,fields_of,go_err,go_result,js_err,go_error_pkg str
- replace_name str
- replace_id uint
- replace_optional bool
+ replacement ?Replacement
  go_enums Vec<str>
  modules Vec<Namespace>
 
@@ -90,11 +90,10 @@ View.before(ln uint) uses alloc:
  _pending()
  while seen+1<ln:
   seen++
-  t=str.trim_right(sigs.get_line(src,&idx,seen))
   if comments[seen-1]!=NO:
    line(seen)
-   _comment(t[comments[seen-1]..],true)
-  elif t.len==0&&lines.len>0&&out.len>0&&out[out.len-1]!='\n': line(seen,true)
+   _comment(str.trim_right(sigs.get_line(src,&idx,seen)[comments[seen-1]..]),true)
+  elif lines.len>0&&out.len>0&&out[out.len-1]!='\n'&&str.trim_right(sigs.get_line(src,&idx,seen)).len==0: line(seen,true)
  seen=ln
 
 View.begin() uses alloc:
@@ -388,9 +387,10 @@ View._recover(e Expr):
 View.expr(id uint,outer uint=0,tight bool=false) uses alloc:
  with tree
  if raw||id==NO: return
- if id==replace_id:
-  if lang==GO&&replace_optional: put("*")
-  put(replace_name);return
+ if r=replacement:
+  if id==r.id:
+   if lang==GO&&r.optional: put("*")
+   put(if r.optional: source_names[r.slot] else: names[r.slot].name);return
  e=exprs[id];k=e.kind
  if k==EK_NONE: put(style("None","null","nil"))
  elif k in EK_INT,EK_BOOL,EK_STR:

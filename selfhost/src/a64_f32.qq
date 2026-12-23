@@ -1,6 +1,8 @@
 /// Strict IEEE-754, contiguous f32 slice expressions on AArch64.
 import a64_gen.*; import a64_asm.*; import ast.*; import tys.*
 
+const _FMUL4S = 0x6e20dc00
+// ptr is a pinned register, NO for a broadcast, or zero to keep the scalar loop.
 struct _Term: ptr, scale, bits uint, scaled, left bool
 
 // Only scalar-replaced, register-resident slice headers are invariant here.
@@ -12,7 +14,7 @@ _ptr(g *AGen, id uint) uint uses mem:
  g.loc_reg[g.sp_ptr[base.r1]]
 
 _term(g *AGen, t f32_loop.Term) _Term uses mem:
- p = _ptr(g, t.idx); scale = t.scale
+ p = if t.idx == NO: NO else: _ptr(g, t.idx); scale = t.scale
  if p == 0 || scale == NO: return _Term{ptr=p}
  r = a64_reg.pinned_of(g, scale)
  if r != 0: return _Term{ptr=p scale=r scaled=true left=t.left}
@@ -35,6 +37,7 @@ _splat(a *Asm, t _Term, v uint) uses alloc:
 
 // Both loops keep pointers 32 bytes ahead of the next sample.
 _load(a *Asm, t _Term, p, v, weight, vectors uint) uses alloc:
+ if t.ptr == NO: return
  if vectors == 1: a.ldur_q(v, p, -32)
  else:
   a.ldp_q_off(v, v + 1, p, -32)
@@ -42,15 +45,20 @@ _load(a *Asm, t _Term, p, v, weight, vectors uint) uses alloc:
  if t.scaled:
   for i..vectors:
    r = v + i; lhs = if t.left: weight else: r; rhs = if t.left: r else: weight
-   a.emit(0x6e20dc00 | (rhs << 16) | (lhs << 5) | r)
+   a.emit(_FMUL4S | (rhs << 16) | (lhs << 5) | r)
 
 _block(a *Asm, l, r _Term, op, vectors uint) uses alloc:
  _load(a, l, 10, 16, 0, vectors)
  _load(a, r, 15, 20, 1, vectors)
- for i..vectors: a.emit(op | ((20 + i) << 16) | ((16 + i) << 5) | (16 + i))
+ for i..vectors:
+  vn = if l.ptr == NO: 0 else: 16 + i
+  vm = if r.ptr == NO: 1 else: 20 + i
+  a.emit(op | (vm << 16) | (vn << 5) | (16 + i))
  if vectors == 1:
   a.stur_q(16, 9, -32)
-  a.add_imm(9, 9, 16); a.add_imm(10, 10, 16); a.add_imm(15, 15, 16)
+  a.add_imm(9, 9, 16)
+  if l.ptr != NO: a.add_imm(10, 10, 16)
+  if r.ptr != NO: a.add_imm(15, 15, 16)
  else:
   a.stp_q_off(16, 17, 9, -32); a.stp_q_post(18, 19, 9, 64)
 
@@ -58,12 +66,12 @@ _block(a *Asm, l, r _Term, op, vectors uint) uses alloc:
 // starting 1..63 bytes above a source can change a later load in this
 // block. Exact aliases and cross-block dependencies retain scalar order.
 _hazard(a *Asm, dst, src uint) uint uses alloc:
- if dst == src: return NO
+ if src == NO || dst == src: return NO
  a.sub(17, dst, src); a.sub_imm(17, 17, 1)
  a.and_imm(17, 17, 1, 0, 55) // ignore AArch64 top-byte tags
  a.cmp_imm(17, 63); a.reserve()
 
-/// Emit a multiple-of-four prefix for dst[i] = (a[i] * x) +/- (b[i] * y).
+/// Emit whole vectors for pointwise sums, differences and products.
 /// Keep scalar rounding after each multiply. The caller patches the optional
 /// unsigned exit branch past the scalar loop when the entire range fit.
 try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uint uses alloc mem:
@@ -83,8 +91,10 @@ try_neon_f32(g *AGen, st Stmt, si StmtInfo, eimm, er, eslot uint) uint uses allo
  h1 = _hazard(&g.a, dst, l.ptr)
  h2 = if l.ptr != r.ptr: _hazard(&g.a, dst, r.ptr) else: NO
  _splat(&g.a, l, 0); _splat(&g.a, r, 1)
- g.a.add_imm(9, dst, 32); g.a.add_imm(10, l.ptr, 32); g.a.add_imm(15, r.ptr, 32)
- op = if e.op == BO_ADD: 0x4e20d400 else: 0x4ea0d400
+ g.a.add_imm(9, dst, 32)
+ if l.ptr != NO: g.a.add_imm(10, l.ptr, 32)
+ if r.ptr != NO: g.a.add_imm(15, r.ptr, 32)
+ op = if e.op == BO_ADD: 0x4e20d400 elif e.op == BO_SUB: 0x4ea0d400 else: _FMUL4S
  // n = (n & ~15) + (n & 12) + (n & 3). The scalar loop keeps the last term.
  // Set its restart index only after both overlap guards have succeeded.
  if er != 0: g.a.and_imm(ir, er, 1, 60, 59) // er & ~15

@@ -105,6 +105,9 @@ mix(n word) uses state:
  for i..(n as uint): dst[i] = src[i] * 0.75 + ones[i] * 0.25
 short(n word) uses state:
  for i..(n as uint): dst[i] = small[i] + ones[i]
+window(n word) uses state:
+ for i..(n as uint): dst[i] *= small[i]
+ for i..(n as uint): dst[i] = 0.5 + dst[i] * 0.75
 fixed() uses state:
  for i..48: dst[i] = src[i] + ones[i]
  block f32[12]
@@ -137,7 +140,7 @@ main() uses state mem:
         assert p.returncode == 2 and "--wasm-simd requires --release" in p.stderr, p
         for enabled in (False, True):
             out = root / "app"
-            exports = ["reset", "mix", "short", "fixed", "limited", "shift", "at"]
+            exports = ["reset", "mix", "short", "window", "fixed", "limited", "shift", "at"]
             build(qq, target, True, out, source, exports, verify=True, simd=enabled)
             wasm = out / "app.wasm" if target == "web" else out
             # Only the 12-element .len loop subtracts.
@@ -159,6 +162,13 @@ for (const n of [0, 3, 4, 12, 13, 14, 0xffffffff]) {
   if (n > 13) assert.throws(() => api.short(n), /trap 5/);
   else api.short(n);
   for (let i = 0; i < 66; ++i) assert.equal(api.at(i), i < Math.min(n, 13) ? i+1 : -1);
+  api.reset();
+  if (n > 13) assert.throws(() => api.window(n), /trap 5/);
+  else api.window(n);
+  for (let i = 0; i < 66; ++i) {
+    const written = i < Math.min(n, 13);
+    assert.equal(api.at(i), !written ? -1 : n > 13 ? -i : 0.5 - 0.75*i);
+  }
 }
 for (const n of [11, 31, 44, 45]) {
   api.reset();

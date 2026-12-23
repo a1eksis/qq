@@ -596,6 +596,28 @@ main() uses panic:
  scaled(d[..],a[..],b[..],a[0])
  for i..73: assert(d[i] == 0.0)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("f32_pointwise", "arith", "run", "pass", """mut calls uint
+step() f32 uses state:
+ calls++
+ calls as f32
+bus(d []f32, a,b const []f32, gain f32) uses state:
+ assert(d.len == a.len && a.len == b.len)
+ for i..d.len: d[i] = a[i] * b[i]
+ for i..d.len: d[i] *= gain
+ for i..d.len: d[i] += b[i] * 0.25
+ for i..d.len: d[i] = 0.5 - d[i]
+ // An effectful source must still be evaluated once per element.
+ for i..d.len: d[i] -= step()
+main() uses panic state:
+ a f32[67]; b f32[67]; out f32[69]
+ for i..67 { a[i] = (i%37) as f32; b[i] = (i%23) as f32 }
+ for n in [0,3,4,7,8,15,16,17,29,32,67]:
+  calls = 0
+  for i..69: out[i] = 99.0
+  bus(out[1..1+n],a[..n],b[..n],0.75)
+  assert(calls == n && out[0] == 99.0 && out[n+1] == 99.0)
+  for i..n: assert(out[i+1] == 0.5 - (a[i]*b[i]*0.75 + b[i]*0.25) - ((i+1) as f32))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("f32_slice_mix_overlap", "arith", "run", "pass", """add(d []f32, a,b const []f32):
  assert(d.len == a.len && a.len == b.len)
  for i..d.len: d[i] = a[i] + b[i]

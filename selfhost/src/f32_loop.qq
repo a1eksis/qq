@@ -1,6 +1,7 @@
 /// Pure contiguous f32 range assignments shared by vector backends.
 import ast.*; import tys.*
 
+// idx == NO denotes a broadcast scalar. Otherwise scale is an optional multiplier.
 pkg struct Term: idx, scale uint, left bool
 pkg struct Mix: dst, op uint, lhs, rhs Term
 
@@ -13,22 +14,27 @@ _index(sm *Sema, id, iv uint) bool:
  sm.ctx.exprs[e.a].kind == EK_IDENT && (t.kind == K_ARRAY || t.kind == K_SLICE) && t.a == T_F32
 
 _term(sm *Sema, id, iv uint) ?Term:
+ if sm.einfo[id].ty != T_F32: return none
+ if _index(sm, id, iv): return Term{idx=id scale=NO}
  e = sm.ctx.exprs[id]
- if e.kind != EK_BINARY:
-  if _index(sm, id, iv): return Term{idx=id scale=NO}
-  return none
- if e.a != BO_MUL || sm.einfo[id].ty != T_F32 || sm.einfo[e.b].ty != T_F32 || sm.einfo[e.c].ty != T_F32: return none
- if _index(sm, e.b, iv): return Term{idx=e.b scale=e.c}
- if _index(sm, e.c, iv): return Term{idx=e.c scale=e.b left=true}
- none
+ if e.kind == EK_BINARY && e.a == BO_MUL && sm.einfo[e.b].ty == T_F32 && sm.einfo[e.c].ty == T_F32:
+  if _index(sm, e.b, iv): return Term{idx=e.b scale=e.c}
+  if _index(sm, e.c, iv): return Term{idx=e.c scale=e.b left=true}
+ // Backends must prove this expression is invariant before broadcasting it.
+ Term{idx=NO scale=id}
 
 // Backends check address stability, scale invariance, bounds and aliases.
 pkg parse(sm *Sema, st Stmt, iv uint) ?Mix:
  if st.d != 1 || st.flag || st.f != 0 || st.filter != NO: return none
  s = sm.ctx.stmts[sm.ctx.ids[st.c]]
- if s.kind != SK_ASSIGN || s.b != AO_SET || sm.einfo[s.c].ty != T_F32: return none
- e = sm.ctx.exprs[s.c]
- if e.kind != EK_BINARY || (e.a != BO_ADD && e.a != BO_SUB) || !_index(sm, s.a, iv): return none
- if lhs = _term(sm, e.b, iv):
-  if rhs = _term(sm, e.c, iv): return Mix{dst=s.a op=e.a =lhs =rhs}
- none
+ if s.kind != SK_ASSIGN || sm.einfo[s.c].ty != T_F32 || !_index(sm, s.a, iv): return none
+ a = s.a; b = s.c; op = ao_to_bo(s.b)
+ if s.b == AO_SET:
+  e = sm.ctx.exprs[s.c]
+  if e.kind != EK_BINARY: return none
+  op = e.a; a = e.b; b = e.c
+ if !(op in BO_ADD, BO_SUB, BO_MUL): return none
+ lhs = _term(sm, a, iv) else return none
+ rhs = _term(sm, b, iv) else return none
+ if lhs.idx == NO && rhs.idx == NO: return none
+ Mix{dst=s.a =op =lhs =rhs}

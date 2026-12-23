@@ -219,9 +219,11 @@ pkg integer_at(s str,pos *uint,signed bool) ?uint:
   v=v*10+d; p++
  if signed&&v>(if neg: _I64_MIN_MAG else: _I64_MAX_U): return none
  *pos=p; if neg: 0-v else: v
-/// Parses a strict RFC 8259 non-negative integer, signed integer, or decimal float (restores `pos` on error).
+/// Parses a strict RFC 8259 non-negative integer into `uint` (restores `pos` on error).
 Parser.parse_u64() ?uint: integer_at(src,&pos,false)
+/// Parses a strict RFC 8259 signed integer into `int` (restores `pos` on error).
 Parser.parse_i64() ?int: integer_at(src,&pos,true)? as int
+/// Parses a strict RFC 8259 decimal float into `f64` (restores `pos` on error/overflow).
 Parser.parse_f64() ?f64: float_at(src,&pos)
 pkg float_at(src str,pos *uint) ?f64 { p=_ws(src,*pos); v=jx.read_f64(src,&p)?; *pos=p; v }
 /// Reads `true` or `false` after whitespace. A mismatch restores the cursor and returns `none`.
@@ -425,12 +427,9 @@ test "json valid docs, escapes, surrogates, and obj_get":
  for bo in ["","[]","{\"a\":1","{\"a\":1,}","{\"a\":1} x","{\"a\":[1,]}","{\"a\nb\":1}"]: assert(!obj_each(bo,|_,_| true))
  // ObjIter keeps earlier yielded str slices live across subsequent .next() calls.
  oi=obj_iter("{\"k1\":\"v1\",\"k2\":42,\"k3\":[1,2]}")
- kv1=oi.next() else { assert(false); ("","") }
- kv2=oi.next() else { assert(false); ("","") }
- kv3=oi.next() else { assert(false); ("","") }
+ kv1=oi.next() ?? ("",""); kv2=oi.next() ?? ("",""); kv3=oi.next() ?? ("","")
  assert(oi.next()==none&&oi.ok()&&kv1.0=="k1"&&kv1.1=="\"v1\""&&kv2.0=="k2"&&kv2.1=="42"&&kv3.0=="k3"&&kv3.1=="[1,2]")
- oi_bad=obj_iter("{\"a\":1,bad}"); _=oi_bad.next(); assert(oi_bad.next()==none&&!oi_bad.ok())
- oi_emp=obj_iter(" { } "); assert(oi_emp.next()==none&&oi_emp.ok())
+ oi_bad=obj_iter("{\"a\":1,bad}"); _=oi_bad.next(); assert(oi_bad.next()==none&&!oi_bad.ok()); oi_emp=obj_iter(" { } "); assert(oi_emp.next()==none&&oi_emp.ok())
  pr=pretty("{\"a\":[1,{\"b\":true}],\"e\":{}}",2) !_: trap()
  assert(pr.as_str()=="{\n  \"a\": [\n    1,\n    {\n      \"b\": true\n    }\n  ],\n  \"e\": {}\n}"&&validate(pr.as_str()))
  pbad=false; bp=pretty("{bad}",2) !badjson { pbad=true; str.buf_new() }; assert(pbad)

@@ -1,3 +1,29 @@
+/// A canvas has one owner, either a blitter or an explicit WebGL2 context.
+pkg push_canvas(sb *Buf, features *wasm_web_features.Features, blitter bool) uses alloc:
+ sb.push(" const glCvs=new WeakMap();\n")
+ // Firefox can leave the compositor blank after loss between a resize and its first paint.
+ // Recreate the backing surface before the app redraws, preserving the exact DOM attribute.
+ sb.push(" const glRepaint=ev=>{\n")
+ sb.push("  const e=ev.currentTarget;\n")
+ sb.push("  if(e.width&&e.height){const w=e.getAttribute('width');e.width=0;if(w===null)e.removeAttribute('width');else e.setAttribute('width',w);}\n")
+ sb.push(" };\n")
+ sb.push(" const glLost=ev=>{\n")
+ sb.push("  ev.preventDefault();const e=ev.currentTarget,c=glCvs.get(e);\n")
+ sb.push("  e.addEventListener('webglcontextrestored',glRepaint,{capture:true,once:true});\n")
+ sb.push("  if(!c)return;\n")
+ if features.webgl:
+  sb.push("  if(c.id){glReset(c);if(c.lost!==undefined)callCb(c.lost);return;}\n")
+ if blitter: sb.push("  c.program=c.texture=c.vao=c.mem=null;\n")
+ sb.push(" };\n")
+ sb.push(" const glTrack=(e,c)=>{glCvs.set(e,c);e.addEventListener('webglcontextlost',glLost);};\n")
+ if (blitter && features.gl_release) || str.contains(features.calls.as_str(), "glRelease"):
+  // Loss can be queued before release. Keep cancellation alive until restoration.
+  sb.push(" const glUntrack=g=>{\n")
+  sb.push("  const e=g.canvas;glCvs.delete(e);\n")
+  sb.push("  const detach=()=>{if(!glCvs.has(e))e.removeEventListener('webglcontextlost',glLost);};\n")
+  sb.push("  if(g.isContextLost())e.addEventListener('webglcontextrestored',detach,{once:true});else detach();\n")
+  sb.push(" };\n")
+
 /// WebGL2 presentation for an RGBA8 framebuffer.
 pkg push_helpers(sb *Buf, rect bool) uses alloc:
  sb.push(" const glShader=(g,type,source)=>{\n")
@@ -17,11 +43,7 @@ pkg push_helpers(sb *Buf, rect bool) uses alloc:
  sb.push("  if(c.program)return c;\n")
  sb.push("  const a=g.getContextAttributes();\n")
  sb.push("  if(!a||a.alpha!==!!c.mode||(a.alpha&&a.premultipliedAlpha!==(c.mode===2)))return null;\n")
- sb.push("  if(!glCvs.has(e)){\n")
- sb.push("   glCvs.set(e,c);\n")
- sb.push("   c.lost=ev=>{ev.preventDefault();c.program=null;c.texture=null;c.vao=null;c.mem=null;};\n")
- sb.push("   e.addEventListener('webglcontextlost',c.lost);\n")
- sb.push("  }\n")
+ sb.push("  if(!glCvs.has(e))glTrack(e,c);\n")
  sb.push("  let vs,fs,p,t,vao;\n")
  sb.push("  try{\n")
  sb.push("   vs=glShader(g,g.VERTEX_SHADER,'#version 300 es\\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0.,1.);}');\n")
@@ -54,13 +76,13 @@ pkg push_helpers(sb *Buf, rect bool) uses alloc:
   _present(sb, true)
   sb.push(" };\n")
 
-pkg push_imports(sb *Buf, features *wasm_web_features.Features) uses alloc:
+pkg push_imports(sb *Buf, features *wasm_web_features.Features, blitter bool) uses alloc:
  if features.gl_init: sb.push("  web_gl_init(id,alpha){try{return (alpha>>>0)<=2&&ensureGl(id,alpha>>>0)?1:0;}catch(_){return 0;}},\n")
- if features.gl_release:
+ if features.gl_release && !blitter: sb.push("  web_gl_release(id){},\n")
+ elif features.gl_release:
   sb.push("  web_gl_release(id){\n")
   sb.push("   const e=getEl(id),c=glCvs.get(e);if(!c||c.id)return;\n")
-  sb.push("   if(c.g.isContextLost())e.addEventListener('webglcontextlost',ev=>ev.preventDefault(),{once:true});\n")
-  sb.push("   e.removeEventListener('webglcontextlost',c.lost);glCvs.delete(e);\n")
+  sb.push("   glUntrack(c.g);\n")
   sb.push("   if(c.program){const g=c.g;g.useProgram(null);g.deleteTexture(c.texture);g.deleteVertexArray(c.vao);g.deleteProgram(c.program);}\n")
   sb.push("  },\n")
  if features.gl_rect:

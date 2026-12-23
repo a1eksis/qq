@@ -62,8 +62,9 @@ async function checkMedia(page, base) {
     if (name === 'graphics') {
       // Copy in the same task, before the browser discards the drawing buffer.
       const layer = await page.evaluate(() => {
-        api.layer();
+        api.layer(21);
         const layer = document.getElementById('layer');
+        layer.style = 'position:fixed;top:0;left:0;border:0;border-radius:0;background:blue';
         const gl = layer.getContext('webgl2');
         const raw = new Uint8Array(8);
         gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, raw);
@@ -78,7 +79,49 @@ async function checkMedia(page, base) {
       assert.deepEqual(layer.raw, [128,0,0,128,0,0,0,0]);
       // Canvas2D readback can vary by one code value under privacy protection.
       const overBlue = [128,0,127,255,0,0,255,255];
-      assert(overBlue.every((v,i) => Math.abs(layer.overBlue[i]-v) <= 1), layer.overBlue);
+      assert(overBlue.every((v,i) => Math.abs(layer.overBlue[i]-v) <= 1), JSON.stringify(layer.overBlue));
+      // Losing the context before a resize is painted can break page composition
+      // even when the restored WebGL buffer reads back correctly.
+      const checkLayer = async () => {
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const pixel = await page.screenshot({clip:{x:0,y:0,width:1,height:1}});
+        const shown = await page.evaluate(async png => {
+          const image = await createImageBitmap(new Blob([new Uint8Array(png)], {type:'image/png'}));
+          const ctx = document.createElement('canvas').getContext('2d');
+          ctx.drawImage(image,0,0);
+          image.close();
+          return [...ctx.getImageData(0,0,1,1).data];
+        }, [...pixel]);
+        assert(shown.every((v,i) => Math.abs(v-overBlue[i]) <= 1), JSON.stringify(shown));
+      };
+      await checkLayer();
+      const cycle = async abandon => {
+        const ids = abandon ? ['target','handover','layer'] : ['layer'];
+        const canvases = ids.map(id => document.getElementById(id));
+        const extensions = canvases.map(e => e.getContext('webgl2').getExtension('WEBGL_lose_context'));
+        const events = name => Promise.all(canvases.map(e => new Promise((resolve,reject) => {
+          const timer = setTimeout(() => reject(Error('missing '+name)), 10000);
+          e.addEventListener(name, ev => {
+            clearTimeout(timer);
+            // Inspect cancellation after dispatch, since a promise can resume between listeners.
+            setTimeout(resolve, 0, ev);
+          }, {once:true});
+        })));
+        const width = abandon ? 37 : 33;
+        const lost = events('webglcontextlost');
+        api.layer(width);
+        for (const ext of extensions) ext.loseContext();
+        if (abandon) api.abandon();
+        if (!(await lost).every(e => e.defaultPrevented)) throw Error('cannot restore context');
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const restored = events('webglcontextrestored');
+        for (const ext of extensions) ext.restoreContext();
+        await restored;
+        if (abandon && api.finished() !== 3) throw Error('callback fired after release');
+        api.layer(width);
+      };
+      await page.evaluate(cycle, false);
+      await checkLayer();
       assert.deepEqual(await page.evaluate(() => {
         const gl = document.getElementById('handover').getContext('webgl2'), p = new Uint8Array(4);
         gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
@@ -122,21 +165,8 @@ async function checkMedia(page, base) {
       await page.waitForFunction(() => api.finished() === 2);
       await page.evaluate(() => lose.restoreContext());
       await page.waitForFunction(() => api.finished() === 3);
-      await page.evaluate(async () => {
-        const canvases = ['target','handover'].map(id => document.getElementById(id));
-        const extensions = canvases.map(e => e.getContext('webgl2').getExtension('WEBGL_lose_context'));
-        // A promise can resume between listeners. Inspect cancellation after dispatch.
-        const events = name => Promise.all(canvases.map(e => new Promise(resolve =>
-          e.addEventListener(name, ev => setTimeout(resolve, 0, ev), {once:true}))));
-        const lost = events('webglcontextlost');
-        for (const ext of extensions) ext.loseContext();
-        api.abandon();
-        if (!(await lost).every(e => e.defaultPrevented)) throw Error('release prevented context restoration');
-        const restored = events('webglcontextrestored');
-        for (const ext of extensions) ext.restoreContext();
-        await restored;
-        if (api.finished() !== 3) throw Error('callback fired after release');
-      });
+      await page.evaluate(cycle, true);
+      await checkLayer();
       assert.equal(await page.evaluate(() => api.region(1,1,1,1,2)), 1);
       assert.deepEqual(await page.evaluate(readRegion), [...expected, 0, 0]);
     } else {

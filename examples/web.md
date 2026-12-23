@@ -45,6 +45,8 @@ Import `std/webgl` and `std/webgl_const as gl`. The latter contains the [WebGL c
 - Enums use `word`. Cast explicitly for signed arguments such as `gl.NEAREST as i32`. Check signed attribute locations for a negative result before converting them to `word`. Use the `_json` queries for strings, arrays and objects, for example `g.get_parameter_json(gl.VERSION)`. Separate lists of uniform or varying names with NUL.
 - Delete objects on their owning context. Pass a zero handle such as `webgl.Program{}` to unbind where WebGL accepts null. On context loss, discard object handles. Recreate resources in `on_restored` and reacquire uniform locations after linking. Call `g.release()` to remove callbacks and free the remaining qq-owned resources. Reopening the same canvas can retain GL state such as scissor testing and unpack alignment.
 
+Both WebGL APIs refresh nonempty drawing buffers before a restoration callback. This lets Firefox display the next frame even if the context was lost during a resize. A DOM observer may see two changes to the canvas width. The final attribute is preserved.
+
 See [the graphics checks](../bench/web_graphics.qq) for draw calls, readback, transform feedback and recovery. The bindings follow the [WebGL2 core API](https://registry.khronos.org/webgl/specs/latest/2.0/) with typed qq arguments. `get_extension` can enable an extension. Extension-specific methods and arbitrary JavaScript image sources have no generic bridge.
 
 ## Play or render sound

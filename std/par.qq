@@ -41,7 +41,7 @@ go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
  Future<R>{=th box=trust { jb as *byte } res_ptr=&jb.res}
 
 /// Wait for the worker and take its result exactly once. A second join panics.
-Future<R>.join() R uses alloc sync panic:
+Future<R>.join() R uses alloc sync:
  assert((box as uint)!=0); _=th.join()
  out=res_ptr.take_live()
  trust { free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
@@ -121,11 +121,11 @@ struct Shared<T>: p *ArcBox<T>
 /// Share a value for read-only access. Clone the handle and read with `as_ref()`.
 shared<T>(v T) Shared<T> uses alloc sync: trust { b=alloc(ArcBox<T>.size) as *ArcBox<T>; b.rc=sync.atomic(1); b.val=v; Shared<T>{p=b} }
 /// Add a reference to the same value. Cloning a closed handle panics.
-Shared<T>.clone() Shared<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); Shared<T>{=p} }
+Shared<T>.clone() Shared<T> uses sync { assert((p as uint)!=0); prev=p.rc.inc(); assert(prev<0x7fff_ffff_ffff_ffff); Shared<T>{=p} }
 /// Borrow the value read-only while this handle is live. A closed handle panics.
-Shared<T>.as_ref() const *T uses panic { assert((p as uint)!=0); &p.val }
+Shared<T>.as_ref() const *T { assert((p as uint)!=0); &p.val }
 /// Read a copy of the value. Use `as_ref()` to borrow an owning value.
-Shared<T>.get() T uses panic: *as_ref()
+Shared<T>.get() T: *as_ref()
 /// Read the current number of handles, or zero if this handle is closed.
 Shared<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 /// Release this handle and return the value if it was the last reference, else none.
@@ -143,15 +143,15 @@ struct SharedLock<T>: p *ArcLockBox<T>
 /// Share a value for mutation under a lock. Keep the guard alive while using `as_mut()`.
 shared_lock<T>(v T) SharedLock<T> uses alloc sync: trust { b=alloc(ArcLockBox<T>.size) as *ArcLockBox<T>; b.rc=sync.atomic(1); b.mu=sync.mutex(); b.val=v; SharedLock<T>{p=b} }
 /// Add a handle to the same value and mutex. Cloning a closed handle panics.
-SharedLock<T>.clone() SharedLock<T> uses sync panic { assert((p as uint)!=0); if p.rc.inc()>=0x7fff_ffff_ffff_ffff: trap(); SharedLock<T>{=p} }
+SharedLock<T>.clone() SharedLock<T> uses sync { assert((p as uint)!=0); prev=p.rc.inc(); assert(prev<0x7fff_ffff_ffff_ffff); SharedLock<T>{=p} }
 /// Lock the shared value until the returned guard closes. A closed handle panics.
-SharedLock<T>.lock() LockGuard<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); LockGuard<T>{mu=&p.mu ptr=&p.val} }
+SharedLock<T>.lock() LockGuard<T> uses sync { assert((p as uint)!=0); p.mu.lock(); LockGuard<T>{mu=&p.mu ptr=&p.val} }
 /// Read a copy under the shared lock. For owning values, use `as_mut()` on a named guard.
-SharedLock<T>.get() T uses sync panic:
+SharedLock<T>.get() T uses sync:
  assert((p as uint)!=0)
  p.mu.lock(); out=p.val; p.mu.unlock(); out
 /// Replace the shared value under the lock and drop the old value after unlocking.
-SharedLock<T>.set(v T) uses sync panic:
+SharedLock<T>.set(v T) uses sync:
  assert((p as uint)!=0); p.mu.lock()
  if T.has_close { old=_exchange(&p.val,v); p.mu.unlock() }
  else { p.val=v; p.mu.unlock() }
@@ -172,13 +172,13 @@ struct OneShot<T>: p *OsBox<T>
 /// Create an empty promise that can deliver one value to one receiver.
 oneshot<T>() OneShot<T> uses alloc sync: trust { b=alloc(OsBox<T>.size) as *OsBox<T>; b.rc=1; b.mu=sync.mutex(); b.cv=sync.cond(); b.state=0; b.waiters=0; b.wake_gen=0; OneShot<T>{p=b} }
 /// Add a handle to the same promise. A sent value can be taken only once.
-OneShot<T>.clone() OneShot<T> uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.rc>=0x7fff_ffff_ffff_ffff { p.mu.unlock(); trap() }; p.rc++; p.mu.unlock(); OneShot<T>{=p} }
+OneShot<T>.clone() OneShot<T> uses sync { assert((p as uint)!=0); p.mu.lock(); if p.rc>=0x7fff_ffff_ffff_ffff { p.mu.unlock(); assert(false) }; p.rc++; p.mu.unlock(); OneShot<T>{=p} }
 /// Store v and wake waiters if pending. Otherwise drop v and return false.
-OneShot<T>.send(v T) bool uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.val.write(v); p.state=1; if p.waiters>0: p.cv.broadcast(); p.mu.unlock(); return true }; p.mu.unlock(); false }
+OneShot<T>.send(v T) bool uses sync { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.val.write(v); p.state=1; if p.waiters>0: p.cv.broadcast(); p.mu.unlock(); return true }; p.mu.unlock(); false }
 /// Cancel a pending promise and wake all waiters. A sent value stays available.
-OneShot<T>.cancel() uses sync panic { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.state=2; if p.waiters>0: p.cv.broadcast() }; p.mu.unlock() }
+OneShot<T>.cancel() uses sync { assert((p as uint)!=0); p.mu.lock(); if p.state==0 { p.state=2; if p.waiters>0: p.cv.broadcast() }; p.mu.unlock() }
 /// Wait for a value. Return none if canceled, already taken or all handles are waiting.
-OneShot<T>.recv() ?T uses sync panic:
+OneShot<T>.recv() ?T uses sync:
  assert((p as uint)!=0)
  p.mu.lock()
  if p.state==0:
@@ -190,7 +190,7 @@ OneShot<T>.recv() ?T uses sync panic:
  p.mu.unlock()
  none
 /// Take the value if available, otherwise return none without waiting for a send.
-OneShot<T>.try_recv() ?T uses sync panic:
+OneShot<T>.try_recv() ?T uses sync:
  assert((p as uint)!=0)
  p.mu.lock(); if p.state==1 { out=p.val.take_live(); p.state=3; p.mu.unlock(); return out }; p.mu.unlock()
  none
@@ -226,7 +226,7 @@ _drop_at_slice<R>(s []R,i uint):
  else: drop_val(trust { &s[i] })
 
 /// Map a read-only source into an equally sized destination. Pass each input by value. Input elements must be copyable.
-map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync panic:
+map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
  assert(src.len==dst.len)
  if src.len==0: return
  // Each worker writes its share once. Destructors stay on the calling thread.
@@ -296,8 +296,8 @@ struct AddArg: lk SharedLock<uint>, n uint
 struct SumCtx: scale uint
 struct RpcReq: x uint, reply OneShot<uint>
 
-_inc_lock(a AddArg) uses alloc sync panic { for _..a.n { g=a.lk.lock(); g.set(g.get()+1) } }
-_rpc_srv(r RpcReq) uses alloc sync panic { _=r.reply.send(r.x*3+1) }
+_inc_lock(a AddArg) uses alloc sync { for _..a.n { g=a.lk.lock(); g.set(g.get()+1) } }
+_rpc_srv(r RpcReq) uses alloc sync { _=r.reply.send(r.x*3+1) }
 
 test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
  f=go(|x| x*x,12)?; assert(f.join()==144)
@@ -332,7 +332,7 @@ _pfib(a FibArg) uint uses alloc sync:
  x+y
 _drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000) }
 _drop_os_now(os OneShot<uint>) uses alloc sync {}
-_take_once(os OneShot<Shared<uint>>) uint uses sync panic:
+_take_once(os OneShot<Shared<uint>>) uint uses sync:
  if v=os.try_recv() { x=v.get(); v.close(); os.close(); return x }
  os.close(); 0
 
@@ -407,10 +407,10 @@ test "OneShot competing receivers transfer a sent owner once":
   x=a.join(); y=b.join(); assert(x+y==i+1&&s.strong_count()==1)
   s.close(); os.close()
 
-_sh_for_step(lo,hi uint,c const *Shared<uint>) uses panic:
+_sh_for_step(lo,hi uint,c const *Shared<uint>):
  mul=c.get(); _=mul*(hi-lo)
 
-_sh_red_step(lo,hi uint,c const *Shared<uint>) uint uses panic:
+_sh_red_step(lo,hi uint,c const *Shared<uint>) uint:
  mul=c.get(); s=0
  for i in lo..hi: s+=(i+1)*mul
  s
@@ -433,7 +433,7 @@ test "par for_each and reduce accept Shared<T> without E122 or leaks":
 
 struct _PrepareAdd: amount Shared<uint>, total SharedLock<uint>
 
-_prepare_add(job _PrepareAdd) AddArg uses alloc sync panic:
+_prepare_add(job _PrepareAdd) AddArg uses alloc sync:
  // Count preparation even when the caller discards the result.
  _inc_lock(AddArg{job.total.clone(),1})
  AddArg{job.total.clone(),job.amount.get()}

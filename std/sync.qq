@@ -1,6 +1,6 @@
 /// Atomics, locks, condvar, sync primitives, MPMC `Chan<T>`, threads, and `Pool`.
 
-import std/vec; import std/sync_pool; import std/mem
+import std/vec; import std/sync_pool; import std/mem; import std/cell
 
 const _CLOSED_BIT=0x8000_0000_0000_0000
 const _NO_MASK=0xffff_ffff_ffff_ffff
@@ -9,22 +9,22 @@ _aload(p *uint) uint uses sync: trust { atomic_load(p) }
 _aadd(p *uint,x uint) uint uses sync: trust { atomic_add(p,x) }
 _asub(p *uint,x uint) uint uses sync: trust { atomic_sub(p,x) }
 
-struct Atomic: v uint
+struct Atomic: v cell.SyncCell<uint>
 
 /// Creates an atomic unsigned integer initialized to `v`.
-atomic(v uint) Atomic: Atomic{=v}
+atomic(v uint) Atomic: Atomic{v=trust { cell.sync_cell(v) }}
 /// Reads the current value atomically.
-Atomic.load() uint uses sync: _aload(&v)
+Atomic.load() uint uses sync: trust { atomic_load(v.as_ptr()) }
 /// Atomically replaces the current value with `x`.
-Atomic.store(x uint) uses sync: trust { atomic_store(&v,x) }
+Atomic.store(x uint) uses sync: trust { atomic_store(v.as_ptr(),x) }
 /// Atomically adds `x` and returns the previous value.
-Atomic.add(x uint) uint uses sync: _aadd(&v,x)
+Atomic.add(x uint) uint uses sync: trust { atomic_add(v.as_ptr(),x) }
 /// Atomically subtracts `x` and returns the previous value.
-Atomic.sub(x uint) uint uses sync: _asub(&v,x)
+Atomic.sub(x uint) uint uses sync: trust { atomic_sub(v.as_ptr(),x) }
 /// Atomically replaces the value with `x` and returns the previous value.
-Atomic.xchg(x uint) uint uses sync: trust { atomic_xchg(&v,x) }
+Atomic.xchg(x uint) uint uses sync: trust { atomic_xchg(v.as_ptr(),x) }
 /// Atomically compares against `exp` and stores `des` on equality. Always returns the old value.
-Atomic.cas(exp,des uint) uint uses sync: trust { atomic_cas(&v,exp,des) }
+Atomic.cas(exp,des uint) uint uses sync: trust { atomic_cas(v.as_ptr(),exp,des) }
 /// Atomically increments the counter and returns its previous value.
 Atomic.inc() uint uses sync: add(1)
 /// Atomically decrements the counter and returns its previous value.
@@ -33,7 +33,7 @@ Atomic.dec() uint uses sync: sub(1)
 struct SpinLock: state Atomic
 
 /// Creates an unlocked spin lock.
-spinlock() SpinLock: SpinLock{}
+spinlock() SpinLock: SpinLock{state=atomic(0)}
 /// Spins until the caller acquires the lock.
 SpinLock.lock() uses sync { while state.xchg(1)!=0 { while state.load()!=0: _=0 } }
 /// Releases the lock so another caller can acquire it.
@@ -134,7 +134,7 @@ struct WaitGroup: mu Mutex, cv Cond, count,waiters uint
 /// Creates a wait group with no outstanding work.
 waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond()}
 /// Adds `n` to the outstanding count and traps on overflow.
-WaitGroup.add(n uint) uses sync panic { mu.lock(); if n>(_NO_MASK-count) { mu.unlock(); trap() }; count+=n; mu.unlock() }
+WaitGroup.add(n uint) uses sync { mu.lock(); if n>(_NO_MASK-count) { mu.unlock(); assert(false) }; count+=n; mu.unlock() }
 /// Decrements the count if positive and wakes all waiters when it reaches zero.
 WaitGroup.done() uses sync { mu.lock(); if count>0 { count--; if count==0&&waiters>0: cv.broadcast() }; mu.unlock() }
 /// Waits until the outstanding count reaches zero.
@@ -176,12 +176,12 @@ struct Chan<T>:
  not_empty,not_full Cond
 
 /// Creates a bounded channel for multiple senders and receivers. Zero capacity gives one slot.
-chan<T>(cap uint) Chan<T> uses alloc sync panic:
+chan<T>(cap uint) Chan<T> uses alloc sync:
  c=if cap==0: 1 else: cap
  if c>((~_CLOSED_BIT)/_CSlot<T>.size): vec.oom()
  sl=trust { s=alloc(c*_CSlot<T>.size) as *_CSlot<T>; for i..c { s[i].seq=atomic(i<<1) }; s }
  mk=if (c&(c-1))==0: c-1 else: _NO_MASK
- Chan<T>{slots=sl cap=c mask=mk mu=mutex() not_empty=cond() not_full=cond()}
+ Chan<T>{slots=sl cap=c mask=mk head=atomic(0) tail=atomic(0) mu=mutex() not_empty=cond() not_full=cond()}
 
 /// Estimates the number of queued values, capped at channel capacity.
 Chan<T>.len_approx() uint uses sync:
@@ -328,12 +328,12 @@ _pool_worker(raw uint) uses mem sync:
   if p.pending.sub(1)==1: p.wake_waiters()
 
 /// Owns the workers until scope exit. Pass `&p` to `par_for` and `std/par` helpers.
-pool_new(workers uint) Pool!thread uses alloc io sync panic:
+pool_new(workers uint) Pool!thread uses alloc io sync:
  nw=if workers==0: cpu_count() else: workers
  if nw==0: nw=1
  if nw>4096: nw=4096
  qcap=1<<(64-clz(nw*16-1))
- state=PoolState{jobs=chan<Job>(qcap) threads=vec.with_cap<Thread>(nw) nworkers=nw pmu=mutex() pcv=cond()}
+ state=PoolState{jobs=chan<Job>(qcap) threads=vec.with_cap<Thread>(nw) pending=atomic(0) active=atomic(0) waiters=atomic(0) closing_f=atomic(0) nworkers=nw pmu=mutex() pcv=cond()}
  p=trust { ptr=alloc(PoolState.size) as *PoolState; *ptr=state; ptr }
  for _..nw:
   th=trust { spawn(_pool_worker,p as uint) !_ { p._close(); fail thread } }

@@ -107,6 +107,50 @@ _bump_counter(lo,hi uint,c const *par.Shared<_SafeCounter>) uses sync:
 _read_counter(lo,hi uint,c const *par.Shared<_SafeCounter>) uint uses sync:
  if lo<hi: c.as_ref().get() else: 0
 
+_f041_inc(lk *par.SharedLock<uint>,ctr *par.Shared<sync.Atomic>,tok *par.Shared<sync.Cancel>) uses sync:
+ g=lk.lock()
+ g.set(g.get()+1)
+ _=ctr.as_ref().inc()
+ tok.as_ref().trigger()
+
+_f041_pipeline() uint uses alloc io sync:
+ ctr=par.shared(sync.atomic(0))
+ tok=par.shared(sync.cancel())
+ on=par.shared(sync.once())
+ sp=par.shared(sync.spinlock())
+ lk=par.shared_lock<uint>(0)
+ os=par.oneshot<uint>()
+ wg=sync.waitgroup()
+ wg.add(1)
+ ch=sync.chan<uint>(4)
+ assert(ch.send(7))
+ sc=par.scope()
+ for _..4:
+  c1=ctr.clone(); t1=tok.clone(); l1=lk.clone()
+  sc.spawn(move || { _f041_inc(&l1,&c1,&t1) }) !thread: return 0
+ sc.wait()
+ wg.done(); wg.wait()
+ assert(tok.as_ref().is_canceled())
+ tok.as_ref().reset()
+ assert(!tok.as_ref().is_canceled())
+ assert(on.as_ref().begin())
+ on.as_ref().finish()
+ assert(!on.as_ref().begin())
+ sp.as_ref().lock(); sp.as_ref().unlock()
+ f=par.go(|x uint| x*2,21) !thread: return 0
+ assert(f.join()==42)
+ assert(os.send(9) && (os.recv()??0)==9)
+ p=sync.pool_new(2) !thread: return 0
+ src uint[4]=[1,2,3,4]; dst uint[4]
+ par.map(&p,src[..],dst[..],|x| x+10)
+ par.for_each(&p,6,ctr.clone(),|lo,hi,c| { _=c.as_ref().add(hi-lo) })
+ red=par.reduce(&p,4,ctr.clone(),|lo,hi,c| { _=c.as_ref().add(hi-lo); hi-lo },|a,b| a+b,0)
+ assert(red==4 && dst[3]==14)
+ lk.get()+ctr.as_ref().load()+(ch.recv()??0)
+
+test "par and sync ergonomics: no uses panic and interior-mutable Shared Atomic/Cancel/Once/SpinLock":
+ assert(_f041_pipeline()==25)
+
 test "user-defined SyncCell SafeCounter and ShardedLog across par.shared, par.for_each, par.reduce, and par.spawn":
  c=par.shared(_safe_counter())
  c1=c.clone(); c2=c.clone()
